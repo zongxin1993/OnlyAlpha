@@ -14,7 +14,7 @@ crates/                                 one directory per reusable Rust library
   market-data-construction/             independent construction rules
   order/  position/  account/  strategy-ledger/  risk/
   fee/  settlement/  margin/  broker/  broker-virtual/  execution/
-  integration-contract/  metadata-json/  calculation-bridge/  runtime/
+  integration-contract/  metadata-json/  runtime/
   operators/  indicators/              pure Rust libraries (target placement)
 packages/
   frontend/                            official Web UI
@@ -91,7 +91,6 @@ subject to their original contracts. AGENTS.md §2 governs execution and accepta
 | Execution | Pure planning and ordered commit/recovery coordination through owning ports; no concrete persistence/venue driver |
 | Integration and metadata libraries | Shared SPI, exact normalization/fingerprints; never depend on Product business |
 | Runtime | The sole abstract facade `OnlyAlphaRuntime`: research vector engine, unified Backtest/SIM/LIVE event engine, deterministic snapshot/replay and typed ports; no HTTP, authentication, storage driver or Product admission |
-| Calculation bridge | Generated Gateway bindings and reusable adapters; the Python algorithm client and old protocol bindings retire with ADR 0152 |
 | Plugins | Concrete external rules and algorithms through public contracts; no backend-internal dependency |
 
 Calculation parameters, graph, registry and recovery remain internal modules of Calculation. Allocation/reservations/valuation
@@ -129,7 +128,7 @@ termination, child failures and interrupted durable boundaries. Role/permission 
 
 前端位于 `packages/frontend`，交易语义归 [Runtime](../crates/runtime/README.md)。冻结回放通过 `OnlyAlphaRuntime::backtest` 进入同一交易主循环。行情、因子、策略和经济组件按各自公开接口装配。
 
-网关协议定义位于 `contracts/gateway/`，Rust 绑定归 `crates/calculation-bridge`。旧 Backend 的服务端、Worker、Python SDK 和随包资源已退役。正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
+旧 Backend 的服务端、私有算法客户端、Python SDK、随包资源和 Gateway v1 协议已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
 Use one authoritative dependency description per actual installation closure; package metadata and deployment
 must agree. Do not resolve latest packages on startup or use the host venv/node_modules as container dependencies.
 

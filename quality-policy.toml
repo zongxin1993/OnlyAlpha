@@ -2,5 +2,5 @@ schema_version = 3
 coverage_mode = "manual"
 
 [quality]
-required_gates = ["unit-tests", "openapi-contract", "gateway-protocol"]
+required_gates = ["unit-tests", "openapi-contract"]
 event_lane_gates = []

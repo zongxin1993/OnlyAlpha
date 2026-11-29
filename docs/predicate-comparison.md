@@ -86,7 +86,7 @@ added. Exact old native artifacts and all historical work/Generation facts remai
 binary with the current V4 service yields UNAVAILABLE, without substitution or rebinding. Diagnostic observations are not persisted
 as formal facts, so no stored-history transformation is introduced.
 
-The Gateway protobuf remains the sole cross-node/plugin protocol; this local diagnostic frame does not implement R4.
+The local diagnostic frame is scoped to this comparison tool. L4 plugins use an explicitly versioned cross-process contract.
 
 
 [Python's integer conversion limit](https://docs.python.org/3.12/library/stdtypes.html#integer-string-conversion-length-limitation)

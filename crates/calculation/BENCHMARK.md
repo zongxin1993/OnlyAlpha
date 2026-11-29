@@ -34,11 +34,11 @@ Criterion为每case至少10个原始样本；表中使用Criterion的median估�
 
 ## 原生算子适配基准
 
-`cargo bench --frozen --offline -p onlyalpha-calculation --bench native_operator`。`rolling_mean` 和 `delay` 都绑定 20 期窗口，按 16、128、740 个样本测量 `OperatorStream::push`。每组在计时前核对检查点恢复，计时外创建流实例。迁移前的口径与实测数据见[原生算子历史基准](../calculation-bridge/BENCHMARK.md)。
+`cargo bench --frozen --offline -p onlyalpha-calculation --bench native_operator`。`rolling_mean` 和 `delay` 都绑定 20 期窗口，按 16、128、740 个样本测量 `OperatorStream::push`。每组在计时前核对检查点恢复，计时外创建流实例。迁移前的口径与实测数据见[原生算子历史基准](BENCHMARK-native-operator-history.md)。
 
-## typed 因子程序基准
+## 旧 JSON 因子程序历史基准
 
-`cargo bench --frozen --offline -p onlyalpha-calculation --bench workload -- factor_program`。每 case 使用 1024 行、前 512 行每 97 行一个 null、后 512 行连续有效值，rolling_mean 窗口 2／64／256；decode 与 bind 按次计时，batch 与 event 按行计时，另测四个独立实例。前置断言逐点比较 batch/event，并要求每档实际出现非缺值输出；程序、实际输入、输出摘要随原始日志保留。AST 次数为 0：本库不含 Python 或源码解析。
+原 `workload` 基准的 `factor_program` 组随 Rust JSON 因子解释器退役。每 case 使用 1024 行、前 512 行每 97 行一个 null、后 512 行连续有效值，rolling_mean 窗口 2／64／256；decode 与 bind 按次计时，batch 与 event 按行计时，另测四个独立实例。前置断言逐点比较 batch/event，并要求每档实际出现非缺值输出；程序、实际输入、输出摘要随原始日志保留。AST 次数为 0：该基准未调用历史 Python 编译器。
 
 decode 包含有界 JSON 解析及完整类型／资源校验；bind 包含精确参数与窗口预算；batch 包含实例创建和输出收集；event 的实例创建在 iter_batched 准备阶段，step 的状态候选、完整检查、输出构造均计入计时。四实例按实际四倍行数计算吞吐。窗口实现沿用原语，不改变数值、校验或算法。
 

@@ -313,44 +313,31 @@ writer/reader, a history migration, a Runtime Generation or an execution/readine
 full Python-module equivalence, product activation or scientific Evidence from these common semantic vectors. Actual promotion
 requires the existing exact consumer/history and Runtime admission gates. See the [design](superpowers/specs/2026-10-18-rust-calculation-foundation-design.md).
 
-### Scoped Calculation execution and managed Python worker
+### Calculation 的作用域与执行游标
 
 `calculation/src/execution.rs` owns exact execution bindings, ordered prepared batches and a cursor committed only by complete
 matching receipts. It has no Domain, process, plugin or transport dependency and never infers algorithm readiness. Six exact
 fingerprints bind generation, worker artifact, component Definition3, native Definition2, native implementation and input context;
 instance scope is explicit. These identity domains remain distinct.
 
-策略状态、谓词、结果和检查点核验由 [Rust 策略库](../crates/strategy/README.md)负责。原 Backend 的 Python 子进程技术探针和协议投影生成流程已退役。Gateway 消息保留在[版本化协议目录](../contracts/gateway/v1/)，当前 CI 运行[仓库 Rust 库单测](../scripts/unit_tests.py)。
+策略状态、谓词、结果和检查点核验由 [Rust 策略库](../crates/strategy/README.md)负责。原 Backend 的 Python 子进程技术探针及 Gateway v1 协议投影已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。当前 CI 运行[仓库 Rust 库单测](../scripts/unit_tests.py)。
 
 ### Scoped state and readiness
 
-Python `indicator/{registry,pipeline}.py` and `cluster/pipeline.py` provide the current reference behavior. Rust
-`calculation/src/state.rs` owns per-instance committed cursor/output state; `readiness.rs` owns the pure current-position and
-explicit dependency barrier. These stay within Calculation, with no Domain, Runtime, plugin, clock or transport imports.
-The worker client consumes these types; it does not maintain a second mutable cursor. Rust distinguishes current-ready,
-stale, missing and uncertain outcomes instead of copying Python's ready-only dependency check. This is not complete Factor or
-Cluster execution parity. Independent `test-data/calculation/state-v1.jsonl` values are checked through Python SMA and Rust state.
-
-The Rust client checkpoint envelope is schema2 and pairs its pure state with the unchanged native worker checkpoint. Its exact
-external digest, nested binding/cursor/output validation, fresh-only replacement and actual process continuation are component
-proof, not historical migration, durable service restart/upgrade or official Runtime admission. Refer to the
-[registry boundary](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary) and
-[state design](superpowers/specs/2026-10-18-rust-calculation-state-design.md).
+`crates/calculation/src/state.rs` 保存各实例已提交的执行游标和输出状态，`readiness.rs` 根据调用方指定的精确输入位置判断依赖是否就绪。两者区分当前可用、过期、缺失和不确定状态。原算法客户端的检查点封装和进程续跑属于[历史设计](superpowers/specs/2026-10-18-rust-calculation-state-design.md)。现行边界见[指标注册表](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary)。
 
 ### Composed MarketData preparation
 
 The pipeline in `crates/market-data/` composes State and Delivery and depends on Domain, Calculation and Construction.
-It owns deterministic preparation ordering and composed component recovery, not another copy of lower-level semantics. The
-managed calculation worker implements its port in Infrastructure, keeping interpreter/process/deadline/timing effects outside
-Kernel. Explicit `NoCalculations` is a declared program, not automatic fallback. The public Construction/State/Delivery reexports
+It owns deterministic preparation ordering and composed component recovery through the supplied calculation port. Explicit `NoCalculations` is a declared program, not automatic fallback. The public Construction/State/Delivery reexports
 refer to the same canonical types and do not create wrappers or duplicate records. Source/artifact identity, scoped expectations,
 actual pure-consumer receipts and fresh atomic restore are specified in the owning
 [Pipeline Contract](market_data_pipeline.md#rust-composed-preparation-boundary). Independent offline builds include only this
-admitted semantic closure; the worker closure adds its existing Gateway protocol and process Infrastructure.
+admitted semantic closure.
 
 ## Strategy decision responsibility map
 
-`crates/strategy` 负责 Revision2、精确的执行程序、确定性图计算、readiness、策略决策与组件恢复。[计算库](../crates/calculation/README.md)提供原生计算适配器，[计算桥](../crates/calculation-bridge/README.md)提供协议和策略节点适配器，交易任务通过 [Runtime](../crates/runtime/README.md) 装配。原产品 Worker 与 Python 算法执行器已退役。
+`crates/strategy` 负责 Revision2、精确的执行程序、确定性图计算、readiness、策略决策与组件恢复。策略库的 [`ProgramNodes`](../crates/strategy/src/program_nodes.rs) 将[计算库](../crates/calculation/README.md)的原生计算适配器接入节点端口，交易任务通过 [Runtime](../crates/runtime/README.md) 装配。
 
 Audit corrections include withdrawing the entire owner after a possibly partial node update, fresh atomic restore, and rejecting stale
 upstream readiness. The Python reference is preserved for classified comparison, not reproduced when those audited behaviors are defective.

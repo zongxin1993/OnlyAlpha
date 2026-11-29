@@ -24,7 +24,7 @@ producer；不存在的 CROSS_SECTION TRADING capability 必须明确拒绝，�
 checkpoint schema2 通过 `program_fingerprint` 绑定 owner 已持有的 exact immutable Program，保留完整 input prefix、accepted observation/outcome、每个节点 cursor/receipt/native state 与成功确认时保存的 state fingerprint；恢复先核对原 Program，再创建完整 fresh
 candidate，再原子替换。失败候选不得改变 receiver。外部保留的 expected digest 是信任根，派生 manifest 不是认证签名。schema1 checkpoint 保留原 inline Program 的 exact reader、canonical bytes 和 hash 解释，不转换为 schema2；新 capture 只使用 schema2。恢复不查询 current/latest Program，不改变 Strategy Revision identity，不删除任何节点状态、输入身份或历史。
 
-原生 Predicate 和 Operator 适配器由[计算库](../crates/calculation/README.md)提供，计算桥的 [`ProgramNodes`](../crates/calculation-bridge/src/program_nodes.rs) 将其接入现有策略 `NodePort`。Rust owner 按 Definition、实际实现指纹、端口和状态能力核对节点，以声明的预热期判定 readiness。原 Backend 的节点 Worker 与 Python 因子 SDK 已退役。算子语义见[内置算子、指标与因子表达](repository-product-architecture.md#内置算子指标与因子表达)。
+策略库的 [`ProgramNodes`](../crates/strategy/src/program_nodes.rs) 将计算库的原生算子和谓词接入 `NodePort`。策略库按 Definition、实际实现指纹、端口和状态能力核对节点，按声明的预热期判定就绪状态。声明式因子表达式由 [`FactorExpr`](../crates/calculation/src/factor_expr/mod.rs) 编译，经向量或事件内核执行。算子语义见[内置算子、指标与因子表达](repository-product-architecture.md#内置算子指标与因子表达)。
 
 [有限回测入口](../crates/runtime/src/trading/backtest/playback.rs)接收冻结行情和调用方提供的策略执行器，启动时核对输入、程序与修订的指纹，并校验投资域和行情语义。当前有限回测使用单标的输入。策略执行器按标的隔离节点状态；其检查点只覆盖对应程序的决策与节点状态。
 

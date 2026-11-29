@@ -23,8 +23,7 @@ constructing evidence.
 Coverage mode is `manual`. Coverage commands, thresholds, pytest-cov and evidence outputs remain supported, and an invoked coverage run
 below threshold fails. Coverage is not mandatory in regular GitHub CI or Final-SHA Certification.
 
-The `gateway-protocol` gate exclusively owns immutable Git-history evidence, runs with full history and is mandatory in both quality and
-Final-SHA verdicts. Generic current-tree lanes exclude `historical_git` tests.
+The `gateway-protocol` gate originally owned immutable Git-history evidence and ran with full history. [ADR 0153](0153-retire-gateway-v1.md) retires this Gateway v1 gate. Generic current-tree lanes exclude `historical_git` tests.
 
 Root pytest `testpaths` and root mypy `files` are the canonical broad discovery surfaces. `scripts/test_suite.py` derives workspace test paths
 from root configuration and owns the reusable static command sequence. Package-local mypy remains only for packages with distinct configs.

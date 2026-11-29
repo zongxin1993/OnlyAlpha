@@ -1,8 +1,6 @@
 #[path = "support/memory_signal.rs"]
 mod support;
-use onlyalpha_calculation_bridge::ProgramNodes;
-use onlyalpha_strategy::ResearchRun;
-use onlyalpha_strategy::{NodeFailure, NodePort, NodeRequest};
+use onlyalpha_strategy::{NodeFailure, NodePort, NodeRequest, ProgramNodes, ResearchRun};
 use serde_json::Value;
 struct UnavailableFinalState(ProgramNodes, bool);
 impl NodePort for UnavailableFinalState {
@@ -26,7 +24,7 @@ impl NodePort for UnavailableFinalState {
     }
 }
 #[test]
-fn same_private_program_and_graph_have_exact_batch_event_raw_signals() {
+fn native_operator_graph_has_exact_finite_and_event_raw_signals() {
     let rows = ["1.00", "3.00", "5.00", "1.00", "0.00"]
         .iter()
         .enumerate()
@@ -64,10 +62,11 @@ fn actual_values_cannot_complete_when_the_final_owner_state_is_unavailable() {
     assert!(ResearchRun::new(executor, rows).unwrap().run().is_err());
 }
 #[test]
-fn original_native_program_checkpoint_restores_exactly_and_missing_window_is_rejected() {
+fn native_program_checkpoint_restores_and_rejects_wrong_window_or_receipt() {
     let mut executor = support::executor();
-    for i in 1..=3 {
-        let bar = support::bar(i, "3.00");
+    let mut earlier_checkpoint = Value::Null;
+    for (offset, price) in ["2.00", "4.00", "8.00"].iter().enumerate() {
+        let bar = support::bar(offset as u64 + 1, price);
         executor
             .process(
                 &bar,
@@ -75,6 +74,9 @@ fn original_native_program_checkpoint_restores_exactly_and_missing_window_is_rej
                 &"d".repeat(64),
             )
             .unwrap();
+        if offset == 1 {
+            earlier_checkpoint = executor.capture_checkpoint().unwrap();
+        }
     }
     let checkpoint = executor.capture_checkpoint().unwrap();
     let bytes = checkpoint.to_string().into_bytes();
@@ -93,23 +95,35 @@ fn original_native_program_checkpoint_restores_exactly_and_missing_window_is_rej
             .unwrap()
             .to_record()
     );
-    let mut missing = checkpoint;
-    let node = missing["port"]["nodes"]
-        .as_array_mut()
+    let (_, nodes) = support::parts();
+    let port = &checkpoint["port"];
+    nodes.restore_candidate(port).unwrap();
+    let index = port["nodes"]
+        .as_array()
         .unwrap()
-        .iter_mut()
-        .find(|r| r[1]["plugin_state"]["definition"]["kind"] == "FACTOR")
+        .iter()
+        .position(|row| row[1]["plugin_state"]["definition"]["kind"] == "INDICATOR")
         .unwrap();
-    node[1]["plugin_state"]["state"] = Value::Null;
-    node[1]["state_fingerprint"] = serde_json::json!(onlyalpha_strategy::record_fingerprint(
-        &node[1]["plugin_state"]
-    ));
-    let bytes = missing.to_string().into_bytes();
-    assert!(
-        executor
-            .restored_candidate(&bytes, &onlyalpha_strategy::record_fingerprint(&missing))
-            .is_err()
+    let earlier = earlier_checkpoint["port"]["nodes"][index][1]["plugin_state"]["state"].clone();
+    assert_eq!(
+        earlier["checkpoint"]["windows"]["value"],
+        serde_json::json!(["2", "4"])
     );
+    let mut short = port["nodes"][index][1]["plugin_state"]["state"].clone();
+    short["checkpoint"]["windows"]["value"] = serde_json::json!(["8"]);
+    for (case, state) in [
+        ("missing", Value::Null),
+        ("short", short),
+        ("earlier", earlier),
+    ] {
+        let mut invalid = port.clone();
+        let node = &mut invalid["nodes"][index][1];
+        node["plugin_state"]["state"] = state;
+        node["state_fingerprint"] = serde_json::json!(onlyalpha_strategy::record_fingerprint(
+            &node["plugin_state"]
+        ));
+        assert!(nodes.restore_candidate(&invalid).is_err(), "{case}");
+    }
 }
 
 #[test]

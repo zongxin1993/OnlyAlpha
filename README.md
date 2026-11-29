@@ -154,7 +154,7 @@ Task Contract
 
 - [质量工作流](.github/workflows/quality.yml)在面向 `master` 的拉取请求、推送到 `master` 或手动触发时运行 `unit-tests`。[`quality-policy.toml`](quality-policy.toml) 是门禁声明，实际执行的作业以工作流为准。
 - [`scripts/unit_tests.py`](scripts/unit_tests.py)：仓库唯一的单元测试脚本，运行 `crates/` 下的 Rust 模块自测；
-- [版本化产品契约](contracts/product-api/v2/) 和 [网关契约](contracts/gateway/v1/) 分别定义产品与外部网关边界。
+- [版本化产品契约](contracts/product-api/v2/)定义产品边界。券商和数据源的跨进程交互遵循 [L4 插件边界](docs/plugin-capabilities.md#接口和实际装配)。
 
 不使用 Exact-SHA / Final-SHA 工程认证，不维护每个 Increment 的 VERIFIED/READY/COMPLETE 状态，不在仓库保存每步质量/审计/closure 报告。
 
