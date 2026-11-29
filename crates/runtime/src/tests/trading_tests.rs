@@ -141,7 +141,7 @@ impl StrategyPort for Foreign {
     ) -> Result<Vec<OrderIntent>> {
         Ok(vec![
             OrderIntent::new(
-                instrument("999999.XSHG"),
+                instrument("000001.XSHE"),
                 OnlyOrderSide::Sell,
                 OnlyOrderType::Market,
                 dom("1"),
@@ -161,6 +161,7 @@ struct RecordingBook {
     submissions: Vec<String>,
     observations: Vec<onlyalpha_broker::Fact>,
     observation_error: Option<Error>,
+    fail_submission_at: Option<usize>,
 }
 
 impl RecordingBook {
@@ -171,6 +172,7 @@ impl RecordingBook {
             submissions: Vec::new(),
             observations: Vec::new(),
             observation_error: None,
+            fail_submission_at: None,
         }
     }
 }
@@ -197,6 +199,9 @@ impl ExecutionPort for RecordingBook {
             intent.quantity(),
             price
         ));
+        if self.fail_submission_at == Some(self.submissions.len()) {
+            return Err(error("TEST_SUBMISSION_UNKNOWN"));
+        }
         Ok(vec![
             json!({"dispatch_received": self.received, "venue": self.venue}),
         ])
@@ -707,8 +712,13 @@ fn a_failed_event_rolls_the_factor_state_back() {
     let mut engine = trading_engine("Mean($close, 2)");
     let mut book = RecordingBook::new("memory", false);
     engine.advance(&bars[0], Some(&Quiet), &mut book).unwrap();
-    // 两条因子列都已推进之后才因外部意图失败，状态必须回到本事件之前。
-    assert!(engine.advance(&bars[1], Some(&Foreign), &mut book).is_err());
+    assert_eq!(
+        engine
+            .advance(&bars[1], Some(&Foreign), &mut book)
+            .unwrap_err(),
+        Error("TRADING_INTENT_INSTRUMENT_MISMATCH".into())
+    );
+    assert!(book.submissions.is_empty());
     assert_eq!(engine.events(), 1);
     assert_eq!(engine.timestamp(), Some(&timestamp(1)));
 
@@ -718,6 +728,82 @@ fn a_failed_event_rolls_the_factor_state_back() {
     let reference = clean.advance(&bars[1], Some(&Quiet), &mut book).unwrap();
     assert_eq!(failed.values(), reference.values());
     assert_eq!(clean.events(), 2);
+}
+
+#[test]
+fn submission_failure_stops_new_orders_and_preserves_venue_observation() {
+    let market = |at| {
+        TradingEvent::Market(bar(
+            at,
+            &[
+                ("CCC.X", &[("close", "3")]),
+                ("AAA.X", &[("close", "1")]),
+                ("BBB.X", &[("close", "2")]),
+            ],
+        ))
+    };
+    let mut engine = TradingEngine::new(
+        vec![
+            instrument("CCC.X"),
+            instrument("BBB.X"),
+            instrument("AAA.X"),
+        ],
+        vec![NamedFactorExpr::compile("price", "$close").unwrap()],
+    )
+    .unwrap();
+    let strategy = Momentum {
+        threshold: dom("0"),
+    };
+    let mut book = RecordingBook::new("gateway", true);
+    engine.handle_event(&market(1), &Quiet, &mut book).unwrap();
+    let checkpoint = engine.checkpoint();
+    let failed_bar = market(2);
+    let mut source = LiveStream {
+        events: [failed_bar.clone(), market(3)].into(),
+    };
+    book.fail_submission_at = Some(2);
+
+    let failure = engine
+        .run(&mut source, &strategy, &mut book, |_, _| {
+            panic!("unexpected market outcome")
+        })
+        .unwrap_err();
+    assert!(
+        matches!(failure, TradingRunError::Processing { event, error: cause }
+        if matches!(event.as_ref(), TradingEvent::Market(bar) if bar.timestamp() == &timestamp(2))
+            && cause == error("TEST_SUBMISSION_UNKNOWN"))
+    );
+    assert_eq!(
+        book.submissions,
+        ["AAA.X BUY 100 @ 10.5", "BBB.X BUY 100 @ 10.5"]
+    );
+    assert_eq!(engine.checkpoint(), checkpoint);
+    assert_eq!(source.events.len(), 1);
+
+    engine.restore_checkpoint(&checkpoint).unwrap();
+    let blocked = error("TRADING_SUBMISSION_RECOVERY_REQUIRED");
+    assert_eq!(
+        engine
+            .handle_event(&failed_bar, &strategy, &mut book)
+            .unwrap_err(),
+        blocked
+    );
+    let fact = accepted_event("gateway");
+    source.events.push_front(TradingEvent::Venue(fact.clone()));
+    let failure = engine
+        .run(&mut source, &strategy, &mut book, |_, outcome| {
+            assert!(matches!(outcome, EventOutcome::VenueObserved));
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        matches!(failure, TradingRunError::Processing { event, error: cause }
+        if matches!(event.as_ref(), TradingEvent::Market(bar) if bar.timestamp() == &timestamp(3))
+            && cause == blocked)
+    );
+    assert_eq!(book.observations, [fact]);
+    assert_eq!(book.submissions.len(), 2);
+    assert_eq!(engine.checkpoint(), checkpoint);
 }
 
 #[test]

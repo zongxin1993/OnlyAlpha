@@ -296,6 +296,7 @@ pub trait StrategyPort {
 /// 同一份意图重复提交时按事实身份幂等，不得产生第二笔外部成交。
 pub trait ExecutionPort {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
+    /// 报错时原命令可能已经持久准入或派发，调用方须按原身份核对结果。
     fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Vec<Value>>;
     /// 由执行方核对范围、关联、重复与冲突；观察成功本身不证明成交。
     fn observe_venue(&mut self, fact: &onlyalpha_broker::Fact) -> Result<()>;
@@ -353,6 +354,7 @@ pub struct TradingEngine {
     instruments: Vec<OnlyInstrumentId>,
     factors: Vec<BoundFactor>,
     timestamp: Option<OnlyTimestamp>,
+    submission_failed: bool,
 }
 
 impl TradingEngine {
@@ -385,6 +387,7 @@ impl TradingEngine {
             instruments,
             factors: bound,
             timestamp: None,
+            submission_failed: false,
         })
     }
 
@@ -463,6 +466,9 @@ impl TradingEngine {
     }
 
     fn validate_bar(&self, bar: &MarketBar) -> Result<()> {
+        if self.submission_failed {
+            return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
+        }
         if bar.instruments() != self.instruments {
             return Err(error("TRADING_SCHEMA_MISMATCH"));
         }
@@ -510,11 +516,19 @@ impl TradingEngine {
                     if intent.instrument() != instrument {
                         return Err(error("TRADING_INTENT_INSTRUMENT_MISMATCH"));
                     }
-                    facts.extend(execution.submit(&intent, bar.timestamp())?);
                     intents.push(StrategyDecision {
                         instrument: instrument.clone(),
                         intent,
                     });
+                }
+            }
+        }
+        for decision in &intents {
+            match execution.submit(decision.intent(), bar.timestamp()) {
+                Ok(submitted) => facts.extend(submitted),
+                Err(failure) => {
+                    self.submission_failed = true;
+                    return Err(failure);
                 }
             }
         }
