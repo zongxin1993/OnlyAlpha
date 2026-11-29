@@ -1,12 +1,8 @@
 //! Supplied algorithm transport and reusable calculation adapters. No official Runtime admission.
 mod process;
 pub use process::{
-    Cancellation, ProcessControl, ProcessState, Result, Worker, WorkerConnector, WorkerError,
-    serve_chart,
+    Cancellation, ProcessControl, ProcessState, Result, Worker, WorkerError, serve_chart,
 };
-
-mod strategy_adapter;
-pub use strategy_adapter::StrategyNodes;
 
 mod program_definition;
 mod program_nodes;

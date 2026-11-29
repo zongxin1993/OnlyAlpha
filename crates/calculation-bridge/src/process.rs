@@ -45,31 +45,6 @@ pub trait ProcessControl: Send + Sync {
     fn state(&self) -> ProcessState;
     fn terminate(&self, recover: bool) -> Result<()>;
 }
-/// Recreates only an explicitly bound transport for checkpoint candidate recovery.
-/// This interface grants no Generation admission or work retry authority.
-pub trait WorkerConnector: Send + Sync {
-    fn connect(
-        &self,
-        generation: String,
-        artifact: String,
-        hosted: bool,
-        deadline: Duration,
-    ) -> Result<Worker>;
-}
-/// Validate the supplied port before an adapter constructs any canonical binding.
-pub(crate) fn connect_exact(
-    connector: &dyn WorkerConnector,
-    generation: &str,
-    artifact: &str,
-    hosted: bool,
-    deadline: Duration,
-) -> Result<Worker> {
-    let worker = connector.connect(generation.into(), artifact.into(), hosted, deadline)?;
-    if worker.binding() != (generation, artifact) {
-        return Err(WorkerError::Invalid);
-    }
-    Ok(worker)
-}
 #[derive(Clone)]
 pub struct Cancellation {
     socket: Arc<UnixStream>,
@@ -221,7 +196,7 @@ impl Worker {
             cancelled: self.cancelled.clone(),
         })
     }
-    pub(crate) fn poison<T>(&mut self, reason: &'static str) -> Result<T> {
+    fn poison<T>(&mut self, reason: &'static str) -> Result<T> {
         self.poisoned = true;
         let _ = self.socket.shutdown(Shutdown::Both);
         let _ = self.control.terminate(false);
@@ -469,68 +444,21 @@ mod binding_tests {
             Ok(())
         }
     }
-    struct Connector {
-        generation: String,
-        artifact: String,
-        joined: Arc<AtomicBool>,
-    }
-    impl WorkerConnector for Connector {
-        fn connect(&self, _: String, _: String, _: bool, _: Duration) -> Result<Worker> {
-            let (socket, _peer) = UnixStream::pair().unwrap();
-            Worker::from_stream(
-                socket,
-                self.generation.clone(),
-                self.artifact.clone(),
-                Arc::new(Control(self.joined.clone())),
-                MAX_FRAME,
-            )
-        }
-    }
     #[test]
-    fn substituted_valid_generation_or_artifact_is_rejected_and_closed_before_use() {
-        for (generation, artifact) in [
-            ("c".repeat(64), "b".repeat(64)),
-            ("a".repeat(64), "c".repeat(64)),
-        ] {
-            let joined = Arc::new(AtomicBool::new(false));
-            let connector = Connector {
-                generation,
-                artifact,
-                joined: joined.clone(),
-            };
-            assert!(matches!(
-                connect_exact(
-                    &connector,
-                    &"a".repeat(64),
-                    &"b".repeat(64),
-                    false,
-                    Duration::from_secs(1)
-                ),
-                Err(WorkerError::Invalid)
-            ));
-            assert!(joined.load(Ordering::SeqCst));
-        }
-    }
-    #[test]
-    fn matching_connector_retains_its_lifecycle_until_consumer_drop() {
+    fn worker_retains_its_binding_and_terminates_on_drop() {
         let joined = Arc::new(AtomicBool::new(false));
-        let connector = Connector {
-            generation: "a".repeat(64),
-            artifact: "b".repeat(64),
-            joined: joined.clone(),
-        };
-        let worker = connect_exact(
-            &connector,
-            &connector.generation,
-            &connector.artifact,
-            true,
-            Duration::from_secs(1),
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let generation = "a".repeat(64);
+        let artifact = "b".repeat(64);
+        let worker = Worker::from_stream(
+            socket,
+            generation.clone(),
+            artifact.clone(),
+            Arc::new(Control(joined.clone())),
+            MAX_FRAME,
         )
         .unwrap();
-        assert_eq!(
-            worker.binding(),
-            (connector.generation.as_str(), connector.artifact.as_str())
-        );
+        assert_eq!(worker.binding(), (generation.as_str(), artifact.as_str()));
         assert!(!joined.load(Ordering::SeqCst));
         drop(worker);
         assert!(joined.load(Ordering::SeqCst));
