@@ -170,7 +170,7 @@ declare a module migrated or authorize deletion by directory name.
 禁止以二进制浮点或运算重排改变结果，也不得据此修改资金、数量或 Ledger 的所属精度。截面算子要求调用方证明同一
 事件时刻的完整规范平面，时间序列不能冒充截面。
 
-已注册算子的定义、实现清单与执行工件绑定见[计算桥](../crates/calculation-bridge/README.md)。正式运行必须核实宿主提供的工件身份。旧 Python AST 因子接口的历史背景见 [factor-program.md](factor-program.md)。
+已注册算子的定义、实现清单与执行工件绑定见[计算库](../crates/calculation/README.md#原生计算适配器)。正式运行必须核实宿主提供的工件身份。旧 Python AST 因子接口的历史背景见 [factor-program.md](factor-program.md)。
 
 ## Research／回测存储与信号边界演进
 

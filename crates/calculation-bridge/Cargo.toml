@@ -9,8 +9,6 @@ path = "src/lib.rs"
 [lints]
 workspace = true
 [dependencies]
-onlyalpha-operators = { path = "../operators" }
-onlyalpha-predicates = { path = "../predicates" }
 onlyalpha-strategy = { path = "../strategy" }
 onlyalpha-calculation = { path = "../calculation" }
 onlyalpha-domain = { path = "../domain" }
@@ -29,9 +27,4 @@ path = "src/codegen.rs"
 required-features = ["codegen"]
 
 [dev-dependencies]
-criterion = { workspace = true }
 onlyalpha-market-data-construction = { path = "../market-data-construction" }
-
-[[bench]]
-name = "workload"
-harness = false

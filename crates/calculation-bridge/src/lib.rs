@@ -1,18 +1,11 @@
-//! Supplied algorithm transport and reusable calculation adapters. No official Runtime admission.
+//! Gateway bindings, algorithm transport and the native strategy node adapter.
 mod process;
 pub use process::{
     Cancellation, ProcessControl, ProcessState, Result, Worker, WorkerError, serve_chart,
 };
 
-mod program_definition;
 mod program_nodes;
-pub use program_definition::ProgramCalculation;
 pub use program_nodes::{ProgramFactor, ProgramNodes};
-
-mod implementation_artifact;
-pub use implementation_artifact::ImplementationArtifact;
-
-pub mod native_predicates;
 
 pub mod protocol;
 
@@ -24,5 +17,3 @@ pub fn fingerprint(raw: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
-
-pub mod native_operators;

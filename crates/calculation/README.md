@@ -9,9 +9,7 @@
 
 ## 边界与依赖
 
-不实现具体算法、不管理进程传输、不授予正式 Runtime 准入；内部 Definition 与 product 线协议读取模型分别管理。
-
-依赖 `onlyalpha-operators` 的纯 Rust 数值原语；不依赖 Python、数据库或后端权限。
+计算定义与执行绑定沿用本库契约，具体算法由 `onlyalpha-operators` 和 `onlyalpha-predicates` 提供。进程传输和正式 Runtime 准入由宿主负责。内部 Definition 与 product 线协议读取模型分别管理。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -34,9 +32,22 @@ pub use state::{
 pub mod product;
 pub mod program;
 pub mod factor_expr;
+pub mod native_operators;
+pub mod native_predicates;
+pub use implementation_artifact::ImplementationArtifact;
+pub use program_definition::ProgramCalculation;
 ```
 
 库根直接声明：`CalculationError`、`Result`。
+
+### 原生计算适配器
+
+- [`OperatorCalculation`、`OperatorStream`](src/native_operators.rs) 按注册表类型、版本和参数解析计算定义、生成目录与实现清单，支持批量求值及逐点推进。标量交易端口支持时序算子，截面算子要求完整截面输入。滚动分位数要求正整数 `period` 和 `[0, 1]` 内的十进制 `quantile`。递推平滑 `sma` 要求 `1 ≤ weight ≤ period`。`regression_residual3` 至少需要 5 期，`conditional_beta` 至少需要 2 期，`cum_product_if` 按标的保存累计乘积。流检查点绑定包含规范参数的定义指纹。
+- [`PredicateCalculation`](src/native_predicates.rs) 按精确类型和版本解析十进制比较、可空布尔表达式和信号终端，生成对应定义与实现清单。端口或类型不匹配时拒绝，终端的缺值由策略决定如何处理。
+- [`ProgramCalculation`](src/program_definition.rs) 根据已绑定参数的 `BoundProgram` 和元数据生成 `Definition`、`TypeDeclaration` 及批量／事件实现清单。输入输出类型与角色必须匹配，预热取自绑定后的实际窗口，数值策略为 Decimal28／Half Even／Q12。实现清单绑定泛化程序容器、API 与执行工件，精确参数证书由调用方另行绑定。
+- [`ImplementationArtifact`](src/implementation_artifact.rs) 使用发行目录内规范相对路径及 64 位小写十六进制 SHA-256 标记宿主核验的工件。非法输入返回 `IMPLEMENTATION_ARTIFACT_INVALID`。路径和字节摘要共同参与实现指纹。算子和谓词清单中的 `entrypoint_identity` 是参与哈希的稳定标识，独立于 Rust 导入路径。`native_operators::provider_record` 接收提供方内容版本和宿主发行名、发行版本。工件路径或字节变化需要新的提供方内容版本，仅更换发行来源可沿用原内容版本。
+
+宿主核对实际加载工件，并负责资产权限、READY 证据和发布准入。
 
 ### 声明式因子表达式与双模式执行器
 

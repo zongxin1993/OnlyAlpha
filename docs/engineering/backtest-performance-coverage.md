@@ -12,7 +12,7 @@
 | operators | Native Operator v2 十进制stream | benches/workload.rs：rolling_mean/delay 20窗口，16/128/740 samples | 使用实际algebra::Stream，非未被该回测使用的固定整数SMA |
 | calculation | scoped cursor/receipt 有序批处理 | benches/workload.rs：1/32/256 events | prepare+commit，精确工作量和revision断言 |
 | strategy | graph executor与checkpoint | benches/workload.rs：16/128/740 bars | 复用公开集成测试NodePort，单独测调度，不冒充真实私有Python因子成本 |
-| calculation-bridge | typed Calculation与native operator适配 | benches/workload.rs：stream push/restore | 实际rolling_mean/delay adapter；子进程／IPC 成本须待正式服务恢复后另测 |
+| calculation | 原生算子的计算适配 | [benches/native_operator.rs](../../crates/calculation/benches/native_operator.rs)，按样本计量 | 测量 `rolling_mean` 和 `delay` 的逐点推进，计时前核对状态恢复 |
 | market-data | 行情状态cache更新/恢复 | benches/workload.rs：16/128/740 actual bars | history_limit128，输入读取在外，状态候选创建在外 |
 | market-data-construction | Provider-native dependency graph校验/编译 | benches/workload.rs：1/8/32 graphs | 使用当前原始图，不声称执行了未使用的聚合算法 |
 | metadata-json | configuration/manifest/证据元数据身份 | benches/workload.rs：实际Bar元数据canonical fingerprint | byte吞吐，预算8MiB，完整canonical一致性预检 |

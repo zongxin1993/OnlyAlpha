@@ -1,9 +1,9 @@
 //! Shared integration construction using actual native Program/Operator/Predicate owners.
-use onlyalpha_calculation::{Definition, Graph, program::Program as Factor};
-use onlyalpha_calculation_bridge::{
-    ImplementationArtifact, ProgramFactor, ProgramNodes, native_operators::OperatorCalculation,
-    native_predicates::PredicateCalculation,
+use onlyalpha_calculation::{
+    Definition, Graph, ImplementationArtifact, native_operators::OperatorCalculation,
+    native_predicates::PredicateCalculation, program::Program as Factor,
 };
+use onlyalpha_calculation_bridge::{ProgramFactor, ProgramNodes};
 use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBar, time::OnlyTimestamp};
 use onlyalpha_strategy::{NodeDescriptor, Program, Revision, Scope, SignalBinding};
 use serde_json::{Value, json};

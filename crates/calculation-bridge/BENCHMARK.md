@@ -8,9 +8,9 @@
 
 输入解析及固定元数据准备在计时外，状态候选由 iter_batched 在计时外建立，循环体和其必须操作计入测量；输出被 black_box 消费。各 case 的断言先校验实际状态/结果。复用已有集成测试 support 时只使用其公开接口 fixture，不引入私有业务访问。首轮不声称 OS 冷缓存；批量循环的吞吐量不能作为单请求尾延迟。
 
-## 执行方法
+## 基准归属
 
-`cargo bench --frozen --offline -p onlyalpha-calculation-bridge --bench workload`，使用固定工具环境；有外部服务时走 onlyalpha-dev。保留原始 Criterion 样本、输入/结果身份、实际构建和环境；不兼容的输入输出禁止比较。
+原生算子基准入口已移至[计算库](../calculation/BENCHMARK.md#原生算子适配基准)。下文记录迁移前的基准口径及测量结果。
 
 ## 参考基线
 

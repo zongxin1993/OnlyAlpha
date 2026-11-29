@@ -1,9 +1,10 @@
 //! Pure declarations over a decoded program. PostgreSQL readiness and asset
 //! permissions remain the caller's responsibility; this module performs no I/O.
-use crate::ImplementationArtifact;
-use onlyalpha_calculation::{
+use crate::{
+    ImplementationArtifact,
     product::{Definition, TypeDeclaration},
     program::BoundProgram,
+    record::{hash, is_sha256},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -11,12 +12,6 @@ use std::sync::Arc;
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "NATIVE_FACTOR_DECLARATION_INVALID";
 const WORK: usize = 8 * 1024 * 1024;
-fn sha(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
 #[derive(Clone)]
 pub struct ProgramCalculation {
     definition: Definition,
@@ -34,7 +29,7 @@ impl ProgramCalculation {
         artifact: &ImplementationArtifact,
         bindings: &Value,
     ) -> Result<Self> {
-        if !sha(program_artifact) || metadata.to_string().len() > WORK {
+        if !is_sha256(program_artifact) || metadata.to_string().len() > WORK {
             return Err(INVALID);
         }
         let ir = program.program().record();
@@ -68,7 +63,7 @@ impl ProgramCalculation {
         let api = metadata["factor_api_contract_fingerprint"]
             .as_str()
             .ok_or(INVALID)?;
-        if !sha(api) || metadata["factor_api_version"] != 1 {
+        if !is_sha256(api) || metadata["factor_api_version"] != 1 {
             return Err(INVALID);
         }
         let result = Self {
@@ -137,7 +132,7 @@ impl ProgramCalculation {
         let r = self.definition.to_record();
         let (resources, bundle) = self.artifact.manifest_resources();
         let mut identity = json!({"domain":"onlyalpha.calculation.implementation","schema_version":1,"calculation_type_reference":{"kind":"FACTOR","type_id":r["type_id"],"semantic_version":r["semantic_version"]},"backend_kind":backend,"entrypoint_identity":if backend=="RESEARCH" {"onlyalpha_calculation.program:evaluate_batch"} else {"onlyalpha_calculation.program:ProgramInstance.step"},"implementation_bundle_fingerprint":bundle,"semantic_dependencies":self.dependencies});
-        let fp = onlyalpha_strategy::record_fingerprint(&identity);
+        let fp = hash(&identity);
         identity.as_object_mut().ok_or(INVALID)?.remove("domain");
         identity["resources"] = resources;
         identity["implementation_fingerprint"] = json!(fp);

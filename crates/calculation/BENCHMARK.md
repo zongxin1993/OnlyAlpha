@@ -32,6 +32,10 @@ Criterion为每case至少10个原始样本；表中使用Criterion的median估�
 
 仅覆盖上面列出的入口。错误/恢复/复杂度曲线按覆盖矩阵解释；未测功能不能宣称覆盖。无新 CI 性能门槛；p95 的解释受样本数限制。
 
+## 原生算子适配基准
+
+`cargo bench --frozen --offline -p onlyalpha-calculation --bench native_operator`。`rolling_mean` 和 `delay` 都绑定 20 期窗口，按 16、128、740 个样本测量 `OperatorStream::push`。每组在计时前核对检查点恢复，计时外创建流实例。迁移前的口径与实测数据见[原生算子历史基准](../calculation-bridge/BENCHMARK.md)。
+
 ## typed 因子程序基准
 
 `cargo bench --frozen --offline -p onlyalpha-calculation --bench workload -- factor_program`。每 case 使用 1024 行、前 512 行每 97 行一个 null、后 512 行连续有效值，rolling_mean 窗口 2／64／256；decode 与 bind 按次计时，batch 与 event 按行计时，另测四个独立实例。前置断言逐点比较 batch/event，并要求每档实际出现非缺值输出；程序、实际输入、输出摘要随原始日志保留。AST 次数为 0：本库不含 Python 或源码解析。
