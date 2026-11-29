@@ -13,7 +13,7 @@ use std::fmt;
 /// Formal versioned WIT contract package identifier (`contracts/wasm/v1/onlyalpha-plugin.wit`).
 pub const WIT_CONTRACT_VERSION: &str = "onlyalpha:plugin@1.0.0";
 /// Canonical host runtime ABI contract identifier recorded in frozen bindings.
-pub const HOST_RUNTIME_VERSION: &str = "onlyalpha-wasm-host/2.0.0";
+pub const HOST_RUNTIME_VERSION: &str = "onlyalpha-wasm-host/3.0.0";
 /// Canonical numeric policy required for extended operator plugins.
 pub const NUMERIC_POLICY: &str = onlyalpha_operators::registry::NUMERIC_POLICY;
 /// Maximum significant decimal digits allowed across the WASM ABI (`DECIMAL28_HALF_EVEN_Q12_V1`).

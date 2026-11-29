@@ -38,6 +38,14 @@ impl OnlyDecimal {
     pub fn fractional_precision(&self) -> i64 {
         self.number.as_bigint_and_exponent().1.max(0)
     }
+    pub fn to_bounded_plain_string(&self, precision: u64, max_scale: i64) -> Option<String> {
+        let normalized = self.number.normalized();
+        let (_, scale) = normalized.as_bigint_and_exponent();
+        let digits = normalized
+            .digits()
+            .checked_add(scale.min(0).unsigned_abs())?;
+        (scale <= max_scale && digits <= precision).then(|| normalized.to_plain_string())
+    }
     fn result(number: BigDecimal, negative_zero: bool) -> Result<Self, OnlyDomainError> {
         let (coefficient, scale) = number.as_bigint_and_exponent();
         let adjusted = coefficient.abs().to_str_radix(10).len() as i64 - scale - 1;

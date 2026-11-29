@@ -1,0 +1,147 @@
+package onlyalpha:strategy@2.0.0;
+
+interface callback {
+    type decimal-str = string;
+    type timestamp-ns = s64;
+
+    enum schedule {
+        instrument-bar-close,
+        portfolio-weekly-close,
+    }
+
+    record declaration {
+        schedule: schedule,
+        required-factors: list<string>,
+    }
+
+    record decision-time {
+        as-of: timestamp-ns,
+        visible-until: timestamp-ns,
+        calendar-version: string,
+    }
+
+    variant parameter {
+        integer(s64),
+        decimal(decimal-str),
+    }
+
+    record named-parameter {
+        name: string,
+        value: parameter,
+    }
+
+    enum missing-factor {
+        warmup,
+        missing-observation,
+        missing-input,
+    }
+
+    variant factor-value {
+        %value(decimal-str),
+        missing(missing-factor),
+    }
+
+    record named-factor {
+        name: string,
+        value: factor-value,
+    }
+
+    record position {
+        instrument-id: string,
+        quantity: decimal-str,
+        average-cost: option<decimal-str>,
+    }
+
+    record readonly-account {
+        timestamp-ns: timestamp-ns,
+        cash-available: decimal-str,
+        total-equity: decimal-str,
+    }
+
+    enum order-side {
+        buy,
+        sell,
+    }
+
+    enum open-order-status {
+        created,
+        submitted,
+        accepted,
+        partially-filled,
+        pending-cancel,
+        unknown,
+    }
+
+    record open-order {
+        request-id: string,
+        instrument-id: string,
+        side: order-side,
+        status: open-order-status,
+        filled-quantity: decimal-str,
+        remaining-quantity: option<decimal-str>,
+    }
+
+    record instrument-context {
+        time: decision-time,
+        instrument-id: string,
+        factors: list<named-factor>,
+        position: option<position>,
+        open-orders: list<open-order>,
+        account: readonly-account,
+        params: list<named-parameter>,
+    }
+
+    record candidate {
+        instrument-id: string,
+        factors: list<named-factor>,
+    }
+
+    record portfolio-context {
+        time: decision-time,
+        candidates: list<candidate>,
+        positions: list<position>,
+        open-orders: list<open-order>,
+        allocatable-equity: decimal-str,
+        account: readonly-account,
+        params: list<named-parameter>,
+    }
+
+    record target-quantity {
+        quantity: decimal-str,
+        reason: string,
+    }
+
+    variant instrument-decision {
+        hold(string),
+        target-quantity(target-quantity),
+    }
+
+    record target-weight {
+        instrument-id: string,
+        weight: decimal-str,
+    }
+
+    record target-weights {
+        /// 每行均计入输出预算，并且必须对应不同的当期候选标的。合法的零权重与省略等价。
+        weights: list<target-weight>,
+        reason: string,
+    }
+
+    variant portfolio-decision {
+        hold(string),
+        target-weights-unlisted-zero(target-weights),
+    }
+
+    record plugin-error {
+        code: string,
+        message: string,
+    }
+
+    metadata: func() -> declaration;
+    on-bar: func(context: instrument-context) -> result<instrument-decision, plugin-error>;
+    on-rebalance: func(context: portfolio-context) -> result<portfolio-decision, plugin-error>;
+}
+
+world callback-strategy {
+    export callback;
+}

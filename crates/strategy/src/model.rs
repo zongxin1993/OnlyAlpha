@@ -19,7 +19,10 @@ impl std::fmt::Display for StrategyError {
 impl std::error::Error for StrategyError {}
 pub type StrategyResult<T> = Result<T, StrategyError>;
 pub fn record_fingerprint(v: &Value) -> String {
-    Sha256::digest(v.to_string().as_bytes())
+    content_fingerprint(v.to_string().as_bytes())
+}
+pub(crate) fn content_fingerprint(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

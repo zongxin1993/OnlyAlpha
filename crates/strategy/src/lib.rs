@@ -1,4 +1,6 @@
-//! 按冻结的信号图执行策略决策并核验执行证据。
+//! 策略作者契约、冻结定义和执行证据。
+pub mod callback;
+pub mod definition;
 mod execution;
 mod finite;
 mod model;

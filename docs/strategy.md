@@ -6,6 +6,10 @@
 通过各自 owning Authority 完成。旧 callback/Context adapter 不定义另一套正式策略语义。Web 只提交正式 Command 和展示结果。
 同一 Revision 进入 BACKTEST / SIM / LIVE 时不得重定义语义。具体算法保留在注册的 Calculation TRADING Plugin 边界。
 
+## Rust 作者回调
+
+[`InstrumentStrategy` 和 `PortfolioStrategy`](../crates/strategy/src/callback.rs) 分别提供单标的收盘和组合周收盘回调。策略读取具名因子及只读交易状态，返回维持、目标总数量或目标权重表。[WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit) 为两种回调定义跨语言输入输出。[WASM 宿主](../crates/wasm-host/src/callback_plugin.rs) 核对组件摘要和声明，在独立 Store 执行每次调用。正式冻结修订需沿用现有策略身份核验。当前完整有限回测仍通过下述 `Executor` 执行。
+
 ## Rust decision component boundary
 
 `crates/strategy/` 是可独立构建的纯语义库，依赖 Domain、Calculation 与既有 MarketData Construction 值模型。

@@ -2,19 +2,23 @@
 
 ## 目的与职责
 
-定义策略修订、作用域、程序和节点端口，按行情驱动计算节点并输出策略决策及检查点。
+定义策略作者回调、只读上下文、目标决策和工件绑定。现有有限回测通过本库的信号图执行接口生成决策和检查点。
 
 本库是 `crates/` 下的 Rust 库，供其他库、后端或插件通过 Rust 公开接口复用。
 职责依据[仓库架构](../../docs/repository-product-architecture.md)和各语义所属契约；此说明不新增 Authority，也不替代正式契约。
 
 ## 边界与依赖
 
-本库接收调用方构造的信号图修订。产品宿主负责策略冻结发布和正式 Runtime 准入，账户持仓与订单派发由对应模块负责。
+本库接收调用方提供的回调定义及现行回测使用的信号图修订。产品宿主负责策略冻结发布和正式 Runtime 准入，账户持仓与订单派发由对应模块负责。
 
 直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-calculation`](../calculation/README.md)、[`onlyalpha-market-data-construction`](../market-data-construction/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
+
+[`callback`](src/callback.rs) 提供 `InstrumentStrategy::on_bar` 和 `PortfolioStrategy::on_rebalance`。上下文分别提供当前标的或该期候选截面、已绑定因子、策略归属持仓和未完结订单、账户摘要及冻结参数。宿主应从同一可见截止点取得上下文事实，并按回调契约统一顺序和十进制表示。单标的决策可维持或指定目标总数量。组合决策可维持或指定完整目标权重。`PortfolioDecision::target_weights_unlisted_zero` 接收当期候选集，校验提交的每个标的及权重后去掉零权重行。显式填零和省略目标等价，空表表示清仓。候选集内的并列值按标的 ID 排序。决策构造器统一目标数量和权重的十进制表示。未知因子别名及非法目标返回 `StrategyError`。
+
+[`StrategyDefinition`](src/definition.rs) 提供规范记录的构造及读回校验、工件 SHA-256 和回调声明比对。记录绑定 WIT 版本、触发范围、因子版本、参数、投资域、Bar 语义、交易日历和可见规则。通过 [WASM 宿主](../wasm-host/README.md#公开接口) 装载实际组件。正式冻结修订及 Run 准入由产品边界核验。
 
 [`SignalExecution`、`ResearchRun`、`CompletedResearch`](src/finite.rs)复用原 `Executor` 及 `Program`。共同信号输入只含行情、因子和显式参数；仓位、资金、风控与成交不进入信号计算。Research 的有限输入与 Backtest 的逐事件输入调用相同 `process`，保留交易过滤前的 eligibility／entry／exit 和完整图类型输出。
 
@@ -29,6 +33,8 @@ NodePort / NodeRequest 定义节点执行边界。`Revision::new` 核对投资�
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
+pub mod callback;
+pub mod definition;
 pub use execution::Executor;
 pub use finite::{CompletedResearch, ResearchRun, SignalExecution};
 pub use model::*;
@@ -43,7 +49,7 @@ Executor 保留每个标的的结果和失败状态，恢复先核对候选及�
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。
 
-当前没有独立 Cargo 示例目标；可从公开入口和所属测试查看调用方式。
+两份 Rust 作者示例通过库的公开接口表达[双均线目标数量](../../examples/strategy/moving_average_strategy.rs)和[每周动量前十目标权重](../../examples/strategy/weekly_momentum_top10.rs)。由宿主提供上下文。
 
 在仓库根目录执行：
 

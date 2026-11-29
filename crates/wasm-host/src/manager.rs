@@ -1,6 +1,7 @@
 //! Runtime hot-load / hot-unload manager for L3 WASM plugins with exact binding enforcement
 //! and deterministic linear-memory reclamation accounting.
 
+use crate::callback_plugin::{CallbackExecutionBinding, WasmCallbackStrategy};
 use crate::certification::{CertificationRequest, certify_extended_operator};
 use crate::config::{HostMetricsSnapshot, ResourceBudget, WasmHostEngine};
 use crate::contract::{
@@ -11,6 +12,7 @@ use crate::market_rule_plugin::WasmMarketRulePlugin;
 use crate::operator_plugin::{UnverifiedExtendedOperator, WasmExtendedOperator};
 use crate::sandbox::CompiledComponent;
 use crate::strategy_plugin::WasmStrategyPlugin;
+use onlyalpha_strategy::definition::StrategyDefinition;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -206,6 +208,23 @@ impl WasmPluginManager {
         guard.insert(plugin_id, LoadedEntry::Strategy(loaded.clone()));
         self.engine.metrics_handle().record_plugin_loaded();
         Ok(loaded)
+    }
+
+    /// 装载冻结回调策略前核对执行绑定。显式预算或管理器默认预算必须与绑定完全一致。
+    pub fn load_callback_strategy(
+        &self,
+        definition: StrategyDefinition,
+        binding: CallbackExecutionBinding,
+        wasm_bytes: &[u8],
+        budget: Option<ResourceBudget>,
+    ) -> Result<WasmCallbackStrategy> {
+        WasmCallbackStrategy::load(
+            Arc::clone(&self.engine),
+            definition,
+            binding,
+            wasm_bytes,
+            budget.unwrap_or(self.default_budget),
+        )
     }
 
     /// Hot-unloads a plugin from the active registry and drops the manager's compiled component
