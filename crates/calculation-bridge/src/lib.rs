@@ -7,9 +7,7 @@ pub use process::{
 mod program_definition;
 mod program_nodes;
 pub use program_definition::ProgramCalculation;
-mod strategy_preparation;
 pub use program_nodes::{ProgramFactor, ProgramNodes};
-pub use strategy_preparation::StrategyPreparation;
 
 mod implementation_artifact;
 pub use implementation_artifact::ImplementationArtifact;

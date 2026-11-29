@@ -12,7 +12,6 @@ workspace = true
 onlyalpha-operators = { path = "../operators" }
 onlyalpha-predicates = { path = "../predicates" }
 onlyalpha-strategy = { path = "../strategy" }
-onlyalpha-market-data = { path = "../market-data" }
 onlyalpha-calculation = { path = "../calculation" }
 onlyalpha-domain = { path = "../domain" }
 prost = { version = "=0.14.4" }
@@ -31,6 +30,7 @@ required-features = ["codegen"]
 
 [dev-dependencies]
 criterion = { workspace = true }
+onlyalpha-market-data-construction = { path = "../market-data-construction" }
 
 [[bench]]
 name = "workload"
