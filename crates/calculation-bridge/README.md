@@ -24,7 +24,7 @@
 
 [`ImplementationArtifact::new(relative_path, byte_sha256)`](src/implementation_artifact.rs) 接收宿主已核验的执行工件。路径使用 `/` 分隔，必须是规范相对路径，摘要为 64 位小写十六进制 SHA-256。非法输入返回 `IMPLEMENTATION_ARTIFACT_INVALID`。算子、谓词与因子程序把相同格式的资源记录写入实现清单，路径和字节摘要共同参与实现指纹计算。`native_operators::provider_record(artifact, provider_version, distribution_name, distribution_version)` 将提供方指定的内容版本写入 `manifest.provider_version`，将宿主发行名和发行版本写入 `manifest.source`。工件迁址或字节变化会改变内容指纹，提供方须指定新版本；仅更换发行来源时可沿用提供方版本，内容指纹保持一致。目录在准入时核对历史版本与内容的对应关系。
 
-Worker::from_stream 接入已有通道并执行握手和请求；WorkerConnector / ProcessControl 提供连接与生命周期端口。StrategyNodes、StrategyPreparation 连接计算与行情准备；[`native_operators::OperatorCalculation`](src/native_operators.rs) 和 [`native_predicates`](src/native_predicates.rs) 暴露定义、清单与求值。滚动分位数 `onlyalpha.operator.rolling_quantile` 要求同时传入正整数 `period` 和 `[0,1]` 内的 `DECIMAL` 参数 `quantile`；`resolve` 按声明解析参数并纳入精确定义。递推平滑 `onlyalpha.operator.sma` 绑定两个整数 `period` 和 `weight`，其中 `1 ≤ weight ≤ period`。`protocol` 提供协议绑定。fingerprint 计算原始字节摘要。
+宿主通过 [`Worker::from_stream`](src/process.rs) 接入已连接的私有通道，提供 generation、工件摘要和 `ProcessControl`。`Worker` 在每次请求时核对响应身份，`ProcessControl` 负责进程状态查询与终止。[`StrategyPreparation`](src/strategy_preparation.rs) 负责行情准备。[`native_operators::OperatorCalculation`](src/native_operators.rs) 和 [`native_predicates`](src/native_predicates.rs) 暴露定义、清单与求值。滚动分位数 `onlyalpha.operator.rolling_quantile` 要求同时传入正整数 `period` 和 `[0,1]` 内的 `DECIMAL` 参数 `quantile`；`resolve` 按声明解析参数并纳入精确定义。递推平滑 `onlyalpha.operator.sma` 绑定两个整数 `period` 和 `weight`，其中 `1 ≤ weight ≤ period`。`protocol` 提供协议绑定。fingerprint 计算原始字节摘要。
 
 [`native_operators::SEMANTIC_VERSION`](src/native_operators.rs) 取自内核注册表。`regression_residual3` 绑定 `response`、`x1`、`x2`、`x3`，窗口至少 5 期。`conditional_beta` 绑定 `response`、`predictor`、`condition`，窗口至少 2 期。`cum_product_if` 绑定 `value` 与 `condition`，按标的保存累计乘积。检查点绑定规范化参数所在的定义指纹。标量交易端口只接受时序算子，截面算子通过完整截面批量输入求值。
 
@@ -32,10 +32,10 @@ Worker::from_stream 接入已有通道并执行握手和请求；WorkerConnector
 
 ```rust
 pub use process::{
-    Cancellation, ProcessControl, ProcessState, Result, Worker, WorkerConnector, WorkerError,
-    serve_chart,
+    Cancellation, ProcessControl, ProcessState, Result, Worker, WorkerError, serve_chart,
 };
-pub use strategy_adapter::StrategyNodes;
+pub use program_definition::ProgramCalculation;
+pub use program_nodes::{ProgramFactor, ProgramNodes};
 pub use strategy_preparation::StrategyPreparation;
 pub use implementation_artifact::ImplementationArtifact;
 pub mod native_predicates;
