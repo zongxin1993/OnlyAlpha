@@ -1,13 +1,12 @@
-//! Shared integration construction using actual native Program/Operator/Predicate owners.
+//! Signal graph fixture using native operators and predicates.
 use onlyalpha_calculation::{
     Definition, Graph, ImplementationArtifact, native_operators::OperatorCalculation,
-    native_predicates::PredicateCalculation, program::Program as Factor,
+    native_predicates::PredicateCalculation,
 };
-use onlyalpha_calculation_bridge::{ProgramFactor, ProgramNodes};
 use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBar, time::OnlyTimestamp};
-use onlyalpha_strategy::{NodeDescriptor, Program, Revision, Scope, SignalBinding};
+use onlyalpha_strategy::{NodeDescriptor, Program, ProgramNodes, Revision, Scope, SignalBinding};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 const BARS: &str = include_str!("../../../../test-data/strategy/decisions-v2.jsonl");
 pub fn bar(index: u64, price: &str) -> OnlyBar {
     let mut value: Value =
@@ -41,20 +40,7 @@ pub fn parts() -> (Program, ProgramNodes) {
         &json!({"value":{"node_fingerprint":null,"output_name":"value","source":"bar.close"}}),
     )
     .unwrap();
-    let mut root = root.definition().to_record();
-    root["kind"] = json!("FACTOR");
-    root["type_id"] = json!("private.factor.memory_signal");
-    root["factor_kind"] = json!("TIME_SERIES");
-    let root =
-        onlyalpha_calculation::product::Definition::from_record(&root, 8 * 1024 * 1024).unwrap();
-    let factor=Factor::decode(json!({"schema_version":1,"numeric_policy":"DECIMAL28_HALF_EVEN_Q12_V1","inputs":{"value":{"type":"DECIMAL","role":"MARKET"}},"parameters":[{"name":"period","parameter_type":"INTEGER","required":false,"default":{"type":"INTEGER","value":2},"minimum":{"type":"INTEGER","value":1},"maximum":{"type":"INTEGER","value":100000},"enum_values":[],"uppercase":false}],"nodes":[{"op":"input","name":"value"},{"op":"rolling_mean","args":[0],"period":{"parameter":"period"}}],"outputs":{"value":1}}).to_string().as_bytes()).unwrap();
-    let bound = Arc::new(
-        factor
-            .bind(&factor.resolve_parameters(&json!({"period":2})).unwrap())
-            .unwrap(),
-    );
-    let factor_binding = ProgramFactor::new(bound, &"e".repeat(64)).unwrap();
-    let mut products = vec![root.clone()];
+    let mut products = vec![root.definition().clone()];
     let mut descriptors = vec![];
     let mut signals = vec![];
     for (compare, terminal, threshold) in [
@@ -62,7 +48,7 @@ pub fn parts() -> (Program, ProgramNodes) {
         ("gt", "entry_signal", "2.50"),
         ("lt", "exit_signal", "2.50"),
     ] {
-        let predicate=PredicateCalculation::resolve(&format!("onlyalpha.predicate.internal.compare.{compare}.decimal.literal"),"1",&json!({"literal":{"type":"DECIMAL","value":threshold}}),&json!({"left":{"node_fingerprint":native(&root).fingerprint(),"output_name":"value","source":null}})).unwrap();
+        let predicate=PredicateCalculation::resolve(&format!("onlyalpha.predicate.internal.compare.{compare}.decimal.literal"),"1",&json!({"literal":{"type":"DECIMAL","value":threshold}}),&json!({"left":{"node_fingerprint":native(root.definition()).fingerprint(),"output_name":"value","source":null}})).unwrap();
         let leaf=PredicateCalculation::resolve(&format!("onlyalpha.predicate.internal.terminal.{terminal}"),"1",&json!({}),&json!({"value":{"node_fingerprint":native(predicate.definition()).fingerprint(),"output_name":"value","source":null}})).unwrap();
         signals
             .push(SignalBinding::new(&native(leaf.definition()).fingerprint(), "value").unwrap());
@@ -81,13 +67,16 @@ pub fn parts() -> (Program, ProgramNodes) {
             products.push(p.definition().clone());
         }
     }
-    let root_native = native(&root);
+    let manifest = root.implementation_manifest("TRADING", &artifact).unwrap();
     descriptors.push(NodeDescriptor {
-        definition: root_native.clone(),
-        native_definition: root.fingerprint(),
-        implementation: "e".repeat(64),
-        state_capability: "CHECKPOINTABLE".into(),
-        checkpoint_schema: Some(1),
+        definition: native(root.definition()),
+        native_definition: root.definition().fingerprint(),
+        implementation: manifest["implementation_fingerprint"]
+            .as_str()
+            .unwrap()
+            .into(),
+        state_capability: root.state_capability().into(),
+        checkpoint_schema: root.checkpoint_schema_version(),
     });
     let graph = Graph::new(products.iter().map(|p| (native(p), None)).collect()).unwrap();
     let first = bar(1, "1.00");
@@ -119,13 +108,7 @@ pub fn parts() -> (Program, ProgramNodes) {
         .into_iter()
         .map(|p| (native(&p).fingerprint(), p))
         .collect::<BTreeMap<_, _>>();
-    let nodes = ProgramNodes::new(
-        program.clone(),
-        definitions,
-        BTreeMap::from([(root_native.fingerprint(), factor_binding)]),
-        &artifact,
-    )
-    .unwrap();
+    let nodes = ProgramNodes::new(program.clone(), definitions, &artifact).unwrap();
     (program, nodes)
 }
 fn native(p: &onlyalpha_calculation::product::Definition) -> Definition {

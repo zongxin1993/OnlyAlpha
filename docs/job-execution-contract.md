@@ -75,7 +75,7 @@ ContractError 分开表达 Invalid、MissingEvidence、Unavailable、Mismatch、
 
 产品宿主准备冻结输入时，须核对以下身份。`market.source_revision` 使用既有 Revision fingerprint，读取 `market-data-revision:<fingerprint>`；`seals` 使用既有 `seal:` 后的摘要；`segments` 使用每个完整 `[segment_id, content_hash]` 引用的 canonical fingerprint；`versions` 使用原 data_version 字符串的 canonical fingerprint，不要求外部版本字符串本身是摘要。`bar_semantic` 使用原语义记录摘要，`axis` 使用有序 `[instrument_id, bar_start_ns, bar_end_ns, ts_event_ns, revision]` 行列的 canonical fingerprint。完整原值仍由所属 Revision／Seal／segment 证明，不用这些摘要推断权限。
 
-`MemoryBudget` 同时限制行数、传输／保留的逻辑字节及声明分配量；加载前检查计数、整数运算和向量槽位，再从 owning reader 读取精确不可变程序／证书／参数的声明字节数，按受限 IR 的解码与绑定副本预留工作区（编码字节的 64 倍），不对每个小因子机械预留存储最大值。该查询只计费、不产生 READY；正文仍需独立完整核验。物理读取使用更小的每次上限，不修改共享 Host 配置；加载中继续计费，超限不 spill。该预算不是操作系统 RSS 限额，RSS 单独实测。正式 Run／Attempt 与完成发布不在输入模块内创建；其后续接线仍须真实 owner 证明。
+`MemoryBudget` 同时限制行数、传输／保留的逻辑字节及声明分配量；加载前检查计数、整数运算和向量槽位，再从 owning reader 读取精确不可变程序／证书／参数的声明字节数，按当前加载和绑定路径预留工作区，不对每个小因子机械预留存储最大值。该查询只计费、不产生 READY；正文仍需独立完整核验。物理读取使用更小的每次上限，不修改共享 Host 配置；加载中继续计费，超限不 spill。该预算不是操作系统 RSS 限额，RSS 单独实测。正式 Run／Attempt 与完成发布不在输入模块内创建；其后续接线仍须真实 owner 证明。原 Backend 为[旧 JSON 因子程序](factor-program.md)的解码与绑定副本预留 64 倍编码字节，这一倍率随该执行路径退役。
 
 受控图证明须由产品构建方在明确的构建准备中写入 PostgreSQL `calculation_build_proof`，精确绑定图／参数、实现／工件、Source 构建语义和固定合成语料；六类案例及逐节点覆盖完整保留。实际作业携带原证明引用，`restore_strategy_inputs` 和恢复缺证只拒绝，不构建、不选择最新证明。Formal Run 和手工策略验证的 owning 读取事务核对该原始不可变事实；逐节点 Witness 使用相同完整正文派生。合成语料不是实际行情事实，不能替代 ClickHouse 切片验证或 Source 权限。
 

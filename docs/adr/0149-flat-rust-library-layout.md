@@ -14,8 +14,7 @@ and permitted dependencies. Rust sources in reusable crates and concrete Rust pl
   `onlyalpha-execution`. Backtest remains an independent consumer of Runtime.
 - `onlyalpha-market-data` owns pipeline composition and includes the state and delivery modules. Keep construction in
   `onlyalpha-market-data-construction` so Strategy and plugins can use it without importing the pipeline or Calculation.
-- Calculation Bridge owns the generated Rust Gateway bindings and the optional `gateway-codegen` target. Canonical
-  protocol definitions remain in `contracts/gateway/` and the Python projection keeps its existing package.
+- Calculation Bridge originally owned the generated Rust Gateway bindings and the optional `gateway-codegen` target. [ADR 0153](0153-retire-gateway-v1.md) supersedes this ownership by retiring Gateway v1 and the bridge.
 - Preserve the other library responsibilities and independent dependency and source closure checks.
 
 This partially supersedes the directory placement and fixed twenty-crate Kernel layout in ADRs 0139

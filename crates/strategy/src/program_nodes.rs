@@ -1,48 +1,20 @@
 //! Native graph adapter over already selected programs and implementations.
 //! These values prove mathematics/binding only, never PG certification or admission.
+use crate::{NodeFailure, NodePort, NodeRequest, Program, record_fingerprint};
 use onlyalpha_calculation::{
     CalculationState, Definition, ExecutionBinding, ImplementationArtifact,
     native_operators::{OperatorCalculation, OperatorStream},
     native_predicates::PredicateCalculation,
     product::Definition as ProductDefinition,
-    program::{BoundProgram, ProgramInput, ProgramInstance, ProgramValue},
 };
 use onlyalpha_domain::time::OnlyTimestamp;
-use onlyalpha_strategy::{NodeFailure, NodePort, NodeRequest, Program, record_fingerprint};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 type Result<T> = std::result::Result<T, NodeFailure>;
 fn known<T>(_: T) -> NodeFailure {
     NodeFailure::Known
 }
-fn sha(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-#[derive(Clone)]
-pub struct ProgramFactor {
-    program: Arc<BoundProgram>,
-    implementation: String,
-}
-impl ProgramFactor {
-    /// The caller must obtain this exact implementation/program pair from its
-    /// owning certificate reader. Construction is not a READY certificate.
-    pub fn new(program: Arc<BoundProgram>, implementation: &str) -> Result<Self> {
-        if !sha(implementation) {
-            return Err(NodeFailure::Known);
-        }
-        Ok(Self {
-            program,
-            implementation: implementation.into(),
-        })
-    }
-}
 enum Kernel {
-    Factor(ProgramInstance),
     Operator(OperatorStream),
     Predicate(PredicateCalculation),
 }
@@ -55,7 +27,6 @@ struct Node {
 pub struct ProgramNodes {
     program: Program,
     definitions: BTreeMap<String, ProductDefinition>,
-    factors: BTreeMap<String, ProgramFactor>,
     artifact: ImplementationArtifact,
     nodes: BTreeMap<String, Node>,
     failed: bool,
@@ -80,17 +51,13 @@ fn typed(raw: &Value, ports: &Value) -> Result<Value> {
         };
         values.insert(name.into(), tagged);
     }
-    let value = Value::Object(values);
-    // Program values preserve q12 scale; Calculation tagged scalars have their
-    // own canonical representation. Convert through that existing owner rather
-    // than rejecting equal numeric values because their decimal text differs.
-    onlyalpha_calculation::normalize_result_outputs(&value).map_err(known)
+    // 算子的小数输出与 Calculation 回执使用各自的规范表示。
+    onlyalpha_calculation::normalize_result_outputs(&Value::Object(values)).map_err(known)
 }
 impl ProgramNodes {
     pub fn new(
         program: Program,
         definitions: BTreeMap<String, ProductDefinition>,
-        factors: BTreeMap<String, ProgramFactor>,
         artifact: &ImplementationArtifact,
     ) -> Result<Self> {
         if definitions.len() > 128
@@ -98,14 +65,6 @@ impl ProgramNodes {
                 .keys()
                 .ne(program.revision().descriptors().keys())
         {
-            return Err(NodeFailure::Known);
-        }
-        let expected = definitions
-            .iter()
-            .filter(|(_, d)| d.to_record()["kind"] == "FACTOR")
-            .map(|(k, _)| k.clone())
-            .collect::<BTreeSet<_>>();
-        if factors.keys().cloned().collect::<BTreeSet<_>>() != expected {
             return Err(NodeFailure::Known);
         }
         let mut nodes = BTreeMap::new();
@@ -122,65 +81,6 @@ impl ProgramNodes {
                 return Err(NodeFailure::Known);
             }
             let (kernel, implementation, capability, schema) = match r["kind"].as_str() {
-                Some("FACTOR") => {
-                    let factor = &factors[id];
-                    let actual = factor.program.program().record();
-                    if factor.program.parameters().record() != &r["parameters"]
-                        || actual["numeric_policy"] != "DECIMAL28_HALF_EVEN_Q12_V1"
-                        || r["warmup"]["minimum_observations"]
-                            .as_u64()
-                            .is_none_or(|n| n < factor.program.max_history() as u64)
-                    {
-                        return Err(NodeFailure::Known);
-                    }
-                    let ports = r["inputs"].as_array().ok_or(NodeFailure::Known)?;
-                    if ports.len()
-                        != actual["inputs"]
-                            .as_object()
-                            .ok_or(NodeFailure::Known)?
-                            .len()
-                    {
-                        return Err(NodeFailure::Known);
-                    }
-                    for p in ports {
-                        if actual["inputs"][p["name"].as_str().ok_or(NodeFailure::Known)?]["type"]
-                            != p["data_type"]
-                        {
-                            return Err(NodeFailure::Known);
-                        }
-                    }
-                    let outputs = r["outputs"]
-                        .as_array()
-                        .ok_or(NodeFailure::Known)?
-                        .iter()
-                        .map(|p| {
-                            Ok((
-                                p["name"].as_str().ok_or(NodeFailure::Known)?.to_owned(),
-                                p["data_type"]
-                                    .as_str()
-                                    .ok_or(NodeFailure::Known)?
-                                    .to_owned(),
-                            ))
-                        })
-                        .collect::<Result<BTreeMap<_, _>>>()?;
-                    if factor
-                        .program
-                        .program()
-                        .output_types()
-                        .into_iter()
-                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                        .collect::<BTreeMap<_, _>>()
-                        != outputs
-                    {
-                        return Err(NodeFailure::Known);
-                    }
-                    (
-                        Kernel::Factor(ProgramInstance::new(Arc::clone(&factor.program))),
-                        factor.implementation.clone(),
-                        "CHECKPOINTABLE".to_owned(),
-                        Some(1),
-                    )
-                }
                 Some("INDICATOR") => {
                     let op = OperatorCalculation::from_record(&r).map_err(known)?;
                     let implementation = op
@@ -192,7 +92,7 @@ impl ProgramNodes {
                     (
                         Kernel::Operator(op.stream().map_err(known)?),
                         implementation,
-                        op.state_capability().into(),
+                        op.state_capability(),
                         op.checkpoint_schema_version(),
                     )
                 }
@@ -207,7 +107,7 @@ impl ProgramNodes {
                     (
                         Kernel::Predicate(predicate),
                         implementation,
-                        "STATELESS".into(),
+                        "STATELESS",
                         None,
                     )
                 }
@@ -233,7 +133,6 @@ impl ProgramNodes {
         Ok(Self {
             program,
             definitions,
-            factors,
             artifact: artifact.clone(),
             nodes,
             failed: false,
@@ -282,49 +181,6 @@ impl ProgramNodes {
             .checked_add(1)
             .ok_or(NodeFailure::Known)?;
         let (outputs, state) = match &mut node.kernel {
-            Kernel::Factor(factor) => {
-                let values = tagged
-                    .iter()
-                    .map(|(k, v)| {
-                        let v = match v["type"].as_str() {
-                            Some("NULL") => ProgramValue::Missing,
-                            Some("BOOLEAN") => ProgramValue::Boolean(
-                                v["value"].as_bool().ok_or(NodeFailure::Known)?,
-                            ),
-                            Some("INTEGER") => ProgramValue::Integer(
-                                v["value"].to_string().parse().map_err(known)?,
-                            ),
-                            Some("DECIMAL") => ProgramValue::Decimal(
-                                v["value"]
-                                    .as_str()
-                                    .ok_or(NodeFailure::Known)?
-                                    .parse()
-                                    .map_err(known)?,
-                            ),
-                            _ => return Err(NodeFailure::Known),
-                        };
-                        Ok((k.clone(), v))
-                    })
-                    .collect::<Result<BTreeMap<_, _>>>()?;
-                // Program positions start at zero; Calculation receipt samples
-                // count the observation being committed and start at one.
-                let input = ProgramInput::new(
-                    &r.bar.instrument_id().to_string(),
-                    node.state.cursor().samples(),
-                    values,
-                )
-                .map_err(known)?;
-                let values = factor
-                    .step(&input)
-                    .map_err(known)?
-                    .into_iter()
-                    .map(|(k, v)| (k, v.record()))
-                    .collect::<serde_json::Map<_, _>>();
-                (
-                    typed(&Value::Object(values), &definition["outputs"])?,
-                    factor.capture(),
-                )
-            }
             Kernel::Operator(stream) => {
                 let outputs = typed(&stream.push(&raw).map_err(known)?, &definition["outputs"])?;
                 let state = if node.plugin["state_capability"] == "STATELESS" {
@@ -352,7 +208,11 @@ impl ProgramNodes {
                 .ok_or(NodeFailure::Known)?;
         let receipt = json!({"cursor":cursor,"input_digest":r.input_digest,"outputs":outputs,"ready":ready,"quality_flags":[]});
         node.state.commit(&prepared, &receipt).map_err(known)?;
-        node.plugin["state"] = state;
+        node.plugin["state"] = if state.is_null() {
+            Value::Null
+        } else {
+            json!({"receipt_fingerprint":record_fingerprint(&receipt),"checkpoint":state})
+        };
         Ok(json!({"receipt":receipt,"state_fingerprint":record_fingerprint(&node.plugin)}))
     }
 }
@@ -389,7 +249,6 @@ impl NodePort for ProgramNodes {
         let mut restored = Self::new(
             self.program.clone(),
             self.definitions.clone(),
-            self.factors.clone(),
             &self.artifact,
         )?;
         let rows = checkpoint["nodes"]
@@ -423,26 +282,26 @@ impl NodePort for ProgramNodes {
                 }
             }
             node.state.restore(&json!({"schema_version":1,"cursor":data["cursor"],"receipt":data["receipt"],"outcome":if data["receipt"].is_null(){"UNINITIALIZED"}else if data["receipt"]["ready"]==true{"READY"}else{"WARMING"},"reason":null})).map_err(known)?;
-            if data["plugin_state"]["state_capability"] == "CHECKPOINTABLE"
-                && node.state.cursor().samples() > 0
-                && data["plugin_state"]["state"].is_null()
-            {
+            let state = &data["plugin_state"]["state"];
+            let samples = node.state.cursor().samples();
+            if node.plugin["state_capability"] == "CHECKPOINTABLE" && samples > 0 {
+                let Kernel::Operator(stream) = &mut node.kernel else {
+                    return Err(NodeFailure::Known);
+                };
+                if state.as_object().is_none_or(|state| state.len() != 2)
+                    || state["receipt_fingerprint"] != record_fingerprint(&data["receipt"])
+                {
+                    return Err(NodeFailure::Known);
+                }
+                let candidate = stream
+                    .restored_candidate(&state["checkpoint"])
+                    .map_err(known)?;
+                candidate.validate_step_count(samples).map_err(known)?;
+                *stream = candidate;
+            } else if !state.is_null() {
                 return Err(NodeFailure::Known);
             }
-            if !data["plugin_state"]["state"].is_null() {
-                match &mut node.kernel {
-                    Kernel::Factor(p) => {
-                        p.restore(&data["plugin_state"]["state"]).map_err(known)?
-                    }
-                    Kernel::Operator(s) => {
-                        *s = s
-                            .restored_candidate(&data["plugin_state"]["state"])
-                            .map_err(known)?
-                    }
-                    Kernel::Predicate(_) => return Err(NodeFailure::Known),
-                }
-            }
-            node.plugin = data["plugin_state"].clone();
+            node.plugin["state"] = state.clone();
         }
         // A full round-trip rejects ignored fields, inconsistent metadata and
         // state representations, including uninitialized extra producer state.

@@ -19,7 +19,7 @@ Backend assembles concrete implementations; libraries do not import plugins.
 [Repository/product architecture](repository-product-architecture.md) define the target: one repository/workspace,
 reusable Rust libraries with one version, independent backend/frontend product versions, independently versioned plugins.
 Only the two product packages belong under `packages/`; workers are backend roles/modules, not additional product packages.
-Gateway bindings are a reusable library; canonical protocol sources remain in `contracts/`. Web and HTTP are not Kernel.
+External plugins use explicit versioned contracts at process boundaries. Web and HTTP remain outside the Kernel.
 The direct typed deterministic trading chain and sole fact Authorities remain unchanged.
 
 现行目录见[仓库与产品架构](repository-product-architecture.md)。下文保留过往设计中的模块和阶段名称。产品权限、业务持久化及 API 接线待新宿主实现；有限回放入口见 [Runtime](../crates/runtime/src/trading/backtest.rs)。

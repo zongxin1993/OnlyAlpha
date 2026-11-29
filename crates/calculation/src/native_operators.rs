@@ -443,6 +443,13 @@ impl OperatorStream {
         candidate.stream.restore(columns).map_err(|_| INVALID)?;
         Ok(candidate)
     }
+
+    /// Verify that the window is consistent with the caller's committed cursor.
+    pub fn validate_step_count(&self, step_count: u64) -> Result<()> {
+        self.stream
+            .validate_step_count(step_count)
+            .map_err(|_| INVALID)
+    }
 }
 fn calculations() -> Result<Vec<OperatorCalculation>> {
     let reference = json!({"node_fingerprint":"0".repeat(64),"output_name":"value","source":null});
@@ -916,9 +923,17 @@ mod tests {
             stream = stream
                 .restored_candidate(&stream.checkpoint().unwrap())
                 .unwrap();
+            stream.validate_step_count((i + 1) as u64).unwrap();
         }
         assert_eq!(batch["value"], json!(actual));
         let checkpoint = stream.checkpoint().unwrap();
+        let mut short = checkpoint.clone();
+        short["windows"]["left"] = json!(["6"]);
+        short["windows"]["right"] = json!(["12"]);
+        let short = stream.restored_candidate(&short).unwrap();
+        short.validate_step_count(1).unwrap();
+        assert!(short.validate_step_count(left.len() as u64).is_err());
+
         let mut invalid = checkpoint.clone();
         invalid["windows"]["right"] = json!([]);
         assert!(stream.restored_candidate(&invalid).is_err());

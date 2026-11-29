@@ -1,7 +1,6 @@
 use super::signal_support;
 use onlyalpha_broker::Scope;
 use onlyalpha_broker_virtual::VirtualBroker;
-use onlyalpha_calculation_bridge::ProgramNodes;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     fee::{
@@ -21,7 +20,7 @@ use onlyalpha_runtime::{
     },
 };
 use onlyalpha_runtime::{RunBinding, RunConfiguration};
-use onlyalpha_strategy::Executor;
+use onlyalpha_strategy::{Executor, ProgramNodes};
 use serde_json::{Value, json};
 pub struct Policy {
     pub cfg: Value,

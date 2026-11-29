@@ -24,17 +24,20 @@ Revision / Scope / Program 绑定图、策略和执行上下文。`Program::from
 
 NodePort / NodeRequest 定义节点执行边界。Executor::new / process 接收程序与行情并返回 Outcome。capture_checkpoint / restored_candidate / restore_checkpoint 处理恢复。[`SourceRevision::from_json`](src/source.rs) 读取公开源记录和身份。`SourceRevision::from_json_with_work` 同时返回源记录字节数与图解析工作量的较大值，供调用方从累计预算中扣除。
 
+[`ProgramNodes`](src/program_nodes.rs) 将[计算库](../calculation/README.md#原生计算适配器)的原生算子和谓词接入 `NodePort`。`ProgramNodes::new` 接收策略程序、计算定义及宿主核验的工件身份，核对原生定义、实现指纹和状态能力，发现不匹配时返回 `NodeFailure`。正式准入及发布资格由宿主核验。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
 pub use execution::Executor;
 pub use model::*;
+pub use program_nodes::ProgramNodes;
 pub use source::{SourceError, SourceRevision};
 ```
 
 ## 状态与生命周期
 
-Executor 保留每个标的的结果和失败状态，恢复先核对候选及绑定；调用方持久化并负责正式准入。相同策略版本在回测、模拟与实盘中的决策含义保持一致。
+Executor 保留每个标的的结果和失败状态，恢复先核对候选及绑定。`ProgramNodes` 按作用域、标的和节点维护状态，恢复时核对算子检查点与已提交回执的指纹绑定，并按游标样本数校验窗口。运行状态由调用方持久化。相同策略版本在回测、模拟与实盘中的决策含义保持一致。
 
 ## 使用与验证
 
