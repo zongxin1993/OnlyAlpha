@@ -45,7 +45,7 @@
 
 因子和策略在 PostgreSQL 中采用可编辑草稿和不可变版本。冻结版本绑定规范化表达式或 WASM 工件摘要、算子注册表版本、精确参数和接口版本。已运行的任务继续引用原版本。`examples/factor/<因子源名称>/<因子集名称>/` 收录开源示例因子集。`examples/private-assets/strategy/` 收录可导入的策略示例。正式接口行为影响示例时，同步更新示例，通过同一套导入、校验与执行路径验证。因子和策略需要新增能力时先通过正式接口和公开示例证明，缺少覆盖时按 `EXAMPLE_CONTRACT_COVERAGE_REQUIRED` 拒绝。
 
-`examples/strategy/` 只保留两份面向 Web 作者的完整策略源码：[单标的双均线](examples/strategy/moving_average_strategy.py)和[多标的动量前十](examples/strategy/weekly_momentum_top10.py)。每个文件只包含所需的 SDK 导入、一个 `Strategy` 子类及其声明与回调。文件名取入口类名的 `snake_case` 形式并加 `.py` 后缀。上下文由宿主提供。字段说明与执行语义见[接口设计说明](docs/superpowers/specs/2026-11-28-python-strategy-interface-design.md)。策略接口或行为变化时，在同一变更中同步更新受影响的作者示例和设计说明，核对示例的输入与预期决策。
+`examples/strategy/` 保留两种策略的 Python 与 Rust 作者示例：单标的双均线（[Python](examples/strategy/moving_average_strategy.py)、[Rust](examples/strategy/moving_average_strategy.rs)）和多标的动量前十（[Python](examples/strategy/weekly_momentum_top10.py)、[Rust](examples/strategy/weekly_momentum_top10.rs)）。每个文件只包含所需导入、一个策略类型及其声明与回调。文件名取入口类型名的 `snake_case` 形式并加相应语言后缀。上下文由宿主提供。策略接口或行为变化时，同步更新两种语言的受影响示例及[接口设计说明](docs/superpowers/specs/2026-11-28-python-strategy-interface-design.md)，核对示例的输入与预期决策。
 
 ## 3. 任务范围与实现
 

@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 onlyalpha-domain = { path = "../domain" }
 onlyalpha-operators = { path = "../operators" }
+onlyalpha-strategy = { path = "../strategy" }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
 sha2 = { version = "=0.11.1", default-features = false }
 wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }

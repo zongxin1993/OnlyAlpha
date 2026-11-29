@@ -41,6 +41,24 @@ fn linear_memory_growth_distinguishes_host_budget_from_module_maximum() {
     assert_eq!(metrics.snapshot().live_linear_memory_bytes, 0);
 }
 
+#[test]
+fn table_growth_enforces_the_total_store_budget() {
+    use crate::config::{HostMetrics, SandboxState};
+    use std::sync::Arc;
+    use wasmtime::ResourceLimiter;
+
+    let budget = ResourceBudget {
+        max_table_elements: 10,
+        ..ResourceBudget::default()
+    };
+    let mut store = SandboxState::new(budget, Arc::new(HostMetrics::default()));
+    assert!(store.table_growing(0, 5, None).unwrap());
+    assert!(store.table_growing(0, 4, None).unwrap());
+    assert!(!store.table_growing(5, 8, Some(7)).unwrap());
+    assert!(store.table_growing(5, 6, None).unwrap());
+    assert!(store.table_growing(4, 5, None).is_err());
+}
+
 fn dom(raw: &str) -> OnlyDecimal {
     raw.parse().unwrap()
 }
