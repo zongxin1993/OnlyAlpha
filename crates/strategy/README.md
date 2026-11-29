@@ -9,7 +9,7 @@
 
 ## 边界与依赖
 
-不发送真实买卖、不拥有账户仓位更新或产品准入；SourceRevision 一致不等于冻结发布或正式 Runtime 准入。
+本库接收调用方构造的信号图修订。产品宿主负责策略冻结发布和正式 Runtime 准入，账户持仓与订单派发由对应模块负责。
 
 直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-calculation`](../calculation/README.md)、[`onlyalpha-market-data-construction`](../market-data-construction/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
@@ -20,9 +20,9 @@
 
 有限 Research 构造时由实际 Executor 核对初始 chain、节点、receipt 和 producer frontier，拒绝预热或恢复过的执行器。Research 过程按行数和编码预算有界，失败或输入未耗尽时拒绝完成；最终一次调用原 Executor 的 capture barrier，核对实际节点状态。`CompletedResearch` 仅证明信号／图数学完成，不能代替 Target、统计、报告、任务回收或 PG 发布的完成证明。各次作业的窗口状态独立，过程丢失后重新执行。
 
-Revision / Scope / Program 绑定图、策略和执行上下文。`Program::from_record` 重建并逐项校验保存的程序记录及节点绑定。`SignalExecution::receipts` 按最近成功输入的 trace 顺序返回原始 Calculation 回执，BLOCKED 节点对应 `null`。`Program::verify_finite_completion` 校验同一次有限执行的有序冻结行情、决策、回执和 schema 2 结束检查点之间的关联。调用方需从原执行和不可变发布中确认这些证据的来源及身份。
+`Revision`、`Scope` 和 `Program` 绑定图、策略和执行上下文。`Program::new` 根据类型化修订和执行上下文计算绑定与指纹。`CompletedResearch::program` 返回本次执行的 `&Program`。`SignalExecution::receipts` 按最近成功输入的 trace 顺序返回原始 Calculation 回执，BLOCKED 节点对应 `null`。`Program::verify_finite_completion` 校验同一次有限执行的有序冻结行情、决策、回执和 schema 2 结束检查点之间的关联。调用方需从原执行和不可变发布中确认这些证据的来源及身份。
 
-NodePort / NodeRequest 定义节点执行边界。Executor::new / process 接收程序与行情并返回 Outcome。capture_checkpoint / restored_candidate / restore_checkpoint 处理恢复。[`SourceRevision::from_json`](src/source.rs) 读取公开源记录和身份。`SourceRevision::from_json_with_work` 同时返回源记录字节数与图解析工作量的较大值，供调用方从累计预算中扣除。
+NodePort / NodeRequest 定义节点执行边界。`Revision::new` 核对投资域、行情语义、信号图、节点实现和三个信号输出。Executor::new / process 接收程序与行情并返回 Outcome。capture_checkpoint / restored_candidate / restore_checkpoint 处理恢复。
 
 [`ProgramNodes`](src/program_nodes.rs) 将[计算库](../calculation/README.md#原生计算适配器)的原生算子和谓词接入 `NodePort`。`ProgramNodes::new` 接收策略程序、计算定义及宿主核验的工件身份，核对原生定义、实现指纹和状态能力，发现不匹配时返回 `NodeFailure`。正式准入及发布资格由宿主核验。
 
@@ -30,9 +30,9 @@ NodePort / NodeRequest 定义节点执行边界。Executor::new / process 接收
 
 ```rust
 pub use execution::Executor;
+pub use finite::{CompletedResearch, ResearchRun, SignalExecution};
 pub use model::*;
 pub use program_nodes::ProgramNodes;
-pub use source::{SourceError, SourceRevision};
 ```
 
 ## 状态与生命周期

@@ -31,16 +31,11 @@ fn pairs(v: &Value) -> StrategyResult<BTreeMap<String, Value>> {
     Ok(m)
 }
 pub(crate) fn checkpoint_header(program: &Program, v: &Value) -> StrategyResult<()> {
-    let (program_key, expected_program) = match v["schema_version"].as_u64() {
-        Some(1) => ("program", program.to_record()),
-        Some(2) => ("program_fingerprint", json!(program.fingerprint())),
-        _ => return Err(bad()),
-    };
     object(
         v,
         &[
             "schema_version",
-            program_key,
+            "program_fingerprint",
             "processed",
             "chain",
             "last_init_ns",
@@ -52,7 +47,10 @@ pub(crate) fn checkpoint_header(program: &Program, v: &Value) -> StrategyResult<
             "component_bindings",
         ],
     )?;
-    if v[program_key] != expected_program || v["component_bindings"] != manifest(v)? {
+    if v["schema_version"].as_u64() != Some(2)
+        || v["program_fingerprint"] != program.fingerprint()
+        || v["component_bindings"] != manifest(v)?
+    {
         return Err(bad());
     }
     Ok(())

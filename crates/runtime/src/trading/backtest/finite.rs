@@ -17,6 +17,7 @@ use onlyalpha_domain::{
     value::OnlyPrice,
 };
 use onlyalpha_execution::{WorkingState, WorkingStep};
+use onlyalpha_strategy::Program;
 use serde_json::{Value, json};
 
 /// 依据冻结行情、策略原始输出、场所原件和经济所有者重放，核验完整回测。
@@ -25,7 +26,7 @@ pub fn verify_finite_backtest(
     inputs: &Inputs,
     execution_binding: &ExecutionBinding,
     policy: &dyn NextOpenPolicy,
-    program_record: &Value,
+    program: &Program,
     raw_signals: &[Value],
     signal_receipts: &[Value],
     signal_checkpoint: &Value,
@@ -70,7 +71,6 @@ pub fn verify_finite_backtest(
     if rows.len() != raw_signals.len() {
         return Err(err("FINITE_SIGNAL_COUNT"));
     }
-    let program = boundary(onlyalpha_strategy::Program::from_record(program_record))?;
     if run.record()["signal_program"] != program.fingerprint()
         || configuration["generation"] != program.generation()
         || configuration["engine"] != program.scope().engine.value()

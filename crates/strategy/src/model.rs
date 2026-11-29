@@ -144,10 +144,6 @@ impl SignalBinding {
     pub fn to_record(&self) -> Value {
         json!({"node_fingerprint":self.node,"output_name":self.output})
     }
-    pub fn from_record(v: &Value) -> StrategyResult<Self> {
-        object(v, &["node_fingerprint", "output_name"])?;
-        Self::new(text(&v["node_fingerprint"])?, text(&v["output_name"])?)
-    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Revision {
@@ -158,7 +154,6 @@ pub struct Revision {
     pub(crate) descriptors: BTreeMap<String, NodeDescriptor>,
     pub(crate) signals: [SignalBinding; 3],
     pub(crate) fingerprint: String,
-    pub(crate) product: Option<Value>,
 }
 impl Revision {
     pub fn new(
@@ -242,7 +237,6 @@ impl Revision {
             descriptors: ds,
             signals,
             fingerprint: String::new(),
-            product: None,
         };
         r.fingerprint = record_fingerprint(&r.identity());
         Ok(r)
@@ -254,121 +248,10 @@ impl Revision {
         let mut v = self.identity();
         v["decision_graph"] = self.graph.to_record();
         v["strategy_fingerprint"] = json!(self.fingerprint);
-        if let Some(product) = &self.product {
-            v["product"] = product.clone();
-            v["compiled_fingerprint"] = json!(record_fingerprint(&self.identity()));
-        }
         v
-    }
-    pub fn from_record(v: &Value) -> StrategyResult<Self> {
-        if let Some(product) = v.get("product") {
-            object(product, &["source", "mapping"])?;
-            let mut compiled = v.clone();
-            compiled.as_object_mut().ok_or_else(bad)?.remove("product");
-            let fingerprint = compiled
-                .as_object_mut()
-                .ok_or_else(bad)?
-                .remove("compiled_fingerprint")
-                .ok_or_else(bad)?;
-            compiled["strategy_fingerprint"] = fingerprint;
-            let base = Self::from_record(&compiled)?;
-            let mapping = product["mapping"]
-                .as_object()
-                .ok_or_else(bad)?
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), text(v)?.to_owned())))
-                .collect::<StrategyResult<BTreeMap<_, _>>>()?;
-            let result = Self::from_product(
-                product["source"].clone(),
-                base.descriptors.into_values().collect(),
-                mapping,
-            )?;
-            if result.to_record() != *v {
-                return Err(bad());
-            }
-            return Ok(result);
-        }
-        object(
-            v,
-            &[
-                "domain",
-                "schema_version",
-                "universe",
-                "bar_semantic",
-                "construction_recipe",
-                "decision_graph_fingerprint",
-                "implementations",
-                "signals",
-                "missing_decision",
-                "decision_graph",
-                "strategy_fingerprint",
-            ],
-        )?;
-        if v["domain"] != "onlyalpha.strategy.revision"
-            || v["schema_version"].as_u64() != Some(2)
-            || v["missing_decision"] != "FALSE"
-        {
-            return Err(bad());
-        }
-        let graph = Graph::from_record(&v["decision_graph"]).map_err(|_| bad())?;
-        let defs: BTreeMap<_, _> = graph
-            .ordered_nodes()
-            .into_iter()
-            .map(|d| (d.fingerprint(), d.clone()))
-            .collect();
-        let mut descriptors = vec![];
-        for d in array(&v["implementations"])? {
-            object(
-                d,
-                &[
-                    "node_fingerprint",
-                    "native_definition",
-                    "implementation",
-                    "state_capability",
-                    "checkpoint_schema_version",
-                ],
-            )?;
-            let id = text(&d["node_fingerprint"])?;
-            let definition = defs.get(id).ok_or_else(bad)?;
-            let mut row = d.clone();
-            let m = row.as_object_mut().ok_or_else(bad)?;
-            m.remove("node_fingerprint");
-            m.insert("schema_version".into(), json!(1));
-            m.insert("definition".into(), definition.to_record());
-            m.insert("definition_fingerprint".into(), json!(id));
-            descriptors.push(NodeDescriptor::from_record(&row)?);
-        }
-        let universe = array(&v["universe"])?
-            .iter()
-            .map(|v| OnlyInstrumentId::from_record(v).map_err(|_| bad()))
-            .collect::<StrategyResult<Vec<_>>>()?;
-        let signals = array(&v["signals"])?
-            .iter()
-            .map(SignalBinding::from_record)
-            .collect::<StrategyResult<Vec<_>>>()?
-            .try_into()
-            .map_err(|_| bad())?;
-        let r = Self::new(
-            universe,
-            OnlyBarSemantic::from_record(&v["bar_semantic"]).map_err(|_| bad())?,
-            OnlyConstructionRecipe::from_record(&v["construction_recipe"]).map_err(|_| bad())?,
-            graph,
-            descriptors,
-            signals,
-        )?;
-        if r.fingerprint() != sha(&v["strategy_fingerprint"])?
-            || r.graph.fingerprint() != sha(&v["decision_graph_fingerprint"])?
-            || r.to_record() != *v
-        {
-            return Err(bad());
-        }
-        Ok(r)
     }
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
-    }
-    pub fn is_product_materialization(&self) -> bool {
-        self.product.is_some()
     }
     pub fn graph(&self) -> &Graph {
         &self.graph
@@ -466,37 +349,6 @@ impl Program {
     }
     pub fn to_record(&self) -> Value {
         json!({"schema_version":1,"revision":self.revision.to_record(),"scope":self.scope.to_record(),"generation":self.generation,"source":self.source,"artifact":self.artifact,"bindings":self.bindings.values().map(ExecutionBinding::to_record).collect::<Vec<_>>()})
-    }
-    pub fn from_record(v: &Value) -> StrategyResult<Self> {
-        object(
-            v,
-            &[
-                "schema_version",
-                "revision",
-                "scope",
-                "generation",
-                "source",
-                "artifact",
-                "bindings",
-            ],
-        )?;
-        object(&v["scope"], &["engine", "runtime", "cluster"])?;
-        let scope = Scope {
-            engine: text(&v["scope"]["engine"])?.parse().map_err(|_| bad())?,
-            runtime: text(&v["scope"]["runtime"])?.parse().map_err(|_| bad())?,
-            cluster: text(&v["scope"]["cluster"])?.parse().map_err(|_| bad())?,
-        };
-        let program = Self::new(
-            Revision::from_record(&v["revision"])?,
-            scope,
-            text(&v["generation"])?,
-            text(&v["source"])?,
-            text(&v["artifact"])?,
-        )?;
-        if program.to_record() != *v {
-            return Err(bad());
-        }
-        Ok(program)
     }
     pub fn bindings(&self) -> &BTreeMap<String, ExecutionBinding> {
         &self.bindings

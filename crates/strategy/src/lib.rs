@@ -1,6 +1,4 @@
-//! Deterministic Strategy component and current public source values.
-//! Source consistency proves no frozen publication or official Runtime admission.
-mod admission;
+//! 按冻结的信号图执行策略决策并核验执行证据。
 mod execution;
 mod finite;
 mod model;
@@ -10,6 +8,3 @@ pub use execution::Executor;
 pub use finite::{CompletedResearch, ResearchRun, SignalExecution};
 pub use model::*;
 pub use program_nodes::ProgramNodes;
-
-mod source;
-pub use source::{SourceError, SourceRevision};

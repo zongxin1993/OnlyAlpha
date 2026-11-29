@@ -319,7 +319,7 @@ impl<'a, C: NodePort> FiniteBacktestTask<'a, C> {
             tape.binding,
             session,
             venue,
-            program.to_record(),
+            program.clone(),
             checkpoint,
             tape.raw,
             tape.receipts,

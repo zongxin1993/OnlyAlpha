@@ -83,7 +83,7 @@ fn encode_result(result: &CompletedBacktest) -> Vec<u8> {
     let payload = json!({
         "source_rows": result.source_rows(),
         "run": result.binding().record(), "execution": result.execution_binding().record(),
-        "program": result.program(), "signal_execution": result.signal_execution_fingerprint(),
+        "program": result.program().to_record(), "signal_execution": result.signal_execution_fingerprint(),
         "signals": result.raw_signals(), "signal_receipts": result.signal_receipts(),
         "signal_checkpoint": result.signal_checkpoint(), "economic": result.economic_result(),
         "account_checkpoint": result.account_checkpoint(), "facts": result.execution_facts(),

@@ -4,6 +4,7 @@ use super::{
 use crate::{CompletedSession, ResearchPanel, RunBinding, RunConfiguration, Session};
 use onlyalpha_broker_virtual::CompletedMemoryVenue;
 use onlyalpha_execution::Error;
+use onlyalpha_strategy::Program;
 use serde_json::{Value, json};
 
 pub struct FrozenVenue {
@@ -73,7 +74,7 @@ pub struct CompletedBacktest {
     execution_binding: ExecutionBinding,
     session: CompletedSession,
     venue: CompletedMemoryVenue,
-    program: Value,
+    program: Program,
     signal_execution: String,
     signal_checkpoint: Value,
     raw_signals: Vec<Value>,
@@ -89,7 +90,7 @@ impl CompletedBacktest {
         execution_binding: ExecutionBinding,
         session: CompletedSession,
         venue: CompletedMemoryVenue,
-        program: Value,
+        program: Program,
         signal_checkpoint: Value,
         raw_signals: Vec<Value>,
         signal_receipts: Vec<Value>,
@@ -163,7 +164,7 @@ impl CompletedBacktest {
     pub fn binding(&self) -> &RunBinding {
         self.session.binding()
     }
-    pub fn program(&self) -> &Value {
+    pub fn program(&self) -> &Program {
         &self.program
     }
     pub fn signal_execution_fingerprint(&self) -> &str {

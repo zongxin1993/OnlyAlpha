@@ -22,7 +22,7 @@ Research 与交易按同一冻结因子定义和精确参数逐点对齐。预�
 
 typed owner常驻，维护完整因果与必要紧凑结果。不每Bar重读持久历史、全量组件restore或构造整套checkpoint比较，也不把旧Source表原样改成Vec<Value>。预算不足明确拒绝，不自动落文件或SQLite。
 
-有限任务完成要求实际耗尽输入、标记末根无后继开盘的信号、排空场所回报并验证经济应用及终态。[独立核验函数 `verify_finite_backtest`](../crates/runtime/src/trading/backtest/finite.rs) 按原冻结输入和回执重建执行前缀、收盘权益、回撤、基准及闭合交易周期。产品宿主还须证明实际子进程已回收、Attempt 仍持有有效认领。客户端数据、空队列或摘要相同均不足以建立完成。
+有限任务完成要求实际耗尽输入、标记末根无后继开盘的信号、排空场所回报并验证经济应用及终态。[独立核验函数 `verify_finite_backtest`](../crates/runtime/src/trading/backtest/finite.rs) 按原 `Program`、冻结输入和回执重建执行前缀、收盘权益、回撤、基准及闭合交易周期。产品宿主还须证明实际子进程已回收、Attempt 仍持有有效认领。客户端数据、空队列或摘要相同均不足以建立完成。
 
 正式结果由PostgreSQL一次原子发布，全成员和Run／Attempt终态同时可见；查询读取正式成员，不重新跑整段回测。
 

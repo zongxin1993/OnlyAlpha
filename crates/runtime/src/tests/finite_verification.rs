@@ -66,7 +66,7 @@ impl Run {
 fn warmup_signals_require_the_frozen_program_receipts_and_checkpoint() {
     let sample = Run::new("100.00", false);
     let run = &sample.completed;
-    let verify = |program: &Value,
+    let verify = |program: &onlyalpha_strategy::Program,
                   signals: &[Value],
                   receipts: &[Value],
                   checkpoint: &Value,
@@ -135,21 +135,59 @@ fn warmup_signals_require_the_frozen_program_receipts_and_checkpoint() {
         "BACKTEST_REPLAY_STRATEGY_CONTRACT_INVALID"
     );
 
-    let original = onlyalpha_strategy::Program::from_record(program).unwrap();
     let other = onlyalpha_strategy::Program::new(
-        original.revision().clone(),
-        original.scope().clone(),
-        original.generation(),
-        original.source(),
+        program.revision().clone(),
+        program.scope().clone(),
+        program.generation(),
+        program.source(),
         &"d".repeat(64),
     )
     .unwrap();
     assert_eq!(
-        verify(&other.to_record(), signals, receipts, checkpoint, facts)
+        verify(&other, signals, receipts, checkpoint, facts)
             .unwrap_err()
             .0,
         "BACKTEST_REPLAY_FINITE_PROGRAM_BINDING"
     );
+}
+
+#[test]
+fn strategy_restore_rejects_the_inline_program_checkpoint_without_mutation() {
+    use onlyalpha_strategy::record_fingerprint;
+
+    let sample = Run::new("100.00", false);
+    let current = sample.completed.signal_checkpoint();
+    let mut legacy = current.clone();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("program_fingerprint");
+    legacy["schema_version"] = json!(1);
+    legacy["program"] = sample.completed.program().to_record();
+    let bindings = legacy["component_bindings"].as_object_mut().unwrap();
+    bindings.remove("program_fingerprint");
+    bindings.insert(
+        "schema_version".into(),
+        json!(record_fingerprint(&json!(1))),
+    );
+    bindings.insert(
+        "program".into(),
+        json!(sample.completed.program().fingerprint()),
+    );
+
+    let mut owner = signal_support::executor();
+    let initial = owner.capture_checkpoint().unwrap();
+    assert_ne!(&initial, current);
+    assert!(
+        owner
+            .restore_checkpoint(legacy.to_string().as_bytes(), &record_fingerprint(&legacy))
+            .is_err()
+    );
+    assert_eq!(owner.capture_checkpoint().unwrap(), initial);
+    owner
+        .restore_checkpoint(current.to_string().as_bytes(), &record_fingerprint(current))
+        .unwrap();
+    assert_eq!(&owner.capture_checkpoint().unwrap(), current);
 }
 
 #[test]
