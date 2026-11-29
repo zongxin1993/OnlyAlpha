@@ -724,7 +724,7 @@ fn sim_keeps_source_order_at_equal_times_and_returns_the_consumed_event() {
 }
 
 #[test]
-fn live_denied_dispatch_preserves_following_report_for_observation() {
+fn live_dispatch_error_preserves_report_observation_and_blocks_market() {
     let cfg = config("LIVE");
     let binding = TradingBinding::new(cfg.clone(), &"b".repeat(64)).unwrap();
     let report = venue(&cfg);
@@ -756,15 +756,22 @@ fn live_denied_dispatch_preserves_following_report_for_observation() {
     assert!(matches!(*event, TradingEvent::Market(ref b) if b.timestamp() == &timestamp(1)));
     assert_eq!(source.0.borrow().len(), 2);
     let mut observed = Vec::new();
-    task.run(|_, outcome| {
-        observed.push(matches!(outcome, EventOutcome::VenueObserved));
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(observed, [true, false]);
+    let err = task
+        .run(|_, outcome| {
+            observed.push(matches!(outcome, EventOutcome::VenueObserved));
+            Ok(())
+        })
+        .unwrap_err();
+    let TradingRunError::Processing { event, error } = err else {
+        panic!("应返回被拦截的后续行情")
+    };
+    assert_eq!(error.0, "TRADING_SUBMISSION_RECOVERY_REQUIRED");
+    assert!(matches!(*event, TradingEvent::Market(ref b) if b.timestamp() == &timestamp(2)));
+    assert_eq!(observed, [true]);
+    assert_eq!(task.engine().events(), 0);
     assert_eq!(
         &*strategy.cash.borrow(),
-        &["1000", "900"].map(|v| v.parse::<OnlyDecimal>().unwrap())
+        &["1000".parse::<OnlyDecimal>().unwrap()]
     );
     let (owner, gateway) = task.into_parts().3.into_parts();
     assert_eq!(owner.observed, vec![report]);
