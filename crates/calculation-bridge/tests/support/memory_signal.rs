@@ -91,7 +91,7 @@ pub fn parts() -> (Program, ProgramNodes) {
     });
     let graph = Graph::new(products.iter().map(|p| (native(p), None)).collect()).unwrap();
     let first = bar(1, "1.00");
-    let recipe = onlyalpha_market_data::construction::OnlyConstructionRecipe::native(
+    let recipe = onlyalpha_market_data_construction::OnlyConstructionRecipe::native(
         first.bar_type().semantic().clone(),
     );
     let revision = Revision::new(

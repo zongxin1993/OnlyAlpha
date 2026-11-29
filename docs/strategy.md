@@ -26,8 +26,6 @@ candidate，再原子替换。失败候选不得改变 receiver。外部保留�
 
 原生 Predicate 和 Operator 使用[计算桥](../crates/calculation-bridge/README.md)提供的适配器。Rust owner 按 Definition、实际实现指纹、端口和状态能力核对节点，以声明的预热期判定 readiness。原 Backend 的节点 Worker 与 Python 因子 SDK 已退役。算子语义见[内置算子、指标与因子表达](repository-product-architecture.md#内置算子指标与因子表达)。
 
-Infrastructure 的 `StrategyPreparation` 将真实 MarketData immutable plans/accepted preparation receipt 交给 Strategy；pure preparation callback
-只确认 preparation，不隐藏 Strategy 状态，也不代表实际决策执行。该首个 coordinator 限定一个 Cluster、一个 primary instrument 和 exact source/
-construction recipe；纯 Strategy 支持显式多商品隔离。行情和决策 checkpoint 必须关联同一 cut 并一起 fresh restore。Strategy parent 必须匹配 Pipeline 自己持有的实际 preparation receipt；末根 Bar 相等不能替代输入 prefix 相同。
+[有限回测入口](../crates/runtime/src/trading/backtest/playback.rs)接收冻结行情和调用方提供的策略执行器，启动时核对输入、程序与修订的指纹，并校验投资域和行情语义。当前有限回测使用单标的输入。策略执行器按标的隔离节点状态；其检查点只覆盖对应程序的决策与节点状态。
 
 该组件不拥有 Order/Risk/Portfolio/Broker、外部执行事实、持久业务历史迁移或正式 Runtime activation，也不声明 Web 产品性能已经改善。

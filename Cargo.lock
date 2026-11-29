@@ -1535,7 +1535,7 @@ dependencies = [
  "criterion",
  "onlyalpha-calculation",
  "onlyalpha-domain",
- "onlyalpha-market-data",
+ "onlyalpha-market-data-construction",
  "onlyalpha-operators",
  "onlyalpha-predicates",
  "onlyalpha-strategy",
