@@ -1,5 +1,5 @@
 //! Actual native predicate consumer; no Runtime admission or publication proof.
-use onlyalpha_calculation_bridge::native_predicates::PredicateCalculation;
+use onlyalpha_calculation::native_predicates::PredicateCalculation;
 use serde_json::{Value, json};
 
 fn reference() -> Value {

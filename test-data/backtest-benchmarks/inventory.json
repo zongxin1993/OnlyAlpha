@@ -170,8 +170,8 @@
       "status": "reference-required"
     },
     {
-      "crate": "calculation-bridge",
-      "target": "workload",
+      "crate": "calculation",
+      "target": "native_operator",
       "operation": "OperatorCalculation RollingMean/Delay stream push/restore",
       "unit": "samples",
       "sizes": [

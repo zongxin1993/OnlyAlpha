@@ -1,6 +1,5 @@
 //! Pure mathematical declarations; these values are not PG READY or Run grants.
-use onlyalpha_calculation::program::Program;
-use onlyalpha_calculation_bridge::{ImplementationArtifact, ProgramCalculation};
+use onlyalpha_calculation::{ImplementationArtifact, ProgramCalculation, program::Program};
 use serde_json::{Value, json};
 use std::sync::Arc;
 fn source() -> Value {

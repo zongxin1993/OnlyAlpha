@@ -1,12 +1,12 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use onlyalpha_calculation_bridge::native_operators::OperatorCalculation;
+use onlyalpha_calculation::native_operators::OperatorCalculation;
 use serde_json::json;
 use std::{hint::black_box, time::Duration};
 fn bench(c: &mut Criterion) {
     for name in ["rolling_mean", "delay"] {
         let op = OperatorCalculation::resolve(
             &format!("onlyalpha.operator.{name}"),
-            onlyalpha_calculation_bridge::native_operators::SEMANTIC_VERSION,
+            onlyalpha_calculation::native_operators::SEMANTIC_VERSION,
             &json!({"period":{"type":"INTEGER","value":20}}),
             &json!({"value":{"source":"bar.close","node_fingerprint":null,"output_name":"close"}}),
         )

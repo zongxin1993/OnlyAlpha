@@ -56,18 +56,11 @@ instances. Python tests retain the normalized literal tuple and explicit positio
 ambient precision and test the common Arrow decimal128(38,18) input/literal envelope with exact output cardinality. Rust rejects
 wrong family/layout/operator/version and wrong arity before missing; compile-fail coverage prevents a missing required literal.
 
-## Bounded native Calculation consumer
+## 原生计算适配
 
-The Infrastructure calculation bridge exposes `native_predicates::PredicateCalculation` over the existing Product Definition2
-contract. It rematerializes exact version-1 DECIMAL reference/literal comparisons and nullable Boolean/terminal definitions;
-`from_record` rejects changes to resolved ports, parameters, missing policy, time, numeric or warmup semantics. Other scalar
-families are unavailable in this consumer and never select a Python fallback. Evaluation accepts exact input names, nullable
-Boolean values and the fixed-point DECIMAL text described above, and delegates behavior to the canonical Predicate crate.
-Null terminal values remain null until the owning Strategy applies its signal semantics.
+[`native_predicates::PredicateCalculation`](../crates/calculation/src/native_predicates.rs) 基于 Product Definition2 契约解析版本 1 的精确 DECIMAL 比较、可空布尔值和信号终端定义。`from_record` 校验端口、参数、缺值策略、事件时间、数值规则和预热要求。求值时按精确输入名接收可空布尔值和前述定点十进制文本，交由 `onlyalpha-predicates` 执行。信号终端保留 null，由策略按信号语义处理。
 
-The bridge owns no Research permission, Runtime selection, equivalence certificate, Strategy identity or Freeze publication.
-Product lowering may combine these definitions with exact installed numerical definitions, but must separately anchor the
-immutable authoring composition, Dataset and original Runtime capability/implementation set before execution or publication.
+产品宿主在执行或发布前分别核对不可变的作者声明、数据集、运行能力和实际执行工件，并负责研究权限、等价证书、策略身份及冻结发布。
 
 ## Independent vectors and validation
 

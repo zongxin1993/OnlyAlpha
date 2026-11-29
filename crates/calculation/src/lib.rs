@@ -30,7 +30,13 @@ pub use state::{
 };
 
 pub mod finite_input;
+mod implementation_artifact;
+pub mod native_operators;
+pub mod native_predicates;
 pub mod product;
+mod program_definition;
+pub use implementation_artifact::ImplementationArtifact;
+pub use program_definition::ProgramCalculation;
 
 #[cfg(test)]
 #[path = "tests/program_tests.rs"]

@@ -1,12 +1,9 @@
 //! Native graph adapter over already selected programs and implementations.
 //! These values prove mathematics/binding only, never PG certification or admission.
-use crate::{
-    ImplementationArtifact,
+use onlyalpha_calculation::{
+    CalculationState, Definition, ExecutionBinding, ImplementationArtifact,
     native_operators::{OperatorCalculation, OperatorStream},
     native_predicates::PredicateCalculation,
-};
-use onlyalpha_calculation::{
-    CalculationState, Definition, ExecutionBinding,
     product::Definition as ProductDefinition,
     program::{BoundProgram, ProgramInput, ProgramInstance, ProgramValue},
 };

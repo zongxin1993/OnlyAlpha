@@ -1,6 +1,9 @@
 //! 原生算子的 Calculation 适配器。事件时间、标的顺序和准入由调用方负责。
-use crate::ImplementationArtifact;
-use onlyalpha_calculation::product::{Definition, TypeDeclaration, normalize_scalar};
+use crate::{
+    ImplementationArtifact,
+    product::{Definition, TypeDeclaration, normalize_scalar},
+    record::hash,
+};
 use onlyalpha_operators::algebra::{
     Decimal, Error as KernelError, Kernel, Operator, Parameters, Stream,
 };
@@ -380,7 +383,7 @@ impl OperatorCalculation {
         let record = self.definition.to_record();
         let (resources, bundle) = artifact.manifest_resources();
         let mut identity = json!({"domain":"onlyalpha.calculation.implementation","schema_version":1,"calculation_type_reference":{"kind":"INDICATOR","type_id":record["type_id"],"semantic_version":SEMANTIC_VERSION},"backend_kind":backend,"entrypoint_identity":if backend=="RESEARCH" {"onlyalpha_calculation_bridge.native_operators:OperatorCalculation.evaluate_batch"}else{"onlyalpha_calculation_bridge.native_operators:OperatorStream.push"},"implementation_bundle_fingerprint":bundle,"semantic_dependencies":[]});
-        let fingerprint = onlyalpha_strategy::record_fingerprint(&identity);
+        let fingerprint = hash(&identity);
         identity.as_object_mut().ok_or(INVALID)?.remove("domain");
         identity["resources"] = resources;
         identity["implementation_fingerprint"] = json!(fingerprint);
@@ -546,8 +549,8 @@ pub fn provider_record(
             })
         })
         .collect::<Vec<_>>();
-    calculations.sort_by_key(onlyalpha_strategy::record_fingerprint);
-    let content_fingerprint = onlyalpha_strategy::record_fingerprint(&json!({
+    calculations.sort_by_key(hash);
+    let content_fingerprint = hash(&json!({
         "kind":"OPERATOR","calculations":calculations,"private_factor_snapshot":null
     }));
     Ok(json!({
@@ -789,14 +792,11 @@ mod tests {
                 .iter()
                 .all(|row| row["type"]["semantic_version"] == "3")
         );
-        let fingerprints = calculations
-            .iter()
-            .map(onlyalpha_strategy::record_fingerprint)
-            .collect::<Vec<_>>();
+        let fingerprints = calculations.iter().map(hash).collect::<Vec<_>>();
         assert!(fingerprints.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(
             provider["content_fingerprint"],
-            onlyalpha_strategy::record_fingerprint(
+            hash(
                 &json!({"kind":"OPERATOR","calculations":calculations,"private_factor_snapshot":null})
             )
         );
@@ -809,7 +809,7 @@ mod tests {
             assert_ne!(next["content_fingerprint"], provider["content_fingerprint"]);
             assert_eq!(
                 next["content_fingerprint"],
-                onlyalpha_strategy::record_fingerprint(
+                hash(
                     &json!({"kind":"OPERATOR","calculations":next["calculations"],"private_factor_snapshot":null})
                 )
             );

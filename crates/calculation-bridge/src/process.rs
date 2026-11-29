@@ -29,7 +29,7 @@ impl std::fmt::Display for WorkerError {
 }
 impl std::error::Error for WorkerError {}
 pub type Result<T> = std::result::Result<T, WorkerError>;
-pub(crate) fn sha(s: &str) -> bool {
+fn sha(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))

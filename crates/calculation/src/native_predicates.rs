@@ -1,6 +1,9 @@
 //! Bounded Calculation consumer of native Predicate semantics; no Runtime grant.
-use crate::ImplementationArtifact;
-use onlyalpha_calculation::product::{Definition, normalize_scalar};
+use crate::{
+    ImplementationArtifact,
+    product::{Definition, normalize_scalar},
+    record::hash,
+};
 use onlyalpha_predicates::{
     decimal_predicate::{DecimalLiteralPredicate, DecimalOperand, DecimalPredicate},
     predicate::Predicate,
@@ -154,7 +157,7 @@ impl PredicateCalculation {
             "entrypoint_identity":"onlyalpha_calculation_bridge.native_predicates:PredicateCalculation.evaluate",
             "implementation_bundle_fingerprint":bundle,"semantic_dependencies":[]
         });
-        let fingerprint = onlyalpha_strategy::record_fingerprint(&identity);
+        let fingerprint = hash(&identity);
         identity.as_object_mut().ok_or(INVALID)?.remove("domain");
         identity["resources"] = resources;
         identity["implementation_fingerprint"] = json!(fingerprint);

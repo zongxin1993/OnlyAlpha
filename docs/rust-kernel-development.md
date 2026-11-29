@@ -18,7 +18,7 @@ repository root. They identify source owners and consumers, not a second semanti
 
 | 职责 | 历史 Python 位置 | Rust 实现归属 |
 | --- | --- | --- |
-| Backend-neutral type definitions, parameters and semantic references | `src/onlyalpha/calculation/predicate.py` | Exact type/version resolution in `crates/predicates/src/{predicate,integer_predicate,boolean_equality,string_equality}.rs`; 当前原生定义和解析器位于 `crates/calculation-bridge/src/native_predicates.rs` |
+| Backend-neutral type definitions, parameters and semantic references | `src/onlyalpha/calculation/predicate.py` | Exact type/version resolution in `crates/predicates/src/{predicate,integer_predicate,boolean_equality,string_equality}.rs`; 当前原生定义和解析器位于 `crates/calculation/src/native_predicates.rs` |
 | Scalar TRADING evaluation | `src/onlyalpha/runtime/trading/predicate.py` | The same four Rust modules implement the selected typed scalar semantics; they do not provide Python backend registration or Runtime composition |
 | Exact finite Decimal reference/literal comparison | `src/onlyalpha/calculation/value_semantics.py` via the registered Predicate backends | `crates/predicates/src/decimal_predicate.rs` implements the twelve typed comparisons, with immutable literal/position configuration; no arithmetic or diagnostic transport |
 | Batch RESEARCH evaluation | 历史 Python 批量执行 | 冻结输入由 Runtime 的 Research 接口按向量内核执行 |
@@ -350,7 +350,7 @@ admitted semantic closure; the worker closure adds its existing Gateway protocol
 
 ## Strategy decision responsibility map
 
-`crates/strategy` 负责 Revision2、精确的执行程序、确定性图计算、readiness、策略决策与组件恢复。可复用协议和原生适配位于 [calculation-bridge](../crates/calculation-bridge/README.md)，交易任务通过 [Runtime](../crates/runtime/README.md) 装配。原产品 Worker 与 Python 算法执行器已退役。
+`crates/strategy` 负责 Revision2、精确的执行程序、确定性图计算、readiness、策略决策与组件恢复。[计算库](../crates/calculation/README.md)提供原生计算适配器，[计算桥](../crates/calculation-bridge/README.md)提供协议和策略节点适配器，交易任务通过 [Runtime](../crates/runtime/README.md) 装配。原产品 Worker 与 Python 算法执行器已退役。
 
 Audit corrections include withdrawing the entire owner after a possibly partial node update, fresh atomic restore, and rejecting stale
 upstream readiness. The Python reference is preserved for classified comparison, not reproduced when those audited behaviors are defective.

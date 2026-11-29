@@ -1,3 +1,4 @@
+use crate::record::{hash, is_sha256};
 use serde_json::{Value, json};
 
 /// 宿主核验的可执行工件，以发行目录内的相对路径和实际字节摘要标识。
@@ -17,7 +18,7 @@ impl ImplementationArtifact {
             || relative_path
                 .split('/')
                 .any(|part| matches!(part, "" | "." | ".."))
-            || !crate::process::sha(byte_sha256)
+            || !is_sha256(byte_sha256)
         {
             return Err("IMPLEMENTATION_ARTIFACT_INVALID");
         }
@@ -30,7 +31,7 @@ impl ImplementationArtifact {
     pub(crate) fn manifest_resources(&self) -> (Value, String) {
         let resources =
             json!([{"relative_path": self.relative_path, "byte_sha256": self.byte_sha256}]);
-        let fingerprint = onlyalpha_strategy::record_fingerprint(&json!({
+        let fingerprint = hash(&json!({
             "domain": "onlyalpha.calculation.implementation-bundle", "schema_version": 1, "resources": resources
         }));
         (resources, fingerprint)

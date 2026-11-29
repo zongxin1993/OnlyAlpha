@@ -320,7 +320,7 @@ Its versioned Definition3 identity correction is not Python Definition2 wire/has
 remain exact calculation/plugin execution, scoped state/readiness, then MarketData/Cluster composition. Consult the
 [responsibility map](rust-kernel-development.md#calculation-responsibility-map) and existing R3-R8 migration gates.
 
-Calculation 负责节点执行游标。原 Backend 的进程调度、节点调度和 Python 私有因子执行器随旧包退役。可复用协议和原生适配位于 `crates/calculation-bridge/`，Gateway 消息定义位于 `contracts/gateway/v1/`。历史设计见
+Calculation 负责节点执行游标。原 Backend 的进程调度、节点调度和 Python 私有因子执行器随旧包退役。原生计算适配由 `crates/calculation/` 提供。可复用协议及策略节点适配位于 `crates/calculation-bridge/`，Gateway 消息定义位于 `contracts/gateway/v1/`。历史设计见
 [execution boundary design](superpowers/specs/2026-10-18-rust-calculation-worker-design.md) for lifecycle, exact binding,
 checkpoint admission and UNKNOWN behavior. This isolated comparison does not activate a Runtime participant or authorize
 historic data conversion. Subsequent MarketData/Cluster composition must consume the same ordered facts, exact generation
