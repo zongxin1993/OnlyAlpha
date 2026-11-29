@@ -626,7 +626,7 @@ ADR 0117 规定发行工件与 Runtime 的绑定。与位置无关的 Distributi
 
 同一 Artifact Store 可以保留 [Rust 开发](rust-kernel-development.md#retained-native-diagnostic-artifacts) 定义的 SUPPORT 专用 Linux Kernel 诊断 ELF。其 target 和确切字节属于保留输入。正式准入仍要求相应执行工件及验证证据。
 
-旧 Python Generation manager 的 [Predicate 比较诊断](predicate-comparison.md) 随该包退役。历史比较契约保留其原用途，当前 Runtime 准入和原生执行覆盖需要独立验证。保留的原生诊断入口遵循原比较权限范围。
+旧 Python Generation manager 的比较服务和 Rust `predicate-diagnostic` 均已退役。[历史比较契约](predicate-comparison.md) 用于解释原诊断工件和记录。Runtime 准入和原生执行覆盖仍须独立验证。
 
 One append-only hash-chained generation ledger is the durable operational Authority for READY, `ACTIVE_FOR_NEW_WORK`, DRAINING/RETIRED
 and immutable work bindings. Activation and rollback are expected-current compare-and-set transitions; a Run reads the pointer once and

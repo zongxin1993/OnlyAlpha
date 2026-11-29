@@ -1,5 +1,7 @@
 # Stateless Predicate comparison diagnostic
 
+> 历史契约。旧 Python Generation 比较服务和 Rust `predicate-diagnostic` 可执行文件均已退役。此文记录原工件和诊断协议，供查阅历史记录。
+
 This Infrastructure diagnostic compares the six stateless Boolean/terminal types in
 [Predicate semantics](predicate-semantics.md), six reference plus six fixed-literal [integer comparisons](integer-predicate-semantics.md), and eight [Boolean/string equality types](scalar-equality-semantics.md), semantic version `1`. It is a bounded first consumer of the
 [Rust implementation](rust-kernel-development.md), governed by ADR 0117 and ADR 0139. It does not select a Runtime

@@ -21,15 +21,14 @@ This slice does not change Python admission or Research transport. Distribution/
 The Rust library accepts a private-field borrowed `IntegerOperand` constructed from canonical decimal ASCII text: `0`, or an
 optional minus followed by a digit 1–9 and zero or more digits 0–9. Thus plus, leading zero, negative zero, decimal/exponent notation,
 whitespace, Unicode digits and Boolean/null words are explicit InvalidInteger errors. Missing is passed as typed `None`, never
-constructed by swallowing a parse error. This text is a Rust API/test representation, not a new persistent identity format. The separate [comparison diagnostic](predicate-comparison.md) adopts the same spelling within its explicit transport budget.
+constructed by swallowing a parse error. This text is a Rust API/test representation, not a new persistent identity format.
 Arbitrary digit length is supported within the caller's available string memory; no i64/i128/usize numeric conversion, float,
 truncation or rounding is used. Comparison examines sign, magnitude digit count, then equal-length ASCII digits, reversing magnitude
 order for negatives. It allocates no big-integer arithmetic structure and requires no external crate.
 
 Wrong type/version resolves to an explicit UnknownType/UnknownVersion error, with no fallback. Evaluation checks exactly two
 operands before missing propagation; wrong arity is InvalidArity, never false or missing. PredicateError gains InvalidInteger for
-the new parser; existing Boolean methods still return only their original applicable errors. This development-period
-Rust API/error variants remain distinct from the separately versioned diagnostic process frame.
+the new parser; existing Boolean methods still return only their original applicable errors.
 
 ## Independent vectors and proof boundary
 
@@ -42,8 +41,7 @@ from the Boolean corpus by the existing Rust checker.
 
 Registered Python TRADING and Rust consume every case; registered RESEARCH consumes the int64-representable subset. Tests preserve
 replay/reversal and exact bool/null equality; Rust rejects noncanonical spelling, wrong family/version and wrong arity. Linux debug
-and release use the same corpus and no profile-specific tolerance. The separate bounded [sealed-generation diagnostic](predicate-comparison.md) compares both scalar subsets. Library correctness and that diagnostic do not establish official Runtime admission, whole-Kernel equivalence,
-Decimal arithmetic, persistent identity, recovery/UNKNOWN behavior or latency improvement.
+and release use the same corpus and no profile-specific tolerance. Runtime 准入、内核等价、十进制运算、持久身份、恢复及 UNKNOWN 处理和性能各需相应的验证证据。
 
 ## Engineering evidence and derived guards
 
@@ -78,5 +76,3 @@ Expectations are never obtained by executing either backend. Exact-byte guards r
 literal, position, duplicate or truncated rows. Registered Python TRADING and the Rust library consume every case with repetition,
 reversal and fresh instances; Python RESEARCH consumes the common int64 input/literal envelope. Omitted `literal_left` is checked
 against explicit false in the owning Python registry. Wrong Rust family/version/arity remains an error, never a nullable result.
-
-The bounded [sealed-generation diagnostic](predicate-comparison.md) also admits these six literal types, binding the required literal and its position independently from ordered input rows. It does not create equivalence Evidence, select a Runtime implementation or establish performance gains.
