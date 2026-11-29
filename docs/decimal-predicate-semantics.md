@@ -75,9 +75,7 @@ Decimal precision between 2 and 50. RESEARCH uses only the explicit common Arrow
 and checks output cardinality and exact Boolean/null values. This does not certify arbitrary Python Decimal values in Arrow.
 Rust tests additionally reject malformed values, wrong identities/versions/arity and wrong scalar types, in Linux debug and release.
 
-The existing V4 sealed-generation diagnostic remains limited to its 26 Boolean/integer/string types and 904 vectors. These six
-reference types and six literal types below are library-only until a separate bounded transport/diagnostic consumer is implemented and verified. This slice
-provides no Decimal arithmetic/rounding, Runtime activation, state/recovery, deployment-upgrade or latency proof.
+这些向量验证十进制比较和非法输入处理。Runtime 准入、恢复、部署升级与性能各需相应的验证证据。
 
 ## Engineering evidence and derived protection
 

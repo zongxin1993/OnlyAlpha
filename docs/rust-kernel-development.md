@@ -4,12 +4,7 @@
 
 The library in `crates/predicates/` implements the six stateless Boolean/terminal primitives in
 [Predicate semantics](predicate-semantics.md), the six reference plus six fixed-literal [integer comparisons](integer-predicate-semantics.md), eight [Boolean/string equality types](scalar-equality-semantics.md), and six reference plus six fixed-literal [finite Decimal comparisons](decimal-predicate-semantics.md). It owns no Runtime selection, official state, persistence, Broker access or effects.
-Python remains the admitted implementation; building this library grants no execution or LIVE permission. Managed comparison and
-historical artifact retention remain governed by ADR 0139 and ADR 0117. The private local diagnostic process frame is defined in [Predicate comparison](predicate-comparison.md). No FFI, cross-node transport, plugin worker or async runtime is introduced.
-
-Predicate isolation runs the library unit and independent vector tests from its own source/dependency closure. The diagnostic
-process/Generation integration remains separately exercised in the full workspace gate; it is Infrastructure evidence, not
-a prerequisite for the pure Predicate library build.
+执行准入和实盘授权由各自的正式契约决定。旧 Generation 的比较服务及 Rust 诊断程序均已退役。历史工件按 ADR 0139 和 ADR 0117 保留。
 
 ## Predicate responsibility map
 
@@ -22,23 +17,12 @@ repository root. They identify source owners and consumers, not a second semanti
 | Scalar TRADING evaluation | `src/onlyalpha/runtime/trading/predicate.py` | The same four Rust modules implement the selected typed scalar semantics; they do not provide Python backend registration or Runtime composition |
 | Exact finite Decimal reference/literal comparison | `src/onlyalpha/calculation/value_semantics.py` via the registered Predicate backends | `crates/predicates/src/decimal_predicate.rs` implements the twelve typed comparisons, with immutable literal/position configuration; no arithmetic or diagnostic transport |
 | Batch RESEARCH evaluation | 历史 Python 批量执行 | 冻结输入由 Runtime 的 Research 接口按向量内核执行 |
-| Isolated exact-artifact comparison orchestration | 随旧 Generation manager 包退役的比较服务 | `crates/predicates/src/bin/predicate-diagnostic.rs` 保留私有诊断入口，其允许范围由原比较契约限定 |
-| Independent shared expected values | `test-data/predicate/`, regenerated and byte-guarded by the owning scripts/tests | Both languages consume the same corpora; neither implementation generates the other's expected results |
-| Language-specific verification | `tests/calculation/test_{predicate,integer_predicate,scalar_equality}_vectors.py` | `crates/predicates/tests/` contains the corresponding Rust corpus, literal and diagnostic tests |
+| Independent shared expected values | `test-data/predicate/`, regenerated and byte-guarded by the owning scripts/tests | The Rust library validates against the independent corpora |
+| Language-specific verification | `tests/calculation/test_{predicate,integer_predicate,scalar_equality}_vectors.py` | `crates/predicates/tests/` contains the corresponding Rust corpus and literal tests |
 
-The owning Contracts are [Boolean/terminal semantics](predicate-semantics.md), [integer reference/literal semantics](integer-predicate-semantics.md),
-[Boolean/string equality semantics](scalar-equality-semantics.md) and [isolated comparison](predicate-comparison.md). A matching
-module name does not extend any Contract's supported types, numerical envelope, batch shape or diagnostic admission.
-The separate `src/onlyalpha/application/calculation_equivalence.py` owns formal Calculation equivalence certification; the native
-diagnostic service neither replaces that authority nor publishes its admission-grade Evidence.
+谓词语义见 [布尔逻辑和信号终端](predicate-semantics.md)、[整数比较](integer-predicate-semantics.md)、[布尔与字符串相等性](scalar-equality-semantics.md)和[十进制比较](decimal-predicate-semantics.md)。十进制参考值和字面量比较分别使用 264 条和 504 条独立用例。计算认证按所属正式契约验证。
 
-The Decimal library additionally consumes independent 264-row reference and 504-row literal corpora; those twelve types are outside the V4 diagnostic allowlist.
-
-The current separation already distinguishes definitions, scalar evaluation, batch evaluation and diagnostic orchestration.
-Retain those paths while extending the selected semantic slices; no mirrored `research`, `application` or `runtime` shell is
-needed inside the Rust library. Create a nested Rust module only when actual responsibilities/dependencies warrant it, and migrate
-its real consumers atomically without old-path compatibility re-exports. New work binds the resulting exact implementation;
-existing work keeps its retained artifact. Source movement alone does not redefine semantic type/version identity.
+定义、标量求值和批量求值各有归属。新增 Rust 模块以实际职责和依赖为依据。调用方随接口变更同步迁移，新作业绑定确切实现，既有作业按原工件身份追溯。仅移动源码不改变语义类型及版本。
 
 ## Time responsibility map
 
@@ -86,8 +70,7 @@ explicit error; errors are not false or missing. Unary versus binary arity is ch
 inhabit the typed API. The integer module parses exact canonical decimal integer spellings without fixed-width conversion or arithmetic. Decimal reference comparison is exact and stateless; its fixed-point parser is not arithmetic or a diagnostic encoding. No timestamp parser, Decimal arithmetic, persistent identity hashing, transaction or recovery protocol is present, so this subset provides no evidence about their rounding/replay behavior. Future modules must add their own
 Contracts/vectors; do not infer full Kernel equivalence from these Boolean tests.
 
-The Boolean implementations use the same recorded 30-row corpus. Integer reference comparisons use their independent 216-row corpus; literal comparisons use a separate 408-row corpus, with required literal and position configuration. Both are checked by Python registered backends and the Rust library. The sealed-generation local diagnostic process compares these subsets plus the 250-row Boolean/string equality corpus under [its bounded V4/schema-4 private Contract](predicate-comparison.md), covering 904 independent cases across 26 exact types. Both registered Python backends and Rust retain the shared equality corpus checks; diagnostic integration does not grant formal Calculation certification or Runtime admission. Independent corpus byte guards run before Rust checks;
-Rust tests preserve ordered rows, repeated evaluation, reversed order and distinct terminal identities. Errors remain different
+Rust 位于 `crates/predicates/tests/` 的语义测试使用独立参考数据。布尔逻辑和信号终端有 30 条，整数参考值和字面量比较分别有 216 条和 408 条，布尔和字符串相等性有 250 条。Rust tests preserve ordered rows, repeated evaluation, reversed order and distinct terminal identities. Errors remain different
 from a nullable scalar. Builds use checked overflow and unwind in both profiles; this does not substitute for future checked
 arithmetic tests. A fresh stateless library evaluation is not deployment upgrade/recovery evidence.
 
@@ -130,7 +113,7 @@ declared digest matches. Missing/corrupt exact artifacts fail without a locator/
 Both new and historical Python Generation construction reject a native diagnostic before venv/pip/process execution. Historical
 preflight failure preserves a pre-existing environment; cleanup applies only after the current invocation atomically creates
 its own environment directory. A competing directory creation fails without deleting the other invocation's files. Retention does not admit a native Kernel, activate a Generation, bind work, publish equivalence Evidence or
-create a second official writer. Existing generation/work-binding authorities remain unchanged. The isolated [comparison consumer](predicate-comparison.md) verifies exact retained bytes, inputs, generation/work ownership and failure outcomes. File retention alone is not Python/Rust equivalence, compiler provenance or performance evidence.
+create a second official writer. Existing generation/work-binding authorities remain unchanged. [历史比较契约](predicate-comparison.md) 记录当时如何核验工件、输入、Generation 和作业归属。File retention alone is not Python/Rust equivalence, compiler provenance or performance evidence.
 
 This is an additive development-period manifest domain extension. Older readers refuse the new native logical name; no historical
 wheel is rewritten, no schema fallback is added, and no deployment of mixed readers is certified by these storage tests.
