@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 use onlyalpha_calculation::{CalculationState, Definition, ExecutionBinding, Graph};
-use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBar, time::OnlyTimestamp};
+use onlyalpha_domain::{
+    base::OnlyDomainModel, identifiers::OnlyInstrumentId, market::OnlyBar, time::OnlyTimestamp,
+};
 use onlyalpha_market_data_construction::OnlyConstructionRecipe;
 use onlyalpha_strategy::*;
 use serde_json::{Value, json};
@@ -36,6 +38,9 @@ fn definition(id: &str, role: &str, upstream: Option<&str>) -> Definition {
     Definition::from_record(&r).unwrap()
 }
 pub fn revision() -> Revision {
+    revision_for(vec![bar(1).instrument_id().clone()])
+}
+pub fn revision_for(universe: Vec<OnlyInstrumentId>) -> Revision {
     let root = definition("test.scalar", "VALUE", None);
     let node = root.fingerprint();
     let terminal: Vec<_> = [
@@ -62,7 +67,7 @@ pub fn revision() -> Revision {
         .collect();
     let b = bar(1);
     Revision::new(
-        vec![b.instrument_id().clone()],
+        universe,
         b.bar_type().semantic().clone(),
         OnlyConstructionRecipe::native(b.bar_type().semantic().clone()),
         graph,

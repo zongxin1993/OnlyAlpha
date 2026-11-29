@@ -258,14 +258,14 @@ pub struct ResearchRun<C: NodePort> {
 /// ```
 #[derive(Debug)]
 pub struct CompletedResearch {
-    program: Value,
+    program: Program,
     inputs: String,
     signals: Vec<Value>,
     calculations: Vec<Value>,
     execution_fingerprint: String,
 }
 impl CompletedResearch {
-    pub fn program(&self) -> &Value {
+    pub fn program(&self) -> &Program {
         &self.program
     }
     pub fn input_fingerprint(&self) -> &str {
@@ -346,7 +346,7 @@ impl<C: NodePort> ResearchRun<C> {
         }
         let execution_fingerprint = record_fingerprint(&self.signal.finish_barrier()?);
         Ok(CompletedResearch {
-            program: self.signal.program().to_record(),
+            program: self.signal.executor.program,
             inputs: record_fingerprint(&json!(
                 self.inputs
                     .iter()

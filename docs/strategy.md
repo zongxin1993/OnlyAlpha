@@ -9,7 +9,7 @@
 ## Rust decision component boundary
 
 `crates/strategy/` 是可独立构建的纯语义库，依赖 Domain、Calculation 与既有 MarketData Construction 值模型。
-该库使用 Revision2 / Definition3 组件契约。正式修订、冻结和任务准入属于产品宿主；调用时须绑定精确选定的 SourceRevision 和实际执行能力。
+该库使用 Revision2 / Definition3 组件契约。调用方用 `Revision::new` 传入类型化信号图、节点描述和信号绑定。正式修订、冻结和任务准入属于产品宿主，调用时须绑定精确选定的修订和实际执行能力。
 component constructor、fingerprint 和技术比较不会生成正式 Freeze、equivalence evidence 或 LIVE 权限；不提供旧历史转换、别名或 fallback。
 
 Revision2 绑定完整 Universe、RAW Bar semantic、construction recipe、确定性 DAG、逐节点 TRADING implementation 与三个 Boolean role output。
@@ -21,8 +21,7 @@ producer；不存在的 CROSS_SECTION TRADING capability 必须明确拒绝，�
 之前拒绝。按稳定图顺序传递当前输入位置的上游输出，严格检查端口类型、nullable 和 readiness；未就绪返回 BLOCKED，不能复用旧 READY。
 终端 null 按已声明的 FALSE policy 处理。节点可能已消费输入后的异常、panic、UNKNOWN 或坏 receipt 使整个 owner 待恢复；禁止盲重试前序节点。
 
-checkpoint schema2 通过 `program_fingerprint` 绑定 owner 已持有的 exact immutable Program，保留完整 input prefix、accepted observation/outcome、每个节点 cursor/receipt/native state 与成功确认时保存的 state fingerprint；恢复先核对原 Program，再创建完整 fresh
-candidate，再原子替换。失败候选不得改变 receiver。外部保留的 expected digest 是信任根，派生 manifest 不是认证签名。schema1 checkpoint 保留原 inline Program 的 exact reader、canonical bytes 和 hash 解释，不转换为 schema2；新 capture 只使用 schema2。恢复不查询 current/latest Program，不改变 Strategy Revision identity，不删除任何节点状态、输入身份或历史。
+策略检查点只接受 schema 2，通过 `program_fingerprint` 绑定执行器已持有的精确 `Program`，保存完整输入前缀、已接受的观察与结果，以及各节点的游标、回执、原生状态和成功确认时的状态指纹。恢复以调用方独立保存的预期摘要核对正文，随后验证程序绑定、各组件摘要和完整候选，全部通过后原子替换。旧 schema 1 的内联程序检查点会被拒绝。
 
 策略库的 [`ProgramNodes`](../crates/strategy/src/program_nodes.rs) 将计算库的原生算子和谓词接入 `NodePort`。策略库按 Definition、实际实现指纹、端口和状态能力核对节点，按声明的预热期判定就绪状态。声明式因子表达式由 [`FactorExpr`](../crates/calculation/src/factor_expr/mod.rs) 编译，经向量或事件内核执行。算子语义见[内置算子、指标与因子表达](repository-product-architecture.md#内置算子指标与因子表达)。
 

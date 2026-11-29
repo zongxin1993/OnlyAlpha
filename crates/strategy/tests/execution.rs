@@ -6,53 +6,38 @@ use onlyalpha_strategy::*;
 use serde_json::{Value, json};
 use support::*;
 #[test]
-fn revision_records_are_exact_and_explicitly_schema_two() {
-    let r = revision();
-    let record = r.to_record();
-    assert_eq!(record["schema_version"], 2);
-    assert_eq!(Revision::from_record(&record).unwrap(), r);
-    for mode in [
-        "schema",
-        "hash",
-        "graph",
-        "extra",
-        "signal",
-        "implementation",
-    ] {
-        let mut v = record.clone();
-        match mode {
-            "schema" => v["schema_version"] = json!(1),
-            "hash" => v["strategy_fingerprint"] = json!("a".repeat(64)),
-            "graph" => v["decision_graph_fingerprint"] = json!("a".repeat(64)),
-            "extra" => v["extra"] = Value::Null,
-            "signal" => v["signals"][0]["node_fingerprint"] = json!("a".repeat(64)),
-            _ => v["implementations"][0]["state_capability"] = json!("INFER"),
-        };
-        assert!(Revision::from_record(&v).is_err(), "{mode}");
-    }
-}
-#[test]
-fn retained_program_requires_exact_scope_and_node_bindings() {
+fn program_record_retains_the_revision_and_exact_node_bindings() {
     let program = program();
     let record = program.to_record();
-    assert_eq!(Program::from_record(&record).unwrap(), program);
-    for field in [
-        "schema_version",
-        "scope",
-        "bindings",
-        "generation",
-        "source",
-        "artifact",
-    ] {
-        let mut changed = record.clone();
-        match field {
-            "schema_version" => changed[field] = json!(2),
-            "scope" => changed[field]["cluster"] = json!("other"),
-            "bindings" => changed[field].as_array_mut().unwrap().reverse(),
-            _ => changed[field] = json!("f".repeat(64)),
-        }
-        assert!(Program::from_record(&changed).is_err(), "{field}");
-    }
+    let revision = program.revision();
+    assert_eq!(record["schema_version"], 1);
+    assert_eq!(record["revision"]["schema_version"], 2);
+    assert_eq!(
+        record["revision"]["strategy_fingerprint"],
+        revision.fingerprint()
+    );
+    assert_eq!(
+        record["revision"]["decision_graph_fingerprint"],
+        revision.graph().fingerprint()
+    );
+    assert_eq!(
+        record["bindings"].as_array().unwrap().len(),
+        revision.descriptors().len()
+    );
+    assert_eq!(record_fingerprint(&record), program.fingerprint());
+
+    let mut other_scope = program.scope().clone();
+    other_scope.cluster = "other".parse().unwrap();
+    let other = Program::new(
+        revision.clone(),
+        other_scope,
+        program.generation(),
+        program.source(),
+        program.artifact(),
+    )
+    .unwrap();
+    assert_ne!(other.fingerprint(), program.fingerprint());
+    assert!(Executor::new(other, Port::new(program)).is_err());
 }
 
 #[test]
@@ -70,7 +55,7 @@ fn finite_completion_requires_the_entire_original_causal_prefix() {
         }
     }
     let end = owner.finish_barrier().unwrap();
-    let program = Program::from_record(&owner.program().to_record()).unwrap();
+    let program = owner.program();
     assert_eq!(outcomes[0]["status"], "BLOCKED");
     assert_eq!(outcomes[2]["status"], "READY");
     assert!(receipts[0].as_array().unwrap().iter().any(Value::is_null));
@@ -278,24 +263,7 @@ fn initial_checkpoint_can_restore_a_used_or_failed_owner() {
 
 #[test]
 fn independent_instrument_warmup_is_not_shared_and_recovers_exactly() {
-    let original = revision();
-    let signals = original.to_record()["signals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| SignalBinding::from_record(v).unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap();
-    let r = Revision::new(
-        vec!["A.X".parse().unwrap(), "B.X".parse().unwrap()],
-        original.semantic().clone(),
-        original.recipe().clone(),
-        original.graph().clone(),
-        original.descriptors().values().cloned().collect(),
-        signals,
-    )
-    .unwrap();
+    let r = revision_for(vec!["A.X".parse().unwrap(), "B.X".parse().unwrap()]);
     let base = program();
     let p = Program::new(
         r,
@@ -418,130 +386,7 @@ fn ready_nullable_terminal_values_follow_false_decision_policy() {
 }
 
 #[test]
-fn product_revision_preserves_authoritative_identity_and_proves_every_compiled_node() {
-    use std::collections::BTreeMap;
-    let compiled = revision();
-    let mut mapping = BTreeMap::<String, String>::new();
-    let mut semantic = vec![];
-    for node in compiled.graph().ordered_nodes() {
-        let mut d = node.to_record();
-        d["schema_version"] = json!(2);
-        for b in d["input_bindings"].as_object_mut().unwrap().values_mut() {
-            if let Some(parent) = b["node_fingerprint"].as_str() {
-                b["node_fingerprint"] =
-                    json!(mapping.iter().find(|(_, v)| *v == parent).unwrap().0);
-            }
-        }
-        let original = record_fingerprint(&d);
-        mapping.insert(original, node.fingerprint());
-        semantic.push(d);
-    }
-    // There is one root; all terminal nodes depend on it. Canonical public DAG order.
-    let root = semantic.remove(0);
-    semantic.sort_by_key(record_fingerprint);
-    semantic.insert(0, root);
-    let graph = json!({"schema_version":1,"nodes":semantic});
-    let implementations:Vec<_> = mapping.keys().map(|id|json!({"node_fingerprint":id,"research_implementation_fingerprint":"e".repeat(64),"trading_implementation_fingerprint":"e".repeat(64)})).collect();
-    let reverse = |id: &str| mapping.iter().find(|(_, v)| *v == id).unwrap().0.clone();
-    let r = compiled.to_record();
-    let signals:Vec<_>=r["signals"].as_array().unwrap().iter().map(|s|json!({"node_fingerprint":reverse(s["node_fingerprint"].as_str().unwrap()),"output_name":"value"})).collect();
-    let market = json!({"schema_version":2,"data_kind":"BAR","bar_semantic":r["bar_semantic"],"construction_requirement":{"schema_version":1,"kind":"EXACT_RECIPE","policy":null,"recipe":r["construction_recipe"]},"observation_admission":"FINAL_ONLY"});
-    let identity = json!({"domain":"onlyalpha.strategy.revision","schema_version":1,"universe":{"kind":"SINGLE_INSTRUMENT","instruments":[compiled.universe()[0].to_string()]},"market_input_contract":market,"decision_graph_fingerprint":record_fingerprint(&graph),"implementation_bindings":implementations,"signal_semantics":{"schema_version":1,"eligibility":signals[0],"entry":signals[1],"exit":signals[2],"missing_decision":"FALSE"}});
-    let mut source = identity.clone();
-    source.as_object_mut().unwrap().remove("domain");
-    source["strategy_fingerprint"] = json!(record_fingerprint(&identity));
-    source["decision_graph"] = json!({"schema_version":1,"nodes":semantic.iter().map(|d|json!({"definition":d,"alias":null})).collect::<Vec<_>>()});
-    // Native descriptor identity is rematerialized with compiled upstream references.
-    let descriptors = compiled
-        .descriptors()
-        .values()
-        .map(|d| {
-            let mut d = d.clone();
-            let mut def = d.definition.to_record();
-            def["schema_version"] = json!(2);
-            d.native_definition = record_fingerprint(&def);
-            d
-        })
-        .collect();
-    let admitted = Revision::from_product(source.clone(), descriptors, mapping.clone()).unwrap();
-    assert_eq!(
-        admitted.fingerprint(),
-        source["strategy_fingerprint"].as_str().unwrap()
-    );
-    assert_ne!(admitted.fingerprint(), compiled.fingerprint());
-    assert_eq!(
-        Revision::from_record(&admitted.to_record()).unwrap(),
-        admitted
-    );
-    // Alias is presentation-only identity, but its declared wire type remains
-    // mandatory; ignoring it must not admit a malformed public source.
-    let mut invalid_alias = source.clone();
-    invalid_alias["decision_graph"]["nodes"][0]["alias"] = json!(1);
-    assert!(
-        Revision::from_product(
-            invalid_alias,
-            admitted.descriptors().values().cloned().collect(),
-            mapping.clone(),
-        )
-        .is_err()
-    );
-    for field in [
-        "universe",
-        "market_input_contract",
-        "implementation_bindings",
-        "signal_semantics",
-        "decision_graph",
-    ] {
-        let mut bad = source.clone();
-        bad[field] = Value::Null;
-        assert!(
-            Revision::from_product(
-                bad,
-                admitted.descriptors().values().cloned().collect(),
-                mapping.clone()
-            )
-            .is_err(),
-            "{field}"
-        );
-    }
-    for mode in ["construction-schema", "graph-extra", "binding-order"] {
-        let mut changed = source.clone();
-        match mode {
-            "construction-schema" => {
-                changed["market_input_contract"]["construction_requirement"]["schema_version"] =
-                    json!(2)
-            }
-            "graph-extra" => changed["decision_graph"]["unexpected"] = json!(true),
-            _ => changed["implementation_bindings"]
-                .as_array_mut()
-                .unwrap()
-                .reverse(),
-        }
-        let mut identity = changed.clone();
-        identity.as_object_mut().unwrap().remove("decision_graph");
-        identity
-            .as_object_mut()
-            .unwrap()
-            .remove("strategy_fingerprint");
-        identity["domain"] = json!("onlyalpha.strategy.revision");
-        changed["strategy_fingerprint"] = json!(record_fingerprint(&identity));
-        assert!(
-            Revision::from_product(
-                changed,
-                admitted.descriptors().values().cloned().collect(),
-                mapping.clone()
-            )
-            .is_err(),
-            "{mode}"
-        );
-    }
-    let mut changed = admitted.descriptors().values().cloned().collect::<Vec<_>>();
-    changed[0].implementation = "f".repeat(64);
-    assert!(Revision::from_product(source, changed, mapping).is_err());
-}
-
-#[test]
-fn checkpoint_program_reference_preserves_state_and_exact_legacy_one_reader() {
+fn checkpoint_program_reference_preserves_state_and_execution_suffix() {
     let mut source = executor();
     for i in 1..=3 {
         process(&mut source, i).unwrap();
@@ -553,42 +398,13 @@ fn checkpoint_program_reference_preserves_state_and_exact_legacy_one_reader() {
         current["program_fingerprint"],
         source.program().fingerprint()
     );
-    let mut legacy = current.clone();
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("program_fingerprint");
-    legacy["schema_version"] = json!(1);
-    legacy["program"] = source.program().to_record();
-    let bindings = legacy["component_bindings"].as_object_mut().unwrap();
-    bindings.remove("program_fingerprint");
-    bindings.insert(
-        "program".into(),
-        json!(record_fingerprint(&source.program().to_record())),
-    );
-    bindings.insert(
-        "schema_version".into(),
-        json!(record_fingerprint(&json!(1))),
-    );
-    let legacy_bytes = legacy.to_string();
-    let legacy_digest = record_fingerprint(&legacy);
     let mut recovered = executor();
-    recovered
-        .restore_checkpoint(legacy_bytes.as_bytes(), &legacy_digest)
-        .unwrap();
-    assert_eq!(legacy.to_string(), legacy_bytes);
-    assert_eq!(record_fingerprint(&legacy), legacy_digest);
+    restore(&mut recovered, &current).unwrap();
     assert_eq!(recovered.capture_checkpoint().unwrap(), current);
     assert_eq!(
         process(&mut source, 4).unwrap().to_record(),
         process(&mut recovered, 4).unwrap().to_record()
     );
-    assert!(current.to_string().len() < legacy_bytes.len());
-    let mut foreign_legacy = legacy.clone();
-    foreign_legacy["program"]["source"] = json!("d".repeat(64));
-    foreign_legacy["component_bindings"]["program"] =
-        json!(record_fingerprint(&foreign_legacy["program"]));
-    assert!(restore(&mut recovered, &foreign_legacy).is_err());
 }
 
 #[test]

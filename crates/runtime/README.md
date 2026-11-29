@@ -122,7 +122,7 @@ let slice = report.slice_view(0, 0)?;
 
 `OnlyAlphaRuntime::backtest` 接收 `FrozenReplay`、`MemoryRunSpec`、原始 `Inputs`、从初始状态启动的策略执行器、`NextOpenPolicy` 与 `FrozenVenue`。`ExecutionBinding` 将政策、初始时间、场所来源和面板摘要绑定到作业。预热行产生策略回执；样本期的收盘信号只在下一根原始行情开盘时进入准入。资金或规则拒绝时保留原因，已准入的订单以虚拟券商受理与成交原件入账。最后一根行情的待处理信号以 `INPUT_EXHAUSTED` 结束，持仓按最后收盘估值。[有限回测装配](src/trading/backtest/playback.rs)
 
-`FiniteBacktestTask::run` 逐事件通知调用方。若消费中止，`session()` 仍可查询已入账的交易。成功处理全部事件后，调用 `task.finish()` 核验并取得 `CompletedBacktest`。结果包含原始策略输出、计算回执、检查点、经济结果、收盘权益曲线、分析基准和券商轨迹。生成结果前，`verify_finite_backtest` 对照冻结输入、场所原始记录和经济前缀复核。正式作业发布由外层持久化事务负责。[结果访问器](src/trading/backtest/memory.rs) · [只读核验](src/trading/backtest/finite.rs)
+`FiniteBacktestTask::run` 逐事件通知调用方。若消费中止，`session()` 仍可查询已入账的交易。成功处理全部事件后，调用 `task.finish()` 核验并取得 `CompletedBacktest`。结果包含执行时绑定的 `Program`、原始策略输出、计算回执、检查点、经济结果、收盘权益曲线、分析基准和券商轨迹。生成结果前，`verify_finite_backtest` 接收 `&Program`，对照冻结输入、场所原始记录和经济前缀复核。正式作业发布由外层持久化事务负责。[结果访问器](src/trading/backtest/memory.rs) · [只读核验](src/trading/backtest/finite.rs)
 
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
