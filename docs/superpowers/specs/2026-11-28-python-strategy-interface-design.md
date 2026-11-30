@@ -54,11 +54,11 @@
 
 接口取舍参考了 NautilusTrader 的 Python 策略与配置分离、Backtrader 的目标仓位与在途订单、Qlib 的 Top-K 轮换与权重换算、LEAN 的组合构建与执行分工，以及 ta4j 的规则组合与预热。OnlyAlpha 的冻结身份、事实归属和恢复语义沿用本工程正式契约。
 
-## 2. 单股示例：双均线，目标持仓 100
+## 2. 单标的示例：双均线目标持仓
 
-作者从 `onlyalpha_strategy` 导入 `Strategy`，声明 `fast` 和 `slow` 两个因子别名，并在冻结时分别绑定 5 期、20 期收盘价均线的版本。每根 Bar 收盘时，宿主调用 `on_bar(self, ctx)`。快线高于慢线时，策略返回目标 100 股；低于慢线时返回目标 0；任一均线缺值或两线相等时维持。要让它只管理一只股票，在运行配置的投资域中选定该标的。每次 `ctx.target_quantity(...)` 都作用于本次 `ctx.instrument`。[Python 双均线策略](../../../examples/strategy/moving_average_strategy.py) · [Rust 双均线策略](../../../examples/strategy/moving_average_strategy.rs)
+作者从 `onlyalpha_strategy` 导入 `Strategy`，声明 `fast` 和 `slow` 两个因子别名，并在冻结时分别绑定 5 期、20 期收盘价均线的版本以及精确十进制参数 `target_quantity`。每根 Bar 收盘时，宿主调用 `on_bar(self, ctx)`。快线高于慢线时，策略读取该参数作为目标总持仓。快线低于慢线时目标为 0，任一均线缺值或两线相等时维持。投资域由运行配置指定，每次 `ctx.target_quantity(...)` 作用于本次 `ctx.instrument`。[Python 双均线策略](../../../examples/strategy/moving_average_strategy.py) · [Rust 双均线策略](../../../examples/strategy/moving_average_strategy.rs)
 
-这里的 `100` 是目标总持仓。已有 60、另有已确认仍有效的买单 40 时，目标已被覆盖，本次新增量为 0。原派单结果未知时，经济与执行端按原命令对账，暂停依赖该未知数量的新增风险。目标仅在本次决策生效；`hold` 不新增命令，也不补发上一次被拒订单。`target_quantity(0)` 遇到相反方向的在途买单时，执行端须关联原单撤单，等待最终撤单和途中成交确证。例如原有 60、撤单期间又成交 10，重新核对后按 70 计算可卖量。结果未知时保持观察、撤单和对账，缺证的新增派发暂停。现有 `OrderIntent` 只表达新单；支撑这个目标语义还需要执行端的撤单协调与可恢复记录。
+例如冻结参数 `target_quantity` 为 `100` 时，已有 60、另有已确认仍有效的买单 40，目标已被覆盖，本次新增量为 0。原派单结果未知时，经济与执行端按原命令对账，暂停依赖该未知数量的新增风险。目标仅在本次决策生效；`hold` 不新增命令，也不补发上一次被拒订单。`target_quantity(0)` 遇到相反方向的在途买单时，执行端须关联原单撤单，等待最终撤单和途中成交确证。例如原有 60、撤单期间又成交 10，重新核对后按 70 计算可卖量。结果未知时保持观察、撤单和对账，缺证的新增派发暂停。现有 `OrderIntent` 只表达新单；支撑这个目标语义还需要执行端的撤单协调与可恢复记录。
 
 ## 3. 多标的示例：每周选动量前十，等权持有
 

@@ -18,7 +18,7 @@
 
 [`callback`](src/callback.rs) 提供 `InstrumentStrategy::on_bar` 和 `PortfolioStrategy::on_rebalance`。上下文分别提供当前标的或该期候选截面、已绑定因子、策略归属持仓和未完结订单、账户摘要及冻结参数。宿主应从同一可见截止点取得上下文事实，并按回调契约统一顺序和十进制表示。单标的决策可维持或指定目标总数量。组合决策可维持或指定完整目标权重。`PortfolioDecision::target_weights_unlisted_zero` 接收当期候选集，校验提交的每个标的及权重后去掉零权重行。显式填零和省略目标等价，空表表示清仓。候选集内的并列值按标的 ID 排序。决策构造器统一目标数量和权重的十进制表示。未知因子别名及非法目标返回 `StrategyError`。
 
-[`CallbackStrategy`](src/callback.rs) 是 Rust 宿主的回调端口。它同时提供已核验的策略定义、执行绑定指纹及两种回调。WASM 宿主实现此端口，Runtime 用它接入冻结策略；直接装配原生实现的宿主负责核对实际代码和执行身份。
+[`CallbackStrategy`](src/callback.rs) 是 Rust 宿主的回调端口，提供已核验的策略定义、执行绑定指纹及两种回调。WASM 宿主实现此端口。原生单标的示例由受信任的宿主核验可执行文件 SHA-256，并通过 `NativeInstrumentRegistry::install` 一次性安装该工件的完整静态入口表。注册表拒绝同名入口和二次安装。`artifact_manifest` 将可执行文件摘要与已登记的 `ENTRY_POINT` 绑定。`load` 核对冻结定义中的清单摘要、触发类型和因子声明，再用登记时绑定的回调执行。回测参数来自冻结上下文。同一工件须始终使用同一入口表，宿主负责该关联的真实性，作者负责原生回调的确定性。
 
 [`StrategyDefinition`](src/definition.rs) 提供规范记录的构造及读回校验、工件 SHA-256 和回调声明比对。记录绑定 WIT 版本、触发范围、因子版本、参数、投资域、Bar 语义、交易日历和可见规则。通过 [WASM 宿主](../wasm-host/README.md#公开接口) 装载实际组件。
 

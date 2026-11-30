@@ -12,8 +12,7 @@ class MovingAverageStrategy(Strategy):
         if fast is None or slow is None:
             return ctx.hold(reason="均线缺值")
         if fast > slow:
-            # 运行配置选定标的，宿主逐标的调用；这里的 100 股只属于本次标的。
-            return ctx.target_quantity(100, reason="快线高于慢线")
+            return ctx.target_quantity(ctx.params["target_quantity"], reason="快线高于慢线")
         if fast < slow:
             return ctx.target_quantity(0, reason="快线低于慢线")
         return ctx.hold(reason="均线持平")

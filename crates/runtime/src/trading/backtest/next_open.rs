@@ -176,17 +176,25 @@ impl NextOpenModel {
     }
 
     pub(crate) fn order_quantity(&self, signal: &Value) -> Result<OnlyQuantity, Error> {
-        let Some(quantity) = signal.get("quantity") else {
-            return Ok(self.quantity.clone());
+        let amount = if let Some(quantity) = signal.get("quantity") {
+            let amount = boundary(OnlyQuantity::from_record(quantity))?;
+            if amount.to_record() != *quantity
+                || amount.value().is_zero()
+                || amount.precision() != self.quantity.precision()
+            {
+                return Err(err("NEXT_OPEN_QUANTITY"));
+            }
+            amount
+        } else {
+            self.quantity.clone()
         };
-        let amount = boundary(OnlyQuantity::from_record(quantity))?;
-        if amount.to_record() != *quantity
-            || amount.value().is_zero()
-            || amount.precision() != self.quantity.precision()
-        {
-            return Err(err("NEXT_OPEN_QUANTITY"));
-        }
-        Ok(amount)
+        let precision = amount.precision();
+        let quantum = boundary(format!("1E-{precision}").parse())?;
+        let fixed = boundary(onlyalpha_domain::numeric::only_quantize(
+            amount.value(),
+            &quantum,
+        ))?;
+        boundary(OnlyQuantity::new(fixed, precision))
     }
 
     pub(crate) fn verify_notional(

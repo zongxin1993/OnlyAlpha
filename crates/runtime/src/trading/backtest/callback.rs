@@ -1,30 +1,30 @@
 use super::{
     Error, ExecutionBinding, FrozenReplay, FrozenVenue, Inputs, MarketInput, MemoryRunSpec,
-    NextOpenModel, NextOpenPolicy, boundary, err,
+    NextOpenModel, NextOpenPolicy, SingleInstrumentReplay, boundary, err,
     finite::verify_playback,
     hash,
     memory::complete_curve,
     playback::{CloseOutput, CloseStrategy, PlaybackTask},
 };
 use crate::{
-    CompletedSession, EventOutcome, ExecutionPort, OnlyAlphaRuntime, RunBinding, Session,
-    StrategyPort, TradingEvent, TradingEventPort, TradingRunError,
+    CompletedSession, EventOutcome, ExecutionPort, OnlyAlphaRuntime, RunBinding, RunConfiguration,
+    Session, StrategyPort, TradingEvent, TradingEventPort, TradingRunError,
     trading::{
         callback::{FrozenFactor, InstrumentCallback, long_target_intent},
         finite_owner::{account_at, require_no_active_orders},
     },
 };
 use onlyalpha_broker::Fact;
-use onlyalpha_broker_virtual::CompletedMemoryVenue;
+use onlyalpha_broker_virtual::{CompletedMemoryVenue, NextOpenBroker};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     calendar::OnlyTradingCalendar,
-    identifiers::OnlyInstrumentId,
+    identifiers::{OnlyClusterId, OnlyInstrumentId},
     market::OnlyBarSemantic,
     numeric::OnlyDecimal,
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
     time::{OnlyTimestamp, OnlyTradingDay},
-    value::OnlyQuantity,
+    value::{OnlyCurrency, OnlyMoney, OnlyQuantity},
 };
 use onlyalpha_strategy::{
     callback::{CallbackStrategy, DecisionTime, MissingFactor, StrategyFactor},
@@ -45,6 +45,130 @@ pub fn single_instrument_input_binding(
         calendar_version: hash(&calendar.to_record()),
         visibility_policy_sha256: hash(&json!({"schema_version":1,"kind":"ON_TIME_RAW_BAR_CLOSE"})),
     })
+}
+
+impl SingleInstrumentReplay {
+    pub fn strategy_input(
+        &self,
+        calendar: &OnlyTradingCalendar,
+    ) -> Result<StrategyInputBinding, Error> {
+        let bar = self.inputs.records()[0].bar();
+        single_instrument_input_binding(bar.instrument_id(), bar.bar_type().semantic(), calendar)
+    }
+}
+
+pub struct BoundCallbackBacktest<'a> {
+    replay: &'a SingleInstrumentReplay,
+    strategy: &'a dyn CallbackStrategy,
+    spec: MemoryRunSpec,
+    venue: FrozenVenue,
+}
+
+impl<'a> BoundCallbackBacktest<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        replay: &'a SingleInstrumentReplay,
+        broker: &NextOpenBroker,
+        configuration: RunConfiguration,
+        calendar: &OnlyTradingCalendar,
+        baseline_quantity: &OnlyQuantity,
+        kernel_artifact: &str,
+        strategy: &'a dyn CallbackStrategy,
+        policy: &dyn NextOpenPolicy,
+    ) -> Result<Self, Error> {
+        let config = configuration.record();
+        let scope = broker.scope().record();
+        let cash = broker.initial_cash();
+        let amount: OnlyDecimal = boundary(
+            config["initial_cash"]
+                .as_str()
+                .ok_or_else(|| err("CALLBACK_BROKER_CONFIGURATION"))?
+                .parse(),
+        )?;
+        if scope
+            .as_object()
+            .is_none_or(|fields| fields.iter().any(|(key, value)| &config[key] != value))
+            || config["currency"] != cash.currency().to_record()
+            || &amount != cash.amount()
+            || strategy.definition().input() != &replay.strategy_input(calendar)?
+        {
+            return Err(err("CALLBACK_BROKER_CONFIGURATION"));
+        }
+        let profiles = config["profiles"]
+            .as_object()
+            .ok_or_else(|| err("CALLBACK_RUN_BINDING"))?;
+        let (cluster, profile) = profiles
+            .iter()
+            .next()
+            .filter(|_| profiles.len() == 1)
+            .ok_or_else(|| err("CALLBACK_RUN_BINDING"))?;
+        let revision = strategy.definition().fingerprint();
+        if profile["revision"] != revision {
+            return Err(err("CALLBACK_RUN_BINDING"));
+        }
+        let settings = broker.settings();
+        let matching = &settings["matching"];
+        let policy_settings = json!({
+            "schema_version":2, "execution":config, "calendar":calendar.to_record(), "instrument":null,
+            "policy":{
+                "schema_version":1, "kind":"NEXT_OPEN_LONG_ONLY_V1", "quantity":baseline_quantity.to_record(),
+                "buy_multiplier":matching["buy_multiplier"], "sell_multiplier":matching["sell_multiplier"],
+                "start_ns":replay.start_ns.to_string(), "end_ns":replay.end_ns.to_string(),
+            },
+        });
+        let venue = FrozenVenue {
+            artifact: broker.artifact().into(),
+            settings: settings.clone(),
+            source: broker.source_fingerprint().into(),
+        };
+        let execution = ExecutionBinding::new(
+            &configuration,
+            &policy_settings,
+            replay.initial_ns,
+            cluster,
+            &policy.binding(),
+            &venue,
+            &replay.panel,
+        )?;
+        let binding = RunBinding::for_callback(
+            &configuration,
+            kernel_artifact,
+            &replay.inputs.fingerprint(),
+            revision,
+            strategy.definition().fingerprint(),
+            strategy.execution_fingerprint(),
+        )?
+        .with_execution_fingerprint(execution.fingerprint())?;
+        let cluster = cluster.clone();
+        let spec = MemoryRunSpec {
+            configuration,
+            binding,
+            policy_settings,
+            initial_ns: replay.initial_ns,
+            cluster,
+        };
+        Ok(Self {
+            replay,
+            strategy,
+            spec,
+            venue,
+        })
+    }
+
+    pub fn request<'b>(
+        &'b self,
+        factors: &'b [FrozenFactor],
+    ) -> Result<BacktestRequest<'b>, Error> {
+        let panel = &self.replay.panel;
+        Ok(BacktestRequest {
+            replay: FrozenReplay::new(panel, panel.snapshot(), panel.content_digest())?,
+            spec: &self.spec,
+            inputs: &self.replay.inputs,
+            factors,
+            strategy: self.strategy,
+            venue: &self.venue,
+        })
+    }
 }
 
 /// Kernel inputs assembled by a caller that has verified the revision and its actual executable.
@@ -416,7 +540,43 @@ pub struct CompletedCallbackBacktest {
     baseline: Value,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct CallbackBacktestSummary {
+    pub trade_count: u64,
+    pub final_cash: OnlyMoney,
+    pub cluster: OnlyClusterId,
+    pub cluster_equity: OnlyMoney,
+    pub cluster_fees: OnlyMoney,
+}
+
 impl CompletedCallbackBacktest {
+    pub fn summary(&self) -> Result<CallbackBacktestSummary, Error> {
+        let result = self.session.economic_result();
+        let currency = boundary(OnlyCurrency::from_record(&result["scope"]["currency"]))?;
+        let money = |value: &Value| -> Result<OnlyMoney, Error> {
+            let text = value.as_str().ok_or_else(|| err("CALLBACK_RESULT_MONEY"))?;
+            boundary(OnlyMoney::new(boundary(text.parse())?, currency.clone()))
+        };
+        let cluster = self.execution_binding.record()["cluster"]
+            .as_str()
+            .ok_or_else(|| err("CALLBACK_RESULT_CLUSTER"))?;
+        let performance = result["cluster_results"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["cluster"] == cluster))
+            .map(|row| &row["cluster_performance"])
+            .filter(|performance| performance["authority"] == "STRATEGY_LEDGER")
+            .ok_or_else(|| err("CALLBACK_RESULT_CLUSTER"))?;
+        Ok(CallbackBacktestSummary {
+            trade_count: result["execution"]["trade_count"]
+                .as_u64()
+                .ok_or_else(|| err("CALLBACK_RESULT_TRADE_COUNT"))?,
+            final_cash: money(&result["final_account"]["cash"])?,
+            cluster: boundary(cluster.parse())?,
+            cluster_equity: money(&performance["summary"]["equity"])?,
+            cluster_fees: money(&performance["summary"]["fees"])?,
+        })
+    }
+
     pub fn binding(&self) -> &RunBinding {
         self.session.binding()
     }
