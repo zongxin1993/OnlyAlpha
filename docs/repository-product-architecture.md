@@ -9,7 +9,7 @@ atomic migration; this document does not claim that target paths or release guar
 ```text
 Cargo.toml / Cargo.lock                 one root workspace and development lock
 crates/                                 one directory per reusable Rust library
-  domain/  predicates/  clock/  event/  calculation/  strategy/
+  domain/  clock/  event/  calculation/  strategy/
   market-data/                          pipeline, state and delivery
   market-data-construction/             independent construction rules
   order/  position/  account/  strategy-ledger/  risk/
@@ -132,7 +132,7 @@ termination, child failures and interrupted durable boundaries. Role/permission 
 Use one authoritative dependency description per actual installation closure; package metadata and deployment
 must agree. Do not resolve latest packages on startup or use the host venv/node_modules as container dependencies.
 
-不可变因子版本以声明式表达式加载，策略版本可采用声明式规则或 WASM 工件。正式运行通过工件、Catalog 和 Runtime Generation 契约绑定所用版本。使用已注册算子的表达式可以在同一进程加载。
+不可变因子版本以声明式表达式加载，策略版本绑定 Python／Rust 回调的 WASM 工件或受信任 Rust 原生入口。正式运行通过工件、Catalog 和 Runtime Generation 契约绑定所用版本。使用已注册算子的表达式可以在同一进程加载。
 
 Changing bundled
 plugin or executor content requires the owning release. No algorithm child may own backend Product stores, Commands,

@@ -35,7 +35,3 @@ harness = false
 [[bench]]
 name = "recovery"
 harness = false
-
-[[bench]]
-name = "finite_backtest"
-harness = false

@@ -33,6 +33,5 @@ pub mod factor_expr;
 pub mod finite_input;
 mod implementation_artifact;
 pub mod native_operators;
-pub mod native_predicates;
 pub mod product;
 pub use implementation_artifact::ImplementationArtifact;

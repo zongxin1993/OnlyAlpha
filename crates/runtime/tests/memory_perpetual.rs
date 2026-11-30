@@ -28,11 +28,13 @@ fn prepare_controls(
     venue.connect().unwrap();
     venue.authenticate().unwrap();
     let config = RunConfiguration::from_record(cfg.clone()).unwrap();
-    let pins = RunBinding::new(
+    let pins = RunBinding::for_callback(
         &config,
         &support::artifact(),
         &"c".repeat(64),
         &"d".repeat(64),
+        &"e".repeat(64),
+        &"f".repeat(64),
     )
     .unwrap();
     let mut session = Session::new(&config, &pins).unwrap();
@@ -279,11 +281,13 @@ fn another_run_pin_or_admission_cannot_borrow_original_broker_facts() {
         let (cfg, inputs) = support::scenario();
         let configuration = RunConfiguration::from_record(cfg).unwrap();
         let pin = if other_request { 'c' } else { 'b' };
-        let binding = RunBinding::new(
+        let binding = RunBinding::for_callback(
             &configuration,
             &support::artifact(),
             &pin.to_string().repeat(64),
             &"d".repeat(64),
+            &"e".repeat(64),
+            &"f".repeat(64),
         )
         .unwrap();
         let mut session = Session::new(&configuration, &binding).unwrap();

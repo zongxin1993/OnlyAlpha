@@ -119,10 +119,9 @@ OnlyAlpha 的唯一因子编写语言为声明式因子表达式（`factor_expr`
 ### 2.6 策略承载形态与 WASM 确定性红线
 
 1. **策略（Strategy）的统一承载形态**
-   - 为彻底告别 Backend Python 算法子进程，策略统一收拢为两档、均受同一 `Strategy` 契约约束：
-     - **声明式规则策略**：结构化配置与受限组合表达式，读取因子值与只读仓位/账户视图产出标准 `OrderIntent`；
-     - **WASM 策略模块**：编译为符合版本化 WIT 契约（概念签名 `on_event(factors, readonly_state) -> list<order_intent>`）的 `.wasm` 工件，支持运行期安全热加载与卸载。
-   - 策略只能读取声明绑定的因子值与只读状态，只能产出规范化 `OrderIntent`；风控许可、资金/仓位权威、订单身份、场所提交与恢复继续由各自内核模块独占。
+   - 按负责人确认的 Python／Rust 回调方向，作者实现单标的 `on_bar` 或组合 `on_rebalance`，读取冻结因子和只读交易状态，返回维持、目标总数量或目标权重。JSON 声明式规则及其信号图执行链路退役。
+   - WASM 回调使用版本化 WIT v2，由宿主核对工件摘要和预算后执行。受信任的 Rust 原生入口由宿主核验可执行工件，并通过静态入口表绑定具体回调。
+   - Runtime 解释目标并生成规范化 `OrderIntent`。风控、资金、仓位、订单身份、场所提交与恢复由各自模块负责。
 2. **WASM 确定性、安全与准入红线**
    - **纯计算确定性沙箱**：L3 层的算子、指标、策略与市场规则 WASM 插件**严禁**授予 WASI 时钟、随机数、网络、文件系统、进程与环境变量能力；所有影响结果的输入（时间、配置、规则版本、参数、行情、因子）必须由宿主经 WIT 接口显式传入。
    - **资源预算与 Fail-Closed**：宿主为每次 WASM 调用配置显式内存上限与指令燃料（fuel）配额；越界、trap 或耗尽燃料时立即中止该次调用并进入受控错误处理路径（阻止新增增险动作，保持观察/撤单/对账通道可用），绝不导致宿主进程异常退出或状态损坏。
@@ -156,7 +155,7 @@ OnlyAlpha 的唯一因子编写语言为声明式因子表达式（`factor_expr`
 ### 4.1 明确替代与修订
 
 1. **修订 [ADR 0150](0150-product-layout-and-programmable-quant-assets.md)**：
-   - 替代其中关于“受限 Python 因子与策略编写接口”及 Backend Python 算法隔离执行器的决定，改为本文的 **类型化算子 DAG（因子/指标）+ 声明式/WASM 策略模块**。
+   - 替代其中关于“受限 Python 因子与策略编写接口”及 Backend Python 算法隔离执行器的决定，改为本文的 **类型化算子 DAG（因子/指标）+ Python／Rust 回调策略**。
    - 保留 `packages/` 仅含 `backend`/`frontend`、Agent 仅通过正式 API 工作、`crates/operators` 与 `crates/indicators` 纯 Rust 无 Python 接口、以及 PG 草稿与不可变版本模型。
 2. **修订 [ADR 0151](0151-postgresql-business-publication-and-memory-work.md)**：
    - 修订第 9 条中“Research 与交易共用策略纯信号图”的条款：改为 **Research 面向纯因子（`FactorExpr`）与标签（`TargetExpr`）向量化执行，与交易层共用同一套因子定义与双内核算子语义**，不再要求 Research 绑定策略修订或信号图。

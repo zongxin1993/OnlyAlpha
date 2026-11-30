@@ -460,19 +460,3 @@ impl NextOpenModel {
 fn no_collateral() -> Value {
     json!({"schema_version":1,"kind":"NONE","instruction":null,"close_allocation":null})
 }
-
-pub(crate) fn signal_at_close(input: &MarketInput, outcome: &Value, held: bool) -> Value {
-    if outcome["status"] != "READY" || outcome["decision"]["eligibility"] != true {
-        return json!({"status":"INELIGIBLE"});
-    }
-    let decision = &outcome["decision"];
-    let side = if !held && decision["entry"] == true {
-        "BUY"
-    } else if held && decision["exit"] == true {
-        "SELL"
-    } else {
-        return json!({"status":"NO_SIGNAL"});
-    };
-    let signal = json!({"schema_version":1,"side":side,"decision":decision,"decision_identity":hash(decision),"source":input.source(),"source_sequence":input.sequence(),"signal_input":input.identity(),"signal_time":input.event_ns().to_string()});
-    json!({"status":"PENDING","signal":signal})
-}

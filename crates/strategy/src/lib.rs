@@ -1,16 +1,9 @@
-//! 策略作者契约、冻结定义和执行证据。
+//! 策略作者回调、冻结定义和工件绑定。
 pub mod callback;
 pub mod definition;
-mod execution;
-mod finite;
 pub mod freeze;
-mod model;
-mod program_nodes;
-mod recovery;
-pub use execution::Executor;
-pub use finite::{CompletedResearch, ResearchRun, SignalExecution};
-pub use model::*;
-pub use program_nodes::ProgramNodes;
+mod record;
+pub use record::record_fingerprint;
 
 #[cfg(test)]
 #[path = "tests/freeze_tests.rs"]

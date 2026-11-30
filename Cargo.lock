@@ -1504,7 +1504,6 @@ dependencies = [
  "bigdecimal",
  "criterion",
  "onlyalpha-operators",
- "onlyalpha-predicates",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -1760,14 +1759,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onlyalpha-predicates"
-version = "0.11.1"
-dependencies = [
- "criterion",
- "serde_json",
-]
-
-[[package]]
 name = "onlyalpha-research-statistics"
 version = "0.11.1"
 dependencies = [
@@ -1828,11 +1819,8 @@ dependencies = [
 name = "onlyalpha-strategy"
 version = "0.11.1"
 dependencies = [
- "criterion",
  "num-bigint",
- "onlyalpha-calculation",
  "onlyalpha-domain",
- "onlyalpha-market-data-construction",
  "serde_json",
  "sha2 0.11.1",
 ]

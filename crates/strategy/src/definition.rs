@@ -196,7 +196,7 @@ impl StrategyDefinition {
     }
 
     pub fn verify_artifact(&self, bytes: &[u8]) -> StrategyResult<()> {
-        let actual = crate::model::content_fingerprint(bytes);
+        let actual = crate::record::content_fingerprint(bytes);
         if actual != self.artifact_sha256 {
             return Err(StrategyError::ArtifactMismatch);
         }

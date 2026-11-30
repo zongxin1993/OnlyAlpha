@@ -1,8 +1,6 @@
 use super::{
     BacktestRequest, CompletedCallbackBacktest, ExecutionBinding, FrozenReplay, Inputs,
-    MarketInput, NextOpenPolicy, Source,
-    finite_playback::{fixture, signal_support},
-    single_instrument_input_binding,
+    MarketInput, NextOpenPolicy, Source, finite_playback::fixture, single_instrument_input_binding,
 };
 use crate::{OnlyAlphaRuntime, RunBinding, TradingRunError, trading::callback::FrozenFactor};
 use onlyalpha_domain::{base::OnlyDomainModel, calendar::OnlyTradingCalendar, market::OnlyBar};
@@ -59,7 +57,7 @@ struct Case {
 
 impl Case {
     fn new(prices: &[&str], cash: &str, late: bool) -> Self {
-        let mut fixture = fixture::parts(cash, false, prices, signal_support::executor());
+        let mut fixture = fixture::parts(cash, false, prices);
         let source = fixture.inputs.records()[0].source().to_owned();
         let rows = fixture
             .inputs
@@ -69,6 +67,18 @@ impl Case {
                 let mut bar = input.bar().to_record();
                 if !late {
                     bar["ts_init"] = bar["ts_event"].clone();
+                } else {
+                    let end = onlyalpha_domain::time::OnlyTimestamp::from_datetime(
+                        *input.bar().bar_end(),
+                    );
+                    bar["ts_init"] = json!(
+                        onlyalpha_domain::time::OnlyTimestamp::from_unix_nanos(
+                            end.unix_nanos() + 1_000
+                        )
+                        .to_datetime_exact()
+                        .unwrap()
+                        .to_string()
+                    );
                 }
                 MarketInput::new(
                     &source,

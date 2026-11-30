@@ -1,7 +1,7 @@
 use crate::{
     callback::{StrategyError, StrategyParameter, StrategySchedule},
     definition::{FactorBinding, StrategyDefinition, StrategyInputBinding, is_digest},
-    model::content_fingerprint,
+    record::content_fingerprint,
 };
 use std::{collections::BTreeMap, fmt};
 
