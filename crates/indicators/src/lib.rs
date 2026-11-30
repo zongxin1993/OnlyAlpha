@@ -4,8 +4,18 @@ pub mod builtin;
 pub mod compose;
 
 pub use builtin::{
-    MACDCross, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bollinger, ema, macd, obv, roc,
-    rolling_volatility, rsi, sma, stochastic, vwap, wma, zscore,
+    MACDCross, MovingAverage, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bbands, ema, macd,
+    obv, roc, rolling_volatility, rsi, sma, stochastic, vwap, wma, zscore,
 };
-pub use compose::{ComposedIndicator, ComposedStream, IndicatorState, Result};
+pub use compose::{
+    ComposedIndicator, ComposedStream, IndicatorDefinition, IndicatorNode, IndicatorState, Result,
+};
 pub use onlyalpha_operators::algebra::{Columns, Decimal, Error as IndicatorError};
+
+#[cfg(test)]
+#[path = "tests/talib_indicators.rs"]
+mod talib_indicators;
+
+#[cfg(test)]
+#[path = "tests/talib_rust_reference.rs"]
+mod talib_rust_reference;

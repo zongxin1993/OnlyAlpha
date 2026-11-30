@@ -4,7 +4,7 @@
 
 在通用算子之上表达稳定金融含义，提供均线、波动率、动量、成交量及价格区间指标。
 
-所有内置指标均通过 [`compose`](src/compose.rs) 组合 [`onlyalpha-operators`](../operators/README.md) 的已认证双内核算子，共享 `DECIMAL28_HALF_EVEN_Q12_V1` 数值契约。组合指标以 `evaluate_vector` 批量计算，通过 `event_stream` 返回的执行器逐事件 `step`。[`UtcSessionVWAP`](src/builtin.rs) 直接接收带时间戳的事件；两类事件接口均提供 `capture_state` 和 `restore_state`。
+所有内置指标均通过 [`compose`](src/compose.rs) 组合 [`onlyalpha-operators`](../operators/README.md) 的双内核算子，共享 `DECIMAL28_HALF_EVEN_Q12_V1` 数值契约。组合指标以 `evaluate_vector` 批量计算，通过 `event_stream` 返回的执行器逐事件 `step`。[`UtcSessionVWAP`](src/builtin/utc_session_vwap.rs) 直接接收带时间戳的事件。两类事件接口均提供 `capture_state` 和 `restore_state`。
 
 本库是 `crates/` 下的 Rust 库，供其他库、后端或插件通过 Rust 公开接口复用。
 职责依据[仓库架构](../../docs/repository-product-architecture.md)和各语义所属契约；此说明不新增 Authority，也不替代正式契约。
@@ -18,9 +18,11 @@
 
 ## 公开接口
 
-`compose` 提供纯算子组合 DAG 及双形态执行接口：`ComposedIndicator`（`evaluate_vector`、`event_stream`、`input_count`、`output_count`、`minimum_observations`）、`ComposedStream`（`step`、`capture_state`、`restore_state`）、`IndicatorState`。
+`compose` 提供纯算子组合 DAG 及两种执行入口。`ComposedIndicator` 提供 `evaluate_vector`、`event_stream` 和输入、输出、预热元数据。`IndicatorDefinition` 公开只读组合节点与输出位置，供因子编译器复用。`ComposedStream` 提供 `step`、`capture_state`、`restore_state`。
 
-`builtin` 提供全部内置金融指标组合构造器：`sma`、`wma`、`roc`、`ema`、`rolling_volatility`、`zscore`、`bollinger`、`macd`（含 `MACDCross`）、`rsi`（含 `RSIZone`）、`atr`、`obv`、`vwap`、`stochastic`，以及按 UTC 交易日重置的会话指标 `UtcSessionVWAP`（含 `UtcSessionVwapState`，内部同样仅由已认证算子组合）。
+`builtin` 按指标名称组织源码。`sma`、`wma`、`roc`、`ema`、`rolling_volatility`、`zscore`、`bbands`、`macd`（含 `MACDCross`）、`rsi`（含 `RSIZone`）、`atr`、`obv`、`vwap`、`stochastic` 和按 UTC 交易日重置的 `UtcSessionVWAP` 均从库根导出。
+
+首批 `sma`、`ema`、`roc`、`macd`、`bbands`、`obv` 采用 [TA-Lib v0.8.3](https://github.com/TA-Lib/ta-lib/releases/tag/v0.8.3) 的默认计算口径和工程十进制值。组合内部以 28 位有效数字半偶舍入，公开结果量化为 12 位小数。周期上限为 100,000。SMA、EMA、ROC 周期最小为 1，MACD 快慢周期最小为 2、信号周期最小为 1，BBANDS 周期最小为 2。SMA 和 EMA 从完整窗口出值，ROC 结果以百分数表示。MACD 的结果按快慢线差、信号、柱值排列。`bbands` 接收分别绑定的上下轨倍数与 `MovingAverage`，输出按上轨、中轨、下轨排列。OBV 输入按收盘价、成交量排列，从首条成交量开始累计。六项指标在必需输入缺值时结束当前有效区段，下一段重新预热。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
@@ -29,16 +31,16 @@ pub mod builtin;
 pub mod compose;
 
 pub use builtin::{
-    MACDCross, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bollinger, ema, macd, obv, roc,
+    MACDCross, MovingAverage, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bbands, ema, macd, obv, roc,
     rolling_volatility, rsi, sma, stochastic, vwap, wma, zscore,
 };
-pub use compose::{ComposedIndicator, ComposedStream, IndicatorState, Result};
+pub use compose::{ComposedIndicator, ComposedStream, IndicatorDefinition, IndicatorNode, IndicatorState, Result};
 pub use onlyalpha_operators::algebra::{Columns, Decimal, Error as IndicatorError};
 ```
 
 ## 状态与生命周期
 
-`ComposedIndicator` 无可变状态，可反复执行向量批处理或派生独立的 `ComposedStream`。`ComposedStream` 与 `UtcSessionVWAP` 的状态仅来源于内部已认证算子流的检查点（加上 `UtcSessionVWAP` 的单调时间戳边界），非法输入或损坏检查点在提交前拒绝且不修改现有实例。无持久化服务，数值与预热语义以所组合的算子契约为准。
+`ComposedIndicator` 是不可变定义，可反复执行向量批处理或派生独立的 `ComposedStream`。`IndicatorState` 是由执行器捕获的只读内存快照，绑定组合身份、步数与整份算子状态的完整性。`UtcSessionVWAP` 额外记录单调时间戳边界。各节点先计算本步候选值，整步成功后一起提交。恢复先校验定义与候选状态，再替换当前状态。向量准入计入执行过程同时驻留的列、算子状态和整批工作量。事件在绑定时校验状态、初始化成本和单步工作上界。
 
 ## 使用与验证
 
@@ -53,6 +55,8 @@ python3 scripts/unit_tests.py
 cargo doc -p onlyalpha-indicators --no-deps
 ```
 
-`tests/certification.rs` 为全部内置指标与 `UtcSessionVWAP` 独立推导 golden，并逐点认证 Vector == Event 等价、多前缀因果、warmup/null 边界、参数拒绝与检查点恢复。
+[`src/tests/talib_indicators.rs`](src/tests/talib_indicators.rs) 校验首批指标的参考输出、BBANDS 均线选择、双模式逐点等价和检查点恢复。其他指标和 `UtcSessionVWAP` 的公开接口覆盖见 [`tests/certification.rs`](tests/certification.rs)。
+
+[`talib_rust_reference`](src/tests/talib_rust_reference.rs) 从 [TA-Lib 0.8.3 官方 Rust 结果](src/tests/support/talib_rust_v0_8_3/README.md) 读入离线参考，逐列核对六项指标的位置、参数、数值和两种执行形态。
 
 一级目录仅允许 `src/`、`tests/`、`examples/`、`benches/`，按需创建。编译资源归入 `src/`，专用测试数据随测试组织，共享参考数据使用根目录 `test-data/`。

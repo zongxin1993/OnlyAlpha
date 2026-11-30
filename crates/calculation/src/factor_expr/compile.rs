@@ -921,6 +921,10 @@ fn canonical_op_name(op: Operator) -> &'static str {
         RegressionResidual3 => "RegressionResidual3",
         ConditionalBeta => "ConditionalBeta",
         CumProductIf => "CumProductIf",
+        ExactRollingMean | ExponentialFilter | LaggedPercentChange | SignedAccumulation
+        | RequireValid | ExactRollingStd | ExactLinearMean | ExactRollingSum
+        | PartialRollingSum | ContiguousLag | AdaptiveFilter | GaussianWeightedMean
+        | WilderFilter | HilbertPhaseDelta => op.spec().name,
     }
 }
 

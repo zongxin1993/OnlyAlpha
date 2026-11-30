@@ -5,23 +5,34 @@
 //! does not preserve Python Decimal signed-zero representations.
 //! Cross-section columns describe one already bound event-time plane in canonical
 //! instrument order; the caller owns cohort membership and instrument identity.
-#[path = "power.rs"]
+#[path = "conditional_beta.rs"]
+mod conditional_beta;
+#[path = "pow.rs"]
 mod power;
-#[path = "regression.rs"]
-mod regression;
+#[path = "regression_residual3.rs"]
+mod regression_residual3;
 
 pub use bigdecimal::BigDecimal as Decimal;
-use bigdecimal::{RoundingMode, Zero};
+use bigdecimal::{RoundingMode, ToPrimitive, Zero};
 use num_bigint::{BigInt, Sign};
 use num_integer::Integer;
-use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
+
+#[path = "builtin/mod.rs"]
+mod builtin;
+#[path = "incremental/mod.rs"]
+mod incremental;
+use incremental::{Incremental, Update as IncrementalUpdate};
 
 const PRECISION: u64 = 28;
 const MAX_RECURRENCE_SCALE: i64 = 96;
 /// Deterministic resource admission limits, independent of numeric semantics.
 pub const MAX_INPUT_DIGITS: u64 = 256;
 pub const MAX_INPUT_SCALE: i64 = 1024;
+// Internal edges can hold products, ratios and translated values beyond the
+// external input scale. Their larger scale still has a deterministic bound.
+const MAX_COMPOSITION_SCALE: i64 =
+    4 * (MAX_INPUT_SCALE + MAX_INPUT_DIGITS as i64 + PRECISION as i64);
 pub const MAX_WINDOW: usize = 100_000;
 pub const MAX_CELLS: usize = 1_000_000;
 pub const MAX_WINDOW_WORK: usize = 50_000_000;
@@ -90,6 +101,20 @@ pub enum Operator {
     RegressionResidual3,
     ConditionalBeta,
     CumProductIf,
+    ExactRollingMean,
+    ExponentialFilter,
+    LaggedPercentChange,
+    SignedAccumulation,
+    RequireValid,
+    ExactRollingStd,
+    ExactLinearMean,
+    ExactRollingSum,
+    PartialRollingSum,
+    ContiguousLag,
+    AdaptiveFilter,
+    GaussianWeightedMean,
+    WilderFilter,
+    HilbertPhaseDelta,
 }
 // Identity, arity, parameter and shape contract: see `crate::registry`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -104,17 +129,25 @@ pub struct Parameters {
 pub struct Kernel {
     operator: Operator,
     parameters: Parameters,
+    intermediate: bool,
 }
 impl Kernel {
     pub fn new(operator: Operator, mut parameters: Parameters) -> Result<Self> {
+        let gaussian = operator == Operator::GaussianWeightedMean;
+        let optional_factor = operator == Operator::Scale;
         if operator.needs_period() != parameters.period.is_some()
             || (operator == Operator::SMA) != parameters.weight.is_some()
             || parameters
                 .period
                 .is_some_and(|p| p.get() < operator.minimum_period())
             || parameters.weight > parameters.period
-            || (operator == Operator::RollingQuantile) != parameters.quantile.is_some()
-            || (operator != Operator::Scale && parameters.factor.is_some())
+            || (operator == Operator::RollingQuantile || gaussian) != parameters.quantile.is_some()
+            || (!optional_factor && !gaussian && parameters.factor.is_some())
+            || (gaussian
+                && parameters
+                    .factor
+                    .as_ref()
+                    .is_none_or(|sigma| *sigma <= 0 || *sigma > 100))
             || (operator != Operator::CrossSectionPercentile && parameters.lower_is_better)
         {
             return Err(Error::InvalidParameters);
@@ -122,14 +155,14 @@ impl Kernel {
         if parameters.period.is_some_and(|p| p.get() > MAX_WINDOW) {
             return Err(Error::BudgetExceeded);
         }
-        if operator == Operator::Scale {
+        if optional_factor {
             parameters.factor.get_or_insert_with(|| Decimal::from(1));
         }
         if let Some(f) = &parameters.factor {
-            validate(f)?;
+            validate_input(f)?;
         }
         if let Some(quantile) = &parameters.quantile {
-            validate(quantile)?;
+            validate_input(quantile)?;
             if quantile < &Decimal::from(0) || quantile > &Decimal::from(1) {
                 return Err(Error::InvalidParameters);
             }
@@ -137,19 +170,139 @@ impl Kernel {
         Ok(Self {
             operator,
             parameters,
+            intermediate: false,
         })
     }
+
+    /// Bind an internal edge of an indicator DAG. The caller must quantize the
+    /// indicator's own outputs. Standalone kernels use `new` and return q12.
+    pub fn for_composition(operator: Operator, parameters: Parameters) -> Result<Self> {
+        if !Incremental::supports(operator)
+            && !matches!(
+                operator,
+                Operator::Add
+                    | Operator::Subtract
+                    | Operator::Multiply
+                    | Operator::Divide
+                    | Operator::Abs
+                    | Operator::Scale
+                    | Operator::Where
+                    | Operator::RequireValid
+            )
+        {
+            return Err(Error::InvalidParameters);
+        }
+        let mut kernel = Self::new(operator, parameters)?;
+        kernel.intermediate = true;
+        Ok(kernel)
+    }
+
+    fn format_cell(&self, cell: Cell) -> Result<Cell> {
+        if !self.intermediate {
+            return quantize_output(cell);
+        }
+        cell.map(|value| {
+            let value = round(value).normalized();
+            self.validate_cell(&value)?;
+            Ok(value)
+        })
+        .transpose()
+    }
+
+    fn validate_cell(&self, value: &Decimal) -> Result<()> {
+        let limit = if self.intermediate {
+            MAX_COMPOSITION_SCALE
+        } else {
+            MAX_INPUT_SCALE
+        };
+        validate_decimal(value, limit)
+    }
+
     pub fn operator(&self) -> Operator {
         self.operator
     }
+    pub fn parameters(&self) -> &Parameters {
+        &self.parameters
+    }
     pub fn history_limit(&self) -> usize {
+        if self.operator == Operator::PartialRollingSum {
+            return self.parameters.period.expect("validated period").get();
+        }
         self.operator
             .spec()
             .minimum_observations(self.parameters.period)
             .expect("validated period parameter")
     }
+
+    pub fn state_cells(&self) -> usize {
+        let cells = match self.operator {
+            Operator::HilbertPhaseDelta => incremental::PHASE_STATE_CELLS,
+            Operator::GaussianWeightedMean => 2 * self.history_limit(),
+            Operator::ExactRollingMean
+            | Operator::ExactRollingStd
+            | Operator::ExactLinearMean
+            | Operator::ExactRollingSum
+            | Operator::PartialRollingSum
+            | Operator::ExponentialFilter
+            | Operator::WilderFilter => self.history_limit() + 4,
+            _ => self
+                .history_limit()
+                .saturating_mul(self.operator.input_count()),
+        };
+        cells + 2 * usize::from(Incremental::supports(self.operator))
+    }
+
+    pub fn setup_work(&self) -> usize {
+        if self.operator == Operator::GaussianWeightedMean {
+            // Per weight: at most 40 series terms, 16 reductions and 16
+            // squarings, plus evaluating the exponent and normalizing the weight.
+            return 80 * self.history_limit();
+        }
+        0
+    }
+
+    /// Upper bound for one event, including dropping a full window on a gap.
     pub fn work_per_row(&self) -> usize {
+        if self.operator == Operator::HilbertPhaseDelta {
+            return 384;
+        }
+        if Incremental::supports(self.operator) {
+            return self.operator.input_count() + self.window_work();
+        }
         self.history_limit() * self.operator.input_count()
+    }
+
+    pub fn vector_work(&self, rows: usize) -> usize {
+        if self.operator == Operator::GaussianWeightedMean {
+            let period = self.history_limit();
+            return rows
+                .saturating_mul(4)
+                .saturating_add(rows.saturating_sub(period - 1).saturating_mul(period))
+                .saturating_add(if rows == 0 { 0 } else { self.setup_work() });
+        }
+        if Incremental::supports(self.operator) && self.operator != Operator::HilbertPhaseDelta {
+            // Each input can add at most one retained value. Evictions, capacity
+            // growth and gap resets are therefore linear in the total row count.
+            let queue_work = if self.window_work() == 0 { 0 } else { 3 };
+            return rows.saturating_mul(self.operator.input_count() + queue_work);
+        }
+        rows.saturating_mul(self.work_per_row())
+    }
+
+    fn window_work(&self) -> usize {
+        match self.operator {
+            Operator::ExactRollingMean
+            | Operator::ExactRollingStd
+            | Operator::ExactLinearMean
+            | Operator::ExactRollingSum
+            | Operator::PartialRollingSum
+            | Operator::ContiguousLag
+            | Operator::LaggedPercentChange
+            | Operator::ExponentialFilter
+            | Operator::WilderFilter
+            | Operator::GaussianWeightedMean => self.history_limit(),
+            _ => 0,
+        }
     }
     pub(crate) fn validate_columns(&self, columns: &[Vec<Cell>]) -> Result<usize> {
         if columns.len() != self.operator.input_count() {
@@ -163,7 +316,7 @@ impl Kernel {
             return Err(Error::InvalidInputs);
         }
         for value in columns.iter().flatten().flatten() {
-            validate(value)?;
+            self.validate_cell(value)?;
         }
         Ok(n)
     }
@@ -182,6 +335,27 @@ impl Kernel {
         if self.operator.is_cross_section() {
             return self.cross_section(columns);
         }
+        if Incremental::supports(self.operator) {
+            if self.vector_work(n) > MAX_WINDOW_WORK {
+                return Err(Error::BudgetExceeded);
+            }
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let mut state = Incremental::new(self)?.expect("incremental operator");
+            let mut output = Vec::with_capacity(n);
+            let mut row = Vec::with_capacity(columns.len());
+            for index in 0..n {
+                check()?;
+                row.extend(columns.iter().map(|column| &column[index]));
+                let (value, update) = state.prepare(&row)?;
+                let value = self.format_cell(value)?;
+                state.commit(update);
+                output.push(value);
+                row.clear();
+            }
+            return Ok(output);
+        }
         if let Some(mut recurrence) = RecurrenceState::new(self) {
             let mut out = Vec::with_capacity(n);
             for (i, cell) in columns[0].iter().enumerate() {
@@ -190,7 +364,7 @@ impl Kernel {
             }
             return Ok(out);
         }
-        if n.saturating_mul(self.work_per_row()) > MAX_WINDOW_WORK {
+        if self.vector_work(n) > MAX_WINDOW_WORK {
             return Err(Error::BudgetExceeded);
         }
         (0..n)
@@ -204,90 +378,64 @@ impl Kernel {
         use Operator::*;
         let op = self.operator;
         let v = &c[0][i];
-        if matches!(op, Add | Subtract | Multiply | Divide | Pow) {
-            let (Some(a), Some(b)) = (v.as_ref(), c[1][i].as_ref()) else {
-                return Ok(None);
-            };
-            let r = match op {
-                Add => add(a, b),
-                Subtract => sub(a, b),
-                Multiply => mul(a, b),
-                Pow => return power::power(a, b),
-                Divide => {
-                    if b.is_zero() {
-                        return Ok(None);
-                    }
-                    div(a, b)?
-                }
-                _ => unreachable!(),
-            };
-            return q(r).map(Some);
-        }
-        if matches!(op, Abs | Sign | Log | Scale) {
-            let Some(v) = v else { return Ok(None) };
-            let r = match op {
-                Abs => round(v.abs()),
-                Sign => Decimal::from(if v.is_zero() {
-                    0
-                } else if v.sign() == num_bigint::Sign::Minus {
-                    -1
-                } else {
-                    1
-                }),
-                Log => {
-                    if v <= &Decimal::from(0) {
-                        return Ok(None);
-                    }
-                    ln(v)?
-                }
-                Scale => mul(
-                    v,
-                    self.parameters
-                        .factor
-                        .as_ref()
-                        .expect("validated scale factor"),
-                ),
-                _ => unreachable!(),
-            };
-            return q(r).map(Some);
-        }
-        if op == Where {
-            let Some(cond) = v.as_ref() else {
-                return Ok(None);
-            };
-            let chosen = if cond > &Decimal::from(0) {
-                c[1][i].as_ref()
-            } else {
-                c[2][i].as_ref()
-            };
-            return match chosen {
-                Some(val) => q(val.clone()).map(Some),
-                None => Ok(None),
-            };
+        match op {
+            RequireValid => return self.format_cell(builtin::require_valid::evaluate(v, &c[1][i])),
+            Where => {
+                return self.format_cell(builtin::where_value::evaluate(v, &c[1][i], &c[2][i]));
+            }
+            Add | Subtract | Multiply | Divide | Pow => {
+                let (Some(a), Some(b)) = (v.as_ref(), c[1][i].as_ref()) else {
+                    return Ok(None);
+                };
+                let value = match op {
+                    Add => Some(builtin::add::evaluate(a, b)),
+                    Subtract => Some(builtin::subtract::evaluate(a, b)),
+                    Multiply => Some(builtin::multiply::evaluate(a, b)),
+                    Divide => builtin::divide::evaluate(a, b)?,
+                    Pow => return power::power(a, b),
+                    _ => unreachable!(),
+                };
+                return self.format_cell(value);
+            }
+            Abs | Sign | Log | Scale => {
+                let Some(value) = v else {
+                    return Ok(None);
+                };
+                let result = match op {
+                    Abs => builtin::abs::evaluate(value),
+                    Sign => return builtin::sign::evaluate(value),
+                    Log => return builtin::log::evaluate(value),
+                    Scale => builtin::scale::evaluate(
+                        value,
+                        self.parameters
+                            .factor
+                            .as_ref()
+                            .expect("validated scale factor"),
+                    ),
+                    _ => unreachable!(),
+                };
+                return self.format_cell(Some(result));
+            }
+            _ => {}
         }
         let p = self.parameters.period.expect("validated period").get();
         if matches!(op, Delay | Delta) {
-            if i < p {
-                return Ok(None);
-            }
-            let Some(old) = c[0][i - p].as_ref() else {
+            let Some(index) = i.checked_sub(p) else {
                 return Ok(None);
             };
-            if op == Delay {
-                return q(old.clone()).map(Some);
-            }
-            let Some(now) = v.as_ref() else {
-                return Ok(None);
+            return match op {
+                Delay => builtin::delay::evaluate(&c[0][index]),
+                Delta => builtin::delta::evaluate(v, &c[0][index]),
+                _ => unreachable!(),
             };
-            return q(sub(now, old)).map(Some);
         }
         if i + 1 < p {
             return Ok(None);
         }
         let start = i + 1 - p;
         match op {
-            RegressionResidual3 => return regression::regression_residual3(c, start..=i),
-            ConditionalBeta => return regression::conditional_beta(c, start..=i),
+            RegressionResidual3 => return regression_residual3::regression_residual3(c, start..=i),
+            ConditionalBeta => return conditional_beta::conditional_beta(c, start..=i),
             _ => {}
         }
         if c.iter()
@@ -296,195 +444,62 @@ impl Kernel {
             return Ok(None);
         }
         if op == RollingCorrelation {
-            return pearson(&c[0][start..=i], &c[1][start..=i]);
+            return builtin::rolling_correlation::evaluate(&c[0][start..=i], &c[1][start..=i]);
         }
         let x: Vec<_> = c[0][start..=i]
             .iter()
             .map(|v| v.as_ref().expect("complete window"))
             .collect();
         let result = match op {
-            RollingSum => sum(&x),
-            RollingProduct => {
-                if x.iter().any(|v| v.is_zero()) {
-                    Decimal::zero()
-                } else {
-                    let product = x.iter().fold(Decimal::from(1), |acc, v| mul(&acc, v));
-                    // A long product may have a huge exponent despite its bounded coefficient.
-                    let (_, scale) = product.as_bigint_and_exponent();
-                    match product.digits() as i64 - scale {
-                        17.. => return Err(Error::NumericFailure),
-                        ..=-13 => Decimal::zero(),
-                        _ => product,
-                    }
-                }
-            }
-            RollingMean => CenteredMean::new(&x)?.value(),
-            RollingMin => (*x.iter().min().expect("nonempty window")).clone(),
-            RollingMax => (*x.iter().max().expect("nonempty window")).clone(),
-            RollingArgMax | RollingArgMin => {
-                let mut first = 0;
-                for index in 1..p {
-                    if (op == RollingArgMax && x[index] > x[first])
-                        || (op == RollingArgMin && x[index] < x[first])
-                    {
-                        first = index;
-                    }
-                }
-                Decimal::from((first + 1) as u64)
-            }
-            RollingQuantile => rolling_quantile(
+            RollingSum => builtin::rolling_sum::evaluate(&x),
+            RollingProduct => builtin::rolling_product::evaluate(&x)?,
+            RollingMean => builtin::rolling_mean::evaluate(&x)?,
+            RollingMin => builtin::rolling_min::evaluate(&x),
+            RollingMax => builtin::rolling_max::evaluate(&x),
+            RollingArgMax => builtin::rolling_arg_max::evaluate(&x),
+            RollingArgMin => builtin::rolling_arg_min::evaluate(&x),
+            RollingQuantile => builtin::rolling_quantile::evaluate(
                 x,
                 self.parameters
                     .quantile
                     .as_ref()
                     .expect("validated quantile"),
             )?,
-            RollingRSquared | RollingResidual => return rolling_regression(&x, op),
-            RollingVar | RollingStd => {
-                let var = CenteredMean::new(&x)?.variance(&x)?;
-                if op == RollingStd { sqrt(&var)? } else { var }
-            }
-            TSRank => rank(&x, x[x.len() - 1])?,
-            DecayLinear => {
-                let mut s = Decimal::from(0);
-                for (k, v) in x.iter().enumerate() {
-                    s = add(&s, &mul(v, &Decimal::from((k + 1) as u64)));
-                }
-                div(&s, &Decimal::from((p as u64) * (p as u64 + 1) / 2))?
-            }
-            RollingSlope => {
-                if p == 1 {
-                    return Ok(None);
-                }
-                let mean_t = div(&Decimal::from((p - 1) as u64), &Decimal::from(2))?;
-                let mean_x = mean(&x)?;
-                let mut num = Decimal::from(0);
-                let mut den = Decimal::from(0);
-                for (k, v) in x.iter().enumerate() {
-                    let dt = sub(&Decimal::from(k as u64), &mean_t);
-                    let dx = sub(v, &mean_x);
-                    num = add(&num, &mul(&dt, &dx));
-                    den = add(&den, &mul(&dt, &dt));
-                }
-                div(&num, &den)?
-            }
+            RollingRSquared => return builtin::rolling_r_squared::evaluate(&x),
+            RollingResidual => return builtin::rolling_residual::evaluate(&x),
+            RollingVar => builtin::rolling_var::evaluate(&x)?,
+            RollingStd => builtin::rolling_std::evaluate(&x)?,
+            TSRank => builtin::ts_rank::evaluate(&x)?,
+            DecayLinear => builtin::decay_linear::evaluate(&x)?,
+            RollingSlope => return builtin::rolling_slope::evaluate(&x),
             RollingCovariance => {
                 let y: Vec<_> = c[1][start..=i]
                     .iter()
                     .map(|v| v.as_ref().expect("complete window"))
                     .collect();
-                let (mx, my) = (CenteredMean::new(&x)?, CenteredMean::new(&y)?);
-                let mut total = Decimal::zero();
-                for (a, b) in x.iter().zip(&y) {
-                    total = add(&total, &mul(&mx.deviation(a), &my.deviation(b)));
-                }
-                div(&total, &Decimal::from(p as u64))?
+                builtin::rolling_covariance::evaluate(&x, &y)?
             }
             _ => return Err(Error::InvalidInputs),
         };
         q(result).map(Some)
     }
     pub(crate) fn cross_section(&self, columns: &[Vec<Cell>]) -> Result<Vec<Cell>> {
-        if self.operator == Operator::CrossSectionCorrelation {
-            return cross_section_correlation(&columns[0], &columns[1]);
-        }
+        use Operator::*;
         let values = &columns[0];
-        if self.operator == Operator::GroupDemean {
-            let mut groups = BTreeMap::<&Decimal, Vec<&Decimal>>::new();
-            for (value, group) in values.iter().zip(&columns[1]) {
-                if let (Some(value), Some(group)) = (value, group) {
-                    groups.entry(group).or_default().push(value);
-                }
+        match self.operator {
+            CrossSectionCorrelation => {
+                builtin::cross_section_correlation::evaluate(values, &columns[1])
             }
-            let means = groups
-                .into_iter()
-                .map(|(group, members)| Ok((group, CenteredMean::new(&members)?)))
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            return values
-                .iter()
-                .zip(&columns[1])
-                .map(|(value, group)| match (value, group) {
-                    (Some(value), Some(group)) => q(means[group].deviation(value)).map(Some),
-                    _ => Ok(None),
-                })
-                .collect();
+            GroupDemean => builtin::group_demean::evaluate(values, &columns[1]),
+            CrossSectionScale => builtin::cross_section_scale::evaluate(values),
+            CrossSectionRank => builtin::cross_section_rank::evaluate(values),
+            CrossSectionPercentile => {
+                builtin::cross_section_percentile::evaluate(values, self.parameters.lower_is_better)
+            }
+            CrossSectionDemean => builtin::cross_section_demean::evaluate(values),
+            CrossSectionZScore => builtin::cross_section_z_score::evaluate(values),
+            _ => Err(Error::InvalidInputs),
         }
-        if self.operator == Operator::CrossSectionScale {
-            let norm = values
-                .iter()
-                .flatten()
-                .fold(Decimal::zero(), |acc, v| add(&acc, &v.abs()));
-            if norm.is_zero() {
-                return Ok(vec![None; values.len()]);
-            }
-            return values
-                .iter()
-                .map(|value| value.as_ref().map(|v| q(div(v, &norm)?)).transpose())
-                .collect();
-        }
-        let eligible: Vec<_> = values.iter().flatten().collect();
-        if eligible.is_empty() {
-            return Ok(vec![None; values.len()]);
-        }
-        let op = self.operator;
-        let scores = if matches!(
-            op,
-            Operator::CrossSectionRank | Operator::CrossSectionPercentile
-        ) {
-            let mut sorted = eligible.clone();
-            sorted.sort();
-            let mut scores = std::collections::BTreeMap::new();
-            for value in &sorted {
-                if !scores.contains_key(*value) {
-                    let low = sorted.partition_point(|v| *v < *value);
-                    let high = sorted.partition_point(|v| *v <= *value);
-                    scores.insert(*value, rank_counts(sorted.len(), low, high - low)?);
-                }
-            }
-            scores
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        let avg = if matches!(
-            op,
-            Operator::CrossSectionDemean | Operator::CrossSectionZScore
-        ) {
-            Some(CenteredMean::new(&eligible)?)
-        } else {
-            None
-        };
-        let std = if op == Operator::CrossSectionZScore {
-            let v = avg.as_ref().expect("mean").variance(&eligible)?;
-            if v.is_zero() {
-                return Ok(vec![None; values.len()]);
-            }
-            Some(sqrt(&v)?)
-        } else {
-            None
-        };
-        values
-            .iter()
-            .map(|v| {
-                let Some(v) = v else { return Ok(None) };
-                let r = match op {
-                    Operator::CrossSectionRank | Operator::CrossSectionPercentile => {
-                        let r = scores.get(v).expect("eligible rank").clone();
-                        if self.parameters.lower_is_better {
-                            sub(&Decimal::from(1), &r)
-                        } else {
-                            r
-                        }
-                    }
-                    Operator::CrossSectionDemean => avg.as_ref().expect("mean").deviation(v),
-                    Operator::CrossSectionZScore => div(
-                        &avg.as_ref().expect("mean").deviation(v),
-                        std.as_ref().expect("std"),
-                    )?,
-                    _ => return Err(Error::InvalidInputs),
-                };
-                q(r).map(Some)
-            })
-            .collect()
     }
 }
 
@@ -493,21 +508,6 @@ impl Kernel {
 /// matching the null propagation of every other cross-section kernel. Fewer
 /// than two complete pairs, or a zero-variance side, yields no output at all
 /// rather than a misleading `0`.
-fn cross_section_correlation(xs: &[Cell], ys: &[Cell]) -> Result<Vec<Cell>> {
-    let coefficient = pearson(xs, ys)?;
-    Ok(xs
-        .iter()
-        .zip(ys)
-        .map(|(x, y)| {
-            if x.is_some() && y.is_some() {
-                coefficient.clone()
-            } else {
-                None
-            }
-        })
-        .collect())
-}
-
 fn pearson(xs: &[Cell], ys: &[Cell]) -> Result<Cell> {
     let pairs = xs
         .iter()
@@ -571,8 +571,8 @@ impl RecurrenceState {
             Operator::EMA | Operator::SMA => {
                 let period = kernel.parameters.period.expect("validated period").get();
                 let (denominator, weight) = match kernel.parameters.weight {
-                    Some(weight) => (period, weight.get()),
-                    None => (period + 1, 2),
+                    Some(weight) => builtin::sma::weights(period, weight.get()),
+                    None => builtin::ema::weights(period),
                 };
                 Some(Self::WeightedMean {
                     denominator,
@@ -596,74 +596,18 @@ impl RecurrenceState {
             return Ok(None);
         };
         match self {
-            Self::CumProductIf { prior } => {
-                let Some(condition) = condition.and_then(Option::as_ref) else {
-                    return Ok(None);
-                };
-                let mut next = prior.clone().unwrap_or_else(|| Decimal::from(1));
-                if condition == &Decimal::from(1) {
-                    next = mul(&next, x);
-                }
-                let next = next.normalized();
-                let out = product_output(&next)?;
-                *prior = Some(next);
-                Ok(Some(out))
-            }
+            Self::CumProductIf { prior } => builtin::cum_product_if::step(prior, x, condition),
             Self::WeightedMean {
                 denominator,
                 weight,
                 prior,
-            } => {
-                let next = match prior {
-                    None => round(x.clone()),
-                    Some(prev) => {
-                        let num = add(
-                            &mul(prev, &Decimal::from((*denominator - *weight) as u64)),
-                            &mul(&Decimal::from(*weight as u64), x),
-                        );
-                        div(&num, &Decimal::from(*denominator as u64))?
-                    }
-                };
-                let out = q(next.clone())?;
-                *prior = Some(bound_recurrence_state(next));
-                Ok(Some(out))
-            }
+            } => builtin::weighted_recursive_mean(denominator, weight, prior, x),
             Self::Rma {
                 period,
                 seed,
                 prior,
-            } => {
-                if let Some(prev) = prior {
-                    let num = add(&mul(prev, &Decimal::from((*period - 1) as u64)), x);
-                    let next = div(&num, &Decimal::from(*period as u64))?;
-                    let out = q(next.clone())?;
-                    *prior = Some(bound_recurrence_state(next));
-                    Ok(Some(out))
-                } else {
-                    let mut next_seed = seed.clone();
-                    next_seed.push(round(x.clone()));
-                    if next_seed.len() < *period {
-                        *seed = next_seed;
-                        Ok(None)
-                    } else {
-                        let refs: Vec<&Decimal> = next_seed.iter().collect();
-                        let seeded = mean(&refs)?;
-                        let out = q(seeded.clone())?;
-                        seed.clear();
-                        *prior = Some(bound_recurrence_state(seeded));
-                        Ok(Some(out))
-                    }
-                }
-            }
-            Self::CumSum { total } => {
-                let next = match total {
-                    None => round(x.clone()),
-                    Some(acc) => add(acc, x),
-                };
-                let out = q(next.clone())?;
-                *total = Some(bound_recurrence_state(next));
-                Ok(Some(out))
-            }
+            } => builtin::rma::step(period, seed, prior, x),
+            Self::CumSum { total } => builtin::cum_sum::step(total, x),
         }
     }
 
@@ -702,7 +646,7 @@ impl RecurrenceState {
             return Err(Error::BudgetExceeded);
         }
         for cell in col.iter().flatten() {
-            validate(cell)?;
+            validate_input(cell)?;
         }
         match kernel.operator {
             Operator::EMA | Operator::SMA | Operator::CumProductIf | Operator::CumSum => {
@@ -806,28 +750,95 @@ pub struct Stream {
     kernel: Kernel,
     columns: Columns,
     recurrence: Option<RecurrenceState>,
+    incremental: Option<Incremental>,
+    incremental_steps: u64,
 }
+
+enum StreamUpdate {
+    Legacy(Box<Stream>),
+    Incremental(IncrementalUpdate, u64),
+}
+
+/// A proposed step holds an exclusive borrow until the caller commits or drops it.
+#[must_use]
+pub struct PreparedStep<'a> {
+    stream: &'a mut Stream,
+    output: Cell,
+    update: StreamUpdate,
+}
+
+impl PreparedStep<'_> {
+    pub fn output(&self) -> &Cell {
+        &self.output
+    }
+
+    pub fn commit(self) -> Cell {
+        match self.update {
+            StreamUpdate::Legacy(candidate) => *self.stream = *candidate,
+            StreamUpdate::Incremental(update, steps) => {
+                self.stream
+                    .incremental
+                    .as_mut()
+                    .expect("prepared incremental step")
+                    .commit(update);
+                self.stream.incremental_steps = steps;
+            }
+        }
+        self.output
+    }
+}
+
 impl Stream {
     pub fn new(kernel: Kernel) -> Result<Self> {
         if kernel.operator.is_cross_section() {
             return Err(Error::CrossSectionRequired);
         }
         let recurrence = RecurrenceState::new(&kernel);
+        let incremental = Incremental::new(&kernel)?;
         let columns = vec![Vec::new(); kernel.operator.input_count()];
         Ok(Self {
             kernel,
             columns,
             recurrence,
+            incremental,
+            incremental_steps: 0,
         })
     }
     pub fn checkpoint(&self) -> Columns {
-        if let Some(recurrence) = &self.recurrence {
+        if let Some(state) = &self.incremental {
+            let mut columns = state.checkpoint(self.kernel.operator.input_count());
+            let count = Decimal::from(columns[0].len() as u64);
+            columns[0].splice(
+                0..0,
+                [Some(Decimal::from(self.incremental_steps)), Some(count)],
+            );
+            columns
+        } else if let Some(recurrence) = &self.recurrence {
             recurrence.to_columns()
         } else {
             self.columns.clone()
         }
     }
-    pub fn restore(&mut self, candidate: Columns) -> Result<()> {
+    pub fn restore(&mut self, mut candidate: Columns) -> Result<()> {
+        if self.incremental.is_some() {
+            let header = candidate.first_mut().ok_or(Error::InvalidInputs)?;
+            let [Some(steps), Some(count), rest @ ..] = header.as_slice() else {
+                return Err(Error::InvalidInputs);
+            };
+            validate_input(steps)?;
+            validate_input(count)?;
+            let steps_integer = steps.to_u64().ok_or(Error::InvalidInputs)?;
+            if *steps != Decimal::from(steps_integer) || *count != Decimal::from(rest.len() as u64)
+            {
+                return Err(Error::InvalidInputs);
+            }
+            header.drain(..2);
+            let restored = Incremental::restore(&self.kernel, candidate)?;
+            restored.validate_step_count(steps_integer)?;
+            self.incremental = Some(restored);
+            self.incremental_steps = steps_integer;
+            return Ok(());
+        }
         if self.recurrence.is_some() {
             let restored = RecurrenceState::from_columns(&self.kernel, &candidate)?;
             self.recurrence = Some(restored);
@@ -844,6 +855,13 @@ impl Stream {
         Ok(())
     }
     pub fn validate_step_count(&self, step_count: u64) -> Result<()> {
+        if self.incremental.is_some() {
+            return if self.incremental_steps == step_count {
+                Ok(())
+            } else {
+                Err(Error::InvalidInputs)
+            };
+        }
         if let Some(recurrence) = &self.recurrence {
             return recurrence.validate_step_count(step_count);
         }
@@ -854,28 +872,46 @@ impl Stream {
         Ok(())
     }
     pub fn push(&mut self, values: &[Cell]) -> Result<Cell> {
+        Ok(self.prepare_step(values)?.commit())
+    }
+
+    pub fn prepare_step(&mut self, values: &[Cell]) -> Result<PreparedStep<'_>> {
         if values.len() != self.columns.len() {
             return Err(Error::InvalidInputs);
         }
         for v in values.iter().flatten() {
-            validate(v)?;
+            self.kernel.validate_cell(v)?;
         }
-        if let Some(recurrence) = &self.recurrence {
-            let mut candidate = recurrence.clone();
-            let result = candidate.step(&values[0], values.get(1))?;
-            self.recurrence = Some(candidate);
-            return Ok(result);
-        }
-        let mut candidate = self.columns.clone();
-        for (col, v) in candidate.iter_mut().zip(values) {
-            col.push(v.clone());
-            if col.len() > self.kernel.history_limit() {
-                col.remove(0);
-            }
-        }
-        let result = self.kernel.at(&candidate, candidate[0].len() - 1)?;
-        self.columns = candidate;
-        Ok(result)
+        let (output, update) = if let Some(state) = &self.incremental {
+            let next = self
+                .incremental_steps
+                .checked_add(1)
+                .ok_or(Error::BudgetExceeded)?;
+            let values = values.iter().collect::<Vec<_>>();
+            let (output, update) = state.prepare(&values)?;
+            let output = self.kernel.format_cell(output)?;
+            (output, StreamUpdate::Incremental(update, next))
+        } else {
+            let mut candidate = Box::new(self.clone());
+            let output = if let Some(recurrence) = &mut candidate.recurrence {
+                recurrence.step(&values[0], values.get(1))?
+            } else {
+                for (col, value) in candidate.columns.iter_mut().zip(values) {
+                    col.push(value.clone());
+                    if col.len() > self.kernel.history_limit() {
+                        col.remove(0);
+                    }
+                }
+                self.kernel
+                    .at(&candidate.columns, candidate.columns[0].len() - 1)?
+            };
+            (output, StreamUpdate::Legacy(candidate))
+        };
+        Ok(PreparedStep {
+            stream: self,
+            output,
+            update,
+        })
     }
 }
 
@@ -894,7 +930,7 @@ fn bound_recurrence_state(value: Decimal) -> Decimal {
     }
 }
 fn product_output(value: &Decimal) -> Result<Decimal> {
-    validate(value)?;
+    validate_input(value)?;
     if value.digits() > PRECISION {
         return Err(Error::InvalidInputs);
     }
@@ -902,16 +938,25 @@ fn product_output(value: &Decimal) -> Result<Decimal> {
 }
 
 fn validate_recurrence_prior(value: &Decimal) -> Result<()> {
+    validate_recurrence_encoding(value)?;
+    q(value.clone())?;
+    Ok(())
+}
+fn validate_recurrence_encoding(value: &Decimal) -> Result<()> {
     let (_, scale) = value.as_bigint_and_exponent();
     if value.digits() > PRECISION || scale > MAX_RECURRENCE_SCALE {
         return Err(Error::InvalidInputs);
     }
-    q(value.clone())?;
     Ok(())
 }
-fn validate(v: &Decimal) -> Result<()> {
+/// Validate a decimal supplied by the caller, before building working values.
+pub fn validate_input(value: &Decimal) -> Result<()> {
+    validate_decimal(value, MAX_INPUT_SCALE)
+}
+
+fn validate_decimal(v: &Decimal, scale_limit: i64) -> Result<()> {
     let (_, scale) = v.as_bigint_and_exponent();
-    if v.digits() > MAX_INPUT_DIGITS || scale.unsigned_abs() > MAX_INPUT_SCALE as u64 {
+    if v.digits() > MAX_INPUT_DIGITS || scale.unsigned_abs() > scale_limit as u64 {
         Err(Error::BudgetExceeded)
     } else {
         Ok(())
@@ -922,6 +967,10 @@ fn round(v: Decimal) -> Decimal {
         NonZeroU64::new(PRECISION).expect("positive precision"),
         RoundingMode::HalfEven,
     )
+}
+/// Apply the canonical decimal output quantum at a public indicator boundary.
+pub fn quantize_output(value: Option<Decimal>) -> Result<Option<Decimal>> {
+    value.map(q).transpose()
 }
 fn q(v: Decimal) -> Result<Decimal> {
     let v = v.with_scale_round(12, RoundingMode::HalfEven);
@@ -1018,63 +1067,6 @@ fn sum(values: &[&Decimal]) -> Decimal {
 fn mean(values: &[&Decimal]) -> Result<Decimal> {
     div(&sum(values), &Decimal::from(values.len() as u64))
 }
-fn rolling_quantile(mut values: Vec<&Decimal>, quantile: &Decimal) -> Result<Decimal> {
-    use bigdecimal::ToPrimitive;
-
-    let position = quantile * Decimal::from((values.len() - 1) as u64);
-    let index = position.to_usize().ok_or(Error::NumericFailure)?;
-    let fraction = position - Decimal::from(index as u64);
-    let (_, lower, above) = values.select_nth_unstable(index);
-    if fraction.is_zero() {
-        return Ok(round((**lower).clone()));
-    }
-    let upper = *above
-        .iter()
-        .min()
-        .expect("fractional position has a successor");
-    let offset = mul(&sub(upper, *lower), &fraction);
-    Ok(add(*lower, &offset))
-}
-
-fn rolling_regression(values: &[&Decimal], operator: Operator) -> Result<Cell> {
-    let n = values.len() as u64;
-    if n == 1 {
-        return Ok(None);
-    }
-    let base = values[0];
-    let mut sum_y = Decimal::zero();
-    let mut sum_y_squared = Decimal::zero();
-    let mut sum_ty = Decimal::zero();
-    // Twice the centered time index keeps the normal equations exact and integral.
-    for (i, &value) in values.iter().enumerate() {
-        let y = value - base;
-        let t = Decimal::from(2 * i as i64 - (n as i64 - 1));
-        sum_ty += t * &y;
-        if operator == Operator::RollingRSquared {
-            sum_y_squared += &y * &y;
-        }
-        sum_y += y;
-    }
-    let sum_t_squared = Decimal::from(n * (n * n - 1) / 3);
-    let count = Decimal::from(n);
-    let result = if operator == Operator::RollingRSquared {
-        let variance_numerator = &count * sum_y_squared - &sum_y * &sum_y;
-        if variance_numerator.is_zero() {
-            return Ok(None);
-        }
-        div(
-            &(&count * &sum_ty * &sum_ty),
-            &(sum_t_squared * variance_numerator),
-        )?
-    } else {
-        let last = values[values.len() - 1] - base;
-        let centered_last = &count * last - sum_y;
-        let numerator = centered_last * &sum_t_squared - &count * sum_ty * Decimal::from(n - 1);
-        div(&numerator, &(count * sum_t_squared))?
-    };
-    q(result).map(Some)
-}
-
 struct CenteredMean {
     origin: Decimal,
     offset: Decimal,
@@ -1129,93 +1121,8 @@ fn rank_counts(size: usize, low: usize, equal: usize) -> Result<Decimal> {
     )
 }
 
-/// Correctly rounded natural logarithm. Positive rational atanh series give
-/// rigorous lower/upper bounds, including truncation and fixed-scale rounding.
-/// No binary float, inverse approximation or unproved convergence threshold.
-fn ln(v: &Decimal) -> Result<Decimal> {
-    if v == &Decimal::from(1) {
-        return Ok(Decimal::from(0));
-    }
-    let (mut n, scale) = v.as_bigint_and_exponent();
-    let mut d = BigInt::from(1);
-    if scale >= 0 {
-        d = pow10(scale as usize)
-    } else {
-        n *= pow10((-scale) as usize)
-    }
-    let negative = n < d;
-    if negative {
-        std::mem::swap(&mut n, &mut d);
-    }
-    let mut k = 0u32;
-    while n >= (&d << 1) {
-        d <<= 1;
-        k += 1;
-    }
-    let zn = &n - &d;
-    let zd = &n + &d;
-    // Relative precision must include leading zeros of ln(x) when x is close
-    // to one. Input admission bounds this offset; absolute precision alone
-    // would fail for valid 256-digit values such as 1 + 10^-255.
-    let offset = if k == 0 {
-        zd.to_str_radix(10)
-            .len()
-            .saturating_sub(zn.to_str_radix(10).len())
-    } else {
-        0
-    };
-    for extra in [64usize, 96, 144, 216] {
-        let precision = offset + extra;
-        let unit = pow10(precision);
-        let (mut low, mut high) = log_bounds(&zn, &zd, &unit, precision)?;
-        if k != 0 {
-            let (lo, hi) = log_bounds(&BigInt::from(1), &BigInt::from(3), &unit, precision)?;
-            low += lo * k;
-            high += hi * k;
-        }
-        if negative {
-            let old_low = low;
-            low = -high;
-            high = -old_low;
-        }
-        let lo = round(Decimal::new(low, precision as i64));
-        let hi = round(Decimal::new(high, precision as i64));
-        if lo == hi {
-            return Ok(lo);
-        }
-    }
-    Err(Error::NumericFailure)
-}
-fn ceil_ratio(n: &BigInt, d: &BigInt) -> BigInt {
-    (n + d - 1) / d
-}
-fn log_bounds(n: &BigInt, d: &BigInt, unit: &BigInt, precision: usize) -> Result<(BigInt, BigInt)> {
-    if n == &BigInt::ZERO {
-        return Ok((BigInt::ZERO, BigInt::ZERO));
-    }
-    if n * 3 > d.clone() {
-        return Err(Error::NumericFailure);
-    }
-    // All interval endpoints are directed fixed-scale integer bounds. Keeping
-    // powers at fixed scale bounds resource use even for very long inputs.
-    let zl = n * unit / d;
-    let zu = ceil_ratio(&(n * unit), d);
-    let z2l = &zl * &zl / unit;
-    let z2u = ceil_ratio(&(&zu * &zu), unit);
-    let (mut pl, mut pu) = (zl, zu);
-    let (mut low, mut high) = (BigInt::ZERO, BigInt::ZERO);
-    let terms = precision * 2;
-    for i in 0..terms {
-        let odd = BigInt::from(2 * i + 1);
-        low += &pl / &odd;
-        high += ceil_ratio(&pu, &odd);
-        pl = &pl * &z2l / unit;
-        pu = ceil_ratio(&(&pu * &z2u), unit);
-    }
-    // For 0 <= z <= 1/3, remainder <= 3*z^(2M+1)/(2M+1).
-    // M=2*precision makes this < 10^-precision, i.e. one unit.
-    Ok((low * 2, high * 2 + 1))
-}
+#[cfg(test)]
+use builtin::log::ln;
 
 #[cfg(test)]
 #[path = "tests/algebra_tests.rs"]

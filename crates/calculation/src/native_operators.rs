@@ -31,6 +31,11 @@ fn names(op: Operator) -> &'static [&'static str] {
         Operator::CumProductIf => &["value", "condition"],
         Operator::GroupDemean => &["value", "group"],
         Operator::Pow => &["base", "exponent"],
+        Operator::ExponentialFilter | Operator::WilderFilter => &["value", "ready"],
+        Operator::AdaptiveFilter => &["value", "gain", "seed"],
+        Operator::SignedAccumulation => &["reference", "increment", "seed"],
+        Operator::LaggedPercentChange => &["value", "zero_denominator_fallback"],
+        Operator::RequireValid => &["value", "ready"],
         _ => match op.input_count() {
             3 => &["condition", "when_true", "when_false"],
             2 => &["left", "right"],
@@ -111,13 +116,27 @@ fn parameter_specs(op: Operator) -> Vec<Value> {
                 false,
             ));
         }
-        if op == Operator::RollingQuantile {
+        if matches!(
+            op,
+            Operator::RollingQuantile | Operator::GaussianWeightedMean
+        ) {
             specs.push(spec(
                 "quantile",
                 "DECIMAL",
                 true,
                 Value::Null,
                 [json!("0"), json!("1")],
+                json!([]),
+                false,
+            ));
+        }
+        if op == Operator::GaussianWeightedMean {
+            specs.push(spec(
+                "factor",
+                "DECIMAL",
+                true,
+                Value::Null,
+                [Value::Null, json!("100")],
                 json!([]),
                 false,
             ));
@@ -227,11 +246,14 @@ impl OperatorCalculation {
                     .ok_or(INVALID)?,
             );
         }
-        if op == Operator::RollingQuantile {
+        if matches!(
+            op,
+            Operator::RollingQuantile | Operator::GaussianWeightedMean
+        ) {
             let mut remaining = WORK;
             params.quantile = decimal(&normalized["quantile"]["value"], &mut remaining)?;
         }
-        if op == Operator::Scale {
+        if matches!(op, Operator::Scale | Operator::GaussianWeightedMean) {
             let mut remaining = WORK;
             params.factor = decimal(&normalized["factor"]["value"], &mut remaining)?;
         }
@@ -239,7 +261,12 @@ impl OperatorCalculation {
             params.lower_is_better = normalized["direction"]["value"] == "LOWER_IS_BETTER";
         }
         let kernel = Kernel::new(op, params).map_err(|_| INVALID)?;
-        let observations = u64::try_from(kernel.history_limit()).map_err(|_| INVALID)?;
+        let observations = u64::try_from(
+            op.spec()
+                .minimum_observations(kernel.parameters().period)
+                .ok_or(INVALID)?,
+        )
+        .map_err(|_| INVALID)?;
         let period = normalized
             .get("period")
             .map_or(1, |v| v["value"].as_u64().unwrap_or(0));
@@ -472,8 +499,14 @@ fn calculations() -> Result<Vec<OperatorCalculation>> {
             if op == Operator::SMA {
                 parameters.insert("weight".into(), json!({"type":"INTEGER","value":1}));
             }
-            if op == Operator::RollingQuantile {
+            if matches!(
+                op,
+                Operator::RollingQuantile | Operator::GaussianWeightedMean
+            ) {
                 parameters.insert("quantile".into(), json!({"type":"DECIMAL","value":"0.5"}));
+            }
+            if op == Operator::GaussianWeightedMean {
+                parameters.insert("factor".into(), json!({"type":"DECIMAL","value":"6"}));
             }
             OperatorCalculation::resolve(
                 &id,
@@ -588,18 +621,18 @@ mod tests {
         let artifact = ImplementationArtifact::new("lib/adapter", &image).unwrap();
         let changed = ImplementationArtifact::new("lib/adapter", &"b".repeat(64)).unwrap();
         let all = calculations().unwrap();
-        assert_eq!(all.len(), 43);
+        assert_eq!(all.len(), 57);
         assert_eq!(
             all.iter()
                 .filter(|c| c.state_capability() == "STATELESS")
                 .count(),
-            10
+            11
         );
         assert_eq!(
             all.iter()
                 .filter(|c| c.state_capability() == "CHECKPOINTABLE")
                 .count(),
-            26
+            39
         );
         assert_eq!(
             all.iter()
@@ -629,10 +662,10 @@ mod tests {
         }
         let resources = json!([{"relative_path":"lib/adapter","byte_sha256":image}]);
         let manifests = implementation_manifests(&artifact).unwrap();
-        assert_eq!(manifests.len(), 79);
+        assert_eq!(manifests.len(), 107);
         assert!(manifests.iter().all(|row| row["resources"] == resources));
         let catalog = catalog_rows(&artifact).unwrap();
-        assert_eq!(catalog.len(), 79);
+        assert_eq!(catalog.len(), 107);
         assert!(
             catalog
                 .iter()
@@ -793,7 +826,7 @@ mod tests {
             json!({"schema_version":1,"provider_id":"onlyalpha.operator.library","provider_version":"8","kind":"OPERATOR","source":{"kind":"DISTRIBUTION","distribution_name":"sample-host","distribution_version":"0.9.0"}})
         );
         let calculations = provider["calculations"].as_array().unwrap();
-        assert_eq!(calculations.len(), 79);
+        assert_eq!(calculations.len(), 107);
         assert!(
             calculations
                 .iter()

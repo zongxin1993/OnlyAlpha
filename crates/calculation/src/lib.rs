@@ -29,6 +29,10 @@ pub use state::{
     CalculationSnapshot, CalculationState, InputPosition, StateOutcome, normalize_result_outputs,
 };
 
+#[cfg(test)]
+#[path = "tests/factor_expression_baseline.rs"]
+mod factor_expression_baseline;
+
 pub mod factor_expr;
 pub mod finite_input;
 mod implementation_artifact;
