@@ -39,7 +39,13 @@
 
 以上是工程规则。实际迁移、部署和验收状态以当前工作树和可执行证据为准。具体架构见 [仓库与产品架构](docs/repository-product-architecture.md)、[ADR 0150](docs/adr/0150-product-layout-and-programmable-quant-assets.md) 和 [ADR 0152](docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
 
-### 2.1 因子和策略
+### 2.1 Runtime 统一交易执行
+
+Backtest、SIM、LIVE 必须共用 `OnlyAlphaRuntime` 的同一事件主循环与经济状态机。事件处理顺序、冻结因子绑定与推进、策略回调及上下文、目标到订单意图的转换、风控、订单状态转换、成交入账和仓位更新必须复用同一实现。对相同的有序规范事件、冻结定义和初始状态，三种模式必须产生相同的决策、订单意图和经济状态转换。禁止按模式复制交易主循环，或在模式适配器内重写上述语义。
+
+交易执行链上，模式差异只通过两类 Rust trait 端口注入：事件源与时钟端口负责回放或接收事件并提供事件时间；券商端口负责模拟撮合或转发订单，并返回规范化的订单与成交事实。回测的下一开盘撮合属于模拟券商。回测输入冻结与结果复核、持续交易的持久化与恢复、实盘人工授权分别在相应边界处理，统一交易链以同一语义处理经过这些边界的输入与事实。实施和审查时，沿三种模式的公开入口核对上述步骤是否落到同一实现。依据见 [ADR 0152 §2.2](docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md#22-research-纯因子向量化--backtest--sim--live-统一事件主循环)。
+
+### 2.2 因子和策略
 
 算子提供通用数学能力，指标表达稳定的金融含义，因子输出可用于检验假设的值，策略基于输入和交易上下文做决策。因子在运行时加载声明式表达式文本，并编译为由已认证算子组成的类型化 DAG；`FactorExpr` 编译期拒绝前视偏移及账户／仓位／资金／成交等非确定输入，`TargetExpr` 仅用于 Research 评估标签。策略采用声明式规则或 WASM 模块，只能读取声明绑定的因子值与只读状态并产出规范化 `OrderIntent`。Research 以向量内核执行纯因子计算，Backtest／SIM／LIVE 以同一因子的事件内核进入统一事件主循环，逐点结果必须一致。风控、订单执行和仓位更新由 OnlyAlpha 负责。
 

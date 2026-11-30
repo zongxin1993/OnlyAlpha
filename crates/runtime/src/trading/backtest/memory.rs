@@ -100,27 +100,7 @@ impl CompletedBacktest {
         inputs: &Inputs,
         policy: &dyn NextOpenPolicy,
     ) -> Result<Self, Error> {
-        let mut points = session.equity_points().iter().peekable();
-        let mut last = None;
-        for marker in &mut curve {
-            let prefix = marker["execution_prefix"]
-                .as_u64()
-                .ok_or_else(|| err("MEMORY_CLOSE_PREFIX"))?;
-            while let Some(point) = points.peek() {
-                if point["execution_prefix"]
-                    .as_u64()
-                    .ok_or_else(|| err("MEMORY_CLOSE_PREFIX"))?
-                    > prefix
-                {
-                    break;
-                }
-                last = points.next();
-            }
-            let point = last.ok_or_else(|| err("MEMORY_CLOSE_POINT"))?;
-            for key in ["nav", "high_water_mark", "drawdown", "account_sequence"] {
-                marker[key] = point[key].clone();
-            }
-        }
+        complete_curve(&session, &mut curve)?;
         verify_finite_backtest(
             inputs,
             &execution_binding,
@@ -230,6 +210,31 @@ impl CompletedBacktest {
         self.source_rows
     }
 }
+pub(super) fn complete_curve(session: &CompletedSession, curve: &mut [Value]) -> Result<(), Error> {
+    let mut points = session.equity_points().iter().peekable();
+    let mut last = None;
+    for marker in curve {
+        let prefix = marker["execution_prefix"]
+            .as_u64()
+            .ok_or_else(|| err("MEMORY_CLOSE_PREFIX"))?;
+        while let Some(point) = points.peek() {
+            if point["execution_prefix"]
+                .as_u64()
+                .ok_or_else(|| err("MEMORY_CLOSE_PREFIX"))?
+                > prefix
+            {
+                break;
+            }
+            last = points.next();
+        }
+        let point = last.ok_or_else(|| err("MEMORY_CLOSE_POINT"))?;
+        for key in ["nav", "high_water_mark", "drawdown", "account_sequence"] {
+            marker[key] = point[key].clone();
+        }
+    }
+    Ok(())
+}
+
 impl NativeExecution for Session {
     fn position_order_view(&self) -> Result<Value, Error> {
         self.position_order_view()

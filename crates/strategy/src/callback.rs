@@ -62,6 +62,14 @@ impl StrategySchedule {
     }
 }
 
+pub trait CallbackStrategy {
+    fn definition(&self) -> &crate::definition::StrategyDefinition;
+    fn execution_fingerprint(&self) -> &str;
+
+    fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision>;
+    fn on_rebalance(&self, ctx: &PortfolioContext<'_>) -> StrategyResult<PortfolioDecision>;
+}
+
 pub trait InstrumentStrategy {
     const FACTORS: &'static [&'static str];
 

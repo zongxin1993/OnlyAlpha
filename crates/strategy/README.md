@@ -18,6 +18,8 @@
 
 [`callback`](src/callback.rs) 提供 `InstrumentStrategy::on_bar` 和 `PortfolioStrategy::on_rebalance`。上下文分别提供当前标的或该期候选截面、已绑定因子、策略归属持仓和未完结订单、账户摘要及冻结参数。宿主应从同一可见截止点取得上下文事实，并按回调契约统一顺序和十进制表示。单标的决策可维持或指定目标总数量。组合决策可维持或指定完整目标权重。`PortfolioDecision::target_weights_unlisted_zero` 接收当期候选集，校验提交的每个标的及权重后去掉零权重行。显式填零和省略目标等价，空表表示清仓。候选集内的并列值按标的 ID 排序。决策构造器统一目标数量和权重的十进制表示。未知因子别名及非法目标返回 `StrategyError`。
 
+[`CallbackStrategy`](src/callback.rs) 是 Rust 宿主的回调端口。它同时提供已核验的策略定义、执行绑定指纹及两种回调。WASM 宿主实现此端口，Runtime 用它接入冻结策略；直接装配原生实现的宿主负责核对实际代码和执行身份。
+
 [`StrategyDefinition`](src/definition.rs) 提供规范记录的构造及读回校验、工件 SHA-256 和回调声明比对。记录绑定 WIT 版本、触发范围、因子版本、参数、投资域、Bar 语义、交易日历和可见规则。通过 [WASM 宿主](../wasm-host/README.md#公开接口) 装载实际组件。
 
 [`freeze`](src/freeze.rs) 接收调用方从原归属取得的不可变作者修订、构建证据、源码和 WASM 字节、各别名对应的因子修订及表达式摘要。作者修订提供已校验的生效参数和精确输入约定。`FreezeMaterial::prepare` 核对源码及工件摘要、作者与构建关联和完整因子集合，构造 `StrategyDefinition`，通过 `ArtifactVerifier` 取得工件验证绑定，再返回定义、冻结来源和验证绑定三份材料。`FreezeMaterial::verify` 重建以上材料，与留存原件逐项比对；缺少因子、正文或来源不匹配、宿主拒绝等情况返回 `FreezeError`。作者与构建来源不参与定义指纹。调用方负责从权威处取得和认证原始记录；正式 Freeze 命令、策略身份发布、持久化和 Run 准入仍由产品边界承接。
