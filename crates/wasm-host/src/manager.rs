@@ -12,9 +12,30 @@ use crate::market_rule_plugin::WasmMarketRulePlugin;
 use crate::operator_plugin::{UnverifiedExtendedOperator, WasmExtendedOperator};
 use crate::sandbox::CompiledComponent;
 use crate::strategy_plugin::WasmStrategyPlugin;
-use onlyalpha_strategy::definition::StrategyDefinition;
+use onlyalpha_strategy::{definition::StrategyDefinition, freeze::ArtifactVerifier};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
+
+impl ArtifactVerifier for WasmPluginManager {
+    type Binding = CallbackExecutionBinding;
+    type Error = Error;
+
+    fn verify_artifact(
+        &self,
+        definition: &StrategyDefinition,
+        artifact: &[u8],
+        original_binding: Option<&Self::Binding>,
+    ) -> Result<Self::Binding> {
+        let binding = match original_binding {
+            Some(binding) => binding.clone(),
+            None => CallbackExecutionBinding::new(definition, self.default_budget)?,
+        };
+        let budget = binding.budget();
+        let loaded =
+            self.load_callback_strategy(definition.clone(), binding, artifact, Some(budget))?;
+        Ok(loaded.binding().clone())
+    }
+}
 
 /// Summary of one currently loaded L3 WASM plugin slot.
 #[derive(Clone, Debug, PartialEq, Eq)]

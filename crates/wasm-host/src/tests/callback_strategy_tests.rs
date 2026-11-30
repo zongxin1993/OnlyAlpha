@@ -10,6 +10,7 @@ use onlyalpha_strategy::{
         canonical_decimal,
     },
     definition::{CALLBACK_WIT_VERSION, FactorBinding, StrategyDefinition, StrategyInputBinding},
+    freeze::{AuthorRevision, BuildEvidence, FreezeError, FreezeInput, FreezeMaterial},
 };
 use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 use wit_parser::{Resolve, Type, TypeDefKind, WorldItem};
@@ -236,6 +237,83 @@ fn callback_admission_checks_artifact_and_exact_declaration() {
     assert!(matches!(
         manager.load_callback_strategy(frozen, binding, &imported, None),
         Err(Error::ForbiddenImport { .. })
+    ));
+}
+
+#[test]
+fn freeze_material_revalidates_the_component_under_the_original_budget() {
+    let source = b"strategy source";
+    let wasm = callback_component(0);
+    let budget = ResourceBudget::default();
+    let manager = WasmPluginManager::new(budget).unwrap();
+    let expected = definition(&wasm, StrategySchedule::InstrumentBarClose, "momentum");
+    let author = AuthorRevision {
+        fingerprint: "a".repeat(64),
+        source_sha256: sha256_hex(source),
+        schedule: expected.schedule(),
+        factor_revisions: BTreeMap::from([("momentum".into(), "b".repeat(64))]),
+        params: expected.params().clone(),
+        input: expected.input().clone(),
+    };
+    let build = BuildEvidence {
+        fingerprint: "d".repeat(64),
+        author_revision: author.fingerprint.clone(),
+        source_sha256: author.source_sha256.clone(),
+        artifact_sha256: sha256_hex(&wasm),
+    };
+    let input = || FreezeInput {
+        author: &author,
+        build: &build,
+        source,
+        artifact: &wasm,
+        factors: expected.factors(),
+    };
+    let material = FreezeMaterial::prepare(input(), &manager).unwrap();
+    assert_eq!(material.definition(), &expected);
+    assert_eq!(material.validation().budget(), budget);
+
+    let changed_default = WasmPluginManager::new(ResourceBudget {
+        max_fuel_per_call: budget.max_fuel_per_call - 1,
+        ..budget
+    })
+    .unwrap();
+    let record = material.validation().to_record();
+    let original = CallbackExecutionBinding::from_record(&record).unwrap();
+    let verify = |original: &CallbackExecutionBinding| {
+        FreezeMaterial::verify(
+            input(),
+            &expected,
+            material.provenance(),
+            original,
+            &changed_default,
+        )
+    };
+    assert_eq!(verify(&original).unwrap().validation(), &original);
+    let mut old_host = record;
+    old_host["host_version"] = serde_json::json!("onlyalpha-wasm-host/2.0.0");
+    assert!(matches!(
+        verify(&CallbackExecutionBinding::from_record(&old_host).unwrap()),
+        Err(FreezeError::ArtifactVerification(
+            Error::UnsupportedContractVersion { .. }
+        ))
+    ));
+
+    let portfolio_author = AuthorRevision {
+        schedule: StrategySchedule::PortfolioWeeklyClose,
+        ..author
+    };
+    let incompatible_input = FreezeInput {
+        author: &portfolio_author,
+        build: &build,
+        source,
+        artifact: &wasm,
+        factors: expected.factors(),
+    };
+    assert!(matches!(
+        FreezeMaterial::prepare(incompatible_input, &manager),
+        Err(FreezeError::ArtifactVerification(
+            Error::BindingMismatch { .. }
+        ))
     ));
 }
 
