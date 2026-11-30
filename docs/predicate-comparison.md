@@ -1,5 +1,9 @@
 # Stateless Predicate comparison diagnostic
 
+> 历史参考。本文对应的 JSON 策略谓词执行链路已退役，当前作者与执行边界见[策略契约](strategy.md)。
+
+> 历史契约。旧 Python Generation 比较服务和 Rust `predicate-diagnostic` 可执行文件均已退役。此文记录原工件和诊断协议，供查阅历史记录。
+
 This Infrastructure diagnostic compares the six stateless Boolean/terminal types in
 [Predicate semantics](predicate-semantics.md), six reference plus six fixed-literal [integer comparisons](integer-predicate-semantics.md), and eight [Boolean/string equality types](scalar-equality-semantics.md), semantic version `1`. It is a bounded first consumer of the
 [Rust implementation](rust-kernel-development.md), governed by ADR 0117 and ADR 0139. It does not select a Runtime
@@ -86,7 +90,7 @@ added. Exact old native artifacts and all historical work/Generation facts remai
 binary with the current V4 service yields UNAVAILABLE, without substitution or rebinding. Diagnostic observations are not persisted
 as formal facts, so no stored-history transformation is introduced.
 
-The Gateway protobuf remains the sole cross-node/plugin protocol; this local diagnostic frame does not implement R4.
+The local diagnostic frame is scoped to this comparison tool. L4 plugins use an explicitly versioned cross-process contract.
 
 
 [Python's integer conversion limit](https://docs.python.org/3.12/library/stdtypes.html#integer-string-conversion-length-limitation)

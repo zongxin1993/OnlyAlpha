@@ -57,13 +57,14 @@ pub(crate) fn positive(v: &Value) -> Result<u64> {
         .filter(|n| *n > 0 && *n <= LIMIT as u64)
         .ok_or_else(|| err("POSITIVE_INTEGER_BUDGET"))
 }
+pub(crate) fn is_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 pub(crate) fn digest(v: &Value) -> Result<&str> {
     let s = text(v)?;
-    if s.len() != 64
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !is_sha256(s) {
         return Err(err("DIGEST_REQUIRED"));
     }
     Ok(s)

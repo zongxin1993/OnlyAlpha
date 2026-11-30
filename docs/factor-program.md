@@ -1,6 +1,6 @@
 # 一次构建的因子程序
 
-> **历史实现。** 本文记录原 Backend 的受限 Python AST 构建、精确参数认证和数值语义。该产品路径已退役。现行基础库通过 [`FactorExpr::compile`](../crates/calculation/src/factor_expr/mod.rs) 将声明式表达式编译为类型化算子 DAG，供向量或事件内核执行。因子与研究标签的边界见 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
+> **历史实现。** 本文记录原 Backend 的受限 Python AST 构建、精确参数认证和数值语义。旧产品路径及其 Rust JSON 因子解释器均已退役。现行基础库通过 [`FactorExpr::compile`](../crates/calculation/src/factor_expr/mod.rs) 将声明式表达式编译为类型化算子 DAG，供向量或事件内核执行。因子与研究标签的边界见 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
 
 ## 职责与身份
 

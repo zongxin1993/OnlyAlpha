@@ -1,6 +1,7 @@
 //! Deterministic Wasmtime engine configuration, resource budgets, and linear memory tracking.
 
 use crate::contract::{Error, Result};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use wasmtime::{Config, Engine, ResourceLimiter};
@@ -78,6 +79,67 @@ impl Default for ResourceBudget {
 }
 
 impl ResourceBudget {
+    pub(crate) fn to_record(self) -> Value {
+        let Self {
+            max_memory_bytes,
+            max_table_elements,
+            max_instances,
+            max_tables,
+            max_memories,
+            max_fuel_per_call,
+            max_certification_fuel,
+            max_artifact_bytes,
+            max_host_lift_bytes,
+            max_snapshot_bytes,
+            max_output_items,
+        } = self;
+        json!({
+            "max_memory_bytes": max_memory_bytes,
+            "max_table_elements": max_table_elements,
+            "max_instances": max_instances,
+            "max_tables": max_tables,
+            "max_memories": max_memories,
+            "max_fuel_per_call": max_fuel_per_call,
+            "max_certification_fuel": max_certification_fuel,
+            "max_artifact_bytes": max_artifact_bytes,
+            "max_host_lift_bytes": max_host_lift_bytes,
+            "max_snapshot_bytes": max_snapshot_bytes,
+            "max_output_items": max_output_items,
+        })
+    }
+
+    pub(crate) fn from_record(record: &Value) -> Result<Self> {
+        let number = |key: &str| {
+            record[key].as_u64().ok_or_else(|| {
+                Error::InvalidBudget(format!("expected an unsigned integer for {key}"))
+            })
+        };
+        let size = |key: &str| {
+            usize::try_from(number(key)?)
+                .map_err(|_| Error::InvalidBudget(format!("{key} exceeds the platform size range")))
+        };
+        let budget = Self {
+            max_memory_bytes: size("max_memory_bytes")?,
+            max_table_elements: size("max_table_elements")?,
+            max_instances: size("max_instances")?,
+            max_tables: size("max_tables")?,
+            max_memories: size("max_memories")?,
+            max_fuel_per_call: number("max_fuel_per_call")?,
+            max_certification_fuel: number("max_certification_fuel")?,
+            max_artifact_bytes: size("max_artifact_bytes")?,
+            max_host_lift_bytes: size("max_host_lift_bytes")?,
+            max_snapshot_bytes: size("max_snapshot_bytes")?,
+            max_output_items: size("max_output_items")?,
+        };
+        budget.validate()?;
+        if budget.to_record() != *record {
+            return Err(Error::InvalidBudget(
+                "unexpected resource budget fields".into(),
+            ));
+        }
+        Ok(budget)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.max_memory_bytes < MIN_MEMORY_BYTES || self.max_memory_bytes > HARD_MAX_MEMORY_BYTES
         {
@@ -283,6 +345,7 @@ pub(crate) struct SandboxState {
     budget: ResourceBudget,
     metrics: Arc<HostMetrics>,
     tracked_memory_bytes: usize,
+    tracked_table_elements: usize,
     pending_memory_delta: usize,
     memory_limit_exceeded: bool,
 }
@@ -294,6 +357,7 @@ impl SandboxState {
             budget,
             metrics,
             tracked_memory_bytes: 0,
+            tracked_table_elements: 0,
             pending_memory_delta: 0,
             memory_limit_exceeded: false,
         }
@@ -363,7 +427,7 @@ impl ResourceLimiter for SandboxState {
 
     fn table_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
@@ -372,7 +436,18 @@ impl ResourceLimiter for SandboxState {
         {
             return Ok(false);
         }
-        Ok(desired <= self.budget.max_table_elements)
+        let next_total = self
+            .tracked_table_elements
+            .saturating_add(desired - current);
+        if next_total > self.budget.max_table_elements {
+            return Err(wasmtime::Error::msg("host table element budget exceeded"));
+        }
+        self.tracked_table_elements = next_total;
+        Ok(true)
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        Err(error)
     }
 
     fn instances(&self) -> usize {

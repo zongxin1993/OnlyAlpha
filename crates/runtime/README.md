@@ -104,7 +104,7 @@ let slice = report.slice_view(0, 0)?;
 
 - `MarketBar` 承载一个事件时间的完整横截面：构造时按标的身份排序并拒绝重复（`TRADING_DUPLICATE_INSTRUMENT`），缺失字段保持 `None` 而不当作零。
 - `NamedFactorExpr` 把一个名字与一份已编译表达式绑定。名字是策略绑定身份，1..128 字符，重名以 `TRADING_FACTOR_NAME` 拒绝。`compile_with_allowed_fields` 声明扩展算子的派生字段集合，只有列在其中的 `$<field>` 才能进入表达式。
-- `TradingEngine::handle_event` 按调用顺序处理一个 `TradingEvent`。`Market` 核对截面形状和行情时间严格递增，推进因子，并用同一份账户快照逐标的调用策略；`ExecutionPort::submit` 接收通过标的检查的意图。`EventOutcome::Market` 包含本次行情观测。
+- `TradingEngine::handle_event` 按调用顺序处理一个 `TradingEvent`。`Market` 核对截面形状和行情时间严格递增，推进因子，并用同一份账户快照逐标的调用策略。整根行情的意图都通过标的检查后，才按标的顺序及策略返回顺序调用 `ExecutionPort::submit`。全部处理成功后返回 `EventOutcome::Market`。
 - `Venue` 携带券商库已经解码的 `Fact`，调用 `ExecutionPort::observe_venue`。端口负责关联原命令、校验范围与重复、处理冲突，并通过所属经济模块应用成交。`VenueObserved` 只表示端口完成了本次观察。回报可在两根 bar 之间或与行情同一时刻到达，保持交付顺序，无需等下一根 bar，也不推进因子。
 - `TradingEventPort::next_event` 逐条交付输入，`Ok(None)` 表示来源结束。`TradingEngine::run` 在 `handle_event` 成功后将原输入和结果交给 `consume(&TradingEvent, EventOutcome) -> Result<()>`。回调返回 `Ok(())` 后才读取下一条事件。读取来源失败时返回 `TradingRunError::Source`。`Processing` 和 `Consumption` 都保留底层错误并归还已取出的原事件，后续事件仍留在来源中。`Processing` 表示处理报错，执行方可能已产生事实，调用方须按原身份查询并对账。`Consumption` 表示当前事件已处理，消费方因预算不足等原因拒绝了结果；因子状态和已提交命令不会回滚。两类错误都不授权重发命令。
 
@@ -114,15 +114,17 @@ let slice = report.slice_view(0, 0)?;
 
 | 构造器 | 行情、时钟与执行 |
 | --- | --- |
-| [`backtest`](src/trading/backtest/playback.rs) | 构造绑定冻结行情、策略程序、经济政策与内存虚拟券商的有限回测任务。需要自行装配策略与场所端口时，使用 [`backtest_with_ports`](src/trading/backtest.rs)。 |
+| [`backtest_callback`](src/trading/backtest/callback.rs) | 构造绑定冻结行情、策略回调、经济政策与内存虚拟券商的有限回测任务。需要自行装配策略与场所端口时，使用 [`backtest_with_ports`](src/trading/backtest.rs)。 |
 | [`sim`](src/trading/sim.rs) | 宿主逐条交付带事件时间的实时输入。虚拟场所按该截面推进，先前订单在该时点产生的回报先于本次策略决策应用。最后一根行情后的待处理回报也会交付。持续交易的经济端持有持久绑定。 |
 | [`live`](src/trading/live.rs) | 宿主按实际抵达次序交付行情和券商回报。经济端完成风控与准入，`LiveExecution` 核对原命令的 Ready 记录，宿主网关在派发该命令时核验有效的人工授权。回报观察有独立入口。 |
 
 `MemoryBacktestVenue` 核对 `Inputs` 中的原始行情、冻结面板、场所配置和来源指纹。它在同一内存虚拟券商实例上推进时钟、模拟撮合并发布原始回报。普通回放在冻结结束时点释放到期回报，`finish()` 核对行情耗尽和场所排空。[冻结输入](src/trading/backtest/inputs.rs) · [内存虚拟场所](src/trading/backtest/memory_venue.rs)
 
-`OnlyAlphaRuntime::backtest` 接收 `FrozenReplay`、`MemoryRunSpec`、原始 `Inputs`、从初始状态启动的策略执行器、`NextOpenPolicy` 与 `FrozenVenue`。`ExecutionBinding` 将政策、初始时间、场所来源和面板摘要绑定到作业。预热行产生策略回执；样本期的收盘信号只在下一根原始行情开盘时进入准入。资金或规则拒绝时保留原因，已准入的订单以虚拟券商受理与成交原件入账。最后一根行情的待处理信号以 `INPUT_EXHAUSTED` 结束，持仓按最后收盘估值。[有限回测装配](src/trading/backtest/playback.rs)
+[`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订，并用编译后的规范表达式 UTF-8 文本重算 SHA-256。表达式的 DAG 指纹由计算库维护。
 
-`FiniteBacktestTask::run` 逐事件通知调用方。若消费中止，`session()` 仍可查询已入账的交易。成功处理全部事件后，调用 `task.finish()` 核验并取得 `CompletedBacktest`。结果包含原始策略输出、计算回执、检查点、经济结果、收盘权益曲线、分析基准和券商轨迹。生成结果前，`verify_finite_backtest` 对照冻结输入、场所原始记录和经济前缀复核。正式作业发布由外层持久化事务负责。[结果访问器](src/trading/backtest/memory.rs) · [只读核验](src/trading/backtest/finite.rs)
+调用方可用 [`RunConfiguration::cash_backtest`](src/session.rs) 校验现货标的和账户资金，唯一策略资金簇的分配本金须等于账户本金。此装配入口以冻结定义的内容指纹作为本地策略修订。[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、按时到达的原始 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
+
+该入口接受一个标的和一个策略资金簇。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 通过公共 `verify_callback_backtest` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
 
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
@@ -140,8 +142,8 @@ let slice = report.slice_view(0, 0)?;
 
 - **统一门面（`OnlyAlphaRuntime`）**：持有无状态研究引擎。研究计划和面板按调用借入，报告由调用方持有。
 - **研究（`ResearchEngine`）**：完全只读，不改变输入面板、因子或标签，也不推进任何事件状态；同一输入重复运行结果逐位相同。
-- **主循环（`TradingEngine`）**：持有各因子的滚动状态、最后行情时间与标的声明，`events()` 表示已处理的行情截面数。行情处理失败时回滚本次因子推进；已提交的外部事实仍有效。同一截面有多条意图而中途失败时，调用方须先核对原命令及已提交前缀，再决定如何恢复。
-- **检查点（`checkpoint`／`restore_checkpoint`）**：只保存恢复内核所需的最小状态——标的集合、最后事件时间、事件数与每个因子的名字、表达式指纹、内核布局和算子状态。恢复时先核对版本、数量、标的、时间与行情计数的组合，再在临时副本中恢复各因子，校验绑定、布局及各自的步数。整份检查点通过后才一起替换因子状态与最后行情时间。任一校验或恢复失败，调用前的引擎状态完整保留。账户与外部成交事实的恢复和对账由执行端口的持久化事实负责，不进入内核检查点。
+- **主循环（`TradingEngine`）**：持有各因子的滚动状态、最后行情时间与标的声明，`events()` 表示已处理的行情截面数。行情处理失败时回滚本次因子推进。逐单提交报错时立即停止提交后续意图，并返回端口的原始错误。已产生的事实由执行端口保留。该引擎仍可处理场所回报，后续行情以 `TRADING_SUBMISSION_RECOVERY_REQUIRED` 拒绝。调用方须核对已提交的前缀及出错意图的结果，并按运行模式的正式恢复流程处理。[恢复契约](../../docs/execution_runtime_recovery.md)
+- **检查点（`checkpoint`／`restore_checkpoint`）**：只保存恢复内核所需的最小状态——标的集合、最后事件时间、事件数与每个因子的名字、表达式指纹、内核布局和算子状态。恢复时先核对版本、数量、标的、时间与行情计数的组合，再在临时副本中恢复各因子，校验绑定、布局及各自的步数。整份检查点通过后才一起替换因子状态与最后行情时间。任一校验或恢复失败，调用前的引擎状态完整保留。账户与外部成交事实的恢复和对账由执行端口的持久化事实负责，不进入内核检查点。恢复因子检查点也无法解除当前引擎的提交故障。
 - **有限作业会话（`Session`）**：纯内存运行，不写文件或 SQLite。事件须按序 `acknowledge`，任意异常使会话进入失效状态并拒绝继续推进。
 - **持续交易持久端口（`durability`）**：由后端 PostgreSQL 适配实现，维护原绑定、前驱与 committed-unready 投影边界；恢复失败或数据库不可用时拒绝新增风险，保留观察和恢复能力。
 
@@ -149,7 +151,7 @@ let slice = report.slice_view(0, 0)?;
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。研究、回测与实盘使用同一份因子定义：研究与回测结果的逐点一致性由 `trading` 的单元测试直接断言。
 
-当前没有独立 Cargo 示例目标；可从公开入口和所属测试查看调用方式。
+[单标的双均线回测](../../examples/backtest/) 从外层使用 `RunConfiguration::cash_backtest`、`SingleInstrumentReplay` 和 `BoundCallbackBacktest` 装配资金、冻结行情、策略与券商。运行结束后，`CompletedCallbackBacktest::summary` 从已复核的 Account 和 Strategy Ledger 结果读取现金、权益和费用。币安数据源及 Crypto 市场政策由示例注入。
 
 在仓库根目录执行：
 

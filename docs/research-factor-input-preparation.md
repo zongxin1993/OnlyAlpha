@@ -140,7 +140,7 @@ Research/TRADING equivalence, provider snapshot and Generation implementation re
 same verified Dataset and authorized input window. Source/API/operator/implementation substitutions,
 missing facts and released/mismatched work bindings fail closed.
 
-可执行源码 DTO 仅传递输入。产品宿主须独立核对发布与人工同意的证据、Runtime 生命周期和 Run 归属。旧随包 Python SDK 已退役，跨进程协议定义见 [Gateway v1](../contracts/gateway/v1/)。
+可执行源码 DTO 仅传递输入。产品宿主须独立核对发布与人工同意的证据、Runtime 生命周期和 Run 归属。旧随包 Python SDK 已退役。
 
 `PreparedInputs` is input eligibility, **not Human Research authorization**. It requires the exact
 `RESEARCH_RUNTIME` artifact in the existing Generation and its mandatory tested-Core relation, with

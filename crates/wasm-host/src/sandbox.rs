@@ -5,6 +5,11 @@
 //! exports and function signatures, explicit per-call fuel metering, bounded host lifting
 //! (`hostcall_fuel`), and bounded linear memory.
 
+#[path = "callback_signature.rs"]
+mod callback_signature;
+
+pub(crate) use callback_signature::CALLBACK_INTERFACE;
+
 use crate::config::{HostMetrics, ResourceBudget, SandboxState, WasmHostEngine};
 use crate::contract::{
     CallOutcome, Error, PluginKind, Result, WIT_CONTRACT_VERSION, is_valid_sha256_hex, sha256_hex,
@@ -45,6 +50,7 @@ enum ExpectedType {
         err: Option<&'static ExpectedType>,
     },
     Enum(&'static [&'static str]),
+    Variant(&'static [(&'static str, Option<&'static ExpectedType>)]),
     Record(&'static [(&'static str, &'static ExpectedType)]),
 }
 
@@ -251,6 +257,45 @@ impl CompiledComponent {
         expected_sha256: &str,
         budget: ResourceBudget,
     ) -> Result<Self> {
+        let signatures = match kind {
+            PluginKind::ExtendedOperator => EXTENDED_OPERATOR_SIGS,
+            PluginKind::MarketRule => MARKET_RULE_SIGS,
+            PluginKind::Strategy => STRATEGY_SIGS,
+        };
+        Self::compile_with_contract(
+            engine,
+            kind.wit_interface(),
+            signatures,
+            wasm_bytes,
+            expected_sha256,
+            budget,
+        )
+    }
+
+    pub(crate) fn compile_callback(
+        engine: Arc<WasmHostEngine>,
+        wasm_bytes: &[u8],
+        expected_sha256: &str,
+        budget: ResourceBudget,
+    ) -> Result<Self> {
+        Self::compile_with_contract(
+            engine,
+            CALLBACK_INTERFACE,
+            callback_signature::CALLBACK_SIGNATURES,
+            wasm_bytes,
+            expected_sha256,
+            budget,
+        )
+    }
+
+    fn compile_with_contract(
+        engine: Arc<WasmHostEngine>,
+        interface: &str,
+        signatures: &[ExpectedFunc],
+        wasm_bytes: &[u8],
+        expected_sha256: &str,
+        budget: ResourceBudget,
+    ) -> Result<Self> {
         budget.validate()?;
         if wasm_bytes.is_empty() {
             return Err(Error::InvalidArtifact("empty wasm artifact".into()));
@@ -279,7 +324,7 @@ impl CompiledComponent {
             Error::InvalidArtifact(format!("component compilation failed: {err:?}"))
         })?;
 
-        validate_pure_component(engine.engine(), &component, kind)?;
+        validate_pure_component(engine.engine(), &component, interface, signatures)?;
 
         Ok(Self {
             engine,
@@ -308,7 +353,8 @@ impl CompiledComponent {
 fn validate_pure_component(
     engine: &wasmtime::Engine,
     component: &Component,
-    kind: PluginKind,
+    expected_interface: &str,
+    required_sigs: &[ExpectedFunc],
 ) -> Result<()> {
     let comp_ty = component.component_type();
 
@@ -319,13 +365,6 @@ fn validate_pure_component(
             import_name: import_name.to_owned(),
         });
     }
-
-    let expected_interface = kind.wit_interface();
-    let required_sigs = match kind {
-        PluginKind::ExtendedOperator => EXTENDED_OPERATOR_SIGS,
-        PluginKind::MarketRule => MARKET_RULE_SIGS,
-        PluginKind::Strategy => STRATEGY_SIGS,
-    };
 
     // Reject any extra non-type top-level exports beyond the single expected WIT interface.
     let mut found_expected = false;
@@ -361,8 +400,17 @@ fn validate_pure_component(
 
     let mut exported_funcs: BTreeMap<String, ComponentFunc> = BTreeMap::new();
     for (name, item) in iface_ty.exports(engine) {
-        if let ComponentItem::ComponentFunc(func_ty) = item.ty {
-            exported_funcs.insert(name.to_owned(), func_ty);
+        match item.ty {
+            ComponentItem::ComponentFunc(func_ty) => {
+                exported_funcs.insert(name.to_owned(), func_ty);
+            }
+            ComponentItem::Type(_) => {}
+            _ => {
+                return Err(Error::ContractExportMismatch {
+                    expected: expected_interface.to_owned(),
+                    detail: format!("unexpected interface export '{name}'"),
+                });
+            }
         }
     }
 
@@ -493,6 +541,31 @@ fn match_wit_type(actual: &Type, expected: &ExpectedType) -> std::result::Result
                     "enum cases mismatch: expected {:?}, got {:?}",
                     expected_names, actual_names
                 ));
+            }
+            Ok(())
+        }
+        (Type::Variant(variant_ty), ExpectedType::Variant(expected_cases)) => {
+            let actual = variant_ty.cases();
+            if actual.len() != expected_cases.len() {
+                return Err("variant case count mismatch".into());
+            }
+            for (case, (expected_name, expected_ty)) in actual.zip(expected_cases.iter()) {
+                if case.name != *expected_name {
+                    return Err(format!(
+                        "variant case name mismatch: expected '{expected_name}', got '{}'",
+                        case.name
+                    ));
+                }
+                match (case.ty, *expected_ty) {
+                    (Some(ty), Some(expected)) => match_wit_type(&ty, expected)
+                        .map_err(|reason| format!("variant case '{expected_name}': {reason}"))?,
+                    (None, None) => {}
+                    _ => {
+                        return Err(format!(
+                            "variant case '{expected_name}' payload presence mismatch"
+                        ));
+                    }
+                }
             }
             Ok(())
         }

@@ -1,5 +1,7 @@
 # Exact finite Decimal Predicate comparisons
 
+> 历史参考。本文对应的 JSON 策略谓词执行链路已退役，当前作者与执行边界见[策略契约](strategy.md)。
+
 This Contract describes the existing semantic-version `1` double-reference DECIMAL types
 `onlyalpha.predicate.internal.compare.<op>.decimal.refs`, where `op` is exactly `eq`, `ne`, `lt`, `le`, `gt` or `ge`.
 Definitions retain nullable DECIMAL `left`/`right`, nullable BOOLEAN PREDICATE_VALUE output, no parameters, PROPAGATE missing policy,
@@ -56,18 +58,11 @@ instances. Python tests retain the normalized literal tuple and explicit positio
 ambient precision and test the common Arrow decimal128(38,18) input/literal envelope with exact output cardinality. Rust rejects
 wrong family/layout/operator/version and wrong arity before missing; compile-fail coverage prevents a missing required literal.
 
-## Bounded native Calculation consumer
+## 原生计算适配
 
-The Infrastructure calculation bridge exposes `native_predicates::PredicateCalculation` over the existing Product Definition2
-contract. It rematerializes exact version-1 DECIMAL reference/literal comparisons and nullable Boolean/terminal definitions;
-`from_record` rejects changes to resolved ports, parameters, missing policy, time, numeric or warmup semantics. Other scalar
-families are unavailable in this consumer and never select a Python fallback. Evaluation accepts exact input names, nullable
-Boolean values and the fixed-point DECIMAL text described above, and delegates behavior to the canonical Predicate crate.
-Null terminal values remain null until the owning Strategy applies its signal semantics.
+历史 `native_predicates::PredicateCalculation` 基于 Product Definition2 契约解析版本 1 的精确 DECIMAL 比较、可空布尔值和信号终端定义。`from_record` 校验端口、参数、缺值策略、事件时间、数值规则和预热要求。求值时按精确输入名接收可空布尔值和前述定点十进制文本，交由 `onlyalpha-predicates` 执行。信号终端保留 null，由策略按信号语义处理。
 
-The bridge owns no Research permission, Runtime selection, equivalence certificate, Strategy identity or Freeze publication.
-Product lowering may combine these definitions with exact installed numerical definitions, but must separately anchor the
-immutable authoring composition, Dataset and original Runtime capability/implementation set before execution or publication.
+产品宿主在执行或发布前分别核对不可变的作者声明、数据集、运行能力和实际执行工件，并负责研究权限、等价证书、策略身份及冻结发布。
 
 ## Independent vectors and validation
 
@@ -82,9 +77,7 @@ Decimal precision between 2 and 50. RESEARCH uses only the explicit common Arrow
 and checks output cardinality and exact Boolean/null values. This does not certify arbitrary Python Decimal values in Arrow.
 Rust tests additionally reject malformed values, wrong identities/versions/arity and wrong scalar types, in Linux debug and release.
 
-The existing V4 sealed-generation diagnostic remains limited to its 26 Boolean/integer/string types and 904 vectors. These six
-reference types and six literal types below are library-only until a separate bounded transport/diagnostic consumer is implemented and verified. This slice
-provides no Decimal arithmetic/rounding, Runtime activation, state/recovery, deployment-upgrade or latency proof.
+这些向量验证十进制比较和非法输入处理。Runtime 准入、恢复、部署升级与性能各需相应的验证证据。
 
 ## Engineering evidence and derived protection
 

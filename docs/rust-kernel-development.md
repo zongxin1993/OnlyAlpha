@@ -2,43 +2,7 @@
 
 > Organization follows [ADR 0149](adr/0149-flat-rust-library-layout.md). Product assembly and minimal Python resources follow the [repository work program](repository-migration-work-program.md). Each eligible migrated module includes Python source/consumer retirement; independent vectors and required historical artifacts remain.
 
-The library in `crates/predicates/` implements the six stateless Boolean/terminal primitives in
-[Predicate semantics](predicate-semantics.md), the six reference plus six fixed-literal [integer comparisons](integer-predicate-semantics.md), eight [Boolean/string equality types](scalar-equality-semantics.md), and six reference plus six fixed-literal [finite Decimal comparisons](decimal-predicate-semantics.md). It owns no Runtime selection, official state, persistence, Broker access or effects.
-Python remains the admitted implementation; building this library grants no execution or LIVE permission. Managed comparison and
-historical artifact retention remain governed by ADR 0139 and ADR 0117. The private local diagnostic process frame is defined in [Predicate comparison](predicate-comparison.md). No FFI, cross-node transport, plugin worker or async runtime is introduced.
-
-Predicate isolation runs the library unit and independent vector tests from its own source/dependency closure. The diagnostic
-process/Generation integration remains separately exercised in the full workspace gate; it is Infrastructure evidence, not
-a prerequisite for the pure Predicate library build.
-
-## Predicate responsibility map
-
-ADR 0139 section 1.1 aligns modules by responsibility, not by matching Python and Rust file trees. Paths below are relative to the
-repository root. They identify source owners and consumers, not a second semantic specification or migration/admission status.
-
-| 职责 | 历史 Python 位置 | Rust 实现归属 |
-| --- | --- | --- |
-| Backend-neutral type definitions, parameters and semantic references | `src/onlyalpha/calculation/predicate.py` | Exact type/version resolution in `crates/predicates/src/{predicate,integer_predicate,boolean_equality,string_equality}.rs`; 当前原生定义和解析器位于 `crates/calculation-bridge/src/native_predicates.rs` |
-| Scalar TRADING evaluation | `src/onlyalpha/runtime/trading/predicate.py` | The same four Rust modules implement the selected typed scalar semantics; they do not provide Python backend registration or Runtime composition |
-| Exact finite Decimal reference/literal comparison | `src/onlyalpha/calculation/value_semantics.py` via the registered Predicate backends | `crates/predicates/src/decimal_predicate.rs` implements the twelve typed comparisons, with immutable literal/position configuration; no arithmetic or diagnostic transport |
-| Batch RESEARCH evaluation | 历史 Python 批量执行 | 冻结输入由 Runtime 的 Research 接口按向量内核执行 |
-| Isolated exact-artifact comparison orchestration | 随旧 Generation manager 包退役的比较服务 | `crates/predicates/src/bin/predicate-diagnostic.rs` 保留私有诊断入口，其允许范围由原比较契约限定 |
-| Independent shared expected values | `test-data/predicate/`, regenerated and byte-guarded by the owning scripts/tests | Both languages consume the same corpora; neither implementation generates the other's expected results |
-| Language-specific verification | `tests/calculation/test_{predicate,integer_predicate,scalar_equality}_vectors.py` | `crates/predicates/tests/` contains the corresponding Rust corpus, literal and diagnostic tests |
-
-The owning Contracts are [Boolean/terminal semantics](predicate-semantics.md), [integer reference/literal semantics](integer-predicate-semantics.md),
-[Boolean/string equality semantics](scalar-equality-semantics.md) and [isolated comparison](predicate-comparison.md). A matching
-module name does not extend any Contract's supported types, numerical envelope, batch shape or diagnostic admission.
-The separate `src/onlyalpha/application/calculation_equivalence.py` owns formal Calculation equivalence certification; the native
-diagnostic service neither replaces that authority nor publishes its admission-grade Evidence.
-
-The Decimal library additionally consumes independent 264-row reference and 504-row literal corpora; those twelve types are outside the V4 diagnostic allowlist.
-
-The current separation already distinguishes definitions, scalar evaluation, batch evaluation and diagnostic orchestration.
-Retain those paths while extending the selected semantic slices; no mirrored `research`, `application` or `runtime` shell is
-needed inside the Rust library. Create a nested Rust module only when actual responsibilities/dependencies warrant it, and migrate
-its real consumers atomically without old-path compatibility re-exports. New work binds the resulting exact implementation;
-existing work keeps its retained artifact. Source movement alone does not redefine semantic type/version identity.
+策略采用 Python／Rust 回调，因子通过已认证算子组成的 DAG 计算。公开接口与冻结边界见[策略契约](strategy.md)。
 
 ## Time responsibility map
 
@@ -79,18 +43,6 @@ apply the owning [Clock Contract](clock.md). Building the library does not claim
 
 开发、编译和单元测试在 Mac 主机原生进行，工具链以 [rust-toolchain.toml](../rust-toolchain.toml) 为准。仓库当前只运行 [scripts/unit_tests.py](../scripts/unit_tests.py) 发现的 `crates/` 库模块自测。原应用镜像与容器验证入口已退役。某一平台的结果只证明当次构建与测试，不能作为跨平台、产品集成或性能证据。
 
-## Semantic and failure boundaries
-
-Rust accepts typed nullable Boolean operands and exact type/version resolution. Wrong identity/version or operand arity is an
-explicit error; errors are not false or missing. Unary versus binary arity is checked before indexing. Numeric operands cannot
-inhabit the typed API. The integer module parses exact canonical decimal integer spellings without fixed-width conversion or arithmetic. Decimal reference comparison is exact and stateless; its fixed-point parser is not arithmetic or a diagnostic encoding. No timestamp parser, Decimal arithmetic, persistent identity hashing, transaction or recovery protocol is present, so this subset provides no evidence about their rounding/replay behavior. Future modules must add their own
-Contracts/vectors; do not infer full Kernel equivalence from these Boolean tests.
-
-The Boolean implementations use the same recorded 30-row corpus. Integer reference comparisons use their independent 216-row corpus; literal comparisons use a separate 408-row corpus, with required literal and position configuration. Both are checked by Python registered backends and the Rust library. The sealed-generation local diagnostic process compares these subsets plus the 250-row Boolean/string equality corpus under [its bounded V4/schema-4 private Contract](predicate-comparison.md), covering 904 independent cases across 26 exact types. Both registered Python backends and Rust retain the shared equality corpus checks; diagnostic integration does not grant formal Calculation certification or Runtime admission. Independent corpus byte guards run before Rust checks;
-Rust tests preserve ordered rows, repeated evaluation, reversed order and distinct terminal identities. Errors remain different
-from a nullable scalar. Builds use checked overflow and unwind in both profiles; this does not substitute for future checked
-arithmetic tests. A fresh stateless library evaluation is not deployment upgrade/recovery evidence.
-
 ## Engineering references and derived protections
 
 - [Official Rust 1.99.1 release](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/): upstream fixes include an x86-64 FFI Boolean
@@ -115,7 +67,7 @@ and logical name `onlyalpha_kernel-<normalized-version>-<target>.elf`. Targets a
 `x86_64-unknown-linux-gnu`. The logical target is identity metadata; it is not inferred from the current host or substituted.
 A native diagnostic cannot declare a tested Core execution fingerprint, Provider, asset or Calculation admission binding.
 
-The retained executable Distribution identity above is distinct from the current Cargo package `onlyalpha-predicates`;
+The retained executable Distribution identity above belongs to historical diagnostic artifacts;
 crate/path relocation does not rewrite retained artifact manifests or create a second diagnostic interface. Native build
 versions come from the library release authority in the root Cargo manifest, independently of the backend Python resource version.
 
@@ -130,7 +82,7 @@ declared digest matches. Missing/corrupt exact artifacts fail without a locator/
 Both new and historical Python Generation construction reject a native diagnostic before venv/pip/process execution. Historical
 preflight failure preserves a pre-existing environment; cleanup applies only after the current invocation atomically creates
 its own environment directory. A competing directory creation fails without deleting the other invocation's files. Retention does not admit a native Kernel, activate a Generation, bind work, publish equivalence Evidence or
-create a second official writer. Existing generation/work-binding authorities remain unchanged. The isolated [comparison consumer](predicate-comparison.md) verifies exact retained bytes, inputs, generation/work ownership and failure outcomes. File retention alone is not Python/Rust equivalence, compiler provenance or performance evidence.
+create a second official writer. Existing generation/work-binding authorities remain unchanged. [历史比较契约](predicate-comparison.md) 记录当时如何核验工件、输入、Generation 和作业归属。File retention alone is not Python/Rust equivalence, compiler provenance or performance evidence.
 
 This is an additive development-period manifest domain extension. Older readers refuse the new native logical name; no historical
 wheel is rewritten, no schema fallback is added, and no deployment of mixed readers is certified by these storage tests.
@@ -142,7 +94,6 @@ Each Kernel library is a direct member of the root Cargo workspace. See the [ful
 ```text
 crates/
 ├── domain/  # package onlyalpha-domain: canonical Domain types and pure operations
-├── predicates/    # package onlyalpha-predicates: Predicate semantic library
 ├── clock/   # package onlyalpha-clock: mutable Clock/Timer mechanics
 └── event/   # package onlyalpha-event: immutable envelopes and serial observation
 ```
@@ -313,49 +264,31 @@ writer/reader, a history migration, a Runtime Generation or an execution/readine
 full Python-module equivalence, product activation or scientific Evidence from these common semantic vectors. Actual promotion
 requires the existing exact consumer/history and Runtime admission gates. See the [design](superpowers/specs/2026-10-18-rust-calculation-foundation-design.md).
 
-### Scoped Calculation execution and managed Python worker
+### Calculation 的作用域与执行游标
 
 `calculation/src/execution.rs` owns exact execution bindings, ordered prepared batches and a cursor committed only by complete
 matching receipts. It has no Domain, process, plugin or transport dependency and never infers algorithm readiness. Six exact
 fingerprints bind generation, worker artifact, component Definition3, native Definition2, native implementation and input context;
 instance scope is explicit. These identity domains remain distinct.
 
-策略状态、谓词、结果和检查点核验由 [Rust 策略库](../crates/strategy/README.md)负责。原 Backend 的 Python 子进程技术探针和协议投影生成流程已退役。Gateway 消息保留在[版本化协议目录](../contracts/gateway/v1/)，当前 CI 运行[仓库 Rust 库单测](../scripts/unit_tests.py)。
+策略状态、谓词、结果和检查点核验由 [Rust 策略库](../crates/strategy/README.md)负责。原 Backend 的 Python 子进程技术探针及 Gateway v1 协议投影已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。当前 CI 运行[仓库 Rust 库单测](../scripts/unit_tests.py)。
 
 ### Scoped state and readiness
 
-Python `indicator/{registry,pipeline}.py` and `cluster/pipeline.py` provide the current reference behavior. Rust
-`calculation/src/state.rs` owns per-instance committed cursor/output state; `readiness.rs` owns the pure current-position and
-explicit dependency barrier. These stay within Calculation, with no Domain, Runtime, plugin, clock or transport imports.
-The worker client consumes these types; it does not maintain a second mutable cursor. Rust distinguishes current-ready,
-stale, missing and uncertain outcomes instead of copying Python's ready-only dependency check. This is not complete Factor or
-Cluster execution parity. Independent `test-data/calculation/state-v1.jsonl` values are checked through Python SMA and Rust state.
-
-The Rust client checkpoint envelope is schema2 and pairs its pure state with the unchanged native worker checkpoint. Its exact
-external digest, nested binding/cursor/output validation, fresh-only replacement and actual process continuation are component
-proof, not historical migration, durable service restart/upgrade or official Runtime admission. Refer to the
-[registry boundary](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary) and
-[state design](superpowers/specs/2026-10-18-rust-calculation-state-design.md).
+`crates/calculation/src/state.rs` 保存各实例已提交的执行游标和输出状态，`readiness.rs` 根据调用方指定的精确输入位置判断依赖是否就绪。两者区分当前可用、过期、缺失和不确定状态。原算法客户端的检查点封装和进程续跑属于[历史设计](superpowers/specs/2026-10-18-rust-calculation-state-design.md)。现行边界见[指标注册表](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary)。
 
 ### Composed MarketData preparation
 
 The pipeline in `crates/market-data/` composes State and Delivery and depends on Domain, Calculation and Construction.
-It owns deterministic preparation ordering and composed component recovery, not another copy of lower-level semantics. The
-managed calculation worker implements its port in Infrastructure, keeping interpreter/process/deadline/timing effects outside
-Kernel. Explicit `NoCalculations` is a declared program, not automatic fallback. The public Construction/State/Delivery reexports
+It owns deterministic preparation ordering and composed component recovery through the supplied calculation port. Explicit `NoCalculations` is a declared program, not automatic fallback. The public Construction/State/Delivery reexports
 refer to the same canonical types and do not create wrappers or duplicate records. Source/artifact identity, scoped expectations,
 actual pure-consumer receipts and fresh atomic restore are specified in the owning
 [Pipeline Contract](market_data_pipeline.md#rust-composed-preparation-boundary). Independent offline builds include only this
-admitted semantic closure; the worker closure adds its existing Gateway protocol and process Infrastructure.
+admitted semantic closure.
 
 ## Strategy decision responsibility map
 
-`crates/strategy` 负责 Revision2、精确的执行程序、确定性图计算、readiness、策略决策与组件恢复。可复用协议和原生适配位于 [calculation-bridge](../crates/calculation-bridge/README.md)，交易任务通过 [Runtime](../crates/runtime/README.md) 装配。原产品 Worker 与 Python 算法执行器已退役。
-
-Audit corrections include withdrawing the entire owner after a possibly partial node update, fresh atomic restore, and rejecting stale
-upstream readiness. The Python reference is preserved for classified comparison, not reproduced when those audited behaviors are defective.
-See the [owning Strategy boundary](strategy.md#rust-decision-component-boundary) for explicit identity evolution and activation limits.
-
+`crates/strategy` 提供 Python／Rust 作者回调所需的 Rust 类型、冻结定义和工件绑定。Runtime 负责因子推进、只读上下文和目标到意图转换，经济与执行端负责准入、成交及恢复。[策略契约](strategy.md)说明身份和发布边界。
 
 ## Order responsibility map
 

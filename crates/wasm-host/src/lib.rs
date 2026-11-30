@@ -9,6 +9,7 @@
 //!   admission certification before any extended operator enters READY state.
 //! - Exact `.wasm` SHA-256, WIT contract version, and parameter binding verification for replay.
 
+mod callback_plugin;
 pub mod certification;
 pub mod config;
 pub mod contract;
@@ -18,6 +19,7 @@ pub mod operator_plugin;
 pub mod sandbox;
 pub mod strategy_plugin;
 
+pub use callback_plugin::{CallbackExecutionBinding, WasmCallbackStrategy};
 pub use certification::{CertificationRequest, GoldenCase};
 pub use config::{
     HARD_MAX_ARTIFACT_BYTES, HARD_MAX_CERTIFICATION_FUEL, HARD_MAX_FUEL_PER_CALL,
@@ -42,6 +44,7 @@ pub use strategy_plugin::WasmStrategyPlugin;
 
 #[cfg(test)]
 mod tests {
+    mod callback_strategy_tests;
     mod sandbox_and_manager_tests;
     mod wit_contract_tests;
 }

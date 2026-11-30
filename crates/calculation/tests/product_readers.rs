@@ -170,7 +170,7 @@ fn graph_checks_actual_edges_ports_unique_aliases_and_target_boundaries() {
     let mut wildcard = base.clone();
     wildcard["nodes"][1]["definition"]["inputs"][0]["semantic_type"] = json!("PREDICATE_OPERAND");
     wildcard["nodes"][1]["definition"]["inputs"][0]["unit"] = json!("anything");
-    assert!(Graph::from_record(&wildcard, WORK).is_ok());
+    assert_eq!(Graph::from_record(&wildcard, WORK), Err(Error::Invalid));
     let mut duplicated = base.clone();
     duplicated["nodes"][1] = duplicated["nodes"][0].clone();
     assert_eq!(Graph::from_record(&duplicated, WORK), Err(Error::Invalid));

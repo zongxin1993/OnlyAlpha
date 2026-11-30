@@ -8,6 +8,13 @@ use onlyalpha_domain::{
 use onlyalpha_market_crypto::spot::{SpotRuleSnapshot, SpotSimulationPolicy};
 use serde_json::{Value, json};
 
+fn simulation_policy(
+    snapshot: SpotRuleSnapshot,
+    execution: Value,
+) -> Result<SpotSimulationPolicy, onlyalpha_market_crypto::spot::Error> {
+    SpotSimulationPolicy::new(snapshot, execution, &"0.001".parse().unwrap())
+}
+
 fn symbol() -> Value {
     json!({"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","status":"TRADING","isSpotTradingAllowed":true,"orderTypes":["LIMIT","MARKET"],"baseAssetPrecision":8,"quoteAssetPrecision":8,"baseCommissionPrecision":8,"quoteCommissionPrecision":8,"filters":[
         {"filterType":"PRICE_FILTER","minPrice":"0.01000000","maxPrice":"1000000.00000000","tickSize":"0.01000000"},
@@ -72,7 +79,7 @@ fn snapshot_preserves_source_date_filters_and_independent_quote_precision() {
     );
     assert_eq!(v["raw_symbol"], symbol());
     assert_eq!(SpotRuleSnapshot::from_record(&v).unwrap().record(), v);
-    let p = SpotSimulationPolicy::new(s, configuration()).unwrap();
+    let p = simulation_policy(s, configuration()).unwrap();
     let binding = p.binding();
     assert_eq!(binding["reference_policy"], "MODEL_NEXT_OPEN");
     assert_eq!(binding["settlement_currency"]["precision"], 8);
@@ -84,7 +91,7 @@ fn snapshot_preserves_source_date_filters_and_independent_quote_precision() {
 
 #[test]
 fn model_rules_enforce_lot_market_lot_and_explicit_notional_flags() {
-    let p = SpotSimulationPolicy::new(snapshot(), configuration()).unwrap();
+    let p = simulation_policy(snapshot(), configuration()).unwrap();
     let mut request = order("BUY");
     for (q, accepted) in [
         ("0.01000", true),
@@ -124,7 +131,7 @@ fn model_rules_enforce_lot_market_lot_and_explicit_notional_flags() {
         "technical-fixture",
     )
     .unwrap();
-    let p = SpotSimulationPolicy::new(s, configuration()).unwrap();
+    let p = simulation_policy(s, configuration()).unwrap();
     assert_eq!(
         p.admission(&order("BUY"), &price("100.000000"), &context())
             .unwrap()["accepted"],
@@ -134,7 +141,7 @@ fn model_rules_enforce_lot_market_lot_and_explicit_notional_flags() {
 
 #[test]
 fn actual_native_fee_catalog_builds_bound_estimate_and_funding() {
-    let p = SpotSimulationPolicy::new(snapshot(), configuration()).unwrap();
+    let p = simulation_policy(snapshot(), configuration()).unwrap();
     let admission = p
         .admission(&order("BUY"), &price("100020.000000"), &context())
         .unwrap();
@@ -166,8 +173,54 @@ fn actual_native_fee_catalog_builds_bound_estimate_and_funding() {
 }
 
 #[test]
+fn small_exact_fee_is_admitted_and_assessed_at_quote_precision() {
+    let policy =
+        SpotSimulationPolicy::new(snapshot(), configuration(), &"0.000000001".parse().unwrap())
+            .unwrap();
+    let mut request = order("BUY");
+    let open = price("10000.000000");
+    let mut context = context();
+    let admission = policy.admission(&request, &open, &context).unwrap();
+    assert_eq!(admission["accepted"], true);
+    assert_eq!(admission["fee_budget"], "0.00000010");
+    for (dst, src) in [
+        ("fee_policy_binding", "binding"),
+        ("fee_estimate", "estimate"),
+        ("funding_plan", "funding"),
+    ] {
+        request[dst] = admission["contract"][src].clone();
+    }
+    context["trade"] = json!("trade-1");
+    let fill = policy
+        .fill(&request, &open, &quantity("0.01000"), &context)
+        .unwrap();
+    let charge = fill["charge_target"]
+        .as_str()
+        .unwrap()
+        .parse::<onlyalpha_domain::numeric::OnlyDecimal>()
+        .unwrap();
+    assert_eq!(charge, "0.00000010".parse().unwrap());
+}
+
+#[test]
+fn fee_basis_precision_ignores_notional_trailing_zeros() {
+    let policy = simulation_policy(snapshot(), configuration()).unwrap();
+    let open = OnlyPrice::new("10000.010000001000001".parse().unwrap(), 15).unwrap();
+    let request = order("BUY");
+    let context = context();
+    let admission = policy.admission(&request, &open, &context).unwrap();
+    assert_eq!(admission["accepted"], true);
+    assert_eq!(admission["fee_budget"], "0.10000010");
+    let unrepresentable = OnlyPrice::new("10000.01000000100000001".parse().unwrap(), 17).unwrap();
+    assert!(matches!(
+        policy.admission(&request, &unrepresentable, &context),
+        Err(error) if error.to_string().contains("FEE_DECIMAL_BOUND")
+    ));
+}
+
+#[test]
 fn actual_fill_assessment_preserves_exact_2bp_price_and_fee_rounding() {
-    let p = SpotSimulationPolicy::new(snapshot(), configuration()).unwrap();
+    let p = simulation_policy(snapshot(), configuration()).unwrap();
     let mut request = order("BUY");
     let admission = p
         .admission(&request, &price("100020.123456"), &context())
@@ -273,8 +326,8 @@ fn malformed_or_unsupported_rules_and_context_never_grant_model_admission() {
     }
     let mut cfg = configuration();
     cfg["runtime_kind"] = json!("LIVE");
-    assert!(SpotSimulationPolicy::new(snapshot(), cfg).is_err());
-    let p = SpotSimulationPolicy::new(snapshot(), configuration()).unwrap();
+    assert!(simulation_policy(snapshot(), cfg).is_err());
+    let p = simulation_policy(snapshot(), configuration()).unwrap();
     let mut ctx = context();
     ctx["day_index"] = Value::Null;
     assert!(
@@ -339,7 +392,7 @@ fn frozen_btc_roundtrip_binds_both_next_opens_and_settles_exact_usdt_costs() {
     )
     .unwrap();
     let cfg = configuration();
-    let policy = SpotSimulationPolicy::new(snapshot, cfg.clone()).unwrap();
+    let policy = simulation_policy(snapshot, cfg.clone()).unwrap();
     let q = quantity(fixture["quantity"].as_str().unwrap());
     let decimal = |v: &Value| v.as_str().unwrap().parse::<OnlyDecimal>().unwrap();
     let initial = decimal(&cfg["initial_cash"]);
@@ -426,7 +479,7 @@ fn frozen_btc_roundtrip_binds_both_next_opens_and_settles_exact_usdt_costs() {
 #[test]
 fn analytical_entry_quote_reuses_the_exact_policy_and_actual_whole_fill_fee() {
     use onlyalpha_domain::numeric::{OnlyDecimal, only_multiply};
-    let policy = SpotSimulationPolicy::new(snapshot(), configuration()).unwrap();
+    let policy = simulation_policy(snapshot(), configuration()).unwrap();
     let before = policy.binding();
     let open: OnlyDecimal = "100000.00".parse().unwrap();
     let multiplier: OnlyDecimal = "1.0002".parse().unwrap();
@@ -485,7 +538,7 @@ fn analytical_entry_quote_reuses_the_exact_policy_and_actual_whole_fill_fee() {
 
 #[test]
 fn analytical_entry_quote_refuses_missing_context_and_binds_changed_rules_or_day() {
-    let policy = SpotSimulationPolicy::new(snapshot(), configuration()).unwrap();
+    let policy = simulation_policy(snapshot(), configuration()).unwrap();
     let q = quantity("0.01000");
     let p = price("100020.123456");
     let first = policy.analytical_entry_quote(&p, &q, &context()).unwrap();
@@ -523,7 +576,7 @@ fn analytical_entry_quote_refuses_missing_context_and_binds_changed_rules_or_day
         "technical-fixture",
     )
     .unwrap();
-    let other = SpotSimulationPolicy::new(changed, configuration())
+    let other = simulation_policy(changed, configuration())
         .unwrap()
         .analytical_entry_quote(&p, &q, &context())
         .unwrap();

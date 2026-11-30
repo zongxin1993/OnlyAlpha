@@ -122,18 +122,6 @@
       "status": "reference-required"
     },
     {
-      "crate": "predicates",
-      "target": "workload",
-      "operation": "DecimalLiteralPredicate gt/ge/le actual native comparisons (true/false/null)",
-      "unit": "comparisons",
-      "sizes": [
-        16,
-        128,
-        740
-      ],
-      "status": "reference-required"
-    },
-    {
       "crate": "operators",
       "target": "workload",
       "operation": "algebra::Stream RollingMean/Delay period20 actual native v2 paths",
@@ -158,20 +146,8 @@
       "status": "reference-required"
     },
     {
-      "crate": "strategy",
-      "target": "workload",
-      "operation": "Executor::process / checkpoint using controlled integration NodePort",
-      "unit": "bars",
-      "sizes": [
-        16,
-        128,
-        740
-      ],
-      "status": "reference-required"
-    },
-    {
-      "crate": "calculation-bridge",
-      "target": "workload",
+      "crate": "calculation",
+      "target": "native_operator",
       "operation": "OperatorCalculation RollingMean/Delay stream push/restore",
       "unit": "samples",
       "sizes": [
@@ -268,22 +244,6 @@
         "memory.execute",
         "result.read",
         "durability.recovery"
-      ]
-    },
-    {
-      "crate": "runtime",
-      "target": "finite_backtest",
-      "operation": "OnlyAlphaRuntime::backtest in-memory execution and verified finite result reading",
-      "unit": "bars",
-      "sizes": [
-        256
-      ],
-      "status": "reference-required",
-      "scope": "memory.execution",
-      "rounds": 3,
-      "stages": [
-        "memory.execute",
-        "result.read"
       ]
     },
     {

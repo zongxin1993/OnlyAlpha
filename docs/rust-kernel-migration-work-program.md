@@ -199,12 +199,9 @@ mismatches are detected. Inject comparison crash/timeout and prove no duplicate 
 mixing, unavailable artifacts and restart binding; missing proof remains unavailable, never equality. No timing cache, latest fallback
 or nondeterministic comparison suppression is allowed. Extend vectors per real module until the Backtest slice has complete coverage.
 
-## R4 — Managed Python calculation/plugin boundary
+## R4 — 受管 Python 计算进程（历史计划）
 
-**Modification map:** extend the single existing `contracts/gateway/v1/onlyalpha_gateway_protocol/v1/` protobuf authority and generated consumers only for the real first
-calculation/plugin use; reuse gateway lifecycle/admission and the existing registered Calculation SPI. Inspect
-`docs/gateway_protocol.md`, `src/onlyalpha/application/chart_study_numeric.py`, Research worker composition and owning numerical
-Contracts. Do not treat gateway `TEST_UNARY`/`TEST_STREAM` as an already implemented calculation protocol.
+原计划依赖 Gateway v1 和旧 Backend 的计算 Worker。该路径已按 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和 [ADR 0153](adr/0153-retire-gateway-v1.md) 退役。以下是原计划对进程边界的交付与验证记录。
 
 **Deliverable:** bounded versioned batches with exact source/generation/input identity, Decimal/time representation, output
 readiness/provenance and explicit ordering. Define maximum frame/batch/queue/work budgets, deadline/cancellation and termination
@@ -320,17 +317,9 @@ Its versioned Definition3 identity correction is not Python Definition2 wire/has
 remain exact calculation/plugin execution, scoped state/readiness, then MarketData/Cluster composition. Consult the
 [responsibility map](rust-kernel-development.md#calculation-responsibility-map) and existing R3-R8 migration gates.
 
-Calculation 负责节点执行游标。原 Backend 的进程调度、节点调度和 Python 私有因子执行器随旧包退役。可复用协议和原生适配位于 `crates/calculation-bridge/`，Gateway 消息定义位于 `contracts/gateway/v1/`。历史设计见
-[execution boundary design](superpowers/specs/2026-10-18-rust-calculation-worker-design.md) for lifecycle, exact binding,
-checkpoint admission and UNKNOWN behavior. This isolated comparison does not activate a Runtime participant or authorize
-historic data conversion. Subsequent MarketData/Cluster composition must consume the same ordered facts, exact generation
-and formally owned durable checkpoints; callback-to-RPC substitution by itself is not integration closure.
+Calculation 负责节点执行游标。原生计算适配由 `crates/calculation/` 提供，策略节点适配由 `crates/strategy/` 提供。原 Backend 的进程调度、节点调度、Python 私有因子执行器及 Gateway v1 已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。原算法进程的生命周期、精确绑定、检查点准入和 UNKNOWN 语义记录在[历史设计](superpowers/specs/2026-10-18-rust-calculation-worker-design.md)。
 
-The Calculation scoped-state boundary is in `calculation/src/{state,readiness}.rs`, consumed by the managed worker Rust client.
-It supplies explicit result/failure snapshots and a dependency barrier against caller-specified exact input positions; it does
-not execute Factors/Strategies or compose a MarketData transaction. Subsequent Pipeline composition must own its transaction,
-per-timeframe expectations, admitted input/generation and durable recovery obligations. See the
-[state boundary](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary).
+`crates/calculation/src/state.rs` 和 `readiness.rs` 提供执行结果和失败快照，以及由调用方指定精确输入位置的依赖检查。组合行情管道负责事务、各周期预期、输入准入和持久化恢复。见[状态边界](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary)。
 
 ### Strategy decision source navigation
 

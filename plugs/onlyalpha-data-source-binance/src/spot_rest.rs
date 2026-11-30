@@ -1,6 +1,8 @@
 //! Public Spot REST acquisition. Product owns durable admission and publication;
 //! these operations return original bytes and never mutate a Product store.
+use onlyalpha_domain::time::OnlyTimestamp;
 use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_market_crypto::{reference::raw_sha256, spot::SpotRuleSnapshot};
 use reqwest::{Client, Url, redirect, retry};
 use serde_json::{Value, value::RawValue};
 use std::io::Read;
@@ -10,7 +12,10 @@ use std::{
 };
 
 const RESPONSE_BUDGET: usize = 8 * 1024 * 1024;
-const MINUTE_MS: i64 = 60_000;
+pub(crate) const MINUTE_MS: i64 = 60_000;
+const SPOT_EXCHANGE_INFO: &str = "/api/v3/exchangeInfo";
+const BTCUSDT_SYMBOLS: &str = "[\"BTCUSDT\"]";
+const GLOBAL_SPOT_SOURCE: &str = "binance.spot.market_data.live";
 pub const NATIVE_MINUTES: [u16; 8] = [1, 3, 5, 15, 30, 60, 120, 240];
 pub fn native_interval(minutes: u16) -> Result<(&'static str, i64)> {
     let interval = match minutes {
@@ -145,37 +150,58 @@ impl PublicResponse {
     pub fn spot_rule_snapshot(
         &self,
         expected_source_id: &str,
-        captured_at: onlyalpha_domain::time::OnlyTimestamp,
+        captured_at: OnlyTimestamp,
         source_ref: &str,
-    ) -> Result<onlyalpha_market_crypto::spot::SpotRuleSnapshot> {
+    ) -> Result<SpotRuleSnapshot> {
         if self.request.source_id() != expected_source_id
-            || self.request.path() != "/api/v3/exchangeInfo"
-            || self.request.parameter("symbols") != Some("[\"BTCUSDT\"]")
+            || self.request.path() != SPOT_EXCHANGE_INFO
+            || self.request.parameter("symbols") != Some(BTCUSDT_SYMBOLS)
         {
             return Err(Error::Shape);
         }
-        let symbols = self.value["symbols"]
-            .as_array()
-            .filter(|rows| rows.len() == 1)
-            .ok_or(Error::Shape)?;
-        let raw = &symbols[0];
-        // Normalized Instrument metadata intentionally lacks these raw filters
-        // and independent commission precision. Never infer missing values.
-        if raw["symbol"] != "BTCUSDT"
-            || raw["baseCommissionPrecision"]
-                .as_u64()
-                .is_none_or(|n| n > 18)
-        {
-            return Err(Error::Shape);
-        }
-        onlyalpha_market_crypto::spot::SpotRuleSnapshot::capture(
-            raw.clone(),
-            captured_at,
-            source_ref,
-        )
-        .map_err(|_| Error::Shape)
+        capture_btcusdt_rules(&self.value, captured_at, source_ref)
     }
 }
+
+/// Use original Global Binance Spot `exchangeInfo` response bytes for a
+/// BTCUSDT-only request and the caller's actual capture time. The snapshot
+/// binds the declared endpoint scope and SHA-256 of the complete response.
+pub fn spot_rule_snapshot_from_bytes(
+    bytes: &[u8],
+    captured_at: OnlyTimestamp,
+) -> Result<SpotRuleSnapshot> {
+    if bytes.len() > RESPONSE_BUDGET {
+        return Err(Error::TooLarge);
+    }
+    let value = decode_json(bytes)?;
+    let source_ref = format!(
+        "{GLOBAL_SPOT_SOURCE}:{SPOT_EXCHANGE_INFO}:BTCUSDT#{}",
+        raw_sha256(bytes)
+    );
+    capture_btcusdt_rules(&value, captured_at, &source_ref)
+}
+
+fn capture_btcusdt_rules(
+    value: &Value,
+    captured_at: OnlyTimestamp,
+    source_ref: &str,
+) -> Result<SpotRuleSnapshot> {
+    let symbols = value["symbols"]
+        .as_array()
+        .filter(|rows| rows.len() == 1)
+        .ok_or(Error::Shape)?;
+    let raw = &symbols[0];
+    // The raw filters and independent commission precision are required.
+    if raw["symbol"] != "BTCUSDT"
+        || raw["baseCommissionPrecision"]
+            .as_u64()
+            .is_none_or(|n| n > 18)
+    {
+        return Err(Error::Shape);
+    }
+    SpotRuleSnapshot::capture(raw.clone(), captured_at, source_ref).map_err(|_| Error::Shape)
+}
+
 #[derive(Clone)]
 pub struct PublicRest {
     client: Client,
@@ -237,7 +263,7 @@ impl PublicRest {
                     "API4" => "https://api4.binance.com",
                     _ => return Err(Error::Configuration),
                 };
-                (rest, "binance.spot.market_data.live")
+                (rest, GLOBAL_SPOT_SOURCE)
             }
             ("US", "DEFAULT") => ("https://api.binance.us", "binance.spot.market_data.us"),
             ("SPOT_TESTNET", p) if matches!(p, "DEFAULT" | "GCP") => (
@@ -529,9 +555,7 @@ impl PublicRest {
                 serde_json::to_string(symbols).map_err(|_| Error::Range)?,
             ));
         }
-        let response = self
-            .get("/api/v3/exchangeInfo", &parameters, deadline)
-            .await?;
+        let response = self.get(SPOT_EXCHANGE_INFO, &parameters, deadline).await?;
         let rows = response.value["symbols"].as_array().ok_or(Error::Shape)?;
         let mut seen = std::collections::BTreeSet::new();
         for row in rows {
@@ -1535,6 +1559,40 @@ mod tests {
                 "maxNotional":"9000000.00000000","applyMaxToMarket":false,"avgPriceMins":5}
         ]})
     }
+    #[test]
+    fn offline_rule_capture_binds_original_response_and_actual_time() {
+        use onlyalpha_domain::base::OnlyDomainModel;
+
+        let symbol = controlled_backtest_rule_symbol();
+        let body = serde_json::json!({"symbols":[symbol]}).to_string();
+        let at = OnlyTimestamp::from_unix_nanos(1793577600123456000_u64.into());
+        let record = spot_rule_snapshot_from_bytes(body.as_bytes(), at.clone())
+            .unwrap()
+            .record();
+        assert_eq!(record["captured_at"], at.to_record());
+        assert_eq!(
+            record["source_ref"],
+            format!(
+                "binance.spot.market_data.live:/api/v3/exchangeInfo:BTCUSDT#{}",
+                raw_sha256(body.as_bytes())
+            )
+        );
+        let changed = spot_rule_snapshot_from_bytes(format!("{body}\n").as_bytes(), at.clone())
+            .unwrap()
+            .record();
+        assert_eq!(record["raw_symbol"], changed["raw_symbol"]);
+        assert_ne!(record["fingerprint"], changed["fingerprint"]);
+        assert!(
+            spot_rule_snapshot_from_bytes(
+                body.replace("BTCUSDT", "ETHUSDT").as_bytes(),
+                at.clone()
+            )
+            .is_err()
+        );
+        let duplicate = serde_json::json!({"symbols":[symbol, symbol]}).to_string();
+        assert!(spot_rule_snapshot_from_bytes(duplicate.as_bytes(), at).is_err());
+    }
+
     #[test]
     fn actual_public_response_captures_full_backtest_rules_without_guessing_normalized_metadata() {
         use onlyalpha_domain::{base::OnlyDomainModel, time::OnlyTimestamp};

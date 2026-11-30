@@ -186,7 +186,7 @@ fn space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 fn semantics<'a>(v: &'a Value, work: &mut Work) -> Result<(BTreeSet<&'a str>, Value)> {
-    member(&v["kind"], &["INDICATOR", "FACTOR", "TARGET", "PREDICATE"])?;
+    member(&v["kind"], &["INDICATOR", "FACTOR", "TARGET"])?;
     let id = text(&v["type_id"])?;
     let version = text(&v["semantic_version"])?;
     if !id.contains('.')

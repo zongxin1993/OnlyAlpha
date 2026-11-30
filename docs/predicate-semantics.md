@@ -1,5 +1,7 @@
 # Internal Boolean Predicate semantics
 
+> 历史参考。本文对应的 JSON 策略谓词执行链路已退役，当前作者与执行边界见[策略契约](strategy.md)。
+
 This contract spells out the existing semantic-version `1` Boolean subset of `onlyalpha.calculation.predicate` and its registered
 TRADING/RESEARCH implementations. It does not introduce a new semantic version or change Strategy admission. The owning type
 reference is `(PREDICATE, onlyalpha.predicate.internal.<name>, "1")`; implementation manifests/fingerprints and Runtime Generation
