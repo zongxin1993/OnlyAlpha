@@ -1,11 +1,11 @@
 use std::num::NonZeroUsize;
 
-use crate::compose::{Builder, Result};
-use onlyalpha_operators::algebra::{Error, Operator};
+use crate::compose::{Builder, ComposedIndicator, Result};
+use onlyalpha_operators::algebra::{Error, MAX_WINDOW, Operator};
 
 use super::{period_params, scale_params};
 
-/// Moving average selectors accepted by TA-Lib 0.8.3 BBANDS.
+/// Moving average selectors accepted by TA-Lib 0.8.3 MA and BBANDS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MovingAverage {
@@ -73,10 +73,7 @@ impl MovingAverage {
                 n - 1,
             ),
             Ema => (super::ema::append_ema(builder, input, period, None)?, n - 1),
-            Wma => (
-                window(builder, Operator::ExactLinearMean, input, period)?,
-                n - 1,
-            ),
+            Wma => (super::wma::append(builder, input, period)?, n - 1),
             Dema => (super::dema::append(builder, input, period)?, 2 * (n - 1)),
             Tema => (super::tema::append(builder, input, period)?, 3 * (n - 1)),
             Trima => (super::trima::append(builder, input, period)?, n - 1),
@@ -101,6 +98,20 @@ impl MovingAverage {
         };
         Ok((node, lookback))
     }
+}
+
+pub(super) fn build(period: NonZeroUsize, average: MovingAverage) -> Result<ComposedIndicator> {
+    if period.get() > MAX_WINDOW {
+        return Err(Error::BudgetExceeded);
+    }
+    let mut builder = Builder::with_working_precision(1);
+    let input = builder.input(0);
+    let (output, lookback) = if period == NonZeroUsize::MIN {
+        (input, 0)
+    } else {
+        average.append(&mut builder, input, period)?
+    };
+    Ok(builder.finish(vec![output], lookback + 1))
 }
 
 pub(super) fn window(

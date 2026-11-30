@@ -6,12 +6,14 @@ use num_bigint::{BigInt, Sign};
 use num_integer::Integer;
 
 use crate::{
-    Columns, ComposedIndicator, Decimal, IndicatorError, MovingAverage, bbands, ema, macd, obv,
-    roc, sma,
+    Columns, ComposedIndicator, Decimal, IndicatorError, MovingAverage, bbands, dema, ema, hma, ma,
+    macd, obv, rma, roc, sma, tema, trima, wma, zlema,
 };
 
 const CASES: &str = include_str!("support/talib_rust_v0_8_3/cases.tsv");
 const OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3/outputs.tsv");
+const MA_CASES: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/cases.tsv");
+const MA_OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/outputs.tsv");
 
 fn fixture_rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
     text.lines()
@@ -39,19 +41,48 @@ fn input_columns(text: &str) -> Columns {
 
 fn indicator(kind: &str, parameters: &str) -> Result<ComposedIndicator, IndicatorError> {
     let params: Vec<_> = parameters.split(',').collect();
-    let period = |i: usize| NonZeroUsize::new(params[i].parse().unwrap()).unwrap();
+    let period = |i: usize| {
+        let raw = params[i].parse::<i32>().unwrap();
+        // The reference uses TA-Lib's default marker. OnlyAlpha takes the
+        // documented explicit period.
+        let value = if raw == i32::MIN {
+            if kind == "hma" { 20 } else { 30 }
+        } else {
+            raw
+        };
+        usize::try_from(value)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or(IndicatorError::InvalidParameters)
+    };
     match kind {
-        "sma" => sma(period(0)),
-        "ema" => ema(period(0)),
-        "roc" => roc(period(0)),
-        "macd" => macd(period(0), period(1), period(2)),
+        "sma" => sma(period(0)?),
+        "ema" => ema(period(0)?),
+        "roc" => roc(period(0)?),
+        "macd" => macd(period(0)?, period(1)?, period(2)?),
         "obv" => obv(),
         "bbands" => bbands(
-            period(0),
+            period(0)?,
             params[1].parse().unwrap(),
             params[2].parse().unwrap(),
             MovingAverage::try_from(params[3].parse::<i64>().unwrap())?,
         ),
+        "wma" => wma(period(0)?),
+        "trima" => trima(period(0)?),
+        "dema" => dema(period(0)?),
+        "tema" => tema(period(0)?),
+        "hma" => hma(period(0)?),
+        "zlema" => zlema(period(0)?),
+        "rma" => rma(period(0)?),
+        "ma" => {
+            let selector = params[1].parse::<i32>().unwrap();
+            let average = if selector == i32::MIN {
+                MovingAverage::Default
+            } else {
+                MovingAverage::try_from(i64::from(selector))?
+            };
+            ma(period(0)?, average)
+        }
         _ => panic!("unknown reference indicator {kind}"),
     }
 }
@@ -118,7 +149,8 @@ fn half_even_q12(value: &Decimal) -> Decimal {
 
 fn aligned_reference(
     input: &Columns,
-    reference: Vec<Vec<&str>>,
+    reference: &[Vec<&str>],
+    lookback: Option<usize>,
     width: usize,
     label: &str,
 ) -> Columns {
@@ -126,7 +158,7 @@ fn aligned_reference(
     assert_eq!(reference.len(), ranges.len(), "{label} segments");
     let mut result = vec![vec![None; input[0].len()]; width];
     for (row, segment) in reference.into_iter().zip(ranges) {
-        let [start, length, begin, count, expected]: [&str; 5] = row.try_into().unwrap();
+        let [start, length, begin, count, expected]: [&str; 5] = row.as_slice().try_into().unwrap();
         let [start, length, begin, count] =
             [start, length, begin, count].map(|n| n.parse::<usize>().unwrap());
         assert_eq!(
@@ -136,6 +168,16 @@ fn aligned_reference(
         );
         let expected: Vec<_> = expected.split(';').collect();
         assert_eq!(expected.len(), width, "{label} output width");
+        if let Some(lookback) = lookback {
+            assert_eq!(
+                count,
+                length.saturating_sub(lookback),
+                "{label} value count"
+            );
+            if count > 0 {
+                assert_eq!(begin, lookback, "{label} first value");
+            }
+        }
         if count == 0 {
             assert!(expected.iter().all(|entry| *entry == "-"), "{label}");
             continue;
@@ -154,25 +196,48 @@ fn aligned_reference(
 
 #[test]
 fn pinned_ta_lib_rust_results_match_all_indicator_outputs() {
+    verify_reference(CASES, OUTPUTS, false);
+}
+
+#[test]
+fn pinned_ta_lib_rust_moving_averages_match_values_and_lookbacks() {
+    verify_reference(MA_CASES, MA_OUTPUTS, true);
+}
+
+fn verify_reference(cases: &str, outputs: &str, has_lookback: bool) {
     let mut reference: BTreeMap<&str, Vec<Vec<&str>>> = BTreeMap::new();
-    for row in fixture_rows(OUTPUTS) {
+    for row in fixture_rows(outputs) {
         reference.entry(row[0]).or_default().push(row[1..].to_vec());
     }
-    for row in fixture_rows(CASES) {
+    for row in fixture_rows(cases) {
         let [id, kind, parameters, limits, input]: [&str; 5] = row.try_into().unwrap();
         let input = input_columns(input);
         let rows = reference
             .remove(id)
             .unwrap_or_else(|| panic!("missing reference for {id}"));
+        let (lookback, rows) = if has_lookback {
+            let (meta, values) = rows.split_first().unwrap();
+            let ["Lookback", value] = meta.as_slice() else {
+                panic!("{id}: missing official lookback");
+            };
+            (Some(*value), values)
+        } else {
+            (None, rows.as_slice())
+        };
         let built = indicator(kind, parameters);
         if limits == "-" {
-            assert_eq!(rows, vec![vec!["BadParam"]], "{id}");
+            if has_lookback {
+                assert_eq!(lookback, Some("BadParam"), "{id}");
+                assert!(rows.is_empty(), "{id}");
+            } else {
+                assert_eq!(rows, [vec!["BadParam"]], "{id}");
+            }
             let error = built
                 .and_then(|indicator| indicator.evaluate_vector(&input))
                 .unwrap_err();
             let expected = if kind == "obv" {
                 IndicatorError::InvalidInputs
-            } else if parameters == "100001" {
+            } else if parameters.split(',').next() == Some("100001") {
                 IndicatorError::BudgetExceeded
             } else {
                 IndicatorError::InvalidParameters
@@ -181,6 +246,14 @@ fn pinned_ta_lib_rust_results_match_all_indicator_outputs() {
             continue;
         }
         let indicator = built.unwrap_or_else(|error| panic!("{id} {parameters}: {error:?}"));
+        let lookback = lookback.map(|value| value.parse::<usize>().unwrap());
+        if let Some(lookback) = lookback {
+            assert_eq!(
+                indicator.minimum_observations(),
+                lookback + 1,
+                "{id} lookback"
+            );
+        }
         let labels = match kind {
             "macd" => &["line", "signal", "histogram"][..],
             "bbands" => &["upper", "middle", "lower"][..],
@@ -188,7 +261,7 @@ fn pinned_ta_lib_rust_results_match_all_indicator_outputs() {
         };
         let limits: Vec<Decimal> = limits.split(',').map(|n| n.parse().unwrap()).collect();
         assert_eq!(limits.len(), labels.len());
-        let expected = aligned_reference(&input, rows, labels.len(), id);
+        let expected = aligned_reference(&input, rows, lookback, labels.len(), id);
         let batch = indicator
             .evaluate_vector(&input)
             .unwrap_or_else(|e| panic!("{id} {parameters}: {e:?}"));
