@@ -19,6 +19,8 @@ USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串�
 - [`spot_source::SpotFactory`](src/spot_source.rs) 是现有正式装配：Spot 标的、日历、滚动 ticker、原生周期历史及实时 Bar、临时 Chart 数据和 probe。支持 1/3/5/15/30/60/120/240 分钟；临时数据不授予持久化或发布证明。
 - [`spot_rest::PublicRest`](src/spot_rest.rs) 提供受预算的公开 HTTP。`historical_trades_observed` 用 aggTrade 的 `f` 定位原始成交 ID，再读取 historicalTrades；locator 不作为成交返回。返回可能含范围外边界记录，调用者按 `[start,end)` 选择 canonical facts；空页/短页不自动证明 COMPLETE。`trade_suffix_observed` 严格补全闭区间原始 ID，缺号、错号立即失败。`reference_price_observed` 仅读取 referencePrice，绝不以 avgPrice 替代。这三项 REST 方法要求显式 GLOBAL STANDARD/GCP/API1–API4 profile；默认 PUBLIC_MARKET_DATA、US 与 Testnet 缺乏对应端点支持依据，在 I/O 前返回 Unsupported，不切换环境或主机。公开只读 WebSocket 仍按官方 market-stream 契约支持 Trade 和 Reference。
 - [`PublicRest::reference_capture_observed`](src/spot_rest.rs) 用同一总时限获取 exchangeInfo 和 executionRules，保存实际请求参数和原文。支持 GLOBAL 标准、GCP、API1–API4 及 Spot Testnet；PUBLIC_MARKET_DATA 与 US 的请求在发出前返回 Unsupported。[Spot General API](https://developers.binance.info/en/docs/catalog/core-trading-spot-trading/api/rest-api/general)、[Spot Testnet 变更](https://github.com/binance/binance-spot-api-docs/blob/master/testnet/CHANGELOG.md)
+- [`spot_archive::SpotMinuteArchive`](src/spot_archive.rs) 离线接受已解压的 BTCUSDT Spot 1m CSV 和可信清单中的内容 SHA-256、首行开盘毫秒值、总行数。读取限制为 16 MiB 和 44,640 行。校验整个原文件的摘要、无表头 12 列结构、每分钟开盘序列和 Binance 闭合毫秒值。`bars` 接受 BTCUSDT Spot 标的和分钟对齐的开盘时间半开区间，返回规范 `OnlyBar` 及可供回测装配使用的来源 ID、原文件快照摘要、窗口绑定和数据版本。
+- [`spot_rest::spot_rule_snapshot_from_bytes`](src/spot_rest.rs) 接受 Global Binance Spot 针对单个 BTCUSDT 的 `exchangeInfo` 原响应与实际采集时刻。与 `PublicResponse::spot_rule_snapshot` 共用标的和规则检查。离线快照绑定来源协议、完整响应 SHA-256 与采集时刻，可为 `MODEL_NEXT_OPEN` 模拟提供市场规则输入。
 - [`spot_reference`](src/spot_reference.rs) 将 Binance 原生订单类型拆为 Domain 类型及执行指令（例如 LIMIT_MAKER 对应 LIMIT 与 PostOnly），并校验 Spot 支持的 GTC、IOC、FOK。
 - [`spot_facts`](src/spot_facts.rs) 提供 REST/WS 原始成交与场所参考价的纯转换，保留 raw trade ID、maker/aggressor、价格/数量精度；参考值为 null 时保留 unavailable 事实。拒绝错误标的、负序列、无效时间、非布尔 maker flag 与非参考价格事件。
 - [`spot_source::SpotFactClient`](src/spot_source.rs) 提供真实 Spot Trade/Reference WebSocket 库连接。`SpotFactConnection::next` 必须先取得 owning recorder 成功，再返回事实；坏输入也保留 raw bytes，持久化失败永久停止该连接，断线返回 Gap。连接成功不授予 READY，调用者显式重连并恢复原 scope。
@@ -39,6 +41,10 @@ Spot 正式 Bar 流在单一 coordinator 中串行修改状态、缓冲、去重
 `Recorder` 或库级 owning callback 必须完成真实持久化后返回成功；写入失败不外露数据。易失状态不是 WAL、持久游标或跨进程恢复证明。Product 的持久恢复、交易生命周期、权限及正式发布不由插件代管。
 
 ## 使用与验证
+
+离线回测可使用 2024 年 1 月官方 BTCUSDT Spot 1m 归档。将 ZIP 保存在仓库外，用 `shasum -a 256` 对照清单校验 ZIP，解压后以清单的 `content_sha256`、`minimum_timestamp_ms` 和 `record_count` 调用 `SpotMinuteArchive::open`。以毫秒传入 `bars` 的窗口边界，窗口范围应包含策略所需的预热记录。[官方 ZIP](https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2024-01.zip)、[归档清单](../../test-data/binance/public_archive_certification/source-manifest.json)
+
+将规则 `exchangeInfo` 的原始响应和实际采集 UTC 时刻一并保存在仓库外，并将这两项交给 `spot_rule_snapshot_from_bytes`。规则快照可生成模拟标的规格并用于所选历史样本。场所历史规则的适用性与接单结果需要独立证据。[Binance Global BTCUSDT exchangeInfo](https://data-api.binance.vision/api/v3/exchangeInfo?symbol=BTCUSDT)
 
 [USD-M 组装测试](tests/usdm_assembled_runtime.rs) 使用原生 Crypto 规则、Virtual Broker 场所调度与内存 Runtime 会话。测试的开发依赖包括 onlyalpha-broker、onlyalpha-broker-virtual、onlyalpha-runtime。Virtual Broker 按自身报价资金容量决定接单与排程；资金 100000 时原订单条件成立，资金 20 时场所会因 120 名义拒单。Runtime 独立验证初始保证金 12，依据真实终态释放原预留。永续权益与 Funding 由 Runtime 会话按真实经济输入解算。
 

@@ -2,6 +2,7 @@ use bigdecimal::{BigDecimal, Zero};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     execution::{OnlyCancelOrderRequest, OnlyOrderFill, OnlyOrderRequest},
+    identifiers::{OnlyAccountId, OnlyEngineId, OnlyIdentifier, OnlyRuntimeId},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -141,6 +142,19 @@ pub(crate) fn bounded(v: &Value) -> Result<(), Error> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope(Value);
 impl Scope {
+    pub fn backtest(
+        engine: &OnlyEngineId,
+        runtime: &OnlyRuntimeId,
+        gateway: &OnlyIdentifier,
+        account: &OnlyAccountId,
+        generation: &str,
+    ) -> Result<Self, Error> {
+        Self::decode(&json!({
+            "engine": engine.value(), "runtime": runtime.value(), "gateway": gateway.value(),
+            "account": account.value(), "generation": generation, "runtime_kind": "BACKTEST",
+        }))
+    }
+
     pub fn decode(v: &Value) -> Result<Self, Error> {
         row(
             v,

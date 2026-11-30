@@ -9,9 +9,7 @@
 
 ## 边界与依赖
 
-不实现具体算法、不管理进程传输、不授予正式 Runtime 准入；内部 Definition 与 product 线协议读取模型分别管理。
-
-依赖 `onlyalpha-operators` 的纯 Rust 数值原语；不依赖 Python、数据库或后端权限。
+计算定义与执行绑定沿用本库契约，具体算法由 `onlyalpha-operators` 提供。进程传输和正式 Runtime 准入由宿主负责。内部 Definition 与 product 线协议读取模型分别管理。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -31,12 +29,21 @@ pub use readiness::{ReadinessBarrier, ReadinessPlan, ReadinessRequirement, Readi
 pub use state::{
     CalculationSnapshot, CalculationState, InputPosition, StateOutcome, normalize_result_outputs,
 };
-pub mod product;
-pub mod program;
 pub mod factor_expr;
+pub mod finite_input;
+pub mod native_operators;
+pub mod product;
+pub use implementation_artifact::ImplementationArtifact;
 ```
 
 库根直接声明：`CalculationError`、`Result`。
+
+### 原生计算适配器
+
+- [`OperatorCalculation`、`OperatorStream`](src/native_operators.rs) 按注册表类型、版本和参数解析计算定义、生成目录与实现清单，支持批量求值及逐点推进。标量交易端口支持时序算子，截面算子要求完整截面输入。滚动分位数要求正整数 `period` 和 `[0, 1]` 内的十进制 `quantile`。递推平滑 `sma` 要求 `1 ≤ weight ≤ period`。`regression_residual3` 至少需要 5 期，`conditional_beta` 至少需要 2 期，`cum_product_if` 按标的保存累计乘积。流检查点绑定包含规范参数的定义指纹。
+- [`ImplementationArtifact`](src/implementation_artifact.rs) 使用发行目录内规范相对路径及 64 位小写十六进制 SHA-256 标记宿主核验的工件。非法输入返回 `IMPLEMENTATION_ARTIFACT_INVALID`。路径和字节摘要共同参与实现指纹。算子清单中的 `entrypoint_identity` 是参与哈希的稳定标识，独立于 Rust 导入路径。`native_operators::provider_record` 接收提供方内容版本和宿主发行名、发行版本。工件路径或字节变化需要新的提供方内容版本，仅更换发行来源可沿用原内容版本。
+
+宿主核对实际加载工件，并负责资产权限、READY 证据和发布准入。
 
 ### 声明式因子表达式与双模式执行器
 
@@ -73,14 +80,4 @@ cargo doc -p onlyalpha-calculation --no-deps
 
 ### 新框架的接口边界
 
-[有限作业契约](../../docs/job-execution-contract.md)规定本库后续与因子构建、共同信号、typed会话或完成owner的接口关系。本库已提供上述 program 接口，完整作业、输入与发布接线由所属后端 owner 负责。后端冻结身份不反向进入纯库依赖，数据库／权限接线留在Backend。
-
-### 一次构建的因子程序
-
-[`program`](src/program.rs) 接收有界 canonical JSON，`Program::decode` 检查类型、反向引用、指令和数值预算；`resolve_parameters` 解析精确值，`bind` 在创建窗口前校验参数与总状态预算。输出 `BoundProgram` 可共享，其身份包含程序和规范化参数。以上步骤不授予 READY 或交易权限。
-
-`ProgramValue` 区分精确 Integer、Decimal、Boolean 与 Missing；整数保持操作不丢失类型，普通数学和窗口输出 Decimal。
-
-`ProgramInput` 只含明确 instrument、从零连续的 sequence 和行情／上游因子值。`ProgramInstance` 每实例独占窗口，`step` 失败不推进任何窗口或游标。`evaluate_batch` 使用同一 step／原语／顺序，保持 Decimal28、HALF_EVEN、q12 和缺值规则。`capture/restore` 校验 schema、精确绑定、instrument、cursor 和窗口长度，恢复失败不改变原实例。恢复值由调用方持久化，本库不拥有正式事实。
-
-细节见[因子程序说明](../../docs/factor-program.md)，基准覆盖 decode、bind、batch、event、null、长窗口和四实例。
+[有限作业契约](../../docs/job-execution-contract.md)说明本库与共同信号、类型化执行及完成证据的边界。宿主通过本库公开接口装配执行，并负责冻结输入、数据库、权限和发布。

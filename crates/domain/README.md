@@ -22,6 +22,8 @@
 
 numeric / value / base 提供精确数值和金融值；identifiers / enums / errors 定义身份与错误；time / ranges / calendar 处理时间和区间；instrument / catalog / venue / market 表达标的及行情；account / trading / market_rules / fee / execution 提供对应领域记录。公开路径见下方导出清单。
 
+[`OnlyDecimal::to_bounded_plain_string`](src/numeric.rs) 按调用方给出的精度和小数位上限生成规范十进制文本，去掉无意义的小数尾零，将负零表示为 `0`。超界时返回 `None`。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust

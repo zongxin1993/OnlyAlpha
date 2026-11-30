@@ -1,5 +1,9 @@
 //! Finite in-memory work; losing it requires deterministic recomputation.
 //! None of these observations is a durable receipt or external dispatch permit.
+use onlyalpha_broker::Scope;
+use onlyalpha_domain::{
+    base::OnlyDomainModel, identifiers::OnlyClusterId, instrument::OnlyInstrument, value::OnlyMoney,
+};
 use onlyalpha_execution::{
     CompletedWorkingState, Components, Error, WorkingState, WorkingStep, digest,
 };
@@ -22,6 +26,53 @@ pub struct RunConfiguration {
     fingerprint: String,
 }
 impl RunConfiguration {
+    /// 单簇回测以冻结定义的内容指纹作为本地策略修订。
+    pub fn cash_backtest(
+        scope: &Scope,
+        instrument: &OnlyInstrument,
+        initial_cash: &OnlyMoney,
+        cluster: &OnlyClusterId,
+        capital: &OnlyMoney,
+        definition: &onlyalpha_strategy::definition::StrategyDefinition,
+    ) -> Result<Self, Error> {
+        let instrument = instrument.specification();
+        if instrument.market_type().as_str() != "CASH"
+            || instrument.contract_multiplier().value() != &"1".parse().expect("unit multiplier")
+            || instrument.quote_currency() != initial_cash.currency()
+            || instrument.settlement_currency() != initial_cash.currency()
+            || capital.currency() != initial_cash.currency()
+            || capital.amount() != initial_cash.amount()
+        {
+            return Err(error("CASH_BACKTEST_CONFIGURATION"));
+        }
+        let fixed_amount = |money: &OnlyMoney| -> Result<String, Error> {
+            let precision = i64::from(money.currency().precision());
+            let amount = money
+                .amount()
+                .to_bounded_plain_string(140, precision)
+                .filter(|_| !money.amount().is_negative())
+                .ok_or_else(|| error("CASH_BACKTEST_AMOUNT"))?;
+            let amount: onlyalpha_operators::algebra::Decimal =
+                amount.parse().map_err(|_| error("CASH_BACKTEST_AMOUNT"))?;
+            Ok(amount.with_scale(precision).to_plain_string())
+        };
+        let mut record = scope.record();
+        record["schema_version"] = json!(2);
+        record["account_checkpoint_version"] = json!(5);
+        record["currency"] = initial_cash.currency().to_record();
+        record["initial_cash"] = json!(fixed_amount(initial_cash)?);
+        record["capitals"] = json!({cluster.value(): fixed_amount(capital)?});
+        let id = instrument.instrument_id().to_string();
+        record["profiles"] = json!({cluster.value():{
+            "schema_version":1,"revision":definition.fingerprint(),"instruments":[id],"rules":[],
+        }});
+        record["instruments"] = json!([{
+            "schema_version":1,"id":id,"price_precision":instrument.price_precision(),
+            "quantity_precision":instrument.quantity_precision(),"multiplier":"1",
+        }]);
+        Self::from_record(record)
+    }
+
     pub fn from_record(value: Value) -> Result<Self, Error> {
         Components::new(value.clone())?;
         Ok(Self {
@@ -44,24 +95,43 @@ pub struct RunBinding {
     fingerprint: String,
 }
 impl RunBinding {
-    pub fn new(
+    /// Pins the supplied revision, definition and execution for kernel replay.
+    /// The caller must verify their association against the original published revision.
+    pub fn for_callback(
         configuration: &RunConfiguration,
         kernel_artifact: &str,
         input_pin: &str,
-        signal_program: &str,
+        strategy_revision: &str,
+        definition: &str,
+        callback_execution: &str,
     ) -> Result<Self, Error> {
-        if ![kernel_artifact, input_pin, signal_program]
-            .into_iter()
-            .all(sha)
+        if ![
+            kernel_artifact,
+            input_pin,
+            strategy_revision,
+            definition,
+            callback_execution,
+        ]
+        .into_iter()
+        .all(sha)
         {
             return Err(error("MEMORY_BINDING_INVALID"));
         }
-        let value = json!({"schema_version":1,"configuration":configuration.fingerprint(),"kernel_artifact":kernel_artifact,"input_pin":input_pin,"signal_program":signal_program});
+        let value = json!({
+            "schema_version": 2,
+            "configuration": configuration.fingerprint(),
+            "kernel_artifact": kernel_artifact,
+            "input_pin": input_pin,
+            "strategy_revision": strategy_revision,
+            "strategy_definition": definition,
+            "callback_execution": callback_execution,
+        });
         Ok(Self {
             fingerprint: fingerprint(&value),
             value,
         })
     }
+
     /// A declared driver pin only. The execution owner must compare its actual
     /// complete driver content; this grants no admission or dispatch capability.
     pub fn with_execution_fingerprint(mut self, execution: &str) -> Result<Self, Error> {

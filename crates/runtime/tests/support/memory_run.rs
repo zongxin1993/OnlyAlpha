@@ -1,7 +1,7 @@
-use super::signal_support;
+use super::bar_support;
 use onlyalpha_broker::Scope;
 use onlyalpha_broker_virtual::VirtualBroker;
-use onlyalpha_calculation_bridge::ProgramNodes;
+use onlyalpha_domain::calendar::OnlyTradingCalendar;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     fee::{
@@ -13,15 +13,23 @@ use onlyalpha_domain::{
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_execution::Error;
+use onlyalpha_runtime::trading::callback::FrozenFactor;
 use onlyalpha_runtime::{
     OnlyAlphaRuntime, ResearchPanel,
     trading::backtest::{
-        CompletedBacktest, ExecutionBinding, FrozenReplay, FrozenVenue, Inputs, MarketInput,
-        MemoryRunSpec, NextOpenPolicy, Source,
+        BacktestRequest, CompletedCallbackBacktest, ExecutionBinding, FrozenReplay, FrozenVenue,
+        Inputs, MarketInput, MemoryRunSpec, NextOpenPolicy, Source,
+        single_instrument_input_binding,
     },
 };
 use onlyalpha_runtime::{RunBinding, RunConfiguration};
-use onlyalpha_strategy::Executor;
+use onlyalpha_strategy::{
+    callback::{
+        CallbackStrategy, InstrumentContext, InstrumentDecision, PortfolioContext,
+        PortfolioDecision, StrategyResult, StrategySchedule,
+    },
+    definition::{FactorBinding, StrategyDefinition},
+};
 use serde_json::{Value, json};
 pub struct Policy {
     pub cfg: Value,
@@ -163,62 +171,80 @@ pub struct Fixture {
     pub inputs: Inputs,
     pub panel: ResearchPanel,
     pub venue: FrozenVenue,
-    pub executor: Executor<ProgramNodes>,
+    pub strategy: Strategy,
+    pub factors: Vec<FrozenFactor>,
     pub policy: Policy,
 }
 
+pub struct Strategy {
+    pub definition: StrategyDefinition,
+}
+impl CallbackStrategy for Strategy {
+    fn definition(&self) -> &StrategyDefinition {
+        &self.definition
+    }
+    fn execution_fingerprint(&self) -> &str {
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    }
+    fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
+        let Some(mean) = ctx.factors.get("mean")? else {
+            return InstrumentDecision::hold("warmup");
+        };
+        let threshold = "2.5".parse().unwrap();
+        if mean > &threshold {
+            InstrumentDecision::target_quantity("4".parse().unwrap(), "entry")
+        } else if mean < &threshold {
+            InstrumentDecision::target_quantity("0".parse().unwrap(), "exit")
+        } else {
+            InstrumentDecision::hold("equal")
+        }
+    }
+    fn on_rebalance(&self, _: &PortfolioContext<'_>) -> StrategyResult<PortfolioDecision> {
+        unreachable!()
+    }
+}
 impl Fixture {
-    pub fn run(self) -> Result<CompletedBacktest, Error> {
-        let replay = FrozenReplay::new(
-            &self.panel,
-            self.panel.snapshot(),
-            self.panel.content_digest(),
-        )?;
-        let runtime = OnlyAlphaRuntime::new()?;
-        let mut task = runtime.backtest(
-            replay,
-            self.spec,
-            &self.inputs,
-            self.executor,
-            Box::new(self.policy),
-            self.venue,
-        )?;
+    pub fn request(&self) -> BacktestRequest<'_> {
+        BacktestRequest {
+            replay: FrozenReplay::new(
+                &self.panel,
+                self.panel.snapshot(),
+                self.panel.content_digest(),
+            )
+            .unwrap(),
+            spec: &self.spec,
+            inputs: &self.inputs,
+            factors: &self.factors,
+            strategy: &self.strategy,
+            venue: &self.venue,
+        }
+    }
+    pub fn policy(&self) -> Box<dyn NextOpenPolicy> {
+        Box::new(Policy {
+            cfg: self.policy.cfg.clone(),
+            denied: self.policy.denied,
+        })
+    }
+    pub fn run(&self) -> Result<CompletedCallbackBacktest, Error> {
+        let mut task = OnlyAlphaRuntime::new()?.backtest_callback(self.request(), self.policy())?;
         task.run(|_, _| Ok(()))
             .map_err(|err| Error(err.to_string()))?;
         task.finish()
     }
 }
 
-pub fn run_prices(cash: &str, denied: bool, prices: &[&str]) -> CompletedBacktest {
-    build_prices(cash, denied, prices, signal_support::executor()).unwrap()
-}
-
-pub fn build_prices(
-    cash: &str,
-    denied: bool,
-    prices: &[&str],
-    executor: Executor<ProgramNodes>,
-) -> Result<CompletedBacktest, Error> {
-    parts(cash, denied, prices, executor).run()
-}
-
-pub fn parts(
-    cash: &str,
-    denied: bool,
-    prices: &[&str],
-    executor: Executor<ProgramNodes>,
-) -> Fixture {
-    let instrument = signal_support::bar(1, "1.00").instrument_id().to_string();
-    let cfg = json!({"schema_version":2,"account_checkpoint_version":5,"engine":"engine","runtime":"runtime","account":"account","gateway":"gateway","generation":"a".repeat(64),"runtime_kind":"BACKTEST","currency":{"schema_version":1,"code":"CNY","precision":2,"currency_type":"FIAT"},"initial_cash":cash,"capitals":{"cluster":cash},"profiles":{"cluster":{"schema_version":1,"revision":executor.program().revision().fingerprint(),"instruments":[instrument],"rules":[]}},"instruments":[{"schema_version":1,"id":instrument,"price_precision":2,"quantity_precision":0,"multiplier":"1"}]});
+pub fn parts(cash: &str, denied: bool, prices: &[&str]) -> Fixture {
+    let instrument = bar_support::bar(1, "1.00").instrument_id().to_string();
+    let cfg = json!({"schema_version":2,"account_checkpoint_version":5,"engine":"engine","runtime":"runtime","account":"account","gateway":"gateway","generation":"a".repeat(64),"runtime_kind":"BACKTEST","currency":{"schema_version":1,"code":"CNY","precision":2,"currency_type":"FIAT"},"initial_cash":cash,"capitals":{"cluster":cash},"profiles":{"cluster":{"schema_version":1,"revision":"e".repeat(64),"instruments":[instrument],"rules":[]}},"instruments":[{"schema_version":1,"id":instrument,"price_precision":2,"quantity_precision":0,"multiplier":"1"}]});
     let facts = prices
         .iter()
         .enumerate()
         .map(|(i, p)| {
             MarketInput::new(
-                executor.program().source(),
+                &"c".repeat(64),
                 i as u64 + 1,
                 "recorded",
-                signal_support::bar(i as u64 + 1, p),
+                bar_support::bar(i as u64 + 1, p),
             )
             .unwrap()
         })
@@ -250,7 +276,7 @@ pub fn parts(
     )
     .unwrap();
     let source = Source::new(
-        executor.program().source(),
+        &"c".repeat(64),
         &snapshot,
         &"2".repeat(64),
         "recorded",
@@ -296,11 +322,38 @@ pub fn parts(
         &panel,
     )
     .unwrap();
-    let binding = RunBinding::new(
+    let factors = vec![FrozenFactor {
+        revision: "7".repeat(64),
+        expression: onlyalpha_runtime::NamedFactorExpr::compile("mean", "Mean($close, 2)").unwrap(),
+    }];
+    let definition = StrategyDefinition::new(
+        StrategySchedule::InstrumentBarClose,
+        "8".repeat(64),
+        [(
+            "mean".into(),
+            FactorBinding {
+                revision: factors[0].revision.clone(),
+                expression_sha256: factors[0].expression_sha256(),
+            },
+        )]
+        .into(),
+        Default::default(),
+        single_instrument_input_binding(
+            inputs.records()[0].bar().instrument_id(),
+            inputs.records()[0].bar().bar_type().semantic(),
+            &OnlyTradingCalendar::from_record(&settings["calendar"]).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let strategy = Strategy { definition };
+    let binding = RunBinding::for_callback(
         &config,
         &"b".repeat(64),
         &inputs.fingerprint(),
-        executor.program().fingerprint(),
+        &"e".repeat(64),
+        strategy.definition.fingerprint(),
+        strategy.execution_fingerprint(),
     )
     .unwrap()
     .with_execution_fingerprint(execution.fingerprint())
@@ -314,7 +367,8 @@ pub fn parts(
             cluster: "cluster".into(),
         },
         inputs,
-        executor,
+        strategy,
+        factors,
         policy,
         venue,
         panel,

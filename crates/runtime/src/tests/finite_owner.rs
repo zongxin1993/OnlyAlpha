@@ -5,10 +5,10 @@ use onlyalpha_domain::{
     value::{OnlyCurrency, OnlyMoney},
 };
 
+#[path = "../../tests/support/bar.rs"]
+mod bar_support;
 #[path = "../../tests/support/memory_run.rs"]
 mod fixtures;
-#[path = "../../tests/support/memory_signal.rs"]
-mod signal_support;
 
 struct Case {
     owner: FiniteSessionOwner,
@@ -26,7 +26,7 @@ fn buying(cash: &str) -> Case {
 }
 
 fn buying_with_prices(cash: &str, prices: &[&str]) -> Case {
-    let setup = fixtures::parts(cash, false, prices, signal_support::executor());
+    let setup = fixtures::parts(cash, false, prices);
     let spec = setup.spec;
     let cfg = spec.configuration.record();
     let scope = Scope::decode(&json!({"engine":cfg["engine"],"runtime":cfg["runtime"],"account":cfg["account"],"gateway":cfg["gateway"],"generation":cfg["generation"],"runtime_kind":"BACKTEST"})).unwrap();
@@ -79,7 +79,7 @@ fn buying_with_prices(cash: &str, prices: &[&str]) -> Case {
     let at = OnlyTimestamp::from_unix_nanos(opening.event_ns());
     let (signal, intent) = signal_and_intent(prior, &opening, OnlyOrderSide::Buy);
     owner.prepare_open(&opening, &signal).unwrap();
-    let binding = json!({"policy":spec.policy_settings,"program":{"scope":{"cluster":spec.cluster},"revision":{"strategy_fingerprint":setup.executor.program().revision().fingerprint()}},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});
+    let binding = json!({"policy":spec.policy_settings,"strategy":{"cluster":spec.cluster,"revision":spec.configuration.record()["profiles"][&spec.cluster]["revision"]},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});
     Case {
         owner,
         venue,
@@ -369,7 +369,6 @@ fn close_valuation_stops_when_flat_and_resumes_on_reentry() {
         &[
             "1.00", "5.00", "8.00", "1.00", "1.00", "4.00", "1.00", "8.00", "10.00",
         ],
-        signal_support::executor(),
     );
     let bars = fixture.inputs.records();
     let expected: Vec<_> = [2, 3, 4, 8]
@@ -388,8 +387,22 @@ fn close_valuation_stops_when_flat_and_resumes_on_reentry() {
         })
         .collect();
     assert_eq!(marked, expected);
-    assert_eq!(run.closed_cycle_count().unwrap(), 1);
-    let account = &run.economic_result()["final_account"];
+    let result = onlyalpha_execution::verify_finite_backtest_result(
+        run.session().economic_result(),
+        run.session().account_checkpoint(),
+        fixture.spec.configuration.record(),
+        &"b".repeat(64),
+        &fixture.inputs.fingerprint(),
+        fixture.spec.initial_ns,
+        fixture.spec.policy_settings["policy"]["end_ns"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result.closed_cycles()["cluster"], 1);
+    let account = &run.session().economic_result()["final_account"];
     assert_eq!(account["cash"], "41.00");
     assert_eq!(account["fees"], "3.00");
     assert_eq!(account["market_value"], "40.00");

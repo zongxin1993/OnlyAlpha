@@ -22,7 +22,6 @@ onlyalpha-broker-virtual = { path = "../broker-virtual" }
 onlyalpha-clock = { path = "../clock" }
 onlyalpha-strategy = { path = "../strategy" }
 [dev-dependencies]
-onlyalpha-calculation-bridge = { path = "../calculation-bridge" }
 onlyalpha-market-data = { path = "../market-data" }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
@@ -35,8 +34,4 @@ harness = false
 
 [[bench]]
 name = "recovery"
-harness = false
-
-[[bench]]
-name = "finite_backtest"
 harness = false

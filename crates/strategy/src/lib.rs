@@ -1,13 +1,10 @@
-//! Deterministic Strategy component and current public source values.
-//! Source consistency proves no frozen publication or official Runtime admission.
-mod admission;
-mod execution;
-mod finite;
-mod model;
-mod recovery;
-pub use execution::Executor;
-pub use finite::{CompletedResearch, ResearchRun, SignalExecution};
-pub use model::*;
+//! 策略作者回调、冻结定义和工件绑定。
+pub mod callback;
+pub mod definition;
+pub mod freeze;
+mod record;
+pub use record::record_fingerprint;
 
-mod source;
-pub use source::{SourceError, SourceRevision};
+#[cfg(test)]
+#[path = "tests/freeze_tests.rs"]
+mod freeze_tests;

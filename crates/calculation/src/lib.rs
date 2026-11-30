@@ -29,17 +29,9 @@ pub use state::{
     CalculationSnapshot, CalculationState, InputPosition, StateOutcome, normalize_result_outputs,
 };
 
-pub mod finite_input;
-pub mod product;
-
-#[cfg(test)]
-#[path = "tests/program_tests.rs"]
-mod program_tests;
-
 pub mod factor_expr;
-pub mod program;
-mod program_execution;
-
-#[cfg(test)]
-#[path = "tests/program_execution_tests.rs"]
-mod program_execution_tests;
+pub mod finite_input;
+mod implementation_artifact;
+pub mod native_operators;
+pub mod product;
+pub use implementation_artifact::ImplementationArtifact;

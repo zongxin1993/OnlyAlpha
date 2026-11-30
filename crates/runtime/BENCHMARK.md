@@ -15,7 +15,6 @@
 
 - `cargo bench --frozen --offline -p onlyalpha-runtime --bench retained`（`OA_BENCH_ROUNDS` 默认 3，`OA_BENCH_DIAGNOSTICS=off|detail`）。
 - `cargo bench --frozen --offline -p onlyalpha-runtime --bench recovery`。
-- `cargo bench --frozen --offline -p onlyalpha-runtime --bench finite_backtest`。
 
 输入/元数据准备在计时外；各阶段含其内部复核，每轮核对完整结果摘要一致。原 SQLite 产物已退役，不再作为新基准的隐含输入，也不与旧 SQLite 样本直接比较声称优化。
 
@@ -31,7 +30,7 @@
 
 ## 内存会话口径
 
-`cargo bench -p onlyalpha-runtime --bench recovery -- memory.runtime` 分别量化实际 Session 创建、准入成功、成交 apply、最终对账／结果整理，并比较完整买卖流程在 observability Off／Detail 下的开销。计时外建立前置状态，各观测模式先断言完整经济结果相同；日志关闭收据必须完整且没有丢弃或 I/O 错误。这里的吞吐是经济输入／秒，不能冒充回测 K 线／秒。逐 Bar 的整体执行与输入规模对照由 Runtime 的 [finite_backtest 基准](benches/finite_backtest.rs)维护。
+`cargo bench -p onlyalpha-runtime --bench recovery -- memory.runtime` 分别量化实际 Session 创建、准入成功、成交 apply、最终对账／结果整理，并比较完整买卖流程在 observability Off／Detail 下的开销。计时外建立前置状态，各观测模式先断言完整经济结果相同；日志关闭收据必须完整且没有丢弃或 I/O 错误。这里的吞吐是经济输入／秒，不能冒充回测 K 线／秒。
 
 2026-11-15 固定 onlyalpha-dev、Linux aarch64、Rust 1.99.1、release，冻结源码 `b34f9f2b5663634be469cd43048e448e35774a16a129c906079a2733a9ed98a2`，工件 SHA256 `e7b9d6952eb12ffd1ded1a9668cb542735c8caac3b665a6021f3bed924f09a66`。Criterion 各 10 个样本，原日志与独立进程监控保留在主工作区 `test-results/strategy-research-framework-stage5-performance-final/`。
 

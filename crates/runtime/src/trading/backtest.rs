@@ -8,17 +8,20 @@ use super::{
 use crate::{OnlyAlphaRuntime, ResearchPanel, RunConfiguration};
 use onlyalpha_domain::time::OnlyTimestamp;
 
+mod callback;
 mod finite;
+pub use callback::{
+    BacktestRequest, BoundCallbackBacktest, CallbackBacktestSummary, CallbackBacktestTask,
+    CompletedCallbackBacktest, single_instrument_input_binding, verify_callback_backtest,
+};
 mod inputs;
 mod memory;
 mod memory_venue;
 pub(crate) mod next_open;
 mod playback;
-pub use playback::FiniteBacktestTask;
 pub(crate) mod trading;
-pub use finite::verify_finite_backtest;
-pub use inputs::{Inputs, MarketInput, OpeningInput, Source};
-pub use memory::{CompletedBacktest, ExecutionBinding, FrozenVenue, MemoryRunSpec};
+pub use inputs::{Inputs, MarketInput, OpeningInput, SingleInstrumentReplay, Source};
+pub use memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
 pub use memory_venue::MemoryBacktestVenue;
 pub(crate) use next_open::NextOpenModel;
 pub use next_open::NextOpenPolicy;
@@ -69,6 +72,13 @@ impl<'a> FrozenReplay<'a> {
         }
         panel.verify_content(expected_content)?;
         Ok(Self { panel, next_row: 0 })
+    }
+
+    fn genesis(&self) -> Self {
+        Self {
+            panel: self.panel,
+            next_row: 0,
+        }
     }
 
     /// 最近一次交付的冻结行情时间；读取首条行情前尚未设置。
@@ -139,18 +149,24 @@ impl OnlyAlphaRuntime {
         factors: Vec<NamedFactorExpr>,
         execution: &VirtualExecution<O, V>,
     ) -> Result<super::TradingEngine> {
-        check_scope(configuration, "BACKTEST", execution.scope())?;
-        if configuration.fingerprint() != execution.owner().configuration().fingerprint() {
-            return Err(error("TRADING_TASK_BINDING_MISMATCH"));
-        }
-        if replay.next_row != 0 {
-            return Err(error("TRADING_REPLAY_ALREADY_STARTED"));
-        }
-        execution
-            .venue()
-            .verify_inputs(configuration, replay.panel)?;
+        verify_backtest_ports(replay, configuration, execution)?;
         self.trading_engine(replay.panel.instrument_ids().to_vec(), factors)
     }
+}
+
+fn verify_backtest_ports<O: FiniteEconomicOwner, V: BacktestVenue<O>>(
+    replay: &FrozenReplay<'_>,
+    configuration: &RunConfiguration,
+    execution: &VirtualExecution<O, V>,
+) -> Result<()> {
+    check_scope(configuration, "BACKTEST", execution.scope())?;
+    if configuration.fingerprint() != execution.owner().configuration().fingerprint() {
+        return Err(error("TRADING_TASK_BINDING_MISMATCH"));
+    }
+    if replay.next_row != 0 {
+        return Err(error("TRADING_REPLAY_ALREADY_STARTED"));
+    }
+    execution.venue().verify_inputs(configuration, replay.panel)
 }
 
 #[cfg(test)]
@@ -164,3 +180,7 @@ mod trading_modes;
 #[cfg(test)]
 #[path = "../tests/finite_playback.rs"]
 mod finite_playback;
+
+#[cfg(test)]
+#[path = "../tests/callback_backtest.rs"]
+mod callback_backtest;

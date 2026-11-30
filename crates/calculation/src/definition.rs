@@ -9,10 +9,7 @@ pub struct TypeReference {
 }
 impl TypeReference {
     pub fn new(kind: &str, type_id: &str, semantic_version: &str) -> Result<Self> {
-        member(
-            &json!(kind),
-            &["INDICATOR", "FACTOR", "TARGET", "PREDICATE"],
-        )?;
+        member(&json!(kind), &["INDICATOR", "FACTOR", "TARGET"])?;
         name(&json!(semantic_version))?;
         if type_id.len() > LIMIT
             || !type_id.contains('.')

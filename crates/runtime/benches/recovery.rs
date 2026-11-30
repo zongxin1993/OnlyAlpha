@@ -12,7 +12,15 @@ mod support;
 
 fn memory_owner() -> Session {
     let cfg = RunConfiguration::from_record(support::config()).unwrap();
-    let binding = RunBinding::new(&cfg, &"b".repeat(64), &"c".repeat(64), &"d".repeat(64)).unwrap();
+    let binding = RunBinding::for_callback(
+        &cfg,
+        &"b".repeat(64),
+        &"c".repeat(64),
+        &"d".repeat(64),
+        &"e".repeat(64),
+        &"f".repeat(64),
+    )
+    .unwrap();
     Session::new(&cfg, &binding).unwrap()
 }
 fn memory_apply(owner: &mut Session, input: Value) {

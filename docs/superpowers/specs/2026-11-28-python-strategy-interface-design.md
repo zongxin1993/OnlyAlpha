@@ -1,90 +1,78 @@
 # 单股与截面策略的 Python 接口设计草案
 
-**状态：待评审。** 文中的 Python 名称、返回类型和调用时序是拟议接口。现行架构只接受声明式规则或 WASM 策略；新增 Python 编写入口、扩展策略 WIT 和组合决策能力需要架构决定。本稿供讨论，不改变现行契约或准入条件。[现行策略架构](../../adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) · [策略身份与准入](../../strategy.md)
+**状态为当前作者接口设计。** 策略采用 Python／Rust 回调，JSON 声明式策略链路已退役。Rust 回调、冻结材料、WIT v2 和单标的回调回测已实现。Python 构建服务、正式发布及 SIM／LIVE 接线的待建设内容以第 6 节为准。[策略契约](../../strategy.md)
 
 ## 1. 作者写什么
 
-人在 Web 写 Python，或由 Agent 经正式 API 创建同样的策略草稿。作者声明决策范围、触发条件、所需因子、精确参数，然后实现一个函数。依赖绑定在冻结时解析到不可变版本。因子继续由 Rust 从声明式表达式计算；同一因子可以供多种策略使用。
+人在 Web 写 Python，或由 Agent 经正式 API 创建同样的策略草稿。每份源码定义一个 `Strategy` 子类。作者实现 `on_bar` 或 `on_rebalance`。两个示例都在回调方法上用 `@strategy` 声明决策范围 `scope`、触发事件 `trigger` 和因子依赖 `factors`。具体标的来自运行绑定的投资域。单标的回调对宿主传入的当前标的设置目标数量，多标的回调在本期候选池中选股并返回按标的 ID 索引的目标权重表。宿主按冻结修订选择入口、构造只读上下文并调用回调。依赖绑定在冻结时解析到不可变版本。因子继续由 Rust 从声明式表达式计算；同一因子可以供多种策略使用。
+
+**文件命名。** 入口类使用大驼峰命名，文件名取该类名的 `snake_case` 形式并加 `.py` 后缀。例如，`MovingAverageStrategy` 对应 `moving_average_strategy.py`，`WeeklyMomentumTop10` 对应 `weekly_momentum_top10.py`。按本草案，Web 根据入口类名生成草稿文件名，加载时校验源码中恰有一个策略入口类。文件名用于组织源码；策略身份及运行绑定以第 5 节的冻结修订为准。
 
 **范围由谁一起做决策决定。** 全市场排名可以作为单股策略的一个输入。反过来，即使输入全是逐股收益率，只要多只股票需要竞争同一笔预算、共享换仓名额，就应对整个组合调用一次。
 
 | 接口 | `instrument` 单股决策 | `portfolio` 截面决策 |
 | --- | --- | --- |
 | 调用单位 | 一个触发事件中的一个标的 | 一个调仓事件中的整个策略投资域 |
-| 作者入口 | `on_bar(ctx: InstrumentContext) -> InstrumentDecision` | `on_rebalance(ctx: PortfolioContext) -> PortfolioDecision` |
+| 作者入口 | `on_bar(self, ctx: InstrumentContext) -> InstrumentDecision` | `on_rebalance(self, ctx: PortfolioContext) -> PortfolioDecision` |
 | 因子视图 | `ctx.factors[别名]`，当前标的在该时点的值 | `ctx.universe`，按标的身份有序的只读表，每行含标的和全部已绑定因子 |
 | 交易视图 | 当前标的、该标的的策略持仓与未完结订单、只读账户摘要 | 策略组合的持仓、未完结订单、只读账户摘要，包括已调出投资域但仍持有的标的 |
 | 一次返回 | 维持或设置该标的目标数量 | 维持或提交一份组合目标权重表 |
 
 两类上下文都提供事件时间 `ctx.as_of`、不可变参数 `ctx.params` 和稳定的标的身份。上下文只在本次调用有效。持仓与在途订单按运行绑定的策略组合归属读取，账户摘要反映绑定账户；策略不能把同账户其他策略的仓位当作自己的仓位。跨标的预算由组合策略和经济端处理。
 
-## 2. 单股示例：双均线，目标持仓 100
+### 1.1 首版拟议作者接口
 
-以下两个代码块各代表一份独立策略源文件。`onlyalpha_strategy` 是拟议 SDK。装饰器声明因子别名，Web 草稿绑定页或同一正式 API 将别名映射到精确因子版本。示例中 `fast`、`slow` 分别绑定收盘价的 5 期和 20 期均线，标的与 Bar 周期来自冻结的投资域和行情契约。
+| 能力 | 作者用法与边界 |
+| --- | --- |
+| 1. 策略声明 | 每个 `Strategy` 子类实现一种决策回调。在方法装饰器方案中，冻结时校验显式 `scope` 与回调是否匹配（`instrument` 对应 `on_bar`，`portfolio` 对应 `on_rebalance`），并核对触发规则、方法签名与因子绑定。 |
+| 2. 类型化参数 | `Parameter(default, minimum, maximum)` 声明整数或精确十进制及闭区间。冻结时核对参数名、类型和范围，填入默认值；回调从 `ctx.params[name]` 读取冻结值。 |
+| 3. 因子依赖 | `factors` 声明本地别名，绑定页或 API 将每个别名映射到一个不可变因子版本。别名重复、缺少绑定或依赖不可读时拒绝冻结。 |
+| 4. 单股入口 | `on_bar(self, ctx: InstrumentContext) -> InstrumentDecision` 每个适用标的调用一次，可读取已完成截面计算的因子。 |
+| 5. 截面入口 | `on_rebalance(self, ctx: PortfolioContext) -> PortfolioDecision` 每个调仓事件对整个策略组合调用一次，可在标的之间分配同一笔预算。 |
+| 6. 决策时点 | `ctx.as_of`、`ctx.visible_until` 使用 Unix 纳秒，`ctx.calendar_version` 和 `ctx.trigger` 标识日历与触发；宿主按第 4 节封闭输入。 |
+| 7. 当前标的与候选 | 单股用 `ctx.instrument`；组合遍历 `ctx.universe.rows`，各行含规范标的 ID 和因子值。原持仓可能已离开本期候选集。 |
+| 8. 缺值 | 单股 `ctx.factors[alias]` 或候选行 `row.factors[alias]` 返回精确数值或 `None`。从同一视图的 `missing_reasons` 查预热或缺观测；未声明的键访问失败。 |
+| 9. 排名与筛选 | `ctx.universe.rank_by(...)` 显式指定方向、缺值政策与同分裁决，返回稳定的 ID 序列。可按行字段筛选或对排名切片 `[:k]`。 |
+| 10. 策略持仓 | `ctx.position` 表示当前标的已确认的归属仓位；组合的 `ctx.portfolio.positions` 覆盖全部归属持仓，`long_instrument_ids` 给出多头名单。 |
+| 11. 账户与权益 | `ctx.account.cash_available` 和 `total_equity` 属于绑定账户。权重换算使用 `ctx.portfolio.allocatable_equity`，共享账户下二者可能不同。 |
+| 12. 未完结订单 | 单股读 `ctx.open_orders`，组合读 `ctx.portfolio.open_orders` 或 `has_unresolved_orders`。每项可读原命令、方向、状态、已确证成交和可空剩余量；部分成交、待撤及未知均保留。 |
+| 13. 单股目标 | `ctx.hold(reason=...)` 维持；`ctx.target_quantity(q, reason=...)` 设置目标总数量，首版只做多，零表示目标清仓。 |
+| 14. 组合目标 | `ctx.hold_portfolio(reason=...)` 维持；`ctx.target_weights(weights, unlisted="target_zero", reason=...)` 返回整份目标。权重和最多为 1，剩余部分留现金。 |
+| 15. 原因、数值与错误 | 正常决策携带稳定的 `reason` 供预览及复核。`decimal("0.05")` 精确表示 5%；未声明键、非法参数或输出、回调异常均使整次决策失败。SDK 用 `KeyError` 报告未声明键，用 `StrategyContractError` 报告契约错误，宿主另行报告资源超限。 |
 
-```python
-from onlyalpha_strategy import InstrumentContext, InstrumentDecision, strategy
+### 1.2 扩展与宿主职责
 
+| 后续扩展 | 开放前需定义的行为 |
+| --- | --- |
+| 订单与成交回调 | 明确成交、拒单、撤单事件的来源、顺序和重复交付语义。 |
+| 生命周期与私有状态 | 定义启动、快照、恢复及状态版本，恢复后从原输入位置继续。 |
+| Tick、报价与历史窗口 | 声明所需数据、预热范围、可见截止和资源上限。 |
+| 投资域变化通知 | 为成分生效与交付定义时序，保留对已调出持仓的管理。 |
+| 订单级控制 | 为限价、撤单和替换定义命令身份、因果关联及未知结果处理。 |
 
-@strategy(scope="instrument", trigger="bar_close", factors=("fast", "slow"))
-def on_bar(ctx: InstrumentContext) -> InstrumentDecision:
-    fast = ctx.factors["fast"]
-    slow = ctx.factors["slow"]
-    if fast is None or slow is None:
-        return ctx.hold(reason="WARMUP_OR_MISSING")
-    if fast > slow:
-        return ctx.target_quantity(100, reason="FAST_ABOVE_SLOW")
-    if fast < slow:
-        return ctx.target_quantity(0, reason="FAST_BELOW_SLOW")
-    return ctx.hold(reason="EQUAL_AVERAGES")
-```
+宿主承担四项工作。① Web 和正式 API 保存草稿，校验入口、参数与依赖，将诊断定位到源码行。② 构建和冻结服务绑定源码、工具链、工件及语义修订，Rust 按指定版本加载。③ Web 预览展示本次输入截止、缺值、原持仓、目标和原因，预览不触发派单。④ Rust 核对归属、换算目标、逐单准入、记录派发和恢复证据。上述服务尚待建设。
 
-这里的 `100` 是目标总持仓。已有 60、另有已确认仍有效的买单 40 时，目标已被覆盖，本次新增量为 0。原派单结果未知时，经济与执行端按原命令对账，暂停依赖该未知数量的新增风险。目标仅在本次决策生效；`hold` 不新增命令，也不补发上一次被拒订单。`target_quantity(0)` 遇到相反方向的在途买单时，执行端须关联原单撤单，等待最终撤单和途中成交确证。例如原有 60、撤单期间又成交 10，重新核对后按 70 计算可卖量。结果未知时保持观察、撤单和对账，缺证的新增派发暂停。现有 `OrderIntent` 只表达新单；支撑这个目标语义还需要执行端的撤单协调与可恢复记录。
+接口取舍参考了 NautilusTrader 的 Python 策略与配置分离、Backtrader 的目标仓位与在途订单、Qlib 的 Top-K 轮换与权重换算、LEAN 的组合构建与执行分工，以及 ta4j 的规则组合与预热。OnlyAlpha 的冻结身份、事实归属和恢复语义沿用本工程正式契约。
 
-## 3. 截面示例：每周选 20 只，等权，最多替换 3 只
+## 2. 单标的示例：双均线目标持仓
 
-示例采用多头股票组合，`momentum` 绑定一个确定版本的动量因子。每周最后一个交易日收盘后触发。候选少于 20、已有超过 20 个多头，或调仓时尚有未完结订单，本例选择整批维持。非投资域持仓、因子缺值的持仓仍计入原持仓数和替换预算。首次从空仓建仓、给未满 20 只的组合补足空位，不计入“替换”。
+作者从 `onlyalpha_strategy` 导入 `Strategy`，声明 `fast` 和 `slow` 两个因子别名，并在冻结时分别绑定 5 期、20 期收盘价均线的版本以及精确十进制参数 `target_quantity`。每根 Bar 收盘时，宿主调用 `on_bar(self, ctx)`。快线高于慢线时，策略读取该参数作为目标总持仓。快线低于慢线时目标为 0，任一均线缺值或两线相等时维持。投资域由运行配置指定，每次 `ctx.target_quantity(...)` 作用于本次 `ctx.instrument`。[Python 双均线策略](../../../examples/strategy/moving_average_strategy.py) · [Rust 双均线策略](../../../examples/strategy/moving_average_strategy.rs)
 
-```python
-from onlyalpha_strategy import PortfolioContext, PortfolioDecision, decimal, strategy
+例如冻结参数 `target_quantity` 为 `100` 时，已有 60、另有已确认仍有效的买单 40，目标已被覆盖，本次新增量为 0。原派单结果未知时，经济与执行端按原命令对账，暂停依赖该未知数量的新增风险。目标仅在本次决策生效；`hold` 不新增命令，也不补发上一次被拒订单。`target_quantity(0)` 遇到相反方向的在途买单时，执行端须关联原单撤单，等待最终撤单和途中成交确证。例如原有 60、撤单期间又成交 10，重新核对后按 70 计算可卖量。结果未知时保持观察、撤单和对账，缺证的新增派发暂停。现有 `OrderIntent` 只表达新单；支撑这个目标语义还需要执行端的撤单协调与可恢复记录。
 
+## 3. 多标的示例：每周选动量前十，等权持有
 
-@strategy(scope="portfolio", trigger="weekly_close", factors=("momentum",))
-def on_rebalance(ctx: PortfolioContext) -> PortfolioDecision:
-    k, max_replacements = 20, 3
-    if ctx.portfolio.has_unresolved_orders:
-        return ctx.hold_portfolio(reason="ORDERS_PENDING")
+运行时绑定投资域及其成分规则。每周最后一个交易日收盘后，宿主把当期有资格的候选标的和已绑定的 `momentum` 因子值放进 `ctx.universe`，对整个组合调用一次 `on_rebalance`。策略按动量降序排名，排除缺值，同分时按规范标的 ID 升序。排名前十的 ID 就是本周目标标的，它们在 `weights` 表里各对应 10% 的策略可分配权益。[Python 动量前十策略](../../../examples/strategy/weekly_momentum_top10.py) · [Rust 动量前十策略](../../../examples/strategy/weekly_momentum_top10.rs)
 
-    # 返回有值的标的 ID；同分按规范标的 ID 升序。
-    ranked = ctx.universe.rank_by("momentum", descending=True,
-                                  missing="exclude", tie_break="instrument_id")
-    held = ctx.portfolio.long_instrument_ids  # 稳定排序，包含已离开投资域的持仓
-    if len(ranked) < k or len(held) > k:
-        return ctx.hold_portfolio(reason="PORTFOLIO_OR_COVERAGE_LIMIT")
-
-    rank = {symbol: i for i, symbol in enumerate(ranked)}
-    preferred = ranked[:k]
-    # 先替换无排名持仓，再替换排名靠后的持仓，同级按标的 ID。
-    outsiders = sorted((s for s in held if s not in preferred),
-                       key=lambda s: (-rank.get(s, len(ranked)), s))
-    removed = outsiders[:max_replacements]
-    selected = [s for s in held if s not in removed]
-    additions = [s for s in preferred if s not in selected]
-    selected.extend(additions[:k - len(selected)])
-
-    weights = {s: decimal("0.05") for s in sorted(selected)}
-    return ctx.target_weights(weights, unlisted="target_zero", reason="WEEKLY_ROTATION")
-```
-
-例如原组合已满，前 20 名有 8 只新股票，本周提出移出优先级最低的 3 只、移入排名最靠前的 3 只的目标，另外 17 只保留在目标名单内。部分成交、拒绝或冻结可能让实际持仓偏离目标；若需将实际持股数硬性限制在 20 以内，经济端必须等相应退出获得确证才能准入占用该名额的新买单。**最多替换 3 只约束的是成员更换次数。** 保留标的回到 5% 也可能产生交易；金额换手率上限是另外一种约束。若持仓已离开投资域但受替换上限影响而暂时保留，目标换算只能使用有效的估值和交易资格。首版建议对域外或不可增持的保留标的禁止新增敞口，记录目标与可执行量的差异；是否能减持交给市场规则与风控。
+本策略有未完结订单或有效候选不足十只时，整批维持。提交目标表时，`unlisted="target_zero"` 将本策略组合中未列入表的标的目标设为零。持仓能否调到目标仍取决于估值、市场规则、风控和成交确证。
 
 ## 4. 输入、时间与返回值
 
 - **时点与截面。** 冻结交易日历、时区、周期和可见性截止规则。`weekly_close` 指该日历每周最后一个交易日的收盘决策。首版沿用固定行情标的全集和因子状态宽度，准入时覆盖候选及全部需管理的原持仓；运行中可变的候选资格来自截至当时可见的冻结成分规则与生效记录。排名集合按该期资格筛选，行情全集继续推进和估值，包括被调出的持仓。新成分必须已在全集内预热，重新入选沿用同一因子历史；全集外新增标的需重新绑定运行。截面算子的排名／标准化也须按相应声明的有效成员掩码处理，此能力需要实现并验证。无有效估值时阻止依赖该估值的整批权重换算，保留风险处置路径。
 - **周触发。** 用交易日历版本、逻辑交易周和决策范围定位唯一的计划收盘事件。宿主记录事件时间截止和交付水位，即使末根 Bar 缺失也按冻结缺值政策处理；全周无交易日不触发，截止证据不足则记录阻塞。之后收到的补数不产生第二次周调仓。宿主在同一截止点生成因子表、交易状态和估值。横截面因子也完成后才调用单股策略。多市场若没有已定义的联合日历和对齐规则，不接受该运行配置。
 - **缺数与迟到。** 投资域内的标的即使缺观测也保留行，可空因子以 `None` 呈现。因子缺值、无持仓和未知账户状态分别表示。缺少必需的账户或组合归属证据时阻止本次风险增加。迟到或修订数据不得静默改写已封闭决策。回测用相同可见性规则；缺乏到达顺序或截止证据时，须标明可提供的重放证据范围。
-- **类型。** 价格、数量、权重和参与决策的非整数参数采用确定性的精确十进制；示例的 `decimal("0.05")` 表示精确的 5%。声明外的因子、参数或上下文字段返回契约错误。SDK 冻结精度、除法与舍入政策，禁止依赖本机浮点或可变的进程级数值上下文。跨 WIT 按规范十进制字符串无损转换；溢出、除零和超出领域精度的输出拒绝整次决策。标的 ID 跨 Python 与 Rust 按同一规范顺序比较。
-- **维持、清仓和失败。** `hold_portfolio()` 与单股 `hold` 相同，保留现有在途订单，本次不发新命令，也不补发已拒订单。`target_weights` 的 `unlisted` 必须显式指定；本例的 `target_zero` 只覆盖本策略组合，包含此前持有或尚有相关在途命令的标的。空表加 `target_zero` 表示全部目标为零。函数异常、超预算和非法返回是失败，不能解释成维持、空表或清仓。
+- **类型。** 价格、数量、权重和参与决策的非整数参数采用确定性的精确十进制；示例的 `decimal("0.10")` 表示精确的 10%。声明外的因子、参数或上下文字段返回契约错误。SDK 冻结精度、除法与舍入政策，禁止依赖本机浮点或可变的进程级数值上下文。跨 WIT 按规范十进制字符串无损转换；溢出、除零和超出领域精度的输出拒绝整次决策。标的 ID 跨 Python 与 Rust 按同一规范顺序比较。
+- **维持、清仓和失败。** `hold_portfolio()` 与单股 `hold` 相同，保留现有在途订单，本次不发新命令，也不补发已拒订单。`target_weights` 的 `unlisted` 必须显式指定；本例的 `target_zero` 只覆盖本策略组合，包含此前持有或尚有相关在途命令的标的。宿主先校验原始目标行的数量、标的资格、唯一性及权重，再去掉合法的零权重行。对合格标的，显式填零与省略等价。空表加 `target_zero` 表示全部目标为零。函数异常、超预算和非法返回是失败，不能解释成维持、空表或清仓。
 - **目标换算。** 首版建议只接受多头、无杠杆目标，权重和小于等于 1，余量为现金。组合／账户和执行模块分别提供有归属的权益、估值与在途事实。策略适配层核对整批目标的结构、归属和权重上限，按冻结的估值、取整和订单政策生成规范化 `OrderIntent`。具体市场数量规则由对应插件给出。[经济端口](../../../crates/runtime/src/trading/execution.rs) 拥有资金预留与逐单准入；不同策略共享账户时按已生效的预留计算可用资金。依赖卖出所得的买单只使用已确证可用的资金，卖单拒绝、部分成交或结果未知时，记录相应买单的未准入或受限数量。
 
 ## 5. 身份、确定性与 Rust 执行
@@ -101,9 +89,10 @@ def on_rebalance(ctx: PortfolioContext) -> PortfolioDecision:
 | 已有能力 | 拟议改动及仍缺少的证据 |
 | --- | --- |
 | [`TradingEngine` 与逐标的 `StrategyPort`](../../../crates/runtime/src/trading.rs) 已持有截面因子矩阵，每个截面读取一次账户快照 | 在相同矩阵与快照上按范围派发；补充组合归属、在途命令、可分配权益和时点证据，确认由对应事实 owner 提供。 |
-| [策略 WIT v1](../../../contracts/wasm/v1/onlyalpha-plugin.wit) 接收命名因子、只读账户和参数；[WASM 宿主](../../../crates/wasm-host/src/strategy_plugin.rs) 每次隔离调用 | 设计版本化 WIT，显式传入当前标的或整个组合截面；明确目标到意图的适配和证据归属。验证 Python 构建产物与真实预算。 |
-| [端口回测](../../../crates/runtime/src/trading/backtest.rs)、[SIM](../../../crates/runtime/src/trading/sim.rs)、[LIVE](../../../crates/runtime/src/trading/live.rs) 支持注入策略；[默认有限回测](../../../crates/runtime/src/trading/backtest/playback.rs) 核对冻结 `Executor` 且限定单标的 | 统一不可变修订的加载路径。组合回测还需多标的估值、批次准入、信号回执与结果复核；逐点因子一致只证明因子计算。 |
+| [WIT v2 回调](../../../contracts/wasm/v2/onlyalpha-strategy.wit) 接收单标的或组合截面，[WASM 宿主](../../../crates/wasm-host/src/callback_plugin.rs) 在装载时核对定义、宿主执行契约版本、完整资源预算及组件，每次使用独立 Store | 接入目标到意图的适配和运行证据。由 Run 所有者留存并核验执行绑定，验证 Python 构建产物与实际预算。 |
+| [`onlyalpha-strategy::freeze`](../../../crates/strategy/src/freeze.rs) 从精确作者修订、构建和因子证据准备冻结材料，并通过 WASM 宿主复核原定义、来源和预算。 | 正式发布需要由 Freeze 命令的归属方取得原始证据并提交正式修订，保留原命令及精确关联。 |
+| [单标的回调回测](../../../crates/runtime/src/trading/backtest/callback.rs) 通过 Rust 库公开接口装配冻结回调、因子和原始 Bar，按下一开盘模拟成交并复核结果。[公共回调适配](../../../crates/runtime/src/trading/callback.rs) 负责冻结因子绑定、上下文及目标数量换算。 | 正式作业仍需从 Freeze 和 Run 核验正式修订、回调定义及实际工件的关联。SIM／LIVE 的冻结回调接线及三模式一致性需验证；组合回测还需多标的估值、批次准入和结果复核。 |
 
-建议评审优先决定三件事：是否将 Python 正式纳入策略编写入口；首版是否接受上述无私有状态、只做多、目标数量／权重的范围；是否将两种范围共同纳入默认有限回测。若接受，再在正式 ADR 与对应公开契约中定稿。
+Python 与 Rust 采用同一回调作者接口。当前有限回测支持单标的、无私有状态的只做多目标数量策略。组合权重回测、Python 构建服务和正式作业发布需继续补齐实现及证据。
 
-评审时可用以下场景核对语义：同根行情重复投递、买单未成交时连续触发、双均线预热缺值、周末遇休市、排名第 20/21 名同分、原持仓调出投资域、候选不足时整批维持、空表显式清仓，以及部分派单后重启。各模式对相同事实前缀应产生相同的规范化决策；场所成交不同应作为新的外部输入保留。
+评审时可用以下场景核对语义：同根行情重复投递、买单未成交时连续触发、双均线预热缺值、周末遇休市、排名第 10/11 名同分、原持仓调出投资域、候选不足时整批维持、空表显式清仓，以及部分派单后重启。各模式对相同事实前缀应产生相同的规范化决策；场所成交不同应作为新的外部输入保留。

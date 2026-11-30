@@ -9,12 +9,12 @@ atomic migration; this document does not claim that target paths or release guar
 ```text
 Cargo.toml / Cargo.lock                 one root workspace and development lock
 crates/                                 one directory per reusable Rust library
-  domain/  predicates/  clock/  event/  calculation/  strategy/
+  domain/  clock/  event/  calculation/  strategy/
   market-data/                          pipeline, state and delivery
   market-data-construction/             independent construction rules
   order/  position/  account/  strategy-ledger/  risk/
   fee/  settlement/  margin/  broker/  broker-virtual/  execution/
-  integration-contract/  metadata-json/  calculation-bridge/  runtime/
+  integration-contract/  metadata-json/  runtime/
   operators/  indicators/              pure Rust libraries (target placement)
 packages/
   frontend/                            official Web UI
@@ -91,7 +91,6 @@ subject to their original contracts. AGENTS.md §2 governs execution and accepta
 | Execution | Pure planning and ordered commit/recovery coordination through owning ports; no concrete persistence/venue driver |
 | Integration and metadata libraries | Shared SPI, exact normalization/fingerprints; never depend on Product business |
 | Runtime | The sole abstract facade `OnlyAlphaRuntime`: research vector engine, unified Backtest/SIM/LIVE event engine, deterministic snapshot/replay and typed ports; no HTTP, authentication, storage driver or Product admission |
-| Calculation bridge | Generated Gateway bindings and reusable adapters; the Python algorithm client and old protocol bindings retire with ADR 0152 |
 | Plugins | Concrete external rules and algorithms through public contracts; no backend-internal dependency |
 
 Calculation parameters, graph, registry and recovery remain internal modules of Calculation. Allocation/reservations/valuation
@@ -129,11 +128,11 @@ termination, child failures and interrupted durable boundaries. Role/permission 
 
 前端位于 `packages/frontend`，交易语义归 [Runtime](../crates/runtime/README.md)。冻结回放通过 `OnlyAlphaRuntime::backtest` 进入同一交易主循环。行情、因子、策略和经济组件按各自公开接口装配。
 
-网关协议定义位于 `contracts/gateway/`，Rust 绑定归 `crates/calculation-bridge`。旧 Backend 的服务端、Worker、Python SDK 和随包资源已退役。正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
+旧 Backend 的服务端、私有算法客户端、Python SDK、随包资源和 Gateway v1 协议已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
 Use one authoritative dependency description per actual installation closure; package metadata and deployment
 must agree. Do not resolve latest packages on startup or use the host venv/node_modules as container dependencies.
 
-不可变因子版本以声明式表达式加载，策略版本可采用声明式规则或 WASM 工件。正式运行通过工件、Catalog 和 Runtime Generation 契约绑定所用版本。使用已注册算子的表达式可以在同一进程加载。
+不可变因子版本以声明式表达式加载，策略版本绑定 Python／Rust 回调的 WASM 工件或受信任 Rust 原生入口。正式运行通过工件、Catalog 和 Runtime Generation 契约绑定所用版本。使用已注册算子的表达式可以在同一进程加载。
 
 Changing bundled
 plugin or executor content requires the owning release. No algorithm child may own backend Product stores, Commands,
@@ -170,7 +169,7 @@ declare a module migrated or authorize deletion by directory name.
 禁止以二进制浮点或运算重排改变结果，也不得据此修改资金、数量或 Ledger 的所属精度。截面算子要求调用方证明同一
 事件时刻的完整规范平面，时间序列不能冒充截面。
 
-已注册算子的定义、实现清单与执行工件绑定见[计算桥](../crates/calculation-bridge/README.md)。正式运行必须核实宿主提供的工件身份。旧 Python AST 因子接口的历史背景见 [factor-program.md](factor-program.md)。
+已注册算子的定义、实现清单与执行工件绑定见[计算库](../crates/calculation/README.md#原生计算适配器)。正式运行必须核实宿主提供的工件身份。旧 Python AST 因子接口的历史背景见 [factor-program.md](factor-program.md)。
 
 ## Research／回测存储与信号边界演进
 

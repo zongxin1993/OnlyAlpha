@@ -132,6 +132,7 @@ fn validate_usdm(input: &RawValue, _: usize) -> Result<(), Error> {
     Ok(())
 }
 
+pub mod spot_archive;
 pub mod spot_rest;
 
 pub mod spot_normalize;

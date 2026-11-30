@@ -21,6 +21,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel,
     identifiers::OnlyInstrumentId,
     market::OnlyBar,
+    numeric::OnlyDecimal,
     value::{OnlyMoney, OnlyPrice},
 };
 use plan::err;
@@ -28,6 +29,95 @@ use serde_json::{Value, json};
 use venue::State;
 
 pub const IMPLEMENTATION_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct NextOpenBroker {
+    scope: Scope,
+    artifact: String,
+    initial_cash: OnlyMoney,
+    settings: Value,
+    source: String,
+}
+
+impl NextOpenBroker {
+    pub fn new(
+        scope: Scope,
+        artifact: &str,
+        initial_cash: OnlyMoney,
+        buy_multiplier: OnlyDecimal,
+        sell_multiplier: OnlyDecimal,
+    ) -> Result<Self, Error> {
+        let multiplier = |amount: &OnlyDecimal| {
+            amount
+                .to_bounded_plain_string(36, 18)
+                .ok_or_else(|| err("VIRTUAL_OPEN_MULTIPLIER"))
+        };
+        let settings = json!({"matching":{
+            "type":"NEXT_OPEN_LONG_ONLY_V1",
+            "buy_multiplier":multiplier(&buy_multiplier)?,
+            "sell_multiplier":multiplier(&sell_multiplier)?,
+        }});
+        projection::Projection::new(&initial_cash)?;
+        let precision = initial_cash.currency().precision();
+        let quantum = format!("1E-{precision}")
+            .parse()
+            .map_err(|_| err("VIRTUAL_CASH"))?;
+        let amount = onlyalpha_domain::numeric::only_quantize(initial_cash.amount(), &quantum)
+            .map_err(|_| err("VIRTUAL_CASH"))?;
+        let initial_cash = OnlyMoney::new(amount, initial_cash.currency().clone())
+            .map_err(|_| err("VIRTUAL_CASH"))?;
+        let (_, binding) = broker_binding(&scope, artifact, &initial_cash, &settings)?;
+        Ok(Self {
+            scope,
+            artifact: artifact.into(),
+            initial_cash,
+            settings,
+            source: digest(&binding),
+        })
+    }
+
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    pub fn artifact(&self) -> &str {
+        &self.artifact
+    }
+    pub fn initial_cash(&self) -> &OnlyMoney {
+        &self.initial_cash
+    }
+    pub fn settings(&self) -> &Value {
+        &self.settings
+    }
+    pub fn source_fingerprint(&self) -> &str {
+        &self.source
+    }
+}
+
+fn broker_binding(
+    scope: &Scope,
+    artifact_sha256: &str,
+    cash: &OnlyMoney,
+    extensions: &Value,
+) -> Result<(Config, Value), Error> {
+    let scope = scope.record();
+    if scope["runtime_kind"] == "LIVE" {
+        return Err(err("VIRTUAL_LIVE_FORBIDDEN"));
+    }
+    if artifact_sha256.len() != 64
+        || !artifact_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(err("VIRTUAL_ARTIFACT_DIGEST"));
+    }
+    let config = Config::parse(extensions)?;
+    if config.next_open.is_some() && scope["runtime_kind"] != "BACKTEST" {
+        return Err(err("VIRTUAL_OPEN_REQUIRES_BACKTEST"));
+    }
+    let binding = json!({"implementation":"rust","plugin_id":"virtual","release_id":"libs",
+        "version":IMPLEMENTATION_VERSION,"artifact_sha256":artifact_sha256,"scope":scope,
+        "initial_cash":cash.to_record(),"configuration":config.record});
+    Ok((config, binding))
+}
 
 /// 原始有序输入与导出检查点由调用方持久化。实例只处理一个 BACKTEST/SIM Scope。
 pub struct VirtualBroker {
@@ -46,23 +136,7 @@ impl VirtualBroker {
         initial_cash: OnlyMoney,
         extensions: &Value,
     ) -> Result<Self, Error> {
-        if scope.record()["runtime_kind"] == "LIVE" {
-            return Err(err("VIRTUAL_LIVE_FORBIDDEN"));
-        }
-        if artifact_sha256.len() != 64
-            || !artifact_sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(err("VIRTUAL_ARTIFACT_DIGEST"));
-        }
-        let config = Config::parse(extensions)?;
-        if config.next_open.is_some() && scope.record()["runtime_kind"] != "BACKTEST" {
-            return Err(err("VIRTUAL_OPEN_REQUIRES_BACKTEST"));
-        }
-        let binding = json!({"implementation":"rust","plugin_id":"virtual","release_id":"libs",
-            "version":IMPLEMENTATION_VERSION,"artifact_sha256":artifact_sha256,"scope":scope.record(),
-            "initial_cash":initial_cash.to_record(),"configuration":config.record});
+        let (config, binding) = broker_binding(&scope, artifact_sha256, &initial_cash, extensions)?;
         Ok(Self {
             scope,
             binding,
