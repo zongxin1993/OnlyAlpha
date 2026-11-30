@@ -1,5 +1,7 @@
 # Boolean and UTF-8 string Predicate equality
 
+> 历史参考。本文对应的 JSON 策略谓词执行链路已退役，当前作者与执行边界见[策略契约](strategy.md)。
+
 This Contract describes the existing semantic-version `1` types
 `onlyalpha.predicate.internal.compare.<op>.<family>.<layout>`, where `op` is exactly `eq` or `ne`, `family` is exactly `boolean`
 or `string`, and `layout` is exactly `refs` or `literal`. These eight registered types are separate from the Boolean logical/terminal

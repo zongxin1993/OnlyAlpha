@@ -1,40 +1,45 @@
-#[path = "support/memory_signal.rs"]
-mod signal_support;
+#[path = "support/bar.rs"]
+mod bar_support;
 #[path = "support/memory_run.rs"]
 mod support;
 use onlyalpha_runtime::{
     OnlyAlphaRuntime,
-    trading::backtest::{CompletedBacktest, FrozenReplay, verify_finite_backtest},
+    trading::backtest::{CompletedCallbackBacktest, verify_callback_backtest},
 };
 
-fn run(cash: &str, denied: bool) -> CompletedBacktest {
-    support::run_prices(
+fn run(cash: &str, denied: bool) -> CompletedCallbackBacktest {
+    support::parts(
         cash,
         denied,
         &["1.00", "3.00", "5.00", "1.00", "0.50", "2.00", "1.00"],
     )
+    .run()
+    .unwrap()
 }
 #[test]
-fn complete_memory_trade_path_shares_uncensored_signals_and_preserves_hand_calculated_economics() {
+fn callback_trade_path_preserves_hand_calculated_economics() {
     let completed = run("100.00", false);
-    let bars = ["1.00", "3.00", "5.00", "1.00", "0.50", "2.00", "1.00"]
-        .iter()
-        .enumerate()
-        .map(|(i, p)| signal_support::bar(i as u64 + 1, p))
-        .collect();
-    let research = onlyalpha_strategy::ResearchRun::new(signal_support::executor(), bars)
-        .unwrap()
-        .run()
-        .unwrap();
-    assert_eq!(completed.raw_signals(), research.signals());
     assert_eq!(
-        completed.economic_result()["final_account"]["cash"],
+        completed.session().economic_result()["final_account"]["cash"],
         "102.00"
     );
-    assert_eq!(completed.economic_result()["final_account"]["fees"], "2.00");
-    assert_eq!(completed.economic_result()["execution"]["trade_count"], 2);
+    assert_eq!(
+        completed.session().economic_result()["final_account"]["fees"],
+        "2.00"
+    );
+    assert_eq!(
+        completed.session().economic_result()["execution"]["trade_count"],
+        2
+    );
     assert_eq!(completed.close_curve().len(), 6);
-    assert_eq!(completed.source_rows(), 7);
+    assert_eq!(
+        completed
+            .execution_facts()
+            .iter()
+            .filter(|row| row["family"] == "BAR")
+            .count(),
+        7
+    );
     assert_eq!(completed.baseline()["final_equity"], "91.00");
     assert!(
         completed
@@ -44,11 +49,17 @@ fn complete_memory_trade_path_shares_uncensored_signals_and_preserves_hand_calcu
     );
 }
 #[test]
-fn real_model_rejection_and_account_risk_rejection_preserve_raw_signals_without_fake_trades() {
+fn model_and_account_rejections_preserve_callback_decisions_without_fake_trades() {
     for (cash, model_denied) in [("100.00", true), ("1.00", false)] {
         let result = run(cash, model_denied);
-        assert_eq!(result.economic_result()["execution"]["trade_count"], 0);
-        assert_eq!(result.economic_result()["execution"]["order_count"], 0);
+        assert_eq!(
+            result.session().economic_result()["execution"]["trade_count"],
+            0
+        );
+        assert_eq!(
+            result.session().economic_result()["execution"]["order_count"],
+            0
+        );
         assert!(
             result
                 .venue()
@@ -56,12 +67,15 @@ fn real_model_rejection_and_account_risk_rejection_preserve_raw_signals_without_
                 .iter()
                 .all(|row| row.record()["action"]["kind"] != "COMMAND")
         );
-        assert_eq!(result.economic_result()["final_account"]["cash"], cash);
+        assert_eq!(
+            result.session().economic_result()["final_account"]["cash"],
+            cash
+        );
         assert!(
             result
-                .raw_signals()
+                .execution_facts()
                 .iter()
-                .any(|s| s["decision"]["entry"] == true)
+                .any(|s| s["body"]["policy"]["signal"]["side"] == "BUY")
         );
         assert!(
             result
@@ -78,7 +92,7 @@ fn retained_memory_result_checks_complete_events_curve_and_baseline() {
 
     let prices = ["1.00", "3.00", "5.00", "1.00", "0.50", "2.00", "1.00"];
     for (cash, model_denied) in [("100.00", false), ("100.00", true), ("1.00", false)] {
-        let fixture = support::parts(cash, model_denied, &prices, signal_support::executor());
+        let fixture = support::parts(cash, model_denied, &prices);
         let inputs = fixture.inputs.clone();
         let settings = fixture.spec.policy_settings.clone();
         let initial_ns = fixture.spec.initial_ns;
@@ -87,10 +101,10 @@ fn retained_memory_result_checks_complete_events_curve_and_baseline() {
             denied: model_denied,
         };
         let result = fixture.run().unwrap();
-        let economic = result.economic_result();
+        let economic = result.session().economic_result();
         let verified = verify_finite_backtest_result(
             economic,
-            result.account_checkpoint(),
+            result.session().account_checkpoint(),
             &settings["execution"],
             &"b".repeat(64),
             &inputs.fingerprint(),
@@ -104,21 +118,17 @@ fn retained_memory_result_checks_complete_events_curve_and_baseline() {
         .unwrap();
         let check_economic =
             |facts: &[Value], curve: &[Value], baseline: &Value, economic: &Value| {
-                verify_finite_backtest(
-                    &inputs,
-                    result.execution_binding(),
+                verify_callback_backtest(
+                    &fixture.request(),
                     &policy,
-                    result.program(),
-                    result.raw_signals(),
-                    result.signal_receipts(),
-                    result.signal_checkpoint(),
+                    result.execution_binding(),
+                    result.binding(),
                     &facts.iter().collect::<Vec<_>>(),
                     &curve.iter().collect::<Vec<_>>(),
                     economic,
                     verified.equity_points(),
                     baseline,
                     result.venue(),
-                    result.binding(),
                 )
             };
         let facts = result.execution_facts();
@@ -148,25 +158,21 @@ fn retained_memory_result_checks_complete_events_curve_and_baseline() {
                     denied: false,
                 };
                 assert_eq!(
-                    verify_finite_backtest(
-                        &inputs,
-                        result.execution_binding(),
+                    verify_callback_backtest(
+                        &fixture.request(),
                         &accepting,
-                        result.program(),
-                        result.raw_signals(),
-                        result.signal_receipts(),
-                        result.signal_checkpoint(),
+                        result.execution_binding(),
+                        result.binding(),
                         &facts.iter().collect::<Vec<_>>(),
                         &curve.iter().collect::<Vec<_>>(),
                         economic,
                         verified.equity_points(),
                         baseline,
                         result.venue(),
-                        result.binding(),
                     )
                     .unwrap_err()
                     .0,
-                    "BACKTEST_REPLAY_FINITE_RUN_BINDING"
+                    "BACKTEST_REPLAY_CALLBACK_RUN_BINDING"
                 );
             } else {
                 assert_eq!(opening["reason"], "INSUFFICIENT_FUNDS");
@@ -273,12 +279,7 @@ fn retained_closed_cycle_count_excludes_reopened_position_until_it_closes() {
         "1.00",
     ];
     for (bar_count, trades, cycles) in [(9, 3, 1), (12, 4, 2)] {
-        let fixture = support::parts(
-            "100.00",
-            false,
-            &prices[..bar_count],
-            signal_support::executor(),
-        );
+        let fixture = support::parts("100.00", false, &prices[..bar_count]);
         let initial_ns = fixture.spec.initial_ns;
         let final_ns = fixture.spec.policy_settings["policy"]["end_ns"]
             .as_str()
@@ -297,8 +298,8 @@ fn retained_closed_cycle_count_excludes_reopened_position_until_it_closes() {
             trades
         );
         let verified = verify_finite_backtest_result(
-            completed.economic_result(),
-            completed.account_checkpoint(),
+            completed.session().economic_result(),
+            completed.session().account_checkpoint(),
             &configuration,
             &"b".repeat(64),
             &input_pin,
@@ -306,7 +307,6 @@ fn retained_closed_cycle_count_excludes_reopened_position_until_it_closes() {
             final_ns,
         )
         .unwrap();
-        assert_eq!(completed.closed_cycle_count().unwrap(), cycles);
         assert_eq!(verified.closed_cycles()["cluster"], cycles);
     }
 }
@@ -315,23 +315,10 @@ fn retained_closed_cycle_count_excludes_reopened_position_until_it_closes() {
 fn missing_input_consumption_or_cancelled_work_cannot_produce_a_completed_backtest() {
     let prices = ["1.00", "3.00", "5.00", "1.00", "0.50", "2.00", "1.00"];
     for interrupt in [false, true] {
-        let fixture = support::parts("100.00", false, &prices, signal_support::executor());
-        let replay = FrozenReplay::new(
-            &fixture.panel,
-            fixture.panel.snapshot(),
-            fixture.panel.content_digest(),
-        )
-        .unwrap();
+        let fixture = support::parts("100.00", false, &prices);
         let runtime = OnlyAlphaRuntime::new().unwrap();
         let mut task = runtime
-            .backtest(
-                replay,
-                fixture.spec,
-                &fixture.inputs,
-                fixture.executor,
-                Box::new(fixture.policy),
-                fixture.venue,
-            )
+            .backtest_callback(fixture.request(), fixture.policy())
             .unwrap();
         if interrupt {
             let mut market_rows = 0;
@@ -352,41 +339,6 @@ fn missing_input_consumption_or_cancelled_work_cannot_produce_a_completed_backte
 }
 
 #[test]
-fn finite_backtest_refuses_an_executor_with_hidden_prior_market_history() {
-    use onlyalpha_domain::{base::OnlyDomainModel, time::OnlyTimestamp};
-    let prices = ["1.00", "3.00", "5.00", "1.00", "0.50", "2.00", "1.00"];
-    let mut earlier = signal_support::bar(1, "99.00").to_record();
-    for f in ["bar_start", "bar_end", "ts_event", "ts_init"] {
-        let at = OnlyTimestamp::from_datetime(earlier[f].as_str().unwrap().parse().unwrap());
-        earlier[f] = serde_json::json!(
-            OnlyTimestamp::from_unix_nanos(at.unix_nanos() - 60_000_000_000i64)
-                .to_datetime_exact()
-                .unwrap()
-                .to_string()
-        );
-    }
-    let earlier = onlyalpha_domain::market::OnlyBar::from_record(&earlier).unwrap();
-    let mut warmed = signal_support::executor();
-    warmed
-        .process(
-            &earlier,
-            &OnlyTimestamp::from_datetime(*earlier.ts_init()),
-            &"a".repeat(64),
-        )
-        .unwrap();
-    let checkpoint = warmed.capture_checkpoint().unwrap();
-    let restored = signal_support::executor()
-        .restored_candidate(
-            checkpoint.to_string().as_bytes(),
-            &onlyalpha_strategy::record_fingerprint(&checkpoint),
-        )
-        .unwrap();
-    assert!(support::build_prices("100.00", false, &prices, signal_support::executor()).is_ok());
-    assert!(support::build_prices("100.00", false, &prices, warmed).is_err());
-    assert!(support::build_prices("100.00", false, &prices, restored).is_err());
-}
-
-#[test]
 fn full_actual_driver_binding_rejects_changed_execution_conditions() {
     let prices = ["1.00", "3.00", "5.00", "1.00", "0.50", "2.00", "1.00"];
     for case in [
@@ -401,7 +353,7 @@ fn full_actual_driver_binding_rejects_changed_execution_conditions() {
         "venue_settings",
         "venue_source",
     ] {
-        let mut fixture = support::parts("100.00", false, &prices, signal_support::executor());
+        let mut fixture = support::parts("100.00", false, &prices);
         let spec = &mut fixture.spec;
         match case {
             "quantity" => {

@@ -1,13 +1,13 @@
+#[path = "../../tests/support/bar.rs"]
+pub(super) mod bar_support;
 #[path = "../../tests/support/memory_run.rs"]
 pub(super) mod fixture;
-#[path = "../../tests/support/memory_signal.rs"]
-pub(super) mod signal_support;
 
-use super::{CompletedBacktest, FrozenReplay, OnlyAlphaRuntime, next_open};
+use super::{CompletedCallbackBacktest, OnlyAlphaRuntime, next_open};
 use crate::{EventOutcome, TradingRunError};
 use serde_json::{Value, json};
 
-fn actions(run: &CompletedBacktest, kind: &str) -> Vec<Value> {
+fn actions(run: &CompletedCallbackBacktest, kind: &str) -> Vec<Value> {
     run.venue()
         .source_trace()
         .iter()
@@ -18,16 +18,24 @@ fn actions(run: &CompletedBacktest, kind: &str) -> Vec<Value> {
 
 #[test]
 fn signal_dispatches_at_the_following_open_and_each_original_fill_is_applied_once() {
-    let run = fixture::run_prices(
+    let run = fixture::parts(
         "100.00",
         false,
         &["1.00", "5.00", "8.00", "1.00", "1.00", "4.00"],
-    );
-    let execution = &run.economic_result()["execution"];
+    )
+    .run()
+    .unwrap();
+    let execution = &run.session().economic_result()["execution"];
     assert_eq!(execution["order_count"], 2);
     assert_eq!(execution["trade_count"], 2);
-    assert_eq!(run.economic_result()["final_account"]["cash"], "82.00");
-    assert_eq!(run.economic_result()["final_account"]["fees"], "2.00");
+    assert_eq!(
+        run.session().economic_result()["final_account"]["cash"],
+        "82.00"
+    );
+    assert_eq!(
+        run.session().economic_result()["final_account"]["fees"],
+        "2.00"
+    );
     let trace: Vec<_> = run
         .venue()
         .source_trace()
@@ -83,12 +91,7 @@ fn a_later_close_cannot_change_the_open_order_or_analytical_quote_context() {
     use super::{MarketInput, NextOpenModel, NextOpenPolicy};
     use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBar};
 
-    let f = fixture::parts(
-        "100.00",
-        false,
-        &["1.00", "5.00", "8.00"],
-        signal_support::executor(),
-    );
+    let f = fixture::parts("100.00", false, &["1.00", "5.00", "8.00"]);
     let model = NextOpenModel::new(
         &f.spec.policy_settings,
         f.policy.binding(),
@@ -127,7 +130,9 @@ fn a_later_close_cannot_change_the_open_order_or_analytical_quote_context() {
 
 #[test]
 fn opening_gap_rechecks_available_cash_before_creating_an_order() {
-    let run = fixture::run_prices("25.00", false, &["1.00", "5.00", "8.00"]);
+    let run = fixture::parts("25.00", false, &["1.00", "5.00", "8.00"])
+        .run()
+        .unwrap();
     let rejected = run
         .execution_facts()
         .iter()
@@ -136,44 +141,45 @@ fn opening_gap_rechecks_available_cash_before_creating_an_order() {
         .unwrap();
     assert_eq!(rejected["reason"], "INSUFFICIENT_FUNDS");
     assert_eq!(rejected["execution_price"]["value"], "8.00");
-    assert_eq!(run.economic_result()["execution"]["order_count"], 0);
-    assert_eq!(run.economic_result()["execution"]["trade_count"], 0);
-    assert_eq!(run.economic_result()["final_account"]["cash"], "25.00");
+    assert_eq!(
+        run.session().economic_result()["execution"]["order_count"],
+        0
+    );
+    assert_eq!(
+        run.session().economic_result()["execution"]["trade_count"],
+        0
+    );
+    assert_eq!(
+        run.session().economic_result()["final_account"]["cash"],
+        "25.00"
+    );
     assert!(actions(&run, "COMMAND").is_empty());
     assert!(actions(&run, "PUBLISHED").is_empty());
 }
 
 #[test]
 fn final_close_cancels_its_signal_and_preserves_marked_holdings() {
-    let run = fixture::run_prices("100.00", false, &["1.00", "5.00", "8.00", "1.00", "1.00"]);
+    let run = fixture::parts("100.00", false, &["1.00", "5.00", "8.00", "1.00", "1.00"])
+        .run()
+        .unwrap();
     let end = run.execution_facts().last().unwrap();
     assert_eq!(end["family"], "END");
     assert_eq!(end["body"]["signal"]["reason"], "INPUT_EXHAUSTED");
     assert_eq!(end["body"]["signal"]["signal"]["side"], "SELL");
-    assert_eq!(run.economic_result()["execution"]["trade_count"], 1);
+    assert_eq!(
+        run.session().economic_result()["execution"]["trade_count"],
+        1
+    );
     assert_eq!(run.close_curve().last().unwrap()["nav"], "71.00");
     assert_eq!(actions(&run, "COMMAND").len(), 1);
 }
 
 #[test]
 fn cancelling_a_running_attempt_preserves_applied_position_cost() {
-    let f = fixture::parts(
-        "100.00",
-        false,
-        &["1.00", "5.00", "8.00", "1.00"],
-        signal_support::executor(),
-    );
-    let replay = FrozenReplay::new(&f.panel, f.panel.snapshot(), f.panel.content_digest()).unwrap();
+    let f = fixture::parts("100.00", false, &["1.00", "5.00", "8.00", "1.00"]);
     let mut task = OnlyAlphaRuntime::new()
         .unwrap()
-        .backtest(
-            replay,
-            f.spec,
-            &f.inputs,
-            f.executor,
-            Box::new(f.policy),
-            f.venue,
-        )
+        .backtest_callback(f.request(), f.policy())
         .unwrap();
     let mut markets = 0;
     let stopped = task.run(|_, outcome| {

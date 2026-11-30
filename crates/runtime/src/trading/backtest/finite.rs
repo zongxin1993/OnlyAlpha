@@ -1,7 +1,7 @@
 use super::{
     Error, ExecutionBinding, Inputs, MarketInput, NextOpenPolicy, OpeningInput, boundary, err,
     fields, hash,
-    next_open::{NextOpenModel, context, signal_at_close},
+    next_open::{NextOpenModel, context},
     sha,
     trading::{BarOperation, bar_request},
 };
@@ -20,76 +20,7 @@ use onlyalpha_domain::{
     value::{OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_execution::{WorkingState, WorkingStep};
-use onlyalpha_strategy::Program;
 use serde_json::{Value, json};
-
-/// 依据冻结行情、策略原始输出、场所原件和经济所有者重放，核验完整回测。
-#[allow(clippy::too_many_arguments)]
-pub fn verify_finite_backtest(
-    inputs: &Inputs,
-    execution_binding: &ExecutionBinding,
-    policy: &dyn NextOpenPolicy,
-    program: &Program,
-    raw_signals: &[Value],
-    signal_receipts: &[Value],
-    signal_checkpoint: &Value,
-    facts: &[&Value],
-    curve: &[&Value],
-    economic_result: &Value,
-    equity_points: &[Value],
-    analytical_baseline: &Value,
-    venue: &CompletedMemoryVenue,
-    run: &RunBinding,
-) -> Result<(), Error> {
-    let configuration = &execution_binding.record()["configuration"];
-    let cluster = text(&execution_binding.record()["cluster"])?;
-    let first = inputs
-        .records()
-        .first()
-        .ok_or_else(|| err("FINITE_INPUTS"))?;
-    if run.record()["schema_version"] != 1
-        || run.record()["signal_program"] != program.fingerprint()
-        || configuration["generation"] != program.generation()
-        || configuration["engine"] != program.scope().engine.value()
-        || configuration["runtime"] != program.scope().runtime.value()
-        || cluster != program.scope().cluster.value()
-        || configuration["profiles"][cluster]["revision"] != program.revision().fingerprint()
-        || program.revision().universe() != std::slice::from_ref(first.bar().instrument_id())
-        || first.source() != program.source()
-    {
-        return Err(err("FINITE_PROGRAM_BINDING"));
-    }
-    if inputs.records().len() != raw_signals.len() {
-        return Err(err("FINITE_SIGNAL_COUNT"));
-    }
-    boundary(program.verify_finite_completion(
-        inputs.records().iter().map(MarketInput::bar),
-        raw_signals,
-        signal_receipts,
-        signal_checkpoint,
-    ))?;
-    verify_playback(
-        inputs,
-        execution_binding,
-        policy,
-        facts,
-        curve,
-        economic_result,
-        equity_points,
-        analytical_baseline,
-        venue,
-        run,
-        |row, input, held, in_sample, _| {
-            let raw = &raw_signals[row];
-            let close = if in_sample {
-                signal_at_close(input, raw, held)
-            } else {
-                json!({"status":"WARMUP"})
-            };
-            Ok((raw.clone(), close))
-        },
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_playback(
@@ -153,7 +84,7 @@ pub(super) fn verify_playback(
         equity_points,
         array(&economic_result["account_equity_timeline"])?,
     )?;
-    let binding = json!({"policy":settings,"program":{"scope":{"cluster":cluster},"revision":{"strategy_fingerprint":profile["revision"]}},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});
+    let binding = json!({"policy":settings,"strategy":{"cluster":cluster,"revision":profile["revision"]},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});
     let mut pending = Value::Null;
     let mut sample = None;
     let mut close_rows = curve.iter().copied();

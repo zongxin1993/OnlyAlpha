@@ -114,21 +114,17 @@ let slice = report.slice_view(0, 0)?;
 
 | 构造器 | 行情、时钟与执行 |
 | --- | --- |
-| [`backtest`](src/trading/backtest/playback.rs) | 构造绑定冻结行情、策略程序、经济政策与内存虚拟券商的有限回测任务。需要自行装配策略与场所端口时，使用 [`backtest_with_ports`](src/trading/backtest.rs)。 |
+| [`backtest_callback`](src/trading/backtest/callback.rs) | 构造绑定冻结行情、策略回调、经济政策与内存虚拟券商的有限回测任务。需要自行装配策略与场所端口时，使用 [`backtest_with_ports`](src/trading/backtest.rs)。 |
 | [`sim`](src/trading/sim.rs) | 宿主逐条交付带事件时间的实时输入。虚拟场所按该截面推进，先前订单在该时点产生的回报先于本次策略决策应用。最后一根行情后的待处理回报也会交付。持续交易的经济端持有持久绑定。 |
 | [`live`](src/trading/live.rs) | 宿主按实际抵达次序交付行情和券商回报。经济端完成风控与准入，`LiveExecution` 核对原命令的 Ready 记录，宿主网关在派发该命令时核验有效的人工授权。回报观察有独立入口。 |
 
 `MemoryBacktestVenue` 核对 `Inputs` 中的原始行情、冻结面板、场所配置和来源指纹。它在同一内存虚拟券商实例上推进时钟、模拟撮合并发布原始回报。普通回放在冻结结束时点释放到期回报，`finish()` 核对行情耗尽和场所排空。[冻结输入](src/trading/backtest/inputs.rs) · [内存虚拟场所](src/trading/backtest/memory_venue.rs)
 
-`OnlyAlphaRuntime::backtest` 接收 `FrozenReplay`、`MemoryRunSpec`、原始 `Inputs`、从初始状态启动的策略执行器、`NextOpenPolicy` 与 `FrozenVenue`。`ExecutionBinding` 将政策、初始时间、场所来源和面板摘要绑定到作业。预热行产生策略回执；样本期的收盘信号只在下一根原始行情开盘时进入准入。资金或规则拒绝时保留原因，已准入的订单以虚拟券商受理与成交原件入账。最后一根行情的待处理信号以 `INPUT_EXHAUSTED` 结束，持仓按最后收盘估值。[有限回测装配](src/trading/backtest/playback.rs)
-
-`FiniteBacktestTask::run` 逐事件通知调用方。若消费中止，`session()` 仍可查询已入账的交易。成功处理全部事件后，调用 `task.finish()` 核验并取得 `CompletedBacktest`。结果包含执行时绑定的 `Program`、原始策略输出、计算回执、检查点、经济结果、收盘权益曲线、分析基准和券商轨迹。生成结果前，`verify_finite_backtest` 接收 `&Program`，对照冻结输入、场所原始记录和经济前缀复核。正式作业发布由外层持久化事务负责。[结果访问器](src/trading/backtest/memory.rs) · [只读核验](src/trading/backtest/finite.rs)
-
 [`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订，并用编译后的规范表达式 UTF-8 文本重算 SHA-256。表达式的 DAG 指纹由计算库维护。
 
 调用方可用 [`RunConfiguration::cash_backtest`](src/session.rs) 校验现货标的和账户资金，唯一策略资金簇的分配本金须等于账户本金。此装配入口以冻结定义的内容指纹作为本地策略修订。[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、按时到达的原始 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
 
-该入口接受一个标的和一个策略资金簇。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
+该入口接受一个标的和一个策略资金簇。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 通过公共 `verify_callback_backtest` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
 
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
