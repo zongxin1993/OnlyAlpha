@@ -11,8 +11,8 @@ use onlyalpha_domain::time::OnlyTimestamp;
 mod callback;
 mod finite;
 pub use callback::{
-    BacktestRequest, CallbackBacktestTask, CompletedCallbackBacktest,
-    single_instrument_input_binding,
+    BacktestRequest, BoundCallbackBacktest, CallbackBacktestSummary, CallbackBacktestTask,
+    CompletedCallbackBacktest, single_instrument_input_binding,
 };
 mod inputs;
 mod memory;
@@ -22,7 +22,7 @@ mod playback;
 pub use playback::FiniteBacktestTask;
 pub(crate) mod trading;
 pub use finite::verify_finite_backtest;
-pub use inputs::{Inputs, MarketInput, OpeningInput, Source};
+pub use inputs::{Inputs, MarketInput, OpeningInput, SingleInstrumentReplay, Source};
 pub use memory::{CompletedBacktest, ExecutionBinding, FrozenVenue, MemoryRunSpec};
 pub use memory_venue::MemoryBacktestVenue;
 pub(crate) use next_open::NextOpenModel;

@@ -70,10 +70,136 @@ pub trait CallbackStrategy {
     fn on_rebalance(&self, ctx: &PortfolioContext<'_>) -> StrategyResult<PortfolioDecision>;
 }
 
-pub trait InstrumentStrategy {
+pub trait InstrumentStrategy: Sized {
+    const ENTRY_POINT: &'static str;
+    const INSTANCE: Self;
     const FACTORS: &'static [&'static str];
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision>;
+}
+
+type InstrumentCallback = fn(&InstrumentContext<'_>) -> StrategyResult<InstrumentDecision>;
+
+pub struct NativeInstrumentEntry {
+    name: &'static str,
+    factors: &'static [&'static str],
+    callback: InstrumentCallback,
+}
+
+impl NativeInstrumentEntry {
+    pub const fn of<S: InstrumentStrategy>() -> Self {
+        Self {
+            name: S::ENTRY_POINT,
+            factors: S::FACTORS,
+            callback: |ctx| S::INSTANCE.on_bar(ctx),
+        }
+    }
+}
+
+pub struct NativeInstrumentRegistry {
+    executable: String,
+    entries: BTreeMap<&'static str, &'static NativeInstrumentEntry>,
+}
+
+impl NativeInstrumentRegistry {
+    /// 宿主启动时为已核验的可执行文件一次性安装完整静态入口表。
+    pub fn install(
+        verified_executable: &str,
+        entries: &'static [NativeInstrumentEntry],
+    ) -> StrategyResult<&'static Self> {
+        static REGISTRY: std::sync::OnceLock<NativeInstrumentRegistry> = std::sync::OnceLock::new();
+        if !crate::definition::is_digest(verified_executable) || entries.is_empty() {
+            return Err(StrategyError::InvalidDefinition(
+                "invalid native artifact identity",
+            ));
+        }
+        let mut by_name = BTreeMap::new();
+        for entry in entries {
+            if !crate::definition::valid_name(entry.name) {
+                return Err(StrategyError::InvalidDefinition(
+                    "invalid native entry point",
+                ));
+            }
+            if by_name.insert(entry.name, entry).is_some() {
+                return Err(StrategyError::InvalidDefinition(
+                    "duplicate native entry point",
+                ));
+            }
+        }
+        REGISTRY
+            .set(Self {
+                executable: verified_executable.into(),
+                entries: by_name,
+            })
+            .map_err(|_| StrategyError::InvalidDefinition("native registry already installed"))?;
+        Ok(REGISTRY.get().expect("registry was installed"))
+    }
+
+    fn entry(&self, name: &str) -> StrategyResult<&'static NativeInstrumentEntry> {
+        self.entries
+            .get(name)
+            .copied()
+            .ok_or(StrategyError::InvalidDefinition(
+                "unknown native entry point",
+            ))
+    }
+
+    pub fn artifact_manifest(&self, name: &str) -> StrategyResult<Vec<u8>> {
+        let entry = self.entry(name)?;
+        Ok(serde_json::json!({
+            "kind": "NATIVE_INSTRUMENT_ARTIFACT_V1",
+            "executable_sha256": self.executable,
+            "entry_point": entry.name,
+        })
+        .to_string()
+        .into_bytes())
+    }
+
+    pub fn load(
+        &self,
+        name: &str,
+        definition: crate::definition::StrategyDefinition,
+    ) -> StrategyResult<NativeInstrumentStrategy> {
+        let entry = self.entry(name)?;
+        definition.verify_artifact(&self.artifact_manifest(name)?)?;
+        definition
+            .verify_declaration(StrategySchedule::InstrumentBarClose, entry.factors.to_vec())?;
+        let execution = crate::record_fingerprint(&serde_json::json!({
+            "kind": "NATIVE_INSTRUMENT_CALLBACK_V1",
+            "definition": definition.fingerprint(),
+        }));
+        Ok(NativeInstrumentStrategy {
+            definition,
+            execution,
+            callback: entry.callback,
+        })
+    }
+}
+
+pub struct NativeInstrumentStrategy {
+    definition: crate::definition::StrategyDefinition,
+    execution: String,
+    callback: InstrumentCallback,
+}
+
+impl CallbackStrategy for NativeInstrumentStrategy {
+    fn definition(&self) -> &crate::definition::StrategyDefinition {
+        &self.definition
+    }
+
+    fn execution_fingerprint(&self) -> &str {
+        &self.execution
+    }
+
+    fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
+        (self.callback)(ctx)
+    }
+
+    fn on_rebalance(&self, _: &PortfolioContext<'_>) -> StrategyResult<PortfolioDecision> {
+        Err(StrategyError::InvalidInput(
+            "instrument strategy cannot rebalance",
+        ))
+    }
 }
 
 pub trait PortfolioStrategy {
@@ -396,6 +522,108 @@ fn decision_reason(reason: &str) -> StrategyResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_instrument_load_checks_artifact_schedule_and_declared_aliases() {
+        use crate::definition::{FactorBinding, StrategyDefinition, StrategyInputBinding};
+
+        struct Native<const BUY: bool, const SHARED_NAME: bool>;
+        impl<const BUY: bool, const SHARED_NAME: bool> InstrumentStrategy for Native<BUY, SHARED_NAME> {
+            const ENTRY_POINT: &'static str = if SHARED_NAME { "hold" } else { "buy" };
+            const INSTANCE: Self = Self;
+            const FACTORS: &'static [&'static str] = &["close"];
+
+            fn on_bar(&self, _: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
+                if BUY {
+                    InstrumentDecision::target_quantity("1".parse().unwrap(), "buy")
+                } else {
+                    InstrumentDecision::hold("test")
+                }
+            }
+        }
+
+        static ENTRIES: [NativeInstrumentEntry; 2] = [
+            NativeInstrumentEntry::of::<Native<false, true>>(),
+            NativeInstrumentEntry::of::<Native<true, false>>(),
+        ];
+        static DUPLICATES: [NativeInstrumentEntry; 2] = [
+            NativeInstrumentEntry::of::<Native<false, true>>(),
+            NativeInstrumentEntry::of::<Native<true, true>>(),
+        ];
+        static REPLACEMENT: [NativeInstrumentEntry; 1] =
+            [NativeInstrumentEntry::of::<Native<true, true>>()];
+        let hash = "a".repeat(64);
+        assert!(matches!(
+            NativeInstrumentRegistry::install(&hash, &DUPLICATES),
+            Err(StrategyError::InvalidDefinition(
+                "duplicate native entry point"
+            ))
+        ));
+        let registry = NativeInstrumentRegistry::install(&hash, &ENTRIES).unwrap();
+        let manifest = registry.artifact_manifest("hold").unwrap();
+        let definition = |artifact, schedule, alias: &str| {
+            StrategyDefinition::new(
+                schedule,
+                artifact,
+                BTreeMap::from([(
+                    alias.into(),
+                    FactorBinding {
+                        revision: hash.clone(),
+                        expression_sha256: hash.clone(),
+                    },
+                )]),
+                BTreeMap::new(),
+                StrategyInputBinding {
+                    universe_sha256: hash.clone(),
+                    bar_semantic_sha256: hash.clone(),
+                    calendar_version: hash.clone(),
+                    visibility_policy_sha256: hash.clone(),
+                },
+            )
+            .unwrap()
+        };
+        let artifact = crate::model::content_fingerprint(&manifest);
+        let schedule = StrategySchedule::InstrumentBarClose;
+        let original = definition(artifact.clone(), schedule, "close");
+        let loaded = registry.load("hold", original.clone()).unwrap();
+        assert_eq!(loaded.definition(), &original);
+        assert_eq!(
+            loaded.execution_fingerprint(),
+            registry
+                .load("hold", original.clone())
+                .unwrap()
+                .execution_fingerprint()
+        );
+        assert!(matches!(
+            NativeInstrumentRegistry::install(&hash, &REPLACEMENT),
+            Err(StrategyError::InvalidDefinition(
+                "native registry already installed"
+            ))
+        ));
+        assert!(matches!(
+            registry.load("unknown", original.clone()),
+            Err(StrategyError::InvalidDefinition(
+                "unknown native entry point"
+            ))
+        ));
+        assert!(matches!(
+            registry.load("buy", original),
+            Err(StrategyError::ArtifactMismatch)
+        ));
+        assert!(matches!(
+            registry.load("hold", definition("b".repeat(64), schedule, "close")),
+            Err(StrategyError::ArtifactMismatch)
+        ));
+        for (schedule, alias) in [
+            (schedule, "other"),
+            (StrategySchedule::PortfolioWeeklyClose, "close"),
+        ] {
+            assert!(matches!(
+                registry.load("hold", definition(artifact.clone(), schedule, alias)),
+                Err(StrategyError::InvalidDefinition(_))
+            ));
+        }
+    }
 
     #[test]
     fn ranking_excludes_missing_values_and_breaks_ties_by_instrument_id() {

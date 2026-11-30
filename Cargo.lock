@@ -895,7 +895,7 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
- "foldhash 0.2.0",
+ "foldhash",
  "serde",
  "serde_core",
 ]
@@ -1443,6 +1443,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "onlyalpha-backtest-example"
+version = "0.11.1"
+dependencies = [
+ "onlyalpha-broker",
+ "onlyalpha-broker-virtual",
+ "onlyalpha-data-source-binance",
+ "onlyalpha-domain",
+ "onlyalpha-market-crypto",
+ "onlyalpha-runtime",
+ "onlyalpha-strategy",
+]
+
+[[package]]
 name = "onlyalpha-broker"
 version = "0.11.1"
 dependencies = [
@@ -1660,6 +1673,7 @@ dependencies = [
  "onlyalpha-domain",
  "onlyalpha-fee",
  "onlyalpha-metadata-json",
+ "onlyalpha-runtime",
  "serde_json",
  "sha2 0.11.1",
 ]

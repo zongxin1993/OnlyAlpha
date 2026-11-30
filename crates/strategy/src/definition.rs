@@ -262,7 +262,7 @@ impl StrategyDefinition {
     }
 }
 
-fn valid_name(value: &str) -> bool {
+pub(crate) fn valid_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value

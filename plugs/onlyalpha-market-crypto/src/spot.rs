@@ -19,6 +19,10 @@ use onlyalpha_domain::{
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_fee::{Binding, Catalog, digest};
+use onlyalpha_runtime::{
+    RunConfiguration,
+    trading::backtest::{Error as BacktestError, NextOpenPolicy},
+};
 use serde_json::{Value, json};
 use std::{fmt, str::FromStr};
 
@@ -282,9 +286,23 @@ pub struct SpotSimulationPolicy {
     binding: Value,
 }
 impl SpotSimulationPolicy {
-    pub fn new(snapshot: SpotRuleSnapshot, execution: Value) -> Result<Self, Error> {
+    pub fn for_backtest(
+        snapshot: SpotRuleSnapshot,
+        configuration: &RunConfiguration,
+        fee_rate: &OnlyDecimal,
+    ) -> Result<Self, Error> {
+        Self::new(snapshot, configuration.record().clone(), fee_rate)
+    }
+
+    pub fn new(
+        snapshot: SpotRuleSnapshot,
+        execution: Value,
+        fee_rate: &OnlyDecimal,
+    ) -> Result<Self, Error> {
         let currency = boundary(OnlyCurrency::from_record(&execution["currency"]))?;
         let raw = &snapshot.value["raw_symbol"];
+        let instrument = snapshot.model_instrument()?;
+        let spec = instrument.specification();
         if execution.to_string().len() > 65536
             || execution["runtime_kind"] != "BACKTEST"
             || execution["currency"] != currency.to_record()
@@ -295,7 +313,10 @@ impl SpotSimulationPolicy {
             || execution["instruments"]
                 .as_array()
                 .is_none_or(|a| a.len() != 1)
-            || execution["instruments"][0]["id"] != "BTCUSDT.BINANCE"
+            || execution["instruments"][0]["id"] != spec.instrument_id().to_string()
+            || execution["instruments"][0]["price_precision"] != *spec.price_precision()
+            || execution["instruments"][0]["quantity_precision"] != *spec.quantity_precision()
+            || execution["instruments"][0]["multiplier"] != "1"
             || execution["profiles"]
                 .as_object()
                 .is_none_or(|m| m.len() != 1)
@@ -307,11 +328,29 @@ impl SpotSimulationPolicy {
         }
         sha(&execution["generation"])?;
         let account = text(&execution["account"])?;
+        let rate = fee_rate
+            .to_bounded_plain_string(19, 18)
+            .filter(|_| !fee_rate.is_negative())
+            .ok_or_else(|| bad("FEE_RATE"))?;
+        if number(&json!(rate))? > BigDecimal::from(1) {
+            return Err(bad("FEE_RATE"));
+        }
         let quantum = format!("1E-{}", currency.precision());
-        let rule = |zero: bool| json!({"id":if zero{"explicit-zero-broker"}else{"model-spot-commission"},"type":if zero{"BROKER_COMMISSION"}else{"EXCHANGE_FEE"},"authority":if zero{"BROKER"}else{"VENUE"},"direction":"CHARGE","scope":"FILL","resolution":"ORDER_FIXED","terms":if zero{json!([{"kind":"FIXED","amount":"0"}])}else{json!([{"kind":"RATE","basis":"NOTIONAL","amount":"0.001"}])},"minimum":null,"maximum":null,"quantum":quantum,"rounding":"HALF_EVEN","pipeline":"BOUNDS_THEN_ROUND","side":null,"offset":null,"liquidity":null});
-        let catalog = boundary(Catalog::new(
-            json!({"schema_version":1,"market_pack":{"id":"BINANCE_SPOT_MODEL_FEE_001","version":"1","families":["spot-model-fee"]},"broker_contract":{"id":"BACKTEST_EXPLICIT_ZERO_BROKER","version":"1","broker":BROKER,"account":account,"families":["explicit-zero"]},"schedules":[{"namespace":"MARKET","family":"spot-model-fee","version":"1","from":1,"to":null,"scope":{"market":MARKET,"venue":"BINANCE","instrument_class":"CASH","currency":"USDT"},"rules":[rule(false)]},{"namespace":"BROKER","family":"explicit-zero","version":"1","from":1,"to":null,"scope":{"broker":BROKER,"account":account,"currency":"USDT"},"rules":[rule(true)]}]}),
-        ))?;
+        let rule = |zero: bool| json!({"id":if zero{"explicit-zero-broker"}else{"model-spot-commission"},"type":if zero{"BROKER_COMMISSION"}else{"EXCHANGE_FEE"},"authority":if zero{"BROKER"}else{"VENUE"},"direction":"CHARGE","scope":"FILL","resolution":"ORDER_FIXED","terms":if zero{json!([{"kind":"FIXED","amount":"0"}])}else{json!([{"kind":"RATE","basis":"NOTIONAL","amount":rate}])},"minimum":null,"maximum":null,"quantum":quantum,"rounding":"HALF_EVEN","pipeline":"BOUNDS_THEN_ROUND","side":null,"offset":null,"liquidity":null});
+        let market_schedule = json!({
+            "namespace":"MARKET","family":"spot-model-fee","from":1,"to":null,
+            "scope":{"market":MARKET,"venue":"BINANCE","instrument_class":"CASH","currency":"USDT"},
+            "rules":[rule(false)],
+        });
+        let schedule_version = digest(&market_schedule);
+        let mut market_schedule = market_schedule;
+        market_schedule["version"] = json!(schedule_version);
+        let catalog = boundary(Catalog::new(json!({
+            "schema_version":1,
+            "market_pack":{"id":"BINANCE_SPOT_MODEL_FEE","version":digest(&market_schedule),"families":["spot-model-fee"]},
+            "broker_contract":{"id":"BACKTEST_EXPLICIT_ZERO_BROKER","version":"1","broker":BROKER,"account":account,"families":["explicit-zero"]},
+            "schedules":[market_schedule,{"namespace":"BROKER","family":"explicit-zero","version":"1","from":1,"to":null,"scope":{"broker":BROKER,"account":account,"currency":"USDT"},"rules":[rule(true)]}],
+        })))?;
         let mut settlement = json!({"id":"BINANCE_SPOT_MODEL_CASH","asset_booked":0,"asset_trade_available":0,"cash_booked":0,"cash_trade_available":0,"cash_withdrawable":0,"legal_settled":0});
         settlement["version"] = json!(digest(&settlement));
         let binding = json!({"schema_version":1,"kind":PROFILE,"configuration":digest(&execution),"reference_policy":"MODEL_NEXT_OPEN","rules_snapshot":snapshot.record(),"rules_fingerprint":snapshot.value["fingerprint"],"settlement_currency":currency.to_record(),"fee_catalog":catalog.record(),"settlement_policy":settlement});
@@ -457,7 +496,7 @@ impl SpotSimulationPolicy {
         ))
     }
     fn basis(&self, quantity: &BigDecimal, notional: &BigDecimal) -> Value {
-        json!({"notional":notional.to_plain_string(),"quantity":quantity.to_plain_string(),"contracts":null,"currency":self.currency.code()})
+        json!({"notional":notional.normalized().to_plain_string(),"quantity":quantity.to_plain_string(),"contracts":null,"currency":self.currency.code()})
     }
     fn assessment(
         &self,
@@ -591,9 +630,11 @@ impl SpotSimulationPolicy {
         let binding = self.domain_binding(&order, OnlyTimestamp::from_unix_nanos(time.into()))?;
         let assessment = self.assessment(&native, &binding, None)?;
         let reservation = exact_money(&estimate["reservation_charge"], &self.currency)?;
+        let expected = exact_money(&estimate["expected"]["charges"], &self.currency)?;
+        let maximum = exact_money(&estimate["maximum"]["charges"], &self.currency)?;
         if assessment.total_charges() != &reservation
-            || assessment.total_charges().to_record()["amount"] != estimate["expected"]["charges"]
-            || assessment.total_charges().to_record()["amount"] != estimate["maximum"]["charges"]
+            || assessment.total_charges() != &expected
+            || assessment.total_charges() != &maximum
         {
             return Err(bad("FEE_ESTIMATE_RELATION"));
         }
@@ -619,7 +660,7 @@ impl SpotSimulationPolicy {
             estimate_fingerprint: domain_estimate.assumptions_fingerprint().clone(),
         }))?;
         Ok(
-            json!({"schema_version":1,"accepted":true,"contract":{"binding":binding.to_record(),"estimate":domain_estimate.to_record(),"funding":funding.to_record()},"fee_budget":reservation.amount().to_string(),"notional":notional.to_record(),"settlement_policy":self.binding["settlement_policy"],"market_provenance":provenance,"native_fee_binding":native_binding.record(),"native_fee_estimate":estimate}),
+            json!({"schema_version":1,"accepted":true,"contract":{"binding":binding.to_record(),"estimate":domain_estimate.to_record(),"funding":funding.to_record()},"fee_budget":estimate["reservation_charge"],"notional":notional.to_record(),"settlement_policy":self.binding["settlement_policy"],"market_provenance":provenance,"native_fee_binding":native_binding.record(),"native_fee_estimate":estimate}),
         )
     }
     pub fn fill(
@@ -668,6 +709,43 @@ impl SpotSimulationPolicy {
         Ok(
             json!({"schema_version":1,"charge_target":assessment.total_charges().amount().to_string(),"rebate_target":assessment.total_rebates().amount().to_string(),"gross_notional":money(&notional,&self.currency)?.to_record(),"settlement_policy":self.binding["settlement_policy"],"native_fee_assessment":native}),
         )
+    }
+}
+
+impl NextOpenPolicy for SpotSimulationPolicy {
+    fn binding(&self) -> Value {
+        self.binding()
+    }
+
+    fn analytical_entry_quote(
+        &self,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        context: &Value,
+    ) -> Result<Value, BacktestError> {
+        self.analytical_entry_quote(price, quantity, context)
+            .map_err(|error| BacktestError(error.0))
+    }
+
+    fn admission(
+        &self,
+        order: &Value,
+        reference: &OnlyPrice,
+        context: &Value,
+    ) -> Result<Value, BacktestError> {
+        self.admission(order, reference, context)
+            .map_err(|error| BacktestError(error.0))
+    }
+
+    fn fill(
+        &self,
+        order: &Value,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        context: &Value,
+    ) -> Result<Value, BacktestError> {
+        self.fill(order, price, quantity, context)
+            .map_err(|error| BacktestError(error.0))
     }
 }
 

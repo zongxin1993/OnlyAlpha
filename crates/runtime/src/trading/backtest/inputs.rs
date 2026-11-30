@@ -1,4 +1,5 @@
 use super::{Error, boundary, err, fields, hash, sha};
+use crate::{ResearchPanel, research::Cohort};
 use onlyalpha_clock::BigInt;
 use onlyalpha_domain::{
     base::OnlyDomainModel, identifiers::OnlyInstrumentId, market::OnlyBar, time::OnlyTimestamp,
@@ -300,6 +301,86 @@ impl Inputs {
             return Err(err("INPUT_CANONICAL"));
         }
         Ok(result)
+    }
+}
+
+pub struct SingleInstrumentReplay {
+    pub(super) inputs: Inputs,
+    pub(super) panel: ResearchPanel,
+    pub(super) initial_ns: i64,
+    pub(super) start_ns: i64,
+    pub(super) end_ns: i64,
+}
+
+impl SingleInstrumentReplay {
+    pub fn new(
+        source: Source,
+        bars: Vec<OnlyBar>,
+        sample_start: &OnlyTimestamp,
+    ) -> Result<Self, Error> {
+        let first = bars.first().ok_or_else(|| err("CALLBACK_INPUT_BINDING"))?;
+        let instrument = first.instrument_id().clone();
+        let semantic = first.bar_type().semantic();
+        let initial_ns =
+            i64::try_from(OnlyTimestamp::from_datetime(*first.bar_start()).unix_nanos())
+                .map_err(|_| err("CALLBACK_INPUT_TIME"))?;
+        let start_ns =
+            i64::try_from(sample_start.unix_nanos()).map_err(|_| err("CALLBACK_INPUT_TIME"))?;
+        let sample_start = boundary(sample_start.to_datetime_exact())?;
+        let warmup = bars
+            .iter()
+            .position(|bar| bar.bar_start() == &sample_start)
+            .ok_or_else(|| err("CALLBACK_SAMPLE_START"))?;
+        if bars.iter().any(|bar| {
+            bar.instrument_id() != &instrument
+                || bar.bar_type().semantic() != semantic
+                || bar.ts_init() != bar.ts_event()
+        }) || bars
+            .windows(2)
+            .any(|pair| pair[0].bar_end() > pair[1].bar_start())
+        {
+            return Err(err("CALLBACK_INPUT_BINDING"));
+        }
+        let snapshot = source.record["snapshot"]
+            .as_str()
+            .expect("validated snapshot");
+        let version = source.record["data_version"]
+            .as_str()
+            .expect("validated data version");
+        let mut axis = Vec::with_capacity(bars.len());
+        let mut cohort = Cohort::new();
+        let mut facts = Vec::with_capacity(bars.len());
+        for (row, bar) in bars.into_iter().enumerate() {
+            axis.push(OnlyTimestamp::from_datetime(*bar.ts_event()));
+            for (field, value) in [
+                ("open", bar.open().value()),
+                ("high", bar.high().value()),
+                ("low", bar.low().value()),
+                ("close", bar.close().value()),
+                ("volume", bar.volume().value()),
+            ] {
+                cohort
+                    .entry(field.into())
+                    .or_default()
+                    .push(Some(boundary(value.to_string().parse())?));
+            }
+            facts.push(MarketInput::new(source.id(), row as u64 + 1, version, bar)?);
+        }
+        let end_ns = i64::try_from(axis.last().expect("nonempty axis").unix_nanos())
+            .map_err(|_| err("CALLBACK_INPUT_TIME"))?;
+        let panel = ResearchPanel::new(snapshot, vec![(instrument, axis, cohort)], warmup)?;
+        let inputs = Inputs::new(vec![source], facts)?;
+        Ok(Self {
+            inputs,
+            panel,
+            initial_ns,
+            start_ns,
+            end_ns,
+        })
+    }
+
+    pub fn panel(&self) -> &ResearchPanel {
+        &self.panel
     }
 }
 
