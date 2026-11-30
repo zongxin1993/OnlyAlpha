@@ -25,15 +25,15 @@ pub(crate) fn bar_request(
         cause,
     } = operation;
     let config = &binding["policy"]["execution"];
-    let program = &binding["program"];
+    let strategy = &binding["strategy"];
     let n = sequence as u64 + 1;
     let id = format!(
         "REPLAY-{}",
         hash(
-            &json!({"market":input.identity(),"cause":cause,"sequence":n,"op":op,"payload":payload,"program":binding})
+            &json!({"market":input.identity(),"cause":cause,"sequence":n,"op":op,"payload":payload,"binding":binding})
         )
     );
-    json!({"schema_version":1,"engine":config["engine"],"runtime":config["runtime"],"account":config["account"],"gateway":config["gateway"],"generation":config["generation"],"runtime_kind":"BACKTEST","cluster":program["scope"]["cluster"],"revision":program["revision"]["strategy_fingerprint"],"input_id":id,"source_ref":format!("CAUSE-{}",hash(&json!([input.identity(),cause,n,op]))),"time":now,"runtime_sequence":n,"trading_day":input.bar().to_record()["trading_day"],"day_index":day_index,"op":op,"payload":payload})
+    json!({"schema_version":1,"engine":config["engine"],"runtime":config["runtime"],"account":config["account"],"gateway":config["gateway"],"generation":config["generation"],"runtime_kind":"BACKTEST","cluster":strategy["cluster"],"revision":strategy["revision"],"input_id":id,"source_ref":format!("CAUSE-{}",hash(&json!([input.identity(),cause,n,op]))),"time":now,"runtime_sequence":n,"trading_day":input.bar().to_record()["trading_day"],"day_index":day_index,"op":op,"payload":payload})
 }
 
 // Pure quantity predicate over the caller's complete owning Ready view. It

@@ -4,7 +4,7 @@ use crate::{
     freeze::{
         ArtifactVerifier, AuthorRevision, BuildEvidence, FreezeError, FreezeInput, FreezeMaterial,
     },
-    model::content_fingerprint,
+    record::content_fingerprint,
 };
 use std::{cell::Cell, collections::BTreeMap};
 

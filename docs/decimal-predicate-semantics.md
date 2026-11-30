@@ -1,5 +1,7 @@
 # Exact finite Decimal Predicate comparisons
 
+> 历史参考。本文对应的 JSON 策略谓词执行链路已退役，当前作者与执行边界见[策略契约](strategy.md)。
+
 This Contract describes the existing semantic-version `1` double-reference DECIMAL types
 `onlyalpha.predicate.internal.compare.<op>.decimal.refs`, where `op` is exactly `eq`, `ne`, `lt`, `le`, `gt` or `ge`.
 Definitions retain nullable DECIMAL `left`/`right`, nullable BOOLEAN PREDICATE_VALUE output, no parameters, PROPAGATE missing policy,
@@ -58,7 +60,7 @@ wrong family/layout/operator/version and wrong arity before missing; compile-fai
 
 ## 原生计算适配
 
-[`native_predicates::PredicateCalculation`](../crates/calculation/src/native_predicates.rs) 基于 Product Definition2 契约解析版本 1 的精确 DECIMAL 比较、可空布尔值和信号终端定义。`from_record` 校验端口、参数、缺值策略、事件时间、数值规则和预热要求。求值时按精确输入名接收可空布尔值和前述定点十进制文本，交由 `onlyalpha-predicates` 执行。信号终端保留 null，由策略按信号语义处理。
+历史 `native_predicates::PredicateCalculation` 基于 Product Definition2 契约解析版本 1 的精确 DECIMAL 比较、可空布尔值和信号终端定义。`from_record` 校验端口、参数、缺值策略、事件时间、数值规则和预热要求。求值时按精确输入名接收可空布尔值和前述定点十进制文本，交由 `onlyalpha-predicates` 执行。信号终端保留 null，由策略按信号语义处理。
 
 产品宿主在执行或发布前分别核对不可变的作者声明、数据集、运行能力和实际执行工件，并负责研究权限、等价证书、策略身份及冻结发布。
 

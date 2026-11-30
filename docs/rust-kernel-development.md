@@ -2,27 +2,7 @@
 
 > Organization follows [ADR 0149](adr/0149-flat-rust-library-layout.md). Product assembly and minimal Python resources follow the [repository work program](repository-migration-work-program.md). Each eligible migrated module includes Python source/consumer retirement; independent vectors and required historical artifacts remain.
 
-The library in `crates/predicates/` implements the six stateless Boolean/terminal primitives in
-[Predicate semantics](predicate-semantics.md), the six reference plus six fixed-literal [integer comparisons](integer-predicate-semantics.md), eight [Boolean/string equality types](scalar-equality-semantics.md), and six reference plus six fixed-literal [finite Decimal comparisons](decimal-predicate-semantics.md). It owns no Runtime selection, official state, persistence, Broker access or effects.
-执行准入和实盘授权由各自的正式契约决定。旧 Generation 的比较服务及 Rust 诊断程序均已退役。历史工件按 ADR 0139 和 ADR 0117 保留。
-
-## Predicate responsibility map
-
-ADR 0139 section 1.1 aligns modules by responsibility, not by matching Python and Rust file trees. Paths below are relative to the
-repository root. They identify source owners and consumers, not a second semantic specification or migration/admission status.
-
-| 职责 | 历史 Python 位置 | Rust 实现归属 |
-| --- | --- | --- |
-| Backend-neutral type definitions, parameters and semantic references | `src/onlyalpha/calculation/predicate.py` | Exact type/version resolution in `crates/predicates/src/{predicate,integer_predicate,boolean_equality,string_equality}.rs`; 当前原生定义和解析器位于 `crates/calculation/src/native_predicates.rs` |
-| Scalar TRADING evaluation | `src/onlyalpha/runtime/trading/predicate.py` | The same four Rust modules implement the selected typed scalar semantics; they do not provide Python backend registration or Runtime composition |
-| Exact finite Decimal reference/literal comparison | `src/onlyalpha/calculation/value_semantics.py` via the registered Predicate backends | `crates/predicates/src/decimal_predicate.rs` implements the twelve typed comparisons, with immutable literal/position configuration; no arithmetic or diagnostic transport |
-| Batch RESEARCH evaluation | 历史 Python 批量执行 | 冻结输入由 Runtime 的 Research 接口按向量内核执行 |
-| Independent shared expected values | `test-data/predicate/`, regenerated and byte-guarded by the owning scripts/tests | The Rust library validates against the independent corpora |
-| Language-specific verification | `tests/calculation/test_{predicate,integer_predicate,scalar_equality}_vectors.py` | `crates/predicates/tests/` contains the corresponding Rust corpus and literal tests |
-
-谓词语义见 [布尔逻辑和信号终端](predicate-semantics.md)、[整数比较](integer-predicate-semantics.md)、[布尔与字符串相等性](scalar-equality-semantics.md)和[十进制比较](decimal-predicate-semantics.md)。十进制参考值和字面量比较分别使用 264 条和 504 条独立用例。计算认证按所属正式契约验证。
-
-定义、标量求值和批量求值各有归属。新增 Rust 模块以实际职责和依赖为依据。调用方随接口变更同步迁移，新作业绑定确切实现，既有作业按原工件身份追溯。仅移动源码不改变语义类型及版本。
+策略采用 Python／Rust 回调，因子通过已认证算子组成的 DAG 计算。公开接口与冻结边界见[策略契约](strategy.md)。
 
 ## Time responsibility map
 
@@ -63,17 +43,6 @@ apply the owning [Clock Contract](clock.md). Building the library does not claim
 
 开发、编译和单元测试在 Mac 主机原生进行，工具链以 [rust-toolchain.toml](../rust-toolchain.toml) 为准。仓库当前只运行 [scripts/unit_tests.py](../scripts/unit_tests.py) 发现的 `crates/` 库模块自测。原应用镜像与容器验证入口已退役。某一平台的结果只证明当次构建与测试，不能作为跨平台、产品集成或性能证据。
 
-## Semantic and failure boundaries
-
-Rust accepts typed nullable Boolean operands and exact type/version resolution. Wrong identity/version or operand arity is an
-explicit error; errors are not false or missing. Unary versus binary arity is checked before indexing. Numeric operands cannot
-inhabit the typed API. The integer module parses exact canonical decimal integer spellings without fixed-width conversion or arithmetic. Decimal reference comparison is exact and stateless; its fixed-point parser is not arithmetic or a diagnostic encoding. No timestamp parser, Decimal arithmetic, persistent identity hashing, transaction or recovery protocol is present, so this subset provides no evidence about their rounding/replay behavior. Future modules must add their own
-Contracts/vectors; do not infer full Kernel equivalence from these Boolean tests.
-
-Rust 位于 `crates/predicates/tests/` 的语义测试使用独立参考数据。布尔逻辑和信号终端有 30 条，整数参考值和字面量比较分别有 216 条和 408 条，布尔和字符串相等性有 250 条。Rust tests preserve ordered rows, repeated evaluation, reversed order and distinct terminal identities. Errors remain different
-from a nullable scalar. Builds use checked overflow and unwind in both profiles; this does not substitute for future checked
-arithmetic tests. A fresh stateless library evaluation is not deployment upgrade/recovery evidence.
-
 ## Engineering references and derived protections
 
 - [Official Rust 1.99.1 release](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/): upstream fixes include an x86-64 FFI Boolean
@@ -98,7 +67,7 @@ and logical name `onlyalpha_kernel-<normalized-version>-<target>.elf`. Targets a
 `x86_64-unknown-linux-gnu`. The logical target is identity metadata; it is not inferred from the current host or substituted.
 A native diagnostic cannot declare a tested Core execution fingerprint, Provider, asset or Calculation admission binding.
 
-The retained executable Distribution identity above is distinct from the current Cargo package `onlyalpha-predicates`;
+The retained executable Distribution identity above belongs to historical diagnostic artifacts;
 crate/path relocation does not rewrite retained artifact manifests or create a second diagnostic interface. Native build
 versions come from the library release authority in the root Cargo manifest, independently of the backend Python resource version.
 
@@ -125,7 +94,6 @@ Each Kernel library is a direct member of the root Cargo workspace. See the [ful
 ```text
 crates/
 ├── domain/  # package onlyalpha-domain: canonical Domain types and pure operations
-├── predicates/    # package onlyalpha-predicates: Predicate semantic library
 ├── clock/   # package onlyalpha-clock: mutable Clock/Timer mechanics
 └── event/   # package onlyalpha-event: immutable envelopes and serial observation
 ```
@@ -320,12 +288,7 @@ admitted semantic closure.
 
 ## Strategy decision responsibility map
 
-`crates/strategy` 负责 Revision2、精确的执行程序、确定性图计算、readiness、策略决策与组件恢复。策略库的 [`ProgramNodes`](../crates/strategy/src/program_nodes.rs) 将[计算库](../crates/calculation/README.md)的原生计算适配器接入节点端口，交易任务通过 [Runtime](../crates/runtime/README.md) 装配。
-
-Audit corrections include withdrawing the entire owner after a possibly partial node update, fresh atomic restore, and rejecting stale
-upstream readiness. The Python reference is preserved for classified comparison, not reproduced when those audited behaviors are defective.
-See the [owning Strategy boundary](strategy.md#rust-decision-component-boundary) for explicit identity evolution and activation limits.
-
+`crates/strategy` 提供 Python／Rust 作者回调所需的 Rust 类型、冻结定义和工件绑定。Runtime 负责因子推进、只读上下文和目标到意图转换，经济与执行端负责准入、成交及恢复。[策略契约](strategy.md)说明身份和发布边界。
 
 ## Order responsibility map
 

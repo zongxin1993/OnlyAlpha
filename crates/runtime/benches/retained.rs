@@ -21,8 +21,15 @@ fn sample<T>(round: usize, stage: &str, work: impl FnOnce() -> T) -> T {
 
 fn session() -> Session {
     let config = RunConfiguration::from_record(support::config()).unwrap();
-    let binding =
-        RunBinding::new(&config, &"b".repeat(64), &"c".repeat(64), &"d".repeat(64)).unwrap();
+    let binding = RunBinding::for_callback(
+        &config,
+        &"b".repeat(64),
+        &"c".repeat(64),
+        &"d".repeat(64),
+        &"e".repeat(64),
+        &"f".repeat(64),
+    )
+    .unwrap();
     Session::new(&config, &binding).unwrap()
 }
 

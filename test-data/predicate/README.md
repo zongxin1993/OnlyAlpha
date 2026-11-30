@@ -1,5 +1,7 @@
 # Portable Predicate vectors
 
+> 历史参考数据。对应谓词执行库与 JSON 策略链路已退役。保留独立数值向量供追溯，现行策略接口见[策略契约](../../docs/strategy.md)。
+
 `boolean-v1.tsv` is the recorded exhaustive input/output table for the six stateless Boolean/terminal primitives in
 [the Predicate semantic contract](../../docs/predicate-semantics.md). Python tests consume it through the existing registered
 TRADING and RESEARCH backends; another implementation must consume the same recorded rows without deriving expectations from Python.

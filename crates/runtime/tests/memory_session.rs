@@ -10,8 +10,15 @@ use serde_json::json;
 
 fn session() -> Session {
     let config = RunConfiguration::from_record(support::config()).unwrap();
-    let binding =
-        RunBinding::new(&config, &"b".repeat(64), &"c".repeat(64), &"d".repeat(64)).unwrap();
+    let binding = RunBinding::for_callback(
+        &config,
+        &"b".repeat(64),
+        &"c".repeat(64),
+        &"d".repeat(64),
+        &"e".repeat(64),
+        &"f".repeat(64),
+    )
+    .unwrap();
     Session::new(&config, &binding).unwrap()
 }
 #[test]
@@ -107,8 +114,15 @@ fn same_run_pins_recompute_exactly_and_configuration_cannot_borrow_another_bindi
     }
     assert_eq!(a.state().unwrap(), b.state().unwrap());
     let config = RunConfiguration::from_record(support::config()).unwrap();
-    let binding =
-        RunBinding::new(&config, &"b".repeat(64), &"c".repeat(64), &"d".repeat(64)).unwrap();
+    let binding = RunBinding::for_callback(
+        &config,
+        &"b".repeat(64),
+        &"c".repeat(64),
+        &"d".repeat(64),
+        &"e".repeat(64),
+        &"f".repeat(64),
+    )
+    .unwrap();
     let mut changed = support::config();
     changed["initial_cash"] = json!("999.00");
     changed["capitals"]["cluster"] = json!("999.00");
@@ -118,8 +132,15 @@ fn same_run_pins_recompute_exactly_and_configuration_cannot_borrow_another_bindi
 fn passive_perpetual_facts_cannot_skip_the_original_source_owner() {
     let (config, inputs) = perpetual::scenario();
     let config = RunConfiguration::from_record(config).unwrap();
-    let binding =
-        RunBinding::new(&config, &"b".repeat(64), &"c".repeat(64), &"d".repeat(64)).unwrap();
+    let binding = RunBinding::for_callback(
+        &config,
+        &"b".repeat(64),
+        &"c".repeat(64),
+        &"d".repeat(64),
+        &"e".repeat(64),
+        &"f".repeat(64),
+    )
+    .unwrap();
     let mut s = Session::new(&config, &binding).unwrap();
     let mark = inputs.into_iter().find(|i| i["op"] == "MARK").unwrap();
     assert_eq!(

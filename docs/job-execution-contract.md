@@ -16,7 +16,7 @@ PostgreSQL 拥有资产版本、构建程序／认证、Command／Run／Attempt�
 |---|---|
 | kind | RESEARCH／BACKTEST 有限作业类别，不是新的 Runtime 经济模式 |
 | scope.namespace／owner／run_id | 原语义数据库 UUID4、原所有者、原 Run UUID4；复用既有身份语言 |
-| strategy_revision | 仅 BACKTEST：不可变策略版本（声明式规则或 WASM 策略模块）；Research 不绑定策略修订或信号图 |
+| strategy_revision | 仅 BACKTEST：不可变策略版本（Python／Rust 回调的工件与冻结定义）；Research 不绑定策略修订或信号图 |
 | factor_bindings | Research／Backtest 共用：不可变因子版本、因子表达式的规范化内容、算子注册表版本、解析后精确参数、数值规范及精确认证引用 |
 | target_expressions | 仅 RESEARCH：评估标签 `TargetExpr` 的规范化内容与版本；严禁进入交易路径 |
 | kernel_artifact／runtime_generation | 实际 Kernel 工件和既有 Generation 绑定 |
@@ -57,7 +57,7 @@ BUILDING／READY／FAILED 仅表示这个精确认证绑定的状态，不是整
 | Backtest | ECONOMIC_RESULT | 既有 owning Account／Ledger 结果、完整订单／交易、最终仓位／Allocation、账户及Ledger时间线、诊断；回测报告及Qualification |
 | Backtest | CLOSE_CURVE | 实际 sample Bar 对应的NAV／高水位／回撤／account sequence，原同数量buy-and-hold比较及样本边界关联；Web结果和图表 |
 
-Research 不再发布 `SIGNAL_VALUES`；该角色随策略纯信号图退役，策略只存在于 Backtest／SIM／LIVE 的统一事件链。当前实现仍声明该角色，按 ADR 0152 阶段 4 随旧链路一并清退。
+Research 不再发布 `SIGNAL_VALUES`；该角色随策略纯信号图退役，策略只存在于 Backtest／SIM／LIVE 的统一事件链。当前纯因子 Research 与回调策略链路均使用各自的现行结果契约。
 
 冻结时已知的序列采用精确rows；EXECUTION_FACTS允许rows=null，表示由真实执行owner产生最终计数，而非预知成交数。其实际事实轴也可能执行后才知道：这时axis=null，并必须冻结axis_rule（规范排序、事件身份和分区规则的确切内容摘要）；其他序列仍冻结已知精确axis。最终inventory必须保留相同axis_rule，并由实际owner从全部真实事实计算具体axis、给出实际rows；缺失轴／计数或错规则拒绝。check_inventory只能核对这些描述符，后续完成／发布owner还必须按冻结规则重算实际正文的轴并核对摘要，不能用任意hash代替。不得将“动态计数”误解为可以删事实。经济／报告／因果根各为一条完整结构化内容；带逐行序列的角色必须绑定轴。允许一个角色按逻辑键拆出多成员，但成员全集必须在计划中声明，不能在读取时以缺省空表补齐。轴、schema、行数、逻辑键不同都不能作为相同成员接受。
 
@@ -130,7 +130,7 @@ AttemptClaim 继续由现有认领模块私有构造，不新增可由客户端�
 | result.read／response | 正式GET读取／校验至后端响应，再至浏览器可见；不触发回测执行 | 六、九 |
 | trading.restore | 持续PG事实读取、typed状态重建、投影与对账；与有限作业重算分开 | 七 |
 
-[基准清单](../test-data/backtest-benchmarks/inventory.json)按 `crate` 和 `target` 登记。Runtime 的 `finite_backtest`、`retained` 和 `recovery` 是同一个库的三个目标，统计库数时按 `crate` 去重。算子、计算、策略和经济组件保留各自的基准。[有限回测基准](../crates/runtime/benches/finite_backtest.rs)分别计量内存执行和结果读取。PostgreSQL 正式发布、恢复和产品查询耗时须由产品宿主恢复后的实际链路测量。
+[基准清单](../test-data/backtest-benchmarks/inventory.json)按 `crate` 和 `target` 登记。Runtime 的 `retained` 和 `recovery` 测量内存会话、结果读取及恢复。算子、计算和经济组件保留各自基准。PostgreSQL 正式发布、恢复和产品查询耗时须由产品宿主恢复后的实际链路测量。
 
 总墙钟按排他阶段及真实并行等待解释，嵌套span不相加；准备、交易、收尾各单列，未闭合耗时明确列出。冻结代码／工件、机器／资源、输入／版本、样本数、缓存、内存预算和观测开关。既有300/120秒门槛不放宽，不新增硬吞吐阈值；新长时专项须有单独预算。
 
