@@ -27,8 +27,16 @@ fn kernel(spec: &OpSpec) -> Kernel {
         Parameters {
             period: declared_period(spec),
             weight: NonZeroUsize::new(2).filter(|_| spec.parameter == ParameterKind::PeriodWeight),
-            factor: (spec.parameter == ParameterKind::Factor).then(|| d("-2")),
-            quantile: (spec.parameter == ParameterKind::PeriodQuantile).then(|| d("0.2")),
+            factor: match spec.parameter {
+                ParameterKind::Factor => Some(d("-2")),
+                ParameterKind::GaussianWindow => Some(d("6")),
+                _ => None,
+            },
+            quantile: matches!(
+                spec.parameter,
+                ParameterKind::PeriodQuantile | ParameterKind::GaussianWindow
+            )
+            .then(|| d("0.2")),
             ..Default::default()
         },
     )
@@ -54,6 +62,9 @@ fn systematic(spec: &OpSpec) -> Vec<Vec<Cell>> {
     if spec.inputs == 4 {
         columns.push(values(&["1", "4", "2", "9", "0", "3", "4", "5", "6"]));
     }
+    if spec.operator == Operator::AdaptiveFilter {
+        columns[1] = values(&["0.5", "1", "0.5", "0", "0.25", "0.5", "0.1", "0.3", "0.9"]);
+    }
     columns
 }
 
@@ -68,6 +79,9 @@ fn complete(spec: &OpSpec) -> Vec<Vec<Cell>> {
     }
     if spec.inputs == 4 {
         columns.push(values(&["3", "6", "4", "9", "2", "7", "1", "8"]));
+    }
+    if spec.operator == Operator::AdaptiveFilter {
+        columns[1] = vec![Some(d("0.5")); columns[0].len()];
     }
     columns
 }

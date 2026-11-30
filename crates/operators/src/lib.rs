@@ -19,3 +19,7 @@ pub(crate) fn round_ratio(sum: &BigInt, weight: &BigInt) -> BigInt {
 pub mod algebra;
 pub mod execution;
 pub mod registry;
+
+#[cfg(test)]
+#[path = "tests/talib_operator_tests.rs"]
+mod talib_operator_tests;

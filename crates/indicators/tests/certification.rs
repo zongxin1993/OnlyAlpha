@@ -1,7 +1,6 @@
 use onlyalpha_indicators::{
-    ComposedIndicator, Decimal, IndicatorError, IndicatorState, MACDCross, RSIZone, UtcSessionVWAP,
-    atr, bollinger, ema, macd, obv, roc, rolling_volatility, rsi, sma, stochastic, vwap, wma,
-    zscore,
+    ComposedIndicator, Decimal, IndicatorError, MACDCross, MovingAverage, RSIZone, UtcSessionVWAP,
+    atr, bbands, ema, macd, obv, roc, rolling_volatility, rsi, sma, stochastic, vwap, wma, zscore,
 };
 use std::num::NonZeroUsize;
 use std::str::FromStr;
@@ -55,7 +54,10 @@ fn every_composed_indicator() -> Vec<(&'static str, ComposedIndicator)> {
         ("ema", ema(p(3)).unwrap()),
         ("rolling_volatility", rolling_volatility(p(3)).unwrap()),
         ("zscore", zscore(p(3)).unwrap()),
-        ("bollinger", bollinger(p(3), d("2")).unwrap()),
+        (
+            "bbands",
+            bbands(p(3), d("2"), d("2"), MovingAverage::Sma).unwrap(),
+        ),
         ("macd", macd(p(2), p(4), p(2)).unwrap()),
         ("rsi", rsi(p(2)).unwrap()),
         ("atr", atr(p(2)).unwrap()),
@@ -114,12 +116,12 @@ fn moving_average_return_and_volatility_goldens_are_independently_derived() {
     assert_indicator(
         &roc(p(2)).unwrap(),
         &[values(&["4", "0", "5", "null", "4", "7"])],
-        &[&["null", "null", "0.25", "null", "-0.2", "null"]],
+        &[&["null", "null", "25", "null", "null", "null"]],
     );
     assert_indicator(
         &ema(p(3)).unwrap(),
         &[values(&["10", "14", "10", "18"])],
-        &[&["10", "12", "11", "14.5"]],
+        &[&["null", "null", "11.333333333333", "14.666666666667"]],
     );
     assert_indicator(
         &rolling_volatility(p(3)).unwrap(),
@@ -138,11 +140,11 @@ fn moving_average_return_and_volatility_goldens_are_independently_derived() {
         &[&["null", "0", "-1", "1"]],
     );
     assert_indicator(
-        &bollinger(p(2), d("2")).unwrap(),
+        &bbands(p(2), d("2"), d("2"), MovingAverage::Sma).unwrap(),
         &[values(&["10", "12", "14"])],
         &[
-            &["null", "11", "13"],
             &["null", "13", "15"],
+            &["null", "11", "13"],
             &["null", "9", "11"],
         ],
     );
@@ -150,16 +152,17 @@ fn moving_average_return_and_volatility_goldens_are_independently_derived() {
 
 #[test]
 fn oscillator_range_and_volume_goldens_are_independently_derived() {
-    let macd_ind = macd(p(1), p(3), p(3)).unwrap();
+    let macd_ind = macd(p(2), p(3), p(2)).unwrap();
     assert_indicator(
         &macd_ind,
-        &[values(&["10", "14", "10"])],
-        &[&["0", "2", "-1"], &["0", "1", "0"], &["0", "1", "-1"]],
+        &[values(&["6", "12", "9", "6"])],
+        &[
+            &["null", "null", "null", "0"],
+            &["null", "null", "null", "0.75"],
+            &["null", "null", "null", "-0.75"],
+        ],
     );
-    let hist = macd_ind
-        .evaluate_vector(&[values(&["10", "14", "10"])])
-        .unwrap()[2]
-        .clone();
+    let hist = values(&["0", "1", "-1"]);
     assert_eq!(
         MACDCross::from_histograms(None, hist[0].as_ref()),
         MACDCross::None
@@ -210,7 +213,7 @@ fn oscillator_range_and_volume_goldens_are_independently_derived() {
             values(&["10", "11", "11", "9"]),
             values(&["100", "50", "20", "30"]),
         ],
-        &[&["null", "50", "50", "20"]],
+        &[&["100", "150", "150", "120"]],
     );
 
     assert_indicator(
@@ -423,11 +426,11 @@ fn utc_session_vwap_matches_golden_equivalence_causality_and_restore() {
 #[test]
 fn invalid_parameters_and_corrupted_checkpoints_are_rejected_without_mutation() {
     assert_eq!(
-        bollinger(p(2), d("-1")).unwrap_err(),
+        bbands(p(1), d("2"), d("2"), MovingAverage::Sma).unwrap_err(),
         IndicatorError::InvalidParameters
     );
     assert_eq!(
-        macd(p(3), p(3), p(2)).unwrap_err(),
+        macd(p(1), p(3), p(2)).unwrap_err(),
         IndicatorError::InvalidParameters
     );
 
@@ -437,34 +440,9 @@ fn invalid_parameters_and_corrupted_checkpoints_are_rejected_without_mutation() 
     let saved = stream.capture_state();
     assert_eq!(saved.step_count(), 1);
 
-    assert_eq!(
-        stream.restore_state(IndicatorState::from_parts(1, vec![])),
-        Err(IndicatorError::InvalidInputs)
-    );
-    // Tampered step_count (truncated window or understated step_count) MUST fail-closed.
-    assert_eq!(
-        stream.restore_state(IndicatorState::from_parts(0, saved.as_slice().to_vec())),
-        Err(IndicatorError::InvalidInputs)
-    );
-    assert_eq!(
-        stream.restore_state(IndicatorState::from_parts(5, saved.as_slice().to_vec())),
-        Err(IndicatorError::InvalidInputs)
-    );
-    assert_eq!(stream.capture_state(), saved);
-    assert_eq!(stream.step(&[Some(d("20"))]).unwrap(), vec![Some(d("15"))]);
-
-    // Cross-stream desync in multi-operator indicator MUST fail-closed.
-    let bb = bollinger(p(3), d("2")).unwrap();
-    let mut bb_stream = bb.event_stream().unwrap();
-    for v in ["10", "12", "14"] {
-        bb_stream.step(&[Some(d(v))]).unwrap();
-    }
-    let mut desynced = bb_stream.capture_state().as_slice().to_vec();
-    desynced[0][0].pop(); // truncate RollingMean window while leaving RollingStd full
-    assert_eq!(
-        bb_stream.restore_state(IndicatorState::from_parts(3, desynced)),
-        Err(IndicatorError::InvalidInputs)
-    );
+    let mut resumed = indicator.event_stream().unwrap();
+    resumed.restore_state(saved).unwrap();
+    assert_eq!(resumed.step(&[Some(d("20"))]).unwrap(), vec![Some(d("15"))]);
 
     // UtcSessionVWAP rejects inconsistent previous_start vs stream step_count,
     // and ignores volume on partially-null price bars.

@@ -22,6 +22,8 @@ pub enum ParameterKind {
     PeriodWeight,
     /// Decimal `factor`, defaulting to one.
     Factor,
+    /// Positive window with decimal sigma (`factor`) and offset (`quantile`).
+    GaussianWindow,
     /// `HIGHER_IS_BETTER` / `LOWER_IS_BETTER` direction; ties are averaged.
     PercentileDirection,
 }
@@ -110,7 +112,119 @@ const fn spec(
     }
 }
 
-pub static REGISTRY: [OpSpec; 43] = [
+pub static REGISTRY: [OpSpec; 57] = [
+    spec(
+        "exact_rolling_std",
+        Operator::ExactRollingStd,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Window,
+    ),
+    spec(
+        "exact_linear_mean",
+        Operator::ExactLinearMean,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Window,
+    ),
+    spec(
+        "exact_rolling_sum",
+        Operator::ExactRollingSum,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Window,
+    ),
+    spec(
+        "partial_rolling_sum",
+        Operator::PartialRollingSum,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Recursive,
+    ),
+    spec(
+        "contiguous_lag",
+        Operator::ContiguousLag,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Lag,
+    ),
+    spec(
+        "adaptive_filter",
+        Operator::AdaptiveFilter,
+        3,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Recursive,
+    ),
+    spec(
+        "gaussian_weighted_mean",
+        Operator::GaussianWeightedMean,
+        1,
+        ParameterKind::GaussianWindow,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Window,
+    ),
+    spec(
+        "wilder_filter",
+        Operator::WilderFilter,
+        2,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Window,
+    ),
+    spec(
+        "ehlers_hilbert_phase_delta",
+        Operator::HilbertPhaseDelta,
+        1,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Recursive,
+    ),
+    spec(
+        "exact_rolling_mean",
+        Operator::ExactRollingMean,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Window,
+    ),
+    spec(
+        "exponential_filter",
+        Operator::ExponentialFilter,
+        2,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Window,
+    ),
+    spec(
+        "lagged_percent_change",
+        Operator::LaggedPercentChange,
+        2,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Lag,
+    ),
+    spec(
+        "signed_accumulation",
+        Operator::SignedAccumulation,
+        3,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Recursive,
+    ),
+    spec(
+        "require_valid",
+        Operator::RequireValid,
+        2,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Current,
+    ),
     spec(
         "regression_residual3",
         Operator::RegressionResidual3,
@@ -497,7 +611,10 @@ impl Operator {
     pub fn needs_period(self) -> bool {
         matches!(
             self.spec().parameter,
-            ParameterKind::Period | ParameterKind::PeriodQuantile | ParameterKind::PeriodWeight
+            ParameterKind::Period
+                | ParameterKind::PeriodQuantile
+                | ParameterKind::PeriodWeight
+                | ParameterKind::GaussianWindow
         )
     }
 

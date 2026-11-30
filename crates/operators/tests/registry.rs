@@ -6,7 +6,21 @@ use onlyalpha_operators::registry::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-const EVERY_OPERATOR: [Operator; 43] = [
+const EVERY_OPERATOR: [Operator; 57] = [
+    Operator::ExactRollingMean,
+    Operator::ExponentialFilter,
+    Operator::LaggedPercentChange,
+    Operator::SignedAccumulation,
+    Operator::RequireValid,
+    Operator::ExactRollingStd,
+    Operator::ExactLinearMean,
+    Operator::ExactRollingSum,
+    Operator::PartialRollingSum,
+    Operator::ContiguousLag,
+    Operator::AdaptiveFilter,
+    Operator::GaussianWeightedMean,
+    Operator::WilderFilter,
+    Operator::HilbertPhaseDelta,
     Operator::RegressionResidual3,
     Operator::ConditionalBeta,
     Operator::CumProductIf,
@@ -55,7 +69,7 @@ const EVERY_OPERATOR: [Operator; 43] = [
 #[test]
 fn registry_owns_one_row_per_operator_with_unique_identity() {
     assert_eq!(REGISTRY.len(), EVERY_OPERATOR.len());
-    assert_eq!(all().len(), 43);
+    assert_eq!(all().len(), 57);
     let names = REGISTRY
         .iter()
         .map(|spec| spec.name)
@@ -121,13 +135,14 @@ fn state_capabilities_follow_shape_and_warmup() {
             "log",
             "multiply",
             "pow",
+            "require_valid",
             "scale",
             "sign",
             "subtract",
             "where"
         ]
     );
-    assert_eq!(count(StateCapability::Checkpointable).len(), 26);
+    assert_eq!(count(StateCapability::Checkpointable).len(), 39);
 }
 
 #[test]
@@ -162,7 +177,10 @@ fn parameter_shape_and_arity_match_the_numeric_kernel() {
     for spec in REGISTRY {
         let needs_period = matches!(
             spec.parameter,
-            ParameterKind::Period | ParameterKind::PeriodQuantile | ParameterKind::PeriodWeight
+            ParameterKind::Period
+                | ParameterKind::PeriodQuantile
+                | ParameterKind::PeriodWeight
+                | ParameterKind::GaussianWindow
         );
         let period =
             NonZeroUsize::new(3.max(spec.operator.minimum_period())).filter(|_| needs_period);
@@ -172,15 +190,22 @@ fn parameter_shape_and_arity_match_the_numeric_kernel() {
                 period,
                 weight: NonZeroUsize::new(2)
                     .filter(|_| spec.parameter == ParameterKind::PeriodWeight),
-                quantile: (spec.parameter == ParameterKind::PeriodQuantile).then(|| 0.into()),
+                quantile: matches!(
+                    spec.parameter,
+                    ParameterKind::PeriodQuantile | ParameterKind::GaussianWindow
+                )
+                .then(|| 0.into()),
+                factor: (spec.parameter == ParameterKind::GaussianWindow).then(|| 6.into()),
                 ..Default::default()
             },
         )
         .unwrap_or_else(|error| panic!("{} rejected valid parameters: {error:?}", spec.name));
-        assert_eq!(
-            kernel.history_limit(),
+        let expected_history = if spec.operator == Operator::PartialRollingSum {
+            period.unwrap().get()
+        } else {
             spec.minimum_observations(period).unwrap()
-        );
+        };
+        assert_eq!(kernel.history_limit(), expected_history);
         assert_eq!(spec.inputs, spec.operator.input_count());
         assert_eq!(
             spec.shape == ExecutionShape::CrossSection,
