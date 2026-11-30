@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
 use super::Error;
-use crate::{MovingAverage, bbands, macd};
+use crate::{MovingAverage, bbands, macd, wma};
 
 #[test]
 fn restore_rejects_truncation_step_tampering_and_mixed_operator_states() {
@@ -37,6 +37,19 @@ fn restore_rejects_truncation_step_tampering_and_mixed_operator_states() {
         interrupted.step(&[Some(10.into())]).unwrap(),
         continuous.step(&[Some(10.into())]).unwrap()
     );
+}
+
+#[test]
+fn moving_average_rejects_a_truncated_window_without_losing_its_state() {
+    let indicator = wma(NonZeroUsize::new(2).unwrap()).unwrap();
+    let mut stream = indicator.event_stream().unwrap();
+    assert_eq!(stream.step(&[Some(1.into())]).unwrap(), [None]);
+    let checkpoint = stream.capture_state();
+    let mut truncated = checkpoint.clone();
+    truncated.operator_states[0][0].pop();
+    assert_eq!(stream.restore_state(truncated), Err(Error::InvalidInputs));
+    assert_eq!(stream.capture_state(), checkpoint);
+    assert_eq!(stream.step(&[Some(4.into())]).unwrap(), [Some(3.into())]);
 }
 
 #[test]

@@ -20,9 +20,11 @@
 
 `compose` 提供纯算子组合 DAG 及两种执行入口。`ComposedIndicator` 提供 `evaluate_vector`、`event_stream` 和输入、输出、预热元数据。`IndicatorDefinition` 公开只读组合节点与输出位置，供因子编译器复用。`ComposedStream` 提供 `step`、`capture_state`、`restore_state`。
 
-`builtin` 按指标名称组织源码。`sma`、`wma`、`roc`、`ema`、`rolling_volatility`、`zscore`、`bbands`、`macd`（含 `MACDCross`）、`rsi`（含 `RSIZone`）、`atr`、`obv`、`vwap`、`stochastic` 和按 UTC 交易日重置的 `UtcSessionVWAP` 均从库根导出。
+`builtin` 按指标名称组织源码。库根导出以下指标构造器和判定类型。
 
 首批 `sma`、`ema`、`roc`、`macd`、`bbands`、`obv` 采用 [TA-Lib v0.8.3](https://github.com/TA-Lib/ta-lib/releases/tag/v0.8.3) 的默认计算口径和工程十进制值。组合内部以 28 位有效数字半偶舍入，公开结果量化为 12 位小数。周期上限为 100,000。SMA、EMA、ROC 周期最小为 1，MACD 快慢周期最小为 2、信号周期最小为 1，BBANDS 周期最小为 2。SMA 和 EMA 从完整窗口出值，ROC 结果以百分数表示。MACD 的结果按快慢线差、信号、柱值排列。`bbands` 接收分别绑定的上下轨倍数与 `MovingAverage`，输出按上轨、中轨、下轨排列。OBV 输入按收盘价、成交量排列，从首条成交量开始累计。六项指标在必需输入缺值时结束当前有效区段，下一段重新预热。
+
+第二批 `wma`、`trima`、`dema`、`tema`、`hma`、`zlema`、`rma` 和 `ma` 同样采用 TA-Lib 0.8.3 的默认计算口径。接收一列价格和显式周期（1 到 100,000），输出一列按原事件对齐的值。缺值当步为空，下一有效区段重新预热。`ma` 可选择 `MovingAverage` 的全部 16 种取值。`Default` 选择 SMA，`Disabled` 和任意周期为 1 的入口将原始输入直接量化到 q12。周期超过上限返回 `BudgetExceeded`。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
@@ -31,8 +33,9 @@ pub mod builtin;
 pub mod compose;
 
 pub use builtin::{
-    MACDCross, MovingAverage, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bbands, ema, macd, obv, roc,
-    rolling_volatility, rsi, sma, stochastic, vwap, wma, zscore,
+    MACDCross, MovingAverage, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bbands, dema, ema,
+    hma, ma, macd, obv, rma, roc, rolling_volatility, rsi, sma, stochastic, tema, trima, vwap, wma,
+    zlema, zscore,
 };
 pub use compose::{ComposedIndicator, ComposedStream, IndicatorDefinition, IndicatorNode, IndicatorState, Result};
 pub use onlyalpha_operators::algebra::{Columns, Decimal, Error as IndicatorError};
@@ -57,6 +60,6 @@ cargo doc -p onlyalpha-indicators --no-deps
 
 [`src/tests/talib_indicators.rs`](src/tests/talib_indicators.rs) 校验首批指标的参考输出、BBANDS 均线选择、双模式逐点等价和检查点恢复。其他指标和 `UtcSessionVWAP` 的公开接口覆盖见 [`tests/certification.rs`](tests/certification.rs)。
 
-[`talib_rust_reference`](src/tests/talib_rust_reference.rs) 从 [TA-Lib 0.8.3 官方 Rust 结果](src/tests/support/talib_rust_v0_8_3/README.md) 读入离线参考，逐列核对六项指标的位置、参数、数值和两种执行形态。
+[`talib_rust_reference`](src/tests/talib_rust_reference.rs) 使用 TA-Lib 0.8.3 官方 Rust 的[首批参考数据](src/tests/support/talib_rust_v0_8_3/README.md)和[第二批均线参考数据](src/tests/support/talib_rust_v0_8_3_moving_averages/README.md)，核对参数、输出位置和数值。`talib_moving_averages` 补充手算边界、大窗口、双模式逐点等价及检查点恢复。
 
 一级目录仅允许 `src/`、`tests/`、`examples/`、`benches/`，按需创建。编译资源归入 `src/`，专用测试数据随测试组织，共享参考数据使用根目录 `test-data/`。

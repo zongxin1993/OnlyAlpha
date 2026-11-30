@@ -4,8 +4,9 @@ pub mod builtin;
 pub mod compose;
 
 pub use builtin::{
-    MACDCross, MovingAverage, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bbands, ema, macd,
-    obv, roc, rolling_volatility, rsi, sma, stochastic, vwap, wma, zscore,
+    MACDCross, MovingAverage, RSIZone, UtcSessionVWAP, UtcSessionVwapState, atr, bbands, dema, ema,
+    hma, ma, macd, obv, rma, roc, rolling_volatility, rsi, sma, stochastic, tema, trima, vwap, wma,
+    zlema, zscore,
 };
 pub use compose::{
     ComposedIndicator, ComposedStream, IndicatorDefinition, IndicatorNode, IndicatorState, Result,
@@ -19,3 +20,7 @@ mod talib_indicators;
 #[cfg(test)]
 #[path = "tests/talib_rust_reference.rs"]
 mod talib_rust_reference;
+
+#[cfg(test)]
+#[path = "tests/talib_moving_averages.rs"]
+mod talib_moving_averages;

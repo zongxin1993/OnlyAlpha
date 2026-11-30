@@ -1,11 +1,16 @@
-use super::period_params;
+use super::{
+    MovingAverage,
+    moving_average::{build, window},
+};
 use crate::compose::{Builder, ComposedIndicator, Result};
 use onlyalpha_operators::algebra::Operator;
 use std::num::NonZeroUsize;
 
+/// Linearly weighted moving average with the largest weight on the newest price.
 pub fn wma(period: NonZeroUsize) -> Result<ComposedIndicator> {
-    let mut b = Builder::new(1);
-    let x = b.input(0);
-    let out = b.op(Operator::DecayLinear, period_params(period), &[x])?;
-    Ok(b.finish(vec![out], period.get()))
+    build(period, MovingAverage::Wma)
+}
+
+pub(super) fn append(builder: &mut Builder, input: usize, period: NonZeroUsize) -> Result<usize> {
+    window(builder, Operator::ExactLinearMean, input, period)
 }
