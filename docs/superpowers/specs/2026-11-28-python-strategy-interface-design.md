@@ -91,7 +91,7 @@
 | [`TradingEngine` 与逐标的 `StrategyPort`](../../../crates/runtime/src/trading.rs) 已持有截面因子矩阵，每个截面读取一次账户快照 | 在相同矩阵与快照上按范围派发；补充组合归属、在途命令、可分配权益和时点证据，确认由对应事实 owner 提供。 |
 | [WIT v2 回调](../../../contracts/wasm/v2/onlyalpha-strategy.wit) 接收单标的或组合截面，[WASM 宿主](../../../crates/wasm-host/src/callback_plugin.rs) 在装载时核对定义、宿主执行契约版本、完整资源预算及组件，每次使用独立 Store | 接入目标到意图的适配和运行证据。由 Run 所有者留存并核验执行绑定，验证 Python 构建产物与实际预算。 |
 | [`onlyalpha-strategy::freeze`](../../../crates/strategy/src/freeze.rs) 从精确作者修订、构建和因子证据准备冻结材料，并通过 WASM 宿主复核原定义、来源和预算。 | 正式发布需要由 Freeze 命令的归属方取得原始证据并提交正式修订，保留原命令及精确关联。 |
-| [端口回测](../../../crates/runtime/src/trading/backtest.rs)、[SIM](../../../crates/runtime/src/trading/sim.rs)、[LIVE](../../../crates/runtime/src/trading/live.rs) 支持注入策略；[默认有限回测](../../../crates/runtime/src/trading/backtest/playback.rs) 核对冻结 `Executor` 且限定单标的 | 正式回测接入 WIT v2 前，需要从 Freeze 和 Run 核验正式修订、回调定义及实际工件的关系。组合回测还需多标的估值、批次准入和结果复核。 |
+| [单标的回调回测](../../../crates/runtime/src/trading/backtest/callback.rs) 通过 Rust 库公开接口装配冻结回调、因子和原始 Bar，按下一开盘模拟成交并复核结果。[公共回调适配](../../../crates/runtime/src/trading/callback.rs) 负责冻结因子绑定、上下文及目标数量换算。 | 正式作业仍需从 Freeze 和 Run 核验正式修订、回调定义及实际工件的关联。SIM／LIVE 的冻结回调接线及三模式一致性需验证；组合回测还需多标的估值、批次准入和结果复核。 |
 
 建议评审优先决定三件事：是否将 Python 正式纳入策略编写入口；首版是否接受上述无私有状态、只做多、目标数量／权重的范围；是否将两种范围共同纳入默认有限回测。若接受，再在正式 ADR 与对应公开契约中定稿。
 

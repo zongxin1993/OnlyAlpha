@@ -5,7 +5,10 @@ use super::{
     sha,
     trading::{BarOperation, bar_request},
 };
-use crate::RunBinding;
+use crate::{
+    RunBinding,
+    trading::finite_owner::{account_at, check_open_position, require_no_active_orders},
+};
 use onlyalpha_broker::{
     AppendIntent, Broker, BrokerCommand, Fact, Journal, Operation, Record, Scope,
 };
@@ -14,7 +17,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel,
     fee::{OnlyOrderFeeEstimate, OnlyOrderFeePolicyBinding, OnlyOrderFundingPlan},
     numeric::{OnlyDecimal, only_divide, only_quantize, only_subtract},
-    value::OnlyPrice,
+    value::{OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_execution::{WorkingState, WorkingStep};
 use onlyalpha_strategy::Program;
@@ -37,6 +40,76 @@ pub fn verify_finite_backtest(
     analytical_baseline: &Value,
     venue: &CompletedMemoryVenue,
     run: &RunBinding,
+) -> Result<(), Error> {
+    let configuration = &execution_binding.record()["configuration"];
+    let cluster = text(&execution_binding.record()["cluster"])?;
+    let first = inputs
+        .records()
+        .first()
+        .ok_or_else(|| err("FINITE_INPUTS"))?;
+    if run.record()["schema_version"] != 1
+        || run.record()["signal_program"] != program.fingerprint()
+        || configuration["generation"] != program.generation()
+        || configuration["engine"] != program.scope().engine.value()
+        || configuration["runtime"] != program.scope().runtime.value()
+        || cluster != program.scope().cluster.value()
+        || configuration["profiles"][cluster]["revision"] != program.revision().fingerprint()
+        || program.revision().universe() != std::slice::from_ref(first.bar().instrument_id())
+        || first.source() != program.source()
+    {
+        return Err(err("FINITE_PROGRAM_BINDING"));
+    }
+    if inputs.records().len() != raw_signals.len() {
+        return Err(err("FINITE_SIGNAL_COUNT"));
+    }
+    boundary(program.verify_finite_completion(
+        inputs.records().iter().map(MarketInput::bar),
+        raw_signals,
+        signal_receipts,
+        signal_checkpoint,
+    ))?;
+    verify_playback(
+        inputs,
+        execution_binding,
+        policy,
+        facts,
+        curve,
+        economic_result,
+        equity_points,
+        analytical_baseline,
+        venue,
+        run,
+        |row, input, held, in_sample, _| {
+            let raw = &raw_signals[row];
+            let close = if in_sample {
+                signal_at_close(input, raw, held)
+            } else {
+                json!({"status":"WARMUP"})
+            };
+            Ok((raw.clone(), close))
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_playback(
+    inputs: &Inputs,
+    execution_binding: &ExecutionBinding,
+    policy: &dyn NextOpenPolicy,
+    facts: &[&Value],
+    curve: &[&Value],
+    economic_result: &Value,
+    equity_points: &[Value],
+    analytical_baseline: &Value,
+    venue: &CompletedMemoryVenue,
+    run: &RunBinding,
+    mut decide: impl FnMut(
+        usize,
+        &MarketInput,
+        bool,
+        bool,
+        &WorkingState,
+    ) -> Result<(Value, Value), Error>,
 ) -> Result<(), Error> {
     let frozen = execution_binding.record();
     let settings = &frozen["policy_settings"];
@@ -68,26 +141,6 @@ pub fn verify_finite_backtest(
     }
     let model = NextOpenModel::new(settings, policy.binding(), initial.into(), cluster)?;
     let final_ns = i64::try_from(&model.end).map_err(|_| err("FINITE_END_TIME"))?;
-    if rows.len() != raw_signals.len() {
-        return Err(err("FINITE_SIGNAL_COUNT"));
-    }
-    if run.record()["signal_program"] != program.fingerprint()
-        || configuration["generation"] != program.generation()
-        || configuration["engine"] != program.scope().engine.value()
-        || configuration["runtime"] != program.scope().runtime.value()
-        || cluster.as_str() != program.scope().cluster.value()
-        || profile["revision"] != program.revision().fingerprint()
-        || program.revision().universe() != std::slice::from_ref(first.bar().instrument_id())
-        || first.source() != program.source()
-    {
-        return Err(err("FINITE_PROGRAM_BINDING"));
-    }
-    boundary(program.verify_finite_completion(
-        rows.iter().map(MarketInput::bar),
-        raw_signals,
-        signal_receipts,
-        signal_checkpoint,
-    ))?;
     let mut transcript = Transcript {
         facts,
         fact_index: 0,
@@ -102,10 +155,9 @@ pub fn verify_finite_backtest(
     )?;
     let binding = json!({"policy":settings,"program":{"scope":{"cluster":cluster},"revision":{"strategy_fingerprint":profile["revision"]}},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});
     let mut pending = Value::Null;
-    let mut held = false;
     let mut sample = None;
     let mut close_rows = curve.iter().copied();
-    for (input, raw_signal) in rows.iter().zip(raw_signals) {
+    for (row, input) in rows.iter().enumerate() {
         let opening = input.opening();
         let start = opening.event_ns();
         let end = input.event_ns();
@@ -117,17 +169,15 @@ pub fn verify_finite_backtest(
             return Err(err("FINITE_INPUT_BINDING"));
         }
         transcript.venue.market(&json!({"kind":"OPEN","sequence":input.sequence(),"bar_start":opening.record()["time"]["unix_nanos"],"instrument":opening.instrument_id().to_record(),"open":opening.price().to_record()}))?;
-        held = verify_opening(&model, policy, &opening, &pending, held, &mut transcript)?;
+        verify_opening(&model, policy, &opening, &pending, &mut transcript)?;
         transcript.venue.market(&json!({"kind":"BAR_REFERENCE","sequence":input.sequence(),"content":onlyalpha_broker::digest(&input.bar().to_record())}))?;
+        let book = transcript.working.position_order_view()?;
+        let held = super::trading::native_bar_has_exposure(&book)?;
         if held {
             verify_mark(input, &binding, &mut equity, &mut transcript)?;
         }
         let in_sample = start >= model.start && start < model.end;
-        let close = if in_sample {
-            signal_at_close(input, raw_signal, held)
-        } else {
-            json!({"status":"WARMUP"})
-        };
+        let (raw_signal, close) = decide(row, input, held, in_sample, &transcript.working)?;
         pending = close["signal"].clone();
         if *transcript.next("BAR")?
             != json!({"input_identity":input.identity(),"source_sequence":input.sequence(),"raw_signal":raw_signal,"policy":close})
@@ -471,16 +521,30 @@ fn verify_opening(
     policy: &dyn NextOpenPolicy,
     opening: &OpeningInput,
     pending: &Value,
-    held: bool,
     transcript: &mut Transcript<'_>,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     if pending.is_null() {
         if *transcript.next("OPEN")? != json!({"status":"NO_PENDING"}) {
             return Err(err("FINITE_OPEN"));
         }
-        return Ok(held);
+        return Ok(());
     }
     let (price, ctx) = model.opening_terms(opening, pending)?;
+    let quantity = model.order_quantity(pending)?;
+    let book = transcript.working.position_order_view()?;
+    require_no_active_orders(&book)?;
+    let at = onlyalpha_domain::time::OnlyTimestamp::from_unix_nanos(opening.event_ns());
+    check_open_position(
+        &account_at(
+            &model.cluster,
+            &at,
+            &transcript.working.account_snapshot()?,
+            &book,
+        )?,
+        opening.instrument_id(),
+        text(&pending["side"])?,
+        &quantity,
+    )?;
     let cause = text(&ctx["cause"])?;
     let identity = opening.identity();
     let request = model.order_request(opening, pending, cause)?;
@@ -493,7 +557,7 @@ fn verify_opening(
         .ok_or_else(|| err("FINITE_OPEN_MISSING"))?;
     let admission = &output["admission"];
     let mut expected = json!({"schema_version":1,"signal":pending,"opening":opening.record(),"execution_price":price.to_record(),"admission":admission});
-    verify_admission(model, &price, &request, &ctx, admission)?;
+    verify_admission(model, &price, &quantity, &request, &ctx, admission)?;
     let at = ctx["time"]
         .as_u64()
         .ok_or_else(|| err("FINITE_OPEN_TIME"))?;
@@ -504,7 +568,7 @@ fn verify_opening(
     if resolved != *admission {
         return Err(err("FINITE_ADMISSION"));
     }
-    let result = match text(&output["status"])? {
+    match text(&output["status"])? {
         "REJECTED" => {
             let reason = text(&output["reason"])?;
             let working = &mut transcript.working;
@@ -524,7 +588,6 @@ fn verify_opening(
             }
             expected["status"] = json!("REJECTED");
             expected["reason"] = json!(reason);
-            held
         }
         "FILLED" if admission["accepted"] == true => {
             let order = text(&preview["order_id"]["value"])?;
@@ -561,8 +624,8 @@ fn verify_opening(
             let snapshot = transcript.working.order(&model.cluster, order)?;
             let mut fill_context = ctx.clone();
             fill_context["trade"] = raw_fill["trade_id"]["value"].clone();
-            let evidence = policy.fill(&snapshot, &price, &model.quantity, &fill_context)?;
-            verify_fill(model, &price, admission, &evidence)?;
+            let evidence = policy.fill(&snapshot, &price, &quantity, &fill_context)?;
+            verify_fill(model, &price, &quantity, admission, &evidence)?;
             let n = transcript.working.sequence() + 1;
             let fill_payload = model.fill_payload(
                 opening,
@@ -582,14 +645,13 @@ fn verify_opening(
             expected["trade"] = fill_context["trade"].clone();
             expected["economic_evidence"] = evidence;
             expected["venue_facts"] = json!([accepted, traded]);
-            pending["side"] == "BUY"
         }
         _ => return Err(err("FINITE_OPEN_STATUS")),
-    };
+    }
     if *transcript.next("OPEN")? != expected {
         return Err(err("FINITE_OPEN"));
     }
-    Ok(result)
+    Ok(())
 }
 
 fn verify_observed_fill(
@@ -615,6 +677,7 @@ fn verify_observed_fill(
 fn verify_admission(
     model: &NextOpenModel,
     price: &OnlyPrice,
+    quantity: &OnlyQuantity,
     request: &Value,
     ctx: &Value,
     admission: &Value,
@@ -659,7 +722,7 @@ fn verify_admission(
     let estimate = boundary(OnlyOrderFeeEstimate::from_record(&contract["estimate"]))?;
     let funding = boundary(OnlyOrderFundingPlan::from_record(&contract["funding"]))?;
     let budget = amount(&admission["fee_budget"])?;
-    model.verify_notional(price, &admission["notional"])?;
+    model.verify_notional(price, quantity, &admission["notional"])?;
     if binding.to_record() != contract["binding"]
         || estimate.to_record() != contract["estimate"]
         || funding.to_record() != contract["funding"]
@@ -675,6 +738,7 @@ fn verify_admission(
 fn verify_fill(
     model: &NextOpenModel,
     price: &OnlyPrice,
+    quantity: &OnlyQuantity,
     admission: &Value,
     fill: &Value,
 ) -> Result<(), Error> {
@@ -685,7 +749,7 @@ fn verify_fill(
     {
         return Err(err("FINITE_FILL_EVIDENCE"));
     }
-    model.verify_notional(price, &fill["gross_notional"])
+    model.verify_notional(price, quantity, &fill["gross_notional"])
 }
 
 fn verify_mark(

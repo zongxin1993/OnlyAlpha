@@ -175,13 +175,32 @@ impl NextOpenModel {
         Ok(())
     }
 
-    pub(crate) fn verify_notional(&self, price: &OnlyPrice, value: &Value) -> Result<(), Error> {
+    pub(crate) fn order_quantity(&self, signal: &Value) -> Result<OnlyQuantity, Error> {
+        let Some(quantity) = signal.get("quantity") else {
+            return Ok(self.quantity.clone());
+        };
+        let amount = boundary(OnlyQuantity::from_record(quantity))?;
+        if amount.to_record() != *quantity
+            || amount.value().is_zero()
+            || amount.precision() != self.quantity.precision()
+        {
+            return Err(err("NEXT_OPEN_QUANTITY"));
+        }
+        Ok(amount)
+    }
+
+    pub(crate) fn verify_notional(
+        &self,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        value: &Value,
+    ) -> Result<(), Error> {
         use onlyalpha_domain::{
             numeric::only_quantize,
             value::{OnlyCurrency, OnlyMoney},
         };
         let currency = boundary(OnlyCurrency::from_record(&self.configuration["currency"]))?;
-        let exact = boundary(only_multiply(price.value(), self.quantity.value()))?;
+        let exact = boundary(only_multiply(price.value(), quantity.value()))?;
         let quantum = boundary(format!("1e-{}", currency.precision()).parse())?;
         let expected = boundary(OnlyMoney::new(
             boundary(only_quantize(&exact, &quantum))?,
@@ -322,7 +341,8 @@ impl NextOpenModel {
         cause: &str,
     ) -> Result<Value, Error> {
         let side = &signal["side"];
-        let request = json!({"schema_version":1,"request_id":{"schema_version":1,"value":format!("NEXT-{cause}")},"instrument_id":input.instrument_id().to_record(),"side":side,"order_type":"MARKET","quantity":self.quantity.to_record(),"time_in_force":"GTC","account_id":{"schema_version":1,"value":self.configuration["account"]},"offset":if side=="BUY"{"NONE"}else{"CLOSE"},"price":null,"stop_price":null,"expire_time":null,"tags":[],"metadata":{"replay_policy":hash(&self.binding),"signal":signal["decision_identity"]},"execution_intent":{"schema_version":2,"side":side,"position_side":"LONG","position_effect":if side=="BUY"{"OPEN"}else{"CLOSE"},"position_mode":"NETTING","close_scope":"ANY","exposure_constraint":"NONE"}});
+        let quantity = self.order_quantity(signal)?;
+        let request = json!({"schema_version":1,"request_id":{"schema_version":1,"value":format!("NEXT-{cause}")},"instrument_id":input.instrument_id().to_record(),"side":side,"order_type":"MARKET","quantity":quantity.to_record(),"time_in_force":"GTC","account_id":{"schema_version":1,"value":self.configuration["account"]},"offset":if side=="BUY"{"NONE"}else{"CLOSE"},"price":null,"stop_price":null,"expire_time":null,"tags":[],"metadata":{"replay_policy":hash(&self.binding),"signal":signal["decision_identity"]},"execution_intent":{"schema_version":2,"side":side,"position_side":"LONG","position_effect":if side=="BUY"{"OPEN"}else{"CLOSE"},"position_mode":"NETTING","close_scope":"ANY","exposure_constraint":"NONE"}});
         Ok(boundary(OnlyOrderRequest::from_record(&request))?.to_record())
     }
 
@@ -407,6 +427,7 @@ impl NextOpenModel {
         let trade = &fill_context["trade"];
         let order = &admitted["order"];
         let request = &admitted["request"];
+        let quantity = boundary(OnlyQuantity::from_record(&request["quantity"]))?;
         let scope = json!({"schema_version":1,"engine":self.configuration["engine"],"runtime":self.configuration["runtime"],"account":self.configuration["account"],"gateway":self.configuration["gateway"],"generation":self.configuration["generation"],"runtime_kind":"BACKTEST","cluster":self.cluster,"revision":self.revision,"instrument":input.instrument_id().to_string(),"request":request["request_id"]["value"]});
         let mut fee = json!({"schema_version":1,"instruction":format!("MODEL-FEE-{cause}"),"source_ref":format!("MODEL-FEE-{cause}"),"policy":admitted["fee_contract"]["binding"]["fingerprint"],"order":order,"trade":trade,"currency":self.configuration["currency"],"charge_target":evidence["charge_target"],"rebate_target":evidence["rebate_target"]});
         let mut settlement = json!({"schema_version":1,"instruction":format!("MODEL-SET-{cause}"),"source_ref":format!("MODEL-SET-{cause}"),"order":order,"trade":trade,"currency":self.configuration["currency"],"model":"CASH_SETTLEMENT","calendar":self.calendar,"policy":self.binding["settlement_policy"],"gross_notional":evidence["gross_notional"],"rounding":"HALF_EVEN"});
@@ -423,7 +444,7 @@ impl NextOpenModel {
             proof["source_digest"] = json!(hash(proof));
         }
         Ok(
-            json!({"schema_version":1,"order":order,"trade":trade,"venue_trade":fill["venue_trade_id"]["value"],"venue_order":fill["venue_order_id"]["value"],"quantity":self.quantity.value().to_string(),"price":price.value().to_string(),"price_precision":price.precision(),"fees":fee,"settlement":settlement,"valuation":valuation,"collateral":no_collateral()}),
+            json!({"schema_version":1,"order":order,"trade":trade,"venue_trade":fill["venue_trade_id"]["value"],"venue_order":fill["venue_order_id"]["value"],"quantity":quantity.value().to_string(),"price":price.value().to_string(),"price_precision":price.precision(),"fees":fee,"settlement":settlement,"valuation":valuation,"collateral":no_collateral()}),
         )
     }
 }

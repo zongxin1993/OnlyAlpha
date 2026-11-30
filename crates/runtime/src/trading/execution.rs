@@ -113,10 +113,11 @@ fn submit<O: EconomicOwner, V>(
     Ok(admission.facts)
 }
 
-fn observe<O: EconomicOwner>(
+fn observe<O: EconomicOwner, V: VenueFacts<O>>(
     owner: &mut O,
-    venue: &mut impl VenueFacts<O>,
+    venue: &mut V,
     fact: &Fact,
+    apply: impl FnOnce(&mut O, &V, &Fact) -> Result<()>,
 ) -> Result<()> {
     if &fact.scope() != owner.scope() {
         return Err(error("TRADING_VENUE_SCOPE"));
@@ -124,7 +125,7 @@ fn observe<O: EconomicOwner>(
     if venue.stage(fact)? == ObservationState::Acknowledged {
         return Ok(());
     }
-    owner.apply_venue(fact)?;
+    apply(owner, venue, fact)?;
     venue.acknowledge(owner, fact)
 }
 
@@ -149,8 +150,12 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
     pub fn owner(&self) -> &O {
         &self.owner
     }
-    pub(super) fn parts_mut(&mut self) -> (&mut O, &mut V) {
-        (&mut self.owner, &mut self.venue)
+    pub(super) fn observe_with(
+        &mut self,
+        fact: &Fact,
+        apply: impl FnOnce(&mut O, &V, &Fact) -> Result<()>,
+    ) -> Result<()> {
+        observe(&mut self.owner, &mut self.venue, fact, apply)
     }
     pub(super) fn owner_mut(&mut self) -> &mut O {
         &mut self.owner
@@ -195,7 +200,7 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> ExecutionPort for VirtualExecution<O,
         )
     }
     fn observe_venue(&mut self, fact: &Fact) -> Result<()> {
-        observe(&mut self.owner, &mut self.venue, fact)
+        self.observe_with(fact, |owner, _, fact| owner.apply_venue(fact))
     }
 }
 
@@ -246,7 +251,12 @@ impl<O: DurableEconomicOwner, G: AuthorizedLiveGateway<O>> ExecutionPort for Liv
         )
     }
     fn observe_venue(&mut self, fact: &Fact) -> Result<()> {
-        observe(&mut self.owner, &mut self.gateway, fact)
+        observe(
+            &mut self.owner,
+            &mut self.gateway,
+            fact,
+            |owner, _, fact| owner.apply_venue(fact),
+        )
     }
 }
 

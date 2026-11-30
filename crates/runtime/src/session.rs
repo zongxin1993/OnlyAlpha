@@ -62,6 +62,43 @@ impl RunBinding {
             value,
         })
     }
+    /// Pins the supplied revision, definition and execution for kernel replay.
+    /// The caller must verify their association against the original published revision.
+    pub fn for_callback(
+        configuration: &RunConfiguration,
+        kernel_artifact: &str,
+        input_pin: &str,
+        strategy_revision: &str,
+        definition: &str,
+        callback_execution: &str,
+    ) -> Result<Self, Error> {
+        if ![
+            kernel_artifact,
+            input_pin,
+            strategy_revision,
+            definition,
+            callback_execution,
+        ]
+        .into_iter()
+        .all(sha)
+        {
+            return Err(error("MEMORY_BINDING_INVALID"));
+        }
+        let value = json!({
+            "schema_version": 2,
+            "configuration": configuration.fingerprint(),
+            "kernel_artifact": kernel_artifact,
+            "input_pin": input_pin,
+            "strategy_revision": strategy_revision,
+            "strategy_definition": definition,
+            "callback_execution": callback_execution,
+        });
+        Ok(Self {
+            fingerprint: fingerprint(&value),
+            value,
+        })
+    }
+
     /// A declared driver pin only. The execution owner must compare its actual
     /// complete driver content; this grants no admission or dispatch capability.
     pub fn with_execution_fingerprint(mut self, execution: &str) -> Result<Self, Error> {

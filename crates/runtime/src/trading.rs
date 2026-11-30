@@ -4,6 +4,7 @@
 //! 因此回测与实盘只在端口实现上不同，不出现 `if mode == Backtest` 之类的分支。
 //! 实盘派单权限属于执行端口；本模块不产出任何外部发单能力。
 pub mod backtest;
+pub mod callback;
 pub mod execution;
 pub mod finite_owner;
 pub mod live;
@@ -354,18 +355,25 @@ pub struct TradingEngine {
     instruments: Vec<OnlyInstrumentId>,
     factors: Vec<BoundFactor>,
     timestamp: Option<OnlyTimestamp>,
+    events: u64,
     submission_failed: bool,
 }
 
 impl TradingEngine {
     pub fn new(instruments: Vec<OnlyInstrumentId>, factors: Vec<NamedFactorExpr>) -> Result<Self> {
+        if factors.is_empty() && !instruments.is_empty() {
+            return Err(error("TRADING_NO_FACTORS"));
+        }
+        Self::with_factors(instruments, factors)
+    }
+
+    fn with_factors(
+        mut instruments: Vec<OnlyInstrumentId>,
+        factors: Vec<NamedFactorExpr>,
+    ) -> Result<Self> {
         if instruments.is_empty() {
             return Err(error("TRADING_NO_INSTRUMENTS"));
         }
-        if factors.is_empty() {
-            return Err(error("TRADING_NO_FACTORS"));
-        }
-        let mut instruments = instruments;
         instruments.sort_by_key(|instrument| instrument.to_string());
         if instruments.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(error("TRADING_DUPLICATE_INSTRUMENT"));
@@ -387,6 +395,7 @@ impl TradingEngine {
             instruments,
             factors: bound,
             timestamp: None,
+            events: 0,
             submission_failed: false,
         })
     }
@@ -403,7 +412,7 @@ impl TradingEngine {
     }
 
     pub fn events(&self) -> u64 {
-        self.factors[0].executor.step_count()
+        self.events
     }
 
     pub fn timestamp(&self) -> Option<&OnlyTimestamp> {
@@ -504,14 +513,7 @@ impl TradingEngine {
         if let Some(strategy) = strategy {
             let account = execution.account(bar.timestamp())?;
             for (index, instrument) in self.instruments.iter().enumerate() {
-                let mut bindings = Vec::with_capacity(self.factors.len());
-                for (factor, cell) in self.factors.iter().zip(&values[index]) {
-                    let value = match cell {
-                        Some(value) => Some(domain_decimal(value)?),
-                        None => None,
-                    };
-                    bindings.push(NamedFactor::new(&factor.name, value).map_err(boundary)?);
-                }
+                let bindings = self.named_values(&values[index])?;
                 for intent in strategy.decide(instrument, &bindings, &account)? {
                     if intent.instrument() != instrument {
                         return Err(error("TRADING_INTENT_INSTRUMENT_MISMATCH"));
@@ -533,12 +535,24 @@ impl TradingEngine {
             }
         }
         self.timestamp = Some(bar.timestamp().clone());
+        self.events += 1;
         Ok(BarOutcome {
             timestamp: bar.timestamp().clone(),
             values,
             intents,
             facts,
         })
+    }
+
+    fn named_values(&self, cells: &[Cell]) -> Result<Vec<NamedFactor>> {
+        self.factors
+            .iter()
+            .zip(cells)
+            .map(|(factor, cell)| {
+                let value = cell.as_ref().map(domain_decimal).transpose()?;
+                NamedFactor::new(&factor.name, value).map_err(boundary)
+            })
+            .collect()
     }
 
     fn rollback(&mut self, snapshots: Vec<ExecutorSnapshot>) -> Result<()> {
@@ -668,6 +682,7 @@ impl TradingEngine {
         }
         self.factors = restored;
         self.timestamp = timestamp;
+        self.events = events;
         Ok(())
     }
 }

@@ -124,6 +124,10 @@ let slice = report.slice_view(0, 0)?;
 
 `FiniteBacktestTask::run` 逐事件通知调用方。若消费中止，`session()` 仍可查询已入账的交易。成功处理全部事件后，调用 `task.finish()` 核验并取得 `CompletedBacktest`。结果包含执行时绑定的 `Program`、原始策略输出、计算回执、检查点、经济结果、收盘权益曲线、分析基准和券商轨迹。生成结果前，`verify_finite_backtest` 接收 `&Program`，对照冻结输入、场所原始记录和经济前缀复核。正式作业发布由外层持久化事务负责。[结果访问器](src/trading/backtest/memory.rs) · [只读核验](src/trading/backtest/finite.rs)
 
+[`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订，并用编译后的规范表达式 UTF-8 文本重算 SHA-256。表达式的 DAG 指纹由计算库维护。
+
+该入口接受一个标的和一个账户簇，使用按时到达的原始 Bar 及其对应的 OHLCV 列。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
+
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
 **内存会话（[src/session.rs](src/session.rs)）**：[`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供有限作业的内存边界。配置使用真实 Components 校验，绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前 typed owner，按输入身份核对重复和冲突；事件须按序 `acknowledge`，未 drain、失败、未满足经济结束条件均不能 `finish`。普通资金／风控拒绝保留未变化的经济状态；其他异常使会话失效。
@@ -149,7 +153,11 @@ let slice = report.slice_view(0, 0)?;
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。研究、回测与实盘使用同一份因子定义：研究与回测结果的逐点一致性由 `trading` 的单元测试直接断言。
 
-当前没有独立 Cargo 示例目标；可从公开入口和所属测试查看调用方式。
+[单标的双均线回测](examples/single_instrument_backtest.rs) 在本地装配两条冻结均线、一个原生 Rust 回调、固定费用政策和模拟券商，输出成交、期末现金及执行指纹。示例使用离线参考数据，可直接从仓库根目录运行。
+
+```bash
+cargo run --locked -p onlyalpha-runtime --example single_instrument_backtest
+```
 
 在仓库根目录执行：
 

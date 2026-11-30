@@ -5,9 +5,9 @@ use crate::{
 use onlyalpha_domain::{strategy::ReadonlyAccountState, time::OnlyTimestamp};
 use onlyalpha_strategy::{
     callback::{
-        Candidate, DecisionTime, InstrumentContext, MissingFactor, PortfolioContext,
-        StrategyFactor, StrategyFactors, StrategyParameter, StrategySchedule, StrategyUniverse,
-        canonical_decimal,
+        CallbackStrategy, Candidate, DecisionTime, InstrumentContext, MissingFactor,
+        PortfolioContext, StrategyFactor, StrategyFactors, StrategyParameter, StrategySchedule,
+        StrategyUniverse, canonical_decimal,
     },
     definition::{CALLBACK_WIT_VERSION, FactorBinding, StrategyDefinition, StrategyInputBinding},
     freeze::{AuthorRevision, BuildEvidence, FreezeError, FreezeInput, FreezeMaterial},
@@ -454,10 +454,14 @@ fn on_bar_distinguishes_missing_factors_from_zero_target_and_uses_fresh_stores()
         visible_until: &time,
         calendar_version: &strategy.definition().input().calendar_version,
     };
+    assert_eq!(
+        strategy.execution_fingerprint(),
+        strategy.binding().fingerprint()
+    );
     let for_factor =
         |strategy: &WasmCallbackStrategy, name: &str, factor, visible_until: &OnlyTimestamp| {
             let factors = StrategyFactors::new(BTreeMap::from([(name.into(), factor)]));
-            strategy.on_bar(&InstrumentContext {
+            let context = InstrumentContext {
                 time: DecisionTime {
                     visible_until,
                     ..decision_time.clone()
@@ -468,7 +472,15 @@ fn on_bar_distinguishes_missing_factors_from_zero_target_and_uses_fresh_stores()
                 open_orders: &[],
                 account: (&account).into(),
                 params: strategy.definition().params(),
-            })
+            };
+            let outcome = strategy.on_bar(&context);
+            if let Ok(expected) = &outcome {
+                assert_eq!(
+                    CallbackStrategy::on_bar(strategy, &context).unwrap(),
+                    expected.value
+                );
+            }
+            outcome
         };
     let missing = StrategyFactor::Missing(MissingFactor::Warmup);
     let hold = for_factor(&strategy, "momentum", missing.clone(), &time).unwrap();

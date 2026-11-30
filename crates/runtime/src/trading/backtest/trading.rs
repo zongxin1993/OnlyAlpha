@@ -38,7 +38,7 @@ pub(crate) fn bar_request(
 
 // Pure quantity predicate over the caller's complete owning Ready view. It
 // supplies neither source freshness nor an execution/valuation capability.
-fn native_bar_has_exposure(state: &Value) -> Result<bool, Error> {
+pub(super) fn native_bar_has_exposure(state: &Value) -> Result<bool, Error> {
     let accounts = state["position_accounts"]
         .as_array()
         .ok_or_else(|| err("POSITION"))?;

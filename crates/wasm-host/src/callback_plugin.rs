@@ -1,7 +1,7 @@
 use crate::config::{ResourceBudget, WasmHostEngine};
 use crate::contract::{
     CallOutcome, Error, HOST_RUNTIME_VERSION, MAX_CANONICAL_PARAMETERS, Result,
-    is_valid_sha256_hex, order_side_wit_name, parse_guest_domain_decimal,
+    is_valid_sha256_hex, order_side_wit_name, parse_guest_domain_decimal, sha256_hex,
 };
 use crate::sandbox::{
     CALLBACK_INTERFACE, CompiledComponent, METADATA_CALL_LIFT_BYTES, SandboxInstance, expect_enum,
@@ -13,9 +13,10 @@ use onlyalpha_domain::{
 };
 use onlyalpha_strategy::{
     callback::{
-        DecisionTime, InstrumentContext, InstrumentDecision, MissingFactor, OpenOrder,
-        OpenOrderStatus, PortfolioContext, PortfolioDecision, StrategyFactor, StrategyFactors,
-        StrategyParameter, StrategySchedule, StrategyUniverse, TargetWeight, canonical_decimal,
+        CallbackStrategy, DecisionTime, InstrumentContext, InstrumentDecision, MissingFactor,
+        OpenOrder, OpenOrderStatus, PortfolioContext, PortfolioDecision, StrategyError,
+        StrategyFactor, StrategyFactors, StrategyParameter, StrategyResult, StrategySchedule,
+        StrategyUniverse, TargetWeight, canonical_decimal,
     },
     definition::StrategyDefinition,
 };
@@ -55,6 +56,10 @@ impl CallbackExecutionBinding {
             "host_version": self.host_version,
             "resource_budget": self.budget.to_record(),
         })
+    }
+
+    pub fn fingerprint(&self) -> String {
+        sha256_hex(self.to_record().to_string().as_bytes())
     }
 
     pub fn from_record(record: &Value) -> Result<Self> {
@@ -106,6 +111,29 @@ pub struct WasmCallbackStrategy {
     compiled: Arc<CompiledComponent>,
     definition: Arc<StrategyDefinition>,
     binding: Arc<CallbackExecutionBinding>,
+    execution_fingerprint: Arc<str>,
+}
+
+impl CallbackStrategy for WasmCallbackStrategy {
+    fn definition(&self) -> &StrategyDefinition {
+        self.definition()
+    }
+
+    fn execution_fingerprint(&self) -> &str {
+        &self.execution_fingerprint
+    }
+
+    fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
+        self.on_bar(ctx)
+            .map(|outcome| outcome.value)
+            .map_err(|error| StrategyError::Callback(error.to_string()))
+    }
+
+    fn on_rebalance(&self, ctx: &PortfolioContext<'_>) -> StrategyResult<PortfolioDecision> {
+        self.on_rebalance(ctx)
+            .map(|outcome| outcome.value)
+            .map_err(|error| StrategyError::Callback(error.to_string()))
+    }
 }
 
 impl WasmCallbackStrategy {
@@ -144,10 +172,12 @@ impl WasmCallbackStrategy {
             METADATA_CALL_LIFT_BYTES,
         )?;
         verify_declaration(&definition, &metadata.value)?;
+        let execution_fingerprint = binding.fingerprint();
         Ok(Self {
             compiled,
             definition: Arc::new(definition),
             binding: Arc::new(binding),
+            execution_fingerprint: execution_fingerprint.into(),
         })
     }
 

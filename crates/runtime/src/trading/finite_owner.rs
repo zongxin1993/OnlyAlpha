@@ -14,7 +14,7 @@ use onlyalpha_domain::{
     numeric::OnlyDecimal,
     strategy::{OrderIntent, ReadonlyAccountState, ReadonlyPosition},
     time::OnlyTimestamp,
-    value::OnlyPrice,
+    value::{OnlyPrice, OnlyQuantity},
 };
 use serde_json::{Value, json};
 
@@ -229,9 +229,11 @@ impl FiniteSessionOwner {
             Some("TRADE") if current.accepted.is_some() => {
                 let accepted = current.accepted.as_ref().expect("accepted opening");
                 let fill = &record["payload"]["fill"];
+                let quantity = OnlyQuantity::from_record(&current.payload["request"]["quantity"])
+                    .map_err(boundary)?;
                 if fill["price"] != current.price.to_record()
                     || fill["reference_price"] != current.opening.price().to_record()
-                    || fill["quantity"] != self.model.quantity.to_record()
+                    || fill["quantity"] != quantity.to_record()
                     || fill["venue_order_id"]["value"] != accepted["payload"]["venue"]
                     || fill["ts_event"]["unix_nanos"] != current.context["time"]
                     || fill["ts_init"]["unix_nanos"] != current.context["time"]
@@ -244,11 +246,14 @@ impl FiniteSessionOwner {
                 }
                 let mut ctx = current.context.clone();
                 ctx["trade"] = fill["trade_id"]["value"].clone();
-                let evidence =
-                    self.policy
-                        .fill(&snapshot, &current.price, &self.model.quantity, &ctx)?;
-                self.model
-                    .verify_notional(&current.price, &evidence["gross_notional"])?;
+                let evidence = self
+                    .policy
+                    .fill(&snapshot, &current.price, &quantity, &ctx)?;
+                self.model.verify_notional(
+                    &current.price,
+                    &quantity,
+                    &evidence["gross_notional"],
+                )?;
                 let n = self.session.sequence() + 1;
                 let payload = self.model.fill_payload(
                     &current.opening,
@@ -278,44 +283,92 @@ impl FiniteSessionOwner {
     }
 }
 
+pub(super) fn account_at(
+    cluster: &str,
+    at: &OnlyTimestamp,
+    account: &Value,
+    book: &Value,
+) -> Result<ReadonlyAccountState> {
+    let mut positions = Vec::new();
+    for allocation in book["position_allocations"]
+        .as_array()
+        .ok_or_else(|| error("FINITE_POSITION"))?
+    {
+        if allocation["cluster"] != cluster {
+            return Err(error("FINITE_POSITION_SCOPE"));
+        }
+        let snapshot = &allocation["snapshot"];
+        let qty = decimal(&snapshot["quantity"])?;
+        if !qty.is_zero() {
+            let instrument = allocation["instrument"]
+                .as_str()
+                .ok_or_else(|| error("FINITE_POSITION"))?
+                .parse()
+                .map_err(boundary)?;
+            let average = if snapshot["average"].is_null() {
+                None
+            } else {
+                Some(decimal(&snapshot["average"])?)
+            };
+            positions.push(ReadonlyPosition::new(instrument, qty, average).map_err(boundary)?);
+        }
+    }
+    ReadonlyAccountState::new(
+        at.clone(),
+        decimal(&account["trade_available"])?,
+        decimal(&account["equity"])?,
+        positions,
+    )
+    .map_err(boundary)
+}
+
+pub(super) fn require_no_active_orders(book: &Value) -> Result<()> {
+    if book["active_order_ids"]
+        .as_array()
+        .is_none_or(|ids| !ids.is_empty())
+    {
+        return Err(error("SIGNAL_POSITION_CONFLICT"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_open_position(
+    account: &ReadonlyAccountState,
+    instrument: &onlyalpha_domain::identifiers::OnlyInstrumentId,
+    side: &str,
+    quantity: &OnlyQuantity,
+) -> Result<()> {
+    let position = match account.positions() {
+        [] => None,
+        [position] if position.instrument() == instrument && !position.quantity().is_negative() => {
+            Some(position.quantity())
+        }
+        _ => return Err(error("SIGNAL_POSITION_CONFLICT")),
+    };
+    let valid = match side {
+        "BUY" => true,
+        "SELL" => position.is_some_and(|held| held >= quantity.value()),
+        _ => false,
+    };
+    if !valid {
+        return Err(error("SIGNAL_POSITION_CONFLICT"));
+    }
+    Ok(())
+}
+
 impl EconomicOwner for FiniteSessionOwner {
     fn scope(&self) -> &Scope {
         &self.scope
     }
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
-        let account = self.session.account_snapshot()?;
         let book = self.session.position_order_view()?;
-        let mut positions = Vec::new();
-        for allocation in book["position_allocations"]
-            .as_array()
-            .ok_or_else(|| error("FINITE_POSITION"))?
-        {
-            if allocation["cluster"] != self.model.cluster {
-                return Err(error("FINITE_POSITION_SCOPE"));
-            }
-            let snapshot = &allocation["snapshot"];
-            let qty = decimal(&snapshot["quantity"])?;
-            if !qty.is_zero() {
-                let instrument = allocation["instrument"]
-                    .as_str()
-                    .ok_or_else(|| error("FINITE_POSITION"))?
-                    .parse()
-                    .map_err(boundary)?;
-                let average = if snapshot["average"].is_null() {
-                    None
-                } else {
-                    Some(decimal(&snapshot["average"])?)
-                };
-                positions.push(ReadonlyPosition::new(instrument, qty, average).map_err(boundary)?);
-            }
-        }
-        ReadonlyAccountState::new(
-            at.clone(),
-            decimal(&account["trade_available"])?,
-            decimal(&account["equity"])?,
-            positions,
+        require_no_active_orders(&book)?;
+        account_at(
+            &self.model.cluster,
+            at,
+            &self.session.account_snapshot()?,
+            &book,
         )
-        .map_err(boundary)
     }
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission> {
         self.ensure_active()?;
@@ -323,6 +376,7 @@ impl EconomicOwner for FiniteSessionOwner {
             .prepared
             .as_ref()
             .ok_or_else(|| error("FINITE_OPEN_REQUIRED"))?;
+        let quantity = self.model.order_quantity(signal)?;
         if at.unix_nanos() != &opening.event_ns()
             || intent.instrument() != opening.instrument_id()
             || signal["side"] != intent.side().as_str()
@@ -330,28 +384,23 @@ impl EconomicOwner for FiniteSessionOwner {
             || intent.order_type().as_str() != "MARKET"
             || intent.time_in_force().as_str() != "GTC"
             || intent.limit_price().is_some()
-            || intent.quantity() != self.model.quantity.value()
+            || intent.quantity() != quantity.value()
         {
             return Err(error("FINITE_INTENT_MISMATCH"));
         }
         let book = self.session.position_order_view()?;
-        let positions = self.account(at)?;
-        let held = positions.positions();
-        if book["active_order_ids"]
-            .as_array()
-            .is_none_or(|v| !v.is_empty())
-            || !match intent.side().as_str() {
-                "BUY" => held.is_empty(),
-                "SELL" => {
-                    held.len() == 1
-                        && held[0].instrument() == intent.instrument()
-                        && held[0].quantity() == intent.quantity()
-                }
-                _ => false,
-            }
-        {
-            return Err(error("SIGNAL_POSITION_CONFLICT"));
-        }
+        require_no_active_orders(&book)?;
+        check_open_position(
+            &account_at(
+                &self.model.cluster,
+                at,
+                &self.session.account_snapshot()?,
+                &book,
+            )?,
+            intent.instrument(),
+            intent.side().as_str(),
+            &quantity,
+        )?;
         let (price, ctx) = self.model.opening_terms(opening, signal)?;
         let cause = ctx["cause"].as_str().ok_or_else(|| error("FINITE_CAUSE"))?;
         let request = self.model.order_request(opening, signal, cause)?;
@@ -383,7 +432,8 @@ impl EconomicOwner for FiniteSessionOwner {
             }
             (Some(true), Some("MODEL_ACCEPT")) => {
                 self.model.verify_settlement_policy(&admission)?;
-                self.model.verify_notional(&price, &admission["notional"])?;
+                self.model
+                    .verify_notional(&price, &quantity, &admission["notional"])?;
                 let order = preview["order_id"]["value"]
                     .as_str()
                     .ok_or_else(|| error("FINITE_ORDER_ID"))?;
