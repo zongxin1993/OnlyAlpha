@@ -582,7 +582,7 @@ mod tests {
             )
             .unwrap()
         };
-        let artifact = crate::model::content_fingerprint(&manifest);
+        let artifact = crate::record::content_fingerprint(&manifest);
         let schedule = StrategySchedule::InstrumentBarClose;
         let original = definition(artifact.clone(), schedule, "close");
         let loaded = registry.load("hold", original.clone()).unwrap();

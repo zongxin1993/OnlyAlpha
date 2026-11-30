@@ -95,24 +95,6 @@ pub struct RunBinding {
     fingerprint: String,
 }
 impl RunBinding {
-    pub fn new(
-        configuration: &RunConfiguration,
-        kernel_artifact: &str,
-        input_pin: &str,
-        signal_program: &str,
-    ) -> Result<Self, Error> {
-        if ![kernel_artifact, input_pin, signal_program]
-            .into_iter()
-            .all(sha)
-        {
-            return Err(error("MEMORY_BINDING_INVALID"));
-        }
-        let value = json!({"schema_version":1,"configuration":configuration.fingerprint(),"kernel_artifact":kernel_artifact,"input_pin":input_pin,"signal_program":signal_program});
-        Ok(Self {
-            fingerprint: fingerprint(&value),
-            value,
-        })
-    }
     /// Pins the supplied revision, definition and execution for kernel replay.
     /// The caller must verify their association against the original published revision.
     pub fn for_callback(

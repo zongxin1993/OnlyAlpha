@@ -10,9 +10,8 @@ fn compatible(output: &Value, input: &Value) -> bool {
         && (!output["nullable"].as_bool().expect("validated")
             || input["nullable"].as_bool().expect("validated"))
         && output["dimensions"] == input["dimensions"]
-        && (input["semantic_type"] == "PREDICATE_OPERAND"
-            || (output["semantic_type"] == input["semantic_type"]
-                && output["unit"] == input["unit"]))
+        && output["semantic_type"] == input["semantic_type"]
+        && output["unit"] == input["unit"]
 }
 impl Graph {
     pub fn new(nodes: Vec<(Definition, Option<String>)>) -> Result<Self> {
@@ -162,3 +161,7 @@ pub(crate) fn order(nodes: &[(&str, &Value)]) -> Result<Vec<usize>> {
     }
     Ok(ordered)
 }
+
+#[cfg(test)]
+#[path = "tests/graph_contract.rs"]
+mod contract_tests;

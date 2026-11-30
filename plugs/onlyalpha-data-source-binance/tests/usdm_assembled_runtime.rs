@@ -288,11 +288,13 @@ struct Run {
 impl Run {
     fn create(cfg: Value) -> Self {
         let configuration = RunConfiguration::from_record(cfg.clone()).unwrap();
-        let binding = RunBinding::new(
+        let binding = RunBinding::for_callback(
             &configuration,
             &"e".repeat(64),
             &"c".repeat(64),
             &"d".repeat(64),
+            &"f".repeat(64),
+            &"a".repeat(64),
         )
         .unwrap();
         let session = Session::new(&configuration, &binding).unwrap();

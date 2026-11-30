@@ -130,11 +130,13 @@ impl Driver {
         venue.connect().unwrap();
         venue.authenticate().unwrap();
         let configuration = RunConfiguration::from_record(cfg.clone()).unwrap();
-        let pins = RunBinding::new(
+        let pins = RunBinding::for_callback(
             &configuration,
             &artifact(),
             &"c".repeat(64),
             &"d".repeat(64),
+            &"e".repeat(64),
+            &"f".repeat(64),
         )
         .unwrap();
         let session = Session::new(&configuration, &pins).unwrap();

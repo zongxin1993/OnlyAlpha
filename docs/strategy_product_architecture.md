@@ -146,8 +146,7 @@ MACD.golden_cross == true
 Close > MA20
 ```
 
-The internal Boolean Predicate truth tables and portable test corpus are defined in
-[Predicate semantics](predicate-semantics.md); these calculations do not themselves authorize execution.
+当前条件判断由 Python／Rust 策略回调表达，按冻结因子及只读上下文计算目标。[策略作者与执行契约](strategy.md)
 
 ### 4.2 Factor → Primary Score
 

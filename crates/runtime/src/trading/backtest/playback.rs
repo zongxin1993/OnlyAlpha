@@ -1,123 +1,28 @@
-use super::memory::{CompletedBacktest, ExecutionBinding, FrozenVenue, MemoryRunSpec};
-use super::next_open::signal_at_close;
-use super::{
-    FrozenReplay, Inputs, MemoryBacktestVenue, NextOpenModel, NextOpenPolicy, boundary, err,
-};
+use super::memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
+use super::{FrozenReplay, Inputs, MemoryBacktestVenue, NextOpenModel, NextOpenPolicy, err};
 use crate::trading::{
     execution::{VirtualExecution, VirtualVenue},
     finite_owner::FiniteSessionOwner,
 };
 use crate::{
-    EventOutcome, ExecutionPort, NamedFactorExpr, OnlyAlphaRuntime, Session, StrategyPort,
-    TradingEngine, TradingEvent, TradingEventPort, TradingRunError, TradingTask,
+    EventOutcome, ExecutionPort, Session, StrategyPort, TradingEngine, TradingEvent,
+    TradingEventPort, TradingRunError, TradingTask,
 };
 use onlyalpha_broker::Fact;
 use onlyalpha_domain::{
-    enums::{OnlyOrderSide, OnlyOrderType, OnlyTimeInForce},
-    identifiers::OnlyInstrumentId,
-    numeric::OnlyDecimal,
-    strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
+    strategy::{OrderIntent, ReadonlyAccountState},
     time::OnlyTimestamp,
 };
 use onlyalpha_execution::Error;
-use onlyalpha_strategy::{Executor, NodePort, SignalExecution};
 use serde_json::{Value, json};
-use std::cell::RefCell;
 
 pub(super) struct CloseOutput {
     pub raw: Value,
-    pub receipts: Option<Value>,
     pub policy: Value,
 }
 
 pub(super) trait CloseStrategy: StrategyPort {
     fn take_close(&self) -> Option<CloseOutput>;
-}
-
-struct SignalState<C: NodePort> {
-    signal: SignalExecution<C>,
-    row: usize,
-    last: Option<CloseOutput>,
-}
-
-struct FrozenStrategy<'a, C: NodePort> {
-    inputs: &'a Inputs,
-    quantity: OnlyDecimal,
-    warmup: usize,
-    state: RefCell<SignalState<C>>,
-}
-
-impl<C: NodePort> StrategyPort for FrozenStrategy<'_, C> {
-    fn decide(
-        &self,
-        instrument: &OnlyInstrumentId,
-        factors: &[NamedFactor],
-        account: &ReadonlyAccountState,
-    ) -> Result<Vec<OrderIntent>, Error> {
-        let mut state = self.state.borrow_mut();
-        let input = self
-            .inputs
-            .records()
-            .get(state.row)
-            .ok_or_else(|| err("SIGNAL_INPUT_EXHAUSTED"))?;
-        if state.last.is_some()
-            || input.bar().instrument_id() != instrument
-            || &input.event_ns() != account.timestamp().unix_nanos()
-            || factors.len() != 1
-            || factors[0].value() != Some(input.bar().close().value())
-        {
-            return Err(err("SIGNAL_INPUT_BINDING"));
-        }
-        let signal = boundary(state.signal.process(input.bar()))?.to_record();
-        let receipts = state.signal.receipts().clone();
-        let close = if state.row < self.warmup {
-            json!({"status":"WARMUP"})
-        } else {
-            let position = account
-                .positions()
-                .iter()
-                .find(|p| p.instrument() == instrument);
-            if position.is_some_and(|p| !p.quantity().is_zero() && p.quantity() != &self.quantity) {
-                return Err(err("POLICY_POSITION_SHAPE"));
-            }
-            signal_at_close(
-                input,
-                &signal,
-                position.is_some_and(|p| !p.quantity().is_zero()),
-            )
-        };
-        let intent = match close["signal"]["side"].as_str() {
-            None => Vec::new(),
-            Some(side) => vec![boundary(OrderIntent::new(
-                instrument.clone(),
-                if side == "BUY" {
-                    OnlyOrderSide::Buy
-                } else {
-                    OnlyOrderSide::Sell
-                },
-                OnlyOrderType::Market,
-                self.quantity.clone(),
-                None,
-                OnlyTimeInForce::Gtc,
-                close["signal"]["decision_identity"]
-                    .as_str()
-                    .ok_or_else(|| err("SIGNAL_IDENTITY"))?,
-            ))?],
-        };
-        state.last = Some(CloseOutput {
-            raw: signal,
-            receipts: Some(receipts),
-            policy: close,
-        });
-        state.row += 1;
-        Ok(intent)
-    }
-}
-
-impl<C: NodePort> CloseStrategy for FrozenStrategy<'_, C> {
-    fn take_close(&self) -> Option<CloseOutput> {
-        self.state.borrow_mut().last.take()
-    }
 }
 
 type MarketExecution<'a> = VirtualExecution<FiniteSessionOwner, MemoryBacktestVenue<'a>>;
@@ -157,8 +62,6 @@ struct Playback<'a> {
     warmup: usize,
     events: Vec<Value>,
     curve: Vec<Value>,
-    raw: Vec<Value>,
-    receipts: Vec<Value>,
     bytes: usize,
 }
 
@@ -190,24 +93,13 @@ impl Playback<'_> {
         strategy: &impl CloseStrategy,
         execution: &mut DelayedExecution<'_>,
     ) -> Result<Option<TradingEvent>, Error> {
-        if let Some(CloseOutput {
-            raw,
-            receipts,
-            policy,
-        }) = strategy.take_close()
-        {
+        if let Some(CloseOutput { raw, policy }) = strategy.take_close() {
             let input = &self.inputs.records()[self.row];
             self.pending_signal = policy["signal"].clone();
             if self.pending_signal.is_null() == execution.pending.is_some() {
                 return Err(err("SIGNAL_INTENT_RELATION"));
             }
             self.event("BAR", json!({"input_identity":input.identity(),"source_sequence":input.sequence(),"raw_signal":raw,"policy":policy}))?;
-            if let Some(receipts) = receipts {
-                self.charge(&raw)?;
-                self.charge(&receipts)?;
-                self.raw.push(raw);
-                self.receipts.push(receipts);
-            }
             if self.row >= self.warmup {
                 let marker = json!({"bar_start_ns":input.opening().event_ns().to_string(),"bar_end_ns":input.event_ns().to_string(),"execution_prefix":execution.market.owner().session().sequence()});
                 self.charge(&marker)?;
@@ -291,14 +183,11 @@ pub(super) struct PlaybackTask<'a, S> {
     started: bool,
 }
 
-pub(super) struct PlaybackCompletion<S> {
-    pub strategy: S,
+pub(super) struct PlaybackCompletion {
     pub session: crate::CompletedSession,
     pub venue: onlyalpha_broker_virtual::CompletedMemoryVenue,
     pub binding: ExecutionBinding,
     pub policy: Box<dyn NextOpenPolicy>,
-    pub raw: Vec<Value>,
-    pub receipts: Vec<Value>,
     pub events: Vec<Value>,
     pub curve: Vec<Value>,
     pub baseline: Value,
@@ -320,7 +209,7 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         let panel = replay.panel;
         let end = i64::try_from(&model.end).map_err(|_| err("MEMORY_SAMPLE_WINDOW"))?;
         let revision = &spec.configuration.record()["profiles"][&spec.cluster]["revision"];
-        let driver_binding = json!({"policy":spec.policy_settings,"program":{"scope":{"cluster":spec.cluster},"revision":{"strategy_fingerprint":revision}},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});
+        let driver_binding = json!({"policy":spec.policy_settings,"strategy":{"cluster":spec.cluster,"revision":revision},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});
         let source = MemoryBacktestVenue::input_fingerprint(panel, inputs, end);
         let venue = MemoryBacktestVenue::new(
             &spec.configuration,
@@ -360,8 +249,6 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
             warmup: panel.warmup(),
             events: vec![],
             curve: vec![],
-            raw: vec![],
-            receipts: vec![],
             bytes,
         };
         let task = TradingTask::new(
@@ -403,8 +290,8 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         self.completed = true;
         Ok(())
     }
-    pub(super) fn finish(self) -> Result<PlaybackCompletion<S>, Error> {
-        let (engine, tape, strategy, execution) = self.task.into_parts();
+    pub(super) fn finish(self) -> Result<PlaybackCompletion, Error> {
+        let (engine, tape, _, execution) = self.task.into_parts();
         if !self.completed
             || !tape.exhausted
             || execution.pending.is_some()
@@ -429,128 +316,13 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         let venue = venue.finish()?;
         let (session, policy) = owner.finish(self.initial, self.end)?;
         Ok(PlaybackCompletion {
-            strategy,
             session,
             venue,
             binding: tape.binding,
             policy,
-            raw: tape.raw,
-            receipts: tape.receipts,
             events: tape.events,
             curve: tape.curve,
             baseline,
         })
-    }
-}
-
-pub struct FiniteBacktestTask<'a, C: NodePort>(PlaybackTask<'a, FrozenStrategy<'a, C>>);
-
-impl<C: NodePort> FiniteBacktestTask<'_, C> {
-    pub fn session(&self) -> &Session {
-        self.0.session()
-    }
-
-    pub fn run(
-        &mut self,
-        consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<(), Error>,
-    ) -> Result<(), TradingRunError> {
-        self.0.run(consume)
-    }
-
-    pub fn finish(self) -> Result<CompletedBacktest, Error> {
-        let completed = self.0.finish()?;
-        let inputs = completed.strategy.inputs;
-        let mut signal = completed.strategy.state.into_inner().signal;
-        let checkpoint = boundary(signal.finish_barrier())?;
-        CompletedBacktest::verified(
-            completed.binding,
-            completed.session,
-            completed.venue,
-            signal.program().clone(),
-            checkpoint,
-            completed.raw,
-            completed.receipts,
-            completed.events,
-            completed.curve,
-            completed.baseline,
-            inputs,
-            &*completed.policy,
-        )
-    }
-}
-
-impl OnlyAlphaRuntime {
-    pub fn backtest<'a, C: NodePort>(
-        &self,
-        replay: FrozenReplay<'a>,
-        spec: MemoryRunSpec,
-        inputs: &'a Inputs,
-        mut executor: Executor<C>,
-        policy: Box<dyn NextOpenPolicy>,
-        venue: FrozenVenue,
-    ) -> Result<FiniteBacktestTask<'a, C>, Error> {
-        boundary(executor.require_genesis())?;
-        let panel = replay.panel;
-        let binding = ExecutionBinding::new(
-            &spec.configuration,
-            &spec.policy_settings,
-            spec.initial_ns,
-            &spec.cluster,
-            &policy.binding(),
-            &venue,
-            panel,
-        )?;
-        let model = NextOpenModel::new(
-            &spec.policy_settings,
-            policy.binding(),
-            spec.initial_ns.into(),
-            &spec.cluster,
-        )?;
-        let config = spec.configuration.record();
-        let program = executor.program();
-        if spec.binding.record()["execution"] != binding.fingerprint()
-            || spec.binding.record()["input_pin"] != inputs.fingerprint()
-            || spec.binding.record()["signal_program"] != program.fingerprint()
-            || program.generation() != config["generation"]
-            || program.scope().engine.value() != config["engine"]
-            || program.scope().runtime.value() != config["runtime"]
-            || program.scope().cluster.value() != spec.cluster
-            || config["profiles"][&spec.cluster]["revision"] != program.revision().fingerprint()
-            || program.revision().universe() != panel.instrument_ids()
-            || panel.instrument_count() != 1
-        {
-            return Err(err("MEMORY_PROGRAM_BINDING"));
-        }
-        for (i, input) in inputs.records().iter().enumerate() {
-            let start = input.opening().event_ns();
-            if input.source() != program.source()
-                || input.bar().bar_type().semantic() != program.revision().semantic()
-                || start < spec.initial_ns.into()
-                || input.event_ns() > model.end
-                || (start < model.start) != (i < panel.warmup())
-            {
-                return Err(err("MEMORY_INPUT_BINDING"));
-            }
-        }
-        if panel.warmup() >= inputs.records().len() {
-            return Err(err("MEMORY_SAMPLE_WINDOW"));
-        }
-        let strategy = FrozenStrategy {
-            inputs,
-            quantity: model.quantity.value().clone(),
-            warmup: panel.warmup(),
-            state: RefCell::new(SignalState {
-                signal: SignalExecution::new(executor),
-                row: 0,
-                last: None,
-            }),
-        };
-        let engine = self.trading_engine(
-            panel.instrument_ids().to_vec(),
-            vec![NamedFactorExpr::compile("close", "$close")?],
-        )?;
-        Ok(FiniteBacktestTask(PlaybackTask::new(
-            replay, &spec, inputs, binding, model, policy, &venue, strategy, engine,
-        )?))
     }
 }

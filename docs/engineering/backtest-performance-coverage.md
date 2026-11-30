@@ -8,10 +8,8 @@
 | fee / margin / settlement | Fee绑定/记账、现货无保证金初始化、结算状态 | benches/recovery.rs：new/restore/capture，Fee报价与首次/重复记账，Settlement首次/重复整笔成交准入 | Margin现货空状态，不声称测过永续保证金算法 |
 | domain | Bar解析与规范值校验 | benches/workload.rs：16/128/740 bars | 输入解析Value在计时外，领域解码在计时内 |
 | clock | 调度与时钟推进 | benches/workload.rs：16/128/740 timers | 排程准备在外，dispatch单独测，不混称策略速度 |
-| predicates | 数值判定、nullable分支 | benches/workload.rs：16/128/740 comparisons | 实际gt/ge/le literal比较；typed operands解析在外，true/false/null先功能校验 |
 | operators | Native Operator v2 十进制stream | benches/workload.rs：rolling_mean/delay 20窗口，16/128/740 samples | 使用实际algebra::Stream，非未被该回测使用的固定整数SMA |
 | calculation | scoped cursor/receipt 有序批处理 | benches/workload.rs：1/32/256 events | prepare+commit，精确工作量和revision断言 |
-| strategy | graph executor与checkpoint | benches/workload.rs：16/128/740 bars | 复用公开集成测试NodePort，单独测调度，不冒充真实私有Python因子成本 |
 | calculation | 原生算子的计算适配 | [benches/native_operator.rs](../../crates/calculation/benches/native_operator.rs)，按样本计量 | 测量 `rolling_mean` 和 `delay` 的逐点推进，计时前核对状态恢复 |
 | market-data | 行情状态cache更新/恢复 | benches/workload.rs：16/128/740 actual bars | history_limit128，输入读取在外，状态候选创建在外 |
 | market-data-construction | Provider-native dependency graph校验/编译 | benches/workload.rs：1/8/32 graphs | 使用当前原始图，不声称执行了未使用的聚合算法 |
@@ -20,7 +18,6 @@
 | broker | 原生BrokerCommand校验 | benches/workload.rs：16/128/740 submits | 使用原OrderRequest并显式绑定受控account_id，未发送订单，不包含模拟成交或网络 |
 | execution | typed组件cold restore / 准入规划 | benches/recovery.rs | 同前缀ADMIT规划、成功/资金不足拒绝的cold/reused检查与恢复分开，完整输入与结果断言 |
 | runtime | 内存会话执行、持久化端口恢复与结果读取 | benches/retained.rs：memory.execute／result.read／durability.recovery；recovery.rs：8/32/128 事实行恢复与 apply | 事实行由公开 prepare 接口生成，不依赖 SQLite 快照或文件日志 |
-| runtime（有限回放） | 冻结输入、有限内存回测与结果读取 | [benches/finite_backtest.rs](../../crates/runtime/benches/finite_backtest.rs) 分别记录 `memory.execute` 和 `result.read` 的耗时 | 按实际 Bar 数计量，逐轮比对结果摘要 |
 
 ## 尚未认定实际执行的候选
 

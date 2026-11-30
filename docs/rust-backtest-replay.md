@@ -1,6 +1,6 @@
 # Rust 回测事件执行与恢复契约
 
-有限回测调用 `runtime.backtest(replay, spec, &inputs, executor, policy, venue)`，传入冻结行情回放、运行规格、逐条输入、策略执行器、下一开盘策略和冻结场所配置，成功后取得 `FiniteBacktestTask<'_, C>`。调用 `task.run(consume)` 进入与 SIM、LIVE 共用的交易事件循环，回调接收每个事件及其处理结果。`run` 成功返回后，调用 `task.finish()` 消费任务，核验成功后返回 `CompletedBacktest`。见[有限任务实现](../crates/runtime/src/trading/backtest/playback.rs)。
+有限回测调用 `runtime.backtest_callback(request, policy)`，请求绑定冻结行情、因子、策略回调、经济政策和场所配置，返回 `CallbackBacktestTask`。调用 `run(consume)` 进入统一事件循环，处理完全部输入后调用 `finish`，核验通过后取得 `CompletedCallbackBacktest`。[有限回测实现](../crates/runtime/src/trading/backtest/callback.rs)
 
 需要自行装配因子、策略和执行端口时，使用 [`OnlyAlphaRuntime::backtest_with_ports`](../crates/runtime/src/trading/backtest.rs)，返回通用 `TradingTask`。有限作业的内存完成与正式发布遵循 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 和[有限作业契约](job-execution-contract.md)。原 Backend 退役期间没有 PostgreSQL 发布服务。
 
@@ -14,7 +14,7 @@ Research 与交易按同一冻结因子定义和精确参数逐点对齐。预�
 
 `NEXT_OPEN_LONG_ONLY_V1` 在 T 收盘保留信号，到 T+1 的真实 `bar_start`，用开盘价、冻结的买卖乘数、费用和当时账户状态准入。拒绝须保留原因，订单、派发、成交均为零。通过后由绑定的虚拟场所按同一开盘整笔成交，场所回报依次经 `stage → apply_venue → acknowledge` 入账。该 Bar 的收盘估值与策略决策发生在其后。
 
-当前next-open示例保留0.01 BTC、10000 USDT、单多头、无加仓／做空／杠杆及原有费用／滑点规则；这些是例子的绑定，不是通用Kernel硬编码。全量成交模型必须证明其实际capacity／fee资源假设，不能用任意摘要替代；其他市场模型按各自精确规则执行。
+当前单标的回调回测支持只做多的目标总数量调整，下一开盘重新核对实际资金与市场政策。数量、费用、滑点及场所假设由本次冻结配置提供。全量成交模型必须证明其实际capacity／fee资源假设，不能用任意摘要替代；其他市场模型按各自精确规则执行。
 
 订单、资金、仓位及Ledger由各owner维护。持仓按实际最后可见价估值；输入结束不虚构平仓／手续费／成交。缺失或未知状态不能误标完成，取消不表示所有外部影响已撤销。
 
@@ -22,7 +22,7 @@ Research 与交易按同一冻结因子定义和精确参数逐点对齐。预�
 
 typed owner常驻，维护完整因果与必要紧凑结果。不每Bar重读持久历史、全量组件restore或构造整套checkpoint比较，也不把旧Source表原样改成Vec<Value>。预算不足明确拒绝，不自动落文件或SQLite。
 
-有限任务完成要求实际耗尽输入、标记末根无后继开盘的信号、排空场所回报并验证经济应用及终态。[独立核验函数 `verify_finite_backtest`](../crates/runtime/src/trading/backtest/finite.rs) 按原 `Program`、冻结输入和回执重建执行前缀、收盘权益、回撤、基准及闭合交易周期。产品宿主还须证明实际子进程已回收、Attempt 仍持有有效认领。客户端数据、空队列或摘要相同均不足以建立完成。
+有限任务完成要求实际耗尽输入、标记末根无后继开盘的信号、排空场所回报并验证经济应用及终态。[独立核验函数 `verify_callback_backtest`](../crates/runtime/src/trading/backtest/callback.rs) 按冻结回调、因子及输入重建执行前缀、收盘权益、回撤、基准及闭合交易周期。产品宿主还须证明实际子进程已回收、Attempt 仍持有有效认领。客户端数据、空队列或摘要相同均不足以建立完成。
 
 正式结果由PostgreSQL一次原子发布，全成员和Run／Attempt终态同时可见；查询读取正式成员，不重新跑整段回测。
 

@@ -179,10 +179,7 @@ Result 和 Artifact final verification；失败或取消留下的 upstream facts
 
 [ADR 0139](adr/0139-linux-first-rust-trading-kernel-migration.md) 记录了早期在 Linux Compose 中分模块替换 Python 内核的决策。当前 Rust 开发和验证环境见[工程指南](../AGENTS.md)。[迁移计划](rust-kernel-migration-work-program.md)保留当时的建设顺序。
 
-Canonical Rust libraries occupy direct directories under `crates/` under ADR 0149. `crates/predicates/` owns Predicate semantics.
-It is not a separately deployed service or Plugin. The initial stateless Predicate library is exercised by the existing shared
-[Boolean Predicate corpus](predicate-semantics.md) and [integer reference/literal comparison vectors](integer-predicate-semantics.md), the [Boolean/string equality corpus](scalar-equality-semantics.md) and [finite Decimal reference/literal comparisons](decimal-predicate-semantics.md); its presence does not select it for an active Runtime or create another writer.
-Build/validation setup is described in [Linux Rust development](rust-kernel-development.md).
+Rust 基础库位于 `crates/`。策略作者接口和冻结回调执行见[策略契约](strategy.md)，开发与验证入口见[工程指南](../AGENTS.md)。
 
 ADR 0139 section 1.2 defines module-oriented migration: audit Python first, then implement complete corresponding Rust functional
 modules with independent library build/test and mechanically enforced dependency direction. The canonical Domain library belongs
@@ -292,11 +289,7 @@ MarketData Validate / Process
 → Market Rule / Risk / Order
 ```
 
-Indicator 和 Factor 没有交易权限。P9.0 Closure 后，生产 Strategy 不再是可子类化 Python callback，也不再接收订单、仓位、
-账户、风险或 Broker Context。唯一执行链是 `strategy_fingerprint → load_verified StrategyRevision → TRADING Calculation graph →
-StrategyDecision`。Cluster Factory 只把 resolved `OnlyStrategyExecutionPlan` 交给 Cluster，Cluster 内部唯一
-`OnlyRevisionStrategyAdapter` 同步产生 `ELIGIBILITY/ENTRY/EXIT`，并通过 `OnlyClusterPipelineResult.strategy_decision` 显式交付。
-`StrategyDecision` 不是 Order Intent；Portfolio/Position Policy、Risk 与 Order 仍是下游独立权威。
+Indicator 和 Factor 提供计算值。Python／Rust 策略回调读取冻结因子和只读交易上下文，返回维持或目标决策。Runtime 将目标换算为 `OrderIntent`，Portfolio、Risk、Order 和经济状态继续由各自模块负责。正式策略身份由不可变修订绑定。[现行策略契约](strategy.md)
 
 Trading Resolver 只验证 Revision 已绑定的 exact TRADING implementation，不导入或要求 RESEARCH runtime backend。Research Calculation
 在读取 Dataset 行前冻结 exact per-node implementation plan，并把 Result producer provenance 发布为独立 immutable Execution Evidence；

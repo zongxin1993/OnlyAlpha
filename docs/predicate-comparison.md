@@ -1,5 +1,7 @@
 # Stateless Predicate comparison diagnostic
 
+> 历史参考。本文对应的 JSON 策略谓词执行链路已退役，当前作者与执行边界见[策略契约](strategy.md)。
+
 > 历史契约。旧 Python Generation 比较服务和 Rust `predicate-diagnostic` 可执行文件均已退役。此文记录原工件和诊断协议，供查阅历史记录。
 
 This Infrastructure diagnostic compares the six stateless Boolean/terminal types in

@@ -86,7 +86,7 @@ fn graph_enforces_every_port_axis_and_target_separation() {
     );
 }
 #[test]
-fn predicate_operand_wildcard_does_not_coerce_dtype() {
+fn graph_requires_matching_semantics_units_and_dtype() {
     let (a, b) = pair();
     let mut b = b.to_record();
     b["inputs"][0]["semantic_type"] = json!("PREDICATE_OPERAND");
@@ -96,7 +96,7 @@ fn predicate_operand_wildcard_does_not_coerce_dtype() {
             (a.clone(), None),
             (Definition::from_record(&b).unwrap(), None)
         ])
-        .is_ok()
+        .is_err()
     );
     b["inputs"][0]["data_type"] = json!("STRING");
     assert!(

@@ -1,5 +1,7 @@
 # Exact integer Predicate comparison semantics
 
+> 历史参考。本文对应的 JSON 策略谓词执行链路已退役，当前作者与执行边界见[策略契约](strategy.md)。
+
 This Contract describes the existing semantic-version `1` registered double-reference INTEGER Predicate subset. Exact type IDs
 are `onlyalpha.predicate.internal.compare.<op>.integer.refs`, with `<op>` exactly `eq`, `ne`, `lt`, `le`, `gt`, `ge`.
 Definitions have no parameters, nullable INTEGER `left`/`right`, nullable BOOLEAN `value` with PREDICATE_VALUE semantics,

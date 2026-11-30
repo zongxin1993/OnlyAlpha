@@ -364,7 +364,6 @@ impl CallbackDecision<'_> {
             return Ok((
                 CloseOutput {
                     raw,
-                    receipts: None,
                     policy: json!({"status":"WARMUP"}),
                 },
                 vec![],
@@ -401,7 +400,6 @@ impl CallbackDecision<'_> {
             return Ok((
                 CloseOutput {
                     raw,
-                    receipts: None,
                     policy: json!({"status":status}),
                 },
                 vec![],
@@ -413,7 +411,6 @@ impl CallbackDecision<'_> {
         Ok((
             CloseOutput {
                 raw,
-                receipts: None,
                 policy: json!({"status":"PENDING","signal":signal}),
             },
             vec![intent],
@@ -604,50 +601,78 @@ impl CompletedCallbackBacktest {
         request: &BacktestRequest<'_>,
         policy: &dyn NextOpenPolicy,
     ) -> Result<(), Error> {
-        let (binding, model, callback) = request.prepare(policy)?;
-        if self.execution_binding.record() != binding.record()
-            || self.binding().record() != request.spec.binding.record()
-        {
-            return Err(err("CALLBACK_RUN_BINDING"));
-        }
-        let mut replay = request.replay.genesis();
-        let mut engine = callback.engine(replay.panel.instrument_ids().to_vec())?;
-        let mut unused = FactorReplay;
-        let decide = CallbackDecision {
-            callback,
-            run: self.binding().fingerprint(),
-            precision: model.quantity.precision(),
-        };
-        verify_playback(
-            request.inputs,
-            &binding,
+        verify_callback_backtest(
+            request,
             policy,
+            &self.execution_binding,
+            self.binding(),
             &self.facts.iter().collect::<Vec<_>>(),
             &self.curve.iter().collect::<Vec<_>>(),
             self.session.economic_result(),
             self.session.equity_points(),
             &self.baseline,
             &self.venue,
-            self.binding(),
-            |row, input, _, in_sample, working| {
-                let Some(TradingEvent::Market(bar)) = replay.next_event()? else {
-                    return Err(err("CALLBACK_INPUT_EXHAUSTED"));
-                };
-                let outcome = engine.advance::<FiniteCallback<'_>, _>(&bar, None, &mut unused)?;
-                let factors = engine.named_values(&outcome.values()[0])?;
-                let book = working.position_order_view()?;
-                require_no_active_orders(&book)?;
-                let account = account_at(
-                    &model.cluster,
-                    bar.timestamp(),
-                    &working.account_snapshot()?,
-                    &book,
-                )?;
-                let (close, _) = decide.evaluate(row, input, &factors, &account, in_sample)?;
-                Ok((close.raw, close.policy))
-            },
         )
     }
+}
+
+/// 使用冻结回调及因子重新计算决策，并核验原始券商事实和经济结果。
+#[allow(clippy::too_many_arguments)]
+pub fn verify_callback_backtest(
+    request: &BacktestRequest<'_>,
+    policy: &dyn NextOpenPolicy,
+    execution_binding: &ExecutionBinding,
+    run: &RunBinding,
+    facts: &[&Value],
+    curve: &[&Value],
+    economic_result: &Value,
+    equity_points: &[Value],
+    baseline: &Value,
+    venue: &CompletedMemoryVenue,
+) -> Result<(), Error> {
+    let (binding, model, callback) = request.prepare(policy)?;
+    if execution_binding.record() != binding.record()
+        || run.record() != request.spec.binding.record()
+    {
+        return Err(err("CALLBACK_RUN_BINDING"));
+    }
+    let mut replay = request.replay.genesis();
+    let mut engine = callback.engine(replay.panel.instrument_ids().to_vec())?;
+    let mut unused = FactorReplay;
+    let decide = CallbackDecision {
+        callback,
+        run: run.fingerprint(),
+        precision: model.quantity.precision(),
+    };
+    verify_playback(
+        request.inputs,
+        &binding,
+        policy,
+        facts,
+        curve,
+        economic_result,
+        equity_points,
+        baseline,
+        venue,
+        run,
+        |row, input, _, in_sample, working| {
+            let Some(TradingEvent::Market(bar)) = replay.next_event()? else {
+                return Err(err("CALLBACK_INPUT_EXHAUSTED"));
+            };
+            let outcome = engine.advance::<FiniteCallback<'_>, _>(&bar, None, &mut unused)?;
+            let factors = engine.named_values(&outcome.values()[0])?;
+            let book = working.position_order_view()?;
+            require_no_active_orders(&book)?;
+            let account = account_at(
+                &model.cluster,
+                bar.timestamp(),
+                &working.account_snapshot()?,
+                &book,
+            )?;
+            let (close, _) = decide.evaluate(row, input, &factors, &account, in_sample)?;
+            Ok((close.raw, close.policy))
+        },
+    )
 }
 
 struct FactorReplay;
