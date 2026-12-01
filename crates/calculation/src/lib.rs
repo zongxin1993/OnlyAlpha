@@ -30,6 +30,10 @@ pub use state::{
 };
 
 #[cfg(test)]
+#[path = "tests/adr_efi_reference.rs"]
+mod adr_efi_reference;
+
+#[cfg(test)]
 #[path = "tests/average_true_range_reference.rs"]
 mod average_true_range_reference;
 

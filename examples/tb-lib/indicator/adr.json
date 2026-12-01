@@ -1,0 +1,11 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "adr",
+  "description": "平均振幅。对最近完整周期内每根 K 线的最高价减最低价取算术平均，单位与价格相同。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 14, "minimum": 1, "maximum": 100000}
+  },
+  "expression": "ExactRollingMean($high - $low, :period)"
+}
