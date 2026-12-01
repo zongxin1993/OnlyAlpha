@@ -1,0 +1,17 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "swak_hp",
+  "description": "Ehlers Swiss Army Knife 的单极点高通。对相邻收盘价差递推滤波，抑制慢变趋势，连续区段首值为零。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 20, "minimum": 5, "maximum": 100000}
+  },
+  "definitions": {
+    "sine": "SinPi(1 / :period)",
+    "cosine": "SinPi(0.5 - 1 / :period)",
+    "gain": "2 * #sine / (#sine + #cosine)",
+    "difference": "$close - Coalesce(Ref($close, 1), $close)"
+  },
+  "expression": "AdaptiveFilter(#difference * (1 - #gain / 2) / #gain, #gain, 0)"
+}

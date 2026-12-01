@@ -1,0 +1,11 @@
+# case	variant	period	start	close
+hp_default	hp	-	0	2,3,8,4,3,4,5,7
+hp_anchor	hp	16	3	2,3,8,4,3,4,5,7
+hp_min	hp	5	0	2,3,8,4,3,4,5,7
+hp_max	hp	100000	0	wave
+hp_flat	hp	20	0	8*12
+hp_gap	hp	20	0	2,7,NaN,9,8,3,2
+hp_initial	hp	20	0	8
+hp_below	hp	4	0	1
+hp_above	hp	100001	0	1
+hp_overflow	hp	20	0	1,40000000000000000
