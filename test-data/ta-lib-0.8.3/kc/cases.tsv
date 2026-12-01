@@ -1,0 +1,23 @@
+# id	ema_period	atr_period	multiplier	start	high;low;close
+kc_default	-	-	-	0	10*20,12,10,10;6*20,8,6,6;8*20,12,8,8
+kc_short	-	-	-	0	10*19;6*19;8*19
+kc_ema_longer	5	2	2	0	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+kc_atr_longer	2	4	1.5	0	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+kc_atr_one	3	1	1	0	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+kc_negative	3	2	-2	0	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+kc_anchor	2	4	1.5	6	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+kc_missing	2	3	1	0	8,9,9,10,NaN,10,10,10,10,10;4,5,5,4,7,6,6,6,6,6;6,7,7,6,9,8,8,8,8,8
+kc_ema_maximum	100000	2	1	0	10*100001;6*100001;8*100001
+kc_atr_maximum	2	100000	1	0	10*100002;6*100002;8*100002
+kc_public_overflow	2	2	8000000000000000	0	8,8,10,8;8,8,6,8;8*4
+kc_ema_minimum_invalid	1	1	1	0	8;4;6
+kc_ema_maximum_invalid	100001	1	1	0	8;4;6
+kc_atr_minimum_invalid	2	0	1	0	8;4;6
+kc_atr_maximum_invalid	2	100001	1	0	8;4;6
+kc_multiplier_minimum_invalid	2	1	-3.5e37	0	8;4;6
+kc_multiplier_maximum_invalid	2	1	4e37	0	8;4;6
+kc_multiplier_positive_endpoint	2	1	30000000000000002158062836758597337088	0	8*4;8*4;8*4
+kc_multiplier_negative_endpoint	2	1	-30000000000000002158062836758597337088	0	8*4;8*4;8*4
+kc_multiplier_positive_adjacent_outside	2	1	30000000000000006880429319628242550784	0	8*4;8*4;8*4
+kc_multiplier_negative_adjacent_outside	2	1	-30000000000000006880429319628242550784	0	8*4;8*4;8*4
+kc_close_gap	2	3	1	0	8,9,9,10,11,10,10,10,10,10;4,5,5,4,7,6,6,6,6,6;6,7,7,6,NaN,8,8,8,8,8

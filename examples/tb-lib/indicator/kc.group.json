@@ -1,0 +1,25 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "kc",
+  "precision": "q28",
+  "members": ["kc_upper", "kc_middle", "kc_lower"],
+  "parameters": {
+    "ema_period": {"type": "integer", "default": 20, "minimum": 2, "maximum": 100000},
+    "atr_period": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100000},
+    "multiplier": {
+      "type": "decimal",
+      "default": "2",
+      "minimum": "-30000000000000002158062836758597337088",
+      "maximum": "30000000000000002158062836758597337088"
+    }
+  },
+  "imports": ["trange"],
+  "definitions": {
+    "typical_price": "($high + $low + $close) / 3",
+    "atr_input": "RequireValid(#trange, ContiguousLag(#typical_price, Max2(:ema_period - :atr_period, 0)))",
+    "atr": "WilderFilter(#atr_input, #atr_input, :atr_period)",
+    "centre": "SeededEMA(#typical_price, :ema_period, #atr)",
+    "width": "Scale(#atr, :multiplier)"
+  }
+}
