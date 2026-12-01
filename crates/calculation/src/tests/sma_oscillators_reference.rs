@@ -288,35 +288,27 @@ fn literal_formula(name: &str, inputs: &Inputs, periods: &[usize]) -> Vec<Cell> 
         .collect()
 }
 
-fn assert_over_budget(expr: &FactorExpr, inputs: &Inputs, expected: &[Cell], lookback: usize) {
-    let len = inputs["high"].len();
-    assert_eq!((len, lookback), (200_000, 199_998));
+fn check_ac_column_budget(expr: &FactorExpr, inputs: &Inputs, expected: &[Cell], lookback: usize) {
+    assert_eq!((inputs["high"].len(), lookback), (200_000, 199_998));
+    let actual = check_modes(expr, inputs, lookback, "AC 200000-bar axis");
+    assert_eq!(&actual[lookback..], expected);
+
+    let over_budget_len = 300_000;
+    let over_budget: Inputs = inputs
+        .iter()
+        .map(|(field, values)| {
+            let mut values = values.clone();
+            values.resize(over_budget_len, None);
+            (field.clone(), values)
+        })
+        .collect();
+    assert!(expr.vector_work(over_budget_len, 1) < MAX_WINDOW_WORK);
     let error = "FACTOR_EXPR_RESOURCE_BUDGET";
-    assert_eq!(expr.evaluate_vector(inputs).unwrap_err().to_string(), error);
-    assert_eq!(
-        expr.evaluate_panel(std::slice::from_ref(inputs))
-            .unwrap_err()
-            .to_string(),
-        error
-    );
-    assert_eq!(
-        check_modes(
-            expr,
-            &prefix(inputs, len - 1),
-            lookback,
-            "AC admitted prefix"
-        )[lookback..],
-        expected[..1]
-    );
-    let mut event = expr.event_executor().unwrap();
-    for index in 0..len {
-        let value = event.step(&event_at(inputs, index)).unwrap();
-        assert_eq!(
-            value.as_ref(),
-            index
-                .checked_sub(lookback)
-                .and_then(|i| expected[i].as_ref())
-        );
+    for result in [
+        expr.evaluate_vector(&over_budget).unwrap_err(),
+        expr.evaluate_panel(&[over_budget]).unwrap_err(),
+    ] {
+        assert_eq!(result.to_string(), error);
     }
 }
 
@@ -391,7 +383,7 @@ fn sma_oscillators_match_official_rust_and_independent_decimal_expectations() {
                     Some((-9_999_600_004i64).into())
                 ]
             );
-            assert_over_budget(expr, &inputs, &official, lookback);
+            check_ac_column_budget(expr, &inputs, &official, lookback);
             continue;
         }
         let actual = check_modes(expr, &inputs, lookback, id);

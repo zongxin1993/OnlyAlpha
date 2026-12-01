@@ -4,7 +4,7 @@ use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use serde_json::{Value, json};
 
 use crate::factor_expr::{BoundFactorAsset, FactorAsset};
-use crate::money_flow_reference::{Cell, FIELDS, Inputs, check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{Cell, FIELDS, Inputs, check_modes, inputs, official, row, rows};
 
 const ASSET: &str = include_str!("../../../../examples/tb-lib/indicator/adosc.json");
 const AD: &str = include_str!("../../../../examples/tb-lib/indicator/ad.json");

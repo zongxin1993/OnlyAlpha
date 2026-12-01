@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 
 use crate::factor_expr::{FactorAsset, FactorExpr};
-use crate::money_flow_reference::{Cell, FIELDS, Inputs, check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{Cell, FIELDS, Inputs, check_modes, inputs, official, row, rows};
 
 const ASSET: &str = include_str!("../../../../examples/tb-lib/indicator/ad.json");
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/ad/cases.tsv");

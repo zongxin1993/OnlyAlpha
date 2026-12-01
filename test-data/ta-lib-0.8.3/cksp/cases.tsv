@@ -1,0 +1,18 @@
+# id	period	multiplier	stop_period	start	high;low;close
+cksp_default	-	-	-	0	10*20,12,10,10;6*20,8,6,6;8*20,12,8,8
+cksp_short	2	1	2	0	10*3;6*3;8*3
+cksp_moving	2	1	2	0	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+cksp_no_offset	2	0	2	0	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+cksp_single_stop	2	0.5	1	0	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+cksp_anchor	2	1	2	5	8,11,12,11,9,14,9,9;4,5,8,3,5,6,4,4;6,10,12,6,8,13,5,5
+cksp_missing	2	1	2	0	8,9,9,NaN,11,10,10,10,10;4,5,5,4,7,6,6,6,6;6,7,7,6,9,8,8,8,8
+cksp_period_maximum	100000	1	1	0	10*100002;6*100002;8*100002
+cksp_stop_maximum	2	1	100000	0	10*100003;6*100003;8*100003
+cksp_multiplier_maximum	2	3e37	1	0	10*3;10*3;10*3
+cksp_period_lower_bound	1	1	1	0	8;4;6
+cksp_period_upper_bound	100001	1	1	0	8;4;6
+cksp_stop_lower_bound	2	1	0	0	8;4;6
+cksp_stop_upper_bound	2	1	100001	0	8;4;6
+cksp_multiplier_lower_bound	2	-1	1	0	8;4;6
+cksp_multiplier_upper_bound	2	4e37	1	0	8;4;6
+cksp_public_overflow	2	8000000000000000	1	0	8,8,10,8;8,8,6,8;8*4

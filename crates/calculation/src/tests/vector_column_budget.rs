@@ -36,10 +36,14 @@ fn vector_budget_counts_live_columns_and_each_repeated_argument() {
     assert_eq!(columns.released_at(2), &[1]);
     assert_eq!(columns.released_at(3), &[0, 2]);
     assert_eq!(dag.output, 3);
-    assert_eq!(columns.peak_cells(dag, 100, 1), 500 + kernel.state_cells());
-    assert_eq!(columns.peak_cells(dag, 100, 2), 800 + kernel.state_cells());
+    assert_eq!(columns.peak_cells(dag, 100, 1), 400 + kernel.state_cells());
+    assert_eq!(columns.peak_cells(dag, 100, 2), 700 + kernel.state_cells());
 
     let mut allocated = [vec![1], vec![2], vec![3], vec![4]];
+    assert_eq!(columns.argument(2, inputs, 0, &mut allocated[1]), vec![2]);
+    assert_eq!(allocated[1], vec![2]);
+    assert_eq!(columns.argument(2, inputs, 1, &mut allocated[1]), vec![2]);
+    assert!(allocated[1].is_empty());
     columns.release(&mut allocated, 2);
     assert_eq!(allocated, [vec![1], vec![], vec![3], vec![4]]);
     columns.release(&mut allocated, 3);

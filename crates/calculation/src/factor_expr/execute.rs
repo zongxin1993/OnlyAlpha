@@ -165,8 +165,13 @@ pub(crate) fn evaluate_vector(
                 .map(|(a, b)| compare_cell(*op, a, b))
                 .collect(),
             Instruction::Op { kernel, inputs, .. } => {
-                let args: Vec<Vec<Option<Decimal>>> =
-                    inputs.iter().map(|&id| values[id].clone()).collect();
+                let args: Vec<Vec<Option<Decimal>>> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(position, &id)| {
+                        columns.argument(index, inputs, position, &mut values[id])
+                    })
+                    .collect();
                 VectorKernel::evaluate(kernel, &args).map_err(map_op_error)?
             }
             Instruction::Lead { input, offset } => {
@@ -264,7 +269,15 @@ pub(crate) fn evaluate_panel(
                         .map(|inst_idx| {
                             let args: Vec<Vec<Option<Decimal>>> = inputs
                                 .iter()
-                                .map(|&id| values[id][inst_idx].clone())
+                                .enumerate()
+                                .map(|(position, &id)| {
+                                    columns.argument(
+                                        index,
+                                        inputs,
+                                        position,
+                                        &mut values[id][inst_idx],
+                                    )
+                                })
                                 .collect();
                             VectorKernel::evaluate(kernel, &args).map_err(map_op_error)
                         })
