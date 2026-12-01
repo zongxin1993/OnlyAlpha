@@ -18,6 +18,7 @@ OnlyAlpha 测试数据根目录。放置规则见根目录 `AGENTS.md` 的 “Te
 | `results/` | 已封存的 Engine Result 参考样本 | 生成命令保留在各自清单中 |
 | `runtime/` | Runtime 装配测试 YAML | `tests/config`、`tests/integration` |
 | `scenarios/` | 场景 YAML | `tests/market`、`tests/scenario` |
+| [`ta-lib-0.8.3/macd/`](ta-lib-0.8.3/macd/README.md) | TA-Lib 0.8.3 官方 Rust MACD 输入、输出与误差界 | Calculation 和 Indicators 的库单元测试 |
 
 - [market-data-state](market-data-state/README.md): independent common state operations and strict schema-2 records; no whole-module Python parity or Runtime admission claim.
 

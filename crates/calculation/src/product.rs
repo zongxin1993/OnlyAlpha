@@ -197,7 +197,8 @@ fn semantics<'a>(v: &'a Value, work: &mut Work) -> Result<(BTreeSet<&'a str>, Va
         return Err(Error::Invalid);
     }
     let inputs = ports(&v["inputs"])?;
-    if ports(&v["outputs"])?.is_empty() {
+    let outputs = ports(&v["outputs"])?;
+    if outputs.is_empty() {
         return Err(Error::Invalid);
     }
     member(
@@ -215,6 +216,9 @@ fn semantics<'a>(v: &'a Value, work: &mut Work) -> Result<(BTreeSet<&'a str>, Va
         ],
     )?;
     if v["kind"] == "FACTOR" {
+        if outputs.len() != 1 {
+            return Err(Error::Invalid);
+        }
         member(&v["factor_kind"], &["TIME_SERIES", "CROSS_SECTION"])?;
     } else if !v["factor_kind"].is_null() {
         return Err(Error::Invalid);

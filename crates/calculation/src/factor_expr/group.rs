@@ -1,15 +1,14 @@
 //! Declarative factor group import, parameter binding and calculation identity.
 
 use super::{
-    FactorExpr,
+    FactorAsset, FactorExpr, MAX_EXPR_BYTES,
+    asset::{Fields, exact_fields, identifier, name, parse_fields, read_string},
     compile::compile_group,
-    parser::{MAX_EXPR_BYTES, MAX_IDENT_LEN},
 };
 use crate::{
     Result,
     record::{LIMIT, err, hash},
 };
-use onlyalpha_metadata_json::object_fields;
 use onlyalpha_operators::{
     algebra::MAX_WINDOW,
     registry::{NUMERIC_POLICY, SEMANTIC_VERSION},
@@ -20,7 +19,6 @@ use std::{
     sync::Arc,
 };
 
-const MAX_GROUP_JSON_BYTES: usize = 1024 * 1024;
 pub(super) const GROUP_PRECISION: &str = "q28";
 const IDENTITY_FIELDS: &[&str] = &["factor_set", "factor_set_version", "group"];
 const MACD_PERIOD_MINIMUMS: [(&str, u64); 3] =
@@ -83,8 +81,9 @@ pub struct BoundFactorMember {
 }
 
 impl FactorGroup {
-    /// Imports the group manifest and `(file_name, JSON)` pairs, using manifest member order.
-    pub fn from_json(definition: &str, members: &[(&str, &str)]) -> Result<Self> {
+    /// Imports `<group>.group.json` by basename and its `(file_name, JSON)` members.
+    /// At least two distinct member assets are required, in manifest order.
+    pub fn from_json(file_name: &str, definition: &str, members: &[(&str, &str)]) -> Result<Self> {
         let fields = parse_fields(definition)?;
         exact_fields(
             &fields,
@@ -99,6 +98,9 @@ impl FactorGroup {
             ],
         )?;
         let identity = GroupIdentity::read(&fields)?;
+        if file_name != format!("{}.group.json", identity.group) {
+            return Err(err("FACTOR_GROUP_FILE_NAME_MISMATCH"));
+        }
         if read_string(fields["precision"], LIMIT)? != GROUP_PRECISION {
             return Err(err("FACTOR_GROUP_PRECISION_UNSUPPORTED"));
         }
@@ -106,7 +108,7 @@ impl FactorGroup {
         let member_names: Vec<String> = serde_json::from_str(fields["members"])
             .map_err(|_| err("FACTOR_GROUP_MEMBERS_INVALID"))?;
         let count = member_names.len();
-        if count == 0 || count > super::MAX_DAG_NODES || count != members.len() {
+        if count < 2 || count > super::MAX_DAG_NODES || count != members.len() {
             return Err(err("FACTOR_GROUP_MEMBER_SET_MISMATCH"));
         }
         let mut by_name = BTreeMap::new();
@@ -285,77 +287,23 @@ impl MemberSource {
                 "expression",
             ],
         )?;
-        if GroupIdentity::read(&fields)? != *identity {
+        let asset = FactorAsset::read(file_name, &fields)?;
+        if asset.factor_set() != identity.factor_set
+            || asset.factor_set_version() != identity.factor_set_version
+            || identifier(name(fields["group"])?)? != identity.group
+        {
             return Err(err("FACTOR_GROUP_MEMBER_IDENTITY_MISMATCH"));
         }
-        let name = identifier(name(fields["name"])?)?;
-        if file_name != format!("{name}.json") {
-            return Err(err("FACTOR_GROUP_MEMBER_FILE_NAME_MISMATCH"));
-        }
-        let description = read_string(fields["description"], LIMIT)?;
-        if description.trim().is_empty() {
-            return Err(err("FACTOR_GROUP_MEMBER_DESCRIPTION_REQUIRED"));
-        }
-        let expression = read_string(fields["expression"], MAX_EXPR_BYTES)?;
+        let description = asset
+            .description
+            .filter(|description| !description.trim().is_empty())
+            .ok_or_else(|| err("FACTOR_GROUP_MEMBER_DESCRIPTION_REQUIRED"))?;
         Ok(Self {
-            name,
+            name: asset.name,
             description,
-            expression,
+            expression: asset.expression,
         })
     }
-}
-
-type Fields<'a> = BTreeMap<String, &'a str>;
-
-fn parse_fields(input: &str) -> Result<Fields<'_>> {
-    if input.len() > MAX_GROUP_JSON_BYTES {
-        return Err(err("FACTOR_GROUP_JSON_BUDGET"));
-    }
-    let fields = object_fields(input).map_err(|_| err("FACTOR_GROUP_JSON_OBJECT_INVALID"))?;
-    if fields.len() > super::MAX_DAG_NODES {
-        return Err(err("FACTOR_GROUP_JSON_BUDGET"));
-    }
-    Ok(fields
-        .into_iter()
-        .map(|(name, value)| (name, value.get()))
-        .collect())
-}
-
-fn exact_fields(fields: &Fields<'_>, expected: &[&str]) -> Result<()> {
-    if fields.len() != expected.len() || expected.iter().any(|field| !fields.contains_key(*field)) {
-        return Err(err("FACTOR_GROUP_JSON_FIELDS_INVALID"));
-    }
-    Ok(())
-}
-
-fn read_string(text: &str, max_bytes: usize) -> Result<String> {
-    let value: String =
-        serde_json::from_str(text).map_err(|_| err("FACTOR_GROUP_TEXT_REQUIRED"))?;
-    if value.len() > max_bytes {
-        return Err(err("FACTOR_GROUP_TEXT_BUDGET"));
-    }
-    Ok(value)
-}
-
-fn name(text: &str) -> Result<String> {
-    let value = read_string(text, LIMIT)?;
-    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(err("FACTOR_GROUP_NAME_INVALID"));
-    }
-    Ok(value)
-}
-
-fn identifier(value: String) -> Result<String> {
-    let mut bytes = value.bytes();
-    if value.len() > MAX_IDENT_LEN
-        || !bytes
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return Err(err("FACTOR_GROUP_IDENTIFIER_INVALID"));
-    }
-    Ok(value)
 }
 
 fn parameter_rules(raw_rules: &str) -> Result<BTreeMap<String, ParameterRule>> {

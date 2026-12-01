@@ -1,4 +1,4 @@
-use onlyalpha_calculation::factor_expr::{FactorExpr, PanelDagState};
+use onlyalpha_calculation::factor_expr::{FactorAsset, FactorExpr, PanelDagState};
 use onlyalpha_operators::algebra::Decimal;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -480,18 +480,18 @@ fn published_formula_alphas_match_independent_panel_results() {
                 hex_digest(&Sha256::digest(definition.as_bytes())),
                 "{name} definition SHA-256"
             );
-            let asset: Value = serde_json::from_str(definition).unwrap();
-            assert_eq!(asset["name"], name);
-            assert_eq!(asset["factor_set"], set, "{name}");
+            let asset =
+                FactorAsset::from_json(feature["file"].as_str().unwrap(), definition).unwrap();
+            assert_eq!(asset.name(), name);
+            assert_eq!(asset.factor_set(), set, "{name}");
             assert_eq!(
-                asset["factor_set_version"], manifest["factor_set_version"],
+                asset.factor_set_version(),
+                manifest["factor_set_version"].as_str().unwrap(),
                 "{name}"
             );
-            let expr = FactorExpr::compile_with_allowed_fields(
-                asset["expression"].as_str().unwrap(),
-                &fields,
-            )
-            .unwrap_or_else(|e| panic!("{name} compile: {e}"));
+            let expr = asset
+                .compile_with_allowed_fields(&fields)
+                .unwrap_or_else(|e| panic!("{name} compile: {e}"));
             let batch = expr
                 .evaluate_panel(&panel)
                 .unwrap_or_else(|e| panic!("{name} batch: {e}"));

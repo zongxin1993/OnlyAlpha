@@ -49,6 +49,8 @@ Backtest、SIM、LIVE 必须共用 `OnlyAlphaRuntime` 的同一事件主循环�
 
 算子提供通用数学能力，指标表达稳定的金融含义，因子输出可用于检验假设的值，策略基于输入和交易上下文做决策。因子在运行时加载声明式表达式文本，并编译为由已认证算子组成的类型化 DAG；`FactorExpr` 编译期拒绝前视偏移及账户／仓位／资金／成交等非确定输入，`TargetExpr` 仅用于 Research 评估标签。策略以 Python 或 Rust 编写回调，采用 WASM 模块或经工件核验的受信任 Rust 原生入口承载，读取声明绑定的因子值与只读状态并返回目标决策，由 Runtime 换算为规范化 `OrderIntent`。Research 以向量内核执行纯因子计算，Backtest／SIM／LIVE 以同一因子的事件内核进入统一事件主循环，逐点结果必须一致。风控、订单执行和仓位更新由 OnlyAlpha 负责。
 
+一个因子只输出一个标量信号。时序和截面因子在每个标的、每个时点各输出一个值，计算定义只声明一个输出端口。声明式因子使用 `<因子名>.json`，其中 `expression` 是一条标量公式。多个相关信号各写一份因子 JSON，并以 `<组名>.group.json` 组合至少两个不同成员。组清单可声明共享参数和子表达式，各成员计算自己的单一信号。Calculation 在读取资产、组清单和计算定义时校验这些约束。[MACD 因子组](examples/factor/tb-lib/indicators/macd.group.json)
+
 因子和策略在 PostgreSQL 中采用可编辑草稿和不可变版本。冻结版本绑定规范化表达式或 WASM 工件摘要、算子注册表版本、精确参数和接口版本。已运行的任务继续引用原版本。`examples/factor/<因子源名称>/<因子集名称>/` 收录开源示例因子集。`examples/private-assets/strategy/` 收录可导入的策略示例。正式接口行为影响示例时，同步更新示例，通过同一套导入、校验与执行路径验证。因子和策略需要新增能力时先通过正式接口和公开示例证明，缺少覆盖时按 `EXAMPLE_CONTRACT_COVERAGE_REQUIRED` 拒绝。
 
 `examples/strategy/` 保留两种策略的 Python 与 Rust 作者示例：单标的双均线（[Python](examples/strategy/moving_average_strategy.py)、[Rust](examples/strategy/moving_average_strategy.rs)）和多标的动量前十（[Python](examples/strategy/weekly_momentum_top10.py)、[Rust](examples/strategy/weekly_momentum_top10.rs)）。每个文件只包含所需导入、一个策略类型及其声明与回调。文件名取入口类型名的 `snake_case` 形式并加相应语言后缀。上下文由宿主提供。策略接口或行为变化时，同步更新两种语言的受影响示例及[接口设计说明](docs/superpowers/specs/2026-11-28-python-strategy-interface-design.md)，核对示例的输入与预期决策。

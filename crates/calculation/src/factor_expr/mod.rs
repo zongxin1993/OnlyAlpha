@@ -9,11 +9,13 @@
 //!   vector/panel Research evaluation only and cannot construct an [`EventExecutor`] or be passed
 //!   where a [`FactorExpr`] is required.
 
+mod asset;
 mod compile;
 mod execute;
 mod group;
 mod parser;
 
+pub use asset::FactorAsset;
 pub use compile::{
     CompareOp, ExprKind, Instruction, MAX_DAG_NODES, MAX_INPUT_FIELDS, ResourceEstimate,
 };

@@ -12,9 +12,8 @@ use crate::{
 
 const CASES: &str = include_str!("support/talib_rust_v0_8_3/cases.tsv");
 const OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3/outputs.tsv");
-const MACD_CASES: &str = include_str!("../../../../test-data/tb-lib/ta-lib-0.8.3/macd/cases.tsv");
-const MACD_OUTPUTS: &str =
-    include_str!("../../../../test-data/tb-lib/ta-lib-0.8.3/macd/outputs.tsv");
+const MACD_CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/cases.tsv");
+const MACD_OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/outputs.tsv");
 const MA_CASES: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/cases.tsv");
 const MA_OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/outputs.tsv");
 

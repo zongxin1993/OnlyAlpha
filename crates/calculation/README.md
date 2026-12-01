@@ -9,7 +9,7 @@
 
 ## 边界与依赖
 
-计算定义与执行绑定沿用本库契约，具体算法由 `onlyalpha-operators` 提供。因子组使用 `onlyalpha-metadata-json` 校验声明式 JSON 的字段唯一性。进程传输和正式 Runtime 准入由宿主负责。内部 Definition 与 product 线协议读取模型分别管理。
+计算定义与执行绑定沿用本库契约，具体算法由 `onlyalpha-operators` 提供。因子资产和组清单使用 `onlyalpha-metadata-json` 校验声明式 JSON 的字段唯一性。进程传输和正式 Runtime 准入由宿主负责。内部 Definition 与 product 线协议读取模型分别管理。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -19,6 +19,8 @@
 TypeReference / TypeDefinition / Definition 和 Graph 构造可指纹化定义；Registry 注册解析 Provider。ExecutionBinding、ExecutionCursor、CalculationState 通过 prepare / commit / capture / restore 管理执行位置及输出；ReadinessPlan 评估明确要求。[`product`](src/product.rs) 模块读取当前产品计算记录。`product::Graph::from_record_with_work` 返回已校验的图和扫描、小数展开实际计入的工作量，便于调用方在多份记录间共享上限。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
+
+[`Definition`、`TypeDefinition`](src/definition.rs) 与 [`product::Definition`、`product::TypeDeclaration`](src/product.rs) 按[工程指南 §2.2](../../AGENTS.md#22-因子和策略)要求 `FACTOR` 恰有一个输出端口。Graph 读取继承计算定义的端口校验。
 
 ```rust
 pub use definition::{Definition, TypeDefinition, TypeReference};
@@ -53,7 +55,8 @@ pub use implementation_artifact::ImplementationArtifact;
 - `CSScale(x)` 用当日有效截面的绝对值之和归一化，`GroupDemean(x, group)` 按当日数值分组去均值，两者通过面板执行。`Product(x, n)` 计算完整窗口的连乘，`SMA(x, n, m)` 从首个有效值按整数权重 `m/n` 递推，`Pow(x, y)` 逐点计算幂。窗口和权重须为编译期常量，递推权重随 DAG 指纹绑定。
 - `RegressionResidual3(y, x1, x2, x3, n)` 求滚动三元回归的末点残差，`ConditionalBeta(y, x, cond, n)` 在最近 `n` 个事件内按条件求回归斜率，`CumProductIf(value, cond)` 从 1 开始按条件累乘。后二者以条件值等于 1 为真。回归窗口下限分别是 5 和 2，窗口计算预算累计每个输入列的访问量。
 - 编译阶段完成公共子表达式去重（CSE）、静态预热长度与资源预算计算、规范表达与 SHA-256 指纹绑定；`EventExecutor` 与 `PanelEventExecutor` 支持事务化 `step` 与 `DagState`／`PanelDagState` 检查点恢复（含规范 JSON 编解码与指纹绑定校验）。
-- [`FactorGroup`](src/factor_expr/group.rs) 从宿主传入的组定义和具名因子 JSON 校验组身份、成员及中文说明。`bind` 合并默认值和具名整数覆盖，`bind_with_allowed_fields` 同时校验普通行情字段。成功后返回有序成员、有效参数及冻结指纹。`:名称` 和 `#名称` 只在组公式中引用参数及组内子式。说明文本随成员返回；仅修改说明时沿用同一计算身份。[MACD 组示例](../../examples/factor/tb-lib/indicators/macd.group.json)
+- [`FactorAsset::from_json`](src/factor_expr/asset.rs) 读取宿主传入的 `<因子名>.json` 文件名和正文，要求唯一的非空 `expression` 字符串。资产可带 `description`。通过 `compile` 或 `compile_with_allowed_fields` 将公式编译为单输出 `FactorExpr`，后者按授权行情字段校验。
+- [`FactorGroup::from_json`](src/factor_expr/group.rs) 接收 `<组名>.group.json` 文件名、正文和至少两份独立成员文件，校验清单名、组身份、成员及非空说明。`bind` 合并默认值和具名整数覆盖，`bind_with_allowed_fields` 同时校验普通行情字段。成功后返回有序成员、有效参数及冻结指纹。`:名称` 和 `#名称` 只在组公式中引用参数及组内子式。说明文本随成员返回，展示说明不参与计算指纹。[MACD 组示例](../../examples/factor/tb-lib/indicators/macd.group.json)
 - [`factor_expr_dag`](tests/factor_expr_dag.rs) 覆盖编译期前视拒绝、禁区输入拒绝、独立 golden、`Vector == Event` 与面板逐点等价、多前缀因果、warmup/null 边界、检查点恢复与解析预算边界。[`alpha158`](tests/alpha158.rs) 从[示例清单](../../examples/factor/qlib/alpha158/manifest.json)读取 158 份表达式，核对定义摘要，并将面板批量、逐事件和检查点恢复后的输出与冻结的十进制预期值逐点比较。
 
 ## 状态与生命周期

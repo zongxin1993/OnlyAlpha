@@ -36,7 +36,7 @@ const IDENTITY: &str =
     r#""factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"macd""#;
 
 fn macd() -> FactorGroup {
-    FactorGroup::from_json(MACD_GROUP, &MACD_MEMBERS).unwrap()
+    FactorGroup::from_json("macd.group.json", MACD_GROUP, &MACD_MEMBERS).unwrap()
 }
 
 fn request(overrides: &str) -> String {
@@ -67,7 +67,7 @@ fn minimum_observations(group: &BoundFactorGroup) -> Vec<usize> {
 fn published_macd_members_load_in_manifest_order_with_chinese_descriptions() {
     let mut supplied = MACD_MEMBERS;
     supplied.reverse();
-    let group = FactorGroup::from_json(MACD_GROUP, &supplied)
+    let group = FactorGroup::from_json("macd.group.json", MACD_GROUP, &supplied)
         .unwrap()
         .bind(&request("{}"))
         .unwrap();
@@ -106,11 +106,15 @@ fn published_macd_members_load_in_manifest_order_with_chinese_descriptions() {
         ],
     );
     let original = macd().bind(&request("{}")).unwrap();
+    assert_eq!(
+        original.fingerprint(),
+        "9b3941496d25701fe7aa570ee6f57d50311cb924a6e80763b81e0a9fcac45a0b"
+    );
     assert_eq!(original.fingerprint(), group.fingerprint());
 
     let mut manifest: Value = serde_json::from_str(MACD_GROUP).unwrap();
     manifest["members"].as_array_mut().unwrap().swap(0, 1);
-    let reordered = FactorGroup::from_json(&manifest.to_string(), &MACD_MEMBERS)
+    let reordered = FactorGroup::from_json("macd.group.json", &manifest.to_string(), &MACD_MEMBERS)
         .unwrap()
         .bind(&request("{}"))
         .unwrap();
@@ -119,20 +123,66 @@ fn published_macd_members_load_in_manifest_order_with_chinese_descriptions() {
 }
 
 #[test]
+fn rejects_wrong_group_basename_and_mixed_document_roles() {
+    use crate::factor_expr::FactorAsset;
+
+    for file_name in [
+        "macd.json",
+        "other.group.json",
+        "indicators/macd.group.json",
+    ] {
+        let error = FactorGroup::from_json(file_name, MACD_GROUP, &MACD_MEMBERS).unwrap_err();
+        assert_eq!(error.to_string(), "FACTOR_GROUP_FILE_NAME_MISMATCH");
+    }
+    let (file, member) = MACD_MEMBERS[0];
+    assert!(FactorAsset::from_json(file, member).is_err());
+    assert!(FactorGroup::from_json("macd.group.json", member, &MACD_MEMBERS).is_err());
+
+    let mut manifest: Value = serde_json::from_str(MACD_GROUP).unwrap();
+    manifest["expression"] = json!("$close");
+    assert!(
+        FactorGroup::from_json("macd.group.json", &manifest.to_string(), &MACD_MEMBERS).is_err()
+    );
+    let mut member: Value = serde_json::from_str(member).unwrap();
+    member["outputs"] = json!(["$close", "$open"]);
+    let changed = member.to_string();
+    let mut members = MACD_MEMBERS;
+    members[0] = (file, &changed);
+    assert!(FactorGroup::from_json("macd.group.json", MACD_GROUP, &members).is_err());
+}
+
+#[test]
 fn rejects_incomplete_or_inconsistent_asset_sets() {
-    assert!(FactorGroup::from_json(MACD_GROUP, &MACD_MEMBERS[..4]).is_err());
+    let mut manifest: Value = serde_json::from_str(MACD_GROUP).unwrap();
+    for count in [0, 1] {
+        manifest["members"] = json!(&["macd_dif"][..count]);
+        let error = FactorGroup::from_json(
+            "macd.group.json",
+            &manifest.to_string(),
+            &MACD_MEMBERS[..count],
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "FACTOR_GROUP_MEMBER_SET_MISMATCH");
+    }
+    assert!(FactorGroup::from_json("macd.group.json", MACD_GROUP, &MACD_MEMBERS[..4]).is_err());
+    let extra_asset = MACD_MEMBERS[0].1.replace("macd_dif", "extra");
+    let mut extra = MACD_MEMBERS.to_vec();
+    extra.push(("extra.json", &extra_asset));
+    assert!(FactorGroup::from_json("macd.group.json", MACD_GROUP, &extra).is_err());
     let mut duplicate = MACD_MEMBERS;
     duplicate[4] = MACD_MEMBERS[0];
-    assert!(FactorGroup::from_json(MACD_GROUP, &duplicate).is_err());
+    assert!(FactorGroup::from_json("macd.group.json", MACD_GROUP, &duplicate).is_err());
 
     let mut manifest: Value = serde_json::from_str(MACD_GROUP).unwrap();
     manifest["members"][4] = json!("macd_dif");
-    assert!(FactorGroup::from_json(&manifest.to_string(), &MACD_MEMBERS).is_err());
+    assert!(
+        FactorGroup::from_json("macd.group.json", &manifest.to_string(), &MACD_MEMBERS).is_err()
+    );
 
     let (file, asset) = MACD_MEMBERS[0];
     let mut members = MACD_MEMBERS;
     members[0] = ("different.json", asset);
-    assert!(FactorGroup::from_json(MACD_GROUP, &members).is_err());
+    assert!(FactorGroup::from_json("macd.group.json", MACD_GROUP, &members).is_err());
     for (field, bad) in [
         ("factor_set", "other.set"),
         ("factor_set_version", "2"),
@@ -145,7 +195,7 @@ fn rejects_incomplete_or_inconsistent_asset_sets() {
         let mut members = MACD_MEMBERS;
         members[0] = (file, &changed);
         assert!(
-            FactorGroup::from_json(MACD_GROUP, &members).is_err(),
+            FactorGroup::from_json("macd.group.json", MACD_GROUP, &members).is_err(),
             "{field}"
         );
     }
@@ -159,7 +209,7 @@ fn changing_only_description_keeps_calculation_identity() {
     let changed = changed.to_string();
     let mut supplied = MACD_MEMBERS;
     supplied[0] = (file, &changed);
-    let edit = FactorGroup::from_json(MACD_GROUP, &supplied)
+    let edit = FactorGroup::from_json("macd.group.json", MACD_GROUP, &supplied)
         .unwrap()
         .bind(&request("{}"))
         .unwrap();
@@ -334,7 +384,8 @@ fn all_group_definitions_are_checked_by_the_causal_compiler() {
     ] {
         let mut manifest: Value = serde_json::from_str(MACD_GROUP).unwrap();
         manifest["definitions"]["unused"] = json!(expression);
-        let group = FactorGroup::from_json(&manifest.to_string(), &MACD_MEMBERS).unwrap();
+        let group = FactorGroup::from_json("macd.group.json", &manifest.to_string(), &MACD_MEMBERS)
+            .unwrap();
         assert!(
             group.bind_with_allowed_fields(&request, &allowed).is_err(),
             "{expression}"
@@ -367,15 +418,18 @@ fn composition_checkpoint_preserves_the_coefficient_and_exponent_during_warmup()
 
 #[test]
 fn published_alpha9_keeps_its_existing_identity_and_event_results() {
-    use crate::factor_expr::{DagState, FactorExpr};
+    use crate::factor_expr::{DagState, FactorAsset};
 
-    let asset: Value = serde_json::from_str(include_str!(
-        "../../../../examples/factor/gtja/alpha191/Alpha9.json"
-    ))
+    let asset = FactorAsset::from_json(
+        "Alpha9.json",
+        include_str!("../../../../examples/factor/gtja/alpha191/Alpha9.json"),
+    )
     .unwrap();
-    assert_eq!(asset["name"], "Alpha9");
-    assert_eq!(asset.as_object().unwrap().len(), 4);
-    let factor = FactorExpr::compile(asset["expression"].as_str().unwrap()).unwrap();
+    assert_eq!(asset.name(), "Alpha9");
+    assert_eq!(asset.factor_set(), "onlyalpha.alpha191");
+    assert_eq!(asset.factor_set_version(), "1");
+    assert_eq!(asset.description(), None);
+    let factor = asset.compile().unwrap();
     assert_eq!(
         factor.fingerprint(),
         "c65dc34e3c08b91889fda00fadf0bdb945c17e00841c1557261e8cc2bd705f2d"

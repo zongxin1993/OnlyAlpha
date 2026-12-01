@@ -79,7 +79,7 @@ pub(crate) fn port(v: &Value) -> Result<()> {
     }
     Ok(())
 }
-fn ports(v: &Value, required: bool) -> Result<()> {
+fn ports(v: &Value, required: bool) -> Result<usize> {
     let list = array(v)?;
     if required && list.is_empty() {
         return Err(err("OUTPUT_REQUIRED"));
@@ -91,7 +91,7 @@ fn ports(v: &Value, required: bool) -> Result<()> {
             return Err(err("DUPLICATE_PORT"));
         }
     }
-    Ok(())
+    Ok(list.len())
 }
 fn numeric(v: &Value) -> Result<Value> {
     object(
@@ -162,7 +162,7 @@ fn validate_bindings(v: &Value, inputs: &Value) -> Result<()> {
 fn common(v: &Value) -> Result<TypeReference> {
     let r = reference(v)?;
     ports(&v["inputs"], false)?;
-    ports(&v["outputs"], true)?;
+    let output_count = ports(&v["outputs"], true)?;
     member(
         &v["missing_values"],
         &["FAIL", "SKIP", "PROPAGATE", "RESET"],
@@ -178,6 +178,9 @@ fn common(v: &Value) -> Result<TypeReference> {
         ],
     )?;
     if r.kind() == "FACTOR" {
+        if output_count != 1 {
+            return Err(err("FACTOR_SINGLE_OUTPUT_REQUIRED"));
+        }
         member(&v["factor_kind"], &["TIME_SERIES", "CROSS_SECTION"])?;
     } else if !v["factor_kind"].is_null() {
         return Err(err("FACTOR_KIND_FORBIDDEN"));
