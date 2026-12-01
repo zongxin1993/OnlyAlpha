@@ -13,6 +13,7 @@ mod exact_rolling_mean;
 mod exact_rolling_std;
 mod exact_rolling_sum;
 mod exponential_filter;
+mod extrema_window;
 mod gaussian_weighted_mean;
 mod hilbert_phase_delta;
 mod lagged_percent_change;
@@ -21,6 +22,7 @@ mod signed_accumulation;
 mod wilder_filter;
 mod window;
 
+use extrema_window::{ExtremaUpdate, ExtremaWindow};
 use hilbert_phase_delta::Phase;
 use window::{Window, WindowUpdate};
 
@@ -29,6 +31,7 @@ pub(super) const PHASE_STATE_CELLS: usize = hilbert_phase_delta::STATE_CELLS;
 #[derive(Clone, Debug)]
 pub(super) enum Incremental {
     Window(Window),
+    Extrema(ExtremaWindow),
     Seeded {
         window: Window,
         prior: Cell,
@@ -47,6 +50,7 @@ pub(super) enum Incremental {
 
 pub(super) enum Update {
     Window(WindowUpdate),
+    Extrema(ExtremaUpdate),
     Seeded(WindowUpdate, Cell),
     Geometric(Cell),
     Lagged(Cell),
@@ -82,6 +86,9 @@ impl Incremental {
         let state = match operator {
             ExactRollingMean | ExactRollingStd | ExactLinearMean | ExactRollingSum
             | PartialRollingSum | GaussianWeightedMean => Self::Window(Window::new(kernel)?),
+            RollingMin | RollingMax if kernel.is_composition_extremum() => {
+                Self::Extrema(ExtremaWindow::new(operator, period()))
+            }
             ExponentialFilter | WilderFilter => Self::Seeded {
                 window: Window::new(kernel)?,
                 prior: None,
@@ -104,6 +111,10 @@ impl Incremental {
             Self::Window(window) => {
                 let (value, update) = window.prepare(input[0])?;
                 Ok((value, Update::Window(update)))
+            }
+            Self::Extrema(window) => {
+                let (value, update) = window.prepare(input[0]);
+                Ok((value, Update::Extrema(update)))
             }
             Self::Seeded { window, prior } => {
                 let update = window.prepare_update(input[0]);
@@ -152,6 +163,7 @@ impl Incremental {
     pub(super) fn commit(&mut self, update: Update) {
         match (self, update) {
             (Self::Window(window), Update::Window(next)) => window.commit(next),
+            (Self::Extrema(window), Update::Extrema(next)) => window.commit(next),
             (Self::Seeded { window, prior }, Update::Seeded(update, next)) => {
                 window.commit(update);
                 *prior = next;
@@ -171,6 +183,7 @@ impl Incremental {
         let mut columns = vec![Vec::new(); arity];
         match self {
             Self::Window(window) => columns[0] = window.checkpoint(),
+            Self::Extrema(window) => columns[0] = window.checkpoint(),
             Self::Seeded { window, prior } => {
                 columns[0] = window.checkpoint();
                 columns[1].extend(prior.iter().cloned().map(Some));
@@ -208,6 +221,11 @@ impl Incremental {
                 let [values]: [Vec<Cell>; 1] =
                     columns.try_into().map_err(|_| Error::InvalidInputs)?;
                 window.restore(values)?;
+            }
+            Self::Extrema(window) => {
+                let [values]: [Vec<Cell>; 1] =
+                    columns.try_into().map_err(|_| Error::InvalidInputs)?;
+                window.rebuild(values);
             }
             Self::Seeded { window, prior } => {
                 let [values, recurrence]: [Vec<Cell>; 2] =
@@ -253,6 +271,7 @@ impl Incremental {
     pub(super) fn validate_step_count(&self, step_count: u64) -> Result<()> {
         let required = match self {
             Self::Window(window) => window.len(),
+            Self::Extrema(window) => window.len(),
             Self::Seeded { window, .. } => window.len(),
             Self::Lagged { values, .. } => values.len(),
             Self::Adaptive(prior) => usize::from(prior.is_some()),

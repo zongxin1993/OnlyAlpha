@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "donchian",
+  "name": "donchian_upper",
+  "description": "唐奇安通道上轨。取包含当前一根在内的完整窗口中最高价的最大值。",
+  "expression": "#upper"
+}

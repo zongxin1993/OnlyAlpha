@@ -34,6 +34,8 @@
 
 `Kernel::new` 返回按 q12 输出的独立算子。`Kernel::for_composition` 为支持的组合节点提供 28 位有效数字的输出，向量与事件复用同一计算。编译器通过 `Kernel::validate_composition` 静态校验算子和参数，只有运行图中的调用需要构造内核。组合执行器通过 `validate_input` 校验外部输入，通过 `quantize_output` 对公开结果应用 q12。节点间生成的十进制值及其检查点使用独立的有界指数范围。
 
+组合图中的 `rolling_min` 和 `rolling_max` 返回完整窗口所选原值，保留十进制系数和指数。等值时最小值选最早一根，最大值选最近一根。向量与事件共用[滚动窗口和单调候选队列](src/incremental/extrema_window.rs)，缺值清空窗口，候选提交后推进。检查点保留步数和连续有效的原值，恢复时先校验，再重建候选。调用方可用 `Stream::checkpoint_step_count` 在加载窗口前读取有步数头部的检查点并核对外层位置。状态预算计入原值及候选的值与位置，向量按行数摊还计费，事件按窗口最坏成本计费。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust

@@ -1,0 +1,15 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "donchian",
+  "precision": "q28",
+  "members": ["donchian_upper", "donchian_middle", "donchian_lower"],
+  "parameters": {
+    "period": {"type": "integer", "default": 20, "minimum": 2, "maximum": 100000}
+  },
+  "imports": [],
+  "definitions": {
+    "upper": "Max($high, :period)",
+    "lower": "Min($low, :period)"
+  }
+}

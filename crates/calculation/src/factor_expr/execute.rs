@@ -31,6 +31,20 @@ fn map_op_error(error: OpError) -> crate::CalculationError {
     }
 }
 
+fn restore_stream_at(stream: &mut Stream, columns: Columns, step_count: u64) -> Result<()> {
+    if stream
+        .checkpoint_step_count(&columns)
+        .map_err(map_op_error)?
+        .is_some_and(|recorded| recorded != step_count)
+    {
+        return Err(err("FACTOR_EXPR_STATE_INCONSISTENT"));
+    }
+    EventKernel::restore_state(stream, columns).map_err(map_op_error)?;
+    stream
+        .validate_step_count(step_count)
+        .map_err(|_| err("FACTOR_EXPR_STATE_INCONSISTENT"))
+}
+
 fn validate_cell(value: &Option<Decimal>) -> Result<()> {
     if let Some(d) = value {
         let (_, scale) = d.as_bigint_and_exponent();
@@ -657,10 +671,7 @@ impl EventExecutor {
         let mut iter = state.operator_states.into_iter();
         for stream in candidate.iter_mut().flatten() {
             let cols = iter.next().expect("checked length");
-            EventKernel::restore_state(stream, cols).map_err(map_op_error)?;
-            stream
-                .validate_step_count(state.step_count)
-                .map_err(|_| err("FACTOR_EXPR_STATE_INCONSISTENT"))?;
+            restore_stream_at(stream, cols, state.step_count)?;
         }
         self.streams = candidate;
         self.step_count = state.step_count;
@@ -864,10 +875,7 @@ impl PanelEventExecutor {
             let mut iter = raw_ops.into_iter();
             for stream in inst_streams.iter_mut().flatten() {
                 let cols = iter.next().expect("checked length");
-                EventKernel::restore_state(stream, cols).map_err(map_op_error)?;
-                stream
-                    .validate_step_count(state.step_count)
-                    .map_err(|_| err("FACTOR_EXPR_STATE_INCONSISTENT"))?;
+                restore_stream_at(stream, cols, state.step_count)?;
             }
         }
         self.streams = candidate;
