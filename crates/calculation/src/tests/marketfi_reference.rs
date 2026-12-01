@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 
 use crate::factor_expr::FactorAsset;
-use crate::money_flow_reference::{check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{check_modes, inputs, official, row, rows};
 
 const ASSET: &str = include_str!("../../../../examples/tb-lib/indicator/marketfi.json");
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/marketfi/cases.tsv");

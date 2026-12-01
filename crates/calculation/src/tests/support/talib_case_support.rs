@@ -76,7 +76,10 @@ pub(crate) fn check_modes(
     expected: &[Cell],
     lookback: usize,
 ) {
-    assert_eq!(expr.evaluate_vector(inputs).unwrap(), expected, "{id}");
+    let vector = expr
+        .evaluate_vector(inputs)
+        .unwrap_or_else(|error| panic!("{id} vector: {error}"));
+    assert_eq!(vector, expected, "{id}");
     assert_eq!(
         expr.evaluate_panel(std::slice::from_ref(inputs)).unwrap(),
         vec![expected.to_vec()],

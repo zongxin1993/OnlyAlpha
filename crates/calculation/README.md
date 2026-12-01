@@ -55,7 +55,7 @@ pub use implementation_artifact::ImplementationArtifact;
 - `CSScale(x)` 用当日有效截面的绝对值之和归一化，`GroupDemean(x, group)` 按当日数值分组去均值，两者通过面板执行。`Product(x, n)` 计算完整窗口的连乘，`SMA(x, n, m)` 从首个有效值按整数权重 `m/n` 递推，`Pow(x, y)` 逐点计算幂。窗口和权重须为编译期常量，递推权重随 DAG 指纹绑定。
 - `RegressionResidual3(y, x1, x2, x3, n)` 求滚动三元回归的末点残差，`ConditionalBeta(y, x, cond, n)` 在最近 `n` 个事件内按条件求回归斜率，`CumProductIf(value, cond)` 从 1 开始按条件累乘。后二者以条件值等于 1 为真。回归窗口下限分别是 5 和 2，窗口计算预算累计每个输入列的访问量。
 - 编译阶段完成公共子表达式去重（CSE）、静态预热长度与资源预算计算、规范表达与 SHA-256 指纹绑定；`EventExecutor` 与 `PanelEventExecutor` 支持事务化 `step` 与 `DagState`／`PanelDagState` 检查点恢复（含规范 JSON 编解码与指纹绑定校验）。
-- q28 时序向量及面板执行在列的最后一次使用后释放中间列，并原地量化最终输出。预检按逻辑数值槽位计入同时存活的列、当前输出、算子实参副本和声明的状态槽。容器及分配器容量不属于该计量，算子和复制工作量仍按全轴计入。
+- q28 时序向量及面板执行可将列的最后一份实参直接交给算子，并原地量化最终输出。预检按逻辑数值槽位计入同时存活的列、当前输出、实际实参副本和声明的状态槽。同一指令重复使用的列只有最后一份实参可以接管原列。容器及分配器容量不属于该计量，工作量上界仍按全轴保守计入算子及所有实参。
 - [`FactorAsset::from_json`](src/factor_expr/asset.rs) 读取宿主传入的 `<因子名>.json` 文件名和正文，要求唯一的非空 `expression` 字符串。资产可带 `description`。通过 `compile` 或 `compile_with_allowed_fields` 将公式编译为单输出 `FactorExpr`，后者按授权行情字段校验。
 - [`FactorGroup::from_json`](src/factor_expr/group.rs) 接收 `<组名>.group.json` 文件名、正文和至少两份独立成员文件，校验清单名、组身份、成员及非空说明。MACD 使用 `bind` 合并默认值和具名整数覆盖，`bind_with_allowed_fields` 同时校验普通行情字段。成功后返回有序成员、有效参数及冻结指纹。组内用 `:名称` 和 `#名称` 引用参数及子式。说明文本随成员返回，供展示使用。[MACD 组示例](../../examples/tb-lib/indicator/macd.group.json)
 - `precision: "q28"` 的独立资产使用 `FactorAsset::bind` 或 `bind_with_allowed_fields`，传入资产身份、可选 `parameters` 与各声明依赖的文件名和正文。`BoundFactorAsset::record` 保留规范化来源摘要、实参和所选运行图指纹，`expr` 供向量及事件入口共用。依赖同属一个因子集版本，按同名传入参数。工件中的子式、导入及参数通过 `#名称`、`:名称` 引用。所有分支经过静态因果和行情字段校验，再按参数选择运行图。[独立资产接口](src/factor_expr/asset.rs) · [MA 示例](../../examples/tb-lib/indicator/ma.json)

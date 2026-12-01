@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "cksp",
+  "name": "cksp_low_stop",
+  "description": "钱德—克罗尔低价止损线。近期最低价加上指定倍数的平均真实波幅，再取最近止损窗口中的最小值。",
+  "expression": "Min(#atr_distance + Min($low, :period), :stop_period)"
+}

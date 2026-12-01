@@ -1,0 +1,16 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "cksp",
+  "precision": "q28",
+  "members": ["cksp_high_stop", "cksp_low_stop"],
+  "parameters": {
+    "period": {"type": "integer", "default": 10, "minimum": 2, "maximum": 100000},
+    "multiplier": {"type": "decimal", "default": "1", "minimum": "0", "maximum": "3e37"},
+    "stop_period": {"type": "integer", "default": 9, "minimum": 1, "maximum": 100000}
+  },
+  "imports": ["atr"],
+  "definitions": {
+    "atr_distance": "Scale(#atr, :multiplier)"
+  }
+}

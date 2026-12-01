@@ -46,6 +46,10 @@ mod adr_efi_reference;
 mod average_true_range_reference;
 
 #[cfg(test)]
+#[path = "tests/cksp_reference.rs"]
+mod cksp_reference;
+
+#[cfg(test)]
 #[path = "tests/bar_strength_reference.rs"]
 mod bar_strength_reference;
 
@@ -85,8 +89,8 @@ mod moving_average_convergence_divergence_reference;
 mod marketfi_reference;
 
 #[cfg(test)]
-#[path = "tests/support/money_flow_reference.rs"]
-mod money_flow_reference;
+#[path = "tests/support/talib_case_support.rs"]
+mod talib_case_support;
 
 #[cfg(test)]
 #[path = "tests/sma_oscillators_reference.rs"]

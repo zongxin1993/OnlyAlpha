@@ -51,6 +51,26 @@ impl VectorColumns {
         }
     }
 
+    fn moves_argument(&self, index: usize, inputs: &[usize], position: usize) -> bool {
+        let column = inputs[position];
+        self.released_at(index).binary_search(&column).is_ok()
+            && !inputs[position + 1..].contains(&column)
+    }
+
+    pub(super) fn argument<T: Clone + Default>(
+        &self,
+        index: usize,
+        inputs: &[usize],
+        position: usize,
+        column: &mut T,
+    ) -> T {
+        if self.moves_argument(index, inputs, position) {
+            std::mem::take(column)
+        } else {
+            column.clone()
+        }
+    }
+
     pub(super) fn peak_cells(&self, dag: &CompiledDag, rows: usize, instruments: usize) -> usize {
         let plane = rows.saturating_mul(instruments);
         let mut peak = plane;
@@ -61,9 +81,13 @@ impl VectorColumns {
                 let resident = live.saturating_mul(plane);
                 let temporary = match instruction {
                     // Time-series kernels operate on one instrument at a time.
-                    Instruction::Op { kernel, .. } => rows
-                        .saturating_mul(kernel.operator().input_count())
-                        .saturating_add(kernel.state_cells()),
+                    Instruction::Op { kernel, inputs, .. } => {
+                        let copies = (0..inputs.len())
+                            .filter(|&position| !self.moves_argument(index, inputs, position))
+                            .count();
+                        rows.saturating_mul(copies)
+                            .saturating_add(kernel.state_cells())
+                    }
                     _ => 0,
                 };
                 peak = peak.max(resident.saturating_add(temporary));
