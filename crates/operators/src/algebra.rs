@@ -209,6 +209,8 @@ impl Kernel {
                     | Operator::RequireValid
                     | Operator::QuantizeQ12
                     | Operator::Delay
+                    | Operator::RollingMin
+                    | Operator::RollingMax
             )
         {
             return Err(Error::InvalidParameters);
@@ -219,6 +221,10 @@ impl Kernel {
     fn format_cell(&self, cell: Cell) -> Result<Cell> {
         if !self.intermediate {
             return quantize_output(cell);
+        }
+        if self.is_composition_extremum() {
+            // A selection returns a validated input, preserving its encoding.
+            return Ok(cell);
         }
         cell.map(|value| {
             let value = round(value).normalized();
@@ -254,6 +260,11 @@ impl Kernel {
     }
 
     pub fn state_cells(&self) -> usize {
+        if self.is_composition_extremum() {
+            // Original values, candidate values/slots, period, next slot and
+            // checkpoint headers. Allocation capacity is not a logical slot.
+            return self.history_limit().saturating_mul(3).saturating_add(4);
+        }
         let cells = match self.operator {
             Operator::HilbertPhaseDelta => incremental::PHASE_STATE_CELLS,
             Operator::GaussianWeightedMean => 2 * self.history_limit(),
@@ -282,6 +293,11 @@ impl Kernel {
 
     /// Upper bound for one event, including dropping a full window on a gap.
     pub fn work_per_row(&self) -> usize {
+        if self.is_composition_extremum() {
+            // Tail comparisons and drops, eviction or gap reset, and moving
+            // the values/slots of either queue if it grows.
+            return self.history_limit().saturating_mul(6).saturating_add(12);
+        }
         if self.operator == Operator::HilbertPhaseDelta {
             return 384;
         }
@@ -292,6 +308,12 @@ impl Kernel {
     }
 
     pub fn vector_work(&self, rows: usize) -> usize {
+        if self.is_composition_extremum() {
+            // Each value and candidate is inserted once and evicted once.
+            // Successful tail comparisons remove a candidate. Each row can
+            // add one failed comparison, and geometric growth is amortized.
+            return rows.saturating_mul(16);
+        }
         if self.is_composition_delay() {
             return builtin::delay::vector_work(rows);
         }
@@ -313,6 +335,10 @@ impl Kernel {
 
     fn is_composition_delay(&self) -> bool {
         self.intermediate && self.operator == Operator::Delay
+    }
+
+    fn is_composition_extremum(&self) -> bool {
+        self.intermediate && matches!(self.operator, Operator::RollingMin | Operator::RollingMax)
     }
 
     fn window_work(&self) -> usize {
@@ -361,7 +387,7 @@ impl Kernel {
         if self.operator.is_cross_section() {
             return self.cross_section(columns);
         }
-        if Incremental::supports(self.operator) {
+        if Incremental::supports(self.operator) || self.is_composition_extremum() {
             if self.vector_work(n) > MAX_WINDOW_WORK {
                 return Err(Error::BudgetExceeded);
             }
@@ -860,24 +886,38 @@ impl Stream {
             self.columns.clone()
         }
     }
+    /// Reads a checkpoint's embedded position without loading its retained
+    /// values. Some state formats do not carry a step count.
+    pub fn checkpoint_step_count(&self, columns: &[Vec<Cell>]) -> Result<Option<u64>> {
+        if self.incremental.is_none() {
+            return Ok(None);
+        }
+        let header = columns.first().ok_or(Error::InvalidInputs)?;
+        let [Some(steps), Some(count), values @ ..] = header.as_slice() else {
+            return Err(Error::InvalidInputs);
+        };
+        validate_input(steps)?;
+        validate_input(count)?;
+        let step_count = steps.to_u64().ok_or(Error::InvalidInputs)?;
+        let window_len = values.len() as u64;
+        if *steps != Decimal::from(step_count) || *count != Decimal::from(window_len) {
+            return Err(Error::InvalidInputs);
+        }
+        if self.kernel.is_composition_extremum()
+            && (values.len() > self.kernel.history_limit() || window_len > step_count)
+        {
+            return Err(Error::InvalidInputs);
+        }
+        Ok(Some(step_count))
+    }
+
     pub fn restore(&mut self, mut candidate: Columns) -> Result<()> {
-        if self.incremental.is_some() {
-            let header = candidate.first_mut().ok_or(Error::InvalidInputs)?;
-            let [Some(steps), Some(count), rest @ ..] = header.as_slice() else {
-                return Err(Error::InvalidInputs);
-            };
-            validate_input(steps)?;
-            validate_input(count)?;
-            let steps_integer = steps.to_u64().ok_or(Error::InvalidInputs)?;
-            if *steps != Decimal::from(steps_integer) || *count != Decimal::from(rest.len() as u64)
-            {
-                return Err(Error::InvalidInputs);
-            }
-            header.drain(..2);
+        if let Some(step_count) = self.checkpoint_step_count(&candidate)? {
+            candidate[0].drain(..2);
             let restored = Incremental::restore(&self.kernel, candidate)?;
-            restored.validate_step_count(steps_integer)?;
+            restored.validate_step_count(step_count)?;
             self.incremental = Some(restored);
-            self.incremental_steps = steps_integer;
+            self.incremental_steps = step_count;
             return Ok(());
         }
         if self.recurrence.is_some() {

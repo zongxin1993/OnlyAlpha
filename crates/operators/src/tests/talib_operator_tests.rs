@@ -1,6 +1,6 @@
 use std::num::NonZeroUsize;
 
-use crate::algebra::{Decimal, Kernel, MAX_WINDOW_WORK, Operator, Parameters, Stream};
+use crate::algebra::{Decimal, Error, Kernel, MAX_WINDOW_WORK, Operator, Parameters, Stream};
 use crate::execution::{EventKernel, VectorKernel};
 
 type Cell = Option<Decimal>;
@@ -301,4 +301,144 @@ fn composition_delay_preserves_the_unquantized_prior_through_gaps() {
         &[input],
         "_ 1e-13 _ -7e-13",
     );
+}
+
+#[test]
+fn composition_extrema_match_full_windows_after_evictions_and_gaps() {
+    let raw = "5 2 4 1 6 7 0 -1 _ 4 9 2 8 _ _ 3 2 1";
+    for (op, expected) in [
+        (Operator::RollingMin, "_ _ 2 1 1 1 0 -1 _ _ _ 2 2 _ _ _ _ 1"),
+        (Operator::RollingMax, "_ _ 5 4 6 7 7 7 _ _ _ 9 9 _ _ _ _ 3"),
+    ] {
+        let composition = Kernel::for_composition(
+            op,
+            Parameters {
+                period: NonZeroUsize::new(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        certify(composition, &[raw], expected);
+        certify(kernel(op, 3), &[raw], expected);
+        let single = Kernel::for_composition(
+            op,
+            Parameters {
+                period: NonZeroUsize::new(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        certify(single, &["5 _ -1 _ 7"], "5 _ -1 _ 7");
+    }
+}
+
+#[test]
+fn composition_extrema_keep_the_selected_decimal_encoding() {
+    let input = values(
+        "1.0000000000000000000000000001 1.000000000000000000000000000100 1.00000000000000000000000000010",
+    );
+    for (op, selected) in [
+        (Operator::RollingMin, [0, 1]),
+        (Operator::RollingMax, [1, 2]),
+    ] {
+        let edge = Kernel::for_composition(
+            op,
+            Parameters {
+                period: NonZeroUsize::new(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = edge.evaluate(std::slice::from_ref(&input)).unwrap();
+        assert_eq!(result[0], None);
+        let mut live = Stream::new(edge.clone()).unwrap();
+        assert_eq!(live.push(&input[0..1]).unwrap(), None);
+        for (index, source) in (1..).zip(selected) {
+            let mut restored = Stream::new(edge.clone()).unwrap();
+            restored.restore(live.checkpoint()).unwrap();
+            let expected = input[source].as_ref().unwrap().as_bigint_and_exponent();
+            assert_eq!(
+                result[index].as_ref().unwrap().as_bigint_and_exponent(),
+                expected
+            );
+            for stream in [&mut live, &mut restored] {
+                let actual = stream.push(&input[index..=index]).unwrap().unwrap();
+                assert_eq!(actual.as_bigint_and_exponent(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_extrema_keep_their_operator_id_budget_and_state_format() {
+    let period = 100_000;
+    for (operator, name) in [
+        (Operator::RollingMin, "onlyalpha.operator.rolling_min"),
+        (Operator::RollingMax, "onlyalpha.operator.rolling_max"),
+    ] {
+        assert_eq!(operator.spec().type_id(), name);
+        let standard = kernel(operator, period);
+        assert_eq!(standard.state_cells(), period);
+        assert_eq!(standard.work_per_row(), period);
+        assert_eq!(standard.vector_work(501), 501 * period);
+        assert!(standard.evaluate(&[vec![None; 501]]).is_err());
+        let mut stream = Stream::new(standard).unwrap();
+        stream.restore(vec![values("1 2")]).unwrap();
+        assert_eq!(stream.checkpoint(), vec![values("1 2")]);
+        stream.validate_step_count(2).unwrap();
+    }
+}
+
+#[test]
+fn composition_extrema_restore_only_complete_legal_checkpoints() {
+    let edge = Kernel::for_composition(
+        Operator::RollingMin,
+        Parameters {
+            period: NonZeroUsize::new(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut stream = Stream::new(edge).unwrap();
+    for cell in values("2 4 6") {
+        stream.push(&[cell]).unwrap();
+    }
+    let original = stream.checkpoint();
+    let mut truncated = original.clone();
+    truncated[0].pop();
+    let mut not_enough_steps = original.clone();
+    not_enough_steps[0][0] = Some(2.into());
+    let mut gap_in_window = original.clone();
+    gap_in_window[0][2] = None;
+    let mut invalid_value = original.clone();
+    invalid_value[0][2] = Some("1e-6000".parse().unwrap());
+    let mut invalid_position = invalid_value.clone();
+    invalid_position[0][0] = Some(2.into());
+    assert_eq!(stream.restore(invalid_position), Err(Error::InvalidInputs));
+    let mut oversized_window = invalid_value.clone();
+    oversized_window[0][0] = Some(4.into());
+    oversized_window[0][1] = Some(4.into());
+    oversized_window[0].push(Some(8.into()));
+    assert_eq!(stream.restore(oversized_window), Err(Error::InvalidInputs));
+    assert_eq!(stream.checkpoint(), original);
+    let mut extra_column = original.clone();
+    extra_column.push(Vec::new());
+    for bad in [
+        truncated,
+        not_enough_steps,
+        gap_in_window,
+        invalid_value,
+        extra_column,
+    ] {
+        assert!(stream.restore(bad).is_err());
+        assert_eq!(stream.checkpoint(), original);
+    }
+
+    let proposed = stream.prepare_step(&[Some(1.into())]).unwrap();
+    assert_eq!(proposed.output(), &Some(1.into()));
+    drop(proposed);
+    assert_eq!(stream.checkpoint(), original);
+    assert!(stream.push(&values("1e-6000")).is_err());
+    assert_eq!(stream.checkpoint(), original);
+    assert_eq!(stream.push(&[Some(8.into())]).unwrap(), Some(4.into()));
 }

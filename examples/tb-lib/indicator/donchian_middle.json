@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "donchian",
+  "name": "donchian_middle",
+  "description": "唐奇安通道中轨。取上轨与下轨的算术平均，两条轨道均有值时输出。",
+  "expression": "(#upper + #lower) / 2"
+}

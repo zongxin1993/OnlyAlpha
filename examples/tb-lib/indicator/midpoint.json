@@ -1,0 +1,11 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "midpoint",
+  "description": "收盘价区间中点。取包含当前一根在内的完整窗口中最高和最低收盘价的算术平均。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 14, "minimum": 2, "maximum": 100000}
+  },
+  "expression": "(Max($close, :period) + Min($close, :period)) / 2"
+}

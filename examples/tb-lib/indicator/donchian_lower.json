@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "donchian",
+  "name": "donchian_lower",
+  "description": "唐奇安通道下轨。取包含当前一根在内的完整窗口中最低价的最小值。",
+  "expression": "#lower"
+}
