@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "bbands",
+  "name": "bbands_middle",
+  "description": "布林带中轨。按选择计算收盘均线，与原收盘价总体标准差在同一位置就绪后输出。",
+  "expression": "RequireValid(#ma, #sigma)"
+}

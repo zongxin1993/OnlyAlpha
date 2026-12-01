@@ -1,6 +1,6 @@
 //! Static causal validation and DAG / instruction-stream compilation for declarative factor expressions.
 
-use super::group::GROUP_PRECISION;
+use super::{composition::constants, group::GROUP_PRECISION};
 use crate::factor_expr::parser::{
     BinaryOp, Expr, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, UnaryOp, parse, parse_group_expression,
 };
@@ -230,7 +230,7 @@ fn validate_field(name: &str, kind: ExprKind, allowed: Option<&BTreeSet<String>>
 
 fn eval_constant_decimal(expr: &Expr, params: Option<&BTreeMap<String, u64>>) -> Result<Decimal> {
     match expr {
-        Expr::Number { value, .. } => Ok(value.clone()),
+        Expr::Number { value, .. } | Expr::BoundParameter { value, .. } => Ok(value.clone()),
         Expr::Parameter(name) => parameter_value(params, name),
         Expr::Unary {
             op: UnaryOp::Pos,
@@ -353,10 +353,26 @@ struct Compiler<'a> {
 }
 
 struct GroupCompiler<'a> {
-    definitions: &'a BTreeMap<String, Expr>,
-    params: &'a BTreeMap<String, u64>,
+    definitions: &'a BTreeMap<String, Definition>,
+    params: Option<&'a BTreeMap<String, u64>>,
     nodes: BTreeMap<String, usize>,
     visiting: BTreeSet<String>,
+    mode: CompositionMode,
+}
+
+pub(super) enum Definition {
+    Formula(Expr),
+    Choice {
+        selected: u64,
+        cases: BTreeMap<u64, Expr>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompositionMode {
+    Legacy,
+    Validate,
+    Active,
 }
 
 impl<'a> Compiler<'a> {
@@ -378,8 +394,9 @@ impl<'a> Compiler<'a> {
 
     fn for_group(
         allowed: Option<&'a BTreeSet<String>>,
-        definitions: &'a BTreeMap<String, Expr>,
-        params: &'a BTreeMap<String, u64>,
+        definitions: &'a BTreeMap<String, Definition>,
+        params: Option<&'a BTreeMap<String, u64>>,
+        mode: CompositionMode,
     ) -> Self {
         let mut compiler = Self::new(ExprKind::Factor, allowed);
         compiler.group = Some(GroupCompiler {
@@ -387,16 +404,37 @@ impl<'a> Compiler<'a> {
             params,
             nodes: BTreeMap::new(),
             visiting: BTreeSet::new(),
+            mode,
         });
         compiler
     }
 
     fn params(&self) -> Option<&BTreeMap<String, u64>> {
-        self.group.as_ref().map(|group| group.params)
+        self.group.as_ref().and_then(|group| group.params)
+    }
+
+    fn is_extended(&self) -> bool {
+        self.group
+            .as_ref()
+            .is_some_and(|group| group.mode != CompositionMode::Legacy)
+    }
+
+    fn validating(&self) -> bool {
+        self.group
+            .as_ref()
+            .is_some_and(|group| group.mode == CompositionMode::Validate)
+    }
+
+    fn integer(&self, expr: &Expr) -> Result<i64> {
+        if self.is_extended() {
+            return constants::integer(expr)?
+                .ok_or_else(|| err("FACTOR_EXPR_INTEGER_PARAM_REQUIRED"));
+        }
+        eval_constant_i64(expr, self.params())
     }
 
     fn window(&self, expr: &Expr) -> Result<NonZeroUsize> {
-        positive_window(eval_constant_i64(expr, self.params())?, self.kind)
+        positive_window(self.integer(expr)?, self.kind)
     }
 
     fn compile_definition(&mut self, name: &str) -> Result<usize> {
@@ -407,14 +445,27 @@ impl<'a> Compiler<'a> {
         if let Some(&node) = group.nodes.get(name) {
             return Ok(node);
         }
-        let expression = group
+        let definition = group
             .definitions
             .get(name)
             .ok_or_else(|| err("FACTOR_GROUP_UNKNOWN_DEFINITION"))?;
         if !group.visiting.insert(name.to_owned()) {
             return Err(err("FACTOR_GROUP_DEFINITION_CYCLE"));
         }
-        let node = self.compile_expr(expression)?;
+        let node = match definition {
+            Definition::Formula(expression) => self.compile_expr(expression)?,
+            Definition::Choice { cases, .. } if self.validating() => {
+                for expression in cases.values() {
+                    self.compile_expr(expression)?;
+                }
+                0
+            }
+            Definition::Choice { selected, cases } => self.compile_expr(
+                cases
+                    .get(selected)
+                    .ok_or_else(|| err("FACTOR_EXPR_SELECTOR_INVALID"))?,
+            )?,
+        };
         let group = self.group.as_mut().expect("group context");
         group.visiting.remove(name);
         group.nodes.insert(name.to_owned(), node);
@@ -422,6 +473,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit(&mut self, key: String, inst: Instruction, w: usize, l: usize) -> Result<usize> {
+        if self.validating() {
+            return Ok(0);
+        }
         if let Some(&existing) = self.cse.get(&key) {
             return Ok(existing);
         }
@@ -460,6 +514,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_compare(&mut self, op: CompareOp, lhs: usize, rhs: usize) -> Result<usize> {
+        if self.validating() {
+            return Ok(0);
+        }
         let key = format!("cmp:{}:{lhs},{rhs}", op.code());
         let w = self.warmup[lhs].max(self.warmup[rhs]);
         let l = self.lookahead[lhs].max(self.lookahead[rhs]);
@@ -475,6 +532,11 @@ impl<'a> Compiler<'a> {
         let spec = operator.spec();
         if inputs.len() != spec.inputs {
             return Err(err("FACTOR_EXPR_ARITY"));
+        }
+        if self.validating() {
+            Kernel::validate_composition(operator, parameters)
+                .map_err(|_| err("FACTOR_EXPR_INVALID_PARAMETER"))?;
+            return Ok(0);
         }
         let make_kernel = if self.group.is_some() {
             Kernel::for_composition
@@ -553,7 +615,9 @@ impl<'a> Compiler<'a> {
             Expr::Field(name) => self.emit_input(name),
             Expr::Parameter(name) => self.emit_const(parameter_value(self.params(), name)?),
             Expr::Definition(name) => self.compile_definition(name),
-            Expr::Number { value, .. } => self.emit_const(value.clone()),
+            Expr::Number { value, .. } | Expr::BoundParameter { value, .. } => {
+                self.emit_const(value.clone())
+            }
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Pos => self.compile_expr(expr),
                 UnaryOp::Neg => {
@@ -648,6 +712,66 @@ impl<'a> Compiler<'a> {
     fn compile_call(&mut self, name: &str, args: &[Expr]) -> Result<usize> {
         let key = name.to_ascii_lowercase();
         match key.as_str() {
+            "exactrollingmean" | "exact_rolling_mean" if self.is_extended() => {
+                self.compile_window_op(Operator::ExactRollingMean, args)
+            }
+            "exactlinearmean" | "exact_linear_mean" if self.is_extended() => {
+                self.compile_window_op(Operator::ExactLinearMean, args)
+            }
+            "exactrollingstd" | "exact_rolling_std" if self.is_extended() => {
+                self.compile_window_op(Operator::ExactRollingStd, args)
+            }
+            "exactrollingsum" | "exact_rolling_sum" if self.is_extended() => {
+                self.compile_window_op(Operator::ExactRollingSum, args)
+            }
+            "partialrollingsum" | "partial_rolling_sum" if self.is_extended() => {
+                self.compile_window_op(Operator::PartialRollingSum, args)
+            }
+            "contiguouslag" | "contiguous_lag" if self.is_extended() => {
+                let [input, lag] = args else {
+                    return Err(err("FACTOR_EXPR_ARITY"));
+                };
+                if self.integer(lag)? == 0 {
+                    self.compile_expr(input)
+                } else {
+                    self.compile_window_op(Operator::ContiguousLag, args)
+                }
+            }
+            "floordiv" | "intsqrt" if self.is_extended() => {
+                let call = Expr::Call {
+                    name: name.to_owned(),
+                    args: args.to_vec(),
+                };
+                self.emit_const(self.integer(&call)?.into())
+            }
+            "laggedpercentchange" | "lagged_percent_change" if self.is_extended() => {
+                self.compile_multi_window_op(Operator::LaggedPercentChange, args)
+            }
+            "wilderfilter" | "wilder_filter" if self.is_extended() => {
+                self.compile_multi_window_op(Operator::WilderFilter, args)
+            }
+            "adaptivefilter" | "adaptive_filter" if self.is_extended() => {
+                self.compile_three_inputs(Operator::AdaptiveFilter, args)
+            }
+            "signedaccumulation" | "signed_accumulation" if self.is_extended() => {
+                self.compile_three_inputs(Operator::SignedAccumulation, args)
+            }
+            "hilbertphasedelta" | "ehlers_hilbert_phase_delta" if self.is_extended() => {
+                self.compile_unary_op(Operator::HilbertPhaseDelta, args)
+            }
+            "gaussianweightedmean" | "gaussian_weighted_mean" if self.is_extended() => {
+                let [input, period, sigma, offset] = args else {
+                    return Err(err("FACTOR_EXPR_ARITY"));
+                };
+                let input = self.compile_expr(input)?;
+                let parameters = Parameters {
+                    period: Some(self.window(period)?),
+                    factor: Some(eval_constant_decimal(sigma, self.params())?),
+                    quantile: Some(eval_constant_decimal(offset, self.params())?),
+                    ..Default::default()
+                };
+                self.emit_op(Operator::GaussianWeightedMean, parameters, vec![input])
+            }
             "seededema" if self.group.is_some() => {
                 let (source, period, gate) = match args {
                     [source, period] => (source, period, None),
@@ -707,6 +831,12 @@ impl<'a> Compiler<'a> {
                 if args.len() != 3 {
                     return Err(err("FACTOR_EXPR_ARITY"));
                 }
+                if self.is_extended()
+                    && !self.validating()
+                    && let Some(condition) = constants::predicate(&args[0])?
+                {
+                    return self.compile_expr(&args[if condition { 1 } else { 2 }]);
+                }
                 let c = self.compile_expr(&args[0])?;
                 let t = self.compile_expr(&args[1])?;
                 let f = self.compile_expr(&args[2])?;
@@ -735,7 +865,7 @@ impl<'a> Compiler<'a> {
                     return Err(err("FACTOR_EXPR_ARITY"));
                 }
                 let x = self.compile_expr(&args[0])?;
-                let offset = eval_constant_i64(&args[1], self.params())?;
+                let offset = self.integer(&args[1])?;
                 if offset == 0 {
                     Ok(x)
                 } else if offset > 0 {
@@ -888,6 +1018,17 @@ impl<'a> Compiler<'a> {
         let a = self.compile_expr(&args[0])?;
         let b = self.compile_expr(&args[1])?;
         self.emit_op(operator, Parameters::default(), vec![a, b])
+    }
+
+    fn compile_three_inputs(&mut self, operator: Operator, args: &[Expr]) -> Result<usize> {
+        if args.len() != 3 {
+            return Err(err("FACTOR_EXPR_ARITY"));
+        }
+        let inputs = args
+            .iter()
+            .map(|expr| self.compile_expr(expr))
+            .collect::<Result<_>>()?;
+        self.emit_op(operator, Parameters::default(), inputs)
     }
 
     fn compile_window_op(&mut self, operator: Operator, args: &[Expr]) -> Result<usize> {
@@ -1219,14 +1360,56 @@ pub(super) fn compile_group(
 ) -> Result<CompiledDag> {
     let definitions = definitions
         .iter()
-        .map(|(name, expression)| Ok((name.clone(), parse_group_expression(expression)?)))
+        .map(|(name, expression)| {
+            Ok((
+                name.clone(),
+                Definition::Formula(parse_group_expression(expression)?),
+            ))
+        })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut validation = Compiler::for_group(allowed, &definitions, params);
+    let mut validation =
+        Compiler::for_group(allowed, &definitions, Some(params), CompositionMode::Legacy);
     for name in definitions.keys() {
         validation.compile_definition(name)?;
     }
     let ast = parse_group_expression(source)?;
-    let mut compiler = Compiler::for_group(allowed, &definitions, params);
+    let mut compiler =
+        Compiler::for_group(allowed, &definitions, Some(params), CompositionMode::Legacy);
     let root = compiler.compile_expr(&ast)?;
     compiler.finish(source.to_owned(), root)
+}
+
+pub(super) fn validate_composition(
+    roots: &[Expr],
+    definitions: &BTreeMap<String, Definition>,
+    allowed: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    let mut validation = Compiler::for_group(allowed, definitions, None, CompositionMode::Validate);
+    for root in roots {
+        validation.compile_expr(root)?;
+    }
+    for name in definitions.keys() {
+        validation.compile_definition(name)?;
+    }
+    Ok(())
+}
+
+pub(super) fn compile_composition(
+    source: &str,
+    root: &Expr,
+    definitions: &BTreeMap<String, Definition>,
+    allowed: Option<&BTreeSet<String>>,
+) -> Result<(CompiledDag, BTreeSet<String>)> {
+    let mut compiler = Compiler::for_group(allowed, definitions, None, CompositionMode::Active);
+    let root = compiler.compile_expr(root)?;
+    let dependencies = compiler
+        .group
+        .as_ref()
+        .expect("composition")
+        .nodes
+        .keys()
+        .filter_map(|key| key.strip_prefix('@'))
+        .map(str::to_owned)
+        .collect();
+    Ok((compiler.finish(source.to_owned(), root)?, dependencies))
 }

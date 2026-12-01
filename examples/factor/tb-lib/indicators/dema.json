@@ -1,0 +1,20 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "dema",
+  "description": "双重指数移动平均。首级 EMA 的两倍减去第二级 EMA，第二级在完整窗口后就绪。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "definitions": {
+    "e1": "SeededEMA($close, :period)",
+    "e2": "SeededEMA(#e1, :period)"
+  },
+  "expression": "Where(:period == 1, $close, Scale(#e1, 2) - #e2)"
+}

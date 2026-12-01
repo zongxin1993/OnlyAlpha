@@ -3,6 +3,7 @@ use crate::{
     macd_group_fixture::{NAMES, group},
     trading::callback::{FrozenFactor, InstrumentCallback},
 };
+use onlyalpha_calculation::factor_expr::{FactorAsset, FactorGroup};
 use onlyalpha_execution::digest;
 use onlyalpha_strategy::{
     callback::{
@@ -53,6 +54,215 @@ fn market(
         EventOutcome::Market(outcome) => Ok(outcome),
         EventOutcome::VenueObserved => panic!("expected a market outcome"),
     }
+}
+
+const MA_SOURCE: &str = include_str!("../../../../examples/factor/tb-lib/indicators/ma.json");
+
+fn moving_average_dependencies() -> [(&'static str, &'static str); 9] {
+    [
+        (
+            "sma.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/sma.json"),
+        ),
+        (
+            "ema.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/ema.json"),
+        ),
+        (
+            "wma.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/wma.json"),
+        ),
+        (
+            "dema.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/dema.json"),
+        ),
+        (
+            "tema.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/tema.json"),
+        ),
+        (
+            "trima.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/trima.json"),
+        ),
+        (
+            "hma.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/hma.json"),
+        ),
+        (
+            "zlema.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/zlema.json"),
+        ),
+        (
+            "rma.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/rma.json"),
+        ),
+    ]
+}
+
+fn bollinger_bands(upper: &str) -> BoundFactorGroup {
+    let dependencies = moving_average_dependencies()
+        .into_iter()
+        .chain([("ma.json", MA_SOURCE)])
+        .collect::<Vec<_>>();
+    let members = [
+        (
+            "bbands_upper.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/bbands_upper.json"),
+        ),
+        (
+            "bbands_middle.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/bbands_middle.json"),
+        ),
+        (
+            "bbands_lower.json",
+            include_str!("../../../../examples/factor/tb-lib/indicators/bbands_lower.json"),
+        ),
+    ];
+    FactorGroup::from_json(
+        "bbands.group.json",
+        include_str!("../../../../examples/factor/tb-lib/indicators/bbands.group.json"),
+        &members,
+    ).unwrap().bind_with_dependencies(
+        &json!({
+            "factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"bbands",
+            "parameters": {"period":3,"ma_type":1,"upper_multiplier":upper,"lower_multiplier":"2.75"}
+        }).to_string(),
+        &dependencies,
+        None,
+    ).unwrap()
+}
+
+#[test]
+fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() {
+    let bars = history(&["600000.XSHG", "000001.XSHE"], 1);
+    let runtime = OnlyAlphaRuntime::new().unwrap();
+    let asset = FactorAsset::from_json(
+        "ema.json",
+        include_str!("../../../../examples/factor/tb-lib/indicators/ema.json"),
+    )
+    .unwrap();
+    let named_ema =
+        |period| {
+            let bound = asset.bind(&json!({
+            "factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"ema",
+            "parameters":{"period":period}
+        }).to_string(), &[]).unwrap();
+            NamedFactorExpr::from_bound_asset(&bound).unwrap()
+        };
+    let ema = named_ema(3);
+    let band = bollinger_bands("1.25");
+    let plan_single = research_plan(std::slice::from_ref(&ema));
+    let plan_band = ResearchPlan::from_factor_group(
+        &band,
+        vec![(
+            "next_close".into(),
+            TargetExpr::compile("Ref($close, -1)").unwrap(),
+        )],
+        2,
+    )
+    .unwrap();
+    let panel = close_panel(&bars, 0);
+    let report_single = runtime.run_research(&panel, &plan_single).unwrap();
+    let report_band = runtime.run_research(&panel, &plan_band).unwrap();
+
+    let make_single = |factor| {
+        runtime
+            .trading_engine(bars[0].instruments().to_vec(), vec![factor])
+            .unwrap()
+    };
+    let make_band = || {
+        runtime
+            .trading_engine_for_group(bars[0].instruments().to_vec(), &band, vec![])
+            .unwrap()
+    };
+    let mut single = make_single(ema.clone());
+    let mut bands = make_band();
+    assert_eq!(
+        bands.factor_names(),
+        ["bbands_upper", "bbands_middle", "bbands_lower"]
+    );
+    let mut book = RecordingBook::new("memory", false);
+    let cut = 43;
+    for bar in &bars[..cut] {
+        market(&mut single, bar, &Quiet, &mut book).unwrap();
+        market(&mut bands, bar, &Quiet, &mut book).unwrap();
+    }
+    let record = single.checkpoint();
+    let mut other_single = make_single(named_ema(4));
+    let before = other_single.checkpoint();
+    assert!(other_single.restore_checkpoint(&record).is_err());
+    assert_eq!(other_single.checkpoint(), before);
+    let mut restored_single = make_single(ema);
+    restored_single.restore_checkpoint(&record).unwrap();
+
+    let (record, digest) = bands.group_checkpoint().unwrap();
+    let position = bands.checkpoint_position();
+    let mut restored_band = make_band();
+    let before = restored_band.checkpoint();
+    assert!(restored_band.restore_checkpoint(&record).is_err());
+    assert!(
+        restored_band
+            .restore_group_checkpoint(&record, &bollinger_bands("2"), &position, &digest)
+            .is_err()
+    );
+    assert_eq!(restored_band.checkpoint(), before);
+    restored_band
+        .restore_group_checkpoint(&record, &band, &position, &digest)
+        .unwrap();
+    for (index, bar) in bars.iter().enumerate().skip(cut) {
+        for (now, restored, report) in [
+            (&mut single, &mut restored_single, &report_single),
+            (&mut bands, &mut restored_band, &report_band),
+        ] {
+            let wanted = market(now, bar, &Quiet, &mut book).unwrap();
+            let actual = market(restored, bar, &Quiet, &mut book).unwrap();
+            assert_eq!(wanted.values(), actual.values());
+            for (instrument, row) in actual.values().iter().enumerate() {
+                for (series, value) in report.factors().iter().zip(row) {
+                    assert_eq!(&series.values[instrument][index], value);
+                }
+            }
+        }
+    }
+    assert_eq!(single.checkpoint(), restored_single.checkpoint());
+    assert_eq!(bands.checkpoint(), restored_band.checkpoint());
+}
+
+#[test]
+fn band_group_rolls_back_when_a_later_factor_input_is_missing() {
+    let bars = history(&["000001.XSHE"], 1);
+    let band = bollinger_bands("1.25");
+    let runtime = OnlyAlphaRuntime::new().unwrap();
+    let mut engine = runtime
+        .trading_engine_for_group(
+            bars[0].instruments().to_vec(),
+            &band,
+            vec![NamedFactorExpr::compile("late_volume", "$volume").unwrap()],
+        )
+        .unwrap();
+    let strategy = CallCounter::default();
+    let mut book = RecordingBook::new("memory", false);
+    let cut = 6;
+    for bar in &bars[..cut] {
+        market(&mut engine, bar, &strategy, &mut book).unwrap();
+    }
+    let before = engine.group_checkpoint().unwrap();
+    let invalid = MarketBar::new(
+        bars[cut].timestamp().clone(),
+        vec![(
+            bars[cut].instruments()[0].clone(),
+            BTreeMap::from([("close".to_owned(), bars[cut].cohort()[0]["close"].clone())]),
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        market(&mut engine, &invalid, &strategy, &mut book).unwrap_err(),
+        error("FACTOR_EXPR_MISSING_INPUT")
+    );
+    assert_eq!(engine.group_checkpoint().unwrap(), before);
+    assert_eq!(strategy.0.get(), cut);
+    market(&mut engine, &bars[cut], &strategy, &mut book).unwrap();
+    assert_eq!(strategy.0.get(), cut + 1);
 }
 
 #[derive(Default)]
@@ -316,6 +526,70 @@ fn research_charges_long_macd_windows_by_vector_work() {
 struct StrategyObservations {
     definition: StrategyDefinition,
     observations: RefCell<Vec<StrategyFactors>>,
+}
+
+#[test]
+fn callback_requires_the_exact_frozen_standalone_binding_even_for_the_same_formula() {
+    let asset = FactorAsset::from_json("ma.json", MA_SOURCE).unwrap();
+    let freeze = |ma_type| {
+        let input = json!({
+            "factor_set":"onlyalpha.talib.indicators", "factor_set_version":"1", "name":"ma",
+            "parameters":{"period":1,"ma_type":ma_type}
+        });
+        let bound = asset
+            .bind(&input.to_string(), &moving_average_dependencies())
+            .unwrap();
+        FrozenFactor {
+            revision: "f".repeat(64),
+            expression: NamedFactorExpr::from_bound_asset(&bound).unwrap(),
+        }
+    };
+    let original = freeze(10);
+    let altered = freeze(15);
+    let plain = FrozenFactor {
+        revision: original.revision.clone(),
+        expression: NamedFactorExpr::compile("ma", "$close").unwrap(),
+    };
+    assert_eq!(
+        original.expression.expr().canonical(),
+        altered.expression.expr().canonical()
+    );
+    assert_eq!(
+        original.expression.expr().canonical(),
+        plain.expression.expr().canonical()
+    );
+    assert_eq!(plain.expression_sha256(), digest(b"$close"));
+    let strategy = StrategyObservations {
+        definition: StrategyDefinition::new(
+            StrategySchedule::InstrumentBarClose,
+            "a".repeat(64),
+            BTreeMap::from([(
+                "ma".to_owned(),
+                FactorBinding {
+                    revision: original.revision.clone(),
+                    expression_sha256: original.expression_sha256(),
+                },
+            )]),
+            BTreeMap::new(),
+            StrategyInputBinding {
+                universe_sha256: "b".repeat(64),
+                bar_semantic_sha256: "c".repeat(64),
+                calendar_version: "d".repeat(64),
+                visibility_policy_sha256: "e".repeat(64),
+            },
+        )
+        .unwrap(),
+        observations: RefCell::new(Vec::new()),
+    };
+    assert!(InstrumentCallback::new(&strategy, std::slice::from_ref(&original)).is_ok());
+    for wrong in [altered, plain] {
+        assert_eq!(
+            InstrumentCallback::new(&strategy, std::slice::from_ref(&wrong))
+                .err()
+                .unwrap(),
+            error("CALLBACK_FACTOR_BINDING")
+        );
+    }
 }
 
 impl CallbackStrategy for StrategyObservations {

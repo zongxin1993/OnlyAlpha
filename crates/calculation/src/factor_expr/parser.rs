@@ -37,6 +37,10 @@ pub(crate) enum Expr {
     Field(String),
     Parameter(String),
     Definition(String),
+    BoundParameter {
+        value: Decimal,
+        integer: bool,
+    },
     Number {
         raw: String,
         value: Decimal,

@@ -66,6 +66,8 @@ impl OnlyAlphaRuntime {
 
 **纯因子研究**
 
+参数化独立因子在 Calculation 绑定后，把同一份 `BoundFactorAsset::expr()` 交给 `ResearchPlan::new`，交易用 `NamedFactorExpr::from_bound_asset` 保留来源和参数身份。运行、报告和恢复均使用绑定后的表达式指纹。冻结策略回调摘要同时绑定该独立因子的精确身份。布林带三轨通过既有的组入口和检查点装配。[Rust 交易装配](src/trading.rs)
+
 1. `ResearchPanel::new(snapshot, instruments, warmup)` 接受读取方提供的冻结快照引用，以及逐标的的 `(OnlyInstrumentId, Vec<OnlyTimestamp>, Cohort)`。`Cohort` 按字段存放 `Option<Decimal>` 列。构造器排序标的，拒绝重复标的，核对各标的严格递增的 i64 纳秒时间轴、字段集合和列长，并在计算摘要前限制输入总格数和字段名字节长度。字段名上限沿用表达式解析器的 `MAX_IDENT_LEN`。预热行参与因子求值；从 `warmup` 下标开始计入统计。重放时，用 `verify_content` 将实际面板摘要与原先留存的预期值核对。快照授权与原始行情封印由读取方负责。[面板实现](src/research_panel.rs)
 2. `ResearchPlan::new(factors, targets, minimum_observations)` 按声明顺序接收 `(String, FactorExpr)` 因子和 `(String, TargetExpr)` 标签；同一角色内名字唯一。最小有效配对数至少为 2。窗口等精确参数在编译表达式时固定，报告沿用包含实参、算子语义版本与数值政策的 DAG 指纹。因子执行器拒绝前视。研究计划只接受逐标的时间序列标签，横截面标签返回 `RESEARCH_TARGET_SHAPE`。标签可以向前读取同一标的在冻结切片内的值，尾部不足保留 NULL。[表达式接口](../calculation/src/factor_expr/mod.rs)
 3. `run_research` 对每个声明分别求值一次。`ResearchReport` 保留快照引用、面板摘要、排序后的标的、完整事件时间、预热行数和最小配对数。报告通过只读访问器提供轴和结果。`factors()` 和 `targets()` 分别返回名字、指纹和 `[标的][事件]` 值矩阵。`comparisons()` 按因子优先、标签其次的声明顺序返回统计，每组保存两侧在报告内的固定索引。结果矩阵和统计行在分配前按算子库的 `MAX_CELLS` 核对。全部表达式的累计向量求值开销、横截面配对槽位分别按 `MAX_WINDOW_WORK` 核对，超限返回 `RESEARCH_RESOURCE_BUDGET`。统计行 `rows[i]` 对应 `timestamps[warmup + i]`。[研究门面](src/lib.rs) · [研究结果](src/research.rs)

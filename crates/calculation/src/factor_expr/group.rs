@@ -4,6 +4,7 @@ use super::{
     FactorAsset, FactorExpr, MAX_EXPR_BYTES,
     asset::{Fields, exact_fields, identifier, name, parse_fields, read_string},
     compile::compile_group,
+    composition::{self, Composition},
 };
 use crate::{
     Result,
@@ -58,9 +59,17 @@ struct MemberSource {
 #[derive(Clone, Debug)]
 pub struct FactorGroup {
     identity: GroupIdentity,
-    parameters: BTreeMap<String, ParameterRule>,
-    definitions: BTreeMap<String, String>,
+    definition: GroupDefinition,
     members: Vec<MemberSource>,
+}
+
+#[derive(Clone, Debug)]
+enum GroupDefinition {
+    Legacy {
+        parameters: BTreeMap<String, ParameterRule>,
+        definitions: BTreeMap<String, String>,
+    },
+    Composition(Composition),
 }
 
 /// An immutable calculation binding with exact effective parameters and compiled members.
@@ -85,18 +94,19 @@ impl FactorGroup {
     /// At least two distinct member assets are required, in manifest order.
     pub fn from_json(file_name: &str, definition: &str, members: &[(&str, &str)]) -> Result<Self> {
         let fields = parse_fields(definition)?;
-        exact_fields(
-            &fields,
-            &[
-                "factor_set",
-                "factor_set_version",
-                "group",
-                "precision",
-                "members",
-                "parameters",
-                "definitions",
-            ],
-        )?;
+        let mut expected = vec![
+            "factor_set",
+            "factor_set_version",
+            "group",
+            "precision",
+            "members",
+            "parameters",
+            "definitions",
+        ];
+        if fields.contains_key("imports") {
+            expected.push("imports");
+        }
+        exact_fields(&fields, &expected)?;
         let identity = GroupIdentity::read(&fields)?;
         if file_name != format!("{}.group.json", identity.group) {
             return Err(err("FACTOR_GROUP_FILE_NAME_MISMATCH"));
@@ -127,32 +137,42 @@ impl FactorGroup {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let parameters = parameter_rules(fields["parameters"])?;
-        if identity.group == "macd"
-            && (parameters.len() != MACD_PERIOD_MINIMUMS.len()
-                || MACD_PERIOD_MINIMUMS.iter().any(|(name, minimum)| {
-                    parameters
-                        .get(*name)
-                        .is_none_or(|rule| rule.minimum != *minimum)
-                }))
-        {
-            return Err(err("FACTOR_GROUP_MACD_PERIOD_SCHEMA_INVALID"));
-        }
-        let definitions = parse_fields(fields["definitions"])?
-            .into_iter()
-            .map(|(name, source)| Ok((identifier(name)?, read_string(source, MAX_EXPR_BYTES)?)))
-            .collect::<Result<_>>()?;
+        let definition = if fields.contains_key("imports") {
+            if identity.group == "macd" {
+                return Err(err("FACTOR_GROUP_MACD_PERIOD_SCHEMA_INVALID"));
+            }
+            GroupDefinition::Composition(Composition::read(&fields)?)
+        } else {
+            let parameters = parameter_rules(fields["parameters"])?;
+            if identity.group == "macd"
+                && (parameters.len() != MACD_PERIOD_MINIMUMS.len()
+                    || MACD_PERIOD_MINIMUMS.iter().any(|(name, minimum)| {
+                        parameters
+                            .get(*name)
+                            .is_none_or(|rule| rule.minimum != *minimum)
+                    }))
+            {
+                return Err(err("FACTOR_GROUP_MACD_PERIOD_SCHEMA_INVALID"));
+            }
+            let definitions = parse_fields(fields["definitions"])?
+                .into_iter()
+                .map(|(name, source)| Ok((identifier(name)?, read_string(source, MAX_EXPR_BYTES)?)))
+                .collect::<Result<_>>()?;
+            GroupDefinition::Legacy {
+                parameters,
+                definitions,
+            }
+        };
         Ok(Self {
             identity,
-            parameters,
-            definitions,
+            definition,
             members,
         })
     }
 
     /// Resolves defaults and named overrides, then compiles the entire causal group.
     pub fn bind(&self, request: &str) -> Result<BoundFactorGroup> {
-        self.bind_inner(request, None)
+        self.bind_with_dependencies(request, &[], None)
     }
 
     /// Binds the group using the caller's authorized market-data fields.
@@ -161,12 +181,14 @@ impl FactorGroup {
         request: &str,
         allowed: &BTreeSet<String>,
     ) -> Result<BoundFactorGroup> {
-        self.bind_inner(request, Some(allowed))
+        self.bind_with_dependencies(request, &[], Some(allowed))
     }
 
-    fn bind_inner(
+    /// Binds the group with the exact, same-set standalone sources it declares.
+    pub fn bind_with_dependencies(
         &self,
         request: &str,
+        dependencies: &[(&str, &str)],
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<BoundFactorGroup> {
         let mut fields = parse_fields(request)?;
@@ -175,13 +197,24 @@ impl FactorGroup {
         if GroupIdentity::read(&fields)? != self.identity {
             return Err(err("FACTOR_GROUP_IDENTITY_MISMATCH"));
         }
-        let parameters = self.effective_parameters(overrides)?;
+        let (rules, definitions) = match &self.definition {
+            GroupDefinition::Composition(composition) => {
+                return self.bind_composition(composition, overrides, dependencies, allowed);
+            }
+            GroupDefinition::Legacy {
+                parameters,
+                definitions,
+            } => (parameters, definitions),
+        };
+        if !dependencies.is_empty() {
+            return Err(err("FACTOR_COMPOSITION_IMPORT_SET"));
+        }
+        let parameters = self.effective_parameters(rules, overrides)?;
         let members = self
             .members
             .iter()
             .map(|member| {
-                let dag =
-                    compile_group(&member.expression, &self.definitions, &parameters, allowed)?;
+                let dag = compile_group(&member.expression, definitions, &parameters, allowed)?;
                 Ok(BoundFactorMember {
                     name: member.name.clone(),
                     description: member.description.clone(),
@@ -213,16 +246,83 @@ impl FactorGroup {
         })
     }
 
-    fn effective_parameters(&self, overrides: Option<&str>) -> Result<BTreeMap<String, u64>> {
-        let mut parameters = self
-            .parameters
+    fn bind_composition(
+        &self,
+        composition: &Composition,
+        overrides: Option<&str>,
+        dependencies: &[(&str, &str)],
+        allowed: Option<&BTreeSet<String>>,
+    ) -> Result<BoundFactorGroup> {
+        let identity = &self.identity;
+        let roots = self
+            .members
+            .iter()
+            .map(|member| (member.name.as_str(), member.expression.as_str()))
+            .collect::<Vec<_>>();
+        let bound = composition::bind(
+            (&identity.factor_set, &identity.factor_set_version),
+            composition,
+            &roots,
+            overrides,
+            dependencies,
+            allowed,
+        )?;
+        let record = json!({
+            "domain": "onlyalpha.factor_expr.group",
+            "schema_version": 2,
+            "factor_set": identity.factor_set,
+            "factor_set_version": identity.factor_set_version,
+            "group": identity.group,
+            "operator_semantic_version": SEMANTIC_VERSION,
+            "numeric_policy": NUMERIC_POLICY,
+            "precision": GROUP_PRECISION,
+            "parameters": bound.parameters,
+            "source_fingerprint": bound.source_fingerprint,
+            "members": self.members.iter().zip(&bound.outputs).map(|(member, (dag, imports))| json!({
+                "name": member.name,
+                "expression_fingerprint": dag.fingerprint,
+                "imports": imports
+            })).collect::<Vec<_>>(),
+        });
+        let fingerprint = hash(&record);
+        let members = self
+            .members
+            .iter()
+            .zip(bound.outputs)
+            .map(|(member, (mut dag, _))| {
+                dag.fingerprint = hash(&json!({
+                    "domain": "onlyalpha.factor_expr.group_member",
+                    "group_fingerprint": fingerprint,
+                    "name": member.name,
+                    "expression_fingerprint": dag.fingerprint
+                }));
+                BoundFactorMember {
+                    name: member.name.clone(),
+                    description: member.description.clone(),
+                    expr: FactorExpr { dag: Arc::new(dag) },
+                }
+            })
+            .collect();
+        Ok(BoundFactorGroup {
+            parameters: bound.integer_parameters,
+            members,
+            record,
+            fingerprint,
+        })
+    }
+
+    fn effective_parameters(
+        &self,
+        rules: &BTreeMap<String, ParameterRule>,
+        overrides: Option<&str>,
+    ) -> Result<BTreeMap<String, u64>> {
+        let mut parameters = rules
             .iter()
             .map(|(name, rule)| (name.clone(), rule.default))
             .collect::<BTreeMap<_, _>>();
         if let Some(overrides) = overrides {
             for (name, value) in parse_fields(overrides)? {
-                let rule = self
-                    .parameters
+                let rule = rules
                     .get(&name)
                     .ok_or_else(|| err("FACTOR_GROUP_PARAMETER_UNKNOWN"))?;
                 parameters.insert(name, period(value, rule.minimum)?);
@@ -241,6 +341,7 @@ impl FactorGroup {
 }
 
 impl BoundFactorGroup {
+    /// Integer parameter projection. The record contains all effective values, including decimals.
     pub fn parameters(&self) -> &BTreeMap<String, u64> {
         &self.parameters
     }

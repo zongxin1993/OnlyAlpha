@@ -11,11 +11,12 @@
 
 mod asset;
 mod compile;
+mod composition;
 mod execute;
 mod group;
 mod parser;
 
-pub use asset::FactorAsset;
+pub use asset::{BoundFactorAsset, FactorAsset};
 pub use compile::{
     CompareOp, ExprKind, Instruction, MAX_DAG_NODES, MAX_INPUT_FIELDS, ResourceEstimate,
 };

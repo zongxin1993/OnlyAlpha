@@ -1,0 +1,21 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "tema",
+  "description": "三重指数移动平均。三倍的一、二级 EMA 之差加第三级 EMA。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "definitions": {
+    "e1": "SeededEMA($close, :period)",
+    "e2": "SeededEMA(#e1, :period)",
+    "e3": "SeededEMA(#e2, :period)"
+  },
+  "expression": "Where(:period == 1, $close, Scale(#e1 - #e2, 3) + #e3)"
+}

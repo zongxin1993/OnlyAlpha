@@ -133,7 +133,15 @@ pub struct Kernel {
     intermediate: bool,
 }
 impl Kernel {
-    pub fn new(operator: Operator, mut parameters: Parameters) -> Result<Self> {
+    pub fn new(operator: Operator, parameters: Parameters) -> Result<Self> {
+        Ok(Self {
+            operator,
+            parameters: Self::validated_parameters(operator, parameters)?,
+            intermediate: false,
+        })
+    }
+
+    fn validated_parameters(operator: Operator, mut parameters: Parameters) -> Result<Parameters> {
         let gaussian = operator == Operator::GaussianWeightedMean;
         let optional_factor = operator == Operator::Scale;
         if operator.needs_period() != parameters.period.is_some()
@@ -168,16 +176,25 @@ impl Kernel {
                 return Err(Error::InvalidParameters);
             }
         }
-        Ok(Self {
-            operator,
-            parameters,
-            intermediate: false,
-        })
+        Ok(parameters)
     }
 
     /// Bind an internal edge of an indicator DAG. The caller must quantize the
     /// indicator's own outputs. Standalone kernels use `new` and return q12.
     pub fn for_composition(operator: Operator, parameters: Parameters) -> Result<Self> {
+        Self::check_composition_operator(operator)?;
+        let mut kernel = Self::new(operator, parameters)?;
+        kernel.intermediate = true;
+        Ok(kernel)
+    }
+
+    /// Checks a composition call's operator and exact parameters without constructing a kernel.
+    pub fn validate_composition(operator: Operator, parameters: Parameters) -> Result<()> {
+        Self::check_composition_operator(operator)?;
+        Self::validated_parameters(operator, parameters).map(drop)
+    }
+
+    fn check_composition_operator(operator: Operator) -> Result<()> {
         if !Incremental::supports(operator)
             && !matches!(
                 operator,
@@ -195,9 +212,7 @@ impl Kernel {
         {
             return Err(Error::InvalidParameters);
         }
-        let mut kernel = Self::new(operator, parameters)?;
-        kernel.intermediate = true;
-        Ok(kernel)
+        Ok(())
     }
 
     fn format_cell(&self, cell: Cell) -> Result<Cell> {
