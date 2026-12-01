@@ -90,6 +90,10 @@ mod fractal_reference;
 mod ichimoku_reference;
 
 #[cfg(test)]
+#[path = "tests/imi_reference.rs"]
+mod imi_reference;
+
+#[cfg(test)]
 #[path = "tests/kc_reference.rs"]
 mod kc_reference;
 
