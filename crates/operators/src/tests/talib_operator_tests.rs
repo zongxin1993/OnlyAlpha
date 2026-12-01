@@ -63,6 +63,34 @@ fn certify(kernel: Kernel, raw: &[&str], reference: &str) {
 }
 
 #[test]
+fn trigonometric_and_root_operators_certify_both_execution_modes() {
+    certify(
+        kernel(Operator::SinPi, 0),
+        &["0 0.5 1 1.5 2 -0.25 0.0001 _"],
+        "0 1 0 -1 0 -0.707106781187 0.000314159260 _",
+    );
+    certify(
+        kernel(Operator::SquareRoot, 0),
+        &["0 4 2 0.25 _ 1e-24"],
+        "0 2 1.414213562373 0.5 _ 0.000000000001",
+    );
+    let root = kernel(Operator::SquareRoot, 0);
+    let input = values("4 -1");
+    assert_eq!(root.evaluate(&[input.clone()]), Err(Error::NumericFailure));
+    let mut event = Stream::new(root).unwrap();
+    assert_eq!(
+        EventKernel::step(&mut event, &input[..1]).unwrap(),
+        Some(2.into())
+    );
+    let checkpoint = event.checkpoint();
+    assert_eq!(
+        EventKernel::step(&mut event, &input[1..]),
+        Err(Error::NumericFailure)
+    );
+    assert_eq!(event.checkpoint(), checkpoint);
+}
+
+#[test]
 fn window_statistics_certify_first_full_window_and_restart_after_gap() {
     use Operator::*;
     certify(kernel(ExactRollingMean, 2), &["1 3 5 _ 2 8"], "_ 2 4 _ _ 5");

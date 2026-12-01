@@ -105,6 +105,10 @@ mod talib_case_support;
 mod sma_oscillators_reference;
 
 #[cfg(test)]
+#[path = "tests/swak_reference.rs"]
+mod swak_reference;
+
+#[cfg(test)]
 #[path = "tests/talib_factor_assets.rs"]
 mod talib_factor_assets;
 

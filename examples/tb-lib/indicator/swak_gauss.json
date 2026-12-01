@@ -1,0 +1,22 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "swak_gauss",
+  "description": "Ehlers Swiss Army Knife 的双极点高斯低通。用相同的截止周期串联两次指数平滑。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 20,
+      "minimum": 2,
+      "maximum": 10000
+    }
+  },
+  "definitions": {
+    "sine": "SinPi(1 / :period)",
+    "beta": "4.83 * #sine * #sine",
+    "gain": "Sqrt(#beta * #beta + 2 * #beta) - #beta",
+    "first_pole": "AdaptiveFilter($close, #gain, $close)"
+  },
+  "expression": "AdaptiveFilter(#first_pole, #gain, #first_pole)"
+}

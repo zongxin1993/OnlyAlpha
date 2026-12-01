@@ -23,6 +23,7 @@ mod builtin;
 #[path = "incremental/mod.rs"]
 mod incremental;
 use builtin::delay::DelayHistory;
+use builtin::square_root::evaluate as sqrt;
 use incremental::{Incremental, Update as IncrementalUpdate};
 
 const PRECISION: u64 = 28;
@@ -117,6 +118,8 @@ pub enum Operator {
     GaussianWeightedMean,
     WilderFilter,
     HilbertPhaseDelta,
+    SinPi,
+    SquareRoot,
 }
 // Identity, arity, parameter and shape contract: see `crate::registry`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -212,6 +215,8 @@ impl Kernel {
                     | Operator::RollingMin
                     | Operator::RollingMax
                     | Operator::CumSum
+                    | Operator::SinPi
+                    | Operator::SquareRoot
             )
         {
             return Err(Error::InvalidParameters);
@@ -299,8 +304,11 @@ impl Kernel {
             // the values/slots of either queue if it grows.
             return self.history_limit().saturating_mul(6).saturating_add(12);
         }
-        if self.operator == Operator::HilbertPhaseDelta {
-            return 384;
+        match self.operator {
+            Operator::HilbertPhaseDelta => return 384,
+            Operator::SinPi => return 256,
+            Operator::SquareRoot => return 32,
+            _ => {}
         }
         if Incremental::supports(self.operator) {
             return self.operator.input_count() + self.window_work();
@@ -451,7 +459,7 @@ impl Kernel {
                 };
                 return self.format_cell(value);
             }
-            Abs | Sign | Log | Scale => {
+            Abs | Sign | Log | Scale | SinPi | SquareRoot => {
                 let Some(value) = v else {
                     return Ok(None);
                 };
@@ -459,6 +467,8 @@ impl Kernel {
                     Abs => builtin::abs::evaluate(value),
                     Sign => return builtin::sign::evaluate(value),
                     Log => return builtin::log::evaluate(value),
+                    SinPi => builtin::sin_pi::evaluate(value)?,
+                    SquareRoot => sqrt(value)?,
                     Scale => builtin::scale::evaluate(
                         value,
                         self.parameters
@@ -1130,32 +1140,6 @@ fn ratio(mut n: BigInt, mut d: BigInt) -> Result<Decimal> {
     }
     let coeff = crate::round_ratio(&n, &d);
     Ok(Decimal::new(if negative { -coeff } else { coeff }, scale))
-}
-/// Exact rational midpoint comparison proves precision-28 HALF_EVEN rounding.
-fn sqrt(v: &Decimal) -> Result<Decimal> {
-    let (coefficient, scale) = v.as_bigint_and_exponent();
-    if coefficient.sign() == Sign::Minus {
-        return Err(Error::NumericFailure);
-    }
-    if coefficient == BigInt::ZERO {
-        return Ok(Decimal::from(0));
-    }
-    let exponent = coefficient.to_str_radix(10).len() as i64 - 1 - scale;
-    let target_scale = 27 - exponent.div_euclid(2);
-    let power = 2 * target_scale - scale;
-    let (a, b) = if power >= 0 {
-        (coefficient * pow10(power as usize), BigInt::from(1))
-    } else {
-        (coefficient, pow10((-power) as usize))
-    };
-    let mut floor = (&a / &b).sqrt();
-    let twice_plus_one = (&floor << 1) + 1;
-    let midpoint = &b * &twice_plus_one * &twice_plus_one;
-    let four_a = &a << 2;
-    if four_a > midpoint || four_a == midpoint && floor.is_odd() {
-        floor += 1;
-    }
-    Ok(Decimal::new(floor, target_scale))
 }
 fn sum(values: &[&Decimal]) -> Decimal {
     values.iter().fold(Decimal::from(0), |s, v| add(&s, v))
