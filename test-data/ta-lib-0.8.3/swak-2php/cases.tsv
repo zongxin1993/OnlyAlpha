@@ -1,0 +1,11 @@
+# case	variant	period	start	close
+2php_default	2php	-	0	2,3,8,4,3,4,5,7
+2php_anchor	2php	16	3	2,3,8,4,3,4,5,7
+2php_min	2php	2	0	2,3,8,4,3,4,5,7
+2php_max	2php	10000	0	wave
+2php_flat	2php	20	0	8*12
+2php_gap	2php	20	0	2,7,NaN,9,8,3,2
+2php_initial	2php	20	0	8
+2php_below	2php	1	0	1
+2php_above	2php	10001	0	1
+2php_overflow	2php	20	0	1,40000000000000000
