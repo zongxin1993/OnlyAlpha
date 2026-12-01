@@ -134,8 +134,8 @@ mod sma_oscillators_reference;
 mod swak_reference;
 
 #[cfg(test)]
-#[path = "tests/swak_2php_reference.rs"]
-mod swak_2php_reference;
+#[path = "tests/swak_high_pass_reference.rs"]
+mod swak_high_pass_reference;
 
 #[cfg(test)]
 #[path = "tests/swak_bp_reference.rs"]
