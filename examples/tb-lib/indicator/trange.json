@@ -1,0 +1,11 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "trange",
+  "description": "真实波幅，单位与价格相同。取当根最高价与最低价之差、最高价与上一根收盘价之差的绝对值、最低价与上一根收盘价之差的绝对值三者中的最大值。首根缺少上一根收盘价，输出为空。",
+  "precision": "q28",
+  "definitions": {
+    "previous_close": "Ref($close, 1)"
+  },
+  "expression": "Max2(Max2($high - $low, Abs($high - #previous_close)), Abs($low - #previous_close))"
+}

@@ -57,6 +57,10 @@ mod talib_factor_assets;
 #[path = "tests/talib_factor_reference.rs"]
 mod talib_factor_reference;
 
+#[cfg(test)]
+#[path = "tests/true_range_reference.rs"]
+mod true_range_reference;
+
 pub mod factor_expr;
 pub mod finite_input;
 mod implementation_artifact;
