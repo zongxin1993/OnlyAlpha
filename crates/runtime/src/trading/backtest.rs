@@ -3,7 +3,7 @@ use super::{
     MarketBar, NamedFactorExpr, Result, StrategyPort, TradingEvent, TradingEventPort, TradingTask,
     VirtualEvents, error,
     execution::{BacktestVenue, FiniteEconomicOwner, VirtualExecution},
-    task::check_scope,
+    task::{FactorCheckpointRecovery, check_scope},
 };
 use crate::{OnlyAlphaRuntime, ResearchPanel, RunConfiguration};
 use onlyalpha_domain::time::OnlyTimestamp;
@@ -138,6 +138,7 @@ impl OnlyAlphaRuntime {
             strategy,
             execution,
             warmup,
+            FactorCheckpointRecovery::FiniteReplay,
             |source, engine, _, execution| source.next(engine, execution),
         ))
     }

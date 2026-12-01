@@ -1,13 +1,20 @@
 use super::{
-    EventOutcome, ExecutionPort, MarketBar, Result, StrategyPort, TradingEngine, TradingEvent,
-    TradingEventPort, TradingRunError, error,
+    EventOutcome, ExecutionPort, MarketBar, Result, StrategyPort, TradingCheckpointPosition,
+    TradingEngine, TradingEvent, TradingEventPort, TradingRunError, error,
     execution::{EconomicOwner, VirtualExecution, VirtualVenue},
 };
 use crate::{RunConfiguration, durability::TradingBinding};
 use onlyalpha_broker::Scope;
+use onlyalpha_calculation::factor_expr::BoundFactorGroup;
+use serde_json::Value;
 
 type NextEvent = std::result::Result<Option<TradingEvent>, TradingRunError>;
 type ReadEvent<P, S, E> = fn(&mut P, &TradingEngine, &S, &mut E) -> NextEvent;
+
+pub(super) enum FactorCheckpointRecovery {
+    FiniteReplay,
+    HostPositioned,
+}
 
 pub struct TradingTask<P, S, E> {
     engine: TradingEngine,
@@ -15,6 +22,7 @@ pub struct TradingTask<P, S, E> {
     strategy: S,
     execution: E,
     warmup: u64,
+    checkpoint_recovery: FactorCheckpointRecovery,
     read: ReadEvent<P, S, E>,
 }
 
@@ -25,6 +33,7 @@ impl<P, S: StrategyPort, E: ExecutionPort> TradingTask<P, S, E> {
         strategy: S,
         execution: E,
         warmup: u64,
+        checkpoint_recovery: FactorCheckpointRecovery,
         read: ReadEvent<P, S, E>,
     ) -> Self {
         Self {
@@ -33,6 +42,7 @@ impl<P, S: StrategyPort, E: ExecutionPort> TradingTask<P, S, E> {
             strategy,
             execution,
             warmup,
+            checkpoint_recovery,
             read,
         }
     }
@@ -45,6 +55,29 @@ impl<P, S: StrategyPort, E: ExecutionPort> TradingTask<P, S, E> {
     }
     pub fn execution(&self) -> &E {
         &self.execution
+    }
+
+    /// 恢复 SIM／LIVE 的因子状态。宿主按原任务绑定校验可信证据，并将事件源和执行端口定位至同一输入位置。
+    /// 有限回测返回 `TRADING_CHECKPOINT_FINITE_REPLAY_REQUIRED`，由宿主从冻结输入重放。
+    pub fn restore_group_checkpoint(
+        &mut self,
+        record: &Value,
+        expected_group: &BoundFactorGroup,
+        expected_position: &TradingCheckpointPosition,
+        trusted_digest: &str,
+    ) -> Result<()> {
+        if matches!(
+            self.checkpoint_recovery,
+            FactorCheckpointRecovery::FiniteReplay
+        ) {
+            return Err(error("TRADING_CHECKPOINT_FINITE_REPLAY_REQUIRED"));
+        }
+        self.engine.restore_group_checkpoint(
+            record,
+            expected_group,
+            expected_position,
+            trusted_digest,
+        )
     }
 
     pub fn into_parts(self) -> (TradingEngine, P, S, E) {

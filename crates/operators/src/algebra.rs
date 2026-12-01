@@ -31,7 +31,7 @@ pub const MAX_INPUT_DIGITS: u64 = 256;
 pub const MAX_INPUT_SCALE: i64 = 1024;
 // Internal edges can hold products, ratios and translated values beyond the
 // external input scale. Their larger scale still has a deterministic bound.
-const MAX_COMPOSITION_SCALE: i64 =
+pub const MAX_COMPOSITION_SCALE: i64 =
     4 * (MAX_INPUT_SCALE + MAX_INPUT_DIGITS as i64 + PRECISION as i64);
 pub const MAX_WINDOW: usize = 100_000;
 pub const MAX_CELLS: usize = 1_000_000;
@@ -106,6 +106,7 @@ pub enum Operator {
     LaggedPercentChange,
     SignedAccumulation,
     RequireValid,
+    QuantizeQ12,
     ExactRollingStd,
     ExactLinearMean,
     ExactRollingSum,
@@ -188,6 +189,8 @@ impl Kernel {
                     | Operator::Scale
                     | Operator::Where
                     | Operator::RequireValid
+                    | Operator::QuantizeQ12
+                    | Operator::Delay
             )
         {
             return Err(Error::InvalidParameters);
@@ -380,6 +383,7 @@ impl Kernel {
         let v = &c[0][i];
         match op {
             RequireValid => return self.format_cell(builtin::require_valid::evaluate(v, &c[1][i])),
+            QuantizeQ12 => return builtin::quantize_q12::evaluate(v),
             Where => {
                 return self.format_cell(builtin::where_value::evaluate(v, &c[1][i], &c[2][i]));
             }
@@ -424,7 +428,7 @@ impl Kernel {
                 return Ok(None);
             };
             return match op {
-                Delay => builtin::delay::evaluate(&c[0][index]),
+                Delay => builtin::delay::evaluate(&c[0][index], self.intermediate),
                 Delta => builtin::delta::evaluate(v, &c[0][index]),
                 _ => unreachable!(),
             };

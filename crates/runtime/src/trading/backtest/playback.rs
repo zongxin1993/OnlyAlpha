@@ -3,6 +3,7 @@ use super::{FrozenReplay, Inputs, MemoryBacktestVenue, NextOpenModel, NextOpenPo
 use crate::trading::{
     execution::{VirtualExecution, VirtualVenue},
     finite_owner::FiniteSessionOwner,
+    task::FactorCheckpointRecovery,
 };
 use crate::{
     EventOutcome, ExecutionPort, Session, StrategyPort, TradingEngine, TradingEvent,
@@ -260,6 +261,7 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
                 pending: None,
             },
             0,
+            FactorCheckpointRecovery::FiniteReplay,
             |source, engine, strategy, execution| {
                 source
                     .next(engine, strategy, execution)

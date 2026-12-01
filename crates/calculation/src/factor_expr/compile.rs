@@ -1,6 +1,9 @@
 //! Static causal validation and DAG / instruction-stream compilation for declarative factor expressions.
 
-use crate::factor_expr::parser::{BinaryOp, Expr, UnaryOp, parse};
+use super::group::GROUP_PRECISION;
+use crate::factor_expr::parser::{
+    BinaryOp, Expr, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, UnaryOp, parse, parse_group_expression,
+};
 use crate::{
     Result,
     record::{err, hash},
@@ -130,6 +133,7 @@ pub struct ResourceEstimate {
 
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledDag {
+    pub(crate) composition_precision: bool,
     pub(crate) source: String,
     pub(crate) instructions: Vec<Instruction>,
     pub(crate) output: usize,
@@ -224,18 +228,19 @@ fn validate_field(name: &str, kind: ExprKind, allowed: Option<&BTreeSet<String>>
     Ok(())
 }
 
-fn eval_constant_decimal(expr: &Expr) -> Result<Decimal> {
+fn eval_constant_decimal(expr: &Expr, params: Option<&BTreeMap<String, u64>>) -> Result<Decimal> {
     match expr {
         Expr::Number { value, .. } => Ok(value.clone()),
+        Expr::Parameter(name) => parameter_value(params, name),
         Expr::Unary {
             op: UnaryOp::Pos,
             expr,
-        } => eval_constant_decimal(expr),
+        } => eval_constant_decimal(expr, params),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
         } => {
-            let inner = eval_constant_decimal(expr)?;
+            let inner = eval_constant_decimal(expr, params)?;
             if inner == 0 {
                 Ok(Decimal::from(0))
             } else {
@@ -246,8 +251,16 @@ fn eval_constant_decimal(expr: &Expr) -> Result<Decimal> {
     }
 }
 
-fn eval_constant_i64(expr: &Expr) -> Result<i64> {
-    let dec = eval_constant_decimal(expr)?;
+fn parameter_value(params: Option<&BTreeMap<String, u64>>, name: &str) -> Result<Decimal> {
+    params
+        .and_then(|params| params.get(name))
+        .copied()
+        .map(Decimal::from)
+        .ok_or_else(|| err("FACTOR_GROUP_UNKNOWN_PARAMETER"))
+}
+
+fn eval_constant_i64(expr: &Expr, params: Option<&BTreeMap<String, u64>>) -> Result<i64> {
+    let dec = eval_constant_decimal(expr, params)?;
     if !dec.is_integer() {
         return Err(err("FACTOR_EXPR_INTEGER_PARAM_REQUIRED"));
     }
@@ -257,8 +270,7 @@ fn eval_constant_i64(expr: &Expr) -> Result<i64> {
         .map_err(|_| err("FACTOR_EXPR_INVALID_PARAMETER"))
 }
 
-fn positive_window(expr: &Expr, kind: ExprKind) -> Result<NonZeroUsize> {
-    let raw = eval_constant_i64(expr)?;
+fn positive_window(raw: i64, kind: ExprKind) -> Result<NonZeroUsize> {
     if raw < 0 {
         return Err(err(if kind == ExprKind::Factor {
             "FACTOR_EXPR_LOOKAHEAD_FORBIDDEN"
@@ -336,6 +348,15 @@ struct Compiler<'a> {
     inputs: BTreeSet<String>,
     operator_ids: BTreeSet<String>,
     has_cross_section: bool,
+    group: Option<GroupCompiler<'a>>,
+    depth: usize,
+}
+
+struct GroupCompiler<'a> {
+    definitions: &'a BTreeMap<String, Expr>,
+    params: &'a BTreeMap<String, u64>,
+    nodes: BTreeMap<String, usize>,
+    visiting: BTreeSet<String>,
 }
 
 impl<'a> Compiler<'a> {
@@ -350,7 +371,54 @@ impl<'a> Compiler<'a> {
             inputs: BTreeSet::new(),
             operator_ids: BTreeSet::new(),
             has_cross_section: false,
+            group: None,
+            depth: 0,
         }
+    }
+
+    fn for_group(
+        allowed: Option<&'a BTreeSet<String>>,
+        definitions: &'a BTreeMap<String, Expr>,
+        params: &'a BTreeMap<String, u64>,
+    ) -> Self {
+        let mut compiler = Self::new(ExprKind::Factor, allowed);
+        compiler.group = Some(GroupCompiler {
+            definitions,
+            params,
+            nodes: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+        });
+        compiler
+    }
+
+    fn params(&self) -> Option<&BTreeMap<String, u64>> {
+        self.group.as_ref().map(|group| group.params)
+    }
+
+    fn window(&self, expr: &Expr) -> Result<NonZeroUsize> {
+        positive_window(eval_constant_i64(expr, self.params())?, self.kind)
+    }
+
+    fn compile_definition(&mut self, name: &str) -> Result<usize> {
+        let group = self
+            .group
+            .as_mut()
+            .ok_or_else(|| err("FACTOR_GROUP_UNKNOWN_DEFINITION"))?;
+        if let Some(&node) = group.nodes.get(name) {
+            return Ok(node);
+        }
+        let expression = group
+            .definitions
+            .get(name)
+            .ok_or_else(|| err("FACTOR_GROUP_UNKNOWN_DEFINITION"))?;
+        if !group.visiting.insert(name.to_owned()) {
+            return Err(err("FACTOR_GROUP_DEFINITION_CYCLE"));
+        }
+        let node = self.compile_expr(expression)?;
+        let group = self.group.as_mut().expect("group context");
+        group.visiting.remove(name);
+        group.nodes.insert(name.to_owned(), node);
+        Ok(node)
     }
 
     fn emit(&mut self, key: String, inst: Instruction, w: usize, l: usize) -> Result<usize> {
@@ -408,7 +476,12 @@ impl<'a> Compiler<'a> {
         if inputs.len() != spec.inputs {
             return Err(err("FACTOR_EXPR_ARITY"));
         }
-        let kernel = Kernel::new(operator, parameters.clone())
+        let make_kernel = if self.group.is_some() {
+            Kernel::for_composition
+        } else {
+            Kernel::new
+        };
+        let kernel = make_kernel(operator, parameters.clone())
             .map_err(|_| err("FACTOR_EXPR_INVALID_PARAMETER"))?;
         if spec.shape == ExecutionShape::CrossSection {
             self.has_cross_section = true;
@@ -418,7 +491,13 @@ impl<'a> Compiler<'a> {
         let op_w = spec
             .minimum_observations(parameters.period)
             .ok_or_else(|| err("FACTOR_EXPR_INVALID_PARAMETER"))?;
-        let w = input_w.saturating_add(op_w.saturating_sub(1));
+        let w = if operator == Operator::ExponentialFilter {
+            self.warmup[inputs[0]]
+                .saturating_add(op_w.saturating_sub(1))
+                .max(self.warmup[inputs[1]])
+        } else {
+            input_w.saturating_add(op_w.saturating_sub(1))
+        };
         let l = inputs
             .iter()
             .map(|&id| self.lookahead[id])
@@ -460,13 +539,25 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<usize> {
+        if self.group.is_some() && self.depth > MAX_EXPR_DEPTH {
+            return Err(err("FACTOR_EXPR_DEPTH_BUDGET"));
+        }
+        self.depth += 1;
+        let result = self.lower_expr(expr);
+        self.depth -= 1;
+        result
+    }
+
+    fn lower_expr(&mut self, expr: &Expr) -> Result<usize> {
         match expr {
             Expr::Field(name) => self.emit_input(name),
+            Expr::Parameter(name) => self.emit_const(parameter_value(self.params(), name)?),
+            Expr::Definition(name) => self.compile_definition(name),
             Expr::Number { value, .. } => self.emit_const(value.clone()),
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Pos => self.compile_expr(expr),
                 UnaryOp::Neg => {
-                    if let Ok(constant) = eval_constant_decimal(expr) {
+                    if let Ok(constant) = eval_constant_decimal(expr, self.params()) {
                         let neg = if constant == 0 {
                             Decimal::from(0)
                         } else {
@@ -557,6 +648,33 @@ impl<'a> Compiler<'a> {
     fn compile_call(&mut self, name: &str, args: &[Expr]) -> Result<usize> {
         let key = name.to_ascii_lowercase();
         match key.as_str() {
+            "seededema" if self.group.is_some() => {
+                let (source, period, gate) = match args {
+                    [source, period] => (source, period, None),
+                    [source, period, gate] => (source, period, Some(gate)),
+                    _ => return Err(err("FACTOR_EXPR_ARITY")),
+                };
+                let period = self.window(period)?;
+                let source = self.compile_expr(source)?;
+                let gate = gate
+                    .map(|expr| self.compile_expr(expr))
+                    .transpose()?
+                    .unwrap_or(source);
+                self.emit_op(
+                    Operator::ExponentialFilter,
+                    Parameters {
+                        period: Some(period),
+                        ..Default::default()
+                    },
+                    vec![source, gate],
+                )
+            }
+            "requirevalid" if self.group.is_some() => {
+                self.compile_binary_op(Operator::RequireValid, args)
+            }
+            "quantizeq12" if self.group.is_some() => {
+                self.compile_unary_op(Operator::QuantizeQ12, args)
+            }
             "add" => self.compile_binary_op(Operator::Add, args),
             "sub" | "subtract" => self.compile_binary_op(Operator::Subtract, args),
             "mul" | "multiply" => self.compile_binary_op(Operator::Multiply, args),
@@ -570,7 +688,7 @@ impl<'a> Compiler<'a> {
                     return Err(err("FACTOR_EXPR_ARITY"));
                 }
                 let x = self.compile_expr(&args[0])?;
-                let factor = eval_constant_decimal(&args[1])?;
+                let factor = eval_constant_decimal(&args[1], self.params())?;
                 let factor = if factor == 0 {
                     Decimal::from(0)
                 } else {
@@ -617,7 +735,7 @@ impl<'a> Compiler<'a> {
                     return Err(err("FACTOR_EXPR_ARITY"));
                 }
                 let x = self.compile_expr(&args[0])?;
-                let offset = eval_constant_i64(&args[1])?;
+                let offset = eval_constant_i64(&args[1], self.params())?;
                 if offset == 0 {
                     Ok(x)
                 } else if offset > 0 {
@@ -655,7 +773,7 @@ impl<'a> Compiler<'a> {
                     return Err(err("FACTOR_EXPR_LOOKAHEAD_FORBIDDEN"));
                 }
                 let x = self.compile_expr(&args[0])?;
-                let lead = positive_window(&args[1], self.kind)?;
+                let lead = self.window(&args[1])?;
                 self.emit_lead(x, lead)
             }
             "delta" => self.compile_window_op(Operator::Delta, args),
@@ -672,8 +790,8 @@ impl<'a> Compiler<'a> {
                 let [input, period, weight] = args else {
                     return Err(err("FACTOR_EXPR_ARITY"));
                 };
-                let period = positive_window(period, self.kind)?;
-                let weight = usize::try_from(eval_constant_i64(weight)?)
+                let period = self.window(period)?;
+                let weight = usize::try_from(eval_constant_i64(weight, self.params())?)
                     .ok()
                     .and_then(NonZeroUsize::new)
                     .filter(|w| *w <= period)
@@ -736,7 +854,7 @@ impl<'a> Compiler<'a> {
                 let lower_is_better = if args.len() == 1 {
                     false
                 } else {
-                    match eval_constant_i64(&args[1])? {
+                    match eval_constant_i64(&args[1], self.params())? {
                         1 => false,
                         -1 => true,
                         _ => return Err(err("FACTOR_EXPR_INVALID_PARAMETER")),
@@ -774,13 +892,15 @@ impl<'a> Compiler<'a> {
 
     fn compile_window_op(&mut self, operator: Operator, args: &[Expr]) -> Result<usize> {
         let quantile = match (operator, args) {
-            (Operator::RollingQuantile, [_, _, q]) => Some(eval_constant_decimal(q)?),
+            (Operator::RollingQuantile, [_, _, q]) => {
+                Some(eval_constant_decimal(q, self.params())?)
+            }
             (Operator::RollingQuantile, _) => return Err(err("FACTOR_EXPR_ARITY")),
             (_, [_, _]) => None,
             _ => return Err(err("FACTOR_EXPR_ARITY")),
         };
         let x = self.compile_expr(&args[0])?;
-        let period = positive_window(&args[1], self.kind)?;
+        let period = self.window(&args[1])?;
         self.emit_op(
             operator,
             Parameters {
@@ -801,7 +921,7 @@ impl<'a> Compiler<'a> {
             .iter()
             .map(|input| self.compile_expr(input))
             .collect::<Result<Vec<_>>>()?;
-        let period = positive_window(&args[arity], self.kind)?;
+        let period = self.window(&args[arity])?;
         self.emit_op(
             operator,
             Parameters {
@@ -813,18 +933,27 @@ impl<'a> Compiler<'a> {
     }
 
     fn finish(self, source: String, output: usize) -> Result<CompiledDag> {
+        let composition_precision = self.group.is_some();
         let mut stateful_op_count = 0usize;
         let mut max_state_cells = 0usize;
         let mut work_per_row = 0usize;
         for inst in &self.instructions {
             match inst {
                 Instruction::Op { kernel, .. } => {
-                    let history = kernel.history_limit();
-                    if kernel.operator().spec().state() == StateCapability::Checkpointable {
+                    let stateful =
+                        kernel.operator().spec().state() == StateCapability::Checkpointable;
+                    if stateful {
                         stateful_op_count += 1;
-                        let cells = history
-                            .checked_mul(kernel.operator().input_count())
-                            .ok_or_else(|| err("FACTOR_EXPR_RESOURCE_BUDGET"))?;
+                    }
+                    if composition_precision || stateful {
+                        let cells = if composition_precision {
+                            kernel.state_cells()
+                        } else {
+                            kernel
+                                .history_limit()
+                                .checked_mul(kernel.operator().input_count())
+                                .ok_or_else(|| err("FACTOR_EXPR_RESOURCE_BUDGET"))?
+                        };
                         max_state_cells = max_state_cells
                             .checked_add(cells)
                             .ok_or_else(|| err("FACTOR_EXPR_RESOURCE_BUDGET"))?;
@@ -859,9 +988,11 @@ impl<'a> Compiler<'a> {
             minimum_observations,
             max_lookahead,
         };
-        let canonical = format_canonical(&self.instructions, output);
-        let fingerprint = dag_fingerprint(self.kind, &self.instructions, output);
+        let canonical = format_canonical(&self.instructions, output, composition_precision)?;
+        let fingerprint =
+            dag_fingerprint(self.kind, &self.instructions, output, composition_precision);
         Ok(CompiledDag {
+            composition_precision,
             source,
             instructions: self.instructions,
             output,
@@ -921,14 +1052,22 @@ fn canonical_op_name(op: Operator) -> &'static str {
         RegressionResidual3 => "RegressionResidual3",
         ConditionalBeta => "ConditionalBeta",
         CumProductIf => "CumProductIf",
-        ExactRollingMean | ExponentialFilter | LaggedPercentChange | SignedAccumulation
-        | RequireValid | ExactRollingStd | ExactLinearMean | ExactRollingSum
-        | PartialRollingSum | ContiguousLag | AdaptiveFilter | GaussianWeightedMean
-        | WilderFilter | HilbertPhaseDelta => op.spec().name,
+        ExponentialFilter => "SeededEMA",
+        RequireValid => "RequireValid",
+        QuantizeQ12 => "QuantizeQ12",
+        ExactRollingMean | LaggedPercentChange | SignedAccumulation | ExactRollingStd
+        | ExactLinearMean | ExactRollingSum | PartialRollingSum | ContiguousLag
+        | AdaptiveFilter | GaussianWeightedMean | WilderFilter | HilbertPhaseDelta => {
+            op.spec().name
+        }
     }
 }
 
-fn format_canonical(instructions: &[Instruction], root: usize) -> String {
+fn format_canonical(
+    instructions: &[Instruction],
+    root: usize,
+    composition: bool,
+) -> Result<String> {
     let mut ref_count = vec![0usize; instructions.len()];
     ref_count[root] += 1;
     for inst in instructions {
@@ -968,7 +1107,10 @@ fn format_canonical(instructions: &[Instruction], root: usize) -> String {
                 let op = kernel.operator();
                 let name = canonical_op_name(op);
                 let mut parts: Vec<String> = inputs.iter().map(|&i| rendered[i].clone()).collect();
-                if let Some(period) = parameters.period {
+                if op == Operator::ExponentialFilter {
+                    let period = parameters.period.expect("bound period").get();
+                    parts.insert(1, period.to_string());
+                } else if let Some(period) = parameters.period {
                     parts.push(period.get().to_string());
                 }
                 if let Some(weight) = parameters.weight {
@@ -990,8 +1132,11 @@ fn format_canonical(instructions: &[Instruction], root: usize) -> String {
                 format!("{name}({})", parts.join(", "))
             }
         };
+        if composition && expr.len() > MAX_EXPR_BYTES {
+            return Err(err("FACTOR_EXPR_BYTE_BUDGET"));
+        }
         let is_atom = matches!(inst, Instruction::Input(_) | Instruction::Constant(_));
-        if !is_atom && id != root && ref_count[id] > 1 {
+        if !composition && !is_atom && id != root && ref_count[id] > 1 {
             let alias = format!("v{id}");
             bindings.push(format!("let {alias} = {expr};"));
             rendered.push(alias);
@@ -999,14 +1144,23 @@ fn format_canonical(instructions: &[Instruction], root: usize) -> String {
             rendered.push(expr);
         }
     }
-    if bindings.is_empty() {
+    let canonical = if bindings.is_empty() {
         rendered[root].clone()
     } else {
         format!("{} {}", bindings.join(" "), rendered[root])
+    };
+    if composition {
+        parse_group_expression(&canonical)?;
     }
+    Ok(canonical)
 }
 
-fn dag_fingerprint(kind: ExprKind, instructions: &[Instruction], output: usize) -> String {
+fn dag_fingerprint(
+    kind: ExprKind,
+    instructions: &[Instruction],
+    output: usize,
+    composition: bool,
+) -> String {
     let nodes: Vec<Value> = instructions
         .iter()
         .map(|inst| match inst {
@@ -1032,7 +1186,7 @@ fn dag_fingerprint(kind: ExprKind, instructions: &[Instruction], output: usize) 
             }),
         })
         .collect();
-    let doc = json!({
+    let mut doc = json!({
         "schema_version": 1,
         "kind": kind.as_str(),
         "numeric_policy": NUMERIC_POLICY,
@@ -1040,6 +1194,9 @@ fn dag_fingerprint(kind: ExprKind, instructions: &[Instruction], output: usize) 
         "nodes": nodes,
         "output": output,
     });
+    if composition {
+        doc["precision"] = json!(GROUP_PRECISION);
+    }
     hash(&doc)
 }
 
@@ -1050,6 +1207,26 @@ pub(crate) fn compile(
 ) -> Result<CompiledDag> {
     let ast = parse(source)?;
     let mut compiler = Compiler::new(kind, allowed);
+    let root = compiler.compile_expr(&ast)?;
+    compiler.finish(source.to_owned(), root)
+}
+
+pub(super) fn compile_group(
+    source: &str,
+    definitions: &BTreeMap<String, String>,
+    params: &BTreeMap<String, u64>,
+    allowed: Option<&BTreeSet<String>>,
+) -> Result<CompiledDag> {
+    let definitions = definitions
+        .iter()
+        .map(|(name, expression)| Ok((name.clone(), parse_group_expression(expression)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut validation = Compiler::for_group(allowed, &definitions, params);
+    for name in definitions.keys() {
+        validation.compile_definition(name)?;
+    }
+    let ast = parse_group_expression(source)?;
+    let mut compiler = Compiler::for_group(allowed, &definitions, params);
     let root = compiler.compile_expr(&ast)?;
     compiler.finish(source.to_owned(), root)
 }

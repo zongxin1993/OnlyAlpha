@@ -272,3 +272,33 @@ fn working_precision_edges_preserve_values_below_q12_in_both_kernels() {
     let mut stream = Stream::new(standalone).unwrap();
     assert_eq!(stream.push(&row).unwrap(), Some(0.into()));
 }
+
+#[test]
+fn explicit_quantization_certifies_even_and_odd_midpoints() {
+    let input = "5e-13 15e-13 25e-13 _ -5e-13 -15e-13 -25e-13";
+    let expected = "0 2e-12 2e-12 _ 0 -2e-12 -2e-12";
+    certify(kernel(Operator::QuantizeQ12, 0), &[input], expected);
+    certify(
+        Kernel::for_composition(Operator::QuantizeQ12, Parameters::default()).unwrap(),
+        &[input],
+        expected,
+    );
+}
+
+#[test]
+fn composition_delay_preserves_the_unquantized_prior_through_gaps() {
+    let input = "1e-13 _ -7e-13 2";
+    certify(kernel(Operator::Delay, 1), &[input], "_ 0 _ -1e-12");
+    certify(
+        Kernel::for_composition(
+            Operator::Delay,
+            Parameters {
+                period: NonZeroUsize::new(1),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &[input],
+        "_ 1e-13 _ -7e-13",
+    );
+}

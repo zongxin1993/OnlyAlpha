@@ -11,12 +11,14 @@
 
 mod compile;
 mod execute;
+mod group;
 mod parser;
 
 pub use compile::{
     CompareOp, ExprKind, Instruction, MAX_DAG_NODES, MAX_INPUT_FIELDS, ResourceEstimate,
 };
 pub use execute::{DagState, EventExecutor, PanelDagState, PanelEventExecutor};
+pub use group::{BoundFactorGroup, BoundFactorMember, FactorGroup};
 pub use parser::{MAX_CALL_ARGS, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, MAX_IDENT_LEN};
 
 use crate::Result;
@@ -82,6 +84,12 @@ impl FactorExpr {
 
     pub fn resource_budget(&self) -> ResourceEstimate {
         self.dag.budget
+    }
+
+    /// Total vector work for the supplied row and instrument counts. Includes
+    /// each composed kernel's batched work and the associated column copies.
+    pub fn vector_work(&self, rows: usize, instruments: usize) -> usize {
+        execute::vector_estimate(&self.dag, rows, instruments).1
     }
 
     pub fn instructions(&self) -> &[Instruction] {

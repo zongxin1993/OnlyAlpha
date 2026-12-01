@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macd",
+  "name": "macd_gold_cross",
+  "description": "MACD 金叉。前一根柱值小于或等于零，当前柱值大于零时输出 1。两根柱值均有效且未触发时输出 0，缺值时输出空值。",
+  "expression": "#bar > 0 && Ref(#bar, 1) <= 0"
+}

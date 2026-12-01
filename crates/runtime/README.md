@@ -48,7 +48,8 @@ pub use session::{
 };
 pub use trading::{
     BarOutcome, EventOutcome, ExecutionPort, MarketBar, NamedFactorExpr, StrategyDecision,
-    StrategyPort, TradingEngine, TradingEvent, TradingEventPort, TradingRunError, TradingTask,
+    StrategyPort, TradingCheckpointPosition, TradingEngine, TradingEvent, TradingEventPort,
+    TradingRunError, TradingTask,
 };
 
 pub struct OnlyAlphaRuntime;
@@ -60,6 +61,8 @@ impl OnlyAlphaRuntime {
         -> Result<TradingEngine, Error>;
 }
 ```
+
+[因子组](../calculation/src/factor_expr/group.rs)绑定完成后，使用 [`ResearchPlan::from_factor_group`](src/research.rs) 建立研究计划。交易任务使用 [`NamedFactorExpr::from_group`](src/trading.rs) 生成保留组绑定的成员列表，交给 `backtest_with_ports`、`sim`、`live`，或用于构造回调的 `FrozenFactor`。`OnlyAlphaRuntime::trading_engine_for_group` 也可直接装配同一事件主循环。引擎校验组成员完整且绑定一致，按组声明顺序推进，随后按调用方给出的顺序推进附加因子。
 
 **纯因子研究**
 
@@ -120,7 +123,7 @@ let slice = report.slice_view(0, 0)?;
 
 `MemoryBacktestVenue` 核对 `Inputs` 中的原始行情、冻结面板、场所配置和来源指纹。它在同一内存虚拟券商实例上推进时钟、模拟撮合并发布原始回报。普通回放在冻结结束时点释放到期回报，`finish()` 核对行情耗尽和场所排空。[冻结输入](src/trading/backtest/inputs.rs) · [内存虚拟场所](src/trading/backtest/memory_venue.rs)
 
-[`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订，并用编译后的规范表达式 UTF-8 文本重算 SHA-256。表达式的 DAG 指纹由计算库维护。
+[`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订和 `FrozenFactor::expression_sha256()`。独立因子以编译后的规范表达式 UTF-8 文本重算 SHA-256，组成员的摘要同时绑定组和表达式 DAG 的指纹。
 
 调用方可用 [`RunConfiguration::cash_backtest`](src/session.rs) 校验现货标的和账户资金，唯一策略资金簇的分配本金须等于账户本金。此装配入口以冻结定义的内容指纹作为本地策略修订。[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、按时到达的原始 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
 
@@ -144,6 +147,8 @@ let slice = report.slice_view(0, 0)?;
 - **研究（`ResearchEngine`）**：完全只读，不改变输入面板、因子或标签，也不推进任何事件状态；同一输入重复运行结果逐位相同。
 - **主循环（`TradingEngine`）**：持有各因子的滚动状态、最后行情时间与标的声明，`events()` 表示已处理的行情截面数。行情处理失败时回滚本次因子推进。逐单提交报错时立即停止提交后续意图，并返回端口的原始错误。已产生的事实由执行端口保留。该引擎仍可处理场所回报，后续行情以 `TRADING_SUBMISSION_RECOVERY_REQUIRED` 拒绝。调用方须核对已提交的前缀及出错意图的结果，并按运行模式的正式恢复流程处理。[恢复契约](../../docs/execution_runtime_recovery.md)
 - **检查点（`checkpoint`／`restore_checkpoint`）**：只保存恢复内核所需的最小状态——标的集合、最后事件时间、事件数与每个因子的名字、表达式指纹、内核布局和算子状态。恢复时先核对版本、数量、标的、时间与行情计数的组合，再在临时副本中恢复各因子，校验绑定、布局及各自的步数。整份检查点通过后才一起替换因子状态与最后行情时间。任一校验或恢复失败，调用前的引擎状态完整保留。账户与外部成交事实的恢复和对账由执行端口的持久化事实负责，不进入内核检查点。恢复因子检查点也无法解除当前引擎的提交故障。
+- [**因子组检查点**](src/trading/checkpoint.rs)：`group_checkpoint()` 返回含组指纹的检查点记录及整批记录的 SHA-256 摘要，`checkpoint_position()` 返回已处理的行情截面数及最后一根行情的精确时间。引擎恢复接口要求宿主独立提供冻结组绑定、精确位置和可信的原始摘要，校验通过后一次性安装整批因子状态。普通 `restore_checkpoint` 遇到组绑定引擎或带组指纹的记录时返回 `TRADING_CHECKPOINT_GROUP_EVIDENCE_REQUIRED`。
+- [**任务恢复**](src/trading/task.rs)：SIM／LIVE 的宿主在对齐事件源和执行端口后，可用 `TradingTask::restore_group_checkpoint` 恢复因子状态。有限回测任务通过原冻结输入从头重放，调用此恢复入口会返回 `TRADING_CHECKPOINT_FINITE_REPLAY_REQUIRED`。[恢复契约](../../docs/execution_runtime_recovery.md)
 - **有限作业会话（`Session`）**：纯内存运行，不写文件或 SQLite。事件须按序 `acknowledge`，任意异常使会话进入失效状态并拒绝继续推进。
 - **持续交易持久端口（`durability`）**：由后端 PostgreSQL 适配实现，维护原绑定、前驱与 committed-unready 投影边界；恢复失败或数据库不可用时拒绝新增风险，保留观察和恢复能力。
 

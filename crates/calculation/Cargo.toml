@@ -7,6 +7,7 @@ publish.workspace = true
 [lints]
 workspace = true
 [dependencies]
+onlyalpha-metadata-json = { path = "../metadata-json" }
 onlyalpha-operators = { path = "../operators" }
 sha2 = { version = "=0.11.1", default-features = false }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }

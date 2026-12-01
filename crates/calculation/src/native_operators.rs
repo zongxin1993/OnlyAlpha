@@ -621,12 +621,12 @@ mod tests {
         let artifact = ImplementationArtifact::new("lib/adapter", &image).unwrap();
         let changed = ImplementationArtifact::new("lib/adapter", &"b".repeat(64)).unwrap();
         let all = calculations().unwrap();
-        assert_eq!(all.len(), 57);
+        assert_eq!(all.len(), 58);
         assert_eq!(
             all.iter()
                 .filter(|c| c.state_capability() == "STATELESS")
                 .count(),
-            11
+            12
         );
         assert_eq!(
             all.iter()
@@ -662,10 +662,10 @@ mod tests {
         }
         let resources = json!([{"relative_path":"lib/adapter","byte_sha256":image}]);
         let manifests = implementation_manifests(&artifact).unwrap();
-        assert_eq!(manifests.len(), 107);
+        assert_eq!(manifests.len(), 109);
         assert!(manifests.iter().all(|row| row["resources"] == resources));
         let catalog = catalog_rows(&artifact).unwrap();
-        assert_eq!(catalog.len(), 107);
+        assert_eq!(catalog.len(), 109);
         assert!(
             catalog
                 .iter()
@@ -826,7 +826,7 @@ mod tests {
             json!({"schema_version":1,"provider_id":"onlyalpha.operator.library","provider_version":"8","kind":"OPERATOR","source":{"kind":"DISTRIBUTION","distribution_name":"sample-host","distribution_version":"0.9.0"}})
         );
         let calculations = provider["calculations"].as_array().unwrap();
-        assert_eq!(calculations.len(), 107);
+        assert_eq!(calculations.len(), 109);
         assert!(
             calculations
                 .iter()

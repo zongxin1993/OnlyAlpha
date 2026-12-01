@@ -112,7 +112,7 @@ const fn spec(
     }
 }
 
-pub static REGISTRY: [OpSpec; 57] = [
+pub static REGISTRY: [OpSpec; 58] = [
     spec(
         "exact_rolling_std",
         Operator::ExactRollingStd,
@@ -221,6 +221,14 @@ pub static REGISTRY: [OpSpec; 57] = [
         "require_valid",
         Operator::RequireValid,
         2,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Current,
+    ),
+    spec(
+        "quantize_q12",
+        Operator::QuantizeQ12,
+        1,
         ParameterKind::None,
         ExecutionShape::TimeSeries,
         WarmupRule::Current,

@@ -33,6 +33,14 @@ pub use state::{
 #[path = "tests/factor_expression_baseline.rs"]
 mod factor_expression_baseline;
 
+#[cfg(test)]
+#[path = "tests/factor_group.rs"]
+mod factor_group;
+
+#[cfg(test)]
+#[path = "tests/moving_average_convergence_divergence_reference.rs"]
+mod moving_average_convergence_divergence_reference;
+
 pub mod factor_expr;
 pub mod finite_input;
 mod implementation_artifact;

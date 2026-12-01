@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macd",
+  "name": "macd_dif",
+  "description": "MACD 主线，为快线与慢线指数移动平均之差，在信号线就绪后输出。",
+  "expression": "RequireValid(#dif, #dea)"
+}

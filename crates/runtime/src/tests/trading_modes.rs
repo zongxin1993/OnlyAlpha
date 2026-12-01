@@ -2,14 +2,17 @@ use super::{Inputs, MarketInput, MemoryBacktestVenue, Source};
 #[path = "support/trading_modes.rs"]
 mod execution_test_fixture;
 use crate::{
-    Cohort, EventOutcome, MarketBar, NamedFactorExpr, OnlyAlphaRuntime, ResearchPanel,
-    ResearchPlan, RunConfiguration, StrategyPort, TradingEvent, TradingEventPort, TradingRunError,
+    Cohort, EventOutcome, ExecutionPort, MarketBar, NamedFactorExpr, OnlyAlphaRuntime,
+    ResearchPanel, ResearchPlan, RunConfiguration, StrategyPort, TradingCheckpointPosition,
+    TradingEvent, TradingEventPort, TradingRunError, TradingTask,
     durability::TradingBinding,
+    macd_group_fixture::{NAMES, group},
+    research::Cell,
     trading::{backtest::FrozenReplay, execution::*},
 };
 use onlyalpha_broker::{self as broker, BrokerCommand, CommandState, Fact, Scope};
 use onlyalpha_broker_virtual::VirtualBroker;
-use onlyalpha_calculation::factor_expr::TargetExpr;
+use onlyalpha_calculation::factor_expr::{BoundFactorGroup, TargetExpr};
 use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBar, value::OnlyMoney};
 use onlyalpha_domain::{
     enums::{OnlyOrderSide, OnlyOrderType, OnlyTimeInForce},
@@ -432,6 +435,159 @@ fn durable_owner(binding: &TradingBinding) -> Owner<TradingBinding> {
 
 fn replay(panel: &ResearchPanel) -> FrozenReplay<'_> {
     FrozenReplay::new(panel, panel.snapshot(), panel.content_digest()).unwrap()
+}
+
+fn group_values<P, E: ExecutionPort>(task: &mut TradingTask<P, Strategy, E>) -> Vec<Vec<Cell>> {
+    let mut values = Vec::new();
+    task.run(|_, outcome| {
+        let EventOutcome::Market(bar) = outcome else {
+            panic!("expected a market outcome");
+        };
+        values.push(bar.values()[0].clone());
+        Ok(())
+    })
+    .unwrap();
+    values
+}
+
+fn verify_group_mode_resume<P, E: ExecutionPort>(
+    task: impl Fn(Vec<TradingEvent>) -> TradingTask<P, Strategy, E>,
+    group: &BoundFactorGroup,
+    source: &[TradingEvent],
+    position: &TradingCheckpointPosition,
+    expected: &[Vec<Cell>],
+) {
+    let cut = position.events as usize;
+    let mut prefix = task(source[..cut].to_vec());
+    assert_eq!(prefix.engine().factor_names(), NAMES);
+    assert_eq!(group_values(&mut prefix), expected[..cut]);
+    assert_eq!(&prefix.engine().checkpoint_position(), position);
+    let (record, digest) = prefix.engine().group_checkpoint().unwrap();
+    let mut resumed = task(source[cut..].to_vec());
+    assert_eq!(
+        resumed
+            .restore_group_checkpoint(&record, group, position, "")
+            .unwrap_err(),
+        Error("TRADING_CHECKPOINT_GROUP_DIGEST".into()),
+    );
+    assert_eq!(resumed.engine().events(), 0);
+    resumed
+        .restore_group_checkpoint(&record, group, position, &digest)
+        .unwrap();
+    assert_eq!(group_values(&mut resumed), expected[cut..]);
+    assert_eq!(resumed.engine().events(), source.len() as u64);
+}
+
+#[test]
+fn standard_mode_tasks_run_the_frozen_macd_group_and_restore_continuous_tasks() {
+    let runtime = OnlyAlphaRuntime::new().unwrap();
+    let group = group(
+        json!({"fast_period": 2, "slow_period": 3, "signal_period": 1}),
+        "1",
+    );
+    let ordered_factors = || NamedFactorExpr::from_group(&group).unwrap();
+    let cfg = config("BACKTEST");
+    let panel = panel(&"a".repeat(64), "10");
+    let inputs = inputs(panel.snapshot(), "10.00");
+    let make_backtest = || {
+        runtime
+            .backtest_with_ports(
+                replay(&panel),
+                &cfg,
+                ordered_factors(),
+                Strategy::default(),
+                finite_execution(&cfg, &panel, &inputs),
+            )
+            .unwrap()
+    };
+    let mut backtest = make_backtest();
+    assert_eq!(backtest.engine().factor_names(), NAMES);
+    let expected = group_values(&mut backtest);
+    assert_eq!(expected.len(), panel.periods());
+    assert!(expected[1].iter().all(Option::is_none));
+    assert!(expected[2][..3].iter().all(Option::is_some));
+    assert!(expected[2][3..].iter().all(Option::is_none));
+    assert!(expected[3].iter().all(Option::is_some));
+    let (record, digest) = backtest.engine().group_checkpoint().unwrap();
+    assert_eq!(record["factor_group"], group.fingerprint());
+    let finished_position = backtest.engine().checkpoint_position();
+    assert_eq!(finished_position.events, panel.periods() as u64);
+
+    let mut replay_only = make_backtest();
+    let before = replay_only.engine().checkpoint();
+    assert_eq!(
+        replay_only
+            .restore_group_checkpoint(&record, &group, &finished_position, &digest)
+            .unwrap_err(),
+        Error("TRADING_CHECKPOINT_FINITE_REPLAY_REQUIRED".into()),
+    );
+    assert_eq!(replay_only.engine().checkpoint(), before);
+    assert_eq!(replay_only.source().source().virtual_time(), None);
+    assert!(
+        replay_only
+            .execution()
+            .owner()
+            .account_reads
+            .borrow()
+            .is_empty()
+    );
+    assert_eq!(group_values(&mut replay_only), expected);
+
+    let mut replay = replay(&panel);
+    let mut source = Vec::new();
+    while let Some(event) = replay.next_event().unwrap() {
+        source.push(event);
+    }
+    let position = TradingCheckpointPosition {
+        events: 2,
+        timestamp: Some(panel.timestamps()[1].clone()),
+    };
+    let sim = TradingBinding::new(config("SIM"), &"b".repeat(64)).unwrap();
+    verify_group_mode_resume(
+        |events| {
+            runtime
+                .sim(
+                    &sim,
+                    vec![instrument()],
+                    ordered_factors(),
+                    Stream::from(events),
+                    Strategy::default(),
+                    VirtualExecution::new(
+                        durable_owner(&sim),
+                        OfflineVenue::new(sim.configuration()),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        },
+        &group,
+        &source,
+        &position,
+        &expected,
+    );
+    let live = TradingBinding::new(config("LIVE"), &"b".repeat(64)).unwrap();
+    verify_group_mode_resume(
+        |events| {
+            runtime
+                .live(
+                    &live,
+                    vec![instrument()],
+                    ordered_factors(),
+                    Stream::from(events),
+                    Strategy::default(),
+                    LiveExecution::new(
+                        durable_owner(&live),
+                        OfflineVenue::new(live.configuration()),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        },
+        &group,
+        &source,
+        &position,
+        &expected,
+    );
 }
 
 #[test]

@@ -6,8 +6,8 @@ use crate::{
     record::{err, object},
 };
 use onlyalpha_operators::algebra::{
-    Columns, Decimal, Error as OpError, Kernel, MAX_CELLS, MAX_INPUT_DIGITS, MAX_INPUT_SCALE,
-    MAX_WINDOW_WORK, Operator, Parameters, Stream,
+    Columns, Decimal, Error as OpError, Kernel, MAX_CELLS, MAX_COMPOSITION_SCALE, MAX_INPUT_DIGITS,
+    MAX_INPUT_SCALE, MAX_WINDOW_WORK, Operator, Parameters, Stream, quantize_output,
 };
 use onlyalpha_operators::execution::{CrossSectionStream, EventKernel, VectorKernel};
 use onlyalpha_operators::registry::ExecutionShape;
@@ -17,6 +17,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 const MAX_STATE_RECORD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COMPOSITION_STATE_RECORD_BYTES: usize = MAX_CELLS * 520;
 
 fn map_op_error(error: OpError) -> crate::CalculationError {
     match error {
@@ -62,11 +63,78 @@ fn normalize_column(
     dag: &CompiledDag,
     column: Vec<Option<Decimal>>,
 ) -> Result<Vec<Option<Decimal>>> {
+    if dag.composition_precision {
+        return column
+            .into_iter()
+            .map(|cell| quantize_output(cell).map_err(map_op_error))
+            .collect();
+    }
     if matches!(dag.instructions[dag.output], Instruction::Op { .. }) {
         return Ok(column);
     }
     let kernel = normalize_kernel()?;
     VectorKernel::evaluate(&kernel, &[column]).map_err(map_op_error)
+}
+
+fn normalize_event(
+    dag: &CompiledDag,
+    normalizer: &Stream,
+    cell: Option<Decimal>,
+) -> Result<Option<Decimal>> {
+    if dag.composition_precision {
+        quantize_output(cell).map_err(map_op_error)
+    } else if matches!(dag.instructions[dag.output], Instruction::Op { .. }) {
+        Ok(cell)
+    } else {
+        let mut normalizer = normalizer.clone();
+        EventKernel::step(&mut normalizer, &[cell]).map_err(map_op_error)
+    }
+}
+
+pub(super) fn vector_estimate(
+    dag: &CompiledDag,
+    rows: usize,
+    instruments: usize,
+) -> (usize, usize) {
+    let plane = rows.saturating_mul(instruments);
+    let mut peak = plane;
+    let work = if dag.composition_precision {
+        let work = dag
+            .instructions
+            .iter()
+            .enumerate()
+            .fold(rows, |work, (i, instruction)| {
+                let resident = (i + 1).saturating_mul(plane);
+                let additional = match instruction {
+                    Instruction::Op { kernel, .. } => {
+                        let copies = rows.saturating_mul(kernel.operator().input_count());
+                        peak = peak.max(
+                            resident
+                                .saturating_add(copies)
+                                .saturating_add(kernel.state_cells()),
+                        );
+                        kernel.vector_work(rows).saturating_add(copies)
+                    }
+                    _ => {
+                        peak = peak.max(resident);
+                        rows
+                    }
+                };
+                work.saturating_add(additional)
+            });
+        work.saturating_mul(instruments)
+    } else {
+        plane.saturating_mul(dag.budget.work_per_row)
+    };
+    (peak, work)
+}
+
+fn check_vector_budget(dag: &CompiledDag, rows: usize, instruments: usize) -> Result<()> {
+    let (peak, work) = vector_estimate(dag, rows, instruments);
+    if peak > MAX_CELLS || work > MAX_WINDOW_WORK {
+        return Err(err("FACTOR_EXPR_RESOURCE_BUDGET"));
+    }
+    Ok(())
 }
 
 pub(crate) fn evaluate_vector(
@@ -77,12 +145,7 @@ pub(crate) fn evaluate_vector(
         return Err(err("FACTOR_EXPR_CROSS_SECTION_REQUIRED"));
     }
     let len = validate_series_inputs(dag, inputs)?;
-    let work = len
-        .checked_mul(dag.budget.work_per_row)
-        .ok_or_else(|| err("FACTOR_EXPR_RESOURCE_BUDGET"))?;
-    if len > MAX_CELLS || work > MAX_WINDOW_WORK {
-        return Err(err("FACTOR_EXPR_RESOURCE_BUDGET"));
-    }
+    check_vector_budget(dag, len, 1)?;
     let mut values: Vec<Vec<Option<Decimal>>> = Vec::with_capacity(dag.instructions.len());
     for inst in &dag.instructions {
         let col = match inst {
@@ -137,15 +200,7 @@ pub(crate) fn evaluate_panel(
         }
     }
     let len = expected_len.unwrap_or(0);
-    let cells = n
-        .checked_mul(len)
-        .ok_or_else(|| err("FACTOR_EXPR_RESOURCE_BUDGET"))?;
-    let work = cells
-        .checked_mul(dag.budget.work_per_row)
-        .ok_or_else(|| err("FACTOR_EXPR_RESOURCE_BUDGET"))?;
-    if cells > MAX_CELLS || work > MAX_WINDOW_WORK {
-        return Err(err("FACTOR_EXPR_RESOURCE_BUDGET"));
-    }
+    check_vector_budget(dag, len, n)?;
 
     let mut values: Vec<Vec<Vec<Option<Decimal>>>> = Vec::with_capacity(dag.instructions.len());
     for inst in &dag.instructions {
@@ -263,22 +318,21 @@ pub struct DagState {
     pub fingerprint: String,
     pub step_count: u64,
     pub operator_states: Vec<Columns>,
+    composition_precision: bool,
 }
 
 impl DagState {
     pub fn to_record(&self) -> Value {
         json!({
-            "schema_version": 1,
+            "schema_version": if self.composition_precision { 2 } else { 1 },
             "fingerprint": self.fingerprint,
             "step_count": self.step_count,
-            "operator_states": columns_list_to_json(&self.operator_states),
+            "operator_states": columns_list_to_json(&self.operator_states, self.composition_precision),
         })
     }
 
     pub fn from_record(value: &Value) -> Result<Self> {
-        if value.to_string().len() > MAX_STATE_RECORD_BYTES {
-            return Err(err("FACTOR_EXPR_STATE_BUDGET"));
-        }
+        let composition_precision = state_precision(value)?;
         object(
             value,
             &[
@@ -288,9 +342,6 @@ impl DagState {
                 "operator_states",
             ],
         )?;
-        if value["schema_version"] != 1 {
-            return Err(err("FACTOR_EXPR_STATE_VERSION"));
-        }
         let fingerprint = value["fingerprint"]
             .as_str()
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -299,11 +350,17 @@ impl DagState {
         let step_count = value["step_count"]
             .as_u64()
             .ok_or_else(|| err("FACTOR_EXPR_STATE_POSITION"))?;
-        let operator_states = columns_list_from_json(&value["operator_states"])?;
+        let mut remaining = MAX_CELLS;
+        let operator_states = columns_list_from_json(
+            &value["operator_states"],
+            composition_precision,
+            &mut remaining,
+        )?;
         Ok(Self {
             fingerprint,
             step_count,
             operator_states,
+            composition_precision,
         })
     }
 }
@@ -314,23 +371,22 @@ pub struct PanelDagState {
     pub instrument_count: usize,
     pub step_count: u64,
     pub instrument_states: Vec<Vec<Columns>>,
+    composition_precision: bool,
 }
 
 impl PanelDagState {
     pub fn to_record(&self) -> Value {
         json!({
-            "schema_version": 1,
+            "schema_version": if self.composition_precision { 2 } else { 1 },
             "fingerprint": self.fingerprint,
             "instrument_count": self.instrument_count,
             "step_count": self.step_count,
-            "instrument_states": self.instrument_states.iter().map(|s| columns_list_to_json(s)).collect::<Vec<_>>(),
+            "instrument_states": self.instrument_states.iter().map(|s| columns_list_to_json(s, self.composition_precision)).collect::<Vec<_>>(),
         })
     }
 
     pub fn from_record(value: &Value) -> Result<Self> {
-        if value.to_string().len() > MAX_STATE_RECORD_BYTES {
-            return Err(err("FACTOR_EXPR_STATE_BUDGET"));
-        }
+        let composition_precision = state_precision(value)?;
         object(
             value,
             &[
@@ -341,9 +397,6 @@ impl PanelDagState {
                 "instrument_states",
             ],
         )?;
-        if value["schema_version"] != 1 {
-            return Err(err("FACTOR_EXPR_STATE_VERSION"));
-        }
         let fingerprint = value["fingerprint"]
             .as_str()
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -361,20 +414,52 @@ impl PanelDagState {
             .filter(|a| a.len() == instrument_count)
             .ok_or_else(|| err("FACTOR_EXPR_STATE_LAYOUT"))?;
         let mut instrument_states = Vec::with_capacity(instrument_count);
+        let mut remaining = MAX_CELLS;
         for item in raw_list {
-            instrument_states.push(columns_list_from_json(item)?);
+            instrument_states.push(columns_list_from_json(
+                item,
+                composition_precision,
+                &mut remaining,
+            )?);
         }
         Ok(Self {
             fingerprint,
             instrument_count,
             step_count,
             instrument_states,
+            composition_precision,
         })
     }
 }
 
-fn encode_state_decimal(d: &Decimal) -> String {
-    let (_, scale) = d.as_bigint_and_exponent();
+fn state_precision(value: &Value) -> Result<bool> {
+    let (is_composition, limit) = match value["schema_version"].as_u64() {
+        Some(1) => (false, MAX_STATE_RECORD_BYTES),
+        Some(2) => (true, MAX_COMPOSITION_STATE_RECORD_BYTES),
+        _ => return Err(err("FACTOR_EXPR_STATE_VERSION")),
+    };
+    struct ByteBudget(usize);
+    impl std::io::Write for ByteBudget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("state size"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(ByteBudget(limit), value).map_err(|_| err("FACTOR_EXPR_STATE_BUDGET"))?;
+    Ok(is_composition)
+}
+
+fn encode_state_decimal(d: &Decimal, composition: bool) -> String {
+    let (coefficient, scale) = d.as_bigint_and_exponent();
+    if composition && scale != 0 {
+        return format!("{coefficient}e{}", -i128::from(scale));
+    }
     if scale.unsigned_abs() <= 64 {
         d.to_plain_string()
     } else {
@@ -382,7 +467,7 @@ fn encode_state_decimal(d: &Decimal) -> String {
     }
 }
 
-fn columns_list_to_json(states: &[Columns]) -> Value {
+fn columns_list_to_json(states: &[Columns], composition: bool) -> Value {
     Value::Array(
         states
             .iter()
@@ -394,7 +479,9 @@ fn columns_list_to_json(states: &[Columns]) -> Value {
                                 col.iter()
                                     .map(|cell| match cell {
                                         None => Value::Null,
-                                        Some(d) => Value::String(encode_state_decimal(d)),
+                                        Some(d) => {
+                                            Value::String(encode_state_decimal(d, composition))
+                                        }
                                     })
                                     .collect(),
                             )
@@ -406,7 +493,11 @@ fn columns_list_to_json(states: &[Columns]) -> Value {
     )
 }
 
-fn columns_list_from_json(value: &Value) -> Result<Vec<Columns>> {
+fn columns_list_from_json(
+    value: &Value,
+    composition: bool,
+    remaining: &mut usize,
+) -> Result<Vec<Columns>> {
     let list = value
         .as_array()
         .ok_or_else(|| err("FACTOR_EXPR_STATE_LAYOUT"))?;
@@ -420,6 +511,11 @@ fn columns_list_from_json(value: &Value) -> Result<Vec<Columns>> {
             let cells_raw = col_raw
                 .as_array()
                 .ok_or_else(|| err("FACTOR_EXPR_STATE_LAYOUT"))?;
+            if composition {
+                *remaining = remaining
+                    .checked_sub(cells_raw.len())
+                    .ok_or_else(|| err("FACTOR_EXPR_STATE_BUDGET"))?;
+            }
             let mut col = Vec::with_capacity(cells_raw.len());
             for cell_raw in cells_raw {
                 if cell_raw.is_null() {
@@ -432,7 +528,16 @@ fn columns_list_from_json(value: &Value) -> Result<Vec<Columns>> {
                         return Err(err("FACTOR_EXPR_NUMERIC_BUDGET"));
                     }
                     let d = Decimal::from_str(s).map_err(|_| err("FACTOR_EXPR_STATE_DECIMAL"))?;
-                    validate_cell(&Some(d.clone()))?;
+                    let scale_limit = if composition {
+                        MAX_COMPOSITION_SCALE
+                    } else {
+                        MAX_INPUT_SCALE
+                    };
+                    if d.as_bigint_and_exponent().1.unsigned_abs() > scale_limit as u64
+                        || d.digits() > MAX_INPUT_DIGITS
+                    {
+                        return Err(err("FACTOR_EXPR_NUMERIC_BUDGET"));
+                    }
                     col.push(Some(d));
                 }
             }
@@ -496,9 +601,9 @@ impl EventExecutor {
                 .ok_or_else(|| err("FACTOR_EXPR_MISSING_INPUT"))?;
             validate_cell(cell)?;
         }
-        let mut candidate = self.streams.clone();
+        let mut pending = Vec::with_capacity(self.streams.len());
         let mut cells: Vec<Option<Decimal>> = Vec::with_capacity(self.dag.instructions.len());
-        for (idx, inst) in self.dag.instructions.iter().enumerate() {
+        for (inst, stream) in self.dag.instructions.iter().zip(&mut self.streams) {
             let cell = match inst {
                 Instruction::Input(name) => inputs[name].clone(),
                 Instruction::Constant(val) => Some(val.clone()),
@@ -508,24 +613,27 @@ impl EventExecutor {
                 Instruction::Op { inputs, .. } => {
                     let args: Vec<Option<Decimal>> =
                         inputs.iter().map(|&id| cells[id].clone()).collect();
-                    let stream = candidate[idx].as_mut().expect("op node has stream");
-                    EventKernel::step(stream, &args).map_err(map_op_error)?
+                    let step = stream
+                        .as_mut()
+                        .expect("op node has stream")
+                        .prepare_step(&args)
+                        .map_err(map_op_error)?;
+                    let out = step.output().clone();
+                    pending.push(step);
+                    out
                 }
                 Instruction::Lead { .. } => return Err(err("FACTOR_EXPR_LOOKAHEAD_FORBIDDEN")),
             };
             cells.push(cell);
         }
-        let out = if matches!(
-            self.dag.instructions[self.dag.output],
-            Instruction::Op { .. }
-        ) {
-            cells.swap_remove(self.dag.output)
-        } else {
-            let mut norm = self.normalizer.clone();
-            EventKernel::step(&mut norm, &[cells.swap_remove(self.dag.output)])
-                .map_err(map_op_error)?
-        };
-        self.streams = candidate;
+        let out = normalize_event(
+            &self.dag,
+            &self.normalizer,
+            cells.swap_remove(self.dag.output),
+        )?;
+        for step in pending {
+            step.commit();
+        }
         self.step_count = next;
         Ok(out)
     }
@@ -540,11 +648,14 @@ impl EventExecutor {
             fingerprint: self.dag.fingerprint.clone(),
             step_count: self.step_count,
             operator_states,
+            composition_precision: self.dag.composition_precision,
         }
     }
 
     pub fn restore_state(&mut self, state: DagState) -> Result<()> {
-        if state.fingerprint != self.dag.fingerprint {
+        if state.fingerprint != self.dag.fingerprint
+            || state.composition_precision != self.dag.composition_precision
+        {
             return Err(err("FACTOR_EXPR_STATE_BINDING"));
         }
         let expected = self.streams.iter().filter(|s| s.is_some()).count();
@@ -664,10 +775,19 @@ impl PanelEventExecutor {
             }
         }
         let n = self.instrument_count;
-        let mut candidate = self.streams.clone();
+        let mut per_instrument: Vec<_> = self
+            .streams
+            .iter_mut()
+            .map(|streams| streams.iter_mut())
+            .collect();
+        let mut pending = Vec::new();
         // `cells[node_idx][inst_idx]`
         let mut cells: Vec<Vec<Option<Decimal>>> = Vec::with_capacity(self.dag.instructions.len());
         for (idx, inst) in self.dag.instructions.iter().enumerate() {
+            let op_streams: Vec<_> = per_instrument
+                .iter_mut()
+                .map(|stream| stream.next().expect("DAG streams are aligned"))
+                .collect();
             let plane = match inst {
                 Instruction::Input(name) => cohort.iter().map(|m| m[name].clone()).collect(),
                 Instruction::Constant(val) => vec![Some(val.clone()); n],
@@ -682,15 +802,18 @@ impl PanelEventExecutor {
                         EventKernel::step(stream, &plane_args).map_err(map_op_error)?
                     } else {
                         let mut out = Vec::with_capacity(n);
-                        for (inst_idx, inst_streams) in candidate.iter_mut().enumerate() {
+                        for (inst_idx, stream) in op_streams.into_iter().enumerate() {
                             let args: Vec<Option<Decimal>> = inputs
                                 .iter()
                                 .map(|&id| cells[id][inst_idx].clone())
                                 .collect();
-                            let stream = inst_streams[idx]
+                            let step = stream
                                 .as_mut()
-                                .expect("time-series op has stream");
-                            out.push(EventKernel::step(stream, &args).map_err(map_op_error)?);
+                                .expect("time-series op has stream")
+                                .prepare_step(&args)
+                                .map_err(map_op_error)?;
+                            out.push(step.output().clone());
+                            pending.push(step);
                         }
                         out
                     }
@@ -698,21 +821,14 @@ impl PanelEventExecutor {
             };
             cells.push(plane);
         }
-        let raw = cells.swap_remove(self.dag.output);
-        let out = if matches!(
-            self.dag.instructions[self.dag.output],
-            Instruction::Op { .. }
-        ) {
-            raw
-        } else {
-            let mut norm = self.normalizer.clone();
-            let mut normalized = Vec::with_capacity(n);
-            for cell in raw {
-                normalized.push(EventKernel::step(&mut norm, &[cell]).map_err(map_op_error)?);
-            }
-            normalized
-        };
-        self.streams = candidate;
+        let out = cells
+            .swap_remove(self.dag.output)
+            .into_iter()
+            .map(|cell| normalize_event(&self.dag, &self.normalizer, cell))
+            .collect::<Result<Vec<_>>>()?;
+        for step in pending {
+            step.commit();
+        }
         self.step_count = next;
         Ok(out)
     }
@@ -733,11 +849,14 @@ impl PanelEventExecutor {
             instrument_count: self.instrument_count,
             step_count: self.step_count,
             instrument_states,
+            composition_precision: self.dag.composition_precision,
         }
     }
 
     pub fn restore_state(&mut self, state: PanelDagState) -> Result<()> {
-        if state.fingerprint != self.dag.fingerprint {
+        if state.fingerprint != self.dag.fingerprint
+            || state.composition_precision != self.dag.composition_precision
+        {
             return Err(err("FACTOR_EXPR_STATE_BINDING"));
         }
         if state.instrument_count != self.instrument_count

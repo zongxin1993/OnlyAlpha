@@ -11,6 +11,7 @@ pub mod research;
 mod session;
 pub mod trading;
 
+use onlyalpha_calculation::factor_expr::BoundFactorGroup;
 use onlyalpha_domain::identifiers::OnlyInstrumentId;
 use onlyalpha_execution::Error;
 pub use research::{
@@ -23,7 +24,8 @@ pub use session::{
 };
 pub use trading::{
     BarOutcome, EventOutcome, ExecutionPort, MarketBar, NamedFactorExpr, StrategyDecision,
-    StrategyPort, TradingEngine, TradingEvent, TradingEventPort, TradingRunError, TradingTask,
+    StrategyPort, TradingCheckpointPosition, TradingEngine, TradingEvent, TradingEventPort,
+    TradingRunError, TradingTask,
 };
 
 /// 量化计算与交易语义的统一门面。研究与本机事件主循环共用同一份已编译因子定义，
@@ -58,7 +60,23 @@ impl OnlyAlphaRuntime {
     ) -> Result<TradingEngine, Error> {
         TradingEngine::new(instruments, factors)
     }
+
+    /// 将冻结组及其后的独立因子交给同一事件主循环。组成员按声明顺序绑定。
+    pub fn trading_engine_for_group(
+        &self,
+        instruments: Vec<OnlyInstrumentId>,
+        group: &BoundFactorGroup,
+        additional_factors: Vec<NamedFactorExpr>,
+    ) -> Result<TradingEngine, Error> {
+        let mut factors = NamedFactorExpr::from_group(group)?;
+        factors.extend(additional_factors);
+        self.trading_engine(instruments, factors)
+    }
 }
+
+#[cfg(test)]
+#[path = "tests/support/macd_group.rs"]
+mod macd_group_fixture;
 
 // 单一 support 挂载点：与 execution 集成目标共享同一实现，重复挂载由 crate 根吸收。
 // support 按父作用域契约读取这两个参考向量，与既有集成目标根作用域写法一致。

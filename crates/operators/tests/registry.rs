@@ -6,12 +6,13 @@ use onlyalpha_operators::registry::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-const EVERY_OPERATOR: [Operator; 57] = [
+const EVERY_OPERATOR: [Operator; 58] = [
     Operator::ExactRollingMean,
     Operator::ExponentialFilter,
     Operator::LaggedPercentChange,
     Operator::SignedAccumulation,
     Operator::RequireValid,
+    Operator::QuantizeQ12,
     Operator::ExactRollingStd,
     Operator::ExactLinearMean,
     Operator::ExactRollingSum,
@@ -69,7 +70,7 @@ const EVERY_OPERATOR: [Operator; 57] = [
 #[test]
 fn registry_owns_one_row_per_operator_with_unique_identity() {
     assert_eq!(REGISTRY.len(), EVERY_OPERATOR.len());
-    assert_eq!(all().len(), 57);
+    assert_eq!(all().len(), 58);
     let names = REGISTRY
         .iter()
         .map(|spec| spec.name)
@@ -135,6 +136,7 @@ fn state_capabilities_follow_shape_and_warmup() {
             "log",
             "multiply",
             "pow",
+            "quantize_q12",
             "require_valid",
             "scale",
             "sign",

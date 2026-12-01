@@ -1,5 +1,5 @@
 //! 在冻结面板上求值因子和标签，将同轴结果交给研究统计库。
-use onlyalpha_calculation::factor_expr::{FactorExpr, TargetExpr};
+use onlyalpha_calculation::factor_expr::{BoundFactorGroup, FactorExpr, TargetExpr};
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, time::OnlyTimestamp};
 use onlyalpha_execution::Error;
 use onlyalpha_operators::algebra::{Decimal, MAX_WINDOW_WORK};
@@ -34,6 +34,20 @@ pub struct ResearchPlan {
 }
 
 impl ResearchPlan {
+    /// 按声明顺序把同一冻结组的已编译成员交给向量求值。
+    pub fn from_factor_group(
+        group: &BoundFactorGroup,
+        targets: Vec<(String, TargetExpr)>,
+        minimum_observations: usize,
+    ) -> Result<Self, Error> {
+        let factors = group
+            .members()
+            .iter()
+            .map(|member| (member.name().to_owned(), member.expr().clone()))
+            .collect();
+        Self::new(factors, targets, minimum_observations)
+    }
+
     pub fn new(
         factors: Vec<(String, FactorExpr)>,
         targets: Vec<(String, TargetExpr)>,
@@ -251,24 +265,29 @@ impl ResearchEngine {
             plan.factors.len(),
             plan.targets.len(),
         )?;
-        let panel_cells = panel.periods().saturating_mul(panel.instrument_count());
+        let rows = panel.periods();
+        let instruments = panel.instrument_count();
+        let panel_cells = rows.saturating_mul(instruments);
         let definitions_work = plan
             .factors
             .iter()
-            .map(|(_, expr)| (expr.inputs().len(), expr.resource_budget()))
-            .chain(
-                plan.targets
-                    .iter()
-                    .map(|(_, expr)| (expr.inputs().len(), expr.resource_budget())),
-            );
+            .map(|(_, expr)| (expr.inputs().len(), expr.vector_work(rows, instruments)))
+            .chain(plan.targets.iter().map(|(_, expr)| {
+                (
+                    expr.inputs().len(),
+                    expr.resource_budget()
+                        .work_per_row
+                        .saturating_mul(panel_cells),
+                )
+            }));
         let field_count = panel.instruments()[0].len();
         let mut vector_work = 0usize;
-        for (inputs, budget) in definitions_work {
+        for (inputs, work) in definitions_work {
             // 无输入字段的表达式通过扫描每个标的的全部列来确定序列长度。
             let columns = if inputs == 0 { field_count } else { inputs };
             vector_work = vector_work
-                .saturating_add(columns.saturating_mul(panel.instrument_count()))
-                .saturating_add(budget.work_per_row.saturating_mul(panel_cells));
+                .saturating_add(columns.saturating_mul(instruments))
+                .saturating_add(work);
         }
         if vector_work > MAX_WINDOW_WORK {
             return Err(error("RESEARCH_RESOURCE_BUDGET"));

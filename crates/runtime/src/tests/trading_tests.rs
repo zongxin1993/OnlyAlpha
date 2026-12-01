@@ -5,7 +5,11 @@ use onlyalpha_domain::{
     enums::{OnlyOrderSide, OnlyOrderType, OnlyTimeInForce},
     numeric::OnlyDecimal,
 };
+use serde_json::json;
 use std::{collections::VecDeque, str::FromStr};
+
+#[path = "factor_group_trading.rs"]
+mod factor_group;
 
 fn d(text: &str) -> Decimal {
     Decimal::from_str(text).unwrap()
