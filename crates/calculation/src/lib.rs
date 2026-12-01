@@ -82,6 +82,10 @@ mod factor_group;
 mod factor_outputs;
 
 #[cfg(test)]
+#[path = "tests/fractal_reference.rs"]
+mod fractal_reference;
+
+#[cfg(test)]
 #[path = "tests/ichimoku_reference.rs"]
 mod ichimoku_reference;
 

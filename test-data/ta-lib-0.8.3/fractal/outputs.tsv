@@ -1,0 +1,13 @@
+# id	lookback	beg_idx	count	shift	high;low
+defaults	4	4	9	-2	100,0,0,0,0,0,0,0,100;100,0,0,0,100,0,0,0,100
+unequal	4	4	9	-1	0,0,0,0,0,0,0,100,0;0,0,0,100,0,0,0,100,0
+anchor	4	6	7	-3	0,0,0,0,0,0,0;0,0,0,0,0,0,0
+outside_bar	2	2	4	-1	100,0,0,0;100,0,0,0
+short	4	0	0	-2	;
+missing	2	2	5	-1	100,0,0,0,100;100,0,100,0,0
+left_max	100001	100001	2	-1	100,0;100,0
+right_max	100001	100001	2	-100000	100,0;100,0
+left_zero	BadParam
+left_above_max	BadParam
+right_zero	BadParam
+right_above_max	BadParam
