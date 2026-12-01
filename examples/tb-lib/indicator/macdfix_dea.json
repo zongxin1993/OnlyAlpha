@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macdfix",
+  "name": "macdfix_dea",
+  "description": "固定快慢线版本的 MACD 信号线，对 DIF 做指数平滑。",
+  "expression": "#dea"
+}

@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macdfix",
+  "name": "macdfix_bar",
+  "description": "固定快慢线版本的 MACD 柱。取 DIF 减去 DEA。",
+  "expression": "#dif - #dea"
+}

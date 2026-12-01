@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macdfix",
+  "name": "macdfix_dif",
+  "description": "固定快慢线之差。快慢线用 0.15、0.075 平滑，在信号线就绪时开始输出。",
+  "expression": "RequireValid(#dif, #dea)"
+}

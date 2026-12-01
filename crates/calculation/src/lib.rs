@@ -104,6 +104,11 @@ mod kst_reference;
 #[cfg(test)]
 #[path = "tests/lagged_momentum_reference.rs"]
 mod lagged_momentum_reference;
+
+#[cfg(test)]
+#[path = "tests/macdfix_reference.rs"]
+mod macdfix_reference;
+
 #[cfg(test)]
 #[path = "tests/rolling_price_range_reference.rs"]
 mod rolling_price_range_reference;

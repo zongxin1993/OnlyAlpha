@@ -1,0 +1,30 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macdfix",
+  "precision": "q28",
+  "members": [
+    "macdfix_dif",
+    "macdfix_dea",
+    "macdfix_bar"
+  ],
+  "parameters": {
+    "signal_period": {
+      "type": "integer",
+      "default": 9,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "imports": [],
+  "definitions": {
+    "valid_close": "RequireValid($close, ContiguousLag($close, 25))",
+    "first": "PartialRollingSum(RequireValid(1, #valid_close), 2) == 1",
+    "fast_seed": "ExactRollingMean($close, 12)",
+    "slow_seed": "ExactRollingMean($close, 26)",
+    "fast": "AdaptiveFilter(Where(#first, #fast_seed, #valid_close), 0.15, #fast_seed)",
+    "slow": "AdaptiveFilter(Where(#first, #slow_seed, #valid_close), 0.075, #slow_seed)",
+    "dif": "#fast - #slow",
+    "dea": "SeededEMA(#dif, :signal_period)"
+  }
+}
