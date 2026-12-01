@@ -58,6 +58,10 @@ mod cksp_reference;
 mod bar_strength_reference;
 
 #[cfg(test)]
+#[path = "tests/coppock_reference.rs"]
+mod coppock_reference;
+
+#[cfg(test)]
 #[path = "tests/dpo_eri_reference.rs"]
 mod dpo_eri_reference;
 
