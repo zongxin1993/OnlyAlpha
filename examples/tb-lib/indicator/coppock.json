@@ -1,0 +1,17 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "coppock",
+  "description": "科波克曲线。将两个周期的收盘价百分比变化相加，再做线性加权移动平均，权重向最近观测递增。",
+  "precision": "q28",
+  "parameters": {
+    "wma_period": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100000},
+    "roc1_period": {"type": "integer", "default": 11, "minimum": 1, "maximum": 100000},
+    "roc2_period": {"type": "integer", "default": 14, "minimum": 1, "maximum": 100000}
+  },
+  "definitions": {
+    "short_roc": "LaggedPercentChange($close, 0, :roc1_period + :roc2_period - Max2(:roc1_period, :roc2_period))",
+    "long_roc": "LaggedPercentChange($close, 0, Max2(:roc1_period, :roc2_period))"
+  },
+  "expression": "ExactLinearMean(#short_roc + #long_roc, :wma_period)"
+}
