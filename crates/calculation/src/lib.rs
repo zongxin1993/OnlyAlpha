@@ -34,6 +34,10 @@ pub use state::{
 mod ad_reference;
 
 #[cfg(test)]
+#[path = "tests/adosc_reference.rs"]
+mod adosc_reference;
+
+#[cfg(test)]
 #[path = "tests/adr_efi_reference.rs"]
 mod adr_efi_reference;
 
@@ -75,6 +79,14 @@ mod rolling_price_range_reference;
 #[cfg(test)]
 #[path = "tests/moving_average_convergence_divergence_reference.rs"]
 mod moving_average_convergence_divergence_reference;
+
+#[cfg(test)]
+#[path = "tests/marketfi_reference.rs"]
+mod marketfi_reference;
+
+#[cfg(test)]
+#[path = "tests/support/money_flow_reference.rs"]
+mod money_flow_reference;
 
 #[cfg(test)]
 #[path = "tests/sma_oscillators_reference.rs"]

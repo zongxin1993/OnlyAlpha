@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "marketfi",
+  "description": "威廉姆斯市场促进指数。用当根最高价与最低价之差除以成交量，衡量单位成交量对应的价格波动。成交量为零时返回零。",
+  "precision": "q28",
+  "expression": "Where($volume != 0, ($high - $low) / $volume, 0)"
+}
