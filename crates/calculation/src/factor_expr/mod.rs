@@ -15,6 +15,7 @@ mod composition;
 mod execute;
 mod group;
 mod parser;
+mod vector_columns;
 
 pub use asset::{BoundFactorAsset, FactorAsset};
 pub use compile::{
@@ -92,7 +93,7 @@ impl FactorExpr {
     /// Total vector work for the supplied row and instrument counts. Includes
     /// each composed kernel's batched work and the associated column copies.
     pub fn vector_work(&self, rows: usize, instruments: usize) -> usize {
-        execute::vector_estimate(&self.dag, rows, instruments).1
+        execute::vector_work(&self.dag, rows, instruments)
     }
 
     pub fn instructions(&self) -> &[Instruction] {
