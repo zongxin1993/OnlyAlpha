@@ -112,7 +112,7 @@ const fn spec(
     }
 }
 
-pub static REGISTRY: [OpSpec; 58] = [
+pub static REGISTRY: [OpSpec; 60] = [
     spec(
         "exact_rolling_std",
         Operator::ExactRollingStd,
@@ -575,6 +575,22 @@ pub static REGISTRY: [OpSpec; 58] = [
         2,
         ParameterKind::None,
         ExecutionShape::CrossSection,
+        WarmupRule::Current,
+    ),
+    spec(
+        "sin_pi",
+        Operator::SinPi,
+        1,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Current,
+    ),
+    spec(
+        "sqrt",
+        Operator::SquareRoot,
+        1,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
         WarmupRule::Current,
     ),
 ];

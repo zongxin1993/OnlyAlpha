@@ -804,6 +804,10 @@ impl<'a> Compiler<'a> {
             "mul" | "multiply" => self.compile_binary_op(Operator::Multiply, args),
             "div" | "divide" => self.compile_binary_op(Operator::Divide, args),
             "abs" => self.compile_unary_op(Operator::Abs, args),
+            "sinpi" | "sin_pi" if self.is_extended() => {
+                self.compile_unary_op(Operator::SinPi, args)
+            }
+            "sqrt" if self.is_extended() => self.compile_unary_op(Operator::SquareRoot, args),
             "sign" => self.compile_unary_op(Operator::Sign, args),
             "log" => self.compile_unary_op(Operator::Log, args),
             "cumsum" => self.compile_unary_op(Operator::CumSum, args),
@@ -1190,6 +1194,8 @@ fn canonical_op_name(op: Operator) -> &'static str {
         RollingProduct => "Product",
         SMA => "SMA",
         Pow => "Pow",
+        SinPi => "SinPi",
+        SquareRoot => "Sqrt",
         RegressionResidual3 => "RegressionResidual3",
         ConditionalBeta => "ConditionalBeta",
         CumProductIf => "CumProductIf",
