@@ -1,0 +1,12 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "dpo",
+  "description": "去趋势价格振荡器。取半周期向下取整再加一根之前的收盘价，减去当前窗口的简单移动平均。结果记在当前计算时点。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 20, "minimum": 2, "maximum": 100000}
+  },
+  "imports": ["sma"],
+  "expression": "Ref($close, FloorDiv(:period, 2) + 1) - #sma"
+}

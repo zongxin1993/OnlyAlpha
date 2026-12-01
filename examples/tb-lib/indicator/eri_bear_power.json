@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "eri",
+  "name": "eri_bear_power",
+  "description": "艾尔德射线指数的空头力量。取当前最低价减去收盘价的指数移动平均。",
+  "expression": "$low - #ema"
+}

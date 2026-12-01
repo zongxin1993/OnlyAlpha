@@ -38,6 +38,10 @@ mod average_true_range_reference;
 mod bar_strength_reference;
 
 #[cfg(test)]
+#[path = "tests/dpo_eri_reference.rs"]
+mod dpo_eri_reference;
+
+#[cfg(test)]
 #[path = "tests/factor_assets.rs"]
 mod factor_assets;
 
