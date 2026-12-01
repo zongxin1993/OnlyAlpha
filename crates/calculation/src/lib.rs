@@ -149,6 +149,10 @@ mod true_range_reference;
 #[path = "tests/vhf_reference.rs"]
 mod vhf_reference;
 
+#[cfg(test)]
+#[path = "tests/wad_reference.rs"]
+mod wad_reference;
+
 pub mod factor_expr;
 pub mod finite_input;
 mod implementation_artifact;

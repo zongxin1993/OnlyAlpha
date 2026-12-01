@@ -93,6 +93,21 @@ fn trigonometric_and_root_operators_certify_both_execution_modes() {
 }
 
 #[test]
+fn coalesce_uses_fallback_only_for_a_missing_value() {
+    certify(
+        kernel(Operator::Coalesce, 0),
+        &["1 _ 0 _ _", "2 3 4 _ 5"],
+        "1 3 0 _ 5",
+    );
+    let raw = "1.0000000000000002220446049250313080847263336181640625";
+    let first = format!("{raw} _");
+    let second = format!("2 {raw}");
+    let expected = format!("{raw} {raw}");
+    let composition = Kernel::for_composition(Operator::Coalesce, Parameters::default()).unwrap();
+    certify(composition, &[&first, &second], &expected);
+}
+
+#[test]
 fn extreme_age_counts_from_the_latest_tie_and_preserves_the_current_slot() {
     certify(
         kernel(Operator::RollingMaxAge, 2),

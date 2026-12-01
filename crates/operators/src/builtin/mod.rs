@@ -8,6 +8,7 @@ use bigdecimal::Zero;
 
 pub(super) mod abs;
 pub(super) mod add;
+pub(super) mod coalesce;
 pub(super) mod cross_section_correlation;
 pub(super) mod cross_section_demean;
 pub(super) mod cross_section_percentile;

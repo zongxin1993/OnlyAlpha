@@ -107,6 +107,7 @@ pub enum Operator {
     LaggedPercentChange,
     SignedAccumulation,
     RequireValid,
+    Coalesce,
     QuantizeQ12,
     ExactRollingStd,
     ExactLinearMean,
@@ -211,6 +212,7 @@ impl Kernel {
                     | Operator::Scale
                     | Operator::Where
                     | Operator::RequireValid
+                    | Operator::Coalesce
                     | Operator::QuantizeQ12
                     | Operator::Delay
                     | Operator::RollingMin
@@ -231,7 +233,7 @@ impl Kernel {
         if !self.intermediate {
             return quantize_output(cell);
         }
-        if self.is_composition_extremum() {
+        if self.is_composition_extremum() || self.operator == Operator::Coalesce {
             // A selection returns a validated input, preserving its encoding.
             return Ok(cell);
         }
@@ -452,6 +454,7 @@ impl Kernel {
         let v = &c[0][i];
         match op {
             RequireValid => return self.format_cell(builtin::require_valid::evaluate(v, &c[1][i])),
+            Coalesce => return self.format_cell(builtin::coalesce::evaluate(v, &c[1][i])),
             QuantizeQ12 => return builtin::quantize_q12::evaluate(v),
             Where => {
                 return self.format_cell(builtin::where_value::evaluate(v, &c[1][i], &c[2][i]));
