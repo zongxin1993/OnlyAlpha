@@ -1,0 +1,14 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "rocp",
+  "description": "价格变动率。以指定周期前的收盘价为基准，计算价格差占基准价的比例。基准价为零时返回零。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100000}
+  },
+  "definitions": {
+    "previous": "Ref($close, :period)"
+  },
+  "expression": "Where(#previous != 0, ($close - #previous) / #previous, 0)"
+}

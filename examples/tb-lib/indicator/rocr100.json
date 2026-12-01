@@ -1,0 +1,14 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "rocr100",
+  "description": "以 100 为基准的价格变动比率。当前收盘价除以指定周期前收盘价再乘 100。基准价为零时返回零。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100000}
+  },
+  "definitions": {
+    "previous": "Ref($close, :period)"
+  },
+  "expression": "Where(#previous != 0, ($close / #previous) * 100, 0)"
+}

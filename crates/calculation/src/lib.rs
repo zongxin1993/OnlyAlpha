@@ -54,6 +54,10 @@ mod factor_group;
 mod factor_outputs;
 
 #[cfg(test)]
+#[path = "tests/lagged_momentum_reference.rs"]
+mod lagged_momentum_reference;
+
+#[cfg(test)]
 #[path = "tests/moving_average_convergence_divergence_reference.rs"]
 mod moving_average_convergence_divergence_reference;
 
