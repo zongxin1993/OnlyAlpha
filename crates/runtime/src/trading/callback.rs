@@ -30,6 +30,14 @@ impl FrozenFactor {
             });
             return onlyalpha_execution::digest(binding.to_string().as_bytes());
         }
+        if self.expression.bound_asset {
+            let binding = serde_json::json!({
+                "domain": "onlyalpha.runtime.bound_factor_asset",
+                "schema_version": 1,
+                "asset_fingerprint": self.expression.expr().fingerprint(),
+            });
+            return onlyalpha_execution::digest(binding.to_string().as_bytes());
+        }
         onlyalpha_execution::digest(self.expression.expr().canonical().as_bytes())
     }
 }

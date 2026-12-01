@@ -16,7 +16,8 @@ pub use task::{TradingTask, VirtualEvents};
 
 use crate::research::Cell;
 use onlyalpha_calculation::factor_expr::{
-    BoundFactorGroup, DagState, EventExecutor, FactorExpr, PanelDagState, PanelEventExecutor,
+    BoundFactorAsset, BoundFactorGroup, DagState, EventExecutor, FactorExpr, PanelDagState,
+    PanelEventExecutor,
 };
 use onlyalpha_domain::{
     identifiers::OnlyInstrumentId,
@@ -102,6 +103,7 @@ pub struct NamedFactorExpr {
     name: String,
     expr: FactorExpr,
     group: Option<GroupMembership>,
+    bound_asset: bool,
 }
 
 #[derive(Debug)]
@@ -117,6 +119,13 @@ struct GroupMembership {
 }
 
 impl NamedFactorExpr {
+    /// Carries the compiled expression and its exact asset binding into the trading engine.
+    pub fn from_bound_asset(asset: &BoundFactorAsset) -> Result<Self> {
+        let mut named = Self::build(asset.name(), asset.expr().clone())?;
+        named.bound_asset = true;
+        Ok(named)
+    }
+
     pub fn compile(name: &str, source: &str) -> Result<Self> {
         Self::build(name, FactorExpr::compile(source).map_err(boundary)?)
     }
@@ -167,6 +176,7 @@ impl NamedFactorExpr {
             name: name.to_owned(),
             expr,
             group: None,
+            bound_asset: false,
         })
     }
 

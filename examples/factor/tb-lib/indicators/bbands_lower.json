@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "bbands",
+  "name": "bbands_lower",
+  "description": "布林带下轨。中轨减去收盘价的总体标准差乘以下轨倍率，等待两项均就绪。",
+  "expression": "#ma - Scale(#sigma, :lower_multiplier)"
+}

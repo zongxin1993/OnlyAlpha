@@ -1,0 +1,16 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "ema",
+  "description": "指数移动平均。以首个完整周期的收盘均值初始化，再用 2/(周期+1) 递推。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "expression": "SeededEMA($close, :period)"
+}

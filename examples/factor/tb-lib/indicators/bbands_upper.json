@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "bbands",
+  "name": "bbands_upper",
+  "description": "布林带上轨。中轨加上收盘价的总体标准差乘以上轨倍率，等待两项均就绪。",
+  "expression": "#ma + Scale(#sigma, :upper_multiplier)"
+}

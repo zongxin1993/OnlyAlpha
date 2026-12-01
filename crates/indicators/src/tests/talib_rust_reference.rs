@@ -10,12 +10,13 @@ use crate::{
     macd, obv, rma, roc, sma, tema, trima, wma, zlema,
 };
 
-const CASES: &str = include_str!("support/talib_rust_v0_8_3/cases.tsv");
-const OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3/outputs.tsv");
+const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/batch-one/cases.tsv");
+const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/batch-one/outputs.tsv");
 const MACD_CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/cases.tsv");
 const MACD_OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/outputs.tsv");
-const MA_CASES: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/cases.tsv");
-const MA_OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/outputs.tsv");
+const MA_CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/moving-averages/cases.tsv");
+const MA_OUTPUTS: &str =
+    include_str!("../../../../test-data/ta-lib-0.8.3/moving-averages/outputs.tsv");
 
 fn fixture_rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
     text.lines()

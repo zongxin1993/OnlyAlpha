@@ -1,0 +1,19 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "zlema",
+  "description": "零滞后指数移动平均。用当前收盘与连续滞后收盘的差修正价格，再计算 EMA。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "definitions": {
+    "adjusted": "Where(FloorDiv(:period - 1, 2) == 0, $close, Scale($close, 2) - ContiguousLag($close, FloorDiv(:period - 1, 2)))"
+  },
+  "expression": "Where(:period == 1, $close, SeededEMA(#adjusted, :period))"
+}

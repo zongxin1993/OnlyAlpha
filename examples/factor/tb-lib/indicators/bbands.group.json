@@ -1,0 +1,43 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "bbands",
+  "precision": "q28",
+  "members": [
+    "bbands_upper",
+    "bbands_middle",
+    "bbands_lower"
+  ],
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 20,
+      "minimum": 2,
+      "maximum": 100000
+    },
+    "upper_multiplier": {
+      "type": "decimal",
+      "default": "2",
+      "minimum": "-3e37",
+      "maximum": "3e37"
+    },
+    "lower_multiplier": {
+      "type": "decimal",
+      "default": "2",
+      "minimum": "-3e37",
+      "maximum": "3e37"
+    },
+    "ma_type": {
+      "type": "integer",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 15
+    }
+  },
+  "imports": [
+    "ma"
+  ],
+  "definitions": {
+    "sigma": "ExactRollingStd($close, :period)"
+  }
+}

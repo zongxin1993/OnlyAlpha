@@ -60,6 +60,6 @@ cargo doc -p onlyalpha-indicators --no-deps
 
 [`src/tests/talib_indicators.rs`](src/tests/talib_indicators.rs) 校验首批指标的参考输出、BBANDS 均线选择、双模式逐点等价和检查点恢复。其他指标和 `UtcSessionVWAP` 的公开接口覆盖见 [`tests/certification.rs`](tests/certification.rs)。
 
-[`talib_rust_reference`](src/tests/talib_rust_reference.rs) 使用 TA-Lib 0.8.3 官方 Rust 的[首批参考数据](src/tests/support/talib_rust_v0_8_3/README.md)和[第二批均线参考数据](src/tests/support/talib_rust_v0_8_3_moving_averages/README.md)，核对参数、输出位置和数值。`talib_moving_averages` 补充手算边界、大窗口、双模式逐点等价及检查点恢复。
+`talib_rust_reference` 使用 TA-Lib 0.8.3 官方 Rust 的共享数据核对参数、输出位置和数值。`talib_moving_averages` 补充手算边界、大窗口、双模式逐点等价及检查点恢复。[首批参考数据](../../test-data/ta-lib-0.8.3/batch-one/README.md) · [第二批均线参考数据](../../test-data/ta-lib-0.8.3/moving-averages/README.md)
 
 一级目录仅允许 `src/`、`tests/`、`examples/`、`benches/`，按需创建。编译资源归入 `src/`，专用测试数据随测试组织，共享参考数据使用根目录 `test-data/`。

@@ -1,0 +1,19 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "trima",
+  "description": "三角移动平均。两次连续算术平均形成对称三角权重。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "definitions": {
+    "first_mean": "ExactRollingMean($close, FloorDiv(:period + 1, 2))"
+  },
+  "expression": "Where(:period == 1, $close, ExactRollingMean(#first_mean, FloorDiv(:period, 2) + 1))"
+}

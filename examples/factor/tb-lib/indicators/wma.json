@@ -1,0 +1,16 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "wma",
+  "description": "线性加权移动平均。完整周期按由旧到新递增的整数权重加权收盘价。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "expression": "Where(:period == 1, $close, ExactLinearMean($close, :period))"
+}

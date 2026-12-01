@@ -49,6 +49,14 @@ mod factor_outputs;
 #[path = "tests/moving_average_convergence_divergence_reference.rs"]
 mod moving_average_convergence_divergence_reference;
 
+#[cfg(test)]
+#[path = "tests/talib_factor_assets.rs"]
+mod talib_factor_assets;
+
+#[cfg(test)]
+#[path = "tests/talib_factor_reference.rs"]
+mod talib_factor_reference;
+
 pub mod factor_expr;
 pub mod finite_input;
 mod implementation_artifact;

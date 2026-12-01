@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "obv",
+  "description": "能量潮。连续区段以首根成交量初始化，收盘上涨时加成交量，下跌时减成交量，持平时沿用累计值。",
+  "precision": "q28",
+  "expression": "SignedAccumulation($close, $volume, $volume)"
+}

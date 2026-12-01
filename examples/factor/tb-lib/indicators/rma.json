@@ -1,0 +1,16 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "rma",
+  "description": "威尔德移动平均。首个完整周期按算术平均初始化，后续每根按 1/周期更新。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "expression": "Where(:period == 1, $close, WilderFilter($close, $close, :period))"
+}

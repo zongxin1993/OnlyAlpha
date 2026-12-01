@@ -1,0 +1,82 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "ma",
+  "description": "按参数选择的收盘均线。支持 TA-Lib 0.8.3 的 16 种选择，周期为一或禁用时直接使用收盘价。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "ma_type": {
+      "type": "integer",
+      "default": 0,
+      "minimum": 0,
+      "maximum": 15
+    }
+  },
+  "imports": [
+    "sma",
+    "ema",
+    "wma",
+    "dema",
+    "tema",
+    "trima",
+    "hma",
+    "zlema",
+    "rma"
+  ],
+  "definitions": {
+    "selected_mean": {
+      "parameter": "ma_type",
+      "cases": {
+        "0": "#sma",
+        "1": "#ema",
+        "2": "#wma",
+        "3": "#dema",
+        "4": "#tema",
+        "5": "#trima",
+        "6": "#kama",
+        "7": "#mama",
+        "8": "#t3",
+        "9": "#hma",
+        "10": "$close",
+        "11": "#sma",
+        "12": "#zlema",
+        "13": "#rma",
+        "14": "#vidya",
+        "15": "#alma"
+      }
+    },
+    "prior": "ContiguousLag($close, 1)",
+    "change": "$close - #prior",
+    "kama_movement": "ExactRollingSum(Abs(#change), :period)",
+    "kama_ratio": "Abs($close - ContiguousLag($close, :period)) / #kama_movement",
+    "kama_efficiency": "Where(#kama_movement, Where(#kama_ratio > 1, 1, #kama_ratio), 1)",
+    "kama_rate": "2 / 31 + (2 / 3 - 2 / 31) * #kama_efficiency",
+    "kama": "AdaptiveFilter($close, #kama_rate * #kama_rate, #prior)",
+    "mama_smooth": "RequireValid(ExactLinearMean($close, 4), ContiguousLag($close, 12))",
+    "mama_phase": "HilbertPhaseDelta(#mama_smooth)",
+    "mama_limited_phase": "Where(#mama_phase > 1, #mama_phase, 1)",
+    "mama_candidate": "0.5 / #mama_limited_phase",
+    "mama_rate": "Where(#mama_candidate > 0.05, #mama_candidate, 0.05)",
+    "mama": "RequireValid(AdaptiveFilter($close, #mama_rate, 0), ContiguousLag($close, 32))",
+    "e1": "SeededEMA($close, :period)",
+    "e2": "SeededEMA(#e1, :period)",
+    "e3": "SeededEMA(#e2, :period)",
+    "e4": "SeededEMA(#e3, :period)",
+    "e5": "SeededEMA(#e4, :period)",
+    "e6": "SeededEMA(#e5, :period)",
+    "t3": "(Scale(#e3, 4.913) + Scale(#e4, -6.069)) + (Scale(#e5, 2.499) + Scale(#e6, -0.343))",
+    "vidya_total": "PartialRollingSum(Abs(#change), FloorDiv(3 * :period + 2, 4))",
+    "vidya_net": "Abs(PartialRollingSum(#change, FloorDiv(3 * :period + 2, 4)))",
+    "vidya_cmo": "Where(#vidya_total, #vidya_net / #vidya_total, 0)",
+    "vidya_gain": "(2 / (:period + 1)) * #vidya_cmo",
+    "vidya": "RequireValid(AdaptiveFilter($close, #vidya_gain, #prior), ContiguousLag($close, FloorDiv(3 * :period + 2, 4)))",
+    "alma": "GaussianWeightedMean($close, :period, 6, 0.85)"
+  },
+  "expression": "Where(:period == 1, $close, #selected_mean)"
+}
