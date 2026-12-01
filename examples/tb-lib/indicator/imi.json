@@ -1,0 +1,16 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "imi",
+  "description": "日内动量指数。统计窗口内收盘高于开盘的实体长度，占全部实体绝对长度的百分比。窗口内全为平盘时取 50。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 14, "minimum": 2, "maximum": 100000}
+  },
+  "definitions": {
+    "body": "$close - $open",
+    "up": "ExactRollingSum(Max2(#body, 0), :period)",
+    "total": "ExactRollingSum(Abs(#body), :period)"
+  },
+  "expression": "Where(#total > 0, 100 * #up / #total, 50)"
+}

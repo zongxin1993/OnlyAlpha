@@ -1,4 +1,5 @@
 use super::*;
+use num_integer::Integer;
 use std::str::FromStr;
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
