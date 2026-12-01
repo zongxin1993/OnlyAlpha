@@ -211,6 +211,7 @@ impl Kernel {
                     | Operator::Delay
                     | Operator::RollingMin
                     | Operator::RollingMax
+                    | Operator::CumSum
             )
         {
             return Err(Error::InvalidParameters);
@@ -412,7 +413,7 @@ impl Kernel {
             let mut out = Vec::with_capacity(n);
             for (i, cell) in columns[0].iter().enumerate() {
                 check()?;
-                out.push(recurrence.step(cell, columns.get(1).map(|c| &c[i]))?);
+                out.push(recurrence.step(self, cell, columns.get(1).map(|c| &c[i]))?);
             }
             return Ok(out);
         }
@@ -644,7 +645,7 @@ impl RecurrenceState {
         }
     }
 
-    fn step(&mut self, value: &Cell, condition: Option<&Cell>) -> Result<Cell> {
+    fn step(&mut self, kernel: &Kernel, value: &Cell, condition: Option<&Cell>) -> Result<Cell> {
         let Some(x) = value.as_ref() else {
             return Ok(None);
         };
@@ -660,7 +661,7 @@ impl RecurrenceState {
                 seed,
                 prior,
             } => builtin::rma::step(period, seed, prior, x),
-            Self::CumSum { total } => builtin::cum_sum::step(total, x),
+            Self::CumSum { total } => builtin::cum_sum::step(kernel, total, x),
         }
     }
 
@@ -699,7 +700,7 @@ impl RecurrenceState {
             return Err(Error::BudgetExceeded);
         }
         for cell in col.iter().flatten() {
-            validate_input(cell)?;
+            kernel.validate_cell(cell)?;
         }
         match kernel.operator {
             Operator::EMA | Operator::SMA | Operator::CumProductIf | Operator::CumSum => {
@@ -708,6 +709,10 @@ impl RecurrenceState {
                     [Some(v)] => {
                         if kernel.operator == Operator::CumProductIf {
                             product_output(v)?;
+                        } else if kernel.intermediate {
+                            if v.digits() > PRECISION {
+                                return Err(Error::InvalidInputs);
+                            }
                         } else {
                             validate_recurrence_prior(v)?;
                         }
@@ -985,7 +990,7 @@ impl Stream {
         } else {
             let mut candidate = Box::new(self.clone());
             let output = if let Some(recurrence) = &mut candidate.recurrence {
-                recurrence.step(&values[0], values.get(1))?
+                recurrence.step(&candidate.kernel, &values[0], values.get(1))?
             } else {
                 for (col, value) in candidate.columns.iter_mut().zip(values) {
                     col.push(value.clone());
