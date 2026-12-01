@@ -32,6 +32,8 @@
 
 [`coalesce`](src/builtin/coalesce.rs) 逐点取第一个有效输入，两个输入都为空时返回空值。该算子不保留状态，数值零是有效值。组合模式保留所选值的原始精度，独立调用按 q12 输出。
 
+[`second_order_filter`](src/incremental/second_order_filter.rs) 将当前驱动值与最近两个输出按输入的反馈系数求和。状态从两个零开始，任一输入缺失时输出空值并清空状态。两个状态保留 q28，有效指数使用 `MAX_COMPOSITION_SCALE`。超出预算返回 `BudgetExceeded`。向量与事件使用同一递推，事件在状态和结果校验成功后提交。检查点按从新到旧保留两个状态值，恢复时核对相同的数值约束。
+
 通用算子按名称分文件，注册元数据集中在 [`registry`](src/registry.rs)。滚动均值、总体标准差和线性加权均值以有界窗口及十进制累计量推进。`exponential_filter` 和 `wilder_filter` 在连续窗口完整且 `ready` 有值时，以窗口均值初始化递推，均值保留内部精度。高斯加权均值接收 `period`、正数 `factor`（sigma，最大 100）和 `quantile`（offset，范围 [0, 1]）。绑定时计算权重，预热时入窗，窗口完整后做归一化加权点积。Ehlers 自适应 Hilbert 相位差以度为单位。滞后百分变化在滞后值为零时使用调用方显式给出的值，调用方提供空值时输出空值。方向累计的初值由 `seed` 指定。
 
 `Kernel::new` 返回按 q12 输出的独立算子。`Kernel::for_composition` 为支持的组合节点提供 28 位有效数字的输出，向量与事件复用同一计算。编译器通过 `Kernel::validate_composition` 静态校验算子和参数，只有运行图中的调用需要构造内核。组合执行器通过 `validate_input` 校验外部输入，通过 `quantize_output` 对公开结果应用 q12。节点间生成的十进制值及其检查点使用独立的有界指数范围。

@@ -122,6 +122,7 @@ pub enum Operator {
     SquareRoot,
     RollingMinAge,
     RollingMaxAge,
+    SecondOrderFilter,
 }
 // Identity, arity, parameter and shape contract: see `crate::registry`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -278,6 +279,7 @@ impl Kernel {
         }
         let cells = match self.operator {
             Operator::HilbertPhaseDelta => incremental::PHASE_STATE_CELLS,
+            Operator::SecondOrderFilter => 2,
             Operator::GaussianWeightedMean => 2 * self.history_limit(),
             Operator::ExactRollingMean
             | Operator::ExactRollingStd
@@ -313,6 +315,7 @@ impl Kernel {
             Operator::HilbertPhaseDelta => return 384,
             Operator::SinPi => return 256,
             Operator::SquareRoot => return 32,
+            Operator::SecondOrderFilter => return 7,
             _ => {}
         }
         if Incremental::supports(self.operator) {
@@ -338,7 +341,12 @@ impl Kernel {
                 .saturating_add(rows.saturating_sub(period - 1).saturating_mul(period))
                 .saturating_add(if rows == 0 { 0 } else { self.setup_work() });
         }
-        if Incremental::supports(self.operator) && self.operator != Operator::HilbertPhaseDelta {
+        if Incremental::supports(self.operator)
+            && !matches!(
+                self.operator,
+                Operator::HilbertPhaseDelta | Operator::SecondOrderFilter
+            )
+        {
             // Each input can add at most one retained value. Evictions, capacity
             // growth and gap resets are therefore linear in the total row count.
             let queue_work = if self.window_work() == 0 { 0 } else { 3 };

@@ -1,0 +1,20 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "swak_bp",
+  "description": "Ehlers Swiss Army Knife 的带通滤波。以指定周期为中心、以带宽参数控制衰减，提取该周期附近的价格波动。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 20, "minimum": 5, "maximum": 2000},
+    "delta": {"type": "decimal", "default": "0.1", "minimum": "0.05", "maximum": "0.5"}
+  },
+  "definitions": {
+    "half_bandwidth": "4 * :delta / :period",
+    "beta": "SinPi(0.5 - 2 / :period)",
+    "feedback": "(1 - SinPi(#half_bandwidth)) / SinPi(0.5 - #half_bandwidth)",
+    "previous": "Coalesce(Ref($close, 1), $close)",
+    "difference": "Coalesce(RequireValid($close - Ref($close, 2), Ref($close, 1)), $close - #previous)",
+    "drive": "(1 - #feedback) * #difference / 2"
+  },
+  "expression": "SecondOrderFilter(#drive, #beta * (1 + #feedback), -#feedback)"
+}

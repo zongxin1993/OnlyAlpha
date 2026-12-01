@@ -555,3 +555,99 @@ fn composition_extrema_restore_only_complete_legal_checkpoints() {
     assert_eq!(stream.checkpoint(), original);
     assert_eq!(stream.push(&[Some(8.into())]).unwrap(), Some(4.into()));
 }
+#[test]
+fn second_order_filter_checks_state_and_commits_only_after_success() {
+    let filter = kernel(Operator::SecondOrderFilter, 0);
+    certify(
+        filter.clone(),
+        &[
+            "4 0 0 0 _ 4 0 _ 4",
+            "0.5 0.5 0.5 0.5 0.5 0.5 _ 0.5 0.5",
+            "-0.25 -0.25 -0.25 -0.25 -0.25 -0.25 -0.25 -0.25 -0.25",
+        ],
+        "4 2 0 -0.5 _ 4 _ _ 4",
+    );
+    let mut stream = Stream::new(filter).unwrap();
+    let coefficients = [Some("0.5".parse().unwrap()), Some("-0.25".parse().unwrap())];
+    let row = |value: Decimal| {
+        [
+            Some(value),
+            coefficients[0].clone(),
+            coefficients[1].clone(),
+        ]
+    };
+    assert_eq!(
+        EventKernel::step(&mut stream, &row(4.into())).unwrap(),
+        Some(4.into())
+    );
+    let checkpoint = stream.checkpoint();
+    let mut malformed = checkpoint.clone();
+    malformed[2].push(Some(1.into()));
+    assert_eq!(
+        EventKernel::restore_state(&mut stream, malformed),
+        Err(Error::InvalidInputs)
+    );
+    assert_eq!(stream.checkpoint(), checkpoint);
+    let too_large = Decimal::from(20_000_000_000_000_000_i64);
+    assert_eq!(
+        EventKernel::step(&mut stream, &row(too_large)),
+        Err(Error::NumericFailure)
+    );
+    assert_eq!(stream.checkpoint(), checkpoint);
+    assert_eq!(
+        EventKernel::step(&mut stream, &row(0.into())).unwrap(),
+        Some(2.into())
+    );
+    assert_eq!(stream.validate_step_count(1), Err(Error::InvalidInputs));
+    assert_eq!(stream.validate_step_count(2), Ok(()));
+}
+
+#[test]
+fn second_order_feedback_keeps_small_internal_values_and_bounds_the_scale() {
+    let filter = kernel(Operator::SecondOrderFilter, 0);
+    certify(filter.clone(), &["1e-100 0", "0 1e100", "0 0"], "0 1");
+    certify(
+        filter.clone(),
+        &["1e-1000 0 0 0", "0 1e-1000 1e1000 1e1000", "0 0 0 0"],
+        "0 0 0 1",
+    );
+    let rows = [
+        values("1e-1000 0 0 0 0 0"),
+        values("0 1e-1000 1e-1000 1e-1000 1e-1000 1e-1000"),
+        values("0 0 0 0 0 0"),
+    ];
+    assert_eq!(
+        VectorKernel::evaluate(&filter, &rows),
+        Err(Error::BudgetExceeded)
+    );
+    let mut stream = Stream::new(filter).unwrap();
+    for index in 0..5 {
+        let row = rows.each_ref().map(|values| values[index].clone());
+        assert_eq!(
+            EventKernel::step(&mut stream, &row).unwrap(),
+            Some(0.into())
+        );
+    }
+    let saved = stream.checkpoint();
+    let mut malformed = saved.clone();
+    malformed[0][2] = Some("1e-6000".parse().unwrap());
+    assert_eq!(
+        EventKernel::restore_state(&mut stream, malformed),
+        Err(Error::BudgetExceeded)
+    );
+    let failed = rows.each_ref().map(|values| values[5].clone());
+    assert_eq!(
+        EventKernel::step(&mut stream, &failed),
+        Err(Error::BudgetExceeded)
+    );
+    assert_eq!(stream.checkpoint(), saved);
+    EventKernel::restore_state(&mut stream, saved).unwrap();
+    assert_eq!(
+        EventKernel::step(
+            &mut stream,
+            &[Some(1.into()), Some(0.into()), Some(0.into())]
+        )
+        .unwrap(),
+        Some(1.into())
+    );
+}

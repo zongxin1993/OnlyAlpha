@@ -6,7 +6,8 @@ use onlyalpha_operators::registry::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-const EVERY_OPERATOR: [Operator; 63] = [
+const EVERY_OPERATOR: [Operator; 64] = [
+    Operator::SecondOrderFilter,
     Operator::Coalesce,
     Operator::ExactRollingMean,
     Operator::ExponentialFilter,
@@ -152,7 +153,7 @@ fn state_capabilities_follow_shape_and_warmup() {
             "where"
         ]
     );
-    assert_eq!(count(StateCapability::Checkpointable).len(), 41);
+    assert_eq!(count(StateCapability::Checkpointable).len(), 42);
 }
 
 #[test]

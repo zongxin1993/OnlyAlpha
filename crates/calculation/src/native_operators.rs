@@ -33,6 +33,7 @@ fn names(op: Operator) -> &'static [&'static str] {
         Operator::Pow => &["base", "exponent"],
         Operator::ExponentialFilter | Operator::WilderFilter => &["value", "ready"],
         Operator::AdaptiveFilter => &["value", "gain", "seed"],
+        Operator::SecondOrderFilter => &["drive", "recent_feedback", "older_feedback"],
         Operator::SignedAccumulation => &["reference", "increment", "seed"],
         Operator::LaggedPercentChange => &["value", "zero_denominator_fallback"],
         Operator::RequireValid => &["value", "ready"],
@@ -284,10 +285,10 @@ impl OperatorCalculation {
         } else {
             "declared inputs are available"
         };
-        let missing_values = if op == Operator::Coalesce {
-            "SKIP"
-        } else {
-            "PROPAGATE"
+        let missing_values = match op {
+            Operator::Coalesce => "SKIP",
+            Operator::SecondOrderFilter => "RESET",
+            _ => "PROPAGATE",
         };
         let record = json!({"schema_version":2,"kind":"INDICATOR","type_id":type_id,"semantic_version":SEMANTIC_VERSION,"parameters":normalized,"inputs":names(op).iter().map(|n|port(n)).collect::<Vec<_>>(),"input_bindings":bindings,"outputs":[port(output_name(op))],"warmup":{"minimum_observations":observations,"ready_condition":ready,"pre_ready_output":"NULL","initialization":"UPSTREAM"},"missing_values":missing_values,"timestamp":"EVENT_TIME","numeric":numeric(),"factor_kind":null,"extensions":{}});
         Ok(Self {
@@ -707,7 +708,7 @@ mod tests {
         let artifact = ImplementationArtifact::new("lib/adapter", &image).unwrap();
         let changed = ImplementationArtifact::new("lib/adapter", &"b".repeat(64)).unwrap();
         let all = calculations().unwrap();
-        assert_eq!(all.len(), 63);
+        assert_eq!(all.len(), 64);
         assert_eq!(
             all.iter()
                 .filter(|c| c.state_capability() == "STATELESS")
@@ -718,7 +719,7 @@ mod tests {
             all.iter()
                 .filter(|c| c.state_capability() == "CHECKPOINTABLE")
                 .count(),
-            41
+            42
         );
         assert_eq!(
             all.iter()
@@ -748,10 +749,10 @@ mod tests {
         }
         let resources = json!([{"relative_path":"lib/adapter","byte_sha256":image}]);
         let manifests = implementation_manifests(&artifact).unwrap();
-        assert_eq!(manifests.len(), 119);
+        assert_eq!(manifests.len(), 121);
         assert!(manifests.iter().all(|row| row["resources"] == resources));
         let catalog = catalog_rows(&artifact).unwrap();
-        assert_eq!(catalog.len(), 119);
+        assert_eq!(catalog.len(), 121);
         assert!(
             catalog
                 .iter()
@@ -912,7 +913,7 @@ mod tests {
             json!({"schema_version":1,"provider_id":"onlyalpha.operator.library","provider_version":"8","kind":"OPERATOR","source":{"kind":"DISTRIBUTION","distribution_name":"sample-host","distribution_version":"0.9.0"}})
         );
         let calculations = provider["calculations"].as_array().unwrap();
-        assert_eq!(calculations.len(), 119);
+        assert_eq!(calculations.len(), 121);
         let coalesce = resolve("coalesce", json!({}));
         assert_eq!(coalesce.state_capability(), "STATELESS");
         let definition = coalesce.definition().to_record();
@@ -926,6 +927,46 @@ mod tests {
             "SKIP"
         );
         assert_eq!(c.definition().to_record()["missing_values"], "PROPAGATE");
+        let feedback = resolve("second_order_filter", json!({}));
+        assert_eq!(feedback.state_capability(), "CHECKPOINTABLE");
+        assert_eq!(feedback.definition().to_record()["missing_values"], "RESET");
+        assert_eq!(
+            feedback.type_declaration().unwrap()["descriptor"]["missing_values"],
+            "RESET"
+        );
+        assert_eq!(
+            feedback
+                .evaluate_batch(&json!({
+                    "drive":["4","0",null,"3"],
+                    "recent_feedback":["0.5","0.5","0.5","0.5"],
+                    "older_feedback":["-0.25","-0.25","-0.25","-0.25"]
+                }))
+                .unwrap()["value"],
+            json!(["4.000000000000", "2.000000000000", null, "3.000000000000"])
+        );
+        let mut stream = feedback.stream().unwrap();
+        let input = |drive, recent_feedback| json!({"drive":drive,"recent_feedback":recent_feedback,"older_feedback":"0"});
+        for observation in [input("1e-1000", "0"), input("0", "1e-1000")] {
+            assert_eq!(
+                stream.push(&observation).unwrap()["value"],
+                "0.000000000000"
+            );
+        }
+        let encoded = serde_json::to_vec(&stream.checkpoint().unwrap()).unwrap();
+        let mut restored = stream
+            .restored_candidate(&serde_json::from_slice(&encoded).unwrap())
+            .unwrap();
+        // Public decimal inputs are expanded before the 256-digit ingress check.
+        for _ in 0..7 {
+            assert_eq!(
+                restored.push(&input("0", "1e250")).unwrap()["value"],
+                "0.000000000000"
+            );
+        }
+        assert_eq!(
+            restored.push(&input("0", "1e250")).unwrap()["value"],
+            "1.000000000000"
+        );
         assert_eq!(
             coalesce
                 .evaluate(&json!({"value":null,"fallback":"3"}))

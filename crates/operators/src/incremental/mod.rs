@@ -18,6 +18,7 @@ mod gaussian_weighted_mean;
 mod hilbert_phase_delta;
 mod lagged_percent_change;
 mod partial_rolling_sum;
+mod second_order_filter;
 mod signed_accumulation;
 mod wilder_filter;
 mod window;
@@ -37,6 +38,7 @@ pub(super) enum Incremental {
         prior: Cell,
     },
     Adaptive(Cell),
+    SecondOrder(Option<(Decimal, Decimal)>),
     Lagged {
         operator: Operator,
         lag: usize,
@@ -53,6 +55,7 @@ pub(super) enum Update {
     Extrema(ExtremaUpdate),
     Seeded(WindowUpdate, Cell),
     Geometric(Cell),
+    SecondOrder(Option<(Decimal, Decimal)>),
     Lagged(Cell),
     Signed(Option<(Decimal, Decimal)>),
     Phase(Box<Phase>),
@@ -72,6 +75,7 @@ impl Incremental {
                 | ExponentialFilter
                 | WilderFilter
                 | AdaptiveFilter
+                | SecondOrderFilter
                 | ContiguousLag
                 | LaggedPercentChange
                 | SignedAccumulation
@@ -96,6 +100,7 @@ impl Incremental {
                 prior: None,
             },
             AdaptiveFilter => Self::Adaptive(None),
+            SecondOrderFilter => Self::SecondOrder(None),
             LaggedPercentChange | ContiguousLag => Self::Lagged {
                 operator,
                 lag: period(),
@@ -140,6 +145,9 @@ impl Incremental {
                 ))
             }
             Self::Adaptive(prior) => adaptive_filter::prepare(prior, input[0], input[1], input[2]),
+            Self::SecondOrder(prior) => {
+                second_order_filter::prepare(prior.as_ref(), input[0], input[1], input[2])
+            }
             Self::Lagged {
                 operator,
                 lag,
@@ -175,6 +183,7 @@ impl Incremental {
                 None => values.clear(),
             },
             (Self::Adaptive(prior), Update::Geometric(next)) => *prior = next,
+            (Self::SecondOrder(prior), Update::SecondOrder(next)) => *prior = next,
             (Self::Signed { prior }, Update::Signed(next)) => *prior = next,
             (Self::Phase(state), Update::Phase(next)) => *state = next,
             _ => unreachable!("prepared step only commits to its source stream"),
@@ -192,6 +201,12 @@ impl Incremental {
             }
             Self::Lagged { values, .. } => columns[0].extend(values.iter().cloned().map(Some)),
             Self::Adaptive(prior) => columns[0].extend(prior.iter().cloned().map(Some)),
+            Self::SecondOrder(prior) => {
+                if let Some((recent, older)) = prior {
+                    columns[0].push(Some(recent.clone()));
+                    columns[1].push(Some(older.clone()));
+                }
+            }
             Self::Signed { prior } => {
                 if let Some((reference, total)) = prior {
                     columns[0].push(Some(reference.clone()));
@@ -208,7 +223,7 @@ impl Incremental {
             return Err(Error::InvalidInputs);
         }
         let mut state = Self::new(kernel)?.expect("incremental operator");
-        if !matches!(state, Self::Phase(_)) {
+        if !matches!(state, Self::Phase(_) | Self::SecondOrder(_)) {
             let max_cells = match kernel.operator() {
                 Operator::RollingMinAge | Operator::RollingMaxAge => kernel.history_limit(),
                 _ => super::MAX_WINDOW,
@@ -256,6 +271,22 @@ impl Incremental {
                 }
                 *prior = restore_prior(kernel, &columns[0])?;
             }
+            Self::SecondOrder(prior) => {
+                if !columns[2].is_empty() {
+                    return Err(Error::InvalidInputs);
+                }
+                *prior = match (columns[0].as_slice(), columns[1].as_slice()) {
+                    ([], []) => None,
+                    ([Some(recent)], [Some(older)]) => {
+                        for value in [recent, older] {
+                            second_order_filter::validate_state(value)?;
+                            kernel.format_cell(Some(value.clone()))?;
+                        }
+                        Some((recent.clone(), older.clone()))
+                    }
+                    _ => return Err(Error::InvalidInputs),
+                };
+            }
             Self::Signed { prior } => {
                 if !columns[2].is_empty() {
                     return Err(Error::InvalidInputs);
@@ -281,6 +312,9 @@ impl Incremental {
             Self::Seeded { window, .. } => window.len(),
             Self::Lagged { values, .. } => values.len(),
             Self::Adaptive(prior) => usize::from(prior.is_some()),
+            Self::SecondOrder(prior) => prior
+                .as_ref()
+                .map_or(0, |(_, older)| 1 + usize::from(*older != 0)),
             Self::Signed { prior } => usize::from(prior.is_some()),
             Self::Phase(phase) => usize::from(!phase.is_empty()),
         };
