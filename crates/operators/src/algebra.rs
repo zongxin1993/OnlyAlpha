@@ -120,6 +120,8 @@ pub enum Operator {
     HilbertPhaseDelta,
     SinPi,
     SquareRoot,
+    RollingMinAge,
+    RollingMaxAge,
 }
 // Identity, arity, parameter and shape contract: see `crate::registry`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -217,6 +219,8 @@ impl Kernel {
                     | Operator::CumSum
                     | Operator::SinPi
                     | Operator::SquareRoot
+                    | Operator::RollingMinAge
+                    | Operator::RollingMaxAge
             )
         {
             return Err(Error::InvalidParameters);
@@ -266,7 +270,7 @@ impl Kernel {
     }
 
     pub fn state_cells(&self) -> usize {
-        if self.is_composition_extremum() {
+        if self.uses_extrema_window() {
             // Original values, candidate values/slots, period, next slot and
             // checkpoint headers. Allocation capacity is not a logical slot.
             return self.history_limit().saturating_mul(3).saturating_add(4);
@@ -299,7 +303,7 @@ impl Kernel {
 
     /// Upper bound for one event, including dropping a full window on a gap.
     pub fn work_per_row(&self) -> usize {
-        if self.is_composition_extremum() {
+        if self.uses_extrema_window() {
             // Tail comparisons and drops, eviction or gap reset, and moving
             // the values/slots of either queue if it grows.
             return self.history_limit().saturating_mul(6).saturating_add(12);
@@ -317,7 +321,7 @@ impl Kernel {
     }
 
     pub fn vector_work(&self, rows: usize) -> usize {
-        if self.is_composition_extremum() {
+        if self.uses_extrema_window() {
             // Each value and candidate is inserted once and evicted once.
             // Successful tail comparisons remove a candidate. Each row can
             // add one failed comparison, and geometric growth is amortized.
@@ -348,6 +352,14 @@ impl Kernel {
 
     fn is_composition_extremum(&self) -> bool {
         self.intermediate && matches!(self.operator, Operator::RollingMin | Operator::RollingMax)
+    }
+
+    fn uses_extrema_window(&self) -> bool {
+        self.is_composition_extremum()
+            || matches!(
+                self.operator,
+                Operator::RollingMinAge | Operator::RollingMaxAge
+            )
     }
 
     fn window_work(&self) -> usize {
@@ -396,7 +408,7 @@ impl Kernel {
         if self.operator.is_cross_section() {
             return self.cross_section(columns);
         }
-        if Incremental::supports(self.operator) || self.is_composition_extremum() {
+        if Incremental::supports(self.operator) || self.uses_extrema_window() {
             if self.vector_work(n) > MAX_WINDOW_WORK {
                 return Err(Error::BudgetExceeded);
             }
@@ -918,7 +930,7 @@ impl Stream {
         if *steps != Decimal::from(step_count) || *count != Decimal::from(window_len) {
             return Err(Error::InvalidInputs);
         }
-        if self.kernel.is_composition_extremum()
+        if self.kernel.uses_extrema_window()
             && (values.len() > self.kernel.history_limit() || window_len > step_count)
         {
             return Err(Error::InvalidInputs);

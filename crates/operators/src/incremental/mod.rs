@@ -86,8 +86,10 @@ impl Incremental {
         let state = match operator {
             ExactRollingMean | ExactRollingStd | ExactLinearMean | ExactRollingSum
             | PartialRollingSum | GaussianWeightedMean => Self::Window(Window::new(kernel)?),
-            RollingMin | RollingMax if kernel.is_composition_extremum() => {
-                Self::Extrema(ExtremaWindow::new(operator, period()))
+            RollingMin | RollingMax | RollingMinAge | RollingMaxAge
+                if kernel.uses_extrema_window() =>
+            {
+                Self::Extrema(ExtremaWindow::new(operator, kernel.history_limit()))
             }
             ExponentialFilter | WilderFilter => Self::Seeded {
                 window: Window::new(kernel)?,
@@ -207,8 +209,12 @@ impl Incremental {
         }
         let mut state = Self::new(kernel)?.expect("incremental operator");
         if !matches!(state, Self::Phase(_)) {
+            let max_cells = match kernel.operator() {
+                Operator::RollingMinAge | Operator::RollingMaxAge => kernel.history_limit(),
+                _ => super::MAX_WINDOW,
+            };
             for column in &columns {
-                if column.len() > super::MAX_WINDOW {
+                if column.len() > max_cells {
                     return Err(Error::BudgetExceeded);
                 }
                 for cell in column {

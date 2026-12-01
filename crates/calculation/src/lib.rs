@@ -42,6 +42,10 @@ mod adosc_reference;
 mod adr_efi_reference;
 
 #[cfg(test)]
+#[path = "tests/aroon_reference.rs"]
+mod aroon_reference;
+
+#[cfg(test)]
 #[path = "tests/average_true_range_reference.rs"]
 mod average_true_range_reference;
 

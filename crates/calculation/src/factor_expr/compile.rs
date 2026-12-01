@@ -744,6 +744,12 @@ impl<'a> Compiler<'a> {
                 };
                 self.emit_const(self.integer(&call)?.into())
             }
+            "rollingminage" | "rolling_min_age" if self.is_extended() => {
+                self.compile_window_op(Operator::RollingMinAge, args)
+            }
+            "rollingmaxage" | "rolling_max_age" if self.is_extended() => {
+                self.compile_window_op(Operator::RollingMaxAge, args)
+            }
             "laggedpercentchange" | "lagged_percent_change" if self.is_extended() => {
                 self.compile_multi_window_op(Operator::LaggedPercentChange, args)
             }
@@ -1196,6 +1202,8 @@ fn canonical_op_name(op: Operator) -> &'static str {
         Pow => "Pow",
         SinPi => "SinPi",
         SquareRoot => "Sqrt",
+        RollingMinAge => "RollingMinAge",
+        RollingMaxAge => "RollingMaxAge",
         RegressionResidual3 => "RegressionResidual3",
         ConditionalBeta => "ConditionalBeta",
         CumProductIf => "CumProductIf",

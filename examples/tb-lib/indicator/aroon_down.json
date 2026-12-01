@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "aroon",
+  "name": "aroon_down",
+  "description": "阿隆下轨。最近最低价越接近当前，值越接近 100。并列最低价取最近一根。",
+  "expression": "100 * (:period - #low_age) / :period"
+}

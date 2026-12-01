@@ -6,7 +6,7 @@ use onlyalpha_operators::registry::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-const EVERY_OPERATOR: [Operator; 60] = [
+const EVERY_OPERATOR: [Operator; 62] = [
     Operator::ExactRollingMean,
     Operator::ExponentialFilter,
     Operator::LaggedPercentChange,
@@ -24,6 +24,8 @@ const EVERY_OPERATOR: [Operator; 60] = [
     Operator::HilbertPhaseDelta,
     Operator::SinPi,
     Operator::SquareRoot,
+    Operator::RollingMinAge,
+    Operator::RollingMaxAge,
     Operator::RegressionResidual3,
     Operator::ConditionalBeta,
     Operator::CumProductIf,
@@ -72,7 +74,7 @@ const EVERY_OPERATOR: [Operator; 60] = [
 #[test]
 fn registry_owns_one_row_per_operator_with_unique_identity() {
     assert_eq!(REGISTRY.len(), EVERY_OPERATOR.len());
-    assert_eq!(all().len(), 60);
+    assert_eq!(all().len(), 62);
     let names = REGISTRY
         .iter()
         .map(|spec| spec.name)

@@ -1,0 +1,23 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "aroon",
+  "precision": "q28",
+  "members": [
+    "aroon_down",
+    "aroon_up"
+  ],
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 14,
+      "minimum": 2,
+      "maximum": 100000
+    }
+  },
+  "imports": [],
+  "definitions": {
+    "high_age": "RollingMaxAge($high, :period)",
+    "low_age": "RollingMinAge($low, :period)"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "aroon",
+  "name": "aroon_up",
+  "description": "阿隆上轨。最近最高价越接近当前，值越接近 100。并列最高价取最近一根。",
+  "expression": "100 * (:period - #high_age) / :period"
+}
