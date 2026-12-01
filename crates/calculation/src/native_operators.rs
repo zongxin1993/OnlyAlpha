@@ -36,6 +36,7 @@ fn names(op: Operator) -> &'static [&'static str] {
         Operator::SignedAccumulation => &["reference", "increment", "seed"],
         Operator::LaggedPercentChange => &["value", "zero_denominator_fallback"],
         Operator::RequireValid => &["value", "ready"],
+        Operator::Coalesce => &["value", "fallback"],
         _ => match op.input_count() {
             3 => &["condition", "when_true", "when_false"],
             2 => &["left", "right"],
@@ -270,7 +271,9 @@ impl OperatorCalculation {
         let period = normalized
             .get("period")
             .map_or(1, |v| v["value"].as_u64().unwrap_or(0));
-        let ready = if matches!(op, Operator::RollingMean | Operator::CrossSectionPercentile) {
+        let ready = if op == Operator::Coalesce {
+            "at least one declared input is available"
+        } else if matches!(op, Operator::RollingMean | Operator::CrossSectionPercentile) {
             if period > 1 {
                 "complete declared input window is available"
             } else {
@@ -281,7 +284,12 @@ impl OperatorCalculation {
         } else {
             "declared inputs are available"
         };
-        let record = json!({"schema_version":2,"kind":"INDICATOR","type_id":type_id,"semantic_version":SEMANTIC_VERSION,"parameters":normalized,"inputs":names(op).iter().map(|n|port(n)).collect::<Vec<_>>(),"input_bindings":bindings,"outputs":[port(output_name(op))],"warmup":{"minimum_observations":observations,"ready_condition":ready,"pre_ready_output":"NULL","initialization":"UPSTREAM"},"missing_values":"PROPAGATE","timestamp":"EVENT_TIME","numeric":numeric(),"factor_kind":null,"extensions":{}});
+        let missing_values = if op == Operator::Coalesce {
+            "SKIP"
+        } else {
+            "PROPAGATE"
+        };
+        let record = json!({"schema_version":2,"kind":"INDICATOR","type_id":type_id,"semantic_version":SEMANTIC_VERSION,"parameters":normalized,"inputs":names(op).iter().map(|n|port(n)).collect::<Vec<_>>(),"input_bindings":bindings,"outputs":[port(output_name(op))],"warmup":{"minimum_observations":observations,"ready_condition":ready,"pre_ready_output":"NULL","initialization":"UPSTREAM"},"missing_values":missing_values,"timestamp":"EVENT_TIME","numeric":numeric(),"factor_kind":null,"extensions":{}});
         Ok(Self {
             definition: Definition::from_record(&record, WORK).map_err(|_| INVALID)?,
             kernel,
@@ -323,7 +331,7 @@ impl OperatorCalculation {
         let values = specs.iter().map(|s| json!({"default":typed(&s["parameter_type"], &s["default"]),"minimum":typed(&s["parameter_type"], &s["minimum"]),"maximum":typed(&s["parameter_type"], &s["maximum"]),"enum_values":s["enum_values"].as_array().unwrap().iter().map(|v|typed(&s["parameter_type"], v)).collect::<Vec<_>>()})).collect::<Vec<_>>();
         let mut bounds = Map::new();
         bounds.insert(output_name(self.kernel.operator()).into(), Value::Null);
-        let descriptor = json!({"kind":"INDICATOR","type_id":r["type_id"],"semantic_version":SEMANTIC_VERSION,"parameters":specs,"inputs":r["inputs"],"outputs":r["outputs"],"missing_values":"PROPAGATE","timestamp":"EVENT_TIME","numeric":numeric(),"factor_kind":null,"execution_shape":if self.kernel.operator().is_cross_section(){"CROSS_SECTION"}else{"TIME_SERIES"},"semantic_bounds":bounds});
+        let descriptor = json!({"kind":"INDICATOR","type_id":r["type_id"],"semantic_version":SEMANTIC_VERSION,"parameters":specs,"inputs":r["inputs"],"outputs":r["outputs"],"missing_values":r["missing_values"],"timestamp":"EVENT_TIME","numeric":numeric(),"factor_kind":null,"execution_shape":if self.kernel.operator().is_cross_section(){"CROSS_SECTION"}else{"TIME_SERIES"},"semantic_bounds":bounds});
         TypeDeclaration::from_record(
             &json!({"schema_version":1,"descriptor":descriptor,"parameter_values":values}),
             WORK,
@@ -699,12 +707,12 @@ mod tests {
         let artifact = ImplementationArtifact::new("lib/adapter", &image).unwrap();
         let changed = ImplementationArtifact::new("lib/adapter", &"b".repeat(64)).unwrap();
         let all = calculations().unwrap();
-        assert_eq!(all.len(), 62);
+        assert_eq!(all.len(), 63);
         assert_eq!(
             all.iter()
                 .filter(|c| c.state_capability() == "STATELESS")
                 .count(),
-            14
+            15
         );
         assert_eq!(
             all.iter()
@@ -740,10 +748,10 @@ mod tests {
         }
         let resources = json!([{"relative_path":"lib/adapter","byte_sha256":image}]);
         let manifests = implementation_manifests(&artifact).unwrap();
-        assert_eq!(manifests.len(), 117);
+        assert_eq!(manifests.len(), 119);
         assert!(manifests.iter().all(|row| row["resources"] == resources));
         let catalog = catalog_rows(&artifact).unwrap();
-        assert_eq!(catalog.len(), 117);
+        assert_eq!(catalog.len(), 119);
         assert!(
             catalog
                 .iter()
@@ -904,7 +912,26 @@ mod tests {
             json!({"schema_version":1,"provider_id":"onlyalpha.operator.library","provider_version":"8","kind":"OPERATOR","source":{"kind":"DISTRIBUTION","distribution_name":"sample-host","distribution_version":"0.9.0"}})
         );
         let calculations = provider["calculations"].as_array().unwrap();
-        assert_eq!(calculations.len(), 117);
+        assert_eq!(calculations.len(), 119);
+        let coalesce = resolve("coalesce", json!({}));
+        assert_eq!(coalesce.state_capability(), "STATELESS");
+        let definition = coalesce.definition().to_record();
+        assert_eq!(definition["missing_values"], "SKIP");
+        assert_eq!(
+            definition["warmup"]["ready_condition"],
+            "at least one declared input is available"
+        );
+        assert_eq!(
+            coalesce.type_declaration().unwrap()["descriptor"]["missing_values"],
+            "SKIP"
+        );
+        assert_eq!(c.definition().to_record()["missing_values"], "PROPAGATE");
+        assert_eq!(
+            coalesce
+                .evaluate(&json!({"value":null,"fallback":"3"}))
+                .unwrap()["value"],
+            "3.000000000000"
+        );
         for (name, input, output) in [
             ("sin_pi", "0.5", "1.000000000000"),
             ("sqrt", "4", "2.000000000000"),

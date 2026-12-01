@@ -1,4 +1,4 @@
-use onlyalpha_operators::algebra::{Decimal, Error, Kernel, Parameters, Stream};
+use onlyalpha_operators::algebra::{Decimal, Error, Kernel, Operator, Parameters, Stream};
 use onlyalpha_operators::execution::{CrossSectionStream, EventKernel, VectorKernel};
 use onlyalpha_operators::registry::{self, ExecutionShape, OpSpec, ParameterKind, StateCapability};
 use std::num::NonZeroUsize;
@@ -181,9 +181,28 @@ fn warmup_boundary_matches_declared_minimum_observations() {
 }
 
 #[test]
-fn completely_missing_inputs_produce_no_output() {
+fn completely_missing_inputs_follow_each_operator_policy() {
     for spec in time_series() {
         let kernel = kernel(spec);
+        if spec.operator == Operator::Coalesce {
+            let missing = vec![None; 6];
+            let present = values(&["0", "2", "3", "4", "5", "6"]);
+            for (columns, expected) in [
+                ([missing.clone(), present.clone()], &present),
+                ([present.clone(), missing.clone()], &present),
+                ([missing.clone(), missing.clone()], &missing),
+            ] {
+                assert_eq!(
+                    VectorKernel::evaluate(&kernel, &columns).unwrap(),
+                    *expected
+                );
+                let mut stream = Stream::new(kernel.clone()).unwrap();
+                for (i, value) in expected.iter().enumerate() {
+                    assert_eq!(step(&mut stream, &columns, i), *value);
+                }
+            }
+            continue;
+        }
         let mut columns = vec![vec![None; 6]];
         for _ in 1..spec.inputs {
             columns.push(values(&["1", "2", "3", "4", "5", "6"]));

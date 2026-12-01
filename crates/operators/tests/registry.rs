@@ -6,7 +6,8 @@ use onlyalpha_operators::registry::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-const EVERY_OPERATOR: [Operator; 62] = [
+const EVERY_OPERATOR: [Operator; 63] = [
+    Operator::Coalesce,
     Operator::ExactRollingMean,
     Operator::ExponentialFilter,
     Operator::LaggedPercentChange,
@@ -74,7 +75,7 @@ const EVERY_OPERATOR: [Operator; 62] = [
 #[test]
 fn registry_owns_one_row_per_operator_with_unique_identity() {
     assert_eq!(REGISTRY.len(), EVERY_OPERATOR.len());
-    assert_eq!(all().len(), 62);
+    assert_eq!(all().len(), EVERY_OPERATOR.len());
     let names = REGISTRY
         .iter()
         .map(|spec| spec.name)
@@ -129,6 +130,7 @@ fn state_capabilities_follow_shape_and_warmup() {
         [
             "abs",
             "add",
+            "coalesce",
             "cross_section_correlation",
             "cross_section_demean",
             "cross_section_percentile",
@@ -144,11 +146,13 @@ fn state_capabilities_follow_shape_and_warmup() {
             "require_valid",
             "scale",
             "sign",
+            "sin_pi",
+            "sqrt",
             "subtract",
             "where"
         ]
     );
-    assert_eq!(count(StateCapability::Checkpointable).len(), 39);
+    assert_eq!(count(StateCapability::Checkpointable).len(), 41);
 }
 
 #[test]

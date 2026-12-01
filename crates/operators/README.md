@@ -30,6 +30,8 @@
 
 [`VectorKernel::evaluate`](src/execution.rs) 由 `algebra::Kernel` 实现。`EventKernel` 通过关联类型 `Input`、`Output` 区分两种事件输入。时序算子使用 `algebra::Stream`，每步接收一个标的的字段值并返回一个值。7 个截面算子（百分位、排名、标准分、去均值、相关系数、L1 归一化、组内去均值）使用 `CrossSectionStream::new(kernel, instrument_count)`，每步接收同一事件中按固定标的顺序排列的字段列，返回对应标的的一列结果。输入列宽与绑定的标的数不符时返回 `Error::InvalidInputs`。
 
+[`coalesce`](src/builtin/coalesce.rs) 逐点取第一个有效输入，两个输入都为空时返回空值。该算子不保留状态，数值零是有效值。组合模式保留所选值的原始精度，独立调用按 q12 输出。
+
 通用算子按名称分文件，注册元数据集中在 [`registry`](src/registry.rs)。滚动均值、总体标准差和线性加权均值以有界窗口及十进制累计量推进。`exponential_filter` 和 `wilder_filter` 在连续窗口完整且 `ready` 有值时，以窗口均值初始化递推，均值保留内部精度。高斯加权均值接收 `period`、正数 `factor`（sigma，最大 100）和 `quantile`（offset，范围 [0, 1]）。绑定时计算权重，预热时入窗，窗口完整后做归一化加权点积。Ehlers 自适应 Hilbert 相位差以度为单位。滞后百分变化在滞后值为零时使用调用方显式给出的值，调用方提供空值时输出空值。方向累计的初值由 `seed` 指定。
 
 `Kernel::new` 返回按 q12 输出的独立算子。`Kernel::for_composition` 为支持的组合节点提供 28 位有效数字的输出，向量与事件复用同一计算。编译器通过 `Kernel::validate_composition` 静态校验算子和参数，只有运行图中的调用需要构造内核。组合执行器通过 `validate_input` 校验外部输入，通过 `quantize_output` 对公开结果应用 q12。节点间生成的十进制值及其检查点使用独立的有界指数范围。

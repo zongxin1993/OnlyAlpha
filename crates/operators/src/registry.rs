@@ -112,7 +112,15 @@ const fn spec(
     }
 }
 
-pub static REGISTRY: [OpSpec; 62] = [
+pub static REGISTRY: [OpSpec; 63] = [
+    spec(
+        "coalesce",
+        Operator::Coalesce,
+        2,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Current,
+    ),
     spec(
         "exact_rolling_std",
         Operator::ExactRollingStd,

@@ -1,0 +1,13 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "wad",
+  "description": "威廉斯累积派发线。收盘上涨时累计收盘价到真实低点的差，下跌时累计收盘价到真实高点的差，持平时累计值不动。真实低点和高点都考虑前收盘价。",
+  "precision": "q28",
+  "definitions": {
+    "previous": "Coalesce(Ref($close, 1), $close)",
+    "rise": "$close - Min2($low, #previous)",
+    "fall": "$close - Max2($high, #previous)"
+  },
+  "expression": "CumSum(Where($close > #previous, #rise, Where($close < #previous, #fall, 0)))"
+}
