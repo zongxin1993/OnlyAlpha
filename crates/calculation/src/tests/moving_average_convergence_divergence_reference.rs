@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, DagState, FactorExpr, FactorGroup, PanelDagState};
 
-const CASES: &str = include_str!("../../../../test-data/tb-lib/ta-lib-0.8.3/macd/cases.tsv");
-const OUTPUTS: &str = include_str!("../../../../test-data/tb-lib/ta-lib-0.8.3/macd/outputs.tsv");
+const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/cases.tsv");
+const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/outputs.tsv");
 const GROUP: &str = include_str!("../../../../examples/factor/tb-lib/indicators/macd.group.json");
 const MEMBERS: [(&str, &str); 5] = [
     (
@@ -54,7 +54,7 @@ fn bind(parameters: Option<Value>) -> BoundFactorGroup {
     if let Some(parameters) = parameters {
         request["parameters"] = parameters;
     }
-    FactorGroup::from_json(GROUP, &MEMBERS)
+    FactorGroup::from_json("macd.group.json", GROUP, &MEMBERS)
         .unwrap()
         .bind(&request.to_string())
         .unwrap()

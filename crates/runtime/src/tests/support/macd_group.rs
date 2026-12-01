@@ -34,7 +34,7 @@ pub(crate) const NAMES: [&str; 5] = [
 
 pub(crate) fn group(parameters: Value, version: &str) -> BoundFactorGroup {
     let definition = if version == "1" {
-        FactorGroup::from_json(MACD, &MEMBERS)
+        FactorGroup::from_json("macd.group.json", MACD, &MEMBERS)
     } else {
         let set_version = |text: &str| {
             let mut record: Value = serde_json::from_str(text).unwrap();
@@ -46,7 +46,7 @@ pub(crate) fn group(parameters: Value, version: &str) -> BoundFactorGroup {
         let inputs = members
             .each_ref()
             .map(|(name, text)| (*name, text.as_str()));
-        FactorGroup::from_json(&definition, &inputs)
+        FactorGroup::from_json("macd.group.json", &definition, &inputs)
     };
     definition
         .unwrap()

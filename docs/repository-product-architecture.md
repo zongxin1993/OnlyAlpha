@@ -164,6 +164,8 @@ declare a module migrated or authorize deletion by directory name.
 `TargetExpr` 仅用于 Research 评估标签，禁止进入交易路径。不可变版本绑定规范化表达式、算子注册表版本、精确参数、
 数值规范与认证证书。
 
+[工程指南 §2.2](../AGENTS.md#22-因子和策略)规定单个因子声明一个标量信号。多个相关信号分别声明为因子，由 `<组名>.group.json` 组合。Calculation 的[因子资产和组清单读取入口](../crates/calculation/README.md#声明式因子表达式与双模式执行器)负责校验文件名和结构，计算定义读取入口校验单输出端口。
+
 数值规范沿用 `DECIMAL28_HALF_EVEN_Q12_V1`：每步十进制运算 28 位有效数字、HALF_EVEN 舍入，输出量化 12 位小数，
 零统一为正零；平方根和自然对数使用精确整数比较或可证明的上下界；截面汇总采用冻结平面的规范 Instrument 顺序。
 禁止以二进制浮点或运算重排改变结果，也不得据此修改资金、数量或 Ledger 的所属精度。截面算子要求调用方证明同一

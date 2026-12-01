@@ -1,4 +1,4 @@
-use onlyalpha_calculation::factor_expr::{FactorExpr, PanelDagState};
+use onlyalpha_calculation::factor_expr::{FactorAsset, FactorExpr, PanelDagState};
 use onlyalpha_operators::algebra::Decimal;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -303,18 +303,21 @@ fn alpha158_public_definitions_match_frozen_decimal_results() {
             Some(hash.as_str()),
             "{name} SHA-256"
         );
-        let factor: Value = serde_json::from_str(definition).unwrap();
-        assert_eq!(factor["factor_set"], manifest["factor_set"], "{name}");
+        let factor = FactorAsset::from_json(file, definition).unwrap();
         assert_eq!(
-            factor["factor_set_version"], manifest["factor_set_version"],
+            factor.factor_set(),
+            manifest["factor_set"].as_str().unwrap(),
             "{name}"
         );
-        assert_eq!(factor["name"], name);
-        let expr = FactorExpr::compile_with_allowed_fields(
-            factor["expression"].as_str().unwrap(),
-            &fields,
-        )
-        .unwrap_or_else(|e| panic!("{name} compile: {e}"));
+        assert_eq!(
+            factor.factor_set_version(),
+            manifest["factor_set_version"].as_str().unwrap(),
+            "{name}"
+        );
+        assert_eq!(factor.name(), name);
+        let expr = factor
+            .compile_with_allowed_fields(&fields)
+            .unwrap_or_else(|e| panic!("{name} compile: {e}"));
         let golden: Vec<_> = record["values"]
             .as_array()
             .unwrap()

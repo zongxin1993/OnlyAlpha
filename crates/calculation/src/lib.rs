@@ -30,12 +30,20 @@ pub use state::{
 };
 
 #[cfg(test)]
+#[path = "tests/factor_assets.rs"]
+mod factor_assets;
+
+#[cfg(test)]
 #[path = "tests/factor_expression_baseline.rs"]
 mod factor_expression_baseline;
 
 #[cfg(test)]
 #[path = "tests/factor_group.rs"]
 mod factor_group;
+
+#[cfg(test)]
+#[path = "tests/factor_outputs.rs"]
+mod factor_outputs;
 
 #[cfg(test)]
 #[path = "tests/moving_average_convergence_divergence_reference.rs"]
