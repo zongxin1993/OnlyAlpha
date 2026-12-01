@@ -138,6 +138,10 @@ mod swak_reference;
 mod swak_2php_reference;
 
 #[cfg(test)]
+#[path = "tests/swak_bp_reference.rs"]
+mod swak_bp_reference;
+
+#[cfg(test)]
 #[path = "tests/talib_factor_assets.rs"]
 mod talib_factor_assets;
 

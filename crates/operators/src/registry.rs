@@ -112,7 +112,15 @@ const fn spec(
     }
 }
 
-pub static REGISTRY: [OpSpec; 63] = [
+pub static REGISTRY: [OpSpec; 64] = [
+    spec(
+        "second_order_filter",
+        Operator::SecondOrderFilter,
+        3,
+        ParameterKind::None,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Recursive,
+    ),
     spec(
         "coalesce",
         Operator::Coalesce,

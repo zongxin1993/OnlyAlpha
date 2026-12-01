@@ -813,6 +813,9 @@ impl<'a> Compiler<'a> {
             "div" | "divide" => self.compile_binary_op(Operator::Divide, args),
             "abs" => self.compile_unary_op(Operator::Abs, args),
             "coalesce" if self.is_extended() => self.compile_binary_op(Operator::Coalesce, args),
+            "secondorderfilter" | "second_order_filter" if self.is_extended() => {
+                self.compile_three_inputs(Operator::SecondOrderFilter, args)
+            }
             "sinpi" | "sin_pi" if self.is_extended() => {
                 self.compile_unary_op(Operator::SinPi, args)
             }
@@ -1213,6 +1216,7 @@ fn canonical_op_name(op: Operator) -> &'static str {
         ExponentialFilter => "SeededEMA",
         RequireValid => "RequireValid",
         Coalesce => "Coalesce",
+        SecondOrderFilter => "SecondOrderFilter",
         QuantizeQ12 => "QuantizeQ12",
         ExactRollingMean | LaggedPercentChange | SignedAccumulation | ExactRollingStd
         | ExactLinearMean | ExactRollingSum | PartialRollingSum | ContiguousLag
