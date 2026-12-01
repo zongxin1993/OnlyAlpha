@@ -134,6 +134,10 @@ mod sma_oscillators_reference;
 mod swak_reference;
 
 #[cfg(test)]
+#[path = "tests/swak_2php_reference.rs"]
+mod swak_2php_reference;
+
+#[cfg(test)]
 #[path = "tests/talib_factor_assets.rs"]
 mod talib_factor_assets;
 
