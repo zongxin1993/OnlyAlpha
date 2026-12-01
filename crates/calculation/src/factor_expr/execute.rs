@@ -1,6 +1,7 @@
 //! Dual-mode (vector batch & incremental event) DAG executor for compiled declarative factor expressions.
 
 use crate::factor_expr::compile::{CompareOp, CompiledDag, Instruction};
+use crate::factor_expr::vector_columns::VectorColumns;
 use crate::{
     Result,
     record::{err, object},
@@ -61,13 +62,13 @@ fn normalize_kernel() -> Result<Kernel> {
 
 fn normalize_column(
     dag: &CompiledDag,
-    column: Vec<Option<Decimal>>,
+    mut column: Vec<Option<Decimal>>,
 ) -> Result<Vec<Option<Decimal>>> {
     if dag.composition_precision {
-        return column
-            .into_iter()
-            .map(|cell| quantize_output(cell).map_err(map_op_error))
-            .collect();
+        for cell in &mut column {
+            *cell = quantize_output(cell.take()).map_err(map_op_error)?;
+        }
+        return Ok(column);
     }
     if matches!(dag.instructions[dag.output], Instruction::Op { .. }) {
         return Ok(column);
@@ -91,50 +92,37 @@ fn normalize_event(
     }
 }
 
-pub(super) fn vector_estimate(
+pub(super) fn vector_work(dag: &CompiledDag, rows: usize, instruments: usize) -> usize {
+    if dag.composition_precision {
+        let work = dag.instructions.iter().fold(rows, |work, instruction| {
+            let additional = match instruction {
+                Instruction::Op { kernel, .. } => {
+                    let copies = rows.saturating_mul(kernel.operator().input_count());
+                    kernel.vector_work(rows).saturating_add(copies)
+                }
+                _ => rows,
+            };
+            work.saturating_add(additional)
+        });
+        work.saturating_mul(instruments)
+    } else {
+        rows.saturating_mul(instruments)
+            .saturating_mul(dag.budget.work_per_row)
+    }
+}
+
+fn plan_vector_columns(
     dag: &CompiledDag,
     rows: usize,
     instruments: usize,
-) -> (usize, usize) {
-    let plane = rows.saturating_mul(instruments);
-    let mut peak = plane;
-    let work = if dag.composition_precision {
-        let work = dag
-            .instructions
-            .iter()
-            .enumerate()
-            .fold(rows, |work, (i, instruction)| {
-                let resident = (i + 1).saturating_mul(plane);
-                let additional = match instruction {
-                    Instruction::Op { kernel, .. } => {
-                        let copies = rows.saturating_mul(kernel.operator().input_count());
-                        peak = peak.max(
-                            resident
-                                .saturating_add(copies)
-                                .saturating_add(kernel.state_cells()),
-                        );
-                        kernel.vector_work(rows).saturating_add(copies)
-                    }
-                    _ => {
-                        peak = peak.max(resident);
-                        rows
-                    }
-                };
-                work.saturating_add(additional)
-            });
-        work.saturating_mul(instruments)
-    } else {
-        plane.saturating_mul(dag.budget.work_per_row)
-    };
-    (peak, work)
-}
-
-fn check_vector_budget(dag: &CompiledDag, rows: usize, instruments: usize) -> Result<()> {
-    let (peak, work) = vector_estimate(dag, rows, instruments);
+) -> Result<VectorColumns> {
+    let columns = VectorColumns::new(dag);
+    let peak = columns.peak_cells(dag, rows, instruments);
+    let work = vector_work(dag, rows, instruments);
     if peak > MAX_CELLS || work > MAX_WINDOW_WORK {
         return Err(err("FACTOR_EXPR_RESOURCE_BUDGET"));
     }
-    Ok(())
+    Ok(columns)
 }
 
 pub(crate) fn evaluate_vector(
@@ -145,9 +133,9 @@ pub(crate) fn evaluate_vector(
         return Err(err("FACTOR_EXPR_CROSS_SECTION_REQUIRED"));
     }
     let len = validate_series_inputs(dag, inputs)?;
-    check_vector_budget(dag, len, 1)?;
+    let columns = plan_vector_columns(dag, len, 1)?;
     let mut values: Vec<Vec<Option<Decimal>>> = Vec::with_capacity(dag.instructions.len());
-    for inst in &dag.instructions {
+    for (index, inst) in dag.instructions.iter().enumerate() {
         let col = match inst {
             Instruction::Input(name) => {
                 let col = &inputs[name];
@@ -176,6 +164,7 @@ pub(crate) fn evaluate_vector(
             }
         };
         values.push(col);
+        columns.release(&mut values, index);
     }
     normalize_column(dag, values.swap_remove(dag.output))
 }
@@ -200,10 +189,10 @@ pub(crate) fn evaluate_panel(
         }
     }
     let len = expected_len.unwrap_or(0);
-    check_vector_budget(dag, len, n)?;
+    let columns = plan_vector_columns(dag, len, n)?;
 
     let mut values: Vec<Vec<Vec<Option<Decimal>>>> = Vec::with_capacity(dag.instructions.len());
-    for inst in &dag.instructions {
+    for (index, inst) in dag.instructions.iter().enumerate() {
         let panel = match inst {
             Instruction::Input(name) => {
                 let mut out = Vec::with_capacity(n);
@@ -270,6 +259,7 @@ pub(crate) fn evaluate_panel(
             }
         };
         values.push(panel);
+        columns.release(&mut values, index);
     }
 
     let raw = values.swap_remove(dag.output);

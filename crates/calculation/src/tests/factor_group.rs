@@ -475,7 +475,8 @@ fn composed_factors_apply_executor_resource_limits() {
 
     let group = macd().bind(&request("{}")).unwrap();
     let factor = group.members()[0].expr();
-    let rows = MAX_CELLS / factor.node_count() + 1;
+    // Two owned columns alone exceed the slot budget at this length.
+    let rows = MAX_CELLS / 2 + 1;
     let input = [("close".into(), vec![None; rows])].into();
     assert_eq!(
         factor.evaluate_vector(&input).unwrap_err().to_string(),

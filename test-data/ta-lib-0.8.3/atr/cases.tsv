@@ -1,0 +1,9 @@
+# id	function	period	start	HLC columns (value*count can expand repeats)
+atr_default	atr	-	0	10,11,15,9,8,7,11,12,8,13,15,12,12,11,16,14,12,12;8,7,14,6,8,7,9,10,6,10,11,10,9,10,12,12,9,10;9,9,14.5,8,8,7,10,11,7,12,14,11,10,10.5,14,13,10,11
+atr_short	atr	-	0	10,11;8,7;9,9
+atr_override	atr	2	0	10,11,15,9,8,7;8,7,14,6,8,7;9,9,14.5,8,8,7
+atr_period_one	atr	1	0	10,11,15,9,8,7;8,7,14,6,8,7;9,9,14.5,8,8,7
+atr_reject_zero	atr	0	0	10,11;8,7;9,9
+atr_reject_above_max	atr	100001	0	10,11;8,7;9,9
+atr_unquantized_trange	atr	2	0	0,4.9e-13,6e-13;0*3;0*3
+atr_maximum_period	atr	100000	0	2*100001,3;1*100002;1*100002

@@ -1,0 +1,17 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "atr",
+  "description": "平均真实波幅，单位与价格相同。首个完整窗口取真实波幅的算术平均，之后按威尔德方法平滑。周期为 1 时直接返回真实波幅，真实波幅缺值后重新预热。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 14,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "imports": ["trange"],
+  "expression": "Where(:period == 1, #trange, WilderFilter(#trange, #trange, :period))"
+}
