@@ -1,0 +1,15 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "vhf",
+  "description": "垂直水平过滤器。用最近窗口的最高收盘价与最低收盘价之差，除以同样根数的相邻收盘价绝对变动之和。变动为零时返回零。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 28, "minimum": 2, "maximum": 100000}
+  },
+  "definitions": {
+    "span": "Max($close, :period) - Min($close, :period)",
+    "movement": "ExactRollingSum(Abs($close - Ref($close, 1)), :period)"
+  },
+  "expression": "Where(#movement > 0, #span / #movement, 0)"
+}
