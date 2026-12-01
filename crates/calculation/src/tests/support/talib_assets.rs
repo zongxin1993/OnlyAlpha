@@ -5,67 +5,66 @@ use std::collections::BTreeSet;
 const STANDALONE: [(&str, &str); 12] = [
     (
         "sma.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/sma.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/sma.json"),
     ),
     (
         "ema.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/ema.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/ema.json"),
     ),
     (
         "roc.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/roc.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/roc.json"),
     ),
     (
         "obv.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/obv.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/obv.json"),
     ),
     (
         "wma.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/wma.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/wma.json"),
     ),
     (
         "trima.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/trima.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/trima.json"),
     ),
     (
         "dema.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/dema.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/dema.json"),
     ),
     (
         "tema.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/tema.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/tema.json"),
     ),
     (
         "hma.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/hma.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/hma.json"),
     ),
     (
         "zlema.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/zlema.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/zlema.json"),
     ),
     (
         "rma.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/rma.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/rma.json"),
     ),
     (
         "ma.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/ma.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/ma.json"),
     ),
 ];
-const BBANDS: &str =
-    include_str!("../../../../../examples/factor/tb-lib/indicators/bbands.group.json");
+const BBANDS: &str = include_str!("../../../../../examples/tb-lib/indicator/bbands.group.json");
 const MEMBERS: [(&str, &str); 3] = [
     (
         "bbands_upper.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/bbands_upper.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/bbands_upper.json"),
     ),
     (
         "bbands_middle.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/bbands_middle.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/bbands_middle.json"),
     ),
     (
         "bbands_lower.json",
-        include_str!("../../../../../examples/factor/tb-lib/indicators/bbands_lower.json"),
+        include_str!("../../../../../examples/tb-lib/indicator/bbands_lower.json"),
     ),
 ];
 

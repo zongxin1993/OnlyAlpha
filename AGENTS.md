@@ -27,7 +27,7 @@
 - 交易内核实现与市场无关的交易语义。随市场、券商、数据源、监管或外部协议变化的规则放在插件边界。遇到无法表达的市场规则，先判断是外部差异还是内核缺少通用概念。
 - 正式事实只有一个归属和一个身份。外部交易场所负责外部成交事实。OnlyAlpha 负责交易意图、风控、策略身份、准入、对账和可恢复状态。正式结果需要确定、可追溯和可复现。结果未知时继续观察、对账和降低风险，禁止盲目重试下单。
 - 人通过正式 Web 界面和版本化 API 操作。Agent 通过正式 API 进行获准的因子研究、回测、模拟交易和证据分析。实盘启用、实盘策略变更和重大实盘风险授权由人明确操作。Web 和 Agent 都不得绕过后端权限、风控和持久化。
-- `crates/` 存放 Rust 交易内核及相关库，均以库形式提供，按功能测试。内置算子和指标分别放在 `crates/operators` 和 `crates/indicators`，采用纯 Rust，实现不提供 Python 接口。原子算子按 `VectorKernel`／`EventKernel` 双内核实现并维护逐点等价认证；指标与因子只能组合已认证算子构建，不各自维护手写滚动状态。
+- `crates/` 存放 Rust 交易内核及相关库，均以库形式提供，按功能测试。内置算子放在 `crates/operators`，采用纯 Rust，每个原子算子一个实现源码文件，按 `VectorKernel`／`EventKernel` 双内核实现并维护逐点等价认证。指标与其他因子共用声明式资产、编译和执行入口，只能组合已认证算子，滚动状态由算子内核维护。TA-Lib 公式目录及清退决定见 [ADR 0154](docs/adr/0154-declarative-indicator-factors.md)。
 - **`crates/` 的工程内依赖只允许指向 `crates/` 内其他 workspace 库的公开接口。** `plugs/`、`packages/` 和其他仓内组件可以装配基础库，基础库禁止反向依赖它们的实现。此规则覆盖普通、构建、开发、可选及目标平台依赖，也覆盖测试、示例和基准。禁止通过依赖改名、源码包含、跨目录读取、执行外部工程程序或写死产品／插件的工件路径和发行身份引入同一依赖。宿主特有的配置、资源和工件身份由装配方经公开接口传入。
 - 上述方向约束适用于 OnlyAlpha 自有组件。Rust 标准库及按第 3.1 节选用的第三方依赖按原规则使用。第三方库通过 Cargo `path` 直接引入时，在根 `Cargo.toml` 的 `[workspace.metadata.approved-third-party-paths]` 中记录已批准的实际包名和真实目录（相对仓库根目录，例如 `foo = "vendor/foo"`）。包名和目录必须同时匹配，登记不得覆盖 `crates/`、`packages/`、`plugs/` 中的组件或冒用其他 workspace 成员的包名。正式契约、共享测试参考数据和通过公开接口验证的声明式示例按各自归属维护；不得借这些资源加载外层实现。`scripts/unit_tests.py` 在运行单测前核对 Cargo 声明中的本地路径和 workspace 包身份；跨目录源码、运行时装配和工件绑定在审查时核对。
 - `crates/<lib>/` 的一级目录仅允许 Cargo 默认的 `src/`、`tests/`、`examples/`、`benches/`，按需创建，不补空目录。`src/` 存放库实现和编译所需资源；`tests/` 存放集成测试及专用数据、辅助代码；`examples/` 存放通过公开接口运行的示例；`benches/` 存放性能基准及专用数据。单元测试的内联模块可保留在源码中；每个库的独立单元测试文件统一集中放入本库 `src/tests/`，按被测职责命名；不再逐业务模块创建测试目录。保持原测试模块及 `#[cfg(test)]` 挂载，通过精确 `#[path]` 引用保留私有访问，不扩大公开接口。单元测试专用辅助文件放在 `src/tests/support/`，既有集成测试共享辅助文件保留原归属，但不得将私有单元测试用例作为共享辅助文件留在库根 `tests/`。多处共享的参考数据仍放根目录 `test-data/`。`Cargo.toml`、`README.md` 等必要文件保留在库根目录。
@@ -49,9 +49,9 @@ Backtest、SIM、LIVE 必须共用 `OnlyAlphaRuntime` 的同一事件主循环�
 
 算子提供通用数学能力，指标表达稳定的金融含义，因子输出可用于检验假设的值，策略基于输入和交易上下文做决策。因子在运行时加载声明式表达式文本，并编译为由已认证算子组成的类型化 DAG；`FactorExpr` 编译期拒绝前视偏移及账户／仓位／资金／成交等非确定输入，`TargetExpr` 仅用于 Research 评估标签。策略以 Python 或 Rust 编写回调，采用 WASM 模块或经工件核验的受信任 Rust 原生入口承载，读取声明绑定的因子值与只读状态并返回目标决策，由 Runtime 换算为规范化 `OrderIntent`。Research 以向量内核执行纯因子计算，Backtest／SIM／LIVE 以同一因子的事件内核进入统一事件主循环，逐点结果必须一致。风控、订单执行和仓位更新由 OnlyAlpha 负责。
 
-一个因子只输出一个标量信号。时序和截面因子在每个标的、每个时点各输出一个值，计算定义只声明一个输出端口。声明式因子使用 `<因子名>.json`，其中 `expression` 是一条标量公式。多个相关信号各写一份因子 JSON，并以 `<组名>.group.json` 组合至少两个不同成员。组清单可声明共享参数和子表达式，各成员计算自己的单一信号。Calculation 在读取资产、组清单和计算定义时校验这些约束。[MACD 因子组](examples/factor/tb-lib/indicators/macd.group.json)
+一个因子只输出一个标量信号。时序和截面因子在每个标的、每个时点各输出一个值，计算定义只声明一个输出端口。声明式因子使用 `<因子名>.json`，其中 `expression` 是一条标量公式。多个相关信号各写一份因子 JSON，并以 `<组名>.group.json` 组合至少两个不同成员。组清单可声明共享参数和子表达式，各成员计算自己的单一信号。Calculation 在读取资产、组清单和计算定义时校验这些约束。[MACD 因子组](examples/tb-lib/indicator/macd.group.json)
 
-因子和策略在 PostgreSQL 中采用可编辑草稿和不可变版本。冻结版本绑定规范化表达式或 WASM 工件摘要、算子注册表版本、精确参数和接口版本。已运行的任务继续引用原版本。`examples/factor/<因子源名称>/<因子集名称>/` 收录开源示例因子集。`examples/private-assets/strategy/` 收录可导入的策略示例。正式接口行为影响示例时，同步更新示例，通过同一套导入、校验与执行路径验证。因子和策略需要新增能力时先通过正式接口和公开示例证明，缺少覆盖时按 `EXAMPLE_CONTRACT_COVERAGE_REQUIRED` 拒绝。
+因子和策略在 PostgreSQL 中采用可编辑草稿和不可变版本。冻结版本绑定规范化表达式或 WASM 工件摘要、算子注册表版本、精确参数和接口版本。已运行的任务继续引用原版本。TA-Lib 示例按技术指标、K 线形态、统计函数分别收录于 `examples/tb-lib/indicator/`、`examples/tb-lib/pattern/`、`examples/tb-lib/statistic/`。其他开源示例因子集收录于 `examples/factor/<因子源名称>/<因子集名称>/`。`examples/private-assets/strategy/` 收录可导入的策略示例。正式接口行为影响示例时，同步更新示例，通过同一套导入、校验与执行路径验证。因子和策略需要新增能力时先通过正式接口和公开示例证明，缺少覆盖时按 `EXAMPLE_CONTRACT_COVERAGE_REQUIRED` 拒绝。
 
 `examples/strategy/` 保留两种策略的 Python 与 Rust 作者示例：单标的双均线（[Python](examples/strategy/moving_average_strategy.py)、[Rust](examples/strategy/moving_average_strategy.rs)）和多标的动量前十（[Python](examples/strategy/weekly_momentum_top10.py)、[Rust](examples/strategy/weekly_momentum_top10.rs)）。每个文件只包含所需导入、一个策略类型及其声明与回调。文件名取入口类型名的 `snake_case` 形式并加相应语言后缀。上下文由宿主提供。策略接口或行为变化时，同步更新两种语言的受影响示例及[接口设计说明](docs/superpowers/specs/2026-11-28-python-strategy-interface-design.md)，核对示例的输入与预期决策。
 

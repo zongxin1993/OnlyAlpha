@@ -8,28 +8,27 @@ use serde_json::{Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
 
-const MACD_GROUP: &str =
-    include_str!("../../../../examples/factor/tb-lib/indicators/macd.group.json");
+const MACD_GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/macd.group.json");
 const MACD_MEMBERS: [(&str, &str); 5] = [
     (
         "macd_dif.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_dif.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_dif.json"),
     ),
     (
         "macd_dea.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_dea.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_dea.json"),
     ),
     (
         "macd_bar.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_bar.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_bar.json"),
     ),
     (
         "macd_gold_cross.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_gold_cross.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_gold_cross.json"),
     ),
     (
         "macd_dead_cross.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_dead_cross.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_dead_cross.json"),
     ),
 ];
 const IDENTITY: &str =

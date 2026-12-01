@@ -8,27 +8,27 @@ use crate::factor_expr::{BoundFactorGroup, DagState, FactorExpr, FactorGroup, Pa
 
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/cases.tsv");
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/outputs.tsv");
-const GROUP: &str = include_str!("../../../../examples/factor/tb-lib/indicators/macd.group.json");
+const GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/macd.group.json");
 const MEMBERS: [(&str, &str); 5] = [
     (
         "macd_dif.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_dif.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_dif.json"),
     ),
     (
         "macd_dea.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_dea.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_dea.json"),
     ),
     (
         "macd_bar.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_bar.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_bar.json"),
     ),
     (
         "macd_gold_cross.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_gold_cross.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_gold_cross.json"),
     ),
     (
         "macd_dead_cross.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/macd_dead_cross.json"),
+        include_str!("../../../../examples/tb-lib/indicator/macd_dead_cross.json"),
     ),
 ];
 const NAMES: [&str; 5] = [

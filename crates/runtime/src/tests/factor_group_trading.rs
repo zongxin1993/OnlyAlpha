@@ -56,45 +56,45 @@ fn market(
     }
 }
 
-const MA_SOURCE: &str = include_str!("../../../../examples/factor/tb-lib/indicators/ma.json");
+const MA_SOURCE: &str = include_str!("../../../../examples/tb-lib/indicator/ma.json");
 
 fn moving_average_dependencies() -> [(&'static str, &'static str); 9] {
     [
         (
             "sma.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/sma.json"),
+            include_str!("../../../../examples/tb-lib/indicator/sma.json"),
         ),
         (
             "ema.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/ema.json"),
+            include_str!("../../../../examples/tb-lib/indicator/ema.json"),
         ),
         (
             "wma.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/wma.json"),
+            include_str!("../../../../examples/tb-lib/indicator/wma.json"),
         ),
         (
             "dema.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/dema.json"),
+            include_str!("../../../../examples/tb-lib/indicator/dema.json"),
         ),
         (
             "tema.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/tema.json"),
+            include_str!("../../../../examples/tb-lib/indicator/tema.json"),
         ),
         (
             "trima.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/trima.json"),
+            include_str!("../../../../examples/tb-lib/indicator/trima.json"),
         ),
         (
             "hma.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/hma.json"),
+            include_str!("../../../../examples/tb-lib/indicator/hma.json"),
         ),
         (
             "zlema.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/zlema.json"),
+            include_str!("../../../../examples/tb-lib/indicator/zlema.json"),
         ),
         (
             "rma.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/rma.json"),
+            include_str!("../../../../examples/tb-lib/indicator/rma.json"),
         ),
     ]
 }
@@ -107,20 +107,20 @@ fn bollinger_bands(upper: &str) -> BoundFactorGroup {
     let members = [
         (
             "bbands_upper.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/bbands_upper.json"),
+            include_str!("../../../../examples/tb-lib/indicator/bbands_upper.json"),
         ),
         (
             "bbands_middle.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/bbands_middle.json"),
+            include_str!("../../../../examples/tb-lib/indicator/bbands_middle.json"),
         ),
         (
             "bbands_lower.json",
-            include_str!("../../../../examples/factor/tb-lib/indicators/bbands_lower.json"),
+            include_str!("../../../../examples/tb-lib/indicator/bbands_lower.json"),
         ),
     ];
     FactorGroup::from_json(
         "bbands.group.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/bbands.group.json"),
+        include_str!("../../../../examples/tb-lib/indicator/bbands.group.json"),
         &members,
     ).unwrap().bind_with_dependencies(
         &json!({
@@ -138,7 +138,7 @@ fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() 
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let asset = FactorAsset::from_json(
         "ema.json",
-        include_str!("../../../../examples/factor/tb-lib/indicators/ema.json"),
+        include_str!("../../../../examples/tb-lib/indicator/ema.json"),
     )
     .unwrap();
     let named_ema =
