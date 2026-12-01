@@ -1620,15 +1620,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onlyalpha-indicators"
-version = "0.11.1"
-dependencies = [
- "num-bigint",
- "num-integer",
- "onlyalpha-operators",
-]
-
-[[package]]
 name = "onlyalpha-integration-contract"
 version = "0.11.1"
 dependencies = [

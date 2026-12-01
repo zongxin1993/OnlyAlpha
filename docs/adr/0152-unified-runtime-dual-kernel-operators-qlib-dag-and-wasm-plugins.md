@@ -7,6 +7,8 @@
 - 相关：[PROJECT_CONSTITUTION.md](../../PROJECT_CONSTITUTION.md)、[ADR 0142](0142-library-product-boundaries-and-independent-releases.md)、[ADR 0149（扁平库布局）](0149-flat-rust-library-layout.md)、[ADR 0149（插件分类）](0149-market-integration-plugin-taxonomy.md)、[ADR 0150](0150-product-layout-and-programmable-quant-assets.md)、[ADR 0151](0151-postgresql-business-publication-and-memory-work.md)
 - 所属架构文档：[仓库与产品架构](../repository-product-architecture.md)
 
+> **部分替代：** [ADR 0154](0154-declarative-indicator-factors.md) 更新第 2.3 节、第 4.1 节和阶段 1 中的指标库归属。指标采用声明式因子，算子认证、双内核和统一 Runtime 的决定继续适用。
+
 ---
 
 ## 1. 背景与动因

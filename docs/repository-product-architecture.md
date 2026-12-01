@@ -15,7 +15,7 @@ crates/                                 one directory per reusable Rust library
   order/  position/  account/  strategy-ledger/  risk/
   fee/  settlement/  margin/  broker/  broker-virtual/  execution/
   integration-contract/  metadata-json/  runtime/
-  operators/  indicators/              pure Rust libraries (target placement)
+  operators/                            certified Rust operators
 packages/
   frontend/                            official Web UI
 plugs/                                 market rules, brokers, data sources (Rust preferred, Python second)
@@ -158,7 +158,7 @@ declare a module migrated or authorize deletion by directory name.
 `capture_state`／`restore_state`）。每个算子必须通过独立数值 golden、`VectorKernel == EventKernel` 逐点等价、
 多前缀因果性、warmup／null 边界及检查点恢复后缀一致认证。
 
-`crates/indicators` 与所有因子只能组合已认证算子构建，不得各自维护手写滚动状态或私有数值逻辑。
+金融指标以声明式因子资产发布，并与其他因子共用编译和执行入口。公式只能组合已认证算子，滚动状态和分段状态由算子内核负责。TA-Lib 公式按技术指标、K 线形态和统计函数分别收录在 `examples/tb-lib/indicator/`、`examples/tb-lib/pattern/` 和 `examples/tb-lib/statistic/`。每份因子输出一个信号，多路输出使用组清单。[ADR 0154](adr/0154-declarative-indicator-factors.md)
 因子与 Research 评估标签使用声明式因子表达式编写，解析为类型化算子 DAG 与紧凑指令流：`FactorExpr` 在编译期
 拒绝前视偏移 `Ref($x, n)`（`n < 0`）及账户、仓位、资金、成交等非确定输入，通用于 Research、Backtest、SIM、LIVE；
 `TargetExpr` 仅用于 Research 评估标签，禁止进入交易路径。不可变版本绑定规范化表达式、算子注册表版本、精确参数、

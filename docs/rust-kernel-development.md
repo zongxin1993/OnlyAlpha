@@ -275,7 +275,7 @@ instance scope is explicit. These identity domains remain distinct.
 
 ### Scoped state and readiness
 
-`crates/calculation/src/state.rs` 保存各实例已提交的执行游标和输出状态，`readiness.rs` 根据调用方指定的精确输入位置判断依赖是否就绪。两者区分当前可用、过期、缺失和不确定状态。原算法客户端的检查点封装和进程续跑属于[历史设计](superpowers/specs/2026-10-18-rust-calculation-state-design.md)。现行边界见[指标注册表](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary)。
+`crates/calculation/src/state.rs` 保存各实例已提交的执行游标和输出状态，`readiness.rs` 根据调用方指定的精确输入位置判断依赖是否就绪。两者区分当前可用、过期、缺失和不确定状态。原算法客户端的检查点封装和进程续跑属于[历史设计](superpowers/specs/2026-10-18-rust-calculation-state-design.md)。现行边界见[Calculation 状态和就绪检查](indicator_registry.md#rust-scoped-calculation-state-and-readiness-boundary)。
 
 ### Composed MarketData preparation
 

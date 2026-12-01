@@ -1,14 +1,6 @@
-# Indicator Factory Registry
+# 声明式指标与 Calculation 状态
 
-`OnlyIndicatorFactoryRegistry` 以可扩展 `OnlyIndicatorTypeId` 为键。内置 ID 使用大写规范；包含点的第三方 ID 规范化为小写。重复注册和未知类型均 Fail Fast。
-
-创建请求包含 type、local indicator ID、BarType 和参数。空参数使用具体 Config 默认值，非空参数覆盖默认值。Factor-scoped `OnlyIndicatorRegistry` 用以下完整键保存实例：
-
-```text
-runtime_id / cluster_id / factor_id / indicator_id
-```
-
-相同 local ID 可在不同 Cluster 或 Factor 使用，但可变实例绝不共享。Factor 拥有创建能力；Strategy 只有 Factor View；Runtime/Assembly 不识别具体算法。
+金融指标与其他确定性因子使用同一套 `FactorAsset`／`FactorGroup` 导入和绑定入口，在冻结定义中明确来源、精确参数和算子语义。每个资产输出一个值，多路信号由 `.group.json` 组装。算子注册表归 `crates/operators`，因子编译和向量／事件求值归 `crates/calculation`。[架构决定](adr/0154-declarative-indicator-factors.md) · [因子入口](../crates/calculation/README.md#声明式因子表达式与双模式执行器)
 
 ## Rust scoped calculation state and readiness boundary
 
