@@ -1,0 +1,18 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "adosc",
+  "description": "蔡金振荡指标。用累积／派发线的快指数均线减去慢指数均线。两条均线均以首个累积值初始化，在较长周期就绪后输出。",
+  "precision": "q28",
+  "parameters": {
+    "fast_period": {"type": "integer", "default": 3, "minimum": 2, "maximum": 100000},
+    "slow_period": {"type": "integer", "default": 10, "minimum": 2, "maximum": 100000}
+  },
+  "imports": ["ad"],
+  "definitions": {
+    "fast": "AdaptiveFilter(#ad, 2 / (:fast_period + 1), #ad)",
+    "slow": "AdaptiveFilter(#ad, 2 / (:slow_period + 1), #ad)",
+    "ready": "ContiguousLag(#ad, Max2(:fast_period, :slow_period) - 1)"
+  },
+  "expression": "RequireValid(#fast - #slow, #ready)"
+}
