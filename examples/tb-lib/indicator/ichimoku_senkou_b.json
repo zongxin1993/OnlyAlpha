@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "ichimoku",
+  "name": "ichimoku_senkou_b",
+  "description": "一目均衡表先行带 B。取该周期内最高价和最低价的中点。因子在当前时点输出，图表按基准周期向前绘制。",
+  "expression": "RequireValid(#senkou_b, #ready)"
+}

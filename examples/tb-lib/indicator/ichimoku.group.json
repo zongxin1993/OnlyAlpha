@@ -1,0 +1,21 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "ichimoku",
+  "precision": "q28",
+  "members": ["ichimoku_tenkan", "ichimoku_kijun", "ichimoku_senkou_a", "ichimoku_senkou_b"],
+  "parameters": {
+    "tenkan_period": {"type": "integer", "default": 9, "minimum": 2, "maximum": 100000},
+    "kijun_period": {"type": "integer", "default": 26, "minimum": 2, "maximum": 100000},
+    "senkou_b_period": {"type": "integer", "default": 52, "minimum": 2, "maximum": 100000}
+  },
+  "imports": [],
+  "definitions": {
+    "tenkan": "Scale(Max($high, :tenkan_period) + Min($low, :tenkan_period), 0.5)",
+    "kijun": "Scale(Max($high, :kijun_period) + Min($low, :kijun_period), 0.5)",
+    "senkou_b": "Scale(Max($high, :senkou_b_period) + Min($low, :senkou_b_period), 0.5)",
+    "long_high": "ContiguousLag($high, Max2(Max2(:tenkan_period, :kijun_period), :senkou_b_period) - 1)",
+    "long_low": "ContiguousLag($low, Max2(Max2(:tenkan_period, :kijun_period), :senkou_b_period) - 1)",
+    "ready": "RequireValid(#long_high, #long_low)"
+  }
+}

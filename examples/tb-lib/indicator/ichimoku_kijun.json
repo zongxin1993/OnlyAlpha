@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "ichimoku",
+  "name": "ichimoku_kijun",
+  "description": "一目均衡表基准线。取基准周期内最高价和最低价的中点，等组内最长周期就绪后输出。",
+  "expression": "RequireValid(#kijun, #ready)"
+}
