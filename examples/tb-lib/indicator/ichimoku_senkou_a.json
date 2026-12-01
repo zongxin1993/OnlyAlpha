@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "ichimoku",
+  "name": "ichimoku_senkou_a",
+  "description": "一目均衡表先行带 A。取转换线和基准线的均值。因子在当前时点输出，图表按基准周期向前绘制。",
+  "expression": "RequireValid(Scale(#tenkan + #kijun, 0.5), #ready)"
+}

@@ -74,6 +74,10 @@ mod factor_group;
 mod factor_outputs;
 
 #[cfg(test)]
+#[path = "tests/ichimoku_reference.rs"]
+mod ichimoku_reference;
+
+#[cfg(test)]
 #[path = "tests/lagged_momentum_reference.rs"]
 mod lagged_momentum_reference;
 #[cfg(test)]
