@@ -1,0 +1,11 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "efi",
+  "description": "艾尔德力量指数。用当前成交量乘以相邻收盘价之差，再取指数移动平均。正负值表示力量的方向。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 13, "minimum": 1, "maximum": 100000}
+  },
+  "expression": "SeededEMA(($close - Ref($close, 1)) * $volume, :period)"
+}
