@@ -1,0 +1,11 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "qstick",
+  "description": "K 线实体均值。每根实体以收盘价减开盘价计算，再取最近一个完整周期的简单移动平均。",
+  "precision": "q28",
+  "parameters": {
+    "period": {"type": "integer", "default": 10, "minimum": 1, "maximum": 100000}
+  },
+  "expression": "ExactRollingMean($close - $open, :period)"
+}

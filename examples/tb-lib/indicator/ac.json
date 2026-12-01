@@ -1,0 +1,14 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "ac",
+  "description": "比尔·威廉姆斯加速减速振荡器。取动量振荡器 AO 的当前值减去其信号周期的简单移动平均。",
+  "precision": "q28",
+  "parameters": {
+    "fast_period": {"type": "integer", "default": 5, "minimum": 2, "maximum": 100000},
+    "slow_period": {"type": "integer", "default": 34, "minimum": 2, "maximum": 100000},
+    "signal_period": {"type": "integer", "default": 5, "minimum": 2, "maximum": 100000}
+  },
+  "imports": ["ao"],
+  "expression": "#ao - ExactRollingMean(#ao, :signal_period)"
+}

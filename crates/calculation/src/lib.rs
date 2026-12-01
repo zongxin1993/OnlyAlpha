@@ -65,6 +65,10 @@ mod rolling_price_range_reference;
 mod moving_average_convergence_divergence_reference;
 
 #[cfg(test)]
+#[path = "tests/sma_oscillators_reference.rs"]
+mod sma_oscillators_reference;
+
+#[cfg(test)]
 #[path = "tests/talib_factor_assets.rs"]
 mod talib_factor_assets;
 

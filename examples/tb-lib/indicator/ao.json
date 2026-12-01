@@ -1,0 +1,15 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "ao",
+  "description": "比尔·威廉姆斯动量振荡器。以每根最高价和最低价的均值为中价，取快周期中价的简单移动平均减去慢周期均值。",
+  "precision": "q28",
+  "parameters": {
+    "fast_period": {"type": "integer", "default": 5, "minimum": 2, "maximum": 100000},
+    "slow_period": {"type": "integer", "default": 34, "minimum": 2, "maximum": 100000}
+  },
+  "definitions": {
+    "median": "($high + $low) / 2"
+  },
+  "expression": "ExactRollingMean(#median, :fast_period) - ExactRollingMean(#median, :slow_period)"
+}
