@@ -1,0 +1,33 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "fractal",
+  "precision": "q28",
+  "members": [
+    "fractal_swing_high",
+    "fractal_swing_low"
+  ],
+  "parameters": {
+    "left_bars": {
+      "type": "integer",
+      "default": 2,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "right_bars": {
+      "type": "integer",
+      "default": 2,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "imports": [],
+  "definitions": {
+    "high_pivot": "Ref($high, :right_bars)",
+    "high_left": "Ref(Ref(Max($high, :left_bars), :right_bars), 1)",
+    "high_right": "Max($high, :right_bars)",
+    "low_pivot": "Ref($low, :right_bars)",
+    "low_left": "Ref(Ref(Min($low, :left_bars), :right_bars), 1)",
+    "low_right": "Min($low, :right_bars)"
+  }
+}

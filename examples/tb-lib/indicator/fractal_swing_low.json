@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "fractal",
+  "name": "fractal_swing_low",
+  "description": "威廉斯分形低点。枢轴严格低于两侧窗口极值时，在确认根输出 100。图表按右侧根数向左绘制。",
+  "expression": "Where(#low_pivot < #low_left && #low_pivot < #low_right, 100, 0)"
+}
