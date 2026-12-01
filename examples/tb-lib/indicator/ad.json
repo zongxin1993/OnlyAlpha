@@ -1,0 +1,12 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "ad",
+  "description": "累积／派发线。将收盘价距最低价与距最高价的差额除以当根高低价差，乘以成交量后累计。高低价差不为正时当根贡献为零。",
+  "precision": "q28",
+  "definitions": {
+    "range": "$high - $low",
+    "money_flow": "Where(#range > 0, (($close - $low) - ($high - $close)) / #range * $volume, 0)"
+  },
+  "expression": "CumSum(#money_flow)"
+}

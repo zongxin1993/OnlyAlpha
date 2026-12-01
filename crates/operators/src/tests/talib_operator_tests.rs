@@ -286,6 +286,34 @@ fn explicit_quantization_certifies_even_and_odd_midpoints() {
 }
 
 #[test]
+fn cumulative_sum_composes_at_working_precision_and_restores_large_totals() {
+    let op = Operator::CumSum;
+    let edge = Kernel::for_composition(op, Parameters::default()).unwrap();
+    certify(
+        edge.clone(),
+        &["1e-13 _ 5e-13 -4e-13"],
+        "1e-13 _ 6e-13 2e-13",
+    );
+    certify(
+        edge.clone(),
+        &["1e-97 _ 1e-97 -1e-97"],
+        "1e-97 _ 2e-97 1e-97",
+    );
+    certify(edge, &["6e15 6e15 _ -4e15"], "6e15 12e15 _ 8e15");
+
+    let standalone = kernel(op, 0);
+    certify(standalone.clone(), &["1e-13 _ 5e-13 -4e-13"], "0 _ 1e-12 0");
+    let mut stream = Stream::new(standalone).unwrap();
+    assert_eq!(
+        stream.push(&values("6e15")).unwrap(),
+        Some("6e15".parse().unwrap())
+    );
+    let before = stream.checkpoint();
+    assert_eq!(stream.push(&values("6e15")), Err(Error::NumericFailure));
+    assert_eq!(stream.checkpoint(), before);
+}
+
+#[test]
 fn composition_delay_preserves_the_unquantized_prior_through_gaps() {
     let input = "1e-13 _ -7e-13 2";
     certify(kernel(Operator::Delay, 1), &[input], "_ 0 _ -1e-12");

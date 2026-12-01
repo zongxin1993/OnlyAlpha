@@ -30,6 +30,10 @@ pub use state::{
 };
 
 #[cfg(test)]
+#[path = "tests/ad_reference.rs"]
+mod ad_reference;
+
+#[cfg(test)]
 #[path = "tests/adr_efi_reference.rs"]
 mod adr_efi_reference;
 
