@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "kst",
+  "name": "kst_value",
+  "description": "综合动量主线，按 1、2、3、4 的权重叠加四条经简单平均平滑的变化率。与信号线在同一根开始输出。",
+  "expression": "RequireValid(#oscillator, #signal)"
+}

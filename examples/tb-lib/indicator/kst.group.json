@@ -1,0 +1,75 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "kst",
+  "precision": "q28",
+  "members": [
+    "kst_value",
+    "kst_signal"
+  ],
+  "parameters": {
+    "roc1_period": {
+      "type": "integer",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "roc2_period": {
+      "type": "integer",
+      "default": 15,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "roc3_period": {
+      "type": "integer",
+      "default": 20,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "roc4_period": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "sma1_period": {
+      "type": "integer",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "sma2_period": {
+      "type": "integer",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "sma3_period": {
+      "type": "integer",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "sma4_period": {
+      "type": "integer",
+      "default": 15,
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "signal_period": {
+      "type": "integer",
+      "default": 9,
+      "minimum": 1,
+      "maximum": 100000
+    }
+  },
+  "imports": [],
+  "definitions": {
+    "leg1": "ExactRollingMean(LaggedPercentChange($close, 0, :roc1_period), :sma1_period)",
+    "leg2": "ExactRollingMean(LaggedPercentChange($close, 0, :roc2_period), :sma2_period)",
+    "leg3": "ExactRollingMean(LaggedPercentChange($close, 0, :roc3_period), :sma3_period)",
+    "leg4": "ExactRollingMean(LaggedPercentChange($close, 0, :roc4_period), :sma4_period)",
+    "oscillator": "#leg1 + Scale(#leg2, 2) + Scale(#leg3, 3) + Scale(#leg4, 4)",
+    "signal": "ExactRollingMean(#oscillator, :signal_period)"
+  }
+}
