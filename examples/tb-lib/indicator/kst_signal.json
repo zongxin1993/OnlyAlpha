@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "kst",
+  "name": "kst_signal",
+  "description": "综合动量信号线，对主线做指定周期的简单移动平均。",
+  "expression": "#signal"
+}

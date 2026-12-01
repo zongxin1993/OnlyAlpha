@@ -98,6 +98,10 @@ mod imi_reference;
 mod kc_reference;
 
 #[cfg(test)]
+#[path = "tests/kst_reference.rs"]
+mod kst_reference;
+
+#[cfg(test)]
 #[path = "tests/lagged_momentum_reference.rs"]
 mod lagged_momentum_reference;
 #[cfg(test)]
