@@ -24,6 +24,7 @@ pub(super) mod ema;
 pub(super) mod group_demean;
 pub(super) mod log;
 pub(super) mod multiply;
+pub(super) mod quantize_q12;
 pub(super) mod require_valid;
 pub(super) mod rma;
 pub(super) mod rolling_arg_max;

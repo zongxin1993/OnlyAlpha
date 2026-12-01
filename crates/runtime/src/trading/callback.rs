@@ -22,6 +22,14 @@ pub struct FrozenFactor {
 
 impl FrozenFactor {
     pub fn expression_sha256(&self) -> String {
+        if let Some(group) = self.expression.group_fingerprint() {
+            let binding = serde_json::json!({
+                "schema_version": 1,
+                "factor_group": group,
+                "expression_fingerprint": self.expression.expr().fingerprint(),
+            });
+            return onlyalpha_execution::digest(binding.to_string().as_bytes());
+        }
         onlyalpha_execution::digest(self.expression.expr().canonical().as_bytes())
     }
 }

@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macd",
+  "name": "macd_bar",
+  "description": "MACD 柱值，为 DIF 减去 DEA，以小数点后 12 位半偶舍入输出。",
+  "expression": "#bar"
+}

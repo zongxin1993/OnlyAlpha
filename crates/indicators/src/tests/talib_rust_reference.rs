@@ -12,6 +12,9 @@ use crate::{
 
 const CASES: &str = include_str!("support/talib_rust_v0_8_3/cases.tsv");
 const OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3/outputs.tsv");
+const MACD_CASES: &str = include_str!("../../../../test-data/tb-lib/ta-lib-0.8.3/macd/cases.tsv");
+const MACD_OUTPUTS: &str =
+    include_str!("../../../../test-data/tb-lib/ta-lib-0.8.3/macd/outputs.tsv");
 const MA_CASES: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/cases.tsv");
 const MA_OUTPUTS: &str = include_str!("support/talib_rust_v0_8_3_moving_averages/outputs.tsv");
 
@@ -195,8 +198,13 @@ fn aligned_reference(
 }
 
 #[test]
-fn pinned_ta_lib_rust_results_match_all_indicator_outputs() {
+fn pinned_ta_lib_rust_results_match_core_indicator_outputs() {
     verify_reference(CASES, OUTPUTS, false);
+}
+
+#[test]
+fn pinned_ta_lib_rust_macd_matches_the_shared_reference() {
+    verify_reference(MACD_CASES, MACD_OUTPUTS, false);
 }
 
 #[test]
@@ -246,7 +254,9 @@ fn verify_reference(cases: &str, outputs: &str, has_lookback: bool) {
             continue;
         }
         let indicator = built.unwrap_or_else(|error| panic!("{id} {parameters}: {error:?}"));
-        let lookback = lookback.map(|value| value.parse::<usize>().unwrap());
+        let lookback = lookback
+            .map(|value| value.parse::<usize>().unwrap())
+            .or_else(|| (kind == "macd").then(|| indicator.minimum_observations() - 1));
         if let Some(lookback) = lookback {
             assert_eq!(
                 indicator.minimum_observations(),

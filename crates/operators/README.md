@@ -22,6 +22,8 @@
 
 [`registry`](src/registry.rs) 声明算子身份、参数、形态与预热规则。五项滚动算子的注册名为 `rolling_r_squared`、`rolling_residual`、`rolling_quantile`、`rolling_arg_max`、`rolling_arg_min`，调用方以 `onlyalpha.operator.` 加注册名经 `lookup` 查询。`ParameterKind::PeriodQuantile` 同时要求 `period` 和 `quantile`。`OpSpec::minimum_observations` 给出首次可能产生有效值所需的观测数，实际输出仍取决于缺值及数值定义域。
 
+`quantize_q12` 将单列按小数点后 12 位做半偶舍入，缺值原样传递。`Delay` 在组合内核中按位置读取历史原值，普通内核保留 q12 输出。调用方可据此在计算图内显式标定量化位置。
+
 `cross_section_scale` 用当日所有有效输入的绝对值之和作分母，零分母返回全空。`group_demean` 只将数值与分组编码均有效的标的计入对应组，输出组内离均差，单成员组输出零。`rolling_product` 按时间从旧到新连乘完整窗口。`sma` 通过 `ParameterKind::PeriodWeight` 绑定正整数 `period` 和 `weight`，要求 `weight ≤ period`，按 `(weight × 当前值 + (period − weight) × 前值) / period` 递推，由首个有效值初始化，缺值当步输出空并保留前值。`pow` 接收底数、指数两列，逐点求幂。零的非正次幂和负底数的非整数次幂输出空，数值超出输出范围或达不到舍入精度时返回 `Error::NumericFailure`。
 
 `regression_residual3(y, x1, x2, x3)` 要求 `period ≥ 5`，用带截距的三元线性回归求完整窗口最后一行的残差；窗口含缺值或设计矩阵秩不足时输出空。`conditional_beta(y, x, cond)` 要求 `period ≥ 2`，先取完整日历窗口，再选出 `cond = 1` 且 `x`、`y` 均有效的行，返回带截距的一元斜率；不足两对或 `x` 无变动时输出空。`cum_product_if(value, cond)` 从 1 开始，仅 `cond = 1` 时乘入当前值，其他有效条件返回前值。任一输入缺失时输出空并保留状态，其检查点的第一列存累计值，第二列为空。

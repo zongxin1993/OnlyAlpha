@@ -1,7 +1,7 @@
 use super::{
     NamedFactorExpr, Result, StrategyPort, TradingEventPort, TradingRunError, TradingTask,
     execution::{AuthorizedLiveGateway, DurableEconomicOwner, LiveExecution},
-    task::check_binding,
+    task::{FactorCheckpointRecovery, check_binding},
 };
 use crate::{OnlyAlphaRuntime, durability::TradingBinding};
 use onlyalpha_domain::identifiers::OnlyInstrumentId;
@@ -30,6 +30,7 @@ impl OnlyAlphaRuntime {
             strategy,
             execution,
             0,
+            FactorCheckpointRecovery::HostPositioned,
             |source, _, _, _| source.next_event().map_err(TradingRunError::Source),
         ))
     }

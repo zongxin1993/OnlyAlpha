@@ -8,8 +8,8 @@
 | `ta-lib-dispatch-0.1.2.crate` | `726f5cc1f53b7994288221583f9fb7ca535bae2b349b738a01adc75c3bd9ee41` |
 | 临时工程 Cargo.lock | `00e93f872b5aeaeef8c5242ed2fe5ef28397282018d478b3af06a0899683f815` |
 | 临时生成程序 Rust 源码 | `9d706a45ea16ad14382a679b019128260c17ccf8a4267cd9fad5bf32daf5261b` |
-| [输入](cases.tsv) | `4a10642babb390992d9d46d638c0f65220f2d7a8e82390453464ae7398365e21` |
-| [输出](outputs.tsv) | `6654bf8ee168c82fa8a218ee35663698f68910819a0b8a8582903aa0ba9e1daa` |
+| [输入](cases.tsv) | `a9b9a5245ace4c89bf9d993b182d0c5a8242bf79b85ed3e27c5884221aa5a35e` |
+| [输出](outputs.tsv) | `d7e5515f6b583d3dcc5ad5435bed9a5a6f82c6363d48bdd7fda968d09ae1f5ce` |
 
 ## 生成
 
@@ -18,7 +18,7 @@
 3. 对每段分别调用 [固定版本 Rust Core API](https://github.com/TA-Lib/ta-lib/blob/62021c1d14ef5499505af5547384cab509adf3fc/website/src/api/rust/README.md) 的 `sma`、`ema`、`roc`、`macd`、`bbands` 或 `obv`。调用范围为 `0..=段长−1`。输出数组各分配段长，按上游返回的 `count` 前缀记录。多输出分别按快慢线差／信号／柱值或上轨／中轨／下轨排列。
 4. 每条输出记录同时包含原始段起点、段长、`beg_idx`、`count`，以及每个有限值的 `{value:.17e}@{bits:016x}`。输出为空时各列记为 `-`。无效参数或成交量列长错误由参考端实际产生 `BadParam`。
 
-当前语料有 50 个用例，其中 6 个拒绝样本、54 个有效输入段（包括预热不足的段），共 680 个有效输出值。Rust 单测把每条输出严格对齐到原输入位置，且独立校验两种浮点记录形式。
+当前语料有 43 个用例，其中 6 个拒绝样本、45 个有效输入段（包括预热不足的段），共 641 个有效输出值。Rust 单测把每条输出严格对齐到原输入位置，且独立校验两种浮点记录形式。7 条有效 MACD 用例在共享参考数据中保留，新旧输出逐字节一致。[MACD 共享参考](../../../../../../test-data/tb-lib/ta-lib-0.8.3/macd/README.md)
 
 ## 数值判定
 

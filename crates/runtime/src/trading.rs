@@ -5,19 +5,20 @@
 //! 实盘派单权限属于执行端口；本模块不产出任何外部发单能力。
 pub mod backtest;
 pub mod callback;
+mod checkpoint;
 pub mod execution;
 pub mod finite_owner;
 pub mod live;
 pub mod sim;
 mod task;
+pub use checkpoint::TradingCheckpointPosition;
 pub use task::{TradingTask, VirtualEvents};
 
 use crate::research::Cell;
 use onlyalpha_calculation::factor_expr::{
-    DagState, EventExecutor, FactorExpr, PanelDagState, PanelEventExecutor,
+    BoundFactorGroup, DagState, EventExecutor, FactorExpr, PanelDagState, PanelEventExecutor,
 };
 use onlyalpha_domain::{
-    base::OnlyDomainModel,
     identifiers::OnlyInstrumentId,
     numeric::OnlyDecimal,
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
@@ -25,8 +26,11 @@ use onlyalpha_domain::{
 };
 use onlyalpha_execution::Error;
 use onlyalpha_operators::algebra::Decimal;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -97,6 +101,19 @@ impl MarketBar {
 pub struct NamedFactorExpr {
     name: String,
     expr: FactorExpr,
+    group: Option<GroupMembership>,
+}
+
+#[derive(Debug)]
+struct FactorGroupBinding {
+    fingerprint: String,
+    members: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct GroupMembership {
+    binding: Arc<FactorGroupBinding>,
+    position: usize,
 }
 
 impl NamedFactorExpr {
@@ -116,6 +133,32 @@ impl NamedFactorExpr {
         )
     }
 
+    /// 生成自带组绑定的有名成员，可交给各模式任务和冻结策略回调。
+    /// 交易装配会校验整组成员，并按组声明顺序运行。
+    pub fn from_group(group: &BoundFactorGroup) -> Result<Vec<Self>> {
+        let binding = Arc::new(FactorGroupBinding {
+            fingerprint: group.fingerprint().to_owned(),
+            members: group
+                .members()
+                .iter()
+                .map(|member| member.name().to_owned())
+                .collect(),
+        });
+        group
+            .members()
+            .iter()
+            .enumerate()
+            .map(|(position, member)| {
+                let mut expression = Self::build(member.name(), member.expr().clone())?;
+                expression.group = Some(GroupMembership {
+                    binding: Arc::clone(&binding),
+                    position,
+                });
+                Ok(expression)
+            })
+            .collect()
+    }
+
     fn build(name: &str, expr: FactorExpr) -> Result<Self> {
         if name.is_empty() || name.chars().count() > 128 {
             return Err(error("TRADING_FACTOR_NAME"));
@@ -123,6 +166,7 @@ impl NamedFactorExpr {
         Ok(Self {
             name: name.to_owned(),
             expr,
+            group: None,
         })
     }
 
@@ -133,6 +177,43 @@ impl NamedFactorExpr {
     pub fn expr(&self) -> &FactorExpr {
         &self.expr
     }
+
+    fn group_fingerprint(&self) -> Option<&str> {
+        self.group
+            .as_ref()
+            .map(|member| member.binding.fingerprint.as_str())
+    }
+}
+
+fn order_factor_group(factors: &mut [NamedFactorExpr]) -> Result<Option<String>> {
+    let Some(group) = factors.iter().find_map(|factor| {
+        factor
+            .group
+            .as_ref()
+            .map(|member| Arc::clone(&member.binding))
+    }) else {
+        return Ok(None);
+    };
+    // 有组成员在前，独立成员保留调用方的相对顺序。
+    factors.sort_by_key(|factor| {
+        factor
+            .group
+            .as_ref()
+            .map_or(usize::MAX, |member| member.position)
+    });
+    let actual = factors.iter().filter_map(|factor| {
+        factor
+            .group_fingerprint()
+            .map(|fingerprint| (fingerprint, factor.name()))
+    });
+    let expected = group
+        .members
+        .iter()
+        .map(|name| (group.fingerprint.as_str(), name.as_str()));
+    if !actual.eq(expected) {
+        return Err(error("TRADING_FACTOR_GROUP_MEMBERS"));
+    }
+    Ok(Some(group.fingerprint.clone()))
 }
 
 #[derive(Clone, Debug)]
@@ -354,6 +435,7 @@ impl BarOutcome {
 pub struct TradingEngine {
     instruments: Vec<OnlyInstrumentId>,
     factors: Vec<BoundFactor>,
+    factor_group: Option<String>,
     timestamp: Option<OnlyTimestamp>,
     events: u64,
     submission_failed: bool,
@@ -369,7 +451,7 @@ impl TradingEngine {
 
     fn with_factors(
         mut instruments: Vec<OnlyInstrumentId>,
-        factors: Vec<NamedFactorExpr>,
+        mut factors: Vec<NamedFactorExpr>,
     ) -> Result<Self> {
         if instruments.is_empty() {
             return Err(error("TRADING_NO_INSTRUMENTS"));
@@ -378,6 +460,7 @@ impl TradingEngine {
         if instruments.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(error("TRADING_DUPLICATE_INSTRUMENT"));
         }
+        let factor_group = order_factor_group(&mut factors)?;
         let mut seen = BTreeSet::new();
         let mut bound = Vec::with_capacity(factors.len());
         for factor in factors {
@@ -394,6 +477,7 @@ impl TradingEngine {
         Ok(Self {
             instruments,
             factors: bound,
+            factor_group,
             timestamp: None,
             events: 0,
             submission_failed: false,
@@ -618,71 +702,6 @@ impl TradingEngine {
                 error,
             })?;
         }
-        Ok(())
-    }
-
-    /// 恢复所需的最小内核状态：标的集合、因子身份与布局、各因子算子滚动状态、最后事件时间。
-    /// 账户与外部事实的恢复和对账由执行端口的持久化事实负责。
-    pub fn checkpoint(&self) -> Value {
-        json!({
-            "schema_version": 1,
-            "instruments": self.instruments.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            "timestamp": self.timestamp.as_ref().map(OnlyDomainModel::to_record),
-            "events": self.events(),
-            "factors": self.factors.iter().map(|factor| json!({
-                "name": factor.name,
-                "fingerprint": factor.expr.fingerprint(),
-                "layout": factor.executor.layout(),
-                "state": factor.executor.state_record(),
-            })).collect::<Vec<_>>(),
-        })
-    }
-
-    pub fn restore_checkpoint(&mut self, record: &Value) -> Result<()> {
-        if record["schema_version"] != 1
-            || record["factors"].as_array().map(Vec::len) != Some(self.factors.len())
-        {
-            return Err(error("TRADING_CHECKPOINT_INVALID"));
-        }
-        let instruments = record["instruments"]
-            .as_array()
-            .filter(|items| items.len() == self.instruments.len())
-            .ok_or_else(|| error("TRADING_CHECKPOINT_INVALID"))?;
-        for (stored, declared) in instruments.iter().zip(&self.instruments) {
-            if stored.as_str() != Some(declared.to_string().as_str()) {
-                return Err(error("TRADING_CHECKPOINT_BINDING"));
-            }
-        }
-        let events = record["events"]
-            .as_u64()
-            .ok_or_else(|| error("TRADING_CHECKPOINT_INVALID"))?;
-        let timestamp = match (events, record.get("timestamp")) {
-            (0, Some(Value::Null)) => None,
-            (1.., Some(value)) if !value.is_null() => {
-                Some(OnlyTimestamp::from_record(value).map_err(boundary)?)
-            }
-            _ => return Err(error("TRADING_CHECKPOINT_INVALID")),
-        };
-        let mut restored = self.factors.clone();
-        for (factor, stored) in restored.iter_mut().zip(
-            record["factors"]
-                .as_array()
-                .ok_or_else(|| error("TRADING_CHECKPOINT_INVALID"))?,
-        ) {
-            if stored["name"].as_str() != Some(factor.name.as_str())
-                || stored["fingerprint"].as_str() != Some(factor.expr.fingerprint())
-                || stored["layout"].as_str() != Some(factor.executor.layout())
-            {
-                return Err(error("TRADING_CHECKPOINT_BINDING"));
-            }
-            factor.executor.restore_record(&stored["state"])?;
-            if factor.executor.step_count() != events {
-                return Err(error("TRADING_CHECKPOINT_BINDING"));
-            }
-        }
-        self.factors = restored;
-        self.timestamp = timestamp;
-        self.events = events;
         Ok(())
     }
 }

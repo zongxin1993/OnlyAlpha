@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macd",
+  "name": "macd_dead_cross",
+  "description": "MACD 死叉。前一根柱值大于或等于零，当前柱值小于零时输出 1。两根柱值均有效且未触发时输出 0，缺值时输出空值。",
+  "expression": "#bar < 0 && Ref(#bar, 1) >= 0"
+}

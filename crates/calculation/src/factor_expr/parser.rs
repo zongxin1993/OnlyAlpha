@@ -35,6 +35,8 @@ pub(crate) enum UnaryOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Expr {
     Field(String),
+    Parameter(String),
+    Definition(String),
     Number {
         raw: String,
         value: Decimal,
@@ -57,6 +59,8 @@ pub(crate) enum Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
     Field(String),
+    Parameter(String),
+    Definition(String),
     Ident(String),
     Number(String),
     Plus,
@@ -78,7 +82,7 @@ enum Token {
     Eof,
 }
 
-fn tokenize(source: &str) -> Result<Vec<Token>> {
+fn tokenize(source: &str, group_references: bool) -> Result<Vec<Token>> {
     if source.is_empty() {
         return Err(err("FACTOR_EXPR_EMPTY_EXPRESSION"));
     }
@@ -174,7 +178,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>> {
                     return Err(err("FACTOR_EXPR_SYNTAX_TOKEN"));
                 }
             }
-            b'$' => {
+            b'$' | b':' | b'#' if b == b'$' || group_references => {
                 i += 1;
                 let start = i;
                 if i >= bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
@@ -187,7 +191,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>> {
                 if name.len() > MAX_IDENT_LEN {
                     return Err(err("FACTOR_EXPR_INVALID_FIELD"));
                 }
-                tokens.push(Token::Field(name.to_owned()));
+                tokens.push(match b {
+                    b':' => Token::Parameter(name.to_owned()),
+                    b'#' => Token::Definition(name.to_owned()),
+                    _ => Token::Field(name.to_owned()),
+                });
             }
             b'0'..=b'9' => {
                 let start = i;
@@ -396,6 +404,8 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr> {
         match self.bump() {
             Token::Field(name) => Ok(Expr::Field(name)),
+            Token::Parameter(name) => Ok(Expr::Parameter(name)),
+            Token::Definition(name) => Ok(Expr::Definition(name)),
             Token::Number(raw) => {
                 let value = parse_decimal(&raw)?;
                 Ok(Expr::Number { raw, value })
@@ -454,7 +464,15 @@ impl Parser {
 }
 
 pub(crate) fn parse(source: &str) -> Result<Expr> {
-    let tokens = tokenize(source)?;
+    parse_with_references(source, false)
+}
+
+pub(super) fn parse_group_expression(source: &str) -> Result<Expr> {
+    parse_with_references(source, true)
+}
+
+fn parse_with_references(source: &str, group_references: bool) -> Result<Expr> {
+    let tokens = tokenize(source, group_references)?;
     let mut parser = Parser::new(tokens);
     let expr = parser.parse_expr()?;
     if *parser.peek() != Token::Eof {

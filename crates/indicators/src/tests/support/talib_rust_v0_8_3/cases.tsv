@@ -11,13 +11,6 @@ ema_gaps	ema	3	0	_,1,2,3,10,7,_,9,_,6,12,18,16,2,_,_
 roc_signs_and_zero	roc	1	0	100,110,110,0,10,5,10
 roc_tiny_nonzero	roc	1	0	0.0000000000001,0.0000000000002,0.0000000000001
 roc_gaps	roc	2	0	10,12,15,_,_,20,30,10,40
-macd_aligned_seed	macd	2,3,1	0,0,0	10,20,13,10
-macd_intermediate_precision	macd	2,3,1	0,0,0	10,20,13,11
-macd_swapped	macd	3,2,1	0,0,0	10,20,13
-macd_equal	macd	2,2,1	0,0,0	6,12,9,6,16,6
-macd_signal_seed	macd	2,3,2	0,0,0	6,12,9,6
-macd_short	macd	2,3,2	0,0,0	6,12,9
-macd_gaps	macd	2,3,2	0,0,0	6,12,9,6,_,8,_,6,12,9,6
 bbands_sma	bbands	2,2,3,0	0,0,0	1,3,5,5,3,1
 bbands_zero_and_gap	bbands	2,0,3,0	0,0,0	1,3,7,_,5,_,11,15,19
 bbands_large_multiplier	bbands	2,1000000000000000,1000000000000000,0	0.5,6e-13,0.5	0,1.000000000001

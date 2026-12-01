@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "macd",
+  "name": "macd_dea",
+  "description": "MACD 信号线，为 DIF 按信号周期计算的指数移动平均。",
+  "expression": "#dea"
+}

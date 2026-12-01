@@ -1503,6 +1503,7 @@ version = "0.11.1"
 dependencies = [
  "bigdecimal",
  "criterion",
+ "onlyalpha-metadata-json",
  "onlyalpha-operators",
  "serde_json",
  "sha2 0.11.1",
