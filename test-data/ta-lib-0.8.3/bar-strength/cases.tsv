@@ -1,0 +1,13 @@
+# id	function	parameters	start	input columns (OHLC for BOP, HLC for IBS)
+bop_signed_and_flat	bop	-	0	8,7,6,5,2;10,9,8,5,1;6,5,4,5,2;10,5,6,5,1
+ibs_boundaries_and_flat	ibs	-	0	10,9,8,5,1;6,5,4,5,2;10,5,6,5,1
+bop_narrow_exact	bop	-	0	1000000000000.00390625;1000000000000.015625;1000000000000;1000000000000.01171875
+ibs_narrow_exact	ibs	-	0	1000000000000.015625;1000000000000;1000000000000.01171875
+bop_missing_operands	bop	-	0	NaN,NaN,5,5,5,5;5,6,NaN,5,6,6;5,5,4,NaN,5,5;5,5,5,5,NaN,5
+ibs_missing_operands	ibs	-	0	5,6,NaN,5,6,6;5,5,4,NaN,5,5;NaN,NaN,5,5,NaN,5
+bop_nonzero_start	bop	-	2	8,7,6,5,2;10,9,8,5,1;6,5,4,5,2;10,5,6,5,1
+ibs_nonzero_start	ibs	-	2	10,9,8,5,1;6,5,4,5,2;10,5,6,5,1
+bop_quote_collision	bop	-	0	1000000000000;1000000000000.00001;1000000000000;1000000000000.00001
+ibs_quote_collision	ibs	-	0	1000000000000.00001;1000000000000;1000000000000.00001
+bop_repeating_quotients	bop	-	0	0,0;3,3;0,0;1,2
+ibs_repeating_quotients	ibs	-	0	3,3;0,0;1,2

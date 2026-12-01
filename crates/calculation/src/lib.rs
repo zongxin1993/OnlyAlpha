@@ -34,6 +34,10 @@ pub use state::{
 mod average_true_range_reference;
 
 #[cfg(test)]
+#[path = "tests/bar_strength_reference.rs"]
+mod bar_strength_reference;
+
+#[cfg(test)]
 #[path = "tests/factor_assets.rs"]
 mod factor_assets;
 

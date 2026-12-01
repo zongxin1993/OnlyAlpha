@@ -1,0 +1,11 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "ibs",
+  "description": "K 线内部强弱。用当根收盘价与最低价之差除以最高价与最低价之差。最高价不大于最低价时返回 0.5。",
+  "precision": "q28",
+  "definitions": {
+    "range": "$high - $low"
+  },
+  "expression": "Where(#range > 0, ($close - $low) / #range, 0.5)"
+}
