@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "kc",
+  "name": "kc_lower",
+  "description": "肯特纳通道下轨。典型价格的指数均线减去指定倍数的平均真实波幅。",
+  "expression": "Scale(#width, -1) + #centre"
+}

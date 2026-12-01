@@ -78,6 +78,10 @@ mod factor_outputs;
 mod ichimoku_reference;
 
 #[cfg(test)]
+#[path = "tests/kc_reference.rs"]
+mod kc_reference;
+
+#[cfg(test)]
 #[path = "tests/lagged_momentum_reference.rs"]
 mod lagged_momentum_reference;
 #[cfg(test)]

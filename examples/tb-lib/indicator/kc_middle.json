@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "kc",
+  "name": "kc_middle",
+  "description": "肯特纳通道中轨。取典型价格的指数均线，等平均真实波幅同时就绪后输出。",
+  "expression": "#centre"
+}

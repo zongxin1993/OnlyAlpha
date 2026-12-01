@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "group": "kc",
+  "name": "kc_upper",
+  "description": "肯特纳通道上轨。典型价格的指数均线加上指定倍数的平均真实波幅。",
+  "expression": "#width + #centre"
+}
