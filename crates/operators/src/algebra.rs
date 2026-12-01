@@ -22,6 +22,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 mod builtin;
 #[path = "incremental/mod.rs"]
 mod incremental;
+use builtin::delay::DelayHistory;
 use incremental::{Incremental, Update as IncrementalUpdate};
 
 const PRECISION: u64 = 28;
@@ -291,6 +292,9 @@ impl Kernel {
     }
 
     pub fn vector_work(&self, rows: usize) -> usize {
+        if self.is_composition_delay() {
+            return builtin::delay::vector_work(rows);
+        }
         if self.operator == Operator::GaussianWeightedMean {
             let period = self.history_limit();
             return rows
@@ -305,6 +309,10 @@ impl Kernel {
             return rows.saturating_mul(self.operator.input_count() + queue_work);
         }
         rows.saturating_mul(self.work_per_row())
+    }
+
+    fn is_composition_delay(&self) -> bool {
+        self.intermediate && self.operator == Operator::Delay
     }
 
     fn window_work(&self) -> usize {
@@ -768,6 +776,7 @@ impl RecurrenceState {
 pub struct Stream {
     kernel: Kernel,
     columns: Columns,
+    delay: Option<DelayHistory>,
     recurrence: Option<RecurrenceState>,
     incremental: Option<Incremental>,
     incremental_steps: u64,
@@ -775,6 +784,7 @@ pub struct Stream {
 
 enum StreamUpdate {
     Legacy(Box<Stream>),
+    Delay(Cell),
     Incremental(IncrementalUpdate, u64),
 }
 
@@ -794,6 +804,12 @@ impl PreparedStep<'_> {
     pub fn commit(self) -> Cell {
         match self.update {
             StreamUpdate::Legacy(candidate) => *self.stream = *candidate,
+            StreamUpdate::Delay(cell) => self
+                .stream
+                .delay
+                .as_mut()
+                .expect("prepared delay step")
+                .push(cell),
             StreamUpdate::Incremental(update, steps) => {
                 self.stream
                     .incremental
@@ -814,10 +830,14 @@ impl Stream {
         }
         let recurrence = RecurrenceState::new(&kernel);
         let incremental = Incremental::new(&kernel)?;
+        let delay = kernel
+            .is_composition_delay()
+            .then(|| DelayHistory::new(kernel.parameters.period.expect("validated lag").get()));
         let columns = vec![Vec::new(); kernel.operator.input_count()];
         Ok(Self {
             kernel,
             columns,
+            delay,
             recurrence,
             incremental,
             incremental_steps: 0,
@@ -834,6 +854,8 @@ impl Stream {
             columns
         } else if let Some(recurrence) = &self.recurrence {
             recurrence.to_columns()
+        } else if let Some(delay) = &self.delay {
+            vec![delay.checkpoint()]
         } else {
             self.columns.clone()
         }
@@ -870,7 +892,11 @@ impl Stream {
         if n > 0 {
             self.kernel.at(&candidate, n - 1)?;
         }
-        self.columns = candidate;
+        if let Some(delay) = &mut self.delay {
+            delay.restore(candidate.pop().expect("validated delay column"));
+        } else {
+            self.columns = candidate;
+        }
         Ok(())
     }
     pub fn validate_step_count(&self, step_count: u64) -> Result<()> {
@@ -885,7 +911,11 @@ impl Stream {
             return recurrence.validate_step_count(step_count);
         }
         let expected = step_count.min(self.kernel.history_limit() as u64);
-        if self.columns[0].len() as u64 != expected {
+        let len = self
+            .delay
+            .as_ref()
+            .map_or(self.columns[0].len(), DelayHistory::len);
+        if len as u64 != expected {
             return Err(Error::InvalidInputs);
         }
         Ok(())
@@ -901,7 +931,9 @@ impl Stream {
         for v in values.iter().flatten() {
             self.kernel.validate_cell(v)?;
         }
-        let (output, update) = if let Some(state) = &self.incremental {
+        let (output, update) = if let Some(delay) = &self.delay {
+            (delay.value(), StreamUpdate::Delay(values[0].clone()))
+        } else if let Some(state) = &self.incremental {
             let next = self
                 .incremental_steps
                 .checked_add(1)

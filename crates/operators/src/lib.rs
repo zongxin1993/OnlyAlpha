@@ -21,5 +21,9 @@ pub mod execution;
 pub mod registry;
 
 #[cfg(test)]
+#[path = "tests/delay_history.rs"]
+mod delay_history;
+
+#[cfg(test)]
 #[path = "tests/talib_operator_tests.rs"]
 mod talib_operator_tests;
