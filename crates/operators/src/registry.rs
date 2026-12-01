@@ -112,7 +112,7 @@ const fn spec(
     }
 }
 
-pub static REGISTRY: [OpSpec; 60] = [
+pub static REGISTRY: [OpSpec; 62] = [
     spec(
         "exact_rolling_std",
         Operator::ExactRollingStd,
@@ -592,6 +592,22 @@ pub static REGISTRY: [OpSpec; 60] = [
         ParameterKind::None,
         ExecutionShape::TimeSeries,
         WarmupRule::Current,
+    ),
+    spec(
+        "rolling_min_age",
+        Operator::RollingMinAge,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Lag,
+    ),
+    spec(
+        "rolling_max_age",
+        Operator::RollingMaxAge,
+        1,
+        ParameterKind::Period,
+        ExecutionShape::TimeSeries,
+        WarmupRule::Lag,
     ),
 ];
 

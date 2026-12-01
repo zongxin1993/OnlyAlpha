@@ -1,6 +1,8 @@
 use std::num::NonZeroUsize;
 
-use crate::algebra::{Decimal, Error, Kernel, MAX_WINDOW_WORK, Operator, Parameters, Stream};
+use crate::algebra::{
+    Decimal, Error, Kernel, MAX_WINDOW, MAX_WINDOW_WORK, Operator, Parameters, Stream,
+};
 use crate::execution::{EventKernel, VectorKernel};
 
 type Cell = Option<Decimal>;
@@ -88,6 +90,46 @@ fn trigonometric_and_root_operators_certify_both_execution_modes() {
         Err(Error::NumericFailure)
     );
     assert_eq!(event.checkpoint(), checkpoint);
+}
+
+#[test]
+fn extreme_age_counts_from_the_latest_tie_and_preserves_the_current_slot() {
+    certify(
+        kernel(Operator::RollingMaxAge, 2),
+        &["6 6 3 5 5 _ 7 8 7 7"],
+        "_ _ 1 2 0 _ _ _ 1 2",
+    );
+    certify(
+        kernel(Operator::RollingMinAge, 2),
+        &["6 4 4 5 5 _ 7 8 7 7"],
+        "_ _ 0 1 2 _ _ _ 0 0",
+    );
+}
+
+#[test]
+fn extreme_age_restores_the_full_window_at_the_maximum_lookback() {
+    let kernel = kernel(Operator::RollingMaxAge, MAX_WINDOW);
+    let mut event = Stream::new(kernel.clone()).unwrap();
+    for i in 0..MAX_WINDOW {
+        let value = i == 0;
+        assert_eq!(
+            EventKernel::step(&mut event, &[Some(i64::from(value).into())]).unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        EventKernel::step(&mut event, &[Some(0.into())]).unwrap(),
+        Some(Decimal::from(MAX_WINDOW as u64))
+    );
+    let checkpoint = EventKernel::capture_state(&event);
+    let mut restored = Stream::new(kernel).unwrap();
+    EventKernel::restore_state(&mut restored, checkpoint).unwrap();
+    restored.validate_step_count(MAX_WINDOW as u64 + 1).unwrap();
+    assert_eq!(
+        EventKernel::step(&mut restored, &[Some(0.into())]).unwrap(),
+        Some(0.into())
+    );
+    assert_eq!(EventKernel::step(&mut restored, &[None]).unwrap(), None);
 }
 
 #[test]

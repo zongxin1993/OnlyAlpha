@@ -48,6 +48,8 @@ impl ExtremaWindow {
         let supersedes = match self.operator {
             Operator::RollingMin => builtin::rolling_min::supersedes,
             Operator::RollingMax => builtin::rolling_max::supersedes,
+            Operator::RollingMinAge => builtin::rolling_min_age::supersedes,
+            Operator::RollingMaxAge => builtin::rolling_max_age::supersedes,
             _ => unreachable!("rolling extrema"),
         };
         let remove_tail = self
@@ -58,10 +60,21 @@ impl ExtremaWindow {
             .count();
         let output = if self.values.len() + 1 < self.period {
             None
-        } else if first + remove_tail == self.candidates.len() {
-            Some(value.clone())
         } else {
-            Some(self.candidates[first].1.clone())
+            let (slot, selected) = if first + remove_tail == self.candidates.len() {
+                (self.next_slot, value)
+            } else {
+                let (slot, selected) = &self.candidates[first];
+                (*slot, selected)
+            };
+            let result = match self.operator {
+                Operator::RollingMinAge | Operator::RollingMaxAge => {
+                    let age = (self.next_slot + self.period - slot) % self.period;
+                    Decimal::from(age as u64)
+                }
+                _ => selected.clone(),
+            };
+            Some(result)
         };
         (
             output,

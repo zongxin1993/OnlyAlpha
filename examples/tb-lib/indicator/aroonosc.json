@@ -1,0 +1,20 @@
+{
+  "factor_set": "onlyalpha.talib.indicators",
+  "factor_set_version": "1",
+  "name": "aroonosc",
+  "description": "阿隆振荡器。阿隆上轨减去下轨的结果，范围为 −100 至 100。",
+  "precision": "q28",
+  "parameters": {
+    "period": {
+      "type": "integer",
+      "default": 14,
+      "minimum": 2,
+      "maximum": 100000
+    }
+  },
+  "definitions": {
+    "high_age": "RollingMaxAge($high, :period)",
+    "low_age": "RollingMinAge($low, :period)"
+  },
+  "expression": "100 * (#low_age - #high_age) / :period"
+}

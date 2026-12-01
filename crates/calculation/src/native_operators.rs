@@ -10,7 +10,7 @@ use onlyalpha_operators::algebra::{
 pub use onlyalpha_operators::registry::SEMANTIC_VERSION;
 use onlyalpha_operators::registry::{OpSpec, StateCapability};
 use serde_json::{Map, Value, json};
-use std::{num::NonZeroUsize, str::FromStr};
+use std::{collections::VecDeque, num::NonZeroUsize, str::FromStr};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "NATIVE_OPERATOR_CALCULATION_INVALID";
@@ -391,9 +391,33 @@ impl OperatorCalculation {
         )
     }
     pub fn stream(&self) -> Result<OperatorStream> {
+        let checkpoint_budget = match self.kernel.operator() {
+            Operator::RollingMinAge | Operator::RollingMaxAge => {
+                let capacity = self.kernel.history_limit();
+                let header = self.checkpoint_record(json!({
+                    "value": [u64::MAX.to_string(), capacity.to_string()]
+                }));
+                Some(CheckpointWindowBudget {
+                    capacity,
+                    limit: WORK.checked_sub(header.to_string().len()).ok_or(INVALID)?,
+                    bytes: 0,
+                    entries: VecDeque::new(),
+                })
+            }
+            _ => None,
+        };
         Ok(OperatorStream {
             calculation: self.clone(),
             stream: Stream::new(self.kernel.clone()).map_err(|_| INVALID)?,
+            checkpoint_budget,
+        })
+    }
+
+    fn checkpoint_record(&self, windows: Value) -> Value {
+        json!({
+            "schema_version":1,
+            "definition_fingerprint":self.definition.fingerprint(),
+            "windows":windows
         })
     }
     /// 宿主负责核实工件字节，清单绑定该工件与算子入口。
@@ -419,9 +443,50 @@ impl OperatorCalculation {
 }
 
 #[derive(Clone, Debug)]
+struct CheckpointWindowBudget {
+    capacity: usize,
+    limit: usize,
+    bytes: usize,
+    entries: VecDeque<usize>,
+}
+
+impl CheckpointWindowBudget {
+    fn candidate(&self, value: Option<&Decimal>) -> Result<usize> {
+        let Some(value) = value else {
+            return Ok(0);
+        };
+        // Plain decimals need just two quotes and the comma after each header or value.
+        let bytes = value.to_plain_string().len() + 3;
+        let expired = if self.entries.len() == self.capacity {
+            self.entries.front().copied().unwrap_or_default()
+        } else {
+            0
+        };
+        if self.bytes - expired + bytes > self.limit {
+            return Err(INVALID);
+        }
+        Ok(bytes)
+    }
+
+    fn commit(&mut self, bytes: usize) {
+        if bytes == 0 {
+            self.entries.clear();
+            self.bytes = 0;
+            return;
+        }
+        if self.entries.len() == self.capacity {
+            self.bytes -= self.entries.pop_front().expect("full checkpoint window");
+        }
+        self.entries.push_back(bytes);
+        self.bytes += bytes;
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct OperatorStream {
     calculation: OperatorCalculation,
     stream: Stream,
+    checkpoint_budget: Option<CheckpointWindowBudget>,
 }
 impl OperatorStream {
     pub fn push(&mut self, inputs: &Value) -> Result<Value> {
@@ -430,7 +495,15 @@ impl OperatorStream {
             .into_iter()
             .map(|mut c| c.remove(0))
             .collect::<Vec<_>>();
+        let bytes = self
+            .checkpoint_budget
+            .as_ref()
+            .map(|budget| budget.candidate(values[0].as_ref()))
+            .transpose()?;
         let value = self.stream.push(&values).map_err(|_| INVALID)?;
+        if let Some((budget, bytes)) = self.checkpoint_budget.as_mut().zip(bytes) {
+            budget.commit(bytes);
+        }
         Ok(json!({(output_name(self.calculation.kernel.operator())):encoded(&value)}))
     }
     pub fn checkpoint(&self) -> Result<Value> {
@@ -447,7 +520,7 @@ impl OperatorStream {
                 json!(values.iter().map(encoded).collect::<Vec<_>>()),
             );
         }
-        let record = json!({"schema_version":1,"definition_fingerprint":self.calculation.definition.fingerprint(),"windows":windows});
+        let record = self.calculation.checkpoint_record(Value::Object(windows));
         bounded(&record)?;
         Ok(record)
     }
@@ -467,6 +540,11 @@ impl OperatorStream {
             .calculation
             .input_columns(&checkpoint["windows"], true)?;
         let mut candidate = self.calculation.stream()?;
+        if let Some(budget) = &mut candidate.checkpoint_budget {
+            for value in columns[0].iter().skip(2) {
+                budget.commit(budget.candidate(value.as_ref())?);
+            }
+        }
         candidate.stream.restore(columns).map_err(|_| INVALID)?;
         Ok(candidate)
     }
@@ -621,7 +699,7 @@ mod tests {
         let artifact = ImplementationArtifact::new("lib/adapter", &image).unwrap();
         let changed = ImplementationArtifact::new("lib/adapter", &"b".repeat(64)).unwrap();
         let all = calculations().unwrap();
-        assert_eq!(all.len(), 60);
+        assert_eq!(all.len(), 62);
         assert_eq!(
             all.iter()
                 .filter(|c| c.state_capability() == "STATELESS")
@@ -632,7 +710,7 @@ mod tests {
             all.iter()
                 .filter(|c| c.state_capability() == "CHECKPOINTABLE")
                 .count(),
-            39
+            41
         );
         assert_eq!(
             all.iter()
@@ -662,10 +740,10 @@ mod tests {
         }
         let resources = json!([{"relative_path":"lib/adapter","byte_sha256":image}]);
         let manifests = implementation_manifests(&artifact).unwrap();
-        assert_eq!(manifests.len(), 113);
+        assert_eq!(manifests.len(), 117);
         assert!(manifests.iter().all(|row| row["resources"] == resources));
         let catalog = catalog_rows(&artifact).unwrap();
-        assert_eq!(catalog.len(), 113);
+        assert_eq!(catalog.len(), 117);
         assert!(
             catalog
                 .iter()
@@ -826,7 +904,7 @@ mod tests {
             json!({"schema_version":1,"provider_id":"onlyalpha.operator.library","provider_version":"8","kind":"OPERATOR","source":{"kind":"DISTRIBUTION","distribution_name":"sample-host","distribution_version":"0.9.0"}})
         );
         let calculations = provider["calculations"].as_array().unwrap();
-        assert_eq!(calculations.len(), 113);
+        assert_eq!(calculations.len(), 117);
         for (name, input, output) in [
             ("sin_pi", "0.5", "1.000000000000"),
             ("sqrt", "4", "2.000000000000"),
@@ -944,6 +1022,43 @@ mod tests {
         assert!(c.evaluate(&json!({"value":"1E+999999999"})).is_err());
         assert!(c.evaluate(&json!({"value":"1","extra":null})).is_err());
     }
+    #[test]
+    fn extreme_age_rejects_an_unrecoverable_native_window_before_commit() {
+        let calculation = resolve(
+            "rolling_max_age",
+            json!({"period":{"type":"INTEGER","value":100000}}),
+        );
+        let mut stream = calculation.stream().unwrap();
+        let input = json!({"value":"1e-90"});
+        let capacity = calculation.kernel.history_limit();
+        let budget = stream.checkpoint_budget.as_ref().unwrap();
+        let accepted = budget.limit / (92 + 3);
+        assert!(accepted < capacity);
+        for _ in 0..accepted {
+            assert_eq!(stream.push(&input).unwrap()["value"], Value::Null);
+        }
+        let checkpoint = stream.checkpoint().unwrap();
+        assert_eq!(stream.push(&input), Err(INVALID));
+        stream.validate_step_count(accepted as u64).unwrap();
+        assert_eq!(stream.checkpoint().unwrap(), checkpoint);
+
+        let mut restored = calculation
+            .stream()
+            .unwrap()
+            .restored_candidate(&checkpoint)
+            .unwrap();
+        assert_eq!(restored.push(&input), Err(INVALID));
+        assert_eq!(restored.checkpoint().unwrap(), checkpoint);
+        assert_eq!(
+            restored.push(&json!({"value":null})).unwrap()["value"],
+            Value::Null
+        );
+        assert_eq!(restored.push(&input).unwrap()["value"], Value::Null);
+        restored.validate_step_count(accepted as u64 + 2).unwrap();
+        let saved = restored.checkpoint().unwrap();
+        assert_eq!(saved["windows"]["value"].as_array().unwrap().len(), 3);
+    }
+
     #[test]
     fn stream_batch_and_original_checkpoint_recovery_agree() {
         let c = resolve(
