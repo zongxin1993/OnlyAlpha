@@ -38,6 +38,9 @@ impl OnlyDecimal {
     pub fn fractional_precision(&self) -> i64 {
         self.number.as_bigint_and_exponent().1.max(0)
     }
+    pub(crate) fn coefficient_bits(&self) -> u64 {
+        self.number.as_bigint_and_scale().0.bits()
+    }
     pub fn to_bounded_plain_string(&self, precision: u64, max_scale: i64) -> Option<String> {
         let normalized = self.number.normalized();
         let (_, scale) = normalized.as_bigint_and_exponent();
@@ -47,9 +50,13 @@ impl OnlyDecimal {
         (scale <= max_scale && digits <= precision).then(|| normalized.to_plain_string())
     }
     fn result(number: BigDecimal, negative_zero: bool) -> Result<Self, OnlyDomainError> {
-        let (coefficient, scale) = number.as_bigint_and_exponent();
-        let adjusted = coefficient.abs().to_str_radix(10).len() as i64 - scale - 1;
-        if !(-MAX_EMAX..=-MIN_ETINY).contains(&scale) || adjusted > MAX_EMAX {
+        let (coefficient, scale) = number.as_bigint_and_scale();
+        if !(-MAX_EMAX..=-MIN_ETINY).contains(&scale) {
+            return Err(invalid("decimal result outside the canonical range"));
+        }
+        let digits = coefficient.magnitude().to_str_radix(10).len() as i128;
+        let adjusted = digits - i128::from(scale) - 1;
+        if adjusted > i128::from(MAX_EMAX) {
             return Err(invalid("decimal result outside the canonical range"));
         }
         Ok(Self {

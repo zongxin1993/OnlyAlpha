@@ -6,7 +6,7 @@ compile_error!("WASM 客体使用 onlyalpha-json 时必须关闭默认 schema fe
 pub use serde_json::{Map, Number, Value, json};
 mod encode;
 mod parse;
-pub use encode::{encode, encode_without_root_member};
+pub use encode::{check_encoding_limits, encode, encode_without_root_member};
 pub use parse::{
     parse, parse_value, parse_value_with_work_limit, parse_with_work_limit, raw_object_fields,
 };

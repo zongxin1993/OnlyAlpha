@@ -20,6 +20,8 @@
 
 `encode` 接收 JSON 值和限制，递归排序对象键，保持数组顺序，输出紧凑 UTF-8。失败不返回部分文档；该表示不自动成为任何业务身份。
 
+`check_encoding_limits` 检查同一套结构与输出限额，适合需要保留 Value 供后续组合的调用方。检查计算紧凑编码的实际字节数，无须保留输出缓冲。
+
 `encode_without_root_member` 接收 JSON 对象，按相同规则编码并略过指定的顶层成员。各项编码限额只计算保留的内容，嵌套同名成员照常编码。
 
 宿主 `SchemaCatalog::compile` 接收显式 `SchemaResource` 集合和 `SchemaLimits`，预编译固定目录。`validate` 只检查已有值的当前结构；`parse_and_validate` 先严格解析，再按调用方指定的精确 ID 校验。对象 schema 声明 Draft 2020-12；不自动下载缺失引用，不使用 latest，不填 default，不强制转换类型。已解析值的校验不能追溯此前被丢弃的重复键。

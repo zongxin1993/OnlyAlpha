@@ -213,8 +213,20 @@ fn encoding_sorts_nested_keys_preserves_types_and_returns_no_partial_result() {
     let mut cap = limits();
     cap.max_output_bytes = expected.len();
     assert!(encode(value.value(), &cap).is_ok());
+    assert_eq!(check_encoding_limits(value.value(), &cap), Ok(()));
     cap.max_output_bytes -= 1;
     assert_eq!(encode(value.value(), &cap), Err(JsonError::ResourceLimit));
+    assert_eq!(
+        check_encoding_limits(value.value(), &cap),
+        Err(JsonError::ResourceLimit)
+    );
+
+    cap.max_output_bytes = expected.len();
+    cap.max_depth = 1;
+    assert_eq!(
+        check_encoding_limits(value.value(), &cap),
+        Err(JsonError::ResourceLimit)
+    );
 }
 
 #[test]
