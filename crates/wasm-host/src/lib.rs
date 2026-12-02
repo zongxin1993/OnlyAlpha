@@ -45,6 +45,7 @@ pub use strategy_plugin::WasmStrategyPlugin;
 #[cfg(test)]
 mod tests {
     mod callback_strategy_tests;
+    mod provider_wit_tests;
     mod sandbox_and_manager_tests;
     mod wit_contract_tests;
 }
