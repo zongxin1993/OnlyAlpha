@@ -4,6 +4,20 @@ use crate::{
 use std::collections::BTreeMap;
 
 const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+const BUNDLED_META_SCHEMAS: [&str; 5] = [
+    DIALECT,
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft-07/schema",
+    "http://json-schema.org/draft-06/schema",
+    "http://json-schema.org/draft-04/schema",
+];
+const META_SCHEMA_IMPORTS: &str = "https://json-schema.invalid/onlyalpha/bundled-meta-schemas";
+
+fn is_bundled_meta_schema(uri: &str) -> bool {
+    BUNDLED_META_SCHEMAS.contains(&uri)
+        || uri.starts_with("https://json-schema.org/draft/2020-12/meta/")
+        || uri.starts_with("https://json-schema.org/draft/2019-09/meta/")
+}
 
 // 目录准入使用标准 schema 导航，不解释 enum/const/default 中的数据。
 fn inspect<'a>(
@@ -11,7 +25,7 @@ fn inspect<'a>(
     base: &jsonschema::Uri<String>,
     root: bool,
     identities: &mut BTreeMap<String, &'a Value>,
-    nodes: &mut Vec<&'a Value>,
+    nodes: &mut Vec<(jsonschema::Uri<String>, &'a Value)>,
 ) -> Result<(), JsonError> {
     if node
         .get("$schema")
@@ -25,10 +39,8 @@ fn inspect<'a>(
         None => base.clone(),
     };
     if current.has_fragment()
-        || current.as_str() == DIALECT
-        || current
-            .as_str()
-            .starts_with("https://json-schema.org/draft/2020-12/meta/")
+        || current.as_str() == META_SCHEMA_IMPORTS
+        || is_bundled_meta_schema(current.as_str())
     {
         return Err(JsonError::SchemaInvalid);
     }
@@ -73,10 +85,10 @@ fn inspect<'a>(
             }
         }
     }
-    nodes.push(node);
     for child in jsonschema::Draft::Draft202012.subresources_of(node) {
         inspect(child, &current, false, identities, nodes)?;
     }
+    nodes.push((current, node));
     Ok(())
 }
 
@@ -150,9 +162,13 @@ impl SchemaCatalog {
                 .normalize();
             inspect(document.value(), &base, true, &mut identities, &mut nodes)?;
         }
+        // 固定版注册表不会为 URN 或仅含 $dynamicRef 的资源自动装配内置元 schema。
+        let meta_imports = BUNDLED_META_SCHEMAS.map(|id| crate::json!({"$ref": id}));
         let mut builder = jsonschema::Registry::new()
             .retrieve_known_draft_meta_schemas(false)
-            .retriever(NoExternal);
+            .retriever(NoExternal)
+            .add(META_SCHEMA_IMPORTS, crate::json!({"allOf": meta_imports}))
+            .map_err(|_| JsonError::SchemaInvalid)?;
         for (id, document) in &documents {
             builder = builder
                 .add(id, document.value().clone())
@@ -170,7 +186,21 @@ impl SchemaCatalog {
                     .dfa_size_limit(limits.max_regex_bytes)
                     .backtrack_limit(limits.max_regex_backtracks),
             );
-        for node in nodes {
+        for (base, node) in nodes {
+            let resolver = registry.resolver(base);
+            for key in ["$ref", "$dynamicRef"] {
+                if let Some(reference) = node.get(key).and_then(Value::as_str) {
+                    // 目录核对静态目标，实际的动态作用域由标准校验器处理。
+                    let resolved = resolver
+                        .lookup(reference)
+                        .map_err(|_| JsonError::SchemaInvalid)?;
+                    if resolved.resolver().base_uri().as_str() == META_SCHEMA_IMPORTS
+                        || !matches!(resolved.contents(), Value::Bool(_) | Value::Object(_))
+                    {
+                        return Err(JsonError::SchemaInvalid);
+                    }
+                }
+            }
             if let Some(format) = node.get("format") {
                 options
                     .build(&crate::json!({"format": format}))
@@ -191,12 +221,20 @@ impl SchemaCatalog {
         let validator = self.validators.get(id).ok_or(JsonError::SchemaMissing)?;
         crate::parse::check_value(value, limits)?;
         crate::encode::check_input_size(value, limits.max_input_bytes)?;
-        if limits.max_errors == 0 {
+        Self::validate_instance(validator, value, limits.max_errors)
+    }
+
+    fn validate_instance(
+        validator: &jsonschema::Validator,
+        value: &Value,
+        max_errors: usize,
+    ) -> Result<(), JsonError> {
+        if max_errors == 0 {
             return Err(JsonError::ResourceLimit);
         }
         let mut errors = validator.iter_errors(value);
         let mut issues = Vec::new();
-        for error in errors.by_ref().take(limits.max_errors) {
+        for error in errors.by_ref().take(max_errors) {
             if let Some(error) = execution_error(error.kind()) {
                 return Err(error);
             }
@@ -227,7 +265,8 @@ impl SchemaCatalog {
         limits: &JsonLimits,
     ) -> Result<Document, JsonError> {
         let document = parse(input, limits)?;
-        self.validate(id, document.value(), limits)?;
+        let validator = self.validators.get(id).ok_or(JsonError::SchemaMissing)?;
+        Self::validate_instance(validator, document.value(), limits.max_errors)?;
         Ok(document)
     }
 }

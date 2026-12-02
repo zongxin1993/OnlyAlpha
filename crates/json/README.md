@@ -18,7 +18,9 @@
 
 宿主 `SchemaCatalog::compile` 接收显式 `SchemaResource` 集合和 `SchemaLimits`，预编译固定目录。`validate` 只检查已有值的当前结构；`parse_and_validate` 先严格解析，再按调用方指定的精确 ID 校验。对象 schema 声明 Draft 2020-12；不自动下载缺失引用，不使用 latest，不填 default，不强制转换类型。已解析值的校验不能追溯此前被丢弃的重复键。
 
-目录准入检查全部标准 schema 节点，包括未引用的 `$defs`，核对方言、强制词汇、format、归一后的 ID 和锚点。`enum`、`const` 和 `default` 中的普通数据保持原义。资源数与总字节限制目录规模，`max_regex_bytes` 分别限制单个正则的编译大小和 DFA 缓存，`max_regex_backtracks` 限制单次匹配的回溯步骤。已有 Value 的输入字节预算按紧凑编码长度计算，包含对象键、转义和结构符号。
+目录准入检查全部标准 schema 节点，包括未引用的 `$defs`，核对方言、强制词汇、format、归一后的 ID、锚点以及 `$ref` 和 `$dynamicRef` 的静态目标。目录保留内置元 schema 的 ID。`enum`、`const` 和 `default` 中的普通数据保持原义。资源数与总字节限制目录规模，`max_regex_bytes` 分别限制单个正则的编译大小和 DFA 缓存，`max_regex_backtracks` 限制单次匹配的回溯步骤。
+
+`parse_and_validate` 按原始输入和数字字面量计算预算。直接校验已有 Value 时，输入字节预算按紧凑编码长度计算，包含对象键、转义和结构符号。
 
 `JsonError` 区分语法、重复键、schema 错误/缺失/不符、资源限制与不可用。错误不输出原始输入值或秘密。资源限制由调用方显式提供，不能转成业务数据确定损坏。
 
