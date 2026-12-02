@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. 负责人已要求按计划推进；具体身份/I/O 契约差异仍先完成对应子任务确认。执行者不得把待取得证据写成已通过。
 
-**Goal:** 建立基于标准 JSON Schema 的统一 Rust JSON 入口，清退旧元数据编码，并在全插件 WASM 消费者迁移后删除 integration-contract。
+**Goal:** 统一 Rust JSON 读写，约束正式对外 JSON 接口的输入输出，清退旧元数据编码，并在全插件 WASM 消费者迁移后删除 integration-contract。
 
 **Architecture:** contracts 持有结构契约；薄 onlyalpha-json 复用 Serde 和标准校验器；业务库拥有语义、事实和身份。wasm-host 统一装载与适配 WASM 插件，保留纯计算隔离与显式 I/O 能力边界。
 
@@ -18,7 +18,7 @@
 - Rust 库模块单测放 `src/tests/` 并保持业务挂载；原 `tests/` 不改分类，不为扩大单测覆盖把功能测试搬入源码。
 - `crates/` 不依赖外层实现；后端/前端不实施；插件改造只在实际消费者迁移所需边界内进行。
 - 固定现有工具链和依赖。引入 jsonschema 前必须完成精确版本、features、许可、传递依赖和精度评估确认。
-- JSON Schema 使用 Draft 2020-12；引用仅在已装配内存目录解析。无默认补值、隐式强制转换和 latest 降级。
+- JSON Schema 只用于正式对外 JSON 输入和输出，采用 Draft 2020-12，引用仅在已装配内存目录解析。内部流转及恢复使用所属模块的类型和领域校验。无默认补值、隐式强制转换和 latest 降级。
 - 当前唯一契约：新旧实现不保留发行兼容别名/reader/fallback。删除以消费者迁移完成为条件，不能先删有效入口。
 - 源码中的临时共存只为依赖顺序，不发布为可选择的两套运行后端；不通过数据重置掩盖新版本失败。
 - 原始日志与独立审查报告留在任务上下文/获准系统，不在仓库新增验收 Authority。每项实现按证据和审查结束后本地提交，不推送。
@@ -66,7 +66,7 @@
 
 ## 任务 3：落地 schema 并迁移普通解析
 
-**Files:** 新建实际消费的 `contracts/json/factor/{asset,group,request}.schema.json`、`contracts/json/plugin/{manifest,configuration,probe}.schema.json`；修改 `crates/calculation/src/factor_expr/{asset,group}.rs`、`composition/{mod,parameters}.rs` 及受影响 Manifest/README；修改下表中网络读取入口。
+**Files:** 根据实际对外 JSON 消费范围维护 `contracts/json/factor/` 和 `contracts/json/plugin/`；修改 `crates/calculation/src/factor_expr/{asset,group}.rs`、`composition/{mod,parameters}.rs` 及受影响 Manifest/README；修改下表中网络读取入口。
 
 | 边界 | 具体文件 |
 |---|---|
@@ -80,7 +80,7 @@
 - [ ] 逐个现有读回契约提取 required、字段类型、范围和扩展字段规则，不从一份成功 fixture 推导全部 schema。因子现有 JSON 示例及参数化变体都在映射范围。
 - [ ] 新增真正的 schema 消费模块单测：单信号、多成员、未知参数、12/12.0/1e1/字符串 12、重复键、非法前视与账户输入。结构成功但业务拒绝的例子必须保留。
 - [ ] 修改读取入口和错误映射，删除无用的先规范化再丢弃输出步骤。保护外部数字对象类型和未知字段策略；不得把 Unavailable 一概映射 Invalid。
-- [ ] 外部响应 schema 按具体对象/数组形状建立，允许现行已接受的扩展字段；无闭合契约的 provider body 保留严格 JSON 与业务解码，不能编造 required 字段放行。
+- [ ] 按实际交换内容决定插件 Manifest、配置和 Probe 是否使用 Schema，记录正式对外的声明及其消费者。外部响应采用 Schema 时，按实际对象或数组形状保留已接受的扩展字段；没有确定结构契约的服务商响应走严格 JSON 解析与业务解码。
 - [ ] 原生声明注册在任务 6 完成前仍由现有有效调用方使用；不在此任务先删 integration-contract 或伪装其已 WASM 化。
 - [ ] 在宿主机运行唯一单测入口。原功能测试只调整必要调用，不执行、不改分类。插件文件的证据限于源码检查。
 
@@ -102,29 +102,29 @@
 
 ## 任务 5：完成其余 Rust JSON 使用面的统一入口
 
-**Files:** 下列库的 Cargo.toml、README 及当前实际使用 `serde_json` 的 `src/**/*.rs`：Domain、Event、Calculation、Strategy、Market Data、Market Data Construction、Order、Risk、Position、Account、StrategyLedger、Fee、Margin、Settlement、Broker、Broker Virtual、Execution、Runtime、Research Statistics、Wasm Host、Observability；Clock/Operators 的 `benches/workload.rs`。schema 原件按实际记录新增于 contracts/json。
+**Files:** 核对 Domain、Event、Calculation、Strategy、Market Data、Market Data Construction、Order、Risk、Position、Account、StrategyLedger、Fee、Margin、Settlement、Broker、Broker Virtual、Execution、Runtime、Research Statistics、Wasm Host、Observability 的现有 JSON 用法，以及 Clock 和 Operators 的基准夹具。按实际调用链确定每批改动范围。
 
 **Interfaces:** 使用任务 2 的公共构造/读写；语义输入仍走原 Manager/apply/from_record/restore。无新业务抽象，无逐 schema 类。
 
-- [ ] 在实施前用 `rg -l 'serde_json' crates/*/src --glob '*.rs'` 固定本批精确文件集合，排除只有模块测试的结果；按库的小批次审查和提交，不一次横扫改写。
-- [ ] 先迁原始 from_str/from_slice/from_reader/to_string/to_vec，再迁 Value/Map/json! 导入。每个正式输入记录映射到所属 schema；不在每次字段访问重验。
+- [ ] 实施前确认每个入口的实际调用方、数据归属和正式用途。区分生产、公开示例、测试和 benchmark，按小批次审查和提交。
+- [ ] 评估并清退缺少实际用途的入口。消除内部文本往返，调用方使用所属模块的类型及校验。保留的 JSON 字节入口使用公共读写能力，Schema 限于正式对外 JSON 输入和输出。
 - [ ] 保持既有摘要的输入字节；若业务记录编码发生变化，回到任务 4 的差异确认，不将本任务作为“纯导入调整”通过。
-- [ ] Event、恢复记录和 JSONL 各选真实模块自测证明输入/输出和错误语义。日志仍不成为正式交易证据，失去诊断输出不改变业务结果。
+- [ ] 对保留的记录和字节入口，通过实际模块自测证明输入、输出和错误语义。清退入口时保留有效的领域与恢复用例。日志仍不成为正式交易证据，失去诊断输出不改变业务结果。
 - [ ] 核对直接依赖和真实编解码位置，业务层不绕开公共入口。不为此新增检查脚本或擅自修改 quality-policy/CI；制度性门禁变更另行授权。
 - [ ] 每批在宿主机运行单测并审查影响范围，通过后本地提交。最后核对全局记录边界清单。本任务的实施与验收范围限于 Rust。
 
 ## 任务 6：定稿全插件 WIT 与宿主核验契约
 
-**Files:** `contracts/wasm/` 的新版本接口、`contracts/json/plugin/`；`docs/plugin-capabilities.md` 的目标映射；`crates/wasm-host/src/{contract,manager,sandbox}.rs` 及新 `manifest.rs`、`configuration.rs`、`probe.rs`；实际签名文件按当前源码组织。
+**Files:** `contracts/wasm/` 的新版本接口；`docs/plugin-capabilities.md` 的目标映射；`crates/wasm-host/src/{contract,manager,sandbox}.rs` 及实际负责声明、配置和 Probe 的文件。若有实际交换的 JSON，按需要维护 `contracts/json/plugin/`。
 
-**Interfaces:** 产出明确的 PluginKind、manifest/schema ID、world/import/export 全签名及冻结执行绑定；不延续双 Registration/Projection。
+**Interfaces:** 产出明确的 PluginKind、正式插件声明、world/import/export 全签名及冻结执行绑定。仅为采用 JSON Schema 的对外声明指定 Schema ID；不延续双 Registration/Projection。
 
 - [ ] 先完成逐功能设计表：现有五个 plugs 工程的每个公开能力，对应输入/输出、WIT world、宿主业务端口、状态/错误、独立用例。A 股 Reference/Compiler/FeePack、Crypto compile/fee/margin 等不能遗漏。
 - [ ] 对数据源历史/实时/临时/Probe、Broker 连接/查询/派发/观察/恢复分别定稿签名。若现有同步端口需调整，提交精确差异并确认，禁止偷偷 block_on 或复制交易循环。
 - [ ] 按设计第 9 节的 source 归属表逐项确定 Budget/Clock/Trust/Recorder/HistoricalDays/Resource/Stream/Factory 及所有请求响应的新公开接口，保留真实消费者需要的能力，不将它们无判断地全放进 manifest。
 - [ ] 调整 ArtifactBinding/CallbackExecutionBinding 的具体映射：保留真实类型的配置与摘要、实际 world、宿主执行版本和预算；不把权限或秘密写成插件身份。
 - [ ] metadata/validate-config 及整个实例化阶段不得获得 I/O。实际元数据、WIT 与 manifest 一致后才能产生执行句柄。
-- [ ] 完成 schema 与签名模块自测设计并通过独立审查；该任务的具体签名设计确认后才实施宿主改动，不以本文代替完整的每个 Provider 接口。
+- [ ] 完成 WIT 签名及保留的对外 JSON 契约自测设计并通过独立审查。宿主内部配置和运行态使用各自类型及领域校验。具体签名设计确认后才实施宿主改动，逐个核对 Provider 接口。
 
 ## 任务 7：实现受限 I/O、交易请求核验与恢复接线
 

@@ -2,7 +2,7 @@
 
 状态：目标方向已由负责人确认并要求按计划推进；依赖版本与宿主校验边界已确认。具体身份和 I/O 接口差异按子任务确认，不表示代码已实现或验收已通过。
 
-本文落实当前会话确定的方向：业务 JSON Schema 统一放在 `contracts/`，Rust 工程使用唯一的公共 JSON 接口，采用标准校验器；插件统一以 WASM 承载，由 `wasm-host` 装载和执行。本文不是第二份验收 Authority。规范顺序仍为 [Constitution](../../../PROJECT_CONSTITUTION.md)、正式架构与契约、已接受 ADR、任务约定。
+正式对外 JSON 输入输出采用独立 JSON Schema 时，原件统一放在 `contracts/json/`。Rust 工程使用唯一的公共 JSON 读写入口。插件统一以 WASM 承载，由 `wasm-host` 装载和执行。本文不是第二份验收 Authority。规范顺序仍为 [Constitution](../../../PROJECT_CONSTITUTION.md)、正式架构与契约、已接受 ADR、任务约定。
 
 ## 1. 目标、范围与约束
 
@@ -50,6 +50,8 @@
 TypeScript、Python 遵循同一契约，但无需依赖 Rust crate；本项目未授权本次修改前端或增加跨语言运行环境。WIT 继续是 WASM 调用边界，JSON Schema 不替代 WIT。
 
 ## 4. Schema 规则
+
+只为实际对外交换的 JSON 输入和输出定义 Schema。先确认契约归属、数据交换方式和消费者。内部执行使用相应类型，内部恢复由状态拥有者检查版本、完整性和领域关系。禁止在模块或 crate 间流转、状态机、内部检查点和身份编码上使用 JSON Schema。
 
 采用 JSON Schema Draft 2020-12。`$schema` 表示规范方言；`$id` 表示具体结构契约，二者与发行版本、事实身份、策略版本相互独立。
 
@@ -120,8 +122,8 @@ pub fn encode(value: &Value, limits: &JsonLimits) -> Result<Vec<u8>, JsonError>;
 1. 先核对输入字节限制，再以 Serde 的维护解析能力和小型 Visitor 执行重复键检查。禁止使用普通 `Value` 解析把重复键覆盖后才检查。
 2. 对所有嵌套对象检查解码后的键，保留数字与字符串类型。`$serde_json::private::Number` 等字符串仍是普通对象键，不能将对象误读成数字或 RawValue。
 3. 保留精确整数，不经过 binary64 再造 JSON。原始数字词法从 Document::raw 读取；Value/Number 的维护表示不被声称为原始字节。结构校验使用能够正确处理这些值的固定实现；若选型无法证明精度，停止该接入，不改成 f64。
-4. 由调用方指定预期 schema。已有 `Value` 的 validate 只证明当前结构，不声称证明原始文本没有重复键。
-5. schema 成功后调用领域构造和业务核验；不补默认值、不隐式类型转换、不授予权限。
+4. 对外接口需要 JSON Schema 校验时，由该边界指定预期 Schema。对已有 `Value` 的结构校验只覆盖当前值，原始文本的重复键由严格解析检查。
+5. 结构检查通过后调用领域构造和业务核验。业务模块负责默认值、领域转换与权限。
 6. encode 递归按 Unicode 标量顺序排序对象键，数组顺序不变，紧凑 UTF-8，无额外换行；使用 Serde 字符串与精确 Number 编码，不提供 Python float/ASCII/浮点转字符串策略。编码前核对树预算，使用有界输出，失败不返回半份 JSON。
 
 资源限制均由边界显式传入，无隐藏全局宽松默认值。数字文本长度和指数绝对值在进入 schema 算术前受限，不先展开巨大指数。超过字节、节点、深度、数字或输出预算返回不可用／资源限制；不能证明业务输入非法。编译 schema 集合还限制资源数量与累计字节，使用显式的目录构造预算。固定 schema 的编译和校验开销也必须评估：本设计不承诺第三方同步校验可被硬 deadline 或 WASM fuel 取消。限制错误数量不等于限制整个校验计算量；外部任意 schema 不进入此目录。
@@ -135,7 +137,7 @@ pub fn encode(value: &Value, limits: &JsonLimits) -> Result<Vec<u8>, JsonError>;
 | 当前文件／能力 | 目标 |
 |---|---|
 | `calculation/src/factor_expr/asset.rs`，间接 group/composition | 使用 Document 严格读取和因子 schema；保留参数、因果性和字段授权约束 |
-| `integration-contract/src/lib.rs`、`authoring.rs` | schema 结构迁往 contracts；插件专属关联核验迁往 wasm-host；函数指针注册清退 |
+| `integration-contract/src/lib.rs`、`authoring.rs` | 按迁移后实际对外交换的 JSON 声明和消费者确定 `contracts/json/` 中的 Schema；宿主内部记录使用类型和领域校验；插件专属关联核验迁往 wasm-host；函数指针注册清退 |
 | Binance `lib.rs`、Tushare `lib.rs/source.rs` | 配置结构走公共入口；服务商合法组合仍由插件核验 |
 | Binance `spot_rest.rs`、Broker `private_http.rs`、Tushare `http.rs` | 替换丢弃规范化输出的预检查，保留严格解析、类型真实性和业务字段精度；不复制整套旧编码器 |
 | Binance `spot_source.rs`、Tushare Factory 的实现标签 | 原生标签随 WASM 工件身份替代，不把一个 JSON 标签摘要当成可执行字节摘要 |
@@ -156,15 +158,15 @@ Funding 完整提供方记录的来源身份以本节新 encode 的字节相等�
 
 ## 8. 工程唯一 JSON 接口的迁移范围
 
-完成状态不只检查旧六个消费者。还必须迁移 Domain、Event、Calculation、Strategy、Market Data/Construction、Order、Risk、Position、Account、StrategyLedger、Fee、Margin、Settlement、Broker、Virtual Broker、Execution、Runtime、Research Statistics、Wasm Host、Observability 的原始读写与记录构造入口。
+在 Domain、Event、Calculation、Strategy、Market Data/Construction、Order、Risk、Position、Account、StrategyLedger、Fee、Margin、Settlement、Broker、Virtual Broker、Execution、Runtime、Research Statistics、Wasm Host、Observability 中核对现有 JSON 入口的实际调用链。按契约归属和消费者决定保留、类型化或清退。仅由测试调用且缺少正式用途的文本入口纳入清退评估。
 
-每个原始输入边界必须选择精确 schema；已有内存记录无需每次访问重验。内部临时记录和协议扩展值可通过基础结构检查，不给它们编造正式事实身份或独立公开 schema。JSONL 按单行处理；已有日志字段、隐私、丢失与关闭语义不变。benchmark/test 构造也迁移导入，但不把它们计作生产 JSON 通道。
+正式对外的 JSON 契约需要结构校验时，按第 4 节选择确定版本的 Schema。内部执行及恢复采用所属模块的类型与校验，清理只为内部传值或校验而产生的序列化和反序列化。必须读写 JSON 字节的入口统一使用公共库。JSONL 按单行处理，保留已有字段、隐私、丢失与关闭语义。单测、功能测试与 benchmark 的用法单独登记。
 
 统一入口的制度落地需核对直接 Cargo 依赖、重导出、原始读取和编解码位置，不新增脚本或擅自修改质量门禁。本任务不修改暂停的前端；跨语言一致性列为恢复工程时的独立工作。
 
 ## 9. WASM 清退的必需设计
 
-`wasm-host` 的 manifest/configuration/probe 采用新 JSON 接口；业务闭合约束放 schema，证券关联复用 Domain。统一 PluginKind，增加 DataSource/Broker；未实际装配的 AgentProvider 不预留。现有算子、策略的元数据按各自语义保留，不强塞为数据源配置。
+若插件与宿主正式交换 JSON Manifest、配置或 Probe 数据，按该边界的实际字段确定 JSON 读写与结构校验。Manifest 中正式向对端暴露的声明可复用相应 Schema。WIT 类型按 WIT 契约传递，宿主内部配置、运行态和诊断由对应类型与领域规则校验。证券关联复用 Domain。统一 PluginKind，增加 DataSource/Broker；未实际装配的 AgentProvider 不预留。现有算子、策略的元数据按各自语义保留，不强塞为数据源配置。
 
 旧 source 公开端口按以下责任迁移，不能只处理注册类型：
 
