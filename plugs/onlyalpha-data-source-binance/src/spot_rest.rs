@@ -937,21 +937,32 @@ impl PublicRest {
         Ok(pages)
     }
 }
-pub(crate) fn decode_json(bytes: &[u8]) -> Result<Value> {
-    let limits = JsonLimits {
-        max_input_bytes: RESPONSE_BUDGET,
-        max_output_bytes: RESPONSE_BUDGET,
-        max_depth: 64,
-        max_nodes: bytes.len(),
-        max_object_members: bytes.len(),
-        max_errors: 1,
-        max_number_bytes: bytes.len(),
-        max_abs_exponent: Some(4096),
-    };
-    let value = onlyalpha_json::parse_value(bytes, &limits).map_err(|error| match error {
+pub(crate) const RESPONSE_JSON_LIMITS: JsonLimits = JsonLimits {
+    max_input_bytes: RESPONSE_BUDGET,
+    max_output_bytes: RESPONSE_BUDGET,
+    max_depth: 64,
+    max_nodes: RESPONSE_BUDGET,
+    max_object_members: RESPONSE_BUDGET,
+    max_errors: 1,
+    max_number_bytes: RESPONSE_BUDGET,
+    max_abs_exponent: Some(4096),
+};
+
+pub(crate) fn response_json_error(error: JsonError) -> Error {
+    match error {
         JsonError::ResourceLimit | JsonError::Unavailable => Error::TooLarge,
         _ => Error::Json,
-    })?;
+    }
+}
+
+pub(crate) fn decode_json(bytes: &[u8]) -> Result<Value> {
+    let limits = JsonLimits {
+        max_nodes: bytes.len(),
+        max_object_members: bytes.len(),
+        max_number_bytes: bytes.len(),
+        ..RESPONSE_JSON_LIMITS
+    };
+    let value = onlyalpha_json::parse_value(bytes, &limits).map_err(response_json_error)?;
     if !value.is_array() && !value.is_object() {
         return Err(Error::Shape);
     }

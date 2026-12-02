@@ -699,6 +699,107 @@ fn conflicting_unavailable_and_foreign_funding_leave_the_recomputed_prefix_intac
         assert_eq!(run.state(), prior);
         assert_eq!(records(&run), prior_records);
     }
+
+    // 旧 ID 对同一标的、事件时点、序列和数据集版本按无域字段串独立计算。
+    for (op, mut fact, old_id) in [
+        (
+            "MARK",
+            m.clone(),
+            "BINANCE-USDM-FUNDING_MARK-81024fb65a0ed304a41f0f0b3c4d8289ce34b3b4074004991e016677137fbf67",
+        ),
+        (
+            "FUNDING",
+            f.clone(),
+            "BINANCE-USDM-FUNDING_RATE-44548d2b2e9de6295120bddd4f9a1546c31c8e5bf8f3de48e91de8f3d70e50d1",
+        ),
+    ] {
+        assert_ne!(fact["fact_id"], old_id);
+        fact["fact_id"] = json!(old_id);
+        let payload = if op == "MARK" {
+            json!({"schema_version":1,"fact":fact})
+        } else {
+            funding_payload(&m, &fact)
+        };
+        let input = run.input(BOUNDARY + 1, op, payload);
+        assert_eq!(
+            run.accept(&input).unwrap_err().0,
+            "EXECUTION_SOURCE_ORIGINAL"
+        );
+        run = run.recompute();
+    }
+
+    // 合法的另一份来源行可以重算摘要，但不能替换已冻结的切片。
+    let instrument = INSTRUMENT.parse().unwrap();
+    let raw = br#"{"symbol":"BTCUSDT","fundingTime":1788249600000,"markPrice":"60000.00","fundingRate":"0.0001","extra":1e-7}"#;
+    let row = usdm_facts::source_cut_row(
+        raw,
+        None,
+        &usdm_facts::Context {
+            instrument_id: &instrument,
+            data_version: VERSION,
+            source_sequence: 5,
+            received_at: "2026-09-01T08:00:00Z".parse().unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(row["facts"][1]["fact_id"], f["fact_id"]);
+    assert_ne!(
+        row["facts"][1]["source_record_hash"],
+        f["source_record_hash"]
+    );
+    let foreign = run.input(
+        BOUNDARY + 1,
+        "FUNDING",
+        funding_payload(&row["facts"][0], &row["facts"][1]),
+    );
+    assert_eq!(
+        run.accept(&foreign).unwrap_err().0,
+        "EXECUTION_SOURCE_ORIGINAL"
+    );
+    run = run.recompute();
+    let mut rows = run.cfg["perpetual"]["source_rows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    *rows.last_mut().unwrap() = row.clone();
+    let bytes = serde_json::to_vec(&rows).unwrap();
+    let sha256 = onlyalpha_market_crypto::reference::raw_sha256(&bytes);
+    run.cut = MarketSourceCut::read(&bytes, &sha256).unwrap();
+    assert_eq!(run.accept(&foreign).unwrap_err().0, "EXECUTION_SOURCE_CUT");
+    run = run.recompute();
+    assert_eq!(run.state(), prior);
+    assert_eq!(records(&run), prior_records);
+
+    // 同一切片中的两条原始行各有合法事实，但它们不属于同一个来源配对。
+    let mut cfg = run.cfg.clone();
+    let rows = cfg["perpetual"]["source_rows"].as_array_mut().unwrap();
+    rows.last_mut().unwrap()["facts"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let mut rate_row = row;
+    rate_row["facts"].as_array_mut().unwrap().remove(0);
+    let foreign_rate = rate_row["facts"][0].clone();
+    rows.push(rate_row);
+    let bytes = serde_json::to_vec(rows).unwrap();
+    cfg["perpetual"]["source_cut_sha256"] =
+        json!(onlyalpha_market_crypto::reference::raw_sha256(&bytes));
+    let mut mixed = Run::create(cfg);
+    broker_submit(&mut mixed, "0.002");
+    accepted(&mut mixed);
+    let (mixed_mark, _) = fills(&mut mixed, "0.002");
+    assert!(mixed.cut.contains(&mixed_mark));
+    assert!(mixed.cut.contains(&foreign_rate));
+    let wrong_pair = mixed.input(
+        BOUNDARY + 1,
+        "FUNDING",
+        funding_payload(&mixed_mark, &foreign_rate),
+    );
+    assert_eq!(
+        mixed.accept(&wrong_pair).unwrap_err().0,
+        "EXECUTION_FUNDING_MARK_PAIR"
+    );
+
     let original = run.apply(BOUNDARY + 1, "FUNDING", funding_payload(&m, &f));
     run = run.recompute();
     let after = run.state();

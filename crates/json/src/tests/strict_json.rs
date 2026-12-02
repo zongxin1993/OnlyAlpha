@@ -136,6 +136,38 @@ fn encoding_sorts_nested_keys_preserves_types_and_returns_no_partial_result() {
     assert_eq!(encode(value.value(), &cap), Err(JsonError::ResourceLimit));
 }
 
+#[test]
+fn encoding_preserves_number_spelling_and_decodes_unicode_before_sorting() {
+    for (raw, expected) in [
+        ("1", "1"),
+        ("1.0", "1.0"),
+        ("1e0", "1e+0"),
+        ("1e+0", "1e+0"),
+        ("-0", "-0"),
+        ("0", "0"),
+        ("-0.0", "-0.0"),
+        ("1e-7", "1e-7"),
+        ("18446744073709551616", "18446744073709551616"),
+    ] {
+        let value = parse_value(raw.as_bytes(), &limits()).unwrap();
+        assert!(value.is_number());
+        assert_eq!(
+            encode(&value, &limits()).unwrap(),
+            expected.as_bytes(),
+            "{raw}"
+        );
+    }
+    let value = parse_value(
+        br#" { "\u5907\u6ce8":"\u5e01\u5b89\ud83c\udf15", "x":1.0, "n":-0.0, "e":1e-7 } "#,
+        &limits(),
+    )
+    .unwrap();
+    assert_eq!(
+        encode(&value, &limits()).unwrap(),
+        r#"{"e":1e-7,"n":-0.0,"x":1.0,"备注":"币安🌕"}"#.as_bytes(),
+    );
+}
+
 #[cfg(feature = "schema")]
 fn catalog(raw: &str) -> Result<SchemaCatalog, JsonError> {
     SchemaCatalog::compile(

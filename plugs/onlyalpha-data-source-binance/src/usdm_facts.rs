@@ -1,5 +1,5 @@
-//! USD-M 历史事实转换。保留旧事实 ID 算法与 funding 原记录配对证据。
-use crate::spot_rest::{Error, Result};
+//! USD-M 历史事实转换及 Funding 原始行、来源记录与事实身份。
+use crate::spot_rest::{Error, RESPONSE_JSON_LIMITS, Result, decode_json, response_json_error};
 use onlyalpha_domain::{
     identifiers::OnlyInstrumentId,
     market::{
@@ -10,10 +10,17 @@ use onlyalpha_domain::{
     trading::OnlyReferencePriceKind,
     value::OnlyPrice,
 };
-use serde_json::Value;
+use onlyalpha_json::Value;
 use sha2::{Digest, Sha256};
-fn hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
+
+const FUNDING_SOURCE_DOMAIN: &[u8] = b"onlyalpha.binance.funding-source.v2\0";
+const FUNDING_FACT_DOMAIN: &[u8] = b"onlyalpha.binance.funding-fact.v2\0";
+
+fn hash(domain: &[u8], bytes: &[u8]) -> String {
+    Sha256::new()
+        .chain_update(domain)
+        .chain_update(bytes)
+        .finalize()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -25,7 +32,7 @@ fn instrument(id: &OnlyInstrumentId) -> Result<()> {
     }
     Ok(())
 }
-fn python_time(t: OnlyUtcDateTime) -> String {
+fn identity_time(t: OnlyUtcDateTime) -> String {
     let text = t.to_string();
     let text = text.strip_suffix('Z').unwrap_or(&text);
     let (base, fraction) = text.split_once('.').unwrap_or((text, ""));
@@ -36,6 +43,7 @@ fn python_time(t: OnlyUtcDateTime) -> String {
     }
 }
 fn identity(
+    domain: &[u8],
     family: &str,
     id: &OnlyInstrumentId,
     kind: &str,
@@ -45,9 +53,9 @@ fn identity(
 ) -> String {
     let input = format!(
         "{family}\x1f{id}\x1f{kind}\x1f{}\x1f{sequence}\x1f{version}",
-        python_time(time)
+        identity_time(time)
     );
-    format!("BINANCE-USDM-{family}-{}", hash(input.as_bytes()))
+    format!("BINANCE-USDM-{family}-{}", hash(domain, input.as_bytes()))
 }
 fn price(raw: &Value) -> Result<OnlyPrice> {
     let value = crate::spot_normalize::raw_decimal(raw, false)?;
@@ -93,6 +101,7 @@ pub fn reference_price(
     let time = crate::spot_facts::milliseconds(&raw["T"])?;
     OnlyReferencePriceFact::new(OnlyReferencePriceFactInput {
         fact_id: identity(
+            b"",
             "REFERENCE_PRICE",
             c.instrument_id,
             if field == "p" { "MARK" } else { "INDEX" },
@@ -133,12 +142,13 @@ pub fn funding_boundary(
         return Err(Error::Shape);
     }
     let time = crate::spot_facts::milliseconds(&raw["fundingTime"])?;
-    let canonical = onlyalpha_metadata_json::python_json(&raw.to_string(), 8 * 1024 * 1024)
-        .map_err(|_| Error::Shape)?;
-    let record_hash = hash(canonical.as_bytes());
+    let encoded =
+        onlyalpha_json::encode(raw, &RESPONSE_JSON_LIMITS).map_err(response_json_error)?;
+    let record_hash = hash(FUNDING_SOURCE_DOMAIN, &encoded);
     let evidence = format!("BINANCE-USDM-FUNDING-{record_hash}");
     let mark = OnlyReferencePriceFact::new(OnlyReferencePriceFactInput {
         fact_id: identity(
+            FUNDING_FACT_DOMAIN,
             "FUNDING_MARK",
             c.instrument_id,
             "MARK",
@@ -161,6 +171,7 @@ pub fn funding_boundary(
     .map_err(|_| Error::Shape)?;
     let funding = OnlyFundingRateFact::new(OnlyFundingRateFactInput {
         fact_id: identity(
+            FUNDING_FACT_DOMAIN,
             "FUNDING_RATE",
             c.instrument_id,
             "FUNDING",
@@ -197,14 +208,15 @@ pub fn source_cut_row(
     kind: Option<OnlyReferencePriceKind>,
     context: &Context<'_>,
 ) -> Result<Value> {
-    let source = std::str::from_utf8(raw).map_err(|_| Error::Shape)?;
-    let v = onlyalpha_market_crypto::reference::read_json(raw).map_err(|_| Error::Shape)?;
     use onlyalpha_domain::base::OnlyDomainModel;
     let facts = if let Some(kind) = kind {
+        let v = onlyalpha_market_crypto::reference::read_json(raw).map_err(|_| Error::Shape)?;
         vec![reference_price(&v, kind, context)?.to_record()]
     } else {
+        let v = decode_json(raw)?;
         let (mark, rate) = funding_boundary(&v, context)?;
         vec![mark.to_record(), rate.to_record()]
     };
-    Ok(serde_json::json!({"raw":source,"raw_sha256":hash(raw),"facts":facts}))
+    let source = std::str::from_utf8(raw).map_err(|_| Error::Json)?;
+    Ok(onlyalpha_json::json!({"raw":source,"raw_sha256":hash(b"", raw),"facts":facts}))
 }

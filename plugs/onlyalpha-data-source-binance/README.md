@@ -30,7 +30,11 @@ USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串�
 - [`reference_capture`](src/reference_capture.rs) 读取原始 Spot 双响应或显式提供的 USD-M 四响应，生成带来源的不可变捕获及规则资源。公开源与账户源分开绑定，捕获保留原字节、端点、请求范围和 SHA。
 - [`reference_store`](src/reference_store.rs) 在调用方提供的私有目录发布 Spot 原始捕获及语义资源；读取原捕获会重验响应与来源，语义读取通过外部保存的 manifest SHA 校验观测时刻，无需重跑当前归一化器。错误或损坏不能覆盖。
 - [`usdm_rest::UsdmRest`](src/usdm_rest.rs) 提供 USD-M contract/mark/index 的 1m 历史和 funding 历史，保留原始响应，校验半开范围、页内顺序、游标进展与返回标的；Index 使用 `pair`，其他端点使用 `symbol`。另提供 exchangeInfo/fundingInfo 公共规则输入，不查询私有账户/杠杆数据。
-- [`usdm_facts`](src/usdm_facts.rs) 提供严格衍生品身份的 contract Bar、MARK/INDEX 参考事实及 funding exact-mark 配对。`Context` 显式绑定 instrument、data_version、source_sequence 和 received_at；Funding 保留旧事实 ID 算法、相同原记录 SHA、证据 ID 及 Domain 的稳定 mark-before-funding 顺序。
+- [`usdm_facts`](src/usdm_facts.rs) 提供 USD-M contract Bar、MARK/INDEX 参考事实及同一资金费时点的 mark/rate 配对。`Context` 显式传入证券、数据集版本、来源序列及实际到达时间。配对事实共用来源摘要及证据 ID，按 Domain 的稳定顺序先 mark 后 rate。
+
+Funding 来源摘要由 `onlyalpha.binance.funding-source.v2`、一个 NUL 字节和完整服务商记录的紧凑 UTF-8 JSON 依次计算 SHA-256。对象键递归排序，数组顺序及扩展字段保留，数字使用精确编码。例如 `1e0` 和 `1e+0` 编码相同，`1`、`1.0`、`1e+0` 各有独立的编码。`provider_evidence_id` 是 `BINANCE-USDM-FUNDING-` 加上该小写十六进制摘要。`source_cut_row` 同时保留原文，并直接对收到的原始行字节计算 `raw_sha256`。
+
+Funding mark 和 rate 的事实 ID 都将 `onlyalpha.binance.funding-fact.v2` 和一个 NUL 字节放在摘要输入开头。随后是以单字节 `0x1f` 分隔的事实类别、证券、类型、UTC 经济时间、十进制来源序列、数据集版本。UTC 时间使用 `+00:00` 后缀，非整秒带六位小数。mark 使用 `FUNDING_MARK`／`MARK`，rate 使用 `FUNDING_RATE`／`FUNDING`。输出为 `BINANCE-USDM-<事实类别>-<小写 SHA-256>`。`data_version` 来自调用方。冻结切片的读者核对预先绑定的切片摘要、事实正文和配对关系。
 
 协议错误由 `spot_rest::Error` 返回；正式 Source 采用 `SourceError`。无效输入、未知连续性、响应不可用和证据写入失败分别保留错误语义，不降级为空成功。
 
