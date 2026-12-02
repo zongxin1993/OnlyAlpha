@@ -129,7 +129,11 @@ pub(crate) fn scalar(v: &Value) -> Result<Value> {
                 return Err(err("INTEGER_BUDGET"));
             }
             let integer = BigInt::from_str(&n).map_err(|_| err("INTEGER_REQUIRED"))?;
-            serde_json::from_str(&integer.to_string()).map_err(|_| err("INTEGER_REQUIRED"))?
+            integer
+                .to_string()
+                .parse::<onlyalpha_json::Number>()
+                .map(Value::Number)
+                .map_err(|_| err("INTEGER_REQUIRED"))?
         }
         _ => return Err(err("SCALAR_TAG_INVALID")),
     };
@@ -146,7 +150,7 @@ pub(crate) fn scalars(v: &Value) -> Result<Value> {
 pub(crate) fn hash(v: &Value) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(64);
-    for b in Sha256::digest(v.to_string().as_bytes()) {
+    for b in Sha256::digest(&onlyalpha_json::compact_bytes(v)) {
         write!(&mut s, "{b:02x}").expect("string write");
     }
     s

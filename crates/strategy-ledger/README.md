@@ -11,7 +11,7 @@
 
 不替代真实账户或交易场所事实，不做外部 I/O，不授予 Runtime 准入；不拥有其他组件的私有状态。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-position`](../position/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-position`](../position/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -33,6 +33,8 @@ pub use accounting::realized_rounding_delta;
 pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest, equity_return};
 ```
+
+[恢复入口](src/recovery.rs) 支持按原文字节和调用方持有的摘要恢复。`restore_record` 用于已经持有记录的组件，校验规范表示和同一摘要，并复用所属 Manager 的配置、重放和候选安装检查。 `restore_record_with_funding` 需要原 Position 与冻结来源证明。`restore_record_extension` 仅接受当前日志的精确延伸。
 
 ## 状态与生命周期
 

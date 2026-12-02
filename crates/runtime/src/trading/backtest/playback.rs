@@ -70,7 +70,7 @@ impl Playback<'_> {
     fn charge(&mut self, value: &Value) -> Result<(), Error> {
         self.bytes = self
             .bytes
-            .checked_add(value.to_string().len())
+            .checked_add(onlyalpha_json::compact_len(&value))
             .filter(|n| *n <= 128 * 1024 * 1024)
             .ok_or_else(|| err("MEMORY_BUDGET"))?;
         Ok(())
@@ -233,7 +233,7 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         let mut bytes = 0usize;
         for input in inputs.records() {
             bytes = bytes
-                .checked_add(input.record().to_string().len())
+                .checked_add(onlyalpha_json::compact_len(&input.record()))
                 .filter(|n| *n <= 128 * 1024 * 1024)
                 .ok_or_else(|| err("MEMORY_BUDGET"))?;
         }

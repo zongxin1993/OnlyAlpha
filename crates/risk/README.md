@@ -11,7 +11,7 @@
 
 不定义具体市场政策、不发送订单、不拥有产品激活或 LIVE 授权；不能绕过订单、资金和持仓所属组件。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -24,6 +24,8 @@ Manager::new / apply 接收配置与规范输入，返回带 Status 的 Outcome�
 pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest};
 ```
+
+[恢复入口](src/recovery.rs) 支持按原文字节和调用方持有的摘要恢复。`restore_record` 用于已经持有记录的组件，校验规范表示和同一摘要，并复用所属 Manager 的配置、重放和候选安装检查。
 
 ## 状态与生命周期
 

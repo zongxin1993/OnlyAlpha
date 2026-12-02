@@ -24,6 +24,10 @@
 
 `encode_without_root_member` 接收 JSON 对象，按相同规则编码并略过指定的顶层成员。各项编码限额只计算保留的内容，嵌套同名成员照常编码。
 
+`compact_bytes`、`compact_text`、`compact_array` 和 `compact_without_root_member` 为已由所属模块校验的记录提供现有规范编码。身份摘要由调用方计算。`measure` 在显式字节预算内计量可序列化值，`compact_len` 计算已有记录的紧凑长度，两者均不保留输出缓冲。
+
+`validate_record` 核对持久化记录的精确数字和容器深度，拒绝会在原记录读回规则中被重解释的标记对象。`encode_record` 在该校验和字节预算下生成编码。`parse_record` 严格读取同类记录，原文比较和摘要由所属边界负责。一般 JSON 文档使用 `parse` 或 `parse_value`，其中对象成员保持普通数据语义。
+
 宿主 `SchemaCatalog::compile` 接收显式 `SchemaResource` 集合和 `SchemaLimits`，预编译固定目录。`validate` 只检查已有值的当前结构；`parse_and_validate` 先严格解析，再按调用方指定的精确 ID 校验。对象 schema 声明 Draft 2020-12；不自动下载缺失引用，不使用 latest，不填 default，不强制转换类型。已解析值的校验不能追溯此前被丢弃的重复键。
 
 目录准入检查全部标准 schema 节点，包括未引用的 `$defs`，核对方言、强制词汇、format、归一后的 ID、锚点以及 `$ref` 和 `$dynamicRef` 的静态目标。目录保留内置元 schema 的 ID。`enum`、`const` 和 `default` 中的普通数据保持原义。资源数与总字节限制目录规模，`max_regex_bytes` 分别限制单个正则的编译大小和 DFA 缓存，`max_regex_backtracks` 限制单次匹配的回溯步骤。

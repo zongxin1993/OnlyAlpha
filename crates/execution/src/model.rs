@@ -1,5 +1,6 @@
 use bigdecimal::{BigDecimal, Zero};
 use onlyalpha_domain::{identifiers::OnlyIdentifier, numeric::OnlyDecimal};
+use onlyalpha_json::{compact_bytes, parse_record, validate_record};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
@@ -38,16 +39,16 @@ std::thread_local! {
     pub(crate) static HASHED_CANONICAL_WATCH: std::cell::RefCell<Option<(String,u64)>> = const { std::cell::RefCell::new(None) };
 }
 pub(crate) fn hash(v: &Value) -> String {
-    let canonical = v.to_string();
+    let canonical = onlyalpha_json::compact_bytes(v);
     #[cfg(test)]
     HASHED_CANONICAL_WATCH.with(|watch| {
         if let Some((expected, count)) = watch.borrow_mut().as_mut()
-            && expected.as_str() == canonical.as_str()
+            && expected.as_bytes() == canonical
         {
             *count += 1;
         }
     });
-    digest(canonical.as_bytes())
+    digest(&canonical)
 }
 pub(crate) fn row<'a>(v: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>, Error> {
     let r = v.as_object().ok_or_else(|| err("EXECUTION_RECORD"))?;
@@ -237,6 +238,9 @@ impl Prepared {
         if v.get("payload_hash").is_some() {
             return Err(err("EXECUTION_PAYLOAD_HASH"));
         }
+        if !v.is_object() || validate_record(&v).is_err() {
+            return Err(err("EXECUTION_NONCANONICAL"));
+        }
         let payload_hash = hash(&v);
         v["payload_hash"] = json!(&payload_hash);
         let mut result = Self {
@@ -248,13 +252,7 @@ impl Prepared {
             typed_after: after.filter(|c| !c.projection_data).map(Box::new),
         };
         result.validate_with_payload_hash(Some(&payload_hash))?;
-        let bytes = serde_json::to_vec(result.value())?;
-        // Value permits unchecked arbitrary-precision Number construction.
-        // Prove this exact representation has the original reader's meaning
-        // and depth limits before an observation may release its expanded form.
-        if !crate::canonical_roundtrip::matches_value(&bytes, result.value()) {
-            return Err(err("EXECUTION_NONCANONICAL"));
-        }
+        let bytes = compact_bytes(result.value());
         result.retain_canonical_data(bytes);
         Ok(result)
     }
@@ -265,7 +263,7 @@ impl Prepared {
             .get_or_init(|| {
                 let data = self.data.as_ref().expect("validated canonical data");
                 std::sync::Arc::new(
-                    serde_json::from_slice(&data.bytes)
+                    parse_record(&data.bytes, data.bytes.len())
                         .expect("validated immutable canonical JSON"),
                 )
             })
@@ -334,8 +332,8 @@ impl Prepared {
         let owned = match self.value.get() {
             Some(value) => value.as_ref().clone(),
             None => {
-                serde_json::from_slice(&self.data.as_ref().expect("validated canonical data").bytes)
-                    .expect("validated immutable canonical JSON")
+                let bytes = &self.data.as_ref().expect("validated canonical data").bytes;
+                parse_record(bytes, bytes.len()).expect("validated immutable canonical JSON")
             }
         };
         #[cfg(test)]
@@ -352,12 +350,21 @@ impl Prepared {
             .clone())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let v: Value = serde_json::from_slice(bytes)?;
-        if serde_json::to_vec(&v)? != bytes {
+        let value = parse_record(bytes, bytes.len()).map_err(|_| err("EXECUTION_NONCANONICAL"))?;
+        if compact_bytes(&value) != bytes {
             return Err(err("EXECUTION_NONCANONICAL"));
         }
+        Self::from_decoded(value, bytes.to_vec())
+    }
+
+    pub(crate) fn from_record(value: &Value) -> Result<Self, Error> {
+        validate_record(value).map_err(|_| err("EXECUTION_NONCANONICAL"))?;
+        Self::from_decoded(value.clone(), compact_bytes(value))
+    }
+
+    fn from_decoded(value: Value, bytes: Vec<u8>) -> Result<Self, Error> {
         let mut p = Self {
-            value: std::sync::OnceLock::from(std::sync::Arc::new(v)),
+            value: std::sync::OnceLock::from(std::sync::Arc::new(value)),
             data: None,
             input_fingerprint: std::sync::Arc::new(std::sync::OnceLock::new()),
             validated_transition_data: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -365,7 +372,7 @@ impl Prepared {
             typed_after: None,
         };
         p.validate()?;
-        p.retain_canonical_data(bytes.to_vec());
+        p.retain_canonical_data(bytes);
         Ok(p)
     }
     pub fn id(&self) -> &str {

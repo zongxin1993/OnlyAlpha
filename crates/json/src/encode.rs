@@ -73,7 +73,11 @@ impl<W: Write> Write for Bounded<W> {
     }
 }
 
-fn write<W: Write>(value: Ordered<'_>, writer: W, limit: usize) -> Result<W, JsonError> {
+fn write<W: Write>(
+    value: impl Serialize,
+    writer: W,
+    limit: usize,
+) -> Result<Bounded<W>, JsonError> {
     let mut output = Bounded {
         writer,
         count: 0,
@@ -87,7 +91,7 @@ fn write<W: Write>(value: Ordered<'_>, writer: W, limit: usize) -> Result<W, Jso
             JsonError::Unavailable
         });
     }
-    Ok(output.writer)
+    Ok(output)
 }
 
 pub(crate) fn check_input_size(value: &Value, limit: usize) -> Result<(), JsonError> {
@@ -124,5 +128,53 @@ pub fn encode_without_root_member(
 
 fn encode_ordered(value: Ordered<'_>, limits: &JsonLimits) -> Result<Vec<u8>, JsonError> {
     crate::parse::check_value(value.value, limits, value.excluded_root_member)?;
-    write(value, Vec::new(), limits.max_output_bytes)
+    write(value, Vec::new(), limits.max_output_bytes).map(|output| output.writer)
+}
+
+/// Compact bytes of an owner-validated record. The workspace Value map
+/// supplies its established sorted order. Use `encode` at bounded interfaces.
+pub fn compact_bytes(record: &Value) -> Vec<u8> {
+    write(record, Vec::new(), usize::MAX)
+        .expect("Value serialization into a byte buffer")
+        .writer
+}
+
+/// Encode an ordered array of borrowed, owner-validated records without cloning them.
+pub fn compact_array(records: &[&Value]) -> Vec<u8> {
+    write(records, Vec::new(), usize::MAX)
+        .expect("Value array serialization into a byte buffer")
+        .writer
+}
+
+/// Validate a persistence record and encode it within the owner's byte limit.
+pub fn encode_record(record: &Value, max_bytes: usize) -> Result<Vec<u8>, JsonError> {
+    crate::validate_record(record)?;
+    write(record, Vec::new(), max_bytes).map(|output| output.writer)
+}
+
+/// Compact text for an owner-validated record, using the same bytes as `compact_bytes`.
+pub fn compact_text(record: &Value) -> String {
+    String::from_utf8(compact_bytes(record)).expect("JSON serialization is UTF-8")
+}
+
+/// Measure the compact encoding of a record without retaining the output.
+pub fn compact_len(record: &Value) -> usize {
+    measure(record, usize::MAX).expect("Value serialization into a byte counter")
+}
+
+/// Measure a serializable value, stopping when the caller's byte budget is exhausted.
+pub fn measure(value: &impl Serialize, max_bytes: usize) -> Result<usize, JsonError> {
+    write(value, io::sink(), max_bytes).map(|output| output.count)
+}
+
+/// Compact identity bytes for an owner-validated object with one field omitted.
+pub fn compact_without_root_member(record: &Value, member: &str) -> Result<Vec<u8>, JsonError> {
+    if !record.is_object() {
+        return Err(JsonError::Syntax);
+    }
+    let value = Ordered {
+        value: record,
+        excluded_root_member: Some(member),
+    };
+    write(value, Vec::new(), usize::MAX).map(|output| output.writer)
 }

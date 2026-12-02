@@ -11,7 +11,7 @@
 
 不拥有 Source、Runtime 或历史存储 Authority；构造管理器不作为正式交易就绪证明。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口

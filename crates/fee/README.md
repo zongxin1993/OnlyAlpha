@@ -11,7 +11,7 @@
 
 费率与具体市场收费规则由外部政策提供；不实现存储驱动或产品准入，不把估计值当作外部成交收费事实。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口

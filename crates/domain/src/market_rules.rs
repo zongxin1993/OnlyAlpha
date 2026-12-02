@@ -217,6 +217,14 @@ fn verified_compiled_policy(raw: &str, policy: &str) -> Result<serde_json::Value
     Ok(parsed)
 }
 
+/// 从同一份原编译正文验证并提取的通用市场属性。
+pub struct OnlyCompiledMarketPolicy {
+    pub rules: OnlyStaticLimitRules,
+    pub economics: serde_json::Value,
+    pub compiled_at: OnlyUtcDateTime,
+    pub continuous_utc_calendar: bool,
+}
+
 impl OnlyStaticLimitRules {
     /// 从市场生产者原编译正文推导规则；原策略身份绑定正文的确切字节。
     pub fn from_compiled_policy_json(raw: &str, policy: &str) -> Result<Self, OnlyDomainError> {
@@ -260,17 +268,31 @@ impl OnlyStaticLimitRules {
         }
         Self::from_record(&rules)
     }
-    /// 从同一原编译正文取得消费者依赖的通用经济字段，保留完整原策略身份校验。
-    pub fn compiled_economics(
+    /// 校验原字节身份后，一次读取限价规则、日历属性和经济参数。
+    pub fn read_compiled_policy(
         raw: &str,
-        policy: &str,
-    ) -> Result<serde_json::Value, OnlyDomainError> {
-        let p = verified_compiled_policy(raw, policy)?;
-        Self::from_verified_policy(&p, policy)?;
-        Self::normalize_economics(
-            serde_json::json!({"instrument":p["instrument_id"],"market_product":p["market_product"],"contract_type":p["contract_type"],"position_mode":p["position_mode"],"margin_mode":p["margin_mode"],"settlement_currency":p["settlement_currency"],"multiplier":p["contract_multiplier"],"margin_segments":p["margin_segments"],"funding_schedule":p["funding_schedule"]}),
-        )
+        fingerprint: &str,
+    ) -> Result<OnlyCompiledMarketPolicy, OnlyDomainError> {
+        let policy = verified_compiled_policy(raw, fingerprint)?;
+        onlyalpha_json::validate_record(&policy)
+            .map_err(|_| invalid("compiled market policy record encoding"))?;
+        let rules = Self::from_verified_policy(&policy, fingerprint)?;
+        let compiled_at = policy["as_of"]
+            .as_str()
+            .ok_or_else(|| invalid("compiled market policy time"))?
+            .parse()?;
+        let economics = Self::normalize_economics(
+            serde_json::json!({"instrument":policy["instrument_id"],"market_product":policy["market_product"],"contract_type":policy["contract_type"],"position_mode":policy["position_mode"],"margin_mode":policy["margin_mode"],"settlement_currency":policy["settlement_currency"],"multiplier":policy["contract_multiplier"],"margin_segments":policy["margin_segments"],"funding_schedule":policy["funding_schedule"]}),
+        )?;
+        Ok(OnlyCompiledMarketPolicy {
+            rules,
+            economics,
+            compiled_at,
+            continuous_utc_calendar: policy["timezone"] == "UTC"
+                && policy["continuous_24x7"] == true,
+        })
     }
+
     /// 规范化同一个通用经济投影，用于原生产者与实际配置的值比较。
     pub fn normalize_economics(
         mut p: serde_json::Value,
@@ -350,7 +372,7 @@ impl OnlyStaticLimitRules {
     pub fn content_fingerprint(&self) -> String {
         use crate::base::OnlyDomainModel;
         use sha2::{Digest, Sha256};
-        Sha256::digest(self.to_record().to_string().as_bytes())
+        Sha256::digest(&onlyalpha_json::compact_bytes(&self.to_record()))
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()

@@ -14,7 +14,7 @@ pub(crate) fn err(s: &str) -> Error {
     Error(s.into())
 }
 pub fn digest(v: &Value) -> String {
-    Sha256::digest(v.to_string().as_bytes())
+    Sha256::digest(&onlyalpha_json::compact_bytes(v))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -208,5 +208,8 @@ pub(crate) fn instant_record(n: BigInt) -> Result<Value, Error> {
     if n.to_string().len() > 256 {
         return Err(err("FEE_TIMESTAMP_BOUND"));
     }
-    serde_json::from_str(&n.to_string()).map_err(|_| err("FEE_TIMESTAMP"))
+    n.to_string()
+        .parse::<onlyalpha_json::Number>()
+        .map(Value::Number)
+        .map_err(|_| err("FEE_TIMESTAMP"))
 }

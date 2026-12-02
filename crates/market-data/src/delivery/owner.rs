@@ -118,7 +118,7 @@ impl OnlyMarketDataDelivery {
         Ok(plans)
     }
     pub fn capture_checkpoint(&self) -> Value {
-        json!({"schema_version":1,"engine_id":self.scope.engine_id().value(),"runtime_id":self.scope.runtime_id().value(),"registrations":self.entries.iter().map(|(cluster,entry)|json!({"cluster_id":cluster.value(),"subscription":entry.subscription.to_record(),"last_planned_event_ns":entry.last.as_ref().map(|time|serde_json::from_str::<Value>(&time.unix_nanos().to_string()).expect("integer spelling"))})).collect::<Vec<_>>()})
+        json!({"schema_version":1,"engine_id":self.scope.engine_id().value(),"runtime_id":self.scope.runtime_id().value(),"registrations":self.entries.iter().map(|(cluster,entry)|json!({"cluster_id":cluster.value(),"subscription":entry.subscription.to_record(),"last_planned_event_ns":entry.last.as_ref().map(|time|time.unix_nanos().to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"))})).collect::<Vec<_>>()})
     }
     pub fn restore_checkpoint(&mut self, value: &Value) -> OnlyDeliveryResult<()> {
         let row = object(

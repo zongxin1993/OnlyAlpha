@@ -3,6 +3,52 @@ use super::*;
 use crate::support;
 use serde_json::{Value, json};
 use support::{Harness, config, fill, open, stage};
+
+#[test]
+fn perpetual_configuration_rejects_private_markers_in_the_bound_compiled_policy() {
+    use onlyalpha_domain::{base::OnlyDomainModel, market_rules::OnlyStaticLimitRules};
+
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let mut configuration = sample["config"].clone();
+    let perpetual = &mut configuration["perpetual"];
+    perpetual["source_rows"] = json!([]);
+    perpetual["source_cut_sha256"] = json!(digest(b"[]"));
+    let compiled: Value =
+        serde_json::from_str(perpetual["compiled_policy_json"].as_str().unwrap()).unwrap();
+    Components::new(configuration.clone()).unwrap();
+
+    for (field, value) in [
+        (
+            "timezone",
+            json!({"$serde_json::private::RawValue": "\"UTC\""}),
+        ),
+        (
+            "provider_metadata",
+            json!({"$serde_json::private::Number": 1}),
+        ),
+    ] {
+        let mut candidate = compiled.clone();
+        candidate[field] = value;
+        let raw = serde_json::to_string(&candidate).unwrap();
+        let fingerprint = digest(raw.as_bytes());
+        let rules = OnlyStaticLimitRules::from_compiled_policy_json(&raw, &fingerprint).unwrap();
+        let perpetual = &mut configuration["perpetual"];
+        perpetual["compiled_policy_json"] = json!(raw);
+        perpetual["policy_fingerprint"] = json!(fingerprint);
+        perpetual["limit_rules"] = rules.to_record();
+        perpetual["limit_rules_fingerprint"] = json!(rules.content_fingerprint());
+
+        let error = Components::new(configuration.clone()).err().unwrap();
+        assert!(
+            error.0.contains("compiled market policy record encoding"),
+            "{error}"
+        );
+    }
+}
+
 fn apply(history: &mut Harness, input: &Value) {
     let planned = history.prepare(input).unwrap();
     coordinate(&mut history.store, &mut history.components, &planned).unwrap();

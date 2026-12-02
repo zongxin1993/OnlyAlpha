@@ -1,6 +1,5 @@
 //! Isolated execution planning and exact committed projection recovery.
 //! Storage drivers, provider rules and official Runtime activation remain outside this library.
-mod canonical_roundtrip;
 mod components;
 mod model;
 mod perpetual;
@@ -38,6 +37,9 @@ extern crate self as onlyalpha_execution;
 const FIXTURE: &str = include_str!("../../../test-data/execution/domain-inputs.json");
 #[cfg(test)]
 const SETTLEMENT_FIXTURE: &str = include_str!("../../../test-data/settlement/common-v1.json");
+#[cfg(test)]
+#[path = "tests/prepared_record_tests.rs"]
+mod prepared_record_tests;
 #[cfg(test)]
 #[path = "tests/projection_digest_tests.rs"]
 mod projection_digest_tests;

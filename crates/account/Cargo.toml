@@ -7,6 +7,7 @@ publish.workspace = true
 [lints]
 workspace = true
 [dependencies]
+onlyalpha-json = { path = "../json", default-features = false }
 onlyalpha-position = { path = "../position" }
 onlyalpha-margin = { path = "../margin" }
 onlyalpha-domain = { path = "../domain" }

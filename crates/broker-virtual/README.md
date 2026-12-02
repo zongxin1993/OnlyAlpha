@@ -8,6 +8,8 @@
 
 适用于 BACKTEST 和 SIM。输入采用 [Domain](../domain/src/lib.rs) 的不可变 Bar、初始 Money 和 [Broker](../broker/src/lib.rs) 的 Scope、命令和 Journal。调用方显式推进模拟时钟。金额按十进制定点精度运算，BigDecimal 用于归一化、截断与舍入，serde_json 用于配置和检查点。
 
+[`onlyalpha-json`](../json/README.md) 提供规范记录编码及字节计量。
+
 ## 公开接口
 
 [`provider::VIRTUAL_BROKER_TYPE_ID`、`descriptor` 和 `normalize_configuration`](src/provider.rs) 分别提供 Product 类型 `onlyalpha.virtual_broker`、类别为 `BROKER` 的公开描述符，以及原生配置的规范化结果。当前公开描述符接受 `latency`（各操作纳秒数）与 `maximum_fill_quantity`（精确十进制字符串）。宿主先按描述符核验公开字段和类型，再把原配置交给模拟场所解析。解析失败返回 Broker 错误；成功结果供核对 `source_binding()["configuration"]`，创建场所仍使用原配置。生产节点按 `BROKER` 类别注册该描述符和原生校验函数，使用 [IMPLEMENTATION_VERSION](src/lib.rs) 核对已链接的库版本，并用 [provider::CAPABILITIES](src/provider.rs) 核对场所支持的操作。

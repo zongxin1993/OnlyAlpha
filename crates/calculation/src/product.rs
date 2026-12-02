@@ -136,9 +136,11 @@ fn scalar(v: &Value, work: &mut Work) -> Result<Value> {
         "NULL" if value.is_null() => Value::Null,
         "BOOLEAN" => json!(value.as_bool().ok_or(Error::Invalid)?),
         "STRING" => json!(text(value)?),
-        "INTEGER" => {
-            serde_json::from_str(&integer(value)?.to_string()).map_err(|_| Error::Invalid)?
-        }
+        "INTEGER" => integer(value)?
+            .to_string()
+            .parse::<onlyalpha_json::Number>()
+            .map(Value::Number)
+            .map_err(|_| Error::Invalid)?,
         "DECIMAL" => decimal(value, work)?,
         _ => return Err(Error::Invalid),
     };

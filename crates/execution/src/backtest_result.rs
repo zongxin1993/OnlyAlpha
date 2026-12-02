@@ -34,11 +34,11 @@ impl BacktestResult {
         self.value.clone()
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        Ok(serde_json::to_vec(&self.value)?)
+        Ok(onlyalpha_json::compact_bytes(&self.value))
     }
 }
 fn timestamp(v: &Value) -> Result<OnlyTimestamp, Error> {
-    if v.to_string().len() > 100 {
+    if onlyalpha_json::compact_len(&v) > 100 {
         return Err(err("RESULT_TIME_BOUND"));
     }
     let t = OnlyTimestamp::from_record(v)?;
@@ -222,7 +222,7 @@ impl Components {
         let account = self.account.snapshot();
         let position = self.position.state();
         let ledger = self.ledger.state();
-        let orders: Value = serde_json::from_slice(&boundary(self.order.checkpoint())?.0)?;
+        let (orders, _) = boundary(self.order.checkpoint_record())?;
         let genesis = Self::new(self.config.clone())?;
         let mut diagnostics = Vec::new();
         if requested != "COMPLETED" {

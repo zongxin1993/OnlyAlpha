@@ -312,7 +312,8 @@ impl Discovery {
     pub fn header(&self) -> Value {
         let mut r = json!({"command":self.command.record(),"proof":self.proof,"as_of":self.as_of,"presence":match self.presence{Presence::Present=>"PRESENT",Presence::AbsentProven=>"ABSENT_PROVEN",Presence::Inconclusive=>"INCONCLUSIVE"},"view":self.view.as_ref().map(OrderView::record)});
         if let Some(n) = &self.economic_through {
-            r["economic_through_ns"] = serde_json::from_str(&n.to_string()).expect("integer");
+            r["economic_through_ns"] =
+                Value::Number(n.to_string().parse().expect("integer spelling"));
         }
         r
     }

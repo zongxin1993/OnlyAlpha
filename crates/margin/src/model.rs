@@ -20,7 +20,7 @@ pub(crate) fn external<T, E: fmt::Display>(v: Result<T, E>) -> Result<T, Error> 
     v.map_err(|e| Error(e.to_string()))
 }
 pub fn digest(v: &Value) -> String {
-    Sha256::digest(v.to_string().as_bytes())
+    Sha256::digest(&onlyalpha_json::compact_bytes(v))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -84,7 +84,7 @@ pub(crate) fn currency(v: &Value) -> Result<u8, Error> {
     Ok(c.precision())
 }
 pub(crate) fn time(v: &Value) -> Result<OnlyTimestamp, Error> {
-    if v.to_string().len() > 256 {
+    if onlyalpha_json::compact_len(&v) > 256 {
         return Err(err("MARGIN_TIME_BOUND"));
     }
     external(OnlyTimestamp::from_record(
@@ -156,7 +156,7 @@ pub(crate) fn bounded(v: &Value, bytes: usize) -> Result<(), Error> {
             _ => {}
         }
     }
-    if v.to_string().len() > bytes {
+    if onlyalpha_json::compact_len(&v) > bytes {
         return Err(err("MARGIN_SIZE_BOUND"));
     }
     Ok(())

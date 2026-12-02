@@ -307,7 +307,7 @@ impl WorkingState {
         at: u64,
     ) -> Result<Value, Error> {
         self.ready()?;
-        if request.to_string().len() > 65536
+        if onlyalpha_json::compact_len(&request) > 65536
             || self.owners.config["profiles"].get(cluster).is_none()
         {
             return Err(err("EXECUTION_PREVIEW_SCOPE"));

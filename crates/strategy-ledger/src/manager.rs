@@ -158,7 +158,7 @@ impl Manager {
     pub fn state(&self) -> Value {
         #[cfg(test)]
         STATE_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
-        json!({"schema_version":1,"config":self.config,"ledgers":self.ledgers.iter().map(|(k,v)|(k.clone(),v.record(self.precision))).collect::<BTreeMap<_,_>>(),"receipts":self.receipts,"aliases":self.aliases,"orders":self.orders,"trades":self.trades,"timeline":self.timeline.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>(),"allocation_owners":self.allocation_owners,"sequence":self.sequence,"time":self.now.as_ref().map(|n|serde_json::from_str::<Value>(&n.to_string()).expect("integer")),"trading_day":self.trading_day,"day_index":self.day_index})
+        json!({"schema_version":1,"config":self.config,"ledgers":self.ledgers.iter().map(|(k,v)|(k.clone(),v.record(self.precision))).collect::<BTreeMap<_,_>>(),"receipts":self.receipts,"aliases":self.aliases,"orders":self.orders,"trades":self.trades,"timeline":self.timeline.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>(),"allocation_owners":self.allocation_owners,"sequence":self.sequence,"time":self.now.as_ref().map(|n|n.to_string().parse::<onlyalpha_json::Number>().expect("integer")),"trading_day":self.trading_day,"day_index":self.day_index})
     }
     /// 仅由绑定的 Position 和冻结的来源原件推导资金费流水。
     pub fn apply_funding(
@@ -243,7 +243,7 @@ impl Manager {
     fn apply_inner(&mut self, input: &Value) -> Result<Outcome, Error> {
         #[cfg(test)]
         RECOVERY_COMMAND_APPLICATIONS.with(|count| count.set(count.get() + 1));
-        if input.to_string().len() > 65536 {
+        if onlyalpha_json::compact_len(&input) > 65536 {
             return Err(err("LEDGER_COMMAND_BOUND"));
         }
         let r = row(
@@ -301,9 +301,9 @@ impl Manager {
                 || self
                     .journal
                     .iter()
-                    .map(|v| v.to_string().len())
+                    .map(|v| onlyalpha_json::compact_len(v))
                     .sum::<usize>()
-                    + cmd.to_string().len()
+                    + onlyalpha_json::compact_len(&cmd)
                     > 8 * 1024 * 1024)
         {
             return Err(err("LEDGER_JOURNAL_BOUND"));

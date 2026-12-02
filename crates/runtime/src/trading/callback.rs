@@ -28,7 +28,7 @@ impl FrozenFactor {
                 "factor_group": group,
                 "expression_fingerprint": self.expression.expr().fingerprint(),
             });
-            return onlyalpha_execution::digest(binding.to_string().as_bytes());
+            return onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(&binding));
         }
         if self.expression.bound_asset {
             let binding = serde_json::json!({
@@ -36,7 +36,7 @@ impl FrozenFactor {
                 "schema_version": 1,
                 "asset_fingerprint": self.expression.expr().fingerprint(),
             });
-            return onlyalpha_execution::digest(binding.to_string().as_bytes());
+            return onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(&binding));
         }
         onlyalpha_execution::digest(self.expression.expr().canonical().as_bytes())
     }
