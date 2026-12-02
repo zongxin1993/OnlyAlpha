@@ -4,7 +4,7 @@ use onlyalpha_domain::{
     market::OnlyBar,
     time::OnlyTimestamp,
 };
-use serde_json::Value;
+use onlyalpha_json::{Number, Value};
 use std::{collections::BTreeMap, fmt};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnlyEventError {
@@ -211,7 +211,7 @@ impl OnlyEventPayload {
                     || v.is_string()
                     || v.is_boolean()
                     || v.as_number()
-                        .is_some_and(|n| n.to_string().parse::<num_bigint::BigInt>().is_ok()) =>
+                        .is_some_and(|n| n.as_str().parse::<num_bigint::BigInt>().is_ok()) =>
             {
                 Ok(())
             }
@@ -296,8 +296,8 @@ fn validate_json(value: &Value) -> Result<(), OnlyEventError> {
             Value::Array(array) => pending.extend(array),
             Value::Number(number) => {
                 number
-                    .to_string()
-                    .parse::<serde_json::Number>()
+                    .as_str()
+                    .parse::<Number>()
                     .map_err(|_| invalid("invalid JSON numeric token"))?;
             }
             _ => {}

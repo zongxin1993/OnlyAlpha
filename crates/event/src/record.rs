@@ -6,31 +6,51 @@ use onlyalpha_domain::{
     market::OnlyBar,
     time::{OnlyTimestamp, OnlyUtcDateTime},
 };
-use serde_json::{Value, json};
+use onlyalpha_json::{Map, Value, json};
 use std::{collections::BTreeMap, str::FromStr};
+
+#[path = "record_json.rs"]
+mod wire;
+
 fn text(v: &Value) -> Result<&str, OnlyEventError> {
     v.as_str()
         .ok_or_else(|| OnlyEventError::Record("expected string".into()))
 }
+
+#[cfg(test)]
+#[path = "tests/record_json.rs"]
+mod tests;
 fn integer(v: &Value) -> Result<BigInt, OnlyEventError> {
     v.as_number()
         .ok_or_else(|| OnlyEventError::Record("expected integer".into()))?
-        .to_string()
+        .as_str()
         .parse()
         .map_err(|_| OnlyEventError::Record("expected integer".into()))
 }
 fn number(v: impl ToString) -> Value {
     Value::Number(v.to_string().parse().expect("canonical exact integer"))
 }
+
+fn payload_record(kind: &str, value: Value) -> Value {
+    Value::Object(Map::from_iter([
+        ("kind".into(), Value::String(kind.into())),
+        ("value".into(), value),
+    ]))
+}
+
 impl OnlyEvent {
     pub fn to_record(&self) -> Value {
-        let i = &self.input;
-        let payload = match &i.payload {
-            OnlyEventPayload::Bar(v) => json!({"kind":"OnlyBar","value":v.to_record()}),
-            OnlyEventPayload::Mapping(v) => json!({"kind":"mapping","value":v}),
-            OnlyEventPayload::Scalar(v) => json!({"kind":"scalar","value":v}),
+        let payload = match &self.input.payload {
+            OnlyEventPayload::Bar(v) => payload_record("OnlyBar", v.to_record()),
+            OnlyEventPayload::Mapping(v) => payload_record("mapping", json!(v)),
+            OnlyEventPayload::Scalar(v) => payload_record("scalar", json!(v)),
         };
-        json!({
+        self.record_with_payload(payload)
+    }
+
+    fn record_with_payload(&self, payload: Value) -> Value {
+        let i = &self.input;
+        let mut record = json!({
             "schema_version": 2,
             "event_id": i.event_id.to_string(),
             "event_type": i.event_type.value(),
@@ -46,9 +66,10 @@ impl OnlyEvent {
             "correlation_id": i.correlation_id.map(|v| v.to_string()),
             "causation_id": i.causation_id.map(|v| v.to_string()),
             "priority": i.priority.name(),
-            "payload": payload,
             "metadata": i.metadata,
-        })
+        });
+        record["payload"] = payload;
+        record
     }
     pub fn from_record(v: &Value) -> Result<Self, OnlyEventError> {
         (|| {
@@ -141,10 +162,9 @@ impl OnlyEvent {
         .map_err(|e: OnlyEventError| OnlyEventError::Record(e.to_string()))
     }
     pub fn to_json(&self) -> Result<String, OnlyEventError> {
-        serde_json::to_string(&self.to_record()).map_err(|e| OnlyEventError::Record(e.to_string()))
+        wire::write(self, &wire::EVENT_LIMITS)
     }
     pub fn from_json(s: &str) -> Result<Self, OnlyEventError> {
-        let v = serde_json::from_str(s).map_err(|e| OnlyEventError::Record(e.to_string()))?;
-        Self::from_record(&v)
+        wire::read(s, &wire::EVENT_LIMITS)
     }
 }

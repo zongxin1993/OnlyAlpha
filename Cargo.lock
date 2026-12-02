@@ -1834,6 +1834,7 @@ version = "0.11.1"
 dependencies = [
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
 ]
 

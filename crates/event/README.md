@@ -11,12 +11,14 @@
 
 事件总线不是交易执行或持久发布 Authority；持久化与正式生命周期发布通过明确端口交给调用方。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)。
+直接依赖 [`onlyalpha-domain`](../domain/README.md) 和 [`onlyalpha-json`](../json/README.md)。非 wasm32 目标启用 Schema 校验，wasm32 目标复用严格读取和领域核验。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
 
 OnlyEvent::new / from_record / to_record 校验与表示事件；OnlyEventBus::publish / subscribe / dispatch_one / drain 处理观察队列。OnlyEventCallbackContext、订阅句柄和视图限制回调能力；OnlyDirectEventPublicationPort / OnlyDurableEventPublicationPort / OnlyLifecycleEventPublicationPort 定义发布边界。
+
+`OnlyEvent::from_json` 严格读取 [Event v2](../../contracts/json/event/event.schema.json)。宿主在领域构造前验证结构，Bar 载荷复用 Domain Bar v1 契约。`OnlyEvent::to_json` 输出排序紧凑 UTF-8，保留精确数值。字节读写入口各采用 8 MiB 上限，并限制深度、节点、对象成员和数字字面量。读取成功的事件可在相同限额下写出，资源超限返回 `Record`，消息为 `JSON_RESOURCE_LIMIT`。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
@@ -41,7 +43,7 @@ pub use ports::*;
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-event
+python3 scripts/unit_tests.py
 cargo doc -p onlyalpha-event --no-deps
 ```
 
