@@ -11,12 +11,20 @@ use onlyalpha_domain::{
     market::{OnlyBar, OnlyBarType},
     time::OnlyTimestamp,
 };
-use serde_json::{Map, Number, Value, json};
+use onlyalpha_json::{Map, Number, Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     str::FromStr,
     sync::Arc,
 };
+
+#[path = "snapshot_json.rs"]
+mod snapshot_json;
+
+#[cfg(test)]
+#[path = "../tests/snapshot_json.rs"]
+mod snapshot_json_tests;
+
 fn invalid(message: impl ToString) -> OnlyMarketDataStateError {
     OnlyMarketDataStateError::Record(message.to_string())
 }
@@ -209,9 +217,9 @@ impl OnlyMarketDataSnapshot {
         Ok(result)
     }
     pub fn to_json(&self) -> Result<String, OnlyMarketDataStateError> {
-        serde_json::to_string(&self.to_record()).map_err(invalid)
+        snapshot_json::write(self, &snapshot_json::SNAPSHOT_LIMITS)
     }
     pub fn from_json(input: &str) -> Result<Self, OnlyMarketDataStateError> {
-        Self::from_record(&serde_json::from_str(input).map_err(invalid)?)
+        snapshot_json::read(input, &snapshot_json::SNAPSHOT_LIMITS)
     }
 }

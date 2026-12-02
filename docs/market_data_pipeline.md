@@ -212,6 +212,8 @@ Cluster Pipeline 按完整 Runtime/Cluster/Factor/Indicator Scope 更新匹配 B
 `OnlyMarketDataSnapshot` 使用 Unix 纳秒 ts_event/ts_init、Runtime/Cluster Scope、主 Bar、当前时间片 updated
 BarTypes、latest closed/history、TradingDay、SessionType 和 quality flags。所有映射只读，Bar 本身 frozen。Cluster View 只包含其订阅的 BarType。
 
+独立 JSON 入口使用 [Snapshot v2 Schema](../contracts/json/market-data/snapshot.schema.json)，复用 Domain 的 Bar 和 BarType 结构。读取拒绝重复键，宿主校验结构，再由 Snapshot 校验作用域、主 Bar 锚点和历史关系。原始输入和规范紧凑输出各限 64 MiB，归一化后的记录也必须在同一限额内可写。时间和历史版本继续使用精确 JSON 整数。
+
 查询 API 包括 `latest_closed/require_latest_closed/current_partial/was_updated/require_same_event_time`、
 `history`。`require_same_event_time` 只接受 `bar_end == primary_bar.end`。
 

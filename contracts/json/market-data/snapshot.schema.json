@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:onlyalpha:json:market-data:snapshot:2",
+  "type": "object",
+  "properties": {
+    "schema_version": { "const": 2 },
+    "engine_id": { "type": "string" },
+    "runtime_id": { "type": "string" },
+    "cluster_id": { "type": ["string", "null"] },
+    "ts_event_ns": { "type": "integer" },
+    "ts_init_ns": { "type": "integer" },
+    "primary_bar_type": { "$ref": "#/$defs/barType" },
+    "visible_bar_types": { "$ref": "#/$defs/barTypes", "minItems": 1 },
+    "updated_bar_types": { "$ref": "#/$defs/barTypes" },
+    "series": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/series" } },
+    "quality_flags": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": [
+    "schema_version", "engine_id", "runtime_id", "cluster_id", "ts_event_ns", "ts_init_ns",
+    "primary_bar_type", "visible_bar_types", "updated_bar_types", "series", "quality_flags"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "barType": { "$ref": "urn:onlyalpha:json:domain:bar:1#/$defs/barType" },
+    "barTypes": { "type": "array", "items": { "$ref": "#/$defs/barType" } },
+    "series": {
+      "type": "object",
+      "properties": {
+        "bar_type": { "$ref": "#/$defs/barType" },
+        "version": { "type": "integer", "minimum": 1 },
+        "history": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "urn:onlyalpha:json:domain:bar:1" }
+        }
+      },
+      "required": ["bar_type", "version", "history"],
+      "additionalProperties": false
+    }
+  }
+}
