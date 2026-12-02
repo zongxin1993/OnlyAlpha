@@ -31,7 +31,7 @@ const INPUT_LIMITS: JsonLimits = JsonLimits {
     max_object_members: MAX_DAG_NODES,
     max_errors: 8,
     max_number_bytes: 4096,
-    max_abs_exponent: 4096,
+    max_abs_exponent: Some(4096),
 };
 const SCHEMA_LIMITS: SchemaLimits = SchemaLimits {
     document: JsonLimits {

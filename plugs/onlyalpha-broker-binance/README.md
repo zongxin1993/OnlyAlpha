@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+私有响应沿用整份正文的证据准入条件，包括现行读取工作预算和有限数值检查。严格 JSON 值须与原生解码一致，才进入既有接收或拒绝判定。准入失败仍沿已派发操作的 `UNKNOWN` 路径处理。
+
 | 入口 | 输入和结果 |
 |---|---|
 | [SpotBroker::open、checkpoint](src/gateway.rs) | 核对 Config、BoundCredentials、显式 Trust/Clock、两个持久化端口、检查点和队列容量。空历史可从头打开。已有历史要求检查点与绑定、Journal 前缀和原始观察前缀精确一致。 |

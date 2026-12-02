@@ -92,7 +92,7 @@ pub struct JsonLimits {
     pub max_object_members: usize,
     pub max_errors: usize,
     pub max_number_bytes: usize,
-    pub max_abs_exponent: usize,
+    pub max_abs_exponent: Option<usize>,
 }
 pub struct Document; // 私有、不可变；保留原文和解析值
 pub struct SchemaCatalog; // 精确、不可变的 schema 集合与编译后校验器

@@ -9,7 +9,7 @@ fn limits() -> JsonLimits {
         max_object_members: 128,
         max_errors: 4,
         max_number_bytes: 64,
-        max_abs_exponent: 64,
+        max_abs_exponent: Some(64),
     }
 }
 
@@ -49,6 +49,10 @@ fn marker_objects_remain_objects_and_numbers_remain_exact() {
     let input = r#"{"marker":{"$serde_json::private::Number":"12"},"raw":{"$serde_json::private::RawValue":"[1]"},"n":9007199254740993,"decimal":1.0000000000000001}"#;
     let document = parse(input.as_bytes(), &limits()).unwrap();
     assert_eq!(document.raw(), input);
+    assert_eq!(
+        parse_value(input.as_bytes(), &limits()).unwrap(),
+        *document.value()
+    );
     assert!(document.value()["marker"].is_object());
     assert!(document.value()["raw"].is_object());
     assert_eq!(document.value()["n"].as_u64(), Some(9007199254740993));
@@ -93,7 +97,7 @@ fn bounds_depth_nodes_and_numeric_expansion_before_schema_arithmetic() {
     assert!(parse(b"12", &cap).is_ok());
     assert!(matches!(parse(b"123", &cap), Err(JsonError::ResourceLimit)));
     cap = limits();
-    cap.max_abs_exponent = 2;
+    cap.max_abs_exponent = Some(2);
     assert!(parse(b"1e2", &cap).is_ok());
     for input in ["1e3", "1e-3", "1e999999999999999999999"] {
         assert!(matches!(
@@ -101,6 +105,16 @@ fn bounds_depth_nodes_and_numeric_expansion_before_schema_arithmetic() {
             Err(JsonError::ResourceLimit)
         ));
     }
+    cap.max_abs_exponent = None;
+    let finite_underflow = "1e-999999999999999999999";
+    let value = parse_value(finite_underflow.as_bytes(), &cap).unwrap();
+    assert_eq!(value.to_string(), finite_underflow);
+    assert_eq!(value.as_f64(), Some(0.0));
+    cap.max_number_bytes = finite_underflow.len() - 1;
+    assert_eq!(
+        parse_value(finite_underflow.as_bytes(), &cap),
+        Err(JsonError::ResourceLimit)
+    );
 }
 
 #[test]
@@ -142,6 +156,38 @@ fn schema_limits() -> SchemaLimits {
         max_regex_bytes: 1024 * 1024,
         max_regex_backtracks: 100_000,
     }
+}
+
+#[test]
+#[cfg(feature = "schema")]
+fn schema_arithmetic_requires_an_exponent_bound() {
+    let cap = JsonLimits {
+        max_abs_exponent: None,
+        ..limits()
+    };
+    let resource = SchemaResource {
+        id: "urn:test:record:1",
+        json: "true",
+    };
+    assert!(matches!(
+        SchemaCatalog::compile(
+            &[resource],
+            &SchemaLimits {
+                document: cap.clone(),
+                ..schema_limits()
+            }
+        ),
+        Err(JsonError::ResourceLimit)
+    ));
+    let validator = catalog("true").unwrap();
+    assert_eq!(
+        validator.validate(resource.id, &json!(1), &cap),
+        Err(JsonError::ResourceLimit)
+    );
+    assert!(matches!(
+        validator.parse_and_validate(resource.id, b"1", &cap),
+        Err(JsonError::ResourceLimit)
+    ));
 }
 
 #[test]

@@ -12,6 +12,8 @@ Domain 提供冻结 Asia/Shanghai 时区、日历和金融值；CN A 股插件�
 
 ## 公开接口
 
+响应先按严格 JSON 读取并核对服务商状态码。成功数据通过[表格 Schema](../../contracts/json/plugin/tushare-table.schema.json)检查字段与行结构，列宽由表格解码器核对。原始响应继续用于证据，凭据回显检查在响应交付前执行。
+
 - [daily_authoring](src/lib.rs) 保留原配置和 descriptor 身份；声明不能证明运行安装。
 - [native_authoring、DailyFactory 和 history_identity](src/source.rs) 描述沪深上市股票数据源，每份配置选择 XSHG 或 XSHE。通过 HistoricalDays 的公开查询、逐项获取和纯回放接口返回原始响应、冻结日历、日线及复权依据。收盘完整性由正式历史存储验证。基金分类与北交所 Session 制度超出当前正式数据源的支持范围。
 - [HttpTransport::new](src/http.rs) 接受显式 Secret 明文借用与 Trust，内部以 Zeroizing 持有，不实现 Debug/序列化。所有错误只暴露固定错误码；HTTP 权限错误和响应结构错误分别拒绝。`Table::decode` 保留 JSON 数字的十进制原文，检查重复字段、宽度和上限。

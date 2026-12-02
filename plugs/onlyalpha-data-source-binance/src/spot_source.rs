@@ -12,7 +12,7 @@ use onlyalpha_domain::{
     market::{OnlyBar, OnlyBarSemantic},
     time::OnlyTimestamp,
 };
-use onlyalpha_integration_contract::{Descriptor, source::*};
+use onlyalpha_integration_contract::{Descriptor, authoring::parse_configuration_object, source::*};
 use onlyalpha_market_data_construction::OnlyConstructionCapability;
 use rustls::pki_types::pem::PemObject;
 use serde_json::{Value, json, value::RawValue};
@@ -45,7 +45,7 @@ fn budget(end: Instant) -> Result<Budget, SourceError> {
     )
     .map_err(|_| SourceError::Timeout)
 }
-const WORK: usize = 64 * 1024 * 1024;
+pub(crate) const WORK: usize = 64 * 1024 * 1024;
 fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -99,7 +99,8 @@ impl Factory for SpotFactory {
     fn validate_configuration(&self, configuration: &RawValue) -> Result<(), SourceError> {
         crate::spot_authoring(WORK)
             .and_then(|r| r.validate_public_configuration(configuration, WORK))
-            .map_err(|_| SourceError::Invalid)
+            .map_err(spot_rest::configuration_error)
+            .map_err(SourceError::from)
     }
     fn create(
         &self,
@@ -129,7 +130,8 @@ struct Spot {
 impl Spot {
     fn new(raw: &RawValue, trust: &Trust, clock: Arc<dyn Clock>) -> Result<Self, SourceError> {
         let rest = PublicRest::from_configuration(raw, WORK, trust)?;
-        let c: Value = serde_json::from_str(raw.get()).map_err(|_| SourceError::Invalid)?;
+        let document = parse_configuration_object(raw, WORK).map_err(spot_rest::configuration_error)?;
+        let c = document.value();
         let environment = c["environment"].as_str().unwrap_or("GLOBAL");
         let profile = c["endpoint_profile"]
             .as_str()
@@ -191,7 +193,7 @@ impl Spot {
             Duration::try_from_secs_f64(c[key].as_f64().unwrap_or(default))
                 .map_err(|_| SourceError::Invalid)
         };
-        let integer = |key: &str, default: u64| max_integer(&c, key, default);
+        let integer = |key: &str, default: u64| max_integer(c, key, default);
         Ok(Self {
             rest,
             identity,

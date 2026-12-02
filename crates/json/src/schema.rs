@@ -126,7 +126,7 @@ impl SchemaCatalog {
         resources: &[SchemaResource<'_>],
         limits: &SchemaLimits,
     ) -> Result<Self, JsonError> {
-        if resources.len() > limits.max_resources {
+        if resources.len() > limits.max_resources || limits.document.max_abs_exponent.is_none() {
             return Err(JsonError::ResourceLimit);
         }
         let mut total = 0usize;
@@ -221,20 +221,20 @@ impl SchemaCatalog {
         let validator = self.validators.get(id).ok_or(JsonError::SchemaMissing)?;
         crate::parse::check_value(value, limits)?;
         crate::encode::check_input_size(value, limits.max_input_bytes)?;
-        Self::validate_instance(validator, value, limits.max_errors)
+        Self::validate_instance(validator, value, limits)
     }
 
     fn validate_instance(
         validator: &jsonschema::Validator,
         value: &Value,
-        max_errors: usize,
+        limits: &JsonLimits,
     ) -> Result<(), JsonError> {
-        if max_errors == 0 {
+        if limits.max_errors == 0 || limits.max_abs_exponent.is_none() {
             return Err(JsonError::ResourceLimit);
         }
         let mut errors = validator.iter_errors(value);
         let mut issues = Vec::new();
-        for error in errors.by_ref().take(max_errors) {
+        for error in errors.by_ref().take(limits.max_errors) {
             if let Some(error) = execution_error(error.kind()) {
                 return Err(error);
             }
@@ -266,7 +266,7 @@ impl SchemaCatalog {
     ) -> Result<Document, JsonError> {
         let document = parse(input, limits)?;
         let validator = self.validators.get(id).ok_or(JsonError::SchemaMissing)?;
-        Self::validate_instance(validator, document.value(), limits.max_errors)?;
+        Self::validate_instance(validator, document.value(), limits)?;
         Ok(document)
     }
 }

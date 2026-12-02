@@ -1,6 +1,7 @@
 use crate::{Result, err};
 use hmac::{Hmac, KeyInit, Mac};
 use onlyalpha_broker::DispatchResult;
+use onlyalpha_json::JsonLimits;
 use serde_json::Value;
 use sha2::Sha256;
 use std::collections::BTreeMap;
@@ -74,13 +75,33 @@ pub(crate) fn error_outcome(status: u16, code: Option<i64>) -> DispatchResult {
     }
 }
 pub(crate) fn wire_json(bytes: &[u8]) -> Result<Value> {
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+    const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+    if bytes.is_empty() || bytes.len() > MAX_RESPONSE_BYTES {
         return Err(err("BINANCE_RESPONSE_SIZE"));
     }
     let raw = std::str::from_utf8(bytes).map_err(|_| err("BINANCE_RESPONSE_UTF8"))?;
+    // 已发送操作的结果必须先满足现行整份正文的证据准入条件。
     onlyalpha_metadata_json::canonical_json(raw, bytes.len().saturating_mul(16))
         .map_err(|_| err("BINANCE_RESPONSE_AMBIGUOUS"))?;
-    serde_json::from_slice(bytes).map_err(|_| err("BINANCE_RESPONSE_JSON"))
+    let admitted: Value =
+        serde_json::from_slice(bytes).map_err(|_| err("BINANCE_RESPONSE_JSON"))?;
+    let limits = JsonLimits {
+        max_input_bytes: MAX_RESPONSE_BYTES,
+        max_output_bytes: MAX_RESPONSE_BYTES,
+        max_depth: 127,
+        max_nodes: bytes.len(),
+        max_object_members: bytes.len(),
+        max_errors: 1,
+        max_number_bytes: bytes.len(),
+        // 数值已按现行全正文准入检查。严格解码只保留字面量，不做 Schema 算术。
+        max_abs_exponent: None,
+    };
+    let decoded = onlyalpha_json::parse_value(bytes, &limits)
+        .map_err(|_| err("BINANCE_RESPONSE_AMBIGUOUS"))?;
+    if decoded != admitted {
+        return Err(err("BINANCE_RESPONSE_AMBIGUOUS"));
+    }
+    Ok(decoded)
 }
 #[cfg(test)]
 #[path = "tests/private_protocol.rs"]
