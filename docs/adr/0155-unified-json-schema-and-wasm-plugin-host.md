@@ -11,7 +11,11 @@
 
 ## 决定
 
-业务结构契约以 JSON Schema Draft 2020-12 在 `contracts/json/` 统一维护。薄公共库 `onlyalpha-json` 提供 Rust 工程唯一的原始 JSON 解析/编码和标准 schema 校验入口，内部复用 Serde 与 `jsonschema = "=0.63.2"`，后者关闭默认 features，仅启用 arbitrary-precision。公共库不依赖业务实现；领域约束、当前状态、权限、身份和恢复由各所属模块拥有。
+JSON Schema 仅用于正式对外 JSON 接口的输入和输出，适用性由契约归属和实际消费者决定。采用 JSON Schema Draft 2020-12 的独立结构契约统一维护于 `contracts/json/`。已有 OpenAPI 或 WIT 契约继续由各自的接口规范维护。
+
+工程内部的函数调用、模块与 crate 间流转、状态机、内部检查点和身份编码使用相应类型与所属模块的校验，禁止套用 JSON Schema。内部落盘与恢复仍需校验版本、完整性和领域关系。若文件本身是正式对外交换格式，其 JSON 输入和输出按该接口契约处理。
+
+薄公共库 `onlyalpha-json` 提供 Rust 工程唯一的原始 JSON 解析与编码入口，并提供独立的标准 Schema 校验能力。库内部复用 Serde 与 `jsonschema = "=0.63.2"`，后者关闭默认 features，仅启用 arbitrary-precision。公共库不依赖业务实现。领域约束、当前状态、权限、身份和恢复由各所属模块拥有。
 
 标准校验器在宿主执行。WASM 作者实现只使用公共库的严格解析和编码，不携带 schema 校验器；关闭其 schema feature。schema 资源精确装配，禁止网络和文件自动检索，重复键、类型真实性及资源限制在解析边界保证。默认值补齐、秘密使用和操作授权不由 JSON Schema 注解产生。
 
