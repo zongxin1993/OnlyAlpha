@@ -5,12 +5,19 @@ use onlyalpha_domain::{
     base::OnlyDomainModel, identifiers::OnlyClusterId, market::OnlyBar, time::OnlyTimestamp,
 };
 use onlyalpha_market_data_construction::*;
-use serde_json::{Map, Value, json};
+use onlyalpha_json::{JsonLimits, Map, Value, check_encoding_limits, json};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
 };
+
+#[path = "recovery_json.rs"]
+mod wire;
+
+#[cfg(test)]
+#[path = "tests/pipeline_checkpoint.rs"]
+mod tests;
 struct Restored<C> {
     chain: String,
     managers: BTreeMap<String, OnlyConstructionManager>,
@@ -25,7 +32,6 @@ struct Restored<C> {
     quarantined: BTreeMap<OnlyClusterId, Value>,
     delivery_receipts: BTreeMap<OnlyClusterId, Value>,
 }
-const MAX_CHECKPOINT: usize = 64 * 1024 * 1024;
 fn bad() -> PipelineError {
     PipelineError::Record("CHECKPOINT_RELATION")
 }
@@ -239,18 +245,21 @@ fn delivery_receipts(
 }
 impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
     pub fn capture_checkpoint(&mut self) -> PipelineResult<Value> {
+        self.capture_bounded(&wire::CHECKPOINT_LIMITS)
+    }
+    fn capture_bounded(&mut self, limits: &JsonLimits) -> PipelineResult<Value> {
         if self.failed {
             return Err(PipelineError::RecoveryRequired);
         }
         self.failed = true;
-        let result = catch_unwind(AssertUnwindSafe(|| self.capture_inner()))
+        let result = catch_unwind(AssertUnwindSafe(|| self.capture_inner(limits)))
             .unwrap_or(Err(PipelineError::Shared("CHECKPOINT_PANIC")));
         if result.is_ok() {
             self.failed = false;
         }
         result
     }
-    fn capture_inner(&mut self) -> PipelineResult<Value> {
+    fn capture_inner(&mut self, limits: &JsonLimits) -> PipelineResult<Value> {
         delivery_receipts(
             &self.program,
             &self.delivery.capture_checkpoint(),
@@ -268,6 +277,8 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             .calculations
             .capture()
             .map_err(|_| PipelineError::Shared("CHECKPOINT_CALCULATION"))?;
+        let mut remaining = limits.max_output_bytes;
+        let port = wire::bound_component(port, limits, 1, &mut remaining)?;
         positions(
             &self.program,
             &mut self.calculations,
@@ -279,7 +290,11 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
         let managers = self
             .managers
             .iter()
-            .map(|(k, m)| Ok(json!([k, m.capture_checkpoint().map_err(|_| bad())?])))
+            .map(|(k, m)| {
+                let checkpoint = m.capture_checkpoint().map_err(|_| bad())?;
+                let checkpoint = wire::bound_component(checkpoint, limits, 3, &mut remaining)?;
+                Ok(json!([k, checkpoint]))
+            })
             .collect::<PipelineResult<Vec<_>>>()?;
         let frontiers = self
             .frontiers
@@ -301,10 +316,9 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             "calculations": port, "quarantined": self.quarantined.values().collect::<Vec<_>>(),
             "delivery_receipts":self.delivery_receipts.values().collect::<Vec<_>>()
         });
+        check_encoding_limits(&value, limits).map_err(|_| bad())?;
         value["component_bindings"] = component_bindings(&value)?;
-        if value.to_string().len() > MAX_CHECKPOINT {
-            return Err(bad());
-        }
+        check_encoding_limits(&value, limits).map_err(|_| bad())?;
         Ok(value)
     }
     pub fn restore_checkpoint(
@@ -312,16 +326,9 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
         bytes: &[u8],
         expected_digest: &str,
     ) -> PipelineResult<()> {
-        validate_digest(expected_digest)?;
-        if bytes.len() > MAX_CHECKPOINT {
-            return Err(bad());
-        }
-        let value: Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
-        if value.to_string().as_bytes() != bytes || digest(&value) != expected_digest {
-            return Err(bad());
-        }
+        let document = wire::read(bytes, expected_digest, &wire::CHECKPOINT_LIMITS)?;
         // All mutation is confined to candidates, including process creation/restoration.
-        let result = catch_unwind(AssertUnwindSafe(|| self.restore_candidate(&value)))
+        let result = catch_unwind(AssertUnwindSafe(|| self.restore_candidate(document.value())))
             .unwrap_or(Err(PipelineError::Shared("RESTORE_PANIC")))?;
         self.chain = result.chain;
         self.managers = result.managers;
@@ -339,16 +346,11 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
         Ok(())
     }
     fn restore_candidate(&self, value: &Value) -> PipelineResult<Restored<C>> {
-        let (program_key, expected_program) = match value["schema_version"].as_u64() {
-            Some(2) => ("program", self.program.to_record()),
-            Some(3) => ("program_fingerprint", json!(self.program.fingerprint())),
-            _ => return Err(bad()),
-        };
         object(
             value,
             &[
                 "schema_version",
-                program_key,
+                "program_fingerprint",
                 "processed",
                 "chain",
                 "last_init_ns",
@@ -364,7 +366,9 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
                 "delivery_receipts",
             ],
         )?;
-        if value[program_key] != expected_program {
+        if value["schema_version"].as_u64() != Some(3)
+            || value["program_fingerprint"] != self.program.fingerprint()
+        {
             return Err(bad());
         }
         if value["component_bindings"] != component_bindings(value)? {

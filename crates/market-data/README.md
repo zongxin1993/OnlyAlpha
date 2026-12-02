@@ -11,7 +11,7 @@
 
 不拥有 Source 准入、外部数据采集或经济执行；行情可读或准备完成不等于获准交易。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-calculation`](../calculation/README.md)、[`onlyalpha-market-data-construction`](../market-data-construction/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-calculation`](../calculation/README.md)、[`onlyalpha-market-data-construction`](../market-data-construction/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -34,6 +34,8 @@ pub mod state;
 
 流水线持有最新行情、计算及交付状态，capture_checkpoint / restore_checkpoint 校验关联后恢复；PipelineError 报告失败。持久化和正式准入由调用方管理。
 
+当前 Pipeline 入口接收 [v3 检查点](../../contracts/json/market-data/pipeline-checkpoint.schema.json)。恢复要求调用方预先持有原文 SHA-256，核对紧凑排序 UTF-8、结构和组件关系。输入和输出上限为 64 MiB，宿主启用 Schema 校验。全部候选状态验证完成后才一次安装。已发行的 v2 检查点由原绑定版本和工件读取。
+
 ## 使用与验证
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。
@@ -43,7 +45,7 @@ pub mod state;
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-market-data
+python3 scripts/unit_tests.py
 cargo doc -p onlyalpha-market-data --no-deps
 ```
 

@@ -387,7 +387,7 @@ fn checkpoint_three_retains_owning_delivery_receipts_and_rejects_schema_one() {
 }
 
 #[test]
-fn checkpoint_program_reference_preserves_full_state_and_exact_legacy_two_reader() {
+fn checkpoint_program_reference_preserves_full_state_and_rejects_legacy_two() {
     let mut source = pipeline();
     for i in 1..=6 {
         source.process(&input(i)).unwrap();
@@ -418,24 +418,23 @@ fn checkpoint_program_reference_preserves_full_state_and_exact_legacy_two_reader
     let legacy_bytes = legacy.to_string();
     let legacy_digest = digest(&legacy);
     let mut recovered = pipeline();
-    recovered
-        .restore_checkpoint(legacy_bytes.as_bytes(), &legacy_digest)
-        .unwrap();
-    assert_eq!(legacy.to_string(), legacy_bytes);
-    assert_eq!(digest(&legacy), legacy_digest);
+    let initial = recovered.capture_checkpoint().unwrap();
+    assert!(recovered.restore_checkpoint(legacy_bytes.as_bytes(), &legacy_digest).is_err());
+    assert_eq!(recovered.capture_checkpoint().unwrap(), initial);
+    restore(&mut recovered, &current).unwrap();
     assert_eq!(recovered.capture_checkpoint().unwrap(), current);
     assert_eq!(
         source.process(&input(7)).unwrap().to_record(),
         recovered.process(&input(7)).unwrap().to_record()
     );
     assert!(current.to_string().len() < legacy_bytes.len());
-    let mut foreign_legacy = legacy.clone();
-    foreign_legacy["program"]["consumer"] = json!("d".repeat(64));
-    assert_ne!(foreign_legacy["program"], source.program().to_record());
-    foreign_legacy["component_bindings"]["components"]["program"] =
-        json!(digest(&foreign_legacy["program"]));
+    let mut foreign = recovered.capture_checkpoint().unwrap();
+    foreign["program_fingerprint"] = json!("d".repeat(64));
+    assert_ne!(foreign["program_fingerprint"], source.program().fingerprint());
+    foreign["component_bindings"]["components"]["program_fingerprint"] =
+        json!(digest(&foreign["program_fingerprint"]));
     let before = recovered.capture_checkpoint().unwrap();
-    assert!(restore(&mut recovered, &foreign_legacy).is_err());
+    assert!(restore(&mut recovered, &foreign).is_err());
     assert_eq!(recovered.capture_checkpoint().unwrap(), before);
 }
 

@@ -33,7 +33,10 @@ impl std::fmt::Display for PipelineError {
 impl std::error::Error for PipelineError {}
 pub type PipelineResult<T> = Result<T, PipelineError>;
 pub fn digest(value: &Value) -> String {
-    Sha256::digest(value.to_string().as_bytes())
+    digest_bytes(value.to_string().as_bytes())
+}
+pub(crate) fn digest_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|v| format!("{v:02x}"))
         .collect()
