@@ -1,0 +1,66 @@
+package onlyalpha:provider@1.0.0;
+
+/// Only the host allocates these capabilities. There are no guest-callable
+/// capability constructors or I/O functions. A borrow lasts one component call.
+interface authority {
+    resource source-read {}
+    resource source-record {}
+    resource broker-read {}
+    resource broker-submit {}
+    resource broker-cancel {}
+    resource broker-reconcile {}
+
+    type request-id = u32;
+
+    enum method { get, post, put, delete }
+    record http-request {
+        route: string,
+        method: method,
+        query: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+    variant transport-effect {
+        http(http-request),
+        open-stream(tuple<string, list<u8>>),
+        receive-stream(u32),
+        send-stream(tuple<u32, list<u8>>),
+        close-stream(u32),
+        clock,
+    }
+    enum transport-error { denied, unavailable, timed-out, stopped, outcome-unknown }
+    record response {
+        status: u16,
+        received-at-ns: s64,
+        retry-after-ms: option<u64>,
+        bytes: list<u8>,
+    }
+    enum frame-kind { text, binary }
+    record stream-frame {
+        kind: frame-kind,
+        received-at-ns: s64,
+        bytes: list<u8>,
+    }
+    variant transport-result {
+        http(response),
+        opened(u32),
+        stream-message(stream-frame),
+        stream-ended,
+        sent,
+        closed,
+        clock(s64),
+        failed(transport-error),
+    }
+    record request {
+        id: request-id,
+        effect: transport-effect,
+    }
+    record completion {
+        id: request-id,
+        outcome: transport-result,
+    }
+    /// Host-emitted reference to an already confirmed observation.
+    record receipt {
+        sequence: u64,
+        sha256: string,
+    }
+}

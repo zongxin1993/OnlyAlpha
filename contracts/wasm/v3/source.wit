@@ -1,0 +1,435 @@
+package onlyalpha:provider@1.0.0;
+
+interface source {
+    use authority.{source-read, source-record, request, completion, receipt, request-id};
+
+    type instrument-id = string;
+    type instant = string;
+    type trading-day = string;
+    type decimal = string;
+    type integer = string;
+    type sha256 = string;
+    type amount = tuple<decimal, u8>;
+    enum error-kind { invalid, unsupported, unavailable, timeout, evidence, gap, conflict, refresh-required, stopped, resource-limit }
+    record source-error { kind: error-kind, code: string }
+    enum history-policy { prefer-cache, force-refresh, cache-only }
+    enum adjustment { raw, forward, backward }
+    enum price-kind { trade, mark, index, settlement }
+    variant formation { minutes(u16), day(string) }
+    record bar-semantic { formation: formation, price: price-kind, adjustment: adjustment }
+    record identity {
+        provider: string,
+        venue: string,
+        market: string,
+        environment: string,
+        source-id: string,
+    }
+    record binance-spot-config {
+        environment: string,
+        endpoint-profile: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        max-message-bytes: u32,
+        rest-page-size: u16,
+        resume-max-bars: u16,
+        reconnect-initial-ns: u64,
+        reconnect-max-ns: u64,
+        recovery-buffer-events: u32,
+    }
+    record binance-usdm-config {
+        rest-base-url: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        rest-page-size: u16,
+    }
+    record tushare-day-config {
+        venue: string,
+        adjustment: adjustment,
+        history-policy: history-policy,
+    }
+    variant configuration {
+        spot(binance-spot-config),
+        usdm(binance-usdm-config),
+        historical-day(tushare-day-config),
+    }
+    enum capability {
+        instruments, quotes, calendars, history, stream-bars, live-reconnect, spot-trades, spot-reference-price,
+        temporary-history, temporary-stream, historical-day, reference-capture,
+        usdm-history, usdm-reference, probe,
+    }
+    record declaration {
+        plugin-id: string,
+        implementation: string,
+        version: string,
+        capabilities: list<capability>,
+        probe: option<probe-declaration>,
+    }
+    record construction {
+        semantic: bar-semantic,
+        historical: bool,
+        realtime: bool,
+        calendar-id: string,
+        origin-ns: option<integer>,
+    }
+    record source-profile {
+        identity: identity,
+        normalizer: string,
+        capabilities: list<capability>,
+        resume-max-bars: u16,
+        constructions: list<construction>,
+    }
+    record currency { code: string, precision: u8, kind: string }
+    record money { value: decimal, currency: currency }
+    record instrument {
+        id: instrument-id,
+        raw-symbol: string,
+        asset-class: string,
+        instrument-type: string,
+        market-type: string,
+        quote-currency: currency,
+        settlement-currency: currency,
+        base-currency: option<currency>,
+        margin-currency: option<currency>,
+        price-precision: u8,
+        quantity-precision: u8,
+        tick-size: amount,
+        step-size: amount,
+        multiplier: decimal,
+        minimum-quantity: option<amount>,
+        maximum-quantity: option<amount>,
+        minimum-notional: option<money>,
+        maximum-notional: option<money>,
+        minimum-price: option<amount>,
+        maximum-price: option<amount>,
+        lot-size: option<amount>,
+        version: integer,
+        activation: option<instant>,
+        effective-from: option<instant>,
+        effective-to: option<instant>,
+        timezone: string,
+        calendar-id: option<string>,
+        session-profile: option<string>,
+        status: string,
+    }
+    record session {
+        name: string,
+        opens-at: string,
+        closes-at: string,
+        kind: string,
+        trading-day-offset: s8,
+        orders: bool,
+        market-data: bool,
+    }
+    record schedule { day: trading-day, closed: bool, sessions: list<session> }
+    record calendar {
+        id: string,
+        venue: string,
+        timezone: string,
+        profile: option<string>,
+        sessions: list<session>,
+        holidays: list<trading-day>,
+        weekend: list<u8>,
+        special: list<schedule>,
+        version: integer,
+        effective-from: option<trading-day>,
+        effective-to: option<trading-day>,
+    }
+    record quote { instrument: instrument-id, last: decimal, change-percent: decimal, event-ns: s64 }
+    record bar {
+        instrument: instrument-id,
+        semantic: bar-semantic,
+        open: amount,
+        high: amount,
+        low: amount,
+        close: amount,
+        volume: amount,
+        quote-volume: option<amount>,
+        turnover: option<money>,
+        trade-count: option<integer>,
+        open-interest: option<amount>,
+        start: instant,
+        end: instant,
+        event-at: instant,
+        initialized-at: instant,
+        closed: bool,
+        revision: integer,
+        adjustment: adjustment,
+        day: trading-day,
+        session-kind: string,
+    }
+    record market-history {
+        instrument: instrument,
+        minutes: u16,
+        start-ms: s64,
+        end-ms: s64,
+    }
+    record usdm-history-request {
+        instrument: instrument,
+        data-version: string,
+        start-ms: s64,
+        end-ms: s64,
+        kind: usdm-history-kind,
+    }
+    record day-history {
+        instrument: instrument-id,
+        semantic: bar-semantic,
+        start: instant,
+        end: instant,
+        anchor: option<trading-day>,
+    }
+    record daily-query { api: string, parameters: list<tuple<string, string>>, fields: string }
+    record daily-observation {
+        query: daily-query,
+        producer-started: instant,
+        received-at: instant,
+        original-sha256: sha256,
+        bytes: list<u8>,
+    }
+    record security {
+        instrument: instrument-id,
+        display-symbol: string,
+        venue: string,
+        market: string,
+        asset-class: string,
+        instrument-type: string,
+        status: string,
+        capabilities: list<capability>,
+    }
+    record daily-security {
+        display: security,
+        asset: string,
+        currency: string,
+        price-precision: u8,
+        quantity-precision: u8,
+        volume-unit: string,
+        turnover-unit: string,
+        provider-volume-multiple: u32,
+        provider-amount-multiple: u32,
+        session-profile: string,
+    }
+    record factor-basis {
+        instrument: instrument-id,
+        anchor: option<trading-day>,
+        anchor-factor: decimal,
+        factors: list<tuple<trading-day, decimal>>,
+    }
+    record daily-result {
+        bars: list<bar>,
+        trading-calendar: calendar,
+        security: daily-security,
+        factor-basis: option<factor-basis>,
+        normalized-fingerprint: sha256,
+        bar-query: daily-query,
+    }
+    record timing { event-ns: s64, ingest-ns: s64 }
+    record delivered-bar { bar: bar, received-ns: s64, timing: option<timing> }
+    variant stream-event { recovering, ready, closed(delivered-bar), preview(delivered-bar), lost(source-error) }
+    record trade {
+        instrument: instrument-id,
+        trade-id: string,
+        source: string,
+        sequence: integer,
+        event-at: instant,
+        initialized-at: instant,
+        price: amount,
+        quantity: amount,
+        aggressor: option<string>,
+    }
+    record fact-lineage {
+        fact-id: string,
+        source: string,
+        source-sequence: integer,
+        data-version: string,
+        revision: integer,
+        evidence-id: option<string>,
+        source-sha256: option<sha256>,
+    }
+    record reference-price {
+        instrument: instrument-id,
+        kind: price-kind,
+        value: amount,
+        event-at: instant,
+        initialized-at: instant,
+        lineage: fact-lineage,
+    }
+    record funding-rate {
+        instrument: instrument-id,
+        funding-time: instant,
+        initialized-at: instant,
+        rate: decimal,
+        lineage: fact-lineage,
+    }
+    record reference-tick {
+        instrument: instrument-id,
+        event-at: instant,
+        initialized-at: instant,
+        sequence: integer,
+        source: string,
+        kind: string,
+        price: option<amount>,
+    }
+    variant fact { bar(bar), trade(trade), reference-tick(reference-tick), reference-price(reference-price), funding(funding-rate) }
+    record observation {
+        request-id: request-id,
+        stream-id: string,
+        event-type: string,
+        provider-event-id: option<string>,
+        provider-sequence: option<s64>,
+        event-ns: option<s64>,
+        facts: list<fact>,
+    }
+    enum spot-fact-family { trades, reference-prices }
+    record spot-trade-window { instrument: instrument, start-ms: s64, end-ms: s64 }
+    record spot-trade-suffix { instrument: instrument, first-id: s64, last-id: s64 }
+    record recorded-trade { tick: trade, evidence: receipt }
+    variant trade-baseline {
+        required,
+        recorded(recorded-trade),
+        proven-empty(receipt),
+    }
+    record spot-trade-stream { instrument: instrument, baseline: trade-baseline }
+    enum trade-continuity { recovering, ready, lost }
+    variant trade-coverage {
+        observed-window,
+        exact-suffix(tuple<s64, s64>),
+    }
+    record observed-trades {
+        coverage: trade-coverage,
+        receipts: list<receipt>,
+        trades: list<trade>,
+    }
+    record observed-facts { receipts: list<receipt>, facts: list<fact> }
+    record trade-stream-event {
+        state: trade-continuity,
+        checkpoint-id: option<s64>,
+        observed: observed-facts,
+    }
+    enum usdm-history-kind { contract, mark, index, funding }
+    enum reference-kind { spot, usdm-public, usdm-account }
+    enum reference-role { spot-exchange-info, spot-execution-rules, usdm-exchange-info, usdm-funding-info, usdm-leverage-brackets, usdm-account }
+    record reference-part {
+        role: reference-role,
+        source-ref: string,
+        request-parameters: list<tuple<string, string>>,
+        original-sha256: sha256,
+        bytes: list<u8>,
+    }
+    record spot-capture-request { symbols: list<string>, captured-at: instant }
+    record spot-reference-scope { environment: string, request: spot-capture-request }
+    record usdm-reference-scope { captured-at: instant, coverage-start: instant, coverage-end: option<instant> }
+    variant reference-scope { spot(spot-reference-scope), usdm(usdm-reference-scope) }
+    record reference-input {
+        scope: reference-scope,
+        inputs: list<reference-part>,
+    }
+    record reference-document {
+        kind: reference-kind,
+        id: string,
+        fingerprint: sha256,
+        bytes: list<u8>,
+        document-sha256: sha256,
+    }
+    record captured-reference {
+        scope: reference-scope,
+        capture-fingerprint: sha256,
+        sources: list<reference-part>,
+        documents: list<reference-document>,
+        manifest-bytes: list<u8>,
+        manifest-sha256: sha256,
+    }
+    enum probe-check-kind { authentication, connectivity, historical-data, realtime-data, reference-data, model-discovery }
+    variant probe-target { spot-symbol(string), instrument(instrument-id) }
+    record defaults-by-venue { default: instrument-id, instruments: list<tuple<string, instrument-id>> }
+    variant probe-default { fixed(probe-target), by-venue(defaults-by-venue) }
+    record probe-declaration {
+        version: u32,
+        defaults: probe-default,
+        user-selectable: bool,
+        required-checks: list<probe-check-kind>,
+    }
+    enum probe-status { ready, failed, unavailable }
+    record probe-check { check: probe-check-kind, started-ns: s64, completed-ns: s64, status: probe-status, code: option<string> }
+    record probe-result {
+        target: probe-target,
+        started-ns: s64,
+        completed-ns: s64,
+        status: option<probe-status>,
+        checks: list<probe-check>,
+    }
+    enum usdm-source-kind { mark, index, funding-pair }
+    record usdm-source-input {
+        instrument: instrument-id,
+        data-version: string,
+        source-sequence: s64,
+        received-at: instant,
+        kind: usdm-source-kind,
+        raw: list<u8>,
+        raw-sha256: sha256,
+    }
+    record source-cut-row { raw: list<u8>, raw-sha256: sha256, facts: list<fact> }
+    variant operation-request {
+        instruments(list<string>),
+        quotes(list<string>),
+        history(market-history),
+        stream-bars(tuple<market-history, option<s64>>),
+        spot-facts(tuple<instrument, spot-fact-family>),
+        spot-trade-history(spot-trade-window),
+        spot-trade-suffix(spot-trade-suffix),
+        spot-trade-stream(spot-trade-stream),
+        spot-reference-price(instrument),
+        temporary-history(market-history),
+        temporary-stream(tuple<market-history, bar>),
+        historical-securities,
+        fetch-day(daily-query),
+        usdm-history(usdm-history-request),
+        capture-spot-reference(spot-capture-request),
+        fetch-usdm-public-reference,
+        probe(probe-target),
+    }
+    variant operation-result {
+        instruments(list<instrument>),
+        quotes(list<quote>),
+        bars(list<bar>),
+        facts(observed-facts),
+        trades(observed-trades),
+        historical-securities(list<security>),
+        raw-day(daily-observation),
+        raw-reference(list<reference-part>),
+        reference(captured-reference),
+        probe(probe-result),
+    }
+    record confirmed-observation { request-id: request-id, receipt: receipt }
+    variant step-input { next, transport(completion), recorded(confirmed-observation), recording-finished }
+    record observed-bar-event { receipts: list<receipt>, event: stream-event }
+    variant progress {
+        transport(request),
+        record-observation(observation),
+        finish-recording,
+        bar-event(observed-bar-event),
+        facts(observed-facts),
+        trade-event(trade-stream-event),
+        done(operation-result),
+        stopped,
+    }
+    resource operation {
+        step: func(input: step-input, read: borrow<source-read>, recorder: option<borrow<source-record>>) -> result<progress, source-error>;
+    }
+    resource source-session {
+        profile: func() -> source-profile;
+        trading-calendar: func() -> option<calendar>;
+        historical-day-semantic: func() -> option<tuple<bar-semantic, history-policy>>;
+        day-queries: func(input: day-history) -> result<list<daily-query>, source-error>;
+        replay-day: func(input: day-history, observations: list<daily-observation>, time: instant) -> result<daily-result, source-error>;
+        start: func(input: operation-request, read: borrow<source-read>) -> result<operation, source-error>;
+    }
+    metadata: func() -> declaration;
+    validate-config: func(input: configuration) -> result<source-profile, source-error>;
+    create: func(input: configuration) -> result<source-session, source-error>;
+    normalize-reference: func(input: reference-input) -> result<captured-reference, source-error>;
+    normalize-usdm-source-row: func(input: usdm-source-input) -> result<source-cut-row, source-error>;
+}
+
+world data-source-provider {
+    import authority;
+    export source;
+}
