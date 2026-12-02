@@ -1,3 +1,5 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
 use crate::factor_expr::{DagState, FactorAsset, FactorExpr, PanelDagState, TargetExpr};
 use bigdecimal::BigDecimal as Decimal;
 use serde_json::{Value, json};
@@ -6,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "support/talib_assets.rs"]
 mod assets;
 use assets::{
-    asset, bbands, bbands_dependencies, bind_bbands, bind_standalone, ma_dependencies, request,
+    asset, asset_request, bbands, bbands_dependencies, bbands_request, bind_bbands,
+    bind_standalone, ma_dependencies,
 };
 
 type Inputs = BTreeMap<String, Vec<Option<Decimal>>>;
@@ -40,7 +43,7 @@ fn period_one_retains_each_existing_decimal_schedule() {
     let lower = Some("1.000000000000".parse().unwrap());
     let upper = Some("1.000000000001".parse().unwrap());
     for name in ["sma", "ema"] {
-        let bound = bind_standalone(name, Some(json!({"period": 1}))).unwrap();
+        let bound = bind_standalone(name, [("period".into(), Integer(1))].into()).unwrap();
         assert_series(
             bound.expr(),
             prices(&[sample, sample]),
@@ -48,7 +51,7 @@ fn period_one_retains_each_existing_decimal_schedule() {
         );
     }
     for name in ["wma", "trima", "dema", "tema", "hma", "zlema", "rma"] {
-        let bound = bind_standalone(name, Some(json!({"period": 1}))).unwrap();
+        let bound = bind_standalone(name, [("period".into(), Integer(1))].into()).unwrap();
         assert_eq!(bound.expr().node_count(), 1, "{name} passthrough");
         assert_series(
             bound.expr(),
@@ -57,7 +60,15 @@ fn period_one_retains_each_existing_decimal_schedule() {
         );
     }
     for selector in 0..=15 {
-        let bound = bind_standalone("ma", Some(json!({"period": 1, "ma_type": selector}))).unwrap();
+        let bound = bind_standalone(
+            "ma",
+            [
+                ("period".into(), Integer(1)),
+                ("ma_type".into(), Integer(selector)),
+            ]
+            .into(),
+        )
+        .unwrap();
         assert_eq!(
             bound.expr().node_count(),
             1,
@@ -69,7 +80,14 @@ fn period_one_retains_each_existing_decimal_schedule() {
             std::slice::from_ref(&upper),
         );
     }
-    let band = bind_bbands(Some(json!({"period": 2, "ma_type": 10}))).unwrap();
+    let band = bind_bbands(
+        [
+            ("period".into(), Integer(2)),
+            ("ma_type".into(), Integer(10)),
+        ]
+        .into(),
+    )
+    .unwrap();
     for member in band.members() {
         assert_series(
             member.expr(),
@@ -81,10 +99,22 @@ fn period_one_retains_each_existing_decimal_schedule() {
 
 #[test]
 fn defaults_and_exact_decimal_overrides_have_canonical_binding_identity() {
-    let defaults = bind_bbands(None).unwrap();
-    let explicit = bind_bbands(Some(json!({
-        "period": 20, "ma_type": 0, "upper_multiplier": "2.00", "lower_multiplier": "2e0"
-    })))
+    let defaults = bind_bbands(BTreeMap::new()).unwrap();
+    let explicit = bind_bbands(
+        [
+            ("period".into(), Integer(20)),
+            ("ma_type".into(), Integer(0)),
+            (
+                "upper_multiplier".into(),
+                ExactDecimal("2.00".parse().unwrap()),
+            ),
+            (
+                "lower_multiplier".into(),
+                ExactDecimal("2e0".parse().unwrap()),
+            ),
+        ]
+        .into(),
+    )
     .unwrap();
     assert_eq!(defaults.record(), explicit.record());
     assert_eq!(defaults.fingerprint(), explicit.fingerprint());
@@ -92,9 +122,19 @@ fn defaults_and_exact_decimal_overrides_have_canonical_binding_identity() {
         defaults.parameters(),
         &BTreeMap::from([("period".into(), 20), ("ma_type".into(), 0)])
     );
-    let overridden = bind_bbands(Some(
-        json!({"upper_multiplier": "1.250", "lower_multiplier": "-2.75"}),
-    ))
+    let overridden = bind_bbands(
+        [
+            (
+                "upper_multiplier".into(),
+                ExactDecimal("1.250".parse().unwrap()),
+            ),
+            (
+                "lower_multiplier".into(),
+                ExactDecimal("-2.75".parse().unwrap()),
+            ),
+        ]
+        .into(),
+    )
     .unwrap();
     assert_eq!(
         overridden.record()["parameters"],
@@ -103,24 +143,38 @@ fn defaults_and_exact_decimal_overrides_have_canonical_binding_identity() {
         })
     );
     assert_ne!(overridden.fingerprint(), defaults.fingerprint());
-    let negative_zero = bind_bbands(Some(json!({"upper_multiplier": "-0.00"}))).unwrap();
-    let zero = bind_bbands(Some(json!({"upper_multiplier": "0"}))).unwrap();
+    let negative_zero = bind_bbands(
+        [(
+            "upper_multiplier".into(),
+            ExactDecimal("-0.00".parse().unwrap()),
+        )]
+        .into(),
+    )
+    .unwrap();
+    let zero = bind_bbands(
+        [(
+            "upper_multiplier".into(),
+            ExactDecimal("0".parse().unwrap()),
+        )]
+        .into(),
+    )
+    .unwrap();
     assert_eq!(negative_zero.fingerprint(), zero.fingerprint());
 
-    let sma = bind_standalone("sma", None).unwrap();
+    let sma = bind_standalone("sma", BTreeMap::new()).unwrap();
     assert_eq!(sma.record()["parameters"]["period"], 30);
     assert_eq!(
         asset("sma").compile().unwrap().fingerprint(),
         sma.fingerprint()
     );
     assert_eq!(
-        bind_standalone("sma", Some(json!({"period":30})))
+        bind_standalone("sma", [("period".into(), Integer(30))].into())
             .unwrap()
             .record(),
         sma.record()
     );
     assert_ne!(
-        bind_standalone("sma", Some(json!({"period":5})))
+        bind_standalone("sma", [("period".into(), Integer(5))].into())
             .unwrap()
             .fingerprint(),
         sma.fingerprint()
@@ -131,26 +185,20 @@ fn defaults_and_exact_decimal_overrides_have_canonical_binding_identity() {
 fn schema_import_keeps_parameter_literal_and_binding_rules() {
     const WMA: &str = include_str!("../../../../examples/tb-lib/indicator/wma.json");
     let factor = FactorAsset::from_json("wma.json", WMA).unwrap();
-    let bind = |parameters: &str| {
-        let request = format!(
-            r#"{{"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"wma","parameters":{parameters}}}"#
-        );
+    let bind = |name: &str, value| {
+        let request = asset_request("wma").with_parameters([(name.to_owned(), value)].into());
         factor.bind(&request, &[])
     };
 
-    let named = bind(r#"{"period":12}"#).unwrap();
+    let named = bind("period", Integer(12)).unwrap();
     assert_eq!(named.record()["parameters"]["period"], 12);
     assert_eq!(
-        named.fingerprint(),
-        bind(r#"{"peri\u006fd":12}"#).unwrap().fingerprint()
+        bind("period", ExactDecimal("12.0".parse().unwrap()))
+            .unwrap_err()
+            .to_string(),
+        "FACTOR_COMPOSITION_PARAMETER_TYPE"
     );
     for literal in ["12.0", "1.2e1", "12e0", r#""12""#] {
-        let request = format!(r#"{{"period":{literal}}}"#);
-        assert_eq!(
-            bind(&request).unwrap_err().to_string(),
-            "FACTOR_COMPOSITION_PARAMETER_INTEGER",
-            "{literal}"
-        );
         let source = WMA.replace(r#""default": 30"#, &format!(r#""default": {literal}"#));
         assert_ne!(source, WMA);
         assert_eq!(
@@ -162,14 +210,8 @@ fn schema_import_keeps_parameter_literal_and_binding_rules() {
         );
     }
     assert_eq!(
-        bind(r#"{"unknown":12}"#).unwrap_err().to_string(),
+        bind("unknown", Integer(12)).unwrap_err().to_string(),
         "FACTOR_COMPOSITION_PARAMETER_UNKNOWN"
-    );
-    assert_eq!(
-        bind(r#"{"period":12,"peri\u006fd":13}"#)
-            .unwrap_err()
-            .to_string(),
-        "FACTOR_JSON_OBJECT_INVALID"
     );
 }
 
@@ -240,38 +282,71 @@ fn schemas_reject_parameter_values_outside_the_shared_scalar_shape() {
             json!({"period":{"type":"integer","default":value,"minimum":1,"maximum":2}});
         let error = FactorAsset::from_json("sample.json", &source.to_string()).unwrap_err();
         assert_eq!(error.to_string(), "FACTOR_JSON_FIELDS_INVALID");
-        let error = bind_standalone("wma", Some(json!({"period":value}))).unwrap_err();
-        assert_eq!(error.to_string(), "FACTOR_JSON_FIELDS_INVALID");
     }
 }
 
 #[test]
 fn invalid_parameter_shapes_ranges_and_roles_fail_closed() {
-    for params in [
-        json!({"period": 1}),
-        json!({"period": "20"}),
-        json!({"period": 2.0}),
-        json!({"period": null}),
-        json!({"ma_type": 16}),
-        json!({"ma_type": -1}),
-        json!({"upper_multiplier": 2}),
-        json!({"upper_multiplier": "1_0"}),
-        json!({"lower_multiplier": "-4e37"}),
-        json!({"upper_multiplier": "1e-1025"}),
-        json!({"unknown": 20}),
+    for (name, value, error) in [
+        ("period", Integer(1), "FACTOR_COMPOSITION_PARAMETER_BOUNDS"),
+        (
+            "period",
+            ExactDecimal("2.0".parse().unwrap()),
+            "FACTOR_COMPOSITION_PARAMETER_TYPE",
+        ),
+        (
+            "ma_type",
+            Integer(16),
+            "FACTOR_COMPOSITION_PARAMETER_BOUNDS",
+        ),
+        (
+            "upper_multiplier",
+            Integer(2),
+            "FACTOR_COMPOSITION_PARAMETER_TYPE",
+        ),
+        (
+            "lower_multiplier",
+            ExactDecimal("-4e37".parse().unwrap()),
+            "FACTOR_COMPOSITION_PARAMETER_BOUNDS",
+        ),
+        (
+            "upper_multiplier",
+            ExactDecimal("1e-1025".parse().unwrap()),
+            "FACTOR_EXPR_NUMERIC_BUDGET",
+        ),
+        (
+            "upper_multiplier",
+            ExactDecimal("0e-1025".parse().unwrap()),
+            "FACTOR_EXPR_NUMERIC_BUDGET",
+        ),
+        (
+            "upper_multiplier",
+            ExactDecimal(format!("1.{}", "0".repeat(256)).parse().unwrap()),
+            "FACTOR_EXPR_NUMERIC_BUDGET",
+        ),
+        (
+            "unknown",
+            Integer(20),
+            "FACTOR_COMPOSITION_PARAMETER_UNKNOWN",
+        ),
     ] {
-        assert!(bind_bbands(Some(params.clone())).is_err(), "{params}");
+        let params = [(name.to_owned(), value)].into();
+        assert_eq!(
+            bind_bbands(params).unwrap_err().to_string(),
+            error,
+            "{name}"
+        );
     }
     let group = bbands();
-    let duplicate = r#"{"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"bbands","parameters":{"period":2,"period":3}}"#;
-    assert!(
-        group
-            .bind_with_dependencies(duplicate, &bbands_dependencies(), None)
-            .is_err()
+    let sma = asset("sma");
+    let wrong_role = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "sma");
+    assert_eq!(
+        sma.bind(&wrong_role, &[]).unwrap_err().to_string(),
+        "FACTOR_ASSET_IDENTITY_MISMATCH"
     );
-    assert!(group.bind(&request("bbands", None)).is_err());
+    assert!(group.bind(&bbands_request()).is_err());
     assert!(asset("ma").compile().is_err());
-    assert!(asset("sma").bind(&request("ema", None), &[]).is_err());
+    assert!(asset("sma").bind(&asset_request("ema"), &[]).is_err());
     assert!(FactorExpr::compile("ExactRollingMean($close, 3)").is_err());
     assert!(TargetExpr::compile("ExactRollingMean($close, 3)").is_err());
 }
@@ -303,7 +378,7 @@ fn unreachable_source_still_rejects_future_or_unauthorized_inputs() {
         let factor = FactorAsset::from_json("sample.json", &source.to_string()).unwrap();
         assert!(
             factor
-                .bind_with_allowed_fields(&request("sample", None), &[], &allowed)
+                .bind_with_allowed_fields(&asset_request("sample"), &[], &allowed)
                 .is_err(),
             "inactive choice {bad}"
         );
@@ -312,7 +387,7 @@ fn unreachable_source_still_rejects_future_or_unauthorized_inputs() {
         let factor = FactorAsset::from_json("sample.json", &source.to_string()).unwrap();
         assert!(
             factor
-                .bind_with_allowed_fields(&request("sample", None), &[], &allowed)
+                .bind_with_allowed_fields(&asset_request("sample"), &[], &allowed)
                 .is_err(),
             "inactive Where {bad}"
         );
@@ -419,7 +494,7 @@ fn unused_and_shared_definitions_cannot_bypass_expanded_depth_limits() {
         .collect::<Vec<_>>();
     let error = FactorAsset::from_json("sample.json", &source.to_string())
         .unwrap()
-        .bind(&request("sample", None), &deps)
+        .bind(&asset_request("sample"), &deps)
         .unwrap_err();
     assert_eq!(error.to_string(), "FACTOR_EXPR_DEPTH_BUDGET");
 }
@@ -428,7 +503,7 @@ fn unused_and_shared_definitions_cannot_bypass_expanded_depth_limits() {
 fn dependency_set_versions_cycles_and_parameter_scopes_are_checked() {
     let deps = ma_dependencies();
     let ma = asset("ma");
-    let ma_request = request("ma", None);
+    let ma_request = asset_request("ma");
     assert!(ma.bind(&ma_request, &deps[..deps.len() - 1]).is_err());
     let mut duplicate = deps.clone();
     duplicate.push(deps[0]);
@@ -447,7 +522,7 @@ fn dependency_set_versions_cycles_and_parameter_scopes_are_checked() {
     dependency["imports"] = json!(["dependency"]);
     let source = dependency.to_string();
     assert!(
-        root.bind(&request("sample", None), &[("dependency.json", &source)])
+        root.bind(&asset_request("sample"), &[("dependency.json", &source)])
             .is_err()
     );
 
@@ -456,7 +531,7 @@ fn dependency_set_versions_cycles_and_parameter_scopes_are_checked() {
         json!({"period": {"type":"integer","default":2,"minimum":1,"maximum":3}});
     let source = dependency.to_string();
     assert!(
-        root.bind(&request("sample", None), &[("dependency.json", &source)])
+        root.bind(&asset_request("sample"), &[("dependency.json", &source)])
             .is_err()
     );
 
@@ -467,7 +542,7 @@ fn dependency_set_versions_cycles_and_parameter_scopes_are_checked() {
     assert!(
         repeats_self
             .bind(
-                &request("sample", None),
+                &asset_request("sample"),
                 &[("sample.json", &other_document)]
             )
             .is_err()
@@ -487,11 +562,19 @@ fn market_comparisons_remain_runtime_formulas_and_selected_graphs_roundtrip() {
         &[Some(4.into()), Some(3.into())],
     );
     for selector in 0..=15 {
-        let bound = bind_standalone("ma", Some(json!({"period": 5,"ma_type":selector}))).unwrap();
+        let bound = bind_standalone(
+            "ma",
+            [
+                ("period".into(), Integer(5)),
+                ("ma_type".into(), Integer(selector)),
+            ]
+            .into(),
+        )
+        .unwrap();
         let source = declaration("sample", bound.expr().canonical());
         let replay = FactorAsset::from_json("sample.json", &source.to_string())
             .unwrap()
-            .bind(&request("sample", None), &[])
+            .bind(&asset_request("sample"), &[])
             .unwrap();
         assert_eq!(
             bound.record()["expression_fingerprint"],
@@ -505,7 +588,7 @@ fn market_comparisons_remain_runtime_formulas_and_selected_graphs_roundtrip() {
 fn unchanged_execution_graph_cannot_hide_source_or_parameter_changes() {
     let deps = ma_dependencies();
     let ma = asset("ma");
-    let request_ma = request("ma", None);
+    let request_ma = asset_request("ma");
     let original = ma.bind(&request_ma, &deps).unwrap();
     let wma = deps
         .iter()
@@ -527,11 +610,11 @@ fn unchanged_execution_graph_cannot_hide_source_or_parameter_changes() {
     );
     reject_restore(original.expr(), modified.expr());
 
-    let original_group = bind_bbands(None).unwrap();
+    let original_group = bind_bbands(BTreeMap::new()).unwrap();
     let mut dependencies = bbands_dependencies();
     dependencies[wma].1 = &altered;
     let changed_group = bbands()
-        .bind_with_dependencies(&request("bbands", None), &dependencies, None)
+        .bind_with_dependencies(&bbands_request(), &dependencies, None)
         .unwrap();
     assert_eq!(
         original_group.record()["members"][0]["expression_fingerprint"],
@@ -546,8 +629,24 @@ fn unchanged_execution_graph_cannot_hide_source_or_parameter_changes() {
         changed_group.members()[0].expr(),
     );
 
-    let a = bind_standalone("ma", Some(json!({"period":1,"ma_type":10}))).unwrap();
-    let b = bind_standalone("ma", Some(json!({"period":1,"ma_type":15}))).unwrap();
+    let a = bind_standalone(
+        "ma",
+        [
+            ("period".into(), Integer(1)),
+            ("ma_type".into(), Integer(10)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let b = bind_standalone(
+        "ma",
+        [
+            ("period".into(), Integer(1)),
+            ("ma_type".into(), Integer(15)),
+        ]
+        .into(),
+    )
+    .unwrap();
     assert_eq!(
         a.record()["source_fingerprint"],
         b.record()["source_fingerprint"]
@@ -589,10 +688,26 @@ fn reject_restore(original: &FactorExpr, replacement: &FactorExpr) {
 
 #[test]
 fn selected_operator_alone_controls_runtime_work() {
-    let unselected = bind_standalone("ma", Some(json!({"period":100000,"ma_type":10}))).unwrap();
+    let unselected = bind_standalone(
+        "ma",
+        [
+            ("period".into(), Integer(100000)),
+            ("ma_type".into(), Integer(10)),
+        ]
+        .into(),
+    )
+    .unwrap();
     assert_eq!(unselected.expr().node_count(), 1);
     assert_eq!(unselected.expr().minimum_observations(), 1);
-    let selected = bind_standalone("ma", Some(json!({"period":100000,"ma_type":15}))).unwrap();
+    let selected = bind_standalone(
+        "ma",
+        [
+            ("period".into(), Integer(100000)),
+            ("ma_type".into(), Integer(15)),
+        ]
+        .into(),
+    )
+    .unwrap();
     let inputs = BTreeMap::from([("close".to_owned(), vec![Some(1.into()); 101_000])]);
     assert_eq!(
         selected
@@ -606,9 +721,21 @@ fn selected_operator_alone_controls_runtime_work() {
 
 #[test]
 fn three_band_members_match_the_scalar_and_restored_panel_paths() {
-    let group = bind_bbands(Some(
-        json!({"period": 3,"ma_type": 1,"upper_multiplier":"1.25","lower_multiplier":"2.75"}),
-    ))
+    let group = bind_bbands(
+        [
+            ("period".into(), Integer(3)),
+            ("ma_type".into(), Integer(1)),
+            (
+                "upper_multiplier".into(),
+                ExactDecimal("1.25".parse().unwrap()),
+            ),
+            (
+                "lower_multiplier".into(),
+                ExactDecimal("2.75".parse().unwrap()),
+            ),
+        ]
+        .into(),
+    )
     .unwrap();
     let inputs = [
         prices(&["1", "2", "4", "7", "_", "3", "2", "8", "9"]),

@@ -1,11 +1,12 @@
 //! Declarative factor group import, parameter binding and calculation identity.
 
 use super::{
-    FactorAsset, FactorExpr, MAX_EXPR_BYTES,
+    FactorAsset, FactorBindingRequest, FactorBindingTarget, FactorExpr, FactorParameter,
+    MAX_EXPR_BYTES,
     asset::{identifier, name, read_string, read_strings},
     compile::compile_group,
     composition::{self, Composition},
-    json_contract::{self, Fields, GROUP, MEMBER, REQUEST, fields, parse_value},
+    json_contract::{self, Fields, GROUP, MEMBER, fields, parse_value},
 };
 use crate::{
     Result,
@@ -159,14 +160,14 @@ impl FactorGroup {
     }
 
     /// Resolves defaults and named overrides, then compiles the entire causal group.
-    pub fn bind(&self, request: &str) -> Result<BoundFactorGroup> {
+    pub fn bind(&self, request: &FactorBindingRequest<'_>) -> Result<BoundFactorGroup> {
         self.bind_with_dependencies(request, &[], None)
     }
 
     /// Binds the group using the caller's authorized market-data fields.
     pub fn bind_with_allowed_fields(
         &self,
-        request: &str,
+        request: &FactorBindingRequest<'_>,
         allowed: &BTreeSet<String>,
     ) -> Result<BoundFactorGroup> {
         self.bind_with_dependencies(request, &[], Some(allowed))
@@ -175,19 +176,17 @@ impl FactorGroup {
     /// Binds the group with the exact, same-set standalone sources it declares.
     pub fn bind_with_dependencies(
         &self,
-        request: &str,
+        request: &FactorBindingRequest<'_>,
         dependencies: &[(&str, &str)],
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<BoundFactorGroup> {
-        let document = json_contract::read(request, REQUEST)?;
-        let fields = fields(&document)?;
-        if !fields.contains_key("group") {
-            return Err(err("FACTOR_JSON_FIELDS_INVALID"));
-        }
-        let overrides = fields.get("parameters").copied();
-        if GroupIdentity::read(&fields)? != self.identity {
+        if request.factor_set != self.identity.factor_set
+            || request.factor_set_version != self.identity.factor_set_version
+            || request.target != FactorBindingTarget::Group(&self.identity.group)
+        {
             return Err(err("FACTOR_GROUP_IDENTITY_MISMATCH"));
         }
+        let overrides = &request.parameters;
         let (rules, definitions) = match &self.definition {
             GroupDefinition::Composition(composition) => {
                 return self.bind_composition(composition, overrides, dependencies, allowed);
@@ -240,7 +239,7 @@ impl FactorGroup {
     fn bind_composition(
         &self,
         composition: &Composition,
-        overrides: Option<&str>,
+        overrides: &BTreeMap<String, FactorParameter>,
         dependencies: &[(&str, &str)],
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<BoundFactorGroup> {
@@ -305,19 +304,17 @@ impl FactorGroup {
     fn effective_parameters(
         &self,
         rules: &BTreeMap<String, ParameterRule>,
-        overrides: Option<&str>,
+        overrides: &BTreeMap<String, FactorParameter>,
     ) -> Result<BTreeMap<String, u64>> {
         let mut parameters = rules
             .iter()
             .map(|(name, rule)| (name.clone(), rule.default))
             .collect::<BTreeMap<_, _>>();
-        if let Some(overrides) = overrides {
-            for (name, value) in fields(&parse_value(overrides)?)? {
-                let rule = rules
-                    .get(&name)
-                    .ok_or_else(|| err("FACTOR_GROUP_PARAMETER_UNKNOWN"))?;
-                parameters.insert(name, period(value, rule.minimum)?);
-            }
+        for (name, value) in overrides {
+            let rule = rules
+                .get(name)
+                .ok_or_else(|| err("FACTOR_GROUP_PARAMETER_UNKNOWN"))?;
+            parameters.insert(name.clone(), checked_period(value.integer(), rule.minimum)?);
         }
         if self.identity.group == "macd" {
             // Sort the periods only after both pass their independent bounds.
@@ -405,9 +402,11 @@ fn parameter_rules(raw_rules: &str) -> Result<BTreeMap<String, ParameterRule>> {
 }
 
 fn period(value: &str, minimum: u64) -> Result<u64> {
+    checked_period(value.parse().ok(), minimum)
+}
+
+fn checked_period(value: Option<u64>, minimum: u64) -> Result<u64> {
     value
-        .parse::<u64>()
-        .ok()
         .filter(|value| (minimum..=MAX_WINDOW as u64).contains(value))
         .ok_or_else(|| err("FACTOR_GROUP_PARAMETER_PERIOD_INVALID"))
 }

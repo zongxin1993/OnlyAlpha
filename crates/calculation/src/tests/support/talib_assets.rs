@@ -1,6 +1,6 @@
 use crate::factor_expr::{BoundFactorAsset, BoundFactorGroup, FactorAsset, FactorGroup};
-use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
+use std::collections::{BTreeMap, BTreeSet};
 
 const STANDALONE: [(&str, &str); 12] = [
     (
@@ -103,19 +103,17 @@ pub(super) fn bbands() -> FactorGroup {
     FactorGroup::from_json("bbands.group.json", BBANDS, &MEMBERS).unwrap()
 }
 
-pub(super) fn request(name: &str, params: Option<Value>) -> String {
-    let mut request =
-        json!({"factor_set": "onlyalpha.talib.indicators", "factor_set_version": "1"});
-    request[if name == "bbands" { "group" } else { "name" }] = json!(name);
-    if let Some(params) = params {
-        request["parameters"] = params;
-    }
-    request.to_string()
+pub(super) fn asset_request(name: &str) -> FactorBindingRequest<'_> {
+    FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name)
+}
+
+pub(super) fn bbands_request() -> FactorBindingRequest<'static> {
+    FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "bbands")
 }
 
 pub(super) fn bind_standalone(
     name: &str,
-    params: Option<Value>,
+    params: BTreeMap<String, FactorParameter>,
 ) -> crate::Result<BoundFactorAsset> {
     let dependencies = if name == "ma" {
         ma_dependencies()
@@ -123,12 +121,18 @@ pub(super) fn bind_standalone(
         Vec::new()
     };
     let allowed = BTreeSet::from(["close".to_owned(), "volume".to_owned()]);
-    asset(name).bind_with_allowed_fields(&request(name, params), &dependencies, &allowed)
+    asset(name).bind_with_allowed_fields(
+        &asset_request(name).with_parameters(params),
+        &dependencies,
+        &allowed,
+    )
 }
 
-pub(super) fn bind_bbands(params: Option<Value>) -> crate::Result<BoundFactorGroup> {
+pub(super) fn bind_bbands(
+    params: BTreeMap<String, FactorParameter>,
+) -> crate::Result<BoundFactorGroup> {
     bbands().bind_with_dependencies(
-        &request("bbands", params),
+        &bbands_request().with_parameters(params),
         &bbands_dependencies(),
         Some(&BTreeSet::from(["close".to_owned()])),
     )

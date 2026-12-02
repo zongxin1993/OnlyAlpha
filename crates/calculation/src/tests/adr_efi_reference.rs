@@ -1,8 +1,9 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
-use serde_json::{Value, json};
 
 use crate::factor_expr::{BoundFactorAsset, DagState, FactorAsset, FactorExpr};
 
@@ -19,7 +20,11 @@ fn fields(name: &str) -> [&str; 2] {
     }
 }
 
-fn bind(name: &str, period: Option<Value>, fields: &[&str]) -> crate::Result<BoundFactorAsset> {
+fn bind(
+    name: &str,
+    period: Option<FactorParameter>,
+    fields: &[&str],
+) -> crate::Result<BoundFactorAsset> {
     let file = format!("{name}.json");
     let source = match name {
         "adr" => include_str!("../../../../examples/tb-lib/indicator/adr.json"),
@@ -34,16 +39,15 @@ fn bind(name: &str, period: Option<Value>, fields: &[&str]) -> crate::Result<Bou
             .chars()
             .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
     );
-    let mut request =
-        json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":name});
+    let mut request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name);
     if let Some(period) = period {
-        request["parameters"] = json!({"period": period});
+        request.parameters.insert("period".into(), period);
     }
     let allowed = fields
         .iter()
         .map(|field| (*field).to_owned())
         .collect::<BTreeSet<_>>();
-    asset.bind_with_allowed_fields(&request.to_string(), &[], &allowed)
+    asset.bind_with_allowed_fields(&request, &[], &allowed)
 }
 
 fn rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
@@ -264,7 +268,11 @@ fn assert_reference(
         }
         counts.0 += 1;
         let period = (period != "-").then(|| period.parse::<usize>().unwrap());
-        let bound = bind(name, period.map(|period| json!(period)), &fields(name));
+        let bound = bind(
+            name,
+            period.map(|period| Integer(period as u64)),
+            &fields(name),
+        );
         if result.as_slice() == [id, "BadParam"] {
             let code = if period == Some(100_001) {
                 "FACTOR_COMPOSITION_PARAMETER_INTEGER"
@@ -348,7 +356,7 @@ fn assert_reference(
             "adr_large_range_valid_average" | "efi_large_force_valid_ema" => {
                 assert_eq!(aligned, [Some(decimal("5e15"))]);
                 assert_eq!(aligned, golden);
-                let raw = bind(name, Some(json!(1)), &fields(name)).unwrap();
+                let raw = bind(name, Some(Integer(1)), &fields(name)).unwrap();
                 check_overflow(raw.expr(), &inputs, usize::from(name == "efi"));
                 continue;
             }
@@ -407,8 +415,8 @@ fn range_and_force_keep_binding_and_resource_limits() {
     for (name, default) in [("adr", 14), ("efi", 13)] {
         let fields = fields(name);
         let implicit = bind(name, None, &fields).unwrap();
-        let explicit = bind(name, Some(json!(default)), &fields).unwrap();
-        let changed = bind(name, Some(json!(3)), &fields).unwrap();
+        let explicit = bind(name, Some(Integer(default as u64)), &fields).unwrap();
+        let changed = bind(name, Some(Integer(3)), &fields).unwrap();
         assert_eq!(implicit.fingerprint(), explicit.fingerprint());
         assert_ne!(implicit.fingerprint(), changed.fingerprint());
         let state = implicit.expr().event_executor().unwrap().capture_state();
@@ -421,10 +429,10 @@ fn range_and_force_keep_binding_and_resource_limits() {
                 .is_err()
         );
         assert_eq!(
-            bind(name, Some(json!(1.5)), &fields)
+            bind(name, Some(ExactDecimal("1.5".parse().unwrap())), &fields)
                 .unwrap_err()
                 .to_string(),
-            "FACTOR_COMPOSITION_PARAMETER_INTEGER"
+            "FACTOR_COMPOSITION_PARAMETER_TYPE"
         );
         assert!(bind(name, None, &fields[..1]).is_err());
         assert!(bind(name, None, &fields[1..]).is_err());

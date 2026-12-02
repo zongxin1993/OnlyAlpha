@@ -18,7 +18,7 @@
 
 PipelineProgram / SourceProgram / ClusterProgram 定义配置；MarketDataPipeline<C,D>::process 接收 PipelineInput，返回 PreparedMarketData；CalculationPort 和 PreparationConsumer 连接计算与消费者。state / delivery 暴露状态与交付契约，construction 重导出行情构造库。
 
-[`OnlyMarketDataSnapshot::from_json` 和 `to_json`](src/state/record.rs) 读写 [Snapshot v2](../../contracts/json/market-data/snapshot.schema.json)。读取拒绝重复键，宿主校验结构，快照关系由原领域入口校验。原始输入和规范紧凑输出分别限于 64 MiB，读取成功的快照在同一限额下可写出。
+[`OnlyMarketDataSnapshot::from_record`](src/state/record.rs) 检查快照的作用域、主 Bar 锚点和历史，保留精确的纳秒时间与版本。
 
 [`finite_input::Axis`](src/finite_input.rs) 统一有限闭合 Bar 输入的半开区间、计数和逐行连续轴检查，供 Research 与回测共享；该值不证明来源、内容或权限。
 
@@ -36,7 +36,7 @@ pub mod state;
 
 流水线持有最新行情、计算及交付状态，capture_checkpoint / restore_checkpoint 校验关联后恢复；PipelineError 报告失败。持久化和正式准入由调用方管理。
 
-当前 Pipeline 入口接收 [v3 检查点](../../contracts/json/market-data/pipeline-checkpoint.schema.json)。恢复要求调用方预先持有原文 SHA-256，核对紧凑排序 UTF-8、结构和组件关系。输入和输出上限为 64 MiB，宿主启用 Schema 校验。全部候选状态验证完成后才一次安装。已发行的 v2 检查点由原绑定版本和工件读取。
+[Pipeline](src/recovery.rs) 使用内部 v3 检查点。恢复时核对调用方持有的原文字节 SHA-256、紧凑编码、记录结构及组件关系。输入和输出上限均为 64 MiB。构造恢复候选前先校验可独立读取的记录，所有候选通过后一次安装。
 
 ## 使用与验证
 

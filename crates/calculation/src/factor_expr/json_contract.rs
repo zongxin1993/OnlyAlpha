@@ -17,11 +17,6 @@ pub(super) const MEMBER: SchemaResource<'static> = SchemaResource {
     id: "urn:onlyalpha:json:factor-member:1",
     json: include_str!("../../../../contracts/json/factor/member.schema.json"),
 };
-pub(super) const REQUEST: SchemaResource<'static> = SchemaResource {
-    id: "urn:onlyalpha:json:factor-request:1",
-    json: include_str!("../../../../contracts/json/factor/request.schema.json"),
-};
-
 pub(super) const MAX_JSON_BYTES: usize = 1024 * 1024;
 const INPUT_LIMITS: JsonLimits = JsonLimits {
     max_input_bytes: MAX_JSON_BYTES,
@@ -39,7 +34,7 @@ const SCHEMA_LIMITS: SchemaLimits = SchemaLimits {
         max_nodes: 1024,
         ..INPUT_LIMITS
     },
-    max_resources: 4,
+    max_resources: 3,
     max_total_bytes: 64 * 1024,
     max_regex_bytes: 64 * 1024,
     max_regex_backtracks: 10_000,
@@ -49,27 +44,25 @@ static CATALOG: OnceLock<std::result::Result<SchemaCatalog, JsonError>> = OnceLo
 
 pub(super) fn read(input: &str, resource: SchemaResource<'_>) -> Result<Document> {
     let catalog = CATALOG
-        .get_or_init(|| SchemaCatalog::compile(&[ASSET, GROUP, MEMBER, REQUEST], &SCHEMA_LIMITS))
+        .get_or_init(|| SchemaCatalog::compile(&[ASSET, GROUP, MEMBER], &SCHEMA_LIMITS))
         .as_ref()
         .map_err(|_| err("FACTOR_JSON_SCHEMA_UNAVAILABLE"))?;
     catalog
         .parse_and_validate(resource.id, input.as_bytes(), &INPUT_LIMITS)
-        .map_err(|error| json_error(error, Some(resource.id)))
+        .map_err(json_error)
 }
 
 pub(super) fn parse_value(input: &str) -> Result<Document> {
-    onlyalpha_json::parse(input.as_bytes(), &INPUT_LIMITS).map_err(|error| json_error(error, None))
+    onlyalpha_json::parse(input.as_bytes(), &INPUT_LIMITS).map_err(json_error)
 }
 
 pub(super) type Fields<'a> = BTreeMap<String, &'a str>;
 
 pub(super) fn fields(document: &Document) -> Result<Fields<'_>> {
-    document
-        .object_fields()
-        .map_err(|error| json_error(error, None))
+    document.object_fields().map_err(json_error)
 }
 
-fn json_error(error: JsonError, schema_id: Option<&str>) -> crate::CalculationError {
+fn json_error(error: JsonError) -> crate::CalculationError {
     let code = match error {
         JsonError::Syntax | JsonError::DuplicateKey => "FACTOR_JSON_OBJECT_INVALID",
         JsonError::ResourceLimit => "FACTOR_JSON_BUDGET",
@@ -89,9 +82,6 @@ fn json_error(error: JsonError, schema_id: Option<&str>) -> crate::CalculationEr
             } else if schema.ends_with("/type") {
                 let path = instance.split('/').skip(1).collect::<Vec<_>>();
                 match path.as_slice() {
-                    ["parameters", _] if schema_id == Some(REQUEST.id) => {
-                        "FACTOR_JSON_FIELDS_INVALID"
-                    }
                     ["parameters", _, "default" | "minimum" | "maximum"] => {
                         "FACTOR_JSON_FIELDS_INVALID"
                     }

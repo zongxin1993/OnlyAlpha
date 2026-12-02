@@ -1,3 +1,5 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
@@ -14,18 +16,14 @@ const FIELDS: [&str; 3] = ["high", "low", "close"];
 type Column = Vec<Option<Decimal>>;
 type Inputs = BTreeMap<String, Column>;
 
-fn bind(period: Option<Value>, dependency: &str) -> crate::Result<BoundFactorAsset> {
-    let mut request = json!({
-        "factor_set": "onlyalpha.talib.indicators",
-        "factor_set_version": "1",
-        "name": "atr"
-    });
+fn bind(period: Option<FactorParameter>, dependency: &str) -> crate::Result<BoundFactorAsset> {
+    let mut request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "atr");
     if let Some(period) = period {
-        request["parameters"] = json!({"period": period});
+        request.parameters.insert("period".into(), period);
     }
     let allowed = BTreeSet::from(FIELDS.map(str::to_owned));
     FactorAsset::from_json("atr.json", ATR)?.bind_with_allowed_fields(
-        &request.to_string(),
+        &request,
         &[("trange.json", dependency)],
         &allowed,
     )
@@ -111,7 +109,7 @@ fn atr_matches_official_rust_including_the_maximum_period() {
         let period = (period != "-").then(|| period.parse::<usize>().unwrap());
         let reference = references.next().unwrap();
         assert_eq!(reference[0], id);
-        let factor = bind(period.map(|period| json!(period)), TRANGE);
+        let factor = bind(period.map(|period| Integer(period as u64)), TRANGE);
         counts.0 += 1;
         if reference.as_slice() == [id, "BadParam"] {
             let error = factor.unwrap_err().to_string();
@@ -171,7 +169,7 @@ fn atr_matches_official_rust_including_the_maximum_period() {
 
 #[test]
 fn atr_reseeds_after_a_true_range_gap() {
-    let factor = bind(Some(json!(2)), TRANGE).unwrap();
+    let factor = bind(Some(Integer(2)), TRANGE).unwrap();
     let inputs = columns("2*3,_,2*3;1*7;1*7");
     let expected = [
         None,
@@ -193,11 +191,11 @@ fn atr_freezes_the_effective_period_and_import_source() {
     let defaults = bind(None, TRANGE).unwrap();
     assert_eq!(
         defaults.fingerprint(),
-        bind(Some(json!(14)), TRANGE).unwrap().fingerprint()
+        bind(Some(Integer(14)), TRANGE).unwrap().fingerprint()
     );
     assert_ne!(
         defaults.fingerprint(),
-        bind(Some(json!(2)), TRANGE).unwrap().fingerprint()
+        bind(Some(Integer(2)), TRANGE).unwrap().fingerprint()
     );
     let dependency_hash = defaults.record()["imports"]["trange"].as_str().unwrap();
     assert_eq!(dependency_hash.len(), 64);
@@ -206,5 +204,5 @@ fn atr_freezes_the_effective_period_and_import_source() {
     let changed = bind(None, &dependency.to_string()).unwrap();
     assert_ne!(defaults.fingerprint(), changed.fingerprint());
     assert_ne!(defaults.record()["imports"], changed.record()["imports"]);
-    assert!(bind(Some(json!("14")), TRANGE).is_err());
+    assert!(bind(Some(ExactDecimal("14".parse().unwrap())), TRANGE).is_err());
 }

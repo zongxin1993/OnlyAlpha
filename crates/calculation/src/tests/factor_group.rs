@@ -1,3 +1,5 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
 use std::collections::{BTreeMap, BTreeSet};
 
 use onlyalpha_operators::{
@@ -31,15 +33,22 @@ const MACD_MEMBERS: [(&str, &str); 5] = [
         include_str!("../../../../examples/tb-lib/indicator/macd_dead_cross.json"),
     ),
 ];
-const IDENTITY: &str =
-    r#""factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"macd""#;
 
 fn macd() -> FactorGroup {
     FactorGroup::from_json("macd.group.json", MACD_GROUP, &MACD_MEMBERS).unwrap()
 }
 
-fn request(overrides: &str) -> String {
-    format!(r#"{{{IDENTITY},"parameters":{overrides}}}"#)
+fn request() -> FactorBindingRequest<'static> {
+    FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "macd")
+}
+
+fn with_periods(overrides: &[(&str, u64)]) -> FactorBindingRequest<'static> {
+    request().with_parameters(
+        overrides
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), Integer(value)))
+            .collect(),
+    )
 }
 
 fn periods(group: &BoundFactorGroup) -> [u64; 3] {
@@ -68,7 +77,7 @@ fn published_macd_members_load_in_manifest_order_with_chinese_descriptions() {
     supplied.reverse();
     let group = FactorGroup::from_json("macd.group.json", MACD_GROUP, &supplied)
         .unwrap()
-        .bind(&request("{}"))
+        .bind(&request())
         .unwrap();
     assert_eq!(
         group
@@ -104,7 +113,7 @@ fn published_macd_members_load_in_manifest_order_with_chinese_descriptions() {
             ),
         ],
     );
-    let original = macd().bind(&request("{}")).unwrap();
+    let original = macd().bind(&request()).unwrap();
     assert_eq!(
         original.fingerprint(),
         "9b3941496d25701fe7aa570ee6f57d50311cb924a6e80763b81e0a9fcac45a0b"
@@ -115,7 +124,7 @@ fn published_macd_members_load_in_manifest_order_with_chinese_descriptions() {
     manifest["members"].as_array_mut().unwrap().swap(0, 1);
     let reordered = FactorGroup::from_json("macd.group.json", &manifest.to_string(), &MACD_MEMBERS)
         .unwrap()
-        .bind(&request("{}"))
+        .bind(&request())
         .unwrap();
     assert_eq!(reordered.members()[0].name(), "macd_dea");
     assert_ne!(original.fingerprint(), reordered.fingerprint());
@@ -210,9 +219,9 @@ fn changing_only_description_keeps_calculation_identity() {
     supplied[0] = (file, &changed);
     let edit = FactorGroup::from_json("macd.group.json", MACD_GROUP, &supplied)
         .unwrap()
-        .bind(&request("{}"))
+        .bind(&request())
         .unwrap();
-    let original = macd().bind(&request("{}")).unwrap();
+    let original = macd().bind(&request()).unwrap();
     assert_eq!(edit.members()[0].description(), "用于展示的新版说明。");
     assert_eq!(edit.record(), original.record());
     assert_eq!(edit.fingerprint(), original.fingerprint());
@@ -221,20 +230,21 @@ fn changing_only_description_keeps_calculation_identity() {
 #[test]
 fn freezes_effective_parameters_and_ordered_compiled_members() {
     let group = macd();
-    let default = group.bind(&format!("{{{IDENTITY}}}")).unwrap();
+    let default = group.bind(&request()).unwrap();
     assert_eq!(periods(&default), [12, 26, 9]);
     assert_eq!(minimum_observations(&default), [34, 34, 34, 35, 35]);
-    for equivalent in [
-        "{}",
-        r#"{"signal_period":9,"slow_period":26,"fast_period":12}"#,
-    ] {
-        let equivalent = group.bind(&request(equivalent)).unwrap();
-        assert_eq!(equivalent.record(), default.record());
-        assert_eq!(equivalent.fingerprint(), default.fingerprint());
-    }
+    let explicit = group
+        .bind(&with_periods(&[
+            ("signal_period", 9),
+            ("slow_period", 26),
+            ("fast_period", 12),
+        ]))
+        .unwrap();
+    assert_eq!(explicit.record(), default.record());
+    assert_eq!(explicit.fingerprint(), default.fingerprint());
 
     let partial = group
-        .bind(&request(r#"{"fast_period":8,"slow_period":21}"#))
+        .bind(&with_periods(&[("fast_period", 8), ("slow_period", 21)]))
         .unwrap();
     assert_eq!(periods(&partial), [8, 21, 9]);
     assert_eq!(minimum_observations(&partial), [29, 29, 29, 30, 30]);
@@ -246,15 +256,17 @@ fn freezes_effective_parameters_and_ordered_compiled_members() {
         assert_ne!(a, b);
     }
     let swapped = group
-        .bind(&request(r#"{"fast_period":21,"slow_period":8}"#))
+        .bind(&with_periods(&[("fast_period", 21), ("slow_period", 8)]))
         .unwrap();
     assert_eq!(swapped.fingerprint(), partial.fingerprint());
     assert_eq!(member_fingerprints(&swapped), member_fingerprints(&partial));
 
     let full = group
-        .bind(&request(
-            r#"{"fast_period":4,"slow_period":7,"signal_period":2}"#,
-        ))
+        .bind(&with_periods(&[
+            ("fast_period", 4),
+            ("slow_period", 7),
+            ("signal_period", 2),
+        ]))
         .unwrap();
     assert_eq!(periods(&full), [4, 7, 2]);
     assert_eq!(minimum_observations(&full), [8, 8, 8, 9, 9]);
@@ -272,13 +284,14 @@ fn freezes_effective_parameters_and_ordered_compiled_members() {
         );
     }
 
-    let normalized_request = json!({
-        "factor_set": record["factor_set"],
-        "factor_set_version": record["factor_set_version"],
-        "group": record["group"],
-        "parameters": record["parameters"],
-    });
-    let restored = group.bind(&normalized_request.to_string()).unwrap();
+    let [fast, slow, signal] = periods(&full);
+    let restored = group
+        .bind(&with_periods(&[
+            ("fast_period", fast),
+            ("slow_period", slow),
+            ("signal_period", signal),
+        ]))
+        .unwrap();
     assert_eq!(restored.record(), &record);
     assert_eq!(restored.fingerprint(), full.fingerprint());
 }
@@ -287,9 +300,11 @@ fn freezes_effective_parameters_and_ordered_compiled_members() {
 fn equal_periods_produce_zero_and_window_bounds_are_inclusive() {
     let group = macd();
     let equal = group
-        .bind(&request(
-            r#"{"fast_period":2,"slow_period":2,"signal_period":1}"#,
-        ))
+        .bind(&with_periods(&[
+            ("fast_period", 2),
+            ("slow_period", 2),
+            ("signal_period", 1),
+        ]))
         .unwrap();
     assert_eq!(periods(&equal), [2, 2, 1]);
     let close = BTreeMap::from([(
@@ -309,12 +324,11 @@ fn equal_periods_produce_zero_and_window_bounds_are_inclusive() {
         );
     }
 
-    let boundary = request(
-        &json!({
-            "fast_period": MAX_WINDOW, "slow_period": MAX_WINDOW, "signal_period": MAX_WINDOW,
-        })
-        .to_string(),
-    );
+    let boundary = with_periods(&[
+        ("fast_period", MAX_WINDOW as u64),
+        ("slow_period", MAX_WINDOW as u64),
+        ("signal_period", MAX_WINDOW as u64),
+    ]);
     assert_eq!(
         periods(&group.bind(&boundary).unwrap()),
         [MAX_WINDOW as u64; 3]
@@ -324,41 +338,61 @@ fn equal_periods_produce_zero_and_window_bounds_are_inclusive() {
 #[test]
 fn rejects_invalid_overrides_before_binding() {
     let group = macd();
-    for overrides in [
-        "null",
-        "[]",
-        "true",
-        "12",
-        r#"{"unknown_period":1}"#,
-        r#"{"fast_period":8,"fast_period":26}"#,
-        r#"{"fast_period":8,"fast\u005fperiod":26}"#,
-        r#"{"fast_period":null}"#,
-        r#"{"fast_period":12.0}"#,
-        r#"{"fast_period":1e1}"#,
-        r#"{"fast_period":"12"}"#,
-        r#"{"fast_period":{"$serde_json::private::Number":"12"}}"#,
-        r#"{"fast_period":1,"slow_period":12}"#,
-        r#"{"fast_period":12,"slow_period":1}"#,
-        r#"{"slow_period":-2}"#,
-        r#"{"signal_period":0}"#,
-        r#"{"signal_period":100001}"#,
-        r#"{"slow_period":18446744073709551616}"#,
+    for (name, value, error) in [
+        (
+            "unknown_period",
+            Integer(1),
+            "FACTOR_GROUP_PARAMETER_UNKNOWN",
+        ),
+        (
+            "fast_period",
+            ExactDecimal("12.0".parse().unwrap()),
+            "FACTOR_GROUP_PARAMETER_PERIOD_INVALID",
+        ),
+        (
+            "fast_period",
+            Integer(1),
+            "FACTOR_GROUP_PARAMETER_PERIOD_INVALID",
+        ),
+        (
+            "slow_period",
+            Integer(1),
+            "FACTOR_GROUP_PARAMETER_PERIOD_INVALID",
+        ),
+        (
+            "signal_period",
+            Integer(0),
+            "FACTOR_GROUP_PARAMETER_PERIOD_INVALID",
+        ),
+        (
+            "signal_period",
+            Integer(MAX_WINDOW as u64 + 1),
+            "FACTOR_GROUP_PARAMETER_PERIOD_INVALID",
+        ),
     ] {
-        assert!(group.bind(&request(overrides)).is_err(), "{overrides}");
+        let request = request().with_parameters([(name.into(), value)].into());
+        assert_eq!(
+            group.bind(&request).unwrap_err().to_string(),
+            error,
+            "{name}"
+        );
     }
     for request in [
-        format!(r#"{{{IDENTITY},"parameters":{{}},"parameters":{{}}}}"#),
-        format!(r#"{{{IDENTITY},"group":"macd"}}"#),
-        format!(r#"{{{IDENTITY},"extra":true}}"#),
-        request("{}").replace(r#""factor_set_version":"1""#, r#""factor_set_version":"2""#),
+        FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "another_group"),
+        FactorBindingRequest::group("other.set", "1", "macd"),
+        FactorBindingRequest::group("onlyalpha.talib.indicators", "2", "macd"),
+        FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "macd"),
     ] {
-        assert!(group.bind(&request).is_err(), "{request}");
+        assert_eq!(
+            group.bind(&request).unwrap_err().to_string(),
+            "FACTOR_GROUP_IDENTITY_MISMATCH"
+        );
     }
 }
 
 #[test]
 fn all_group_definitions_are_checked_by_the_causal_compiler() {
-    let request = request("{}");
+    let request = request();
     let allowed = BTreeSet::from(["close".to_owned()]);
     let group = macd();
     assert_eq!(
@@ -397,7 +431,7 @@ fn composition_checkpoint_preserves_the_coefficient_and_exponent_during_warmup()
     use crate::factor_expr::DagState;
     use onlyalpha_operators::algebra::{Decimal, MAX_INPUT_DIGITS};
 
-    let group = macd().bind(&request("{}")).unwrap();
+    let group = macd().bind(&request()).unwrap();
     let factor = group.members()[0].expr();
     let price: Decimal = format!("{}e64", "9".repeat(MAX_INPUT_DIGITS as usize))
         .parse()
@@ -473,7 +507,7 @@ fn published_alpha9_keeps_its_existing_identity_and_event_results() {
 fn composed_factors_apply_executor_resource_limits() {
     use onlyalpha_operators::algebra::MAX_CELLS;
 
-    let group = macd().bind(&request("{}")).unwrap();
+    let group = macd().bind(&request()).unwrap();
     let factor = group.members()[0].expr();
     // Two owned columns alone exceed the slot budget at this length.
     let rows = MAX_CELLS / 2 + 1;

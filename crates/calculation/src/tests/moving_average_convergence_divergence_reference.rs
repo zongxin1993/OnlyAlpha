@@ -1,8 +1,10 @@
+use crate::factor_expr::FactorParameter::Integer;
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::BTreeMap;
 
 use bigdecimal::RoundingMode;
 use onlyalpha_operators::algebra::Decimal;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::factor_expr::{BoundFactorGroup, DagState, FactorExpr, FactorGroup, PanelDagState};
 
@@ -45,27 +47,30 @@ type Column = Vec<Option<Decimal>>;
 type Inputs = BTreeMap<String, Column>;
 type Step = BTreeMap<String, Option<Decimal>>;
 
-fn bind(parameters: Option<Value>) -> BoundFactorGroup {
-    let mut request = json!({
-        "factor_set": "onlyalpha.talib.indicators",
-        "factor_set_version": "1",
-        "group": "macd",
-    });
-    if let Some(parameters) = parameters {
-        request["parameters"] = parameters;
-    }
+fn bind(parameters: Option<BTreeMap<String, FactorParameter>>) -> BoundFactorGroup {
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "macd")
+        .with_parameters(parameters.unwrap_or_default());
     FactorGroup::from_json("macd.group.json", GROUP, &MEMBERS)
         .unwrap()
-        .bind(&request.to_string())
+        .bind(&request)
         .unwrap()
 }
 
-fn full_parameters([fast, slow, signal]: [usize; 3]) -> Value {
-    json!({"fast_period": fast, "slow_period": slow, "signal_period": signal})
+fn full_parameters([fast, slow, signal]: [usize; 3]) -> BTreeMap<String, FactorParameter> {
+    [
+        ("fast_period".into(), Integer(fast as u64)),
+        ("slow_period".into(), Integer(slow as u64)),
+        ("signal_period".into(), Integer(signal as u64)),
+    ]
+    .into()
 }
 
-fn partial_parameters() -> Value {
-    json!({"fast_period": 8, "slow_period": 21})
+fn partial_parameters() -> BTreeMap<String, FactorParameter> {
+    [
+        ("fast_period".into(), Integer(8)),
+        ("slow_period".into(), Integer(21)),
+    ]
+    .into()
 }
 
 fn fixture_rows<const N: usize>(text: &str) -> impl Iterator<Item = [&str; N]> {

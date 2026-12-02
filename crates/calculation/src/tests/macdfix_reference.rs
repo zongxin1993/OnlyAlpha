@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::{collections::BTreeSet, num::NonZeroU64};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::json;
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
 use crate::talib_case_support::{Cell, check_modes, inputs, official, row, rows};
@@ -25,13 +26,15 @@ const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macdfix/cas
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macdfix/outputs.tsv");
 
 fn bind(period: Option<usize>) -> crate::Result<BoundFactorGroup> {
-    let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"macdfix"});
+    let mut request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "macdfix");
     if let Some(p) = period {
-        request["parameters"] = json!({"signal_period":p});
+        request
+            .parameters
+            .insert("signal_period".into(), Integer(p as u64));
     }
     let fields: BTreeSet<_> = ["close".to_owned()].into_iter().collect();
     FactorGroup::from_json("macdfix.group.json", GROUP, &MEMBERS)?.bind_with_dependencies(
-        &request.to_string(),
+        &request,
         &[],
         Some(&fields),
     )

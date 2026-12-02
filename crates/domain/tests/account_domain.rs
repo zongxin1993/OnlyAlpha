@@ -21,7 +21,7 @@ fn balance_conserves_amount_and_currency() {
     };
     let balance = OnlyBalance::new(fields.clone()).unwrap();
     assert_eq!(
-        balance.to_json().unwrap(),
+        balance.to_record().to_string(),
         "{\"available\":{\"amount\":\"2.00\",\"currency\":{\"code\":\"USD\",\"currency_type\":\"FIAT\",\"precision\":2,\"schema_version\":1},\"schema_version\":1},\"currency\":{\"code\":\"USD\",\"currency_type\":\"FIAT\",\"precision\":2,\"schema_version\":1},\"locked\":{\"amount\":\"1.00\",\"currency\":{\"code\":\"USD\",\"currency_type\":\"FIAT\",\"precision\":2,\"schema_version\":1},\"schema_version\":1},\"schema_version\":1,\"total\":{\"amount\":\"3.00\",\"currency\":{\"code\":\"USD\",\"currency_type\":\"FIAT\",\"precision\":2,\"schema_version\":1},\"schema_version\":1}}"
     );
     let mut invalid = fields;
@@ -119,7 +119,7 @@ fn positions_accounts_and_portfolios_reject_foreign_or_duplicate_members() {
     };
     let account = OnlyAccount::new(fields.clone()).unwrap();
     assert_eq!(
-        OnlyAccount::from_json(&account.to_json().unwrap()).unwrap(),
+        OnlyAccount::from_record(&account.to_record()).unwrap(),
         account
     );
     let mut foreign = fields.clone();

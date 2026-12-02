@@ -1,6 +1,6 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
 use crate::factor_expr::{DagState, FactorExpr};
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::{Value, json};
 use std::{collections::BTreeMap, ops::Range};
 
 #[path = "support/talib_assets.rs"]
@@ -56,19 +56,18 @@ fn bind(kind: &str, encoded: &str) -> crate::Result<Vec<FactorExpr>> {
     } else {
         assert_eq!(names.len(), parsed.len());
     }
-    let overrides = names
+    let params = names
         .iter()
         .zip(parsed)
         .filter_map(|(&name, raw)| {
             let value = match (name.ends_with("_multiplier"), raw) {
                 (true, "-4e37") | (false, "-2147483648") => return None,
-                (true, raw) => json!(raw),
-                (false, raw) => json!(raw.parse::<i64>().unwrap()),
+                (true, raw) => ExactDecimal(raw.parse().unwrap()),
+                (false, raw) => Integer(raw.parse().unwrap()),
             };
             Some((name.to_owned(), value))
         })
-        .collect::<serde_json::Map<_, _>>();
-    let params = (!overrides.is_empty()).then_some(Value::Object(overrides));
+        .collect();
     if kind == "bbands" {
         let group = bind_bbands(params)?;
         assert!(group.members().iter().all(|member| {

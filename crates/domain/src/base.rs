@@ -5,15 +5,6 @@ use serde_json::{Map, Value};
 pub trait OnlyDomainModel: Sized {
     fn to_record(&self) -> Value;
     fn from_record(value: &Value) -> Result<Self, OnlyDomainError>;
-    fn to_json(&self) -> Result<String, OnlyDomainError> {
-        serde_json::to_string(&self.to_record())
-            .map_err(|e| OnlyDomainError::Serialization(e.to_string()))
-    }
-    fn from_json(input: &str) -> Result<Self, OnlyDomainError> {
-        let value = serde_json::from_str(input)
-            .map_err(|e| OnlyDomainError::Serialization(e.to_string()))?;
-        Self::from_record(&value).map_err(|e| OnlyDomainError::Serialization(e.to_string()))
-    }
 }
 
 pub(crate) fn record<'a>(
@@ -287,7 +278,7 @@ macro_rules! domain_field {
 pub(crate) use domain_field;
 
 macro_rules! domain_model {
- ($name:ident,$input:ident,$version:literal,$tag:expr,{$($field:ident:$ty:ty),*$(,)?}$(,prepare=$prepare:path)?$(,exact_record=$exact_record:literal)?$(,json=($read_json:path,$write_json:path))?)=> {
+ ($name:ident,$input:ident,$version:literal,$tag:expr,{$($field:ident:$ty:ty),*$(,)?}$(,prepare=$prepare:path)?$(,exact_record=$exact_record:literal)?)=> {
   #[derive(Clone,Debug,PartialEq,Eq)]
   pub struct $input {$(pub $field:$ty),*}
   #[derive(Clone,Debug,PartialEq,Eq)]
@@ -302,14 +293,6 @@ macro_rules! domain_model {
    $(pub fn $field(&self)->&$ty {&self.fields.$field})*
   }
   impl $crate::base::OnlyDomainModel for $name {
-   $(
-    fn from_json(input: &str) -> Result<Self, $crate::errors::OnlyDomainError> {
-     $read_json(input)
-    }
-    fn to_json(&self) -> Result<String, $crate::errors::OnlyDomainError> {
-     $write_json(self)
-    }
-   )?
    fn to_record(&self)->serde_json::Value {
     let mut row=serde_json::Map::new();row.insert("schema_version".into(),serde_json::json!($version));
     let tag:Option<&str>=$tag;

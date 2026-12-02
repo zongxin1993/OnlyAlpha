@@ -57,6 +57,61 @@ pub struct OnlyConstructionManager {
     committed: Committed,
     failed: bool,
 }
+/// The records validated against an existing owner's immutable construction plan.
+pub struct OnlyConstructionRestore<'a> {
+    owner: &'a OnlyConstructionManager,
+    states: BTreeMap<&'a str, &'a Value>,
+    creation_count: BigUint,
+}
+
+/// Distinguishes a factory failure from rejection of opaque executor state.
+#[derive(Debug)]
+pub enum OnlyConstructionRestoreError {
+    Factory(OnlyConstructionError),
+    Executor(OnlyConstructionError),
+}
+
+impl OnlyConstructionRestore<'_> {
+    /// Builds isolated executors and restores their opaque states through the registered factories.
+    pub fn into_manager(self) -> Result<OnlyConstructionManager, OnlyConstructionRestoreError> {
+        let executors = self.restore_executors()?;
+        let owner = self.owner;
+        Ok(OnlyConstructionManager {
+            scope: owner.scope.clone(),
+            calendar: owner.calendar.clone(),
+            calendar_fingerprint: owner.calendar_fingerprint.clone(),
+            registry: owner.registry.clone(),
+            committed: Committed {
+                registrations: owner.committed.registrations.clone(),
+                graph: owner.committed.graph.clone(),
+                plan: owner.committed.plan.clone(),
+                executors,
+                creation_count: self.creation_count,
+            },
+            failed: false,
+        })
+    }
+
+    fn restore_executors(
+        &self,
+    ) -> Result<BTreeMap<String, Box<dyn OnlyConstructionExecutor>>, OnlyConstructionRestoreError>
+    {
+        let mut executors = BTreeMap::new();
+        for lane in self.owner.committed.plan.lanes() {
+            let mut executor = self
+                .owner
+                .registry
+                .create(lane.edge(), self.owner.calendar.clone())
+                .map_err(OnlyConstructionRestoreError::Factory)?;
+            executor
+                .restore_checkpoint(self.states[lane.lane_id()])
+                .map_err(OnlyConstructionRestoreError::Executor)?;
+            executors.insert(lane.lane_id().to_string(), executor);
+        }
+        Ok(executors)
+    }
+}
+
 fn registration_id(id: &str) -> OnlyConstructionResult<String> {
     let parsed = OnlyIdentifier::new(id).map_err(err)?;
     if parsed.value() != id {
@@ -308,6 +363,23 @@ impl OnlyConstructionManager {
         )
     }
     pub fn restore_checkpoint(&mut self, value: &Value) -> OnlyConstructionResult<()> {
+        let prepared = self.prepare_restore(value)?;
+        let executors = prepared.restore_executors().map_err(|error| match error {
+            OnlyConstructionRestoreError::Factory(cause)
+            | OnlyConstructionRestoreError::Executor(cause) => cause,
+        })?;
+        let creation_count = prepared.creation_count;
+        self.committed.executors = executors;
+        self.committed.creation_count = creation_count;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Checks scope, configuration and lane records without invoking a factory or executor.
+    pub fn prepare_restore<'a>(
+        &'a self,
+        value: &'a Value,
+    ) -> OnlyConstructionResult<OnlyConstructionRestore<'a>> {
         let row = object(
             value,
             4,
@@ -410,26 +482,18 @@ impl OnlyConstructionManager {
             {
                 return Err(err("LANE_RELATIONS"));
             }
-            if states
-                .insert(id.to_string(), &r["executor_state"])
-                .is_some()
-            {
+            if states.insert(id, &r["executor_state"]).is_some() {
                 return Err(err("DUPLICATE_LANE"));
             }
         }
         if states.len() != self.committed.executors.len() {
             return Err(err("INCOMPLETE_LANE_SET"));
         }
-        let mut executors = BTreeMap::new();
-        for lane in self.committed.plan.lanes() {
-            let mut executor = self.registry.create(lane.edge(), self.calendar.clone())?;
-            executor.restore_checkpoint(states[lane.lane_id()])?;
-            executors.insert(lane.lane_id().to_string(), executor);
-        }
-        self.committed.executors = executors;
-        self.committed.creation_count = creation_count;
-        self.failed = false;
-        Ok(())
+        Ok(OnlyConstructionRestore {
+            owner: self,
+            states,
+            creation_count,
+        })
     }
 }
 #[cfg(test)]

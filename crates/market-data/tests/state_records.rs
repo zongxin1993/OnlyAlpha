@@ -63,10 +63,6 @@ fn current_records_preserve_exact_fields() {
     assert_eq!(record["runtime_id"], "runtime");
     assert_eq!(record["schema_version"], 2);
     assert_eq!(OnlyMarketDataSnapshot::from_record(&record).unwrap(), view);
-    assert_eq!(
-        OnlyMarketDataSnapshot::from_json(&view.to_json().unwrap()).unwrap(),
-        view
-    );
     assert_eq!(view.quality_flags(), &["second", "first"]);
     assert_eq!(view.version(&kind(A, 3)).unwrap(), 0u32.into());
     let mut fresh = state(2);
@@ -83,10 +79,9 @@ fn large_versions_restore_and_increment_without_loss() {
     s.restore_checkpoint(&row).unwrap();
     let snap = apply(&mut s, &[bar(A, 1, 2)], &a, 2);
     assert_eq!(s.version(&a).to_string(), "18446744073709551617");
-    assert!(
-        snap.to_json()
-            .unwrap()
-            .contains("\"version\":18446744073709551617")
+    assert_eq!(
+        snap.to_record()["series"][0]["version"].to_string(),
+        "18446744073709551617"
     );
     let mut negative = bar(A, 1, 1).to_record();
     for (field, time) in [
@@ -110,7 +105,7 @@ fn large_versions_restore_and_increment_without_loss() {
     assert_eq!(snap.to_record()["ts_event_ns"], json!(-1000));
     assert_eq!(snap.to_record()["ts_init_ns"], json!(-999));
     assert_eq!(
-        OnlyMarketDataSnapshot::from_json(&snap.to_json().unwrap()).unwrap(),
+        OnlyMarketDataSnapshot::from_record(&snap.to_record()).unwrap(),
         snap
     );
 }
@@ -185,7 +180,8 @@ fn snapshot_reader_revalidates_relations() {
         .unwrap();
     let row = view.to_record();
     assert_eq!(row["series"].as_array().unwrap().len(), 1);
-    assert!(!view.to_json().unwrap().contains(B));
-    assert!(!view.to_json().unwrap().contains("indicator"));
-    assert!(!view.to_json().unwrap().contains("partial"));
+    let encoded = row.to_string();
+    assert!(!encoded.contains(B));
+    assert!(!encoded.contains("indicator"));
+    assert!(!encoded.contains("partial"));
 }

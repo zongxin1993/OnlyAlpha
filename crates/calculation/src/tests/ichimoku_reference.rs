@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::BTreeSet;
 
 use bigdecimal::BigDecimal as Decimal;
-use serde_json::{Map, Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
 use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, row, rows};
@@ -31,19 +32,17 @@ const PARAMETERS: [&str; 3] = ["tenkan_period", "kijun_period", "senkou_b_period
 const DEFAULTS: [usize; 3] = [9, 26, 52];
 const FIELDS: &[&str] = &["high", "low"];
 
-fn bind(periods: [Option<Value>; 3]) -> crate::Result<BoundFactorGroup> {
+fn bind(periods: [Option<FactorParameter>; 3]) -> crate::Result<BoundFactorGroup> {
     let group = FactorGroup::from_json("ichimoku.group.json", GROUP, &MEMBERS)?;
-    let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"ichimoku"});
-    let overrides: Map<_, _> = PARAMETERS
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "ichimoku");
+    let overrides: _ = PARAMETERS
         .into_iter()
         .zip(periods)
         .filter_map(|(name, value)| Some((name.to_owned(), value?)))
         .collect();
-    if !overrides.is_empty() {
-        request["parameters"] = Value::Object(overrides);
-    }
+    let request = request.with_parameters(overrides);
     let allowed: BTreeSet<_> = FIELDS.iter().copied().map(str::to_owned).collect();
-    group.bind_with_allowed_fields(&request.to_string(), &allowed)
+    group.bind_with_allowed_fields(&request, &allowed)
 }
 
 fn expected(input: &Inputs, periods: [usize; 3]) -> [Vec<Cell>; 4] {
@@ -87,7 +86,7 @@ fn ichimoku_matches_four_official_outputs_and_keeps_shifts_on_the_display_axis()
         let fields: Vec<_> = output.split('\t').collect();
         assert_eq!(fields[0], id);
         let overrides = [tenkan, kijun, senkou].map(|text| text.parse::<usize>().ok());
-        let bound = bind(overrides.map(|period| period.map(Value::from)));
+        let bound = bind(overrides.map(|period| period.map(|period| Integer(period as u64))));
         if fields[1] == "BadParam" {
             assert!(bound.is_err(), "{id}");
             continue;
@@ -174,8 +173,8 @@ fn ichimoku_matches_four_official_outputs_and_keeps_shifts_on_the_display_axis()
 #[test]
 fn ichimoku_freezes_three_shared_periods_for_each_signal() {
     let defaults = bind([None, None, None]).unwrap();
-    let explicit = bind(DEFAULTS.map(|period| Some(Value::from(period)))).unwrap();
-    let changed = bind([None, Some(json!(25)), None]).unwrap();
+    let explicit = bind(DEFAULTS.map(|period| Some(Integer(period as u64)))).unwrap();
+    let changed = bind([None, Some(Integer(25)), None]).unwrap();
     for ((default, explicit), changed) in defaults
         .members()
         .iter()
@@ -194,6 +193,6 @@ fn ichimoku_freezes_three_shared_periods_for_each_signal() {
                 .is_err()
         );
     }
-    assert!(bind([Some(json!(2.5)), None, None]).is_err());
-    assert!(bind([None, Some(json!("26")), None]).is_err());
+    assert!(bind([Some(ExactDecimal("2.5".parse().unwrap())), None, None]).is_err());
+    assert!(bind([None, Some(ExactDecimal("26".parse().unwrap())), None]).is_err());
 }

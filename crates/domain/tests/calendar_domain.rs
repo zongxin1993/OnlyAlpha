@@ -74,7 +74,7 @@ fn sessions_keep_lunch_night_and_business_day_ownership() {
     assert_eq!(intervals[0].0.to_string(), "2025-01-06T13:00:00Z");
     assert_eq!(intervals[0].1.to_string(), "2025-01-06T18:30:00Z");
     assert_eq!(
-        OnlyTradingCalendar::from_json(&night.to_json().unwrap()).unwrap(),
+        OnlyTradingCalendar::from_record(&night.to_record()).unwrap(),
         night
     );
 }

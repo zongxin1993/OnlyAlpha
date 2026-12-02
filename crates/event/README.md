@@ -18,7 +18,7 @@
 
 OnlyEvent::new / from_record / to_record 校验与表示事件；OnlyEventBus::publish / subscribe / dispatch_one / drain 处理观察队列。OnlyEventCallbackContext、订阅句柄和视图限制回调能力；OnlyDirectEventPublicationPort / OnlyDurableEventPublicationPort / OnlyLifecycleEventPublicationPort 定义发布边界。
 
-`OnlyEvent::from_json` 严格读取 [Event v2](../../contracts/json/event/event.schema.json)。宿主在领域构造前验证结构，Bar 载荷复用 Domain Bar v1 契约。`OnlyEvent::to_json` 输出排序紧凑 UTF-8，保留精确数值。字节读写入口各采用 8 MiB 上限，并限制深度、节点、对象成员和数字字面量。读取成功的事件可在相同限额下写出，资源超限返回 `Record`，消息为 `JSON_RESOURCE_LIMIT`。
+[`OnlyEvent::from_record`](src/record.rs) 校验记录字段及作用域、时间、载荷之间的关系。Bar 载荷由 Domain 读取，事件序号和载荷中的数值保持精确。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 

@@ -1,10 +1,11 @@
 //! Factor JSON import shared by standalone assets and group members.
 
 use super::{
-    FactorExpr, MAX_EXPR_BYTES, MAX_IDENT_LEN,
+    FactorBindingRequest, FactorBindingTarget, FactorExpr, FactorParameter, MAX_EXPR_BYTES,
+    MAX_IDENT_LEN,
     composition::{self, Composition},
     group::GROUP_PRECISION,
-    json_contract::{self, ASSET, Fields, REQUEST, fields, parse_value},
+    json_contract::{self, ASSET, Fields, fields, parse_value},
 };
 use crate::{
     Result,
@@ -12,7 +13,7 @@ use crate::{
 };
 use onlyalpha_json::{Value, json};
 use onlyalpha_operators::registry::{NUMERIC_POLICY, SEMANTIC_VERSION};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// A standalone factor asset with exactly one expression source.
@@ -75,26 +76,30 @@ impl FactorAsset {
 
     pub fn compile(&self) -> Result<FactorExpr> {
         match &self.composition {
-            Some(_) => Ok(self.bind_inner(None, &[], None)?.expr),
+            Some(_) => Ok(self.bind_inner(&BTreeMap::new(), &[], None)?.expr),
             None => FactorExpr::compile(&self.expression),
         }
     }
 
     pub fn compile_with_allowed_fields(&self, allowed: &BTreeSet<String>) -> Result<FactorExpr> {
         match &self.composition {
-            Some(_) => Ok(self.bind_inner(None, &[], Some(allowed))?.expr),
+            Some(_) => Ok(self.bind_inner(&BTreeMap::new(), &[], Some(allowed))?.expr),
             None => FactorExpr::compile_with_allowed_fields(&self.expression, allowed),
         }
     }
 
     /// Binds a q28 asset using a named parameter request and caller-supplied dependency documents.
-    pub fn bind(&self, request: &str, dependencies: &[(&str, &str)]) -> Result<BoundFactorAsset> {
+    pub fn bind(
+        &self,
+        request: &FactorBindingRequest<'_>,
+        dependencies: &[(&str, &str)],
+    ) -> Result<BoundFactorAsset> {
         self.bind_request(request, dependencies, None)
     }
 
     pub fn bind_with_allowed_fields(
         &self,
-        request: &str,
+        request: &FactorBindingRequest<'_>,
         dependencies: &[(&str, &str)],
         allowed: &BTreeSet<String>,
     ) -> Result<BoundFactorAsset> {
@@ -103,27 +108,22 @@ impl FactorAsset {
 
     fn bind_request(
         &self,
-        request: &str,
+        request: &FactorBindingRequest<'_>,
         dependencies: &[(&str, &str)],
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<BoundFactorAsset> {
-        let document = json_contract::read(request, REQUEST)?;
-        let fields = fields(&document)?;
-        let Some(request_name) = fields.get("name") else {
-            return Err(err("FACTOR_JSON_FIELDS_INVALID"));
-        };
-        if name(fields["factor_set"])? != self.factor_set
-            || name(fields["factor_set_version"])? != self.factor_set_version
-            || name(request_name)? != self.name
+        if request.factor_set != self.factor_set
+            || request.factor_set_version != self.factor_set_version
+            || request.target != FactorBindingTarget::Asset(&self.name)
         {
             return Err(err("FACTOR_ASSET_IDENTITY_MISMATCH"));
         }
-        self.bind_inner(fields.get("parameters").copied(), dependencies, allowed)
+        self.bind_inner(&request.parameters, dependencies, allowed)
     }
 
     fn bind_inner(
         &self,
-        overrides: Option<&str>,
+        overrides: &BTreeMap<String, FactorParameter>,
         dependencies: &[(&str, &str)],
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<BoundFactorAsset> {

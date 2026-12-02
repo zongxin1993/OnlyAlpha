@@ -13,10 +13,7 @@ fn venue_keeps_explicit_calendar_identity_and_strict_record() {
         default_session_profile_id: "sessions".parse().unwrap(),
     };
     let venue = OnlyVenue::new(fields).unwrap();
-    assert_eq!(
-        OnlyVenue::from_json(&venue.to_json().unwrap()).unwrap(),
-        venue
-    );
+    assert_eq!(OnlyVenue::from_record(&venue.to_record()).unwrap(), venue);
     let mut invalid = venue.input();
     invalid.name = " \t".into();
     assert!(OnlyVenue::new(invalid).is_err());

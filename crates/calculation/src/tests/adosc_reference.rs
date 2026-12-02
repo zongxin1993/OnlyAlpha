@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::BTreeSet;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::{Value, json};
 
 use crate::factor_expr::{BoundFactorAsset, FactorAsset};
 use crate::talib_case_support::{Cell, FIELDS, Inputs, check_modes, inputs, official, row, rows};
@@ -11,22 +12,21 @@ const AD: &str = include_str!("../../../../examples/tb-lib/indicator/ad.json");
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/adosc/cases.tsv");
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/adosc/outputs.tsv");
 
-fn bind(fast: Option<Value>, slow: Option<Value>) -> crate::Result<BoundFactorAsset> {
+fn bind(
+    fast: Option<FactorParameter>,
+    slow: Option<FactorParameter>,
+) -> crate::Result<BoundFactorAsset> {
     let asset = FactorAsset::from_json("adosc.json", ASSET)?;
     assert!(asset.description().unwrap().contains("蔡金振荡指标"));
-    let mut request =
-        json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"adosc"});
-    if let Some(fast) = &fast {
-        request["parameters"] = json!({"fast_period": fast});
-    }
-    if let Some(slow) = slow {
-        if fast.is_none() {
-            request["parameters"] = json!({});
-        }
-        request["parameters"]["slow_period"] = slow;
-    }
+    let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "adosc")
+        .with_parameters(
+            [("fast_period", fast), ("slow_period", slow)]
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+                .collect(),
+        );
     asset.bind_with_allowed_fields(
-        &request.to_string(),
+        &request,
         &[("ad.json", AD)],
         &BTreeSet::from(FIELDS.map(str::to_owned)),
     )
@@ -91,7 +91,10 @@ fn adosc_matches_official_and_decimal_across_modes() {
         assert_eq!(fields[0], id);
         let fast = fast.parse::<usize>().ok();
         let slow = slow.parse::<usize>().ok();
-        let bound = bind(fast.map(Value::from), slow.map(Value::from));
+        let bound = bind(
+            fast.map(|period| Integer(period as u64)),
+            slow.map(|period| Integer(period as u64)),
+        );
         if fields[1] == "BadParam" {
             assert!(bound.is_err(), "{id}");
             continue;
@@ -181,9 +184,11 @@ fn adosc_defaults_parameters_and_frozen_identity() {
     let default = bind(None, None).unwrap();
     assert_eq!(
         default.fingerprint(),
-        bind(Some(3.into()), Some(10.into())).unwrap().fingerprint()
+        bind(Some(Integer(3)), Some(Integer(10)))
+            .unwrap()
+            .fingerprint()
     );
-    let reversed = bind(Some(10.into()), Some(3.into())).unwrap();
+    let reversed = bind(Some(Integer(10)), Some(Integer(3))).unwrap();
     assert_ne!(default.fingerprint(), reversed.fingerprint());
     let saved = default.expr().event_executor().unwrap().capture_state();
     assert!(
@@ -194,6 +199,6 @@ fn adosc_defaults_parameters_and_frozen_identity() {
             .restore_state(saved)
             .is_err()
     );
-    assert!(bind(Some(json!(3.5)), None).is_err());
-    assert!(bind(None, Some(json!("10"))).is_err());
+    assert!(bind(Some(ExactDecimal("3.5".parse().unwrap())), None).is_err());
+    assert!(bind(None, Some(ExactDecimal("10".parse().unwrap()))).is_err());
 }

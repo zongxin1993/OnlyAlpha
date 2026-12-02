@@ -1,4 +1,5 @@
 use onlyalpha_calculation::factor_expr::{BoundFactorGroup, FactorGroup};
+use onlyalpha_calculation::factor_expr::{FactorBindingRequest, FactorParameter};
 use serde_json::{Value, json};
 
 const MACD: &str = include_str!("../../../../../examples/tb-lib/indicator/macd.group.json");
@@ -32,7 +33,7 @@ pub(crate) const NAMES: [&str; 5] = [
     "macd_dead_cross",
 ];
 
-pub(crate) fn group(parameters: Value, version: &str) -> BoundFactorGroup {
+pub(crate) fn group(parameters: &[(&str, u64)], version: &str) -> BoundFactorGroup {
     let definition = if version == "1" {
         FactorGroup::from_json("macd.group.json", MACD, &MEMBERS)
     } else {
@@ -48,16 +49,12 @@ pub(crate) fn group(parameters: Value, version: &str) -> BoundFactorGroup {
             .map(|(name, text)| (*name, text.as_str()));
         FactorGroup::from_json("macd.group.json", &definition, &inputs)
     };
-    definition
-        .unwrap()
-        .bind(
-            &json!({
-                "factor_set": "onlyalpha.talib.indicators",
-                "factor_set_version": version,
-                "group": "macd",
-                "parameters": parameters,
-            })
-            .to_string(),
-        )
-        .unwrap()
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", version, "macd")
+        .with_parameters(
+            parameters
+                .iter()
+                .map(|&(name, period)| (name.to_owned(), FactorParameter::Integer(period)))
+                .collect(),
+        );
+    definition.unwrap().bind(&request).unwrap()
 }
