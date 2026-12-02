@@ -435,7 +435,7 @@ impl Broker {
         if self.finite {
             let bytes = self
                 .retained_bytes
-                .checked_add(v.to_string().len())
+                .checked_add(onlyalpha_json::compact_len(&v))
                 .filter(|n| *n <= 128 * 1024 * 1024)
                 .ok_or_else(|| err("BROKER_MEMORY_BUDGET"))?;
             self.history

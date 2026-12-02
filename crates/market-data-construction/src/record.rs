@@ -48,7 +48,7 @@ pub(crate) fn domain<T: OnlyDomainModel>(v: &Value) -> OnlyConstructionResult<T>
 pub(crate) fn hash(v: &Value) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(64);
-    for byte in Sha256::digest(v.to_string().as_bytes()) {
+    for byte in Sha256::digest(&onlyalpha_json::compact_bytes(v)) {
         write!(&mut result, "{byte:02x}").expect("string write");
     }
     result

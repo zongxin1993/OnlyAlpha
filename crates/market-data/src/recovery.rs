@@ -456,7 +456,7 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             {
                 return Err(bad());
             }
-            let key = json!([source, input.to_record()]).to_string();
+            let key = onlyalpha_json::compact_text(&json!([source, input.to_record()]));
             if frontiers
                 .insert(
                     key,

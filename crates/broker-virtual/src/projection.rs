@@ -59,7 +59,7 @@ impl Projection {
     }
     fn key(r: &Value) -> (String, String) {
         (
-            r["instrument_id"].to_string(),
+            onlyalpha_json::compact_text(&r["instrument_id"]),
             r["execution_intent"]["position_side"]
                 .as_str()
                 .expect("validated")

@@ -12,7 +12,7 @@ pub struct TradingCheckpointPosition {
 }
 
 fn record_digest(record: &Value) -> String {
-    digest(record.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(record))
 }
 
 impl TradingEngine {

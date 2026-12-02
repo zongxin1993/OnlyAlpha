@@ -35,7 +35,7 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 pub fn digest(v: &Value) -> String {
-    sha(v.to_string().as_bytes())
+    sha(&onlyalpha_json::compact_bytes(v))
 }
 pub(crate) fn text(v: &Value) -> Result<&str, Error> {
     v.as_str().ok_or_else(|| err("BROKER_STRING"))

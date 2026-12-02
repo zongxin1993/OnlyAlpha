@@ -121,7 +121,7 @@ impl Manager {
         {
             differences.push(json!({"field":"average","authority":"LOCAL_AND_BROKER_SEPARATE","severity":"INFO"}));
         }
-        let result = json!({"instrument":i,"snapshot":v,"time":serde_json::from_str::<Value>(&at.to_string())?,"blocking":blocking,"differences":differences,"actions":if blocking{vec!["RECORD_DIFFERENCE","QUERY_ORDERS_AND_TRADES","BLOCK_INSTRUMENT"]}else{vec!["RECORD_COMPARISON"]}});
+        let result = json!({"instrument":i,"snapshot":v,"time":at.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"blocking":blocking,"differences":differences,"actions":if blocking{vec!["RECORD_DIFFERENCE","QUERY_ORDERS_AND_TRADES","BLOCK_INSTRUMENT"]}else{vec!["RECORD_COMPARISON"]}});
         self.state.brokers.insert(i, result.clone());
         self.state.receipts.insert(receipt, sig);
         Ok((Status::Applied, result))

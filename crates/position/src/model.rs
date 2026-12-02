@@ -41,7 +41,7 @@ pub fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 pub(crate) fn hash(v: &Value) -> String {
-    digest(v.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(v))
 }
 pub(crate) fn row<'a>(v: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>, Error> {
     row_version(v, fields, 1)

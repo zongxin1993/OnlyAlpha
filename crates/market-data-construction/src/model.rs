@@ -50,7 +50,7 @@ impl OnlyConstructionInput {
         }
     }
     pub(crate) fn key(&self) -> String {
-        self.to_record().to_string()
+        onlyalpha_json::compact_text(&self.to_record())
     }
     pub fn semantic(&self) -> OnlyConstructionSemantic {
         match self {
@@ -328,7 +328,7 @@ impl OnlyConstructionGraph {
         mut edges: Vec<OnlyConstructionEdge>,
     ) -> OnlyConstructionResult<Self> {
         providers.sort_by_key(|p| p.key());
-        edges.sort_by_key(|e| e.to_record().to_string());
+        edges.sort_by_key(|e| onlyalpha_json::compact_text(&e.to_record()));
         let provider_keys: BTreeSet<_> = providers.iter().map(|p| p.key()).collect();
         let targets: BTreeSet<_> = edges
             .iter()

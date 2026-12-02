@@ -59,7 +59,7 @@ fn numeric() -> Value {
     json!({"representation":"DECIMAL","precision":28,"output_quantum":"0.000000000001","rounding":"ROUND_HALF_EVEN"})
 }
 fn bounded(v: &Value) -> Result<()> {
-    if v.to_string().len() > WORK {
+    if onlyalpha_json::compact_len(&v) > WORK {
         Err(INVALID)
     } else {
         Ok(())
@@ -408,7 +408,9 @@ impl OperatorCalculation {
                 }));
                 Some(CheckpointWindowBudget {
                     capacity,
-                    limit: WORK.checked_sub(header.to_string().len()).ok_or(INVALID)?,
+                    limit: WORK
+                        .checked_sub(onlyalpha_json::compact_len(&header))
+                        .ok_or(INVALID)?,
                     bytes: 0,
                     entries: VecDeque::new(),
                 })

@@ -1,9 +1,8 @@
 use crate::model::*;
 use bigdecimal::Zero;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
-pub(crate) fn command_aliases(command: &Value) -> Result<Vec<String>, Error> {
+pub(crate) fn command_aliases(command: &Value) -> Result<Vec<SemanticKey>, Error> {
     let p = &command["payload"];
     Ok(match text(&command["op"])? {
         "TRADE" => ["trade", "execution", "venue_trade", "fee_instruction"]
@@ -28,13 +27,9 @@ pub(crate) fn command_aliases(command: &Value) -> Result<Vec<String>, Error> {
 }
 
 pub(crate) fn command_semantic(command: &Value) -> Result<String, Error> {
-    let unsigned = command
-        .as_object()
-        .expect("validated record")
-        .iter()
-        .filter(|(field, _)| field.as_str() != "command_id")
-        .collect::<BTreeMap<_, _>>();
-    Ok(digest(&serde_json::to_vec(&unsigned)?))
+    let bytes = onlyalpha_json::compact_without_root_member(command, "command_id")
+        .map_err(|_| err("ACCOUNT_COMMAND_ENCODING"))?;
+    Ok(digest(&bytes))
 }
 
 pub(crate) fn position_trade_record(command: &Value) -> Value {
@@ -139,7 +134,7 @@ impl Manager {
             .map(|command| &command["payload"]["intent"])
     }
     pub fn state(&self) -> Value {
-        json!({"schema_version":1,"snapshot":self.snapshot(),"reservations":self.state.reservations.iter().map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"margin":self.state.margin,"margin_owner":self.state.margin_owner,"position_trades":self.state.position_trades,"receipts":self.state.receipts,"semantic":self.state.semantic,"broker":self.state.broker,"broker_sequence":self.state.broker_sequence,"differences":self.state.differences})
+        json!({"schema_version":1,"snapshot":self.snapshot(),"reservations":self.state.reservations.iter().map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"margin":self.state.margin,"margin_owner":self.state.margin_owner,"position_trades":self.state.position_trades,"receipts":self.state.receipts,"semantic":self.state.semantic.iter().map(|(key, fingerprint)| (semantic_key_text(key), fingerprint)).collect::<std::collections::BTreeMap<_,_>>(),"broker":self.state.broker,"broker_sequence":self.state.broker_sequence,"differences":self.state.differences})
     }
     /// 仅由绑定的 Position 和冻结的来源原件推导资金费流水。
     pub fn apply_funding(
@@ -252,7 +247,7 @@ impl Manager {
         &self,
         input: &Value,
     ) -> Result<(Value, String, num_bigint::BigInt, String), Error> {
-        if input.to_string().len()
+        if onlyalpha_json::compact_len(&input)
             > if input["op"] == "VALUATION" {
                 32 * 1024 * 1024
             } else {
@@ -298,9 +293,9 @@ impl Manager {
                 .state
                 .journal
                 .iter()
-                .map(|v| v.to_string().len())
+                .map(|v| onlyalpha_json::compact_len(v))
                 .sum::<usize>()
-                + command.to_string().len()
+                + onlyalpha_json::compact_len(&command)
                 > 4 * 1024 * 1024
         {
             return Err(err("ACCOUNT_JOURNAL_BOUND"));
@@ -321,7 +316,7 @@ impl Manager {
         crate::recovery::ACCOUNT_COMMAND_REPLAYS.with(|count| count.set(count.get() + 1));
         let (command, cid, t, operation) = self.checked_command(input)?;
         let op = operation.as_str();
-        let encoded = serde_json::to_vec(&command)?;
+        let encoded = onlyalpha_json::compact_bytes(&command);
         let h = digest(&encoded);
         if let Some(old) = self.state.receipts.get(&cid) {
             return Ok(outcome(if old == &h {

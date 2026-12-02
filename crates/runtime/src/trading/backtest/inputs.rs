@@ -240,7 +240,7 @@ impl Inputs {
             (
                 f.event_ns(),
                 f.bar.instrument_id().to_string(),
-                f.bar.bar_type().to_record().to_string(),
+                onlyalpha_json::compact_text(&f.bar.bar_type().to_record()),
                 by_source[&f.source].record["priority"]
                     .as_u64()
                     .expect("priority"),
@@ -281,7 +281,7 @@ impl Inputs {
     }
     pub fn from_record(v: &Value) -> Result<Self, Error> {
         fields(v, &["schema_version", "sources", "records"])?;
-        if v["schema_version"] != 1 || v.to_string().len() > 128 * 1024 * 1024 {
+        if v["schema_version"] != 1 || onlyalpha_json::compact_len(&v) > 128 * 1024 * 1024 {
             return Err(err("INPUT_FORMAT"));
         }
         let sources = v["sources"]

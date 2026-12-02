@@ -133,7 +133,7 @@ impl Manager {
         }
     }
     pub fn apply(&mut self, value: &Value) -> Result<Outcome, Error> {
-        let size = value.to_string().len();
+        let size = onlyalpha_json::compact_len(&value);
         if size > MAX_COMMAND_BYTES {
             return Err(err("ORDER_COMMAND_BOUND"));
         }
@@ -580,7 +580,7 @@ impl Manager {
             && (self.journal.len() >= MAX_JOURNAL
                 || self.journal_bytes + size + 1 > MAX_JOURNAL_BYTES
                 || self.checkpoint()?.0.len() + size > MAX_CHECKPOINT))
-            || snapshot.to_record().to_string().len() > 65536
+            || onlyalpha_json::compact_len(&snapshot.to_record()) > 65536
         {
             return Err(err("ORDER_CAPACITY_EXHAUSTED"));
         }

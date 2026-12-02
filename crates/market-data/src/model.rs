@@ -33,7 +33,7 @@ impl std::fmt::Display for PipelineError {
 impl std::error::Error for PipelineError {}
 pub type PipelineResult<T> = Result<T, PipelineError>;
 pub fn digest(value: &Value) -> String {
-    digest_bytes(value.to_string().as_bytes())
+    digest_bytes(&onlyalpha_json::compact_bytes(value))
 }
 pub(crate) fn digest_bytes(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
@@ -53,7 +53,7 @@ pub fn validate_digest(value: &str) -> PipelineResult<()> {
     }
 }
 pub fn bar_key(kind: &OnlyBarType) -> String {
-    kind.to_record().to_string()
+    onlyalpha_json::compact_text(&kind.to_record())
 }
 pub fn calculation_scope(
     owner: &OnlyMarketDataStateScope,
@@ -64,13 +64,12 @@ pub fn calculation_scope(
     if id.value() != local {
         return Err(PipelineError::Configuration);
     }
-    Ok(json!([
+    Ok(onlyalpha_json::compact_text(&json!([
         owner.engine_id().value(),
         owner.runtime_id().value(),
         cluster.value(),
         local
-    ])
-    .to_string())
+    ])))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalculationSlot {
@@ -380,7 +379,7 @@ pub struct PipelineInput {
 }
 impl PipelineInput {
     pub(crate) fn stream_key(&self) -> String {
-        json!([self.source, self.fact.input().to_record()]).to_string()
+        onlyalpha_json::compact_text(&json!([self.source, self.fact.input().to_record()]))
     }
     pub fn to_record(&self) -> Value {
         let (kind, fact) = match &self.fact {

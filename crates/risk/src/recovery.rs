@@ -1,4 +1,5 @@
 use crate::{Manager, manager::CachedCheckpoint, model::*};
+use onlyalpha_json::{compact_bytes, parse_record, validate_record};
 use serde_json::{Value, json};
 use std::sync::Arc;
 impl Manager {
@@ -14,7 +15,7 @@ impl Manager {
             "journal": self.journal,
             "state": self.state()
         }));
-        let bytes = serde_json::to_vec(record.as_ref())?;
+        let bytes = compact_bytes(record.as_ref());
         let fingerprint = digest(&bytes);
         let checkpoint = CachedCheckpoint {
             bytes,
@@ -50,9 +51,28 @@ impl Manager {
         if digest(bytes) != expected {
             return Err(err("RISK_CHECKPOINT_DIGEST"));
         }
-        let v: Value = serde_json::from_slice(bytes)?;
-        let r = row(&v, &["config", "journal", "state"])?;
-        if serde_json::to_vec(&v)? != bytes || r["config"] != self.config {
+        let v = parse_record(bytes, bytes.len())
+            .map_err(|_| err("RISK_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
+        if compact_bytes(&v) != bytes {
+            return Err(err("RISK_CHECKPOINT_CONTEXT_OR_CANONICAL"));
+        }
+        self.restore_checked_record(&v)
+    }
+
+    /// Restores an already decoded checkpoint using a caller-held exact fingerprint.
+    pub fn restore_record(&mut self, v: &Value, expected: &str) -> Result<(), Error> {
+        fp(&json!(expected))?;
+        validate_record(v).map_err(|_| err("RISK_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
+        let bytes = compact_bytes(v);
+        if digest(&bytes) != expected {
+            return Err(err("RISK_CHECKPOINT_DIGEST"));
+        }
+        self.restore_checked_record(v)
+    }
+
+    fn restore_checked_record(&mut self, v: &Value) -> Result<(), Error> {
+        let r = row(v, &["config", "journal", "state"])?;
+        if r["config"] != self.config {
             return Err(err("RISK_CHECKPOINT_CONTEXT_OR_CANONICAL"));
         }
         let journal = r["journal"]

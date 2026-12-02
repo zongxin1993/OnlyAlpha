@@ -153,7 +153,7 @@ impl ArtifactBinding {
             "plugin_id": self.plugin_id,
             "wit_contract_version": self.wit_contract_version,
         });
-        sha256_hex(record.to_string().as_bytes())
+        sha256_hex(&onlyalpha_json::compact_bytes(&record))
     }
 }
 
@@ -227,7 +227,7 @@ impl ReadyCertificate {
             "warmup_null_verified": true,
             "wit_contract_version": wit_contract_version,
         });
-        let certificate_digest = sha256_hex(record.to_string().as_bytes());
+        let certificate_digest = sha256_hex(&onlyalpha_json::compact_bytes(&record));
         Self {
             plugin_id,
             operator_id: metadata.operator_id.clone(),

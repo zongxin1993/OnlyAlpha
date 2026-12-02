@@ -6,6 +6,7 @@ use onlyalpha_domain::{
     execution::OnlyOrderSnapshot,
     identifiers::OnlyInstrumentId,
     market::{OnlyFundingRateFact, OnlyReferencePriceFact},
+    market_rules::OnlyStaticLimitRules,
     time::{OnlyTimestamp, OnlyUtcDateTime},
 };
 use serde_json::{Value, json};
@@ -49,28 +50,24 @@ fn curve(s: &Value, n: &BigDecimal) -> Result<(BigDecimal, BigDecimal), Error> {
     }
     Ok((a, m))
 }
-fn verified_limit_rules(
-    t: &Value,
-) -> Result<onlyalpha_domain::market_rules::OnlyStaticLimitRules, Error> {
+pub(crate) struct PerpetualMarket {
+    rules: OnlyStaticLimitRules,
+    compiled_at: OnlyUtcDateTime,
+}
+
+fn verified_limit_rules(t: &Value) -> Result<PerpetualMarket, Error> {
     let raw = t["compiled_policy_json"]
         .as_str()
         .ok_or_else(|| err("EXECUTION_LIMIT_RULE_IDENTITY"))?;
-    let rules = onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_compiled_policy_json(
-        raw,
-        text(&t["policy_fingerprint"])?,
-    )?;
-    let policy: Value = serde_json::from_str(raw)?;
-    if policy["timezone"] != "UTC" || policy["continuous_24x7"] != true {
+    let policy = OnlyStaticLimitRules::read_compiled_policy(raw, text(&t["policy_fingerprint"])?)?;
+    if !policy.continuous_utc_calendar {
         return Err(err("EXECUTION_PERPETUAL_CALENDAR"));
     }
-    let expected = onlyalpha_domain::market_rules::OnlyStaticLimitRules::compiled_economics(
-        raw,
-        text(&t["policy_fingerprint"])?,
-    )?;
+    let rules = policy.rules;
     let actual = onlyalpha_domain::market_rules::OnlyStaticLimitRules::normalize_economics(
         json!({"instrument":t["instrument"],"market_product":t["market_product"],"contract_type":t["contract_type"],"position_mode":t["position_mode"],"margin_mode":t["margin_mode"],"settlement_currency":t["currency"]["code"],"multiplier":t["multiplier"],"margin_segments":t["margin_segments"],"funding_schedule":t["funding_schedule"]}),
     )?;
-    if expected != actual {
+    if policy.economics != actual {
         return Err(err("EXECUTION_MARKET_ECONOMICS"));
     }
     if rules.to_record() != t["limit_rules"]
@@ -78,9 +75,12 @@ fn verified_limit_rules(
     {
         return Err(err("EXECUTION_LIMIT_RULE_IDENTITY"));
     }
-    Ok(rules)
+    Ok(PerpetualMarket {
+        rules,
+        compiled_at: policy.compiled_at,
+    })
 }
-pub(crate) fn validate_config(cfg: &Value) -> Result<(), Error> {
+pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
     let t = &cfg["perpetual"];
     row(
         t,
@@ -135,11 +135,9 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<(), Error> {
     ] {
         fp(&t[key])?;
     }
-    crate::MarketSourceCut::read(
-        &serde_json::to_vec(&t["source_rows"])?,
-        text(&t["source_cut_sha256"])?,
-    )?;
-    let rules = verified_limit_rules(t)?;
+    crate::MarketSourceCut::read_record(&t["source_rows"], text(&t["source_cut_sha256"])?)?;
+    let market = verified_limit_rules(t)?;
+    let rules = &market.rules;
     if rules.binding() != text(&t["market_binding"])?
         || rules.policy() != text(&t["policy_fingerprint"])?
         || rules.instrument_id().to_string() != t["instrument"].as_str().unwrap_or("")
@@ -213,7 +211,7 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<(), Error> {
     if t["fee_catalog"]["broker_contract"]["account"] != cfg["account"] {
         return Err(err("EXECUTION_FEE_ACCOUNT"));
     }
-    Ok(())
+    Ok(market)
 }
 pub(crate) fn nanos(d: OnlyUtcDateTime) -> Result<u64, Error> {
     OnlyTimestamp::from_datetime(d)
@@ -519,8 +517,8 @@ impl Components {
     }
     pub(crate) fn funding_cut(&self) -> Result<crate::MarketSourceCut, Error> {
         let t = &self.config["perpetual"];
-        Ok(crate::MarketSourceCut::read(
-            &serde_json::to_vec(&t["source_rows"])?,
+        Ok(crate::MarketSourceCut::read_record(
+            &t["source_rows"],
             text(&t["source_cut_sha256"])?,
         )?)
     }
@@ -698,16 +696,11 @@ impl Components {
         Ok(json!({"schema_version":1,"kind":"MARGIN","instruction":cmd,"close_allocation":null}))
     }
     pub(crate) fn perpetual_epoch_ns(&self) -> Result<u64, Error> {
-        let policy: Value = serde_json::from_str(
-            self.config["perpetual"]["compiled_policy_json"]
-                .as_str()
-                .ok_or_else(|| err("EXECUTION_LIMIT_RULE_IDENTITY"))?,
-        )?;
-        let epoch: OnlyUtcDateTime = policy["as_of"]
-            .as_str()
-            .ok_or_else(|| err("EXECUTION_PERPETUAL_TRADING_DAY"))?
-            .parse()?;
-        nanos(epoch)
+        let market = self
+            .perpetual_market
+            .as_ref()
+            .ok_or_else(|| err("EXECUTION_LIMIT_RULE_IDENTITY"))?;
+        nanos(market.compiled_at)
     }
     pub(crate) fn validate_perpetual_input_context(
         &self,
@@ -760,7 +753,11 @@ impl Components {
         {
             return Err(err("EXECUTION_PERPETUAL_ORDER_SHAPE"));
         }
-        let rules = verified_limit_rules(t)?;
+        let rules = &self
+            .perpetual_market
+            .as_ref()
+            .ok_or_else(|| err("EXECUTION_LIMIT_RULE_IDENTITY"))?
+            .rules;
         let price = onlyalpha_domain::value::OnlyPrice::from_record(&r["price"])?;
         let quantity = onlyalpha_domain::value::OnlyQuantity::from_record(&r["quantity"])?;
         let at = OnlyTimestamp::from_unix_nanos(uint(&input["time"])?.into()).to_datetime()?;

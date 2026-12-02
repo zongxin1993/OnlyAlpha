@@ -25,8 +25,7 @@ impl ValuationEffect {
         row(proof, &["position", "intent"])?;
         let cp = &proof["position"];
         let mut owner = Manager::new(cp["config"].clone())?;
-        let bytes = serde_json::to_vec(cp)?;
-        owner.restore(&bytes, &digest(&bytes))?;
+        owner.restore_record(cp, &hash(cp))?;
         owner.value(&proof["intent"])
     }
 }
@@ -49,7 +48,7 @@ impl Manager {
             return Err(err("POSITION_VALUATION_VERSION"));
         }
         let at = time(&intent["time"])?;
-        let (bytes, evidence) = self.checkpoint()?;
+        let (checkpoint, evidence) = self.checkpoint_record()?;
         if intent["position_evidence"] != evidence {
             return Err(err("POSITION_VALUATION_SOURCE"));
         }
@@ -135,7 +134,7 @@ impl Manager {
         }
         let result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"trades":trades,"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
         Ok(ValuationEffect {
-            input: json!({"schema_version":1,"position":serde_json::from_slice::<Value>(&bytes)?,"intent":intent}),
+            input: json!({"schema_version":1,"position":checkpoint.as_ref(),"intent":intent}),
             result,
         })
     }

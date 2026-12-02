@@ -22,7 +22,7 @@
 
 **派单权限属于执行端口。** 主循环只产出规范化意图并交给调用方注入的 `ExecutionPort`；本库不产出任何外部发单能力，也不绕过风控、准入与持久化。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)、[`onlyalpha-json`](../json/README.md)。
 
 观测仅接入内存会话及诊断边界（`memory.admission`、`memory.apply`），记录原操作耗时与已有输入计数；不改变事实、恢复结果或状态摘要。公开调用方自行管理诊断 Session，库不读取环境或安装全局订阅器。
 

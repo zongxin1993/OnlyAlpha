@@ -1685,6 +1685,7 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "onlyalpha-margin",
  "onlyalpha-position",
  "serde_json",
@@ -1711,6 +1712,7 @@ dependencies = [
  "bigdecimal",
  "criterion",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -1743,6 +1745,7 @@ dependencies = [
  "bigdecimal",
  "onlyalpha-broker",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
 ]
 
@@ -1848,13 +1851,13 @@ dependencies = [
  "onlyalpha-broker",
  "onlyalpha-domain",
  "onlyalpha-fee",
+ "onlyalpha-json",
  "onlyalpha-margin",
  "onlyalpha-order",
  "onlyalpha-position",
  "onlyalpha-risk",
  "onlyalpha-settlement",
  "onlyalpha-strategy-ledger",
- "serde",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -1866,6 +1869,7 @@ dependencies = [
  "bigdecimal",
  "criterion",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -1902,6 +1906,7 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -1952,6 +1957,7 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -1988,6 +1994,7 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -2000,6 +2007,7 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -2024,6 +2032,7 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -2040,6 +2049,7 @@ dependencies = [
  "onlyalpha-clock",
  "onlyalpha-domain",
  "onlyalpha-execution",
+ "onlyalpha-json",
  "onlyalpha-market-data",
  "onlyalpha-observability",
  "onlyalpha-operators",
@@ -2057,6 +2067,7 @@ dependencies = [
  "bigdecimal",
  "criterion",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -2067,6 +2078,7 @@ version = "0.11.1"
 dependencies = [
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -2079,6 +2091,7 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "onlyalpha-position",
  "serde_json",
  "sha2 0.11.1",
@@ -2089,6 +2102,7 @@ name = "onlyalpha-wasm-host"
 version = "0.11.1"
 dependencies = [
  "onlyalpha-domain",
+ "onlyalpha-json",
  "onlyalpha-operators",
  "onlyalpha-strategy",
  "serde_json",

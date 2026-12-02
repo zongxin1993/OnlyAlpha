@@ -10,6 +10,7 @@ path = "src/lib.rs"
 [lints]
 workspace = true
 [dependencies]
+onlyalpha-json = { path = "../json", default-features = false }
 onlyalpha-observability = { path = "../observability" }
 onlyalpha-broker = { path = "../broker" }
 onlyalpha-domain = { path = "../domain" }

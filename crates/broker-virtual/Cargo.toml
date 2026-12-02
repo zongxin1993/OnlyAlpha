@@ -13,6 +13,7 @@ path = "src/lib.rs"
 workspace = true
 
 [dependencies]
+onlyalpha-json = { path = "../json", default-features = false }
 onlyalpha-broker = { path = "../broker" }
 onlyalpha-domain = { path = "../domain" }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }

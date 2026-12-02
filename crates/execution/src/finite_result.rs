@@ -241,7 +241,8 @@ pub fn verify_finite_backtest_result(
         }
     }
     let config_digest = hash(configuration);
-    let source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":config_digest,"inputs":digest(&serde_json::to_vec(&inputs)?),"rows":facts.len()});
+    let input_digest = digest(&onlyalpha_json::compact_array(&inputs));
+    let source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":config_digest,"inputs":input_digest,"rows":facts.len()});
     if !trades.iter().eq(expected_trades)
         || result["source"] != source
         || result["manifest"]
@@ -281,10 +282,14 @@ pub fn verify_finite_backtest_result(
         &verified_trades,
     )?;
     if let Some(cut) = &market_cut {
-        let encoded = serde_json::to_vec(account_checkpoint)?;
         let fingerprint = text(&result["runtime_performance"]["account_checkpoint"])?;
         let account = std::sync::Arc::make_mut(&mut genesis.account);
-        boundary(account.restore_with_funding(&encoded, fingerprint, &genesis.position, cut))?;
+        boundary(account.restore_record_with_funding(
+            account_checkpoint,
+            fingerprint,
+            &genesis.position,
+            cut,
+        ))?;
         if boundary(account.performance(&initial))?.record() != result["runtime_performance"] {
             return Err(err("RESULT_FINITE_ACCOUNT_PERFORMANCE"));
         }
@@ -478,13 +483,11 @@ fn verify_account(
     same_fields(performance, &original)?;
     let summary = &performance["summary"];
     same_fields(summary, &original["summary"])?;
-    let unsigned = performance
-        .as_object()
-        .expect("checked fields")
-        .iter()
-        .filter(|(key, _)| key.as_str() != "id")
-        .collect::<BTreeMap<_, _>>();
-    let identity = format!("AP-{}", digest(&serde_json::to_vec(&unsigned)?));
+    let unsigned = boundary(onlyalpha_json::compact_without_root_member(
+        performance,
+        "id",
+    ))?;
+    let identity = format!("AP-{}", digest(&unsigned));
     fp(&performance["account_checkpoint"])?;
     let timeline = array(&performance["timeline"])?;
     let first = &original["timeline"][0];
