@@ -1,4 +1,4 @@
-use onlyalpha_data_source_binance::{spot_facts, spot_normalize, usdm_facts};
+use onlyalpha_data_source_binance::{spot_facts, spot_normalize, spot_rest::Error, usdm_facts};
 use onlyalpha_domain::{base::OnlyDomainModel, trading::OnlyReferencePriceKind};
 use serde_json::json;
 fn instrument() -> onlyalpha_domain::instrument::OnlyInstrument {
@@ -67,38 +67,63 @@ fn venue_reference_null_is_a_fact_and_average_price_is_not_reference() {
     .unwrap();
     assert_eq!(a, b);
 }
-#[test]
-fn funding_mark_and_rate_preserve_python_fact_ids_and_independent_hash_fixture() {
-    let id = "BTCUSDT-PERP.BINANCE".parse().unwrap();
-    let c = usdm_facts::Context {
-        instrument_id: &id,
+
+const FUNDING_ROW: &str = r#"{"fundingRate":"0.0001","fundingTime":1788249600000,"markPrice":"60000.10","rateType":"REGULAR","symbol":"BTCUSDT"}"#;
+const FUNDING_MARK_ID: &str =
+    "BINANCE-USDM-FUNDING_MARK-60b74aa2f0f9b17c17b996b352998f8ea39b86600e0c13c10f1364aa73c9627b";
+const FUNDING_RATE_ID: &str =
+    "BINANCE-USDM-FUNDING_RATE-d895a6149eba08e576eec3f5d3b7bbb51bc04009e5504925beebcd08aae725b1";
+
+fn funding_context(
+    id: &onlyalpha_domain::identifiers::OnlyInstrumentId,
+) -> usdm_facts::Context<'_> {
+    usdm_facts::Context {
+        instrument_id: id,
         data_version: "fixture-v2",
         source_sequence: 7,
         received_at: "2026-09-01T08:00:01Z".parse().unwrap(),
-    };
-    let raw = json!({"symbol":"BTCUSDT","fundingTime":1788249600000_i64,"fundingRate":"0.0001","markPrice":"60000.10","rateType":"REGULAR"});
+    }
+}
+
+#[test]
+fn funding_mark_and_rate_have_versioned_ids_and_shared_source_evidence() {
+    let id = "BTCUSDT-PERP.BINANCE".parse().unwrap();
+    let c = funding_context(&id);
+    let raw = serde_json::from_str(FUNDING_ROW).unwrap();
     let (mark, rate) = usdm_facts::funding_boundary(&raw, &c).unwrap();
-    assert_eq!(
-        mark.fact_id(),
-        "BINANCE-USDM-FUNDING_MARK-b03dd56c14dc6528901c5ad10233d03e3955f7d9721f9ecd6a6dc50df84f7290"
-    );
-    assert_eq!(
-        rate.fact_id(),
-        "BINANCE-USDM-FUNDING_RATE-7963c982fd5c954e10423e6249de7f79bda4287808be08b1ea5e6e17a9b4aaf2"
-    );
+    assert_eq!(mark.fact_id(), FUNDING_MARK_ID);
+    assert_eq!(rate.fact_id(), FUNDING_RATE_ID);
     assert_eq!(
         mark.source_record_hash().as_deref(),
-        Some("0aeb924dfb0efdb871320c40117e1363d64ce0387cf124f0a7044e9931de2a45")
+        Some("d235a225d39fe9906f2c6ff2ca082e4699d4e09fd58f235d6a84be94dc3c7a75")
     );
     assert_eq!(mark.source_record_hash(), rate.source_record_hash());
     assert_eq!(mark.provider_evidence_id(), rate.provider_evidence_id());
     assert_eq!(mark.to_record()["value"]["value"], "60000.10");
     assert_eq!(mark.to_record()["revision"], 1);
+    assert_eq!(rate.to_record()["revision"], 0);
+    assert_eq!(mark.data_version(), c.data_version);
+    assert_eq!(rate.data_version(), c.data_version);
     assert!(mark.stable_order().1 < rate.stable_order().1);
+    let mut next_millisecond = raw.clone();
+    next_millisecond["fundingTime"] = json!(1788249600001_i64);
+    let (mark, rate) = usdm_facts::funding_boundary(&next_millisecond, &c).unwrap();
+    assert_eq!(
+        mark.fact_id(),
+        "BINANCE-USDM-FUNDING_MARK-85bea82bb764008bbf1e2c8850e26aa6b9e16cac031768352d9ac6c33befb5c5"
+    );
+    assert_eq!(
+        rate.fact_id(),
+        "BINANCE-USDM-FUNDING_RATE-91de5e0f834dbb769faf60a716dbacf411c7e26af122798e2a8a29bd2e2ac109"
+    );
     for (field, value) in [
         ("markPrice", json!(null)),
         ("rateType", json!("SPECIAL")),
         ("fundingTime", json!(true)),
+        (
+            "fundingTime",
+            serde_json::from_str("1788249600000.0").unwrap(),
+        ),
         ("symbol", json!("ETHUSDT")),
         ("fundingRate", json!("Infinity")),
     ] {
@@ -107,6 +132,7 @@ fn funding_mark_and_rate_preserve_python_fact_ids_and_independent_hash_fixture()
         assert!(usdm_facts::funding_boundary(&raw, &c).is_err());
     }
 }
+
 #[test]
 fn usdm_reference_types_identity_and_receive_time_fail_closed() {
     let id = "BTCUSDT-PERP.BINANCE".parse().unwrap();
@@ -153,34 +179,132 @@ fn usdm_closed_contract_bar_preserves_derivative_identity_and_rejects_spot() {
     assert!(spot_normalize::rest_bar(&row, &perpetual).is_err());
 }
 #[test]
-fn funding_hash_preserves_python_number_types_unicode_and_negative_zero_extensions() {
+fn funding_source_identity_uses_the_complete_exact_record() {
     let id = "BTCUSDT-PERP.BINANCE".parse().unwrap();
-    let c = usdm_facts::Context {
-        instrument_id: &id,
-        data_version: "fixture-v2",
-        source_sequence: 7,
-        received_at: "2026-09-01T08:00:01Z".parse().unwrap(),
-    };
-    // Independent CPython json.dumps output digests, including whole raw record.
-    let mut raw:serde_json::Value=serde_json::from_str(r#"{"symbol":"BTCUSDT","fundingTime":1788249600000,"fundingRate":"0.0001","markPrice":"60000.10","rateType":"REGULAR","extra":1.5}"#).unwrap();
-    let (mark, rate) = usdm_facts::funding_boundary(&raw, &c).unwrap();
+    let c = funding_context(&id);
+    // SHA-256 computed from independently written v2 domain and payload bytes.
+    for (extra, expected) in [
+        (
+            "1",
+            "0139e53c1bfeab29c776e4db37721bf2d35e373aa044a3d2ecd8c7dde5f2280b",
+        ),
+        (
+            "1.0",
+            "ac16aab8a1f7553ef0fb5d5c49736514778fd2eb4b5fe2cc1bc00e103c279015",
+        ),
+        (
+            "1e0",
+            "371fdf57d0f447bab595a41a3e935c2052e9062470c889f4c26278cb01b0c654",
+        ),
+        (
+            "1e+0",
+            "371fdf57d0f447bab595a41a3e935c2052e9062470c889f4c26278cb01b0c654",
+        ),
+        (
+            "-0",
+            "125f89f375021d00a4bad64bd214a26389e9af2360864ae4f2fd2460b9df409e",
+        ),
+        (
+            "0",
+            "0096e15add3c7e30b2d9c6d414540a11cbd1a8d4742a6c130fc455b4f054a0c7",
+        ),
+        (
+            "-0.0",
+            "168c8910a593571d1461fa03f56a400459c759c8f18ecd724bb8d46981d00b99",
+        ),
+        (
+            "1e-7",
+            "57dc5e12ef4794304d1450ae1fd39cf4fe44f7fa8aa341b2a5aedca86f0e954c",
+        ),
+        (
+            "18446744073709551616",
+            "7b9c14ce55d1464b0b5eb03397b8b574620191c6f521810a31e285d822934d4e",
+        ),
+    ] {
+        let raw = format!(r#"{{"extra":{extra},{rest}"#, rest = &FUNDING_ROW[1..]);
+        let row = usdm_facts::source_cut_row(raw.as_bytes(), None, &c).unwrap();
+        assert_eq!(row["raw"], raw);
+        let facts = row["facts"].as_array().unwrap();
+        assert_eq!(facts.len(), 2);
+        for (fact, id) in facts.iter().zip([FUNDING_MARK_ID, FUNDING_RATE_ID]) {
+            assert_eq!(fact["fact_id"], id, "{extra}");
+            assert_eq!(fact["source_record_hash"], expected, "{extra}");
+            assert_eq!(
+                fact["provider_evidence_id"],
+                format!("BINANCE-USDM-FUNDING-{expected}"),
+                "{extra}"
+            );
+        }
+    }
+}
+
+#[test]
+fn funding_source_unicode_escape_keeps_a_distinct_original_byte_digest() {
+    let id = "BTCUSDT-PERP.BINANCE".parse().unwrap();
+    let c = funding_context(&id);
+    let [literal, escaped] = [
+        r#"{"e":1e-7,"n":-0.0,"x":1.0,"备注":"币安🌕"}"#,
+        r#"{ "\u5907\u6ce8":"\u5e01\u5b89\ud83c\udf15", "x":1.0, "n":-0.0, "e":1e-7 }"#,
+    ]
+    .map(|extra| {
+        let raw = format!(r#"{{"extra":{extra},{rest}"#, rest = &FUNDING_ROW[1..]);
+        let row = usdm_facts::source_cut_row(raw.as_bytes(), None, &c).unwrap();
+        assert_eq!(row["raw"], raw);
+        row
+    });
     assert_eq!(
-        mark.source_record_hash().as_deref(),
-        Some("42c6c23b26a974079c7649a67de45188d2a1638def9f12466d92044dede4266d")
+        literal["raw_sha256"],
+        "ae8736c4b31073ff5408903b32d9c09b04389d0b5410d40364f85e6484f5b77f"
     );
-    assert_eq!(mark.source_record_hash(), rate.source_record_hash());
-    raw["integer_float"] = serde_json::from_str("1.0").unwrap();
-    raw["scientific"] = serde_json::from_str("1e-7").unwrap();
-    raw["unicode"] = json!("币安🌕");
-    raw["negative_zero"] = serde_json::from_str("-0.0").unwrap();
-    let (mark, rate) = usdm_facts::funding_boundary(&raw, &c).unwrap();
     assert_eq!(
-        mark.source_record_hash().as_deref(),
-        Some("994c3e12ae60280e966447b41ed4911980ccc290c08d769b88ad36ce4716f281")
+        escaped["raw_sha256"],
+        "a8d3fdcf4e2efbf5be81f9a392d6b5f98bdd5ffb6acd87255141e86b1692511c"
     );
-    assert_eq!(mark.provider_evidence_id(), rate.provider_evidence_id());
+    assert_eq!(literal["facts"], escaped["facts"]);
+    for fact in literal["facts"].as_array().unwrap() {
+        assert_eq!(
+            fact["source_record_hash"],
+            "3535e5cdab9fe126b129ea5a47897d7a444ec0c478e4375f5936844d82f84516"
+        );
+    }
+}
+
+#[test]
+fn funding_source_row_keeps_original_bytes_and_rejects_invalid_json() {
+    let id = "BTCUSDT-PERP.BINANCE".parse().unwrap();
+    let c = funding_context(&id);
+    let reordered = " { \"symbol\":\"BTCUSDT\", \"rateType\":\"REGULAR\", \"markPrice\":\"60000.10\", \"fundingTime\":1788249600000, \"fundingRate\":\"0.0001\" }\n";
+    let compact = usdm_facts::source_cut_row(FUNDING_ROW.as_bytes(), None, &c).unwrap();
+    let reordered_row = usdm_facts::source_cut_row(reordered.as_bytes(), None, &c).unwrap();
+    assert_eq!(reordered_row["raw"], reordered);
     assert_eq!(
-        mark.fact_id(),
-        "BINANCE-USDM-FUNDING_MARK-b03dd56c14dc6528901c5ad10233d03e3955f7d9721f9ecd6a6dc50df84f7290"
+        compact["raw_sha256"],
+        "0aeb924dfb0efdb871320c40117e1363d64ce0387cf124f0a7044e9931de2a45"
+    );
+    assert_eq!(
+        reordered_row["raw_sha256"],
+        "ec373bb66b1ddc9e009b7d060d66965955a9725c34115e809f0ef13afbe64aee"
+    );
+    assert_eq!(compact["facts"], reordered_row["facts"]);
+
+    let duplicate = format!(r#"{{"\u0073ymbol":"BTCUSDT",{}"#, &FUNDING_ROW[1..]);
+    assert_eq!(
+        usdm_facts::source_cut_row(duplicate.as_bytes(), None, &c),
+        Err(Error::Json)
+    );
+    assert_eq!(
+        usdm_facts::source_cut_row(b"{\"\xff\":0}", None, &c),
+        Err(Error::Json)
+    );
+    let too_large = format!(r#"{{"extra":1e4097,{}"#, &FUNDING_ROW[1..]);
+    assert_eq!(
+        usdm_facts::source_cut_row(too_large.as_bytes(), None, &c),
+        Err(Error::TooLarge)
+    );
+    let exact_wide = format!(r#"{{"extra":1e309,{}"#, &FUNDING_ROW[1..]);
+    let row = usdm_facts::source_cut_row(exact_wide.as_bytes(), None, &c).unwrap();
+    assert_ne!(
+        row["facts"][0]["source_record_hash"],
+        compact["facts"][0]["source_record_hash"]
     );
 }
