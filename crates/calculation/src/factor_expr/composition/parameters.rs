@@ -1,10 +1,11 @@
 use super::super::{
-    asset::{exact_fields, identifier, parse_fields, read_string},
+    asset::{identifier, read_string},
     compile::canonical_decimal,
+    json_contract::{fields, parse_value},
 };
 use crate::{Result, record::err};
+use onlyalpha_json::{Value, json};
 use onlyalpha_operators::algebra::{Decimal, MAX_INPUT_DIGITS, MAX_INPUT_SCALE, MAX_WINDOW};
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -45,8 +46,8 @@ pub(super) struct Rule {
 
 impl Rule {
     fn read(source: &str) -> Result<Self> {
-        let fields = parse_fields(source)?;
-        exact_fields(&fields, &["type", "default", "minimum", "maximum"])?;
+        let document = parse_value(source)?;
+        let fields = fields(&document)?;
         let parse: fn(&str) -> Result<Parameter> = match read_string(fields["type"], 16)?.as_str() {
             "integer" => integer,
             "decimal" => decimal,
@@ -103,7 +104,7 @@ pub(super) type Rules = BTreeMap<String, Rule>;
 pub(super) type Parameters = BTreeMap<String, Parameter>;
 
 pub(super) fn rules(source: &str) -> Result<Rules> {
-    parse_fields(source)?
+    fields(&parse_value(source)?)?
         .into_iter()
         .map(|(name, source)| Ok((identifier(name)?, Rule::read(source)?)))
         .collect()
@@ -115,7 +116,7 @@ pub(super) fn resolve(rules: &Rules, overrides: Option<&str>) -> Result<Paramete
         .map(|(name, rule)| (name.clone(), rule.default.clone()))
         .collect::<Parameters>();
     if let Some(source) = overrides {
-        for (name, raw) in parse_fields(source)? {
+        for (name, raw) in fields(&parse_value(source)?)? {
             let rule = rules
                 .get(&name)
                 .ok_or_else(|| err("FACTOR_COMPOSITION_PARAMETER_UNKNOWN"))?;

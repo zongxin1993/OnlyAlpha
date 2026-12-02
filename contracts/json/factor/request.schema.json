@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:onlyalpha:json:factor-request:1",
+  "type": "object",
+  "required": ["factor_set", "factor_set_version"],
+  "additionalProperties": false,
+  "properties": {
+    "factor_set": {"type": "string"},
+    "factor_set_version": {"type": "string"},
+    "name": {"type": "string"},
+    "group": {"type": "string"},
+    "parameters": {
+      "type": "object",
+      "additionalProperties": {"$ref": "urn:onlyalpha:json:factor-asset:1#/$defs/parameter_value"}
+    }
+  },
+  "oneOf": [
+    {"required": ["name"], "not": {"required": ["group"]}},
+    {"required": ["group"], "not": {"required": ["name"]}}
+  ]
+}

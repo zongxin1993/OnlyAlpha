@@ -19,6 +19,7 @@ pub struct JsonLimits {
     pub max_output_bytes: usize,
     pub max_depth: usize,
     pub max_nodes: usize,
+    pub max_object_members: usize,
     pub max_errors: usize,
     pub max_number_bytes: usize,
     pub max_abs_exponent: usize,

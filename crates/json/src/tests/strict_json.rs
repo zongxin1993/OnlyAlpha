@@ -6,6 +6,7 @@ fn limits() -> JsonLimits {
         max_output_bytes: 4096,
         max_depth: 16,
         max_nodes: 128,
+        max_object_members: 128,
         max_errors: 4,
         max_number_bytes: 64,
         max_abs_exponent: 64,
@@ -24,6 +25,23 @@ fn rejects_decoded_duplicate_keys_at_every_depth() {
             Err(JsonError::DuplicateKey)
         ));
     }
+}
+
+#[test]
+fn nested_object_member_budget_applies_to_raw_and_constructed_values() {
+    let cap = JsonLimits {
+        max_object_members: 1,
+        ..limits()
+    };
+    assert!(parse(br#"{"a":{"b":1}}"#, &cap).is_ok());
+    assert!(matches!(
+        parse(br#"{"a":{"b":1,"c":2}}"#, &cap),
+        Err(JsonError::ResourceLimit)
+    ));
+    assert_eq!(
+        encode(&json!({"a":{"b":1,"c":2}}), &cap),
+        Err(JsonError::ResourceLimit)
+    );
 }
 
 #[test]

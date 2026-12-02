@@ -14,6 +14,7 @@ mod compile;
 mod composition;
 mod execute;
 mod group;
+mod json_contract;
 mod parser;
 mod vector_columns;
 

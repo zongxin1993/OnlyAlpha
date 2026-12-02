@@ -32,6 +32,18 @@ impl<'de> Deserialize<'de> for Fields<'de> {
     }
 }
 
+impl Document {
+    /// 返回对象直接成员的原始字面量，字段名按 JSON 转义解码。文档已通过严格解析。
+    pub fn object_fields(&self) -> Result<BTreeMap<String, &str>, JsonError> {
+        let fields: Fields<'_> = serde_json::from_str(self.raw()).map_err(|_| JsonError::Syntax)?;
+        Ok(fields
+            .0
+            .into_iter()
+            .map(|(key, value)| (key, value.get()))
+            .collect())
+    }
+}
+
 pub(crate) fn number_limit(text: &str, limits: &JsonLimits) -> Result<(), JsonError> {
     if text.len() > limits.max_number_bytes {
         return Err(JsonError::ResourceLimit);
@@ -75,6 +87,7 @@ fn read(
                     JsonError::Syntax
                 }
             })?;
+            check_object_members(fields.0.len(), limits)?;
             let mut values = Map::new();
             for (key, value) in fields.0 {
                 values.insert(key, read(value, depth + 1, nodes, limits)?);
@@ -118,6 +131,13 @@ pub fn parse(input: &[u8], limits: &JsonLimits) -> Result<Document, JsonError> {
     })
 }
 
+fn check_object_members(len: usize, limits: &JsonLimits) -> Result<(), JsonError> {
+    if len > limits.max_object_members {
+        return Err(JsonError::ResourceLimit);
+    }
+    Ok(())
+}
+
 pub(crate) fn check_value(value: &Value, limits: &JsonLimits) -> Result<(), JsonError> {
     fn visit(
         value: &Value,
@@ -131,9 +151,12 @@ pub(crate) fn check_value(value: &Value, limits: &JsonLimits) -> Result<(), Json
             Value::Array(items) => items
                 .iter()
                 .try_for_each(|v| visit(v, depth + 1, nodes, limits)),
-            Value::Object(fields) => fields
-                .values()
-                .try_for_each(|v| visit(v, depth + 1, nodes, limits)),
+            Value::Object(fields) => {
+                check_object_members(fields.len(), limits)?;
+                fields
+                    .values()
+                    .try_for_each(|v| visit(v, depth + 1, nodes, limits))
+            }
             _ => Ok(()),
         }
     }

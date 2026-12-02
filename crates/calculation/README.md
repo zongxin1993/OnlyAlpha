@@ -9,7 +9,7 @@
 
 ## 边界与依赖
 
-计算定义与执行绑定沿用本库契约，具体算法由 `onlyalpha-operators` 提供。因子资产和组清单使用 `onlyalpha-metadata-json` 校验声明式 JSON 的字段唯一性。进程传输和正式 Runtime 准入由宿主负责。内部 Definition 与 product 线协议读取模型分别管理。
+计算定义与执行绑定沿用本库契约，具体算法由 `onlyalpha-operators` 提供。因子声明和绑定请求使用 `onlyalpha-json` 严格解析并按精确 ID 离线校验结构，参数词法、成员关联、公式约束和冻结身份由 Calculation 校验。进程传输和正式 Runtime 准入由宿主负责。内部 Definition 与 product 线协议读取模型分别管理。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -58,6 +58,7 @@ pub use implementation_artifact::ImplementationArtifact;
 - 编译阶段完成公共子表达式去重（CSE）、静态预热长度与资源预算计算、规范表达与 SHA-256 指纹绑定；`EventExecutor` 与 `PanelEventExecutor` 支持事务化 `step` 与 `DagState`／`PanelDagState` 检查点恢复（含规范 JSON 编解码与指纹绑定校验）。
 - q28 时序向量及面板执行可将列的最后一份实参直接交给算子，并原地量化最终输出。预检按逻辑数值槽位计入同时存活的列、当前输出、实际实参副本和声明的状态槽。同一指令重复使用的列只有最后一份实参可以接管原列。容器及分配器容量不属于该计量，工作量上界仍按全轴保守计入算子及所有实参。
 - [`FactorAsset::from_json`](src/factor_expr/asset.rs) 读取宿主传入的 `<因子名>.json` 文件名和正文，要求唯一的非空 `expression` 字符串。资产可带 `description`。通过 `compile` 或 `compile_with_allowed_fields` 将公式编译为单输出 `FactorExpr`，后者按授权行情字段校验。
+- 因子 JSON 结构见[独立资产](../../contracts/json/factor/asset.schema.json)、[组清单](../../contracts/json/factor/group.schema.json)、[组成员](../../contracts/json/factor/member.schema.json)和[绑定请求](../../contracts/json/factor/request.schema.json)。参数值采用 JSON 数字或字符串，具体规则由参数声明决定。整数参数使用原始整数字面量，例如 `12`。资源预算耗尽返回 `FACTOR_JSON_BUDGET`，校验目录不可用返回 `FACTOR_JSON_SCHEMA_UNAVAILABLE`。
 - [`FactorGroup::from_json`](src/factor_expr/group.rs) 接收 `<组名>.group.json` 文件名、正文和至少两份独立成员文件，校验清单名、组身份、成员及非空说明。MACD 使用 `bind` 合并默认值和具名整数覆盖，`bind_with_allowed_fields` 同时校验普通行情字段。成功后返回有序成员、有效参数及冻结指纹。组内用 `:名称` 和 `#名称` 引用参数及子式。说明文本随成员返回，供展示使用。[MACD 组示例](../../examples/tb-lib/indicator/macd.group.json)
 - `precision: "q28"` 的独立资产使用 `FactorAsset::bind` 或 `bind_with_allowed_fields`，传入资产身份、可选 `parameters` 与各声明依赖的文件名和正文。`BoundFactorAsset::record` 保留规范化来源摘要、实参和所选运行图指纹，`expr` 供向量及事件入口共用。依赖同属一个因子集版本，按同名传入参数。工件中的子式、导入及参数通过 `#名称`、`:名称` 引用。所有分支经过静态因果和行情字段校验，再按参数选择运行图。[独立资产接口](src/factor_expr/asset.rs) · [MA 示例](../../examples/tb-lib/indicator/ma.json)
 - 多信号使用 `FactorGroup::bind_with_dependencies` 绑定组，布林带通过 `imports` 使用 MA 的原始公式值。整数通过 JSON 整数传入，偏差倍率通过十进制字符串传入。省略参数采用资产默认值。组冻结记录保留全部有效实参，`parameters()` 提供其中的整数值。公式、完整依赖来源和有序成员参与冻结身份，说明用于展示。[组接口](src/factor_expr/group.rs) · [BBANDS 组示例](../../examples/tb-lib/indicator/bbands.group.json)

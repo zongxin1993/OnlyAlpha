@@ -128,6 +128,124 @@ fn defaults_and_exact_decimal_overrides_have_canonical_binding_identity() {
 }
 
 #[test]
+fn schema_import_keeps_parameter_literal_and_binding_rules() {
+    const WMA: &str = include_str!("../../../../examples/tb-lib/indicator/wma.json");
+    let factor = FactorAsset::from_json("wma.json", WMA).unwrap();
+    let bind = |parameters: &str| {
+        let request = format!(
+            r#"{{"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"wma","parameters":{parameters}}}"#
+        );
+        factor.bind(&request, &[])
+    };
+
+    let named = bind(r#"{"period":12}"#).unwrap();
+    assert_eq!(named.record()["parameters"]["period"], 12);
+    assert_eq!(
+        named.fingerprint(),
+        bind(r#"{"peri\u006fd":12}"#).unwrap().fingerprint()
+    );
+    for literal in ["12.0", "1.2e1", "12e0", r#""12""#] {
+        let request = format!(r#"{{"period":{literal}}}"#);
+        assert_eq!(
+            bind(&request).unwrap_err().to_string(),
+            "FACTOR_COMPOSITION_PARAMETER_INTEGER",
+            "{literal}"
+        );
+        let source = WMA.replace(r#""default": 30"#, &format!(r#""default": {literal}"#));
+        assert_ne!(source, WMA);
+        assert_eq!(
+            FactorAsset::from_json("wma.json", &source)
+                .unwrap_err()
+                .to_string(),
+            "FACTOR_COMPOSITION_PARAMETER_INTEGER",
+            "{literal}"
+        );
+    }
+    assert_eq!(
+        bind(r#"{"unknown":12}"#).unwrap_err().to_string(),
+        "FACTOR_COMPOSITION_PARAMETER_UNKNOWN"
+    );
+    assert_eq!(
+        bind(r#"{"period":12,"peri\u006fd":13}"#)
+            .unwrap_err()
+            .to_string(),
+        "FACTOR_JSON_OBJECT_INVALID"
+    );
+}
+
+#[test]
+fn schema_import_keeps_structural_error_categories() {
+    let source = declaration("sample", "$close");
+    for (field, value, expected) in [
+        (
+            "parameters",
+            json!({"period":[]}),
+            "FACTOR_JSON_OBJECT_INVALID",
+        ),
+        (
+            "definitions",
+            json!({"choice":true}),
+            "FACTOR_JSON_TEXT_REQUIRED",
+        ),
+        (
+            "definitions",
+            json!({"choice":{"parameter":"period","cases":[]}}),
+            "FACTOR_JSON_OBJECT_INVALID",
+        ),
+        (
+            "definitions",
+            json!({"choice":{"parameter":"period"}}),
+            "FACTOR_JSON_FIELDS_INVALID",
+        ),
+    ] {
+        let mut changed = source.clone();
+        changed[field] = value;
+        let error = FactorAsset::from_json("sample.json", &changed.to_string()).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+    let mut missing = source;
+    missing.as_object_mut().unwrap().remove("description");
+    assert_eq!(
+        FactorAsset::from_json("sample.json", &missing.to_string())
+            .unwrap_err()
+            .to_string(),
+        "FACTOR_ASSET_DESCRIPTION_REQUIRED"
+    );
+}
+
+#[test]
+fn object_budget_precedes_parameter_structure_validation() {
+    use crate::factor_expr::MAX_DAG_NODES;
+    use serde_json::Map;
+
+    let rule = json!({"type":"integer","default":1,"minimum":1,"maximum":2});
+    let mut parameters: Map<String, Value> = (0..MAX_DAG_NODES)
+        .map(|index| (format!("period_{index}"), rule.clone()))
+        .collect();
+    let mut source = declaration("sample", "$close");
+    source["parameters"] = Value::Object(parameters.clone());
+    assert!(FactorAsset::from_json("sample.json", &source.to_string()).is_ok());
+
+    parameters.insert("malformed".into(), json!([]));
+    source["parameters"] = Value::Object(parameters);
+    let error = FactorAsset::from_json("sample.json", &source.to_string()).unwrap_err();
+    assert_eq!(error.to_string(), "FACTOR_JSON_BUDGET");
+}
+
+#[test]
+fn schemas_reject_parameter_values_outside_the_shared_scalar_shape() {
+    for value in [json!([]), json!({}), json!(null), json!(false)] {
+        let mut source = declaration("sample", "$close");
+        source["parameters"] =
+            json!({"period":{"type":"integer","default":value,"minimum":1,"maximum":2}});
+        let error = FactorAsset::from_json("sample.json", &source.to_string()).unwrap_err();
+        assert_eq!(error.to_string(), "FACTOR_JSON_FIELDS_INVALID");
+        let error = bind_standalone("wma", Some(json!({"period":value}))).unwrap_err();
+        assert_eq!(error.to_string(), "FACTOR_JSON_FIELDS_INVALID");
+    }
+}
+
+#[test]
 fn invalid_parameter_shapes_ranges_and_roles_fail_closed() {
     for params in [
         json!({"period": 1}),

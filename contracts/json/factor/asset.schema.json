@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:onlyalpha:json:factor-asset:1",
+  "type": "object",
+  "required": ["factor_set", "factor_set_version", "name", "expression"],
+  "additionalProperties": false,
+  "properties": {
+    "factor_set": {"type": "string"},
+    "factor_set_version": {"type": "string"},
+    "name": {"type": "string"},
+    "expression": {"type": "string"},
+    "description": {"type": "string"},
+    "precision": {"type": "string"},
+    "parameters": {"$ref": "#/$defs/parameters"},
+    "definitions": {"$ref": "#/$defs/definitions"},
+    "imports": {"$ref": "#/$defs/imports"}
+  },
+  "dependentRequired": {
+    "parameters": ["precision"],
+    "definitions": ["precision"],
+    "imports": ["precision"]
+  },
+  "if": {"required": ["precision"]},
+  "then": {"required": ["description"]},
+  "$defs": {
+    "parameter_value": {"type": ["number", "string"]},
+    "parameters": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["type", "default", "minimum", "maximum"],
+        "additionalProperties": false,
+        "properties": {
+          "type": {"type": "string"},
+          "default": {"$ref": "#/$defs/parameter_value"},
+          "minimum": {"$ref": "#/$defs/parameter_value"},
+          "maximum": {"$ref": "#/$defs/parameter_value"}
+        }
+      }
+    },
+    "definitions": {
+      "type": "object",
+      "additionalProperties": {
+        "if": {"type": "object"},
+        "then": {
+          "required": ["parameter", "cases"],
+          "additionalProperties": false,
+          "properties": {
+            "parameter": {"type": "string"},
+            "cases": {"type": "object", "additionalProperties": {"type": "string"}}
+          }
+        },
+        "else": {"type": "string"}
+      }
+    },
+    "imports": {"type": "array", "items": {"type": "string"}}
+  }
+}

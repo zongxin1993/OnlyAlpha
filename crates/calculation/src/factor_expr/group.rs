@@ -2,26 +2,26 @@
 
 use super::{
     FactorAsset, FactorExpr, MAX_EXPR_BYTES,
-    asset::{Fields, exact_fields, identifier, name, parse_fields, read_string},
+    asset::{identifier, name, read_string, read_strings},
     compile::compile_group,
     composition::{self, Composition},
+    json_contract::{self, Fields, GROUP, MEMBER, REQUEST, fields, parse_value},
 };
 use crate::{
     Result,
     record::{LIMIT, err, hash},
 };
+use onlyalpha_json::{Value, json};
 use onlyalpha_operators::{
     algebra::MAX_WINDOW,
     registry::{NUMERIC_POLICY, SEMANTIC_VERSION},
 };
-use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
 pub(super) const GROUP_PRECISION: &str = "q28";
-const IDENTITY_FIELDS: &[&str] = &["factor_set", "factor_set_version", "group"];
 const MACD_PERIOD_MINIMUMS: [(&str, u64); 3] =
     [("fast_period", 2), ("slow_period", 2), ("signal_period", 1)];
 
@@ -65,7 +65,7 @@ pub struct FactorGroup {
 
 #[derive(Clone, Debug)]
 enum GroupDefinition {
-    Legacy {
+    IntegerPeriods {
         parameters: BTreeMap<String, ParameterRule>,
         definitions: BTreeMap<String, String>,
     },
@@ -93,20 +93,8 @@ impl FactorGroup {
     /// Imports `<group>.group.json` by basename and its `(file_name, JSON)` members.
     /// At least two distinct member assets are required, in manifest order.
     pub fn from_json(file_name: &str, definition: &str, members: &[(&str, &str)]) -> Result<Self> {
-        let fields = parse_fields(definition)?;
-        let mut expected = vec![
-            "factor_set",
-            "factor_set_version",
-            "group",
-            "precision",
-            "members",
-            "parameters",
-            "definitions",
-        ];
-        if fields.contains_key("imports") {
-            expected.push("imports");
-        }
-        exact_fields(&fields, &expected)?;
+        let document = json_contract::read(definition, GROUP)?;
+        let fields = fields(&document)?;
         let identity = GroupIdentity::read(&fields)?;
         if file_name != format!("{}.group.json", identity.group) {
             return Err(err("FACTOR_GROUP_FILE_NAME_MISMATCH"));
@@ -115,10 +103,10 @@ impl FactorGroup {
             return Err(err("FACTOR_GROUP_PRECISION_UNSUPPORTED"));
         }
 
-        let member_names: Vec<String> = serde_json::from_str(fields["members"])
-            .map_err(|_| err("FACTOR_GROUP_MEMBERS_INVALID"))?;
+        let member_names =
+            read_strings(&document.value()["members"], "FACTOR_GROUP_MEMBERS_INVALID")?;
         let count = member_names.len();
-        if count < 2 || count > super::MAX_DAG_NODES || count != members.len() {
+        if count > super::MAX_DAG_NODES || count != members.len() {
             return Err(err("FACTOR_GROUP_MEMBER_SET_MISMATCH"));
         }
         let mut by_name = BTreeMap::new();
@@ -154,11 +142,11 @@ impl FactorGroup {
             {
                 return Err(err("FACTOR_GROUP_MACD_PERIOD_SCHEMA_INVALID"));
             }
-            let definitions = parse_fields(fields["definitions"])?
+            let definitions = json_contract::fields(&parse_value(fields["definitions"])?)?
                 .into_iter()
                 .map(|(name, source)| Ok((identifier(name)?, read_string(source, MAX_EXPR_BYTES)?)))
                 .collect::<Result<_>>()?;
-            GroupDefinition::Legacy {
+            GroupDefinition::IntegerPeriods {
                 parameters,
                 definitions,
             }
@@ -191,9 +179,12 @@ impl FactorGroup {
         dependencies: &[(&str, &str)],
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<BoundFactorGroup> {
-        let mut fields = parse_fields(request)?;
-        let overrides = fields.remove("parameters");
-        exact_fields(&fields, IDENTITY_FIELDS)?;
+        let document = json_contract::read(request, REQUEST)?;
+        let fields = fields(&document)?;
+        if !fields.contains_key("group") {
+            return Err(err("FACTOR_JSON_FIELDS_INVALID"));
+        }
+        let overrides = fields.get("parameters").copied();
         if GroupIdentity::read(&fields)? != self.identity {
             return Err(err("FACTOR_GROUP_IDENTITY_MISMATCH"));
         }
@@ -201,7 +192,7 @@ impl FactorGroup {
             GroupDefinition::Composition(composition) => {
                 return self.bind_composition(composition, overrides, dependencies, allowed);
             }
-            GroupDefinition::Legacy {
+            GroupDefinition::IntegerPeriods {
                 parameters,
                 definitions,
             } => (parameters, definitions),
@@ -321,7 +312,7 @@ impl FactorGroup {
             .map(|(name, rule)| (name.clone(), rule.default))
             .collect::<BTreeMap<_, _>>();
         if let Some(overrides) = overrides {
-            for (name, value) in parse_fields(overrides)? {
+            for (name, value) in fields(&parse_value(overrides)?)? {
                 let rule = rules
                     .get(&name)
                     .ok_or_else(|| err("FACTOR_GROUP_PARAMETER_UNKNOWN"))?;
@@ -376,18 +367,8 @@ impl BoundFactorMember {
 
 impl MemberSource {
     fn read(identity: &GroupIdentity, file_name: &str, source: &str) -> Result<Self> {
-        let fields = parse_fields(source)?;
-        exact_fields(
-            &fields,
-            &[
-                "factor_set",
-                "factor_set_version",
-                "group",
-                "name",
-                "description",
-                "expression",
-            ],
-        )?;
+        let document = json_contract::read(source, MEMBER)?;
+        let fields = fields(&document)?;
         let asset = FactorAsset::read(file_name, &fields)?;
         if asset.factor_set() != identity.factor_set
             || asset.factor_set_version() != identity.factor_set_version
@@ -408,11 +389,11 @@ impl MemberSource {
 }
 
 fn parameter_rules(raw_rules: &str) -> Result<BTreeMap<String, ParameterRule>> {
-    parse_fields(raw_rules)?
+    fields(&parse_value(raw_rules)?)?
         .into_iter()
         .map(|(name, value)| {
-            let fields = parse_fields(value)?;
-            exact_fields(&fields, &["type", "default", "minimum"])?;
+            let document = parse_value(value)?;
+            let fields = fields(&document)?;
             if read_string(fields["type"], LIMIT)? != "integer" {
                 return Err(err("FACTOR_GROUP_PARAMETER_TYPE_UNSUPPORTED"));
             }
