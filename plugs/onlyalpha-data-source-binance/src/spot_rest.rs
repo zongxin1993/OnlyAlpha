@@ -513,7 +513,7 @@ impl PublicRest {
     where
         F: FnMut(&RequestContext, &[u8]) -> Result<()>,
     {
-        use crate::reference_capture::{ReferenceCapture, SPOT_ENDPOINTS, ascii_json};
+        use crate::reference_capture::{ReferenceCapture, SPOT_ENDPOINTS, symbols_parameter};
         let environment = if self.standard_spot {
             "LIVE"
         } else if self.source_id == "binance.spot.market_data.spot_testnet" {
@@ -529,7 +529,7 @@ impl PublicRest {
         selected.dedup();
         let parameters = [(
             "symbols",
-            ascii_json(&serde_json::json!(selected)).map_err(|_| Error::Range)?,
+            symbols_parameter(&selected).map_err(|_| Error::Range)?,
         )];
         let exchange = self
             .get_observed(SPOT_ENDPOINTS[0], &parameters, deadline, capture)
@@ -1113,7 +1113,7 @@ mod tests {
                 }
                 server.join().unwrap();
             }
-            // 原 json.dumps(separators=(",", ":")) 的独立 wire 样本：排序、去重、ASCII 转义。
+            // 独立 wire 样本：排序、去重，UTF-8 查询参数由 URL 编码。
             let mut multi_exchange: Value = serde_json::from_str(&exchange).unwrap();
             let mut second = multi_exchange["symbols"][0].clone();
             second["symbol"] = serde_json::json!("币USDT");
@@ -1125,13 +1125,13 @@ mod tests {
             let (mut rest, requests, server) = fixture(vec![ok(&multi_exchange.to_string()), ok(&multi_rules.to_string())]);
             rest.standard_spot = true;
             let input = ["币USDT".to_owned(), "BTCUSDT".to_owned(), "BTCUSDT".to_owned()];
-            let expected = r#"["BTCUSDT","\u5e01USDT"]"#;
+            let expected = r#"["BTCUSDT","币USDT"]"#;
             let result = rest.reference_capture_observed(&input, at, Instant::now()+Duration::from_secs(5), &mut |ctx, _| {
                 assert_eq!(ctx.parameter("symbols"), Some(expected));
                 Ok(())
             }).await.unwrap();
             for (i, route) in ["/api/v3/exchangeInfo", "/api/v3/executionRules"].iter().enumerate() {
-                assert!(requests.recv().unwrap().starts_with(&format!("GET {route}?symbols=%5B%22BTCUSDT%22%2C%22%5Cu5e01USDT%22%5D HTTP/")));
+                assert!(requests.recv().unwrap().starts_with(&format!("GET {route}?symbols=%5B%22BTCUSDT%22%2C%22%E5%B8%81USDT%22%5D HTTP/")));
                 assert_eq!(result.manifest()["evidence"][i]["request_parameters"][0][1], expected);
             }
             server.join().unwrap();

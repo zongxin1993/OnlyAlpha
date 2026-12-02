@@ -1,10 +1,12 @@
 //! USD-M 交易所/资金费率/账户费档及模式四份协议输入的关系和归一化。
-use crate::reference_capture::{keyed, rows, text};
+use crate::reference_capture::{integer, keyed, rows, text};
 use onlyalpha_domain::{
     numeric::{OnlyDecimal, only_divide, only_multiply},
     time::OnlyUtcDateTime,
 };
-use onlyalpha_market_crypto::reference::{Kind, Reference, Result, decimal_text, fingerprint, iso};
+use onlyalpha_market_crypto::reference::{
+    Kind, Reference, Result, decimal_text, iso, usdm_account_source_fingerprint,
+};
 use serde_json::{Value, json};
 fn number(v: &Value) -> Result<OnlyDecimal> {
     decimal_text(v)?.parse().map_err(|_| "BINANCE_USDM_DECIMAL")
@@ -110,10 +112,9 @@ pub(crate) fn normalize(
     let mode = text(&account["positionMode"])?;
     let revision = match exchange.get("serverTime") {
         None => "UNVERSIONED".to_owned(),
-        Some(v) if v.is_u64() || v.is_i64() => v.to_string(),
-        _ => return Err("BINANCE_USDM_REVISION"),
+        Some(v) => integer(v).ok_or("BINANCE_USDM_REVISION")?.to_string(),
     };
-    let account_source = fingerprint(&json!(&hashes[2..]))?;
+    let account_source = usdm_account_source_fingerprint(&hashes[2], &hashes[3])?;
     let mut public = Vec::new();
     let mut private = Vec::new();
     for (symbol, r) in symbols {
@@ -159,7 +160,7 @@ pub(crate) fn normalize(
             .checked_mul(3600)
             .filter(|n| *n > 0)
             .ok_or("BINANCE_USDM_INTERVAL")?;
-        let common = json!({"instrument_id":format!("{symbol}-PERP.BINANCE"),"coverage_start":iso(start),"coverage_end":end.map(iso),"observed_at":iso(at),"provider_revision":revision,"normalizer_semantic_version":"BINANCE_USDM_REFERENCE_NORMALIZER@2","provider_schema_semantic_version":"BINANCE_USDM_FAPI_REFERENCE@2026-09-01"});
+        let common = json!({"instrument_id":format!("{symbol}-PERP.BINANCE"),"coverage_start":iso(start),"coverage_end":end.map(iso),"observed_at":iso(at),"provider_revision":revision,"normalizer_semantic_version":"BINANCE_USDM_REFERENCE_NORMALIZER@3","provider_schema_semantic_version":"BINANCE_USDM_FAPI_REFERENCE@2026-09-01"});
         let mut p = common.clone();
         let specific = json!({"raw_symbol":symbol,"provider_status":text(&r["status"])?,"settlement_currency":text(&r["marginAsset"])?,"contract_multiplier":"1","price_tick":decimal_text(&price["tickSize"])?,"minimum_price":optional(&price["minPrice"])?,"maximum_price":optional(&price["maxPrice"])?,"quantity_step":decimal_text(&lot["stepSize"])?,"minimum_quantity":decimal_text(&lot["minQty"])?,"maximum_quantity":optional(&lot["maxQty"])?,"minimum_notional":optional(&min["notional"])?,"funding_schedule":{"interval_seconds":interval,"boundary_offset_seconds":0,"valuation_price_kind":"MARK","provider_semantic_version":source},"published_at":iso(at),"source_raw_fingerprints":&hashes[..2]});
         p.as_object_mut()

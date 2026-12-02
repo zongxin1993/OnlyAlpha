@@ -10,6 +10,11 @@ use crate::{
     value::{OnlyMoney, OnlyPrice, OnlyQuantity, OnlyRate},
 };
 use bigdecimal::num_bigint::BigInt;
+use onlyalpha_json::JsonLimits;
+
+#[cfg(test)]
+#[path = "tests/market_rules_tests.rs"]
+mod tests;
 
 domain_model!(OnlyValidationResult,OnlyValidationResultInput,1,None,{violations:Vec<String>});
 impl OnlyValidationResult {
@@ -171,20 +176,55 @@ domain_model!(OnlyStaticLimitRules,OnlyStaticLimitRulesInput,1,None,{
     minimum_quantity:Option<OnlyDecimal>,maximum_quantity:Option<OnlyDecimal>,
     minimum_notional:Option<OnlyDecimal>,maximum_notional:Option<OnlyDecimal>,multiplier:OnlyDecimal,
 });
+
+/// 市场编译正文的通用版本字段及读写预算。
+pub const COMPILED_POLICY_VERSION: u64 = 2;
+pub const COMPILED_POLICY_JSON_LIMITS: JsonLimits = JsonLimits {
+    max_input_bytes: 1024 * 1024,
+    max_output_bytes: 1024 * 1024,
+    max_depth: 64,
+    max_nodes: 1024 * 1024,
+    max_object_members: 1024 * 1024,
+    max_errors: 1,
+    max_number_bytes: 1024 * 1024,
+    max_abs_exponent: Some(4096),
+};
+
+fn verified_compiled_policy(raw: &str, policy: &str) -> Result<serde_json::Value, OnlyDomainError> {
+    use sha2::{Digest, Sha256};
+    if raw.len() > COMPILED_POLICY_JSON_LIMITS.max_input_bytes {
+        return Err(invalid("compiled market policy size"));
+    }
+    let digest: String = Sha256::digest(raw.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if digest != policy {
+        return Err(invalid("compiled market policy identity mismatch"));
+    }
+    let parsed = onlyalpha_json::parse_value(raw.as_bytes(), &COMPILED_POLICY_JSON_LIMITS)
+        .map_err(|_| invalid("compiled market policy JSON"))?;
+    if parsed["compiled_policy_version"].as_u64() != Some(COMPILED_POLICY_VERSION)
+        || parsed.get("policy_fingerprint").is_some()
+    {
+        return Err(invalid("compiled market policy version or identity field"));
+    }
+    let encoded = onlyalpha_json::encode(&parsed, &COMPILED_POLICY_JSON_LIMITS)
+        .map_err(|_| invalid("compiled market policy encoding"))?;
+    if encoded != raw.as_bytes() {
+        return Err(invalid("compiled market policy noncanonical bytes"));
+    }
+    Ok(parsed)
+}
+
 impl OnlyStaticLimitRules {
     /// 从市场生产者原编译正文推导规则；原策略身份绑定正文的确切字节。
     pub fn from_compiled_policy_json(raw: &str, policy: &str) -> Result<Self, OnlyDomainError> {
+        Self::from_verified_policy(&verified_compiled_policy(raw, policy)?, policy)
+    }
+
+    fn from_verified_policy(p: &serde_json::Value, policy: &str) -> Result<Self, OnlyDomainError> {
         use crate::base::OnlyDomainModel;
-        use sha2::{Digest, Sha256};
-        let digest: String = Sha256::digest(raw.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if raw.len() > 1024 * 1024 || digest != policy {
-            return Err(invalid("compiled market policy identity mismatch"));
-        }
-        let p: serde_json::Value =
-            serde_json::from_str(raw).map_err(|_| invalid("compiled market policy JSON"))?;
         let time = |key: &str| -> Result<OnlyUtcDateTime, OnlyDomainError> {
             p[key]
                 .as_str()
@@ -225,9 +265,8 @@ impl OnlyStaticLimitRules {
         raw: &str,
         policy: &str,
     ) -> Result<serde_json::Value, OnlyDomainError> {
-        Self::from_compiled_policy_json(raw, policy)?;
-        let p: serde_json::Value =
-            serde_json::from_str(raw).map_err(|_| invalid("compiled market policy JSON"))?;
+        let p = verified_compiled_policy(raw, policy)?;
+        Self::from_verified_policy(&p, policy)?;
         Self::normalize_economics(
             serde_json::json!({"instrument":p["instrument_id"],"market_product":p["market_product"],"contract_type":p["contract_type"],"position_mode":p["position_mode"],"margin_mode":p["margin_mode"],"settlement_currency":p["settlement_currency"],"multiplier":p["contract_multiplier"],"margin_segments":p["margin_segments"],"funding_schedule":p["funding_schedule"]}),
         )

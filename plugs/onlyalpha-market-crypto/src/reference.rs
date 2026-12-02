@@ -3,12 +3,22 @@ use bigdecimal::{BigDecimal, Zero};
 use onlyalpha_domain::{
     identifiers::OnlyInstrumentId, numeric::OnlyDecimal, time::OnlyUtcDateTime,
 };
-use serde_json::{Value, json};
+use onlyalpha_json::{JsonLimits, Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, str::FromStr};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
-const WORK: usize = 64 * 1024 * 1024;
+const LIMIT: usize = 16 * 1024 * 1024;
+const JSON_LIMITS: JsonLimits = JsonLimits {
+    max_input_bytes: LIMIT,
+    max_output_bytes: LIMIT,
+    max_depth: 64,
+    max_nodes: LIMIT,
+    max_object_members: LIMIT,
+    max_errors: 1,
+    max_number_bytes: LIMIT,
+    max_abs_exponent: Some(4096),
+};
 pub(crate) fn text(v: &Value) -> Result<&str> {
     v.as_str()
         .filter(|s| !s.is_empty() && s.len() <= 1024)
@@ -34,15 +44,31 @@ pub fn raw_sha256(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-pub fn read_json(bytes: &[u8]) -> Result<Value> {
-    let raw = std::str::from_utf8(bytes).map_err(|_| "REFERENCE_JSON_INVALID")?;
-    let canonical = onlyalpha_metadata_json::python_json(raw, WORK).map_err(|e| e.code())?;
-    serde_json::from_str(&canonical).map_err(|_| "REFERENCE_JSON_INVALID")
+fn read_json(bytes: &[u8]) -> Result<Value> {
+    let limits = JsonLimits {
+        max_nodes: bytes.len(),
+        max_object_members: bytes.len(),
+        max_number_bytes: bytes.len(),
+        ..JSON_LIMITS
+    };
+    onlyalpha_json::parse_value(bytes, &limits).map_err(|error| match error {
+        onlyalpha_json::JsonError::ResourceLimit => "REFERENCE_JSON_LIMIT",
+        onlyalpha_json::JsonError::Unavailable => "REFERENCE_JSON_UNAVAILABLE",
+        _ => "REFERENCE_JSON_INVALID",
+    })
 }
-pub fn fingerprint(v: &Value) -> Result<String> {
-    let canonical =
-        onlyalpha_metadata_json::python_json(&v.to_string(), WORK).map_err(|e| e.code())?;
-    Ok(raw_sha256(canonical.as_bytes()))
+pub(crate) fn hash_record(domain: &[u8], record: &Value) -> Result<String> {
+    let encoded = onlyalpha_json::encode(record, &JSON_LIMITS).map_err(|error| match error {
+        onlyalpha_json::JsonError::ResourceLimit => "REFERENCE_JSON_LIMIT",
+        _ => "REFERENCE_JSON_UNAVAILABLE",
+    })?;
+    Ok(Sha256::new()
+        .chain_update(domain)
+        .chain_update(encoded)
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 pub(crate) fn decimal(v: &Value) -> Result<BigDecimal> {
     let s = text(v)?;
@@ -70,14 +96,25 @@ fn plain(v: &Value) -> Result<Value> {
 pub(crate) fn instant(v: &Value) -> Result<OnlyUtcDateTime> {
     text(v)?.parse().map_err(|_| "REFERENCE_TIME_INVALID")
 }
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
 fn sha(v: &Value) -> Result<&str> {
-    text(v)?
-        .bytes()
-        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        .then_some(())
-        .filter(|_| v.as_str().is_some_and(|s| s.len() == 64))
-        .ok_or("REFERENCE_DIGEST_INVALID")?;
-    text(v)
+    v.as_str()
+        .filter(|s| valid_digest(s))
+        .ok_or("REFERENCE_DIGEST_INVALID")
+}
+/// 按 leverageBracket、account profile 顺序绑定两份原始响应的 SHA-256。
+pub fn usdm_account_source_fingerprint(brackets: &str, profile: &str) -> Result<String> {
+    if !valid_digest(brackets) || !valid_digest(profile) {
+        return Err("REFERENCE_DIGEST_INVALID");
+    }
+    hash_record(
+        b"onlyalpha.crypto.reference.usdm-account-sources.v3\0",
+        &json!([brackets, profile]),
+    )
 }
 const SPOT: &[&str] = &[
     "instrument_id",
@@ -166,13 +203,18 @@ fn rules(raw: &Value) -> Result<Vec<Value>> {
         .map(|r| {
             fields(r, &["rule_type", "category", "values"])?;
             for pair in items(&r["values"])? {
-                if items(pair)?.len() != 2
-                    || !(pair[1].is_string()
-                        || pair[1].is_boolean()
-                        || pair[1].is_i64()
-                        || pair[1].is_u64())
-                {
+                if items(pair)?.len() != 2 {
                     return Err("REFERENCE_RULE_VALUE");
+                }
+                let value = &pair[1];
+                if !value.is_string() && !value.is_boolean() {
+                    let canonical = value
+                        .as_i64()
+                        .map(Value::from)
+                        .or_else(|| value.as_u64().map(Value::from));
+                    if canonical.as_ref() != Some(value) {
+                        return Err("REFERENCE_RULE_VALUE");
+                    }
                 }
                 text(&pair[0])?;
             }
@@ -263,7 +305,11 @@ fn content(row: &Value, kind: Kind) -> Result<String> {
         if !matches!(text(&e["position_mode"])?, "NETTING" | "HEDGING")
             || !matches!(text(&e["margin_mode"])?, "CROSS" | "ISOLATED")
             || decimal(&e["leverage"])? < 1
-            || sha(&e["source_fingerprint"])? != fingerprint(&row["source_raw_fingerprints"])?
+            || sha(&e["source_fingerprint"])?
+                != usdm_account_source_fingerprint(
+                    sha(&row["source_raw_fingerprints"][0])?,
+                    sha(&row["source_raw_fingerprints"][1])?,
+                )?
         {
             return Err("REFERENCE_ACCOUNT_PROFILE_INVALID");
         }
@@ -271,19 +317,22 @@ fn content(row: &Value, kind: Kind) -> Result<String> {
         if segments.is_empty() {
             return Err("REFERENCE_MARGIN_SEGMENTS_REQUIRED");
         }
-        return fingerprint(&json!([
-            id,
-            [
-                e["position_mode"],
-                e["margin_mode"],
-                plain(&e["leverage"])?,
-                e["source_fingerprint"]
-            ],
-            segments
-                .iter()
-                .map(segment_identity)
-                .collect::<Result<Vec<_>>>()?
-        ]));
+        return hash_record(
+            b"onlyalpha.crypto.reference.usdm-account-content.v3\0",
+            &json!([
+                id,
+                [
+                    e["position_mode"],
+                    e["margin_mode"],
+                    plain(&e["leverage"])?,
+                    e["source_fingerprint"]
+                ],
+                segments
+                    .iter()
+                    .map(segment_identity)
+                    .collect::<Result<Vec<_>>>()?
+            ]),
+        );
     }
     let raw = text(&row["raw_symbol"])?;
     if id
@@ -377,7 +426,12 @@ fn content(row: &Value, kind: Kind) -> Result<String> {
         return Err("REFERENCE_MULTIPLIER");
     }
     pairs.sort_by_key(|p| p.0);
-    fingerprint(&json!(pairs))
+    let domain: &[u8] = if kind == Kind::Spot {
+        b"onlyalpha.crypto.reference.spot-content.v3\0"
+    } else {
+        b"onlyalpha.crypto.reference.usdm-public-content.v3\0"
+    };
+    hash_record(domain, &json!(pairs))
 }
 impl Reference {
     pub fn kind(&self) -> Kind {
@@ -415,6 +469,9 @@ impl Reference {
         Err("REFERENCE_NOT_FOUND_AT_TIME")
     }
     pub fn document(bytes: &[u8], expected_sha256: &str, resource_id: &str) -> Result<Self> {
+        if bytes.len() > LIMIT {
+            return Err("REFERENCE_JSON_LIMIT");
+        }
         if raw_sha256(bytes) != expected_sha256 {
             return Err("REFERENCE_BLOB_MISMATCH");
         }
@@ -423,14 +480,14 @@ impl Reference {
             &v,
             &["schema_version", "resource_id", "provider_id", "payload"],
         )?;
-        if v["schema_version"] != 1 || text(&v["resource_id"])? != resource_id {
+        if v["schema_version"].as_u64() != Some(2) || text(&v["resource_id"])? != resource_id {
             return Err("REFERENCE_DOCUMENT_IDENTITY");
         }
         let r = Self::load(&v["payload"])?;
         let provider = if r.kind == Kind::Spot {
-            "onlyalpha-plugin-binance-spot/reference@1"
+            "onlyalpha-plugin-binance-spot/reference@2"
         } else {
-            "onlyalpha-plugin-binance-usdm/reference@1"
+            "onlyalpha-plugin-binance-usdm/reference@2"
         };
         if v["provider_id"] != provider {
             return Err("REFERENCE_PROVIDER_MISMATCH");
@@ -491,18 +548,21 @@ impl Reference {
                 .as_str()
                 .cmp(&b["instrument_id"].as_str())
         });
-        let id = fingerprint(&json!([
-            identities,
-            rows.iter()
-                .map(|r| &r["content_fingerprint"])
-                .collect::<Vec<_>>()
-        ]))?;
+        let id = hash_record(
+            b"onlyalpha.crypto.reference.spot-authority.v3\0",
+            &json!([
+                identities,
+                rows.iter()
+                    .map(|r| &r["content_fingerprint"])
+                    .collect::<Vec<_>>()
+            ]),
+        )?;
         let status = if identities.iter().any(|r| r[1] == "UNKNOWN_CRITICAL") {
             "INCOMPATIBLE"
         } else {
             "COMPATIBLE"
         };
-        let payload = json!({"observed_at":iso(at),"authority":{"semantic_schema_version":1,"authority_version":"2","authority_fingerprint":id,"compatibility_status":status,"exchange_rules":exchange,"references":rows}});
+        let payload = json!({"observed_at":iso(at),"authority":{"semantic_schema_version":1,"authority_version":"3","authority_fingerprint":id,"compatibility_status":status,"exchange_rules":exchange,"references":rows}});
         Ok(Self {
             kind: Kind::Spot,
             payload,
@@ -571,12 +631,18 @@ impl Reference {
             }
             identities.push(id);
         }
-        let id = fingerprint(&json!(identities))?;
-        let name = if kind == Kind::Public {
-            "PUBLIC"
+        let (name, domain): (&str, &[u8]) = if kind == Kind::Public {
+            (
+                "PUBLIC",
+                b"onlyalpha.crypto.reference.usdm-public-authority.v3\0",
+            )
         } else {
-            "ACCOUNT"
+            (
+                "ACCOUNT",
+                b"onlyalpha.crypto.reference.usdm-account-authority.v3\0",
+            )
         };
+        let id = hash_record(domain, &json!(identities))?;
         Ok(Self {
             kind,
             payload: json!({"kind":name,"authority_fingerprint":id,"references":rows}),

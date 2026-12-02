@@ -46,7 +46,7 @@
       "source": "OFFLINE_TEST",
       "market_binding": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "market_product": "TEST_PERPETUAL",
-      "policy_fingerprint": "1e29f39859a6d192a0ab3ff163143fc980123bd89acfb3904685371167a935f8",
+      "policy_fingerprint": "6cba2a7d42de4d750faa1360f18ae6645b09189f34442a1cd9a1ed63ff3bdc9c",
       "position_mode": "NETTING",
       "margin_mode": "CROSS",
       "contract_type": "LINEAR",
@@ -205,7 +205,7 @@
           }
         },
         "binding": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "policy": "1e29f39859a6d192a0ab3ff163143fc980123bd89acfb3904685371167a935f8",
+        "policy": "6cba2a7d42de4d750faa1360f18ae6645b09189f34442a1cd9a1ed63ff3bdc9c",
         "tradable": true,
         "effective_from": "2026-09-01T00:00:00Z",
         "effective_to": null,
@@ -219,8 +219,8 @@
         "maximum_notional": null,
         "multiplier": "2"
       },
-      "compiled_policy_json": "{\"account_coverage_end\":null,\"account_coverage_start\":\"2026-08-01T00:00:00Z\",\"as_of\":\"2026-09-01T00:00:00Z\",\"binding_fingerprint\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"continuous_24x7\":true,\"contract_multiplier\":\"2\",\"contract_type\":\"LINEAR\",\"coverage_end\":null,\"coverage_start\":\"2026-08-01T00:00:00Z\",\"funding_schedule\":{\"boundary_offset_seconds\":0,\"interval_seconds\":3600,\"provider_semantic_version\":\"offline-v1\",\"valuation_price_kind\":\"MARK\"},\"instrument_id\":\"SYNTH-PERP.TST\",\"margin_mode\":\"CROSS\",\"margin_segments\":[{\"initial_intercept\":\"0\",\"initial_slope\":\"0.1\",\"lower_bound\":\"0\",\"maintenance_intercept\":\"0\",\"maintenance_slope\":\"0.004\",\"upper_bound\":\"1000\"}],\"market_product\":\"TEST_PERPETUAL\",\"maximum_notional\":null,\"maximum_price\":null,\"maximum_quantity\":null,\"minimum_notional\":\"0.01\",\"minimum_price\":null,\"minimum_quantity\":\"0.01\",\"position_mode\":\"NETTING\",\"price_tick\":\"0.01\",\"provider_status\":\"TRADING\",\"quantity_step\":\"0.01\",\"settlement_currency\":\"USD\",\"timezone\":\"UTC\"}",
-      "limit_rules_fingerprint": "bbfecbaf154ba99a47d6ca62dcaa864a1451505dcf19cae9118db4ebf681b906",
+      "compiled_policy_json": "{\"account_coverage_end\":null,\"account_coverage_start\":\"2026-08-01T00:00:00Z\",\"as_of\":\"2026-09-01T00:00:00Z\",\"binding_fingerprint\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"compiled_policy_version\":2,\"continuous_24x7\":true,\"contract_multiplier\":\"2\",\"contract_type\":\"LINEAR\",\"coverage_end\":null,\"coverage_start\":\"2026-08-01T00:00:00Z\",\"funding_schedule\":{\"boundary_offset_seconds\":0,\"interval_seconds\":3600,\"provider_semantic_version\":\"offline-v1\",\"valuation_price_kind\":\"MARK\"},\"instrument_id\":\"SYNTH-PERP.TST\",\"margin_mode\":\"CROSS\",\"margin_segments\":[{\"initial_intercept\":\"0\",\"initial_slope\":\"0.1\",\"lower_bound\":\"0\",\"maintenance_intercept\":\"0\",\"maintenance_slope\":\"0.004\",\"upper_bound\":\"1000\"}],\"market_product\":\"TEST_PERPETUAL\",\"maximum_notional\":null,\"maximum_price\":null,\"maximum_quantity\":null,\"minimum_notional\":\"0.01\",\"minimum_price\":null,\"minimum_quantity\":\"0.01\",\"position_mode\":\"NETTING\",\"price_tick\":\"0.01\",\"provider_status\":\"TRADING\",\"quantity_step\":\"0.01\",\"settlement_currency\":\"USD\",\"timezone\":\"UTC\"}",
+      "limit_rules_fingerprint": "9509384a0aadec3835db1d5357ac20c716ccda5f69c57cef2d3407331bf3ef91",
       "execution_source_binding": "b76070eb136c5f4fd422510baf0a8daf24302cd626f514714b9bf8fbc8c209ce"
     }
   },
@@ -344,7 +344,7 @@
             "exposure_constraint": "NONE"
           }
         },
-        "policy_fingerprint": "1e29f39859a6d192a0ab3ff163143fc980123bd89acfb3904685371167a935f8"
+        "policy_fingerprint": "6cba2a7d42de4d750faa1360f18ae6645b09189f34442a1cd9a1ed63ff3bdc9c"
       }
     },
     {
