@@ -1727,7 +1727,6 @@ dependencies = [
  "onlyalpha-execution",
  "onlyalpha-integration-contract",
  "onlyalpha-json",
- "onlyalpha-metadata-json",
  "reqwest",
  "rustls",
  "serde_json",
@@ -1786,7 +1785,6 @@ dependencies = [
  "onlyalpha-json",
  "onlyalpha-market-crypto",
  "onlyalpha-market-data-construction",
- "onlyalpha-metadata-json",
  "onlyalpha-position",
  "onlyalpha-runtime",
  "onlyalpha-strategy-ledger",
@@ -1808,7 +1806,6 @@ dependencies = [
  "onlyalpha-integration-contract",
  "onlyalpha-json",
  "onlyalpha-market-cn-ashare",
- "onlyalpha-metadata-json",
  "reqwest",
  "rustls",
  "serde_json",
@@ -1881,9 +1878,9 @@ dependencies = [
  "onlyalpha-domain",
  "onlyalpha-json",
  "onlyalpha-market-data-construction",
- "onlyalpha-metadata-json",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -1893,6 +1890,7 @@ dependencies = [
  "jsonschema",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -1952,16 +1950,6 @@ dependencies = [
  "criterion",
  "num-bigint",
  "onlyalpha-domain",
- "serde_json",
- "sha2 0.11.1",
-]
-
-[[package]]
-name = "onlyalpha-metadata-json"
-version = "0.11.1"
-dependencies = [
- "criterion",
- "serde",
  "serde_json",
  "sha2 0.11.1",
 ]

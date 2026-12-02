@@ -1,6 +1,7 @@
 use super::{
     Category, Descriptor, Error,
     authoring::{PluginProjection, Registration},
+    configuration_identity, probe_identity,
 };
 use serde_json::{Value, value::RawValue};
 
@@ -41,7 +42,7 @@ const MANIFEST: &str = r#"{
         "value_kind": "INTEGER"
       }
     ],
-    "fingerprint": "59525da7966fde0da4492f926c7e972d1410b62b98329bedcc9edb8dabf65f28",
+    "fingerprint": "a099a9b1fb0eb1f6bacce377b36e8c12df948af58b4a0e43bd61240b1390260d",
     "schema_version": 1
   },
   "description": "Sample descriptor",
@@ -50,7 +51,7 @@ const MANIFEST: &str = r#"{
   "implementation_version": "1",
   "probe_contract": {
     "default_probe_instrument": "BTCUSDT",
-    "fingerprint": "5486b39092f110b7988b4c74e5a9893c083917f2d38cfe109475ec4defc43aab",
+    "fingerprint": "07e6e86d5bbc8b708673e06aa6c521613fe5e23da99527fffc2852547bed7358",
     "probe_checks": [
       "CONNECTIVITY"
     ],
@@ -75,19 +76,19 @@ fn error(input: &str, work: usize) -> Error {
 fn declared_schema_keeps_original_body_and_independent_identities() {
     let descriptor = Descriptor::from_json(MANIFEST, WORK).unwrap();
     assert_eq!(descriptor.document().get(), MANIFEST);
-    // 独立按排序紧凑 JSON 和 SHA-256 计算。本夹具只含整数、字符串和布尔值。
+    // 独立按 v2 域和排序紧凑 JSON 计算。
     assert_eq!(
         descriptor.fingerprint(),
-        "41ddcc72e132b768be55fcb823f0f1a62a23ee775c1165c0274376a8963c18ae"
+        "34ea0a0a8ed5acea688d5b017312041032cc5a4c1e2fd3c0e37421c106fbfed6"
     );
     assert_eq!(
         descriptor.configuration_fingerprint(),
-        "59525da7966fde0da4492f926c7e972d1410b62b98329bedcc9edb8dabf65f28"
+        "a099a9b1fb0eb1f6bacce377b36e8c12df948af58b4a0e43bd61240b1390260d"
     );
     let probe = descriptor.probe().unwrap();
     assert_eq!(
         probe.fingerprint(),
-        "5486b39092f110b7988b4c74e5a9893c083917f2d38cfe109475ec4defc43aab"
+        "07e6e86d5bbc8b708673e06aa6c521613fe5e23da99527fffc2852547bed7358"
     );
     assert_eq!(probe.default_instrument(), "BTCUSDT");
 }
@@ -104,7 +105,7 @@ fn configured_probe_checks_the_declared_enum_and_api_version() {
             "enum_values": ["XSHE", "XSHG"], "minimum": null, "maximum": null,
             "exclusive_minimum": false
         }],
-        "fingerprint": "b9523db99b5eeaf788bd30530894208a0f0445275cf51a963f6ccaa7273efeaa"
+        "fingerprint": "f66cbd66d277414f3c641815242eb965004602eebb643f1321a0e293e3776bfd"
     });
     manifest["probe_contract"] = serde_json::json!({
         "probe_version": 2, "probe_mode": "DEFAULT_INSTRUMENT",
@@ -113,7 +114,7 @@ fn configured_probe_checks_the_declared_enum_and_api_version() {
         "configured_instruments": {
             "field_id": "venue", "instruments": {"XSHE": "000001.XSHE", "XSHG": "600000.XSHG"}
         },
-        "fingerprint": "26dcdbdbb18026e57b74b5242094a91b73c4c73f23672e8bd5cbb81a20de690a"
+        "fingerprint": "47c25033ce33c452c64439f6e96ad26ae3e27042943f28b2b9a743fa35fa592d"
     });
     let descriptor = Descriptor::from_json(&manifest.to_string(), WORK).unwrap();
     let probe = descriptor.probe().unwrap();
@@ -153,6 +154,112 @@ fn descriptor_distinguishes_structure_and_budget_failures() {
     assert_ne!(duplicate, MANIFEST);
     assert_eq!(error(&duplicate, WORK), Error::Type);
     assert_eq!(error(MANIFEST, 0), Error::Unavailable);
+    assert_eq!(error(MANIFEST, MANIFEST.len()), Error::Unavailable);
+
+    for mismatched in [
+        "59525da7966fde0da4492f926c7e972d1410b62b98329bedcc9edb8dabf65f28",
+        "07e6e86d5bbc8b708673e06aa6c521613fe5e23da99527fffc2852547bed7358",
+    ] {
+        let wrong_component = MANIFEST.replace(
+            "a099a9b1fb0eb1f6bacce377b36e8c12df948af58b4a0e43bd61240b1390260d",
+            mismatched,
+        );
+        assert_eq!(error(&wrong_component, WORK), Error::Type);
+    }
+}
+
+fn numeric_declaration(literal: &str) -> String {
+    MANIFEST
+        .replace(r#""value_kind": "INTEGER""#, r#""value_kind": "NUMBER""#)
+        .replace(r#""minimum": 1"#, r#""minimum": null"#)
+        .replace(r#""default": 1"#, &format!(r#""default": {literal}"#))
+}
+
+#[test]
+fn declaration_v2_fingerprints_bind_exact_numeric_representations() {
+    let mut preceding_exponent = None;
+    for (literal, configuration_sha) in [
+        (
+            "1",
+            "d4bfa357313f2d59178d837b529720dad5ef2627b531559c55f75b30590183fa",
+        ),
+        (
+            "1.0",
+            "ddf149f99942ff124e1726164a53b2cb1652bdaa72922053a09cf1c20138fa51",
+        ),
+        (
+            "1e0",
+            "eb4197b39e5959b7b45a1013be9c4f707a00d76ad88ada86f034327637dd0f3e",
+        ),
+        (
+            "1e+0",
+            "eb4197b39e5959b7b45a1013be9c4f707a00d76ad88ada86f034327637dd0f3e",
+        ),
+        (
+            "-0",
+            "1d9f3699309e9613dff347ff1df701d6385b1cb35956b4de9ffc48070eed3e74",
+        ),
+        (
+            "0",
+            "8bafb287d3484a5a318eadc91b40028d47dc2a47054c20a8717944eb8243118b",
+        ),
+        (
+            "-0.0",
+            "dbab3490db0c2fa50897520cdf9796f36996493e54d79d4035f3cff0a84c5141",
+        ),
+    ] {
+        let document = numeric_declaration(literal).replace(
+            "a099a9b1fb0eb1f6bacce377b36e8c12df948af58b4a0e43bd61240b1390260d",
+            configuration_sha,
+        );
+        let descriptor = Descriptor::from_json(&document, WORK).unwrap();
+        assert_eq!(
+            descriptor.configuration_fingerprint(),
+            configuration_sha,
+            "{literal}"
+        );
+        if literal == "1e0" {
+            preceding_exponent = Some(descriptor.fingerprint().to_owned());
+        } else if literal == "1e+0" {
+            assert_eq!(
+                preceding_exponent.as_deref(),
+                Some(descriptor.fingerprint())
+            );
+        }
+        let repr = serde_json::from_str::<Value>(&document)
+            .unwrap()
+            .to_string();
+        let compact = Descriptor::from_json(&repr, WORK).unwrap();
+        assert_eq!(descriptor.fingerprint(), compact.fingerprint());
+    }
+}
+
+#[test]
+fn component_identities_skip_the_own_fingerprint_and_bound_the_retained_tree() {
+    let content = serde_json::json!({"nested": {"fingerprint": 1}});
+    let deep = (0..65).fold(Value::Null, |value, _| Value::Array(vec![value]));
+    let mut with_fingerprint = content.clone();
+    with_fingerprint["fingerprint"] = deep.clone();
+    let mut deep_content = content.clone();
+    deep_content["nested"] = deep;
+    let other_content = serde_json::json!({"nested": {"fingerprint": 2}});
+
+    for identity in [configuration_identity, probe_identity] {
+        let expected = identity(&content, WORK).unwrap();
+        assert_eq!(identity(&with_fingerprint, WORK).unwrap(), expected);
+        assert_ne!(identity(&other_content, WORK).unwrap(), expected);
+        assert_eq!(identity(&deep_content, WORK), Err(Error::Unavailable));
+    }
+}
+
+#[test]
+fn nonfinite_declared_numbers_are_type_errors_before_schema_checks() {
+    assert_eq!(error(&numeric_declaration("1e309"), WORK), Error::Type);
+    assert_eq!(error(&numeric_declaration("1e4097"), WORK), Error::Type);
+    assert_eq!(
+        error(&numeric_declaration("1e-4097"), WORK),
+        Error::Unavailable
+    );
 }
 
 fn registration(validator: fn(&RawValue, usize) -> Result<(), Error>) -> Registration {

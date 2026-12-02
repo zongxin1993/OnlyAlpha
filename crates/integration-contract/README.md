@@ -11,7 +11,7 @@
 
 不拥有运行准入、凭据存储或具体服务商协议；声明与指纹不等于已安装、已授权或可用。
 
-直接依赖的仓内库包括[`onlyalpha-json`](../json/README.md)、[`onlyalpha-metadata-json`](../metadata-json/README.md)、[`onlyalpha-domain`](../domain/README.md)和[`onlyalpha-market-data-construction`](../market-data-construction/README.md)。插件声明结构使用统一 JSON 库校验，现行指纹由元数据编码计算。
+直接依赖的仓内库包括 [onlyalpha-json](../json/README.md)、[onlyalpha-domain](../domain/README.md) 和 [onlyalpha-market-data-construction](../market-data-construction/README.md)。统一 JSON 库提供严格读取、累计预算、Schema 校验和紧凑 UTF-8 编码。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -19,6 +19,8 @@
 插件声明使用[清单](../../contracts/json/plugin/manifest.schema.json)、[配置声明](../../contracts/json/plugin/configuration.schema.json)和 [Probe](../../contracts/json/plugin/probe.schema.json) 的精确 Schema ID 离线校验。公开配置入口先严格读取部分对象，再检查声明字段、秘密字段和插件组合规则。默认值补齐由发布方负责，资源耗尽或目录不可用返回 `Unavailable`。
 
 Descriptor::from_json 接收原始 JSON 和工作预算，返回经过校验的类型、配置与指纹；IntegrationTypeId / Category / Field / ValueKind / Probe 描述声明。authoring::Registration / PluginProjection 校验插件投影；source::Factory / Resource / Stream / Recorder / Clock 定义显式数据源端口、输入输出和预算。
+
+配置、Probe 和完整描述符各自使用 v2 摘要域。SHA-256 输入依次为域串、一个 NUL 字节以及紧凑声明记录。配置和 Probe 摘要排除各自的 fingerprint 字段，描述符摘要包括已核验的组成部分。配置和 Probe 的作者可以调用 `configuration_identity` 和 `probe_identity` 计算对应字段，完整声明由 `Descriptor::from_json` 验证。
 
 [`HistoricalDays`](src/source.rs) 接受证券 ID、日线语义、范围与可选复权基准。Host 按 `inputs` 枚举的公开 Query 读取并封存来源响应，`replay` 输出冻结日历、证券单位、因子证据和闭合 Bar。只读证券资料不授予交易或实时能力。`Factory::create_with_credentials` 接收 Host 已按完整 Slot 与代际解密的临时借用。传统分钟资源仍提供自己的固定日历。
 

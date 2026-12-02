@@ -1,6 +1,8 @@
-//! Independent Python SPI declarations; this is not provider/runtime admission.
-use onlyalpha_integration_contract::{Category, Descriptor, Error, IntegrationTypeId, ValueKind};
-use onlyalpha_metadata_json::fingerprint;
+//! Independent declaration identities and SPI field semantics.
+use onlyalpha_integration_contract::{
+    Category, Descriptor, Error, IntegrationTypeId, ValueKind, configuration_identity,
+    probe_identity,
+};
 use serde_json::{Value, json, value::RawValue};
 const WORK: usize = 8 * 1024 * 1024;
 fn vectors() -> Vec<Value> {
@@ -10,14 +12,17 @@ fn parse(value: &Value) -> Result<Descriptor, Error> {
     Descriptor::from_json(&serde_json::to_string(value).unwrap(), WORK)
 }
 fn refresh(value: &mut Value) {
-    for key in ["configuration_contract", "probe_contract"] {
+    for (key, sign) in [
+        (
+            "configuration_contract",
+            configuration_identity as fn(&Value, usize) -> Result<String, Error>,
+        ),
+        ("probe_contract", probe_identity),
+    ] {
         if value[key].is_null() {
             continue;
         }
-        let content = value[key].as_object_mut().unwrap();
-        content.remove("fingerprint");
-        let fp = fingerprint(&serde_json::to_string(content).unwrap(), WORK).unwrap();
-        content.insert("fingerprint".into(), json!(fp));
+        value[key]["fingerprint"] = json!(sign(&value[key], WORK).unwrap());
     }
 }
 fn field<'a>(value: &'a mut Value, id: &str) -> &'a mut Value {
@@ -29,7 +34,7 @@ fn field<'a>(value: &'a mut Value, id: &str) -> &'a mut Value {
         .unwrap()
 }
 #[test]
-fn declared_python_documents_and_component_identities_match_exactly() {
+fn declared_documents_and_component_identities_match_exactly() {
     for v in vectors() {
         let descriptor = parse(&v["document"]).unwrap();
         assert_eq!(descriptor.fingerprint(), v["fingerprint"].as_str().unwrap());

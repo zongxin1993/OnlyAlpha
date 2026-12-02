@@ -17,6 +17,7 @@ use onlyalpha_domain::{
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_integration_contract::source::Budget;
+use onlyalpha_json::JsonLimits;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, str::FromStr, sync::Arc, time::Instant};
@@ -451,12 +452,20 @@ impl DailyRequest {
         })
     }
     pub fn cache_key(&self) -> Result<String> {
+        const CACHE_KEY_LIMITS: JsonLimits = JsonLimits {
+            max_input_bytes: http::MAX_RESPONSE,
+            max_output_bytes: http::MAX_RESPONSE,
+            max_depth: 64,
+            max_nodes: http::MAX_RESPONSE,
+            max_object_members: http::MAX_RESPONSE,
+            max_errors: 1,
+            max_number_bytes: http::MAX_RESPONSE,
+            max_abs_exponent: None,
+        };
         let plan = Plan::new(&self.market_input()?)?;
         let record = json!({"schema_version":1,"time_semantics_version":2,"source_id":self.source_id,"instrument":self.instrument.to_record(),"calendar":self.calendar.to_record(),"start":self.start.to_string(),"end":self.end.to_string(),"adjustment":self.adjustment.canonical(),"qfq_anchor":if self.adjustment==Adjustment::Qfq{Some(format_date(plan.end))}else{None},"asset":if self.asset==Asset::Equity{"E"}else{"FD"}});
-        let canonical =
-            onlyalpha_metadata_json::canonical_json(&record.to_string(), http::MAX_RESPONSE)
-                .map_err(|_| Error::Shape)?;
-        Ok(Sha256::digest(canonical.as_bytes())
+        let canonical = onlyalpha_json::encode(&record, &CACHE_KEY_LIMITS).map_err(|_| Error::Shape)?;
+        Ok(Sha256::digest(canonical)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect())

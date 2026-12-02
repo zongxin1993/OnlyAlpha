@@ -87,6 +87,7 @@ impl RuntimeReader for Runtime {
 struct State {
     order: RefCell<Value>,
     submit_ack: RefCell<Option<Value>>,
+    submit_response: RefCell<Option<Response>>,
     account_balances: RefCell<Option<Value>>,
     trades: RefCell<Vec<Value>>,
     frames: RefCell<Vec<Value>>,
@@ -143,6 +144,9 @@ impl Exchange for Fake {
             ("POST", "/api/v3/order") => {
                 assert_eq!(p["symbol"], "BTCUSDT");
                 assert_eq!(p["quantity"], "4");
+                if let Some(response) = self.0.submit_response.borrow_mut().take() {
+                    return Ok(response);
+                }
                 let venue_id = 16
                     + self
                         .0
@@ -1168,6 +1172,55 @@ fn malformed_successful_submit_ack_stays_unknown_after_reopen_without_another_po
             recovered.command_state(f.c.id()),
             Some(CommandState::Resolved)
         );
+        assert_eq!(f.count("POST"), 1);
+    }
+}
+
+#[test]
+fn full_response_admission_controls_the_durable_submit_result() {
+    let overflow = format!(r#"{{"code":-1021,"extension":{}.1}}"#, "9".repeat(309));
+    let over_budget = format!(
+        r#"{{"code":-1021,"extension":{}{}}}"#,
+        "[".repeat(40),
+        "]".repeat(40),
+    );
+    for (status, raw, result) in [
+        (400, r#"{"code":-1021,"extension":1.5}"#, "REJECTED"),
+        (400, r#"{"code":-1021,"extension":1e-4097}"#, "REJECTED"),
+        (400, r#"{"code":-1021,"extension":[1e309]}"#, "UNKNOWN"),
+        (400, overflow.as_str(), "UNKNOWN"),
+        (400, r#"{"code":-1021,"ext":{"a":1,"\u0061":1}}"#, "UNKNOWN"),
+        (400, r#"{"code":{"$serde_json::private::Number":"-1021"}}"#, "UNKNOWN"),
+        (400, over_budget.as_str(), "UNKNOWN"),
+        (200, r#"{"symbol":"BTCUSDT","clientOrderId":"client-1","orderId":17,"extra":1e-4097}"#, "RECEIVED"),
+        (200, r#"{"symbol":"BTCUSDT","clientOrderId":"client-1","orderId":17,"extra":1e309}"#, "UNKNOWN"),
+    ] {
+        let f = Fixture::new();
+        *f.state.submit_response.borrow_mut() = Some(Response {
+            status,
+            bytes: raw.as_bytes().to_vec(),
+            retry_after_ms: None,
+        });
+        let mut gateway = f.ready();
+        let expected = if result == "UNKNOWN" { CommandState::Unknown } else { CommandState::Known };
+        assert_eq!(gateway.dispatch(&f.r, &f.c).unwrap(), expected, "{raw}");
+        let records = f.log.records().unwrap();
+        let recorded = records.last().unwrap().record();
+        assert_eq!(recorded["event"]["kind"], "RESULT");
+        assert_eq!(recorded["event"]["result"], result);
+        {
+            let stored = f.store.0.borrow();
+            let response = stored.last().unwrap();
+            assert_eq!(response.status, status);
+            assert_eq!(response.bytes, raw.as_bytes());
+            assert_eq!(response.action["command"], f.c.record());
+        }
+        if expected == CommandState::Unknown {
+            let checkpoint = gateway.checkpoint().unwrap();
+            drop(gateway);
+            let mut recovered = f.open(Some(&checkpoint)).unwrap();
+            assert_eq!(recovered.dispatch(&f.r, &f.c).unwrap(), expected);
+        }
         assert_eq!(f.count("POST"), 1);
     }
 }

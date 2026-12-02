@@ -62,6 +62,27 @@ fn exact_rational_adjustment_independent_fixed_vectors() {
     }
 }
 #[test]
+fn typed_daily_requests_keep_the_independent_cache_keys() {
+    let mut r = request();
+    for (adjustment, expected) in [
+        (Adjustment::None, "96d078cdcf507e1784ae61c6abb50c5b3c1fa9a6e64872905c0adcc8dec45bbd"),
+        (Adjustment::Qfq, "dbc5dddb84d3818e285ff2c8af180c0c001510c4b1c6eedc9bd8c614fa725190"),
+        (Adjustment::Hfq, "faf8feb9f4cf72d695f96a6cc430a115786f9888d3115e3efe7f7d165d3824ad"),
+    ] {
+        r.adjustment = adjustment;
+        assert_eq!(r.cache_key().unwrap(), expected);
+    }
+    r.adjustment = Adjustment::None;
+    r.source_id = "沪市/日线🌕".into();
+    let mut calendar = r.calendar.input();
+    calendar.calendar_version = "18446744073709551616".parse().unwrap();
+    r.calendar = onlyalpha_domain::calendar::OnlyTradingCalendar::new(calendar).unwrap();
+    assert_eq!(
+        r.cache_key().unwrap(),
+        "ca6cb2b8583225b1ec794e60c78f95ae3da43fd7c9a462b0e7830d9b380fea5e"
+    );
+}
+#[test]
 fn symbols_and_historical_reference_require_explicit_joined_facts() {
     assert!(date("00000101").is_err());
     assert!(date("20250230").is_err());

@@ -52,13 +52,6 @@ fn hash(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn fp(v: &Value) -> Result<String, SourceError> {
-    Ok(hash(
-        onlyalpha_metadata_json::canonical_json(&v.to_string(), WORK)
-            .map_err(|_| SourceError::Invalid)?
-            .as_bytes(),
-    ))
-}
 impl From<spot_rest::Error> for SourceError {
     fn from(e: spot_rest::Error) -> Self {
         match e {
@@ -83,9 +76,9 @@ impl SpotFactory {
         // The Product Installed owner independently requires the Host's actual artifact.
         Ok(Self {
             descriptor,
-            implementation: fp(
-                &json!({"implementation":"onlyalpha.binance.spot.native","contract_version":1}),
-            )?,
+            implementation: hash(
+                br#"{"contract_version":1,"implementation":"onlyalpha.binance.spot.native"}"#,
+            ),
         })
     }
 }

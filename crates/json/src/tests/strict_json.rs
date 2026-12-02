@@ -77,6 +77,87 @@ fn malformed_input_is_distinct_from_resource_limits() {
 }
 
 #[test]
+fn reader_work_counts_whole_input_and_each_raw_value() {
+    for (raw, work) in [
+        (" {} ", 6),
+        ("[ [],[] ]", 22),
+        (r#"  {"a":[1,{"b":"币"}],"c":true}  "#, 100),
+    ] {
+        let regular = parse_value(raw.as_bytes(), &limits()).unwrap();
+        let document = parse_with_work_limit(raw.as_bytes(), &limits(), work).unwrap();
+        assert_eq!(document.raw(), raw);
+        assert_eq!(document.value(), &regular);
+        assert_eq!(
+            parse_value_with_work_limit(raw.as_bytes(), &limits(), work),
+            Ok(regular),
+        );
+        for insufficient in [0, work - 1] {
+            assert!(matches!(
+                parse_with_work_limit(raw.as_bytes(), &limits(), insufficient),
+                Err(JsonError::ResourceLimit),
+            ));
+        }
+    }
+    let cap = JsonLimits {
+        max_depth: 0,
+        ..limits()
+    };
+    assert_eq!(
+        parse_value_with_work_limit(b"[0]", &cap, 100),
+        Err(JsonError::ResourceLimit),
+    );
+    assert_eq!(
+        parse_value_with_work_limit(br#"{"a":1,"\u0061":2}"#, &limits(), 100),
+        Err(JsonError::DuplicateKey),
+    );
+}
+
+#[test]
+fn borrowed_raw_fields_are_lossless_direct_members() {
+    use serde_json::value::RawValue;
+    let raw: &RawValue =
+        serde_json::from_str(r#"{"$serde_json::private::Number": -0, "nested": {"value":1e0}}"#)
+            .unwrap();
+    let fields = raw_object_fields(raw).unwrap();
+    assert_eq!(fields["$serde_json::private::Number"].get(), "-0");
+    assert_eq!(fields["nested"].get(), r#"{"value":1e0}"#);
+    let duplicate: &RawValue = serde_json::from_str(r#"{"a":0,"\u0061":1}"#).unwrap();
+    assert!(matches!(
+        raw_object_fields(duplicate),
+        Err(JsonError::DuplicateKey)
+    ));
+    let array: &RawValue = serde_json::from_str("[]").unwrap();
+    assert!(matches!(raw_object_fields(array), Err(JsonError::Syntax)));
+}
+
+#[test]
+fn encoding_without_root_member_checks_only_the_retained_tree() {
+    let expected = br#"{"nested":{"fingerprint":1}}"#;
+    let value = json!({"fingerprint": [[0]], "nested": {"fingerprint": 1}});
+    let mut cap = JsonLimits {
+        max_depth: 2,
+        max_nodes: 3,
+        max_object_members: 1,
+        max_output_bytes: expected.len(),
+        ..limits()
+    };
+    assert_eq!(
+        encode_without_root_member(&value, "fingerprint", &cap).unwrap(),
+        expected.as_slice()
+    );
+    assert_eq!(encode(&value, &cap), Err(JsonError::ResourceLimit));
+    assert_eq!(
+        encode_without_root_member(&Value::Null, "fingerprint", &cap),
+        Err(JsonError::Syntax)
+    );
+    cap.max_depth -= 1;
+    assert_eq!(
+        encode_without_root_member(&value, "fingerprint", &cap),
+        Err(JsonError::ResourceLimit)
+    );
+}
+
+#[test]
 fn bounds_depth_nodes_and_numeric_expansion_before_schema_arithmetic() {
     let mut cap = limits();
     cap.max_depth = 1;

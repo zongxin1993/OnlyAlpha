@@ -1,4 +1,6 @@
-use onlyalpha_integration_contract::{Error, authoring::Registration};
+use onlyalpha_integration_contract::{
+    Error, authoring::Registration, probe_identity, source::Factory,
+};
 use serde_json::value::RawValue;
 const WORK: usize = 8 * 1024 * 1024;
 fn check(registration: &Registration, input: &str) -> Result<(), Error> {
@@ -6,11 +8,11 @@ fn check(registration: &Registration, input: &str) -> Result<(), Error> {
 }
 use onlyalpha_data_source_tushare::daily_authoring;
 #[test]
-fn compiled_declaration_preserves_independent_python_identity_without_credentials() {
+fn compiled_declaration_uses_the_independent_v2_identity_without_credentials() {
     let source = daily_authoring(WORK).unwrap();
     assert_eq!(
         source.descriptor().fingerprint(),
-        "f04dba8e6cf4b50a58258ffedba9b61ab26d69c8ff8668ca7ab00ba0425ce782"
+        "cec5a711a230f92b3e8e6b9760e124a0bf89f3997291fafa53a1ed0b3d3da2b1"
     );
     assert!(matches!(daily_authoring(0), Err(Error::Unavailable)));
     for input in [
@@ -59,9 +61,19 @@ fn public_authoring_rejects_nonobjects_unknown_secrets_duplicates_and_exhaustion
 
 #[test]
 fn native_single_venue_identity_is_distinct_from_original_authoring() {
-    use onlyalpha_data_source_tushare::source::{history_identity, native_authoring};
+    use onlyalpha_data_source_tushare::source::{DailyFactory, history_identity, native_authoring};
     let source = native_authoring(WORK).unwrap();
     let original = daily_authoring(WORK).unwrap();
+    assert_eq!(
+        source.descriptor().fingerprint(),
+        "befcf4a827661863e3dc41db37e04549301d120fcef223f3bd677f028427c19c"
+    );
+    assert_eq!(
+        DailyFactory::installed()
+            .unwrap()
+            .implementation_fingerprint(),
+        "0fda7db101e85fed09d66fefd1590f401bbb8253243a8be52872060bc5e37691"
+    );
     assert_ne!(
         source.descriptor().fingerprint(),
         original.descriptor().fingerprint()
@@ -153,10 +165,7 @@ fn native_probe_defaults_are_frozen_per_venue_and_explicit_mismatches_fail() {
         p["configured_instruments"] = json!({"field_id":field,"instruments":vals});
         p["default_probe_instrument"] = default.into();
         p["probe_version"] = version.into();
-        p.as_object_mut().unwrap().remove("fingerprint");
-        p["fingerprint"] = onlyalpha_metadata_json::fingerprint(&p.to_string(), WORK)
-            .unwrap()
-            .into();
+        p["fingerprint"] = probe_identity(p, WORK).unwrap().into();
         assert!(Descriptor::from_json(&invalid.to_string(), WORK).is_err());
     }
     let mut old = doc;

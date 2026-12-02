@@ -18,7 +18,7 @@ Spot 规则捕获由公开 REST 与离线归一化消费同一组响应。USD-M 
 
 USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串，保留原 bytes SHA，不经浮点数。晚到 Funding 保留经济边界和实际可见时间；组装验证由 Runtime 读取预先冻结 source cut，并从原 Broker Journal 证明成交及边界完整前缀。
 
-- [`spot_source::SpotFactory`](src/spot_source.rs) 是现有正式装配：Spot 标的、日历、滚动 ticker、原生周期历史及实时 Bar、临时 Chart 数据和 probe。支持 1/3/5/15/30/60/120/240 分钟；临时数据不授予持久化或发布证明。
+- [`spot_source::SpotFactory`](src/spot_source.rs) 提供 Spot 标的、日历、滚动 ticker、原生周期历史及实时 Bar、临时 Chart 数据和 probe。支持 1/3/5/15/30/60/120/240 分钟；临时数据不授予持久化或发布证明。实现标签绑定原生协议，实际工件由装配方独立核验。
 - [`spot_rest::PublicRest`](src/spot_rest.rs) 提供受预算的公开 HTTP。`historical_trades_observed` 用 aggTrade 的 `f` 定位原始成交 ID，再读取 historicalTrades；locator 不作为成交返回。返回可能含范围外边界记录，调用者按 `[start,end)` 选择 canonical facts；空页/短页不自动证明 COMPLETE。`trade_suffix_observed` 严格补全闭区间原始 ID，缺号、错号立即失败。`reference_price_observed` 仅读取 referencePrice，绝不以 avgPrice 替代。这三项 REST 方法要求显式 GLOBAL STANDARD/GCP/API1–API4 profile；默认 PUBLIC_MARKET_DATA、US 与 Testnet 缺乏对应端点支持依据，在 I/O 前返回 Unsupported，不切换环境或主机。公开只读 WebSocket 仍按官方 market-stream 契约支持 Trade 和 Reference。
 - [`PublicRest::reference_capture_observed`](src/spot_rest.rs) 用同一总时限获取 exchangeInfo 和 executionRules，保存实际请求参数和原文。支持 GLOBAL 标准、GCP、API1–API4 及 Spot Testnet；PUBLIC_MARKET_DATA 与 US 的请求在发出前返回 Unsupported。[Spot General API](https://developers.binance.info/en/docs/catalog/core-trading-spot-trading/api/rest-api/general)、[Spot Testnet 变更](https://github.com/binance/binance-spot-api-docs/blob/master/testnet/CHANGELOG.md)
 - [`spot_archive::SpotMinuteArchive`](src/spot_archive.rs) 离线接受已解压的 BTCUSDT Spot 1m CSV 和可信清单中的内容 SHA-256、首行开盘毫秒值、总行数。读取限制为 16 MiB 和 44,640 行。校验整个原文件的摘要、无表头 12 列结构、每分钟开盘序列和 Binance 闭合毫秒值。`bars` 接受 BTCUSDT Spot 标的和分钟对齐的开盘时间半开区间，返回规范 `OnlyBar` 及可供回测装配使用的来源 ID、原文件快照摘要、窗口绑定和数据版本。

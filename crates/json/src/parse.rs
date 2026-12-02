@@ -44,9 +44,25 @@ impl Document {
 
     /// 为使用 Serde 原始字面量的已类型化接口提供直接对象成员。
     pub fn raw_object_fields(&self) -> Result<BTreeMap<String, &RawValue>, JsonError> {
-        let fields: Fields<'_> = serde_json::from_str(self.raw()).map_err(|_| JsonError::Syntax)?;
-        Ok(fields.0)
+        read_fields(self.raw())
     }
+}
+
+fn read_fields(input: &str) -> Result<BTreeMap<String, &RawValue>, JsonError> {
+    serde_json::from_str::<Fields<'_>>(input)
+        .map(|fields| fields.0)
+        .map_err(|error| {
+            if error.to_string().starts_with(DUPLICATE) {
+                JsonError::DuplicateKey
+            } else {
+                JsonError::Syntax
+            }
+        })
+}
+
+/// 读取 RawValue 的直接对象成员，拒绝解码后的重复键。全树校验使用 parse。
+pub fn raw_object_fields(input: &RawValue) -> Result<BTreeMap<String, &RawValue>, JsonError> {
+    read_fields(input.get())
 }
 
 pub(crate) fn number_limit(text: &str, limits: &JsonLimits) -> Result<(), JsonError> {
@@ -78,22 +94,22 @@ fn read(
     depth: usize,
     nodes: &mut usize,
     limits: &JsonLimits,
+    work_left: &mut Option<usize>,
 ) -> Result<Value, JsonError> {
     count_node(depth, nodes, limits)?;
     let text = raw.get();
+    if let Some(left) = work_left {
+        *left = left
+            .checked_sub(text.len())
+            .ok_or(JsonError::ResourceLimit)?;
+    }
     match text.as_bytes().first() {
         Some(b'{') => {
-            let fields: Fields<'_> = serde_json::from_str(text).map_err(|e| {
-                if e.to_string().starts_with(DUPLICATE) {
-                    JsonError::DuplicateKey
-                } else {
-                    JsonError::Syntax
-                }
-            })?;
-            check_object_members(fields.0.len(), limits)?;
+            let fields = read_fields(text)?;
+            check_object_members(fields.len(), limits)?;
             let mut values = Map::new();
-            for (key, value) in fields.0 {
-                values.insert(key, read(value, depth + 1, nodes, limits)?);
+            for (key, value) in fields {
+                values.insert(key, read(value, depth + 1, nodes, limits, work_left)?);
             }
             Ok(Value::Object(values))
         }
@@ -102,7 +118,7 @@ fn read(
                 serde_json::from_str(text).map_err(|_| JsonError::Syntax)?;
             items
                 .into_iter()
-                .map(|item| read(item, depth + 1, nodes, limits))
+                .map(|item| read(item, depth + 1, nodes, limits, work_left))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Value::Array)
         }
@@ -121,27 +137,63 @@ fn read(
     }
 }
 
-fn decode<'a>(input: &'a [u8], limits: &JsonLimits) -> Result<(&'a str, Value), JsonError> {
+fn decode<'a>(
+    input: &'a [u8],
+    limits: &JsonLimits,
+    max_work: Option<usize>,
+) -> Result<(&'a str, Value), JsonError> {
     if input.len() > limits.max_input_bytes {
         return Err(JsonError::ResourceLimit);
     }
+    let mut work_left = max_work
+        .map(|work| {
+            work.checked_sub(input.len())
+                .ok_or(JsonError::ResourceLimit)
+        })
+        .transpose()?;
     let raw: &RawValue = serde_json::from_slice(input).map_err(|_| JsonError::Syntax)?;
-    let value = read(raw, 0, &mut 0, limits)?;
+    let value = read(raw, 0, &mut 0, limits, &mut work_left)?;
     let text = std::str::from_utf8(input).map_err(|_| JsonError::Syntax)?;
     Ok((text, value))
 }
 
-pub fn parse(input: &[u8], limits: &JsonLimits) -> Result<Document, JsonError> {
-    let (text, value) = decode(input, limits)?;
+fn parse_document(
+    input: &[u8],
+    limits: &JsonLimits,
+    max_work: Option<usize>,
+) -> Result<Document, JsonError> {
+    let (text, value) = decode(input, limits, max_work)?;
     Ok(Document {
         raw: text.into(),
         value,
     })
 }
 
+pub fn parse(input: &[u8], limits: &JsonLimits) -> Result<Document, JsonError> {
+    parse_document(input, limits, None)
+}
+
+/// 另对初始输入和每个已访问值的原始 UTF-8 字节数设置累计工作上限。
+pub fn parse_with_work_limit(
+    input: &[u8],
+    limits: &JsonLimits,
+    max_work: usize,
+) -> Result<Document, JsonError> {
+    parse_document(input, limits, Some(max_work))
+}
+
 /// 严格解析 JSON 值。已保留原始输入的调用方可以直接取得结果，避免复制原文。
 pub fn parse_value(input: &[u8], limits: &JsonLimits) -> Result<Value, JsonError> {
-    decode(input, limits).map(|(_, value)| value)
+    decode(input, limits, None).map(|(_, value)| value)
+}
+
+/// 以与 parse_with_work_limit 相同的累计预算解析，直接返回值。
+pub fn parse_value_with_work_limit(
+    input: &[u8],
+    limits: &JsonLimits,
+    max_work: usize,
+) -> Result<Value, JsonError> {
+    decode(input, limits, Some(max_work)).map(|(_, value)| value)
 }
 
 fn check_object_members(len: usize, limits: &JsonLimits) -> Result<(), JsonError> {
@@ -151,27 +203,34 @@ fn check_object_members(len: usize, limits: &JsonLimits) -> Result<(), JsonError
     Ok(())
 }
 
-pub(crate) fn check_value(value: &Value, limits: &JsonLimits) -> Result<(), JsonError> {
+pub(crate) fn check_value(
+    value: &Value,
+    limits: &JsonLimits,
+    excluded_root_member: Option<&str>,
+) -> Result<(), JsonError> {
     fn visit(
         value: &Value,
         depth: usize,
         nodes: &mut usize,
         limits: &JsonLimits,
+        excluded_member: Option<&str>,
     ) -> Result<(), JsonError> {
         count_node(depth, nodes, limits)?;
         match value {
-            Value::Number(n) => number_limit(&n.to_string(), limits),
+            Value::Number(n) => number_limit(n.as_str(), limits),
             Value::Array(items) => items
                 .iter()
-                .try_for_each(|v| visit(v, depth + 1, nodes, limits)),
+                .try_for_each(|v| visit(v, depth + 1, nodes, limits, None)),
             Value::Object(fields) => {
-                check_object_members(fields.len(), limits)?;
+                let excluded = excluded_member.is_some_and(|key| fields.contains_key(key));
+                check_object_members(fields.len() - usize::from(excluded), limits)?;
                 fields
-                    .values()
-                    .try_for_each(|v| visit(v, depth + 1, nodes, limits))
+                    .iter()
+                    .filter(|(key, _)| Some(key.as_str()) != excluded_member)
+                    .try_for_each(|(_, v)| visit(v, depth + 1, nodes, limits, None))
             }
             _ => Ok(()),
         }
     }
-    visit(value, 0, &mut 0, limits)
+    visit(value, 0, &mut 0, limits, excluded_root_member)
 }

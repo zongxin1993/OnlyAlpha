@@ -1,11 +1,21 @@
-//! Generated structured metadata properties; the parser sees both original insertion orders.
-use onlyalpha_metadata_json::{canonical_json, fingerprint};
+//! Both original insertion orders pass through the strict byte reader.
+use onlyalpha_json::{JsonLimits, encode, parse_value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const SEED: &str = "onlyalpha-metadata-properties-v1";
 const CASES: usize = 2000;
 const WORK: usize = 8 * 1024 * 1024;
+const LIMITS: JsonLimits = JsonLimits {
+    max_input_bytes: WORK,
+    max_output_bytes: WORK,
+    max_depth: 64,
+    max_nodes: 128,
+    max_object_members: 64,
+    max_errors: 1,
+    max_number_bytes: WORK,
+    max_abs_exponent: None,
+};
 
 struct Inputs {
     case: usize,
@@ -97,7 +107,7 @@ fn document<'a>(entries: impl Iterator<Item = &'a (String, String)>) -> String {
 }
 
 #[test]
-fn generated_metadata_is_idempotent_order_independent_and_fingerprint_stable() {
+fn generated_encoding_is_idempotent_and_order_independent() {
     let mut exercised = BTreeSet::new();
     for case in 0..CASES {
         let mut input = Inputs { case, draw: 0 };
@@ -111,34 +121,23 @@ fn generated_metadata_is_idempotent_order_independent_and_fingerprint_stable() {
             }
         }
         // Keep insertion order in a Vec; do not pre-normalize through serde_json::Map.
-        let raw = document(entries.iter());
-        let reversed = document(entries.iter().rev());
+        let raw = format!(r#"{{"outer":[{}]}}"#, document(entries.iter()));
+        let reversed = format!(r#"{{"outer":[{}]}}"#, document(entries.iter().rev()));
         let context = format!("seed={SEED} property=canonical case={case} raw={raw}");
         assert!(
             exercised.insert(raw.clone()),
             "{context}: duplicate generated raw JSON"
         );
-        let canonical = canonical_json(&raw, WORK).expect(&context);
-        assert_eq!(
-            canonical_json(&canonical, WORK).expect(&context),
-            canonical,
-            "{context}"
-        );
-        assert_eq!(
-            canonical_json(&reversed, WORK).expect(&context),
-            canonical,
-            "{context}"
-        );
-        let original_fingerprint = fingerprint(&raw, WORK).expect(&context);
-        assert_eq!(
-            fingerprint(&canonical, WORK).expect(&context),
-            original_fingerprint,
-            "{context}"
-        );
-        assert_eq!(
-            fingerprint(&reversed, WORK).expect(&context),
-            original_fingerprint,
-            "{context}"
-        );
+        let original = parse_value(raw.as_bytes(), &LIMITS).expect(&context);
+        let canonical = encode(&original, &LIMITS).expect(&context);
+        for bytes in [canonical.as_slice(), reversed.as_bytes()] {
+            let decoded = parse_value(bytes, &LIMITS).expect(&context);
+            assert_eq!(decoded, original, "{context}");
+            assert_eq!(
+                encode(&decoded, &LIMITS).expect(&context),
+                canonical,
+                "{context}"
+            );
+        }
     }
 }

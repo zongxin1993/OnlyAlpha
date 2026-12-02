@@ -79,12 +79,7 @@ pub(crate) fn wire_json(bytes: &[u8]) -> Result<Value> {
     if bytes.is_empty() || bytes.len() > MAX_RESPONSE_BYTES {
         return Err(err("BINANCE_RESPONSE_SIZE"));
     }
-    let raw = std::str::from_utf8(bytes).map_err(|_| err("BINANCE_RESPONSE_UTF8"))?;
-    // 已发送操作的结果必须先满足现行整份正文的证据准入条件。
-    onlyalpha_metadata_json::canonical_json(raw, bytes.len().saturating_mul(16))
-        .map_err(|_| err("BINANCE_RESPONSE_AMBIGUOUS"))?;
-    let admitted: Value =
-        serde_json::from_slice(bytes).map_err(|_| err("BINANCE_RESPONSE_JSON"))?;
+    std::str::from_utf8(bytes).map_err(|_| err("BINANCE_RESPONSE_UTF8"))?;
     let limits = JsonLimits {
         max_input_bytes: MAX_RESPONSE_BYTES,
         max_output_bytes: MAX_RESPONSE_BYTES,
@@ -93,15 +88,33 @@ pub(crate) fn wire_json(bytes: &[u8]) -> Result<Value> {
         max_object_members: bytes.len(),
         max_errors: 1,
         max_number_bytes: bytes.len(),
-        // 数值已按现行全正文准入检查。严格解码只保留字面量，不做 Schema 算术。
+        // 精确读取数字，有限下溢仍可用于响应证据。
         max_abs_exponent: None,
     };
-    let decoded = onlyalpha_json::parse_value(bytes, &limits)
-        .map_err(|_| err("BINANCE_RESPONSE_AMBIGUOUS"))?;
+    let decoded =
+        onlyalpha_json::parse_value_with_work_limit(bytes, &limits, bytes.len().saturating_mul(16))
+            .map_err(|_| err("BINANCE_RESPONSE_AMBIGUOUS"))?;
+    // 已发送操作的结果必须先满足整份正文的证据准入条件。
+    if has_nonfinite_decimal(&decoded) {
+        return Err(err("BINANCE_RESPONSE_AMBIGUOUS"));
+    }
+    let admitted: Value =
+        serde_json::from_slice(bytes).map_err(|_| err("BINANCE_RESPONSE_JSON"))?;
     if decoded != admitted {
         return Err(err("BINANCE_RESPONSE_AMBIGUOUS"));
     }
     Ok(decoded)
+}
+
+fn has_nonfinite_decimal(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => {
+            n.as_str().contains(['.', 'e', 'E']) && n.as_f64().is_none_or(|n| !n.is_finite())
+        }
+        Value::Array(items) => items.iter().any(has_nonfinite_decimal),
+        Value::Object(fields) => fields.values().any(has_nonfinite_decimal),
+        _ => false,
+    }
 }
 #[cfg(test)]
 #[path = "tests/private_protocol.rs"]
