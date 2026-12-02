@@ -1,21 +1,19 @@
 //! Factor JSON import shared by standalone assets and group members.
 
 use super::{
-    FactorExpr, MAX_DAG_NODES, MAX_EXPR_BYTES, MAX_IDENT_LEN,
+    FactorExpr, MAX_EXPR_BYTES, MAX_IDENT_LEN,
     composition::{self, Composition},
     group::GROUP_PRECISION,
+    json_contract::{self, ASSET, Fields, REQUEST, fields, parse_value},
 };
 use crate::{
     Result,
     record::{LIMIT, err, hash},
 };
-use onlyalpha_metadata_json::object_fields;
+use onlyalpha_json::{Value, json};
 use onlyalpha_operators::registry::{NUMERIC_POLICY, SEMANTIC_VERSION};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-
-pub(super) const MAX_JSON_BYTES: usize = 1024 * 1024;
 
 /// A standalone factor asset with exactly one expression source.
 #[derive(Clone, Debug)]
@@ -40,20 +38,8 @@ impl FactorAsset {
     /// Reads a standalone factor from its file basename and JSON document.
     /// Use `compile` or `compile_with_allowed_fields` to validate its formula.
     pub fn from_json(file_name: &str, source: &str) -> Result<Self> {
-        let fields = parse_fields(source)?;
-        let mut expected = vec!["factor_set", "factor_set_version", "name", "expression"];
-        if fields.contains_key("description") {
-            expected.push("description");
-        }
-        if fields.contains_key("precision") {
-            expected.push("precision");
-            expected.extend(
-                ["parameters", "definitions", "imports"]
-                    .into_iter()
-                    .filter(|field| fields.contains_key(*field)),
-            );
-        }
-        exact_fields(&fields, &expected)?;
+        let document = json_contract::read(source, ASSET)?;
+        let fields = fields(&document)?;
         let mut asset = Self::read(file_name, &fields)?;
         if let Some(precision) = fields.get("precision") {
             if read_string(precision, LIMIT)? != GROUP_PRECISION {
@@ -121,16 +107,18 @@ impl FactorAsset {
         dependencies: &[(&str, &str)],
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<BoundFactorAsset> {
-        let mut fields = parse_fields(request)?;
-        let overrides = fields.remove("parameters");
-        exact_fields(&fields, &["factor_set", "factor_set_version", "name"])?;
+        let document = json_contract::read(request, REQUEST)?;
+        let fields = fields(&document)?;
+        let Some(request_name) = fields.get("name") else {
+            return Err(err("FACTOR_JSON_FIELDS_INVALID"));
+        };
         if name(fields["factor_set"])? != self.factor_set
             || name(fields["factor_set_version"])? != self.factor_set_version
-            || name(fields["name"])? != self.name
+            || name(request_name)? != self.name
         {
             return Err(err("FACTOR_ASSET_IDENTITY_MISMATCH"));
         }
-        self.bind_inner(overrides, dependencies, allowed)
+        self.bind_inner(fields.get("parameters").copied(), dependencies, allowed)
     }
 
     fn bind_inner(
@@ -217,35 +205,25 @@ impl BoundFactorAsset {
     }
 }
 
-pub(super) type Fields<'a> = BTreeMap<String, &'a str>;
-
-pub(super) fn parse_fields(input: &str) -> Result<Fields<'_>> {
-    if input.len() > MAX_JSON_BYTES {
-        return Err(err("FACTOR_JSON_BUDGET"));
-    }
-    let fields = object_fields(input).map_err(|_| err("FACTOR_JSON_OBJECT_INVALID"))?;
-    if fields.len() > MAX_DAG_NODES {
-        return Err(err("FACTOR_JSON_BUDGET"));
-    }
-    Ok(fields
-        .into_iter()
-        .map(|(name, value)| (name, value.get()))
-        .collect())
-}
-
-pub(super) fn exact_fields(fields: &Fields<'_>, expected: &[&str]) -> Result<()> {
-    if fields.len() != expected.len() || expected.iter().any(|field| !fields.contains_key(*field)) {
-        return Err(err("FACTOR_JSON_FIELDS_INVALID"));
-    }
-    Ok(())
-}
-
 pub(super) fn read_string(text: &str, max_bytes: usize) -> Result<String> {
-    let value: String = serde_json::from_str(text).map_err(|_| err("FACTOR_JSON_TEXT_REQUIRED"))?;
+    let document = parse_value(text)?;
+    let value = document
+        .value()
+        .as_str()
+        .ok_or_else(|| err("FACTOR_JSON_TEXT_REQUIRED"))?;
     if value.len() > max_bytes {
         return Err(err("FACTOR_JSON_TEXT_BUDGET"));
     }
-    Ok(value)
+    Ok(value.to_owned())
+}
+
+pub(super) fn read_strings(value: &Value, error: &str) -> Result<Vec<String>> {
+    value
+        .as_array()
+        .ok_or_else(|| err(error))?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| err(error)))
+        .collect()
 }
 
 pub(super) fn name(text: &str) -> Result<String> {
