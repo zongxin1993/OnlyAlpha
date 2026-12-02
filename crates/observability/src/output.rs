@@ -1,5 +1,5 @@
 use crate::{Config, Mode, layer::ObservationLayer};
-use serde_json::{Value, json};
+use onlyalpha_json::{Value, json};
 use std::{
     io::{self, Write},
     sync::{
@@ -12,6 +12,7 @@ use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGua
 use tracing_subscriber::prelude::*;
 #[derive(Default)]
 pub(crate) struct Counters {
+    pub encoding_drops: AtomicUsize,
     pub submitted: AtomicUsize,
     written: AtomicUsize,
     flushed: AtomicUsize,
@@ -56,6 +57,7 @@ impl<W: Write> Write for CheckedWriter<W> {
 /// 关闭收据由入口保留到独立诊断 stderr/协调器；缺收据不能证明 JSONL 完整。
 pub struct Receipt {
     pub shutdown_complete: bool,
+    /// 编码阶段及有界队列丢弃的诊断行总数。
     pub dropped_events: usize,
     pub io_errors: usize,
     process_instance_id: String,
@@ -128,7 +130,11 @@ impl Session {
     /// 超时、丢失和 I/O 错误通过收据明示，不修改业务返回值。
     pub fn close(mut self) -> Receipt {
         drop(self.guard.take());
-        let dropped_events = self.errors.as_ref().map_or(0, ErrorCounter::dropped_lines);
+        let dropped_events = self
+            .counters
+            .encoding_drops
+            .load(Ordering::Acquire)
+            .saturating_add(self.errors.as_ref().map_or(0, ErrorCounter::dropped_lines));
         let io_errors = self.counters.errors.load(Ordering::Acquire);
         let shutdown_complete = dropped_events == 0
             && io_errors == 0
@@ -154,3 +160,7 @@ pub(crate) fn wall_time() -> u64 {
             .as_nanos(),
     )
 }
+
+#[cfg(test)]
+#[path = "tests/jsonl.rs"]
+mod tests;

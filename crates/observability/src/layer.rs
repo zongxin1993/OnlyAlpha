@@ -2,7 +2,7 @@ use crate::{
     Mode,
     output::{Counters, nanos, wall_time},
 };
-use serde_json::{Map, Value, json};
+use onlyalpha_json::{JsonLimits, Map, Value, encode, json};
 use std::{
     io::Write,
     sync::{
@@ -18,6 +18,19 @@ use tracing::{
 };
 use tracing_appender::non_blocking::NonBlocking;
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
+
+const MAX_LINE_JSON_BYTES: usize = 128 * 1024;
+const JSONL_LIMITS: JsonLimits = JsonLimits {
+    max_input_bytes: MAX_LINE_JSON_BYTES,
+    max_output_bytes: MAX_LINE_JSON_BYTES,
+    max_depth: 1,
+    max_nodes: 64,
+    max_object_members: 63,
+    max_errors: 1,
+    max_number_bytes: 20,
+    max_abs_exponent: None,
+};
+
 pub(crate) struct ObservationLayer {
     pub mode: Mode,
     pub process_instance_id: String,
@@ -95,12 +108,14 @@ impl ObservationLayer {
             row["mono_ns"] = json!(nanos(self.origin.elapsed().as_nanos()));
         }
         row["wall_time_unix_ns"] = json!(wall_time());
-        if let Ok(mut bytes) = serde_json::to_vec(&row) {
-            bytes.push(b'\n');
-            self.counters.submitted.fetch_add(1, Ordering::Release);
-            // 入的是有界队列；底层 I/O 错误由 CheckedWriter 统计。
-            let _ = self.writer.clone().write_all(&bytes);
-        }
+        let Ok(mut bytes) = encode(&row, &JSONL_LIMITS) else {
+            self.counters.encoding_drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        bytes.push(b'\n');
+        self.counters.submitted.fetch_add(1, Ordering::Release);
+        // 入的是有界队列；底层 I/O 错误由 CheckedWriter 统计。
+        let _ = self.writer.clone().write_all(&bytes);
     }
 }
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for ObservationLayer {
