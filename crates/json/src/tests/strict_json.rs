@@ -164,6 +164,7 @@ fn schema_catalog_rejects_missing_references_and_unknown_formats() {
     for body in [
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$ref":"https://example.invalid/missing"}"#,
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$ref":"file:///etc/passwd"}"#,
+        r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$ref":"https://json-schema.invalid/onlyalpha/bundled-meta-schemas#/allOf/0"}"#,
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","format":"not-a-format"}"#,
         r#"{"$schema":"http://json-schema.org/draft-07/schema#","$id":"urn:test:record:1","type":"string"}"#,
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","type":"unknown"}"#,
@@ -260,6 +261,9 @@ fn unused_schema_declarations_are_checked_but_literal_data_is_untouched() {
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$defs":{"unused":{"$schema":"http://json-schema.org/draft-07/schema#"}}}"#,
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$vocabulary":{"urn:unsupported":true}}"#,
         r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$defs":{"unused":{"$ref":"urn:missing"}}}"#,
+        r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$defs":{"unused":{"$ref":"#/$defs/missing"}}}"##,
+        r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$defs":{"unused":{"$dynamicRef":"urn:missing"}}}"#,
+        r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:test:record:1","$defs":{"unused":{"$dynamicRef":"#missing"}}}"##,
     ] {
         assert!(
             matches!(catalog(body), Err(JsonError::SchemaInvalid)),
@@ -277,6 +281,82 @@ fn unused_schema_declarations_are_checked_but_literal_data_is_untouched() {
             )
             .is_ok()
     );
+}
+
+#[test]
+#[cfg(feature = "schema")]
+fn references_resolve_in_the_nested_resource_scope() {
+    let validator = catalog(
+        r##"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "urn:test:record:1",
+        "$defs": {
+            "inner": {
+                "$id": "https://example.invalid/schemas/inner",
+                "$defs": {
+                    "rule": {"$dynamicAnchor": "integer", "type": "integer"},
+                    "unused": {"$ref": "#/$defs/rule"}
+                },
+                "$dynamicRef": "#integer"
+            }
+        },
+        "$ref": "https://example.invalid/schemas/inner"
+    }"##,
+    )
+    .unwrap();
+    assert!(
+        validator
+            .parse_and_validate("urn:test:record:1", b"1", &limits())
+            .is_ok()
+    );
+    assert!(matches!(
+        validator.parse_and_validate("urn:test:record:1", b"1.5", &limits()),
+        Err(JsonError::SchemaViolation { .. })
+    ));
+}
+
+#[test]
+#[cfg(feature = "schema")]
+fn bundled_meta_schema_references_resolve_without_other_resources() {
+    for (id, keyword) in [
+        ("urn:test:record:1", "$ref"),
+        ("https://example.invalid/record", "$dynamicRef"),
+    ] {
+        let body = format!(
+            r#"{{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"{id}","{keyword}":"https://json-schema.org/draft/2020-12/schema"}}"#
+        );
+        let validator =
+            SchemaCatalog::compile(&[SchemaResource { id, json: &body }], &schema_limits())
+                .unwrap();
+        assert!(
+            validator
+                .parse_and_validate(id, br#"{"type":"string"}"#, &limits())
+                .is_ok()
+        );
+        assert!(matches!(
+            validator.parse_and_validate(id, br#"{"type":42}"#, &limits()),
+            Err(JsonError::SchemaViolation { .. })
+        ));
+    }
+}
+
+#[test]
+#[cfg(feature = "schema")]
+fn caller_cannot_replace_a_bundled_meta_schema() {
+    for id in [
+        "https://JSON-SCHEMA.org/draft/2019-09/schema",
+        "https://json-schema.org/draft/2019-09/meta/core",
+        "http://json-schema.org/draft-07/schema",
+        "https://json-schema.org/draft/2020-12/schema",
+    ] {
+        assert!(
+            matches!(
+                SchemaCatalog::compile(&[SchemaResource { id, json: "true" }], &schema_limits()),
+                Err(JsonError::SchemaInvalid)
+            ),
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -331,6 +411,32 @@ fn existing_values_and_catalog_bytes_obey_their_own_budgets() {
         SchemaCatalog::compile(&[resource], &cap),
         Err(JsonError::ResourceLimit)
     ));
+}
+
+#[test]
+#[cfg(feature = "schema")]
+fn raw_input_is_charged_only_for_its_original_bytes_and_lexeme() {
+    let validator = catalog("true").unwrap();
+    let input = b"1e1";
+    for cap in [
+        JsonLimits {
+            max_input_bytes: input.len(),
+            ..limits()
+        },
+        JsonLimits {
+            max_number_bytes: input.len(),
+            ..limits()
+        },
+    ] {
+        let document = validator
+            .parse_and_validate("urn:test:record:1", input, &cap)
+            .unwrap();
+        assert_eq!(document.raw().as_bytes(), input);
+        assert!(matches!(
+            validator.validate("urn:test:record:1", document.value(), &cap),
+            Err(JsonError::ResourceLimit)
+        ));
+    }
 }
 
 #[test]
