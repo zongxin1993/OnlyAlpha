@@ -11,7 +11,7 @@ use perpetual_run::*;
 
 // 非供应商合成市场的实际编译生产者：改变规则时必须创建新的策略身份。
 fn compile_synthetic_rules(cfg: &mut Value, inputs: &mut [Value]) {
-    use onlyalpha_domain::{base::OnlyDomainModel, market_rules::OnlyStaticLimitRules};
+    use onlyalpha_domain::{base::OnlyDomainModel, market_rules::{COMPILED_POLICY_VERSION, OnlyStaticLimitRules}};
     bind_venue(cfg, inputs);
     let r = &cfg["perpetual"]["limit_rules"];
     let mut p = json!({"timezone":"UTC","continuous_24x7":true,"instrument_id":cfg["perpetual"]["instrument"],"binding_fingerprint":r["binding"],"provider_status":"TRADING","coverage_start":r["effective_from"],"coverage_end":r["effective_to"],"account_coverage_start":r["effective_from"],"account_coverage_end":r["effective_to"],"as_of":r["effective_from"],"contract_multiplier":r["multiplier"]});
@@ -38,6 +38,7 @@ fn compile_synthetic_rules(cfg: &mut Value, inputs: &mut [Value]) {
     ] {
         p[key] = r[key].clone();
     }
+    p["compiled_policy_version"] = json!(COMPILED_POLICY_VERSION);
     let raw = p.to_string();
     let policy = onlyalpha_execution::digest(raw.as_bytes());
     let rules = OnlyStaticLimitRules::from_compiled_policy_json(&raw, &policy).unwrap();

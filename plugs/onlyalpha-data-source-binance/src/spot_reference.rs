@@ -1,5 +1,5 @@
 //! Spot exchangeInfo 与 executionRules 的交易词汇和不可变语义记录。
-use crate::reference_capture::{keyed, rows, text};
+use crate::reference_capture::{integer, keyed, rows, text};
 use onlyalpha_domain::{
     enums::{OnlyOrderType, OnlyTimeInForce},
     numeric::OnlyDecimal,
@@ -80,10 +80,10 @@ fn rule(r: &Value, key: &str, category: &str) -> Result<Value> {
                 Ok(_) => decimal_text(v)?,
                 Err(_) => s.to_owned(),
             })
-        } else if v.is_boolean() || v.is_i64() || v.is_u64() {
+        } else if v.is_boolean() {
             v.clone()
         } else {
-            return Err("BINANCE_SPOT_RULE_VALUE");
+            integer(v).ok_or("BINANCE_SPOT_RULE_VALUE")?
         };
         pairs.push(json!([k, value]));
     }

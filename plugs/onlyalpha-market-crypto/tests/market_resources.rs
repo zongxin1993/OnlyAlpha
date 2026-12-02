@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 const SPOT: &str = include_str!("fixtures/spot-resource.json");
 const PUBLIC: &str = include_str!("fixtures/usdm-public-resource.json");
 const ACCOUNT: &str = include_str!("fixtures/usdm-account-resource.json");
-const SPOT_ID: &str = "83e1fcf0caa557998b3b251daac5d55f1aeb8a3b14e956ae5b9bd9e905c2dfe4";
-const PUBLIC_ID: &str = "f001e07b0cb19daff4597d76a77db82d8c2d80972c9fc23f6a30af4e5fcceb88";
-const ACCOUNT_ID: &str = "797a29f95c58fb3371c91fb39092f895dda118e4c94a673fc968a224b1486e3d";
+const SPOT_ID: &str = "e4c82bd4451aa9e664123fd869a2606ec0374d15a483a18bf010351b0349abc6";
+const PUBLIC_ID: &str = "c6dc923c8046a2ea65702e00b6b287d87d565ab9de6e06a3cc0f280640ce88e8";
+const ACCOUNT_ID: &str = "9b2e6c286c3e3f0ce34f4b364fab6df106debb300591f71d08569a9c3bc10737";
 const PERP: &str = "BTCUSDT-PERP.BINANCE";
 
 fn d(n: &str) -> BigDecimal {
@@ -39,36 +39,53 @@ fn usdm_resources() -> BTreeMap<String, Reference> {
 }
 #[test]
 fn original_resources_verify_content_authority_document_and_blob_identity() {
-    for (raw, id, provider) in [
-        (SPOT, SPOT_ID, "onlyalpha-plugin-binance-spot/reference@1"),
+    for (raw, id, provider, sha) in [
+        (
+            SPOT,
+            SPOT_ID,
+            "onlyalpha-plugin-binance-spot/reference@2",
+            "1e01aa21f4a7c17e64d53293a49c725fee45d71dd609fc3641a940c69a14dde5",
+        ),
         (
             PUBLIC,
             PUBLIC_ID,
-            "onlyalpha-plugin-binance-usdm/reference@1",
+            "onlyalpha-plugin-binance-usdm/reference@2",
+            "e4957e833276f6968d8b35edf77f6c4d650e4358f4d12178b9aa70b19b00cc9c",
         ),
         (
             ACCOUNT,
             ACCOUNT_ID,
-            "onlyalpha-plugin-binance-usdm/reference@1",
+            "onlyalpha-plugin-binance-usdm/reference@2",
+            "b48bcaf6afbcdea71f8319ea71eccadc066146aa958cf17ded0a4ea34ae1c37c",
         ),
     ] {
         let payload = v(raw);
         let resource = Reference::load(&payload).unwrap();
         assert_eq!(resource.fingerprint(), id);
         assert_eq!(resource.payload(), &payload);
-        let bytes=json!({"schema_version":1,"resource_id":"exact","provider_id":provider,"payload":payload}).to_string();
-        let sha: String = Sha256::digest(bytes.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let bytes = json!({"schema_version":2,"resource_id":"exact","provider_id":provider,"payload":payload}).to_string();
         assert_eq!(
-            Reference::document(bytes.as_bytes(), &sha, "exact")
+            Reference::document(bytes.as_bytes(), sha, "exact")
                 .unwrap()
                 .fingerprint(),
             id
         );
         assert!(Reference::document(bytes.as_bytes(), &"0".repeat(64), "exact").is_err());
-        assert!(Reference::document(bytes.as_bytes(), &sha, "another").is_err());
+        assert!(Reference::document(bytes.as_bytes(), sha, "another").is_err());
+        for invalid in [
+            bytes.replace(r#""schema_version":2"#, r#""schema_version":1"#),
+            bytes.replace(
+                r#""resource_id":"exact""#,
+                r#""resource_id":"exact","resource_id":"exact""#,
+            ),
+            bytes.replace(provider, "onlyalpha-plugin-binance-other/reference@2"),
+        ] {
+            let rebound_sha: String = Sha256::digest(invalid.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert!(Reference::document(invalid.as_bytes(), &rebound_sha, "exact").is_err());
+        }
         let mut changed = payload;
         let root = if raw == SPOT {
             &mut changed["authority"]
@@ -79,6 +96,36 @@ fn original_resources_verify_content_authority_document_and_blob_identity() {
         assert!(Reference::load(&changed).is_err());
     }
 }
+#[test]
+fn spot_rule_records_require_canonical_json_integers_for_both_rule_scopes() {
+    let original = v(SPOT);
+    let rows = original["authority"]["references"].as_array().unwrap();
+    let at = t("2026-08-28T10:00:00Z");
+    let rule = |integer| {
+        json!({
+            "rule_type":"EXCHANGE_MAX_NUM_ORDERS",
+            "category":"CAPACITY",
+            "values":[["count",integer],["maximum",u64::MAX],["decimal_text","-0.00"]]
+        })
+    };
+    let valid = rule(json!(0));
+    let invalid = rule(v("-0"));
+    assert!(Reference::spot(at, json!([valid]), rows.clone()).is_ok());
+    assert_eq!(
+        Reference::spot(at, json!([invalid]), rows.clone()).unwrap_err(),
+        "REFERENCE_RULE_VALUE"
+    );
+
+    let mut rows = rows.clone();
+    rows[0]["rules"] = json!([valid]);
+    assert!(Reference::spot(at, json!([]), rows.clone()).is_ok());
+    rows[0]["rules"] = json!([invalid]);
+    assert_eq!(
+        Reference::spot(at, json!([]), rows).unwrap_err(),
+        "REFERENCE_RULE_VALUE"
+    );
+}
+
 #[test]
 fn spot_exact_as_of_filters_and_static_limit_notional() {
     let resources = BTreeMap::from([("spot".into(), Reference::load(&v(SPOT)).unwrap())]);
@@ -160,6 +207,23 @@ fn usdm_requires_exact_account_and_compiles_a_continuous_bounded_curve() {
     let c = usdm_config();
     let binding = MarketBinding::resolve(Product::Usdm, &c, &resources).unwrap();
     let policy = binding.compile(PERP, t("2026-09-01T08:00:01Z")).unwrap();
+    assert_eq!(
+        binding.fingerprint(),
+        "636a9791c76c9e202bd20775d9efa2881bce3ce9ad8cbb760bdc296d16135d95"
+    );
+    let body = policy.compiled_policy_json().unwrap();
+    let body_sha: String = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        body_sha,
+        "28646b75da194c9b7e596adadb4db5632872a2a9193faf41ecb0b278f3fdd509"
+    );
+    assert_eq!(policy.record()["policy_fingerprint"], body_sha);
+    assert_eq!(v(&body)["compiled_policy_version"], 2);
+    assert!(v(&body).get("policy_fingerprint").is_none());
+    assert_eq!(policy.static_limit_rules().unwrap().policy(), &body_sha);
     assert_eq!(
         policy.record()["funding_schedule"]["interval_seconds"],
         14400

@@ -27,8 +27,8 @@ USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串�
 - [`spot_facts`](src/spot_facts.rs) 提供 REST/WS 原始成交与场所参考价的纯转换，保留 raw trade ID、maker/aggressor、价格/数量精度；参考值为 null 时保留 unavailable 事实。拒绝错误标的、负序列、无效时间、非布尔 maker flag 与非参考价格事件。
 - [`spot_source::SpotFactClient`](src/spot_source.rs) 提供真实 Spot Trade/Reference WebSocket 库连接。`SpotFactConnection::next` 必须先取得 owning recorder 成功，再返回事实；坏输入也保留 raw bytes，持久化失败永久停止该连接，断线返回 Gap。连接成功不授予 READY，调用者显式重连并恢复原 scope。
 - [`trade_continuity::TradeContinuity`](src/trade_continuity.rs) 管理单一 Spot Source/版本/标的 scope 的易失成交检查点、有界缓冲和去重。缺口保持 Recovering，精确补全原 ID 后才能 Ready；断线、缓冲溢出、冲突与持久化失败不得维持 Ready。多个任务必须通过同一可变所有者或外部同步串行访问。
-- [`reference_capture`](src/reference_capture.rs) 读取原始 Spot 双响应或显式提供的 USD-M 四响应，生成带来源的不可变捕获及规则资源。公开源与账户源分开绑定，捕获保留原字节、端点、请求范围和 SHA。
-- [`reference_store`](src/reference_store.rs) 在调用方提供的私有目录发布 Spot 原始捕获及语义资源；读取原捕获会重验响应与来源，语义读取通过外部保存的 manifest SHA 校验观测时刻，无需重跑当前归一化器。错误或损坏不能覆盖。
+- [`reference_capture`](src/reference_capture.rs) 严格读取 Spot 两份或 USD-M 四份原始响应，按 v3 身份域绑定端点、请求范围、原字节 SHA 和相应来源。Spot HTTP 请求和捕获使用同一紧凑 UTF-8 symbols 参数。USD-M 公开源与账户源各自验证，杠杆档的小数直接按精确十进制读取。
+- [`reference_store`](src/reference_store.rs) 在调用方提供的私有根中分别原子发布 Spot 捕获及语义资源。原响应按字节保存，清单与语义文件使用紧凑 UTF-8。publish_spot 的返回值包含首份清单 SHA，调用方独立保存后用于重读和再发布。调用方也可从首次捕获预先计算并保存清单 SHA，用于首写中断后的重试。已有语义资源须提供可信摘要，缺失资源只按该摘要绑定的原内容恢复。
 - [`usdm_rest::UsdmRest`](src/usdm_rest.rs) 提供 USD-M contract/mark/index 的 1m 历史和 funding 历史，保留原始响应，校验半开范围、页内顺序、游标进展与返回标的；Index 使用 `pair`，其他端点使用 `symbol`。另提供 exchangeInfo/fundingInfo 公共规则输入，不查询私有账户/杠杆数据。
 - [`usdm_facts`](src/usdm_facts.rs) 提供 USD-M contract Bar、MARK/INDEX 参考事实及同一资金费时点的 mark/rate 配对。`Context` 显式传入证券、数据集版本、来源序列及实际到达时间。配对事实共用来源摘要及证据 ID，按 Domain 的稳定顺序先 mark 后 rate。
 

@@ -16,7 +16,7 @@
 
 ## 公开接口
 
-`OnlyStaticLimitRules::compiled_economics` 从经过原正文指纹校验的市场编译结果提取通用经济投影；`normalize_economics` 对实际配置的相同字段规范化比较。投影覆盖标的、产品身份、合约类型、账户模式、结算币、乘数、完整保证金曲线和 Funding schedule，保留原 schedule 语义版本；不识别具体供应商。
+`OnlyStaticLimitRules::compiled_economics` 从市场编译结果提取通用经济投影。正文必须采用紧凑 UTF-8、包含整数 `compiled_policy_version: 2`，并通过原字节 SHA-256 校验。共用校验入口限制正文为 1 MiB，规则编译者可复用 `market_rules` 的版本和编解码预算常量。`normalize_economics` 对实际配置的同一投影做规范化比较。投影覆盖标的、产品身份、合约类型、账户模式、结算币、乘数、完整保证金曲线和 Funding schedule，保留原 schedule 语义版本。
 
 [`market_rules::OnlyStaticLimitRules`](src/market_rules.rs) 从市场编译生产者的原正文及原策略指纹推导完整静态约束，保留公共与账户覆盖交集、编译时点和完整内容身份，针对实际价格、数量与经济时点验证。[`market_source::OnlyMarketSourceCut`](src/market_source.rs) 读取运行配置绑定摘要的冻结原始切片，校验有界原文、规范事实和唯一身份；单条 DTO 不授予来源资格。
 

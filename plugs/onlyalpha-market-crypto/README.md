@@ -12,9 +12,9 @@ Domain 提供时间、标的、数值、订单与货币语义，Fee 拥有费用
 
 USD-M 的实际编译生产者在完整原正文中明确产品身份及 LINEAR 合约类型，与原资源的账户模式、结算币、乘数、保证金曲线和 Funding schedule 共同参与原策略指纹。通用消费者比较这份真实投影，不允许用顶层 NETTING/CROSS 重标 HEDGING/ISOLATED，也不能保留原正文却替换较低保证金曲线。
 
-CompiledPolicy::compiled_policy_json 返回实际 compile 计算原策略指纹的确切正文，static_limit_rules 经同一通用生产过程推导限价规则。原策略指针与整份规则 content_fingerprint 分开绑定；修改 tick、最小名义、binding 或有效期必须产生新策略身份。Runtime 按该包逐请求核验。
+CompiledPolicy::compiled_policy_json 返回编译时散列的紧凑 UTF-8 正文。正文包含 compiled_policy_version 整数 2，策略指纹是正文原字节的 SHA-256。static_limit_rules 调用 Domain 核验正文并推导限价规则。原策略身份与限价规则的 content_fingerprint 各自绑定。Runtime 按实际请求与有效期核验。
 
-- [reference](src/reference.rs) 的 Reference::document 校验资源文件的独立 SHA、资源 ID、provider 和完整旧格式内容，Reference::load 供已有可信上下文的语义记录重建使用。Reference::spot 和 Reference::usdm 对归一化输入构造身份。resolve 接收标的及 UTC 时刻，缺证、跨域或歧义返回错误。Spot 观测时刻独立于规则内容身份。
+- [reference](src/reference.rs) 的 Reference::document 校验 v2 资源文件的实际 SHA、资源 ID、provider 及语义身份。Reference::load 从已绑定的语义记录重建身份。Reference::spot 与 Reference::usdm 对已校验的规则投影采用独立 v3 域及紧凑 UTF-8 编码。USD-M 账户来源按 leverageBracket 和 account profile 的原字节摘要顺序组合。resolve 按标的及 UTC 时刻查询，缺证、跨域或歧义返回错误。Spot 观察时点通过发布文档单独绑定。
 - [market_policy](src/market_policy.rs) 的 MarketBinding::resolve 根据 Product、配置及资源映射核对预期身份与实际账户模式。compile 返回只读 CompiledPolicy。validate_limit 检查静态价格、数量与名义金额，动态价格返回参考证据要求；margin_requirement 返回当前名义金额所在档位的初始、维持保证金额。fee_catalog 组合配置的 Maker/Taker 规则及调用方提供的券商费用契约，按实际角色选择单项费用并绑定原生版本。
 - [spot](src/spot.rs) 的 `SpotRuleSnapshot` 保存原始观察及采集时间。`SpotSimulationPolicy::for_backtest` 接收经过 Runtime 校验的配置和精确十进制模拟费率，经 `NextOpenPolicy` 提供估费、委托准入和成交计费。市场费用包和费率表版本绑定实际费率。`continuous_calendar` 提供连续交易日历。
 

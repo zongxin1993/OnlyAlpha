@@ -1,6 +1,6 @@
 {
   "kind": "ACCOUNT",
-  "authority_fingerprint": "797a29f95c58fb3371c91fb39092f895dda118e4c94a673fc968a224b1486e3d",
+  "authority_fingerprint": "9b2e6c286c3e3f0ce34f4b364fab6df106debb300591f71d08569a9c3bc10737",
   "references": [
     {
       "instrument_id": "BTCUSDT-PERP.BINANCE",
@@ -8,13 +8,13 @@
       "coverage_end": "2026-09-02T00:00:00+00:00",
       "observed_at": "2026-09-01T08:00:01+00:00",
       "provider_revision": "1788249600000",
-      "normalizer_semantic_version": "BINANCE_USDM_REFERENCE_NORMALIZER@2",
+      "normalizer_semantic_version": "BINANCE_USDM_REFERENCE_NORMALIZER@3",
       "provider_schema_semantic_version": "BINANCE_USDM_FAPI_REFERENCE@2026-09-01",
       "effective_inputs": {
         "position_mode": "NETTING",
         "margin_mode": "CROSS",
         "leverage": "10",
-        "source_fingerprint": "535a9aa6c03076841fa637b9367e62c136cc3fbd925cafb029e3f68b3ae1c3ab"
+        "source_fingerprint": "63f38262c3d41445b919e8e6d6adc4295ef85ddf53a1041a8215a93d74ff4601"
       },
       "margin_segments": [
         {
@@ -38,7 +38,7 @@
         "b4347314b7c3821d0c60b553945eb7175a595df12a36c83844198c1ab70498da",
         "84b51116fda8e861a13bd99ebd47bd87ddca419ef9b6ea53a8cc22692f65eb9a"
       ],
-      "content_fingerprint": "0c5948318d1d1c81dddbd6dd550a391379b37ba47e06ba93facae4a2642592d4"
+      "content_fingerprint": "81538ad4698071d5c1b41ad7b9f84a0b43a2f37c975874d5eea973ef43fcc651"
     }
   ]
 }

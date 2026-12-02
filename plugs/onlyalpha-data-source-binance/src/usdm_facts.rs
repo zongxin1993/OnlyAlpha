@@ -209,11 +209,10 @@ pub fn source_cut_row(
     context: &Context<'_>,
 ) -> Result<Value> {
     use onlyalpha_domain::base::OnlyDomainModel;
+    let v = decode_json(raw)?;
     let facts = if let Some(kind) = kind {
-        let v = onlyalpha_market_crypto::reference::read_json(raw).map_err(|_| Error::Shape)?;
         vec![reference_price(&v, kind, context)?.to_record()]
     } else {
-        let v = decode_json(raw)?;
         let (mark, rate) = funding_boundary(&v, context)?;
         vec![mark.to_record(), rate.to_record()]
     };
