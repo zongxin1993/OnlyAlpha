@@ -437,9 +437,17 @@ impl OnlyDomainModel for OnlyTradeInputType {
     }
 }
 
+#[path = "bar_json.rs"]
+mod bar_json;
+
 domain_model!(OnlyBar,OnlyBarInput,1,None,{
  bar_type:OnlyBarType,open:OnlyPrice,high:OnlyPrice,low:OnlyPrice,close:OnlyPrice,volume:OnlyQuantity,quote_volume:Option<OnlyQuantity>,turnover:Option<OnlyMoney>,trade_count:Option<BigInt>,open_interest:Option<OnlyQuantity>,bar_start:OnlyUtcDateTime,bar_end:OnlyUtcDateTime,ts_event:OnlyUtcDateTime,ts_init:OnlyUtcDateTime,is_closed:bool,revision:BigInt,adjustment_type:OnlyAdjustmentType,trading_day:jiff::civil::Date,session_type:OnlySessionType,
-});
+},json=(bar_json::read,bar_json::write));
+
+#[cfg(test)]
+#[path = "tests/bar_json.rs"]
+mod bar_json_tests;
+
 impl OnlyBar {
     fn validate(&self) -> Result<(), OnlyDomainError> {
         let f = &self.fields;

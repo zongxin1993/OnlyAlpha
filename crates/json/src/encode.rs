@@ -94,6 +94,12 @@ pub(crate) fn check_input_size(value: &Value, limit: usize) -> Result<(), JsonEr
     write(Ordered::new(value), io::sink(), limit).map(|_| ())
 }
 
+/// 核对现有值能否在结构和紧凑输出限额内编码，无须保留输出缓冲。
+pub fn check_encoding_limits(value: &Value, limits: &JsonLimits) -> Result<(), JsonError> {
+    crate::parse::check_value(value, limits, None)?;
+    check_input_size(value, limits.max_output_bytes)
+}
+
 pub fn encode(value: &Value, limits: &JsonLimits) -> Result<Vec<u8>, JsonError> {
     encode_ordered(Ordered::new(value), limits)
 }
