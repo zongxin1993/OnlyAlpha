@@ -100,6 +100,8 @@ pub struct SchemaLimits {
     pub document: JsonLimits,
     pub max_resources: usize,
     pub max_total_bytes: usize,
+    pub max_regex_bytes: usize,
+    pub max_regex_backtracks: usize,
 }
 pub fn parse(input: &[u8], limits: &JsonLimits) -> Result<Document, JsonError>;
 pub fn encode(value: &Value, limits: &JsonLimits) -> Result<Vec<u8>, JsonError>;
@@ -124,6 +126,8 @@ pub fn encode(value: &Value, limits: &JsonLimits) -> Result<Vec<u8>, JsonError>;
 资源限制均由边界显式传入，无隐藏全局宽松默认值。数字文本长度和指数绝对值在进入 schema 算术前受限，不先展开巨大指数。超过字节、节点、深度、数字或输出预算返回不可用／资源限制；不能证明业务输入非法。编译 schema 集合还限制资源数量与累计字节，使用显式的目录构造预算。固定 schema 的编译和校验开销也必须评估：本设计不承诺第三方同步校验可被硬 deadline 或 WASM fuel 取消。限制错误数量不等于限制整个校验计算量；外部任意 schema 不进入此目录。
 
 公共错误至少区分 `Syntax`、`DuplicateKey`、`SchemaInvalid`、`SchemaMissing`、`SchemaViolation`、`ResourceLimit`、`Unavailable`，带有限长度的实例/schema pointer。错误默认不含输入值、秘密或整份文档；业务错误由原所属模块保留。达到错误展示上限仍返回失败，不把未收集完解释为通过。
+
+目录准入遍历标准方言中的全部 schema 节点，包括未引用的 `$defs`，检查嵌套方言、强制词汇和 format。普通 `enum`、`const`、`default` 的数据不参与此检查。使用标准 URI 归一与解析核对资源 ID、锚点身份，拒绝冲突与内置元 schema 身份覆盖。直接 `$vocabulary` 的限制属于工程目录准入策略。`max_regex_bytes` 分别限制单个正则的编译大小与 DFA 缓存，`max_regex_backtracks` 限制单次匹配的回溯步骤；运行时耗尽返回 ResourceLimit。已有 Value 按紧凑编码长度核对输入字节预算，计数时不构造输出文档。
 
 ## 7. 旧消费者与身份迁移
 
