@@ -1,12 +1,12 @@
 # JSON 契约统一与旧集成库清退实施计划
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. 本文不授权开始源码实施；负责人先确认设计、具体依赖准入及涉及身份/I/O 的契约差异。执行者不得把待取得证据写成已通过。
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. 负责人已要求按计划推进；具体身份/I/O 契约差异仍先完成对应子任务确认。执行者不得把待取得证据写成已通过。
 
 **Goal:** 建立基于标准 JSON Schema 的统一 Rust JSON 入口，清退旧元数据编码，并在全插件 WASM 消费者迁移后删除 integration-contract。
 
 **Architecture:** contracts 持有结构契约；薄 onlyalpha-json 复用 Serde 和标准校验器；业务库拥有语义、事实和身份。wasm-host 统一装载与适配 WASM 插件，保留纯计算隔离与显式 I/O 能力边界。
 
-**Tech Stack:** Rust 1.99.1、edition 2024、现有 Serde/serde_json、待精确准入的 jsonschema、现有 Wasmtime/WIT；不新增脚本。
+**Tech Stack:** Rust 1.99.1、edition 2024、现有 Serde/serde_json、jsonschema =0.63.2（无默认 features，arbitrary-precision，宿主校验）、现有 Wasmtime/WIT；不新增脚本。
 
 **Spec:** [JSON 契约统一与旧集成库清退设计](../specs/2026-12-02-json-contracts-and-wasm-retirement-design.md)。本文为分期实施计划；后期高风险 WIT/身份差异的具体设计交付是相应代码任务的硬前置条件。
 
@@ -14,7 +14,7 @@
 
 - 不修改 Constitution；先批准替代 ADR 0152 对应承载规则的架构决定，再实施与现行规范不同的 I/O world。
 - 开始每个实施阶段重新获取远端 master；在已有或获准的原生隔离 worktree 中工作，保留必需输入改动，不回写主检出。
-- 开发、编译、测试在 Mac 原生运行。当前仅授权 `python3 scripts/unit_tests.py`；不跑功能测试、OpenAPI、Web 或跨平台复跑。
+- 开发、编译、测试在 Linux 原生运行。当前仅授权 `python3 scripts/unit_tests.py`；不跑功能测试、OpenAPI、Web 或跨平台复跑。
 - Rust 库模块单测放 `src/tests/` 并保持业务挂载；原 `tests/` 不改分类，不为扩大单测覆盖把功能测试搬入源码。
 - `crates/` 不依赖外层实现；后端/前端不实施；插件改造只在实际消费者迁移所需边界内进行。
 - 固定现有工具链和依赖。引入 jsonschema 前必须完成精确版本、features、许可、传递依赖和精度评估确认。
@@ -62,7 +62,7 @@
 - [ ] 写 `standard_validation_does_not_mutate_the_instance`：integer 对 1 和 1.0 均成功；default 不补值；required/enum/范围/对象扩展规则按指定 schema 生效。
 - [ ] 用已准入标准库实现目录，使用 Serde 的维护解析能力与小型 Visitor 补项目严格规则；不复制旧 3-policy codec。数值及正则复杂度必须有明确边界，不承诺硬 deadline。
 - [ ] 实现确定的排序、紧凑 UTF-8 和有界输出；用独立手写输入/预期证明普通数字与金融字符串不混同。
-- [ ] 在 Mac 运行唯一单测入口，记录原日志和退出码；先失败后修复的证据只来自该入口，不另设命令。通过后做独立审查、本地提交。
+- [ ] 在 Linux 运行唯一单测入口，记录原日志和退出码；先失败后修复的证据只来自该入口，不另设命令。通过后做独立审查、本地提交。
 
 ## 任务 3：落地 schema 并迁移普通解析
 
@@ -82,7 +82,7 @@
 - [ ] 修改读取入口和错误映射，删除无用的先规范化再丢弃输出步骤。保护外部数字对象类型和未知字段策略；不得把 Unavailable 一概映射 Invalid。
 - [ ] 外部响应 schema 按具体对象/数组形状建立，允许现行已接受的扩展字段；无闭合契约的 provider body 保留严格 JSON 与业务解码，不能编造 required 字段放行。
 - [ ] 原生声明注册在任务 6 完成前仍由现有有效调用方使用；不在此任务先删 integration-contract 或伪装其已 WASM 化。
-- [ ] Mac 运行唯一单测入口；原功能测试只调整必要调用，不执行、不改分类。对插件文件只能报告源码检查，不能据此声称已编译。
+- [ ] Linux 运行唯一单测入口；原功能测试只调整必要调用，不执行、不改分类。对插件文件只能报告源码检查，不能据此声称已编译。
 
 ## 任务 4：迁移身份与持久化编码，删除 metadata-json
 
@@ -98,7 +98,7 @@
 - [ ] 替换原生静态实现标签时，不把它当作实际 WASM bytes 的身份证明。若对应 Factory 仍有有效消费者，其标签规则保留在所属边界直至任务 8 迁移完成，不保留 metadata-json 包依赖。
 - [ ] 迁移 Integration 描述符剩余摘要调用到其所属的、单一新记录规则；同步全部常量和 reader，不能用旧 fingerprint 别名兜底。未具备确认过的规则时停止删除任务。
 - [ ] 删除旧库三个编码策略、公共 fingerprint、无调用 integral 接口及仅维护这些接口的文件，清理 Cargo.lock/README/benchmark 接线。有效独立数值与失败断言保留原分类并适配。
-- [ ] 搜索旧包与旧接口，逐条确认无有效消费者。Mac 单测、独立事实/恢复审查通过后本地提交；未运行的插件功能验证单列缺证。
+- [ ] 搜索旧包与旧接口，逐条确认无有效消费者。Linux 单测、独立事实/恢复审查通过后本地提交；未运行的插件功能验证单列缺证。
 
 ## 任务 5：完成其余 Rust JSON 使用面的统一入口
 
@@ -111,7 +111,7 @@
 - [ ] 保持既有摘要的输入字节；若业务记录编码发生变化，回到任务 4 的差异确认，不将本任务作为“纯导入调整”通过。
 - [ ] Event、恢复记录和 JSONL 各选真实模块自测证明输入/输出和错误语义。日志仍不成为正式交易证据，失去诊断输出不改变业务结果。
 - [ ] 核对直接依赖和真实编解码位置，业务层不绕开公共入口。不为此新增检查脚本或擅自修改 quality-policy/CI；制度性门禁变更另行授权。
-- [ ] 每批 Mac 单测和影响范围审查后本地提交，最后核对全局记录边界清单。前端和 Python 不修改，不能宣称跨语言验收。
+- [ ] 每批 Linux 单测和影响范围审查后本地提交，最后核对全局记录边界清单。前端和 Python 不修改，不能宣称跨语言验收。
 
 ## 任务 6：定稿全插件 WIT 与宿主核验契约
 
@@ -137,7 +137,7 @@
 - [ ] 模块单测覆盖实际字节换标的/方向/数量/账户/client ID、错误作用域、不可读取资格、不匹配工件。拒绝时没有签名/发送效果。
 - [ ] 实现队列等待、网络、输出和取消预算；纯计算 world 仍拒任何外部导入。用明确端口事件证明取消，无 sleep 或真实网络测试。
 - [ ] journal 拥有已派发 pending。发送后 trap/超时保持 UNKNOWN；卸载停新单但保留取消、观察和对账接续，恢复必须重新核对同一冻结工件与原操作。
-- [ ] 缺证、损坏、取消、已确认与未知结果各有模块自测；所有恢复逻辑仍通过原有 owner。Mac 唯一单测与独立审查后本地提交。
+- [ ] 缺证、损坏、取消、已确认与未知结果各有模块自测；所有恢复逻辑仍通过原有 owner。Linux 唯一单测与独立审查后本地提交。
 
 ## 任务 8：迁移具体 WASM 插件和实际调用方
 
@@ -160,9 +160,9 @@
 - [ ] 核对任务 6 的逐能力映射全部闭合，任务 8 的实际工件与有效调用方已迁移；缺一项不执行目录删除。
 - [ ] 删除 Descriptor/Category/Registration/Factory 等旧接线、无人装配 AgentProvider 和无调用辅助函数；保留领域错误的正确归属和有效失败断言。
 - [ ] 检查跨目录源码、外层实现依赖、工件硬编码及历史 fallback；检查全部公开示例与 README 五章，纯文档链接人工核对。
-- [ ] 在 Mac 运行 `python3 scripts/unit_tests.py` 并保留原日志/退出码。只声明其实际验证范围；全插件证据不足时不得宣布总目标完成。
+- [ ] 在 Linux 运行 `python3 scripts/unit_tests.py` 并保留原日志/退出码。只声明其实际验证范围；全插件证据不足时不得宣布总目标完成。
 - [ ] 请求实现者之外的独立审查，修复并复验适用发现；本地提交。只有负责人明确要求推送时才推送并重新读取远端核实。
 
-## 当前设计任务的交付边界
+## 执行授权与证据边界
 
-本轮只交付设计与本计划：不添加依赖、schema、WIT 或实现，不升级版本，不改规范状态，不运行测试。所有 checkbox 是后续任务，不代表本轮工作进度或批准。细化的依赖/身份/WIT 设计任务可先完成并审查；受其约束的代码阶段必须等待对应设计决定与真实验证环境。
+实施授权来自负责人当前任务及后续明确答复，本文不是执行证据。负责人已批准 Linux 原生执行及固定 jsonschema 版本/宿主校验边界；具体身份/WIT 设计任务仍需先完成并审查，其代码阶段等待对应设计决定。不得把 checkbox 或文档状态当作编译、测试、工件验证或完整迁移通过。

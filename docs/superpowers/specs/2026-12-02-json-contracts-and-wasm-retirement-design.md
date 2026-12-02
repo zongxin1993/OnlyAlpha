@@ -1,6 +1,6 @@
 # JSON 契约统一与旧集成库清退设计
 
-状态：设计提案，供负责人确认；不表示架构决定已接受、代码已实现或验收已通过。
+状态：目标方向已由负责人确认并要求按计划推进；依赖版本与宿主校验边界已确认。具体身份和 I/O 接口差异按子任务确认，不表示代码已实现或验收已通过。
 
 本文落实当前会话确定的方向：业务 JSON Schema 统一放在 `contracts/`，Rust 工程使用唯一的公共 JSON 接口，采用标准校验器；插件统一以 WASM 承载，由 `wasm-host` 装载和执行。本文不是第二份验收 Authority。规范顺序仍为 [Constitution](../../../PROJECT_CONSTITUTION.md)、正式架构与契约、已接受 ADR、任务约定。
 
@@ -11,8 +11,8 @@
 - JSON 语法、结构、身份和业务合法性分开处理；插件声明、摘要及 schema 合法均不授予运行或交易权限。
 - Rust 原始 JSON 读写统一经过公共库；业务模块仍拥有领域构造、状态、关联、权限和恢复约束。
 - 不改变 L1 内置算子、L2 声明式因子及统一 Runtime 的交易语义，不恢复 Backend 或改动暂停中的 Frontend，不新增工程脚本。
-- 本次交付是设计和实施计划。后续源码实现限 Mac 原生环境，使用仓库已有 `python3 scripts/unit_tests.py`，不运行其他测试入口。文档工作只检查引用、规则和设计一致性。
-- Constitution Impact：NO。目标改变 ADR 0152 的 L4 子进程承载及相应工程指南，必须先完成架构决定审批；不得直接全局放开 WASI 或修改 Constitution。
+- 源码开发、编译和测试使用负责人确认的 Linux 原生环境，只运行仓库已有 `python3 scripts/unit_tests.py`，不运行其他测试入口。文档改动检查引用、规则和设计一致性。
+- Constitution Impact：NO。[ADR 0155](../../adr/0155-unified-json-schema-and-wasm-plugin-host.md) 记录已确认的目标边界，替代 ADR 0152 的 L4 子进程承载；不得直接全局放开 WASI 或修改 Constitution。
 
 ## 2. 现状与选择依据
 
@@ -71,7 +71,11 @@ TypeScript、Python 遵循同一契约，但无需依赖 Rust crate；本项目�
 
 `jsonschema` 默认存在 HTTP/file 引用解析能力；接入时必须关闭默认 features，并以仅内存的资源目录拒绝未装配引用。公开的 WASM 支持不等于本项目实际组件目标已编译通过。
 
-本提案未批准某个版本：曾检索到 0.64.0，但该精确版本文档无法完整读取，不能把 master 的 features/API 当成固定发行事实。实施任务首先提交一个确切版本及其官方发行源码、MSRV、features、传递依赖、许可和精确数字行为比较供确认；未完成不得改 Cargo.toml/Cargo.lock，也不得自行切换为另一实现。沿用现有 Serde 版本及 Rust 1.99.1、edition 2024，不以升级工具链解决准入问题。
+负责人已批准 `jsonschema = "=0.63.2"`（MIT，MSRV 1.85），关闭默认 features，仅启用 `arbitrary-precision`。固定发行包 SHA-256 为 `b0802aebc749a4ef12e76aee083622b100249be0dc6d2103d84bbb2f7936a1ae`，与 crates.io 稀疏索引一致；发行包的 VCS 提交为 `4e9ce220e6f0213bd05489663bbdc355037be6e6`。精确小数/大整数比较使用 jsonschema-value 的 BigInt/BigFraction/Decimal 路径，数值文本和指数仍必须受限；不能因为有 arbitrary-precision 就声称没有资源边界。
+
+`boon 0.6.1` 的数字比较存在统一 `as_f64()` 路径，因此不采用。jsonschema 的 serde_json 版本要求为 `1`，与仓库 `=1.0.154` 相容；传递依赖实际版本由 Cargo.lock 固定。沿用现有 Serde 版本、Rust 1.99.1 和 edition 2024。选型不等于编译或行为验证，不能自行升级工具链、换库或开启外部检索。
+
+固定版本的 wasm32 依赖声明包含 getrandom/wasm_js，不能直接放入零导入纯计算客体。负责人已确认：标准 schema 编译和校验在宿主执行；公共 JSON 库将校验器作为 native-only 的 `schema` feature，宿主默认启用，WASM 作者实现使用 `default-features = false`，仅复用严格解析/编码。guest 内部不声称已执行 schema 校验，正式输入输出由宿主按契约校验后交付。
 
 参考：[jsonschema](https://docs.rs/jsonschema/latest/jsonschema/)、[boon](https://github.com/santhosh-tekuri/boon)、[Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core)、[integer](https://json-schema.org/understanding-json-schema/reference/numeric)、[annotations](https://json-schema.org/understanding-json-schema/reference/annotations)。这些链接是选型依据，不是当前项目运行证据。
 
@@ -196,7 +200,7 @@ Funding 完整提供方记录的来源身份以本节新 encode 的字节相等�
 
 沿用 `tests/` 的功能测试归属，不为进入单测入口移动或改分类。新增真实库内模块单测放 `src/tests/`。独立审查必须核对正式事实、输入状态和错误关联。
 
-只有 Mac 原生 `python3 scripts/unit_tests.py` 获得执行授权。它不编译/执行全部 `plugs/`、WIT 客体工件或产品链路；没有这些证据时，不能宣布全插件 WASM 迁移完成。实际需要而尚未授权的证据应明确报告并等待对应范围授权，不通过改脚本或另建拓扑绕过。
+只有 Linux 原生 `python3 scripts/unit_tests.py` 获得测试执行授权。它不编译/执行全部 `plugs/`、WIT 客体工件或产品链路；没有这些证据时，不能宣布全插件 WASM 迁移完成。实际需要而尚未授权的证据应明确报告并等待对应范围授权，不通过改脚本或另建拓扑绕过。
 
 出现 Constitution 冲突、依赖精度无法证明、业务身份差异未确认、I/O/恢复契约缺失、不可逆外部操作关联不足时停止受影响实施。相同问题三次尝试未解决时按 AGENTS 停止，不更名或更换执行者重置次数。无关旧问题不扩入本任务。
 

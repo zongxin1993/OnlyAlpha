@@ -9,6 +9,8 @@
 
 > **部分替代：** [ADR 0154](0154-declarative-indicator-factors.md) 更新第 2.3 节、第 4.1 节和阶段 1 中的指标库归属。指标采用声明式因子，算子认证、双内核和统一 Runtime 的决定继续适用。
 
+> **承载安排部分替代：** [ADR 0155](0155-unified-json-schema-and-wasm-plugin-host.md) 将券商、数据源改为由 wasm-host 承载的 I/O WASM，替代 §2.5 和阶段 4 的独立子进程要求。纯计算 world 的零导入要求保留，I/O world 采用显式授权的宿主能力；目标接受不代表插件迁移已经完成。
+
 ---
 
 ## 1. 背景与动因

@@ -15,6 +15,8 @@
 
 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 仍要求 L4 券商和数据源插件使用版本化 IPC／gRPC 契约。实现新的进程边界时，由使用该边界的组件制定并验证协议。限权、UNKNOWN 状态和对账仍遵循各自的现行契约。
 
+本段的后续承载安排由 [ADR 0155](0155-unified-json-schema-and-wasm-plugin-host.md) 替代为受限 I/O WASM；Gateway v1 清退决定不变，不恢复该历史协议。
+
 ## 备选方案
 
 曾考虑迁移 v1 绑定至独立库。当前券商、行情插件及 Runtime 通过各自的公开接口装配，仓内没有使用该投影的生产接线。

@@ -6,6 +6,8 @@ atomic migration; this document does not claim that target paths or release guar
 
 ## Repository structure
 
+[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定新增薄 `crates/json`、在 `contracts/json/` 集中结构契约，并在有效消费者迁移后清退 `metadata-json` 与 `integration-contract`。全插件目标统一为由 `wasm-host` 承载的 WASM，I/O 能力由显式宿主端口授予。下列现有目录不代表上述迁移已经完成。
+
 ```text
 Cargo.toml / Cargo.lock                 one root workspace and development lock
 crates/                                 one directory per reusable Rust library
@@ -110,9 +112,11 @@ separate release units or external control APIs.
 
 API/control remains responsive during bounded execution load. Execution workers claim only work admitted to their exact
 implementation/Generation. Agent clients use the formal versioned API.
-External IO plugins (broker and data source, L4 in ADR 0152) run as explicitly managed subprocesses under versioned
-IPC contracts; process isolation alone is not authentication, authorization or a security sandbox.
-Native process spawning/supervision belongs in backend; the reusable libraries accept the supplied channel/lifecycle port.
+External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host
+through versioned WIT. The composition supplies actual I/O, credentials and durable-owner ports; pure computation
+plugins keep zero external imports. A loaded component or capability declaration is not execution authorization.
+Where another boundary genuinely requires a native child process, spawning/supervision belongs to its host;
+the following child-drain rules apply to those real children, not to a parallel broker/data-source subprocess backend.
 Checkpoint candidate reconstruction uses an explicit caller-supplied connector, not a hidden policy
 inside library adapters. Failed kill/wait retains the same child and capacity until a positive join; explicit drain recovers
 that owner without retrying work. New hosts bind their actual version and artifact bytes without rewriting immutable history.
