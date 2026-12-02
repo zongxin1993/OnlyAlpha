@@ -6,8 +6,10 @@ compile_error!("WASM 客体使用 onlyalpha-json 时必须关闭默认 schema fe
 pub use serde_json::{Map, Number, Value, json};
 mod encode;
 mod parse;
-pub use encode::encode;
-pub use parse::{parse, parse_value};
+pub use encode::{encode, encode_without_root_member};
+pub use parse::{
+    parse, parse_value, parse_value_with_work_limit, parse_with_work_limit, raw_object_fields,
+};
 #[cfg(all(feature = "schema", not(target_arch = "wasm32")))]
 mod schema;
 #[cfg(all(feature = "schema", not(target_arch = "wasm32")))]

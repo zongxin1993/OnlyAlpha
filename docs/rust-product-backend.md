@@ -54,7 +54,7 @@ upgrades, without old-version execution or schema fallbacks.
 
 产品宿主须通过 Application 调用各事实所有者，负责业务命令、存储、HTTP、安全、任务认领及生命周期。前端位于 `packages/frontend`，回测和其他交易模式通过 [Runtime](../crates/runtime/README.md) 装配。
 
-`crates/metadata-json/` owns the shared pure metadata identity codec. `crates/integration-contract/` owns provider-neutral public Type/Field/Probe declarations. Concrete plugins and Product depend on these pure libraries; neither library depends on Product, HTTP, PostgreSQL or provider implementations. They add no service or store.
+`crates/json/` provides strict JSON parsing, encoding, and schema validation. `crates/integration-contract/` owns the provider-neutral Type/Field/Probe declarations and their identity rules. Concrete plugins and Product use these libraries through their public interfaces.
 
 外部请求须使用正式会话、命令回执和 Source 授权。具体市场与券商由 `plugs/` 的适配器负责。
 

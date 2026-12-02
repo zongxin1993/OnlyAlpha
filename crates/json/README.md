@@ -14,9 +14,13 @@
 
 `parse_value` 复用严格解析，直接返回有界 JSON 值，适合调用方已保留原始响应的入口。`Document::raw_object_fields` 提供直接对象成员的 Serde 原始值借用，用于接入仍使用 `RawValue` 的已类型化接口。只保留数字字面量的读取入口可以仅用数值文本字节限额约束指数，Schema 目录编译和实例校验须指定指数绝对值上限，以约束后续算术。
 
+`parse_with_work_limit` 和 `parse_value_with_work_limit` 另设累计扫描预算，计入整份输入以及每个被访问节点的原字节数。`raw_object_fields` 也可直接读取已有 `RawValue` 的对象成员，保留字面量并拒绝重复的直接键。整个输入的结构和重复键由严格解析入口校验。
+
 入口为 [src/lib.rs](src/lib.rs)。`parse` 接收原始字节与 `JsonLimits`，返回不可变 `Document`。`raw()` 保留原文，`value()` 返回只读值，`object_fields()` 返回对象直接成员的原始字面量。重复键按解码后的名字比较，所有嵌套对象均检查。需要检查原始数字词法时，直接读取原文或成员字面量。
 
 `encode` 接收 JSON 值和限制，递归排序对象键，保持数组顺序，输出紧凑 UTF-8。失败不返回部分文档；该表示不自动成为任何业务身份。
+
+`encode_without_root_member` 接收 JSON 对象，按相同规则编码并略过指定的顶层成员。各项编码限额只计算保留的内容，嵌套同名成员照常编码。
 
 宿主 `SchemaCatalog::compile` 接收显式 `SchemaResource` 集合和 `SchemaLimits`，预编译固定目录。`validate` 只检查已有值的当前结构；`parse_and_validate` 先严格解析，再按调用方指定的精确 ID 校验。对象 schema 声明 Draft 2020-12；不自动下载缺失引用，不使用 latest，不填 default，不强制转换类型。已解析值的校验不能追溯此前被丢弃的重复键。
 

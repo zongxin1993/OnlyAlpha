@@ -17,9 +17,12 @@ use onlyalpha_domain::{
 use onlyalpha_integration_contract::{
     Category, Descriptor, Error,
     authoring::{PluginProjection, Registration, parse_configuration_object},
+    configuration_identity, probe_identity,
     source::*,
 };
+use onlyalpha_json::{JsonError, JsonLimits};
 use serde_json::{Value, json, value::RawValue};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const WORK: usize = 16 * 1024 * 1024;
@@ -54,7 +57,22 @@ fn configuration_source_error(error: Error) -> SourceError {
 }
 /// 新运行描述与旧 wheel 的 authoring 有不同实现、配置及探测身份。
 pub fn native_authoring(work: usize) -> Result<Registration, Error> {
-    let mut doc: Value = serde_json::from_str(crate::DAILY_DESCRIPTOR).map_err(|_| Error::Type)?;
+    let limits = JsonLimits {
+        max_input_bytes: work,
+        max_output_bytes: work,
+        max_depth: 64,
+        max_nodes: work,
+        max_object_members: work,
+        max_errors: 1,
+        max_number_bytes: work,
+        max_abs_exponent: Some(4096),
+    };
+    let json_error = |error| match error {
+        JsonError::ResourceLimit | JsonError::Unavailable => Error::Unavailable,
+        _ => Error::Type,
+    };
+    let mut doc = onlyalpha_json::parse_value(crate::DAILY_DESCRIPTOR.as_bytes(), &limits)
+        .map_err(json_error)?;
     doc["display_name"] = "Tushare 沪深股票历史日线".into();
     doc["description"] = "沪市或深市上市股票的封存日线。每个配置选择一个交易所。".into();
     let cfg = &mut doc["configuration_contract"];
@@ -63,29 +81,22 @@ pub fn native_authoring(work: usize) -> Result<Registration, Error> {
     fields.push(json!({"advanced":false,"default":"XSHG","description":"该配置的历史证券交易所",
         "display_name":"交易所","enum_values":["XSHE","XSHG"],"exclusive_minimum":false,"field_id":"venue",
         "maximum":null,"minimum":null,"required":false,"secret":false,"value_kind":"ENUM"}));
-    cfg.as_object_mut()
-        .ok_or(Error::Type)?
-        .remove("fingerprint");
-    cfg["fingerprint"] = onlyalpha_metadata_json::fingerprint(&cfg.to_string(), work)
-        .map_err(|_| Error::Type)?
-        .into();
+    cfg["fingerprint"] = configuration_identity(cfg, work)?.into();
     let probe = &mut doc["probe_contract"];
     probe["probe_version"] = 2.into();
     probe["configured_instruments"] =
         json!({"field_id":"venue","instruments":{"XSHG":"600000.XSHG","XSHE":"000001.XSHE"}});
     probe["default_probe_instrument"] = "600000.XSHG".into();
-    probe
-        .as_object_mut()
-        .ok_or(Error::Type)?
-        .remove("fingerprint");
-    probe["fingerprint"] = onlyalpha_metadata_json::fingerprint(&probe.to_string(), work)
-        .map_err(|_| Error::Probe)?
+    probe["fingerprint"] = probe_identity(probe, work)
+        .map_err(|error| if error == Error::Unavailable { error } else { Error::Probe })?
         .into();
     doc["public_api_version"] = "1.2".into();
     doc["implementation_id"] = "tushare-native".into();
     doc["implementation_version"] = env!("CARGO_PKG_VERSION").into();
     let capabilities =
         serde_json::from_value(doc["capabilities"].clone()).map_err(|_| Error::Type)?;
+    let bytes = onlyalpha_json::encode(&doc, &limits).map_err(json_error)?;
+    let document = std::str::from_utf8(&bytes).map_err(|_| Error::Unavailable)?;
     Registration::new(
         PluginProjection::new(
             Category::DataSource,
@@ -94,7 +105,7 @@ pub fn native_authoring(work: usize) -> Result<Registration, Error> {
             "1.2",
             capabilities,
         )?,
-        Descriptor::from_json(&doc.to_string(), work)?,
+        Descriptor::from_json(document, work)?,
         public_config,
     )
 }
@@ -158,11 +169,11 @@ impl DailyFactory {
         Ok(Self {
             descriptor: Descriptor::from_json(registration.descriptor().document().get(), WORK)
                 .map_err(|_| SourceError::Unavailable)?,
-            implementation: onlyalpha_metadata_json::fingerprint(
-                &json!({"implementation":NORMALIZER,"protocol":1}).to_string(),
-                WORK,
-            )
-            .map_err(|_| SourceError::Unavailable)?,
+            // 标识原生实现协议，真正的可执行工件由装配方绑定。
+            implementation: Sha256::digest(br#"{"implementation":"tushare.daily.native","protocol":1}"#)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
         })
     }
 }

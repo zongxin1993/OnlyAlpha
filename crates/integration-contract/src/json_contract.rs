@@ -1,6 +1,6 @@
 use crate::Error;
 use onlyalpha_json::{
-    Document, JsonError, JsonLimits, SchemaCatalog, SchemaLimits, SchemaResource,
+    Document, JsonError, JsonLimits, SchemaCatalog, SchemaLimits, SchemaResource, Value,
 };
 use std::sync::OnceLock;
 
@@ -44,12 +44,23 @@ const SCHEMA_LIMITS: SchemaLimits = SchemaLimits {
 static CATALOG: OnceLock<Result<SchemaCatalog, JsonError>> = OnceLock::new();
 
 pub(super) fn manifest(input: &str, work: usize) -> Result<Document, Error> {
+    let schema_limits = limits(work);
+    let read_limits = JsonLimits {
+        max_abs_exponent: None,
+        ..schema_limits.clone()
+    };
+    let document = onlyalpha_json::parse_with_work_limit(input.as_bytes(), &read_limits, work)
+        .map_err(|error| parse_error(error, Error::Type))?;
+    // 声明准入先核对原 SPI 的二进制浮点边界，再进入 Schema 的精确数值计算。
+    if has_nonfinite_decimal(document.value()) {
+        return Err(Error::Type);
+    }
     let catalog = CATALOG
         .get_or_init(|| SchemaCatalog::compile(&RESOURCES, &SCHEMA_LIMITS))
         .as_ref()
         .map_err(|_| Error::Unavailable)?;
     catalog
-        .parse_and_validate(MANIFEST_ID, input.as_bytes(), &limits(work))
+        .validate(MANIFEST_ID, document.value(), &schema_limits)
         .map_err(|error| {
             if let JsonError::SchemaViolation { issues, .. } = &error {
                 match issues
@@ -62,7 +73,19 @@ pub(super) fn manifest(input: &str, work: usize) -> Result<Document, Error> {
                 }
             }
             parse_error(error, Error::Type)
-        })
+        })?;
+    Ok(document)
+}
+
+fn has_nonfinite_decimal(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => {
+            n.as_str().contains(['.', 'e', 'E']) && n.as_f64().is_none_or(|n| !n.is_finite())
+        }
+        Value::Array(items) => items.iter().any(has_nonfinite_decimal),
+        Value::Object(fields) => fields.values().any(has_nonfinite_decimal),
+        _ => false,
+    }
 }
 
 pub(super) fn parse_error(error: JsonError, invalid: Error) -> Error {

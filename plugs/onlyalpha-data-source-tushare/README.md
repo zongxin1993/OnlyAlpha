@@ -14,10 +14,10 @@ Domain 提供冻结 Asia/Shanghai 时区、日历和金融值；CN A 股插件�
 
 响应先按严格 JSON 读取并核对服务商状态码。成功数据通过[表格 Schema](../../contracts/json/plugin/tushare-table.schema.json)检查字段与行结构，列宽由表格解码器核对。原始响应继续用于证据，凭据回显检查在响应交付前执行。
 
-- [daily_authoring](src/lib.rs) 保留原配置和 descriptor 身份；声明不能证明运行安装。
+- [daily_authoring](src/lib.rs) 提供原配置字段和 Integration v2 声明摘要。DailyFactory 的实现标签标识原生协议，运行工件由装配方独立绑定。
 - [native_authoring、DailyFactory 和 history_identity](src/source.rs) 描述沪深上市股票数据源，每份配置选择 XSHG 或 XSHE。通过 HistoricalDays 的公开查询、逐项获取和纯回放接口返回原始响应、冻结日历、日线及复权依据。收盘完整性由正式历史存储验证。基金分类与北交所 Session 制度超出当前正式数据源的支持范围。
 - [HttpTransport::new](src/http.rs) 接受显式 Secret 明文借用与 Trust，内部以 Zeroizing 持有，不实现 Debug/序列化。所有错误只暴露固定错误码；HTTP 权限错误和响应结构错误分别拒绝。`Table::decode` 保留 JSON 数字的十进制原文，检查重复字段、宽度和上限。
-- [DailyClient / DailyRequest](src/daily.rs) 接受来源、Instrument、有限冻结 Calendar、半开 UTC 区间、Equity/ETF 和 `none/qfq/hfq`。所有公开异步操作从进入到 post、解码、归一化、Domain 构造、Cache 操作及最终成功出口共享同一个绝对预算；同步结果全部构造完成后再次采样单调时钟，预算耗尽不得返回成功。取消通过丢弃原 Future 传播。返回 canonical Bar 和精确 Query/响应证据，不代表已持久化或完整无缺口。发布前必须由产品的唯一 Recorder 持久化原始证据和对应事实。
+- [DailyClient / DailyRequest](src/daily.rs) 接受来源、Instrument、有限冻结 Calendar、半开 UTC 区间、Equity/ETF 和 `none/qfq/hfq`。缓存键按这份类型化记录的紧凑 UTF-8 字节计算 SHA-256。所有公开异步操作从进入到 post、解码、归一化、Domain 构造、Cache 操作及最终成功出口共享同一个绝对预算；同步结果全部构造完成后再次采样单调时钟，预算耗尽不得返回成功。取消通过丢弃原 Future 传播。返回 canonical Bar 和精确 Query/响应证据，不代表已持久化或完整无缺口。发布前必须由产品的唯一 Recorder 持久化原始证据和对应事实。
 - `DailyClient::calendar` 用 `trade_cal` 的每个日期冻结有限日历；调用方提供显式版本的开收盘 Session 模板。缺失、错误交易所、冲突日期拒绝。BSE 采用官方说明中的 SSE 交易日历。`securities` 返回 `SecuritiesResult`，保留完整原始 `evidence`，另以 `rows` 按请求交易所的 SH/SZ/BJ 明确筛选。股票结果标记 `ListedEquities`；`Asset::Etf` 的 `fund_basic(market=E)` 结果仅标记 `ListedFundCandidates`，包含 ETF、LOF 等场内基金候选，不能当作已确认的 ETF 分类或指定交易所 ETF 全集。当前证券名不能代替历史 ST/停牌事实。ETF 当前只支持原始日线。
 - `Cache` 是显式注入的观察复用接口，保存完整原始响应包；不能直接写产品存储或建立第二套交易事实。`cache_only` 缺失直接失败且不创建网络请求；命中重放同一校验，不接受注入的 canonical 价格。同步 Cache 端口要求 Host 提供有界实现；本库不声称能抢占任意阻塞的 Cache 调用。
 - [mapping::ashare_reference](src/mapping.rs) 必须输入已明确拼接的历史 ST、停牌、前收盘、有效区间及版本，输出 CN 插件的 `Reference`。不猜测、不从当前名字推导。

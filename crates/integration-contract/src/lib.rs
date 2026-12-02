@@ -1,8 +1,9 @@
 //! Pure provider-neutral public Integration declarations; no runtime admission.
 use bigdecimal::BigDecimal;
-use onlyalpha_metadata_json as metadata;
+use onlyalpha_json::Value;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 mod json_contract;
@@ -30,12 +31,6 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-fn metadata_error(error: metadata::Error) -> Error {
-    match error {
-        metadata::Error::Invalid => Error::Type,
-        metadata::Error::Unavailable => Error::Unavailable,
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IntegrationTypeId(String);
 impl IntegrationTypeId {
@@ -102,7 +97,8 @@ fn nonblank(value: &str) -> bool {
 }
 type Fields<'a> = BTreeMap<String, &'a RawValue>;
 fn object(raw: &RawValue) -> Result<Fields<'_>, Error> {
-    metadata::object_fields(raw.get()).map_err(metadata_error)
+    onlyalpha_json::raw_object_fields(raw)
+        .map_err(|error| json_contract::parse_error(error, Error::Type))
 }
 fn read<'a, T: Deserialize<'a>>(fields: &Fields<'a>, key: &str) -> Result<T, Error> {
     serde_json::from_str(fields.get(key).ok_or(Error::Type)?.get()).map_err(|_| Error::Type)
@@ -117,15 +113,50 @@ fn closed(fields: &Fields<'_>, keys: &[&str]) -> Result<(), Error> {
 fn sorted<T: Ord>(values: &[T]) -> bool {
     values.windows(2).all(|pair| pair[0] < pair[1])
 }
-fn component(fields: &Fields<'_>, work: usize) -> Result<String, Error> {
-    let declared: String = read(fields, "fingerprint")?;
-    let content: BTreeMap<_, _> = fields
+fn declaration_digest(
+    domain: &[u8],
+    record: &Value,
+    work: usize,
+    excluded_root_member: Option<&str>,
+) -> Result<String, Error> {
+    let limits = json_contract::limits(work);
+    let bytes = match excluded_root_member {
+        Some(member) => onlyalpha_json::encode_without_root_member(record, member, &limits),
+        None => onlyalpha_json::encode(record, &limits),
+    }
+    .map_err(|error| json_contract::parse_error(error, Error::Type))?;
+    Ok(Sha256::new()
+        .chain_update(domain)
+        .chain_update(bytes)
+        .finalize()
         .iter()
-        .filter(|(key, _)| key.as_str() != "fingerprint")
-        .collect();
-    let raw = serde_json::to_string(&content).map_err(|_| Error::Type)?;
-    let actual = metadata::fingerprint(&raw, work).map_err(metadata_error)?;
-    if actual != declared {
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// 计算配置声明的 v2 摘要，按约定排除对象中的 fingerprint 成员。
+/// 对完整声明的结构和业务校验由 Descriptor::from_json 执行。
+pub fn configuration_identity(record: &Value, work: usize) -> Result<String, Error> {
+    declaration_digest(
+        b"onlyalpha.integration.configuration.v2\0",
+        record,
+        work,
+        Some("fingerprint"),
+    )
+}
+
+/// 计算 Probe 声明的 v2 摘要，按约定排除对象中的 fingerprint 成员。
+pub fn probe_identity(record: &Value, work: usize) -> Result<String, Error> {
+    declaration_digest(
+        b"onlyalpha.integration.probe.v2\0",
+        record,
+        work,
+        Some("fingerprint"),
+    )
+}
+
+fn verify_component(record: &Value, actual: String) -> Result<String, Error> {
+    if record["fingerprint"].as_str() != Some(actual.as_str()) {
         Err(Error::Type)
     } else {
         Ok(actual)
@@ -329,7 +360,12 @@ pub struct Probe {
     fingerprint: String,
 }
 impl Probe {
-    fn restore(raw: &RawValue, work: usize, definitions: &[Field]) -> Result<Self, Error> {
+    fn restore(
+        raw: &RawValue,
+        record: &Value,
+        work: usize,
+        definitions: &[Field],
+    ) -> Result<Self, Error> {
         let fields = object(raw)?;
         let version: u32 = read(&fields, "probe_version")?;
         let mut keys = vec![
@@ -395,7 +431,7 @@ impl Probe {
             configured_defaults,
             default_instrument,
             user_selectable,
-            fingerprint: component(&fields, work)?,
+            fingerprint: verify_component(record, probe_identity(record, work)?)?,
         })
     }
     pub fn configuration_field(&self) -> Option<&str> {
@@ -454,7 +490,6 @@ pub struct Descriptor {
 }
 impl Descriptor {
     pub fn from_json(input: &str, work: usize) -> Result<Self, Error> {
-        let fingerprint = metadata::fingerprint(input, work).map_err(metadata_error)?;
         let parsed = json_contract::manifest(input, work)?;
         let document = RawValue::from_string(input.into()).map_err(|_| Error::Type)?;
         let fields = parsed.raw_object_fields().map_err(|_| Error::Type)?;
@@ -504,13 +539,21 @@ impl Descriptor {
         if !definitions.windows(2).all(|pair| pair[0].id < pair[1].id) {
             return Err(Error::Configuration);
         }
-        let configuration_fingerprint = component(&contract, work)?;
+        let configuration = &parsed.value()["configuration_contract"];
+        let configuration_fingerprint =
+            verify_component(configuration, configuration_identity(configuration, work)?)?;
         let probe_raw = *fields.get("probe_contract").ok_or(Error::Type)?;
         let probe = if probe_raw.get() == "null" {
             None
         } else {
             Some(
-                Probe::restore(probe_raw, work, &definitions).map_err(|error| {
+                Probe::restore(
+                    probe_raw,
+                    &parsed.value()["probe_contract"],
+                    work,
+                    &definitions,
+                )
+                .map_err(|error| {
                     if error == Error::Unavailable {
                         error
                     } else {
@@ -526,6 +569,12 @@ impl Descriptor {
         {
             return Err(Error::Probe);
         }
+        let fingerprint = declaration_digest(
+            b"onlyalpha.integration.descriptor.v2\0",
+            parsed.value(),
+            work,
+            None,
+        )?;
         Ok(Self {
             document,
             id,

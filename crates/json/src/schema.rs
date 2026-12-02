@@ -219,7 +219,7 @@ impl SchemaCatalog {
 
     pub fn validate(&self, id: &str, value: &Value, limits: &JsonLimits) -> Result<(), JsonError> {
         let validator = self.validators.get(id).ok_or(JsonError::SchemaMissing)?;
-        crate::parse::check_value(value, limits)?;
+        crate::parse::check_value(value, limits, None)?;
         crate::encode::check_input_size(value, limits.max_input_bytes)?;
         Self::validate_instance(validator, value, limits)
     }

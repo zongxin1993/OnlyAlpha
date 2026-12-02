@@ -19,3 +19,6 @@ serde_json = { version = "=1.0.154", default-features = false, features = ["std"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 jsonschema = { version = "=0.63.2", default-features = false, features = ["arbitrary-precision"], optional = true }
+
+[dev-dependencies]
+sha2 = { version = "=0.11.1", default-features = false }

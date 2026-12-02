@@ -16,7 +16,6 @@ workspace = true
 onlyalpha-broker = { path = "../../crates/broker" }
 onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-integration-contract = { path = "../../crates/integration-contract" }
-onlyalpha-metadata-json = { path = "../../crates/metadata-json" }
 onlyalpha-json = { path = "../../crates/json", default-features = false }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
