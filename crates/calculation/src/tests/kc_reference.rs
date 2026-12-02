@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::BTreeSet;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::{Map, Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
 use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, row, rows};
@@ -27,12 +28,12 @@ const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/kc/output
 const FIELDS: &[&str] = &["high", "low", "close"];
 
 fn bind(
-    ema: Option<Value>,
-    atr: Option<Value>,
-    multiplier: Option<Value>,
+    ema: Option<FactorParameter>,
+    atr: Option<FactorParameter>,
+    multiplier: Option<FactorParameter>,
 ) -> crate::Result<BoundFactorGroup> {
     let group = FactorGroup::from_json("kc.group.json", GROUP, &MEMBERS)?;
-    let parameters: Map<_, _> = [
+    let parameters: _ = [
         ("ema_period", ema),
         ("atr_period", atr),
         ("multiplier", multiplier),
@@ -40,17 +41,10 @@ fn bind(
     .into_iter()
     .filter_map(|(name, value)| Some((name.to_owned(), value?)))
     .collect();
-    let mut request =
-        json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"kc"});
-    if !parameters.is_empty() {
-        request["parameters"] = Value::Object(parameters);
-    }
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "kc");
+    let request = request.with_parameters(parameters);
     let allowed: BTreeSet<_> = FIELDS.iter().copied().map(str::to_owned).collect();
-    group.bind_with_dependencies(
-        &request.to_string(),
-        &[("trange.json", TRANGE)],
-        Some(&allowed),
-    )
+    group.bind_with_dependencies(&request, &[("trange.json", TRANGE)], Some(&allowed))
 }
 
 fn expected(input: &Inputs, ema: usize, atr: usize, multiplier: &Decimal) -> [Vec<Cell>; 3] {
@@ -141,9 +135,9 @@ fn check_reference_cases(selected: impl Fn(&str) -> bool) {
             assert_eq!(float.abs().to_bits(), expected_bits, "{id}");
         }
         let bound = bind(
-            ema.map(Value::from),
-            atr.map(Value::from),
-            (multiplier != "-").then(|| Value::from(multiplier)),
+            ema.map(|period| Integer(period as u64)),
+            atr.map(|period| Integer(period as u64)),
+            (multiplier != "-").then(|| ExactDecimal(multiplier.parse().unwrap())),
         );
         if fields[1] == "BadParam" {
             assert!(bound.is_err(), "{id}");
@@ -248,8 +242,18 @@ fn keltner_channels_accept_the_maximum_atr_period() {
 #[test]
 fn keltner_channels_bind_default_and_overridden_parameters() {
     let defaults = bind(None, None, None).unwrap();
-    let explicit = bind(Some(20.into()), Some(10.into()), Some("2".into())).unwrap();
-    let override_group = bind(Some(3.into()), Some(2.into()), Some("-2".into())).unwrap();
+    let explicit = bind(
+        Some(Integer(20)),
+        Some(Integer(10)),
+        Some(ExactDecimal("2".parse().unwrap())),
+    )
+    .unwrap();
+    let override_group = bind(
+        Some(Integer(3)),
+        Some(Integer(2)),
+        Some(ExactDecimal("-2".parse().unwrap())),
+    )
+    .unwrap();
     for ((default, explicit), changed) in defaults
         .members()
         .iter()
@@ -268,6 +272,6 @@ fn keltner_channels_bind_default_and_overridden_parameters() {
                 .is_err()
         );
     }
-    assert!(bind(Some(json!(2.5)), None, None).is_err());
-    assert!(bind(None, None, Some(json!(2))).is_err());
+    assert!(bind(Some(ExactDecimal("2.5".parse().unwrap())), None, None).is_err());
+    assert!(bind(None, None, Some(Integer(2))).is_err());
 }

@@ -24,7 +24,7 @@ numeric / value / base 提供精确数值和金融值；identifiers / enums / er
 
 [`OnlyDecimal::to_bounded_plain_string`](src/numeric.rs) 按调用方给出的精度和小数位上限生成规范十进制文本，去掉无意义的小数尾零，将负零表示为 `0`。超界时返回 `None`。
 
-`OnlyBar::from_json` 严格读取 [Bar v1 结构](../../contracts/json/domain/bar.schema.json)，宿主在领域构造前校验结构。`OnlyBar::to_json` 输出排序紧凑 UTF-8，数值继续沿用精确整数和十进制字符串。两者对输入或输出采用 8 MiB 字节上限，并限制深度、节点、对象成员和数字字面量。读取成功的 Bar 可在相同限额下写出。`OnlyBar::to_record_with_limits` 接收调用方的 `JsonLimits`，返回满足对应编码限额的 `Value`，适合组合事件等更大的记录。资源超限返回 `Serialization`，消息为 `JSON_RESOURCE_LIMIT`。
+[`OnlyBar`](src/market.rs) 通过 `new` 和 `from_record` 校验价格、数量、时间和 Bar 语义。记录保留精确整数及十进制字符串。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 

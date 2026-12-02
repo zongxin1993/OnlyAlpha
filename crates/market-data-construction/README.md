@@ -33,7 +33,7 @@ pub use manager::*;
 
 ## 状态与生命周期
 
-管理器保持唯一可变所有者，显式注册和取消；capture_checkpoint / restore_checkpoint 校验状态。缺失与不完整策略来自明确配方，错误由 OnlyConstructionError 返回，外部保存检查点。
+管理器保持唯一可变所有者，支持显式注册和取消。`capture_checkpoint` 生成由调用方保存的记录，`restore_checkpoint` 成功后替换实例状态。组合恢复可先调用 [`prepare_restore`](src/manager.rs) 核对作用域、注册、计划和 lane 记录，再通过 `OnlyConstructionRestore::into_manager` 创建独立候选并恢复算法状态。预检阶段不调用工厂或执行器。缺失与不完整策略来自明确配方，错误通过 `OnlyConstructionError` 返回。
 
 ## 使用与验证
 

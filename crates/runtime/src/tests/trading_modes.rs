@@ -482,7 +482,7 @@ fn verify_group_mode_resume<P, E: ExecutionPort>(
 fn standard_mode_tasks_run_the_frozen_macd_group_and_restore_continuous_tasks() {
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let group = group(
-        json!({"fast_period": 2, "slow_period": 3, "signal_period": 1}),
+        &[("fast_period", 2), ("slow_period", 3), ("signal_period", 1)],
         "1",
     );
     let ordered_factors = || NamedFactorExpr::from_group(&group).unwrap();

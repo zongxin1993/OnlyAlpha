@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::collections::BTreeSet;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::json;
 
 use crate::factor_expr::{BoundFactorGroup, FactorAsset, FactorGroup};
 use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, rows};
@@ -22,13 +23,14 @@ const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/aroon/cases
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/aroon/outputs.tsv");
 
 fn bind_group(fields: &BTreeSet<String>, period: Option<i32>) -> crate::Result<BoundFactorGroup> {
-    let mut request =
-        json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"aroon"});
+    let mut request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "aroon");
     if let Some(p) = period {
-        request["parameters"] = json!({"period": p});
+        request
+            .parameters
+            .insert("period".into(), Integer(u64::try_from(p).unwrap()));
     }
     FactorGroup::from_json("aroon.group.json", GROUP, &MEMBERS)?.bind_with_dependencies(
-        &request.to_string(),
+        &request,
         &[],
         Some(fields),
     )
@@ -81,11 +83,14 @@ fn check_cases(maximum: bool) {
         let p = p.parse::<i32>().unwrap();
         let param = (p != i32::MIN).then_some(p);
         let group = bind_group(&fields, param);
-        let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"aroonosc"});
+        let mut request =
+            FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "aroonosc");
         if let Some(p) = param {
-            request["parameters"] = json!({"period": p});
+            request
+                .parameters
+                .insert("period".into(), Integer(u64::try_from(p).unwrap()));
         }
-        let bound_osc = osc.bind_with_allowed_fields(&request.to_string(), &[], &fields);
+        let bound_osc = osc.bind_with_allowed_fields(&request, &[], &fields);
         if lookback == "Err(BadParam)" {
             assert!(group.is_err() && bound_osc.is_err(), "{id}");
             assert_eq!([down, up, osc_values], ["BadParam"; 3]);

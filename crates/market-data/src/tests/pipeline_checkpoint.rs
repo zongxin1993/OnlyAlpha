@@ -11,7 +11,7 @@ use onlyalpha_domain::{
 };
 use onlyalpha_json::{JsonError, Number, encode};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const SOURCE: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const ARTIFACT: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -40,22 +40,31 @@ fn bar_fixture() -> Value {
         .clone()
 }
 
-struct CaptureObserver(Arc<AtomicUsize>);
+#[derive(Default)]
+struct ConstructionObserver {
+    creates: AtomicUsize,
+    factory_failed: AtomicBool,
+    captures: Arc<AtomicUsize>,
+}
 
 struct ObservedExecutor {
     target: OnlyBarType,
     captures: Arc<AtomicUsize>,
 }
 
-impl OnlyConstructionFactory for CaptureObserver {
+impl OnlyConstructionFactory for ConstructionObserver {
     fn create(
         &self,
         edge: &OnlyConstructionEdge,
         _: Arc<OnlyTradingCalendar>,
     ) -> OnlyConstructionResult<Box<dyn OnlyConstructionExecutor>> {
+        self.creates.fetch_add(1, Ordering::Relaxed);
+        if self.factory_failed.load(Ordering::Relaxed) {
+            return Err(OnlyConstructionError::Unavailable);
+        }
         Ok(Box::new(ObservedExecutor {
             target: edge.target().clone(),
-            captures: self.0.clone(),
+            captures: self.captures.clone(),
         }))
     }
 }
@@ -78,15 +87,19 @@ impl OnlyConstructionExecutor for ObservedExecutor {
         Ok(Value::Null)
     }
 
-    fn restore_checkpoint(&mut self, _: &Value) -> OnlyConstructionResult<()> {
-        Err(OnlyConstructionError::Unavailable)
+    fn restore_checkpoint(&mut self, record: &Value) -> OnlyConstructionResult<()> {
+        if record.is_null() {
+            Ok(())
+        } else {
+            Err(OnlyConstructionError::Unavailable)
+        }
     }
 }
 
 fn observed_source(
     kind: &OnlyBarType,
     calendar: Arc<OnlyTradingCalendar>,
-    captures: Arc<AtomicUsize>,
+    observer: Arc<ConstructionObserver>,
 ) -> SourceProgram {
     const OBSERVED_ALGORITHM: &str = "CAPTURE_OBSERVER";
     let instrument: OnlyInstrumentId = "600001.XSHG".parse().unwrap();
@@ -107,16 +120,15 @@ fn observed_source(
     let graph = OnlyConstructionGraph::new(vec![root], vec![edge]).unwrap();
     let mut registry = OnlyConstructionRegistry::default();
     registry
-        .register(
-            OBSERVED_ALGORITHM,
-            1u32.into(),
-            Arc::new(CaptureObserver(captures)),
-        )
+        .register(OBSERVED_ALGORITHM, 1u32.into(), observer)
         .unwrap();
     SourceProgram::new(ARTIFACT, calendar, Arc::new(registry), ARTIFACT, graph).unwrap()
 }
 
-fn program(slots: Vec<CalculationSlot>, captures: Option<Arc<AtomicUsize>>) -> PipelineProgram {
+fn program(
+    slots: Vec<CalculationSlot>,
+    observer: Option<Arc<ConstructionObserver>>,
+) -> PipelineProgram {
     let bar = OnlyBar::from_record(&bar_fixture()).unwrap();
     let kind = bar.bar_type().clone();
     let graph =
@@ -156,8 +168,8 @@ fn program(slots: Vec<CalculationSlot>, captures: Option<Arc<AtomicUsize>>) -> P
     )
     .unwrap();
     let mut sources = vec![source];
-    if let Some(captures) = captures {
-        sources.push(observed_source(&kind, calendar, captures));
+    if let Some(observer) = observer {
+        sources.push(observed_source(&kind, calendar, observer));
     }
     let subscription = OnlyBarSubscription::new(
         "sub",
@@ -290,7 +302,7 @@ fn active_pipeline() -> MarketDataPipeline<Port, Consumer> {
 }
 
 fn active_pipeline_with_observer(
-    captures: Option<Arc<AtomicUsize>>,
+    observer: Option<Arc<ConstructionObserver>>,
 ) -> MarketDataPipeline<Port, Consumer> {
     let kind = OnlyBar::from_record(&bar_fixture())
         .unwrap()
@@ -314,7 +326,7 @@ fn active_pipeline_with_observer(
         dependencies: vec![],
     };
     MarketDataPipeline::new(
-        program(vec![slot.clone()], captures),
+        program(vec![slot.clone()], observer),
         Port::new(slot),
         Consumer,
     )
@@ -395,7 +407,7 @@ fn v3_round_trips_active_calculation_state_and_preserves_canonical_bytes() {
 }
 
 #[test]
-fn v3_rejects_unbound_noncanonical_and_bad_bar_records_without_installing_state() {
+fn v3_rejects_unbound_and_noncanonical_records_without_installing_state() {
     let mut pipeline = active_pipeline();
     pipeline.process(&input(1)).unwrap();
     let checkpoint = pipeline.capture_checkpoint().unwrap();
@@ -425,20 +437,6 @@ fn v3_rejects_unbound_noncanonical_and_bad_bar_records_without_installing_state(
         assert_eq!(pipeline.capture_checkpoint().unwrap(), checkpoint);
     }
 
-    let mut malformed = checkpoint.clone();
-    malformed["last_inputs"][0][1]
-        .as_object_mut()
-        .unwrap()
-        .remove("open");
-    refresh_bindings(&mut malformed);
-    let bytes = serde_json::to_vec(&malformed).unwrap();
-    assert!(
-        matches!(wire::parse_checkpoint(&bytes, &wire::CHECKPOINT_LIMITS), Err(JsonError::SchemaViolation { issues, .. })
-        if issues.iter().any(|issue| issue.instance_path.starts_with("/last_inputs/0/1")))
-    );
-    assert_eq!(restore(&mut pipeline, &malformed), Err(bad()));
-    assert_eq!(pipeline.capture_checkpoint().unwrap(), checkpoint);
-
     let mut foreign = checkpoint.clone();
     foreign["program_fingerprint"] = json!(SOURCE);
     refresh_bindings(&mut foreign);
@@ -448,6 +446,74 @@ fn v3_rejects_unbound_noncanonical_and_bad_bar_records_without_installing_state(
     refresh_bindings(&mut missing);
     assert_eq!(restore(&mut pipeline, &missing), Err(bad()));
     assert_eq!(pipeline.capture_checkpoint().unwrap(), checkpoint);
+}
+
+#[test]
+fn invalid_records_are_rejected_before_constructing_recovery_candidates() {
+    let observer = Arc::new(ConstructionObserver::default());
+    let mut pipeline = active_pipeline_with_observer(Some(observer.clone()));
+    pipeline.process(&input(1)).unwrap();
+    let checkpoint = pipeline.capture_checkpoint().unwrap();
+    let creations = observer.creates.load(Ordering::Relaxed);
+    restore(&mut pipeline, &checkpoint).unwrap();
+    assert!(observer.creates.load(Ordering::Relaxed) > creations);
+    pipeline.process(&input(2)).unwrap();
+    let before = pipeline.capture_checkpoint().unwrap();
+    let creations = observer.creates.load(Ordering::Relaxed);
+
+    let mut malformed_bar = checkpoint.clone();
+    malformed_bar["last_inputs"][0][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("open")
+        .unwrap();
+    let mut foreign_input = checkpoint.clone();
+    foreign_input["expected"][0][1]["input_digest"] = json!(SOURCE);
+    let mut malformed_manager = checkpoint.clone();
+    malformed_manager["managers"][0][1] = Value::Null;
+    let mut incomplete_manager = checkpoint.clone();
+    incomplete_manager["managers"][1][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("schema_version")
+        .unwrap();
+    let mut foreign_manager = checkpoint.clone();
+    foreign_manager["managers"][1][1]["source_binding_identity"] = json!("foreign");
+    let mut duplicate_manager = checkpoint;
+    let manager = duplicate_manager["managers"][0].clone();
+    duplicate_manager["managers"]
+        .as_array_mut()
+        .unwrap()
+        .push(manager);
+    for mut invalid in [
+        malformed_bar,
+        foreign_input,
+        malformed_manager,
+        incomplete_manager,
+        foreign_manager,
+        duplicate_manager,
+    ] {
+        refresh_bindings(&mut invalid);
+        assert_eq!(restore(&mut pipeline, &invalid), Err(bad()));
+        assert_eq!(observer.creates.load(Ordering::Relaxed), creations);
+        assert_eq!(pipeline.capture_checkpoint().unwrap(), before);
+    }
+
+    let mut invalid_executor = before.clone();
+    let executor = &mut invalid_executor["managers"][1][1]["lanes"][0]["executor_state"];
+    assert!(executor.is_null());
+    *executor = json!(true);
+    refresh_bindings(&mut invalid_executor);
+    assert_eq!(restore(&mut pipeline, &invalid_executor), Err(bad()));
+    assert!(observer.creates.load(Ordering::Relaxed) > creations);
+    assert_eq!(pipeline.capture_checkpoint().unwrap(), before);
+
+    observer.factory_failed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        restore(&mut pipeline, &before),
+        Err(PipelineError::Configuration)
+    );
+    assert_eq!(pipeline.capture_checkpoint().unwrap(), before);
 }
 
 #[test]
@@ -533,7 +599,7 @@ fn checkpoint_wire_and_component_budgets_have_adjacent_boundaries() {
     refresh_bindings(&mut oversized);
     let raw = oversized.to_string();
     assert!(matches!(
-        wire::parse_checkpoint(raw.as_bytes(), &wire::CHECKPOINT_LIMITS),
+        onlyalpha_json::parse(raw.as_bytes(), &wire::CHECKPOINT_LIMITS),
         Err(JsonError::ResourceLimit)
     ));
     fresh.calculations.extra = oversized["calculations"][1].clone();
@@ -542,11 +608,11 @@ fn checkpoint_wire_and_component_budgets_have_adjacent_boundaries() {
 
 #[test]
 fn capture_stops_before_later_manager_when_component_budget_is_exhausted() {
-    let captures = Arc::new(AtomicUsize::new(0));
-    let mut pipeline = active_pipeline_with_observer(Some(captures.clone()));
+    let observer = Arc::new(ConstructionObserver::default());
+    let mut pipeline = active_pipeline_with_observer(Some(observer.clone()));
     pipeline.calculations.extra = json!("x".repeat(4096));
     let checkpoint = pipeline.capture_checkpoint().unwrap();
-    assert_eq!(captures.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.captures.load(Ordering::Relaxed), 1);
 
     let port = checkpoint["calculations"].to_string().len();
     let managers = checkpoint["managers"].as_array().unwrap();
@@ -564,6 +630,6 @@ fn capture_stops_before_later_manager_when_component_budget_is_exhausted() {
             .all(|size| size <= limits.max_output_bytes)
     );
     assert_eq!(pipeline.capture_bounded(&limits), Err(bad()));
-    assert_eq!(captures.load(Ordering::Relaxed), 1);
+    assert_eq!(observer.captures.load(Ordering::Relaxed), 1);
     assert!(pipeline.is_failed());
 }

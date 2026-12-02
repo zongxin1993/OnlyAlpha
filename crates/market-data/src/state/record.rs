@@ -18,12 +18,9 @@ use std::{
     sync::Arc,
 };
 
-#[path = "snapshot_json.rs"]
-mod snapshot_json;
-
 #[cfg(test)]
-#[path = "../tests/snapshot_json.rs"]
-mod snapshot_json_tests;
+#[path = "../tests/snapshot_record.rs"]
+mod snapshot_record_tests;
 
 fn invalid(message: impl ToString) -> OnlyMarketDataStateError {
     OnlyMarketDataStateError::Record(message.to_string())
@@ -215,11 +212,5 @@ impl OnlyMarketDataSnapshot {
         };
         result.validate().map_err(invalid)?;
         Ok(result)
-    }
-    pub fn to_json(&self) -> Result<String, OnlyMarketDataStateError> {
-        snapshot_json::write(self, &snapshot_json::SNAPSHOT_LIMITS)
-    }
-    pub fn from_json(input: &str) -> Result<Self, OnlyMarketDataStateError> {
-        snapshot_json::read(input, &snapshot_json::SNAPSHOT_LIMITS)
     }
 }

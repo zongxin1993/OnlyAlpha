@@ -14,8 +14,7 @@ Command 和 Query 使用明确接口调用；Event 只表达已经发生的事�
 Runtime 在 Pipeline 完成后发布事实；Cluster 不持有 Runtime EventBus，不能伪造其他 Scope。
 
 `OnlyEvent` 是不可变 envelope，包含强类型 Event ID/Type/Source/Sequence、Engine/Runtime/Cluster Scope、
-correlation/causation、priority、metadata 和 payload。`timestamp`/`ts_init` 保留 aware UTC datetime 兼容
-视图，`timestamp_ns`/`ts_init_ns` 是无损 Unix 纳秒真值。schema v2 DTO 优先保存纳秒并兼容读取旧 UTC ISO。
+correlation/causation、priority、metadata 和 payload。事件时间和初始化时间在 Rust 中使用 `OnlyTimestamp`。v2 记录保留 UTC 文本和精确 Unix 纳秒，`OnlyEvent::from_record` 校验两者一致，并核对载荷和作用域关系。
 
 本组件定义 Bar received/validated、derived created、cache/indicator updated、snapshot ready、pipeline failed、
 cluster handled/failed 等稳定事实类型；并非每个内部步骤都必须发布到公共 Bus。

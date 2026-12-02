@@ -4,6 +4,10 @@ use crate::{
     trading::callback::{FrozenFactor, InstrumentCallback},
 };
 use onlyalpha_calculation::factor_expr::{FactorAsset, FactorGroup};
+use onlyalpha_calculation::factor_expr::{
+    FactorBindingRequest,
+    FactorParameter::{Decimal as ExactDecimal, Integer},
+};
 use onlyalpha_execution::digest;
 use onlyalpha_strategy::{
     callback::{
@@ -122,14 +126,28 @@ fn bollinger_bands(upper: &str) -> BoundFactorGroup {
         "bbands.group.json",
         include_str!("../../../../examples/tb-lib/indicator/bbands.group.json"),
         &members,
-    ).unwrap().bind_with_dependencies(
-        &json!({
-            "factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"bbands",
-            "parameters": {"period":3,"ma_type":1,"upper_multiplier":upper,"lower_multiplier":"2.75"}
-        }).to_string(),
+    )
+    .unwrap()
+    .bind_with_dependencies(
+        &FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "bbands").with_parameters(
+            [
+                ("period".into(), Integer(3)),
+                ("ma_type".into(), Integer(1)),
+                (
+                    "upper_multiplier".into(),
+                    ExactDecimal(upper.parse().unwrap()),
+                ),
+                (
+                    "lower_multiplier".into(),
+                    ExactDecimal("2.75".parse().unwrap()),
+                ),
+            ]
+            .into(),
+        ),
         &dependencies,
         None,
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 #[test]
@@ -141,14 +159,12 @@ fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() 
         include_str!("../../../../examples/tb-lib/indicator/ema.json"),
     )
     .unwrap();
-    let named_ema =
-        |period| {
-            let bound = asset.bind(&json!({
-            "factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"ema",
-            "parameters":{"period":period}
-        }).to_string(), &[]).unwrap();
-            NamedFactorExpr::from_bound_asset(&bound).unwrap()
-        };
+    let named_ema = |period| {
+        let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "ema")
+            .with_parameters([("period".into(), Integer(period))].into());
+        let bound = asset.bind(&request, &[]).unwrap();
+        NamedFactorExpr::from_bound_asset(&bound).unwrap()
+    };
     let ema = named_ema(3);
     let band = bollinger_bands("1.25");
     let plan_single = research_plan(std::slice::from_ref(&ema));
@@ -285,7 +301,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     let symbols = ["600000.XSHG", "000001.XSHE"];
     let bars = history(&symbols, 1);
     let other_history = history(&symbols, 3);
-    let bound = group(json!({}), "1");
+    let bound = group(&[], "1");
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let plan = ResearchPlan::from_factor_group(
         &bound,
@@ -353,8 +369,8 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
         assert_eq!(resumed.checkpoint(), before);
     }
     for different_group in [
-        group(json!({"fast_period": 8, "slow_period": 21}), "1"),
-        group(json!({}), "2"),
+        group(&[("fast_period", 8), ("slow_period", 21)], "1"),
+        group(&[], "2"),
     ] {
         assert_ne!(different_group.fingerprint(), bound.fingerprint());
         assert_eq!(
@@ -418,7 +434,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
 #[test]
 fn a_late_factor_failure_rolls_back_the_macd_batch_before_the_strategy_runs() {
     let bars = history(&["000001.XSHE"], 1);
-    let bound = group(json!({}), "1");
+    let bound = group(&[], "1");
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let mut engine = runtime
         .trading_engine_for_group(
@@ -467,8 +483,8 @@ fn a_late_factor_failure_rolls_back_the_macd_batch_before_the_strategy_runs() {
 
 #[test]
 fn trading_assembly_rejects_partial_groups_and_members_from_a_different_binding() {
-    let bound = group(json!({}), "1");
-    let differently_bound = group(json!({"fast_period": 8}), "1");
+    let bound = group(&[], "1");
+    let differently_bound = group(&[("fast_period", 8)], "1");
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let factors = NamedFactorExpr::from_group(&bound).unwrap();
     let mut mixed = factors.clone();
@@ -488,7 +504,11 @@ fn trading_assembly_rejects_partial_groups_and_members_from_a_different_binding(
 #[test]
 fn research_charges_long_macd_windows_by_vector_work() {
     let group = group(
-        json!({"fast_period": 2, "slow_period": 10_000, "signal_period": 1}),
+        &[
+            ("fast_period", 2),
+            ("slow_period", 10_000),
+            ("signal_period", 1),
+        ],
         "1",
     );
     let rows = 10_001;
@@ -532,12 +552,16 @@ struct StrategyObservations {
 fn callback_requires_the_exact_frozen_standalone_binding_even_for_the_same_formula() {
     let asset = FactorAsset::from_json("ma.json", MA_SOURCE).unwrap();
     let freeze = |ma_type| {
-        let input = json!({
-            "factor_set":"onlyalpha.talib.indicators", "factor_set_version":"1", "name":"ma",
-            "parameters":{"period":1,"ma_type":ma_type}
-        });
+        let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "ma")
+            .with_parameters(
+                [
+                    ("period".into(), Integer(1)),
+                    ("ma_type".into(), Integer(ma_type)),
+                ]
+                .into(),
+            );
         let bound = asset
-            .bind(&input.to_string(), &moving_average_dependencies())
+            .bind(&request, &moving_average_dependencies())
             .unwrap();
         FrozenFactor {
             revision: "f".repeat(64),
@@ -636,7 +660,7 @@ impl StrategyPort for CallbackPort<'_> {
 #[test]
 fn the_original_instrument_callback_distinguishes_macd_warmup_from_a_later_gap() {
     let bars = history(&["000001.XSHE"], 1);
-    let bound = group(json!({}), "1");
+    let bound = group(&[], "1");
     let factors: Vec<_> = NamedFactorExpr::from_group(&bound)
         .unwrap()
         .into_iter()
@@ -673,7 +697,7 @@ fn the_original_instrument_callback_distinguishes_macd_warmup_from_a_later_gap()
         .unwrap(),
         observations: RefCell::new(Vec::new()),
     };
-    let other_version = group(json!({}), "2");
+    let other_version = group(&[], "2");
     let wrong_binding = factors
         .iter()
         .zip(NamedFactorExpr::from_group(&other_version).unwrap())

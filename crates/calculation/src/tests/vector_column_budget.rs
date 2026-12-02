@@ -1,3 +1,4 @@
+use crate::factor_expr::FactorBindingRequest;
 use std::collections::BTreeMap;
 
 use onlyalpha_operators::algebra::{Decimal, MAX_CELLS};
@@ -12,7 +13,8 @@ fn bind(source: &str) -> crate::Result<crate::factor_expr::BoundFactorAsset> {
     asset["description"] = json!("验证因子的向量执行资源预算。");
     asset["precision"] = json!("q28");
     asset["expression"] = json!(source);
-    FactorAsset::from_json("sample.json", &asset.to_string())?.bind(&identity.to_string(), &[])
+    FactorAsset::from_json("sample.json", &asset.to_string())?
+        .bind(&FactorBindingRequest::asset("budget", "1", "sample"), &[])
 }
 
 #[test]

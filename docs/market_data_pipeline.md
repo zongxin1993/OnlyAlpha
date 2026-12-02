@@ -115,8 +115,8 @@ consumer invocation/outcome. A failed or uncertain consumer quarantines only its
 calculation receipts fail-stop this component until explicit complete restore. There is no automatic retry or process recreation.
 
 Component checkpoint schema3 captures all Source managers, State, planning watermarks, scoped calculation bundles, expected input
-positions, last attempted Bars, ordered frontiers, latest actual preparation receipts and quarantines under caller-expected SHA-256. Restore constructs fresh candidates,
-validates exact component relationships and worker acknowledgments, then installs the complete candidate. The consumer is deterministic
+positions, last attempted Bars, ordered frontiers, latest actual preparation receipts and quarantines under caller-expected SHA-256.
+The consumer is deterministic
 and non-effectful: it owns no recoverable trading truth. This component is not an official Runtime participant, Source-grant or gap
 continuity proof, Research Evidence, economic execution or deployment/history migration. Python remains the active Runtime reference.
 See the [composition design](superpowers/specs/2026-10-18-rust-market-data-pipeline-design.md).
@@ -132,8 +132,10 @@ redefine a custom Construction executor's opaque state.
 Prepared output schema2 additionally exposes immutable scoped Delivery plans alongside actual preparation receipts. Current Rust consumers
 use this explicit schema; no schema1 output reader or fallback is retained. The plans remain data projections, not proof of Strategy execution.
 The Infrastructure Strategy coordinator uses `NoCalculations` here to avoid consuming the same algorithm input twice, checks the accepted
-preparation receipt, then invokes its separately owning Strategy executor. Checkpoint schema3 retains each latest actual preparation receipt with its input prefix. Its `program_fingerprint` binds the exact immutable Program already held by this owner. Restore compares that fingerprint with the held Program before constructing candidates. The current reader accepts [schema3](../contracts/json/market-data/pipeline-checkpoint.schema.json) with a matching caller-expected digest over the exact bytes, up to 64 MiB. Historical schema2 checkpoints remain bound to their original released versions and artifacts.
+preparation receipt, then invokes its separately owning Strategy executor. Checkpoint schema3 retains each latest actual preparation receipt with its input prefix. Its `program_fingerprint` binds the exact immutable Program already held by this owner.
 A downstream Strategy cut must match this Pipeline-owned acknowledgment, not an independently asserted coordinator prefix.
+
+内部 v3 检查点上限为 64 MiB。恢复先核对原文字节摘要、紧凑编码、Program 指纹及各子记录的结构和归属，再调用构造工厂和计算端口创建候选。候选的恢复和校验全部成功后才替换现有状态。
 
 ### Rust Delivery planning boundary
 
@@ -212,7 +214,7 @@ Cluster Pipeline 按完整 Runtime/Cluster/Factor/Indicator Scope 更新匹配 B
 `OnlyMarketDataSnapshot` 使用 Unix 纳秒 ts_event/ts_init、Runtime/Cluster Scope、主 Bar、当前时间片 updated
 BarTypes、latest closed/history、TradingDay、SessionType 和 quality flags。所有映射只读，Bar 本身 frozen。Cluster View 只包含其订阅的 BarType。
 
-独立 JSON 入口使用 [Snapshot v2 Schema](../contracts/json/market-data/snapshot.schema.json)，复用 Domain 的 Bar 和 BarType 结构。读取拒绝重复键，宿主校验结构，再由 Snapshot 校验作用域、主 Bar 锚点和历史关系。原始输入和规范紧凑输出各限 64 MiB，归一化后的记录也必须在同一限额内可写。时间和历史版本继续使用精确 JSON 整数。
+Snapshot 通过 `from_record` 恢复内部记录，复用 Domain 的 Bar 和 BarType 读取。Snapshot 校验作用域、主 Bar 锚点和历史关系，并保留精确纳秒和历史版本。
 
 查询 API 包括 `latest_closed/require_latest_closed/current_partial/was_updated/require_same_event_time`、
 `history`。`require_same_event_time` 只接受 `bar_end == primary_bar.end`。

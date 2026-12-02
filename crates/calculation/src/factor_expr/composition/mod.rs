@@ -3,6 +3,8 @@
 pub(super) mod constants;
 mod depth;
 mod parameters;
+
+pub use parameters::FactorParameter;
 mod source;
 
 use super::{
@@ -113,7 +115,7 @@ pub(super) fn bind(
     set: (&str, &str),
     composition: &Composition,
     roots: &[(&str, &str)],
-    overrides: Option<&str>,
+    overrides: &Parameters,
     dependencies: &[(&str, &str)],
     allowed: Option<&BTreeSet<String>>,
 ) -> Result<BoundComposition> {

@@ -10,6 +10,7 @@
 //!   where a [`FactorExpr`] is required.
 
 mod asset;
+mod binding;
 mod compile;
 mod composition;
 mod execute;
@@ -19,9 +20,11 @@ mod parser;
 mod vector_columns;
 
 pub use asset::{BoundFactorAsset, FactorAsset};
+pub use binding::{FactorBindingRequest, FactorBindingTarget};
 pub use compile::{
     CompareOp, ExprKind, Instruction, MAX_DAG_NODES, MAX_INPUT_FIELDS, ResourceEstimate,
 };
+pub use composition::FactorParameter;
 pub use execute::{DagState, EventExecutor, PanelDagState, PanelEventExecutor};
 pub use group::{BoundFactorGroup, BoundFactorMember, FactorGroup};
 pub use parser::{MAX_CALL_ARGS, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, MAX_IDENT_LEN};

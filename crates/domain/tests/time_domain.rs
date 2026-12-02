@@ -15,10 +15,7 @@ fn absolute_time_keeps_arbitrary_nanos_and_floors_negative_units() {
             .parse()
             .unwrap(),
     );
-    assert_eq!(
-        OnlyTimestamp::from_json(&huge.to_json().unwrap()).unwrap(),
-        huge
-    );
+    assert_eq!(OnlyTimestamp::from_record(&huge.to_record()).unwrap(), huge);
     assert!(huge.to_datetime().is_err());
     for invalid in [
         "0000-01-01T00:00:00Z",
@@ -46,8 +43,5 @@ fn pinned_timezone_requires_gap_rejection_and_explicit_fold() {
         "2025-11-02T06:30:00Z"
     );
     assert!(OnlyTimeZone::new("../UTC").is_err());
-    assert_eq!(
-        OnlyTimeZone::from_json(&zone.to_json().unwrap()).unwrap(),
-        zone
-    );
+    assert_eq!(OnlyTimeZone::from_record(&zone.to_record()).unwrap(), zone);
 }

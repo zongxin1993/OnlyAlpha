@@ -27,7 +27,7 @@ fn normalized_intents_preserve_direction_scope_and_strict_records() {
                 }
             );
             assert_eq!(
-                OnlyExecutionIntent::from_json(&intent.to_json().unwrap()).unwrap(),
+                OnlyExecutionIntent::from_record(&intent.to_record()).unwrap(),
                 intent
             );
         }

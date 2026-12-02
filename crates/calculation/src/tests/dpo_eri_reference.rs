@@ -1,8 +1,9 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
-use serde_json::{Value, json};
 
 use crate::factor_expr::{
     BoundFactorAsset, BoundFactorGroup, DagState, FactorAsset, FactorExpr, FactorGroup,
@@ -33,18 +34,20 @@ const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/dpo-eri/o
 type Cell = Option<Decimal>;
 type Inputs = BTreeMap<String, Vec<Cell>>;
 
-fn request(name: &str, period: Option<Value>) -> String {
-    let mut request =
-        json!({"factor_set": "onlyalpha.talib.indicators", "factor_set_version": "1"});
-    request[if name == "eri" { "group" } else { "name" }] = json!(name);
+fn request(name: &str, period: Option<FactorParameter>) -> FactorBindingRequest<'_> {
+    let mut request = if name == "eri" {
+        FactorBindingRequest::group("onlyalpha.talib.indicators", "1", name)
+    } else {
+        FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name)
+    };
     if let Some(period) = period {
-        request["parameters"] = json!({"period": period});
+        request.parameters.insert("period".into(), period);
     }
-    request.to_string()
+    request
 }
 
 fn bind_dpo(
-    period: Option<Value>,
+    period: Option<FactorParameter>,
     dependencies: &[(&str, &str)],
     fields: &[&str],
 ) -> crate::Result<BoundFactorAsset> {
@@ -54,7 +57,7 @@ fn bind_dpo(
 }
 
 fn bind_eri(
-    period: Option<Value>,
+    period: Option<FactorParameter>,
     dependencies: &[(&str, &str)],
     fields: &[&str],
 ) -> crate::Result<BoundFactorGroup> {
@@ -81,7 +84,7 @@ fn fields(name: &str) -> &'static [&'static str] {
     }
 }
 
-fn bind(name: &str, period: Option<Value>) -> crate::Result<(usize, Vec<FactorExpr>)> {
+fn bind(name: &str, period: Option<FactorParameter>) -> crate::Result<(usize, Vec<FactorExpr>)> {
     if name == "dpo" {
         let dpo = bind_dpo(period, &[SMA], fields(name))?;
         Ok((
@@ -363,7 +366,7 @@ fn dpo_and_eri_match_official_rust_and_independent_decimal_results() {
         let [id, name, period, start, data]: [&str; 5] = case.try_into().unwrap();
         let period = (period != "-").then(|| period.parse::<usize>().unwrap());
         let start = start.parse::<usize>().unwrap();
-        let bound = bind(name, period.map(|period| json!(period)));
+        let bound = bind(name, period.map(|period| Integer(period as u64)));
         let reference = references.next().unwrap();
         assert_eq!(reference[0], id);
         counts.0 += 1;
@@ -450,7 +453,7 @@ fn dpo_and_eri_match_official_rust_and_independent_decimal_results() {
                     let ema = FactorAsset::from_json(EMA.0, EMA.1)
                         .unwrap()
                         .bind_with_allowed_fields(
-                            &request("ema", Some(json!(2))),
+                            &request("ema", Some(Integer(2))),
                             &[],
                             &allowed(&["close"]),
                         )
@@ -505,7 +508,7 @@ fn dpo_and_eri_match_official_rust_and_independent_decimal_results() {
 
 #[test]
 fn eri_keeps_the_close_ema_through_independent_high_and_low_gaps() {
-    let (_, signals) = bind("eri", Some(json!(3))).unwrap();
+    let (_, signals) = bind("eri", Some(Integer(3))).unwrap();
     let axis = inputs("eri", "11,13,15,_,19,21;5,7,9,11,_,15;8,10,12,14,16,18");
     for (expr, expected) in signals.iter().zip([
         exact(&["_", "_", "5", "_", "5", "5"]),
@@ -521,8 +524,8 @@ fn eri_keeps_the_close_ema_through_independent_high_and_low_gaps() {
 #[test]
 fn factor_bindings_check_identity_imports_and_authorized_inputs() {
     let dpo = bind_dpo(None, &[SMA], fields("dpo")).unwrap();
-    let dpo_default = bind_dpo(Some(json!(20)), &[SMA], fields("dpo")).unwrap();
-    let dpo_changed = bind_dpo(Some(json!(3)), &[SMA], fields("dpo")).unwrap();
+    let dpo_default = bind_dpo(Some(Integer(20)), &[SMA], fields("dpo")).unwrap();
+    let dpo_changed = bind_dpo(Some(Integer(3)), &[SMA], fields("dpo")).unwrap();
     assert_eq!(dpo.fingerprint(), dpo_default.fingerprint());
     assert_ne!(dpo.fingerprint(), dpo_changed.fingerprint());
     let prior = dpo.expr().event_executor().unwrap().capture_state();
@@ -539,8 +542,8 @@ fn factor_bindings_check_identity_imports_and_authorized_inputs() {
     assert!(bind_dpo(None, &[SMA], &[]).is_err());
 
     let eri = bind_eri(None, &[EMA], fields("eri")).unwrap();
-    let eri_default = bind_eri(Some(json!(13)), &[EMA], fields("eri")).unwrap();
-    let eri_changed = bind_eri(Some(json!(3)), &[EMA], fields("eri")).unwrap();
+    let eri_default = bind_eri(Some(Integer(13)), &[EMA], fields("eri")).unwrap();
+    let eri_changed = bind_eri(Some(Integer(3)), &[EMA], fields("eri")).unwrap();
     assert_eq!(eri.fingerprint(), eri_default.fingerprint());
     assert_ne!(eri.fingerprint(), eri_changed.fingerprint());
     for (original, changed) in eri.members().iter().zip(eri_changed.members()) {
@@ -566,8 +569,10 @@ fn factor_bindings_check_identity_imports_and_authorized_inputs() {
     }
     for name in ["dpo", "eri"] {
         assert_eq!(
-            bind(name, Some(json!(2.5))).unwrap_err().to_string(),
-            "FACTOR_COMPOSITION_PARAMETER_INTEGER"
+            bind(name, Some(ExactDecimal("2.5".parse().unwrap())))
+                .unwrap_err()
+                .to_string(),
+            "FACTOR_COMPOSITION_PARAMETER_TYPE"
         );
     }
 }
@@ -575,7 +580,7 @@ fn factor_bindings_check_identity_imports_and_authorized_inputs() {
 #[test]
 fn dpo_and_eri_use_existing_vector_admission_limits() {
     for name in ["dpo", "eri"] {
-        let (_, factors) = bind(name, Some(json!(2))).unwrap();
+        let (_, factors) = bind(name, Some(Integer(2))).unwrap();
         let oversized: Inputs = fields(name)
             .iter()
             .map(|field| ((*field).to_owned(), vec![None; MAX_CELLS / 2 + 1]))

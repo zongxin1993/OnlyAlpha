@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::BTreeSet;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::{Map, Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
 use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, row, rows};
@@ -24,12 +25,12 @@ const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/cksp/outp
 const FIELDS: &[&str] = &["high", "low", "close"];
 
 fn bind(
-    period: Option<Value>,
-    multiplier: Option<Value>,
-    stop: Option<Value>,
+    period: Option<FactorParameter>,
+    multiplier: Option<FactorParameter>,
+    stop: Option<FactorParameter>,
 ) -> crate::Result<BoundFactorGroup> {
     let group = FactorGroup::from_json("cksp.group.json", GROUP, &MEMBERS)?;
-    let parameters: Map<_, _> = [
+    let parameters: _ = [
         ("period", period),
         ("multiplier", multiplier),
         ("stop_period", stop),
@@ -37,14 +38,11 @@ fn bind(
     .into_iter()
     .filter_map(|(name, value)| Some((name.to_owned(), value?)))
     .collect();
-    let mut request =
-        json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"cksp"});
-    if !parameters.is_empty() {
-        request["parameters"] = Value::Object(parameters);
-    }
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "cksp");
+    let request = request.with_parameters(parameters);
     let allowed: BTreeSet<_> = FIELDS.iter().copied().map(str::to_owned).collect();
     group.bind_with_dependencies(
-        &request.to_string(),
+        &request,
         &[("atr.json", ATR), ("trange.json", TRUE_RANGE)],
         Some(&allowed),
     )
@@ -143,9 +141,9 @@ fn chande_kroll_stops_match_official_outputs_and_execution_modes() {
         let period = period.parse::<usize>().ok();
         let stop = stop.parse::<usize>().ok();
         let bound = bind(
-            period.map(Value::from),
-            (multiplier != "-").then(|| Value::from(multiplier)),
-            stop.map(Value::from),
+            period.map(|period| Integer(period as u64)),
+            (multiplier != "-").then(|| ExactDecimal(multiplier.parse().unwrap())),
+            stop.map(|period| Integer(period as u64)),
         );
         if fields[1] == "BadParam" {
             assert!(bound.is_err(), "{id}");
@@ -245,8 +243,18 @@ fn chande_kroll_stops_match_official_outputs_and_execution_modes() {
 #[test]
 fn chande_kroll_stops_freeze_shared_parameters() {
     let defaults = bind(None, None, None).unwrap();
-    let explicit = bind(Some(10.into()), Some("1".into()), Some(9.into())).unwrap();
-    let other = bind(Some(2.into()), Some("0.5".into()), Some(1.into())).unwrap();
+    let explicit = bind(
+        Some(Integer(10)),
+        Some(ExactDecimal("1".parse().unwrap())),
+        Some(Integer(9)),
+    )
+    .unwrap();
+    let other = bind(
+        Some(Integer(2)),
+        Some(ExactDecimal("0.5".parse().unwrap())),
+        Some(Integer(1)),
+    )
+    .unwrap();
     for ((a, b), c) in defaults
         .members()
         .iter()
@@ -264,6 +272,6 @@ fn chande_kroll_stops_freeze_shared_parameters() {
                 .is_err()
         );
     }
-    assert!(bind(Some(json!(2.5)), None, None).is_err());
-    assert!(bind(None, None, Some(json!("9"))).is_err());
+    assert!(bind(Some(ExactDecimal("2.5".parse().unwrap())), None, None).is_err());
+    assert!(bind(None, None, Some(ExactDecimal("9".parse().unwrap()))).is_err());
 }

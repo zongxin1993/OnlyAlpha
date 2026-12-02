@@ -1,3 +1,5 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::BTreeMap;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode, ToPrimitive};
@@ -45,7 +47,7 @@ fn source(name: &str) -> &'static str {
 
 fn bind_asset(
     name: &str,
-    params: Value,
+    params: BTreeMap<String, FactorParameter>,
     dependencies: &[(&str, &str)],
     allowed: &[&str],
 ) -> crate::Result<BoundFactorAsset> {
@@ -57,20 +59,16 @@ fn bind_asset(
             .chars()
             .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
     );
-    let request = json!({
-        "factor_set": "onlyalpha.talib.indicators",
-        "factor_set_version": "1",
-        "name": name,
-        "parameters": params
-    });
+    let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name)
+        .with_parameters(params);
     asset.bind_with_allowed_fields(
-        &request.to_string(),
+        &request,
         dependencies,
         &allowed.iter().map(|field| (*field).to_owned()).collect(),
     )
 }
 
-fn bind(name: &str, params: Value) -> crate::Result<BoundFactorAsset> {
+fn bind(name: &str, params: BTreeMap<String, FactorParameter>) -> crate::Result<BoundFactorAsset> {
     if name == "ac" {
         bind_asset(name, params, &[("ao.json", source("ao"))], &fields(name))
     } else {
@@ -323,11 +321,11 @@ fn sma_oscillators_match_official_rust_and_independent_decimal_expectations() {
             .map(|value| (value != "-").then(|| value.parse::<usize>().unwrap()))
             .collect();
         assert_eq!(supplied.len(), rules(name).len());
-        let mut overrides = json!({});
+        let mut overrides = BTreeMap::new();
         let mut effective = Vec::new();
         for (&(key, default), &value) in rules(name).iter().zip(&supplied) {
             if let Some(value) = value {
-                overrides[key] = json!(value);
+                overrides.insert(key.to_owned(), Integer(value as u64));
             }
             effective.push(value.unwrap_or(default));
         }
@@ -427,7 +425,15 @@ fn sma_oscillators_match_official_rust_and_independent_decimal_expectations() {
             );
             assert_eq!(actual[begin..], official, "{id}");
             if id == "ac_unquantized_import" {
-                let ao = bind("ao", json!({"fast_period": 2, "slow_period": 3})).unwrap();
+                let ao = bind(
+                    "ao",
+                    [
+                        ("fast_period".into(), Integer(2)),
+                        ("slow_period".into(), Integer(3)),
+                    ]
+                    .into(),
+                )
+                .unwrap();
                 check_overflow(ao.expr(), &inputs, begin);
             }
             if id.contains("_maximum") {
@@ -486,14 +492,19 @@ fn ac_freezes_parameters_and_import_and_rejects_invalid_bindings() {
     let raw = source("ao");
     let imports = [("ao.json", raw)];
     let allowed = fields("ac");
-    let defaults = bind("ac", json!({})).unwrap();
+    let defaults = bind("ac", BTreeMap::new()).unwrap();
     let explicit = bind(
         "ac",
-        json!({"fast_period":5,"slow_period":34,"signal_period":5}),
+        [
+            ("fast_period".into(), Integer(5)),
+            ("slow_period".into(), Integer(34)),
+            ("signal_period".into(), Integer(5)),
+        ]
+        .into(),
     )
     .unwrap();
     assert_eq!(defaults.fingerprint(), explicit.fingerprint());
-    let changed = bind("ac", json!({"fast_period":3})).unwrap();
+    let changed = bind("ac", [("fast_period".into(), Integer(3))].into()).unwrap();
     assert_ne!(defaults.fingerprint(), changed.fingerprint());
     let prior = defaults.expr().event_executor().unwrap().capture_state();
     assert!(
@@ -508,7 +519,7 @@ fn ac_freezes_parameters_and_import_and_rejects_invalid_bindings() {
     dependency["expression"] = json!("$high - $low");
     let changed = bind_asset(
         "ac",
-        json!({}),
+        BTreeMap::new(),
         &[("ao.json", &dependency.to_string())],
         &allowed,
     )
@@ -518,20 +529,25 @@ fn ac_freezes_parameters_and_import_and_rejects_invalid_bindings() {
         changed.record()["imports"]["ao"]
     );
     assert_ne!(defaults.fingerprint(), changed.fingerprint());
-    assert!(bind_asset("ac", json!({}), &[], &allowed).is_err());
-    assert!(bind_asset("ac", json!({}), &[imports[0], imports[0]], &allowed).is_err());
+    assert!(bind_asset("ac", BTreeMap::new(), &[], &allowed).is_err());
+    assert!(bind_asset("ac", BTreeMap::new(), &[imports[0], imports[0]], &allowed).is_err());
     for (name, key) in [
         ("ao", "slow_period"),
         ("ac", "signal_period"),
         ("qstick", "period"),
     ] {
         assert_eq!(
-            bind(name, json!({ (key): 2.5 })).unwrap_err().to_string(),
-            "FACTOR_COMPOSITION_PARAMETER_INTEGER"
+            bind(
+                name,
+                [(key.into(), ExactDecimal("2.5".parse().unwrap()))].into()
+            )
+            .unwrap_err()
+            .to_string(),
+            "FACTOR_COMPOSITION_PARAMETER_TYPE"
         );
         let deps = if name == "ac" { &imports[..] } else { &[] };
         for field in fields(name) {
-            assert!(bind_asset(name, json!({}), deps, &[field]).is_err());
+            assert!(bind_asset(name, BTreeMap::new(), deps, &[field]).is_err());
         }
     }
 }

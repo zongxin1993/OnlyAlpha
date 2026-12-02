@@ -9,16 +9,13 @@ use onlyalpha_domain::{
 use onlyalpha_json::{Map, Value, json};
 use std::{collections::BTreeMap, str::FromStr};
 
-#[path = "record_json.rs"]
-mod wire;
-
 fn text(v: &Value) -> Result<&str, OnlyEventError> {
     v.as_str()
         .ok_or_else(|| OnlyEventError::Record("expected string".into()))
 }
 
 #[cfg(test)]
-#[path = "tests/record_json.rs"]
+#[path = "tests/records.rs"]
 mod tests;
 fn integer(v: &Value) -> Result<BigInt, OnlyEventError> {
     v.as_number()
@@ -45,10 +42,6 @@ impl OnlyEvent {
             OnlyEventPayload::Mapping(v) => payload_record("mapping", json!(v)),
             OnlyEventPayload::Scalar(v) => payload_record("scalar", json!(v)),
         };
-        self.record_with_payload(payload)
-    }
-
-    fn record_with_payload(&self, payload: Value) -> Value {
         let i = &self.input;
         let mut record = json!({
             "schema_version": 2,
@@ -160,11 +153,5 @@ impl OnlyEvent {
             })
         })()
         .map_err(|e: OnlyEventError| OnlyEventError::Record(e.to_string()))
-    }
-    pub fn to_json(&self) -> Result<String, OnlyEventError> {
-        wire::write(self, &wire::EVENT_LIMITS)
-    }
-    pub fn from_json(s: &str) -> Result<Self, OnlyEventError> {
-        wire::read(s, &wire::EVENT_LIMITS)
     }
 }

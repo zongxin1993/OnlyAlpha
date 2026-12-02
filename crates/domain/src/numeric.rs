@@ -38,9 +38,6 @@ impl OnlyDecimal {
     pub fn fractional_precision(&self) -> i64 {
         self.number.as_bigint_and_exponent().1.max(0)
     }
-    pub(crate) fn coefficient_bits(&self) -> u64 {
-        self.number.as_bigint_and_scale().0.bits()
-    }
     pub fn to_bounded_plain_string(&self, precision: u64, max_scale: i64) -> Option<String> {
         let normalized = self.number.normalized();
         let (_, scale) = normalized.as_bigint_and_exponent();

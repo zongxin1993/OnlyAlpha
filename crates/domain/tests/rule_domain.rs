@@ -100,7 +100,7 @@ fn effective_fee_schedule_rounds_down_at_currency_boundary() {
     .unwrap();
     assert!(ambiguous.resolve("fees", as_of).is_err());
     assert_eq!(
-        OnlyFeeScheduleCatalog::from_json(&catalog.to_json().unwrap()).unwrap(),
+        OnlyFeeScheduleCatalog::from_record(&catalog.to_record()).unwrap(),
         catalog
     );
 }

@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::{collections::BTreeMap, collections::BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, Zero};
-use serde_json::json;
 
 use crate::factor_expr::FactorAsset;
 use crate::talib_case_support::{Cell, check_modes, inputs, official, row, rows};
@@ -32,11 +33,14 @@ fn check_reference(reference: Reference) {
         assert_eq!(variant, reference.variant, "{id}");
         let fields: Vec<_> = output.split('\t').collect();
         assert_eq!(fields[0], id);
-        let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":reference.name});
+        let mut request =
+            FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", reference.name);
         if period != "-" {
-            request["parameters"] = json!({"period":period.parse::<u64>().unwrap()});
+            request
+                .parameters
+                .insert("period".into(), Integer(period.parse::<u64>().unwrap()));
         }
-        let bound = asset.bind_with_allowed_fields(&request.to_string(), &[], &allowed);
+        let bound = asset.bind_with_allowed_fields(&request, &[], &allowed);
         if fields[1] == "BadParam" {
             assert_eq!(fields.len(), 2);
             assert!(bound.is_err(), "{id}");

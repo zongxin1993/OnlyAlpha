@@ -1,3 +1,4 @@
+use crate::factor_expr::FactorBindingRequest;
 use std::collections::BTreeSet;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
@@ -19,11 +20,10 @@ fn marketfi_matches_official_and_decimal_across_modes() {
             .unwrap()
             .contains("威廉姆斯市场促进指数")
     );
-    let request =
-        r#"{"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"marketfi"}"#;
+    let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "marketfi");
     let allowed: BTreeSet<_> = FIELDS.iter().copied().map(str::to_owned).collect();
     let bound = asset
-        .bind_with_allowed_fields(request, &[], &allowed)
+        .bind_with_allowed_fields(&request, &[], &allowed)
         .unwrap();
     let expr = bound.expr();
     assert_eq!(expr.minimum_observations(), 1);

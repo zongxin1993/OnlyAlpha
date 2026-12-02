@@ -55,11 +55,18 @@ fn values_are_validated_and_do_not_narrow_integral_magnitude() {
     );
     assert!(OnlyQuantity::new("-1".parse().unwrap(), 0).is_err());
     assert!(OnlyPrice::new("1.001".parse().unwrap(), 2).is_err());
-    assert!(OnlyPrice::from_json(r#"{"schema_version":1,"value":1.25,"precision":2}"#).is_err());
-    let price =
-        OnlyPrice::from_json(r#"{"schema_version":1,"value":"1.25","precision":2}"#).unwrap();
+    assert!(
+        OnlyPrice::from_record(
+            &serde_json::from_str(r#"{"schema_version":1,"value":1.25,"precision":2}"#).unwrap()
+        )
+        .is_err()
+    );
+    let price = OnlyPrice::from_record(
+        &serde_json::from_str(r#"{"schema_version":1,"value":"1.25","precision":2}"#).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        price.to_json().unwrap(),
+        price.to_record().to_string(),
         r#"{"precision":2,"schema_version":1,"value":"1.25"}"#
     );
 }
@@ -90,10 +97,7 @@ fn identifiers_preserve_symbol_dots_and_unicode_length() {
     );
     assert_eq!(id.to_string(), "BRK.B.XNAS");
     assert_eq!(OnlyInstrumentId::from_str(&id.to_string()).unwrap(), id);
-    assert_eq!(
-        OnlyInstrumentId::from_json(&id.to_json().unwrap()).unwrap(),
-        id
-    );
+    assert_eq!(OnlyInstrumentId::from_record(&id.to_record()).unwrap(), id);
     assert!(OnlyVenueId::new("B.C").is_err());
     assert!(OnlySymbol::new("A\u{001c}B").is_err());
     assert!(OnlySymbol::new(&"中".repeat(128)).is_ok());
@@ -109,16 +113,22 @@ fn independent_record_vectors_have_exact_bytes_and_errors() {
         let row: Value = serde_json::from_str(line).unwrap();
         let payload = &row["input"];
         let result = match row["type"].as_str().unwrap() {
-            "OnlyCurrency" => OnlyCurrency::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyPrice" => OnlyPrice::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyQuantity" => OnlyQuantity::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyMoney" => OnlyMoney::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyRate" => OnlyRate::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyPercentage" => OnlyPercentage::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyMultiplier" => OnlyMultiplier::from_record(payload).and_then(|v| v.to_json()),
-            "OnlySymbol" => OnlySymbol::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyVenueId" => OnlyVenueId::from_record(payload).and_then(|v| v.to_json()),
-            "OnlyInstrumentId" => OnlyInstrumentId::from_record(payload).and_then(|v| v.to_json()),
+            "OnlyCurrency" => OnlyCurrency::from_record(payload).map(|v| v.to_record().to_string()),
+            "OnlyPrice" => OnlyPrice::from_record(payload).map(|v| v.to_record().to_string()),
+            "OnlyQuantity" => OnlyQuantity::from_record(payload).map(|v| v.to_record().to_string()),
+            "OnlyMoney" => OnlyMoney::from_record(payload).map(|v| v.to_record().to_string()),
+            "OnlyRate" => OnlyRate::from_record(payload).map(|v| v.to_record().to_string()),
+            "OnlyPercentage" => {
+                OnlyPercentage::from_record(payload).map(|v| v.to_record().to_string())
+            }
+            "OnlyMultiplier" => {
+                OnlyMultiplier::from_record(payload).map(|v| v.to_record().to_string())
+            }
+            "OnlySymbol" => OnlySymbol::from_record(payload).map(|v| v.to_record().to_string()),
+            "OnlyVenueId" => OnlyVenueId::from_record(payload).map(|v| v.to_record().to_string()),
+            "OnlyInstrumentId" => {
+                OnlyInstrumentId::from_record(payload).map(|v| v.to_record().to_string())
+            }
             _ => panic!("unknown independent record"),
         };
         if row.get("error").is_some() {
