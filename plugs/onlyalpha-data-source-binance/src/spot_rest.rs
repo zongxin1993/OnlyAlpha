@@ -1,7 +1,8 @@
 //! Public Spot REST acquisition. Product owns durable admission and publication;
 //! these operations return original bytes and never mutate a Product store.
 use onlyalpha_domain::time::OnlyTimestamp;
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_integration_contract::{authoring::parse_configuration_object, source::Trust};
+use onlyalpha_json::{JsonError, JsonLimits};
 use onlyalpha_market_crypto::{reference::raw_sha256, spot::SpotRuleSnapshot};
 use reqwest::{Client, Url, redirect, retry};
 use serde_json::{Value, value::RawValue};
@@ -34,6 +35,7 @@ pub fn native_interval(minutes: u16) -> Result<(&'static str, i64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Configuration,
+    ConfigurationUnavailable,
     Unsupported,
     Request,
     Deadline,
@@ -51,6 +53,7 @@ impl Error {
     pub fn code(self) -> &'static str {
         match self {
             Self::Configuration => "BINANCE_PLUGIN_CONFIG_INVALID",
+            Self::ConfigurationUnavailable => "BINANCE_PLUGIN_CONFIG_UNAVAILABLE",
             Self::Unsupported => "BINANCE_PUBLIC_ENDPOINT_UNSUPPORTED",
             Self::Request => "BINANCE_PUBLIC_REQUEST_FAILED",
             Self::Deadline => "BINANCE_PUBLIC_REQUEST_DEADLINE_EXCEEDED",
@@ -73,6 +76,14 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn configuration_error(error: onlyalpha_integration_contract::Error) -> Error {
+    if error == onlyalpha_integration_contract::Error::Unavailable {
+        Error::ConfigurationUnavailable
+    } else {
+        Error::Configuration
+    }
+}
 
 /// Raw provider bytes are retained for the caller's durable evidence recorder.
 /// Parsed values confer no canonical fact or COMPLETE coverage authority.
@@ -240,8 +251,9 @@ impl PublicRest {
     pub(crate) fn configured(input: &RawValue, work: usize, roots: &[Vec<u8>]) -> Result<Self> {
         crate::spot_authoring(work)
             .and_then(|r| r.validate_public_configuration(input, work))
-            .map_err(|_| Error::Configuration)?;
-        let values: Value = serde_json::from_str(input.get()).map_err(|_| Error::Configuration)?;
+            .map_err(configuration_error)?;
+        let document = parse_configuration_object(input, work).map_err(configuration_error)?;
+        let values = document.value();
         let environment = values["environment"].as_str().unwrap_or("GLOBAL");
         let default_profile = if environment == "GLOBAL" {
             "PUBLIC_MARKET_DATA"
@@ -326,11 +338,18 @@ impl PublicRest {
         })
     }
     /// USD-M public transport shares the same bounded TLS/HTTP implementation.
-    pub(crate) fn usdm(input: &RawValue, work: usize, trust: &Trust) -> Result<Self> {
+    pub(crate) fn usdm(input: &RawValue, work: usize, trust: &Trust) -> Result<(Self, usize)> {
         crate::usdm_authoring(work)
             .and_then(|r| r.validate_public_configuration(input, work))
-            .map_err(|_| Error::Configuration)?;
-        let v: Value = serde_json::from_str(input.get()).map_err(|_| Error::Configuration)?;
+            .map_err(configuration_error)?;
+        let document = parse_configuration_object(input, work).map_err(configuration_error)?;
+        let v = document.value();
+        let page_size = v.get("rest_page_size")
+            .map(|value| {
+                value.as_u64().and_then(|size| usize::try_from(size).ok()).ok_or(Error::Configuration)
+            })
+            .transpose()?
+            .unwrap_or(1000);
         let spot = serde_json::json!({"timeout_seconds":v.get("timeout_seconds").cloned().unwrap_or(serde_json::json!(10)),"max_response_bytes":v.get("max_response_bytes").cloned().unwrap_or(serde_json::json!(8388608))});
         let raw = RawValue::from_string(spot.to_string()).map_err(|_| Error::Configuration)?;
         let mut client = Self::from_configuration(&raw, work, trust)?;
@@ -341,7 +360,7 @@ impl PublicRest {
         )
         .map_err(|_| Error::Configuration)?;
         client.source_id = "binance.usdm.market_data";
-        Ok(client)
+        Ok((client, page_size))
     }
     pub fn source_id(&self) -> &str {
         self.source_id
@@ -919,33 +938,20 @@ impl PublicRest {
     }
 }
 pub(crate) fn decode_json(bytes: &[u8]) -> Result<Value> {
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::Json)?;
-    // Reuse the existing bounded duplicate-key/number parser; do not accept
-    // conflicting provider fields or replace the retained original bytes.
-    let original =
-        onlyalpha_metadata_json::canonical_json(text, RESPONSE_BUDGET * 8).map_err(|e| {
-            if e == onlyalpha_metadata_json::Error::Unavailable {
-                Error::TooLarge
-            } else {
-                Error::Json
-            }
-        })?;
-    let value: Value = serde_json::from_str(text).map_err(|_| Error::Json)?;
-    // Serde implementation marker keys are ordinary provider object keys.
-    // Prove the decoded tree still represents the original JSON before any
-    // timestamp/price/type access can grant them scalar meaning.
-    let decoded = serde_json::to_string(&value).map_err(|_| Error::Json)?;
-    let restored =
-        onlyalpha_metadata_json::canonical_json(&decoded, RESPONSE_BUDGET * 8).map_err(|e| {
-            if e == onlyalpha_metadata_json::Error::Unavailable {
-                Error::TooLarge
-            } else {
-                Error::Json
-            }
-        })?;
-    if original != restored {
-        return Err(Error::Json);
-    }
+    let limits = JsonLimits {
+        max_input_bytes: RESPONSE_BUDGET,
+        max_output_bytes: RESPONSE_BUDGET,
+        max_depth: 64,
+        max_nodes: bytes.len(),
+        max_object_members: bytes.len(),
+        max_errors: 1,
+        max_number_bytes: bytes.len(),
+        max_abs_exponent: Some(4096),
+    };
+    let value = onlyalpha_json::parse_value(bytes, &limits).map_err(|error| match error {
+        JsonError::ResourceLimit | JsonError::Unavailable => Error::TooLarge,
+        _ => Error::Json,
+    })?;
     if !value.is_array() && !value.is_object() {
         return Err(Error::Shape);
     }

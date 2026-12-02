@@ -7,7 +7,7 @@ pub use serde_json::{Map, Number, Value, json};
 mod encode;
 mod parse;
 pub use encode::encode;
-pub use parse::parse;
+pub use parse::{parse, parse_value};
 #[cfg(all(feature = "schema", not(target_arch = "wasm32")))]
 mod schema;
 #[cfg(all(feature = "schema", not(target_arch = "wasm32")))]
@@ -22,7 +22,8 @@ pub struct JsonLimits {
     pub max_object_members: usize,
     pub max_errors: usize,
     pub max_number_bytes: usize,
-    pub max_abs_exponent: usize,
+    /// 只读取或编码数字字面量时可以用 None，由字节限额约束。Schema 校验须指定上限。
+    pub max_abs_exponent: Option<usize>,
 }
 
 #[derive(Clone, Debug)]

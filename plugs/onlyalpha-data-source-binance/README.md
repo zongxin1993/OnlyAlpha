@@ -14,6 +14,8 @@ Spot 规则捕获由公开 REST 与离线归一化消费同一组响应。USD-M 
 
 ## 公开接口
 
+公共 REST 响应通过 `onlyalpha-json` 严格读取，保留精确数字与普通对象的真实类型。端点代码继续核对行情字段与匹配关系，原始响应由证据入口接收。
+
 USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串，保留原 bytes SHA，不经浮点数。晚到 Funding 保留经济边界和实际可见时间；组装验证由 Runtime 读取预先冻结 source cut，并从原 Broker Journal 证明成交及边界完整前缀。
 
 - [`spot_source::SpotFactory`](src/spot_source.rs) 是现有正式装配：Spot 标的、日历、滚动 ticker、原生周期历史及实时 Bar、临时 Chart 数据和 probe。支持 1/3/5/15/30/60/120/240 分钟；临时数据不授予持久化或发布证明。

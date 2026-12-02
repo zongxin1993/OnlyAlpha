@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 onlyalpha-integration-contract = { path = "../../crates/integration-contract" }
 onlyalpha-metadata-json = { path = "../../crates/metadata-json" }
+onlyalpha-json = { path = "../../crates/json" }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
 onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-market-cn-ashare = { path = "../onlyalpha-market-cn-ashare" }

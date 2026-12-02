@@ -1,7 +1,7 @@
 //! Compiled authoring metadata and executable public-configuration validation.
 //! This projection grants no Probe, Source, runtime or execution permission.
 use super::{Category, Descriptor, Error, capability, nonblank, object, read, sorted, stable};
-use onlyalpha_metadata_json as metadata;
+use onlyalpha_json::Document;
 use serde_json::value::RawValue;
 
 /// The independent plugin declaration dimensions represented by an Integration
@@ -77,8 +77,10 @@ impl Registration {
         input: &RawValue,
         work: usize,
     ) -> Result<(), Error> {
-        metadata::canonical_json(input.get(), work).map_err(configuration_error)?;
-        let values = metadata::object_fields(input.get()).map_err(configuration_error)?;
+        let document = parse_configuration_object(input, work)?;
+        let values = document
+            .raw_object_fields()
+            .map_err(|error| super::json_contract::parse_error(error, Error::Configuration))?;
         for (key, value) in values {
             let index = self
                 .descriptor
@@ -93,9 +95,13 @@ impl Registration {
         (self.validator)(input, work)
     }
 }
-fn configuration_error(error: metadata::Error) -> Error {
-    match error {
-        metadata::Error::Invalid => Error::Configuration,
-        metadata::Error::Unavailable => Error::Unavailable,
+/// 严格读取公开配置对象。具体字段、凭据权限与组合由 Registration 和插件校验。
+pub fn parse_configuration_object(input: &RawValue, work: usize) -> Result<Document, Error> {
+    let document =
+        onlyalpha_json::parse(input.get().as_bytes(), &super::json_contract::limits(work))
+            .map_err(|error| super::json_contract::parse_error(error, Error::Configuration))?;
+    if !document.value().is_object() {
+        return Err(Error::Configuration);
     }
+    Ok(document)
 }

@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:onlyalpha:json:plugin-probe:1",
+  "type": "object",
+  "properties": {
+    "probe_version": {
+      "enum": [
+        1,
+        2
+      ]
+    },
+    "probe_mode": {
+      "const": "DEFAULT_INSTRUMENT"
+    },
+    "default_probe_instrument": {
+      "type": "string"
+    },
+    "user_selectable_probe_instrument": {
+      "type": "boolean"
+    },
+    "probe_checks": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "CONNECTIVITY",
+          "AUTHENTICATION",
+          "REFERENCE_DATA",
+          "HISTORICAL_DATA",
+          "REALTIME_DATA",
+          "MODEL_DISCOVERY"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "fingerprint": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "configured_instruments": {
+      "type": "object",
+      "properties": {
+        "field_id": {
+          "type": "string"
+        },
+        "instruments": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field_id",
+        "instruments"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "probe_version",
+    "probe_mode",
+    "default_probe_instrument",
+    "user_selectable_probe_instrument",
+    "probe_checks",
+    "fingerprint"
+  ],
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "probe_version": {
+        "const": 2
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "configured_instruments"
+    ]
+  },
+  "else": {
+    "not": {
+      "required": [
+        "configured_instruments"
+      ]
+    }
+  }
+}

@@ -1,7 +1,7 @@
 //! USD-M 历史 HTTP 采集。每次操作共用绝对 deadline，原响应先交 owning recorder。
 use crate::spot_rest::{Error, PublicResponse, PublicRest, RequestContext, Result};
 use onlyalpha_integration_contract::source::Trust;
-use serde_json::{Value, value::RawValue};
+use serde_json::value::RawValue;
 use std::time::Instant;
 /// 不同端点不可互换；Index 使用 pair，其他端点使用 symbol。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,9 +17,7 @@ pub struct UsdmRest {
 }
 impl UsdmRest {
     pub fn from_configuration(input: &RawValue, work: usize, trust: &Trust) -> Result<Self> {
-        let transport = PublicRest::usdm(input, work, trust)?;
-        let v: Value = serde_json::from_str(input.get()).map_err(|_| Error::Configuration)?;
-        let page_size = v["rest_page_size"].as_u64().unwrap_or(1000) as usize;
+        let (transport, page_size) = PublicRest::usdm(input, work, trust)?;
         Ok(Self {
             transport,
             page_size,

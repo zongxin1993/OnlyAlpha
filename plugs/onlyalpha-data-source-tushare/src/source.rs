@@ -16,7 +16,7 @@ use onlyalpha_domain::{
 };
 use onlyalpha_integration_contract::{
     Category, Descriptor, Error,
-    authoring::{PluginProjection, Registration},
+    authoring::{PluginProjection, Registration, parse_configuration_object},
     source::*,
 };
 use serde_json::{Value, json, value::RawValue};
@@ -36,18 +36,21 @@ fn native_error(e: http::Error) -> SourceError {
     }
 }
 fn public_config(config: &RawValue, work: usize) -> Result<(), Error> {
-    let mut value: Value = serde_json::from_str(config.get()).map_err(|_| Error::Configuration)?;
-    let venue = value
-        .as_object_mut()
-        .ok_or(Error::Configuration)?
-        .remove("venue");
+    let document = parse_configuration_object(config, work)?;
+    let values = document.value().as_object().ok_or(Error::Configuration)?;
+    let venue = values.get("venue");
     if venue.is_some_and(|v| !matches!(v.as_str(), Some("XSHG" | "XSHE"))) {
         return Err(Error::Configuration);
     }
-    crate::validate_daily(
-        &RawValue::from_string(value.to_string()).map_err(|_| Error::Configuration)?,
-        work,
-    )
+    crate::validate_daily_values(values.iter().filter(|(key, _)| key.as_str() != "venue"))
+}
+
+fn configuration_source_error(error: Error) -> SourceError {
+    if error == Error::Unavailable {
+        SourceError::Unavailable
+    } else {
+        SourceError::Invalid
+    }
 }
 /// 新运行描述与旧 wheel 的 authoring 有不同实现、配置及探测身份。
 pub fn native_authoring(work: usize) -> Result<Registration, Error> {
@@ -107,8 +110,8 @@ pub fn history_identity(
     {
         return Err(SourceError::Unsupported);
     }
-    let config: Value = serde_json::from_str(config.get()).map_err(|_| SourceError::Invalid)?;
-    let venue = match config.get("venue") {
+    let config = parse_configuration_object(config, WORK).map_err(configuration_source_error)?;
+    let venue = match config.value().get("venue") {
         None => "XSHG",
         Some(v) => v
             .as_str()
@@ -126,8 +129,14 @@ pub fn history_identity(
 
 /// 由原公开配置恢复日线语义，用于只读能力投影，无需凭据或网络。
 pub fn day_semantic(config: &RawValue) -> Result<(Adjustment, OnlyBarSemantic), SourceError> {
-    let params: Value = serde_json::from_str(config.get()).map_err(|_| SourceError::Invalid)?;
-    let adjustment = match params["adjustment"].as_str().unwrap_or("none") {
+    let params = parse_configuration_object(config, WORK).map_err(configuration_source_error)?;
+    let adjustment = params
+        .value()
+        .get("adjustment")
+        .map(|value| value.as_str().ok_or(SourceError::Invalid))
+        .transpose()?
+        .unwrap_or("none");
+    let adjustment = match adjustment {
         "none" => Adjustment::None,
         "qfq" => Adjustment::Qfq,
         "hfq" => Adjustment::Hfq,
@@ -167,7 +176,7 @@ impl Factory for DailyFactory {
     fn validate_configuration(&self, config: &RawValue) -> Result<(), SourceError> {
         native_authoring(WORK)
             .and_then(|r| r.validate_public_configuration(config, WORK))
-            .map_err(|_| SourceError::Invalid)
+            .map_err(configuration_source_error)
     }
     fn create(
         &self,
@@ -189,9 +198,9 @@ impl Factory for DailyFactory {
             return Err(SourceError::Unavailable);
         };
         let identity = history_identity(&self.descriptor, config)?;
-        let params: Value = serde_json::from_str(config.get()).map_err(|_| SourceError::Invalid)?;
+        let params = parse_configuration_object(config, WORK).map_err(configuration_source_error)?;
         let (adjustment, semantic) = day_semantic(config)?;
-        let policy = match params["cache_policy"].as_str().unwrap_or("prefer_cache") {
+        let policy = match params.value()["cache_policy"].as_str().unwrap_or("prefer_cache") {
             "cache_only" => HistoryInputPolicy::CacheOnly,
             "prefer_cache" => HistoryInputPolicy::PreferCache,
             "force_refresh" => HistoryInputPolicy::ForceRefresh,

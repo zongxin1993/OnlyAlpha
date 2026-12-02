@@ -5,6 +5,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
+mod json_contract;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Type,
@@ -453,25 +455,9 @@ pub struct Descriptor {
 impl Descriptor {
     pub fn from_json(input: &str, work: usize) -> Result<Self, Error> {
         let fingerprint = metadata::fingerprint(input, work).map_err(metadata_error)?;
+        let parsed = json_contract::manifest(input, work)?;
         let document = RawValue::from_string(input.into()).map_err(|_| Error::Type)?;
-        let fields = object(&document)?;
-        closed(
-            &fields,
-            &[
-                "schema_version",
-                "type_id",
-                "category",
-                "display_name",
-                "description",
-                "provider_id",
-                "implementation_id",
-                "implementation_version",
-                "public_api_version",
-                "capabilities",
-                "configuration_contract",
-                "probe_contract",
-            ],
-        )?;
+        let fields = parsed.raw_object_fields().map_err(|_| Error::Type)?;
         let version: u32 = read(&fields, "schema_version")?;
         let id = IntegrationTypeId::new(&read::<String>(&fields, "type_id")?)?;
         let category = read::<String>(&fields, "category")?.parse()?;
@@ -596,3 +582,7 @@ fn capability(value: &str) -> bool {
 pub mod authoring;
 
 pub mod source;
+
+#[cfg(test)]
+#[path = "tests/json_contract.rs"]
+mod json_contract_tests;

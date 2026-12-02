@@ -1,11 +1,13 @@
 //! Authenticated HTTPS boundary. No ambient credentials, proxies or roots.
 use onlyalpha_integration_contract::source::{Budget, Trust};
+use onlyalpha_json::{JsonError, JsonLimits, SchemaCatalog, SchemaLimits, SchemaResource};
 use reqwest::{Client, redirect, retry};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     pin::Pin,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -17,6 +19,7 @@ pub enum Error {
     Deadline,
     Status,
     TooLarge,
+    Unavailable,
     Shape,
     Permission,
     Provider,
@@ -34,6 +37,7 @@ impl Error {
             Self::Deadline => "TUSHARE_DEADLINE_EXCEEDED",
             Self::Status => "TUSHARE_HTTP_STATUS",
             Self::TooLarge => "TUSHARE_RESPONSE_TOO_LARGE",
+            Self::Unavailable => "TUSHARE_RESPONSE_UNAVAILABLE",
             Self::Shape => "TUSHARE_RESPONSE_INVALID",
             Self::Permission => "TUSHARE_PERMISSION_DENIED",
             Self::Provider => "TUSHARE_PROVIDER_ERROR",
@@ -231,7 +235,7 @@ impl Transport for HttpTransport {
                     bytes.extend_from_slice(&chunk);
                 }
                 // Never alter provider evidence. Echoed secrets fail closed before escape.
-                let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Shape)?;
+                let value = response_json(&bytes)?;
                 if bytes
                     .windows(self.token.len())
                     .any(|w| w == self.token.as_bytes())
@@ -239,7 +243,7 @@ impl Transport for HttpTransport {
                 {
                     return Err(Error::Evidence);
                 }
-                Table::decode(&bytes)?;
+                Table::from_value(&value)?;
                 success(deadline, bytes.to_vec())
             };
             let response =
@@ -277,7 +281,66 @@ pub fn deadline(budget: Budget) -> Result<Instant> {
         .checked_add(Duration::from_millis(budget.millis()))
         .ok_or(Error::Deadline)
 }
-/// Exact JSON number lexemes are preserved by serde_json/arbitrary_precision.
+
+const RESPONSE_LIMITS: JsonLimits = JsonLimits {
+    max_input_bytes: MAX_RESPONSE,
+    max_output_bytes: MAX_RESPONSE,
+    max_depth: 64,
+    max_nodes: MAX_RESPONSE,
+    max_object_members: MAX_RESPONSE,
+    max_errors: 1,
+    max_number_bytes: MAX_RESPONSE,
+    max_abs_exponent: Some(4096),
+};
+const TABLE_SCHEMA: SchemaResource<'static> = SchemaResource {
+    id: "urn:onlyalpha:json:tushare-table:1",
+    json: include_str!("../../../contracts/json/plugin/tushare-table.schema.json"),
+};
+static TABLE_CATALOG: OnceLock<std::result::Result<SchemaCatalog, JsonError>> = OnceLock::new();
+
+fn response_json(bytes: &[u8]) -> Result<Value> {
+    onlyalpha_json::parse_value(bytes, &RESPONSE_LIMITS).map_err(|error| match error {
+        JsonError::ResourceLimit => Error::TooLarge,
+        JsonError::Unavailable => Error::Unavailable,
+        _ => Error::Shape,
+    })
+}
+
+fn check_table_shape(data: &Value) -> Result<()> {
+    let catalog = TABLE_CATALOG
+        .get_or_init(|| {
+            SchemaCatalog::compile(
+                &[TABLE_SCHEMA],
+                &SchemaLimits {
+                    document: JsonLimits {
+                        max_input_bytes: 4096,
+                        max_nodes: 128,
+                        ..RESPONSE_LIMITS
+                    },
+                    max_resources: 1,
+                    max_total_bytes: 8192,
+                    max_regex_bytes: 16 * 1024,
+                    max_regex_backtracks: 4096,
+                },
+            )
+        })
+        .as_ref()
+        .map_err(|_| Error::Unavailable)?;
+    // 原始响应已按字节限额验证，给此处的 Value 编码检查预留转义空间。
+    let limits = JsonLimits {
+        max_input_bytes: MAX_RESPONSE * 6,
+        ..RESPONSE_LIMITS
+    };
+    catalog.validate(TABLE_SCHEMA.id, data, &limits).map_err(|error| match error {
+        JsonError::ResourceLimit => Error::TooLarge,
+        JsonError::Unavailable | JsonError::SchemaInvalid | JsonError::SchemaMissing => {
+            Error::Unavailable
+        }
+        _ => Error::Shape,
+    })
+}
+
+/// 表格值保留 JSON 数字精度。原始响应字节由读取边界单独保留。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
     pub fields: Vec<String>,
@@ -285,37 +348,33 @@ pub struct Table {
 }
 impl Table {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_RESPONSE {
-            return Err(Error::TooLarge);
-        }
-        let raw = std::str::from_utf8(bytes).map_err(|_| Error::Shape)?;
-        onlyalpha_metadata_json::canonical_json(raw, MAX_RESPONSE).map_err(|_| Error::Shape)?;
-        let v: Value = serde_json::from_str(raw).map_err(|_| Error::Shape)?;
+        Self::from_value(&response_json(bytes)?)
+    }
+    fn from_value(v: &Value) -> Result<Self> {
         match v["code"].as_i64() {
             Some(0) => (),
             Some(2002) => return Err(Error::Permission),
             Some(_) => return Err(Error::Provider),
             None => return Err(Error::Shape),
         }
-        let fields = v["data"]["fields"]
+        let data = &v["data"];
+        let fields = data["fields"]
             .as_array()
-            .filter(|v| !v.is_empty() && v.len() <= 64)
+            .filter(|fields| !fields.is_empty() && fields.len() <= 64)
             .ok_or(Error::Shape)?
             .iter()
             .map(|v| {
                 v.as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .filter(|s| s.len() <= 128)
                     .map(str::to_owned)
                     .ok_or(Error::Shape)
             })
             .collect::<Result<Vec<_>>>()?;
-        if fields.iter().collect::<BTreeSet<_>>().len() != fields.len() {
-            return Err(Error::Shape);
+        let items = data["items"].as_array().ok_or(Error::Shape)?;
+        if items.len() > 6000 {
+            return Err(Error::TooLarge);
         }
-        let items = v["data"]["items"]
-            .as_array()
-            .filter(|v| v.len() <= 6000)
-            .ok_or(Error::TooLarge)?;
+        check_table_shape(data)?;
         let rows = items
             .iter()
             .map(|item| {

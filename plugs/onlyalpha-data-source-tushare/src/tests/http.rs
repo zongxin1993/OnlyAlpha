@@ -292,6 +292,14 @@ fn successful_decoding_still_requires_a_live_deadline_at_success_boundary() {
     let after = deadline + Duration::from_secs(1);
     let parsed = Table::decode(&body()).unwrap();
     assert_eq!(
+        Table::decode(br#"{"code":2002}"#),
+        Err(Error::Permission)
+    );
+    assert_eq!(
+        Table::decode(br#"{"code":0,"data":{"fields":["ts_code"],"items":null}}"#),
+        Err(Error::Shape)
+    );
+    assert_eq!(
         success_at(deadline, started, parsed.clone()).unwrap(),
         parsed
     );
