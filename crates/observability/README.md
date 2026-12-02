@@ -6,13 +6,15 @@
 
 ## 边界与依赖
 
-依赖 tracing 传播上下文、tracing-subscriber Registry/Layer、tracing-appender 有界非阻塞 writer 和 serde_json 编码。生产依赖不含业务 crate。库不读取环境、不打开输出文件、不安装全局 subscriber；后端入口负责配置、输出、进程实例身份和唯一初始化。纯内核不依赖本库。
+依赖 tracing 传播上下文、tracing-subscriber Registry/Layer、tracing-appender 有界非阻塞 writer 和 [onlyalpha-json](../json/README.md) 编码。生产依赖不含业务 crate。库不读取环境、不打开输出文件、不安装全局 subscriber；后端入口负责配置、输出、进程实例身份和唯一初始化。纯内核不依赖本库。
 
 ## 公开接口
 
 [Config/Mode](src/lib.rs) 显式指定 off/basic/detail、进程实例 ID 和队列容量；空 ID、过长 ID 或零容量返回 OBSERVABILITY_CONFIG_INVALID。
 
-[Session](src/output.rs) 接收调用方提供的 Write，返回本地 tracing Dispatch。Off 不创建 writer 线程。Basic 保留摘要/异常，Detail 保留目标链路操作。输出只接收白名单原生字段；动态 Debug 不格式化，不记录任意正文。高基数关联 ID 仅进入日志。 Witness 失败摘要 `evidence.witness.failure` 使用 `file_path`（最多4096 UTF-8字节）、`error_code`（失败谓词）、`expected_value` 和 `actual_value`（各最多256字节），可附原始数字 errno。只记录路径、元数据、摘要和固定分类，不记录文件正文或异常正文；无法取得实际值时记录明确的不可用分类。超限字段被丢弃，离线解析器会拒绝不完整的 Witness 摘要。
+[Session](src/output.rs) 接收调用方提供的 Write，返回本地 tracing Dispatch。Off 不创建 writer 线程。Basic 保留摘要/异常，Detail 保留目标链路操作。输出只接收白名单原生字段；动态 Debug 不格式化，不记录任意正文。高基数关联 ID 仅进入日志。 Witness 失败摘要 `evidence.witness.failure` 使用 `file_path`（最多4096 UTF-8字节）、`error_code`（失败谓词）、`expected_value` 和 `actual_value`（各最多256字节），可附原始数字 errno。只记录路径、元数据、摘要和固定分类，不记录文件正文或异常正文；无法取得实际值时记录明确的不可用分类。超限字段被丢弃，仅字段齐备的 Witness 摘要可用于离线核对。
+
+每条诊断记录以紧凑、按键排序的 UTF-8 对象编码，JSON 正文最多 128 KiB。完整编码后添加一个换行并入队。关闭收据的 `dropped_events` 包含编码失败和队列丢失，`io_errors` 记录 writer 错误。出现丢失时 `shutdown_complete` 为 false。
 
 [Operation/Correlation](src/context.rs) 创建当前父操作或独立根操作。后台根任务以 links、command_id、run_id 关联请求，不伪造活跃 HTTP 父操作。finish 记录明确结果、工作项数与字节；未 finish 的 drop 记录 incomplete，不冒充成功。
 
@@ -32,6 +34,6 @@ Writer 故障不改变业务返回值。调用方提供的 Write 不应 panic；
 
 ## 使用与验证
 
-在正式开发环境运行 `cargo test -p onlyalpha-observability` 和对应 Clippy；[上下文测试](tests/context.rs) 覆盖并发、阻塞交接、独立根和重启关联，[输出测试](tests/output.rs) 覆盖队列丢失、存储错误、有界关闭和隐私。临时纯库快照仅用于 RED/GREEN，不代替完整冻结工作树回归。
+在仓库根目录运行 `python3 scripts/unit_tests.py`。[JSONL 模块单测](src/tests/jsonl.rs) 覆盖精确字节、编码丢失和业务结果。另有[上下文功能测试](tests/context.rs)覆盖并发、阻塞交接、独立根和重启关联，[输出功能测试](tests/output.rs)覆盖队列丢失、存储错误、有界关闭和隐私。
 
-离线时间归因见 [observation_report.py](../../scripts/observation_report.py)：直接子阶段按区间并集计算，锁持有区间独立展示；缺证不会被换算为无调用。观测自身成本见 [BENCHMARK.md](BENCHMARK.md)。
+观测自身成本见 [BENCHMARK.md](BENCHMARK.md)。

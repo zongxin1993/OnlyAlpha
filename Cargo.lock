@@ -1959,6 +1959,7 @@ name = "onlyalpha-observability"
 version = "0.11.1"
 dependencies = [
  "criterion",
+ "onlyalpha-json",
  "serde_json",
  "tokio",
  "tracing",
