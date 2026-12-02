@@ -1939,6 +1939,7 @@ dependencies = [
  "num-bigint",
  "onlyalpha-calculation",
  "onlyalpha-domain",
+ "onlyalpha-json",
  "onlyalpha-market-data-construction",
  "serde_json",
  "sha2 0.11.1",
