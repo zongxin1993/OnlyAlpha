@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:onlyalpha:json:event:2",
+  "type": "object",
+  "properties": {
+    "schema_version": { "const": 2 },
+    "event_id": { "type": "string" },
+    "event_type": { "type": "string" },
+    "ts_event_ns": { "type": "integer" },
+    "ts_init_ns": { "type": "integer" },
+    "ts_event": { "type": "string" },
+    "ts_init": { "type": "string" },
+    "engine_id": { "type": "string" },
+    "runtime_id": { "type": "string" },
+    "cluster_id": { "type": ["string", "null"] },
+    "source": { "type": "string" },
+    "sequence": { "type": "integer", "minimum": 0 },
+    "correlation_id": { "type": ["string", "null"] },
+    "causation_id": { "type": ["string", "null"] },
+    "priority": { "enum": ["LOW", "NORMAL", "HIGH", "CRITICAL"] },
+    "payload": { "$ref": "#/$defs/payload" },
+    "metadata": { "type": "object", "additionalProperties": { "type": "string" } }
+  },
+  "required": [
+    "schema_version", "event_id", "event_type", "ts_event_ns", "ts_init_ns", "ts_event",
+    "ts_init", "engine_id", "runtime_id", "cluster_id", "source", "sequence", "correlation_id",
+    "causation_id", "priority", "payload", "metadata"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "payload": {
+      "type": "object",
+      "properties": { "kind": { "type": "string" }, "value": {} },
+      "required": ["kind", "value"],
+      "additionalProperties": false,
+      "oneOf": [
+        { "properties": { "kind": { "const": "mapping" }, "value": { "type": "object" } } },
+        { "properties": {
+          "kind": { "const": "scalar" },
+          "value": { "type": ["null", "boolean", "string", "integer"] }
+        } },
+        { "properties": {
+          "kind": { "const": "OnlyBar" },
+          "value": { "$ref": "urn:onlyalpha:json:domain:bar:1" }
+        } }
+      ]
+    }
+  }
+}

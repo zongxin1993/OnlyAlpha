@@ -425,7 +425,7 @@ mod control_tests {
             correlation_id: None,
             causation_id: None,
             priority: OnlyEventPriority::Normal,
-            payload: OnlyEventPayload::Scalar(serde_json::Value::Null),
+            payload: OnlyEventPayload::Scalar(onlyalpha_json::Value::Null),
             metadata: Default::default(),
         })
         .unwrap();
