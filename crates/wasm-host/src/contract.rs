@@ -40,6 +40,8 @@ pub enum PluginKind {
     ExtendedOperator,
     MarketRule,
     Strategy,
+    DataSource,
+    Broker,
 }
 
 impl PluginKind {
@@ -48,6 +50,8 @@ impl PluginKind {
             Self::ExtendedOperator => "EXTENDED_OPERATOR",
             Self::MarketRule => "MARKET_RULE",
             Self::Strategy => "STRATEGY",
+            Self::DataSource => "DATA_SOURCE",
+            Self::Broker => "BROKER",
         }
     }
 
@@ -56,6 +60,8 @@ impl PluginKind {
             Self::ExtendedOperator => EXTENDED_OPERATOR_INTERFACE,
             Self::MarketRule => MARKET_RULE_INTERFACE,
             Self::Strategy => STRATEGY_INTERFACE,
+            Self::DataSource => "onlyalpha:provider/source@1.0.0",
+            Self::Broker => "onlyalpha:provider/broker@1.0.0",
         }
     }
 }

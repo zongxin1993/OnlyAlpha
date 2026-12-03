@@ -56,7 +56,7 @@ fn market(
     let event = TradingEvent::Market(bar.clone());
     match engine.handle_event(&event, strategy, book)? {
         EventOutcome::Market(outcome) => Ok(outcome),
-        EventOutcome::VenueObserved => panic!("expected a market outcome"),
+        other => panic!("expected a market outcome, got {other:?}"),
     }
 }
 
@@ -203,25 +203,25 @@ fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() 
         market(&mut single, bar, &Quiet, &mut book).unwrap();
         market(&mut bands, bar, &Quiet, &mut book).unwrap();
     }
-    let record = single.checkpoint();
+    let record = single.checkpoint().unwrap();
     let mut other_single = make_single(named_ema(4));
-    let before = other_single.checkpoint();
+    let before = other_single.checkpoint().unwrap();
     assert!(other_single.restore_checkpoint(&record).is_err());
-    assert_eq!(other_single.checkpoint(), before);
+    assert_eq!(other_single.checkpoint().unwrap(), before);
     let mut restored_single = make_single(ema);
     restored_single.restore_checkpoint(&record).unwrap();
 
     let (record, digest) = bands.group_checkpoint().unwrap();
     let position = bands.checkpoint_position();
     let mut restored_band = make_band();
-    let before = restored_band.checkpoint();
+    let before = restored_band.checkpoint().unwrap();
     assert!(restored_band.restore_checkpoint(&record).is_err());
     assert!(
         restored_band
             .restore_group_checkpoint(&record, &bollinger_bands("2"), &position, &digest)
             .is_err()
     );
-    assert_eq!(restored_band.checkpoint(), before);
+    assert_eq!(restored_band.checkpoint().unwrap(), before);
     restored_band
         .restore_group_checkpoint(&record, &band, &position, &digest)
         .unwrap();
@@ -240,8 +240,14 @@ fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() 
             }
         }
     }
-    assert_eq!(single.checkpoint(), restored_single.checkpoint());
-    assert_eq!(bands.checkpoint(), restored_band.checkpoint());
+    assert_eq!(
+        single.checkpoint().unwrap(),
+        restored_single.checkpoint().unwrap()
+    );
+    assert_eq!(
+        bands.checkpoint().unwrap(),
+        restored_band.checkpoint().unwrap()
+    );
 }
 
 #[test]
@@ -337,7 +343,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     assert_eq!(position, different_history.checkpoint_position());
     assert_eq!(position.events, cut as u64);
     let (checkpoint, digest) = source.group_checkpoint().unwrap();
-    let different = different_history.checkpoint();
+    let different = different_history.checkpoint().unwrap();
     assert_ne!(
         checkpoint["factors"][0]["state"],
         different["factors"][0]["state"],
@@ -351,7 +357,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     let mut resumed = make_engine(&bound);
     let counter = CallCounter::default();
     market(&mut resumed, &bars[0], &counter, &mut book).unwrap();
-    let before = resumed.checkpoint();
+    let before = resumed.checkpoint().unwrap();
     let before_position = resumed.checkpoint_position();
     for raw in [&record, &stripped] {
         assert_eq!(
@@ -366,7 +372,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
                 .unwrap_err(),
             error("TRADING_CHECKPOINT_GROUP_DIGEST"),
         );
-        assert_eq!(resumed.checkpoint(), before);
+        assert_eq!(resumed.checkpoint().unwrap(), before);
     }
     for different_group in [
         group(&[("fast_period", 8), ("slow_period", 21)], "1"),
@@ -408,7 +414,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
                 .unwrap_err(),
             error("TRADING_CHECKPOINT_POSITION"),
         );
-        assert_eq!(resumed.checkpoint(), before);
+        assert_eq!(resumed.checkpoint().unwrap(), before);
     }
     assert_eq!(resumed.checkpoint_position(), before_position);
     assert_eq!(counter.0.get(), symbols.len());
@@ -417,7 +423,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     resumed
         .restore_group_checkpoint(&record, &bound, &position, &digest)
         .unwrap();
-    assert_eq!(resumed.checkpoint(), checkpoint);
+    assert_eq!(resumed.checkpoint().unwrap(), checkpoint);
     for (index, bar) in bars.iter().enumerate().skip(cut) {
         let expected = market(&mut source, bar, &Quiet, &mut book).unwrap();
         let actual = market(&mut resumed, bar, &counter, &mut book).unwrap();
@@ -428,7 +434,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
             }
         }
     }
-    assert_eq!(resumed.checkpoint(), source.checkpoint());
+    assert_eq!(resumed.checkpoint().unwrap(), source.checkpoint().unwrap());
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 ## 目的与职责
 
-本库实现 [ADR 0152](../../docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 阶段 2 定义的 L3 WebAssembly 确定性插件宿主、版本化 WIT 契约校验器、扩展算子双内核自动准入认证器与运行期热加载／热卸载管理器。
+本库承载 [ADR 0152](../../docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 的 L3 确定性计算和扩展算子双内核认证，以及 [ADR 0155](../../docs/adr/0155-unified-json-schema-and-wasm-plugin-host.md) 的 L4 数据源、券商调用与受限 I/O。
 
 - 配置确定性 `wasmtime` 引擎（启用 Component Model、fuel 计量与 Cranelift NaN 规范化；关闭 threads、relaxed SIMD、memory64、epoch interruption 与 debug info）。
 - 严格封禁一切 WASI 与隐式外部导入，并在编译加载阶段校验导出的接口名、函数集合及完整参数和返回值签名。扩展算子、市场规则与直接返回订单意图的策略使用 [WIT v1](../../contracts/wasm/v1/onlyalpha-plugin.wit)。按冻结定义装载的单标的和组合策略使用 [WIT v2 回调](../../contracts/wasm/v2/onlyalpha-strategy.wit)。
@@ -13,9 +13,9 @@
 
 ## 边界与依赖
 
-- **拥有**：L3 WASM 确定性执行沙箱、版本化 WIT 契约校验、扩展算子双内核自动认证与 `ReadyCertificate` 签发、插件运行期热加载／热卸载管理、线性内存与隔离故障计量。
-- **不拥有**：L1 内置算子数值语义（归属 `onlyalpha-operators`）、L2 声明式因子表达式的编译与执行（归属 `onlyalpha-calculation`）、L4 券商与数据源子进程插件协议、HTTP／WS 路由、持久化存储、风控准入、订单身份或实盘人工授权门槛。
-- **直接依赖**：`onlyalpha-domain`（策略输入输出与账户只读视图的交易值对象，见 `onlyalpha_domain::strategy`）、`onlyalpha-strategy`（冻结定义、回调输入和目标决策）、`onlyalpha-operators`、`wasmtime`（仅启用 `cranelift`、`runtime`、`std`、`component-model`，不含任何 `wasmtime-wasi`）、`sha2`、`serde_json`；测试依赖 `wat` 与 `wit-parser`。全库遵守 workspace `unsafe_code = "forbid"`。
+- 负责版本化 WIT 核验、沙箱、算子认证、插件生命周期和 I/O 权限、预算、回执核验。
+- Broker 和 Runtime 分别拥有券商命令与交易经济事实。装配方提供冻结路由、时钟、运输驱动、实际持久化端口、独立 Provider 核验工件及正式授权。Provider 专有协议由插件和核验工件解释。
+- 直接依赖 `onlyalpha-domain`、`onlyalpha-strategy`、`onlyalpha-operators`、`onlyalpha-broker`、`onlyalpha-runtime`、`onlyalpha-json`，以及 pinned `wasmtime`、`wit-parser`、`sha2`、`serde_json` 和用于校验 USD-M 目的地址的 `http`。库内组件夹具使用 `wat` 和 `wit-component`。全库遵守 workspace `unsafe_code = "forbid"`。
 
 [`onlyalpha-json`](../json/README.md) 提供规范记录编码及字节计量。
 
@@ -29,6 +29,9 @@
 - 回调策略（[src/callback_plugin.rs](src/callback_plugin.rs)）：`CallbackExecutionBinding::new` 将冻结 `StrategyDefinition` 的指纹、当前宿主执行契约版本和完整 `ResourceBudget` 绑定为一份记录，可通过 `to_record`／`from_record` 写出并读取。`WasmPluginManager::load_callback_strategy` 接收定义、执行绑定、原始 `.wasm` 字节和可选预算。先核对定义指纹、宿主版本及生效预算，再校验工件 SHA-256、完整 WIT v2 签名、触发类型与因子别名。`WasmCallbackStrategy::binding` 返回已核对的执行绑定，`CallbackExecutionBinding::fingerprint` 对完整规范记录取 SHA-256。宿主通过 `CallbackStrategy` 端口将同一执行指纹和回调结果交给 Runtime。`on_bar` 返回维持或目标总持仓，`on_rebalance` 返回维持或目标权重表。空权重表表示清仓，未知订单和因子缺值均有明确的输入状态。交易执行和策略归属由调用方按正式契约处理。
 - 策略冻结工件验证（[src/manager.rs](src/manager.rs)）：`WasmPluginManager` 实现策略库的 `ArtifactVerifier`。首次验证使用管理器默认预算，复核使用原绑定中的完整预算并核对宿主执行契约版本。两者走同一回调装载校验，返回实际通过校验的 `CallbackExecutionBinding`。
 - 热插拔生命周期管理（[src/manager.rs](src/manager.rs)）：`WasmPluginManager`、`LoadedPluginSummary`、`UnloadReceipt`。
+- `WasmPluginManager::load_source` 和 `load_broker` 按 [WIT v3](../../contracts/wasm/v3/authority.wit) 和冻结装配信息检查实际组件，再发布会话。`source_plugin` 提供 Source 操作、持久 Recorder 和日线证据读取入口。`io` 定义有限队列、绝对截止时间、类型化运输请求和驱动端口。[Source 会话](src/source_plugin.rs) · [运输边界](src/io.rs)
+- `SourceInstallation::verifier_sha256` 绑定独立核验工件，由 `load_source` 接收实际工件。查询、Reference 与日线回放在缺少对应核验入口时拒绝。`WasmSourceSession::bind_daily_evidence` 从已装载会话生成持久化关联，绑定原安装的路由和凭证版本、日线请求与已确认批次。回放经 `DailyEvidence` 从原拥有者一次读回完整证据。[Source 核验接口](../../contracts/wasm/source-verifier-v1/world.wit)
+- Broker 会话经 `gateway` 接到原 Journal、观察存储和授权端口。用 `LiveExecution::verified_gateway_parts` 取得 `drive_pending` 所需的 Runtime 读取端和 Gateway。`read`、`poll_subscription`、`synchronize` 和 `reconcile` 分别处理查询、推送、同步与对账。读操作交付前的授权同时核对实际运输请求和本次查询、订阅或原命令。实际签名发送接收 `CheckedTrade`，它绑定完整已核验的请求和原派发记录。[Broker 会话](src/broker_plugin.rs) · [宿主契约](../../docs/plugin-wit-host-contract.md)
 
 所有沙箱、契约、认证与绑定错误均通过 `Error` 以 Fail-Closed 语义返回，不触发宿主进程 panic 或状态污染。
 
@@ -38,6 +41,11 @@
 - 每次向量求值、市场规则校验和策略 `on_event` 均在独立的全新 `wasmtime::Store<SandboxState>` 中运行，调用结束后立即销毁 Store 并回收全部线性内存。
 - `WasmOperatorStream` 独占一个隔离 `Store`，保存增量事件状态，支持 `capture_state`／`restore_state` 跨新实例确定性恢复；`WasmPluginManager::unload` 从注册表移除插件并报告剩余引用。已有事件流继续持有自己的 Store，释放后可通过 `HostMetricsSnapshot::live_linear_memory_bytes` 核对内存回收。
 - 历史回放通过 `ArtifactBinding` 核对 `.wasm` SHA-256、WIT 契约版本、宿主执行契约版本与规范参数。准入或执行语义变化会改变宿主执行契约标识；WIT 版本单独绑定客体接口。
+- L4 在安装阶段仅链接 authority 资源类型。卸载撤销原会话权限并唤醒正在等待运输的调用。恢复时重新核对冻结安装与原双前缀，原派发只可继续观察或对账。
+- Spot 成交由宿主在写入 Recorder 前逐笔核对原始响应。历史查询按请求窗口裁剪原始成交，精确补齐从首个 ID 逐页核对到末个 ID。写入并读回后才推进位置，连续订阅从已确认的成交恢复游标。
+- `WasmSourceSession::probe_target` 根据冻结声明、已验证的场所配置和用户选择确定探测标的。`start` 接收该标的，宿主用本次请求、响应、深度帧和时钟逐项核验报告。Tushare 的认证、连接与历史数据检查可共用一次日线响应，各项保留各自的结论和错误码。[探测核验](src/source_probe.rs)
+- Broker 轮询一旦开始接收，出错或被取消都会使当前订阅及新单资格失效。重新订阅后须完成账户同步。对当前订阅发起获准的同步会先暂停新单，再读取订阅证据并核对账户和订单；证据读取失败时保持暂停。
+- USD-M 历史查询按原页交付已确认回执，Contract 同时交付已核验的闭合 Bar。Mark、Index、Funding 的派生事实通过 `normalize_usdm_source_row` 生成，输入显式绑定原行、SHA、标的、数据版本、来源序列和接收时间。[Source 会话](src/source_plugin.rs)
 
 `load_strategy` 在加载时冻结规范参数。回放时将保存的完整 `ArtifactBinding` 传给 `get_strategy`，管理器在同一把读锁内核对绑定并返回句柄。`on_event` 接收与 `required_factors` 逐名匹配的因子和只读账户状态，始终使用句柄自己的参数。同一插件 ID 卸载后以其他参数重载，已有句柄仍按原参数执行。
 

@@ -1,4 +1,4 @@
-use crate::{BrokerCommand, Error, Fact, OrderView, Scope, Snapshot, model::*};
+use crate::{BrokerCommand, CommandState, Error, Fact, OrderView, Scope, Snapshot, model::*};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 /// Owning Runtime reader. Implementations MUST read committed Ready records and validate exact
@@ -88,7 +88,7 @@ impl ApplicationReceipt {
             status,
         })
     }
-    pub(crate) fn matches(&self, f: &Fact) -> bool {
+    pub fn matches(&self, f: &Fact) -> bool {
         self.scope == f.scope()
             && self.identity == f.identity()
             && self.fingerprint == f.fingerprint()
@@ -132,6 +132,53 @@ pub enum DispatchResult {
     Received,
     Rejected,
     Unknown,
+}
+
+/// Exact venue observation used for a confirmed externally driven RESULT.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalResultEvidence {
+    sequence: u64,
+    sha256: String,
+    request: u32,
+}
+
+impl ExternalResultEvidence {
+    pub fn new(sequence: u64, sha256: String, request: u32) -> Result<Self, Error> {
+        if sequence == 0 {
+            return Err(err("BROKER_RESULT_EVIDENCE"));
+        }
+        fp(&json!(sha256))?;
+        Ok(Self {
+            sequence,
+            sha256,
+            request,
+        })
+    }
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn request(&self) -> u32 {
+        self.request
+    }
+    pub(crate) fn record(&self) -> Value {
+        json!({"sequence": self.sequence, "sha256": self.sha256, "request": self.request})
+    }
+    pub(crate) fn decode(value: &Value) -> Result<Self, Error> {
+        row(value, &["sequence", "sha256", "request"])?;
+        Self::new(
+            value["sequence"]
+                .as_u64()
+                .ok_or_else(|| err("BROKER_RESULT_EVIDENCE"))?,
+            text(&value["sha256"])?.to_owned(),
+            value["request"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| err("BROKER_RESULT_EVIDENCE"))?,
+        )
+    }
 }
 /// External adapters must declare unsupported capabilities before dispatch. Once entered, errors
 /// are UNKNOWN; Received is only command receipt, never an Accepted/Cancelled trading fact.
@@ -373,11 +420,69 @@ pub trait DiscoveryPort {
     fn discover(&mut self, command: &BrokerCommand) -> Result<Discovery, Error>;
 }
 
-/// The owning protocol creates this only after its actual DISPATCHED append.
+/// Immutable association committed in a WASM command's INTENT before DISPATCHED.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalDispatchBinding {
+    artifact: String,
+    verifier: String,
+    configuration: String,
+    installation: String,
+}
+
+impl ExternalDispatchBinding {
+    pub(crate) fn installation(&self) -> &str {
+        &self.installation
+    }
+
+    pub fn new(
+        artifact: String,
+        verifier: String,
+        configuration: String,
+        installation: String,
+    ) -> Result<Self, Error> {
+        let binding = Self {
+            artifact,
+            verifier,
+            configuration,
+            installation,
+        };
+        for digest in [
+            &binding.artifact,
+            &binding.verifier,
+            &binding.configuration,
+            &binding.installation,
+        ] {
+            fp(&json!(digest))?;
+        }
+        Ok(binding)
+    }
+
+    pub(crate) fn record(&self) -> Value {
+        json!({"artifact": self.artifact, "verifier": self.verifier,
+            "configuration": self.configuration, "installation": self.installation})
+    }
+
+    pub(crate) fn decode(value: &Value) -> Result<Self, Error> {
+        row(
+            value,
+            &["artifact", "verifier", "configuration", "installation"],
+        )?;
+        Self::new(
+            text(&value["artifact"])?.into(),
+            text(&value["verifier"])?.into(),
+            text(&value["configuration"])?.into(),
+            text(&value["installation"])?.into(),
+        )
+    }
+}
+
+/// Read-only evidence of an actual DISPATCHED record. It carries no send capability.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DispatchObservation {
     pub(crate) command: BrokerCommand,
     pub(crate) record: crate::Record,
     pub(crate) admitted_at: Option<Value>,
+    pub(crate) binding: Option<ExternalDispatchBinding>,
 }
 impl DispatchObservation {
     pub fn command(&self) -> &BrokerCommand {
@@ -389,6 +494,29 @@ impl DispatchObservation {
     pub fn admitted_at(&self) -> Option<&Value> {
         self.admitted_at.as_ref()
     }
+    pub fn binding(&self) -> Option<&ExternalDispatchBinding> {
+        self.binding.as_ref()
+    }
+    pub fn sequence(&self) -> u64 {
+        self.record.sequence()
+    }
+    pub fn fingerprint(&self) -> &str {
+        self.record.fingerprint()
+    }
+}
+
+/// Created only by a confirmed new append. Reading or recovering a journal cannot mint it.
+pub struct FreshExternalDispatch(pub(crate) DispatchObservation);
+
+impl FreshExternalDispatch {
+    pub fn observation(&self) -> &DispatchObservation {
+        &self.0
+    }
+}
+
+pub enum ExternalDispatchStart {
+    Started(FreshExternalDispatch),
+    Existing(CommandState),
 }
 /// Finite BACKTEST calculation input. It cannot be supplied as RuntimeReader
 /// and is never returned as a durable Ready token to an external caller.

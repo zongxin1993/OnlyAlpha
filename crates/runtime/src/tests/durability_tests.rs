@@ -166,3 +166,76 @@ fn recovery_rejects_missing_or_reordered_rows_and_an_unready_predecessor() {
         DurableCommitReceipt::from_record(&first, &"c".repeat(64), &row(&first, true)).is_err()
     );
 }
+
+#[test]
+fn live_dispatch_eligibility_requires_the_current_projected_admission() {
+    use onlyalpha_broker::{BrokerCommand, Scope};
+
+    let mut config = support::config();
+    config["runtime_kind"] = json!("LIVE");
+    let binding = TradingBinding::new(
+        RunConfiguration::from_record(config.clone()).unwrap(),
+        &"b".repeat(64),
+    )
+    .unwrap();
+    let mut input = support::open(1, "BUY");
+    input["runtime_kind"] = json!("LIVE");
+    input["payload"]["request"]["account_id"] =
+        input["payload"]["fee_contract"]["binding"]["account_id"].clone();
+    input["payload"]["market"]["request_digest"] =
+        json!(onlyalpha_broker::digest(&input["payload"]["request"]));
+    let admission = genesis(&binding).prepare(&input).unwrap();
+    let read = |records: Vec<Record>| {
+        RecoveryFacts::from_records(
+            &binding,
+            binding.fingerprint(),
+            records.len() as u64,
+            records,
+        )
+        .unwrap()
+    };
+    let ready = read(vec![row(&admission, true)]);
+    let order = input["payload"]["order"].as_str().unwrap();
+    let order_view = ready
+        .owners
+        .order_snapshot(&ready.projected, "cluster", order)
+        .unwrap();
+    let scope = Scope::decode(&json!({
+        "engine": config["engine"], "runtime": config["runtime"], "gateway": config["gateway"],
+        "account": config["account"], "generation": config["generation"], "runtime_kind": "LIVE"
+    }))
+    .unwrap();
+    let command = BrokerCommand::decode(&json!({
+        "schema_version": 1, "scope": scope.record(), "operation": "SUBMIT", "command_id": "submit",
+        "order": order, "client": order_view.client_order_id().value(), "request": input["payload"]["request"]
+    }))
+    .unwrap();
+    let observed = ready.ready_broker_intent(&command, 0).unwrap();
+    assert_eq!(
+        observed.record(),
+        onlyalpha_broker::ReadyIntent::new(
+            command.clone(),
+            admission.prepared().id().to_owned(),
+            admission.prepared().payload_fingerprint().to_owned(),
+        )
+        .unwrap()
+        .at_admission(&input["time"])
+        .unwrap()
+        .record()
+    );
+    assert!(ready.ready_broker_intent(&command, 1).is_err());
+    assert!(
+        read(vec![row(&admission, false)])
+            .ready_broker_intent(&command, 0)
+            .is_err()
+    );
+
+    let mut submission = support::stage(2, 1, "UNKNOWN");
+    submission["runtime_kind"] = json!("LIVE");
+    let outcome = ready.prepare(&submission).unwrap();
+    assert!(
+        read(vec![row(&admission, true), row(&outcome, true)])
+            .ready_broker_intent(&command, 0)
+            .is_err()
+    );
+}

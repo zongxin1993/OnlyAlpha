@@ -1,6 +1,7 @@
 //! Runtime hot-load / hot-unload manager for L3 WASM plugins with exact binding enforcement
 //! and deterministic linear-memory reclamation accounting.
 
+use crate::broker_plugin::{BrokerDefinition, BrokerInstallation, WasmBrokerSession};
 use crate::callback_plugin::{CallbackExecutionBinding, WasmCallbackStrategy};
 use crate::certification::{CertificationRequest, certify_extended_operator};
 use crate::config::{HostMetricsSnapshot, ResourceBudget, WasmHostEngine};
@@ -11,6 +12,7 @@ use crate::contract::{
 use crate::market_rule_plugin::WasmMarketRulePlugin;
 use crate::operator_plugin::{UnverifiedExtendedOperator, WasmExtendedOperator};
 use crate::sandbox::CompiledComponent;
+use crate::source_plugin::{SourceDefinition, SourceInstallation, WasmSourceSession};
 use crate::strategy_plugin::WasmStrategyPlugin;
 use onlyalpha_strategy::{definition::StrategyDefinition, freeze::ArtifactVerifier};
 use std::collections::BTreeMap;
@@ -63,6 +65,8 @@ enum LoadedEntry {
     ExtendedOperator(Box<WasmExtendedOperator>),
     MarketRule(WasmMarketRulePlugin),
     Strategy(WasmStrategyPlugin),
+    DataSource(Arc<SourceDefinition>),
+    Broker(Arc<BrokerDefinition>),
 }
 
 impl LoadedEntry {
@@ -71,6 +75,8 @@ impl LoadedEntry {
             Self::ExtendedOperator(_) => PluginKind::ExtendedOperator,
             Self::MarketRule(_) => PluginKind::MarketRule,
             Self::Strategy(_) => PluginKind::Strategy,
+            Self::DataSource(_) => PluginKind::DataSource,
+            Self::Broker(_) => PluginKind::Broker,
         }
     }
 
@@ -79,6 +85,8 @@ impl LoadedEntry {
             Self::ExtendedOperator(p) => p.artifact_sha256(),
             Self::MarketRule(p) => p.artifact_sha256(),
             Self::Strategy(p) => p.artifact_sha256(),
+            Self::DataSource(p) => p.artifact(),
+            Self::Broker(p) => p.artifact(),
         }
     }
 
@@ -87,6 +95,8 @@ impl LoadedEntry {
             Self::ExtendedOperator(p) => &p.certificate().host_version,
             Self::MarketRule(p) => p.host_version(),
             Self::Strategy(p) => &p.binding().host_version,
+            Self::DataSource(_) => HOST_RUNTIME_VERSION,
+            Self::Broker(_) => HOST_RUNTIME_VERSION,
         }
     }
 
@@ -95,6 +105,16 @@ impl LoadedEntry {
             Self::ExtendedOperator(p) => p.strong_ref_count(),
             Self::MarketRule(p) => p.strong_ref_count(),
             Self::Strategy(p) => p.strong_ref_count(),
+            Self::DataSource(p) => Arc::strong_count(p),
+            Self::Broker(p) => Arc::strong_count(p),
+        }
+    }
+
+    fn wit_contract_version(&self) -> &str {
+        match self {
+            Self::DataSource(_) => "onlyalpha:provider/data-source-provider@1.0.0",
+            Self::Broker(_) => "onlyalpha:provider/broker-provider@1.0.0",
+            _ => WIT_CONTRACT_VERSION,
         }
     }
 }
@@ -124,6 +144,60 @@ impl WasmPluginManager {
 
     pub fn metrics(&self) -> HostMetricsSnapshot {
         self.engine.metrics()
+    }
+
+    /// Load, check and create a Source session with no effects during initialization.
+    pub fn load_source(
+        &self,
+        wasm_bytes: &[u8],
+        verifier_bytes: Option<&[u8]>,
+        installation: SourceInstallation,
+        budget: Option<ResourceBudget>,
+    ) -> Result<WasmSourceSession> {
+        self.ensure_slot_free(&installation.declaration.plugin_id)?;
+        let definition = SourceDefinition::load(
+            Arc::clone(&self.engine),
+            wasm_bytes,
+            verifier_bytes,
+            installation,
+            budget.unwrap_or(self.default_budget),
+        )?;
+        let session = definition.open()?;
+        let id = definition.id().to_owned();
+        let mut slots = self.plugins.write().map_err(|_| Error::LockPoisoned)?;
+        if slots.contains_key(&id) {
+            return Err(Error::PluginAlreadyLoaded { plugin_id: id });
+        }
+        slots.insert(id, LoadedEntry::DataSource(definition));
+        self.engine.metrics_handle().record_plugin_loaded();
+        Ok(session)
+    }
+
+    /// Load the exact artifact and its independent verifier before publishing a Broker session.
+    pub fn load_broker(
+        &self,
+        wasm_bytes: &[u8],
+        verifier_bytes: Option<&[u8]>,
+        installation: BrokerInstallation,
+        budget: Option<ResourceBudget>,
+    ) -> Result<WasmBrokerSession> {
+        self.ensure_slot_free(&installation.declaration.plugin_id)?;
+        let definition = BrokerDefinition::load(
+            Arc::clone(&self.engine),
+            wasm_bytes,
+            verifier_bytes,
+            installation,
+            budget.unwrap_or(self.default_budget),
+        )?;
+        let session = definition.open()?;
+        let id = definition.id().to_owned();
+        let mut slots = self.plugins.write().map_err(|_| Error::LockPoisoned)?;
+        if slots.contains_key(&id) {
+            return Err(Error::PluginAlreadyLoaded { plugin_id: id });
+        }
+        slots.insert(id, LoadedEntry::Broker(definition));
+        self.engine.metrics_handle().record_plugin_loaded();
+        Ok(session)
     }
 
     /// Loads, verifies (SHA-256 + zero-WASI + WIT interface), automatically certifies
@@ -252,6 +326,11 @@ impl WasmPluginManager {
     /// reference so linear memory and compiled code are reclaimed cleanly.
     pub fn unload(&self, plugin_id: &str) -> Result<UnloadReceipt> {
         let mut guard = self.plugins.write().map_err(|_| Error::LockPoisoned)?;
+        match guard.get(plugin_id) {
+            Some(LoadedEntry::DataSource(source)) => source.lease.revoke()?,
+            Some(LoadedEntry::Broker(broker)) => broker.lease.revoke()?,
+            _ => (),
+        }
         let Some(entry) = guard.remove(plugin_id) else {
             return Err(Error::PluginNotFound {
                 plugin_id: plugin_id.to_owned(),
@@ -386,6 +465,12 @@ impl WasmPluginManager {
             });
         }
         match entry {
+            LoadedEntry::DataSource(_) | LoadedEntry::Broker(_) => {
+                return Err(Error::BindingMismatch {
+                    plugin_id: binding.plugin_id.clone(),
+                    detail: "I/O provider requires its typed frozen installation".into(),
+                });
+            }
             LoadedEntry::ExtendedOperator(op)
                 if *op.canonical_parameters() != binding.canonical_parameters =>
             {
@@ -422,7 +507,7 @@ impl WasmPluginManager {
                 plugin_id: plugin_id.clone(),
                 kind: entry.kind(),
                 artifact_sha256: entry.artifact_sha256().to_owned(),
-                wit_contract_version: WIT_CONTRACT_VERSION.to_owned(),
+                wit_contract_version: entry.wit_contract_version().to_owned(),
                 host_version: entry.host_version().to_owned(),
                 ready: true,
             })

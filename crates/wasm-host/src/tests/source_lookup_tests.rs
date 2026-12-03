@@ -1,0 +1,335 @@
+use super::*;
+use wit::OperationResult;
+
+fn verifier(case: &str, wire: &Value, raw: Option<(&[u8], &Value)>, empty: &Value) -> Vec<u8> {
+    source_verifier_fixture("lookup-verifier", |name, function, image, resolve| {
+        let args = image
+            .layout
+            .field_offsets(function.params.iter().map(|parameter| &parameter.ty));
+        assert!(
+            resolve
+                .wasm_signature(ABI.export_variant(), function)
+                .indirect_params
+        );
+        let (input_at, input_ty) = args[1];
+        let (observations, observed_ty) = args[2];
+        let input_at = input_at.size_wasm32();
+        let observations = observations.size_wasm32();
+        let observed_count = observations + 4;
+        let TypeDefKind::Variant(variants) = image.kind(*input_ty) else {
+            unreachable!()
+        };
+        let discriminator = variants
+            .cases
+            .iter()
+            .position(|variant| variant.name == case)
+            .unwrap();
+        let valid_input = format!(
+            "(i32.eq (i32.load8_u offset={input_at} (local.get 0)) (i32.const {discriminator}))"
+        );
+        let result_ty = function.result.unwrap();
+        let absent = image.put(result_ty, &Value::Null);
+        if name == "lookup-next-v1" {
+            let next = image.put(result_ty, wire);
+            return format!(
+                r#"
+                (if (result i32) (i32.and {valid_input} (i32.eqz (i32.load offset={observed_count} (local.get 0))))
+                    (then (i32.const {next})) (else (i32.const {absent})))
+            "#
+            );
+        }
+        let TypeDefKind::List(observation) = *image.kind(*observed_ty) else {
+            unreachable!()
+        };
+        let (response, response_ty) = image.field(observation, "response");
+        let (bytes, _) = image.field(response_ty, "bytes");
+        let bytes_at = response + bytes;
+        let length_at = bytes_at + 4;
+        let empty_result = image.put(result_ty, empty);
+        let empty_bytes = image.bytes(b"[]");
+        let compare = |at: usize, count: usize| {
+            format!(
+                r#"
+            (i32.and
+                (i32.eq (i32.load offset={length_at} (i32.load offset={observations} (local.get 0))) (i32.const {count}))
+                (call $equals (i32.load offset={bytes_at} (i32.load offset={observations} (local.get 0))) (i32.const {at}) (i32.const {count})))
+        "#
+            )
+        };
+        let rejects = format!(
+            r#"
+            (if (i32.eqz {valid_input}) (then (return (i32.const {absent}))))
+            (if (i32.ne (i32.load offset={observed_count} (local.get 0)) (i32.const 1)) (then (return (i32.const {absent}))))
+        "#
+        );
+        let accepts_raw = raw.map_or_else(String::new, |(bytes, result)| {
+            let address = image.bytes(bytes);
+            let result = image.put(result_ty, result);
+            let same = compare(address, bytes.len());
+            format!("(if {same} (then (return (i32.const {result}))))")
+        });
+        let is_empty = compare(empty_bytes, 2);
+        format!(
+            "{rejects}{accepts_raw}(if (result i32) {is_empty} (then (i32.const {empty_result})) (else (i32.const {absent})))"
+        )
+    })
+}
+
+fn quote(instrument: &str, price: &str) -> Value {
+    json!({"instrument":instrument, "last":price, "change-percent":"2.5", "event-ns":1_000_000})
+}
+
+fn run(
+    kind: FixtureKind,
+    verifier: Option<&[u8]>,
+    request: wit::OperationRequest,
+    steps: &[Value],
+    replies: Vec<TransportResponse>,
+    expected_reads: usize,
+) -> Result<SourceOutput> {
+    let mut session = load_source_fixture_with_verifier(kind, steps, None, verifier);
+    let mut driver = Driver {
+        calls: 0,
+        replies: replies.into(),
+    };
+    let output = session
+        .start(request, &mut driver, &super::super::super::Clock, None)
+        .and_then(|mut operation| super::super::super::immediately(operation.next()));
+    assert_eq!(driver.calls, expected_reads);
+    output
+}
+
+#[test]
+fn lookup_uses_the_actual_authorized_request_and_response_to_prove_quotes() {
+    let raw =
+        json!([{"symbol":"BTCUSDT","lastPrice":"25","priceChangePercent":"2.5","closeTime":1}]);
+    let bytes = serde_json::to_vec(&raw).unwrap();
+    let reference = json!({"quotes":[quote("BTCUSDT.BINANCE", "25")]});
+    let empty = json!({"quotes":[]});
+    let wire = json!({"method":"get","route":"ticker","host":"fixture.invalid","port":443,
+        "path":"/api/v3/ticker/24hr","query":"symbols=%5B%22BTCUSDT%22%5D","body":[]});
+    let artifact = verifier("quotes", &wire, Some((&bytes, &reference)), &empty);
+    let request = wit::OperationRequest::Quotes(vec!["BTCUSDT".into()]);
+    let send = rest_read(1, "ticker", &[("symbols", r#"["BTCUSDT"]"#)]);
+    let done = json!({"done":reference});
+    assert!(
+        matches!(run(FixtureKind::Quotes, Some(&artifact), request.clone(), &[send.clone(), done.clone()],
+        vec![http_response(raw.clone())], 1).unwrap(), SourceOutput::Finished(OperationResult::Quotes(quotes)) if quotes.len() == 1 && quotes[0].last == "25")
+    );
+    assert!(
+        matches!(run(FixtureKind::Quotes, Some(&artifact), request.clone(), &[send.clone(), json!({"done":empty})],
+        vec![http_response(json!([]))], 1).unwrap(), SourceOutput::Finished(OperationResult::Quotes(quotes)) if quotes.is_empty())
+    );
+    let mut failed = http_response(raw.clone());
+    if let TransportResponse::Http(reply) = &mut failed {
+        reply.status = 206;
+    }
+    for (steps, responses, reads, code) in [
+        (vec![done.clone()], vec![], 0, "WASM_SOURCE_LOOKUP_EVIDENCE"),
+        (
+            vec![
+                rest_read(1, "ticker", &[("symbols", r#"["ETHUSDT"]"#)]),
+                done.clone(),
+            ],
+            vec![],
+            0,
+            "WASM_SOURCE_LOOKUP_REQUEST",
+        ),
+        (
+            vec![
+                send.clone(),
+                json!({"done":{"quotes":[quote("ETHUSDT.BINANCE","25")]}}),
+            ],
+            vec![http_response(raw.clone())],
+            1,
+            "WASM_SOURCE_LOOKUP_EVIDENCE",
+        ),
+        (
+            vec![
+                send.clone(),
+                json!({"done":{"quotes":[quote("BTCUSDT.BINANCE","bad")]}}),
+            ],
+            vec![http_response(raw.clone())],
+            1,
+            "WASM_SOURCE_LOOKUP_EVIDENCE",
+        ),
+        (
+            vec![
+                send.clone(),
+                rest_read(2, "ticker", &[("symbols", r#"["BTCUSDT"]"#)]),
+            ],
+            vec![http_response(raw.clone())],
+            1,
+            "WASM_SOURCE_LOOKUP_REQUEST",
+        ),
+        (
+            vec![send.clone(), done.clone()],
+            vec![http_response(
+                json!([{"symbol":"BTCUSDT","lastPrice":"26"}]),
+            )],
+            1,
+            "WASM_SOURCE_VERIFIER_RESULT",
+        ),
+        (
+            vec![send.clone(), done.clone()],
+            vec![failed],
+            1,
+            "WASM_SOURCE_FAILED_RESPONSE",
+        ),
+    ] {
+        let error = run(
+            FixtureKind::Quotes,
+            Some(&artifact),
+            request.clone(),
+            &steps,
+            responses,
+            reads,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(code), "{error}");
+    }
+    let error = run(FixtureKind::Quotes, None, request, &[send, done], vec![], 0).unwrap_err();
+    assert!(
+        error.to_string().contains("WASM_SOURCE_VERIFIER_REQUIRED"),
+        "{error}"
+    );
+    assert!(matches!(
+        try_load_source_fixture(
+            FixtureKind::Quotes,
+            &[],
+            None,
+            Some(&artifact),
+            Some("0".repeat(64))
+        ),
+        Err(crate::Error::Sha256Mismatch { .. })
+    ));
+}
+
+#[test]
+fn instruments_and_historical_securities_require_actual_responses_even_for_empty_results() {
+    for (kind, tag, input, wire, send) in [
+        (
+            FixtureKind::Instruments,
+            "instruments",
+            wit::OperationRequest::Instruments(vec![]),
+            json!({"method":"get","route":"exchange-info","host":"fixture.invalid","port":443,
+             "path":"/api/v3/exchangeInfo","query":"showPermissionSets=false&permissions=SPOT","body":[]}),
+            rest_read(
+                1,
+                "exchange-info",
+                &[("showPermissionSets", "false"), ("permissions", "SPOT")],
+            ),
+        ),
+        (
+            FixtureKind::Day,
+            "historical-securities",
+            wit::OperationRequest::HistoricalSecurities,
+            json!({"method":"post","route":"daily","host":"fixture.invalid","port":443,
+             "path":"/","query":"","body":b"stock_basic"}),
+            json!({"transport":{"id":1,"effect":{"http":{"route":"daily","method":"post","query":[],"body":b"stock_basic"}}}}),
+        ),
+    ] {
+        let empty = json!({(tag): []});
+        let artifact = verifier(tag, &wire, None, &empty);
+        let done = json!({"done":empty});
+        let output = run(
+            kind,
+            Some(&artifact),
+            input.clone(),
+            &[send, done.clone()],
+            vec![http_response(json!([]))],
+            1,
+        )
+        .unwrap();
+        assert!(
+            matches!(&output,SourceOutput::Finished(OperationResult::Instruments(rows)) if rows.is_empty())
+                || matches!(&output,SourceOutput::Finished(OperationResult::HistoricalSecurities(rows)) if rows.is_empty())
+        );
+        let error = run(kind, Some(&artifact), input, &[done], vec![], 0).unwrap_err();
+        assert!(
+            error.to_string().contains("WASM_SOURCE_LOOKUP_EVIDENCE"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn lookup_expires_after_independent_verification_and_before_driver_handoff() {
+    struct FuelClock<'a> {
+        manager: &'a WasmPluginManager,
+        expires_after_fuel: std::cell::Cell<u64>,
+    }
+
+    impl crate::io::IoClock for FuelClock<'_> {
+        fn monotonic_ns(&self) -> u64 {
+            if self.manager.metrics().total_fuel_consumed >= self.expires_after_fuel.get() {
+                100
+            } else {
+                0
+            }
+        }
+
+        fn received_at_ns(&self) -> i64 {
+            30
+        }
+
+        fn until(&self, _: u64) -> impl std::future::Future<Output = ()> {
+            std::future::pending()
+        }
+    }
+
+    let verify = source_verifier_fixture("lookup-verifier", |name, function, image, _| {
+        let result = function.result.unwrap();
+        if name == "lookup-next-v1" {
+            let wire = image.put(
+                result,
+                &json!({"method":"get","route":"ticker","host":"fixture.invalid","port":443,
+                "path":"/api/v3/ticker/24hr","query":"symbols=%5B%22BTCUSDT%22%5D","body":[]}),
+            );
+            // The independent verifier advances the fake clock's fuel threshold, while a
+            // dispatch would be observable immediately in the driver's call count.
+            format!(
+                "(local $checks i32) (loop $verify
+                    (local.set $checks (i32.add (local.get $checks) (i32.const 1)))
+                    (br_if $verify (i32.lt_u (local.get $checks) (i32.const 1024))))
+                 (i32.const {wire})"
+            )
+        } else {
+            format!("(i32.const {})", image.put(result, &Value::Null))
+        }
+    });
+    let manager = WasmPluginManager::new(ResourceBudget::default()).unwrap();
+    let mut session = load_source_fixture_in(
+        &manager,
+        FixtureKind::Quotes,
+        &[rest_read(1, "ticker", &[("symbols", r#"["BTCUSDT"]"#)])],
+        None,
+        Some(&verify),
+        Some(crate::sha256_hex(&verify)),
+    )
+    .unwrap();
+    let clock = FuelClock {
+        manager: &manager,
+        expires_after_fuel: std::cell::Cell::new(u64::MAX),
+    };
+    let mut driver = Driver {
+        calls: 0,
+        replies: [http_response(json!([]))].into(),
+    };
+    {
+        let mut operation = session
+            .start(
+                wit::OperationRequest::Quotes(vec!["BTCUSDT".into()]),
+                &mut driver,
+                &clock,
+                None,
+            )
+            .unwrap();
+        let threshold = manager.metrics().total_fuel_consumed + 1000;
+        clock.expires_after_fuel.set(threshold);
+        let error = super::super::super::immediately(operation.next()).unwrap_err();
+        assert!(error.to_string().contains("WASM_IO_TIMEOUT"), "{error}");
+        assert!(manager.metrics().total_fuel_consumed >= threshold);
+    }
+    assert_eq!(driver.calls, 0);
+}
