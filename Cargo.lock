@@ -1731,7 +1731,6 @@ dependencies = [
  "onlyalpha-broker",
  "onlyalpha-domain",
  "onlyalpha-execution",
- "onlyalpha-integration-contract",
  "onlyalpha-json",
  "onlyalpha-runtime",
  "onlyalpha-wasm-host",
@@ -1815,7 +1814,6 @@ dependencies = [
  "onlyalpha-broker-virtual",
  "onlyalpha-domain",
  "onlyalpha-execution",
- "onlyalpha-integration-contract",
  "onlyalpha-json",
  "onlyalpha-market-crypto",
  "onlyalpha-position",
@@ -1835,7 +1833,6 @@ dependencies = [
 name = "onlyalpha-data-source-binance-component"
 version = "0.11.1"
 dependencies = [
- "http",
  "onlyalpha-data-source-binance",
  "onlyalpha-domain",
  "onlyalpha-wasm-guest",
@@ -1868,7 +1865,6 @@ dependencies = [
  "bigdecimal",
  "jiff",
  "onlyalpha-domain",
- "onlyalpha-integration-contract",
  "onlyalpha-json",
  "onlyalpha-market-cn-ashare",
  "onlyalpha-wasm-host",
@@ -1967,20 +1963,6 @@ dependencies = [
  "criterion",
  "onlyalpha-domain",
  "onlyalpha-json",
- "serde_json",
- "sha2 0.11.1",
-]
-
-[[package]]
-name = "onlyalpha-integration-contract"
-version = "0.11.1"
-dependencies = [
- "bigdecimal",
- "criterion",
- "onlyalpha-domain",
- "onlyalpha-json",
- "onlyalpha-market-data-construction",
- "serde",
  "serde_json",
  "sha2 0.11.1",
 ]

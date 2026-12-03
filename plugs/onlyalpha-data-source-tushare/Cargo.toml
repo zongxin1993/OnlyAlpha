@@ -22,7 +22,6 @@ onlyalpha-json = { path = "../../crates/json", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
-onlyalpha-integration-contract = { path = "../../crates/integration-contract" }
 onlyalpha-json = { path = "../../crates/json" }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }

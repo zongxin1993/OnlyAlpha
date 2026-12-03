@@ -15,7 +15,7 @@
 | 入口 | 输入与结果 |
 |---|---|
 | [component::install](src/component.rs) | 接受两个工件的实际字节和期望摘要、冻结配置以及宿主预算，返回经校验的 Broker 会话。调用方用会话创建 Gateway，提供 Journal、观察存储和当前授权。 |
-| [SpotTransport](src/component_transport.rs) | 从显式信任根、时钟、版本化凭证解析器和安装路由建立 HTTPS/WSS 运输。下单与撤单在最终授权内签名并对已经握手的 TLS 连接完成首次写入。 |
+| [SpotTransport](src/component_transport.rs) | 从宿主提供的 `ExplicitTlsRoots`、时钟、版本化凭证解析器和安装路由建立 HTTPS/WSS 运输。信任根无证书或含无效证书时拒绝构造。下单与撤单在最终授权内签名并对已经握手的 TLS 连接完成首次写入。 |
 | [storage::open](src/storage.rs) | 独占打开指定目录，以给定条数和单条字节预算维护文件 Journal 与观察日志。重开时核对原始记录、连续位置、哈希、Scope 与 Journal 关联。 |
 | [Broker Gateway](../../crates/wasm-host/src/broker_plugin.rs) | 通过会话执行读取、订阅、同步、派发与原单对账。现货资产按币种报告，多资产账户不能据此推导单币权益。现货持仓查询不返回衍生品仓位。成交查询按原订单与标的关联。 |
 | [usdm_order_parameters](src/codec.rs) | 根据规范化执行意图和实际仓位模式生成 USD-M 参数；这个纯转换函数没有网络副作用。 |
@@ -32,5 +32,14 @@
 在仓库根目录执行 `python3 scripts/unit_tests.py` 运行库单测。构建 `onlyalpha-broker-binance-component` 和 `onlyalpha-broker-binance-verifier` 的 `wasm32-unknown-unknown` release 目标，再将该目录传入 `ONLYALPHA_WASM_CORE_DIR`，以 `cargo test -p onlyalpha-broker-binance --test wasm_artifacts` 运行[实际工件功能测试](tests/wasm_artifacts.rs)。
 
 专项在本机 HTTPS/WSS 对端验证签名、首写、撤销、限流、原单对账、成交回放、持久化回执及故障后重开。双意图用例在首笔成功、第二笔准入前中断，核对重启后没有再次拉取行情或为第二笔生成准入记录。测试凭证和测试信任根仅用于回环场所。生产后端接入及真实账户启用由部署方另行授权。
+
+[真实 Spot Testnet 专项](tests/support/spot_testnet.rs)默认忽略。单独获得人工授权后，使用 `wasm_artifacts` 下的 `spot_testnet::authorized_spot_testnet_limits_and_cancels` 精确选择该用例并传入 `--ignored --exact`。用例执行 BTCUSDT 和 ETHUSDT 限价买入及原单撤销，验证两类场所 ACK，并保存原单对账证据。测试 Runtime 的交易模式为 LIVE，场所固定为 Spot Testnet。市价成交、佣金和订阅在本机 TLS/WSS 对端验证。
+
+以下变量均使用 `ONLYALPHA_BINANCE_TESTNET_` 前缀。
+
+- `AUTHORIZED=1` 表示本次人工许可。提供专用账户的 `UID`、`CREDENTIAL_VERSION`、`API_KEY`、`API_SECRET`、显式 `CA_PEM` 和 `CURRENCIES`。币种按逗号分隔为 `CODE:precision`，覆盖该账户返回的所有余额币种。
+- 提供独立封装并核对过的 `EXECUTION_SHA256` 和 `VERIFIER_SHA256`。文件须与 `ONLYALPHA_WASM_CORE_DIR` 装载的组件对应。
+- 提供 `BTC_LIMIT` 和 `ETH_LIMIT`，格式为 `数量@限价`。人工依据当前 Testnet 交易规则和行情确定订单条件。首写前将两笔的限价本金相加，与整次 `MAX_USDT` 比较。每笔还须满足已核验的可用资金和 Runtime 准入。
+- 提供独立于仓库的 `EVIDENCE_DIR` 和全新的 `RUN_ID`，限 1 至 8 位 ASCII 字母数字。专用账户须没有其它未结委托。失败时保留原目录，使用日志中的原客户端号核对原命令。
 
 场所协议参见 [Spot REST](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md)、[WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md) 和[用户数据流](https://github.com/binance/binance-spot-api-docs/blob/master/user-data-stream.md)。

@@ -16,4 +16,3 @@ onlyalpha-wasm-guest = { path = "../../../crates/wasm-guest" }
 onlyalpha-data-source-binance = { path = ".." }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
 onlyalpha-domain = { path = "../../../crates/domain" }
-http = { version = "=1.5.0", default-features = false, features = ["std"] }

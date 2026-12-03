@@ -2,7 +2,7 @@ use super::*;
 use onlyalpha_data_source_binance::component_installation::{
     FileHistoryRecorder, PublicHttpDriver, PublicTransport, TransportClock,
 };
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     io::{AuthenticationFields, Method, Route, RouteProtocol, RouteUse},
     source_plugin::{SourceOutput, SourceRaw, SourceRecorder},
@@ -130,7 +130,7 @@ async fn an_ahead_trade_is_confirmed_only_after_all_missing_original_trades() {
         let identity = installation.profile.identity.clone();
         let clock = TransportClock::default();
         let trust =
-            Trust::explicit_roots(vec![include_bytes!("../fixtures/probe-ca.pem").to_vec()])
+            ExplicitTlsRoots::new(vec![include_bytes!("../fixtures/probe-ca.pem").to_vec()])
                 .unwrap();
         let http =
             PublicHttpDriver::spot(c, &trust, clock, Some(rest.local_addr().unwrap())).unwrap();

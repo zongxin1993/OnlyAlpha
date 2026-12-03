@@ -6,16 +6,14 @@ use onlyalpha_data_source_binance::{
         Artifact, FileHistoryRecorder, PublicHttpDriver, TransportClock, install,
     },
     reference_capture::original_sha256,
-    spot_rest::PublicRest,
 };
 use onlyalpha_domain::time::OnlyUtcDateTime;
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     ResourceBudget, WasmPluginManager,
     io::{AuthenticationFields, Method, Route, RouteProtocol, RouteUse, Routes},
     source_plugin::{SourceOutput, types::*},
 };
-use serde_json::value::RawValue;
 use std::{
     env, fs,
     path::Path,
@@ -59,7 +57,7 @@ async fn authorized_public_spot_reference_and_closed_minutes_on_three_environmen
         Ok("1")
     );
     let path = env::var_os("ONLYALPHA_BINANCE_PUBLIC_TEST_CA_PEM").expect("需要专项信任根路径");
-    let trust = Trust::explicit_roots(vec![fs::read(path).unwrap()]).unwrap();
+    let trust = ExplicitTlsRoots::new(vec![fs::read(path).unwrap()]).unwrap();
     let dir =
         env::var_os("ONLYALPHA_WASM_CORE_DIR").expect("需要编译的 Binance Source 及两个核验器");
     let components = ["component", "lookup_verifier", "reference_verifier"]
@@ -100,15 +98,6 @@ async fn authorized_public_spot_reference_and_closed_minutes_on_three_environmen
     ] {
         let deadline = Instant::now() + Duration::from_secs(30);
         tokio::time::timeout_at(deadline.into(), async {
-            let raw = RawValue::from_string(
-                serde_json::json!({"environment":environment,"endpoint_profile":profile})
-                    .to_string(),
-            )
-            .unwrap();
-            let rest = PublicRest::from_configuration(&raw, 65536, &trust).unwrap();
-            assert_eq!(rest.rest_base(), format!("https://{host}"));
-            rest.ping(deadline).await.unwrap();
-            let server = rest.server_time(deadline).await.unwrap();
             let mut spec = installation::spot_installation(&hashes[0]);
             let Configuration::Spot(config) = &mut spec.configuration else {
                 unreachable!()
@@ -118,6 +107,7 @@ async fn authorized_public_spot_reference_and_closed_minutes_on_three_environmen
             config.timeout_ns = 30_000_000_000;
             let clock = TransportClock::default();
             let mut transport = PublicHttpDriver::spot(config, &trust, clock, None).unwrap();
+            let server = transport.spot_server_time(deadline).await.unwrap();
             spec.profile.identity.environment = environment.into();
             spec.profile.identity.source_id = source.into();
             if environment != "SPOT_TESTNET" {

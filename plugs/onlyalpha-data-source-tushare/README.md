@@ -12,7 +12,7 @@ Domain 负责币种、量价精度、时区、日期和 Session 模板。CN A �
 
 ## 公开接口
 
-- `daily_authoring` 提供配置声明。`wasm::install` 接受执行组件、证券与日历查询核验器、日线核验器及各自批准摘要，为 XSHG、XSHE 或 XBSE 装配会话。Probe 支持按场所选默认证券，分别报告认证、连通和历史数据检查结果。[配置声明](src/lib.rs) · [组件装配](src/wasm.rs)
+- `wasm::install` 根据类型化 WIT 配置、执行组件、查询及日线核验器和各自批准的摘要，为 XSHG、XSHE 或 XBSE 装配会话。Probe 支持按场所选默认证券，分别报告认证、连通和历史数据结果。成功包络中违反表格 Schema 的响应在 native 运输拒绝，Probe 报告 `TUSHARE_REQUEST_FAILED`。[组件装配](src/wasm.rs)
 - `HistoricalSecurities` 按范围请求证券。股票清单使用 `stock_basic(exchange, list_status=L)`。场内基金候选使用 `fund_basic(market=E)`，完整保留跨交易所的原始响应，按场所筛选 SH、SZ 或 BJ 行。基金候选可包含 ETF、LOF；ETF 日线的类别由调用方冻结的证券规格确定。[证券与日历查询](src/lookup_wire.rs)
 - `HistoricalCalendar` 接受版本化模板和首尾均包含的日期区间。交易日来自 `trade_cal` 的逐日结果，Session、时区和特殊交易日规则来自模板。北交所使用 SSE 的开闭市日期，输出保留 XBSE 和调用方的 Session。日期缺失、重复行开闭冲突或特殊会话与开闭市不一致都会失败。[日历转换](src/calendar_wire.rs) · [交易日校验](src/daily.rs)
 - `DailyArchive::load` 接受冻结会话、日线请求、数据版本、批次标识及调用方保存的原确认。请求明确指定标的、资产类型、CNY 币种、价格与数量精度、UTC 半开区间、Session 模板和复权语义。返回已核验的日线和原始证据绑定。[日线归档](src/wasm/evidence.rs) · [日线投影](src/day_wire.rs)
@@ -29,6 +29,6 @@ Domain 负责币种、量价精度、时区、日期和 Session 模板。CN A �
 
 使用固定 Rust 工具链以 `wasm32-unknown-unknown` 构建三个客体，再用固定版本的组件编码器生成安装工件。[执行组件](component/Cargo.toml) · [查询核验器](lookup-verifier/Cargo.toml) · [日线核验器](daily-verifier/Cargo.toml)
 
-工件专项通过本机受控 HTTPS 检查 Probe、原件核验、取消、超时、归档重开与错绑定。显式真实 Tushare 测试使用相同组件入口，只有获得专项授权并提供专用 token 和信任根后才能运行。[组件专项](tests/wasm_artifacts.rs) · [配置声明测试](tests/authoring.rs)
+工件专项通过本机受控 HTTPS 检查 Probe、表格拒绝、原件核验、取消、超时、归档重开与错绑定。显式真实 Tushare 测试使用相同组件入口，只有获得专项授权并提供专用 token 和信任根后才能运行。[组件专项](tests/wasm_artifacts.rs)
 
 服务商协议与单位见 [HTTP 协议](https://tushare.pro/document/1?doc_id=130)、[日线单位](https://tushare.pro/document/2?doc_id=27)、[交易日历](https://tushare.pro/document/2?doc_id=26)及[动态复权](https://tushare.pro/document/2?doc_id=146)。

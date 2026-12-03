@@ -1,9 +1,9 @@
 //! Public Spot REST acquisition. Product owns durable admission and publication;
 //! these operations return original bytes and never mutate a Product store.
 pub(crate) use crate::wire::decode_json;
-use onlyalpha_integration_contract::{authoring::parse_configuration_object, source::Trust};
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use reqwest::{Client, Url, redirect, retry};
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -12,106 +12,19 @@ pub(crate) const MINUTE_MS: i64 = 60_000;
 #[cfg(test)]
 use crate::wire::symbol;
 pub use crate::wire::{Error, NATIVE_MINUTES, Result, native_interval};
-pub(crate) fn configuration_error(error: onlyalpha_integration_contract::Error) -> Error {
-    if error == onlyalpha_integration_contract::Error::Unavailable {
-        Error::ConfigurationUnavailable
-    } else {
-        Error::Configuration
-    }
-}
-
 #[derive(Clone)]
-pub struct PublicRest {
+pub(crate) struct PublicRest {
     client: Client,
     base: Url,
-    source_id: &'static str,
     timeout: Duration,
     response_limit: usize,
 }
 impl PublicRest {
-    /// Consume an already selected exact Integration public configuration. No
-    /// provider endpoint discovery, fallback or credential surface exists.
-    /// TLS trust is immutable, explicit Host input. No ambient proxy or CA discovery.
-    pub fn from_configuration(input: &RawValue, work: usize, trust: &Trust) -> Result<Self> {
-        Self::configured(input, work, trust.roots_pem())
-    }
-    pub(crate) fn configured(input: &RawValue, work: usize, roots: &[Vec<u8>]) -> Result<Self> {
-        crate::spot_authoring(work)
-            .and_then(|r| r.validate_public_configuration(input, work))
-            .map_err(configuration_error)?;
-        let document = parse_configuration_object(input, work).map_err(configuration_error)?;
-        let values = document.value();
-        let environment = values["environment"].as_str().unwrap_or("GLOBAL");
-        let default_profile = if environment == "GLOBAL" {
-            "PUBLIC_MARKET_DATA"
-        } else {
-            "DEFAULT"
-        };
-        let profile = values["endpoint_profile"]
-            .as_str()
-            .unwrap_or(default_profile);
-        let (rest, source_id) = Self::spot_endpoint(environment, profile)?;
-        let seconds = values
-            .get("timeout_seconds")
-            .map(|v| v.as_f64().ok_or(Error::Configuration))
-            .transpose()?
-            .unwrap_or(10.0);
-        let timeout = Duration::try_from_secs_f64(seconds).map_err(|_| Error::Configuration)?;
-        let limit = values
-            .get("max_response_bytes")
-            .map(|v| {
-                v.as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or(Error::Configuration)
-            })
-            .transpose()?
-            .unwrap_or(RESPONSE_BUDGET);
-        Self::from_endpoint(
-            Url::parse(rest).map_err(|_| Error::Configuration)?,
-            source_id,
-            timeout,
-            limit,
-            roots,
-            None,
-        )
-    }
-
-    pub(crate) fn spot_endpoint(
-        environment: &str,
-        profile: &str,
-    ) -> Result<(&'static str, &'static str)> {
-        Ok(match (environment, profile) {
-            ("GLOBAL", p) => {
-                let rest = match p {
-                    "PUBLIC_MARKET_DATA" => "https://data-api.binance.vision",
-                    "STANDARD" => "https://api.binance.com",
-                    "GCP" => "https://api-gcp.binance.com",
-                    "API1" => "https://api1.binance.com",
-                    "API2" => "https://api2.binance.com",
-                    "API3" => "https://api3.binance.com",
-                    "API4" => "https://api4.binance.com",
-                    _ => return Err(Error::Configuration),
-                };
-                (rest, "binance.spot.market_data.live")
-            }
-            ("US", "DEFAULT") => ("https://api.binance.us", "binance.spot.market_data.us"),
-            ("SPOT_TESTNET", p) if matches!(p, "DEFAULT" | "GCP") => (
-                if p == "GCP" {
-                    "https://api1.testnet.binance.vision"
-                } else {
-                    "https://testnet.binance.vision"
-                },
-                "binance.spot.market_data.spot_testnet",
-            ),
-            _ => return Err(Error::Configuration),
-        })
-    }
     pub(crate) fn from_endpoint(
         base: Url,
-        source_id: &'static str,
         timeout: Duration,
         limit: usize,
-        roots: &[Vec<u8>],
+        roots: &ExplicitTlsRoots,
         address: Option<std::net::SocketAddr>,
     ) -> Result<Self> {
         if base.scheme() != "https"
@@ -127,10 +40,15 @@ impl PublicRest {
         {
             return Err(Error::Configuration);
         }
-        let certs = roots
-            .iter()
-            .map(|r| reqwest::Certificate::from_pem(r).map_err(|_| Error::Configuration))
-            .collect::<Result<Vec<_>>>()?;
+        let mut certs = Vec::new();
+        for pem in roots.bundles() {
+            let bundle =
+                reqwest::Certificate::from_pem_bundle(pem).map_err(|_| Error::Configuration)?;
+            if bundle.is_empty() {
+                return Err(Error::Configuration);
+            }
+            certs.extend(bundle);
+        }
         let builder = Client::builder();
         let builder = match address {
             Some(addr) => builder.resolve(base.host_str().ok_or(Error::Configuration)?, addr),
@@ -150,13 +68,9 @@ impl PublicRest {
         Ok(Self {
             client,
             base,
-            source_id,
             timeout,
             response_limit: limit.min(RESPONSE_BUDGET),
         })
-    }
-    pub fn source_id(&self) -> &str {
-        self.source_id
     }
     pub fn rest_base(&self) -> &str {
         self.base.as_str().trim_end_matches('/')
@@ -256,13 +170,6 @@ impl PublicRest {
         }
         Ok((status, retry_after_ms, bytes))
     }
-    pub async fn ping(&self, deadline: Instant) -> Result<()> {
-        let response = self.get("/api/v3/ping", deadline).await?;
-        if response != serde_json::json!({}) {
-            return Err(Error::Shape);
-        }
-        Ok(())
-    }
     pub async fn server_time(&self, deadline: Instant) -> Result<i64> {
         let response = self.get("/api/v3/time", deadline).await?;
         response["serverTime"]
@@ -287,54 +194,36 @@ fn decode_gzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::value::RawValue;
-    fn test_configuration(input: &RawValue, work: usize) -> Result<PublicRest> {
-        PublicRest::configured(input, work, &[])
+    #[test]
+    fn typed_spot_endpoints_resolve_only_the_supported_environment_pairs() {
+        use crate::wire::spot_host;
+        for (environment, profile, host) in [
+            ("GLOBAL", "PUBLIC_MARKET_DATA", "data-api.binance.vision"),
+            ("GLOBAL", "API4", "api4.binance.com"),
+            ("US", "DEFAULT", "api.binance.us"),
+            ("SPOT_TESTNET", "DEFAULT", "testnet.binance.vision"),
+            ("SPOT_TESTNET", "GCP", "api1.testnet.binance.vision"),
+        ] {
+            assert_eq!(spot_host(environment, profile), Some(host));
+        }
+        for (environment, profile) in [
+            ("US", "PUBLIC_MARKET_DATA"),
+            ("GLOBAL", "DEFAULT"),
+            ("SPOT_TESTNET", "STANDARD"),
+            ("LIVE", "DEFAULT"),
+        ] {
+            assert_eq!(spot_host(environment, profile), None);
+        }
     }
 
     #[test]
-    fn configured_public_transport_keeps_market_environments_distinct() {
-        let global =
-            test_configuration(RawValue::from_string("{}".into()).unwrap().as_ref(), 65536)
-                .unwrap();
-        assert_eq!(global.source_id(), "binance.spot.market_data.live");
-        assert_eq!(global.rest_base(), "https://data-api.binance.vision");
-        let us = test_configuration(
-            RawValue::from_string(r#"{"environment":"US"}"#.into())
-                .unwrap()
-                .as_ref(),
-            65536,
-        )
-        .unwrap();
-        assert_eq!(us.source_id(), "binance.spot.market_data.us");
-        assert_eq!(us.rest_base(), "https://api.binance.us");
-        let testnet = test_configuration(
-            RawValue::from_string(r#"{"environment":"SPOT_TESTNET"}"#.into())
-                .unwrap()
-                .as_ref(),
-            65536,
-        )
-        .unwrap();
-        assert_eq!(testnet.source_id(), "binance.spot.market_data.spot_testnet");
-        assert_eq!(testnet.rest_base(), "https://testnet.binance.vision");
+    fn driver_rejects_each_empty_certificate_bundle_before_transport() {
+        let roots = ExplicitTlsRoots::new(vec![b"no PEM certificates".to_vec()]).unwrap();
+        let url = Url::parse("https://fapi.binance.com").unwrap();
         assert!(
-            test_configuration(
-                RawValue::from_string(r#"{"environment":"US","endpoint_profile":"API1"}"#.into())
-                    .unwrap()
-                    .as_ref(),
-                65536
-            )
-            .is_err()
+            PublicRest::from_endpoint(url, Duration::from_secs(1), 1024, &roots, None).is_err()
         );
-        assert!(
-            test_configuration(
-                RawValue::from_string(r#"{"rest_base_url":"http://127.0.0.1"}"#.into())
-                    .unwrap()
-                    .as_ref(),
-                65536
-            )
-            .is_err()
-        );
+        assert!(public_tls(&roots).is_err());
     }
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -379,11 +268,21 @@ mod tests {
                 stream.write_all(&reply).unwrap();
             }
         });
-        let mut client =
-            test_configuration(RawValue::from_string("{}".into()).unwrap().as_ref(), 65536)
-                .unwrap();
-        client.base = reqwest::Url::parse(&base).unwrap();
-        (client, rx, task)
+        (
+            PublicRest {
+                client: Client::builder()
+                    .no_proxy()
+                    .redirect(redirect::Policy::none())
+                    .retry(retry::never())
+                    .build()
+                    .unwrap(),
+                base: Url::parse(&base).unwrap(),
+                timeout: Duration::from_secs(10),
+                response_limit: RESPONSE_BUDGET,
+            },
+            rx,
+            task,
+        )
     }
     #[test]
     fn unicode_spot_symbols_keep_the_exact_provider_identity() {
@@ -577,30 +476,26 @@ mod gzip_regressions {
     }
 }
 
-pub(crate) fn public_tls(
-    trust: &Trust,
-) -> std::result::Result<rustls::ClientConfig, onlyalpha_integration_contract::source::SourceError>
-{
-    use onlyalpha_integration_contract::source::SourceError;
+pub(crate) fn public_tls(trust: &ExplicitTlsRoots) -> Result<rustls::ClientConfig> {
     use rustls::pki_types::pem::PemObject;
     let mut roots = rustls::RootCertStore::empty();
-    for pem in trust.roots_pem() {
+    for pem in trust.bundles() {
         let mut count = 0;
         for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
             roots
-                .add(cert.map_err(|_| SourceError::Invalid)?)
-                .map_err(|_| SourceError::Invalid)?;
+                .add(cert.map_err(|_| Error::Configuration)?)
+                .map_err(|_| Error::Configuration)?;
             count += 1;
         }
         if count == 0 {
-            return Err(SourceError::Invalid);
+            return Err(Error::Configuration);
         }
     }
     let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|_| SourceError::Invalid)?
+    .map_err(|_| Error::Configuration)?
     .with_root_certificates(roots)
     .with_no_client_auth();
     Ok(tls)

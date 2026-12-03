@@ -2,7 +2,7 @@ use super::*;
 use onlyalpha_data_source_binance::component_installation::{
     FileHistoryRecorder, PublicHttpDriver, TransportClock,
 };
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     io::{AuthenticationFields, Method, Route, RouteProtocol, RouteUse},
     source_plugin::{SourceInstallation, SourceOutput, SourceRecorder},
@@ -125,7 +125,7 @@ async fn confirmed_pages(
         sha256: &hashes[index],
     };
     let c = BinanceUsdmConfig {
-        rest_base_url: format!("https://127.0.0.1:{port}"),
+        rest_base_url: format!("HtTpS://LOCALHOST:{port}"),
         timeout_ns: 5_000_000_000,
         max_response_bytes: 65536,
         rest_page_size: limit,
@@ -150,72 +150,161 @@ async fn confirmed_pages(
         ),
     ];
     let reference = route == "usdm-contract" && !invalid && !fail_recording;
-    let routes = Routes::new(
-        std::iter::once(Route {
-            key: route.into(),
-            host: "127.0.0.1".into(),
-            port,
-            path: path.into(),
-            purpose: RouteUse::SourceRead,
-            protocol: RouteProtocol::Https {
-                method: Method::Get,
-                query_keys: [symbol_key, "startTime", "endTime", "limit"]
-                    .into_iter()
-                    .chain((!funding).then_some("interval"))
-                    .map(String::from)
-                    .collect(),
-            },
-            credential: None,
-            authentication: AuthenticationFields::default(),
-        })
-        .chain(ref_routes.iter().map(|(_, name, path)| Route {
-            key: name.to_string(),
-            port,
-            host: "127.0.0.1".into(),
-            path: path.to_string(),
-            purpose: RouteUse::SourceRead,
-            protocol: RouteProtocol::Https {
-                method: Method::Get,
-                query_keys: Default::default(),
-            },
-            credential: None,
-            authentication: Default::default(),
-        })),
-    )
-    .unwrap();
+    let make_routes = |host: &str, port| {
+        Routes::new(
+            std::iter::once(Route {
+                key: route.into(),
+                host: host.into(),
+                port,
+                path: path.into(),
+                purpose: RouteUse::SourceRead,
+                protocol: RouteProtocol::Https {
+                    method: Method::Get,
+                    query_keys: [symbol_key, "startTime", "endTime", "limit"]
+                        .into_iter()
+                        .chain((!funding).then_some("interval"))
+                        .map(String::from)
+                        .collect(),
+                },
+                credential: None,
+                authentication: AuthenticationFields::default(),
+            })
+            .chain(ref_routes.iter().map(|(_, name, path)| Route {
+                key: name.to_string(),
+                port,
+                host: host.into(),
+                path: path.to_string(),
+                purpose: RouteUse::SourceRead,
+                protocol: RouteProtocol::Https {
+                    method: Method::Get,
+                    query_keys: Default::default(),
+                },
+                credential: None,
+                authentication: Default::default(),
+            })),
+        )
+        .unwrap()
+    };
+    let routes = make_routes("LOCALHOST", port);
+    let installation = |configuration, routes: Routes| SourceInstallation {
+        artifact_sha256: hashes[0].clone(),
+        declaration: declaration(),
+        configuration: Configuration::Usdm(configuration),
+        profile: SourceProfile {
+            identity: identity.clone(),
+            normalizer: "binance.usdm.native".into(),
+            capabilities: vec![Capability::UsdmReference, Capability::UsdmHistory],
+            resume_max_bars: 0,
+            constructions: vec![],
+        },
+        routes,
+        queue: TransportQueue::new(1, 1).unwrap(),
+        io_budget: IoBudget {
+            timeout_ns: 5_000_000_000,
+            requests: 4,
+            request_bytes: 4096,
+            response_bytes: 65536,
+            output_bytes: 1048576,
+            streams: 0,
+        },
+        component_handles: 16,
+        reference_routes: ref_routes
+            .iter()
+            .map(|(role, key, _)| (*role, key.to_string()))
+            .collect(),
+    };
     let manager = WasmPluginManager::new(ResourceBudget::default()).unwrap();
+    let trust = ExplicitTlsRoots::new(vec![CA.into()]).unwrap();
+    let clock = TransportClock::default();
+    if reference {
+        for (url, valid) in [
+            ("https://example.com", true),
+            ("HTTPS://example.com/", true),
+            ("https://EXAMPLE.com/", true),
+            ("https://ascii-label.example/", true),
+            ("https://example.com:00443/", true),
+            ("https://127.0.0.1:9443/", true),
+            ("https://example.com/api", false),
+            ("https://example.com/.%2f", false),
+            ("http://example.com", false),
+            ("https://user@example.com", false),
+            ("https://example.com/?q=1", false),
+            ("https://example.com/#x", false),
+            ("https://example.com:0", false),
+            ("https://example.com:+443/", false),
+            ("https://example.com:65536/", false),
+            ("https://[::1]/", false),
+            ("https://xn--0.example/", false),
+            ("https://XN--bcher-kva.example/", false),
+            ("https://127.000.000.001/", false),
+        ] {
+            let mut input = c.clone();
+            input.rest_base_url = url.into();
+            let validator = WasmPluginManager::new(ResourceBudget::default()).unwrap();
+            let wasm = install(
+                &validator,
+                a(0),
+                a(1),
+                a(2),
+                installation(input.clone(), routes.clone()),
+                None,
+            );
+            assert_eq!(wasm.is_ok(), valid, "{url}");
+            assert_eq!(
+                PublicHttpDriver::usdm(&input, &trust, clock).is_ok(),
+                valid,
+                "{url}"
+            );
+        }
+        for invalid_routes in [
+            make_routes("127.0.0.1", port),
+            make_routes("LOCALHOST", if port == 443 { 444 } else { 443 }),
+        ] {
+            struct NoNetwork;
+            impl onlyalpha_wasm_host::io::TransportDriver for NoNetwork {
+                type Response = std::future::Ready<onlyalpha_wasm_host::io::TransportResponse>;
+                fn start_read(
+                    &mut self,
+                    _: &onlyalpha_wasm_host::io::TransportRequest,
+                    _: u64,
+                    _: usize,
+                ) -> onlyalpha_wasm_host::Result<Self::Response> {
+                    panic!("route mismatch reached the transport")
+                }
+                fn release_stream(&mut self, _: u64) {}
+            }
+            let validator = WasmPluginManager::new(ResourceBudget::default()).unwrap();
+            let mut mismatched = install(
+                &validator,
+                a(0),
+                a(1),
+                a(2),
+                installation(c.clone(), invalid_routes),
+                None,
+            )
+            .unwrap();
+            let mut network = NoNetwork;
+            let failure = match mismatched.start(
+                OperationRequest::FetchUsdmPublicReference,
+                &mut network,
+                &clock,
+                None,
+            ) {
+                Err(error) => error,
+                Ok(mut operation) => operation.next().await.unwrap_err(),
+            };
+            assert!(
+                failure.to_string().contains("WASM_SOURCE_REFERENCE"),
+                "{failure}"
+            );
+        }
+    }
     let mut session = install(
         &manager,
         a(0),
         a(1),
         a(2),
-        SourceInstallation {
-            artifact_sha256: hashes[0].clone(),
-            declaration: declaration(),
-            configuration: Configuration::Usdm(c.clone()),
-            profile: SourceProfile {
-                identity: identity.clone(),
-                normalizer: "binance.usdm.native".into(),
-                capabilities: vec![Capability::UsdmReference, Capability::UsdmHistory],
-                resume_max_bars: 0,
-                constructions: vec![],
-            },
-            routes: routes.clone(),
-            queue: TransportQueue::new(1, 1).unwrap(),
-            io_budget: IoBudget {
-                timeout_ns: 5_000_000_000,
-                requests: 4,
-                request_bytes: 4096,
-                response_bytes: 65536,
-                output_bytes: 1048576,
-                streams: 0,
-            },
-            component_handles: 16,
-            reference_routes: ref_routes
-                .iter()
-                .map(|(role, key, _)| (*role, key.to_string()))
-                .collect(),
-        },
+        installation(c.clone(), routes.clone()),
         None,
     )
     .unwrap();
@@ -248,8 +337,6 @@ async fn confirmed_pages(
     if fail_recording {
         fs::create_dir(root.join("capture/.pending")).unwrap();
     }
-    let clock = TransportClock::default();
-    let trust = Trust::explicit_roots(vec![CA.into()]).unwrap();
     let mut driver = PublicHttpDriver::usdm(&c, &trust, clock).unwrap();
     let server = std::thread::spawn(move || {
         let tls = Arc::new(
@@ -281,6 +368,12 @@ async fn confirmed_pages(
                 header.push(b[0]);
                 assert!(header.len() < 8192)
             }
+            let host_header = String::from_utf8_lossy(&header);
+            assert!(
+                host_header
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case(&format!("host: localhost:{port}")))
+            );
             (stream, header)
         };
         let mut sent = Vec::new();

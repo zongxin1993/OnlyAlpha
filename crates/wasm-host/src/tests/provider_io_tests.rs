@@ -4,6 +4,20 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
+#[test]
+fn installer_supplies_finite_nonempty_pem_bundles() {
+    assert!(ExplicitTlsRoots::new(vec![]).is_err());
+    assert!(ExplicitTlsRoots::new(vec![vec![]]).is_err());
+    assert!(ExplicitTlsRoots::new(vec![vec![1]; 65]).is_err());
+    assert!(ExplicitTlsRoots::new(vec![vec![1; 1024 * 1024 + 1]]).is_err());
+    let roots =
+        ExplicitTlsRoots::new(vec![b"first bundle".to_vec(), b"second bundle".to_vec()]).unwrap();
+    assert_eq!(
+        roots.bundles(),
+        [b"first bundle".to_vec(), b"second bundle".to_vec()]
+    );
+}
+
 #[derive(Default)]
 struct Clock(AtomicU64);
 

@@ -5,14 +5,13 @@ use onlyalpha_broker_binance::{
     component_transport::{Addresses, SpotTransport},
     storage,
 };
-use onlyalpha_integration_contract::source::Trust;
 use onlyalpha_wasm_host::{
     Error, ResourceBudget, Result, WasmPluginManager,
     broker_plugin::{
         BrokerAccess, BrokerAuthority, BrokerScope, Configuration, Connection, Currency,
         Environment, ReadRequest, ReadResult, RuntimeKind,
     },
-    io::{IoBudget, IoClock, Method, TransportQueue, TransportRequest},
+    io::{ExplicitTlsRoots, IoBudget, IoClock, Method, TransportQueue, TransportRequest},
     sha256_hex,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -334,7 +333,7 @@ fn signed_account_reads_bind_uid_currency_and_durable_observation() {
         &sha,
         BrokerAccess::ReadOnly,
         VERSION,
-        &Trust::explicit_roots(vec![CA.into()]).unwrap(),
+        &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
         clock.clone(),
         move |v| {
             if v == VERSION {
@@ -486,7 +485,7 @@ fn subscribed_frame_binds_actual_epoch_and_commits_observed_balances() {
         &sha,
         BrokerAccess::ReadOnly,
         VERSION,
-        &Trust::explicit_roots(vec![CA.into()]).unwrap(),
+        &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
         clock.clone(),
         move |v| {
             if v == VERSION {
@@ -523,5 +522,7 @@ fn subscribed_frame_binds_actual_epoch_and_commits_observed_balances() {
 mod live;
 #[path = "support/runtime_owner.rs"]
 mod runtime_owner;
+#[path = "support/spot_testnet.rs"]
+mod spot_testnet;
 #[path = "support/verifier.rs"]
 mod verifier;

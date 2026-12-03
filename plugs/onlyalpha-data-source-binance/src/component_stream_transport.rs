@@ -1,7 +1,7 @@
 //! 冻结 WSS 订阅、TLS 和可取消的逐帧读取。
 use super::{PublicHttpDriver, TransportClock};
 use futures_util::{SinkExt, StreamExt};
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     Error, Result,
     io::{
@@ -37,22 +37,21 @@ impl PublicTransport {
     pub fn new(
         http: PublicHttpDriver,
         config: &onlyalpha_wasm_host::source_plugin::types::BinanceSpotConfig,
-        trust: &Trust,
+        trust: &ExplicitTlsRoots,
     ) -> Result<Self> {
         Self::with_address(http, config, trust, None)
     }
     pub fn with_address(
         http: PublicHttpDriver,
         config: &onlyalpha_wasm_host::source_plugin::types::BinanceSpotConfig,
-        trust: &Trust,
+        trust: &ExplicitTlsRoots,
         address: Option<std::net::SocketAddr>,
     ) -> Result<Self> {
-        let (rest, _) = crate::spot_rest::PublicRest::spot_endpoint(
-            &config.environment,
-            &config.endpoint_profile,
-        )
-        .map_err(|_| invalid())?;
-        if http.rest.rest_base() != rest || config.max_message_bytes == 0 {
+        let rest_host = crate::wire::spot_host(&config.environment, &config.endpoint_profile)
+            .ok_or_else(invalid)?;
+        if http.rest.rest_base().strip_prefix("https://") != Some(rest_host)
+            || config.max_message_bytes == 0
+        {
             return Err(invalid());
         }
         let (host, port) = match (

@@ -6,7 +6,6 @@ use crate::{
     private_http, stream,
 };
 use futures_util::SinkExt;
-use onlyalpha_integration_contract::source::Trust;
 use onlyalpha_wasm_host::{
     Error, Result,
     broker_plugin::{
@@ -14,8 +13,8 @@ use onlyalpha_wasm_host::{
         RuntimeKind, StreamAttachment, TradingTransport,
     },
     io::{
-        FrameKind, HttpRequest, IoClock, Method, Receipt, Response, Route, RouteUse, StreamFrame,
-        TransportDriver, TransportRequest, TransportResponse,
+        ExplicitTlsRoots, FrameKind, HttpRequest, IoClock, Method, Receipt, Response, Route,
+        RouteUse, StreamFrame, TransportDriver, TransportRequest, TransportResponse,
     },
 };
 use std::{
@@ -79,7 +78,7 @@ impl<C: IoClock + 'static, F: Fn(&str) -> Result<Arc<BoundCredentials>>> SpotTra
         artifact: &str,
         access: BrokerAccess,
         credential: &str,
-        trust: &Trust,
+        trust: &ExplicitTlsRoots,
         clock: Arc<C>,
         resolve: F,
         addresses: Addresses,

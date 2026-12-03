@@ -7,6 +7,7 @@ use onlyalpha_domain::{
     identifiers::OnlyInstrumentId,
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
     time::OnlyTimestamp,
+    value::{OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_execution::{CommitIntent, Components, Record, Store, coordinate, recover};
 use onlyalpha_runtime::{
@@ -214,12 +215,35 @@ pub struct FileOwner {
     components: Components,
     head: RuntimeFactPosition,
     opened: Option<LiveInputStart>,
+    order: SpotOrder,
     pub(super) interrupt_second_admission: bool,
 }
 impl FileOwner {
     pub fn open(root: &Path, scope: Scope, journal: FileJournal) -> Result<Self> {
+        Self::open_for_order(
+            root,
+            scope,
+            journal,
+            SpotOrder {
+                instrument: ASSET.parse().map_err(fail)?,
+                quantity: OnlyQuantity::new("4".parse().map_err(fail)?, 0).map_err(fail)?,
+                reference: OnlyPrice::new("10.00".parse().map_err(fail)?, 2).map_err(fail)?,
+                order_type: OnlyOrderType::Limit,
+                at_ns: 1_000_000_000,
+            },
+            "1000.00000000",
+        )
+    }
+    pub(super) fn open_for_order(
+        root: &Path,
+        scope: Scope,
+        journal: FileJournal,
+        order: SpotOrder,
+        available_cash: &str,
+    ) -> Result<Self> {
         let mut config = scope.record();
-        let settings = json!({"schema_version":1,"currency":currency(),"initial_cash":"1000.00000000","capitals":{"cluster":"1000.00000000"},"profiles":{"cluster":{"schema_version":1,"revision":"revision","instruments":[ASSET],"rules":[]}},"instruments":[{"schema_version":1,"id":ASSET,"price_precision":2,"quantity_precision":0,"multiplier":"1"}]});
+        let instrument = order.instrument.to_string();
+        let settings = json!({"schema_version":1,"currency":currency(),"initial_cash":available_cash,"capitals":{"cluster":available_cash},"profiles":{"cluster":{"schema_version":1,"revision":"revision","instruments":[instrument],"rules":[]}},"instruments":[{"schema_version":1,"id":instrument,"price_precision":order.reference.precision(),"quantity_precision":order.quantity.precision(),"multiplier":"1"}]});
         config
             .as_object_mut()
             .unwrap()
@@ -242,6 +266,7 @@ impl FileOwner {
             components,
             head,
             opened: None,
+            order,
             interrupt_second_admission: false,
         };
         if let LiveInputState::Open(s) = owner.live_input_state()? {
@@ -325,7 +350,12 @@ impl FileOwner {
     }
     fn input(&self, op: &str, payload: Value, id: &str, time: i64, source: &str) -> Value {
         let mut v = self.scope.record();
-        let attrs = json!({"schema_version":1,"cluster":"cluster","revision":"revision","input_id":id,"time":time,"runtime_sequence":self.head.sequence+1,"trading_day":"1970-01-01","day_index":1,"source_ref":source,"op":op,"payload":payload});
+        let date = OnlyTimestamp::from_unix_nanos(time.into())
+            .to_datetime()
+            .unwrap()
+            .date();
+        let day_index = time.div_euclid(86_400_000_000_000) + 1;
+        let attrs = json!({"schema_version":1,"cluster":"cluster","revision":"revision","input_id":id,"time":time,"runtime_sequence":self.head.sequence+1,"trading_day":date.to_string(),"day_index":day_index,"source_ref":source,"op":op,"payload":payload});
         v.as_object_mut()
             .unwrap()
             .extend(attrs.as_object().unwrap().clone());
@@ -339,6 +369,8 @@ fn fee_contract(
     mut contract: Value,
     order: &onlyalpha_domain::execution::OnlyOrderSnapshot,
     at: &OnlyTimestamp,
+    scope_record: &Value,
+    reference: &OnlyPrice,
 ) -> Result<Value> {
     use onlyalpha_domain::{
         fee::{OnlyOrderFeeApplicabilityScopeIdentity, OnlyOrderFeePolicyBinding},
@@ -356,6 +388,7 @@ fn fee_contract(
         OnlyOrderFeeApplicabilityScopeIdentity::create(scope).map_err(fail)?;
     fields.instrument_id = order.instrument_id().clone();
     fields.order_id = order.order_id().clone();
+    fields.runtime_id = string(&scope_record["runtime"])?.parse().map_err(fail)?;
     fields.bound_at = at.clone();
     fields.charge_currency = c;
     fields.fingerprint.clear();
@@ -375,12 +408,9 @@ fn fee_contract(
     }
     contract["funding"]["binding_fingerprint"] = json!(binding.fingerprint());
     contract["funding"]["order_id"] = order.order_id().to_record();
-    let price = order
-        .price()
-        .as_ref()
-        .ok_or_else(|| fail("LIMIT_PRICE_REQUIRED"))?;
-    let exact = onlyalpha_domain::numeric::only_multiply(price.value(), order.quantity().value())
-        .map_err(fail)?;
+    let exact =
+        onlyalpha_domain::numeric::only_multiply(reference.value(), order.quantity().value())
+            .map_err(fail)?;
     let notional =
         onlyalpha_domain::numeric::only_quantize(&exact, &"0.00000001".parse().map_err(fail)?)
             .map_err(fail)?
@@ -419,7 +449,6 @@ impl EconomicOwner for FileOwner {
         .map_err(fail)
     }
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission> {
-        use onlyalpha_domain::value::{OnlyPrice, OnlyQuantity};
         let Some(start) = self.opened.clone() else {
             return Err(fail("INPUT_REQUIRED"));
         };
@@ -427,21 +456,23 @@ impl EconomicOwner for FileOwner {
             "../../../../test-data/execution/domain-inputs.json"
         ))?;
         let mut r = data["request"].clone();
-        if intent.instrument().to_string() != ASSET
+        if intent.instrument() != &self.order.instrument
             || intent.side() != OnlyOrderSide::Buy
-            || intent.order_type() != OnlyOrderType::Limit
+            || intent.order_type() != self.order.order_type
             || intent.time_in_force() != OnlyTimeInForce::Gtc
+            || intent.quantity() != self.order.quantity.value()
+            || intent.limit_price() != self.order.limit_price()
         {
-            return Err(fail("EXPECTED_CONTROLLED_SPOT_LIMIT"));
+            return Err(fail("EXPECTED_FROZEN_SPOT_ORDER"));
         }
         r["instrument_id"] = intent.instrument().to_record();
         r["account_id"] = json!({"schema_version":1,"value":self.scope.record()["account"]});
-        r["quantity"] = OnlyQuantity::new(intent.quantity().clone(), 0)
-            .map_err(fail)?
-            .to_record();
-        r["price"] = OnlyPrice::new(intent.limit_price().unwrap().clone(), 2)
-            .map_err(fail)?
-            .to_record();
+        r["quantity"] = self.order.quantity.to_record();
+        r["price"] = self
+            .order
+            .limit_price()
+            .map_or(Value::Null, |_| self.order.reference.to_record());
+        r["order_type"] = json!(self.order.order_type.as_str());
         r["time_in_force"] = json!("GTC");
         r["request_id"]["value"] = json!(format!("request-{}", self.head.sequence + 1));
         let time = i64::try_from(at.unix_nanos()).map_err(fail)?;
@@ -454,10 +485,19 @@ impl EconomicOwner for FileOwner {
         if self.interrupt_second_admission && order.order_id().value() == "runtime-ORDER-000002" {
             return Err(fail("INTERRUPTED_BEFORE_SECOND_ADMISSION"));
         }
-        let contract = fee_contract(data["fee_contract"].clone(), &order, at)?;
+        let contract = fee_contract(
+            data["fee_contract"].clone(),
+            &order,
+            at,
+            &self.scope.record(),
+            &self.order.reference,
+        )?;
         let command=BrokerCommand::decode(&json!({"schema_version":1,"scope":self.scope.record(),"operation":"SUBMIT","command_id":format!("submit-{}",order.order_id()),"order":order.order_id().value(),"client":order.client_order_id().value(),"request":r})).map_err(fail)?;
         let id = broker::digest(&json!([start.source.input(), command.id()]));
-        let p = json!({"schema_version":1,"request":r,"fee_contract":contract,"fee_budget":"0","market":{"schema_version":1,"verdict":"ACCEPT","source_ref":format!("market-{id}"),"request_digest":broker::digest(&r),"notional":contract["funding"]["principal_reservation"],"rounding":"HALF_EVEN"},"order":order.order_id().value(),"collateral":collateral()});
+        let mut p = json!({"schema_version":1,"request":r,"fee_contract":contract,"fee_budget":"0","market":{"schema_version":1,"verdict":"ACCEPT","source_ref":format!("market-{id}"),"request_digest":broker::digest(&r),"notional":contract["funding"]["principal_reservation"],"rounding":"HALF_EVEN"},"order":order.order_id().value(),"collateral":collateral()});
+        if intent.order_type() == OnlyOrderType::Market {
+            p["market"]["reference_price"] = self.order.reference.to_record();
+        }
         self.commit(self.input("ADMIT", p, &id, time, &id), None)?;
         Ok(Admission {
             facts: vec![command.record()],
@@ -671,8 +711,25 @@ impl DurableEconomicOwner for FileOwner {
         Ok(())
     }
 }
+#[derive(Clone)]
+pub(super) struct SpotOrder {
+    pub instrument: OnlyInstrumentId,
+    pub quantity: OnlyQuantity,
+    pub reference: OnlyPrice,
+    pub order_type: OnlyOrderType,
+    pub at_ns: i64,
+}
+impl SpotOrder {
+    fn limit_price(&self) -> Option<&onlyalpha_domain::numeric::OnlyDecimal> {
+        (self.order_type == OnlyOrderType::Limit).then(|| self.reference.value())
+    }
+    fn market_record(&self) -> Value {
+        json!({"instrument":self.instrument.to_string(),"at":self.at_ns,"close":self.reference.value().to_string()})
+    }
+}
 pub struct Source {
     path: PathBuf,
+    order: SpotOrder,
     pulled: bool,
 }
 impl Source {
@@ -682,7 +739,7 @@ impl Source {
     fn original(&self) -> Result<MarketBar> {
         let bytes = fs::read(&self.path).map_err(fail)?;
         let value: Value = serde_json::from_slice(&bytes)?;
-        if value != market_record() {
+        if value != self.order.market_record() {
             return Err(fail("UNCONFIRMED_MARKET_INPUT"));
         }
         let position = MarketSourcePosition::new(
@@ -703,9 +760,6 @@ impl Source {
         )?
         .with_source_position(position))
     }
-}
-fn market_record() -> Value {
-    json!({"instrument":ASSET,"at":1_000_000_000,"close":"10.00"})
 }
 impl TradingEventPort for Source {
     fn next_event(&mut self) -> Result<Option<TradingEvent>> {
@@ -734,7 +788,7 @@ impl TradingEventPort for Source {
         Ok(())
     }
 }
-pub struct Strategy(usize);
+pub struct Strategy(SpotOrder, usize);
 impl StrategyPort for Strategy {
     fn decide(
         &self,
@@ -746,14 +800,14 @@ impl StrategyPort for Strategy {
             OrderIntent::new(
                 instrument.clone(),
                 OnlyOrderSide::Buy,
-                OnlyOrderType::Limit,
-                "4".parse().map_err(fail)?,
-                Some("10.00".parse().map_err(fail)?),
+                self.0.order_type,
+                self.0.quantity.value().clone(),
+                self.0.limit_price().cloned(),
                 OnlyTimeInForce::Gtc,
-                "controlled-spot-limit"
+                "spot-contract"
             )
             .map_err(fail)?;
-            self.0
+            self.1
         ])
     }
 }
@@ -763,24 +817,26 @@ pub fn assemble<G: AuthorizedLiveGateway<FileOwner>>(
     count: usize,
 ) -> Result<TradingTask<Source, Strategy, LiveExecution<FileOwner, G>>> {
     let path = owner.db.root.join("source-bar");
+    let order = owner.order.clone();
     if matches!(owner.live_input_state()?, LiveInputState::Empty)
         && !path.try_exists().map_err(fail)?
     {
         let mut f = File::create_new(&path).map_err(fail)?;
-        f.write_all(&serde_json::to_vec(&market_record())?)
+        f.write_all(&serde_json::to_vec(&order.market_record())?)
             .and_then(|_| f.sync_all())
             .map_err(fail)?;
     }
     let binding = owner.binding.clone();
     OnlyAlphaRuntime::new()?.live(
         &binding,
-        vec![ASSET.parse().map_err(fail)?],
+        vec![order.instrument.clone()],
         vec![NamedFactorExpr::compile("close", "$close")?],
         Source {
             path,
+            order: order.clone(),
             pulled: false,
         },
-        Strategy(count),
+        Strategy(order, count),
         LiveExecution::new(owner, gateway)?,
     )
 }

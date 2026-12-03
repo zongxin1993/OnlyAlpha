@@ -2,7 +2,7 @@ use super::*;
 use onlyalpha_data_source_binance::component_installation::{
     FileHistoryRecorder, PublicHttpDriver, PublicTransport, TransportClock,
 };
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     io::{AuthenticationFields, IoClock, Method, Route, RouteProtocol, RouteUse},
     source_plugin::SourceOutput,
@@ -161,7 +161,7 @@ async fn spot_bars_recover_from_the_checkpoint_and_only_publish_bound_frames() {
         std::sync::atomic::AtomicI64::new(180_000_000_000),
     );
     let trust =
-        Trust::explicit_roots(vec![include_bytes!("../fixtures/probe-ca.pem").to_vec()]).unwrap();
+        ExplicitTlsRoots::new(vec![include_bytes!("../fixtures/probe-ca.pem").to_vec()]).unwrap();
     let http =
         PublicHttpDriver::spot(c, &trust, clock.0, Some(rest.local_addr().unwrap())).unwrap();
     let mut transport =

@@ -182,18 +182,6 @@
       "status": "reference-required"
     },
     {
-      "crate": "integration-contract",
-      "target": "workload",
-      "operation": "IntegrationTypeId::new / invalid latest alias rejection",
-      "unit": "identifiers",
-      "sizes": [
-        16,
-        128,
-        740
-      ],
-      "status": "reference-required"
-    },
-    {
       "crate": "broker",
       "target": "workload",
       "operation": "BrokerCommand::decode of controlled submit (no connector side effects)",

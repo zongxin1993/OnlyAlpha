@@ -62,7 +62,7 @@ pub(crate) fn signed_query(
         keys.sign(query.as_bytes())?
     )))
 }
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use reqwest::{
     Client,
     header::{CONTENT_ENCODING, CONTENT_TYPE},
@@ -71,12 +71,12 @@ use reqwest::{
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::sync::Arc;
 pub(crate) fn resolved_clients(
-    trust: &Trust,
+    trust: &ExplicitTlsRoots,
     addresses: &[(&str, std::net::SocketAddr)],
 ) -> Result<(Client, rustls::ClientConfig)> {
     let mut certs = Vec::new();
     let mut roots = rustls::RootCertStore::empty();
-    for pem in trust.roots_pem() {
+    for pem in trust.bundles() {
         let bundle =
             reqwest::Certificate::from_pem_bundle(pem).map_err(|_| err("BINANCE_TLS_ROOT"))?;
         if bundle.is_empty() {
@@ -150,9 +150,6 @@ pub(crate) use crate::wire_response::{error_outcome, wire_json};
 #[cfg(test)]
 #[path = "tests/loopback_tls.rs"]
 mod loopback_tls;
-#[cfg(test)]
-#[path = "tests/spot_testnet_external.rs"]
-mod spot_testnet_external;
 #[cfg(test)]
 #[path = "tests/private_protocol.rs"]
 mod tests;

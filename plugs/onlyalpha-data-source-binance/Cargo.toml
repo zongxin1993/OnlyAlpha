@@ -19,10 +19,10 @@ serde_json = { version = "=1.0.154", default-features = false, features = ["std"
 # Public market REST: maintained TLS/HTTP, no redirects/proxy/retry or defaults.
 sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
 
+http = { version = "=1.5.0", default-features = false, features = ["std"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
-onlyalpha-integration-contract = { path = "../../crates/integration-contract" }
-http = { version = "=1.5.0", default-features = false, features = ["std"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }

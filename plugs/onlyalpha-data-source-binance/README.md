@@ -41,7 +41,7 @@ Funding mark 和 rate 的事实 ID 都将 `onlyalpha.binance.funding-fact.v2` �
 
 协议错误由 `spot_rest::Error` 返回；正式 Source 采用 `SourceError`。无效输入、未知连续性、响应不可用和证据写入失败分别保留错误语义，不降级为空成功。
 
-USD-M 配置声明历史行情与 Reference 两项能力。公开 Reference 请求获取 exchangeInfo 和 fundingInfo，两份账户原件由获准的调用方提供。正式应用的交易准入和发布由装配方负责。
+USD-M 类型化配置提供历史行情和 Reference。公开运输使用 HTTPS 根地址。主机采用 ASCII DNS 字面名称或规范 IPv4。IDNA 编码由安装校验拒绝。驱动依据主机名和端口核对冻结路由。公开 Reference 请求获取 exchangeInfo 和 fundingInfo，两份账户原件由获准的调用方提供。正式应用的交易准入和发布由装配方负责。[Source 配置与运输](src/component_installation.rs)
 
 ## 状态与生命周期
 

@@ -1727,7 +1727,7 @@ fn check_configuration(
                 && value.resume_max_bars == profile.resume_max_bars
         }
         Configuration::Usdm(value) => {
-            value.rest_base_url.starts_with("https://")
+            usdm_history::rest_authority(&value.rest_base_url).is_ok()
                 && value.timeout_ns > 0
                 && budget.timeout_ns <= value.timeout_ns
                 && budget.response_bytes <= value.max_response_bytes as usize

@@ -25,6 +25,8 @@ JSON Schema 仅用于正式对外 JSON 接口的输入和输出，适用性由�
 
 `metadata-json` 在全部有效消费者迁移后删除；`integration-contract` 在全部有效原生消费者转到完整 WIT/宿主适配后删除。不新增插件契约总工厂或第二个认证服务，不保留长期 native fallback、旧 reader 或别名。原来的 Python 编码不能直接视为无用兼容：其仍参与现行 Funding、Reference 和规则正文身份，必须先确认版本、原始证据和 producer/reader 的具体差异，再同步迁移。
 
+现行插件声明、配置和 Probe 采用统一的 [WIT 契约](../../contracts/wasm/v3/source.wit)。装配方通过 [宿主端口](../../crates/wasm-host/src/io.rs) 提供有界 TLS 信任输入。服务商实际交换的 JSON 由所属插件核验，Tushare 外部表格保留独立 [Schema](../../contracts/json/plugin/tushare-table.schema.json)。
+
 ## 替代关系与实施边界
 
 本决定替代 ADR 0152 §2.5、阶段 4 以及 ADR 0153 中 L4 必须采用独立子进程/IPC 的承载安排；保留 L1 静态算子、L2 声明式因子、统一 Runtime、纯计算确定性及事实边界。对 I/O world 的白名单能力规则替代全插件一律零导入的表述，不放宽纯计算 world。

@@ -32,7 +32,10 @@ pub(crate) fn fill_input(
     let gross = number(&fill["quantity"]["value"])? * number(&fill["price"]["value"])?;
     let currency = json!({"schema_version":1,"code":"USDT","precision":8,"currency_type":"CRYPTO"});
     let mut proof = scope.record();
-    proof.as_object_mut().unwrap().extend(json!({"schema_version":1,"cluster":"cluster","revision":"revision","instrument":"BTCUSDT.BINANCE","request":req["request_id"]["value"]}).as_object().unwrap().clone());
+    let instrument_key = onlyalpha_domain::identifiers::OnlyInstrumentId::from_record(instrument)
+        .map_err(|_| bad("SETTLEMENT_INSTRUMENT"))?
+        .to_string();
+    proof.as_object_mut().unwrap().extend(json!({"schema_version":1,"cluster":"cluster","revision":"revision","instrument":instrument_key,"request":req["request_id"]["value"]}).as_object().unwrap().clone());
     let settlement: Value = serde_json::from_str(include_str!(
         "../../../../../test-data/settlement/common-v1.json"
     ))
@@ -43,6 +46,9 @@ pub(crate) fn fill_input(
                 "settlement":{"schema_version":1,"instruction":"controlled-settlement","source_ref":"controlled-settlement-source","order":order,"trade":trade,"currency":currency,"model":"CASH_SETTLEMENT","gross_notional":{"schema_version":1,"amount":gross.with_scale(8).to_plain_string(),"currency":currency},"rounding":"HALF_EVEN","calendar":calendar.to_record(),"policy":settlement["policy"]},
                 "valuation":{"schema_version":1,"source_ref":"controlled-valuation-source","currency":currency,"mark":fill["price"]["value"]},
                 "collateral":{"schema_version":1,"kind":"NONE","instruction":null,"close_allocation":null}});
+    if req["order_type"] == "MARKET" {
+        p["price_precision"] = fill["price"]["precision"].clone();
+    }
     let sequence = records.len() as u64 + 1;
     for (field, family) in [
         ("fees", "ORDER_FEE_ACCRUAL"),
@@ -198,7 +204,7 @@ fn run_capacity(scenario: Scenario) {
             &sha,
             BrokerAccess::Trading,
             VERSION,
-            &Trust::explicit_roots(vec![CA.into()]).unwrap(),
+            &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
             clock.clone(),
             move |credential| {
                 if credential == VERSION {

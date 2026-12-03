@@ -1,14 +1,11 @@
 //! Authenticated HTTPS boundary. No ambient credentials, proxies or roots.
 use crate::protocol::{Error, MAX_RESPONSE, Query, Result};
 use crate::protocol::{RESPONSE_LIMITS, response_json};
-use onlyalpha_integration_contract::source::{Budget, Trust};
 use onlyalpha_json::{JsonError, JsonLimits, SchemaCatalog, SchemaLimits, SchemaResource};
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use reqwest::{Client, redirect, retry};
 use serde_json::Value;
-use std::{
-    sync::OnceLock,
-    time::{Duration, Instant},
-};
+use std::{sync::OnceLock, time::Instant};
 use zeroize::Zeroizing;
 
 pub(crate) struct HttpTransport {
@@ -18,7 +15,7 @@ pub(crate) struct HttpTransport {
 impl HttpTransport {
     /// Host must resolve an admitted exact Secret binding before calling this.
     /// No Debug, serialization, environment lookup or HTTP fallback is provided.
-    pub fn new(secret: &str, trust: &Trust) -> Result<Self> {
+    pub fn new(secret: &str, trust: &ExplicitTlsRoots) -> Result<Self> {
         if secret.is_empty()
             || secret.len() > 4096
             || secret.trim() != secret
@@ -27,7 +24,7 @@ impl HttpTransport {
             return Err(Error::Configuration);
         }
         let mut certs = Vec::new();
-        for root in trust.roots_pem() {
+        for root in trust.bundles() {
             // reqwest/rustls from_pem merely stores bytes, and its builder
             // accepts a PEM with zero certificates as an empty root store.
             // Require an actual certificate in every explicit root bundle.
@@ -143,6 +140,9 @@ impl HttpTransport {
             {
                 return Err(Error::Evidence);
             }
+            if value.get("code").and_then(Value::as_i64) == Some(0) {
+                check_table_shape(&value["data"])?;
+            }
             success(deadline, (status, bytes.to_vec()))
         };
         let response = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), operation)
@@ -173,12 +173,6 @@ fn success_at<T>(deadline: Instant, observed: Instant, value: T) -> Result<T> {
         Ok(value)
     }
 }
-pub fn deadline(budget: Budget) -> Result<Instant> {
-    Instant::now()
-        .checked_add(Duration::from_millis(budget.millis()))
-        .ok_or(Error::Deadline)
-}
-
 const TABLE_SCHEMA: SchemaResource<'static> = SchemaResource {
     id: "urn:onlyalpha:json:tushare-table:1",
     json: include_str!("../../../contracts/json/plugin/tushare-table.schema.json"),

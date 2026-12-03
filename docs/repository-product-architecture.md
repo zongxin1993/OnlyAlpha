@@ -6,7 +6,7 @@ atomic migration; this document does not claim that target paths or release guar
 
 ## Repository structure
 
-[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，结构契约集中在 `contracts/json/`。全插件目标统一为由 `wasm-host` 承载的 WASM，I/O 能力由显式宿主端口授予。`integration-contract` 在有效原生消费者迁入宿主后清退。
+[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，正式对外 JSON 的结构契约集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
 
 ```text
 Cargo.toml / Cargo.lock                 one root workspace and development lock
@@ -16,7 +16,7 @@ crates/                                 one directory per reusable Rust library
   market-data-construction/             independent construction rules
   order/  position/  account/  strategy-ledger/  risk/
   fee/  settlement/  margin/  broker/  broker-virtual/  execution/
-  integration-contract/  json/  runtime/
+  wasm-host/  wasm-guest/  json/  runtime/
   operators/                            certified Rust operators
 packages/
   frontend/                            official Web UI
