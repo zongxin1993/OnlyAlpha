@@ -1,15 +1,12 @@
-# Linux Rust Kernel development
+# Rust Kernel development
 
-> Organization follows [ADR 0149](adr/0149-flat-rust-library-layout.md). Product assembly and minimal Python resources follow the [repository work program](repository-migration-work-program.md). Each eligible migrated module includes Python source/consumer retirement; independent vectors and required historical artifacts remain.
+> 目录组织见 [ADR 0149](adr/0149-flat-rust-library-layout.md) 和[仓库架构](repository-product-architecture.md)。原 Python 文件和迁移依赖只用于追溯职责，当前开发与验证入口见[工程指南](../AGENTS.md)。
 
 策略采用 Python／Rust 回调，因子通过已认证算子组成的 DAG 计算。公开接口与冻结边界见[策略契约](strategy.md)。
 
 ## Time responsibility map
 
-Migration aligns semantic responsibilities, not Python package paths. Existing Python paths remain in place until their
-implementation is retired; moving correct Python code solely to mirror Rust is not a prerequisite. Semantic defects still
-require an explicit Contract decision and the correctness fixes needed by affected consumers. Comparison targets the owning
-Contract and independent expected results, not unconditional equivalence to every legacy behavior.
+下表用原 Python 实现说明职责来源。当前代码以 Rust 列及所属契约为准，正确性以独立预期结果为依据。
 
 | Responsibility | Python implementation | Rust implementation |
 |---|---|---|
@@ -32,9 +29,7 @@ out-of-request coverage cannot extend the result. Operations are immutable and n
 provider. `time-ranges-v1.jsonl` uses explicit integer microsecond offsets from the epoch for test transport only; it introduces
 no persistent record/schema or serialization compatibility promise. No new official writer or Runtime selection follows.
 
-The broad architectural term Core, Python's `onlyalpha.core` package, and the existing Rust `core` crate are not identical
-migration units. The Rust crate currently contains Predicate responsibilities. Do not place pure intervals there or merge
-Clock/thread/system-time behavior into Domain merely to make directory names correspond.
+Core 指整体交易内核。原 Python `onlyalpha.core` 和 Rust 谓词库属于历史布局。纯时间值、区间和日历归 Domain，时钟推进、调度与系统时间边界归 Clock。
 
 The owner-approved [Rust Clock design](clock-rust-design.md) and [implementation plan](superpowers/plans/rust-clock.md)
 apply the owning [Clock Contract](clock.md). Building the library does not claim parity or Runtime admission.
@@ -102,9 +97,7 @@ Each member owns its `Cargo.toml`, `src/lib.rs` and tests. Thus `src/onlyalpha/d
 `crates/domain/src/identifiers.rs`. The crate boundary retains independent builds and dependency enforcement.
 The allowed dependency direction is Core → Domain, never Domain → Core, Runtime, Application or concrete plugins.
 
-Place further Domain responsibilities inside `domain/`. Use subdirectories when a responsibility actually needs multiple source
-files, rather than adding an empty mirror tree or a crate per file. Package-selected and isolated-closure checks in
-`scripts/rust_kernel_check.py` enforce the independent module boundary; this navigation description does not certify parity.
+Domain 职责在 `crates/domain/` 内组织。仓内依赖边和路径声明按 [工程指南](../AGENTS.md#2-架构边界与工程目录)核对。
 
 Rust Instrument uses composition: `OnlyInstrumentSpecification` holds common immutable fields, while
 `OnlyInstrumentKind` retains each built-in subtype and its exact derivative terms. The enclosing `OnlyInstrument` validates
@@ -140,10 +133,9 @@ The Domain library uses the following pinned community-maintained dependencies f
 - `sha2 = 0.11.1` (RustCrypto, MIT/Apache-2.0): no default features; standard SHA-256 for existing canonical fingerprints.
   The historical sha2 0.9.7 AVX2 issue (RUSTSEC-2021-0100) is outside this version's affected range; known-answer tests still apply.
 
-These are not Rust-project-official libraries. The 40 published nodes in the committed lockfile have been checked against their
-exact upstream archive checksums and manifests; the owning Rust gate binds that reviewed registry subgraph independently of local
-release versions. Changes to versions, sources, checksums, graph or admitted direct features require renewed review. Locked
-`serde`/`serde_derive`/proc-macro nodes through `cfg(any())` are distinct from the actually compiled target closure.
+原依赖审查覆盖当时锁定的 40 个节点及其上游归档校验和。当前完整依赖以 [Cargo.lock](../Cargo.lock) 和实际 Cargo 清单为准。版本、来源、校验和、依赖关系或已接受的 feature 变化时需重新审查。
+
+Locked `serde`/`serde_derive`/proc-macro nodes through `cfg(any())` are distinct from the actually compiled target closure.
 `bigdecimal`, `num-traits`, `libm`, `serde_core`, `serde_json` and `zmij` have configuration/probe/generated-Rust build scripts.
 The inspected packages contain no C/C++ source or precompiled native libraries; this is not a claim that all transitive code is
 unsafe-free. MIT is an available license choice for the active closure; locked `unicode-ident` additionally requires Unicode-3.0
@@ -155,11 +147,7 @@ absence-of-vulnerabilities guarantee; future changes need a fresh query and exac
 [BigDecimal](https://github.com/akubera/bigdecimal-rs), [rust-num](https://github.com/rust-num/num-integer),
 [Serde JSON](https://github.com/serde-rs/json), [RustSec](https://github.com/rustsec/advisory-db).
 
-Dependency resolution/export uses `cargo update --workspace` to retain existing registry nodes and is an explicit `rust-lockfile` target in the existing dev Dockerfile, not a test or new deployment.
-The fixed dev image fetches the committed lockfile's public dependencies during preparation. Formal builds remain frozen/offline
-and seed their writable Cargo home from that admitted immutable image, clearing prior source replacements and cached mutations.
-The Unicode 15.0.0 lexical data keeps the pinned Python runtime's identifier/currency/Decimal input domain; its generator is
-`scripts/domain_unicode_tables.py --check`. This data does not implement decimal arithmetic or timezone rules.
+当前在宿主机使用 [Cargo.lock](../Cargo.lock) 和 [Rust 工具链](../rust-toolchain.toml)。原开发镜像和锁文件导出入口已退役。Unicode 15.0.0 字符数据保留于 Domain，按原参考字符域解释。
 
 The 22 additional exact archives for time and digest support were checked against the lockfile. New active dependencies include
 Jiff's `jiff-core` and RustCrypto's digest/block-buffer/crypto-common/hybrid-array/typenum chain; Linux ARM additionally uses
@@ -169,13 +157,9 @@ and jiff-static/proc-macro dependencies remain part of Cargo's legitimate comple
 Rust keeps upstream timezone resources owned by their consuming source under
 `crates/domain/src/resources/tzdata/2026.3/`, including their licenses and `dataset.json` checksums.
 The resources remain inside the Domain crate so its isolated build includes the complete input closure.
-`scripts/domain_timezone_data.py --check` compares every byte and the Rust lookup index with the pinned Python package.
-These copies contain the same upstream rules, not independent timezone authorities.
+时区资源的上游版本和校验和记录在 [dataset.json](../crates/domain/src/resources/tzdata/2026.3/dataset.json)。Rust 使用这些固定规则进行换算。
 
-A timezone resource version is immutable. An upgrade explicitly updates the pinned Python package/lock, Rust resources,
-dataset manifest, lookup index and dataset identity together; review upstream changes, preserve licenses, and run the
-timezone/calendar cross-language tests and isolated Domain build. Do not modify individual zone bytes or use automatic
-system/upstream updates. Historical artifact identity and upgrade requirements continue to follow ADR 0140.
+时区资源版本不可变。升级时核对上游来源，成套更新 Rust 资源、清单、索引与数据集身份，保留许可文件并核对相关 Rust 单测。当前仓库没有原 Python 生成和交叉校验入口。历史工件身份和升级约束继续遵循 ADR 0140。
 
 ## Clock build and dependency boundary
 
@@ -184,10 +168,7 @@ is `num-bigint = 0.4.8` (`default-features = false`, `std`), already present in 
 edge introduces no new registry package/checksum, scheduler library or async runtime. Native synchronization/time/thread facilities
 use Rust std; the fixed toolchain and existing registry-closure digest remain authoritative build inputs.
 
-`rust_kernel_check.py` validates exact edges/features, the complete local release graph and native-effect/source include boundaries.
-It builds Domain with Clock absent, and Clock with only Domain plus declared registry dependencies; the Predicate library,
-Runtime, application and Python production source are absent from those isolated source closures. Both isolated modules run
-under debug/release. Independent Clock fixtures live in `test-data/clock/`; Python common-reference tests remain under `tests/clock/`.
+Clock 的依赖以[实际清单](../crates/clock/Cargo.toml)为准。当前仓库单测脚本核对工作区依赖并运行 Clock 的库单元测试。
 
 
 ## Event responsibility and isolation map
@@ -197,12 +178,9 @@ Rust `bus.rs`, with capability and bounded-diagnostic responsibilities separated
 Python marker subclasses add no independent semantics; Rust retains their stable event-type values without duplicating empty
 classes. `event/ports.py` corresponds to interface-only `ports.rs`; actual Runtime Router/Gate/Outbox owners are unchanged.
 
-Event -> Domain is the only local dependency. Exact direct `num-bigint` and `serde_json` versions/features reuse the existing
-reviewed 40-node registry closure. The owner is intentionally non-Send; immutable Event values can traverse owning ingress
+Event depends on Domain and the shared JSON library. The owner is intentionally non-Send; immutable Event values can traverse owning ingress
 boundaries. There is no event worker, hidden time/random input, Clock/Predicate edge or new deployment boundary.
-The canonical Rust gate checks Event-specific source/dependency rules and builds/tests Event+Domain with other modules and
-application source absent, in debug/release. It continues to verify independent Domain and Clock closures. Shared expectations
-live under `test-data/event/`; their Python consumer exercises the actual current implementation only for correct common cases.
+Event 的依赖及当前测试入口分别见 [Cargo 清单](../crates/event/Cargo.toml)和[仓库单测](../scripts/unit_tests.py)。共享参考数据位于 `test-data/event/`。
 See the [owning Event Contract](event.md) and [selected design](superpowers/specs/2026-10-18-rust-event-design.md).
 
 
@@ -213,13 +191,7 @@ to `state.rs`; immutable snapshot queries and restriction correspond to `snapsho
 `record.rs`. This is a responsibility map, not a one-file/class translation: Pipeline/Construction/Dispatcher orchestration,
 Indicator/Factor state and durable market history retain their owning boundaries. `model.rs` defines only scope/config/errors.
 
-The only local edge is State -> Domain. The library reuses admitted exact num-bigint/serde_json features and adds no registry
-nodes. `rust-kernel` validates its pure source/dependency boundary and extracts Domain+State without Core/Clock/Event or
-Python/application/plugins. Both build profiles run the isolated closure. Independent common and schema-2 vectors live under
-`test-data/market-data-state/`; the Python consumer exercises only real common semantics. The owning
-[MarketData Contract](market_data_pipeline.md#rust-state-library-boundary) distinguishes component records from historical
-Source/Construction/Generation proof and official Python Runtime registration. No admission or full module/wire parity follows
-from a library build.
+State 属于 [Market Data 库](../crates/market-data/Cargo.toml)。独立参考数据位于 [test-data/market-data-state](../test-data/market-data-state/README.md)。[行情契约](market_data_pipeline.md#rust-state-library-boundary)说明组件记录和历史运行绑定的边界。
 
 ## Market Data Construction responsibility map
 
@@ -229,13 +201,7 @@ TIME_BAR and manager responsibilities. Python reference locations are `market_da
 Subscriptions' delivery/primary selection, completed-boundary product queries, Pipeline/State/calculation/Runtime integration
 remain separate. Rust audits and corrects boundary/identity/recovery defects rather than preserving Python accidents.
 
-Construction -> Domain is the sole local edge. Exact admitted num-bigint/serde_json/sha2 features add no registry nodes.
-`rust-kernel` checks the seven-package graph and pure-source boundary, then extracts Domain+Construction independently and tests
-both debug/release without Core/Clock/Event/State or application sources. The fixed Linux dev image supplies the offline
-reviewed registry; ordinary source changes use frozen mounts. Shared independent inputs live in
-`test-data/market-data-construction/`; Python consumes only the common valid API behavior. Component checkpoint schema4
-and TIME_BAR schema1 do not activate the library in the official Python Runtime. The
-[owning Contract](market_data_pipeline.md#rust-construction-library-boundary) defines ownership and failure semantics.
+Construction 依赖 Domain 和统一 JSON 基础库，具体特性见 [Cargo 清单](../crates/market-data-construction/Cargo.toml)。独立参考数据位于 `test-data/market-data-construction/`。[行情构建契约](market_data_pipeline.md#rust-construction-library-boundary)定义组件记录、错误和恢复语义。
 
 ## MarketData business organization and delivery
 
@@ -252,10 +218,7 @@ whole-module parity, readiness or official Runtime admission. See the [owning Co
 
 ## Calculation responsibility map
 
-Python `calculation/{definition,graph,compatibility,registry}.py` is the semantic reference for the independently buildable
-`crates/calculation/` library. Record/parameter/definition/graph/registry concerns are private files within one
-crate; provider-specific calculations remain plugins. Existing Core Predicate implementations remain in Core, with no duplicated
-arithmetic or transport here. Calculation has no local dependency edge and cannot access Runtime, MarketData, Cluster or plugins.
+原 Python `calculation/{definition,graph,compatibility,registry}.py` 用于追溯职责。现行 [Calculation](../crates/calculation/README.md) 依赖统一 JSON 库和 Operators。基础库不反向依赖 Runtime、Market Data 或具体插件。
 
 Rust Definition component schema3 explicitly corrects untagged Decimal/string fingerprint collisions and scale-sensitive Decimal
 identity. Tagged normalized sorted-key records are both persistence and hash input; Graph schema1 uses these exact Definition3
@@ -279,7 +242,7 @@ instance scope is explicit. These identity domains remain distinct.
 
 ### Composed MarketData preparation
 
-The pipeline in `crates/market-data/` composes State and Delivery and depends on Domain, Calculation and Construction.
+The pipeline in `crates/market-data/` composes State and Delivery and depends on Domain, Calculation, Construction and the shared JSON library.
 It owns deterministic preparation ordering and composed component recovery through the supplied calculation port. Explicit `NoCalculations` is a declared program, not automatic fallback. The public Construction/State/Delivery reexports
 refer to the same canonical types and do not create wrappers or duplicate records. Source/artifact identity, scoped expectations,
 actual pure-consumer receipts and fresh atomic restore are specified in the owning
@@ -299,35 +262,31 @@ durable cross-authority transaction and economic projection remain separate; no 
 
 ## Position responsibility map
 
-`position/` is one crate grouping account Position, Cluster Allocation/Unallocated, sell Reservation, explicit settlement/restrictions, Broker comparison and fresh recovery. Internal files separate these responsibilities without additional crates or services. Its only local edge is Domain; no Order, Risk, Account, Strategy, Broker or Infrastructure import is permitted. The [owning boundary](position.md#rust-component-ownership-and-recovery-boundary) preserves the later durable cross-authority transaction and formal Runtime admission gates.
+`position/` groups account Position, Cluster Allocation/Unallocated, sell Reservation, explicit settlement/restrictions, Broker comparison and fresh recovery. Its local dependencies are Domain and the shared JSON library. The [owning boundary](position.md#rust-component-ownership-and-recovery-boundary) specifies the component's duties.
 
 ## Account responsibility map
 
-`account/` groups cash state, exact order cash Reservations, incremental authoritative fee/Position inputs, settlement facts, valuation/Broker observations and atomic recovery in one crate. Its local dependencies are Domain, Margin and Position Valuation. Python `account/manager.py` and formal `execution/reducers/trade_accounting.py` provide classified reference behavior; `account/funding.py` policy derivation and report/performance orchestration are not copied into this market-agnostic cash state owner. There is no reverse dependency on Order, Strategy Ledger, Risk, Broker or Infrastructure. See [Account](account.md#rust-component-ownership-and-recovery-boundary).
+`account/` groups cash state, exact order cash Reservations, authoritative fee/Position inputs, settlement facts, valuation/Broker observations and atomic recovery. It depends on Domain, Margin, Position and the shared JSON library. See [Account](account.md#rust-component-ownership-and-recovery-boundary).
 
 ## Strategy Ledger responsibility map
 
-`strategy_ledger/` groups fixed capital, Cluster cash/fee entries, order holds, attributed Position inputs, exact linear valuation, immutable equity points and atomic complete replay. It depends locally only on Domain; Account, Position, Order, Fee, Risk and Runtime retain their own authorities. Python `strategy_ledger/manager.py`, `entities.py`, `valuation.py` and formal `execution/reducers/trade_accounting.py` are classified references, not an obligation to copy defective module boundaries. See [Strategy Ledger](strategy_ledger.md#rust-component-ownership-and-recovery-boundary).
+`strategy-ledger/` groups fixed capital, Cluster cash/fee entries, order holds, attributed Position inputs, exact linear valuation, immutable equity points and atomic complete replay. Its local dependencies are Domain, Position and the shared JSON library. See [Strategy Ledger](strategy_ledger.md#rust-component-ownership-and-recovery-boundary).
 
 ## Risk responsibility map
 
-`crates/risk/` groups pure models, immutable evidence/decision pipeline, scoped manager/query, risk exposure reservation/control lifecycle and candidate recovery in one Domain-only crate. The audited Python reference is `onlyalpha.risk` plus Execution's actual reservation reducer. Source guards, isolated dependency closure and common native/Python vectors are part of the Rust canonical lane. See [Risk owning boundary](risk.md#rust-component-ownership-and-recovery-boundary); Risk holds never become Account cash or Position/Allocation authority. Future Execution composition supplies admitted owning views and one durable transaction; independent libraries do not establish that closure.
+`crates/risk/` 管理风控模型、决策证据、敞口预留、风控状态及恢复候选。风险预留与资金、仓位使用各自的事实所有者，详见[风控与恢复边界](risk.md#rust-component-ownership-and-recovery-boundary)。
 
 ### Execution source navigation
 
 `crates/execution/` owns bounded pure execution planning and ordered commit/recovery coordination using the isolated Order/Position/Account/Strategy Ledger/Risk libraries. Its [owning boundary](execution.md#rust-component-execution-boundary) retains one durable Store authority, exact frozen projections, admission-only resource budgets, mandatory economic evidence and at-least-once Events. Library construction does not activate a Runtime, certify a deployment upgrade or replace R3–R8 admission/history gates.
 
 
-Broker's standalone source closure contains Domain only. Execution has a test-only Broker edge
-for the real Ready-intent consumer test. `scripts/rust_kernel_check.py` runs both isolated closures,
-the actual Python Virtual Broker identity comparison and fresh-process dispatch crash cuts.
-The file and external-call adapters in Broker examples are technical test drivers, not official
-Runtime persistence or provider implementations. No current Python Broker path is retired.
+Execution 通过公开端口依赖 Broker，工作区依赖以 [Execution 清单](../crates/execution/Cargo.toml)和 [Broker 清单](../crates/broker/Cargo.toml)为准。原 Python 券商对照与独立进程检查属于旧验证环境。当前产品持久化和外部券商装配的边界见[仓库架构](repository-product-architecture.md)。
 
 
 ## Rust Fee component boundary
 
-`crates/fee/` is the Domain-only semantic library for exact scoped rule binding, assessment/estimation, per-component accrual/application, typed queries, external evidence lineage, forward adjustments and Fee risk blockers. Concrete schedules/basis translation remain plugin inputs. The schema1 component IR uses explicit day ordinals, UTC nanosecond instants, exact source snapshots and bounded Decimal inputs; it does not decode or replace the official Python Fee wire/history format. Fixed rules retain their exact binding when current schedules expire; effective families require one matching scoped version. Decimal spelling and registry order do not create new semantic identities.
+`crates/fee/` depends on Domain and the shared JSON library. It owns exact scoped rule binding, assessment/estimation, per-component accrual/application, typed queries, external evidence lineage, forward adjustments and Fee risk blockers. Concrete schedules and basis translation remain plugin inputs. The schema1 component IR uses explicit day ordinals, UTC nanosecond instants, exact source snapshots and bounded Decimal inputs. Fixed rules retain their exact binding when current schedules expire; effective families require one matching scoped version. Decimal spelling and registry order do not create new semantic identities.
 
 Execution consumes Fee applications and freezes the Fee checkpoint in Execution metadata schema5 within the existing ordered commit. Its explicit admitted cumulative-target port remains subject to owning Runtime source authentication; an integrity digest does not prove producer authority. Aggregate targets do not manufacture detailed component evidence. Fee adjustment outputs are immutable instructions; they do not themselves write Account/Strategy Ledger state or authorize trading. Official full fee-reconciliation transaction admission remains an R3–R8 Runtime integration gate.
 
@@ -335,7 +294,7 @@ The Python formula/rounding/accrual/reconciliation responsibilities are audited 
 
 ## Rust Settlement responsibility and admission boundary
 
-`crates/settlement/` is the Domain-only cash-security Settlement library. Python `settlement/{models,identity,authority,facts}.py` supplies the classified model/schedule/initial-owner/due reference; `settlement/planner.py` transaction composition stays in Execution. Source Calendar and compiled policy remain explicit Plugin/adapter inputs. Six distinct booking/availability/withdrawal/legal dates use the existing versioned Domain Calendar and exact trading-day advances, with bounded coverage/search and no UTC-midnight inference. Instruction identity binds full owner, economic, policy/calendar and Position/Allocation lifecycle inputs. Direct snapshots never grant authoring authority.
+`crates/settlement/` handles cash-security settlement and depends on Domain and the shared JSON library. Execution coordinates settlement transactions with other economic owners. Source Calendar and compiled policy remain explicit plugin or adapter inputs. Six distinct booking/availability/withdrawal/legal dates use the versioned Domain Calendar and exact trading-day advances, with bounded coverage and search. Instruction identity binds owner, economic, policy/calendar and Position/Allocation lifecycle inputs. Direct snapshots never grant authoring authority.
 
 Resource admission reserves worst-case canonical Fill slots before submission from exact Order quantity and Instrument quantum. Existing records plus all remaining quanta cannot increase on a valid positive Fill. Orders are replayed by their immutable admission ordinal, installing preceding frozen instruction histories before later resource admissions. Capacity remains at most 512 instruction slots, with a 32 MiB checkpoint bound; individual inputs, records and receipts are bounded so all six pending transitions retain space. New-risk admission can fail closed without discarding observed in-budget facts or suppressing maturity.
 
@@ -348,7 +307,7 @@ The library represents all six axes, including delayed booking; it completes onl
 
 See [Margin Contract](margin_model.md#rust-margin-responsibility-and-consumer-boundary) for complete reservation/quantity/recovery semantics and real Order/Execution/Account consumption. Construction of the isolated library does not admit an official Runtime or retire Python; R3–R8 remain unchanged.
 
-Account 的 Margin writer 仅接受 `onlyalpha_margin::Effect`，不接受可写 derived before/after。必要依赖为 Account → Margin → Domain；Margin 仍只依赖 Domain。Account journal 保存 producer config/capacity、完整 producer checkpoint before/after digest 和 canonical input，每次消费及 fresh recovery 都由 Margin 重推导并校验完整历史连续性。
+Account 的 Margin writer 仅接受 `onlyalpha_margin::Effect`，不接受可写 derived before/after。Account 依赖 Margin，后者依赖 Domain 与统一 JSON 基础库。Account journal 保存 producer config/capacity、完整 producer checkpoint before/after digest 和 canonical input，每次消费及 fresh recovery 都由 Margin 重推导并校验完整历史连续性。
 
 ## Valuation responsibility map
 
@@ -365,18 +324,6 @@ Python `account/performance.py` is the classified reference for Account-owned ti
 
 ### Native persistence Infrastructure dependency closure
 
-The independently buildable `crates/runtime/` consumes Execution from outside Kernel. The canonical Rust lane also builds/tests its complete isolated dependency closure in debug/release. Its [owning contract](rust-runtime-persistence.md) defines in-memory finite sessions (`Session`) and continuous-trading PostgreSQL durability ports (`durability`) under [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md).
+[Runtime 持久化契约](rust-runtime-persistence.md) 按 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md)定义内存中的有限作业会话及持续交易的持久化端口。业务 SQLite 和文件日志已退役，原产品的 Dataset 驱动、编译镜像及验证接线也已退役。
 
-Business SQLite (`rusqlite` / `libsqlite3-sys`) and file-based runtime/broker journals are fully retired across the workspace; `scripts/rust_kernel_check.py` explicitly rejects direct, aliased, and transitive SQLite dependencies in all workspace manifests and `Cargo.lock`, as well as source-level `rusqlite`/`libsqlite3_sys` references.
-
-The canonical compiler environment continues to sanitize ambient C/system-library overrides (including target CFLAGS, GCC subprogram search paths, loader injection/search overrides and include/library search paths), selects `/usr/bin/gcc` and `/usr/bin/ar` from the fixed dev environment for pinned native builds such as ZSTD/Ring, and records their versions/digests together with the native library digests.
-
-The [Backtest Replay Driver](rust-backtest-replay.md) is another independently buildable Application composition outside Kernel. Its exact isolated closure and real Dataset/plugin/process-fault lane are part of the canonical Rust check; they do not activate an official R5 Runtime.
-
-The backend's immutable Dataset driver pins `arrow-array=59.3.2`, `arrow-schema=59.3.2`
-and `parquet=59.3.2` with defaults disabled; Parquet enables only Arrow, ZSTD and CRC support.
-Arrow/Parquet own the columnar format and decimal schema, while backend owns Dataset identity,
-source admission and protected publication. ZSTD introduces its pinned native C build through the
-existing dev compiler. Exact direct features, complete registry checksums and build inputs remain
-under the existing dependency guard. This driver is not a new Kernel dependency or an alternate
-Dataset authority. Upstream Apache/MIT Arrow and BSD/MIT ZSTD notices remain in their archives.
+当前 [Rust Runtime](../crates/runtime/README.md) 提供库接口，[BTCUSDT 回测示例](../examples/backtest/README.md)展示用冻结数据和市场工件装配有限回测。现行验证范围见[测试指南](testing.md)。

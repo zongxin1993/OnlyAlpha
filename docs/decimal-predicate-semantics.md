@@ -52,8 +52,8 @@ replacement for the complete Definition/parameter fingerprint; it grants no new 
 
 `test-data/predicate/decimal-literal-v1.tsv` contains 504 cases derived from the reference corpus's independent mathematical
 relations. Each non-missing side becomes the literal in turn; rows with a missing required literal are excluded, while nullable
-inputs remain. `scripts/decimal_literal_vectors.py --check` guards exact bytes. Output, precision, owner, literal, direction,
-duplicate and truncation mutations must fail. Python TRADING and Rust consume every row with repetition, reversal and fresh
+inputs remain. The original generator and byte check have been retired. Output, precision, owner, literal, direction,
+duplicate and truncation mutations were rejected in the former validation. Python TRADING and Rust consumed every row with repetition, reversal and fresh
 instances. Python tests retain the normalized literal tuple and explicit position, check omitted position against false, vary
 ambient precision and test the common Arrow decimal128(38,18) input/literal envelope with exact output cardinality. Rust rejects
 wrong family/layout/operator/version and wrong arity before missing; compile-fail coverage prevents a missing required literal.
@@ -69,10 +69,9 @@ wrong family/layout/operator/version and wrong arity before missing; compile-fai
 `test-data/predicate/decimal-refs-v1.tsv` contains 264 independently declared cases across all six types. Expectations derive from
 explicit EQ/LT/GT/NULL mathematical relations, not either backend. Cases include signed zero, unequal scales, sub-quantum differences,
 2^53 neighbors, coefficients beyond default Decimal precision, very large integers and tiny/long fractions, reversed unequal pairs
-and every missing position. `scripts/decimal_predicate_vectors.py --check` binds exact bytes; mutations of outputs, precision,
-owner type, duplicate and truncation fail its guard. Rust validation runs the guard and retains the corpus digest separately.
+and every missing position. The original generator and byte check have been retired. The committed corpus preserves the original expected values.
 
-Registered Python TRADING and Rust consume every vector with repeat/reversal/fresh-instance checks. Python tests vary ambient
+The former Python TRADING and Rust backends consumed every vector with repeat/reversal/fresh-instance checks. Python tests varied ambient
 Decimal precision between 2 and 50. RESEARCH uses only the explicit common Arrow decimal128(38,18) envelope, without rounding,
 and checks output cardinality and exact Boolean/null values. This does not certify arbitrary Python Decimal values in Arrow.
 Rust tests additionally reject malformed values, wrong identities/versions/arity and wrong scalar types, in Linux debug and release.

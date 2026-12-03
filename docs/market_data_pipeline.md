@@ -59,8 +59,7 @@ Manager fail-stop，且在有效 constructed Bar 进入 Cache/dispatch 前失败
 
 ### Rust Construction library boundary
 
-`crates/market-data-construction/` is package `onlyalpha-market-data-construction`; its only local edge is
-Domain. It owns typed recipe/requirement/capability/resolution/lineage values, stable construction graphs and compiled lane
+`crates/market-data-construction/` is package `onlyalpha-market-data-construction`. Its local dependencies are Domain and the shared JSON library. It owns typed recipe/requirement/capability/resolution/lineage values, stable construction graphs and compiled lane
 identities, exact-version pure executor registration, session-aware TIME_BAR@1, shared registrations and component recovery.
 Market-specific calendars arrive as immutable Domain inputs; provider discovery, Source continuity/grants, dispatch,
 State/calculation updates, durable Dataset publication and Runtime admission remain outside this library.
@@ -94,7 +93,7 @@ executors before a single replacement. It requires the receiver's expected typed
 not import another configuration. Duplicate rows, owner aliases, foreign contexts, malformed states and count mismatches
 reject without changing the prior state or recovery-required flag. Row order may normalize; history order never does.
 
-This Rust component schema4 is **not admitted** to the current Python Runtime aggregation participant schema3. There is no
+The retired Python Runtime used aggregation participant schema3, distinct from the Rust Construction component schema4. There is no
 fallback, conversion, production cutover, existing-history mutation or real restart/upgrade certification in this module.
 Future admission must separately bind Generation, immutable input and checkpoint authority, preserve durable history and
 prove real lifecycle behavior. Shared vectors demonstrate common valid semantics only; Python defects in absent unregister,
@@ -178,8 +177,7 @@ not Rust expected behavior. See the [Delivery design](superpowers/specs/2026-10-
 
 ### Rust State library boundary
 
-`crates/market-data/src/state/` owns bounded closed-Bar state and immutable scoped queries, with Domain as its
-only local dependency. A non-Clone Runtime owner accepts explicit Engine/Runtime IDs, positive per-type history_limit
+`crates/market-data/src/state/` owns bounded closed-Bar state and immutable scoped queries within the Market Data library. A non-Clone Runtime owner accepts explicit Engine/Runtime IDs, positive per-type history_limit
 (default 1024), closed unrevised end-time Bars, primary type, logical initialization time and quality flags. A complete batch
 and its snapshot validate before one replacement; failures never commit a prefix. Versions are lifetime arbitrary-precision
 integers, independent of retention. Historical acquisition init may follow the logical Backtest snapshot init.

@@ -2,9 +2,7 @@
 
 > Historical architecture. The independent Agent service and release line were canceled by [ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md). Current Agent clients use the formal OnlyAlpha API.
 
-Target architecture under the Project Constitution and [ADR 0146](adr/0146-independent-agent-product-and-python-langgraph.md).
-This defines ownership and required behavior, not implementation status. Current source still includes backend-hosted C2;
-the [migration sequence](repository-migration-work-program.md#independent-agent-product-migration) governs its replacement.
+This records the design under former [ADR 0146](adr/0146-independent-agent-product-and-python-langgraph.md). Backend-hosted C2 and its proposed [migration sequence](repository-migration-work-program.md#independent-agent-product-migration) belong to the retired product.
 The conversational product rules remain in [Conversational Factor Research](conversational-factor-research.md).
 
 ## Intent and approaches

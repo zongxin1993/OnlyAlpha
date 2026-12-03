@@ -6,21 +6,16 @@
 ## Repository taxonomy and protocol boundary
 
 ```text
-Web (packages/frontend) / Agent (backend-owned formal API client)
-    ↓ versioned Product API (contracts/)
+Web / Agent clients
+    ↓ versioned Product API（目标产品边界）
 Product HTTP adapter → Application Commands/Queries（产品宿主职责，原服务已退役）
     ↓ explicit library ports and canonical semantics
 Reusable Rust libraries (crates/; Kernel and Infrastructure remain distinct)
-Concrete plugins (plugs/) → public Plugin SPI / library ports
+Concrete plugins (plugs/) → WIT / WASM host → public library ports
 Backend assembles concrete implementations; libraries do not import plugins.
 ```
 
-[ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md) and
-[Repository/product architecture](repository-product-architecture.md) define the target: one repository/workspace,
-reusable Rust libraries with one version, independent backend/frontend product versions, independently versioned plugins.
-Only the two product packages belong under `packages/`; workers are backend roles/modules, not additional product packages.
-External plugins use explicit versioned contracts at process boundaries. Web and HTTP remain outside the Kernel.
-The direct typed deterministic trading chain and sole fact Authorities remain unchanged.
+仓库采用一个 Cargo workspace，Rust 基础库统一版本，独立插件按各自工件发行。原前端工程及产品子包目录已移除。未来产品宿主负责 HTTP、应用命令和生命周期，Web 及 Agent 通过正式版本化 API 接入。Web 和 HTTP 位于交易内核之外，插件在 WIT 与宿主公开端口终止外部市场差异。
 
 现行目录见[仓库与产品架构](repository-product-architecture.md)。下文保留过往设计中的模块和阶段名称。产品权限、业务持久化及 API 接线待新宿主实现；有限回放入口见 [Runtime](../crates/runtime/src/trading/backtest.rs)。
 
@@ -154,9 +149,9 @@ P7.11 已激活 finite Research Factory：Runtime 从 exact verified Dataset Sna
 Artifact 与 final verified load 顺序编排既有 authority，并使用 verified immutable authority + deterministic re-entry 恢复；不创建
 Runtime checkpoint 或 workload semantic fingerprint。P7.8 已实现 composition-only immutable Research Result，P7.9 已实现只复制该 Result
 精确选择的 Statistics rows、可脱离全部上游 Store 自验证的 immutable Research Artifact。P7.10 已在 Artifact 之上实现无状态、
-transport-neutral Query Model/Service，产品协议保留按精确身份读取的 GET 接口。Artifact 不是新的
+transport-neutral Query Model/Service，原产品协议提供按精确身份读取的 GET 接口。Artifact 不是新的
 Statistics 或 Research authority，Query Result 只是 ephemeral projection。P7.12 将 HTTP transport 独立升级为 schema v2，以 canonical
-decimal string 表达纳秒和 cursor，并建立 `packages/frontend` browser consumer：OpenAPI generated type + Zod admission 后映射为
+decimal string 表达纳秒和 cursor，并在原浏览器客户端通过 OpenAPI 类型和 Zod 校验映射为
 `bigint`/exact Decimal text，URL 拥有 selection，TanStack Query 只拥有 disposable cache，Lightweight Charts 只消费显式 lossy projection。
 Web 仅调用 same-origin read-only API，不读取 Artifact path/Parquet/Store，不访问或控制 Research Runtime。P8.2 已在 Runtime 外建立
 PostgreSQL operational Scheduler/Worker：Run 是总体 intent/outcome，Attempt 是 lease-governed execution ownership/history；claim、heartbeat、
@@ -166,8 +161,7 @@ expiry 与 finalization 均为短事务并使用 exact Attempt/Worker fencing。
 Result Plan 对 Result + Artifact 做 non-mutating verified inspection，complete/absent/corrupt 分别原子投影为
 `COMPLETED/CANCELLED/FAILED`；Scheduler 与 PostgreSQL adapter 保持 semantics-blind。P8.3 已在独立 Command/Application boundary 上
 增加 UUID4 submission retry identity、PostgreSQL Run+submission 原子提交、Run exact read/keyset projection 与 cancellation CAS，并由
-full Research API 组合独立 Artifact/Run Router；portable Artifact API 仍不依赖 PostgreSQL。Research YAML、P8.4 Studio 页面、
-Trading/Live Web control 与完整 mixed Runtime lifecycle 尚未实现。
+full Research API 组合独立 Artifact/Run Router；当时的 portable Artifact API 独立于 PostgreSQL。这些路由与浏览器实现均属于已退役产品。
 
 ADR 0136 定义 calculation-only publication：Result Plan/Result V3 在同一 RESEARCH Runtime 中复用 Dataset、Job、Calculation Result
 及 Execution Evidence，仅发布 exact Calculation/Graph/node/output series，不创建 Statistics、Candidate 或 Signal。每个 Calculation
@@ -239,7 +233,7 @@ Position / Allocation / Fee / Settlement / Account / Strategy Ledger
 `Runtime Type != Execution Permission`，`Lifecycle Command != Domain Fact`。`OnlyRuntime` 与 concrete Runtime
 保留 product compatibility guard；`OnlyTradingRuntimeFacade`、Trading Kernel、Strategy-facing `OnlyRuntimeContext`
 及交易经济包不读取 `OnlyRuntimeMode`。Position authority、Fee finality、compiled Market Rule identity 与 Durable
-Execution Capability 均由显式经济 authority 决定，当前生产路径已经 mode-neutral，并由 AST architecture gate 固化。
+Execution Capability 均由显式经济 authority 决定。现行 Rust 交易主循环按 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md#22-research-纯因子向量化--backtest--sim--live-统一事件主循环) 使用统一语义，实际覆盖以 [Runtime 公开接口](../crates/runtime/README.md)为准。
 
 Streaming `STOP` 表示撤销未来处理权限，不是推进 market event time 或 flush pending market state。进入
 `STOPPING` 后 Worker 不 drain inbound queue、不 close pending Live Bar，也不开始新的 MarketData processing/result
@@ -549,23 +543,19 @@ Runtime Command boundary，必须具有 authorization、stable request identity�
 ## 17. Plugin Boundaries
 
 长期维护的 canonical Kernel 按职责放在 `crates/` 的一级库目录中，只依赖声明的下层公共 Contract，不导入具体插件。
-根目录 `src/onlyalpha/` 是冻结并最终删除的 Python 迁移存量，不再接收新增实现或功能；执行规则见 AGENTS.md §2，
-目标归属见 [Repository architecture](repository-product-architecture.md#root-python-source-retirement)。插件依赖方向固定为：
+根目录的原 Python 源码树已清退。组件归属见[仓库架构](repository-product-architecture.md#root-python-source-retirement)。现行插件依赖方向为：
 
 ```text
-Concrete DataSource / Broker Plugin
-→ onlyalpha.plugin.api + public Domain / Port
-→ Core orchestration
+WASM market / data-source / broker component
+→ versioned WIT / WASM host
+→ public Domain / Runtime ports
 ```
 
-[原生 Virtual Broker](../crates/broker-virtual/README.md) 随 Rust 库 `libs` 统一发行，历史运行按原发行身份和工件摘要恢复。Tushare 作为数据源插件独立发行。当前不可用的 MiniQMT adapter 按 ADR 0139 下线，历史 provenance 和通用交易语义保留。插件必须提供稳定 descriptor/capability/config/lifecycle，把 SDK 异常转换为可诊断错误，并将 callback 数据标准化后送入 Runtime queue；不得在 import 时访问外部环境、泄漏 SDK 对象或持有 Runtime Manager。
+[原生 Virtual Broker](../crates/broker-virtual/README.md) 随 Rust 库统一发行。Tushare 作为数据源插件独立发行。原 MiniQMT adapter 按 ADR 0139 下线，历史来源和通用交易语义保留。组件声明、会话、显式 I/O 授权和错误处理规定见[插件 WIT 与宿主核验契约](plugin-wit-host-contract.md)。
 
 缺失或不兼容插件必须明确失败，Core 不提供隐藏 Synthetic/Virtual/Placeholder fallback。
 
-Quantitative capability dependencies follow ADR 0110 and ADR 0132: Operators may depend only on public Calculation contracts; Indicators
-may depend on Core contracts and Operators; Factors may depend on public Operators/Indicators; Strategy authoring assets may reference admitted Operator/Indicator/Factor
-identities. Core imports none of their concrete implementations, public packages do not depend on examples, and examples are not
-default production dependencies.
+内置算子由 Rust 实现。指标与其他因子通过类型化表达式组合已认证算子，策略声明并读取冻结因子绑定。交易内核只依赖所属基础库的公开接口。见 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和 [ADR 0154](adr/0154-declarative-indicator-factors.md)。
 
 ADR 0129 freezes Private Factor/Strategy production authoring as PostgreSQL-backed Asset/Draft/Revision content. Git repositories, source
 checkouts, wheels and package distributions remain optional import/export/interoperability and provenance mechanisms; they are not
@@ -574,12 +564,12 @@ Authority. When a private Revision is materialized for executable work, the exis
 Calculation/Provider/Catalog/Runtime contracts still apply, and no database/path/package location participates in StrategyRevision or
 Runtime identity.
 
-PA-1 implements the Private Factor/Strategy Asset, mutable Draft and immutable Revision contracts plus their PostgreSQL authoring authority.
+原 PA-1 实现了 Private Factor/Strategy Asset、Draft、Revision 及其 PostgreSQL 存储与核验。
 Research Authoring Provenance binds an exact database Revision and content fingerprint; Git repository, commit, tree and checkout fields
 are no longer part of that canonical contract. This authority stores and verifies source/definition content only: Private Factor execution,
 validation, native Provider materialization and Runtime Generation integration use the exact Revision-derived source artifact.
 
-Private Factor authoring uses backend's native Private Asset Application and PostgreSQL adapter through the normal Shipping Web UI.
+原前端通过 Backend 的 Private Asset Application 和 PostgreSQL adapter 操作 Private Factor。两端的产品入口现已退役。
 [Private Factor authoring](private-factor-authoring.md) defines Draft concurrency, immutable Revision history and exact Command
 recovery. The global Command Admission/Receipt remains the sole acceptance Authority; authoring does not confer execution admission.
 [ADR 0144](adr/0144-private-factor-forms-and-lossless-contract-editing.md) specifies independent ordinary/advanced contract
@@ -671,18 +661,11 @@ Agent / Automation → canonical versioned Product API
 → Stateful Kernel / Application authority
 ```
 
-仓内不提供 Python Product SDK 或 Product CLI。Machine consumers 直接遵循 canonical OpenAPI contract；transport implementation
-不得拥有 Research admission、command identity、lifecycle 或 retry authority，也不得在 HTTP failure 后 fallback 到 local Engine。
-
-`onlyalpha.engine`、`onlyalpha.config`、`onlyalpha.domain.*`、`onlyalpha.strategy`、`onlyalpha.factor`、`onlyalpha.indicator` 与
-`onlyalpha.plugin.api` 是内部工程组合或插件边界，不作为外部 Product control contract。P9.K.8 已从根包及 broad
-`onlyalpha.engine/runtime/cluster` broad aggregators 不暴露 mutation constructors；root Product CLI 不存在。
+产品客户端须遵循正式版本化 API。当前仓库没有产品 HTTP 服务、OpenAPI 入口、Python Product SDK 或产品 CLI。见[产品传输契约](architecture/product-transport-contracts.md)。传输层不得拥有研究准入、命令身份、生命周期或重试权限，也不得在请求失败后转去直接调用 Runtime。
 
 Runtime Planner、Environment Builder、Assembly Plan、Assembler、Session、Manager、Registry 内部容器、ExecutionProcessor 内部步骤、Projection applier、Recovery orchestration state 和 persistence schema 属于内部实现。
 
-具体 Engine/Runtime/Cluster implementation modules 只供内部、测试、scenario、operator 或 composition owner 使用；broad aggregators
-不再提供这些 mutation constructors。`onlyalpha.config` 的 Assembly DTO 仍是内部组合值，不是外部 Product mutation contract。直接 Engine
-Scenario 与 fixture 只位于工程验证语义，不能成为 Product API/CLI。历史 Paper/Shadow Runtime 不存在 compatibility alias。
+Rust Runtime 和领域接口供宿主装配及工程验证，内部类型与示例不能作为产品控制入口。历史 Paper/Shadow Runtime 不提供兼容别名。
 
 ## 19. Dependency Direction
 

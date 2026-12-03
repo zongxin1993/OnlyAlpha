@@ -1,8 +1,6 @@
 # Broker 插件契约
 
-Broker 插件以 Rust 库提供场所协议实现，由负责该运行流程的宿主显式构造和装配，复用
-[`crates/broker`](../crates/broker/README.md) 的标准端口。Cargo 库存在或描述符可读取，均不等于产品已安装该券商，
-也不授予 SIM、LIVE 或实盘变更权限。当前产品接线见[插件职责与能力](plugin-capabilities.md)。
+Broker 插件以 Rust 实现场所协议，执行组件与独立核验组件通过 [WIT 与 WASM 宿主](plugin-wit-host-contract.md)装配，交易侧复用 [Broker 库](../crates/broker/README.md)的标准端口。产品安装和 SIM、LIVE 操作分别需要对应的正式授权。现行组件和验证入口见[插件职责与能力](plugin-capabilities.md)。
 
 ## 职责与接口
 
@@ -10,8 +8,7 @@ Broker 插件以 Rust 库提供场所协议实现，由负责该运行流程的�
 连接、交易、订单查询、成交查询、账户与仓位快照、费用证据和发现能力分别遵守 Broker 的对应端口契约。
 不具备完整证据的能力必须明确拒绝，不能用空集合、零余额或单币估值伪造完整账户状态。
 
-模拟场所使用显式 Bar、Clock 和配置驱动确定性撮合。现行产品回测仍使用其已绑定的执行政策；
-使用 Virtual Broker 库需要另行显式装配，不因语言迁移自动替换回测语义。
+模拟场所使用显式 Bar、Clock 和配置驱动确定性撮合。[Rust 回测示例](../examples/backtest/README.md)通过冻结场所和执行政策装配 Virtual Broker。历史回测按原工件和已绑定的政策解释。
 
 宿主提供当前 Scope、不可变工件绑定、命令 Journal、原始观测存储及 Runtime 读取端口。
 凭据由宿主按 integration、field、generation 核对后解密并显式注入，不进入插件检查点、日志或源码。

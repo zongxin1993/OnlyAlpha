@@ -1,5 +1,7 @@
 # Watchlist Product Contract
 
+本文保留原自选列表的 HTTP、浏览器操作和持久化契约，供后端重建时核对。当前主线没有自选列表服务或 Shipping dev 入口。参见[产品传输状态](architecture/product-transport-contracts.md)。
+
 Watchlists are durable Owner presentation configuration. They own list names, ordered membership with an exact Source reference per member.
 They own no Market Data, Research, Runtime, permission, execution or trading facts. The existing authorities remain unchanged.
 
@@ -32,7 +34,7 @@ latest Revision, alternate Source, first instrument or cross-market substitution
 
 ## Authorization and HTTP lifecycle
 
-The current Shipping dev entry explicitly grants its single authenticated dev Owner Watchlist configuration access. This policy is
+The former Shipping dev entry granted Watchlist configuration access to its authenticated dev Owner. This policy is
 separate from Source read grants; local read bearer credentials do not confer Watchlist read/write permission. Anonymous API
 composition cannot issue an Owner session. The browser requires the configured local Owner session and never forwards a read bearer.
 
@@ -63,9 +65,9 @@ Research Evidence, certified absence or an execution permission.
 Visible rows in the active panel/document are grouped by exact Source, in serialized batches of at most 25. The next cycle begins
 15 seconds after completion, not a freshness guarantee. Hiding a row, panel or document cancels observation; retained values are visibly
 unrefreshed. Transport failure retains any previous value only with a stale warning and its original event time.
-The existing `GET /api/v2/market-data/latest-bar` remains a sealed historical-Bar reader; it is not the sidebar latest-price source.
+The retired Product API used `GET /api/v2/market-data/latest-bar` for sealed historical Bars. Future sidebar quotes and sealed history continue to have separate ownership. See the [current transport status](architecture/product-transport-contracts.md).
 
-Selecting a search result or sidebar member preserves chart period/type and Study parameters, then uses the existing chart reader.
+In the original workstation, selecting a search result or sidebar member preserved chart period/type and Study parameters before reading the chart.
 The chart reads temporary Provider data into bounded memory through the versioned chart Product API. Selection, quote observation,
 adding a member and viewport history do not authorize Acquisition, Recorder/WAL persistence or mixing with retained history.
 Formal collection remains an explicit, separate operation through its normal Product UI and owning Authority.
@@ -85,7 +87,7 @@ reader or forward-fixing; dropping history or reinitializing a deployment is not
 Migration 0052 requires the exact prefix through 0051 and introduces explicit `representation_version` metadata. Existing rows are
 marked representation 1 without changing their payload, fingerprint, Command admission or receipt; new writes explicitly use
 representation 2. The column has no write default, so old writers cannot silently append old-format revisions after upgrade.
-The current owning reader validates original payload structure, bounds, exact Source, original book fingerprint and original Command
+The original owning reader validated payload structure, bounds, exact Source, original book fingerprint and original Command
 intent/receipt before deterministically projecting an old list Source onto each ordered member. This is the required reader for
 immutable historical facts and exact replay, not an old API or old binary compatibility path. The external API rejects schema 1.
 An exact committed replay returns the projected original outcome and retains its original receipt, even after later edits.

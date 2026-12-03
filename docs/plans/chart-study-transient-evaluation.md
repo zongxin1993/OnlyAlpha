@@ -1,6 +1,6 @@
 # Chart Study Transient Evaluation — Slice Dependencies and Acceptance Design
 
-Status: **Construction map under Accepted ADR 0138.** This is a future construction map, not a progress/quality Authority.
+状态：**历史实施与验收设计**。产品子包、旧 OpenAPI 契约和下文的验证工具已从主线移除。现行入口见[测试指南](../testing.md)及[产品传输契约](../architecture/product-transport-contracts.md)。
 It supports [ADR 0138](../adr/0138-chart-study-transient-evaluation-and-formal-research-separation.md) and its
 [Product design](../superpowers/specs/2026-10-11-chart-study-transient-evaluation-design.md).
 Scenario IDs organize this design; they are not proposed permanent test names or new CI gates.

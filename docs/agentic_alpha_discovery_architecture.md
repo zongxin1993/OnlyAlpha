@@ -6,13 +6,7 @@
 
 ## Independent Agent product placement
 
-[ADR 0146](adr/0146-independent-agent-product-and-python-langgraph.md) and
-[Agent service architecture](agent-service-architecture.md) select `packages/agent`, Python LangGraph, isolated owning storage
-and independent deployment/release. Agent owns ADR 0123 orchestration/model/tool provenance; backend owns ADRs 0120–0122
-Search facts/budgets, Research/Evidence/Qualification, formal proposal acceptance and authorization. ADR 0127 Experiment Memory
-query/index and formal Novelty Decisions remain backend-owned; Agent notes/literature retrieval are distinct derived context. Frontend chat calls Agent; Factor confirmation and
-Research authorization call backend directly. Exact session workflow binding survives upgrades; absent artifacts pause rather
-than select latest. These are target boundaries, not evidence that current Human-only C2 or denied Agent routes implement them.
+[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 已取消 ADR 0146 的独立 Agent 工程、部署和发行设想。本文后续流程用于说明研究客户端的目标能力。Agent 经正式 OnlyAlpha API 工作，后端负责搜索预算、研究事实、证据、候选接纳和权限。模型、工具和文献来源供研究溯源。当前仓库的产品接口状态见[产品传输契约](architecture/product-transport-contracts.md)。
 
 ## 1. Product target
 
@@ -153,7 +147,7 @@ Existing Component          Missing Component
              Human Live Approval
 ```
 
-P8 implements only the Web-native Research foundation required by the early part of this chain.
+P8 记录了原产品对早期 Web 研究流程的实现。原 Web 和产品宿主现已退役，这条流程仍需在新宿主及正式操作入口接通后验证。
 
 ## 5. Literature and hypothesis extraction
 
@@ -245,9 +239,7 @@ interoperability, but none is the authoring Authority or runtime identity. Candi
 Only an admitted Registry/Provider change with valid semantic and provider version transitions may enter a Catalog Generation for new
 work.
 
-PA-1 provides these Asset/Draft/Revision contracts, durable PostgreSQL publication with exact parent/base concurrency, and DB-native
-Research Authoring Provenance. It does not execute stored Python or admit a Revision into a Provider/Catalog. Until later isolated
-materialization work, legacy distribution-based Factor execution remains the only implemented runtime path.
+The retired PA-1 implementation provided Asset/Draft/Revision contracts, durable PostgreSQL publication with exact parent/base concurrency and DB-native Research Authoring Provenance. Current Rust calculation executes declarative factor expressions. Restoring database authoring and publication belongs to the future product host.
 
 The resulting long-term transition is:
 
@@ -362,11 +354,7 @@ identity and deterministic internal Authority. Agent lineage stays in the option
 Feedback Decision or algorithm inputs. Direct REUSE has no Launch Record and creates no reuse-specific Authority. The next proposal is
 not automatically executed.
 
-The current Product API already supplies Discovery, Definition Resolve, idempotent Research Run submission/query and Research Evidence
-operations; that existing chain is sufficient for direct REUSE and does not require Symbolic Search submission. Future B3.4
-implementation must add exact-Catalog-context and Search command/query operations as projections/adapters over existing Authorities for
-the Search branches; it must not create an Agent-specific Search engine, Research runtime, Candidate, Result store or direct
-database/Core-internal path.
+The future direct REUSE path requires formal Discovery, Definition Resolve, idempotent Research Run submission/query and Research Evidence operations. The search branches also require exact-Catalog-context and Search command/query operations owned by the corresponding backend authorities. Agent access stays on the formal Product API and may not introduce a separate Research engine or facts store. Current service availability is described by the [transport contract](architecture/product-transport-contracts.md).
 
 ## 10. Research evidence is machine-readable authority
 

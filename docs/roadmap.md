@@ -124,9 +124,7 @@ Database 不是默认 integration API。
 
 ## Rust Kernel migration and current QMT adapter retirement
 
-[ADR 0139](adr/0139-linux-first-rust-trading-kernel-migration.md) defines the owner-approved Linux-first Rust target and retirement
-of the current unavailable MiniQMT adapter. This withdraws the current implementation and its dedicated SDK checks, not universal
-market/reference semantics or historical facts. Shared SIM/Authority/recovery tests migrate to a neutral controlled Source.
+[ADR 0139](adr/0139-linux-first-rust-trading-kernel-migration.md) 记录了原 Linux-first Rust 迁移和 MiniQMT 适配器退役的决策。通用市场语义、参考数据和历史事实沿用各自契约。
 
 The [Rust Kernel migration work program](rust-kernel-migration-work-program.md) decomposes the dependencies:
 
@@ -136,17 +134,11 @@ Current MiniQMT retirement → stable Python semantic slices/vectors → Linux R
 → Backtest → SIM → human-authorized LIVE → maintained Python Kernel retirement
 ```
 
-Indicators/factors remain Python-oriented; plugins choose language by SDK/platform needs. Rust migration correctness and complete
-K-line/indicator latency are independent workstreams. Initial Linux-only Rust scope does not remove existing non-QMT Python
-platform checks or certify Windows/macOS Rust. The program records no task completion, quality status or next-task authority.
+现行指标与其他因子使用声明式表达式，由 Rust 算子执行。插件采用版本化 WIT 与 WASM 宿主，现行开发和验证在宿主机执行。详见 [ADR 0154](adr/0154-declarative-indicator-factors.md)、[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md)及[工程指南](../AGENTS.md)。
 
 ## Repository/product organization and Python retirement
 
-[ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md) selects one repository, unified-version reusable Rust
-libraries, independently versioned backend/frontend products and independently versioned plugins. The
-[repository architecture](repository-product-architecture.md) owns placement, module/process boundaries and exact dependencies;
-the [repository work program](repository-migration-work-program.md) sequences release rules, library relocation/Predicate rename,
-product package and process/Python packaging, formal composition, then remaining native capabilities.
+[ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md) 记录原发行模型。[仓库架构](repository-product-architecture.md)说明当前 Cargo workspace、基础库、插件和未来产品宿主边界。原目录迁移与 Python 清退顺序见[历史建设计划](repository-migration-work-program.md)。
 
 Every eligible migrated capability includes obsolete Python implementation/consumer removal, preserving minimal algorithm
 APIs, independent vectors and exact historical artifacts/readers. R8 remains the final aggregate Kernel retirement gate.

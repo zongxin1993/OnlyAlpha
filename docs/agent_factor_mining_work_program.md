@@ -967,11 +967,7 @@ RL is not required for initial Agent Factor Mining success.
 
 ## 14. Deliberate sequencing
 
-[ADR 0146](adr/0146-independent-agent-product-and-python-langgraph.md) adds an independent Python LangGraph Agent. Execute
-the [A1–A4 extraction](repository-migration-work-program.md#independent-agent-product-migration) around existing C2 before
-extending C3; A5 constructs one real Research and A6 closes eligible consumers/retirement. The Agent owns chat/model/tool
-provenance and Agent call budget; backend retains formal Search/Research budgets, consent, admission and Evidence. Framework
-checkpoints never replace those facts. This sequence does not claim current C2 or old Python orchestrator completion.
+[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 取消了原独立 Agent 的 A1–A6 迁移方案。后续按研究客户端经正式 API 工作的边界设计。客户端记录会话、模型与工具来源，后端负责正式搜索与研究预算、授权、准入及证据。框架检查点无权替换这些事实。
 
 [ADR 0145](adr/0145-conversational-factor-research-and-candidate-review.md) selects a human-led conversational product slice
 before autonomous batch mining. The complete interaction/authorization/evidence design is owned by
@@ -1147,14 +1143,9 @@ OnlyAlpha-Agent
 → high-change research orchestration, search methods, literature/knowledge adapters
 ```
 
-`packages/agent` is the independently released Python LangGraph product selected by ADR 0146; it depends on formal public
-API/client contracts and authoring workflows, not private Kernel/backend imports or business tables. Model configuration,
-literature adapters and Agent provenance move there; formal Search/Research/Novelty/admission facts remain backend-owned.
-New sessions bind exact workflow/environment versions; missing old implementations pause existing sessions without substitution.
+[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 已取消独立 Agent 工程。研究客户端使用正式 API，搜索、研究、新颖性判定及准入事实仍归后端。模型配置、文献适配和工具出处供研究客户端溯源。会话绑定精确的流程和环境版本，缺少原实现时按恢复契约处理。
 
-The implemented PA-1 foundation covers database-native identity, Draft/Revision publication, exact durable reads and DB-native Research
-Authoring Provenance. Private Factor native validation/materialization and exact Runtime binding are implemented through Revision-derived
-artifacts; Registry/Search Projection and Product HTTP/Web/Agent authoring surfaces remain later work.
+原产品的 PA-1 实现覆盖数据库身份、Draft/Revision 发布、精确持久读取和研究作者溯源。原产品宿主已退役，本文按未来产品建设讨论相应能力。当前基础库及产品入口见[仓库与产品架构](repository-product-architecture.md)。
 
 Search algorithms belong with the Agent/research-control side unless they are proven generic deterministic quantitative semantics needed independently of Agent orchestration.
 
