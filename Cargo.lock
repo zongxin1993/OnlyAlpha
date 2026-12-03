@@ -2101,14 +2101,18 @@ dependencies = [
 name = "onlyalpha-wasm-host"
 version = "0.11.1"
 dependencies = [
+ "http",
+ "onlyalpha-broker",
  "onlyalpha-domain",
  "onlyalpha-json",
  "onlyalpha-operators",
+ "onlyalpha-runtime",
  "onlyalpha-strategy",
  "serde_json",
  "sha2 0.11.1",
  "wasmtime",
  "wat",
+ "wit-component",
  "wit-parser",
 ]
 
@@ -3774,6 +3778,7 @@ dependencies = [
  "wasm-encoder",
  "wasm-metadata",
  "wasmparser",
+ "wat",
  "wit-parser",
 ]
 

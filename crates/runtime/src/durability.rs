@@ -3,7 +3,8 @@ use crate::{
     RunConfiguration,
     session::{fingerprint, sha},
 };
-use onlyalpha_execution::{CommitIntent, Components, Error, Prepared, Record, Store, coordinate};
+pub use onlyalpha_execution::Record;
+use onlyalpha_execution::{CommitIntent, Components, Error, Prepared, Store, coordinate};
 use serde_json::{Value, json};
 use std::{fmt, future::Future};
 
@@ -162,6 +163,15 @@ pub struct RecoveryFacts {
     owners: Components,
 }
 
+/// An exact fully projected prefix of the original durable Runtime facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeFactPosition {
+    pub binding: String,
+    pub sequence: u64,
+    pub transaction: Option<String>,
+    pub payload_fingerprint: Option<String>,
+}
+
 impl RecoveryFacts {
     /// 水位、绑定和原记录必须由仓储在同一快照内读出。
     pub fn from_records(
@@ -206,6 +216,116 @@ impl RecoveryFacts {
     }
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    pub fn confirmed_position(&self) -> Result<RuntimeFactPosition> {
+        if self.unprojected().is_some() {
+            return Err(DurabilityError::Rejected(
+                "TRADING_PROJECTION_PENDING".into(),
+            ));
+        }
+        self.position_at(self.records.len() as u64)
+    }
+
+    pub(crate) fn position_at(&self, sequence: u64) -> Result<RuntimeFactPosition> {
+        let last = match sequence.checked_sub(1) {
+            None => None,
+            Some(index) => Some(
+                self.records
+                    .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    .filter(|record| record.ready())
+                    .ok_or_else(|| {
+                        DurabilityError::Rejected("TRADING_RUNTIME_PREFIX_MISMATCH".into())
+                    })?
+                    .prepared(),
+            ),
+        };
+        Ok(RuntimeFactPosition {
+            binding: self.binding.fingerprint().to_owned(),
+            sequence,
+            transaction: last.map(|record| record.id().to_owned()),
+            payload_fingerprint: last.map(|record| record.payload_fingerprint().to_owned()),
+        })
+    }
+
+    /// Derive the exact committed admission and current Order eligibility from a fresh snapshot
+    /// supplied by the owning durable fact store.
+    pub fn ready_broker_intent(
+        &self,
+        command: &onlyalpha_broker::BrokerCommand,
+        after: u64,
+    ) -> Result<onlyalpha_broker::ReadyIntent> {
+        use onlyalpha_broker::{Operation, ReadyIntent};
+        use onlyalpha_domain::enums::OnlyOrderStatus;
+        let rejected = || DurabilityError::Rejected("TRADING_READY_COMMAND_RELATION".into());
+        self.confirmed_position()?;
+        let expected_scope = command.scope().record();
+        let configuration = self.binding.configuration().record();
+        for field in [
+            "engine",
+            "runtime",
+            "gateway",
+            "account",
+            "generation",
+            "runtime_kind",
+        ] {
+            if expected_scope[field] != configuration[field] {
+                return Err(rejected());
+            }
+        }
+        let operation = match command.operation() {
+            Operation::Submit => "ADMIT",
+            Operation::Cancel => "CANCEL",
+        };
+        let committed = self
+            .records
+            .iter()
+            .rev()
+            .map(Record::prepared)
+            .find(|record| {
+                let input = record.input();
+                record.sequence() > after
+                    && input["op"] == operation
+                    && input["payload"]["order"] == command.order()
+            })
+            .ok_or_else(rejected)?;
+        let input = committed.input();
+        let cluster = input["cluster"].as_str().ok_or_else(rejected)?;
+        let snapshot = self
+            .owners
+            .order_snapshot(&self.projected, cluster, command.order())?;
+        if snapshot.client_order_id().value() != command.client()
+            || snapshot.order_id().value() != command.order()
+        {
+            return Err(rejected());
+        }
+        let eligible = match command.operation() {
+            Operation::Submit => {
+                *snapshot.status() == OnlyOrderStatus::Submitted
+                    && self
+                        .owners
+                        .order_submission(&self.projected, cluster, command.order())?
+                        == "DISPATCHING"
+                    && input["payload"]["request"] == command.record()["request"]
+            }
+            Operation::Cancel => {
+                let cancellation = command.cancel_request().ok_or_else(rejected)?;
+                *snapshot.status() == OnlyOrderStatus::PendingCancel
+                    && cancellation.metadata().is_empty()
+                    && input["payload"]["request_id"] == cancellation.request_id().value()
+                    && input["payload"]["reason"] == *cancellation.reason()
+            }
+        };
+        if !eligible {
+            return Err(rejected());
+        }
+        ReadyIntent::new(
+            command.clone(),
+            committed.id().to_owned(),
+            committed.payload_fingerprint().to_owned(),
+        )
+        .and_then(|intent| intent.at_admission(&input["time"]))
+        .map_err(|_| rejected())
     }
     pub fn unprojected(&self) -> Option<&Record> {
         self.records.last().filter(|row| !row.ready())

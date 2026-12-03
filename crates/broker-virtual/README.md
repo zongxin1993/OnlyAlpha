@@ -51,4 +51,4 @@
 
 [撮合模块单测](src/tests/matching.rs) 给出开盘买卖、输入重投、开闭不一致及普通 `NEXT_BAR` 固定滑点的逐笔预期。
 
-从 [Rust 端口集成用例](tests/venue.rs) 与 [受控持续交易场所用例](tests/controlled_trading_venue.rs) 查看提交、驱动 Bar、查询、发布、UNKNOWN 对账、内存回放和恢复调用。当前在 Mac 主机运行 `python3 scripts/unit_tests.py`，仓库脚本会选中本库的 `--lib` 单元测试。正常产品调用需由各自正式装配入口和权限检查接入。
+从 [Rust 端口集成用例](tests/venue.rs) 与 [受控持续交易场所用例](tests/controlled_trading_venue.rs) 查看提交、驱动 Bar、查询、发布、UNKNOWN 对账、内存回放和恢复调用。在可用宿主机上原生运行 `python3 scripts/unit_tests.py`，仓库脚本会选中本库的 `--lib` 单元测试。正常产品调用需由各自正式装配入口和权限检查接入。

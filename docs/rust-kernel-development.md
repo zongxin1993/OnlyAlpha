@@ -41,7 +41,7 @@ apply the owning [Clock Contract](clock.md). Building the library does not claim
 
 ## Toolchain and build boundary
 
-开发、编译和单元测试在 Mac 主机原生进行，工具链以 [rust-toolchain.toml](../rust-toolchain.toml) 为准。仓库当前只运行 [scripts/unit_tests.py](../scripts/unit_tests.py) 发现的 `crates/` 库模块自测。原应用镜像与容器验证入口已退役。某一平台的结果只证明当次构建与测试，不能作为跨平台、产品集成或性能证据。
+开发、编译和单元测试在可用宿主机上原生进行，工具链以 [rust-toolchain.toml](../rust-toolchain.toml) 为准。仓库当前运行 [scripts/unit_tests.py](../scripts/unit_tests.py) 发现的 `crates/` 和 `plugs/` 库模块自测。原应用镜像与容器验证入口已退役。某一平台的结果只证明当次构建与测试，不能作为跨平台、产品集成或性能证据。
 
 ## Engineering references and derived protections
 

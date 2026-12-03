@@ -1,0 +1,357 @@
+package onlyalpha:source-verifier@1.0.0;
+
+// Value types are declared on each export so the verifier requires no component imports.
+
+interface lookup {
+    type instrument-id = string;
+    type instant = string;
+    type decimal = string;
+    type integer = string;
+    type amount = tuple<decimal, u8>;
+    enum history-policy { prefer-cache, force-refresh, cache-only }
+    enum adjustment { raw, forward, backward }
+    record binance-spot-config {
+        environment: string,
+        endpoint-profile: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        max-message-bytes: u32,
+        rest-page-size: u16,
+        resume-max-bars: u16,
+        reconnect-initial-ns: u64,
+        reconnect-max-ns: u64,
+        recovery-buffer-events: u32,
+    }
+    record binance-usdm-config {
+        rest-base-url: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        rest-page-size: u16,
+    }
+    record tushare-day-config {
+        venue: string,
+        adjustment: adjustment,
+        history-policy: history-policy,
+    }
+    variant configuration {
+        spot(binance-spot-config),
+        usdm(binance-usdm-config),
+        historical-day(tushare-day-config),
+    }
+    enum capability {
+        instruments, quotes, calendars, history, stream-bars, live-reconnect, spot-trades, spot-reference-price,
+        temporary-history, temporary-stream, historical-day, reference-capture,
+        usdm-history, usdm-reference, probe,
+    }
+    record currency { code: string, precision: u8, kind: string }
+    record money { value: decimal, currency: currency }
+    record instrument {
+        id: instrument-id,
+        raw-symbol: string,
+        asset-class: string,
+        instrument-type: string,
+        market-type: string,
+        quote-currency: currency,
+        settlement-currency: currency,
+        base-currency: option<currency>,
+        margin-currency: option<currency>,
+        price-precision: u8,
+        quantity-precision: u8,
+        tick-size: amount,
+        step-size: amount,
+        multiplier: decimal,
+        minimum-quantity: option<amount>,
+        maximum-quantity: option<amount>,
+        minimum-notional: option<money>,
+        maximum-notional: option<money>,
+        minimum-price: option<amount>,
+        maximum-price: option<amount>,
+        lot-size: option<amount>,
+        version: integer,
+        activation: option<instant>,
+        effective-from: option<instant>,
+        effective-to: option<instant>,
+        timezone: string,
+        calendar-id: option<string>,
+        session-profile: option<string>,
+        status: string,
+    }
+    record quote { instrument: instrument-id, last: decimal, change-percent: decimal, event-ns: s64 }
+    record security {
+        instrument: instrument-id,
+        display-symbol: string,
+        venue: string,
+        market: string,
+        asset-class: string,
+        instrument-type: string,
+        status: string,
+        capabilities: list<capability>,
+    }
+
+    enum method { get, post, put, delete }
+    record request {
+        method: method,
+        route: string,
+        host: string,
+        port: u16,
+        path: string,
+        query: string,
+        body: list<u8>,
+    }
+    record response {
+        status: u16,
+        received-at-ns: s64,
+        retry-after-ms: option<u64>,
+        bytes: list<u8>,
+    }
+    record read-observation { request: request, response: response }
+    variant lookup-request { instruments(list<string>), quotes(list<string>), historical-securities }
+    variant lookup-result { instruments(list<instrument>), quotes(list<quote>), historical-securities(list<security>) }
+
+    /// None means there is no next request. Result verification still proves completeness.
+    lookup-next-v1: func(config: configuration, input: lookup-request, observed: list<read-observation>) -> option<request>;
+    lookup-result-v1: func(config: configuration, input: lookup-request, observed: list<read-observation>) -> option<lookup-result>;
+}
+
+world lookup-verifier { export lookup; }
+
+interface reference {
+    record spot-capture-request { symbols: list<string>, captured-at: instant }
+    type instant = string;
+    type sha256 = string;
+    enum history-policy { prefer-cache, force-refresh, cache-only }
+    enum adjustment { raw, forward, backward }
+    record binance-spot-config {
+        environment: string,
+        endpoint-profile: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        max-message-bytes: u32,
+        rest-page-size: u16,
+        resume-max-bars: u16,
+        reconnect-initial-ns: u64,
+        reconnect-max-ns: u64,
+        recovery-buffer-events: u32,
+    }
+    record binance-usdm-config {
+        rest-base-url: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        rest-page-size: u16,
+    }
+    record tushare-day-config {
+        venue: string,
+        adjustment: adjustment,
+        history-policy: history-policy,
+    }
+    variant configuration {
+        spot(binance-spot-config),
+        usdm(binance-usdm-config),
+        historical-day(tushare-day-config),
+    }
+    enum reference-kind { spot, usdm-public, usdm-account }
+    enum reference-role { spot-exchange-info, spot-execution-rules, usdm-exchange-info, usdm-funding-info, usdm-leverage-brackets, usdm-account }
+    record reference-part {
+        role: reference-role,
+        source-ref: string,
+        request-parameters: list<tuple<string, string>>,
+        original-sha256: sha256,
+        bytes: list<u8>,
+    }
+    record spot-reference-scope { environment: string, request: spot-capture-request }
+    record usdm-reference-scope { captured-at: instant, coverage-start: instant, coverage-end: option<instant> }
+    variant reference-scope { spot(spot-reference-scope), usdm(usdm-reference-scope) }
+    record reference-input {
+        scope: reference-scope,
+        inputs: list<reference-part>,
+    }
+    record reference-document {
+        kind: reference-kind,
+        id: string,
+        fingerprint: sha256,
+        bytes: list<u8>,
+        document-sha256: sha256,
+    }
+    record captured-reference {
+        scope: reference-scope,
+        capture-fingerprint: sha256,
+        sources: list<reference-part>,
+        documents: list<reference-document>,
+        manifest-bytes: list<u8>,
+        manifest-sha256: sha256,
+    }
+
+    enum method { get, post, put, delete }
+    record request {
+        method: method,
+        route: string,
+        host: string,
+        port: u16,
+        path: string,
+        query: string,
+        body: list<u8>,
+    }
+    record response {
+        status: u16,
+        received-at-ns: s64,
+        retry-after-ms: option<u64>,
+        bytes: list<u8>,
+    }
+    record read-observation { request: request, response: response }
+
+    // Online capture supplies ordered original exchanges. Offline input supplies no exchanges.
+    reference-v1: func(config: configuration, input: reference-input, observed: list<read-observation>) -> option<captured-reference>;
+}
+
+world reference-verifier { export reference; }
+
+interface daily {
+    record currency { code: string, precision: u8, kind: string }
+    type instrument-id = string;
+    type instant = string;
+    type trading-day = string;
+    type decimal = string;
+    type integer = string;
+    type sha256 = string;
+    type amount = tuple<decimal, u8>;
+    enum history-policy { prefer-cache, force-refresh, cache-only }
+    enum adjustment { raw, forward, backward }
+    enum price-kind { trade, mark, index, settlement }
+    variant formation { minutes(u16), day(string) }
+    record bar-semantic { formation: formation, price: price-kind, adjustment: adjustment }
+    record binance-spot-config {
+        environment: string,
+        endpoint-profile: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        max-message-bytes: u32,
+        rest-page-size: u16,
+        resume-max-bars: u16,
+        reconnect-initial-ns: u64,
+        reconnect-max-ns: u64,
+        recovery-buffer-events: u32,
+    }
+    record binance-usdm-config {
+        rest-base-url: string,
+        timeout-ns: u64,
+        max-response-bytes: u32,
+        rest-page-size: u16,
+    }
+    record tushare-day-config {
+        venue: string,
+        adjustment: adjustment,
+        history-policy: history-policy,
+    }
+    variant configuration {
+        spot(binance-spot-config),
+        usdm(binance-usdm-config),
+        historical-day(tushare-day-config),
+    }
+    enum capability {
+        instruments, quotes, calendars, history, stream-bars, live-reconnect, spot-trades, spot-reference-price,
+        temporary-history, temporary-stream, historical-day, reference-capture,
+        usdm-history, usdm-reference, probe,
+    }
+    record money { value: decimal, currency: currency }
+    record session {
+        name: string,
+        opens-at: string,
+        closes-at: string,
+        kind: string,
+        trading-day-offset: s8,
+        orders: bool,
+        market-data: bool,
+    }
+    record schedule { day: trading-day, closed: bool, sessions: list<session> }
+    record calendar {
+        id: string,
+        venue: string,
+        timezone: string,
+        profile: option<string>,
+        sessions: list<session>,
+        holidays: list<trading-day>,
+        weekend: list<u8>,
+        special: list<schedule>,
+        version: integer,
+        effective-from: option<trading-day>,
+        effective-to: option<trading-day>,
+    }
+    record bar {
+        instrument: instrument-id,
+        semantic: bar-semantic,
+        open: amount,
+        high: amount,
+        low: amount,
+        close: amount,
+        volume: amount,
+        quote-volume: option<amount>,
+        turnover: option<money>,
+        trade-count: option<integer>,
+        open-interest: option<amount>,
+        start: instant,
+        end: instant,
+        event-at: instant,
+        initialized-at: instant,
+        closed: bool,
+        revision: integer,
+        adjustment: adjustment,
+        day: trading-day,
+        session-kind: string,
+    }
+    record day-history {
+        instrument: instrument-id,
+        semantic: bar-semantic,
+        start: instant,
+        end: instant,
+        anchor: option<trading-day>,
+    }
+    record daily-query { api: string, parameters: list<tuple<string, string>>, fields: string }
+    record daily-observation {
+        query: daily-query,
+        producer-started: instant,
+        received-at: instant,
+        original-sha256: sha256,
+        bytes: list<u8>,
+    }
+    record security {
+        instrument: instrument-id,
+        display-symbol: string,
+        venue: string,
+        market: string,
+        asset-class: string,
+        instrument-type: string,
+        status: string,
+        capabilities: list<capability>,
+    }
+    record daily-security {
+        display: security,
+        asset: string,
+        currency: string,
+        price-precision: u8,
+        quantity-precision: u8,
+        volume-unit: string,
+        turnover-unit: string,
+        provider-volume-multiple: u32,
+        provider-amount-multiple: u32,
+        session-profile: string,
+    }
+    record factor-basis {
+        instrument: instrument-id,
+        anchor: option<trading-day>,
+        anchor-factor: decimal,
+        factors: list<tuple<trading-day, decimal>>,
+    }
+    record daily-result {
+        bars: list<bar>,
+        trading-calendar: calendar,
+        security: daily-security,
+        factor-basis: option<factor-basis>,
+        normalized-fingerprint: sha256,
+        bar-query: daily-query,
+    }
+
+    day-queries-v1: func(config: configuration, input: day-history) -> option<list<daily-query>>;
+    replay-day-v1: func(config: configuration, input: day-history, observed: list<daily-observation>, at: instant) -> option<daily-result>;
+}
+
+world day-verifier { export daily; }

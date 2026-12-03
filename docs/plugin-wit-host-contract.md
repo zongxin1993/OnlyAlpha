@@ -62,12 +62,14 @@ Spot 仿真由同一冻结模拟绑定适配实际 `NextOpenPolicy`。宿主先�
 
 ## 数据源调用
 
+Source 安装可绑定经过独立批准的核验工件。管理器核对实际工件的 SHA-256、允许的入口组与类型，使用零导入、零资源句柄、有燃料和内存预算的 Store。标的、报价、历史证券、Spot Reference 捕获以及离线 Reference 归一化和日线回放，分别要求适用入口。宿主只将冻结请求、当前配置与这次实际取得的证据交给核验器，按完整类型化结果核对执行组件的输出。安装和核验 ABI 版本共同确定这次核验的适用范围。[Source 核验器 WIT](../contracts/wasm/source-verifier-v1/world.wit)
+
 | 现有 Source 端口 | 目标宿主归属 |
 |---|---|
 | `Budget`、`Clock`、`Trust` | 宿主绑定绝对 deadline，在队列和每次 I/O 前重算剩余预算。时钟通过带操作关联的效果返回，受宿主时序约束。加载已准入 TLS 根、禁用环境代理和隐式重定向在宿主驱动 |
 | `Factory::create/create_with_credentials` | `WasmPluginManager` 装载、验证 `source.validate-config` 后无 I/O `create`。Source 执行阶段的凭证由装配方在经核验的路由上使用 |
 | `MarketIdentity`、`Quote`、`HistoryRequest`、`IngressTiming` | 宿主 `source` 适配层采用原 Domain 语义，转换 `identity/quote/market-history/timing`；绑定原毫秒窗口和观测纳秒，保留范围、闭合及时间关系 |
-| `HistoricalDays`、`HistoricalDayRequest/Observation/Result`、`HistoryInputPolicy` | 配置后查询日线语义/政策，`day-queries` 生成确定查询列表，`fetch-day` 取原响应，宿主封存生产者起点、实际接收时间、原查询和 bytes；`replay-day` 接收受验证片段、显式输入时间并产出复权基准、规范结果与日历 |
+| `HistoricalDays`、`HistoricalDayRequest/Observation/Result`、`HistoryInputPolicy` | `fetch-day` 封存生产者起点、实际接收时间、原查询和字节。回放前比对独立核验器与执行组件的查询清单。持久拥有者一次读回冻结安装和采集批次的完整证据集。同一份证据和显式回放时点用于核对日价、复权基准、日历和归一化指纹 |
 | `Resource`、`Stream`、`TemporaryStream`、`StreamEvent` | `source-session.start` 创建操作，`operation.step` 消费一项上次效果的结果或一个下游读取信号；正式流与临时流边界按操作类型和可借的 Recorder 资源执行。结束时取消实际驱动，拒绝旧句柄，释放组件资源 |
 | `Recorder`、`Observation` | 宿主根据同一操作、准确请求 ID 取得实际 Raw、时间和来源，对客体规范事实做语义及归属核验，交给现有 Recorder。由宿主触发 append/fsync 并产生 `recorded`；`finish-recording` 之后才可能返回 `recording-finished`。缺任一步证据不交付依赖它的结果 |
 | `OnlyConstructionCapability` | `source-profile.constructions` 保留语义、历史/实时、日历及 origin。宿主复用 market-data-construction 的 `OnlyConstructionCapability::new` 与公开语义校验 |
@@ -77,29 +79,43 @@ Spot 仿真由同一冻结模拟绑定适配实际 `NextOpenPolicy`。宿主先�
 
 Rust 侧保留 Source 异步语义。目标入口用已验证配置打开 Source 会话，`start(request, budget, grant) -> Result<SourceOperation, SourceError>`，`async fn next(&mut self) -> Result<SourceOutput, SourceError>`，`async fn close(&mut self) -> Result<(), SourceError>`。一发一收的历史查询完成后由适配层返回已验证结果；持续流每个 `next` 走同一步骤协议。WIT 函数在此设计中均同步返回，不需要新增 Wasmtime async feature，等待发生在 Store 调用之外。Spot 归档由装配方读取快照，以类型化 Bar 进入回放。Tushare 的证券名称及状态按当前可证明字段返回，未证明交易状态保持 UNKNOWN。Binance USD-M 账户响应显式输入 Reference 归一化，不能借公共采集请求取得私有账户数据。
 
-Spot 时间窗查询保留 `[start_ms,end_ms)` 和原始成交分页。聚合成交仅定位首个原成交 ID，短页、空页和当前时点无数据返回 `observed-window`，不据此证明完整。精确补齐保留包括首末的 ID 区间，逐项核对实际持久化成交严格连续后方认可 `exact-suffix`；单连接订阅只证明收到实际响应，连续流需要真实基线、订阅、断线缺口补齐、已记录的首段与缓冲切换后才 Ready。确定有缺口、冲突、超时或记录失败时保留最近已确认光标并报告原错误。REST 或 WS 的参考价 null 继续表示当前无参考值。USD-M `normalize-usdm-source-row` 消费宿主冻结的 exact bytes、SHA、标的、时间、版本和序列，按现有 `source_cut_row` 输出同原 SHA 的原行及标记价、指数价或 Mark/Funding 配对。宿主以原行 UTF-8 原样封存，按 Domain 来源切片入口重新核对真实行和所有事实。
+Spot 时间窗查询保留 `[start_ms,end_ms)` 和原始成交分页。聚合成交仅定位首个原成交 ID，短页、空页和当前时点无数据返回 `observed-window`，不据此证明完整。精确补齐保留包括首末的 ID 区间，逐项核对实际持久化成交严格连续后方认可 `exact-suffix`；单连接订阅只证明收到实际响应，连续流需要真实基线、订阅、断线缺口补齐、已记录的首段与缓冲切换后才 Ready。确定有缺口、冲突、超时或记录失败时保留最近已确认光标并报告原错误。REST 或 WS 的参考价 null 继续表示当前无参考值。USD-M 历史查询返回每一页已确认的原文回执，包括实际收到的空页。Contract 查询同时返回从原页核验的闭合 1 分钟 Bar。Mark、Index、Funding 历史查询的事实列表为空。产生派生事实时，调用方另行提供冻结输入。USD-M `normalize-usdm-source-row` 消费宿主冻结的 exact bytes、SHA、标的、时间、版本和序列，按现有 `source_cut_row` 输出同原 SHA 的原行及标记价、指数价或 Mark/Funding 配对。宿主以原行 UTF-8 原样封存，按 Domain 来源切片入口重新核对真实行和所有事实。
+
+Spot 成交流的宿主从实际 REST 原始成交页和 WS 成交帧核对标的、成交 ID、来源序列及成交时间。宿主从原文价格和数量去除无效尾零，在标的精度内构造 Domain 成交，再逐字段核对 WIT 候选。原价 `10.000000`、标的价格精度为 2 时，唯一可写入的价格为 `("10", 2)`。前次基线从已确认的回执重读，新增成交经 Recorder 写入并读回后进入连续前缀。`Ready`、`Recovering`、`Lost` 的游标均取自宿主已交付的连续前缀。`Ready` 还要求该前缀与持久证据的当前连续位置一致，并由 Recorder 核对基线、订阅及缺口补齐。 [Binance Spot REST 行情协议](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#old-trade-lookup) · [Binance Spot WebSocket 成交协议](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/ws-streams/~#trade-streams)
+
+Spot 原始观察保留本次采集的安装身份 `identity.source-id`。规范成交和场所参考价使用经济事实的来源标识 `BINANCE_SPOT`。宿主在采集前核对请求标的、原始 symbol、场所和市场类型。连续成交流在当前连接上取得匹配的订阅确认或目标标的的成交，并经 Recorder 确认后，才有资格报告 Ready。断线后再次建立连接需要重新取得这份证据。
+
+USD-M 显式归一化返回的事件时间、资金费时间和接收时间使用 Domain 的规范 UTC 文本，与来源切片中的时间逐字一致。
+
+正式 Spot Bar 按整页或整帧核验。供应商原文损坏且客体提交空事实时，宿主先保存真实字节和接收时间，读回确认后报告错误。历史查询返回原错误，订阅通过 `Lost` 交付失败状态。有效原文对应的闭合 Bar 遗漏或被改写时，宿主在写入前拒绝。Recorder 写入或读回失败时，返回持久化错误。
 
 Spot 非 Bar 流保留原生文本和二进制处理。对同一合法 JSON 成交内容，文本帧走事实校验和落盘，二进制帧只持久化原文且不附事实。持久化成功后以 Invalid 结束该连接，失败则报告 Evidence。二进制帧不能推进光标或成为后续 Ready 的依据。该验收从 [SpotFactConnection::next](../plugs/onlyalpha-data-source-binance/src/spot_source.rs) 的实际分支取预期。
 
 Spot Reference 网络采集在启动前冻结经校验、排序去重且非空的 symbol 集合、采集时刻和环境。核对 exchangeInfo 与 executionRules 各自的实际路由、请求参数、原文 SHA 和角色，两个请求必须采用同一集合。原文归一化也使用调用方独立持有的范围，宿主校验返回 scope、原件和规范标的集合后才封存。USD-M 的采集时刻与 coverage 区间独立输入，区间为起点包含、终点排除，空终点表示开放。四个响应分别对应 exchangeInfo、fundingInfo、leverageBrackets 和账户。用 [Reference 捕获向量](../plugs/onlyalpha-data-source-binance/tests/reference_capture.rs) 对照同一会话中不同 symbol 集合、错角色或错参数、错标的范围，以及相同四份原文在不同合法 coverage 下的身份差异。倒置区间在归一化前拒绝。
 
+临时历史和临时订阅的核验材料只在本次操作内存中保留。历史 Bar 按实际 HTTP 接收时间确认闭合。临时流以调用方的闭合检查点开始，握手后用本连接首个有效 K 线确定补齐终点。闭合帧取自身序号，预览帧取前一序号。核对恢复上限、真实分页、检查点重叠及逐根连续交付后才返回 Ready。仅收到订阅 ACK 时仍处于恢复中。Ready 后发生连接中断或可恢复读取错误时，宿主先释放本操作持有的旧驱动句柄，按冻结配置退避，再交付 Recovering 并允许新连接。等待服从原操作截止时间和会话撤销。
+
 Probe 的类型化声明在无 I/O 的 metadata 阶段冻结。Spot 默认使用原生符号 BTCUSDT，保留 connectivity、historical-data、realtime-data、reference-data 及是否允许用户选择；Tushare 按冻结 venue 映射到 600000.XSHG 或 000001.XSHE，保留 authentication、connectivity、historical-data。宿主从声明和已验证配置解析默认或核对用户显式选值，按类型传 `spot-symbol` 或 canonical `instrument`。运行后核对同一目标、必需检查完整唯一、时序、原结果及错误。Spot 整体或单检查可 unavailable；Tushare 未提供的整体状态保持为空。USD-M 无 Probe 声明时在启动前返回 unsupported。
+
+宿主在交给运输驱动前核对 Probe 标的、路由、参数、正文和本次操作已取得的前置证据。Spot 的历史窗口由本次服务器时间确定，实时深度需从目标订阅收到。Tushare 按采集起点的上海日期冻结日线查询。同一响应可以证明多项检查，每项状态与错误码分别由实际结果推导。
 
 ## 券商调用和恢复
 
 WIT `preflight` 只做稳定的命令语义和协议可表达性检查。取消目标的场所映射查询由受授权的读或对账操作完成，关联原提交命令。提交或取消的实际写请求基于持久化 `DispatchObservation`。宿主使用 RuntimeReader 当前资格、当前授权、精确原命令和 Broker 已追加且可读取的派发证据生成资源。以已核验的独立 Provider 请求验证器解读实际拟发送的完整 method/route/query/body，与原命令比较账户、标的、方向、价格、数量、订单类型、时效、客户订单 ID、取消目标和其他实际生效语义。验证器是装配方冻结并核验的独立工件，结果绑定同一请求摘要。客体自报、声明、预检和 URL 检查均不能替代这个核验。凭证注入、签名与发送只接受已核验的同一请求，密钥、签名和签发能力不返回给客体。
 
-当前 `Broker::dispatch` 把 `TradingPort::dispatch_observed` 放在 `DISPATCHED` 和 `RESULT` 之间，整个调用同步。现行 Binance `SpotBroker::dispatch` 将协议预检和查询接到同步入口。Runtime 的 `AuthorizedLiveGateway::dispatch_authorized` 同为同步。任务 7 需确认以下精确差异后再接线，保持原事实验证、状态和唯一主循环。
+原生 `Broker::dispatch` 仍以 `TradingPort::dispatch_observed` 同步消费原派发。WASM 网关通过同一个 Broker 状态机先持久化，再由运行方驱动 WIT 与运输，最后提交核验结果。
 
-| 位置 | 目标方法与时序 |
+| 位置 | 方法与时序 |
 |---|---|
-| Broker 持久化之前 | `begin_external_dispatch(journal, runtime, command, preflight) -> Result<DispatchObservation, BrokerError>`。复用现有意图/能力/Ready 证明及顺序，持久化同一 INTENT/DISPATCHED，并以可重读事实构造观察。若原操作已派发，直接交给原操作对账；不重复获得新签名资格 |
-| Broker 异步接线 | `async fn dispatch_authorized(&mut self, owner: &O, command: &BrokerCommand) -> Result<CommandState>`。原所有者完成 durable 步骤后驱动 WIT 写操作，异步等待在 guest 调用之外。持有原操作身份的单队列负责关联完成；等待不跨越 journal 可变借用。Runtime 以当前有序事件输入接收结果并使用同一迁移规则 |
-| Broker 完成 | `finish_external_dispatch(journal, original: &DispatchObservation, proof: VerifiedDispatchOutcome) -> Result<CommandState, BrokerError>`。核对原记录、操作状态和唯一关联后追加 RESULT。ACK 是 `Received`。写入后没有完整可读取证据时保持 UNKNOWN。重复完成不得发布第二个事实 |
-| 查询与用户流 | `async fn query(&mut self, scope: &Scope, request: BrokerReadRequest) -> Result<BrokerReadResult>`。透传已核验 scope，组装适用的 Snapshot、OrderView、Fact、Fee Evidence 类型。Host 装配 `start-read/read-step`，读权限只覆盖限定路由及查询。原 Broker/Runtime ingest 和 acknowledge 所有权保持 |
-| 卸载及接续 | `resume_reconcile(journal, checkpoint, original_command, frozen_binding, grant) -> Result<BrokerOperation>` 在重新核对 scope、工件、两个原前缀及当前授权后借出接续权限，使用 WIT `restore-observations/start-reconcile`。只有完整的原操作查询证据才允许形成 `AbsentProven`，其他查询缺证返回 `Inconclusive` |
+| Broker 持久化之前 | `begin_external_dispatch` 复用原命令、能力和 Ready 证明。INTENT 在 DISPATCHED 前固化原安装绑定。只有本次持久化并确认读回的派发可以获得一次性 `FreshExternalDispatch` |
+| Broker 异步接线 | `AuthorizedLiveGateway::dispatch_authorized` 可以返回 `LiveDispatch::Pending`。运行方从 `LiveExecution::verified_gateway_parts` 取得 Runtime 读取端和 Gateway，再调用 `WasmBrokerGateway::drive_pending` 驱动 WIT 写操作和运输。真正签名交付前同一次检查消费资格，重新核对原派发、当前 Runtime 资格及有效授权 |
+| Broker 完成 | `finish_external_dispatch` 核对原派发、操作状态和唯一关联后追加 RESULT。已核验的交易场所 ACK 映射为 `Received`。缺少已确认的原响应或 RESULT 时保持 UNKNOWN |
+| 查询与用户流 | `WasmBrokerGateway::read` 和 `poll_subscription` 使用 `start-read/read-step` 和同一作用域的已确认观察。只读结果与通过 INGRESS 的正式事实各自使用 WIT 定稿分支和对应拥有者 |
+| 卸载及接续 | `WasmBrokerGateway::reconcile` 核对原命令、冻结安装、原 Broker journal 和观察双前缀，经 `restore-observations/start-reconcile` 重建状态。只有充分的原查询证据才进入确证结果或否定证明 |
 
-现行 `LiveExecution<O,G>::submit` 实现同步的 `ExecutionPort::submit -> Result<Vec<Value>>`，调用共同的意图准备函数后直接进入 `AuthorizedLiveGateway::dispatch_authorized`。采用异步 gateway 时，共用意图准备阶段保留。受控派发持久化后，将原 `DispatchObservation` 交给驱动；由当前事件入口接回带原观察及 `DispatchResult` 的完成事件，再继续现行结果投影。Backtest/SIM 原虚拟场所可以同步产生相同完成语义。原排序、当前资格复核、确认前后可见事实与错误边界纳入任务 7 的差异确认。等待外部响应期间，接续事件与已输入的事实按 Runtime 原有顺序入队，由同一拥有者更新状态。发送前最后一次按原操作核对当前资格和权限，避免排队或异步间隙使用已撤销授权。新的线程等待或第二个交易循环都不能用于实现接线。
+`ExecutionPort::submit` 沿同一准入路径返回 `Submission::Completed` 或 `Submission::Pending`。挂起期间 Runtime 保留原行情及剩余意图，停止读取后续有序输入。宿主通知可查后，Runtime 重读同一个 Broker 派发并续完原行情。LIVE 的原拥有者在首次准入前确认输入开始关系，在完整结果被消费后确认输入和因子状态。恢复时缺少完整关系则暂停策略，继续安全观察、取消与对账。有限回测和 SIM 通过同一个引擎同步推进。
+
+独立核验组件由宿主按冻结 SHA-256 实例化，采用零导入的专用类型化接口。它接收实际已编码请求、绑定上下文或真实观察，返回对应规范请求、派发结果、查询、推送、重放或收敛证明。入口及签名见 [独立核验器实现](../crates/wasm-host/src/broker_verifier.rs)。具体 Provider 工件和实际运输、存储装配归任务 8 验收。
 
 | 权限资源 | 签发与撤销 | 正反场景与观察要求 |
 |---|---|---|
@@ -121,6 +137,8 @@ WIT `preflight` 只做稳定的命令语义和协议可表达性检查。取消�
 | `INGRESS` | 每批事实与真实已持久化的响应或 WS 帧逐项对应。恢复帧另核对订阅 ID、epoch、该帧收到时的 journal 前缀及关联命令已有效派发；使用原 Broker 校验、去重和应用回执。拒绝无证、错证、事后前缀或独立解码不一致 |
 
 每种启动请求只接受对应的结果分支。`start-read(trades)` 返回只读的 `trade-query`。`poll` 的事实统一通过 `progress.facts(observed-facts)` 及上述 INGRESS 校验，结束时只接受 `finished`。同一事实不能通过只读分支进入 INGRESS。查询结果、登录或读取订阅状态不能授予同步证明。
+
+`poll` 成功返回前至少取得一条本次从活动订阅接收并读回的原始帧回执，即使该帧没有新增场所事实。空回执、连接结束或订阅失效均不能维持本次轮询的信任。
 
 只读的 `read-proof` 按现有真实查询选择依据。需要场所调用时，`venue` 至少包含本次操作的一条已核验回执，完整覆盖请求和查询对象。对于 Binance Spot 的 `trades(scope, None)` 或 `orders(scope, false)`，宿主先从同一作用域的完整 journal 前缀重建原跟踪提交集合。集合确实为空时，允许 `no-tracked-submits` 证明该前缀上的空列表，允许零场所请求。存在任意跟踪提交时，缺少该提交的完整实际查询证据即拒绝。无法读取前缀、错作用域、有成交序列参数的 Spot 查询、`orders(scope, true)` 和子集为空都不能走本地空集分支。`local-state` 仅用于可由原拥有者核对的本地连接变化，以及已认证 Spot 现金账户的空仓位。它不能替代成交、订单或同步查询证据。验收覆盖同一作用域的空 journal 成功返回且网络调用为零、非空 journal 的无回执拒绝、前缀读取失败、空场所回执数组和错误结果分支。
 

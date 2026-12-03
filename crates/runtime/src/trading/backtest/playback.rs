@@ -36,12 +36,16 @@ impl ExecutionPort for DelayedExecution<'_> {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState, Error> {
         self.market.account(at)
     }
-    fn submit(&mut self, intent: &OrderIntent, _: &OnlyTimestamp) -> Result<Vec<Value>, Error> {
+    fn submit(
+        &mut self,
+        intent: &OrderIntent,
+        _: &OnlyTimestamp,
+    ) -> Result<crate::trading::Submission, Error> {
         if self.pending.is_some() {
             return Err(err("DUPLICATE_CLOSE_INTENT"));
         }
         self.pending = Some(intent.clone());
-        Ok(vec![])
+        Ok(crate::trading::Submission::Completed(Vec::new()))
     }
     fn observe_venue(&mut self, fact: &Fact) -> Result<(), Error> {
         self.market.observe_with(fact, |owner, venue, fact| {

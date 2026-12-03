@@ -423,7 +423,7 @@ impl AuthorizedLiveGateway<Owner<TradingBinding>> for OfflineVenue {
         &mut self,
         _: &Owner<TradingBinding>,
         _: &BrokerCommand,
-    ) -> Result<CommandState, Error> {
+    ) -> Result<crate::trading::execution::LiveDispatch, Error> {
         self.dispatches += 1;
         Err(Error("TEST_LIVE_AUTHORIZATION_MISSING".into()))
     }
@@ -514,14 +514,14 @@ fn standard_mode_tasks_run_the_frozen_macd_group_and_restore_continuous_tasks() 
     assert_eq!(finished_position.events, panel.periods() as u64);
 
     let mut replay_only = make_backtest();
-    let before = replay_only.engine().checkpoint();
+    let before = replay_only.engine().checkpoint().unwrap();
     assert_eq!(
         replay_only
             .restore_group_checkpoint(&record, &group, &finished_position, &digest)
             .unwrap_err(),
         Error("TRADING_CHECKPOINT_FINITE_REPLAY_REQUIRED".into()),
     );
-    assert_eq!(replay_only.engine().checkpoint(), before);
+    assert_eq!(replay_only.engine().checkpoint().unwrap(), before);
     assert_eq!(replay_only.source().source().virtual_time(), None);
     assert!(
         replay_only

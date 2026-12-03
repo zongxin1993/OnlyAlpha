@@ -99,6 +99,7 @@ impl TradingEventPort for FrozenReplay<'_> {
         let bar = MarketBar {
             timestamp: timestamp.clone(),
             instruments: self.panel.instrument_ids().to_vec(),
+            source: None,
             cohort: self
                 .panel
                 .instruments()

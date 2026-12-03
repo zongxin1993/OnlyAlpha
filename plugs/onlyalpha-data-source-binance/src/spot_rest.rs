@@ -909,6 +909,10 @@ impl PublicRest {
                     .filter(|r| r.len() >= 11)
                     .ok_or(Error::Shape)?;
                 let opened = row[0].as_i64().ok_or(Error::Shape)?;
+                // OHLC, base volume and quote volume are JSON strings on this wire.
+                if row[1..=5].iter().chain([&row[7]]).any(|v| !v.is_string()) {
+                    return Err(Error::Shape);
+                }
                 if opened < cursor || opened >= end_ms || opened % stride != 0 {
                     return Err(Error::Range);
                 }
