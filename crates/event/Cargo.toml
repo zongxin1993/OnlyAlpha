@@ -9,4 +9,7 @@ workspace = true
 [dependencies]
 onlyalpha-domain = { path = "../domain" }
 num-bigint = { version = "=0.4.8", default-features = false, features = ["std"] }
+onlyalpha-json = { path = "../json", default-features = false }
+
+[dev-dependencies]
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }

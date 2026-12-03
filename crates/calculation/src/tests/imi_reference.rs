@@ -1,5 +1,6 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode, Zero};
-use serde_json::json;
 
 use crate::factor_expr::FactorAsset;
 use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, rows};
@@ -48,12 +49,14 @@ fn check_cases(maximum: bool) {
         if (id == "max") != maximum {
             continue;
         }
-        let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"imi"});
+        let mut request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "imi");
         let period = period.parse::<usize>().ok();
         if let Some(period) = period {
-            request["parameters"] = json!({"period":period});
+            request
+                .parameters
+                .insert("period".into(), Integer(period as u64));
         }
-        let bound = asset.bind_with_allowed_fields(&request.to_string(), &[], &fields);
+        let bound = asset.bind_with_allowed_fields(&request, &[], &fields);
         if output[1] == "BadParam" {
             assert!(bound.is_err(), "{id}");
             continue;

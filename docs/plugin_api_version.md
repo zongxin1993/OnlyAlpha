@@ -1,10 +1,5 @@
-# Plugin API Version
+# 插件契约版本
 
-Rust [PluginProjection](../crates/integration-contract/src/authoring.rs) 支持公共接口 1.0、1.1、1.2。1.2 增加 Probe V2，允许对已声明的非敏感枚举配置逐值给出默认证券。发布时将所选默认证券写入原 Revision 的 probe 配置。V1 的固定默认值及原配置指纹继续按各自原始声明读取。
+宿主按照实际 WIT world 装配组件。市场、数据源与券商使用 `onlyalpha:provider@1.0.0` 包中的各自 world。装配方绑定工件 SHA-256、声明、精确配置、允许导入及宿主执行版本。宿主检查实际组件接口和批准摘要，接口、导入或绑定错误时拒绝安装。[宿主契约检查](../crates/wasm-host/src/provider_contract.rs)
 
-- major 不同：`PLUGIN_API_VERSION_INCOMPATIBLE`；
-- 插件 minor 高于核心：`PLUGIN_API_VERSION_INCOMPATIBLE`；
-- major 相同且插件 minor 不高于核心：兼容；
-- Descriptor/API 缺失：`PLUGIN_API_VERSION_MISSING` 或 `PLUGIN_DESCRIPTOR_INVALID`。
-
-插件自身业务版本使用 Descriptor 的 `plugin_version`，与 API Version 分离。
+Source 的 `metadata` 提供插件版本、能力和 Probe 声明。Probe 的默认目标可按场所选择，宿主从冻结配置和声明确定目标并核验实际请求和响应。插件发行版本、WIT 包版本和宿主执行契约版本分别记录。[Source WIT](../contracts/wasm/v3/source.wit) · [发行规则](release-versioning.md)

@@ -1,8 +1,10 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::factor_expr::{BoundFactorAsset, DagState, FactorAsset, FactorExpr};
 
@@ -24,19 +26,15 @@ fn asset(name: &str) -> FactorAsset {
     FactorAsset::from_json(&format!("{name}.json"), source).unwrap()
 }
 
-fn request(name: &str, period: Option<Value>) -> String {
-    let mut request = json!({
-        "factor_set": "onlyalpha.talib.indicators",
-        "factor_set_version": "1",
-        "name": name,
-    });
+fn request(name: &str, period: Option<FactorParameter>) -> FactorBindingRequest<'_> {
+    let mut request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name);
     if let Some(period) = period {
-        request["parameters"] = json!({"period": period});
+        request.parameters.insert("period".into(), period);
     }
-    request.to_string()
+    request
 }
 
-fn bind(name: &str, period: Option<Value>) -> crate::Result<BoundFactorAsset> {
+fn bind(name: &str, period: Option<FactorParameter>) -> crate::Result<BoundFactorAsset> {
     asset(name).bind_with_allowed_fields(
         &request(name, period),
         &[],
@@ -139,7 +137,7 @@ fn lagged_momentum_matches_official_rust_up_to_the_maximum_period() {
     for case in fixture_rows(CASES) {
         let [id, name, period, start, prices] = <[&str; 5]>::try_from(case).unwrap();
         let period = (period != "-").then(|| period.parse::<usize>().unwrap());
-        let factor = bind(name, period.map(|period| json!(period)));
+        let factor = bind(name, period.map(|period| Integer(period as u64)));
         let output = outputs.next().unwrap();
         assert_eq!(output[0], id);
         counts.0 += 1;
@@ -214,8 +212,8 @@ fn lagged_momentum_matches_official_rust_up_to_the_maximum_period() {
 #[test]
 fn lagged_momentum_rejects_bad_parameters_and_preserves_resource_limits() {
     for name in ["mom", "rocp", "rocr", "rocr100"] {
-        assert!(bind(name, Some(json!("2"))).is_err());
-        assert!(bind(name, Some(json!(1.5))).is_err());
+        assert!(bind(name, Some(ExactDecimal("2".parse().unwrap()))).is_err());
+        assert!(bind(name, Some(ExactDecimal("1.5".parse().unwrap()))).is_err());
         assert_eq!(
             asset(name)
                 .bind_with_allowed_fields(&request(name, None), &[], &BTreeSet::new())
@@ -224,7 +222,7 @@ fn lagged_momentum_rejects_bad_parameters_and_preserves_resource_limits() {
             "FACTOR_EXPR_UNDECLARED_INPUT"
         );
     }
-    let factor = bind("mom", Some(json!(100_000))).unwrap();
+    let factor = bind("mom", Some(Integer(100_000))).unwrap();
     let expr = factor.expr();
     let input = BTreeMap::from([("close".to_owned(), vec![None; MAX_CELLS / 2 + 1])]);
     assert!(expr.vector_work(input["close"].len(), 1) < MAX_WINDOW_WORK);
@@ -277,7 +275,7 @@ fn composition_delay_is_counted_in_the_aggregate_vector_work_limit() {
 
 #[test]
 fn lagged_momentum_does_not_advance_delay_when_output_quantization_fails() {
-    let factor = bind("rocr", Some(json!(1))).unwrap();
+    let factor = bind("rocr", Some(Integer(1))).unwrap();
     let mut events = factor.expr().event_executor().unwrap();
     assert_eq!(events.step(&row(Some(1.into()))).unwrap(), None);
     let before = events.capture_state();

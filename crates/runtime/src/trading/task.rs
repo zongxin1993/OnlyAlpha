@@ -1,6 +1,6 @@
 use super::{
     EventOutcome, ExecutionPort, MarketBar, Result, StrategyPort, TradingCheckpointPosition,
-    TradingEngine, TradingEvent, TradingEventPort, TradingRunError, error,
+    TradingEngine, TradingEvent, TradingEventPort, TradingRunError, TradingRunState, error,
     execution::{EconomicOwner, VirtualExecution, VirtualVenue},
 };
 use crate::{RunConfiguration, durability::TradingBinding};
@@ -66,6 +66,9 @@ impl<P, S: StrategyPort, E: ExecutionPort> TradingTask<P, S, E> {
         expected_position: &TradingCheckpointPosition,
         trusted_digest: &str,
     ) -> Result<()> {
+        if self.execution.requires_durable_input() {
+            return Err(error("TRADING_CHECKPOINT_DURABLE_RECOVERY_REQUIRED"));
+        }
         if matches!(
             self.checkpoint_recovery,
             FactorCheckpointRecovery::FiniteReplay
@@ -87,7 +90,7 @@ impl<P, S: StrategyPort, E: ExecutionPort> TradingTask<P, S, E> {
     pub fn run(
         &mut self,
         consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<()>,
-    ) -> std::result::Result<(), TradingRunError> {
+    ) -> std::result::Result<TradingRunState, TradingRunError> {
         self.engine.drive(
             |engine, execution| (self.read)(&mut self.source, engine, &self.strategy, execution),
             &self.strategy,
@@ -95,6 +98,25 @@ impl<P, S: StrategyPort, E: ExecutionPort> TradingTask<P, S, E> {
             self.warmup,
             consume,
         )
+    }
+
+    /// Give the trusted transport driver access to its original running execution port.
+    pub fn execution_mut(&mut self) -> &mut E {
+        &mut self.execution
+    }
+
+    /// Apply a safety fact supplied in the Broker's verified journal order after strategy input
+    /// has paused. The normal ordered event source remains untouched.
+    pub fn observe_recovery(&mut self, fact: onlyalpha_broker::Fact) -> Result<()> {
+        if !self.engine.recovery_only {
+            return Err(error("TRADING_RECOVERY_NOT_ACTIVE"));
+        }
+        self.engine.handle_event(
+            &TradingEvent::Venue(fact),
+            &self.strategy,
+            &mut self.execution,
+        )?;
+        Ok(())
     }
 }
 

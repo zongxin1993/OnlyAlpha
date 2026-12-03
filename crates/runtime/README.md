@@ -22,7 +22,7 @@
 
 **派单权限属于执行端口。** 主循环只产出规范化意图并交给调用方注入的 `ExecutionPort`；本库不产出任何外部发单能力，也不绕过风控、准入与持久化。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)、[`onlyalpha-json`](../json/README.md)。
 
 观测仅接入内存会话及诊断边界（`memory.admission`、`memory.apply`），记录原操作耗时与已有输入计数；不改变事实、恢复结果或状态摘要。公开调用方自行管理诊断 Session，库不读取环境或安装全局订阅器。
 
@@ -121,7 +121,9 @@ let slice = report.slice_view(0, 0)?;
 | --- | --- |
 | [`backtest_callback`](src/trading/backtest/callback.rs) | 构造绑定冻结行情、策略回调、经济政策与内存虚拟券商的有限回测任务。需要自行装配策略与场所端口时，使用 [`backtest_with_ports`](src/trading/backtest.rs)。 |
 | [`sim`](src/trading/sim.rs) | 宿主逐条交付带事件时间的实时输入。虚拟场所按该截面推进，先前订单在该时点产生的回报先于本次策略决策应用。最后一根行情后的待处理回报也会交付。持续交易的经济端持有持久绑定。 |
-| [`live`](src/trading/live.rs) | 宿主按实际抵达次序交付行情和券商回报。经济端完成风控与准入，`LiveExecution` 核对原命令的 Ready 记录，宿主网关在派发该命令时核验有效的人工授权。回报观察有独立入口。 |
+| [`live`](src/trading/live.rs) | 宿主交付有序行情和券商回报。经济端完成风控与准入，`LiveExecution` 核对原命令的 Ready 记录，宿主网关按当前权限持久派发。支持挂起状态并从原网关重读结果。 |
+
+异步 LIVE 通过 `TradingTask::run` 核对来源位置后开启行情。开始、准入与封存的执行端口接收 Runtime 私有构造的证明。`TradingRunState::DispatchPending` 返回原派发，等待期间停止读取后续有序输入。宿主通过 `verified_gateway_parts` 取得 Runtime 读取端，从原拥有者的已确认事实核对准入归属，再在最终交付前比较当前事实头和输入标记。完整消费原行情后持久封存。恢复时同时核对 Broker 前缀、冻结输入定位及因子检查点。存在未封存行情或缺少定位证据时，`run` 返回 `RecoveryRequired`，允许同一任务按原 Broker 顺序接收安全回报。[执行端口](src/trading/execution.rs) · [统一事件循环](src/trading.rs)
 
 `MemoryBacktestVenue` 核对 `Inputs` 中的原始行情、冻结面板、场所配置和来源指纹。它在同一内存虚拟券商实例上推进时钟、模拟撮合并发布原始回报。普通回放在冻结结束时点释放到期回报，`finish()` 核对行情耗尽和场所排空。[冻结输入](src/trading/backtest/inputs.rs) · [内存虚拟场所](src/trading/backtest/memory_venue.rs)
 

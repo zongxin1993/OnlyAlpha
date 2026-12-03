@@ -1,5 +1,6 @@
 use super::{
-    NamedFactorExpr, Result, StrategyPort, TradingEventPort, TradingRunError, TradingTask,
+    ExecutionPort, NamedFactorExpr, Result, StrategyPort, TradingEvent, TradingEventPort,
+    TradingRunError, TradingTask,
     execution::{AuthorizedLiveGateway, DurableEconomicOwner, LiveExecution},
     task::{FactorCheckpointRecovery, check_binding},
 };
@@ -12,9 +13,9 @@ impl OnlyAlphaRuntime {
         binding: &TradingBinding,
         instruments: Vec<OnlyInstrumentId>,
         factors: Vec<NamedFactorExpr>,
-        source: P,
+        mut source: P,
         strategy: S,
-        execution: LiveExecution<O, G>,
+        mut execution: LiveExecution<O, G>,
     ) -> Result<TradingTask<P, S, LiveExecution<O, G>>>
     where
         P: TradingEventPort,
@@ -23,7 +24,25 @@ impl OnlyAlphaRuntime {
         G: AuthorizedLiveGateway<O>,
     {
         check_binding(binding, execution.binding(), "LIVE", execution.scope())?;
-        let engine = self.trading_engine(instruments, factors)?;
+        let mut engine = self.trading_engine(instruments, factors)?;
+        let recovery = execution.recover_input().and_then(|seal| {
+            if let Some(seal) = seal {
+                if seal
+                    .checkpoint
+                    .get("factor_group")
+                    .and_then(serde_json::Value::as_str)
+                    != engine.factor_group.as_deref()
+                {
+                    return Err(super::error("TRADING_CHECKPOINT_GROUP_BINDING"));
+                }
+                source.resume_after(&seal.start.source)?;
+                engine.restore_checkpoint_record(&seal.checkpoint, Some(&seal.position))?;
+            }
+            Ok(())
+        });
+        if recovery.is_err() {
+            engine.recovery_only = true;
+        }
         Ok(TradingTask::new(
             engine,
             source,
@@ -31,7 +50,17 @@ impl OnlyAlphaRuntime {
             execution,
             0,
             FactorCheckpointRecovery::HostPositioned,
-            |source, _, _, _| source.next_event().map_err(TradingRunError::Source),
+            |source, _, _, execution| {
+                let event = source.next_event().map_err(TradingRunError::Source)?;
+                if execution.requires_durable_input()
+                    && let Some(TradingEvent::Market(bar)) = &event
+                {
+                    source
+                        .verify_market_input(bar)
+                        .map_err(TradingRunError::Source)?;
+                }
+                Ok(event)
+            },
         ))
     }
 }

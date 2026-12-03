@@ -32,7 +32,7 @@ fn err(s: &str) -> Error {
     Error(format!("BACKTEST_REPLAY_{s}"))
 }
 fn hash(v: &Value) -> String {
-    onlyalpha_execution::digest(v.to_string().as_bytes())
+    onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(v))
 }
 fn boundary<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| err(&e.to_string()))
@@ -99,6 +99,7 @@ impl TradingEventPort for FrozenReplay<'_> {
         let bar = MarketBar {
             timestamp: timestamp.clone(),
             instruments: self.panel.instrument_ids().to_vec(),
+            source: None,
             cohort: self
                 .panel
                 .instruments()

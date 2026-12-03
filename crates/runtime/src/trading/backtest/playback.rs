@@ -36,12 +36,16 @@ impl ExecutionPort for DelayedExecution<'_> {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState, Error> {
         self.market.account(at)
     }
-    fn submit(&mut self, intent: &OrderIntent, _: &OnlyTimestamp) -> Result<Vec<Value>, Error> {
+    fn submit(
+        &mut self,
+        intent: &OrderIntent,
+        _: &OnlyTimestamp,
+    ) -> Result<crate::trading::Submission, Error> {
         if self.pending.is_some() {
             return Err(err("DUPLICATE_CLOSE_INTENT"));
         }
         self.pending = Some(intent.clone());
-        Ok(vec![])
+        Ok(crate::trading::Submission::Completed(Vec::new()))
     }
     fn observe_venue(&mut self, fact: &Fact) -> Result<(), Error> {
         self.market.observe_with(fact, |owner, venue, fact| {
@@ -70,7 +74,7 @@ impl Playback<'_> {
     fn charge(&mut self, value: &Value) -> Result<(), Error> {
         self.bytes = self
             .bytes
-            .checked_add(value.to_string().len())
+            .checked_add(onlyalpha_json::compact_len(&value))
             .filter(|n| *n <= 128 * 1024 * 1024)
             .ok_or_else(|| err("MEMORY_BUDGET"))?;
         Ok(())
@@ -233,7 +237,7 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         let mut bytes = 0usize;
         for input in inputs.records() {
             bytes = bytes
-                .checked_add(input.record().to_string().len())
+                .checked_add(onlyalpha_json::compact_len(&input.record()))
                 .filter(|n| *n <= 128 * 1024 * 1024)
                 .ok_or_else(|| err("MEMORY_BUDGET"))?;
         }

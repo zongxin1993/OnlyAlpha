@@ -162,20 +162,26 @@ impl Catalog {
                                 t["amount"] =
                                     json!(num(&t["amount"])?.normalized().to_plain_string());
                             }
-                            terms.sort_by_key(Value::to_string);
+                            terms.sort_by_key(onlyalpha_json::compact_text);
                         }
                     }
-                    rules.sort_by_key(|r| r["id"].to_string());
+                    rules.sort_by_key(|r| onlyalpha_json::compact_text(&r["id"]));
                 }
             }
-            schedules.sort_by_key(|s| format!("{}:{}", schedule_key(s), s["version"]));
+            schedules.sort_by_key(|s| {
+                format!(
+                    "{}:{}",
+                    schedule_key(s),
+                    onlyalpha_json::compact_text(&s["version"])
+                )
+            });
         }
         for k in ["market_pack", "broker_contract"] {
             if !value[k].is_object() {
                 return Err(err("FEE_RECORD"));
             }
             if let Some(f) = value[k]["families"].as_array_mut() {
-                f.sort_by_key(Value::to_string);
+                f.sort_by_key(onlyalpha_json::compact_text);
             }
         }
         fields(

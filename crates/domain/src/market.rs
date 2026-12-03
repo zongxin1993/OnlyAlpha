@@ -333,8 +333,7 @@ impl OnlyBarSemantic {
     pub fn fingerprint(&self) -> Result<String, OnlyDomainError> {
         use sha2::{Digest, Sha256};
         use std::fmt::Write;
-        let bytes = serde_json::to_vec(&self.to_record())
-            .map_err(|error| OnlyDomainError::Serialization(error.to_string()))?;
+        let bytes = onlyalpha_json::compact_bytes(&self.to_record());
         let digest = Sha256::digest(bytes);
         let mut result = String::with_capacity(64);
         for byte in digest {
@@ -440,6 +439,11 @@ impl OnlyDomainModel for OnlyTradeInputType {
 domain_model!(OnlyBar,OnlyBarInput,1,None,{
  bar_type:OnlyBarType,open:OnlyPrice,high:OnlyPrice,low:OnlyPrice,close:OnlyPrice,volume:OnlyQuantity,quote_volume:Option<OnlyQuantity>,turnover:Option<OnlyMoney>,trade_count:Option<BigInt>,open_interest:Option<OnlyQuantity>,bar_start:OnlyUtcDateTime,bar_end:OnlyUtcDateTime,ts_event:OnlyUtcDateTime,ts_init:OnlyUtcDateTime,is_closed:bool,revision:BigInt,adjustment_type:OnlyAdjustmentType,trading_day:jiff::civil::Date,session_type:OnlySessionType,
 });
+
+#[cfg(test)]
+#[path = "tests/bar_record.rs"]
+mod bar_record_tests;
+
 impl OnlyBar {
     fn validate(&self) -> Result<(), OnlyDomainError> {
         let f = &self.fields;

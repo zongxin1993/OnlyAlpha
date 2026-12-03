@@ -11,7 +11,7 @@
 
 不负责网络发送、执行权限或资金仓位投影；外部订单观察由 Broker 协议接入，经济影响由所属组件管理。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -24,6 +24,8 @@ Manager::new 接收配置；apply 接收规范订单输入并返回 Outcome，Ap
 pub use manager::Manager;
 pub use model::{ApplyResult, Error, Outcome, digest};
 ```
+
+[恢复入口](src/recovery.rs) 支持按原文字节和调用方持有的摘要恢复。`restore_record` 用于已经持有记录的组件，校验规范表示和同一摘要，并复用所属 Manager 的配置、重放和候选安装检查。
 
 ## 状态与生命周期
 

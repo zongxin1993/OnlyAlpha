@@ -1,0 +1,547 @@
+package onlyalpha:provider@1.0.0;
+
+interface market {
+    type instrument-id = string;
+    type trading-day = string;
+    type instant = string;
+    type decimal = string;
+    type sha256 = string;
+    type price = tuple<decimal, u8>;
+    type quantity = tuple<decimal, u8>;
+    record market-error { kind: error-kind, code: string }
+    enum error-kind { invalid, unsupported, unavailable, not-found, conflict, resource-limit }
+    enum equity-exchange { sse, szse }
+    enum equity-board { sse-main, szse-main, star, chinext }
+    record equity-reference {
+        instrument: instrument-id,
+        exchange: equity-exchange,
+        board: equity-board,
+        lot: decimal,
+        tick: decimal,
+        special-treatment: bool,
+        suspended: bool,
+        previous-close: decimal,
+        effective-from: trading-day,
+        effective-to: option<trading-day>,
+        source: string,
+        source-version: string,
+        data-version: string,
+    }
+    record resolved-equity {
+        reference: equity-reference,
+        fingerprint: sha256,
+    }
+    resource equity-reference-set {
+        fingerprint: func() -> sha256;
+        resolve: func(instrument: instrument-id, day: trading-day) -> result<resolved-equity, market-error>;
+    }
+    record session {
+        name: string,
+        opens-at: string,
+        closes-at: string,
+        kind: string,
+        trading-day-offset: s8,
+        orders: bool,
+        market-data: bool,
+    }
+    record schedule {
+        day: trading-day,
+        closed: bool,
+        sessions: list<session>,
+    }
+    record calendar {
+        id: string,
+        venue: string,
+        timezone: string,
+        profile: option<string>,
+        sessions: list<session>,
+        holidays: list<trading-day>,
+        weekend: list<u8>,
+        special: list<schedule>,
+        version: string,
+        effective-from: option<trading-day>,
+        effective-to: option<trading-day>,
+    }
+    enum equity-tick-rounding { half-up-to-tick }
+    record equity-position-policy { mode: position-mode, allow-flip: bool, short-selling: bool }
+    enum equity-price-cage { realtime-quote-authority-unavailable }
+    record equity-policy {
+        instrument: instrument-id,
+        day: trading-day,
+        rules-version: string,
+        compiler-fingerprint: sha256,
+        reference-fingerprint: sha256,
+        fingerprint: sha256,
+        suspended: bool,
+        currency: string,
+        contract-multiplier: decimal,
+        settlement: settlement-policy,
+        previous-close: decimal,
+        price-limit-rate: decimal,
+        lower-price: price,
+        upper-price: price,
+        tick: decimal,
+        tick-rounding: equity-tick-rounding,
+        minimum-buy: decimal,
+        buy-increment: decimal,
+        sell-increment: decimal,
+        round-lot: decimal,
+        odd-lot-liquidation: bool,
+        odd-lot-full-available-only: bool,
+        position: equity-position-policy,
+        dynamic-price-cage: equity-price-cage,
+        session-profile: string,
+        timezone: string,
+        sessions: list<session>,
+    }
+    record settlement-dates {
+        policy-id: string,
+        policy-version: string,
+        asset-booked: trading-day,
+        asset-trade-available: trading-day,
+        cash-booked: trading-day,
+        cash-trade-available: trading-day,
+        cash-withdrawable: trading-day,
+        legal-settled: trading-day,
+    }
+    equity-references: func(rows: list<equity-reference>) -> result<equity-reference-set, market-error>;
+    equity-rules-version: func(day: trading-day) -> result<string, market-error>;
+    compile-equity: func(references: borrow<equity-reference-set>, instrument: instrument-id, day: trading-day, rules-version: string) -> result<equity-policy, market-error>;
+    equity-settlement: func(references: borrow<equity-reference-set>, instrument: instrument-id, day: trading-day, rules-version: string, trading-calendar: calendar) -> result<settlement-dates, market-error>;
+
+    enum crypto-reference-kind { spot, usdm-public, usdm-account }
+    record reference-document {
+        resource-id: string,
+        kind: crypto-reference-kind,
+        bytes: list<u8>,
+        original-sha256: sha256,
+        reference-fingerprint: sha256,
+    }
+    record crypto-reference-view {
+        kind: crypto-reference-kind,
+        resource-id: string,
+        fingerprint: sha256,
+        instrument: instrument-id,
+        effective-from: instant,
+        effective-to: option<instant>,
+    }
+    resource crypto-reference {
+        fingerprint: func() -> sha256;
+        resolve: func(instrument: instrument-id, at: instant) -> result<crypto-reference-view, market-error>;
+    }
+    enum position-mode { netting, hedging }
+    enum margin-mode { cross, isolated }
+    record derivative-settings {
+        position: position-mode,
+        margin: margin-mode,
+        leverage: decimal,
+    }
+    record fee-rates { maker: decimal, taker: decimal }
+    resource crypto-binding {
+        fingerprint: func() -> sha256;
+        compile: func(instrument: instrument-id, at: instant) -> result<crypto-policy, market-error>;
+    }
+    record limit-rules {
+        instrument: instrument-id,
+        valid-from: instant,
+        valid-to: option<instant>,
+        binding-fingerprint: sha256,
+        policy-fingerprint: sha256,
+        tick: decimal,
+        step: decimal,
+        minimum-price: option<decimal>,
+        maximum-price: option<decimal>,
+        minimum-quantity: option<decimal>,
+        maximum-quantity: option<decimal>,
+        minimum-notional: option<decimal>,
+        maximum-notional: option<decimal>,
+        multiplier: decimal,
+    }
+    record margin-segment {
+        lower-bound: decimal,
+        upper-bound: option<decimal>,
+        initial-slope: decimal,
+        initial-intercept: decimal,
+        maintenance-slope: decimal,
+        maintenance-intercept: decimal,
+    }
+    record funding-schedule {
+        interval-seconds: u64,
+        boundary-offset-seconds: u64,
+        valuation-price-kind: string,
+        provider-version: string,
+    }
+    record perpetual-terms {
+        contract-type: string,
+        settings: derivative-settings,
+        segments: list<margin-segment>,
+        funding: funding-schedule,
+    }
+    record compiled-body { bytes: list<u8>, sha: sha256 }
+    record compiled-crypto {
+        limits: limit-rules,
+        as-of: instant,
+        product: string,
+        provider-status: string,
+        settlement-currency: string,
+        perpetual: option<perpetual-terms>,
+        original: compiled-body,
+    }
+    record margin-requirement { initial: decimal, maintenance: decimal }
+    resource crypto-policy {
+        description: func() -> compiled-crypto;
+        validate-limit: func(limit-price: decimal, order-quantity: decimal) -> result<_, market-error>;
+        margin-at: func(notional: decimal) -> result<margin-requirement, market-error>;
+    }
+    load-crypto-reference: func(document: reference-document) -> result<crypto-reference, market-error>;
+    bind-spot: func(public-reference: borrow<crypto-reference>, rates: fee-rates) -> result<crypto-binding, market-error>;
+    bind-usdm: func(public-reference: borrow<crypto-reference>, account-reference: borrow<crypto-reference>, settings: derivative-settings, rates: fee-rates) -> result<crypto-binding, market-error>;
+    continuous-calendar: func(id: string, venue: string) -> result<calendar, market-error>;
+
+    record currency { code: string, precision: u8, kind: string }
+    record money { value: decimal, unit: currency }
+    record fee-pack { id: string, version: string, families: list<string> }
+    record broker-fee-contract {
+        id: string,
+        version: string,
+        broker: string,
+        account: string,
+        families: list<string>,
+    }
+    enum fee-term-kind { fixed, rate, per-unit }
+    enum fee-basis-kind { notional, quantity, contracts }
+    record fee-term { kind: fee-term-kind, basis: option<fee-basis-kind>, amount: decimal }
+    record fee-rule {
+        id: string,
+        family-type: string,
+        authority: string,
+        direction: string,
+        scope: string,
+        resolution: string,
+        terms: list<fee-term>,
+        minimum: option<decimal>,
+        maximum: option<decimal>,
+        quantum: decimal,
+        rounding: string,
+        pipeline: string,
+        side: option<string>,
+        offset: option<string>,
+        liquidity: option<string>,
+    }
+    record market-fee-scope { market: string, venue: string, instrument-class: string, currency: string }
+    record broker-fee-scope { broker: string, account: string, currency: string }
+    variant fee-scope { market(market-fee-scope), broker(broker-fee-scope) }
+    record fee-schedule {
+        family: string,
+        version: string,
+        effective-from: u64,
+        effective-to: option<u64>,
+        scope: fee-scope,
+        rules: list<fee-rule>,
+    }
+    record fee-catalog {
+        market-pack: fee-pack,
+        broker-contract: broker-fee-contract,
+        schedules: list<fee-schedule>,
+    }
+    record fee-context {
+        engine: string,
+        runtime: string,
+        account: string,
+        broker: string,
+        gateway: string,
+        generation: sha256,
+        runtime-kind: string,
+        cluster: string,
+        revision: sha256,
+        instrument: instrument-id,
+        market: string,
+        venue: string,
+        instrument-class: string,
+        currency: currency,
+        side: string,
+        offset: string,
+    }
+    record fee-subject { context: fee-context, order: string }
+    record fee-binding { catalog: fee-catalog, subject: fee-subject, day-index: u64 }
+    resource equity-fee-composition {
+        catalog: func() -> fee-catalog;
+        fingerprint: func() -> sha256;
+        bind: func(subject: fee-subject, day: trading-day) -> result<fee-binding, market-error>;
+    }
+    equity-fees: func(venue: string, contract: broker-fee-contract, schedules: list<fee-schedule>, source-ref: string) -> result<equity-fee-composition, market-error>;
+    crypto-fees: func(binding: borrow<crypto-binding>, contract: broker-fee-contract, schedules: list<fee-schedule>) -> result<fee-catalog, market-error>;
+
+    record spot-symbol-evidence {
+        exchange-info: list<u8>,
+        original-sha256: sha256,
+        captured-at: instant,
+        source-ref: string,
+    }
+    record spot-instrument-model {
+        instrument: instrument-id,
+        raw-symbol: string,
+        base-currency: currency,
+        quote-currency: currency,
+        tick: price,
+        step: quantity,
+        minimum-quantity: option<quantity>,
+        maximum-quantity: option<quantity>,
+        minimum-notional: option<money>,
+        maximum-notional: option<money>,
+    }
+    resource spot-rules {
+        snapshot: func() -> spot-rule-snapshot;
+        model-instrument: func() -> result<spot-instrument-model, market-error>;
+    }
+    record spot-rule-snapshot {
+        captured-at: instant,
+        source-ref: string,
+        symbol-json: list<u8>,
+        symbol-sha256: sha256,
+        fingerprint: sha256,
+    }
+    load-spot-rules: func(evidence: spot-symbol-evidence) -> result<spot-rules, market-error>;
+    record spot-model-config {
+        engine: string,
+        runtime: string,
+        gateway: string,
+        account: string,
+        generation: sha256,
+        currency: currency,
+        cluster: string,
+        revision: sha256,
+        instrument: instrument-id,
+        price-precision: u8,
+        quantity-precision: u8,
+        multiplier: decimal,
+        fee-rate: decimal,
+        execution-fingerprint: sha256,
+    }
+    record simulation-context {
+        at-ns: u64,
+        day-index: u64,
+        trading-day: trading-day,
+        cause: sha256,
+    }
+    record spot-order {
+        order: string,
+        client: string,
+        instrument: instrument-id,
+        runtime: string,
+        account: string,
+        cluster: string,
+        side: string,
+        mode: position-mode,
+        position-side: string,
+        effect: string,
+        order-type: string,
+        limit-price: option<price>,
+        quantity: quantity,
+        filled: quantity,
+        remaining: quantity,
+        fill-count: string,
+        cumulative-price-quantity: decimal,
+        installed-fee-binding: option<order-policy-binding>,
+    }
+    record fee-identity {
+        namespace: string,
+        authority: string,
+        family: string,
+        version: string,
+        schedule-fingerprint: sha256,
+        rule: string,
+        rule-fingerprint: sha256,
+        calculation-scope: string,
+        resolution: string,
+        direction: string,
+        fee-type: string,
+    }
+    record fee-basis {
+        notional: decimal,
+        quantity: decimal,
+        contracts: option<decimal>,
+        currency: string,
+    }
+    record native-fee-component { identity: fee-identity, raw: decimal, target: decimal }
+    record native-fee-quote {
+        catalog: fee-catalog,
+        subject: fee-context,
+        day-index: u64,
+        at-ns: u64,
+        basis: fee-basis,
+        liquidity: option<string>,
+        components: list<native-fee-component>,
+        charges: decimal,
+        rebates: decimal,
+    }
+    record native-fee-assessment {
+        catalog: fee-catalog,
+        binding: fee-binding,
+        day-index: u64,
+        trade: string,
+        at-ns: u64,
+        fill: fee-basis,
+        cumulative: fee-basis,
+        liquidity: option<string>,
+        components: list<native-fee-component>,
+    }
+    record fee-totals { charges: decimal, rebates: decimal }
+    record native-fee-estimate {
+        binding-fingerprint: sha256,
+        expected: fee-totals,
+        maximum: fee-totals,
+        reservation-charge: decimal,
+        assumptions-fingerprint: sha256,
+    }
+    record versioned-identity { id: string, version: string, fingerprint: sha256 }
+    record fixed-schedule { authority: string, identity: versioned-identity }
+    record effective-family { authority: string, schedule: string, scope-fingerprint: sha256 }
+    record order-fee-subject {
+        runtime: string,
+        account: string,
+        cluster: string,
+        order: string,
+        instrument: instrument-id,
+    }
+    record order-fee-scope {
+        product: string,
+        market: string,
+        venue: string,
+        instrument-class: string,
+        broker: string,
+        account: string,
+        instrument: instrument-id,
+        currency: currency,
+        fingerprint: sha256,
+    }
+    record broker-fee-identity {
+        identity: versioned-identity,
+        broker: string,
+        exact-account: option<string>,
+    }
+    record order-policy-binding {
+        subject: order-fee-subject,
+        product: string,
+        product-version: string,
+        market-pack: versioned-identity,
+        broker-contract: broker-fee-identity,
+        applicability: order-fee-scope,
+        fixed: list<fixed-schedule>,
+        effective: list<effective-family>,
+        currency: currency,
+        bound-at-ns: u64,
+        fingerprint: sha256,
+    }
+    record fee-target-component {
+        identity: fee-identity,
+        source-id: string,
+        raw: money,
+        bounded: money,
+        target: money,
+        finality: string,
+    }
+    record order-fee-assessment {
+        id: string,
+        subject: order-fee-subject,
+        trade: option<string>,
+        targets: list<fee-target-component>,
+        total-charges: money,
+        total-rebates: money,
+        policy-fingerprint: sha256,
+        resolution-fingerprint: sha256,
+        finality: string,
+        binding: order-policy-binding,
+    }
+    record order-fee-estimate {
+        expected: order-fee-assessment,
+        maximum: order-fee-assessment,
+        reservation-charge: money,
+        estimated-rebate: money,
+        assumptions-fingerprint: sha256,
+    }
+    record funding-plan {
+        order: string,
+        principal-reserve: money,
+        fee-reserve: money,
+        total-reserve: money,
+        binding-fingerprint: sha256,
+        estimate-fingerprint: sha256,
+    }
+    record simulation-quote {
+        quote: native-fee-quote,
+        charges: money,
+        rebates: money,
+        notional: money,
+        fee-quote-fingerprint: sha256,
+        policy-fingerprint: sha256,
+        rules-fingerprint: sha256,
+        execution-price: price,
+        size: quantity,
+        context: simulation-context,
+    }
+    record simulation-provenance {
+        rules-fingerprint: sha256,
+        reference: price,
+        exact-notional: decimal,
+        at-ns: u64,
+        cause: sha256,
+    }
+    record settlement-policy {
+        id: string,
+        version: string,
+        asset-booked: u16,
+        asset-trade-available: u16,
+        cash-booked: u16,
+        cash-trade-available: u16,
+        cash-withdrawable: u16,
+        legal-settled: u16,
+    }
+    record simulation-accepted {
+        binding: order-policy-binding,
+        estimate: order-fee-estimate,
+        funding: funding-plan,
+        fee-budget: decimal,
+        gross-notional: money,
+        settlement: settlement-policy,
+        provenance: simulation-provenance,
+        native-binding: fee-binding,
+        native-estimate: native-fee-estimate,
+    }
+    record simulation-rejected { code: string, provenance: simulation-provenance }
+    variant simulation-admission { accepted(simulation-accepted), rejected(simulation-rejected) }
+    record simulation-fill {
+        assessment: native-fee-assessment,
+        charges: money,
+        rebates: money,
+        gross-notional: money,
+        settlement: settlement-policy,
+    }
+    record spot-model-binding {
+        execution-fingerprint: sha256,
+        rules: spot-rule-snapshot,
+        settlement-currency: currency,
+        catalog: fee-catalog,
+        settlement: settlement-policy,
+        fingerprint: sha256,
+    }
+    resource spot-simulation {
+        binding: func() -> spot-model-binding;
+        quote: func(at-price: price, size: quantity, context: simulation-context) -> result<simulation-quote, market-error>;
+        admit: func(order: spot-order, reference: price, context: simulation-context) -> result<simulation-admission, market-error>;
+        fill: func(order: spot-order, at-price: price, size: quantity, context: simulation-context, trade-id: string) -> result<simulation-fill, market-error>;
+    }
+    bind-spot-simulation: func(rules: borrow<spot-rules>, config: spot-model-config) -> result<spot-simulation, market-error>;
+
+    record declaration {
+        plugin-id: string,
+        implementation: string,
+        version: string,
+        products: list<string>,
+    }
+    metadata: func() -> declaration;
+}
+
+world market-provider {
+    export market;
+}

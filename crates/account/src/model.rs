@@ -44,7 +44,7 @@ pub fn digest(b: &[u8]) -> String {
         .collect()
 }
 pub(crate) fn hash(v: &Value) -> String {
-    digest(v.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(v))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -165,8 +165,12 @@ pub(crate) fn analytical_record(d: &D, p: u8) -> String {
 pub(crate) fn formatted(d: &D, p: u8) -> String {
     d.with_scale(i64::from(p)).to_plain_string()
 }
-pub(crate) fn key(family: &str, id: &str) -> String {
-    json!([family, id]).to_string()
+pub(crate) type SemanticKey = [String; 2];
+pub(crate) fn key(family: &str, id: &str) -> SemanticKey {
+    [family.to_owned(), id.to_owned()]
+}
+pub(crate) fn semantic_key_text(key: &SemanticKey) -> String {
+    onlyalpha_json::compact_text(&json!(key))
 }
 #[derive(Clone)]
 pub(crate) struct Reservation {
@@ -204,7 +208,7 @@ pub(crate) struct State {
     pub position_trades: BTreeMap<String, Value>,
     pub receivables: BTreeMap<String, D>,
     pub receipts: BTreeMap<String, String>,
-    pub semantic: BTreeMap<String, String>,
+    pub semantic: BTreeMap<SemanticKey, String>,
     pub journal: Vec<std::sync::Arc<Value>>,
     pub sequence: u64,
     pub economic_version: u64,
@@ -321,10 +325,9 @@ impl State {
         {
             return Err(err("ACCOUNT_RESOURCE_BOUND"));
         }
-        let mut families = BTreeMap::<String, usize>::new();
-        for identity in self.semantic.keys() {
-            let parts: Vec<String> = serde_json::from_str(identity)?;
-            let count = families.entry(parts[0].clone()).or_default();
+        let mut families = BTreeMap::<&str, usize>::new();
+        for [family, _] in self.semantic.keys() {
+            let count = families.entry(family).or_default();
             *count += 1;
             if *count > 1024 {
                 return Err(err("ACCOUNT_SEMANTIC_FAMILY_BOUND"));
@@ -333,7 +336,7 @@ impl State {
         Ok(())
     }
     pub fn snapshot(&self, p: u8) -> Value {
-        json!({"reserved_margin":formatted(&self.margin_total("reserved"),p),"occupied_margin":formatted(&self.margin_total("occupied"),p),"released_margin":formatted(&self.margin_total("released"),p),"maintenance_required":formatted(&self.margin_total("maintenance"),p),"available_margin":formatted(&self.available(),p),"cash":formatted(&self.cash,p),"reserved":formatted(&self.reserved(),p),"unsettled":formatted(&self.unsettled(),p),"trade_available":formatted(&self.available(),p),"withdrawable":formatted(&self.withdrawable(),p),"market_value":formatted(&self.market_value,p),"equity":formatted(&(&self.cash+&self.market_value),p),"realized_pnl":analytical_record(&self.realized,p),"realized_rounding_adjustment":analytical_record(&self.realized_rounding_adjustment,p),"unrealized_pnl":analytical_record(&self.unrealized,p),"fees":formatted(&self.fees,p),"sequence":self.sequence,"economic_version":self.economic_version,"valuation_version":self.valuation_version,"trade_sequence":self.trade_sequence,"position_evidence":self.position_evidence,"status":if self.flags.is_empty(){"ACTIVE"}else{"RECONCILING"},"flags":self.flags,"time":self.now.as_ref().map(|t|serde_json::from_str::<Value>(&t.to_string()).expect("validated integer"))})
+        json!({"reserved_margin":formatted(&self.margin_total("reserved"),p),"occupied_margin":formatted(&self.margin_total("occupied"),p),"released_margin":formatted(&self.margin_total("released"),p),"maintenance_required":formatted(&self.margin_total("maintenance"),p),"available_margin":formatted(&self.available(),p),"cash":formatted(&self.cash,p),"reserved":formatted(&self.reserved(),p),"unsettled":formatted(&self.unsettled(),p),"trade_available":formatted(&self.available(),p),"withdrawable":formatted(&self.withdrawable(),p),"market_value":formatted(&self.market_value,p),"equity":formatted(&(&self.cash+&self.market_value),p),"realized_pnl":analytical_record(&self.realized,p),"realized_rounding_adjustment":analytical_record(&self.realized_rounding_adjustment,p),"unrealized_pnl":analytical_record(&self.unrealized,p),"fees":formatted(&self.fees,p),"sequence":self.sequence,"economic_version":self.economic_version,"valuation_version":self.valuation_version,"trade_sequence":self.trade_sequence,"position_evidence":self.position_evidence,"status":if self.flags.is_empty(){"ACTIVE"}else{"RECONCILING"},"flags":self.flags,"time":self.now.as_ref().map(|t|t.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"))})
     }
 }
 pub(crate) fn validate_config(v: &Value) -> Result<u8, Error> {

@@ -150,7 +150,7 @@ MARK 保留完整 Domain 标记价。Position 管理原价成本，数量乘价�
 
 线性永续新单分别核对入场名义和全部在途委托完全成交后的当前 Mark 敞口，覆盖剩余数量及本单，核对冻结档位。在途订单的初始保证金若无法覆盖新单先成交后的最坏增量，拒绝新单。现有费用预留仍从账户及策略可用额中扣除，提交结果未知或仅请求撤单不会释放原额度。真实标记价越过有限模型末档时仍处理估值与 Funding；可由新事实重新证明维护额。
 
-配置 3 的市场准入绑定实际生产者 compiled_policy_json 及原 policy_fingerprint；Domain 重推公共与账户覆盖交集、编译时点、binding、tick/step、上下界及乘数，完整 limit_rules_fingerprint 与内容同时复核。ADMIT 使用实际请求和经济时点校验，自行重算 raw 规则摘要不能替换原策略。
+配置 3 的市场准入绑定生产者的 v2 编译正文及其实际 UTF-8 字节的 SHA-256。Domain 校验正文格式，重推公共与账户覆盖交集、编译时点、binding、tick/step、上下界及乘数。Execution 同时复核完整 limit_rules_fingerprint 和规则内容。ADMIT 使用实际请求、经济时点与原冻结策略绑定进行验证。
 
 配置 3 仅支持原编译正文明确声明的 timezone=UTC、continuous_24x7=true。原 compile.as_of 所在 UTC 日期是 day_index=1，之后每个 UTC 自然日加一。每条输入的 trading_day 必须等于处理时间的 UTC 日期，day_index 必须符合该锚点；新 ADMIT 不得早于 compile.as_of。成交费用仍以原 Broker ts_event 的经济日选择费档，使用原委托绑定日和 UTC 日期差换算；处理时间晚到不会改变原费日。其他时区或交易日约定拒绝构造，不扩展到现金配置 1/2。
 

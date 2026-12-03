@@ -11,7 +11,7 @@ use std::{
 };
 pub(super) type SeriesMap = BTreeMap<String, Arc<OnlyMarketDataSeriesSnapshot>>;
 pub(super) fn key(kind: &OnlyBarType) -> String {
-    kind.to_record().to_string()
+    onlyalpha_json::compact_text(&kind.to_record())
 }
 pub(super) fn end(bar: &OnlyBar) -> OnlyTimestamp {
     OnlyTimestamp::from_datetime(*bar.bar_end())

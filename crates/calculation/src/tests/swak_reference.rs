@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::num::NonZeroU64;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::json;
 
 use crate::factor_expr::{FactorAsset, FactorExpr};
 use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, row, rows};
@@ -92,14 +93,14 @@ fn double_pole_filters_match_rust_references() {
             (gauss, GAUSS, "swak_gauss"),
         ] {
             let asset = FactorAsset::from_json(&format!("{name}.json"), doc).unwrap();
-            let mut request = json!({
-                "factor_set": "onlyalpha.talib.indicators", "factor_set_version": "1", "name": name
-            });
+            let mut request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name);
             if !default {
-                request["parameters"] = json!({"period": period});
+                request
+                    .parameters
+                    .insert("period".into(), Integer(u64::try_from(period).unwrap()));
             }
             let fields = ["close".to_owned()].into_iter().collect();
-            let bound = asset.bind_with_allowed_fields(&request.to_string(), &[], &fields);
+            let bound = asset.bind_with_allowed_fields(&request, &[], &fields);
             if data == "BadParam" {
                 assert!(bound.is_err(), "{id} {name}");
                 continue;
@@ -114,9 +115,9 @@ fn double_pole_filters_match_rust_references() {
 
             let bound = bound.unwrap();
             if default {
-                request["parameters"] = json!({"period": 20});
+                request.parameters.insert("period".into(), Integer(20));
                 let explicit = asset
-                    .bind_with_allowed_fields(&request.to_string(), &[], &fields)
+                    .bind_with_allowed_fields(&request, &[], &fields)
                     .unwrap();
                 assert_eq!(bound.expr().fingerprint(), explicit.expr().fingerprint());
             }

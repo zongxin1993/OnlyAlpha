@@ -1,4 +1,5 @@
 use crate::{Manager, manager::CachedCheckpoint, model::*};
+use onlyalpha_json::{compact_bytes, parse_record, validate_record};
 use serde_json::{Value, json};
 use std::sync::Arc;
 impl Manager {
@@ -14,7 +15,7 @@ impl Manager {
             "journal": self.journal.iter().map(Arc::as_ref).collect::<Vec<_>>(),
             "state": self.state()
         }));
-        let bytes = serde_json::to_vec(record.as_ref())?;
+        let bytes = compact_bytes(record.as_ref());
         let fingerprint = digest(&bytes);
         let checkpoint = CachedCheckpoint {
             bytes,
@@ -49,15 +50,52 @@ impl Manager {
     /// Extend this exact canonical data prefix without reapplying its commands.
     /// This validates data only; it supplies no Store, source or Ready proof.
     pub fn restore_exact_extension(&mut self, bytes: &[u8], expected: &str) -> Result<(), Error> {
+        let value = Self::read_checkpoint(bytes, expected)?;
+        self.extend_checked_record(&value, expected)
+    }
+
+    /// Extends only the exact prefix of an already decoded checkpoint.
+    pub fn restore_record_extension(&mut self, value: &Value, expected: &str) -> Result<(), Error> {
+        Self::verify_record(value, expected)?;
+        self.extend_checked_record(value, expected)
+    }
+
+    fn read_checkpoint(bytes: &[u8], expected: &str) -> Result<Value, Error> {
         fingerprint(&json!(expected))?;
         if digest(bytes) != expected {
             return Err(err("LEDGER_CHECKPOINT_DIGEST"));
         }
-        let value: Value = serde_json::from_slice(bytes)?;
-        let record = checkpoint_row(&value, &["config", "journal", "state"])?;
-        if serde_json::to_vec(&value)? != bytes || record["config"] != self.config {
+        let value = parse_record(bytes, bytes.len())
+            .map_err(|_| err("LEDGER_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
+        if compact_bytes(&value) != bytes {
             return Err(err("LEDGER_CHECKPOINT_CONTEXT_OR_CANONICAL"));
         }
+        Ok(value)
+    }
+
+    fn verify_record(value: &Value, expected: &str) -> Result<(), Error> {
+        fingerprint(&json!(expected))?;
+        validate_record(value).map_err(|_| err("LEDGER_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
+        let bytes = compact_bytes(value);
+        if digest(&bytes) != expected {
+            return Err(err("LEDGER_CHECKPOINT_DIGEST"));
+        }
+        Ok(())
+    }
+
+    fn checked_row<'a>(
+        &self,
+        value: &'a Value,
+    ) -> Result<&'a serde_json::Map<String, Value>, Error> {
+        let record = checkpoint_row(value, &["config", "journal", "state"])?;
+        if record["config"] != self.config {
+            return Err(err("LEDGER_CHECKPOINT_CONTEXT_OR_CANONICAL"));
+        }
+        Ok(record)
+    }
+
+    fn extend_checked_record(&mut self, value: &Value, expected: &str) -> Result<(), Error> {
+        let record = self.checked_row(value)?;
         let journal = record["journal"]
             .as_array()
             .ok_or_else(|| err("LEDGER_CHECKPOINT_JOURNAL"))?;
@@ -77,8 +115,8 @@ impl Manager {
                 return Err(err("LEDGER_REPLAY_RECEIPT"));
             }
         }
-        let (actual, fingerprint) = candidate.checkpoint()?;
-        if actual != bytes || fingerprint != expected {
+        let (actual, fingerprint) = candidate.checkpoint_record()?;
+        if actual.as_ref() != value || fingerprint != expected {
             return Err(err("LEDGER_CHECKPOINT_STATE"));
         }
         *self = candidate;
@@ -97,6 +135,22 @@ impl Manager {
     ) -> Result<(), Error> {
         self.restore_context(bytes, expected, Some((position, cut)))
     }
+    /// Replays an already decoded checkpoint with its caller-held fingerprint.
+    pub fn restore_record(&mut self, value: &Value, expected: &str) -> Result<(), Error> {
+        Self::verify_record(value, expected)?;
+        self.restore_checked_record(value, None)
+    }
+    /// Replays an already decoded checkpoint with its Position and frozen-source proof.
+    pub fn restore_record_with_funding(
+        &mut self,
+        value: &Value,
+        expected: &str,
+        position: &onlyalpha_position::Manager,
+        cut: &onlyalpha_position::MarketSourceCut,
+    ) -> Result<(), Error> {
+        Self::verify_record(value, expected)?;
+        self.restore_checked_record(value, Some((position, cut)))
+    }
     fn restore_context(
         &mut self,
         bytes: &[u8],
@@ -106,15 +160,19 @@ impl Manager {
             &onlyalpha_position::MarketSourceCut,
         )>,
     ) -> Result<(), Error> {
-        fingerprint(&json!(expected))?;
-        if digest(bytes) != expected {
-            return Err(err("LEDGER_CHECKPOINT_DIGEST"));
-        }
-        let v: Value = serde_json::from_slice(bytes)?;
-        let r = checkpoint_row(&v, &["config", "journal", "state"])?;
-        if serde_json::to_vec(&v)? != bytes || r["config"] != self.config {
-            return Err(err("LEDGER_CHECKPOINT_CONTEXT_OR_CANONICAL"));
-        }
+        let value = Self::read_checkpoint(bytes, expected)?;
+        self.restore_checked_record(&value, context)
+    }
+
+    fn restore_checked_record(
+        &mut self,
+        value: &Value,
+        context: Option<(
+            &onlyalpha_position::Manager,
+            &onlyalpha_position::MarketSourceCut,
+        )>,
+    ) -> Result<(), Error> {
+        let r = self.checked_row(value)?;
         let journal = r["journal"]
             .as_array()
             .ok_or_else(|| err("LEDGER_CHECKPOINT_JOURNAL"))?;

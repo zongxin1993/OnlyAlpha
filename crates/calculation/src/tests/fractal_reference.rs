@@ -1,6 +1,6 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::collections::BTreeSet;
-
-use serde_json::{Map, Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
 use crate::talib_case_support::{Cell, check_modes, inputs, rows};
@@ -21,17 +21,15 @@ const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/fractal/o
 const FIELDS: &[&str] = &["high", "low"];
 
 fn bind(left: Option<usize>, right: Option<usize>) -> crate::Result<BoundFactorGroup> {
-    let parameters: Map<String, Value> = [("left_bars", left), ("right_bars", right)]
+    let parameters: _ = [("left_bars", left), ("right_bars", right)]
         .into_iter()
-        .filter_map(|(name, p)| Some((name.to_owned(), p?.into())))
+        .filter_map(|(name, p)| Some((name.to_owned(), Integer(p? as u64))))
         .collect();
-    let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"fractal"});
-    if !parameters.is_empty() {
-        request["parameters"] = Value::Object(parameters);
-    }
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "fractal");
+    let request = request.with_parameters(parameters);
     let fields: BTreeSet<_> = FIELDS.iter().map(|&field| field.to_owned()).collect();
     FactorGroup::from_json("fractal.group.json", GROUP, &MEMBERS)?.bind_with_dependencies(
-        &request.to_string(),
+        &request,
         &[],
         Some(&fields),
     )

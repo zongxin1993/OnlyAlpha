@@ -45,6 +45,31 @@ fn apply(m: &mut Manager, c: Value) {
 fn current(m: &Manager) -> Value {
     m.current_exposure()
 }
+
+#[test]
+fn valuation_effect_requires_a_checkpoint_that_can_be_read_back() {
+    let intent = |manager: &Manager| {
+        let (_, fingerprint) = manager.checkpoint_record().unwrap();
+        json!({"schema_version":1,"valuation":"valuation","version":1,"economic_version":0,"position_evidence":fingerprint,"time":2,"marks":[]})
+    };
+    let mut ordinary = Manager::new(config()).unwrap();
+    let mut tick = command("tick", "TICK", 1, json!({"schema_version":1}));
+    ordinary.apply(&tick).unwrap();
+    let effect = ordinary.value(&intent(&ordinary)).unwrap();
+    let restored = crate::ValuationEffect::rederive(&effect.replay_input()).unwrap();
+    assert_eq!(effect.record(), restored.record());
+
+    let mut malformed = Manager::new(config()).unwrap();
+    tick["time"] = Value::Number(serde_json::Number::from_string_unchecked("01".into()));
+    assert_eq!(malformed.apply(&tick).unwrap().status, Status::Applied);
+    let before = malformed.state();
+    assert!(malformed.checkpoint_record().is_err());
+    assert_eq!(
+        malformed.value(&intent(&ordinary)).err().unwrap().0,
+        "POSITION_CHECKPOINT_ENCODING"
+    );
+    assert_eq!(malformed.state(), before);
+}
 fn compare(m: &Manager) -> Value {
     let full = m.state();
     let checkpoint = m.checkpoint().unwrap();

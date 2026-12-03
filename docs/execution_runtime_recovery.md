@@ -99,4 +99,4 @@ Projection Before/After、Committed Fact、authority hash 与 payload hash 中�
 
 ## 验证
 
-库单元测试按[工程指南](../AGENTS.md)在 Mac 主机运行。SIM 正式恢复、PostgreSQL 发布、结果读回与吞吐仍须由实际产品宿主分别验证。原组合基准与 OpenAPI 服务测试现已退役。
+库单元测试按[工程指南](../AGENTS.md)在可用宿主机上原生运行。SIM 正式恢复、PostgreSQL 发布、结果读回与吞吐仍须由实际产品宿主分别验证。原组合基准与 OpenAPI 服务测试现已退役。

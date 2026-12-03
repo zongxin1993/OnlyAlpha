@@ -10,6 +10,8 @@ use std::{collections::VecDeque, str::FromStr};
 
 #[path = "factor_group_trading.rs"]
 mod factor_group;
+#[path = "pending_dispatch_tests.rs"]
+mod pending_dispatch;
 
 fn d(text: &str) -> Decimal {
     Decimal::from_str(text).unwrap()
@@ -191,7 +193,7 @@ impl ExecutionPort for RecordingBook {
         Ok(ReadonlyAccountState::new(at.clone(), dom(cash), dom("1000000"), Vec::new()).unwrap())
     }
 
-    fn submit(&mut self, intent: &OrderIntent, _at: &OnlyTimestamp) -> Result<Vec<Value>> {
+    fn submit(&mut self, intent: &OrderIntent, _at: &OnlyTimestamp) -> Result<Submission> {
         let price = intent
             .limit_price()
             .map(ToString::to_string)
@@ -206,9 +208,9 @@ impl ExecutionPort for RecordingBook {
         if self.fail_submission_at == Some(self.submissions.len()) {
             return Err(error("TEST_SUBMISSION_UNKNOWN"));
         }
-        Ok(vec![
+        Ok(Submission::Completed(vec![
             json!({"dispatch_received": self.received, "venue": self.venue}),
-        ])
+        ]))
     }
 
     fn observe_venue(&mut self, fact: &onlyalpha_broker::Fact) -> Result<()> {
@@ -616,7 +618,7 @@ fn restarting_from_a_checkpoint_continues_identically() {
     for bar in &bars[..2] {
         first.advance(bar, Some(&strategy), &mut book).unwrap();
     }
-    let checkpoint = first.checkpoint();
+    let checkpoint = first.checkpoint().unwrap();
     assert_eq!(checkpoint["events"], json!(2));
 
     let mut resumed = trading_engine("Mean($close, 2)");
@@ -642,15 +644,15 @@ fn checkpoint_restore_is_atomic() {
     let factors = ["Mean($close, 2)", "CSDemean($close)"]
         .map(|source| NamedFactorExpr::compile(source, source).unwrap());
     let mut engine = TradingEngine::new(bars[0].instruments().to_vec(), factors.to_vec()).unwrap();
-    let genesis = engine.checkpoint();
+    let genesis = engine.checkpoint().unwrap();
     let mut book = RecordingBook::new("memory", false);
     engine.advance(&bars[0], Some(&Quiet), &mut book).unwrap();
-    let before = engine.checkpoint();
+    let before = engine.checkpoint().unwrap();
     let mut continuous = engine.clone();
     let expected = continuous
         .advance(&bars[1], Some(&Quiet), &mut book)
         .unwrap();
-    let later = continuous.checkpoint();
+    let later = continuous.checkpoint().unwrap();
     let mut bad_factor = later.clone();
     bad_factor["factors"][1]["fingerprint"] = json!("other");
     let mut missing_time = later.clone();
@@ -659,13 +661,13 @@ fn checkpoint_restore_is_atomic() {
     invalid_genesis["timestamp"] = later["timestamp"].clone();
     for invalid in [bad_factor, missing_time, invalid_genesis] {
         assert!(engine.restore_checkpoint(&invalid).is_err());
-        assert_eq!(engine.checkpoint(), before);
+        assert_eq!(engine.checkpoint().unwrap(), before);
     }
     let actual = engine.advance(&bars[1], Some(&Quiet), &mut book).unwrap();
     assert_eq!(actual.values(), expected.values());
-    assert_eq!(engine.checkpoint(), later);
+    assert_eq!(engine.checkpoint().unwrap(), later);
     engine.restore_checkpoint(&genesis).unwrap();
-    assert_eq!(engine.checkpoint(), genesis);
+    assert_eq!(engine.checkpoint().unwrap(), genesis);
 }
 
 #[test]
@@ -674,7 +676,7 @@ fn a_checkpoint_from_another_definition_is_rejected() {
     let mut source = trading_engine("$close");
     let mut book = RecordingBook::new("memory", false);
     source.advance(&bars[0], Some(&Quiet), &mut book).unwrap();
-    let checkpoint = source.checkpoint();
+    let checkpoint = source.checkpoint().unwrap();
 
     let mut other = trading_engine("Mean($close, 2)");
     assert_eq!(
@@ -760,7 +762,7 @@ fn submission_failure_stops_new_orders_and_preserves_venue_observation() {
     };
     let mut book = RecordingBook::new("gateway", true);
     engine.handle_event(&market(1), &Quiet, &mut book).unwrap();
-    let checkpoint = engine.checkpoint();
+    let checkpoint = engine.checkpoint().unwrap();
     let failed_bar = market(2);
     let mut source = LiveStream {
         events: [failed_bar.clone(), market(3)].into(),
@@ -781,7 +783,7 @@ fn submission_failure_stops_new_orders_and_preserves_venue_observation() {
         book.submissions,
         ["AAA.X BUY 100 @ 10.5", "BBB.X BUY 100 @ 10.5"]
     );
-    assert_eq!(engine.checkpoint(), checkpoint);
+    assert_eq!(engine.checkpoint().unwrap(), checkpoint);
     assert_eq!(source.events.len(), 1);
 
     engine.restore_checkpoint(&checkpoint).unwrap();
@@ -807,7 +809,7 @@ fn submission_failure_stops_new_orders_and_preserves_venue_observation() {
     );
     assert_eq!(book.observations, [fact]);
     assert_eq!(book.submissions.len(), 2);
-    assert_eq!(engine.checkpoint(), checkpoint);
+    assert_eq!(engine.checkpoint().unwrap(), checkpoint);
 }
 
 #[test]

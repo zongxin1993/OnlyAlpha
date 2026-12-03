@@ -73,6 +73,23 @@ fn standalone_asset_requires_exactly_one_nonblank_expression_string() {
 }
 
 #[test]
+fn asset_schema_leaves_formula_authority_with_calculation() {
+    for (formula, expected) in [
+        ("Ref($close, -1)", "FACTOR_EXPR_LOOKAHEAD_FORBIDDEN"),
+        ("$account", "FACTOR_EXPR_FORBIDDEN_INPUT"),
+    ] {
+        let source = json!({
+            "factor_set": "test.factors",
+            "factor_set_version": "1",
+            "name": "sample",
+            "expression": formula
+        });
+        let asset = FactorAsset::from_json("sample.json", &source.to_string()).unwrap();
+        assert_eq!(asset.compile().unwrap_err().to_string(), expected);
+    }
+}
+
+#[test]
 fn standalone_asset_uses_its_own_basename_and_optional_description() {
     for file in ["other.json", "KMID.group.json", "alpha158/KMID.json"] {
         assert!(FactorAsset::from_json(file, KMID).is_err(), "{file}");

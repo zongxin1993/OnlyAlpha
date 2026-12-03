@@ -1,15 +1,17 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::json;
 
 use crate::factor_expr::{DagState, FactorAsset, FactorExpr};
 
 const ASSET: &str = include_str!("../../../../examples/tb-lib/indicator/trange.json");
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/trange/cases.tsv");
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/trange/outputs.tsv");
-const REQUEST: &str =
-    r#"{"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"trange"}"#;
+fn request() -> FactorBindingRequest<'static> {
+    FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "trange")
+}
 const FIELDS: [&str; 3] = ["high", "low", "close"];
 
 type Column = Vec<Option<Decimal>>;
@@ -25,7 +27,7 @@ fn allowed_fields() -> BTreeSet<String> {
 
 fn bind() -> FactorExpr {
     asset()
-        .bind_with_allowed_fields(REQUEST, &[], &allowed_fields())
+        .bind_with_allowed_fields(&request(), &[], &allowed_fields())
         .unwrap()
         .expr()
         .clone()
@@ -210,7 +212,7 @@ fn true_range_rejects_missing_columns_and_undeclared_overrides() {
         allowed.remove(field);
         assert!(
             asset()
-                .bind_with_allowed_fields(REQUEST, &[], &allowed)
+                .bind_with_allowed_fields(&request(), &[], &allowed)
                 .unwrap_err()
                 .to_string()
                 .contains("FACTOR_EXPR_UNDECLARED_INPUT")
@@ -234,11 +236,10 @@ fn true_range_rejects_missing_columns_and_undeclared_overrides() {
         );
         assert_eq!(event.step_count(), 0);
     }
-    let mut request: serde_json::Value = serde_json::from_str(REQUEST).unwrap();
-    request["parameters"] = json!({"period": 1});
+    let request = request().with_parameters([("period".into(), Integer(1))].into());
     assert!(
         asset()
-            .bind_with_allowed_fields(&request.to_string(), &[], &allowed_fields())
+            .bind_with_allowed_fields(&request, &[], &allowed_fields())
             .unwrap_err()
             .to_string()
             .contains("FACTOR_COMPOSITION_PARAMETER_UNKNOWN")

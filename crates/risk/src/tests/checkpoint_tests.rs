@@ -76,6 +76,62 @@ fn cloned_owners_and_detached_records_do_not_share_mutations() {
 }
 
 #[test]
+fn restores_the_cancel_path_after_exceeding_new_risk_admission_capacity() {
+    let mut limited = config();
+    limited["admission_limits"]["commands"] = json!(2);
+    let mut manager = Manager::new(limited.clone()).unwrap();
+    let request = json!({"schema_version":1,"request_id":"req","instrument":"BTCUSDT.BINANCE","side":"BUY","effect":"OPEN","position_side":"LONG","position_mode":"NETTING","order_type":"LIMIT","quantity":"10","price":"10","notional":"100","fee":"1","cash_requirement":"100"});
+    let view = |family: &str, data: Value| json!({"schema_version":1,"family":family,"engine":"e","runtime":"r","account":"a","generation":"g","cluster":"c","instrument":"BTCUSDT.BINANCE","revision":"revision","source_ref":format!("{family}-view"),"version":1,"as_of_sequence":1,"source_digest":"b".repeat(64),"data":data});
+    let market_digest = digest(request.to_string().as_bytes());
+    let mut evaluate = kill(1, false);
+    evaluate["op"] = json!("EVALUATE");
+    evaluate["payload"] = json!({
+        "schema_version":1,"request":request,
+        "views":{"schema_version":1,
+            "account":view("ACCOUNT",json!({"schema_version":1,"status":"ACTIVE","cash":"1000"})),
+            "ledger":view("LEDGER",json!({"schema_version":1,"status":"ACTIVE","cash":"1000"})),
+            "position":view("POSITION",json!({"schema_version":1,"account_available":"100","allocation_available":"50","position_side":"LONG","position_mode":"NETTING"})),
+            "market":view("MARKET",json!({"schema_version":1,"request_digest":market_digest,"verdict":"ACCEPT","code":"OK"}))
+        }
+    });
+    assert_eq!(
+        manager.apply(&evaluate).unwrap().decision.unwrap()["outcome"],
+        "ACCEPT"
+    );
+    let mut reserve = kill(2, false);
+    reserve["op"] = json!("RESERVE");
+    reserve["payload"] = json!({"schema_version":1,"request_id":"req","order":"order"});
+    manager.apply(&reserve).unwrap();
+    for (seq, stage) in [(3, "UNKNOWN"), (4, "CANCEL_PENDING")] {
+        let mut command = kill(seq, false);
+        command["op"] = json!("STAGE");
+        command["payload"] = json!({"schema_version":1,"order":"order","stage":stage});
+        manager.apply(&command).unwrap();
+    }
+    let (record, fingerprint) = manager.checkpoint_record().unwrap();
+    let (bytes, wire_fingerprint) = manager.checkpoint().unwrap();
+    assert_eq!(record["journal"].as_array().unwrap().len(), 4);
+    assert_eq!(fingerprint, wire_fingerprint);
+
+    let mut wire = Manager::new(limited.clone()).unwrap();
+    let mut decoded = Manager::new(limited).unwrap();
+    wire.restore(&bytes, &fingerprint).unwrap();
+    decoded.restore_record(&record, &fingerprint).unwrap();
+    assert_eq!(wire.state(), manager.state());
+    assert_eq!(decoded.state(), manager.state());
+
+    let mut cancel = kill(5, false);
+    cancel["op"] = json!("TERMINAL");
+    cancel["payload"] =
+        json!({"schema_version":1,"order":"order","outcome":"CANCELLED","source_ref":"terminal"});
+    for owner in [&mut wire, &mut decoded] {
+        owner.apply(&cancel).unwrap();
+        assert_eq!(owner.state()["active_count"], 0);
+    }
+    assert_eq!(decoded.checkpoint().unwrap(), wire.checkpoint().unwrap());
+}
+
+#[test]
 fn rejected_duplicate_and_restore_paths_preserve_exact_owner_state() {
     let mut manager = Manager::new(config()).unwrap();
     let command = kill(1, true);

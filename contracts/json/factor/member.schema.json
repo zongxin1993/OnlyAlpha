@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:onlyalpha:json:factor-member:1",
+  "type": "object",
+  "required": ["factor_set", "factor_set_version", "group", "name", "description", "expression"],
+  "additionalProperties": false,
+  "properties": {
+    "factor_set": {"type": "string"},
+    "factor_set_version": {"type": "string"},
+    "group": {"type": "string"},
+    "name": {"type": "string"},
+    "description": {"type": "string"},
+    "expression": {"type": "string"}
+  }
+}

@@ -63,9 +63,11 @@ separate; changing a Factor does not require a backend release. Retain the origi
 | Runtime/deployment | Actual artifact/image content, source provenance and immutable Generation/work binding. Fixed `:dev` tags are convenience, not execution identity. |
 
 Release publication, deployment, Generation activation and LIVE authorization are separate. New-work activation/rollback uses
-the sole existing Generation ledger; running work is never rebound to the current pointer. Preserve exact history/readers,
-UNKNOWN and risk-reduction paths. A smaller version string does not prove a persistence downgrade safe. Do not introduce shims
-for retired development versions or new legacy loaders; actual supported contract obligations still apply.
+the sole existing Generation ledger; running work is never rebound to the current pointer. Preserve UNKNOWN and risk-reduction
+paths. Already-bound history is read using its original release version and exact artifacts. A smaller version string does not
+prove a persistence downgrade safe. Formal release and recovery obligations follow the governing contracts.
+
+当前开发按[工程指南](../AGENTS.md#5-兼容发行与质量规则)只维护当前契约。同批切换有效调用方并清退旧接口、旧格式读写、兼容层和回退路径。
 
 ## 发行选择与证据
 

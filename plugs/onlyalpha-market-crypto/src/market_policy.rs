@@ -1,9 +1,14 @@
 //! 将已绑定的 Reference 及配置编译为只读市场规则。
-use crate::reference::{Kind, Reference, Result, decimal, fields, fingerprint, items, text};
+use crate::reference::{
+    Kind, Reference, Result, decimal, fields, hash_record, items, raw_sha256, text,
+};
 use bigdecimal::{BigDecimal, Zero};
-use onlyalpha_domain::time::OnlyUtcDateTime;
+use onlyalpha_domain::{
+    market_rules::{COMPILED_POLICY_JSON_LIMITS, COMPILED_POLICY_VERSION, OnlyStaticLimitRules},
+    time::OnlyUtcDateTime,
+};
 use onlyalpha_fee::Catalog;
-use serde_json::{Value, json};
+use onlyalpha_json::{Value, json};
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Product {
@@ -20,7 +25,10 @@ pub struct MarketBinding {
     id: String,
 }
 #[derive(Debug)]
-pub struct CompiledPolicy(Value);
+pub struct CompiledPolicy {
+    record: Value,
+    body: String,
+}
 fn resource<'a>(
     resources: &'a BTreeMap<String, Reference>,
     config: &Value,
@@ -111,14 +119,17 @@ impl MarketBinding {
         {
             return Err("MARKET_FEE_RATE_INVALID");
         }
-        let id = fingerprint(&json!([
-            "CRYPTO_MARKET_RULES_NATIVE@1",
-            "LIQUIDITY_SCOPED_COMMISSION@2",
-            public.fingerprint(),
-            account.as_ref().map(Reference::fingerprint),
-            maker.normalized().to_plain_string(),
-            taker.normalized().to_plain_string()
-        ]))?;
+        let id = hash_record(
+            b"onlyalpha.crypto.market-binding.v2\0",
+            &json!([
+                "CRYPTO_MARKET_RULES_NATIVE@1",
+                "LIQUIDITY_SCOPED_COMMISSION@2",
+                public.fingerprint(),
+                account.as_ref().map(Reference::fingerprint),
+                maker.normalized().to_plain_string(),
+                taker.normalized().to_plain_string()
+            ]),
+        )?;
         Ok(Self {
             product,
             public: public.clone(),
@@ -215,8 +226,17 @@ impl MarketBinding {
             }
             p["dynamic_price_requirements"] = json!(dynamic);
         }
-        p["policy_fingerprint"] = json!(fingerprint(&p)?);
-        Ok(CompiledPolicy(p))
+        p["compiled_policy_version"] = json!(COMPILED_POLICY_VERSION);
+        let bytes =
+            onlyalpha_json::encode(&p, &COMPILED_POLICY_JSON_LIMITS).map_err(
+                |error| match error {
+                    onlyalpha_json::JsonError::ResourceLimit => "MARKET_POLICY_BODY_LIMIT",
+                    _ => "MARKET_POLICY_BODY_UNAVAILABLE",
+                },
+            )?;
+        let body = String::from_utf8(bytes).map_err(|_| "MARKET_POLICY_BODY_UNAVAILABLE")?;
+        p["policy_fingerprint"] = json!(raw_sha256(body.as_bytes()));
+        Ok(CompiledPolicy { record: p, body })
     }
     /// 调用方提供完整的已选 Broker Contract 与关联的 BROKER Schedules，合并后由 Fee 验证。
     pub fn fee_catalog(
@@ -284,31 +304,24 @@ fn validate_curve(segments: &[Value]) -> Result<()> {
 }
 impl CompiledPolicy {
     pub fn record(&self) -> &Value {
-        &self.0
+        &self.record
     }
     /// 向通用内核交付当前 USD-M 公共规则与账户资源共同覆盖的限价约束。
-    pub fn static_limit_rules(
-        &self,
-    ) -> Result<onlyalpha_domain::market_rules::OnlyStaticLimitRules> {
-        onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_compiled_policy_json(
-            &self.compiled_policy_json()?,
-            text(&self.0["policy_fingerprint"])?,
+    pub fn static_limit_rules(&self) -> Result<OnlyStaticLimitRules> {
+        OnlyStaticLimitRules::from_compiled_policy_json(
+            &self.body,
+            text(&self.record["policy_fingerprint"])?,
         )
         .map_err(|_| "MARKET_LIMIT_RULES")
     }
     /// 原 compile 生产者实际计算策略指纹的正文，不包含结果指纹字段。
     pub fn compiled_policy_json(&self) -> Result<String> {
-        let mut body = self.0.clone();
-        body.as_object_mut()
-            .ok_or("MARKET_POLICY_BODY")?
-            .remove("policy_fingerprint");
-        onlyalpha_metadata_json::python_json(&body.to_string(), 1024 * 1024)
-            .map_err(|_| "MARKET_POLICY_BODY")
+        Ok(self.body.clone())
     }
 
     /// 只验证静态限价委托规则；动态价格、可用余额、权限和风控另需各自证据。
     pub fn validate_limit(&self, price: &BigDecimal, quantity: &BigDecimal) -> Result<()> {
-        let r = &self.0;
+        let r = &self.record;
         if r["provider_status"] != "TRADING"
             || (r.get("spot_trading_allowed").is_some()
                 && (r["spot_trading_allowed"] != true
@@ -349,7 +362,7 @@ impl CompiledPolicy {
         Ok(())
     }
     pub fn margin_requirement(&self, n: &BigDecimal) -> Result<(BigDecimal, BigDecimal)> {
-        let segments = items(&self.0["margin_segments"])?;
+        let segments = items(&self.record["margin_segments"])?;
         for (i, s) in segments.iter().enumerate() {
             if n >= &decimal(&s["lower_bound"])?
                 && (s["upper_bound"].is_null()

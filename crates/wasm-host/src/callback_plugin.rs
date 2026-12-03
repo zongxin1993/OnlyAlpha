@@ -59,7 +59,7 @@ impl CallbackExecutionBinding {
     }
 
     pub fn fingerprint(&self) -> String {
-        sha256_hex(self.to_record().to_string().as_bytes())
+        sha256_hex(&onlyalpha_json::compact_bytes(&self.to_record()))
     }
 
     pub fn from_record(record: &Value) -> Result<Self> {

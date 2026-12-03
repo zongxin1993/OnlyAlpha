@@ -19,7 +19,7 @@ impl Performance {
         self.value.clone()
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        Ok(serde_json::to_vec(&self.value)?)
+        Ok(onlyalpha_json::compact_bytes(&self.value))
     }
 }
 // Exact rational rounding: BigDecimal's default division precision is not a semantic input.
@@ -76,7 +76,7 @@ impl Manager {
         let mut current = None;
         let mut flags = BTreeSet::<String>::new();
         let genesis = json!({"configuration":hash(&self.config),"time":initial_time.unix_nanos().to_string()});
-        let mut source = json!({"kind":"ACCOUNT_CREATED","command":Value::Null,"cause":hash(&genesis),"source_time":serde_json::from_str::<Value>(&initial_time.unix_nanos().to_string())?});
+        let mut source = json!({"kind":"ACCOUNT_CREATED","command":Value::Null,"cause":hash(&genesis),"source_time":initial_time.unix_nanos().to_string().parse::<onlyalpha_json::Number>().expect("integer spelling")});
         for index in 0..=self.state.journal.len() {
             if index > 0 {
                 let command = &self.state.journal[index - 1];

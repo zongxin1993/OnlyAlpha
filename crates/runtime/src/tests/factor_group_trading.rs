@@ -4,6 +4,10 @@ use crate::{
     trading::callback::{FrozenFactor, InstrumentCallback},
 };
 use onlyalpha_calculation::factor_expr::{FactorAsset, FactorGroup};
+use onlyalpha_calculation::factor_expr::{
+    FactorBindingRequest,
+    FactorParameter::{Decimal as ExactDecimal, Integer},
+};
 use onlyalpha_execution::digest;
 use onlyalpha_strategy::{
     callback::{
@@ -52,7 +56,7 @@ fn market(
     let event = TradingEvent::Market(bar.clone());
     match engine.handle_event(&event, strategy, book)? {
         EventOutcome::Market(outcome) => Ok(outcome),
-        EventOutcome::VenueObserved => panic!("expected a market outcome"),
+        other => panic!("expected a market outcome, got {other:?}"),
     }
 }
 
@@ -122,14 +126,28 @@ fn bollinger_bands(upper: &str) -> BoundFactorGroup {
         "bbands.group.json",
         include_str!("../../../../examples/tb-lib/indicator/bbands.group.json"),
         &members,
-    ).unwrap().bind_with_dependencies(
-        &json!({
-            "factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"bbands",
-            "parameters": {"period":3,"ma_type":1,"upper_multiplier":upper,"lower_multiplier":"2.75"}
-        }).to_string(),
+    )
+    .unwrap()
+    .bind_with_dependencies(
+        &FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "bbands").with_parameters(
+            [
+                ("period".into(), Integer(3)),
+                ("ma_type".into(), Integer(1)),
+                (
+                    "upper_multiplier".into(),
+                    ExactDecimal(upper.parse().unwrap()),
+                ),
+                (
+                    "lower_multiplier".into(),
+                    ExactDecimal("2.75".parse().unwrap()),
+                ),
+            ]
+            .into(),
+        ),
         &dependencies,
         None,
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 #[test]
@@ -141,14 +159,12 @@ fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() 
         include_str!("../../../../examples/tb-lib/indicator/ema.json"),
     )
     .unwrap();
-    let named_ema =
-        |period| {
-            let bound = asset.bind(&json!({
-            "factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"ema",
-            "parameters":{"period":period}
-        }).to_string(), &[]).unwrap();
-            NamedFactorExpr::from_bound_asset(&bound).unwrap()
-        };
+    let named_ema = |period| {
+        let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "ema")
+            .with_parameters([("period".into(), Integer(period))].into());
+        let bound = asset.bind(&request, &[]).unwrap();
+        NamedFactorExpr::from_bound_asset(&bound).unwrap()
+    };
     let ema = named_ema(3);
     let band = bollinger_bands("1.25");
     let plan_single = research_plan(std::slice::from_ref(&ema));
@@ -187,25 +203,25 @@ fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() 
         market(&mut single, bar, &Quiet, &mut book).unwrap();
         market(&mut bands, bar, &Quiet, &mut book).unwrap();
     }
-    let record = single.checkpoint();
+    let record = single.checkpoint().unwrap();
     let mut other_single = make_single(named_ema(4));
-    let before = other_single.checkpoint();
+    let before = other_single.checkpoint().unwrap();
     assert!(other_single.restore_checkpoint(&record).is_err());
-    assert_eq!(other_single.checkpoint(), before);
+    assert_eq!(other_single.checkpoint().unwrap(), before);
     let mut restored_single = make_single(ema);
     restored_single.restore_checkpoint(&record).unwrap();
 
     let (record, digest) = bands.group_checkpoint().unwrap();
     let position = bands.checkpoint_position();
     let mut restored_band = make_band();
-    let before = restored_band.checkpoint();
+    let before = restored_band.checkpoint().unwrap();
     assert!(restored_band.restore_checkpoint(&record).is_err());
     assert!(
         restored_band
             .restore_group_checkpoint(&record, &bollinger_bands("2"), &position, &digest)
             .is_err()
     );
-    assert_eq!(restored_band.checkpoint(), before);
+    assert_eq!(restored_band.checkpoint().unwrap(), before);
     restored_band
         .restore_group_checkpoint(&record, &band, &position, &digest)
         .unwrap();
@@ -224,8 +240,14 @@ fn frozen_standalone_and_band_formulas_match_research_through_trading_restore() 
             }
         }
     }
-    assert_eq!(single.checkpoint(), restored_single.checkpoint());
-    assert_eq!(bands.checkpoint(), restored_band.checkpoint());
+    assert_eq!(
+        single.checkpoint().unwrap(),
+        restored_single.checkpoint().unwrap()
+    );
+    assert_eq!(
+        bands.checkpoint().unwrap(),
+        restored_band.checkpoint().unwrap()
+    );
 }
 
 #[test]
@@ -285,7 +307,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     let symbols = ["600000.XSHG", "000001.XSHE"];
     let bars = history(&symbols, 1);
     let other_history = history(&symbols, 3);
-    let bound = group(json!({}), "1");
+    let bound = group(&[], "1");
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let plan = ResearchPlan::from_factor_group(
         &bound,
@@ -321,7 +343,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     assert_eq!(position, different_history.checkpoint_position());
     assert_eq!(position.events, cut as u64);
     let (checkpoint, digest) = source.group_checkpoint().unwrap();
-    let different = different_history.checkpoint();
+    let different = different_history.checkpoint().unwrap();
     assert_ne!(
         checkpoint["factors"][0]["state"],
         different["factors"][0]["state"],
@@ -335,7 +357,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     let mut resumed = make_engine(&bound);
     let counter = CallCounter::default();
     market(&mut resumed, &bars[0], &counter, &mut book).unwrap();
-    let before = resumed.checkpoint();
+    let before = resumed.checkpoint().unwrap();
     let before_position = resumed.checkpoint_position();
     for raw in [&record, &stripped] {
         assert_eq!(
@@ -350,11 +372,11 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
                 .unwrap_err(),
             error("TRADING_CHECKPOINT_GROUP_DIGEST"),
         );
-        assert_eq!(resumed.checkpoint(), before);
+        assert_eq!(resumed.checkpoint().unwrap(), before);
     }
     for different_group in [
-        group(json!({"fast_period": 8, "slow_period": 21}), "1"),
-        group(json!({}), "2"),
+        group(&[("fast_period", 8), ("slow_period", 21)], "1"),
+        group(&[], "2"),
     ] {
         assert_ne!(different_group.fingerprint(), bound.fingerprint());
         assert_eq!(
@@ -392,7 +414,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
                 .unwrap_err(),
             error("TRADING_CHECKPOINT_POSITION"),
         );
-        assert_eq!(resumed.checkpoint(), before);
+        assert_eq!(resumed.checkpoint().unwrap(), before);
     }
     assert_eq!(resumed.checkpoint_position(), before_position);
     assert_eq!(counter.0.get(), symbols.len());
@@ -401,7 +423,7 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
     resumed
         .restore_group_checkpoint(&record, &bound, &position, &digest)
         .unwrap();
-    assert_eq!(resumed.checkpoint(), checkpoint);
+    assert_eq!(resumed.checkpoint().unwrap(), checkpoint);
     for (index, bar) in bars.iter().enumerate().skip(cut) {
         let expected = market(&mut source, bar, &Quiet, &mut book).unwrap();
         let actual = market(&mut resumed, bar, &counter, &mut book).unwrap();
@@ -412,13 +434,13 @@ fn runtime_restores_the_exact_macd_batch_and_matches_research_after_the_cut() {
             }
         }
     }
-    assert_eq!(resumed.checkpoint(), source.checkpoint());
+    assert_eq!(resumed.checkpoint().unwrap(), source.checkpoint().unwrap());
 }
 
 #[test]
 fn a_late_factor_failure_rolls_back_the_macd_batch_before_the_strategy_runs() {
     let bars = history(&["000001.XSHE"], 1);
-    let bound = group(json!({}), "1");
+    let bound = group(&[], "1");
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let mut engine = runtime
         .trading_engine_for_group(
@@ -467,8 +489,8 @@ fn a_late_factor_failure_rolls_back_the_macd_batch_before_the_strategy_runs() {
 
 #[test]
 fn trading_assembly_rejects_partial_groups_and_members_from_a_different_binding() {
-    let bound = group(json!({}), "1");
-    let differently_bound = group(json!({"fast_period": 8}), "1");
+    let bound = group(&[], "1");
+    let differently_bound = group(&[("fast_period", 8)], "1");
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let factors = NamedFactorExpr::from_group(&bound).unwrap();
     let mut mixed = factors.clone();
@@ -488,7 +510,11 @@ fn trading_assembly_rejects_partial_groups_and_members_from_a_different_binding(
 #[test]
 fn research_charges_long_macd_windows_by_vector_work() {
     let group = group(
-        json!({"fast_period": 2, "slow_period": 10_000, "signal_period": 1}),
+        &[
+            ("fast_period", 2),
+            ("slow_period", 10_000),
+            ("signal_period", 1),
+        ],
         "1",
     );
     let rows = 10_001;
@@ -532,12 +558,16 @@ struct StrategyObservations {
 fn callback_requires_the_exact_frozen_standalone_binding_even_for_the_same_formula() {
     let asset = FactorAsset::from_json("ma.json", MA_SOURCE).unwrap();
     let freeze = |ma_type| {
-        let input = json!({
-            "factor_set":"onlyalpha.talib.indicators", "factor_set_version":"1", "name":"ma",
-            "parameters":{"period":1,"ma_type":ma_type}
-        });
+        let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "ma")
+            .with_parameters(
+                [
+                    ("period".into(), Integer(1)),
+                    ("ma_type".into(), Integer(ma_type)),
+                ]
+                .into(),
+            );
         let bound = asset
-            .bind(&input.to_string(), &moving_average_dependencies())
+            .bind(&request, &moving_average_dependencies())
             .unwrap();
         FrozenFactor {
             revision: "f".repeat(64),
@@ -636,7 +666,7 @@ impl StrategyPort for CallbackPort<'_> {
 #[test]
 fn the_original_instrument_callback_distinguishes_macd_warmup_from_a_later_gap() {
     let bars = history(&["000001.XSHE"], 1);
-    let bound = group(json!({}), "1");
+    let bound = group(&[], "1");
     let factors: Vec<_> = NamedFactorExpr::from_group(&bound)
         .unwrap()
         .into_iter()
@@ -673,7 +703,7 @@ fn the_original_instrument_callback_distinguishes_macd_warmup_from_a_later_gap()
         .unwrap(),
         observations: RefCell::new(Vec::new()),
     };
-    let other_version = group(json!({}), "2");
+    let other_version = group(&[], "2");
     let wrong_binding = factors
         .iter()
         .zip(NamedFactorExpr::from_group(&other_version).unwrap())

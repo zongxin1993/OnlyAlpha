@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
-use serde_json::{Value, json};
 
 use crate::factor_expr::{DagState, FactorAsset, FactorExpr};
 
@@ -27,12 +28,8 @@ fn asset(function: &str) -> (FactorAsset, &'static [&'static str]) {
     )
 }
 
-fn request(function: &str) -> Value {
-    json!({
-        "factor_set": "onlyalpha.talib.indicators",
-        "factor_set_version": "1",
-        "name": function
-    })
+fn request(function: &str) -> FactorBindingRequest<'_> {
+    FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", function)
 }
 
 fn allowed(fields: &[&str]) -> BTreeSet<String> {
@@ -160,7 +157,7 @@ fn bar_strength_factors_match_official_rust_with_aligned_positions() {
         assert_eq!(params, "-");
         let (asset, fields) = asset(function);
         let bound = asset
-            .bind_with_allowed_fields(&request(function).to_string(), &[], &allowed(fields))
+            .bind_with_allowed_fields(&request(function), &[], &allowed(fields))
             .unwrap();
         let expr = bound.expr();
         assert_eq!(expr.minimum_observations(), 1, "{id}");
@@ -218,7 +215,7 @@ fn bar_strength_factors_reject_missing_columns_unlisted_fields_and_overrides() {
         let request = request(function);
         let allowed_fields = allowed(fields);
         let bound = asset
-            .bind_with_allowed_fields(&request.to_string(), &[], &allowed_fields)
+            .bind_with_allowed_fields(&request, &[], &allowed_fields)
             .unwrap();
         let row: BTreeMap<_, _> = fields
             .iter()
@@ -229,7 +226,7 @@ fn bar_strength_factors_reject_missing_columns_unlisted_fields_and_overrides() {
             denied.remove(field);
             assert_eq!(
                 asset
-                    .bind_with_allowed_fields(&request.to_string(), &[], &denied)
+                    .bind_with_allowed_fields(&request, &[], &denied)
                     .unwrap_err()
                     .to_string(),
                 "FACTOR_EXPR_UNDECLARED_INPUT"
@@ -255,11 +252,10 @@ fn bar_strength_factors_reject_missing_columns_unlisted_fields_and_overrides() {
             );
             assert_eq!(event.step_count(), 0);
         }
-        let mut overrides = request;
-        overrides["parameters"] = json!({"period": 1});
+        let overrides = request.with_parameters([("period".into(), Integer(1))].into());
         assert_eq!(
             asset
-                .bind_with_allowed_fields(&overrides.to_string(), &[], &allowed_fields)
+                .bind_with_allowed_fields(&overrides, &[], &allowed_fields)
                 .unwrap_err()
                 .to_string(),
             "FACTOR_COMPOSITION_PARAMETER_UNKNOWN"

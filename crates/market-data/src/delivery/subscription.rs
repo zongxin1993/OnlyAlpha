@@ -25,7 +25,7 @@ pub struct OnlyBarSubscription {
     freshness: OnlyBarFreshness,
 }
 fn key(kind: &OnlyBarType) -> String {
-    kind.to_record().to_string()
+    onlyalpha_json::compact_text(&kind.to_record())
 }
 impl OnlyBarSubscription {
     pub fn new(

@@ -1,6 +1,6 @@
 use crate::{model::*, ports::*};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 /// The sole append capability is constructed after validation of the current owning prefix.
 /// Decoding a Record does not grant this capability.
 /// ```compile_fail
@@ -25,6 +25,12 @@ impl Record {
     }
     pub fn record(&self) -> Value {
         self.0.clone()
+    }
+    pub(crate) fn sequence(&self) -> u64 {
+        self.0["sequence"].as_u64().expect("validated sequence")
+    }
+    pub(crate) fn fingerprint(&self) -> &str {
+        self.0["hash"].as_str().expect("validated hash")
     }
     pub fn decode(v: &Value) -> Result<Self, Error> {
         row(
@@ -54,6 +60,38 @@ impl Record {
 pub trait Journal {
     fn records(&self) -> Result<Vec<Record>, Error>;
     fn append(&mut self, intent: &AppendIntent) -> Result<(), Error>;
+
+    /// Compare the owning, committed head without replay or a blocking read. The caller holds
+    /// the same ordering as head updates through the actual transport handoff.
+    fn matches_current_head(&self, _: &JournalPrefix) -> Result<bool, Error> {
+        Err(err("BROKER_CURRENT_HEAD_UNAVAILABLE"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalPrefix {
+    sequence: u64,
+    fingerprint: String,
+}
+
+pub struct CheckedExternalDispatch {
+    prefix: JournalPrefix,
+    original: DispatchObservation,
+}
+
+impl JournalPrefix {
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn matches_last_record(&self, last: Option<&Record>) -> bool {
+        last.map_or(self.sequence == 0, |record| {
+            record.sequence() == self.sequence && record.fingerprint() == self.fingerprint
+        })
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandState {
@@ -66,22 +104,68 @@ pub enum CommandState {
 #[derive(Clone, Debug)]
 struct Entry {
     intent: ReadyIntent,
+    binding: Option<ExternalDispatchBinding>,
     state: CommandState,
     result_recorded: bool,
+    external_result: Option<ExternalResultEvidence>,
     discovery: Option<Discovery>,
+    discovery_evidence: Option<Arc<ExternalFactEvidence>>,
+    resolution_evidence: Option<Arc<ExternalFactEvidence>>,
 }
 #[derive(Clone)]
-struct ObservationFingerprint {
-    economic: String,
-    original: String,
+struct JournalObservation {
+    first: Arc<Fact>,
+    external: Option<Arc<ExternalFactEvidence>>,
+}
+
+/// The exact owning observation prefix entries checked before publishing venue facts.
+#[derive(Clone, Debug)]
+pub struct ExternalFactEvidence {
+    binding: String,
+    receipts: Vec<(u64, String)>,
+}
+
+impl ExternalFactEvidence {
+    pub fn new(binding: String, receipts: Vec<(u64, String)>) -> Result<Self, Error> {
+        fp(&json!(binding))?;
+        if receipts.is_empty()
+            || receipts[0].0 == 0
+            || receipts.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(err("BROKER_EXTERNAL_OBSERVATION_ORDER"));
+        }
+        for (_, digest) in &receipts {
+            fp(&json!(digest))?;
+        }
+        Ok(Self { binding, receipts })
+    }
+
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn receipts(&self) -> &[(u64, String)] {
+        &self.receipts
+    }
+
+    fn record(&self) -> Value {
+        json!({"binding": self.binding, "receipts": self.receipts})
+    }
+
+    fn decode(value: &Value) -> Result<Self, Error> {
+        row(value, &["binding", "receipts"])?;
+        let receipts = serde_json::from_value(value["receipts"].clone())
+            .map_err(|_| err("BROKER_EXTERNAL_OBSERVATION_RELATION"))?;
+        Self::new(text(&value["binding"])?.to_owned(), receipts)
+    }
 }
 #[derive(Clone, Default)]
 struct State {
     commands: BTreeMap<String, Entry>,
     pending: Vec<Fact>,
-    seen: BTreeMap<String, ObservationFingerprint>,
+    seen: BTreeMap<String, JournalObservation>,
     venues: BTreeMap<String, String>,
-    order_venues: BTreeMap<String, String>,
+    order_venues: BTreeMap<String, (String, u64)>,
     trades: BTreeMap<String, String>,
     conflict: bool,
 }
@@ -90,6 +174,8 @@ fn add_facts(
     scope: &Scope,
     facts: &[Fact],
     capacity: usize,
+    sequence: u64,
+    external: Option<Arc<ExternalFactEvidence>>,
 ) -> Result<(), Error> {
     for f in facts {
         if f.scope() != *scope {
@@ -107,12 +193,15 @@ fn add_facts(
                     || state
                         .order_venues
                         .get(order)
-                        .is_some_and(|old| old != venue)
+                        .is_some_and(|(old, _)| old != venue)
                 {
                     return Err(err("BROKER_FACT_CONFLICT"));
                 }
                 state.venues.insert(venue.into(), order.into());
-                state.order_venues.insert(order.into(), venue.into());
+                state
+                    .order_venues
+                    .entry(order.into())
+                    .or_insert_with(|| (venue.into(), sequence));
             }
             if f.value["kind"] == "TRADE" {
                 for (field, prefix) in [("trade_id", "TRADE"), ("venue_trade_id", "VENUE_TRADE")] {
@@ -127,7 +216,7 @@ fn add_facts(
             }
         }
         if let Some(fp) = state.seen.get(f.identity()) {
-            if fp.economic != f.fingerprint() {
+            if fp.first.fingerprint() != f.fingerprint() {
                 return Err(err("BROKER_FACT_CONFLICT"));
             }
             continue;
@@ -137,20 +226,35 @@ fn add_facts(
         }
         state.seen.insert(
             f.identity().into(),
-            ObservationFingerprint {
-                economic: f.fingerprint().into(),
-                original: digest(&f.value),
+            JournalObservation {
+                first: Arc::new(f.clone()),
+                external: external.clone(),
             },
         );
         state.pending.push(f.clone());
     }
     Ok(())
 }
-fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Result<(), Error> {
+fn apply(
+    state: &mut State,
+    scope: &Scope,
+    event: &Value,
+    capacity: usize,
+    sequence: u64,
+) -> Result<(), Error> {
     let kind = text(&event["kind"])?;
     match kind {
         "INTENT" => {
-            row(event, &["kind", "intent"])?;
+            let binding = match event.get("installation") {
+                Some(binding) => {
+                    row(event, &["kind", "intent", "installation"])?;
+                    Some(ExternalDispatchBinding::decode(binding)?)
+                }
+                None => {
+                    row(event, &["kind", "intent"])?;
+                    None
+                }
+            };
             let i = ReadyIntent::decode(&event["intent"])?;
             let c = i.command.clone();
             if c.scope() != scope || state.commands.contains_key(c.id()) {
@@ -177,9 +281,13 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
                 c.id().into(),
                 Entry {
                     intent: i,
+                    binding,
                     state: CommandState::Durable,
                     result_recorded: false,
+                    external_result: None,
                     discovery: None,
+                    discovery_evidence: None,
+                    resolution_evidence: None,
                 },
             );
         }
@@ -198,12 +306,21 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
                     e.state = CommandState::Unknown;
                 }
                 "RESULT" => {
-                    row(event, &["kind", "command_id", "result"])?;
                     if e.state != CommandState::Unknown
                         || e.result_recorded
                         || e.discovery.is_some()
                     {
                         return Err(err("BROKER_RESULT_TRANSITION"));
+                    }
+                    if e.binding.is_some() {
+                        row(event, &["kind", "command_id", "result", "observation"])?;
+                        if event["result"] == "UNKNOWN" {
+                            return Err(err("BROKER_RESULT_EVIDENCE"));
+                        }
+                        e.external_result =
+                            Some(ExternalResultEvidence::decode(&event["observation"])?);
+                    } else {
+                        row(event, &["kind", "command_id", "result"])?;
                     }
                     e.result_recorded = true;
                     match text(&event["result"])? {
@@ -213,7 +330,20 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
                     }
                 }
                 "DISCOVERY" => {
-                    row(event, &["kind", "command_id", "discovery"])?;
+                    let external = if let Some(value) = event.get("observations") {
+                        row(event, &["kind", "command_id", "discovery", "observations"])?;
+                        Some(Arc::new(ExternalFactEvidence::decode(value)?))
+                    } else {
+                        row(event, &["kind", "command_id", "discovery"])?;
+                        None
+                    };
+                    if e.binding
+                        .as_ref()
+                        .map(ExternalDispatchBinding::installation)
+                        != external.as_deref().map(ExternalFactEvidence::binding)
+                    {
+                        return Err(err("BROKER_EXTERNAL_OBSERVATION_RELATION"));
+                    }
                     if !matches!(
                         e.state,
                         CommandState::Unknown | CommandState::Known | CommandState::Reconciling
@@ -247,14 +377,44 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
                         d.facts = cumulative;
                     }
                     e.discovery = Some(d.clone());
+                    e.discovery_evidence = external.clone();
                     e.state = CommandState::Reconciling;
-                    add_facts(state, scope, &d.facts, capacity)?;
+                    add_facts(state, scope, &d.facts, capacity, sequence, external)?;
                 }
                 "RESOLVE" => {
-                    row(
-                        event,
-                        &["kind", "command_id", "discovery", "local", "receipts"],
-                    )?;
+                    let external = if let Some(observations) = event.get("observations") {
+                        row(
+                            event,
+                            &[
+                                "kind",
+                                "command_id",
+                                "discovery",
+                                "local",
+                                "receipts",
+                                "observations",
+                            ],
+                        )?;
+                        Some(Arc::new(ExternalFactEvidence::decode(observations)?))
+                    } else {
+                        row(
+                            event,
+                            &["kind", "command_id", "discovery", "local", "receipts"],
+                        )?;
+                        None
+                    };
+                    if e.binding
+                        .as_ref()
+                        .map(ExternalDispatchBinding::installation)
+                        != external.as_deref().map(ExternalFactEvidence::binding)
+                    {
+                        return Err(err("BROKER_EXTERNAL_OBSERVATION_RELATION"));
+                    }
+                    if let (Some(previous), Some(current)) = (&e.discovery_evidence, &external)
+                        && previous.receipts().last().expect("nonempty").0
+                            >= current.receipts()[0].0
+                    {
+                        return Err(err("BROKER_STALE_DISCOVERY"));
+                    }
                     if e.state != CommandState::Reconciling {
                         return Err(err("BROKER_RESOLVE_TRANSITION"));
                     }
@@ -307,6 +467,7 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
                         .map(|f| f.identity().to_string())
                         .collect::<Vec<_>>();
                     e.state = CommandState::Resolved;
+                    e.resolution_evidence = external;
                     state
                         .pending
                         .retain(|f| !identities.iter().any(|id| id == f.identity()));
@@ -315,14 +476,20 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
             }
         }
         "INGRESS" => {
-            row(event, &["kind", "facts"])?;
+            let external = if let Some(observations) = event.get("observations") {
+                row(event, &["kind", "facts", "observations"])?;
+                Some(Arc::new(ExternalFactEvidence::decode(observations)?))
+            } else {
+                row(event, &["kind", "facts"])?;
+                None
+            };
             let facts = event["facts"]
                 .as_array()
                 .ok_or_else(|| err("BROKER_FACTS"))?
                 .iter()
                 .map(Fact::decode)
                 .collect::<Result<Vec<_>, _>>()?;
-            add_facts(state, scope, &facts, capacity)?;
+            add_facts(state, scope, &facts, capacity, sequence, external)?;
         }
         "ACK" => {
             row(event, &["kind", "receipt"])?;
@@ -397,7 +564,13 @@ impl Broker {
             {
                 return Err(err("BROKER_JOURNAL_CHAIN"));
             }
-            apply(&mut state, &self.scope, &v["event"], self.capacity)?;
+            apply(
+                &mut state,
+                &self.scope,
+                &v["event"],
+                self.capacity,
+                r.sequence(),
+            )?;
             previous = text(&v["hash"])?.into();
         }
         self.state = state;
@@ -428,14 +601,20 @@ impl Broker {
     ) -> Result<(), Error> {
         self.refresh(j)?;
         let mut candidate = self.state.clone();
-        apply(&mut candidate, &self.scope, &event, self.capacity)?;
+        apply(
+            &mut candidate,
+            &self.scope,
+            &event,
+            self.capacity,
+            self.history.len() as u64 + 1,
+        )?;
         let mut v = json!({"schema_version":1,"sequence":self.history.len()+1,"previous":self.history.last().map(|r|text(&r.0["hash"]).expect("validated")).unwrap_or(&"0".repeat(64)),"scope":self.scope.record(),"event":event});
         v["hash"] = json!(digest(&v));
         Record::decode(&v)?;
         if self.finite {
             let bytes = self
                 .retained_bytes
-                .checked_add(v.to_string().len())
+                .checked_add(onlyalpha_json::compact_len(&v))
                 .filter(|n| *n <= 128 * 1024 * 1024)
                 .ok_or_else(|| err("BROKER_MEMORY_BUDGET"))?;
             self.history
@@ -481,16 +660,21 @@ impl Broker {
         self.stream_trusted = stream_trusted;
     }
     pub fn ready(&self) -> bool {
+        self.ready_with_dispatch(None)
+    }
+    fn ready_with_dispatch(&self, current: Option<&str>) -> bool {
         self.connection == Connection::Ready
             && self.account_known
             && self.discovery_complete
             && self.stream_trusted
             && !self.state.conflict
-            && !self
-                .state
-                .commands
-                .values()
-                .any(|e| matches!(e.state, CommandState::Unknown | CommandState::Reconciling))
+            && !self.state.commands.iter().any(|(id, entry)| {
+                Some(id.as_str()) != current
+                    && matches!(
+                        entry.state,
+                        CommandState::Unknown | CommandState::Reconciling
+                    )
+            })
     }
     pub fn command_state(&self, id: &str) -> Option<CommandState> {
         self.state.commands.get(id).map(|e| e.state)
@@ -498,8 +682,40 @@ impl Broker {
     pub fn pending(&self) -> &[Fact] {
         &self.state.pending
     }
+    /// The cancellation target is the original dispatched submit in this exact scope.
+    pub fn cancellation_target(
+        &mut self,
+        journal: &impl Journal,
+        cancel: &BrokerCommand,
+    ) -> Result<BrokerCommand, Error> {
+        self.refresh(journal)?;
+        if cancel.scope() != &self.scope || cancel.operation() != Operation::Cancel {
+            return Err(err("BROKER_CANCEL_SCOPE"));
+        }
+        self.state
+            .commands
+            .values()
+            .find(|entry| {
+                let command = &entry.intent.command;
+                command.operation() == Operation::Submit
+                    && command.order() == cancel.order()
+                    && command.client() == cancel.client()
+                    && entry.state != CommandState::Durable
+            })
+            .map(|entry| entry.intent.command.clone())
+            .ok_or_else(|| err("BROKER_CANCEL_TARGET"))
+    }
     /// 核对已校验的本地日志前缀，包含已确认的观察。需要当前前缀时先刷新 Journal。
     pub fn has_observed(&self, fact: &Fact) -> Result<bool, Error> {
+        match self.confirmed_occurrence(fact)? {
+            Some(first) if first != fact => Err(err("BROKER_FACT_PROVENANCE")),
+            observed => Ok(observed.is_some()),
+        }
+    }
+
+    /// Return the first journal occurrence of the same economic fact. A later venue query
+    /// can have its own receive time. Runtime application receipts belong to the first one.
+    pub fn confirmed_occurrence(&self, fact: &Fact) -> Result<Option<&Fact>, Error> {
         if fact.scope() != self.scope {
             return Err(err("BROKER_FACT_SCOPE"));
         }
@@ -507,11 +723,13 @@ impl Broker {
             return Err(err("BROKER_FACT_CONFLICT"));
         }
         match self.state.seen.get(fact.identity()) {
-            Some(fp) if fp.economic != fact.fingerprint() => Err(err("BROKER_FACT_CONFLICT")),
-            Some(fp) if fp.original != digest(&fact.value) => Err(err("BROKER_FACT_PROVENANCE")),
-            observed => Ok(observed.is_some()),
+            Some(row) if row.first.fingerprint() != fact.fingerprint() => {
+                Err(err("BROKER_FACT_CONFLICT"))
+            }
+            row => Ok(row.map(|row| row.first.as_ref())),
         }
     }
+
     pub fn dispatch(
         &mut self,
         j: &mut impl Journal,
@@ -519,6 +737,56 @@ impl Broker {
         adapter: &mut impl TradingPort,
         command: &BrokerCommand,
     ) -> Result<CommandState, Error> {
+        match self.begin_dispatch(
+            j,
+            runtime,
+            command,
+            None,
+            || adapter.capabilities(),
+            |intent| adapter.check_dispatch(intent),
+        )? {
+            ExternalDispatchStart::Started(fresh) => {
+                let outcome = adapter
+                    .dispatch_observed(command, fresh.observation())
+                    .unwrap_or(DispatchResult::Unknown);
+                self.finish_dispatch(j, fresh.observation(), outcome, None)
+            }
+            ExternalDispatchStart::Existing(state) => Ok(state),
+        }
+    }
+
+    /// Commit the qualified command and its pinned WASM installation before starting I/O.
+    pub fn begin_external_dispatch(
+        &mut self,
+        j: &mut impl Journal,
+        runtime: &impl RuntimeReader,
+        command: &BrokerCommand,
+        capabilities: &Capabilities,
+        binding: &ExternalDispatchBinding,
+        preflight: impl FnOnce(&ReadyIntent) -> Result<(), Error>,
+    ) -> Result<ExternalDispatchStart, Error> {
+        if self.finite {
+            return Err(err("BROKER_EXTERNAL_DURABILITY_REQUIRED"));
+        }
+        self.begin_dispatch(
+            j,
+            runtime,
+            command,
+            Some(binding),
+            || capabilities.clone(),
+            preflight,
+        )
+    }
+
+    fn begin_dispatch(
+        &mut self,
+        j: &mut impl Journal,
+        runtime: &impl RuntimeReader,
+        command: &BrokerCommand,
+        binding: Option<&ExternalDispatchBinding>,
+        capabilities: impl FnOnce() -> Capabilities,
+        preflight: impl FnOnce(&ReadyIntent) -> Result<(), Error>,
+    ) -> Result<ExternalDispatchStart, Error> {
         self.refresh(j)?;
         if command.scope() != &self.scope {
             return Err(err("BROKER_COMMAND_SCOPE"));
@@ -527,11 +795,14 @@ impl Broker {
             if e.intent.command != *command {
                 return Err(err("BROKER_COMMAND_PAYLOAD_CONFLICT"));
             }
+            if e.binding.as_ref() != binding {
+                return Err(err("BROKER_EXTERNAL_BINDING_MISMATCH"));
+            }
             if e.state != CommandState::Durable {
-                return Ok(e.state);
+                return Ok(ExternalDispatchStart::Existing(e.state));
             }
         }
-        let capabilities = adapter.capabilities();
+        let capabilities = capabilities();
         let required = if command.operation() == Operation::Submit {
             "SUBMIT_ORDER"
         } else {
@@ -547,7 +818,9 @@ impl Broker {
         {
             return Err(err("BROKER_UNSUPPORTED_CAPABILITY"));
         }
-        if command.operation() == Operation::Submit && !self.ready() {
+        if command.operation() == Operation::Submit
+            && (!self.ready() || (binding.is_some() && !self.state.pending.is_empty()))
+        {
             return Err(err("BROKER_NOT_READY"));
         }
         let intent = runtime.ready_intent(command)?;
@@ -560,9 +833,13 @@ impl Broker {
         {
             return Err(err("BROKER_RUNTIME_INTENT_RELATION"));
         }
-        adapter.check_dispatch(&intent)?;
+        preflight(&intent)?;
         if !self.state.commands.contains_key(command.id()) {
-            self.append(j, json!({"kind":"INTENT","intent":intent.record()}))?;
+            let mut event = json!({"kind":"INTENT","intent":intent.record()});
+            if let Some(binding) = binding {
+                event["installation"] = binding.record();
+            }
+            self.append(j, event)?;
         }
         self.append_at(
             j,
@@ -577,16 +854,388 @@ impl Broker {
                 .ok_or_else(|| err("BROKER_DISPATCH_MISSING"))?
                 .clone(),
             admitted_at: intent.admitted_at().cloned(),
+            binding: binding.cloned(),
         };
-        let outcome = adapter
-            .dispatch_observed(command, &observed)
-            .unwrap_or(DispatchResult::Unknown);
-        self.append(j,json!({"kind":"RESULT","command_id":command.id(),"result":match outcome{DispatchResult::Received=>"RECEIVED",DispatchResult::Rejected=>"REJECTED",DispatchResult::Unknown=>"UNKNOWN"}}))?;
-        Ok(self.state.commands[command.id()].state)
+        Ok(ExternalDispatchStart::Started(FreshExternalDispatch(
+            observed,
+        )))
     }
+
+    /// Replay and check the candidate before entering the transport handoff boundary.
+    pub fn check_external_dispatch(
+        &mut self,
+        j: &impl Journal,
+        original: &DispatchObservation,
+    ) -> Result<CheckedExternalDispatch, Error> {
+        self.refresh(j)?;
+        if original.binding.is_none() {
+            return Err(err("BROKER_EXTERNAL_BINDING_MISMATCH"));
+        }
+        self.unfinished_dispatch(original)?;
+        if self.state.conflict
+            || (original.command.operation() == Operation::Submit
+                && (!self.state.pending.is_empty()
+                    || !self.ready_with_dispatch(Some(original.command.id()))))
+        {
+            return Err(err("BROKER_NOT_READY"));
+        }
+        Ok(CheckedExternalDispatch {
+            prefix: self.current_prefix(),
+            original: original.clone(),
+        })
+    }
+
+    /// Consume the one-shot capability using bounded checks, while holding the owning gates.
+    pub fn consume_external_dispatch(
+        &self,
+        j: &impl Journal,
+        checked: CheckedExternalDispatch,
+        fresh: FreshExternalDispatch,
+        runtime_current: impl FnOnce(&DispatchObservation) -> Result<ReadyIntent, Error>,
+    ) -> Result<DispatchObservation, Error> {
+        let original = fresh.0;
+        if checked.original != original
+            || checked.prefix != self.current_prefix()
+            || !j.matches_current_head(&checked.prefix)?
+        {
+            return Err(err("BROKER_CURRENT_HEAD_CHANGED"));
+        }
+        let entry = self.unfinished_dispatch(&original)?;
+        if self.state.conflict
+            || (original.command.operation() == Operation::Submit
+                && !(self.connection == Connection::Ready
+                    && self.account_known
+                    && self.discovery_complete
+                    && self.stream_trusted
+                    && self.state.pending.is_empty()))
+        {
+            return Err(err("BROKER_NOT_READY"));
+        }
+        if runtime_current(&original)?.record() != entry.intent.record() {
+            return Err(err("BROKER_RUNTIME_INTENT_RELATION"));
+        }
+        Ok(original)
+    }
+
+    fn unfinished_dispatch(&self, original: &DispatchObservation) -> Result<&Entry, Error> {
+        let entry = self
+            .state
+            .commands
+            .get(original.command.id())
+            .ok_or_else(|| err("BROKER_COMMAND_MISSING"))?;
+        let index = usize::try_from(original.record.sequence() - 1)
+            .map_err(|_| err("BROKER_DISPATCH_MISSING"))?;
+        if entry.intent.command != original.command
+            || entry.binding != original.binding
+            || self.history.get(index) != Some(&original.record)
+            || entry.result_recorded
+            || entry.discovery.is_some()
+            || entry.state != CommandState::Unknown
+        {
+            return Err(err("BROKER_DISPATCH_RELATION"));
+        }
+        Ok(entry)
+    }
+
+    /// Commit the independently verified result for the exact external operation.
+    pub fn finish_external_dispatch(
+        &mut self,
+        j: &mut impl Journal,
+        original: &DispatchObservation,
+        outcome: DispatchResult,
+        evidence: &ExternalResultEvidence,
+    ) -> Result<CommandState, Error> {
+        if original.binding.is_none() {
+            return Err(err("BROKER_EXTERNAL_BINDING_MISMATCH"));
+        }
+        self.finish_dispatch(j, original, outcome, Some(evidence))
+    }
+
+    fn finish_dispatch(
+        &mut self,
+        j: &mut impl Journal,
+        original: &DispatchObservation,
+        outcome: DispatchResult,
+        evidence: Option<&ExternalResultEvidence>,
+    ) -> Result<CommandState, Error> {
+        self.refresh(j)?;
+        self.unfinished_dispatch(original)?;
+        let result = match outcome {
+            DispatchResult::Received => "RECEIVED",
+            DispatchResult::Rejected => "REJECTED",
+            DispatchResult::Unknown => "UNKNOWN",
+        };
+        let id = original.command.id();
+        let mut event = json!({"kind":"RESULT","command_id":id,"result":result});
+        if let Some(evidence) = evidence {
+            event["observation"] = evidence.record();
+        }
+        self.append(j, event)?;
+        Ok(self.state.commands[id].state)
+    }
+
+    /// Read only the RESULT issued directly for this dispatch. Reconciliation never supplies it.
+    pub fn external_result_evidence(
+        &mut self,
+        j: &impl Journal,
+        original: &DispatchObservation,
+    ) -> Result<ExternalResultEvidence, Error> {
+        let binding = original
+            .binding
+            .as_ref()
+            .ok_or_else(|| err("BROKER_EXTERNAL_BINDING_MISMATCH"))?;
+        let (observed, state) = self.recover_external_dispatch(j, &original.command, binding)?;
+        if observed.record != original.record || state != CommandState::Known {
+            return Err(err("BROKER_DISPATCH_RELATION"));
+        }
+        self.state.commands[original.command.id()]
+            .external_result
+            .clone()
+            .ok_or_else(|| err("BROKER_RESULT_EVIDENCE"))
+    }
+
+    /// Re-read a dispatch for observation or reconciliation without acquiring send authority.
+    pub fn recover_external_dispatch(
+        &mut self,
+        j: &impl Journal,
+        command: &BrokerCommand,
+        binding: &ExternalDispatchBinding,
+    ) -> Result<(DispatchObservation, CommandState), Error> {
+        self.refresh(j)?;
+        let entry = self
+            .state
+            .commands
+            .get(command.id())
+            .filter(|entry| {
+                entry.intent.command == *command && entry.binding.as_ref() == Some(binding)
+            })
+            .ok_or_else(|| err("BROKER_EXTERNAL_BINDING_MISMATCH"))?;
+        let record = self
+            .history
+            .iter()
+            .find(|record| {
+                let event = &record.0["event"];
+                event["kind"] == "DISPATCHED" && event["command_id"] == command.id()
+            })
+            .ok_or_else(|| err("BROKER_DISPATCH_MISSING"))?;
+        let original = DispatchObservation {
+            command: command.clone(),
+            record: record.clone(),
+            admitted_at: None,
+            binding: Some(binding.clone()),
+        };
+        Ok((original, entry.state))
+    }
+
+    /// Return a checked prefix of the original log. Zero is the verified empty prefix.
+    pub fn journal_prefix(
+        &mut self,
+        j: &impl Journal,
+        sequence: Option<u64>,
+    ) -> Result<JournalPrefix, Error> {
+        self.refresh(j)?;
+        let sequence = sequence.unwrap_or(self.history.len() as u64);
+        let fingerprint = match sequence.checked_sub(1) {
+            None => "0".repeat(64),
+            Some(index) => self
+                .history
+                .get(usize::try_from(index).map_err(|_| err("BROKER_JOURNAL_PREFIX"))?)
+                .ok_or_else(|| err("BROKER_JOURNAL_PREFIX"))?
+                .fingerprint()
+                .to_owned(),
+        };
+        Ok(JournalPrefix {
+            sequence,
+            fingerprint,
+        })
+    }
+
+    fn current_prefix(&self) -> JournalPrefix {
+        JournalPrefix {
+            sequence: self.history.len() as u64,
+            fingerprint: self
+                .history
+                .last()
+                .map_or_else(|| "0".repeat(64), |record| record.fingerprint().to_owned()),
+        }
+    }
+
+    /// Compare against the verified history already loaded by `refresh`.
+    pub fn contains_prefix(&self, prefix: &JournalPrefix) -> bool {
+        if let Some(index) = prefix.sequence.checked_sub(1) {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| self.history.get(index))
+                .is_some_and(|record| prefix.matches_last_record(Some(record)))
+        } else {
+            prefix.fingerprint == "0".repeat(64)
+        }
+    }
+
+    /// Return the venue identifier established by an order fact visible at this checked prefix.
+    pub fn venue_order_at(
+        &self,
+        prefix: &JournalPrefix,
+        order: &str,
+    ) -> Result<Option<&str>, Error> {
+        if !self.contains_prefix(prefix) {
+            return Err(err("BROKER_JOURNAL_PREFIX"));
+        }
+        if self.state.conflict {
+            return Err(err("BROKER_FACT_CONFLICT"));
+        }
+        Ok(self
+            .state
+            .order_venues
+            .get(order)
+            .filter(|(_, first)| *first <= prefix.sequence)
+            .map(|(venue, _)| venue.as_str()))
+    }
+
+    /// Read the commands and their dispatch positions from the exact checked prefix.
+    /// Reject the whole query if it exceeds the consumer's command budget.
+    pub fn commands_at(
+        &mut self,
+        j: &impl Journal,
+        prefix: &JournalPrefix,
+        limit: usize,
+    ) -> Result<Vec<(BrokerCommand, Option<u64>)>, Error> {
+        if self.journal_prefix(j, Some(prefix.sequence))? != *prefix {
+            return Err(err("BROKER_JOURNAL_PREFIX"));
+        }
+        let end = usize::try_from(prefix.sequence).map_err(|_| err("BROKER_JOURNAL_PREFIX"))?;
+        let mut commands = BTreeMap::new();
+        for record in &self.history[..end] {
+            let event = &record.0["event"];
+            match text(&event["kind"])? {
+                "INTENT" => {
+                    if commands.len() >= limit {
+                        return Err(err("BROKER_COMMAND_LIMIT"));
+                    }
+                    let command = BrokerCommand::decode(&event["intent"]["command"])?;
+                    commands.insert(command.id().to_owned(), (command, None));
+                }
+                "DISPATCHED" => {
+                    let id = text(&event["command_id"])?;
+                    commands
+                        .get_mut(id)
+                        .ok_or_else(|| err("BROKER_DISPATCH_MISSING"))?
+                        .1 = Some(record.sequence());
+                }
+                _ => (),
+            }
+        }
+        Ok(commands.into_values().collect())
+    }
+    /// Previously confirmed discovery facts for this exact command through the checked prefix.
+    pub fn discovery_facts_at(
+        &mut self,
+        journal: &impl Journal,
+        prefix: &JournalPrefix,
+        command: &BrokerCommand,
+        limit: usize,
+    ) -> Result<Vec<Fact>, Error> {
+        if self.journal_prefix(journal, Some(prefix.sequence))? != *prefix {
+            return Err(err("BROKER_JOURNAL_PREFIX"));
+        }
+        let mut facts = BTreeMap::<String, Fact>::new();
+        for row in &self.history[..prefix.sequence as usize] {
+            let event = &row.0["event"];
+            if event["kind"] != "DISCOVERY" || event["command_id"] != command.id() {
+                continue;
+            }
+            let discovery = Discovery::decode(&event["discovery"])?;
+            if discovery.command != *command {
+                return Err(err("BROKER_DISCOVERY_COMMAND"));
+            }
+            for fact in discovery.facts {
+                if let Some(previous) = facts.get(fact.identity()) {
+                    if previous.fingerprint() != fact.fingerprint() {
+                        return Err(err("BROKER_FACT_CONFLICT"));
+                    }
+                } else {
+                    if facts.len() >= limit {
+                        return Err(err("BROKER_DISCOVERY_LIMIT"));
+                    }
+                    facts.insert(fact.identity().to_owned(), fact);
+                }
+            }
+        }
+        Ok(facts.into_values().collect())
+    }
+
     pub fn ingest(&mut self, j: &mut impl Journal, facts: &[Fact]) -> Result<(), Error> {
-        let event =
+        self.ingest_observed(j, facts, None)
+    }
+
+    pub fn ingest_external(
+        &mut self,
+        j: &mut impl Journal,
+        facts: &[Fact],
+        observations: &ExternalFactEvidence,
+    ) -> Result<(), Error> {
+        self.ingest_observed(j, facts, Some(observations))
+    }
+
+    /// A verified batch can outlive the pending queue. On overflow, commit the ordered prefix
+    /// that fits and return the overflow so the caller drains it before replaying the originals.
+    pub fn ingest_external_prefix(
+        &mut self,
+        j: &mut impl Journal,
+        facts: &[Fact],
+        observations: &ExternalFactEvidence,
+    ) -> Result<(), Error> {
+        match self.ingest_external(j, facts, observations) {
+            Err(error) if error.to_string() == "BROKER_INBOUND_OVERFLOW" => {
+                self.stage_available_facts(j, facts, observations)?;
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    fn stage_available_facts(
+        &mut self,
+        j: &mut impl Journal,
+        facts: &[Fact],
+        observations: &ExternalFactEvidence,
+    ) -> Result<(), Error> {
+        let mut candidate = self.state.clone();
+        let first = candidate.pending.len();
+        // Check the entire bounded observation before making any part visible. add_facts
+        // also removes duplicates against the owning journal in original order.
+        let validation_capacity = first.saturating_add(facts.len());
+        if let Err(error) = add_facts(
+            &mut candidate,
+            &self.scope,
+            facts,
+            validation_capacity,
+            self.history.len() as u64 + 1,
+            None,
+        ) {
+            if error.to_string() == "BROKER_FACT_CONFLICT" {
+                self.append(j, json!({"kind":"CONFLICT"}))?;
+            }
+            return Err(error);
+        }
+        let end = self.capacity.min(candidate.pending.len());
+        if end > first {
+            self.ingest_external(j, &candidate.pending[first..end], observations)?;
+        }
+        Ok(())
+    }
+
+    fn ingest_observed(
+        &mut self,
+        j: &mut impl Journal,
+        facts: &[Fact],
+        observations: Option<&ExternalFactEvidence>,
+    ) -> Result<(), Error> {
+        let mut event =
             json!({"kind":"INGRESS","facts":facts.iter().map(Fact::record).collect::<Vec<_>>()});
+        if let Some(observations) = observations {
+            event["observations"] = observations.record();
+        }
         match self.append(j, event) {
             Err(e) if e.to_string() == "BROKER_FACT_CONFLICT" => {
                 self.append(j, json!({"kind":"CONFLICT"}))?;
@@ -599,6 +1248,28 @@ impl Broker {
                 result
             }
         }
+    }
+
+    pub fn external_fact_evidence(&self, fact: &Fact) -> Result<&ExternalFactEvidence, Error> {
+        if !self.has_observed(fact)? {
+            return Err(err("BROKER_EXTERNAL_OBSERVATION_MISSING"));
+        }
+        self.state
+            .seen
+            .get(fact.identity())
+            .and_then(|observation| observation.external.as_deref())
+            .ok_or_else(|| err("BROKER_EXTERNAL_OBSERVATION_MISSING"))
+    }
+
+    pub fn external_reconciliation_evidence(&self) -> impl Iterator<Item = &ExternalFactEvidence> {
+        self.state.commands.values().flat_map(|entry| {
+            [
+                entry.discovery_evidence.as_deref(),
+                entry.resolution_evidence.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+        })
     }
     pub fn acknowledge(
         &mut self,
@@ -624,29 +1295,77 @@ impl Broker {
         discovery: &mut impl DiscoveryPort,
         command_id: &str,
     ) -> Result<(), Error> {
+        let command = self.begin_reconciliation(j, command_id)?;
+        let d = discovery.discover(&command)?;
+        self.record_discovery(j, &command, &d)
+    }
+
+    /// Enter the reconciliation safety path before issuing discovery I/O.
+    pub fn begin_reconciliation(
+        &mut self,
+        j: &impl Journal,
+        command_id: &str,
+    ) -> Result<BrokerCommand, Error> {
         self.refresh(j)?;
-        let command = self
+        let entry = self
             .state
             .commands
             .get(command_id)
-            .ok_or_else(|| err("BROKER_COMMAND_MISSING"))?
-            .intent
-            .command
-            .clone();
+            .ok_or_else(|| err("BROKER_COMMAND_MISSING"))?;
         if !matches!(
-            self.command_state(command_id),
-            Some(CommandState::Unknown | CommandState::Known | CommandState::Reconciling)
+            entry.state,
+            CommandState::Unknown | CommandState::Known | CommandState::Reconciling
         ) {
             return Err(err("BROKER_DISCOVERY_TRANSITION"));
         }
-        // Starting a new discovery invalidates the previous aggregate completeness assertion.
-        // Neither query failure nor resolving one Order can certify all Gateway discovery.
+        // A single command query cannot certify complete account-wide discovery.
         self.discovery_complete = false;
-        let d = discovery.discover(&command)?;
-        let result = self.append(
-            j,
-            json!({"kind":"DISCOVERY","command_id":command_id,"discovery":d.record()}),
-        );
+        Ok(entry.intent.command.clone())
+    }
+
+    /// Submit observations after the caller verifies them against the actual venue I/O.
+    pub fn record_discovery(
+        &mut self,
+        j: &mut impl Journal,
+        command: &BrokerCommand,
+        discovery: &Discovery,
+    ) -> Result<(), Error> {
+        self.record_discovery_observed(j, command, discovery, None)
+    }
+
+    pub fn record_external_discovery(
+        &mut self,
+        j: &mut impl Journal,
+        command: &BrokerCommand,
+        discovery: &Discovery,
+        observations: &ExternalFactEvidence,
+    ) -> Result<(), Error> {
+        match self.record_discovery_observed(j, command, discovery, Some(observations)) {
+            Err(error) if error.to_string() == "BROKER_INBOUND_OVERFLOW" => {
+                self.stage_available_facts(j, discovery.facts(), observations)?;
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    fn record_discovery_observed(
+        &mut self,
+        j: &mut impl Journal,
+        command: &BrokerCommand,
+        discovery: &Discovery,
+        observations: Option<&ExternalFactEvidence>,
+    ) -> Result<(), Error> {
+        if command != &discovery.command {
+            return Err(err("BROKER_DISCOVERY_COMMAND"));
+        }
+        self.begin_reconciliation(j, command.id())?;
+        let mut event =
+            json!({"kind":"DISCOVERY","command_id":command.id(),"discovery":discovery.record()});
+        if let Some(observations) = observations {
+            event["observations"] = observations.record();
+        }
+        let result = self.append(j, event);
         if result
             .as_ref()
             .is_err_and(|e| e.to_string() == "BROKER_FACT_CONFLICT")
@@ -662,6 +1381,37 @@ impl Broker {
         discovery: &mut impl DiscoveryPort,
         command_id: &str,
     ) -> Result<(), Error> {
+        self.finish_reconciliation(j, runtime, command_id, None, |command| {
+            discovery.discover(command)
+        })
+    }
+
+    /// Compare a fresh, independently verified observation with the original discovery and the
+    /// Runtime's actual application receipts before resolving the command.
+    pub fn resolve_external_observed(
+        &mut self,
+        j: &mut impl Journal,
+        runtime: &impl RuntimeReader,
+        discovery: &Discovery,
+        observations: &ExternalFactEvidence,
+    ) -> Result<(), Error> {
+        self.finish_reconciliation(
+            j,
+            runtime,
+            discovery.command.id(),
+            Some(observations),
+            |_| Ok(discovery.clone()),
+        )
+    }
+
+    fn finish_reconciliation(
+        &mut self,
+        j: &mut impl Journal,
+        runtime: &impl RuntimeReader,
+        command_id: &str,
+        observations: Option<&ExternalFactEvidence>,
+        discovery: impl FnOnce(&BrokerCommand) -> Result<Discovery, Error>,
+    ) -> Result<(), Error> {
         self.refresh(j)?;
         let e = self
             .state
@@ -673,7 +1423,10 @@ impl Broker {
             .as_ref()
             .ok_or_else(|| err("BROKER_DISCOVERY_MISSING"))?;
         let mut receipts = vec![];
-        for f in &old.facts {
+        for discovered in &old.facts {
+            let f = self
+                .confirmed_occurrence(discovered)?
+                .ok_or_else(|| err("BROKER_ORIGINAL_OBSERVATION_MISSING"))?;
             let receipt = runtime
                 .application_receipt(f)?
                 .ok_or_else(|| err("BROKER_APPLICATION_NOT_READY"))?;
@@ -682,11 +1435,19 @@ impl Broker {
             }
             receipts.push(receipt.record());
         }
-        let d = discovery.discover(&e.intent.command)?;
+        let d = discovery(&e.intent.command)?;
         let local = runtime.order_view(&e.intent.command)?;
-        self.append(j,json!({"kind":"RESOLVE","command_id":command_id,"discovery":d.record(),"local":local.map(|v|v.record()),"receipts":receipts}))
+        let mut event = json!({"kind":"RESOLVE","command_id":command_id,"discovery":d.record(),"local":local.map(|v|v.record()),"receipts":receipts});
+        if let Some(observations) = observations {
+            event["observations"] = observations.record();
+        }
+        self.append(j, event)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/external_dispatch_tests.rs"]
+mod external_dispatch_tests;
 
 /// 已恢复的原提交命令、DISPATCHED 和原场所观察。不能由单条 Fact DTO 构造。
 pub struct ObservedFact {

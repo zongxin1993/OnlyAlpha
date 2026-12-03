@@ -1,3 +1,4 @@
+use crate::factor_expr::FactorBindingRequest;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
@@ -12,20 +13,19 @@ fn expression() -> FactorExpr {
     let asset = FactorAsset::from_json("ad.json", ASSET).unwrap();
     let description = asset.description().unwrap();
     assert!(description.contains("累积／派发线"));
-    let request =
-        r#"{"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"ad"}"#;
+    let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "ad");
     let fields = FIELDS.map(str::to_owned);
     assert!(
         asset
             .bind_with_allowed_fields(
-                request,
+                &request,
                 &[],
                 &BTreeSet::from(["high".into(), "low".into(), "close".into()]),
             )
             .is_err()
     );
     asset
-        .bind_with_allowed_fields(request, &[], &BTreeSet::from(fields))
+        .bind_with_allowed_fields(&request, &[], &BTreeSet::from(fields))
         .unwrap()
         .expr()
         .clone()
@@ -58,9 +58,9 @@ fn cumulative_sum_keeps_sub_q12_state_when_used_in_a_composed_formula() {
         "expression": "Scale(CumSum($volume), 1e97)"
     }"#;
     let asset = FactorAsset::from_json("scaled_sum.json", source).unwrap();
-    let request = r#"{"factor_set":"test.factors","factor_set_version":"1","name":"scaled_sum"}"#;
+    let request = FactorBindingRequest::asset("test.factors", "1", "scaled_sum");
     let bound = asset
-        .bind_with_allowed_fields(request, &[], &BTreeSet::from(["volume".into()]))
+        .bind_with_allowed_fields(&request, &[], &BTreeSet::from(["volume".into()]))
         .unwrap();
     let tiny = Some("1e-97".parse().unwrap());
     let inputs = BTreeMap::from([("volume".into(), vec![tiny.clone(), None, tiny])]);

@@ -16,6 +16,7 @@ pub struct Components {
     pub(crate) projection_data: bool,
     pub(crate) config: Value,
     pub(crate) precision: u8,
+    pub(crate) perpetual_market: Option<Arc<crate::perpetual::PerpetualMarket>>,
     pub(crate) order: Arc<onlyalpha_order::Manager>,
     pub(crate) position: Arc<onlyalpha_position::Manager>,
     pub(crate) account: Arc<onlyalpha_account::Manager>,
@@ -134,9 +135,9 @@ impl Components {
             }
         }
         let perpetual = config["schema_version"] == 3;
-        if perpetual {
-            crate::perpetual::validate_config(&config)?;
-        }
+        let perpetual_market = perpetual
+            .then(|| crate::perpetual::validate_config(&config).map(Arc::new))
+            .transpose()?;
         let base = json!({"schema_version":1,"engine":config["engine"],"runtime":config["runtime"],"account":config["account"],"generation":config["generation"]});
         let mut pc = base.clone();
         pc["gateway"] = config["gateway"].clone();
@@ -184,6 +185,7 @@ impl Components {
         Ok(Self {
             projection_data: false,
             precision: currency.precision(),
+            perpetual_market,
             order: Arc::new(boundary(onlyalpha_order::Manager::new(
                 json!({"schema_version":1,"engine_id":config["engine"],"runtime_id":config["runtime"],"gateway_id":config["gateway"],"generation":config["generation"]}),
             ))?),
@@ -216,6 +218,7 @@ impl Components {
             projection_data: self.projection_data,
             config: self.config.clone(),
             precision: self.precision,
+            perpetual_market: self.perpetual_market.clone(),
             order: self.order.clone(),
             position: self.position.clone(),
             account: self.account.clone(),
@@ -378,8 +381,7 @@ impl Components {
         at: u64,
     ) -> Result<onlyalpha_domain::execution::OnlyOrderSnapshot, Error> {
         self.ready_source(store)?;
-        let (bytes, _) = boundary(self.order.checkpoint())?;
-        let checkpoint: Value = serde_json::from_slice(&bytes)?;
+        let (checkpoint, _) = boundary(self.order.checkpoint_record())?;
         Self::fee_order_preview_checkpoint(&self.config, &checkpoint, cluster, request, at)
     }
     /// Pure original-owner preview for a checkpoint supplied by the owning Ready
@@ -391,7 +393,7 @@ impl Components {
         request: &Value,
         at: u64,
     ) -> Result<onlyalpha_domain::execution::OnlyOrderSnapshot, Error> {
-        if request.to_string().len() > 65536 {
+        if onlyalpha_json::compact_len(&request) > 65536 {
             return Err(err("EXECUTION_INPUT_BOUND"));
         }
         bound_decimal_leaves(request)?;
@@ -399,10 +401,8 @@ impl Components {
             return Err(err("EXECUTION_PREVIEW_SCOPE"));
         }
         let mut order=onlyalpha_order::Manager::new(json!({"schema_version":1,"engine_id":configuration["engine"],"runtime_id":configuration["runtime"],"gateway_id":configuration["gateway"],"generation":configuration["generation"]})).map_err(|e|err(&e.to_string()))?;
-        let bytes = serde_json::to_vec(checkpoint)?;
-        let digest = hash(checkpoint);
         order
-            .restore(&bytes, &digest)
+            .restore_record(checkpoint, &hash(checkpoint))
             .map_err(|e| err(&e.to_string()))?;
         let result=order.apply(&json!({"schema_version":1,"op":"CREATE","cluster_id":cluster,"account_id":configuration["account"],"request":request,"cause":hash(request),"at":at})).map_err(|e|err(&e.to_string()))?;
         if result.result != onlyalpha_order::ApplyResult::Applied {
@@ -703,39 +703,40 @@ impl Components {
             }
             counts.set(actual);
         });
-        let b = serde_json::to_vec(p)?;
-        let h = digest(&b);
+        let h = hash(p);
         match i {
-            0 => boundary(Arc::make_mut(&mut self.order).restore(&b, &h))?,
-            1 => boundary(Arc::make_mut(&mut self.position).restore(&b, &h))?,
+            0 => boundary(Arc::make_mut(&mut self.order).restore_record(p, &h))?,
+            1 => boundary(Arc::make_mut(&mut self.position).restore_record(p, &h))?,
             2 => {
                 self.require_account_checkpoint(p)?;
                 if self.config["schema_version"] == 3 {
                     let cut = self.funding_cut()?;
-                    boundary(Arc::make_mut(&mut self.account).restore_with_funding(
-                        &b,
-                        &h,
-                        &self.position,
-                        &cut,
-                    ))?;
+                    boundary(
+                        Arc::make_mut(&mut self.account).restore_record_with_funding(
+                            p,
+                            &h,
+                            &self.position,
+                            &cut,
+                        ),
+                    )?;
                 } else {
-                    boundary(Arc::make_mut(&mut self.account).restore(&b, &h))?;
+                    boundary(Arc::make_mut(&mut self.account).restore_record(p, &h))?;
                 }
             }
             3 => {
                 if self.config["schema_version"] == 3 {
                     let cut = self.funding_cut()?;
-                    boundary(Arc::make_mut(&mut self.ledger).restore_with_funding(
-                        &b,
+                    boundary(Arc::make_mut(&mut self.ledger).restore_record_with_funding(
+                        p,
                         &h,
                         &self.position,
                         &cut,
                     ))?;
                 } else {
-                    boundary(Arc::make_mut(&mut self.ledger).restore(&b, &h))?;
+                    boundary(Arc::make_mut(&mut self.ledger).restore_record(p, &h))?;
                 }
             }
-            4 => boundary(Arc::make_mut(&mut self.risk).restore(&b, &h))?,
+            4 => boundary(Arc::make_mut(&mut self.risk).restore_record(p, &h))?,
             5 => {
                 let perpetual = self.config["schema_version"] == 3;
                 if p["schema_version"] != if perpetual { 6 } else { 5 } {
@@ -938,7 +939,6 @@ impl Components {
                 // The actual owning before-hash was proved above. Extend
                 // only that exact reconstructed journal; arbitrary cold
                 // Components::restore still uses install_payload.
-                let bytes = serde_json::to_vec(&projection["result"])?;
                 let fingerprint = text(&projection["result_hash"])?;
                 self.invalidate_payloads();
                 #[cfg(test)]
@@ -950,12 +950,12 @@ impl Components {
                 if i == 2 {
                     boundary(
                         Arc::make_mut(&mut self.account)
-                            .restore_exact_extension(&bytes, fingerprint),
+                            .restore_record_extension(&projection["result"], fingerprint),
                     )?;
                 } else {
                     boundary(
                         Arc::make_mut(&mut self.ledger)
-                            .restore_exact_extension(&bytes, fingerprint),
+                            .restore_record_extension(&projection["result"], fingerprint),
                     )?;
                 }
             } else if i == 5 && p.has_validated_transition_data() {

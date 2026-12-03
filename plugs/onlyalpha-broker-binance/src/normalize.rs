@@ -1,6 +1,6 @@
 use super::*;
 use bigdecimal::{BigDecimal, Zero};
-pub(crate) struct TradePages {
+pub struct TradePages {
     symbol: String,
     venue: u64,
     buyer: bool,
@@ -9,10 +9,10 @@ pub(crate) struct TradePages {
     limit: usize,
     next: u64,
     done: bool,
-    pub(crate) rows: Vec<Value>,
+    pub rows: Vec<Value>,
 }
 impl TradePages {
-    pub(crate) fn new(c: &BrokerCommand, venue: u64, filled: &str, limit: usize) -> Result<Self> {
+    pub fn new(c: &BrokerCommand, venue: u64, filled: &str, limit: usize) -> Result<Self> {
         if !(1..=1000).contains(&limit) {
             return Err(err("BINANCE_PAGE_LIMIT"));
         }
@@ -28,10 +28,10 @@ impl TradePages {
             rows: Vec::new(),
         })
     }
-    pub(crate) fn cursor(&self) -> u64 {
+    pub fn cursor(&self) -> u64 {
         self.next
     }
-    pub(crate) fn push(&mut self, value: &Value) -> Result<bool> {
+    pub fn push(&mut self, value: &Value) -> Result<bool> {
         let rows = value
             .as_array()
             .filter(|p| p.len() <= self.limit && !self.done)
@@ -65,14 +65,13 @@ impl TradePages {
     }
 }
 
-use crate::Config;
 use onlyalpha_broker::{Fact, OrderView, Snapshot};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     time::OnlyTimestamp,
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
-pub(crate) fn ns(ms: &Value) -> Result<i64> {
+pub fn ns(ms: &Value) -> Result<i64> {
     ms.as_i64()
         .filter(|n| *n >= 0)
         .and_then(|n| n.checked_mul(1_000_000))
@@ -88,7 +87,7 @@ fn decimal_value(n: &BigDecimal) -> Result<onlyalpha_domain::numeric::OnlyDecima
         .map_err(|_| err("BINANCE_DECIMAL"))
 }
 /// REST 和执行回报中的订单数量、原始委托价及限价有效期。成交价由 trade_fact 独立处理。
-pub(crate) fn check_order_terms(
+pub fn check_order_terms(
     wire: &BTreeMap<String, String>,
     quantity: &Value,
     price: &Value,
@@ -115,7 +114,7 @@ pub(crate) fn check_order_terms(
     }
     Ok(())
 }
-pub(crate) fn order_view(
+pub fn order_view(
     original: &BrokerCommand,
     venue: Option<u64>,
     clients: &[String],
@@ -150,13 +149,13 @@ pub(crate) fn order_view(
         &json!({"scope":original.scope().record(),"order":original.order(),"client":original.client(),"venue":venue_id(&wire["symbol"],num)?,"request":r,"filled":wire_decimal(&raw["executedQty"])?.normalized().to_plain_string(),"status":status}),
     )
 }
-pub(crate) struct Provenance<'a> {
+pub struct Provenance<'a> {
     pub session: &'a str,
     pub received: i64,
     pub source: &'a str,
 }
 impl Provenance<'_> {
-    pub(crate) fn fact(
+    pub fn fact(
         &self,
         scope: &onlyalpha_broker::Scope,
         correlation: &str,
@@ -174,7 +173,7 @@ impl Provenance<'_> {
         )
     }
 }
-pub(crate) fn order_fact(
+pub fn order_fact(
     c: &BrokerCommand,
     num: u64,
     status: &str,
@@ -188,7 +187,7 @@ pub(crate) fn order_fact(
     }
     prov.fact(c.scope(), c.client(), status, event, p)
 }
-pub(crate) fn trade_fact(c: &BrokerCommand, row: &Value, prov: &Provenance<'_>) -> Result<Fact> {
+pub fn trade_fact(c: &BrokerCommand, row: &Value, prov: &Provenance<'_>) -> Result<Fact> {
     let s = symbol(c)?;
     let num = row["orderId"]
         .as_u64()
@@ -221,8 +220,9 @@ pub(crate) fn trade_fact(c: &BrokerCommand, row: &Value, prov: &Provenance<'_>) 
         json!({"order":c.order(),"fill":fill}),
     )
 }
-pub(crate) fn balances(
-    c: &Config,
+pub fn balances(
+    scope: &onlyalpha_broker::Scope,
+    currencies: &BTreeMap<String, OnlyCurrency>,
     rows: &Value,
     observed: i64,
     stream: bool,
@@ -235,8 +235,7 @@ pub(crate) fn balances(
             ("asset", "free", "locked")
         };
         let code = row[asset].as_str().ok_or_else(|| err("BINANCE_CURRENCY"))?;
-        let currency = c
-            .currencies
+        let currency = currencies
             .get(code)
             .ok_or_else(|| err("BINANCE_UNRESOLVED_CURRENCY"))?;
         let money = |v: &Value| -> Result<OnlyMoney> {
@@ -249,7 +248,7 @@ pub(crate) fn balances(
             .checked_add(&reserved)
             .map_err(|_| err("BINANCE_MONEY"))?;
         let snapshot = Snapshot::decode(
-            &json!({"scope":c.scope.record(),"kind":"BALANCE","source_sequence":0,"snapshot_time":observed,"payload":{"currency":currency.to_record(),"ledger_cash":total.to_record(),"trade_available_cash":free.to_record(),"order_reserved_cash":reserved.to_record()}}),
+            &json!({"scope":scope.record(),"kind":"BALANCE","source_sequence":0,"snapshot_time":observed,"payload":{"currency":currency.to_record(),"ledger_cash":total.to_record(),"trade_available_cash":free.to_record(),"order_reserved_cash":reserved.to_record()}}),
         )?;
         if balances.insert(code, snapshot).is_some() {
             return Err(err("BINANCE_DUPLICATE_BALANCE"));
@@ -257,7 +256,7 @@ pub(crate) fn balances(
     }
     Ok(balances.into_values().collect())
 }
-pub(crate) fn fee_evidence(
+pub fn fee_evidence(
     c: &BrokerCommand,
     row: &Value,
     currencies: &BTreeMap<String, OnlyCurrency>,
@@ -285,4 +284,116 @@ pub(crate) fn fee_evidence(
     Ok(
         json!({"id":evidence_id,"reference":reference,"revision":1,"supersedes":null,"scope":scope,"mode":"COMMISSION_ONLY","complete":true,"components":[],"total":amount.to_record()["amount"]}),
     )
+}
+// 同一份场所快照通过主动对账和重连调查产生相同的规范事实。
+pub fn observed_facts(
+    c: &BrokerCommand,
+    order: &Value,
+    view: &OrderView,
+    trades: &[Value],
+    received: i64,
+) -> Result<Vec<Fact>> {
+    let prov = Provenance {
+        session: "rest",
+        received,
+        source: "binance-discovery",
+    };
+    let event = ns(&order["updateTime"])?;
+    let num = order["orderId"]
+        .as_u64()
+        .ok_or_else(|| err("BINANCE_ORDER_ID"))?;
+    let snapshot = view.record();
+    let status = snapshot["status"]
+        .as_str()
+        .ok_or_else(|| err("BINANCE_ORDER_STATE"))?;
+    let mut facts = Vec::new();
+    if matches!(status, "ACCEPTED" | "PARTIALLY_FILLED") {
+        facts.push(order_fact(c, num, "ACCEPTED", event, &prov, "")?);
+    }
+    for row in trades {
+        facts.push(trade_fact(c, row, &prov)?);
+    }
+    if matches!(status, "CANCELLED" | "EXPIRED" | "REJECTED") {
+        facts.push(order_fact(
+            c,
+            num,
+            status,
+            event,
+            &prov,
+            if status == "REJECTED" {
+                "VENUE_REJECTED"
+            } else {
+                ""
+            },
+        )?);
+    }
+    Ok(facts)
+}
+
+pub fn execution_report(
+    c: &BrokerCommand,
+    event: &Value,
+    event_time: i64,
+    prov: &Provenance<'_>,
+) -> Result<(Fact, u64)> {
+    let num = event["i"].as_u64().ok_or_else(|| err("BINANCE_ORDER_ID"))?;
+    let wire = submit_params(c)?;
+    let s = &wire["symbol"];
+    if event["s"] != *s || event["S"] != wire["side"] || event["o"] != wire["type"] {
+        return Err(err("BINANCE_STREAM_ORDER_CONFLICT"));
+    }
+    check_order_terms(&wire, &event["q"], &event["p"], &event["f"])?;
+    let fact = match (event["x"].as_str(), event["X"].as_str()) {
+        (Some("NEW"), Some("NEW")) => order_fact(c, num, "ACCEPTED", event_time, prov, ""),
+        (Some("CANCELED"), Some("CANCELED")) => {
+            order_fact(c, num, "CANCELLED", event_time, prov, "")
+        }
+        (Some("REJECTED"), Some("REJECTED")) => {
+            order_fact(c, num, "REJECTED", event_time, prov, "VENUE_REJECTED")
+        }
+        (Some("EXPIRED" | "TRADE_PREVENTION"), Some("EXPIRED" | "EXPIRED_IN_MATCH")) => {
+            order_fact(c, num, "EXPIRED", event_time, prov, "")
+        }
+        (Some("TRADE"), Some("PARTIALLY_FILLED" | "FILLED")) => trade_fact(
+            c,
+            &json!({"symbol":s,"orderId":num,"id":event["t"],"time":event["T"],"qty":event["l"],"price":event["L"],"isMaker":event["m"],"isBuyer":event["S"]=="BUY"}),
+            prov,
+        ),
+        _ => Err(err("BINANCE_STREAM_ORDER_STATE")),
+    }?;
+    Ok((fact, num))
+}
+pub fn subscription_id(id: &str, raw: &Value) -> Result<u64> {
+    if raw["id"] != id || raw["status"] != 200 || !raw["error"].is_null() {
+        return Err(err("BINANCE_SUBSCRIPTION_ACK"));
+    }
+    raw["result"]["subscriptionId"]
+        .as_u64()
+        .ok_or_else(|| err("BINANCE_SUBSCRIPTION_ID"))
+}
+pub fn terminated_subscription(id: u64, raw: &Value) -> Result<bool> {
+    let e = &raw["event"];
+    if e["e"] != "eventStreamTerminated" {
+        return Ok(false);
+    }
+    if raw["subscriptionId"].as_u64() != Some(id)
+        || raw.as_object().map(|o| o.len()) != Some(2)
+        || e.as_object().map(|o| o.len()) != Some(2)
+    {
+        return Err(err("BINANCE_STREAM_SESSION"));
+    }
+    ns(&e["E"])?;
+    Ok(true)
+}
+pub fn subscription_event(id: u64, raw: &Value) -> Result<&Value> {
+    let event = &raw["event"];
+    if raw["subscriptionId"].as_u64() != Some(id)
+        || !matches!(
+            event["e"].as_str(),
+            Some("executionReport" | "outboundAccountPosition")
+        )
+    {
+        return Err(err("BINANCE_STREAM_RECONCILIATION_REQUIRED"));
+    }
+    Ok(event)
 }

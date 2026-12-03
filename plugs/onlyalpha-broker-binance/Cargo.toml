@@ -15,18 +15,25 @@ workspace = true
 [dependencies]
 onlyalpha-broker = { path = "../../crates/broker" }
 onlyalpha-domain = { path = "../../crates/domain" }
-onlyalpha-integration-contract = { path = "../../crates/integration-contract" }
-onlyalpha-metadata-json = { path = "../../crates/metadata-json" }
+onlyalpha-json = { path = "../../crates/json", default-features = false }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
+httparse = "=1.10.1"
+tokio-rustls = { version = "=0.26.6", default-features = false }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
-sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
 
 [dev-dependencies]
+onlyalpha-runtime = { path = "../../crates/runtime" }
 onlyalpha-execution = { path = "../../crates/execution" }
+wit-component = { version = "=0.263.0", default-features = false }
+wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }

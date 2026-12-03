@@ -1,8 +1,9 @@
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
+use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::BigDecimal as Decimal;
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
-use serde_json::{Value, json};
 
 use crate::factor_expr::{DagState, FactorAsset, FactorExpr, FactorGroup};
 
@@ -39,26 +40,21 @@ fn fields(function: &str) -> &[&str] {
     }
 }
 
-fn request(function: &str, period: Option<Value>) -> String {
-    let mut request = json!({
-        "factor_set": "onlyalpha.talib.indicators",
-        "factor_set_version": "1",
-    });
-    let key = if function == "donchian" {
-        "group"
+fn request(function: &str, period: Option<FactorParameter>) -> FactorBindingRequest<'_> {
+    let mut request = if function == "donchian" {
+        FactorBindingRequest::group("onlyalpha.talib.indicators", "1", function)
     } else {
-        "name"
+        FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", function)
     };
-    request[key] = json!(function);
     if let Some(period) = period {
-        request["parameters"] = json!({"period": period});
+        request.parameters.insert("period".into(), period);
     }
-    request.to_string()
+    request
 }
 
 fn bind(
     function: &str,
-    period: Option<Value>,
+    period: Option<FactorParameter>,
     fields: &[&str],
 ) -> crate::Result<(u64, Vec<FactorExpr>)> {
     let allowed = fields.iter().map(|name| (*name).to_owned()).collect();
@@ -245,7 +241,11 @@ fn price_ranges_match_official_rust_outputs_and_keep_decimal_boundaries() {
         let [id, function, period, start, prices] = <[&str; 5]>::try_from(case).unwrap();
         let period = (period != "-").then(|| period.parse::<u64>().unwrap());
         let start = start.parse::<usize>().unwrap();
-        let result = bind(function, period.map(|value| json!(value)), fields(function));
+        let result = bind(
+            function,
+            period.map(|period| Integer(period as u64)),
+            fields(function),
+        );
         let expected = reference.next().unwrap();
         assert_eq!(expected[0], id);
         counts.0 += 1;
@@ -351,7 +351,7 @@ fn price_range_formula_uses_extrema_before_q12_quantization() {
         ("midprice", "1.00000000000052*2;1.00000000000050*2"),
         ("donchian", "1.00000000000052*2;1.00000000000050*2"),
     ] {
-        let (_, factors) = bind(function, Some(json!(2)), fields(function)).unwrap();
+        let (_, factors) = bind(function, Some(Integer(2)), fields(function)).unwrap();
         let middle = &factors[usize::from(function == "donchian")];
         assert_eq!(
             check_modes(middle, &inputs(function, prices, false), 1, function),
@@ -364,8 +364,9 @@ fn price_range_formula_uses_extrema_before_q12_quantization() {
 fn price_range_bindings_enforce_parameters_fields_and_checkpoint_identity() {
     for (function, default) in [("midpoint", 14), ("midprice", 14), ("donchian", 20)] {
         let (_, implicit) = bind(function, None, fields(function)).unwrap();
-        let (_, explicit) = bind(function, Some(json!(default)), fields(function)).unwrap();
-        let (_, changed) = bind(function, Some(json!(3)), fields(function)).unwrap();
+        let (_, explicit) =
+            bind(function, Some(Integer(default as u64)), fields(function)).unwrap();
+        let (_, changed) = bind(function, Some(Integer(3)), fields(function)).unwrap();
         for ((implicit, explicit), changed) in implicit.iter().zip(&explicit).zip(&changed) {
             assert_eq!(implicit.fingerprint(), explicit.fingerprint());
             assert_ne!(implicit.fingerprint(), changed.fingerprint());
@@ -374,10 +375,14 @@ fn price_range_bindings_enforce_parameters_fields_and_checkpoint_identity() {
             assert!(event.restore_state(wrong_state).is_err());
         }
         assert_eq!(
-            bind(function, Some(json!(2.5)), fields(function))
-                .unwrap_err()
-                .to_string(),
-            "FACTOR_COMPOSITION_PARAMETER_INTEGER",
+            bind(
+                function,
+                Some(ExactDecimal("2.5".parse().unwrap())),
+                fields(function)
+            )
+            .unwrap_err()
+            .to_string(),
+            "FACTOR_COMPOSITION_PARAMETER_TYPE",
         );
         assert!(bind(function, None, &[]).is_err());
         if function != "midpoint" {
@@ -389,7 +394,7 @@ fn price_range_bindings_enforce_parameters_fields_and_checkpoint_identity() {
 
 #[test]
 fn extrema_restore_rejects_a_foreign_position_before_loading_window_values() {
-    let (_, members) = bind("donchian", Some(json!(2)), &["high", "low"]).unwrap();
+    let (_, members) = bind("donchian", Some(Integer(2)), &["high", "low"]).unwrap();
     let upper = &members[0];
     let mut event = upper.event_executor().unwrap();
     let mut panel = upper.panel_event_executor(1).unwrap();
@@ -420,7 +425,7 @@ fn extrema_restore_rejects_a_foreign_position_before_loading_window_values() {
 
 #[test]
 fn price_range_budget_counts_each_window_and_rejects_over_limit() {
-    let (_, factors) = bind("midprice", Some(json!(100_000)), &["high", "low"]).unwrap();
+    let (_, factors) = bind("midprice", Some(Integer(100_000)), &["high", "low"]).unwrap();
     let expr = &factors[0];
     assert!(expr.resource_budget().max_state_cells >= 600_000);
     assert!(expr.resource_budget().max_state_cells < MAX_CELLS);

@@ -12,13 +12,19 @@ pub struct TradingCheckpointPosition {
 }
 
 fn record_digest(record: &Value) -> String {
-    digest(record.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(record))
 }
 
 impl TradingEngine {
     /// 恢复所需的最小内核状态，包括标的、因子身份与状态以及最后一根行情的位置。
     /// 已绑定因子组的检查点额外携带组指纹。账户与外部事实由执行端口恢复和对账。
-    pub fn checkpoint(&self) -> Value {
+    pub fn checkpoint(&self) -> Result<Value> {
+        if self.recovery_only {
+            return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
+        }
+        if self.pending.is_some() {
+            return Err(error("TRADING_CHECKPOINT_DISPATCH_PENDING"));
+        }
         let mut record = json!({
             "schema_version": 1,
             "instruments": self.instruments.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -34,7 +40,7 @@ impl TradingEngine {
         if let Some(group) = &self.factor_group {
             record["factor_group"] = json!(group);
         }
-        record
+        Ok(record)
     }
 
     pub fn checkpoint_position(&self) -> TradingCheckpointPosition {
@@ -49,7 +55,7 @@ impl TradingEngine {
         if self.factor_group.is_none() {
             return Err(error("TRADING_CHECKPOINT_GROUP_BINDING"));
         }
-        let record = self.checkpoint();
+        let record = self.checkpoint()?;
         let digest = record_digest(&record);
         Ok((record, digest))
     }
@@ -82,11 +88,17 @@ impl TradingEngine {
         self.restore_checkpoint_record(record, Some(expected_position))
     }
 
-    fn restore_checkpoint_record(
+    pub(super) fn restore_checkpoint_record(
         &mut self,
         record: &Value,
         expected_position: Option<&TradingCheckpointPosition>,
     ) -> Result<()> {
+        if self.recovery_only {
+            return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
+        }
+        if self.pending.is_some() {
+            return Err(error("TRADING_CHECKPOINT_DISPATCH_PENDING"));
+        }
         if record["schema_version"] != 1 {
             return Err(error("TRADING_CHECKPOINT_INVALID"));
         }

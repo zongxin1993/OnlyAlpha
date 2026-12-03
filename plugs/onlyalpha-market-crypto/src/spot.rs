@@ -1,9 +1,11 @@
 //! Explicit experimental Spot model inputs. No venue admission, I/O or mutable economics.
 use bigdecimal::{BigDecimal, Zero};
+#[cfg(not(target_arch = "wasm32"))]
+use onlyalpha_domain::execution::OnlyOrderSnapshot;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     calendar::OnlyTradingCalendar,
-    execution::OnlyOrderSnapshot,
+    enums::{OnlyCurrencyType, OnlyOrderSide, OnlyOrderType},
     fee::{
         OnlyBrokerFeeContractIdentity, OnlyFeeAssessment, OnlyFeeAssessmentInput,
         OnlyFeeComponentIdentity, OnlyFeeScheduleIdentity, OnlyFeeSubject, OnlyFeeTargetComponent,
@@ -12,17 +14,17 @@ use onlyalpha_domain::{
         OnlyOrderFeeEstimateInput, OnlyOrderFeePolicyBinding, OnlyOrderFeePolicyBindingInput,
         OnlyOrderFundingPlan, OnlyOrderFundingPlanInput,
     },
-    identifiers::{OnlyIdentifier, OnlyTradeId},
+    identifiers::{
+        OnlyAccountId, OnlyClusterId, OnlyIdentifier, OnlyInstrumentId, OnlyOrderId, OnlyRuntimeId,
+        OnlyTradeId,
+    },
     instrument::OnlyInstrument,
     numeric::{OnlyDecimal, only_add, only_quantize},
     time::{OnlyTimestamp, OnlyTradingDay},
+    trading::{OnlyPositionEffect, OnlyPositionMode, OnlyPositionSide},
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_fee::{Binding, Catalog, digest};
-use onlyalpha_runtime::{
-    RunConfiguration,
-    trading::backtest::{Error as BacktestError, NextOpenPolicy},
-};
 use serde_json::{Value, json};
 use std::{fmt, str::FromStr};
 
@@ -280,42 +282,64 @@ impl SpotRuleSnapshot {
 #[derive(Clone)]
 pub struct SpotSimulationPolicy {
     snapshot: SpotRuleSnapshot,
-    execution: Value,
-    currency: OnlyCurrency,
+    config: SpotSimulationConfig,
     catalog: Catalog,
     binding: Value,
 }
-impl SpotSimulationPolicy {
-    pub fn for_backtest(
-        snapshot: SpotRuleSnapshot,
-        configuration: &RunConfiguration,
-        fee_rate: &OnlyDecimal,
-    ) -> Result<Self, Error> {
-        Self::new(snapshot, configuration.record().clone(), fee_rate)
-    }
 
+/// The single-instrument Backtest configuration consumed by the Spot model.
+#[derive(Clone)]
+pub struct SpotSimulationConfig {
+    pub engine: String,
+    pub runtime: OnlyRuntimeId,
+    pub gateway: String,
+    pub account: OnlyAccountId,
+    pub generation: String,
+    pub currency: OnlyCurrency,
+    pub cluster: OnlyClusterId,
+    pub revision: String,
+    pub instrument: OnlyInstrumentId,
+    pub price_precision: u8,
+    pub quantity_precision: u8,
+    pub multiplier: OnlyDecimal,
+    pub execution_fingerprint: String,
+}
+
+/// The economic projection of an order supplied by the Backtest owner.
+pub struct SpotSimulationOrder {
+    pub order_id: OnlyOrderId,
+    pub instrument: OnlyInstrumentId,
+    pub runtime: OnlyRuntimeId,
+    pub account: OnlyAccountId,
+    pub cluster: OnlyClusterId,
+    pub side: OnlyOrderSide,
+    pub position_mode: OnlyPositionMode,
+    pub position_side: OnlyPositionSide,
+    pub effect: OnlyPositionEffect,
+    pub order_type: OnlyOrderType,
+    pub limit_price: Option<OnlyPrice>,
+    pub quantity: OnlyQuantity,
+    pub filled: OnlyQuantity,
+    pub remaining: OnlyQuantity,
+    pub fill_count: bigdecimal::num_bigint::BigInt,
+    pub cumulative_price_quantity: OnlyDecimal,
+    pub installed_fee_binding: Option<OnlyOrderFeePolicyBinding>,
+}
+
+impl SpotSimulationPolicy {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
         snapshot: SpotRuleSnapshot,
         execution: Value,
         fee_rate: &OnlyDecimal,
     ) -> Result<Self, Error> {
         let currency = boundary(OnlyCurrency::from_record(&execution["currency"]))?;
-        let raw = &snapshot.value["raw_symbol"];
-        let instrument = snapshot.model_instrument()?;
-        let spec = instrument.specification();
         if execution.to_string().len() > 65536
             || execution["runtime_kind"] != "BACKTEST"
             || execution["currency"] != currency.to_record()
-            || currency.code() != "USDT"
-            || currency.precision() != precision(&raw["quoteAssetPrecision"])?
-            || currency.precision() != precision(&raw["quoteCommissionPrecision"])?
-            || currency.to_record()["currency_type"] != "CRYPTO"
             || execution["instruments"]
                 .as_array()
                 .is_none_or(|a| a.len() != 1)
-            || execution["instruments"][0]["id"] != spec.instrument_id().to_string()
-            || execution["instruments"][0]["price_precision"] != *spec.price_precision()
-            || execution["instruments"][0]["quantity_precision"] != *spec.quantity_precision()
             || execution["instruments"][0]["multiplier"] != "1"
             || execution["profiles"]
                 .as_object()
@@ -323,11 +347,62 @@ impl SpotSimulationPolicy {
         {
             return Err(bad("EXPERIMENTAL_PROFILE"));
         }
-        for k in ["engine", "runtime", "account", "gateway"] {
-            text(&execution[k])?;
+        let (cluster, profile) = execution["profiles"]
+            .as_object()
+            .and_then(|profiles| profiles.iter().next())
+            .ok_or_else(|| bad("EXPERIMENTAL_PROFILE"))?;
+        let instrument = &execution["instruments"][0];
+        let config = SpotSimulationConfig {
+            engine: text(&execution["engine"])?.into(),
+            runtime: boundary(text(&execution["runtime"])?.parse())?,
+            gateway: text(&execution["gateway"])?.into(),
+            account: boundary(text(&execution["account"])?.parse())?,
+            generation: sha(&execution["generation"])?.into(),
+            currency,
+            cluster: boundary(cluster.parse())?,
+            revision: sha(&profile["revision"])?.into(),
+            instrument: boundary(text(&instrument["id"])?.parse())?,
+            price_precision: precision(&instrument["price_precision"])?,
+            quantity_precision: precision(&instrument["quantity_precision"])?,
+            multiplier: boundary(text(&instrument["multiplier"])?.parse())?,
+            execution_fingerprint: digest(&execution),
+        };
+        if config.runtime.value() != execution["runtime"]
+            || config.account.value() != execution["account"]
+            || config.cluster.value() != cluster
+            || config.instrument.to_string() != instrument["id"]
+        {
+            return Err(bad("EXPERIMENTAL_PROFILE"));
         }
-        sha(&execution["generation"])?;
-        let account = text(&execution["account"])?;
+        Self::from_model_config(snapshot, config, fee_rate)
+    }
+
+    pub fn from_model_config(
+        snapshot: SpotRuleSnapshot,
+        config: SpotSimulationConfig,
+        fee_rate: &OnlyDecimal,
+    ) -> Result<Self, Error> {
+        let raw = &snapshot.value["raw_symbol"];
+        let instrument = snapshot.model_instrument()?;
+        let spec = instrument.specification();
+        let currency = &config.currency;
+        if currency.code() != "USDT"
+            || currency.precision() != precision(&raw["quoteAssetPrecision"])?
+            || currency.precision() != precision(&raw["quoteCommissionPrecision"])?
+            || currency.currency_type() != OnlyCurrencyType::Crypto
+            || config.instrument != *spec.instrument_id()
+            || config.price_precision != *spec.price_precision()
+            || config.quantity_precision != *spec.quantity_precision()
+            || config.multiplier.to_string() != "1"
+        {
+            return Err(bad("EXPERIMENTAL_PROFILE"));
+        }
+        text(&json!(config.engine))?;
+        text(&json!(config.gateway))?;
+        sha(&json!(config.generation))?;
+        sha(&json!(config.revision))?;
+        sha(&json!(config.execution_fingerprint))?;
+        let account = config.account.value();
         let rate = fee_rate
             .to_bounded_plain_string(19, 18)
             .filter(|_| !fee_rate.is_negative())
@@ -353,11 +428,10 @@ impl SpotSimulationPolicy {
         })))?;
         let mut settlement = json!({"id":"BINANCE_SPOT_MODEL_CASH","asset_booked":0,"asset_trade_available":0,"cash_booked":0,"cash_trade_available":0,"cash_withdrawable":0,"legal_settled":0});
         settlement["version"] = json!(digest(&settlement));
-        let binding = json!({"schema_version":1,"kind":PROFILE,"configuration":digest(&execution),"reference_policy":"MODEL_NEXT_OPEN","rules_snapshot":snapshot.record(),"rules_fingerprint":snapshot.value["fingerprint"],"settlement_currency":currency.to_record(),"fee_catalog":catalog.record(),"settlement_policy":settlement});
+        let binding = json!({"schema_version":1,"kind":PROFILE,"configuration":config.execution_fingerprint,"reference_policy":"MODEL_NEXT_OPEN","rules_snapshot":snapshot.record(),"rules_fingerprint":snapshot.value["fingerprint"],"settlement_currency":currency.to_record(),"fee_catalog":catalog.record(),"settlement_policy":settlement});
         Ok(Self {
             snapshot,
-            execution,
-            currency,
+            config,
             catalog,
             binding,
         })
@@ -400,7 +474,8 @@ impl SpotSimulationPolicy {
         }
         Ok((time, day))
     }
-    fn order(&self, v: &Value) -> Result<OnlyOrderSnapshot, Error> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn order(v: &Value) -> Result<SpotSimulationOrder, Error> {
         if v.to_string().len() > 65536 {
             return Err(bad("ORDER_BOUND"));
         }
@@ -409,35 +484,74 @@ impl SpotSimulationPolicy {
         }
         number(&v["cumulative_price_quantity"])?;
         let s = boundary(OnlyOrderSnapshot::from_record(v))?;
-        if s.to_record() != *v
-            || self.execution["runtime"] != s.runtime_id().value()
-            || self.execution["account"] != s.account_id().value()
-            || s.instrument_id().to_string() != "BTCUSDT.BINANCE"
-            || v["order_type"] != "MARKET"
-            || !v["price"].is_null()
-            || v["quantity"]["precision"] != self.execution["instruments"][0]["quantity_precision"]
-            || self.execution["profiles"][s.cluster_id().value()]["revision"].is_null()
-            || v["fill_count"] != 0
-            || !s.filled_quantity().value().is_zero()
-            || s.remaining_quantity() != s.quantity()
-            || v["execution_intent"]["position_side"] != "LONG"
-            || v["execution_intent"]["position_mode"] != "NETTING"
-            || v["execution_intent"]["position_effect"]
-                != if v["side"] == "BUY" { "OPEN" } else { "CLOSE" }
+        if s.to_record() != *v {
+            return Err(bad("ORDER_SCOPE_OR_SHAPE"));
+        }
+        let intent = s
+            .execution_intent()
+            .as_ref()
+            .ok_or_else(|| bad("ORDER_SCOPE_OR_SHAPE"))?;
+        Ok(SpotSimulationOrder {
+            order_id: s.order_id().clone(),
+            instrument: s.instrument_id().clone(),
+            runtime: s.runtime_id().clone(),
+            account: s.account_id().clone(),
+            cluster: s.cluster_id().clone(),
+            side: *s.side(),
+            position_mode: intent.position_mode(),
+            position_side: intent.position_side(),
+            effect: intent.position_effect(),
+            order_type: *s.order_type(),
+            limit_price: s.price().clone(),
+            quantity: s.quantity().clone(),
+            filled: s.filled_quantity().clone(),
+            remaining: s.remaining_quantity().clone(),
+            fill_count: s.fill_count().clone(),
+            cumulative_price_quantity: s.cumulative_price_quantity().clone(),
+            installed_fee_binding: s.fee_policy_binding().clone(),
+        })
+    }
+    fn validate_order(&self, order: &SpotSimulationOrder) -> Result<(), Error> {
+        for quantity in [&order.quantity, &order.filled, &order.remaining] {
+            number(&json!(quantity.value().to_string()))?;
+        }
+        number(&json!(order.cumulative_price_quantity.to_string()))?;
+        let intended_effect = match order.side {
+            OnlyOrderSide::Buy => OnlyPositionEffect::Open,
+            OnlyOrderSide::Sell => OnlyPositionEffect::Close,
+        };
+        if self.config.runtime != order.runtime
+            || self.config.account != order.account
+            || self.config.instrument != order.instrument
+            || self.config.cluster != order.cluster
+            || order.order_type != OnlyOrderType::Market
+            || order.limit_price.is_some()
+            || order.quantity.precision() != self.config.quantity_precision
+            || order.quantity.value().is_zero()
+            || !order.fill_count.is_zero()
+            || !order.filled.value().is_zero()
+            || order.remaining != order.quantity
+            || !order.cumulative_price_quantity.is_zero()
+            || order.position_side != OnlyPositionSide::Long
+            || order.position_mode != OnlyPositionMode::Netting
+            || order.effect != intended_effect
         {
             return Err(bad("ORDER_SCOPE_OR_SHAPE"));
         }
-        sha(&self.execution["profiles"][s.cluster_id().value()]["revision"])?;
-        Ok(s)
+        Ok(())
     }
-    fn fee_binding(&self, order: &OnlyOrderSnapshot, day: u64) -> Result<Binding, Error> {
-        let r = order.to_record();
-        let subject = json!({"engine":self.execution["engine"],"runtime":self.execution["runtime"],"account":self.execution["account"],"broker":BROKER,"gateway":self.execution["gateway"],"generation":self.execution["generation"],"runtime_kind":"BACKTEST","cluster":order.cluster_id().value(),"revision":self.execution["profiles"][order.cluster_id().value()]["revision"],"order":order.order_id().value(),"instrument":order.instrument_id().to_string(),"market":MARKET,"venue":"BINANCE","instrument_class":"CASH","currency":self.currency.to_record(),"side":r["side"],"offset":r["execution_intent"]["position_effect"]});
+    fn fee_subject(&self, side: OnlyOrderSide, effect: OnlyPositionEffect) -> Value {
+        let config = &self.config;
+        json!({"engine":config.engine,"runtime":config.runtime.value(),"account":config.account.value(),"broker":BROKER,"gateway":config.gateway,"generation":config.generation,"runtime_kind":"BACKTEST","cluster":config.cluster.value(),"revision":config.revision,"instrument":config.instrument.to_string(),"market":MARKET,"venue":"BINANCE","instrument_class":"CASH","currency":config.currency.to_record(),"side":side.as_str(),"offset":effect.as_str()})
+    }
+    fn fee_binding(&self, order: &SpotSimulationOrder, day: u64) -> Result<Binding, Error> {
+        let mut subject = self.fee_subject(order.side, order.effect);
+        subject["order"] = json!(order.order_id.value());
         boundary(self.catalog.bind(subject, day))
     }
     fn domain_binding(
         &self,
-        order: &OnlyOrderSnapshot,
+        order: &SpotSimulationOrder,
         at: OnlyTimestamp,
     ) -> Result<OnlyOrderFeePolicyBinding, Error> {
         let catalog = self.catalog.record();
@@ -459,7 +573,7 @@ impl SpotSimulationPolicy {
             &json!({"schema_version":1,"pack_id":catalog["market_pack"]["id"],"pack_version":catalog["market_pack"]["version"],"fingerprint":digest(&json!([catalog["market_pack"],market]))}),
         ))?;
         let contract = boundary(OnlyBrokerFeeContractIdentity::from_record(
-            &json!({"schema_version":1,"contract_id":catalog["broker_contract"]["id"],"contract_version":catalog["broker_contract"]["version"],"broker_id":BROKER,"account_scope":{"schema_version":1,"scope_type":"EXACT_ACCOUNT","account_id":order.account_id().to_record()},"fingerprint":digest(&json!([catalog["broker_contract"],broker]))}),
+            &json!({"schema_version":1,"contract_id":catalog["broker_contract"]["id"],"contract_version":catalog["broker_contract"]["version"],"broker_id":BROKER,"account_scope":{"schema_version":1,"scope_type":"EXACT_ACCOUNT","account_id":order.account.to_record()},"fingerprint":digest(&json!([catalog["broker_contract"],broker]))}),
         ))?;
         let applicability = boundary(OnlyOrderFeeApplicabilityScopeIdentity::create(
             OnlyOrderFeeApplicabilityScopeIdentityInput {
@@ -468,20 +582,20 @@ impl SpotSimulationPolicy {
                 venue: "BINANCE".into(),
                 instrument_class: "CASH".into(),
                 broker_id: BROKER.into(),
-                account_id: order.account_id().clone(),
-                instrument_id: order.instrument_id().clone(),
-                charge_currency: self.currency.clone(),
+                account_id: order.account.clone(),
+                instrument_id: order.instrument.clone(),
+                charge_currency: self.config.currency.clone(),
                 fingerprint: String::new(),
             },
         ))?;
         let fixed = catalog["schedules"].as_array().expect("validated").iter().map(|s| boundary(OnlyFeeScheduleIdentity::from_record(&json!({"schema_version":1,"authority":s["namespace"],"schedule_id":s["family"],"version":s["version"],"fingerprint":digest(s)})))).collect::<Result<Vec<_>, _>>()?;
         boundary(OnlyOrderFeePolicyBinding::create(
             OnlyOrderFeePolicyBindingInput {
-                runtime_id: order.runtime_id().clone(),
-                account_id: order.account_id().clone(),
-                cluster_id: order.cluster_id().clone(),
-                order_id: order.order_id().clone(),
-                instrument_id: order.instrument_id().clone(),
+                runtime_id: order.runtime.clone(),
+                account_id: order.account.clone(),
+                cluster_id: order.cluster.clone(),
+                order_id: order.order_id.clone(),
+                instrument_id: order.instrument.clone(),
                 market_product_id: PROFILE.into(),
                 market_product_version: "1".into(),
                 market_fee_pack: pack,
@@ -489,14 +603,14 @@ impl SpotSimulationPolicy {
                 applicability_scope: applicability,
                 order_fixed_schedules: fixed,
                 fill_effective_families: vec![],
-                charge_currency: self.currency.clone(),
+                charge_currency: self.config.currency.clone(),
                 bound_at: at,
                 fingerprint: String::new(),
             },
         ))
     }
     fn basis(&self, quantity: &BigDecimal, notional: &BigDecimal) -> Value {
-        json!({"notional":notional.normalized().to_plain_string(),"quantity":quantity.to_plain_string(),"contracts":null,"currency":self.currency.code()})
+        json!({"notional":notional.normalized().to_plain_string(),"quantity":quantity.to_plain_string(),"contracts":null,"currency":self.config.currency.code()})
     }
     fn assessment(
         &self,
@@ -521,8 +635,8 @@ impl SpotSimulationPolicy {
             let identity = boundary(OnlyFeeComponentIdentity::from_record(
                 &json!({"schema_version":1,"fee_type":i["type"],"authority":i["authority"],"source_id":source,"schedule_id":i["family"],"schedule_version":i["version"],"schedule_fingerprint":i["schedule"],"rule_id":i["rule"],"rule_fingerprint":i["rule_fingerprint"],"calculation_scope":i["scope"],"resolution_policy":i["resolution"],"economic_direction":i["direction"]}),
             ))?;
-            let raw = exact_money(&c["raw"], &self.currency)?;
-            let target = exact_money(&c["target"], &self.currency)?;
+            let raw = exact_money(&c["raw"], &self.config.currency)?;
+            let target = exact_money(&c["target"], &self.config.currency)?;
             if i["direction"] == "CHARGE" {
                 charges = boundary(only_add(&charges, target.amount()))?;
             } else {
@@ -538,8 +652,8 @@ impl SpotSimulationPolicy {
             subject,
             trade_id: trade,
             components,
-            total_charges: exact_money(&json!(charges.to_string()), &self.currency)?,
-            total_rebates: exact_money(&json!(rebates.to_string()), &self.currency)?,
+            total_charges: exact_money(&json!(charges.to_string()), &self.config.currency)?,
+            total_rebates: exact_money(&json!(rebates.to_string()), &self.config.currency)?,
             policy_fingerprint: digest(&catalog),
             resolution_fingerprint: digest(native),
             local_finality: OnlyLocalFeeFinality::ModelConfirmed,
@@ -554,7 +668,7 @@ impl SpotSimulationPolicy {
         context: &Value,
     ) -> Result<Value, Error> {
         let (time, day) = self.context(context, false)?;
-        if json!(quantity.precision()) != self.execution["instruments"][0]["quantity_precision"] {
+        if quantity.precision() != self.config.quantity_precision {
             return Err(bad("QUANTITY_PRECISION"));
         }
         let q = number(&json!(quantity.value().to_string()))?;
@@ -562,16 +676,8 @@ impl SpotSimulationPolicy {
         if let Some(reason) = self.snapshot.rule_reason(&q, &p)? {
             return Err(bad(reason));
         }
-        let (cluster, profile) = self.execution["profiles"]
-            .as_object()
-            .expect("validated profile")
-            .iter()
-            .next()
-            .expect("one profile");
-        text(&json!(cluster))?;
-        sha(&profile["revision"])?;
         let notional = &p * &q;
-        let subject = json!({"engine":self.execution["engine"],"runtime":self.execution["runtime"],"account":self.execution["account"],"broker":BROKER,"gateway":self.execution["gateway"],"generation":self.execution["generation"],"runtime_kind":"BACKTEST","cluster":cluster,"revision":profile["revision"],"instrument":"BTCUSDT.BINANCE","market":MARKET,"venue":"BINANCE","instrument_class":"CASH","currency":self.currency.to_record(),"side":"BUY","offset":"OPEN"});
+        let subject = self.fee_subject(OnlyOrderSide::Buy, OnlyPositionEffect::Open);
         let quote = boundary(self.catalog.quote_one_fill(
             subject,
             day,
@@ -580,25 +686,34 @@ impl SpotSimulationPolicy {
             None,
         ))?;
         let record = quote.record();
-        let charges = exact_money(&record["charges"], &self.currency)?;
-        let rebates = exact_money(&record["rebates"], &self.currency)?;
+        let charges = exact_money(&record["charges"], &self.config.currency)?;
+        let rebates = exact_money(&record["rebates"], &self.config.currency)?;
         Ok(
-            json!({"schema_version":1,"kind":"ANALYTICAL_ESTIMATE","reference_policy":"MODEL_NEXT_OPEN","venue_acceptance_proven":false,"policy_fingerprint":digest(&self.binding),"rules_fingerprint":self.binding["rules_fingerprint"],"execution_price":price.to_record(),"quantity":quantity.to_record(),"context":context,"gross_notional":money(&notional,&self.currency)?.to_record(),"charges":charges.to_record(),"rebates":rebates.to_record(),"fee_quote":record,"fee_quote_fingerprint":quote.fingerprint()}),
+            json!({"schema_version":1,"kind":"ANALYTICAL_ESTIMATE","reference_policy":"MODEL_NEXT_OPEN","venue_acceptance_proven":false,"policy_fingerprint":digest(&self.binding),"rules_fingerprint":self.binding["rules_fingerprint"],"execution_price":price.to_record(),"quantity":quantity.to_record(),"context":context,"gross_notional":money(&notional,&self.config.currency)?.to_record(),"charges":charges.to_record(),"rebates":rebates.to_record(),"fee_quote":record,"fee_quote_fingerprint":quote.fingerprint()}),
         )
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn admission(
         &self,
         value: &Value,
         reference: &OnlyPrice,
         context: &Value,
     ) -> Result<Value, Error> {
+        self.admit_model_order(&Self::order(value)?, reference, context)
+    }
+    pub fn admit_model_order(
+        &self,
+        order: &SpotSimulationOrder,
+        reference: &OnlyPrice,
+        context: &Value,
+    ) -> Result<Value, Error> {
         let (time, day) = self.context(context, false)?;
-        let order = self.order(value)?;
-        if order.fee_policy_binding().is_some() {
+        self.validate_order(order)?;
+        if order.installed_fee_binding.is_some() {
             return Err(bad("ALREADY_BOUND"));
         }
         let price = number(&json!(reference.value().to_string()))?;
-        let quantity = number(&json!(order.quantity().value().to_string()))?;
+        let quantity = number(&json!(order.quantity.value().to_string()))?;
         let reason = self.snapshot.rule_reason(&quantity, &price)?;
         let notional = &price * &quantity;
         let provenance = json!({"schema_version":1,"kind":"MODEL_RULE_DECISION","verdict":if reason.is_none(){"MODEL_ACCEPT"}else{"MODEL_REJECT"},"reference_policy":"MODEL_NEXT_OPEN","venue_acceptance_proven":false,"rules_snapshot":self.snapshot.record(),"reference_price":reference.to_record(),"exact_notional":notional.to_plain_string(),"reason":reason,"time":time,"cause":context["cause"]});
@@ -607,7 +722,7 @@ impl SpotSimulationPolicy {
                 json!({"schema_version":1,"accepted":false,"reason":reason,"market_provenance":provenance}),
             );
         }
-        let native_binding = self.fee_binding(&order, day)?;
+        let native_binding = self.fee_binding(order, day)?;
         let basis = self.basis(&quantity, &notional);
         let estimate = boundary(self.catalog.estimate(
             &native_binding,
@@ -627,11 +742,12 @@ impl SpotSimulationPolicy {
             None,
         ))?
         .record();
-        let binding = self.domain_binding(&order, OnlyTimestamp::from_unix_nanos(time.into()))?;
+        let binding = self.domain_binding(order, OnlyTimestamp::from_unix_nanos(time.into()))?;
         let assessment = self.assessment(&native, &binding, None)?;
-        let reservation = exact_money(&estimate["reservation_charge"], &self.currency)?;
-        let expected = exact_money(&estimate["expected"]["charges"], &self.currency)?;
-        let maximum = exact_money(&estimate["maximum"]["charges"], &self.currency)?;
+        let currency = &self.config.currency;
+        let reservation = exact_money(&estimate["reservation_charge"], currency)?;
+        let expected = exact_money(&estimate["expected"]["charges"], currency)?;
+        let maximum = exact_money(&estimate["maximum"]["charges"], currency)?;
         if assessment.total_charges() != &reservation
             || assessment.total_charges() != &expected
             || assessment.total_charges() != &maximum
@@ -645,14 +761,14 @@ impl SpotSimulationPolicy {
             estimated_rebate: assessment.total_rebates().clone(),
             assumptions_fingerprint: text(&estimate["assumptions"])?.into(),
         }))?;
-        let notional = money(&notional, &self.currency)?;
-        let principal = if value["side"] == "BUY" {
+        let notional = money(&notional, currency)?;
+        let principal = if order.side == OnlyOrderSide::Buy {
             notional.clone()
         } else {
-            money(&BigDecimal::zero(), &self.currency)?
+            money(&BigDecimal::zero(), currency)?
         };
         let funding = boundary(OnlyOrderFundingPlan::new(OnlyOrderFundingPlanInput {
-            order_id: order.order_id().clone(),
+            order_id: order.order_id.clone(),
             principal_reservation: principal.clone(),
             fee_reservation: reservation.clone(),
             total_reservation: boundary(principal.checked_add(&reservation))?,
@@ -663,6 +779,7 @@ impl SpotSimulationPolicy {
             json!({"schema_version":1,"accepted":true,"contract":{"binding":binding.to_record(),"estimate":domain_estimate.to_record(),"funding":funding.to_record()},"fee_budget":estimate["reservation_charge"],"notional":notional.to_record(),"settlement_policy":self.binding["settlement_policy"],"market_provenance":provenance,"native_fee_binding":native_binding.record(),"native_fee_estimate":estimate}),
         )
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn fill(
         &self,
         value: &Value,
@@ -670,16 +787,25 @@ impl SpotSimulationPolicy {
         quantity: &OnlyQuantity,
         context: &Value,
     ) -> Result<Value, Error> {
+        self.fill_model_order(&Self::order(value)?, price, quantity, context)
+    }
+    pub fn fill_model_order(
+        &self,
+        order: &SpotSimulationOrder,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        context: &Value,
+    ) -> Result<Value, Error> {
         let (time, day) = self.context(context, true)?;
-        let order = self.order(value)?;
-        if quantity != order.quantity() || quantity.value().is_zero() {
+        self.validate_order(order)?;
+        if *quantity != order.quantity || quantity.value().is_zero() {
             return Err(bad("WHOLE_FILL_REQUIRED"));
         }
         let installed = order
-            .fee_policy_binding()
+            .installed_fee_binding
             .as_ref()
             .ok_or_else(|| bad("FEE_BINDING_REQUIRED"))?;
-        let expected = self.domain_binding(&order, installed.bound_at().clone())?;
+        let expected = self.domain_binding(order, installed.bound_at().clone())?;
         if expected != *installed {
             return Err(bad("FEE_BINDING_CONFLICT"));
         }
@@ -690,7 +816,7 @@ impl SpotSimulationPolicy {
         }
         let notional = p * &q;
         let basis = self.basis(&q, &notional);
-        let binding = self.fee_binding(&order, day)?;
+        let binding = self.fee_binding(order, day)?;
         let native = boundary(self.catalog.assess(
             &binding,
             day,
@@ -707,45 +833,8 @@ impl SpotSimulationPolicy {
             Some(boundary(OnlyTradeId::new(text(&context["trade"])?))?),
         )?;
         Ok(
-            json!({"schema_version":1,"charge_target":assessment.total_charges().amount().to_string(),"rebate_target":assessment.total_rebates().amount().to_string(),"gross_notional":money(&notional,&self.currency)?.to_record(),"settlement_policy":self.binding["settlement_policy"],"native_fee_assessment":native}),
+            json!({"schema_version":1,"charge_target":assessment.total_charges().amount().to_string(),"rebate_target":assessment.total_rebates().amount().to_string(),"gross_notional":money(&notional,&self.config.currency)?.to_record(),"settlement_policy":self.binding["settlement_policy"],"native_fee_assessment":native}),
         )
-    }
-}
-
-impl NextOpenPolicy for SpotSimulationPolicy {
-    fn binding(&self) -> Value {
-        self.binding()
-    }
-
-    fn analytical_entry_quote(
-        &self,
-        price: &OnlyPrice,
-        quantity: &OnlyQuantity,
-        context: &Value,
-    ) -> Result<Value, BacktestError> {
-        self.analytical_entry_quote(price, quantity, context)
-            .map_err(|error| BacktestError(error.0))
-    }
-
-    fn admission(
-        &self,
-        order: &Value,
-        reference: &OnlyPrice,
-        context: &Value,
-    ) -> Result<Value, BacktestError> {
-        self.admission(order, reference, context)
-            .map_err(|error| BacktestError(error.0))
-    }
-
-    fn fill(
-        &self,
-        order: &Value,
-        price: &OnlyPrice,
-        quantity: &OnlyQuantity,
-        context: &Value,
-    ) -> Result<Value, BacktestError> {
-        self.fill(order, price, quantity, context)
-            .map_err(|error| BacktestError(error.0))
     }
 }
 

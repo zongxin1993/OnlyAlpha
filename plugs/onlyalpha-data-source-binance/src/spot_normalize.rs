@@ -1,5 +1,5 @@
 //! Binance Spot payload normalization. No storage, clock or Product authority.
-use crate::spot_rest::{Error, Result};
+use crate::wire::{Error, Result};
 use bigdecimal::BigDecimal;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -67,7 +67,37 @@ pub(crate) fn bar_interval(
     minutes: u16,
     spot: bool,
 ) -> Result<OnlyBar> {
-    let stride = crate::spot_rest::native_interval(minutes)?.1;
+    let f = instrument.specification();
+    if f.venue().value() != "BINANCE"
+        || f.asset_class().as_str() != "CRYPTOCURRENCY"
+        || f.instrument_type().as_str()
+            != if spot {
+                "CRYPTO_SPOT"
+            } else {
+                "CRYPTO_PERPETUAL"
+            }
+        || f.market_type().as_str() != if spot { "CASH" } else { "DERIVATIVE" }
+    {
+        return Err(Error::Shape);
+    }
+
+    normalized_kline(
+        raw,
+        f.instrument_id(),
+        *f.price_precision(),
+        *f.quantity_precision(),
+        minutes,
+    )
+}
+/// 原生 REST 与 WASM 共用的规范 K 线转换。
+pub fn normalized_kline(
+    raw: &Value,
+    instrument: &onlyalpha_domain::identifiers::OnlyInstrumentId,
+    price_precision: u8,
+    quantity_precision: u8,
+    minutes: u16,
+) -> Result<OnlyBar> {
+    let stride = crate::wire::native_interval(minutes)?.1;
     let row = raw
         .as_array()
         .filter(|r| r.len() >= 11)
@@ -86,22 +116,8 @@ pub(crate) fn bar_interval(
     let end = OnlyTimestamp::from_unix_millis(end.into())
         .to_datetime_exact()
         .map_err(|_| Error::Range)?;
-    let f = instrument.specification();
-    if f.venue().value() != "BINANCE"
-        || f.asset_class().as_str() != "CRYPTOCURRENCY"
-        || f.instrument_type().as_str()
-            != if spot {
-                "CRYPTO_SPOT"
-            } else {
-                "CRYPTO_PERPETUAL"
-            }
-        || f.market_type().as_str() != if spot { "CASH" } else { "DERIVATIVE" }
-    {
-        return Err(Error::Shape);
-    }
-
     let price = |v: &Value| {
-        OnlyPrice::new(raw_decimal(v, true)?, *f.price_precision())
+        OnlyPrice::new(raw_decimal(v, true)?, price_precision)
             .map(|p| p.to_record())
             .map_err(|_| Error::Shape)
     };
@@ -110,15 +126,14 @@ pub(crate) fn bar_interval(
             .map(|q| q.to_record())
             .map_err(|_| Error::Shape)
     };
-    let quote_precision = f
-        .price_precision()
-        .checked_add(*f.quantity_precision())
+    let quote_precision = price_precision
+        .checked_add(quantity_precision)
         .ok_or(Error::Shape)?;
     let count = row[8].as_i64().filter(|n| *n >= 0).ok_or(Error::Shape)?;
     let record = json!({"schema_version":1,
-        "bar_type":{"schema_version":2,"instrument_id":f.instrument_id().to_record(),"semantic":{"schema_version":3,"formation":{"schema_version":1,"kind":"FIXED_DURATION","window_minutes":minutes,"stride_minutes":minutes,"alignment":"SESSION_START"},"price_type":"LAST","adjustment_policy":"RAW"}},
+        "bar_type":{"schema_version":2,"instrument_id":instrument.to_record(),"semantic":{"schema_version":3,"formation":{"schema_version":1,"kind":"FIXED_DURATION","window_minutes":minutes,"stride_minutes":minutes,"alignment":"SESSION_START"},"price_type":"LAST","adjustment_policy":"RAW"}},
         "open":price(&row[1])?,"high":price(&row[2])?,"low":price(&row[3])?,"close":price(&row[4])?,
-        "volume":quantity(&row[5],*f.quantity_precision())?,"quote_volume":quantity(&row[7],quote_precision)?,"turnover":null,"trade_count":count,"open_interest":null,
+        "volume":quantity(&row[5],quantity_precision)?,"quote_volume":quantity(&row[7],quote_precision)?,"turnover":null,"trade_count":count,"open_interest":null,
         "bar_start":start.to_string(),"bar_end":end.to_string(),"ts_event":end.to_string(),"ts_init":end.to_string(),"is_closed":true,"revision":0,
         "adjustment_type":"RAW","trading_day":start.date().to_string(),"session_type":"CONTINUOUS"});
     OnlyBar::from_record(&record).map_err(|_| Error::Shape)
@@ -131,7 +146,7 @@ pub struct Quote {
 }
 pub fn quote(raw: &Value) -> Result<Quote> {
     let symbol = text(&raw["symbol"])?;
-    if !crate::spot_rest::symbol(symbol) {
+    if !crate::wire::symbol(symbol) {
         return Err(Error::Shape);
     }
     let _ = positive(&raw["lastPrice"])?;

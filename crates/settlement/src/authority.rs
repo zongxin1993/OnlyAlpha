@@ -236,7 +236,7 @@ impl Authority {
         // Reserve the largest possible receipt before installing this fact. Dates and
         // timestamps each have a 256-byte input bound; versions cannot exceed seven.
         // Every subset of these six immutable transitions is smaller than this shape.
-        let max_time: Value = serde_json::from_str(&"9".repeat(256)).expect("integer");
+        let max_time: onlyalpha_json::Number = "9".repeat(256).parse().expect("integer spelling");
         let request = json!({"instruction":instruction.id(),"through":"9".repeat(256),"time":max_time,"expected_version":6});
         let transitions = AXES
             .iter()
@@ -358,7 +358,7 @@ impl Authority {
         Ok(Maturity { value: result })
     }
     fn check_size(&self) -> Result<(), Error> {
-        if self.checkpoint().to_string().len() > 33554432 {
+        if onlyalpha_json::compact_len(&self.checkpoint()) > 33554432 {
             return Err(err("SETTLEMENT_CHECKPOINT_BOUND"));
         }
         Ok(())

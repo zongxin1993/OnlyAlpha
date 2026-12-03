@@ -16,7 +16,7 @@ fn fee_subjects_and_broker_scope_have_exact_identity() {
     })
     .unwrap();
     assert_eq!(
-        OnlyFeeSubject::from_json(&subject.to_json().unwrap()).unwrap(),
+        OnlyFeeSubject::from_record(&subject.to_record()).unwrap(),
         subject
     );
     assert!(
@@ -44,7 +44,7 @@ fn fee_identity_digests_and_canonical_sort_keys_are_explicit() {
     };
     let identity = OnlyFeeScheduleIdentity::new(fields.clone()).unwrap();
     assert_eq!(
-        OnlyFeeScheduleIdentity::from_json(&identity.to_json().unwrap()).unwrap(),
+        OnlyFeeScheduleIdentity::from_record(&identity.to_record()).unwrap(),
         identity
     );
     let mut invalid = fields;

@@ -1,4 +1,5 @@
 use crate::{Manager, Status, manager::CachedCheckpoint, model::*};
+use onlyalpha_json::{compact_bytes, parse_record, validate_record};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -13,16 +14,19 @@ impl Manager {
         }
         #[cfg(test)]
         CHECKPOINT_ENCODINGS.with(|count| count.set(count.get() + 1));
-        let record = Arc::new(json!({
+        let mut record = json!({
             "schema_version":2,"config":self.config,
-            "journal":self.state.journal,"state":self.state()
-        }));
-        let bytes = serde_json::to_vec(record.as_ref())?;
+            "state":self.state()
+        });
+        record["journal"] = serde_json::to_value(&self.state.journal)
+            .map_err(|_| err("POSITION_CHECKPOINT_ENCODING"))?;
+        let bytes = onlyalpha_json::encode_record(&record, usize::MAX)
+            .map_err(|_| err("POSITION_CHECKPOINT_ENCODING"))?;
         let fingerprint = digest(&bytes);
         let checkpoint = CachedCheckpoint {
             bytes,
             fingerprint,
-            record,
+            record: Arc::new(record),
         };
         let _ = self.checkpoint_cache.set(Arc::new(checkpoint));
         // Shared readers observe the same immutable accepted owner state.
@@ -50,9 +54,28 @@ impl Manager {
         if digest(bytes) != expected {
             return Err(err("POSITION_CHECKPOINT_DIGEST"));
         }
-        let value: Value = serde_json::from_slice(bytes)?;
-        let r = checkpoint_row(&value, &["config", "journal", "state"])?;
-        if serde_json::to_vec(&value)? != bytes || r["config"] != self.config {
+        let value = parse_record(bytes, bytes.len())
+            .map_err(|_| err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"))?;
+        if compact_bytes(&value) != bytes {
+            return Err(err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"));
+        }
+        self.restore_checked_record(&value)
+    }
+
+    /// Restores an already decoded checkpoint using a caller-held exact fingerprint.
+    pub fn restore_record(&mut self, value: &Value, expected: &str) -> Result<(), Error> {
+        fingerprint(&json!(expected))?;
+        validate_record(value).map_err(|_| err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"))?;
+        let bytes = compact_bytes(value);
+        if digest(&bytes) != expected {
+            return Err(err("POSITION_CHECKPOINT_DIGEST"));
+        }
+        self.restore_checked_record(value)
+    }
+
+    fn restore_checked_record(&mut self, value: &Value) -> Result<(), Error> {
+        let r = checkpoint_row(value, &["config", "journal", "state"])?;
+        if r["config"] != self.config {
             return Err(err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"));
         }
         let journal = r["journal"]

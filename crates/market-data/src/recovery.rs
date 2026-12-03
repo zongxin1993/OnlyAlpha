@@ -4,13 +4,20 @@ use onlyalpha_calculation::{InputPosition, StateOutcome};
 use onlyalpha_domain::{
     base::OnlyDomainModel, identifiers::OnlyClusterId, market::OnlyBar, time::OnlyTimestamp,
 };
+use onlyalpha_json::{JsonLimits, Map, Value, check_encoding_limits, json};
 use onlyalpha_market_data_construction::*;
-use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
 };
+
+#[path = "recovery_json.rs"]
+mod wire;
+
+#[cfg(test)]
+#[path = "tests/pipeline_checkpoint.rs"]
+mod tests;
 struct Restored<C> {
     chain: String,
     managers: BTreeMap<String, OnlyConstructionManager>,
@@ -25,7 +32,6 @@ struct Restored<C> {
     quarantined: BTreeMap<OnlyClusterId, Value>,
     delivery_receipts: BTreeMap<OnlyClusterId, Value>,
 }
-const MAX_CHECKPOINT: usize = 64 * 1024 * 1024;
 fn bad() -> PipelineError {
     PipelineError::Record("CHECKPOINT_RELATION")
 }
@@ -86,73 +92,33 @@ fn component_bindings(value: &Value) -> PipelineResult<Value> {
         .collect();
     Ok(json!({"sources": bindings, "components": components}))
 }
-fn positions<C: CalculationPort>(
+fn input_positions(
     program: &PipelineProgram,
-    port: &mut C,
     state: &OnlyMarketDataState,
     expected: &BTreeMap<String, InputPosition>,
     inputs: &BTreeMap<String, Arc<OnlyBar>>,
     quarantined: &BTreeMap<OnlyClusterId, Value>,
 ) -> PipelineResult<()> {
-    program.validate_registrations(port)?;
     if expected.keys().ne(program.slots.keys())
-        || inputs.keys().any(|k| !program.slots.contains_key(k))
+        || inputs.keys().any(|id| !program.slots.contains_key(id))
     {
         return Err(bad());
     }
     for (id, slot) in &program.slots {
-        let snapshot = port.snapshot(id).map_err(|_| bad())?;
-        if snapshot.binding() != &slot.binding || snapshot.outcome() == StateOutcome::Unknown {
-            return Err(bad());
-        }
-        let record = snapshot.to_record();
-        let cursor = &record["cursor"];
-        let samples = integer(&cursor["samples"])?;
-        let revision = integer(&cursor["revision"])?;
-        if revision != samples {
-            return Err(bad());
-        }
+        let latest = state.latest_closed(&slot.bar_type);
         if let Some(bar) = inputs.get(id) {
-            if bar.bar_type() != &slot.bar_type {
-                return Err(bad());
-            }
-            let failed = matches!(
-                snapshot.outcome(),
-                StateOutcome::Failed | StateOutcome::Unavailable
-            );
-            let (r, s) = if failed {
-                (
-                    revision.checked_add(1).ok_or_else(bad)?,
-                    samples.checked_add(1).ok_or_else(bad)?,
-                )
-            } else {
-                (revision, samples)
-            };
-            let position = InputPosition::new(
-                r,
-                s,
-                &OnlyTimestamp::from_datetime(*bar.bar_end())
-                    .unix_nanos()
-                    .to_string(),
-                &digest(&bar.to_record()),
-            )
-            .map_err(|_| bad())?;
-            if expected[id] != position
-                || (!failed && snapshot.position().as_ref() != Some(&position))
-            {
-                return Err(bad());
-            }
-            let latest = state.latest_closed(&slot.bar_type).ok_or_else(bad)?;
-            let version: u64 = state
-                .version(&slot.bar_type)
-                .to_string()
-                .parse()
-                .map_err(|_| bad())?;
-            if latest.bar_end() < bar.bar_end()
-                || s > version
-                || (!failed
-                    && !quarantined.contains_key(&slot.cluster)
-                    && (latest != bar.as_ref() || s != version))
+            let position = expected[id].to_record();
+            let samples = integer(&position["samples"])?;
+            let version = state.version(&slot.bar_type).to_string();
+            if bar.bar_type() != &slot.bar_type
+                || integer(&position["revision"])? != samples
+                || position["event_ns"]
+                    != OnlyTimestamp::from_datetime(*bar.bar_end())
+                        .unix_nanos()
+                        .to_string()
+                || position["input_digest"] != digest(&bar.to_record())
+                || latest.is_none_or(|latest| latest.bar_end() < bar.bar_end())
+                || samples > version.parse::<u64>().map_err(|_| bad())?
             {
                 return Err(bad());
             }
@@ -162,16 +128,57 @@ fn positions<C: CalculationPort>(
             if history
                 .first()
                 .is_some_and(|oldest| oldest.bar_end() <= bar.bar_end())
-                && !history.iter().any(|b| b.as_ref() == bar.as_ref())
+                && !history.iter().any(|known| known.as_ref() == bar.as_ref())
             {
                 return Err(bad());
             }
-        } else if snapshot.outcome() != StateOutcome::Uninitialized
-            || samples != 0
-            || expected[id] != InputPosition::unobserved()
-            || (!quarantined.contains_key(&slot.cluster)
-                && state.latest_closed(&slot.bar_type).is_some())
+        } else if expected[id] != InputPosition::unobserved()
+            || (latest.is_some() && !quarantined.contains_key(&slot.cluster))
         {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
+fn positions<C: CalculationPort>(
+    program: &PipelineProgram,
+    port: &mut C,
+    state: &OnlyMarketDataState,
+    expected: &BTreeMap<String, InputPosition>,
+    inputs: &BTreeMap<String, Arc<OnlyBar>>,
+    quarantined: &BTreeMap<OnlyClusterId, Value>,
+) -> PipelineResult<()> {
+    program.validate_registrations(port)?;
+    for (id, slot) in &program.slots {
+        let snapshot = port.snapshot(id).map_err(|_| bad())?;
+        if snapshot.binding() != &slot.binding || snapshot.outcome() == StateOutcome::Unknown {
+            return Err(bad());
+        }
+        let record = snapshot.to_record();
+        let cursor = &record["cursor"];
+        let samples = integer(&cursor["samples"])?;
+        if integer(&cursor["revision"])? != samples {
+            return Err(bad());
+        }
+        if let Some(bar) = inputs.get(id) {
+            let expected_samples = integer(&expected[id].to_record()["samples"])?;
+            if matches!(
+                snapshot.outcome(),
+                StateOutcome::Failed | StateOutcome::Unavailable
+            ) {
+                if samples.checked_add(1) != Some(expected_samples) {
+                    return Err(bad());
+                }
+            } else if samples != expected_samples
+                || snapshot.position().as_ref() != Some(&expected[id])
+                || (!quarantined.contains_key(&slot.cluster)
+                    && (state.latest_closed(&slot.bar_type) != Some(bar.as_ref())
+                        || state.version(&slot.bar_type).to_string() != samples.to_string()))
+            {
+                return Err(bad());
+            }
+        } else if snapshot.outcome() != StateOutcome::Uninitialized || samples != 0 {
             return Err(bad());
         }
     }
@@ -239,22 +246,32 @@ fn delivery_receipts(
 }
 impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
     pub fn capture_checkpoint(&mut self) -> PipelineResult<Value> {
+        self.capture_bounded(&wire::CHECKPOINT_LIMITS)
+    }
+    fn capture_bounded(&mut self, limits: &JsonLimits) -> PipelineResult<Value> {
         if self.failed {
             return Err(PipelineError::RecoveryRequired);
         }
         self.failed = true;
-        let result = catch_unwind(AssertUnwindSafe(|| self.capture_inner()))
+        let result = catch_unwind(AssertUnwindSafe(|| self.capture_inner(limits)))
             .unwrap_or(Err(PipelineError::Shared("CHECKPOINT_PANIC")));
         if result.is_ok() {
             self.failed = false;
         }
         result
     }
-    fn capture_inner(&mut self) -> PipelineResult<Value> {
+    fn capture_inner(&mut self, limits: &JsonLimits) -> PipelineResult<Value> {
         delivery_receipts(
             &self.program,
             &self.delivery.capture_checkpoint(),
             &json!(self.delivery_receipts.values().collect::<Vec<_>>()),
+        )?;
+        input_positions(
+            &self.program,
+            &self.state,
+            &self.expected,
+            &self.last_inputs,
+            &self.quarantined,
         )?;
         positions(
             &self.program,
@@ -268,6 +285,8 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             .calculations
             .capture()
             .map_err(|_| PipelineError::Shared("CHECKPOINT_CALCULATION"))?;
+        let mut remaining = limits.max_output_bytes;
+        let port = wire::bound_component(port, limits, 1, &mut remaining)?;
         positions(
             &self.program,
             &mut self.calculations,
@@ -279,7 +298,11 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
         let managers = self
             .managers
             .iter()
-            .map(|(k, m)| Ok(json!([k, m.capture_checkpoint().map_err(|_| bad())?])))
+            .map(|(k, m)| {
+                let checkpoint = m.capture_checkpoint().map_err(|_| bad())?;
+                let checkpoint = wire::bound_component(checkpoint, limits, 3, &mut remaining)?;
+                Ok(json!([k, checkpoint]))
+            })
             .collect::<PipelineResult<Vec<_>>>()?;
         let frontiers = self
             .frontiers
@@ -301,10 +324,9 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             "calculations": port, "quarantined": self.quarantined.values().collect::<Vec<_>>(),
             "delivery_receipts":self.delivery_receipts.values().collect::<Vec<_>>()
         });
+        check_encoding_limits(&value, limits).map_err(|_| bad())?;
         value["component_bindings"] = component_bindings(&value)?;
-        if value.to_string().len() > MAX_CHECKPOINT {
-            return Err(bad());
-        }
+        check_encoding_limits(&value, limits).map_err(|_| bad())?;
         Ok(value)
     }
     pub fn restore_checkpoint(
@@ -312,17 +334,12 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
         bytes: &[u8],
         expected_digest: &str,
     ) -> PipelineResult<()> {
-        validate_digest(expected_digest)?;
-        if bytes.len() > MAX_CHECKPOINT {
-            return Err(bad());
-        }
-        let value: Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
-        if value.to_string().as_bytes() != bytes || digest(&value) != expected_digest {
-            return Err(bad());
-        }
+        let document = wire::read(bytes, expected_digest, &wire::CHECKPOINT_LIMITS)?;
         // All mutation is confined to candidates, including process creation/restoration.
-        let result = catch_unwind(AssertUnwindSafe(|| self.restore_candidate(&value)))
-            .unwrap_or(Err(PipelineError::Shared("RESTORE_PANIC")))?;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.restore_candidate(document.value())
+        }))
+        .unwrap_or(Err(PipelineError::Shared("RESTORE_PANIC")))?;
         self.chain = result.chain;
         self.managers = result.managers;
         self.state = result.state;
@@ -339,16 +356,11 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
         Ok(())
     }
     fn restore_candidate(&self, value: &Value) -> PipelineResult<Restored<C>> {
-        let (program_key, expected_program) = match value["schema_version"].as_u64() {
-            Some(2) => ("program", self.program.to_record()),
-            Some(3) => ("program_fingerprint", json!(self.program.fingerprint())),
-            _ => return Err(bad()),
-        };
         object(
             value,
             &[
                 "schema_version",
-                program_key,
+                "program_fingerprint",
                 "processed",
                 "chain",
                 "last_init_ns",
@@ -364,7 +376,25 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
                 "delivery_receipts",
             ],
         )?;
-        if value[program_key] != expected_program {
+        if value["schema_version"].as_u64() != Some(3)
+            || value["program_fingerprint"] != self.program.fingerprint()
+        {
+            return Err(bad());
+        }
+        let mut manager_records = Vec::new();
+        let mut seen = BTreeSet::new();
+        for row in array(&value["managers"])? {
+            let [id, checkpoint] = array(row)?.as_slice() else {
+                return Err(bad());
+            };
+            let id = text(id)?;
+            if !self.program.sources.contains_key(id) || !seen.insert(id) || !checkpoint.is_object()
+            {
+                return Err(bad());
+            }
+            manager_records.push((id, checkpoint));
+        }
+        if seen.len() != self.program.sources.len() {
             return Err(bad());
         }
         if value["component_bindings"] != component_bindings(value)? {
@@ -378,26 +408,6 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             Some(stamp(&value["last_init_ns"])?)
         };
         if (processed == 0) != last_init.is_none() {
-            return Err(bad());
-        }
-        let mut managers = self.program.managers()?;
-        let mut seen = std::collections::BTreeSet::new();
-        for pair in array(&value["managers"])? {
-            let pair = array(pair)?;
-            if pair.len() != 2 {
-                return Err(bad());
-            }
-            let id = text(&pair[0])?;
-            if !seen.insert(id) {
-                return Err(bad());
-            }
-            managers
-                .get_mut(id)
-                .ok_or_else(bad)?
-                .restore_checkpoint(&pair[1])
-                .map_err(|_| bad())?;
-        }
-        if seen.len() != managers.len() {
             return Err(bad());
         }
         let mut state = OnlyMarketDataState::new(
@@ -446,7 +456,7 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             {
                 return Err(bad());
             }
-            let key = json!([source, input.to_record()]).to_string();
+            let key = onlyalpha_json::compact_text(&json!([source, input.to_record()]));
             if frontiers
                 .insert(
                     key,
@@ -553,10 +563,6 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
                 return Err(bad());
             }
         }
-        let mut calculations = self
-            .calculations
-            .restore_candidate(&value["calculations"])
-            .map_err(|_| bad())?;
         let mut quarantined = BTreeMap::new();
         for row in array(&value["quarantined"])? {
             object(
@@ -596,6 +602,40 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
                 return Err(bad());
             }
         }
+        let delivery_receipts = delivery_receipts(
+            &self.program,
+            &value["delivery"],
+            &value["delivery_receipts"],
+        )?;
+        input_positions(
+            &self.program,
+            &state,
+            &expectations,
+            &last_inputs,
+            &quarantined,
+        )?;
+        let prepared_managers = manager_records
+            .into_iter()
+            .map(|(id, checkpoint)| {
+                let manager = self.managers.get(id).ok_or_else(bad)?;
+                let prepared = manager.prepare_restore(checkpoint).map_err(|_| bad())?;
+                Ok((id, prepared))
+            })
+            .collect::<PipelineResult<Vec<_>>>()?;
+        let managers = prepared_managers
+            .into_iter()
+            .map(|(id, prepared)| {
+                let manager = prepared.into_manager().map_err(|error| match error {
+                    OnlyConstructionRestoreError::Factory(_) => PipelineError::Configuration,
+                    OnlyConstructionRestoreError::Executor(_) => bad(),
+                })?;
+                Ok((id.to_owned(), manager))
+            })
+            .collect::<PipelineResult<BTreeMap<_, _>>>()?;
+        let mut calculations = self
+            .calculations
+            .restore_candidate(&value["calculations"])
+            .map_err(|_| bad())?;
         positions(
             &self.program,
             &mut calculations,
@@ -603,11 +643,6 @@ impl<C: CalculationPort, D: PreparationConsumer> MarketDataPipeline<C, D> {
             &expectations,
             &last_inputs,
             &quarantined,
-        )?;
-        let delivery_receipts = delivery_receipts(
-            &self.program,
-            &value["delivery"],
-            &value["delivery_receipts"],
         )?;
         Ok(Restored {
             chain: text(&value["chain"])?.to_owned(),

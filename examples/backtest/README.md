@@ -15,10 +15,17 @@
 
 ## 执行
 
-从仓库根目录运行，将三个参数替换为解压后的 CSV、原始规则响应的实际路径，以及对应的 UTC 采集时间。
+在仓库根目录构建 Cargo 包 `onlyalpha-market-crypto-component`。使用固定 Rust 1.99.1 的 `wasm32-unknown-unknown` 目标和 `wasm-tools 1.263.0` 的 `component new` 将 core Wasm 封装成组件。安装期望摘要取自已确认来源的组件。回测执行时校验实际文件 SHA-256、声明和 `onlyalpha:provider/market-provider@1.0.0` 的零导入类型。
 
 ```bash
-cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.csv /path/to/exchangeInfo.json 2026-11-30T04:26:09Z
+cargo build --locked --release --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component
+wasm-tools component new --debug-names=false target/wasm32-unknown-unknown/release/onlyalpha_market_crypto_component.wasm -o /path/to/market-crypto.wasm
+wasm-tools component wit /path/to/market-crypto.wasm
+cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.csv /path/to/exchangeInfo.json 2026-11-30T04:26:09Z /path/to/market-crypto.wasm <已确认的组件SHA-256>
 ```
 
-示例宿主为本地可执行文件安装一个静态双均线入口，以冻结定义的内容指纹作为本地策略修订。示例输出成交笔数、期末现金、策略资金簇权益和累计费用，以及运行绑定与执行绑定。使用相同的可执行文件、两个原始输入和采集时间可离线重跑，并比较输出中的绑定与结果。
+示例宿主为本地可执行文件安装一个静态双均线入口，以冻结定义的内容指纹作为本地策略修订。回测执行绑定保留现货规则快照、实际组件摘要及组件燃料上限。示例输出首笔成交、成交笔数、期末现金、策略资金簇权益和累计费用。使用同一可执行文件、实际组件、两个原件和采集时间可离线重跑，并比较绑定和结果。
+
+[离线回放专项](tests/wasm_replay.rs)调用本例的实际可执行文件，并比较重复运行的成交、费用和资金结果。
+
+专项通过 `ONLYALPHA_BACKTEST_MARKET_SHA256` 读取已确认的 Crypto 组件摘要，另通过 `ONLYALPHA_BACKTEST_RULES_SHA256` 读取规则原件摘要。两个值均由装配方从本次冻结的输入清单提供。

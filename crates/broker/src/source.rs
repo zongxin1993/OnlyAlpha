@@ -11,15 +11,6 @@ use onlyalpha_domain::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// 检查绑定来源介质保存的规范 JSON 原文，返回该原文的解析值。
-pub fn decode_source_json(raw: &str) -> Result<Value, Error> {
-    let parsed: Value = serde_json::from_str(raw)?;
-    if raw.as_bytes() != serde_json::to_vec(&parsed)?.as_slice() {
-        return Err(err("BROKER_SOURCE_NONCANONICAL_JSON"));
-    }
-    Ok(parsed)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryPhase {
     Discovery,
@@ -306,7 +297,7 @@ impl SourceHistory {
             let through = &now - BigInt::from(1);
             if self.closure.is_none() && &through >= boundary && &visible_at <= visible {
                 self.closure = Some(
-                    json!({"schema_version":1,"source_binding":self.binding,"sequence":sequence,"hash":actual,"visible_at_ns":serde_json::from_str::<Value>(&visible_at.to_string())?,"clock_ns":serde_json::from_str::<Value>(&now.to_string())?,"economic_through_ns":serde_json::from_str::<Value>(&through.to_string())?}),
+                    json!({"schema_version":1,"source_binding":self.binding,"sequence":sequence,"hash":actual,"visible_at_ns":visible_at.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"clock_ns":now.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"economic_through_ns":through.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling")}),
                 );
             }
         }
@@ -385,7 +376,7 @@ impl SourceTimeline {
         self.base.accept_step(step, facts.iter().cloned().map(Ok))?;
         let now = self.base.now.clone();
         let visible = self.base.visible_at.clone();
-        self.prefixes.entry(now.clone()).or_insert_with(||json!({"schema_version":1,"source_binding":self.base.binding,"sequence":sequence,"hash":self.base.head,"visible_at_ns":serde_json::from_str::<Value>(&visible.to_string()).expect("validated integer"),"clock_ns":serde_json::from_str::<Value>(&now.to_string()).expect("validated integer"),"economic_through_ns":serde_json::from_str::<Value>(&(&now-BigInt::from(1)).to_string()).expect("validated integer")}));
+        self.prefixes.entry(now.clone()).or_insert_with(||json!({"schema_version":1,"source_binding":self.base.binding,"sequence":sequence,"hash":self.base.head,"visible_at_ns":visible.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"clock_ns":now.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"economic_through_ns":(&now-BigInt::from(1)).to_string().parse::<onlyalpha_json::Number>().expect("validated integer")}));
         for (fact, _) in facts {
             if fact.record()["kind"] == "TRADE"
                 && self

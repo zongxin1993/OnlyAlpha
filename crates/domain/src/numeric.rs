@@ -47,9 +47,13 @@ impl OnlyDecimal {
         (scale <= max_scale && digits <= precision).then(|| normalized.to_plain_string())
     }
     fn result(number: BigDecimal, negative_zero: bool) -> Result<Self, OnlyDomainError> {
-        let (coefficient, scale) = number.as_bigint_and_exponent();
-        let adjusted = coefficient.abs().to_str_radix(10).len() as i64 - scale - 1;
-        if !(-MAX_EMAX..=-MIN_ETINY).contains(&scale) || adjusted > MAX_EMAX {
+        let (coefficient, scale) = number.as_bigint_and_scale();
+        if !(-MAX_EMAX..=-MIN_ETINY).contains(&scale) {
+            return Err(invalid("decimal result outside the canonical range"));
+        }
+        let digits = coefficient.magnitude().to_str_radix(10).len() as i128;
+        let adjusted = digits - i128::from(scale) - 1;
+        if adjusted > i128::from(MAX_EMAX) {
             return Err(invalid("decimal result outside the canonical range"));
         }
         Ok(Self {

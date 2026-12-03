@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:onlyalpha:json:factor-group:1",
+  "type": "object",
+  "required": ["factor_set", "factor_set_version", "group", "precision", "members", "parameters", "definitions"],
+  "additionalProperties": false,
+  "properties": {
+    "factor_set": {"type": "string"},
+    "factor_set_version": {"type": "string"},
+    "group": {"type": "string"},
+    "precision": {"type": "string"},
+    "members": {"type": "array", "items": {"type": "string"}, "minItems": 2, "uniqueItems": true},
+    "parameters": {"type": "object"},
+    "definitions": {"type": "object"},
+    "imports": {"$ref": "urn:onlyalpha:json:factor-asset:1#/$defs/imports"}
+  },
+  "if": {"required": ["imports"]},
+  "then": {
+    "properties": {
+      "parameters": {"$ref": "urn:onlyalpha:json:factor-asset:1#/$defs/parameters"},
+      "definitions": {"$ref": "urn:onlyalpha:json:factor-asset:1#/$defs/definitions"}
+    }
+  },
+  "else": {
+    "properties": {
+      "parameters": {
+        "additionalProperties": {
+          "type": "object",
+          "required": ["type", "minimum", "default"],
+          "additionalProperties": false,
+          "properties": {
+            "type": {"type": "string"},
+            "minimum": {"$ref": "urn:onlyalpha:json:factor-asset:1#/$defs/parameter_value"},
+            "default": {"$ref": "urn:onlyalpha:json:factor-asset:1#/$defs/parameter_value"}
+          }
+        }
+      },
+      "definitions": {"additionalProperties": {"type": "string"}}
+    }
+  }
+}

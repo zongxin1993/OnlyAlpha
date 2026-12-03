@@ -15,4 +15,9 @@ onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-runtime = { path = "../../crates/runtime" }
 onlyalpha-strategy = { path = "../../crates/strategy" }
 onlyalpha-data-source-binance = { path = "../../plugs/onlyalpha-data-source-binance" }
-onlyalpha-market-crypto = { path = "../../plugs/onlyalpha-market-crypto" }
+onlyalpha-fee = { path = "../../crates/fee" }
+onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+
+[dev-dependencies]
+wit-component = { version = "=0.263.0", default-features = false }

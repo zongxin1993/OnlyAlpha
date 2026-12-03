@@ -82,8 +82,8 @@ fn generated_money_json_round_trips_preserve_exact_decimal_and_currency() {
         );
         let currency = OnlyCurrency::new("CNY", 6, OnlyCurrencyType::Fiat).expect(&context);
         let value = OnlyMoney::new(amount.parse().expect(&context), currency).expect(&context);
-        let wire = value.to_json().expect(&context);
-        let restored = OnlyMoney::from_json(&wire).expect(&context);
+        let record = value.to_record();
+        let restored = OnlyMoney::from_record(&record).expect(&context);
         assert_eq!(restored, value, "{context}");
         // The accessor is statically an exact financial Decimal, never binary64.
         let _: &onlyalpha_domain::numeric::OnlyDecimal = restored.amount();

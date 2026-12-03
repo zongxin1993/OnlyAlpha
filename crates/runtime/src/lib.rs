@@ -13,7 +13,7 @@ pub mod trading;
 
 use onlyalpha_calculation::factor_expr::BoundFactorGroup;
 use onlyalpha_domain::identifiers::OnlyInstrumentId;
-use onlyalpha_execution::Error;
+pub use onlyalpha_execution::Error;
 pub use research::{
     Cohort, ComparisonRef, FactorReport, ResearchComparison, ResearchEngine, ResearchPanel,
     ResearchPlan, ResearchReport, ResearchSeries, SeriesStatistics, StatisticRow, StatisticStatus,
@@ -23,9 +23,9 @@ pub use session::{
     AppliedEvent, CompletedSession, RunBinding, RunConfiguration, Session, TradingInput,
 };
 pub use trading::{
-    BarOutcome, EventOutcome, ExecutionPort, MarketBar, NamedFactorExpr, StrategyDecision,
-    StrategyPort, TradingCheckpointPosition, TradingEngine, TradingEvent, TradingEventPort,
-    TradingRunError, TradingTask,
+    BarOutcome, EventOutcome, ExecutionPort, MarketBar, MarketSourcePosition, NamedFactorExpr,
+    StrategyDecision, StrategyPort, Submission, TradingCheckpointPosition, TradingEngine,
+    TradingEvent, TradingEventPort, TradingRunError, TradingRunState, TradingTask,
 };
 
 /// 量化计算与交易语义的统一门面。研究与本机事件主循环共用同一份已编译因子定义，

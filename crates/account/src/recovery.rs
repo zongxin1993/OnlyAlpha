@@ -3,6 +3,7 @@ use crate::{
     manager::{command_aliases, command_semantic, position_trade_record},
     model::*,
 };
+use onlyalpha_json::{compact_bytes, compact_len, parse_record, validate_record};
 use serde_json::{Map, Value, json};
 use std::{
     borrow::Cow,
@@ -25,10 +26,8 @@ pub(crate) fn check_expanded_size(
 ) -> Result<(), Error> {
     // The empty array already contributes both brackets. journal_bytes adds
     // exact canonical command bytes and only the intervening commas.
-    let envelope = serde_json::to_vec(
-        &json!({"schema_version":4,"config":config,"journal":[],"state":state}),
-    )?
-    .len();
+    let envelope =
+        compact_len(&json!({"schema_version":4,"config":config,"journal":[],"state":state}));
     envelope
         .checked_add(journal_bytes)
         .filter(|size| *size <= MAX_CHECKPOINT)
@@ -55,7 +54,7 @@ fn validate_dictionary(value: &Value) -> Result<(), Error> {
     let mut sizes = BTreeMap::new();
     for (reference, position) in positions {
         fingerprint(&json!(reference))?;
-        let bytes = serde_json::to_vec(position)?;
+        let bytes = compact_bytes(position);
         if digest(&bytes) != *reference {
             return Err(err("ACCOUNT_CHECKPOINT_POSITION_DIGEST"));
         }
@@ -67,7 +66,7 @@ fn validate_dictionary(value: &Value) -> Result<(), Error> {
     let mut used = BTreeSet::new();
     let mut expanded = 0_usize;
     for (index, command) in journal.iter().enumerate() {
-        let mut size = serde_json::to_vec(command)?.len();
+        let mut size = compact_len(command);
         if command["op"] == "VALUATION" {
             let payload = row(&command["payload"], &["intent", "position_ref"])?;
             fingerprint(&payload["position_ref"])?;
@@ -191,7 +190,7 @@ impl Manager {
             5 => self.checkpoint5()?,
             _ => return Err(err("COMPONENT_CHECKPOINT_SCHEMA")),
         };
-        let bytes = serde_json::to_vec(&value)?;
+        let bytes = compact_bytes(&value);
         let fingerprint = digest(&bytes);
         let checkpoint = Arc::new(CachedCheckpoint {
             bytes,
@@ -222,14 +221,7 @@ impl Manager {
         expected: &str,
         final_snapshot: &Value,
     ) -> Result<Vec<(Cow<'a, Value>, String)>, Error> {
-        let bytes = serde_json::to_vec(checkpoint)?;
-        if bytes.len() > MAX_CHECKPOINT {
-            return Err(err("ACCOUNT_CHECKPOINT_BOUND"));
-        }
-        if digest(&bytes) != expected {
-            return Err(err("ACCOUNT_CHECKPOINT_DIGEST"));
-        }
-        self.check_checkpoint_record(checkpoint)?;
+        self.verify_record(checkpoint, expected, MAX_CHECKPOINT)?;
         let state = &checkpoint["state"];
         let template = self.state();
         let state_fields = state
@@ -268,7 +260,10 @@ impl Manager {
             if !aliases.is_empty() {
                 let fingerprint = json!(command_semantic(&normalized)?);
                 for alias in aliases {
-                    if semantic.insert(alias, fingerprint.clone()).is_some() {
+                    if semantic
+                        .insert(semantic_key_text(&alias), fingerprint.clone())
+                        .is_some()
+                    {
                         return Err(err("ACCOUNT_CHECKPOINT_SEMANTIC"));
                     }
                 }
@@ -309,12 +304,41 @@ impl Manager {
         if digest(bytes) != expected {
             return Err(err("ACCOUNT_CHECKPOINT_DIGEST"));
         }
-        let value: Value = serde_json::from_slice(bytes)?;
-        if serde_json::to_vec(&value)? != bytes {
+        let value = parse_record(bytes, bytes.len())
+            .map_err(|_| err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
+        if compact_bytes(&value) != bytes {
             return Err(err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"));
         }
         self.check_checkpoint_record(&value)?;
         Ok(value)
+    }
+    fn verify_record(&self, value: &Value, expected: &str, max_bytes: usize) -> Result<(), Error> {
+        fingerprint(&json!(expected))?;
+        validate_record(value).map_err(|_| err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
+        let bytes = compact_bytes(value);
+        if bytes.len() > max_bytes {
+            return Err(err("ACCOUNT_CHECKPOINT_BOUND"));
+        }
+        if digest(&bytes) != expected {
+            return Err(err("ACCOUNT_CHECKPOINT_DIGEST"));
+        }
+        self.check_checkpoint_record(value)
+    }
+    /// Replays an already decoded checkpoint, checking its caller-held fingerprint.
+    pub fn restore_record(&mut self, value: &Value, expected: &str) -> Result<(), Error> {
+        self.verify_record(value, expected, usize::MAX)?;
+        self.restore_checked_record(value, None)
+    }
+    /// Replays an already decoded checkpoint with its Position and frozen-source proof.
+    pub fn restore_record_with_funding(
+        &mut self,
+        value: &Value,
+        expected: &str,
+        position: &onlyalpha_position::Manager,
+        cut: &onlyalpha_position::MarketSourceCut,
+    ) -> Result<(), Error> {
+        self.verify_record(value, expected, usize::MAX)?;
+        self.restore_checked_record(value, Some((position, cut)))
     }
     pub fn restore(&mut self, bytes: &[u8], expected: &str) -> Result<(), Error> {
         self.restore_context(bytes, expected, None)
@@ -339,13 +363,22 @@ impl Manager {
         )>,
     ) -> Result<(), Error> {
         let value = self.checked_checkpoint(bytes, expected)?;
-        let record = &value;
+        self.restore_checked_record(&value, context)
+    }
+    fn restore_checked_record(
+        &mut self,
+        record: &Value,
+        context: Option<(
+            &onlyalpha_position::Manager,
+            &onlyalpha_position::MarketSourceCut,
+        )>,
+    ) -> Result<(), Error> {
         let journal = record["journal"]
             .as_array()
             .ok_or_else(|| err("ACCOUNT_CHECKPOINT_JOURNAL"))?;
         let mut candidate = self.fresh()?;
         for encoded in journal {
-            let command = expand_command(self.checkpoint_version, &value, encoded)?;
+            let command = expand_command(self.checkpoint_version, record, encoded)?;
             let before = candidate.state.journal.len();
             let input = command.as_ref();
             if candidate.state.perpetual
@@ -391,7 +424,7 @@ impl Manager {
                         .map(std::sync::Arc::as_ref)
                         .collect::<Vec<_>>(),
                 )? != record["journal"])
-            || (self.checkpoint_version == 5 && candidate.checkpoint()?.0 != bytes)
+            || (self.checkpoint_version == 5 && candidate.checkpoint_record()?.0.as_ref() != record)
         {
             return Err(err("ACCOUNT_CHECKPOINT_STATE"));
         }
@@ -401,8 +434,20 @@ impl Manager {
     /// Extend only this exact canonical journal. This is not arbitrary cold
     /// recovery or a Runtime/source grant; a changed prefix never falls back.
     pub fn restore_exact_extension(&mut self, bytes: &[u8], expected: &str) -> Result<(), Error> {
-        let value = self.checked_checkpoint(bytes, expected)?;
-        let journal = value["journal"]
+        let record = self.checked_checkpoint(bytes, expected)?;
+        self.extend_checked_record(&record, expected)
+    }
+    /// Extends only the exact prefix of an already decoded checkpoint.
+    pub fn restore_record_extension(
+        &mut self,
+        record: &Value,
+        expected: &str,
+    ) -> Result<(), Error> {
+        self.verify_record(record, expected, usize::MAX)?;
+        self.extend_checked_record(record, expected)
+    }
+    fn extend_checked_record(&mut self, record: &Value, expected: &str) -> Result<(), Error> {
+        let journal = record["journal"]
             .as_array()
             .ok_or_else(|| err("ACCOUNT_CHECKPOINT_JOURNAL"))?;
         let prefix = self.state.journal.len();
@@ -410,13 +455,13 @@ impl Manager {
             return Err(err("ACCOUNT_CHECKPOINT_PREFIX"));
         }
         for (encoded, original) in journal.iter().zip(&self.state.journal) {
-            if !original_command_matches(self.checkpoint_version, &value, encoded, original)? {
+            if !original_command_matches(self.checkpoint_version, record, encoded, original)? {
                 return Err(err("ACCOUNT_CHECKPOINT_PREFIX"));
             }
         }
         let mut candidate = self.clone();
         for encoded in &journal[prefix..] {
-            let command = expand_command(self.checkpoint_version, &value, encoded)?;
+            let command = expand_command(self.checkpoint_version, record, encoded)?;
             let before = candidate.state.journal.len();
             let input = command.as_ref();
             if candidate.state.perpetual
@@ -433,8 +478,8 @@ impl Manager {
                 return Err(err("ACCOUNT_REPLAY_RECEIPT"));
             }
         }
-        let actual = candidate.checkpoint()?;
-        if actual.0 != bytes || actual.1 != expected {
+        let (actual, fingerprint) = candidate.checkpoint_record()?;
+        if actual.as_ref() != record || fingerprint != expected {
             return Err(err("ACCOUNT_CHECKPOINT_STATE"));
         }
         *self = candidate;

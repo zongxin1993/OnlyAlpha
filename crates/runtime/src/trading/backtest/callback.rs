@@ -681,7 +681,11 @@ impl ExecutionPort for FactorReplay {
     fn account(&self, _: &OnlyTimestamp) -> Result<ReadonlyAccountState, Error> {
         Err(err("CALLBACK_FACTOR_REPLAY"))
     }
-    fn submit(&mut self, _: &OrderIntent, _: &OnlyTimestamp) -> Result<Vec<Value>, Error> {
+    fn submit(
+        &mut self,
+        _: &OrderIntent,
+        _: &OnlyTimestamp,
+    ) -> Result<crate::trading::Submission, Error> {
         Err(err("CALLBACK_FACTOR_REPLAY"))
     }
     fn observe_venue(&mut self, _: &Fact) -> Result<(), Error> {
