@@ -14,9 +14,9 @@ const LOOKUP_RESULT: &str = "lookup-result-v1";
 const REFERENCE: &str = "reference-v1";
 const DAY_QUERIES: &str = "day-queries-v1";
 const REPLAY_DAY: &str = "replay-day-v1";
-const LOOKUP: &str = "onlyalpha:source-verifier/lookup@1.0.0";
-const REFERENCE_GROUP: &str = "onlyalpha:source-verifier/reference@1.0.0";
-const DAY: &str = "onlyalpha:source-verifier/daily@1.0.0";
+const LOOKUP: &str = "onlyalpha:provider/source-lookup-verification@1.0.0";
+const REFERENCE_GROUP: &str = "onlyalpha:provider/source-reference-verification@1.0.0";
+const DAY: &str = "onlyalpha:provider/source-daily-verification@1.0.0";
 
 #[derive(ComponentType, Lower)]
 #[component(variant)]

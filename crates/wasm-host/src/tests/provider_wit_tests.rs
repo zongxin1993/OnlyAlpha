@@ -14,7 +14,7 @@ fn provider_worlds_link_only_their_named_interfaces() {
     let (resolve, package) = contract();
     let package = &resolve.packages[package];
     assert_eq!(package.name.to_string(), "onlyalpha:provider@1.0.0");
-    assert_eq!(package.worlds.len(), 3);
+    assert_eq!(package.worlds.len(), 6);
     let authority = package.interfaces["authority"];
     let resources: BTreeSet<_> = resolve.interfaces[authority]
         .types
@@ -38,6 +38,13 @@ fn provider_worlds_link_only_their_named_interfaces() {
         ("market-provider", "market", false),
         ("data-source-provider", "source", true),
         ("broker-provider", "broker", true),
+        ("source-lookup-verifier", "source-lookup-verification", false),
+        (
+            "source-reference-verifier",
+            "source-reference-verification",
+            false,
+        ),
+        ("source-daily-verifier", "source-daily-verification", false),
     ] {
         let world = &resolve.worlds[package.worlds[world_name]];
         assert_eq!(
@@ -52,10 +59,22 @@ fn provider_worlds_link_only_their_named_interfaces() {
             ));
         }
         assert_eq!(world.exports.len(), 1, "{world_name}");
+        let interface = package.interfaces[exported];
         assert!(matches!(
             world.exports.values().next(),
-            Some(WorldItem::Interface { id, .. }) if *id == package.interfaces[exported]
+            Some(WorldItem::Interface { id, .. }) if *id == interface
         ));
+        if world_name.ends_with("-verifier") {
+            assert!(
+                resolve.interfaces[interface].types.values().all(|id| {
+                    !matches!(
+                        resolve.types[*id].kind,
+                        TypeDefKind::Resource | TypeDefKind::Handle(_)
+                    )
+                }),
+                "{world_name}"
+            );
+        }
     }
 }
 

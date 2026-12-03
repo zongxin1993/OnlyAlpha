@@ -30,7 +30,7 @@
 - 策略冻结工件验证（[src/manager.rs](src/manager.rs)）：`WasmPluginManager` 实现策略库的 `ArtifactVerifier`。首次验证使用管理器默认预算，复核使用原绑定中的完整预算并核对宿主执行契约版本。两者走同一回调装载校验，返回实际通过校验的 `CallbackExecutionBinding`。
 - 热插拔生命周期管理（[src/manager.rs](src/manager.rs)）：`WasmPluginManager`、`LoadedPluginSummary`、`UnloadReceipt`。
 - `WasmPluginManager::load_source` 和 `load_broker` 按 [WIT v3](../../contracts/wasm/v3/authority.wit) 和冻结装配信息检查实际组件，再发布会话。`source_plugin` 提供 Source 操作、持久 Recorder 和日线证据读取入口。`io` 定义有限队列、绝对截止时间、类型化运输请求和驱动端口。[Source 会话](src/source_plugin.rs) · [运输边界](src/io.rs)
-- `SourceInstallation::verifier_sha256` 绑定独立核验工件，由 `load_source` 接收实际工件。查询、Reference 与日线回放在缺少对应核验入口时拒绝。`WasmSourceSession::bind_daily_evidence` 从已装载会话生成持久化关联，绑定原安装的路由和凭证版本、日线请求与已确认批次。回放经 `DailyEvidence` 从原拥有者一次读回完整证据。[Source 核验接口](../../contracts/wasm/source-verifier-v1/world.wit)
+- `SourceInstallation::verifier_sha256` 绑定独立核验工件，由 `load_source` 接收实际工件。查询、Reference 与日线回放各有零导入 world，缺少对应核验入口时拒绝。`WasmSourceSession::bind_daily_evidence` 从已装载会话生成持久化关联，绑定原安装的路由和凭证版本、日线请求与已确认批次。回放经 `DailyEvidence` 从原拥有者一次读回完整证据。[Source 核验接口](../../contracts/wasm/v3/source-verifier.wit)
 - Broker 会话经 `gateway` 接到原 Journal、观察存储和授权端口。用 `LiveExecution::verified_gateway_parts` 取得 `drive_pending` 所需的 Runtime 读取端和 Gateway。`read`、`poll_subscription`、`synchronize` 和 `reconcile` 分别处理查询、推送、同步与对账。读操作交付前的授权同时核对实际运输请求和本次查询、订阅或原命令。实际签名发送接收 `CheckedTrade`，它绑定完整已核验的请求和原派发记录。[Broker 会话](src/broker_plugin.rs) · [宿主契约](../../docs/plugin-wit-host-contract.md)
 
 所有沙箱、契约、认证与绑定错误均通过 `Error` 以 Fail-Closed 语义返回，不触发宿主进程 panic 或状态污染。

@@ -2,7 +2,7 @@ use super::*;
 use wit::OperationResult;
 
 fn verifier(case: &str, wire: &Value, raw: Option<(&[u8], &Value)>, empty: &Value) -> Vec<u8> {
-    source_verifier_fixture("lookup-verifier", |name, function, image, resolve| {
+    source_verifier_fixture("source-lookup-verifier", |name, function, image, resolve| {
         let args = image
             .layout
             .field_offsets(function.params.iter().map(|parameter| &parameter.ty));
@@ -254,6 +254,62 @@ fn instruments_and_historical_securities_require_actual_responses_even_for_empty
 }
 
 #[test]
+fn source_verifier_loading_checks_export_identity_imports_and_artifact_separation() {
+    fn lookup_component(resolve: &Resolve, package: wit_parser::PackageId) -> Vec<u8> {
+        let world = resolve.packages[package].worlds["source-lookup-verifier"];
+        let mut module = wit_component::dummy_module(resolve, world, ABI);
+        embed_component_metadata(&mut module, resolve, world, StringEncoding::UTF8, true).unwrap();
+        ComponentEncoder::default()
+            .module(&module)
+            .unwrap()
+            .validate(true)
+            .encode()
+            .unwrap()
+    }
+
+    let load = |bytes: &[u8]| {
+        try_load_source_fixture(
+            FixtureKind::Quotes,
+            &[],
+            None,
+            Some(bytes),
+            Some(crate::sha256_hex(bytes)),
+        )
+    };
+    let (mut resolve, package) = contract();
+    assert!(load(&lookup_component(&resolve, package)).is_ok());
+
+    let lookup = resolve.packages[package].worlds["source-lookup-verifier"];
+    let provider = resolve.packages[package].worlds["data-source-provider"];
+    resolve.worlds[lookup].imports = resolve.worlds[provider].imports.clone();
+    let imports_authority = lookup_component(&resolve, package);
+
+    let old_wit = SOURCE_VERIFIER_WIT
+        .replace("onlyalpha:provider@1.0.0", "onlyalpha:source-verifier@1.0.0")
+        .replace("source-lookup-verification", "lookup");
+    let mut old = Resolve::default();
+    let old_package = old.push_str("old-source-verifier.wit", &old_wit).unwrap();
+    let old_exports = lookup_component(&old, old_package);
+    for invalid in [&imports_authority, &old_exports] {
+        let error = load(invalid).err().expect("component must be rejected");
+        assert!(
+            matches!(&error, crate::Error::InvalidArtifact(detail)
+                if detail == "invalid independent Source verifier v1 exports"),
+            "{error}"
+        );
+    }
+    let execution_artifact = artifact(FixtureKind::Quotes, &[], None);
+    let error = load(&execution_artifact)
+        .err()
+        .expect("the execution artifact cannot verify itself");
+    assert!(
+        matches!(&error, crate::Error::GuestError { code, .. }
+            if code == "WASM_SOURCE_VERIFIER_ARTIFACT"),
+        "{error}"
+    );
+}
+
+#[test]
 fn lookup_expires_after_independent_verification_and_before_driver_handoff() {
     struct FuelClock<'a> {
         manager: &'a WasmPluginManager,
@@ -278,7 +334,7 @@ fn lookup_expires_after_independent_verification_and_before_driver_handoff() {
         }
     }
 
-    let verify = source_verifier_fixture("lookup-verifier", |name, function, image, _| {
+    let verify = source_verifier_fixture("source-lookup-verifier", |name, function, image, _| {
         let result = function.result.unwrap();
         if name == "lookup-next-v1" {
             let wire = image.put(

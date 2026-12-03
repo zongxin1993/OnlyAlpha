@@ -416,13 +416,7 @@ fn source_verifier_fixture(
     world_name: &str,
     mut body: impl FnMut(&str, &wit_parser::Function, &mut Image<'_>, &wit_parser::Resolve) -> String,
 ) -> Vec<u8> {
-    let (mut resolve, _) = contract();
-    let mut sources = wit_parser::SourceMap::default();
-    sources.push(
-        std::path::Path::new("source-verifier.wit"),
-        include_str!("../../../../contracts/wasm/source-verifier-v1/world.wit"),
-    );
-    let package = resolve.push_group(sources.parse().unwrap()).unwrap();
+    let (resolve, package) = contract();
     let world = resolve.packages[package].worlds[world_name];
     let mut module = String::from("(module\n");
     module.push_str(&memory(
