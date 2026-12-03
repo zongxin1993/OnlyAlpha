@@ -1,5 +1,7 @@
 # OnlyEngine 设计
 
+本文记录已退役的 Python OnlyEngine 设计。现行 Rust 交易入口见 [Runtime](../crates/runtime/README.md)，产品接口状态见[产品传输契约](architecture/product-transport-contracts.md)。
+
 ## 1. 职责
 
 `OnlyEngine` 负责：
@@ -68,7 +70,7 @@ pause_cluster(...)
 resume_cluster(...)
 ```
 
-Backtest 历史回放中途加入/卸载 Cluster 在首阶段返回结构化“不支持当前 Runtime 阶段”；API、状态门禁、失败回滚与资源释放已存在。
+原 Backtest 设计对历史回放中途加入或卸载 Cluster 返回结构化“不支持当前 Runtime 阶段”，并规定状态门禁、失败回滚和资源释放。
 
 ## 4. 禁止职责
 

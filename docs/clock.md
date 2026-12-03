@@ -85,9 +85,7 @@ Research Job / Plan 定义，可以复用纯时间原语，但不得为满足 Tr
 
 ## 10. Rust module and capability boundary
 
-Rust Clock is an independent `crates/clock/` library (package `onlyalpha-clock`), with Clock -> Domain as its
-sole local dependency. Domain retains immutable time/interval semantics. The existing `core/` Predicate crate is a separate
-responsibility. Source/dependency-closure builds and explicit guards reject reverse imports and hidden inputs.
+Rust Clock is an independent `crates/clock/` library (package `onlyalpha-clock`) and depends locally on Domain. Domain retains immutable time/interval semantics. The [unit test entry](../scripts/unit_tests.py) checks declared workspace dependencies.
 
 The Rust scheduler and virtual driver receive explicit exact integer instants and controls; only `native.rs` reads OS time,
 waits or creates a scheduler worker. Virtual callbacks receive `VirtualClockContext`, whose private owner reference cannot be

@@ -1,6 +1,6 @@
 # 回测入口与历史 Engine 设计
 
-现行入口为 `OnlyAlphaRuntime::backtest`。冻结行情、开盘成交、完成与恢复见 [Rust 回测契约](rust-backtest-replay.md)，结果成员与正式发布见[回测结果契约](backtest_result.md)。原 Backend 退役期间，产品 Web 和 API 的回测操作暂停。
+冻结策略回调的回测入口为 `OnlyAlphaRuntime::backtest_callback`，自行装配因子、策略和执行端口时使用 `OnlyAlphaRuntime::backtest_with_ports`。冻结行情、开盘成交、完成与恢复见 [Rust 回测契约](rust-backtest-replay.md)，结果成员与正式发布见[回测结果契约](backtest_result.md)。原 Backend 退役期间，产品 Web 和 API 的回测操作暂停。
 
 ## 历史 Engine 设计
 
@@ -50,7 +50,7 @@ available Allocation.
 
 ## Result
 
-`OnlyBacktestResult` implements the common `OnlyRuntimeResult` view. The current Python serializer (schema4) separates Account-authoritative
+`OnlyBacktestResult` implemented the common `OnlyRuntimeResult` view. The former Python serializer (schema4) separated Account-authoritative
 `runtime_performance` from every Ledger-authoritative `cluster_performance`. It also contains the full Account and Cluster
 equity timelines, one `final_account`, final Position/Allocation/Ledger snapshots, committed facts, structured diagnostics,
 final Runtime/Ledger reconciliation and stable fingerprints. The ambiguous `performance` and `final_accounts` fields were

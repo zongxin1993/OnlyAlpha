@@ -12,7 +12,7 @@ python3 scripts/unit_tests.py
 
 脚本从 Cargo 工作区选取 `crates/` 和 `plugs/` 下的 Rust 库，只运行 Cargo `--lib` 测试目标。测试由库内 Rust 模块挂载，无需启动应用或数据库。Cargo 集成目标、文档测试及默认忽略的测试仍由各自的专项入口运行。
 [持续 CI](../.github/workflows/quality.yml) 中唯一的测试作业运行这个脚本。
-OpenAPI 与 Gateway 的正式协议及其兼容性要求按各自契约治理。
+原 Gateway v1 协议及其验证入口已按 [ADR 0153](adr/0153-retire-gateway-v1.md)清退。现行插件契约以版本化 WIT 为准。
 当前阶段在可用宿主机上原生运行上述库单元测试，记录实际验证平台。
 
 ## 功能测试与专项验证
@@ -31,14 +31,11 @@ Golden Evidence 治理（永久规则）：Golden Snapshot、已认证 Canonical
 证明使用，其输出不得在未附 re-certification 记录的情况下提交；任何 lane 或 CI 工作流都不得自动
 调用重生成脚本。
 
-MiniQMT 冻结数据位于 `test-data/miniqmt/cn_a_share_v1/`。第一版只承诺未复权历史日 Bar；历史 ST、停牌和 effective
-reference 明确缺失。离线 Reader 校验文件指纹后，经标准 MarketData Inbound/Pipeline 进入 `OnlyEngine`，不导入
-`xtquant`、不访问网络。原采集命令随 SDK adapter 一并下线；不得重采集覆盖既有冻结文件、改变原 provider
-身份或借移除 adapter 删除已存在 Evidence。
+MiniQMT 冻结数据位于 [test-data/miniqmt/cn_a_share_v1](../test-data/miniqmt/cn_a_share_v1/)。第一版只承诺未复权历史日 Bar，缺少历史 ST、停牌和有效参考数据。原采集、离线 Reader 和 OnlyEngine 接线已退役。不得重采集覆盖既有冻结文件、改变原 provider 身份或删除已存在的 Evidence。
 
 真实订单仍受独立人工授权边界约束。
 
-以下是具体组件的覆盖要求；历史目录与命令不定义新的测试分类或运行入口。
+以下保留具体组件的覆盖要求及原产品验收场景。当前 Rust 文件和入口按各库维护，原产品场景等待恢复正式验证环境。
 
 ## Product-style backtest acceptance
 
@@ -115,44 +112,37 @@ Rust 库的内部不变量用模块自测验证；经公开接口可观察的行
 
 ## 7. 时间模型测试
 
-`tests/time_model` 固定覆盖 naive 拒绝、UTC 同瞬间、纳秒单位、IANA 时区、Venue 引用、
+[Domain 时间测试](../crates/domain/tests/time_domain.rs)和[日历测试](../crates/domain/tests/calendar_domain.rs)是现行库功能测试。时间模型的覆盖要求包括 naive 拒绝、UTC 同瞬间、纳秒单位、IANA 时区、Venue 引用、
 A 股午休、中国期货跨午夜夜盘、美股冬夏 DST、不存在/重复本地时间、提前收盘、Bar
 `[start,end)`、历史 Calendar、Event/Domain 序列化、UTC/MARKET/USER_LOCAL 显示、
-旧数据迁移和不同进程 `TZ` 的确定性。CI 应至少在 `UTC`、`Asia/Shanghai`、
-`America/New_York` 环境运行关键测试；测试本身不得依赖机器本地时区。
+旧数据和不同进程 `TZ` 的确定性。恢复时区矩阵专项时覆盖 `UTC`、`Asia/Shanghai` 和
+`America/New_York`；测试本身不得依赖机器本地时区。
 
 ## 8. Clock 测试
 
-`tests/clock` 固定覆盖 Unix 纳秒转换和精度边界、Virtual/Backtest 单调推进、Timer deadline/sequence
-顺序、100 次确定性重放、周期与取消、callback 重入和异常、Live 单调等待/单调读取/单 scheduler
-thread/关闭，以及 Cluster 无推进权限。核心源码的直接系统时间读取由 AST 测试限制到
-`core/clock.py` 白名单；测试不得使用长 sleep。
+[Clock 功能测试](../crates/clock/tests/)按虚拟时钟、调度器、恢复和原生时钟组织。覆盖要求包括 Unix 纳秒精度、单调推进、Timer deadline/sequence 顺序、确定性重放、周期与取消、回调异常和关闭。测试不得使用长 sleep。
 
 ## 9. Event 与 MarketData Pipeline 测试
 
-`tests/event` 覆盖强类型/纳秒 Event、Scope、FIFO、Subscription、显式 handler priority、满载策略、异常和
-关闭。`tests/market_data` 覆盖默认/显式主周期、1m→3m/5m/15m Calendar 聚合、午休 Session 锚定、缺失和
-不完整窗口、Cache/version、Required/Optional Indicator barrier、Snapshot 不可变与 closed-only、每时间片
-单次回调、多 Cluster 共享/隔离、Backtest 与目标 Sim/Live 同语义和序列化 Event 重放。SIM realtime Virtual Broker
-normal path、continuity 与 durable recovery 由独立 integration/recovery tests 证明。
+[Event](../crates/event/tests/) 与 [Market Data](../crates/market-data/tests/) 各自维护 Rust 库功能测试。覆盖要求包括强类型/纳秒 Event、Scope、FIFO、订阅、满载及关闭、Calendar 聚合、午休 Session 锚定、缺失与不完整窗口、Snapshot 不可变与仅闭合行情。持续 SIM 的真实服务链路、连续性和持久化恢复需要各自的验证证据。
 多周期业务测试不得以 EventBus priority 或订阅注册顺序作为准备步骤。
 
 ## 10. RuntimeContext 测试
 
-`tests/runtime` 覆盖 Runtime/Cluster 状态机、Context 禁止能力、Subscription 生命周期、Clock 所有权、
+[Runtime 现行验证说明](../crates/runtime/README.md#使用与验证)列出库入口。原产品用例还要求核对 Runtime/Cluster 状态机、Context 禁止能力、Subscription 生命周期、Clock 所有权、
 1m→3m 默认与显式主周期、同时间 Timer 先于 Bar、Cluster 失败隔离、多 Runtime 隔离、状态 DTO 和 100 次
 确定性重放。测试必须确认停止/失败 Cluster 不再接收 Bar，Timer 与 Subscription 自动释放。
 
 ## 11. Order 测试
 
-`tests/order` 覆盖 Request 校验、受控状态机、全部终态、部分成交均价、Overfill、request/trade/external
+[Order 功能测试](../crates/order/tests/lifecycle.rs)按现行 Rust 接口组织。订单语义的覆盖要求包括 Request 校验、受控状态机、全部终态、部分成交均价、Overfill、request/trade/external
 sequence 幂等、迟到 Accepted/Fill、Manager 索引、open order、Runtime 隔离、Cluster Scope、Context 禁止
 能力、Placeholder、事件变更后发布、序列化和 100 次确定性重放。测试不得通过 EventBus handler 驱动
 状态，不得由 Placeholder 生成 Accepted、Cancelled 或 Fill。
 
 ## 12. Position 测试
 
-`tests/position` 覆盖 NETTING Long-only 开增减平、每轮新 PositionId、Average Cost、Linear PnL、账户/Cluster 独立
+[Position 功能测试](../crates/position/tests/lifecycle.rs)按现行 Rust 接口组织。仓位语义的覆盖要求包括 NETTING Long-only 开增减平、每轮新 PositionId、Average Cost、Linear PnL、账户/Cluster 独立
 成本、T+1 Bucket、Restriction、Reservation 全阶段和券商冻结去重、Unallocated、不变量、Broker Difference/Severity/
 阻断、不可变 Snapshot、序列化、重复与迟到 Trade、Runtime 隔离、Event 顺序及 100 次确定性重放。券商对账测试必须
 断言本地总量没有被静默覆盖。

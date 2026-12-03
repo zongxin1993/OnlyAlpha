@@ -1,12 +1,11 @@
 # Repository and product architecture
 
 This is the target architecture derived from the Constitution, [ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md), [ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) and [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md), and retains the flat Rust layout from [ADR 0149](adr/0149-flat-rust-library-layout.md).
-It defines ownership, not implementation progress. Existing paths in development maps describe current source until their
-atomic migration; this document does not claim that target paths or release guards already exist.
+本页说明长期职责和当前目录。ADR 0150 记录原产品目录决策，当前主线的目录以下方工作区为准。
 
 ## Repository structure
 
-[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，正式对外 JSON 的结构契约集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
+本仓库面向后端研发。独立前端工程和原产品后端均已退役，主线采用根目录的 Cargo workspace，已移除原产品子包目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
 
 ```text
 Cargo.toml / Cargo.lock                 one root workspace and development lock
@@ -18,11 +17,11 @@ crates/                                 one directory per reusable Rust library
   fee/  settlement/  margin/  broker/  broker-virtual/  execution/
   wasm-host/  wasm-guest/  json/  runtime/
   operators/                            certified Rust operators
-packages/
-  frontend/                            official Web UI
 plugs/                                 market rules, brokers, data sources (Rust preferred, Python second)
-contracts/                             canonical versioned Product and cross-boundary protocols
-deploy/  scripts/                       deployment and engineering tools
+contracts/                             external JSON Schema and versioned plugin WIT
+examples/                              factor, strategy and backtest examples
+database/  deploy/                      SQL migrations and development database configuration
+scripts/                               library unit test entry point
 ```
 
 Each library directory uses its responsibility name, with a Cargo package name prefixed by `onlyalpha-` and Rust source in
@@ -34,7 +33,7 @@ deployable unit requires a distinct lifecycle, resource, fault or upgrade bounda
 
 BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/broker-virtual/README.md) 提供，真实券商协议适配器由 `plugs/` 中的插件实现。插件职责、实际装配限制及发行单元对应关系见[插件能力与历史边界](plugin-capabilities.md)。
 
-Backend 实现已退役。目标产品宿主负责权限、正式 API、持久化和生命周期；量化计算与交易执行由 `OnlyAlphaRuntime` 提供。
+目标产品宿主负责权限、正式 API、持久化和生命周期。量化计算与交易执行由 `OnlyAlphaRuntime` 提供。FastAPI/OpenAPI 是供前端调用方调研后端接口的方向，当前没有运行中的产品 HTTP 服务或 OpenAPI 入口。正式产品宿主的职责及 Rust 实现目标见 [ADR 0141](adr/0141-rust-product-backend-and-isolated-python-calculations.md)。
 
 ### Rust 库的内部目录与说明
 
@@ -61,37 +60,31 @@ Backend 实现已退役。目标产品宿主负责权限、正式 API、持久�
 使用与验证。内容明确负责与不负责的范围、事实归属、输入输出、主要公开模块/类型/trait/函数、错误及约束、
 直接依赖和适用的持久化恢复语义，并链接实际 Rust 公开入口。没有状态或持久化能力时明确说明。
 README 是职责和调用导航，详细签名以源码及 Rust 文档为准，不创造另一份正式契约或验收 Authority。
-修改公开接口时同步维护 README。产品目录现保留 Frontend。Agent 通过正式 API 操作，依赖服务的产品流程暂停。发行元数据见[发行规则](release-versioning.md)。
+修改公开接口时同步维护 README。Agent 经正式 API 工作的边界继续适用，依赖服务的产品流程暂停。发行元数据见[发行规则](release-versioning.md)。
 
 ## Root Python source retirement
 
-The owner freezes root `src/` as of 2026-10-29, including uncommitted changes. Its final state is deletion, not a permanent
-Python reference/backend tree. This concerns root `src/`, not Rust `crates/**/src/` or Product `packages/**/src/` directories.
-No new files or implementation/functionality may be added under the legacy root. Only deletion and the minimum consumer/import
-rewiring required to retire existing implementations are allowed there. Backend gaps and fixes belong directly to their Rust owners.
+根目录原 Python `src/` 已清退。不得恢复该目录，后端能力缺口由对应的 Rust 组件负责。Rust 库和插件继续使用各自的 `src/`。
 
 For each complete capability, migrate real consumers and valid independent assertions, verify the affected closure, then remove
 obsolete Python implementation, exports, dependencies, entry points and build/deployment wiring. Relocation alone is not migration;
 Python business hidden behind an SDK, worker, plugin or forwarding facade does not satisfy the target. Still-required consumers
 must migrate before deletion; they do not justify expanding legacy implementations.
 
-Python remains permitted only for plugin or tooling implementations that retain their own boundary; factor and strategy
-authoring is no longer a Python boundary (ADR 0152). Their source must reside in the appropriate `packages/`, `plugs/` or `scripts/`, never back in root
-`src/`. This creates no extra release line and does not transfer backend Authority or recovery into Python. Completion requires
-root `src/` absent and no active runtime/install/test/build/deploy/discovery dependency on that tree. Exact archived artifacts remain
-subject to their original contracts. AGENTS.md §2 governs execution and acceptance; this section owns target placement.
+Python 可用于职责明确的工具和经正式边界承载的插件实现。因子以声明式表达式编写，策略作者可使用 Python 或 Rust 回调，实际工件遵循 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和现行开发指南。示例放在 `examples/`，不得依赖已清退的根目录 `src/`。历史工件按原契约解释，实施和验收适用 [工程指南](../AGENTS.md#2-架构边界与工程目录)。
 
 ## Library and module boundaries
 
 | Boundary | Responsibilities and allowed direction |
 |---|---|
 | Domain | Canonical values; no Runtime, backend, DB, network or concrete plugin dependency |
-| Predicates, Clock, Event, Calculation, Strategy | Retain their owning semantic contracts and explicit lower-layer dependency closures |
-| Operators and Indicators | Dual-kernel operator registry (`VectorKernel` / `EventKernel`) with equivalence certification; indicators and factors compose certified operators only, with no hand-written rolling state or Python authoring |
+| Clock, Event, Calculation, Strategy | Retain their owning semantic contracts and explicit lower-layer dependency closures |
+| Operators | Dual-kernel operator registry (`VectorKernel` / `EventKernel`) with equivalence certification. Indicators and factors are declarative expressions over certified operators. |
 | Market Data and Market Data Construction | Preserve construction/value reuse without forcing plugin/Strategy consumers to import Pipeline or process code |
 | Order/Position/Account/Ledger/Risk/Fee/Settlement/Margin/Broker | Separate component owners; no direct mutation of another owner's private state |
 | Execution | Pure planning and ordered commit/recovery coordination through owning ports; no concrete persistence/venue driver |
-| Integration and metadata libraries | Shared SPI, exact normalization/fingerprints; never depend on Product business |
+| [JSON](../crates/json/README.md) | Shared strict JSON decoding, canonical encoding and validation of applicable external JSON Schema. Semantic identities are defined by their owning components. |
+| [WIT](../contracts/wasm/) and [WASM host](../crates/wasm-host/README.md) | WIT defines versioned component interfaces. The host verifies and loads artifacts and enforces resource and I/O boundaries. |
 | Runtime | The sole abstract facade `OnlyAlphaRuntime`: research vector engine, unified Backtest/SIM/LIVE event engine, deterministic snapshot/replay and typed ports; no HTTP, authentication, storage driver or Product admission |
 | Plugins | Concrete external rules and algorithms through public contracts; no backend-internal dependency |
 
@@ -130,7 +123,7 @@ termination, child failures and interrupted durable boundaries. Role/permission 
 
 ## 原工程职责与退役边界
 
-前端位于 `packages/frontend`，交易语义归 [Runtime](../crates/runtime/README.md)。冻结回放通过 `OnlyAlphaRuntime::backtest` 进入同一交易主循环。行情、因子、策略和经济组件按各自公开接口装配。
+交易语义归 [Runtime](../crates/runtime/README.md)。冻结策略回调的回测通过 `backtest_callback` 进入统一交易主循环，自行装配端口的调用方使用 `backtest_with_ports`。完整接入方式见 [Rust 回测契约](rust-backtest-replay.md)。
 
 旧 Backend 的服务端、私有算法客户端、Python SDK、随包资源和 Gateway v1 协议已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
 Use one authoritative dependency description per actual installation closure; package metadata and deployment
@@ -142,10 +135,7 @@ Changing bundled
 plugin or executor content requires the owning release. No algorithm child may own backend Product stores, Commands,
 trading state or Generation selection.
 
-现有 Rust 库、前端和插件按各自发行边界绑定精确源码、工件、锁文件、工具链和目标平台。Frontend/backend
-compatibility requires API-contract evidence for declared
-combinations, not matching version numbers. See
-[release versioning](release-versioning.md) for metadata, tags and refusal rules.
+Rust 库和独立交付的插件按发行边界绑定精确源码、工件、锁文件、工具链和目标平台。未来声明客户端与产品宿主的兼容组合时，须提供正式 API 契约的验证证据。发行元数据、标签和拒绝条件见[发行规则](release-versioning.md)。
 
 Every selected Rust migration includes removal of obsolete Python code when its actual callers and semantic/product/recovery
 gates permit. Preserve independent expected vectors and fault/replay assertions; delete obsolete dual-implementation-only

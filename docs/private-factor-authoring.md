@@ -16,12 +16,10 @@ immutable Revisions. The backend owns authoring Commands; Web submits intent and
 [Conversational Factor Research](conversational-factor-research.md) and
 [ADR 0145](adr/0145-conversational-factor-research-and-candidate-review.md) define a planned alternative authoring consumer:
 chat-generated drafts with readable formula/logic previews and separate Factor and Research confirmations.
-[ADR 0146](adr/0146-independent-agent-product-and-python-langgraph.md) places chat/model orchestration in independent Agent;
-Web submits formal acceptance directly to backend against its validated immutable proposal snapshot. It reuses this
+[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) defines Agent as a research client of the formal API. Formal acceptance is submitted through Web to the backend against its validated immutable proposal snapshot. It reuses this
 Draft/Revision/display Authority and leaves manual forms/advanced details available. A saved or published draft, collected asset
 or confirmed preview does not acquire execution admission. Research must bind exact admitted immutable content through its own
-formal path. Candidate/common/history are views of existing identities, not a parallel source store. This target does not claim
-that chat, code validation or Research execution is enabled by the current authoring implementation.
+formal path. Candidate/common/history are views of existing identities. The future host must separately prove chat, validation and Research execution.
 
 [Exact Research input preparation](research-factor-input-preparation.md) specifies the bounded preview/Draft/Revision
 consistency check, original Calculation Graph materialization and explicit warmup/forecast coverage. Compilation never
@@ -78,8 +76,7 @@ accepted, absent or permission to repeat an effect.
 
 ## Product API and UI
 
-The normal workstation Factor library exposes authoring. Human local-session, same-origin/CSRF, node readiness and the retained
-physical mutation Authority remain mandatory. Private responses retain the issuing session's withdrawal fence and `no-store`.
+本节记录原工作台因子编辑的 HTTP 契约与权限要求。旧服务已退役，下列路由在当前仓库不可调用。正式产品恢复时，人机操作继续走经授权的 Web 与版本化 API，并核对会话、同源与 CSRF、节点就绪及持久化写权限。
 
 - `GET /api/v2/private-assets/factors`: bounded authoring inventory including unpublished Assets and the API V1 identity.
 - `GET /api/v2/private-assets/factors/{factor_id}`: saved Draft/token, current head and exact oldest-to-newest Revision history.
@@ -108,8 +105,8 @@ query path as content; no blind retry or invented success is permitted.
 
 ## Published Factor directory and exact details
 
-The existing `GET /api/v2/private-assets` response keeps its immutable-content `entries` and
-`ONLYALPHA_PRODUCT_ASSET_REGISTRY_V1` preimage unchanged. Its separate required `factor_presentations` array contains one
+The retired `GET /api/v2/private-assets` response represented immutable content in `entries` under the
+`ONLYALPHA_PRODUCT_ASSET_REGISTRY_V1` identity. Its separate required `factor_presentations` array contains one
 entry per published Factor, sorted by Factor ID: the same exact `locator`, owning `display` record and `display_fingerprint`,
 and backend-derived `display_version`. It contains no Strategy presentation or draft-only Factor. This is a read projection,
 not a second current-name Authority, stored search index or new identity. Renaming changes this presentation, not the Registry
