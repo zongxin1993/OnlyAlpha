@@ -1,0 +1,19 @@
+[package]
+name = "onlyalpha-data-source-tushare-component"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+onlyalpha-data-source-tushare = { path = ".." }
+onlyalpha-wasm-guest = { path = "../../../crates/wasm-guest" }
+onlyalpha-domain = { path = "../../../crates/domain" }
+jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
+sha2 = { version = "=0.11.1", default-features = false }

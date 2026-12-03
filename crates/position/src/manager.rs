@@ -34,7 +34,7 @@ std::thread_local! {
 }
 impl Manager {
     pub fn new(config: Value) -> Result<Self, Error> {
-        if config.to_string().len() > 16384 {
+        if onlyalpha_json::compact_len(&config) > 16384 {
             return Err(err("POSITION_CONFIG_BOUND"));
         }
         let mut shape = config.clone();
@@ -229,10 +229,10 @@ impl Manager {
     /// New-risk admission only. Existing accepted observations and close processing must continue.
     pub fn admit_new_risk(&self) -> Result<(), Error> {
         if self.state.journal.len() >= MAX_JOURNAL
-            || serde_json::to_vec(&self.state.journal)?.len() > MAX_JOURNAL_BYTES
+            || onlyalpha_json::measure(&self.state.journal, MAX_JOURNAL_BYTES).is_err()
             || self.state.allocations.len() + self.state.history.len() > 256
             || self.state.reservations.len() > 512
-            || serde_json::to_vec(&self.state())?.len() > 8 * 1024 * 1024
+            || onlyalpha_json::measure(&self.state(), 8 * 1024 * 1024).is_err()
         {
             return Err(err("POSITION_CAPACITY"));
         }
@@ -242,7 +242,7 @@ impl Manager {
         Ok(())
     }
     pub fn apply(&mut self, command: &Value) -> Result<Outcome, Error> {
-        if command.to_string().len() > 16384 {
+        if onlyalpha_json::compact_len(&command) > 16384 {
             return Err(err("POSITION_COMMAND_BOUND"));
         }
         let r = row(

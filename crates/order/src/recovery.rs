@@ -1,4 +1,5 @@
 use crate::{ApplyResult, Manager, model::*};
+use onlyalpha_json::{compact_bytes, parse_record, validate_record};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -21,7 +22,7 @@ impl Manager {
         #[cfg(test)]
         CHECKPOINT_ENCODINGS.with(|count| count.set(count.get() + 1));
         let record = json!({"schema_version":1,"config":self.config,"journal":self.journal,"state":self.state_record()});
-        let bytes = serde_json::to_vec(&record)?;
+        let bytes = compact_bytes(&record);
         let fingerprint = digest(&bytes);
         let checkpoint = Arc::new(CachedCheckpoint {
             bytes,
@@ -49,9 +50,28 @@ impl Manager {
         if digest(bytes) != expected_digest {
             return Err(err("ORDER_CHECKPOINT_DIGEST_OR_BOUND"));
         }
-        let value: Value = serde_json::from_slice(bytes)?;
-        let r = row(&value, &["config", "journal", "state"])?;
-        if serde_json::to_vec(&value)? != bytes || r["config"] != self.config {
+        let value = parse_record(bytes, bytes.len())
+            .map_err(|_| err("ORDER_CHECKPOINT_NONCANONICAL_OR_CONTEXT"))?;
+        if compact_bytes(&value) != bytes {
+            return Err(err("ORDER_CHECKPOINT_NONCANONICAL_OR_CONTEXT"));
+        }
+        self.restore_checked_record(&value)
+    }
+
+    /// Restores an already decoded checkpoint using a caller-held exact fingerprint.
+    pub fn restore_record(&mut self, value: &Value, expected_digest: &str) -> Result<(), Error> {
+        fingerprint(expected_digest)?;
+        validate_record(value).map_err(|_| err("ORDER_CHECKPOINT_NONCANONICAL_OR_CONTEXT"))?;
+        let bytes = compact_bytes(value);
+        if digest(&bytes) != expected_digest {
+            return Err(err("ORDER_CHECKPOINT_DIGEST_OR_BOUND"));
+        }
+        self.restore_checked_record(value)
+    }
+
+    fn restore_checked_record(&mut self, value: &Value) -> Result<(), Error> {
+        let r = row(value, &["config", "journal", "state"])?;
+        if r["config"] != self.config {
             return Err(err("ORDER_CHECKPOINT_NONCANONICAL_OR_CONTEXT"));
         }
         let journal = r["journal"]
@@ -188,8 +208,15 @@ mod checkpoint_cache_tests {
         corrupt["state"]["sequence"] = json!(999);
         let bad = serde_json::to_vec(&corrupt).unwrap();
         assert!(restored.restore(&bad, &digest(&bad)).is_err());
+        assert!(restored.restore_record(&corrupt, &digest(&bad)).is_err());
+        assert!(
+            restored
+                .restore_record(&submitted, &"0".repeat(64))
+                .is_err()
+        );
         assert!(Arc::ptr_eq(&before_failure, &exact_original(&restored)));
-        restored.restore(&wire.0, &wire.1).unwrap();
+        restored.restore_record(&submitted, &wire.1).unwrap();
+        assert_eq!(restored.checkpoint().unwrap(), wire);
         assert_eq!(exact_original(&restored), submitted);
         assert!(Arc::ptr_eq(&submitted, &exact_original(&fork)));
     }

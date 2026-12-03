@@ -84,7 +84,7 @@ impl Record {
             return Err(err("EXECUTION_DELIVERY_BEFORE_READY"));
         }
         Ok(Self {
-            prepared: Arc::new(Prepared::decode(&serde_json::to_vec(&v["prepared"])?)?),
+            prepared: Arc::new(Prepared::from_record(&v["prepared"])?),
             ready,
             delivered,
         })

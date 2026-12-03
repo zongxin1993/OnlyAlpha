@@ -1,0 +1,320 @@
+package onlyalpha:provider@1.0.0;
+
+interface broker {
+    use authority.{broker-read, broker-submit, broker-cancel, broker-reconcile, request, completion, receipt, method, request-id};
+
+    type sha256 = string;
+    type decimal = string;
+    type integer = string;
+    type amount = tuple<decimal, u8>;
+    type attributes = list<tuple<string, string>>;
+    enum runtime-kind { backtest, sim, live }
+    record scope {
+        engine: string,
+        runtime: string,
+        gateway: string,
+        account: string,
+        generation: sha256,
+        runtime-kind: runtime-kind,
+    }
+    record currency { code: string, precision: u8, kind: string }
+    record money { value: decimal, currency: currency }
+    enum environment { spot-testnet, live }
+    record configuration {
+        scope: scope,
+        environment: environment,
+        venue-account: u64,
+        currencies: list<currency>,
+        recv-window-ms: u64,
+        timeout-ms: u64,
+        max-response-bytes: u32,
+        max-requests: u32,
+    }
+    enum error-kind { invalid, unsupported, denied, unavailable, timeout, evidence, conflict, stopped, resource-limit }
+    record broker-error { kind: error-kind, code: string }
+    enum capability {
+        connect, authenticate, submit-order, cancel-order,
+        query-account, query-balances, query-positions, query-open-orders,
+        query-orders, query-trades, query-fee-evidence, push-order-updates,
+        push-trade-updates, push-account-updates, push-position-updates,
+        market-order, limit-order, partial-fill,
+    }
+    record declaration {
+        plugin-id: string,
+        implementation: string,
+        version: string,
+        capabilities: list<capability>,
+    }
+
+    enum order-side { buy, sell }
+    record execution-intent {
+        side: order-side,
+        effect: string,
+        position-side: string,
+        position-mode: string,
+        close-scope: string,
+        exposure-constraint: string,
+    }
+    record order-request {
+        id: string,
+        instrument: string,
+        side: order-side,
+        order-type: string,
+        quantity: amount,
+        time-in-force: string,
+        account: string,
+        offset: string,
+        price: option<amount>,
+        stop-price: option<amount>,
+        expire-ns: option<integer>,
+        tags: list<string>,
+        metadata: attributes,
+        intent: execution-intent,
+    }
+    record cancel-request { id: string, order: string, reason: string, metadata: attributes }
+    variant command-body { submit(order-request), cancel(cancel-request) }
+    record command {
+        scope: scope,
+        id: string,
+        order: string,
+        client: string,
+        body: command-body,
+    }
+    enum order-status { accepted, partially-filled, filled, cancelled, rejected, expired }
+    record order-view {
+        scope: scope,
+        order: string,
+        client: string,
+        venue-order: string,
+        original: order-request,
+        filled: decimal,
+        status: order-status,
+    }
+    record balance { currency: currency, ledger: money, available: money, reserved: money }
+    record account { balance: balance, equity: money }
+    record position {
+        instrument: string,
+        side: string,
+        quantity: amount,
+        available: amount,
+        frozen: amount,
+        average-price: option<amount>,
+    }
+    variant snapshot-body { account(account), balance(balance), position(position) }
+    record snapshot { scope: scope, sequence: integer, at-ns: integer, body: snapshot-body }
+    record fill {
+        trade: string,
+        order: string,
+        venue-trade: option<string>,
+        venue-order: option<string>,
+        price: amount,
+        quantity: amount,
+        event-ns: integer,
+        init-ns: integer,
+        liquidity: string,
+        external-sequence: option<integer>,
+        external-id: option<string>,
+        metadata: attributes,
+        reference-price: option<amount>,
+    }
+    record accepted-order { order: string, venue-order: string }
+    record terminal-order { order: string, venue-order: option<string>, reason: string }
+    variant fact-body {
+        accepted(accepted-order),
+        rejected(terminal-order),
+        cancelled(terminal-order),
+        expired(terminal-order),
+        trade(fill),
+        connection(connection),
+        account(snapshot),
+        balances(list<snapshot>),
+        position(snapshot),
+    }
+    record fact {
+        scope: scope,
+        session: string,
+        update-id: string,
+        source-sequence: option<integer>,
+        event-ns: integer,
+        init-ns: integer,
+        correlation: string,
+        causation: string,
+        quality: list<string>,
+        body: fact-body,
+    }
+    record fee-evidence {
+        evidence-id: string,
+        reference: string,
+        revision: u64,
+        venue-trade: string,
+        broker: string,
+        account: string,
+        total-commission: money,
+    }
+    enum connection { disconnected, connecting, connected, authenticating, ready, reconnecting, failed }
+    variant dispatch-result { received(receipt), rejected(receipt), unknown }
+    record dispatch-claim {
+        original: command,
+        request-id: option<request-id>,
+        outcome: dispatch-result,
+    }
+    variant presence { present(order-view), absent-proven, inconclusive }
+    record journal-prefix { length: u64, sha256: sha256 }
+    record observed-facts { receipts: list<receipt>, facts: list<fact> }
+    record discovery {
+        original: command,
+        journal: journal-prefix,
+        receipts: list<receipt>,
+        as-of: u64,
+        economic-through-ns: option<integer>,
+        presence: presence,
+        facts: list<fact>,
+    }
+    record checkpoint {
+        binding: sha256,
+        journal-length: u64,
+        journal-sha256: sha256,
+        observation-length: u64,
+        observation-sha256: sha256,
+    }
+    record rest-action {
+        verb: method,
+        path: string,
+        public-parameters: attributes,
+        original-command: option<command>,
+        retry-after-ms: option<u64>,
+    }
+    record stream-action {
+        subscription: u64,
+        epoch: u64,
+        journal: journal-prefix,
+    }
+    variant observed-action { rest(rest-action), subscription(string), websocket(stream-action) }
+    record observation {
+        binding: sha256,
+        sequence: u64,
+        previous: sha256,
+        action: observed-action,
+        status: u16,
+        at-ns: s64,
+        bytes: list<u8>,
+        sha: sha256,
+    }
+    record journal-command {
+        original: command,
+        dispatched-sequence: option<u64>,
+        venue-order: option<string>,
+    }
+    record replay-batch {
+        frozen: checkpoint,
+        preceding-observation: option<receipt>,
+        journal-prefixes: list<journal-prefix>,
+        commands: list<journal-command>,
+        observations: list<observation>,
+        final-batch: bool,
+    }
+    record active-subscription {
+        request: string,
+        subscription: u64,
+        epoch: u64,
+        evidence: receipt,
+    }
+    record synchronization-input {
+        checkpoint: checkpoint,
+        subscription: active-subscription,
+        commands: list<journal-command>,
+    }
+    record read-context {
+        journal: journal-prefix,
+        commands: list<journal-command>,
+        %stream: option<tuple<u32, active-subscription>>,
+    }
+    record prior-fact { identity: string, fingerprint: sha256, accepted: bool }
+    record discovery-context {
+        journal: journal-prefix,
+        target: option<command>,
+        venue-order: option<string>,
+        prior: list<prior-fact>,
+    }
+    record account-proof { evidence: receipt, venue-account: u64, can-trade: bool, permissions: list<string> }
+    record order-proof { evidence: receipt, view: order-view }
+    record tracked-order {
+        original: command,
+        first: order-proof,
+        trade-evidence: list<receipt>,
+        last: order-proof,
+        facts: list<fact>,
+    }
+    record synchronization-observation {
+        input: synchronization-input,
+        account: account-proof,
+        open-orders-evidence: list<receipt>,
+        open-orders: list<order-view>,
+        orders: list<tracked-order>,
+    }
+    variant read-request {
+        connect,
+        authenticate,
+        disconnect,
+        account,
+        balances,
+        positions,
+        orders(bool),
+        trades(option<u64>),
+        fee-evidence(string),
+        subscribe,
+        poll,
+    }
+    variant read-result {
+        connection(connection),
+        snapshots(list<snapshot>),
+        orders(list<order-view>),
+        trade-query(list<fact>),
+        fees(list<fee-evidence>),
+        finished,
+    }
+    variant read-proof {
+        venue(list<receipt>),
+        no-tracked-submits(journal-prefix),
+        local-state,
+    }
+    record observed-read { evidence: read-proof, value: read-result }
+    record confirmed-observation { request-id: request-id, receipt: receipt, context: option<read-context> }
+    variant operation-result {
+        reading(observed-read),
+        sent(dispatch-claim),
+        discovered(discovery),
+        synchronized(synchronization-observation),
+    }
+    variant step-input { next, transport(completion), recorded(confirmed-observation) }
+    variant progress {
+        transport(request),
+        record-observation(request-id),
+        facts(observed-facts),
+        done(operation-result),
+        stopped,
+    }
+    resource operation {
+        read-step: func(input: step-input, grant: borrow<broker-read>) -> result<progress, broker-error>;
+        submit-step: func(input: step-input, grant: borrow<broker-submit>) -> result<progress, broker-error>;
+        cancel-step: func(input: step-input, grant: borrow<broker-cancel>) -> result<progress, broker-error>;
+        reconcile-step: func(input: step-input, grant: borrow<broker-reconcile>) -> result<progress, broker-error>;
+    }
+    resource broker-session {
+        preflight: func(original: command) -> result<_, broker-error>;
+        start-read: func(input: read-request, context: read-context, grant: borrow<broker-read>) -> result<operation, broker-error>;
+        start-submit: func(original: command, grant: borrow<broker-submit>) -> result<operation, broker-error>;
+        start-cancel: func(cancel: command, target: command, venue-order: string, grant: borrow<broker-cancel>) -> result<operation, broker-error>;
+        start-reconcile: func(original: command, context: discovery-context, grant: borrow<broker-reconcile>) -> result<operation, broker-error>;
+        start-synchronize: func(input: synchronization-input, grant: borrow<broker-reconcile>) -> result<operation, broker-error>;
+        restore-observations: func(batch: replay-batch, grant: borrow<broker-reconcile>) -> result<observed-facts, broker-error>;
+    }
+    metadata: func() -> declaration;
+    validate-config: func(input: configuration) -> result<_, broker-error>;
+    create: func(input: configuration) -> result<broker-session, broker-error>;
+}
+
+world broker-provider {
+    import authority;
+    export broker;
+}

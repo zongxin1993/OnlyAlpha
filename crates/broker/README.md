@@ -11,7 +11,7 @@
 
 不实现具体券商协议，不直接更新交易经济投影；外部成交事实属于交易场所，内部应用交给 Runtime 端口。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -22,9 +22,11 @@ economic_through_ns 是有符号经济时间的封闭前缀，与本次已观察
 
 [`Broker::observed`](src/protocol.rs) 从原 Journal 返回已派发命令对应的原观察及日志关联，不能由 Fact::decode 产生。economic_prefix 只读取实际 Discovery 的 economic_through_ns；Discovery.as_of 仍是供应商序列。实际 producer 可用 with_economic_through 声明经济时间完整前缀；旧记录缺字段时保持原编码和身份，无法证明 Funding 边界完整。
 
-[`Broker::has_observed`](src/protocol.rs) 按完整 scope 和事实身份核对本地已验证日志前缀中首次观察的完整正文摘要（含 `ts_init`）。经济指纹仍用于协议去重。原文核验覆盖待应用和已确认的回报，也适用于无订单的事实。返回 `false` 表示此前缀未见该身份。跨 scope、已记录协议冲突或同身份异文返回错误。需要核对当前 Journal 时先成功调用 `refresh`。该查询只提供观察信息，执行许可仍由准入与派发端口核验。
+[`Broker::has_observed`](src/protocol.rs) 按完整 scope 和事实身份核对本地已验证日志前缀中首次观察的完整正文（含 `ts_init`）。经济指纹仍用于协议去重。原文核验覆盖待应用和已确认的回报，也适用于无订单的事实。返回 `false` 表示此前缀未见该身份。跨 scope、已记录协议冲突或同身份异文返回错误。重复场所查询用 `confirmed_occurrence` 核对相同经济事实，向 Runtime 查询回执时使用 Journal 首次收录的完整 Fact。需要核对当前 Journal 时先成功调用 `refresh`。该查询只提供观察信息，执行许可仍由准入与派发端口核验。
 
 `BrokerCommand`、`Fact` 和 `Scope` 解码规范记录。[`Scope::backtest`](src/model.rs) 接收类型化的引擎、Runtime、Gateway 和账户标识，以及代际 SHA-256，生成经过同一协议校验的回测作用域。`Broker::recover` 从 Journal 重建协议状态，`dispatch`、`ingest`、`acknowledge`、`reconcile`、`resolve` 推进原命令。`TradingPort`、`RuntimeReader`、`Journal` 及查询端口由调用方实现。
+
+`begin_external_dispatch` 在原 INTENT 上追加冻结 WASM 安装关系，并为本次已确认的 DISPATCHED 返回可消费一次的资格。`consume_external_dispatch` 重读原派发、当前 Broker 健康与 Runtime 资格。`recover_external_dispatch` 返回原观察和状态，供核验结果和对账使用。`journal_prefix` 与 `commands_at` 从同一个已验证 Journal 取得原前缀和派发关联。`venue_order_at` 按同一前缀返回规范事实首次确立的场所单号。调用方按操作预算限制原命令数量，超限时整次查询失败。`discovery_facts_at` 读取同一前缀下指定原命令已确认的发现事实，核对重复身份与正文摘要。[命令状态机](src/protocol.rs) · [派发端口](src/ports.rs)
 
 金额、数量与价格按 Domain 类型的精度和规范文本校验，包含八位精度零值与小额的指数表示。解析会在展开前限制指数，并保留 128 字节文本边界及数量非负约束。
 
@@ -41,6 +43,8 @@ pub use protocol::*;
 [`SourceTimeline`](src/source.rs) 从实际接受的来源步骤维护经济钟、第一条封口和首次观察索引。Funding 继续通过原 `SourceHistory` 的完整性规则；索引和摘要均不是数据源权限或正式发布证明。
 
 ## 状态与生命周期
+
+WASM 派发在发送前用 `check_external_dispatch` 在临界区外回放原 Journal，再由 `consume_external_dispatch` 在授权边界内比较持久拥有者的当前精确前缀并消费一次性资格。`Journal::matches_current_head` 需要与提交推进共用串行顺序，并提供有界的当前头检查。带外部证据的 `INGRESS`、`DISCOVERY` 和 `RESOLVE` 在原 Journal 内绑定原始观察的安装身份、序号和摘要，宿主恢复时重查观察存储。[Broker 协议](src/protocol.rs)
 
 CommandState 表达命令状态；日志端口是可信持久化边界。未知提交结果保留原命令继续查询及对账，不能盲目重发；摘要仅证明完整性，不授予权限。
 

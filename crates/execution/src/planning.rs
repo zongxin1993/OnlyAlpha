@@ -171,7 +171,7 @@ impl Components {
         } else {
             row(input, FIELDS)?;
         }
-        if input.to_string().len() > 65536 {
+        if onlyalpha_json::compact_len(&input) > 65536 {
             return Err(err("EXECUTION_INPUT_BOUND"));
         }
         for f in [

@@ -1,4 +1,5 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use onlyalpha_json::json;
 use onlyalpha_observability::{Config, Correlation, Mode, Operation, Session};
 use std::{hint::black_box, time::Duration};
 use tracing::instrument::WithSubscriber;
@@ -88,7 +89,7 @@ fn bench(c: &mut Criterion) {
                 drop(owner);
                 println!(
                     "BENCHMARK_RESULT {mode_name}.{kind}.{n} {}",
-                    serde_json::json!({"completed":n})
+                    json!({"completed":n})
                 );
                 group.throughput(Throughput::Elements(n));
                 group.bench_function(BenchmarkId::from_parameter(n), |b| {

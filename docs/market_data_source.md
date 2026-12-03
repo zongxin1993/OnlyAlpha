@@ -1,5 +1,11 @@
 # Market Data Source
 
+## 数据源组件的装配边界
+
+Binance 和 Tushare 分别通过类型化安装参数装入执行工件及独立核验工件。调用方提供已确认摘要、版本化声明、冻结路由、权限与预算。宿主在同一安装下核对实际请求、原件及结果。受控测试使用显式 TLS 信任根和预解析地址，HTTP Host、WebSocket 订阅和 TLS 名称仍属于原始路由。[Binance 装配](../plugs/onlyalpha-data-source-binance/src/component_installation.rs) · [Tushare 装配](../plugs/onlyalpha-data-source-tushare/src/wasm.rs)
+
+Tushare 的采集请求和读回绑定由调用方保管。日线回放核对原批次绑定，使用冻结标的规格、会话模板、原始日线和复权因子重推结果。独立证券及日历查询保存原页和请求，宿主按原确认重放。应用层负责发布、查询授权、数据库及图表。[日线归档](../plugs/onlyalpha-data-source-tushare/src/wasm/evidence.rs) · [查询归档](../plugs/onlyalpha-data-source-tushare/src/wasm/lookup_archive.rs) · [能力和消费者](plugin-capabilities.md)
+
 ## Temporary workstation display
 
 Ordinary chart display consumes Provider observations through a distinct versioned
@@ -235,9 +241,7 @@ OHLCV 与同一精确时间点的已准入指标数值仅在光标选中实际 B
 Application 不包含 provider 分支；`asset_class` 与 `instrument_types` 直接使用 canonical 枚举值，过滤必须先于结果截断。
 每条结果携带 exact Source selection 和 Instrument projection，不按相似 ticker 合并商品或静默替换来源。
 
-Provider 调用位于独立、可终止的轻量子进程，不重新执行 Web/Application 服务入口。Factory 必须由可导入模块定义并可序列化，不能使用服务 `__main__` 或局部类。所有请求共用最多四个 provider process，搜索与报价单来源截止八秒，搜索整体截止十秒，Web 等待上限十二秒。
-该预算包含冷启动与网络：完整公开目录在 dev 容器实测约 4.2 秒，其中冷启动约 1 秒；五秒预算在真实 UI 首搜出现超时，不能仅凭单次网络成功认定可用。上述上限保留网络波动余量，不授权自动重试或无界等待。
-截止也包含等待 process slot 的时间；超时进程 kill 并 reap，不以取消 Python Future 假装终止 Provider。
+数据源插件调用由 wasm-host 对实际组件施加燃料、句柄、网络及输出预算。产品层的多来源搜索最多同时执行四个来源请求。单来源搜索与报价截止八秒，搜索整体截止十秒，Web 等待上限十二秒。截止时间包含排队、组件启动和网络等待，取消须终止对应工作。后端重建时由实际产品入口验证这些上限。每个来源依其真实返回值判断查询是否完整。
 来源分别返回 COMPLETE、TIMEOUT、UNAVAILABLE 或 UNSUPPORTED，只有 COMPLETE 且无匹配才表示该来源没有结果。
 部分结果可展示，但不得把失败来源、目录上限或结果截断包装成完整的无匹配证明。
 
@@ -294,11 +298,11 @@ The configuration and Source/Study validation remain unchanged: restoring must r
 missing/unsupported references remain explicit, never upgraded. Values are fetched/recomputed through the temporary display
 path, and a saved workspace never preserves a temporary window across restart.
 
-### 沪深股票封存日线
+### Tushare 封存日线
 
-每份原生 Tushare 来源配置绑定 XSHG 或 XSHE 一个交易所。来源目录的 `historical_day_semantic` 声明 `CALENDAR_PERIOD / DAY / 1 / SESSION_START / LAST` 和价格调整方式。配置所选交易所决定 Probe V2 的默认证券。新采集和 Probe 分别要求有效的人工命令准入、来源权限与原发布版本绑定的凭据 Slot、代次。来源只授予 `ClosedHistory`。证券信息只表达标识、市场、资产类别和行情单位，交易状态为未知。
+每份 Tushare 日线组件的来源配置绑定 XSHG、XSHE 或 XBSE 中的一个交易所。来源目录的 `historical_day_semantic` 声明 `CALENDAR_PERIOD / DAY / 1 / SESSION_START / LAST` 和价格调整方式。配置所选交易所决定 Probe V2 的默认证券。新采集和 Probe 分别要求有效的人工命令准入、来源权限以及与原发布版本绑定的凭据 Slot 和代次。来源授予 `ClosedHistory`。证券查询分已上市股票和基金候选两类，ETF 原始日线要求调用方冻结的 ETF 规格。
 
-在图表设置选择来源后，周期显示「1 日 · 封存历史」。可以查询已封存证券、读取指定根数，或显式从源端查询证券并采集一段闭合日线。日期范围使用 UTC 的左闭右开区间，横切交易日须改选完整交易日。前复权还须选择实际基准交易日。价格以元计，成交量为股，成交额为元。上游的手和千元由插件规范化。真实交易日由完整 `trade_cal` 证明，沪深 Session 由该日期有效的已接受 CN 制度版本提供；跨制度切换须分段采集。
+在图表设置选择来源后，周期显示「1 日 · 封存历史」。可以查询已封存证券、读取指定根数，或显式从源端查询证券并采集一段闭合日线。日期范围使用 UTC 的左闭右开区间，横切交易日须改选完整交易日。前复权还须选择实际基准交易日。价格和成交额以元计，成交量按冻结标的单位。插件将上游的手和千元转换到目标单位。实际开闭日由完整 `trade_cal` 证明，会话和特殊交易日由适用的冻结版本模板提供。独立日历查询使用上海日期闭区间，输出绑定请求场所、模板及版本。XBSE 查询取上游 SSE 开闭日，采用冻结的 XBSE 会话。
 
 DAY 采集 POST 须携带客户端在发送前已保存的 `original_request_id`（UUIDv4）。服务器在获取日历、证券、行情或复权输入前持久化 V3 原请求与单次执行。回复未收到时，按原来源版本和 UUID GET 查询，或以原 body 和 UUID POST 恢复。每个执行的规范 Query 都绑定其原 OAMD raw-only sealed Segment、raw 事件与哈希。日线 producer 接收已核验的原输入，按原请求和实际安装工件重放，封存计算所得的候选 Bar 并签发只在进程内传递的准备凭据。Storage 凭该凭据核实原输入与候选段后，Catalog 一次性绑定最终 Scope。准备提交后，未确认的 COMMIT 或发布超时只沿原执行观察；已有准备的执行不能再写入 FAILED。缺少完整准备的 UNKNOWN 只观察原执行；相同请求的新 UUID 返回原未决操作。上一次终局后才能明确开启新采样。缓存命中直接引用原 producer attempt、规范 Query 和原 sealed Segment/hash/raw ID；新 attempt 只记录复用关联并生成自己的规范化候选。缓存链压平到实际原始输入。原 producer 的采集开始时间在首次外部请求前持久化，接收时间由原 raw 物理证据给出。日线及计算所用因子必须在各自原采集开始时已收盘，窗口外前复权基准也由原因子采集时刻证明。消费时钟与后来发生的收盘不能给旧输入补证。失败、错关联和不可读证据分别保留原状态或显式错误。
 

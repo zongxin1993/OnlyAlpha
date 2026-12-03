@@ -11,7 +11,7 @@
 
 本库接收调用方提供的回调定义、作者修订和构建证据。产品宿主负责策略冻结发布和正式 Runtime 准入，账户持仓与订单派发由对应模块负责。
 
-直接依赖的仓内库为 [`onlyalpha-domain`](../domain/README.md)。
+直接依赖的仓内库为 [`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口

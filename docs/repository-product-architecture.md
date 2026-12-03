@@ -6,6 +6,8 @@ atomic migration; this document does not claim that target paths or release guar
 
 ## Repository structure
 
+[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，正式对外 JSON 的结构契约集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
+
 ```text
 Cargo.toml / Cargo.lock                 one root workspace and development lock
 crates/                                 one directory per reusable Rust library
@@ -14,7 +16,7 @@ crates/                                 one directory per reusable Rust library
   market-data-construction/             independent construction rules
   order/  position/  account/  strategy-ledger/  risk/
   fee/  settlement/  margin/  broker/  broker-virtual/  execution/
-  integration-contract/  metadata-json/  runtime/
+  wasm-host/  wasm-guest/  json/  runtime/
   operators/                            certified Rust operators
 packages/
   frontend/                            official Web UI
@@ -110,9 +112,11 @@ separate release units or external control APIs.
 
 API/control remains responsive during bounded execution load. Execution workers claim only work admitted to their exact
 implementation/Generation. Agent clients use the formal versioned API.
-External IO plugins (broker and data source, L4 in ADR 0152) run as explicitly managed subprocesses under versioned
-IPC contracts; process isolation alone is not authentication, authorization or a security sandbox.
-Native process spawning/supervision belongs in backend; the reusable libraries accept the supplied channel/lifecycle port.
+External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host
+through versioned WIT. The composition supplies actual I/O, credentials and durable-owner ports; pure computation
+plugins keep zero external imports. A loaded component or capability declaration is not execution authorization.
+Where another boundary genuinely requires a native child process, spawning/supervision belongs to its host;
+the following child-drain rules apply to those real children, not to a parallel broker/data-source subprocess backend.
 Checkpoint candidate reconstruction uses an explicit caller-supplied connector, not a hidden policy
 inside library adapters. Failed kill/wait retains the same child and capacity until a positive join; explicit drain recovers
 that owner without retrying work. New hosts bind their actual version and artifact bytes without rewriting immutable history.

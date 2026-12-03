@@ -271,7 +271,9 @@ impl State {
         let reference = if req["order_type"] == "LIMIT" {
             Some(&req["price"])
         } else {
-            self.projection.marks.get(&req["instrument_id"].to_string())
+            self.projection
+                .marks
+                .get(&onlyalpha_json::compact_text(&req["instrument_id"]))
         };
         let Some(reference) = reference else {
             return self.terminal(i, c, "REJECTED", json!("MARKET_REFERENCE_MISSING"));
@@ -377,9 +379,10 @@ impl State {
             return Err(err("VIRTUAL_OPEN_INPUT"));
         }
         self.advance(cfg, at)?;
-        self.projection
-            .marks
-            .insert(instrument.to_record().to_string(), price.to_record());
+        self.projection.marks.insert(
+            onlyalpha_json::compact_text(&instrument.to_record()),
+            price.to_record(),
+        );
         self.opening = Some(Opening {
             at,
             instrument: instrument.clone(),
@@ -403,7 +406,7 @@ impl State {
         }
         let record = bar.to_record();
         let instrument = bar.instrument_id().to_record();
-        let key = record["bar_type"].to_string();
+        let key = onlyalpha_json::compact_text(&record["bar_type"]);
         if seq
             != self
                 .bar_sequence

@@ -1,5 +1,6 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode, Zero};
-use serde_json::{Map, Value, json};
 
 use crate::factor_expr::{BoundFactorAsset, FactorAsset};
 use crate::talib_case_support::{Cell, check_modes, inputs, official, row, rows};
@@ -10,20 +11,14 @@ const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/coppock/o
 
 fn bind(raw: [Option<usize>; 3]) -> crate::Result<BoundFactorAsset> {
     let asset = FactorAsset::from_json("coppock.json", ASSET)?;
-    let params: Map<String, Value> = ["wma_period", "roc1_period", "roc2_period"]
+    let params: _ = ["wma_period", "roc1_period", "roc2_period"]
         .into_iter()
         .zip(raw)
-        .filter_map(|(name, p)| Some((name.to_owned(), p?.into())))
+        .filter_map(|(name, p)| Some((name.to_owned(), Integer(p? as u64))))
         .collect();
-    let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"coppock"});
-    if !params.is_empty() {
-        request["parameters"] = Value::Object(params);
-    }
-    asset.bind_with_allowed_fields(
-        &request.to_string(),
-        &[],
-        &["close".into()].into_iter().collect(),
-    )
+    let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "coppock");
+    let request = request.with_parameters(params);
+    asset.bind_with_allowed_fields(&request, &[], &["close".into()].into_iter().collect())
 }
 
 fn expected(close: &[Cell], [wma, first, second]: [usize; 3]) -> Vec<Cell> {

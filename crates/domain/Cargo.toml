@@ -15,6 +15,7 @@ workspace = true
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
 # Exact ratio reduction for the canonical terminating/non-terminating division policy.
 num-integer = { version = "=0.1.46", default-features = false, features = ["std"] }
+onlyalpha-json = { path = "../json", default-features = false }
 # Financial decimals stay strings; arbitrary_precision preserves unbounded integer facts.
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
 

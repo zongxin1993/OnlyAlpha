@@ -4,7 +4,7 @@ use onlyalpha_broker::Operation;
 use onlyalpha_domain::trading::{OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionMode};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
-pub(crate) fn wire_client(id: &str) -> String {
+pub fn wire_client(id: &str) -> String {
     if (1..=36).contains(&id.len())
         && id
             .bytes()
@@ -15,11 +15,11 @@ pub(crate) fn wire_client(id: &str) -> String {
     let hash = hex(&Sha256::digest(id.as_bytes()));
     format!("oa_{}", &hash[..32])
 }
-pub(crate) fn cancel_client(c: &BrokerCommand) -> String {
+pub fn cancel_client(c: &BrokerCommand) -> String {
     let hash = onlyalpha_broker::digest(&c.record());
     format!("oc_{}", &hash[..32])
 }
-pub(crate) fn symbol(c: &BrokerCommand) -> Result<String> {
+pub fn symbol(c: &BrokerCommand) -> Result<String> {
     let record = c.record();
     let instrument = &record["request"]["instrument_id"];
     if instrument["venue"]["value"] != "BINANCE" {
@@ -30,6 +30,12 @@ pub(crate) fn symbol(c: &BrokerCommand) -> Result<String> {
         .ok_or_else(|| err("BINANCE_SYMBOL"))?;
     venue_id(symbol, 0)?;
     Ok(symbol.to_owned())
+}
+/// 从相同交易对的规范场所订单身份还原 Binance 数字单号。
+pub fn venue_number(symbol: &str, venue: &str) -> Option<u64> {
+    let suffix = venue.strip_prefix(&format!("BINANCE:{symbol}:"))?;
+    let number = suffix.parse::<u64>().ok()?;
+    (suffix == number.to_string()).then_some(number)
 }
 pub(crate) fn venue_id(symbol: &str, number: u64) -> Result<String> {
     if symbol.is_empty() || symbol.len() > 64 || !symbol.chars().all(char::is_alphanumeric) {
@@ -50,7 +56,7 @@ pub(crate) fn wire_decimal(v: &Value) -> Result<BigDecimal> {
     }
     Ok(n)
 }
-pub(crate) fn ack_venue(
+pub fn ack_venue(
     command: &BrokerCommand,
     original: &BrokerCommand,
     bound: Option<u64>,
@@ -99,7 +105,7 @@ pub fn usdm_order_parameters(
     }
     Ok(p)
 }
-pub(crate) fn submit_params(c: &BrokerCommand) -> Result<BTreeMap<String, String>> {
+pub fn submit_params(c: &BrokerCommand) -> Result<BTreeMap<String, String>> {
     let v = c.record();
     let r = &v["request"];
     let intent = &r["execution_intent"];

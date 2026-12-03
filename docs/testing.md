@@ -10,11 +10,10 @@
 python3 scripts/unit_tests.py
 ```
 
-脚本从 Cargo 工作区选取 `crates/` 下的包，只运行 Cargo `--lib` 测试目标。测试由库内 Rust 模块挂载，
-不运行 Cargo 集成目标、文档测试、后端、插件或其他语言测试，不需要启动应用或数据库。
+脚本从 Cargo 工作区选取 `crates/` 和 `plugs/` 下的 Rust 库，只运行 Cargo `--lib` 测试目标。测试由库内 Rust 模块挂载，无需启动应用或数据库。Cargo 集成目标、文档测试及默认忽略的测试仍由各自的专项入口运行。
 [持续 CI](../.github/workflows/quality.yml) 中唯一的测试作业运行这个脚本。
 OpenAPI 与 Gateway 的正式协议及其兼容性要求按各自契约治理。
-当前阶段在 Mac 主机只运行上述库单元测试。
+当前阶段在可用宿主机上原生运行上述库单元测试，记录实际验证平台。
 
 ## 功能测试与专项验证
 

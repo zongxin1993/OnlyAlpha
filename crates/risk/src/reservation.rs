@@ -108,7 +108,10 @@ impl Manager {
         } else if op == "TERMINAL" {
             aliases.push(key("terminal_source", &id(&r["source_ref"])?));
         } else {
-            aliases.push(key("stage", &json!([order, id(&r["stage"])?]).to_string()));
+            aliases.push(key(
+                "stage",
+                &onlyalpha_json::compact_text(&json!([order, id(&r["stage"])?])),
+            ));
         }
         let existing = aliases
             .iter()

@@ -19,100 +19,39 @@ fn day(s: &str) -> OnlyTradingDay {
 fn instrument(s: &str) -> OnlyInstrumentId {
     s.parse().unwrap()
 }
-fn bundle(version: &str, refs: Value) -> Bundle {
-    Factory
-        .resolve(PLUGIN_ID, PRODUCT_ID, version, &json!({"references":refs}))
-        .unwrap()
+fn references(rows: &[Value]) -> ReferenceAuthority {
+    ReferenceAuthority::new(
+        rows.iter()
+            .map(|row| Reference::from_record(row).unwrap())
+            .collect(),
+    )
+    .unwrap()
 }
 fn compile(version: &str, raw: Value, date: &str) -> CompiledPolicy {
     let id = instrument(raw["instrument_id"].as_str().unwrap());
-    let b = bundle(version, json!([raw]));
-    b.compiler().compile(b.reference(), &id, day(date)).unwrap()
+    PolicyCompiler::new(version)
+        .unwrap()
+        .compile(&references(&[raw]), &id, day(date))
+        .unwrap()
 }
 fn number(v: &Value) -> OnlyDecimal {
     v.as_str().unwrap().parse().unwrap()
 }
 
 #[test]
-fn factory_returns_one_immutable_effective_bundle_with_real_owners() {
-    let first = bundle("2025.1", json!([reference()]));
-    let repeated = bundle("2025.1", json!([reference()]));
-    assert_eq!(first.record(), repeated.record());
-    assert_eq!(first.fingerprint(), repeated.fingerprint());
-    assert_eq!(first.fingerprint().len(), 64);
-    assert_eq!(
-        first
-            .reference()
-            .resolve(&instrument("600000.XSHG"), day("2026-01-05"))
-            .unwrap()
-            .record()["source_version"],
-        "plugin-test-v1"
-    );
-    let before = first.record();
-    let mut detached = first.record();
-    detached["provider_plugin_id"] = json!("foreign");
-    assert_eq!(first.record(), before);
-    assert_ne!(detached, first.record());
-    assert_ne!(
-        bundle("2026.07", json!([reference()])).fingerprint(),
-        first.fingerprint()
-    );
+fn immutable_reference_view_and_compiler_reject_invalid_inputs() {
+    let refs = references(&[reference()]);
+    let before = refs.record();
+    let mut detached = refs.record();
+    detached["references"] = Value::Null;
+    assert_eq!(refs.record(), before);
+    assert_ne!(refs.record(), detached);
+    assert_eq!(refs.fingerprint().len(), 64);
+    assert!(PolicyCompiler::new("2099.1").is_err());
+    assert!(ReferenceAuthority::new(vec![]).is_err());
+    assert!(Reference::from_record(&json!(1)).is_err());
 }
-#[test]
-fn factory_rejects_unknown_identity_version_missing_and_extra_configuration() {
-    for (plugin, product, version, config, code) in [
-        (
-            PLUGIN_ID,
-            "OTHER",
-            "2025.1",
-            json!({"references":[reference()]}),
-            "UNSUPPORTED_MARKET_PRODUCT",
-        ),
-        (
-            PLUGIN_ID,
-            PRODUCT_ID,
-            "2099.1",
-            json!({"references":[reference()]}),
-            "UNSUPPORTED_MARKET_PRODUCT_VERSION",
-        ),
-        (
-            PLUGIN_ID,
-            PRODUCT_ID,
-            "2025.1",
-            json!({}),
-            "INVALID_CN_A_SHARE_CONFIGURATION",
-        ),
-        (
-            PLUGIN_ID,
-            PRODUCT_ID,
-            "2025.1",
-            json!({"references":[reference()],"fallback":true}),
-            "INVALID_CN_A_SHARE_CONFIGURATION",
-        ),
-        (
-            "foreign",
-            PRODUCT_ID,
-            "2025.1",
-            json!({"references":[reference()]}),
-            "CN_A_SHARE_PROVIDER_IDENTITY_MISMATCH",
-        ),
-    ] {
-        assert_eq!(
-            Factory
-                .resolve(plugin, product, version, &config)
-                .unwrap_err()
-                .0,
-            code
-        );
-    }
-    for refs in [json!([]), json!([1]), Value::Null] {
-        assert!(
-            Factory
-                .resolve(PLUGIN_ID, PRODUCT_ID, "2025.1", &json!({"references":refs}))
-                .is_err()
-        );
-    }
-}
+
 #[test]
 fn reference_order_effective_boundaries_and_overlap_have_one_identity() {
     let mut first = reference();
@@ -121,25 +60,19 @@ fn reference_order_effective_boundaries_and_overlap_have_one_identity() {
     second["effective_from"] = json!("2025-01-02");
     second["previous_close"] = json!("10.10");
     second["source_version"] = json!("next");
-    let left = bundle("2025.1", json!([first.clone(), second.clone()]));
-    let right = bundle("2025.1", json!([second.clone(), first.clone()]));
+    let left = references(&[first.clone(), second.clone()]);
+    let right = references(&[second.clone(), first.clone()]);
     assert_eq!(left.fingerprint(), right.fingerprint());
     let id = instrument("600000.XSHG");
     assert_eq!(
-        left.reference()
-            .resolve(&id, day("2025-01-01"))
-            .unwrap()
-            .record()["source_version"],
+        left.resolve(&id, day("2025-01-01")).unwrap().record()["source_version"],
         "plugin-test-v1"
     );
     assert_eq!(
-        left.reference()
-            .resolve(&id, day("2025-01-02"))
-            .unwrap()
-            .record()["source_version"],
+        left.resolve(&id, day("2025-01-02")).unwrap().record()["source_version"],
         "next"
     );
-    assert!(left.reference().resolve(&id, day("2024-12-31")).is_err());
+    assert!(left.resolve(&id, day("2024-12-31")).is_err());
     assert!(
         ReferenceAuthority::new(vec![
             Reference::from_record(&reference()).unwrap(),
@@ -230,10 +163,11 @@ fn compiler_freezes_board_st_matrix_and_exact_profile_effective_dates() {
         ("2025.1", "2026-07-06"),
         ("2026.07", "2026-07-05"),
     ] {
-        let b = bundle(version, json!([reference()]));
+        let refs = references(&[reference()]);
         assert_eq!(
-            b.compiler()
-                .compile(b.reference(), &instrument("600000.XSHG"), day(date))
+            PolicyCompiler::new(version)
+                .unwrap()
+                .compile(&refs, &instrument("600000.XSHG"), day(date))
                 .unwrap_err()
                 .0,
             "MARKET_PRODUCT_VERSION_NOT_EFFECTIVE"
@@ -451,12 +385,12 @@ fn frozen_public_reference_fixture_is_consumed_by_the_actual_reference_and_compi
         .collect::<String>();
     assert_eq!(raw_digest, manifest["files"]["references.json"]);
     let rows: Value = serde_json::from_slice(bytes).unwrap();
-    let b = bundle("2025.1", rows.clone());
+    let refs = references(rows.as_array().unwrap());
     for row in rows.as_array().unwrap() {
-        let compiled = b
-            .compiler()
+        let compiled = PolicyCompiler::new("2025.1")
+            .unwrap()
             .compile(
-                b.reference(),
+                &refs,
                 &instrument(row["instrument_id"].as_str().unwrap()),
                 day("2025-01-02"),
             )
@@ -470,12 +404,11 @@ fn frozen_public_reference_fixture_is_consumed_by_the_actual_reference_and_compi
             }
         );
         assert!(
-            b.reference()
-                .resolve(
-                    &instrument(row["instrument_id"].as_str().unwrap()),
-                    day("2025-01-03")
-                )
-                .is_err()
+            refs.resolve(
+                &instrument(row["instrument_id"].as_str().unwrap()),
+                day("2025-01-03")
+            )
+            .is_err()
         );
     }
 }

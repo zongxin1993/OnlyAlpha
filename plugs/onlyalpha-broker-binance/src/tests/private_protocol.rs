@@ -36,4 +36,42 @@ fn ambiguous_side_effect_is_unknown_and_definitive_parameter_rejection_is_known(
     }
     assert_eq!(error_outcome(400, None), DispatchResult::Unknown);
     assert_eq!(error_outcome(400, Some(-1102)), DispatchResult::Rejected);
+
+    let response = wire_json(br#"{"code":-1021,"extension":1.5}"#).unwrap();
+    assert_eq!(
+        error_outcome(400, response["code"].as_i64()),
+        DispatchResult::Rejected
+    );
+    let finite_underflow = wire_json(br#"{"code":-1021,"extension":1e-4097}"#).unwrap();
+    assert_eq!(
+        error_outcome(400, finite_underflow["code"].as_i64()),
+        DispatchResult::Rejected
+    );
+    let large_integer = "9".repeat(400);
+    let exact = format!(r#"{{"code":-1021,"extension":[{large_integer},-0.0,-1e-4097]}}"#);
+    let exact = wire_json(exact.as_bytes()).unwrap();
+    assert_eq!(
+        exact["extension"][0].as_number().unwrap().as_str(),
+        large_integer
+    );
+    assert_eq!(exact["extension"][1].as_number().unwrap().as_str(), "-0.0");
+    assert_eq!(
+        exact["extension"][2].as_number().unwrap().as_str(),
+        "-1e-4097"
+    );
+    let overflowing_mantissa = format!(r#"{{"code":-1021,"extension":{}.1}}"#, "9".repeat(309));
+    for raw in [
+        r#"{"code":-1021,"extension":1e999}"#,
+        &overflowing_mantissa,
+        r#"{"code":-1021,"co\u0064e":-1022}"#,
+        r#"{"code":{"$serde_json::private::Number":"-1021"}}"#,
+    ] {
+        assert!(wire_json(raw.as_bytes()).is_err());
+    }
+    let exhausted_work = format!(
+        r#"{{"code":-1021,"extension":{}{}}}"#,
+        "[".repeat(40),
+        "]".repeat(40)
+    );
+    assert!(wire_json(exhausted_work.as_bytes()).is_err());
 }

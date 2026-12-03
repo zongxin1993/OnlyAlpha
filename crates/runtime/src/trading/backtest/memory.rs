@@ -44,7 +44,7 @@ impl ExecutionBinding {
             return Err(err("MEMORY_VENUE_MODEL"));
         }
         let record = json!({"schema_version":1,"kind":"FINITE_BACKTEST","configuration":configuration.record(),"policy_settings":settings,"initial_ns":initial_ns.to_string(),"cluster":cluster,"resolver":resolver,"initial_factor_state":"GENESIS","venue":{"artifact":venue.artifact,"settings":venue.settings,"source":venue.source},"panel":{"snapshot":panel.snapshot(),"content":panel.content_digest(),"warmup":panel.warmup()}});
-        if record.to_string().len() > 128 * 1024 * 1024 {
+        if onlyalpha_json::compact_len(&record) > 128 * 1024 * 1024 {
             return Err(err("MEMORY_BUDGET"));
         }
         Ok(Self {

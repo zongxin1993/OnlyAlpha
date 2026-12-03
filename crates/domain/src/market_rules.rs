@@ -10,6 +10,11 @@ use crate::{
     value::{OnlyMoney, OnlyPrice, OnlyQuantity, OnlyRate},
 };
 use bigdecimal::num_bigint::BigInt;
+use onlyalpha_json::JsonLimits;
+
+#[cfg(test)]
+#[path = "tests/market_rules_tests.rs"]
+mod tests;
 
 domain_model!(OnlyValidationResult,OnlyValidationResultInput,1,None,{violations:Vec<String>});
 impl OnlyValidationResult {
@@ -171,20 +176,63 @@ domain_model!(OnlyStaticLimitRules,OnlyStaticLimitRulesInput,1,None,{
     minimum_quantity:Option<OnlyDecimal>,maximum_quantity:Option<OnlyDecimal>,
     minimum_notional:Option<OnlyDecimal>,maximum_notional:Option<OnlyDecimal>,multiplier:OnlyDecimal,
 });
+
+/// 市场编译正文的通用版本字段及读写预算。
+pub const COMPILED_POLICY_VERSION: u64 = 2;
+pub const COMPILED_POLICY_JSON_LIMITS: JsonLimits = JsonLimits {
+    max_input_bytes: 1024 * 1024,
+    max_output_bytes: 1024 * 1024,
+    max_depth: 64,
+    max_nodes: 1024 * 1024,
+    max_object_members: 1024 * 1024,
+    max_errors: 1,
+    max_number_bytes: 1024 * 1024,
+    max_abs_exponent: Some(4096),
+};
+
+fn verified_compiled_policy(raw: &str, policy: &str) -> Result<serde_json::Value, OnlyDomainError> {
+    use sha2::{Digest, Sha256};
+    if raw.len() > COMPILED_POLICY_JSON_LIMITS.max_input_bytes {
+        return Err(invalid("compiled market policy size"));
+    }
+    let digest: String = Sha256::digest(raw.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if digest != policy {
+        return Err(invalid("compiled market policy identity mismatch"));
+    }
+    let parsed = onlyalpha_json::parse_value(raw.as_bytes(), &COMPILED_POLICY_JSON_LIMITS)
+        .map_err(|_| invalid("compiled market policy JSON"))?;
+    if parsed["compiled_policy_version"].as_u64() != Some(COMPILED_POLICY_VERSION)
+        || parsed.get("policy_fingerprint").is_some()
+    {
+        return Err(invalid("compiled market policy version or identity field"));
+    }
+    let encoded = onlyalpha_json::encode(&parsed, &COMPILED_POLICY_JSON_LIMITS)
+        .map_err(|_| invalid("compiled market policy encoding"))?;
+    if encoded != raw.as_bytes() {
+        return Err(invalid("compiled market policy noncanonical bytes"));
+    }
+    Ok(parsed)
+}
+
+/// 从同一份原编译正文验证并提取的通用市场属性。
+pub struct OnlyCompiledMarketPolicy {
+    pub rules: OnlyStaticLimitRules,
+    pub economics: serde_json::Value,
+    pub compiled_at: OnlyUtcDateTime,
+    pub continuous_utc_calendar: bool,
+}
+
 impl OnlyStaticLimitRules {
     /// 从市场生产者原编译正文推导规则；原策略身份绑定正文的确切字节。
     pub fn from_compiled_policy_json(raw: &str, policy: &str) -> Result<Self, OnlyDomainError> {
+        Self::from_verified_policy(&verified_compiled_policy(raw, policy)?, policy)
+    }
+
+    fn from_verified_policy(p: &serde_json::Value, policy: &str) -> Result<Self, OnlyDomainError> {
         use crate::base::OnlyDomainModel;
-        use sha2::{Digest, Sha256};
-        let digest: String = Sha256::digest(raw.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if raw.len() > 1024 * 1024 || digest != policy {
-            return Err(invalid("compiled market policy identity mismatch"));
-        }
-        let p: serde_json::Value =
-            serde_json::from_str(raw).map_err(|_| invalid("compiled market policy JSON"))?;
         let time = |key: &str| -> Result<OnlyUtcDateTime, OnlyDomainError> {
             p[key]
                 .as_str()
@@ -220,18 +268,31 @@ impl OnlyStaticLimitRules {
         }
         Self::from_record(&rules)
     }
-    /// 从同一原编译正文取得消费者依赖的通用经济字段，保留完整原策略身份校验。
-    pub fn compiled_economics(
+    /// 校验原字节身份后，一次读取限价规则、日历属性和经济参数。
+    pub fn read_compiled_policy(
         raw: &str,
-        policy: &str,
-    ) -> Result<serde_json::Value, OnlyDomainError> {
-        Self::from_compiled_policy_json(raw, policy)?;
-        let p: serde_json::Value =
-            serde_json::from_str(raw).map_err(|_| invalid("compiled market policy JSON"))?;
-        Self::normalize_economics(
-            serde_json::json!({"instrument":p["instrument_id"],"market_product":p["market_product"],"contract_type":p["contract_type"],"position_mode":p["position_mode"],"margin_mode":p["margin_mode"],"settlement_currency":p["settlement_currency"],"multiplier":p["contract_multiplier"],"margin_segments":p["margin_segments"],"funding_schedule":p["funding_schedule"]}),
-        )
+        fingerprint: &str,
+    ) -> Result<OnlyCompiledMarketPolicy, OnlyDomainError> {
+        let policy = verified_compiled_policy(raw, fingerprint)?;
+        onlyalpha_json::validate_record(&policy)
+            .map_err(|_| invalid("compiled market policy record encoding"))?;
+        let rules = Self::from_verified_policy(&policy, fingerprint)?;
+        let compiled_at = policy["as_of"]
+            .as_str()
+            .ok_or_else(|| invalid("compiled market policy time"))?
+            .parse()?;
+        let economics = Self::normalize_economics(
+            serde_json::json!({"instrument":policy["instrument_id"],"market_product":policy["market_product"],"contract_type":policy["contract_type"],"position_mode":policy["position_mode"],"margin_mode":policy["margin_mode"],"settlement_currency":policy["settlement_currency"],"multiplier":policy["contract_multiplier"],"margin_segments":policy["margin_segments"],"funding_schedule":policy["funding_schedule"]}),
+        )?;
+        Ok(OnlyCompiledMarketPolicy {
+            rules,
+            economics,
+            compiled_at,
+            continuous_utc_calendar: policy["timezone"] == "UTC"
+                && policy["continuous_24x7"] == true,
+        })
     }
+
     /// 规范化同一个通用经济投影，用于原生产者与实际配置的值比较。
     pub fn normalize_economics(
         mut p: serde_json::Value,
@@ -311,7 +372,7 @@ impl OnlyStaticLimitRules {
     pub fn content_fingerprint(&self) -> String {
         use crate::base::OnlyDomainModel;
         use sha2::{Digest, Sha256};
-        Sha256::digest(self.to_record().to_string().as_bytes())
+        Sha256::digest(&onlyalpha_json::compact_bytes(&self.to_record()))
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()

@@ -11,7 +11,7 @@
 
 不实现具体存储驱动或券商规则，不授予正式 Runtime 激活；每类资金、仓位、风险等事实仍由其所属组件管理。
 
-直接依赖的仓内库包括只提供规范事实身份解码的 [onlyalpha-broker](../broker/README.md)、[`onlyalpha-margin`](../margin/README.md)、[`onlyalpha-settlement`](../settlement/README.md)、[`onlyalpha-fee`](../fee/README.md)、[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-order`](../order/README.md)、[`onlyalpha-position`](../position/README.md)、[`onlyalpha-account`](../account/README.md)、[`onlyalpha-strategy-ledger`](../strategy-ledger/README.md)、[`onlyalpha-risk`](../risk/README.md)。
+直接依赖的仓内库包括只提供规范事实身份解码的 [onlyalpha-broker](../broker/README.md)、[`onlyalpha-margin`](../margin/README.md)、[`onlyalpha-settlement`](../settlement/README.md)、[`onlyalpha-fee`](../fee/README.md)、[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-order`](../order/README.md)、[`onlyalpha-position`](../position/README.md)、[`onlyalpha-account`](../account/README.md)、[`onlyalpha-strategy-ledger`](../strategy-ledger/README.md)、[`onlyalpha-risk`](../risk/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
@@ -58,6 +58,8 @@ pub use backtest_result::{BacktestResult, TranscriptDraft};
 完整 checkpoint 改变时先丢弃旧基线，恢复错误不回退。该上下文不提供可变组件、Store、Ready、派发或提交权限，
 也不验证调用方的 Run/原始来源归属；调用方须逐次证明实际来源，并把上下文限制在同一次来源验证内。
 原 `Components::admission_rejection` 每次仍新建上下文并完整冷恢复，任意 checkpoint 的恢复契约不变。
+
+[Prepared 和 Record 读取](src/coordinator.rs) 绑定同一规范记录及摘要。嵌入记录直接检查字段类型，Prepared 的字节解码走公共严格读取。紧凑观察数据保留原字节和延迟展开能力。组件恢复由各自的 Manager 校验，记录读取不授予派发权限。
 
 ## 状态与生命周期
 

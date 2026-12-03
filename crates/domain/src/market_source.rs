@@ -8,6 +8,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+#[path = "tests/market_source_tests.rs"]
+mod tests;
+
+const MAX_CUT_BYTES: usize = 32 * 1024 * 1024;
+
 fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -22,11 +28,31 @@ pub struct OnlyMarketSourceCut {
 }
 impl OnlyMarketSourceCut {
     pub fn read(bytes: &[u8], expected: &str) -> Result<Self, OnlyDomainError> {
-        if bytes.len() > 32 * 1024 * 1024 || sha(bytes) != expected {
+        if bytes.len() > MAX_CUT_BYTES || sha(bytes) != expected {
             return Err(invalid("market source cut digest or size"));
         }
-        let rows: Vec<Value> =
-            serde_json::from_slice(bytes).map_err(|_| invalid("market source cut encoding"))?;
+        let record = onlyalpha_json::parse_record(bytes, MAX_CUT_BYTES)
+            .map_err(|_| invalid("market source cut encoding"))?;
+        Self::from_verified_record(&record, expected)
+    }
+    /// Verify an already decoded cut against the caller-held compact encoding digest.
+    pub fn read_record(record: &Value, expected: &str) -> Result<Self, OnlyDomainError> {
+        let encoded =
+            onlyalpha_json::encode_record(record, MAX_CUT_BYTES).map_err(|error| match error {
+                onlyalpha_json::JsonError::ResourceLimit => {
+                    invalid("market source cut digest or size")
+                }
+                _ => invalid("market source cut encoding"),
+            })?;
+        if sha(&encoded) != expected {
+            return Err(invalid("market source cut digest or size"));
+        }
+        Self::from_verified_record(record, expected)
+    }
+    fn from_verified_record(record: &Value, expected: &str) -> Result<Self, OnlyDomainError> {
+        let rows = record
+            .as_array()
+            .ok_or_else(|| invalid("market source cut encoding"))?;
         let mut facts = BTreeMap::new();
 
         for row in rows {

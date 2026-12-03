@@ -106,7 +106,7 @@ fn canonical_fee_fingerprints_match_independent_preimages_and_detect_tampering()
         "ce4166f857f7c0190523193a2c1d234cf38868602db8fb9df0df283102dc381c"
     );
     assert_eq!(
-        OnlyOrderFeePolicyBinding::from_json(&bound.to_json().unwrap()).unwrap(),
+        OnlyOrderFeePolicyBinding::from_record(&bound.to_record()).unwrap(),
         bound
     );
     let mut corrupt = bound.to_record();

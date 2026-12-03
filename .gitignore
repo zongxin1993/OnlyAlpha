@@ -52,10 +52,6 @@ coverage.xml
 .test-metrics/
 test-results/
 node_modules/
-packages/frontend/dist/
-packages/frontend/coverage/
-packages/frontend/playwright-report/
-packages/frontend/test-results/
 *.tsbuildinfo
 .test-cache/
 .baseline-*.txt

@@ -261,6 +261,11 @@ impl CompiledComponent {
             PluginKind::ExtendedOperator => EXTENDED_OPERATOR_SIGS,
             PluginKind::MarketRule => MARKET_RULE_SIGS,
             PluginKind::Strategy => STRATEGY_SIGS,
+            PluginKind::DataSource | PluginKind::Broker => {
+                return Err(Error::InvalidHostInput(
+                    "I/O provider requires a verified provider world".into(),
+                ));
+            }
         };
         Self::compile_with_contract(
             engine,
@@ -296,6 +301,22 @@ impl CompiledComponent {
         expected_sha256: &str,
         budget: ResourceBudget,
     ) -> Result<Self> {
+        let compiled = Self::compile_artifact(engine, wasm_bytes, expected_sha256, budget)?;
+        validate_pure_component(
+            compiled.engine.engine(),
+            &compiled.component,
+            interface,
+            signatures,
+        )?;
+        Ok(compiled)
+    }
+
+    pub(crate) fn compile_artifact(
+        engine: Arc<WasmHostEngine>,
+        wasm_bytes: &[u8],
+        expected_sha256: &str,
+        budget: ResourceBudget,
+    ) -> Result<Self> {
         budget.validate()?;
         if wasm_bytes.is_empty() {
             return Err(Error::InvalidArtifact("empty wasm artifact".into()));
@@ -324,8 +345,6 @@ impl CompiledComponent {
             Error::InvalidArtifact(format!("component compilation failed: {err:?}"))
         })?;
 
-        validate_pure_component(engine.engine(), &component, interface, signatures)?;
-
         Ok(Self {
             engine,
             component,
@@ -348,6 +367,23 @@ impl CompiledComponent {
     pub(crate) fn wit_contract_version(&self) -> &'static str {
         WIT_CONTRACT_VERSION
     }
+}
+
+pub(crate) fn with_metered_store<T>(
+    store: &mut Store<SandboxState>,
+    metrics: &HostMetrics,
+    call: impl FnOnce(&mut Store<SandboxState>) -> wasmtime::Result<T>,
+) -> Result<T> {
+    let budget = store.data().budget();
+    let fuel = budget.max_fuel_per_call;
+    let lift = budget.max_host_lift_bytes;
+    store.data_mut().reset_call_flags();
+    store.set_hostcall_fuel(lift);
+    store
+        .set_fuel(fuel + FUEL_METER_RESERVE)
+        .map_err(|error| Error::HostInitialization(error.to_string()))?;
+    let result = call(store);
+    finish_metered_execution(result, store, metrics, fuel, lift).map(|(value, _)| value)
 }
 
 fn validate_pure_component(

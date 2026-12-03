@@ -5,15 +5,6 @@ use serde_json::{Map, Value};
 pub trait OnlyDomainModel: Sized {
     fn to_record(&self) -> Value;
     fn from_record(value: &Value) -> Result<Self, OnlyDomainError>;
-    fn to_json(&self) -> Result<String, OnlyDomainError> {
-        serde_json::to_string(&self.to_record())
-            .map_err(|e| OnlyDomainError::Serialization(e.to_string()))
-    }
-    fn from_json(input: &str) -> Result<Self, OnlyDomainError> {
-        let value = serde_json::from_str(input)
-            .map_err(|e| OnlyDomainError::Serialization(e.to_string()))?;
-        Self::from_record(&value).map_err(|e| OnlyDomainError::Serialization(e.to_string()))
-    }
 }
 
 pub(crate) fn record<'a>(

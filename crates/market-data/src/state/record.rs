@@ -11,12 +11,17 @@ use onlyalpha_domain::{
     market::{OnlyBar, OnlyBarType},
     time::OnlyTimestamp,
 };
-use serde_json::{Map, Number, Value, json};
+use onlyalpha_json::{Map, Number, Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     str::FromStr,
     sync::Arc,
 };
+
+#[cfg(test)]
+#[path = "../tests/snapshot_record.rs"]
+mod snapshot_record_tests;
+
 fn invalid(message: impl ToString) -> OnlyMarketDataStateError {
     OnlyMarketDataStateError::Record(message.to_string())
 }
@@ -207,11 +212,5 @@ impl OnlyMarketDataSnapshot {
         };
         result.validate().map_err(invalid)?;
         Ok(result)
-    }
-    pub fn to_json(&self) -> Result<String, OnlyMarketDataStateError> {
-        serde_json::to_string(&self.to_record()).map_err(invalid)
-    }
-    pub fn from_json(input: &str) -> Result<Self, OnlyMarketDataStateError> {
-        Self::from_record(&serde_json::from_str(input).map_err(invalid)?)
     }
 }

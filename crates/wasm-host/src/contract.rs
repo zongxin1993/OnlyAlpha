@@ -40,6 +40,8 @@ pub enum PluginKind {
     ExtendedOperator,
     MarketRule,
     Strategy,
+    DataSource,
+    Broker,
 }
 
 impl PluginKind {
@@ -48,6 +50,8 @@ impl PluginKind {
             Self::ExtendedOperator => "EXTENDED_OPERATOR",
             Self::MarketRule => "MARKET_RULE",
             Self::Strategy => "STRATEGY",
+            Self::DataSource => "DATA_SOURCE",
+            Self::Broker => "BROKER",
         }
     }
 
@@ -56,6 +60,8 @@ impl PluginKind {
             Self::ExtendedOperator => EXTENDED_OPERATOR_INTERFACE,
             Self::MarketRule => MARKET_RULE_INTERFACE,
             Self::Strategy => STRATEGY_INTERFACE,
+            Self::DataSource => "onlyalpha:provider/source@1.0.0",
+            Self::Broker => "onlyalpha:provider/broker@1.0.0",
         }
     }
 }
@@ -153,7 +159,7 @@ impl ArtifactBinding {
             "plugin_id": self.plugin_id,
             "wit_contract_version": self.wit_contract_version,
         });
-        sha256_hex(record.to_string().as_bytes())
+        sha256_hex(&onlyalpha_json::compact_bytes(&record))
     }
 }
 
@@ -227,7 +233,7 @@ impl ReadyCertificate {
             "warmup_null_verified": true,
             "wit_contract_version": wit_contract_version,
         });
-        let certificate_digest = sha256_hex(record.to_string().as_bytes());
+        let certificate_digest = sha256_hex(&onlyalpha_json::compact_bytes(&record));
         Self {
             plugin_id,
             operator_id: metadata.operator_id.clone(),

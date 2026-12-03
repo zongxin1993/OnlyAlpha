@@ -83,7 +83,7 @@ impl Manager {
         json!({"reservations":holds,"decisions":self.decisions,"request_inputs":self.request_inputs,"request_orders":self.request_orders,"receipts":self.receipts,"aliases":self.aliases,"sources":self.sources,"kill_switches":self.kills,"audits":self.audits,"sequence":self.sequence,"admission_epoch":self.epoch,"economic_watermark":self.watermark,"time":self.now.as_ref().map(ToString::to_string),"active_count":self.reservations.values().filter(|r|r.state=="ACTIVE").count()})
     }
     pub fn apply(&mut self, input: &Value) -> Result<Outcome, Error> {
-        if input.to_string().len() > 65536 {
+        if onlyalpha_json::compact_len(&input) > 65536 {
             return Err(err("RISK_COMMAND_BOUND"));
         }
         let mut command = input.clone();
@@ -201,7 +201,9 @@ impl Manager {
         if increases && status != Status::Duplicate {
             let limits = &candidate.config["admission_limits"];
             let count = candidate.journal.len() as u64;
-            let journal_bytes = serde_json::to_vec(&candidate.journal)?.len() as u64;
+            let journal_bytes = onlyalpha_json::measure(&candidate.journal, usize::MAX)
+                .map_err(|_| err("RISK_CAPACITY_NEW_RISK_BLOCKED"))?
+                as u64;
             let checkpoint_bytes = candidate.checkpoint()?.0.len() as u64;
             if count > uint(&limits["commands"])?
                 || journal_bytes > uint(&limits["journal_bytes"])?

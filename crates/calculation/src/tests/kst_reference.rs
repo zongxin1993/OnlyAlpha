@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::Integer;
 use std::collections::BTreeSet;
 
 use bigdecimal::{BigDecimal as Decimal, RoundingMode, Zero};
-use serde_json::{Map, Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
 use crate::talib_case_support::{Cell, check_modes, inputs, official, row, rows};
@@ -33,19 +34,16 @@ const PARAMS: [&str; 9] = [
 const DEFAULTS: [usize; 9] = [10, 15, 20, 30, 10, 10, 10, 15, 9];
 
 fn bind(parameters: [Option<usize>; 9]) -> crate::Result<BoundFactorGroup> {
-    let params: Map<String, Value> = PARAMS
+    let params: _ = PARAMS
         .into_iter()
         .zip(parameters)
-        .filter_map(|(name, v)| Some((name.to_owned(), v?.into())))
+        .filter_map(|(name, v)| Some((name.to_owned(), Integer(v? as u64))))
         .collect();
-    let mut request =
-        json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","group":"kst"});
-    if !params.is_empty() {
-        request["parameters"] = Value::Object(params);
-    }
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "kst");
+    let request = request.with_parameters(params);
     let allowed: BTreeSet<_> = ["close".to_owned()].into_iter().collect();
     FactorGroup::from_json("kst.group.json", GROUP, &MEMBERS)?.bind_with_dependencies(
-        &request.to_string(),
+        &request,
         &[],
         Some(&allowed),
     )

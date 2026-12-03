@@ -61,6 +61,37 @@ pub struct MarketBar {
     timestamp: OnlyTimestamp,
     instruments: Vec<OnlyInstrumentId>,
     cohort: Vec<BTreeMap<String, Cell>>,
+    source: Option<MarketSourcePosition>,
+}
+
+/// Position and exact input identity read from the owning ordered source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarketSourcePosition {
+    stream: String,
+    sequence: u64,
+    input: String,
+}
+
+impl MarketSourcePosition {
+    pub fn new(stream: String, sequence: u64, input: String) -> Result<Self> {
+        if !crate::session::sha(&stream) || !crate::session::sha(&input) || sequence == 0 {
+            return Err(error("TRADING_SOURCE_POSITION"));
+        }
+        Ok(Self {
+            stream,
+            sequence,
+            input,
+        })
+    }
+    pub fn stream(&self) -> &str {
+        &self.stream
+    }
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn input(&self) -> &str {
+        &self.input
+    }
 }
 
 impl MarketBar {
@@ -81,6 +112,7 @@ impl MarketBar {
             timestamp,
             instruments,
             cohort,
+            source: None,
         })
     }
 
@@ -94,6 +126,15 @@ impl MarketBar {
 
     pub fn cohort(&self) -> &[BTreeMap<String, Cell>] {
         &self.cohort
+    }
+
+    pub fn with_source_position(mut self, position: MarketSourcePosition) -> Self {
+        self.source = Some(position);
+        self
+    }
+
+    pub fn source_position(&self) -> Option<&MarketSourcePosition> {
+        self.source.as_ref()
     }
 }
 
@@ -232,12 +273,6 @@ enum FactorExecutor {
     Panel(PanelEventExecutor),
 }
 
-#[derive(Clone, Debug)]
-enum ExecutorSnapshot {
-    Series(DagState),
-    Panel(PanelDagState),
-}
-
 impl FactorExecutor {
     fn new(expr: &FactorExpr, instrument_count: usize) -> Result<Self> {
         if expr.has_cross_section() {
@@ -273,25 +308,6 @@ impl FactorExecutor {
         match self {
             Self::Series(executor) => Ok(vec![executor.step(&cohort[0]).map_err(boundary)?]),
             Self::Panel(executor) => executor.step(cohort).map_err(boundary),
-        }
-    }
-
-    fn snapshot(&self) -> ExecutorSnapshot {
-        match self {
-            Self::Series(executor) => ExecutorSnapshot::Series(executor.capture_state()),
-            Self::Panel(executor) => ExecutorSnapshot::Panel(executor.capture_state()),
-        }
-    }
-
-    fn resume(&mut self, snapshot: ExecutorSnapshot) -> Result<()> {
-        match (self, snapshot) {
-            (Self::Series(executor), ExecutorSnapshot::Series(state)) => {
-                executor.restore_state(state).map_err(boundary)
-            }
-            (Self::Panel(executor), ExecutorSnapshot::Panel(state)) => {
-                executor.restore_state(state).map_err(boundary)
-            }
-            _ => Err(error("TRADING_CHECKPOINT_LAYOUT")),
         }
     }
 
@@ -331,6 +347,14 @@ pub enum TradingEvent {
 pub enum EventOutcome {
     Market(BarOutcome),
     VenueObserved,
+    DispatchPending(onlyalpha_broker::DispatchObservation),
+}
+
+#[derive(Debug)]
+pub enum TradingRunState {
+    Drained,
+    DispatchPending(onlyalpha_broker::DispatchObservation),
+    RecoveryRequired,
 }
 
 #[derive(Debug)]
@@ -369,6 +393,14 @@ impl std::error::Error for TradingRunError {
 /// 按应用顺序交付输入；同一时刻的回报和行情保持原始先后关系。
 pub trait TradingEventPort {
     fn next_event(&mut self) -> Result<Option<TradingEvent>>;
+    /// Confirm this exact market input and its cursor against the original ordered source.
+    fn verify_market_input(&self, _: &MarketBar) -> Result<()> {
+        Err(error("TRADING_SOURCE_EVIDENCE_UNAVAILABLE"))
+    }
+    /// Position the same durable event source after its exact committed prefix.
+    fn resume_after(&mut self, _: &MarketSourcePosition) -> Result<()> {
+        Err(error("TRADING_SOURCE_RESTORE_UNAVAILABLE"))
+    }
 }
 
 /// 策略端口：只读取已绑定因子与只读账户快照，产出规范化下单意图。
@@ -389,9 +421,86 @@ pub trait StrategyPort {
 pub trait ExecutionPort {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
     /// 报错时原命令可能已经持久准入或派发，调用方须按原身份核对结果。
-    fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Vec<Value>>;
+    fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Submission>;
+    fn submit_verified(&mut self, input: VerifiedOrderIntent<'_>) -> Result<Submission> {
+        self.submit(input.intent, input.at)
+    }
+    /// Read the original dispatch status from the owning gateway. `false` means still pending.
+    fn dispatch_completed(&mut self, _: &onlyalpha_broker::DispatchObservation) -> Result<bool> {
+        Err(error("TRADING_DISPATCH_COMPLETION_UNSUPPORTED"))
+    }
+    fn requires_durable_input(&self) -> bool {
+        false
+    }
+    fn begin_input(&mut self, _: VerifiedMarketInput<'_>) -> Result<()> {
+        Err(error("TRADING_INPUT_STORE_UNAVAILABLE"))
+    }
+    fn complete_input(&mut self, _: CompletedMarketInput<'_>) -> Result<()> {
+        Err(error("TRADING_INPUT_STORE_UNAVAILABLE"))
+    }
     /// 由执行方核对范围、关联、重复与冲突；观察成功本身不证明成交。
     fn observe_venue(&mut self, fact: &onlyalpha_broker::Fact) -> Result<()>;
+}
+
+/// An intent produced by the engine while processing the original market input.
+pub struct VerifiedOrderIntent<'a> {
+    intent: &'a OrderIntent,
+    at: &'a OnlyTimestamp,
+}
+
+impl<'a> VerifiedOrderIntent<'a> {
+    pub fn intent(&self) -> &'a OrderIntent {
+        self.intent
+    }
+
+    pub fn at(&self) -> &'a OnlyTimestamp {
+        self.at
+    }
+}
+
+/// A market source position verified by the durable trading task before it opens an input.
+pub struct VerifiedMarketInput<'a> {
+    source: &'a MarketSourcePosition,
+    previous: &'a TradingCheckpointPosition,
+}
+
+/// The engine's position and checkpoint after the original input was consumed.
+pub struct CompletedMarketInput<'a> {
+    source: &'a MarketSourcePosition,
+    position: &'a TradingCheckpointPosition,
+    checkpoint: &'a Value,
+}
+
+impl<'a> CompletedMarketInput<'a> {
+    pub fn source(&self) -> &'a MarketSourcePosition {
+        self.source
+    }
+
+    pub fn position(&self) -> &'a TradingCheckpointPosition {
+        self.position
+    }
+
+    pub fn checkpoint(&self) -> &'a Value {
+        self.checkpoint
+    }
+}
+
+impl<'a> VerifiedMarketInput<'a> {
+    pub fn source(&self) -> &'a MarketSourcePosition {
+        self.source
+    }
+
+    pub fn previous(&self) -> &'a TradingCheckpointPosition {
+        self.previous
+    }
+}
+
+pub enum Submission {
+    Completed(Vec<Value>),
+    Pending {
+        original: onlyalpha_broker::DispatchObservation,
+        facts: Vec<Value>,
+    },
 }
 
 /// 策略在一个标的上的确定性产出。
@@ -441,7 +550,8 @@ impl BarOutcome {
 
 /// 统一事件主循环。引擎只负责因子求值、事件顺序与策略调用编排；
 /// 不含模式字段，也不决定任何市场、券商或存储实现。
-#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug)]
 pub struct TradingEngine {
     instruments: Vec<OnlyInstrumentId>,
     factors: Vec<BoundFactor>,
@@ -449,6 +559,22 @@ pub struct TradingEngine {
     timestamp: Option<OnlyTimestamp>,
     events: u64,
     submission_failed: bool,
+    pending: Option<PendingBar>,
+    recovery_only: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedBar {
+    bar: MarketBar,
+    factors: Vec<BoundFactor>,
+    outcome: BarOutcome,
+    next_intent: usize,
+}
+
+#[derive(Clone, Debug)]
+struct PendingBar {
+    prepared: PreparedBar,
+    original: onlyalpha_broker::DispatchObservation,
 }
 
 impl TradingEngine {
@@ -491,6 +617,8 @@ impl TradingEngine {
             timestamp: None,
             events: 0,
             submission_failed: false,
+            pending: None,
+            recovery_only: false,
         })
     }
 
@@ -523,6 +651,9 @@ impl TradingEngine {
         S: StrategyPort + ?Sized,
         E: ExecutionPort + ?Sized,
     {
+        if execution.requires_durable_input() && matches!(event, TradingEvent::Market(_)) {
+            return Err(error("TRADING_DURABLE_TASK_REQUIRED"));
+        }
         self.process(event, Some(strategy), execution)
     }
 
@@ -532,10 +663,11 @@ impl TradingEngine {
         strategy: Option<&S>,
         execution: &mut E,
     ) -> Result<EventOutcome> {
+        if self.pending.is_some() {
+            return Err(error("TRADING_INPUT_BACKPRESSURE"));
+        }
         match event {
-            TradingEvent::Market(bar) => self
-                .advance(bar, strategy, execution)
-                .map(EventOutcome::Market),
+            TradingEvent::Market(bar) => self.advance_input(bar, strategy, execution),
             TradingEvent::Venue(fact) => {
                 execution.observe_venue(fact)?;
                 Ok(EventOutcome::VenueObserved)
@@ -543,33 +675,50 @@ impl TradingEngine {
         }
     }
 
-    fn advance<S, E>(
+    fn advance<S: StrategyPort + ?Sized, E: ExecutionPort + ?Sized>(
         &mut self,
         bar: &MarketBar,
         strategy: Option<&S>,
         execution: &mut E,
-    ) -> Result<BarOutcome>
+    ) -> Result<BarOutcome> {
+        match self.advance_input(bar, strategy, execution)? {
+            EventOutcome::Market(outcome) => Ok(outcome),
+            _ => Err(error("TRADING_SYNCHRONOUS_MARKET_REQUIRED")),
+        }
+    }
+
+    fn advance_input<S, E>(
+        &mut self,
+        bar: &MarketBar,
+        strategy: Option<&S>,
+        execution: &mut E,
+    ) -> Result<EventOutcome>
     where
         S: StrategyPort + ?Sized,
         E: ExecutionPort + ?Sized,
     {
         self.validate_bar(bar)?;
-        let snapshots: Vec<ExecutorSnapshot> = self
-            .factors
-            .iter()
-            .map(|factor| factor.executor.snapshot())
-            .collect();
-        match self.step(bar, strategy, execution) {
-            Ok(outcome) => Ok(outcome),
-            Err(failure) => match self.rollback(snapshots) {
-                Ok(()) => Err(failure),
-                Err(rollback) => Err(error(&format!("TRADING_ROLLBACK_FAILED:{}", rollback.0))),
-            },
+        let prepared = self.prepare_bar(bar, strategy, execution)?;
+        if execution.requires_durable_input() {
+            let result = bar
+                .source_position()
+                .ok_or_else(|| error("TRADING_SOURCE_POSITION_REQUIRED"))
+                .and_then(|source| {
+                    execution.begin_input(VerifiedMarketInput {
+                        source,
+                        previous: &self.checkpoint_position(),
+                    })
+                });
+            if let Err(failure) = result {
+                self.recovery_only = true;
+                return Err(failure);
+            }
         }
+        self.submit_bar(prepared, execution)
     }
 
     fn validate_bar(&self, bar: &MarketBar) -> Result<()> {
-        if self.submission_failed {
+        if self.submission_failed || self.recovery_only {
             return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
         }
         if bar.instruments() != self.instruments {
@@ -585,25 +734,25 @@ impl TradingEngine {
         Ok(())
     }
 
-    fn step<S, E>(
-        &mut self,
+    fn prepare_bar<S, E>(
+        &self,
         bar: &MarketBar,
         strategy: Option<&S>,
         execution: &mut E,
-    ) -> Result<BarOutcome>
+    ) -> Result<PreparedBar>
     where
         S: StrategyPort + ?Sized,
         E: ExecutionPort + ?Sized,
     {
+        let mut factors = self.factors.clone();
         let mut values = vec![Vec::with_capacity(self.factors.len()); self.instruments.len()];
-        for factor in &mut self.factors {
+        for factor in &mut factors {
             let column = factor.executor.step(bar.cohort())?;
             for (row, cell) in values.iter_mut().zip(column) {
                 row.push(cell);
             }
         }
         let mut intents = Vec::new();
-        let mut facts = Vec::new();
         if let Some(strategy) = strategy {
             let account = execution.account(bar.timestamp())?;
             for (index, instrument) in self.instruments.iter().enumerate() {
@@ -619,23 +768,51 @@ impl TradingEngine {
                 }
             }
         }
-        for decision in &intents {
-            match execution.submit(decision.intent(), bar.timestamp()) {
-                Ok(submitted) => facts.extend(submitted),
+        Ok(PreparedBar {
+            bar: bar.clone(),
+            factors,
+            outcome: BarOutcome {
+                timestamp: bar.timestamp().clone(),
+                values,
+                intents,
+                facts: Vec::new(),
+            },
+            next_intent: 0,
+        })
+    }
+
+    fn submit_bar<E: ExecutionPort + ?Sized>(
+        &mut self,
+        mut prepared: PreparedBar,
+        execution: &mut E,
+    ) -> Result<EventOutcome> {
+        while let Some(decision) = prepared.outcome.intents.get(prepared.next_intent) {
+            match execution.submit_verified(VerifiedOrderIntent {
+                intent: decision.intent(),
+                at: prepared.bar.timestamp(),
+            }) {
+                Ok(Submission::Completed(facts)) => prepared.outcome.facts.extend(facts),
+                Ok(Submission::Pending { original, facts }) => {
+                    prepared.outcome.facts.extend(facts);
+                    prepared.next_intent += 1;
+                    self.pending = Some(PendingBar {
+                        prepared,
+                        original: original.clone(),
+                    });
+                    return Ok(EventOutcome::DispatchPending(original));
+                }
                 Err(failure) => {
                     self.submission_failed = true;
+                    self.recovery_only |= execution.requires_durable_input();
                     return Err(failure);
                 }
             }
+            prepared.next_intent += 1;
         }
-        self.timestamp = Some(bar.timestamp().clone());
+        self.factors = prepared.factors;
+        self.timestamp = Some(prepared.bar.timestamp().clone());
         self.events += 1;
-        Ok(BarOutcome {
-            timestamp: bar.timestamp().clone(),
-            values,
-            intents,
-            facts,
-        })
+        Ok(EventOutcome::Market(prepared.outcome))
     }
 
     fn named_values(&self, cells: &[Cell]) -> Result<Vec<NamedFactor>> {
@@ -649,11 +826,55 @@ impl TradingEngine {
             .collect()
     }
 
-    fn rollback(&mut self, snapshots: Vec<ExecutorSnapshot>) -> Result<()> {
-        for (factor, snapshot) in self.factors.iter_mut().zip(snapshots) {
-            factor.executor.resume(snapshot)?;
+    /// Re-read the original dispatch and run only its suspended market input. The caller
+    /// delivers this control signal independently of the ordered Market/Venue event stream.
+    pub fn resume_dispatch<E: ExecutionPort + ?Sized>(
+        &mut self,
+        original: &onlyalpha_broker::DispatchObservation,
+        execution: &mut E,
+    ) -> Result<Option<(TradingEvent, EventOutcome)>> {
+        if execution.requires_durable_input() {
+            return Err(error("TRADING_DURABLE_TASK_REQUIRED"));
         }
-        Ok(())
+        self.resume_pending(original, execution)
+    }
+
+    fn resume_pending<E: ExecutionPort + ?Sized>(
+        &mut self,
+        original: &onlyalpha_broker::DispatchObservation,
+        execution: &mut E,
+    ) -> Result<Option<(TradingEvent, EventOutcome)>> {
+        let Some(pending) = &self.pending else {
+            return Ok(None);
+        };
+        if pending.original.command() != original.command()
+            || pending.original.record() != original.record()
+            || pending.original.binding() != original.binding()
+        {
+            return Err(error("TRADING_DISPATCH_COMPLETION_RELATION"));
+        }
+        let event = TradingEvent::Market(pending.prepared.bar.clone());
+        match execution.dispatch_completed(&pending.original) {
+            Ok(false) => {
+                return Ok(Some((
+                    event,
+                    EventOutcome::DispatchPending(original.clone()),
+                )));
+            }
+            Ok(true) => (),
+            Err(failure) => {
+                self.pending = None;
+                self.submission_failed = true;
+                self.recovery_only |= execution.requires_durable_input();
+                return Err(failure);
+            }
+        }
+        let prepared = self
+            .pending
+            .take()
+            .expect("matching pending dispatch")
+            .prepared;
+        Ok(Some((event, self.submit_bar(prepared, execution)?)))
     }
 
     pub fn run<P, S, E>(
@@ -662,12 +883,17 @@ impl TradingEngine {
         strategy: &S,
         execution: &mut E,
         consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<()>,
-    ) -> std::result::Result<(), TradingRunError>
+    ) -> std::result::Result<TradingRunState, TradingRunError>
     where
         P: TradingEventPort + ?Sized,
         S: StrategyPort + ?Sized,
         E: ExecutionPort + ?Sized,
     {
+        if execution.requires_durable_input() {
+            return Err(TradingRunError::Source(error(
+                "TRADING_DURABLE_TASK_REQUIRED",
+            )));
+        }
         self.drive(
             |_, _| source.next_event().map_err(TradingRunError::Source),
             strategy,
@@ -687,12 +913,40 @@ impl TradingEngine {
         execution: &mut E,
         warmup: u64,
         mut consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<()>,
-    ) -> std::result::Result<(), TradingRunError>
+    ) -> std::result::Result<TradingRunState, TradingRunError>
     where
         S: StrategyPort + ?Sized,
         E: ExecutionPort + ?Sized,
     {
-        while let Some(event) = next(self, execution)? {
+        if self.recovery_only {
+            return Ok(TradingRunState::RecoveryRequired);
+        }
+        if let Some(pending) = &self.pending {
+            let original = pending.original.clone();
+            let current = TradingEvent::Market(pending.prepared.bar.clone());
+            if let Some((event, outcome)) =
+                self.resume_pending(&original, execution).map_err(|error| {
+                    TradingRunError::Processing {
+                        event: Box::new(current),
+                        error,
+                    }
+                })?
+            {
+                if let EventOutcome::DispatchPending(original) = outcome {
+                    return Ok(TradingRunState::DispatchPending(original));
+                }
+                self.consume_outcome(event, outcome, execution, &mut consume)?;
+            }
+        }
+        loop {
+            let event = match next(self, execution) {
+                Ok(Some(event)) => event,
+                Ok(None) => return Ok(TradingRunState::Drained),
+                Err(failure) => {
+                    self.recovery_only |= execution.requires_durable_input();
+                    return Err(failure);
+                }
+            };
             let result = self.process(
                 &event,
                 (self.events() >= warmup).then_some(strategy),
@@ -701,16 +955,53 @@ impl TradingEngine {
             let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    self.recovery_only |= execution.requires_durable_input();
                     return Err(TradingRunError::Processing {
                         event: Box::new(event),
                         error,
                     });
                 }
             };
-            consume(&event, outcome).map_err(|error| TradingRunError::Consumption {
+            if let EventOutcome::DispatchPending(original) = outcome {
+                return Ok(TradingRunState::DispatchPending(original));
+            }
+            self.consume_outcome(event, outcome, execution, &mut consume)?;
+        }
+    }
+
+    fn consume_outcome<E: ExecutionPort + ?Sized>(
+        &mut self,
+        event: TradingEvent,
+        outcome: EventOutcome,
+        execution: &mut E,
+        consume: &mut impl FnMut(&TradingEvent, EventOutcome) -> Result<()>,
+    ) -> std::result::Result<(), TradingRunError> {
+        let durable = execution.requires_durable_input();
+        if let Err(error) = consume(&event, outcome) {
+            self.recovery_only |= durable;
+            return Err(TradingRunError::Consumption {
                 event: Box::new(event),
                 error,
-            })?;
+            });
+        }
+        if durable && let TradingEvent::Market(bar) = &event {
+            let mut seal = || {
+                let source = bar
+                    .source_position()
+                    .ok_or_else(|| error("TRADING_SOURCE_POSITION_REQUIRED"))?;
+                execution.complete_input(CompletedMarketInput {
+                    source,
+                    position: &self.checkpoint_position(),
+                    checkpoint: &self.checkpoint()?,
+                })
+            };
+            if let Err(error) = seal() {
+                self.recovery_only = true;
+                return Err(TradingRunError::Consumption {
+                    event: Box::new(event),
+                    error,
+                });
+            }
         }
         Ok(())
     }

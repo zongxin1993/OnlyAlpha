@@ -455,20 +455,7 @@ fn state_precision(value: &Value) -> Result<bool> {
         Some(2) => (true, MAX_COMPOSITION_STATE_RECORD_BYTES),
         _ => return Err(err("FACTOR_EXPR_STATE_VERSION")),
     };
-    struct ByteBudget(usize);
-    impl std::io::Write for ByteBudget {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_sub(bytes.len())
-                .ok_or_else(|| std::io::Error::other("state size"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(ByteBudget(limit), value).map_err(|_| err("FACTOR_EXPR_STATE_BUDGET"))?;
+    onlyalpha_json::measure(value, limit).map_err(|_| err("FACTOR_EXPR_STATE_BUDGET"))?;
     Ok(is_composition)
 }
 

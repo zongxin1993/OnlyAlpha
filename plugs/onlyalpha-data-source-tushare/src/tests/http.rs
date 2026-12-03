@@ -1,10 +1,13 @@
 use super::*;
+use crate::protocol::Table;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::collections::BTreeMap;
 use std::{
     io::{Read, Write},
     net::TcpListener,
     sync::{Arc, mpsc},
     thread,
+    time::Duration,
 };
 // Fixed public loopback-only vectors generated once with OpenSSL. Never use
 // these keys/CA for development or production. No runtime certificate tools.
@@ -90,14 +93,30 @@ fn server(
 fn query() -> Query {
     Query::new("daily", BTreeMap::new(), "ts_code").unwrap()
 }
-fn transport(endpoint: String) -> HttpTransport {
-    let mut http = HttpTransport::new(
+struct PeerClient {
+    client: HttpTransport,
+    endpoint: String,
+}
+impl PeerClient {
+    async fn post(&self, q: &Query, deadline: Instant) -> Result<Vec<u8>> {
+        let (status, bytes) = self
+            .client
+            .post_original(q, &self.endpoint, deadline, MAX_RESPONSE)
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(Error::Status);
+        }
+        Table::decode(&bytes)?;
+        success(deadline, bytes)
+    }
+}
+fn transport(endpoint: String) -> PeerClient {
+    let client = HttpTransport::new(
         "loopback-test-token",
-        &Trust::explicit_roots(vec![CA.to_vec()]).unwrap(),
+        &ExplicitTlsRoots::new(vec![CA.to_vec()]).unwrap(),
     )
     .unwrap();
-    http.test_endpoint = Some(endpoint);
-    http
+    PeerClient { client, endpoint }
 }
 fn body() -> Vec<u8> {
     br#"{"code":0,"msg":null,"data":{"fields":["ts_code"],"items":[["600000.SH"]]}}"#.to_vec()
@@ -119,6 +138,32 @@ async fn trusted_https_posts_exact_body_and_retains_response_bytes() {
         .await
         .unwrap();
     assert_eq!(response, raw);
+    join.join().unwrap();
+}
+
+#[tokio::test]
+async fn provider_permission_envelope_is_read_back_without_table_schema() {
+    let raw = br#"{"code":2002,"msg":"denied"}"#.to_vec();
+    let (url, join, _, _) = server(
+        "200 OK",
+        "Content-Type: application/json",
+        raw.clone(),
+        false,
+    );
+    let peer = transport(url);
+    let (status, bytes) = peer
+        .client
+        .post_original(
+            &query(),
+            &peer.endpoint,
+            Instant::now() + Duration::from_secs(5),
+            MAX_RESPONSE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(bytes, raw);
+    assert_eq!(Table::decode(&bytes), Err(Error::Permission));
     join.join().unwrap();
 }
 #[tokio::test]
@@ -222,13 +267,13 @@ async fn https_single_deadline_and_original_request_cancellation() {
 fn credentials_and_trust_never_fall_back_to_environment() {
     for secret in ["", " token", "token\n"] {
         assert!(
-            HttpTransport::new(secret, &Trust::explicit_roots(vec![CA.to_vec()]).unwrap()).is_err()
+            HttpTransport::new(secret, &ExplicitTlsRoots::new(vec![CA.to_vec()]).unwrap()).is_err()
         )
     }
     assert!(
         HttpTransport::new(
             "loopback-test-token",
-            &Trust::explicit_roots(vec![b"not a certificate".to_vec()]).unwrap()
+            &ExplicitTlsRoots::new(vec![b"not a certificate".to_vec()]).unwrap()
         )
         .is_err()
     );
@@ -239,14 +284,14 @@ fn credentials_and_trust_never_fall_back_to_environment() {
         assert!(
             HttpTransport::new(
                 "loopback-test-token",
-                &Trust::explicit_roots(vec![root.clone()]).unwrap()
+                &ExplicitTlsRoots::new(vec![root.clone()]).unwrap()
             )
             .is_err()
         );
         assert!(
             HttpTransport::new(
                 "loopback-test-token",
-                &Trust::explicit_roots(vec![CA.to_vec(), root]).unwrap()
+                &ExplicitTlsRoots::new(vec![CA.to_vec(), root]).unwrap()
             )
             .is_err()
         );
@@ -254,7 +299,7 @@ fn credentials_and_trust_never_fall_back_to_environment() {
     assert!(
         HttpTransport::new(
             "loopback-test-token",
-            &Trust::explicit_roots(vec![CA.to_vec(), b"not a certificate".to_vec()]).unwrap()
+            &ExplicitTlsRoots::new(vec![CA.to_vec(), b"not a certificate".to_vec()]).unwrap()
         )
         .is_err()
     );
@@ -264,7 +309,7 @@ fn credentials_and_trust_never_fall_back_to_environment() {
     assert!(
         HttpTransport::new(
             "loopback-test-token",
-            &Trust::explicit_roots(vec![commented]).unwrap()
+            &ExplicitTlsRoots::new(vec![commented]).unwrap()
         )
         .is_ok()
     );
@@ -291,6 +336,11 @@ fn successful_decoding_still_requires_a_live_deadline_at_success_boundary() {
     let deadline = started + Duration::from_secs(1);
     let after = deadline + Duration::from_secs(1);
     let parsed = Table::decode(&body()).unwrap();
+    assert_eq!(Table::decode(br#"{"code":2002}"#), Err(Error::Permission));
+    assert_eq!(
+        Table::decode(br#"{"code":0,"data":{"fields":["ts_code"],"items":null}}"#),
+        Err(Error::Shape)
+    );
     assert_eq!(
         success_at(deadline, started, parsed.clone()).unwrap(),
         parsed

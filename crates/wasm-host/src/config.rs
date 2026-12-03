@@ -34,7 +34,7 @@ pub const HARD_MAX_FUEL_PER_CALL: u64 = 100_000_000;
 pub const HARD_MAX_CERTIFICATION_FUEL: u64 = 500_000_000;
 
 /// Explicit sandbox resource limits enforced on every L3 WASM plugin call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ResourceBudget {
     /// Maximum linear memory bytes a single WASM store may allocate.
     pub max_memory_bytes: usize,

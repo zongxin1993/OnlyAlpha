@@ -13,7 +13,7 @@ fn error(code: &str) -> Error {
     Error(code.into())
 }
 pub(crate) fn fingerprint(v: &Value) -> String {
-    digest(v.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(v))
 }
 pub(crate) fn sha(s: &str) -> bool {
     s.len() == 64
@@ -155,7 +155,7 @@ pub struct TradingInput {
 }
 impl TradingInput {
     pub fn from_record(value: Value) -> Result<Self, Error> {
-        if value.to_string().len() > 65536
+        if onlyalpha_json::compact_len(&value) > 65536
             || value["schema_version"] != 1
             || !matches!(
                 value["op"].as_str(),
@@ -360,7 +360,7 @@ impl Session {
             self.healthy = true;
             return Ok(Arc::clone(original));
         }
-        let size = input.record().to_string().len();
+        let size = onlyalpha_json::compact_len(&input.record());
         let next = self
             .encoded_bytes
             .checked_add(size)

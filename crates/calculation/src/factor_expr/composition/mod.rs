@@ -3,19 +3,22 @@
 pub(super) mod constants;
 mod depth;
 mod parameters;
+
+pub use parameters::FactorParameter;
 mod source;
 
 use super::{
     FactorAsset, MAX_DAG_NODES, MAX_EXPR_BYTES, MAX_EXPR_DEPTH,
-    asset::{Fields, MAX_JSON_BYTES, exact_fields, identifier, parse_fields, read_string},
+    asset::{identifier, read_string, read_strings},
     compile::{CompiledDag, Definition, compile_composition, validate_composition},
+    json_contract::{self, Fields, MAX_JSON_BYTES, fields, parse_value},
 };
 use crate::{
     Result,
     record::{err, hash},
 };
+use onlyalpha_json::{Value, json};
 use parameters::{Parameters, Rules};
-use serde_json::{Value, json};
 use source::SourceGraph;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,13 +41,17 @@ enum Declaration {
 impl Composition {
     pub(super) fn read(fields: &Fields<'_>) -> Result<Self> {
         let rules = parameters::rules(fields.get("parameters").copied().unwrap_or("{}"))?;
-        let definitions = parse_fields(fields.get("definitions").copied().unwrap_or("{}"))?
-            .into_iter()
-            .map(|(name, raw)| Ok((identifier(name)?, Declaration::read(raw, &rules)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let names: Vec<String> =
-            serde_json::from_str(fields.get("imports").copied().unwrap_or("[]"))
-                .map_err(|_| err("FACTOR_COMPOSITION_IMPORTS_INVALID"))?;
+        let definitions = json_contract::fields(&parse_value(
+            fields.get("definitions").copied().unwrap_or("{}"),
+        )?)?
+        .into_iter()
+        .map(|(name, raw)| Ok((identifier(name)?, Declaration::read(raw, &rules)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+        let imports_document = parse_value(fields.get("imports").copied().unwrap_or("[]"))?;
+        let names = read_strings(
+            imports_document.value(),
+            "FACTOR_COMPOSITION_IMPORTS_INVALID",
+        )?;
         let mut imports = BTreeSet::new();
         for name in names {
             let name = identifier(name)?;
@@ -68,13 +75,13 @@ impl Declaration {
         if !raw.starts_with('{') {
             return Ok(Self::Formula(read_string(raw, MAX_EXPR_BYTES)?));
         }
-        let fields = parse_fields(raw)?;
-        exact_fields(&fields, &["parameter", "cases"])?;
+        let document = parse_value(raw)?;
+        let fields = fields(&document)?;
         let parameter = identifier(read_string(fields["parameter"], super::MAX_IDENT_LEN)?)?;
         let rule = rules
             .get(&parameter)
             .ok_or_else(|| err("FACTOR_COMPOSITION_PARAMETER_UNKNOWN"))?;
-        let cases = parse_fields(fields["cases"])?
+        let cases = json_contract::fields(&parse_value(fields["cases"])?)?
             .into_iter()
             .map(|(key, value)| {
                 let index = key
@@ -108,7 +115,7 @@ pub(super) fn bind(
     set: (&str, &str),
     composition: &Composition,
     roots: &[(&str, &str)],
-    overrides: Option<&str>,
+    overrides: &Parameters,
     dependencies: &[(&str, &str)],
     allowed: Option<&BTreeSet<String>>,
 ) -> Result<BoundComposition> {

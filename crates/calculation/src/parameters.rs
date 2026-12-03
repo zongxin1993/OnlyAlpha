@@ -16,7 +16,10 @@ fn normalize(spec: &Value, input: &Value) -> Result<Value> {
             }
             let n = bigdecimal::num_bigint::BigInt::from_str(&raw)
                 .map_err(|_| err("INTEGER_REQUIRED"))?;
-            serde_json::from_str(&n.to_string()).map_err(|_| err("INTEGER_REQUIRED"))?
+            n.to_string()
+                .parse::<onlyalpha_json::Number>()
+                .map(Value::Number)
+                .map_err(|_| err("INTEGER_REQUIRED"))?
         }
         "DECIMAL" => {
             let raw = if let Some(n) = input.as_number() {
@@ -65,12 +68,12 @@ fn normalize(spec: &Value, input: &Value) -> Result<Value> {
     Ok(result)
 }
 fn number(v: &Value) -> Result<BigDecimal> {
-    let s = if let Some(s) = v["value"].as_str() {
-        s.to_owned()
-    } else {
-        v["value"].to_string()
-    };
-    BigDecimal::from_str(&s).map_err(|_| err("NUMERIC_BOUND_REQUIRED"))
+    let value = &v["value"];
+    let s = value
+        .as_str()
+        .or_else(|| value.as_number().map(onlyalpha_json::Number::as_str))
+        .ok_or_else(|| err("NUMERIC_BOUND_REQUIRED"))?;
+    BigDecimal::from_str(s).map_err(|_| err("NUMERIC_BOUND_REQUIRED"))
 }
 pub(crate) fn schema(v: &Value) -> Result<Value> {
     let mut out = vec![];

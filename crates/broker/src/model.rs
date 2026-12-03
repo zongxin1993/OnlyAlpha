@@ -35,7 +35,7 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 pub fn digest(v: &Value) -> String {
-    sha(v.to_string().as_bytes())
+    sha(&onlyalpha_json::compact_bytes(v))
 }
 pub(crate) fn text(v: &Value) -> Result<&str, Error> {
     v.as_str().ok_or_else(|| err("BROKER_STRING"))
@@ -264,6 +264,16 @@ impl BrokerCommand {
     }
     pub fn client(&self) -> &str {
         self.value["client"].as_str().expect("validated")
+    }
+    pub fn submit_request(&self) -> Option<OnlyOrderRequest> {
+        (self.operation == Operation::Submit).then(|| {
+            OnlyOrderRequest::from_record(&self.value["request"]).expect("validated request")
+        })
+    }
+    pub fn cancel_request(&self) -> Option<OnlyCancelOrderRequest> {
+        (self.operation == Operation::Cancel).then(|| {
+            OnlyCancelOrderRequest::from_record(&self.value["request"]).expect("validated request")
+        })
     }
 }
 /// An immutable semantic comparison view, excluding transport sessions, observation times and fees.

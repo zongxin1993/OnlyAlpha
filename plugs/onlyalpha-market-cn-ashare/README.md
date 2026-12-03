@@ -15,7 +15,7 @@
 
 公开类型由 [src/lib.rs](src/lib.rs) 导出，错误以 `Error` 返回，包含拒绝原因或底层边界错误。
 
-`Factory::resolve` 返回不可变 `Bundle`。输入证券事实按 Instrument 和交易日唯一解析，Reference 区间左闭右开，拒绝重叠、
+市场会话通过 `equity-references` 建立不可变证券集合。输入证券事实按 Instrument 和交易日唯一解析，Reference 区间左闭右开，拒绝重叠、
 未知状态和来源。`2025.1` 政策适用于 `[2025-01-01, 2026-07-06)`；`2026.07` 自 `2026-07-06` 生效。
 编译器冻结 Session、价格带、Tick、数量、停牌、零股清仓限制、NETTING/禁卖空和 T+1 六轴政策。
 这些编译数据供市场规则消费，不是替代 Market Decision、Risk 或 Settlement Authority 的第二入口。
@@ -40,11 +40,12 @@
 ## 状态与生命周期
 
 本库仅持有不可变事实和编译记录，不启动进程、不读写数据库、不维护订单或仓位，也不拥有持久化恢复 Authority。
-调用方保存其正式绑定及证据；记录读取返回副本，不能修改已解析 Bundle。
-Rust Bundle 明确绑定实际实现，原历史 Python 工件、版本身份和摘要不转换，也不能以新 Rust 记录冒充。
+调用方保存正式组件绑定与证据。证券集合随市场会话存续，记录读取返回副本。
 
 ## 使用与验证
 
-本地库功能门禁：`cargo test -p onlyalpha-market-cn-ashare`。
+[A 股市场组件](component/Cargo.toml) 由 Cargo 包 `onlyalpha-market-cn-ashare-component` 构建。使用仓库固定 Rust 工具链的 `wasm32-unknown-unknown` 目标和 `wasm-tools 1.263.0` 的 `component new`，生成零导入的 `market-provider` 组件。经 [市场装载入口](../../crates/wasm-host/src/manager.rs) 传入实际字节、独立确认的 SHA-256 和声明。
+
+实际组件装载、交易日查询和费用绑定由[工件专项](tests/wasm_artifacts.rs)覆盖。
 公开接口功能测试见 [tests/product.rs](tests/product.rs)，覆盖冻结参考数据、政策边界和实际费用 Catalog 计算。
 未覆盖新股特殊阶段、退市整理、北交所、ETF、B 股、可转债、融资融券、集合竞价撮合或动态价格笼子。

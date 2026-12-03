@@ -9,14 +9,23 @@
 //!   admission certification before any extended operator enters READY state.
 //! - Exact `.wasm` SHA-256, WIT contract version, and parameter binding verification for replay.
 
+pub mod broker_plugin;
+mod broker_verifier;
 mod callback_plugin;
 pub mod certification;
 pub mod config;
 pub mod contract;
+pub mod io;
 pub mod manager;
+pub mod market_provider;
 pub mod market_rule_plugin;
+mod observation_codec;
 pub mod operator_plugin;
+mod provider;
+mod provider_contract;
 pub mod sandbox;
+pub mod source_plugin;
+mod source_verifier;
 pub mod strategy_plugin;
 
 pub use callback_plugin::{CallbackExecutionBinding, WasmCallbackStrategy};
@@ -45,6 +54,7 @@ pub use strategy_plugin::WasmStrategyPlugin;
 #[cfg(test)]
 mod tests {
     mod callback_strategy_tests;
+    mod provider_wit_tests;
     mod sandbox_and_manager_tests;
     mod wit_contract_tests;
 }

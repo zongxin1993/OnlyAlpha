@@ -41,7 +41,7 @@ pub fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 pub(crate) fn hash(value: &Value) -> String {
-    digest(value.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(value))
 }
 pub(crate) fn row<'a>(value: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>, Error> {
     let r = value

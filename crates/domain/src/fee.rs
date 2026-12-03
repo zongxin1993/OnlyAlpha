@@ -147,8 +147,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 pub fn only_fee_fingerprint(payload: &Value) -> Result<String, OnlyDomainError> {
-    let encoded = serde_json::to_vec(payload)
-        .map_err(|error| OnlyDomainError::Serialization(error.to_string()))?;
+    let encoded = onlyalpha_json::compact_bytes(payload);
     use std::fmt::Write;
     let mut output = String::with_capacity(64);
     for byte in Sha256::digest(encoded) {

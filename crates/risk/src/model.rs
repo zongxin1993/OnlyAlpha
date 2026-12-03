@@ -44,7 +44,7 @@ pub fn digest(b: &[u8]) -> String {
         .collect()
 }
 pub(crate) fn hash(v: &Value) -> String {
-    digest(v.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(v))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -133,7 +133,7 @@ pub(crate) fn instrument(v: &Value) -> Result<String, Error> {
     Ok(s.into())
 }
 pub(crate) fn key(family: &str, id: &str) -> String {
-    json!([family, id]).to_string()
+    onlyalpha_json::compact_text(&json!([family, id]))
 }
 pub(crate) fn scope(s: &str) -> Result<u8, Error> {
     match s {

@@ -1,7 +1,8 @@
+use crate::factor_expr::FactorBindingRequest;
+use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bigdecimal::{BigDecimal as Decimal, Zero};
-use serde_json::json;
 
 use crate::factor_expr::FactorAsset;
 use crate::talib_case_support::{Cell, check_modes, inputs, official, row, rows};
@@ -26,17 +27,21 @@ fn swak_bp_matches_the_band_pass_at_default_and_boundaries() {
             case.split('\t').collect::<Vec<_>>().try_into().unwrap();
         let fields: Vec<_> = output.split('\t').collect();
         assert_eq!(fields[0], id);
-        let mut request = json!({"factor_set":"onlyalpha.talib.indicators","factor_set_version":"1","name":"swak_bp"});
+        let mut request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "swak_bp");
         if period != "-" {
             let real_delta = match delta {
                 // Exact decimal value of the published binary64 minimum.
                 "0.05" => "0.05000000000000000277555756156289135105907917022705078125",
                 _ => delta,
             };
-            request["parameters"] =
-                json!({"period":period.parse::<u64>().unwrap(),"delta":real_delta});
+            request
+                .parameters
+                .insert("period".into(), Integer(period.parse().unwrap()));
+            request
+                .parameters
+                .insert("delta".into(), ExactDecimal(real_delta.parse().unwrap()));
         }
-        let bound = asset.bind_with_allowed_fields(&request.to_string(), &[], &allowed);
+        let bound = asset.bind_with_allowed_fields(&request, &[], &allowed);
         if fields[1] == "BadParam" {
             assert_eq!(fields.len(), 2);
             assert!(bound.is_err(), "{id}");

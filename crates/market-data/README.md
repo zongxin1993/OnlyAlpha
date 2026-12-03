@@ -11,12 +11,14 @@
 
 不拥有 Source 准入、外部数据采集或经济执行；行情可读或准备完成不等于获准交易。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-calculation`](../calculation/README.md)、[`onlyalpha-market-data-construction`](../market-data-construction/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-calculation`](../calculation/README.md)、[`onlyalpha-market-data-construction`](../market-data-construction/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
 
 PipelineProgram / SourceProgram / ClusterProgram 定义配置；MarketDataPipeline<C,D>::process 接收 PipelineInput，返回 PreparedMarketData；CalculationPort 和 PreparationConsumer 连接计算与消费者。state / delivery 暴露状态与交付契约，construction 重导出行情构造库。
+
+[`OnlyMarketDataSnapshot::from_record`](src/state/record.rs) 检查快照的作用域、主 Bar 锚点和历史，保留精确的纳秒时间与版本。
 
 [`finite_input::Axis`](src/finite_input.rs) 统一有限闭合 Bar 输入的半开区间、计数和逐行连续轴检查，供 Research 与回测共享；该值不证明来源、内容或权限。
 
@@ -34,6 +36,8 @@ pub mod state;
 
 流水线持有最新行情、计算及交付状态，capture_checkpoint / restore_checkpoint 校验关联后恢复；PipelineError 报告失败。持久化和正式准入由调用方管理。
 
+[Pipeline](src/recovery.rs) 使用内部 v3 检查点。恢复时核对调用方持有的原文字节 SHA-256、紧凑编码、记录结构及组件关系。输入和输出上限均为 64 MiB。构造恢复候选前先校验可独立读取的记录，所有候选通过后一次安装。
+
 ## 使用与验证
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。
@@ -43,7 +47,7 @@ pub mod state;
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-market-data
+python3 scripts/unit_tests.py
 cargo doc -p onlyalpha-market-data --no-deps
 ```
 

@@ -10,17 +10,24 @@ path = "src/lib.rs"
 [lints]
 workspace = true
 [dependencies]
-onlyalpha-integration-contract = { path = "../../crates/integration-contract" }
-onlyalpha-metadata-json = { path = "../../crates/metadata-json" }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
 onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-market-cn-ashare = { path = "../onlyalpha-market-cn-ashare" }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
+sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
 jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+onlyalpha-json = { path = "../../crates/json", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
+onlyalpha-json = { path = "../../crates/json" }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
-sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
+wit-component = { version = "=0.263.0", default-features = false }

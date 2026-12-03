@@ -110,7 +110,7 @@ impl Source {
         self.healthy = false;
         let bytes = self
             .bytes
-            .checked_add(input.to_string().len())
+            .checked_add(onlyalpha_json::compact_len(&input))
             .filter(|n| *n <= 128 * 1024 * 1024)
             .ok_or_else(|| err("VIRTUAL_MEMORY_BUDGET"))?;
         let previous = self.timeline.head().to_owned();
@@ -193,7 +193,7 @@ impl Source {
             }),
         };
         let bytes = bytes
-            .checked_add(trace.record().to_string().len())
+            .checked_add(onlyalpha_json::compact_len(&trace.record()))
             .filter(|n| *n <= 128 * 1024 * 1024)
             .ok_or_else(|| err("VIRTUAL_MEMORY_BUDGET"))?;
         self.timeline.accept_step(

@@ -21,7 +21,7 @@ impl LedgerReconciliation {
         self.value.clone()
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        Ok(serde_json::to_vec(&self.value)?)
+        Ok(onlyalpha_json::compact_bytes(&self.value))
     }
 }
 // Exactly one final pure fold and comparison, not a prefix history of owner

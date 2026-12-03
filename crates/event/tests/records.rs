@@ -12,10 +12,7 @@ fn record_is_exact_and_detached() {
     let mut detached = event.to_record();
     detached["payload"]["value"]["nested"]["value"] = json!(9);
     assert_eq!(event.to_record(), original);
-    assert_eq!(
-        OnlyEvent::from_json(&event.to_json().unwrap()).unwrap(),
-        event
-    );
+    assert_eq!(OnlyEvent::from_record(&event.to_record()).unwrap(), event);
 }
 #[test]
 fn malformed_records_fail_without_coercion_or_fallback() {
@@ -55,11 +52,9 @@ fn nested_numeric_tokens_are_preserved_without_floating_evaluation() {
         serde_json::from_str("{\"amount\":123456789012345678901234567890.123456789}").unwrap();
     row["payload"] = json!({"kind":"mapping","value":value});
     let event = OnlyEvent::from_record(&row).unwrap();
-    assert!(
-        event
-            .to_json()
-            .unwrap()
-            .contains("123456789012345678901234567890.123456789")
+    assert_eq!(
+        event.to_record()["payload"]["value"]["amount"].to_string(),
+        "123456789012345678901234567890.123456789"
     );
 }
 

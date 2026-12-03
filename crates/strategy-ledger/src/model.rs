@@ -44,7 +44,7 @@ pub fn digest(b: &[u8]) -> String {
         .collect()
 }
 pub(crate) fn hash(v: &Value) -> String {
-    digest(v.to_string().as_bytes())
+    digest(&onlyalpha_json::compact_bytes(v))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -164,7 +164,7 @@ pub(crate) fn formatted(d: &D, p: u8) -> String {
     d.with_scale(i64::from(p)).to_plain_string()
 }
 pub(crate) fn key(family: &str, id: &str) -> String {
-    json!([family, id]).to_string()
+    onlyalpha_json::compact_text(&json!([family, id]))
 }
 #[derive(Clone)]
 pub(crate) struct Reservation {

@@ -9,34 +9,29 @@
 | `onlyalpha-market-cn-ashare` | 市场制度 | 冻结证券 Reference、按交易日解析规则、普通人民币 A 股交易时段/价格/数量/结算约束、市场费包 | 行情采集、撮合、券商协议、资金仓位写入；不凭库存在声明完整 A 股或 LIVE 支持 |
 | `onlyalpha-market-crypto` | 市场制度 | Spot/衍生品各自的标的解释、不可变规则输入、明确版本的费用与账户模式政策 | 外部数据连接、订单发送、模拟撮合、风控准入；Spot 模型不自动证明 USD-M 能力 |
 | `onlyalpha-data-source-binance` | 数据源 | Binance 公开行情协议、标的和日历、历史/实时行情、源序列与重连连续性；Spot 与 USD-M 分别声明能力 | 交易鉴权、私有订单/成交流、市场规则执行、产品存储和正式发布 |
-| `onlyalpha-data-source-tushare` | 数据源 | Tushare 日线、证券及交易日数据采集、单位和时间转换、明确基准的复权 | Broker、实时撮合、交易状态；不得把 SDK 综合接口误认为同名 HTTP 端点 |
+| `onlyalpha-data-source-tushare` | 数据源 | Tushare 历史日线、证券及交易日查询，授权 Probe，外部表格校验及日线证据核验 | 实时行情、券商协议、交易状态、产品行情发布 |
 | `onlyalpha-broker-binance` | 真实券商协议 | Binance 已明确支持产品的签名请求、订单/成交/账户查询、用户流、原操作对账及协议恢复 | 行情数据源、市场制度、实盘启用、资金仓位权威；Spot 实现不自动覆盖期货或保证金交易 |
 
 表中的职责不是对所有产品、端点、账户类型或运行模式的支持承诺。每个插件必须在 README 中列出实际已实现接口与限制；正式装配只安装真实实现，不能用 authoring 配置目录、未接入描述符或空适配器冒充运行能力。
 
 ## 接口和实际装配
 
-数据源复用 `onlyalpha-integration-contract::source` 的 `Factory`、`Resource`、`Stream` 等接口。配置、真实安装、凭据、Source grant、不可变采集输入及产品发布分别由所属边界处理。公开行情和私有交易不得共用未经区分的身份或权限。历史、临时行情和实时流各自遵守正式语义，临时输入不能当作已闭合行情。
+装配方把实际组件字节、独立确认的 SHA-256、预期声明和资源预算交给 wasm-host。市场组件与独立核验组件均为零导入。数据源和券商执行组件通过各自 world 的宿主能力访问冻结路由。路由、凭据、时钟、持久化端口和运行授权由装配方提供。[WIT 与宿主核验契约](plugin-wit-host-contract.md) · [宿主管理器](../crates/wasm-host/src/manager.rs)
 
-券商复用 `onlyalpha-broker` 的交易、查询、观察和日志端口。插件产生规范化场所观察，Runtime 通过自己的端口确认应用；发送成功或收到 ACK 不等于已成交。未知结果保留原 command/order/client identity，继续查询和对账，不生成第二个操作盲目重试。
+## WIT 能力与实际调用方
 
-市场插件输出显式输入确定的规则和经济约束。通用订单、费用应用、结算状态、资金、持仓和风险由对应 Rust 库拥有；模拟撮合由 Virtual Broker / Backtest 的所属机制处理。新的市场差异不得以具体市场分支进入 Kernel。
+| 能力 | 入口和消费者 | 事实与适用范围 |
+|---|---|---|
+| A 股证券与规则 | 市场会话建立证券集合，按标的和交易日解析并编译政策。Tushare 的 A 股映射复用同一 Reference 领域类型。[市场客体](../plugs/onlyalpha-market-cn-ashare/component/src/guest.rs) · [映射](../plugs/onlyalpha-data-source-tushare/src/mapping.rs) | 有效期、交易所、交易时段、价带、手数和状态均来自冻结输入。实际日历决定结算日。 |
+| A 股费用 | 市场会话组合市场日程和显式 Broker Fee Contract，按交易日与费用主题绑定。[工件专项](../plugs/onlyalpha-market-cn-ashare/tests/wasm_artifacts.rs) | 拒绝缺失券商合约、未覆盖日期及错误身份。 |
+| Crypto Reference 与市场政策 | 市场会话从实际资源原件、期望摘要和资源身份建立 Spot 或 USD-M 绑定，查询限价、保证金及费用。[市场组件](../plugs/onlyalpha-market-crypto/component) · [工件专项](../plugs/onlyalpha-market-crypto/tests/wasm_artifacts.rs) | 编译正文、账户模式、费率角色及档位共同确定经济约束。 |
+| Spot 回测 | 命令行装入 Crypto 组件，使用冻结的 BTCUSDT 规则、费率和归档分钟 Bar，由组件处理估费、准入及成交计费。[回测入口](../examples/backtest/src/main.rs) · [装配](../examples/backtest/src/market.rs) · [离线回放](../examples/backtest/tests/wasm_replay.rs) | Virtual Broker 撮合，Runtime 拥有资金和仓位。 |
+| Binance Spot 公开行情 | Source 会话提供标的、报价、日历、Probe、历史及临时行情。公开 REST/WSS 驱动使用冻结路由，Probe 分别检查连通性、参考、历史和实时数据。[装配](../plugs/onlyalpha-data-source-binance/src/component_installation.rs) · [Probe 专项](../plugs/onlyalpha-data-source-binance/tests/support/wasm_probe.rs) | 临时观察、正式闭合 Bar 和非 Bar 事实各有独立生命周期。正式观察须取得所需 Recorder 回执。 |
+| Binance 成交与 Reference | WIT 分开表达现货成交历史、精确 ID 补齐、连续流、参考价和原件捕获。Spot 归档由装配方读取，USD-M 合约、Mark、Index、Funding 和账户 Reference 分别解释。[Source 组件](../plugs/onlyalpha-data-source-binance/component) · [工件专项](../plugs/onlyalpha-data-source-binance/tests/wasm_artifacts.rs) | 账户和杠杆响应由调用方提供。缺失基线、回执或补齐证据时禁止推进连续光标。 |
+| Tushare 历史数据 | 执行工件搭配独立的查询核验和日线核验工件。查询在宿主取得原页回执后交付已上市股票、基金候选或逐日核验的区间日历。日线从冻结资产、会话模板、原价量和实际因子重放。[装配](../plugs/onlyalpha-data-source-tushare/src/wasm.rs) · [日线归档](../plugs/onlyalpha-data-source-tushare/src/wasm/evidence.rs) · [工件专项](../plugs/onlyalpha-data-source-tushare/tests/wasm_artifacts.rs) | 每份安装绑定 XSHG、XSHE 或 XBSE。股票前复权要求显式基准。ETF 日线只支持 RAW，资产类型取自冻结标的规格。能力限于历史查询和授权 Probe。 |
+| Binance Spot Broker | 装配执行组件与独立核验器，通过会话查询、订阅、派发、撤单、对账及同步观察。[装配入口](../plugs/onlyalpha-broker-binance/src/component.rs) · [工件专项](../plugs/onlyalpha-broker-binance/tests/wasm_artifacts.rs) | Broker Journal 与 Runtime 分别拥有派发与应用回执。未知发送继续按原操作对账。Spot 余额不代表完整账户权益；USD-M 纯编码不授予派发能力。 |
 
-目标架构按 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 将扩展与插件分为四层，全部纳入 Rust Runtime 生命周期：L1 内置双内核算子静态编译进 Kernel；L2 声明式因子表达式与组合指标编译为内存中的类型化算子 DAG，运行期热加载／热卸载；L3 扩展算子、市场交易规则与可编程策略以 WASM 插件承载（`wasmtime` + 版本化 WIT 契约，禁用非确定 WASI 能力，显式内存与 fuel 预算，trap 按 Fail-Closed 隔离）；L4 券商与数据源以独立子进程插件承载，经版本化 IPC／gRPC 契约通信。明确拒绝原生 `.so`／`.dylib` 动态库热卸载。Python 因子与策略编写环境不属于目标架构。
-
-当前 `plugs/` 下的 Rust 库是现行实现；迁移到 L3／L4 由 ADR 0152 阶段 2–4 完成，完成前不得声称对应插件已具备热加载或子进程宿主。已登记的发行 ID、插件身份与历史工件绑定不因承载形态变化而重写。
-
-## 已存在的受限实现
-
-这些限制必须通过实际能力闭合后才可以删除：
-
-- Crypto 的原生 Reference 和 MarketBinding 库支持确切资源/内容指纹、精确 as-of、Spot 与线性合约规则、账户模式及分段保证金政策；新费用包依据真实 MAKER/TAKER 角色选择费用，并要求调用方提供显式账户 Broker Fee Contract。当前产品的 `SpotSimulationPolicy` 仍是 BTCUSDT/USDT 实验性现金回测模型。规则编译能力不等于对应成交经济、撮合、SIM 服务或 LIVE 已装配。
-- Binance 提供原生 Spot 公开行情、Reference 原始响应捕获与不可变目录存储，以及 USD-M 历史 K 线、Mark/Index/Funding 和公开/账户 Reference 的独立归一化。账户与杠杆响应由调用方明确提供；没有因此增加期货私有账户客户端。Spot 双请求 Reference 捕获支持 GLOBAL 的已准入端点和 Spot Testnet，PUBLIC_MARKET_DATA、US 在发请求前拒绝。USD-M 非 Bar 事实的库级能力不等于正式产品已安装相应采集或交易流程。
-- Tushare 已有原生日线数据源和正式历史 DAY 链路，绑定加密 Secret Slot、复权基准、原始输入及封存数据身份。Chart 的“1日”仅支持历史查询；分钟行情沿用原流程，DAY 尚不能保存为固定时长的 Workspace、Study 或回测输入。正式范围为沪深股票 2025 年起的封存日线；不据此声称 ETF、北交所或实时支持。
-内置模拟场所 [Virtual Broker](../crates/broker-virtual/README.md) 随 Rust 基础库 `libs` 发行，供 BACKTEST 和 SIM 通过 Broker 端口装配。此前独立发行的 `plugin-onlyalpha-broker-virtual` 只用于标识对应历史工件。
-- Binance Broker 提供面向现行 Rust Broker 端口的 Spot 协议库，覆盖签名 REST、用户流、原操作对账和检查点恢复。ReadOnly 与 Trading 分开授权，账户余额查询不提供伪造的统一权益快照。当前后端尚未安装私有 Binance Broker 宿主；该库不证明 SIM/LIVE 产品启用或期货交易支持。旧 Python 消费者及有效断言迁完后再清理，不作为生产回退。
-
-Tushare 的 `pro_bar` 在 SDK 中组合基础数据及复权逻辑。纯 Rust 实现应记录原始行情、复权因子和基准范围，验证 `none/qfq/hfq`、单位及 `end_date` 语义；不能悄悄改用另一个静态复权产品。参考 [HTTP API](https://tushare.pro/document/1?doc_id=130)、[通用行情](https://tushare.pro/document/1?doc_id=109)和[复权说明](https://tushare.pro/document/2?doc_id=146)。
+运行产品的安装和授权由对应应用负责。当前后端重写尚未启动。独立工件专项、回测命令行和协议算法各自验证其实际入口。内置[模拟券商](../crates/broker-virtual/README.md)随 Rust 基础库发行。
 
 ## 发行单元与历史身份
 
