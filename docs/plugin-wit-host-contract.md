@@ -62,7 +62,7 @@ Spot 仿真由同一冻结模拟绑定适配实际 `NextOpenPolicy`。宿主先�
 
 ## 数据源调用
 
-Source 安装可绑定经过独立批准的核验工件。管理器核对实际工件的 SHA-256、允许的入口组与类型，使用零导入、零资源句柄、有燃料和内存预算的 Store。标的、报价、历史证券、Spot Reference 捕获以及离线 Reference 归一化和日线回放，分别要求适用入口。宿主只将冻结请求、当前配置与这次实际取得的证据交给核验器，按完整类型化结果核对执行组件的输出。安装和核验 ABI 版本共同确定这次核验的适用范围。[Source 核验器 WIT](../contracts/wasm/source-verifier-v1/world.wit)
+Source 安装可绑定经过独立批准的核验工件。`onlyalpha:provider@1.0.0` 包通过 `source-lookup-verifier`、`source-reference-verifier` 和 `source-daily-verifier` 声明核验入口。每个 world 只导出各自的核验接口，零导入且无资源类型。管理器单独核对核验工件的 SHA-256、允许的入口组与类型，并在独立的零句柄 Store 中按燃料和内存预算运行。标的、报价、历史证券、Spot Reference 捕获以及离线 Reference 归一化和日线回放，分别要求适用入口。宿主只将冻结请求、当前配置与这次实际取得的证据交给核验器，按完整类型化结果核对执行组件的输出。安装和核验 ABI 版本共同确定这次核验的适用范围。[Source 核验器 WIT](../contracts/wasm/v3/source-verifier.wit)
 
 | 现有 Source 端口 | 目标宿主归属 |
 |---|---|

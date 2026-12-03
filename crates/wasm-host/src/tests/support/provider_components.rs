@@ -9,6 +9,8 @@ use wit_parser::{
 
 const ABI: ManglingAndAbi = ManglingAndAbi::Standard32;
 const HEAP_START: usize = 32 * 1024;
+const SOURCE_VERIFIER_WIT: &str =
+    include_str!("../../../../../contracts/wasm/v3/source-verifier.wit");
 #[path = "../source_stream_tests.rs"]
 mod source;
 #[path = "broker_stream_wat.rs"]
@@ -111,6 +113,7 @@ fn contract() -> (Resolve, wit_parser::PackageId) {
             "source.wit",
             include_str!("../../../../../contracts/wasm/v3/source.wit"),
         ),
+        ("source-verifier.wit", SOURCE_VERIFIER_WIT),
         ("integration-verifier.wit", VERIFIER),
     ] {
         sources.push(Path::new(name), source);

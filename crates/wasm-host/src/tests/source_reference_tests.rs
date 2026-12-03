@@ -128,7 +128,7 @@ fn capture(input: &wit::ReferenceInput) -> Value {
 }
 
 fn verifier(cases: &[wit::ReferenceInput]) -> Vec<u8> {
-    source_verifier_fixture("reference-verifier", |name, function, image, resolve| {
+    source_verifier_fixture("source-reference-verifier", |name, function, image, resolve| {
         assert_eq!(name, "reference-v1");
         assert!(
             resolve

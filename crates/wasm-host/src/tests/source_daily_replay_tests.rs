@@ -198,7 +198,7 @@ fn equals(image: &mut Image<'_>, base: &str, offset: usize, bytes: &[u8]) -> Str
 }
 
 fn verifier(adj: wit::Adjustment) -> Vec<u8> {
-    source_verifier_fixture("day-verifier", |name, func, image, resolve| {
+    source_verifier_fixture("source-daily-verifier", |name, func, image, resolve| {
         assert!(
             resolve
                 .wasm_signature(ABI.export_variant(), func)
