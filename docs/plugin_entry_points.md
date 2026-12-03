@@ -1,14 +1,5 @@
-# Plugin Entry Points
+# 插件装配入口
 
-OnlyAlpha 使用 Python distribution metadata 发现：
+[WasmPluginManager](../crates/wasm-host/src/manager.rs) 提供显式装配接口。市场组件使用 `load_market_provider`，数据源使用 `load_source`，券商使用 `load_broker`。装配方按照各接口提供组件字节、冻结配置及所需核验工件。
 
-```toml
-[project.entry-points."onlyalpha.data_sources"]
-vendor-data = "vendor_package.data:factory"
-
-[project.entry-points."onlyalpha.brokers"]
-vendor-broker = "vendor_package.broker:factory"
-```
-
-组合根先注册内建 Factory，再按 group/name/value 稳定排序加载 Entry Point。`fail_fast=true` 首错失败；false 记录结构化
-失败并继续。加载后统一执行 Descriptor、Plugin Type、API Version、Factory 方法和 plugin_id 冲突校验。
+现行组件接口见 [WIT](../contracts/wasm/)，工件、会话和资源约束见[宿主核验契约](plugin-wit-host-contract.md)。[回测示例的市场装配](../examples/backtest/src/market.rs)展示如何从实际工件建立市场会话。

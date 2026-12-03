@@ -1,5 +1,7 @@
 # Gateway 设计
 
+本页保留早期 Gateway 职责设计。以下类型对应原实现。现行市场、行情和券商接线以[插件系统](plugin_system.md)及 [WIT 与宿主核验契约](plugin-wit-host-contract.md)为准。
+
 ## 1. 类型
 
 ```text
@@ -42,15 +44,7 @@ OnlyInstrumentProvider
 
 所有外部对象必须转换为 OnlyAlpha 领域对象后再进入 Event Bus。
 
-DataSource 与 Broker 外部适配器通过 `onlyalpha.plugin.api` 实现 Factory SPI，并由 `onlyalpha.data_sources`、
-`onlyalpha.brokers` Entry Point 发现。Broker 原始 SDK 对象不得进入核心；标准回报固定经过：
-
-```text
-Broker Plugin -> BrokerInboundQueue -> ExecutionProcessor -> Order/Position/Ledger/Account
-```
-
-插件不得持有或直接修改 Manager，也不得调用 Strategy/Factor。Descriptor、Capability、配置、生命周期与错误规则见
-`docs/plugin_system.md` 和 `docs/broker_plugin.md`。
+数据源与券商通过 [WASM 宿主入口](plugin_entry_points.md)装配。券商观测经过原始证据记录、Journal 和 Runtime 的验证与应用。插件不得直接修改订单、资金、仓位或策略状态。详见[Broker 插件契约](broker_plugin.md)。
 
 ## 5. 幂等和去重
 

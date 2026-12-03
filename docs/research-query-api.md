@@ -1,6 +1,6 @@
 # Research HTTP APIs V2
 
-Research 产品接口由 [OpenAPI v2](../contracts/product-api/v2/openapi.json) 定义。服务端已经退役，以下路径用于说明保留的读取和控制契约。统计读取使用以下接口。
+本文记录原 Research HTTP v2 的读取与控制契约，供后端重建时参考。旧服务及 OpenAPI 文件已从主线移除，下列路径当前不可调用。现行情况见[产品传输契约](architecture/product-transport-contracts.md)，库级计算接口见 [Runtime](../crates/runtime/README.md)。
 
 - `GET /api/v2/research/artifacts/{research_result_fingerprint}`
 - `GET /api/v2/research/artifacts/{research_result_fingerprint}/statistics`

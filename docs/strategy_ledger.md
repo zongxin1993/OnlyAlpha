@@ -95,7 +95,7 @@ Strategy Ledger 不重算 Close PnL，只消费 attributed delta。各 Ledger �
 
 ## Rust component ownership and recovery boundary
 
-`crates/strategy-ledger/` is one independently buildable virtual-account library with Domain as its only local dependency. One Manager binds exact Engine/Runtime/Account/Generation/currency and explicitly configured Cluster capital whose sum equals Account initial cash. Config, commands and checkpoints are closed schema1 values. Runtime remains Python; this library does not activate another formal writer.
+`crates/strategy-ledger/` is the Rust virtual-account library. Its local dependencies are Domain, Position and the shared JSON library. One Manager binds exact Engine/Runtime/Account/Generation/currency and explicitly configured Cluster capital whose sum equals Account initial cash. The Rust Execution library coordinates changes across economic owners.
 
 Rust validates normalized Allocation before/after, exact attributed cost and realized deltas, per-Cluster ownership and valuation completeness. It never reconstructs cost from average price or uses consolidated Account cost. Marks/multipliers and Runtime calendar day/ordinal are explicit inputs. Trade/fee/order/reservation aliases bind full normalized payloads and exact Cluster. Rejections/conflicts cannot mutate accepted state. A candidate updates economics, cash/fee entries, holds and global equity occurrence together.
 
@@ -107,7 +107,7 @@ The Python direct Manager's ID-only dedup and reservation-before-validation path
 
 Producer proof, Account/Position/Order/Fee/Ledger durable atomic composition, aggregate reconciliation, service restart/upgrade and business-history migration remain Execution/Infrastructure admission responsibilities. Component replay does not certify those gates, Shipping UI, SIM/LIVE or other platforms. Reports/closed-trade statistics and market-dependent rules remain outside this stable ledger owner.
 
-The Rust Execution composition evolves this isolated component's checkpoint body to schema2; it does not activate a writer or change official Python Runtime persistence. New semantic fields are mandatory and schema1 has no implicit fallback. New-risk admission budgets are distinct from complete safety history; existing observations/fills/releases and proved reduction retain complete replayable history beyond admission ceilings. See the [Execution boundary](execution.md#rust-component-execution-boundary) for cumulative Position PnL, explicit rounding residuals and exact Allocation cycle/identity inputs.
+Strategy Ledger writes and restores Rust checkpoint schema2. The reader requires all declared fields and rejects schema1. New-risk admission budgets are distinct from complete safety history; observed fills, releases and proved reduction retain complete replayable history beyond admission ceilings. See the [Execution boundary](execution.md#rust-component-execution-boundary) for cumulative Position PnL, explicit rounding residuals and exact Allocation cycle/identity inputs.
 
 Generic T0 monetary inputs explicitly bind currency, resolved notional and HALF_EVEN settlement rounding. Position retains raw price-times-quantity cost. Ledger accumulates settlement-versus-cost/realized rounding residual from validated trade deltas; Account consumes the sum of those owning residuals. The residual is not inferred from the equity equation. Full Ready-prefix causal hashes must connect genesis to the current projection before query, admission or completed recovery.
 

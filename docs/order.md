@@ -129,10 +129,7 @@ Broker Update 经 Runtime inbound queue 到达。重复 update ID 幂等，迟�
 
 ## Rust component: canonical lifecycle and recovery
 
-`crates/order/` is an independently buildable pure Order component, consuming only Domain financial DTOs and
-already-admitted exact arithmetic/JSON/hash dependencies. Official Python Runtime and durable transaction ownership remain active;
-this component cannot dispatch a Broker command, approve Risk, reserve cash/positions, publish official economic facts or activate
-Rust Runtime work. It provides no public control endpoint or legacy Python checkpoint reader.
+`crates/order/` is the Rust Order component and depends on Domain and the shared JSON library. The Rust Execution library coordinates ordering and durable economic transactions. Order does not dispatch to Broker, approve risk, reserve cash or positions, publish economic facts, or grant activation. Public control belongs to the product host. The current restore entry accepts Rust Order checkpoints. Interpret historical Python checkpoints using the original release and its format.
 
 A Manager binds exact engine/runtime/gateway/generation. CREATE binds cluster/account, complete canonical Request and a caller-owned
 causal fingerprint; duplicate request IDs require the same entire identity. Deterministic Order/Client IDs derive only from Runtime

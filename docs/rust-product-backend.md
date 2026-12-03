@@ -1,6 +1,6 @@
 # 原 Rust 产品后端的设计与契约
 
-原产品宿主及其构建、启动和验证接线已退役。以下各节保留原服务的行为和安全、存储、恢复要求，供重建时核对。现行目录见[仓库与产品架构](repository-product-architecture.md)，保留的 HTTP 与 WebSocket 协议见[产品传输契约](architecture/product-transport-contracts.md)。
+原产品宿主及其构建、启动和验证接线已退役。以下各节保留原服务的行为和安全、存储、恢复要求，供重建时核对。现行目录见[仓库与产品架构](repository-product-architecture.md)，服务及接口状态见[产品传输契约](architecture/product-transport-contracts.md)。
 
 ADR 0141 selects Rust services/business logic and isolated Python authoring execution as refined by ADR 0150. The Constitution and existing owning Contracts define semantics. A library build does not admit a Product writer or certify a migrated Web flow.
 
@@ -52,7 +52,7 @@ upgrades, without old-version execution or schema fallbacks.
 
 ## Placement
 
-产品宿主须通过 Application 调用各事实所有者，负责业务命令、存储、HTTP、安全、任务认领及生命周期。前端位于 `packages/frontend`，回测和其他交易模式通过 [Runtime](../crates/runtime/README.md) 装配。
+产品宿主须通过 Application 调用各事实所有者，负责业务命令、存储、HTTP、安全、任务认领及生命周期。回测和其他交易模式通过 [Runtime](../crates/runtime/README.md) 装配。
 
 `crates/json/` 提供严格 JSON 读写和对外 Schema 校验。`wasm-host` 按 WIT 装配插件，核对声明、类型化配置及当次 Probe 的证据。产品通过公开接口提供冻结配置、工件和受控运输端口。
 

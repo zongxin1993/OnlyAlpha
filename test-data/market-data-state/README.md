@@ -8,8 +8,7 @@ counter as controlled initial state. Neither consumer generates expected histori
 
 `records-v2.jsonl` contains full explicit independent schema-2 expectations, including nanosecond logical init and a visible
 but unmaterialized secondary series. Rust writers and readers must preserve these facts. Python has no schema-2/Engine-bound
-cache reader: its common consumer checks only existing Domain Bars and available snapshot semantics, not wire equivalence.
-The current Python Runtime participant remains `market-data.cache` schema 1.
+cache reader: its former common consumer checked Domain Bars and available snapshot semantics. The retired Python Runtime participant used `market-data.cache` schema 1. Current Rust fixture coverage is in [State conformance tests](../../crates/market-data/tests/state_conformance.rs).
 
 Python's known coercive/non-atomic restore, weak nested validation, history-limit bypass, out-of-view query behavior and
 indicator-bearing snapshots are reference deviations. Corrected Rust adversarial tests are separate; common vectors cannot
