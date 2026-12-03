@@ -14,8 +14,44 @@ const PROFILE: &str = "CN_A_SHARE_DAY@2025.1";
 const AT: &str = "2025-01-10T00:00:00Z";
 
 fn request(adjustment: wit::Adjustment) -> wit::DayHistory {
+    let wire = golden(wit::Adjustment::Raw, None);
+    let sessions = wire["trading-calendar"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| wit::Session {
+            name: value["name"].as_str().unwrap().into(),
+            opens_at: value["opens-at"].as_str().unwrap().into(),
+            closes_at: value["closes-at"].as_str().unwrap().into(),
+            kind: value["kind"].as_str().unwrap().into(),
+            trading_day_offset: 0,
+            orders: value["orders"].as_bool().unwrap(),
+            market_data: true,
+        })
+        .collect();
     wit::DayHistory {
         instrument: INSTRUMENT.into(),
+        asset: wit::DayAsset::Equity,
+        currency: wit::Currency {
+            code: "CNY".into(),
+            precision: 2,
+            kind: "FIAT".into(),
+        },
+        price_precision: 18,
+        quantity_precision: 0,
+        calendar: wit::Calendar {
+            id: "CN_XSHG".into(),
+            venue: "XSHG".into(),
+            timezone: "Asia/Shanghai".into(),
+            profile: Some(PROFILE.into()),
+            sessions,
+            holidays: vec![],
+            weekend: vec![],
+            special: vec![],
+            version: "1".into(),
+            effective_from: Some(DAY.into()),
+            effective_to: Some("2025-01-04".into()),
+        },
         semantic: wit::BarSemantic {
             formation: wit::Formation::Day("SESSION_START".into()),
             price: wit::PriceKind::Trade,

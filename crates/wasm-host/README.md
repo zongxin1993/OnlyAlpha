@@ -21,6 +21,8 @@
 
 ## 公开接口
 
+`WasmSourceSession::io_budget` 提供本次安装冻结的 I/O 预算，供整批采集共享同一截止时间。[Source 会话](src/source_plugin.rs)
+
 公开入口位于 [src/lib.rs](src/lib.rs)：
 
 - 配置与指标（[src/config.rs](src/config.rs)）：`ResourceBudget`、`WasmHostEngine`、`HostMetricsSnapshot`、`MIN_MEMORY_BYTES`、`HARD_MAX_MEMORY_BYTES`、`HARD_MAX_ARTIFACT_BYTES`、`MIN_HOST_LIFT_BYTES`、`HARD_MAX_HOST_LIFT_BYTES`、`HARD_MAX_SNAPSHOT_BYTES`、`HARD_MAX_OUTPUT_ITEMS`、`HARD_MAX_TABLE_ELEMENTS`、`HARD_MAX_INSTANCES`、`HARD_MAX_TABLES`、`HARD_MAX_MEMORIES`、`HARD_MAX_FUEL_PER_CALL`、`HARD_MAX_CERTIFICATION_FUEL`。
@@ -29,8 +31,12 @@
 - 回调策略（[src/callback_plugin.rs](src/callback_plugin.rs)）：`CallbackExecutionBinding::new` 将冻结 `StrategyDefinition` 的指纹、当前宿主执行契约版本和完整 `ResourceBudget` 绑定为一份记录，可通过 `to_record`／`from_record` 写出并读取。`WasmPluginManager::load_callback_strategy` 接收定义、执行绑定、原始 `.wasm` 字节和可选预算。先核对定义指纹、宿主版本及生效预算，再校验工件 SHA-256、完整 WIT v2 签名、触发类型与因子别名。`WasmCallbackStrategy::binding` 返回已核对的执行绑定，`CallbackExecutionBinding::fingerprint` 对完整规范记录取 SHA-256。宿主通过 `CallbackStrategy` 端口将同一执行指纹和回调结果交给 Runtime。`on_bar` 返回维持或目标总持仓，`on_rebalance` 返回维持或目标权重表。空权重表表示清仓，未知订单和因子缺值均有明确的输入状态。交易执行和策略归属由调用方按正式契约处理。
 - 策略冻结工件验证（[src/manager.rs](src/manager.rs)）：`WasmPluginManager` 实现策略库的 `ArtifactVerifier`。首次验证使用管理器默认预算，复核使用原绑定中的完整预算并核对宿主执行契约版本。两者走同一回调装载校验，返回实际通过校验的 `CallbackExecutionBinding`。
 - 热插拔生命周期管理（[src/manager.rs](src/manager.rs)）：`WasmPluginManager`、`LoadedPluginSummary`、`UnloadReceipt`。
+- `WasmPluginManager::load_market_provider` 核对实际组件的 SHA-256、精确零导入 world 和冻结声明。返回的会话提供 A 股 Reference、政策与费用，以及 Crypto Reference、政策、保证金和 Spot 仿真入口。资源句柄限于当前 Store，卸载时撤销调用资格。[市场组件会话](src/market_provider.rs)
 - `WasmPluginManager::load_source` 和 `load_broker` 按 [WIT v3](../../contracts/wasm/v3/authority.wit) 和冻结装配信息检查实际组件，再发布会话。`source_plugin` 提供 Source 操作、持久 Recorder 和日线证据读取入口。`io` 定义有限队列、绝对截止时间、类型化运输请求和驱动端口。[Source 会话](src/source_plugin.rs) · [运输边界](src/io.rs)
-- `SourceInstallation::verifier_sha256` 绑定独立核验工件，由 `load_source` 接收实际工件。查询、Reference 与日线回放各有零导入 world，缺少对应核验入口时拒绝。`WasmSourceSession::bind_daily_evidence` 从已装载会话生成持久化关联，绑定原安装的路由和凭证版本、日线请求与已确认批次。回放经 `DailyEvidence` 从原拥有者一次读回完整证据。[Source 核验接口](../../contracts/wasm/v3/source-verifier.wit)
+- `load_source` 分别接收查询、Reference 与日线回放的 `SourceVerifierInstallation`，每项绑定独立审核的 SHA-256、实际组件字节和对应零导入 world。同一 world 重复安装或工件与 world 不匹配时拒绝。缺少对应工件时拒绝该操作。`WasmSourceSession::bind_daily_evidence` 保存原安装的工件、路由和凭证版本，以及日线请求与已确认批次。回放经 `DailyEvidence` 从原拥有者一次读回完整证据。[Source 核验接口](../../contracts/wasm/v3/source-verifier.wit)
+- 历史证券或区间日历查询要求传入 `SourceRecorder`。宿主按冻结 HTTPS 端点、操作请求和实际原页核验结果，完成原页保存、读回和确认后交付 `SourceOutput::HistoricalLookup`。`replay_historical_lookup` 用原请求、原回执和同一安装重新核验，适用于重开后的读回。[查询与回放](src/source_historical_lookup.rs)
+- Broker 独立核验工件以安装时冻结的配置核对账户、环境和币种精度。查询和流核验使用宿主从该次观察对应的 Journal 前缀读出的原命令、派发位置和订阅身份。装配检查精确 WIT 后，在独立零导入、零句柄 Store 运行核验。[Broker 核验接口](../../contracts/wasm/v3/broker-verifier.wit)
+- 装配方可用 `SourceObservation::encode/decode` 和 `ConfirmedDailyBatch::encode/decode` 保存及读回原始观察与日线批次。读回时分别传入冻结路由或预期的批次绑定。券商存储使用 `BrokerObservation::encode`，重开时经 `WasmBrokerSession::observation_reader` 对照原 Journal 重建派发和观察位置。读取限于调用方指定的字节预算，版本或关联不符时拒绝。[观察记录](src/observation_codec.rs) · [日线批次](src/source_daily_codec.rs)
 - Broker 会话经 `gateway` 接到原 Journal、观察存储和授权端口。用 `LiveExecution::verified_gateway_parts` 取得 `drive_pending` 所需的 Runtime 读取端和 Gateway。`read`、`poll_subscription`、`synchronize` 和 `reconcile` 分别处理查询、推送、同步与对账。读操作交付前的授权同时核对实际运输请求和本次查询、订阅或原命令。实际签名发送接收 `CheckedTrade`，它绑定完整已核验的请求和原派发记录。[Broker 会话](src/broker_plugin.rs) · [宿主契约](../../docs/plugin-wit-host-contract.md)
 
 所有沙箱、契约、认证与绑定错误均通过 `Error` 以 Fail-Closed 语义返回，不触发宿主进程 panic 或状态污染。

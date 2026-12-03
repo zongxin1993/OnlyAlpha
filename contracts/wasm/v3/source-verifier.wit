@@ -5,6 +5,7 @@ package onlyalpha:provider@1.0.0;
 interface source-lookup-verification {
     type instrument-id = string;
     type instant = string;
+    type trading-day = string;
     type decimal = string;
     type integer = string;
     type amount = tuple<decimal, u8>;
@@ -77,18 +78,49 @@ interface source-lookup-verification {
         status: string,
     }
     record quote { instrument: instrument-id, last: decimal, change-percent: decimal, event-ns: s64 }
-    record security {
+    enum security-scope { listed-equities, listed-fund-candidates }
+    record historical-security {
         instrument: instrument-id,
-        display-symbol: string,
-        venue: string,
+        name: string,
         market: string,
-        asset-class: string,
-        instrument-type: string,
-        status: string,
-        capabilities: list<capability>,
+        listed-on: trading-day,
+        delisted-on: option<trading-day>,
+    }
+    record historical-securities-result {
+        scope: security-scope,
+        rows: list<historical-security>,
+    }
+    record session {
+        name: string,
+        opens-at: string,
+        closes-at: string,
+        kind: string,
+        trading-day-offset: s8,
+        orders: bool,
+        market-data: bool,
+    }
+    record schedule { day: trading-day, closed: bool, sessions: list<session> }
+    record calendar {
+        id: string,
+        venue: string,
+        timezone: string,
+        profile: option<string>,
+        sessions: list<session>,
+        holidays: list<trading-day>,
+        weekend: list<u8>,
+        special: list<schedule>,
+        version: integer,
+        effective-from: option<trading-day>,
+        effective-to: option<trading-day>,
+    }
+    record historical-calendar-request {
+        template: calendar,
+        start: trading-day,
+        end: trading-day,
     }
 
     enum method { get, post, put, delete }
+    record lookup-endpoint { route: string, host: string, port: u16, path: string }
     record request {
         method: method,
         route: string,
@@ -105,12 +137,22 @@ interface source-lookup-verification {
         bytes: list<u8>,
     }
     record read-observation { request: request, response: response }
-    variant lookup-request { instruments(list<string>), quotes(list<string>), historical-securities }
-    variant lookup-result { instruments(list<instrument>), quotes(list<quote>), historical-securities(list<security>) }
+    variant lookup-request {
+        instruments(list<string>),
+        quotes(list<string>),
+        historical-securities(security-scope),
+        historical-calendar(historical-calendar-request),
+    }
+    variant lookup-result {
+        instruments(list<instrument>),
+        quotes(list<quote>),
+        historical-securities(historical-securities-result),
+        historical-calendar(calendar),
+    }
 
     /// None means there is no next request. Result verification still proves completeness.
-    lookup-next-v1: func(config: configuration, input: lookup-request, observed: list<read-observation>) -> option<request>;
-    lookup-result-v1: func(config: configuration, input: lookup-request, observed: list<read-observation>) -> option<lookup-result>;
+    lookup-next-v1: func(config: configuration, endpoint: option<lookup-endpoint>, input: lookup-request, observed: list<read-observation>) -> option<request>;
+    lookup-result-v1: func(config: configuration, endpoint: option<lookup-endpoint>, input: lookup-request, observed: list<read-observation>) -> option<lookup-result>;
 }
 
 world source-lookup-verifier { export source-lookup-verification; }
@@ -298,8 +340,14 @@ interface source-daily-verification {
         day: trading-day,
         session-kind: string,
     }
+    enum day-asset { equity, etf }
     record day-history {
         instrument: instrument-id,
+        asset: day-asset,
+        currency: currency,
+        price-precision: u8,
+        quantity-precision: u8,
+        calendar: calendar,
         semantic: bar-semantic,
         start: instant,
         end: instant,
@@ -333,7 +381,7 @@ interface source-daily-verification {
         turnover-unit: string,
         provider-volume-multiple: u32,
         provider-amount-multiple: u32,
-        session-profile: string,
+        session-profile: option<string>,
     }
     record factor-basis {
         instrument: instrument-id,

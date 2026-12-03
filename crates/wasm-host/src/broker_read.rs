@@ -19,6 +19,33 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
         if !read_capability(&definition.capabilities, &input) {
             return Err(failure("WASM_BROKER_CAPABILITY"));
         }
+        let journal = self
+            .broker
+            .journal_prefix(&self.journal, None)
+            .map_err(broker_error)?;
+        let context = read_context(
+            &mut self.broker,
+            &self.journal,
+            &journal,
+            matches!(
+                input,
+                ReadRequest::Orders(_)
+                    | ReadRequest::Trades(_)
+                    | ReadRequest::FeeEvidence(_)
+                    | ReadRequest::Positions
+            ),
+            None,
+            definition.budget.max_output_items,
+        )?;
+        if matches!(
+            input,
+            ReadRequest::Orders(false) | ReadRequest::Trades(None)
+        ) && context.commands.iter().any(|row| {
+            row.dispatched_sequence.is_none()
+                && matches!(row.original.body, wit::CommandBody::Submit(_))
+        }) {
+            return Err(failure("WASM_BROKER_READ_INCOMPLETE"));
+        }
         let interface = self.session.world.onlyalpha_provider_broker();
         let grant = self.session.instance.operation_authority()?;
         let resource = definition.lease.with_current(|| {
@@ -36,6 +63,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                             store,
                             self.session.resource,
                             &input,
+                            &context,
                             Resource::<BrokerRead>::new_borrow(grant),
                         )
                     })?
@@ -59,10 +87,6 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
         let mut pending = None;
         let mut observations = Vec::new();
         let mut transported = false;
-        let journal = self
-            .broker
-            .journal_prefix(&self.journal, None)
-            .map_err(broker_error)?;
         let steps = u64::from(installation.io_budget.requests) * 4 + 4;
         for _ in 0..steps {
             io.check_current()?;
@@ -130,6 +154,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                         receipt: receipt.clone(),
                     });
                     next = wit::StepInput::Recorded(wit::ConfirmedObservation {
+                        context: None,
                         request_id: id,
                         receipt,
                     });
@@ -167,6 +192,8 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                                                 installation.configuration.scope.clone(),
                                                 input.clone(),
                                                 observations,
+                                                &installation.configuration,
+                                                context,
                                                 &output,
                                             )?;
                                     }
@@ -177,7 +204,11 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                                     {
                                         if self
                                             .broker
-                                            .commands_at(&self.journal, &journal)
+                                            .commands_at(
+                                                &self.journal,
+                                                &journal,
+                                                definition.budget.max_output_items,
+                                            )
                                             .map_err(broker_error)?
                                             .iter()
                                             .any(|(command, _)| {

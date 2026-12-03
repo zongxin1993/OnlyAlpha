@@ -1,0 +1,18 @@
+[package]
+name = "onlyalpha-data-source-binance-lookup-verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+onlyalpha-wasm-guest = { path = "../../../crates/wasm-guest" }
+onlyalpha-data-source-binance = { path = ".." }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+onlyalpha-domain = { path = "../../../crates/domain" }

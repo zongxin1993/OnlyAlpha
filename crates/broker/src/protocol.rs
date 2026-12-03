@@ -113,9 +113,8 @@ struct Entry {
     resolution_evidence: Option<Arc<ExternalFactEvidence>>,
 }
 #[derive(Clone)]
-struct ObservationFingerprint {
-    economic: String,
-    original: String,
+struct JournalObservation {
+    first: Arc<Fact>,
     external: Option<Arc<ExternalFactEvidence>>,
 }
 
@@ -164,9 +163,9 @@ impl ExternalFactEvidence {
 struct State {
     commands: BTreeMap<String, Entry>,
     pending: Vec<Fact>,
-    seen: BTreeMap<String, ObservationFingerprint>,
+    seen: BTreeMap<String, JournalObservation>,
     venues: BTreeMap<String, String>,
-    order_venues: BTreeMap<String, String>,
+    order_venues: BTreeMap<String, (String, u64)>,
     trades: BTreeMap<String, String>,
     conflict: bool,
 }
@@ -175,6 +174,7 @@ fn add_facts(
     scope: &Scope,
     facts: &[Fact],
     capacity: usize,
+    sequence: u64,
     external: Option<Arc<ExternalFactEvidence>>,
 ) -> Result<(), Error> {
     for f in facts {
@@ -193,12 +193,15 @@ fn add_facts(
                     || state
                         .order_venues
                         .get(order)
-                        .is_some_and(|old| old != venue)
+                        .is_some_and(|(old, _)| old != venue)
                 {
                     return Err(err("BROKER_FACT_CONFLICT"));
                 }
                 state.venues.insert(venue.into(), order.into());
-                state.order_venues.insert(order.into(), venue.into());
+                state
+                    .order_venues
+                    .entry(order.into())
+                    .or_insert_with(|| (venue.into(), sequence));
             }
             if f.value["kind"] == "TRADE" {
                 for (field, prefix) in [("trade_id", "TRADE"), ("venue_trade_id", "VENUE_TRADE")] {
@@ -213,7 +216,7 @@ fn add_facts(
             }
         }
         if let Some(fp) = state.seen.get(f.identity()) {
-            if fp.economic != f.fingerprint() {
+            if fp.first.fingerprint() != f.fingerprint() {
                 return Err(err("BROKER_FACT_CONFLICT"));
             }
             continue;
@@ -223,9 +226,8 @@ fn add_facts(
         }
         state.seen.insert(
             f.identity().into(),
-            ObservationFingerprint {
-                economic: f.fingerprint().into(),
-                original: digest(&f.value),
+            JournalObservation {
+                first: Arc::new(f.clone()),
                 external: external.clone(),
             },
         );
@@ -233,7 +235,13 @@ fn add_facts(
     }
     Ok(())
 }
-fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Result<(), Error> {
+fn apply(
+    state: &mut State,
+    scope: &Scope,
+    event: &Value,
+    capacity: usize,
+    sequence: u64,
+) -> Result<(), Error> {
     let kind = text(&event["kind"])?;
     match kind {
         "INTENT" => {
@@ -371,7 +379,7 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
                     e.discovery = Some(d.clone());
                     e.discovery_evidence = external.clone();
                     e.state = CommandState::Reconciling;
-                    add_facts(state, scope, &d.facts, capacity, external)?;
+                    add_facts(state, scope, &d.facts, capacity, sequence, external)?;
                 }
                 "RESOLVE" => {
                     let external = if let Some(observations) = event.get("observations") {
@@ -481,7 +489,7 @@ fn apply(state: &mut State, scope: &Scope, event: &Value, capacity: usize) -> Re
                 .iter()
                 .map(Fact::decode)
                 .collect::<Result<Vec<_>, _>>()?;
-            add_facts(state, scope, &facts, capacity, external)?;
+            add_facts(state, scope, &facts, capacity, sequence, external)?;
         }
         "ACK" => {
             row(event, &["kind", "receipt"])?;
@@ -556,7 +564,13 @@ impl Broker {
             {
                 return Err(err("BROKER_JOURNAL_CHAIN"));
             }
-            apply(&mut state, &self.scope, &v["event"], self.capacity)?;
+            apply(
+                &mut state,
+                &self.scope,
+                &v["event"],
+                self.capacity,
+                r.sequence(),
+            )?;
             previous = text(&v["hash"])?.into();
         }
         self.state = state;
@@ -587,7 +601,13 @@ impl Broker {
     ) -> Result<(), Error> {
         self.refresh(j)?;
         let mut candidate = self.state.clone();
-        apply(&mut candidate, &self.scope, &event, self.capacity)?;
+        apply(
+            &mut candidate,
+            &self.scope,
+            &event,
+            self.capacity,
+            self.history.len() as u64 + 1,
+        )?;
         let mut v = json!({"schema_version":1,"sequence":self.history.len()+1,"previous":self.history.last().map(|r|text(&r.0["hash"]).expect("validated")).unwrap_or(&"0".repeat(64)),"scope":self.scope.record(),"event":event});
         v["hash"] = json!(digest(&v));
         Record::decode(&v)?;
@@ -687,6 +707,15 @@ impl Broker {
     }
     /// 核对已校验的本地日志前缀，包含已确认的观察。需要当前前缀时先刷新 Journal。
     pub fn has_observed(&self, fact: &Fact) -> Result<bool, Error> {
+        match self.confirmed_occurrence(fact)? {
+            Some(first) if first != fact => Err(err("BROKER_FACT_PROVENANCE")),
+            observed => Ok(observed.is_some()),
+        }
+    }
+
+    /// Return the first journal occurrence of the same economic fact. A later venue query
+    /// can have its own receive time. Runtime application receipts belong to the first one.
+    pub fn confirmed_occurrence(&self, fact: &Fact) -> Result<Option<&Fact>, Error> {
         if fact.scope() != self.scope {
             return Err(err("BROKER_FACT_SCOPE"));
         }
@@ -694,11 +723,13 @@ impl Broker {
             return Err(err("BROKER_FACT_CONFLICT"));
         }
         match self.state.seen.get(fact.identity()) {
-            Some(fp) if fp.economic != fact.fingerprint() => Err(err("BROKER_FACT_CONFLICT")),
-            Some(fp) if fp.original != digest(&fact.value) => Err(err("BROKER_FACT_PROVENANCE")),
-            observed => Ok(observed.is_some()),
+            Some(row) if row.first.fingerprint() != fact.fingerprint() => {
+                Err(err("BROKER_FACT_CONFLICT"))
+            }
+            row => Ok(row.map(|row| row.first.as_ref())),
         }
     }
+
     pub fn dispatch(
         &mut self,
         j: &mut impl Journal,
@@ -787,7 +818,9 @@ impl Broker {
         {
             return Err(err("BROKER_UNSUPPORTED_CAPABILITY"));
         }
-        if command.operation() == Operation::Submit && !self.ready() {
+        if command.operation() == Operation::Submit
+            && (!self.ready() || (binding.is_some() && !self.state.pending.is_empty()))
+        {
             return Err(err("BROKER_NOT_READY"));
         }
         let intent = runtime.ready_intent(command)?;
@@ -841,7 +874,8 @@ impl Broker {
         self.unfinished_dispatch(original)?;
         if self.state.conflict
             || (original.command.operation() == Operation::Submit
-                && !self.ready_with_dispatch(Some(original.command.id())))
+                && (!self.state.pending.is_empty()
+                    || !self.ready_with_dispatch(Some(original.command.id()))))
         {
             return Err(err("BROKER_NOT_READY"));
         }
@@ -872,7 +906,8 @@ impl Broker {
                 && !(self.connection == Connection::Ready
                     && self.account_known
                     && self.discovery_complete
-                    && self.stream_trusted))
+                    && self.stream_trusted
+                    && self.state.pending.is_empty()))
         {
             return Err(err("BROKER_NOT_READY"));
         }
@@ -1037,11 +1072,33 @@ impl Broker {
         }
     }
 
+    /// Return the venue identifier established by an order fact visible at this checked prefix.
+    pub fn venue_order_at(
+        &self,
+        prefix: &JournalPrefix,
+        order: &str,
+    ) -> Result<Option<&str>, Error> {
+        if !self.contains_prefix(prefix) {
+            return Err(err("BROKER_JOURNAL_PREFIX"));
+        }
+        if self.state.conflict {
+            return Err(err("BROKER_FACT_CONFLICT"));
+        }
+        Ok(self
+            .state
+            .order_venues
+            .get(order)
+            .filter(|(_, first)| *first <= prefix.sequence)
+            .map(|(venue, _)| venue.as_str()))
+    }
+
     /// Read the commands and their dispatch positions from the exact checked prefix.
+    /// Reject the whole query if it exceeds the consumer's command budget.
     pub fn commands_at(
         &mut self,
         j: &impl Journal,
         prefix: &JournalPrefix,
+        limit: usize,
     ) -> Result<Vec<(BrokerCommand, Option<u64>)>, Error> {
         if self.journal_prefix(j, Some(prefix.sequence))? != *prefix {
             return Err(err("BROKER_JOURNAL_PREFIX"));
@@ -1052,6 +1109,9 @@ impl Broker {
             let event = &record.0["event"];
             match text(&event["kind"])? {
                 "INTENT" => {
+                    if commands.len() >= limit {
+                        return Err(err("BROKER_COMMAND_LIMIT"));
+                    }
                     let command = BrokerCommand::decode(&event["intent"]["command"])?;
                     commands.insert(command.id().to_owned(), (command, None));
                 }
@@ -1067,6 +1127,43 @@ impl Broker {
         }
         Ok(commands.into_values().collect())
     }
+    /// Previously confirmed discovery facts for this exact command through the checked prefix.
+    pub fn discovery_facts_at(
+        &mut self,
+        journal: &impl Journal,
+        prefix: &JournalPrefix,
+        command: &BrokerCommand,
+        limit: usize,
+    ) -> Result<Vec<Fact>, Error> {
+        if self.journal_prefix(journal, Some(prefix.sequence))? != *prefix {
+            return Err(err("BROKER_JOURNAL_PREFIX"));
+        }
+        let mut facts = BTreeMap::<String, Fact>::new();
+        for row in &self.history[..prefix.sequence as usize] {
+            let event = &row.0["event"];
+            if event["kind"] != "DISCOVERY" || event["command_id"] != command.id() {
+                continue;
+            }
+            let discovery = Discovery::decode(&event["discovery"])?;
+            if discovery.command != *command {
+                return Err(err("BROKER_DISCOVERY_COMMAND"));
+            }
+            for fact in discovery.facts {
+                if let Some(previous) = facts.get(fact.identity()) {
+                    if previous.fingerprint() != fact.fingerprint() {
+                        return Err(err("BROKER_FACT_CONFLICT"));
+                    }
+                } else {
+                    if facts.len() >= limit {
+                        return Err(err("BROKER_DISCOVERY_LIMIT"));
+                    }
+                    facts.insert(fact.identity().to_owned(), fact);
+                }
+            }
+        }
+        Ok(facts.into_values().collect())
+    }
+
     pub fn ingest(&mut self, j: &mut impl Journal, facts: &[Fact]) -> Result<(), Error> {
         self.ingest_observed(j, facts, None)
     }
@@ -1078,6 +1175,54 @@ impl Broker {
         observations: &ExternalFactEvidence,
     ) -> Result<(), Error> {
         self.ingest_observed(j, facts, Some(observations))
+    }
+
+    /// A verified batch can outlive the pending queue. On overflow, commit the ordered prefix
+    /// that fits and return the overflow so the caller drains it before replaying the originals.
+    pub fn ingest_external_prefix(
+        &mut self,
+        j: &mut impl Journal,
+        facts: &[Fact],
+        observations: &ExternalFactEvidence,
+    ) -> Result<(), Error> {
+        match self.ingest_external(j, facts, observations) {
+            Err(error) if error.to_string() == "BROKER_INBOUND_OVERFLOW" => {
+                self.stage_available_facts(j, facts, observations)?;
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    fn stage_available_facts(
+        &mut self,
+        j: &mut impl Journal,
+        facts: &[Fact],
+        observations: &ExternalFactEvidence,
+    ) -> Result<(), Error> {
+        let mut candidate = self.state.clone();
+        let first = candidate.pending.len();
+        // Check the entire bounded observation before making any part visible. add_facts
+        // also removes duplicates against the owning journal in original order.
+        let validation_capacity = first.saturating_add(facts.len());
+        if let Err(error) = add_facts(
+            &mut candidate,
+            &self.scope,
+            facts,
+            validation_capacity,
+            self.history.len() as u64 + 1,
+            None,
+        ) {
+            if error.to_string() == "BROKER_FACT_CONFLICT" {
+                self.append(j, json!({"kind":"CONFLICT"}))?;
+            }
+            return Err(error);
+        }
+        let end = self.capacity.min(candidate.pending.len());
+        if end > first {
+            self.ingest_external(j, &candidate.pending[first..end], observations)?;
+        }
+        Ok(())
     }
 
     fn ingest_observed(
@@ -1195,7 +1340,13 @@ impl Broker {
         discovery: &Discovery,
         observations: &ExternalFactEvidence,
     ) -> Result<(), Error> {
-        self.record_discovery_observed(j, command, discovery, Some(observations))
+        match self.record_discovery_observed(j, command, discovery, Some(observations)) {
+            Err(error) if error.to_string() == "BROKER_INBOUND_OVERFLOW" => {
+                self.stage_available_facts(j, discovery.facts(), observations)?;
+                Err(error)
+            }
+            result => result,
+        }
     }
 
     fn record_discovery_observed(
@@ -1272,7 +1423,10 @@ impl Broker {
             .as_ref()
             .ok_or_else(|| err("BROKER_DISCOVERY_MISSING"))?;
         let mut receipts = vec![];
-        for f in &old.facts {
+        for discovered in &old.facts {
+            let f = self
+                .confirmed_occurrence(discovered)?
+                .ok_or_else(|| err("BROKER_ORIGINAL_OBSERVATION_MISSING"))?;
             let receipt = runtime
                 .application_receipt(f)?
                 .ok_or_else(|| err("BROKER_APPLICATION_NOT_READY"))?;

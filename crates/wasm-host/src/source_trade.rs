@@ -49,6 +49,8 @@ pub(super) struct TradeCursor {
     page_size: u16,
     persisted: TradeCut,
     delivered: Option<i64>,
+    known: std::collections::BTreeMap<i64, wit::Trade>,
+    known_limit: usize,
 }
 
 impl TradeCursor {
@@ -132,9 +134,70 @@ impl TradeCursor {
             page_size,
             persisted,
             delivered: persisted.last,
+            known: persisted.last.zip(tick.cloned()).into_iter().collect(),
+            known_limit: (config.recovery_buffer_events as usize).clamp(1, 100000),
         })
     }
 
+    /// A future trade may authorize only the missing prefix on this subscription.
+    pub(super) fn deferred_frame_end(
+        &self,
+        effect: &TransportRequest,
+        raw: &SourceRaw,
+    ) -> Result<i64> {
+        let gap = || source_failure("WASM_SOURCE_TRADE_GAP");
+        let (TransportRequest::Receive { .. }, SourceRaw::Frame(frame)) = (effect, raw) else {
+            return Err(gap());
+        };
+        if frame.kind != FrameKind::Text || frame.bytes.len() > self.max_observation_bytes {
+            return Err(gap());
+        }
+        let mut wire =
+            onlyalpha_json::parse_record(&frame.bytes, frame.bytes.len()).map_err(|_| gap())?;
+        if let Some(topic) = wire.get("stream") {
+            if topic.as_str()
+                != Some(format!("{}@trade", self.instrument.raw_symbol.to_lowercase()).as_str())
+            {
+                return Err(gap());
+            }
+            wire = wire.get_mut("data").ok_or_else(gap)?.take();
+        }
+        if wire["e"] != "trade" || wire["s"] != self.instrument.raw_symbol {
+            return Err(gap());
+        }
+        let rows = OwnedTrades {
+            rows: vec![wire],
+            websocket: true,
+            establishes_baseline: false,
+        };
+        let decoded = rows.decode()?;
+        let [trade] = decoded.trades.as_slice() else {
+            return Err(gap());
+        };
+        canonical_trade(trade, &self.instrument)?;
+        let first = self.next_id().ok_or_else(gap)?;
+        if trade.id <= first {
+            return Err(gap());
+        }
+        trade.id.checked_sub(1).ok_or_else(gap)
+    }
+    pub(super) fn check_gap_request(&self, effect: &TransportRequest, last: i64) -> Result<()> {
+        let gap = || source_failure("WASM_SOURCE_TRADE_GAP");
+        let TransportRequest::Http(http) = effect else {
+            return Err(gap());
+        };
+        let (from, limit) = super::trade_stream::continuous_page(
+            http,
+            &self.instrument.raw_symbol,
+            self.page_size,
+        )?;
+        let first = self.next_id().filter(|n| *n <= last).ok_or_else(gap)?;
+        let count = (i128::from(last) - i128::from(first) + 1).min(i128::from(self.page_size));
+        if from != Some(first) || limit as i128 != count {
+            return Err(gap());
+        }
+        Ok(())
+    }
     pub(super) fn check_observation(&self, row: &mut SourceObservation) -> Result<TradeCut> {
         let wire = read_trades(
             row,
@@ -143,6 +206,17 @@ impl TradeCursor {
             Some(self.page_size),
         )?;
         let raw = wire.decode()?;
+        if matches!(row.raw, SourceRaw::Frame(_))
+            && let [trade] = raw.trades.as_slice()
+            && self.persisted.last.is_some_and(|n| trade.id <= n)
+        {
+            let expected = canonical_trade(trade, &self.instrument)?;
+            if !row.value.facts.is_empty() || self.known.get(&trade.id) != Some(&expected) {
+                return Err(source_failure("WASM_SOURCE_TRADE_REPLAY_CONFLICT"));
+            }
+            bind_metadata(&mut row.value, &raw.trades)?;
+            return Ok(self.persisted);
+        }
         let last = check_facts(row, &self.instrument, &raw.trades)?;
         bind_metadata(&mut row.value, &raw.trades)?;
         let prior = self.persisted;
@@ -161,7 +235,17 @@ impl TradeCursor {
         })
     }
 
-    pub(super) fn confirm(&mut self, update: TradeCut) {
+    pub(super) fn confirm(&mut self, update: TradeCut, facts: &[wit::Fact]) {
+        for fact in facts {
+            if let wit::Fact::Trade(t) = fact
+                && let Ok(id) = t.trade_id.parse()
+            {
+                self.known.insert(id, t.clone());
+                while self.known.len() > self.known_limit {
+                    self.known.pop_first();
+                }
+            }
+        }
         self.persisted = update;
     }
 
@@ -596,7 +680,7 @@ impl OwnedTrades {
     }
 }
 
-fn check_trade(tick: &wit::Trade, wire: &RawTrade<'_>, instrument: &wit::Instrument) -> Result<()> {
+fn canonical_trade(wire: &RawTrade<'_>, instrument: &wit::Instrument) -> Result<wit::Trade> {
     let error = || source_failure("WASM_SOURCE_TRADE_FACT");
     let time = OnlyTimestamp::from_unix_nanos(wire.event_ns.into())
         .to_datetime_exact()
@@ -628,7 +712,7 @@ fn check_trade(tick: &wit::Trade, wire: &RawTrade<'_>, instrument: &wit::Instrum
         aggressor_side: Some(side),
     })
     .map_err(|_| error())?;
-    let expected = wit::Trade {
+    Ok(wit::Trade {
         instrument: fact.instrument_id().to_string(),
         trade_id: fact.trade_id().to_string(),
         source: fact.source().clone(),
@@ -641,9 +725,11 @@ fn check_trade(tick: &wit::Trade, wire: &RawTrade<'_>, instrument: &wit::Instrum
             fact.quantity().precision(),
         ),
         aggressor: Some(side.as_str().to_owned()),
-    };
-    if tick != &expected {
-        return Err(error());
+    })
+}
+fn check_trade(tick: &wit::Trade, wire: &RawTrade<'_>, instrument: &wit::Instrument) -> Result<()> {
+    if tick != &canonical_trade(wire, instrument)? {
+        return Err(source_failure("WASM_SOURCE_TRADE_FACT"));
     }
     Ok(())
 }

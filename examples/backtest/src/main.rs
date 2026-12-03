@@ -1,21 +1,16 @@
+mod market;
 #[path = "../../strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
 
 use moving_average_strategy::MovingAverageStrategy;
 use onlyalpha_broker::Scope;
 use onlyalpha_broker_virtual::NextOpenBroker;
-use onlyalpha_data_source_binance::{
-    spot_archive::SpotMinuteArchive, spot_rest::spot_rule_snapshot_from_bytes,
-};
+use onlyalpha_data_source_binance::spot_archive::SpotMinuteArchive;
 use onlyalpha_domain::{
     enums::OnlyCurrencyType,
     identifiers::{OnlyAccountId, OnlyClusterId, OnlyEngineId, OnlyIdentifier, OnlyRuntimeId},
-    time::OnlyTimestamp,
+    time::{OnlyTimestamp, OnlyUtcDateTime},
     value::{OnlyCurrency, OnlyMoney, OnlyQuantity},
-};
-use onlyalpha_market_crypto::{
-    reference::raw_sha256,
-    spot::{SpotSimulationPolicy, continuous_calendar},
 };
 use onlyalpha_runtime::{
     OnlyAlphaRuntime, RunConfiguration,
@@ -32,6 +27,7 @@ use onlyalpha_strategy::{
     },
     definition::{FactorBinding, StrategyDefinition},
 };
+use onlyalpha_wasm_host::sha256_hex;
 use std::{
     error,
     fs::{self, File},
@@ -46,10 +42,11 @@ const SAMPLE_START_MS: i64 = ARCHIVE_START_MS + 20 * MINUTE_MS;
 const SAMPLE_END_MS: i64 = ARCHIVE_START_MS + 120 * MINUTE_MS;
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-    let [csv, exchange_info, observed_at]: [String; 3] = std::env::args().skip(1).collect::<Vec<_>>().try_into()
-        .map_err(|_| "用法：onlyalpha-backtest-example <官方归档 CSV> <exchangeInfo JSON> <采集时间 UTC>")?;
-    let observed_at = OnlyTimestamp::from_datetime(observed_at.parse()?);
-    let artifact = raw_sha256(&fs::read(std::env::current_exe()?)?);
+    let [csv, exchange_info, observed_at, market_artifact, market_sha]: [String; 5] =
+        std::env::args().skip(1).collect::<Vec<_>>().try_into()
+        .map_err(|_| "用法：onlyalpha-backtest-example <官方归档 CSV> <exchangeInfo JSON> <采集时间 UTC> <Crypto WASM 组件> <组件 SHA-256>")?;
+    let observed_at: OnlyUtcDateTime = observed_at.parse()?;
+    let artifact = sha256_hex(&fs::read(std::env::current_exe()?)?);
 
     // 1. 创建虚拟券商配置，明确初始资金、下一开盘倍率和模拟费用。
     let cash = OnlyMoney::new(
@@ -79,10 +76,11 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     File::open(exchange_info)?
         .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut rules)?;
-    let snapshot = spot_rule_snapshot_from_bytes(&rules, observed_at.clone())?;
-    let instrument = snapshot.model_instrument()?;
-    let calendar = continuous_calendar("binance-spot-example", "BINANCE")?;
-    let window = archive.bars(&instrument, ARCHIVE_START_MS, SAMPLE_END_MS)?;
+    let market =
+        market::Market::load(&fs::read(market_artifact)?, &market_sha, rules, observed_at)?;
+    let instrument = &market.instrument;
+    let calendar = &market.calendar;
+    let window = archive.bars(instrument, ARCHIVE_START_MS, SAMPLE_END_MS)?;
     let source = Source::new(
         window.id(),
         window.snapshot(),
@@ -119,28 +117,29 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     let strategy_artifact = registry.artifact_manifest(entry)?;
     let definition = StrategyDefinition::new(
         StrategySchedule::InstrumentBarClose,
-        raw_sha256(&strategy_artifact),
+        sha256_hex(&strategy_artifact),
         factor_bindings,
         [("target_quantity".into(), StrategyParameter::Decimal(target))].into(),
-        replay.strategy_input(&calendar)?,
+        replay.strategy_input(calendar)?,
     )?;
     let cluster = OnlyClusterId::new("moving-average")?;
     let configuration = RunConfiguration::cash_backtest(
         broker.scope(),
-        &instrument,
+        instrument,
         broker.initial_cash(),
         &cluster,
         broker.initial_cash(),
         &definition,
     )?;
     let strategy = registry.load(entry, definition)?;
-    let policy = SpotSimulationPolicy::for_backtest(snapshot, &configuration, &fee_rate)?;
-
-    // 5. 执行回测，读取经复演核验的账户和策略资金簇结果。
     let baseline = OnlyQuantity::new(
         "0.01".parse()?,
         *instrument.specification().quantity_precision(),
     )?;
+    let calendar = calendar.clone();
+    let policy = market.bind(&configuration, &fee_rate)?;
+
+    // 5. 执行回测，读取经复演核验的账户和策略资金簇结果。
     let run = BoundCallbackBacktest::new(
         &replay,
         &broker,
@@ -165,8 +164,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     );
     println!(
         "MODEL_NEXT_OPEN，规则采集于 {}，模拟费率 {}",
-        observed_at.to_datetime_exact()?,
-        fee_rate
+        observed_at, fee_rate
     );
     println!(
         "初始资金 {} USDT，成交 {} 笔，期末现金 {} USDT",
@@ -182,12 +180,27 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     );
     println!("运行绑定 {}", result.binding().fingerprint());
     println!("执行绑定 {}", result.execution_binding().fingerprint());
+    println!("Crypto WASM 工件 {market_sha}");
+    if let Some(fill) = result
+        .execution_facts()
+        .iter()
+        .filter(|row| row["family"] == "OPEN")
+        .filter_map(|row| row["body"]["venue_facts"].as_array())
+        .flatten()
+        .find(|fact| fact["kind"] == "TRADE")
+    {
+        let price = fill["payload"]["fill"]["price"]["value"]
+            .as_str()
+            .ok_or("成交价格缺失")?;
+        let time = &fill["ts_event"];
+        println!("首笔成交 {price} USDT，时间 {time} ns");
+    }
     Ok(())
 }
 
 fn frozen_factor(alias: &str, source: &str) -> Result<FrozenFactor, Error> {
     let expression = NamedFactorExpr::compile(alias, source)?;
-    let revision = raw_sha256(expression.expr().canonical().as_bytes());
+    let revision = sha256_hex(expression.expr().canonical().as_bytes());
     Ok(FrozenFactor {
         revision,
         expression,

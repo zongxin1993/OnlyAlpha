@@ -170,14 +170,37 @@ interface source {
         end-ms: s64,
         kind: usdm-history-kind,
     }
+    enum day-asset { equity, etf }
     record day-history {
         instrument: instrument-id,
+        asset: day-asset,
+        currency: currency,
+        price-precision: u8,
+        quantity-precision: u8,
+        calendar: calendar,
         semantic: bar-semantic,
         start: instant,
         end: instant,
         anchor: option<trading-day>,
     }
     record daily-query { api: string, parameters: list<tuple<string, string>>, fields: string }
+    enum security-scope { listed-equities, listed-fund-candidates }
+    record historical-security {
+        instrument: instrument-id,
+        name: string,
+        market: string,
+        listed-on: trading-day,
+        delisted-on: option<trading-day>,
+    }
+    record historical-securities-result {
+        scope: security-scope,
+        rows: list<historical-security>,
+    }
+    record historical-calendar-request {
+        template: calendar,
+        start: trading-day,
+        end: trading-day,
+    }
     record daily-observation {
         query: daily-query,
         producer-started: instant,
@@ -205,7 +228,7 @@ interface source {
         turnover-unit: string,
         provider-volume-multiple: u32,
         provider-amount-multiple: u32,
-        session-profile: string,
+        session-profile: option<string>,
     }
     record factor-basis {
         instrument: instrument-id,
@@ -379,7 +402,8 @@ interface source {
         spot-reference-price(instrument),
         temporary-history(market-history),
         temporary-stream(tuple<market-history, bar>),
-        historical-securities,
+        historical-securities(security-scope),
+        historical-calendar(historical-calendar-request),
         fetch-day(daily-query),
         usdm-history(usdm-history-request),
         capture-spot-reference(spot-capture-request),
@@ -392,7 +416,8 @@ interface source {
         bars(list<bar>),
         facts(observed-facts),
         trades(observed-trades),
-        historical-securities(list<security>),
+        historical-securities(historical-securities-result),
+        historical-calendar(calendar),
         raw-day(daily-observation),
         raw-reference(list<reference-part>),
         reference(captured-reference),

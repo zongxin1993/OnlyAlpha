@@ -6,7 +6,6 @@ use crate::sandbox::{CompiledComponent, with_metered_store};
 use crate::{Error, ResourceBudget, Result, WasmHostEngine};
 use std::sync::Arc;
 use wasmtime::Store;
-use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{ComponentType, Instance, Lift, Linker, Lower, TypedFunc};
 
 const NEXT_READ: &str = "lookup-next-v1";
@@ -18,6 +17,31 @@ const LOOKUP: &str = "onlyalpha:provider/source-lookup-verification@1.0.0";
 const REFERENCE_GROUP: &str = "onlyalpha:provider/source-reference-verification@1.0.0";
 const DAY: &str = "onlyalpha:provider/source-daily-verification@1.0.0";
 
+/// The single WIT world exported by an independently approved Source artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub enum SourceVerifierWorld {
+    Lookup,
+    Reference,
+    Daily,
+}
+
+impl SourceVerifierWorld {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lookup => "source-lookup-verifier",
+            Self::Reference => "source-reference-verifier",
+            Self::Daily => "source-daily-verifier",
+        }
+    }
+}
+
+/// Component bytes and the independently selected digest for this world.
+pub struct SourceVerifierInstallation<'a> {
+    pub world: SourceVerifierWorld,
+    pub bytes: &'a [u8],
+    pub artifact_sha256: &'a str,
+}
+
 #[derive(ComponentType, Lower)]
 #[component(variant)]
 enum LookupRequest {
@@ -26,7 +50,9 @@ enum LookupRequest {
     #[component(name = "quotes")]
     Quotes(Vec<String>),
     #[component(name = "historical-securities")]
-    Securities,
+    Securities(wit::SecurityScope),
+    #[component(name = "historical-calendar")]
+    Calendar(wit::HistoricalCalendarRequest),
 }
 
 impl TryFrom<&wit::OperationRequest> for LookupRequest {
@@ -36,7 +62,10 @@ impl TryFrom<&wit::OperationRequest> for LookupRequest {
         match value {
             wit::OperationRequest::Instruments(symbols) => Ok(Self::Instruments(symbols.clone())),
             wit::OperationRequest::Quotes(symbols) => Ok(Self::Quotes(symbols.clone())),
-            wit::OperationRequest::HistoricalSecurities => Ok(Self::Securities),
+            wit::OperationRequest::HistoricalSecurities(scope) => Ok(Self::Securities(*scope)),
+            wit::OperationRequest::HistoricalCalendar(request) => {
+                Ok(Self::Calendar(request.clone()))
+            }
             _ => Err(invalid()),
         }
     }
@@ -50,7 +79,9 @@ enum LookupOutput {
     #[component(name = "quotes")]
     Quotes(Vec<wit::Quote>),
     #[component(name = "historical-securities")]
-    Securities(Vec<wit::Security>),
+    Securities(wit::HistoricalSecuritiesResult),
+    #[component(name = "historical-calendar")]
+    Calendar(wit::Calendar),
 }
 
 impl From<LookupOutput> for wit::OperationResult {
@@ -59,6 +90,7 @@ impl From<LookupOutput> for wit::OperationResult {
             LookupOutput::Instruments(rows) => Self::Instruments(rows),
             LookupOutput::Quotes(rows) => Self::Quotes(rows),
             LookupOutput::Securities(rows) => Self::HistoricalSecurities(rows),
+            LookupOutput::Calendar(calendar) => Self::HistoricalCalendar(calendar),
         }
     }
 }
@@ -79,7 +111,32 @@ impl ReadObservation {
     }
 }
 
-type LookupArgs = (wit::Configuration, LookupRequest, Vec<ReadObservation>);
+#[derive(Clone, ComponentType, Lower)]
+#[component(record)]
+pub(crate) struct LookupEndpoint {
+    route: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl From<&crate::io::Route> for LookupEndpoint {
+    fn from(route: &crate::io::Route) -> Self {
+        Self {
+            route: route.key.clone(),
+            host: route.host.clone(),
+            port: route.port,
+            path: route.path.clone(),
+        }
+    }
+}
+
+type LookupArgs = (
+    wit::Configuration,
+    Option<LookupEndpoint>,
+    LookupRequest,
+    Vec<ReadObservation>,
+);
 type NextRead = TypedFunc<LookupArgs, (Option<WireRequest>,)>;
 type LookupResult = TypedFunc<LookupArgs, (Option<LookupOutput>,)>;
 type Reference = TypedFunc<
@@ -116,44 +173,21 @@ pub(crate) struct SourceVerifierArtifact(CompiledComponent);
 impl SourceVerifierArtifact {
     pub(crate) fn compile(
         engine: Arc<WasmHostEngine>,
-        bytes: &[u8],
-        digest: &str,
+        installation: &SourceVerifierInstallation<'_>,
         budget: ResourceBudget,
     ) -> Result<Self> {
-        let compiled = CompiledComponent::compile_artifact(engine, bytes, digest, budget)?;
-        let component = compiled.component();
-        let engine = component.engine();
-        let ty = component.component_type();
-        let valid_exports = ty.exports(engine).all(|(name, export)| {
-            let functions: &[&str] = match name {
-                LOOKUP => &[NEXT_READ, LOOKUP_RESULT],
-                REFERENCE_GROUP => &[REFERENCE],
-                DAY => &[DAY_QUERIES, REPLAY_DAY],
-                _ => return false,
-            };
-            let ComponentItem::ComponentInstance(group) = export.ty else {
-                return false;
-            };
-            group.exports(engine).all(|(name, export)| {
-                export.external_id.is_none()
-                    && export.implements.is_none()
-                    && match export.ty {
-                        ComponentItem::Type(_) => true,
-                        ComponentItem::ComponentFunc(_) => functions.contains(&name),
-                        _ => false,
-                    }
-            }) && functions
-                .iter()
-                .all(|name| group.get_export(engine, name).is_some())
-                && export.external_id.is_none()
-                && export.implements.is_none()
-        });
-        if !valid_exports || ty.imports(engine).len() != 0 || ty.exports(engine).len() == 0 {
-            return Err(Error::InvalidArtifact(
-                "invalid independent Source verifier v1 exports".into(),
-            ));
-        }
+        let compiled = CompiledComponent::compile_artifact(
+            engine,
+            installation.bytes,
+            installation.artifact_sha256,
+            budget,
+        )?;
+        crate::provider_contract::verify(compiled.component(), installation.world.name())?;
         Ok(Self(compiled))
+    }
+
+    pub(crate) fn artifact(&self) -> &str {
+        self.0.artifact_sha256()
     }
 
     pub(crate) fn open(&self, budget: ResourceBudget) -> Result<SourceVerifier> {
@@ -209,17 +243,10 @@ fn invalid() -> Error {
 }
 
 impl SourceVerifier {
-    pub(crate) fn require_lookup(&self) -> Result<()> {
-        self.next_read.is_some().then_some(()).ok_or_else(required)
-    }
-
-    pub(crate) fn require_reference(&self) -> Result<()> {
-        self.reference.is_some().then_some(()).ok_or_else(required)
-    }
-
     pub(crate) fn lookup_next(
         &mut self,
         configuration: &wit::Configuration,
+        endpoint: Option<&LookupEndpoint>,
         request: &wit::OperationRequest,
         observations: &[ReadObservation],
     ) -> Result<Option<WireRequest>> {
@@ -228,7 +255,12 @@ impl SourceVerifier {
         let (next,) = with_metered_store(&mut self.store, &self.metrics, |store| {
             call.call(
                 store,
-                (configuration.clone(), request, observations.to_vec()),
+                (
+                    configuration.clone(),
+                    endpoint.cloned(),
+                    request,
+                    observations.to_vec(),
+                ),
             )
         })?;
         Ok(next)
@@ -237,6 +269,7 @@ impl SourceVerifier {
     pub(crate) fn lookup_result(
         &mut self,
         configuration: &wit::Configuration,
+        endpoint: Option<&LookupEndpoint>,
         request: &wit::OperationRequest,
         observations: &[ReadObservation],
     ) -> Result<wit::OperationResult> {
@@ -245,7 +278,12 @@ impl SourceVerifier {
         let (result,) = with_metered_store(&mut self.store, &self.metrics, |store| {
             call.call(
                 store,
-                (configuration.clone(), request, observations.to_vec()),
+                (
+                    configuration.clone(),
+                    endpoint.cloned(),
+                    request,
+                    observations.to_vec(),
+                ),
             )
         })?;
         result.map(Into::into).ok_or_else(invalid)

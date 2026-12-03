@@ -2,77 +2,80 @@ use super::*;
 use wit::OperationResult;
 
 fn verifier(case: &str, wire: &Value, raw: Option<(&[u8], &Value)>, empty: &Value) -> Vec<u8> {
-    source_verifier_fixture("source-lookup-verifier", |name, function, image, resolve| {
-        let args = image
-            .layout
-            .field_offsets(function.params.iter().map(|parameter| &parameter.ty));
-        assert!(
-            resolve
-                .wasm_signature(ABI.export_variant(), function)
-                .indirect_params
-        );
-        let (input_at, input_ty) = args[1];
-        let (observations, observed_ty) = args[2];
-        let input_at = input_at.size_wasm32();
-        let observations = observations.size_wasm32();
-        let observed_count = observations + 4;
-        let TypeDefKind::Variant(variants) = image.kind(*input_ty) else {
-            unreachable!()
-        };
-        let discriminator = variants
-            .cases
-            .iter()
-            .position(|variant| variant.name == case)
-            .unwrap();
-        let valid_input = format!(
-            "(i32.eq (i32.load8_u offset={input_at} (local.get 0)) (i32.const {discriminator}))"
-        );
-        let result_ty = function.result.unwrap();
-        let absent = image.put(result_ty, &Value::Null);
-        if name == "lookup-next-v1" {
-            let next = image.put(result_ty, wire);
-            return format!(
-                r#"
+    source_verifier_fixture(
+        "source-lookup-verifier",
+        |name, function, image, resolve| {
+            let args = image
+                .layout
+                .field_offsets(function.params.iter().map(|parameter| &parameter.ty));
+            assert!(
+                resolve
+                    .wasm_signature(ABI.export_variant(), function)
+                    .indirect_params
+            );
+            let (input_at, input_ty) = args[2];
+            let (observations, observed_ty) = args[3];
+            let input_at = input_at.size_wasm32();
+            let observations = observations.size_wasm32();
+            let observed_count = observations + 4;
+            let TypeDefKind::Variant(variants) = image.kind(*input_ty) else {
+                unreachable!()
+            };
+            let discriminator = variants
+                .cases
+                .iter()
+                .position(|variant| variant.name == case)
+                .unwrap();
+            let valid_input = format!(
+                "(i32.eq (i32.load8_u offset={input_at} (local.get 0)) (i32.const {discriminator}))"
+            );
+            let result_ty = function.result.unwrap();
+            let absent = image.put(result_ty, &Value::Null);
+            if name == "lookup-next-v1" {
+                let next = image.put(result_ty, wire);
+                return format!(
+                    r#"
                 (if (result i32) (i32.and {valid_input} (i32.eqz (i32.load offset={observed_count} (local.get 0))))
                     (then (i32.const {next})) (else (i32.const {absent})))
             "#
-            );
-        }
-        let TypeDefKind::List(observation) = *image.kind(*observed_ty) else {
-            unreachable!()
-        };
-        let (response, response_ty) = image.field(observation, "response");
-        let (bytes, _) = image.field(response_ty, "bytes");
-        let bytes_at = response + bytes;
-        let length_at = bytes_at + 4;
-        let empty_result = image.put(result_ty, empty);
-        let empty_bytes = image.bytes(b"[]");
-        let compare = |at: usize, count: usize| {
-            format!(
-                r#"
+                );
+            }
+            let TypeDefKind::List(observation) = *image.kind(*observed_ty) else {
+                unreachable!()
+            };
+            let (response, response_ty) = image.field(observation, "response");
+            let (bytes, _) = image.field(response_ty, "bytes");
+            let bytes_at = response + bytes;
+            let length_at = bytes_at + 4;
+            let empty_result = image.put(result_ty, empty);
+            let empty_bytes = image.bytes(b"[]");
+            let compare = |at: usize, count: usize| {
+                format!(
+                    r#"
             (i32.and
                 (i32.eq (i32.load offset={length_at} (i32.load offset={observations} (local.get 0))) (i32.const {count}))
                 (call $equals (i32.load offset={bytes_at} (i32.load offset={observations} (local.get 0))) (i32.const {at}) (i32.const {count})))
         "#
-            )
-        };
-        let rejects = format!(
-            r#"
+                )
+            };
+            let rejects = format!(
+                r#"
             (if (i32.eqz {valid_input}) (then (return (i32.const {absent}))))
             (if (i32.ne (i32.load offset={observed_count} (local.get 0)) (i32.const 1)) (then (return (i32.const {absent}))))
         "#
-        );
-        let accepts_raw = raw.map_or_else(String::new, |(bytes, result)| {
-            let address = image.bytes(bytes);
-            let result = image.put(result_ty, result);
-            let same = compare(address, bytes.len());
-            format!("(if {same} (then (return (i32.const {result}))))")
-        });
-        let is_empty = compare(empty_bytes, 2);
-        format!(
-            "{rejects}{accepts_raw}(if (result i32) {is_empty} (then (i32.const {empty_result})) (else (i32.const {absent})))"
-        )
-    })
+            );
+            let accepts_raw = raw.map_or_else(String::new, |(bytes, result)| {
+                let address = image.bytes(bytes);
+                let result = image.put(result_ty, result);
+                let same = compare(address, bytes.len());
+                format!("(if {same} (then (return (i32.const {result}))))")
+            });
+            let is_empty = compare(empty_bytes, 2);
+            format!(
+                "{rejects}{accepts_raw}(if (result i32) {is_empty} (then (i32.const {empty_result})) (else (i32.const {absent})))"
+            )
+        },
+    )
 }
 
 fn quote(instrument: &str, price: &str) -> Value {
@@ -92,10 +95,21 @@ fn run(
         calls: 0,
         replies: replies.into(),
     };
+    let mut recorder = Capture::default();
+    let required = matches!(
+        request,
+        wit::OperationRequest::HistoricalSecurities(_)
+            | wit::OperationRequest::HistoricalCalendar(_)
+    );
     let output = session
-        .start(request, &mut driver, &super::super::super::Clock, None)
+        .start(
+            request,
+            &mut driver,
+            &super::super::super::Clock,
+            required.then_some(&mut recorder as &mut dyn SourceRecorder),
+        )
         .and_then(|mut operation| super::super::super::immediately(operation.next()));
-    assert_eq!(driver.calls, expected_reads);
+    assert_eq!(driver.calls, expected_reads, "{output:?}");
     output
 }
 
@@ -223,34 +237,115 @@ fn instruments_and_historical_securities_require_actual_responses_even_for_empty
         (
             FixtureKind::Day,
             "historical-securities",
-            wit::OperationRequest::HistoricalSecurities,
+            wit::OperationRequest::HistoricalSecurities(wit::SecurityScope::ListedEquities),
             json!({"method":"post","route":"daily","host":"fixture.invalid","port":443,
              "path":"/","query":"","body":b"stock_basic"}),
             json!({"transport":{"id":1,"effect":{"http":{"route":"daily","method":"post","query":[],"body":b"stock_basic"}}}}),
         ),
     ] {
-        let empty = json!({(tag): []});
+        let empty = if tag == "historical-securities" {
+            json!({(tag): {"scope":"listed-equities","rows":[]}})
+        } else {
+            json!({(tag): []})
+        };
         let artifact = verifier(tag, &wire, None, &empty);
         let done = json!({"done":empty});
         let output = run(
             kind,
             Some(&artifact),
             input.clone(),
-            &[send, done.clone()],
+            &[send.clone(), done.clone()],
             vec![http_response(json!([]))],
             1,
         )
         .unwrap();
         assert!(
             matches!(&output,SourceOutput::Finished(OperationResult::Instruments(rows)) if rows.is_empty())
-                || matches!(&output,SourceOutput::Finished(OperationResult::HistoricalSecurities(rows)) if rows.is_empty())
+                || matches!(&output,SourceOutput::HistoricalLookup { result: OperationResult::HistoricalSecurities(securities), receipt } if securities.rows.is_empty() && securities.scope == wit::SecurityScope::ListedEquities && receipt.sequence == 1)
         );
+        if tag == "historical-securities" {
+            let wrong = json!({(tag): {"scope":"listed-fund-candidates","rows":[]}});
+            let wrong_verifier = verifier(tag, &wire, None, &wrong);
+            let error = run(
+                kind,
+                Some(&wrong_verifier),
+                input.clone(),
+                &[send, json!({"done": wrong})],
+                vec![http_response(json!([]))],
+                1,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("WASM_SOURCE_LOOKUP_EVIDENCE"),
+                "{error}"
+            );
+        }
         let error = run(kind, Some(&artifact), input, &[done], vec![], 0).unwrap_err();
         assert!(
             error.to_string().contains("WASM_SOURCE_LOOKUP_EVIDENCE"),
             "{error}"
         );
     }
+}
+
+#[test]
+fn historical_fund_lookup_rejects_incomplete_same_venue_candidates_before_recording() {
+    let complete = json!({"historical-securities": {
+        "scope":"listed-fund-candidates", "rows":[
+            {"instrument":"501018.XSHG","name":"上海LOF","market":"E","listed-on":"2018-01-19","delisted-on":null},
+            {"instrument":"510300.XSHG","name":"沪深300ETF","market":"E","listed-on":"2012-05-28","delisted-on":null}
+        ]
+    }});
+    let mut omitted = complete.clone();
+    omitted["historical-securities"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let original = json!(["510300.SH", "159919.SZ", "501018.SH"]);
+    let bytes = serde_json::to_vec(&original).unwrap();
+    let body = b"fund_basic";
+    let wire = json!({"method":"post","route":"daily","host":"fixture.invalid","port":443,
+        "path":"/","query":"","body":body});
+    let verifier = verifier(
+        "historical-securities",
+        &wire,
+        Some((&bytes, &complete)),
+        &json!({"historical-securities":{"scope":"listed-fund-candidates","rows":[]}}),
+    );
+    let send = json!({"transport":{"id":1,"effect":{
+        "http":{"route":"daily","method":"post","query":[],"body":body}
+    }}});
+    let mut session = load_source_fixture_with_verifier(
+        FixtureKind::Day,
+        &[send, json!({"done":omitted})],
+        None,
+        Some(&verifier),
+    );
+    let request =
+        wit::OperationRequest::HistoricalSecurities(wit::SecurityScope::ListedFundCandidates);
+    let mut driver = Driver {
+        calls: 0,
+        replies: [http_response(original)].into(),
+    };
+    let mut recorder = Capture::default();
+    let err = {
+        let mut operation = session
+            .start(
+                request,
+                &mut driver,
+                &super::super::super::Clock,
+                Some(&mut recorder),
+            )
+            .unwrap();
+        super::super::super::immediately(operation.next()).unwrap_err()
+    };
+    assert!(
+        err.to_string().contains("WASM_SOURCE_LOOKUP_EVIDENCE"),
+        "{err}"
+    );
+    assert_eq!(driver.calls, 1);
+    assert!(recorder.rows.is_empty());
+    assert!(!recorder.finished);
 }
 
 #[test]
@@ -285,7 +380,10 @@ fn source_verifier_loading_checks_export_identity_imports_and_artifact_separatio
     let imports_authority = lookup_component(&resolve, package);
 
     let old_wit = SOURCE_VERIFIER_WIT
-        .replace("onlyalpha:provider@1.0.0", "onlyalpha:source-verifier@1.0.0")
+        .replace(
+            "onlyalpha:provider@1.0.0",
+            "onlyalpha:source-verifier@1.0.0",
+        )
         .replace("source-lookup-verification", "lookup");
     let mut old = Resolve::default();
     let old_package = old.push_str("old-source-verifier.wit", &old_wit).unwrap();
@@ -293,8 +391,8 @@ fn source_verifier_loading_checks_export_identity_imports_and_artifact_separatio
     for invalid in [&imports_authority, &old_exports] {
         let error = load(invalid).err().expect("component must be rejected");
         assert!(
-            matches!(&error, crate::Error::InvalidArtifact(detail)
-                if detail == "invalid independent Source verifier v1 exports"),
+            matches!(&error, crate::Error::ContractExportMismatch { expected, .. }
+                if expected == "onlyalpha:provider/source-lookup-verifier@1.0.0"),
             "{error}"
         );
     }
@@ -306,6 +404,62 @@ fn source_verifier_loading_checks_export_identity_imports_and_artifact_separatio
         matches!(&error, crate::Error::GuestError { code, .. }
             if code == "WASM_SOURCE_VERIFIER_ARTIFACT"),
         "{error}"
+    );
+}
+
+#[test]
+fn source_installation_pins_each_world_and_rejects_duplicate_or_swapped_slots() {
+    use crate::source_plugin::{SourceVerifierInstallation, SourceVerifierWorld};
+    let (resolve, package) = contract();
+    let prepare = |world: &str| {
+        let world = resolve.packages[package].worlds[world];
+        let mut module = wit_component::dummy_module(&resolve, world, ABI);
+        embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, true).unwrap();
+        ComponentEncoder::default()
+            .module(&module)
+            .unwrap()
+            .validate(true)
+            .encode()
+            .unwrap()
+    };
+    let lookup = prepare("source-lookup-verifier");
+    let reference = prepare("source-reference-verifier");
+    let lookup_sha = crate::sha256_hex(&lookup);
+    let reference_sha = crate::sha256_hex(&reference);
+    let verifier = |world, bytes, artifact_sha256| SourceVerifierInstallation {
+        world,
+        bytes,
+        artifact_sha256,
+    };
+    let load = |verifiers: &[SourceVerifierInstallation<'_>]| {
+        let manager = WasmPluginManager::new(ResourceBudget::default()).unwrap();
+        load_source_fixture_with_installations(
+            &manager,
+            FixtureKind::Quotes,
+            &[],
+            None,
+            verifiers,
+            daily_route(),
+        )
+    };
+    let lookup = || verifier(SourceVerifierWorld::Lookup, &lookup, &lookup_sha);
+    let reference_verified =
+        || verifier(SourceVerifierWorld::Reference, &reference, &reference_sha);
+    assert!(load(&[lookup(), reference_verified()]).is_ok());
+    assert!(load(&[lookup(), lookup()]).is_err());
+    assert!(
+        load(&[
+            lookup(),
+            verifier(SourceVerifierWorld::Daily, &reference, &reference_sha)
+        ])
+        .is_err()
+    );
+    assert!(
+        load(&[
+            lookup(),
+            verifier(SourceVerifierWorld::Reference, &reference, &lookup_sha)
+        ])
+        .is_err()
     );
 }
 

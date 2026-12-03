@@ -24,6 +24,10 @@ fn provider_contract() -> &'static (Resolve, PackageId) {
                 include_str!("../../../contracts/wasm/v3/broker.wit"),
             ),
             (
+                "broker-verifier.wit",
+                include_str!("../../../contracts/wasm/v3/broker-verifier.wit"),
+            ),
+            (
                 "source.wit",
                 include_str!("../../../contracts/wasm/v3/source.wit"),
             ),

@@ -11,7 +11,7 @@ pub(crate) mod broker {
     wasmtime::component::bindgen!({
         path: "../../contracts/wasm/v3",
         world: "broker-provider",
-        additional_derives: [PartialEq, Eq],
+        additional_derives: [PartialEq, Eq, serde::Serialize, serde::Deserialize],
     });
 }
 
@@ -19,10 +19,18 @@ pub(crate) mod source {
     wasmtime::component::bindgen!({
         path: "../../contracts/wasm/v3",
         world: "data-source-provider",
-        additional_derives: [PartialEq, Eq],
+        additional_derives: [PartialEq, Eq, serde::Serialize, serde::Deserialize],
         with: {
             "onlyalpha:provider/authority@1.0.0": super::broker::onlyalpha::provider::authority,
         },
+    });
+}
+
+pub(crate) mod market {
+    wasmtime::component::bindgen!({
+        path: "../../contracts/wasm/v3",
+        world: "market-provider",
+        additional_derives: [PartialEq, Eq],
     });
 }
 
@@ -32,6 +40,7 @@ use broker::onlyalpha::provider::authority;
 pub(crate) enum World {
     Broker,
     DataSource,
+    Market,
 }
 
 impl World {
@@ -39,6 +48,7 @@ impl World {
         match self {
             Self::Broker => "broker-provider",
             Self::DataSource => "data-source-provider",
+            Self::Market => "market-provider",
         }
     }
 }
@@ -47,6 +57,7 @@ pub(crate) struct ProviderComponent {
     compiled: CompiledComponent,
     budget: ResourceBudget,
     handles: usize,
+    requires_authority: bool,
 }
 
 impl ProviderComponent {
@@ -69,6 +80,7 @@ impl ProviderComponent {
             compiled,
             budget,
             handles,
+            requires_authority: !matches!(world, World::Market),
         })
     }
 
@@ -83,36 +95,8 @@ impl ProviderComponent {
         store.limiter(|state| state);
         store.set_max_component_handles(self.handles);
         let mut linker = Linker::new(engine);
-        let mut authority = linker
-            .instance("onlyalpha:provider/authority@1.0.0")
-            .map_err(init_error)?;
-        for (name, ty) in [
-            ("source-read", ResourceType::host::<authority::SourceRead>()),
-            (
-                "source-record",
-                ResourceType::host::<authority::SourceRecord>(),
-            ),
-            ("broker-read", ResourceType::host::<authority::BrokerRead>()),
-            (
-                "broker-submit",
-                ResourceType::host::<authority::BrokerSubmit>(),
-            ),
-            (
-                "broker-cancel",
-                ResourceType::host::<authority::BrokerCancel>(),
-            ),
-            (
-                "broker-reconcile",
-                ResourceType::host::<authority::BrokerReconcile>(),
-            ),
-        ] {
-            authority
-                .resource(name, ty, |_, _| {
-                    Err(wasmtime::Error::msg(
-                        "provider authority is borrowed, never guest-owned",
-                    ))
-                })
-                .map_err(init_error)?;
+        if self.requires_authority {
+            link_authority(&mut linker)?;
         }
         let instance = with_metered_store(&mut store, &metrics, |store| {
             linker.instantiate(store, self.compiled.component())
@@ -124,6 +108,41 @@ impl ProviderComponent {
             next_authority: 1,
         })
     }
+}
+
+fn link_authority(linker: &mut Linker<SandboxState>) -> Result<()> {
+    let mut authority = linker
+        .instance("onlyalpha:provider/authority@1.0.0")
+        .map_err(init_error)?;
+    for (name, ty) in [
+        ("source-read", ResourceType::host::<authority::SourceRead>()),
+        (
+            "source-record",
+            ResourceType::host::<authority::SourceRecord>(),
+        ),
+        ("broker-read", ResourceType::host::<authority::BrokerRead>()),
+        (
+            "broker-submit",
+            ResourceType::host::<authority::BrokerSubmit>(),
+        ),
+        (
+            "broker-cancel",
+            ResourceType::host::<authority::BrokerCancel>(),
+        ),
+        (
+            "broker-reconcile",
+            ResourceType::host::<authority::BrokerReconcile>(),
+        ),
+    ] {
+        authority
+            .resource(name, ty, |_, _| {
+                Err(wasmtime::Error::msg(
+                    "provider authority is borrowed, never guest-owned",
+                ))
+            })
+            .map_err(init_error)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn init_error(error: wasmtime::Error) -> Error {

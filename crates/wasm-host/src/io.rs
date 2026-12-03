@@ -17,7 +17,7 @@ mod tests;
 
 pub use wit::{FrameKind, Method, Receipt, Response, StreamFrame};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteUse {
     SourceRead,
     BrokerRead,
@@ -26,7 +26,7 @@ pub enum RouteUse {
     BrokerReconcile,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteProtocol {
     Https {
         method: Method,
@@ -38,7 +38,7 @@ pub enum RouteProtocol {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Route {
     pub key: String,
     pub host: String,
@@ -52,7 +52,7 @@ pub struct Route {
     pub authentication: AuthenticationFields,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AuthenticationFields {
     pub query: Vec<String>,
     pub headers: Vec<String>,
@@ -178,6 +178,41 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
+    pub(crate) fn from_route(
+        route: &Route,
+        request: wit::HttpRequest,
+        limit: usize,
+    ) -> Result<Self> {
+        let RouteProtocol::Https { method, query_keys } = &route.protocol else {
+            return Err(denied("WASM_IO_ROUTE_PROTOCOL"));
+        };
+        if *method != request.method || request.body.len() > limit {
+            return Err(denied("WASM_IO_REQUEST_DENIED"));
+        }
+        let mut keys = BTreeSet::new();
+        let mut query = String::new();
+        for (key, value) in &request.query {
+            if !query_keys.contains(key) || !keys.insert(key) {
+                return Err(denied("WASM_IO_QUERY_DENIED"));
+            }
+            if !query.is_empty() {
+                query.push('&')
+            }
+            encode(key, &mut query);
+            query.push('=');
+            encode(value, &mut query);
+            if query.len() > limit - request.body.len() {
+                return Err(denied("WASM_IO_REQUEST_LIMIT"));
+            }
+        }
+        Ok(HttpRequest {
+            route: route.clone(),
+            method: *method,
+            query,
+            parameters: request.query,
+            body: request.body,
+        })
+    }
     pub fn route(&self) -> &Route {
         &self.route
     }
@@ -264,11 +299,12 @@ pub trait TransportDriver {
 
 pub trait IoClock {
     fn monotonic_ns(&self) -> u64;
+    /// UTC nanoseconds. A negative value means the clock is unavailable.
     fn received_at_ns(&self) -> i64;
     fn until(&self, deadline_ns: u64) -> impl Future<Output = ()>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct IoBudget {
     pub timeout_ns: u64,
     pub requests: u32,
@@ -734,11 +770,15 @@ impl<'a, D: TransportDriver, C: IoClock> OperationIo<'a, D, C> {
             .ok_or_else(|| denied("WASM_IO_REQUEST_LIMIT"))?;
         self.last_id = Some(request.id);
         let Some(effect) = self.prepare(request.effect)? else {
+            let now = self.clock.received_at_ns();
+            if now < 0 {
+                return Err(denied("WASM_IO_CLOCK_UNAVAILABLE"));
+            }
             return Ok((
                 None,
                 wit::Completion {
                     id: request.id,
-                    outcome: wit::TransportResult::Clock(self.clock.received_at_ns()),
+                    outcome: wit::TransportResult::Clock(now),
                 },
             ));
         };
@@ -795,35 +835,11 @@ impl<'a, D: TransportDriver, C: IoClock> OperationIo<'a, D, C> {
             wit::TransportEffect::Clock => return Ok(None),
             wit::TransportEffect::Http(request) => {
                 let route = self.routes.route(&request.route, self.purpose)?;
-                let RouteProtocol::Https { method, query_keys } = &route.protocol else {
-                    return Err(denied("WASM_IO_ROUTE_PROTOCOL"));
-                };
-                if *method != request.method || request.body.len() > self.budget.request_bytes {
-                    return Err(denied("WASM_IO_REQUEST_DENIED"));
-                }
-                let mut keys = BTreeSet::new();
-                let mut query = String::new();
-                for (key, value) in &request.query {
-                    if !query_keys.contains(key) || !keys.insert(key) {
-                        return Err(denied("WASM_IO_QUERY_DENIED"));
-                    }
-                    if !query.is_empty() {
-                        query.push('&')
-                    }
-                    encode(key, &mut query);
-                    query.push('=');
-                    encode(value, &mut query);
-                    if query.len() > self.budget.request_bytes - request.body.len() {
-                        return Err(denied("WASM_IO_REQUEST_LIMIT"));
-                    }
-                }
-                TransportRequest::Http(HttpRequest {
-                    route: route.clone(),
-                    method: *method,
-                    query,
-                    parameters: request.query,
-                    body: request.body,
-                })
+                TransportRequest::Http(HttpRequest::from_route(
+                    route,
+                    request,
+                    self.budget.request_bytes,
+                )?)
             }
             wit::TransportEffect::OpenStream((route, subscribe)) => {
                 let route = self.routes.route(&route, self.purpose)?;

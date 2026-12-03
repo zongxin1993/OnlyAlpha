@@ -9,8 +9,7 @@ fn wire_error() -> Error {
     source_failure("WASM_SOURCE_TRADE_WIRE")
 }
 
-/// The provider defaults a recent page to 500 trades. The installed limit also bounds
-/// what can become evidence when the guest omits the optional page size.
+/// Bind the recent baseline to the installed size and the suffix to its explicit bounded page.
 pub(super) fn continuous_page(
     request: &HttpRequest,
     symbol: &str,
@@ -47,10 +46,14 @@ pub(super) fn continuous_page(
             _ => return Err(wire_error()),
         }
     }
-    if !matched_symbol || (from.is_some() && limit.is_none()) {
+    let limit = limit.ok_or_else(wire_error)?;
+    if !matched_symbol
+        || (path == "/api/v3/trades" && limit != page_size)
+        || (path == "/api/v3/historicalTrades" && from.is_none())
+    {
         return Err(wire_error());
     }
-    Ok((from, usize::from(limit.unwrap_or(page_size.min(500)))))
+    Ok((from, usize::from(limit)))
 }
 
 enum Connection {
@@ -203,6 +206,8 @@ impl TradeStreamTransport {
         // and every economic field of the claimed trade against these same frame bytes.
         match observation.value.facts.as_slice() {
             [wit::Fact::Trade(_)] => Ok(()),
+            // The cursor independently matched this frame to its confirmed canonical trade.
+            [] if observation.value.provider_sequence.is_some() => Ok(()),
             [] => {
                 let id = (*pending_ack).ok_or_else(wire_error)?;
                 let wire = onlyalpha_json::parse_record(&frame.bytes, frame.bytes.len())
@@ -225,7 +230,7 @@ impl TradeStreamTransport {
                 ..
             } = &mut self.connection
         {
-            if observation.value.facts.is_empty() {
+            if observation.value.facts.is_empty() && observation.value.provider_sequence.is_none() {
                 *pending_ack = None;
             }
             *confirmed = true;

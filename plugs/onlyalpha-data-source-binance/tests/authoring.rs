@@ -1,12 +1,12 @@
-use onlyalpha_integration_contract::{Error, authoring::Registration, source::Factory};
+use onlyalpha_integration_contract::{Error, authoring::Registration};
 use serde_json::value::RawValue;
 const WORK: usize = 8 * 1024 * 1024;
 fn check(registration: &Registration, input: &str) -> Result<(), Error> {
     registration.validate_public_configuration(&RawValue::from_string(input.into()).unwrap(), WORK)
 }
-use onlyalpha_data_source_binance::{spot_authoring, spot_source::SpotFactory, usdm_authoring};
+use onlyalpha_data_source_binance::{spot_authoring, usdm_authoring};
 #[test]
-fn compiled_declarations_bind_current_native_chart_contract() {
+fn authoring_descriptors_bind_published_configuration() {
     assert_eq!(
         spot_authoring(WORK).unwrap().descriptor().fingerprint(),
         "842d2bfb14f833e98b36bc31c201030941376d6eec2c689cb2b6088b70458ee3"
@@ -17,12 +17,6 @@ fn compiled_declarations_bind_current_native_chart_contract() {
     );
     assert!(matches!(spot_authoring(0), Err(Error::Unavailable)));
     assert!(matches!(usdm_authoring(0), Err(Error::Unavailable)));
-    assert_eq!(
-        SpotFactory::installed()
-            .unwrap()
-            .implementation_fingerprint(),
-        "2ab124d86c14e4e00e166234ab189b8a861344c8e2be8eb469503061bd722a88"
-    );
 }
 #[test]
 fn spot_validates_endpoint_pairs_and_reconnect_relationships() {

@@ -1,5 +1,7 @@
 use super::*;
+use crate::protocol::Table;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::collections::BTreeMap;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -90,14 +92,30 @@ fn server(
 fn query() -> Query {
     Query::new("daily", BTreeMap::new(), "ts_code").unwrap()
 }
-fn transport(endpoint: String) -> HttpTransport {
-    let mut http = HttpTransport::new(
+struct PeerClient {
+    client: HttpTransport,
+    endpoint: String,
+}
+impl PeerClient {
+    async fn post(&self, q: &Query, deadline: Instant) -> Result<Vec<u8>> {
+        let (status, bytes) = self
+            .client
+            .post_original(q, &self.endpoint, deadline, MAX_RESPONSE)
+            .await?;
+        if !(200..300).contains(&status) {
+            return Err(Error::Status);
+        }
+        Table::decode(&bytes)?;
+        success(deadline, bytes)
+    }
+}
+fn transport(endpoint: String) -> PeerClient {
+    let client = HttpTransport::new(
         "loopback-test-token",
         &Trust::explicit_roots(vec![CA.to_vec()]).unwrap(),
     )
     .unwrap();
-    http.test_endpoint = Some(endpoint);
-    http
+    PeerClient { client, endpoint }
 }
 fn body() -> Vec<u8> {
     br#"{"code":0,"msg":null,"data":{"fields":["ts_code"],"items":[["600000.SH"]]}}"#.to_vec()
@@ -291,10 +309,7 @@ fn successful_decoding_still_requires_a_live_deadline_at_success_boundary() {
     let deadline = started + Duration::from_secs(1);
     let after = deadline + Duration::from_secs(1);
     let parsed = Table::decode(&body()).unwrap();
-    assert_eq!(
-        Table::decode(br#"{"code":2002}"#),
-        Err(Error::Permission)
-    );
+    assert_eq!(Table::decode(br#"{"code":2002}"#), Err(Error::Permission));
     assert_eq!(
         Table::decode(br#"{"code":0,"data":{"fields":["ts_code"],"items":null}}"#),
         Err(Error::Shape)

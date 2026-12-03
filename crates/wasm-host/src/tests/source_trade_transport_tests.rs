@@ -33,9 +33,24 @@ fn trade_reads_reject_foreign_subscriptions_symbols_and_gap_positions_before_tra
         json!({"transport":{"id":1,"effect":{"open-stream":["kline-stream",KLINE_TOPIC]}}});
     for (request, effect) in [
         (single.clone(), wrong_topic.clone()),
-        (single, rest_read(1, "history", &[("symbol", "BTCUSDT")])),
+        (stream(), rest_read(1, "history", &[("symbol", "BTCUSDT")])),
+        (
+            stream(),
+            rest_read(1, "history", &[("symbol", "BTCUSDT"), ("limit", "1")]),
+        ),
+        (
+            stream(),
+            rest_read(1, "history", &[("symbol", "BTCUSDT"), ("limit", "3")]),
+        ),
+        (
+            single,
+            rest_read(1, "history", &[("symbol", "BTCUSDT"), ("limit", "2")]),
+        ),
         (stream(), wrong_topic),
-        (stream(), rest_read(1, "history", &[("symbol", "ETHUSDT")])),
+        (
+            stream(),
+            rest_read(1, "history", &[("symbol", "ETHUSDT"), ("limit", "2")]),
+        ),
         (stream(), trade_page(1, "7", "1")),
     ] {
         let mut capture = Capture::default();
@@ -45,13 +60,13 @@ fn trade_reads_reject_foreign_subscriptions_symbols_and_gap_positions_before_tra
     }
     for request in [
         trade_page(2, "9", "1"),
-        rest_read(2, "history", &[("symbol", "BTCUSDT")]),
+        rest_read(2, "history", &[("symbol", "BTCUSDT"), ("limit", "2")]),
     ] {
         let mut capture = Capture::default();
         let error = run_spot(
             stream(),
             &[
-                rest_read(1, "history", &[("symbol", "BTCUSDT")]),
+                rest_read(1, "history", &[("symbol", "BTCUSDT"), ("limit", "2")]),
                 observe(1, &[trade_fact(7, 7)]),
                 request,
             ],
@@ -89,7 +104,7 @@ fn trade_subscription_requires_its_own_ack_and_withdraws_ready_on_disconnect() {
     let fact = trade_fact(7, 7);
     for reconnect in [false, true] {
         let mut steps = vec![
-            rest_read(1, "history", &[("symbol", "BTCUSDT")]),
+            rest_read(1, "history", &[("symbol", "BTCUSDT"), ("limit", "2")]),
             observe(1, std::slice::from_ref(&fact)),
             open(2),
         ];
@@ -128,7 +143,7 @@ fn continuous_trade_recovery_reads_the_exact_next_id_from_the_confirmed_baseline
     let receipts =
         [receipt(), page_receipt(2)].map(|r| json!({"sequence":r.sequence,"sha256":r.sha256}));
     let steps = [
-        rest_read(1, "history", &[("symbol", "BTCUSDT")]),
+        rest_read(1, "history", &[("symbol", "BTCUSDT"), ("limit", "2")]),
         observe(1, &facts[..1]),
         trade_page(2, "8", "1"),
         observe(2, &facts[1..]),

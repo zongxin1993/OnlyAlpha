@@ -2,38 +2,33 @@
 
 ## 目的与职责
 
-原生 Rust 库提供 Tushare 日线 HTTP 采集、证券元数据、真实交易日期、明确基准的动态复权，以及完整历史证券 Reference 映射。日线采用 `CALENDAR_PERIOD / DAY / 1 / SESSION_START`；不是 1440 分钟 Bar。`daily + adj_factor` 组合实现 `pro_bar` 的有效行为，不请求不存在的 `pro_bar` HTTP 端点，也不替换成静态复权产品。
+Tushare Source 为上海、深圳和北京交易所提供证券清单、交易日历及股票和 ETF 的交易日日线。股票使用 `daily`，ETF 使用 `fund_daily`。复权股票行情还读取 `adj_factor`。日线从交易日首个 Session 开始，至最后一个 Session 收盘。输出包括原件的持久化回执，产品正式行情的发布与覆盖确认由装配方负责。
 
 ## 边界与依赖
 
-[http](src/http.rs) 使用已锁定 reqwest/rustls、tokio 和显式 Trust。生产固定 `https://api.tushare.pro`，不允许明文回退、重定向、代理发现、环境 token 或系统根证书发现。调用方必须先验证 Source grant、精确配置 revision、Credential generation 与 `INTEGRATION_SECRET/integration_id/token` Slot，之后从正式 Secret 显式传入；token 不属于公开配置、日志或证据。原始响应包含 token（包括 JSON 转义后）时拒绝返回，不修改原始证据。
+宿主冻结工件摘要、场所、HTTPS 路由、账户凭证版本、资源和时间预算。服务商凭据仅交给绑定该路由的运输驱动。生产使用 `https://api.tushare.pro`，使用调用方指定的 TLS 信任根。响应含凭据回显、重定向、超时或超限时，驱动拒绝交付。服务商表格按严格 JSON 解码，校验状态、字段和行宽；金额与复权使用精确十进制和有理数运算。[宿主运输](src/wasm.rs) · [原件解码](src/protocol.rs) · [表格 Schema](../../contracts/json/plugin/tushare-table.schema.json)
 
-Domain 提供冻结 Asia/Shanghai 时区、日历和金融值；CN A 股插件拥有 Reference 的规则边界。SHA-256 只用于完整 cache 输入身份；BigDecimal/BigInt 进行精确转换和有理数舍入。插件不拥有产品权限、存储、正式发布、券商、撮合或交易状态。
+Domain 负责币种、量价精度、时区、日期和 Session 模板。CN A 股市场插件拥有历史规则 Reference；映射历史 ST、停牌、前收盘与有效区间时，调用方须提供已关联的历史证据与版本。[历史字段映射](src/mapping.rs)
 
 ## 公开接口
 
-响应先按严格 JSON 读取并核对服务商状态码。成功数据通过[表格 Schema](../../contracts/json/plugin/tushare-table.schema.json)检查字段与行结构，列宽由表格解码器核对。原始响应继续用于证据，凭据回显检查在响应交付前执行。
-
-- [daily_authoring](src/lib.rs) 提供原配置字段和 Integration v2 声明摘要。DailyFactory 的实现标签标识原生协议，运行工件由装配方独立绑定。
-- [native_authoring、DailyFactory 和 history_identity](src/source.rs) 描述沪深上市股票数据源，每份配置选择 XSHG 或 XSHE。通过 HistoricalDays 的公开查询、逐项获取和纯回放接口返回原始响应、冻结日历、日线及复权依据。收盘完整性由正式历史存储验证。基金分类与北交所 Session 制度超出当前正式数据源的支持范围。
-- [HttpTransport::new](src/http.rs) 接受显式 Secret 明文借用与 Trust，内部以 Zeroizing 持有，不实现 Debug/序列化。所有错误只暴露固定错误码；HTTP 权限错误和响应结构错误分别拒绝。`Table::decode` 保留 JSON 数字的十进制原文，检查重复字段、宽度和上限。
-- [DailyClient / DailyRequest](src/daily.rs) 接受来源、Instrument、有限冻结 Calendar、半开 UTC 区间、Equity/ETF 和 `none/qfq/hfq`。缓存键按这份类型化记录的紧凑 UTF-8 字节计算 SHA-256。所有公开异步操作从进入到 post、解码、归一化、Domain 构造、Cache 操作及最终成功出口共享同一个绝对预算；同步结果全部构造完成后再次采样单调时钟，预算耗尽不得返回成功。取消通过丢弃原 Future 传播。返回 canonical Bar 和精确 Query/响应证据，不代表已持久化或完整无缺口。发布前必须由产品的唯一 Recorder 持久化原始证据和对应事实。
-- `DailyClient::calendar` 用 `trade_cal` 的每个日期冻结有限日历；调用方提供显式版本的开收盘 Session 模板。缺失、错误交易所、冲突日期拒绝。BSE 采用官方说明中的 SSE 交易日历。`securities` 返回 `SecuritiesResult`，保留完整原始 `evidence`，另以 `rows` 按请求交易所的 SH/SZ/BJ 明确筛选。股票结果标记 `ListedEquities`；`Asset::Etf` 的 `fund_basic(market=E)` 结果仅标记 `ListedFundCandidates`，包含 ETF、LOF 等场内基金候选，不能当作已确认的 ETF 分类或指定交易所 ETF 全集。当前证券名不能代替历史 ST/停牌事实。ETF 当前只支持原始日线。
-- `Cache` 是显式注入的观察复用接口，保存完整原始响应包；不能直接写产品存储或建立第二套交易事实。`cache_only` 缺失直接失败且不创建网络请求；命中重放同一校验，不接受注入的 canonical 价格。同步 Cache 端口要求 Host 提供有界实现；本库不声称能抢占任意阻塞的 Cache 调用。
-- [mapping::ashare_reference](src/mapping.rs) 必须输入已明确拼接的历史 ST、停牌、前收盘、有效区间及版本，输出 CN 插件的 `Reference`。不猜测、不从当前名字推导。
+- `daily_authoring` 提供配置声明。`wasm::install` 接受执行组件、证券与日历查询核验器、日线核验器及各自批准摘要，为 XSHG、XSHE 或 XBSE 装配会话。Probe 支持按场所选默认证券，分别报告认证、连通和历史数据检查结果。[配置声明](src/lib.rs) · [组件装配](src/wasm.rs)
+- `HistoricalSecurities` 按范围请求证券。股票清单使用 `stock_basic(exchange, list_status=L)`。场内基金候选使用 `fund_basic(market=E)`，完整保留跨交易所的原始响应，按场所筛选 SH、SZ 或 BJ 行。基金候选可包含 ETF、LOF；ETF 日线的类别由调用方冻结的证券规格确定。[证券与日历查询](src/lookup_wire.rs)
+- `HistoricalCalendar` 接受版本化模板和首尾均包含的日期区间。交易日来自 `trade_cal` 的逐日结果，Session、时区和特殊交易日规则来自模板。北交所使用 SSE 的开闭市日期，输出保留 XBSE 和调用方的 Session。日期缺失、重复行开闭冲突或特殊会话与开闭市不一致都会失败。[日历转换](src/calendar_wire.rs) · [交易日校验](src/daily.rs)
+- `DailyArchive::load` 接受冻结会话、日线请求、数据版本、批次标识及调用方保存的原确认。请求明确指定标的、资产类型、CNY 币种、价格与数量精度、UTC 半开区间、Session 模板和复权语义。返回已核验的日线和原始证据绑定。[日线归档](src/wasm/evidence.rs) · [日线投影](src/day_wire.rs)
 
 ## 状态与生命周期
 
-`DailyClient` 不维护订单或运行状态。Cache key 包含 source、完整 Instrument、Calendar、区间、复权类型、qfq 的 inclusive end_date anchor 与时间语义版本。qfq 使用请求 end_date 范围内最新因子，hfq 直接乘当日因子；缺少对应因子拒绝，不向前或向后猜补。复权价格最终按 SDK 两位小数以精确有理数半偶舍入；原始价格严格服从 Instrument precision。成交量手乘 100，成交额千元乘 1000，收盘事件时间取冻结日历最后 Session 结束，不接受未收盘或非交易日行。
+证券和日历查询由独立组件按冻结端点与请求核对原响应，正式观察端口保存并读回后，宿主交付结果和回执。重新打开归档时，须提供原查询和原回执。[查询观察归档](src/wasm/lookup_archive.rs)
 
-相同重复行去重并计数，冲突重复拒绝；输出按交易日排序。开市区间的完全空响应不能证明合法空结果，明确拒绝。非空响应可能因停牌或上游缺失留有间隔，不声明覆盖完成。HTTP token、预算和接收过程不参与 canonical 价格事实。
+日线采用三种读取策略。优先缓存有原确认时先重放，缺失时采集。仅缓存要求原确认，未命中直接失败。强制刷新重新采集，原批次文件不可覆盖，保存新采集需要新的批次标识。原件损坏、身份错配或重放失败直接返回错误。整批采集共享请求数、字节数及绝对截止时间；执行组件和独立核验器对同批原件重放一致后，归档才原子发布。应用需持久保存原确认才能跨重启复用。
 
-旧 Python 实现仍在退役中；尚未闭合的正式产品装配阻止其成套删除。旧 wheel、Reference identity 与历史工件不能由新 Rust ELF 冒充。精确旧工件由原恢复边界保留。
+股票前复权要求显式的交易日锚和当天的确切因子，后复权直接使用当日因子。ETF 仅支持原始价格。复权价格按两位小数半偶舍入；价格和数量还须满足请求声明的精度。成交量由手乘 100 转为份或股，成交额由千元乘 1000 转为元。相同重复行去重，冲突行拒绝，结果按日期排序。开市区间的空响应不能作为完整行情交付。
 
 ## 使用与验证
 
-独立固定向量和故障测试在 [native_daily.rs](tests/native_daily.rs)；配置身份测试在 [authoring.rs](tests/authoring.rs)。真实应用、数据库及公开 API 验证只能使用隔离 `onlyalpha-dev`。
+使用固定 Rust 工具链以 `wasm32-unknown-unknown` 构建三个客体，再用固定版本的组件编码器生成安装工件。[执行组件](component/Cargo.toml) · [查询核验器](lookup-verifier/Cargo.toml) · [日线核验器](daily-verifier/Cargo.toml)
 
-正式日线输入使用独立的 `HistoricalDayRequest`，前复权要求显式的真实交易日并读取对应因子。请求的交易日和基准日须落在同一有效 CN 政策版本，跨版本查询需要分段。官方 HTTP 文档示例使用 HTTP；本实现为凭据安全强制 HTTPS，真实 TLS 服务、账户积分、权限和外部数据尚需专项取证；服务不支持安全 TLS 时不得降级。
+工件专项通过本机受控 HTTPS 检查 Probe、原件核验、取消、超时、归档重开与错绑定。显式真实 Tushare 测试使用相同组件入口，只有获得专项授权并提供专用 token 和信任根后才能运行。[组件专项](tests/wasm_artifacts.rs) · [配置声明测试](tests/authoring.rs)
 
-参考：[HTTP 协议](https://tushare.pro/document/1?doc_id=130)、[通用行情](https://tushare.pro/document/1?doc_id=109)、[动态复权](https://tushare.pro/document/2?doc_id=146)、[日线单位](https://tushare.pro/document/2?doc_id=27)、[交易日历](https://tushare.pro/document/2?doc_id=26)、[上游 SDK](https://github.com/waditu/tushare/blob/master/tushare/pro/data_pro.py)。
+服务商协议与单位见 [HTTP 协议](https://tushare.pro/document/1?doc_id=130)、[日线单位](https://tushare.pro/document/2?doc_id=27)、[交易日历](https://tushare.pro/document/2?doc_id=26)及[动态复权](https://tushare.pro/document/2?doc_id=146)。

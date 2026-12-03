@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Binding, Config, Environment};
+use crate::{Binding, Environment};
 use onlyalpha_broker::Scope;
 use onlyalpha_domain::{enums::OnlyCurrencyType, value::OnlyCurrency};
 use onlyalpha_integration_contract::source::SourceError;
@@ -135,48 +135,6 @@ fn wss_signed_subscription_and_frame_limit_survive_real_tls_handshake() {
     assert!(io.socket.borrow().is_none());
     server.join().unwrap();
 }
-#[test]
-fn known_http_cooldown_and_unavailable_clock_precede_the_broker_dispatch_marker() {
-    let (l, addr) = listener();
-    let server = thread::spawn(move || {
-        let mut s = tls(l);
-        let mut header = Vec::new();
-        let mut byte = [0];
-        while !header.ends_with(b"\r\n\r\n") {
-            s.read_exact(&mut byte).unwrap();
-            header.push(byte[0]);
-            assert!(header.len() < 16384);
-        }
-        s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
-        s.flush().unwrap();
-    });
-    let mut cooling = io();
-    cooling.rest = format!("https://{addr}");
-    assert_eq!(
-        cooling
-            .request(
-                "GET",
-                "/api/v3/account",
-                &BTreeMap::new(),
-                &Budget::new(5000, 1)
-            )
-            .unwrap()
-            .status,
-        429
-    );
-    server.join().unwrap();
-    crate::venue_recovery::verify_native_preflight(cooling);
-    struct NoTime;
-    impl Clock for NoTime {
-        fn now_ns(&self) -> std::result::Result<i64, SourceError> {
-            Err(SourceError::Unavailable)
-        }
-    }
-    let mut invalid = io();
-    invalid.clock = Arc::new(NoTime);
-    crate::venue_recovery::verify_native_preflight(invalid);
-}
-
 #[test]
 fn blocked_receive_drops_its_socket_and_explicit_close_ends_the_new_subscription() {
     use std::io::ErrorKind;

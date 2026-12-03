@@ -9,10 +9,13 @@ use crate::contract::{
     ArtifactBinding, Error, HOST_RUNTIME_VERSION, PluginKind, Result, WIT_CONTRACT_VERSION,
     validate_non_empty_id,
 };
+use crate::market_provider::{MarketDefinition, MarketInstallation, WasmMarketSession};
 use crate::market_rule_plugin::WasmMarketRulePlugin;
 use crate::operator_plugin::{UnverifiedExtendedOperator, WasmExtendedOperator};
 use crate::sandbox::CompiledComponent;
-use crate::source_plugin::{SourceDefinition, SourceInstallation, WasmSourceSession};
+use crate::source_plugin::{
+    SourceDefinition, SourceInstallation, SourceVerifierInstallation, WasmSourceSession,
+};
 use crate::strategy_plugin::WasmStrategyPlugin;
 use onlyalpha_strategy::{definition::StrategyDefinition, freeze::ArtifactVerifier};
 use std::collections::BTreeMap;
@@ -64,6 +67,7 @@ pub struct UnloadReceipt {
 enum LoadedEntry {
     ExtendedOperator(Box<WasmExtendedOperator>),
     MarketRule(WasmMarketRulePlugin),
+    MarketProvider(Arc<MarketDefinition>),
     Strategy(WasmStrategyPlugin),
     DataSource(Arc<SourceDefinition>),
     Broker(Arc<BrokerDefinition>),
@@ -73,7 +77,7 @@ impl LoadedEntry {
     fn kind(&self) -> PluginKind {
         match self {
             Self::ExtendedOperator(_) => PluginKind::ExtendedOperator,
-            Self::MarketRule(_) => PluginKind::MarketRule,
+            Self::MarketRule(_) | Self::MarketProvider(_) => PluginKind::MarketRule,
             Self::Strategy(_) => PluginKind::Strategy,
             Self::DataSource(_) => PluginKind::DataSource,
             Self::Broker(_) => PluginKind::Broker,
@@ -84,6 +88,7 @@ impl LoadedEntry {
         match self {
             Self::ExtendedOperator(p) => p.artifact_sha256(),
             Self::MarketRule(p) => p.artifact_sha256(),
+            Self::MarketProvider(p) => p.artifact(),
             Self::Strategy(p) => p.artifact_sha256(),
             Self::DataSource(p) => p.artifact(),
             Self::Broker(p) => p.artifact(),
@@ -95,8 +100,7 @@ impl LoadedEntry {
             Self::ExtendedOperator(p) => &p.certificate().host_version,
             Self::MarketRule(p) => p.host_version(),
             Self::Strategy(p) => &p.binding().host_version,
-            Self::DataSource(_) => HOST_RUNTIME_VERSION,
-            Self::Broker(_) => HOST_RUNTIME_VERSION,
+            Self::MarketProvider(_) | Self::DataSource(_) | Self::Broker(_) => HOST_RUNTIME_VERSION,
         }
     }
 
@@ -104,6 +108,7 @@ impl LoadedEntry {
         match self {
             Self::ExtendedOperator(p) => p.strong_ref_count(),
             Self::MarketRule(p) => p.strong_ref_count(),
+            Self::MarketProvider(p) => Arc::strong_count(p),
             Self::Strategy(p) => p.strong_ref_count(),
             Self::DataSource(p) => Arc::strong_count(p),
             Self::Broker(p) => Arc::strong_count(p),
@@ -114,6 +119,7 @@ impl LoadedEntry {
         match self {
             Self::DataSource(_) => "onlyalpha:provider/data-source-provider@1.0.0",
             Self::Broker(_) => "onlyalpha:provider/broker-provider@1.0.0",
+            Self::MarketProvider(_) => "onlyalpha:provider/market-provider@1.0.0",
             _ => WIT_CONTRACT_VERSION,
         }
     }
@@ -150,7 +156,7 @@ impl WasmPluginManager {
     pub fn load_source(
         &self,
         wasm_bytes: &[u8],
-        verifier_bytes: Option<&[u8]>,
+        verifiers: &[SourceVerifierInstallation<'_>],
         installation: SourceInstallation,
         budget: Option<ResourceBudget>,
     ) -> Result<WasmSourceSession> {
@@ -158,7 +164,7 @@ impl WasmPluginManager {
         let definition = SourceDefinition::load(
             Arc::clone(&self.engine),
             wasm_bytes,
-            verifier_bytes,
+            verifiers,
             installation,
             budget.unwrap_or(self.default_budget),
         )?;
@@ -196,6 +202,31 @@ impl WasmPluginManager {
             return Err(Error::PluginAlreadyLoaded { plugin_id: id });
         }
         slots.insert(id, LoadedEntry::Broker(definition));
+        self.engine.metrics_handle().record_plugin_loaded();
+        Ok(session)
+    }
+
+    /// Verify and install a market-provider component with no host imports.
+    pub fn load_market_provider(
+        &self,
+        wasm_bytes: &[u8],
+        installation: MarketInstallation,
+        budget: Option<ResourceBudget>,
+    ) -> Result<WasmMarketSession> {
+        self.ensure_slot_free(&installation.declaration.plugin_id)?;
+        let definition = Arc::new(MarketDefinition::load(
+            Arc::clone(&self.engine),
+            wasm_bytes,
+            installation,
+            budget.unwrap_or(self.default_budget),
+        )?);
+        let session = definition.open()?;
+        let id = definition.id().to_owned();
+        let mut slots = self.plugins.write().map_err(|_| Error::LockPoisoned)?;
+        if slots.contains_key(&id) {
+            return Err(Error::PluginAlreadyLoaded { plugin_id: id });
+        }
+        slots.insert(id, LoadedEntry::MarketProvider(definition));
         self.engine.metrics_handle().record_plugin_loaded();
         Ok(session)
     }
@@ -327,6 +358,7 @@ impl WasmPluginManager {
     pub fn unload(&self, plugin_id: &str) -> Result<UnloadReceipt> {
         let mut guard = self.plugins.write().map_err(|_| Error::LockPoisoned)?;
         match guard.get(plugin_id) {
+            Some(LoadedEntry::MarketProvider(market)) => market.lease.revoke()?,
             Some(LoadedEntry::DataSource(source)) => source.lease.revoke()?,
             Some(LoadedEntry::Broker(broker)) => broker.lease.revoke()?,
             _ => (),
@@ -465,10 +497,12 @@ impl WasmPluginManager {
             });
         }
         match entry {
-            LoadedEntry::DataSource(_) | LoadedEntry::Broker(_) => {
+            LoadedEntry::MarketProvider(_)
+            | LoadedEntry::DataSource(_)
+            | LoadedEntry::Broker(_) => {
                 return Err(Error::BindingMismatch {
                     plugin_id: binding.plugin_id.clone(),
-                    detail: "I/O provider requires its typed frozen installation".into(),
+                    detail: "provider requires its typed frozen installation".into(),
                 });
             }
             LoadedEntry::ExtendedOperator(op)

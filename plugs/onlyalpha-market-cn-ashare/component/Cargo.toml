@@ -1,0 +1,18 @@
+[package]
+name = "onlyalpha-market-cn-ashare-component"
+version = "0.11.1"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+onlyalpha-market-cn-ashare = { path = ".." }
+onlyalpha-domain = { path = "../../../crates/domain" }
+onlyalpha-wasm-guest = { path = "../../../crates/wasm-guest" }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }

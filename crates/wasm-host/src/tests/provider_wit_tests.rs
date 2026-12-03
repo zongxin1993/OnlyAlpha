@@ -14,7 +14,7 @@ fn provider_worlds_link_only_their_named_interfaces() {
     let (resolve, package) = contract();
     let package = &resolve.packages[package];
     assert_eq!(package.name.to_string(), "onlyalpha:provider@1.0.0");
-    assert_eq!(package.worlds.len(), 6);
+    assert_eq!(package.worlds.len(), 7);
     let authority = package.interfaces["authority"];
     let resources: BTreeSet<_> = resolve.interfaces[authority]
         .types
@@ -38,7 +38,12 @@ fn provider_worlds_link_only_their_named_interfaces() {
         ("market-provider", "market", false),
         ("data-source-provider", "source", true),
         ("broker-provider", "broker", true),
-        ("source-lookup-verifier", "source-lookup-verification", false),
+        ("broker-verifier", "broker-verification", false),
+        (
+            "source-lookup-verifier",
+            "source-lookup-verification",
+            false,
+        ),
         (
             "source-reference-verifier",
             "source-reference-verification",
@@ -202,10 +207,10 @@ const BROKER_SIGNATURES: &[&str] = &[
     "[method]operation.cancel-step(borrow<operation>,step-input,borrow<broker-cancel>)->result<progress,broker-error>",
     "[method]operation.reconcile-step(borrow<operation>,step-input,borrow<broker-reconcile>)->result<progress,broker-error>",
     "[method]broker-session.preflight(borrow<broker-session>,command)->result<_,broker-error>",
-    "[method]broker-session.start-read(borrow<broker-session>,read-request,borrow<broker-read>)->result<operation,broker-error>",
+    "[method]broker-session.start-read(borrow<broker-session>,read-request,read-context,borrow<broker-read>)->result<operation,broker-error>",
     "[method]broker-session.start-submit(borrow<broker-session>,command,borrow<broker-submit>)->result<operation,broker-error>",
-    "[method]broker-session.start-cancel(borrow<broker-session>,command,command,borrow<broker-cancel>)->result<operation,broker-error>",
-    "[method]broker-session.start-reconcile(borrow<broker-session>,command,borrow<broker-reconcile>)->result<operation,broker-error>",
+    "[method]broker-session.start-cancel(borrow<broker-session>,command,command,string,borrow<broker-cancel>)->result<operation,broker-error>",
+    "[method]broker-session.start-reconcile(borrow<broker-session>,command,discovery-context,borrow<broker-reconcile>)->result<operation,broker-error>",
     "[method]broker-session.start-synchronize(borrow<broker-session>,synchronization-input,borrow<broker-reconcile>)->result<operation,broker-error>",
     "[method]broker-session.restore-observations(borrow<broker-session>,replay-batch,borrow<broker-reconcile>)->result<observed-facts,broker-error>",
     "metadata()->declaration",
@@ -326,7 +331,7 @@ fn pending_dispatch_and_market_data_have_distinct_typed_return_paths() {
         (
             "source",
             "operation-request",
-            "instruments(list<string>) quotes(list<string>) history(market-history) stream-bars(tuple<market-history,option<s64>>) spot-facts(tuple<instrument,spot-fact-family>) spot-trade-history(spot-trade-window) spot-trade-suffix(spot-trade-suffix) spot-trade-stream(spot-trade-stream) spot-reference-price(instrument) temporary-history(market-history) temporary-stream(tuple<market-history,bar>) historical-securities fetch-day(daily-query) usdm-history(usdm-history-request) capture-spot-reference(spot-capture-request) fetch-usdm-public-reference probe(probe-target)",
+            "instruments(list<string>) quotes(list<string>) history(market-history) stream-bars(tuple<market-history,option<s64>>) spot-facts(tuple<instrument,spot-fact-family>) spot-trade-history(spot-trade-window) spot-trade-suffix(spot-trade-suffix) spot-trade-stream(spot-trade-stream) spot-reference-price(instrument) temporary-history(market-history) temporary-stream(tuple<market-history,bar>) historical-securities(security-scope) historical-calendar(historical-calendar-request) fetch-day(daily-query) usdm-history(usdm-history-request) capture-spot-reference(spot-capture-request) fetch-usdm-public-reference probe(probe-target)",
         ),
     ] {
         let id = resolve.interfaces[interfaces[interface]].types[name];

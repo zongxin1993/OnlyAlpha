@@ -1,5 +1,5 @@
 //! Spot 原始成交与场所参考价格的纯转换；调用者仍须先持久化原始响应。
-use crate::spot_rest::{Error, Result};
+use crate::wire::{Error, Result};
 use onlyalpha_domain::{
     enums::OnlyOrderSide,
     instrument::OnlyInstrument,
@@ -30,10 +30,25 @@ fn check(instrument: &OnlyInstrument) -> Result<()> {
 }
 fn trade(raw: &Value, instrument: &OnlyInstrument, websocket: bool) -> Result<OnlyTradeTick> {
     check(instrument)?;
-    if websocket
-        && (raw["e"] != "trade"
-            || raw["s"].as_str() != Some(instrument.specification().raw_symbol().value()))
-    {
+    let f = instrument.specification();
+    normalized_trade(
+        raw,
+        f.instrument_id(),
+        f.raw_symbol().value(),
+        *f.price_precision(),
+        *f.quantity_precision(),
+        websocket,
+    )
+}
+pub fn normalized_trade(
+    raw: &Value,
+    instrument: &onlyalpha_domain::identifiers::OnlyInstrumentId,
+    symbol: &str,
+    price_precision: u8,
+    quantity_precision: u8,
+    websocket: bool,
+) -> Result<OnlyTradeTick> {
+    if websocket && (raw["e"] != "trade" || raw["s"].as_str() != Some(symbol)) {
         return Err(Error::Shape);
     }
     let fields = if websocket {
@@ -47,21 +62,20 @@ fn trade(raw: &Value, instrument: &OnlyInstrument, websocket: bool) -> Result<On
         .ok_or(Error::Shape)?;
     let maker = raw[fields[4]].as_bool().ok_or(Error::Shape)?;
     let ts_event = milliseconds(&raw[fields[3]])?;
-    let f = instrument.specification();
     OnlyTradeTick::new(OnlyTradeTickInput {
-        instrument_id: f.instrument_id().clone(),
+        instrument_id: instrument.clone(),
         ts_event,
         ts_init: ts_event,
         sequence: sequence.into(),
         source: "BINANCE_SPOT".into(),
         price: OnlyPrice::new(
             crate::spot_normalize::raw_decimal(&raw[fields[1]], true)?,
-            *f.price_precision(),
+            price_precision,
         )
         .map_err(|_| Error::Shape)?,
         quantity: OnlyQuantity::new(
             crate::spot_normalize::raw_decimal(&raw[fields[2]], true)?,
-            *f.quantity_precision(),
+            quantity_precision,
         )
         .map_err(|_| Error::Shape)?,
         aggressor_side: Some(if maker {
@@ -87,6 +101,20 @@ pub fn reference_price(
     instrument: &OnlyInstrument,
 ) -> Result<OnlyMarketReferenceTick> {
     check(instrument)?;
+    let f = instrument.specification();
+    normalized_reference_price(
+        raw,
+        f.instrument_id(),
+        f.raw_symbol().value(),
+        *f.price_precision(),
+    )
+}
+pub fn normalized_reference_price(
+    raw: &Value,
+    instrument: &onlyalpha_domain::identifiers::OnlyInstrumentId,
+    symbol: &str,
+    precision: u8,
+) -> Result<OnlyMarketReferenceTick> {
     let fields = if raw["e"] == "referencePrice" {
         ["s", "r", "t"]
     } else if raw.get("e").is_none() && raw.get("referencePrice").is_some() {
@@ -94,7 +122,7 @@ pub fn reference_price(
     } else {
         return Err(Error::Shape);
     };
-    if raw[fields[0]].as_str() != Some(instrument.specification().raw_symbol().value()) {
+    if raw[fields[0]].as_str() != Some(symbol) {
         return Err(Error::Shape);
     }
     let ts_event = milliseconds(&raw[fields[2]])?;
@@ -103,15 +131,12 @@ pub fn reference_price(
         None
     } else {
         Some(
-            OnlyPrice::new(
-                crate::spot_normalize::raw_decimal(value, true)?,
-                *instrument.specification().price_precision(),
-            )
-            .map_err(|_| Error::Shape)?,
+            OnlyPrice::new(crate::spot_normalize::raw_decimal(value, true)?, precision)
+                .map_err(|_| Error::Shape)?,
         )
     };
     OnlyMarketReferenceTick::new(OnlyMarketReferenceTickInput {
-        instrument_id: instrument.specification().instrument_id().clone(),
+        instrument_id: instrument.clone(),
         ts_event,
         ts_init: ts_event,
         sequence: raw[fields[2]].as_i64().ok_or(Error::Shape)?.into(),

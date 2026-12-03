@@ -7,11 +7,19 @@ use crate::io::{
 use crate::provider::broker::onlyalpha::provider::authority::{
     Response, SourceRead, SourceRecord, StreamFrame, TransportResult,
 };
-use crate::provider::source::exports::onlyalpha::provider::source as wit;
+/// 数据源装配方构造配置、声明及查询所需的正式 WIT 值。
+pub use crate::provider::source::exports::onlyalpha::provider::source as types;
 use crate::provider::{ProviderComponent, ProviderInstance, World, source::DataSourceProvider};
-use crate::source_verifier::{ReadObservation, SourceVerifier, SourceVerifierArtifact};
+use crate::source_verifier::{
+    LookupEndpoint, ReadObservation, SourceVerifier, SourceVerifierArtifact,
+};
+pub use crate::source_verifier::{SourceVerifierInstallation, SourceVerifierWorld};
 use crate::{Error, ResourceBudget, Result, WasmHostEngine, sha256_hex};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use types as wit;
 use wasmtime::component::{Resource, ResourceAny};
 
 #[path = "source_probe.rs"]
@@ -23,6 +31,8 @@ mod reference_price;
 
 #[path = "source_bar.rs"]
 mod bar;
+#[path = "source_daily_codec.rs"]
+mod daily_codec;
 #[path = "source_daily_replay.rs"]
 mod daily_replay;
 pub use daily_replay::{
@@ -45,10 +55,11 @@ pub use wit::{
     ReferenceRole, SourceCutRow, SourceProfile, StreamEvent, TradeStreamEvent, UsdmSourceInput,
 };
 
+#[path = "source_historical_lookup.rs"]
+mod historical_lookup;
+
 pub struct SourceInstallation {
     pub artifact_sha256: String,
-    /// Expected SHA-256 of the independently approved Source verifier.
-    pub verifier_sha256: Option<String>,
     pub declaration: Declaration,
     pub configuration: Configuration,
     pub profile: SourceProfile,
@@ -62,7 +73,7 @@ pub struct SourceInstallation {
 
 pub(crate) struct SourceDefinition {
     component: ProviderComponent,
-    verifier: Option<SourceVerifierArtifact>,
+    verifiers: BTreeMap<SourceVerifierWorld, SourceVerifierArtifact>,
     budget: ResourceBudget,
     installation: SourceInstallation,
     pub(crate) lease: Lease,
@@ -72,7 +83,7 @@ impl SourceDefinition {
     pub(crate) fn load(
         engine: Arc<WasmHostEngine>,
         bytes: &[u8],
-        verifier_bytes: Option<&[u8]>,
+        verifier_installations: &[SourceVerifierInstallation<'_>],
         installation: SourceInstallation,
         budget: ResourceBudget,
     ) -> Result<Arc<Self>> {
@@ -97,18 +108,16 @@ impl SourceDefinition {
                 return Err(source_failure("WASM_SOURCE_REFERENCE_SCOPE"));
             }
         }
-        if verifier_bytes.is_some() != installation.verifier_sha256.is_some() {
-            return Err(source_failure("WASM_SOURCE_VERIFIER_REQUIRED"));
+        let mut verifiers = BTreeMap::new();
+        for verifier in verifier_installations {
+            if verifier.artifact_sha256 == installation.artifact_sha256
+                || verifiers.contains_key(&verifier.world)
+            {
+                return Err(source_failure("WASM_SOURCE_VERIFIER_ARTIFACT"));
+            }
+            let artifact = SourceVerifierArtifact::compile(Arc::clone(&engine), verifier, budget)?;
+            verifiers.insert(verifier.world, artifact);
         }
-        let verifier = verifier_bytes
-            .zip(installation.verifier_sha256.as_deref())
-            .map(|(bytes, digest)| {
-                if digest == installation.artifact_sha256 {
-                    return Err(source_failure("WASM_SOURCE_VERIFIER_ARTIFACT"));
-                }
-                SourceVerifierArtifact::compile(Arc::clone(&engine), bytes, digest, budget)
-            })
-            .transpose()?;
         let component = ProviderComponent::compile(
             engine,
             World::DataSource,
@@ -119,7 +128,7 @@ impl SourceDefinition {
         )?;
         Ok(Arc::new(Self {
             component,
-            verifier,
+            verifiers,
             budget,
             installation,
             lease: Lease::default(),
@@ -163,11 +172,11 @@ impl SourceDefinition {
                 world,
                 instance,
                 resource,
-                verifier: self
-                    .verifier
-                    .as_ref()
-                    .map(|artifact| artifact.open(self.budget))
-                    .transpose()?,
+                verifiers: self
+                    .verifiers
+                    .iter()
+                    .map(|(&world, artifact)| Ok((world, artifact.open(self.budget)?)))
+                    .collect::<Result<_>>()?,
             })
         })
     }
@@ -178,13 +187,52 @@ pub struct WasmSourceSession {
     world: DataSourceProvider,
     instance: ProviderInstance,
     resource: ResourceAny,
-    verifier: Option<SourceVerifier>,
+    verifiers: BTreeMap<SourceVerifierWorld, SourceVerifier>,
 }
 
 impl WasmSourceSession {
+    /// Return the installed session's checked daily formation and cache policy.
+    pub fn historical_day_semantic(
+        &mut self,
+    ) -> Result<Option<(wit::BarSemantic, wit::HistoryPolicy)>> {
+        self.definition.lease.with_current(|| {
+            let actual = self.instance.call(|store| {
+                self.world
+                    .onlyalpha_provider_source()
+                    .source_session()
+                    .call_historical_day_semantic(store, self.resource)
+            })?;
+            let expected = match &self.definition.installation.configuration {
+                Configuration::HistoricalDay(config) => Some((
+                    wit::BarSemantic {
+                        formation: wit::Formation::Day("SESSION_START".into()),
+                        price: wit::PriceKind::Trade,
+                        adjustment: config.adjustment,
+                    },
+                    config.history_policy,
+                )),
+                _ => None,
+            };
+            if expected != actual {
+                return Err(source_failure("WASM_SOURCE_DAY_CONFIGURATION"));
+            }
+            Ok(actual)
+        })
+    }
+
     /// Resolve a default or explicitly selected probe target against this installation.
     pub fn probe_target(&self, requested: Option<&ProbeTarget>) -> Result<ProbeTarget> {
         probe::target(&self.definition.installation, requested)
+    }
+
+    /// I/O limits frozen at installation, including the deadline for a capture.
+    pub fn io_budget(&self) -> IoBudget {
+        self.definition.installation.io_budget
+    }
+
+    /// The original route table for passive observation decoding after reopening a store.
+    pub fn observation_routes(&self) -> Routes {
+        self.definition.installation.routes.clone()
     }
 
     pub fn profile(&self) -> &SourceProfile {
@@ -207,8 +255,8 @@ impl WasmSourceSession {
         let input = reference::freeze_input(input, installation)?;
         self.definition.lease.with_current(|| {
             let expected = self
-                .verifier
-                .as_mut()
+                .verifiers
+                .get_mut(&SourceVerifierWorld::Reference)
                 .ok_or_else(|| source_failure("WASM_SOURCE_VERIFIER_REQUIRED"))?
                 .reference(&installation.configuration, &input, &[])?;
             let result = self
@@ -282,19 +330,30 @@ impl WasmSourceSession {
             crate::contract::validate_non_empty_id(id, "capture-id")?;
         }
         validate_request(&input)?;
-        if kind.lookup() {
+        let verifier = if kind.lookup() {
             check_lookup_scope(&installation.configuration, &input)?;
-            self.verifier
-                .as_ref()
-                .ok_or_else(|| source_failure("WASM_SOURCE_VERIFIER_REQUIRED"))?
-                .require_lookup()?;
-        }
-        if kind == SourceKind::SpotReference {
-            self.verifier
-                .as_ref()
-                .ok_or_else(|| source_failure("WASM_SOURCE_VERIFIER_REQUIRED"))?
-                .require_reference()?;
-        }
+            Some(SourceVerifierWorld::Lookup)
+        } else if kind == SourceKind::SpotReference {
+            Some(SourceVerifierWorld::Reference)
+        } else {
+            None
+        };
+        let lookup_binding = if kind.historical_lookup() {
+            Some(historical_lookup::binding(&self.definition)?)
+        } else {
+            None
+        };
+        let lookup_endpoint = lookup_binding
+            .as_ref()
+            .map(|_| historical_lookup::endpoint(&installation.routes))
+            .transpose()?;
+        let verifier = verifier
+            .map(|world| {
+                self.verifiers
+                    .get_mut(&world)
+                    .ok_or_else(|| source_failure("WASM_SOURCE_VERIFIER_REQUIRED"))
+            })
+            .transpose()?;
         let reference_read = reference::ReferenceRead::open(&mut input, installation)?;
         if kind.spot_market()
             && !matches!(&installation.configuration, Configuration::Spot(config)
@@ -375,12 +434,15 @@ impl WasmSourceSession {
             capture,
             profile: &installation.profile,
             artifact: &installation.artifact_sha256,
+            routes_sha256: installation.routes.fingerprint(),
             lease: self.definition.lease.clone(),
             grant,
             configuration: &installation.configuration,
-            verifier: self.verifier.as_mut(),
+            verifier,
             probe,
             reference_read,
+            lookup_binding,
+            lookup_endpoint,
             lookup_reads: Vec::new(),
             daily,
             next: wit::StepInput::Next,
@@ -391,6 +453,7 @@ impl WasmSourceSession {
             temporary,
             reference_price,
             usdm_history,
+            deferred_trade: None,
             trade_cursor,
             trade_stream,
             trade_pages,
@@ -405,6 +468,8 @@ impl WasmSourceSession {
 /// by the owning persistent store. The guest only proposes observation metadata and facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceObservation {
+    pub routes_sha256: String,
+    pub installation_sha256: Option<String>,
     pub capture: String,
     pub artifact: String,
     pub identity: wit::Identity,
@@ -444,6 +509,10 @@ pub enum SourceOutput {
     Facts(Vec<Fact>),
     Trades(TradeStreamEvent),
     Finished(OperationResult),
+    HistoricalLookup {
+        result: OperationResult,
+        receipt: Receipt,
+    },
     Stopped,
 }
 
@@ -454,12 +523,15 @@ pub struct SourceOperation<'a, D: TransportDriver, C> {
     input: OperationRequest,
     profile: &'a SourceProfile,
     artifact: &'a str,
+    routes_sha256: String,
     lease: Lease,
     grant: u32,
     configuration: &'a Configuration,
     verifier: Option<&'a mut SourceVerifier>,
     probe: Option<probe::ProbeEvidence<'a>>,
     reference_read: Option<reference::ReferenceRead>,
+    lookup_binding: Option<String>,
+    lookup_endpoint: Option<LookupEndpoint>,
     lookup_reads: Vec<ReadObservation>,
     daily: Option<DailyFetch<'a>>,
     kind: SourceKind,
@@ -475,11 +547,18 @@ pub struct SourceOperation<'a, D: TransportDriver, C> {
     reference_price: Option<reference_price::ReferencePrice>,
     usdm_history: Option<usdm_history::UsdmHistory>,
     trade_cursor: Option<trade::TradeCursor>,
+    deferred_trade: Option<DeferredTrade>,
     trade_stream: Option<trade_stream::TradeStreamTransport>,
     trade_pages: Option<trade::TradePages>,
     finished: bool,
     closed: bool,
     steps: u64,
+}
+
+/// One original frame, held only while recovering strictly earlier trade IDs.
+struct DeferredTrade {
+    last_missing: i64,
+    original: (u32, TransportRequest, SourceRaw),
 }
 
 struct RecordedSource {
@@ -614,9 +693,13 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
         // Dropping an in-flight read invalidates the operation as well as the transport future.
         self.closed = true;
         let output = self.advance().await?;
-        self.closed = matches!(output, SourceOutput::Finished(_) | SourceOutput::Stopped)
-            || (matches!(self.kind, SourceKind::Bars | SourceKind::TemporaryStream)
-                && matches!(output, SourceOutput::Bar(StreamEvent::Lost(_))));
+        self.closed = matches!(
+            output,
+            SourceOutput::Finished(_)
+                | SourceOutput::HistoricalLookup { .. }
+                | SourceOutput::Stopped
+        ) || (matches!(self.kind, SourceKind::Bars | SourceKind::TemporaryStream)
+            && matches!(output, SourceOutput::Bar(StreamEvent::Lost(_))));
         Ok(output)
     }
 
@@ -638,6 +721,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             let record = self
                 .recorder
                 .as_ref()
+                .filter(|_| !self.kind.historical_lookup())
                 .map(|_| Resource::<SourceRecord>::new_borrow(self.grant));
             let progress = self
                 .instance
@@ -651,8 +735,30 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                     )
                 })?
                 .map_err(guest_failure)?;
+            if self.deferred_trade.is_some()
+                && !matches!(
+                    progress,
+                    wit::Progress::Transport(_) | wit::Progress::RecordObservation(_)
+                )
+            {
+                return Err(source_failure("WASM_SOURCE_TRADE_GAP"));
+            }
             match progress {
                 wit::Progress::Transport(request) => {
+                    if self.trade_cursor.is_some()
+                        && self.latest.is_some()
+                        && self.deferred_trade.is_none()
+                    {
+                        let cursor = self.trade_cursor.as_ref().expect("trade operation");
+                        let (_, effect, raw) = self.latest.as_ref().expect("checked observation");
+                        let last_missing = cursor.deferred_frame_end(effect, raw)?;
+                        let original = self.latest.take().expect("verified trade frame");
+                        self.deferred_trade = Some(DeferredTrade {
+                            last_missing,
+                            original,
+                        });
+                    }
+                    if self.deferred_trade.is_some() && !matches!(request.effect,crate::provider::broker::onlyalpha::provider::authority::TransportEffect::Http(_)){return Err(source_failure("WASM_SOURCE_TRADE_GAP"))}
                     if self.finished || (self.kind.recorded() && self.latest.is_some()) {
                         return Err(source_failure("WASM_SOURCE_OBSERVATION_MISSING"));
                     }
@@ -685,6 +791,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                                         })?
                                         .lookup_next(
                                             self.configuration,
+                                            self.lookup_endpoint.as_ref(),
                                             &self.input,
                                             &self.lookup_reads,
                                         )?;
@@ -699,6 +806,12 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                                 }
                                 if let Some(stream) = &self.trade_stream {
                                     stream.check_request(effect, self.trade_cursor.as_ref())?;
+                                    if let Some(pending) = &self.deferred_trade {
+                                        self.trade_cursor
+                                            .as_ref()
+                                            .expect("deferred trade operation")
+                                            .check_gap_request(effect, pending.last_missing)?;
+                                    }
                                 }
                                 if let Some(pages) = &self.trade_pages {
                                     pages.check_request(effect, &self.input)?;
@@ -809,6 +922,23 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                     self.next = wit::StepInput::Transport(completion);
                 }
                 wit::Progress::RecordObservation(observation) => {
+                    if self.kind.historical_lookup() {
+                        return Err(source_failure("WASM_SOURCE_LOOKUP_EVIDENCE"));
+                    }
+                    if let Some(pending) = &self.deferred_trade
+                        && self.latest.is_none()
+                    {
+                        if observation.request_id != pending.original.0
+                            || self
+                                .trade_cursor
+                                .as_ref()
+                                .and_then(trade::TradeCursor::next_id)
+                                != pending.last_missing.checked_add(1)
+                        {
+                            return Err(source_failure("WASM_SOURCE_TRADE_GAP"));
+                        }
+                        self.latest = self.deferred_trade.take().map(|p| p.original);
+                    }
                     if let Some(error) = self
                         .lease
                         .clone()
@@ -924,6 +1054,10 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                         .with_current(|| self.confirm_result(&mut result, verifier.as_deref_mut()));
                     self.verifier = verifier;
                     checked?;
+                    if self.kind.historical_lookup() {
+                        let receipt = self.confirm_historical_lookup()?;
+                        return Ok(SourceOutput::HistoricalLookup { result, receipt });
+                    }
                     return Ok(SourceOutput::Finished(result));
                 }
                 wit::Progress::Stopped if self.pending_reference_delivery() => {
@@ -962,6 +1096,8 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                 .clone()
                 .ok_or_else(|| source_failure("WASM_SOURCE_CAPTURE"))?,
             artifact: self.artifact.to_owned(),
+            routes_sha256: self.routes_sha256.clone(),
+            installation_sha256: None,
             identity: self.profile.identity.clone(),
             operation: self.input.clone(),
             request,
@@ -1003,7 +1139,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             None
         };
         let emitted_bars = if !failed && let Some(bars) = &self.spot_bars {
-            bars.resume_anchor(&observation)?
+            bars.confirmed_overlap(&observation)?
         } else {
             0
         };
@@ -1035,6 +1171,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             Err(error) => return Err(error),
         };
         let preview = if let (Some(bars), Some(checked)) = (&mut self.spot_bars, bar_observation) {
+            bars.confirm_overlap(&observation, emitted_bars);
             match bars.confirm(checked) {
                 Ok(preview) => preview,
                 Err(error) if self.kind == SourceKind::Bars => return Ok(Some(error)),
@@ -1056,7 +1193,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             self.trade_cursor
                 .as_mut()
                 .expect("trade operation")
-                .confirm(update);
+                .confirm(update, &observation.value.facts);
         }
         if let Some(next) = page_update {
             self.trade_pages = Some(next);
@@ -1269,15 +1406,26 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             }
             (SourceKind::Instruments, OperationResult::Instruments(_))
             | (SourceKind::Quotes, OperationResult::Quotes(_))
-            | (SourceKind::Securities, OperationResult::HistoricalSecurities(_)) => {
+            | (SourceKind::Securities, OperationResult::HistoricalSecurities(_))
+            | (SourceKind::Calendar, OperationResult::HistoricalCalendar(_)) => {
                 let verifier =
                     verifier.ok_or_else(|| source_failure("WASM_SOURCE_VERIFIER_REQUIRED"))?;
                 let reads = &self.lookup_reads;
                 if reads.is_empty()
                     || verifier
-                        .lookup_next(self.configuration, &self.input, reads)?
+                        .lookup_next(
+                            self.configuration,
+                            self.lookup_endpoint.as_ref(),
+                            &self.input,
+                            reads,
+                        )?
                         .is_some()
-                    || &verifier.lookup_result(self.configuration, &self.input, reads)? != result
+                    || &verifier.lookup_result(
+                        self.configuration,
+                        self.lookup_endpoint.as_ref(),
+                        &self.input,
+                        reads,
+                    )? != result
                 {
                     return Err(source_failure("WASM_SOURCE_LOOKUP_EVIDENCE"));
                 }
@@ -1341,7 +1489,12 @@ fn check_lookup_scope(configuration: &Configuration, request: &OperationRequest)
     let (symbols, empty_allowed) = match (configuration, request) {
         (Configuration::Spot(_), OperationRequest::Instruments(symbols)) => (symbols, true),
         (Configuration::Spot(_), OperationRequest::Quotes(symbols)) => (symbols, false),
-        (Configuration::HistoricalDay(_), OperationRequest::HistoricalSecurities) => return Ok(()),
+        (Configuration::HistoricalDay(_), OperationRequest::HistoricalSecurities(_)) => {
+            return Ok(());
+        }
+        (Configuration::HistoricalDay(config), OperationRequest::HistoricalCalendar(request)) => {
+            return historical_lookup::check_calendar_request(config, request);
+        }
         _ => return Err(source_failure("WASM_SOURCE_CAPABILITY")),
     };
     if symbols.len() > 25
@@ -1361,7 +1514,6 @@ fn check_lookup_output(
     request: &OperationRequest,
     result: &OperationResult,
 ) -> Result<()> {
-    use onlyalpha_domain::identifiers::OnlyInstrumentId;
     let error = || source_failure("WASM_SOURCE_LOOKUP_EVIDENCE");
     let mut seen = BTreeSet::new();
     match (request, result) {
@@ -1389,19 +1541,23 @@ fn check_lookup_output(
                 }
             }
         }
-        (OperationRequest::HistoricalSecurities, OperationResult::HistoricalSecurities(rows)) => {
+        (
+            OperationRequest::HistoricalSecurities(requested),
+            OperationResult::HistoricalSecurities(securities),
+        ) => {
             let Configuration::HistoricalDay(config) = configuration else {
                 return Err(error());
             };
-            for row in rows {
-                let instrument: OnlyInstrumentId = row.instrument.parse().map_err(|_| error())?;
-                if instrument.venue().value() != config.venue
-                    || row.venue != config.venue
-                    || !seen.insert(row.instrument.as_str())
-                {
-                    return Err(error());
-                }
+            if securities.scope != *requested {
+                return Err(error());
             }
+            historical_lookup::check_securities(config, &securities.rows)?;
+        }
+        (
+            OperationRequest::HistoricalCalendar(request),
+            OperationResult::HistoricalCalendar(calendar),
+        ) => {
+            historical_lookup::check_calendar_result(request, calendar)?;
         }
         _ => return Err(error()),
     }
@@ -1460,6 +1616,7 @@ enum SourceKind {
     TemporaryHistory,
     TemporaryStream,
     Securities,
+    Calendar,
     Day,
     UsdmHistory,
     SpotReference,
@@ -1484,7 +1641,8 @@ impl From<&OperationRequest> for SourceKind {
             OperationRequest::SpotReferencePrice(_) => Self::ReferencePrice,
             OperationRequest::TemporaryHistory(_) => Self::TemporaryHistory,
             OperationRequest::TemporaryStream(_) => Self::TemporaryStream,
-            OperationRequest::HistoricalSecurities => Self::Securities,
+            OperationRequest::HistoricalSecurities(_) => Self::Securities,
+            OperationRequest::HistoricalCalendar(_) => Self::Calendar,
             OperationRequest::FetchDay(_) => Self::Day,
             OperationRequest::UsdmHistory(_) => Self::UsdmHistory,
             OperationRequest::CaptureSpotReference(_) => Self::SpotReference,
@@ -1496,7 +1654,10 @@ impl From<&OperationRequest> for SourceKind {
 
 impl SourceKind {
     fn lookup(self) -> bool {
-        matches!(self, Self::Instruments | Self::Quotes | Self::Securities)
+        matches!(self, Self::Instruments | Self::Quotes) || self.historical_lookup()
+    }
+    fn historical_lookup(self) -> bool {
+        matches!(self, Self::Securities | Self::Calendar)
     }
     fn spot_market(self) -> bool {
         matches!(
@@ -1526,6 +1687,8 @@ impl SourceKind {
                 | Self::ReferencePrice
                 | Self::ReferenceTicks
                 | Self::UsdmHistory
+                | Self::Securities
+                | Self::Calendar
         )
     }
 
@@ -1540,7 +1703,7 @@ impl SourceKind {
             Self::ReferencePrice | Self::ReferenceTicks => Cap::SpotReferencePrice,
             Self::TemporaryHistory => Cap::TemporaryHistory,
             Self::TemporaryStream => Cap::TemporaryStream,
-            Self::Securities | Self::Day => Cap::HistoricalDay,
+            Self::Securities | Self::Calendar | Self::Day => Cap::HistoricalDay,
             Self::UsdmHistory => Cap::UsdmHistory,
             Self::SpotReference => Cap::ReferenceCapture,
             Self::UsdmReference => Cap::UsdmReference,
