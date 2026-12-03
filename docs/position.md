@@ -130,7 +130,7 @@ Allocation 的 `cumulative_open_price_quantity` 决定所属 Cluster Close 的 r
 
 ## Rust component ownership and recovery boundary
 
-`crates/position/` is one independently buildable Domain-only library, with internal model, manager, reservation, reconciliation and recovery responsibilities. It is not an admitted Runtime participant and does not replace Python readers or durable economic projections. See the [component design](superpowers/specs/2026-10-19-rust-position-design.md).
+`crates/position/` is the Rust library for position, allocation, reservation, reconciliation and recovery. It depends on Domain and the shared JSON library. The [Execution library](../crates/execution/README.md) composes Position with the other economic owners. Interpret historical Python records under their original release and artifact bindings.
 
 Its closed schema1 commands bind exact engine/runtime/account/gateway/generation, command/cause, explicit time, instrument and Cluster/Order/source identities. The owner applies account Position and Allocation together from one candidate, enforcing quantity, settlement and exact cumulative-cost conservation. A Cluster Close releases its own Allocation cost exactly once and supplies the same realized PnL to account and attribution; finally rounded averages never reconstruct cost. Raw fee inputs are already determined fees, not a new fee calculator or Fee Authority. Orders remain the terminal-Fill authority; explicit `terminal_fill` governs retained versus released reservation remainder.
 
@@ -146,7 +146,7 @@ Successful duplicate responses for new command IDs retain durable acknowledgemen
 
 The component has no business-time observation while its journal is empty (`now: null`). Its first accepted input explicitly initializes time, including signed pre-1970 nanoseconds; subsequent local commands cannot regress it. No wall clock or implicit Unix-epoch floor participates in the state transition.
 
-The Rust Execution composition evolves this isolated component's checkpoint body to schema2; it does not activate a writer or change official Python Runtime persistence. New semantic fields are mandatory and schema1 has no implicit fallback. New-risk admission budgets are distinct from complete safety history; existing observations/fills/releases and proved reduction retain complete replayable history beyond admission ceilings. See the [Execution boundary](execution.md#rust-component-execution-boundary) for cumulative Position PnL, explicit rounding residuals and exact Allocation cycle/identity inputs.
+Position writes and restores Rust checkpoint schema2. The reader requires all declared fields and rejects schema1. New-risk admission budgets are distinct from complete safety history; observed fills, releases and proved reduction retain complete replayable history beyond admission ceilings. See the [Execution boundary](execution.md#rust-component-execution-boundary) for cumulative Position PnL, explicit rounding residuals and exact Allocation cycle/identity inputs.
 
 Source-derived mark valuation is a logical module of this Position owner. It uses exact owned cost and explicit configured multiplier, returns an opaque ValuationEffect, and supports full checkpoint replay; Account is its concrete consumer. See [Valuation](valuation.md). It creates no position/economic mutation or official Runtime writer.
 

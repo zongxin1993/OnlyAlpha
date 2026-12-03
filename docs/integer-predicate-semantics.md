@@ -37,11 +37,9 @@ the new parser; existing Boolean methods still return only their original applic
 `test-data/predicate/integer-refs-v1.tsv` contains 216 independently declared cases across the six exact types, including sign,
 digit-count order, same-width order, zero/equality, 2^53 adjacent values, signed/unsigned 64-bit and signed 128-bit boundaries,
 100/101-digit values, reversed unequal pairs and every missing position. Expectations derive from explicit mathematical relation
-labels and truth tables, never captured Python/Rust outputs. `scripts/integer_predicate_vectors.py --check` fails on byte drift;
-mutation tests change expectations, precision, owner type, duplicate and truncated rows. Corpus identity is recorded separately
-from the Boolean corpus by the existing Rust checker.
+labels and truth tables, never captured Python/Rust outputs. The original generator and mutation checks have been retired. The corpus remains separate from the Boolean corpus.
 
-Registered Python TRADING and Rust consume every case; registered RESEARCH consumes the int64-representable subset. Tests preserve
+The former Python TRADING and Rust consumers covered every case, and RESEARCH consumed the int64-representable subset. Those tests preserved
 replay/reversal and exact bool/null equality; Rust rejects noncanonical spelling, wrong family/version and wrong arity. Linux debug
 and release use the same corpus and no profile-specific tolerance. Runtime 准入、内核等价、十进制运算、持久身份、恢复及 UNKNOWN 处理和性能各需相应的验证证据。
 

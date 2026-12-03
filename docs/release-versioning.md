@@ -12,10 +12,9 @@ Keep one repository and root Cargo workspace; independent versions do not requir
 | Release unit | Single version metadata authority after cutover | Tag |
 |---|---|---|
 | Reusable Rust libraries | Root `Cargo.toml` workspace package version, inherited by the selected library set | `libs-vX.Y.Z` |
-| Frontend | `packages/frontend/package.json`; lock root must match | `frontend-vX.Y.Z` |
 | Concrete plugin distribution | Its own package metadata; multi-language projections of one distribution derive from one selected authority | unambiguous `plugin-<name>-v<distribution-version>` |
 
-当前发行单元为 Rust 基础库、前端和独立插件。原 Backend 发行线已退役，既有发行身份和工件保持不可变。
+当前源码可识别的发行单元为 Rust 基础库和独立插件。原前端和 Backend 发行入口均已退役，既有发行身份和工件保持不可变。
 
 SemVer release lines use actual declared support/compatibility boundaries and ADR 0130 breaking-change classification. During
 `0.y.z`, classify all changes explicitly and do not pretend initial development means permanent patch compatibility. Major-zero
@@ -56,7 +55,7 @@ separate; changing a Factor does not require a backend release. Retain the origi
 
 | Domain | Governing rule |
 |---|---|
-| Frontend/backend | Default tested combination; different versions allowed only for explicitly verified Product API combinations. Clear unsupported UI/startup feedback, no guessing or fallback. No arbitrary mixed-version or rolling-upgrade promise. |
+| Future clients and backend | Accept only explicitly verified combinations against the formal Product API. Report unsupported combinations clearly and preserve the original release identities. |
 | Libraries/backend/plugins | Exact build selection plus public API/SPI/capability checks. Equal versions alone do not prove compatibility; independent versions alone do not prove incompatibility. |
 | Provider/Calculation/private assets | Existing semantic version, Provider content, implementation fingerprint, Catalog and StrategyRevision authorities; software releases do not rewrite them. |
 | Persistence/checkpoints | Owning schema, integrity and recovery contracts; apply supported history/upgrade gates. Disposable local dev data follows AGENTS.md, not a fabricated migration PASS. |
@@ -71,8 +70,8 @@ prove a persistence downgrade safe. Formal release and recovery obligations foll
 
 ## 发行选择与证据
 
-按实际清单选择发行单元并核对版本变更。当前没有 Backend 发行清单、安装程序或可验证的前后端发行组合。
-PR selection uses explicit labels such as `release:frontend:patch` or `release:plugin-binance:minor`. No label means no release;
+按实际清单选择发行单元并核对版本变更。当前主线没有产品宿主或 Web 客户端的发行清单、安装程序和可验证的发布组合。
+PR selection uses explicit labels for eligible release units. No label means no release;
 selected units must equal changed version units. Multiple units can select their own level. Minor/major retains explicit human
 Owner label-action proof; generic approval or a later post-merge label does not authorize an earlier transition. Validate exact
 current base/head and strictly ordered historical events before the exact merge. Actual transitions are reported even when

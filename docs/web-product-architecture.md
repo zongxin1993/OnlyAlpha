@@ -1,6 +1,6 @@
 # OnlyAlpha Web Product Architecture
 
-> Repository/release target: [ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md) places Shipping Web in `packages/frontend` with its own version. Backend business and HTTP live in one backend product package; compatibility uses the formal API and verified combinations, not equal release numbers. Existing source paths in this document remain navigation until migration. Browser Authority and renderer rules are unchanged.
+> 本页保留 P8.4 Research Studio 的设计与 Web 权责边界。旧前端和产品后端均已从主线移除。本页中的工作区、路由和界面描述用于理解原设计，当前目录见[仓库与产品架构](repository-product-architecture.md)。
 
 > Forward productization note (ADR 0135): this document remains the detailed record of the P8.4 Research Studio architecture and its
 > reusable Research/authority constraints. It is **not** the permanent future navigation contract. New Web product work follows
@@ -11,11 +11,7 @@
 
 This document describes the target Web product shape that P8.4 should implement and that later Backtest/Sim/Live Web surfaces should reuse where compatible. It complements [ADR 0092](adr/0092-web-scientific-workstation-and-browser-authority-boundary.md), which owns the durable architectural constraints. Exact pixels, component names, colors, and implementation details remain adaptable unless explicitly frozen by an ADR.
 
-Current implementation fact: P8.4.3 now provides the persistent shell, `New Research / Runs / Results` routing, structured catalog-driven Research
-Builder, authoritative Resolution Inspector, exact Specification Run submission, durable Run list/detail/poll/cancel, and Completed Run → exact Result
-bridge. The browser remains Control + Presentation only: it owns temporary incomplete Draft/revision state, while Definition resolution, Run facts and
-scientific evidence continue to come from their existing Domain/PostgreSQL/Artifact authorities. Advanced P8.4.4 scientific visualization and Graph
-Inspector surfaces remain target design.
+P8.4.3 的原设计包含持久化工作区、研究构建器、提交和查询 Run，以及从已完成 Run 定位精确 Result 的路径。浏览器负责输入和展示，Definition 解析、Run 事实及科学证据归各自的领域与存储所有者。
 
 ## 1. Product role
 
@@ -326,7 +322,7 @@ Only fields that are actually present in the authoritative operational projectio
 
 ### 5.2 Run state
 
-The public state set currently includes:
+The P8.4 design lists these public states:
 
 ```text
 QUEUED
@@ -655,7 +651,7 @@ The architecture should allow `System`, `Light`, and `Dark` modes even if Dark r
 
 ## 11. Frontend package boundaries
 
-The current Web source tree should evolve toward feature ownership rather than one giant components directory.
+A future Web client can organize its source by feature ownership.
 
 A target shape is:
 

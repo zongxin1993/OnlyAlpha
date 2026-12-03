@@ -1,5 +1,7 @@
 # Web API 设计
 
+本页保留早期 Web API 草案。下列路径和 Application Service 名称对应当时的设计，当前接口状态见[产品传输契约](architecture/product-transport-contracts.md)。
+
 ## 1. Application Service
 
 Web 仅调用：

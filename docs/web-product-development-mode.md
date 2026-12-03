@@ -1,7 +1,6 @@
 # Web Product Development Mode
 
-This document defines the default execution method for OnlyAlpha Web productization after the foundational Kernel, Research, Backtest and
-Product API capabilities exist. ADR 0135 owns the architectural decision; this document is the working playbook.
+本页描述后续正式 Web 操作流程开发和验收的方法，架构决策见 [ADR 0135](adr/0135-chart-centric-product-driven-vertical-slice-development.md)。当前仓库已移除前端工程和原产品后端。相关流程须在正式产品服务及操作入口具备后验证。
 
 ## 1. Goal
 
@@ -418,23 +417,7 @@ mean accepting lower visual quality; it means judging visual quality inside a re
 
 ## 10. Relationship to existing Web implementation
 
-The existing P8.4 Research Studio is implementation truth and reusable code, not the permanent future navigation contract.
-
-Reuse it when it fits:
-
-~~~text
-Research Builder
-Run list/detail
-Result/evidence views
-Inspectors
-visualization adapters
-generated API client
-~~~
-
-Move, reduce or replace its page organization when a chart-centric slice proves a better product workflow.
-
-Under ADR 0130, unpublished internal Web/API structure does not require compatibility preservation unless explicitly frozen. Current
-canonical correctness, identity, evidence and Authority rules remain mandatory.
+原 P8.4 Research Studio 的工作流和权责设计可见 [Web 产品架构](web-product-architecture.md)。前端源码已退役，后续工作按正式接口和实际用户流程验证。正确定义事实身份、证据和权责仍是验收要求。
 
 ## 11. Stop condition for each slice
 
