@@ -13,6 +13,44 @@ use std::{env, fs, path::Path};
 #[path = "support/installation.rs"]
 mod installation;
 use installation::{bytes, declaration, spot_installation};
+
+#[test]
+fn typed_spot_installation_checks_profile_page_size_and_reconnect_window() {
+    let dir =
+        env::var_os("ONLYALPHA_WASM_CORE_DIR").expect("provide this build's core Wasm directory");
+    let files = ["component", "lookup_verifier", "reference_verifier"]
+        .map(|name| bytes(Path::new(&dir), name));
+    let hashes = files.each_ref().map(|bytes| original_sha256(bytes));
+    let artifact = |index: usize| Artifact {
+        bytes: &files[index],
+        sha256: &hashes[index],
+    };
+    for (profile, page, initial, maximum, expected) in [
+        ("DEFAULT", 1000, 30_000_000_000, 30_000_000_000, true),
+        ("STANDARD", 1000, 30_000_000_000, 30_000_000_000, false),
+        ("DEFAULT", 1001, 30_000_000_000, 30_000_000_000, false),
+        ("DEFAULT", 1000, 31_000_000_000, 30_000_000_000, false),
+        ("DEFAULT", 1000, 30_000_000_000, 301_000_000_000, false),
+        ("DEFAULT", 1000, 0, 30_000_000_000, false),
+    ] {
+        let mut input = spot_installation(&hashes[0]);
+        let Configuration::Spot(config) = &mut input.configuration else {
+            unreachable!()
+        };
+        config.endpoint_profile = profile.into();
+        config.rest_page_size = page;
+        config.reconnect_initial_ns = initial;
+        config.reconnect_max_ns = maximum;
+        let manager = WasmPluginManager::new(ResourceBudget::default()).unwrap();
+        let result = install(&manager, artifact(0), artifact(1), artifact(2), input, None);
+        assert_eq!(
+            result.is_ok(),
+            expected,
+            "{profile} {page} {initial} {maximum}"
+        );
+    }
+}
+
 #[test]
 fn spot_capture_binds_original_bytes_and_rejects_another_role() {
     let dir =

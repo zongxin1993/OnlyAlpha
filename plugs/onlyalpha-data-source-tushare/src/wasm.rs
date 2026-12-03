@@ -3,7 +3,7 @@ use crate::{
     http::HttpTransport,
     protocol::{self, Query},
 };
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     Error, Result, WasmPluginManager,
     io::{
@@ -172,7 +172,7 @@ impl DailyTransport {
         route: Route,
         credential_version: &str,
         token: &str,
-        trust: &Trust,
+        trust: &ExplicitTlsRoots,
         clock: SourceClock,
     ) -> Result<Self> {
         validate_route(&route, credential_version)?;

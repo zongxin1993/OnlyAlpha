@@ -2,7 +2,8 @@
 use onlyalpha_wasm_host::{
     Error, ResourceBudget, Result,
     io::{
-        IoClock, Method, Response, RouteUse, TransportDriver, TransportRequest, TransportResponse,
+        ExplicitTlsRoots, IoClock, Method, Response, RouteUse, TransportDriver, TransportRequest,
+        TransportResponse,
     },
     manager::WasmPluginManager,
     source_plugin::{
@@ -82,7 +83,7 @@ impl PublicHttpDriver {
     /// Typed Spot endpoint with optional pre-resolved TCP address; TLS and HTTP retain the configured DNS authority.
     pub fn spot(
         config: &onlyalpha_wasm_host::source_plugin::types::BinanceSpotConfig,
-        trust: &onlyalpha_integration_contract::source::Trust,
+        trust: &ExplicitTlsRoots,
         clock: TransportClock,
         address: Option<std::net::SocketAddr>,
     ) -> Result<Self> {
@@ -90,17 +91,13 @@ impl PublicHttpDriver {
         if !(1..=1000).contains(&config.rest_page_size) {
             return Err(bad());
         }
-        let (endpoint, source_id) = crate::spot_rest::PublicRest::spot_endpoint(
-            &config.environment,
-            &config.endpoint_profile,
-        )
-        .map_err(|_| bad())?;
+        let host = crate::wire::spot_host(&config.environment, &config.endpoint_profile)
+            .ok_or_else(bad)?;
         let rest = crate::spot_rest::PublicRest::from_endpoint(
-            reqwest::Url::parse(endpoint).map_err(|_| bad())?,
-            source_id,
+            reqwest::Url::parse(&format!("https://{host}")).map_err(|_| bad())?,
             Duration::from_nanos(config.timeout_ns),
             config.max_response_bytes as usize,
-            trust.roots_pem(),
+            trust,
             address,
         )
         .map_err(|e| Error::InvalidHostInput(e.to_string()))?;
@@ -108,28 +105,33 @@ impl PublicHttpDriver {
     }
     pub fn usdm(
         config: &onlyalpha_wasm_host::source_plugin::types::BinanceUsdmConfig,
-        trust: &onlyalpha_integration_contract::source::Trust,
+        trust: &ExplicitTlsRoots,
         clock: TransportClock,
     ) -> Result<Self> {
-        if !(1..=1500).contains(&config.rest_page_size) {
+        if !(1..=1500).contains(&config.rest_page_size)
+            || !crate::wire::valid_usdm_base(&config.rest_base_url)
+        {
             return Err(Error::InvalidHostInput("BINANCE_USDM_CONFIGURATION".into()));
         }
         let base = reqwest::Url::parse(&config.rest_base_url)
             .map_err(|_| Error::InvalidHostInput("BINANCE_USDM_CONFIGURATION".into()))?;
         let rest = crate::spot_rest::PublicRest::from_endpoint(
             base,
-            "binance.usdm.market_data",
             Duration::from_nanos(config.timeout_ns),
             config.max_response_bytes as usize,
-            trust.roots_pem(),
+            trust,
             None,
         )
         .map_err(|e| Error::InvalidHostInput(e.to_string()))?;
         Ok(Self { rest, clock })
     }
 
-    pub fn new(rest: crate::spot_rest::PublicRest, clock: TransportClock) -> Self {
-        Self { rest, clock }
+    /// Read the public Spot clock for choosing an already-closed history interval.
+    pub async fn spot_server_time(&self, deadline: Instant) -> Result<i64> {
+        self.rest
+            .server_time(deadline)
+            .await
+            .map_err(|e| Error::InvalidHostInput(e.to_string()))
     }
 }
 impl TransportDriver for PublicHttpDriver {
@@ -155,7 +157,9 @@ impl TransportDriver for PublicHttpDriver {
             || !route.authentication.query.is_empty()
             || !r.body().is_empty()
             || base.scheme() != "https"
-            || base.host_str() != Some(&route.host)
+            || !base
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&route.host))
             || base.port_or_known_default() != Some(route.port)
         {
             return Err(Error::InvalidHostInput("BINANCE_PUBLIC_ROUTE".into()));

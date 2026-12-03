@@ -1,8 +1,4 @@
 use super::*;
-use crate::{Binding, Environment};
-use onlyalpha_broker::Scope;
-use onlyalpha_domain::{enums::OnlyCurrencyType, value::OnlyCurrency};
-use onlyalpha_integration_contract::source::SourceError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::json;
 use std::{
@@ -15,38 +11,11 @@ use tokio_tungstenite::tungstenite::{Message, accept};
 const CA: &[u8] = include_bytes!("../../../../test-data/private-protocol-tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../test-data/private-protocol-tls/server.pem");
 const KEY: &[u8] = include_bytes!("../../../../test-data/private-protocol-tls/server-key.pem");
-struct Fixed;
-impl Clock for Fixed {
-    fn now_ns(&self) -> std::result::Result<i64, SourceError> {
-        Ok(1_000_000_000)
-    }
-}
-fn io() -> Native {
-    let scope=Scope::decode(&json!({"account":"account","gateway":"g","engine":"e","runtime":"r","runtime_kind":"SIM","generation":"a".repeat(64)})).unwrap();
-    let c = Config {
-        binding: Binding {
-            access: crate::Access::Trading,
-            artifact_sha256: "e".repeat(64),
-            scope,
-            uid: 1,
-            environment: Environment::SpotTestnet,
-            key_slot: "k".into(),
-            secret_slot: "s".into(),
-        },
-        currencies: BTreeMap::from([(
-            "BTC".into(),
-            OnlyCurrency::new("BTC", 8, OnlyCurrencyType::Crypto).unwrap(),
-        )]),
-        recv_window_ms: 5000,
-        max_requests: 5,
-        timeout_ms: 5000,
-        max_bytes: 4096,
-    };
-    Native::new(
-        &c,
+fn io(address: &str) -> LoopbackClient {
+    LoopbackClient::new(
         Credentials::new("api-key-value".into(), "secret-value".into()).unwrap(),
-        &Trust::explicit_roots(vec![CA.into()]).unwrap(),
-        Arc::new(Fixed),
+        &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
+        address,
     )
     .unwrap()
 }
@@ -67,6 +36,12 @@ fn tls(l: TcpListener) -> rustls::StreamOwned<rustls::ServerConnection, TcpStrea
         )
         .unwrap();
     rustls::StreamOwned::new(rustls::ServerConnection::new(Arc::new(conf)).unwrap(), tcp)
+}
+#[test]
+fn invalid_explicit_roots_are_rejected_before_transport() {
+    assert!(ExplicitTlsRoots::new(vec![]).is_err());
+    let invalid = ExplicitTlsRoots::new(vec![b"not a certificate".to_vec()]).unwrap();
+    assert!(matches!(resolved_clients(&invalid, &[]), Err(e) if e == err("BINANCE_TLS_ROOT")));
 }
 #[test]
 fn https_uses_explicit_trust_and_signs_the_exact_transmitted_query() {
@@ -90,17 +65,15 @@ fn https_uses_explicit_trust_and_signs_the_exact_transmitted_query() {
         s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
         s.flush().unwrap();
     });
-    let mut io = io();
-    io.rest = format!("https://{addr}");
+    let io = io(&addr);
     let r = io
         .request(
-            "GET",
             "/api/v3/order",
             &BTreeMap::from([("symbol".into(), "BTCUSDT".into())]),
             &Budget::new(5000, 1),
         )
         .unwrap();
-    assert_eq!(r.bytes, b"{}");
+    assert_eq!(r, b"{}");
     server.join().unwrap();
 }
 #[test]
@@ -121,8 +94,7 @@ fn wss_signed_subscription_and_frame_limit_survive_real_tls_handshake() {
         ws.send(Message::Text("stream-observation".into())).unwrap();
         ws.send(Message::Text("x".repeat(8192).into())).unwrap();
     });
-    let mut io = io();
-    io.ws = format!("wss://{addr}/ws-api/v3");
+    let io = io(&addr);
     let reply = io.subscribe("one", &Budget::new(5000, 1)).unwrap();
     assert_eq!(wire_json(&reply).unwrap()["result"]["subscriptionId"], 3);
     io.blocked_until
@@ -171,8 +143,7 @@ fn blocked_receive_drops_its_socket_and_explicit_close_ends_the_new_subscription
             }
         }
     });
-    let mut io = io();
-    io.ws = format!("wss://{addr}/ws-api/v3");
+    let io = io(&addr);
     for (id, session) in [("first", 1), ("second", 2)] {
         let reply = io.subscribe(id, &Budget::new(5000, 1)).unwrap();
         assert_eq!(

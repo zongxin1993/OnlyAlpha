@@ -106,6 +106,7 @@ pub(super) struct Orders {
     pub quantity: String,
     pub price: Option<String>,
     pub reject_before_write: bool,
+    pub reject_cancel: bool,
     pub drop_response: bool,
     pub response_client: Option<String>,
     pub cancelled_client: Option<String>,
@@ -243,6 +244,17 @@ impl Venue {
                         assert_eq!(params["symbol"], "BTCUSDT");
                         assert_eq!(params["side"], "BUY");
                         assert_eq!(params["newOrderRespType"], "ACK");
+                        match params["type"] {
+                            "LIMIT" => {
+                                assert!(params.contains_key("price"));
+                                assert_eq!(params["timeInForce"], "GTC");
+                            }
+                            "MARKET" => {
+                                assert!(!params.contains_key("price"));
+                                assert!(!params.contains_key("timeInForce"));
+                            }
+                            other => panic!("unexpected order type {other}"),
+                        }
                         state.client = params["newClientOrderId"].into();
                         state.quantity = params["quantity"].into();
                         state.price = params.get("price").map(|s| s.to_string());
@@ -256,8 +268,13 @@ impl Venue {
                         state.cancels += 1;
                         assert_eq!(params["orderId"], "71");
                         assert_eq!(params["origClientOrderId"], state.client);
-                        state.cancelled_client = Some(params["newClientOrderId"].into());
-                        json!({"orderId":71,"symbol":"BTCUSDT","clientOrderId":state.cancelled_client,"origClientOrderId":state.client,"status":"CANCELED"})
+                        if state.reject_cancel {
+                            status = "400 Bad Request";
+                            json!({"code":-1021,"msg":"Timestamp outside recvWindow."})
+                        } else {
+                            state.cancelled_client = Some(params["newClientOrderId"].into());
+                            json!({"orderId":71,"symbol":"BTCUSDT","clientOrderId":state.cancelled_client,"origClientOrderId":state.client,"status":"CANCELED"})
+                        }
                     }
                     _ => panic!("unexpected venue route {verb} {path}"),
                 };

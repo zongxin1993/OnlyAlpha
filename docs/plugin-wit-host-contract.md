@@ -153,18 +153,9 @@ WIT `preflight` 只做稳定的命令语义和协议可表达性检查。取消�
 
 ## 对外 JSON 与验收
 
-新 WIT 使用类型化声明、配置和 Probe 报告。在新插件双边调用上没有 JSON Manifest/Configuration/Probe，当前原生消费者迁移到新 WIT 后清退旧声明接线。涉及可独立导入、导出的正式 JSON 文件时按真实消费者另行确认。下表登记当前仍有效的对外 Schema 入口及必须保留的独立向量；它们不参与新 WIT 内部调用的校验。
+声明、配置和 Probe 报告按 WIT 类型交换。Tushare native HTTP 驱动从服务商收到成功包络后，按 `urn:onlyalpha:json:tushare-table:1` 校验 `data`。通过校验的原页按收到的字节进入 WASM，客体继续核对行宽、身份和实际业务字段。成功包络的表格校验失败归为运输拒绝，Probe 报告 `TUSHARE_REQUEST_FAILED`。服务商错误包络由客体按实际响应核验。成功原页随操作确认保存，用于日线、证券和日历重放。[外部表格 Schema](../contracts/json/plugin/tushare-table.schema.json) · [Tushare HTTP 驱动](../plugs/onlyalpha-data-source-tushare/src/http.rs) · [Tushare 协议](../plugs/onlyalpha-data-source-tushare/src/protocol.rs)
 
-| Schema ID / 版本 | 当前正式使用 | 单测设计 |
-|---|---|---|
-| `urn:onlyalpha:json:plugin-manifest:1` / schema_version 1 | 原生声明由 `Descriptor::from_json` 经 `integration-contract::json_contract::manifest` 校验，对应 Binance/Tushare authoring | 现行固定 Spot 声明通过；同一字节形状中 schema_version 错误、重复 category、固定工作预算不足分别拒绝；结构正确但与实际插件 ID/能力不符后续装配拒绝 |
-| `urn:onlyalpha:json:plugin-configuration:1` / schema_version 1 | 上述 parser 校验 manifest 的 `configuration_contract` 定义。用户提供的配置值由 `Registration::validate_public_configuration` 与所属插件校验 | 合法独立非秘密字段定义通过；删除 required 或把 default 定义为超界值分别在结构或字段关系处失败。配置输入取 Spot 合法 environment/profile，混用 Testnet/Public 或出现 token 必须拒绝 |
-| `urn:onlyalpha:json:plugin-probe:1` / probe_version 1、2 | parser 校验 `probe_contract` 声明，由 `Probe::parse` 检查绑定。Probe 返回的真实报告由调用方按观测语义校验，不用声明 Schema 验报告 | 合法 Spot 默认标的及 Tushare 交易所映射分别通过；缺失 `probe_checks`、错类型或修改已绑定声明指纹分别拒绝。实际 Probe 的超时或缺项不生成 Ready |
-| `urn:onlyalpha:json:tushare-table:1` | Tushare Provider 实际 HTTP 表格输入，经 `protocol::Table::decode` 校验 | 正常 fields/items 成为类型化表。重复 fields 键或行宽不符分别在 JSON 和协议校验时失败。原页随操作确认保存，用于日线、证券和日历重放。 |
-
-[现行 Schema 入口](../crates/integration-contract/src/json_contract.rs) · [Tushare 协议](../plugs/onlyalpha-data-source-tushare/src/protocol.rs)
-
-本阶段通过 `python3 scripts/unit_tests.py` 执行现有 `wit-parser` 契约单测，独立预期核对整个包、world 依赖、函数、资源借用和关键记录/判别项。实际组件实现的检查还须覆盖以下行为，引用已存在的原生独立向量作为预期。宿主及真实客体尚未实现的部分按任务 7/8 验收。
+`python3 scripts/unit_tests.py` 执行现有 `wit-parser` 契约单测，核对包、world 依赖、函数、资源借用和关键记录/判别项。实际组件检查还须覆盖以下行为，以独立的原件和预期为依据。
 
 - 同世界同版本但错误摘要、类型/能力声明错配、新增导入或错误资源持有时拒绝。实例化、start、metadata、validate-config 即使遇到恶意返回也无 I/O 或签名效果。通过配置核验的会话只执行当前单次操作的权能。
 - Source 原文已收到但 Recorder 尚未落盘时不交付正式输出；缺页、重复、不连续、错误光标、错误请求/响应及临时流伪回执都拒绝。Tushare 缺原采集时间或冻结复权基准不能回放。Probe 真实 I/O 执行及超时受同一边界控制。

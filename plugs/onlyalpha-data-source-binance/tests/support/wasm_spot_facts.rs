@@ -2,7 +2,7 @@ use super::*;
 use onlyalpha_data_source_binance::component_installation::{
     FileHistoryRecorder, PublicHttpDriver, PublicTransport, TransportClock,
 };
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     io::{Route, RouteProtocol, RouteUse, TransportDriver, TransportRequest, TransportResponse},
     source_plugin::SourceOutput,
@@ -105,7 +105,7 @@ async fn unicode_reference_stream_retains_null_and_stops_on_lost_evidence_or_can
         };
         let clock = TransportClock::default();
         let trust =
-            Trust::explicit_roots(vec![include_bytes!("../fixtures/probe-ca.pem").to_vec()])
+            ExplicitTlsRoots::new(vec![include_bytes!("../fixtures/probe-ca.pem").to_vec()])
                 .unwrap();
         let http = PublicHttpDriver::spot(c, &trust, clock, None).unwrap();
         let mut wire = Wire {

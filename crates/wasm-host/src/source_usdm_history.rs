@@ -28,12 +28,15 @@ pub(super) fn rest_authority(base: &str) -> Result<http::uri::Authority> {
     let uri: http::Uri = base.parse().map_err(|_| invalid_request())?;
     let authority = uri.authority().ok_or_else(invalid_request)?;
     if uri.scheme_str() != Some("https")
+        || uri.path() != "/"
         || authority.host().is_empty()
         || authority.as_str().contains(['@', '%'])
         || uri.query().is_some()
         || base.contains('#')
         || (authority.as_str() != authority.host()
-            && !authority.port_u16().is_some_and(|port| port > 0))
+            && !authority.port().is_some_and(|port| {
+                port.as_u16() > 0 && port.as_str().bytes().all(|byte| byte.is_ascii_digit())
+            }))
     {
         return Err(invalid_request());
     }

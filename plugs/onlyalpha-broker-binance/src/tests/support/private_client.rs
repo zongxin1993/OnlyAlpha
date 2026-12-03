@@ -1,15 +1,7 @@
-// Synchronous transport for the opt-in external protocol certification and its loopback vectors.
-use crate::{
-    Binding, Environment,
-    stream::{Socket, next_text, subscribe_frame},
-};
+// Synchronous transport for local TLS fixtures.
+use crate::stream::{Socket, next_text, subscribe_frame};
 use futures_util::SinkExt;
-use onlyalpha_domain::value::OnlyCurrency;
-use onlyalpha_integration_contract::source::Clock;
-use reqwest::{
-    Method,
-    header::{HeaderValue, RETRY_AFTER},
-};
+use reqwest::header::{HeaderValue, RETRY_AFTER};
 use std::{
     cell::{Cell, RefCell},
     future::Future,
@@ -20,36 +12,6 @@ use tokio_tungstenite::{
     Connector,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
-#[derive(Clone)]
-struct Config {
-    binding: Binding,
-    currencies: BTreeMap<String, OnlyCurrency>,
-    recv_window_ms: u64,
-    timeout_ms: u64,
-    max_bytes: usize,
-    max_requests: usize,
-}
-impl std::ops::Deref for Config {
-    type Target = Binding;
-    fn deref(&self) -> &Binding {
-        &self.binding
-    }
-}
-impl Config {
-    fn validate(&self) -> Result<()> {
-        self.binding.validate()?;
-        if self.currencies.is_empty()
-            || self.currencies.iter().any(|(s, c)| s != c.code())
-            || !(1..=60_000).contains(&self.recv_window_ms)
-            || !(1..=30_000).contains(&self.timeout_ms)
-            || !(1..=8 * 1024 * 1024).contains(&self.max_bytes)
-            || !(1..=4096).contains(&self.max_requests)
-        {
-            return Err(err("BINANCE_CONFIGURATION"));
-        }
-        Ok(())
-    }
-}
 /// 一次公开操作共享截止时刻和请求次数，翻页只消费同一个预算。
 struct Budget {
     until: Instant,
@@ -77,14 +39,10 @@ impl Budget {
         Ok(remaining)
     }
 }
-struct Response {
-    status: u16,
-    bytes: Vec<u8>,
-}
-struct Native {
+struct LoopbackClient {
     client: Client,
     keys: Credentials,
-    clock: Arc<dyn Clock>,
+    timestamp_ms: u64,
     rt: Option<Runtime>,
     tls: Arc<rustls::ClientConfig>,
     socket: RefCell<Option<Socket>>,
@@ -94,10 +52,7 @@ struct Native {
     limit: usize,
     blocked_until: Cell<Option<Instant>>,
 }
-fn trusted_clients(trust: &Trust) -> Result<(Client, rustls::ClientConfig)> {
-    resolved_clients(trust, &[])
-}
-impl Native {
+impl LoopbackClient {
     fn preflight(&self, b: &Budget) -> Result<()> {
         self.executor_ready(b)?;
         if self
@@ -110,22 +65,11 @@ impl Native {
         if b.calls.get() == 0 {
             return Err(err("BINANCE_REQUEST_BUDGET"));
         }
-        self.timestamp()?;
         Ok(())
     }
 
-    fn new(c: &Config, keys: Credentials, trust: &Trust, clock: Arc<dyn Clock>) -> Result<Self> {
-        let (client, tls) = trusted_clients(trust)?;
-        let (rest, ws) = match c.environment {
-            Environment::SpotTestnet => (
-                "https://testnet.binance.vision",
-                "wss://ws-api.testnet.binance.vision/ws-api/v3",
-            ),
-            Environment::Live => (
-                "https://api.binance.com",
-                "wss://ws-api.binance.com:443/ws-api/v3",
-            ),
-        };
+    fn new(keys: Credentials, trust: &ExplicitTlsRoots, address: &str) -> Result<Self> {
+        let (client, tls) = resolved_clients(trust, &[])?;
         let rt = Builder::new_current_thread()
             .enable_all()
             .build()
@@ -133,14 +77,14 @@ impl Native {
         Ok(Self {
             client,
             keys,
-            clock,
+            timestamp_ms: 1000,
             rt: Some(rt),
             tls: Arc::new(tls),
             socket: RefCell::new(None),
-            rest: rest.into(),
-            ws: ws.into(),
-            window: c.recv_window_ms,
-            limit: c.max_bytes,
+            rest: format!("https://{address}"),
+            ws: format!("wss://{address}/ws-api/v3"),
+            window: 5000,
+            limit: 4096,
             blocked_until: Cell::new(None),
         })
     }
@@ -164,18 +108,13 @@ impl Native {
                     .map_err(|_| err("BINANCE_DEADLINE"))?
             })
     }
-    fn timestamp(&self) -> Result<u64> {
-        let ns = self.clock.now_ns().map_err(|_| err("BINANCE_CLOCK"))?;
-        Ok(u64::try_from(ns).map_err(|_| err("BINANCE_CLOCK"))? / 1_000_000)
-    }
     async fn rest_call(
         &self,
-        method: Method,
         path: &str,
         params: &BTreeMap<String, String>,
         remaining: Duration,
-    ) -> Result<Response> {
-        let query = signed_query(&self.keys, params, self.timestamp()?, self.window)?;
+    ) -> Result<Vec<u8>> {
+        let query = signed_query(&self.keys, params, self.timestamp_ms, self.window)?;
         let mut key =
             HeaderValue::from_str(self.keys.key.as_str()).map_err(|_| err("BINANCE_API_KEY"))?;
         key.set_sensitive(true);
@@ -184,7 +123,7 @@ impl Native {
         url.set_query(Some(query.as_str()));
         let response = self
             .client
-            .request(method, url)
+            .get(url)
             .header("X-MBX-APIKEY", key)
             .header("accept", "application/json")
             .timeout(remaining)
@@ -203,11 +142,10 @@ impl Native {
                 retry_after_ms.and_then(|n| Instant::now().checked_add(Duration::from_millis(n)));
             self.blocked_until.set(until);
         }
-        let bytes = response_bytes(response, self.limit).await?;
-        Ok(Response { status, bytes })
+        response_bytes(response, self.limit).await
     }
 }
-impl Drop for Native {
+impl Drop for LoopbackClient {
     fn drop(&mut self) {
         self.socket.get_mut().take();
         if let Some(rt) = self.rt.take() {
@@ -215,26 +153,16 @@ impl Drop for Native {
         }
     }
 }
-impl Native {
+impl LoopbackClient {
     fn request(
         &self,
-        m: &str,
         path: &str,
         p: &BTreeMap<String, String>,
         budget: &Budget,
-    ) -> Result<Response> {
+    ) -> Result<Vec<u8>> {
         self.preflight(budget)?;
-        let method = match (m, path) {
-            (
-                "GET",
-                "/api/v3/account" | "/api/v3/openOrders" | "/api/v3/order" | "/api/v3/myTrades",
-            ) => Method::GET,
-            ("POST", "/api/v3/order") => Method::POST,
-            ("DELETE", "/api/v3/order") => Method::DELETE,
-            _ => return Err(err("BINANCE_ENDPOINT")),
-        };
         let remaining = budget.take()?;
-        self.sync(budget, self.rest_call(method, path, p, remaining))
+        self.sync(budget, self.rest_call(path, p, remaining))
     }
     fn subscribe(&self, id: &str, b: &Budget) -> Result<Vec<u8>> {
         b.take()?;
@@ -249,7 +177,7 @@ impl Native {
     }
 }
 
-impl Native {
+impl LoopbackClient {
     fn open_socket(&self, id: &str, budget: &Budget) -> Result<Vec<u8>> {
         self.socket.borrow_mut().take();
         let (socket, reply) = self.sync(budget, async {
@@ -267,7 +195,7 @@ impl Native {
             )
             .await
             .map_err(|_| err("BINANCE_WS_CONNECT"))?;
-            let request = subscribe_frame(&self.keys, id, self.timestamp()?, self.window)?;
+            let request = subscribe_frame(&self.keys, id, self.timestamp_ms, self.window)?;
             socket
                 .send(Message::Text(request.as_str().into()))
                 .await

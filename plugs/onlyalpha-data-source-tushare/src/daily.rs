@@ -1,6 +1,4 @@
 //! 冻结日历、证券和日线原件的确定性归一化；网络及证据归档由宿主负责。
-#[cfg(not(target_arch = "wasm32"))]
-use crate::http;
 pub(crate) use crate::protocol::securities_query;
 pub use crate::protocol::{Asset, date};
 use crate::protocol::{Error, Query, Result, Table};
@@ -17,8 +15,6 @@ use onlyalpha_domain::{
     time::{OnlyTradingDay, OnlyUtcDateTime},
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
-#[cfg(not(target_arch = "wasm32"))]
-use onlyalpha_integration_contract::source::Budget;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,9 +71,9 @@ impl HistoricalDay<'_> {
         &self,
         evidence: Vec<Evidence>,
         now: OnlyUtcDateTime,
-        budget: Budget,
+        deadline: Instant,
     ) -> Result<DailyResult> {
-        let deadline = http::deadline(budget)?;
+        ensure_time(deadline)?;
         let plan = Plan::new(self)?;
         if (self.adjustment == Adjustment::Qfq) != self.anchor.is_some() {
             return Err(Error::Configuration);

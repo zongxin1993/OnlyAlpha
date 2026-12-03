@@ -1,9 +1,9 @@
 use onlyalpha_data_source_tushare::daily::*;
 use onlyalpha_domain::{calendar::*, enums::*, time::OnlyTimeZone, value::*};
-use onlyalpha_integration_contract::source::Budget;
 use serde_json::{Value, json};
-fn budget() -> Budget {
-    Budget::from_millis(5000).unwrap()
+use std::time::{Duration, Instant};
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
 }
 fn now() -> onlyalpha_domain::time::OnlyUtcDateTime {
     "2025-01-07T00:00:00Z".parse().unwrap()
@@ -93,12 +93,20 @@ fn immutable_day_replay_binds_real_anchor_and_all_price_inputs() {
                 },
             ],
             now(),
-            budget(),
+            deadline(),
         )
     };
     request.adjustment = Adjustment::None;
     request.anchor = None;
     request.price_precision = 2;
+    let evidence = Evidence {
+        query: request.queries().unwrap().remove(0),
+        response: daily(vec![row("20250103")]),
+    };
+    assert_eq!(
+        request.replay(vec![evidence], now(), Instant::now()).err(),
+        Some(onlyalpha_data_source_tushare::protocol::Error::Deadline)
+    );
     let mut overprecise = row("20250103");
     overprecise[2] = json!("10.00001");
     let invalid_price = Evidence {
@@ -107,7 +115,7 @@ fn immutable_day_replay_binds_real_anchor_and_all_price_inputs() {
     };
     assert!(
         request
-            .replay(vec![invalid_price], now(), budget())
+            .replay(vec![invalid_price], now(), deadline())
             .is_err()
     );
     request.adjustment = Adjustment::Qfq;

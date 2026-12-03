@@ -19,7 +19,6 @@ pub fn native_interval(minutes: u16) -> Result<(&'static str, i64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Configuration,
-    ConfigurationUnavailable,
     Unsupported,
     Request,
     Deadline,
@@ -37,7 +36,6 @@ impl Error {
     pub fn code(self) -> &'static str {
         match self {
             Self::Configuration => "BINANCE_PLUGIN_CONFIG_INVALID",
-            Self::ConfigurationUnavailable => "BINANCE_PLUGIN_CONFIG_UNAVAILABLE",
             Self::Unsupported => "BINANCE_PUBLIC_ENDPOINT_UNSUPPORTED",
             Self::Request => "BINANCE_PUBLIC_REQUEST_FAILED",
             Self::Deadline => "BINANCE_PUBLIC_REQUEST_DEADLINE_EXCEEDED",
@@ -84,6 +82,53 @@ pub fn spot_host(environment: &str, profile: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+/// The USD-M transport can join routes only against a supported HTTPS root.
+pub fn valid_usdm_base(base: &str) -> bool {
+    let Ok(uri) = base.parse::<http::Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let host = authority.host();
+    if uri.scheme_str() != Some("https")
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || base.contains('#')
+        || authority.as_str().contains(['@', '%'])
+        || (authority.as_str() != host
+            && !authority.port().is_some_and(|port| {
+                port.as_u16() > 0 && port.as_str().bytes().all(|byte| byte.is_ascii_digit())
+            }))
+    {
+        return false;
+    }
+    if let Ok(address) = host.parse::<std::net::Ipv4Addr>() {
+        return address.to_string() == host;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    // URL parsers interpret a final numeric label as IPv4, including shorthand.
+    let last = name.rsplit('.').next().unwrap_or_default();
+    name.len() <= 253
+        && !last.bytes().all(|byte| byte.is_ascii_digit())
+        && !last
+            .to_ascii_lowercase()
+            .strip_prefix("0x")
+            .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                // IDNA labels require conversion beyond this literal DNS contract.
+                && !label.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"))
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
 pub fn lookup_parameters(instruments: bool, symbols: &[String]) -> Option<Vec<(String, String)>> {
     if symbols.len() > 25
         || symbols.iter().any(|s| !symbol(s))

@@ -48,6 +48,7 @@
 - `WasmOperatorStream` 独占一个隔离 `Store`，保存增量事件状态，支持 `capture_state`／`restore_state` 跨新实例确定性恢复；`WasmPluginManager::unload` 从注册表移除插件并报告剩余引用。已有事件流继续持有自己的 Store，释放后可通过 `HostMetricsSnapshot::live_linear_memory_bytes` 核对内存回收。
 - 历史回放通过 `ArtifactBinding` 核对 `.wasm` SHA-256、WIT 契约版本、宿主执行契约版本与规范参数。准入或执行语义变化会改变宿主执行契约标识；WIT 版本单独绑定客体接口。
 - L4 在安装阶段仅链接 authority 资源类型。卸载撤销原会话权限并唤醒正在等待运输的调用。恢复时重新核对冻结安装与原双前缀，原派发只可继续观察或对账。
+- `ExplicitTlsRoots` 接收装配方提供的有限、非空 PEM bundle。具体运输驱动负责解析证书、绑定冻结路由及核验证书链和目标主机。[I/O 端口](src/io.rs)
 - Spot 成交由宿主在写入 Recorder 前逐笔核对原始响应。历史查询按请求窗口裁剪原始成交，精确补齐从首个 ID 逐页核对到末个 ID。写入并读回后才推进位置，连续订阅从已确认的成交恢复游标。
 - `WasmSourceSession::probe_target` 根据冻结声明、已验证的场所配置和用户选择确定探测标的。`start` 接收该标的，宿主用本次请求、响应、深度帧和时钟逐项核验报告。Tushare 的认证、连接与历史数据检查可共用一次日线响应，各项保留各自的结论和错误码。[探测核验](src/source_probe.rs)
 - Broker 轮询一旦开始接收，出错或被取消都会使当前订阅及新单资格失效。重新订阅后须完成账户同步。对当前订阅发起获准的同步会先暂停新单，再读取订阅证据并核对账户和订单；证据读取失败时保持暂停。

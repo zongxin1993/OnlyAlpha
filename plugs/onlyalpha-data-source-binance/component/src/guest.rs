@@ -108,7 +108,7 @@ fn profile(c: &Configuration) -> Result<SourceProfile> {
             )
         }
         Configuration::Usdm(c) => {
-            if !valid_usdm_base(&c.rest_base_url)
+            if !onlyalpha_data_source_binance::wire::valid_usdm_base(&c.rest_base_url)
                 || !(1..=30_000_000_000).contains(&c.timeout_ns)
                 || c.max_response_bytes == 0
                 || !(1..=1500).contains(&c.rest_page_size)
@@ -163,20 +163,6 @@ fn constructions() -> Vec<Construction> {
 fn allows_reference(c: &BinanceSpotConfig) -> bool {
     c.environment == "SPOT_TESTNET"
         || (c.environment == "GLOBAL" && c.endpoint_profile != "PUBLIC_MARKET_DATA")
-}
-fn valid_usdm_base(base: &str) -> bool {
-    let Ok(uri) = base.parse::<http::Uri>() else {
-        return false;
-    };
-    uri.scheme_str() == Some("https")
-        && uri
-            .authority()
-            .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains(['@', '%']))
-        && uri.query().is_none()
-        && !base.contains('#')
-        && uri
-            .authority()
-            .is_some_and(|a| a.as_str() == a.host() || a.port_u16().is_some_and(|p| p > 0))
 }
 impl Guest for Provider {
     type SourceSession = InstalledSource;

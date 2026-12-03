@@ -13,7 +13,6 @@
 | calculation | 原生算子的计算适配 | [benches/native_operator.rs](../../crates/calculation/benches/native_operator.rs)，按样本计量 | 测量 `rolling_mean` 和 `delay` 的逐点推进，计时前核对状态恢复 |
 | market-data | 行情状态cache更新/恢复 | benches/workload.rs：16/128/740 actual bars | history_limit128，输入读取在外，状态候选创建在外 |
 | market-data-construction | Provider-native dependency graph校验/编译 | benches/workload.rs：1/8/32 graphs | 使用当前原始图，不声称执行了未使用的聚合算法 |
-| integration-contract | source type规范化/选择 | benches/workload.rs：16/128/740 type identifiers | 只测当前source类型入口，不包含网络probe |
 | broker | 原生BrokerCommand校验 | benches/workload.rs：16/128/740 submits | 使用原OrderRequest并显式绑定受控account_id，未发送订单，不包含模拟成交或网络 |
 | execution | typed组件cold restore / 准入规划 | benches/recovery.rs | 同前缀ADMIT规划、成功/资金不足拒绝的cold/reused检查与恢复分开，完整输入与结果断言 |
 | runtime | 内存会话执行、持久化端口恢复与结果读取 | benches/retained.rs：memory.execute／result.read／durability.recovery；recovery.rs：8/32/128 事实行恢复与 apply | 事实行由公开 prepare 接口生成，不依赖 SQLite 快照或文件日志 |

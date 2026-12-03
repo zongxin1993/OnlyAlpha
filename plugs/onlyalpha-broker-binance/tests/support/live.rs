@@ -1,8 +1,16 @@
 use super::*;
-use onlyalpha_runtime::TradingRunState;
+use onlyalpha_broker::RuntimeReader;
+use onlyalpha_domain::{
+    enums::OnlyOrderType,
+    value::{OnlyPrice, OnlyQuantity},
+};
+use onlyalpha_runtime::{
+    TradingRunState,
+    trading::{ExecutionPort, execution::DurableEconomicOwner},
+};
 use onlyalpha_wasm_host::broker_plugin::{
     ActiveSubscription, BrokerSubscriptionTransport, CheckedTrade, StreamAttachment,
-    TradingTransport,
+    TradingTransport, WasmBrokerGateway,
 };
 use onlyalpha_wasm_host::io::{HttpRequest, Receipt, StreamFrame, TransportDriver};
 use std::{
@@ -273,6 +281,9 @@ where
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
     Ack,
+    CancelRejected,
+    MarketFill,
+    MarketOverFrozen,
     Revoked,
     Lost,
     WrongAck,
@@ -312,6 +323,7 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
     };
     let manager = WasmPluginManager::new(ResourceBudget::default()).unwrap();
     let session = load(&manager);
+    let observation_reader = session.observation_reader();
     let scope = session.scope().clone();
     let clock = Arc::new(Clock(Instant::now(), Default::default()));
     let allow = Arc::new(AtomicBool::new(true));
@@ -328,9 +340,27 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
         // Block only the second journal position. REST/WS observation storage stays writable.
         fs::create_dir(root.join("journal").join("00000000000000000002")).unwrap();
     }
-    let mut owner =
+    let market = matches!(outcome, Outcome::MarketFill | Outcome::MarketOverFrozen);
+    let mut owner = if market {
+        runtime_owner::FileOwner::open_for_order(
+            &root.join("runtime"),
+            scope.clone(),
+            journal.clone(),
+            runtime_owner::SpotOrder {
+                instrument: "BTCUSDT.BINANCE".parse().unwrap(),
+                quantity: OnlyQuantity::new("4".parse().unwrap(), 0).unwrap(),
+                reference: OnlyPrice::new("10".parse().unwrap(), 2).unwrap(),
+                order_type: OnlyOrderType::Market,
+                at_ns: 1_000_000_000,
+            },
+            "1000.00000000",
+        )
+        .unwrap()
+    } else {
         runtime_owner::FileOwner::open(&root.join("runtime"), scope.clone(), journal.clone())
-            .unwrap();
+            .unwrap()
+    };
+    let market_journal = market.then(|| journal.clone());
     let gateway = session.gateway(journal, store, authority(), 32).unwrap();
     owner.interrupt_second_admission = outcome == Outcome::BetweenIntents;
     let count = if matches!(outcome, Outcome::Lost | Outcome::BetweenIntents) {
@@ -379,7 +409,7 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
             &sha,
             BrokerAccess::Trading,
             VERSION,
-            &Trust::explicit_roots(vec![CA.into()]).unwrap(),
+            &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
             clock.clone(),
             move |cred| {
                 if cred == VERSION {
@@ -406,13 +436,14 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
         in_callback: in_callback.clone(),
         witness: Some(witness),
     };
-    rt.block_on(async {
+    let subscription = rt.block_on(async {
         let (reader, gateway) = runtime.execution_mut().verified_gateway_parts();
         let sub = gateway.subscribe(&mut driver, &*clock).await.unwrap();
         gateway
-            .synchronize(&reader, sub, &mut driver, &*clock)
+            .synchronize(&reader, sub.clone(), &mut driver, &*clock)
             .await
             .unwrap();
+        sub
     });
     if outcome == Outcome::Undispatched {
         // The first INTENT is durable. Publication of the DISPATCHED record failed.
@@ -470,9 +501,96 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
         let (reader, gateway) = runtime.execution_mut().verified_gateway_parts();
         gateway.drive_pending(&reader, &mut driver, &*clock).await
     });
+    if market {
+        assert_eq!(result.unwrap(), onlyalpha_broker::CommandState::Known);
+        assert_eq!(
+            spot_testnet::venue_ack(
+                &root,
+                market_journal.as_ref().unwrap(),
+                &observation_reader,
+                &dispatch,
+                "BTCUSDT"
+            )
+            .as_deref(),
+            Some("BINANCE:BTCUSDT:71")
+        );
+        let over_frozen = outcome == Outcome::MarketOverFrozen;
+        let price = if over_frozen { "11" } else { "9" };
+        let client = {
+            let mut state = venue.state.lock().unwrap();
+            assert_eq!(state.writes, 1);
+            assert_eq!(state.client, command.client());
+            assert_eq!(state.quantity, "4");
+            assert!(state.price.is_none());
+            state.executed_quantity = Some("4".into());
+            state.trades = vec![json!({
+                "symbol":"BTCUSDT","orderId":71,"id":72,"time":3000,"qty":"4",
+                "price":price,"isMaker":false,"isBuyer":true,"commission":"0.01","commissionAsset":"USDT"
+            })];
+            state.client.clone()
+        };
+        assert_eq!(subscription.subscription, 11);
+        assert_eq!(subscription.epoch, subscription.evidence.sequence);
+        ws.frames
+            .send(Some(json!({"subscriptionId":11,"event":{
+                "e":"executionReport","E":3000,"s":"BTCUSDT","S":"BUY","o":"MARKET","f":"GTC",
+                "p":"0","q":"4","c":client,"i":71,"x":"TRADE","X":"FILLED","t":72,
+                "T":3000,"l":"4","L":price,"m":false
+            }})))
+            .unwrap();
+        let (_, gateway) = runtime.execution_mut().verified_gateway_parts();
+        let fact = rt.block_on(verify_market_observations(
+            gateway,
+            &subscription,
+            &command,
+            price,
+            &mut driver,
+            &clock,
+        ));
+        let before = gateway.recovery_checkpoint().unwrap();
+        let before_facts = runtime
+            .execution()
+            .owner()
+            .confirmed_fact_position()
+            .unwrap();
+        let result = runtime.execution_mut().observe_venue(&fact);
+        if over_frozen {
+            assert_eq!(
+                runtime
+                    .execution()
+                    .owner()
+                    .confirmed_fact_position()
+                    .unwrap(),
+                before_facts
+            );
+        }
+        let (reader, gateway) = runtime.execution_mut().verified_gateway_parts();
+        let receipt = reader.application_receipt(&fact).unwrap();
+        if over_frozen {
+            let failure = result.unwrap_err().to_string();
+            assert_eq!(failure, "LEDGER_RESERVATION_SCOPE_OR_AMOUNT");
+            assert!(receipt.is_none());
+            assert_eq!(gateway.recovery_checkpoint().unwrap(), before);
+            assert_eq!(gateway.pending_facts().unwrap(), &[fact]);
+        } else {
+            result.unwrap();
+            assert!(receipt.unwrap().matches(&fact));
+            assert!(gateway.pending_facts().unwrap().is_empty());
+        }
+        assert!(
+            rt.block_on(gateway.drive_pending(&reader, &mut driver, &*clock))
+                .is_err()
+        );
+        assert_eq!(venue.state.lock().unwrap().writes, 1);
+        drop(runtime);
+        ws.finish();
+        venue.finish();
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
     match outcome {
-        Outcome::Undispatched => unreachable!(),
-        Outcome::Ack | Outcome::BetweenIntents => {
+        Outcome::Undispatched | Outcome::MarketFill | Outcome::MarketOverFrozen => unreachable!(),
+        Outcome::Ack | Outcome::CancelRejected | Outcome::BetweenIntents => {
             assert_eq!(result.unwrap(), onlyalpha_broker::CommandState::Known)
         }
         Outcome::Lost | Outcome::WrongAck => {
@@ -484,7 +602,11 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
     }
     let written = matches!(
         outcome,
-        Outcome::Ack | Outcome::Lost | Outcome::WrongAck | Outcome::BetweenIntents
+        Outcome::Ack
+            | Outcome::CancelRejected
+            | Outcome::Lost
+            | Outcome::WrongAck
+            | Outcome::BetweenIntents
     );
     {
         let state = venue.state.lock().unwrap();
@@ -718,7 +840,7 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
     drop(manager);
     if let Some(fact) = applied {
         use onlyalpha_broker::RuntimeReader;
-        use onlyalpha_runtime::trading::execution::LiveExecution;
+        use onlyalpha_runtime::trading::execution::{LiveDispatch, LiveExecution};
         let manager = WasmPluginManager::new(ResourceBudget::default()).unwrap();
         let session = load(&manager);
         let (journal, store) = storage::open(&session, &root, 512, 256 * 1024, 32).unwrap();
@@ -732,17 +854,28 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
                 .unwrap()
                 .matches(&fact)
         );
-        if outcome == Outcome::Ack {
+        if matches!(outcome, Outcome::Ack | Outcome::CancelRejected) {
+            let rejected = outcome == Outcome::CancelRejected;
+            venue.state.lock().unwrap().reject_cancel = rejected;
             let cancel = owner.admit_cancel(&command, 2_000_000_000).unwrap();
-            let gateway = session.gateway(journal, store, authority(), 32).unwrap();
+            let evidence = session.observation_reader();
+            let gateway = session
+                .gateway(journal.clone(), store, authority(), 32)
+                .unwrap();
             let mut execution = LiveExecution::new(owner, gateway).unwrap();
             let (reader, gateway) = execution.verified_gateway_parts();
-            gateway.begin_cancel(&reader, &cancel).unwrap();
+            let LiveDispatch::Pending(original) = gateway.begin_cancel(&reader, &cancel).unwrap()
+            else {
+                panic!("expected one fresh cancel dispatch");
+            };
             let result = rt
                 .block_on(gateway.drive_pending(&reader, &mut driver, &*clock))
                 .unwrap();
             assert_eq!(result, onlyalpha_broker::CommandState::Known);
             assert_eq!(venue.state.lock().unwrap().cancels, 1);
+            let ack = spot_testnet::venue_ack(&root, &journal, &evidence, &original, "BTCUSDT");
+            assert_eq!(ack.as_deref(), (!rejected).then_some("BINANCE:BTCUSDT:71"));
+            let queries = venue.state.lock().unwrap().queries;
             let checkpoint = gateway.recovery_checkpoint().unwrap();
             rt.block_on(gateway.reconcile(
                 &reader,
@@ -753,13 +886,25 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
                 &*clock,
             ))
             .unwrap();
-            assert!(
+            assert_eq!(
                 gateway
                     .pending_facts()
                     .unwrap()
                     .iter()
-                    .any(|fact| fact.record()["kind"] == "CANCELLED")
+                    .any(|fact| fact.record()["kind"] == "CANCELLED"),
+                !rejected
             );
+            if rejected {
+                assert!(venue.state.lock().unwrap().queries > queries);
+                assert!(gateway.begin_cancel(&reader, &cancel).is_err());
+                assert!(
+                    rt.block_on(gateway.drive_pending(&reader, &mut driver, &*clock))
+                        .is_err()
+                );
+                let state = venue.state.lock().unwrap();
+                assert!(state.cancelled_client.is_none());
+                assert_eq!(state.cancels, 1);
+            }
         }
     }
     ws.finish();
@@ -781,6 +926,111 @@ fn live_dispatch_is_scoped_and_reopens_the_original_command() {
     ] {
         run(outcome, &p, &v)
     }
+}
+
+#[test]
+fn rejected_cancel_is_known_without_ack_and_only_queries_the_original() {
+    run(
+        Outcome::CancelRejected,
+        &artifact("onlyalpha_broker_binance_component.wasm"),
+        &artifact("onlyalpha_broker_binance_verifier.wasm"),
+    );
+}
+
+async fn verify_market_observations(
+    gateway: &mut WasmBrokerGateway<storage::FileJournal, storage::FileObservations, Permit>,
+    subscription: &ActiveSubscription,
+    command: &BrokerCommand,
+    price: &str,
+    driver: &mut impl TradingTransport,
+    clock: &Clock,
+) -> onlyalpha_broker::Fact {
+    assert_eq!(
+        gateway
+            .poll_subscription(subscription, driver, clock)
+            .await
+            .unwrap(),
+        1
+    );
+    let [stream_fact] = gateway.pending_facts().unwrap() else {
+        panic!("expected exactly one verified market fill");
+    };
+    let stream_fact = stream_fact.clone();
+    let wire = stream_fact.record();
+    assert_eq!(wire["kind"], "TRADE");
+    assert_eq!(wire["ts_event"], 3_000_000_000i64);
+    let fill = &wire["payload"]["fill"];
+    assert_eq!(fill["order_id"]["value"], command.order());
+    assert_eq!(fill["venue_order_id"]["value"], "BINANCE:BTCUSDT:71");
+    assert_eq!(fill["venue_trade_id"]["value"], "BINANCE:BTCUSDT:72");
+    assert_eq!(fill["price"]["value"], price);
+    assert_eq!(fill["quantity"]["value"], "4");
+    assert_eq!(fill["liquidity_side"], "TAKER");
+
+    let ReadResult::Orders(orders) = gateway
+        .read(ReadRequest::Orders(false), driver, clock)
+        .await
+        .unwrap()
+    else {
+        panic!("missing original filled order")
+    };
+    let [order] = orders.as_slice() else {
+        panic!("expected one original order")
+    };
+    assert_eq!(order.order, command.order());
+    assert_eq!(order.client, command.client());
+    assert_eq!(order.venue_order, "BINANCE:BTCUSDT:71");
+    assert_eq!(serde_json::to_value(order.status).unwrap(), "Filled");
+    assert!(order.original.price.is_none());
+
+    let ReadResult::TradeQuery(trades) = gateway
+        .read(ReadRequest::Trades(None), driver, clock)
+        .await
+        .unwrap()
+    else {
+        panic!("missing reconciled trade query")
+    };
+    let [rest] = trades.as_slice() else {
+        panic!("expected one REST trade")
+    };
+    assert_eq!(rest.event_ns, "3000000000");
+    let body = serde_json::to_value(&rest.body).unwrap();
+    let trade = &body["Trade"];
+    assert_eq!(trade["venue_trade"], fill["venue_trade_id"]["value"]);
+    assert_eq!(trade["venue_order"], fill["venue_order_id"]["value"]);
+    assert_eq!(trade["order"], fill["order_id"]["value"]);
+    assert_eq!(trade["price"][0], fill["price"]["value"]);
+    assert_eq!(trade["quantity"][0], fill["quantity"]["value"]);
+    assert_eq!(trade["liquidity"], fill["liquidity_side"]);
+    let ReadResult::Fees(fees) = gateway
+        .read(
+            ReadRequest::FeeEvidence(command.order().into()),
+            driver,
+            clock,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("missing verified commission")
+    };
+    let [fee] = fees.as_slice() else {
+        panic!("expected one venue commission")
+    };
+    assert_eq!(fee.venue_trade, "BINANCE:BTCUSDT:72");
+    assert_eq!(fee.account, "account");
+    assert_eq!(fee.broker, "gateway");
+    assert_eq!(fee.revision, 1);
+    assert_eq!(fee.total_commission.value, "0.01");
+    assert_eq!(fee.total_commission.currency.code, "USDT");
+    stream_fact
+}
+
+#[test]
+fn market_fill_matches_subscription_rest_and_commission_within_frozen_authority() {
+    let provider = artifact("onlyalpha_broker_binance_component.wasm");
+    let verifier = artifact("onlyalpha_broker_binance_verifier.wasm");
+    run(Outcome::MarketFill, &provider, &verifier);
+    run(Outcome::MarketOverFrozen, &provider, &verifier);
 }
 
 #[test]

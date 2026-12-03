@@ -1,5 +1,5 @@
 use onlyalpha_data_source_tushare::wasm::*;
-use onlyalpha_integration_contract::source::Trust;
+use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     ResourceBudget, WasmPluginManager,
     io::{self, Route},
@@ -165,7 +165,11 @@ fn venue_response(query: &Value) -> Vec<u8> {
     };
     serde_json::to_vec(&json!({"code":0,"data":{"fields":fields,"items":rows}})).unwrap()
 }
-fn serve(listener: TcpListener, count: usize) -> thread::JoinHandle<()> {
+fn serve(
+    listener: TcpListener,
+    count: usize,
+    respond: impl Fn(&Value) -> Vec<u8> + Send + 'static,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let config = Arc::new(
             rustls::ServerConfig::builder()
@@ -205,7 +209,7 @@ fn serve(listener: TcpListener, count: usize) -> thread::JoinHandle<()> {
             assert!(length < 4096);
             let mut request = vec![0; length];
             stream.read_exact(&mut request).unwrap();
-            let body = venue_response(&serde_json::from_slice(&request).unwrap());
+            let body = respond(&serde_json::from_slice(&request).unwrap());
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
             stream.write_all(&body).unwrap();
             stream.conn.send_close_notify();
@@ -230,7 +234,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
     fs::create_dir(&archive_path).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = serve(listener, 19);
+    let server = serve(listener, 19, venue_response);
     let version = "test-account@1";
     let route = Route {
         key: "tushare-daily".into(),
@@ -398,7 +402,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
             route.clone(),
             version,
             TOKEN,
-            &Trust::explicit_roots(vec![CA.to_vec()]).unwrap(),
+            &ExplicitTlsRoots::new(vec![CA.to_vec()]).unwrap(),
             clock.clone(),
         )
         .unwrap();
@@ -1143,6 +1147,124 @@ fn open_session(
 }
 
 #[tokio::test]
+async fn native_schema_rejection_reaches_verified_probe_without_publishing_daily_capture() {
+    let execution = component("component");
+    let lookup = component("lookup_verifier");
+    let daily = component("daily_verifier");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = serve(listener, 2, |query| {
+        assert_eq!(query["token"], TOKEN);
+        assert!(matches!(
+            query["api_name"].as_str(),
+            Some("daily" | "trade_cal")
+        ));
+        br#"{"code":0,"data":{"fields":["x","x"],"items":[]}}"#.to_vec()
+    });
+    let version = "schema-fixture@1";
+    let route = Route {
+        key: "tushare-daily".into(),
+        host: "localhost".into(),
+        port,
+        path: "/".into(),
+        purpose: io::RouteUse::SourceRead,
+        protocol: io::RouteProtocol::Https {
+            method: io::Method::Post,
+            query_keys: vec![],
+        },
+        credential: Some(version.into()),
+        authentication: Default::default(),
+    };
+    let (_manager, mut session) = open_session(
+        &execution,
+        &lookup,
+        &daily,
+        TushareDayConfig {
+            venue: "XSHG".into(),
+            adjustment: Adjustment::Raw,
+            history_policy: HistoryPolicy::ForceRefresh,
+        },
+        version,
+        &route,
+        io::IoBudget {
+            timeout_ns: 5_000_000_000,
+            requests: 10,
+            request_bytes: 8192,
+            response_bytes: 16384,
+            output_bytes: 131072,
+            streams: 0,
+        },
+    );
+    let clock = SourceClock::default();
+    let roots = ExplicitTlsRoots::new(vec![CA.to_vec()]).unwrap();
+    let mut driver = DailyTransport::new(route, version, TOKEN, &roots, clock.clone()).unwrap();
+    let target = session.probe_target(None).unwrap();
+    {
+        let mut operation = session
+            .start(
+                OperationRequest::Probe(target.clone()),
+                &mut driver,
+                &clock,
+                None,
+            )
+            .unwrap();
+        let SourceOutput::Finished(OperationResult::Probe(report)) =
+            operation.next().await.unwrap()
+        else {
+            panic!("missing verified Probe result");
+        };
+        assert_eq!(report.target, target);
+        assert_eq!(report.checks.len(), 3);
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| check.status == ProbeStatus::Failed
+                    && check.code.as_deref() == Some("TUSHARE_REQUEST_FAILED"))
+        );
+    }
+    let request = DayHistory {
+        instrument: "600000.XSHG".into(),
+        asset: DayAsset::Equity,
+        currency: Currency {
+            code: "CNY".into(),
+            precision: 2,
+            kind: "FIAT".into(),
+        },
+        price_precision: 2,
+        quantity_precision: 0,
+        calendar: session_calendar!(host_types, "XSHG"),
+        semantic: BarSemantic {
+            formation: Formation::Day("SESSION_START".into()),
+            price: PriceKind::Trade,
+            adjustment: Adjustment::Raw,
+        },
+        start: "2025-01-03T00:00:00Z".into(),
+        end: "2025-01-03T08:00:00Z".into(),
+        anchor: None,
+    };
+    let directory = env::temp_dir().join(format!("tushare-schema-{}-{port}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let mut archive = DailyArchive::open(directory.clone(), 131072).unwrap();
+    assert!(
+        archive
+            .load(
+                &mut session,
+                &request,
+                "schema-case",
+                "bad-table",
+                None,
+                &mut driver,
+                &clock
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    server.join().unwrap();
+}
+
+#[tokio::test]
 #[ignore = "真实 Tushare 日线与归档专项，需显式授权和专用凭据"]
 async fn authorized_real_daily_archive_roundtrip() {
     assert_eq!(
@@ -1152,7 +1274,7 @@ async fn authorized_real_daily_archive_roundtrip() {
     let token = zeroize::Zeroizing::new(
         env::var("ONLYALPHA_TUSHARE_DAILY_TEST_TOKEN").expect("需要专项 token"),
     );
-    let trust = Trust::explicit_roots(vec![
+    let trust = ExplicitTlsRoots::new(vec![
         fs::read(env::var_os("ONLYALPHA_TUSHARE_DAILY_TEST_CA_PEM").expect("需要专用信任根路径"))
             .unwrap(),
     ])

@@ -17,6 +17,28 @@ mod tests;
 
 pub use wit::{FrameKind, Method, Receipt, Response, StreamFrame};
 
+/// Bounded PEM trust input supplied by the installer. The transport parses and validates it.
+#[derive(Clone)]
+pub struct ExplicitTlsRoots(Arc<[Vec<u8>]>);
+
+impl ExplicitTlsRoots {
+    pub fn new(bundles: Vec<Vec<u8>>) -> Result<Self> {
+        if bundles.is_empty()
+            || bundles.len() > 64
+            || bundles
+                .iter()
+                .any(|pem| pem.is_empty() || pem.len() > 1024 * 1024)
+        {
+            return Err(denied("WASM_IO_TLS_ROOTS_INVALID"));
+        }
+        Ok(Self(bundles.into()))
+    }
+
+    pub fn bundles(&self) -> &[Vec<u8>] {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteUse {
     SourceRead,
