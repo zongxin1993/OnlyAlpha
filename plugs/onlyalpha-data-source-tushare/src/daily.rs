@@ -1,26 +1,29 @@
-//! Calendar DAY acquisition and exact dynamic adjustment. No Product storage or
-//! grant authority. Raw responses must be durably recorded by the caller before
-//! publishing the returned canonical Bars.
-use crate::{
-    http::{self, Error, Query, Result, Table, Transport},
-    mapping,
-};
+//! 冻结日历、证券和日线原件的确定性归一化；网络及证据归档由宿主负责。
+#[cfg(not(target_arch = "wasm32"))]
+use crate::http;
+pub(crate) use crate::protocol::securities_query;
+pub use crate::protocol::{Asset, date};
+use crate::protocol::{Error, Query, Result, Table};
+use crate::protocol::{securities_rows, text};
+#[cfg(target_arch = "wasm32")]
+type Instant = ();
 use bigdecimal::{BigDecimal, num_bigint::BigInt};
 use jiff::{Span, civil::Date};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     calendar::{OnlyTradingCalendar, OnlyTradingCalendarInput},
     identifiers::OnlyInstrumentId,
-    instrument::OnlyInstrument,
     market::OnlyBar,
     time::{OnlyTradingDay, OnlyUtcDateTime},
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
+#[cfg(not(target_arch = "wasm32"))]
 use onlyalpha_integration_contract::source::Budget;
-use onlyalpha_json::JsonLimits;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, str::FromStr, sync::Arc, time::Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+use std::{collections::BTreeMap, str::FromStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Adjustment {
@@ -37,29 +40,6 @@ impl Adjustment {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Asset {
-    Equity,
-    Etf,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CachePolicy {
-    PreferCache,
-    ForceRefresh,
-    CacheOnly,
-}
-/// Explicit immutable request. End is exclusive; qfq anchor is the inclusive
-/// provider end_date, independent of missing final-day Bars (e.g. suspension).
-#[derive(Clone)]
-pub struct DailyRequest {
-    pub source_id: String,
-    pub instrument: OnlyInstrument,
-    pub calendar: OnlyTradingCalendar,
-    pub start: OnlyUtcDateTime,
-    pub end: OnlyUtcDateTime,
-    pub adjustment: Adjustment,
-    pub asset: Asset,
-}
 /// 已确定单位的行情输入。历史行情无须构造交易 tick、交易状态或可下单数量。
 pub struct HistoricalDay<'a> {
     pub instrument: &'a OnlyInstrumentId,
@@ -71,14 +51,26 @@ pub struct HistoricalDay<'a> {
     pub end: OnlyUtcDateTime,
     pub adjustment: Adjustment,
     pub asset: Asset,
-    /// 显式前复权基准必须是冻结日历内的交易日。旧 SDK 接口按原 end_date 规则取值。
+    /// 显式前复权基准必须是冻结日历内的交易日。
     pub anchor: Option<Date>,
 }
 impl HistoricalDay<'_> {
+    #[cfg(target_arch = "wasm32")]
+    pub fn replay_originals(
+        &self,
+        evidence: Vec<Evidence>,
+        closed_through: OnlyUtcDateTime,
+    ) -> Result<DailyResult> {
+        if (self.adjustment == Adjustment::Qfq) != self.anchor.is_some() {
+            return Err(Error::Configuration);
+        }
+        normalize(self, &Plan::new(self)?, evidence, closed_through, ())
+    }
     pub fn queries(&self) -> Result<Vec<Query>> {
         Ok(Plan::new(self)?.queries)
     }
     /// 精确重放关联到同一请求的原始响应；不构造 Transport 或解密凭据。
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn replay(
         &self,
         evidence: Vec<Evidence>,
@@ -90,7 +82,7 @@ impl HistoricalDay<'_> {
         if (self.adjustment == Adjustment::Qfq) != self.anchor.is_some() {
             return Err(Error::Configuration);
         }
-        normalize(self, &plan, evidence, None, now, deadline)
+        normalize(self, &plan, evidence, now, deadline)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,9 +94,7 @@ pub struct Evidence {
 pub struct DailyResult {
     pub bars: Vec<OnlyBar>,
     pub evidence: Vec<Evidence>,
-    pub cache_key: String,
     pub identical_duplicates: usize,
-    pub cache_hit: bool,
     /// 规范化因子表，独立保留实际 anchor 数值与原始响应。
     pub factor_basis: Option<Value>,
     pub normalized_daily_fingerprint: String,
@@ -129,136 +119,7 @@ pub struct CalendarResult {
     pub calendar: OnlyTradingCalendar,
     pub evidence: Evidence,
 }
-/// Cache owns reusable provider observations only, never official trading facts.
-/// Implementations must atomically store a complete bundle and retain exact key.
-/// Every hit is replayed through the same validation; errors never trigger an
-/// implicit network fallback in CACHE_ONLY.
-pub trait Cache: Send + Sync {
-    fn read(&self, key: &str) -> Result<Option<Vec<Evidence>>>;
-    fn write(&self, key: &str, evidence: &[Evidence]) -> Result<()>;
-}
-pub struct DailyClient {
-    transport: Arc<dyn Transport>,
-}
-impl DailyClient {
-    pub fn new(transport: Arc<dyn Transport>) -> Self {
-        Self { transport }
-    }
-    /// Freeze every provider date in an explicit finite interval. The caller's
-    /// versioned session template owns open/close times; trade_cal owns open days.
-    /// No weekday guess or current machine calendar is used as provider evidence.
-    pub async fn calendar(
-        &self,
-        template: &OnlyTradingCalendar,
-        start: Date,
-        end: Date,
-        budget: Budget,
-    ) -> Result<CalendarResult> {
-        let deadline = http::deadline(budget)?;
-        if start > end
-            || template.timezone().name() != "Asia/Shanghai"
-            || start
-                .checked_add(Span::new().days(5000))
-                .map_err(|_| Error::Calendar)?
-                < end
-        {
-            return Err(Error::Configuration);
-        }
-        let query = calendar_query(template.venue_id().value(), start, end)?;
-        let response = self.post(&query, deadline).await?;
-        frozen_calendar(
-            template.input(),
-            start,
-            end,
-            Evidence { query, response },
-            deadline,
-        )
-    }
-    pub async fn load(
-        &self,
-        request: &DailyRequest,
-        policy: CachePolicy,
-        cache: &dyn Cache,
-        budget: Budget,
-        now: OnlyUtcDateTime,
-    ) -> Result<DailyResult> {
-        let deadline = http::deadline(budget)?;
-        let data = request.market_input()?;
-        let plan = Plan::new(&data)?;
-        let key = request.cache_key()?;
-        if policy != CachePolicy::ForceRefresh {
-            if let Some(evidence) = cache.read(&key)? {
-                ensure_time(deadline)?;
-                let result = normalize(&data, &plan, evidence, Some((key, true)), now, deadline)?;
-                return http::success(deadline, result);
-            }
-            if policy == CachePolicy::CacheOnly {
-                return Err(Error::CacheMiss);
-            }
-        }
-        ensure_time(deadline)?;
-        let mut evidence = Vec::new();
-        for query in &plan.queries {
-            let response = self.post(query, deadline).await?;
-            ensure_time(deadline)?;
-            evidence.push(Evidence {
-                query: query.clone(),
-                response,
-            });
-        }
-        let result = normalize(&data, &plan, evidence, Some((key, false)), now, deadline)?;
-        ensure_time(deadline)?;
-        cache.write(&result.cache_key, &result.evidence)?;
-        ensure_time(deadline)?;
-        http::success(deadline, result)
-    }
-    async fn post(&self, query: &Query, deadline: Instant) -> Result<Vec<u8>> {
-        ensure_time(deadline)?;
-        let response = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            self.transport.post(query, deadline),
-        )
-        .await
-        .map_err(|_| Error::Deadline)??;
-        http::success(deadline, response)
-    }
-    /// Provider security metadata is not a historical market-rule Reference.
-    pub async fn securities(
-        &self,
-        exchange: &str,
-        asset: Asset,
-        budget: Budget,
-    ) -> Result<SecuritiesResult> {
-        let deadline = http::deadline(budget)?;
-        let query = securities_query(exchange, asset)?;
-        let response = self.post(&query, deadline).await?;
-        frozen_securities(exchange, asset, Evidence { query, response }, deadline)
-    }
-}
-
-pub(crate) fn securities_query(exchange: &str, asset: Asset) -> Result<Query> {
-    if !matches!(exchange, "SSE" | "SZSE" | "BSE") {
-        return Err(Error::Configuration);
-    }
-    let (api, params, fields) = match asset {
-        Asset::Equity => (
-            "stock_basic",
-            BTreeMap::from([
-                ("exchange".into(), exchange.into()),
-                ("list_status".into(), "L".into()),
-            ]),
-            "ts_code,symbol,name,market,exchange,list_date,delist_date",
-        ),
-        Asset::Etf => (
-            "fund_basic",
-            BTreeMap::from([("market".into(), "E".into())]),
-            "ts_code,name,market,list_date,delist_date",
-        ),
-    };
-    Query::new(api, params, fields)
-}
-
-pub(crate) fn frozen_securities(
+pub fn frozen_securities(
     exchange: &str,
     asset: Asset,
     evidence: Evidence,
@@ -267,58 +128,10 @@ pub(crate) fn frozen_securities(
     if evidence.query != securities_query(exchange, asset)? {
         return Err(Error::Evidence);
     }
-    let table = Table::decode(&evidence.response)?;
-    table.require(&["ts_code", "name", "market", "list_date", "delist_date"])?;
-    let mut by_symbol = BTreeMap::new();
-    let expected_suffix = match exchange {
-        "SSE" => "SH",
-        "SZSE" => "SZ",
-        _ => "BJ",
-    };
-    for row in &table.rows {
-        ensure_time(deadline)?;
-        let code = text(row, "ts_code")?;
-        let (n, suffix) = code.split_once('.').ok_or(Error::Shape)?;
-        let venue = match suffix {
-            "SH" => "XSHG",
-            "SZ" => "XSHE",
-            "BJ" => "XBSE",
-            _ => return Err(Error::Shape),
-        };
-        mapping::symbol(&format!("{n}.{venue}"))?;
-        if asset == Asset::Equity
-            && (text(row, "exchange")? != exchange
-                || suffix
-                    != match exchange {
-                        "SSE" => "SH",
-                        "SZSE" => "SZ",
-                        _ => "BJ",
-                    })
-        {
-            return Err(Error::Shape);
-        }
-        text(row, "name")?;
-        let market = text(row, "market")?;
-        if asset == Asset::Etf && market != "E" {
-            return Err(Error::Shape);
-        }
-        date(text(row, "list_date")?)?;
-        if let Some(Value::String(d)) = row.get("delist_date")
-            && !d.is_empty()
-        {
-            date(d)?;
-        }
-        if suffix != expected_suffix {
-            continue;
-        }
-        if let Some(previous) = by_symbol.insert(code, row)
-            && previous != row
-        {
-            return Err(Error::Conflict);
-        }
-    }
-    let rows = by_symbol.into_values().cloned().collect();
-    http::success(
+    let rows = securities_rows(exchange, asset, &evidence.response, || {
+        ensure_time(deadline)
+    })?;
+    checked(
         deadline,
         SecuritiesResult {
             evidence,
@@ -332,7 +145,7 @@ pub(crate) fn frozen_securities(
     )
 }
 
-pub(crate) fn calendar_query(venue: &str, start: Date, end: Date) -> Result<Query> {
+pub fn calendar_query(venue: &str, start: Date, end: Date) -> Result<Query> {
     let exchange = match venue {
         "XSHG" => "SSE",
         "XSHE" => "SZSE",
@@ -349,7 +162,7 @@ pub(crate) fn calendar_query(venue: &str, start: Date, end: Date) -> Result<Quer
         "exchange,cal_date,is_open,pretrade_date",
     )
 }
-pub(crate) fn frozen_calendar(
+pub fn frozen_calendar(
     mut input: OnlyTradingCalendarInput,
     start: Date,
     end: Date,
@@ -386,8 +199,8 @@ pub(crate) fn frozen_calendar(
             Some(Value::Number(n)) if n.as_i64() == Some(0) => false,
             _ => return Err(Error::Calendar),
         };
-        if let Some(previous) = days.insert(day, open)
-            && previous != open
+        if let Some((previous, _)) = days.insert(day, (row, open))
+            && previous != row
         {
             return Err(Error::Conflict);
         }
@@ -396,7 +209,7 @@ pub(crate) fn frozen_calendar(
     let mut day = start;
     while day <= end {
         ensure_time(deadline)?;
-        let open = *days.get(&day).ok_or(Error::Calendar)?;
+        let &(_, open) = days.get(&day).ok_or(Error::Calendar)?;
         if !open {
             holidays.push(day)
         }
@@ -412,64 +225,28 @@ pub(crate) fn frozen_calendar(
     });
     for schedule in &input.special_schedules {
         ensure_time(deadline)?;
-        if days.get(&schedule.trading_day().value()) != Some(&!schedule.is_closed()) {
+        let &(_, open) = days
+            .get(&schedule.trading_day().value())
+            .ok_or(Error::Calendar)?;
+        if open == *schedule.is_closed() {
             return Err(Error::Calendar);
         }
     }
     input.effective_from = Some(start);
     input.effective_to = Some(day);
     let calendar = OnlyTradingCalendar::new(input).map_err(|_| Error::Calendar)?;
-    http::success(deadline, CalendarResult { calendar, evidence })
+    checked(deadline, CalendarResult { calendar, evidence })
 }
 
-fn ensure_time(deadline: Instant) -> Result<()> {
-    http::success(deadline, ())
+#[cfg(not(target_arch = "wasm32"))]
+use crate::http::success as checked;
+/// Wasmtime meters guest instructions, including every parsing and normalization loop.
+#[cfg(target_arch = "wasm32")]
+fn checked<T>(_: (), value: T) -> Result<T> {
+    Ok(value)
 }
-impl DailyRequest {
-    fn market_input(&self) -> Result<HistoricalDay<'_>> {
-        let spec = self.instrument.specification();
-        if self.source_id.is_empty()
-            || self.source_id.len() > 128
-            || spec.trading_calendar_id().as_ref() != Some(self.calendar.calendar_id())
-            || !matches!(
-                (self.asset, spec.instrument_type().as_str()),
-                (Asset::Equity, "EQUITY") | (Asset::Etf, "ETF")
-            )
-        {
-            return Err(Error::Configuration);
-        }
-        Ok(HistoricalDay {
-            instrument: spec.instrument_id(),
-            currency: spec.quote_currency(),
-            price_precision: *spec.price_precision(),
-            quantity_precision: *spec.quantity_precision(),
-            calendar: &self.calendar,
-            start: self.start,
-            end: self.end,
-            adjustment: self.adjustment,
-            asset: self.asset,
-            anchor: None,
-        })
-    }
-    pub fn cache_key(&self) -> Result<String> {
-        const CACHE_KEY_LIMITS: JsonLimits = JsonLimits {
-            max_input_bytes: http::MAX_RESPONSE,
-            max_output_bytes: http::MAX_RESPONSE,
-            max_depth: 64,
-            max_nodes: http::MAX_RESPONSE,
-            max_object_members: http::MAX_RESPONSE,
-            max_errors: 1,
-            max_number_bytes: http::MAX_RESPONSE,
-            max_abs_exponent: None,
-        };
-        let plan = Plan::new(&self.market_input()?)?;
-        let record = json!({"schema_version":1,"time_semantics_version":2,"source_id":self.source_id,"instrument":self.instrument.to_record(),"calendar":self.calendar.to_record(),"start":self.start.to_string(),"end":self.end.to_string(),"adjustment":self.adjustment.canonical(),"qfq_anchor":if self.adjustment==Adjustment::Qfq{Some(format_date(plan.end))}else{None},"asset":if self.asset==Asset::Equity{"E"}else{"FD"}});
-        let canonical = onlyalpha_json::encode(&record, &CACHE_KEY_LIMITS).map_err(|_| Error::Shape)?;
-        Ok(Sha256::digest(canonical)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
-    }
+fn ensure_time(deadline: Instant) -> Result<()> {
+    checked(deadline, ())
 }
 struct Plan {
     start: Date,
@@ -539,7 +316,7 @@ fn day_plan(
     end: Date,
     explicit_anchor: Option<Date>,
 ) -> Result<Plan> {
-    let code = mapping::symbol(&instrument.to_string())?;
+    let code = crate::protocol::symbol(&instrument.to_string())?;
     let parameters = BTreeMap::from([
         ("ts_code".into(), code),
         ("start_date".into(), format_date(start)),
@@ -583,35 +360,18 @@ fn day_plan(
     })
 }
 
-pub(crate) fn equity_queries(
+pub fn price_queries(
     instrument: &OnlyInstrumentId,
+    asset: Asset,
     adjustment: Adjustment,
     start: Date,
     end: Date,
     anchor: Option<Date>,
 ) -> Result<Vec<Query>> {
-    Ok(day_plan(instrument, Asset::Equity, adjustment, start, end, anchor)?.queries)
-}
-fn text<'a>(row: &'a BTreeMap<String, Value>, field: &str) -> Result<&'a str> {
-    row.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .ok_or(Error::Shape)
-}
-pub fn date(raw: &str) -> Result<Date> {
-    if raw.len() != 8 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::Shape);
+    if asset == Asset::Etf && adjustment != Adjustment::None {
+        return Err(Error::Configuration);
     }
-    let year = raw[0..4].parse::<i16>().map_err(|_| Error::Shape)?;
-    if year < 1 {
-        return Err(Error::Shape);
-    }
-    Date::new(
-        year,
-        raw[4..6].parse().map_err(|_| Error::Shape)?,
-        raw[6..8].parse().map_err(|_| Error::Shape)?,
-    )
-    .map_err(|_| Error::Shape)
+    Ok(day_plan(instrument, asset, adjustment, start, end, anchor)?.queries)
 }
 fn format_date(day: Date) -> String {
     format!("{:04}{:02}{:02}", day.year(), day.month(), day.day())
@@ -674,13 +434,7 @@ fn prices(row: &BTreeMap<String, Value>) -> Result<Vec<BigDecimal>> {
     Ok(raw_prices)
 }
 
-pub(crate) fn probe_bars(
-    t: &Table,
-    code: &str,
-    start: Date,
-    end: Date,
-    deadline: Instant,
-) -> Result<()> {
+pub fn probe_bars(t: &Table, code: &str, start: Date, end: Date, deadline: Instant) -> Result<()> {
     t.require(&[
         "ts_code",
         "trade_date",
@@ -714,7 +468,6 @@ fn normalize(
     request: &HistoricalDay<'_>,
     plan: &Plan,
     evidence: Vec<Evidence>,
-    sdk_cache: Option<(String, bool)>,
     now: OnlyUtcDateTime,
     deadline: Instant,
 ) -> Result<DailyResult> {
@@ -727,7 +480,7 @@ fn normalize(
     {
         return Err(Error::Evidence);
     }
-    let code = mapping::symbol(&request.instrument.to_string())?;
+    let code = crate::protocol::symbol(&request.instrument.to_string())?;
     let table = Table::decode(&evidence[0].response)?;
     table.require(&[
         "ts_code",
@@ -763,29 +516,10 @@ fn normalize(
         BTreeMap::new()
     };
     let anchor = if request.adjustment == Adjustment::Qfq {
-        let mut anchor_day = request.anchor.unwrap_or(plan.end);
-        if request.anchor.is_some()
-            && !request
-                .calendar
-                .is_trading_day(OnlyTradingDay::new(anchor_day).map_err(|_| Error::Calendar)?)
-        {
+        let anchor_day = request.anchor.ok_or(Error::Configuration)?;
+        let day = OnlyTradingDay::new(anchor_day).map_err(|_| Error::Calendar)?;
+        if !request.calendar.is_effective_on(day) || !request.calendar.is_trading_day(day) {
             return Err(Error::Calendar);
-        }
-        loop {
-            ensure_time(deadline)?;
-            let trading_day = OnlyTradingDay::new(anchor_day).map_err(|_| Error::Calendar)?;
-            if !request.calendar.is_effective_on(trading_day) {
-                return Err(Error::Calendar);
-            }
-            if request.calendar.is_trading_day(trading_day) {
-                break;
-            }
-            if anchor_day <= plan.start {
-                return Err(Error::Empty);
-            }
-            anchor_day = anchor_day
-                .checked_sub(Span::new().days(1))
-                .map_err(|_| Error::Calendar)?;
         }
         factors.get(&anchor_day).cloned().ok_or(Error::Evidence)?
     } else {
@@ -845,7 +579,7 @@ fn normalize(
             }
         };
         // 民用日期查询可返回 UTC 窗口两端外的整个交易日；原响应保留，域值仍逐行验证。
-        if sdk_cache.is_none() && (end <= request.start || start >= request.end) {
+        if end <= request.start || start >= request.end {
             continue;
         }
         if start < request.start || end > request.end || end > now {
@@ -909,24 +643,17 @@ fn normalize(
                 .map_err(|_| Error::Calendar)?;
         }
     }
-    let factors = if sdk_cache.is_some() {
-        factors
-    } else {
-        used_factors
-    };
-    let (key, cache_hit) = sdk_cache.unwrap_or_default();
     let factor_basis = (request.adjustment != Adjustment::None).then(|| json!({
         "instrument_id":request.instrument.to_string(),
         "anchor":request.anchor.map(|d|json!({"schema_version":1,"value":d.to_string()})),
         "anchor_factor":anchor.normalized().to_string(),
-        "factors":factors.iter().map(|(d,n)| (d.to_string(), n.normalized().to_string())).collect::<BTreeMap<_,_>>()
+        "factors":used_factors.iter().map(|(d,n)| (d.to_string(), n.normalized().to_string())).collect::<BTreeMap<_,_>>()
     }));
-    http::success(
+    checked(
         deadline,
         DailyResult {
             bars,
             evidence,
-            cache_key: key,
             factor_basis,
             normalized_daily_fingerprint: daily_digest
                 .finalize()
@@ -934,7 +661,6 @@ fn normalize(
                 .map(|b| format!("{b:02x}"))
                 .collect(),
             identical_duplicates: duplicates,
-            cache_hit,
         },
     )
 }

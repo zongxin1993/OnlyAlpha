@@ -126,6 +126,108 @@ impl Fixture {
 }
 
 #[test]
+fn command_budget_applies_to_the_requested_journal_prefix() {
+    let mut fixture = Fixture::new();
+    let original = fixture.fresh();
+    let broker = &mut fixture.broker;
+    let journal = &fixture.journal;
+    let empty = broker.journal_prefix(journal, Some(0)).unwrap();
+    assert!(broker.commands_at(journal, &empty, 0).unwrap().is_empty());
+    let intent = broker.journal_prefix(journal, Some(1)).unwrap();
+    assert_eq!(
+        broker.commands_at(journal, &intent, 1).unwrap(),
+        vec![(fixture.command.clone(), None)]
+    );
+    let current = broker.journal_prefix(journal, None).unwrap();
+    assert_eq!(
+        broker
+            .commands_at(journal, &current, 0)
+            .unwrap_err()
+            .to_string(),
+        "BROKER_COMMAND_LIMIT"
+    );
+    assert_eq!(
+        broker.commands_at(journal, &current, 1).unwrap(),
+        vec![(fixture.command, Some(original.observation().sequence()))]
+    );
+}
+
+#[test]
+fn venue_order_is_visible_only_after_its_first_confirmed_fact() {
+    let mut f = Fixture::new();
+    let _issued = f.fresh();
+    let before = f.broker.journal_prefix(&f.journal, None).unwrap();
+    let fact = Fact::decode(&json!({
+        "scope":f.command.scope().record(),"session":"stream","update_id":"accepted",
+        "source_sequence":1,"ts_event":1,"ts_init":2,"correlation":"feed","causation":"feed",
+        "quality":[],"kind":"ACCEPTED","payload":{"order":f.command.order(),"venue":"venue-71"}
+    }))
+    .unwrap();
+    f.broker
+        .ingest(&mut f.journal, std::slice::from_ref(&fact))
+        .unwrap();
+    let after = f.broker.journal_prefix(&f.journal, None).unwrap();
+    f.broker.ingest(&mut f.journal, &[fact]).unwrap();
+    let reopened = Broker::recover(f.command.scope().clone(), &f.journal, 4).unwrap();
+    assert_eq!(
+        reopened.venue_order_at(&before, f.command.order()).unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened.venue_order_at(&after, f.command.order()).unwrap(),
+        Some("venue-71")
+    );
+    assert_eq!(reopened.venue_order_at(&after, "other").unwrap(), None);
+}
+
+#[test]
+fn external_batch_overflow_commits_only_a_verified_prefix_and_blocks_new_submissions() {
+    let mut f = Fixture::new();
+    let scope = f.command.scope().clone();
+    f.broker = Broker::recover(scope.clone(), &f.journal, 1).unwrap();
+    f.broker.set_connection(Connection::Ready);
+    f.broker.set_health(true, true, true);
+    let evidence = ExternalFactEvidence::new("e".repeat(64), vec![(1, "b".repeat(64))]).unwrap();
+    let message = |id, state| {
+        Fact::decode(
+            &json!({"scope":scope.record(),"session":"stream","update_id":id,
+        "source_sequence":1,"ts_event":1,"ts_init":1,"correlation":"feed","causation":"feed",
+        "quality":[],"kind":"CONNECTION","payload":{"state":state}}),
+        )
+        .unwrap()
+    };
+    let a = message("1", "CONNECTED");
+    let b = message("2", "READY");
+    assert_eq!(
+        f.broker
+            .ingest_external_prefix(&mut f.journal, &[a.clone(), b.clone()], &evidence)
+            .unwrap_err()
+            .to_string(),
+        "BROKER_INBOUND_OVERFLOW"
+    );
+    let mut reopened = Broker::recover(scope.clone(), &f.journal, 1).unwrap();
+    assert_eq!(reopened.pending(), std::slice::from_ref(&a));
+    assert_eq!(
+        reopened.external_fact_evidence(&a).unwrap().receipts(),
+        evidence.receipts()
+    );
+    reopened.set_connection(Connection::Ready);
+    reopened.set_health(true, true, true);
+    f.broker = reopened;
+    assert!(matches!(f.begin(), Err(error) if error.to_string()=="BROKER_NOT_READY"));
+    let mut other = JournalFixture::default();
+    let mut broker = Broker::recover(scope.clone(), &other, 1).unwrap();
+    assert_eq!(
+        broker
+            .ingest_external_prefix(&mut other, &[a, b, message("2", "FAILED")], &evidence)
+            .unwrap_err()
+            .to_string(),
+        "BROKER_FACT_CONFLICT"
+    );
+    assert!(broker.pending().is_empty());
+}
+
+#[test]
 fn own_unknown_permits_one_fresh_send_and_one_confirmed_result() {
     let mut fixture = Fixture::new();
     let fresh = fixture.fresh();

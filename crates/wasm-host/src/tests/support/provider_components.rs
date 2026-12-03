@@ -1,6 +1,6 @@
 //! In-memory WAT guests. Canonical layouts and names come from the published v3 WIT.
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fmt::Write, path::Path};
+use std::{fmt::Write, path::Path};
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
 use wit_parser::{
     Function, Int, ManglingAndAbi, Resolve, ResourceIntrinsic, SizeAlign, SourceMap, Type,
@@ -20,42 +20,8 @@ pub(super) use stream_wat::{
     ORDERS_PATH, ORDERS_ROUTE, PollBehavior, TOPIC, TRACKED_ORDER, TRACKED_ORDERS, TRACKED_READS,
     TRACKED_TRADES, UPDATE,
 };
-const VERIFIER: &str = r#"
-package onlyalpha:provider@1.0.0;
-
-interface integration-verifier {
-    use broker.{command, environment, journal-prefix, discovery, replay-batch, observed-facts,
-        scope, active-subscription, read-request, observed-read, synchronization-input,
-        synchronization-observation};
-    use authority.{method, response, receipt, stream-frame};
-    record wire-request {
-        method: method, route: string, host: string, port: u16, path: string, query: string,
-        body: list<u8>,
-    }
-    record trade-semantics {
-        original: command, target: option<command>, venue-order: option<string>,
-        venue-account: u64, environment: environment,
-    }
-    enum response-proof { received, rejected }
-    record recorded-http { request: wire-request, response: response, receipt: receipt }
-    record recorded-frame {
-        subscription: active-subscription, journal: journal-prefix, frame: stream-frame,
-        receipt: receipt,
-    }
-    check-request: func(wire: wire-request, expected: trade-semantics) -> option<trade-semantics>;
-    check-response: func(wire: wire-request, expected: trade-semantics, raw: response)
-        -> option<response-proof>;
-    check-discovery: func(expected: command, journal: journal-prefix, observations: list<recorded-http>)
-        -> option<discovery>;
-    check-replay: func(batch: replay-batch, frames: list<recorded-frame>, requests: list<recorded-http>)
-        -> option<observed-facts>;
-    check-ingress: func(scope: scope, frames: list<recorded-frame>) -> option<observed-facts>;
-    check-read: func(scope: scope, request: read-request, observations: list<recorded-http>)
-        -> option<observed-read>;
-    check-synchronization: func(input: synchronization-input, observations: list<recorded-http>)
-        -> option<synchronization-observation>;
-}
-"#;
+const BROKER_VERIFIER_WIT: &str =
+    include_str!("../../../../../contracts/wasm/v3/broker-verifier.wit");
 
 pub(super) const PUBLIC_BODY: &str = "account=7&client=runtime-CLIENT-000001&symbol=600000.XSHG&side=BUY&quantity=4&type=LIMIT&price=10.00&tif=DAY";
 pub(super) const VENUE_RESPONSE: &[u8] = b"accepted:runtime-CLIENT-000001";
@@ -114,7 +80,7 @@ fn contract() -> (Resolve, wit_parser::PackageId) {
             include_str!("../../../../../contracts/wasm/v3/source.wit"),
         ),
         ("source-verifier.wit", SOURCE_VERIFIER_WIT),
-        ("integration-verifier.wit", VERIFIER),
+        ("broker-verifier.wit", BROKER_VERIFIER_WIT),
     ] {
         sources.push(Path::new(name), source);
     }
@@ -133,14 +99,6 @@ fn flats(types: &[WasmType]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn wasm_type(ty: &WasmType) -> &'static str {
-    match ty {
-        WasmType::I32 | WasmType::Pointer | WasmType::Length => "i32",
-        WasmType::I64 | WasmType::PointerOrI64 => "i64",
-        other => panic!("unexpected fixture ABI {other:?}"),
-    }
 }
 
 fn core_function(out: &mut String, resolve: &Resolve, func: &Function, name: &str, body: &str) {
@@ -495,9 +453,6 @@ fn build_broker(route: &str, body: &str, poll: Option<PollBehavior>, tracked: bo
     let (outcome_off, outcome_ty) = image.field(claim, "outcome");
     let (received, receipt) = image.case(outcome_ty, "received");
     let receipt_addr = claim_addr + outcome_off + received;
-    let (sequence_off, _) = image.field(receipt, "sequence");
-    let (sha_off, _) = image.field(receipt, "sha256");
-
     let start_sig = resolve.wasm_signature(ABI.export_variant(), start_func);
     assert!(start_sig.indirect_params);
     let start_fields = image
@@ -505,22 +460,18 @@ fn build_broker(route: &str, body: &str, poll: Option<PollBehavior>, tracked: bo
         .field_offsets(start_func.params.iter().map(|p| &p.ty));
     let original = start_fields[1].0.size_wasm32();
     let start_grant = start_fields[2].0.size_wasm32();
-    let step_sig = resolve.wasm_signature(ABI.export_variant(), step);
-    assert!(!step_sig.indirect_params, "{step_sig:?}");
-    let local = |index: usize, ty: &str| {
-        let from = wasm_type(&step_sig.params[index]);
-        match (from, ty) {
-            ("i64", "i32") => format!("(i32.wrap_i64 (local.get {index}))"),
-            ("i32", "i64") => format!("(i64.extend_i32_u (local.get {index}))"),
-            _ => format!("(local.get {index})"),
-        }
-    };
-    let request_id = local(2, "i32");
-    let receipt_sequence = local(3, "i64");
-    let receipt_start = local(4, "i32");
-    let receipt_length = local(5, "i32");
-    let stage = local(1, "i32");
-    let step_grant = local(step_sig.params.len() - 1, "i32");
+    let args = stream_wat::StepArgs::new(&image, step);
+    let operation = &args.operation;
+    let request_id = &args.request_id;
+    let stage = &args.stage;
+    let step_grant = &args.grant;
+    let copy_receipt = args.copy_receipt(receipt_addr, image.size(receipt));
+    let reconcile = &broker.functions["[method]broker-session.start-reconcile"];
+    let fields = image
+        .layout
+        .field_offsets(reconcile.params.iter().map(|p| &p.ty));
+    let reconcile_command = fields[1].0.size_wasm32();
+    let reconcile_grant = fields.last().unwrap().0.size_wasm32();
     let restore_func = &broker.functions["[method]broker-session.restore-observations"];
     assert!(
         resolve
@@ -554,8 +505,8 @@ fn build_broker(route: &str, body: &str, poll: Option<PollBehavior>, tracked: bo
         broker,
         &trade_semantics()["original"],
         command_addr,
-        original,
-        start_grant,
+        reconcile_command,
+        reconcile_grant,
         restored,
     );
     let read = poll.map(|behavior| {
@@ -567,21 +518,16 @@ fn build_broker(route: &str, body: &str, poll: Option<PollBehavior>, tracked: bo
     });
     let finished_body = format!(
         r#"
-        (if (i32.ne (local.get 0) (i32.const 82)) (then unreachable))
+        (if (i32.ne {operation} (i32.const 82)) (then unreachable))
         (call $broker-submit-drop {step_grant})
         (if (i32.eq {stage} (i32.const 0)) (then (return (i32.const {transport}))))
         (if (i32.ne {request_id} (i32.const 23)) (then unreachable))
         (if (i32.eq {stage} (i32.const 1)) (then (return (i32.const {record}))))
         (memory.copy (i32.const {destination}) (i32.const {command_addr}) (i32.const {command_size}))
-        (i64.store (i32.const {sequence}) {receipt_sequence})
-        (i32.store (i32.const {sha}) {receipt_start})
-        (i32.store (i32.const {sha_len}) {receipt_length})
+        {copy_receipt}
         (i32.const {finished})
     "#,
-        destination = claim_addr + command_off,
-        sequence = receipt_addr + sequence_off,
-        sha = receipt_addr + sha_off,
-        sha_len = receipt_addr + sha_off + 4
+        destination = claim_addr + command_off
     );
 
     for func in broker.functions.values() {
@@ -639,7 +585,7 @@ fn build_broker(route: &str, body: &str, poll: Option<PollBehavior>, tracked: bo
                 r#"
                 (call $broker-reconcile-drop {step_grant})
                 {reconcile_sync}
-                (if (i32.ne (local.get 0) (i32.const 83)) (then unreachable))
+                (if (i32.ne {operation} (i32.const 83)) (then unreachable))
                 {step_discovery}
                 (if (result i32) (i32.eqz {stage})
                     (then (i32.const {reconciliation}))
@@ -687,71 +633,6 @@ fn build_broker(route: &str, body: &str, poll: Option<PollBehavior>, tracked: bo
         .unwrap()
 }
 
-fn component_type(
-    resolve: &Resolve,
-    ty: Type,
-    declared: &mut BTreeSet<usize>,
-    out: &mut String,
-) -> String {
-    match ty {
-        Type::Bool => "bool".into(),
-        Type::U8 => "u8".into(),
-        Type::U16 => "u16".into(),
-        Type::U32 => "u32".into(),
-        Type::U64 => "u64".into(),
-        Type::S64 => "s64".into(),
-        Type::String => "string".into(),
-        Type::Id(id) => {
-            let mut nested = |ty| component_type(resolve, ty, declared, out);
-            let definition = &resolve.types[id];
-            let shape = match &definition.kind {
-                TypeDefKind::Type(ty) => return nested(*ty),
-                TypeDefKind::List(ty) => return format!("(list {})", nested(*ty)),
-                TypeDefKind::Option(ty) => return format!("(option {})", nested(*ty)),
-                TypeDefKind::Tuple(tuple) => {
-                    let items = tuple.types.iter().map(|ty| nested(*ty)).collect::<Vec<_>>();
-                    return format!("(tuple {})", items.join(" "));
-                }
-                TypeDefKind::Record(record) => {
-                    let fields = record
-                        .fields
-                        .iter()
-                        .map(|field| format!("(field {:?} {})", field.name, nested(field.ty)))
-                        .collect::<Vec<_>>();
-                    format!("(record {})", fields.join(" "))
-                }
-                TypeDefKind::Variant(variant) => {
-                    let cases = variant
-                        .cases
-                        .iter()
-                        .map(|case| match case.ty {
-                            Some(ty) => format!("(case {:?} {})", case.name, nested(ty)),
-                            None => format!("(case {:?})", case.name),
-                        })
-                        .collect::<Vec<_>>();
-                    format!("(variant {})", cases.join(" "))
-                }
-                TypeDefKind::Enum(enumeration) => {
-                    let cases = enumeration
-                        .cases
-                        .iter()
-                        .map(|case| format!("{:?}", case.name))
-                        .collect::<Vec<_>>();
-                    format!("(enum {})", cases.join(" "))
-                }
-                other => panic!("unexpected verifier component type {other:?}"),
-            };
-            let index = id.index();
-            if declared.insert(index) {
-                let name = definition.name.as_deref().unwrap();
-                writeln!(out, "(type $raw-{index} {shape})\n(export $type-{index} {name:?} (type $raw-{index}))").unwrap();
-            }
-            format!("$type-{index}")
-        }
-        other => panic!("unexpected verifier component primitive {other:?}"),
-    }
-}
-
 fn trade_semantics() -> Value {
     json!({
         "original": {
@@ -781,8 +662,12 @@ pub(super) fn verifier() -> Vec<u8> {
 
 pub(super) fn build_verifier(tracked: bool) -> Vec<u8> {
     let (resolve, package) = contract();
-    let interface =
-        &resolve.interfaces[resolve.packages[package].interfaces["integration-verifier"]];
+    let world = resolve.packages[package].worlds["broker-verifier"];
+    let (key, item) = resolve.worlds[world].exports.iter().next().unwrap();
+    let WorldItem::Interface { id, .. } = item else {
+        unreachable!()
+    };
+    let interface = &resolve.interfaces[*id];
     let request = &interface.functions["check-request"];
     let response = &interface.functions["check-response"];
     let replay = &interface.functions["check-replay"];
@@ -854,7 +739,9 @@ pub(super) fn build_verifier(tracked: bool) -> Vec<u8> {
               (then (return (i32.const 0))))
         "#, length_offset = offset + 4).unwrap();
     }
-    let mut core = memory("memory", "realloc");
+    let memory_name = resolve.wasm_export_name(ABI, WasmExport::Memory);
+    let realloc_name = resolve.wasm_export_name(ABI, WasmExport::Realloc);
+    let mut core = memory(&memory_name, &realloc_name);
     writeln!(
         core,
         r#"
@@ -897,7 +784,6 @@ pub(super) fn build_verifier(tracked: bool) -> Vec<u8> {
         raw_start = raw_addr + raw,
         raw_length = raw_addr + raw + 4
     );
-    let mut declared = BTreeSet::new();
     let replay_body = format!(
         r#"
         {verified_observations}
@@ -909,8 +795,6 @@ pub(super) fn build_verifier(tracked: bool) -> Vec<u8> {
         frames = replay_fields[1].0.size_wasm32() + 4,
         http = replay_fields[2].0.size_wasm32() + 4
     );
-    let mut types = String::new();
-    let mut functions = String::new();
     for f in interface.functions.values() {
         let name = &f.name;
         let body = match name.as_str() {
@@ -927,26 +811,39 @@ pub(super) fn build_verifier(tracked: bool) -> Vec<u8> {
         if matches!(name.as_str(), "check-request" | "check-response") {
             assert!(sig.indirect_params);
         }
-        core_function(&mut core, &resolve, f, name, body);
-        write!(functions, "(func $fn-{name}").unwrap();
-        for parameter in &f.params {
-            let ty = component_type(&resolve, parameter.ty, &mut declared, &mut types);
-            write!(functions, " (param {:?} {ty})", parameter.name).unwrap();
-        }
-        let result = component_type(&resolve, f.result.unwrap(), &mut declared, &mut types);
-        writeln!(functions, " (result {result}) (canon lift (core func $core {name:?}) (memory $memory) (realloc $realloc)))").unwrap();
-        writeln!(functions, "(export {name:?} (func $fn-{name}))").unwrap();
+        let export = |kind| {
+            resolve.wasm_export_name(
+                ABI,
+                WasmExport::Func {
+                    interface: Some(key),
+                    func: f,
+                    kind,
+                },
+            )
+        };
+        core_function(
+            &mut core,
+            &resolve,
+            f,
+            &export(WasmExportKind::Normal),
+            body,
+        );
+        let post = export(WasmExportKind::PostReturn);
+        writeln!(
+            core,
+            "(func (export {post:?}) (param {}))",
+            flats(&sig.results)
+        )
+        .unwrap();
     }
-    wat::parse_str(format!(
-        r#"
-      (component
-        (core module $impl {core})
-        (core instance $core (instantiate $impl))
-        (alias core export $core "memory" (core memory $memory))
-        (alias core export $core "realloc" (core func $realloc))
-        {types}
-        {functions})
-    "#
-    ))
-    .unwrap()
+    let initialize = resolve.wasm_export_name(ABI, WasmExport::Initialize);
+    let mut module =
+        wat::parse_str(format!("(module {core} (func (export {initialize:?})))")).unwrap();
+    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, true).unwrap();
+    ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap()
 }

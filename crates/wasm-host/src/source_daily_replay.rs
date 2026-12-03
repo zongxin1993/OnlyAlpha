@@ -1,20 +1,23 @@
 //! Frozen input ownership and independent verification for historical daily replay.
 use super::{
     Configuration, DailyObservation, DailyQuery, DailyResult, DayHistory, Declaration, IoBudget,
-    Receipt, Result, SourceInstallation, SourceProfile, WasmSourceSession, guest_failure, instant,
-    market_facts, sha256_hex, source_failure, wit,
+    Receipt, Result, SourceInstallation, SourceProfile, SourceVerifierWorld, WasmSourceSession,
+    guest_failure, instant, market_facts, sha256_hex, source_failure, wit,
 };
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, time::OnlyTradingDay};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Obtained by the caller from the original capture, independently of the replay reader.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct DailyEvidenceBinding {
     pub declaration: Declaration,
     pub configuration: Configuration,
     pub profile: SourceProfile,
     pub artifact_sha256: String,
-    pub verifier_sha256: Option<String>,
+    pub verifier_artifacts: BTreeMap<SourceVerifierWorld, String>,
     /// Fingerprint of the loaded route table, including endpoints and versioned credential slots.
     pub routes_sha256: String,
     pub host_version: String,
@@ -103,6 +106,15 @@ fn check_request(installation: &SourceInstallation, request: &DayHistory) -> Res
     };
     let instrument: OnlyInstrumentId = request.instrument.parse().map_err(|_| invalid())?;
     if instrument.venue().value() != config.venue
+        || instrument.to_string() != request.instrument
+        || request.calendar.venue != config.venue
+        || request.calendar.timezone != "Asia/Shanghai"
+        || request.currency.code != "CNY"
+        || request.currency.kind != "FIAT"
+        || request.currency.precision > 18
+        || request.price_precision > 18
+        || request.quantity_precision > 18
+        || request.asset == wit::DayAsset::Etf && config.adjustment != wit::Adjustment::Raw
         || !matches!(&request.semantic.formation, wit::Formation::Day(day) if !day.trim().is_empty())
         || request.semantic.price != wit::PriceKind::Trade
         || request.semantic.adjustment != config.adjustment
@@ -142,7 +154,12 @@ impl WasmSourceSession {
                 configuration: installation.configuration.clone(),
                 profile: installation.profile.clone(),
                 artifact_sha256: installation.artifact_sha256.clone(),
-                verifier_sha256: installation.verifier_sha256.clone(),
+                verifier_artifacts: self
+                    .definition
+                    .verifiers
+                    .iter()
+                    .map(|(&world, artifact)| (world, artifact.artifact().to_owned()))
+                    .collect(),
                 routes_sha256: installation.routes.fingerprint(),
                 host_version: crate::HOST_RUNTIME_VERSION.into(),
                 resource_budget: self.definition.budget,
@@ -163,8 +180,8 @@ impl WasmSourceSession {
         check_request(installation, request)?;
         self.definition.lease.with_current(|| {
             let verifier = self
-                .verifier
-                .as_mut()
+                .verifiers
+                .get_mut(&SourceVerifierWorld::Daily)
                 .ok_or_else(|| source_failure("WASM_SOURCE_VERIFIER_REQUIRED"))?;
             let expected = verifier.day_queries(&installation.configuration, request)?;
             let budget = installation.io_budget;
@@ -210,12 +227,19 @@ impl WasmSourceSession {
         evidence: &mut impl DailyEvidence,
     ) -> Result<DailyResult> {
         instant(at)?;
-        let current = self.bind_daily_evidence(
+        let mut current = self.bind_daily_evidence(
             request,
             &binding.data_version,
             &binding.batch_id,
             &binding.confirmation,
         )?;
+        // The replay policy belongs to the reader. All evidence uses the original
+        // binding, including the capture policy frozen by the recording session.
+        if let (Configuration::HistoricalDay(active), Configuration::HistoricalDay(original)) =
+            (&mut current.configuration, &binding.configuration)
+        {
+            active.history_policy = original.history_policy;
+        }
         if *binding != current {
             return Err(invalid());
         }
@@ -228,8 +252,8 @@ impl WasmSourceSession {
         let at = at.to_owned();
         self.definition.lease.with_current(|| {
             let verifier = self
-                .verifier
-                .as_mut()
+                .verifiers
+                .get_mut(&SourceVerifierWorld::Daily)
                 .ok_or_else(|| source_failure("WASM_SOURCE_VERIFIER_REQUIRED"))?;
             let expected =
                 verifier.replay_day(&installation.configuration, request, &originals, &at)?;
@@ -244,6 +268,19 @@ impl WasmSourceSession {
                 || !queries.contains(&expected.bar_query)
                 || !crate::is_valid_sha256_hex(&expected.normalized_fingerprint)
                 || expected.security.display.instrument != request.instrument
+                || expected.security.price_precision != request.price_precision
+                || expected.security.quantity_precision != request.quantity_precision
+                || expected.security.currency != request.currency.code
+                || expected.security.asset
+                    != match request.asset {
+                        wit::DayAsset::Equity => "EQUITY",
+                        wit::DayAsset::Etf => "ETF",
+                    }
+                || expected.trading_calendar.id != request.calendar.id
+                || expected.trading_calendar.venue != request.calendar.venue
+                || expected.trading_calendar.version != request.calendar.version
+                || expected.trading_calendar.profile != request.calendar.profile
+                || expected.trading_calendar.sessions != request.calendar.sessions
             {
                 return Err(invalid());
             }

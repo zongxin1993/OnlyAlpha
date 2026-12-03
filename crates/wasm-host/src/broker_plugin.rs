@@ -25,8 +25,12 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use wasmtime::component::{Resource, ResourceAny};
 
+pub use crate::observation_codec::BrokerObservationReader;
 pub use wit::{ActiveSubscription, ReadRequest, ReadResult};
-pub use wit::{Configuration, Declaration, Environment};
+pub use wit::{
+    Capability, Configuration, Connection, Currency, Declaration, Environment, RuntimeKind,
+    Scope as BrokerScope,
+};
 #[path = "broker_read.rs"]
 mod read;
 #[path = "broker_recovery.rs"]
@@ -232,6 +236,14 @@ pub struct WasmBrokerSession {
 }
 
 impl WasmBrokerSession {
+    pub fn observation_reader(&self) -> BrokerObservationReader {
+        BrokerObservationReader {
+            routes: self.definition.installation.routes.clone(),
+            installation: self.definition.fingerprint.clone(),
+            dispatch: self.definition.binding.clone(),
+        }
+    }
+
     pub fn scope(&self) -> &Scope {
         &self.definition.scope
     }
@@ -338,6 +350,8 @@ pub struct CheckedTrade<'a> {
     request: &'a HttpRequest,
     original: &'a DispatchObservation,
     credential_version: &'a str,
+    configuration: &'a Configuration,
+    artifact_sha256: &'a str,
 }
 
 impl CheckedTrade<'_> {
@@ -349,6 +363,12 @@ impl CheckedTrade<'_> {
     }
     pub fn credential_version(&self) -> &str {
         self.credential_version
+    }
+    pub fn configuration(&self) -> &Configuration {
+        self.configuration
+    }
+    pub fn artifact_sha256(&self) -> &str {
+        self.artifact_sha256
     }
 }
 
@@ -449,7 +469,7 @@ pub enum BrokerObservationBody {
 }
 
 impl BrokerObservation {
-    fn hash(&self) -> String {
+    pub(crate) fn hash(&self) -> String {
         let body = match &self.body {
             BrokerObservationBody::Http { request, response } => json!({
                 "request": {"verb": method(request.method()), "route": request.route().key,
@@ -569,7 +589,13 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                 }
                 (
                     Some(project_command(&target)?),
-                    local["venue"].as_str().map(str::to_owned),
+                    Some(
+                        local["venue"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .ok_or_else(|| failure("WASM_BROKER_CANCEL_TARGET"))?
+                            .to_owned(),
+                    ),
                 )
             }
         };
@@ -618,6 +644,9 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                         self.session.resource,
                         &original,
                         target,
+                        venue_order
+                            .as_deref()
+                            .ok_or_else(|| failure("WASM_BROKER_CANCEL_TARGET"))?,
                         Resource::<BrokerCancel>::new_borrow(grant),
                     ),
                     None => interface.broker_session().call_start_submit(
@@ -851,6 +880,8 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WriteOperation<'
                                                     request: http,
                                                     original: &verified,
                                                     credential_version: credential,
+                                                    configuration: &installation.configuration,
+                                                    artifact_sha256: &installation.artifact_sha256,
                                                 },
                                                 prepared,
                                                 deadline,
@@ -900,6 +931,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WriteOperation<'
                     let proof = self.verifier.response(&http, &expected, &raw)?;
                     recorded = Some((confirmed_id, receipt.clone(), proof));
                     next = wit::StepInput::Recorded(wit::ConfirmedObservation {
+                        context: None,
                         request_id: id,
                         receipt,
                     });
@@ -1225,6 +1257,51 @@ fn scope(value: &wit::Scope) -> Result<Scope> {
         "account": value.account, "generation": value.generation,
         "runtime_kind": match value.runtime_kind { wit::RuntimeKind::Backtest => "BACKTEST", wit::RuntimeKind::Sim => "SIM", wit::RuntimeKind::Live => "LIVE" },
     })).map_err(broker_error)
+}
+
+fn read_context(
+    broker: &mut Broker,
+    journal: &impl Journal,
+    prefix: &JournalPrefix,
+    needs_commands: bool,
+    stream: Option<(u32, ActiveSubscription)>,
+    limit: usize,
+) -> Result<wit::ReadContext> {
+    let mut commands = Vec::new();
+    if needs_commands {
+        for (original, dispatched_sequence) in broker
+            .commands_at(journal, prefix, limit)
+            .map_err(broker_error)?
+        {
+            commands.push(project_journal_command(
+                broker,
+                prefix,
+                &original,
+                dispatched_sequence,
+            )?);
+        }
+    }
+    Ok(wit::ReadContext {
+        journal: recovery::prefix_wit(prefix),
+        commands,
+        stream,
+    })
+}
+
+fn project_journal_command(
+    broker: &Broker,
+    prefix: &JournalPrefix,
+    command: &BrokerCommand,
+    dispatched_sequence: Option<u64>,
+) -> Result<wit::JournalCommand> {
+    Ok(wit::JournalCommand {
+        original: project_command(command)?,
+        dispatched_sequence,
+        venue_order: broker
+            .venue_order_at(prefix, command.order())
+            .map_err(broker_error)?
+            .map(str::to_owned),
+    })
 }
 
 fn project_command(command: &BrokerCommand) -> Result<wit::Command> {

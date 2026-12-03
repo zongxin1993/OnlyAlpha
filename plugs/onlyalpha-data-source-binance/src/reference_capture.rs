@@ -36,7 +36,7 @@ fn json_error(error: JsonError) -> &'static str {
         _ => "BINANCE_REFERENCE_JSON_INVALID",
     }
 }
-pub(crate) fn read_json(bytes: &[u8]) -> Result<Value> {
+pub fn read_json(bytes: &[u8]) -> Result<Value> {
     let limits = JsonLimits {
         max_nodes: bytes.len(),
         max_object_members: bytes.len(),
@@ -204,5 +204,30 @@ impl ReferenceCapture {
             manifest,
             evidence: raw.iter().map(|v| v.to_vec()).collect(),
         })
+    }
+}
+
+/// 可由消费方按 SHA-256 和资源身份重新加载的完整 Reference 文档。
+pub fn resource_document(reference: &Reference) -> Result<(String, Vec<u8>)> {
+    use onlyalpha_market_crypto::reference::Kind;
+    let (id, provider) = match reference.kind() {
+        Kind::Spot => ("BINANCE_SPOT", "onlyalpha-plugin-binance-spot/reference@2"),
+        Kind::Public => (
+            "BINANCE_USDM_PUBLIC",
+            "onlyalpha-plugin-binance-usdm/reference@2",
+        ),
+        Kind::Account => ("BINANCE_USDM", "onlyalpha-plugin-binance-usdm/reference@2"),
+    };
+    let bytes = encode_record(&json!({
+        "schema_version":2, "resource_id":id, "provider_id":provider, "payload":reference.payload()
+    }))?;
+    Ok((id.into(), bytes))
+}
+
+pub use onlyalpha_market_crypto::reference::raw_sha256 as original_sha256;
+
+impl ReferenceCapture {
+    pub fn manifest_bytes(&self) -> Result<Vec<u8>> {
+        encode_record(&self.manifest)
     }
 }

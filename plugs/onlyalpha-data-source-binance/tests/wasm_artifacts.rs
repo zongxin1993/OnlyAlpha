@@ -1,0 +1,101 @@
+//! 用正式 Host 装入当次编译的三个工件，按固定原件及历史 golden 核对 Reference。
+use onlyalpha_data_source_binance::{
+    component_installation::{Artifact, install},
+    reference_capture::original_sha256,
+};
+use onlyalpha_wasm_host::{
+    ResourceBudget,
+    io::{IoBudget, Routes, TransportQueue},
+    manager::WasmPluginManager,
+    source_plugin::types::*,
+};
+use std::{env, fs, path::Path};
+#[path = "support/installation.rs"]
+mod installation;
+use installation::{bytes, declaration, spot_installation};
+#[test]
+fn spot_capture_binds_original_bytes_and_rejects_another_role() {
+    let dir =
+        env::var_os("ONLYALPHA_WASM_CORE_DIR").expect("provide this build's core Wasm directory");
+    let dir = Path::new(&dir);
+    let files = ["component", "lookup_verifier", "reference_verifier"].map(|n| bytes(dir, n));
+    let hashes = files.each_ref().map(|bytes| original_sha256(bytes));
+    let artifact = |index: usize| Artifact {
+        bytes: &files[index],
+        sha256: &hashes[index],
+    };
+    let manager = WasmPluginManager::new(ResourceBudget {
+        max_fuel_per_call: 100_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let installation = spot_installation(&hashes[0]);
+    let mut session = install(
+        &manager,
+        artifact(0),
+        artifact(1),
+        artifact(2),
+        installation,
+        None,
+    )
+    .unwrap();
+    let parts = [
+        (
+            ReferenceRole::SpotExchangeInfo,
+            "/api/v3/exchangeInfo",
+            include_bytes!("fixtures/spot-exchange.json").as_slice(),
+        ),
+        (
+            ReferenceRole::SpotExecutionRules,
+            "/api/v3/executionRules",
+            include_bytes!("fixtures/spot-execution.json").as_slice(),
+        ),
+    ];
+    let mut input = ReferenceInput {
+        scope: ReferenceScope::Spot(SpotReferenceScope {
+            environment: "SPOT_TESTNET".into(),
+            request: SpotCaptureRequest {
+                symbols: vec!["BTCUSDT".into(), "ETHUSDT".into()],
+                captured_at: "2026-09-01T08:00:01Z".into(),
+            },
+        }),
+        inputs: parts
+            .into_iter()
+            .map(|(role, path, raw)| ReferencePart {
+                role,
+                source_ref: path.into(),
+                request_parameters: vec![("symbols".into(), r#"["BTCUSDT","ETHUSDT"]"#.into())],
+                original_sha256: original_sha256(raw),
+                bytes: raw.into(),
+            })
+            .collect(),
+    };
+    let capture = session.normalize_reference(&input).unwrap();
+    assert_eq!(
+        capture.capture_fingerprint,
+        "f49853ae0a81ebcc8e1dca1c5f1ee682652f3cadbd13997fa78493855193173b"
+    );
+    let [doc] = capture.documents.as_slice() else {
+        panic!("expected one Spot reference")
+    };
+    let loaded = onlyalpha_market_crypto::reference::Reference::document(
+        &doc.bytes,
+        &doc.document_sha256,
+        &doc.id,
+    )
+    .unwrap();
+    assert_eq!(loaded.fingerprint(), doc.fingerprint);
+    input.inputs.swap(0, 1);
+    assert!(session.normalize_reference(&input).is_err());
+}
+#[path = "support/wasm_history.rs"]
+mod history;
+
+#[path = "support/wasm_bars.rs"]
+mod bars;
+#[path = "support/wasm_probe.rs"]
+mod probe;
+#[path = "support/wasm_spot_facts.rs"]
+mod spot_facts;
+#[path = "support/wasm_trade_gap.rs"]
+mod trade_gap;

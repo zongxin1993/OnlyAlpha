@@ -31,6 +31,18 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
         if !read::read_capability(&definition.capabilities, &input) {
             return Err(failure("WASM_BROKER_CAPABILITY"));
         }
+        let start_prefix = self
+            .broker
+            .journal_prefix(&self.journal, None)
+            .map_err(broker_error)?;
+        let start_context = read_context(
+            &mut self.broker,
+            &self.journal,
+            &start_prefix,
+            false,
+            None,
+            definition.budget.max_output_items,
+        )?;
         let interface = self.session.world.onlyalpha_provider_broker();
         let grant = self.session.instance.operation_authority()?;
         let resource = definition.lease.with_current(|| {
@@ -45,6 +57,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                             store,
                             self.session.resource,
                             &input,
+                            &start_context,
                             Resource::<BrokerRead>::new_borrow(grant),
                         )
                     })?
@@ -199,15 +212,18 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                             vec![RecordedFrame {
                                 subscription: subscription.clone(),
                                 journal: prefix_wit(&journal),
+                                commands: Vec::new(),
                                 frame,
                                 receipt: receipt.clone(),
                             }],
+                            &installation.configuration,
                             &wit::ObservedFacts {
                                 receipts: vec![receipt.clone()],
                                 facts: Vec::new(),
                             },
                         )?;
                     next = wit::StepInput::Recorded(wit::ConfirmedObservation {
+                        context: None,
                         request_id: id,
                         receipt,
                     });
@@ -294,6 +310,19 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
             return Err(failure("WASM_BROKER_SUBSCRIPTION_RELATION"));
         }
         let input = ReadRequest::Poll;
+        let start_prefix = self
+            .broker
+            .journal_prefix(&self.journal, None)
+            .map_err(broker_error)?;
+        let stream_context = Some((attachment.guest_id, subscription.clone()));
+        let start_context = read_context(
+            &mut self.broker,
+            &self.journal,
+            &start_prefix,
+            true,
+            stream_context.clone(),
+            definition.budget.max_output_items,
+        )?;
         let interface = self.session.world.onlyalpha_provider_broker();
         let grant = self.session.instance.operation_authority()?;
         let resource = definition.lease.with_current(|| {
@@ -305,6 +334,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                             store,
                             self.session.resource,
                             &input,
+                            &start_context,
                             Resource::<BrokerRead>::new_borrow(grant),
                         )
                     })?
@@ -408,17 +438,27 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                             })
                         })
                     })?;
+                    let frame_context = read_context(
+                        &mut self.broker,
+                        &self.journal,
+                        &prefix,
+                        true,
+                        stream_context.clone(),
+                        definition.budget.max_output_items,
+                    )?;
                     unreported.push((
                         prefix.clone(),
                         RecordedFrame {
                             subscription: subscription.clone(),
                             journal: prefix_wit(&prefix),
+                            commands: frame_context.commands.clone(),
                             frame,
                             receipt: receipt.clone(),
                         },
                     ));
                     recorded.push(receipt.clone());
                     next = wit::StepInput::Recorded(wit::ConfirmedObservation {
+                        context: Some(frame_context),
                         request_id: id,
                         receipt,
                     });
@@ -450,7 +490,12 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                         .verifier
                         .as_mut()
                         .ok_or_else(|| failure("WASM_BROKER_VERIFIER_REQUIRED"))?
-                        .ingress(installation.configuration.scope.clone(), frames, &observed)?;
+                        .ingress(
+                            installation.configuration.scope.clone(),
+                            frames,
+                            &installation.configuration,
+                            &observed,
+                        )?;
                     let facts = observed
                         .facts
                         .into_iter()
@@ -466,11 +511,16 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                                         &definition.scope,
                                         fact,
                                         &prefix,
+                                        definition.budget.max_output_items,
                                     )?;
                                 }
                                 if !facts.is_empty() {
                                     self.broker
-                                        .ingest_external(&mut self.journal, &facts, &evidence)
+                                        .ingest_external_prefix(
+                                            &mut self.journal,
+                                            &facts,
+                                            &evidence,
+                                        )
                                         .map_err(broker_error)?;
                                 }
                                 Ok(())
@@ -478,6 +528,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                         })
                     })?;
                     additions += facts.len();
+                    next = wit::StepInput::Next;
                 }
                 wit::Progress::Done(wit::OperationResult::Reading(wit::ObservedRead {
                     value: wit::ReadResult::Finished,
@@ -508,12 +559,15 @@ pub(super) fn verify_fact_prefix(
     scope: &Scope,
     fact: &Fact,
     prefix: &JournalPrefix,
+    limit: usize,
 ) -> Result<()> {
     if fact.scope() != *scope {
         return Err(failure("WASM_BROKER_INGRESS_SCOPE"));
     }
     if let Some(order) = fact.order() {
-        let commands = broker.commands_at(journal, prefix).map_err(broker_error)?;
+        let commands = broker
+            .commands_at(journal, prefix, limit)
+            .map_err(broker_error)?;
         if !commands.iter().any(|(command, position)| {
             command.order() == order
                 && command.operation() == Operation::Submit

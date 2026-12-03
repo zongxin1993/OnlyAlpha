@@ -16,14 +16,6 @@ pub(crate) enum PollBehavior {
     FinishWithoutReading,
 }
 
-fn local(sig: &[WasmType], index: usize, as_ty: &str) -> String {
-    match (wasm_type(&sig[index]), as_ty) {
-        ("i64", "i32") => format!("(i32.wrap_i64 (local.get {index}))"),
-        ("i32", "i64") => format!("(i64.extend_i32_u (local.get {index}))"),
-        _ => format!("(local.get {index})"),
-    }
-}
-
 fn record_type(image: &Image<'_>, wrapper: Type, cases: &[&str]) -> (usize, Type) {
     let mut offset = 0;
     let mut ty = wrapper;
@@ -42,24 +34,54 @@ fn list_item(image: &Image<'_>, list: Type) -> Type {
     *item
 }
 
-fn receipt_from_locals(image: &Image<'_>, receipt: Type, dest: usize, sig: &[WasmType]) -> String {
-    let (sequence, _) = image.field(receipt, "sequence");
-    let (sha, _) = image.field(receipt, "sha256");
-    let sequence = dest + sequence;
-    let sha = dest + sha;
-    let length = sha + 4;
-    let receipt_sequence = local(sig, 3, "i64");
-    let receipt_sha = local(sig, 4, "i32");
-    let receipt_len = local(sig, 5, "i32");
-    format!(
-        r#"
-        (i64.store (i32.const {sequence}) {receipt_sequence})
-        (i32.store (i32.const {sha}) {receipt_sha})
-        (i32.store (i32.const {length}) {receipt_len})
-    "#
-    )
+/// Canonical ABI layout of the indirectly passed broker operation arguments.
+pub(super) struct StepArgs {
+    pub operation: String,
+    pub stage: String,
+    pub request_id: String,
+    pub grant: String,
+    pub receipt: usize,
+    pub outcome: String,
 }
-
+fn load(offset: usize, opcode: &str) -> String {
+    format!("({opcode} offset={offset} (local.get 0))")
+}
+impl StepArgs {
+    pub(super) fn new(image: &Image<'_>, step: &Function) -> Self {
+        assert!(
+            image
+                .resolve
+                .wasm_signature(ABI.export_variant(), step)
+                .indirect_params
+        );
+        let fields = image
+            .layout
+            .field_offsets(step.params.iter().map(|p| &p.ty));
+        let input = fields[1].0.size_wasm32();
+        let ty = step.params[1].ty;
+        let (payload, recorded) = image.case(ty, "recorded");
+        let (_, transport) = image.case(ty, "transport");
+        let id = image.field(recorded, "request-id").0;
+        assert_eq!(id, image.field(transport, "id").0);
+        Self {
+            operation: load(fields[0].0.size_wasm32(), "i32.load"),
+            stage: load(input, "i32.load8_u"),
+            request_id: load(input + payload + id, "i32.load"),
+            grant: load(fields[2].0.size_wasm32(), "i32.load"),
+            receipt: input + payload + image.field(recorded, "receipt").0,
+            outcome: load(
+                input + payload + image.field(transport, "outcome").0,
+                "i32.load8_u",
+            ),
+        }
+    }
+    pub(super) fn copy_receipt(&self, dest: usize, size: usize) -> String {
+        format!(
+            "(memory.copy (i32.const {dest}) (i32.add (local.get 0) (i32.const {})) (i32.const {size}))",
+            self.receipt
+        )
+    }
+}
 fn singleton_receipts(image: &mut Image<'_>, list_header: usize, list_type: Type) -> (usize, Type) {
     let receipt = list_item(image, list_type);
     let body = image.reserve(
@@ -79,21 +101,25 @@ pub(super) fn read_guest(
 ) -> BTreeMap<&'static str, String> {
     let start = &broker.functions["[method]broker-session.start-read"];
     let start_sig = image.resolve.wasm_signature(ABI.export_variant(), start);
-    assert!(!start_sig.indirect_params);
-    let grant = start_sig.params.len() - 1;
+    assert!(start_sig.indirect_params);
+    let fields = image
+        .layout
+        .field_offsets(start.params.iter().map(|p| &p.ty));
+    let session = load(fields[0].0.size_wasm32(), "i32.load");
+    let request = load(fields[1].0.size_wasm32(), "i32.load8_u");
+    let grant = load(fields.last().unwrap().0.size_wasm32(), "i32.load");
     let start_body = format!(
         r#"
-        (if (i32.ne (local.get 0) (i32.const 81)) (then unreachable))
-        (call $broker-read-drop (local.get {grant}))
+        (if (i32.ne {session} (i32.const 81)) (then unreachable))
+        (call $broker-read-drop {grant})
         (global.set $reported (i32.const 0))
-        (i32.store (i32.const {own_operation}) (call $operation-new (local.get 1)))
+        (i32.store (i32.const {own_operation}) (call $operation-new {request}))
         (i32.const {started})
     "#
     );
 
     let step = &broker.functions["[method]operation.read-step"];
-    let sig = image.resolve.wasm_signature(ABI.export_variant(), step);
-    assert!(!sig.indirect_params);
+    let args = StepArgs::new(image, step);
     let ty = step.result.unwrap();
     let open = image.put(
         ty,
@@ -123,10 +149,11 @@ pub(super) fn read_guest(
     let (fact_receipts, list) = image.field(observed_facts, "receipts");
     image.sequence(facts + facts_base + fact_receipts, receipt, 1);
     assert_eq!(list_item(image, list), receipt_ty);
-    let write_receipt = receipt_from_locals(image, receipt_ty, receipt, &sig.params);
-    let stage = local(&sig.params, 1, "i32");
-    let id = local(&sig.params, 2, "i32");
-    let grant = local(&sig.params, sig.params.len() - 1, "i32");
+    let write_receipt = args.copy_receipt(receipt, image.size(receipt_ty));
+    let stage = &args.stage;
+    let id = &args.request_id;
+    let grant = &args.grant;
+    let operation = &args.operation;
     let first_poll = match behavior {
         PollBehavior::Receive => poll,
         PollBehavior::FinishWithoutReading => empty,
@@ -134,7 +161,7 @@ pub(super) fn read_guest(
     let step_body = format!(
         r#"
         (call $broker-read-drop {grant})
-        (if (i32.eq (local.get 0) (i32.const 9)) (then
+        (if (i32.eq {operation} (i32.const 9)) (then
           (if (i32.eqz {stage}) (then (return (i32.const {open}))))
           (if (i32.eq {stage} (i32.const 1)) (then
             (if (i32.eq {id} (i32.const 31)) (then (return (i32.const {ack}))))
@@ -142,10 +169,12 @@ pub(super) fn read_guest(
             unreachable))
           {write_receipt}
           (return (i32.const {complete}))))
-        (if (i32.ne (local.get 0) (i32.const 10)) (then unreachable))
+        (if (i32.ne {operation} (i32.const 10)) (then unreachable))
+        (if (global.get $reported) (then
+          (if {stage} (then unreachable))
+          (return (i32.const {complete}))))
         (if (i32.eqz {stage}) (then (return (i32.const {first_poll}))))
         (if (i32.eq {stage} (i32.const 1)) (then (return (i32.const {record_poll}))))
-        (if (global.get $reported) (then (return (i32.const {complete}))))
         {write_receipt}
         (global.set $reported (i32.const 1))
         (i32.const {facts})
@@ -173,22 +202,14 @@ pub(super) fn ingress_verifier(image: &mut Image<'_>, verify: &Function) -> Stri
     let (list, _) = image.field(facts, "receipts");
     let destination = accepted + base + list;
     let length = destination + 4;
-    let (ptr_expr, len_expr) = if signature.indirect_params {
-        let offset = image
-            .layout
-            .field_offsets(verify.params.iter().map(|p| &p.ty))[1]
-            .0
-            .size_wasm32();
-        (
-            format!("(i32.load offset={offset} (local.get 0))"),
-            format!("(i32.load offset={} (local.get 0))", offset + 4),
-        )
-    } else {
-        (
-            local(&signature.params, signature.params.len() - 2, "i32"),
-            local(&signature.params, signature.params.len() - 1, "i32"),
-        )
-    };
+    assert!(signature.indirect_params);
+    let frames = image
+        .layout
+        .field_offsets(verify.params.iter().map(|p| &p.ty))[1]
+        .0
+        .size_wasm32();
+    let ptr_expr = load(frames, "i32.load");
+    let len_expr = load(frames + 4, "i32.load");
     let ack_len = ACK.len();
     let update_len = UPDATE.len();
     let kind = frame + kind;
@@ -337,7 +358,7 @@ pub(super) fn synchronization_guest(
     let input_start = fields[1].0.size_wasm32();
     let grant = fields[2].0.size_wasm32();
     let step = &broker.functions["[method]operation.reconcile-step"];
-    let sig = image.resolve.wasm_signature(ABI.export_variant(), step);
+    let args = StepArgs::new(image, step);
     let ty = step.result.unwrap();
     let result = image.put(ty, &json!({"done":{"synchronized":sync_result(tracked)}}));
     let (proof, proof_ty) = record_type(image, ty, &["ok", "done", "synchronized"]);
@@ -353,8 +374,8 @@ pub(super) fn synchronization_guest(
         input_dest = layout.input,
         input_size = layout.input_size
     );
-    let stage = local(&sig.params, 1, "i32");
-    let id = local(&sig.params, 2, "i32");
+    let stage = &args.stage;
+    let id = &args.request_id;
     let reads = if tracked { TRACKED_READS } else { EMPTY_READS };
     let mut next = result;
     let mut steps = String::new();
@@ -367,12 +388,7 @@ pub(super) fn synchronization_guest(
             }}}}),
         );
         let record = image.put(ty, &json!({"record-observation":request_id}));
-        let save = receipt_from_locals(
-            image,
-            layout.receipt_type,
-            layout.receipts[index],
-            &sig.params,
-        );
+        let save = args.copy_receipt(layout.receipts[index], image.size(layout.receipt_type));
         writeln!(
             steps,
             r#"
@@ -384,9 +400,10 @@ pub(super) fn synchronization_guest(
         .unwrap();
         next = request;
     }
+    let operation = &args.operation;
     let step = format!(
         r#"
-        (if (i32.eq (local.get 0) (i32.const 84)) (then
+        (if (i32.eq {operation} (i32.const 84)) (then
           (if (i32.eqz {stage}) (then (return (i32.const {next}))))
           {steps}
           unreachable))
@@ -577,7 +594,7 @@ pub(super) fn discovery_guest(
     let (observations, _) = image.field(batch, "observations");
     let observation_count = batch_addr + observations + 4;
     let step = &broker.functions["[method]operation.reconcile-step"];
-    let sig = image.resolve.wasm_signature(ABI.export_variant(), step);
+    let args = StepArgs::new(image, step);
     let ty = step.result.unwrap();
     let first = discovery_output(
         image,
@@ -592,10 +609,10 @@ pub(super) fn discovery_guest(
         &json!({"done":{"discovered":discovery_result(original, false)}}),
     );
     let record = image.put(ty, &json!({"record-observation":24}));
-    let stage = local(&sig.params, 1, "i32");
-    let transport_response = local(&sig.params, 3, "i32");
-    let first_receipt = receipt_from_locals(image, first.receipt_ty, first.receipt, &sig.params);
-    let follow_receipt = receipt_from_locals(image, follow.receipt_ty, follow.receipt, &sig.params);
+    let stage = &args.stage;
+    let transport_response = &args.outcome;
+    let first_receipt = args.copy_receipt(first.receipt, image.size(first.receipt_ty));
+    let follow_receipt = args.copy_receipt(follow.receipt, image.size(follow.receipt_ty));
     let copy = |out: &DiscoveryOutput| {
         out.copy_inputs(&format!("(i32.const {command_addr})"), "(i32.const 128)")
     };
@@ -709,11 +726,25 @@ pub(super) fn discovery_replay_verifier(
     let row = list_item(image, verify.params[2].ty);
     let (raw, response_ty) = image.field(row, "response");
     let raw_count = raw + image.field(response_ty, "bytes").0 + 4;
+    let frame_row = list_item(image, verify.params[1].ty);
+    let (frame, frame_ty) = image.field(frame_row, "frame");
+    let (kind, _) = image.field(frame_ty, "kind");
+    let (bytes, _) = image.field(frame_ty, "bytes");
+    let update = image.bytes(UPDATE);
     let first_checks = exact_wire_payload(image, row, DISCOVERY_PATH, FIRST_DISCOVERY);
     let follow_checks = exact_wire_payload(image, row, DISCOVERY_PATH, FOLLOWUP_DISCOVERY);
     format!(
         r#"
         (local $row i32)
+        (if (i32.eq (i32.load offset={frames} (local.get 0)) (i32.const 1)) (then
+          (if (i32.load offset={count} (local.get 0)) (then (return (i32.const 0))))
+          (local.set $row (i32.load offset={frame_list} (local.get 0)))
+          (if (i32.load8_u offset={frame_kind} (local.get $row)) (then (return (i32.const 0))))
+          (if (i32.ne (i32.load offset={byte_count} (local.get $row)) (i32.const {update_len}))
+            (then (return (i32.const 0))))
+          (if (i32.eqz (call $equals (i32.load offset={byte_ptr} (local.get $row))
+                (i32.const {update}) (i32.const {update_len}))) (then (return (i32.const 0))))
+          (return (i32.const {restored}))))
         (if (i32.eq (i32.load offset={count} (local.get 0)) (i32.const 1)) (then
           (if (i32.load offset={frames} (local.get 0)) (then (return (i32.const 0))))
           (local.set $row (i32.load offset={observations} (local.get 0)))
@@ -722,6 +753,11 @@ pub(super) fn discovery_replay_verifier(
           {follow_checks}
           (return (i32.const {restored}))))
     "#,
+        frame_list = frames - 4,
+        frame_kind = frame + kind,
+        byte_ptr = frame + bytes,
+        byte_count = frame + bytes + 4,
+        update_len = UPDATE.len(),
         count = observations + 4,
         first_len = FIRST_DISCOVERY.len()
     )

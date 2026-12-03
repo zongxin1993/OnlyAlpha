@@ -203,6 +203,7 @@ interface broker {
     record journal-command {
         original: command,
         dispatched-sequence: option<u64>,
+        venue-order: option<string>,
     }
     record replay-batch {
         frozen: checkpoint,
@@ -222,6 +223,18 @@ interface broker {
         checkpoint: checkpoint,
         subscription: active-subscription,
         commands: list<journal-command>,
+    }
+    record read-context {
+        journal: journal-prefix,
+        commands: list<journal-command>,
+        %stream: option<tuple<u32, active-subscription>>,
+    }
+    record prior-fact { identity: string, fingerprint: sha256, accepted: bool }
+    record discovery-context {
+        journal: journal-prefix,
+        target: option<command>,
+        venue-order: option<string>,
+        prior: list<prior-fact>,
     }
     record account-proof { evidence: receipt, venue-account: u64, can-trade: bool, permissions: list<string> }
     record order-proof { evidence: receipt, view: order-view }
@@ -266,7 +279,7 @@ interface broker {
         local-state,
     }
     record observed-read { evidence: read-proof, value: read-result }
-    record confirmed-observation { request-id: request-id, receipt: receipt }
+    record confirmed-observation { request-id: request-id, receipt: receipt, context: option<read-context> }
     variant operation-result {
         reading(observed-read),
         sent(dispatch-claim),
@@ -289,10 +302,10 @@ interface broker {
     }
     resource broker-session {
         preflight: func(original: command) -> result<_, broker-error>;
-        start-read: func(input: read-request, grant: borrow<broker-read>) -> result<operation, broker-error>;
+        start-read: func(input: read-request, context: read-context, grant: borrow<broker-read>) -> result<operation, broker-error>;
         start-submit: func(original: command, grant: borrow<broker-submit>) -> result<operation, broker-error>;
-        start-cancel: func(cancel: command, target: command, grant: borrow<broker-cancel>) -> result<operation, broker-error>;
-        start-reconcile: func(original: command, grant: borrow<broker-reconcile>) -> result<operation, broker-error>;
+        start-cancel: func(cancel: command, target: command, venue-order: string, grant: borrow<broker-cancel>) -> result<operation, broker-error>;
+        start-reconcile: func(original: command, context: discovery-context, grant: borrow<broker-reconcile>) -> result<operation, broker-error>;
         start-synchronize: func(input: synchronization-input, grant: borrow<broker-reconcile>) -> result<operation, broker-error>;
         restore-observations: func(batch: replay-batch, grant: borrow<broker-reconcile>) -> result<observed-facts, broker-error>;
     }

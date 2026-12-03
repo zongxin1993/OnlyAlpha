@@ -10,7 +10,7 @@ use crate::{
 use std::sync::Arc;
 use wasmtime::{
     Store,
-    component::{ComponentType, Lift, Linker, Lower, TypedFunc},
+    component::{ComponentNamedList, ComponentType, Instance, Lift, Linker, Lower, TypedFunc},
 };
 
 #[derive(Clone, PartialEq, Eq, ComponentType, Lift, Lower)]
@@ -37,17 +37,43 @@ pub(crate) enum ResponseProof {
 
 type RequestCheck = TypedFunc<(WireRequest, TradeSemantics), (Option<TradeSemantics>,)>;
 type ResponseCheck = TypedFunc<(WireRequest, TradeSemantics, Response), (Option<ResponseProof>,)>;
-type DiscoveryCheck =
-    TypedFunc<(wit::Command, wit::JournalPrefix, Vec<RecordedHttp>), (Option<wit::Discovery>,)>;
+type DiscoveryCheck = TypedFunc<
+    (
+        wit::Command,
+        wit::JournalPrefix,
+        Vec<RecordedHttp>,
+        wit::Configuration,
+        wit::DiscoveryContext,
+    ),
+    (Option<wit::Discovery>,),
+>;
 type ReplayCheck = TypedFunc<
-    (wit::ReplayBatch, Vec<RecordedFrame>, Vec<RecordedHttp>),
+    (
+        wit::ReplayBatch,
+        Vec<RecordedFrame>,
+        Vec<RecordedHttp>,
+        wit::Configuration,
+    ),
     (Option<wit::ObservedFacts>,),
 >;
-type IngressCheck = TypedFunc<(wit::Scope, Vec<RecordedFrame>), (Option<wit::ObservedFacts>,)>;
-type ReadCheck =
-    TypedFunc<(wit::Scope, wit::ReadRequest, Vec<RecordedHttp>), (Option<wit::ObservedRead>,)>;
+type IngressCheck =
+    TypedFunc<(wit::Scope, Vec<RecordedFrame>, wit::Configuration), (Option<wit::ObservedFacts>,)>;
+type ReadCheck = TypedFunc<
+    (
+        wit::Scope,
+        wit::ReadRequest,
+        Vec<RecordedHttp>,
+        wit::Configuration,
+        wit::ReadContext,
+    ),
+    (Option<wit::ObservedRead>,),
+>;
 type SynchronizationCheck = TypedFunc<
-    (wit::SynchronizationInput, Vec<RecordedHttp>),
+    (
+        wit::SynchronizationInput,
+        Vec<RecordedHttp>,
+        wit::Configuration,
+    ),
     (Option<wit::SynchronizationObservation>,),
 >;
 
@@ -66,6 +92,7 @@ pub(crate) struct RecordedFrame {
     pub(crate) journal: wit::JournalPrefix,
     pub(crate) frame: StreamFrame,
     pub(crate) receipt: Receipt,
+    pub(crate) commands: Vec<wit::JournalCommand>,
 }
 
 pub(crate) struct Verifier {
@@ -90,39 +117,7 @@ impl Verifier {
         let compiled = CompiledComponent::compile_artifact(engine, bytes, artifact, budget)?;
         let component = compiled.component();
         let engine = component.engine();
-        let ty = component.component_type();
-        let mut functions = 0;
-        for (_, export) in ty.exports(engine) {
-            use wasmtime::component::types::ComponentItem;
-            match export.ty {
-                ComponentItem::ComponentFunc(_) => functions += 1,
-                // Canonical component model public value types must be named.
-                ComponentItem::Type(_)
-                    if export.external_id.is_none() && export.implements.is_none() =>
-                {
-                    ()
-                }
-                _ => {
-                    return Err(Error::InvalidArtifact(
-                        "unexpected independent Broker verifier export".into(),
-                    ));
-                }
-            }
-        }
-        if ty.imports(engine).len() != 0
-            || functions != 7
-            || ty.get_export(engine, "check-request").is_none()
-            || ty.get_export(engine, "check-response").is_none()
-            || ty.get_export(engine, "check-discovery").is_none()
-            || ty.get_export(engine, "check-replay").is_none()
-            || ty.get_export(engine, "check-read").is_none()
-            || ty.get_export(engine, "check-synchronization").is_none()
-            || ty.get_export(engine, "check-ingress").is_none()
-        {
-            return Err(Error::InvalidArtifact(
-                "invalid independent Broker verifier ABI".into(),
-            ));
-        }
+        crate::provider_contract::verify(component, "broker-verifier")?;
         let metrics = compiled.engine().metrics_handle();
         let mut store = Store::new(engine, SandboxState::new(budget, Arc::clone(&metrics)));
         store.limiter(|state| state);
@@ -131,37 +126,40 @@ impl Verifier {
         let instance = with_metered_store(&mut store, &metrics, |store| {
             linker.instantiate(store, component)
         })?;
-        let request = instance
-            .get_typed_func(&mut store, "check-request")
-            .map_err(crate::provider::init_error)?;
-        let response = instance
-            .get_typed_func(&mut store, "check-response")
-            .map_err(crate::provider::init_error)?;
-        let discovery = instance
-            .get_typed_func(&mut store, "check-discovery")
-            .map_err(crate::provider::init_error)?;
-        let replay = instance
-            .get_typed_func(&mut store, "check-replay")
-            .map_err(crate::provider::init_error)?;
-        let read = instance
-            .get_typed_func(&mut store, "check-read")
-            .map_err(crate::provider::init_error)?;
-        let synchronize = instance
-            .get_typed_func(&mut store, "check-synchronization")
-            .map_err(crate::provider::init_error)?;
-        let ingress = instance
-            .get_typed_func(&mut store, "check-ingress")
-            .map_err(crate::provider::init_error)?;
+        let interface = instance
+            .get_export_index(
+                &mut store,
+                None,
+                "onlyalpha:provider/broker-verification@1.0.0",
+            )
+            .ok_or_else(|| {
+                Error::InvalidArtifact("missing Broker verification interface".into())
+            })?;
+        fn function<P: ComponentNamedList + Lower, R: ComponentNamedList + Lift>(
+            store: &mut Store<SandboxState>,
+            instance: &Instance,
+            interface: &wasmtime::component::ComponentExportIndex,
+            name: &str,
+        ) -> Result<TypedFunc<P, R>> {
+            let function = instance
+                .get_export_index(&mut *store, Some(interface), name)
+                .ok_or_else(|| {
+                    Error::InvalidArtifact(format!("missing Broker verifier function {name}"))
+                })?;
+            instance
+                .get_typed_func(store, &function)
+                .map_err(crate::provider::init_error)
+        }
         Ok(Self {
+            request: function(&mut store, &instance, &interface, "check-request")?,
+            response: function(&mut store, &instance, &interface, "check-response")?,
+            discovery: function(&mut store, &instance, &interface, "check-discovery")?,
+            replay: function(&mut store, &instance, &interface, "check-replay")?,
+            read: function(&mut store, &instance, &interface, "check-read")?,
+            synchronize: function(&mut store, &instance, &interface, "check-synchronization")?,
+            ingress: function(&mut store, &instance, &interface, "check-ingress")?,
             store,
             metrics,
-            request,
-            response,
-            discovery,
-            replay,
-            read,
-            synchronize,
-            ingress,
         })
     }
 
@@ -198,11 +196,15 @@ impl Verifier {
         expected: wit::Command,
         journal: wit::JournalPrefix,
         observations: Vec<RecordedHttp>,
+        config: &wit::Configuration,
+        context: wit::DiscoveryContext,
         proposed: &wit::Discovery,
     ) -> Result<()> {
         let (actual,) = with_metered_store(&mut self.store, &self.metrics, |store| {
-            self.discovery
-                .call(store, (expected, journal, observations))
+            self.discovery.call(
+                store,
+                (expected, journal, observations, config.clone(), context),
+            )
         })?;
         if actual.as_ref() != Some(proposed) {
             return Err(Error::InvalidGuestOutput(
@@ -217,10 +219,12 @@ impl Verifier {
         batch: wit::ReplayBatch,
         frames: Vec<RecordedFrame>,
         requests: Vec<RecordedHttp>,
+        config: &wit::Configuration,
         proposed: &wit::ObservedFacts,
     ) -> Result<()> {
         let (actual,) = with_metered_store(&mut self.store, &self.metrics, |store| {
-            self.replay.call(store, (batch, frames, requests))
+            self.replay
+                .call(store, (batch, frames, requests, config.clone()))
         })?;
         if actual.as_ref() != Some(proposed) {
             return Err(Error::InvalidGuestOutput(
@@ -234,10 +238,11 @@ impl Verifier {
         &mut self,
         scope: wit::Scope,
         frames: Vec<RecordedFrame>,
+        config: &wit::Configuration,
         proposed: &wit::ObservedFacts,
     ) -> Result<()> {
         let (actual,) = with_metered_store(&mut self.store, &self.metrics, |store| {
-            self.ingress.call(store, (scope, frames))
+            self.ingress.call(store, (scope, frames, config.clone()))
         })?;
         if actual.as_ref() != Some(proposed) {
             return Err(Error::InvalidGuestOutput(
@@ -252,10 +257,15 @@ impl Verifier {
         scope: wit::Scope,
         request: wit::ReadRequest,
         observations: Vec<RecordedHttp>,
+        config: &wit::Configuration,
+        context: wit::ReadContext,
         proposed: &wit::ObservedRead,
     ) -> Result<()> {
         let (actual,) = with_metered_store(&mut self.store, &self.metrics, |store| {
-            self.read.call(store, (scope, request, observations))
+            self.read.call(
+                store,
+                (scope, request, observations, config.clone(), context),
+            )
         })?;
         if actual.as_ref() != Some(proposed) {
             return Err(Error::InvalidGuestOutput(
@@ -269,10 +279,12 @@ impl Verifier {
         &mut self,
         input: wit::SynchronizationInput,
         observations: Vec<RecordedHttp>,
+        config: &wit::Configuration,
         proposed: &wit::SynchronizationObservation,
     ) -> Result<()> {
         let (actual,) = with_metered_store(&mut self.store, &self.metrics, |store| {
-            self.synchronize.call(store, (input, observations))
+            self.synchronize
+                .call(store, (input, observations, config.clone()))
         })?;
         if actual.as_ref() != Some(proposed) {
             return Err(Error::InvalidGuestOutput(

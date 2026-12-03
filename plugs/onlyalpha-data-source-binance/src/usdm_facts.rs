@@ -1,5 +1,5 @@
 //! USD-M 历史事实转换及 Funding 原始行、来源记录与事实身份。
-use crate::spot_rest::{Error, RESPONSE_JSON_LIMITS, Result, decode_json, response_json_error};
+use crate::wire::{Error, RESPONSE_JSON_LIMITS, Result, decode_json, response_json_error};
 use onlyalpha_domain::{
     identifiers::OnlyInstrumentId,
     market::{

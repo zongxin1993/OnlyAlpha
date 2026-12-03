@@ -14,7 +14,6 @@ use onlyalpha_fee::digest;
 use serde_json::{Value, json};
 use std::{fmt, str::FromStr};
 
-pub const PLUGIN_ID: &str = "onlyalpha-plugin-cn-ashare";
 pub const PRODUCT_ID: &str = "CN_A_SHARE_CASH";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -80,76 +79,4 @@ fn decimal(value: &Value, code: &str) -> Result<(OnlyDecimal, String), Error> {
     }
     let canonical = number.normalized().to_plain_string();
     Ok((boundary(canonical.parse())?, canonical))
-}
-
-/// Immutable exact bundle. New native representations bind their actual Rust
-/// implementation; historical Python composition digests are never substituted.
-#[derive(Clone, Debug)]
-pub struct Bundle {
-    reference: ReferenceAuthority,
-    compiler: PolicyCompiler,
-    fees: FeePack,
-    record: Value,
-}
-impl Bundle {
-    pub fn reference(&self) -> &ReferenceAuthority {
-        &self.reference
-    }
-    pub fn compiler(&self) -> &PolicyCompiler {
-        &self.compiler
-    }
-    pub fn fees(&self) -> &FeePack {
-        &self.fees
-    }
-    pub fn record(&self) -> Value {
-        self.record.clone()
-    }
-    pub fn fingerprint(&self) -> String {
-        digest(&self.record)
-    }
-}
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Factory;
-impl Factory {
-    pub fn resolve(
-        &self,
-        plugin: &str,
-        product: &str,
-        version: &str,
-        config: &Value,
-    ) -> Result<Bundle, Error> {
-        if plugin != PLUGIN_ID {
-            return Err(bad("CN_A_SHARE_PROVIDER_IDENTITY_MISMATCH"));
-        }
-        if product != PRODUCT_ID {
-            return Err(bad("UNSUPPORTED_MARKET_PRODUCT"));
-        }
-        let compiler = PolicyCompiler::new(version)?;
-        fields(
-            config,
-            &["references"],
-            &[],
-            "INVALID_CN_A_SHARE_CONFIGURATION",
-        )?;
-        let values = config["references"]
-            .as_array()
-            .filter(|a| !a.is_empty() && a.len() <= 4096)
-            .ok_or_else(|| bad("INVALID_CN_A_SHARE_CONFIGURATION"))?;
-        let reference = ReferenceAuthority::new(
-            values
-                .iter()
-                .map(Reference::from_record)
-                .collect::<Result<_, _>>()?,
-        )?;
-        let fees = FeePack::new();
-        let record = json!({"schema_version":1,"implementation":"onlyalpha-market-cn-ashare/Rust",
-            "provider_plugin_id":PLUGIN_ID,"product_id":PRODUCT_ID,"product_version":version,
-            "reference":reference.record(),"compiler":compiler.record(),"market_fee_pack":fees.record()});
-        Ok(Bundle {
-            reference,
-            compiler,
-            fees,
-            record,
-        })
-    }
 }

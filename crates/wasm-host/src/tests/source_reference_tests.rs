@@ -128,147 +128,152 @@ fn capture(input: &wit::ReferenceInput) -> Value {
 }
 
 fn verifier(cases: &[wit::ReferenceInput]) -> Vec<u8> {
-    source_verifier_fixture("source-reference-verifier", |name, function, image, resolve| {
-        assert_eq!(name, "reference-v1");
-        assert!(
-            resolve
-                .wasm_signature(ABI.export_variant(), function)
-                .indirect_params
-        );
-        let offsets = image
-            .layout
-            .field_offsets(function.params.iter().map(|param| &param.ty));
-        let input_offset = offsets[1].0.size_wasm32();
-        let input_type = offsets[1].1;
-        let observed_offset = offsets[2].0.size_wasm32();
-        let TypeDefKind::List(observation_type) = image.kind(*offsets[2].1) else {
-            panic!("expected verifier's list of wire observations");
-        };
-        let observation_type = *observation_type;
-        let (request_wire_offset, request_wire_type) = image.field(observation_type, "request");
-        let (response_wire_offset, response_wire_type) = image.field(observation_type, "response");
-        let (query_offset, _) = image.field(request_wire_type, "query");
-        let (path_offset, _) = image.field(request_wire_type, "path");
-        let (timestamp_offset, _) = image.field(response_wire_type, "received-at-ns");
-        let (parts_offset, _) = image.field(*input_type, "inputs");
-        let (scope_offset, scope_type) = image.field(*input_type, "scope");
-        let (spot_offset, spot_type) = image.case(scope_type, "spot");
-        let (request_offset, request_type) = image.field(spot_type, "request");
-        let (symbols_offset, _) = image.field(request_type, "symbols");
-        let (usdm_offset, usdm_type) = image.case(scope_type, "usdm");
-        let (coverage_offset, _) = image.field(usdm_type, "coverage-start");
-        let parts_ty = match image.kind(image.field(*input_type, "inputs").1) {
-            TypeDefKind::List(part_ty) => *part_ty,
-            other => panic!("expected verifier's list of Reference parts, got {other:?}"),
-        };
-        let (body_offset, _) = image.field(parts_ty, "bytes");
-        let parts_offset = input_offset + parts_offset;
-        let scope_offset = input_offset + scope_offset;
-        let coverage_offset = scope_offset + usdm_offset + coverage_offset;
-        let symbols_offset = scope_offset + spot_offset + request_offset + symbols_offset;
-        let range = |pointer: &str, offset: usize, bytes: &[u8], image: &mut Image<'_>| {
-            let expected = image.bytes(bytes);
-            let len = bytes.len();
-            format!(
-                r#"(i32.and
+    source_verifier_fixture(
+        "source-reference-verifier",
+        |name, function, image, resolve| {
+            assert_eq!(name, "reference-v1");
+            assert!(
+                resolve
+                    .wasm_signature(ABI.export_variant(), function)
+                    .indirect_params
+            );
+            let offsets = image
+                .layout
+                .field_offsets(function.params.iter().map(|param| &param.ty));
+            let input_offset = offsets[1].0.size_wasm32();
+            let input_type = offsets[1].1;
+            let observed_offset = offsets[2].0.size_wasm32();
+            let TypeDefKind::List(observation_type) = image.kind(*offsets[2].1) else {
+                panic!("expected verifier's list of wire observations");
+            };
+            let observation_type = *observation_type;
+            let (request_wire_offset, request_wire_type) = image.field(observation_type, "request");
+            let (response_wire_offset, response_wire_type) =
+                image.field(observation_type, "response");
+            let (query_offset, _) = image.field(request_wire_type, "query");
+            let (path_offset, _) = image.field(request_wire_type, "path");
+            let (timestamp_offset, _) = image.field(response_wire_type, "received-at-ns");
+            let (parts_offset, _) = image.field(*input_type, "inputs");
+            let (scope_offset, scope_type) = image.field(*input_type, "scope");
+            let (spot_offset, spot_type) = image.case(scope_type, "spot");
+            let (request_offset, request_type) = image.field(spot_type, "request");
+            let (symbols_offset, _) = image.field(request_type, "symbols");
+            let (usdm_offset, usdm_type) = image.case(scope_type, "usdm");
+            let (coverage_offset, _) = image.field(usdm_type, "coverage-start");
+            let parts_ty = match image.kind(image.field(*input_type, "inputs").1) {
+                TypeDefKind::List(part_ty) => *part_ty,
+                other => panic!("expected verifier's list of Reference parts, got {other:?}"),
+            };
+            let (body_offset, _) = image.field(parts_ty, "bytes");
+            let parts_offset = input_offset + parts_offset;
+            let scope_offset = input_offset + scope_offset;
+            let coverage_offset = scope_offset + usdm_offset + coverage_offset;
+            let symbols_offset = scope_offset + spot_offset + request_offset + symbols_offset;
+            let range = |pointer: &str, offset: usize, bytes: &[u8], image: &mut Image<'_>| {
+                let expected = image.bytes(bytes);
+                let len = bytes.len();
+                format!(
+                    r#"(i32.and
                 (i32.eq (i32.load offset={} {}) (i32.const {len}))
                 (call $equals (i32.load offset={offset} {}) (i32.const {expected}) (i32.const {len})))"#,
-                offset + 4,
-                pointer,
-                pointer
-            )
-        };
-        let mut code = String::new();
-        for case in cases {
-            let expected = image.put(function.result.unwrap(), &capture(case));
-            let parts = format!("(i32.load offset={parts_offset} (local.get 0))");
-            let mut conditions = vec![format!(
-                "(i32.eq (i32.load offset={} (local.get 0)) (i32.const {}))",
-                parts_offset + 4,
-                case.inputs.len()
-            )];
-            for (index, part) in case.inputs.iter().enumerate() {
-                conditions.push(range(
-                    &parts,
-                    index * image.size(parts_ty) + body_offset,
-                    &part.bytes,
-                    image,
-                ));
-            }
-            let tag = match &case.scope {
-                wit::ReferenceScope::Spot(scope) => {
-                    let symbols = format!("(i32.load offset={symbols_offset} (local.get 0))");
-                    conditions.push(list_count(symbols_offset, scope.request.symbols.len()));
-                    for (index, symbol) in scope.request.symbols.iter().enumerate() {
-                        conditions.push(range(
-                            &symbols,
-                            index * image.size(Type::String),
-                            symbol.as_bytes(),
-                            image,
-                        ));
-                    }
-                    conditions.push(list_count(observed_offset, 2));
-                    let observations = format!("(i32.load offset={observed_offset} (local.get 0))");
-                    let query = format!(
-                        "symbols={}",
-                        case.inputs[0].request_parameters[0]
-                            .1
-                            .replace('[', "%5B")
-                            .replace(']', "%5D")
-                            .replace('"', "%22")
-                            .replace(',', "%2C")
-                    );
-                    for (index, part) in case.inputs.iter().enumerate() {
-                        let observation = index * image.size(observation_type);
-                        conditions.push(range(
-                            &observations,
-                            observation + request_wire_offset + path_offset,
-                            part.source_ref.as_bytes(),
-                            image,
-                        ));
-                        conditions.push(range(
-                            &observations,
-                            observation + request_wire_offset + query_offset,
-                            query.as_bytes(),
-                            image,
-                        ));
-                        let timestamp = observation + response_wire_offset + timestamp_offset;
-                        conditions.push(format!(
-                            "(i64.eq (i64.load offset={timestamp} {observations}) (i64.const 30))"
-                        ));
-                    }
-                    0
-                }
-                wit::ReferenceScope::Usdm(scope) => {
-                    conditions.push(list_count(observed_offset, 0));
+                    offset + 4,
+                    pointer,
+                    pointer
+                )
+            };
+            let mut code = String::new();
+            for case in cases {
+                let expected = image.put(function.result.unwrap(), &capture(case));
+                let parts = format!("(i32.load offset={parts_offset} (local.get 0))");
+                let mut conditions = vec![format!(
+                    "(i32.eq (i32.load offset={} (local.get 0)) (i32.const {}))",
+                    parts_offset + 4,
+                    case.inputs.len()
+                )];
+                for (index, part) in case.inputs.iter().enumerate() {
                     conditions.push(range(
-                        "(local.get 0)",
-                        coverage_offset,
-                        scope.coverage_start.as_bytes(),
+                        &parts,
+                        index * image.size(parts_ty) + body_offset,
+                        &part.bytes,
                         image,
                     ));
-                    1
                 }
-            };
-            conditions.insert(
+                let tag = match &case.scope {
+                    wit::ReferenceScope::Spot(scope) => {
+                        let symbols = format!("(i32.load offset={symbols_offset} (local.get 0))");
+                        conditions.push(list_count(symbols_offset, scope.request.symbols.len()));
+                        for (index, symbol) in scope.request.symbols.iter().enumerate() {
+                            conditions.push(range(
+                                &symbols,
+                                index * image.size(Type::String),
+                                symbol.as_bytes(),
+                                image,
+                            ));
+                        }
+                        conditions.push(list_count(observed_offset, 2));
+                        let observations =
+                            format!("(i32.load offset={observed_offset} (local.get 0))");
+                        let query = format!(
+                            "symbols={}",
+                            case.inputs[0].request_parameters[0]
+                                .1
+                                .replace('[', "%5B")
+                                .replace(']', "%5D")
+                                .replace('"', "%22")
+                                .replace(',', "%2C")
+                        );
+                        for (index, part) in case.inputs.iter().enumerate() {
+                            let observation = index * image.size(observation_type);
+                            conditions.push(range(
+                                &observations,
+                                observation + request_wire_offset + path_offset,
+                                part.source_ref.as_bytes(),
+                                image,
+                            ));
+                            conditions.push(range(
+                                &observations,
+                                observation + request_wire_offset + query_offset,
+                                query.as_bytes(),
+                                image,
+                            ));
+                            let timestamp = observation + response_wire_offset + timestamp_offset;
+                            conditions.push(format!(
+                            "(i64.eq (i64.load offset={timestamp} {observations}) (i64.const 30))"
+                        ));
+                        }
+                        0
+                    }
+                    wit::ReferenceScope::Usdm(scope) => {
+                        conditions.push(list_count(observed_offset, 0));
+                        conditions.push(range(
+                            "(local.get 0)",
+                            coverage_offset,
+                            scope.coverage_start.as_bytes(),
+                            image,
+                        ));
+                        1
+                    }
+                };
+                conditions.insert(
                 0,
                 format!(
                     "(i32.eq (i32.load8_u offset={scope_offset} (local.get 0)) (i32.const {tag}))"
                 ),
             );
-            let condition = conditions
-                .into_iter()
-                .reduce(|lhs, rhs| format!("(i32.and {lhs} {rhs})"))
+                let condition = conditions
+                    .into_iter()
+                    .reduce(|lhs, rhs| format!("(i32.and {lhs} {rhs})"))
+                    .unwrap();
+                writeln!(
+                    code,
+                    "(if {condition} (then (return (i32.const {expected}))))"
+                )
                 .unwrap();
-            writeln!(
-                code,
-                "(if {condition} (then (return (i32.const {expected}))))"
-            )
-            .unwrap();
-        }
-        let absent = image.put(function.result.unwrap(), &Value::Null);
-        format!("{code} (i32.const {absent})")
-    })
+            }
+            let absent = image.put(function.result.unwrap(), &Value::Null);
+            format!("{code} (i32.const {absent})")
+        },
+    )
 }
 
 fn list_count(offset: usize, size: usize) -> String {

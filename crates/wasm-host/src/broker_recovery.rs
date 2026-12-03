@@ -16,6 +16,26 @@ pub enum ReconciliationPhase {
     Resolve,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReplayPurpose<'a> {
+    Recovery(&'a BrokerCommand),
+    Synchronization,
+}
+
+impl ReplayPurpose<'_> {
+    fn authorized<T>(
+        self,
+        authority: &mut impl BrokerAuthority,
+        scope: &Scope,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Recovery(command) => authority.with_recovery(scope, command, action),
+            Self::Synchronization => authority.with_synchronization(scope, action),
+        }
+    }
+}
+
 impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGateway<J, S, A> {
     pub fn recovery_checkpoint(&mut self) -> Result<BrokerCheckpoint> {
         let binding = &self.session.definition.fingerprint;
@@ -87,11 +107,46 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
             definition.installation.io_budget,
         )?;
         let grant = self.session.instance.operation_authority()?;
-        self.restore_observations(command, checkpoint, &io, grant)?;
+        self.restore_observations(ReplayPurpose::Recovery(command), checkpoint, &io, grant)?;
         let journal = self
             .broker
             .journal_prefix(&self.journal, None)
             .map_err(broker_error)?;
+        let target = if command.operation() == Operation::Cancel {
+            Some(
+                self.broker
+                    .cancellation_target(&self.journal, command)
+                    .map_err(broker_error)?,
+            )
+        } else {
+            None
+        };
+        let prior = self
+            .broker
+            .discovery_facts_at(
+                &self.journal,
+                &journal,
+                command,
+                definition.budget.max_output_items,
+            )
+            .map_err(broker_error)?
+            .into_iter()
+            .map(|fact| wit::PriorFact {
+                identity: fact.identity().to_owned(),
+                fingerprint: fact.fingerprint().to_owned(),
+                accepted: fact.record()["kind"] == "ACCEPTED",
+            })
+            .collect();
+        let context = wit::DiscoveryContext {
+            journal: prefix_wit(&journal),
+            target: target.as_ref().map(project_command).transpose()?,
+            venue_order: self
+                .broker
+                .venue_order_at(&journal, command.order())
+                .map_err(broker_error)?
+                .map(str::to_owned),
+            prior,
+        };
         let expected = project_command(command)?;
         let interface = self.session.world.onlyalpha_provider_broker();
         let resource = definition.lease.with_current(|| {
@@ -104,6 +159,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                                 store,
                                 self.session.resource,
                                 &expected,
+                                &context,
                                 Resource::<BrokerReconcile>::new_borrow(grant),
                             )
                         })?
@@ -183,6 +239,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                         receipt: receipt.clone(),
                     });
                     next = wit::StepInput::Recorded(wit::ConfirmedObservation {
+                        context: None,
                         request_id: id,
                         receipt,
                     });
@@ -203,17 +260,18 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                         .verifier
                         .as_mut()
                         .ok_or_else(|| failure("WASM_BROKER_VERIFIER_REQUIRED"))?
-                        .discovery(expected, prefix_wit(&journal), recorded, &discovery)?;
-                    let target = if command.operation() == Operation::Cancel {
-                        self.broker
-                            .cancellation_target(&self.journal, command)
-                            .map_err(broker_error)?
-                    } else {
-                        command.clone()
-                    };
+                        .discovery(
+                            expected,
+                            prefix_wit(&journal),
+                            recorded,
+                            &definition.installation.configuration,
+                            context,
+                            &discovery,
+                        )?;
                     let evidence =
                         external_fact_evidence(&definition.fingerprint, &discovery.receipts)?;
-                    let proof = discovery_from_wit(discovery, command, &target)?;
+                    let proof =
+                        discovery_from_wit(discovery, command, target.as_ref().unwrap_or(command))?;
                     return definition.lease.with_current(|| {
                         self.authority
                             .with_recovery(&definition.scope, command, || {
@@ -257,9 +315,9 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
         Err(failure("WASM_BROKER_STEP_LIMIT"))
     }
 
-    fn restore_observations<D: TransportDriver, C: IoClock>(
+    pub(super) fn restore_observations<D: TransportDriver, C: IoClock>(
         &mut self,
-        command: &BrokerCommand,
+        purpose: ReplayPurpose<'_>,
         checkpoint: &BrokerCheckpoint,
         io: &OperationIo<'_, D, C>,
         grant: u32,
@@ -272,27 +330,9 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
         if journal.fingerprint() != checkpoint.journal_sha256 {
             return Err(failure("WASM_BROKER_RECOVERY_PREFIX_CHANGED"));
         }
-        let commands = self
-            .broker
-            .commands_at(&self.journal, &journal)
-            .map_err(broker_error)?;
-        if commands.len() > definition.budget.max_output_items {
-            return Err(failure("WASM_BROKER_REPLAY_COMMAND_LIMIT"));
-        }
-        let commands = commands
-            .into_iter()
-            .map(|(original, dispatched_sequence)| {
-                Ok(wit::JournalCommand {
-                    original: project_command(&original)?,
-                    dispatched_sequence,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let mut preceding: Option<Receipt> = None;
         let mut batch = Vec::new();
         let mut prefixes = Vec::new();
-        let mut confirmed = Vec::new();
-        let mut confirmed_receipts = Vec::new();
         for sequence in 1..=checkpoint.observation_length.max(1) {
             io.check_current()?;
             let last = sequence >= checkpoint.observation_length;
@@ -341,6 +381,14 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                     return Err(failure("WASM_BROKER_OBSERVATION_PREFIX"));
                 }
                 next_receipt = Some(row.receipt.clone());
+                // Only stream frames can represent an ingress that was recorded before it
+                // reached the Journal. REST convergence uses fresh queries in this operation.
+                if matches!(purpose, ReplayPurpose::Synchronization)
+                    && !matches!(row.body, BrokerObservationBody::Frame { .. })
+                {
+                    preceding = next_receipt;
+                    continue;
+                }
                 prefixes.push(prefix_wit(&prefix));
                 observed_prefix = Some(prefix.clone());
                 let (action, status, at_ns, bytes) = match row.body {
@@ -393,6 +441,15 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                             journal: prefix_wit(&prefix),
                             frame: frame.clone(),
                             receipt: row.receipt.clone(),
+                            commands: read_context(
+                                &mut self.broker,
+                                &self.journal,
+                                &prefix,
+                                true,
+                                None,
+                                definition.budget.max_output_items,
+                            )?
+                            .commands,
                         });
                         (action, 200, frame.received_at_ns, frame.bytes)
                     }
@@ -424,33 +481,44 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
             } else if checkpoint.observation_sha256 != EMPTY_PREFIX {
                 return Err(failure("WASM_BROKER_OBSERVATION_PREFIX"));
             }
+            let commands = if let Some(frame) = frame_records.first() {
+                frame.commands.clone()
+            } else {
+                read_context(
+                    &mut self.broker,
+                    &self.journal,
+                    observed_prefix.as_ref().unwrap_or(&journal),
+                    true,
+                    None,
+                    definition.budget.max_output_items,
+                )?.commands
+            };
             let request = wit::ReplayBatch {
                 frozen: checkpoint.clone(),
                 preceding_observation: preceding,
                 journal_prefixes: std::mem::take(&mut prefixes),
-                commands: commands.clone(),
+                commands,
                 observations: std::mem::take(&mut batch),
                 final_batch: last,
             };
             let proposed = definition.lease.with_current(|| {
-                self.authority
-                    .with_recovery(&definition.scope, command, || {
-                        self.session
-                            .instance
-                            .call(|store| {
-                                self.session
-                                    .world
-                                    .onlyalpha_provider_broker()
-                                    .broker_session()
-                                    .call_restore_observations(
-                                        store,
-                                        self.session.resource,
-                                        &request,
-                                        Resource::<BrokerReconcile>::new_borrow(grant),
-                                    )
-                            })?
-                            .map_err(guest_error)
-                    })
+                purpose.authorized(&mut self.authority, &definition.scope, || {
+                    self.session
+                        .instance
+                        .call(|store| {
+                            self.session
+                                .world
+                                .onlyalpha_provider_broker()
+                                .broker_session()
+                                .call_restore_observations(
+                                    store,
+                                    self.session.resource,
+                                    &request,
+                                    Resource::<BrokerReconcile>::new_borrow(grant),
+                                )
+                        })?
+                        .map_err(guest_error)
+                })
             })?;
             if proposed.receipts.len() > 1
                 || proposed
@@ -469,7 +537,17 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                 .verifier
                 .as_mut()
                 .ok_or_else(|| failure("WASM_BROKER_VERIFIER_REQUIRED"))?
-                .replay(request, frame_records, http_records, &proposed)?;
+                .replay(
+                    request,
+                    frame_records,
+                    http_records,
+                    &definition.installation.configuration,
+                    &proposed,
+                )?;
+            if proposed.facts.len() > definition.budget.max_output_items {
+                return Err(failure("WASM_BROKER_REPLAY_FACT_LIMIT"));
+            }
+            let mut confirmed = Vec::new();
             for proposed in proposed.facts {
                 let fact = fact_from_wit(proposed)?;
                 stream::verify_fact_prefix(
@@ -480,33 +558,49 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                     observed_prefix
                         .as_ref()
                         .ok_or_else(|| failure("WASM_BROKER_REPLAY_RECEIPT"))?,
+                    definition.budget.max_output_items,
                 )?;
-                if !self.broker.has_observed(&fact).map_err(broker_error)? {
-                    if confirmed.len() >= definition.budget.max_output_items {
-                        return Err(failure("WASM_BROKER_REPLAY_FACT_LIMIT"));
+                if let Some(first) = self
+                    .broker
+                    .confirmed_occurrence(&fact)
+                    .map_err(broker_error)?
+                {
+                    let evidence = self
+                        .broker
+                        .external_fact_evidence(first)
+                        .map_err(broker_error)?;
+                    verify_fact_evidence(
+                        &mut self.observations,
+                        &self.broker,
+                        &definition.fingerprint,
+                        evidence,
+                    )?;
+                    if let Some(receipt) = &next_receipt
+                        && evidence.receipts().len() == 1
+                        && evidence.receipts()[0].0 == receipt.sequence
+                        && first != &fact
+                    {
+                        return Err(failure("WASM_BROKER_REPLAY_RECEIPT"));
                     }
-                    if confirmed_receipts.last() != next_receipt.as_ref() {
-                        confirmed_receipts.push(
-                            next_receipt
-                                .clone()
-                                .ok_or_else(|| failure("WASM_BROKER_REPLAY_RECEIPT"))?,
-                        );
-                    }
+                } else {
                     confirmed.push(fact);
                 }
             }
-            preceding = next_receipt;
-        }
-        if !confirmed.is_empty() {
-            let evidence = external_fact_evidence(&definition.fingerprint, &confirmed_receipts)?;
-            definition.lease.with_current(|| {
-                self.authority
-                    .with_recovery(&definition.scope, command, || {
+            if !confirmed.is_empty() {
+                let receipt = next_receipt
+                    .as_ref()
+                    .ok_or_else(|| failure("WASM_BROKER_REPLAY_RECEIPT"))?;
+                let evidence = external_fact_evidence(&definition.fingerprint, [receipt])?;
+                io.check_current()?;
+                definition.lease.with_current(|| {
+                    purpose.authorized(&mut self.authority, &definition.scope, || {
                         self.broker
-                            .ingest_external(&mut self.journal, &confirmed, &evidence)
+                            .ingest_external_prefix(&mut self.journal, &confirmed, &evidence)
                             .map_err(broker_error)
                     })
-            })?;
+                })?;
+            }
+            preceding = next_receipt;
         }
         Ok(())
     }

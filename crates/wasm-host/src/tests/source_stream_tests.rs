@@ -150,7 +150,7 @@ fn trade_fact(id: i64, sequence: i64) -> Value {
 
 fn fixture_steps(skip_finish: bool, trade: Option<TradeCase>) -> Vec<Value> {
     let transport = if trade.is_some() {
-        rest_read(7, "history", &[("symbol", "BTCUSDT")])
+        rest_read(7, "history", &[("symbol", "BTCUSDT"), ("limit", "2")])
     } else {
         kline_page(7, "0", "59999")
     };
@@ -778,15 +778,49 @@ fn load_source_fixture_at_day_route(
     verifier_sha256: Option<String>,
     daily_route: Route,
 ) -> Result<crate::source_plugin::WasmSourceSession> {
+    use crate::source_plugin::{SourceVerifierInstallation, SourceVerifierWorld};
+    let world = match kind {
+        FixtureKind::Day if normalized.is_some() => SourceVerifierWorld::Daily,
+        FixtureKind::SpotReferenceCapture | FixtureKind::UsdmReferenceCapture => {
+            SourceVerifierWorld::Reference
+        }
+        _ => SourceVerifierWorld::Lookup,
+    };
+    let verifiers = match (verifier, verifier_sha256.as_deref()) {
+        (Some(bytes), Some(artifact_sha256)) => vec![SourceVerifierInstallation {
+            world,
+            bytes,
+            artifact_sha256,
+        }],
+        (None, None) => Vec::new(),
+        _ => panic!("fixture must provide original bytes and a separate digest"),
+    };
+    load_source_fixture_with_installations(
+        manager,
+        kind,
+        steps,
+        normalized,
+        &verifiers,
+        daily_route,
+    )
+}
+
+fn load_source_fixture_with_installations(
+    manager: &WasmPluginManager,
+    kind: FixtureKind,
+    steps: &[Value],
+    normalized: Option<&Value>,
+    verifiers: &[crate::source_plugin::SourceVerifierInstallation<'_>],
+    daily_route: Route,
+) -> Result<crate::source_plugin::WasmSourceSession> {
     let wasm = artifact(kind, steps, normalized);
     let capabilities = vec![kind.capability().1];
     let probe = probe_tests::host_declaration(kind);
     manager.load_source(
         &wasm,
-        verifier,
+        verifiers,
         SourceInstallation {
             artifact_sha256: crate::sha256_hex(&wasm),
-            verifier_sha256,
             declaration: wit::Declaration {
                 plugin_id: "integration-source".into(),
                 implementation: "fixture".into(),
@@ -888,7 +922,7 @@ fn load_source_fixture_at_day_route(
                     } else {
                         "/history"
                     },
-                    &["symbol"],
+                    &["symbol", "limit"],
                 ),
                 http_route(
                     "locate",

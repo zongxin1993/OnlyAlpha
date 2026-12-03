@@ -11,6 +11,7 @@
 | MarketRule | `onlyalpha:provider/market-provider@1.0.0` | 市场 Reference、编译、费率、保证金和仿真政策。零导入。[WIT](../contracts/wasm/v3/market.wit) |
 | DataSource | `onlyalpha:provider/data-source-provider@1.0.0` | 数据源会话和有界操作，唯一导入为同包的 `authority`。[WIT](../contracts/wasm/v3/source.wit) |
 | Broker | `onlyalpha:provider/broker-provider@1.0.0` | 券商会话、读操作、交易与恢复。唯一导入同上。[WIT](../contracts/wasm/v3/broker.wit) |
+| Broker 核验器 | `onlyalpha:provider/broker-verifier@1.0.0` | 独立核对交易请求、响应、读操作、流、对账、同步和恢复。零导入。[WIT](../contracts/wasm/v3/broker-verifier.wit) |
 
 现行 `onlyalpha:plugin/market-rule-plugin@1.0.0` 仍对应当前已装配的 `validate-order` 宿主接口。按工件和调用方迁移后清退这一市场接线。新版市场调用按冻结 world 精确装配。装载失败直接报错。
 
@@ -50,7 +51,7 @@ Spot 仿真由同一冻结模拟绑定适配实际 `NextOpenPolicy`。宿主先�
 | `CallbackExecutionBinding.host_version / budget`、宿主 `ResourceBudget` | 保留执行版本和生效预算，不用宿主默认预算覆盖冻结值。新 Provider 额外绑定操作时间/请求数、响应和事件上限；生效值不得超过装配方授权上限 |
 | 原生实现标签、Secret Slots、操作权限 | 冻结工件身份由 WASM 实际字节取得。凭证及操作授权只存在于独立运行绑定，按实际账户、Generation、用途和有效期核对，可撤销。恢复证据保留必要的凭证版本关联，客体不可获取秘密 |
 
-验收当前任务只核对目标设计。迁移时，新 Provider 配置摘要由宿主将已核验的类型按 WIT 字段名映射为规范记录，绑定完全限定 world 与对应配置变体。用 `onlyalpha-json` 紧凑编码计算 SHA-256，显式保留 `option` 为空与存在的区别。运行绑定同时包含声明内容摘要、配置摘要、原 WASM SHA-256、宿主版本和生效预算，验证摘要和关联。Source 的分数秒配置转换为已有的完整 Duration 纳秒值，无整毫秒截断。Tushare 日线配置的历史策略、交易所和复权进入配置，Secret Slot 及其版本单独授权；USD-M `rest-base-url` 按已核验装配匹配，网络目的地只能来自宿主路由。当前正式已发行工件及已有身份仍由各自的现行实现负责。
+Provider 的运行绑定覆盖已验证的声明和类型化配置、实际 WASM 工件 SHA-256、宿主版本和生效预算。身份核对保留可选字段为空与存在的区别。Source 的分数秒配置使用完整的纳秒值。Tushare 的历史策略、交易所和复权属于冻结配置，Secret Slot 及其版本单独授权。USD-M 的 `rest-base-url` 按冻结装配匹配，网络目的地由宿主路由确定。
 
 宿主的冻结 Broker 运行绑定额外保留 `BrokerAccess::{ReadOnly, Trading}`、原 Broker Scope、场所账户、环境及已版本化的凭证引用。该运行绑定的摘要写入 Broker 观察和检查点的 binding。恢复核对整份原绑定，不能使用同一工件的不同模式或凭证版本接续。模式与当前授权属于运行记录，工件摘要只来自实际 WASM 字节。静态 `metadata.capabilities` 描述工件支持范围，宿主先按冻结配置和模式收缩为绑定支持范围，再用当前 grant 决定每次是否执行。Binance Spot ReadOnly 从工件声明中剔除 submit/cancel、market/limit 和 partial-fill 交易能力。Trading 只保留工件实际支持的能力，新单与取消仍分别受当前授权及事实证据限制。独立向量以同一工件分别装配只读和交易，核对两份不同的运行绑定与能力集。跨模式恢复及只读签发写权限必须拒绝。
 
@@ -62,7 +63,7 @@ Spot 仿真由同一冻结模拟绑定适配实际 `NextOpenPolicy`。宿主先�
 
 ## 数据源调用
 
-Source 安装可绑定经过独立批准的核验工件。`onlyalpha:provider@1.0.0` 包通过 `source-lookup-verifier`、`source-reference-verifier` 和 `source-daily-verifier` 声明核验入口。每个 world 只导出各自的核验接口，零导入且无资源类型。管理器单独核对核验工件的 SHA-256、允许的入口组与类型，并在独立的零句柄 Store 中按燃料和内存预算运行。标的、报价、历史证券、Spot Reference 捕获以及离线 Reference 归一化和日线回放，分别要求适用入口。宿主只将冻结请求、当前配置与这次实际取得的证据交给核验器，按完整类型化结果核对执行组件的输出。安装和核验 ABI 版本共同确定这次核验的适用范围。[Source 核验器 WIT](../contracts/wasm/v3/source-verifier.wit)
+Source 安装按用途分别绑定经过独立批准的核验工件。`onlyalpha:provider@1.0.0` 包通过 `source-lookup-verifier`、`source-reference-verifier` 和 `source-daily-verifier` 声明核验入口。每个工件只导出对应 world 的核验接口，零导入且无资源类型。管理器逐件核对 SHA-256 和精确 WIT 类型，在各自独立的零句柄 Store 中按燃料和内存预算运行。标的、报价、历史证券、独立日历、Spot Reference 捕获、离线 Reference 归一化和日线回放分别要求适用工件。宿主提交冻结请求、当前配置和实际取得的证据，核对执行组件的完整类型化输出。Tushare 的独立查询核验还接收冻结的 HTTPS 端点，保存并读回同一请求和确认原页后交付结果与回执。日线原始批次绑定原采集安装的全部核验工件摘要。[Source 核验器 WIT](../contracts/wasm/v3/source-verifier.wit)
 
 | 现有 Source 端口 | 目标宿主归属 |
 |---|---|
@@ -77,7 +78,7 @@ Source 安装可绑定经过独立批准的核验工件。`onlyalpha:provider@1.
 
 每个 step 最多提出一个效果。宿主记录本次操作的请求 ID、类别和正确的 grant。完成时核对精确的 ID、类别和当前实例，重复、错序或已取消的完成不可消费。HTTP 客体提供的是已配置路由键、请求方法、参数与非敏感正文。发往哪里、可用哪些路由、是否附加头或凭证由受控驱动和装配策略决定。WS 资源只能在创建它的会话和操作范围使用，客体提供的 ID 不产生额外权限。HTTP 保留实际状态及 Retry-After。WS 传输携带实际 text/binary 类型、时间及原帧字节，ping/pong 和关闭由驱动在同一预算内处理。持久化连续、来源完全相符的回执覆盖实际结果后才能交付正式行情。零请求、未调用 Recorder、错 ID、错顺序、伪造回执、持久化失败及缺少 finish 都不能发布依赖它们的结果。已证明的空基线仍须有实际观察证据。临时流从不获得生产 Recorder。下游消费一条消息后才允许后继读取，预算和队列限制适用于阻塞等待前后。
 
-Rust 侧保留 Source 异步语义。目标入口用已验证配置打开 Source 会话，`start(request, budget, grant) -> Result<SourceOperation, SourceError>`，`async fn next(&mut self) -> Result<SourceOutput, SourceError>`，`async fn close(&mut self) -> Result<(), SourceError>`。一发一收的历史查询完成后由适配层返回已验证结果；持续流每个 `next` 走同一步骤协议。WIT 函数在此设计中均同步返回，不需要新增 Wasmtime async feature，等待发生在 Store 调用之外。Spot 归档由装配方读取快照，以类型化 Bar 进入回放。Tushare 的证券名称及状态按当前可证明字段返回，未证明交易状态保持 UNKNOWN。Binance USD-M 账户响应显式输入 Reference 归一化，不能借公共采集请求取得私有账户数据。
+Rust 侧保留 Source 异步语义。会话通过 `start(request, driver, clock, recorder)` 启动操作，通过 `next` 返回经核验的输出。持续流每次 `next` 执行同一步进协议。WIT 函数同步返回，运输等待发生在 Store 调用之外。Spot 归档由装配方读取快照，以类型化 Bar 进入回放。Tushare 证券结果携带经核对的查询种类，即使原页为空。每行仅包含原页证实的标识、名称、市场与上市／退市日期。日线输入显式绑定资产类型、量价精度和版本化会话模板，ETF 只支持原始价。自 Binance USD-M 取得的账户原件由调用方显式送入私有 Reference 归一化入口。
 
 Spot 时间窗查询保留 `[start_ms,end_ms)` 和原始成交分页。聚合成交仅定位首个原成交 ID，短页、空页和当前时点无数据返回 `observed-window`，不据此证明完整。精确补齐保留包括首末的 ID 区间，逐项核对实际持久化成交严格连续后方认可 `exact-suffix`；单连接订阅只证明收到实际响应，连续流需要真实基线、订阅、断线缺口补齐、已记录的首段与缓冲切换后才 Ready。确定有缺口、冲突、超时或记录失败时保留最近已确认光标并报告原错误。REST 或 WS 的参考价 null 继续表示当前无参考值。USD-M 历史查询返回每一页已确认的原文回执，包括实际收到的空页。Contract 查询同时返回从原页核验的闭合 1 分钟 Bar。Mark、Index、Funding 历史查询的事实列表为空。产生派生事实时，调用方另行提供冻结输入。USD-M `normalize-usdm-source-row` 消费宿主冻结的 exact bytes、SHA、标的、时间、版本和序列，按现有 `source_cut_row` 输出同原 SHA 的原行及标记价、指数价或 Mark/Funding 配对。宿主以原行 UTF-8 原样封存，按 Domain 来源切片入口重新核对真实行和所有事实。
 
@@ -89,13 +90,13 @@ USD-M 显式归一化返回的事件时间、资金费时间和接收时间使�
 
 正式 Spot Bar 按整页或整帧核验。供应商原文损坏且客体提交空事实时，宿主先保存真实字节和接收时间，读回确认后报告错误。历史查询返回原错误，订阅通过 `Lost` 交付失败状态。有效原文对应的闭合 Bar 遗漏或被改写时，宿主在写入前拒绝。Recorder 写入或读回失败时，返回持久化错误。
 
-Spot 非 Bar 流保留原生文本和二进制处理。对同一合法 JSON 成交内容，文本帧走事实校验和落盘，二进制帧只持久化原文且不附事实。持久化成功后以 Invalid 结束该连接，失败则报告 Evidence。二进制帧不能推进光标或成为后续 Ready 的依据。该验收从 [SpotFactConnection::next](../plugs/onlyalpha-data-source-binance/src/spot_source.rs) 的实际分支取预期。
+Spot 非 Bar 流保留原生文本和二进制处理。对同一合法 JSON 成交内容，文本帧走事实校验和落盘，二进制帧只持久化原文且不附事实。持久化成功后以 Invalid 结束该连接，失败则报告 Evidence。二进制帧不能推进光标或成为后续 Ready 的依据。执行组件区分帧类型，宿主核对事实与本次确认的帧。[Spot 事实流](../plugs/onlyalpha-data-source-binance/component/src/facts.rs) · [参考价核验](../crates/wasm-host/src/source_reference_price.rs) · [成交核验](../crates/wasm-host/src/source_trade.rs)
 
 Spot Reference 网络采集在启动前冻结经校验、排序去重且非空的 symbol 集合、采集时刻和环境。核对 exchangeInfo 与 executionRules 各自的实际路由、请求参数、原文 SHA 和角色，两个请求必须采用同一集合。原文归一化也使用调用方独立持有的范围，宿主校验返回 scope、原件和规范标的集合后才封存。USD-M 的采集时刻与 coverage 区间独立输入，区间为起点包含、终点排除，空终点表示开放。四个响应分别对应 exchangeInfo、fundingInfo、leverageBrackets 和账户。用 [Reference 捕获向量](../plugs/onlyalpha-data-source-binance/tests/reference_capture.rs) 对照同一会话中不同 symbol 集合、错角色或错参数、错标的范围，以及相同四份原文在不同合法 coverage 下的身份差异。倒置区间在归一化前拒绝。
 
 临时历史和临时订阅的核验材料只在本次操作内存中保留。历史 Bar 按实际 HTTP 接收时间确认闭合。临时流以调用方的闭合检查点开始，握手后用本连接首个有效 K 线确定补齐终点。闭合帧取自身序号，预览帧取前一序号。核对恢复上限、真实分页、检查点重叠及逐根连续交付后才返回 Ready。仅收到订阅 ACK 时仍处于恢复中。Ready 后发生连接中断或可恢复读取错误时，宿主先释放本操作持有的旧驱动句柄，按冻结配置退避，再交付 Recovering 并允许新连接。等待服从原操作截止时间和会话撤销。
 
-Probe 的类型化声明在无 I/O 的 metadata 阶段冻结。Spot 默认使用原生符号 BTCUSDT，保留 connectivity、historical-data、realtime-data、reference-data 及是否允许用户选择；Tushare 按冻结 venue 映射到 600000.XSHG 或 000001.XSHE，保留 authentication、connectivity、historical-data。宿主从声明和已验证配置解析默认或核对用户显式选值，按类型传 `spot-symbol` 或 canonical `instrument`。运行后核对同一目标、必需检查完整唯一、时序、原结果及错误。Spot 整体或单检查可 unavailable；Tushare 未提供的整体状态保持为空。USD-M 无 Probe 声明时在启动前返回 unsupported。
+Probe 的类型化声明在无 I/O 的 metadata 阶段冻结。Spot 默认使用 BTCUSDT，覆盖 connectivity、historical-data、realtime-data、reference-data，支持按声明选择其他目标。Tushare 的 XSHG、XSHE、XBSE 默认目标分别为 600000.XSHG、000001.XSHE、430047.XBSE，覆盖 authentication、connectivity、historical-data。宿主从已验证声明和配置解析同所目标，按类型传 `spot-symbol` 或规范 `instrument`。运行后核对目标、必需检查集合、时序、原件及错误。Spot 整体或单检查可 unavailable，Tushare 的整体状态为空。USD-M 无 Probe 声明时在启动前返回 unsupported。
 
 宿主在交给运输驱动前核对 Probe 标的、路由、参数、正文和本次操作已取得的前置证据。Spot 的历史窗口由本次服务器时间确定，实时深度需从目标订阅收到。Tushare 按采集起点的上海日期冻结日线查询。同一响应可以证明多项检查，每项状态与错误码分别由实际结果推导。
 
@@ -140,13 +141,15 @@ WIT `preflight` 只做稳定的命令语义和协议可表达性检查。取消�
 
 `poll` 成功返回前至少取得一条本次从活动订阅接收并读回的原始帧回执，即使该帧没有新增场所事实。空回执、连接结束或订阅失效均不能维持本次轮询的信任。
 
-只读的 `read-proof` 按现有真实查询选择依据。需要场所调用时，`venue` 至少包含本次操作的一条已核验回执，完整覆盖请求和查询对象。对于 Binance Spot 的 `trades(scope, None)` 或 `orders(scope, false)`，宿主先从同一作用域的完整 journal 前缀重建原跟踪提交集合。集合确实为空时，允许 `no-tracked-submits` 证明该前缀上的空列表，允许零场所请求。存在任意跟踪提交时，缺少该提交的完整实际查询证据即拒绝。无法读取前缀、错作用域、有成交序列参数的 Spot 查询、`orders(scope, true)` 和子集为空都不能走本地空集分支。`local-state` 仅用于可由原拥有者核对的本地连接变化，以及已认证 Spot 现金账户的空仓位。它不能替代成交、订单或同步查询证据。验收覆盖同一作用域的空 journal 成功返回且网络调用为零、非空 journal 的无回执拒绝、前缀读取失败、空场所回执数组和错误结果分支。
+只读的 `read-proof` 按现有真实查询选择依据。需要场所调用时，`venue` 至少包含本次操作的一条已核验回执，完整覆盖请求和查询对象。对于 Binance Spot 的 `trades(scope, None)` 或 `orders(scope, false)`，宿主先从同一作用域的完整 journal 前缀重建原跟踪提交集合。集合确实为空时，允许 `no-tracked-submits` 证明该前缀上的空列表，允许零场所请求。存在任意跟踪提交时，缺少该提交的完整实际查询证据即拒绝。已由规范事实确认的场所单号随对应 Journal 前缀传给执行与核验工件，后续请求和响应同时绑定该号。早于首次确认的前缀继续使用原客户单号。无法读取前缀、错作用域、有成交序列参数的 Spot 查询、`orders(scope, true)` 和子集为空都不能走本地空集分支。`local-state` 仅用于可由原拥有者核对的本地连接变化，以及已认证 Spot 现金账户的空仓位。它不能替代成交、订单或同步查询证据。验收覆盖同一作用域的空 journal 成功返回且网络调用为零、非空 journal 的无回执拒绝、前缀读取失败、空场所回执数组和错误结果分支。
 
 恢复输入由宿主按不可变 `checkpoint` 和有界批次读取。第一批没有前序回执，后续批次以已核对的上一条原观察序号和 SHA 开始，每批核对完整前后链。每条 REST 记录保留原 method、path、公开参数、完整原命令和 Retry-After。订阅保留原请求。WS 保留真实订阅、epoch 和每条观察的具体 journal 前缀。宿主从实际 journal 携带当时的前缀及原命令和派发序号，让客体重放核对事件到达前的已发状态。记录 hash 由原 ObservationStore 的拥有者计算和核对，重建现行 WS 观察记录时按原帧观察状态 200。有效事实经原拥有者消化。回放完成、同版工件或网络连接本身不能恢复 Ready。
 
 ### Broker 收敛与 Ready
 
-`start-synchronize` 由已核验的 Broker 作用域签发同步用途的 `broker-reconcile`；该用途绑定账号、完整 journal 前缀和活动订阅。`start-reconcile` 的对账用途另绑单一原命令。宿主在同步开始撤销新单信任，交付可追溯的延后帧，确认原 pending 已消费、订阅 epoch 有效且前缀未跳跃。拿到 `synchronization-observation` 后分别查验实际已签名账户与认证信息、完整 open-orders 回执、所有已跟踪提交的最近相同订单视图和完整成交回执。未派发订单不可出现在开放订单。已派发订单用首次和复查的订单观测核对状态、更新时点、场所订单和客户身份；与 open-orders、原 `RuntimeReader::order_view`、已确认的应用回执和原 Broker `CommandState::Resolved` 逐项一致时才能继续。核对同步期间 journal/订阅变化及实际 `canTrade` 与配置持有的交易权限，经原 Broker 的 `set_connection/set_health/ready` 发布宿主 Ready。认证只返回运输连接及认证观察。ReadOnly、缺页、未知发单、待回执、订阅切换或端口错配都不能授予新单资格。用 [现行同步算法](../plugs/onlyalpha-broker-binance/src/discovery.rs) 和 [恢复向量](../plugs/onlyalpha-broker-binance/src/tests/venue_recovery.rs) 核对收敛、错 scope、缺回执和重新收敛，原取消及查询按其独立权限接续。
+宿主将安装时冻结的账号配置按值传给 `check-read`、`check-ingress`、`check-discovery`、`check-synchronization` 和 `check-replay`。Binance 核验器用这份配置核对原始账户响应中的 UID、币种和精度。开始查询时，`start-read` 取得宿主确认的 Journal 前缀、原命令及活动订阅。轮询期间每条帧回执带有该帧实际观察位置的上下文。撤单用原 Runtime 订单视图确认场所单号，对账从原 Journal 读取此前发现的身份与摘要。核验器始终零导入。[Broker 执行契约](../contracts/wasm/v3/broker.wit) · [独立核验契约](../contracts/wasm/v3/broker-verifier.wit)
+
+`start-synchronize` 由已核验的 Broker 作用域签发同步用途的 `broker-reconcile`；该用途绑定账号、完整 journal 前缀和活动订阅。`start-reconcile` 的对账用途另绑单一原命令。宿主在同步开始撤销新单信任，交付可追溯的延后帧，确认原 pending 已消费、订阅 epoch 有效且前缀未跳跃。拿到 `synchronization-observation` 后分别查验实际已签名账户与认证信息、完整 open-orders 回执、所有已跟踪提交的最近相同订单视图和完整成交回执。未派发订单不可出现在开放订单。已派发订单用首次和复查的订单观测核对状态、更新时点、场所订单和客户身份；与 open-orders、原 `RuntimeReader::order_view`、已确认的应用回执和原 Broker `CommandState::Resolved` 逐项一致时才能继续。核对同步期间 journal/订阅变化及实际 `canTrade` 与配置持有的交易权限，经原 Broker 的 `set_connection/set_health/ready` 发布宿主 Ready。认证只返回运输连接及认证观察。ReadOnly、缺页、未知发单、待回执、订阅切换或端口错配都不能授予新单资格。用 [现行同步算法](../plugs/onlyalpha-broker-binance/src/guest_recovery.rs) 和 [恢复向量](../plugs/onlyalpha-broker-binance/tests/support/live/capacity.rs) 核对收敛、错 scope、缺回执和重新收敛，原取消及查询按其独立权限接续。
 
 ## 对外 JSON 与验收
 
@@ -157,9 +160,9 @@ WIT `preflight` 只做稳定的命令语义和协议可表达性检查。取消�
 | `urn:onlyalpha:json:plugin-manifest:1` / schema_version 1 | 原生声明由 `Descriptor::from_json` 经 `integration-contract::json_contract::manifest` 校验，对应 Binance/Tushare authoring | 现行固定 Spot 声明通过；同一字节形状中 schema_version 错误、重复 category、固定工作预算不足分别拒绝；结构正确但与实际插件 ID/能力不符后续装配拒绝 |
 | `urn:onlyalpha:json:plugin-configuration:1` / schema_version 1 | 上述 parser 校验 manifest 的 `configuration_contract` 定义。用户提供的配置值由 `Registration::validate_public_configuration` 与所属插件校验 | 合法独立非秘密字段定义通过；删除 required 或把 default 定义为超界值分别在结构或字段关系处失败。配置输入取 Spot 合法 environment/profile，混用 Testnet/Public 或出现 token 必须拒绝 |
 | `urn:onlyalpha:json:plugin-probe:1` / probe_version 1、2 | parser 校验 `probe_contract` 声明，由 `Probe::parse` 检查绑定。Probe 返回的真实报告由调用方按观测语义校验，不用声明 Schema 验报告 | 合法 Spot 默认标的及 Tushare 交易所映射分别通过；缺失 `probe_checks`、错类型或修改已绑定声明指纹分别拒绝。实际 Probe 的超时或缺项不生成 Ready |
-| `urn:onlyalpha:json:tushare-table:1` | Tushare Provider 实际 HTTP 表格输入，经 `http::Table::decode` 校验，继续适用 | 正常 fields/items 成为类型化表；重复 fields 键或行宽不符分别在 JSON/领域层失败。保留原文用于日线重放，WIT 传入的是具体 Provider 原响应 |
+| `urn:onlyalpha:json:tushare-table:1` | Tushare Provider 实际 HTTP 表格输入，经 `protocol::Table::decode` 校验 | 正常 fields/items 成为类型化表。重复 fields 键或行宽不符分别在 JSON 和协议校验时失败。原页随操作确认保存，用于日线、证券和日历重放。 |
 
-[现行 Schema 入口](../crates/integration-contract/src/json_contract.rs) · [Tushare 读取](../plugs/onlyalpha-data-source-tushare/src/http.rs)
+[现行 Schema 入口](../crates/integration-contract/src/json_contract.rs) · [Tushare 协议](../plugs/onlyalpha-data-source-tushare/src/protocol.rs)
 
 本阶段通过 `python3 scripts/unit_tests.py` 执行现有 `wit-parser` 契约单测，独立预期核对整个包、world 依赖、函数、资源借用和关键记录/判别项。实际组件实现的检查还须覆盖以下行为，引用已存在的原生独立向量作为预期。宿主及真实客体尚未实现的部分按任务 7/8 验收。
 

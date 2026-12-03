@@ -1,21 +1,9 @@
 //! Explicit provider identities and joined historical Reference conversion.
-use crate::http::{Error, Result};
+use crate::protocol::{Error, Result};
 use onlyalpha_market_cn_ashare::Reference;
 use serde_json::{Value, json};
 
-pub fn symbol(instrument_id: &str) -> Result<String> {
-    let (code, venue) = instrument_id.rsplit_once('.').ok_or(Error::Configuration)?;
-    if code.len() != 6 || !code.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(Error::Configuration);
-    }
-    let suffix = match venue {
-        "XSHG" => "SH",
-        "XSHE" => "SZ",
-        "XBSE" => "BJ",
-        _ => return Err(Error::Configuration),
-    };
-    Ok(format!("{code}.{suffix}"))
-}
+pub use crate::protocol::symbol;
 /// Requires explicitly joined historical ST/suspension/effective/version fields.
 /// Current stock name and price Bars never substitute for historical Reference.
 pub fn ashare_reference(raw: &Value) -> Result<Reference> {

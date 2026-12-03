@@ -199,7 +199,7 @@ pub(super) struct SpotBars {
     resume_limit: u16,
     stream: bool,
     last: Option<i64>,
-    last_bar: Option<Bar>,
+    known: std::collections::BTreeMap<i64, Bar>,
     window: Option<Window>,
     subscription_id: Option<u64>,
     handle: Option<u64>,
@@ -367,7 +367,7 @@ impl SpotBars {
             resume_limit: config.resume_max_bars,
             stream,
             last,
-            last_bar: None,
+            known: Default::default(),
             window: (!stream).then_some(Window {
                 cursor: input.start_ms,
                 end: input.end_ms,
@@ -455,7 +455,10 @@ impl SpotBars {
         }
         if bar.closed {
             self.last = Some(seq);
-            self.last_bar = Some(bar.clone());
+            self.known.insert(seq, bar.clone());
+            while self.known.len() > usize::from(self.resume_limit) + 1 {
+                self.known.pop_first();
+            }
         }
         Ok(())
     }
@@ -467,19 +470,31 @@ impl SpotBars {
         Ok(())
     }
 
-    pub(super) fn resume_anchor(&self, row: &SourceObservation) -> Result<usize> {
-        if !self.stream || !matches!(row.raw, SourceRaw::Http(_)) {
+    pub(super) fn confirmed_overlap(&self, row: &SourceObservation) -> Result<usize> {
+        if !self.stream {
             return Ok(0);
         }
-        if let (Some(last), Some(Fact::Bar(first))) = (self.last, row.value.facts.first())
-            && super::event_nanos(&first.start)? / (self.stride() * 1_000_000) == last
-        {
-            if self.last_bar.as_ref().is_some_and(|known| known != first) {
-                return Err(source_failure("WASM_SOURCE_BAR_CONFLICT"));
+        if let (Some(last), Some(Fact::Bar(first))) = (self.last, row.value.facts.first()) {
+            let slot = super::event_nanos(&first.start)? / (self.stride() * 1_000_000);
+            if slot <= last {
+                match (self.known.get(&slot), &row.raw) {
+                    (Some(known), _) if known == first => return Ok(1),
+                    // A caller-supplied sequence has no local confirmed Bar until the REST anchor.
+                    (None, SourceRaw::Http(_)) if slot == last => return Ok(1),
+                    _ => return Err(source_failure("WASM_SOURCE_BAR_CONFLICT")),
+                }
             }
-            return Ok(1);
         }
         Ok(0)
+    }
+
+    pub(super) fn confirm_overlap(&mut self, row: &SourceObservation, count: usize) {
+        if count == 1
+            && let (Some(last), SourceRaw::Http(_), Some(Fact::Bar(bar))) =
+                (self.last, &row.raw, row.value.facts.first())
+        {
+            self.known.entry(last).or_insert_with(|| bar.clone());
+        }
     }
 
     fn decode_page(&self, response: &super::Response, window: Window) -> Decoded<Page> {
