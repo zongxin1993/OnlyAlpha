@@ -2104,6 +2104,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "onlyalpha-portfolio"
+version = "0.11.1"
+dependencies = [
+ "onlyalpha-domain",
+]
+
+[[package]]
 name = "onlyalpha-position"
 version = "0.11.1"
 dependencies = [
