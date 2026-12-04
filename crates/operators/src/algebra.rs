@@ -1,6 +1,7 @@
 //! Decimal common algebra for native operators. No I/O, registration,
-//! identity or Python boundary. Arithmetic uses precision 28 HALF_EVEN and q12
-//! public outputs. Every numeric zero is canonical positive zero, including
+//! identity or Python boundary. Factor kernels use precision 28 HALF_EVEN and
+//! q12 outputs. The rational power certifier exposes unquantized bounds.
+//! Every factor kernel zero is canonical positive zero, including
 //! signed-zero input spellings and negative results rounded to zero. This API
 //! does not preserve Python Decimal signed-zero representations.
 //! Cross-section columns describe one already bound event-time plane in canonical
@@ -15,6 +16,7 @@ mod regression_residual3;
 pub use bigdecimal::BigDecimal as Decimal;
 use bigdecimal::{RoundingMode, ToPrimitive, Zero};
 use num_bigint::{BigInt, Sign};
+pub use power::certify_positive_rational_power;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 #[path = "builtin/mod.rs"]

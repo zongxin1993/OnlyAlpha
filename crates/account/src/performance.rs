@@ -1,6 +1,6 @@
 use crate::{Manager, model::*};
 use bigdecimal::Zero;
-use num_bigint::BigInt;
+use onlyalpha_analytics::equity_change_rate;
 use onlyalpha_domain::time::OnlyTimestamp;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -22,34 +22,10 @@ impl Performance {
         Ok(onlyalpha_json::compact_bytes(&self.value))
     }
 }
-// Exact rational rounding: BigDecimal's default division precision is not a semantic input.
-fn ratio(n: &Decimal, d: &Decimal) -> Option<String> {
-    if d <= &Decimal::zero() {
-        return None;
-    }
-    let (mut a, sa) = n.as_bigint_and_exponent();
-    let (mut b, sb) = d.as_bigint_and_exponent();
-    let shift = 8 + sb - sa;
-    let exponent = u32::try_from(shift.unsigned_abs()).expect("bounded monetary scale");
-    let power = BigInt::from(10).pow(exponent);
-    if shift >= 0 {
-        a *= power;
-    } else {
-        b *= power;
-    }
-    let negative = a < BigInt::zero();
-    if negative {
-        a = -a;
-    }
-    let mut q = &a / &b;
-    let twice = (&a % &b) * 2;
-    if twice > b || (twice == b && &q % 2 != BigInt::zero()) {
-        q += 1;
-    }
-    if negative {
-        q = -q;
-    }
-    Some(Decimal::new(q, 8).to_plain_string())
+fn rate(equity: &Decimal, basis: &Decimal) -> Result<Option<String>, Error> {
+    equity_change_rate(equity, basis)
+        .map(|value| value.map(|value| value.to_plain_string()))
+        .map_err(|error| Error(error.to_string()))
 }
 /// Pure Account drawdown projection with the same bounds and single final
 /// half-even rounding as Account Performance. Non-positive peaks are undefined.
@@ -59,7 +35,7 @@ pub fn equity_drawdown(
 ) -> Result<Option<onlyalpha_domain::numeric::OnlyDecimal>, Error> {
     let equity = analytical(&json!(equity.to_string()))?;
     let peak = analytical(&json!(high_water_mark.to_string()))?;
-    ratio(&(&equity - &peak), &peak)
+    rate(&equity, &peak)?
         .map(|value| value.parse().map_err(Error::from))
         .transpose()
 }
@@ -100,7 +76,7 @@ impl Manager {
             let snapshot = candidate.snapshot();
             let equity = analytical(&snapshot["equity"])?;
             peak = peak.max(equity.clone());
-            current = ratio(&(&equity - &peak), &peak);
+            current = rate(&equity, &peak)?;
             if let Some(ref raw) = current {
                 let drawdown = analytical(&json!(raw))?;
                 maximum = Some(maximum.map_or(drawdown.clone(), |m| m.min(drawdown)));
@@ -129,7 +105,7 @@ impl Manager {
             flags.insert("EXTERNAL_CASH_FLOW_REQUIRES_TWR".into());
             None
         } else {
-            ratio(&(&final_equity - &initial), &initial)
+            rate(&final_equity, &initial)?
         };
         let summary = json!({"authority":"ACCOUNT","initial_equity":formatted(&initial,self.precision),"final_equity":formatted(&final_equity,self.precision),"realized_pnl":final_snapshot["realized_pnl"],"unrealized_pnl":final_snapshot["unrealized_pnl"],"fees":final_snapshot["fees"],"net_pnl":formatted(&(&final_equity-&initial-&external),self.precision),"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred,"return_since_start":return_since_start,"high_water_mark":formatted(&peak,self.precision),"current_drawdown":current,"maximum_drawdown":maximum.map(|v|formatted(&v,8)),"drawdown_basis":"ACCOUNT_EQUITY","valuation_count":points.len(),"quality_flags":flags});
         let mut value = json!({"schema_version":1,"semantic_version":"ACCOUNT_PERFORMANCE@1","scope":self.config,"initial_time":genesis["time"],"account_checkpoint":self.checkpoint()?.1,"timeline":points,"summary":summary});
@@ -140,6 +116,80 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_bigint::BigInt;
+
+    #[test]
+    fn performance_identity_tracks_the_replayed_account_history() {
+        let config = json!({
+            "schema_version": 2, "position_configuration": "b".repeat(64),
+            "engine": "engine", "runtime": "runtime", "account": "account", "gateway": "gateway",
+            "generation": "generation", "account_type": "CASH",
+            "currency": {"schema_version": 1, "code": "USD", "precision": 2, "currency_type": "FIAT"},
+            "initial_cash": "1000.00"
+        });
+        let genesis = OnlyTimestamp::from_unix_nanos(0.into());
+        let mut account = Manager::new(config.clone()).unwrap();
+        for (n, amount) in [(1, "200.00"), (2, "-100.00")] {
+            account
+                .apply(&json!({
+                    "schema_version": 1, "engine": "engine", "runtime": "runtime",
+                    "account": "account", "gateway": "gateway", "generation": "generation",
+                    "command_id": format!("command-{n}"), "cause": "a".repeat(64), "time": n,
+                    "op": "ECONOMIC", "payload": {
+                        "schema_version": 1, "cashflow": format!("flow-{n}"),
+                        "source_fact": format!("source-{n}"), "kind": "REALIZED_PNL",
+                        "amount": amount, "instrument": "600000.XSHG"
+                    }
+                }))
+                .unwrap();
+        }
+        let result = account.performance(&genesis).unwrap();
+        assert_eq!(
+            digest(&result.encode().unwrap()),
+            "e0e799396da2b469537b5ffda24da7c7dd24b3045d9da8881eba70cf1fdd1108"
+        );
+        assert_eq!(
+            result.record()["summary"]["maximum_drawdown"],
+            "-0.08333333"
+        );
+        assert_eq!(
+            result.record()["summary"]["return_since_start"],
+            "0.10000000"
+        );
+
+        let (bytes, identity) = account.checkpoint().unwrap();
+        let mut restored = Manager::new(config).unwrap();
+        restored.restore(&bytes, &identity).unwrap();
+        assert_eq!(restored.performance(&genesis).unwrap(), result);
+
+        for (n, kind) in [(3, "DEPOSIT"), (4, "WITHDRAWAL")] {
+            account
+                .apply(&json!({
+                    "schema_version": 1, "engine": "engine", "runtime": "runtime",
+                    "account": "account", "gateway": "gateway", "generation": "generation",
+                    "command_id": format!("command-{n}"), "cause": "a".repeat(64), "time": n,
+                    "op": "CASH_CHANGE", "payload": {
+                        "schema_version": 1, "change": format!("change-{n}"),
+                        "source_fact": format!("source-{n}"), "kind": kind, "amount": "100.00"
+                    }
+                }))
+                .unwrap();
+        }
+        let record = account.performance(&genesis).unwrap().record();
+        let summary = &record["summary"];
+        assert_eq!(summary["external_cash_flow"], "0.00");
+        assert_eq!(summary["external_cash_flow_occurred"], true);
+        assert!(summary["return_since_start"].is_null());
+        assert_eq!(summary["drawdown_basis"], "ACCOUNT_EQUITY");
+        assert_eq!(summary["maximum_drawdown"], "-0.08333333");
+        assert!(
+            summary["quality_flags"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("EXTERNAL_CASH_FLOW_REQUIRES_TWR"))
+        );
+    }
+
     #[test]
     fn exact_ratio_half_even_and_large_coefficients() {
         for (n, d, expected) in [
@@ -150,32 +200,35 @@ mod tests {
             ("1", "12", "0.08333333"),
         ] {
             assert_eq!(
-                ratio(
-                    &analytical(&json!(n)).unwrap(),
-                    &analytical(&json!(d)).unwrap()
-                ),
+                {
+                    let basis = analytical(&json!(d)).unwrap();
+                    let equity = analytical(&json!(n)).unwrap() + &basis;
+                    rate(&equity, &basis).unwrap()
+                },
                 Some(expected.into())
             );
         }
         let n = format!("{}1", "1".repeat(300));
         let d = format!("{}0", "1".repeat(300));
         assert_eq!(
-            ratio(
-                &analytical(&json!(n)).unwrap(),
-                &analytical(&json!(d)).unwrap()
-            ),
+            {
+                let basis = analytical(&json!(d)).unwrap();
+                let equity = analytical(&json!(n)).unwrap() + &basis;
+                rate(&equity, &basis).unwrap()
+            },
             Some("1.00000000".into())
         );
         let scale = BigInt::from(10).pow(300);
         let denominator: BigInt = &scale * 3;
         let numerator: BigInt = &denominator + BigInt::from(15) * BigInt::from(10).pow(291) + 1;
         assert_eq!(
-            ratio(
-                &analytical(&json!(numerator.to_string())).unwrap(),
-                &analytical(&json!(denominator.to_string())).unwrap()
-            ),
+            {
+                let basis = analytical(&json!(denominator.to_string())).unwrap();
+                let equity = analytical(&json!(numerator.to_string())).unwrap() + &basis;
+                rate(&equity, &basis).unwrap()
+            },
             Some("1.00000001".into())
         );
-        assert_eq!(ratio(&Decimal::zero(), &Decimal::zero()), None);
+        assert_eq!(rate(&Decimal::zero(), &Decimal::zero()).unwrap(), None);
     }
 }
