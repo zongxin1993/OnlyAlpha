@@ -82,6 +82,10 @@ mod factor_group;
 mod factor_outputs;
 
 #[cfg(test)]
+#[path = "tests/panel_membership.rs"]
+mod panel_membership;
+
+#[cfg(test)]
 #[path = "tests/fractal_reference.rs"]
 mod fractal_reference;
 

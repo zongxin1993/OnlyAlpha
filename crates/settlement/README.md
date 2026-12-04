@@ -27,6 +27,8 @@ pub use authority::Authority;
 pub use model::{Error, Instruction, Maturity, compile, digest, resolve_schedule};
 ```
 
+有限回测可通过 \`Authority::admit_fill_quantum_order\` 绑定冻结成交单位。订单总量和每笔成交都必须是该单位的整数倍。准入按剩余数量可产生的最坏成交笔数预留指令位置，恢复时重验模型和已记录逐笔成交。使用前由交易装配方核对模型与运行配置、执行政策及费用估计证据。 [结算 Authority](src/authority.rs)
+
 ## 状态与生命周期
 
 Authority 管理作用域内序列和结算投影，通过 checkpoint / restore 校验恢复。调用方负责持久化和跨组件应用，时间与政策作为明确输入，不能从宿主时钟隐式推进结算。

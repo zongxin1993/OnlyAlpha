@@ -1290,6 +1290,12 @@ fn verify_orders_and_positions<'a>(
                 let origin = origins
                     .get(order)
                     .ok_or_else(|| err("RESULT_FINITE_ORDER"))?;
+                if !perpetual && matches!(op, "ACCEPT" | "TERMINAL") {
+                    Components::require_fill_model_source(
+                        &origin.admission["payload"]["settlement_fill_contract"],
+                        input,
+                    )?;
+                }
                 match op {
                     "SUBMISSION" => genesis.apply_order_submission(input)?,
                     "CANCEL" => genesis.apply_order_cancel(input)?,
@@ -1550,6 +1556,10 @@ fn verify_orders_and_positions<'a>(
         let snapshot = if perpetual {
             genesis.apply_native_order_fact(input, order, &payload["broker"]["record"])?
         } else {
+            Components::require_fill_model_source(
+                &origin.admission["payload"]["settlement_fill_contract"],
+                input,
+            )?;
             genesis.apply_spot_order_fill(input, order)?
         };
         let terminal = snapshot["status"] == "FILLED";

@@ -24,7 +24,16 @@ impl OnlyAlphaRuntime {
         G: AuthorizedLiveGateway<O>,
     {
         check_binding(binding, execution.binding(), "LIVE", execution.scope())?;
-        let mut engine = self.trading_engine(instruments, factors)?;
+        if execution.owner().portfolio_binding() != binding.portfolio()
+            || (binding.portfolio().is_some() && !execution.requires_durable_input())
+        {
+            return Err(super::error("TRADING_PORTFOLIO_BINDING"));
+        }
+        let mut engine = self.trading_engine(instruments, factors)?.bind_portfolio(
+            &strategy,
+            binding.configuration(),
+            binding.portfolio(),
+        )?;
         let recovery = execution.recover_input().and_then(|seal| {
             if let Some(seal) = seal {
                 if seal

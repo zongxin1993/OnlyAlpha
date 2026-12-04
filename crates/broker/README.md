@@ -26,7 +26,7 @@ economic_through_ns 是有符号经济时间的封闭前缀，与本次已观察
 
 `BrokerCommand`、`Fact` 和 `Scope` 解码规范记录。[`Scope::backtest`](src/model.rs) 接收类型化的引擎、Runtime、Gateway 和账户标识，以及代际 SHA-256，生成经过同一协议校验的回测作用域。`Broker::recover` 从 Journal 重建协议状态，`dispatch`、`ingest`、`acknowledge`、`reconcile`、`resolve` 推进原命令。`TradingPort`、`RuntimeReader`、`Journal` 及查询端口由调用方实现。
 
-`begin_external_dispatch` 在原 INTENT 上追加冻结 WASM 安装关系，并为本次已确认的 DISPATCHED 返回可消费一次的资格。`consume_external_dispatch` 重读原派发、当前 Broker 健康与 Runtime 资格。`recover_external_dispatch` 返回原观察和状态，供核验结果和对账使用。`journal_prefix` 与 `commands_at` 从同一个已验证 Journal 取得原前缀和派发关联。`venue_order_at` 按同一前缀返回规范事实首次确立的场所单号。调用方按操作预算限制原命令数量，超限时整次查询失败。`discovery_facts_at` 读取同一前缀下指定原命令已确认的发现事实，核对重复身份与正文摘要。[命令状态机](src/protocol.rs) · [派发端口](src/ports.rs)
+`begin_external_dispatch` 在原 INTENT 上追加冻结 WASM 安装关系，并为本次已确认的 DISPATCHED 返回可消费一次的资格。`consume_external_dispatch` 重读原派发、当前 Broker 健康与 Runtime 资格。`recover_external_dispatch` 返回原观察和状态，供核验结果和对账使用。`journal_prefix` 与 `commands_at` 从同一个已验证 Journal 取得原前缀和派发关联。`venue_order_at` 按同一前缀返回规范事实首次确立的场所单号。调用方按操作预算限制原命令数量，超限时整次查询失败。恢复时，`acknowledged_observation_suffix` 核对原前缀和后续日志，仅返回已确认 ACK 对应的首次观察及其原应用凭据。发现新命令、冲突或待处理事实时返回错误。`discovery_facts_at` 读取同一前缀下指定原命令已确认的发现事实，核对重复身份与正文摘要。[命令状态机](src/protocol.rs) · [派发端口](src/ports.rs)
 
 金额、数量与价格按 Domain 类型的精度和规范文本校验，包含八位精度零值与小额的指数表示。解析会在展开前限制指数，并保留 128 字节文本边界及数量非负约束。
 

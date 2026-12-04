@@ -10,6 +10,7 @@ pub mod durability;
 pub mod research;
 mod session;
 pub mod trading;
+pub mod universe;
 
 use onlyalpha_calculation::factor_expr::BoundFactorGroup;
 use onlyalpha_domain::identifiers::OnlyInstrumentId;

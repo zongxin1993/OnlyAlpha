@@ -12,6 +12,7 @@ pub use math::{MissingCounts, SeriesStatistics, SignStatistics, StatisticRow, St
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, time::OnlyTimestamp};
 use onlyalpha_execution::Error;
 use onlyalpha_operators::algebra::Decimal;
+use sha2::{Digest, Sha256};
 pub use plan::StatisticsPlan;
 pub use summary::{
     CoverageSummary, SliceMeanStatistics, SliceStatistics, StabilitySummary, TimeSlice,
@@ -70,6 +71,7 @@ pub struct FactorPairComparison {
 pub struct FactorReport {
     snapshot: String,
     content_digest: String,
+    observation_selection_digest: Option<String>,
     instruments: Vec<OnlyInstrumentId>,
     timestamps: Vec<OnlyTimestamp>,
     warmup: usize,
@@ -88,6 +90,10 @@ impl FactorReport {
     }
     pub fn content_digest(&self) -> &str {
         &self.content_digest
+    }
+    /// 摘要绑定同一面板上的逐时点统计样本选择。
+    pub fn observation_selection_digest(&self) -> Option<&str> {
+        self.observation_selection_digest.as_deref()
     }
     pub fn instruments(&self) -> &[OnlyInstrumentId] {
         &self.instruments
@@ -122,11 +128,15 @@ fn compare<'a>(
     a: SeriesRef<'a>,
     b: SeriesRef<'a>,
     minimum: usize,
+    selection: Option<&'a [Vec<bool>]>,
 ) -> impl Iterator<Item = Result<StatisticRow, Error>> + 'a {
     (a.axis.warmup..a.axis.timestamps.len()).map(move |t| {
         let mut pairs = Vec::new();
         let mut missing = MissingCounts::default();
-        for (first, second) in a.values.iter().zip(b.values) {
+        for (instrument, (first, second)) in a.values.iter().zip(b.values).enumerate() {
+            if selection.is_some_and(|selection| !selection[t][instrument]) {
+                continue;
+            }
             match (&first[t], &second[t]) {
                 (Some(x), Some(y)) => pairs.push((x, y)),
                 (None, Some(_)) => missing.missing_factor_only += 1,
@@ -165,6 +175,23 @@ impl TryFrom<StatisticRow> for FactorPairRow {
 }
 
 pub fn evaluate(input: EvaluationInput<'_>, plan: &StatisticsPlan) -> Result<FactorReport, Error> {
+    evaluate_inner(input, plan, None)
+}
+
+/// 逐时点选择进入统计的标的。每行按输入轴排列，未选标的不计入缺测。
+pub fn evaluate_selected<'a>(
+    input: EvaluationInput<'a>,
+    plan: &StatisticsPlan,
+    selection: &'a [Vec<bool>],
+) -> Result<FactorReport, Error> {
+    evaluate_inner(input, plan, Some(selection))
+}
+
+fn evaluate_inner<'a>(
+    input: EvaluationInput<'a>,
+    plan: &StatisticsPlan,
+    selection: Option<&'a [Vec<bool>]>,
+) -> Result<FactorReport, Error> {
     let axis = input.axis;
     let minimum = input.minimum_observations;
     if minimum < 2 {
@@ -178,13 +205,31 @@ pub fn evaluate(input: EvaluationInput<'_>, plan: &StatisticsPlan) -> Result<Fac
         input.targets.len(),
     )?;
     axis.validate()?;
+    let observation_selection_digest = if let Some(selection) = selection {
+        if selection.len() != axis.timestamps.len()
+            || selection.iter().any(|row| row.len() != axis.instruments.len())
+        {
+            return Err(error("RESEARCH_STATISTICS_SELECTION_AXIS"));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"onlyalpha.research.observation-selection.v1\0");
+        hash.update(axis.snapshot);
+        hash.update(axis.content_digest);
+        for row in selection {
+            hash.update(row.iter().map(|&included| u8::from(included)).collect::<Vec<_>>());
+        }
+        Some(input::finish_digest(hash))
+    } else {
+        None
+    };
     let factors = input::bind(axis, input.factors.iter().map(|r| r.0))?;
     let targets = input::bind(axis, input.targets.iter().map(|r| r.0))?;
     let selected = plan.resolve_pairs(&factors)?;
     let mut comparisons = Vec::with_capacity(factors.len() * targets.len());
     for (factor_index, factor) in input.factors.iter().enumerate() {
         for (target_index, target) in input.targets.iter().enumerate() {
-            let rows = compare(factor.0, target.0, minimum).collect::<Result<Vec<_>, _>>()?;
+            let rows =
+                compare(factor.0, target.0, minimum, selection).collect::<Result<Vec<_>, _>>()?;
             let (ic_statistics, rank_ic_statistics) = effects(&rows)?;
             let coverage = summary::coverage(&rows)?;
             let stability = if plan.slices().is_empty() {
@@ -213,6 +258,7 @@ pub fn evaluate(input: EvaluationInput<'_>, plan: &StatisticsPlan) -> Result<Fac
             input.factors[first_index].0,
             input.factors[second_index].0,
             minimum,
+            selection,
         )
         .map(|row| FactorPairRow::try_from(row?))
         .collect::<Result<Vec<_>, Error>>()?;
@@ -229,6 +275,7 @@ pub fn evaluate(input: EvaluationInput<'_>, plan: &StatisticsPlan) -> Result<Fac
     Ok(FactorReport {
         snapshot: axis.snapshot.into(),
         content_digest: axis.content_digest.into(),
+        observation_selection_digest,
         instruments: axis.instruments.to_vec(),
         timestamps: axis.timestamps.to_vec(),
         warmup: axis.warmup,

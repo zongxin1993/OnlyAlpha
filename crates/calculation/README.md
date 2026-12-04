@@ -54,6 +54,8 @@ pub use implementation_artifact::ImplementationArtifact;
 
 - 顶层类型静态区分 `FactorExpr` 与 `TargetExpr`：`FactorExpr` 在编译期强制拒绝一切前视偏移（如 `Ref($x, -n)`、`Lead($x, n)`、负窗口期）与账户／持仓／资金／成交／时钟／随机数／未来标签输入，并支持单序列 `evaluate_vector`、`event_executor` 以及对齐多标的面板 `evaluate_panel`、`panel_event_executor`；`TargetExpr` 仅限 Research 评估标签，允许显式有界前瞻偏移，类型系统禁止其构造事件执行器或进入交易引擎。
 - `CSScale(x)` 用当日有效截面的绝对值之和归一化，`GroupDemean(x, group)` 按当日数值分组去均值，两者通过面板执行。`Product(x, n)` 计算完整窗口的连乘，`SMA(x, n, m)` 从首个有效值按整数权重 `m/n` 递推，`Pow(x, y)` 逐点计算幂。窗口和权重须为编译期常量，递推权重随 DAG 指纹绑定。
+- `FactorExpr::evaluate_panel_with_membership` 接收按「时间、标的」排列的成员矩阵，`PanelEventExecutor::step_with_membership` 接收单拍成员行。每个截面算子只取当期成员，时序算子继续消费完整行情。调用方负责验证标的轴、时间轴、成员覆盖及回放时的成员输入绑定。行数或列数不符时返回 `FACTOR_EXPR_INPUT_LENGTH_MISMATCH`，事件步数和状态保持原值。
+- 成员证据缺失时，`PanelEventExecutor::step_without_cross_section` 继续推进原始行情。截面节点及其下游在该拍输出缺值，依赖截面的滚动节点按缺测处理该拍。
 - `RegressionResidual3(y, x1, x2, x3, n)` 求滚动三元回归的末点残差，`ConditionalBeta(y, x, cond, n)` 在最近 `n` 个事件内按条件求回归斜率，`CumProductIf(value, cond)` 从 1 开始按条件累乘。后二者以条件值等于 1 为真。回归窗口下限分别是 5 和 2，窗口计算预算累计每个输入列的访问量。
 - 编译阶段完成公共子表达式去重（CSE）、静态预热长度与资源预算计算、规范表达与 SHA-256 指纹绑定；`EventExecutor` 与 `PanelEventExecutor` 支持事务化 `step` 与 `DagState`／`PanelDagState` 检查点恢复（含规范 JSON 编解码与指纹绑定校验）。
 - q28 时序向量及面板执行可将列的最后一份实参直接交给算子，并原地量化最终输出。预检按逻辑数值槽位计入同时存活的列、当前输出、实际实参副本和声明的状态槽。同一指令重复使用的列只有最后一份实参可以接管原列。容器及分配器容量不属于该计量，工作量上界仍按全轴保守计入算子及所有实参。
