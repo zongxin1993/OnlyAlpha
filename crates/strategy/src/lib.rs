@@ -3,8 +3,13 @@ pub mod callback;
 pub mod definition;
 pub mod freeze;
 mod record;
+pub mod weekly_momentum_top10;
 pub use record::record_fingerprint;
 
 #[cfg(test)]
 #[path = "tests/freeze_tests.rs"]
 mod freeze_tests;
+
+#[cfg(test)]
+#[path = "tests/weekly_momentum_top10.rs"]
+mod weekly_momentum_top10_tests;

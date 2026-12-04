@@ -2191,6 +2191,7 @@ dependencies = [
  "num-bigint",
  "onlyalpha-domain",
  "onlyalpha-json",
+ "onlyalpha-portfolio",
  "serde_json",
  "sha2 0.11.1",
 ]

@@ -144,6 +144,8 @@ let slice = report.slice_view(0, 0)?;
 
 `PortfolioAdmissionTiming::AtDecision` 在决策事件准入。有限回测可冻结 `NextObservation`，在原输入中的下一个行情事件重新读取成员和账户证据。若要用次开盘准入，输入应包含该开盘时点。成员缺档时纯时序仍推进，截面及其下游按当前拍缺测处理。原订单的成交、撤单和对账继续由相应所有者处理。
 
+[每周动量前十等权](../strategy/src/weekly_momentum_top10.rs)由 Strategy 的原生组合入口装载，经 `PortfolioCallback` 调用。策略把当期候选和冻结因子交给组合库，Runtime 使用同一条目标换算和订单执行链。受控有限回测由调用方装配经济与场所端口，生产接线还需要对应宿主和原始证据。
+
 组合 SIM／LIVE 的恢复同时核对成员证据、行情位置、Broker 前缀和经济事实封存。行情封存之后的场所回报须有原 Broker 确认，经济事务追加须与对应的原应用凭据逐笔吻合。无法核对时进入恢复状态。有限回测的 [FillQuantum](src/trading/backtest.rs) 将冻结成交单位及费用估计绑定到原准入。实际成交与订单总量必须是该单位的整数倍。
 
 只保存紧凑输入、事件和幂等索引，限制单输入 64 KiB、事实总编码 128 MiB、最多一百万条事实；该上限不包含分配器开销，RSS 须另测。结束时一次性生成 Account／Ledger 时间线、对账和完整经济结果；不把每步的完整 checkpoint 保存为历史。`CompletedSession` 只证明本会话结束，行情耗尽由 Backtest 证明，Backend 另加作业与发布条件。内存丢失后不能宣称可断点续算，由后端在新 Attempt 上按原冻结输入重算。

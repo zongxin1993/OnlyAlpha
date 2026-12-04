@@ -15,6 +15,6 @@ class WeeklyMomentumTop10(Strategy):
         if len(ranked) < 10:
             return ctx.hold_portfolio(reason="有效动量标的不足十只")
 
-        # 权重表的键就是目标标的 ID，来自本期候选池；本策略组合中榜外标的目标归零。
+        # 十只合计配置全部策略可分配权益，已有的榜外持仓目标归零。
         weights = {symbol: decimal("0.10") for symbol in ranked[:10]}
         return ctx.target_weights(weights, unlisted="target_zero", reason="每周动量前十等权")

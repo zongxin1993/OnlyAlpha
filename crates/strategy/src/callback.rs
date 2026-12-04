@@ -10,6 +10,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::OnceLock,
 };
 
 pub type StrategyResult<T> = Result<T, StrategyError>;
@@ -97,17 +98,20 @@ impl NativeInstrumentEntry {
 }
 
 pub struct NativeInstrumentRegistry {
-    executable: String,
-    entries: BTreeMap<&'static str, &'static NativeInstrumentEntry>,
+    bindings: NativeBindings<NativeInstrumentEntry>,
 }
 
-impl NativeInstrumentRegistry {
-    /// 宿主启动时为已核验的可执行文件一次性安装完整静态入口表。
-    pub fn install(
+struct NativeBindings<E: 'static> {
+    executable: String,
+    entries: BTreeMap<&'static str, &'static E>,
+}
+
+impl<E: 'static> NativeBindings<E> {
+    fn new(
         verified_executable: &str,
-        entries: &'static [NativeInstrumentEntry],
-    ) -> StrategyResult<&'static Self> {
-        static REGISTRY: std::sync::OnceLock<NativeInstrumentRegistry> = std::sync::OnceLock::new();
+        entries: &'static [E],
+        entry_name: impl Fn(&E) -> &'static str,
+    ) -> StrategyResult<Self> {
         if !crate::definition::is_digest(verified_executable) || entries.is_empty() {
             return Err(StrategyError::InvalidDefinition(
                 "invalid native artifact identity",
@@ -115,27 +119,25 @@ impl NativeInstrumentRegistry {
         }
         let mut by_name = BTreeMap::new();
         for entry in entries {
-            if !crate::definition::valid_name(entry.name) {
+            let name = entry_name(entry);
+            if !crate::definition::valid_name(name) {
                 return Err(StrategyError::InvalidDefinition(
                     "invalid native entry point",
                 ));
             }
-            if by_name.insert(entry.name, entry).is_some() {
+            if by_name.insert(name, entry).is_some() {
                 return Err(StrategyError::InvalidDefinition(
                     "duplicate native entry point",
                 ));
             }
         }
-        REGISTRY
-            .set(Self {
-                executable: verified_executable.into(),
-                entries: by_name,
-            })
-            .map_err(|_| StrategyError::InvalidDefinition("native registry already installed"))?;
-        Ok(REGISTRY.get().expect("registry was installed"))
+        Ok(Self {
+            executable: verified_executable.into(),
+            entries: by_name,
+        })
     }
 
-    fn entry(&self, name: &str) -> StrategyResult<&'static NativeInstrumentEntry> {
+    fn entry(&self, name: &str) -> StrategyResult<&'static E> {
         self.entries
             .get(name)
             .copied()
@@ -144,15 +146,54 @@ impl NativeInstrumentRegistry {
             ))
     }
 
-    pub fn artifact_manifest(&self, name: &str) -> StrategyResult<Vec<u8>> {
-        let entry = self.entry(name)?;
+    fn artifact_manifest(&self, name: &str, kind: &str) -> StrategyResult<Vec<u8>> {
+        self.entry(name)?;
         Ok(serde_json::json!({
-            "kind": "NATIVE_INSTRUMENT_ARTIFACT_V1",
+            "kind": kind,
             "executable_sha256": self.executable,
-            "entry_point": entry.name,
+            "entry_point": name,
         })
         .to_string()
         .into_bytes())
+    }
+}
+
+fn install_native_registry<T>(
+    registry: &'static OnceLock<T>,
+    value: T,
+) -> StrategyResult<&'static T> {
+    registry
+        .set(value)
+        .map_err(|_| StrategyError::InvalidDefinition("native registry already installed"))?;
+    Ok(registry.get().expect("registry was installed"))
+}
+
+fn native_execution_fingerprint(
+    kind: &str,
+    definition: &crate::definition::StrategyDefinition,
+) -> String {
+    crate::record_fingerprint(&serde_json::json!({
+        "kind": kind,
+        "definition": definition.fingerprint(),
+    }))
+}
+
+impl NativeInstrumentRegistry {
+    /// 宿主启动时为已核验的可执行文件一次性安装完整静态入口表。
+    /// 同一可执行工件每次启动都必须安装相同的入口映射。
+    /// 回调作者须保证相同冻结定义和输入产生相同决策。
+    pub fn install(
+        verified_executable: &str,
+        entries: &'static [NativeInstrumentEntry],
+    ) -> StrategyResult<&'static Self> {
+        static REGISTRY: OnceLock<NativeInstrumentRegistry> = OnceLock::new();
+        let bindings = NativeBindings::new(verified_executable, entries, |entry| entry.name)?;
+        install_native_registry(&REGISTRY, Self { bindings })
+    }
+
+    pub fn artifact_manifest(&self, name: &str) -> StrategyResult<Vec<u8>> {
+        self.bindings
+            .artifact_manifest(name, "NATIVE_INSTRUMENT_ARTIFACT_V1")
     }
 
     pub fn load(
@@ -160,14 +201,11 @@ impl NativeInstrumentRegistry {
         name: &str,
         definition: crate::definition::StrategyDefinition,
     ) -> StrategyResult<NativeInstrumentStrategy> {
-        let entry = self.entry(name)?;
+        let entry = self.bindings.entry(name)?;
         definition.verify_artifact(&self.artifact_manifest(name)?)?;
         definition
             .verify_declaration(StrategySchedule::InstrumentBarClose, entry.factors.to_vec())?;
-        let execution = crate::record_fingerprint(&serde_json::json!({
-            "kind": "NATIVE_INSTRUMENT_CALLBACK_V1",
-            "definition": definition.fingerprint(),
-        }));
+        let execution = native_execution_fingerprint("NATIVE_INSTRUMENT_CALLBACK_V1", &definition);
         Ok(NativeInstrumentStrategy {
             definition,
             execution,
@@ -202,10 +240,98 @@ impl CallbackStrategy for NativeInstrumentStrategy {
     }
 }
 
-pub trait PortfolioStrategy {
+pub trait PortfolioStrategy: Sized {
+    const ENTRY_POINT: &'static str;
+    const INSTANCE: Self;
     const FACTORS: &'static [&'static str];
 
     fn on_rebalance(&self, ctx: &PortfolioContext<'_>) -> StrategyResult<PortfolioDecision>;
+}
+
+type PortfolioRebalance = fn(&PortfolioContext<'_>) -> StrategyResult<PortfolioDecision>;
+
+pub struct NativePortfolioEntry {
+    name: &'static str,
+    factors: &'static [&'static str],
+    callback: PortfolioRebalance,
+}
+
+impl NativePortfolioEntry {
+    pub const fn of<S: PortfolioStrategy>() -> Self {
+        Self {
+            name: S::ENTRY_POINT,
+            factors: S::FACTORS,
+            callback: |ctx| S::INSTANCE.on_rebalance(ctx),
+        }
+    }
+}
+
+pub struct NativePortfolioRegistry {
+    bindings: NativeBindings<NativePortfolioEntry>,
+}
+
+impl NativePortfolioRegistry {
+    /// 宿主启动时为已核验的可执行文件一次性安装完整组合入口表。
+    /// 同一可执行工件每次启动都必须安装相同的入口映射。
+    /// 回调作者须保证相同冻结定义和输入产生相同决策。
+    pub fn install(
+        verified_executable: &str,
+        entries: &'static [NativePortfolioEntry],
+    ) -> StrategyResult<&'static Self> {
+        static REGISTRY: OnceLock<NativePortfolioRegistry> = OnceLock::new();
+        let bindings = NativeBindings::new(verified_executable, entries, |entry| entry.name)?;
+        install_native_registry(&REGISTRY, Self { bindings })
+    }
+
+    pub fn artifact_manifest(&self, name: &str) -> StrategyResult<Vec<u8>> {
+        self.bindings
+            .artifact_manifest(name, "NATIVE_PORTFOLIO_ARTIFACT_V1")
+    }
+
+    pub fn load(
+        &self,
+        name: &str,
+        definition: crate::definition::StrategyDefinition,
+    ) -> StrategyResult<impl CallbackStrategy> {
+        let entry = self.bindings.entry(name)?;
+        definition.verify_artifact(&self.artifact_manifest(name)?)?;
+        definition.verify_declaration(
+            StrategySchedule::PortfolioWeeklyClose,
+            entry.factors.to_vec(),
+        )?;
+        let execution = native_execution_fingerprint("NATIVE_PORTFOLIO_CALLBACK_V1", &definition);
+        Ok(NativePortfolioStrategy {
+            definition,
+            execution,
+            callback: entry.callback,
+        })
+    }
+}
+
+struct NativePortfolioStrategy {
+    definition: crate::definition::StrategyDefinition,
+    execution: String,
+    callback: PortfolioRebalance,
+}
+
+impl CallbackStrategy for NativePortfolioStrategy {
+    fn definition(&self) -> &crate::definition::StrategyDefinition {
+        &self.definition
+    }
+
+    fn execution_fingerprint(&self) -> &str {
+        &self.execution
+    }
+
+    fn on_bar(&self, _: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
+        Err(StrategyError::InvalidInput(
+            "portfolio strategy requires a rebalance context",
+        ))
+    }
+
+    fn on_rebalance(&self, ctx: &PortfolioContext<'_>) -> StrategyResult<PortfolioDecision> {
+        (self.callback)(ctx)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
