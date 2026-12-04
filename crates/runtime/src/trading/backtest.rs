@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{OnlyAlphaRuntime, ResearchPanel, RunConfiguration};
 use onlyalpha_domain::time::OnlyTimestamp;
+use onlyalpha_domain::value::OnlyQuantity;
 
 mod callback;
 mod finite;
@@ -27,6 +28,57 @@ pub(crate) use next_open::NextOpenModel;
 pub use next_open::NextOpenPolicy;
 pub use onlyalpha_execution::Error;
 use serde_json::Value;
+
+/// A finite venue's frozen minimum executable quantity. The simulated model must
+/// guarantee that every fill is an integer number of these units.
+#[derive(Clone, Debug)]
+pub struct FillQuantum {
+    model: Value,
+    fingerprint: String,
+}
+
+impl FillQuantum {
+    pub fn new(
+        configuration: &RunConfiguration,
+        policy: &str,
+        minimum_fill: &OnlyQuantity,
+    ) -> Result<Self> {
+        sha(policy)?;
+        if configuration.record()["runtime_kind"] != "BACKTEST"
+            || configuration.record()["schema_version"] == 3
+            || minimum_fill.value().is_zero()
+        {
+            return Err(err("FILL_QUANTUM"));
+        }
+        let model = serde_json::json!({
+            "schema_version":1,"kind":"GUARANTEED_FILL_QUANTUM","runtime_kind":"BACKTEST",
+            "minimum_fill_quantity":minimum_fill.value().to_string(),
+            "configuration_fingerprint":configuration.fingerprint(),"policy_fingerprint":policy,
+        });
+        let fingerprint = hash(&model);
+        Ok(Self { model, fingerprint })
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// The internal admission record binds the original fee assumptions to the fill model.
+    pub fn contract(&self, fee_assumptions: &str) -> Result<Value> {
+        sha(fee_assumptions)?;
+        Ok(serde_json::json!({
+            "schema_version":1,"kind":"BACKTEST_FILL_QUANTUM",
+            "model_fingerprint":self.fingerprint,"model":self.model,
+            "fee_estimate_assumptions_fingerprint":fee_assumptions,
+        }))
+    }
+
+    pub fn policy(&self) -> &str {
+        self.model["policy_fingerprint"]
+            .as_str()
+            .expect("validated fill policy")
+    }
+}
 
 fn err(s: &str) -> Error {
     Error(format!("BACKTEST_REPLAY_{s}"))
@@ -131,7 +183,24 @@ impl OnlyAlphaRuntime {
         O: FiniteEconomicOwner,
         V: BacktestVenue<O>,
     {
-        let engine = self.backtest_engine(&replay, configuration, factors, &execution)?;
+        match strategy.portfolio_callback() {
+            Some(callback)
+                if replay
+                    .panel
+                    .matches_trading_membership(callback.universe().input()) =>
+            {
+                ()
+            }
+            None if replay.panel.membership_digest().is_none() => (),
+            _ => return Err(error("TRADING_REPLAY_MEMBERSHIP_BINDING")),
+        }
+        let engine = self
+            .backtest_engine(&replay, configuration, factors, &execution)?
+            .bind_portfolio(
+                &strategy,
+                configuration,
+                execution.owner().portfolio_binding(),
+            )?;
         let warmup = replay.panel.warmup() as u64;
         Ok(TradingTask::new(
             engine,

@@ -2160,6 +2160,7 @@ dependencies = [
  "onlyalpha-research-statistics",
  "onlyalpha-risk",
  "onlyalpha-strategy",
+ "onlyalpha-universe",
  "serde_json",
  "tracing",
 ]
@@ -2198,6 +2199,14 @@ dependencies = [
  "onlyalpha-json",
  "onlyalpha-position",
  "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "onlyalpha-universe"
+version = "0.11.1"
+dependencies = [
+ "onlyalpha-domain",
  "sha2 0.11.1",
 ]
 

@@ -40,6 +40,18 @@ impl TradingEngine {
         if let Some(group) = &self.factor_group {
             record["factor_group"] = json!(group);
         }
+        if let Some((binding, universe)) = &self.portfolio {
+            let member = self
+                .timestamp
+                .as_ref()
+                .map(|at| universe.resolve(at))
+                .transpose()?
+                .flatten();
+            record["portfolio"] = json!({
+                "binding": binding,
+                "last_membership": member.as_ref().map(|cut| cut.proof_fingerprint()),
+            });
+        }
         Ok(record)
     }
 
@@ -61,6 +73,9 @@ impl TradingEngine {
     }
 
     pub fn restore_checkpoint(&mut self, record: &Value) -> Result<()> {
+        if self.portfolio.is_some() || record.get("portfolio").is_some() {
+            return Err(error("TRADING_CHECKPOINT_PORTFOLIO_EVIDENCE_REQUIRED"));
+        }
         if self.factor_group.is_some() || record.get("factor_group").is_some() {
             return Err(error("TRADING_CHECKPOINT_GROUP_EVIDENCE_REQUIRED"));
         }
@@ -129,6 +144,25 @@ impl TradingEngine {
         if expected_position.is_some_and(|expected| expected != &position) {
             return Err(error("TRADING_CHECKPOINT_POSITION"));
         }
+        match (&self.portfolio, record.get("portfolio")) {
+            (None, None) => (),
+            (Some((binding, universe)), Some(proof)) => {
+                let cut = position
+                    .timestamp
+                    .as_ref()
+                    .map(|at| universe.resolve(at))
+                    .transpose()?
+                    .flatten();
+                if proof.as_object().is_none_or(|m| m.len() != 2)
+                    || proof["binding"].as_str() != Some(binding.as_str())
+                    || proof.get("last_membership")
+                        != Some(&json!(cut.as_ref().map(|cut| cut.proof_fingerprint())))
+                {
+                    return Err(error("TRADING_CHECKPOINT_PORTFOLIO_BINDING"));
+                }
+            }
+            _ => return Err(error("TRADING_CHECKPOINT_PORTFOLIO_BINDING")),
+        };
         let mut restored = self.factors.clone();
         for (factor, stored) in restored.iter_mut().zip(factors) {
             if stored["name"].as_str() != Some(factor.name.as_str())

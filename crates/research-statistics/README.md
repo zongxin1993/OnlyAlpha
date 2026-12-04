@@ -15,6 +15,7 @@
 - `EvaluationAxis` 指定快照、冻结面板内容摘要、标的顺序、完整时间轴和预热行数。每个 `SeriesRef` 借用一份 `[标的][时间]` 矩阵，并携带该轴、名称及表达式指纹。通过 `FactorSeriesRef`、`TargetSeriesRef` 指明序列的角色。直接传入的值矩阵只绑定表达式指纹，无法据此推导标签前视步数。`column_digest` 对列内的缺值及规范化 Decimal 编码计算 SHA-256。[输入绑定](src/input.rs)
 - `StatisticsPlan::new(slices, pairs)` 接收升序且互不重叠的 `TimeSlice` 半开区间及指定因子名称对。默认计划只比较所有因子与所有标签。分期允许使用 `i64::MAX + 1` 作为排他右界。`validate_series_counts(factors, targets)` 核对至少有一个因子；无标签时须指定因子对且分期为空。Runtime 构造研究计划和统计库 `check_budget` 共用这项校验。`check_budget` 还依据面板维度、定义数、比较数及分期数在计算前检查预算。[统计计划](src/plan.rs)
 - `evaluate(input, plan)` 接收 `EvaluationInput` 与统计计划，最小配对数至少为 2。它核对序列的来源、轴、形状、名称、指纹及数值，返回 `Result<FactorReport, Error>`。不同来源或形状、非法分期、无效因子对、超预算分别返回对应错误；样本不足与零方差则体现在报告的统计状态中。[计算入口与结果类型](src/lib.rs)
+- `evaluate_selected(input, plan, selection)` 由调用方提供按时间、标的排列的同轴样本选择。未选标的不计入统计和缺测，形状不符返回 `RESEARCH_STATISTICS_SELECTION_AXIS`。报告通过 `observation_selection_digest()` 标识本次消费的样本选择。[样本选择入口](src/lib.rs)
 - `FactorReport::comparisons()` 按因子和标签的声明顺序返回 `ResearchComparison`，包含逐时点 Pearson IC 和平均秩 Spearman RankIC、样本摘要、观测覆盖及可选的分期结果。`pairs()` 返回 `FactorPairComparison`，其索引指向实际因子，顺序由表达式指纹确定。`factors()`、`targets()` 提供名称、表达式指纹和实际值摘要。[报告访问器](src/lib.rs)
 - `summary_view()` 导出全局摘要，`comparison_view(ComparisonRef)` 独立导出一组比较，`slice_view(comparison_index, slice_index)` 取一组因子与标签在某段的结果，`detail_view(reference, start_ns, end_ns)` 按半开区间读取行。视图保留状态、指标标识和规范 Decimal 字符串，纳秒时间使用十进制字符串。一次读取超限可按比较、分期或时间区间分别读取；未知比较和分期返回错误。[机器读取视图](src/view.rs)
 

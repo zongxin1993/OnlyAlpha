@@ -2,7 +2,8 @@
 //! None of these observations is a durable receipt or external dispatch permit.
 use onlyalpha_broker::Scope;
 use onlyalpha_domain::{
-    base::OnlyDomainModel, identifiers::OnlyClusterId, instrument::OnlyInstrument, value::OnlyMoney,
+    base::OnlyDomainModel, identifiers::OnlyClusterId, instrument::OnlyInstrument,
+    time::OnlyTimestamp, value::OnlyMoney,
 };
 use onlyalpha_execution::{
     CompletedWorkingState, Components, Error, WorkingState, WorkingStep, digest,
@@ -204,6 +205,7 @@ pub struct Session {
     facts: Vec<Arc<AppliedEvent>>,
     identities: BTreeMap<String, usize>,
     broker_facts: BTreeMap<String, usize>,
+    economic_through: Option<OnlyTimestamp>,
     acknowledged: usize,
     encoded_bytes: usize,
     healthy: bool,
@@ -250,6 +252,7 @@ impl Session {
             facts: Vec::new(),
             identities: BTreeMap::new(),
             broker_facts: BTreeMap::new(),
+            economic_through: None,
             acknowledged: 0,
             encoded_bytes: 0,
             healthy: true,
@@ -275,6 +278,12 @@ impl Session {
         if input.record().get("broker_record").is_some() {
             return Err(error("MEMORY_ORIGINAL_VENUE_REQUIRED"));
         }
+        let contract = &input.record()["payload"]["settlement_fill_contract"];
+        if contract["kind"] == "BACKTEST_FILL_QUANTUM"
+            && self.binding.record()["execution"] != contract["model_fingerprint"]
+        {
+            return Err(error("MEMORY_EXECUTION_MODEL_MISMATCH"));
+        }
         let operation = if input.record()["op"] == "ADMIT" {
             "memory.admission"
         } else {
@@ -289,7 +298,8 @@ impl Session {
             || self.apply_inner(input, None),
         )
     }
-    pub(crate) fn apply_cash_venue(
+    /// Apply a cash order fact read from the owning finite Broker journal.
+    pub fn apply_cash_venue(
         &mut self,
         input: &TradingInput,
         observed: &onlyalpha_broker::ObservedFact,
@@ -305,7 +315,9 @@ impl Session {
             || value["time"] != original["ts_event"]
             || !matches!(
                 (value["op"].as_str(), original["kind"].as_str()),
-                (Some("ACCEPT"), Some("ACCEPTED")) | (Some("FILL"), Some("TRADE"))
+                (Some("ACCEPT"), Some("ACCEPTED"))
+                    | (Some("FILL"), Some("TRADE"))
+                    | (Some("TERMINAL"), Some("CANCELLED" | "REJECTED" | "EXPIRED"))
             )
         {
             return Err(error("MEMORY_ORIGINAL_VENUE_MISMATCH"));
@@ -372,6 +384,10 @@ impl Session {
         self.facts
             .try_reserve(1)
             .map_err(|_| error("MEMORY_BUDGET_EXCEEDED"))?;
+        let time = OnlyTimestamp::from_record(
+            &json!({"schema_version":1,"unix_nanos":input.record()["time"]}),
+        )
+        .map_err(|e| Error(e.to_string()))?;
         let applied = if let Some(evidence) = evidence {
             self.state.apply_verified(input.record(), evidence)
         } else {
@@ -398,6 +414,13 @@ impl Session {
                 .or_insert(self.facts.len());
         }
         self.facts.push(Arc::clone(&event));
+        if self
+            .economic_through
+            .as_ref()
+            .is_none_or(|current| current < &time)
+        {
+            self.economic_through = Some(time);
+        }
         self.encoded_bytes = next;
         self.healthy = true;
         Ok(event)
@@ -413,6 +436,63 @@ impl Session {
     pub fn position_order_view(&self) -> Result<Value, Error> {
         self.ready()?;
         self.state.position_order_view()
+    }
+    /// Read current portfolio positions and all unfinished orders from the economic owners.
+    /// `eligible` comes from the caller's reference-data cut for the same event time.
+    pub fn portfolio_book(
+        &self,
+        at: &onlyalpha_domain::time::OnlyTimestamp,
+        eligible: Vec<onlyalpha_domain::identifiers::OnlyInstrumentId>,
+    ) -> Result<crate::trading::portfolio::PortfolioBook, Error> {
+        use onlyalpha_domain::execution::OnlyOrderSnapshot;
+        use onlyalpha_strategy::callback::{OpenOrder, OpenOrderStatus};
+
+        if self.economic_through.as_ref().is_some_and(|last| last > at) {
+            return Err(error("TRADING_PORTFOLIO_BOOK_FUTURE_FACT"));
+        }
+
+        let profiles = self.configuration.record()["profiles"]
+            .as_object()
+            .filter(|profiles| profiles.len() == 1)
+            .ok_or_else(|| error("TRADING_PORTFOLIO_CONFIG"))?;
+        let (cluster, _) = profiles.iter().next().expect("one profile");
+        let book = self.position_order_view()?;
+        let account = crate::trading::finite_owner::account_at(
+            cluster,
+            at,
+            &self.account_snapshot()?,
+            &book,
+        )?;
+        let orders = book["active_order_ids"]
+            .as_array()
+            .ok_or_else(|| error("TRADING_PORTFOLIO_OPEN_ORDER"))?
+            .iter()
+            .map(|id| {
+                let id = id
+                    .as_str()
+                    .ok_or_else(|| error("TRADING_PORTFOLIO_OPEN_ORDER"))?;
+                let order = OnlyOrderSnapshot::from_record(&self.order(cluster, id)?)
+                    .map_err(|e| Error(e.to_string()))?;
+                let unknown = matches!(
+                    self.state.order_submission(cluster, id)?.as_str(),
+                    "UNKNOWN" | "RECONCILING"
+                );
+                Ok(OpenOrder {
+                    request_id: order.request_id().clone(),
+                    instrument: order.instrument_id().clone(),
+                    side: *order.side(),
+                    status: if unknown {
+                        OpenOrderStatus::Unknown
+                    } else {
+                        OpenOrderStatus::Known(*order.status())
+                    },
+                    filled_quantity: order.filled_quantity().value().clone(),
+                    remaining_quantity: (!unknown)
+                        .then(|| order.remaining_quantity().value().clone()),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        crate::trading::portfolio::PortfolioBook::new(account, orders, eligible)
     }
     pub fn order(&self, cluster: &str, order: &str) -> Result<Value, Error> {
         self.ready()?;
@@ -513,12 +593,63 @@ impl Session {
             .state
             .order(cluster, command.order())
             .map_err(broker_error)?;
-        if input["payload"]["request"] != command.record()["request"]
-            || order["client_order_id"]["value"] != command.client()
+        if order["client_order_id"]["value"] != command.client()
+            || (command.operation() == onlyalpha_broker::Operation::Submit
+                && input["payload"]["request"] != command.record()["request"])
         {
             return Err(broker_error("order"));
         }
+        if let Some(request) = command.cancel_request() {
+            let (original, _) =
+                self.finite_cancel(command.scope(), request.request_id().value())?;
+            if original != *command {
+                return Err(broker_error("cancel"));
+            }
+        }
         Ok((admission, order))
+    }
+
+    /// 从已应用的撤单请求生成有限场所使用的规范命令。
+    pub fn cash_cancel_command(
+        &self,
+        scope: &Scope,
+        request_id: &onlyalpha_domain::identifiers::OnlyOrderRequestId,
+    ) -> Result<onlyalpha_broker::BrokerCommand, onlyalpha_broker::Error> {
+        self.finite_cancel(scope, request_id.value())
+            .map(|(command, _)| command)
+    }
+
+    fn finite_cancel(
+        &self,
+        scope: &Scope,
+        request: &str,
+    ) -> Result<(onlyalpha_broker::BrokerCommand, &AppliedEvent), onlyalpha_broker::Error> {
+        self.finite_scope(scope)?;
+        self.ready().map_err(broker_error)?;
+        let event = self
+            .facts
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.input()["op"] == "CANCEL" && entry.input()["payload"]["request_id"] == request
+            })
+            .ok_or_else(|| broker_error("cancel"))?;
+        let input = event.input();
+        let cluster = input["cluster"]
+            .as_str()
+            .ok_or_else(|| broker_error("cluster"))?;
+        let order = input["payload"]["order"]
+            .as_str()
+            .ok_or_else(|| broker_error("order"))?;
+        let snapshot = self.state.order(cluster, order).map_err(broker_error)?;
+        let id = fingerprint(input);
+        let command = onlyalpha_broker::BrokerCommand::decode(&json!({
+            "schema_version":1,"operation":"CANCEL","scope":scope.record(),
+            "command_id":format!("CANCEL-{id}"),"order":order,"client":snapshot["client_order_id"]["value"],
+            "request":{"schema_version":1,"request_id":{"schema_version":1,"value":request},
+                "order_id":snapshot["order_id"],"reason":input["payload"]["reason"],"metadata":{}},
+        }))?;
+        Ok((command, event))
     }
 }
 impl onlyalpha_broker::FiniteRuntimeReader for Session {
@@ -527,6 +658,18 @@ impl onlyalpha_broker::FiniteRuntimeReader for Session {
         command: &onlyalpha_broker::BrokerCommand,
     ) -> Result<onlyalpha_broker::SimulationIntent, onlyalpha_broker::Error> {
         let (admission, order) = self.finite_order(command)?;
+        if let Some(request) = command.cancel_request() {
+            if order["status"] != "PENDING_CANCEL" {
+                return Err(broker_error("cancel"));
+            }
+            let (_, event) = self.finite_cancel(command.scope(), request.request_id().value())?;
+            return onlyalpha_broker::SimulationIntent::new(
+                command.clone(),
+                format!("ETX-{}", fingerprint(event.input())),
+                event.step.payload_fingerprint().into(),
+                &event.input()["time"],
+            );
+        }
         let cluster = admission.input()["cluster"]
             .as_str()
             .ok_or_else(|| broker_error("cluster"))?;

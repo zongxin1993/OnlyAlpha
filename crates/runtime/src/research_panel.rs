@@ -4,6 +4,9 @@ use onlyalpha_domain::{identifiers::OnlyInstrumentId, time::OnlyTimestamp};
 use onlyalpha_execution::{Error, digest};
 use onlyalpha_operators::algebra::MAX_CELLS;
 use onlyalpha_research_statistics::column_digest;
+use onlyalpha_universe::Universe;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 标的按 `SYMBOL.VENUE` 文本顺序排列，所有列共用同一条严格递增的事件时间轴。
 #[derive(Clone, Debug)]
@@ -14,6 +17,18 @@ pub struct ResearchPanel {
     timestamps: Vec<OnlyTimestamp>,
     instruments: Vec<Cohort>,
     warmup: usize,
+    membership: Option<ResearchMembership>,
+}
+
+#[derive(Clone, Debug)]
+struct ResearchMembership {
+    digest: String,
+    row_digests: Arc<[String]>,
+    rows: Vec<Vec<bool>>,
+    universe: String,
+    calendar: String,
+    visibility: String,
+    exact_event_cutoff: bool,
 }
 
 impl ResearchPanel {
@@ -24,11 +39,7 @@ impl ResearchPanel {
         mut instruments: Vec<(OnlyInstrumentId, Vec<OnlyTimestamp>, Cohort)>,
         warmup: usize,
     ) -> Result<Self, Error> {
-        if snapshot.len() != 64
-            || !snapshot
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !sha256_text(snapshot) {
             return Err(error("RESEARCH_PANEL_SNAPSHOT"));
         }
         instruments.sort_by_cached_key(|(id, _, _)| id.to_string());
@@ -91,7 +102,123 @@ impl ResearchPanel {
             timestamps,
             instruments,
             warmup,
+            membership: None,
         })
+    }
+
+    /// 根据已冻结的历史和每行可见截止解析成员，并绑定消费的成员证据。
+    /// `known_at` 对应已排序的面板时点，必须单调且不晚于对应时点。
+    /// 日历及可见性规则摘要由装配方核验，成员资格和行情缺测分别表达。
+    pub fn with_universe(
+        mut self,
+        universe: &Universe,
+        known_at: &[OnlyTimestamp],
+        calendar_fingerprint: &str,
+        visibility_fingerprint: &str,
+    ) -> Result<Self, Error> {
+        if self.membership.is_some() {
+            return Err(error("RESEARCH_PANEL_MEMBERSHIP_ALREADY_BOUND"));
+        }
+        if !sha256_text(calendar_fingerprint) || !sha256_text(visibility_fingerprint) {
+            return Err(error("RESEARCH_PANEL_MEMBERSHIP_POLICY"));
+        }
+        if known_at.len() != self.timestamps.len()
+            || known_at.windows(2).any(|pair| pair[0] > pair[1])
+            || known_at
+                .iter()
+                .zip(&self.timestamps)
+                .any(|(cut, at)| cut > at)
+        {
+            return Err(error("RESEARCH_PANEL_MEMBERSHIP_TIME_AXIS"));
+        }
+        let positions: HashMap<_, _> = self
+            .instrument_ids
+            .iter()
+            .enumerate()
+            .map(|(index, instrument)| (instrument, index))
+            .collect();
+        let mut binding = b"onlyalpha.research.membership.v1\0".to_vec();
+        push_text(&mut binding, self.snapshot());
+        push_text(&mut binding, self.content_digest());
+        push_text(&mut binding, universe.fingerprint());
+        push_text(&mut binding, calendar_fingerprint);
+        push_text(&mut binding, visibility_fingerprint);
+        let mut row_identity = b"onlyalpha.research.membership-row.v1\0".to_vec();
+        push_text(&mut row_identity, calendar_fingerprint);
+        push_text(&mut row_identity, visibility_fingerprint);
+        let row_context_len = row_identity.len();
+        let mut row_digests = Vec::with_capacity(known_at.len());
+        let mut rows = Vec::with_capacity(known_at.len());
+        for (effective_at, cut) in self.timestamps.iter().zip(known_at) {
+            let members = universe
+                .members_at(effective_at, cut)
+                .map_err(|failure| Error(format!("RESEARCH_PANEL_MEMBERSHIP: {failure}")))?;
+            row_identity.truncate(row_context_len);
+            push_text(&mut row_identity, &effective_at.unix_nanos().to_string());
+            push_text(&mut row_identity, &cut.unix_nanos().to_string());
+            push_text(&mut row_identity, members.fingerprint());
+            push_text(&mut row_identity, members.proof_fingerprint());
+            row_identity.extend_from_slice(&(members.members().len() as u64).to_be_bytes());
+            let mut row = vec![false; self.instrument_count()];
+            for member in members.members() {
+                let index = positions
+                    .get(member)
+                    .ok_or_else(|| error("RESEARCH_PANEL_MEMBER_OUTSIDE_AXIS"))?;
+                row[*index] = true;
+                push_text(&mut row_identity, &member.to_string());
+            }
+            let row_digest = digest(&row_identity);
+            push_text(&mut binding, &row_digest);
+            binding.extend(row.iter().map(|&member| u8::from(member)));
+            row_digests.push(row_digest);
+            rows.push(row);
+        }
+        let membership_digest = digest(&binding);
+        let mut content = b"onlyalpha.research.panel.with-membership.v1\0".to_vec();
+        push_text(&mut content, self.content_digest());
+        push_text(&mut content, &membership_digest);
+        self.content_digest = digest(&content);
+        self.membership = Some(ResearchMembership {
+            digest: membership_digest,
+            row_digests: row_digests.into(),
+            rows,
+            universe: universe.fingerprint().into(),
+            calendar: calendar_fingerprint.into(),
+            visibility: visibility_fingerprint.into(),
+            exact_event_cutoff: known_at == self.timestamps,
+        });
+        Ok(self)
+    }
+
+    /// 冻结的池、可见性和逐时点成员证据摘要。
+    pub fn membership_digest(&self) -> Option<&str> {
+        self.membership
+            .as_ref()
+            .map(|membership| membership.digest.as_str())
+    }
+
+    pub(crate) fn matches_trading_membership(
+        &self,
+        input: &onlyalpha_strategy::definition::StrategyInputBinding,
+    ) -> bool {
+        self.membership.as_ref().is_none_or(|membership| {
+            membership.exact_event_cutoff
+                && membership.universe == input.universe_sha256
+                && membership.calendar == input.calendar_version
+                && membership.visibility == input.visibility_policy_sha256
+        })
+    }
+
+    pub(super) fn membership_rows(&self) -> Option<&[Vec<bool>]> {
+        self.membership
+            .as_ref()
+            .map(|membership| membership.rows.as_slice())
+    }
+
+    pub(super) fn membership_row_digests(&self) -> Option<Arc<[String]>> {
+        self.membership
+            .as_ref()
+            .map(|membership| Arc::clone(&membership.row_digests))
     }
 
     /// 将独立提供的预期指纹与构造时从冻结数据算出的内容摘要精确比对。
@@ -133,6 +260,13 @@ impl ResearchPanel {
     pub fn content_digest(&self) -> &str {
         &self.content_digest
     }
+}
+
+fn sha256_text(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 // v1：计数和字节长度用大端 u64。列名按 Cohort 的 BTreeMap 键序写一次。

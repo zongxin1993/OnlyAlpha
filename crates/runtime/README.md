@@ -6,6 +6,7 @@
 
 - **Research（`research`）**：在冻结对齐面板上批量求值因子与标签 DAG，将同轴矩阵交给研究统计库，返回预测效果、观测覆盖、分期稳定性和指定因子对的内存报告。只读，不产出任何可发布事实。
 - **Trading（`trading`）**：Backtest／SIM／LIVE 共用的统一事件主循环。逐事件求值因子、读取只读账户、调用策略、提交规范化 `OrderIntent`。引擎不含模式字段，模式差异全部落在调用方注入的端口实现上。
+- **调池（[universe](src/universe.rs)）**：使用冻结调池计划和有序市场收盘事件装配规则评估，返回待发布批次。调用方提供符合可知截止的指标事实并负责发布。
 
 同一因子经向量内核与事件内核求值时逐点一致，不靠容差掩盖差异；这是 ADR 0152 双内核要求在本库的直接体现。
 
@@ -22,7 +23,7 @@
 
 **派单权限属于执行端口。** 主循环只产出规范化意图并交给调用方注入的 `ExecutionPort`；本库不产出任何外部发单能力，也不绕过风控、准入与持久化。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)、[`onlyalpha-json`](../json/README.md)。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)、[`onlyalpha-json`](../json/README.md)、[`onlyalpha-universe`](../universe/README.md)（标的池历史和规则评估）。
 
 观测仅接入内存会话及诊断边界（`memory.admission`、`memory.apply`），记录原操作耗时与已有输入计数；不改变事实、恢复结果或状态摘要。公开调用方自行管理诊断 Session，库不读取环境或安装全局订阅器。
 
@@ -68,7 +69,7 @@ impl OnlyAlphaRuntime {
 
 参数化独立因子在 Calculation 绑定后，把同一份 `BoundFactorAsset::expr()` 交给 `ResearchPlan::new`，交易用 `NamedFactorExpr::from_bound_asset` 保留来源和参数身份。运行、报告和恢复均使用绑定后的表达式指纹。冻结策略回调摘要同时绑定该独立因子的精确身份。布林带三轨通过既有的组入口和检查点装配。[Rust 交易装配](src/trading.rs)
 
-1. `ResearchPanel::new(snapshot, instruments, warmup)` 接受读取方提供的冻结快照引用，以及逐标的的 `(OnlyInstrumentId, Vec<OnlyTimestamp>, Cohort)`。`Cohort` 按字段存放 `Option<Decimal>` 列。构造器排序标的，拒绝重复标的，核对各标的严格递增的 i64 纳秒时间轴、字段集合和列长，并在计算摘要前限制输入总格数和字段名字节长度。字段名上限沿用表达式解析器的 `MAX_IDENT_LEN`。预热行参与因子求值；从 `warmup` 下标开始计入统计。重放时，用 `verify_content` 将实际面板摘要与原先留存的预期值核对。快照授权与原始行情封印由读取方负责。[面板实现](src/research_panel.rs)
+1. `ResearchPanel::new(snapshot, instruments, warmup)` 接受读取方提供的冻结快照引用，以及逐标的的 `(OnlyInstrumentId, Vec<OnlyTimestamp>, Cohort)`。`Cohort` 按字段存放 `Option<Decimal>` 列。构造器排序标的，拒绝重复标的，核对各标的严格递增的 i64 纳秒时间轴、字段集合和列长，并在计算摘要前限制输入总格数和字段名字节长度。字段名上限沿用表达式解析器的 `MAX_IDENT_LEN`。预热行参与因子求值；从 `warmup` 下标开始计入统计。需要历史成员时调用 `with_universe`，传入冻结池及逐时点的可见截止、日历与可见性规则摘要。缺证或成员不在标的轴内时拒绝；成员绑定参与面板摘要，报告可读取 `membership_digest()`。重放时，用 `verify_content` 将实际面板摘要与原先留存的预期值核对。快照授权与原始行情封印由读取方负责。[面板实现](src/research_panel.rs)
 2. `ResearchPlan::new(factors, targets, minimum_observations)` 按声明顺序接收 `(String, FactorExpr)` 因子和 `(String, TargetExpr)` 标签；同一角色内名字唯一。最小有效配对数至少为 2。窗口等精确参数在编译表达式时固定，报告沿用包含实参、算子语义版本与数值政策的 DAG 指纹。因子执行器拒绝前视。研究计划只接受逐标的时间序列标签，横截面标签返回 `RESEARCH_TARGET_SHAPE`。标签可以向前读取同一标的在冻结切片内的值，尾部不足保留 NULL。[表达式接口](../calculation/src/factor_expr/mod.rs)
 3. `run_research` 对每个声明分别求值一次。`ResearchReport` 保留快照引用、面板摘要、排序后的标的、完整事件时间、预热行数和最小配对数。报告通过只读访问器提供轴和结果。`factors()` 和 `targets()` 分别返回名字、指纹和 `[标的][事件]` 值矩阵。`comparisons()` 按因子优先、标签其次的声明顺序返回统计，每组保存两侧在报告内的固定索引。结果矩阵和统计行在分配前按算子库的 `MAX_CELLS` 核对。全部表达式的累计向量求值开销、横截面配对槽位分别按 `MAX_WINDOW_WORK` 核对，超限返回 `RESEARCH_RESOURCE_BUDGET`。统计行 `rows[i]` 对应 `timestamps[warmup + i]`。[研究门面](src/lib.rs) · [研究结果](src/research.rs)
 4. 每行对同一时点的完整配对计算等权 Pearson IC 和精确平均秩的 RankIC，保留配对数和状态。配对不足、因子或标签零方差时返回有明确原因的空值。样本摘要只消费已输出的有效 Q12 值，样本标准差分母为 `n−1`，IR 为均值除以样本标准差，不年化。因子 DAG 使用注册表的 28 位政策；研究统计使用 38 位 Decimal 上下文，输出按 half-even 舍入到 Q12。[统计实现](../research-statistics/src/math.rs) · [统计定义](../../docs/adr/0082-research-target-statistics-evaluation-authority.md) · [摘要定义](../../docs/adr/0119-rich-research-statistics-authority-and-factor-quality-evidence-contract.md)
@@ -76,7 +77,9 @@ impl OnlyAlphaRuntime {
 
 只比较因子时，调用 `ResearchPlan::for_factor_pairs(factors, pairs, minimum_observations)`，传入至少一对指定因子，再从 `factor_report().pairs()` 读取结果。分期适用于因子与标签的比较。各分期按因子观测时间归组，标签先在完整冻结面板上求值，因此期末观测可使用下一期行情。`ResearchReport::target_lookahead_steps()` 按标签声明顺序返回最大前视步数。`ResearchSeries::target_lookahead_steps(&TargetExpr)` 以指纹核对标签表达式，错配返回 `RESEARCH_STATISTICS_BINDING`。`ResearchReport` 的 `summary_view()`、`comparison_view()`、`slice_view()`、`detail_view()` 在各自的标签定位信息中输出对应步数。例如 `Lead($close, 1)` 使用同一标的的下一条观测，`$close` 的前视步数为 0。`factor_report()` 提供只基于矩阵的原始统计，其视图中该字段为 `null`。
 
-因子与标签的每行 `sample_count` 记录双方有值的标的数，`missing_counts` 分开记录仅因子缺值、仅标签缺值和双侧缺值。四项合计等于该时点面板标的数；覆盖摘要按样本期内的标的与时点累计。
+因子与标签的每行 `sample_count` 记录双方有值的标的数，`missing_counts` 分开记录仅因子缺值、仅标签缺值和双侧缺值。绑定标的池时，四项合计为当期进入研究样本的成员数。其余面板按整条标的轴计数。覆盖摘要按样本期累计。
+
+`ResearchReport::membership_row_digests()` 按完整报告时间轴返回逐行的成员身份摘要，包含预热行。每行摘要绑定有效时点、可见截止、当时的成员与覆盖证据，以及日历和可见性规则。截止后才可见的历史更正和未来行情不参与旧行的摘要。面板摘要继续绑定整个冻结输入，标签按各自的前视窗口求值。[研究结果](src/research.rs)
 
 例如，在已有 `snapshot` 和同轴行情 `instruments` 上，用五期均价检验下一期简单收益，同时比较均价因子与成交量因子。面板每个标的均提供 `close`、`volume` 两列，至少包含 5 个时点。`start_ns` 和 `end_ns` 是调用方选定的样本区间，每行至少需要 3 个完整配对。
 
@@ -136,6 +139,12 @@ let slice = report.slice_view(0, 0)?;
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
 **内存会话（[src/session.rs](src/session.rs)）**：[`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供有限作业的内存边界。配置使用真实 Components 校验，绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前 typed owner，按输入身份核对重复和冲突；事件须按序 `acknowledge`，未 drain、失败、未满足经济结束条件均不能 `finish`。普通资金／风控拒绝保留未变化的经济状态；其他异常使会话失效。
+
+**组合交易（[portfolio](src/trading/portfolio.rs)）** 通过 `PortfolioCallback` 将冻结标的池、交易日历、策略和因子接入 `backtest_with_ports`、`sim` 和 `live`。每个调仓事件调用一次组合策略，提供当期有资格的候选、全量当前持仓和未终结订单。退出成员通过持仓或订单继续留存。`EconomicOwner` 在策略读取账簿前确认该拍估值，再执行账户和风控准入。估值端口可以显式确认本拍无需更新，缺少确认时跳过策略决策。`Session::portfolio_book` 读取有限现金会话的账簿，`apply_cash_venue` 按原 Broker 日志应用接受、部分成交和终结回报，`cash_cancel_command` 从已应用的撤单请求生成有限场所命令。[执行端口](src/trading/execution.rs)
+
+`PortfolioAdmissionTiming::AtDecision` 在决策事件准入。有限回测可冻结 `NextObservation`，在原输入中的下一个行情事件重新读取成员和账户证据。若要用次开盘准入，输入应包含该开盘时点。成员缺档时纯时序仍推进，截面及其下游按当前拍缺测处理。原订单的成交、撤单和对账继续由相应所有者处理。
+
+组合 SIM／LIVE 的恢复同时核对成员证据、行情位置、Broker 前缀和经济事实封存。行情封存之后的场所回报须有原 Broker 确认，经济事务追加须与对应的原应用凭据逐笔吻合。无法核对时进入恢复状态。有限回测的 [FillQuantum](src/trading/backtest.rs) 将冻结成交单位及费用估计绑定到原准入。实际成交与订单总量必须是该单位的整数倍。
 
 只保存紧凑输入、事件和幂等索引，限制单输入 64 KiB、事实总编码 128 MiB、最多一百万条事实；该上限不包含分配器开销，RSS 须另测。结束时一次性生成 Account／Ledger 时间线、对账和完整经济结果；不把每步的完整 checkpoint 保存为历史。`CompletedSession` 只证明本会话结束，行情耗尽由 Backtest 证明，Backend 另加作业与发布条件。内存丢失后不能宣称可断点续算，由后端在新 Attempt 上按原冻结输入重算。
 
