@@ -11,7 +11,7 @@
 
 不接入银行或券商，不拥有外部余额事实；不负责订单、持仓或产品准入。
 
-直接依赖的仓内库：[`onlyalpha-position`](../position/README.md)、[`onlyalpha-margin`](../margin/README.md)、[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
+直接依赖的仓内库为 [`onlyalpha-position`](../position/README.md)、[`onlyalpha-margin`](../margin/README.md)、[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md) 和 [`onlyalpha-analytics`](../analytics/README.md)。Account 从本地日志核验权益和现金流，复用 Analytics 计算简单收益和权益回撤。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口

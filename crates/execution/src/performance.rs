@@ -31,3 +31,7 @@ impl Components {
         Ok(RuntimePerformance { value })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/performance_tests.rs"]
+mod tests;

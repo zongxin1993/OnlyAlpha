@@ -1,4 +1,4 @@
-use super::{Cell, Decimal, Error, Result, Sign, pow10, q, round};
+use super::{Cell, Decimal, Error, PRECISION, Result, Sign, pow10, q, round, validate_input};
 use bigdecimal::{ToPrimitive, Zero};
 use num_bigint::BigInt;
 use num_integer::Integer;
@@ -85,15 +85,15 @@ impl Bounds {
     }
 }
 
-fn positive_power(
+fn power_bounds<T>(
     base: (&BigInt, &BigInt),
     exponent: (&BigInt, &BigInt),
-    inverse: bool,
     precision: usize,
-) -> Option<Result<Decimal>> {
+    cap_exponent: usize,
+    mut finish: impl FnMut(&Bounds, &BigInt, &BigInt) -> Option<T>,
+) -> Option<T> {
     let unit = pow10(precision);
-    // Above 10^17 all direct results overflow q12 and all reciprocals round to zero.
-    let cap = &unit * pow10(17);
+    let cap = &unit * pow10(cap_exponent);
     let original = Bounds::ratio(base.0, base.1, &unit);
     let mut factor = Bounds {
         low: original.low.clone(),
@@ -111,11 +111,11 @@ fn positive_power(
         integer >>= 1;
         factor = factor.multiply(&factor, &unit, &cap);
         if result.low == cap {
-            return result.rounded(inverse, precision, &unit);
+            return finish(&result, &unit, &cap);
         }
     }
     if remainder.is_zero() {
-        return result.rounded(inverse, precision, &unit);
+        return finish(&result, &unit, &cap);
     }
     // After k binary digits the omitted fractional power lies in [1, base^(1/2^k)].
     let mut root = original;
@@ -127,19 +127,121 @@ fn positive_power(
             result = result.multiply(&root, &unit, &cap);
         }
         if remainder.is_zero() {
-            return result.rounded(inverse, precision, &unit);
+            return finish(&result, &unit, &cap);
         }
         if bit % 16 == 0 {
             let envelope = Bounds {
                 low: result.low.clone(),
                 high: (&result.high * &root.high).div_ceil(&unit).min(cap.clone()),
             };
-            if let Some(value) = envelope.rounded(inverse, precision, &unit) {
+            if let Some(value) = finish(&envelope, &unit, &cap) {
                 return Some(value);
             }
         }
     }
     None
+}
+
+const MIN_POWER_EXPONENT: i64 = -96;
+const MAX_POWER_EXPONENT: i64 = 96;
+const POWER_PRECISIONS: [usize; 4] = [48, 96, 192, 384];
+
+fn in_power_range(value: &Decimal) -> bool {
+    let (_, scale) = value.as_bigint_and_exponent();
+    let adjusted = i128::from(value.digits()) - 1 - i128::from(scale);
+    (i128::from(MIN_POWER_EXPONENT)..=i128::from(MAX_POWER_EXPONENT)).contains(&adjusted)
+}
+
+fn exact_decimal_power(base: &Decimal, numerator: u128, denominator: u128) -> Option<Decimal> {
+    if numerator > 16 || denominator > 16 {
+        return None;
+    }
+    let degree = denominator as u32;
+    let (coefficient, scale) = base.as_bigint_and_exponent();
+    let padding = (-scale).rem_euclid(i64::from(degree));
+    let radicand = coefficient * pow10(padding as usize);
+    let root = radicand.nth_root(degree);
+    (root.pow(degree) == radicand).then(|| {
+        let root_scale = (scale + padding) / i64::from(degree);
+        Decimal::new(root.pow(numerator as u32), root_scale * numerator as i64)
+    })
+}
+
+/// Certifies a result using inclusive bounds on a positive decimal raised to a
+/// positive rational exponent. The caller returns a value only when the bounds
+/// prove its calculation, or `None` to request tighter bounds.
+///
+/// The normalized base admits at most 28 significant digits. The base and its
+/// power must have adjusted decimal exponent in `-96..=96`. Resolving the
+/// result within the bounded precision budget is required for success.
+pub fn certify_positive_rational_power<T>(
+    base: &Decimal,
+    exponent_numerator: u128,
+    exponent_denominator: u128,
+    mut certify: impl FnMut(&Decimal, &Decimal) -> Option<T>,
+) -> Result<T> {
+    validate_input(base)?;
+    if base.sign() != Sign::Plus || exponent_numerator == 0 || exponent_denominator == 0 {
+        return Err(Error::InvalidInputs);
+    }
+    let base = base.normalized();
+    if base.digits() > PRECISION || !in_power_range(&base) {
+        return Err(Error::BudgetExceeded);
+    }
+    let common = exponent_numerator.gcd(&exponent_denominator);
+    let numerator = exponent_numerator / common;
+    let denominator = exponent_denominator / common;
+    if base == Decimal::from(1) {
+        return certify(&base, &base).ok_or(Error::NumericFailure);
+    }
+    if let Some(exact) = exact_decimal_power(&base, numerator, denominator) {
+        if !in_power_range(&exact) {
+            return Err(Error::NumericFailure);
+        }
+        return certify(&exact, &exact).ok_or(Error::NumericFailure);
+    }
+    let (mut base_numerator, mut base_denominator) = fraction(&base);
+    let inverse = base_numerator < base_denominator;
+    if inverse {
+        std::mem::swap(&mut base_numerator, &mut base_denominator);
+    }
+    let exponent = (BigInt::from(numerator), BigInt::from(denominator));
+    let inverse_limit = pow10((-MIN_POWER_EXPONENT) as usize);
+    POWER_PRECISIONS
+        .into_iter()
+        .find_map(|precision| {
+            power_bounds(
+                (&base_numerator, &base_denominator),
+                (&exponent.0, &exponent.1),
+                precision,
+                MAX_POWER_EXPONENT as usize + 1,
+                |bounds, unit, cap| {
+                    let (low, high) = if inverse {
+                        let limit = unit * &inverse_limit;
+                        if bounds.low > limit {
+                            return Some(Err(Error::NumericFailure));
+                        }
+                        if bounds.high > limit {
+                            return None;
+                        }
+                        let square = unit * unit;
+                        (&square / &bounds.high, square.div_ceil(&bounds.low))
+                    } else {
+                        if bounds.low == *cap {
+                            return Some(Err(Error::NumericFailure));
+                        }
+                        if bounds.high == *cap {
+                            return None;
+                        }
+                        (bounds.low.clone(), bounds.high.clone())
+                    };
+                    let low = Decimal::new(low, precision as i64);
+                    let high = Decimal::new(high, precision as i64);
+                    certify(&low, &high).map(Ok)
+                },
+            )
+        })
+        .ok_or(Error::NumericFailure)?
 }
 
 pub(super) fn power(base: &Decimal, exponent: &Decimal) -> Result<Cell> {
@@ -171,9 +273,14 @@ pub(super) fn power(base: &Decimal, exponent: &Decimal) -> Result<Cell> {
         if inverse {
             std::mem::swap(&mut n, &mut d);
         }
-        [48, 96, 192, 384]
+        POWER_PRECISIONS
             .into_iter()
-            .find_map(|precision| positive_power((&n, &d), (&p, &degree), inverse, precision))
+            .find_map(|precision| {
+                // Above 10^17 all direct results overflow q12 and all reciprocals round to zero.
+                power_bounds((&n, &d), (&p, &degree), precision, 17, |bounds, unit, _| {
+                    bounds.rounded(inverse, precision, unit)
+                })
+            })
             .ok_or(Error::NumericFailure)??
     };
     Ok(Some(if negative && !out.is_zero() {

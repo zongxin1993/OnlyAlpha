@@ -214,6 +214,33 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
 
         if inputs.len() == 5 {
             let original = completed.result();
+            let expected = match inputs[3]["op"].as_str().unwrap() {
+                "FILL" => "d3e186adb9171216837de0a98e2b8e151ff00945c6d4ba9f3eaef961e7e0bfc4",
+                "TERMINAL" => "981abe9c5b1b40ee69dafa4a2823deaf55870d8d3c01dadc8eb485608d9194c5",
+                op => panic!("unexpected finite fixture {op}"),
+            };
+            assert_eq!(hash(original), expected);
+            if inputs[3]["op"] == "FILL" {
+                // Fee of 1 on the first fill, none added on the second. Marking
+                // four units from 10 to 12 adds 8 to the pre-mark equity of 999.
+                let expected_points = [
+                    (0, "1000.00", "1000.00", "0E-8"),
+                    (3, "999.00", "1000.00", "-0.00100000"),
+                    (4, "999.00", "1000.00", "-0.00100000"),
+                    (5, "1007.00", "1007.00", "0E-8"),
+                ];
+                for points in [completed.equity_points(), verified.equity_points()] {
+                    for (prefix, nav, high_water_mark, drawdown) in expected_points {
+                        let point = points
+                            .iter()
+                            .rfind(|point| point["execution_prefix"] == prefix)
+                            .unwrap_or_else(|| panic!("missing equity point for prefix {prefix}"));
+                        assert_eq!(point["nav"], nav, "prefix {prefix}");
+                        assert_eq!(point["high_water_mark"], high_water_mark, "prefix {prefix}");
+                        assert_eq!(point["drawdown"], drawdown, "prefix {prefix}");
+                    }
+                }
+            }
             let first_fill = hash(&inputs[2]);
             let original_checkpoint = completed.account_checkpoint();
             for (index, error) in [

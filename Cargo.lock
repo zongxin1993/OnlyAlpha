@@ -1684,12 +1684,23 @@ dependencies = [
  "bigdecimal",
  "criterion",
  "num-bigint",
+ "onlyalpha-analytics",
  "onlyalpha-domain",
  "onlyalpha-json",
  "onlyalpha-margin",
  "onlyalpha-position",
  "serde_json",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "onlyalpha-analytics"
+version = "0.11.1"
+dependencies = [
+ "bigdecimal",
+ "num-bigint",
+ "onlyalpha-domain",
+ "onlyalpha-operators",
 ]
 
 [[package]]

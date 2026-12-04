@@ -63,3 +63,56 @@ fn undefined_powers_and_rounded_zero() {
     assert_eq!(zero.sign(), Sign::NoSign);
     assert_eq!(zero.to_plain_string(), "0.000000000000");
 }
+
+#[test]
+fn rational_power_certifies_an_exact_decimal_before_any_caller_rounding() {
+    for (base, numerator, denominator, expected) in [
+        ("1.0000000000000000008", 2, 2, "1.0000000000000000008"),
+        ("1.21", 1, 2, "1.1"),
+        ("0.0081", 1, 4, "0.3"),
+        ("1e-48", 2, 1, "1e-96"),
+    ] {
+        assert_eq!(
+            certify_positive_rational_power(&d(base), numerator, denominator, |low, high| {
+                (low == high).then(|| low.clone())
+            }),
+            Ok(d(expected))
+        );
+    }
+}
+
+#[test]
+fn rational_power_bounds_prove_final_rounding_for_fraction_and_reciprocal() {
+    for (base, expected) in [
+        ("2", "0.259921049894873165"),
+        ("0.5", "-0.206299474015900263"),
+    ] {
+        let one = d("1");
+        let result = certify_positive_rational_power(&d(base), 1, 3, |low, high| {
+            let adjusted = |bound: &Decimal| {
+                (bound - &one).with_scale_round(18, bigdecimal::RoundingMode::HalfEven)
+            };
+            let rounded = adjusted(low);
+            (rounded == adjusted(high)).then_some(rounded)
+        });
+        assert_eq!(result, Ok(d(expected)));
+    }
+}
+
+#[test]
+fn rational_power_rejects_unproved_ranges_and_invalid_inputs() {
+    for (base, numerator, denominator, expected) in [
+        ("0", 1, 2, Error::InvalidInputs),
+        ("-1", 2, 1, Error::InvalidInputs),
+        ("1", 0, 1, Error::InvalidInputs),
+        ("1", 1, 0, Error::InvalidInputs),
+        ("1e-1000000000", 1, 2, Error::BudgetExceeded),
+        ("10", 100, 1, Error::NumericFailure),
+        ("0.1", 97, 1, Error::NumericFailure),
+    ] {
+        assert_eq!(
+            certify_positive_rational_power(&d(base), numerator, denominator, |_, _| Some(())),
+            Err(expected)
+        );
+    }
+}

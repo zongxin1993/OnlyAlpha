@@ -14,7 +14,7 @@ crates/                                 one directory per reusable Rust library
   market-data/                          pipeline, state and delivery
   market-data-construction/             independent construction rules
   order/  position/  account/  strategy-ledger/  risk/
-  fee/  settlement/  margin/  broker/  broker-virtual/  execution/
+  fee/  settlement/  margin/  broker/  broker-virtual/  execution/  analytics/
   wasm-host/  wasm-guest/  json/  runtime/
   operators/                            certified Rust operators
 plugs/                                 market rules, brokers, data sources (Rust preferred, Python second)
@@ -91,6 +91,8 @@ Python 可用于职责明确的工具和经正式边界承载的插件实现。�
 Calculation parameters, graph, registry and recovery remain internal modules of Calculation. Allocation/reservations/valuation
 remain with their appropriate Position/Account/Risk owners; performance remains with its owning Account/Ledger/Execution
 contract. Do not extract generic reservation, checkpoint, recovery or worker-manager crates merely because names recur.
+
+[`analytics`](../crates/analytics/README.md) 根据调用方提供的类型化权益观测和周期收益计算派生指标。Account 与 Strategy Ledger 保留各自的金融事实归属，Execution 验证运行来源。Backtest Result 的分析消费层可以复用公式。见 [ADR 0156](adr/0156-financial-performance-analytics.md)。
 
 Backend's `transport` calls Application Commands/Queries; it does not bypass them to mutate DB/Kernel state. Backend is a thin product shell: it assembles ports and supervises lifecycle but does not own quantitative calculation, factor/strategy semantics, a second research or backtest driver, or a second trading event loop (ADR 0152). Product persistence
 implements owning business storage without exposing databases as cross-node integration APIs. `execution` assembles library

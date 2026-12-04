@@ -4,6 +4,8 @@
 - Date: 2026-07-19
 - Modules: result, runtime/backtest, analytics, artifact, report, engine, cli
 
+本 ADR 的 Analytics 指 Backtest Result 的分析消费层。跨库使用的纯绩效计算由 [ADR 0156](0156-financial-performance-analytics.md) 定义。
+
 ## Context
 
 旧 Backtest Result 主要面向运行摘要与 Strategy 扩展，订单、成交、账户和诊断缺少统一事实模型；Exporter 生成的 JSON/Markdown 也不足以支持独立分析、可验证 Parquet 和跨运行比较。
