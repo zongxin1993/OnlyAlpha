@@ -7,6 +7,8 @@ use onlyalpha_domain::{
 };
 use std::{cmp::Ordering, collections::BTreeMap, error::Error, fmt};
 
+mod risk_parity;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub instrument: OnlyInstrumentId,
@@ -23,6 +25,18 @@ pub enum Selection {
 pub enum Weighting {
     Equal,
     Score,
+}
+
+/// 由调用方冻结并按标的标识提供的风险输入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskWeighting<'a> {
+    /// 各标的同一收益口径、频率和窗口下的波动率。
+    InverseVolatility(&'a [(OnlyInstrumentId, OnlyDecimal)]),
+    /// 全部行列共用一个标的轴的协方差，按相同风险预算分配。
+    RiskParity {
+        instruments: &'a [OnlyInstrumentId],
+        covariance: &'a [Vec<OnlyDecimal>],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +107,53 @@ struct Quota<'a> {
     remainder: OnlyDecimal,
 }
 
+struct Budget {
+    invested_weight: OnlyDecimal,
+    max_weight: OnlyDecimal,
+    cash_weight: OnlyDecimal,
+    quantum: OnlyDecimal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AllocationRule {
+    Legacy,
+    InverseVolatility,
+    RiskParity,
+}
+
+impl Budget {
+    fn new(constraints: &Constraints) -> Result<Self, PortfolioError> {
+        let zero: OnlyDecimal = "0".parse()?;
+        let one: OnlyDecimal = "1".parse()?;
+        let invested_weight = canonical(&constraints.invested_weight, "invested_weight precision")?;
+        let max_weight = canonical(&constraints.max_weight, "max_weight precision")?;
+        let min_cash_weight = canonical(&constraints.min_cash_weight, "min_cash_weight precision")?;
+        if invested_weight <= zero || invested_weight > one {
+            return Err(PortfolioError::InvalidInput(
+                "invested_weight outside (0, 1]",
+            ));
+        }
+        if max_weight <= zero || max_weight > one {
+            return Err(PortfolioError::InvalidInput("max_weight outside (0, 1]"));
+        }
+        if min_cash_weight < zero || min_cash_weight > one {
+            return Err(PortfolioError::InvalidInput(
+                "min_cash_weight outside [0, 1]",
+            ));
+        }
+        let cash_weight = only_subtract(&one, &invested_weight)?;
+        if cash_weight < min_cash_weight {
+            return Err(PortfolioError::Infeasible("cash weight below minimum"));
+        }
+        Ok(Self {
+            invested_weight,
+            max_weight,
+            cash_weight,
+            quantum: "0.000000000001".parse()?,
+        })
+    }
+}
+
 /// 计算完整目标。缺分标的仅在全选等权时参与，零目标从结果中省略。
 pub fn construct(
     candidates: &[Candidate],
@@ -100,45 +161,69 @@ pub fn construct(
     weighting: Weighting,
     constraints: &Constraints,
 ) -> Result<Allocation, PortfolioError> {
+    let budget = Budget::new(constraints)?;
+    let one = "1".parse()?;
+    let mut selected = select(candidates, selection, weighting == Weighting::Score, &one)?;
+    for candidate in &mut selected {
+        match weighting {
+            Weighting::Equal => candidate.basis = one.clone(),
+            Weighting::Score if candidate.basis.is_negative() => {
+                return Err(PortfolioError::InvalidInput("negative selected score"));
+            }
+            Weighting::Score => {}
+        }
+    }
+    allocate(selected, budget, AllocationRule::Legacy)
+}
+
+/// 使用已冻结的风险输入构建完整目标。Top-K 仍按候选分数选取。
+/// 任一入选标的缺少风险数据或目标量化为零时拒绝整次分配。
+pub fn construct_risk_weighted(
+    candidates: &[Candidate],
+    selection: Selection,
+    method: RiskWeighting<'_>,
+    constraints: &Constraints,
+) -> Result<Allocation, PortfolioError> {
+    let budget = Budget::new(constraints)?;
+    let one = "1".parse()?;
+    let mut selected = select(candidates, selection, false, &one)?;
+    match method {
+        RiskWeighting::InverseVolatility(volatilities) => {
+            inverse_volatility(&mut selected, volatilities, &one)?;
+            allocate(selected, budget, AllocationRule::InverseVolatility)
+        }
+        RiskWeighting::RiskParity {
+            instruments,
+            covariance,
+        } => risk_parity::construct(selected, budget, instruments, covariance),
+    }
+}
+
+fn allocate(
+    selected: Vec<Selected<'_>>,
+    budget: Budget,
+    rule: AllocationRule,
+) -> Result<Allocation, PortfolioError> {
     let zero: OnlyDecimal = "0".parse()?;
     let one: OnlyDecimal = "1".parse()?;
-    let quantum: OnlyDecimal = "0.000000000001".parse()?;
-    let invested_weight = canonical(&constraints.invested_weight, "invested_weight precision")?;
-    let max_weight = canonical(&constraints.max_weight, "max_weight precision")?;
-    let min_cash_weight = canonical(&constraints.min_cash_weight, "min_cash_weight precision")?;
-    if invested_weight <= zero || invested_weight > one {
-        return Err(PortfolioError::InvalidInput(
-            "invested_weight outside (0, 1]",
-        ));
-    }
-    if max_weight <= zero || max_weight > one {
-        return Err(PortfolioError::InvalidInput("max_weight outside (0, 1]"));
-    }
-    if min_cash_weight < zero || min_cash_weight > one {
-        return Err(PortfolioError::InvalidInput(
-            "min_cash_weight outside [0, 1]",
-        ));
-    }
-    let cash_weight = only_subtract(&one, &invested_weight)?;
-    if cash_weight < min_cash_weight {
-        return Err(PortfolioError::Infeasible("cash weight below minimum"));
-    }
-
-    let selected = select(candidates, selection, weighting, &one)?;
     let total_basis = selected.iter().try_fold(zero.clone(), |total, candidate| {
         only_add(&total, &candidate.basis)
     })?;
     if total_basis.is_zero() {
         return Err(PortfolioError::InvalidInput("selected scores sum to zero"));
     }
-    let budget_units = only_divide(&invested_weight, &quantum)?;
-    let cap_units = only_divide(&max_weight, &quantum)?;
-    let cap_numerator = only_multiply(&cap_units, &total_basis)?;
+    let budget_units = only_divide(&budget.invested_weight, &budget.quantum)?;
+    let cap_numerator = if rule == AllocationRule::RiskParity {
+        None
+    } else {
+        let cap_units = only_divide(&budget.max_weight, &budget.quantum)?;
+        Some(only_multiply(&cap_units, &total_basis)?)
+    };
     let mut quotas = Vec::with_capacity(selected.len());
     let mut remaining = budget_units.clone();
     for candidate in selected {
         let numerator = only_multiply(&budget_units, &candidate.basis)?;
-        if numerator > cap_numerator {
+        if cap_numerator.as_ref().is_some_and(|cap| &numerator > cap) {
             return Err(PortfolioError::Infeasible("ideal weight exceeds maximum"));
         }
         // 先取精确余数，减掉余数后再除，商为整数。
@@ -169,10 +254,13 @@ pub fn construct(
     let mut total_weight = zero;
     for quota in quotas {
         if quota.units.is_zero() {
+            if rule != AllocationRule::Legacy {
+                return Err(PortfolioError::Infeasible("selected weight rounds to zero"));
+            }
             continue;
         }
-        let weight = only_multiply(&quota.units, &quantum)?;
-        if weight > max_weight {
+        let weight = only_multiply(&quota.units, &budget.quantum)?;
+        if weight > budget.max_weight {
             return Err(PortfolioError::Infeasible(
                 "quantized weight exceeds maximum",
             ));
@@ -180,21 +268,21 @@ pub fn construct(
         total_weight = only_add(&total_weight, &weight)?;
         weights.push((quota.instrument.clone(), weight));
     }
-    if total_weight != invested_weight || only_subtract(&one, &total_weight)? < min_cash_weight {
+    if total_weight != budget.invested_weight {
         return Err(PortfolioError::Numeric(OnlyDomainError::Validation(
             "quantized allocation violates investment or cash budget".into(),
         )));
     }
     Ok(Allocation {
         weights,
-        cash_weight,
+        cash_weight: budget.cash_weight,
     })
 }
 
 fn select<'a>(
     candidates: &'a [Candidate],
     selection: Selection,
-    weighting: Weighting,
+    requires_score: bool,
     one: &OnlyDecimal,
 ) -> Result<Vec<Selected<'a>>, PortfolioError> {
     let required = match selection {
@@ -214,7 +302,7 @@ fn select<'a>(
         }
     }
 
-    let needs_score = selection != Selection::All || weighting == Weighting::Score;
+    let needs_score = selection != Selection::All || requires_score;
     let mut selected = Vec::with_capacity(by_id.len());
     for (key, candidate) in by_id {
         let basis = if needs_score {
@@ -243,21 +331,72 @@ fn select<'a>(
         });
         selected.truncate(k);
     }
-    for candidate in &mut selected {
-        match weighting {
-            Weighting::Equal => candidate.basis = one.clone(),
-            Weighting::Score if candidate.basis.is_negative() => {
-                return Err(PortfolioError::InvalidInput("negative selected score"));
-            }
-            Weighting::Score => {}
+    Ok(selected)
+}
+
+fn inverse_volatility(
+    selected: &mut [Selected<'_>],
+    volatilities: &[(OnlyInstrumentId, OnlyDecimal)],
+    one: &OnlyDecimal,
+) -> Result<(), PortfolioError> {
+    let mut by_instrument = BTreeMap::new();
+    for (instrument, volatility) in volatilities {
+        let volatility = canonical_risk(volatility, "volatility precision")?;
+        if by_instrument
+            .insert(instrument.to_string(), volatility)
+            .is_some()
+        {
+            return Err(PortfolioError::InvalidInput(
+                "duplicate volatility instrument",
+            ));
         }
     }
-    Ok(selected)
+    let mut by_volatility = BTreeMap::new();
+    for candidate in selected {
+        let volatility = by_instrument
+            .get(&candidate.key)
+            .ok_or(PortfolioError::InvalidInput(
+                "missing volatility for selected instrument",
+            ))?;
+        if volatility.is_zero() || volatility.is_negative() {
+            return Err(PortfolioError::InvalidInput(
+                "selected volatility must be positive",
+            ));
+        }
+        by_volatility
+            .entry(volatility.to_string())
+            .or_insert_with(|| (volatility, Vec::new()))
+            .1
+            .push(candidate);
+    }
+    // 每个不同波动率只乘一次，公共乘积除以各波动率始终是精确十进制。
+    let product = by_volatility
+        .values()
+        .try_fold(one.clone(), |product, (volatility, _)| {
+            only_multiply(&product, volatility)
+        })?;
+    for (volatility, candidates) in by_volatility.into_values() {
+        let basis = only_divide(&product, volatility)?;
+        for candidate in candidates {
+            candidate.basis = basis.clone();
+        }
+    }
+    Ok(())
 }
 
 fn canonical(value: &OnlyDecimal, reason: &'static str) -> Result<OnlyDecimal, PortfolioError> {
     Ok(value
         .to_bounded_plain_string(28, 12)
+        .ok_or(PortfolioError::InvalidInput(reason))?
+        .parse()?)
+}
+
+fn canonical_risk(
+    value: &OnlyDecimal,
+    reason: &'static str,
+) -> Result<OnlyDecimal, PortfolioError> {
+    Ok(value
+        .to_bounded_plain_string(28, 24)
         .ok_or(PortfolioError::InvalidInput(reason))?
         .parse()?)
 }
@@ -270,3 +409,7 @@ fn decimal_order(left: &OnlyDecimal, right: &OnlyDecimal) -> Ordering {
 #[cfg(test)]
 #[path = "tests/construction.rs"]
 mod construction_tests;
+
+#[cfg(test)]
+#[path = "tests/inverse_volatility.rs"]
+mod inverse_volatility_tests;

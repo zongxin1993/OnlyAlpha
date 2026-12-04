@@ -191,12 +191,67 @@ fn power10(exponent: i64) -> Result<BigInt, OnlyDomainError> {
         u32::try_from(exponent).map_err(|_| invalid("decimal exponent cannot be materialized"))?;
     Ok(BigInt::from(10).pow(exponent))
 }
+
+/// Square root rounded to 28 significant digits with HALF_EVEN.
+pub fn only_sqrt(value: &OnlyDecimal) -> Result<OnlyDecimal, OnlyDomainError> {
+    if value.is_zero() {
+        return OnlyDecimal::result(BigDecimal::zero(), false);
+    }
+    if value.is_negative() {
+        return Err(invalid("domain square root of negative decimal"));
+    }
+
+    let (coefficient, input_scale) = value.number.as_bigint_and_scale();
+    let digits = i64::try_from(value.number.digits())
+        .map_err(|_| invalid("decimal coefficient is too large"))?;
+    let exponent = digits - 1 - input_scale;
+    let result_scale = ONLY_DIVISION_PRECISION - 1 - exponent.div_euclid(2);
+    // This is 2 * result_scale - input_scale, expressed using the coefficient
+    // length so a large input exponent does not require a large power of ten.
+    let shift = 2 * ONLY_DIVISION_PRECISION - 1 - digits + exponent.rem_euclid(2);
+    let power = power10(shift.abs())?;
+    let (numerator, denominator) = if shift >= 0 {
+        (coefficient.as_ref() * power, BigInt::from(1))
+    } else {
+        (coefficient.into_owned(), power)
+    };
+
+    let mut units = (&numerator / &denominator).sqrt();
+    // Compare the exact radicand with (units + 1/2)² at the output scale.
+    let twice_midpoint = &units * 2_u8 + 1_u8;
+    let midpoint_squared = &twice_midpoint * &twice_midpoint * denominator;
+    let radicand = numerator * 4_u8;
+    if radicand > midpoint_squared || (radicand == midpoint_squared && units.is_odd()) {
+        units += 1_u8;
+    }
+    OnlyDecimal::result(BigDecimal::new(units, result_scale).normalized(), false)
+}
+
 pub fn only_divide(
     left: &OnlyDecimal,
     right: &OnlyDecimal,
 ) -> Result<OnlyDecimal, OnlyDomainError> {
+    divide(left, right, true)
+}
+
+/// Divide with HALF_EVEN and a 28 significant digit limit, including terminating quotients.
+pub fn only_divide_rounded(
+    left: &OnlyDecimal,
+    right: &OnlyDecimal,
+) -> Result<OnlyDecimal, OnlyDomainError> {
+    divide(left, right, false)
+}
+
+fn divide(
+    left: &OnlyDecimal,
+    right: &OnlyDecimal,
+    exact_terminating: bool,
+) -> Result<OnlyDecimal, OnlyDomainError> {
     if right.is_zero() {
         return Err(invalid("domain division by zero"));
+    }
+    if left.is_zero() {
+        return OnlyDecimal::result(BigDecimal::zero(), false);
     }
     let (mut numerator, left_scale) = left.number.as_bigint_and_exponent();
     let (mut denominator, right_scale) = right.number.as_bigint_and_exponent();
@@ -210,32 +265,31 @@ pub fn only_divide(
         numerator = -numerator;
         denominator = -denominator;
     }
-    let mut residual = denominator.clone();
-    let mut twos = 0_i64;
-    let mut fives = 0_i64;
-    while (&residual % 2_u8).is_zero() {
-        residual /= 2_u8;
-        twos += 1;
-    }
-    while (&residual % 5_u8).is_zero() {
-        residual /= 5_u8;
-        fives += 1;
-    }
-    if residual == BigInt::from(1) {
-        let scale = twos.max(fives);
-        numerator *= BigInt::from(2).pow((scale - twos) as u32)
-            * BigInt::from(5).pow((scale - fives) as u32);
-        let mut scale = scale
-            .checked_sub(exponent)
-            .ok_or_else(|| invalid("decimal scale overflow"))?;
-        if numerator.is_zero() {
-            scale = 0;
+    if exact_terminating {
+        let mut residual = denominator.clone();
+        let mut twos = 0_i64;
+        let mut fives = 0_i64;
+        while (&residual % 2_u8).is_zero() {
+            residual /= 2_u8;
+            twos += 1;
         }
-        while scale > 0 && (&numerator % 10_u8).is_zero() {
-            numerator /= 10_u8;
-            scale -= 1;
+        while (&residual % 5_u8).is_zero() {
+            residual /= 5_u8;
+            fives += 1;
         }
-        return OnlyDecimal::result(BigDecimal::new(numerator, scale), false);
+        if residual == BigInt::from(1) {
+            let scale = twos.max(fives);
+            numerator *= BigInt::from(2).pow((scale - twos) as u32)
+                * BigInt::from(5).pow((scale - fives) as u32);
+            let mut scale = scale
+                .checked_sub(exponent)
+                .ok_or_else(|| invalid("decimal scale overflow"))?;
+            while scale > 0 && (&numerator % 10_u8).is_zero() {
+                numerator /= 10_u8;
+                scale -= 1;
+            }
+            return OnlyDecimal::result(BigDecimal::new(numerator, scale), false);
+        }
     }
     // The library has no context-parameterized division. Round the exact integer
     // quotient once, using num-integer for gcd/div_rem; never multiply a rounded inverse.
@@ -269,15 +323,17 @@ pub fn only_divide(
     if negative {
         quotient = -quotient;
     }
-    OnlyDecimal::result(
-        BigDecimal::new(
-            quotient,
-            scale
-                .checked_sub(exponent)
-                .ok_or_else(|| invalid("decimal scale overflow"))?,
-        ),
-        false,
-    )
+    let mut result = BigDecimal::new(
+        quotient,
+        scale
+            .checked_sub(exponent)
+            .ok_or_else(|| invalid("decimal scale overflow"))?,
+    );
+    if !exact_terminating {
+        // Remove precision padding before validating the rounded value's scale.
+        result = result.normalized();
+    }
+    OnlyDecimal::result(result, false)
 }
 
 crate::enums::domain_enum! { OnlyRoundingMode {
@@ -378,3 +434,7 @@ pub fn only_increment(
     let units = rounded_integer(numerator, denominator, mode);
     OnlyDecimal::result(BigDecimal::new(units * coefficient, increment_scale), false)
 }
+
+#[cfg(test)]
+#[path = "tests/decimal_rounding.rs"]
+mod tests;
