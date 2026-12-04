@@ -6,7 +6,7 @@ members = ["crates/json", "crates/observability", "plugs/onlyalpha-broker-binanc
     "plugs/onlyalpha-data-source-tushare/component", "plugs/onlyalpha-data-source-tushare/daily-verifier",
     "plugs/onlyalpha-data-source-binance/component", "plugs/onlyalpha-data-source-binance/lookup-verifier",
     "plugs/onlyalpha-data-source-binance/reference-verifier",
-    "plugs/onlyalpha-broker-binance/component", "plugs/onlyalpha-broker-binance/verifier", "crates/universe"]
+    "plugs/onlyalpha-broker-binance/component", "plugs/onlyalpha-broker-binance/verifier", "crates/universe", "crates/portfolio"]
 resolver = "3"
 
 [workspace.package]
