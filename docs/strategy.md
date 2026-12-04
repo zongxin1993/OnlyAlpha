@@ -10,7 +10,7 @@
 
 ## 承载与运行
 
-WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确定性宿主核验工件及资源预算。受信任的 Rust 原生入口通过 `NativeInstrumentRegistry` 绑定实际可执行工件与静态入口表。Python 构建与产品服务接线的当前边界见接口设计文档。
+WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确定性宿主核验工件及资源预算。受信任的 Rust 原生入口通过 [`NativeInstrumentRegistry` 或 `NativePortfolioRegistry`](../crates/strategy/src/callback.rs) 绑定实际可执行工件与静态入口表。Python 构建与产品服务接线的当前边界见接口设计文档。
 
 因子使用 [`FactorExpr`](../crates/calculation/src/factor_expr/mod.rs) 和已认证算子计算。Research 执行纯因子与统计计划。Backtest／SIM／LIVE 共用 Runtime 事件循环和经济状态机，相同输入与冻结定义保持相同决策语义。
 

@@ -29,3 +29,9 @@ cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.
 [离线回放专项](tests/wasm_replay.rs)调用本例的实际可执行文件，并比较重复运行的成交、费用和资金结果。
 
 专项通过 `ONLYALPHA_BACKTEST_MARKET_SHA256` 读取已确认的 Crypto 组件摘要，另通过 `ONLYALPHA_BACKTEST_RULES_SHA256` 读取规则原件摘要。两个值均由装配方从本次冻结的输入清单提供。
+
+## 组合策略装配
+
+[库目标](src/lib.rs)挂载实际的[每周动量 Rust 作者文件](../strategy/weekly_momentum_top10.rs)，导出 `WEEKLY_MOMENTUM_TOP10` 静态条目。受信任的宿主将它纳入 `NativePortfolioRegistry` 的静态入口表，按冻结定义装载后交给 `PortfolioCallback`，并提供已绑定的投资域、交易日历、因子、经济端口和场所端口。周动量策略与 Runtime 受控回测共用同一份 Rust 实现。
+
+`cargo check --locked -p onlyalpha-backtest-example --lib` 核对作者文件与原生静态登记的编译装配。上述双均线命令运行单标的回测。

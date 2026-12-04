@@ -11,14 +11,18 @@
 
 本库接收调用方提供的回调定义、作者修订和构建证据。产品宿主负责策略冻结发布和正式 Runtime 准入，账户持仓与订单派发由对应模块负责。
 
-直接依赖的仓内库为 [`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md)。
+直接依赖的仓内库为 [`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-json`](../json/README.md) 和 [`onlyalpha-portfolio`](../portfolio/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
 
 [`callback`](src/callback.rs) 提供 `InstrumentStrategy::on_bar` 和 `PortfolioStrategy::on_rebalance`。上下文分别提供当前标的或该期候选截面、已绑定因子、策略归属持仓和未完结订单、账户摘要及冻结参数。宿主应从同一可见截止点取得上下文事实，并按回调契约统一顺序和十进制表示。单标的决策可维持或指定目标总数量。组合决策可维持或指定完整目标权重。`PortfolioDecision::target_weights_unlisted_zero` 接收当期候选集，校验提交的每个标的及权重后去掉零权重行。显式填零和省略目标等价，空表表示清仓。候选集内的并列值按标的 ID 排序。决策构造器统一目标数量和权重的十进制表示。未知因子别名及非法目标返回 `StrategyError`。
 
-[`CallbackStrategy`](src/callback.rs) 是 Rust 宿主的回调端口，提供已核验的策略定义、执行绑定指纹及两种回调。WASM 宿主实现此端口。原生单标的示例由受信任的宿主核验可执行文件 SHA-256，并通过 `NativeInstrumentRegistry::install` 一次性安装该工件的完整静态入口表。注册表拒绝同名入口和二次安装。`artifact_manifest` 将可执行文件摘要与已登记的 `ENTRY_POINT` 绑定。`load` 核对冻结定义中的清单摘要、触发类型和因子声明，再用登记时绑定的回调执行。回测参数来自冻结上下文。同一工件须始终使用同一入口表，宿主负责该关联的真实性，作者负责原生回调的确定性。
+[`CallbackStrategy`](src/callback.rs) 是 Rust 宿主的回调端口，提供已核验的策略定义、执行绑定指纹及两种回调。WASM 宿主实现此端口。受信任的原生宿主先核验可执行文件 SHA-256，用 `NativeInstrumentRegistry` 和 `NativePortfolioRegistry` 分别安装单标的与组合静态入口。每种入口表只安装一次，并拒绝同名条目。`artifact_manifest` 将可执行文件摘要与对应的 `ENTRY_POINT` 绑定。`load` 核对冻结定义中的清单摘要、触发类型和因子声明，再使用登记的回调。组合装载接受 `PortfolioWeeklyClose`，成功后可交给 Runtime 的 `PortfolioCallback`。回测参数从冻结上下文读取。
+
+同一可执行工件在每次启动时都必须使用相同的完整静态入口表，保证入口名始终绑定同一回调和因子声明。该关联由受信任的宿主负责。原生策略作者负责保证相同的冻结定义和回调输入产生相同的决策。
+
+[`WeeklyMomentumTop10`](src/weekly_momentum_top10.rs) 使用当期候选及冻结的 `momentum` 评分调用组合库。选满十个时各配置 10%。未完结订单或有效候选不足十个时维持，输入错误按 `StrategyError` 返回。
 
 [`StrategyDefinition`](src/definition.rs) 提供规范记录的构造及读回校验、工件 SHA-256 和回调声明比对。记录绑定 WIT 版本、触发范围、因子版本、参数、投资域、Bar 语义、交易日历和可见规则。通过 [WASM 宿主](../wasm-host/README.md#公开接口) 装载实际组件。
 
@@ -30,6 +34,7 @@
 pub mod callback;
 pub mod definition;
 pub mod freeze;
+pub mod weekly_momentum_top10;
 pub use record::record_fingerprint;
 ```
 
@@ -41,14 +46,7 @@ pub use record::record_fingerprint;
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。
 
-两份 Rust 作者示例通过库的公开接口表达[双均线目标数量](../../examples/strategy/moving_average_strategy.rs)和[每周动量前十目标权重](../../examples/strategy/weekly_momentum_top10.rs)。由宿主提供上下文。
-
-在仓库根目录执行：
-
-```sh
-cargo test -p onlyalpha-strategy
-cargo doc -p onlyalpha-strategy --no-deps
-```
+两份 Rust 作者示例通过库的公开接口表达[双均线目标数量](../../examples/strategy/moving_average_strategy.rs)和[每周动量前十目标权重](../../examples/strategy/weekly_momentum_top10.rs)。周动量作者文件由[示例装配目标](../../examples/backtest/src/lib.rs)编译并导出静态条目。由宿主提供上下文。
 
 库单元测试覆盖回调、冻结定义和证据校验，独立测试文件位于 [`src/tests/`](src/tests/)。在仓库根目录运行 `python3 scripts/unit_tests.py`。
 

@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "universe_recovery.rs"]
 mod recovery;
+#[path = "weekly_portfolio_backtest.rs"]
+mod weekly_portfolio_backtest;
 use crate::trading::backtest::FillQuantum;
 use crate::{RunBinding, RunConfiguration, Session, TradingInput, support};
 use onlyalpha_broker::{
