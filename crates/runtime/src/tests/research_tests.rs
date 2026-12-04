@@ -1,4 +1,131 @@
 use super::*;
+
+#[test]
+fn historical_membership_controls_each_cross_section_and_signal_sample() {
+    use onlyalpha_universe::{Adjustment, AdjustmentRevision, Anchor, Coverage, SourceEvidence, Universe};
+
+    let build_panel = |prices_a: &[&str], prices_c: &[&str]| {
+        ResearchPanel::new(
+            SNAPSHOT,
+            vec![
+                instrument("A.TEST", &[1, 2, 3], cohort(&[("close", prices_a)])),
+                instrument("B.TEST", &[1, 2, 3], cohort(&[("close", &["2", "5", "20"])])),
+                instrument("C.TEST", &[1, 2, 3], cohort(&[("close", prices_c)])),
+            ],
+            0,
+        )
+        .unwrap()
+    };
+    let panel = build_panel(&["1", "2", "4"], &["999", "1000", "2000"]);
+    let known_at = panel.timestamps().to_vec();
+    let source = |reference: &str| SourceEvidence {
+        source: "test-origin".into(),
+        version: "1".into(),
+        reference: reference.into(),
+    };
+    let id = |value: &str| value.parse::<OnlyInstrumentId>().unwrap();
+    let build_universe = |extra: Option<AdjustmentRevision>| {
+        Universe::historical(
+            Anchor {
+                pool_id: "custom".into(),
+                effective_at: known_at[0].clone(),
+                available_at: known_at[0].clone(),
+                members: vec![id("A.TEST"), id("B.TEST")],
+                evidence: source("initial"),
+            },
+            vec![Coverage {
+                effective_from: known_at[0].clone(),
+                effective_through: known_at[2].clone(),
+                known_from: known_at[0].clone(),
+                known_through: known_at[2].clone(),
+                evidence: source("coverage"),
+            }],
+            [AdjustmentRevision {
+                batch_id: "rotate".into(),
+                revision_id: "initial".into(),
+                predecessor: None,
+                effective_at: known_at[1].clone(),
+                available_at: known_at[0].clone(),
+                sequence: None,
+                adjustment: Adjustment::Change {
+                    added: vec![id("C.TEST")],
+                    removed: vec![id("A.TEST")],
+                },
+                evidence: source("announced"),
+            }]
+            .into_iter()
+            .chain(extra),
+        )
+        .unwrap()
+    };
+    let original = build_universe(None);
+    let plan = plan(
+        &[("nested", "CSDemean(CSRank($close))"), ("price", "$close"), ("mean", "Mean($close,2)")],
+        &[("next", "Ref($close,-1)/$close-1")],
+        2,
+    )
+    .unwrap();
+    let runtime = crate::OnlyAlphaRuntime::new().unwrap();
+    let frozen = panel.with_universe(&original, &known_at, SNAPSHOT, SNAPSHOT).unwrap();
+    let report = runtime.run_research(&frozen, &plan).unwrap();
+    assert_eq!(report.membership_digest(), frozen.membership_digest());
+    assert!(report.factor_report().observation_selection_digest().is_some());
+    assert_eq!(
+        report.factors()[0].values,
+        vec![values(&["-0.5", "null", "null"]), values(&["0.5", "-0.5", "-0.5"]), values(&["null", "0.5", "0.5"])]
+    );
+    assert_eq!(report.factors()[2].values[2][1], Some(d("999.5")));
+    assert_eq!(report.targets()[0].values[0][0], Some(d("1")));
+    let comparisons = &report.comparisons()[1].rows;
+    assert_eq!(comparisons.iter().map(|row| row.sample_count).collect::<Vec<_>>(), [2, 2, 0]);
+    assert_eq!(comparisons[0].rank_ic, Some(d("1")));
+    assert_eq!(comparisons[1].rank_ic, Some(d("-1")));
+    assert_eq!(comparisons[2].rank_ic, None);
+    assert_eq!(comparisons[0].missing_counts, Default::default());
+    assert_eq!(comparisons[2].missing_counts.missing_target_only, 2);
+
+    let corrected = build_universe(Some(AdjustmentRevision {
+        batch_id: "rotate".into(),
+        revision_id: "corrected".into(),
+        predecessor: Some("initial".into()),
+        effective_at: known_at[2].clone(),
+        available_at: known_at[2].clone(),
+        sequence: None,
+        adjustment: Adjustment::Change { added: vec![id("C.TEST")], removed: vec![id("A.TEST")] },
+        evidence: source("correction"),
+    }));
+    let changed = build_panel(&["1", "2", "100"], &["999", "1000", "5000"])
+        .with_universe(&corrected, &known_at, SNAPSHOT, SNAPSHOT)
+        .unwrap();
+    let replay = runtime.run_research(&changed, &plan).unwrap();
+    assert_ne!(report.content_digest(), replay.content_digest());
+    frozen.verify_content(report.content_digest()).unwrap();
+    assert!(changed.verify_content(report.content_digest()).is_err());
+    let original_rows = report.membership_row_digests().unwrap();
+    let corrected_rows = replay.membership_row_digests().unwrap();
+    assert_eq!(&original_rows[..2], &corrected_rows[..2]);
+    assert_ne!(original_rows[2], corrected_rows[2]);
+    assert_eq!(frozen.membership_rows().unwrap()[..2], changed.membership_rows().unwrap()[..2]);
+    for (before, after) in report.factors().iter().zip(replay.factors()) {
+        for (before, after) in before.values.iter().zip(&after.values) {
+            assert_eq!(before[..2], after[..2]);
+        }
+    }
+    assert_eq!(report.targets()[0].values[2][0], replay.targets()[0].values[2][0]);
+    assert_eq!(report.targets()[0].values[2][1], Some(d("1")));
+    assert_eq!(replay.targets()[0].values[2][1], Some(d("4")));
+    assert_eq!(replay.comparisons()[1].rows[0].rank_ic, Some(d("1")));
+    assert_eq!(replay.comparisons()[1].rows[1].rank_ic, Some(d("1")));
+
+    let other = Universe::fixed([id("D.TEST")]);
+    assert_eq!(
+        build_panel(&["1", "2", "4"], &["999", "1000", "2000"])
+            .with_universe(&other, &known_at, SNAPSHOT, SNAPSHOT)
+            .unwrap_err()
+            .0,
+        "RESEARCH_PANEL_MEMBER_OUTSIDE_AXIS"
+    );
+}
 use StatisticStatus::{
     InsufficientObservations, NoValidObservations, Valid, ZeroVariance, ZeroVarianceFeature,
     ZeroVarianceTarget,

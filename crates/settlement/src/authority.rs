@@ -79,6 +79,31 @@ impl Authority {
             Some(contract),
         )
     }
+    /// Reserve an exact number of future settlement instruction slots for a finite
+    /// BACKTEST fill model. The Runtime verifies the provenance of the pinned model.
+    pub fn admit_fill_quantum_order(
+        &mut self,
+        scope_value: Value,
+        order: &str,
+        side: &str,
+        quantity: &str,
+        precision: u8,
+        contract: &Value,
+    ) -> Result<(), Error> {
+        if self.config["runtime_kind"] != "BACKTEST" {
+            return Err(err("SETTLEMENT_FILL_QUANTUM_RUNTIME"));
+        }
+        validate_fill_quantum_contract(contract, precision)?;
+        self.admit_with_contract(
+            scope_value,
+            order,
+            side,
+            quantity,
+            precision,
+            Some(contract),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn admit_with_contract(
         &mut self,
@@ -97,8 +122,14 @@ impl Authority {
         }
         let q = number(&json!(quantity))?;
         let amount = json!(q.normalized().to_plain_string());
-        if units(&amount, precision)? == 0 {
+        let total = units(&amount, precision)?;
+        if total == 0 {
             return Err(err("SETTLEMENT_ORDER_QUANTITY"));
+        }
+        if let FillLimit::Quantum(quantum) = fill_limit(contract, precision)?
+            && total % quantum != 0
+        {
+            return Err(err("SETTLEMENT_FILL_QUANTUM_ORDER"));
         }
         let ordinal = self
             .orders
@@ -132,6 +163,7 @@ impl Authority {
         for (id, order) in &self.orders {
             let precision = u8::try_from(uint(&order["precision"])?)
                 .map_err(|_| err("SETTLEMENT_QUANTITY_PRECISION"))?;
+            let limit = fill_limit(order.get("fill_contract"), precision)?;
             let mut remaining = units(&order["quantity"], precision)?;
             let mut count = 0_u64;
             for item in self
@@ -140,20 +172,27 @@ impl Authority {
                 .filter(|v| v["instruction"]["input"]["order"] == *id)
             {
                 count += 1;
+                let fill = units(&item["instruction"]["input"]["quantity"], precision)?;
+                if let FillLimit::Quantum(quantum) = limit
+                    && (fill == 0 || fill % quantum != 0)
+                {
+                    return Err(err("SETTLEMENT_FILL_QUANTUM_QUANTITY"));
+                }
                 remaining = remaining
-                    .checked_sub(units(&item["instruction"]["input"]["quantity"], precision)?)
+                    .checked_sub(fill)
                     .ok_or_else(|| err("SETTLEMENT_ORDER_OVERFILL"))?;
             }
-            let future_slots = if order.get("fill_contract").is_some() {
-                if count == 0 {
-                    1
-                } else if count == 1 && remaining == 0 {
-                    0
-                } else {
-                    return Err(err("SETTLEMENT_WHOLE_FILL_COUNT"));
+            let future_slots = match limit {
+                FillLimit::PrecisionUnit => remaining,
+                FillLimit::Whole if count == 0 => 1,
+                FillLimit::Whole if count == 1 && remaining == 0 => 0,
+                FillLimit::Whole => return Err(err("SETTLEMENT_WHOLE_FILL_COUNT")),
+                FillLimit::Quantum(quantum) => {
+                    if remaining % quantum != 0 {
+                        return Err(err("SETTLEMENT_FILL_QUANTUM_ORDER"));
+                    }
+                    remaining / quantum
                 }
-            } else {
-                remaining
             };
             slots = slots
                 .checked_add(future_slots)
@@ -206,22 +245,26 @@ impl Authority {
         if order["scope"] != input["scope"] || order["side"] != input["side"] {
             return Err(err("SETTLEMENT_ORDER_BINDING_CONFLICT"));
         }
-        if units(
-            &input["quantity"],
-            u8::try_from(uint(&order["precision"])?)
-                .map_err(|_| err("SETTLEMENT_QUANTITY_PRECISION"))?,
-        )? == 0
-        {
+        let precision = u8::try_from(uint(&order["precision"])?)
+            .map_err(|_| err("SETTLEMENT_QUANTITY_PRECISION"))?;
+        let quantity = units(&input["quantity"], precision)?;
+        if quantity == 0 {
             return Err(err("SETTLEMENT_QUANTITY"));
         }
-        if order.get("fill_contract").is_some()
-            && (number(&input["quantity"])? != number(&order["quantity"])?
-                || self
-                    .instructions
-                    .values()
-                    .any(|v| v["instruction"]["input"]["order"] == input["order"]))
-        {
-            return Err(err("SETTLEMENT_WHOLE_FILL_QUANTITY_OR_COUNT"));
+        match fill_limit(order.get("fill_contract"), precision)? {
+            FillLimit::Whole
+                if quantity != units(&order["quantity"], precision)?
+                    || self
+                        .instructions
+                        .values()
+                        .any(|v| v["instruction"]["input"]["order"] == input["order"]) =>
+            {
+                return Err(err("SETTLEMENT_WHOLE_FILL_QUANTITY_OR_COUNT"));
+            }
+            FillLimit::Quantum(quantum) if quantity % quantum != 0 => {
+                return Err(err("SETTLEMENT_FILL_QUANTUM_QUANTITY"));
+            }
+            _ => {}
         }
         if self.instructions.len() >= self.capacity {
             return Err(err("SETTLEMENT_ADMISSION_CAPACITY"));
@@ -435,23 +478,31 @@ impl Authority {
             }
             let precision = u8::try_from(uint(&value["precision"])?)
                 .map_err(|_| err("SETTLEMENT_QUANTITY_PRECISION"))?;
-            if let Some(contract) = value.get("fill_contract") {
-                fresh.admit_whole_fill_order(
-                    value["scope"].clone(),
-                    key,
-                    text(&value["side"])?,
-                    text(&value["quantity"])?,
-                    precision,
-                    contract,
-                )?;
-            } else {
-                fresh.admit_order(
-                    value["scope"].clone(),
-                    key,
-                    text(&value["side"])?,
-                    text(&value["quantity"])?,
-                    precision,
-                )?;
+            let scope_value = value["scope"].clone();
+            let side = text(&value["side"])?;
+            let quantity = text(&value["quantity"])?;
+            match value.get("fill_contract") {
+                Some(contract) if contract["kind"] == "BACKTEST_FILL_QUANTUM" => {
+                    fresh.admit_fill_quantum_order(
+                        scope_value,
+                        key,
+                        side,
+                        quantity,
+                        precision,
+                        contract,
+                    )?;
+                }
+                Some(contract) => {
+                    fresh.admit_whole_fill_order(
+                        scope_value,
+                        key,
+                        side,
+                        quantity,
+                        precision,
+                        contract,
+                    )?;
+                }
+                None => fresh.admit_order(scope_value, key, side, quantity, precision)?,
             }
             if fresh.orders[key] != *value {
                 return Err(err("SETTLEMENT_CHECKPOINT_ORDER_CANONICAL"));
@@ -566,3 +617,74 @@ fn validate_whole_fill_contract(contract: &Value) -> Result<(), Error> {
     fingerprint(&contract["fee_estimate_assumptions_fingerprint"])?;
     Ok(())
 }
+
+#[derive(Clone, Copy)]
+enum FillLimit {
+    PrecisionUnit,
+    Whole,
+    Quantum(u64),
+}
+
+fn fill_limit(contract: Option<&Value>, precision: u8) -> Result<FillLimit, Error> {
+    match contract {
+        None => Ok(FillLimit::PrecisionUnit),
+        Some(contract) if contract["kind"] == "BACKTEST_WHOLE_FILL" => Ok(FillLimit::Whole),
+        Some(contract) if contract["kind"] == "BACKTEST_FILL_QUANTUM" => Ok(FillLimit::Quantum(
+            quantum_units(&contract["model"]["minimum_fill_quantity"], precision)?,
+        )),
+        Some(_) => Err(err("SETTLEMENT_FILL_CONTRACT_KIND")),
+    }
+}
+
+fn quantum_units(value: &Value, precision: u8) -> Result<u64, Error> {
+    let amount = number(value)?;
+    if amount.is_zero() || value.as_str() != Some(amount.normalized().to_plain_string().as_str()) {
+        return Err(err("SETTLEMENT_FILL_QUANTUM_QUANTITY"));
+    }
+    units(value, precision)
+}
+
+fn validate_fill_quantum_contract(contract: &Value, precision: u8) -> Result<(), Error> {
+    bounded(contract, 1024)?;
+    fields(
+        contract,
+        &[
+            "schema_version",
+            "kind",
+            "model_fingerprint",
+            "model",
+            "fee_estimate_assumptions_fingerprint",
+        ],
+    )?;
+    let model = &contract["model"];
+    fields(
+        model,
+        &[
+            "schema_version",
+            "kind",
+            "runtime_kind",
+            "minimum_fill_quantity",
+            "configuration_fingerprint",
+            "policy_fingerprint",
+        ],
+    )?;
+    if contract["schema_version"] != 1
+        || contract["kind"] != "BACKTEST_FILL_QUANTUM"
+        || model["schema_version"] != 1
+        || model["kind"] != "GUARANTEED_FILL_QUANTUM"
+        || model["runtime_kind"] != "BACKTEST"
+        || contract["model_fingerprint"] != digest(model)
+    {
+        return Err(err("SETTLEMENT_FILL_QUANTUM_CONTRACT"));
+    }
+    fingerprint(&model["configuration_fingerprint"])?;
+    fingerprint(&model["policy_fingerprint"])?;
+    fingerprint(&contract["model_fingerprint"])?;
+    fingerprint(&contract["fee_estimate_assumptions_fingerprint"])?;
+    quantum_units(&model["minimum_fill_quantity"], precision)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "tests/authority_fill_quantum.rs"]
+mod fill_quantum_tests;

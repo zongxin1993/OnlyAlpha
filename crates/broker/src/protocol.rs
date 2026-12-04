@@ -1072,6 +1072,58 @@ impl Broker {
         }
     }
 
+    /// Read ACKs after an exact owning prefix, in the order they were committed.
+    ///
+    /// Only ingress and ACK records may follow the prefix. Each ACK is paired
+    /// with the original occurrence from verified Broker state, including when
+    /// that occurrence precedes the prefix or was later retransmitted.
+    pub fn acknowledged_observation_suffix(
+        &mut self,
+        journal: &impl Journal,
+        prefix: &JournalPrefix,
+    ) -> Result<Vec<(Fact, ApplicationReceipt)>, Error> {
+        self.refresh(journal)?;
+        if !self.contains_prefix(prefix) {
+            return Err(err("BROKER_JOURNAL_PREFIX"));
+        }
+        if self.state.conflict {
+            return Err(err("BROKER_FACT_CONFLICT"));
+        }
+        if !self.state.pending.is_empty()
+            || self.state.commands.values().any(|entry| {
+                matches!(
+                    entry.state,
+                    CommandState::Durable | CommandState::Unknown | CommandState::Reconciling
+                )
+            })
+        {
+            return Err(err("BROKER_RECOVERY_SUFFIX_PENDING"));
+        }
+
+        let start = usize::try_from(prefix.sequence).map_err(|_| err("BROKER_JOURNAL_PREFIX"))?;
+        let mut acknowledged = Vec::new();
+        for record in &self.history[start..] {
+            let event = &record.0["event"];
+            match text(&event["kind"])? {
+                "INGRESS" => (),
+                "ACK" => {
+                    let receipt = ApplicationReceipt::decode(&event["receipt"])?;
+                    let original = self
+                        .state
+                        .seen
+                        .get(&receipt.identity)
+                        .ok_or_else(|| err("BROKER_RECEIPT_RELATION"))?;
+                    if !receipt.matches(&original.first) {
+                        return Err(err("BROKER_RECEIPT_RELATION"));
+                    }
+                    acknowledged.push((original.first.as_ref().clone(), receipt));
+                }
+                _ => return Err(err("BROKER_RECOVERY_SUFFIX_EVENT")),
+            }
+        }
+        Ok(acknowledged)
+    }
+
     /// Return the venue identifier established by an order fact visible at this checked prefix.
     pub fn venue_order_at(
         &self,

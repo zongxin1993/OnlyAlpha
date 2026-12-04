@@ -236,11 +236,17 @@ impl Components {
         let body = &record["payload"];
         match (input["op"].as_str(), record["kind"].as_str()) {
             (Some("ACCEPT"), Some("ACCEPTED")) if p["venue_order"] == body["venue"] => Ok(()),
+            (Some("TERMINAL"), Some(kind @ ("CANCELLED" | "REJECTED" | "EXPIRED")))
+                if p["outcome"] == kind =>
+            {
+                Ok(())
+            }
             (Some("FILL"), Some("TRADE")) => {
                 let fill = &body["fill"];
                 if p["quantity"] != fill["quantity"]["value"]
                     || p["price"] != fill["price"]["value"]
-                    || p["price_precision"] != fill["price"]["precision"]
+                    || p.get("price_precision")
+                        .is_some_and(|precision| precision != &fill["price"]["precision"])
                     || p["trade"] != fill["trade_id"]["value"]
                     || p["venue_order"] != fill["venue_order_id"]["value"]
                     || p["venue_trade"] != fill["venue_trade_id"]["value"]
@@ -620,6 +626,49 @@ impl Components {
         }
         Ok(())
     }
+    fn validate_fill_quantum_contract(
+        &self,
+        request: &Value,
+        fee: &Value,
+        contract: &Value,
+    ) -> Result<(), Error> {
+        row(
+            contract,
+            &[
+                "kind",
+                "model_fingerprint",
+                "model",
+                "fee_estimate_assumptions_fingerprint",
+            ],
+        )?;
+        let model = &contract["model"];
+        row(
+            model,
+            &[
+                "kind",
+                "runtime_kind",
+                "minimum_fill_quantity",
+                "configuration_fingerprint",
+                "policy_fingerprint",
+            ],
+        )?;
+        fp(&model["policy_fingerprint"])?;
+        fp(&contract["fee_estimate_assumptions_fingerprint"])?;
+        if self.config["runtime_kind"] != "BACKTEST"
+            || self.config["schema_version"] == 3
+            || contract["kind"] != "BACKTEST_FILL_QUANTUM"
+            || model["kind"] != "GUARANTEED_FILL_QUANTUM"
+            || model["runtime_kind"] != "BACKTEST"
+            || model["configuration_fingerprint"] != hash(&self.config)
+            || model["policy_fingerprint"] != request["metadata"]["replay_policy"]
+            || contract["model_fingerprint"] != hash(model)
+            || contract["fee_estimate_assumptions_fingerprint"]
+                != fee["estimate"]["assumptions_fingerprint"]
+        {
+            return Err(err("EXECUTION_FILL_QUANTUM_CONTRACT"));
+        }
+        Ok(())
+    }
     fn economic_source(&mut self, family: &str, proof: &Value) -> Result<(), Error> {
         let source = id(&proof["source_ref"])?;
         if self.meta[family].get(source).is_some() {
@@ -641,7 +690,7 @@ impl Components {
     }
     pub(crate) fn admit(&mut self, input: &Value) -> Result<(), Error> {
         let p = &input["payload"];
-        let whole_fill = match p["schema_version"].as_u64() {
+        let contracted_fill = match p["schema_version"].as_u64() {
             Some(1) => false,
             Some(2) => true,
             _ => return Err(err("EXECUTION_ADMISSION_SCHEMA")),
@@ -654,7 +703,7 @@ impl Components {
             "order",
             "collateral",
         ];
-        if whole_fill {
+        if contracted_fill {
             fields.push("settlement_fill_contract");
         }
         let mut shape = p.clone();
@@ -906,7 +955,7 @@ impl Components {
             3,
         ))?;
         let mut relation = json!({"cluster":cluster,"revision":input["revision"],"instrument":inst,"side":side,"request":r,"fee_contract":p["fee_contract"]});
-        if whole_fill {
+        if contracted_fill {
             relation["settlement_fill_contract"] = p["settlement_fill_contract"].clone();
         }
         Arc::make_mut(&mut self.meta)["orders"][order] = relation;
@@ -972,6 +1021,7 @@ impl Components {
         let p = &input["payload"];
         row(p, &["order", "venue_order"])?;
         let relation = self.relation(input)?;
+        Self::require_fill_model_source(&relation["settlement_fill_contract"], input)?;
         let order = id(&p["order"])?;
         self.apply_spot_order_accept(input, order)?;
         if relation["side"] == "BUY" {
@@ -1028,9 +1078,6 @@ impl Components {
         input: &Value,
         order: &str,
     ) -> Result<Value, Error> {
-        if let Some(record) = input.get("broker_record") {
-            return self.apply_native_order_fact(input, order, record);
-        }
         let p = &input["payload"];
         let before = boundary(self.order.get(text(&input["cluster"])?, order))?.to_record();
         let precision = if before["order_type"] == "MARKET" {
@@ -1038,6 +1085,15 @@ impl Components {
         } else {
             &before["price"]["precision"]
         };
+        if let Some(record) = input.get("broker_record") {
+            let fill = &record["payload"]["fill"];
+            if precision != &fill["price"]["precision"]
+                || before["quantity"]["precision"] != fill["quantity"]["precision"]
+            {
+                return Err(err("EXECUTION_CASH_BROKER_FILL"));
+            }
+            return self.apply_native_order_fact(input, order, record);
+        }
         let mut command = self.external(input, "FILL", order);
         command["fill"] = json!({"schema_version":1,"trade_id":{"schema_version":1,"value":p["trade"]},"order_id":{"schema_version":1,"value":order},"price":{"schema_version":1,"value":p["price"],"precision":precision},"quantity":{"schema_version":1,"value":p["quantity"],"precision":before["quantity"]["precision"]},"ts_event":{"schema_version":1,"unix_nanos":input["time"]},"ts_init":{"schema_version":1,"unix_nanos":input["time"]},"venue_trade_id":{"schema_version":1,"value":p["venue_trade"]},"venue_order_id":{"schema_version":1,"value":p["venue_order"]},"liquidity_side":"UNKNOWN","external_sequence":input["runtime_sequence"],"external_event_id":input["source_ref"],"metadata":{},"reference_price":null});
         self.order_apply(&command)
@@ -1064,21 +1120,32 @@ impl Components {
         row(p, &fields)?;
         let order = id(&p["order"])?;
         if let Some(contract) = relation.get("settlement_fill_contract") {
-            self.validate_whole_fill_contract(
-                &relation["request"],
-                &relation["fee_contract"],
-                contract,
-            )?;
-            if self.meta["settlement_authority"]["orders"][order]["fill_contract"] != *contract
-                || nonnegative(&p["quantity"])?
+            if self.meta["settlement_authority"]["orders"][order]["fill_contract"] != *contract {
+                return Err(err("EXECUTION_SETTLEMENT_FILL_CONTRACT"));
+            }
+            if contract["kind"] == "BACKTEST_FILL_QUANTUM" {
+                self.validate_fill_quantum_contract(
+                    &relation["request"],
+                    &relation["fee_contract"],
+                    contract,
+                )?;
+                Self::require_fill_model_source(contract, input)?;
+            } else {
+                self.validate_whole_fill_contract(
+                    &relation["request"],
+                    &relation["fee_contract"],
+                    contract,
+                )?;
+                if nonnegative(&p["quantity"])?
                     != nonnegative(&relation["request"]["quantity"]["value"])?
-                || self.meta["settlement_authority"]["instructions"]
-                    .as_object()
-                    .ok_or_else(|| err("EXECUTION_SETTLEMENT_STATE"))?
-                    .values()
-                    .any(|v| v["instruction"]["input"]["order"] == order)
-            {
-                return Err(err("EXECUTION_WHOLE_FILL_QUANTITY_OR_COUNT"));
+                    || self.meta["settlement_authority"]["instructions"]
+                        .as_object()
+                        .ok_or_else(|| err("EXECUTION_SETTLEMENT_STATE"))?
+                        .values()
+                        .any(|v| v["instruction"]["input"]["order"] == order)
+                {
+                    return Err(err("EXECUTION_WHOLE_FILL_QUANTITY_OR_COUNT"));
+                }
             }
         }
         let cluster = text(&input["cluster"])?;
@@ -1397,6 +1464,7 @@ impl Components {
         let p = &input["payload"];
         row(p, &["order", "outcome", "collateral"])?;
         let relation = self.relation(input)?;
+        Self::require_fill_model_source(&relation["settlement_fill_contract"], input)?;
         let order = text(&p["order"])?;
         let outcome = text(&p["outcome"])?;
         self.apply_order_terminal(input, order)?;
@@ -1414,6 +1482,13 @@ impl Components {
 }
 
 impl Components {
+    pub(crate) fn require_fill_model_source(contract: &Value, input: &Value) -> Result<(), Error> {
+        if contract["kind"] == "BACKTEST_FILL_QUANTUM" && input.get("broker_record").is_none() {
+            return Err(err("EXECUTION_FILL_QUANTUM_ORIGINAL_REQUIRED"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn admit_settlement_order(
         &self,
         owner: &mut onlyalpha_settlement::Authority,
@@ -1431,10 +1506,23 @@ impl Components {
             Some(1) => boundary(owner.admit_order(scope, order, side, quantity, precision)),
             Some(2) => {
                 let contract = &payload["settlement_fill_contract"];
-                self.validate_whole_fill_contract(request, &payload["fee_contract"], contract)?;
-                boundary(
-                    owner.admit_whole_fill_order(scope, order, side, quantity, precision, contract),
-                )
+                if contract["kind"] == "BACKTEST_FILL_QUANTUM" {
+                    self.validate_fill_quantum_contract(
+                        request,
+                        &payload["fee_contract"],
+                        contract,
+                    )?;
+                    boundary(owner.admit_fill_quantum_order(
+                        scope, order, side, quantity, precision, contract,
+                    ))
+                } else {
+                    self.validate_whole_fill_contract(request, &payload["fee_contract"], contract)?;
+                    boundary(
+                        owner.admit_whole_fill_order(
+                            scope, order, side, quantity, precision, contract,
+                        ),
+                    )
+                }
             }
             _ => Err(err("EXECUTION_ADMISSION_SCHEMA")),
         }

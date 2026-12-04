@@ -188,12 +188,29 @@ pub(crate) fn evaluate_vector(
     normalize_column(dag, values.swap_remove(dag.output))
 }
 
+fn cross_section_operand<'a>(
+    values: impl Iterator<Item = &'a Option<Decimal>>,
+    membership: Option<&[bool]>,
+) -> Vec<Option<Decimal>> {
+    match membership {
+        Some(members) => values
+            .zip(members)
+            .map(|(value, &is_member)| if is_member { value.clone() } else { None })
+            .collect(),
+        None => values.cloned().collect(),
+    }
+}
+
 pub(crate) fn evaluate_panel(
     dag: &CompiledDag,
     instruments: &[BTreeMap<String, Vec<Option<Decimal>>>],
+    membership: Option<&[Vec<bool>]>,
 ) -> Result<Vec<Vec<Option<Decimal>>>> {
     let n = instruments.len();
     if n == 0 {
+        if membership.is_some_and(|rows| !rows.is_empty()) {
+            return Err(err("FACTOR_EXPR_INPUT_LENGTH_MISMATCH"));
+        }
         return Ok(Vec::new());
     }
     let mut expected_len: Option<usize> = None;
@@ -208,6 +225,9 @@ pub(crate) fn evaluate_panel(
         }
     }
     let len = expected_len.unwrap_or(0);
+    if membership.is_some_and(|rows| rows.len() != len || rows.iter().any(|row| row.len() != n)) {
+        return Err(err("FACTOR_EXPR_INPUT_LENGTH_MISMATCH"));
+    }
     let columns = plan_vector_columns(dag, len, n)?;
 
     let mut values: Vec<Vec<Vec<Option<Decimal>>>> = Vec::with_capacity(dag.instructions.len());
@@ -249,12 +269,14 @@ pub(crate) fn evaluate_panel(
                 if kernel.operator().spec().shape == ExecutionShape::CrossSection {
                     let mut out = vec![vec![None; len]; n];
                     for t in 0..len {
+                        let members = membership.map(|rows| rows[t].as_slice());
                         let plane_args: Vec<Vec<Option<Decimal>>> = inputs
                             .iter()
                             .map(|&id| {
-                                (0..n)
-                                    .map(|inst_idx| values[id][inst_idx][t].clone())
-                                    .collect()
+                                cross_section_operand(
+                                    values[id].iter().map(|column| &column[t]),
+                                    members,
+                                )
                             })
                             .collect();
                         let plane_out =
@@ -760,7 +782,36 @@ impl PanelEventExecutor {
         &mut self,
         cohort: &[BTreeMap<String, Option<Decimal>>],
     ) -> Result<Vec<Option<Decimal>>> {
-        if cohort.len() != self.instrument_count {
+        self.step_inner(cohort, None, true)
+    }
+
+    /// 按当期成员进行截面取样；行宽不符时保持状态和步数。
+    pub fn step_with_membership(
+        &mut self,
+        cohort: &[BTreeMap<String, Option<Decimal>>],
+        membership: &[bool],
+    ) -> Result<Vec<Option<Decimal>>> {
+        self.step_inner(cohort, Some(membership), true)
+    }
+
+    /// Advance the market timeline when membership is unproven. Cross-section instructions
+    /// emit unavailable values, and downstream rolling operations see a missing observation.
+    pub fn step_without_cross_section(
+        &mut self,
+        cohort: &[BTreeMap<String, Option<Decimal>>],
+    ) -> Result<Vec<Option<Decimal>>> {
+        self.step_inner(cohort, None, false)
+    }
+
+    fn step_inner(
+        &mut self,
+        cohort: &[BTreeMap<String, Option<Decimal>>],
+        membership: Option<&[bool]>,
+        cross_section_available: bool,
+    ) -> Result<Vec<Option<Decimal>>> {
+        if cohort.len() != self.instrument_count
+            || membership.is_some_and(|members| members.len() != self.instrument_count)
+        {
             return Err(err("FACTOR_EXPR_INPUT_LENGTH_MISMATCH"));
         }
         let next = self
@@ -784,11 +835,21 @@ impl PanelEventExecutor {
         let mut pending = Vec::new();
         // `cells[node_idx][inst_idx]`
         let mut cells: Vec<Vec<Option<Decimal>>> = Vec::with_capacity(self.dag.instructions.len());
+        let mut unavailable: Vec<bool> = Vec::with_capacity(self.dag.instructions.len());
         for (idx, inst) in self.dag.instructions.iter().enumerate() {
             let op_streams: Vec<_> = per_instrument
                 .iter_mut()
                 .map(|stream| stream.next().expect("DAG streams are aligned"))
                 .collect();
+            let unavailable_here = !cross_section_available
+                && match inst {
+                    Instruction::Op { inputs, .. } => {
+                        self.cross_section_streams[idx].is_some()
+                            || inputs.iter().any(|&input| unavailable[input])
+                    }
+                    Instruction::Compare { lhs, rhs, .. } => unavailable[*lhs] || unavailable[*rhs],
+                    _ => false,
+                };
             let plane = match inst {
                 Instruction::Input(name) => cohort.iter().map(|m| m[name].clone()).collect(),
                 Instruction::Constant(val) => vec![Some(val.clone()); n],
@@ -798,15 +859,27 @@ impl PanelEventExecutor {
                 Instruction::Lead { .. } => return Err(err("FACTOR_EXPR_LOOKAHEAD_FORBIDDEN")),
                 Instruction::Op { inputs, .. } => {
                     if let Some(stream) = &mut self.cross_section_streams[idx] {
-                        let plane_args: Vec<Vec<Option<Decimal>>> =
-                            inputs.iter().map(|&id| cells[id].clone()).collect();
-                        EventKernel::step(stream, &plane_args).map_err(map_op_error)?
+                        if unavailable_here {
+                            vec![None; n]
+                        } else {
+                            let plane_args: Vec<Vec<Option<Decimal>>> = inputs
+                                .iter()
+                                .map(|&id| cross_section_operand(cells[id].iter(), membership))
+                                .collect();
+                            EventKernel::step(stream, &plane_args).map_err(map_op_error)?
+                        }
                     } else {
                         let mut out = Vec::with_capacity(n);
                         for (inst_idx, stream) in op_streams.into_iter().enumerate() {
                             let args: Vec<Option<Decimal>> = inputs
                                 .iter()
-                                .map(|&id| cells[id][inst_idx].clone())
+                                .map(|&id| {
+                                    if unavailable_here {
+                                        None
+                                    } else {
+                                        cells[id][inst_idx].clone()
+                                    }
+                                })
                                 .collect();
                             let step = stream
                                 .as_mut()
@@ -820,7 +893,12 @@ impl PanelEventExecutor {
                     }
                 }
             };
-            cells.push(plane);
+            cells.push(if unavailable_here {
+                vec![None; n]
+            } else {
+                plane
+            });
+            unavailable.push(unavailable_here);
         }
         let out = cells
             .swap_remove(self.dag.output)

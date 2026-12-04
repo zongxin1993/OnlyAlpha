@@ -41,6 +41,7 @@ pub struct TradingBinding {
     fingerprint: String,
     configuration: RunConfiguration,
     kernel_artifact: String,
+    portfolio: Option<String>,
 }
 
 impl TradingBinding {
@@ -61,7 +62,29 @@ impl TradingBinding {
             fingerprint,
             configuration,
             kernel_artifact: kernel_artifact.into(),
+            portfolio: None,
         })
+    }
+
+    pub fn with_portfolio(mut self, portfolio: &str) -> Result<Self> {
+        if !sha(portfolio) || self.portfolio.is_some() {
+            return Err(DurabilityError::Rejected(
+                "TRADING_PORTFOLIO_BINDING".into(),
+            ));
+        }
+        self.fingerprint = fingerprint(&json!({
+            "schema_version": 2,
+            "stream": self.key,
+            "configuration": self.configuration.fingerprint(),
+            "kernel_artifact": self.kernel_artifact,
+            "portfolio": portfolio,
+        }));
+        self.portfolio = Some(portfolio.into());
+        Ok(self)
+    }
+
+    pub fn portfolio(&self) -> Option<&str> {
+        self.portfolio.as_deref()
     }
 
     pub fn key(&self) -> &str {

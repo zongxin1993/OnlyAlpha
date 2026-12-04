@@ -9,7 +9,13 @@ mod checkpoint;
 pub mod execution;
 pub mod finite_owner;
 pub mod live;
+pub mod portfolio;
 pub mod sim;
+use onlyalpha_universe::VerifiedMembership;
+use portfolio::{
+    PortfolioBook, PortfolioCallback, PortfolioInputEvidence, PortfolioIntent, TradingUniverse,
+    retained_instruments,
+};
 mod task;
 pub use checkpoint::TradingCheckpointPosition;
 pub use task::{TradingTask, VirtualEvents};
@@ -304,10 +310,23 @@ impl FactorExecutor {
         }
     }
 
-    fn step(&mut self, cohort: &[BTreeMap<String, Cell>]) -> Result<Vec<Cell>> {
+    fn step(
+        &mut self,
+        cohort: &[BTreeMap<String, Cell>],
+        members: Option<&[bool]>,
+        membership_available: bool,
+    ) -> Result<Vec<Cell>> {
         match self {
             Self::Series(executor) => Ok(vec![executor.step(&cohort[0]).map_err(boundary)?]),
-            Self::Panel(executor) => executor.step(cohort).map_err(boundary),
+            Self::Panel(executor) => match members {
+                Some(mask) => executor
+                    .step_with_membership(cohort, mask)
+                    .map_err(boundary),
+                None if !membership_available => executor
+                    .step_without_cross_section(cohort)
+                    .map_err(boundary),
+                None => executor.step(cohort).map_err(boundary),
+            },
         }
     }
 
@@ -406,6 +425,10 @@ pub trait TradingEventPort {
 /// 策略端口：只读取已绑定因子与只读账户快照，产出规范化下单意图。
 /// 实现不得自行发单或改动持久化状态；风控、准入与派单由执行端口负责。
 pub trait StrategyPort {
+    fn portfolio_callback(&self) -> Option<&PortfolioCallback<'_>> {
+        None
+    }
+
     /// `instrument` 是本次决策所针对的标的：策略只能看到该标的的因子值。
     /// 跨标的信息只能通过横截面因子进入表达式，不得靠一次调用同时为多只标的决策。
     fn decide(
@@ -420,9 +443,21 @@ pub trait StrategyPort {
 /// 同一份意图重复提交时按事实身份幂等，不得产生第二笔外部成交。
 pub trait ExecutionPort {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
+    fn portfolio_book(&self, _: &OnlyTimestamp) -> Result<PortfolioBook> {
+        Err(error("TRADING_PORTFOLIO_BOOK_UNAVAILABLE"))
+    }
+    fn value_portfolio_market(&mut self, _: &MarketBar) -> Result<Vec<Value>> {
+        Err(error("TRADING_PORTFOLIO_VALUATION_UNAVAILABLE"))
+    }
+    fn prior_admission_facts(&mut self) -> Vec<Value> {
+        Vec::new()
+    }
     /// 报错时原命令可能已经持久准入或派发，调用方须按原身份核对结果。
     fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Submission>;
     fn submit_verified(&mut self, input: VerifiedOrderIntent<'_>) -> Result<Submission> {
+        if input.portfolio.is_some() {
+            return Err(error("TRADING_PORTFOLIO_ADMISSION_UNSUPPORTED"));
+        }
         self.submit(input.intent, input.at)
     }
     /// Read the original dispatch status from the owning gateway. `false` means still pending.
@@ -446,6 +481,7 @@ pub trait ExecutionPort {
 pub struct VerifiedOrderIntent<'a> {
     intent: &'a OrderIntent,
     at: &'a OnlyTimestamp,
+    portfolio: Option<&'a PortfolioIntent>,
 }
 
 impl<'a> VerifiedOrderIntent<'a> {
@@ -456,12 +492,17 @@ impl<'a> VerifiedOrderIntent<'a> {
     pub fn at(&self) -> &'a OnlyTimestamp {
         self.at
     }
+
+    pub fn portfolio(&self) -> Option<&'a PortfolioIntent> {
+        self.portfolio
+    }
 }
 
 /// A market source position verified by the durable trading task before it opens an input.
 pub struct VerifiedMarketInput<'a> {
     source: &'a MarketSourcePosition,
     previous: &'a TradingCheckpointPosition,
+    portfolio: Option<PortfolioInputEvidence>,
 }
 
 /// The engine's position and checkpoint after the original input was consumed.
@@ -493,6 +534,10 @@ impl<'a> VerifiedMarketInput<'a> {
     pub fn previous(&self) -> &'a TradingCheckpointPosition {
         self.previous
     }
+
+    pub fn portfolio(&self) -> Option<&PortfolioInputEvidence> {
+        self.portfolio.as_ref()
+    }
 }
 
 pub enum Submission {
@@ -504,11 +549,28 @@ pub enum Submission {
 }
 
 /// 策略在一个标的上的确定性产出。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct StrategyDecision {
     instrument: OnlyInstrumentId,
     intent: OrderIntent,
+    portfolio: Option<PortfolioIntent>,
 }
+
+impl PartialEq for StrategyDecision {
+    fn eq(&self, other: &Self) -> bool {
+        self.instrument == other.instrument
+            && self.intent == other.intent
+            && self
+                .portfolio
+                .as_ref()
+                .map(PortfolioIntent::decision_membership)
+                == other
+                    .portfolio
+                    .as_ref()
+                    .map(PortfolioIntent::decision_membership)
+    }
+}
+impl Eq for StrategyDecision {}
 
 impl StrategyDecision {
     pub fn instrument(&self) -> &OnlyInstrumentId {
@@ -518,6 +580,18 @@ impl StrategyDecision {
     pub fn intent(&self) -> &OrderIntent {
         &self.intent
     }
+
+    pub fn portfolio(&self) -> Option<&PortfolioIntent> {
+        self.portfolio.as_ref()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PortfolioObservation {
+    pub membership: Option<VerifiedMembership>,
+    /// None means evidence could not establish which instruments can be released.
+    pub retained: Option<Vec<OnlyInstrumentId>>,
+    pub decision_block: Option<String>,
 }
 
 /// 一个事件的处理结果：与声明标的对齐的因子矩阵、策略意图和执行端口回报的已应用事实。
@@ -527,6 +601,7 @@ pub struct BarOutcome {
     values: Vec<Vec<Cell>>,
     intents: Vec<StrategyDecision>,
     facts: Vec<Value>,
+    portfolio: Option<PortfolioObservation>,
 }
 
 impl BarOutcome {
@@ -546,6 +621,10 @@ impl BarOutcome {
     pub fn facts(&self) -> &[Value] {
         &self.facts
     }
+
+    pub fn portfolio(&self) -> Option<&PortfolioObservation> {
+        self.portfolio.as_ref()
+    }
 }
 
 /// 统一事件主循环。引擎只负责因子求值、事件顺序与策略调用编排；
@@ -561,6 +640,7 @@ pub struct TradingEngine {
     submission_failed: bool,
     pending: Option<PendingBar>,
     recovery_only: bool,
+    portfolio: Option<(String, TradingUniverse)>,
 }
 
 #[derive(Clone, Debug)]
@@ -619,7 +699,37 @@ impl TradingEngine {
             submission_failed: false,
             pending: None,
             recovery_only: false,
+            portfolio: None,
         })
+    }
+
+    pub(super) fn bind_portfolio<S: StrategyPort + ?Sized>(
+        mut self,
+        strategy: &S,
+        configuration: &crate::RunConfiguration,
+        expected: Option<&str>,
+    ) -> Result<Self> {
+        let callback = strategy.portfolio_callback();
+        if callback.map(PortfolioCallback::fingerprint) != expected {
+            return Err(error("TRADING_PORTFOLIO_BINDING"));
+        }
+        if let Some(callback) = callback {
+            callback.validate_axis(&self.instruments)?;
+            callback.validate_configuration(configuration)?;
+            let supplied = callback.factors();
+            if self.factors.len() != supplied.len()
+                || self.factors.iter().any(|factor| {
+                    !supplied.iter().any(|expr| {
+                        expr.name() == factor.name
+                            && expr.expr().fingerprint() == factor.expr.fingerprint()
+                    })
+                })
+            {
+                return Err(error("CALLBACK_FACTOR_BINDING"));
+            }
+            self.portfolio = Some((callback.fingerprint().into(), callback.universe().clone()));
+        }
+        Ok(self)
     }
 
     pub fn instruments(&self) -> &[OnlyInstrumentId] {
@@ -698,23 +808,57 @@ impl TradingEngine {
         E: ExecutionPort + ?Sized,
     {
         self.validate_bar(bar)?;
-        let prepared = self.prepare_bar(bar, strategy, execution)?;
-        if execution.requires_durable_input() {
-            let result = bar
-                .source_position()
+        let resolved = self
+            .portfolio
+            .as_ref()
+            .map(|(_, universe)| universe.resolve(bar.timestamp()))
+            .transpose()?
+            .flatten();
+        let durable = execution.requires_durable_input();
+        let portfolio = self.portfolio.is_some();
+        if durable && portfolio {
+            self.begin_input(bar, resolved.as_ref(), execution)?;
+        }
+        let prepared = match self.prepare_bar(bar, resolved, strategy, execution) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                self.recovery_only |= durable && portfolio;
+                self.submission_failed |= portfolio;
+                return Err(failure);
+            }
+        };
+        if durable && !portfolio {
+            self.begin_input(bar, None, execution)?;
+        }
+        self.submit_bar(prepared, execution)
+    }
+
+    fn begin_input<E: ExecutionPort + ?Sized>(
+        &mut self,
+        bar: &MarketBar,
+        resolved: Option<&VerifiedMembership>,
+        execution: &mut E,
+    ) -> Result<()> {
+        let result =
+            bar.source_position()
                 .ok_or_else(|| error("TRADING_SOURCE_POSITION_REQUIRED"))
                 .and_then(|source| {
                     execution.begin_input(VerifiedMarketInput {
                         source,
                         previous: &self.checkpoint_position(),
+                        portfolio: self.portfolio.as_ref().map(|(binding, _)| {
+                            PortfolioInputEvidence {
+                                binding: binding.clone(),
+                                at: bar.timestamp().clone(),
+                                membership: resolved.map(|cut| cut.proof_fingerprint().into()),
+                            }
+                        }),
                     })
                 });
-            if let Err(failure) = result {
-                self.recovery_only = true;
-                return Err(failure);
-            }
+        if result.is_err() {
+            self.recovery_only = true;
         }
-        self.submit_bar(prepared, execution)
+        result
     }
 
     fn validate_bar(&self, bar: &MarketBar) -> Result<()> {
@@ -737,6 +881,7 @@ impl TradingEngine {
     fn prepare_bar<S, E>(
         &self,
         bar: &MarketBar,
+        resolved: Option<VerifiedMembership>,
         strategy: Option<&S>,
         execution: &mut E,
     ) -> Result<PreparedBar>
@@ -744,16 +889,98 @@ impl TradingEngine {
         S: StrategyPort + ?Sized,
         E: ExecutionPort + ?Sized,
     {
+        let membership = resolved.as_ref().map(|cut| {
+            self.instruments
+                .iter()
+                .map(|id| cut.members().contains(id))
+                .collect::<Vec<_>>()
+        });
+        if let (Some(mask), Some(cut)) = (&membership, &resolved)
+            && mask.iter().filter(|chosen| **chosen).count() != cut.members().len()
+        {
+            return Err(error("TRADING_PORTFOLIO_AXIS"));
+        }
+
+        let membership_available = self.portfolio.is_none() || resolved.is_some();
         let mut factors = self.factors.clone();
         let mut values = vec![Vec::with_capacity(self.factors.len()); self.instruments.len()];
         for factor in &mut factors {
-            let column = factor.executor.step(bar.cohort())?;
+            let column =
+                factor
+                    .executor
+                    .step(bar.cohort(), membership.as_deref(), membership_available)?;
             for (row, cell) in values.iter_mut().zip(column) {
                 row.push(cell);
             }
         }
+
         let mut intents = Vec::new();
-        if let Some(strategy) = strategy {
+        let mut portfolio = None;
+        let mut facts = execution.prior_admission_facts();
+        if let Some((binding, universe)) = &self.portfolio {
+            let callback = strategy.and_then(|strategy| strategy.portfolio_callback());
+            if strategy.is_some()
+                && callback.map(PortfolioCallback::fingerprint) != Some(binding.as_str())
+            {
+                return Err(error("TRADING_PORTFOLIO_BINDING"));
+            }
+            let book = execution.value_portfolio_market(bar).and_then(|valuation| {
+                facts.extend(valuation);
+                execution.portfolio_book(bar.timestamp())
+            });
+            let mut observation = PortfolioObservation {
+                membership: resolved,
+                retained: None,
+                decision_block: (!membership_available)
+                    .then(|| "TRADING_PORTFOLIO_MEMBERSHIP_UNKNOWN".into()),
+            };
+            match book {
+                Ok(book) if book.account().timestamp() == bar.timestamp() => {
+                    if let Some(cut) = &observation.membership {
+                        observation.retained = Some(retained_instruments(
+                            cut.members(),
+                            book.account().positions(),
+                            book.open_orders(),
+                        ));
+                        if let Some(callback) = callback {
+                            let named = values
+                                .iter()
+                                .map(|row| self.named_values(row))
+                                .collect::<Result<Vec<_>>>()?;
+                            for intent in callback.decisions(
+                                bar,
+                                cut,
+                                &book,
+                                &named,
+                                usize::try_from(self.events)
+                                    .unwrap_or(usize::MAX)
+                                    .saturating_add(1),
+                            )? {
+                                let proof = PortfolioIntent::new(
+                                    intent.clone(),
+                                    universe.clone(),
+                                    bar.timestamp(),
+                                    cut,
+                                    binding,
+                                    callback.admission_timing(),
+                                );
+                                intents.push(StrategyDecision {
+                                    instrument: intent.instrument().clone(),
+                                    intent,
+                                    portfolio: Some(proof),
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(_) => observation.decision_block = Some("TRADING_PORTFOLIO_BOOK_TIME".into()),
+                Err(fault) => observation.decision_block = Some(fault.to_string()),
+            }
+            portfolio = Some(observation);
+        } else if let Some(strategy) = strategy {
+            if strategy.portfolio_callback().is_some() {
+                return Err(error("TRADING_PORTFOLIO_BINDING"));
+            }
             let account = execution.account(bar.timestamp())?;
             for (index, instrument) in self.instruments.iter().enumerate() {
                 let bindings = self.named_values(&values[index])?;
@@ -764,6 +991,7 @@ impl TradingEngine {
                     intents.push(StrategyDecision {
                         instrument: instrument.clone(),
                         intent,
+                        portfolio: None,
                     });
                 }
             }
@@ -775,7 +1003,8 @@ impl TradingEngine {
                 timestamp: bar.timestamp().clone(),
                 values,
                 intents,
-                facts: Vec::new(),
+                facts,
+                portfolio,
             },
             next_intent: 0,
         })
@@ -790,6 +1019,7 @@ impl TradingEngine {
             match execution.submit_verified(VerifiedOrderIntent {
                 intent: decision.intent(),
                 at: prepared.bar.timestamp(),
+                portfolio: decision.portfolio(),
             }) {
                 Ok(Submission::Completed(facts)) => prepared.outcome.facts.extend(facts),
                 Ok(Submission::Pending { original, facts }) => {

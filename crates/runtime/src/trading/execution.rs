@@ -2,27 +2,54 @@
 use super::{ExecutionPort, MarketBar, Result, boundary, error};
 use crate::durability::TradingBinding;
 use onlyalpha_broker::{
-    Broker, BrokerCommand, CommandState, Fact, Journal, Operation, RuntimeReader, Scope,
-    TradingPort,
+    ApplicationReceipt, Broker, BrokerCommand, CommandState, Fact, Journal, JournalPrefix,
+    ObservedFact, Operation, RuntimeReader, Scope, TradingPort,
 };
 use onlyalpha_domain::{
     strategy::{OrderIntent, ReadonlyAccountState},
     time::OnlyTimestamp,
 };
 use serde_json::Value;
+use std::collections::VecDeque;
 
 pub struct Admission {
     pub facts: Vec<Value>,
     pub command: Option<BrokerCommand>,
 }
 
+use super::portfolio::{
+    PortfolioAdmission, PortfolioAdmissionTiming, PortfolioBook, PortfolioInputEvidence,
+    PortfolioIntent,
+};
+
 pub trait EconomicOwner {
+    fn portfolio_binding(&self) -> Option<&str> {
+        None
+    }
+
+    fn portfolio_book(&self, _: &OnlyTimestamp) -> Result<PortfolioBook> {
+        Err(error("TRADING_PORTFOLIO_BOOK_UNAVAILABLE"))
+    }
+
+    /// Advance positions' valuation from the full scoped market observation before the strategy reads its book.
+    fn value_portfolio_market(&mut self, _: &MarketBar) -> Result<Vec<Value>> {
+        Err(error("TRADING_PORTFOLIO_VALUATION_UNAVAILABLE"))
+    }
+
+    fn admit_portfolio(&mut self, _: &OrderIntent, _: &PortfolioAdmission) -> Result<Admission> {
+        Err(error("TRADING_PORTFOLIO_ADMISSION_UNSUPPORTED"))
+    }
+
     fn scope(&self) -> &Scope;
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
     /// 先完成风控与准入，普通拒绝返回原事实和空命令；持续交易须在持久提交后返回命令。
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission>;
     /// 按原回报身份和正文核对重复、应用并保存经济事实；结果未知时返回错误供对账。
     fn apply_venue(&mut self, fact: &Fact) -> Result<()>;
+
+    fn apply_original_venue(&mut self, observed: &ObservedFact) -> Result<()> {
+        self.apply_venue(observed.fact())
+    }
 }
 
 pub trait FiniteEconomicOwner: EconomicOwner + onlyalpha_broker::FiniteRuntimeReader {
@@ -85,6 +112,7 @@ pub struct LiveInputStart {
     pub source: super::MarketSourcePosition,
     pub previous: super::TradingCheckpointPosition,
     pub facts_before: crate::durability::RuntimeFactPosition,
+    pub portfolio: Option<PortfolioInputEvidence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +153,25 @@ pub trait VenueFacts<O> {
     /// 核对场所观察及完整正文；只有原应用回执已经过协议确认才返回 Acknowledged。
     fn stage(&mut self, fact: &Fact) -> Result<ObservationState>;
     fn acknowledge(&mut self, owner: &O, fact: &Fact) -> Result<()>;
+
+    /// Resolve the first confirmed journal occurrence when the economic owner consumes original observations.
+    fn original_observation(&self, _: &Fact) -> Result<Option<ObservedFact>> {
+        Ok(None)
+    }
+}
+
+fn apply_observation<O: EconomicOwner, V: VenueFacts<O>>(
+    owner: &mut O,
+    venue: &V,
+    fact: &Fact,
+) -> Result<()> {
+    if let Some(observed) = venue.original_observation(fact)? {
+        if observed.fact() != fact {
+            return Err(error("TRADING_VENUE_PROVENANCE"));
+        }
+        return owner.apply_original_venue(&observed);
+    }
+    owner.apply_venue(fact)
 }
 
 pub trait VirtualVenue<O>: VenueFacts<O> {
@@ -134,6 +181,19 @@ pub trait VirtualVenue<O>: VenueFacts<O> {
     /// 有限场所按冻结的结束时点释放延迟回报；实时场所维持最后记录的时钟。
     fn finish_market_input(&mut self) -> Result<()> {
         Ok(())
+    }
+    /// Read the exact committed journal head for a durable simulated input.
+    fn broker_input_prefix(&mut self) -> Result<onlyalpha_broker::JournalPrefix> {
+        Err(error("TRADING_BROKER_PREFIX_UNAVAILABLE"))
+    }
+    fn broker_observation_suffix(
+        &mut self,
+        expected: &JournalPrefix,
+    ) -> Result<Vec<(Fact, ApplicationReceipt)>> {
+        if self.broker_input_prefix()? != *expected {
+            return Err(error("TRADING_BROKER_PREFIX_MISMATCH"));
+        }
+        Ok(Vec::new())
     }
     fn dispatch_simulated(&mut self, owner: &O, command: &BrokerCommand) -> Result<CommandState>;
 }
@@ -172,6 +232,15 @@ pub trait AuthorizedLiveGateway<O>: VenueFacts<O> {
     ) -> Result<()> {
         Err(error("TRADING_BROKER_PREFIX_UNAVAILABLE"))
     }
+
+    fn broker_observation_suffix(
+        &mut self,
+        owner: &O,
+        expected: &JournalPrefix,
+    ) -> Result<Vec<(Fact, ApplicationReceipt)>> {
+        self.verify_input_prefix(owner, Some(expected))?;
+        Ok(Vec::new())
+    }
 }
 
 pub enum LiveDispatch {
@@ -184,9 +253,42 @@ fn submit<O: EconomicOwner, V>(
     venue: &mut V,
     intent: &OrderIntent,
     at: &OnlyTimestamp,
+    portfolio: Option<&PortfolioIntent>,
     dispatch: impl FnOnce(&mut V, &O, &BrokerCommand) -> Result<LiveDispatch>,
 ) -> Result<super::Submission> {
-    let admission = owner.admit(intent, at)?;
+    let admission = if let Some(proof) = portfolio {
+        if owner.portfolio_binding() != Some(proof.binding()) || proof.intent() != intent {
+            return Err(error("TRADING_PORTFOLIO_BINDING"));
+        }
+        let rejected = |reason: &str, admission_membership: Option<&str>| {
+            super::Submission::Completed(vec![serde_json::json!({
+                "kind": "PORTFOLIO_ADMISSION_REJECTED",
+                "reason": reason,
+                "decision": intent.reason_code(),
+                "decision_at_ns": proof.decision_at().unix_nanos().to_string(),
+                "decision_membership": proof.decision_membership(),
+                "admission_at_ns": at.unix_nanos().to_string(),
+                "admission_membership": admission_membership,
+            })])
+        };
+        let book = match owner.portfolio_book(at) {
+            Ok(book) => book,
+            Err(fault) => return Ok(rejected(&fault.to_string(), None)),
+        };
+        let (evidence, admitted) = proof.assess_admission(at, &book)?;
+        if !admitted {
+            return Ok(rejected(
+                "TRADING_PORTFOLIO_NEW_RISK_OR_EXPOSURE_UNPROVEN",
+                evidence.admission_membership.as_deref(),
+            ));
+        }
+        owner.admit_portfolio(intent, &evidence)?
+    } else {
+        if owner.portfolio_binding().is_some() {
+            return Err(error("TRADING_PORTFOLIO_EVIDENCE_REQUIRED"));
+        }
+        owner.admit(intent, at)?
+    };
     if let Some(command) = admission.command {
         if command.scope() != owner.scope() || command.operation() != Operation::Submit {
             return Err(error("TRADING_ADMISSION_COMMAND"));
@@ -232,9 +334,20 @@ fn observe<O: EconomicOwner, V: VenueFacts<O>>(
     venue.acknowledge(owner, fact)
 }
 
+type DurableOwner<O> = for<'a> fn(&'a mut O) -> &'a mut (dyn DurableEconomicOwner + 'a);
+
+fn as_durable_owner<O: DurableEconomicOwner>(owner: &mut O) -> &mut dyn DurableEconomicOwner {
+    owner
+}
+
 pub struct VirtualExecution<O, V> {
     owner: O,
     venue: V,
+    durable_owner: Option<DurableOwner<O>>,
+    open_input: Option<LiveInputStart>,
+    deferred_portfolio: VecDeque<PortfolioIntent>,
+    deferred_facts: Vec<Value>,
+    deferred_failed: bool,
 }
 
 impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
@@ -247,7 +360,15 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
         {
             return Err(error("TRADING_VENUE_SCOPE"));
         }
-        Ok(Self { owner, venue })
+        Ok(Self {
+            owner,
+            venue,
+            durable_owner: None,
+            open_input: None,
+            deferred_portfolio: VecDeque::new(),
+            deferred_facts: Vec::new(),
+            deferred_failed: false,
+        })
     }
 
     pub fn owner(&self) -> &O {
@@ -278,27 +399,18 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
     pub fn pending_venue(&mut self) -> Result<Option<Fact>> {
         self.venue.pending_venue()
     }
-    pub fn into_parts(self) -> (O, V) {
-        (self.owner, self.venue)
-    }
-}
 
-impl<O: DurableEconomicOwner, V> VirtualExecution<O, V> {
-    pub fn binding(&self) -> &TradingBinding {
-        self.owner.binding()
-    }
-}
-
-impl<O: EconomicOwner, V: VirtualVenue<O>> ExecutionPort for VirtualExecution<O, V> {
-    fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
-        self.owner.account(at)
-    }
-    fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<super::Submission> {
+    fn submit_portfolio_at(
+        &mut self,
+        proof: &PortfolioIntent,
+        at: &OnlyTimestamp,
+    ) -> Result<super::Submission> {
         submit(
             &mut self.owner,
             &mut self.venue,
-            intent,
+            proof.intent(),
             at,
+            Some(proof),
             |venue, owner, command| {
                 venue
                     .dispatch_simulated(owner, command)
@@ -306,8 +418,170 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> ExecutionPort for VirtualExecution<O,
             },
         )
     }
+
+    /// 准入一条已到期的原意图。调用者应先处理此前已到的场所观察。
+    pub(super) fn admit_next_deferred(&mut self, market: &MarketBar) -> Result<bool> {
+        if self.deferred_failed {
+            return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
+        }
+        let Some(next) = self.deferred_portfolio.front() else {
+            return Ok(false);
+        };
+        if market.timestamp() <= next.decision_at() {
+            return Err(error("TRADING_PORTFOLIO_ADMISSION_TIME"));
+        }
+        // After calling admit no blind retry is safe, even if the venue result is unknown.
+        let proof = self
+            .deferred_portfolio
+            .pop_front()
+            .expect("pending portfolio decision");
+        self.deferred_failed = true;
+        let super::Submission::Completed(facts) =
+            self.submit_portfolio_at(&proof, market.timestamp())?
+        else {
+            return Err(error("TRADING_PORTFOLIO_VIRTUAL_DISPATCH"));
+        };
+        self.deferred_facts.extend(facts);
+        self.deferred_failed = false;
+        Ok(true)
+    }
+
+    pub(super) fn verify_deferred_drained(&self) -> Result<()> {
+        if self.deferred_failed || !self.deferred_portfolio.is_empty() {
+            return Err(error("TRADING_PORTFOLIO_ADMISSION_TIME_UNREACHED"));
+        }
+        Ok(())
+    }
+
+    pub fn into_parts(self) -> (O, V) {
+        (self.owner, self.venue)
+    }
+}
+
+impl<O: DurableEconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
+    pub fn binding(&self) -> &TradingBinding {
+        self.owner.binding()
+    }
+
+    pub(super) fn recover_sim_portfolio_input(&mut self) -> Result<Option<LiveInputSeal>> {
+        self.durable_owner = Some(as_durable_owner::<O>);
+        if self.open_input.is_some()
+            || self.deferred_failed
+            || !self.deferred_portfolio.is_empty()
+            || !self.deferred_facts.is_empty()
+        {
+            return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
+        }
+        recover_durable_input(&self.owner, |_, expected, _| {
+            if let Some(expected) = expected {
+                return self.venue.broker_observation_suffix(expected);
+            }
+            if self.venue.broker_input_prefix()?.sequence() != 0 {
+                return Err(error("TRADING_BROKER_PREFIX_MISMATCH"));
+            }
+            Ok(Vec::new())
+        })
+    }
+}
+
+impl<O: EconomicOwner, V: VirtualVenue<O>> ExecutionPort for VirtualExecution<O, V> {
+    fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
+        self.owner.account(at)
+    }
+
+    fn portfolio_book(&self, at: &OnlyTimestamp) -> Result<PortfolioBook> {
+        self.owner.portfolio_book(at)
+    }
+
+    fn value_portfolio_market(&mut self, bar: &MarketBar) -> Result<Vec<Value>> {
+        self.owner.value_portfolio_market(bar)
+    }
+
+    fn submit_verified(
+        &mut self,
+        input: super::VerifiedOrderIntent<'_>,
+    ) -> Result<super::Submission> {
+        if self.requires_durable_input()
+            && let Some(proof) = input.portfolio()
+            && !self
+                .open_input
+                .as_ref()
+                .and_then(|start| start.portfolio.as_ref())
+                .is_some_and(|at| {
+                    at.binding == proof.binding()
+                        && &at.at == input.at()
+                        && at.membership.as_deref() == Some(proof.decision_membership())
+                })
+        {
+            return Err(error("TRADING_ADMISSION_INPUT_MISMATCH"));
+        }
+        match input.portfolio() {
+            Some(proof)
+                if proof.admission_timing() == PortfolioAdmissionTiming::NextObservation =>
+            {
+                if self
+                    .deferred_portfolio
+                    .iter()
+                    .any(|pending| pending.intent().instrument() == proof.intent().instrument())
+                {
+                    return Ok(super::Submission::Completed(vec![serde_json::json!({
+                        "kind": "PORTFOLIO_ADMISSION_REJECTED",
+                        "reason": "TRADING_PORTFOLIO_ADMISSION_ALREADY_PENDING",
+                        "decision": proof.intent().reason_code(),
+                    })]));
+                }
+                self.deferred_portfolio.push_back(proof.clone());
+                Ok(super::Submission::Completed(vec![serde_json::json!({
+                    "kind": "PORTFOLIO_ADMISSION_DEFERRED",
+                    "decision": proof.intent().reason_code(),
+                    "decision_membership": proof.decision_membership(),
+                })]))
+            }
+            Some(proof) => self.submit_portfolio_at(proof, input.at()),
+            None => self.submit(input.intent(), input.at()),
+        }
+    }
+
+    fn prior_admission_facts(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.deferred_facts)
+    }
+
+    fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<super::Submission> {
+        submit(
+            &mut self.owner,
+            &mut self.venue,
+            intent,
+            at,
+            None,
+            |venue, owner, command| {
+                venue
+                    .dispatch_simulated(owner, command)
+                    .map(LiveDispatch::Immediate)
+            },
+        )
+    }
+    fn requires_durable_input(&self) -> bool {
+        self.durable_owner.is_some()
+    }
+
+    fn begin_input(&mut self, input: super::VerifiedMarketInput<'_>) -> Result<()> {
+        let owner = self
+            .durable_owner
+            .ok_or_else(|| error("TRADING_DURABLE_TASK_REQUIRED"))?;
+        begin_durable_input(owner(&mut self.owner), &mut self.open_input, input)
+    }
+
+    fn complete_input(&mut self, input: super::CompletedMarketInput<'_>) -> Result<()> {
+        let owner = self
+            .durable_owner
+            .ok_or_else(|| error("TRADING_DURABLE_TASK_REQUIRED"))?;
+        complete_durable_input(owner(&mut self.owner), &mut self.open_input, input, |_| {
+            self.venue.broker_input_prefix()
+        })
+    }
+
     fn observe_venue(&mut self, fact: &Fact) -> Result<()> {
-        self.observe_with(fact, |owner, _, fact| owner.apply_venue(fact))
+        self.observe_with(fact, apply_observation)
     }
 }
 
@@ -479,46 +753,43 @@ impl<O: DurableEconomicOwner, G: AuthorizedLiveGateway<O>> LiveExecution<O, G> {
         if !self.gateway.requires_durable_input() {
             return Ok(None);
         }
-        match self.owner.live_input_state()? {
-            LiveInputState::Empty => {
-                let facts = self.owner.confirmed_fact_position()?;
-                if facts.binding != self.owner.binding().fingerprint() || facts.sequence != 0 {
-                    return Err(error("TRADING_RUNTIME_PREFIX_MISMATCH"));
-                }
-                self.gateway.verify_input_prefix(&self.owner, None)?;
-                Ok(None)
+        recover_durable_input(&self.owner, |owner, expected, portfolio| {
+            if portfolio && let Some(expected) = expected {
+                return self.gateway.broker_observation_suffix(owner, expected);
             }
-            LiveInputState::Open(_) => Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED")),
-            LiveInputState::Sealed(seal) => {
-                if seal.start.binding != self.owner.binding().fingerprint()
-                    || self.owner.confirmed_fact_position()? != seal.facts_after
-                    || seal.facts_after.binding != seal.start.facts_before.binding
-                    || seal.facts_after.sequence < seal.start.facts_before.sequence
-                    || seal.start.previous.events.checked_add(1) != Some(seal.position.events)
-                    || onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(&seal.checkpoint))
-                        != seal.checkpoint_sha256
-                {
-                    return Err(error("TRADING_INPUT_SEAL_RELATION"));
-                }
-                self.gateway
-                    .verify_input_prefix(&self.owner, Some(&seal.broker_prefix))?;
-                Ok(Some(seal))
-            }
-        }
+            self.gateway.verify_input_prefix(owner, expected)?;
+            Ok(Vec::new())
+        })
     }
+
     fn submit_intent(
         &mut self,
         intent: &OrderIntent,
         at: &OnlyTimestamp,
+        portfolio: Option<&PortfolioIntent>,
     ) -> Result<super::Submission> {
         if self.requires_durable_input() && self.open_input.is_none() {
             return Err(error("TRADING_INPUT_STORE_UNAVAILABLE"));
+        }
+        if let Some(proof) = portfolio
+            && !self
+                .open_input
+                .as_ref()
+                .and_then(|start| start.portfolio.as_ref())
+                .is_some_and(|input| {
+                    input.binding == proof.binding()
+                        && &input.at == at
+                        && input.membership.as_deref() == Some(proof.decision_membership())
+                })
+        {
+            return Err(error("TRADING_ADMISSION_INPUT_MISMATCH"));
         }
         submit(
             &mut self.owner,
             &mut self.gateway,
             intent,
             at,
+            portfolio,
             |gateway, owner, command| {
                 let ready = owner.ready_intent(command).map_err(boundary)?;
                 if ready.record()["command"] != command.record() {
@@ -534,18 +805,27 @@ impl<O: DurableEconomicOwner, G: AuthorizedLiveGateway<O>> ExecutionPort for Liv
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
         self.owner.account(at)
     }
+
+    fn portfolio_book(&self, at: &OnlyTimestamp) -> Result<PortfolioBook> {
+        self.owner.portfolio_book(at)
+    }
+
+    fn value_portfolio_market(&mut self, bar: &MarketBar) -> Result<Vec<Value>> {
+        self.owner.value_portfolio_market(bar)
+    }
+
     fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<super::Submission> {
         if self.requires_durable_input() {
             return Err(error("TRADING_DURABLE_TASK_REQUIRED"));
         }
-        self.submit_intent(intent, at)
+        self.submit_intent(intent, at, None)
     }
 
     fn submit_verified(
         &mut self,
         input: super::VerifiedOrderIntent<'_>,
     ) -> Result<super::Submission> {
-        self.submit_intent(input.intent(), input.at())
+        self.submit_intent(input.intent(), input.at(), input.portfolio())
     }
     fn dispatch_completed(
         &mut self,
@@ -559,80 +839,266 @@ impl<O: DurableEconomicOwner, G: AuthorizedLiveGateway<O>> ExecutionPort for Liv
     }
 
     fn begin_input(&mut self, input: super::VerifiedMarketInput<'_>) -> Result<()> {
-        let (source, previous) = (input.source(), input.previous());
-        if self.open_input.is_some() {
-            return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
-        }
-        match self.owner.live_input_state()? {
-            LiveInputState::Empty if previous.events == 0 => (),
-            LiveInputState::Sealed(seal)
-                if seal.start.binding == self.owner.binding().fingerprint()
-                    && seal.position == *previous
-                    && seal.start.source.stream() == source.stream()
-                    && seal.start.source.sequence() < source.sequence() =>
-            {
-                ()
-            }
-            _ => return Err(error("TRADING_INPUT_START_RELATION")),
-        }
-        let start = LiveInputStart {
-            binding: self.owner.binding().fingerprint().to_owned(),
-            source: source.clone(),
-            previous: previous.clone(),
-            facts_before: self.owner.confirmed_fact_position()?,
-        };
-        if start.facts_before.binding != start.binding {
-            return Err(error("TRADING_RUNTIME_PREFIX_MISMATCH"));
-        }
-        self.owner.begin_live_input(&start)?;
-        if !matches!(self.owner.live_input_state()?, LiveInputState::Open(actual) if actual == start)
-        {
-            return Err(error("TRADING_INPUT_START_NOT_OBSERVABLE"));
-        }
-        self.open_input = Some(start);
-        Ok(())
+        begin_durable_input(&mut self.owner, &mut self.open_input, input)
     }
 
     fn complete_input(&mut self, input: super::CompletedMarketInput<'_>) -> Result<()> {
-        let (source, position, checkpoint) = (input.source(), input.position(), input.checkpoint());
-        let start = self
-            .open_input
-            .as_ref()
-            .filter(|start| {
-                start.source == *source
-                    && start.previous.events.checked_add(1) == Some(position.events)
-            })
-            .ok_or_else(|| error("TRADING_INPUT_SEAL_RELATION"))?;
-        let seal = LiveInputSeal {
-            start: start.clone(),
-            position: position.clone(),
-            checkpoint: checkpoint.clone(),
-            checkpoint_sha256: onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(
-                checkpoint,
-            )),
-            broker_prefix: self.gateway.seal_input_prefix(&self.owner)?,
-            facts_after: self.owner.confirmed_fact_position()?,
-        };
-        if seal.facts_after.binding != seal.start.binding
-            || seal.facts_after.sequence < seal.start.facts_before.sequence
-        {
-            return Err(error("TRADING_RUNTIME_PREFIX_MISMATCH"));
-        }
-        self.owner.seal_live_input(&seal)?;
-        if !matches!(self.owner.live_input_state()?, LiveInputState::Sealed(actual) if actual == seal)
-        {
-            return Err(error("TRADING_INPUT_SEAL_NOT_OBSERVABLE"));
-        }
-        self.open_input = None;
-        Ok(())
+        complete_durable_input(&mut self.owner, &mut self.open_input, input, |owner| {
+            self.gateway.seal_input_prefix(owner)
+        })
     }
     fn observe_venue(&mut self, fact: &Fact) -> Result<()> {
-        observe(
-            &mut self.owner,
-            &mut self.gateway,
-            fact,
-            |owner, _, fact| owner.apply_venue(fact),
-        )
+        observe(&mut self.owner, &mut self.gateway, fact, apply_observation)
+    }
+}
+
+fn recover_durable_input<O: DurableEconomicOwner + ?Sized>(
+    owner: &O,
+    verify_broker: impl FnOnce(
+        &O,
+        Option<&JournalPrefix>,
+        bool,
+    ) -> Result<Vec<(Fact, ApplicationReceipt)>>,
+) -> Result<Option<LiveInputSeal>> {
+    match owner.live_input_state()? {
+        LiveInputState::Empty => {
+            let facts = owner.confirmed_fact_position()?;
+            if facts.binding != owner.binding().fingerprint() || facts.sequence != 0 {
+                return Err(error("TRADING_RUNTIME_PREFIX_MISMATCH"));
+            }
+            verify_broker(owner, None, false)?;
+            Ok(None)
+        }
+        LiveInputState::Open(_) => Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED")),
+        LiveInputState::Sealed(seal) => {
+            let portfolio = seal.start.portfolio.is_some();
+            let actual = owner.confirmed_fact_position()?;
+            if seal.start.binding != owner.binding().fingerprint()
+                || seal
+                    .start
+                    .portfolio
+                    .as_ref()
+                    .map(|proof| proof.binding.as_str())
+                    != owner.binding().portfolio()
+                || (!portfolio && actual != seal.facts_after)
+                || seal.facts_after.binding != seal.start.facts_before.binding
+                || seal.facts_after.sequence < seal.start.facts_before.sequence
+                || seal.start.previous.events.checked_add(1) != Some(seal.position.events)
+                || onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(&seal.checkpoint))
+                    != seal.checkpoint_sha256
+                || !portfolio_checkpoint_matches(&seal.start, &seal.position, &seal.checkpoint)
+            {
+                return Err(error("TRADING_INPUT_SEAL_RELATION"));
+            }
+            let suffix = verify_broker(owner, Some(&seal.broker_prefix), portfolio)?;
+            if portfolio {
+                verify_portfolio_observations(owner, &seal.facts_after, &actual, &suffix)?;
+            }
+            Ok(Some(seal))
+        }
+    }
+}
+
+fn verify_portfolio_observations(
+    owner: &(impl DurableEconomicOwner + ?Sized),
+    before: &crate::durability::RuntimeFactPosition,
+    after: &crate::durability::RuntimeFactPosition,
+    suffix: &[(Fact, ApplicationReceipt)],
+) -> Result<()> {
+    let failed = || error("TRADING_VENUE_SUFFIX_RELATION");
+    let mut economic = Vec::new();
+    for (fact, receipt) in suffix {
+        let current = owner
+            .application_receipt(fact)
+            .map_err(boundary)?
+            .ok_or_else(failed)?;
+        if !current.matches(fact)
+            || current.transaction() != receipt.transaction()
+            || current.payload_fingerprint() != receipt.payload_fingerprint()
+        {
+            return Err(failed());
+        }
+        let record = fact.record();
+        match record["kind"].as_str() {
+            Some("CONNECTION" | "ACCOUNT" | "POSITION" | "BALANCES") => (),
+            Some("ACCEPTED" | "TRADE" | "CANCELLED" | "REJECTED" | "EXPIRED") => {
+                economic.push((record, receipt))
+            }
+            _ => return Err(failed()),
+        }
+    }
+    if before == after && economic.is_empty() {
+        return Ok(());
+    }
+    let facts = owner.confirmed_recovery_facts()?;
+    if facts.position_at(before.sequence).map_err(boundary)? != *before
+        || facts.confirmed_position().map_err(boundary)? != *after
+    {
+        return Err(failed());
+    }
+    let mut proved_through = before.sequence;
+    for (fact, receipt) in economic {
+        let original = facts
+            .records()
+            .iter()
+            .find(|row| {
+                let input = row.prepared();
+                input.id() == receipt.transaction()
+                    && input.payload_fingerprint() == receipt.payload_fingerprint()
+            })
+            .ok_or_else(failed)?
+            .prepared();
+        if !venue_transaction_matches(&fact, original.input()) {
+            return Err(failed());
+        }
+        if original.sequence() > before.sequence {
+            proved_through += 1;
+            if original.sequence() != proved_through {
+                return Err(failed());
+            }
+        }
+    }
+    (proved_through == after.sequence)
+        .then_some(())
+        .ok_or_else(failed)
+}
+
+fn venue_transaction_matches(fact: &Value, input: &Value) -> bool {
+    if [
+        "engine",
+        "runtime",
+        "account",
+        "gateway",
+        "generation",
+        "runtime_kind",
+    ]
+    .iter()
+    .any(|key| input[key] != fact["scope"][key])
+        || input["payload"]["order"] != fact["payload"]["order"]
+    {
+        return false;
+    }
+    let payload = &input["payload"];
+    let source = &fact["payload"];
+    let native = input
+        .get("broker_record")
+        .or_else(|| payload["broker"].get("record"));
+    if native.map_or_else(
+        || input["time"] != fact["ts_event"],
+        |original| original != fact,
+    ) {
+        return false;
+    }
+    match (fact["kind"].as_str(), input["op"].as_str()) {
+        (Some("ACCEPTED"), Some("ACCEPT")) => {
+            native.is_some() || payload["venue_order"] == source["venue"]
+        }
+        (Some("TRADE"), Some("FILL")) => {
+            let fill = &source["fill"];
+            native.is_some()
+                || (payload["trade"] == fill["trade_id"]["value"]
+                    && payload["venue_trade"] == fill["venue_trade_id"]["value"]
+                    && payload["venue_order"] == fill["venue_order_id"]["value"]
+                    && payload["quantity"] == fill["quantity"]["value"]
+                    && payload["price"] == fill["price"]["value"])
+        }
+        (Some(kind @ ("CANCELLED" | "REJECTED" | "EXPIRED")), Some("TERMINAL")) => {
+            native.is_some() || payload["outcome"] == kind
+        }
+        _ => false,
+    }
+}
+
+fn begin_durable_input<O: DurableEconomicOwner + ?Sized>(
+    owner: &mut O,
+    open_input: &mut Option<LiveInputStart>,
+    input: super::VerifiedMarketInput<'_>,
+) -> Result<()> {
+    let (source, previous) = (input.source(), input.previous());
+    if open_input.is_some() {
+        return Err(error("TRADING_SUBMISSION_RECOVERY_REQUIRED"));
+    }
+    if input.portfolio().map(|proof| proof.binding.as_str()) != owner.binding().portfolio() {
+        return Err(error("TRADING_PORTFOLIO_BINDING"));
+    }
+    match owner.live_input_state()? {
+        LiveInputState::Empty if previous.events == 0 => (),
+        LiveInputState::Sealed(seal)
+            if seal.start.binding == owner.binding().fingerprint()
+                && seal.position == *previous
+                && seal.start.source.stream() == source.stream()
+                && seal.start.source.sequence() < source.sequence() =>
+        {
+            ()
+        }
+        _ => return Err(error("TRADING_INPUT_START_RELATION")),
+    }
+    let start = LiveInputStart {
+        binding: owner.binding().fingerprint().to_owned(),
+        source: source.clone(),
+        previous: previous.clone(),
+        facts_before: owner.confirmed_fact_position()?,
+        portfolio: input.portfolio().cloned(),
+    };
+    if start.facts_before.binding != start.binding {
+        return Err(error("TRADING_RUNTIME_PREFIX_MISMATCH"));
+    }
+    owner.begin_live_input(&start)?;
+    if !matches!(owner.live_input_state()?, LiveInputState::Open(actual) if actual == start) {
+        return Err(error("TRADING_INPUT_START_NOT_OBSERVABLE"));
+    }
+    *open_input = Some(start);
+    Ok(())
+}
+
+fn complete_durable_input<O: DurableEconomicOwner + ?Sized>(
+    owner: &mut O,
+    open_input: &mut Option<LiveInputStart>,
+    input: super::CompletedMarketInput<'_>,
+    broker_prefix: impl FnOnce(&O) -> Result<onlyalpha_broker::JournalPrefix>,
+) -> Result<()> {
+    let (source, position, checkpoint) = (input.source(), input.position(), input.checkpoint());
+    let start = open_input
+        .as_ref()
+        .filter(|start| {
+            start.source == *source && start.previous.events.checked_add(1) == Some(position.events)
+        })
+        .ok_or_else(|| error("TRADING_INPUT_SEAL_RELATION"))?;
+    let seal = LiveInputSeal {
+        start: start.clone(),
+        position: position.clone(),
+        checkpoint: checkpoint.clone(),
+        checkpoint_sha256: onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(checkpoint)),
+        broker_prefix: broker_prefix(owner)?,
+        facts_after: owner.confirmed_fact_position()?,
+    };
+    if seal.facts_after.binding != seal.start.binding
+        || seal.facts_after.sequence < seal.start.facts_before.sequence
+        || !portfolio_checkpoint_matches(&seal.start, &seal.position, &seal.checkpoint)
+    {
+        return Err(error("TRADING_RUNTIME_PREFIX_MISMATCH"));
+    }
+    owner.seal_live_input(&seal)?;
+    if !matches!(owner.live_input_state()?, LiveInputState::Sealed(actual) if actual == seal) {
+        return Err(error("TRADING_INPUT_SEAL_NOT_OBSERVABLE"));
+    }
+    *open_input = None;
+    Ok(())
+}
+
+fn portfolio_checkpoint_matches(
+    start: &LiveInputStart,
+    position: &super::TradingCheckpointPosition,
+    checkpoint: &Value,
+) -> bool {
+    match (&start.portfolio, checkpoint.get("portfolio")) {
+        (None, None) => true,
+        (Some(proof), Some(state)) => {
+            position.timestamp.as_ref() == Some(&proof.at)
+                && state["binding"] == proof.binding
+                && state.get("last_membership") == Some(&serde_json::json!(proof.membership))
+        }
+        _ => false,
     }
 }
 
@@ -708,6 +1174,21 @@ impl<O: DurableEconomicOwner, J: Journal, V: SimulatedTradingPort<J>> VirtualVen
         }
         Ok(self.broker.pending().first().cloned())
     }
+    fn broker_input_prefix(&mut self) -> Result<onlyalpha_broker::JournalPrefix> {
+        self.broker
+            .journal_prefix(&self.journal, None)
+            .map_err(boundary)
+    }
+
+    fn broker_observation_suffix(
+        &mut self,
+        expected: &JournalPrefix,
+    ) -> Result<Vec<(Fact, ApplicationReceipt)>> {
+        self.broker
+            .acknowledged_observation_suffix(&self.journal, expected)
+            .map_err(boundary)
+    }
+
     fn dispatch_simulated(&mut self, owner: &O, command: &BrokerCommand) -> Result<CommandState> {
         self.broker
             .dispatch(&mut self.journal, owner, &mut self.venue, command)
