@@ -5,9 +5,11 @@ use onlyalpha_execution::Error;
 use onlyalpha_operators::algebra::{Decimal, MAX_WINDOW_WORK};
 use onlyalpha_research_statistics::{
     EvaluationAxis, EvaluationInput, FactorSeriesRef, SeriesRef, TargetSeriesRef, evaluate,
+    evaluate_selected,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[path = "research_panel.rs"]
 mod panel;
@@ -153,6 +155,8 @@ pub struct ResearchReport {
     targets: Vec<ResearchSeries>,
     target_lookahead_steps: Vec<usize>,
     factor_report: FactorReport,
+    membership_digest: Option<String>,
+    membership_row_digests: Option<Arc<[String]>>,
 }
 
 impl ResearchReport {
@@ -162,6 +166,16 @@ impl ResearchReport {
 
     pub fn content_digest(&self) -> &str {
         self.factor_report.content_digest()
+    }
+
+    pub fn membership_digest(&self) -> Option<&str> {
+        self.membership_digest.as_deref()
+    }
+
+    /// 按报告时点排列的信号候选身份，包含预热行。
+    /// 每行绑定当时可用的成员和覆盖证据，统计有效样本另按因子与标签缺测确定。
+    pub fn membership_row_digests(&self) -> Option<&[String]> {
+        self.membership_row_digests.as_deref()
     }
 
     pub fn instruments(&self) -> &[OnlyInstrumentId] {
@@ -292,11 +306,13 @@ impl ResearchEngine {
         if vector_work > MAX_WINDOW_WORK {
             return Err(error("RESEARCH_RESOURCE_BUDGET"));
         }
+        let membership = panel.membership_rows();
         let factors = evaluate_series(&plan.factors, |expr| {
-            Ok((
-                expr.fingerprint(),
-                expr.evaluate_panel(panel.instruments())?,
-            ))
+            let values = match membership {
+                Some(rows) => expr.evaluate_panel_with_membership(panel.instruments(), rows)?,
+                None => expr.evaluate_panel(panel.instruments())?,
+            };
+            Ok((expr.fingerprint(), values))
         })?;
         let targets = evaluate_series(&plan.targets, |expr| {
             Ok((
@@ -330,12 +346,17 @@ impl ResearchEngine {
             targets: &target_refs,
             minimum_observations: plan.minimum_observations,
         };
-        let factor_report = evaluate(input, &plan.statistics)?;
+        let factor_report = match membership {
+            Some(rows) => evaluate_selected(input, &plan.statistics, rows)?,
+            None => evaluate(input, &plan.statistics)?,
+        };
         Ok(ResearchReport {
             factors,
             targets,
             target_lookahead_steps,
             factor_report,
+            membership_digest: panel.membership_digest().map(str::to_owned),
+            membership_row_digests: panel.membership_row_digests(),
         })
     }
 }

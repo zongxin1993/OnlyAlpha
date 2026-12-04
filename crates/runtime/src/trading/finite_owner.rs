@@ -283,7 +283,7 @@ impl FiniteSessionOwner {
     }
 }
 
-pub(super) fn account_at(
+pub(crate) fn account_at(
     cluster: &str,
     at: &OnlyTimestamp,
     account: &Value,

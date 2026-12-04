@@ -19,6 +19,7 @@ onlyalpha-operators = { path = "../operators" }
 onlyalpha-calculation = { path = "../calculation" }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
 onlyalpha-research-statistics = { path = "../research-statistics" }
+onlyalpha-universe = { path = "../universe" }
 onlyalpha-broker-virtual = { path = "../broker-virtual" }
 onlyalpha-clock = { path = "../clock" }
 onlyalpha-strategy = { path = "../strategy" }

@@ -1111,6 +1111,19 @@ impl<O: DurableEconomicOwner, J: Journal, S: BrokerObservationStore, A: BrokerAu
             Err(runtime_error("TRADING_BROKER_PREFIX_MISMATCH"))
         }
     }
+
+    fn broker_observation_suffix(
+        &mut self,
+        _: &O,
+        expected: &JournalPrefix,
+    ) -> std::result::Result<
+        Vec<(Fact, onlyalpha_broker::ApplicationReceipt)>,
+        onlyalpha_runtime::Error,
+    > {
+        self.broker
+            .acknowledged_observation_suffix(&self.journal, expected)
+            .map_err(runtime_error)
+    }
 }
 
 fn record_observation(

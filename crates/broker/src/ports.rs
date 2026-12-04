@@ -88,6 +88,14 @@ impl ApplicationReceipt {
             status,
         })
     }
+    pub fn transaction(&self) -> &str {
+        &self.transaction
+    }
+
+    pub fn payload_fingerprint(&self) -> &str {
+        &self.payload_hash
+    }
+
     pub fn matches(&self, f: &Fact) -> bool {
         self.scope == f.scope()
             && self.identity == f.identity()

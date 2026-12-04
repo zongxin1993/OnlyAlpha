@@ -118,7 +118,16 @@ impl FactorExpr {
         &self,
         instruments: &[BTreeMap<String, Vec<Option<Decimal>>>],
     ) -> Result<Vec<Vec<Option<Decimal>>>> {
-        execute::evaluate_panel(&self.dag, instruments)
+        execute::evaluate_panel(&self.dag, instruments, None)
+    }
+
+    /// 成员矩阵按时间、标的排列。时序算子继续使用完整的已知行情。
+    pub fn evaluate_panel_with_membership(
+        &self,
+        instruments: &[BTreeMap<String, Vec<Option<Decimal>>>],
+        membership: &[Vec<bool>],
+    ) -> Result<Vec<Vec<Option<Decimal>>>> {
+        execute::evaluate_panel(&self.dag, instruments, Some(membership))
     }
 
     /// Incremental event-driven executor for one time series.
@@ -210,6 +219,6 @@ impl TargetExpr {
         &self,
         instruments: &[BTreeMap<String, Vec<Option<Decimal>>>],
     ) -> Result<Vec<Vec<Option<Decimal>>>> {
-        execute::evaluate_panel(&self.dag, instruments)
+        execute::evaluate_panel(&self.dag, instruments, None)
     }
 }

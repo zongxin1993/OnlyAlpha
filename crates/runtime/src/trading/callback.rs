@@ -50,8 +50,16 @@ pub struct InstrumentCallback<'a> {
 
 impl<'a> InstrumentCallback<'a> {
     pub fn new(strategy: &'a dyn CallbackStrategy, factors: &'a [FrozenFactor]) -> Result<Self> {
+        Self::new_with_schedule(strategy, factors, StrategySchedule::InstrumentBarClose)
+    }
+
+    pub(super) fn new_with_schedule(
+        strategy: &'a dyn CallbackStrategy,
+        factors: &'a [FrozenFactor],
+        schedule: StrategySchedule,
+    ) -> Result<Self> {
         let definition = strategy.definition();
-        if definition.schedule() != StrategySchedule::InstrumentBarClose {
+        if definition.schedule() != schedule {
             return Err(error("CALLBACK_SCHEDULE"));
         }
         let mut bound = BTreeMap::new();
@@ -77,18 +85,23 @@ impl<'a> InstrumentCallback<'a> {
         })
     }
 
+    pub(super) fn strategy(&self) -> &dyn CallbackStrategy {
+        self.strategy
+    }
+
+    pub(super) fn bound_factors(&self) -> Vec<NamedFactorExpr> {
+        self.factors
+            .values()
+            .map(|factor| factor.expression.clone())
+            .collect()
+    }
+
     pub fn definition(&self) -> &StrategyDefinition {
         self.strategy.definition()
     }
 
     pub fn engine(&self, instruments: Vec<OnlyInstrumentId>) -> Result<TradingEngine> {
-        TradingEngine::with_factors(
-            instruments,
-            self.factors
-                .values()
-                .map(|factor| factor.expression.clone())
-                .collect(),
-        )
+        TradingEngine::with_factors(instruments, self.bound_factors())
     }
 
     /// An absent result after warmup does not identify which operator or observation caused it.
