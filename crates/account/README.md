@@ -40,6 +40,8 @@ pub use performance::{Performance, equity_drawdown};
 
 [恢复入口](src/recovery.rs) 支持按原文字节和调用方持有的摘要恢复。`restore_record` 用于已经持有记录的组件，校验规范表示和同一摘要，并复用所属 Manager 的配置、重放和候选安装检查。 `restore_record_with_funding` 需要原 Position 与冻结来源证明。`restore_record_extension` 仅接受当前日志的精确延伸。
 
+[`Manager::cash_flow_performance`](src/cash_flow_performance.rs) 接收显式分析期初时间，返回现货账户的起止观测、逐笔外部资金事实和 Analytics 的累计 TWR、年化 MWR。结果绑定完整重放后的 Account 检查点，并保留命令、估值和来源标识。估值缺证以对应指标的不可用状态表达。日志或检查点读取、校验失败，以及不支持的账户类型返回错误。该入口读取 Account 已应用的命令。Execution 的正式来源由其自身校验。
+
 ## 状态与生命周期
 
 Manager 持有内存投影；恢复输入与检查点约束由所属实现校验，持久化及多组件原子提交由 Execution / Runtime 协调。

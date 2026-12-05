@@ -22,9 +22,15 @@ Summary exposes initial/final equity, authoritative realized/unrealized PnL and 
 
 Rates use exact integer quotient/remainder and 8-decimal HALF_EVEN rounding. No binary float, ambient Decimal context, default BigDecimal division precision, tolerance or platform-sized quantity changes meaning. A non-positive initial equity makes simple return unavailable with a quality flag. A non-positive running high-water mark makes that point's drawdown unavailable; the flag is retained, and maximum drawdown remains unavailable until at least one positive-base comparison exists. Current supported initial capital is nonnegative.
 
-An applied deposit/withdrawal records both signed cash delta and occurrence. Once external flow has occurred, simple return stays unavailable with `EXTERNAL_CASH_FLOW_REQUIRES_TWR`, including offsetting flows whose cumulative net is zero. Drawdown is explicitly labelled `ACCOUNT_EQUITY`: it describes the raw equity path including flows, not a TWR/MWR or flow-adjusted investment return. This module introduces neither TWR/MWR nor a silent zero/NaN substitute.
+An applied deposit/withdrawal records both signed cash delta and occurrence. Once external flow has occurred, simple return stays unavailable with `EXTERNAL_CASH_FLOW_REQUIRES_TWR`, including offsetting flows whose cumulative net is zero. Drawdown is explicitly labelled `ACCOUNT_EQUITY` and describes raw account equity including flows. The cash-flow return query described below has its own typed result.
 
 Account semantic identity is `ACCOUNT_PERFORMANCE@1`; Runtime wrapper identity is `RUNTIME_PORTFOLIO_PERFORMANCE@1`. Schema1 output binds exact configuration/scope, explicit genesis input, Account checkpoint, complete ordered timeline and summary. Runtime output additionally binds Generation, exact head transaction/payload and all owning checkpoints through the existing source record. AP/RPP identities hash the entire respective record before its id field. Release numbers do not replace exact Kernel artifact admission.
+
+## 现金流调整收益
+
+Account 的 `Manager::cash_flow_performance` 重放账本并绑定检查点，返回出入金事实、权益边界证据和 Analytics 计算结果。独立 Account 调用的期初时刻是显式分析参数。逐笔流前流后估值要求现金变化可核对，并且相关账户状态没有质量标志。有交易历史的现货账户需要完整的 Position 估值，配置、经济状态、估值时点和各标记时点均满足边界要求。同刻连续出入金可以沿用该批价格。缺少中途估值影响 TWR，起止估值缺证影响 TWR 和 MWR。计算方法见 [Analytics](../crates/analytics/README.md)。
+
+Execution 新增 `Components::cash_flow_performance`。对现货，从同一条已验证 Ready 前缀绑定首事务和当前头。分析窗口从首事务应用前的权益开始，以 Account 最后一条有效观测为止。Ready 头若仅推进订单状态，可以晚于 Account 期末。历史空前缀返回无窗口。正式 Execution 接入只覆盖当前支持的无外部流量路径；Account 的独立资金命令不能为 Execution 提供外部资金来源认证。永续资金费继续按投资经济结果处理。
 
 ## References and admission boundary
 

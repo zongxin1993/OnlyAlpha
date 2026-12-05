@@ -1,9 +1,15 @@
 //! Deterministic calculations over caller-owned financial observations.
 
+mod cash_flows;
 mod drawdown;
+mod money_weighted;
 mod numeric;
 mod returns;
 
+pub use cash_flows::{
+    CASH_FLOW_RETURN_VERSION, CashFlowBoundary, CashFlowDayCount, CashFlowReturnReport,
+    CashFlowValuation, ExternalCashFlow, analyze_cash_flows,
+};
 pub use drawdown::{
     DRAWDOWN_CALCULATION_VERSION, DrawdownBasis, DrawdownInterval, DrawdownObservation,
     DrawdownReport, EquityPoint, analyze_equity,
@@ -38,6 +44,16 @@ pub enum UnavailableReason {
     InsufficientSample,
     ZeroDenominator,
     NoPositiveBasis,
+    MissingValuation,
+    NonPositiveBasis,
+    EmptyWindow,
+    SameUtcDay,
+    NoRoot,
+    Indeterminate,
+    UniquenessUnproven,
+    RootOutsideRange,
+    NumericUncertain,
+    ResourceLimit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
