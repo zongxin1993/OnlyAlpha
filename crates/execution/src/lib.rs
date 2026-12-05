@@ -22,7 +22,7 @@ mod reconciliation;
 pub use reconciliation::LedgerReconciliation;
 
 mod performance;
-pub use performance::RuntimePerformance;
+pub use performance::{RuntimeCashFlowPerformance, RuntimeCashFlowWindow, RuntimePerformance};
 
 mod backtest_result;
 pub use backtest_result::{BacktestResult, TranscriptDraft};

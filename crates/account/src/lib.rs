@@ -10,6 +10,15 @@ pub use model::{Error, Outcome, Status, digest};
 mod performance;
 pub use performance::{Performance, equity_drawdown};
 
+mod cash_flow_performance;
+pub use cash_flow_performance::{
+    AccountCashFlowBoundary, AccountCashFlowEquityEvidence, AccountCashFlowPerformance,
+    AccountExternalCashFlow,
+};
+pub use onlyalpha_analytics::{
+    CashFlowReturnReport, Metric as CashFlowMetric, UnavailableReason as CashFlowUnavailableReason,
+};
+
 #[cfg(test)]
 #[path = "tests/extension_tests.rs"]
 mod extension_tests;

@@ -27,6 +27,20 @@ fn rate(equity: &Decimal, basis: &Decimal) -> Result<Option<String>, Error> {
         .map(|value| value.map(|value| value.to_plain_string()))
         .map_err(|error| Error(error.to_string()))
 }
+
+pub(crate) struct ReplayedCashChange {
+    pub(crate) cash_delta: Decimal,
+    pub(crate) before_equity: Decimal,
+    pub(crate) before_quality_clear: bool,
+}
+
+pub(crate) struct PerformanceReplayStep<'a> {
+    pub(crate) journal_sequence: usize,
+    pub(crate) command: &'a Value,
+    pub(crate) source_time: num_bigint::BigInt,
+    pub(crate) status: Status,
+    pub(crate) cash_change: Option<ReplayedCashChange>,
+}
 /// Pure Account drawdown projection with the same bounds and single final
 /// half-even rounding as Account Performance. Non-positive peaks are undefined.
 pub fn equity_drawdown(
@@ -40,6 +54,60 @@ pub fn equity_drawdown(
         .transpose()
 }
 impl Manager {
+    pub(crate) fn replay_performance(
+        &self,
+        candidate: &mut Self,
+        initial_time: &OnlyTimestamp,
+        mut visit: impl FnMut(&Self, Option<PerformanceReplayStep<'_>>) -> Result<(), Error>,
+    ) -> Result<String, Error> {
+        visit(candidate, None)?;
+        for (index, command) in self.state.journal.iter().enumerate() {
+            let source_time = time(&command["time"])?;
+            if source_time < *initial_time.unix_nanos() {
+                return Err(err("PERFORMANCE_GENESIS_AFTER_SOURCE"));
+            }
+            let cash_before = (command["op"] == "CASH_CHANGE").then(|| {
+                (
+                    candidate.state.cash.clone(),
+                    &candidate.state.cash + &candidate.state.market_value,
+                    candidate.state.flags.is_empty(),
+                )
+            });
+            let outcome = candidate.apply_inner(command)?;
+            let journal_sequence = index + 1;
+            if candidate.state.journal.len() != journal_sequence {
+                return Err(err("PERFORMANCE_HISTORY_CONFLICT"));
+            }
+            if outcome.status == Status::Duplicate {
+                continue;
+            }
+            let cash_change = cash_before
+                .filter(|_| outcome.status == Status::Applied)
+                .map(
+                    |(cash, before_equity, before_quality_clear)| ReplayedCashChange {
+                        cash_delta: &candidate.state.cash - cash,
+                        before_equity,
+                        before_quality_clear,
+                    },
+                );
+            visit(
+                candidate,
+                Some(PerformanceReplayStep {
+                    journal_sequence,
+                    command,
+                    source_time,
+                    status: outcome.status,
+                    cash_change,
+                }),
+            )?;
+        }
+        let expected = self.checkpoint()?;
+        if candidate.checkpoint()? != expected {
+            return Err(err("PERFORMANCE_HISTORY_HEAD"));
+        }
+        Ok(expected.1)
+    }
+
     /// Rebuild the whole Account path from its owning journal. Genesis time is explicit.
     pub fn performance(&self, initial_time: &OnlyTimestamp) -> Result<Performance, Error> {
         let mut candidate = self.fresh()?;
@@ -53,49 +121,41 @@ impl Manager {
         let mut flags = BTreeSet::<String>::new();
         let genesis = json!({"configuration":hash(&self.config),"time":initial_time.unix_nanos().to_string()});
         let mut source = json!({"kind":"ACCOUNT_CREATED","command":Value::Null,"cause":hash(&genesis),"source_time":initial_time.unix_nanos().to_string().parse::<onlyalpha_json::Number>().expect("integer spelling")});
-        for index in 0..=self.state.journal.len() {
-            if index > 0 {
-                let command = &self.state.journal[index - 1];
-                if time(&command["time"])? < *initial_time.unix_nanos() {
-                    return Err(err("PERFORMANCE_GENESIS_AFTER_SOURCE"));
-                }
-                let before = candidate.state.cash.clone();
-                let outcome = candidate.apply_inner(command)?;
-                if candidate.state.journal.len() != index {
-                    return Err(err("PERFORMANCE_HISTORY_CONFLICT"));
-                }
-                if outcome.status == Status::Duplicate {
-                    continue;
-                }
-                if command["op"] == "CASH_CHANGE" && outcome.status == Status::Applied {
-                    external += &candidate.state.cash - before;
+        let checkpoint = self.replay_performance(&mut candidate, initial_time, |candidate, step| {
+            let is_genesis = step.is_none();
+            if let Some(step) = step {
+                if let Some(change) = step.cash_change {
+                    external += change.cash_delta;
                     occurred = true;
                 }
-                source = json!({"kind":command["op"],"command":command["command_id"],"cause":hash(command),"upstream_cause":command["cause"],"source_time":command["time"],"outcome":format!("{:?}",outcome.status)});
+                let command = step.command;
+                source = json!({"kind":command["op"],"command":command["command_id"],"cause":hash(command),"upstream_cause":command["cause"],"source_time":command["time"],"outcome":format!("{:?}",step.status)});
             }
             let snapshot = candidate.snapshot();
             let equity = analytical(&snapshot["equity"])?;
-            peak = peak.max(equity.clone());
+            if equity >= peak {
+                peak = equity.clone();
+            }
             current = rate(&equity, &peak)?;
             if let Some(ref raw) = current {
                 let drawdown = analytical(&json!(raw))?;
-                maximum = Some(maximum.map_or(drawdown.clone(), |m| m.min(drawdown)));
+                if maximum.as_ref().is_none_or(|value| &drawdown < value) {
+                    maximum = Some(drawdown);
+                }
             } else {
                 flags.insert("NON_POSITIVE_HIGH_WATER_MARK".into());
             }
             for flag in &candidate.state.flags {
                 flags.insert(flag.clone());
             }
-            let time = if index == 0 {
+            let time = if is_genesis {
                 source["source_time"].clone()
             } else {
                 snapshot["time"].clone()
             };
             points.push(json!({"sequence":points.len(),"account_sequence":snapshot["sequence"],"time":time,"source":source["kind"],"source_time":source["source_time"],"cause":source["cause"],"provenance":source,"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred,"snapshot":snapshot}));
-        }
-        if candidate.checkpoint()? != self.checkpoint()? {
-            return Err(err("PERFORMANCE_HISTORY_HEAD"));
-        }
+            Ok(())
+        })?;
         let final_snapshot = candidate.snapshot();
         let final_equity = analytical(&final_snapshot["equity"])?;
         if initial <= Decimal::zero() {
@@ -108,7 +168,7 @@ impl Manager {
             rate(&final_equity, &initial)?
         };
         let summary = json!({"authority":"ACCOUNT","initial_equity":formatted(&initial,self.precision),"final_equity":formatted(&final_equity,self.precision),"realized_pnl":final_snapshot["realized_pnl"],"unrealized_pnl":final_snapshot["unrealized_pnl"],"fees":final_snapshot["fees"],"net_pnl":formatted(&(&final_equity-&initial-&external),self.precision),"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred,"return_since_start":return_since_start,"high_water_mark":formatted(&peak,self.precision),"current_drawdown":current,"maximum_drawdown":maximum.map(|v|formatted(&v,8)),"drawdown_basis":"ACCOUNT_EQUITY","valuation_count":points.len(),"quality_flags":flags});
-        let mut value = json!({"schema_version":1,"semantic_version":"ACCOUNT_PERFORMANCE@1","scope":self.config,"initial_time":genesis["time"],"account_checkpoint":self.checkpoint()?.1,"timeline":points,"summary":summary});
+        let mut value = json!({"schema_version":1,"semantic_version":"ACCOUNT_PERFORMANCE@1","scope":self.config,"initial_time":genesis["time"],"account_checkpoint":checkpoint,"timeline":points,"summary":summary});
         value["id"] = json!(format!("AP-{}", hash(&value)));
         Ok(Performance { value })
     }

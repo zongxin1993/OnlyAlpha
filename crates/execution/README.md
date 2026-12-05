@@ -36,6 +36,8 @@ BACKTEST 配置 schema 3 支持显式线性永续 LIMIT BUY OPEN。ADMIT 绑定�
 
 [`input_id`](src/model.rs) 从交易输入中读取规范身份字符串，缺失、类型错误、超长或非规范身份按内核标识规则返回错误。Components 接收配置和交易输入，Prepared 表示准备结果；Store、CommitIntent、Record 定义提交边界，coordinate / recover 协调提交与恢复，pending_events 提取待交付事件。LedgerReconciliation、RuntimePerformance、BacktestResult 提供所属组合查询结果。
 
+[`Components::cash_flow_performance(store)`](src/performance.rs) 查询现货 CASH 账户的现金流调整收益。它核对同一完整 Ready 前缀，使用首条事务及其原始时间作为 Account genesis 观测，分别公开 Account 期末和 Ready 头。空前缀返回 `EmptyReadyPrefix`。缺少、中断、不可读或错归属的来源返回现有验证错误，永续账户和无正式入账链路的外部现金流返回错误。
+
 在被动行上调用 `ProjectionData::transcript` 得到 [TranscriptDraft](src/backtest_result.rs)。它提供来源、统计、明细和诊断，可用 `record()` 取得副本或用 `into_record()` 取走数据。封存、结果指纹和最终身份由持有实际 Ready 来源的结果入口生成。
 
 [`verify_finite_backtest_result`](src/finite_result.rs) 接收 `WorkingState::finish` 留存的经济正文与 Account checkpoint，以及受信的冻结配置、Kernel 工件指纹、输入指纹和起止纳秒。它校验有序执行输入和原事实关联，核对永续 Broker、MARK、FUNDING 正文与冻结来源绑定。永续订单核对准入时可见的 MARK 和 Margin 前缀，再用生产 Order 命令重建各输入前缀并比对完整终态快照。永续或配置风控规则的作业复用生产操作处理程序检查截至最后一次准入的执行前缀，核对当时的维护状态、资金与风控限制。实际原件凭据在 `WorkingState::check_original_input` 中校验。校验复用 Position、Margin、Settlement 和 StrategyLedger 的所属计算，核对 Account 命令、逐点权益、各 cluster 时间线和对账。`VerifiedFiniteBacktestResult` 通过 `equity_points()` 提供逐 Account 点的执行前缀、账户序号、NAV、高水位和回撤，通过 `closed_cycles()` 提供各 cluster 的平仓周期数。缺失字段、非规范金额或关联不符时返回 `Error`。调用方负责验证行情耗尽、Runtime 和 Strategy 的完成证据与正式发布。
@@ -48,7 +50,7 @@ pub use planning::AdmissionPreview;
 pub use model::{Error, Prepared, digest};
 pub use coordinator::{CommitIntent, Record, Store, coordinate, pending_events, recover};
 pub use reconciliation::LedgerReconciliation;
-pub use performance::RuntimePerformance;
+pub use performance::{RuntimeCashFlowPerformance, RuntimeCashFlowWindow, RuntimePerformance};
 pub use backtest_result::{BacktestResult, TranscriptDraft};
 ```
 
