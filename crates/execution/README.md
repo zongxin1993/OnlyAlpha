@@ -44,6 +44,8 @@ BACKTEST 配置 schema 3 支持显式线性永续 LIMIT BUY OPEN。ADMIT 绑定�
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
+[`WorkingState::attribution_cut`](src/attribution.rs) 在单簇、单标的现金回测工作前缀读取 Position 标记市值、Account 账面现金与权益、Ledger 权益和各自检查点。有持仓时必须给出该前缀实际应用的完整估值。[`finish_with_attribution`](src/working.rs) 随同一工作回放完成校验，返回所选前缀区间的 owner 投影、已应用逐笔费用及两类无流证据。错误的工作状态、估值或日志关联拒绝读取。行情时钟、收盘相位、完整回测和发布均由相应所属流程核验。
+
 ```rust
 pub use components::Components;
 pub use planning::AdmissionPreview;

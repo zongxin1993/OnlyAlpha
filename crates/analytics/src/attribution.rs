@@ -1,6 +1,6 @@
 use crate::{
-    AnalyticsError, CycleEventKey, Metric,
-    numeric::{MAX_OBSERVATIONS, bounded_amount, output_ratio},
+    AnalyticsError, CycleEventKey, Metric, UnavailableReason,
+    numeric::{MAX_OBSERVATIONS, bounded_amount, checked_output_ratio, output_ratio},
     position_cycle::validate_reference,
 };
 use bigdecimal::{BigDecimal, One, Zero};
@@ -187,7 +187,14 @@ struct PreparedPosition {
     numerator: Option<BigDecimal>,
 }
 
+#[derive(Clone, Copy)]
+enum AttributionPublication {
+    Strict,
+    Partial,
+}
+
 struct PreparedSide {
+    publication: AttributionPublication,
     total: BigDecimal,
     positions: BTreeMap<String, PreparedPosition>,
     cash_value: Option<BigDecimal>,
@@ -196,8 +203,26 @@ struct PreparedSide {
     return_numerator: Option<BigDecimal>,
 }
 
+impl PreparedSide {
+    fn publish_ratio(
+        &self,
+        numerator: &BigDecimal,
+        denominator: &BigDecimal,
+    ) -> Result<Metric<OnlyDecimal>, AnalyticsError> {
+        match self.publication {
+            AttributionPublication::Strict => publish_ratio(numerator, denominator),
+            AttributionPublication::Partial => Ok(checked_output_ratio(numerator, denominator)?
+                .map_or(
+                    Metric::Unavailable(UnavailableReason::AttributionOutputOutOfRange),
+                    Metric::Value,
+                )),
+        }
+    }
+}
+
 fn prepare_holdings(
     input: &AttributionHoldingsInput<'_>,
+    publication: AttributionPublication,
 ) -> Result<(PreparedSide, Option<PreparedSide>), AnalyticsError> {
     let portfolio_count = input.portfolio.positions.len();
     let benchmark_count = input
@@ -214,11 +239,11 @@ fn prepare_holdings(
         ));
     }
     input.period.validate()?;
-    let mut portfolio = prepare_side(&input.portfolio, &input.period)?;
+    let mut portfolio = prepare_side(&input.portfolio, &input.period, publication)?;
     let mut benchmark = input
         .benchmark
         .as_ref()
-        .map(|side| prepare_side(side, &input.period))
+        .map(|side| prepare_side(side, &input.period, publication))
         .transpose()?;
     let mut used = BTreeSet::new();
     for row in input.asset_returns {
@@ -258,6 +283,7 @@ fn prepare_holdings(
 fn prepare_side(
     side: &AttributionHoldings<'_>,
     period: &AttributionPeriod,
+    publication: AttributionPublication,
 ) -> Result<PreparedSide, AnalyticsError> {
     side.scope.validate()?;
     if side.start != period.start {
@@ -336,6 +362,7 @@ fn prepare_side(
         }
     });
     Ok(PreparedSide {
+        publication,
         total,
         positions,
         cash_value: cash,

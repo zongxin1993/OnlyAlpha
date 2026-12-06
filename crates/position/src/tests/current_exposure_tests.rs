@@ -70,6 +70,48 @@ fn valuation_effect_requires_a_checkpoint_that_can_be_read_back() {
     );
     assert_eq!(malformed.state(), before);
 }
+
+#[test]
+fn cash_position_values_round_each_marked_holding_before_summing() {
+    let mut configuration = config();
+    configuration["instruments"] = json!([
+        {"schema_version":1,"id":"BTCUSDT.BINANCE","price_precision":3,"quantity_precision":0,"multiplier":"1"},
+        {"schema_version":1,"id":"ETHUSDT.BINANCE","price_precision":3,"quantity_precision":0,"multiplier":"1"}
+    ]);
+    let mut owner = Manager::new(configuration).unwrap();
+    apply(
+        &mut owner,
+        trade("bitcoin", Some("a"), "BUY", "10.000", "1", 1, false),
+    );
+    let mut ether = trade("ether", Some("b"), "BUY", "10.000", "1", 2, false);
+    ether["payload"]["instrument"] = json!("ETHUSDT.BINANCE");
+    apply(&mut owner, ether);
+    let (_, checkpoint) = owner.checkpoint_record().unwrap();
+    let mut intent = json!({"schema_version":1,"valuation":"close","version":1,
+    "economic_version":2,"position_evidence":checkpoint,"time":3,"marks":[
+        {"schema_version":1,"instrument":"ETHUSDT.BINANCE","mark":"10.005","source_ref":"ether-close","family":"CLOSED_BAR","version":1,"time":3,"as_of_sequence":3},
+        {"schema_version":1,"instrument":"BTCUSDT.BINANCE","mark":"10.005","source_ref":"bitcoin-close","family":"CLOSED_BAR","version":1,"time":3,"as_of_sequence":3}
+    ]});
+    let lines = owner.cash_position_values(&intent).unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].instrument.to_string(), "BTCUSDT.BINANCE");
+    assert_eq!(lines[1].instrument.to_string(), "ETHUSDT.BINANCE");
+    for line in lines {
+        assert_eq!(line.market_value, "10.00".parse().unwrap());
+    }
+    assert_eq!(
+        owner.value(&intent).unwrap().record()["market_value"],
+        "20.00"
+    );
+    assert_eq!(owner.checkpoint_record().unwrap().1, checkpoint);
+
+    intent["marks"].as_array_mut().unwrap().pop();
+    assert_eq!(
+        owner.cash_position_values(&intent).unwrap_err().0,
+        "POSITION_VALUATION_INCOMPLETE"
+    );
+}
+
 fn compare(m: &Manager) -> Value {
     let full = m.state();
     let checkpoint = m.checkpoint().unwrap();

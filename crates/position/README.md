@@ -24,12 +24,14 @@ FundingEffect 除配置和来源外，还携带由 Position 原指令重放得�
 
 估值配置 schema 2 采用 MARK。value 依据原始开仓价成本、实际持仓、合约乘数推导未实现盈亏，作为线性永续持仓的权益贡献；同一检查点历史可重建 ValuationEffect。
 
+[`Manager::cash_position_values`](src/valuation.rs) 从当前现金持仓和完整估值意图读取每个非零持仓的标记市值。它沿用 `value` 的检查点、价格来源及完整性校验和所属货币舍入，返回 `CashPositionValue`，缺失或过期标记及非现金模式返回错误。调用方负责核实估值已在指定运行切点入账。
+
 Manager::new / apply 接收配置及规范输入并返回 Outcome；state 输出整体状态，account / cluster / reservation 查询对应投影，估值入口返回 ValuationEffect；预留与恢复能力通过 Manager 方法暴露。Status / Error 描述状态与失败。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
-pub use valuation::ValuationEffect;
+pub use valuation::{CashPositionValue, ValuationEffect};
 pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest};
 ```

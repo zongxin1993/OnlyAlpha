@@ -1,7 +1,7 @@
 use super::{
     AttributionCoverage, AttributionCut, AttributionFlowEvidence, AttributionFlowKind,
     AttributionHoldingsInput, AttributionPeriod, AttributionPortfolioEvidence,
-    AttributionPortfolioScope, PreparedSide, prepare_holdings, publish_ratio,
+    AttributionPortfolioScope, AttributionPublication, PreparedSide, prepare_holdings,
     validate_initial_visibility,
 };
 use crate::{
@@ -182,6 +182,22 @@ pub struct HoldingsAttributionReport {
 pub fn analyze_holdings_attribution(
     request: &HoldingsAttributionRequest<'_>,
 ) -> Result<HoldingsAttributionReport, AnalyticsError> {
+    analyze_holdings(request, AttributionPublication::Strict)
+}
+
+/// Publish independently calculable holdings and industry metrics when an
+/// individual output exceeds the publication bound. Input validation and
+/// other numerical errors are the same as in `analyze_holdings_attribution`.
+pub fn analyze_holdings_attribution_partial(
+    request: &HoldingsAttributionRequest<'_>,
+) -> Result<HoldingsAttributionReport, AnalyticsError> {
+    analyze_holdings(request, AttributionPublication::Partial)
+}
+
+fn analyze_holdings(
+    request: &HoldingsAttributionRequest<'_>,
+    publication: AttributionPublication,
+) -> Result<HoldingsAttributionReport, AnalyticsError> {
     let input = &request.holdings;
     let period = &input.period;
     let scope = &input.portfolio.scope;
@@ -200,7 +216,7 @@ pub fn analyze_holdings_attribution(
     if let Some(flows) = &request.external_flows {
         flows.validate_size()?;
     }
-    let (portfolio, benchmark) = prepare_holdings(input)?;
+    let (portfolio, benchmark) = prepare_holdings(input, publication)?;
     let flow_status = request
         .external_flows
         .as_ref()
@@ -313,7 +329,7 @@ fn publish_side(
         ));
     }
     match numerator {
-        Some(numerator) => publish_ratio(numerator, &side.total),
+        Some(numerator) => side.publish_ratio(numerator, &side.total),
         None => Ok(Metric::Unavailable(
             UnavailableReason::MissingAttributionReturn,
         )),
@@ -426,7 +442,7 @@ fn actual_return_bridge(
                 .map(|fees| difference - fees)
         });
     let publish = |value: Result<BigDecimal, UnavailableReason>| match value {
-        Ok(amount) => publish_ratio(&amount, &portfolio.total),
+        Ok(amount) => portfolio.publish_ratio(&amount, &portfolio.total),
         Err(reason) => Ok(Metric::Unavailable(reason)),
     };
     Ok(ActualReturnBridge {
@@ -765,7 +781,7 @@ fn relative_contribution(
         ));
     }
     match (portfolio_numerator, benchmark_numerator) {
-        (Some(p), Some(b)) => publish_ratio(
+        (Some(p), Some(b)) => portfolio.publish_ratio(
             &(p * &benchmark.total - b * &portfolio.total),
             &(&portfolio.total * &benchmark.total),
         ),
@@ -789,12 +805,12 @@ fn brinson_fachler(
     let zero = BigDecimal::default();
     let one = BigDecimal::from(1_u8);
     if pg.market_value == zero && bg.market_value == zero {
-        let zero = publish_ratio(&zero, &one)?;
+        let zero = portfolio.publish_ratio(&zero, &one)?;
         return Ok((zero.clone(), zero));
     }
     let missing = Metric::Unavailable(UnavailableReason::MissingAttributionReturn);
     let selection_if_no_holding = (pg.market_value == zero)
-        .then(|| publish_ratio(&zero, &one))
+        .then(|| portfolio.publish_ratio(&zero, &one))
         .transpose()?;
     let reference = if bg.market_value == zero {
         reference.map(|rate| (rate, &one))
@@ -810,7 +826,7 @@ fn brinson_fachler(
     // Keep r_Bg and all weights as fractions until publication.
     let selection = match (selection_if_no_holding, &pg.numerator) {
         (Some(zero), _) => zero,
-        (None, Some(p)) => publish_ratio(
+        (None, Some(p)) => portfolio.publish_ratio(
             &(p * rbg_d - &pg.market_value * rbg_n),
             &(&portfolio.total * rbg_d),
         )?,
@@ -820,7 +836,7 @@ fn brinson_fachler(
         Some(b) => {
             let weight = &pg.market_value * &benchmark.total - &bg.market_value * &portfolio.total;
             let relative_return = rbg_n * &benchmark.total - b * rbg_d;
-            publish_ratio(
+            portfolio.publish_ratio(
                 &(weight * relative_return),
                 &(&portfolio.total * &benchmark.total * rbg_d * &benchmark.total),
             )?

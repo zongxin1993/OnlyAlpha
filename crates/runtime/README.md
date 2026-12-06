@@ -136,6 +136,8 @@ let slice = report.slice_view(0, 0)?;
 
 该入口接受一个标的和一个策略资金簇。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 通过公共 `verify_callback_backtest` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
 
+单期归因可用 [BacktestAttributionSelection](src/trading/backtest/attribution.rs) 指定两个样本内的 MarketInput 身份，并调用 [finish_with_attribution](src/trading/backtest/callback.rs)。完成验证按精确收盘事件保留两端 owner 状态和窗口内已应用费用。已完成结果的 `attribution_window()` 提供只读投影，读取时无需再执行策略。投影用于尚未发布的库级回测结果。
+
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
 **内存会话（[src/session.rs](src/session.rs)）**：[`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供有限作业的内存边界。配置使用真实 Components 校验，绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前 typed owner，按输入身份核对重复和冲突；事件须按序 `acknowledge`，未 drain、失败、未满足经济结束条件均不能 `finish`。普通资金／风控拒绝保留未变化的经济状态；其他异常使会话失效。

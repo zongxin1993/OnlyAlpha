@@ -102,6 +102,7 @@ pub enum UnavailableReason {
     MissingAttributionFee,
     MissingAttributionExposure,
     MissingAttributionFactorReturn,
+    AttributionOutputOutOfRange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

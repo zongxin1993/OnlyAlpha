@@ -4,9 +4,17 @@ use onlyalpha_domain::{base::OnlyDomainModel, time::OnlyTimestamp};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+#[path = "attribution.rs"]
+mod attribution;
+pub use attribution::{
+    AttributionOwnerCut, AttributionOwnerFee, AttributionOwnerLedger, AttributionOwnerPosition,
+    AttributionOwnerWindow,
+};
+
 /// Actual in-process advancement; a passive observation grants no durable authority.
 #[derive(Clone, Debug)]
 pub struct WorkingStep {
+    seal: Arc<()>,
     sequence: u64,
     input: Arc<Value>,
     payload_fingerprint: String,
@@ -288,6 +296,7 @@ impl WorkingState {
             );
         }
         Ok(WorkingStep {
+            seal: Arc::clone(&self.seal),
             sequence,
             input,
             payload_fingerprint,
@@ -342,6 +351,38 @@ impl WorkingState {
         initial_ns: i64,
         final_ns: i64,
     ) -> Result<CompletedWorkingState, Error> {
+        self.finish_inner(inputs, binding, initial_ns, final_ns, None)
+            .map(|(completed, _)| completed)
+    }
+
+    /// Complete the same economic checks and extract the selected owner
+    /// observations from this working replay. Runtime verifies the driver,
+    /// source pins and bar phases before publishing an in-process read.
+    pub fn finish_with_attribution(
+        self,
+        inputs: &[Value],
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+        start: AttributionOwnerCut,
+        end: AttributionOwnerCut,
+    ) -> Result<(CompletedWorkingState, AttributionOwnerWindow), Error> {
+        self.finish_inner(inputs, binding, initial_ns, final_ns, Some((start, end)))
+            .and_then(|(completed, window)| {
+                window
+                    .map(|window| (completed, window))
+                    .ok_or_else(|| err("ATTRIBUTION_OWNER_PREFIX"))
+            })
+    }
+
+    fn finish_inner(
+        self,
+        inputs: &[Value],
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+        cuts: Option<(AttributionOwnerCut, AttributionOwnerCut)>,
+    ) -> Result<(CompletedWorkingState, Option<AttributionOwnerWindow>), Error> {
         self.ready()?;
         fp(&binding["kernel_artifact"])?;
         fp(&binding["input_pin"])?;
@@ -353,6 +394,9 @@ impl WorkingState {
             || self.owners.meta["inputs"].as_object().map(|m| m.len()) != Some(inputs.len())
         {
             return Err(err("MEMORY_COMPLETION_PREFIX"));
+        }
+        if let Some((start, end)) = &cuts {
+            self.check_attribution_cuts(binding, start, end)?;
         }
         let mut fee = boundary(onlyalpha_fee::Manager::new(
             self.owners.meta["fee_authority"]["config"].clone(),
@@ -415,6 +459,11 @@ impl WorkingState {
         let manifest = json!({"schema_version":1,"configuration":hash(&self.owners.config),"kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],"initial_time":initial.to_record(),"final_time":final_time.to_record(),"inputs":inputs.iter().map(hash).collect::<Vec<_>>()});
         let performance = boundary(self.owners.account.performance(&initial))?.record();
         let equity_points = equity_points(inputs, &performance)?;
+        let window = cuts
+            .map(|(start, end)| {
+                attribution::owner_window(start, end, &facts, &expected, &owners[2], &owners[3])
+            })
+            .transpose()?;
         let result = self
             .owners
             .assemble_transcript(
@@ -432,12 +481,13 @@ impl WorkingState {
         if result["run"]["status"] != "COMPLETED" {
             return Err(err("MEMORY_ECONOMIC_COMPLETION_REFUSED"));
         }
-        Ok(CompletedWorkingState {
+        let completed = CompletedWorkingState {
             state: self.owners.state_data(),
             result,
             account_checkpoint: boundary(self.owners.account.checkpoint_record())?.0,
             equity_points,
-        })
+        };
+        Ok((completed, window))
     }
 }
 // Project the Account owner's actual complete timeline once. This is the same

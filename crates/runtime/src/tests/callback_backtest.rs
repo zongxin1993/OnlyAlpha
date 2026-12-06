@@ -1,9 +1,15 @@
 use super::{
-    BacktestRequest, CompletedCallbackBacktest, ExecutionBinding, FrozenReplay, Inputs,
-    MarketInput, NextOpenPolicy, Source, finite_playback::fixture, single_instrument_input_binding,
+    BacktestAttributionSelection, BacktestRequest, CompletedCallbackBacktest, ExecutionBinding,
+    FrozenReplay, Inputs, MarketInput, NextOpenPolicy, Source, finite_playback::fixture,
+    single_instrument_input_binding,
 };
 use crate::{OnlyAlphaRuntime, RunBinding, TradingRunError, trading::callback::FrozenFactor};
-use onlyalpha_domain::{base::OnlyDomainModel, calendar::OnlyTradingCalendar, market::OnlyBar};
+use onlyalpha_domain::{
+    base::OnlyDomainModel,
+    calendar::OnlyTradingCalendar,
+    market::OnlyBar,
+    value::{OnlyPrice, OnlyQuantity},
+};
 use onlyalpha_execution::Error;
 use onlyalpha_strategy::{
     callback::{
@@ -13,11 +19,13 @@ use onlyalpha_strategy::{
     definition::{FactorBinding, StrategyDefinition},
 };
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Strategy {
     definition: StrategyDefinition,
     execution: String,
     fail: bool,
+    calls: AtomicUsize,
 }
 
 impl CallbackStrategy for Strategy {
@@ -29,16 +37,23 @@ impl CallbackStrategy for Strategy {
     }
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         if self.fail {
             return Err(StrategyError::Callback("test callback failure".into()));
         }
         let Some(price) = ctx.factors.get("close")? else {
             return InstrumentDecision::hold("close unavailable");
         };
-        let Some((_, quantity)) = [("2", "2"), ("3", "5"), ("4", "1"), ("5", "0")]
-            .into_iter()
-            .find(|(close, _)| *price == close.parse().unwrap())
-        else {
+        let Some((_, quantity)) = [
+            ("2", "2"),
+            ("3", "5"),
+            ("4", "1"),
+            ("5", "0"),
+            ("99", "6"),
+            ("100", "7"),
+        ]
+        .into_iter()
+        .find(|(close, _)| *price == close.parse().unwrap()) else {
             return InstrumentDecision::hold("no target");
         };
         InstrumentDecision::target_quantity(quantity.parse().unwrap(), "test target")
@@ -53,17 +68,28 @@ struct Case {
     fixture: fixture::Fixture,
     strategy: Strategy,
     factors: Vec<FrozenFactor>,
+    attribution_economics: bool,
 }
 
 impl Case {
     fn new(prices: &[&str], cash: &str, late: bool) -> Self {
+        Self::with_economics(prices, cash, late, false)
+    }
+
+    fn with_economics(
+        prices: &[&str],
+        cash: &str,
+        late: bool,
+        attribution_economics: bool,
+    ) -> Self {
         let mut fixture = fixture::parts(cash, false, prices);
         let source = fixture.inputs.records()[0].source().to_owned();
         let rows = fixture
             .inputs
             .records()
             .iter()
-            .map(|input| {
+            .enumerate()
+            .map(|(index, input)| {
                 let mut bar = input.bar().to_record();
                 if !late {
                     bar["ts_init"] = bar["ts_event"].clone();
@@ -79,6 +105,10 @@ impl Case {
                         .unwrap()
                         .to_string()
                     );
+                }
+                if attribution_economics && index == 3 {
+                    bar["open"]["value"] = json!("100.00");
+                    bar["low"]["value"] = json!("100.00");
                 }
                 MarketInput::new(
                     &source,
@@ -132,6 +162,7 @@ impl Case {
             definition,
             execution: "d".repeat(64),
             fail: false,
+            calls: AtomicUsize::new(0),
         };
         let source = Source::new(
             &source,
@@ -144,12 +175,17 @@ impl Case {
         .unwrap();
         fixture.inputs = Inputs::new(vec![source], rows).unwrap();
         let spec = &mut fixture.spec;
+        let resolver = if attribution_economics {
+            AttributionPolicy::binding_for(&fixture.policy)
+        } else {
+            fixture.policy.binding()
+        };
         let execution = ExecutionBinding::new(
             &spec.configuration,
             &spec.policy_settings,
             spec.initial_ns,
             &spec.cluster,
-            &fixture.policy.binding(),
+            &resolver,
             &fixture.venue,
             &fixture.panel,
         )
@@ -171,6 +207,7 @@ impl Case {
             fixture,
             strategy,
             factors,
+            attribution_economics,
         }
     }
 
@@ -188,10 +225,15 @@ impl Case {
     }
 
     fn policy(&self) -> Box<dyn NextOpenPolicy> {
-        Box::new(fixture::Policy {
+        let policy = fixture::Policy {
             cfg: self.fixture.policy.cfg.clone(),
             denied: false,
-        })
+        };
+        if self.attribution_economics {
+            Box::new(AttributionPolicy(policy))
+        } else {
+            Box::new(policy)
+        }
     }
 
     fn run(&self) -> CompletedCallbackBacktest {
@@ -209,6 +251,68 @@ impl Case {
             .backtest_callback(self.request(), self.policy())
             .err()
             .unwrap()
+    }
+
+    fn run_with_attribution(
+        &self,
+        selection: BacktestAttributionSelection,
+    ) -> Result<CompletedCallbackBacktest, Error> {
+        let mut task = OnlyAlphaRuntime::new()?.backtest_callback(self.request(), self.policy())?;
+        task.run(|_, _| Ok(()))
+            .map_err(|error| Error(error.to_string()))?;
+        task.finish_with_attribution(selection)
+    }
+
+    fn select(&self, start: usize, end: usize) -> BacktestAttributionSelection {
+        let inputs = self.fixture.inputs.records();
+        BacktestAttributionSelection::new(inputs[start].identity(), inputs[end].identity()).unwrap()
+    }
+}
+
+struct AttributionPolicy(fixture::Policy);
+
+impl AttributionPolicy {
+    fn binding_for(base: &fixture::Policy) -> Value {
+        let mut binding = base.binding();
+        binding["kind"] = json!("CONTROLLED_ATTRIBUTION_FEE");
+        binding["charge"] = json!("5.00");
+        binding
+    }
+}
+
+impl NextOpenPolicy for AttributionPolicy {
+    fn binding(&self) -> Value {
+        Self::binding_for(&self.0)
+    }
+
+    fn analytical_entry_quote(
+        &self,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        context: &Value,
+    ) -> Result<Value, Error> {
+        let mut quote = self.0.analytical_entry_quote(price, quantity, context)?;
+        quote["charges"]["amount"] = json!("5.00");
+        quote["policy_fingerprint"] = json!(super::hash(&self.binding()));
+        Ok(quote)
+    }
+
+    fn admission(&self, order: &Value, price: &OnlyPrice, context: &Value) -> Result<Value, Error> {
+        let mut admission = self.0.admission(order, price, context)?;
+        admission["fee_budget"] = json!("5.00");
+        Ok(admission)
+    }
+
+    fn fill(
+        &self,
+        order: &Value,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        context: &Value,
+    ) -> Result<Value, Error> {
+        let mut fill = self.0.fill(order, price, quantity, context)?;
+        fill["charge_target"] = json!("5.00");
+        Ok(fill)
     }
 }
 
@@ -274,9 +378,115 @@ fn finite_callback_replays_exact_targets_original_open_fills_and_ending_state() 
         definition: StrategyDefinition::from_record(&strategy).unwrap(),
         execution: case.strategy.execution.clone(),
         fail: false,
+        calls: AtomicUsize::new(0),
     };
     changed.strategy = &strategy;
     assert!(run.verify(&changed, &*case.policy()).is_err());
+}
+
+#[test]
+fn attribution_replays_selected_closes_and_includes_the_following_open_at_the_same_instant() {
+    let case = Case::with_economics(
+        &["98.00", "99.00", "100.00", "110.00", "120.00"],
+        "1005.00",
+        false,
+        true,
+    );
+    let selection = case.select(2, 3);
+    let completed = case.run_with_attribution(selection.clone()).unwrap();
+    let calls = case.strategy.calls.load(Ordering::Relaxed);
+    let evidence = completed.attribution_window().unwrap();
+    let start = evidence.start();
+    let end = evidence.end();
+    assert_eq!(start.owner().equity(), &"1000".parse().unwrap());
+    assert_eq!(start.owner().cash(), &"400".parse().unwrap());
+    assert_eq!(
+        start.owner().positions()[0].market_value,
+        "600".parse().unwrap()
+    );
+    assert_eq!(end.owner().equity(), &"1065".parse().unwrap());
+    assert_eq!(
+        end.owner().positions()[0].market_value,
+        "770".parse().unwrap()
+    );
+    assert_eq!(end.owner().ledger().equity, "1065".parse().unwrap());
+    assert_eq!(
+        start.market_identity(),
+        case.fixture.inputs.records()[2].identity()
+    );
+    assert_eq!(
+        end.market_identity(),
+        case.fixture.inputs.records()[3].identity()
+    );
+    let [fee] = evidence.fees() else {
+        panic!("expected exactly one fee in the window")
+    };
+    assert_eq!(fee.owner().charges, "5".parse().unwrap());
+    assert_eq!(fee.owner().rebates, "0".parse().unwrap());
+    assert_eq!(fee.time_nanos(), start.time_nanos());
+    assert!(fee.event_ordinal() > start.event_ordinal());
+    assert!(fee.event_ordinal() < end.event_ordinal());
+    assert!(evidence.account_no_external_flows());
+    assert!(evidence.ledger_no_capital_flows());
+    assert!(evidence.end_reconciliation_source().is_none());
+    assert_eq!(calls, case.strategy.calls.load(Ordering::Relaxed));
+
+    let rebuilt = case.run_with_attribution(selection).unwrap();
+    let again = rebuilt.attribution_window().unwrap();
+    assert_eq!(evidence.run_fingerprint(), again.run_fingerprint());
+    assert_eq!(start.identity(), again.start().identity());
+    assert_eq!(end.identity(), again.end().identity());
+    assert_eq!(
+        fee.owner().fee_instruction,
+        again.fees()[0].owner().fee_instruction
+    );
+    assert_eq!(
+        completed.session().economic_result(),
+        rebuilt.session().economic_result()
+    );
+    assert_eq!(
+        completed.session().economic_result(),
+        case.run().session().economic_result()
+    );
+}
+
+#[test]
+fn attribution_distinguishes_cash_only_closes_and_refuses_foreign_or_unusable_selectors() {
+    let case = Case::new(&["9.00", "10.00", "11.00", "12.00"], "100.00", false);
+    let completed = case.run_with_attribution(case.select(1, 3)).unwrap();
+    let evidence = completed.attribution_window().unwrap();
+    assert_ne!(evidence.start().identity(), evidence.end().identity());
+    assert_eq!(evidence.start().owner().execution_prefix(), 0);
+    assert_eq!(evidence.end().owner().execution_prefix(), 0);
+    assert!(evidence.start().owner().positions().is_empty());
+    assert_eq!(evidence.start().owner().cash(), &"100".parse().unwrap());
+    assert!(evidence.start().owner().valuation_source_ref().is_none());
+    assert!(evidence.fees().is_empty());
+    assert!(evidence.end_reconciliation_source().is_some());
+    assert!(case.run().attribution_window().is_none());
+
+    for (selection, reason) in [
+        (case.select(0, 2), "BACKTEST_REPLAY_ATTRIBUTION_START_CLOSE"),
+        (case.select(3, 1), "BACKTEST_REPLAY_ATTRIBUTION_CLOSE_ORDER"),
+        (
+            BacktestAttributionSelection::new(
+                "7".repeat(64),
+                case.fixture.inputs.records()[2].identity(),
+            )
+            .unwrap(),
+            "BACKTEST_REPLAY_ATTRIBUTION_START_CLOSE",
+        ),
+    ] {
+        assert_eq!(
+            case.run_with_attribution(selection).err().unwrap().0,
+            reason
+        );
+    }
+    let task = OnlyAlphaRuntime::new()
+        .unwrap()
+        .backtest_callback(case.request(), case.policy())
+        .unwrap();
+    assert!(task.finish_with_attribution(case.select(1, 2)).is_err());
 }
 
 #[test]

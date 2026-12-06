@@ -188,6 +188,10 @@ fn weights_one_shared_frozen_model_and_reconciles_all_three_returns() {
     let original = fixture();
     let holdings = original.holdings();
     let report = analyze_factor_attribution(&original.input(&holdings)).unwrap();
+    assert_eq!(
+        analyze_factor_attribution_partial(&original.input(&holdings)).unwrap(),
+        report
+    );
     assert_eq!(report.calculation_version, FACTOR_ATTRIBUTION_VERSION);
     assert_eq!(report.period, &original.period);
     assert_eq!(report.model, &original.model);
@@ -213,6 +217,29 @@ fn weights_one_shared_frozen_model_and_reconciles_all_three_returns() {
     let holdings = permuted.holdings();
     let same = analyze_factor_attribution(&permuted.input(&holdings)).unwrap();
     assert_eq!(report, same);
+}
+
+#[test]
+fn partial_factor_output_preserves_exposures_when_benchmark_cash_return_is_out_of_range() {
+    let original = fixture();
+    let mut holdings = original.holdings();
+    let benchmark = holdings.benchmark.as_mut().unwrap();
+    benchmark.cash_return.as_mut().unwrap().value = decimal("1e17");
+    let input = original.input(&holdings);
+    assert_eq!(
+        analyze_factor_attribution(&input).unwrap_err(),
+        AnalyticsError::Numeric("decimal outside output range")
+    );
+    let report = analyze_factor_attribution_partial(&input).unwrap();
+    let out_of_range = Metric::Unavailable(UnavailableReason::AttributionOutputOutOfRange);
+    assert_amounts(&report.rows[0].exposure, "1.05", "0.7", "0.35");
+    assert_amounts(&report.rows[0].contribution, "0.021", "0.014", "0.007");
+    assert_eq!(report.static_return.portfolio, available("0.019"));
+    assert_eq!(report.static_return.benchmark, out_of_range);
+    assert_eq!(report.static_return.active, out_of_range);
+    assert_eq!(report.model_residual.portfolio, available("-0.002"));
+    assert_eq!(report.model_residual.benchmark, out_of_range);
+    assert_eq!(report.model_residual.active, out_of_range);
 }
 
 #[test]

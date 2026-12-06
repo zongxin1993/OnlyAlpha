@@ -247,6 +247,10 @@ fn brinson_fachler_uses_two_effects_distinct_from_direct_group_excess() {
     let sample = Sample::new();
     let report = analyze_holdings_attribution(&sample.request()).unwrap();
     assert_eq!(
+        analyze_holdings_attribution_partial(&sample.request()).unwrap(),
+        report
+    );
+    assert_eq!(
         report.benchmark.as_ref().unwrap().holdings_return,
         value(".026")
     );
@@ -264,6 +268,38 @@ fn brinson_fachler_uses_two_effects_distinct_from_direct_group_excess() {
     let cash = industry_row(report, &IndustryGroup::Cash);
     assert_eq!(cash.allocation, value("0"));
     assert_eq!(cash.selection, value("0"));
+}
+
+#[test]
+fn partial_industry_output_preserves_independent_groups_and_direct_contributions() {
+    let mut sample = Sample::new();
+    sample.classifications[0].industry = "Fund only".into();
+    let fund_only = IndustryGroup::Industry("Fund only".into());
+    let reference = [IndustryBenchmarkReturn {
+        evidence: evidence(&sample.benchmark, "independent-fund-only-mean"),
+        taxonomy: "taxonomy".into(),
+        version: "v1".into(),
+        group: fund_only.clone(),
+        value: decimal("1e17"),
+    }];
+    let mut request = sample.request();
+    request.industry.as_mut().unwrap().off_benchmark_returns = &reference;
+    assert_eq!(
+        analyze_holdings_attribution(&request).unwrap_err(),
+        AnalyticsError::Numeric("decimal outside output range")
+    );
+    let report = analyze_holdings_attribution_partial(&request).unwrap();
+    let report = industry(&report);
+    let out_of_range = Metric::Unavailable(UnavailableReason::AttributionOutputOutOfRange);
+    let group = industry_row(report, &fund_only);
+    assert_eq!(group.active_contribution, value(".06"));
+    assert_eq!(group.allocation, out_of_range);
+    assert_eq!(group.selection, out_of_range);
+    let other = industry_row(report, &IndustryGroup::Industry("Other".into()));
+    assert_eq!(other.allocation, value(".0066"));
+    assert_eq!(other.selection, value("-.003"));
+    assert_eq!(report.active_return, value(".021"));
+    assert_eq!(report.brinson_fachler_total, out_of_range);
 }
 
 #[test]

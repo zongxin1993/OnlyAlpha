@@ -1,7 +1,7 @@
 use super::{
     AttributionAssetReturn, AttributionCashReturn, AttributionCoverage, AttributionCut,
     AttributionHoldings, AttributionHoldingsInput, AttributionPeriod, AttributionPortfolioScope,
-    PreparedSide, prepare_holdings, publish_ratio, validate_initial_visibility,
+    AttributionPublication, PreparedSide, prepare_holdings, validate_initial_visibility,
 };
 use crate::{
     AnalyticsError, CycleEventKey, Metric, UnavailableReason,
@@ -148,8 +148,8 @@ impl Numerators {
     ) -> Result<FactorAttributionAmounts, AnalyticsError> {
         let (benchmark, active) = match self.benchmark.as_ref().zip(benchmark) {
             Some((value, side)) => (
-                publish_numerator(value, &side.total)?,
-                publish_difference(&self.portfolio, &portfolio.total, value, &side.total)?,
+                publish_numerator(value, side)?,
+                publish_difference(&self.portfolio, portfolio, value, side)?,
             ),
             None => (
                 Metric::Unavailable(UnavailableReason::MissingAttributionBenchmark),
@@ -157,7 +157,7 @@ impl Numerators {
             ),
         };
         Ok(FactorAttributionAmounts {
-            portfolio: publish_numerator(&self.portfolio, &portfolio.total)?,
+            portfolio: publish_numerator(&self.portfolio, portfolio)?,
             benchmark,
             active,
         })
@@ -170,9 +170,25 @@ impl Numerators {
 pub fn analyze_factor_attribution<'a>(
     input: &FactorAttributionInput<'a>,
 ) -> Result<FactorAttributionReport<'a>, AnalyticsError> {
+    analyze_factors(input, AttributionPublication::Strict)
+}
+
+/// Publish independently calculable model metrics when an individual output
+/// exceeds the publication bound. Input validation and other numerical errors
+/// are the same as in `analyze_factor_attribution`.
+pub fn analyze_factor_attribution_partial<'a>(
+    input: &FactorAttributionInput<'a>,
+) -> Result<FactorAttributionReport<'a>, AnalyticsError> {
+    analyze_factors(input, AttributionPublication::Partial)
+}
+
+fn analyze_factors<'a>(
+    input: &FactorAttributionInput<'a>,
+    publication: AttributionPublication,
+) -> Result<FactorAttributionReport<'a>, AnalyticsError> {
     validate_sizes(input)?;
     validate_model(input.model, &input.holdings.period)?;
-    let (portfolio, benchmark) = prepare_holdings(input.holdings)?;
+    let (portfolio, benchmark) = prepare_holdings(input.holdings, publication)?;
     let benchmark = benchmark.as_ref();
     let mut factors = BTreeMap::new();
     for factor in input.factors {
@@ -434,22 +450,24 @@ fn residual(holdings: &Numerator, contribution: &Numerator) -> Numerator {
 
 fn publish_numerator(
     numerator: &Numerator,
-    total: &BigDecimal,
+    side: &PreparedSide,
 ) -> Result<Metric<OnlyDecimal>, AnalyticsError> {
     match numerator {
-        Ok(value) => publish_ratio(value, total),
+        Ok(value) => side.publish_ratio(value, &side.total),
         Err(reason) => Ok(Metric::Unavailable(*reason)),
     }
 }
 
 fn publish_difference(
     portfolio: &Numerator,
-    portfolio_total: &BigDecimal,
+    portfolio_side: &PreparedSide,
     benchmark: &Numerator,
-    benchmark_total: &BigDecimal,
+    benchmark_side: &PreparedSide,
 ) -> Result<Metric<OnlyDecimal>, AnalyticsError> {
+    let portfolio_total = &portfolio_side.total;
+    let benchmark_total = &benchmark_side.total;
     match (portfolio, benchmark) {
-        (Ok(portfolio), Ok(benchmark)) => publish_ratio(
+        (Ok(portfolio), Ok(benchmark)) => portfolio_side.publish_ratio(
             &(portfolio * benchmark_total - benchmark * portfolio_total),
             &(portfolio_total * benchmark_total),
         ),

@@ -1,0 +1,21 @@
+[package]
+name = "onlyalpha-backtest-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+onlyalpha-analytics = { path = "../analytics" }
+onlyalpha-domain = { path = "../domain" }
+onlyalpha-execution = { path = "../execution" }
+onlyalpha-runtime = { path = "../runtime" }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+
+[dev-dependencies]
+onlyalpha-broker = { path = "../broker" }
+onlyalpha-broker-virtual = { path = "../broker-virtual" }
+onlyalpha-strategy = { path = "../strategy" }
