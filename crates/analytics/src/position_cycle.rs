@@ -1,10 +1,8 @@
-use crate::{AnalyticsError, numeric::adjusted_exponent};
+use crate::{AnalyticsError, numeric::bounded_amount};
 use bigdecimal::BigDecimal;
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, numeric::OnlyDecimal, value::OnlyCurrency};
 
 const MAX_REFERENCE_BYTES: usize = 256;
-const MAX_AMOUNT_INTEGER_DIGITS: i64 = 28;
-const MAX_AMOUNT_SCALE: i64 = 64;
 
 /// One event in a common ordering verified by the caller. The sequence
 /// distinguishes events at the same instant across the supplied sources.
@@ -79,19 +77,7 @@ pub(crate) fn validate_reference(value: &str, reason: &'static str) -> Result<()
 }
 
 pub(crate) fn bounded_position_amount(value: &OnlyDecimal) -> Result<BigDecimal, AnalyticsError> {
-    // Bound the expansion before parsing, then check the separate magnitude limit.
-    value
-        .to_bounded_plain_string(
-            (MAX_AMOUNT_INTEGER_DIGITS + MAX_AMOUNT_SCALE) as u64,
-            MAX_AMOUNT_SCALE,
-        )
-        .and_then(|value| value.parse().ok())
-        .filter(|value| {
-            adjusted_exponent(value).is_none_or(|exponent| exponent < MAX_AMOUNT_INTEGER_DIGITS)
-        })
-        .ok_or(AnalyticsError::InvalidInput(
-            "position cycle amount outside input range",
-        ))
+    bounded_amount(value, "position cycle amount outside input range")
 }
 
 #[cfg(test)]
