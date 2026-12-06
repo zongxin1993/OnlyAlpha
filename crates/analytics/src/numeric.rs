@@ -8,12 +8,31 @@ const OUTPUT_SCALE: i64 = 18;
 pub(crate) const MAX_OBSERVATIONS: usize = 100_000;
 const WORK_PRECISION: NonZeroU64 = NonZeroU64::new(28).unwrap();
 const ADJUSTED_LIMIT: i64 = 96;
+const MAX_AMOUNT_INTEGER_DIGITS: i64 = 28;
+const MAX_AMOUNT_SCALE: i64 = 64;
 
 pub(crate) fn bounded_input(value: &OnlyDecimal) -> Result<BigDecimal, AnalyticsError> {
     value
         .to_bounded_plain_string(WORK_PRECISION.get(), OUTPUT_SCALE)
         .and_then(|bounded| bounded.parse().ok())
         .ok_or(AnalyticsError::InvalidInput("decimal outside input range"))
+}
+
+pub(crate) fn bounded_amount(
+    value: &OnlyDecimal,
+    error: &'static str,
+) -> Result<BigDecimal, AnalyticsError> {
+    // Bound the expansion before parsing, then check the separate magnitude limit.
+    value
+        .to_bounded_plain_string(
+            (MAX_AMOUNT_INTEGER_DIGITS + MAX_AMOUNT_SCALE) as u64,
+            MAX_AMOUNT_SCALE,
+        )
+        .and_then(|value| value.parse().ok())
+        .filter(|value| {
+            adjusted_exponent(value).is_none_or(|exponent| exponent < MAX_AMOUNT_INTEGER_DIGITS)
+        })
+        .ok_or(AnalyticsError::InvalidInput(error))
 }
 
 pub(crate) fn adjusted_exponent(value: &BigDecimal) -> Option<i64> {
@@ -56,7 +75,7 @@ pub(crate) fn compound(
     )
 }
 
-fn domain(value: &BigDecimal) -> Result<OnlyDecimal, AnalyticsError> {
+pub(crate) fn domain(value: &BigDecimal) -> Result<OnlyDecimal, AnalyticsError> {
     value
         .to_string()
         .parse()

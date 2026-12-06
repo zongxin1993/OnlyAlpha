@@ -4,6 +4,7 @@ mod benchmark;
 mod cash_flows;
 mod drawdown;
 mod excursions;
+mod execution_costs;
 mod money_weighted;
 mod numeric;
 mod position_cycle;
@@ -25,6 +26,12 @@ pub use drawdown::{
 pub use excursions::{
     EXCURSION_CALCULATION_VERSION, ExcursionCoverage, ExcursionObservation, ExcursionPath,
     ExcursionPathMetadata, ExcursionReport, analyze_excursions,
+};
+pub use execution_costs::{
+    EXECUTION_COST_CALCULATION_VERSION, ExecutionCostCompletion, ExecutionCostFee,
+    ExecutionCostFill, ExecutionCostFillEvidence, ExecutionCostMetrics, ExecutionCostMode,
+    ExecutionCostOrder, ExecutionCostPrice, ExecutionCostPriceRole, ExecutionCostReport,
+    ExecutionCostRequest, ExecutionCostScope, ExecutionFillCoverage, analyze_execution_costs,
 };
 pub use numeric::equity_change_rate;
 pub use position_cycle::{CycleEventKey, PositionCycle, PositionCycleOwner, PositionCycleScope};
@@ -76,6 +83,12 @@ pub enum UnavailableReason {
     ResourceLimit,
     MissingTradePnl,
     MissingExcursionPath,
+    MissingFillCoverage,
+    MissingCompletion,
+    MissingDecisionPrice,
+    MissingExecutionReference,
+    MissingCutoffPrice,
+    MissingFeeEvidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
