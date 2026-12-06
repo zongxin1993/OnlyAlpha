@@ -12,6 +12,7 @@
 
 - [`analyze_backtest_attribution`](src/assembly.rs) 接收已验证的运行窗口、冻结取证请求和来源读取器，返回拥有型归因报告。当前窗口为单标的、单簇、单币种现金现货。缺基准时保留绝对结果，缺因子收益时保留已证暴露。正式策略对账要求端点具有原对账证据，报告按实际覆盖披露结果。
 - [`AttributionSourceReader`、`SourcePin` 和 `SourceSnapshot`](src/sources.rs) 定义按来源、修订、快照、摘要和统一报告截止的只读查询。读取器负责核验所属方原始内容及同刻相位证明，本库复核关联和实际内容摘要。请求中的引用是查询条件，事实凭证由所属读取器返回。模型暴露和实现收益使用同一模型生产方、模型和版本。标的收益为同币种简单总收益，现金收益由相应来源单独取证。
+- 装配方可用 [`SourceCutoff::validate_for`](src/sources.rs) 检查报告截止及独立核验过的同刻相位见证与所选区间的关联。
 - [`BacktestAttributionReport` 和 `AttributionView`](src/lib.rs) 暴露两端检查点、逐笔费项和各源状态。共同运行、账户、币种或切点错配拒绝请求。其余外部来源的问题记录在相应来源或视图中。资产、行业和因子单项指标超出 Analytics 发布范围时，以 `AttributionOutputOutOfRange` 明示，独立已证指标仍可取得。报告中分类、因子暴露和实现因子收益的可知事件取已核验的实际取得时点，原发布时间由冻结来源保留。
 
 ## 状态与生命周期
