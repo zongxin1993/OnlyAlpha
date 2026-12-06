@@ -1,5 +1,6 @@
 //! Deterministic calculations over caller-owned financial observations.
 
+mod attribution;
 mod benchmark;
 mod cash_flows;
 mod drawdown;
@@ -12,6 +13,7 @@ mod returns;
 mod tail_risk;
 mod trade_statistics;
 
+pub use attribution::*;
 pub use benchmark::{
     BENCHMARK_CALCULATION_VERSION, BenchmarkReport, BenchmarkSettings, analyze_benchmark,
 };
@@ -89,6 +91,17 @@ pub enum UnavailableReason {
     MissingExecutionReference,
     MissingCutoffPrice,
     MissingFeeEvidence,
+    MissingAttributionCoverage,
+    MissingAttributionEquity,
+    MissingAttributionFlowEvidence,
+    AttributionCapitalFlow,
+    MissingAttributionReconciliation,
+    MissingAttributionReturn,
+    MissingAttributionClassification,
+    MissingAttributionBenchmark,
+    MissingAttributionFee,
+    MissingAttributionExposure,
+    MissingAttributionFactorReturn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
