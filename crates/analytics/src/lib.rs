@@ -3,10 +3,13 @@
 mod benchmark;
 mod cash_flows;
 mod drawdown;
+mod excursions;
 mod money_weighted;
 mod numeric;
+mod position_cycle;
 mod returns;
 mod tail_risk;
+mod trade_statistics;
 
 pub use benchmark::{
     BENCHMARK_CALCULATION_VERSION, BenchmarkReport, BenchmarkSettings, analyze_benchmark,
@@ -19,13 +22,22 @@ pub use drawdown::{
     DRAWDOWN_CALCULATION_VERSION, DrawdownBasis, DrawdownInterval, DrawdownObservation,
     DrawdownReport, EquityPoint, analyze_equity,
 };
+pub use excursions::{
+    EXCURSION_CALCULATION_VERSION, ExcursionCoverage, ExcursionObservation, ExcursionPath,
+    ExcursionPathMetadata, ExcursionReport, analyze_excursions,
+};
 pub use numeric::equity_change_rate;
+pub use position_cycle::{CycleEventKey, PositionCycle, PositionCycleOwner, PositionCycleScope};
 pub use returns::{
     PerformanceReport, PeriodAxis, PeriodFrequency, PeriodReturn, RETURN_CALCULATION_VERSION,
     ReturnBasis, ReturnSeries, ReturnSeriesMetadata, ReturnSettings, analyze_returns,
 };
 pub use tail_risk::{
     TAIL_RISK_CALCULATION_VERSION, TailRiskReport, TailRiskSettings, analyze_tail_risk,
+};
+pub use trade_statistics::{
+    ClosedPositionCycle, HoldingPeriod, TRADE_STATISTICS_VERSION, TradeOutcomeCounts,
+    TradeStatisticsReport, TradeStatisticsSettings, analyze_closed_trades,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +74,8 @@ pub enum UnavailableReason {
     RootOutsideRange,
     NumericUncertain,
     ResourceLimit,
+    MissingTradePnl,
+    MissingExcursionPath,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

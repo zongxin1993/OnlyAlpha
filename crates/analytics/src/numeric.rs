@@ -63,18 +63,32 @@ fn domain(value: &BigDecimal) -> Result<OnlyDecimal, AnalyticsError> {
         .map_err(|_| AnalyticsError::Numeric("domain decimal conversion"))
 }
 
-pub(crate) fn divide(
+fn rounded_quotient(
     numerator: &BigDecimal,
     denominator: &BigDecimal,
 ) -> Result<BigDecimal, AnalyticsError> {
     let value = only_divide_rounded(&domain(numerator)?, &domain(denominator)?)
         .map_err(|_| AnalyticsError::Numeric("decimal division"))?;
-    work(
-        value
-            .to_string()
-            .parse()
-            .map_err(|_| AnalyticsError::Numeric("decimal conversion"))?,
-    )
+    value
+        .to_string()
+        .parse()
+        .map_err(|_| AnalyticsError::Numeric("decimal conversion"))
+}
+
+pub(crate) fn divide(
+    numerator: &BigDecimal,
+    denominator: &BigDecimal,
+) -> Result<BigDecimal, AnalyticsError> {
+    work(rounded_quotient(numerator, denominator)?)
+}
+
+/// Publish ratios of bounded amounts directly, including tiny values that
+/// round to zero without being used as an intermediate in another calculation.
+pub(crate) fn output_ratio(
+    numerator: &BigDecimal,
+    denominator: &BigDecimal,
+) -> Result<OnlyDecimal, AnalyticsError> {
+    output(rounded_quotient(numerator, denominator)?)
 }
 
 pub(crate) fn sqrt(value: &BigDecimal) -> Result<BigDecimal, AnalyticsError> {
