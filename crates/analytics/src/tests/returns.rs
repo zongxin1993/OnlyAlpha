@@ -235,7 +235,12 @@ fn rejects_large_work_or_outputs_and_values_with_excessive_scale() {
             "intermediate decimal outside work range"
         ))
     ));
-    for bad_axis in [vec![i128::MIN, i128::MAX], vec![0; MAX_OBSERVATIONS + 2]] {
+    for bad_axis in [
+        vec![i128::MIN, i128::MAX],
+        // The two individual intervals fit, but the full window does not.
+        vec![i128::MIN, -1, i128::MAX - 1],
+        vec![0; MAX_OBSERVATIONS + 2],
+    ] {
         let axis = PeriodAxis {
             boundaries: &bad_axis,
             frequency: PeriodFrequency::TradingSession,
