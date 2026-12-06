@@ -32,6 +32,46 @@ pub struct PeriodReturn {
     pub simple_return: OnlyDecimal,
 }
 
+/// Treatment of distributions in the supplied simple returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReturnBasis {
+    Price,
+    Total,
+}
+
+/// Caller-supplied identity and methodology of a frozen series.
+/// The caller verifies its source and its relationship to the observations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReturnSeriesMetadata {
+    pub series_id: String,
+    pub source_ref: String,
+    pub currency: OnlyCurrency,
+    pub basis: ReturnBasis,
+    pub cost_basis: String,
+}
+
+impl ReturnSeriesMetadata {
+    pub(crate) fn validate(&self) -> Result<(), AnalyticsError> {
+        for (value, reason) in [
+            (&self.series_id, "invalid return series identifier"),
+            (&self.source_ref, "invalid return series source reference"),
+            (&self.cost_basis, "invalid return series cost basis"),
+        ] {
+            if value.is_empty() || value.len() > 256 || value.trim() != value {
+                return Err(AnalyticsError::InvalidInput(reason));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ordered observations and their frozen-series description.
+#[derive(Clone, Copy, Debug)]
+pub struct ReturnSeries<'a> {
+    pub metadata: &'a ReturnSeriesMetadata,
+    pub observations: &'a [PeriodReturn],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReturnSettings {
     pub currency: OnlyCurrency,
@@ -66,82 +106,131 @@ fn duration(start: i128, end: i128) -> Result<u128, AnalyticsError> {
         ))
 }
 
+pub(crate) struct AlignedReturn {
+    pub(crate) index: usize,
+    pub(crate) value: BigDecimal,
+}
+
+pub(crate) struct ReturnGrid<'a> {
+    boundaries: &'a [i128],
+    step: Option<u128>,
+    pub(crate) window: Option<(i128, i128)>,
+    pub(crate) expected_periods: usize,
+    elapsed: u128,
+}
+
+impl<'a> ReturnGrid<'a> {
+    pub(crate) fn new(
+        axis: &PeriodAxis<'a>,
+        series_lengths: &[usize],
+    ) -> Result<Self, AnalyticsError> {
+        let boundaries = axis.boundaries;
+        let expected_periods = boundaries.len().saturating_sub(1);
+        if expected_periods > MAX_OBSERVATIONS
+            || series_lengths
+                .iter()
+                .any(|length| *length > MAX_OBSERVATIONS)
+        {
+            return Err(AnalyticsError::InvalidInput("too many return periods"));
+        }
+        let step = match axis.frequency {
+            PeriodFrequency::Fixed { nanos } if nanos > 0 => Some(nanos as u128),
+            PeriodFrequency::Fixed { .. } => {
+                return Err(AnalyticsError::InvalidInput("non-positive period step"));
+            }
+            _ => None,
+        };
+        let window = boundaries.first().copied().zip(boundaries.last().copied());
+        let elapsed = if expected_periods == 0 {
+            0
+        } else {
+            let (start, end) = window.expect("nonempty returns have boundaries");
+            duration(start, end)?
+        };
+        Ok(Self {
+            boundaries,
+            step,
+            window,
+            expected_periods,
+            elapsed,
+        })
+    }
+
+    pub(crate) fn validate_series(
+        &self,
+        observations: &[PeriodReturn],
+    ) -> Result<Vec<AlignedReturn>, AnalyticsError> {
+        let mut periods = observations.iter().peekable();
+        let mut validated = Vec::with_capacity(observations.len());
+        let total_loss = -BigDecimal::one();
+        for (index, interval) in self.boundaries.windows(2).enumerate() {
+            let length = duration(interval[0], interval[1])?;
+            if self.step.is_some_and(|expected| expected != length) {
+                return Err(AnalyticsError::InvalidInput(
+                    "period does not match fixed frequency",
+                ));
+            }
+            let Some(observation) = periods.peek() else {
+                continue;
+            };
+            if observation.start_nanos > interval[0] {
+                continue;
+            }
+            if observation.start_nanos != interval[0] || observation.end_nanos != interval[1] {
+                return Err(AnalyticsError::InvalidInput(
+                    "return does not match its period boundaries",
+                ));
+            }
+            let value = bounded_input(&periods.next().expect("peeked return").simple_return)?;
+            if value < total_loss || (value == total_loss && index + 1 != self.expected_periods) {
+                return Err(AnalyticsError::InvalidInput(
+                    "invalid return or nonterminal total loss",
+                ));
+            }
+            validated.push(AlignedReturn { index, value });
+        }
+        if periods.next().is_some() {
+            return Err(AnalyticsError::InvalidInput(
+                "duplicate, unordered or out-of-window return",
+            ));
+        }
+        Ok(validated)
+    }
+
+    pub(crate) fn sample_status(&self, sample_count: usize) -> Option<UnavailableReason> {
+        if self.expected_periods == 0 {
+            Some(UnavailableReason::EmptySample)
+        } else if sample_count != self.expected_periods {
+            Some(UnavailableReason::MissingPeriods)
+        } else {
+            None
+        }
+    }
+}
+
 /// Calculate investment performance for a complete sequence of comparable periods.
 pub fn analyze_returns(
     axis: PeriodAxis<'_>,
     observations: &[PeriodReturn],
     settings: &ReturnSettings,
 ) -> Result<PerformanceReport, AnalyticsError> {
+    let grid = ReturnGrid::new(&axis, &[observations.len()])?;
     let boundaries = axis.boundaries;
-    let count = boundaries.len().saturating_sub(1);
-    if count > MAX_OBSERVATIONS || observations.len() > MAX_OBSERVATIONS {
-        return Err(AnalyticsError::InvalidInput("too many return periods"));
-    }
-    let step = match axis.frequency {
-        PeriodFrequency::Fixed { nanos } if nanos > 0 => Some(nanos as u128),
-        PeriodFrequency::Fixed { .. } => {
-            return Err(AnalyticsError::InvalidInput("non-positive period step"));
-        }
-        _ => None,
-    };
-    let window = boundaries.first().copied().zip(boundaries.last().copied());
-    let elapsed = if count == 0 {
-        0
-    } else {
-        let (start, end) = window.expect("nonempty returns have boundaries");
-        duration(start, end)?
-    };
+    let count = grid.expected_periods;
     let risk_free = bounded_input(&settings.risk_free_per_period)?;
     let target = bounded_input(&settings.target_per_period)?;
-    let mut periods = observations.iter().peekable();
-    let mut validated = Vec::with_capacity(observations.len());
     let one = BigDecimal::one();
     if risk_free < -&one {
         return Err(AnalyticsError::InvalidInput(
             "risk-free return below total loss",
         ));
     }
-    for (index, interval) in boundaries.windows(2).enumerate() {
-        let length = duration(interval[0], interval[1])?;
-        if step.is_some_and(|expected| expected != length) {
-            return Err(AnalyticsError::InvalidInput(
-                "period does not match fixed frequency",
-            ));
-        }
-        let Some(observation) = periods.peek() else {
-            continue;
-        };
-        if observation.start_nanos > interval[0] {
-            continue;
-        }
-        if observation.start_nanos != interval[0] || observation.end_nanos != interval[1] {
-            return Err(AnalyticsError::InvalidInput(
-                "return does not match its period boundaries",
-            ));
-        }
-        let value = bounded_input(&periods.next().expect("peeked return").simple_return)?;
-        if value < -&one || (value == -&one && index + 1 != count) {
-            return Err(AnalyticsError::InvalidInput(
-                "invalid return or nonterminal total loss",
-            ));
-        }
-        validated.push(value);
-    }
-    if periods.next().is_some() {
-        return Err(AnalyticsError::InvalidInput(
-            "duplicate, unordered or out-of-window return",
-        ));
-    }
-    if count == 0 || validated.len() != count {
-        let reason = if count == 0 {
-            UnavailableReason::EmptySample
-        } else {
-            UnavailableReason::MissingPeriods
-        };
+    let validated = grid.validate_series(observations)?;
+    if let Some(reason) = grid.sample_status(validated.len()) {
         return Ok(PerformanceReport {
             calculation_version: RETURN_CALCULATION_VERSION,
             frequency: axis.frequency,
-            window,
+            window: grid.window,
             expected_periods: count,
             sample_count: validated.len(),
             settings: settings.clone(),
@@ -161,22 +250,23 @@ pub fn analyze_returns(
     let mut wealth = one.clone();
     let mut curve = Vec::with_capacity(count + 1);
     curve.push((boundaries[0], 0, wealth.clone()));
-    for (index, observation) in validated.iter().enumerate() {
-        wealth = compound(&wealth, &one + observation)?;
-        curve.push((boundaries[index + 1], (index + 1) as u64, wealth.clone()));
+    for observation in &validated {
+        let end_index = observation.index + 1;
+        wealth = compound(&wealth, &one + &observation.value)?;
+        curve.push((boundaries[end_index], end_index as u64, wealth.clone()));
     }
     let drawdown = worst_drawdown(curve)?;
     let depth = match &drawdown.depth {
         Metric::Value(value) if !value.numerator.is_zero() => Some(value),
         _ => None,
     };
-    let (cagr, calmar) = annual_metrics(&wealth, elapsed, depth)?;
+    let (cagr, calmar) = annual_metrics(&wealth, grid.elapsed, depth)?;
     let (sharpe, sortino, omega) =
         risk_adjusted(&validated, &risk_free, &target, settings.periods_per_year)?;
     Ok(PerformanceReport {
         calculation_version: RETURN_CALCULATION_VERSION,
         frequency: axis.frequency,
-        window,
+        window: grid.window,
         expected_periods: count,
         sample_count: count,
         settings: settings.clone(),
@@ -209,7 +299,7 @@ type Ratios = (
 );
 
 fn risk_adjusted(
-    returns: &[BigDecimal],
+    returns: &[AlignedReturn],
     risk_free: &BigDecimal,
     target: &BigDecimal,
     annual_periods: NonZeroU32,
@@ -219,7 +309,7 @@ fn risk_adjusted(
     let mut gains = BigDecimal::zero();
     let mut losses = BigDecimal::zero();
     let mut downside_squares = BigDecimal::zero();
-    for value in returns {
+    for AlignedReturn { value, .. } in returns {
         let excess = work(value - risk_free)?;
         sum = work(sum + &excess)?;
         squares = work(squares + work(&excess * &excess)?)?;
