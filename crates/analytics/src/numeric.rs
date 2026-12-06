@@ -110,6 +110,14 @@ pub(crate) fn output_ratio(
     output(rounded_quotient(numerator, denominator)?)
 }
 
+/// `None` indicates only that the rounded result is outside the output bound.
+pub(crate) fn checked_output_ratio(
+    numerator: &BigDecimal,
+    denominator: &BigDecimal,
+) -> Result<Option<OnlyDecimal>, AnalyticsError> {
+    checked_output(rounded_quotient(numerator, denominator)?)
+}
+
 pub(crate) fn sqrt(value: &BigDecimal) -> Result<BigDecimal, AnalyticsError> {
     let value =
         only_sqrt(&domain(value)?).map_err(|_| AnalyticsError::Numeric("decimal square root"))?;
@@ -158,13 +166,17 @@ fn equity_ratio(
 }
 
 pub(crate) fn output(value: BigDecimal) -> Result<OnlyDecimal, AnalyticsError> {
+    checked_output(value)?.ok_or(AnalyticsError::Numeric("decimal outside output range"))
+}
+
+fn checked_output(value: BigDecimal) -> Result<Option<OnlyDecimal>, AnalyticsError> {
     let rounded = value
         .with_scale_round(OUTPUT_SCALE, RoundingMode::HalfEven)
         .normalized();
     if adjusted_exponent(&rounded).is_some_and(|exponent| exponent >= 16) {
-        return Err(AnalyticsError::Numeric("decimal outside output range"));
+        return Ok(None);
     }
-    domain(&rounded)
+    domain(&rounded).map(Some)
 }
 
 /// Compute (equity - basis) / basis with a single half-even rounding to eight

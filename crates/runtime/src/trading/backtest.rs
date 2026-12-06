@@ -9,6 +9,11 @@ use crate::{OnlyAlphaRuntime, ResearchPanel, RunConfiguration};
 use onlyalpha_domain::time::OnlyTimestamp;
 use onlyalpha_domain::value::OnlyQuantity;
 
+mod attribution;
+pub use attribution::{
+    BacktestAttributionSelection, VerifiedBacktestAttribution, VerifiedBacktestAttributionCut,
+    VerifiedBacktestAttributionFee,
+};
 mod callback;
 mod finite;
 pub use callback::{

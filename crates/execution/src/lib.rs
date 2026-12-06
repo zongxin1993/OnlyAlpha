@@ -10,7 +10,9 @@ pub use components::Components;
 pub use model::{Error, Prepared, digest, input_id};
 pub use planning::AdmissionPreview;
 pub use working::{
-    CompletedWorkingState, MemoryAdmission, OriginalEvidence, WorkingState, WorkingStep,
+    AttributionOwnerCut, AttributionOwnerFee, AttributionOwnerLedger, AttributionOwnerPosition,
+    AttributionOwnerWindow, CompletedWorkingState, MemoryAdmission, OriginalEvidence, WorkingState,
+    WorkingStep,
 };
 mod coordinator;
 pub use coordinator::{CommitIntent, Record, Store, coordinate, pending_events, recover};

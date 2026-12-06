@@ -1,8 +1,16 @@
 //! Source-derived mark valuation. Position remains the only cost/quantity owner.
 use crate::{Manager, model::*};
 use bigdecimal::{RoundingMode, Zero};
+use onlyalpha_domain::{identifiers::OnlyInstrumentId, numeric::OnlyDecimal};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+/// The value of a nonzero cash position under a validated Position valuation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CashPositionValue {
+    pub instrument: OnlyInstrumentId,
+    pub market_value: OnlyDecimal,
+}
 
 /// Only a live Position owner or complete canonical replay can produce this value.
 /// The source checkpoint is evidence, not external producer authentication.
@@ -31,6 +39,37 @@ impl ValuationEffect {
 }
 impl Manager {
     pub fn value(&self, intent: &Value) -> Result<ValuationEffect, Error> {
+        let (checkpoint, mut market, cost) = self.mark_position_values(intent, None)?;
+        let (trades, _) = self.trade_lineage()?;
+        let unrealized = &market - &cost;
+        if self.config["schema_version"] == 2 {
+            market = unrealized
+                .with_scale_round(i64::from(self.currency.precision()), RoundingMode::HalfEven);
+        }
+        let result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"trades":trades,"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
+        Ok(ValuationEffect {
+            input: json!({"schema_version":1,"position":checkpoint.as_ref(),"intent":intent}),
+            result,
+        })
+    }
+
+    /// Read the marked value of each nonzero cash position using the same
+    /// complete mark validation and per-position rounding as `value`.
+    /// The caller must bind the valuation to an accepted source and cut.
+    pub fn cash_position_values(&self, intent: &Value) -> Result<Vec<CashPositionValue>, Error> {
+        if self.config["schema_version"] != 1 {
+            return Err(err("POSITION_CASH_VALUATION_REQUIRED"));
+        }
+        let mut lines = Vec::with_capacity(self.state.accounts.len());
+        self.mark_position_values(intent, Some(&mut lines))?;
+        Ok(lines)
+    }
+
+    fn mark_position_values(
+        &self,
+        intent: &Value,
+        mut cash_lines: Option<&mut Vec<CashPositionValue>>,
+    ) -> Result<(Arc<Value>, Decimal, Decimal), Error> {
         row(
             intent,
             &[
@@ -123,19 +162,17 @@ impl Manager {
                 gross.with_scale_round(i64::from(self.currency.precision()), RoundingMode::HalfEven)
             };
             let c = &b.cost * &spec.multiplier;
+            if let Some(lines) = cash_lines.as_deref_mut()
+                && !b.qty.is_zero()
+            {
+                lines.push(CashPositionValue {
+                    instrument: i.parse()?,
+                    market_value: mv.to_plain_string().parse()?,
+                });
+            }
             market += &mv;
             cost += &c;
         }
-        let (trades, _) = self.trade_lineage()?;
-        let unrealized = &market - &cost;
-        if self.config["schema_version"] == 2 {
-            market = unrealized
-                .with_scale_round(i64::from(self.currency.precision()), RoundingMode::HalfEven);
-        }
-        let result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"trades":trades,"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
-        Ok(ValuationEffect {
-            input: json!({"schema_version":1,"position":checkpoint.as_ref(),"intent":intent}),
-            result,
-        })
+        Ok((checkpoint, market, cost))
     }
 }

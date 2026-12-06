@@ -1,6 +1,7 @@
 use super::{
-    Error, ExecutionBinding, FrozenReplay, FrozenVenue, Inputs, MarketInput, MemoryRunSpec,
-    NextOpenModel, NextOpenPolicy, SingleInstrumentReplay, boundary, err,
+    BacktestAttributionSelection, Error, ExecutionBinding, FrozenReplay, FrozenVenue, Inputs,
+    MarketInput, MemoryRunSpec, NextOpenModel, NextOpenPolicy, SingleInstrumentReplay,
+    VerifiedBacktestAttribution, boundary, err,
     finite::verify_playback,
     hash,
     memory::complete_curve,
@@ -513,17 +514,35 @@ impl CallbackBacktestTask<'_> {
     }
 
     pub fn finish(self) -> Result<CompletedCallbackBacktest, Error> {
+        self.finish_selected(None)
+    }
+
+    /// Finishes through the normal verification path and also retains two exact
+    /// in-sample close projections for read-only attribution.
+    pub fn finish_with_attribution(
+        self,
+        selection: BacktestAttributionSelection,
+    ) -> Result<CompletedCallbackBacktest, Error> {
+        self.finish_selected(Some(&selection))
+    }
+
+    fn finish_selected(
+        self,
+        selection: Option<&BacktestAttributionSelection>,
+    ) -> Result<CompletedCallbackBacktest, Error> {
         let mut playback = self.playback.finish()?;
         complete_curve(&playback.session, &mut playback.curve)?;
-        let completed = CompletedCallbackBacktest {
+        let mut completed = CompletedCallbackBacktest {
             execution_binding: playback.binding,
             session: playback.session,
             venue: playback.venue,
             facts: playback.events,
             curve: playback.curve,
             baseline: playback.baseline,
+            attribution: None,
         };
-        completed.verify(&self.request, &*playback.policy)?;
+        completed.attribution =
+            completed.verify_selected(&self.request, &*playback.policy, selection)?;
         Ok(completed)
     }
 }
@@ -535,6 +554,7 @@ pub struct CompletedCallbackBacktest {
     facts: Vec<Value>,
     curve: Vec<Value>,
     baseline: Value,
+    attribution: Option<VerifiedBacktestAttribution>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -596,12 +616,25 @@ impl CompletedCallbackBacktest {
         &self.baseline
     }
 
+    pub fn attribution_window(&self) -> Option<&VerifiedBacktestAttribution> {
+        self.attribution.as_ref()
+    }
+
     pub fn verify(
         &self,
         request: &BacktestRequest<'_>,
         policy: &dyn NextOpenPolicy,
     ) -> Result<(), Error> {
-        verify_callback_backtest(
+        self.verify_selected(request, policy, None).map(|_| ())
+    }
+
+    fn verify_selected(
+        &self,
+        request: &BacktestRequest<'_>,
+        policy: &dyn NextOpenPolicy,
+        selection: Option<&BacktestAttributionSelection>,
+    ) -> Result<Option<VerifiedBacktestAttribution>, Error> {
+        verify_callback_backtest_selected(
             request,
             policy,
             &self.execution_binding,
@@ -612,6 +645,7 @@ impl CompletedCallbackBacktest {
             self.session.equity_points(),
             &self.baseline,
             &self.venue,
+            selection,
         )
     }
 }
@@ -630,6 +664,36 @@ pub fn verify_callback_backtest(
     baseline: &Value,
     venue: &CompletedMemoryVenue,
 ) -> Result<(), Error> {
+    verify_callback_backtest_selected(
+        request,
+        policy,
+        execution_binding,
+        run,
+        facts,
+        curve,
+        economic_result,
+        equity_points,
+        baseline,
+        venue,
+        None,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_callback_backtest_selected(
+    request: &BacktestRequest<'_>,
+    policy: &dyn NextOpenPolicy,
+    execution_binding: &ExecutionBinding,
+    run: &RunBinding,
+    facts: &[&Value],
+    curve: &[&Value],
+    economic_result: &Value,
+    equity_points: &[Value],
+    baseline: &Value,
+    venue: &CompletedMemoryVenue,
+    selection: Option<&BacktestAttributionSelection>,
+) -> Result<Option<VerifiedBacktestAttribution>, Error> {
     let (binding, model, callback) = request.prepare(policy)?;
     if execution_binding.record() != binding.record()
         || run.record() != request.spec.binding.record()
@@ -655,6 +719,7 @@ pub fn verify_callback_backtest(
         baseline,
         venue,
         run,
+        selection,
         |row, input, _, in_sample, working| {
             let Some(TradingEvent::Market(bar)) = replay.next_event()? else {
                 return Err(err("CALLBACK_INPUT_EXHAUSTED"));

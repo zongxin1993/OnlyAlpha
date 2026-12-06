@@ -1,6 +1,8 @@
 use super::{
-    Error, ExecutionBinding, Inputs, MarketInput, NextOpenPolicy, OpeningInput, boundary, err,
-    fields, hash,
+    BacktestAttributionSelection, Error, ExecutionBinding, Inputs, MarketInput, NextOpenPolicy,
+    OpeningInput, VerifiedBacktestAttribution,
+    attribution::AttributionCapture,
+    boundary, err, fields, hash,
     next_open::{NextOpenModel, context},
     sha,
     trading::{BarOperation, bar_request},
@@ -34,6 +36,7 @@ pub(super) fn verify_playback(
     analytical_baseline: &Value,
     venue: &CompletedMemoryVenue,
     run: &RunBinding,
+    attribution: Option<&BacktestAttributionSelection>,
     mut decide: impl FnMut(
         usize,
         &MarketInput,
@@ -41,7 +44,7 @@ pub(super) fn verify_playback(
         bool,
         &WorkingState,
     ) -> Result<(Value, Value), Error>,
-) -> Result<(), Error> {
+) -> Result<Option<VerifiedBacktestAttribution>, Error> {
     let frozen = execution_binding.record();
     let settings = &frozen["policy_settings"];
     let configuration = &settings["execution"];
@@ -88,6 +91,7 @@ pub(super) fn verify_playback(
     let mut pending = Value::Null;
     let mut sample = None;
     let mut close_rows = curve.iter().copied();
+    let mut capture = attribution.map(AttributionCapture::new);
     for (row, input) in rows.iter().enumerate() {
         let opening = input.opening();
         let start = opening.event_ns();
@@ -104,14 +108,15 @@ pub(super) fn verify_playback(
         transcript.venue.market(&json!({"kind":"BAR_REFERENCE","sequence":input.sequence(),"content":onlyalpha_broker::digest(&input.bar().to_record())}))?;
         let book = transcript.working.position_order_view()?;
         let held = super::trading::native_bar_has_exposure(&book)?;
-        if held {
-            verify_mark(input, &binding, &mut equity, &mut transcript)?;
-        }
+        let valuation = held
+            .then(|| verify_mark(input, &binding, &mut equity, &mut transcript))
+            .transpose()?;
         let in_sample = start >= model.start && start < model.end;
         let (raw_signal, close) = decide(row, input, held, in_sample, &transcript.working)?;
         pending = close["signal"].clone();
+        let market_identity = input.identity();
         if *transcript.next("BAR")?
-            != json!({"input_identity":input.identity(),"source_sequence":input.sequence(),"raw_signal":raw_signal,"policy":close})
+            != json!({"input_identity":market_identity,"source_sequence":input.sequence(),"raw_signal":raw_signal,"policy":close})
         {
             return Err(err("FINITE_BAR"));
         }
@@ -121,6 +126,16 @@ pub(super) fn verify_playback(
             let expected = json!({"bar_start_ns":start.to_string(),"bar_end_ns":end.to_string(),"execution_prefix":prefix,"nav":point["nav"],"high_water_mark":point["high_water_mark"],"drawdown":point["drawdown"],"account_sequence":point["account_sequence"]});
             if close_rows.next() != Some(&expected) {
                 return Err(err("FINITE_CLOSE_CURVE"));
+            }
+            if let Some(capture) = &mut capture {
+                capture.observe(
+                    input,
+                    market_identity,
+                    transcript.fact_index,
+                    valuation.as_ref(),
+                    &transcript.working,
+                    point,
+                )?;
             }
             sample = Some((sample.map_or(input, |(first, _)| first), input));
         }
@@ -144,14 +159,42 @@ pub(super) fn verify_playback(
         .iter()
         .map(|f| f["input"].clone())
         .collect();
-    let replay = transcript
-        .working
-        .finish(&execution_inputs, run.record(), initial, final_ns)?;
+    let (replay, selected) = if let Some(capture) = capture {
+        let [(start, start_owner), (end, end_owner)] = capture.finish()?;
+        let (replay, owners) = transcript.working.finish_with_attribution(
+            &execution_inputs,
+            run.record(),
+            initial,
+            final_ns,
+            start_owner,
+            end_owner,
+        )?;
+        (replay, Some(([start, end], owners)))
+    } else {
+        (
+            transcript
+                .working
+                .finish(&execution_inputs, run.record(), initial, final_ns)?,
+            None,
+        )
+    };
     if replay.result() != economic_result || replay.equity_points() != equity_points {
         return Err(err("FINITE_ECONOMIC_REPLAY"));
     }
     let (first, last) = sample.ok_or_else(|| err("FINITE_SAMPLE_WINDOW"))?;
-    verify_baseline(&model, policy, first, last, analytical_baseline)
+    verify_baseline(&model, policy, first, last, analytical_baseline)?;
+    selected
+        .map(|(witnesses, owners)| {
+            VerifiedBacktestAttribution::from_verified_playback(
+                witnesses,
+                owners,
+                run,
+                settings,
+                economic_result,
+                facts,
+            )
+        })
+        .transpose()
 }
 
 struct Transcript<'a> {
@@ -688,7 +731,7 @@ fn verify_mark(
     binding: &Value,
     equity: &mut EquityCursor<'_>,
     transcript: &mut Transcript<'_>,
-) -> Result<(), Error> {
+) -> Result<WorkingStep, Error> {
     let retained = transcript.peek_execution()?;
     let position = text(&retained["payload"]["position_evidence"])?;
     sha(position)?;
@@ -720,7 +763,7 @@ fn verify_mark(
         },
         ctx["day_index"].clone(),
     );
-    transcript.consume_execution(&expected)?;
+    let step = transcript.consume_execution(&expected)?;
     let after = equity.at(n)?;
     let entry = equity.account_entry(after)?;
     let snapshot = &entry["snapshot"];
@@ -734,7 +777,7 @@ fn verify_mark(
     {
         return Err(err("FINITE_VALUATION_ACCOUNT_RELATION"));
     }
-    Ok(())
+    Ok(step)
 }
 
 fn verify_baseline(
