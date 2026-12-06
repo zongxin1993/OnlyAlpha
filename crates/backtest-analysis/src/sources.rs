@@ -59,7 +59,9 @@ impl SourceCutoff {
         ])
     }
 
-    pub(crate) fn validate_for(&self, period: &AttributionPeriod) -> Result<(), SourceIssue> {
+    /// Check the cutoff and its closing-phase witness against the selected period.
+    /// The trusted composition boundary establishes the origin of the witness.
+    pub fn validate_for(&self, period: &AttributionPeriod) -> Result<(), SourceIssue> {
         reference(&self.identity)?;
         let end = &period.end;
         if self.identity == period.start.identity
