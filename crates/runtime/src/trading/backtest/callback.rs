@@ -1,8 +1,8 @@
 use super::{
     BacktestAttributionSelection, Error, ExecutionBinding, FrozenReplay, FrozenVenue, Inputs,
     MarketInput, MemoryRunSpec, NextOpenModel, NextOpenPolicy, SingleInstrumentReplay,
-    VerifiedBacktestAttribution, boundary, err,
-    finite::verify_playback,
+    VerifiedBacktestAttribution, VerifiedBacktestPositionCycles, boundary, err,
+    finite::{PlaybackSelection, VerifiedPlayback, verify_playback},
     hash,
     memory::complete_curve,
     playback::{CloseOutput, CloseStrategy, PlaybackTask},
@@ -514,7 +514,7 @@ impl CallbackBacktestTask<'_> {
     }
 
     pub fn finish(self) -> Result<CompletedCallbackBacktest, Error> {
-        self.finish_selected(None)
+        self.finish_selected(PlaybackSelection::Plain)
     }
 
     /// Finishes through the normal verification path and also retains two exact
@@ -523,12 +523,18 @@ impl CallbackBacktestTask<'_> {
         self,
         selection: BacktestAttributionSelection,
     ) -> Result<CompletedCallbackBacktest, Error> {
-        self.finish_selected(Some(&selection))
+        self.finish_selected(PlaybackSelection::Attribution(&selection))
+    }
+
+    /// Finish the ordinary Callback and retain independently consumable
+    /// closed-position analysis evidence from the same finite verification.
+    pub fn finish_with_position_cycles(self) -> Result<CompletedCallbackBacktest, Error> {
+        self.finish_selected(PlaybackSelection::PositionCycles)
     }
 
     fn finish_selected(
         self,
-        selection: Option<&BacktestAttributionSelection>,
+        selection: PlaybackSelection<'_>,
     ) -> Result<CompletedCallbackBacktest, Error> {
         let mut playback = self.playback.finish()?;
         complete_curve(&playback.session, &mut playback.curve)?;
@@ -540,9 +546,13 @@ impl CallbackBacktestTask<'_> {
             curve: playback.curve,
             baseline: playback.baseline,
             attribution: None,
+            position_cycles: None,
         };
-        completed.attribution =
-            completed.verify_selected(&self.request, &*playback.policy, selection)?;
+        match completed.verify_selected(&self.request, &*playback.policy, selection)? {
+            VerifiedPlayback::Plain => (),
+            VerifiedPlayback::Attribution(window) => completed.attribution = Some(window),
+            VerifiedPlayback::PositionCycles(cycles) => completed.position_cycles = Some(cycles),
+        }
         Ok(completed)
     }
 }
@@ -555,6 +565,7 @@ pub struct CompletedCallbackBacktest {
     curve: Vec<Value>,
     baseline: Value,
     attribution: Option<VerifiedBacktestAttribution>,
+    position_cycles: Option<VerifiedBacktestPositionCycles>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -620,20 +631,25 @@ impl CompletedCallbackBacktest {
         self.attribution.as_ref()
     }
 
+    pub fn position_cycles(&self) -> Option<&VerifiedBacktestPositionCycles> {
+        self.position_cycles.as_ref()
+    }
+
     pub fn verify(
         &self,
         request: &BacktestRequest<'_>,
         policy: &dyn NextOpenPolicy,
     ) -> Result<(), Error> {
-        self.verify_selected(request, policy, None).map(|_| ())
+        self.verify_selected(request, policy, PlaybackSelection::Plain)
+            .map(|_| ())
     }
 
     fn verify_selected(
         &self,
         request: &BacktestRequest<'_>,
         policy: &dyn NextOpenPolicy,
-        selection: Option<&BacktestAttributionSelection>,
-    ) -> Result<Option<VerifiedBacktestAttribution>, Error> {
+        selection: PlaybackSelection<'_>,
+    ) -> Result<VerifiedPlayback, Error> {
         verify_callback_backtest_selected(
             request,
             policy,
@@ -675,7 +691,7 @@ pub fn verify_callback_backtest(
         equity_points,
         baseline,
         venue,
-        None,
+        PlaybackSelection::Plain,
     )
     .map(|_| ())
 }
@@ -692,8 +708,8 @@ fn verify_callback_backtest_selected(
     equity_points: &[Value],
     baseline: &Value,
     venue: &CompletedMemoryVenue,
-    selection: Option<&BacktestAttributionSelection>,
-) -> Result<Option<VerifiedBacktestAttribution>, Error> {
+    selection: PlaybackSelection<'_>,
+) -> Result<VerifiedPlayback, Error> {
     let (binding, model, callback) = request.prepare(policy)?;
     if execution_binding.record() != binding.record()
         || run.record() != request.spec.binding.record()

@@ -11,8 +11,9 @@ pub use model::{Error, Prepared, digest, input_id};
 pub use planning::AdmissionPreview;
 pub use working::{
     AttributionOwnerCut, AttributionOwnerFee, AttributionOwnerLedger, AttributionOwnerPosition,
-    AttributionOwnerWindow, CompletedWorkingState, MemoryAdmission, OriginalEvidence, WorkingState,
-    WorkingStep,
+    AttributionOwnerWindow, CashAllocationBook, CashFillBefore, CashFillObservation,
+    CompletedWorkingState, MemoryAdmission, OriginalEvidence, VerifiedCashPositionFill,
+    WorkingState, WorkingStep,
 };
 mod coordinator;
 pub use coordinator::{CommitIntent, Record, Store, coordinate, pending_events, recover};

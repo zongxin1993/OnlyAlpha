@@ -1,9 +1,10 @@
-//! Read-only attribution over proof-bound backtest observations.
+//! Read-only attribution and position-cycle analysis over verified backtests.
 
 mod assembly;
 mod daily_comparison_window;
 mod evidence;
 mod factor_archive;
+mod position_cycles;
 mod published_index;
 mod sources;
 
@@ -18,6 +19,7 @@ use std::{collections::BTreeMap, fmt};
 pub use assembly::analyze_backtest_attribution;
 pub use daily_comparison_window::VerifiedDailyComparisonWindow;
 pub use factor_archive::*;
+pub use position_cycles::*;
 pub use published_index::*;
 pub use sources::*;
 

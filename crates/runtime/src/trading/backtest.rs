@@ -25,6 +25,7 @@ mod memory;
 mod memory_venue;
 pub(crate) mod next_open;
 mod playback;
+mod position_cycles;
 pub(crate) mod trading;
 pub use inputs::{Inputs, MarketInput, OpeningInput, SingleInstrumentReplay, Source};
 pub use memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
@@ -32,6 +33,9 @@ pub use memory_venue::MemoryBacktestVenue;
 pub(crate) use next_open::NextOpenModel;
 pub use next_open::NextOpenPolicy;
 pub use onlyalpha_execution::Error;
+pub use position_cycles::{
+    VerifiedBacktestCycleClose, VerifiedBacktestCycleFill, VerifiedBacktestPositionCycles,
+};
 use serde_json::Value;
 
 /// A finite venue's frozen minimum executable quantity. The simulated model must

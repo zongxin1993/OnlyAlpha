@@ -46,6 +46,10 @@ BACKTEST 配置 schema 3 支持显式线性永续 LIMIT BUY OPEN。ADMIT 绑定�
 
 [`WorkingState::attribution_cut`](src/attribution.rs) 在单簇、单标的现金回测工作前缀读取 Position 标记市值、Account 账面现金与权益、Ledger 权益和各自检查点。有持仓时必须给出该前缀实际应用的完整估值。[`finish_with_attribution`](src/working.rs) 随同一工作回放完成校验，返回所选前缀区间的 owner 投影、已应用逐笔费用及两类无流证据。错误的工作状态、估值或日志关联拒绝读取。行情时钟、收盘相位、完整回测和发布均由相应所属流程核验。
 
+[`WorkingState::cash_fill_before`、`cash_fill_after` 和 `cash_allocation_snapshot`](src/cash_position_fills.rs) 读取单簇、单标的、单位乘数、只做多现金回测的 Position 分配账本。首次开仓前没有 Book，归零后保留原 Book ID、精确毛已实现盈亏和零数量，之后重开由 Position 分配新 ID。成交前后的回执与同一个工作状态、原输入及连续应用前缀绑定。
+
+[`finish_with_cash_position_fills`](src/working.rs) 在现有前缀、Fee Application、Account 和 Ledger 完成校验后返回逐笔投影。每笔保留执行前缀、成交时间、订单及成交关联、前后账本、费用指令和实际应用的收费与回扣。委托累计费目标保持其原义，同一目标下后续成交的增量可为零。遗漏、重复、来自另一工作状态或与冻结运行错配的回执会被拒绝。Runtime 负责核对原始回放、统一事件顺序和正式完成结果。受控单测覆盖同纳秒归零及重开、部分减仓的精确毛盈亏和显式零费项。
+
 ```rust
 pub use components::Components;
 pub use planning::AdmissionPreview;
