@@ -23,22 +23,9 @@ pub fn analyze_backtest_attribution(
     request: &BacktestAttributionRequest,
     reader: &dyn AttributionSourceReader,
 ) -> Result<BacktestAttributionReport, BacktestAttributionError> {
-    let start = cut_evidence(run.start());
-    let end = cut_evidence(run.end());
-    let period = AttributionPeriod {
-        start: start.cut.clone(),
-        end: end.cut.clone(),
-        currency: run.currency().clone(),
-    };
-    let scope = AttributionPortfolioScope {
-        portfolio_id: run.account_id().into(),
-        source_ref: run.run_fingerprint().into(),
-    };
-    let context = SourceContext {
-        run: run.run_fingerprint().into(),
-        portfolio: scope,
-        period,
-    };
+    let context = source_context(run);
+    let start = cut_evidence(run.start(), context.period.start.clone());
+    let end = cut_evidence(run.end(), context.period.end.clone());
     let start_owner = run.start().owner();
     let end_owner = run.end().owner();
     let mut positions = Vec::with_capacity(start_owner.positions().len());
@@ -133,16 +120,35 @@ fn fee_identity(transaction: &str, trade: &str, fee_instruction: &str) -> String
     onlyalpha_execution::digest(&bytes)
 }
 
-fn cut_evidence(row: &VerifiedBacktestAttributionCut) -> BacktestCutEvidence {
+pub(crate) fn source_context(run: &VerifiedBacktestAttribution) -> SourceContext {
+    SourceContext {
+        run: run.run_fingerprint().into(),
+        portfolio: AttributionPortfolioScope {
+            portfolio_id: run.account_id().into(),
+            source_ref: run.run_fingerprint().into(),
+        },
+        period: AttributionPeriod {
+            start: attribution_cut(run.start()),
+            end: attribution_cut(run.end()),
+            currency: run.currency().clone(),
+        },
+    }
+}
+
+fn attribution_cut(row: &VerifiedBacktestAttributionCut) -> AttributionCut {
+    AttributionCut {
+        key: CycleEventKey {
+            unix_nanos: row.time_nanos(),
+            sequence: row.event_ordinal(),
+        },
+        identity: row.identity().into(),
+    }
+}
+
+fn cut_evidence(row: &VerifiedBacktestAttributionCut, cut: AttributionCut) -> BacktestCutEvidence {
     let owner = row.owner();
     BacktestCutEvidence {
-        cut: AttributionCut {
-            key: CycleEventKey {
-                unix_nanos: row.time_nanos(),
-                sequence: row.event_ordinal(),
-            },
-            identity: row.identity().into(),
-        },
+        cut,
         market_identity: row.market_identity().into(),
         bar_source: row.bar_source().into(),
         bar_source_sequence: row.bar_source_sequence(),
@@ -259,25 +265,63 @@ fn assemble(
         selections.factor_model.as_ref(),
         model,
     )?;
-    let exposures = read.load_projected(
+    if let Ok(model) = &factor_model
+        && let Err(reason) = model.opening
+    {
+        read.records.insert(
+            SourceKind::FactorModel,
+            AttributionSourceEvidence::Issue {
+                selection: selections.factor_model.clone(),
+                reason,
+            },
+        );
+    }
+    let mut exposure_snapshot = read_source(
+        reader,
+        selections.factor_exposures.as_ref(),
+        SourceKind::FactorExposures,
+        context,
+    );
+    let mut return_snapshot = read_source(
+        reader,
+        selections.factor_returns.as_ref(),
+        SourceKind::FactorReturns,
+        context,
+    );
+    if factor_model.is_err()
+        && let (Ok(exposures), Ok(returns)) = (&exposure_snapshot, &return_snapshot)
+        && factor_deliveries_incompatible(exposures, returns)
+    {
+        // The delivery pair proves a conflict, but an unavailable model
+        // cannot establish which delivery belongs to the selected model.
+        exposure_snapshot = Err(SourceIssue::Mismatch);
+        return_snapshot = Err(SourceIssue::Mismatch);
+    }
+    let exposures = read.record_projection(
         SourceKind::FactorExposures,
         selections.factor_exposures.as_ref(),
-        |snapshot| {
-            factor_model
-                .as_ref()
-                .map_err(|_| SourceIssue::Missing)?
-                .exposures(snapshot, &relative_ids)
-        },
+        exposure_snapshot.and_then(|snapshot| {
+            if let Ok(model) = &factor_model {
+                if model.opening.is_ok() {
+                    return model.exposures(snapshot, &relative_ids);
+                }
+                model.validate_factor_relationships(&snapshot)?;
+            }
+            unavailable_factor_rows(snapshot, &relative_ids)
+        }),
     )?;
-    let factor_returns = read.load_projected(
+    let factor_returns = read.record_projection(
         SourceKind::FactorReturns,
         selections.factor_returns.as_ref(),
-        |snapshot| {
-            factor_model
-                .as_ref()
-                .map_err(|_| SourceIssue::Missing)?
-                .returns(snapshot)
-        },
+        return_snapshot.and_then(|snapshot| {
+            if let Ok(model) = &factor_model {
+                if model.opening.is_ok() {
+                    return model.returns(snapshot);
+                }
+                model.validate_factor_relationships(&snapshot)?;
+            }
+            unavailable_factor_rows(snapshot, &relative_ids)
+        }),
     )?;
     let portfolio = AttributionHoldings {
         scope: context.portfolio.clone(),
@@ -592,6 +636,9 @@ impl FactorResults<'_> {
             Ok(model) => model,
             Err(issue) => return AttributionView::SourceIssue(*issue),
         };
+        if let Err(issue) = model.opening {
+            return AttributionView::SourceIssue(issue);
+        }
         let exposures: Vec<_> = self
             .exposures
             .iter()

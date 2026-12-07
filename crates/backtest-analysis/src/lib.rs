@@ -3,6 +3,7 @@
 mod assembly;
 mod daily_comparison_window;
 mod evidence;
+mod factor_archive;
 mod published_index;
 mod sources;
 
@@ -16,6 +17,7 @@ use std::{collections::BTreeMap, fmt};
 
 pub use assembly::analyze_backtest_attribution;
 pub use daily_comparison_window::VerifiedDailyComparisonWindow;
+pub use factor_archive::*;
 pub use published_index::*;
 pub use sources::*;
 
