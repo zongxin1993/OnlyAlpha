@@ -14,7 +14,10 @@ use std::{
 
 mod black_litterman;
 mod covariance;
+mod cvar;
+mod exact;
 mod hrp;
+mod linear;
 mod quadratic;
 mod risk_parity;
 
@@ -130,6 +133,15 @@ pub enum OptimizationObjective<'a> {
         tau: &'a OnlyDecimal,
         views: &'a [BlackLittermanView<'a>],
         return_preference: &'a OnlyDecimal,
+    },
+    /// 最小化等概率损失场景的尾部平均损失。
+    MinimumCvar {
+        /// 场景损失矩阵的列轴，最多 64 个标的。
+        instruments: &'a [OnlyInstrumentId],
+        /// 1 到 256 个同周期场景。每行共享同一标的轴，损失为正，收益为负。
+        scenario_losses: &'a [Vec<OnlyDecimal>],
+        /// 显式置信度，必须在 (0.5, 1) 内。
+        confidence: &'a OnlyDecimal,
     },
 }
 
@@ -378,6 +390,11 @@ pub fn optimize(
     let mut selected = select(candidates, selection, false, &one)?;
     selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
     let (instruments, covariance) = match objective {
+        OptimizationObjective::MinimumCvar {
+            instruments,
+            scenario_losses,
+            confidence,
+        } => return cvar::construct(selected, budget, instruments, scenario_losses, confidence),
         OptimizationObjective::MinimumVariance {
             instruments,
             covariance,
@@ -460,6 +477,7 @@ pub fn optimize(
                 &posterior_linear,
             );
         }
+        OptimizationObjective::MinimumCvar { .. } => unreachable!("handled before covariance"),
     };
     quadratic::construct(selected, budget, &covariance, &linear)
 }
@@ -884,3 +902,7 @@ mod maximum_diversification_tests;
 #[cfg(test)]
 #[path = "tests/black_litterman.rs"]
 mod black_litterman_tests;
+
+#[cfg(test)]
+#[path = "tests/cvar_optimization.rs"]
+mod cvar_optimization_tests;

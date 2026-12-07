@@ -1,11 +1,15 @@
 //! 固定投资比例和统一上限下的有理数二次优化。
 
 use super::covariance::{dot, matrix_product};
+use super::exact::{
+    COEFFICIENT_MAX, COEFFICIENT_MIN, ensure_coefficient, exact_integer_divide, integer_multiplier,
+    scale_to_integer,
+};
 use super::{
     Allocation, AllocationRule, Budget, PortfolioError, Selected, allocate, decimal_order, numeric,
 };
 use onlyalpha_domain::numeric::{
-    OnlyDecimal, only_add, only_divide, only_multiply, only_quantize, only_remainder, only_subtract,
+    OnlyDecimal, only_add, only_divide, only_multiply, only_remainder, only_subtract,
 };
 use std::{
     collections::HashSet,
@@ -13,8 +17,6 @@ use std::{
 };
 
 const MAX_WORKING_SET_STEPS: usize = 512;
-const COEFFICIENT_MAX: &str = "1e16384";
-const COEFFICIENT_MIN: &str = "-1e16384";
 
 mod ratio;
 pub(super) use ratio::{maximum_diversification, maximum_sharpe};
@@ -710,38 +712,6 @@ fn bareiss_solve_columns(
     Ok((columns, denominator))
 }
 
-fn integer_multiplier<'a>(
-    coefficients: impl Iterator<Item = &'a OnlyDecimal>,
-) -> Result<OnlyDecimal, PortfolioError> {
-    let scale = coefficients
-        .map(OnlyDecimal::fractional_precision)
-        .max()
-        .unwrap_or_default();
-    Ok(format!("1e{scale}").parse()?)
-}
-
-fn scale_to_integer(
-    value: &OnlyDecimal,
-    multiplier: &OnlyDecimal,
-    zero: &OnlyDecimal,
-) -> Result<OnlyDecimal, PortfolioError> {
-    // 倍率由全部输入的最大小数位数给出，这里只统一表示的精度。
-    Ok(only_quantize(&only_multiply(value, multiplier)?, zero)?)
-}
-
-fn ensure_coefficient(
-    coefficient: &OnlyDecimal,
-    minimum: &OnlyDecimal,
-    maximum: &OnlyDecimal,
-) -> Result<(), PortfolioError> {
-    if coefficient <= minimum || coefficient >= maximum {
-        return Err(numeric(
-            "quadratic integer coefficient exceeds the digit budget",
-        ));
-    }
-    Ok(())
-}
-
 fn common_divisor<'a>(
     denominator: &OnlyDecimal,
     numerators: impl Iterator<Item = &'a OnlyDecimal>,
@@ -764,16 +734,6 @@ fn common_divisor<'a>(
         }
     }
     Ok(divisor)
-}
-
-fn exact_integer_divide(
-    numerator: &OnlyDecimal,
-    denominator: &OnlyDecimal,
-) -> Result<OnlyDecimal, PortfolioError> {
-    if !only_remainder(numerator, denominator)?.is_zero() {
-        return Err(numeric("quadratic integer division was not exact"));
-    }
-    Ok(only_divide(numerator, denominator)?)
 }
 
 fn sum(values: &[OnlyDecimal], zero: &OnlyDecimal) -> Result<OnlyDecimal, PortfolioError> {
