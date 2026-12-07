@@ -6,9 +6,11 @@ use super::{
     Allocation, Budget, PortfolioError, Selected, TurnoverConstraint, canonical, decimal_order,
     numeric,
 };
+use onlyalpha_domain::identifiers::OnlyInstrumentId;
 use onlyalpha_domain::numeric::{
     OnlyDecimal, only_add, only_multiply, only_remainder, only_subtract,
 };
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 const MAX_CURRENT_HOLDINGS: usize = 256;
@@ -33,50 +35,10 @@ impl Turnover {
         selected: &[Selected<'_>],
         input: &TurnoverConstraint<'_>,
     ) -> Result<Self, PortfolioError> {
-        if input.current_weights.len() > MAX_CURRENT_HOLDINGS {
-            return Err(PortfolioError::InvalidInput(
-                "turnover snapshot exceeds 256 current holdings",
-            ));
-        }
+        let limit = turnover_limit(input.max_gross_turnover)?;
+        let mut by_id = current_snapshot(input.current_weights, input.current_cash_weight)?;
+        let total_current = sum(by_id.values())?;
         let zero: OnlyDecimal = "0".parse()?;
-        let one: OnlyDecimal = "1".parse()?;
-        let limit = canonical(input.max_gross_turnover, "gross turnover limit precision")?;
-        if limit < zero || limit > "2".parse()? {
-            return Err(PortfolioError::InvalidInput(
-                "gross turnover limit outside [0, 2]",
-            ));
-        }
-        let cash = canonical(
-            input.current_cash_weight,
-            "turnover current cash weight precision",
-        )?;
-        if cash < zero || cash > one {
-            return Err(PortfolioError::InvalidInput(
-                "turnover current cash weight outside [0, 1]",
-            ));
-        }
-        let mut by_id = BTreeMap::new();
-        let mut total_current = zero.clone();
-        for (instrument, weight) in input.current_weights {
-            let weight = canonical(weight, "turnover current weight precision")?;
-            if weight <= zero || weight > one {
-                return Err(PortfolioError::InvalidInput(
-                    "turnover current weight outside (0, 1]",
-                ));
-            }
-            total_current = only_add(&total_current, &weight)?;
-            if by_id.insert(instrument.to_string(), weight).is_some() {
-                return Err(PortfolioError::InvalidInput(
-                    "duplicate turnover current instrument",
-                ));
-            }
-        }
-        if only_add(&total_current, &cash)? != one {
-            return Err(PortfolioError::InvalidInput(
-                "turnover current weights and cash must sum to one",
-            ));
-        }
-
         let current = selected
             .iter()
             .map(|asset| by_id.remove(&asset.key).unwrap_or_else(|| zero.clone()))
@@ -188,6 +150,57 @@ impl Turnover {
     }
 }
 
+pub(super) fn current_snapshot(
+    weights: &[(OnlyInstrumentId, OnlyDecimal)],
+    cash: &OnlyDecimal,
+) -> Result<BTreeMap<String, OnlyDecimal>, PortfolioError> {
+    if weights.len() > MAX_CURRENT_HOLDINGS {
+        return Err(PortfolioError::InvalidInput(
+            "turnover snapshot exceeds 256 current holdings",
+        ));
+    }
+    let zero: OnlyDecimal = "0".parse()?;
+    let one: OnlyDecimal = "1".parse()?;
+    let cash = canonical(cash, "turnover current cash weight precision")?;
+    if cash < zero || cash > one {
+        return Err(PortfolioError::InvalidInput(
+            "turnover current cash weight outside [0, 1]",
+        ));
+    }
+    let mut by_id = BTreeMap::new();
+    let mut total = cash;
+    for (instrument, weight) in weights {
+        let weight = canonical(weight, "turnover current weight precision")?;
+        if weight <= zero || weight > one {
+            return Err(PortfolioError::InvalidInput(
+                "turnover current weight outside (0, 1]",
+            ));
+        }
+        total = only_add(&total, &weight)?;
+        if by_id.insert(instrument.to_string(), weight).is_some() {
+            return Err(PortfolioError::InvalidInput(
+                "duplicate turnover current instrument",
+            ));
+        }
+    }
+    if total != one {
+        return Err(PortfolioError::InvalidInput(
+            "turnover current weights and cash must sum to one",
+        ));
+    }
+    Ok(by_id)
+}
+
+pub(super) fn turnover_limit(value: &OnlyDecimal) -> Result<OnlyDecimal, PortfolioError> {
+    let limit = canonical(value, "gross turnover limit precision")?;
+    if limit < "0".parse()? || limit > "2".parse()? {
+        return Err(PortfolioError::InvalidInput(
+            "gross turnover limit outside [0, 2]",
+        ));
+    }
+    Ok(limit)
+}
+
 impl TurnoverWeights {
     pub(super) fn constraints(
         &self,
@@ -269,6 +282,17 @@ fn round_group(
     unit_denominator: &OnlyDecimal,
     round_up: bool,
 ) -> Result<Vec<OnlyDecimal>, PortfolioError> {
+    round_group_by(numerators, unit_denominator, round_up, |_, _| {
+        Ordering::Equal
+    })
+}
+
+pub(super) fn round_group_by(
+    numerators: &[OnlyDecimal],
+    unit_denominator: &OnlyDecimal,
+    round_up: bool,
+    priority: impl Fn(usize, usize) -> Ordering,
+) -> Result<Vec<OnlyDecimal>, PortfolioError> {
     let one: OnlyDecimal = "1".parse()?;
     let total = sum(numerators.iter())?;
     let tail = only_remainder(&total, unit_denominator)?;
@@ -288,9 +312,11 @@ fn round_group(
             remainders.push((index, remainder));
         }
     }
-    // 两个分组内的下标均按规范 ID 排列，同余数时取较小下标。
+    // 同优先级比较精确余数，同余数按组内的规范 ID 顺序。
     remainders.sort_unstable_by(|(left_index, left), (right_index, right)| {
-        decimal_order(right, left).then_with(|| left_index.cmp(right_index))
+        priority(*left_index, *right_index)
+            .then_with(|| decimal_order(right, left))
+            .then_with(|| left_index.cmp(right_index))
     });
     for (index, _) in remainders {
         if target.is_zero() {
@@ -313,7 +339,7 @@ fn sum<'a>(
     Ok(values.try_fold("0".parse()?, |total, value| only_add(&total, value))?)
 }
 
-fn minimum<'a>(left: &'a OnlyDecimal, right: &'a OnlyDecimal) -> &'a OnlyDecimal {
+pub(super) fn minimum<'a>(left: &'a OnlyDecimal, right: &'a OnlyDecimal) -> &'a OnlyDecimal {
     if left <= right { left } else { right }
 }
 
