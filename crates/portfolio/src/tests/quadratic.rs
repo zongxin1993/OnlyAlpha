@@ -47,6 +47,31 @@ fn reduced_system_with_nonterminating_solution_keeps_exact_numerators() {
 }
 
 #[test]
+fn joint_system_reduces_the_common_denominator_and_preserves_exact_residuals() {
+    let matrix = vec![vec![d("3"), d("0")], vec![d("0"), d("3")]];
+    let rhs = vec![vec![d("1"), d("0")], vec![d("0"), d("1")]];
+    let (numerators, denominator) = solve_spd_system(&matrix, &rhs).unwrap();
+    assert_eq!(denominator, d("3"));
+    assert_eq!(numerators, rhs);
+    for column in 0..2 {
+        let vector = [numerators[0][column].clone(), numerators[1][column].clone()];
+        let product = matrix_product(&matrix, &vector).unwrap();
+        for (value, row) in product.iter().zip(&rhs) {
+            assert_eq!(*value, only_multiply(&row[column], &denominator).unwrap());
+        }
+    }
+}
+
+#[test]
+fn joint_system_fails_when_elimination_exceeds_the_digit_budget() {
+    let matrix = vec![vec![d("1e8192"), d("0")], vec![d("0"), d("1e8192")]];
+    let rhs = vec![vec![d("1")], vec![d("1")]];
+    let error = solve_spd_system(&matrix, &rhs).unwrap_err();
+    assert!(matches!(error, PortfolioError::Numeric(_)));
+    assert!(error.to_string().contains("exceeds the digit budget"));
+}
+
+#[test]
 fn line_search_applies_only_the_first_active_boundary() {
     let problem = problem([["1", "0", "0"], ["0", "1", "0"], ["0", "0", "1"]], "0.6");
     let point = Point::integer(vec![d("4e11"), d("2e11"), d("4e11")], &problem.one);

@@ -12,6 +12,7 @@ use std::{
     fmt,
 };
 
+mod black_litterman;
 mod covariance;
 mod hrp;
 mod quadratic;
@@ -83,6 +84,17 @@ pub enum RiskWeighting<'a> {
     },
 }
 
+/// 对入选标的预期收益的线性观点。多个观点的误差必须相互独立。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlackLittermanView<'a> {
+    /// 各标的的非零有符号系数。每个 ID 在同一观点中只能出现一次。
+    pub exposures: &'a [(OnlyInstrumentId, OnlyDecimal)],
+    /// 观点的目标收益，与先验预期收益采用相同口径和频率。
+    pub target_return: &'a OnlyDecimal,
+    /// 观点误差方差，严格为正，使用同周期的收益平方单位。
+    pub error_variance: &'a OnlyDecimal,
+}
+
 /// 使用同一时点及收益周期的冻结输入，优化有固定投资额的多头权重。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizationObjective<'a> {
@@ -109,6 +121,15 @@ pub enum OptimizationObjective<'a> {
     MaximumDiversification {
         instruments: &'a [OnlyInstrumentId],
         covariance: &'a [Vec<OnlyDecimal>],
+    },
+    /// 结合先验收益和误差相互独立的观点，按后验均值与预测协方差做均值—方差优化。
+    BlackLitterman {
+        instruments: &'a [OnlyInstrumentId],
+        covariance: &'a [Vec<OnlyDecimal>],
+        prior_returns: &'a [(OnlyInstrumentId, OnlyDecimal)],
+        tau: &'a OnlyDecimal,
+        views: &'a [BlackLittermanView<'a>],
+        return_preference: &'a OnlyDecimal,
     },
 }
 
@@ -374,6 +395,11 @@ pub fn optimize(
         | OptimizationObjective::MaximumDiversification {
             instruments,
             covariance,
+        }
+        | OptimizationObjective::BlackLitterman {
+            instruments,
+            covariance,
+            ..
         } => (instruments, covariance),
     };
     let covariance = covariance::selected_covariance(&selected, instruments, covariance)?;
@@ -410,6 +436,29 @@ pub fn optimize(
         }
         OptimizationObjective::MaximumDiversification { .. } => {
             return quadratic::maximum_diversification(selected, budget, &covariance);
+        }
+        OptimizationObjective::BlackLitterman {
+            prior_returns,
+            tau,
+            views,
+            return_preference,
+            ..
+        } => {
+            let prior_returns = selected_returns(&selected, prior_returns)?;
+            let (predictive_covariance, posterior_linear) = black_litterman::posterior_objective(
+                &selected,
+                &covariance,
+                &prior_returns,
+                tau,
+                views,
+                return_preference,
+            )?;
+            return quadratic::construct(
+                selected,
+                budget,
+                &predictive_covariance,
+                &posterior_linear,
+            );
         }
     };
     quadratic::construct(selected, budget, &covariance, &linear)
@@ -831,3 +880,7 @@ mod maximum_sharpe_tests;
 #[cfg(test)]
 #[path = "tests/maximum_diversification.rs"]
 mod maximum_diversification_tests;
+
+#[cfg(test)]
+#[path = "tests/black_litterman.rs"]
+mod black_litterman_tests;

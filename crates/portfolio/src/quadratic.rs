@@ -13,6 +13,8 @@ use std::{
 };
 
 const MAX_WORKING_SET_STEPS: usize = 512;
+const COEFFICIENT_MAX: &str = "1e16384";
+const COEFFICIENT_MIN: &str = "-1e16384";
 
 mod ratio;
 pub(super) use ratio::{maximum_diversification, maximum_sharpe};
@@ -164,16 +166,9 @@ impl QuadraticProblem {
             .iter()
             .map(|coefficient| only_divide(coefficient, &budget.quantum))
             .collect::<Result<Vec<_>, _>>()?;
-        let scale = covariance
-            .iter()
-            .flatten()
-            .chain(&linear)
-            .map(OnlyDecimal::fractional_precision)
-            .max()
-            .unwrap_or_default();
-        let multiplier = format!("1e{scale}").parse()?;
+        let multiplier = integer_multiplier(covariance.iter().flatten().chain(&linear))?;
         let integerize = |value: &OnlyDecimal| -> Result<OnlyDecimal, PortfolioError> {
-            Ok(only_quantize(&only_multiply(value, &multiplier)?, &zero)?)
+            scale_to_integer(value, &multiplier, &zero)
         };
         let covariance = covariance
             .iter()
@@ -194,8 +189,8 @@ impl QuadraticProblem {
             zero,
             one,
             two: "2".parse()?,
-            coefficient_max: "1e16384".parse()?,
-            coefficient_min: "-1e16384".parse()?,
+            coefficient_max: COEFFICIENT_MAX.parse()?,
+            coefficient_min: COEFFICIENT_MIN.parse()?,
         };
         let maximum = problem.linear_vertex(&problem.linear, true)?;
         problem.objective_shift = dot(&problem.linear, &maximum)?;
@@ -203,12 +198,7 @@ impl QuadraticProblem {
     }
 
     fn ensure_coefficient(&self, value: &OnlyDecimal) -> Result<(), PortfolioError> {
-        if *value >= self.coefficient_max || *value <= self.coefficient_min {
-            return Err(numeric(
-                "quadratic integer coefficient exceeds the digit budget",
-            ));
-        }
-        Ok(())
+        ensure_coefficient(value, &self.coefficient_min, &self.coefficient_max)
     }
 
     fn normalized_point(
@@ -220,22 +210,10 @@ impl QuadraticProblem {
             return Err(numeric("quadratic weights have nonpositive denominator"));
         }
         self.ensure_coefficient(&denominator)?;
-        let mut divisor = denominator.clone();
         for numerator in &numerators {
             self.ensure_coefficient(numerator)?;
-            if divisor == self.one {
-                continue;
-            }
-            let mut remainder = only_remainder(numerator, &divisor)?;
-            while !remainder.is_zero() {
-                let next = only_remainder(&divisor, &remainder)?;
-                divisor = remainder;
-                remainder = next;
-            }
-            if divisor < self.zero {
-                divisor = only_subtract(&self.zero, &divisor)?;
-            }
         }
+        let divisor = common_divisor(&denominator, numerators.iter(), &self.zero, &self.one)?;
         if divisor != self.one {
             denominator = exact_integer_divide(&denominator, &divisor)?;
             for numerator in &mut numerators {
@@ -417,43 +395,13 @@ impl QuadraticProblem {
 
     fn bareiss_solve(
         &self,
-        mut system: Vec<Vec<OnlyDecimal>>,
+        system: Vec<Vec<OnlyDecimal>>,
     ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal), PortfolioError> {
-        let width = system.len();
-        let mut previous_pivot = self.one.clone();
-        // 约化矩阵正定，按规范顺序消元时各枢轴为正。
-        for column in 0..width {
-            let (prefix, trailing) = system.split_at_mut(column + 1);
-            let pivot_row = &prefix[column];
-            let pivot = &pivot_row[column];
-            if *pivot <= self.zero {
-                return Err(numeric("quadratic reduced matrix has a nonpositive pivot"));
-            }
-            for row in trailing {
-                let eliminated = row[column].clone();
-                for index in column + 1..=width {
-                    let numerator = only_subtract(
-                        &only_multiply(pivot, &row[index])?,
-                        &only_multiply(&eliminated, &pivot_row[index])?,
-                    )?;
-                    row[index] = exact_integer_divide(&numerator, &previous_pivot)?;
-                    self.ensure_coefficient(&row[index])?;
-                }
-            }
-            previous_pivot = pivot.clone();
-        }
-
-        // 末枢轴等于行列式。以它缩放右端后，回代所得各项均是整数分子。
-        let denominator = previous_pivot;
-        let mut numerators = vec![self.zero.clone(); width];
-        for (index, row) in system.iter().enumerate().rev() {
-            let scaled_right = only_multiply(&denominator, &row[width])?;
-            let known = dot(&row[index + 1..width], &numerators[index + 1..])?;
-            numerators[index] =
-                exact_integer_divide(&only_subtract(&scaled_right, &known)?, &row[index])?;
-            self.ensure_coefficient(&numerators[index])?;
-        }
-        Ok((numerators, denominator))
+        let (mut columns, denominator) =
+            bareiss_solve_columns(system, 1, &self.zero, &self.one, |value| {
+                self.ensure_coefficient(value)
+            })?;
+        Ok((columns.remove(0), denominator))
     }
 
     fn move_to_first_boundary(
@@ -652,6 +600,170 @@ impl QuadraticProblem {
         }
         Ok(())
     }
+}
+
+/// 精确求解正定系统 matrix × X = rhs，返回同轴分子与公共正分母。
+pub(super) fn solve_spd_system(
+    matrix: &[Vec<OnlyDecimal>],
+    rhs: &[Vec<OnlyDecimal>],
+) -> Result<(Vec<Vec<OnlyDecimal>>, OnlyDecimal), PortfolioError> {
+    let size = matrix.len();
+    let right_columns = rhs.first().map_or(0, Vec::len);
+    if right_columns == 0
+        || rhs.len() != size
+        || matrix.iter().any(|row| row.len() != size)
+        || rhs.iter().any(|row| row.len() != right_columns)
+    {
+        return Err(numeric("quadratic linear system dimensions do not match"));
+    }
+
+    let zero = "0".parse()?;
+    let one = "1".parse()?;
+    let minimum = COEFFICIENT_MIN.parse()?;
+    let maximum = COEFFICIENT_MAX.parse()?;
+    let check_coefficient = |value: &OnlyDecimal| ensure_coefficient(value, &minimum, &maximum);
+    let multiplier = integer_multiplier(matrix.iter().chain(rhs).flatten())?;
+    let system = matrix
+        .iter()
+        .zip(rhs)
+        .map(|(coefficients, right)| {
+            coefficients
+                .iter()
+                .chain(right)
+                .map(|value| {
+                    let value = scale_to_integer(value, &multiplier, &zero)?;
+                    check_coefficient(&value)?;
+                    Ok(value)
+                })
+                .collect::<Result<Vec<_>, PortfolioError>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (mut columns, mut denominator) =
+        bareiss_solve_columns(system, right_columns, &zero, &one, check_coefficient)?;
+    let divisor = common_divisor(&denominator, columns.iter().flatten(), &zero, &one)?;
+    if divisor != one {
+        denominator = exact_integer_divide(&denominator, &divisor)?;
+        for value in columns.iter_mut().flatten() {
+            *value = exact_integer_divide(value, &divisor)?;
+        }
+    }
+
+    let mut numerators = vec![Vec::new(); size];
+    for (index, column) in columns.into_iter().enumerate() {
+        for (coefficients, right) in matrix.iter().zip(rhs) {
+            if dot(coefficients, &column)? != only_multiply(&denominator, &right[index])? {
+                return Err(numeric(
+                    "quadratic linear system has a nonzero exact residual",
+                ));
+            }
+        }
+        for (row, value) in numerators.iter_mut().zip(column) {
+            row.push(value);
+        }
+    }
+    Ok((numerators, denominator))
+}
+
+fn bareiss_solve_columns(
+    mut system: Vec<Vec<OnlyDecimal>>,
+    right_columns: usize,
+    zero: &OnlyDecimal,
+    one: &OnlyDecimal,
+    check_coefficient: impl Fn(&OnlyDecimal) -> Result<(), PortfolioError>,
+) -> Result<(Vec<Vec<OnlyDecimal>>, OnlyDecimal), PortfolioError> {
+    let width = system.len();
+    let mut previous_pivot = one.clone();
+    // 正定矩阵按规范顺序消元时各枢轴为正，所有右端共用一次消元。
+    for column in 0..width {
+        let (prefix, trailing) = system.split_at_mut(column + 1);
+        let pivot_row = &prefix[column];
+        let pivot = &pivot_row[column];
+        if pivot <= zero {
+            return Err(numeric("quadratic reduced matrix has a nonpositive pivot"));
+        }
+        for row in trailing {
+            let eliminated = row[column].clone();
+            for index in column + 1..width + right_columns {
+                let numerator = only_subtract(
+                    &only_multiply(pivot, &row[index])?,
+                    &only_multiply(&eliminated, &pivot_row[index])?,
+                )?;
+                row[index] = exact_integer_divide(&numerator, &previous_pivot)?;
+                check_coefficient(&row[index])?;
+            }
+        }
+        previous_pivot = pivot.clone();
+    }
+
+    // 末枢轴等于行列式。以它缩放每列右端后，回代所得各项均是整数分子。
+    let denominator = previous_pivot;
+    let mut columns = vec![vec![zero.clone(); width]; right_columns];
+    for (right, numerators) in columns.iter_mut().enumerate() {
+        for (index, row) in system.iter().enumerate().rev() {
+            let scaled_right = only_multiply(&denominator, &row[width + right])?;
+            let known = dot(&row[index + 1..width], &numerators[index + 1..])?;
+            numerators[index] =
+                exact_integer_divide(&only_subtract(&scaled_right, &known)?, &row[index])?;
+            check_coefficient(&numerators[index])?;
+        }
+    }
+    Ok((columns, denominator))
+}
+
+fn integer_multiplier<'a>(
+    coefficients: impl Iterator<Item = &'a OnlyDecimal>,
+) -> Result<OnlyDecimal, PortfolioError> {
+    let scale = coefficients
+        .map(OnlyDecimal::fractional_precision)
+        .max()
+        .unwrap_or_default();
+    Ok(format!("1e{scale}").parse()?)
+}
+
+fn scale_to_integer(
+    value: &OnlyDecimal,
+    multiplier: &OnlyDecimal,
+    zero: &OnlyDecimal,
+) -> Result<OnlyDecimal, PortfolioError> {
+    // 倍率由全部输入的最大小数位数给出，这里只统一表示的精度。
+    Ok(only_quantize(&only_multiply(value, multiplier)?, zero)?)
+}
+
+fn ensure_coefficient(
+    coefficient: &OnlyDecimal,
+    minimum: &OnlyDecimal,
+    maximum: &OnlyDecimal,
+) -> Result<(), PortfolioError> {
+    if coefficient <= minimum || coefficient >= maximum {
+        return Err(numeric(
+            "quadratic integer coefficient exceeds the digit budget",
+        ));
+    }
+    Ok(())
+}
+
+fn common_divisor<'a>(
+    denominator: &OnlyDecimal,
+    numerators: impl Iterator<Item = &'a OnlyDecimal>,
+    zero: &OnlyDecimal,
+    one: &OnlyDecimal,
+) -> Result<OnlyDecimal, PortfolioError> {
+    let mut divisor = denominator.clone();
+    for numerator in numerators {
+        if divisor == *one {
+            break;
+        }
+        let mut remainder = only_remainder(numerator, &divisor)?;
+        while !remainder.is_zero() {
+            let next = only_remainder(&divisor, &remainder)?;
+            divisor = remainder;
+            remainder = next;
+        }
+        if divisor < *zero {
+            divisor = only_subtract(zero, &divisor)?;
+        }
+    }
+    Ok(divisor)
 }
 
 fn exact_integer_divide(
