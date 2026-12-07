@@ -16,8 +16,7 @@ use onlyalpha_backtest_analysis::{
 use onlyalpha_domain::{base::OnlyDomainModel, instrument::OnlyInstrument};
 use std::cell::Cell;
 
-#[path = "industry_backtest.rs"]
-mod backtest;
+use crate::attribution_test_replay as backtest;
 
 struct ConfirmedReceipt(OriginalIndustryReceipt);
 

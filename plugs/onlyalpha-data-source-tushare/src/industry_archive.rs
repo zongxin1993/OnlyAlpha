@@ -623,14 +623,14 @@ fn date_moment(
 }
 
 impl IndustryMoment {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if let Some(phase) = &self.phase {
             references([&phase.cut_identity, &phase.source_ref])?;
         }
         Ok(())
     }
 
-    fn proved_after(&self, other: &Self, relation: Option<&ReportCutRelation<'_>>) -> bool {
+    pub(crate) fn proved_after(&self, other: &Self, relation: Option<&ReportCutRelation<'_>>) -> bool {
         match self.unix_nanos.cmp(&other.unix_nanos) {
             Ordering::Greater => true,
             Ordering::Less => false,

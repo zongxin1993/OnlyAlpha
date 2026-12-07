@@ -51,7 +51,7 @@ pub struct SourceCutoff {
 }
 
 impl SourceCutoff {
-    fn record(&self) -> Value {
+    pub(crate) fn record(&self) -> Value {
         json!([
             self.unix_nanos.to_string(),
             self.identity,
@@ -141,7 +141,7 @@ impl SourceBinding {
     }
 }
 
-fn cut_record(cut: &AttributionCut) -> Value {
+pub(crate) fn cut_record(cut: &AttributionCut) -> Value {
     json!([
         cut.key.unix_nanos.to_string(),
         cut.key.sequence,
@@ -268,21 +268,21 @@ pub(crate) fn read_source(
     Ok(snapshot)
 }
 
-fn reference(value: &str) -> Result<(), SourceIssue> {
+pub(crate) fn reference(value: &str) -> Result<(), SourceIssue> {
     if value.is_empty() || value.len() > MAX_REFERENCE_BYTES || value.trim() != value {
         return Err(SourceIssue::Invalid);
     }
     Ok(())
 }
 
-fn sha256(value: &str) -> bool {
+pub(crate) fn sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn digest(record: &Value) -> String {
+pub(crate) fn digest(record: &Value) -> String {
     let bytes = serde_json::to_vec(record).expect("typed attribution digest record");
     onlyalpha_execution::digest(&bytes)
 }
@@ -318,7 +318,7 @@ pub struct SourceMoment {
 }
 
 impl SourceMoment {
-    fn record(&self) -> Value {
+    pub(crate) fn record(&self) -> Value {
         json!([
             self.unix_nanos.to_string(),
             self.opening.as_ref().map(PhaseProof::record),
@@ -349,7 +349,14 @@ impl SourceMoment {
     }
 
     fn relations(&self, binding: &SourceBinding) -> Result<[Option<Ordering>; 3], SourceIssue> {
-        let period = &binding.context.period;
+        self.relations_for(&binding.context.period, &binding.cutoff)
+    }
+
+    pub(crate) fn relations_for(
+        &self,
+        period: &AttributionPeriod,
+        cutoff: &SourceCutoff,
+    ) -> Result<[Option<Ordering>; 3], SourceIssue> {
         let opening = self.relative_to(
             period.start.key.unix_nanos,
             &period.start.identity,
@@ -360,46 +367,40 @@ impl SourceMoment {
             &period.end.identity,
             self.closing.as_ref(),
         )?;
-        let cutoff = self.relative_to(
-            binding.cutoff.unix_nanos,
-            &binding.cutoff.identity,
-            self.cutoff.as_ref(),
-        )?;
-        if binding.cutoff.identity == period.end.identity
-            || binding
-                .cutoff
+        let limit = self.relative_to(cutoff.unix_nanos, &cutoff.identity, self.cutoff.as_ref())?;
+        if cutoff.identity == period.end.identity
+            || cutoff
                 .closing
                 .as_ref()
                 .is_some_and(|proof| proof.order == Ordering::Equal)
         {
-            if matches!((closing, cutoff), (Some(left), Some(right)) if left != right) {
+            if matches!((closing, limit), (Some(left), Some(right)) if left != right) {
                 return Err(SourceIssue::Mismatch);
             }
-            let shared = closing.or(cutoff);
+            let shared = closing.or(limit);
             return Ok([opening, shared, shared]);
         }
         // Distinct phases in the same nanosecond may be compared via the
         // cutoff's independently checked relation to the close.
-        let strictly_later = binding.cutoff.unix_nanos > period.end.key.unix_nanos
-            || binding
-                .cutoff
+        let strictly_later = cutoff.unix_nanos > period.end.key.unix_nanos
+            || cutoff
                 .closing
                 .as_ref()
                 .is_some_and(|proof| proof.order == Ordering::Greater);
-        if matches!((closing, cutoff), (Some(close), Some(limit)) if close < limit
+        if matches!((closing, limit), (Some(close), Some(limit)) if close < limit
             || (strictly_later && close == Ordering::Equal && limit == Ordering::Equal))
         {
             return Err(SourceIssue::Mismatch);
         }
-        let closing = closing.or_else(|| match cutoff {
+        let closing = closing.or_else(|| match limit {
             Some(Ordering::Equal | Ordering::Greater) if strictly_later => Some(Ordering::Greater),
             _ => None,
         });
-        let cutoff = cutoff.or_else(|| match closing {
+        let limit = limit.or_else(|| match closing {
             Some(Ordering::Equal | Ordering::Less) if strictly_later => Some(Ordering::Less),
             _ => None,
         });
-        Ok([opening, closing, cutoff])
+        Ok([opening, closing, limit])
     }
 
     fn key_at(&self, boundary: CycleEventKey, order: Ordering) -> CycleEventKey {
@@ -418,6 +419,25 @@ impl SourceMoment {
             unix_nanos: self.unix_nanos,
             sequence,
         }
+    }
+
+    /// Compare an authenticated observation with the frozen report cutoff.
+    /// A coincident timestamp without a usable phase witness gives no ordering.
+    pub fn relative_to_report_cutoff(
+        &self,
+        binding: &SourceBinding,
+    ) -> Result<Option<Ordering>, SourceIssue> {
+        Ok(self.relations(binding)?[2])
+    }
+
+    /// Check whether a realized fact is available at the frozen report cutoff.
+    /// Source adapters can use this check before disclosing a derived diagnostic.
+    pub fn validate_realized_visibility(
+        &self,
+        binding: &SourceBinding,
+        acquired_at: Option<&Self>,
+    ) -> Result<(), SourceIssue> {
+        self.realized_key(binding, acquired_at).map(|_| ())
     }
 
     pub(crate) fn realized_key(
@@ -1018,7 +1038,7 @@ fn references<'a>(values: impl IntoIterator<Item = &'a String>) -> Result<(), So
     values.into_iter().try_for_each(|value| reference(value))
 }
 
-fn amount(value: &OnlyDecimal) -> Result<(), SourceIssue> {
+pub(crate) fn amount(value: &OnlyDecimal) -> Result<(), SourceIssue> {
     let plain = value
         .to_bounded_plain_string(92, 64)
         .ok_or(SourceIssue::Invalid)?;

@@ -10,7 +10,7 @@ use onlyalpha_domain::{
     identifiers::{OnlyInstrumentId, OnlyOrderId},
     instrument::OnlyInstrument,
     market::OnlyBar,
-    numeric::only_multiply,
+    numeric::{OnlyDecimal, only_multiply},
     time::OnlyTimestamp,
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
@@ -18,7 +18,7 @@ use onlyalpha_runtime::{
     OnlyAlphaRuntime, RunConfiguration,
     trading::backtest::{
         BacktestAttributionSelection, BoundCallbackBacktest, CompletedCallbackBacktest, Error,
-        NextOpenPolicy, SingleInstrumentReplay, Source,
+        MarketInput, NextOpenPolicy, SingleInstrumentReplay, Source,
     },
 };
 use onlyalpha_strategy::{
@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 struct BuyOnce {
     definition: StrategyDefinition,
     signal: OnlyTimestamp,
+    quantity: OnlyDecimal,
 }
 
 impl CallbackStrategy for BuyOnce {
@@ -46,7 +47,7 @@ impl CallbackStrategy for BuyOnce {
 
     fn on_bar(&self, context: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
         if context.time.as_of == &self.signal {
-            InstrumentDecision::target_quantity("6".parse().unwrap(), "controlled opening holding")
+            InstrumentDecision::target_quantity(self.quantity.clone(), "controlled opening holding")
         } else {
             InstrumentDecision::hold("hold")
         }
@@ -103,7 +104,7 @@ impl NextOpenPolicy for FixedFeePolicy {
     fn admission(&self, order: &Value, price: &OnlyPrice, context: &Value) -> Result<Value, Error> {
         assert_eq!(order["side"], "BUY");
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../test-data/execution/domain-inputs.json"
+            "../../../../../test-data/execution/domain-inputs.json"
         ))
         .unwrap();
         let mut contract = fixture["fee_contract"].clone();
@@ -187,8 +188,28 @@ pub(super) fn run() -> (
     OnlyTradingCalendar,
     OnlyInstrument,
 ) {
+    let (completed, calendar, instrument, _) = run_with_closes("6", "110.00");
+    (completed, calendar, instrument)
+}
+
+pub(super) fn shenzhen_calendar(shanghai: &OnlyTradingCalendar) -> OnlyTradingCalendar {
+    let mut record = shanghai.to_record();
+    record["venue_id"]["value"] = json!("XSHE");
+    record["calendar_id"]["value"] = json!("controlled-shenzhen-equities");
+    OnlyTradingCalendar::from_record(&record).unwrap()
+}
+
+pub(super) fn run_with_closes(
+    target: &str,
+    final_close: &str,
+) -> (
+    CompletedCallbackBacktest,
+    OnlyTradingCalendar,
+    OnlyInstrument,
+    [MarketInput; 2],
+) {
     let mut instrument: Value = serde_json::from_str(
-        include_str!("../../../../test-data/domain/instrument-records-v2.jsonl")
+        include_str!("../../../../../test-data/domain/instrument-records-v2.jsonl")
             .lines()
             .next()
             .unwrap(),
@@ -204,7 +225,7 @@ pub(super) fn run() -> (
     instrument["settlement_currency"] = cny;
     let instrument = OnlyInstrument::from_record(instrument).unwrap();
     let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../test-data/settlement/common-v1.json"
+        "../../../../../test-data/settlement/common-v1.json"
     ))
     .unwrap();
     let mut calendar = fixture["calendar"].clone();
@@ -220,7 +241,7 @@ pub(super) fn run() -> (
         ("2025-01-06", "06:56", "06:57", "100.00"),
         ("2025-01-06", "06:57", "06:58", "100.00"),
         ("2025-01-06", "06:59", "07:00", "100.00"),
-        ("2025-01-07", "06:59", "07:00", "110.00"),
+        ("2025-01-07", "06:59", "07:00", final_close),
     ].into_iter().map(|(day, start, end, value)| {
         let price = json!({"schema_version":1,"value":value,"precision":2});
         let end = format!("{day}T{end}:00Z");
@@ -258,6 +279,7 @@ pub(super) fn run() -> (
         )
         .unwrap(),
         signal,
+        quantity: target.parse().unwrap(),
     };
     let generation = "a".repeat(64);
     let scope = Scope::backtest(
@@ -308,6 +330,7 @@ pub(super) fn run() -> (
     let inputs = request.inputs.records();
     let selection =
         BacktestAttributionSelection::new(inputs[2].identity(), inputs[3].identity()).unwrap();
+    let closing_inputs = [inputs[2].clone(), inputs[3].clone()];
     let mut task = OnlyAlphaRuntime::new()
         .unwrap()
         .backtest_callback(request, Box::new(policy))
@@ -317,5 +340,6 @@ pub(super) fn run() -> (
         task.finish_with_attribution(selection).unwrap(),
         calendar,
         instrument,
+        closing_inputs,
     )
 }

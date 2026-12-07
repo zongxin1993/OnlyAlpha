@@ -1,7 +1,9 @@
 //! Read-only attribution over proof-bound backtest observations.
 
 mod assembly;
+mod daily_comparison_window;
 mod evidence;
+mod published_index;
 mod sources;
 
 use onlyalpha_analytics::{
@@ -13,6 +15,8 @@ use onlyalpha_domain::numeric::OnlyDecimal;
 use std::{collections::BTreeMap, fmt};
 
 pub use assembly::analyze_backtest_attribution;
+pub use daily_comparison_window::VerifiedDailyComparisonWindow;
+pub use published_index::*;
 pub use sources::*;
 
 /// Frozen selections supplied to the trusted readers. Missing selections leave
