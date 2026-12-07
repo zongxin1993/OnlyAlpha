@@ -22,7 +22,7 @@ use onlyalpha_runtime::{
     OnlyAlphaRuntime, RunConfiguration,
     trading::backtest::{
         BacktestAttributionSelection, BoundCallbackBacktest, CompletedCallbackBacktest, Error,
-        NextOpenPolicy, SingleInstrumentReplay, Source,
+        MarketInput, NextOpenPolicy, SingleInstrumentReplay, Source, VerifiedBacktestAttribution,
     },
 };
 use onlyalpha_strategy::{
@@ -34,6 +34,9 @@ use onlyalpha_strategy::{
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[path = "factor_archive_projection.rs"]
+mod factor_archive_projection;
 
 struct TargetStrategy {
     definition: StrategyDefinition,
@@ -196,8 +199,31 @@ impl NextOpenPolicy for FixedFeePolicy {
     }
 }
 
-fn bars(instrument: &OnlyInstrument) -> Vec<OnlyBar> {
-    (30..)
+#[derive(Clone, Copy)]
+enum ReplayCuts {
+    Intraday,
+    CommonDaily,
+}
+
+fn bars(instrument: &OnlyInstrument, cuts: ReplayCuts) -> Vec<OnlyBar> {
+    let sessions = match cuts {
+        ReplayCuts::Intraday => [
+            ("2025-01-06", "01:30", "01:31"),
+            ("2025-01-06", "01:31", "01:32"),
+            ("2025-01-06", "01:32", "01:33"),
+            ("2025-01-06", "01:33", "01:34"),
+            ("2025-01-06", "01:34", "01:35"),
+        ],
+        ReplayCuts::CommonDaily => [
+            ("2025-01-06", "06:56", "06:57"),
+            ("2025-01-06", "06:57", "06:58"),
+            ("2025-01-06", "06:59", "07:00"),
+            ("2025-01-07", "06:59", "07:00"),
+            ("2025-01-08", "06:59", "07:00"),
+        ],
+    };
+    sessions
+        .into_iter()
         .zip([
             ("98.00", "98.00"),
             ("99.00", "99.00"),
@@ -205,9 +231,9 @@ fn bars(instrument: &OnlyInstrument) -> Vec<OnlyBar> {
             ("100.00", "110.00"),
             ("120.00", "120.00"),
         ])
-        .map(|(minute, (open, close))| {
-            let start = format!("2025-01-06T01:{minute}:00Z");
-            let end = format!("2025-01-06T01:{}:00Z", minute + 1);
+        .map(|((day, start, end), (open, close))| {
+            let start = format!("{day}T{start}:00Z");
+            let end = format!("{day}T{end}:00Z");
             let price = |value| json!({"schema_version":1,"value":value,"precision":2});
             OnlyBar::from_record(&json!({
                 "schema_version":1,
@@ -226,7 +252,7 @@ fn bars(instrument: &OnlyInstrument) -> Vec<OnlyBar> {
                 "quote_volume":null,"turnover":null,"trade_count":10,"open_interest":null,
                 "bar_start":start,"bar_end":end,"ts_event":end,"ts_init":end,
                 "is_closed":true,"revision":0,"adjustment_type":"RAW",
-                "trading_day":"2025-01-06","session_type":"REGULAR",
+                "trading_day":day,"session_type":"REGULAR",
             }))
             .unwrap()
         })
@@ -249,8 +275,14 @@ impl AttributionSourceReader for FrozenFixtureReader {
     }
 }
 
-#[test]
-fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy() {
+struct PublicReplay<'a> {
+    instrument: &'a OnlyInstrument,
+    calendar: &'a OnlyTradingCalendar,
+    strategy: &'a TargetStrategy,
+    complete: &'a dyn Fn() -> (CompletedCallbackBacktest, [MarketInput; 2]),
+}
+
+fn with_public_replay(cuts: ReplayCuts, test: impl FnOnce(PublicReplay<'_>)) {
     let mut instrument_row: Value = serde_json::from_str(
         include_str!("../../../../test-data/domain/instrument-records-v2.jsonl")
             .lines()
@@ -261,6 +293,12 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
     let cny = json!({"schema_version":1,"code":"CNY","precision":2,"currency_type":"FIAT"});
     instrument_row["record"]["quote_currency"] = cny.clone();
     instrument_row["record"]["settlement_currency"] = cny;
+    if matches!(cuts, ReplayCuts::CommonDaily) {
+        instrument_row["record"]["instrument_id"]["symbol"]["value"] = json!("600000");
+        instrument_row["record"]["instrument_id"]["venue"]["value"] = json!("XSHG");
+        instrument_row["record"]["raw_symbol"]["value"] = json!("600000");
+        instrument_row["record"]["timezone"] = json!("Asia/Shanghai");
+    }
     let instrument = OnlyInstrument::from_record(&instrument_row["record"]).unwrap();
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../test-data/settlement/common-v1.json"
@@ -268,12 +306,19 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
     .unwrap();
     let mut calendar = fixture["calendar"].clone();
     calendar["calendar_id"]["value"] = json!("attribution-test-calendar");
-    calendar["venue_id"]["value"] = json!("X");
+    match cuts {
+        ReplayCuts::Intraday => calendar["venue_id"]["value"] = json!("X"),
+        ReplayCuts::CommonDaily => {
+            calendar["timezone"]["name"] = json!("Asia/Shanghai");
+            calendar["sessions"][0]["opens_at"] = json!("09:30:00");
+            calendar["sessions"][0]["closes_at"] = json!("15:00:00");
+        }
+    }
     calendar["effective_from"] = json!("2025-01-01");
     calendar["effective_to"] = json!("2026-01-01");
     calendar["holidays"] = json!([]);
     let calendar = OnlyTradingCalendar::from_record(&calendar).unwrap();
-    let bars = bars(&instrument);
+    let bars = bars(&instrument, cuts);
     let sample_start = OnlyTimestamp::from_datetime(*bars[1].bar_start());
     let opening_signal = OnlyTimestamp::from_datetime(*bars[1].bar_end());
     let increase_signal = OnlyTimestamp::from_datetime(*bars[2].bar_end());
@@ -353,20 +398,31 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
         &policy,
     )
     .unwrap();
-    let complete = || -> CompletedCallbackBacktest {
+    let complete = || {
         let request = bound.request(&[]).unwrap();
         let inputs = request.inputs.records();
         let selection =
             BacktestAttributionSelection::new(inputs[2].identity(), inputs[3].identity()).unwrap();
+        let closing_inputs = [inputs[2].clone(), inputs[3].clone()];
         let mut task = OnlyAlphaRuntime::new()
             .unwrap()
             .backtest_callback(request, Box::new(policy.clone()))
             .unwrap();
         task.run(|_, _| Ok(())).unwrap();
-        task.finish_with_attribution(selection).unwrap()
+        (
+            task.finish_with_attribution(selection).unwrap(),
+            closing_inputs,
+        )
     };
-    let completed = complete();
-    let verified = completed.attribution_window().unwrap();
+    test(PublicReplay {
+        instrument: &instrument,
+        calendar: &calendar,
+        strategy: &strategy,
+        complete: &complete,
+    });
+}
+
+fn source_context(verified: &VerifiedBacktestAttribution) -> SourceContext {
     let cut = |row: &onlyalpha_runtime::trading::backtest::VerifiedBacktestAttributionCut| {
         AttributionCut {
             key: CycleEventKey {
@@ -376,7 +432,7 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
             identity: row.identity().into(),
         }
     };
-    let context = SourceContext {
+    SourceContext {
         run: verified.run_fingerprint().into(),
         portfolio: AttributionPortfolioScope {
             portfolio_id: verified.account_id().into(),
@@ -387,7 +443,29 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
             end: cut(verified.end()),
             currency: verified.currency().clone(),
         },
-    };
+    }
+}
+
+fn fixture_pin(snapshot: &SourceSnapshot) -> SourcePin {
+    SourcePin {
+        kind: snapshot.binding.kind,
+        source_id: snapshot.binding.source_id.clone(),
+        revision: snapshot.binding.revision.clone(),
+        snapshot: snapshot.binding.snapshot.clone(),
+        content_sha256: snapshot.content_sha256(),
+        cutoff: snapshot.binding.cutoff.clone(),
+    }
+}
+
+#[test]
+fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy() {
+    with_public_replay(ReplayCuts::Intraday, reconcile_paid_window);
+}
+
+fn reconcile_paid_window(replay: PublicReplay<'_>) {
+    let (completed, _) = (replay.complete)();
+    let verified = completed.attribution_window().unwrap();
+    let context = source_context(verified);
     let cutoff = SourceCutoff {
         unix_nanos: verified.end().time_nanos() + 3,
         identity: "report-cutoff".into(),
@@ -424,7 +502,7 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
         SourceKind::AssetReturns,
         "total-return-source",
         SourceFacts::AssetReturns(vec![AssetReturnFact {
-            instrument: specification.instrument_id().clone(),
+            instrument: replay.instrument.specification().instrument_id().clone(),
             source_ref: "verified-total-return".into(),
             value: "0.1".parse().unwrap(),
             known_at: moment(1),
@@ -432,25 +510,17 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
             basis: AssetReturnBasis::TotalReturnExcludingAccountFees,
         }]),
     );
-    let pin = |snapshot: &SourceSnapshot| SourcePin {
-        kind: snapshot.binding.kind,
-        source_id: snapshot.binding.source_id.clone(),
-        revision: snapshot.binding.revision.clone(),
-        snapshot: snapshot.binding.snapshot.clone(),
-        content_sha256: snapshot.content_sha256(),
-        cutoff: cutoff.clone(),
-    };
     let request = BacktestAttributionRequest {
         cutoff: cutoff.clone(),
         sources: BacktestAttributionSources {
-            cash_return: Some(pin(&cash_return)),
-            asset_returns: Some(pin(&asset_return)),
+            cash_return: Some(fixture_pin(&cash_return)),
+            asset_returns: Some(fixture_pin(&asset_return)),
             ..Default::default()
         },
         strategy_requires_formal_reconciliation: false,
     };
     let reader = FrozenFixtureReader([cash_return, asset_return]);
-    let calls = strategy.calls.load(Ordering::Relaxed);
+    let calls = replay.strategy.calls.load(Ordering::Relaxed);
     let report = analyze_backtest_attribution(verified, &request, &reader).unwrap();
     let asset = &report.absolute_holdings.report;
     let value = |decimal: &str| Metric::Value(decimal.parse().unwrap());
@@ -469,9 +539,9 @@ fn public_entry_reconciles_the_paid_window_and_reads_without_rerunning_strategy(
         report.relative_holdings,
         AttributionView::SourceIssue(SourceIssue::Unselected)
     ));
-    assert_eq!(strategy.calls.load(Ordering::Relaxed), calls);
+    assert_eq!(replay.strategy.calls.load(Ordering::Relaxed), calls);
 
-    let rebuilt = complete();
+    let (rebuilt, _) = (replay.complete)();
     let replay_report =
         analyze_backtest_attribution(rebuilt.attribution_window().unwrap(), &request, &reader)
             .unwrap();

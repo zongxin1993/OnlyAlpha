@@ -264,6 +264,14 @@ pub(crate) fn read_source(
     if snapshot.content_sha256() != pin.content_sha256 {
         return Err(SourceIssue::Mismatch);
     }
+    if let SourceFacts::FactorReturns(delivery) = &snapshot.facts
+        && delivery
+            .rows
+            .iter()
+            .any(|row| row.unit != AttributionFactorReturnUnit::DecimalSimpleReturn)
+    {
+        return Err(SourceIssue::Invalid);
+    }
     snapshot.facts.sort_rows();
     Ok(snapshot)
 }
@@ -643,6 +651,7 @@ pub struct FactorModelFact {
     pub version: String,
     pub currency: OnlyCurrency,
     pub factors: Vec<AttributionFactorDefinition>,
+    pub timing: OpeningTiming,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,6 +679,23 @@ pub struct FactorReturnFact {
     pub value: OnlyDecimal,
 }
 
+/// Model identity attested for an entire factor delivery, including an empty one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactorDelivery<T> {
+    pub model_id: String,
+    pub model_version: String,
+    pub rows: Vec<T>,
+}
+
+impl<T> FactorDelivery<T> {
+    pub(crate) fn require_model(&self, model_id: &str, version: &str) -> Result<(), SourceIssue> {
+        if self.model_id != model_id || self.model_version != version {
+            return Err(SourceIssue::Mismatch);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceFacts {
     AssetReturns(Vec<AssetReturnFact>),
@@ -678,12 +704,12 @@ pub enum SourceFacts {
     Benchmark(BenchmarkSnapshot),
     Strategy(Vec<StrategyIdentityFact>),
     FactorModel(FactorModelFact),
-    FactorExposures(Vec<FactorExposureFact>),
-    FactorReturns(Vec<FactorReturnFact>),
+    FactorExposures(FactorDelivery<FactorExposureFact>),
+    FactorReturns(FactorDelivery<FactorReturnFact>),
 }
 
 impl SourceFacts {
-    fn kind(&self) -> SourceKind {
+    pub(crate) fn kind(&self) -> SourceKind {
         match self {
             Self::AssetReturns(_) => SourceKind::AssetReturns,
             Self::CashReturn(_) => SourceKind::CashReturn,
@@ -696,7 +722,7 @@ impl SourceFacts {
         }
     }
 
-    fn record(&self) -> Value {
+    pub(crate) fn record(&self) -> Value {
         let body = match self {
             Self::AssetReturns(rows) => json!(row_digests(rows, |row| {
                 let basis = match row.basis {
@@ -751,41 +777,50 @@ impl SourceFacts {
                 row_digests(&model.factors, |row| json!([
                     row.factor_id,
                     row.exposure_unit
-                ]))
+                ])),
+                model.timing.record()
             ]),
-            Self::FactorExposures(rows) => json!(row_digests(rows, |row| json!([
-                row.model_id,
-                row.model_version,
-                row.instrument.to_record(),
-                row.factor_id,
-                row.exposure_unit,
-                row.source_ref,
-                row.timing.record(),
-                row.value.to_string()
-            ]))),
-            Self::FactorReturns(rows) => json!(row_digests(rows, |row| {
-                let unit = match row.unit {
-                    AttributionFactorReturnUnit::DecimalSimpleReturn => "decimal",
-                    AttributionFactorReturnUnit::PercentagePoints => "percentage-points",
-                    AttributionFactorReturnUnit::BasisPoints => "basis-points",
-                };
-                json!([
+            Self::FactorExposures(delivery) => json!([
+                delivery.model_id,
+                delivery.model_version,
+                row_digests(&delivery.rows, |row| json!([
                     row.model_id,
                     row.model_version,
+                    row.instrument.to_record(),
                     row.factor_id,
                     row.exposure_unit,
                     row.source_ref,
-                    row.known_at.record(),
-                    row.acquired_at.as_ref().map(SourceMoment::record),
-                    unit,
+                    row.timing.record(),
                     row.value.to_string()
-                ])
-            })),
+                ]))
+            ]),
+            Self::FactorReturns(delivery) => json!([
+                delivery.model_id,
+                delivery.model_version,
+                row_digests(&delivery.rows, |row| {
+                    let unit = match row.unit {
+                        AttributionFactorReturnUnit::DecimalSimpleReturn => "decimal",
+                        AttributionFactorReturnUnit::PercentagePoints => "percentage-points",
+                        AttributionFactorReturnUnit::BasisPoints => "basis-points",
+                    };
+                    json!([
+                        row.model_id,
+                        row.model_version,
+                        row.factor_id,
+                        row.exposure_unit,
+                        row.source_ref,
+                        row.known_at.record(),
+                        row.acquired_at.as_ref().map(SourceMoment::record),
+                        unit,
+                        row.value.to_string()
+                    ])
+                })
+            ]),
         };
         json!([self.kind().tag(), body])
     }
 
-    fn validate(&self, binding: &SourceBinding) -> Result<(), SourceIssue> {
+    pub(crate) fn validate(&self, binding: &SourceBinding) -> Result<(), SourceIssue> {
         match self {
             Self::AssetReturns(rows) => {
                 row_keys(rows, MAX_ROWS, |row| row.instrument.to_string())?;
@@ -827,33 +862,26 @@ impl SourceFacts {
                 for row in &model.factors {
                     references([&row.factor_id, &row.exposure_unit])?;
                 }
+                consistent(model.timing.keys(binding))?;
             }
-            Self::FactorExposures(rows) => {
-                row_keys(rows, MAX_ROWS, |row| {
+            Self::FactorExposures(delivery) => {
+                references([&delivery.model_id, &delivery.model_version])?;
+                row_keys(&delivery.rows, MAX_ROWS, |row| {
                     (row.instrument.to_string(), row.factor_id.as_str())
                 })?;
-                for row in rows {
-                    references([
-                        &row.model_id,
-                        &row.model_version,
-                        &row.factor_id,
-                        &row.exposure_unit,
-                        &row.source_ref,
-                    ])?;
+                for row in &delivery.rows {
+                    delivery.require_model(&row.model_id, &row.model_version)?;
+                    references([&row.factor_id, &row.exposure_unit, &row.source_ref])?;
                     amount(&row.value)?;
                     consistent(row.timing.keys(binding))?;
                 }
             }
-            Self::FactorReturns(rows) => {
-                row_keys(rows, MAX_FACTORS, |row| row.factor_id.as_str())?;
-                for row in rows {
-                    references([
-                        &row.model_id,
-                        &row.model_version,
-                        &row.factor_id,
-                        &row.exposure_unit,
-                        &row.source_ref,
-                    ])?;
+            Self::FactorReturns(delivery) => {
+                references([&delivery.model_id, &delivery.model_version])?;
+                row_keys(&delivery.rows, MAX_FACTORS, |row| row.factor_id.as_str())?;
+                for row in &delivery.rows {
+                    delivery.require_model(&row.model_id, &row.model_version)?;
+                    references([&row.factor_id, &row.exposure_unit, &row.source_ref])?;
                     amount(&row.value)?;
                     consistent(row.known_at.realized_key(binding, row.acquired_at.as_ref()))?;
                 }
@@ -883,11 +911,13 @@ impl SourceFacts {
             Self::FactorModel(model) => model
                 .factors
                 .sort_by(|left, right| left.factor_id.cmp(&right.factor_id)),
-            Self::FactorExposures(rows) => {
-                rows.sort_by_cached_key(|row| (row.instrument.to_string(), row.factor_id.clone()))
-            }
-            Self::FactorReturns(rows) => {
-                rows.sort_by(|left, right| left.factor_id.cmp(&right.factor_id));
+            Self::FactorExposures(delivery) => delivery
+                .rows
+                .sort_by_cached_key(|row| (row.instrument.to_string(), row.factor_id.clone())),
+            Self::FactorReturns(delivery) => {
+                delivery
+                    .rows
+                    .sort_by(|left, right| left.factor_id.cmp(&right.factor_id));
             }
         }
     }

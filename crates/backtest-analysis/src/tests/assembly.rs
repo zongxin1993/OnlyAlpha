@@ -58,6 +58,27 @@ fn opening_timing() -> OpeningTiming {
     }
 }
 
+fn factor_model(context: &SourceContext, timing: OpeningTiming) -> FactorModelFact {
+    FactorModelFact {
+        model_id: "model".into(),
+        version: "v1".into(),
+        currency: context.period.currency.clone(),
+        factors: vec![AttributionFactorDefinition {
+            factor_id: "factor".into(),
+            exposure_unit: "beta".into(),
+        }],
+        timing,
+    }
+}
+
+fn factor_delivery<T>(version: &str, rows: Vec<T>) -> FactorDelivery<T> {
+    FactorDelivery {
+        model_id: "model".into(),
+        model_version: version.into(),
+        rows,
+    }
+}
+
 fn source(
     reader: &mut Reader,
     context: &SourceContext,
@@ -678,6 +699,473 @@ fn rejected_off_benchmark_reference_leaves_active_contribution_and_other_effects
 }
 
 #[test]
+fn model_definition_must_be_usable_at_the_opening_cut() {
+    let context = sample_context();
+    let mut request = request();
+    let mut reader = Reader::default();
+    let fixture = Fixture::new(&context, vec![position("A.X", "600")], "400", "1065");
+    let owner = fixture.owner(&[]);
+    let valid = opening_timing();
+    let start = &context.period.start;
+    let verified_opening = SourceMoment {
+        opening: Some(PhaseProof {
+            boundary: start.identity.clone(),
+            order: std::cmp::Ordering::Equal,
+            source_ref: "model-opening-witness".into(),
+        }),
+        ..moment(start.key.unix_nanos)
+    };
+    for (timing, expected) in [
+        (
+            OpeningTiming {
+                acquired_at: Some(verified_opening.clone()),
+                ..valid.clone()
+            },
+            None,
+        ),
+        (
+            OpeningTiming {
+                effective_until: Some(verified_opening.clone()),
+                ..valid.clone()
+            },
+            Some(SourceIssue::InapplicableAtOpening),
+        ),
+        (
+            OpeningTiming {
+                acquired_at: Some(moment(11)),
+                ..valid.clone()
+            },
+            Some(SourceIssue::InapplicableAtOpening),
+        ),
+        (
+            OpeningTiming {
+                known_at: moment(11),
+                acquired_at: None,
+                ..valid.clone()
+            },
+            Some(SourceIssue::InapplicableAtOpening),
+        ),
+        (
+            OpeningTiming {
+                acquired_at: None,
+                ..valid.clone()
+            },
+            Some(SourceIssue::MissingAcquisition),
+        ),
+        (
+            OpeningTiming {
+                acquired_at: Some(moment(10)),
+                ..valid.clone()
+            },
+            Some(SourceIssue::UnprovedPhase),
+        ),
+        (
+            OpeningTiming {
+                acquired_at: Some(moment(5)),
+                ..valid.clone()
+            },
+            Some(SourceIssue::Invalid),
+        ),
+    ] {
+        let pin = source(
+            &mut reader,
+            &context,
+            &request.cutoff,
+            SourceKind::FactorModel,
+            SourceFacts::FactorModel(factor_model(&context, timing)),
+        );
+        request.sources.factor_model = Some(pin.clone());
+        let report = assemble(&context, &request, &reader, &owner).unwrap();
+        assert_eq!(
+            report.absolute_holdings.report.actual.actual_return,
+            value(".065")
+        );
+        let model_source = &report.sources[&SourceKind::FactorModel];
+        if let Some(reason) = expected {
+            assert_eq!(
+                *model_source,
+                AttributionSourceEvidence::Issue {
+                    selection: Some(pin),
+                    reason,
+                }
+            );
+            assert_eq!(report.absolute_factor, AttributionView::SourceIssue(reason));
+        } else {
+            assert_eq!(*model_source, AttributionSourceEvidence::Consumed(pin));
+            assert!(matches!(
+                report.absolute_factor,
+                AttributionView::Available(_)
+            ));
+
+            let Some(Ok(Some(snapshot))) = reader.0.get_mut(&SourceKind::FactorModel) else {
+                panic!("missing model fixture");
+            };
+            let SourceFacts::FactorModel(model) = &mut snapshot.facts else {
+                panic!("expected factor model");
+            };
+            model.timing.acquired_at = valid.acquired_at.clone();
+            let report = assemble(&context, &request, &reader, &owner).unwrap();
+            assert_eq!(
+                report.absolute_factor,
+                AttributionView::SourceIssue(SourceIssue::Mismatch)
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_model_receipt_preserves_independent_late_row_evidence() {
+    use onlyalpha_analytics::AttributionFactorReturnUnit;
+
+    let context = sample_context();
+    let mut request = request();
+    let mut reader = Reader::default();
+    let fixture = Fixture::new(&context, vec![position("A.X", "600")], "400", "1065");
+    let owner = fixture.owner(&[]);
+    request.sources.factor_model = Some(source(
+        &mut reader,
+        &context,
+        &request.cutoff,
+        SourceKind::FactorModel,
+        SourceFacts::FactorModel(factor_model(&context, opening_timing())),
+    ));
+    reader.0.remove(&SourceKind::FactorModel);
+    let exposure = |instrument: &str, acquisition| FactorExposureFact {
+        model_id: "model".into(),
+        model_version: "v1".into(),
+        instrument: instrument.parse().unwrap(),
+        factor_id: "factor".into(),
+        exposure_unit: "beta".into(),
+        source_ref: instrument.into(),
+        timing: OpeningTiming {
+            acquired_at: Some(moment(acquisition)),
+            ..opening_timing()
+        },
+        value: decimal("2"),
+    };
+    let realized = |acquired_at, unit| FactorReturnFact {
+        model_id: "model".into(),
+        model_version: "v1".into(),
+        factor_id: "factor".into(),
+        exposure_unit: "beta".into(),
+        source_ref: "factor-return".into(),
+        known_at: moment(21),
+        acquired_at: Some(moment(acquired_at)),
+        unit,
+        value: decimal(".03"),
+    };
+    for (exposure_acquired_at, return_acquired_at, outside) in [(7, 22, false), (11, 31, true)] {
+        request.sources.factor_exposures = Some(source(
+            &mut reader,
+            &context,
+            &request.cutoff,
+            SourceKind::FactorExposures,
+            SourceFacts::FactorExposures(factor_delivery(
+                "v1",
+                vec![exposure("A.X", exposure_acquired_at), exposure("B.X", 11)],
+            )),
+        ));
+        request.sources.factor_returns = Some(source(
+            &mut reader,
+            &context,
+            &request.cutoff,
+            SourceKind::FactorReturns,
+            SourceFacts::FactorReturns(factor_delivery(
+                "v1",
+                vec![realized(
+                    return_acquired_at,
+                    AttributionFactorReturnUnit::DecimalSimpleReturn,
+                )],
+            )),
+        ));
+        let report = assemble(&context, &request, &reader, &owner).unwrap();
+        assert_eq!(
+            report.absolute_factor,
+            AttributionView::SourceIssue(SourceIssue::Missing)
+        );
+        assert_eq!(
+            report.absolute_holdings.report.actual.actual_return,
+            value(".065")
+        );
+        for (kind, late_reason) in [
+            (
+                SourceKind::FactorExposures,
+                SourceIssue::InapplicableAtOpening,
+            ),
+            (SourceKind::FactorReturns, SourceIssue::OutsideCutoff),
+        ] {
+            let evidence = &report.sources[&kind];
+            if outside {
+                assert!(
+                    matches!(evidence, AttributionSourceEvidence::Omitted { rows, .. }
+                    if rows.len() == 1 && rows[0].reason == late_reason)
+                );
+            } else {
+                assert!(matches!(
+                    evidence,
+                    AttributionSourceEvidence::Issue {
+                        reason: SourceIssue::Missing,
+                        ..
+                    }
+                ));
+            }
+        }
+        if outside {
+            reader
+                .0
+                .insert(SourceKind::FactorModel, Err(SourceReadError::Unreadable));
+            let unreadable = assemble(&context, &request, &reader, &owner).unwrap();
+            assert_eq!(
+                unreadable.absolute_factor,
+                AttributionView::SourceIssue(SourceIssue::Unreadable)
+            );
+            for kind in [SourceKind::FactorExposures, SourceKind::FactorReturns] {
+                assert_eq!(unreadable.sources[&kind], report.sources[&kind]);
+            }
+            reader.0.remove(&SourceKind::FactorModel);
+        }
+    }
+    for (acquired_at, unit) in [
+        (22, AttributionFactorReturnUnit::PercentagePoints),
+        (31, AttributionFactorReturnUnit::BasisPoints),
+    ] {
+        request.sources.factor_returns = Some(source(
+            &mut reader,
+            &context,
+            &request.cutoff,
+            SourceKind::FactorReturns,
+            SourceFacts::FactorReturns(factor_delivery("v1", vec![realized(acquired_at, unit)])),
+        ));
+        let report = assemble(&context, &request, &reader, &owner).unwrap();
+        assert!(matches!(
+            report.sources[&SourceKind::FactorReturns],
+            AttributionSourceEvidence::Issue {
+                reason: SourceIssue::Invalid,
+                ..
+            }
+        ));
+    }
+
+    let mut conflicting = realized(22, AttributionFactorReturnUnit::DecimalSimpleReturn);
+    conflicting.exposure_unit = "other-unit".into();
+    request.sources.factor_returns = Some(source(
+        &mut reader,
+        &context,
+        &request.cutoff,
+        SourceKind::FactorReturns,
+        SourceFacts::FactorReturns(factor_delivery("v1", vec![conflicting])),
+    ));
+    let report = assemble(&context, &request, &reader, &owner).unwrap();
+    assert_eq!(
+        report.absolute_factor,
+        AttributionView::SourceIssue(SourceIssue::Missing)
+    );
+    for kind in [SourceKind::FactorExposures, SourceKind::FactorReturns] {
+        assert!(matches!(
+            report.sources[&kind],
+            AttributionSourceEvidence::Issue {
+                reason: SourceIssue::Mismatch,
+                ..
+            }
+        ));
+    }
+
+    reader.0.remove(&SourceKind::FactorReturns);
+    let report = assemble(&context, &request, &reader, &owner).unwrap();
+    assert!(matches!(
+        &report.sources[&SourceKind::FactorExposures],
+        AttributionSourceEvidence::Omitted { rows, .. }
+            if rows.len() == 1 && rows[0].reason == SourceIssue::InapplicableAtOpening
+    ));
+    assert!(matches!(
+        report.sources[&SourceKind::FactorReturns],
+        AttributionSourceEvidence::Issue {
+            reason: SourceIssue::Missing,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn inapplicable_model_keeps_its_verified_identity_for_dependent_sources() {
+    let context = sample_context();
+    let mut request = request();
+    let mut reader = Reader::default();
+    let fixture = Fixture::new(&context, vec![position("A.X", "600")], "400", "1065");
+    let owner = fixture.owner(&[]);
+    let timing = OpeningTiming {
+        acquired_at: Some(moment(11)),
+        ..opening_timing()
+    };
+    request.sources.factor_model = Some(source(
+        &mut reader,
+        &context,
+        &request.cutoff,
+        SourceKind::FactorModel,
+        SourceFacts::FactorModel(factor_model(&context, timing)),
+    ));
+    for (version, row_version, unit, publisher, expected) in [
+        ("v1", "v1", "beta", "frozen-source", SourceIssue::Missing),
+        ("v2", "v2", "beta", "frozen-source", SourceIssue::Mismatch),
+        ("v1", "v2", "beta", "frozen-source", SourceIssue::Mismatch),
+        (
+            "v1",
+            "v1",
+            "other-unit",
+            "frozen-source",
+            SourceIssue::Mismatch,
+        ),
+        ("v1", "v1", "beta", "other-publisher", SourceIssue::Mismatch),
+    ] {
+        let mut exposure = source(
+            &mut reader,
+            &context,
+            &request.cutoff,
+            SourceKind::FactorExposures,
+            SourceFacts::FactorExposures(factor_delivery(
+                version,
+                vec![FactorExposureFact {
+                    model_id: "model".into(),
+                    model_version: row_version.into(),
+                    instrument: "A.X".parse().unwrap(),
+                    factor_id: "factor".into(),
+                    exposure_unit: unit.into(),
+                    source_ref: "factor-exposure".into(),
+                    timing: opening_timing(),
+                    value: decimal("2"),
+                }],
+            )),
+        );
+        let mut realized = source(
+            &mut reader,
+            &context,
+            &request.cutoff,
+            SourceKind::FactorReturns,
+            SourceFacts::FactorReturns(factor_delivery(
+                version,
+                vec![FactorReturnFact {
+                    model_id: "model".into(),
+                    model_version: row_version.into(),
+                    factor_id: "factor".into(),
+                    exposure_unit: unit.into(),
+                    source_ref: "factor-return".into(),
+                    known_at: moment(21),
+                    acquired_at: Some(moment(22)),
+                    unit: onlyalpha_analytics::AttributionFactorReturnUnit::DecimalSimpleReturn,
+                    value: decimal(".03"),
+                }],
+            )),
+        );
+        for pin in [&mut exposure, &mut realized] {
+            let Some(Ok(Some(snapshot))) = reader.0.get_mut(&pin.kind) else {
+                panic!("missing factor source fixture");
+            };
+            snapshot.binding.source_id = publisher.into();
+            pin.source_id = publisher.into();
+            pin.content_sha256 = snapshot.content_sha256();
+        }
+        request.sources.factor_exposures = Some(exposure);
+        request.sources.factor_returns = Some(realized);
+        let report = assemble(&context, &request, &reader, &owner).unwrap();
+        assert_eq!(
+            report.absolute_factor,
+            AttributionView::SourceIssue(SourceIssue::InapplicableAtOpening)
+        );
+        assert!(matches!(
+            report.sources[&SourceKind::FactorModel],
+            AttributionSourceEvidence::Issue {
+                reason: SourceIssue::InapplicableAtOpening,
+                ..
+            }
+        ));
+        for kind in [SourceKind::FactorExposures, SourceKind::FactorReturns] {
+            assert!(matches!(
+                report.sources[&kind],
+                AttributionSourceEvidence::Issue { reason, .. } if reason == expected
+            ));
+        }
+    }
+}
+
+#[test]
+fn empty_factor_deliveries_retain_their_model_identity() {
+    let context = sample_context();
+    let mut request = request();
+    let mut reader = Reader::default();
+    let fixture = Fixture::new(&context, vec![position("A.X", "600")], "400", "1065");
+    let owner = fixture.owner(&[]);
+    for acquired_at in [7, 11] {
+        let timing = OpeningTiming {
+            acquired_at: Some(moment(acquired_at)),
+            ..opening_timing()
+        };
+        request.sources.factor_model = Some(source(
+            &mut reader,
+            &context,
+            &request.cutoff,
+            SourceKind::FactorModel,
+            SourceFacts::FactorModel(factor_model(&context, timing)),
+        ));
+        let mut matching_digests = None;
+        for (model_id, version, issue) in [
+            ("model", "v1", None),
+            ("model", "v2", Some(SourceIssue::Mismatch)),
+            ("other-model", "v1", Some(SourceIssue::Mismatch)),
+            ("", "v1", Some(SourceIssue::Invalid)),
+        ] {
+            let exposure = source(
+                &mut reader,
+                &context,
+                &request.cutoff,
+                SourceKind::FactorExposures,
+                SourceFacts::FactorExposures(FactorDelivery {
+                    model_id: model_id.into(),
+                    model_version: version.into(),
+                    rows: Vec::new(),
+                }),
+            );
+            let realized = source(
+                &mut reader,
+                &context,
+                &request.cutoff,
+                SourceKind::FactorReturns,
+                SourceFacts::FactorReturns(FactorDelivery {
+                    model_id: model_id.into(),
+                    model_version: version.into(),
+                    rows: Vec::new(),
+                }),
+            );
+            if let Some((exposure_digest, return_digest)) = &matching_digests {
+                assert_ne!(&exposure.content_sha256, exposure_digest);
+                assert_ne!(&realized.content_sha256, return_digest);
+            } else {
+                matching_digests = Some((
+                    exposure.content_sha256.clone(),
+                    realized.content_sha256.clone(),
+                ));
+            }
+            request.sources.factor_exposures = Some(exposure.clone());
+            request.sources.factor_returns = Some(realized.clone());
+            let report = assemble(&context, &request, &reader, &owner).unwrap();
+            for pin in [exposure, realized] {
+                let kind = pin.kind;
+                let evidence = match issue.or((acquired_at > 10).then_some(SourceIssue::Missing)) {
+                    Some(reason) => AttributionSourceEvidence::Issue {
+                        selection: Some(pin),
+                        reason,
+                    },
+                    None => AttributionSourceEvidence::Omitted {
+                        selection: pin,
+                        rows: Vec::new(),
+                    },
+                };
+                assert_eq!(report.sources[&kind], evidence);
+            }
+        }
+    }
+}
+
+#[test]
 fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
     let context = sample_context();
     let mut request = request();
@@ -701,31 +1189,26 @@ fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
         &context,
         &request.cutoff,
         SourceKind::FactorModel,
-        SourceFacts::FactorModel(FactorModelFact {
-            model_id: "model".into(),
-            version: "v1".into(),
-            currency: context.period.currency.clone(),
-            factors: vec![AttributionFactorDefinition {
-                factor_id: "factor".into(),
-                exposure_unit: "beta".into(),
-            }],
-        }),
+        SourceFacts::FactorModel(factor_model(&context, opening_timing())),
     ));
     request.sources.factor_exposures = Some(source(
         &mut reader,
         &context,
         &request.cutoff,
         SourceKind::FactorExposures,
-        SourceFacts::FactorExposures(vec![FactorExposureFact {
-            model_id: "model".into(),
-            model_version: "v1".into(),
-            instrument: "A.X".parse().unwrap(),
-            factor_id: "factor".into(),
-            exposure_unit: "beta".into(),
-            source_ref: "exposure".into(),
-            timing: opening_timing(),
-            value: decimal("2"),
-        }]),
+        SourceFacts::FactorExposures(factor_delivery(
+            "v1",
+            vec![FactorExposureFact {
+                model_id: "model".into(),
+                model_version: "v1".into(),
+                instrument: "A.X".parse().unwrap(),
+                factor_id: "factor".into(),
+                exposure_unit: "beta".into(),
+                source_ref: "exposure".into(),
+                timing: opening_timing(),
+                value: decimal("2"),
+            }],
+        )),
     ));
     let mut realized = FactorReturnFact {
         model_id: "model".into(),
@@ -743,7 +1226,7 @@ fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
         &context,
         &request.cutoff,
         SourceKind::FactorReturns,
-        SourceFacts::FactorReturns(vec![realized.clone()]),
+        SourceFacts::FactorReturns(factor_delivery("v1", vec![realized.clone()])),
     ));
     let fixture = Fixture::new(&context, vec![position("A.X", "600")], "400", "1065");
     let owner = fixture.owner(&[]);
@@ -859,7 +1342,7 @@ fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
         &context,
         &request.cutoff,
         SourceKind::FactorReturns,
-        SourceFacts::FactorReturns(vec![realized]),
+        SourceFacts::FactorReturns(factor_delivery("v1", vec![realized])),
     ));
     let report = assemble(&context, &request, &reader, &owner).unwrap();
     let AttributionSourceEvidence::Omitted { rows, .. } =
@@ -888,11 +1371,11 @@ fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
         .unwrap()
         .unwrap()
         .facts;
-    let SourceFacts::FactorExposures(ref mut rows) = exposures else {
+    let SourceFacts::FactorExposures(ref mut delivery) = exposures else {
         unreachable!()
     };
-    rows[0].timing.known_at = moment(context.period.start.key.unix_nanos);
-    rows[0].timing.acquired_at = Some(moment(context.period.start.key.unix_nanos));
+    delivery.rows[0].timing.known_at = moment(context.period.start.key.unix_nanos);
+    delivery.rows[0].timing.acquired_at = Some(moment(context.period.start.key.unix_nanos));
     request.sources.factor_exposures = Some(source(
         &mut reader,
         &context,

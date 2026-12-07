@@ -1,9 +1,9 @@
 use super::*;
 use onlyalpha_analytics::{
     AttributionAssetReturn, AttributionCashReturn, AttributionCoverage, AttributionExposureTiming,
-    AttributionFactorExposure, AttributionFactorReturnUnit, AttributionHoldings,
-    AttributionPortfolioEvidence, AttributionPortfolioScope, AttributionPosition,
-    IndustryBenchmarkReturn, IndustryClassification, IndustryClassificationVisibility,
+    AttributionFactorExposure, AttributionHoldings, AttributionPortfolioEvidence,
+    AttributionPortfolioScope, AttributionPosition, IndustryBenchmarkReturn,
+    IndustryClassification, IndustryClassificationVisibility,
 };
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, numeric::OnlyDecimal};
 use std::collections::BTreeSet;
@@ -33,6 +33,15 @@ impl EvidenceReader<'_> {
         project: impl FnOnce(SourceSnapshot) -> Result<Projection<T>, SourceIssue>,
     ) -> Result<Result<T, SourceIssue>, BacktestAttributionError> {
         let result = read_source(self.reader, pin, kind, self.context).and_then(project);
+        self.record_projection(kind, pin, result)
+    }
+
+    pub(super) fn record_projection<T>(
+        &mut self,
+        kind: SourceKind,
+        pin: Option<&SourcePin>,
+        result: Result<Projection<T>, SourceIssue>,
+    ) -> Result<Result<T, SourceIssue>, BacktestAttributionError> {
         match result {
             Ok(Projection {
                 value,
@@ -400,6 +409,7 @@ pub(super) fn benchmark(snapshot: SourceSnapshot) -> Result<BenchmarkData, Sourc
 pub(super) struct ModelData {
     pub model: AttributionFactorModel,
     pub factors: Vec<AttributionFactorDefinition>,
+    pub opening: Result<(), SourceIssue>,
     source_id: String,
 }
 
@@ -409,25 +419,14 @@ impl ModelData {
         snapshot: SourceSnapshot,
         relevant_instruments: &BTreeSet<String>,
     ) -> Result<Projection<Vec<AttributionFactorExposure>>, SourceIssue> {
-        let SourceFacts::FactorExposures(rows) = snapshot.facts else {
+        self.validate_factor_relationships(&snapshot)?;
+        let SourceFacts::FactorExposures(delivery) = snapshot.facts else {
             return Err(SourceIssue::Invalid);
         };
         let binding = &snapshot.binding;
-        let units: BTreeMap<_, _> = self
-            .factors
-            .iter()
-            .map(|row| (row.factor_id.as_str(), row.exposure_unit.as_str()))
-            .collect();
-        let mut exposures = Vec::with_capacity(rows.len());
+        let mut exposures = Vec::with_capacity(delivery.rows.len());
         let mut omissions = Vec::new();
-        for row in rows {
-            self.check_factor(
-                binding,
-                &row.model_id,
-                &row.model_version,
-                units.get(row.factor_id.as_str()),
-                &row.exposure_unit,
-            )?;
+        for row in delivery.rows {
             if !relevant(relevant_instruments, &row.instrument) {
                 continue;
             }
@@ -465,28 +464,14 @@ impl ModelData {
         &self,
         snapshot: SourceSnapshot,
     ) -> Result<Projection<Vec<AttributionFactorReturn>>, SourceIssue> {
-        let SourceFacts::FactorReturns(rows) = snapshot.facts else {
+        self.validate_factor_relationships(&snapshot)?;
+        let SourceFacts::FactorReturns(delivery) = snapshot.facts else {
             return Err(SourceIssue::Invalid);
         };
         let binding = &snapshot.binding;
-        let units: BTreeMap<_, _> = self
-            .factors
-            .iter()
-            .map(|row| (row.factor_id.as_str(), row.exposure_unit.as_str()))
-            .collect();
-        let mut returns = Vec::with_capacity(rows.len());
+        let mut returns = Vec::with_capacity(delivery.rows.len());
         let mut omissions = Vec::new();
-        for row in rows {
-            self.check_factor(
-                binding,
-                &row.model_id,
-                &row.model_version,
-                units.get(row.factor_id.as_str()),
-                &row.exposure_unit,
-            )?;
-            if row.unit != AttributionFactorReturnUnit::DecimalSimpleReturn {
-                return Err(SourceIssue::Invalid);
-            }
+        for row in delivery.rows {
             if let Some(known_at) = select_row(
                 row.known_at.realized_key(binding, row.acquired_at.as_ref()),
                 binding,
@@ -512,23 +497,109 @@ impl ModelData {
         })
     }
 
-    fn check_factor(
+    pub(super) fn validate_factor_relationships(
         &self,
-        binding: &SourceBinding,
-        model_id: &str,
-        version: &str,
-        unit: Option<&&str>,
-        exposure_unit: &str,
+        snapshot: &SourceSnapshot,
     ) -> Result<(), SourceIssue> {
-        if binding.source_id != self.source_id
-            || model_id != self.model.model_id
-            || version != self.model.version
-            || unit.copied() != Some(exposure_unit)
-        {
+        if snapshot.binding.source_id != self.source_id {
             return Err(SourceIssue::Mismatch);
         }
-        Ok(())
+        let units: BTreeMap<_, _> = self
+            .factors
+            .iter()
+            .map(|row| (row.factor_id.as_str(), row.exposure_unit.as_str()))
+            .collect();
+        let check_unit = |factor_id: &str, unit: &str| {
+            if units.get(factor_id).copied() != Some(unit) {
+                return Err(SourceIssue::Mismatch);
+            }
+            Ok(())
+        };
+        match &snapshot.facts {
+            SourceFacts::FactorExposures(delivery) => {
+                delivery.require_model(&self.model.model_id, &self.model.version)?;
+                delivery
+                    .rows
+                    .iter()
+                    .try_for_each(|row| check_unit(&row.factor_id, &row.exposure_unit))
+            }
+            SourceFacts::FactorReturns(delivery) => {
+                delivery.require_model(&self.model.model_id, &self.model.version)?;
+                delivery
+                    .rows
+                    .iter()
+                    .try_for_each(|row| check_unit(&row.factor_id, &row.exposure_unit))
+            }
+            _ => Err(SourceIssue::Invalid),
+        }
     }
+}
+
+pub(super) fn unavailable_factor_rows<T>(
+    snapshot: SourceSnapshot,
+    relevant_instruments: &BTreeSet<String>,
+) -> Result<Projection<Vec<T>>, SourceIssue> {
+    let binding = &snapshot.binding;
+    let omission = |source_ref: &str, reason| AttributionSourceRowOmission {
+        source_ref: binding.evidence_ref(source_ref),
+        reason,
+    };
+    let rows: Vec<_> = match snapshot.facts {
+        SourceFacts::FactorExposures(delivery) => delivery
+            .rows
+            .into_iter()
+            .filter(|row| relevant(relevant_instruments, &row.instrument))
+            .filter(|row| row.timing.keys(binding) == Err(SourceIssue::InapplicableAtOpening))
+            .map(|row| omission(&row.source_ref, SourceIssue::InapplicableAtOpening))
+            .collect(),
+        SourceFacts::FactorReturns(delivery) => delivery
+            .rows
+            .into_iter()
+            .filter(|row| {
+                row.known_at.realized_key(binding, row.acquired_at.as_ref())
+                    == Err(SourceIssue::OutsideCutoff)
+            })
+            .map(|row| omission(&row.source_ref, SourceIssue::OutsideCutoff))
+            .collect(),
+        _ => return Err(SourceIssue::Invalid),
+    };
+    if rows.is_empty() {
+        return Err(SourceIssue::Missing);
+    }
+    Ok(Projection {
+        value: Vec::new(),
+        rows,
+        any_included: false,
+    })
+}
+
+pub(super) fn factor_deliveries_incompatible(
+    exposures: &SourceSnapshot,
+    returns: &SourceSnapshot,
+) -> bool {
+    let (
+        SourceFacts::FactorExposures(exposure_delivery),
+        SourceFacts::FactorReturns(return_delivery),
+    ) = (&exposures.facts, &returns.facts)
+    else {
+        return false;
+    };
+    if exposures.binding.source_id != returns.binding.source_id
+        || exposure_delivery.model_id != return_delivery.model_id
+        || exposure_delivery.model_version != return_delivery.model_version
+    {
+        return true;
+    }
+    let return_units: BTreeMap<_, _> = return_delivery
+        .rows
+        .iter()
+        .map(|row| (row.factor_id.as_str(), row.exposure_unit.as_str()))
+        .collect();
+    exposure_delivery.rows.iter().any(|row| {
+        return_units
+            .get(row.factor_id.as_str())
+            .is_some_and(|&unit| unit != row.exposure_unit)
+    })
 }
 
 pub(super) fn model(snapshot: SourceSnapshot) -> Result<ModelData, SourceIssue> {
@@ -539,6 +610,16 @@ pub(super) fn model(snapshot: SourceSnapshot) -> Result<ModelData, SourceIssue> 
     if data.currency != binding.context.period.currency {
         return Err(SourceIssue::Mismatch);
     }
+    let opening = data
+        .timing
+        .keys(&binding)
+        .and_then(|keys| keys.map(|_| ()).ok_or(SourceIssue::Missing));
+    if let Err(issue) = opening
+        && issue != SourceIssue::Missing
+        && !issue.is_omission()
+    {
+        return Err(issue);
+    }
     Ok(ModelData {
         model: AttributionFactorModel {
             source_ref: binding.evidence_ref(&data.model_id),
@@ -547,6 +628,7 @@ pub(super) fn model(snapshot: SourceSnapshot) -> Result<ModelData, SourceIssue> 
             currency: data.currency,
         },
         factors: data.factors,
+        opening,
         source_id: binding.source_id,
     })
 }

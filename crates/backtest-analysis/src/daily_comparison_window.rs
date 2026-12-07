@@ -4,6 +4,7 @@ use crate::{SourceIssue, sources::digest};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     calendar::OnlyTradingCalendar,
+    identifiers::OnlyVenueId,
     time::{OnlyTradingDay, OnlyUtcDateTime},
 };
 use onlyalpha_runtime::trading::backtest::{MarketInput, VerifiedBacktestAttribution};
@@ -15,6 +16,7 @@ pub struct VerifiedDailyComparisonWindow {
     run: String,
     cuts: [String; 2],
     dates: [OnlyTradingDay; 2],
+    venues: [OnlyVenueId; 2],
     calendar_fingerprints: [String; 2],
 }
 
@@ -62,6 +64,7 @@ impl VerifiedDailyComparisonWindow {
             run: run.run_fingerprint().into(),
             cuts: expected.map(|cut| cut.identity().to_owned()),
             dates,
+            venues: calendars.map(|calendar| calendar.venue_id().clone()),
             calendar_fingerprints,
         })
     }
@@ -72,6 +75,11 @@ impl VerifiedDailyComparisonWindow {
 
     pub fn calendar_fingerprints(&self) -> &[String; 2] {
         &self.calendar_fingerprints
+    }
+
+    /// Venue identifiers in the same order as the frozen calendar fingerprints.
+    pub fn venue_ids(&self) -> &[OnlyVenueId; 2] {
+        &self.venues
     }
 
     pub(crate) fn matches(&self, run: &VerifiedBacktestAttribution) -> bool {
