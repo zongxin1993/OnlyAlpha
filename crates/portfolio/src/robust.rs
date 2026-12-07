@@ -5,7 +5,10 @@ use super::{
     capped_allocation::{StartingWeights, publish, validate_weights},
     covariance::dot,
     decimal_order, linear, numeric,
-    turnover::{Turnover, TurnoverWeights},
+    optimization_weights::{
+        ConstrainedWeights, OptimizationStart, TradeOptimization, publish_fixed,
+        publish_single_unit,
+    },
 };
 use onlyalpha_domain::numeric::{OnlyDecimal, only_add, only_multiply, only_subtract};
 use std::collections::BTreeMap;
@@ -28,36 +31,30 @@ pub(super) fn construct(
     budget: Budget,
     estimates: &[RobustReturnEstimate],
     uncertainty_budget: &OnlyDecimal,
-    turnover: Option<&Turnover>,
+    trading: Option<TradeOptimization<'_>>,
 ) -> Result<Allocation, PortfolioError> {
     let model = ReturnModel::new(&selected, estimates, uncertainty_budget)?;
-    let turnover_weights = turnover.map(|limit| limit.prepare(&budget)).transpose()?;
-    let starting;
-    let initial = if let Some(weights) = &turnover_weights {
-        &weights.starting
-    } else {
-        starting = StartingWeights::new(selected.len(), &budget)?;
-        &starting
+    let prepared = OptimizationStart::new(selected.len(), &budget, trading)?;
+    let (initial, constrained) = match &prepared {
+        OptimizationStart::Unconstrained(initial) => (initial, None),
+        OptimizationStart::Constrained(weights) => (weights.starting(), Some(weights)),
+        OptimizationStart::Fixed(limits, weights) => {
+            let (allocation, published) = publish_fixed(&selected, &budget, limits, weights)?;
+            model.worst_return(&published)?;
+            return Ok(allocation);
+        }
     };
     if budget.invested_weight == budget.quantum {
-        let weights = model.single_unit_weights(&budget, turnover)?;
-        let (allocation, published_weights) = publish(&selected, &budget, &weights)?;
-        if let Some(limit) = turnover {
-            limit.verify(&published_weights, &"1".parse()?, &budget)?;
-        }
-        return Ok(allocation);
+        let weights = model.single_unit_weights(&budget, trading)?;
+        return publish_single_unit(&selected, &budget, &weights, trading);
     }
 
-    let (numerators, denominator, upper_bound) =
-        model.solve(initial, &budget, turnover.zip(turnover_weights.as_ref()))?;
-    let (allocation, published_weights) = if let Some(weights) = &turnover_weights {
+    let (numerators, denominator, upper_bound) = model.solve(initial, &budget, constrained)?;
+    let (allocation, published_weights) = if let Some(weights) = constrained {
         weights.publish(&selected, &budget, &numerators, &denominator)?
     } else {
         publish(&selected, &budget, &numerators)?
     };
-    if let Some(limit) = turnover {
-        limit.verify(&published_weights, &"1".parse()?, &budget)?;
-    }
     model.verify_published(&published_weights, &budget, &upper_bound)?;
     Ok(allocation)
 }
@@ -129,7 +126,7 @@ impl ReturnModel {
         &self,
         initial: &StartingWeights,
         budget: &Budget,
-        turnover: Option<(&Turnover, &TurnoverWeights)>,
+        constrained: Option<&ConstrainedWeights<'_>>,
     ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, UpperBound), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
@@ -139,15 +136,15 @@ impl ReturnModel {
         let width = excess_start + self.downside.len();
         let maximum_weight = decimal_min(&budget.invested_weight, &budget.max_weight);
         let maximum_exposure = only_multiply(maximum_weight, self.maximum_downside()?)?;
-        let (mut coefficients, mut bounds) = match turnover {
-            Some((_, weights)) => weights.constraints(width)?,
+        let (mut coefficients, mut bounds) = match constrained {
+            Some(weights) => weights.constraints(width)?,
             None => initial.constraints(width)?,
         };
-        let asset_at = |coordinate| turnover.map_or(coordinate, |(_, w)| w.assets[coordinate]);
+        let asset_at = |coordinate| constrained.map_or(coordinate, |w| w.asset_at(coordinate));
         let anchor = asset_at(initial.anchor);
         let initial_aggregate;
-        let initial_assets = if let Some((_, tranches)) = turnover {
-            initial_aggregate = tranches.aggregate(&initial.weights)?;
+        let initial_assets = if let Some(tranches) = constrained {
+            initial_aggregate = tranches.aggregate(&initial.weights, &one)?;
             &initial_aggregate
         } else {
             &initial.weights
@@ -192,9 +189,9 @@ impl ReturnModel {
             &solution.denominator,
         )?;
         let aggregated;
-        let weights = if let Some((limit, tranches)) = turnover {
-            aggregated = tranches.aggregate(&numerators)?;
-            limit.verify(&aggregated, &solution.denominator, budget)?;
+        let weights = if let Some(tranches) = constrained {
+            aggregated = tranches.aggregate(&numerators, &solution.denominator)?;
+            tranches.verify(&aggregated, &solution.denominator, budget)?;
             &aggregated
         } else {
             &numerators
@@ -323,13 +320,13 @@ impl ReturnModel {
     fn single_unit_weights(
         &self,
         budget: &Budget,
-        turnover: Option<&Turnover>,
+        trading: Option<TradeOptimization<'_>>,
     ) -> Result<Vec<OnlyDecimal>, PortfolioError> {
         let one: OnlyDecimal = "1".parse()?;
         let shock = decimal_min(&one, &self.uncertainty_budget);
         let mut best: Option<(usize, OnlyDecimal)> = None;
         for (index, (nominal, downside)) in self.nominal.iter().zip(&self.downside).enumerate() {
-            if let Some(limit) = turnover
+            if let Some(limit) = trading
                 && !limit.allows_single_unit(index, budget)?
             {
                 continue;

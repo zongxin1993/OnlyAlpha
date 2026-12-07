@@ -19,10 +19,14 @@ mod cvar;
 mod exact;
 mod hrp;
 mod linear;
+mod optimization_weights;
 mod quadratic;
 mod risk_parity;
 mod robust;
+mod trade_constraints;
 mod turnover;
+
+use optimization_weights::TradeOptimization;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -181,6 +185,46 @@ pub struct TurnoverConstraint<'a> {
     pub current_cash_weight: &'a OnlyDecimal,
     /// 买入与卖出名义金额之和相对于当前权益的上限，范围为 [0, 2]。
     pub max_gross_turnover: &'a OnlyDecimal,
+}
+
+/// 本轮调仓的非负比例费用，按交易方向分别给出。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TradeCostRate {
+    /// 买入费用占买入名义金额的比例。
+    pub buy_rate: OnlyDecimal,
+    /// 卖出费用占卖出名义金额的比例。
+    pub sell_rate: OnlyDecimal,
+}
+
+/// 同一交易前权益口径下的交易成本预算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionCostConstraint<'a> {
+    /// 费用总额占交易前权益的上限。
+    pub max_cost: &'a OnlyDecimal,
+    /// 键必须恰好覆盖入选标的和全部当前正仓的并集。
+    pub rates: &'a [(OnlyInstrumentId, TradeCostRate)],
+}
+
+/// 冻结调仓窗口内的双向名义成交额上限，各为交易前权益的比例。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TradeLiquidityLimit {
+    pub buy_limit: OnlyDecimal,
+    pub sell_limit: OnlyDecimal,
+}
+
+/// 同时点、同币种、同一交易前权益口径下的冻结调仓输入。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TradeConstraints<'a> {
+    /// 全部当前正仓，最多 256 项，空列表表示全现金。
+    pub current_weights: &'a [(OnlyInstrumentId, OnlyDecimal)],
+    /// 当前现金与全部当前资产权重必须精确合计为 1。
+    pub current_cash_weight: &'a OnlyDecimal,
+    /// 可选的买卖名义成交额合计上限，范围为 [0, 2]。
+    pub max_gross_turnover: Option<&'a OnlyDecimal>,
+    /// 可选的本轮调仓预计费用上限。
+    pub transaction_cost: Option<TransactionCostConstraint<'a>>,
+    /// 启用时键必须恰好覆盖入选标的和全部当前正仓的并集。
+    pub liquidity: Option<&'a [(OnlyInstrumentId, TradeLiquidityLimit)]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,8 +481,40 @@ pub fn optimize_with_turnover(
         selection,
         objective,
         constraints,
-        Some(turnover),
+        Some(TradeInput::Turnover(turnover)),
     )
+}
+
+/// 在交易成本预算或双向流动性上限内求解最小 CVaR 或稳健最大收益。
+/// 费用与流动性至少启用一项，可同时约束双边换手。费用以交易前权益计量。
+pub fn optimize_with_trade_constraints(
+    candidates: &[Candidate],
+    selection: Selection<'_>,
+    objective: OptimizationObjective<'_>,
+    constraints: &Constraints,
+    trade: &TradeConstraints<'_>,
+) -> Result<Allocation, PortfolioError> {
+    if !matches!(
+        objective,
+        OptimizationObjective::MinimumCvar { .. }
+            | OptimizationObjective::RobustMaximumReturn { .. }
+    ) {
+        return Err(PortfolioError::InvalidInput(
+            "trade optimization requires MinimumCvar or RobustMaximumReturn",
+        ));
+    }
+    optimize_targets(
+        candidates,
+        selection,
+        objective,
+        constraints,
+        Some(TradeInput::Limits(trade)),
+    )
+}
+
+enum TradeInput<'a> {
+    Turnover(&'a TurnoverConstraint<'a>),
+    Limits(&'a TradeConstraints<'a>),
 }
 
 fn optimize_targets(
@@ -446,7 +522,7 @@ fn optimize_targets(
     selection: Selection<'_>,
     objective: OptimizationObjective<'_>,
     constraints: &Constraints,
-    turnover: Option<&TurnoverConstraint<'_>>,
+    trade: Option<TradeInput<'_>>,
 ) -> Result<Allocation, PortfolioError> {
     if selection.holdings().is_some() {
         return Err(PortfolioError::InvalidInput(
@@ -457,9 +533,19 @@ fn optimize_targets(
     let one = "1".parse()?;
     let mut selected = select(candidates, selection, false, &one)?;
     selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    let turnover = turnover
-        .map(|input| turnover::Turnover::new(&selected, input))
-        .transpose()?;
+    let turnover;
+    let limits;
+    let trading = match trade {
+        Some(TradeInput::Turnover(input)) => {
+            turnover = turnover::Turnover::new(&selected, input)?;
+            Some(TradeOptimization::Turnover(&turnover))
+        }
+        Some(TradeInput::Limits(input)) => {
+            limits = trade_constraints::TradeLimits::new(&selected, input)?;
+            Some(TradeOptimization::Limits(&limits))
+        }
+        None => None,
+    };
     let (instruments, covariance) = match objective {
         OptimizationObjective::MinimumCvar {
             instruments,
@@ -472,20 +558,14 @@ fn optimize_targets(
                 instruments,
                 scenario_losses,
                 confidence,
-                turnover.as_ref(),
+                trading,
             );
         }
         OptimizationObjective::RobustMaximumReturn {
             estimates,
             uncertainty_budget,
         } => {
-            return robust::construct(
-                selected,
-                budget,
-                estimates,
-                uncertainty_budget,
-                turnover.as_ref(),
-            );
+            return robust::construct(selected, budget, estimates, uncertainty_budget, trading);
         }
         OptimizationObjective::MinimumVariance {
             instruments,
@@ -1009,3 +1089,7 @@ mod robust_optimization_tests;
 #[cfg(test)]
 #[path = "tests/turnover_optimization.rs"]
 mod turnover_optimization_tests;
+
+#[cfg(test)]
+#[path = "tests/trade_optimization.rs"]
+mod trade_optimization_tests;
