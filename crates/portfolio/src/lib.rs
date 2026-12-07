@@ -12,6 +12,9 @@ use std::{
     fmt,
 };
 
+mod covariance;
+mod hrp;
+mod quadratic;
 mod risk_parity;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +75,35 @@ pub enum RiskWeighting<'a> {
         instruments: &'a [OnlyInstrumentId],
         covariance: &'a [Vec<OnlyDecimal>],
         budgets: &'a [(OnlyInstrumentId, OnlyDecimal)],
+    },
+    /// 按相关性聚类、准对角排序并递归二分分配风险。
+    HierarchicalRiskParity {
+        instruments: &'a [OnlyInstrumentId],
+        covariance: &'a [Vec<OnlyDecimal>],
+    },
+}
+
+/// 使用同一时点及收益周期的冻结输入，优化有固定投资额的多头权重。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizationObjective<'a> {
+    /// 在投资额和单标的上限内最小化组合方差。
+    MinimumVariance {
+        instruments: &'a [OnlyInstrumentId],
+        covariance: &'a [Vec<OnlyDecimal>],
+    },
+    /// 最小化半方差减去按收益偏好系数加权的预期收益。
+    MeanVariance {
+        instruments: &'a [OnlyInstrumentId],
+        covariance: &'a [Vec<OnlyDecimal>],
+        expected_returns: &'a [(OnlyInstrumentId, OnlyDecimal)],
+        return_preference: &'a OnlyDecimal,
+    },
+    /// 按同周期无风险利率计算超额收益，在可行的正超额收益组合中最大化夏普比率。
+    MaximumSharpe {
+        instruments: &'a [OnlyInstrumentId],
+        covariance: &'a [Vec<OnlyDecimal>],
+        expected_returns: &'a [(OnlyInstrumentId, OnlyDecimal)],
+        risk_free_rate: &'a OnlyDecimal,
     },
 }
 
@@ -163,6 +195,7 @@ enum AllocationRule {
     Capped,
     InverseVolatility,
     RiskParity,
+    HierarchicalRiskParity,
 }
 
 impl Budget {
@@ -270,6 +303,13 @@ pub fn construct_risk_weighted(
     method: RiskWeighting<'_>,
     constraints: &Constraints,
 ) -> Result<Allocation, PortfolioError> {
+    if matches!(method, RiskWeighting::HierarchicalRiskParity { .. })
+        && selection.holdings().is_some()
+    {
+        return Err(PortfolioError::InvalidInput(
+            "hierarchical risk parity requires All or Top-K selection",
+        ));
+    }
     let budget = Budget::new(constraints)?;
     let one = "1".parse()?;
     let mut selected = select(candidates, selection, false, &one)?;
@@ -287,7 +327,108 @@ pub fn construct_risk_weighted(
             covariance,
             budgets,
         } => risk_parity::construct(selected, budget, instruments, covariance, Some(budgets)),
+        RiskWeighting::HierarchicalRiskParity {
+            instruments,
+            covariance,
+        } => hrp::construct(selected, budget, instruments, covariance),
     }
+}
+
+/// 对 All 或 Top-K 选取的候选求解约束下的目标，并省略零权重。
+/// 只有通过可行性和目标误差复核的权重才会发布。
+pub fn optimize(
+    candidates: &[Candidate],
+    selection: Selection<'_>,
+    objective: OptimizationObjective<'_>,
+    constraints: &Constraints,
+) -> Result<Allocation, PortfolioError> {
+    if selection.holdings().is_some() {
+        return Err(PortfolioError::InvalidInput(
+            "optimization requires All or Top-K selection",
+        ));
+    }
+    let budget = Budget::new(constraints)?;
+    let one = "1".parse()?;
+    let mut selected = select(candidates, selection, false, &one)?;
+    selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    let (instruments, covariance) = match objective {
+        OptimizationObjective::MinimumVariance {
+            instruments,
+            covariance,
+        }
+        | OptimizationObjective::MeanVariance {
+            instruments,
+            covariance,
+            ..
+        }
+        | OptimizationObjective::MaximumSharpe {
+            instruments,
+            covariance,
+            ..
+        } => (instruments, covariance),
+    };
+    let covariance = covariance::selected_covariance(&selected, instruments, covariance)?;
+    covariance::check_positive_definite(&covariance)?;
+    let linear = match objective {
+        OptimizationObjective::MinimumVariance { .. } => vec!["0".parse()?; selected.len()],
+        OptimizationObjective::MeanVariance {
+            expected_returns,
+            return_preference,
+            ..
+        } => {
+            let preference = canonical_risk(return_preference, "return preference precision")?;
+            if preference.is_negative() {
+                return Err(PortfolioError::InvalidInput(
+                    "return preference must be nonnegative",
+                ));
+            }
+            selected_returns(&selected, expected_returns)?
+                .iter()
+                .map(|expected| only_multiply(expected, &preference))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        OptimizationObjective::MaximumSharpe {
+            expected_returns,
+            risk_free_rate,
+            ..
+        } => {
+            let risk_free_rate = canonical_risk(risk_free_rate, "risk free rate precision")?;
+            let excess = selected_returns(&selected, expected_returns)?
+                .iter()
+                .map(|expected| only_subtract(expected, &risk_free_rate))
+                .collect::<Result<Vec<_>, _>>()?;
+            return quadratic::maximum_sharpe(selected, budget, &covariance, &excess);
+        }
+    };
+    quadratic::construct(selected, budget, &covariance, &linear)
+}
+
+fn selected_returns(
+    selected: &[Selected<'_>],
+    expected_returns: &[(OnlyInstrumentId, OnlyDecimal)],
+) -> Result<Vec<OnlyDecimal>, PortfolioError> {
+    let wrong_axis =
+        PortfolioError::InvalidInput("expected return instruments must match selected instruments");
+    if expected_returns.len() != selected.len() {
+        return Err(wrong_axis);
+    }
+    let mut by_id = BTreeMap::new();
+    for (instrument, expected) in expected_returns {
+        let expected = canonical_risk(expected, "expected return precision")?;
+        if by_id.insert(instrument.to_string(), expected).is_some() {
+            return Err(PortfolioError::InvalidInput(
+                "duplicate expected return instrument",
+            ));
+        }
+    }
+    selected
+        .iter()
+        .map(|candidate| {
+            by_id
+                .remove(&candidate.key)
+                .ok_or_else(|| wrong_axis.clone())
+        })
+        .collect()
 }
 
 fn allocate(
@@ -384,7 +525,9 @@ fn allocate(
         if quota.units.is_zero() {
             if matches!(
                 rule,
-                AllocationRule::InverseVolatility | AllocationRule::RiskParity
+                AllocationRule::InverseVolatility
+                    | AllocationRule::RiskParity
+                    | AllocationRule::HierarchicalRiskParity
             ) {
                 return Err(PortfolioError::Infeasible("selected weight rounds to zero"));
             }
@@ -645,6 +788,10 @@ fn decimal_order(left: &OnlyDecimal, right: &OnlyDecimal) -> Ordering {
         .expect("OnlyDecimal values are finite")
 }
 
+fn numeric(message: &str) -> PortfolioError {
+    PortfolioError::Numeric(OnlyDomainError::Validation(message.into()))
+}
+
 #[cfg(test)]
 #[path = "tests/construction.rs"]
 mod construction_tests;
@@ -656,3 +803,15 @@ mod holding_selection_tests;
 #[cfg(test)]
 #[path = "tests/inverse_volatility.rs"]
 mod inverse_volatility_tests;
+
+#[cfg(test)]
+#[path = "tests/minimum_variance.rs"]
+mod minimum_variance_tests;
+
+#[cfg(test)]
+#[path = "tests/mean_variance.rs"]
+mod mean_variance_tests;
+
+#[cfg(test)]
+#[path = "tests/maximum_sharpe.rs"]
+mod maximum_sharpe_tests;
