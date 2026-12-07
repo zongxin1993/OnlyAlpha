@@ -127,7 +127,7 @@ fn zero_downside_and_constant_negative_returns_certify_zero_publication_gap() {
     let model = model(["-0.1", "-0.1"], ["0", "0"], "0.5");
     let budget = budget("0.9", "0.6", "0.1");
     let initial = StartingWeights::new(2, &budget).unwrap();
-    let (_, upper_bound) = model.solve(&initial, &budget).unwrap();
+    let (_, _, upper_bound) = model.solve(&initial, &budget, None).unwrap();
     assert_eq!(
         upper_bound.numerator,
         only_multiply(&decimal("-0.09"), &upper_bound.denominator).unwrap(),

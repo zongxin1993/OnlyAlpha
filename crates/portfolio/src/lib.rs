@@ -22,6 +22,7 @@ mod linear;
 mod quadratic;
 mod risk_parity;
 mod robust;
+mod turnover;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -169,6 +170,17 @@ pub struct Constraints {
     pub invested_weight: OnlyDecimal,
     pub max_weight: OnlyDecimal,
     pub min_cash_weight: OnlyDecimal,
+}
+
+/// 同一交易前权益口径下的完整当前权重及资产双边换手上限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurnoverConstraint<'a> {
+    /// 当前正持仓，包括未入选标的，最多 256 项。空列表表示全现金。
+    pub current_weights: &'a [(OnlyInstrumentId, OnlyDecimal)],
+    /// 当前现金权重。必须与全部当前资产权重精确合计为 1。
+    pub current_cash_weight: &'a OnlyDecimal,
+    /// 买入与卖出名义金额之和相对于当前权益的上限，范围为 [0, 2]。
+    pub max_gross_turnover: &'a OnlyDecimal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +411,43 @@ pub fn optimize(
     objective: OptimizationObjective<'_>,
     constraints: &Constraints,
 ) -> Result<Allocation, PortfolioError> {
+    optimize_targets(candidates, selection, objective, constraints, None)
+}
+
+/// 在当前估值权重的双边换手上限内求解最小 CVaR 或稳健最大收益。
+/// 清仓权重计入换手。发布前按实际量化结果重新核对换手和目标值。
+pub fn optimize_with_turnover(
+    candidates: &[Candidate],
+    selection: Selection<'_>,
+    objective: OptimizationObjective<'_>,
+    constraints: &Constraints,
+    turnover: &TurnoverConstraint<'_>,
+) -> Result<Allocation, PortfolioError> {
+    if !matches!(
+        objective,
+        OptimizationObjective::MinimumCvar { .. }
+            | OptimizationObjective::RobustMaximumReturn { .. }
+    ) {
+        return Err(PortfolioError::InvalidInput(
+            "turnover optimization requires MinimumCvar or RobustMaximumReturn",
+        ));
+    }
+    optimize_targets(
+        candidates,
+        selection,
+        objective,
+        constraints,
+        Some(turnover),
+    )
+}
+
+fn optimize_targets(
+    candidates: &[Candidate],
+    selection: Selection<'_>,
+    objective: OptimizationObjective<'_>,
+    constraints: &Constraints,
+    turnover: Option<&TurnoverConstraint<'_>>,
+) -> Result<Allocation, PortfolioError> {
     if selection.holdings().is_some() {
         return Err(PortfolioError::InvalidInput(
             "optimization requires All or Top-K selection",
@@ -408,16 +457,36 @@ pub fn optimize(
     let one = "1".parse()?;
     let mut selected = select(candidates, selection, false, &one)?;
     selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    let turnover = turnover
+        .map(|input| turnover::Turnover::new(&selected, input))
+        .transpose()?;
     let (instruments, covariance) = match objective {
         OptimizationObjective::MinimumCvar {
             instruments,
             scenario_losses,
             confidence,
-        } => return cvar::construct(selected, budget, instruments, scenario_losses, confidence),
+        } => {
+            return cvar::construct(
+                selected,
+                budget,
+                instruments,
+                scenario_losses,
+                confidence,
+                turnover.as_ref(),
+            );
+        }
         OptimizationObjective::RobustMaximumReturn {
             estimates,
             uncertainty_budget,
-        } => return robust::construct(selected, budget, estimates, uncertainty_budget),
+        } => {
+            return robust::construct(
+                selected,
+                budget,
+                estimates,
+                uncertainty_budget,
+                turnover.as_ref(),
+            );
+        }
         OptimizationObjective::MinimumVariance {
             instruments,
             covariance,
@@ -936,3 +1005,7 @@ mod cvar_optimization_tests;
 #[cfg(test)]
 #[path = "tests/robust_optimization.rs"]
 mod robust_optimization_tests;
+
+#[cfg(test)]
+#[path = "tests/turnover_optimization.rs"]
+mod turnover_optimization_tests;

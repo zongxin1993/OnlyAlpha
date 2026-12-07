@@ -1,5 +1,6 @@
 use super::capped_allocation::{StartingWeights, publish, validate_weights};
 use super::covariance::{dot, matrix_product};
+use super::turnover::{Turnover, TurnoverWeights};
 use super::{
     Allocation, Budget, PortfolioError, Selected, canonical_risk, decimal_order, linear, numeric,
 };
@@ -28,16 +29,36 @@ pub(super) fn construct(
     instruments: &[OnlyInstrumentId],
     scenario_losses: &[Vec<OnlyDecimal>],
     confidence: &OnlyDecimal,
+    turnover: Option<&Turnover>,
 ) -> Result<Allocation, PortfolioError> {
     let scenarios = Scenarios::new(&selected, instruments, scenario_losses, confidence)?;
-    let initial = StartingWeights::new(selected.len(), &budget)?;
+    let turnover_weights = turnover.map(|limit| limit.prepare(&budget)).transpose()?;
+    let starting;
+    let initial = if let Some(weights) = &turnover_weights {
+        &weights.starting
+    } else {
+        starting = StartingWeights::new(selected.len(), &budget)?;
+        &starting
+    };
     if budget.invested_weight == budget.quantum {
-        let weights = scenarios.single_unit_weights(selected.len(), &budget.invested_weight)?;
-        return publish(&selected, &budget, &weights).map(|(allocation, _)| allocation);
+        let weights = scenarios.single_unit_weights(selected.len(), &budget, turnover)?;
+        let (allocation, published_weights) = publish(&selected, &budget, &weights)?;
+        if let Some(limit) = turnover {
+            limit.verify(&published_weights, &"1".parse()?, &budget)?;
+        }
+        return Ok(allocation);
     }
 
-    let (numerators, lower_bound) = scenarios.solve(&initial, &budget)?;
-    let (allocation, published_weights) = publish(&selected, &budget, &numerators)?;
+    let (numerators, denominator, lower_bound) =
+        scenarios.solve(initial, &budget, turnover.zip(turnover_weights.as_ref()))?;
+    let (allocation, published_weights) = if let Some(weights) = &turnover_weights {
+        weights.publish(&selected, &budget, &numerators, &denominator)?
+    } else {
+        publish(&selected, &budget, &numerators)?
+    };
+    if let Some(limit) = turnover {
+        limit.verify(&published_weights, &"1".parse()?, &budget)?;
+    }
     scenarios.verify_published(&published_weights, &budget, &lower_bound)?;
     Ok(allocation)
 }
@@ -130,7 +151,8 @@ impl Scenarios {
         &self,
         initial: &StartingWeights,
         budget: &Budget,
-    ) -> Result<(Vec<OnlyDecimal>, LowerBound), PortfolioError> {
+        turnover: Option<(&Turnover, &TurnoverWeights)>,
+    ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, LowerBound), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let negative_one: OnlyDecimal = "-1".parse()?;
@@ -138,19 +160,31 @@ impl Scenarios {
         let threshold_index = initial.movements.len();
         let excess_start = threshold_index + 1;
         let width = excess_start + self.losses.len();
-        let (mut coefficients, mut bounds) = initial.constraints(width, budget)?;
+        let (mut coefficients, mut bounds) = match turnover {
+            Some((_, weights)) => weights.constraints(width)?,
+            None => initial.constraints(width)?,
+        };
+        let asset_at = |coordinate| turnover.map_or(coordinate, |(_, w)| w.assets[coordinate]);
+        let anchor = asset_at(initial.anchor);
+        let start_weights;
+        let started = if let Some((_, weights)) = turnover {
+            start_weights = weights.aggregate(&initial.weights)?;
+            &start_weights
+        } else {
+            &initial.weights
+        };
 
         // 阈值以 H−t 表示。t 与各场景的超额损失都为非负变量。
         for (scenario, loss) in self.losses.iter().enumerate() {
             let mut row = vec![zero.clone(); width];
-            for (column, (asset, direction)) in initial.movements.iter().enumerate() {
-                let spread = only_subtract(&loss[*asset], &loss[initial.anchor])?;
+            for (column, (coordinate, direction)) in initial.movements.iter().enumerate() {
+                let spread = only_subtract(&loss[asset_at(*coordinate)], &loss[anchor])?;
                 row[column] = only_multiply(direction, &spread)?;
             }
             row[threshold_index] = one.clone();
             row[excess_start + scenario] = negative_one.clone();
             coefficients.push(row);
-            bounds.push(only_subtract(&maximum_loss, &dot(loss, &initial.weights)?)?);
+            bounds.push(only_subtract(&maximum_loss, &dot(loss, started)?)?);
         }
         let mut objective = vec![zero.clone(); width];
         objective[threshold_index] = self.tail_mass.clone();
@@ -160,11 +194,19 @@ impl Scenarios {
             return Err(numeric("invalid CVaR linear solution shape or denominator"));
         }
 
-        let weights = initial.recover(
+        let numerators = initial.recover(
             &solution.variables[..threshold_index],
             &solution.denominator,
         )?;
-        validate_weights(&weights, &solution.denominator, budget)?;
+        let aggregated;
+        let weights = if let Some((limit, tranches)) = turnover {
+            aggregated = tranches.aggregate(&numerators)?;
+            limit.verify(&aggregated, &solution.denominator, budget)?;
+            &aggregated
+        } else {
+            validate_weights(&numerators, &solution.denominator, budget)?;
+            &numerators
+        };
         let lower_bound = LowerBound {
             numerator: only_subtract(
                 &only_multiply(
@@ -175,7 +217,7 @@ impl Scenarios {
             )?,
             denominator: solution.gain_denominator,
         };
-        let tail_numerator = self.tail_numerator(&weights)?;
+        let tail_numerator = self.tail_numerator(weights)?;
         if only_multiply(&tail_numerator, &lower_bound.denominator)?
             != only_multiply(&lower_bound.numerator, &solution.denominator)?
         {
@@ -183,7 +225,7 @@ impl Scenarios {
                 "CVaR continuous tail does not match the lower bound",
             ));
         }
-        Ok((weights, lower_bound))
+        Ok((numerators, solution.denominator, lower_bound))
     }
 
     fn tail_numerator(&self, weights: &[OnlyDecimal]) -> Result<OnlyDecimal, PortfolioError> {
@@ -193,11 +235,17 @@ impl Scenarios {
     fn single_unit_weights(
         &self,
         asset_count: usize,
-        weight: &OnlyDecimal,
+        budget: &Budget,
+        turnover: Option<&Turnover>,
     ) -> Result<Vec<OnlyDecimal>, PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let mut best: Option<(usize, OnlyDecimal)> = None;
         for asset in 0..asset_count {
+            if let Some(limit) = turnover
+                && !limit.allows_single_unit(asset, budget)?
+            {
+                continue;
+            }
             let losses = self
                 .losses
                 .iter()
@@ -211,7 +259,7 @@ impl Scenarios {
         }
         let (asset, _) = best.ok_or_else(|| numeric("CVaR has no feasible single asset"))?;
         let mut weights = vec![zero; asset_count];
-        weights[asset] = weight.clone();
+        weights[asset] = budget.invested_weight.clone();
         Ok(weights)
     }
 
