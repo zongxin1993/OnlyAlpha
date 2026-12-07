@@ -4,8 +4,9 @@ use onlyalpha_domain::{identifiers::OnlyInstrumentId, time::OnlyTimestamp};
 use onlyalpha_execution::Error;
 use onlyalpha_operators::algebra::{Decimal, MAX_WINDOW_WORK};
 use onlyalpha_research_statistics::{
-    EvaluationAxis, EvaluationInput, FactorSeriesRef, SeriesRef, TargetSeriesRef, evaluate,
-    evaluate_selected,
+    EvaluationAxis, EvaluationInput, FactorSeriesRef, ForwardReturnPanel,
+    ResearchEvaluationEvidence, SeriesRef, TargetDependencyEvidence, TargetSeriesRef,
+    evaluate_with_evidence,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +16,10 @@ use std::sync::Arc;
 mod panel;
 
 pub use onlyalpha_research_statistics::{
-    ComparisonRef, FactorReport, ResearchComparison, SeriesStatistics, StatisticRow,
-    StatisticStatus, StatisticsPlan, TimeSlice,
+    ComparisonRef, DiagnosticsPlan, ExpectedGrid, FactorReport, FoldAccessTrace,
+    FoldEvaluationAccess, FoldEvidence, FoldEvidenceSubject, ForwardReturnDefinition,
+    IncrementalContribution, ResearchComparison, ResearchOptions, SeriesStatistics, StatisticRow,
+    StatisticStatus, StatisticsPlan, TimeSlice, WalkForwardFold, WalkForwardPlan,
 };
 pub use panel::ResearchPanel;
 
@@ -27,12 +30,21 @@ fn error(code: &str) -> Error {
     Error(code.to_owned())
 }
 
+/// 样本保护方和试验登记方为本次研究提供的样本外证据。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResearchRunEvidence {
+    pub folds: Vec<FoldEvidence>,
+    pub family_digest: Option<String>,
+    pub evaluation_run: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ResearchPlan {
     factors: Vec<(String, FactorExpr)>,
     targets: Vec<(String, TargetExpr)>,
     minimum_observations: usize,
     statistics: StatisticsPlan,
+    evidence: ResearchRunEvidence,
 }
 
 impl ResearchPlan {
@@ -60,6 +72,7 @@ impl ResearchPlan {
             targets,
             minimum_observations,
             statistics: StatisticsPlan::default(),
+            evidence: ResearchRunEvidence::default(),
         }
         .validate()
     }
@@ -74,12 +87,19 @@ impl ResearchPlan {
             targets: Vec::new(),
             minimum_observations,
             statistics: StatisticsPlan::new(Vec::new(), pairs)?,
+            evidence: ResearchRunEvidence::default(),
         }
         .validate()
     }
 
     pub fn with_statistics(self, statistics: StatisticsPlan) -> Result<Self, Error> {
         Self { statistics, ..self }.validate()
+    }
+
+    /// 将本次样本外评估的冻结、试验家族及访问证据随研究请求提交。
+    /// 统计库在求值后按实际序列身份核对证据。
+    pub fn with_research_evidence(self, evidence: ResearchRunEvidence) -> Self {
+        Self { evidence, ..self }
     }
 
     fn validate(self) -> Result<Self, Error> {
@@ -104,6 +124,19 @@ impl ResearchPlan {
             .any(|(a, b)| !names.contains(a.as_str()) || !names.contains(b.as_str()))
         {
             return Err(error("RESEARCH_PLAN_INVALID"));
+        }
+        if !self.statistics.forward_returns().is_empty() {
+            let target_fingerprints: BTreeMap<_, _> = self
+                .targets
+                .iter()
+                .map(|(name, expression)| (name.as_str(), expression.fingerprint()))
+                .collect();
+            if self.statistics.forward_returns().iter().any(|definition| {
+                target_fingerprints.get(definition.target()).copied()
+                    != Some(definition.fingerprint())
+            }) {
+                return Err(error("RESEARCH_RETURN_BINDING"));
+            }
         }
         Ok(self)
     }
@@ -306,20 +339,6 @@ impl ResearchEngine {
         if vector_work > MAX_WINDOW_WORK {
             return Err(error("RESEARCH_RESOURCE_BUDGET"));
         }
-        let membership = panel.membership_rows();
-        let factors = evaluate_series(&plan.factors, |expr| {
-            let values = match membership {
-                Some(rows) => expr.evaluate_panel_with_membership(panel.instruments(), rows)?,
-                None => expr.evaluate_panel(panel.instruments())?,
-            };
-            Ok((expr.fingerprint(), values))
-        })?;
-        let targets = evaluate_series(&plan.targets, |expr| {
-            Ok((
-                expr.fingerprint(),
-                expr.evaluate_panel(panel.instruments())?,
-            ))
-        })?;
         let axis = EvaluationAxis {
             snapshot: panel.snapshot(),
             content_digest: panel.content_digest(),
@@ -327,6 +346,37 @@ impl ResearchEngine {
             timestamps: panel.timestamps(),
             warmup: panel.warmup(),
         };
+        let membership = panel.membership_rows();
+        let factors = evaluate_series(&plan.factors, |_, expr| {
+            let values = match membership {
+                Some(rows) => expr.evaluate_panel_with_membership(panel.instruments(), rows),
+                None => expr.evaluate_panel(panel.instruments()),
+            }
+            .map_err(|cause| error(&cause.to_string()))?;
+            Ok((expr.fingerprint(), values))
+        })?;
+        let return_definitions: BTreeMap<_, _> = plan
+            .statistics
+            .forward_returns()
+            .iter()
+            .map(|definition| (definition.target(), definition))
+            .collect();
+        let return_panel = (!return_definitions.is_empty())
+            .then(|| ForwardReturnPanel::new(axis, panel.instruments(), panel.membership_digest()))
+            .transpose()?;
+        let mut forward_returns = Vec::with_capacity(return_definitions.len());
+        let targets = evaluate_series(&plan.targets, |name, expr| {
+            let values = if let Some(definition) = return_definitions.get(name) {
+                let return_panel = return_panel.as_ref().expect("存在已声明的收益定义");
+                let (values, binding) = definition.evaluate_bound(return_panel)?;
+                forward_returns.push(binding);
+                values
+            } else {
+                expr.evaluate_panel(panel.instruments())
+                    .map_err(|cause| error(&cause.to_string()))?
+            };
+            Ok((expr.fingerprint(), values))
+        })?;
         let factor_refs: Vec<_> = factors
             .iter()
             .map(|series| FactorSeriesRef(series.as_ref(axis)))
@@ -346,10 +396,27 @@ impl ResearchEngine {
             targets: &target_refs,
             minimum_observations: plan.minimum_observations,
         };
-        let factor_report = match membership {
-            Some(rows) => evaluate_selected(input, &plan.statistics, rows)?,
-            None => evaluate(input, &plan.statistics)?,
+        let target_dependencies = if plan.statistics.research_options().walk_forward.is_some() {
+            target_refs
+                .iter()
+                .zip(&plan.targets)
+                .map(|(&target, (_, expression))| TargetDependencyEvidence::new(target, expression))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
         };
+        let factor_report = evaluate_with_evidence(
+            input,
+            &plan.statistics,
+            membership,
+            ResearchEvaluationEvidence {
+                target_dependencies: &target_dependencies,
+                forward_returns: &forward_returns,
+                folds: &plan.evidence.folds,
+                family_digest: plan.evidence.family_digest.as_deref(),
+                evaluation_run: plan.evidence.evaluation_run.as_deref(),
+            },
+        )?;
         Ok(ResearchReport {
             factors,
             targets,
@@ -361,15 +428,14 @@ impl ResearchEngine {
     }
 }
 
-fn evaluate_series<T>(
-    definitions: &[(String, T)],
-    evaluate: impl Fn(&T) -> onlyalpha_calculation::Result<(&str, Vec<Vec<Cell>>)>,
+fn evaluate_series<'a, T>(
+    definitions: &'a [(String, T)],
+    mut evaluate: impl FnMut(&str, &'a T) -> Result<(&'a str, Vec<Vec<Cell>>), Error>,
 ) -> Result<Vec<ResearchSeries>, Error> {
     definitions
         .iter()
         .map(|(name, expr)| {
-            let (fingerprint, values) =
-                evaluate(expr).map_err(|failure| Error(failure.to_string()))?;
+            let (fingerprint, values) = evaluate(name, expr)?;
             Ok(ResearchSeries {
                 name: name.clone(),
                 fingerprint: fingerprint.to_owned(),

@@ -1,4 +1,7 @@
-use super::{Error, SeriesBinding, TimeSlice, error, input::valid_name};
+use super::{
+    Error, ForwardReturnDefinition, ResearchOptions, SeriesBinding, TimeSlice, error,
+    input::valid_name,
+};
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
 use std::collections::BTreeMap;
 
@@ -14,6 +17,7 @@ const FACTOR_TARGET_CELLS: usize = FACTOR_PAIR_CELLS + COVERAGE_CELLS;
 pub struct StatisticsPlan {
     slices: Vec<TimeSlice>,
     pairs: Vec<(String, String)>,
+    research: ResearchOptions,
 }
 
 impl StatisticsPlan {
@@ -42,7 +46,40 @@ impl StatisticsPlan {
         if pairs.windows(2).any(|p| p[0] == p[1]) {
             return Err(error("RESEARCH_FACTOR_PAIR"));
         }
-        Ok(Self { slices, pairs })
+        Ok(Self {
+            slices,
+            pairs,
+            research: ResearchOptions::default(),
+        })
+    }
+
+    pub fn with_research(self, mut research: ResearchOptions) -> Result<Self, Error> {
+        research.validate()?;
+        Ok(Self { research, ..self })
+    }
+
+    pub fn research_options(&self) -> &ResearchOptions {
+        &self.research
+    }
+
+    pub fn forward_returns(&self) -> &[ForwardReturnDefinition] {
+        &self.research.forward_returns
+    }
+
+    pub fn digest(&self) -> String {
+        self.research.digest(self)
+    }
+
+    fn comparison_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pairs
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .chain(
+                self.research
+                    .redundancy
+                    .iter()
+                    .flat_map(|plan| plan.pairs()),
+            )
     }
 
     pub fn pairs(&self) -> &[(String, String)] {
@@ -53,7 +90,13 @@ impl StatisticsPlan {
     }
 
     pub fn validate_series_counts(&self, factors: usize, targets: usize) -> Result<(), Error> {
-        if factors == 0 || (targets == 0 && (self.pairs.is_empty() || !self.slices.is_empty())) {
+        if factors == 0
+            || (targets == 0
+                && (!self.slices.is_empty()
+                    || (self.pairs.is_empty()
+                        && self.research.redundancy.is_none()
+                        && self.research.diagnostics.is_none())))
+        {
             return Err(error("RESEARCH_PLAN_INVALID"));
         }
         Ok(())
@@ -72,7 +115,11 @@ impl StatisticsPlan {
             return Err(error("RESEARCH_PLAN_INVALID"));
         }
         let comparisons = factors.saturating_mul(targets);
-        let all_pairs = comparisons.saturating_add(self.pairs.len());
+        let pair_count = self
+            .comparison_pairs()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let all_pairs = comparisons.saturating_add(pair_count);
         let rows = all_pairs.saturating_mul(periods - warmup);
         let slice_results = comparisons.saturating_mul(self.slices.len());
         let matrices = factors
@@ -87,7 +134,7 @@ impl StatisticsPlan {
         let summary_cells = comparisons
             .saturating_add(slice_results)
             .saturating_mul(FACTOR_TARGET_CELLS)
-            .saturating_add(self.pairs.len().saturating_mul(FACTOR_PAIR_CELLS))
+            .saturating_add(pair_count.saturating_mul(FACTOR_PAIR_CELLS))
             .saturating_add(cross_slice_cells);
         let missing_cells = comparisons
             .saturating_mul(periods - warmup)
@@ -102,23 +149,24 @@ impl StatisticsPlan {
         {
             return Err(error("RESEARCH_RESOURCE_BUDGET"));
         }
-        Ok(())
+        self.research
+            .check_budget(instruments, periods, warmup, factors, targets)
     }
 
     pub(crate) fn resolve_pairs(
         &self,
         factors: &[SeriesBinding],
     ) -> Result<Vec<(usize, usize)>, Error> {
-        if self.pairs.is_empty() {
-            return Ok(Vec::new());
-        }
         let indices: BTreeMap<_, _> = factors
             .iter()
             .enumerate()
             .map(|(i, b)| (b.name.as_str(), i))
             .collect();
         let mut ordered = BTreeMap::new();
-        for (a, b) in &self.pairs {
+        for (a, b) in self
+            .comparison_pairs()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
             let lookup = |name: &str| {
                 indices
                     .get(name)

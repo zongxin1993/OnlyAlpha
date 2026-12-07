@@ -13,7 +13,7 @@ pub struct EvaluationAxis<'a> {
     pub warmup: usize,
 }
 
-fn fingerprint(text: &str) -> bool {
+pub(super) fn fingerprint(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -64,6 +64,7 @@ pub struct FactorSeriesRef<'a>(pub SeriesRef<'a>);
 #[derive(Clone, Copy, Debug)]
 pub struct TargetSeriesRef<'a>(pub SeriesRef<'a>);
 
+#[derive(Clone, Copy)]
 pub struct EvaluationInput<'a> {
     pub axis: EvaluationAxis<'a>,
     pub factors: &'a [FactorSeriesRef<'a>],

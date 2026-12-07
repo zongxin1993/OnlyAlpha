@@ -2,30 +2,41 @@
 
 ## 目的与职责
 
-本库在同一冻结面板上回答三个研究问题：因子与标签在每个时点的横截面相关性有多大，有多少时点和标的配对支持这个结论，以及更换时段或与另一个因子比较时结果怎样变化。数学程序可直接读取 `FactorReport`，AI 可通过同一报告的 JSON 视图读取摘要、分期和观测明细。统计口径见 [ADR 0082](../../docs/adr/0082-research-target-statistics-evaluation-authority.md) 和 [ADR 0119](../../docs/adr/0119-rich-research-statistics-authority-and-factor-quality-evidence-contract.md)。
+本库在冻结面板上计算因子与标签的逐期相关性、分层与加权收益、成员换手、持有期衰减和样本外诊断。批量研究可以预声明检验族，对逐期 IC 或组合收益做显著性检验，再校正家族内的边际 p 值。程序可直接读取 `FactorReport`，也可分段读取同一报告的 JSON 视图。基础统计口径见 [ADR 0082](../../docs/adr/0082-research-target-statistics-evaluation-authority.md) 和 [ADR 0119](../../docs/adr/0119-rich-research-statistics-authority-and-factor-quality-evidence-contract.md)。
 
 ## 边界与依赖
 
-[Runtime](../runtime/README.md) 负责冻结面板和表达式求值，本库借用求值后的矩阵。快照授权由行情读取方核对，正式结果及证据关联归 Research Result，因子准入判断归 Qualification。本库返回具有来源绑定的内存统计结果。
+[Runtime](../runtime/README.md) 负责装配冻结面板、证券池和表达式。本库借用求值后的矩阵，显式收益标签由 Calculation 的同一向量入口求值并绑定结果列。快照授权由行情读取方核对，试验登记和保护样本的访问证据由上游提供。正式结果及证据关联归 Research Result，因子准入判断归 Qualification。统计报告绑定输入、计划和方法，因子选择和调参由外层研究流程负责。
 
-直接使用 `onlyalpha-domain` 的标的身份和时间、`onlyalpha-operators` 的 Decimal 和输入预算、`onlyalpha-execution` 的错误类型。`bigdecimal` 提供精确十进制运算，`sha2` 计算内容摘要，`serde_json` 构造机器视图。[依赖清单](Cargo.toml)
+直接使用 `onlyalpha-domain` 的标的身份和时间、`onlyalpha-operators` 的 Decimal 和输入预算、`onlyalpha-execution` 的错误类型及 `onlyalpha-calculation` 的目标表达式。`bigdecimal` 提供十进制运算，`libm` 提供正态尾概率计算所用的互补误差函数，`sha2` 用于内容摘要和 Bootstrap 的固定随机流，`serde_json` 构造机器视图。[依赖清单](Cargo.toml)
 
 ## 公开接口
 
 - `EvaluationAxis` 指定快照、冻结面板内容摘要、标的顺序、完整时间轴和预热行数。每个 `SeriesRef` 借用一份 `[标的][时间]` 矩阵，并携带该轴、名称及表达式指纹。通过 `FactorSeriesRef`、`TargetSeriesRef` 指明序列的角色。直接传入的值矩阵只绑定表达式指纹，无法据此推导标签前视步数。`column_digest` 对列内的缺值及规范化 Decimal 编码计算 SHA-256。[输入绑定](src/input.rs)
-- `StatisticsPlan::new(slices, pairs)` 接收升序且互不重叠的 `TimeSlice` 半开区间及指定因子名称对。默认计划只比较所有因子与所有标签。分期允许使用 `i64::MAX + 1` 作为排他右界。`validate_series_counts(factors, targets)` 核对至少有一个因子；无标签时须指定因子对且分期为空。Runtime 构造研究计划和统计库 `check_budget` 共用这项校验。`check_budget` 还依据面板维度、定义数、比较数及分期数在计算前检查预算。[统计计划](src/plan.rs)
+- `StatisticsPlan::new(slices, pairs)` 接收升序且互不重叠的 `TimeSlice` 半开区间及指定因子名称对。分期允许使用 `i64::MAX + 1` 作为排他右界。`with_research(ResearchOptions)` 声明扩展诊断，`digest()` 标识规范化计划。无标签的计划可请求因子对、单因子排名和换手或冗余聚类，分期仍要求标签。Runtime 与统计库在计算前校验维度和工作量。[统计计划](src/plan.rs) · [扩展选项](src/research.rs)
 - `evaluate(input, plan)` 接收 `EvaluationInput` 与统计计划，最小配对数至少为 2。它核对序列的来源、轴、形状、名称、指纹及数值，返回 `Result<FactorReport, Error>`。不同来源或形状、非法分期、无效因子对、超预算分别返回对应错误；样本不足与零方差则体现在报告的统计状态中。[计算入口与结果类型](src/lib.rs)
 - `evaluate_selected(input, plan, selection)` 由调用方提供按时间、标的排列的同轴样本选择。未选标的不计入统计和缺测，形状不符返回 `RESEARCH_STATISTICS_SELECTION_AXIS`。报告通过 `observation_selection_digest()` 标识本次消费的样本选择。[样本选择入口](src/lib.rs)
 - `FactorReport::comparisons()` 按因子和标签的声明顺序返回 `ResearchComparison`，包含逐时点 Pearson IC 和平均秩 Spearman RankIC、样本摘要、观测覆盖及可选的分期结果。`pairs()` 返回 `FactorPairComparison`，其索引指向实际因子，顺序由表达式指纹确定。`factors()`、`targets()` 提供名称、表达式指纹和实际值摘要。[报告访问器](src/lib.rs)
+- `evaluate_with_evidence` 接收与现有入口相同的矩阵和样本选择，以及 `ResearchEvaluationEvidence`。`ForwardReturnPanel::new` 根据实际矩阵重算原有面板摘要，并核对时间、标的和预热轴。该面板可复用给多个 `ForwardReturnDefinition`，以规范 OHLC 价格字段生成实际收益矩阵和证据。单个收益标签可直接使用 `ForwardReturnDefinition::evaluate`。`TargetDependencyEvidence::new` 把编译目标的前视界限绑定到当前矩阵。结果列、指纹、样本或折错绑时返回错误。`ExpectedGrid` 接收冻结日历或采样计划的预期时点、来源和面板身份。[面板摘要](src/panel_binding.rs) · [收益证明](src/forward_return.rs) · [时间网格](src/grid.rs)
+- `FactorReport::research()` 返回分层收益、顶层减底层的同一期价差、因子加权收益、单调性、排名自相关、分层和 Top-K 换手。字段包括实际成员数、配对数、收益覆盖、缺失敞口及可用状态。另可读取按明确持有期分组的 IC Decay、样本外折与配对增量，以及根据因子对秩相关计算的完全链接聚类。[扩展报告](src/research.rs) · [收益与换手](src/diagnostics.rs) · [时间折](src/folds.rs)
+- `TestFamilyPlan::new` 冻结整组假设、主检验配置、`alpha`、依赖假设、主校正及可选的敏感性方法。假设绑定实际因子、标签和基线列摘要，样本范围可用 `FactorReport::hypothesis_sample_window` 核对。以家族摘要调用统计入口，再用 `FactorReport::infer` 逐条生成绑定证据。将全部证据交给 `TestFamilyPlan::evaluate` 得到 Bonferroni、Holm、BH 或 BY 报告。检验族最多容纳 100,000 条假设，可汇集多个已冻结面板的结果。家族和成员均附带输入摘要，同一科学假设的重复条目、缺项或错绑返回错误。探索性报告与事先登记的家族保留各自的覆盖声明。[检验族](src/family.rs) · [边际检验入口](src/report_inference.rs)
+- `deflated_sharpe_ratio` 对提供的非重叠超额收益与同口径 Sharpe 试验记录计算 DSR。输出包含试次、样本矩、预期最大 Sharpe 和 DSR 概率。试验来源、试次依赖假设和非重叠采样由调用方提供，证据不齐时标记原因。[时序推断和 DSR](src/inference.rs)
 - `summary_view()` 导出全局摘要，`comparison_view(ComparisonRef)` 独立导出一组比较，`slice_view(comparison_index, slice_index)` 取一组因子与标签在某段的结果，`detail_view(reference, start_ns, end_ns)` 按半开区间读取行。视图保留状态、指标标识和规范 Decimal 字符串，纳秒时间使用十进制字符串。一次读取超限可按比较、分期或时间区间分别读取；未知比较和分期返回错误。[机器读取视图](src/view.rs)
+- `research_summary_view()` 返回扩展研究的计划、网格和计数。各详情视图按因子、收益标签、分层、Top-K、期限、时间折或聚类定位指标并分页。`TestFamilyReport::member_view(offset, limit)` 读取检验成员和实际输入。报告在生成 JSON 前检查字段量，较大的报告可分段读取。[扩展读取视图](src/research_view.rs)
 
 ## 状态与生命周期
 
 每次计算只读取输入，报告持有来源、两条轴、计划分期、序列绑定与统计结果。统计从 `timestamps[warmup]` 开始，对每个时点仅使用两侧都有有效值的标的。同一时点的 Pearson 和 Spearman 共享这一批标的，缺值保留在原位置。行记录实际配对数及有效、样本不足或哪一侧零方差等状态。有效相关系数为零时仍进入统计。
 
-没有标签时，统计计划须指定至少一对因子，且分期为空。此时 `pairs()` 给出指定比较，标签和因子×标签结果均为空。对因子与标签的比较，逐行 `sample_count` 与 `missing_counts` 的 `missing_factor_only`、`missing_target_only`、`missing_both` 四项互斥，合计为该时点的面板标的数。全样本及分期以“标的×时点”为单位累计，包括统计退化的行，完整配对总数见 `coverage.pair_count_total`。
+无标签时因子×标签结果为空。对因子与标签的比较，逐行 `sample_count` 与 `missing_counts` 的 `missing_factor_only`、`missing_target_only`、`missing_both` 四项互斥，合计为该时点选中的标的数。全样本及分期以“标的×时点”为单位累计，包括统计退化的行，完整配对总数见 `coverage.pair_count_total`。
 
 机器视图中的 `conditions.slice_policy` 指明按观测时间归入左闭右开区间，标签取自分期之前的完整面板。`FactorReport` 的四种视图对 `comparison_ref.target.max_lookahead_steps` 均输出 `null`。Runtime 的 `ResearchReport` 可从匹配指纹的已编译标签中取得步数，在同名视图中输出该值。期末观测可以使用下一期的标签输入；样本外评估需要另行指定跨界排除规则。
+
+分层与权重只使用信号时点的有效因子和证券池资格。同值按平均秩入同层。分层收益对层内有标签的成员等权，时间汇总按期等权。加权收益按去均值因子归一到总敞口 1，非零敞口的标签缺失时该期收益不可用。单调性使用各层均有效的共同日期。换手用新增成员数除以当期组规模。排名自相关先计算两期的全截面秩，再对共同成员做相关。缺预期网格时，收益和 IC Decay 保留冻结面板的行偏移口径，报告标识所用坐标。按期滞后的换手和排名自相关及时序推断需要网格证据。
+
+样本外计划的开发和评估区间均左闭右开。标签终点达到排他右界时剔除，冻结时点、许可开发区间、首次访问和本次使用由上游上传。缺证、提前访问和样本重用分别体现在确认性状态中。确认性状态反映库对已提供证据的核对。增量贡献逐期比较同标的同标签下基线与增强预测的 IC 和 RankIC 差。聚类按 `1−|平均秩相关|` 算距离，任何必要因子对覆盖不足时列出缺证对。
+
+Newey–West 和移动区块 Bootstrap 使用预期交易期坐标，内部缺期标记为不可用。显式收益标签从已核对的持有期确定重叠约束，通用标签可预声明重叠跨度并记录推断假设，缺少声明时标记重叠性未知。正态近似用于推断，描述统计按 Decimal 计算。移动区块法报告 Monte Carlo 分辨率，并在家族报告中标记其是否足以触及主方法的首个阈值。不可检验成员保留在家族大小中，内部使用 p=1 占位，报告保持不可检验状态。BH 的主方法要求声明独立或正回归依赖，BY 可用于一般依赖，实际控制仍要求边际 p 值校准。DSR 单独记录搜索选择和非正态性的诊断结果。
 
 均值、正负零比例、样本标准差和非年化 IR 使用有效的 Q12 行值。标准差分母为 `n−1`，IR 使用尚未量化为 Q12 的标准差。统计采用 38 位十进制上下文，最终数值以 half-even 舍入至 Q12。观测覆盖包含全部样本时点及其配对数；分期保留空区间，跨期摘要只汇总具有有效均值的分期。历史成分股资格需要由数据源另行提供。[数值实现](src/math.rs) · [覆盖与分期](src/summary.rs)
 
