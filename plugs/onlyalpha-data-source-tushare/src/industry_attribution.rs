@@ -219,7 +219,7 @@ impl AttributionSourceReader for IndustryAttributionReader<'_> {
     }
 }
 
-fn cut(row: &VerifiedBacktestAttributionCut) -> AttributionCut {
+pub(crate) fn cut(row: &VerifiedBacktestAttributionCut) -> AttributionCut {
     AttributionCut {
         key: CycleEventKey {
             unix_nanos: row.time_nanos(),
@@ -229,7 +229,7 @@ fn cut(row: &VerifiedBacktestAttributionCut) -> AttributionCut {
     }
 }
 
-fn snapshot_pin(snapshot: &SourceSnapshot) -> SourcePin {
+pub(crate) fn snapshot_pin(snapshot: &SourceSnapshot) -> SourcePin {
     let binding = &snapshot.binding;
     SourcePin {
         kind: binding.kind,
