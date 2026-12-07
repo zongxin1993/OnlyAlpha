@@ -13,6 +13,7 @@ use std::{
 };
 
 mod black_litterman;
+mod capped_allocation;
 mod covariance;
 mod cvar;
 mod exact;
@@ -20,6 +21,7 @@ mod hrp;
 mod linear;
 mod quadratic;
 mod risk_parity;
+mod robust;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -98,6 +100,16 @@ pub struct BlackLittermanView<'a> {
     pub error_variance: &'a OnlyDecimal,
 }
 
+/// 调用方在同一决策时点冻结的标的收益估计。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RobustReturnEstimate {
+    pub instrument: OnlyInstrumentId,
+    /// 与其他标的口径和周期一致的名义预期收益。
+    pub nominal_return: OnlyDecimal,
+    /// 同周期的最大下行偏差，必须非负。
+    pub downside_deviation: OnlyDecimal,
+}
+
 /// 使用同一时点及收益周期的冻结输入，优化有固定投资额的多头权重。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizationObjective<'a> {
@@ -142,6 +154,13 @@ pub enum OptimizationObjective<'a> {
         scenario_losses: &'a [Vec<OnlyDecimal>],
         /// 显式置信度，必须在 (0.5, 1) 内。
         confidence: &'a OnlyDecimal,
+    },
+    /// 最大化预算化下行不确定集内的最坏预期收益。
+    RobustMaximumReturn {
+        /// 与入选标的按 ID 一一对应的估计，最多 64 项。
+        estimates: &'a [RobustReturnEstimate],
+        /// 下行偏差的总归一化额度，可含小数，取值为 [0, 入选标的数]。
+        uncertainty_budget: &'a OnlyDecimal,
     },
 }
 
@@ -395,6 +414,10 @@ pub fn optimize(
             scenario_losses,
             confidence,
         } => return cvar::construct(selected, budget, instruments, scenario_losses, confidence),
+        OptimizationObjective::RobustMaximumReturn {
+            estimates,
+            uncertainty_budget,
+        } => return robust::construct(selected, budget, estimates, uncertainty_budget),
         OptimizationObjective::MinimumVariance {
             instruments,
             covariance,
@@ -477,7 +500,10 @@ pub fn optimize(
                 &posterior_linear,
             );
         }
-        OptimizationObjective::MinimumCvar { .. } => unreachable!("handled before covariance"),
+        OptimizationObjective::MinimumCvar { .. }
+        | OptimizationObjective::RobustMaximumReturn { .. } => {
+            unreachable!("handled before covariance")
+        }
     };
     quadratic::construct(selected, budget, &covariance, &linear)
 }
@@ -906,3 +932,7 @@ mod black_litterman_tests;
 #[cfg(test)]
 #[path = "tests/cvar_optimization.rs"]
 mod cvar_optimization_tests;
+
+#[cfg(test)]
+#[path = "tests/robust_optimization.rs"]
+mod robust_optimization_tests;
