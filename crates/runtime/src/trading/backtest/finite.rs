@@ -1,6 +1,7 @@
 use super::{
     BacktestAttributionSelection, Error, ExecutionBinding, Inputs, MarketInput, NextOpenPolicy,
-    OpeningInput, VerifiedBacktestAttribution,
+    OpeningInput, VerifiedBacktestAttribution, VerifiedBacktestCycleClose,
+    VerifiedBacktestCycleFill, VerifiedBacktestPositionCycles,
     attribution::AttributionCapture,
     boundary, err, fields, hash,
     next_open::{NextOpenModel, context},
@@ -21,8 +22,26 @@ use onlyalpha_domain::{
     numeric::{OnlyDecimal, only_divide, only_quantize, only_subtract},
     value::{OnlyPrice, OnlyQuantity},
 };
-use onlyalpha_execution::{WorkingState, WorkingStep};
+use onlyalpha_execution::{CashFillObservation, WorkingState, WorkingStep};
 use serde_json::{Value, json};
+
+pub(super) enum PlaybackSelection<'a> {
+    Plain,
+    Attribution(&'a BacktestAttributionSelection),
+    PositionCycles,
+}
+
+pub(super) enum VerifiedPlayback {
+    Plain,
+    Attribution(VerifiedBacktestAttribution),
+    PositionCycles(VerifiedBacktestPositionCycles),
+}
+
+#[derive(Default)]
+struct PositionCycleCapture {
+    fills: Vec<(u64, CashFillObservation)>,
+    closes: Vec<VerifiedBacktestCycleClose>,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_playback(
@@ -36,7 +55,7 @@ pub(super) fn verify_playback(
     analytical_baseline: &Value,
     venue: &CompletedMemoryVenue,
     run: &RunBinding,
-    attribution: Option<&BacktestAttributionSelection>,
+    selection: PlaybackSelection<'_>,
     mut decide: impl FnMut(
         usize,
         &MarketInput,
@@ -44,7 +63,7 @@ pub(super) fn verify_playback(
         bool,
         &WorkingState,
     ) -> Result<(Value, Value), Error>,
-) -> Result<Option<VerifiedBacktestAttribution>, Error> {
+) -> Result<VerifiedPlayback, Error> {
     let frozen = execution_binding.record();
     let settings = &frozen["policy_settings"];
     let configuration = &settings["execution"];
@@ -82,6 +101,8 @@ pub(super) fn verify_playback(
         execution_index: 0,
         working: WorkingState::for_run(configuration.clone(), run.fingerprint())?,
         venue: VenueCursor::new(venue, text(&frozen["venue"]["source"])?)?,
+        position_cycles: matches!(selection, PlaybackSelection::PositionCycles)
+            .then(PositionCycleCapture::default),
     };
     let mut equity = EquityCursor::new(
         equity_points,
@@ -91,7 +112,10 @@ pub(super) fn verify_playback(
     let mut pending = Value::Null;
     let mut sample = None;
     let mut close_rows = curve.iter().copied();
-    let mut capture = attribution.map(AttributionCapture::new);
+    let mut capture = match selection {
+        PlaybackSelection::Attribution(selection) => Some(AttributionCapture::new(selection)),
+        _ => None,
+    };
     for (row, input) in rows.iter().enumerate() {
         let opening = input.opening();
         let start = opening.event_ns();
@@ -137,6 +161,15 @@ pub(super) fn verify_playback(
                     point,
                 )?;
             }
+            if let Some(cycles) = &mut transcript.position_cycles {
+                cycles.closes.push(VerifiedBacktestCycleClose {
+                    ordinal: u64::try_from(transcript.fact_index)
+                        .map_err(|_| err("FINITE_POSITION_CYCLE_EVENT_ORDER"))?,
+                    execution_prefix: transcript.working.sequence(),
+                    input: input.clone(),
+                    allocation: transcript.working.cash_allocation_snapshot()?,
+                });
+            }
             sample = Some((sample.map_or(input, |(first, _)| first), input));
         }
     }
@@ -159,7 +192,9 @@ pub(super) fn verify_playback(
         .iter()
         .map(|f| f["input"].clone())
         .collect();
-    let (replay, selected) = if let Some(capture) = capture {
+    let mut selected_attribution = None;
+    let mut selected_cycles = None;
+    let replay = if let Some(capture) = capture {
         let [(start, start_owner), (end, end_owner)] = capture.finish()?;
         let (replay, owners) = transcript.working.finish_with_attribution(
             &execution_inputs,
@@ -169,32 +204,61 @@ pub(super) fn verify_playback(
             start_owner,
             end_owner,
         )?;
-        (replay, Some(([start, end], owners)))
+        selected_attribution = Some(([start, end], owners));
+        replay
+    } else if let Some(capture) = transcript.position_cycles.take() {
+        let (ordinals, observations): (Vec<_>, Vec<_>) = capture.fills.into_iter().unzip();
+        let (replay, fills) = transcript.working.finish_with_cash_position_fills(
+            &execution_inputs,
+            run.record(),
+            initial,
+            final_ns,
+            observations,
+        )?;
+        if ordinals.len() != fills.len() {
+            return Err(err("FINITE_POSITION_CYCLE_EVENT_ORDER"));
+        }
+        let fills = ordinals
+            .into_iter()
+            .zip(fills)
+            .map(|(ordinal, execution)| VerifiedBacktestCycleFill { ordinal, execution })
+            .collect();
+        selected_cycles = Some((fills, capture.closes));
+        replay
     } else {
-        (
-            transcript
-                .working
-                .finish(&execution_inputs, run.record(), initial, final_ns)?,
-            None,
-        )
+        transcript
+            .working
+            .finish(&execution_inputs, run.record(), initial, final_ns)?
     };
     if replay.result() != economic_result || replay.equity_points() != equity_points {
         return Err(err("FINITE_ECONOMIC_REPLAY"));
     }
     let (first, last) = sample.ok_or_else(|| err("FINITE_SAMPLE_WINDOW"))?;
     verify_baseline(&model, policy, first, last, analytical_baseline)?;
-    selected
-        .map(|(witnesses, owners)| {
-            VerifiedBacktestAttribution::from_verified_playback(
-                witnesses,
-                owners,
-                run,
-                settings,
-                economic_result,
-                facts,
-            )
-        })
-        .transpose()
+    if let Some((witnesses, owners)) = selected_attribution {
+        return VerifiedBacktestAttribution::from_verified_playback(
+            witnesses,
+            owners,
+            run,
+            settings,
+            economic_result,
+            facts,
+        )
+        .map(VerifiedPlayback::Attribution);
+    }
+    if let Some((fills, closes)) = selected_cycles {
+        let start = i128::try_from(&model.start).map_err(|_| err("FINITE_SAMPLE_WINDOW"))?;
+        return VerifiedBacktestPositionCycles::from_verified_playback(
+            run,
+            settings,
+            cluster,
+            [start, i128::from(final_ns)],
+            fills,
+            closes,
+        )
+        .map(VerifiedPlayback::PositionCycles);
+    }
+    Ok(VerifiedPlayback::Plain)
 }
 
 struct Transcript<'a> {
@@ -204,6 +268,7 @@ struct Transcript<'a> {
     execution_index: usize,
     working: WorkingState,
     venue: VenueCursor<'a>,
+    position_cycles: Option<PositionCycleCapture>,
 }
 
 impl<'a> Transcript<'a> {
@@ -244,14 +309,24 @@ impl<'a> Transcript<'a> {
         {
             return Err(err("FINITE_EXECUTION_RELATION"));
         }
-        if let Some(record) = expected.get("broker_record") {
+        let before = (self.position_cycles.is_some() && expected["op"] == "FILL")
+            .then(|| self.working.cash_fill_before(expected))
+            .transpose()?;
+        let step = if let Some(record) = expected.get("broker_record") {
             let fact = boundary(Fact::decode(record))?;
             let observed = boundary(self.venue.broker.observed(fact.identity()))?;
             let evidence = self.working.check_cash_observation(expected, &observed)?;
-            self.working.apply_verified(expected, evidence)
+            self.working.apply_verified(expected, evidence)?
         } else {
-            self.working.apply(expected)
+            self.working.apply(expected)?
+        };
+        if let (Some(before), Some(cycles)) = (before, &mut self.position_cycles) {
+            let ordinal = u64::try_from(self.fact_index)
+                .map_err(|_| err("FINITE_POSITION_CYCLE_EVENT_ORDER"))?;
+            let fill = self.working.cash_fill_after(before, &step)?;
+            cycles.fills.push((ordinal, fill));
         }
+        Ok(step)
     }
 }
 

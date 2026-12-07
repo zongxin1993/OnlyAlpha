@@ -10,6 +10,11 @@ pub use attribution::{
     AttributionOwnerCut, AttributionOwnerFee, AttributionOwnerLedger, AttributionOwnerPosition,
     AttributionOwnerWindow,
 };
+#[path = "cash_position_fills.rs"]
+mod cash_position_fills;
+pub use cash_position_fills::{
+    CashAllocationBook, CashFillBefore, CashFillObservation, VerifiedCashPositionFill,
+};
 
 /// Actual in-process advancement; a passive observation grants no durable authority.
 #[derive(Clone, Debug)]
@@ -50,6 +55,11 @@ pub struct CompletedWorkingState {
     result: Value,
     account_checkpoint: Arc<Value>,
     equity_points: Vec<Value>,
+}
+struct FinishedWorkingReplay {
+    completed: CompletedWorkingState,
+    attribution: Option<AttributionOwnerWindow>,
+    cash_position_fills: Vec<VerifiedCashPositionFill>,
 }
 impl CompletedWorkingState {
     pub fn state(&self) -> &Value {
@@ -351,8 +361,8 @@ impl WorkingState {
         initial_ns: i64,
         final_ns: i64,
     ) -> Result<CompletedWorkingState, Error> {
-        self.finish_inner(inputs, binding, initial_ns, final_ns, None)
-            .map(|(completed, _)| completed)
+        self.finish_inner(inputs, binding, initial_ns, final_ns, None, None)
+            .map(|finished| finished.completed)
     }
 
     /// Complete the same economic checks and extract the selected owner
@@ -367,12 +377,39 @@ impl WorkingState {
         start: AttributionOwnerCut,
         end: AttributionOwnerCut,
     ) -> Result<(CompletedWorkingState, AttributionOwnerWindow), Error> {
-        self.finish_inner(inputs, binding, initial_ns, final_ns, Some((start, end)))
-            .and_then(|(completed, window)| {
-                window
-                    .map(|window| (completed, window))
-                    .ok_or_else(|| err("ATTRIBUTION_OWNER_PREFIX"))
-            })
+        let finished = self.finish_inner(
+            inputs,
+            binding,
+            initial_ns,
+            final_ns,
+            Some((start, end)),
+            None,
+        )?;
+        let window = finished
+            .attribution
+            .ok_or_else(|| err("ATTRIBUTION_OWNER_PREFIX"))?;
+        Ok((finished.completed, window))
+    }
+
+    /// Complete the finite economic checks and bind each captured allocation
+    /// transition to its applied fill and reconciled Fee Application.
+    pub fn finish_with_cash_position_fills(
+        self,
+        inputs: &[Value],
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+        observations: Vec<CashFillObservation>,
+    ) -> Result<(CompletedWorkingState, Vec<VerifiedCashPositionFill>), Error> {
+        let finished = self.finish_inner(
+            inputs,
+            binding,
+            initial_ns,
+            final_ns,
+            None,
+            Some(observations),
+        )?;
+        Ok((finished.completed, finished.cash_position_fills))
     }
 
     fn finish_inner(
@@ -382,7 +419,8 @@ impl WorkingState {
         initial_ns: i64,
         final_ns: i64,
         cuts: Option<(AttributionOwnerCut, AttributionOwnerCut)>,
-    ) -> Result<(CompletedWorkingState, Option<AttributionOwnerWindow>), Error> {
+        observations: Option<Vec<CashFillObservation>>,
+    ) -> Result<FinishedWorkingReplay, Error> {
         self.ready()?;
         fp(&binding["kernel_artifact"])?;
         fp(&binding["input_pin"])?;
@@ -464,6 +502,12 @@ impl WorkingState {
                 attribution::owner_window(start, end, &facts, &expected, &owners[2], &owners[3])
             })
             .transpose()?;
+        let cash_position_fills = observations
+            .map(|observations| {
+                self.verified_cash_position_fills(binding, &trades, &expected, observations)
+            })
+            .transpose()?
+            .unwrap_or_default();
         let result = self
             .owners
             .assemble_transcript(
@@ -487,7 +531,11 @@ impl WorkingState {
             account_checkpoint: boundary(self.owners.account.checkpoint_record())?.0,
             equity_points,
         };
-        Ok((completed, window))
+        Ok(FinishedWorkingReplay {
+            completed,
+            attribution: window,
+            cash_position_fills,
+        })
     }
 }
 // Project the Account owner's actual complete timeline once. This is the same

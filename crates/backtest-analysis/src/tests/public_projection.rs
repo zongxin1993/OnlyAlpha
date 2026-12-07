@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "factor_archive_projection.rs"]
 mod factor_archive_projection;
+#[path = "position_cycle_projection.rs"]
+mod position_cycle_projection;
 
 struct TargetStrategy {
     definition: StrategyDefinition,
@@ -118,12 +120,15 @@ impl NextOpenPolicy for FixedFeePolicy {
     }
 
     fn admission(&self, order: &Value, price: &OnlyPrice, context: &Value) -> Result<Value, Error> {
-        assert_eq!(order["side"], "BUY");
         let fixture: Value = serde_json::from_str(include_str!(
             "../../../../test-data/execution/domain-inputs.json"
         ))
         .unwrap();
-        let mut contract = fixture["fee_contract"].clone();
+        let mut contract = match order["side"].as_str().unwrap() {
+            "BUY" => fixture["fee_contract"].clone(),
+            "SELL" => fixture["second_fee_contract"].clone(),
+            _ => unreachable!("cash callback order side"),
+        };
         let original = OnlyOrderFeePolicyBinding::from_record(&contract["binding"]).unwrap();
         let scope = original.applicability_scope();
         let instrument_id = OnlyInstrumentId::from_record(&order["instrument_id"]).unwrap();
@@ -175,8 +180,10 @@ impl NextOpenPolicy for FixedFeePolicy {
             price,
             &OnlyQuantity::from_record(&order["quantity"]).unwrap(),
         );
-        funding["principal_reservation"]["amount"] = notional["amount"].clone();
-        funding["total_reservation"]["amount"] = notional["amount"].clone();
+        if order["side"] == "BUY" {
+            funding["principal_reservation"]["amount"] = notional["amount"].clone();
+            funding["total_reservation"]["amount"] = notional["amount"].clone();
+        }
         Ok(json!({
             "schema_version":1,"accepted":true,"contract":contract,"fee_budget":"5.00","notional":notional,
             "settlement_policy":self.binding["settlement_policy"],
@@ -232,31 +239,41 @@ fn bars(instrument: &OnlyInstrument, cuts: ReplayCuts) -> Vec<OnlyBar> {
             ("120.00", "120.00"),
         ])
         .map(|((day, start, end), (open, close))| {
-            let start = format!("{day}T{start}:00Z");
-            let end = format!("{day}T{end}:00Z");
-            let price = |value| json!({"schema_version":1,"value":value,"precision":2});
-            OnlyBar::from_record(&json!({
-                "schema_version":1,
-                "bar_type":{
-                    "schema_version":2,
-                    "instrument_id":instrument.specification().instrument_id().to_record(),
-                    "semantic":{
-                        "schema_version":3,
-                        "formation":{"schema_version":1,"kind":"FIXED_DURATION","window_minutes":1,
-                                     "stride_minutes":1,"alignment":"SESSION_START"},
-                        "price_type":"LAST","adjustment_policy":"RAW",
-                    },
-                },
-                "open":price(open),"high":price(close),"low":price(open),"close":price(close),
-                "volume":{"schema_version":1,"value":"100","precision":0},
-                "quote_volume":null,"turnover":null,"trade_count":10,"open_interest":null,
-                "bar_start":start,"bar_end":end,"ts_event":end,"ts_init":end,
-                "is_closed":true,"revision":0,"adjustment_type":"RAW",
-                "trading_day":day,"session_type":"REGULAR",
-            }))
-            .unwrap()
+            minute_bar(instrument, day, start, end, [open, close, open, close])
         })
         .collect()
+}
+
+fn minute_bar(
+    instrument: &OnlyInstrument,
+    day: &str,
+    start: &str,
+    end: &str,
+    [open, high, low, close]: [&str; 4],
+) -> OnlyBar {
+    let start = format!("{day}T{start}:00Z");
+    let end = format!("{day}T{end}:00Z");
+    let price = |value| json!({"schema_version":1,"value":value,"precision":2});
+    OnlyBar::from_record(&json!({
+        "schema_version":1,
+        "bar_type":{
+            "schema_version":2,
+            "instrument_id":instrument.specification().instrument_id().to_record(),
+            "semantic":{
+                "schema_version":3,
+                "formation":{"schema_version":1,"kind":"FIXED_DURATION","window_minutes":1,
+                             "stride_minutes":1,"alignment":"SESSION_START"},
+                "price_type":"LAST","adjustment_policy":"RAW",
+            },
+        },
+        "open":price(open),"high":price(high),"low":price(low),"close":price(close),
+        "volume":{"schema_version":1,"value":"100","precision":0},
+        "quote_volume":null,"turnover":null,"trade_count":10,"open_interest":null,
+        "bar_start":start,"bar_end":end,"ts_event":end,"ts_init":end,
+        "is_closed":true,"revision":0,"adjustment_type":"RAW",
+        "trading_day":day,"session_type":"REGULAR",
+    }))
+    .unwrap()
 }
 
 struct FrozenFixtureReader([SourceSnapshot; 2]);
@@ -282,7 +299,7 @@ struct PublicReplay<'a> {
     complete: &'a dyn Fn() -> (CompletedCallbackBacktest, [MarketInput; 2]),
 }
 
-fn with_public_replay(cuts: ReplayCuts, test: impl FnOnce(PublicReplay<'_>)) {
+fn replay_instrument(cuts: ReplayCuts) -> OnlyInstrument {
     let mut instrument_row: Value = serde_json::from_str(
         include_str!("../../../../test-data/domain/instrument-records-v2.jsonl")
             .lines()
@@ -299,11 +316,19 @@ fn with_public_replay(cuts: ReplayCuts, test: impl FnOnce(PublicReplay<'_>)) {
         instrument_row["record"]["raw_symbol"]["value"] = json!("600000");
         instrument_row["record"]["timezone"] = json!("Asia/Shanghai");
     }
-    let instrument = OnlyInstrument::from_record(&instrument_row["record"]).unwrap();
-    let fixture: Value = serde_json::from_str(include_str!(
+    OnlyInstrument::from_record(&instrument_row["record"]).unwrap()
+}
+
+fn settlement_fixture() -> Value {
+    serde_json::from_str(include_str!(
         "../../../../test-data/settlement/common-v1.json"
     ))
-    .unwrap();
+    .unwrap()
+}
+
+fn with_public_replay(cuts: ReplayCuts, test: impl FnOnce(PublicReplay<'_>)) {
+    let instrument = replay_instrument(cuts);
+    let fixture = settlement_fixture();
     let mut calendar = fixture["calendar"].clone();
     calendar["calendar_id"]["value"] = json!("attribution-test-calendar");
     match cuts {
@@ -322,16 +347,7 @@ fn with_public_replay(cuts: ReplayCuts, test: impl FnOnce(PublicReplay<'_>)) {
     let sample_start = OnlyTimestamp::from_datetime(*bars[1].bar_start());
     let opening_signal = OnlyTimestamp::from_datetime(*bars[1].bar_end());
     let increase_signal = OnlyTimestamp::from_datetime(*bars[2].bar_end());
-    let source = Source::new(
-        &"c".repeat(64),
-        &"1".repeat(64),
-        &"2".repeat(64),
-        "recorded",
-        0,
-        bars.len() as u64,
-    )
-    .unwrap();
-    let replay = SingleInstrumentReplay::new(source, bars, &sample_start).unwrap();
+    let replay = frozen_replay(bars, &sample_start);
     let strategy = TargetStrategy {
         definition: StrategyDefinition::new(
             StrategySchedule::InstrumentBarClose,
@@ -345,40 +361,9 @@ fn with_public_replay(cuts: ReplayCuts, test: impl FnOnce(PublicReplay<'_>)) {
         increase_signal,
         calls: AtomicUsize::new(0),
     };
+    let (broker, configuration, cash, quantity) =
+        callback_configuration(&instrument, &strategy.definition);
     let generation = "a".repeat(64);
-    let scope = Scope::backtest(
-        &"engine".parse().unwrap(),
-        &"runtime".parse().unwrap(),
-        &"gateway".parse().unwrap(),
-        &"account".parse().unwrap(),
-        &generation,
-    )
-    .unwrap();
-    let specification = instrument.specification();
-    let cash = OnlyMoney::new(
-        "1005".parse().unwrap(),
-        specification.quote_currency().clone(),
-    )
-    .unwrap();
-    let quantity =
-        OnlyQuantity::new("1".parse().unwrap(), *specification.quantity_precision()).unwrap();
-    let broker = NextOpenBroker::new(
-        scope,
-        &"f".repeat(64),
-        cash.clone(),
-        "1".parse().unwrap(),
-        "1".parse().unwrap(),
-    )
-    .unwrap();
-    let configuration = RunConfiguration::cash_backtest(
-        broker.scope(),
-        &instrument,
-        &cash,
-        &"cluster".parse().unwrap(),
-        &cash,
-        &strategy.definition,
-    )
-    .unwrap();
     let policy = FixedFeePolicy {
         binding: json!({
             "schema_version":1, "kind":"CONTROLLED_FIXED_FEE",
@@ -420,6 +405,60 @@ fn with_public_replay(cuts: ReplayCuts, test: impl FnOnce(PublicReplay<'_>)) {
         strategy: &strategy,
         complete: &complete,
     });
+}
+
+fn frozen_replay(bars: Vec<OnlyBar>, sample_start: &OnlyTimestamp) -> SingleInstrumentReplay {
+    let source = Source::new(
+        &"c".repeat(64),
+        &"1".repeat(64),
+        &"2".repeat(64),
+        "recorded",
+        0,
+        bars.len() as u64,
+    )
+    .unwrap();
+    SingleInstrumentReplay::new(source, bars, sample_start).unwrap()
+}
+
+fn callback_configuration(
+    instrument: &OnlyInstrument,
+    definition: &StrategyDefinition,
+) -> (NextOpenBroker, RunConfiguration, OnlyMoney, OnlyQuantity) {
+    let generation = "a".repeat(64);
+    let scope = Scope::backtest(
+        &"engine".parse().unwrap(),
+        &"runtime".parse().unwrap(),
+        &"gateway".parse().unwrap(),
+        &"account".parse().unwrap(),
+        &generation,
+    )
+    .unwrap();
+    let specification = instrument.specification();
+    let cash = OnlyMoney::new(
+        "1005".parse().unwrap(),
+        specification.quote_currency().clone(),
+    )
+    .unwrap();
+    let quantity =
+        OnlyQuantity::new("1".parse().unwrap(), *specification.quantity_precision()).unwrap();
+    let broker = NextOpenBroker::new(
+        scope,
+        &"f".repeat(64),
+        cash.clone(),
+        "1".parse().unwrap(),
+        "1".parse().unwrap(),
+    )
+    .unwrap();
+    let configuration = RunConfiguration::cash_backtest(
+        broker.scope(),
+        instrument,
+        &cash,
+        &"cluster".parse().unwrap(),
+        &cash,
+        definition,
+    )
+    .unwrap();
+    (broker, configuration, cash, quantity)
 }
 
 fn source_context(verified: &VerifiedBacktestAttribution) -> SourceContext {

@@ -138,6 +138,8 @@ let slice = report.slice_view(0, 0)?;
 
 单期归因可用 [BacktestAttributionSelection](src/trading/backtest/attribution.rs) 指定两个样本内的 MarketInput 身份，并调用 [finish_with_attribution](src/trading/backtest/callback.rs)。完成验证按精确收盘事件保留两端 owner 状态和窗口内已应用费用。已完成结果的 `attribution_window()` 提供只读投影，读取时无需再执行策略。投影用于尚未发布的库级回测结果。
 
+仓位周期分析可用 [finish_with_position_cycles](src/trading/backtest/callback.rs) 沿现有完成复核保留单簇、单标的现金回测的成交及收盘证据。`position_cycles()` 返回 [VerifiedBacktestPositionCycles](src/trading/backtest/position_cycles.rs)，其中每笔实际成交保留前后分配仓位、费项与完成事件顺序，每个 RAW 收盘保留同一运行的 MarketInput、分配快照及执行前缀。运行、输入及日历随投影冻结，Backtest Analysis 负责选择统计窗口、核对采样覆盖和计算输入。
+
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
 **内存会话（[src/session.rs](src/session.rs)）**：[`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供有限作业的内存边界。配置使用真实 Components 校验，绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前 typed owner，按输入身份核对重复和冲突；事件须按序 `acknowledge`，未 drain、失败、未满足经济结束条件均不能 `finish`。普通资金／风控拒绝保留未变化的经济状态；其他异常使会话失效。

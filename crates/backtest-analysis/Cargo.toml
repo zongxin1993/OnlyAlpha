@@ -12,6 +12,7 @@ workspace = true
 onlyalpha-analytics = { path = "../analytics" }
 onlyalpha-domain = { path = "../domain" }
 onlyalpha-execution = { path = "../execution" }
+onlyalpha-market-data-construction = { path = "../market-data-construction" }
 onlyalpha-runtime = { path = "../runtime" }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
 

@@ -106,6 +106,9 @@ impl MarketInput {
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
+    pub fn data_version(&self) -> &str {
+        &self.data_version
+    }
     pub fn bar(&self) -> &OnlyBar {
         &self.bar
     }
