@@ -105,6 +105,11 @@ pub enum OptimizationObjective<'a> {
         expected_returns: &'a [(OnlyInstrumentId, OnlyDecimal)],
         risk_free_rate: &'a OnlyDecimal,
     },
+    /// 最大化个体波动率的加权和与组合波动率之比。两者均由同一协方差计算。
+    MaximumDiversification {
+        instruments: &'a [OnlyInstrumentId],
+        covariance: &'a [Vec<OnlyDecimal>],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,6 +370,10 @@ pub fn optimize(
             instruments,
             covariance,
             ..
+        }
+        | OptimizationObjective::MaximumDiversification {
+            instruments,
+            covariance,
         } => (instruments, covariance),
     };
     let covariance = covariance::selected_covariance(&selected, instruments, covariance)?;
@@ -398,6 +407,9 @@ pub fn optimize(
                 .map(|expected| only_subtract(expected, &risk_free_rate))
                 .collect::<Result<Vec<_>, _>>()?;
             return quadratic::maximum_sharpe(selected, budget, &covariance, &excess);
+        }
+        OptimizationObjective::MaximumDiversification { .. } => {
+            return quadratic::maximum_diversification(selected, budget, &covariance);
         }
     };
     quadratic::construct(selected, budget, &covariance, &linear)
@@ -815,3 +827,7 @@ mod mean_variance_tests;
 #[cfg(test)]
 #[path = "tests/maximum_sharpe.rs"]
 mod maximum_sharpe_tests;
+
+#[cfg(test)]
+#[path = "tests/maximum_diversification.rs"]
+mod maximum_diversification_tests;
