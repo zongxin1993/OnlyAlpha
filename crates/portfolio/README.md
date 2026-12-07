@@ -4,7 +4,7 @@
 
 给定候选标的、评分或风险输入及组合约束，计算单币种、无杠杆多头组合的目标权重和现金权重。选取支持全选、Top-K、Top-K Dropout 和 Rank Buffer。分配支持等权、分数比例、线性名次、逆波动率、等预算风险平价、自定义风险预算和分层风险平价。等权、分数比例和线性名次可以显式启用封顶后再分配。
 
-在给定投资比例和单标的上限内，可求解最小方差、均值—方差和最大夏普比率目标。
+在给定投资比例和单标的上限内，可求解最小方差、均值—方差、最大夏普比率和最大分散化目标。
 
 ## 边界与依赖
 
@@ -28,12 +28,13 @@
 - `RiskWeighting::CustomRiskBudget` 使用相同协方差及求解条件，按标的 ID 提供风险贡献预算。预算键与入选名单一一对应，每项严格为正且所有预算精确合计为 1。求解器按给定预算复核量化前后的风险贡献，超出单标的权重上限时拒绝该目标。
 - `RiskWeighting::HierarchicalRiskParity` 从相关距离矩阵的列距离做单链接聚类。已证实的同距按规范 ID 裁决，无法核实最近簇时返回 `Numeric`。对准对角叶序递归对分，以逆方差估计两侧组合方差，再按方差反比分配。支持 `All` 和 `TopK`，协方差沿用正定门槛。理论或发布权重超出单标的上限，或者某个入选目标量化为零时，返回 `Infeasible`。
 
-调用 [`optimize`](src/lib.rs) 时提供同口径、同周期的冻结模型输入和投资约束。接受 `All` 和 `TopK`，目标表允许省略最优解中的零权重。协方差沿用风险平价的轴、精度及正定校验。预期收益按 ID 与入选资产一一对应。总容量不足时返回 `Infeasible`，无法证明求解或量化精度时返回 `Numeric`。投资额恰为一个最小单位时，直接比较可行的单资产配置。
+调用 [`optimize`](src/lib.rs) 时提供同口径、同周期的冻结模型输入和投资约束。接受 `All` 和 `TopK`，目标表允许省略最优解中的零权重。协方差沿用风险平价的轴、精度及正定校验。需要预期收益的目标按 ID 与入选资产一一对应。总容量不足时返回 `Infeasible`，无法证明求解或量化精度时返回 `Numeric`。投资额恰为一个最小单位时，直接比较可行的单资产配置。
 
 - `OptimizationObjective::MinimumVariance` 在约束内最小化组合方差。
 - `OptimizationObjective::MeanVariance` 最小化半方差减去 `return_preference` 倍的预期组合收益。`return_preference` 必须非负，设为 0 时与 Minimum Variance 一致。预期收益允许正、负和零。
 - 两种二次目标的连续候选须满足相对于已证明目标下界的 `1e-14` 误差，量化发布须满足 `1e-8` 误差。均值—方差的下界以加上可行域最大线性收益项的目标为口径。
 - `OptimizationObjective::MaximumSharpe` 使用 `risk_free_rate` 计算同周期超额收益，剩余现金按同一利率计算。若组合在给定约束下无法获得正超额收益，则返回 `Infeasible`。量化后用可证明的全局上界检查夏普比率最优差值，允许的绝对差值为 `1e-8`。
+- `OptimizationObjective::MaximumDiversification` 从同一协方差计算标的波动率和组合波动率，最大化标的波动率加权和与组合波动率之比，余下现金视为无波动。发布权重的真实分散化比率须经证书验证，距全局最优值不超过 `1e-8`；证书同时计入平方根近似误差。投资额恰为一个最小权重单位时，所有可行单资产配置的比率均为 1，选择规范 ID 最小的标的。
 
 `invested_weight` 是固定投资比例，`max_weight` 是每标的上限，`min_cash_weight` 是现金下限。约束不可行时返回错误。权重使用 12 位小数的分配单位，按精确余数及规范标的 ID 补齐尾差。结果仅包含正权重，按规范标的 ID 排序。
 
@@ -80,4 +81,25 @@ let allocation = optimize(
 ).unwrap();
 assert_eq!(allocation.weights[0].1, "0.7".parse().unwrap());
 assert_eq!(allocation.weights[1].1, "0.3".parse().unwrap());
+```
+
+最大分散化可复用上例的候选和协方差。设置投资比例为 90%、单标的上限为 55%，得到 55% 和 35% 的目标权重，现金为 10%。
+
+```rust
+let allocation = optimize(
+    &candidates,
+    Selection::All,
+    OptimizationObjective::MaximumDiversification {
+        instruments: &instruments,
+        covariance: &covariance,
+    },
+    &Constraints {
+        invested_weight: "0.9".parse().unwrap(),
+        max_weight: "0.55".parse().unwrap(),
+        min_cash_weight: "0.1".parse().unwrap(),
+    },
+).unwrap();
+assert_eq!(allocation.weights[0].1, "0.55".parse().unwrap());
+assert_eq!(allocation.weights[1].1, "0.35".parse().unwrap());
+assert_eq!(allocation.cash_weight, "0.1".parse().unwrap());
 ```

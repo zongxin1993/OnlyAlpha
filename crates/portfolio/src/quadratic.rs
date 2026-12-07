@@ -14,8 +14,8 @@ use std::{
 
 const MAX_WORKING_SET_STEPS: usize = 512;
 
-mod sharpe;
-pub(super) use sharpe::maximum_sharpe;
+mod ratio;
+pub(super) use ratio::{maximum_diversification, maximum_sharpe};
 
 pub(super) fn construct(
     selected: Vec<Selected<'_>>,
