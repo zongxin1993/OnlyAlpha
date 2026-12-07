@@ -3,7 +3,7 @@ use super::{Cohort, error};
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, time::OnlyTimestamp};
 use onlyalpha_execution::{Error, digest};
 use onlyalpha_operators::algebra::MAX_CELLS;
-use onlyalpha_research_statistics::column_digest;
+use onlyalpha_research_statistics::{panel_content_digest, panel_with_membership_digest};
 use onlyalpha_universe::Universe;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,7 +94,8 @@ impl ResearchPanel {
             .into_iter()
             .map(|(id, _, cohort)| (id, cohort))
             .unzip();
-        let content_digest = panel_digest(&instrument_ids, &timestamps, &instruments, warmup)?;
+        let content_digest =
+            panel_content_digest(&instrument_ids, &timestamps, &instruments, warmup, None)?;
         Ok(Self {
             snapshot: snapshot.to_owned(),
             content_digest,
@@ -174,10 +175,8 @@ impl ResearchPanel {
             rows.push(row);
         }
         let membership_digest = digest(&binding);
-        let mut content = b"onlyalpha.research.panel.with-membership.v1\0".to_vec();
-        push_text(&mut content, self.content_digest());
-        push_text(&mut content, &membership_digest);
-        self.content_digest = digest(&content);
+        self.content_digest =
+            panel_with_membership_digest(self.content_digest(), &membership_digest)?;
         self.membership = Some(ResearchMembership {
             digest: membership_digest,
             row_digests: row_digests.into(),
@@ -267,34 +266,6 @@ fn sha256_text(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-// v1：计数和字节长度用大端 u64。列名按 Cohort 的 BTreeMap 键序写一次。
-// 每个标的依次写入 ID 和各列的 64 字节小写十六进制 SHA-256，避免复制整个数值矩阵。
-fn panel_digest(
-    ids: &[OnlyInstrumentId],
-    timestamps: &[OnlyTimestamp],
-    cohorts: &[Cohort],
-    warmup: usize,
-) -> Result<String, Error> {
-    let mut bytes = b"onlyalpha.research.panel.v1\0".to_vec();
-    bytes.extend_from_slice(&(warmup as u64).to_be_bytes());
-    bytes.extend_from_slice(&(timestamps.len() as u64).to_be_bytes());
-    for timestamp in timestamps {
-        push_text(&mut bytes, &timestamp.unix_nanos().to_string());
-    }
-    bytes.extend_from_slice(&(cohorts[0].len() as u64).to_be_bytes());
-    for name in cohorts[0].keys() {
-        push_text(&mut bytes, name);
-    }
-    bytes.extend_from_slice(&(ids.len() as u64).to_be_bytes());
-    for (id, cohort) in ids.iter().zip(cohorts) {
-        push_text(&mut bytes, &id.to_string());
-        for column in cohort.values() {
-            bytes.extend_from_slice(column_digest(column)?.as_bytes());
-        }
-    }
-    Ok(digest(&bytes))
 }
 
 fn push_text(bytes: &mut Vec<u8>, value: &str) {

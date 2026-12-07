@@ -20,7 +20,7 @@ pub enum ComparisonRef {
 }
 
 // 限制一次构造的 JSON 大小；大报告仍可按比较、分期或日期读取。
-const MAX_VIEW_UNITS: usize = 4096;
+pub(super) const MAX_VIEW_UNITS: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum Method {
@@ -45,7 +45,7 @@ impl Method {
     }
 }
 
-fn status_name(status: StatisticStatus) -> &'static str {
+pub(super) fn status_name(status: StatisticStatus) -> &'static str {
     match status {
         StatisticStatus::Valid => "VALID",
         StatisticStatus::InsufficientObservations => "INSUFFICIENT_OBSERVATIONS",
@@ -65,7 +65,7 @@ fn pair_status_name(status: PairStatus) -> &'static str {
     }
 }
 
-fn decimal_text(value: &Decimal) -> String {
+pub(super) fn decimal_text(value: &Decimal) -> String {
     value.normalized().to_plain_string()
 }
 

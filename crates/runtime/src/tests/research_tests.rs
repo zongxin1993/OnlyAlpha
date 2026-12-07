@@ -2,14 +2,20 @@ use super::*;
 
 #[test]
 fn historical_membership_controls_each_cross_section_and_signal_sample() {
-    use onlyalpha_universe::{Adjustment, AdjustmentRevision, Anchor, Coverage, SourceEvidence, Universe};
+    use onlyalpha_universe::{
+        Adjustment, AdjustmentRevision, Anchor, Coverage, SourceEvidence, Universe,
+    };
 
     let build_panel = |prices_a: &[&str], prices_c: &[&str]| {
         ResearchPanel::new(
             SNAPSHOT,
             vec![
                 instrument("A.TEST", &[1, 2, 3], cohort(&[("close", prices_a)])),
-                instrument("B.TEST", &[1, 2, 3], cohort(&[("close", &["2", "5", "20"])])),
+                instrument(
+                    "B.TEST",
+                    &[1, 2, 3],
+                    cohort(&[("close", &["2", "5", "20"])]),
+                ),
                 instrument("C.TEST", &[1, 2, 3], cohort(&[("close", prices_c)])),
             ],
             0,
@@ -60,29 +66,88 @@ fn historical_membership_controls_each_cross_section_and_signal_sample() {
     };
     let original = build_universe(None);
     let plan = plan(
-        &[("nested", "CSDemean(CSRank($close))"), ("price", "$close"), ("mean", "Mean($close,2)")],
+        &[
+            ("nested", "CSDemean(CSRank($close))"),
+            ("price", "$close"),
+            ("mean", "Mean($close,2)"),
+        ],
         &[("next", "Ref($close,-1)/$close-1")],
         2,
     )
     .unwrap();
     let runtime = crate::OnlyAlphaRuntime::new().unwrap();
-    let frozen = panel.with_universe(&original, &known_at, SNAPSHOT, SNAPSHOT).unwrap();
+    let frozen = panel
+        .with_universe(&original, &known_at, SNAPSHOT, SNAPSHOT)
+        .unwrap();
     let report = runtime.run_research(&frozen, &plan).unwrap();
     assert_eq!(report.membership_digest(), frozen.membership_digest());
-    assert!(report.factor_report().observation_selection_digest().is_some());
+    assert!(
+        report
+            .factor_report()
+            .observation_selection_digest()
+            .is_some()
+    );
     assert_eq!(
         report.factors()[0].values,
-        vec![values(&["-0.5", "null", "null"]), values(&["0.5", "-0.5", "-0.5"]), values(&["null", "0.5", "0.5"])]
+        vec![
+            values(&["-0.5", "null", "null"]),
+            values(&["0.5", "-0.5", "-0.5"]),
+            values(&["null", "0.5", "0.5"])
+        ]
     );
     assert_eq!(report.factors()[2].values[2][1], Some(d("999.5")));
     assert_eq!(report.targets()[0].values[0][0], Some(d("1")));
     let comparisons = &report.comparisons()[1].rows;
-    assert_eq!(comparisons.iter().map(|row| row.sample_count).collect::<Vec<_>>(), [2, 2, 0]);
+    assert_eq!(
+        comparisons
+            .iter()
+            .map(|row| row.sample_count)
+            .collect::<Vec<_>>(),
+        [2, 2, 0]
+    );
     assert_eq!(comparisons[0].rank_ic, Some(d("1")));
     assert_eq!(comparisons[1].rank_ic, Some(d("-1")));
     assert_eq!(comparisons[2].rank_ic, None);
     assert_eq!(comparisons[0].missing_counts, Default::default());
     assert_eq!(comparisons[2].missing_counts.missing_target_only, 2);
+
+    let forward =
+        ForwardReturnDefinition::new("next".into(), "close".into(), "close".into(), 0, 1).unwrap();
+    let typed_statistics = StatisticsPlan::default()
+        .with_research(ResearchOptions {
+            grid: Some(
+                ExpectedGrid::new(
+                    SNAPSHOT.into(),
+                    frozen.content_digest().to_owned(),
+                    SNAPSHOT.into(),
+                    "frozen_trading_sessions".into(),
+                    TimeSlice {
+                        start_ns: 1,
+                        end_ns: 4,
+                    },
+                    known_at.clone(),
+                )
+                .unwrap(),
+            ),
+            diagnostics: Some(DiagnosticsPlan::new(2, vec![1], 1).unwrap()),
+            forward_returns: vec![forward.clone()],
+            ..ResearchOptions::default()
+        })
+        .unwrap();
+    let typed_plan = ResearchPlan::new(
+        factors(&[("price", "$close")]),
+        vec![("next".into(), forward.expression().unwrap())],
+        2,
+    )
+    .unwrap()
+    .with_statistics(typed_statistics)
+    .unwrap();
+    let typed_report = runtime.run_research(&frozen, &typed_plan).unwrap();
+    assert_eq!(typed_report.content_digest(), frozen.content_digest());
+    assert_eq!(typed_report.membership_digest(), frozen.membership_digest());
+    let diagnostics = &typed_report.factor_report().research().returns[0].metrics;
+    assert_eq!(diagnostics.rows[0].spread.value, Some(d("0.5")));
+    assert_eq!(diagnostics.rows[1].spread.value, Some(d("-2")));
 
     let corrected = build_universe(Some(AdjustmentRevision {
         batch_id: "rotate".into(),
@@ -91,7 +156,10 @@ fn historical_membership_controls_each_cross_section_and_signal_sample() {
         effective_at: known_at[2].clone(),
         available_at: known_at[2].clone(),
         sequence: None,
-        adjustment: Adjustment::Change { added: vec![id("C.TEST")], removed: vec![id("A.TEST")] },
+        adjustment: Adjustment::Change {
+            added: vec![id("C.TEST")],
+            removed: vec![id("A.TEST")],
+        },
         evidence: source("correction"),
     }));
     let changed = build_panel(&["1", "2", "100"], &["999", "1000", "5000"])
@@ -105,13 +173,19 @@ fn historical_membership_controls_each_cross_section_and_signal_sample() {
     let corrected_rows = replay.membership_row_digests().unwrap();
     assert_eq!(&original_rows[..2], &corrected_rows[..2]);
     assert_ne!(original_rows[2], corrected_rows[2]);
-    assert_eq!(frozen.membership_rows().unwrap()[..2], changed.membership_rows().unwrap()[..2]);
+    assert_eq!(
+        frozen.membership_rows().unwrap()[..2],
+        changed.membership_rows().unwrap()[..2]
+    );
     for (before, after) in report.factors().iter().zip(replay.factors()) {
         for (before, after) in before.values.iter().zip(&after.values) {
             assert_eq!(before[..2], after[..2]);
         }
     }
-    assert_eq!(report.targets()[0].values[2][0], replay.targets()[0].values[2][0]);
+    assert_eq!(
+        report.targets()[0].values[2][0],
+        replay.targets()[0].values[2][0]
+    );
     assert_eq!(report.targets()[0].values[2][1], Some(d("1")));
     assert_eq!(replay.targets()[0].values[2][1], Some(d("4")));
     assert_eq!(replay.comparisons()[1].rows[0].rank_ic, Some(d("1")));
@@ -1119,4 +1193,237 @@ fn panel_shape_and_schema_are_strict() {
     }
     let empty = instrument("A.TEST", &[], cohort(&[("close", &[])]));
     assert!(ResearchPanel::new(SNAPSHOT, vec![empty], 0).is_err());
+}
+
+#[test]
+fn runtime_reuses_frozen_forward_returns_for_ic_and_return_diagnostics() {
+    let observed = &[1, 2, 4, 5];
+    let panel = ResearchPanel::new(
+        SNAPSHOT,
+        vec![
+            instrument(
+                "A.TEST",
+                observed,
+                cohort(&[
+                    ("signal", &["1", "1", "1", "1"]),
+                    ("close", &["100", "110", "121", "121"]),
+                ]),
+            ),
+            instrument(
+                "B.TEST",
+                observed,
+                cohort(&[
+                    ("signal", &["2", "2", "2", "2"]),
+                    ("close", &["100", "120", "132", "132"]),
+                ]),
+            ),
+            instrument(
+                "C.TEST",
+                observed,
+                cohort(&[
+                    ("signal", &["3", "3", "3", "3"]),
+                    ("close", &["100", "130", "143", "143"]),
+                ]),
+            ),
+            instrument(
+                "D.TEST",
+                observed,
+                cohort(&[
+                    ("signal", &["4", "4", "4", "4"]),
+                    ("close", &["100", "140", "154", "154"]),
+                ]),
+            ),
+        ],
+        0,
+    )
+    .unwrap();
+    let definition =
+        ForwardReturnDefinition::new("next_return".into(), "close".into(), "close".into(), 0, 1)
+            .unwrap();
+    let stats = StatisticsPlan::default()
+        .with_research(ResearchOptions {
+            grid: Some(
+                ExpectedGrid::new(
+                    panel.snapshot().to_owned(),
+                    panel.content_digest().to_owned(),
+                    SNAPSHOT.to_owned(),
+                    "frozen_trading_sessions".into(),
+                    TimeSlice {
+                        start_ns: 1,
+                        end_ns: 6,
+                    },
+                    timestamps(&[1, 2, 3, 4, 5]),
+                )
+                .unwrap(),
+            ),
+            diagnostics: Some(DiagnosticsPlan::new(2, vec![2], 1).unwrap()),
+            forward_returns: vec![definition.clone()],
+            ..ResearchOptions::default()
+        })
+        .unwrap();
+    let research = ResearchPlan::new(
+        factors(&[("rank", "$signal")]),
+        vec![
+            ("next_return".into(), definition.expression().unwrap()),
+            ("level".into(), TargetExpr::compile("$close").unwrap()),
+            (
+                "shifted".into(),
+                TargetExpr::compile("Lead($close, 1)").unwrap(),
+            ),
+        ],
+        2,
+    )
+    .unwrap()
+    .with_statistics(stats.clone())
+    .unwrap();
+    let runtime = crate::OnlyAlphaRuntime::new().unwrap();
+    let report = runtime.run_research(&panel, &research).unwrap();
+    assert_eq!(report.target_lookahead_steps(), &[1, 0, 1]);
+    assert_eq!(report.targets()[0].values[0][0], Some(d("0.1")));
+    assert_eq!(report.targets()[1].values[0][0], Some(d("100")));
+    assert_eq!(report.targets()[2].values[0][0], Some(d("110")));
+    assert_eq!(report.targets()[0].values[0][3], None);
+    assert_eq!(report.comparisons()[0].rows[0].ic, Some(d("1")));
+
+    let diagnostics = report.factor_report().research();
+    let signal_rows = &diagnostics.factors[0].rows;
+    assert_eq!(
+        signal_rows[2].rank_autocorrelation.status,
+        onlyalpha_research_statistics::DiagnosticStatus::PriorObservationMissing
+    );
+    assert_eq!(signal_rows[3].prior_observation_index, Some(2));
+    assert_eq!(diagnostics.returns.len(), 1);
+    let comparison = &diagnostics.returns[0];
+    assert_eq!((comparison.factor_index, comparison.target_index), (0, 0));
+    let row = &comparison.metrics.rows[0];
+    assert_eq!(row.quantiles[0].mean_return.value, Some(d("0.15")));
+    assert_eq!(row.quantiles[1].mean_return.value, Some(d("0.35")));
+    assert_eq!(row.spread.value, Some(d("0.2")));
+
+    for price_level in ["$close", "Lead($close, 1)"] {
+        let wrong = plan(&[("rank", "$signal")], &[("next_return", price_level)], 2).unwrap();
+        assert_eq!(
+            wrong.with_statistics(stats.clone()).unwrap_err(),
+            Error("RESEARCH_RETURN_BINDING".into())
+        );
+    }
+}
+
+#[test]
+fn runtime_generic_ic_can_produce_family_bound_significance() {
+    use onlyalpha_research_statistics::{
+        FamilyDependence, HypothesisInputs, HypothesisOverlapSource, InferenceAlternative,
+        InferenceMethod, InferencePlan, InferenceStatus, MultipleTestingMethod, ResearchHypothesis,
+        ResearchMeasure, SearchCoverage, TestFamilyPlan, TestWindow,
+    };
+
+    let dates = [1, 2, 3, 4, 5];
+    let panel = ResearchPanel::new(
+        SNAPSHOT,
+        [
+            ("A.TEST", ["1"; 5], ["1", "1", "3", "1", "3"]),
+            ("B.TEST", ["2"; 5], ["2", "3", "1", "2", "2"]),
+            ("C.TEST", ["3"; 5], ["3", "2", "2", "3", "1"]),
+        ]
+        .into_iter()
+        .map(|(id, signal, close)| {
+            instrument(
+                id,
+                &dates,
+                cohort(&[("signal", &signal), ("close", &close)]),
+            )
+        })
+        .collect(),
+        0,
+    )
+    .unwrap();
+    let statistics = StatisticsPlan::default()
+        .with_research(ResearchOptions {
+            grid: Some(
+                ExpectedGrid::new(
+                    panel.snapshot().into(),
+                    panel.content_digest().into(),
+                    "e".repeat(64),
+                    "session-close".into(),
+                    TimeSlice {
+                        start_ns: 1,
+                        end_ns: 6,
+                    },
+                    timestamps(&dates),
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    let selected = plan(&[("signal", "$signal")], &[("level", "$close")], 2)
+        .unwrap()
+        .with_statistics(statistics.clone())
+        .unwrap();
+    let runtime = crate::OnlyAlphaRuntime::new().unwrap();
+    let exploratory = runtime.run_research(&panel, &selected).unwrap();
+    let sources = exploratory.factor_report();
+    let hypothesis = ResearchHypothesis {
+        id: "absolute-level-ic".into(),
+        statistics_plan_digest: statistics.digest(),
+        snapshot: panel.snapshot().into(),
+        panel_digest: panel.content_digest().into(),
+        selection_digest: None,
+        minimum_cross_section: 2,
+        factor_fingerprint: sources.factors()[0].fingerprint.clone(),
+        target_fingerprint: sources.targets()[0].fingerprint.clone(),
+        measure: ResearchMeasure::PearsonIc,
+        window: TestWindow::FullSample,
+        sample_window: sources
+            .hypothesis_sample_window(TestWindow::FullSample)
+            .unwrap(),
+        inputs: HypothesisInputs {
+            factor_values_digest: sources.factors()[0].values_digest.clone(),
+            target_values_digest: sources.targets()[0].values_digest.clone(),
+            baseline_values_digest: None,
+        },
+        declared_overlap_periods: Some(1),
+        inference: InferencePlan {
+            null_mean: d("0"),
+            alpha: d("0.05"),
+            alternative: InferenceAlternative::TwoSided,
+            minimum_observations: 5,
+            method: InferenceMethod::NeweyWest { lag: 1 },
+            dependence_assumption: "每期一次点时价格观测，使用一期 Bartlett 滞后".into(),
+        },
+    };
+    let mut unknown = hypothesis.clone();
+    unknown.declared_overlap_periods = None;
+    assert_eq!(
+        sources.infer(&unknown).unwrap().result().status,
+        InferenceStatus::UnknownOverlap
+    );
+    let family = TestFamilyPlan::new(
+        vec![hypothesis.clone()],
+        MultipleTestingMethod::Holm,
+        vec![],
+        FamilyDependence::Unrestricted,
+        d("0.05"),
+        SearchCoverage::DeclaredFamilyOnly,
+    )
+    .unwrap();
+    let selected = selected.with_research_evidence(ResearchRunEvidence {
+        family_digest: Some(family.digest().into()),
+        ..Default::default()
+    });
+    let report = runtime.run_research(&panel, &selected).unwrap();
+    let inference = report.factor_report().infer(&hypothesis).unwrap();
+    assert_eq!(inference.result().status, InferenceStatus::Valid);
+    assert_eq!(inference.result().estimate, Some(d("0.2")));
+    assert_eq!(
+        inference.overlap_source(),
+        HypothesisOverlapSource::Declared { periods: 1 }
+    );
+    let raw_p = inference.result().p_value.clone().unwrap();
+    assert!(raw_p > d("0.05") && raw_p < d("1"));
+    let input_digest = inference.input_digest().to_owned();
+    let corrected = family.evaluate(&[inference]).unwrap();
+    assert_eq!(corrected.hypotheses[0].adjusted_p, Some(raw_p));
+    assert_eq!(corrected.hypotheses[0].input_digest, input_digest);
+    assert_eq!(corrected.hypotheses[0].reject_null, Some(false));
 }

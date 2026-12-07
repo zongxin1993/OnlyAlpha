@@ -58,7 +58,7 @@ pub struct SeriesStatistics {
     pub ir_status: StatisticStatus,
 }
 
-fn context() -> Context {
+pub(super) fn context() -> Context {
     Context::new(NonZeroU64::new(PRECISION).unwrap(), RoundingMode::HalfEven)
 }
 
@@ -66,7 +66,7 @@ fn numeric_failure() -> Error {
     error("RESEARCH_NUMERIC_FAILURE")
 }
 
-fn publish(value: &Decimal) -> Result<Decimal, Error> {
+pub(super) fn publish(value: &Decimal) -> Result<Decimal, Error> {
     let value = value.with_scale_round(OUTPUT_SCALE, RoundingMode::HalfEven);
     if value.digits() > PRECISION {
         return Err(numeric_failure());
@@ -75,7 +75,7 @@ fn publish(value: &Decimal) -> Result<Decimal, Error> {
 }
 
 /// 对整数系数作长除，依据完整余数一次舍入到 38 位。BigDecimal 的 `/` 使用构建时默认精度。
-fn divide(a: &Decimal, b: &Decimal) -> Result<Decimal, Error> {
+pub(super) fn divide(a: &Decimal, b: &Decimal) -> Result<Decimal, Error> {
     if b.is_zero() {
         return Err(numeric_failure());
     }
@@ -111,7 +111,7 @@ fn divide(a: &Decimal, b: &Decimal) -> Result<Decimal, Error> {
 }
 
 /// 将根的最后一个有效位移到个位，以整数比较证明精确根位于哪个舍入区间。
-fn sqrt(value: &Decimal) -> Result<Decimal, Error> {
+pub(super) fn sqrt(value: &Decimal) -> Result<Decimal, Error> {
     if value.is_zero() {
         return Ok(Decimal::zero());
     }
@@ -139,21 +139,21 @@ fn sqrt(value: &Decimal) -> Result<Decimal, Error> {
     Ok(Decimal::new(root, result_scale).normalized())
 }
 
-fn mean(ctx: &Context, values: &[Decimal]) -> Result<Decimal, Error> {
+pub(super) fn mean(ctx: &Context, values: &[Decimal]) -> Result<Decimal, Error> {
     let sum = values
         .iter()
         .fold(Decimal::zero(), |s, v| ctx.add_refs(&s, v));
     divide(&sum, &Decimal::from(values.len() as u64))
 }
 
-fn dot(ctx: &Context, xs: &[Decimal], ys: &[Decimal]) -> Decimal {
+pub(super) fn dot(ctx: &Context, xs: &[Decimal], ys: &[Decimal]) -> Decimal {
     xs.iter().zip(ys).fold(Decimal::zero(), |sum, (x, y)| {
         ctx.add_refs(&sum, &ctx.multiply(x, y))
     })
 }
 
 /// 先平移再中心化，保留大基数上小于 38 位相对精度的原始差值。
-fn center(ctx: &Context, values: &mut [Decimal]) -> Result<(), Error> {
+pub(super) fn center(ctx: &Context, values: &mut [Decimal]) -> Result<(), Error> {
     let origin = values[0].clone();
     for value in values.iter_mut() {
         *value = ctx.round_decimal(&*value - &origin);
@@ -165,7 +165,11 @@ fn center(ctx: &Context, values: &mut [Decimal]) -> Result<(), Error> {
     Ok(())
 }
 
-fn pearson(ctx: &Context, mut xs: Vec<Decimal>, mut ys: Vec<Decimal>) -> Result<Decimal, Error> {
+pub(super) fn pearson(
+    ctx: &Context,
+    mut xs: Vec<Decimal>,
+    mut ys: Vec<Decimal>,
+) -> Result<Decimal, Error> {
     center(ctx, &mut xs)?;
     center(ctx, &mut ys)?;
     let variance_product = ctx.multiply(&dot(ctx, &xs, &xs), &dot(ctx, &ys, &ys));
@@ -173,7 +177,7 @@ fn pearson(ctx: &Context, mut xs: Vec<Decimal>, mut ys: Vec<Decimal>) -> Result<
     publish(&divide(&dot(ctx, &xs, &ys), &denominator)?)
 }
 
-fn average_ranks(values: &[&Decimal]) -> Vec<Decimal> {
+pub(super) fn average_ranks(values: &[&Decimal]) -> Vec<Decimal> {
     let mut order: Vec<_> = (0..values.len()).collect();
     order.sort_unstable_by_key(|&index| values[index]);
     let mut ranks = vec![Decimal::zero(); values.len()];

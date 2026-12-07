@@ -1,10 +1,47 @@
 //! 对同一冻结面板上的已求值因子和研究标签作截面统计（ADR 0082、0119）。
+mod decay;
+mod diagnostics;
+mod family;
+mod folds;
+mod forward_return;
+mod grid;
+mod inference;
 mod input;
 mod math;
+mod panel_binding;
 mod plan;
+mod redundancy;
+mod report_inference;
+mod research;
+mod research_view;
 mod summary;
 mod view;
 
+pub use decay::{DecayPoint, DecayStatistics, IcDecayReport};
+pub use diagnostics::{
+    DiagnosticStatus, DiagnosticValue, FactorDiagnostics, FactorDiagnosticsRow, FactorWeightPolicy,
+    MembershipTurnover, QuantileMonotonicity, QuantileReturn, ReturnDiagnostics,
+    ReturnDiagnosticsRow, TopKTurnover, WeightedReturn,
+};
+pub use family::{
+    FamilyDependence, HypothesisInputs, HypothesisOverlapSource, InferenceEvidence,
+    MultipleTestingMethod, ResearchHypothesis, ResearchMeasure, SearchCoverage, TestFamilyMember,
+    TestFamilyPlan, TestFamilyReport, TestWindow,
+};
+pub use folds::{
+    FoldAccessTrace, FoldComparison, FoldConfirmation, FoldEvaluationAccess, FoldEvidence,
+    FoldEvidenceSubject, FoldReport, FoldSampleCounts, FoldSampleStatus, FoldStatisticRow,
+    FoldWindowReport, IncrementalContribution, IncrementalReport, IncrementalRow, WalkForwardFold,
+    WalkForwardPlan, WalkForwardReport,
+};
+pub use forward_return::{ForwardReturnDefinition, ForwardReturnEvidence, ForwardReturnPanel};
+pub use grid::ExpectedGrid;
+pub use inference::{
+    BootstrapDiagnostics, DsrEffectiveTrials, DsrInput, DsrResult, DsrReturnObservation,
+    DsrReturnSeries, DsrSampling, DsrSharpeTrial, DsrStatus, DsrTrialCoverage, DsrTrialHistory,
+    InferenceAlternative, InferenceInterval, InferenceIntervalStatus, InferenceMethod,
+    InferencePlan, InferenceResult, InferenceStatus, deflated_sharpe_ratio,
+};
 pub use input::{
     EvaluationAxis, EvaluationInput, FactorSeriesRef, SeriesRef, TargetSeriesRef, column_digest,
 };
@@ -12,8 +49,15 @@ pub use math::{MissingCounts, SeriesStatistics, SignStatistics, StatisticRow, St
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, time::OnlyTimestamp};
 use onlyalpha_execution::Error;
 use onlyalpha_operators::algebra::Decimal;
-use sha2::{Digest, Sha256};
+pub use panel_binding::{panel_content_digest, panel_with_membership_digest};
 pub use plan::StatisticsPlan;
+pub use redundancy::{InsufficientFactorPair, RedundancyPlan, RedundancyReport};
+pub use research::{
+    DiagnosticsPlan, ForwardReturnBasis, ResearchDiagnostics, ResearchEvaluationEvidence,
+    ResearchOptions, ReturnComparison, TargetDependencyEvidence,
+};
+pub use research_view::FoldViewWindow;
+use sha2::{Digest, Sha256};
 pub use summary::{
     CoverageSummary, SliceMeanStatistics, SliceStatistics, StabilitySummary, TimeSlice,
 };
@@ -82,6 +126,7 @@ pub struct FactorReport {
     pairs: Vec<FactorPairComparison>,
     slices: Vec<TimeSlice>,
     slice_plan_digest: String,
+    research: ResearchDiagnostics,
 }
 
 impl FactorReport {
@@ -121,6 +166,9 @@ impl FactorReport {
     }
     pub fn slices(&self) -> &[TimeSlice] {
         &self.slices
+    }
+    pub fn research(&self) -> &ResearchDiagnostics {
+        &self.research
     }
 }
 
@@ -175,7 +223,7 @@ impl TryFrom<StatisticRow> for FactorPairRow {
 }
 
 pub fn evaluate(input: EvaluationInput<'_>, plan: &StatisticsPlan) -> Result<FactorReport, Error> {
-    evaluate_inner(input, plan, None)
+    evaluate_with_evidence(input, plan, None, ResearchEvaluationEvidence::default())
 }
 
 /// 逐时点选择进入统计的标的。每行按输入轴排列，未选标的不计入缺测。
@@ -184,13 +232,20 @@ pub fn evaluate_selected<'a>(
     plan: &StatisticsPlan,
     selection: &'a [Vec<bool>],
 ) -> Result<FactorReport, Error> {
-    evaluate_inner(input, plan, Some(selection))
+    evaluate_with_evidence(
+        input,
+        plan,
+        Some(selection),
+        ResearchEvaluationEvidence::default(),
+    )
 }
 
-fn evaluate_inner<'a>(
+/// 对冻结面板求值，并校验扩展研究统计引用的收益、标签依赖和样本外证据。
+pub fn evaluate_with_evidence<'a>(
     input: EvaluationInput<'a>,
     plan: &StatisticsPlan,
     selection: Option<&'a [Vec<bool>]>,
+    evidence: ResearchEvaluationEvidence<'_>,
 ) -> Result<FactorReport, Error> {
     let axis = input.axis;
     let minimum = input.minimum_observations;
@@ -207,7 +262,9 @@ fn evaluate_inner<'a>(
     axis.validate()?;
     let observation_selection_digest = if let Some(selection) = selection {
         if selection.len() != axis.timestamps.len()
-            || selection.iter().any(|row| row.len() != axis.instruments.len())
+            || selection
+                .iter()
+                .any(|row| row.len() != axis.instruments.len())
         {
             return Err(error("RESEARCH_STATISTICS_SELECTION_AXIS"));
         }
@@ -216,7 +273,11 @@ fn evaluate_inner<'a>(
         hash.update(axis.snapshot);
         hash.update(axis.content_digest);
         for row in selection {
-            hash.update(row.iter().map(|&included| u8::from(included)).collect::<Vec<_>>());
+            hash.update(
+                row.iter()
+                    .map(|&included| u8::from(included))
+                    .collect::<Vec<_>>(),
+            );
         }
         Some(input::finish_digest(hash))
     } else {
@@ -272,6 +333,16 @@ fn evaluate_inner<'a>(
             rank_correlation,
         });
     }
+    let research = research::evaluate_research(
+        input,
+        plan,
+        selection,
+        observation_selection_digest.as_deref(),
+        evidence,
+        &factors,
+        &targets,
+        &pairs,
+    )?;
     Ok(FactorReport {
         snapshot: axis.snapshot.into(),
         content_digest: axis.content_digest.into(),
@@ -286,9 +357,18 @@ fn evaluate_inner<'a>(
         pairs,
         slices: plan.slices().to_vec(),
         slice_plan_digest: view::slice_plan_digest(plan.slices()),
+        research,
     })
 }
 
 #[cfg(test)]
 #[path = "tests/bindings.rs"]
 mod binding_tests;
+
+#[cfg(test)]
+#[path = "tests/research_diagnostics.rs"]
+mod research_diagnostics_tests;
+
+#[cfg(test)]
+#[path = "tests/dependency_binding.rs"]
+mod target_dependency_tests;
