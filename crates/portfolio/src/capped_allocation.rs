@@ -7,22 +7,30 @@ use onlyalpha_domain::numeric::{
 
 pub(super) struct StartingWeights {
     pub(super) weights: Vec<OnlyDecimal>,
+    pub(super) caps: Vec<OnlyDecimal>,
     pub(super) anchor: usize,
     pub(super) movements: Vec<(usize, OnlyDecimal)>,
 }
 
 impl StartingWeights {
     pub(super) fn new(asset_count: usize, budget: &Budget) -> Result<Self, PortfolioError> {
+        Self::with_caps(vec![budget.max_weight.clone(); asset_count], budget)
+    }
+
+    pub(super) fn with_caps(
+        caps: Vec<OnlyDecimal>,
+        budget: &Budget,
+    ) -> Result<Self, PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let negative_one: OnlyDecimal = "-1".parse()?;
         let mut remaining = budget.invested_weight.clone();
-        let mut weights = Vec::with_capacity(asset_count);
-        for _ in 0..asset_count {
-            let weight = if remaining < budget.max_weight {
+        let mut weights = Vec::with_capacity(caps.len());
+        for cap in &caps {
+            let weight = if &remaining < cap {
                 remaining.clone()
             } else {
-                budget.max_weight.clone()
+                cap.clone()
             };
             remaining = only_subtract(&remaining, &weight)?;
             weights.push(weight);
@@ -51,6 +59,7 @@ impl StartingWeights {
             .collect();
         Ok(Self {
             weights,
+            caps,
             anchor,
             movements,
         })
@@ -59,18 +68,17 @@ impl StartingWeights {
     pub(super) fn constraints(
         &self,
         width: usize,
-        budget: &Budget,
     ) -> Result<(Vec<Vec<OnlyDecimal>>, Vec<OnlyDecimal>), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let mut coefficients = Vec::with_capacity(width + 1);
         let mut bounds = Vec::with_capacity(width + 1);
         // 非锚点的变量从其原有权重边界向内移动。锚点吸收这些净变化。
-        for column in 0..self.movements.len() {
+        for (column, (coordinate, _)) in self.movements.iter().enumerate() {
             let mut row = vec![zero.clone(); width];
             row[column] = one.clone();
             coefficients.push(row);
-            bounds.push(budget.max_weight.clone());
+            bounds.push(self.caps[*coordinate].clone());
         }
         let mut anchor_lower = vec![zero.clone(); width];
         let mut anchor_upper = anchor_lower.clone();
@@ -81,7 +89,7 @@ impl StartingWeights {
         coefficients.extend([anchor_lower, anchor_upper]);
         let anchor_weight = &self.weights[self.anchor];
         bounds.push(anchor_weight.clone());
-        bounds.push(only_subtract(&budget.max_weight, anchor_weight)?);
+        bounds.push(only_subtract(&self.caps[self.anchor], anchor_weight)?);
         Ok((coefficients, bounds))
     }
 

@@ -5,6 +5,7 @@ use super::{
     capped_allocation::{StartingWeights, publish, validate_weights},
     covariance::dot,
     decimal_order, linear, numeric,
+    turnover::{Turnover, TurnoverWeights},
 };
 use onlyalpha_domain::numeric::{OnlyDecimal, only_add, only_multiply, only_subtract};
 use std::collections::BTreeMap;
@@ -27,16 +28,36 @@ pub(super) fn construct(
     budget: Budget,
     estimates: &[RobustReturnEstimate],
     uncertainty_budget: &OnlyDecimal,
+    turnover: Option<&Turnover>,
 ) -> Result<Allocation, PortfolioError> {
     let model = ReturnModel::new(&selected, estimates, uncertainty_budget)?;
-    let initial = StartingWeights::new(selected.len(), &budget)?;
+    let turnover_weights = turnover.map(|limit| limit.prepare(&budget)).transpose()?;
+    let starting;
+    let initial = if let Some(weights) = &turnover_weights {
+        &weights.starting
+    } else {
+        starting = StartingWeights::new(selected.len(), &budget)?;
+        &starting
+    };
     if budget.invested_weight == budget.quantum {
-        let weights = model.single_unit_weights(&budget.invested_weight)?;
-        return publish(&selected, &budget, &weights).map(|(allocation, _)| allocation);
+        let weights = model.single_unit_weights(&budget, turnover)?;
+        let (allocation, published_weights) = publish(&selected, &budget, &weights)?;
+        if let Some(limit) = turnover {
+            limit.verify(&published_weights, &"1".parse()?, &budget)?;
+        }
+        return Ok(allocation);
     }
 
-    let (numerators, upper_bound) = model.solve(&initial, &budget)?;
-    let (allocation, published_weights) = publish(&selected, &budget, &numerators)?;
+    let (numerators, denominator, upper_bound) =
+        model.solve(initial, &budget, turnover.zip(turnover_weights.as_ref()))?;
+    let (allocation, published_weights) = if let Some(weights) = &turnover_weights {
+        weights.publish(&selected, &budget, &numerators, &denominator)?
+    } else {
+        publish(&selected, &budget, &numerators)?
+    };
+    if let Some(limit) = turnover {
+        limit.verify(&published_weights, &"1".parse()?, &budget)?;
+    }
     model.verify_published(&published_weights, &budget, &upper_bound)?;
     Ok(allocation)
 }
@@ -108,7 +129,8 @@ impl ReturnModel {
         &self,
         initial: &StartingWeights,
         budget: &Budget,
-    ) -> Result<(Vec<OnlyDecimal>, UpperBound), PortfolioError> {
+        turnover: Option<(&Turnover, &TurnoverWeights)>,
+    ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, UpperBound), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let negative_one: OnlyDecimal = "-1".parse()?;
@@ -117,7 +139,19 @@ impl ReturnModel {
         let width = excess_start + self.downside.len();
         let maximum_weight = decimal_min(&budget.invested_weight, &budget.max_weight);
         let maximum_exposure = only_multiply(maximum_weight, self.maximum_downside()?)?;
-        let (mut coefficients, mut bounds) = initial.constraints(width, budget)?;
+        let (mut coefficients, mut bounds) = match turnover {
+            Some((_, weights)) => weights.constraints(width)?,
+            None => initial.constraints(width)?,
+        };
+        let asset_at = |coordinate| turnover.map_or(coordinate, |(_, w)| w.assets[coordinate]);
+        let anchor = asset_at(initial.anchor);
+        let initial_aggregate;
+        let initial_assets = if let Some((_, tranches)) = turnover {
+            initial_aggregate = tranches.aggregate(&initial.weights)?;
+            &initial_aggregate
+        } else {
+            &initial.weights
+        };
 
         // 令惩罚阈值 p=H−t。位移、t 和各资产的超额下行暴露都从 0 起步。
         let mut threshold_limit = vec![zero.clone(); width];
@@ -127,19 +161,23 @@ impl ReturnModel {
 
         let mut downside_rows = vec![vec![zero.clone(); width]; self.downside.len()];
         let mut objective = vec![zero.clone(); width];
-        let anchor = initial.anchor;
-        for (column, (asset, direction)) in initial.movements.iter().enumerate() {
-            downside_rows[*asset][column] = only_multiply(&self.downside[*asset], direction)?;
+        for (column, (coordinate, direction)) in initial.movements.iter().enumerate() {
+            let asset = asset_at(*coordinate);
+            // 同一标的的保留量与新增量互相移动时，标的总权重和下行暴露保持不变。
+            if asset == anchor {
+                continue;
+            }
+            downside_rows[asset][column] = only_multiply(&self.downside[asset], direction)?;
             downside_rows[anchor][column] =
                 only_subtract(&zero, &only_multiply(&self.downside[anchor], direction)?)?;
-            let spread = only_subtract(&self.nominal[*asset], &self.nominal[anchor])?;
+            let spread = only_subtract(&self.nominal[asset], &self.nominal[anchor])?;
             objective[column] = only_multiply(&spread, direction)?;
         }
         for (asset, mut row) in downside_rows.into_iter().enumerate() {
             row[threshold_index] = one.clone();
             row[excess_start + asset] = negative_one.clone();
             coefficients.push(row);
-            let exposure = only_multiply(&self.downside[asset], &initial.weights[asset])?;
+            let exposure = only_multiply(&self.downside[asset], &initial_assets[asset])?;
             bounds.push(only_subtract(&maximum_exposure, &exposure)?);
         }
         objective[threshold_index] = self.uncertainty_budget.clone();
@@ -149,12 +187,20 @@ impl ReturnModel {
         if solution.variables.len() != width {
             return Err(numeric("invalid robust linear solution dimension"));
         }
-        let weights = initial.recover(
+        let numerators = initial.recover(
             &solution.variables[..threshold_index],
             &solution.denominator,
         )?;
+        let aggregated;
+        let weights = if let Some((limit, tranches)) = turnover {
+            aggregated = tranches.aggregate(&numerators)?;
+            limit.verify(&aggregated, &solution.denominator, budget)?;
+            &aggregated
+        } else {
+            &numerators
+        };
         let constant = only_subtract(
-            &dot(&self.nominal, &initial.weights)?,
+            &dot(&self.nominal, initial_assets)?,
             &only_multiply(&self.uncertainty_budget, &maximum_exposure)?,
         )?;
         let upper_bound = UpperBound {
@@ -164,8 +210,8 @@ impl ReturnModel {
             )?,
             denominator: solution.gain_denominator,
         };
-        self.verify_continuous(&weights, &solution.denominator, budget, &upper_bound)?;
-        Ok((weights, upper_bound))
+        self.verify_continuous(weights, &solution.denominator, budget, &upper_bound)?;
+        Ok((numerators, solution.denominator, upper_bound))
     }
 
     fn worst_return(&self, weights: &[OnlyDecimal]) -> Result<OnlyDecimal, PortfolioError> {
@@ -276,12 +322,18 @@ impl ReturnModel {
 
     fn single_unit_weights(
         &self,
-        weight: &OnlyDecimal,
+        budget: &Budget,
+        turnover: Option<&Turnover>,
     ) -> Result<Vec<OnlyDecimal>, PortfolioError> {
         let one: OnlyDecimal = "1".parse()?;
         let shock = decimal_min(&one, &self.uncertainty_budget);
         let mut best: Option<(usize, OnlyDecimal)> = None;
         for (index, (nominal, downside)) in self.nominal.iter().zip(&self.downside).enumerate() {
+            if let Some(limit) = turnover
+                && !limit.allows_single_unit(index, budget)?
+            {
+                continue;
+            }
             // 单笔配置的投资额相同，比较每单位权重的最坏收益。
             let value = only_subtract(nominal, &only_multiply(shock, downside)?)?;
             if best
@@ -294,7 +346,7 @@ impl ReturnModel {
         let (index, _) =
             best.ok_or_else(|| numeric("robust optimization has no selected asset"))?;
         let mut weights = vec!["0".parse()?; self.nominal.len()];
-        weights[index] = weight.clone();
+        weights[index] = budget.invested_weight.clone();
         Ok(weights)
     }
 }
