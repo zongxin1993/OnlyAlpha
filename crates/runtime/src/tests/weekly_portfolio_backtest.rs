@@ -14,11 +14,13 @@ use onlyalpha_domain::{
     value::{OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_strategy::{
-    callback::{NativePortfolioEntry, NativePortfolioRegistry, PortfolioStrategy},
+    callback::{
+        NativePortfolioEntry, NativePortfolioRegistry, PortfolioStrategy, StrategyParameter,
+    },
     definition::{FactorBinding, StrategyDefinition},
     weekly_momentum_top10::WeeklyMomentumTop10,
 };
-use std::sync::OnceLock;
+use std::{cell::OnceCell, sync::OnceLock};
 
 const INSTRUMENTS: usize = 12;
 const J: usize = 9;
@@ -30,6 +32,9 @@ enum SecondWeek {
     Rotate,
     BuyTooExpensive,
     TooFewScores,
+    DropoutRotation,
+    HeldEligibilityUnconfirmed,
+    HeldMemberDeparted,
 }
 
 struct Cut {
@@ -53,6 +58,7 @@ impl Cut {
 struct Tape {
     axis: Vec<OnlyInstrumentId>,
     cuts: Vec<Cut>,
+    second: SecondWeek,
 }
 
 impl Tape {
@@ -68,6 +74,28 @@ impl Tape {
         let mut second_prior = first_prior;
         second_prior[J] = (second != SecondWeek::TooFewScores).then_some("91.00");
         second_prior[K] = (second != SecondWeek::TooFewScores).then_some("90.00");
+        if matches!(
+            second,
+            SecondWeek::DropoutRotation
+                | SecondWeek::HeldEligibilityUnconfirmed
+                | SecondWeek::HeldMemberDeparted
+        ) {
+            // A 至 J 先建仓。第二周 K、L 得分最高，J 得分最低。
+            second_prior = [
+                Some("80.00"),
+                Some("81.00"),
+                Some("82.00"),
+                Some("83.00"),
+                Some("84.00"),
+                Some("85.00"),
+                Some("86.00"),
+                Some("87.00"),
+                Some("88.00"),
+                Some("91.00"),
+                Some("74.00"),
+                Some("75.00"),
+            ];
+        }
         let close = [Some("100.00"); INSTRUMENTS];
         let mut next_quote = close;
         if second == SecondWeek::BuyTooExpensive {
@@ -90,7 +118,59 @@ impl Tape {
             close,
         })
         .collect();
-        Self { axis, cuts }
+        Self { axis, cuts, second }
+    }
+
+    fn pool(&self) -> Universe {
+        if self.second != SecondWeek::HeldMemberDeparted {
+            return Universe::fixed(self.axis.clone());
+        }
+
+        let start = &self.cuts[0].at;
+        let end = &self.cuts[5].at;
+        let evidence = SourceEvidence {
+            source: "weekly-membership".into(),
+            version: "1".into(),
+            reference: "weekly-cash".into(),
+        };
+        Universe::historical(
+            Anchor {
+                pool_id: "weekly-pool".into(),
+                effective_at: start.clone(),
+                available_at: start.clone(),
+                members: self.axis.clone(),
+                evidence: evidence.clone(),
+            },
+            vec![Coverage {
+                effective_from: start.clone(),
+                effective_through: end.clone(),
+                known_from: start.clone(),
+                known_through: end.clone(),
+                evidence: evidence.clone(),
+            }],
+            [AdjustmentRevision {
+                batch_id: "second-week-departure".into(),
+                revision_id: "original".into(),
+                predecessor: None,
+                sequence: None,
+                effective_at: self.cuts[4].at.clone(),
+                available_at: self.cuts[3].at.clone(),
+                adjustment: Adjustment::Change {
+                    added: Vec::new(),
+                    removed: vec![self.axis[J].clone()],
+                },
+                evidence,
+            }],
+        )
+        .unwrap()
+    }
+
+    fn eligibility(&self, at: &OnlyTimestamp) -> Vec<OnlyInstrumentId> {
+        let mut eligible = self.axis.clone();
+        if self.second == SecondWeek::HeldEligibilityUnconfirmed && at >= &self.cuts[4].at {
+            eligible.remove(J);
+        }
+        eligible
     }
 
     fn cut(&self, at: &OnlyTimestamp) -> Result<&Cut> {
@@ -197,6 +277,7 @@ struct PortfolioOwner<'a> {
     binding: String,
     fill_model: FillQuantum,
     admitted: u64,
+    second_week_book: OnceCell<PortfolioBook>,
 }
 
 impl PortfolioOwner<'_> {
@@ -227,7 +308,11 @@ impl EconomicOwner for PortfolioOwner<'_> {
     }
 
     fn portfolio_book(&self, at: &OnlyTimestamp) -> Result<PortfolioBook> {
-        self.session.portfolio_book(at, self.tape.axis.clone())
+        let book = self.session.portfolio_book(at, self.tape.eligibility(at))?;
+        if at == &self.tape.cuts[4].at {
+            self.second_week_book.get_or_init(|| book.clone());
+        }
+        Ok(book)
     }
 
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
@@ -566,9 +651,9 @@ fn native_registry() -> &'static NativePortfolioRegistry {
         .get_or_init(|| NativePortfolioRegistry::install(verified_artifact(), &ENTRIES).unwrap())
 }
 
-fn replay_weekly_momentum(second: SecondWeek) {
+fn replay_weekly_momentum(second: SecondWeek, max_replacements: Option<i64>) {
     let tape = Tape::new(second);
-    let pool = Arc::new(Universe::fixed(tape.axis.clone()));
+    let pool = Arc::new(tape.pool());
     let universe =
         TradingUniverse::new(pool.clone(), calendar(), digest(&json!("TEST_CLOSE"))).unwrap();
     let panel = tape.panel(&pool, &universe);
@@ -592,7 +677,10 @@ fn replay_weekly_momentum(second: SecondWeek) {
             },
         )]
         .into(),
-        BTreeMap::new(),
+        max_replacements
+            .map(|limit| ("max_replacements".into(), StrategyParameter::Integer(limit)))
+            .into_iter()
+            .collect(),
         universe.input().clone(),
     )
     .unwrap();
@@ -675,6 +763,7 @@ fn replay_weekly_momentum(second: SecondWeek) {
         binding: callback.fingerprint().into(),
         fill_model,
         admitted: 0,
+        second_week_book: OnceCell::new(),
     };
     let source =
         json!({"scope":scope.record(),"panel":panel.content_digest(),"fixture":"weekly-cash"});
@@ -744,7 +833,7 @@ fn replay_weekly_momentum(second: SecondWeek) {
     let (mut owner, venue) = execution.into_parts();
     let mut expected_positions = tape.axis[..10].to_vec();
     let expected_admitted = match second {
-        SecondWeek::Rotate => {
+        SecondWeek::Rotate | SecondWeek::DropoutRotation => {
             expected_positions[J] = tape.axis[K].clone();
             12
         }
@@ -752,23 +841,84 @@ fn replay_weekly_momentum(second: SecondWeek) {
             expected_positions.pop();
             11
         }
-        SecondWeek::TooFewScores => 10,
+        SecondWeek::TooFewScores
+        | SecondWeek::HeldEligibilityUnconfirmed
+        | SecondWeek::HeldMemberDeparted => 10,
     };
-    if second == SecondWeek::TooFewScores {
-        assert!(outcomes[4].intents().is_empty());
-        assert!(
-            outcomes[4].values()[J..]
+    match second {
+        SecondWeek::TooFewScores => {
+            assert!(outcomes[4].intents().is_empty());
+            assert!(
+                outcomes[4].values()[J..]
+                    .iter()
+                    .all(|row| row.as_slice() == [None])
+            );
+        }
+        SecondWeek::HeldEligibilityUnconfirmed | SecondWeek::HeldMemberDeparted => {
+            assert!(outcomes[4].intents().is_empty());
+            let membership = outcomes[4]
+                .portfolio()
+                .unwrap()
+                .membership
+                .as_ref()
+                .unwrap();
+            let book = owner.second_week_book.get().unwrap();
+            assert_eq!(book.account().timestamp(), outcomes[4].timestamp());
+            assert_eq!(book.account().positions().len(), 10);
+            assert_eq!(book.account().positions()[J].instrument(), &tape.axis[J]);
+            assert_eq!(
+                book.account().positions()[J].quantity(),
+                &"10".parse::<OnlyDecimal>().unwrap()
+            );
+            assert!(book.open_orders().is_empty());
+            assert_eq!(
+                membership.members().contains(&tape.axis[J]),
+                second == SecondWeek::HeldEligibilityUnconfirmed
+            );
+            assert_eq!(
+                book.is_eligible(&tape.axis[J]),
+                second == SecondWeek::HeldMemberDeparted
+            );
+            assert_eq!(
+                tape.axis
+                    .iter()
+                    .zip(outcomes[4].values())
+                    .filter(|(id, values)| {
+                        membership.members().contains(id)
+                            && book.is_eligible(id)
+                            && values[0].is_some()
+                    })
+                    .count(),
+                11
+            );
+            let instrument = tape.axis[J].to_string();
+            let valuation = outcomes[4]
+                .facts()
                 .iter()
-                .all(|row| row.as_slice() == [None])
-        );
-    } else {
-        assert_eq!(
-            intents(4),
-            vec![
-                (tape.axis[J].clone(), OnlyOrderSide::Sell),
-                (tape.axis[K].clone(), OnlyOrderSide::Buy)
-            ]
-        );
+                .find(|fact| fact["input"]["op"] == "VALUATION")
+                .unwrap();
+            let marks = valuation["input"]["payload"]["marks"].as_array().unwrap();
+            assert!(marks.iter().any(|mark| {
+                mark["instrument"].as_str() == Some(instrument.as_str()) && mark["mark"] == "100.00"
+            }));
+        }
+        SecondWeek::Rotate | SecondWeek::BuyTooExpensive | SecondWeek::DropoutRotation => {
+            assert_eq!(
+                intents(4),
+                vec![
+                    (tape.axis[J].clone(), OnlyOrderSide::Sell),
+                    (tape.axis[K].clone(), OnlyOrderSide::Buy)
+                ]
+            );
+        }
+    }
+    if second == SecondWeek::DropoutRotation {
+        let expected_scores = [
+            "20", "19", "18", "17", "16", "15", "14", "13", "12", "9", "26", "25",
+        ];
+        for (values, score) in outcomes[4].values().iter().zip(expected_scores) {
+            assert_eq!(values.as_slice(), &[Some(score.parse().unwrap())]);
+        }
     }
     assert_eq!(owner.admitted, expected_admitted);
     assert_eq!(venue.port.dispatched.len(), expected_admitted as usize);
@@ -836,7 +986,7 @@ fn replay_weekly_momentum(second: SecondWeek) {
         assert_eq!(admit["time"], tape.cuts[2].nanos());
         assert_eq!(fill["time"], tape.cuts[2].nanos());
     }
-    if second == SecondWeek::Rotate {
+    if matches!(second, SecondWeek::Rotate | SecondWeek::DropoutRotation) {
         assert_eq!(
             admits[10]["payload"]["request"]["instrument_id"],
             tape.axis[J].to_record()
@@ -884,15 +1034,34 @@ fn replay_weekly_momentum(second: SecondWeek) {
 
 #[test]
 fn native_weekly_momentum_buys_ten_and_rotates_after_the_sell_fill() {
-    replay_weekly_momentum(SecondWeek::Rotate);
+    replay_weekly_momentum(SecondWeek::Rotate, None);
 }
 
 #[test]
 fn native_weekly_momentum_rejects_an_unfunded_buy_after_the_confirmed_sell() {
-    replay_weekly_momentum(SecondWeek::BuyTooExpensive);
+    replay_weekly_momentum(SecondWeek::BuyTooExpensive, None);
 }
 
 #[test]
 fn native_weekly_momentum_preserves_existing_positions_when_too_few_scores_are_available() {
-    replay_weekly_momentum(SecondWeek::TooFewScores);
+    replay_weekly_momentum(SecondWeek::TooFewScores, None);
+}
+
+#[test]
+fn native_weekly_momentum_dropout_uses_only_one_of_two_stronger_candidates() {
+    replay_weekly_momentum(SecondWeek::DropoutRotation, Some(1));
+}
+
+#[test]
+fn native_weekly_momentum_dropout_holds_when_held_eligibility_is_unconfirmed() {
+    for limit in [0, 1] {
+        replay_weekly_momentum(SecondWeek::HeldEligibilityUnconfirmed, Some(limit));
+    }
+}
+
+#[test]
+fn native_weekly_momentum_dropout_holds_when_a_current_position_leaves_the_universe() {
+    for limit in [0, 1] {
+        replay_weekly_momentum(SecondWeek::HeldMemberDeparted, Some(limit));
+    }
 }
