@@ -3,6 +3,8 @@ use onlyalpha_strategy::callback::{
 };
 use onlyalpha_strategy::weekly_momentum_top10::WeeklyMomentumTop10 as SharedWeeklyMomentumTop10;
 
+/// 冻结整数参数 `max_replacements` 为 `2` 时，每周最多主动换出两只持仓。
+/// 省略该参数时直接选取当期动量前十。
 pub struct WeeklyMomentumTop10;
 
 impl PortfolioStrategy for WeeklyMomentumTop10 {

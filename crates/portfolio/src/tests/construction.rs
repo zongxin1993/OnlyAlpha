@@ -1,4 +1,7 @@
-use super::{Allocation, Candidate, Constraints, PortfolioError, Selection, Weighting, construct};
+use super::{
+    Allocation, Candidate, Constraints, PortfolioError, Selection, Weighting, construct,
+    construct_capped,
+};
 use onlyalpha_domain::numeric::OnlyDecimal;
 
 fn decimal(value: &str) -> OnlyDecimal {
@@ -298,4 +301,156 @@ fn invalid_candidates_and_budgets_return_distinct_failures() {
             Err(PortfolioError::InvalidInput(reason))
         );
     }
+}
+
+#[test]
+fn rank_weight_uses_selected_ranks_even_for_negative_scores() {
+    let limits = constraints("0.9", "1", "0.1");
+    for values in [
+        [
+            ("B.X", Some("-2")),
+            ("C.X", Some("-1")),
+            ("A.X", Some("-2")),
+            ("D.X", None),
+        ],
+        [
+            ("D.X", None),
+            ("A.X", Some("8")),
+            ("C.X", Some("9")),
+            ("B.X", Some("8")),
+        ],
+    ] {
+        let rows = candidates(&values);
+        let allocation = construct(&rows, Selection::All, Weighting::Rank, &limits).unwrap();
+        assert_allocation(
+            &allocation,
+            &[("A.X", "0.30"), ("B.X", "0.15"), ("C.X", "0.45")],
+            "0.1",
+        );
+        let allocation = construct(&rows, Selection::TopK(2), Weighting::Rank, &limits).unwrap();
+        assert_allocation(&allocation, &[("A.X", "0.30"), ("C.X", "0.60")], "0.1");
+    }
+    for (score, expected) in [
+        (
+            None,
+            PortfolioError::InsufficientCandidates {
+                required: 1,
+                available: 0,
+            },
+        ),
+        (
+            Some("1e-13"),
+            PortfolioError::InvalidInput("candidate score precision"),
+        ),
+    ] {
+        assert_eq!(
+            construct(
+                &candidates(&[("A.X", score)]),
+                Selection::All,
+                Weighting::Rank,
+                &limits
+            ),
+            Err(expected)
+        );
+    }
+}
+
+#[test]
+fn capped_redistribution_is_opt_in_and_can_lock_more_than_one_weight() {
+    let mut rows = candidates(&[("A.X", Some("8")), ("B.X", Some("1")), ("C.X", Some("1"))]);
+    let limits = constraints("0.9", "0.4", "0.1");
+    assert_eq!(
+        construct(&rows, Selection::All, Weighting::Score, &limits),
+        Err(PortfolioError::Infeasible("ideal weight exceeds maximum"))
+    );
+    let allocation = construct_capped(&rows, Selection::All, Weighting::Score, &limits).unwrap();
+    assert_allocation(
+        &allocation,
+        &[("A.X", "0.4"), ("B.X", "0.25"), ("C.X", "0.25")],
+        "0.1",
+    );
+    rows.reverse();
+    assert_eq!(
+        construct_capped(&rows, Selection::All, Weighting::Score, &limits),
+        Ok(allocation)
+    );
+
+    let rows = candidates(&[
+        ("A.X", Some("9")),
+        ("B.X", Some("5")),
+        ("C.X", Some("1")),
+        ("D.X", Some("1")),
+    ]);
+    let limits = constraints("0.9", "0.3", "0.1");
+    let allocation = construct_capped(&rows, Selection::All, Weighting::Score, &limits).unwrap();
+    assert_allocation(
+        &allocation,
+        &[
+            ("A.X", "0.3"),
+            ("B.X", "0.3"),
+            ("C.X", "0.15"),
+            ("D.X", "0.15"),
+        ],
+        "0.1",
+    );
+    let rank_limits = constraints("0.9", "0.4", "0.1");
+    let allocation =
+        construct_capped(&rows[..3], Selection::All, Weighting::Rank, &rank_limits).unwrap();
+    assert_allocation(
+        &allocation,
+        &[
+            ("A.X", "0.4"),
+            ("B.X", "0.333333333333"),
+            ("C.X", "0.166666666667"),
+        ],
+        "0.1",
+    );
+}
+
+#[test]
+fn capped_redistribution_enforces_exact_capacity_and_quantum() {
+    let rows = candidates(&[
+        ("A.X", Some("8")),
+        ("B.X", Some("1")),
+        ("C.X", Some("1")),
+        ("Z.X", Some("0")),
+    ]);
+    let limits = constraints("0.9", "0.3", "0.1");
+    let allocation = construct_capped(&rows, Selection::All, Weighting::Score, &limits).unwrap();
+    assert_allocation(
+        &allocation,
+        &[("A.X", "0.3"), ("B.X", "0.3"), ("C.X", "0.3")],
+        "0.1",
+    );
+    let limits = constraints("0.900000000001", "0.3", "0");
+    assert_eq!(
+        construct_capped(&rows, Selection::All, Weighting::Score, &limits),
+        Err(PortfolioError::Infeasible(
+            "maximum weights cannot fill investment budget"
+        ))
+    );
+    let limits = constraints("0.9", "1", "0.1");
+    assert_eq!(
+        construct_capped(&rows[3..], Selection::All, Weighting::Score, &limits),
+        Err(PortfolioError::InvalidInput("selected scores sum to zero"))
+    );
+
+    let rows = candidates(&[
+        ("D.X", Some("1")),
+        ("C.X", Some("1")),
+        ("A.X", Some("8")),
+        ("B.X", Some("1")),
+    ]);
+    let limits = constraints("0.9", "0.4", "0.1");
+    let allocation = construct_capped(&rows, Selection::All, Weighting::Score, &limits).unwrap();
+    assert_allocation(
+        &allocation,
+        &[
+            ("A.X", "0.4"),
+            ("B.X", "0.166666666667"),
+            ("C.X", "0.166666666667"),
+            ("D.X", "0.166666666666"),
+        ],
+        "0.1",
+    );
 }

@@ -22,7 +22,9 @@
 
 同一可执行工件在每次启动时都必须使用相同的完整静态入口表，保证入口名始终绑定同一回调和因子声明。该关联由受信任的宿主负责。原生策略作者负责保证相同的冻结定义和回调输入产生相同的决策。
 
-[`WeeklyMomentumTop10`](src/weekly_momentum_top10.rs) 使用当期候选及冻结的 `momentum` 评分调用组合库。选满十个时各配置 10%。未完结订单或有效候选不足十个时维持，输入错误按 `StrategyError` 返回。
+[`WeeklyMomentumTop10`](src/weekly_momentum_top10.rs) 使用当期候选及冻结因子绑定提供的 `momentum` 评分调用组合库。成功时返回十只各占 10% 的目标。冻结参数 `max_replacements` 缺省时直接选择动量前十，传入 0 到 10 的整数时启用 Top-K Dropout。先补空位，再用评分严格更高的候选替换现有持仓，主动换出数量受该参数限制。
+
+未完结订单或有效候选不足十只时整批维持。启用 Dropout 后，任一正数量持仓缺席候选投影或缺少评分也整批维持。回调先校验参数，非法类型、越界值或其他输入错误按 `StrategyError` 返回。
 
 [`StrategyDefinition`](src/definition.rs) 提供规范记录的构造及读回校验、工件 SHA-256 和回调声明比对。记录绑定 WIT 版本、触发范围、因子版本、参数、投资域、Bar 语义、交易日历和可见规则。通过 [WASM 宿主](../wasm-host/README.md#公开接口) 装载实际组件。
 

@@ -25,12 +25,12 @@
 | 能力 | 作者用法与边界 |
 | --- | --- |
 | 1. 策略声明 | 每个 `Strategy` 子类实现一种决策回调。在方法装饰器方案中，冻结时校验显式 `scope` 与回调是否匹配（`instrument` 对应 `on_bar`，`portfolio` 对应 `on_rebalance`），并核对触发规则、方法签名与因子绑定。 |
-| 2. 类型化参数 | `Parameter(default, minimum, maximum)` 声明整数或精确十进制及闭区间。冻结时核对参数名、类型和范围，填入默认值；回调从 `ctx.params[name]` 读取冻结值。 |
+| 2. 类型化参数 | 拟议的源码接口 `Parameter(default, minimum, maximum)` 声明带默认值的整数或精确十进制参数及闭区间。[周动量示例](#31-周动量冻结参数)在宿主冻结配置中声明无默认值的可选参数。冻结时校验名称、类型和范围，补齐已声明的默认值，省略未传入且无默认值的可选参数。回调从 `ctx.params[name]` 读取已冻结的值。 |
 | 3. 因子依赖 | `factors` 声明本地别名，绑定页或 API 将每个别名映射到一个不可变因子版本。别名重复、缺少绑定或依赖不可读时拒绝冻结。 |
 | 4. 单股入口 | `on_bar(self, ctx: InstrumentContext) -> InstrumentDecision` 每个适用标的调用一次，可读取已完成截面计算的因子。 |
 | 5. 截面入口 | `on_rebalance(self, ctx: PortfolioContext) -> PortfolioDecision` 每个调仓事件对整个策略组合调用一次，可在标的之间分配同一笔预算。 |
 | 6. 决策时点 | `ctx.as_of`、`ctx.visible_until` 使用 Unix 纳秒，`ctx.calendar_version` 和 `ctx.trigger` 标识日历与触发；宿主按第 4 节封闭输入。 |
-| 7. 当前标的与候选 | 单股用 `ctx.instrument`；组合遍历 `ctx.universe.rows`，各行含规范标的 ID 和因子值。原持仓可能已离开本期候选集。 |
+| 7. 当前标的与候选 | 单股用 `ctx.instrument`。组合遍历 `ctx.universe.rows`，通过 `row.instrument` 读取规范标的 ID，因子通过 `row.factors` 读取。原持仓可能已离开本期候选集。 |
 | 8. 缺值 | 单股 `ctx.factors[alias]` 或候选行 `row.factors[alias]` 返回精确数值或 `None`。从同一视图的 `missing_reasons` 查预热或缺观测；未声明的键访问失败。 |
 | 9. 排名与筛选 | `ctx.universe.rank_by(...)` 显式指定方向、缺值政策与同分裁决，返回稳定的 ID 序列。可按行字段筛选或对排名切片 `[:k]`。 |
 | 10. 策略持仓 | `ctx.position` 表示当前标的已确认的归属仓位；组合的 `ctx.portfolio.positions` 覆盖全部归属持仓，`long_instrument_ids` 给出多头名单。 |
@@ -62,11 +62,25 @@
 
 ## 3. 多标的示例：每周选动量前十，等权持有
 
-运行时绑定投资域及其成分规则。每周最后一个交易日收盘后，宿主把当期有资格的候选标的和已绑定的 `momentum` 因子值放进 `ctx.universe`，对整个组合调用一次 `on_rebalance`。策略按动量降序排名，排除缺值，同分时按规范标的 ID 升序。排名前十的 ID 就是本周目标标的，它们在 `weights` 表里各对应 10% 的策略可分配权益。[Python 动量前十策略](../../../examples/strategy/weekly_momentum_top10.py) · [Rust 动量前十策略](../../../examples/strategy/weekly_momentum_top10.rs)
+运行时绑定投资域及其成分规则。每周最后一个交易日收盘后，宿主把当期有资格的候选标的和已绑定的 `momentum` 因子值放进 `ctx.universe`，对整个组合调用一次 `on_rebalance`。策略按动量降序排名，排除缺值，同分时按规范标的 ID 升序。每个目标标的对应 10% 的策略可分配权益。[Python 动量前十策略](../../../examples/strategy/weekly_momentum_top10.py) · [Rust 动量前十策略](../../../examples/strategy/weekly_momentum_top10.rs)
 
-本策略有未完结订单或有效候选不足十只时，整批维持。提交目标表时，`unlisted="target_zero"` 将本策略组合中未列入表的标的目标设为零。持仓能否调到目标仍取决于估值、市场规则、风控和成交确证。
+### 3.1 周动量冻结参数
 
-Rust 作者文件委托给 Strategy 库的[周动量实现](../../../crates/strategy/src/weekly_momentum_top10.rs)。该实现以 `TopK(10)` 和等权调用 `onlyalpha-portfolio`，按现有组合回调契约返回目标。回测示例的[库装配入口](../../../examples/backtest/src/lib.rs)导出作者文件的静态条目，受信任宿主核验可执行工件并用 `NativePortfolioRegistry` 加载后交给 `PortfolioCallback`。Python 作者示例遵循相同排序、预算和维持规则。
+宿主在本示例的冻结配置中声明以下参数。
+
+| 参数 | 类型 | 范围 | 必填 | 默认值 |
+| --- | --- | --- | --- | --- |
+| `max_replacements` | 整数 | `[0, 10]` | 否 | 无 |
+
+传入 `2` 时，宿主在 `StrategyDefinition` 的 `params` 表中冻结 `max_replacements` 对应的 `StrategyParameter::Integer(2)`。按拟议的 Python 作者接口，回调从同一份冻结参数中读取整数 `2`。省略时，Rust 和 Python 的回调参数表均省去该键。
+
+冻结参数 `max_replacements` 缺省时直接选当期动量前十。传入 0 到 10 的整数时，Top-K Dropout 先按排名补足空位，再逐一用严格更高分的候选替换最弱的原持仓。同分保留原持仓。参数为 0 时只补空位。参数约束主动换出的标的数量，等权调整继续持有的标的也可能发生交易。
+
+例如原持仓为 A 至 J，当期排名依次为 X、Y、Z、A 至 J。冻结 `max_replacements=2` 时，目标为 A 至 H 加 X、Y，每只占 10%。I、J 在目标表中省略，按 `unlisted="target_zero"` 将目标设为零。实际交易由 Runtime 根据估值、市场规则和风控处理，并以确证成交更新持仓。
+
+有未完结订单或有效候选不足十只时，策略整批维持。启用 Dropout 后，任一正数量持仓缺席候选或缺分时也整批维持，即使其余有评分的候选足够。投影包含已核实属于投资域且交易资格得到确认的标的，当前回调无法从缺席判断持仓是否已经退域。缺失持仓的自动退出需要另行提供成员证据。参数类型或取值非法时，回调拒绝本次决策。
+
+Rust 作者文件委托给 Strategy 库的[周动量实现](../../../crates/strategy/src/weekly_momentum_top10.rs)。该实现将选取规则和等权分配交给 `onlyalpha-portfolio`，按现有组合回调契约返回目标。回测示例的[库装配入口](../../../examples/backtest/src/lib.rs)导出作者文件的静态条目，受信任宿主核验可执行工件并用 `NativePortfolioRegistry` 加载后交给 `PortfolioCallback`。Python 作者示例通过拟议的候选、持仓和冻结参数接口表达相同决策。
 
 ## 4. 输入、时间与返回值
 

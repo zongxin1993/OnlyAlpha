@@ -1,4 +1,4 @@
-use super::{check_positive_definite, solve};
+use super::{ContributionTargets, check_positive_definite, solve};
 use crate::{
     Allocation, Candidate, Constraints, PortfolioError, RiskWeighting, Selection,
     construct_risk_weighted,
@@ -6,7 +6,7 @@ use crate::{
 use onlyalpha_domain::{
     errors::OnlyDomainError,
     identifiers::OnlyInstrumentId,
-    numeric::{OnlyDecimal, only_add},
+    numeric::{OnlyDecimal, only_add, only_subtract},
 };
 
 fn decimal(value: &str) -> OnlyDecimal {
@@ -56,6 +56,31 @@ fn risk_parity(
     )
 }
 
+fn custom_risk_budget(
+    instruments: &[OnlyInstrumentId],
+    covariance: &[Vec<OnlyDecimal>],
+    budgets: &[(OnlyInstrumentId, OnlyDecimal)],
+    constraints: &Constraints,
+) -> Result<Allocation, PortfolioError> {
+    construct_risk_weighted(
+        &candidates(instruments),
+        Selection::All,
+        RiskWeighting::CustomRiskBudget {
+            instruments,
+            covariance,
+            budgets,
+        },
+        constraints,
+    )
+}
+
+fn risk_budgets(budgets: &[(&str, &str)]) -> Vec<(OnlyInstrumentId, OnlyDecimal)> {
+    budgets
+        .iter()
+        .map(|(id, value)| (id.parse().unwrap(), decimal(value)))
+        .collect()
+}
+
 fn assert_budget(allocation: &Allocation, invested: &str, cash: &str) {
     let total = allocation
         .weights
@@ -77,6 +102,16 @@ fn assert_equal_risk_contributions(
     allocation: &Allocation,
     instruments: &[OnlyInstrumentId],
     covariance: &[Vec<OnlyDecimal>],
+) -> f64 {
+    let shares = vec![1.0 / instruments.len() as f64; instruments.len()];
+    assert_risk_contributions(allocation, instruments, covariance, &shares)
+}
+
+fn assert_risk_contributions(
+    allocation: &Allocation,
+    instruments: &[OnlyInstrumentId],
+    covariance: &[Vec<OnlyDecimal>],
+    expected_shares: &[f64],
 ) -> f64 {
     // Use the fixture's input axis and ordinary dot products independently of
     // the solver's ordering, coordinates and exact cross-product check.
@@ -105,8 +140,10 @@ fn assert_equal_risk_contributions(
         .collect();
     let variance: f64 = contributions.iter().sum();
     assert!(variance > 0.0);
-    let expected_share = 1.0 / weights.len() as f64;
-    for (instrument, contribution) in instruments.iter().zip(contributions) {
+    assert_eq!(contributions.len(), expected_shares.len());
+    for ((instrument, contribution), expected_share) in
+        instruments.iter().zip(contributions).zip(expected_shares)
+    {
         let actual_share = contribution / variance;
         assert!(
             (actual_share - expected_share).abs() <= 1e-8,
@@ -415,7 +452,11 @@ fn positive_definite_gate_distinguishes_exact_pivot_boundaries() {
 #[test]
 fn iteration_and_quantization_failures_do_not_publish_partial_targets() {
     assert!(matches!(
-        solve(&covariance(CORRELATED), 1),
+        solve(
+            &covariance(CORRELATED),
+            &ContributionTargets::equal(3).unwrap(),
+            1,
+        ),
         Err(PortfolioError::Numeric(OnlyDomainError::Validation(reason)))
             if reason == "risk parity did not converge within the iteration budget"
     ));
@@ -459,5 +500,137 @@ fn published_risk_share_tolerance_checks_values_before_rounding() {
         risk_parity(&instruments, &above_tolerance, &limits),
         Err(PortfolioError::Numeric(OnlyDomainError::Validation(reason)))
             if reason == "quantized weights do not meet the equal risk budget"
+    ));
+}
+
+#[test]
+fn custom_risk_budget_matches_diagonal_solution_at_different_investment_levels() {
+    let axis = instruments(&["A.X", "B.X"]);
+    let matrix = covariance([["1", "0"], ["0", "4"]]);
+    let budgets = risk_budgets(&[("B.X", ".2"), ("A.X", ".8")]);
+    for (invested, expected_cash, expected_a, expected_b) in
+        [("1", "0", ".8", ".2"), (".5", ".5", ".4", ".1")]
+    {
+        let allocation = custom_risk_budget(
+            &axis,
+            &matrix,
+            &budgets,
+            &constraints(invested, expected_a, expected_cash),
+        )
+        .unwrap();
+        // 对角协方差下，权重与 sqrt(b_i / Σ_ii) 成比例。
+        assert_eq!(
+            allocation.weights,
+            [
+                (axis[0].clone(), decimal(expected_a)),
+                (axis[1].clone(), decimal(expected_b)),
+            ]
+        );
+        assert_budget(&allocation, invested, expected_cash);
+        assert_risk_contributions(&allocation, &axis, &matrix, &[0.8, 0.2]);
+    }
+}
+
+#[test]
+fn custom_risk_budget_binds_by_instrument_across_covariance_axis_permutations() {
+    let axis = instruments(&["A.X", "B.X"]);
+    let matrix = covariance([["1", ".5"], [".5", "4"]]);
+    let budgets = risk_budgets(&[("A.X", ".65625"), ("B.X", ".34375")]);
+    let limits = constraints("1", "1", "0");
+    let allocation = custom_risk_budget(&axis, &matrix, &budgets, &limits).unwrap();
+    // w=(0.75,0.25) 时，Σw=(0.875,1.375)，两个贡献合计为 1。
+    assert_budget(&allocation, "1", "0");
+    assert_eq!(allocation.weights.len(), 2);
+    // 迭代偏差跨过半个权重单位时，相关样本的发布权重可偏一单位。
+    for ((id, weight), (instrument, expected)) in allocation
+        .weights
+        .iter()
+        .zip(axis.iter().zip([".75", ".25"]))
+    {
+        assert_eq!(id, instrument);
+        let delta = only_subtract(weight, &decimal(expected)).unwrap();
+        assert!(delta >= decimal("-1e-12") && delta <= decimal("1e-12"));
+    }
+    assert_risk_contributions(&allocation, &axis, &matrix, &[0.65625, 0.34375]);
+    let reversed_axis = [axis[1].clone(), axis[0].clone()];
+    let reversed_matrix = covariance([["4", ".5"], [".5", "1"]]);
+    assert_eq!(
+        custom_risk_budget(&reversed_axis, &reversed_matrix, &budgets, &limits),
+        Ok(allocation)
+    );
+
+    let equal = risk_budgets(&[("A.X", ".5"), ("B.X", ".5")]);
+    assert_eq!(
+        custom_risk_budget(&axis, &matrix, &equal, &limits).unwrap(),
+        risk_parity(&axis, &matrix, &limits).unwrap()
+    );
+}
+
+#[test]
+fn custom_risk_budget_requires_exact_positive_budgets_for_the_selected_axis() {
+    let axis = instruments(&["A.X", "B.X", "C.X"]);
+    let matrix = covariance([["1", "0", "0"], ["0", "4", "0"], ["0", "0", "9"]]);
+    let mut ranked = candidates(&axis);
+    for (candidate, score) in ranked.iter_mut().zip(["3", "2", "1"]) {
+        candidate.score = Some(decimal(score));
+    }
+    let calculate = |values: &[(&str, &str)]| {
+        construct_risk_weighted(
+            &ranked,
+            Selection::TopK(2),
+            RiskWeighting::CustomRiskBudget {
+                instruments: &axis,
+                covariance: &matrix,
+                budgets: &risk_budgets(values),
+            },
+            &constraints("1", "1", "0"),
+        )
+    };
+    let allocation = calculate(&[("A.X", ".8"), ("B.X", ".2")]).unwrap();
+    assert_eq!(
+        allocation.weights,
+        [
+            (axis[0].clone(), decimal(".8")),
+            (axis[1].clone(), decimal(".2")),
+        ]
+    );
+    for values in [
+        &[("A.X", ".8"), ("A.X", ".2")][..],
+        &[("A.X", "1")],
+        &[("A.X", ".6"), ("B.X", ".2"), ("C.X", ".2")],
+        &[("A.X", ".8"), ("C.X", ".2")],
+        &[("A.X", "1"), ("B.X", "0")],
+        &[("A.X", "1.1"), ("B.X", "-.1")],
+        &[("A.X", ".8"), ("B.X", ".199999999999999999999999")],
+        &[("A.X", ".8"), ("B.X", ".200000000000000000000001")],
+        &[("A.X", ".8"), ("B.X", ".2000000000000000000000001")],
+    ] {
+        assert!(matches!(
+            calculate(values),
+            Err(PortfolioError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn custom_risk_budget_rejects_constraint_and_quantization_failures() {
+    let axis = instruments(&["A.X", "B.X"]);
+    let matrix = covariance([["1", "0"], ["0", "4"]]);
+    let budgets = risk_budgets(&[("A.X", ".8"), ("B.X", ".2")]);
+    for limits in [
+        constraints("1", ".799999999999", "0"),
+        constraints(".5", "1", ".500000000001"),
+        // 两个分配单位会全部给 A，B 的目标量化为零。
+        constraints("2e-12", "1", "0"),
+    ] {
+        assert!(matches!(
+            custom_risk_budget(&axis, &matrix, &budgets, &limits),
+            Err(PortfolioError::Infeasible(_))
+        ));
+    }
+    // 三个单位仍保留两个标的，但 (2,1) 对应的风险贡献比例是 (0.5,0.5)。
+    assert!(matches!(
+        custom_risk_budget(&axis, &matrix, &budgets, &constraints("3e-12", "1", "0")),
+        Err(PortfolioError::Numeric(_))
     ));
 }
