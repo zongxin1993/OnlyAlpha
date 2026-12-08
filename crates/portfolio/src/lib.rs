@@ -24,6 +24,7 @@ mod hrp;
 mod linear;
 mod optimization_weights;
 mod quadratic;
+mod risk_limits;
 mod risk_parity;
 mod robust;
 mod trade_constraints;
@@ -289,6 +290,38 @@ pub struct HoldingConstraints {
     pub min_position_weight: Option<OnlyDecimal>,
     pub min_holdings: Option<usize>,
     pub max_holdings: Option<usize>,
+}
+
+/// 按标的轴冻结的同一收益周期协方差。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RiskCovariance<'a> {
+    pub instruments: &'a [OnlyInstrumentId],
+    pub covariance: &'a [Vec<OnlyDecimal>],
+    pub period: &'a str,
+}
+
+/// 指定收益周期内的非负标准差上限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RiskCap<'a> {
+    pub limit: &'a OnlyDecimal,
+    pub period: &'a str,
+}
+
+/// 事前跟踪误差上限与完整基准。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackingErrorLimit<'a> {
+    pub cap: RiskCap<'a>,
+    /// 基准全部正权重成分，包括未入选的标的。
+    pub benchmark_weights: &'a [(OnlyInstrumentId, OnlyDecimal)],
+    /// 与基准正权重合计为 1。现金按确定性收益处理。
+    pub benchmark_cash_weight: &'a OnlyDecimal,
+}
+
+/// 最小方差求解可独立启用或联立的两项风险上限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RiskLimits<'a> {
+    pub max_volatility: Option<RiskCap<'a>>,
+    pub tracking_error: Option<TrackingErrorLimit<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -680,6 +713,29 @@ pub fn optimize_with_holding_constraints(
         ),
         _ => unreachable!("holding objective checked at entry"),
     }
+}
+
+/// 在同周期的波动率或跟踪误差上限下求解最小方差组合。
+pub fn optimize_minimum_variance_with_risk_limits(
+    candidates: &[Candidate],
+    selection: Selection<'_>,
+    constraints: &Constraints,
+    covariance: &RiskCovariance<'_>,
+    limits: &RiskLimits<'_>,
+) -> Result<Allocation, PortfolioError> {
+    if limits.max_volatility.is_none() && limits.tracking_error.is_none() {
+        return Err(PortfolioError::InvalidInput(
+            "risk optimization requires a volatility or tracking error limit",
+        ));
+    }
+    if selection.holdings().is_some() {
+        return Err(PortfolioError::InvalidInput(
+            "optimization requires All or Top-K selection",
+        ));
+    }
+    let (budget, min_cash_weight) = Budget::parse(constraints)?;
+    let selected = select_for_optimization(candidates, selection)?;
+    risk_limits::construct(&selected, &budget, &min_cash_weight, covariance, limits)
 }
 
 fn select_for_optimization<'a>(
@@ -1295,3 +1351,7 @@ mod exposure_optimization_tests;
 #[cfg(test)]
 #[path = "tests/holding_optimization.rs"]
 mod holding_optimization_tests;
+
+#[cfg(test)]
+#[path = "tests/risk_optimization.rs"]
+mod risk_optimization_tests;
