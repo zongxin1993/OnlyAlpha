@@ -155,6 +155,8 @@ pub(super) fn check_binding(
 
 pub struct VirtualEvents<P> {
     source: P,
+    next_market: Option<MarketBar>,
+    input_ended: bool,
     prepared_market: Option<MarketBar>,
     exhausted: bool,
 }
@@ -163,6 +165,8 @@ impl<P> VirtualEvents<P> {
     pub(super) fn new(source: P) -> Self {
         Self {
             source,
+            next_market: None,
+            input_ended: false,
             prepared_market: None,
             exhausted: false,
         }
@@ -171,7 +175,7 @@ impl<P> VirtualEvents<P> {
         &self.source
     }
     pub fn into_parts(self) -> (P, Option<MarketBar>) {
-        (self.source, self.prepared_market)
+        (self.source, self.prepared_market.or(self.next_market))
     }
 }
 
@@ -181,54 +185,57 @@ impl<P: TradingEventPort> VirtualEvents<P> {
         engine: &TradingEngine,
         execution: &mut VirtualExecution<O, V>,
     ) -> NextEvent {
-        if let Some(fact) = execution.pending_venue().map_err(TradingRunError::Source)? {
-            return Ok(Some(TradingEvent::Venue(fact)));
-        }
-        if self.prepared_market.is_some() {
-            return self.deliver_prepared(execution);
-        }
-        if self.exhausted {
-            return execution
-                .verify_deferred_drained()
-                .map(|()| None)
-                .map_err(TradingRunError::Source);
-        }
-        let event = self.source.next_event().map_err(TradingRunError::Source)?;
-        let bar = match event {
-            Some(TradingEvent::Market(bar)) => bar,
-            Some(TradingEvent::Venue(_)) => return Ok(event),
-            None => {
-                execution
-                    .venue_mut()
-                    .finish_market_input()
-                    .map_err(TradingRunError::Source)?;
-                self.exhausted = true;
-                if let Some(fact) = execution.pending_venue().map_err(TradingRunError::Source)? {
-                    return Ok(Some(TradingEvent::Venue(fact)));
-                }
+        loop {
+            if let Some(fact) = execution.pending_venue().map_err(TradingRunError::Source)? {
+                return Ok(Some(TradingEvent::Venue(fact)));
+            }
+            execution
+                .settle_reference()
+                .map_err(TradingRunError::Source)?;
+            if self.prepared_market.is_some() {
+                return self.deliver_prepared(execution);
+            }
+            if self.exhausted {
                 return execution
                     .verify_deferred_drained()
                     .map(|()| None)
                     .map_err(TradingRunError::Source);
             }
-        };
-        if let Err(error) = engine.validate_bar(&bar).and_then(|()| {
-            if execution.requires_durable_input() {
-                self.source.verify_market_input(&bar)?;
+            if self.next_market.is_none() && !self.input_ended {
+                match self.source.next_event().map_err(TradingRunError::Source)? {
+                    Some(TradingEvent::Market(bar)) => self.next_market = Some(bar),
+                    event @ Some(TradingEvent::Venue(_)) => return Ok(event),
+                    None => self.input_ended = true,
+                }
             }
-            execution.prepare_market(&bar)
-        }) {
-            return Err(TradingRunError::Processing {
-                event: Box::new(TradingEvent::Market(bar)),
-                error,
-            });
+            if execution
+                .advance_reference(self.next_market.as_ref())
+                .map_err(TradingRunError::Source)?
+            {
+                continue;
+            }
+            let Some(bar) = self.next_market.take() else {
+                execution
+                    .venue_mut()
+                    .finish_market_input()
+                    .map_err(TradingRunError::Source)?;
+                self.exhausted = true;
+                continue;
+            };
+            if let Err(error) = engine.validate_bar(&bar).and_then(|()| {
+                if execution.requires_durable_input() {
+                    self.source.verify_market_input(&bar)?;
+                }
+                execution.prepare_market(&bar)
+            }) {
+                return Err(TradingRunError::Processing {
+                    event: Box::new(TradingEvent::Market(bar)),
+                    error,
+                });
+            }
+            // 保留截面，直至原场所回报与具备证据的参考事实处理完毕。
+            self.prepared_market = Some(bar);
         }
-        // 先应用该截面触发的回报，策略才能读取已生效的账户；读取回报失败时保留截面。
-        self.prepared_market = Some(bar);
-        if let Some(fact) = execution.pending_venue().map_err(TradingRunError::Source)? {
-            return Ok(Some(TradingEvent::Venue(fact)));
-        }
-        self.deliver_prepared(execution)
     }
 
     fn deliver_prepared<O: EconomicOwner, V: VirtualVenue<O>>(

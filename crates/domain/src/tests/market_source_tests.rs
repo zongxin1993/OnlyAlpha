@@ -97,3 +97,23 @@ fn source_cut_rejects_outer_marker_objects_and_duplicate_keys_with_matching_dige
         .unwrap();
     assert!(error.to_string().contains("market source cut encoding"));
 }
+
+#[test]
+fn source_cut_rejects_same_fact_identity_with_different_content() {
+    let row = source_row();
+    let mut conflicting = row.clone();
+    conflicting["facts"][0]["value"]["value"] = json!("31.00");
+    let raw = r#"{"at":"2026-09-01T07:59:00Z","price":"31.00"}"#;
+    conflicting["raw"] = json!(raw);
+    conflicting["raw_sha256"] = json!(sha(raw.as_bytes()));
+    let record = json!([row, conflicting]);
+    let bytes = serde_json::to_vec(&record).unwrap();
+    let expected = sha(&bytes);
+    assert!(
+        OnlyMarketSourceCut::read(&bytes, &expected)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("market source duplicate or noncanonical fact")
+    );
+}

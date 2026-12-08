@@ -9,6 +9,7 @@ mod checkpoint;
 pub mod execution;
 pub mod finite_owner;
 pub mod live;
+pub mod perpetual_owner;
 pub mod portfolio;
 pub mod sim;
 pub mod spot_owner;
@@ -438,12 +439,30 @@ pub trait StrategyPort {
         factors: &[NamedFactor],
         account: &ReadonlyAccountState,
     ) -> Result<Vec<OrderIntent>>;
+
+    /// 可从同一经济前缀读取本标的在途委托，普通策略可以忽略此读取。
+    fn decide_with_orders(
+        &self,
+        instrument: &OnlyInstrumentId,
+        factors: &[NamedFactor],
+        account: &ReadonlyAccountState,
+        _: &dyn Fn() -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>>,
+    ) -> Result<Vec<OrderIntent>> {
+        self.decide(instrument, factors, account)
+    }
 }
 
 /// 执行端口：持有账户、风控、准入、券商回报与持久化事实。
 /// 同一份意图重复提交时按事实身份幂等，不得产生第二笔外部成交。
 pub trait ExecutionPort {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
+    fn instrument_open_orders(
+        &self,
+        _: &OnlyTimestamp,
+        _: &OnlyInstrumentId,
+    ) -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>> {
+        Err(error("TRADING_ORDER_VIEW_UNAVAILABLE"))
+    }
     fn portfolio_book(&self, _: &OnlyTimestamp) -> Result<PortfolioBook> {
         Err(error("TRADING_PORTFOLIO_BOOK_UNAVAILABLE"))
     }
@@ -985,7 +1004,10 @@ impl TradingEngine {
             let account = execution.account(bar.timestamp())?;
             for (index, instrument) in self.instruments.iter().enumerate() {
                 let bindings = self.named_values(&values[index])?;
-                for intent in strategy.decide(instrument, &bindings, &account)? {
+                let orders = || execution.instrument_open_orders(bar.timestamp(), instrument);
+                for intent in
+                    strategy.decide_with_orders(instrument, &bindings, &account, &orders)?
+                {
                     if intent.instrument() != instrument {
                         return Err(error("TRADING_INTENT_INSTRUMENT_MISMATCH"));
                     }

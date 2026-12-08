@@ -1,11 +1,15 @@
 //! 交易任务的经济状态与场所接线。账户、准入及成交应用均由同一个经济 owner 承担。
-use super::{ExecutionPort, MarketBar, Result, boundary, error};
+use super::{
+    ExecutionPort, MarketBar, Result, backtest::MemoryBacktestVenue, boundary, error,
+    perpetual_owner::PerpetualSessionOwner,
+};
 use crate::durability::TradingBinding;
 use onlyalpha_broker::{
     ApplicationReceipt, Broker, BrokerCommand, CommandState, Fact, Journal, JournalPrefix,
     ObservedFact, Operation, RuntimeReader, Scope, TradingPort,
 };
 use onlyalpha_domain::{
+    execution::OnlyCancelOrderRequest,
     strategy::{OrderIntent, ReadonlyAccountState},
     time::OnlyTimestamp,
 };
@@ -46,6 +50,23 @@ pub trait EconomicOwner {
 
     fn scope(&self) -> &Scope;
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
+    fn instrument_open_orders(
+        &self,
+        _: &OnlyTimestamp,
+        _: &onlyalpha_domain::identifiers::OnlyInstrumentId,
+    ) -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>> {
+        Err(error("TRADING_ORDER_VIEW_UNAVAILABLE"))
+    }
+    fn apply_finite_reference(
+        &mut self,
+        _: &Value,
+        _: &onlyalpha_broker::MemoryBroker,
+        _: u64,
+        _: Option<(&Value, &onlyalpha_broker::source::SourceHistory)>,
+    ) -> Result<()> {
+        Err(error("TRADING_REFERENCE_UNSUPPORTED"))
+    }
+    fn set_funding_pending(&mut self, _: bool) {}
     /// 先完成风控与准入，普通拒绝返回原事实和空命令；持续交易须在持久提交后返回命令。
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission>;
     /// 按原回报身份和正文核对重复、应用并保存经济事实；结果未知时返回错误供对账。
@@ -208,6 +229,17 @@ fn apply_observation<O: EconomicOwner, V: VenueFacts<O>>(
 pub trait VirtualVenue<O>: VenueFacts<O> {
     /// 以截面定位原闭合行情并推进模拟时钟和场所，保留该输入产生的有序回报。
     fn prepare_market(&mut self, market: &MarketBar) -> Result<()>;
+    fn prepare_market_with_owner(&mut self, _: &mut O, market: &MarketBar) -> Result<()> {
+        self.prepare_market(market)
+    }
+    /// Advance one earlier reference/clock frame without matching a BAR.
+    fn advance_reference(&mut self, _: &mut O, _: Option<&MarketBar>) -> Result<bool> {
+        Ok(false)
+    }
+    /// Apply reference effects that require the current venue-observation drain.
+    fn settle_reference(&mut self, _: &mut O) -> Result<()> {
+        Ok(())
+    }
     fn pending_venue(&mut self) -> Result<Option<Fact>>;
     /// 有限场所按冻结的结束时点释放延迟回报；实时场所维持最后记录的时钟。
     fn finish_market_input(&mut self) -> Result<()> {
@@ -367,7 +399,15 @@ fn observe<O: EconomicOwner, V: VenueFacts<O>>(
         return Ok(());
     }
     if let Err(failure) = apply(owner, venue, fact) {
-        if failure.0 == "EXECUTION_SPOT_RECONCILING" && venue.defer_reconciling_fact(fact)? {
+        if matches!(
+            failure.0.as_str(),
+            "EXECUTION_SPOT_RECONCILING"
+                | "EXECUTION_PERPETUAL_RECONCILING"
+                | "BROKER_TERMINAL_PREFIX_UNPROVEN"
+                | "BROKER_TERMINAL_PREFIX_MISMATCH"
+                | "BROKER_FACT_CONFLICT"
+        ) && venue.defer_reconciling_fact(fact)?
+        {
             return Ok(());
         }
         return Err(failure);
@@ -435,8 +475,15 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
         &self.venue
     }
     pub fn prepare_market(&mut self, market: &MarketBar) -> Result<()> {
-        self.venue.prepare_market(market)?;
+        self.venue
+            .prepare_market_with_owner(&mut self.owner, market)?;
         self.owner.prepare_market(market)
+    }
+    pub(super) fn advance_reference(&mut self, before: Option<&MarketBar>) -> Result<bool> {
+        self.venue.advance_reference(&mut self.owner, before)
+    }
+    pub(super) fn settle_reference(&mut self) -> Result<()> {
+        self.venue.settle_reference(&mut self.owner)
     }
     pub fn pending_venue(&mut self) -> Result<Option<Fact>> {
         self.venue.pending_venue()
@@ -500,6 +547,17 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
     }
 }
 
+impl VirtualExecution<PerpetualSessionOwner, MemoryBacktestVenue<'_>> {
+    pub(super) fn request_cancel(
+        &mut self,
+        request: &OnlyCancelOrderRequest,
+    ) -> Result<CommandState> {
+        let at = self.venue.command_time()?;
+        let command = self.owner.cancel_command(request, &at)?;
+        self.venue.dispatch_simulated(&self.owner, &command)
+    }
+}
+
 impl<O: DurableEconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
     pub fn binding(&self) -> &TradingBinding {
         self.owner.binding()
@@ -529,6 +587,14 @@ impl<O: DurableEconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
 impl<O: EconomicOwner, V: VirtualVenue<O>> ExecutionPort for VirtualExecution<O, V> {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
         self.owner.account(at)
+    }
+
+    fn instrument_open_orders(
+        &self,
+        at: &OnlyTimestamp,
+        instrument: &onlyalpha_domain::identifiers::OnlyInstrumentId,
+    ) -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>> {
+        self.owner.instrument_open_orders(at, instrument)
     }
 
     fn portfolio_book(&self, at: &OnlyTimestamp) -> Result<PortfolioBook> {

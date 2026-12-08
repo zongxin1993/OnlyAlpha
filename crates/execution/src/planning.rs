@@ -939,7 +939,12 @@ impl Components {
         if decision["outcome"] != "ACCEPT" {
             return Err(err("EXECUTION_RISK_DENIED"));
         }
-        let reserve = json!({"schema_version":1,"reservation":order,"order":order,"amount":money(&(&cash_requirement+&fee),self.precision)?});
+        let reserve_amount = &cash_requirement + &fee;
+        // Account's withdrawable balance includes margin already occupied by filled orders.
+        if perpetual && opening && &reserve_amount + &risk_cash > dec(&account["withdrawable"])? {
+            return Err(err("EXECUTION_RISK_DENIED"));
+        }
+        let reserve = json!({"schema_version":1,"reservation":order,"order":order,"amount":money(&reserve_amount,self.precision)?});
         if opening
             && let Err(error) = self.account.check_new_reservation_capacity(&self.command(
                 input,

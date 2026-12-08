@@ -22,7 +22,7 @@
 - [`NextOpenBroker::new`](src/lib.rs) 接收回测作用域、已验证工件摘要、初始 `OnlyMoney` 和精确的买卖开盘倍率。它校验并冻结配置及券商来源指纹，有限回放以同一组输入创建实际 `MemoryVirtualActor` 并核对来源。模拟费用由市场费用政策接入 Runtime。
 - `NEXT_OPEN_LONG_ONLY_V1` 是有限 BACKTEST 的单标的整笔撮合模型。装配方通过 `matching` 绑定 `type`、`buy_multiplier` 和 `sell_multiplier`。乘数使用十进制字符串，买方乘数至少为 1，卖方乘数大于 0 且至多为 1。成交价为原始开盘价与对应乘数的精确乘积，原始开盘价保存在 `fill.reference_price`。此模式要求零延迟、整笔成交，拒绝固定滑点和模拟拒绝或过期配置。
 - `advance(now_ns)` 推进模拟时钟。在 `NEXT_BAR` 模式下，`on_bar(sequence, &OnlyBar)` 按全局连续序号消费闭合原始 Bar；同一 Bar 重复投递保持幂等。只有价格满足条件且到期的计划步才成交。市价按下一根合格 Bar 的开盘价，限价买单使用 low、卖单使用 high 判断触价。固定滑点可为正或负，买加卖减，负偏移可改善成交价。限价受委托价约束，滑点使最终价格非正时整次 Bar 推进失败。Market 订单接受时需要已有参考 Bar。
-- `NEXT_BAR_CASH_SPOT` 用已冻结的固定数量步骤撮合报价币本金订单；每步以实际成交价消耗预算，到达本金或计划边界时按原成交累计量给出终态。`NEXT_BAR_LINEAR_PERPETUAL` 供有限回测使用，按净仓方向模拟成交和可平数量，正式现金、保证金和费用由 Execution 维护。详见[撮合配置](src/config.rs)和[原始回报](src/venue.rs)。
+- `NEXT_BAR_CASH_SPOT` 用已冻结的固定数量步骤撮合报价币本金订单。每步以实际成交价消耗预算，到达本金或计划边界时按原成交累计量给出终态。`NEXT_BAR_LINEAR_PERPETUAL` 供有限回测使用，按净仓方向模拟成交和可平数量。有限场所通过已绑定的 Runtime 读取订单和应用回执，正式现金、保证金和费用由 Execution 维护。详见[撮合配置](src/config.rs)和[原始回报](src/venue.rs)。
 - `OrderQueryPort/TradeQueryPort/AccountPort/PositionPort` 返回对应 Scope 的模拟场所投影。接收中订单尚无可用的规范 OrderView，对账返回不确定。支持明确 LONG/SHORT 的净持仓开平、模拟现金或数量预留，允许同日卖出可用数量。普通限价/市价和 DAY/GTC 以外的指令不获准；DAY 没有隐式日历或市场收盘时钟。可选 FeeEvidencePort 对已知订单返回空列表。
 - [对账](src/discovery.rs) 的 `reconcile/resolve` 使用同一个串行拥有的 Broker Journal 检查原命令与场所状态。只有已提交的对应 DISCOVERY 记录才能省略重复事实。原撤单被拒绝时，已存在的原订单仍按真实状态参与发现。Runtime 的逐条应用回执与最新订单视图参与收敛；缺失证据保持不确定，错误身份、篡改和不可读日志返回错误。
 

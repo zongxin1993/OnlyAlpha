@@ -311,7 +311,9 @@ impl WorkingState {
         let spot = self.owners.config["schema_version"] == 4;
         let perpetual_observation =
             self.owners.config["schema_version"] == 3 && origin.get("observation").is_some();
-        let applied = if spot || perpetual_observation {
+        let perpetual_funding =
+            self.owners.config["schema_version"] == 3 && input["op"] == "FUNDING";
+        let applied = if spot || perpetual_observation || perpetual_funding {
             // An observed venue event can conflict with the current economic proof after
             // several owners have computed entries. Install those entries only together.
             let mut candidate = self.owners.clone_data();
@@ -340,17 +342,7 @@ impl WorkingState {
         };
         match applied {
             Ok(()) => (),
-            Err(error)
-                if input["op"] == "ADMIT"
-                    && matches!(
-                        error.0.as_str(),
-                        "EXECUTION_RISK_DENIED"
-                            | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
-                            | "EXECUTION_MARK_UNAVAILABLE"
-                            | "MARGIN_MAINTENANCE_UNAVAILABLE"
-                            | "MARGIN_OBSERVATION_HISTORY_LIMIT"
-                    ) =>
-            {
+            Err(error) if input["op"] == "ADMIT" && error.is_admission_rejection() => {
                 self.healthy = true;
                 return Err(error);
             }

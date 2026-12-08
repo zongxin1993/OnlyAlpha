@@ -139,6 +139,16 @@ let slice = report.slice_view(0, 0)?;
 
 现金现货逐币结算可用 [`RunConfiguration::spot_cash_backtest`](src/session.rs) 绑定单标的、基础币和初始逐币余额。`Session::apply_spot_venue` 从原 Broker 日志复核成交、费用和终态，同一观察重复提交保持幂等；证据齐备后重提交待对账观察，读取已应用事件及逐币余额。线性永续通过 `Session::apply_original` 绑定冻结市场截点和 Broker 来源，经济会话处理净仓多空开平、只减仓、资金费与保证金释放。
 
+[`backtest_perpetual`](src/trading/backtest/perpetual.rs) 接受单标的、单资金簇、单结算币的有限线性净仓配置。调用方先从 Strategy 的可信原生注册表加载入口，用 `SingleInstrumentReplay` 冻结闭合 BAR，并用 `PerpetualBacktestRequest::input_fingerprint` 把 BAR 和纯时钟绑定到 Run。该入口在首个回调前核对策略修订、入口执行摘要、日历及因子，再调用 `backtest_with_ports` 装配统一交易循环和 [永续经济端口](src/trading/perpetual_owner.rs)。永续配置只经该核验入口装配。策略读取真实多空仓位和在途单，返回显式限价合约意图。只有闭合 BAR 推进撮合。资金费在同边界原价及相关成交完成经济应用后结算，再交付该拍策略；缺证期间拒绝新增风险并继续处理可证成交和撤单。任务使用相同冻结输入从头重放。
+
+同一截点结算前已见两条不同身份的资金费事实时，该截点进入待对账，暂缓入账。样本结束仍有未决资金费时，任务返回 `VENUE_FUNDING_UNRESOLVED`，并保留已应用的经济前缀供核对。
+
+资金费的闭合水位来自截点之后首个已见的冻结 CLOCK 或 BAR。MARK 和 FUNDING 帧只推进参考事实的可见时间，回放末端只推进场所回报的收尾时钟。
+
+[`PerpetualBacktestTask`](src/trading/backtest/perpetual.rs) 持有已核验的策略、引擎和执行端口。通过 `run` 推进并消费事件，通过 `session` 只读查询已应用事实与当前账户。回放排空后，`finish` 依次核对场所与会话均已闭合，返回 `CompletedSession` 和 `CompletedMemoryVenue`。
+
+可信宿主可以在同一有限任务的两次 `run` 之间，通过 `PerpetualBacktestTask::request_cancel` 提交 `OnlyCancelOrderRequest`。入口采用正在运行的场所时钟，并返回原 Broker 的派发状态。场所关闭后会在登记撤单前拒绝请求。派发后继续推进同一任务，只有原始终态和累计成交证明齐备才释放剩余额度。重放含宿主撤单的回测时，在同一可见事件处提交同一请求。[宿主撤单入口](src/trading/backtest/perpetual.rs)
+
 [`SpotSessionOwner`](src/trading/spot_owner.rs) 与 `MemoryBacktestVenue` 通过 `backtest_with_ports` 接入统一事件循环。`OrderIntent::quote_market_buy` 声明报价币本金上限，装配时核对委托单位和金额，并提供冻结费用上限和市场准入政策。策略账户以当前已见收盘价估算基础币，以运行绑定复核的固定报价计算第三币价值。缺少非零币种估值时保留原币余额，策略账户返回估值缺失。待对账回报继续留在原 Broker 日志中，场所允许处理随后到达的事实，并用推进后的原日志重新检查；输入耗尽仍未闭合时返回 `VENUE_SPOT_RECONCILIATION_INCOMPLETE`。
 
 [`Session::spot_replay_checkpoint` 和 `restore_spot_prefix`](src/trading/spot_replay.rs) 用调用方保留的摘要绑定现货会话与原 Broker 日志。恢复沿原观察的可见前缀重新验证成交、补费、终态和回执。成交已经入账但 Broker 尚未确认时，补费继续待对账。恢复后先确认原成交，再处理补费，重放期间成交和费用各入账一次。已确认的部分成交及未闭合冻结随同前缀恢复，调用方再接回受控场所。
