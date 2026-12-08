@@ -78,7 +78,10 @@ pub(super) fn matches(wire: &WireRequest, expected: &TradeSemantics) -> Option<(
                 || actual.get("newClientOrderId")? != &codec::wire_client(command.client())
                 || actual.get("newOrderRespType")? != "ACK"
                 || actual.get("type")? != request.order_type().as_str()
-                || !amount(actual.get("quantity")?, request.quantity().value())
+                || !amount(
+                    actual.get("quantity")?,
+                    request.quantity().as_ref()?.value(),
+                )
             {
                 return None;
             }

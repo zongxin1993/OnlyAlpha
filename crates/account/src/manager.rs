@@ -10,6 +10,9 @@ pub(crate) fn command_aliases(command: &Value) -> Result<Vec<SemanticKey>, Error
             .map(|f| key(f, p[f].as_str().expect("validated ID")))
             .collect(),
         "RESERVE" => vec![key("reservation", text(&p["reservation"])?)],
+        "SPOT_RESERVE" => vec![key("spot_reservation", text(&p["order"])?)],
+        "SPOT_RELEASE" => vec![key("spot_release", text(&p["order"])?)],
+        "SPOT_TRADE" => vec![key("spot_trade", text(&p["trade"])?)],
         "CASH_CHANGE" => vec![
             key("change", text(&p["change"])?),
             key("source_fact", text(&p["source_fact"])?),
@@ -65,7 +68,18 @@ impl Manager {
         let p = validate_config(&config)?;
         let cash = nonnegative(&config["initial_cash"], p)?;
         config["initial_cash"] = json!(formatted(&cash, p));
-        let mut state = State::new(cash);
+        let mut state = if config["schema_version"] == 4 {
+            if checkpoint_version != 5 {
+                return Err(err("ACCOUNT_SPOT_CHECKPOINT_FORMAT"));
+            }
+            let balances = crate::spot::SpotBalances::initial(&config, &cash)?;
+            config["spot_balances"] = balances.initial_records();
+            let mut state = State::new(Decimal::zero());
+            state.spot = Some(balances);
+            state
+        } else {
+            State::new(cash)
+        };
         state.perpetual = config["account_type"] == "LINEAR_PERPETUAL";
         Ok(Self {
             config,
@@ -95,6 +109,9 @@ impl Manager {
             "account_type",
         ] {
             snapshot[field] = self.config[field].clone();
+        }
+        if let Some(balances) = &self.state.spot {
+            balances.project(&mut snapshot);
         }
         if self.state.perpetual {
             let collateral = &self.state.cash + &self.state.market_value;
@@ -134,7 +151,11 @@ impl Manager {
             .map(|command| &command["payload"]["intent"])
     }
     pub fn state(&self) -> Value {
-        json!({"schema_version":1,"snapshot":self.snapshot(),"reservations":self.state.reservations.iter().map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"margin":self.state.margin,"margin_owner":self.state.margin_owner,"position_trades":self.state.position_trades,"receipts":self.state.receipts,"semantic":self.state.semantic.iter().map(|(key, fingerprint)| (semantic_key_text(key), fingerprint)).collect::<std::collections::BTreeMap<_,_>>(),"broker":self.state.broker,"broker_sequence":self.state.broker_sequence,"differences":self.state.differences})
+        let mut state = json!({"schema_version":1,"snapshot":self.snapshot(),"reservations":self.state.reservations.iter().map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"margin":self.state.margin,"margin_owner":self.state.margin_owner,"position_trades":self.state.position_trades,"receipts":self.state.receipts,"semantic":self.state.semantic.iter().map(|(key, fingerprint)| (semantic_key_text(key), fingerprint)).collect::<std::collections::BTreeMap<_,_>>(),"broker":self.state.broker,"broker_sequence":self.state.broker_sequence,"differences":self.state.differences});
+        if let Some(balances) = &self.state.spot {
+            state["spot_reservations"] = balances.reservations_record();
+        }
+        state
     }
     /// 仅由绑定的 Position 和冻结的来源原件推导资金费流水。
     pub fn apply_funding(
@@ -280,6 +301,9 @@ impl Manager {
         fingerprint(&r["cause"])?;
         let t = time(&r["time"])?;
         let op = text(&r["op"])?;
+        if self.state.spot.is_some() != op.starts_with("SPOT_") {
+            return Err(err("ACCOUNT_SPOT_PROFILE"));
+        }
         if op == "TRADE" && self.state.perpetual != r["payload"].get("trade_evidence").is_some() {
             return Err(err("ACCOUNT_TRADE_EVIDENCE_PROFILE"));
         }
@@ -325,7 +349,7 @@ impl Manager {
                 Status::Conflict
             }));
         }
-        let admission = matches!(op, "RESERVE" | "CASH_CHANGE")
+        let admission = matches!(op, "RESERVE" | "CASH_CHANGE" | "SPOT_RESERVE")
             || (op == "MARGIN" && command["payload"]["command"]["action"] == "RESERVE");
         if admission {
             self.require_admission_capacity(&command)?;
@@ -434,6 +458,11 @@ impl Manager {
         if op != "TRADE" && op != "BROKER" && self.state.now.as_ref().is_some_and(|old| t < old) {
             return Err(err("ACCOUNT_TIME_REGRESSION"));
         }
+        if let Some(spot) = &mut self.state.spot {
+            spot.apply(op, p)?;
+            self.state.economic_version += 1;
+            return Ok(Status::Applied);
+        }
         match op {
             "MARGIN" => self.margin_effect(p)?,
             "RESERVE" => self.reserve(p)?,
@@ -534,33 +563,35 @@ impl Manager {
         let rebates = nonnegative(&p["rebates"], self.precision)?;
         let fee = &charges - &rebates;
         let realized = analytical(&p["realized_pnl_delta"])?;
-        let credit = match text(&p["side"])? {
-            "BUY" => {
-                if realized != Decimal::zero() {
-                    return Err(err("ACCOUNT_BUY_REALIZED_PNL"));
-                }
-                let principal = if self.config["account_type"] == "LINEAR_PERPETUAL" {
-                    Decimal::zero()
-                } else {
-                    notional.clone()
-                };
-                let debit = &principal + &fee;
-                self.consume(p, &(&principal + &charges))?;
-                self.state.cash -= &debit;
-                -debit
+        let credit = if self.state.perpetual {
+            if !p["reservation"].is_null() {
+                self.consume(p, &charges)?;
             }
-            "SELL" => {
-                if self.state.perpetual {
-                    return Err(err("ACCOUNT_PERPETUAL_OPEN_ONLY"));
+            let credit = &realized - &fee;
+            self.state.cash += &credit;
+            credit
+        } else {
+            match text(&p["side"])? {
+                "BUY" => {
+                    if realized != Decimal::zero() {
+                        return Err(err("ACCOUNT_BUY_REALIZED_PNL"));
+                    }
+                    let principal = notional.clone();
+                    let debit = &principal + &fee;
+                    self.consume(p, &(&principal + &charges))?;
+                    self.state.cash -= &debit;
+                    -debit
                 }
-                if !p["reservation"].is_null() {
-                    return Err(err("ACCOUNT_SELL_CASH_RESERVATION"));
+                "SELL" => {
+                    if !p["reservation"].is_null() {
+                        return Err(err("ACCOUNT_SELL_CASH_RESERVATION"));
+                    }
+                    let credit = &notional - &fee;
+                    self.state.cash += &credit;
+                    credit
                 }
-                let credit = &notional - &fee;
-                self.state.cash += &credit;
-                credit
+                _ => return Err(err("ACCOUNT_TRADE_SIDE")),
             }
-            _ => return Err(err("ACCOUNT_TRADE_SIDE")),
         };
         if !boolean(&p["cash_withdrawable"])? && credit > Decimal::zero() {
             self.state.receivables.insert(id(&p["trade"])?, credit);
@@ -608,12 +639,14 @@ impl Manager {
             &json!({"before":result["projection_before"],"after":result["projection_after"]}),
         )?;
         if self.state.perpetual {
-            if proof["command"]["action"] == "MARK_MAINTENANCE"
-                && self
-                    .state
-                    .margin
-                    .values()
-                    .all(|r| r.get("observation_gap").is_none())
+            if matches!(
+                proof["command"]["action"].as_str(),
+                Some("MARK_MAINTENANCE" | "RELEASE_OCCUPIED")
+            ) && self
+                .state
+                .margin
+                .values()
+                .all(|r| r.get("observation_gap").is_none())
             {
                 self.state.flags.remove("MAINTENANCE_UNAVAILABLE");
             }

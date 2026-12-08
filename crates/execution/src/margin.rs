@@ -43,11 +43,12 @@ impl Components {
         Ok(matches[0]["instruction"]["input"].clone())
     }
     fn compiled_margin(&self, input: &Value, command: &Value, action: &str) -> Result<(), Error> {
+        let relation = self.relation(input)?;
         if command["action"] != action
             || command["source_order"] != input["payload"]["order"]
             || command["source_ref"] != input["source_ref"]
             || command["time"] != input["time"]
-            || command["position_side"] != "LONG"
+            || command["position_side"] != relation["request"]["execution_intent"]["position_side"]
         {
             return Err(err("EXECUTION_MARGIN_SOURCE"));
         }
@@ -58,7 +59,6 @@ impl Components {
         if command["source_fingerprint"] != hash(&body) {
             return Err(err("EXECUTION_MARGIN_SOURCE_DIGEST"));
         }
-        let relation = self.relation(input)?;
         let scope = json!({"schema_version":1,"engine":input["engine"],"runtime":input["runtime"],"account":input["account"],"gateway":input["gateway"],"generation":input["generation"],"runtime_kind":input["runtime_kind"],"cluster":input["cluster"],"revision":input["revision"],"instrument":relation["instrument"],"request":relation["request"]["request_id"]["value"]});
         if command["scope"] != scope {
             return Err(err("EXECUTION_MARGIN_SCOPE"));
@@ -114,15 +114,14 @@ impl Components {
         self.compiled_margin(input, command, "RESERVE")?;
         let relation = self.relation(input)?;
         let request = &relation["request"];
-        if relation["side"] != "BUY"
+        if request["execution_intent"]["position_effect"] != "OPEN"
             || nonnegative(&command["quantity"])? != nonnegative(&request["quantity"]["value"])?
             || command["quantity_precision"] != request["quantity"]["precision"]
         {
             return Err(err("EXECUTION_MARGIN_ADMISSION_QUANTITY"));
         }
         let mut owner = self.margin_owner()?;
-        // This native Position consumer has one LONG/NETTING allocation. Separate margin
-        // modes cannot silently share that allocation; the library itself supports both.
+        // An active net allocation uses one explicitly bound collateral pool.
         for old in owner.snapshots() {
             if same_scope(&old, input, &relation)
                 && (nonnegative(&old["unfilled"])? > BigDecimal::zero()
@@ -138,7 +137,7 @@ impl Components {
     }
     fn margin_capital(&self, input: &Value) -> Result<(), Error> {
         let relation = self.relation(input)?;
-        if relation["side"] != "BUY" {
+        if relation["request"]["execution_intent"]["position_effect"] != "OPEN" {
             return Ok(());
         }
         let mut held = BigDecimal::zero();
@@ -165,7 +164,8 @@ impl Components {
         if trade["order"] != order {
             return Err(err("EXECUTION_MARGIN_TRADE_ORDER"));
         }
-        if relation["side"] == "BUY" {
+        let intent = &relation["request"]["execution_intent"];
+        if intent["position_effect"] == "OPEN" {
             let reservations: Vec<_> = owner
                 .snapshots()
                 .into_iter()
@@ -209,18 +209,41 @@ impl Components {
             }
             return Ok(());
         }
+        let effects = self.close_margin_effects(input, &mut owner)?;
+        if !effects.is_empty() {
+            for effect in &effects {
+                self.project_margin(input, effect)?;
+            }
+            Arc::make_mut(&mut self.meta)["margin_authority"] = owner.checkpoint();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close_margin_effects(
+        &self,
+        input: &Value,
+        owner: &mut onlyalpha_margin::Manager,
+    ) -> Result<Vec<onlyalpha_margin::Effect>, Error> {
+        let decl = declaration(input)?;
+        let relation = self.relation(input)?;
+        let intent = &relation["request"]["execution_intent"];
+        let trade = self.margin_trade(text(&input["payload"]["trade"])?)?;
+        if intent["position_effect"] != "CLOSE" || trade["order"] != input["payload"]["order"] {
+            return Err(err("EXECUTION_MARGIN_CLOSE_PROOF"));
+        }
         let mut eligible = vec![];
         for state in owner.snapshots() {
             if same_scope(&state, input, &relation)
+                && state["position_side"] == intent["position_side"]
                 && nonnegative(&state["open"])? > BigDecimal::zero()
-                && self.margin_position_matches(&owner, &state, &trade)?
+                && self.margin_position_matches(owner, &state, &trade)?
             {
                 eligible.push(state);
             }
         }
         if eligible.is_empty() {
             return if decl["kind"] == "NONE" {
-                Ok(())
+                Ok(Vec::new())
             } else {
                 Err(err("EXECUTION_MARGIN_CLOSE_PROOF"))
             };
@@ -234,13 +257,14 @@ impl Components {
             &["policy", "mode", "isolation", "position_side"],
         )?;
         if allocation["policy"] != "RESERVATION_ID_ASCENDING"
-            || allocation["position_side"] != "LONG"
+            || allocation["position_side"] != intent["position_side"]
             || eligible.iter().any(|s| {
                 s["mode"] != allocation["mode"] || s["isolation"] != allocation["isolation"]
             })
         {
             return Err(err("EXECUTION_MARGIN_CLOSE_ALLOCATION"));
         }
+        let mut effects = Vec::with_capacity(eligible.len());
         let mut remaining = nonnegative(&trade["quantity"])?;
         for state in eligible {
             if remaining == BigDecimal::zero() {
@@ -257,10 +281,13 @@ impl Components {
                 quote["amount"].clone(),
                 quote["maintenance"].clone(),
             );
-            self.consume_margin(input, &mut owner, &command)?;
+            effects.push(boundary(owner.apply(&command))?);
             remaining -= quantity;
         }
-        Ok(())
+        if !remaining.is_zero() {
+            return Err(err("EXECUTION_MARGIN_CLOSE_PROOF"));
+        }
+        Ok(effects)
     }
     fn margin_position_matches(
         &self,

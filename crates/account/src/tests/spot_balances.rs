@@ -1,0 +1,220 @@
+use crate::{Manager, Status};
+use serde_json::{Value, json};
+
+fn currency(code: &str) -> Value {
+    let precision = if code == "USDT" { 2 } else { 3 };
+    json!({"schema_version":1,"code":code,"precision":precision,"currency_type":"CRYPTO"})
+}
+
+fn amount(code: &str, value: &str) -> Value {
+    json!({"schema_version":1,"currency":currency(code),"amount":value})
+}
+
+fn config(usdt: &str) -> Value {
+    json!({
+        "schema_version":4,"engine":"e","runtime":"r","account":"a","gateway":"g",
+        "generation":"a".repeat(64),"account_type":"SPOT","currency":currency("USDT"),
+        "initial_cash":usdt,"position_configuration":"b".repeat(64),
+        "spot_balances":[amount("BTC","1.000"),amount("BNB","0.004"),amount("USDT",usdt)]
+    })
+}
+
+fn command(time: u64, op: &str, payload: Value) -> Value {
+    json!({
+        "schema_version":1,"engine":"e","runtime":"r","account":"a","gateway":"g",
+        "generation":"a".repeat(64),"command_id":format!("command-{time}"),
+        "cause":"d".repeat(64),"time":time,"op":op,"payload":payload
+    })
+}
+
+fn reserve(time: u64, order: &str, principal: Value, fees: Vec<Value>) -> Value {
+    command(
+        time,
+        "SPOT_RESERVE",
+        json!({"schema_version":1,"order":order,"principal":principal,"fees":fees}),
+    )
+}
+
+fn trade(time: u64, order: &str, debit: Value, credit: Value, fees: Value) -> Value {
+    command(
+        time,
+        "SPOT_TRADE",
+        json!({
+            "schema_version":1,"order":order,"trade":format!("fill-{time}"),
+            "debit":debit,"credit":credit,"fees":fees
+        }),
+    )
+}
+
+fn fee(code: &str, value: &str, from_credit: bool) -> Value {
+    json!({"amount":amount(code,value),"from_credit":from_credit})
+}
+
+fn release(time: u64, order: &str) -> Value {
+    command(
+        time,
+        "SPOT_RELEASE",
+        json!({"schema_version":1,"order":order}),
+    )
+}
+
+fn apply(manager: &mut Manager, command: &Value) {
+    assert_eq!(manager.apply(command).unwrap().status, Status::Applied);
+}
+
+fn assert_balance(account: &Manager, code: &str, total: &str, available: &str, frozen: &str) {
+    let state = account.snapshot();
+    assert_eq!(state["asset_balances"][code]["total"], total);
+    assert_eq!(state["asset_balances"][code]["available"], available);
+    assert_eq!(state["asset_balances"][code]["frozen"], frozen);
+}
+
+#[test]
+fn spot_quote_reservation_and_third_currency_fees_restore_exactly() {
+    let setup = config("100.00");
+    let mut account = Manager::new_checkpoint5(setup.clone()).unwrap();
+    apply(
+        &mut account,
+        &reserve(
+            1,
+            "buy",
+            amount("USDT", "100.00"),
+            vec![amount("BNB", "0.003")],
+        ),
+    );
+    assert_balance(&account, "USDT", "100.00", "0.00", "100.00");
+    assert_balance(&account, "BNB", "0.004", "0.001", "0.003");
+    let first = trade(
+        2,
+        "buy",
+        amount("USDT", "20.00"),
+        amount("BTC", "0.200"),
+        json!([fee("BNB", "0.001", false)]),
+    );
+    apply(&mut account, &first);
+    assert_eq!(account.apply(&first).unwrap().status, Status::Duplicate);
+    assert_balance(&account, "USDT", "80.00", "0.00", "80.00");
+    let second = trade(
+        3,
+        "buy",
+        amount("USDT", "36.00"),
+        amount("BTC", "0.300"),
+        json!([fee("BNB", "0.002", false)]),
+    );
+    apply(&mut account, &second);
+    assert_balance(&account, "USDT", "44.00", "0.00", "44.00");
+    apply(&mut account, &release(4, "buy"));
+    assert_balance(&account, "USDT", "44.00", "44.00", "0.00");
+    assert_balance(&account, "BTC", "1.500", "1.500", "0.000");
+    assert_balance(&account, "BNB", "0.001", "0.001", "0.000");
+
+    let (bytes, fingerprint) = account.checkpoint().unwrap();
+    let mut restored = Manager::new_checkpoint5(setup).unwrap();
+    restored.restore(&bytes, &fingerprint).unwrap();
+    assert_eq!(restored.state(), account.state());
+    assert_eq!(restored.apply(&second).unwrap().status, Status::Duplicate);
+}
+
+#[test]
+fn spot_reservation_is_atomic_across_assets_and_separates_its_quote_fee() {
+    let mut account = Manager::new_checkpoint5(config("100.00")).unwrap();
+    let before = account.state();
+    let principal_and_fee = reserve(
+        1,
+        "buy",
+        amount("USDT", "100.00"),
+        vec![amount("USDT", "0.10")],
+    );
+    assert!(account.apply(&principal_and_fee).is_err());
+    assert_eq!(account.state(), before);
+    let missing_third_currency = reserve(
+        1,
+        "buy",
+        amount("USDT", "100.00"),
+        vec![amount("BNB", "0.005")],
+    );
+    assert!(account.apply(&missing_third_currency).is_err());
+    assert_eq!(account.state(), before);
+
+    let mut account = Manager::new_checkpoint5(config("100.10")).unwrap();
+    apply(&mut account, &principal_and_fee);
+    assert!(
+        account
+            .apply(&reserve(2, "other", amount("USDT", "0.01"), vec![]))
+            .is_err()
+    );
+    let fill = trade(
+        3,
+        "buy",
+        amount("USDT", "100.00"),
+        amount("BTC", "1.000"),
+        json!([fee("USDT", "0.10", false)]),
+    );
+    apply(&mut account, &fill);
+    apply(&mut account, &release(4, "buy"));
+    assert_balance(&account, "USDT", "0.00", "0.00", "0.00");
+}
+
+#[test]
+fn spot_fee_from_fill_credit_cannot_debit_preexisting_assets() {
+    let mut account = Manager::new_checkpoint5(config("100.00")).unwrap();
+    apply(
+        &mut account,
+        &reserve(1, "buy", amount("USDT", "100.00"), vec![]),
+    );
+    let before = account.state();
+    let excess = trade(
+        2,
+        "buy",
+        amount("USDT", "56.00"),
+        amount("BTC", "0.500"),
+        json!([fee("BTC", "0.501", true)]),
+    );
+    assert!(account.apply(&excess).is_err());
+    assert_eq!(account.state(), before);
+    let fill = trade(
+        2,
+        "buy",
+        amount("USDT", "56.00"),
+        amount("BTC", "0.500"),
+        json!([fee("BTC", "0.005", true)]),
+    );
+    apply(&mut account, &fill);
+    apply(&mut account, &release(3, "buy"));
+    assert_balance(&account, "BTC", "1.495", "1.495", "0.000");
+}
+
+#[test]
+fn spot_selling_consumes_only_the_orders_reserved_base_amount() {
+    let mut account = Manager::new_checkpoint5(config("100.00")).unwrap();
+    apply(
+        &mut account,
+        &reserve(
+            1,
+            "sell",
+            amount("BTC", "0.500"),
+            vec![amount("BNB", "0.004")],
+        ),
+    );
+    let competing_fee = reserve(
+        2,
+        "other",
+        amount("USDT", "50.00"),
+        vec![amount("BNB", "0.001")],
+    );
+    assert!(account.apply(&competing_fee).is_err());
+    apply(
+        &mut account,
+        &trade(
+            3,
+            "sell",
+            amount("BTC", "0.200"),
+            amount("USDT", "22.00"),
+            json!([]),
+        ),
+    );
+    assert_balance(&account, "BTC", "0.800", "0.500", "0.300");
+    apply(&mut account, &release(4, "sell"));
+    assert_balance(&account, "BTC", "0.800", "0.800", "0.000");
+    assert_balance(&account, "USDT", "122.00", "122.00", "0.00");
+}

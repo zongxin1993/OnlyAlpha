@@ -13,15 +13,93 @@ use crate::{
     },
     numeric::{OnlyDecimal, only_add},
     time::{OnlyTimestamp, OnlyUtcDateTime},
-    trading::OnlyExecutionIntent,
+    trading::{OnlyExecutionIntent, OnlyPositionEffect, OnlyPositionMode, OnlyPositionSide},
     value::{OnlyMoney, OnlyPrice, OnlyQuantity},
 };
 use bigdecimal::num_bigint::BigInt;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 domain_model!(OnlyOrderRequest,OnlyOrderRequestInput,1,None,{
- request_id:OnlyOrderRequestId,instrument_id:OnlyInstrumentId,side:OnlyOrderSide,order_type:OnlyOrderType,quantity:OnlyQuantity,time_in_force:OnlyTimeInForce,account_id:Option<OnlyAccountId>,offset:OnlyOffset,price:Option<OnlyPrice>,stop_price:Option<OnlyPrice>,expire_time:Option<OnlyTimestamp>,tags:Vec<String>,metadata:BTreeMap<String,String>,execution_intent:Option<OnlyExecutionIntent>,
-},prepare=OnlyOrderRequest::prepare_fields);
+ request_id:OnlyOrderRequestId,instrument_id:OnlyInstrumentId,side:OnlyOrderSide,order_type:OnlyOrderType,quantity:Option<OnlyQuantity>,quote_budget:Option<OnlyMoney>,base_quantity_precision:Option<u8>,time_in_force:OnlyTimeInForce,account_id:Option<OnlyAccountId>,offset:OnlyOffset,price:Option<OnlyPrice>,stop_price:Option<OnlyPrice>,expire_time:Option<OnlyTimestamp>,tags:Vec<String>,metadata:BTreeMap<String,String>,execution_intent:Option<OnlyExecutionIntent>,
+},prepare=OnlyOrderRequest::prepare_fields,record_variant=(encode_order_amount,decode_order_amount));
+
+fn encode_order_amount(mut record: Value) -> Value {
+    let row = record.as_object_mut().expect("generated order record");
+    if row["quote_budget"].is_null() {
+        row.remove("quote_budget");
+        row.remove("base_quantity_precision");
+    } else {
+        let version = row["schema_version"]
+            .as_u64()
+            .expect("generated schema version");
+        row.insert("schema_version".into(), json!(version + 1));
+    }
+    record
+}
+
+fn decode_order_amount(raw: &Value, base_version: u64) -> Result<Value, OnlyDomainError> {
+    let mut record = raw.clone();
+    let row = record
+        .as_object_mut()
+        .ok_or_else(|| invalid("order record must be an object"))?;
+    match row.get("schema_version").and_then(Value::as_u64) {
+        Some(version) if version == base_version => {
+            if row.contains_key("quote_budget")
+                || row.contains_key("base_quantity_precision")
+                || row.get("quantity").is_none_or(Value::is_null)
+            {
+                return Err(invalid(
+                    "base order record must contain its base quantity only",
+                ));
+            }
+            row.insert("quote_budget".into(), Value::Null);
+            row.insert("base_quantity_precision".into(), Value::Null);
+        }
+        Some(version) if version == base_version + 1 => {
+            if !row.get("quantity").is_some_and(Value::is_null)
+                || row.get("quote_budget").is_none_or(Value::is_null)
+                || row
+                    .get("base_quantity_precision")
+                    .is_none_or(Value::is_null)
+            {
+                return Err(invalid(
+                    "quote order record must contain its quote budget only",
+                ));
+            }
+            row.insert("schema_version".into(), json!(base_version));
+        }
+        _ => return Err(invalid("unexpected order amount schema version")),
+    }
+    Ok(record)
+}
+
+fn validate_order_amount(
+    quantity: Option<&OnlyQuantity>,
+    budget: Option<&OnlyMoney>,
+    base_precision: Option<u8>,
+    order_type: OnlyOrderType,
+    intent: &OnlyExecutionIntent,
+) -> Result<(), OnlyDomainError> {
+    match (quantity, budget, base_precision) {
+        (Some(quantity), None, None) if !quantity.value().is_zero() => Ok(()),
+        (None, Some(budget), Some(0..=18))
+            if !budget.amount().is_zero()
+                && !budget.amount().is_negative()
+                && order_type == OnlyOrderType::Market
+                && intent.side() == OnlyOrderSide::Buy
+                && intent.position_effect() == OnlyPositionEffect::Open
+                && intent.position_side() == OnlyPositionSide::Long
+                && intent.position_mode() == OnlyPositionMode::Netting =>
+        {
+            Ok(())
+        }
+        _ => Err(invalid(
+            "order requires positive base quantity or a positive market buy quote budget",
+        )),
+    }
+}
+
 fn normalize_intent(
     intent: Option<OnlyExecutionIntent>,
     side: OnlyOrderSide,
@@ -50,9 +128,15 @@ impl OnlyOrderRequest {
         Ok(fields)
     }
     fn validate(&self) -> Result<(), OnlyDomainError> {
-        if self.quantity().value().is_zero() {
-            return Err(invalid("order quantity must be positive"));
-        }
+        validate_order_amount(
+            self.quantity().as_ref(),
+            self.quote_budget().as_ref(),
+            *self.base_quantity_precision(),
+            *self.order_type(),
+            self.execution_intent()
+                .as_ref()
+                .expect("prepared order intent"),
+        )?;
         match self.order_type() {
             OnlyOrderType::Limit => {
                 if self
@@ -82,6 +166,14 @@ impl OnlyOrderRequest {
     }
     pub fn limit_price(&self) -> &Option<OnlyPrice> {
         self.price()
+    }
+
+    pub fn fill_quantity_precision(&self) -> u8 {
+        self.quantity()
+            .as_ref()
+            .map(OnlyQuantity::precision)
+            .or(*self.base_quantity_precision())
+            .expect("validated order amount")
     }
 }
 domain_model!(OnlyCancelOrderRequest,OnlyCancelOrderRequestInput,1,None,{request_id:OnlyOrderRequestId,order_id:OnlyOrderId,reason:String,metadata:BTreeMap<String,String>},prepare=OnlyCancelOrderRequest::prepare_fields);
@@ -137,8 +229,8 @@ impl OnlyOrderFill {
     }
 }
 domain_model!(OnlyOrderSnapshot,OnlyOrderSnapshotInput,4,None,{
- order_id:OnlyOrderId,request_id:OnlyOrderRequestId,client_order_id:OnlyClientOrderId,venue_order_id:Option<OnlyVenueOrderId>,runtime_id:OnlyRuntimeId,cluster_id:OnlyClusterId,account_id:OnlyAccountId,instrument_id:OnlyInstrumentId,side:OnlyOrderSide,offset:OnlyOffset,order_type:OnlyOrderType,time_in_force:OnlyTimeInForce,quantity:OnlyQuantity,price:Option<OnlyPrice>,stop_price:Option<OnlyPrice>,expire_time:Option<OnlyTimestamp>,status:OnlyOrderStatus,filled_quantity:OnlyQuantity,remaining_quantity:OnlyQuantity,average_fill_price:Option<OnlyPrice>,created_at:OnlyTimestamp,updated_at:OnlyTimestamp,submitted_at:Option<OnlyTimestamp>,accepted_at:Option<OnlyTimestamp>,cancel_requested_at:Option<OnlyTimestamp>,cancelled_at:Option<OnlyTimestamp>,filled_at:Option<OnlyTimestamp>,rejected_at:Option<OnlyTimestamp>,expired_at:Option<OnlyTimestamp>,failed_at:Option<OnlyTimestamp>,version:BigInt,last_external_sequence:Option<BigInt>,rejection:Option<OnlyOrderRejection>,failure:Option<OnlyOrderFailure>,tags:Vec<String>,metadata:BTreeMap<String,String>,fill_count:BigInt,cumulative_price_quantity:OnlyDecimal,last_trade_id:Option<OnlyTradeId>,historical_fill_identity_missing:bool,fee_policy_binding:Option<OnlyOrderFeePolicyBinding>,fee_estimate:Option<OnlyOrderFeeEstimate>,funding_plan:Option<OnlyOrderFundingPlan>,execution_intent:Option<OnlyExecutionIntent>,
-},prepare=OnlyOrderSnapshot::prepare_fields);
+ order_id:OnlyOrderId,request_id:OnlyOrderRequestId,client_order_id:OnlyClientOrderId,venue_order_id:Option<OnlyVenueOrderId>,runtime_id:OnlyRuntimeId,cluster_id:OnlyClusterId,account_id:OnlyAccountId,instrument_id:OnlyInstrumentId,side:OnlyOrderSide,offset:OnlyOffset,order_type:OnlyOrderType,time_in_force:OnlyTimeInForce,quantity:Option<OnlyQuantity>,quote_budget:Option<OnlyMoney>,base_quantity_precision:Option<u8>,price:Option<OnlyPrice>,stop_price:Option<OnlyPrice>,expire_time:Option<OnlyTimestamp>,status:OnlyOrderStatus,filled_quantity:OnlyQuantity,remaining_quantity:Option<OnlyQuantity>,average_fill_price:Option<OnlyPrice>,created_at:OnlyTimestamp,updated_at:OnlyTimestamp,submitted_at:Option<OnlyTimestamp>,accepted_at:Option<OnlyTimestamp>,cancel_requested_at:Option<OnlyTimestamp>,cancelled_at:Option<OnlyTimestamp>,filled_at:Option<OnlyTimestamp>,rejected_at:Option<OnlyTimestamp>,expired_at:Option<OnlyTimestamp>,failed_at:Option<OnlyTimestamp>,version:BigInt,last_external_sequence:Option<BigInt>,rejection:Option<OnlyOrderRejection>,failure:Option<OnlyOrderFailure>,tags:Vec<String>,metadata:BTreeMap<String,String>,fill_count:BigInt,cumulative_price_quantity:OnlyDecimal,last_trade_id:Option<OnlyTradeId>,historical_fill_identity_missing:bool,fee_policy_binding:Option<OnlyOrderFeePolicyBinding>,fee_estimate:Option<OnlyOrderFeeEstimate>,funding_plan:Option<OnlyOrderFundingPlan>,execution_intent:Option<OnlyExecutionIntent>,
+},prepare=OnlyOrderSnapshot::prepare_fields,record_variant=(encode_order_amount,decode_order_amount));
 impl OnlyOrderSnapshot {
     fn prepare_fields(
         mut fields: OnlyOrderSnapshotInput,
@@ -152,16 +244,39 @@ impl OnlyOrderSnapshot {
     }
     fn validate(&self) -> Result<(), OnlyDomainError> {
         let f = &self.fields;
-        if f.quantity.value().is_zero() {
-            return Err(invalid("order snapshot quantity must be positive"));
-        }
+        validate_order_amount(
+            f.quantity.as_ref(),
+            f.quote_budget.as_ref(),
+            f.base_quantity_precision,
+            f.order_type,
+            f.execution_intent.as_ref().expect("prepared order intent"),
+        )?;
         if f.version < BigInt::from(1) {
             return Err(invalid("order snapshot version must be positive"));
         }
-        if *f.quantity.value() != only_add(f.filled_quantity.value(), f.remaining_quantity.value())?
-        {
-            return Err(invalid("order quantity authority is not conserved"));
-        }
+        let partial = match (&f.quantity, &f.remaining_quantity, &f.quote_budget) {
+            (Some(quantity), Some(remaining), None) => {
+                if *quantity.value() != only_add(f.filled_quantity.value(), remaining.value())? {
+                    return Err(invalid("order quantity authority is not conserved"));
+                }
+                !remaining.value().is_zero()
+            }
+            (None, None, Some(budget)) => {
+                if &f.cumulative_price_quantity > budget.amount()
+                    || Some(f.filled_quantity.precision()) != f.base_quantity_precision
+                {
+                    return Err(invalid(
+                        "filled amount exceeds or conflicts with quote budget",
+                    ));
+                }
+                &f.cumulative_price_quantity < budget.amount()
+            }
+            _ => {
+                return Err(invalid(
+                    "order remaining quantity conflicts with its amount unit",
+                ));
+            }
+        };
         if f.fill_count < BigInt::from(0) {
             return Err(invalid("fill_count cannot be negative"));
         }
@@ -184,16 +299,18 @@ impl OnlyOrderSnapshot {
             return Err(invalid("zero fills require empty price authority"));
         }
         if f.status == OnlyOrderStatus::PartiallyFilled
-            && (f.filled_quantity.value().is_zero()
-                || f.filled_quantity.value() >= f.quantity.value())
+            && (f.filled_quantity.value().is_zero() || !partial)
         {
             return Err(invalid(
                 "PARTIALLY_FILLED order requires a partial quantity",
             ));
         }
         if f.status == OnlyOrderStatus::Filled
-            && (f.filled_quantity != f.quantity
-                || !f.remaining_quantity.value().is_zero()
+            && (f.filled_quantity.value().is_zero()
+                || f.quantity
+                    .as_ref()
+                    .is_some_and(|quantity| quantity != &f.filled_quantity)
+                || (f.quantity.is_some() && partial)
                 || f.filled_at.is_none())
         {
             return Err(invalid(
@@ -243,6 +360,10 @@ impl OnlyOrderSnapshot {
         }
         Ok(())
     }
+
+    pub fn fill_quantity_precision(&self) -> u8 {
+        self.filled_quantity().precision()
+    }
 }
 domain_model!(OnlyTrade,OnlyTradeInput,1,None,{
  trade_id:OnlyTradeId,order_id:OnlyOrderId,account_id:OnlyAccountId,instrument_id:OnlyInstrumentId,side:OnlyOrderSide,offset:OnlyOffset,price:OnlyPrice,quantity:OnlyQuantity,commission:OnlyMoney,liquidity_side:OnlyLiquiditySide,executed_at:OnlyUtcDateTime,initialized_at:Option<OnlyUtcDateTime>,
@@ -272,3 +393,7 @@ impl OnlyTrade {
         self.initialized_at().unwrap_or(*self.executed_at())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/order_amount.rs"]
+mod order_amount_tests;

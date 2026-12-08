@@ -23,6 +23,10 @@ use super::portfolio::{
 };
 
 pub trait EconomicOwner {
+    fn prepare_market(&mut self, _: &MarketBar) -> Result<()> {
+        Ok(())
+    }
+
     fn portfolio_binding(&self) -> Option<&str> {
         None
     }
@@ -50,10 +54,24 @@ pub trait EconomicOwner {
     fn apply_original_venue(&mut self, observed: &ObservedFact) -> Result<()> {
         self.apply_venue(observed.fact())
     }
+
+    fn apply_finite_venue(
+        &mut self,
+        fact: &Fact,
+        _: &onlyalpha_broker::MemoryBroker,
+        _visible_ns: i64,
+    ) -> Result<()> {
+        self.apply_venue(fact)
+    }
 }
 
 pub trait FiniteEconomicOwner: EconomicOwner + onlyalpha_broker::FiniteRuntimeReader {
     fn configuration(&self) -> &crate::RunConfiguration;
+
+    /// Return the venue source fingerprint and the frozen market input fingerprint.
+    fn frozen_venue_binding(&self) -> Option<(&str, &str)> {
+        None
+    }
 }
 
 pub trait DurableEconomicOwner: EconomicOwner + RuntimeReader {
@@ -158,6 +176,16 @@ pub trait VenueFacts<O> {
     fn original_observation(&self, _: &Fact) -> Result<Option<ObservedFact>> {
         Ok(None)
     }
+
+    /// The original journal and the venue clock at which the observation is visible.
+    fn finite_broker(&self) -> Option<(&onlyalpha_broker::MemoryBroker, i64)> {
+        None
+    }
+
+    /// Retain the unacknowledged fact for a later attempt after its original evidence advances.
+    fn defer_reconciling_fact(&mut self, _: &Fact) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 fn apply_observation<O: EconomicOwner, V: VenueFacts<O>>(
@@ -165,6 +193,9 @@ fn apply_observation<O: EconomicOwner, V: VenueFacts<O>>(
     venue: &V,
     fact: &Fact,
 ) -> Result<()> {
+    if let Some((broker, visible_ns)) = venue.finite_broker() {
+        return owner.apply_finite_venue(fact, broker, visible_ns);
+    }
     if let Some(observed) = venue.original_observation(fact)? {
         if observed.fact() != fact {
             return Err(error("TRADING_VENUE_PROVENANCE"));
@@ -204,6 +235,11 @@ pub trait BacktestVenue<O>: VirtualVenue<O> {
         configuration: &crate::RunConfiguration,
         panel: &crate::ResearchPanel,
     ) -> Result<()>;
+
+    /// Return the checked venue source fingerprint and the frozen market input fingerprint.
+    fn frozen_venue_binding(&self) -> Option<(&str, &str)> {
+        None
+    }
 }
 
 pub trait AuthorizedLiveGateway<O>: VenueFacts<O> {
@@ -330,7 +366,12 @@ fn observe<O: EconomicOwner, V: VenueFacts<O>>(
     if venue.stage(fact)? == ObservationState::Acknowledged {
         return Ok(());
     }
-    apply(owner, venue, fact)?;
+    if let Err(failure) = apply(owner, venue, fact) {
+        if failure.0 == "EXECUTION_SPOT_RECONCILING" && venue.defer_reconciling_fact(fact)? {
+            return Ok(());
+        }
+        return Err(failure);
+    }
     venue.acknowledge(owner, fact)
 }
 
@@ -394,7 +435,8 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
         &self.venue
     }
     pub fn prepare_market(&mut self, market: &MarketBar) -> Result<()> {
-        self.venue.prepare_market(market)
+        self.venue.prepare_market(market)?;
+        self.owner.prepare_market(market)
     }
     pub fn pending_venue(&mut self) -> Result<Option<Fact>> {
         self.venue.pending_venue()

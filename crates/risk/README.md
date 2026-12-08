@@ -18,6 +18,8 @@
 
 Manager::new / apply 接收配置与规范输入，返回带 Status 的 Outcome；state / snapshot 及预留相关方法提供可核对投影。Error / digest 用于失败与摘要，具体恢复方法由 Manager 暴露。
 
+现金现货的报价币市价买入用已知报价币本金做名义额和现金风险检查，委托的基础币数量为未知。启用强制数量上限且无法证明满足上限时拒绝准入。成交按实际数量和名义额消耗预留，终态证明由 Execution 提供。见[风险规则](src/pipeline.rs)和[预留](src/reservation.rs)。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust

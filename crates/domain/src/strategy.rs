@@ -7,6 +7,7 @@ use crate::{
     identifiers::OnlyInstrumentId,
     numeric::OnlyDecimal,
     time::OnlyTimestamp,
+    value::OnlyMoney,
 };
 
 /// 策略在当前事件上读到的已绑定因子值；`None` 表示该点缺失，不当作零。
@@ -131,17 +132,23 @@ impl ReadonlyAccountState {
 
 /// 规范化下单意图：策略唯一被允许产出的操作，尚未经过风控、准入或执行。
 ///
-/// 数量必须为正；限价类订单必须携带正限价，市价类订单不得携带限价；
-/// 每条意图都必须写明理由码，便于审计归因。
+/// 基础币数量或报价币本金上限必须为正。限价委托需要正限价，每条意图需要理由码。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderIntent {
     instrument: OnlyInstrumentId,
     side: OnlyOrderSide,
     order_type: OnlyOrderType,
-    quantity: OnlyDecimal,
+    amount: OrderIntentAmount,
     limit_price: Option<OnlyDecimal>,
     time_in_force: OnlyTimeInForce,
     reason_code: String,
+}
+
+/// 策略申请的金额单位。报价币本金由币种和金额共同确定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderIntentAmount {
+    BaseQuantity(OnlyDecimal),
+    QuoteBudget(OnlyMoney),
 }
 
 impl OrderIntent {
@@ -158,11 +165,7 @@ impl OrderIntent {
         if quantity.is_negative() || quantity.is_zero() {
             return Err(invalid("order intent quantity must be positive"));
         }
-        if reason_code.trim().is_empty() || reason_code.chars().count() > 128 {
-            return Err(invalid(
-                "order intent requires a reason code of 1..128 characters",
-            ));
-        }
+        Self::validate_reason(reason_code)?;
         let priced = matches!(
             order_type,
             OnlyOrderType::Limit
@@ -188,11 +191,42 @@ impl OrderIntent {
             instrument,
             side,
             order_type,
-            quantity,
+            amount: OrderIntentAmount::BaseQuantity(quantity),
             limit_price,
             time_in_force,
             reason_code: reason_code.to_owned(),
         })
+    }
+
+    /// 以指定报价币本金为上限提交市价买入意图。
+    pub fn quote_market_buy(
+        instrument: OnlyInstrumentId,
+        budget: OnlyMoney,
+        time_in_force: OnlyTimeInForce,
+        reason_code: &str,
+    ) -> Result<Self, OnlyDomainError> {
+        if budget.amount().is_zero() || budget.amount().is_negative() {
+            return Err(invalid("order intent quote budget must be positive"));
+        }
+        Self::validate_reason(reason_code)?;
+        Ok(Self {
+            instrument,
+            side: OnlyOrderSide::Buy,
+            order_type: OnlyOrderType::Market,
+            amount: OrderIntentAmount::QuoteBudget(budget),
+            limit_price: None,
+            time_in_force,
+            reason_code: reason_code.to_owned(),
+        })
+    }
+
+    fn validate_reason(reason_code: &str) -> Result<(), OnlyDomainError> {
+        if reason_code.trim().is_empty() || reason_code.chars().count() > 128 {
+            return Err(invalid(
+                "order intent requires a reason code of 1..128 characters",
+            ));
+        }
+        Ok(())
     }
 
     pub fn instrument(&self) -> &OnlyInstrumentId {
@@ -207,8 +241,22 @@ impl OrderIntent {
         self.order_type
     }
 
-    pub fn quantity(&self) -> &OnlyDecimal {
-        &self.quantity
+    pub fn amount(&self) -> &OrderIntentAmount {
+        &self.amount
+    }
+
+    pub fn quantity(&self) -> Option<&OnlyDecimal> {
+        match self.amount() {
+            OrderIntentAmount::BaseQuantity(quantity) => Some(quantity),
+            OrderIntentAmount::QuoteBudget(_) => None,
+        }
+    }
+
+    pub fn quote_budget(&self) -> Option<&OnlyMoney> {
+        match self.amount() {
+            OrderIntentAmount::QuoteBudget(budget) => Some(budget),
+            OrderIntentAmount::BaseQuantity(_) => None,
+        }
     }
 
     pub fn limit_price(&self) -> Option<&OnlyDecimal> {
@@ -223,3 +271,7 @@ impl OrderIntent {
         &self.reason_code
     }
 }
+
+#[cfg(test)]
+#[path = "tests/strategy_order_intent.rs"]
+mod strategy_order_intent_tests;

@@ -87,6 +87,7 @@ impl AdmissionPreview {
             // 来源内容或配置变化，即使新输入 scope 无效也不保留旧基线。
             self.baseline = None;
         }
+        Components::require_store_profile(configuration)?;
         if input["op"] != "ADMIT" || checkpoint["config"] != *configuration {
             return Err(err("EXECUTION_ADMISSION_PREVIEW_SCOPE"));
         }
@@ -211,6 +212,9 @@ impl Components {
         Ok(n)
     }
     fn validate_cash_broker_record(&self, input: &Value, record: &Value) -> Result<(), Error> {
+        if self.config["schema_version"] == 4 {
+            return crate::spot::validate_observation(input, record);
+        }
         let fact = boundary(onlyalpha_broker::Fact::decode(record))?;
         let p = &input["payload"];
         if self.config["schema_version"] == 3
@@ -262,11 +266,14 @@ impl Components {
         }
     }
     pub fn prepare<S: crate::Store>(&self, store: &S, input: &Value) -> Result<Prepared, Error> {
+        Self::require_store_profile(&self.config)?;
         self.require_original_evidence(input)?;
         self.prepare_input(store, input)
     }
     pub(crate) fn require_original_evidence(&self, input: &Value) -> Result<(), Error> {
         if input.get("broker_record").is_some()
+            || (self.config["schema_version"] == 4
+                && matches!(input["op"].as_str(), Some("ACCEPT" | "FILL" | "TERMINAL")))
             || (self.config["schema_version"] == 3
                 && matches!(
                     input["op"].as_str(),
@@ -372,7 +379,13 @@ impl Components {
         c["day_index"] = input["day_index"].clone();
         c
     }
-    fn risk_command(&self, input: &Value, op: &str, payload: Value, suffix: u64) -> Value {
+    pub(crate) fn risk_command(
+        &self,
+        input: &Value,
+        op: &str,
+        payload: Value,
+        suffix: u64,
+    ) -> Value {
         let mut c = self.ledger_command(input, op, payload, suffix);
         for f in ["trading_day", "day_index"] {
             c.as_object_mut().expect("object").remove(f);
@@ -385,7 +398,7 @@ impl Components {
         c["causal"] = cause;
         c
     }
-    fn order_local(&self, input: &Value, op: &str, order: &str) -> Value {
+    pub(crate) fn order_local(&self, input: &Value, op: &str, order: &str) -> Value {
         json!({"schema_version":1,"op":op,"cluster_id":input["cluster"],"order_id":order,"at":input["time"]})
     }
     fn order_creation(input: &Value) -> Value {
@@ -438,11 +451,21 @@ impl Components {
         order: &str,
         broker: &Value,
     ) -> Result<Value, Error> {
+        let command = self.native_order_fact_command(input, order, broker)?;
+        self.order_apply(&command)
+    }
+
+    pub(crate) fn native_order_fact_command(
+        &self,
+        input: &Value,
+        order: &str,
+        broker: &Value,
+    ) -> Result<Value, Error> {
         let kind = text(&broker["kind"])?;
         let op = match kind {
             "ACCEPTED" => "ACCEPT",
             "TRADE" => "FILL",
-            "REJECTED" | "EXPIRED" | "CANCELLED" => kind,
+            "REJECTED" | "EXPIRED" | "CANCELLED" | "FILLED" => kind,
             _ => return Err(err("EXECUTION_BROKER_KIND")),
         };
         let payload = &broker["payload"];
@@ -450,7 +473,18 @@ impl Components {
         command["at"] = broker["ts_init"].clone();
         command["event_at"] = broker["ts_event"].clone();
         command["event_id"] = broker["update_id"].clone();
-        command["sequence"] = broker["source_sequence"].clone();
+        // Cumulative terminal observations can arrive before an included fill.
+        // The execution owner checks the complete trade prefix before applying
+        // closure. Keep the original observation in the execution record and
+        // preserve the order's latest external sequence when folding closure.
+        command["sequence"] = if matches!(op, "CANCELLED" | "EXPIRED" | "FILLED")
+            && payload["filled"].is_string()
+            && matches!(self.config["schema_version"].as_u64(), Some(3 | 4))
+        {
+            Value::Null
+        } else {
+            broker["source_sequence"].clone()
+        };
         match op {
             "ACCEPT" => command["venue_order_id"] = payload["venue"].clone(),
             "REJECTED" => command["rejection"] = external_rejection(broker),
@@ -462,9 +496,9 @@ impl Components {
             }
             _ => {}
         }
-        self.order_apply(&command)
+        Ok(command)
     }
-    fn order_apply(&mut self, c: &Value) -> Result<Value, Error> {
+    pub(crate) fn order_apply(&mut self, c: &Value) -> Result<Value, Error> {
         let o = boundary(Arc::make_mut(&mut self.order).apply(c))?;
         if o.result != onlyalpha_order::ApplyResult::Applied {
             return Err(err("EXECUTION_ORDER_NOT_APPLIED"));
@@ -542,6 +576,7 @@ impl Components {
                 .unwrap_or(&payload["broker"]["record"]);
             let fill = &broker["payload"]["fill"];
             trade["schema_version"] = json!(3);
+            trade["position_side"] = request["execution_intent"]["position_side"].clone();
             trade["trade"] = fill["trade_id"]["value"].clone();
             trade["venue_trade"] = fill["venue_trade_id"]["value"].clone();
             trade["price"] = fill["price"]["value"].clone();
@@ -557,7 +592,7 @@ impl Components {
         }
         Ok(command)
     }
-    fn risk_apply(&mut self, c: &Value) -> Result<Option<Value>, Error> {
+    pub(crate) fn risk_apply(&mut self, c: &Value) -> Result<Option<Value>, Error> {
         let o = boundary(Arc::make_mut(&mut self.risk).apply(c))?;
         if o.status != onlyalpha_risk::Status::Applied {
             return Err(err("EXECUTION_RISK_NOT_APPLIED"));
@@ -713,11 +748,15 @@ impl Components {
         let r = &p["request"];
         let request = checked_admission_request(r)?;
         let side = text(&r["side"])?;
-        let buy = side == "BUY";
-        if buy {
+        let perpetual = self.config["schema_version"] == 3;
+        let intent = &r["execution_intent"];
+        let opening = intent["position_effect"] == "OPEN";
+        if opening {
             boundary(self.position.admit_new_risk())?;
         }
-        validate_admission_intent(r, side)?;
+        if !perpetual {
+            validate_admission_intent(r, side)?;
+        }
         let is_market = r["order_type"] == "MARKET";
         let cluster = text(&input["cluster"])?;
         let inst = request.instrument_id().to_string();
@@ -781,7 +820,7 @@ impl Components {
             }
         }
         let cash_requirement = nonnegative(&funding["principal_reservation"]["amount"])?;
-        if (buy && self.config["schema_version"] != 3 && cash_requirement < dec(&json!(amount))?)
+        if (opening && !perpetual && cash_requirement < dec(&json!(amount))?)
             || fee < nonnegative(&funding["fee_reservation"]["amount"])?
             || fee < nonnegative(&contract["estimate"]["reservation_charge"]["amount"])?
         {
@@ -822,12 +861,12 @@ impl Components {
             }
             activated = Some(ledger);
         }
-        let risk_cash = if self.config["schema_version"] == 3 {
+        let risk_cash = if perpetual && opening {
             nonnegative(&p["collateral"]["instruction"]["amount"])?
         } else {
             cash_requirement.clone()
         };
-        let mut req = json!({"schema_version":1,"request_id":r["request_id"]["value"],"instrument":inst,"side":side,"effect":if buy{"OPEN"}else{"CLOSE"},"position_side":"LONG","position_mode":"NETTING","order_type":r["order_type"],"quantity":quantity.to_plain_string(),"price":if is_market{Value::Null}else{json!(price.to_plain_string())},"notional":amount,"fee":money(&fee,self.precision)?,"cash_requirement":if buy{money(&risk_cash,self.precision)?}else{money(&BigDecimal::zero(),self.precision)?}});
+        let mut req = json!({"schema_version":1,"request_id":r["request_id"]["value"],"instrument":inst,"side":side,"effect":intent["position_effect"],"position_side":intent["position_side"],"position_mode":intent["position_mode"],"order_type":r["order_type"],"quantity":quantity.to_plain_string(),"price":if is_market{Value::Null}else{json!(price.to_plain_string())},"notional":amount,"fee":money(&fee,self.precision)?,"cash_requirement":if opening{money(&risk_cash,self.precision)?}else{money(&BigDecimal::zero(),self.precision)?}});
         for f in ["quantity", "price", "notional", "fee", "cash_requirement"] {
             if !req[f].is_null() {
                 req[f] = json!(dec(&req[f])?.normalized().to_plain_string());
@@ -843,10 +882,23 @@ impl Components {
                 .unwrap_or(self.ledger.as_ref())
                 .snapshot(cluster),
         )?;
-        let (aq, cq) = if buy {
+        let (aq, cq) = if opening {
             ("0".to_owned(), "0".to_owned())
         } else {
-            let a = boundary(self.position.account(&inst))?;
+            let a = match self.position.account(&inst) {
+                Ok(position) => position,
+                Err(error) if perpetual && error.0 == "POSITION_NOT_FOUND" => {
+                    return Err(err("EXECUTION_RISK_DENIED"));
+                }
+                Err(error) => return Err(Error(error.0)),
+            };
+            if perpetual
+                && (dec(&a["quantity"])?.is_zero()
+                    || a["position_side"].as_str().unwrap_or("LONG")
+                        != text(&intent["position_side"])?)
+            {
+                return Err(err("EXECUTION_RISK_DENIED"));
+            }
             let c = boundary(self.position.cluster(cluster, &inst))?;
             let state = self.position.state();
             let reservations = state["reservations"]
@@ -870,7 +922,7 @@ impl Components {
         } else {
             "cash"
         };
-        let views = json!({"schema_version":1,"account":envelope("ACCOUNT",json!({"schema_version":1,"status":account["status"],"cash":account[cash_field]})),"ledger":envelope("LEDGER",json!({"schema_version":1,"status":ledger["status"],"cash":ledger[cash_field]})),"position":envelope("POSITION",json!({"schema_version":1,"account_available":aq,"allocation_available":cq,"position_side":"LONG","position_mode":"NETTING"})),"market":envelope("MARKET",json!({"schema_version":1,"request_digest":hash(&req),"verdict":"ACCEPT","code":"OK"}))});
+        let views = json!({"schema_version":1,"account":envelope("ACCOUNT",json!({"schema_version":1,"status":account["status"],"cash":account[cash_field]})),"ledger":envelope("LEDGER",json!({"schema_version":1,"status":ledger["status"],"cash":ledger[cash_field]})),"position":envelope("POSITION",json!({"schema_version":1,"account_available":aq,"allocation_available":cq,"position_side":intent["position_side"],"position_mode":intent["position_mode"]})),"market":envelope("MARKET",json!({"schema_version":1,"request_digest":hash(&req),"verdict":"ACCEPT","code":"OK"}))});
         let mut risk = self.risk.as_ref().clone();
         let evaluated = boundary(risk.apply(&self.risk_command(
             input,
@@ -888,7 +940,7 @@ impl Components {
             return Err(err("EXECUTION_RISK_DENIED"));
         }
         let reserve = json!({"schema_version":1,"reservation":order,"order":order,"amount":money(&(&cash_requirement+&fee),self.precision)?});
-        if buy
+        if opening
             && let Err(error) = self.account.check_new_reservation_capacity(&self.command(
                 input,
                 "RESERVE",
@@ -924,7 +976,7 @@ impl Components {
         self.create_order(input, order)?;
         self.bind_order_fee(input, order, &p["fee_contract"])?;
 
-        if buy {
+        if opening {
             // Only this actual new-risk RESERVE can produce the distinct
             // Execution rejection. Source/restore/codec errors retain their codes.
             // A capacity error after the exact preflight is unexpected and
@@ -941,7 +993,7 @@ impl Components {
             2,
         ))?;
         self.begin_order_submission(input, order)?;
-        if buy {
+        if opening {
             let stage = json!({"schema_version":1,"reservation":order,"stage":"SENT_TO_BROKER"});
             self.account_apply(&self.command(input, "STAGE", stage.clone(), 3))?;
             self.ledger_apply(&self.ledger_command(input, "STAGE", stage, 3))?;
@@ -985,7 +1037,7 @@ impl Components {
             return Ok(());
         }
         let stage = "SUBMIT_UNKNOWN";
-        if r["side"] == "BUY" {
+        if r["request"]["execution_intent"]["position_effect"] == "OPEN" {
             let payload = json!({"schema_version":1,"reservation":order,"stage":stage});
             self.account_apply(&self.command(input, "STAGE", payload.clone(), 0))?;
             self.ledger_apply(&self.ledger_command(input, "STAGE", payload, 0))?;
@@ -1024,7 +1076,7 @@ impl Components {
         Self::require_fill_model_source(&relation["settlement_fill_contract"], input)?;
         let order = id(&p["order"])?;
         self.apply_spot_order_accept(input, order)?;
-        if relation["side"] == "BUY" {
+        if relation["request"]["execution_intent"]["position_effect"] == "OPEN" {
             let payload =
                 json!({"schema_version":1,"reservation":order,"stage":"BROKER_ACKNOWLEDGED"});
             self.account_apply(&self.command(input, "STAGE", payload.clone(), 0))?;
@@ -1057,7 +1109,7 @@ impl Components {
         let relation = self.relation(input)?;
         let order = id(&p["order"])?;
         self.apply_order_cancel(input)?;
-        if relation["side"] == "BUY" {
+        if relation["request"]["execution_intent"]["position_effect"] == "OPEN" {
             let payload =
                 json!({"schema_version":1,"reservation":order,"stage":"CANCEL_REQUESTED"});
             self.account_apply(&self.command(input, "STAGE", payload.clone(), 0))?;
@@ -1258,7 +1310,11 @@ impl Components {
         }
         if settlement["model"]
             != if perpetual {
-                "LINEAR_PERPETUAL_OPEN"
+                if relation["request"]["execution_intent"]["position_effect"] == "OPEN" {
+                    "LINEAR_PERPETUAL_OPEN"
+                } else {
+                    "LINEAR_PERPETUAL_CLOSE"
+                }
             } else {
                 "CASH_SETTLEMENT"
             }
@@ -1313,7 +1369,7 @@ impl Components {
         Arc::make_mut(&mut self.meta)["fee_authority"] = fee_owner.checkpoint();
         let price = nonnegative(&p["price"])?;
         let qty = nonnegative(&p["quantity"])?;
-        let buy = relation["side"] == "BUY";
+        let opening = relation["request"]["execution_intent"]["position_effect"] == "OPEN";
         validate_fill_price(&relation["request"], &price, &qty)?;
         let multiplier = self.contract_multiplier()?;
         let notional = &price * &qty * &multiplier;
@@ -1369,7 +1425,12 @@ impl Components {
             let snapshot = &book["snapshot"];
             let owner = text(&book["cluster"])?;
             let mark = exact(&self.meta["marks"][owner][instrument])?;
-            let gross = exact(&snapshot["quantity"])? * mark * &multiplier;
+            let mut gross = exact(&snapshot["quantity"])? * mark * &multiplier;
+            let mut cost = exact(&snapshot["cost"])? * &multiplier;
+            if snapshot["position_side"] == "SHORT" {
+                gross = -gross;
+                cost = -cost;
+            }
             new_market += if perpetual {
                 gross
             } else {
@@ -1378,7 +1439,7 @@ impl Components {
                     bigdecimal::RoundingMode::HalfEven,
                 )
             };
-            total_cost += exact(&snapshot["cost"])? * &multiplier;
+            total_cost += cost;
         }
         let old_market = dec(&before_account["market_value"])?;
         let unrealized = &new_market - total_cost;
@@ -1392,7 +1453,7 @@ impl Components {
         } - old_market;
         let ledger_before = allocation_before(before_alloc.as_ref(), self.precision)?;
         let ledger_after = allocation_witness(&allocation, self.precision)?;
-        let ledger_trade = self.ledger_command(input,"TRADE",json!({"schema_version":1,"trade":p["trade"],"execution":format!("ETX-{}",super::perpetual::cause(input)),"venue_trade":p["venue_trade"],"order":order,"fee_instruction":fee["instruction"],"source_sequence":input["runtime_sequence"],"side":relation["side"],"instrument":inst,"notional":notional_s,"charges":charges,"rebates":rebates,"reservation":if buy{json!(order)}else{Value::Null},"terminal_fill":terminal,"before":ledger_before,"after":ledger_after,"allocation_evidence":hash(&allocation),"mark":valuation["mark"],"multiplier":multiplier.normalized().to_plain_string()}),0);
+        let ledger_trade = self.ledger_command(input,"TRADE",json!({"schema_version":1,"trade":p["trade"],"execution":format!("ETX-{}",super::perpetual::cause(input)),"venue_trade":p["venue_trade"],"order":order,"fee_instruction":fee["instruction"],"source_sequence":input["runtime_sequence"],"side":relation["side"],"instrument":inst,"notional":notional_s,"charges":charges,"rebates":rebates,"reservation":if opening{json!(order)}else{Value::Null},"terminal_fill":terminal,"before":ledger_before,"after":ledger_after,"allocation_evidence":hash(&allocation),"mark":valuation["mark"],"multiplier":multiplier.normalized().to_plain_string()}),0);
         if let Some(original) = &original_trade {
             if boundary(
                 Arc::make_mut(&mut self.ledger).apply_position_trade(&ledger_trade, original),
@@ -1414,7 +1475,7 @@ impl Components {
             rounding_adjustment +=
                 exact(&boundary(self.ledger.snapshot(cluster))?["realized_rounding_adjustment"])?;
         }
-        let account_trade = self.command(input,"TRADE",json!({"schema_version":1,"trade":p["trade"],"execution":format!("ETX-{}",super::perpetual::cause(input)),"venue_trade":p["venue_trade"],"order":order,"sequence":input["runtime_sequence"],"side":relation["side"],"notional":notional_s,"fee_instruction":fee["instruction"],"charges":charges,"rebates":rebates,"realized_pnl_delta":exact_record(&rd,self.precision),"position_evidence":hash(&pos),"market_value_delta":money(&account_market_delta,self.precision)?,"unrealized_pnl":exact_record(&unrealized,self.precision),"realized_rounding_adjustment":exact_record(&rounding_adjustment,self.precision),"reservation":if buy{json!(order)}else{Value::Null},"terminal_fill":terminal,"cash_withdrawable":cash_withdrawable}),0);
+        let account_trade = self.command(input,"TRADE",json!({"schema_version":1,"trade":p["trade"],"execution":format!("ETX-{}",super::perpetual::cause(input)),"venue_trade":p["venue_trade"],"order":order,"sequence":input["runtime_sequence"],"side":relation["side"],"notional":notional_s,"fee_instruction":fee["instruction"],"charges":charges,"rebates":rebates,"realized_pnl_delta":exact_record(&rd,self.precision),"position_evidence":hash(&pos),"market_value_delta":money(&account_market_delta,self.precision)?,"unrealized_pnl":exact_record(&unrealized,self.precision),"realized_rounding_adjustment":exact_record(&rounding_adjustment,self.precision),"reservation":if opening{json!(order)}else{Value::Null},"terminal_fill":terminal,"cash_withdrawable":cash_withdrawable}),0);
         if let Some(original) = &original_trade {
             if boundary(
                 Arc::make_mut(&mut self.account).apply_position_trade(&account_trade, original),
@@ -1430,7 +1491,7 @@ impl Components {
         let instruction = self.settlement_instruction(
             input,
             &position_command["payload"],
-            &json!({"notional":notional_s,"rebates":rebates}),
+            &json!({"notional":notional_s,"rebates":rebates,"realized_pnl_delta":money(&rd,self.precision)?}),
             &pos,
             &allocation,
         )?;
@@ -1468,7 +1529,7 @@ impl Components {
         let order = text(&p["order"])?;
         let outcome = text(&p["outcome"])?;
         self.apply_order_terminal(input, order)?;
-        if relation["side"] == "BUY" {
+        if relation["request"]["execution_intent"]["position_effect"] == "OPEN" {
             let payload = json!({"schema_version":1,"reservation":order,"outcome":outcome});
             self.account_apply(&self.command(input, "RELEASE", payload.clone(), 0))?;
             self.ledger_apply(&self.ledger_command(input, "RELEASE", payload, 0))?;
@@ -1536,9 +1597,16 @@ impl Components {
         allocation: &Value,
     ) -> Result<onlyalpha_settlement::Instruction, Error> {
         let settlement = &input["payload"]["settlement"];
-        boundary(onlyalpha_settlement::compile(
-            json!({"schema_version":if self.config["schema_version"] == 3 {2}else{1},"scope":settlement["scope"],"order":trade["order"],"trade":trade["trade"],"currency":self.config["currency"],"side":trade["side"],"quantity":trade["quantity"],"gross_notional":economics["notional"],"charges":trade["fee"],"rebates":economics["rebates"],"trading_day":input["trading_day"],"time":input["time"],"calendar":settlement["calendar"],"policy":settlement["policy"],"position":position["id"],"position_cycle":position["cycle"],"allocation":allocation["id"],"allocation_cycle":allocation["cycle"],"provenance":{"reference":settlement["source_ref"],"fingerprint":settlement["source_digest"],"instruction":settlement["instruction"]}}),
-        ))
+        let version = match settlement["model"].as_str() {
+            Some("LINEAR_PERPETUAL_OPEN") => 2,
+            Some("LINEAR_PERPETUAL_CLOSE") => 4,
+            _ => 1,
+        };
+        let mut record = json!({"schema_version":version,"scope":settlement["scope"],"order":trade["order"],"trade":trade["trade"],"currency":self.config["currency"],"side":trade["side"],"quantity":trade["quantity"],"gross_notional":economics["notional"],"charges":trade["fee"],"rebates":economics["rebates"],"trading_day":input["trading_day"],"time":input["time"],"calendar":settlement["calendar"],"policy":settlement["policy"],"position":position["id"],"position_cycle":position["cycle"],"allocation":allocation["id"],"allocation_cycle":allocation["cycle"],"provenance":{"reference":settlement["source_ref"],"fingerprint":settlement["source_digest"],"instruction":settlement["instruction"]}});
+        if version == 4 {
+            record["realized_pnl_delta"] = economics["realized_pnl_delta"].clone();
+        }
+        boundary(onlyalpha_settlement::compile(record))
     }
     pub(crate) fn settlement_owner(&self) -> Result<onlyalpha_settlement::Authority, Error> {
         let mut owner = boundary(onlyalpha_settlement::Authority::new(
@@ -1628,9 +1696,11 @@ pub(crate) fn allocation_before(allocation: Option<&Value>, precision: u8) -> Re
 }
 
 pub(crate) fn allocation_witness(a: &Value, p: u8) -> Result<Value, Error> {
-    Ok(
-        json!({"schema_version":1,"identity":a["id"],"cycle":a["cycle"],"realized_exact":exact_record(&exact(&a["realized_exact"])?,p),"quantity":a["quantity"],"cost":exact_record(&exact(&a["cost"])?,p),"realized":exact_record(&exact(&a["realized_pnl"])?,p),"version":a["version"]}),
-    )
+    let mut witness = json!({"schema_version":1,"identity":a["id"],"cycle":a["cycle"],"realized_exact":exact_record(&exact(&a["realized_exact"])?,p),"quantity":a["quantity"],"cost":exact_record(&exact(&a["cost"])?,p),"realized":exact_record(&exact(&a["realized_pnl"])?,p),"version":a["version"]});
+    if a["position_side"] == "SHORT" {
+        witness["position_side"] = json!("SHORT");
+    }
+    Ok(witness)
 }
 
 #[cfg(test)]

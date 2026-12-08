@@ -1347,6 +1347,10 @@ fn project_command(command: &BrokerCommand) -> Result<wit::Command> {
                 .execution_intent()
                 .as_ref()
                 .ok_or_else(|| failure("WASM_BROKER_COMMAND"))?;
+            let quantity = row
+                .quantity()
+                .as_ref()
+                .ok_or_else(|| failure("WASM_BROKER_QUOTE_BUDGET_UNSUPPORTED"))?;
             let side = match row.side() {
                 OnlyOrderSide::Buy => wit::OrderSide::Buy,
                 OnlyOrderSide::Sell => wit::OrderSide::Sell,
@@ -1356,10 +1360,7 @@ fn project_command(command: &BrokerCommand) -> Result<wit::Command> {
                 instrument: row.instrument_id().to_string(),
                 side,
                 order_type: row.order_type().as_str().to_owned(),
-                quantity: (
-                    row.quantity().value().to_string(),
-                    row.quantity().precision(),
-                ),
+                quantity: (quantity.value().to_string(), quantity.precision()),
                 time_in_force: row.time_in_force().as_str().to_owned(),
                 account: scope.account.clone(),
                 offset: row.offset().as_str().to_owned(),

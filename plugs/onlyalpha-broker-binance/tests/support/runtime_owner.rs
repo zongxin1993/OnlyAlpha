@@ -408,9 +408,11 @@ fn fee_contract(
     }
     contract["funding"]["binding_fingerprint"] = json!(binding.fingerprint());
     contract["funding"]["order_id"] = order.order_id().to_record();
-    let exact =
-        onlyalpha_domain::numeric::only_multiply(reference.value(), order.quantity().value())
-            .map_err(fail)?;
+    let exact = onlyalpha_domain::numeric::only_multiply(
+        reference.value(),
+        order.quantity().as_ref().unwrap().value(),
+    )
+    .map_err(fail)?;
     let notional =
         onlyalpha_domain::numeric::only_quantize(&exact, &"0.00000001".parse().map_err(fail)?)
             .map_err(fail)?
@@ -460,7 +462,7 @@ impl EconomicOwner for FileOwner {
             || intent.side() != OnlyOrderSide::Buy
             || intent.order_type() != self.order.order_type
             || intent.time_in_force() != OnlyTimeInForce::Gtc
-            || intent.quantity() != self.order.quantity.value()
+            || intent.quantity() != Some(self.order.quantity.value())
             || intent.limit_price() != self.order.limit_price()
         {
             return Err(fail("EXPECTED_FROZEN_SPOT_ORDER"));

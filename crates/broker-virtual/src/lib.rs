@@ -56,7 +56,7 @@ impl NextOpenBroker {
             "buy_multiplier":multiplier(&buy_multiplier)?,
             "sell_multiplier":multiplier(&sell_multiplier)?,
         }});
-        projection::Projection::new(&initial_cash)?;
+        projection::Projection::new(&initial_cash, false)?;
         let precision = initial_cash.currency().precision();
         let quantum = format!("1E-{precision}")
             .parse()
@@ -113,6 +113,12 @@ fn broker_binding(
     if config.next_open.is_some() && scope["runtime_kind"] != "BACKTEST" {
         return Err(err("VIRTUAL_OPEN_REQUIRES_BACKTEST"));
     }
+    if config.linear_perpetual && scope["runtime_kind"] != "BACKTEST" {
+        return Err(err("VIRTUAL_PERPETUAL_REQUIRES_BACKTEST"));
+    }
+    if config.cash_spot && scope["runtime_kind"] != "BACKTEST" {
+        return Err(err("VIRTUAL_SPOT_REQUIRES_BACKTEST"));
+    }
     let binding = json!({"implementation":"rust","plugin_id":"virtual","release_id":"libs",
         "version":IMPLEMENTATION_VERSION,"artifact_sha256":artifact_sha256,"scope":scope,
         "initial_cash":cash.to_record(),"configuration":config.record});
@@ -137,11 +143,12 @@ impl VirtualBroker {
         extensions: &Value,
     ) -> Result<Self, Error> {
         let (config, binding) = broker_binding(&scope, artifact_sha256, &initial_cash, extensions)?;
+        let state = State::new(&initial_cash, &config)?;
         Ok(Self {
             scope,
             binding,
             config,
-            state: State::new(&initial_cash)?,
+            state,
             inputs: Vec::new(),
             connection: Connection::Disconnected,
         })

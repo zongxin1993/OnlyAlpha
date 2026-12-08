@@ -246,7 +246,15 @@ fn verify_backtest_ports<O: FiniteEconomicOwner, V: BacktestVenue<O>>(
     if replay.next_row != 0 {
         return Err(error("TRADING_REPLAY_ALREADY_STARTED"));
     }
-    execution.venue().verify_inputs(configuration, replay.panel)
+    execution
+        .venue()
+        .verify_inputs(configuration, replay.panel)?;
+    if let Some(frozen) = execution.owner().frozen_venue_binding()
+        && execution.venue().frozen_venue_binding() != Some(frozen)
+    {
+        return Err(error("TRADING_TASK_VENUE_BINDING_MISMATCH"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

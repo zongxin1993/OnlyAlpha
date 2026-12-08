@@ -289,7 +289,7 @@ pub(crate) struct Hold {
     pub position_side: String,
     pub position_mode: String,
     pub increasing: bool,
-    pub quantity: D,
+    pub quantity: Option<D>,
     pub notional: D,
     pub fee: D,
     pub cash_requirement: D,
@@ -305,20 +305,26 @@ pub(crate) struct Hold {
     pub terminal: Option<String>,
 }
 impl Hold {
-    pub fn remaining_quantity(&self) -> D {
-        &self.quantity - &self.consumed_quantity - &self.released_quantity
+    pub fn remaining_quantity(&self) -> Option<D> {
+        self.quantity
+            .as_ref()
+            .map(|quantity| quantity - &self.consumed_quantity - &self.released_quantity)
     }
     pub fn remaining_notional(&self) -> D {
         &self.notional - &self.consumed_notional - &self.released_notional
     }
     pub fn cash(&self) -> D {
         if self.increasing && self.state == "ACTIVE" {
-            &self.cash_requirement + &self.fee
+            if self.quantity.is_some() {
+                &self.cash_requirement + &self.fee
+            } else {
+                (&self.cash_requirement - &self.consumed_notional).max(D::zero()) + &self.fee
+            }
         } else {
             D::zero()
         }
     }
     pub fn record(&self, p: u8) -> Value {
-        json!({"cluster":self.cluster,"request":self.request,"instrument":self.instrument,"side":self.side,"position_side":self.position_side,"position_mode":self.position_mode,"increasing":self.increasing,"original_quantity":norm(&self.quantity),"original_notional":money(&self.notional,p),"fee_envelope":money(&self.fee,p),"cash_requirement":money(&self.cash_requirement,p),"consumed_quantity":norm(&self.consumed_quantity),"consumed_notional":money(&self.consumed_notional,p),"released_quantity":norm(&self.released_quantity),"released_notional":money(&self.released_notional,p),"remaining_quantity":norm(&self.remaining_quantity()),"remaining_notional":money(&self.remaining_notional(),p),"cash_hold":money(&self.cash(),p),"state":self.state,"sent":self.sent,"unknown":self.unknown,"acknowledged":self.acknowledged,"cancel_pending":self.cancel_pending,"terminal":self.terminal})
+        json!({"cluster":self.cluster,"request":self.request,"instrument":self.instrument,"side":self.side,"position_side":self.position_side,"position_mode":self.position_mode,"increasing":self.increasing,"original_quantity":self.quantity.as_ref().map(norm),"original_notional":money(&self.notional,p),"fee_envelope":money(&self.fee,p),"cash_requirement":money(&self.cash_requirement,p),"consumed_quantity":norm(&self.consumed_quantity),"consumed_notional":money(&self.consumed_notional,p),"released_quantity":self.quantity.as_ref().map(|_| norm(&self.released_quantity)),"released_notional":money(&self.released_notional,p),"remaining_quantity":self.remaining_quantity().as_ref().map(norm),"remaining_notional":money(&self.remaining_notional(),p),"cash_hold":money(&self.cash(),p),"state":self.state,"sent":self.sent,"unknown":self.unknown,"acknowledged":self.acknowledged,"cancel_pending":self.cancel_pending,"terminal":self.terminal})
     }
 }

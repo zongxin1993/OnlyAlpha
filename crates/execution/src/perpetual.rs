@@ -494,7 +494,8 @@ impl Components {
                 let p = &input["payload"];
                 let original = crate::model::boundary(broker.observed(id(&p["broker"]["id"])?))?;
                 let fact = original.fact();
-                if fact.record() != p["broker"]["record"]
+                let record = fact.record();
+                if record != p["broker"]["record"]
                     || p["broker"]["fingerprint"] != fact.fingerprint()
                 {
                     return Err(err("EXECUTION_BROKER_ORIGINAL_CONFLICT"));
@@ -509,6 +510,72 @@ impl Components {
                 let found = admission(&intent)?;
                 if !found {
                     return Err(err("EXECUTION_BROKER_ORIGINAL_COMMAND"));
+                }
+                let kind = text(&record["kind"])?;
+                use onlyalpha_domain::enums::OnlyOrderStatus;
+                if kind == "TRADE" && self.perp()["broker_facts"][fact.identity()].is_null() {
+                    let order = self.perpetual_broker_order(input)?;
+                    if matches!(
+                        order.status(),
+                        OnlyOrderStatus::Filled
+                            | OnlyOrderStatus::Cancelled
+                            | OnlyOrderStatus::Expired
+                            | OnlyOrderStatus::Rejected
+                            | OnlyOrderStatus::Failed
+                    ) {
+                        return Err(err("BROKER_TERMINAL_PREFIX_MISMATCH"));
+                    }
+                    let fill = nonnegative(&record["payload"]["fill"]["quantity"]["value"])?;
+                    let remaining = order
+                        .remaining_quantity()
+                        .as_ref()
+                        .ok_or_else(|| err("EXECUTION_PERPETUAL_ORDER_QUANTITY"))?;
+                    let remaining = remaining
+                        .value()
+                        .to_string()
+                        .parse::<BigDecimal>()
+                        .map_err(|_| err("EXECUTION_PERPETUAL_ORDER_QUANTITY"))?;
+                    if fill > remaining {
+                        return Err(err("EXECUTION_PERPETUAL_FILL_EXCEEDS_ORDER"));
+                    }
+                }
+                if kind == "REJECTED" {
+                    let order = self.perpetual_broker_order(input)?;
+                    if !order.filled_quantity().value().is_zero()
+                        || boundary(broker.observed_trades())?
+                            .iter()
+                            .any(|observation| {
+                                observation.fact().order() == Some(order.order_id().value())
+                            })
+                    {
+                        let command = self.native_order_fact_command(
+                            input,
+                            order.order_id().value(),
+                            &record,
+                        )?;
+                        let outcome = boundary(self.order.as_ref().clone().apply(&command))?;
+                        if outcome.result != onlyalpha_order::ApplyResult::Applied {
+                            return Err(err("EXECUTION_ORDER_NOT_APPLIED"));
+                        }
+                        return Err(err("BROKER_TERMINAL_PREFIX_MISMATCH"));
+                    }
+                }
+                if matches!(kind, "CANCELLED" | "EXPIRED") {
+                    let order = self.perpetual_broker_order(input)?;
+                    if kind == "EXPIRED" && *order.status() == OnlyOrderStatus::Submitted {
+                        return Err(err("EXECUTION_ORDER_NOT_APPLIED"));
+                    }
+                    let closure = boundary(broker.terminal_closure(fact.identity()))?;
+                    for (id, digest) in closure.trades() {
+                        let applied = &self.perp()["broker_facts"][id];
+                        if applied["broker"]["record"].is_null()
+                            || onlyalpha_broker::digest(&applied["broker"]["record"]) != *digest
+                            || uint(&applied["applied_at"])? > uint(&input["time"])?
+                        {
+                            return Err(err("BROKER_TERMINAL_PREFIX_UNPROVEN"));
+                        }
+                    }
+                    origin["terminal_closure"] = closure.record().clone();
                 }
             }
             _ => (),
@@ -667,6 +734,15 @@ impl Components {
         let terms = &self.config["perpetual"];
         let order = &input["payload"]["order"];
         let trade = fill.map(|fill| &fill["trade_id"]["value"]);
+        let intent = &request["execution_intent"];
+        let side = &intent["position_side"];
+        if intent["position_effect"] == "CLOSE" {
+            return Ok(if trade.is_some() {
+                json!({"schema_version":1,"kind":"MARGIN","instruction":null,"close_allocation":{"schema_version":1,"policy":"RESERVATION_ID_ASCENDING","mode":"CROSS","isolation":null,"position_side":side}})
+            } else {
+                json!({"schema_version":1,"kind":"NONE","instruction":null,"close_allocation":null})
+            });
+        }
         let quantity = fill.map_or(&request["quantity"], |fill| &fill["quantity"]);
         let state = if trade.is_some() {
             owner
@@ -677,7 +753,7 @@ impl Components {
         } else {
             Value::Null
         };
-        // 本 profile 只开仓，实际 Position 精确成本就是累计入场基数。
+        // 剩余仓位精确成本是初始保证金增量的入场基数。
         // Settlement 的货币舍入投影不能反推原名义；只有确切无仓位才为零。
         let gross = match self.position.account(text(&terms["instrument"])?) {
             Ok(position) => nonnegative(&position["cost"])? * self.contract_multiplier()?,
@@ -691,7 +767,7 @@ impl Components {
             initial = self.admission_initial(input, request, &gross, n, initial, owner)?;
         }
         let action = if trade.is_some() { "OCCUPY" } else { "RESERVE" };
-        let mut cmd = json!({"schema_version":1,"id":format!("MINST-{}",hash(&json!([input["input_id"],action]))),"scope":scope(input,&terms["instrument"],request),"reservation":state["id"],"source_order":order,"source_trade":trade,"source_ref":input["source_ref"],"mode":"CROSS","isolation":null,"position_side":"LONG","action":action,"quantity":quantity["value"],"quantity_precision":quantity["precision"],"amount":money(&initial,self.precision)?,"maintenance":money(&if trade.is_some(){m-m0}else{BigDecimal::zero()},self.precision)?,"time":input["time"],"expected_version":state["version"].as_u64().unwrap_or(0),"before_hash":if state.is_null(){Value::Null}else{json!(hash(&state))}});
+        let mut cmd = json!({"schema_version":1,"id":format!("MINST-{}",hash(&json!([input["input_id"],action]))),"scope":scope(input,&terms["instrument"],request),"reservation":state["id"],"source_order":order,"source_trade":trade,"source_ref":input["source_ref"],"mode":"CROSS","isolation":null,"position_side":side,"action":action,"quantity":quantity["value"],"quantity_precision":quantity["precision"],"amount":money(&initial,self.precision)?,"maintenance":money(&if trade.is_some(){m-m0}else{BigDecimal::zero()},self.precision)?,"time":input["time"],"expected_version":state["version"].as_u64().unwrap_or(0),"before_hash":if state.is_null(){Value::Null}else{json!(hash(&state))}});
         cmd["source_fingerprint"] = json!(hash(&cmd));
         Ok(json!({"schema_version":1,"kind":"MARGIN","instruction":cmd,"close_allocation":null}))
     }
@@ -745,13 +821,18 @@ impl Components {
         let r = &p["request"];
         let inst = OnlyInstrumentId::from_record(&r["instrument_id"])?;
         if p["policy_fingerprint"] != t["policy_fingerprint"]
-            || r["side"] != "BUY"
-            || r["offset"] != "OPEN"
             || r["order_type"] != "LIMIT"
             || t["instrument"] != inst.to_string()
             || r["account_id"]["value"] != input["account"]
         {
             return Err(err("EXECUTION_PERPETUAL_ORDER_SHAPE"));
+        }
+        let intent =
+            onlyalpha_domain::trading::OnlyExecutionIntent::from_record(&r["execution_intent"])?;
+        if intent.position_mode() != onlyalpha_domain::trading::OnlyPositionMode::Netting
+            || intent.close_scope() != onlyalpha_domain::trading::OnlyCloseScope::Any
+        {
+            return Err(err("EXECUTION_UNSUPPORTED_SHAPE"));
         }
         let rules = &self
             .perpetual_market
@@ -775,16 +856,33 @@ impl Components {
         {
             validate_admission_after_funding(admitted, funding_boundary(&event["fact"])?)?;
         }
-        if self.margin_owner()?.observation_capacity_reached() {
-            return Err(err("MARGIN_OBSERVATION_HISTORY_LIMIT"));
-        }
-        if self.account.snapshot()["maintenance_status"] == "UNAVAILABLE" {
-            return Err(err("MARGIN_MAINTENANCE_UNAVAILABLE"));
-        }
         self.validate_perpetual_admission_request(input)?;
-        self.current_mark(input)?;
         let p = &input["payload"];
         let r = &p["request"];
+        let intent = &r["execution_intent"];
+        let margin = self.margin_owner()?;
+        if intent["position_effect"] == "OPEN" {
+            if margin.observation_capacity_reached() {
+                return Err(err("MARGIN_OBSERVATION_HISTORY_LIMIT"));
+            }
+            if self.account.snapshot()["maintenance_status"] == "UNAVAILABLE"
+                || margin
+                    .snapshots()
+                    .iter()
+                    .any(|state| state.get("observation_gap").is_some())
+            {
+                return Err(err("MARGIN_MAINTENANCE_UNAVAILABLE"));
+            }
+            self.current_mark(input)?;
+            for position in margin.snapshots() {
+                if position["position_side"] != intent["position_side"]
+                    && (!nonnegative(&position["unfilled"])?.is_zero()
+                        || !nonnegative(&position["open"])?.is_zero())
+                {
+                    return Err(err("EXECUTION_RISK_DENIED"));
+                }
+            }
+        }
         let order = Components::fee_order_preview_checkpoint(
             &self.config,
             &boundary(self.order.checkpoint_record())?.0,
@@ -801,7 +899,7 @@ impl Components {
             &n,
         )?;
         let market = json!({"schema_version":1,"verdict":"ACCEPT","source_ref":input["source_ref"],"request_digest":hash(r),"notional":self.cash_value(&n)?,"rounding":"HALF_EVEN"});
-        let collateral = self.perpetual_collateral(input, r, None, &n, &self.margin_owner()?)?;
+        let collateral = self.perpetual_collateral(input, r, None, &n, &margin)?;
         self.admit(&expanded(input,json!({"schema_version":1,"order":p["order"],"request":r,"fee_contract":fees,"fee_budget":fees["funding"]["fee_reservation"]["amount"],"market":market,"collateral":collateral})))?;
         let relation = &mut Arc::make_mut(&mut self.meta)["orders"][id(&p["order"])?];
         relation["fee_binding_day"] = input["day_index"].clone();
@@ -856,9 +954,54 @@ impl Components {
         }
         Ok(snapshot)
     }
+
+    fn perpetual_fill_source(
+        &self,
+        input: &Value,
+        relation: &Value,
+        fact: &onlyalpha_broker::Fact,
+        family: &str,
+        extra: Value,
+    ) -> Value {
+        let terms = &self.config["perpetual"];
+        let mut source = json!({"schema_version":1,"source_ref":format!("PSRC-{}",hash(&json!([fact.identity(),family]))),"scope":scope(input,&terms["instrument"],&relation["request"]),"family":family,"currency":self.config["currency"],"version":1,"as_of_sequence":input["runtime_sequence"]});
+        source
+            .as_object_mut()
+            .expect("source object")
+            .extend(extra.as_object().expect("source fields").clone());
+        source["source_digest"] = json!(hash(&source));
+        source
+    }
+
+    pub(crate) fn perpetual_fill_settlement(
+        &self,
+        input: &Value,
+        relation: &Value,
+        fact: &onlyalpha_broker::Fact,
+        notional: &BigDecimal,
+    ) -> Result<Value, Error> {
+        let (kind, policy_id) =
+            if relation["request"]["execution_intent"]["position_effect"] == "OPEN" {
+                ("LINEAR_PERPETUAL_OPEN", "IMMEDIATE_LINEAR_PERPETUAL")
+            } else {
+                ("LINEAR_PERPETUAL_CLOSE", "IMMEDIATE_LINEAR_PERPETUAL_CLOSE")
+            };
+        let policy = &self.config["perpetual"]["policy_fingerprint"];
+        let order = &input["payload"]["order"];
+        let trade = &fact.record()["payload"]["fill"]["trade_id"]["value"];
+        Ok(self.perpetual_fill_source(
+            input,
+            relation,
+            fact,
+            "SETTLEMENT",
+            json!({"instruction":format!("PSET-{}",hash(&json!([fact.identity(),policy]))),"order":order,"trade":trade,"model":kind,"calendar":null,"policy":{"id":policy_id,"version":policy,"kind":kind},"gross_notional":self.cash_value(notional)?,"rounding":"HALF_EVEN"}),
+        ))
+    }
+
     fn perpetual_broker(&mut self, input: &Value) -> Result<(), Error> {
         let fact = self.validate_perpetual_broker_input(input)?;
-        let _ = self.relation(input)?;
+        let relation = self.relation(input)?;
+        let opening = relation["request"]["execution_intent"]["position_effect"] == "OPEN";
         let p = &input["payload"];
         let b = &p["broker"]["record"];
         let order = id(&p["order"])?;
@@ -884,13 +1027,13 @@ impl Components {
                 self.accept(&next)?;
             }
             "TERMINAL" => {
-                next["payload"] = json!({"schema_version":1,"order":order,"outcome":kind,"collateral":{"schema_version":1,"kind":"MARGIN","instruction":null,"close_allocation":null}});
+                let collateral_kind = if opening { "MARGIN" } else { "NONE" };
+                next["payload"] = json!({"schema_version":1,"order":order,"outcome":kind,"collateral":{"schema_version":1,"kind":collateral_kind,"instruction":null,"close_allocation":null}});
                 self.terminal(&next)?;
             }
             _ => {
                 let f = &payload["fill"];
-                let rel = self.relation(input)?;
-                let terms = &self.config["perpetual"];
+                let rel = &relation;
                 let bound_day = uint(&rel["fee_binding_day"])?;
                 let bound_time = uint(&rel["fee_binding_time"])?;
                 let fee_day = crate::perpetual_fees::fill_day(bound_day, bound_time, f)?;
@@ -909,22 +1052,14 @@ impl Components {
                     * self.contract_multiplier()?;
                 let trade = &f["trade_id"]["value"];
                 let make = |family: &str, extra: Value| {
-                    let mut v = json!({"schema_version":1,"source_ref":format!("PSRC-{}",hash(&json!([fact.identity(),family]))),"scope":scope(input,&terms["instrument"],&rel["request"]),"family":family,"currency":self.config["currency"],"version":1,"as_of_sequence":input["runtime_sequence"]});
-                    v.as_object_mut()
-                        .expect("record")
-                        .extend(extra.as_object().expect("record").clone());
-                    v["source_digest"] = json!(hash(&v));
-                    v
+                    self.perpetual_fill_source(input, rel, &fact, family, extra)
                 };
                 let fee_id = format!("FAPP-{}", onlyalpha_fee::digest(&fee));
                 let fee_proof = make(
                     "ORDER_FEE_ACCRUAL",
                     json!({"instruction":fee_id,"order":order,"trade":trade,"policy":rel["fee_contract"]["binding"]["fingerprint"],"assessment_fingerprint":onlyalpha_fee::digest(&fee)}),
                 );
-                let settlement = make(
-                    "SETTLEMENT",
-                    json!({"instruction":format!("PSET-{}",hash(&json!([fact.identity(),terms["policy_fingerprint"]]))),"order":order,"trade":trade,"model":"LINEAR_PERPETUAL_OPEN","calendar":null,"policy":{"id":"IMMEDIATE_LINEAR_PERPETUAL","version":terms["policy_fingerprint"],"kind":"LINEAR_PERPETUAL_OPEN"},"gross_notional":self.cash_value(&n)?,"rounding":"HALF_EVEN"}),
-                );
+                let settlement = self.perpetual_fill_settlement(input, rel, &fact, &n)?;
                 let valuation = make(
                     "VALUATION",
                     json!({"mark":self.current_mark(input)?["value"]["value"]}),

@@ -158,11 +158,16 @@ impl Manager {
             if c["op"] != "TRADE" || p["instrument"] != i || p["cluster"] != t["cluster"] {
                 continue;
             }
-            if p["schema_version"] != 3 || p["side"] != "BUY" {
+            if p["schema_version"] != 3 {
                 return Err(err("POSITION_FUNDING_TRADE_HISTORY"));
             }
             if &time(&p["economic_time"])? <= at_ns && seen.insert(text(&p["trade"])?) {
-                quantity += positive(&p["quantity"])?;
+                let filled = positive(&p["quantity"])?;
+                match text(&p["side"])? {
+                    "BUY" => quantity += filled,
+                    "SELL" => quantity -= filled,
+                    _ => return Err(err("POSITION_FUNDING_TRADE_HISTORY")),
+                }
             }
         }
         let amount = (-quantity

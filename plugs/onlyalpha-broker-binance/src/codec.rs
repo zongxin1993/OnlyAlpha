@@ -108,6 +108,9 @@ pub fn usdm_order_parameters(
 pub fn submit_params(c: &BrokerCommand) -> Result<BTreeMap<String, String>> {
     let v = c.record();
     let r = &v["request"];
+    if !r["quote_budget"].is_null() {
+        return Err(err("BINANCE_SPOT_QUOTE_BUDGET_UNSUPPORTED"));
+    }
     let intent = &r["execution_intent"];
     if c.operation() != Operation::Submit
         || intent["position_mode"] != "NETTING"

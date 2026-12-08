@@ -16,7 +16,7 @@
 
 ## 公开接口
 
-配置显式选择 `entry_profile=LINEAR_LONG_NETTING_CROSS_OPEN` 时，仅支持 BACKTEST、schema2 的正向线性 LONG/NETTING/CROSS 开仓。OCCUPY 在保留数量、原订单、版本、来源和预留上限检查后，以同一 owner、cluster、revision、instrument、mode、isolation、side 的累计入场维护额不超过累计初始占用为证明；request/order 不拆分 CROSS 池。该 profile 的 `release_quote` 和 RELEASE_OCCUPIED 明确拒绝未实现的平仓。未选 profile 的 schema1/schema2 沿用原单笔增量约束和关闭路径。
+配置 `entry_profile=LINEAR_NETTING_CROSS` 支持 BACKTEST 单标的线性净仓的多空开平。OCCUPY 核对同一归属和方向的累计入场维护额与初始占用。RELEASE_OCCUPIED 按原占用预留和实际平仓量释放，分摊到最小货币单位，末笔清尽尾差。新的维护额由当前可证标记价和剩余名义重新计量。
 
 BACKTEST 的线性全仓开仓使用 schema 2 MARK_MAINTENANCE，输入绑定原 reservation、全部未平仓量、原 Mark 来源、前状态和要求金额。apply 返回类型化抵押效果，restore 重放原命令验证前置版本与投影。
 

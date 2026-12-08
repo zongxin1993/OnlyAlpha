@@ -225,6 +225,7 @@ pub fn coordinate<S: Store>(store: &mut S, c: &mut Components, p: &Prepared) -> 
 }
 /// Rehydrate Ready history and forward-recover the unfinished tail from immutable committed payloads.
 pub fn recover<S: Store>(store: &mut S, c: &mut Components) -> Result<(), Error> {
+    Components::require_store_profile(&c.config)?;
     let head = store.head()?;
     if c.sequence > head {
         return Err(err("EXECUTION_CHECKPOINT_AHEAD_OF_STORE"));

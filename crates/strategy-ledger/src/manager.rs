@@ -39,7 +39,11 @@ impl Manager {
     pub fn new(mut config: Value) -> Result<Self, Error> {
         let mut shape = config.clone();
         let perpetual = config["schema_version"] == 2;
-        if perpetual {
+        let spot = config["schema_version"] == 3;
+        if spot {
+            fingerprint(&config["position_configuration"])?;
+        }
+        if perpetual || spot {
             shape["schema_version"] = json!(1);
             if let Some(p) = shape
                 .as_object_mut()
@@ -64,7 +68,7 @@ impl Manager {
         for f in ["engine", "runtime", "account", "generation"] {
             id(&c[f])?;
         }
-        if (perpetual && c["runtime_kind"] != "BACKTEST")
+        if ((perpetual || spot) && c["runtime_kind"] != "BACKTEST")
             || !matches!(text(&c["runtime_kind"])?, "BACKTEST" | "SIM" | "LIVE")
         {
             return Err(err("LEDGER_RUNTIME_KIND"));
@@ -118,11 +122,12 @@ impl Manager {
         })
     }
     pub fn snapshot(&self, cluster: &str) -> Result<Value, Error> {
-        let mut v = self
+        let ledger = self
             .ledgers
             .get(cluster)
-            .ok_or_else(|| err("LEDGER_SCOPE"))?
-            .snapshot(self.precision);
+            .ok_or_else(|| err("LEDGER_SCOPE"))?;
+        let mut v = ledger.snapshot(self.precision);
+        self.marker_spot_valuation(ledger, &mut v);
         for f in ["engine", "runtime", "account", "generation", "currency"] {
             v[f] = self.config[f].clone();
         }
@@ -158,7 +163,41 @@ impl Manager {
     pub fn state(&self) -> Value {
         #[cfg(test)]
         STATE_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
-        json!({"schema_version":1,"config":self.config,"ledgers":self.ledgers.iter().map(|(k,v)|(k.clone(),v.record(self.precision))).collect::<BTreeMap<_,_>>(),"receipts":self.receipts,"aliases":self.aliases,"orders":self.orders,"trades":self.trades,"timeline":self.timeline.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>(),"allocation_owners":self.allocation_owners,"sequence":self.sequence,"time":self.now.as_ref().map(|n|n.to_string().parse::<onlyalpha_json::Number>().expect("integer")),"trading_day":self.trading_day,"day_index":self.day_index})
+        let ledgers = self
+            .ledgers
+            .iter()
+            .map(|(cluster, ledger)| {
+                let mut record = ledger.record(self.precision);
+                self.marker_spot_valuation(ledger, &mut record["snapshot"]);
+                (cluster.clone(), record)
+            })
+            .collect::<BTreeMap<_, _>>();
+        json!({"schema_version":1,"config":self.config,"ledgers":ledgers,"receipts":self.receipts,"aliases":self.aliases,"orders":self.orders,"trades":self.trades,"timeline":self.timeline.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>(),"allocation_owners":self.allocation_owners,"sequence":self.sequence,"time":self.now.as_ref().map(|n|n.to_string().parse::<onlyalpha_json::Number>().expect("integer")),"trading_day":self.trading_day,"day_index":self.day_index})
+    }
+    fn marker_spot_valuation(&self, ledger: &Ledger, snapshot: &mut Value) {
+        if self.config["schema_version"] != 3 {
+            return;
+        }
+        let unpriced_fee = ledger
+            .fee_entries
+            .iter()
+            .filter_map(|row| row["asset_fees"].as_array())
+            .flatten()
+            .any(|fee| fee["amount"]["currency"] != self.config["currency"]);
+        if unpriced_fee {
+            snapshot["valuation_status"] = json!("UNAVAILABLE");
+            for key in [
+                "equity",
+                "net_pnl",
+                "fees",
+                "simple_return",
+                "high_water_mark",
+                "drawdown",
+                "maximum_drawdown",
+            ] {
+                snapshot[key] = Value::Null;
+            }
+        }
     }
     /// 仅由绑定的 Position 和冻结的来源原件推导资金费流水。
     pub fn apply_funding(
@@ -284,6 +323,11 @@ impl Manager {
             && (self.config["schema_version"] == 2) != r["payload"].get("trade_evidence").is_some()
         {
             return Err(err("LEDGER_TRADE_EVIDENCE_PROFILE"));
+        }
+        if op == "TRADE"
+            && (self.config["schema_version"] == 3) != r["payload"].get("spot_settlement").is_some()
+        {
+            return Err(err("LEDGER_SPOT_TRADE_PROFILE"));
         }
         let mut cmd = input.clone();
         cmd["payload"] = normalize(op, &r["payload"], self.precision)?;
@@ -564,10 +608,11 @@ impl Manager {
                         r.unknown = true;
                         r.cancel_pending = true;
                     } else {
-                        if !matches!(
+                        if !(matches!(
                             observed,
                             "NOT_SENT" | "CANCELLED" | "REJECTED" | "EXPIRED" | "FAILED"
-                        ) || (observed == "NOT_SENT" && r.sent)
+                        ) || self.config["schema_version"] == 3 && observed == "FILLED")
+                            || (observed == "NOT_SENT" && r.sent)
                         {
                             return Err(err("LEDGER_RELEASE_UNPROVEN"));
                         }
@@ -625,6 +670,19 @@ impl Manager {
                     // Observation proves ownership even when economics require reconciliation.
                     self.orders.insert(id(&p["order"])?, c.into());
                     return Ok(Status::Stale);
+                }
+                if self.config["schema_version"] == 3 {
+                    let quote_fee = p["spot_fees"]
+                        .as_array()
+                        .expect("validated spot fees")
+                        .iter()
+                        .filter(|fee| fee["amount"]["currency"] == self.config["currency"])
+                        .try_fold(Decimal::zero(), |sum, fee| {
+                            Ok::<_, Error>(sum + nonnegative(&fee["amount"]["amount"], precision)?)
+                        })?;
+                    if quote_fee != nonnegative(&p["charges"], precision)? {
+                        return Err(err("LEDGER_SPOT_FEE_AMOUNT"));
+                    }
                 }
                 l.trade(p, precision, sequence)?;
                 self.orders.insert(id(&p["order"])?, c.into());

@@ -585,7 +585,11 @@ impl PortfolioIntent {
                         && book.is_eligible(instrument)
                 }
                 OnlyOrderSide::Sell => book.account.positions().iter().any(|p| {
-                    p.instrument() == instrument && p.quantity() >= self.intent.quantity()
+                    p.instrument() == instrument
+                        && self
+                            .intent
+                            .quantity()
+                            .is_some_and(|quantity| p.quantity() >= quantity)
                 }),
             };
         Ok((

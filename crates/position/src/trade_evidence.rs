@@ -9,6 +9,7 @@ pub struct TradeEvidence {
     account: String,
     allocation: String,
     notional: Decimal,
+    realized: Decimal,
 }
 
 impl TradeEvidence {
@@ -22,6 +23,12 @@ impl TradeEvidence {
         let p = &command["payload"];
         let original = &self.command;
         let trade = &original["payload"];
+        let opening = (trade["side"] == "BUY") != (trade["position_side"] == "SHORT");
+        let expected_reservation = if opening {
+            &trade["order"]
+        } else {
+            &Value::Null
+        };
         let (sequence, result) = if ledger {
             ("source_sequence", "allocation_evidence")
         } else {
@@ -55,13 +62,17 @@ impl TradeEvidence {
             .iter()
             .any(|k| p[*k] != trade[*k])
             || p[sequence] != trade["sequence"]
+            || &p["reservation"] != expected_reservation
+            || (!ledger && decimal(&p["realized_pnl_delta"])? != self.realized)
             || decimal(&p["notional"])? != self.notional
             || decimal(&p["charges"])? != decimal(&trade["fee"])?
             || decimal(&p["rebates"])? != decimal(&trade["rebates"])?
             || p[result] != expected_result
             || (ledger
                 && (command["cluster"] != trade["cluster"]
-                    || p["instrument"] != trade["instrument"]))
+                    || p["instrument"] != trade["instrument"]
+                    || p["after"]["position_side"].as_str().unwrap_or("LONG")
+                        != text(&trade["position_side"])?))
             || (!ledger && command["gateway"] != original["gateway"])
         {
             return Err(err("POSITION_TRADE_PROJECTION_RELATION"));
@@ -117,6 +128,7 @@ impl Manager {
                     );
                 return Ok(TradeEvidence {
                     notional,
+                    realized: decimal(&fact["realized_pnl"])?,
                     configuration: hash(&self.config),
                     command: command.clone(),
                     account: hash(&fact["details"]["account"]),

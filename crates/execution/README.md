@@ -11,12 +11,16 @@
 
 不实现具体存储驱动或券商规则，不授予正式 Runtime 激活；每类资金、仓位、风险等事实仍由其所属组件管理。
 
-直接依赖的仓内库包括只提供规范事实身份解码的 [onlyalpha-broker](../broker/README.md)、[`onlyalpha-margin`](../margin/README.md)、[`onlyalpha-settlement`](../settlement/README.md)、[`onlyalpha-fee`](../fee/README.md)、[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-order`](../order/README.md)、[`onlyalpha-position`](../position/README.md)、[`onlyalpha-account`](../account/README.md)、[`onlyalpha-strategy-ledger`](../strategy-ledger/README.md)、[`onlyalpha-risk`](../risk/README.md)、[`onlyalpha-json`](../json/README.md)。
+直接依赖的仓内库包括提供规范事实、原 Broker 观察及成交前缀证明的 [onlyalpha-broker](../broker/README.md)、[`onlyalpha-margin`](../margin/README.md)、[`onlyalpha-settlement`](../settlement/README.md)、[`onlyalpha-fee`](../fee/README.md)、[`onlyalpha-domain`](../domain/README.md)、[`onlyalpha-order`](../order/README.md)、[`onlyalpha-position`](../position/README.md)、[`onlyalpha-account`](../account/README.md)、[`onlyalpha-strategy-ledger`](../strategy-ledger/README.md)、[`onlyalpha-risk`](../risk/README.md)、[`onlyalpha-json`](../json/README.md)。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
 
-[`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs)提供未发布的常驻经济 owner。它调用原 `apply_operation`，保留订单、准入、费用、资金、仓位及结算判断；ADMIT 的两类正常业务拒绝由实际 Risk／Account 的只读预检查确定，再推进独占 owner；不复制整套 Components，其他异常使对象失效。它不返回 Prepared／Store Ready 或外部提交许可。普通 schema3 原始经济事实仍要求原始凭据，不能因使用内存而接受未证明的 MARK／FUNDING／成交。
+配置 schema 4 接收显式现金现货初始资产和标的基础币映射。准入冻结本金、费用及市场证据，订单经济输入通过 `WorkingState::check_spot_observation` 绑定原 Broker 观察。持仓、订单、风险、费用、结算和逐币账户变化经同一个候选前缀成功后才一起安装。未知费用、冲突或没有闭合成交前缀的终态进入对账，保留冻结及原观察。完成时对照实际逐币资金指令、汇总余额和策略账本；当前接口没有冻结组合汇率的输入，完整绩效显式不可用。
+
+schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/trading/spot_replay.rs) 核对实际 Broker 前缀。`Components::checkpoint` 只提供本地快照供观察。该配置下，通用 Store、`Components::restore` 与仅凭检查点复算准入会返回 `EXECUTION_SPOT_ORIGINAL_REPLAY_REQUIRED`。
+
+[`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs)提供未发布的常驻经济 owner。工作会话使用所属组件的订单、准入、费用、资金、仓位及结算规则。准入风险拒绝、账户容量拒绝和新开仓所需保证金数据缺证保留当前经济前缀。schema 3 的 MARK、FUNDING、成交和终态使用原凭据；schema 4 的多币种事务在候选前缀成功后才安装。Prepared、Store Ready 和外部派发权限仍由对应宿主管理。
 
 现金回测的 `WorkingState::check_cash_observation` 将 Broker 已观察的原回报及其派发命令与本次运行的准入请求、事务和正文摘要逐项核对。`apply_verified` 在同一经济前缀应用该回报，订单和有限结果重建使用场所原始成交编号、时间和参考价。
 
@@ -30,9 +34,11 @@
 
 该配置只支持原编译正文声明的 UTC/24×7；compile.as_of 日期为 day_index=1，之后按 UTC 自然日递增。输入日期和序号须对应实际处理时刻，ADMIT 不早于编译时点，实际费用按原成交经济日选档。
 
-入场保证金的累计名义直接读取 Position 的精确成本乘合约乘数，只有确切无仓位可取零，其他读取错误传播；Settlement 舍入后的货币名义不能反推该基数。冻结曲线首档在精确原点的初始及维护要求均须为零。配置 3 显式选择 Margin 的 LINEAR_LONG_NETTING_CROSS_OPEN profile，用累计入场要求证明分笔及跨订单履约。
+入场保证金的累计名义读取 Position 的精确成本乘合约乘数，只有确切无仓位可取零，其他读取错误传播。冻结曲线首档在精确原点的初始及维护要求均须为零。配置 3 选择 Margin 的 `LINEAR_NETTING_CROSS` profile，用累计入场要求证明分笔履约，并按实际平仓成交释放原占用。
 
-BACKTEST 配置 schema 3 支持显式线性永续 LIMIT BUY OPEN。ADMIT 绑定原请求及策略，ACCEPT/FILL/TERMINAL 接收 Broker Fact 原记录、身份与指纹。MARK 和 FUNDING 接收 Domain 原始事实。配置与输入形态、未知结果、重复结算和边界检查见[执行契约](../../docs/execution.md#backtest-线性永续开仓)。
+BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT 绑定原请求及策略，平仓通过可减数量预留。ACCEPT/FILL/TERMINAL 接收 Broker 原事实，取消或过期要求成交前缀闭合后才释放未用预留。MARK 和 FUNDING 接收 Domain 原始事实。 [执行契约](../../docs/execution.md#backtest-线性永续净仓)
+
+有限永续会话通过 `WorkingState::check_original_input` 核对 Broker 原件。`apply_verified` 仅在各经济组件应用成功后安装候选状态。场所关联、成交量或经济证明冲突时返回 `EXECUTION_PERPETUAL_RECONCILING`，保留原观察、已有经济状态及预留，仍可提交撤单请求和处理后续已证实事实。
 
 [`input_id`](src/model.rs) 从交易输入中读取规范身份字符串，缺失、类型错误、超长或非规范身份按内核标识规则返回错误。Components 接收配置和交易输入，Prepared 表示准备结果；Store、CommitIntent、Record 定义提交边界，coordinate / recover 协调提交与恢复，pending_events 提取待交付事件。LedgerReconciliation、RuntimePerformance、BacktestResult 提供所属组合查询结果。
 

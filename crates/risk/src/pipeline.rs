@@ -51,7 +51,10 @@ impl Manager {
         if !matches!(position_mode, "NETTING" | "HEDGING") {
             return Err(err("RISK_POSITION_MODE_INVALID"));
         }
-        let quantity = dec(&r["quantity"], 18)?;
+        let quantity = (!r["quantity"].is_null())
+            .then(|| dec(&r["quantity"], 18))
+            .transpose()?;
+        let order_type = text(&r["order_type"])?;
         let effect = text(&r["effect"])?;
         let increasing = effect == "OPEN"
             && ((side == "BUY" && position == "LONG") || (side == "SELL" && position == "SHORT"));
@@ -93,13 +96,19 @@ impl Manager {
         mandatory(
             30,
             "system.quantity",
-            if quantity > Decimal::zero() {
+            if quantity.as_ref().is_some_and(|q| q > &Decimal::zero())
+                || (quantity.is_none()
+                    && increasing
+                    && side == "BUY"
+                    && position_mode == "NETTING"
+                    && order_type == "MARKET"
+                    && r["price"].is_null())
+            {
                 None
             } else {
                 Some(("REJECT", "INVALID_QUANTITY".into()))
             },
         );
-        let order_type = text(&r["order_type"])?;
         let price = if r["price"].is_null() {
             None
         } else {
@@ -150,7 +159,16 @@ impl Manager {
         mandatory(
             70,
             "system.cost",
-            if notional.is_none() || (increasing && (fee.is_none() || cash_requirement.is_none())) {
+            if notional.is_none()
+                || (increasing && (fee.is_none() || cash_requirement.is_none()))
+                || (quantity.is_none()
+                    && !notional
+                        .as_ref()
+                        .zip(cash_requirement.as_ref())
+                        .is_some_and(|(notional, cash)| {
+                            notional > &Decimal::zero() && cash >= notional
+                        }))
+            {
                 Some(("ERROR", "COST_UNAVAILABLE".into()))
             } else {
                 None
@@ -256,7 +274,7 @@ impl Manager {
                             && h.position_side == position
                             && h.position_mode == position_mode
                     })
-                    .map(Hold::remaining_quantity)
+                    .filter_map(Hold::remaining_quantity)
                     .sum();
                 let cluster_held: Decimal = self
                     .reservations
@@ -269,9 +287,12 @@ impl Manager {
                             && h.position_mode == position_mode
                             && h.cluster == cluster
                     })
-                    .map(Hold::remaining_quantity)
+                    .filter_map(Hold::remaining_quantity)
                     .sum();
-                if ac - account_held < quantity || lc - cluster_held < quantity {
+                if quantity
+                    .as_ref()
+                    .is_none_or(|q| &(ac - account_held) < q || &(lc - cluster_held) < q)
+                {
                     Some(("REJECT", "INSUFFICIENT_POSITION".into()))
                 } else {
                     None
@@ -299,22 +320,22 @@ impl Manager {
                 })
                 .collect();
             let amount = match rule.kind.as_str() {
-                "MAX_ACTIVE_ORDERS" => Decimal::from(holds.len() as u64 + 1),
+                "MAX_ACTIVE_ORDERS" => Some(Decimal::from(holds.len() as u64 + 1)),
                 "MAX_ORDER_QUANTITY" => quantity.clone(),
-                "MAX_ORDER_NOTIONAL" => notional.clone().unwrap_or_default(),
-                "MAX_RESERVED_NOTIONAL" => {
+                "MAX_ORDER_NOTIONAL" => Some(notional.clone().unwrap_or_default()),
+                "MAX_RESERVED_NOTIONAL" => Some(
                     holds
                         .iter()
                         .map(|h| h.remaining_notional())
                         .sum::<Decimal>()
-                        + notional.clone().unwrap_or_default()
-                }
+                        + notional.clone().unwrap_or_default(),
+                ),
                 _ => return Err(err("RISK_RULE_KIND")),
             };
-            let fail = if amount > rule.limit {
-                Some(("REJECT", rule.kind.clone()))
-            } else {
-                None
+            let fail = match amount {
+                Some(amount) if amount > rule.limit => Some(("REJECT", rule.kind.clone())),
+                None => Some(("REJECT", "QUANTITY_UNAVAILABLE".into())),
+                _ => None,
             }; /* Risk-increasing limits must not suppress a proved close. */
             checks.push(Check {
                 scope: scope(&rule.scope)?,

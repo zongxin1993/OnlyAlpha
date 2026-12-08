@@ -32,7 +32,13 @@ impl Ledger {
             line.market = (&line.allocation.quantity * &mark * &multiplier)
                 .with_scale_round(i64::from(precision), bigdecimal::RoundingMode::HalfEven);
             line.unrealized = if self.funding.is_some() {
-                (&line.allocation.quantity * &mark - &line.allocation.cost) * &multiplier
+                let price_pnl =
+                    (&line.allocation.quantity * &mark - &line.allocation.cost) * &multiplier;
+                if line.allocation.short {
+                    -price_pnl
+                } else {
+                    price_pnl
+                }
             } else {
                 &line.market - &line.allocation.cost
             };

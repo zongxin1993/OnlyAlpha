@@ -100,6 +100,18 @@ pub(crate) fn quantity_record(n: &BigDecimal, p: i64) -> Result<Value, Error> {
         .to_record())
 }
 
+pub(crate) fn base_quantity_precision(request: &Value) -> Result<i64, Error> {
+    let precision = if request["quote_budget"].is_null() {
+        &request["quantity"]["precision"]
+    } else {
+        &request["base_quantity_precision"]
+    };
+    precision
+        .as_i64()
+        .filter(|p| (0..=18).contains(p))
+        .ok_or_else(|| err("VIRTUAL_PRECISION"))
+}
+
 pub(crate) fn policy(partial: &Value, maxima: &[&Value]) -> Result<Value, Error> {
     fields(
         partial,
@@ -264,19 +276,43 @@ impl Plan {
         accepted_bar: u64,
     ) -> Result<Self, Error> {
         let c = command.record();
-        let q = &c["request"]["quantity"];
-        let steps = steps(policy, q)?;
+        let request = &c["request"];
+        let q = &request["quantity"];
+        let p = base_quantity_precision(request)?;
+        let quote = &request["quote_budget"];
+        let steps = if quote.is_null() {
+            steps(policy, q)?
+        } else {
+            // An absolute schedule is the frozen simulated liquidity. There is no
+            // original base total from which to manufacture a relative fill.
+            policy["steps"]
+                .as_array()
+                .filter(|steps| policy["mode"] == "SCHEDULE" && steps.len() <= 65536)
+                .ok_or_else(|| err("VIRTUAL_QUOTE_REQUIRES_FIXED_SCHEDULE"))?
+                .iter()
+                .map(|step| {
+                    let quantity = positive(number(&step["quantity"])?)?;
+                    quantity_record(&quantity, p)?;
+                    let offset = step["bar_offset"]
+                        .as_u64()
+                        .ok_or_else(|| err("VIRTUAL_STEP_OFFSET"))?;
+                    Ok((offset, fixed(&quantity, p)))
+                })
+                .collect::<Result<Vec<_>, Error>>()?
+        };
         let normalized: Vec<_> = steps
             .iter()
             .enumerate()
             .map(|(i, (offset, q))| json!({"step_index":i+1,"bar_offset":offset,"quantity":q}))
             .collect();
-        let p = q["precision"]
-            .as_i64()
-            .ok_or_else(|| err("VIRTUAL_PRECISION"))?;
-        let identity = json!({"schema_version":1,"gateway_id":c["scope"]["gateway"],"account_id":c["scope"]["account"],
+        let mut identity = json!({"schema_version":1,"gateway_id":c["scope"]["gateway"],"account_id":c["scope"]["account"],
             "order_id":command.order(),"venue_order_id":venue,"mode":policy["mode"],"dispatch_mode":policy["dispatch_mode"],
-            "original_quantity":fixed(&number(&q["value"])?,p),"quantity_precision":p,"normalized_steps":normalized});
+            "quantity_precision":p,"normalized_steps":normalized});
+        if quote.is_null() {
+            identity["original_quantity"] = json!(fixed(&number(&q["value"])?, p));
+        } else {
+            identity["quote_budget"] = quote.clone();
+        }
         Ok(Self {
             id: format!("VPLAN-{}", digest(&identity)),
             accepted_bar,

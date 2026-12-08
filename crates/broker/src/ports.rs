@@ -547,6 +547,12 @@ impl SimulationIntent {
 }
 pub trait FiniteRuntimeReader {
     fn simulation_intent(&self, command: &BrokerCommand) -> Result<SimulationIntent, Error>;
+    /// Read the immutable admission or cancellation that established an original
+    /// simulated command. Runtime owners with separate readiness checks must
+    /// override this method and read the historical application.
+    fn simulation_replay_intent(&self, command: &BrokerCommand) -> Result<SimulationIntent, Error> {
+        self.simulation_intent(command)
+    }
     fn simulation_receipt(&self, fact: &Fact) -> Result<Option<ApplicationReceipt>, Error>;
     fn simulation_order(&self, command: &BrokerCommand) -> Result<Option<OrderView>, Error>;
 }

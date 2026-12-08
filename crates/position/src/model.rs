@@ -253,6 +253,7 @@ pub struct Outcome {
 #[derive(Clone, Debug)]
 pub(crate) struct Book {
     pub id: String,
+    pub short: bool,
     pub qty: D,
     pub settled: D,
     pub cost: D,
@@ -269,6 +270,7 @@ impl Book {
     pub fn new(key: &Value, cycle: u64, at: &BigInt) -> Self {
         Self {
             id: format!("POS-{}", hash(&json!([key, cycle]))),
+            short: false,
             qty: D::zero(),
             settled: D::zero(),
             cost: D::zero(),
@@ -284,9 +286,11 @@ impl Book {
     }
     pub fn record(&self, spec: &Instrument, available: D, blocked: bool) -> Result<Value, Error> {
         let average = average_cost(&self.cost, &self.qty, spec.pp)?;
-        Ok(
-            json!({"id":self.id,"quantity":number(&self.qty),"settled":number(&self.settled),"unsettled":number(&(&self.qty-&self.settled)),"cost":number(&self.cost),"average":average,"realized_pnl":number(&self.realized),"realized_exact":number(&self.realized_exact),"fees":number(&self.fees),"cycle":self.cycle,"version":self.version,"opened":self.opened.to_string(),"updated":self.updated.to_string(),"closed":self.closed.as_ref().map(ToString::to_string),"status":if self.qty.is_zero(){"CLOSED"}else if blocked{"RECONCILING"}else{"OPEN"},"available":number(&available)}),
-        )
+        let mut snapshot = json!({"id":self.id,"quantity":number(&self.qty),"settled":number(&self.settled),"unsettled":number(&(&self.qty-&self.settled)),"cost":number(&self.cost),"average":average,"realized_pnl":number(&self.realized),"realized_exact":number(&self.realized_exact),"fees":number(&self.fees),"cycle":self.cycle,"version":self.version,"opened":self.opened.to_string(),"updated":self.updated.to_string(),"closed":self.closed.as_ref().map(ToString::to_string),"status":if self.qty.is_zero(){"CLOSED"}else if blocked{"RECONCILING"}else{"OPEN"},"available":number(&available)});
+        if self.short {
+            snapshot["position_side"] = json!("SHORT");
+        }
+        Ok(snapshot)
     }
 }
 #[derive(Clone, Debug)]

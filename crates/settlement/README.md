@@ -16,7 +16,9 @@
 
 ## 公开接口
 
-compile 的指令输入 schema 2 选择 BACKTEST 线性永续即时开仓。指令保存原交易与名义，现金腿只包含成交费用及返佣。明确的策略版本和各项拒绝条件见[结算契约](../../docs/settlement_model.md#线性永续开仓的即时结算)。
+`compile` 的指令输入 schema 3 表达有限回测的即时现金现货结算。买入付报价币并收到基础币，卖出反向结转。编译结果包含同一成交的本金腿与原币费用腿，交易日即生效，随原场所成交与规则版本重放。
+
+`compile` 的指令输入 schema 2 选择线性永续即时开仓，schema 4 选择即时平仓。开仓现金腿为返佣减收费。平仓额外计入原仓位交易证明的已实现盈亏。 [结算契约](../../docs/settlement_model.md#线性永续的即时结算)
 
 compile 将规范记录校验为 Instruction；resolve_schedule 解析明确日程。Authority::admit_order / register 登记指令，due 查询指定时间前到期项，mature 返回 Maturity；snapshot / snapshots 查询状态。
 

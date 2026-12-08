@@ -30,7 +30,9 @@ impl Manager {
             return Err(err("RISK_ORDER_REQUEST_CONFLICT"));
         }
         let r = &self.request_inputs[&k]["request"];
-        let q = dec(&r["quantity"], 18)?;
+        let q = (!r["quantity"].is_null())
+            .then(|| dec(&r["quantity"], 18))
+            .transpose()?;
         let n = dec(&r["notional"], self.precision)?;
         let increasing = r["effect"] == "OPEN";
         let fee = if increasing {
@@ -152,17 +154,25 @@ impl Manager {
                 let quantity = dec(&r["quantity"], 18)?;
                 let notional = dec(&r["notional"], self.precision)?;
                 let final_fill = boolean(&r["final_fill"])?;
-                let remaining = hold.remaining_quantity();
+                let remaining_notional = hold.remaining_notional();
+                let invalid_amount = match hold.remaining_quantity() {
+                    Some(remaining) => {
+                        quantity > remaining || final_fill != (quantity == remaining)
+                    }
+                    None => {
+                        notional <= Decimal::zero()
+                            || final_fill != (notional == remaining_notional)
+                    }
+                };
                 if quantity <= Decimal::zero()
-                    || quantity > remaining
-                    || notional > hold.remaining_notional()
-                    || final_fill != (quantity == remaining)
+                    || invalid_amount
+                    || (hold.increasing && notional > remaining_notional)
                 {
                     return Err(err("RISK_FILL_CONSERVATION_OR_TERMINAL"));
                 }
                 hold.sent = true;
                 hold.consumed_quantity += quantity;
-                hold.consumed_notional += notional;
+                hold.consumed_notional += notional.min(remaining_notional);
                 if final_fill {
                     hold.released_notional = hold.remaining_notional();
                     hold.state = "CONSUMED".into();
@@ -172,18 +182,26 @@ impl Manager {
             }
             "TERMINAL" => {
                 let outcome = text(&r["outcome"])?;
-                if !matches!(
+                if !(matches!(
                     outcome,
                     "CANCELLED" | "REJECTED" | "FAILED" | "EXPIRED" | "NOT_SENT"
-                ) {
+                ) || (outcome == "FILLED"
+                    && hold.quantity.is_none()
+                    && !hold.consumed_quantity.is_zero()))
+                {
                     return Err(err("RISK_TERMINAL_OUTCOME_INVALID"));
                 }
                 if outcome == "NOT_SENT" && hold.sent {
                     return Err(err("RISK_SENT_NOT_ABSENCE"));
                 }
-                hold.released_quantity = hold.remaining_quantity();
+                hold.released_quantity = hold.remaining_quantity().unwrap_or_default();
                 hold.released_notional = hold.remaining_notional();
-                hold.state = "RELEASED".into();
+                hold.state = if outcome == "FILLED" {
+                    "CONSUMED"
+                } else {
+                    "RELEASED"
+                }
+                .into();
                 hold.terminal = Some(outcome.into());
                 self.watermark = n;
             }

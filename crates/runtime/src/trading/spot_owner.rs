@@ -1,0 +1,381 @@
+//! 现金现货接入 Backtest 的统一事件循环。经济事实仍由 Session 应用。
+use super::{
+    MarketBar, Result, boundary, error,
+    execution::{Admission, EconomicOwner, FiniteEconomicOwner},
+    finite_owner::account_at,
+    task::check_scope,
+};
+use crate::{CompletedSession, RunConfiguration, Session, TradingInput, session::fingerprint};
+use onlyalpha_broker::{
+    ApplicationReceipt, BrokerCommand, Fact, FiniteRuntimeReader, MemoryBroker, OrderView, Scope,
+    SimulationIntent,
+};
+use onlyalpha_domain::{
+    base::OnlyDomainModel,
+    execution::OnlyOrderRequest,
+    identifiers::OnlyInstrumentId,
+    numeric::{OnlyDecimal, only_add, only_multiply},
+    strategy::{OrderIntent, ReadonlyAccountState},
+    time::OnlyTimestamp,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Bind the original matching source and the verified fixed conversion prices.
+pub fn spot_execution_fingerprint(
+    venue_source: &str,
+    rates: &BTreeMap<String, OnlyDecimal>,
+) -> String {
+    fingerprint(
+        &json!({"kind":"SPOT_FINITE_EXECUTION","venue_source":venue_source,"rates":rates.iter()
+        .map(|(currency,rate)| (currency, rate.to_string()))
+        .collect::<BTreeMap<_,_>>()}),
+    )
+}
+
+pub struct SpotSessionOwner<P> {
+    session: Session,
+    scope: Scope,
+    cluster: String,
+    instrument: OnlyInstrumentId,
+    base: String,
+    quote: String,
+    venue_source: String,
+    valuation_rates: BTreeMap<String, OnlyDecimal>,
+    market: Option<(OnlyTimestamp, OnlyDecimal)>,
+    day_index: u64,
+    admission: P,
+}
+
+impl<P> SpotSessionOwner<P>
+where
+    P: FnMut(&OrderIntent, &OnlyTimestamp, &OnlyDecimal) -> Result<Value>,
+{
+    /// `admission` 根据冻结的市场与费用政策产生现货 ADMIT payload。
+    /// Order 身份、交易输入和派发条件由本会话生成。
+    pub fn new(
+        session: Session,
+        scope: Scope,
+        venue_source: &str,
+        valuation_rates: BTreeMap<String, OnlyDecimal>,
+        admission: P,
+    ) -> Result<Self> {
+        check_scope(session.configuration(), "BACKTEST", &scope)?;
+        let config = session.configuration().record();
+        let invalid = || error("MEMORY_SPOT_OWNER_CONFIGURATION");
+        if config["schema_version"] != 4
+            || config["instruments"].as_array().map(Vec::len) != Some(1)
+        {
+            return Err(invalid());
+        }
+        let profiles = config["profiles"]
+            .as_object()
+            .filter(|p| p.len() == 1)
+            .ok_or_else(invalid)?;
+        let cluster = profiles.keys().next().ok_or_else(invalid)?.clone();
+        let symbol = config["instruments"][0]["id"]
+            .as_str()
+            .ok_or_else(invalid)?;
+        let instrument = symbol.parse().map_err(boundary)?;
+        let base = config["spot_base_currencies"][symbol]["code"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .into();
+        let quote = config["currency"]["code"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .into();
+        let balances = session.account_snapshot()?;
+        if !crate::session::sha(venue_source)
+            || session.binding().record()["execution"]
+                != spot_execution_fingerprint(venue_source, &valuation_rates)
+            || valuation_rates.iter().any(|(code, rate)| {
+                code == &base
+                    || code == &quote
+                    || rate.is_zero()
+                    || rate.is_negative()
+                    || balances["asset_balances"].get(code).is_none()
+            })
+        {
+            return Err(error("MEMORY_SPOT_VALUATION_BINDING"));
+        }
+        Ok(Self {
+            session,
+            scope,
+            cluster,
+            instrument,
+            base,
+            quote,
+            venue_source: venue_source.to_owned(),
+            valuation_rates,
+            market: None,
+            day_index: 0,
+            admission,
+        })
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn finish(mut self) -> Result<CompletedSession> {
+        for sequence in 1..=self.session.sequence() {
+            self.session.acknowledge(sequence)?;
+        }
+        self.session.finish()
+    }
+
+    fn input(&self, at: &OnlyTimestamp, op: &str, payload: Value) -> Result<Value> {
+        let sequence = self.session.sequence() + 1;
+        let at_ns = u64::try_from(at.unix_nanos()).map_err(boundary)?;
+        let day = at.to_datetime().map_err(boundary)?.date().to_string();
+        let mut record = self.scope.record();
+        record.as_object_mut().expect("canonical scope").extend(json!({
+            "schema_version":1,"cluster":self.cluster,"revision":self.session.configuration().record()["profiles"][&self.cluster]["revision"],
+            "input_id":format!("spot-{sequence}"),"source_ref":format!("spot-source-{sequence}"),
+            "time":at_ns,"runtime_sequence":sequence,"trading_day":day,"day_index":self.day_index,
+            "op":op,"payload":payload,
+        }).as_object().expect("input fields").clone());
+        Ok(record)
+    }
+}
+
+impl<P> EconomicOwner for SpotSessionOwner<P>
+where
+    P: FnMut(&OrderIntent, &OnlyTimestamp, &OnlyDecimal) -> Result<Value>,
+{
+    fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    fn prepare_market(&mut self, market: &MarketBar) -> Result<()> {
+        if market.instruments() != std::slice::from_ref(&self.instrument) {
+            return Err(error("MEMORY_SPOT_MARKET_SCOPE"));
+        }
+        let price: OnlyDecimal = market.cohort()[0]
+            .get("close")
+            .and_then(Option::as_ref)
+            .ok_or_else(|| error("MEMORY_SPOT_MARK_MISSING"))?
+            .to_string()
+            .parse()
+            .map_err(boundary)?;
+        if price.is_negative() || price.is_zero() {
+            return Err(error("MEMORY_SPOT_MARK_MISSING"));
+        }
+        let day = market.timestamp().to_datetime().map_err(boundary)?.date();
+        if self
+            .market
+            .as_ref()
+            .is_none_or(|(previous, _)| previous.to_datetime().is_ok_and(|time| time.date() != day))
+        {
+            self.day_index += 1;
+        }
+        self.market = Some((market.timestamp().clone(), price));
+        Ok(())
+    }
+
+    fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
+        let mut account = self.session.account_snapshot()?;
+        let balances = account["asset_balances"]
+            .as_object()
+            .ok_or_else(|| error("MEMORY_SPOT_BALANCES"))?;
+        let total = |key: &str| -> Result<OnlyDecimal> {
+            balances[key]["total"]
+                .as_str()
+                .ok_or_else(|| error("MEMORY_SPOT_BALANCES"))?
+                .parse()
+                .map_err(boundary)
+        };
+        let price = self
+            .market
+            .as_ref()
+            .filter(|(time, _)| time == at)
+            .map(|(_, price)| price)
+            .ok_or_else(|| error("MEMORY_SPOT_MARK_MISSING"))?;
+        let mut equity = only_add(
+            &total(&self.quote)?,
+            &only_multiply(&total(&self.base)?, price).map_err(boundary)?,
+        )
+        .map_err(boundary)?;
+        for code in balances.keys() {
+            if code == &self.base || code == &self.quote {
+                continue;
+            }
+            let balance = total(code)?;
+            if !balance.is_zero() {
+                let rate = self
+                    .valuation_rates
+                    .get(code)
+                    .ok_or_else(|| error("MEMORY_SPOT_FX_UNAVAILABLE"))?;
+                equity = only_add(&equity, &only_multiply(&balance, rate).map_err(boundary)?)
+                    .map_err(boundary)?;
+            }
+        }
+        account["equity"] = json!(equity.to_string());
+        account_at(
+            &self.cluster,
+            at,
+            &account,
+            &self.session.position_order_view()?,
+        )
+    }
+
+    fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission> {
+        if self.session.reconciling_venue_facts().next().is_some()
+            && intent.side().as_str() == "BUY"
+        {
+            return Ok(Admission {
+                facts: vec![
+                    json!({"kind":"SPOT_ADMISSION_REJECTED","reason":"MEMORY_VENUE_RECONCILIATION_REQUIRED"}),
+                ],
+                command: None,
+            });
+        }
+        let price = self
+            .market
+            .as_ref()
+            .filter(|(time, _)| time == at)
+            .map(|(_, price)| price)
+            .ok_or_else(|| error("MEMORY_SPOT_MARK_MISSING"))?;
+        let mut payload = (self.admission)(intent, at, price)?;
+        let request = OnlyOrderRequest::from_record(&payload["request"]).map_err(boundary)?;
+        if request.instrument_id() != &self.instrument
+            || request.instrument_id() != intent.instrument()
+            || request.side() != &intent.side()
+            || request.order_type() != &intent.order_type()
+            || request.time_in_force() != &intent.time_in_force()
+            || request.quantity().as_ref().map(|qty| qty.value()) != intent.quantity()
+            || request.quote_budget().as_ref() != intent.quote_budget()
+            || request.price().as_ref().map(|price| price.value()) != intent.limit_price()
+        {
+            return Err(error("MEMORY_SPOT_INTENT_MISMATCH"));
+        }
+        let now = u64::try_from(at.unix_nanos()).map_err(boundary)?;
+        let order = self
+            .session
+            .fee_order_preview(&self.cluster, &payload["request"], now)?["order_id"]["value"]
+            .clone();
+        payload["order"] = order.clone();
+        let input = TradingInput::from_record(self.input(at, "ADMIT", payload)?)?;
+        let applied = match self.session.apply(&input) {
+            Ok(applied) => applied,
+            Err(err)
+                if matches!(
+                    err.0.as_str(),
+                    "EXECUTION_RISK_DENIED"
+                        | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
+                        | "MEMORY_VENUE_RECONCILIATION_REQUIRED"
+                ) =>
+            {
+                return Ok(Admission {
+                    facts: vec![json!({"kind":"SPOT_ADMISSION_REJECTED","reason":err.0})],
+                    command: None,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+        let snapshot = self.session.order(
+            &self.cluster,
+            order.as_str().ok_or_else(|| error("MEMORY_SPOT_ORDER"))?,
+        )?;
+        let command = BrokerCommand::decode(&json!({"schema_version":1,"scope":self.scope.record(),
+            "operation":"SUBMIT","command_id":format!("SUBMIT-{}",fingerprint(input.record())),
+            "order":order,"client":snapshot["client_order_id"]["value"],"request":request.to_record(),
+        })).map_err(boundary)?;
+        Ok(Admission {
+            facts: vec![applied.record()],
+            command: Some(command),
+        })
+    }
+
+    fn apply_venue(&mut self, _: &Fact) -> Result<()> {
+        Err(error("MEMORY_ORIGINAL_VENUE_REQUIRED"))
+    }
+
+    fn apply_finite_venue(
+        &mut self,
+        fact: &Fact,
+        broker: &MemoryBroker,
+        visible_ns: i64,
+    ) -> Result<()> {
+        if broker.source_binding() != self.venue_source {
+            return Err(error("TRADING_TASK_VENUE_BINDING_MISMATCH"));
+        }
+        let raw = fact.record();
+        if raw["kind"] == "SPOT_FEE" {
+            return self.session.observe_spot_fee(fact, broker);
+        }
+        if self.simulation_receipt(fact).map_err(boundary)?.is_some() {
+            return Ok(());
+        }
+        let order = &raw["payload"]["order"];
+        let (op, payload) = match raw["kind"].as_str() {
+            Some("ACCEPTED") => (
+                "ACCEPT",
+                json!({"schema_version":1,"order":order,"venue_order":raw["payload"]["venue"]}),
+            ),
+            Some("TRADE") => ("FILL", json!({"schema_version":1,"order":order})),
+            Some(kind @ ("EXPIRED" | "CANCELLED" | "FILLED" | "REJECTED")) => (
+                "TERMINAL",
+                json!({"schema_version":1,"order":order,"outcome":kind}),
+            ),
+            _ => return Err(error("MEMORY_SPOT_OBSERVATION_KIND")),
+        };
+        let at = OnlyTimestamp::from_unix_nanos(visible_ns.into());
+        let mut input = self.input(&at, op, payload)?;
+        input["broker_record"] = raw;
+        self.session
+            .apply_spot_venue(&TradingInput::from_record(input)?, broker)?;
+        Ok(())
+    }
+}
+
+impl<P> FiniteRuntimeReader for SpotSessionOwner<P> {
+    fn simulation_replay_intent(
+        &self,
+        command: &BrokerCommand,
+    ) -> std::result::Result<SimulationIntent, onlyalpha_broker::Error> {
+        self.session.simulation_replay_intent(command)
+    }
+    fn simulation_intent(
+        &self,
+        command: &BrokerCommand,
+    ) -> std::result::Result<SimulationIntent, onlyalpha_broker::Error> {
+        self.session.simulation_intent(command)
+    }
+    fn simulation_order(
+        &self,
+        command: &BrokerCommand,
+    ) -> std::result::Result<Option<OrderView>, onlyalpha_broker::Error> {
+        self.session.simulation_order(command)
+    }
+    fn simulation_receipt(
+        &self,
+        fact: &Fact,
+    ) -> std::result::Result<Option<ApplicationReceipt>, onlyalpha_broker::Error> {
+        self.session.simulation_receipt(fact)
+    }
+}
+
+impl<P> FiniteEconomicOwner for SpotSessionOwner<P>
+where
+    P: FnMut(&OrderIntent, &OnlyTimestamp, &OnlyDecimal) -> Result<Value>,
+{
+    fn configuration(&self) -> &RunConfiguration {
+        self.session.configuration()
+    }
+    fn frozen_venue_binding(&self) -> Option<(&str, &str)> {
+        Some((
+            &self.venue_source,
+            self.session.binding().record()["input_pin"].as_str()?,
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/spot_backtest_port.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../tests/spot_fee_port.rs"]
+mod fee_tests;

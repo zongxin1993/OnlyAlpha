@@ -1,10 +1,10 @@
 //! 原命令、场所订单、已经发生的成交与待发布游标。
 use crate::{
     config::Config,
-    plan::{Plan, err, number, price_record, quantity_record},
+    plan::{Plan, base_quantity_precision, err, number, price_record, quantity_record},
     projection::Projection,
 };
-use bigdecimal::{BigDecimal as D, Zero};
+use bigdecimal::{BigDecimal as D, RoundingMode, Zero};
 use onlyalpha_broker::*;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -23,6 +23,7 @@ pub(crate) struct Order {
     pub status: &'static str,
     pub plan: Option<Plan>,
     filled: D,
+    filled_quote: D,
     held: D,
     reference: D,
     detail: Value,
@@ -33,18 +34,31 @@ impl Order {
             return Ok(None);
         }
         let c = self.submit.record();
-        Ok(Some(OrderView::decode(
-            &json!({"scope":c["scope"],"order":self.submit.order(),"client":self.submit.client(),
-            "venue":self.venue,"request":c["request"],"filled":self.filled.to_plain_string(),"status":self.status}),
-        )?))
+        let mut value = json!({"scope":c["scope"],"order":self.submit.order(),"client":self.submit.client(),
+            "venue":self.venue,"request":c["request"],"filled":self.filled.to_plain_string(),"status":self.status});
+        if !c["request"]["quote_budget"].is_null() {
+            value["filled_quote"] = json!(self.filled_quote.to_plain_string());
+        }
+        Ok(Some(OrderView::decode(&value)?))
     }
     pub fn record(&self) -> Value {
-        json!({"submit":self.submit.record(),"venue":self.venue,"status":self.status,"filled":self.filled.to_plain_string(),
+        let mut record = json!({"submit":self.submit.record(),"venue":self.venue,"status":self.status,"filled":self.filled.to_plain_string(),
             "held":self.held.to_plain_string(),"reference":self.reference.to_plain_string(),"detail":self.detail,
-            "plan":self.plan.as_ref().map(|p|json!({"id":p.id,"steps":p.steps,"accepted_bar":p.accepted_bar,"cursor":p.cursor,"version":p.version}))})
+            "plan":self.plan.as_ref().map(|p|json!({"id":p.id,"steps":p.steps,"accepted_bar":p.accepted_bar,"cursor":p.cursor,"version":p.version}))});
+        if !record["submit"]["request"]["quote_budget"].is_null() {
+            record["filled_quote"] = json!(self.filled_quote.to_plain_string());
+        }
+        record
     }
     pub fn open(&self) -> bool {
         matches!(self.status, "ACCEPTED" | "PARTIALLY_FILLED")
+    }
+    fn remaining(&self, request: &Value) -> Result<D, Error> {
+        if request["quote_budget"].is_null() {
+            Ok(number(&request["quantity"]["value"])? - &self.filled)
+        } else {
+            Ok(number(&request["quote_budget"]["amount"])? - &self.filled_quote)
+        }
     }
 }
 
@@ -59,6 +73,7 @@ struct Opening {
 #[derive(Clone)]
 pub(crate) struct State {
     opening: Option<Opening>,
+    cumulative_terminals: bool,
     pub now: i64,
     pub bar_sequence: u64,
     last_bar: BTreeMap<String, Value>,
@@ -85,9 +100,10 @@ impl State {
             })
     }
 
-    pub fn new(cash: &OnlyMoney) -> Result<Self, Error> {
+    pub fn new(cash: &OnlyMoney, config: &Config) -> Result<Self, Error> {
         Ok(Self {
             opening: None,
+            cumulative_terminals: config.linear_perpetual || config.cash_spot,
             now: 0,
             bar_sequence: 0,
             last_bar: BTreeMap::new(),
@@ -98,7 +114,7 @@ impl State {
             facts: Vec::new(),
             stream_at: Vec::new(),
             outbox: BTreeSet::new(),
-            projection: Projection::new(cash)?,
+            projection: Projection::new(cash, config.linear_perpetual)?,
             trade_count: 0,
         })
     }
@@ -145,10 +161,15 @@ impl State {
         }
         let delay = match c.operation() {
             Operation::Submit => {
+                let quote = !request["quote_budget"].is_null();
                 if !matches!(request["order_type"].as_str(), Some("MARKET" | "LIMIT"))
                     || !matches!(request["time_in_force"].as_str(), Some("DAY" | "GTC"))
                     || request["execution_intent"]["position_mode"] != "NETTING"
                     || request["execution_intent"]["close_scope"] != "ANY"
+                    || (quote && !cfg.cash_spot)
+                    || (cfg.linear_perpetual
+                        && request["execution_intent"]["position_effect"] == "CLOSE"
+                        && request["execution_intent"]["exposure_constraint"] != "REDUCE_ONLY")
                 {
                     return Ok(DispatchResult::Rejected);
                 }
@@ -178,6 +199,7 @@ impl State {
                     status: "SUBMITTED",
                     plan: None,
                     filled: D::zero(),
+                    filled_quote: D::zero(),
                     held: D::zero(),
                     reference: D::zero(),
                     detail: Value::Null,
@@ -238,11 +260,7 @@ impl State {
         let o = &mut self.orders[i];
         if o.open() {
             let req = &o.submit.record()["request"];
-            self.projection.release(
-                req,
-                &o.held,
-                &(number(&req["quantity"]["value"])? - &o.filled),
-            )?;
+            self.projection.release(req, &o.held, &o.remaining(req)?)?;
             o.held = D::zero();
             if let Some(plan) = &mut o.plan {
                 plan.version += 1;
@@ -255,7 +273,14 @@ impl State {
         } else {
             "".into()
         };
-        let payload = json!({"order":c.order(),"venue":o.venue,"reason":reason});
+        let mut payload = json!({"order":c.order(),"venue":o.venue,"reason":reason});
+        if self.cumulative_terminals {
+            payload["filled"] = json!(o.filled.normalized().to_plain_string());
+            payload["filled_quote"] = json!(o.filled_quote.normalized().to_plain_string());
+            if status == "REJECTED" {
+                payload["venue"] = Value::Null;
+            }
+        }
         self.emit(c, status, payload, 0)
     }
     fn accept(&mut self, i: usize, cfg: &Config, c: &BrokerCommand) -> Result<(), Error> {
@@ -302,7 +327,11 @@ impl State {
             Ok(p) => p,
             Err(e) => return self.terminal(i, c, "REJECTED", json!(e.to_string())),
         };
-        let qty = number(&req["quantity"]["value"])?;
+        let qty = if req["quote_budget"].is_null() {
+            number(&req["quantity"]["value"])?
+        } else {
+            D::zero()
+        };
         let side = &req["execution_intent"]["position_side"];
         if req["execution_intent"]["position_effect"] == "OPEN"
             && self.orders.iter().any(|o| {
@@ -433,9 +462,10 @@ impl State {
         self.advance(cfg, now)?;
         self.bar_sequence = seq;
         self.last_bar.insert(key, record.clone());
-        self.projection
-            .marks
-            .insert(instrument.to_string(), record["close"].clone());
+        self.projection.marks.insert(
+            onlyalpha_json::compact_text(&instrument),
+            record["close"].clone(),
+        );
         if self.opening.take().is_some() {
             return Ok(());
         }
@@ -459,6 +489,9 @@ impl State {
                 &req["price"]
             };
             loop {
+                if !self.orders[i].open() {
+                    break;
+                }
                 let p = self.orders[i].plan.as_ref().expect("open order has plan");
                 let Some((offset, q)) = p.steps.get(p.cursor) else {
                     break;
@@ -500,6 +533,23 @@ impl State {
                 };
             }
         }
+        if !req["quote_budget"].is_null() {
+            let remaining = o.remaining(req)?;
+            let precision = base_quantity_precision(req)?;
+            let affordable = (&remaining / &price).with_scale_round(precision, RoundingMode::Down);
+            let quantity = q.min(&affordable);
+            if quantity.is_zero() {
+                return self.terminal(i, &c, "EXPIRED", Value::Null);
+            }
+            let spent = quantity * &price;
+            let quote_precision = req["quote_budget"]["currency"]["precision"]
+                .as_i64()
+                .ok_or_else(|| err("VIRTUAL_QUOTE_FILL_PRECISION"))?;
+            if spent > remaining || spent.with_scale(quote_precision) != spent {
+                return Err(err("VIRTUAL_QUOTE_FILL_PRECISION"));
+            }
+            return self.fill_at(i, cfg, quantity, reference, price_record(&price, p)?);
+        }
         self.fill_at(i, cfg, q, reference, price_record(&price, p)?)
     }
     fn fill_at(
@@ -513,13 +563,15 @@ impl State {
         let o = &mut self.orders[i];
         let c = o.submit.clone();
         let req = &c.record()["request"];
-        let quantity =
-            quantity_record(q, req["quantity"]["precision"].as_i64().expect("validated"))?;
-        let left = number(&req["quantity"]["value"])? - &o.filled - q;
+        let quantity = quantity_record(q, base_quantity_precision(req)?)?;
+        let quote_order = !req["quote_budget"].is_null();
+        let spent = number(&price["value"])? * q;
+        let left = o.remaining(req)? - if quote_order { &spent } else { q };
         let remaining_hold = self.projection.remaining_hold(req, &o.reference, &left);
         self.projection
             .fill(req, q, &price, &(&o.held - &remaining_hold))?;
         o.filled += q;
+        o.filled_quote += spent;
         o.held = remaining_hold;
         o.status = if left.is_zero() {
             "FILLED"
@@ -537,12 +589,16 @@ impl State {
             "trade_id":id(format!("virtual-trade-{n:08}")),"venue_trade_id":id(format!("virtual-venue-trade-{n:08}")),
             "quantity":quantity,"price":price,"reference_price":reference,"ts_event":time,"ts_init":time,"liquidity_side":"TAKER",
             "external_event_id":format!("virtual-fill-{n:08}"),"external_sequence":self.facts.len()+1,"metadata":{}});
-        self.emit(
-            &c,
-            "TRADE",
-            json!({"order":c.order(),"fill":fill}),
-            cfg.fill_ns,
-        )
+        let expired = quote_order && o.status != "FILLED" && plan.cursor == plan.steps.len();
+        let mut payload = json!({"order":c.order(),"fill":fill});
+        if cfg.cash_spot {
+            payload["spot_fees"] = json!([]);
+        }
+        self.emit(&c, "TRADE", payload, cfg.fill_ns)?;
+        if expired {
+            self.terminal(i, &c, "EXPIRED", Value::Null)?;
+        }
+        Ok(())
     }
     pub fn pending_actions(&self) -> Vec<Value> {
         self.due

@@ -78,6 +78,119 @@ fn submit(id: &str, side: &str, instrument: &OnlyInstrumentId) -> BrokerCommand 
 }
 
 #[test]
+fn linear_perpetual_open_matches_when_cash_is_below_contract_notional() {
+    let cfg = json!({"matching": {"type": "NEXT_BAR_LINEAR_PERPETUAL"}});
+    let regular = json!({});
+    let bar = bar(30, "10.00");
+    for side in ["LONG", "SHORT"] {
+        let mut command = submit("open", "BUY", bar.instrument_id()).record();
+        let request = &mut command["request"];
+        request["quantity"]["value"] = json!("200");
+        request["order_type"] = json!("LIMIT");
+        request["price"] = bar.open().to_record();
+        if side == "SHORT" {
+            request["side"] = json!("SELL");
+            request["execution_intent"]["side"] = json!("SELL");
+            request["execution_intent"]["position_side"] = json!("SHORT");
+        }
+        let command = BrokerCommand::decode(&command).unwrap();
+        let mut simulated = venue(&cfg);
+        assert_eq!(
+            simulated.dispatch(&command).unwrap(),
+            DispatchResult::Received
+        );
+        simulated.on_bar(1, &bar).unwrap();
+        let records = simulated.checkpoint();
+        assert_eq!(records["facts"][0]["kind"], "ACCEPTED");
+        assert_eq!(records["facts"][1]["kind"], "TRADE");
+        let fill = &records["facts"][1]["payload"]["fill"];
+        assert_eq!(
+            crate::plan::number(&fill["quantity"]["value"]).unwrap(),
+            "200".parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+        assert_eq!(fill["price"], bar.open().to_record());
+        assert_eq!(
+            VirtualBroker::restore(
+                scope("BACKTEST"),
+                &"b".repeat(64),
+                cash(),
+                &cfg,
+                &records,
+                &digest(&records)
+            )
+            .unwrap()
+            .checkpoint(),
+            records
+        );
+        if side == "LONG" {
+            let mut cash_venue = venue(&regular);
+            cash_venue.dispatch(&command).unwrap();
+            cash_venue.on_bar(1, &bar).unwrap();
+            assert_eq!(cash_venue.checkpoint()["facts"][0]["kind"], "REJECTED");
+        }
+    }
+}
+
+#[test]
+fn quote_spot_uses_frozen_fill_quantities_and_expires_the_unspent_budget() {
+    let config = json!({"matching":{"type":"NEXT_BAR_CASH_SPOT","partial_fill":{
+        "mode":"SCHEDULE","steps":[
+            {"bar_offset":1,"quantity":"0.2"},
+            {"bar_offset":2,"quantity":"0.3"}
+        ]
+    }}});
+    let subsequent_bar = |minute, price| {
+        let mut record = bar(minute, "10.00").to_record();
+        for key in ["open", "high", "low", "close"] {
+            record[key]["value"] = json!(price);
+        }
+        OnlyBar::from_record(&record).unwrap()
+    };
+    let first = subsequent_bar(30, "100.00");
+    let mut command = submit("quote", "BUY", first.instrument_id()).record();
+    let mut budget = cash().to_record();
+    budget["amount"] = json!("100.00");
+    command["request"]["schema_version"] = json!(2);
+    command["request"]["quote_budget"] = budget;
+    command["request"]["quantity"] = Value::Null;
+    command["request"]["base_quantity_precision"] = json!(1);
+    let command = BrokerCommand::decode(&command).unwrap();
+    let mut simulated = venue(&config);
+    simulated.on_bar(1, &first).unwrap();
+    simulated.dispatch(&command).unwrap();
+    simulated.on_bar(2, &subsequent_bar(31, "100.00")).unwrap();
+    let checkpoint = simulated.checkpoint();
+    let mut restored = VirtualBroker::restore(
+        scope("BACKTEST"),
+        &"b".repeat(64),
+        cash(),
+        &config,
+        &checkpoint,
+        &digest(&checkpoint),
+    )
+    .unwrap();
+    for owner in [&mut simulated, &mut restored] {
+        owner.on_bar(3, &subsequent_bar(32, "120.00")).unwrap();
+        let facts = owner.checkpoint()["facts"].as_array().unwrap().to_vec();
+        assert_eq!(
+            facts
+                .iter()
+                .map(|f| f["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["ACCEPTED", "TRADE", "TRADE", "EXPIRED"]
+        );
+        assert_eq!(facts[1]["payload"]["fill"]["quantity"]["value"], "0.2");
+        assert_eq!(facts[2]["payload"]["fill"]["quantity"]["value"], "0.3");
+        assert_eq!(facts[3]["payload"]["filled"], "0.5");
+        assert_eq!(facts[3]["payload"]["filled_quote"], "56");
+        let order = owner.state.orders[0].view().unwrap().unwrap().record();
+        assert_eq!(order["request"]["quantity"], Value::Null);
+        assert_eq!(order["request"]["quote_budget"]["amount"], "100.00");
+    }
+    assert_eq!(restored.checkpoint(), simulated.checkpoint());
+}
+
+#[test]
 fn next_open_fills_each_side_in_full_at_the_open_and_replays_the_original_facts() {
     let cfg = matching();
     let mut venue = venue(&cfg);

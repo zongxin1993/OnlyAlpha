@@ -188,7 +188,15 @@ fn malformed_scopes_out_of_order_overfills_and_terminals_are_unchanged() {
             .to_string(),
         "0"
     );
-    assert_eq!(snapshot(&m).remaining_quantity().value().to_string(), "4");
+    assert_eq!(
+        snapshot(&m)
+            .remaining_quantity()
+            .as_ref()
+            .unwrap()
+            .value()
+            .to_string(),
+        "4"
+    );
     assert!(m.get("foreign", "runtime-ORDER-000001").is_err());
 }
 #[test]
@@ -309,7 +317,10 @@ fn all_terminal_variants_keep_fills_and_never_regress() {
         assert_eq!(m.apply(&c).unwrap().result, ApplyResult::Applied);
         let s = snapshot(&m);
         assert_eq!(s.filled_quantity().value().to_string(), "1");
-        assert_eq!(s.remaining_quantity().value().to_string(), "3");
+        assert_eq!(
+            s.remaining_quantity().as_ref().unwrap().value().to_string(),
+            "3"
+        );
         assert_eq!(s.cumulative_price_quantity().to_string(), "10.01");
         let before = m.checkpoint().unwrap();
         assert_eq!(m.apply(&c).unwrap().result, ApplyResult::Duplicate);

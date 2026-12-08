@@ -1,5 +1,5 @@
 //! 模拟场所观察到的现金和持仓。交易许可与正式会计仍由 Runtime 决定。
-use super::plan::{domain_value, err, number, quantity_record};
+use super::plan::{base_quantity_precision, domain_value, err, number, quantity_record};
 use bigdecimal::{BigDecimal as D, RoundingMode, Zero};
 use onlyalpha_broker::{Error, Scope, Snapshot};
 use onlyalpha_domain::{
@@ -33,13 +33,14 @@ struct Position {
 pub(crate) struct Projection {
     currency: OnlyCurrency,
     scale: i64,
+    linear_perpetual: bool,
     cash: D,
     held: D,
     positions: BTreeMap<(String, String), Position>,
     pub marks: BTreeMap<String, Value>,
 }
 impl Projection {
-    pub fn new(initial: &OnlyMoney) -> Result<Self, Error> {
+    pub fn new(initial: &OnlyMoney, linear_perpetual: bool) -> Result<Self, Error> {
         let money = initial.to_record();
         let cash = number(&money["amount"])?;
         if cash < D::zero() {
@@ -48,6 +49,7 @@ impl Projection {
         Ok(Self {
             currency: initial.currency().clone(),
             scale: i64::from(initial.currency().precision()),
+            linear_perpetual,
             cash,
             held: D::zero(),
             positions: BTreeMap::new(),
@@ -79,7 +81,19 @@ impl Projection {
             {
                 return None;
             }
-            if key.1 == "LONG" {
+            if key.1 == "LONG" && !self.linear_perpetual {
+                if !r["quote_budget"].is_null() {
+                    let budget = OnlyMoney::from_record(&r["quote_budget"]).ok()?;
+                    if budget.currency() != &self.currency {
+                        return None;
+                    }
+                    let amount = number(&r["quote_budget"]["amount"]).ok()?;
+                    if amount > &self.cash - &self.held {
+                        return None;
+                    }
+                    self.held += &amount;
+                    return Some(amount);
+                }
                 let amount = self.rounded(price * q);
                 if amount > &self.cash - &self.held {
                     return None;
@@ -110,6 +124,7 @@ impl Projection {
         let key = Self::key(r);
         let exact = number(&price["value"])?;
         let cost = self.rounded(&exact * q);
+        let quantity_precision = base_quantity_precision(r)?;
         let p = self
             .positions
             .entry(key.clone())
@@ -119,11 +134,9 @@ impl Projection {
                 quantity: D::zero(),
                 held: D::zero(),
                 average: None,
-                precision: r["quantity"]["precision"].as_i64().expect("validated"),
+                precision: quantity_precision,
             });
-        p.precision = p
-            .precision
-            .max(r["quantity"]["precision"].as_i64().expect("validated"));
+        p.precision = p.precision.max(quantity_precision);
         let average = p
             .average
             .as_ref()
@@ -132,7 +145,7 @@ impl Projection {
             .unwrap_or_default();
         if Self::opening(r) {
             let total = &average * &p.quantity
-                + if key.1 == "LONG" {
+                + if key.1 == "LONG" && !self.linear_perpetual {
                     cost.clone()
                 } else {
                     &exact * q
@@ -144,7 +157,7 @@ impl Projection {
                     .map_err(|_| err("VIRTUAL_AVERAGE_PRICE"))?
                     .to_record(),
             );
-            if key.1 == "LONG" {
+            if key.1 == "LONG" && !self.linear_perpetual {
                 self.cash -= cost;
                 self.held -= released;
             }
@@ -154,11 +167,14 @@ impl Projection {
             if p.quantity.is_zero() {
                 p.average = None;
             }
-            if key.1 == "LONG" {
-                self.cash += cost;
-            } else {
-                self.cash +=
-                    ((&average - exact) * q).with_scale_round(self.scale, RoundingMode::HalfEven);
+            // The admitted execution session owns derivative cash and collateral.
+            if !self.linear_perpetual {
+                if key.1 == "LONG" {
+                    self.cash += cost;
+                } else {
+                    self.cash += ((&average - exact) * q)
+                        .with_scale_round(self.scale, RoundingMode::HalfEven);
+                }
             }
         }
         Ok(())
@@ -170,6 +186,9 @@ impl Projection {
         now: i64,
         balance: bool,
     ) -> Result<Snapshot, Error> {
+        if self.linear_perpetual {
+            return Err(err("VIRTUAL_PERPETUAL_ACCOUNT_UNAVAILABLE"));
+        }
         let money = |n: &D| -> Result<Value, Error> {
             Ok(
                 OnlyMoney::new(domain_value(n, self.scale)?, self.currency.clone())
@@ -211,7 +230,11 @@ impl Projection {
             "frozen":quantity_record(&p.held,p.precision)?,"available":quantity_record(&(&p.quantity-&p.held),p.precision)?,"average_price":p.average}}))).collect()
     }
     pub fn remaining_hold(&self, r: &Value, price: &D, remaining: &D) -> D {
-        if Self::opening(r) && r["side"] == "BUY" {
+        if self.linear_perpetual {
+            D::zero()
+        } else if !r["quote_budget"].is_null() {
+            remaining.clone()
+        } else if Self::opening(r) && r["side"] == "BUY" {
             self.rounded(price * remaining)
         } else {
             D::zero()

@@ -11,6 +11,7 @@ pub mod finite_owner;
 pub mod live;
 pub mod portfolio;
 pub mod sim;
+pub mod spot_owner;
 use onlyalpha_universe::VerifiedMembership;
 use portfolio::{
     PortfolioBook, PortfolioCallback, PortfolioInputEvidence, PortfolioIntent, TradingUniverse,

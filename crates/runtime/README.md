@@ -137,6 +137,12 @@ let slice = report.slice_view(0, 0)?;
 
 调用方可用 [`RunConfiguration::cash_backtest`](src/session.rs) 校验现货标的和账户资金，唯一策略资金簇的分配本金须等于账户本金。此装配入口以冻结定义的内容指纹作为本地策略修订。[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、按时到达的原始 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
 
+现金现货逐币结算可用 [`RunConfiguration::spot_cash_backtest`](src/session.rs) 绑定单标的、基础币和初始逐币余额。`Session::apply_spot_venue` 从原 Broker 日志复核成交、费用和终态，同一观察重复提交保持幂等；证据齐备后重提交待对账观察，读取已应用事件及逐币余额。线性永续通过 `Session::apply_original` 绑定冻结市场截点和 Broker 来源，经济会话处理净仓多空开平、只减仓、资金费与保证金释放。
+
+[`SpotSessionOwner`](src/trading/spot_owner.rs) 与 `MemoryBacktestVenue` 通过 `backtest_with_ports` 接入统一事件循环。`OrderIntent::quote_market_buy` 声明报价币本金上限，装配时核对委托单位和金额，并提供冻结费用上限和市场准入政策。策略账户以当前已见收盘价估算基础币，以运行绑定复核的固定报价计算第三币价值。缺少非零币种估值时保留原币余额，策略账户返回估值缺失。待对账回报继续留在原 Broker 日志中，场所允许处理随后到达的事实，并用推进后的原日志重新检查；输入耗尽仍未闭合时返回 `VENUE_SPOT_RECONCILIATION_INCOMPLETE`。
+
+[`Session::spot_replay_checkpoint` 和 `restore_spot_prefix`](src/trading/spot_replay.rs) 用调用方保留的摘要绑定现货会话与原 Broker 日志。恢复沿原观察的可见前缀重新验证成交、补费、终态和回执。成交已经入账但 Broker 尚未确认时，补费继续待对账。恢复后先确认原成交，再处理补费，重放期间成交和费用各入账一次。已确认的部分成交及未闭合冻结随同前缀恢复，调用方再接回受控场所。
+
 该入口接受一个标的和一个策略资金簇。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 通过公共 `verify_callback_backtest` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
 
 单期归因可用 [BacktestAttributionSelection](src/trading/backtest/attribution.rs) 指定两个样本内的 MarketInput 身份，并调用 [finish_with_attribution](src/trading/backtest/callback.rs)。完成验证按精确收盘事件保留两端 owner 状态和窗口内已应用费用。已完成结果的 `attribution_window()` 提供只读投影，读取时无需再执行策略。投影用于尚未发布的库级回测结果。

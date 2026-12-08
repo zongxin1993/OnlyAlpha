@@ -1588,7 +1588,7 @@ fn market_rule_and_strategy_plugins_enforce_contract_invariants_and_determinism(
     );
     assert_eq!(strat_out_a.value[0].side(), OnlyOrderSide::Buy);
     assert_eq!(strat_out_a.value[0].order_type(), OnlyOrderType::Limit);
-    assert_eq!(strat_out_a.value[0].quantity(), &dom("13"));
+    assert_eq!(strat_out_a.value[0].quantity(), Some(&dom("13")));
     assert_eq!(strat_out_a.value[0].limit_price(), Some(&dom("50000.50")));
     assert_eq!(strat_out_a.value[0].time_in_force(), OnlyTimeInForce::Gtc);
     assert_eq!(strat_out_a.value[0].reason_code(), "SIGNAL_MOMENTUM_ENTRY");
@@ -1668,11 +1668,11 @@ fn market_rule_and_strategy_plugins_enforce_contract_invariants_and_determinism(
     let replay = manager_a.get_strategy(updated.binding()).unwrap();
     assert_eq!(
         replay.on_event(&active_factors, &account).unwrap().value[0].quantity(),
-        &dom("21")
+        Some(&dom("21"))
     );
     assert_eq!(
         held.on_event(&active_factors, &account).unwrap().value[0].quantity(),
-        &dom("13")
+        Some(&dom("13"))
     );
     drop((held, updated, replay));
     assert!(

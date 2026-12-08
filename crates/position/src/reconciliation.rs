@@ -99,7 +99,12 @@ impl Manager {
                 blocking = true;
             }
         }
-        if total > &zero && r["position_side"] != "LONG" {
+        let position_side = if local.is_some_and(|b| b.short) {
+            "SHORT"
+        } else {
+            "LONG"
+        };
+        if total > &zero && r["position_side"] != position_side {
             differences.push(
                 json!({"field":"position_side","authority":"BROKER","severity":"BLOCK_INSTRUMENT"}),
             );
