@@ -19,6 +19,7 @@ mod cvar;
 mod exact;
 mod exposure_constraints;
 mod exposure_weights;
+mod holding_constraints;
 mod hrp;
 mod linear;
 mod optimization_weights;
@@ -269,6 +270,25 @@ pub struct ActiveWeightConstraint<'a> {
 pub struct ExposureConstraints<'a> {
     pub group_weights: Option<GroupWeightConstraint<'a>>,
     pub active_weights: Option<ActiveWeightConstraint<'a>>,
+}
+
+/// 决定入选资产是固定持仓名单还是可优化的候选池。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldingMode {
+    /// 全部入选标的都必须有正目标权重。
+    Fixed,
+    /// 由优化目标从入选池确定最终正仓。
+    Optimize,
+}
+
+/// 按发布的正目标权重计量的持仓约束，现金不计入持仓数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoldingConstraints {
+    pub mode: HoldingMode,
+    /// 正仓的统一下限。省略时使用最小发布单位。
+    pub min_position_weight: Option<OnlyDecimal>,
+    pub min_holdings: Option<usize>,
+    pub max_holdings: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -601,6 +621,77 @@ pub fn optimize_with_exposure_constraints(
     )
 }
 
+/// 在固定名单或候选池中求解持仓权重与数量受限的目标。
+/// 支持 All、TopK、最小 CVaR 和稳健最大收益。
+pub fn optimize_with_holding_constraints(
+    candidates: &[Candidate],
+    selection: Selection<'_>,
+    objective: OptimizationObjective<'_>,
+    constraints: &Constraints,
+    holding: &HoldingConstraints,
+) -> Result<Allocation, PortfolioError> {
+    if holding.min_position_weight.is_none()
+        && holding.min_holdings.is_none()
+        && holding.max_holdings.is_none()
+    {
+        return Err(PortfolioError::InvalidInput(
+            "holding optimization requires a minimum weight or holding count limit",
+        ));
+    }
+    if !matches!(
+        objective,
+        OptimizationObjective::MinimumCvar { .. }
+            | OptimizationObjective::RobustMaximumReturn { .. }
+    ) {
+        return Err(PortfolioError::InvalidInput(
+            "holding optimization requires MinimumCvar or RobustMaximumReturn",
+        ));
+    }
+    if selection.holdings().is_some() {
+        return Err(PortfolioError::InvalidInput(
+            "optimization requires All or Top-K selection",
+        ));
+    }
+    let (budget, min_cash_weight) = Budget::parse(constraints)?;
+    let limits = holding_constraints::HoldingLimits::new(holding, min_cash_weight)?;
+    let selected = select_for_optimization(candidates, selection)?;
+    match objective {
+        OptimizationObjective::MinimumCvar {
+            instruments,
+            scenario_losses,
+            confidence,
+        } => cvar::construct_with_holdings(
+            selected,
+            budget,
+            instruments,
+            scenario_losses,
+            confidence,
+            &limits,
+        ),
+        OptimizationObjective::RobustMaximumReturn {
+            estimates,
+            uncertainty_budget,
+        } => robust::construct_with_holdings(
+            selected,
+            budget,
+            estimates,
+            uncertainty_budget,
+            &limits,
+        ),
+        _ => unreachable!("holding objective checked at entry"),
+    }
+}
+
+fn select_for_optimization<'a>(
+    candidates: &'a [Candidate],
+    selection: Selection<'_>,
+) -> Result<Vec<Selected<'a>>, PortfolioError> {
+    let one = "1".parse()?;
+    let mut selected = select(candidates, selection, false, &one)?;
+    selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    Ok(selected)
+}
+
 enum OptimizationInput<'a> {
     Turnover(&'a TurnoverConstraint<'a>),
     Trade(&'a TradeConstraints<'a>),
@@ -623,9 +714,7 @@ fn optimize_targets(
     if !matches!(input, Some(OptimizationInput::Exposure(_))) {
         budget.require_minimum_cash(&min_cash_weight)?;
     }
-    let one = "1".parse()?;
-    let mut selected = select(candidates, selection, false, &one)?;
-    selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+    let selected = select_for_optimization(candidates, selection)?;
     let turnover;
     let limits;
     let exposure;
@@ -1202,3 +1291,7 @@ mod trade_optimization_tests;
 #[cfg(test)]
 #[path = "tests/exposure_optimization.rs"]
 mod exposure_optimization_tests;
+
+#[cfg(test)]
+#[path = "tests/holding_optimization.rs"]
+mod holding_optimization_tests;

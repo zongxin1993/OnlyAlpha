@@ -84,6 +84,12 @@ pub(super) enum OptimizationWeights<'a> {
     Turnover(&'a Turnover, TurnoverWeights),
     Trade(&'a TradeLimits, TradeWeights),
     Exposure(&'a ExposureLimits, ExposureWeights),
+    Holding(ExposureWeights),
+}
+
+pub(super) struct ObjectiveBound {
+    pub(super) numerator: OnlyDecimal,
+    pub(super) denominator: OnlyDecimal,
 }
 
 pub(super) struct Movement<'a> {
@@ -109,7 +115,7 @@ impl Movement<'_> {
 
 impl OptimizationWeights<'_> {
     pub(super) fn movements(&self) -> impl ExactSizeIterator<Item = Movement<'_>> {
-        // 暴露约束以组合投资额等式守恒。原有入口仍由锚点吸收反向位移。
+        // 暴露和持仓约束以组合投资额等式守恒，其余模式由锚点吸收反向位移。
         let (movements, assets, anchor): (&[_], Option<&[usize]>, Option<usize>) = match self {
             Self::Unconstrained(initial) => (&initial.movements, None, Some(initial.anchor)),
             Self::Turnover(_, weights) => (
@@ -122,7 +128,7 @@ impl OptimizationWeights<'_> {
                 Some(&weights.assets),
                 Some(weights.assets[weights.starting.anchor]),
             ),
-            Self::Exposure(_, weights) => (&weights.movements, None, None),
+            Self::Exposure(_, weights) | Self::Holding(weights) => (&weights.movements, None, None),
         };
         movements.iter().map(move |(coordinate, direction)| {
             let asset = assets.map_or(*coordinate, |axis| axis[*coordinate]);
@@ -142,7 +148,7 @@ impl OptimizationWeights<'_> {
             Self::Unconstrained(initial) => initial.constraints(width),
             Self::Turnover(_, weights) => weights.constraints(width),
             Self::Trade(_, weights) => weights.constraints(width),
-            Self::Exposure(_, weights) => weights.constraints(width),
+            Self::Exposure(_, weights) | Self::Holding(weights) => weights.constraints(width),
         }
     }
 
@@ -155,7 +161,9 @@ impl OptimizationWeights<'_> {
             Self::Trade(_, weights) => Ok(Cow::Owned(
                 weights.aggregate(&weights.starting.weights, &"1".parse()?)?,
             )),
-            Self::Exposure(_, weights) => Ok(Cow::Borrowed(&weights.starting)),
+            Self::Exposure(_, weights) | Self::Holding(weights) => {
+                Ok(Cow::Borrowed(&weights.starting))
+            }
         }
     }
 
@@ -168,7 +176,9 @@ impl OptimizationWeights<'_> {
             Self::Unconstrained(initial) => initial.recover(displacements, denominator),
             Self::Turnover(_, weights) => weights.starting.recover(displacements, denominator),
             Self::Trade(_, weights) => weights.starting.recover(displacements, denominator),
-            Self::Exposure(_, weights) => weights.recover(displacements, denominator),
+            Self::Exposure(_, weights) | Self::Holding(weights) => {
+                weights.recover(displacements, denominator)
+            }
         }
     }
 
@@ -179,7 +189,7 @@ impl OptimizationWeights<'_> {
         budget: &Budget,
     ) -> Result<Cow<'a, [OnlyDecimal]>, PortfolioError> {
         match self {
-            Self::Unconstrained(_) => {
+            Self::Unconstrained(_) | Self::Holding(_) => {
                 validate_weights(numerators, denominator, budget)?;
                 Ok(Cow::Borrowed(numerators))
             }
@@ -209,6 +219,9 @@ impl OptimizationWeights<'_> {
     ) -> Result<(Allocation, Vec<OnlyDecimal>), PortfolioError> {
         let (allocation, published, limits) = match self {
             Self::Unconstrained(_) => return publish(selected, budget, numerators),
+            Self::Holding(weights) => {
+                return weights.publish(selected, budget, numerators, denominator);
+            }
             Self::Turnover(limit, weights) => {
                 let (allocation, published) =
                     weights.publish(selected, budget, numerators, denominator)?;
