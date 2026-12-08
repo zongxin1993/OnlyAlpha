@@ -1,0 +1,14 @@
+{
+  "provider": "BINANCE",
+  "product": "USD_M",
+  "endpoint": "/fapi/v1/klines",
+  "price_family": "CONTRACT",
+  "symbol": "BTCUSDT",
+  "interval_minutes": 1,
+  "data_version": "fixture-v2",
+  "start_ms": 1788249420000,
+  "end_ms": 1788249780000,
+  "captured_at_ms": 1788436800000,
+  "raw_sha256": "a9aea9e4594d3193519cb5bcb64e784a16f4703d3aa09e5510e9a66c078f8535",
+  "fingerprint": "cf9c7b6938aedf1f5488edb3004c71bc4449b2cec8bd1e50fdf7d724ec1fa854"
+}

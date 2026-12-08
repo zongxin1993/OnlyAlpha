@@ -33,6 +33,7 @@ USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串�
 - [`reference_capture`](src/reference_capture.rs) 严格读取 Spot 两份或 USD-M 四份原始响应，按 v3 身份域绑定端点、请求范围、原字节 SHA 和相应来源。Spot HTTP 请求和捕获使用同一紧凑 UTF-8 symbols 参数。USD-M 公开源与账户源各自验证，杠杆档的小数直接按精确十进制读取。
 - [`reference_store`](src/reference_store.rs) 在调用方提供的私有根中分别原子发布 Spot 捕获及语义资源。原响应按字节保存，清单与语义文件使用紧凑 UTF-8。publish_spot 的返回值包含首份清单 SHA，调用方独立保存后用于重读和再发布。调用方也可从首次捕获预先计算并保存清单 SHA，用于首写中断后的重试。已有语义资源须提供可信摘要，缺失资源只按该摘要绑定的原内容恢复。
 - [USD-M 历史组件](component/src/history.rs) 提供 USD-M contract/mark/index 的 1m 历史和 funding 历史，保留原始响应，校验半开范围、页内顺序、游标进展与返回标的；Index 使用 `pair`，其他端点使用 `symbol`。另提供 exchangeInfo/fundingInfo 公共规则输入，不查询私有账户/杠杆数据。
+- [`usdm_contract_history::replay_bars`](src/usdm_contract_history.rs) 从冻结原件读取一段连续的 USD-M 1 分钟合约 K 线。调用方提供独立固定的捕获摘要和规范线性永续标的。入口核对原文 SHA-256、端点、价格类型、标的、数据版本及开盘时间窗口，逐行校验完整时间网格并返回闭合 BAR。覆盖不完整或与捕获绑定不符时拒绝返回数据。
 - [`usdm_facts`](src/usdm_facts.rs) 提供 USD-M contract Bar、MARK/INDEX 参考事实及同一资金费时点的 mark/rate 配对。`Context` 显式传入证券、数据集版本、来源序列及实际到达时间。配对事实共用来源摘要及证据 ID，按 Domain 的稳定顺序先 mark 后 rate。
 
 Funding 来源摘要由 `onlyalpha.binance.funding-source.v2`、一个 NUL 字节和完整服务商记录的紧凑 UTF-8 JSON 依次计算 SHA-256。对象键递归排序，数组顺序及扩展字段保留，数字使用精确编码。例如 `1e0` 和 `1e+0` 编码相同，`1`、`1.0`、`1e+0` 各有独立的编码。`provider_evidence_id` 是 `BINANCE-USDM-FUNDING-` 加上该小写十六进制摘要。`source_cut_row` 同时保留原文，并直接对收到的原始行字节计算 `raw_sha256`。

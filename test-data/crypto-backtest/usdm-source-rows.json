@@ -1,0 +1,70 @@
+[
+  {
+    "raw": "{\"T\":1788249480000,\"p\":\"60000.00\",\"s\":\"BTCUSDT\"}",
+    "raw_sha256": "17c92fa364b052786c086680d0f79396ec8f402b8e8036759c8e165ad96e1b17",
+    "facts": [
+      {
+        "schema_version": 2,
+        "instrument_id": {
+          "schema_version": 1,
+          "symbol": {"schema_version": 1, "value": "BTCUSDT-PERP"},
+          "venue": {"schema_version": 1, "value": "BINANCE"}
+        },
+        "ts_init": "2026-09-01T07:58:00Z",
+        "source": "BINANCE_USDM",
+        "source_sequence": 1,
+        "data_version": "fixture-v2",
+        "provider_evidence_id": null,
+        "source_record_hash": null,
+        "fact_id": "BINANCE-USDM-REFERENCE_PRICE-5383d5b78b2f09ea34c98f9aadf0bf9ffbb14b6b4b396953d83b8fa0d313384b",
+        "revision": 0,
+        "kind": "MARK",
+        "value": {"schema_version": 1, "precision": 2, "value": "60000.00"},
+        "ts_event": "2026-09-01T07:58:00Z"
+      }
+    ]
+  },
+  {
+    "raw": "{\"symbol\":\"BTCUSDT\",\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"rateType\":\"Regular\"}",
+    "raw_sha256": "7a0ee8c7bbf7418bd7e9056ded176a1a25c39252d63ca834f31274fbd0d369f3",
+    "facts": [
+      {
+        "schema_version": 2,
+        "instrument_id": {
+          "schema_version": 1,
+          "symbol": {"schema_version": 1, "value": "BTCUSDT-PERP"},
+          "venue": {"schema_version": 1, "value": "BINANCE"}
+        },
+        "ts_init": "2026-09-01T08:00:01Z",
+        "source": "BINANCE_USDM",
+        "source_sequence": 7,
+        "data_version": "fixture-v2",
+        "provider_evidence_id": "BINANCE-USDM-FUNDING-09b6ec3f10ba80993978159d1257ba79ccaf08f26a4872b10f4754e61c5dabd8",
+        "source_record_hash": "09b6ec3f10ba80993978159d1257ba79ccaf08f26a4872b10f4754e61c5dabd8",
+        "fact_id": "BINANCE-USDM-FUNDING_MARK-60b74aa2f0f9b17c17b996b352998f8ea39b86600e0c13c10f1364aa73c9627b",
+        "revision": 1,
+        "kind": "MARK",
+        "value": {"schema_version": 1, "precision": 2, "value": "60000.00"},
+        "ts_event": "2026-09-01T08:00:00Z"
+      },
+      {
+        "schema_version": 2,
+        "instrument_id": {
+          "schema_version": 1,
+          "symbol": {"schema_version": 1, "value": "BTCUSDT-PERP"},
+          "venue": {"schema_version": 1, "value": "BINANCE"}
+        },
+        "ts_init": "2026-09-01T08:00:01Z",
+        "source": "BINANCE_USDM",
+        "source_sequence": 7,
+        "data_version": "fixture-v2",
+        "provider_evidence_id": "BINANCE-USDM-FUNDING-09b6ec3f10ba80993978159d1257ba79ccaf08f26a4872b10f4754e61c5dabd8",
+        "source_record_hash": "09b6ec3f10ba80993978159d1257ba79ccaf08f26a4872b10f4754e61c5dabd8",
+        "fact_id": "BINANCE-USDM-FUNDING_RATE-d895a6149eba08e576eec3f5d3b7bbb51bc04009e5504925beebcd08aae725b1",
+        "revision": 0,
+        "rate": "0.0001",
+        "funding_time": "2026-09-01T08:00:00Z"
+      }
+    ]
+  }
+]

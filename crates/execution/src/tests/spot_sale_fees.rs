@@ -152,6 +152,97 @@ fn full_spot_sale_consumes_only_gross_risk_quantity_and_releases_unused_base_fee
 }
 
 #[test]
+fn base_fee_reduces_spot_inventory_and_the_strategy_can_sell_only_the_net_credit() {
+    let (config, base) = configuration();
+    let quote = &config["currency"];
+    let mut owner = Components::new(config.clone()).unwrap();
+    let buy = admission(
+        1,
+        "BUY",
+        "1.000",
+        asset(quote, "10.00"),
+        json!([
+            {"maximum":asset(&base,"0.020"),"from_credit":true},
+            {"maximum":asset(quote,"0.10"),"from_credit":false}
+        ]),
+    );
+    owner.spot_operation(&buy, &Value::Null).unwrap();
+    let held = owner.account.snapshot();
+    assert_eq!(held["asset_balances"]["BTC"]["frozen"], "0.000");
+    assert_eq!(held["asset_balances"]["CNY"]["frozen"], "10.10");
+
+    execute(
+        &mut owner,
+        2,
+        1,
+        "1.000",
+        "10.00",
+        json!([
+            {"amount":asset(&base,"0.010"),"from_credit":true},
+            {"amount":asset(quote,"0.05"),"from_credit":false}
+        ]),
+    );
+    let bought = owner.account.snapshot();
+    assert_eq!(bought["asset_balances"]["BTC"]["available"], "0.990");
+    assert_eq!(bought["asset_balances"]["CNY"]["available"], "989.95");
+    assert_eq!(bought["asset_balances"]["CNY"]["frozen"], "0.00");
+    assert_eq!(bought["fees_by_asset"], json!({"BTC":"0.010","CNY":"0.05"}));
+    let position = owner.position.cluster("cluster", "600000.XSHG").unwrap();
+    assert_eq!(position["available"], "0.99");
+    let opened = owner.order.get("cluster", &support::order(1)).unwrap();
+    assert_eq!(opened.to_record()["filled_quantity"]["value"], "1.000");
+
+    let before = owner.state_data();
+    let excess = admission(4, "SELL", "0.991", asset(&base, "0.991"), json!([]));
+    assert_eq!(
+        owner.spot_operation(&excess, &Value::Null).unwrap_err().0,
+        "EXECUTION_RISK_DENIED"
+    );
+    assert_eq!(owner.state_data(), before);
+    let sale = admission(
+        4,
+        "SELL",
+        "0.990",
+        asset(&base, "0.990"),
+        json!([{"maximum":asset(quote,"0.04"),"from_credit":true}]),
+    );
+    owner.spot_operation(&sale, &Value::Null).unwrap();
+    execute(
+        &mut owner,
+        5,
+        2,
+        "0.990",
+        "12.00",
+        json!([{"amount":asset(quote,"0.03"),"from_credit":true}]),
+    );
+    let sold = owner.account.snapshot();
+    assert_eq!(sold["asset_balances"]["BTC"]["available"], "0.000");
+    assert_eq!(sold["asset_balances"]["BTC"]["frozen"], "0.000");
+    assert_eq!(sold["asset_balances"]["CNY"]["available"], "1001.80");
+    assert_eq!(sold["fees_by_asset"], json!({"BTC":"0.010","CNY":"0.08"}));
+    let ledger = &owner.ledger.state()["ledgers"]["cluster"];
+    assert_eq!(ledger["snapshot"]["cash"], "1001.80");
+    let fee_entries = ledger["fee_entries"].as_array().unwrap();
+    assert_eq!(fee_entries.len(), 2);
+    let buy_fees = fee_entries[0]["asset_fees"].as_array().unwrap();
+    assert_eq!(buy_fees.len(), 2);
+    assert!(
+        buy_fees
+            .iter()
+            .any(|fee| fee["amount"] == asset(&base, "0.010"))
+    );
+    assert!(
+        buy_fees
+            .iter()
+            .any(|fee| fee["amount"] == asset(quote, "0.05"))
+    );
+    assert_eq!(
+        fee_entries[1]["asset_fees"][0]["amount"],
+        asset(quote, "0.03")
+    );
+}
+
+#[test]
 fn spot_market_buy_risk_uses_the_full_reserved_quote_principal() {
     let (config, _) = configuration();
     let mut owner = Components::new(config.clone()).unwrap();

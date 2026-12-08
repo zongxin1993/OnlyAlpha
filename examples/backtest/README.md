@@ -30,6 +30,21 @@ cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.
 
 专项通过 `ONLYALPHA_BACKTEST_MARKET_SHA256` 读取已确认的 Crypto 组件摘要，另通过 `ONLYALPHA_BACKTEST_RULES_SHA256` 读取规则原件摘要。两个值均由装配方从本次冻结的输入清单提供。
 
+## 报价币现货与 USD-M 永续离线示例
+
+在仓库根目录分别运行两个固定样本。包默认目标仍是上面的 BTCUSDT 双均线。
+
+```bash
+cargo run --locked -p onlyalpha-backtest-example --bin spot_quote_budget
+cargo run --locked -p onlyalpha-backtest-example --bin usdm_perpetual
+```
+
+[现货示例](src/bin/spot_quote_budget.rs)通过 `StrategyPort` 提交报价币金额上限，展示本金与手续费预算预留、已成交资产和终态退冻。虚拟场所的成交原件费用为空，手续费预算未使用的余额随终态释放。实际各币种费用走库内原始回报回归。
+
+[USD-M 示例](src/bin/usdm_perpetual.rs)校验冻结的 Contract 历史样本，使用点式 MARK 与普通资金费原行、冻结市场政策及受信任原生策略，走 `backtest_perpetual` 开多和平多。期末现金的独立期望为 101.867 USDT，仓位和保证金均归零。[冻结夹具](../../test-data/crypto-backtest)
+
+`cargo check --locked -p onlyalpha-backtest-example --bins` 核对示例二进制的接线。相同 USD-M 向量的生产者、市场政策和经济结果，以及现货逐币规则，由仓库库单测验证。
+
 ## 组合策略装配
 
 [库目标](src/lib.rs)挂载实际的[每周动量 Rust 作者文件](../strategy/weekly_momentum_top10.rs)，导出 `WEEKLY_MOMENTUM_TOP10` 静态条目。受信任的宿主将它纳入 `NativePortfolioRegistry` 的静态入口表，按冻结定义装载后交给 `PortfolioCallback`，并提供已绑定的投资域、交易日历、因子、经济端口和场所端口。周动量策略与 Runtime 受控回测共用同一份 Rust 实现。

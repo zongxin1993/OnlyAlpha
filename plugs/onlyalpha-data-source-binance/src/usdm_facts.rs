@@ -13,6 +13,10 @@ use onlyalpha_domain::{
 use onlyalpha_json::Value;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+#[path = "tests/usdm_fact_tests.rs"]
+mod tests;
+
 const FUNDING_SOURCE_DOMAIN: &[u8] = b"onlyalpha.binance.funding-source.v2\0";
 const FUNDING_FACT_DOMAIN: &[u8] = b"onlyalpha.binance.funding-fact.v2\0";
 
@@ -137,7 +141,7 @@ pub fn funding_boundary(
     }
     if raw
         .get("rateType")
-        .is_some_and(|v| v != "REGULAR" && v != "FUNDING_RATE")
+        .is_some_and(|v| !matches!(v.as_str(), Some("Regular" | "REGULAR" | "FUNDING_RATE")))
     {
         return Err(Error::Shape);
     }

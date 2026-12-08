@@ -372,7 +372,7 @@ pub(super) fn verify_usdm_row(
     let record_hash = if funding {
         if raw
             .get("rateType")
-            .is_some_and(|v| v != "REGULAR" && v != "FUNDING_RATE")
+            .is_some_and(|v| !matches!(v.as_str(), Some("Regular" | "REGULAR" | "FUNDING_RATE")))
         {
             return Err(invalid());
         }

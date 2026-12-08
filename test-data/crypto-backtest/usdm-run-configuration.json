@@ -1,0 +1,202 @@
+{
+  "schema_version": 3,
+  "account_checkpoint_version": 5,
+  "engine": "engine",
+  "runtime": "runtime",
+  "account": "backtest-account",
+  "gateway": "virtual",
+  "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "runtime_kind": "BACKTEST",
+  "currency": {
+    "schema_version": 1,
+    "code": "USDT",
+    "precision": 8,
+    "currency_type": "CRYPTO"
+  },
+  "initial_cash": "100.00000000",
+  "capitals": {
+    "cluster": "100.00000000"
+  },
+  "profiles": {
+    "cluster": {
+      "schema_version": 1,
+      "instruments": [
+        "BTCUSDT-PERP.BINANCE"
+      ],
+      "rules": []
+    }
+  },
+  "instruments": [
+    {
+      "schema_version": 1,
+      "id": "BTCUSDT-PERP.BINANCE",
+      "price_precision": 2,
+      "quantity_precision": 3,
+      "multiplier": "1"
+    }
+  ],
+  "perpetual": {
+    "schema_version": 1,
+    "instrument": "BTCUSDT-PERP.BINANCE",
+    "account": "backtest-account",
+    "cluster": "cluster",
+    "data_version": "fixture-v2",
+    "source": "BINANCE_USDM",
+    "market_binding": "3450f976d72cd178a231612a5fbdff700d9f4af87d16f3600e4b209ad4c4d8a1",
+    "market_product": "BINANCE_USDM",
+    "policy_fingerprint": "8205619753965ac50b1b76501309ee0d4547fad29157f09a1294a2aa57b744c9",
+    "compiled_policy_json": "{\"account_coverage_end\":\"2026-09-02T00:00:00+00:00\",\"account_coverage_start\":\"2026-08-01T00:00:00+00:00\",\"account_reference\":\"81538ad4698071d5c1b41ad7b9f84a0b43a2f37c975874d5eea973ef43fcc651\",\"as_of\":\"2026-09-01T00:00:00Z\",\"binding_fingerprint\":\"3450f976d72cd178a231612a5fbdff700d9f4af87d16f3600e4b209ad4c4d8a1\",\"compiled_policy_version\":2,\"content_fingerprint\":\"b3aaf26079bea56fa5a13f655d374a82916a53b5ab5af5f2a29d1e208bc28fb9\",\"continuous_24x7\":true,\"contract_multiplier\":\"1\",\"contract_type\":\"LINEAR\",\"coverage_end\":\"2026-09-02T00:00:00+00:00\",\"coverage_start\":\"2026-08-01T00:00:00+00:00\",\"funding_schedule\":{\"boundary_offset_seconds\":0,\"interval_seconds\":14400,\"provider_semantic_version\":\"BINANCE_USDM_FUNDING_INFO@1788134400000\",\"valuation_price_kind\":\"MARK\"},\"instrument_id\":\"BTCUSDT-PERP.BINANCE\",\"leverage\":\"10\",\"margin_mode\":\"CROSS\",\"margin_segments\":[{\"initial_intercept\":\"0\",\"initial_slope\":\"0.1\",\"lower_bound\":\"0\",\"maintenance_intercept\":\"0\",\"maintenance_slope\":\"0.004\",\"upper_bound\":\"100000\"},{\"initial_intercept\":\"0\",\"initial_slope\":\"0.1\",\"lower_bound\":\"100000\",\"maintenance_intercept\":\"-100\",\"maintenance_slope\":\"0.005\",\"upper_bound\":\"500000\"}],\"market_product\":\"BINANCE_USDM\",\"maximum_price\":\"1000000\",\"maximum_quantity\":\"1000\",\"minimum_notional\":\"5\",\"minimum_price\":\"0.10\",\"minimum_quantity\":\"0.001\",\"normalizer_semantic_version\":\"BINANCE_USDM_REFERENCE_NORMALIZER@3\",\"observed_at\":\"2026-08-31T00:00:00+00:00\",\"position_mode\":\"NETTING\",\"price_tick\":\"0.10\",\"provider_revision\":\"1788134400000\",\"provider_schema_semantic_version\":\"BINANCE_USDM_FAPI_REFERENCE@2026-09-01\",\"provider_status\":\"TRADING\",\"published_at\":\"2026-08-31T00:00:00+00:00\",\"quantity_step\":\"0.001\",\"raw_symbol\":\"BTCUSDT\",\"settlement\":\"IMMEDIATE\",\"settlement_currency\":\"USDT\",\"short_allowed\":true,\"source_raw_fingerprints\":[\"88d6a72052cf6765b136d338a2c64414bf37451cfbef24f5cc6d8ec03f89402f\",\"67973d5aac3d7925ccc2080a6fde9549b15acfe1dfb489cc9501baa7869d40c7\"],\"timezone\":\"UTC\"}",
+    "position_mode": "NETTING",
+    "margin_mode": "CROSS",
+    "contract_type": "LINEAR",
+    "multiplier": "1",
+    "currency": {
+      "schema_version": 1,
+      "code": "USDT",
+      "precision": 8,
+      "currency_type": "CRYPTO"
+    },
+    "margin_segments": [
+      {
+        "initial_intercept": "0",
+        "initial_slope": "0.1",
+        "lower_bound": "0",
+        "maintenance_intercept": "0",
+        "maintenance_slope": "0.004",
+        "upper_bound": "100000"
+      },
+      {
+        "initial_intercept": "0",
+        "initial_slope": "0.1",
+        "lower_bound": "100000",
+        "maintenance_intercept": "-100",
+        "maintenance_slope": "0.005",
+        "upper_bound": "500000"
+      }
+    ],
+    "funding_schedule": {
+      "interval_seconds": 14400,
+      "boundary_offset_seconds": 0,
+      "valuation_price_kind": "MARK",
+      "provider_semantic_version": "BINANCE_USDM_FUNDING_INFO@1788134400000"
+    },
+    "fee_catalog": {
+      "schema_version": 1,
+      "market_pack": {
+        "id": "BINANCE_USDM_CONFIGURED_BASELINE",
+        "version": "2",
+        "families": [
+          "BINANCE_USDM_CONFIGURED_BASELINE"
+        ]
+      },
+      "broker_contract": {
+        "id": "VIRTUAL_SIMULATION_ZERO",
+        "version": "1",
+        "broker": "virtual",
+        "account": "backtest-account",
+        "families": [
+          "zero"
+        ]
+      },
+      "schedules": [
+        {
+          "namespace": "BROKER",
+          "family": "zero",
+          "version": "1",
+          "from": 0,
+          "to": null,
+          "scope": {
+            "broker": "virtual",
+            "account": "backtest-account",
+            "currency": "USDT"
+          },
+          "rules": [
+            {
+              "direction": "CHARGE",
+              "scope": "FILL",
+              "minimum": null,
+              "maximum": null,
+              "quantum": "0.00000001",
+              "rounding": "HALF_EVEN",
+              "pipeline": "ROUND_THEN_BOUNDS",
+              "side": null,
+              "offset": null,
+              "id": "zero",
+              "type": "BROKER_COMMISSION",
+              "authority": "BROKER",
+              "resolution": "ORDER_FIXED",
+              "terms": [
+                {
+                  "kind": "FIXED",
+                  "amount": "0"
+                }
+              ],
+              "liquidity": null
+            }
+          ]
+        },
+        {
+          "namespace": "MARKET",
+          "family": "BINANCE_USDM_CONFIGURED_BASELINE",
+          "version": "2",
+          "from": 0,
+          "to": null,
+          "scope": {
+            "market": "BINANCE_USDM",
+            "venue": "BINANCE",
+            "instrument_class": "DERIVATIVE",
+            "currency": "USDT"
+          },
+          "rules": [
+            {
+              "direction": "CHARGE",
+              "scope": "FILL",
+              "minimum": null,
+              "maximum": null,
+              "quantum": "0.00000001",
+              "rounding": "HALF_EVEN",
+              "pipeline": "ROUND_THEN_BOUNDS",
+              "side": null,
+              "offset": null,
+              "id": "maker",
+              "type": "MAKER_FEE",
+              "authority": "MARKET",
+              "resolution": "FILL_EFFECTIVE",
+              "terms": [
+                {
+                  "kind": "RATE",
+                  "basis": "NOTIONAL",
+                  "amount": "0.0002"
+                }
+              ],
+              "liquidity": "MAKER"
+            },
+            {
+              "direction": "CHARGE",
+              "scope": "FILL",
+              "minimum": null,
+              "maximum": null,
+              "quantum": "0.00000001",
+              "rounding": "HALF_EVEN",
+              "pipeline": "ROUND_THEN_BOUNDS",
+              "side": null,
+              "offset": null,
+              "id": "taker",
+              "type": "TAKER_FEE",
+              "authority": "MARKET",
+              "resolution": "FILL_EFFECTIVE",
+              "terms": [
+                {
+                  "kind": "RATE",
+                  "basis": "NOTIONAL",
+                  "amount": "0.0005"
+                }
+              ],
+              "liquidity": "TAKER"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

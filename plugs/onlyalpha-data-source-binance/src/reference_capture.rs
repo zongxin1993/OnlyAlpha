@@ -231,3 +231,6 @@ impl ReferenceCapture {
         encode_record(&self.manifest)
     }
 }
+#[cfg(test)]
+#[path = "tests/reference_capture_tests.rs"]
+mod tests;
