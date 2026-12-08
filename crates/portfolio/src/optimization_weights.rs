@@ -1,21 +1,25 @@
-//! 最小 CVaR 和稳健收益目标共用的交易约束接线。
+//! 最小 CVaR 和稳健收益共用的权重起点、位移映射与结果复核。
 
 use super::{
     Allocation, Budget, PortfolioError, Selected,
-    capped_allocation::{StartingWeights, publish},
+    capped_allocation::{StartingWeights, publish, validate_weights},
+    exposure_constraints::ExposureLimits,
+    exposure_weights::{ExposureWeights, PreparedExposure},
     numeric,
     trade_constraints::{PreparedTrade, TradeLimits, TradeWeights},
     turnover::{Turnover, TurnoverWeights},
 };
-use onlyalpha_domain::numeric::OnlyDecimal;
+use onlyalpha_domain::numeric::{OnlyDecimal, only_multiply, only_subtract};
+use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
-pub(super) enum TradeOptimization<'a> {
+pub(super) enum LinearOptimization<'a> {
     Turnover(&'a Turnover),
     Limits(&'a TradeLimits),
+    Exposure(&'a ExposureLimits),
 }
 
-impl TradeOptimization<'_> {
+impl LinearOptimization<'_> {
     pub(super) fn allows_single_unit(
         self,
         asset: usize,
@@ -24,58 +28,110 @@ impl TradeOptimization<'_> {
         match self {
             Self::Turnover(limit) => limit.allows_single_unit(asset, budget),
             Self::Limits(limits) => limits.allows_single_unit(asset, budget),
+            Self::Exposure(limits) => limits.allows_single_unit(asset, budget),
+        }
+    }
+
+    fn verify(
+        self,
+        weights: &[OnlyDecimal],
+        denominator: &OnlyDecimal,
+        budget: &Budget,
+    ) -> Result<(), PortfolioError> {
+        match self {
+            Self::Turnover(limit) => limit.verify(weights, denominator, budget),
+            Self::Limits(limits) => limits.verify(weights, denominator, budget),
+            Self::Exposure(limits) => limits.verify(weights, denominator, budget),
         }
     }
 }
 
 pub(super) enum OptimizationStart<'a> {
-    Unconstrained(StartingWeights),
-    Constrained(ConstrainedWeights<'a>),
-    Fixed(&'a TradeLimits, Vec<OnlyDecimal>),
+    Variable(OptimizationWeights<'a>),
+    Fixed(LinearOptimization<'a>, Vec<OnlyDecimal>),
 }
 
 impl<'a> OptimizationStart<'a> {
     pub(super) fn new(
         asset_count: usize,
         budget: &Budget,
-        trading: Option<TradeOptimization<'a>>,
+        limits: Option<LinearOptimization<'a>>,
     ) -> Result<Self, PortfolioError> {
-        match trading {
-            None => Ok(Self::Unconstrained(StartingWeights::new(
-                asset_count,
-                budget,
-            )?)),
-            Some(TradeOptimization::Turnover(limit)) => Ok(Self::Constrained(
-                ConstrainedWeights::Turnover(limit, limit.prepare(budget)?),
-            )),
-            Some(TradeOptimization::Limits(limits)) => match limits.prepare(budget)? {
-                PreparedTrade::Fixed(weights) => Ok(Self::Fixed(limits, weights)),
-                PreparedTrade::Variable(weights) => Ok(Self::Constrained(
-                    ConstrainedWeights::Limits(limits, weights),
-                )),
+        let weights = match limits {
+            None => OptimizationWeights::Unconstrained(StartingWeights::new(asset_count, budget)?),
+            Some(LinearOptimization::Turnover(limit)) => {
+                OptimizationWeights::Turnover(limit, limit.prepare(budget)?)
+            }
+            Some(limits @ LinearOptimization::Limits(trade)) => match trade.prepare(budget)? {
+                PreparedTrade::Fixed(weights) => return Ok(Self::Fixed(limits, weights)),
+                PreparedTrade::Variable(weights) => OptimizationWeights::Trade(trade, weights),
             },
-        }
+            Some(limits @ LinearOptimization::Exposure(exposure)) => {
+                match exposure.prepare(budget)? {
+                    PreparedExposure::Fixed(weights) => return Ok(Self::Fixed(limits, weights)),
+                    PreparedExposure::Variable(weights) => {
+                        OptimizationWeights::Exposure(exposure, weights)
+                    }
+                }
+            }
+        };
+        Ok(Self::Variable(weights))
     }
 }
 
-pub(super) enum ConstrainedWeights<'a> {
+pub(super) enum OptimizationWeights<'a> {
+    Unconstrained(StartingWeights),
     Turnover(&'a Turnover, TurnoverWeights),
-    Limits(&'a TradeLimits, TradeWeights),
+    Trade(&'a TradeLimits, TradeWeights),
+    Exposure(&'a ExposureLimits, ExposureWeights),
 }
 
-impl ConstrainedWeights<'_> {
-    pub(super) fn starting(&self) -> &StartingWeights {
-        match self {
-            Self::Turnover(_, weights) => &weights.starting,
-            Self::Limits(_, weights) => &weights.starting,
+pub(super) struct Movement<'a> {
+    pub(super) asset: usize,
+    pub(super) anchor: Option<usize>,
+    pub(super) direction: &'a OnlyDecimal,
+}
+
+impl Movement<'_> {
+    pub(super) fn project(
+        &self,
+        coefficients: &[OnlyDecimal],
+    ) -> Result<OnlyDecimal, PortfolioError> {
+        let coefficient = &coefficients[self.asset];
+        if let Some(anchor) = self.anchor {
+            let spread = only_subtract(coefficient, &coefficients[anchor])?;
+            Ok(only_multiply(&spread, self.direction)?)
+        } else {
+            Ok(only_multiply(coefficient, self.direction)?)
         }
     }
+}
 
-    pub(super) fn asset_at(&self, coordinate: usize) -> usize {
-        match self {
-            Self::Turnover(_, weights) => weights.assets[coordinate],
-            Self::Limits(_, weights) => weights.assets[coordinate],
-        }
+impl OptimizationWeights<'_> {
+    pub(super) fn movements(&self) -> impl ExactSizeIterator<Item = Movement<'_>> {
+        // 暴露约束以组合投资额等式守恒。原有入口仍由锚点吸收反向位移。
+        let (movements, assets, anchor): (&[_], Option<&[usize]>, Option<usize>) = match self {
+            Self::Unconstrained(initial) => (&initial.movements, None, Some(initial.anchor)),
+            Self::Turnover(_, weights) => (
+                &weights.starting.movements,
+                Some(&weights.assets),
+                Some(weights.assets[weights.starting.anchor]),
+            ),
+            Self::Trade(_, weights) => (
+                &weights.starting.movements,
+                Some(&weights.assets),
+                Some(weights.assets[weights.starting.anchor]),
+            ),
+            Self::Exposure(_, weights) => (&weights.movements, None, None),
+        };
+        movements.iter().map(move |(coordinate, direction)| {
+            let asset = assets.map_or(*coordinate, |axis| axis[*coordinate]);
+            Movement {
+                asset,
+                anchor,
+                direction,
+            }
+        })
     }
 
     pub(super) fn constraints(
@@ -83,31 +139,64 @@ impl ConstrainedWeights<'_> {
         width: usize,
     ) -> Result<(Vec<Vec<OnlyDecimal>>, Vec<OnlyDecimal>), PortfolioError> {
         match self {
+            Self::Unconstrained(initial) => initial.constraints(width),
             Self::Turnover(_, weights) => weights.constraints(width),
-            Self::Limits(_, weights) => weights.constraints(width),
+            Self::Trade(_, weights) => weights.constraints(width),
+            Self::Exposure(_, weights) => weights.constraints(width),
         }
     }
 
-    pub(super) fn aggregate(
+    pub(super) fn initial_asset_weights(&self) -> Result<Cow<'_, [OnlyDecimal]>, PortfolioError> {
+        match self {
+            Self::Unconstrained(initial) => Ok(Cow::Borrowed(&initial.weights)),
+            Self::Turnover(_, weights) => {
+                Ok(Cow::Owned(weights.aggregate(&weights.starting.weights)?))
+            }
+            Self::Trade(_, weights) => Ok(Cow::Owned(
+                weights.aggregate(&weights.starting.weights, &"1".parse()?)?,
+            )),
+            Self::Exposure(_, weights) => Ok(Cow::Borrowed(&weights.starting)),
+        }
+    }
+
+    pub(super) fn recover(
         &self,
-        numerators: &[OnlyDecimal],
+        displacements: &[OnlyDecimal],
         denominator: &OnlyDecimal,
     ) -> Result<Vec<OnlyDecimal>, PortfolioError> {
         match self {
-            Self::Turnover(_, weights) => weights.aggregate(numerators),
-            Self::Limits(_, weights) => weights.aggregate(numerators, denominator),
+            Self::Unconstrained(initial) => initial.recover(displacements, denominator),
+            Self::Turnover(_, weights) => weights.starting.recover(displacements, denominator),
+            Self::Trade(_, weights) => weights.starting.recover(displacements, denominator),
+            Self::Exposure(_, weights) => weights.recover(displacements, denominator),
         }
     }
 
-    pub(super) fn verify(
+    pub(super) fn continuous_asset_weights<'a>(
         &self,
-        weights: &[OnlyDecimal],
+        numerators: &'a [OnlyDecimal],
         denominator: &OnlyDecimal,
         budget: &Budget,
-    ) -> Result<(), PortfolioError> {
+    ) -> Result<Cow<'a, [OnlyDecimal]>, PortfolioError> {
         match self {
-            Self::Turnover(limit, _) => limit.verify(weights, denominator, budget),
-            Self::Limits(limits, _) => limits.verify(weights, denominator, budget),
+            Self::Unconstrained(_) => {
+                validate_weights(numerators, denominator, budget)?;
+                Ok(Cow::Borrowed(numerators))
+            }
+            Self::Turnover(limit, weights) => {
+                let aggregate = weights.aggregate(numerators)?;
+                limit.verify(&aggregate, denominator, budget)?;
+                Ok(Cow::Owned(aggregate))
+            }
+            Self::Trade(limits, weights) => {
+                let aggregate = weights.aggregate(numerators, denominator)?;
+                limits.verify(&aggregate, denominator, budget)?;
+                Ok(Cow::Owned(aggregate))
+            }
+            Self::Exposure(limits, _) => {
+                limits.verify(numerators, denominator, budget)?;
+                Ok(Cow::Borrowed(numerators))
+            }
         }
     }
 
@@ -118,13 +207,25 @@ impl ConstrainedWeights<'_> {
         numerators: &[OnlyDecimal],
         denominator: &OnlyDecimal,
     ) -> Result<(Allocation, Vec<OnlyDecimal>), PortfolioError> {
-        let (allocation, published) = match self {
-            Self::Turnover(_, weights) => {
-                weights.publish(selected, budget, numerators, denominator)
+        let (allocation, published, limits) = match self {
+            Self::Unconstrained(_) => return publish(selected, budget, numerators),
+            Self::Turnover(limit, weights) => {
+                let (allocation, published) =
+                    weights.publish(selected, budget, numerators, denominator)?;
+                (allocation, published, LinearOptimization::Turnover(limit))
             }
-            Self::Limits(_, weights) => weights.publish(selected, budget, numerators, denominator),
-        }?;
-        self.verify(&published, &"1".parse()?, budget)?;
+            Self::Trade(limits, weights) => {
+                let (allocation, published) =
+                    weights.publish(selected, budget, numerators, denominator)?;
+                (allocation, published, LinearOptimization::Limits(limits))
+            }
+            Self::Exposure(limits, weights) => {
+                let (allocation, published) =
+                    weights.publish(selected, budget, numerators, denominator)?;
+                (allocation, published, LinearOptimization::Exposure(limits))
+            }
+        };
+        limits.verify(&published, &"1".parse()?, budget)?;
         Ok((allocation, published))
     }
 }
@@ -133,17 +234,11 @@ pub(super) fn publish_single_unit(
     selected: &[Selected<'_>],
     budget: &Budget,
     weights: &[OnlyDecimal],
-    trading: Option<TradeOptimization<'_>>,
+    limits: Option<LinearOptimization<'_>>,
 ) -> Result<Allocation, PortfolioError> {
     let (allocation, published) = publish(selected, budget, weights)?;
-    match trading {
-        Some(TradeOptimization::Turnover(limit)) => {
-            limit.verify(&published, &"1".parse()?, budget)?;
-        }
-        Some(TradeOptimization::Limits(limits)) => {
-            limits.verify(&published, &"1".parse()?, budget)?;
-        }
-        None => {}
+    if let Some(limits) = limits {
+        limits.verify(&published, &"1".parse()?, budget)?;
     }
     Ok(allocation)
 }
@@ -151,7 +246,7 @@ pub(super) fn publish_single_unit(
 pub(super) fn publish_fixed(
     selected: &[Selected<'_>],
     budget: &Budget,
-    limits: &TradeLimits,
+    limits: LinearOptimization<'_>,
     fixed_weights: &[OnlyDecimal],
 ) -> Result<(Allocation, Vec<OnlyDecimal>), PortfolioError> {
     let (allocation, published) = publish(selected, budget, fixed_weights)?;

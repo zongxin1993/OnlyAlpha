@@ -126,8 +126,10 @@ fn continuous_proof_rejects_a_forged_upper_bound_and_an_infeasible_weight_sum() 
 fn zero_downside_and_constant_negative_returns_certify_zero_publication_gap() {
     let model = model(["-0.1", "-0.1"], ["0", "0"], "0.5");
     let budget = budget("0.9", "0.6", "0.1");
-    let initial = StartingWeights::new(2, &budget).unwrap();
-    let (_, _, upper_bound) = model.solve(&initial, &budget, None).unwrap();
+    let initial = OptimizationWeights::Unconstrained(
+        super::super::capped_allocation::StartingWeights::new(2, &budget).unwrap(),
+    );
+    let (_, _, upper_bound) = model.solve(&initial, &budget).unwrap();
     assert_eq!(
         upper_bound.numerator,
         only_multiply(&decimal("-0.09"), &upper_bound.denominator).unwrap(),
