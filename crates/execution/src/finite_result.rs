@@ -3,7 +3,8 @@ use crate::{
     backtest_result::cluster_summary,
     model::*,
     perpetual::{
-        funding_pair, mark_fact, nanos, validate_admission_after_funding, validate_mark_order,
+        mark_fact, nanos, validate_admission_after_funding, validate_funding_input,
+        validate_mark_order,
     },
     perpetual_fees::{Fees, fill_day},
     planning::{
@@ -183,31 +184,20 @@ pub fn verify_finite_backtest_result(
             }
             if matches!(op, "MARK" | "FUNDING") {
                 let payload = &input["payload"];
-                row(
-                    payload,
-                    if op == "MARK" {
-                        &["fact"]
-                    } else {
-                        &["fact", "mark_fact_id"]
-                    },
-                )?;
                 let raw = &payload["fact"];
                 let identity = id(&raw["fact_id"])?;
-                if !market_cut
-                    .as_ref()
-                    .expect("perpetual market cut")
-                    .contains(raw)
-                {
+                let cut = market_cut.as_ref().expect("perpetual market cut");
+                if !cut.contains(raw) {
                     return Err(err("RESULT_FINITE_MARKET_FACT"));
                 }
                 let duplicate = market_facts.insert((op, identity), payload);
                 if duplicate.is_some_and(|original| original != payload) {
                     return Err(err("RESULT_FINITE_MARKET_FACT"));
                 }
-                let visible = uint(&input["time"])?;
                 if op == "MARK" {
+                    row(payload, &["fact"])?;
                     let mark = mark_fact(configuration, raw)?;
-                    if nanos(*mark.ts_init())? > visible {
+                    if nanos(*mark.ts_init())? > uint(&input["time"])? {
                         return Err(err("RESULT_FINITE_MARKET_FACT"));
                     }
                     if duplicate.is_some() {
@@ -221,11 +211,14 @@ pub fn verify_finite_backtest_result(
                     let mark_id = id(&payload["mark_fact_id"])?;
                     let mark = market_facts
                         .get(&("MARK", mark_id))
-                        .ok_or_else(|| err("RESULT_FINITE_MARKET_FACT"))?;
-                    let funding = funding_pair(configuration, &mark["fact"], raw)?;
-                    if nanos(*funding.ts_init())? > visible {
-                        return Err(err("RESULT_FINITE_MARKET_FACT"));
-                    }
+                        .map(|payload| &payload["fact"]);
+                    let funding = validate_funding_input(
+                        configuration,
+                        input,
+                        cut,
+                        mark,
+                        last_mark.as_ref(),
+                    )?;
                     if duplicate.is_some() {
                         continue;
                     }

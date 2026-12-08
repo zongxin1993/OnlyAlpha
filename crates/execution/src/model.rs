@@ -6,6 +6,21 @@ use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
+impl Error {
+    /// 识别在 ADMIT 的经济状态写入前返回、可继续处理后续事实的拒单。
+    pub fn is_admission_rejection(&self) -> bool {
+        matches!(
+            self.0.as_str(),
+            "EXECUTION_RISK_DENIED"
+                | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
+                | "EXECUTION_MARK_UNAVAILABLE"
+                | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
+                | "EXECUTION_EXISTING_MARGIN_COVERAGE"
+                | "MARGIN_MAINTENANCE_UNAVAILABLE"
+                | "MARGIN_OBSERVATION_HISTORY_LIMIT"
+        )
+    }
+}
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

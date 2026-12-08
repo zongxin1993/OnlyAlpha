@@ -548,10 +548,15 @@ impl Session {
             return Ok(Arc::clone(prior));
         }
         self.healthy = false;
-        let evidence = match self
+        let verified = self
             .state
-            .check_original_input(input.record(), cut, broker, source)
-        {
+            .check_original_input(input.record(), cut, broker, source);
+        if matches!(input.record()["op"].as_str(), Some("MARK" | "FUNDING")) {
+            // Evidence lookup does not mutate the economic owners. A missing
+            // watermark or mismatched source must leave the safety path open.
+            self.healthy = true;
+        }
+        let evidence = match verified {
             Err(e)
                 if identity.is_some()
                     && matches!(
@@ -635,15 +640,7 @@ impl Session {
                 if matches!(
                     e.0.as_str(),
                     "EXECUTION_SPOT_RECONCILING" | "EXECUTION_PERPETUAL_RECONCILING"
-                ) || (input.record()["op"] == "ADMIT"
-                    && matches!(
-                        e.0.as_str(),
-                        "EXECUTION_RISK_DENIED"
-                            | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
-                            | "EXECUTION_MARK_UNAVAILABLE"
-                            | "MARGIN_MAINTENANCE_UNAVAILABLE"
-                            | "MARGIN_OBSERVATION_HISTORY_LIMIT"
-                    )) =>
+                ) || (input.record()["op"] == "ADMIT" && e.is_admission_rejection()) =>
             {
                 self.healthy = true;
                 return Err(e);

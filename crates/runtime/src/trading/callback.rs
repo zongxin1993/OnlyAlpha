@@ -4,6 +4,7 @@ use onlyalpha_domain::{
     identifiers::OnlyInstrumentId,
     numeric::{OnlyDecimal, only_subtract},
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState, ReadonlyPosition},
+    trading::OnlyPositionSide,
     value::OnlyQuantity,
 };
 use onlyalpha_strategy::{
@@ -184,6 +185,9 @@ pub fn long_target_intent(
     quantity_precision: u8,
     decision_identity: &str,
 ) -> Result<Option<OrderIntent>> {
+    if decision.order_intent().is_some() {
+        return Err(error("CALLBACK_CONTRACT_ORDER_UNSUPPORTED"));
+    }
     let Some(target) = decision.quantity() else {
         return Ok(None);
     };
@@ -192,7 +196,8 @@ pub fn long_target_intent(
     let held = match position {
         None => &zero,
         Some(position)
-            if position.instrument() == instrument && !position.quantity().is_negative() =>
+            if position.instrument() == instrument
+                && position.side() != OnlyPositionSide::Short =>
         {
             position.quantity()
         }
@@ -218,4 +223,39 @@ pub fn long_target_intent(
     )
     .map(Some)
     .map_err(boundary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onlyalpha_domain::trading::{
+        OnlyCloseScope, OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionEffect,
+        OnlyPositionMode,
+    };
+
+    #[test]
+    fn cash_callback_rejects_an_explicit_contract_order() {
+        let instrument: OnlyInstrumentId = "BTCUSDT.X".parse().unwrap();
+        let execution = OnlyExecutionIntent::new(
+            OnlyOrderSide::Sell,
+            OnlyPositionSide::Short,
+            OnlyPositionEffect::Open,
+            OnlyCloseScope::Any,
+            OnlyExposureConstraint::None,
+            OnlyPositionMode::Netting,
+        )
+        .unwrap();
+        let order = OrderIntent::contract_limit(
+            instrument.clone(),
+            execution,
+            "1".parse().unwrap(),
+            "100".parse().unwrap(),
+            OnlyTimeInForce::Gtc,
+            "short",
+        )
+        .unwrap();
+        let decision = InstrumentDecision::contract_order(order).unwrap();
+        let error = long_target_intent(&decision, &instrument, None, 0, "test").unwrap_err();
+        assert_eq!(error.0, "CALLBACK_CONTRACT_ORDER_UNSUPPORTED");
+    }
 }

@@ -144,7 +144,7 @@ Prepared retains one immutable complete canonical byte body with headers derived
 
 ADMIT payload 3 保存订单、规范请求和策略指纹。限价乘数量乘合约乘数确定名义敞口。交易现金本金为零，Fee 的现金预算和 Margin 的保证金预留分别由对应所有者消费。SUBMISSION 的 UNKNOWN 继续观察原操作。ACCEPT、FILL、TERMINAL payload 2 保留 Broker 原始记录、语义身份与内容指纹。Execution 调用 Broker 的 Fact 解码，并核对实际 scope、Order 和场所单。真实 MAKER 或 TAKER 选择费用分项，Fee 根据原绑定、成交与累计计费基础计算实际增量。Terminal 事实释放原订单剩余预留。
 
-MARK 保留完整 Domain 标记价。Position 依据仓位方向和原价成本计算未实现盈亏。Account 与 Ledger 将该盈亏计入权益，Margin 以 Mark 更新维护要求。FUNDING 需要已接受的同边界 MARK。两种事实必须匹配标的、数据版本、原始来源、提供方证据、来源序列和经济时刻。资金费按截点的负净张数乘合约乘数、Mark 与费率，并以结算币 HALF_EVEN 舍入。Account 记录 ECONOMIC/FUNDING，Ledger 记录内部 FUNDING，同一原资金费事实及边界只能结算一次。
+MARK 保留完整 Domain 标记价。Position 依据仓位方向和原价成本计算未实现盈亏。Account 与 Ledger 将该盈亏计入权益，Margin 以 Mark 更新维护要求。FUNDING 按 `mark_fact_id` 引用已应用的同边界 MARK。若该边界价晚到，且更新的 MARK 已用于估值，FUNDING 可以附上完整的 `mark_fact`。两条原始事实都必须已可见，并与同一冻结源切片的原文相等。迟到价格用于计算该笔资金费，当前估值和维持保证金仍取较新 MARK。两种事实必须匹配标的、数据版本、原始来源、提供方证据、来源序列和经济时刻。资金费按截点的负净张数乘合约乘数、Mark 与费率，并以结算币 HALF_EVEN 舍入。Account 记录 ECONOMIC/FUNDING，Ledger 记录内部 FUNDING，同一原资金费事实及边界只能结算一次。
 
 配置 3 顶层可指定整数 margin_observation_capacity（1 至 512，缺省 512）。原配置内容进入 Runtime 绑定，解析后的额度写入 Margin schema 2 checkpoint。维护观测额度用完后拒绝新风险；第一次需要新维护额但无法取得证明时，Account 保存此前完整事务的最后确认金额、时间和来源，当前维护额和比率返回空值。原始 Mark 可携带独立于委托 tick 的 Domain 价格精度，继续估值并与 Funding 配对。已准入委托的成交、终态和抵押释放继续进入同一持久事务。
 

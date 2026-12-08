@@ -20,6 +20,8 @@
 
 [`CallbackStrategy`](src/callback.rs) 是 Rust 宿主的回调端口，提供已核验的策略定义、执行绑定指纹及两种回调。WASM 宿主实现此端口。受信任的原生宿主先核验可执行文件 SHA-256，用 `NativeInstrumentRegistry` 和 `NativePortfolioRegistry` 分别安装单标的与组合静态入口。每种入口表只安装一次，并拒绝同名条目。`artifact_manifest` 将可执行文件摘要与对应的 `ENTRY_POINT` 绑定。`load` 核对冻结定义中的清单摘要、触发类型和因子声明，再使用登记的回调。组合装载接受 `PortfolioWeeklyClose`，成功后可交给 Runtime 的 `PortfolioCallback`。回测参数从冻结上下文读取。
 
+原生单标的合约策略可以用 [`InstrumentDecision::contract_order`](src/callback.rs) 返回一个已校验形状的限价委托意图。用 `OrderIntent::contract_limit` 构造张数和显式开平约束，决策原因随意图返回。该动作由支持此契约的 Runtime 装配接收并继续风控和准入。现金单标的回调使用 `hold` 或 `target_quantity`，其中目标数量为零表示请求平仓。
+
 同一可执行工件在每次启动时都必须使用相同的完整静态入口表，保证入口名始终绑定同一回调和因子声明。该关联由受信任的宿主负责。原生策略作者负责保证相同的冻结定义和回调输入产生相同的决策。
 
 [`WeeklyMomentumTop10`](src/weekly_momentum_top10.rs) 使用当期候选及冻结因子绑定提供的 `momentum` 评分调用组合库。成功时返回十只各占 10% 的目标。冻结参数 `max_replacements` 缺省时直接选择动量前十，传入 0 到 10 的整数时启用 Top-K Dropout。先补空位，再用评分严格更高的候选替换现有持仓，主动换出数量受该参数限制。

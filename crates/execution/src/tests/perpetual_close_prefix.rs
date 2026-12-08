@@ -232,6 +232,15 @@ fn short_fill_above_reserved_margin_keeps_original_observation_and_allows_cancel
 
 #[test]
 fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_applied() {
+    linear_close_with_funding(false);
+}
+
+#[test]
+fn a_late_boundary_mark_settles_funding_without_replacing_the_current_mark() {
+    linear_close_with_funding(true);
+}
+
+fn linear_close_with_funding(late_boundary_mark: bool) {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../test-data/execution/linear-perpetual.json"
     ))
@@ -254,10 +263,52 @@ fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_ap
     funding["payload"]["fact"]["source_record_hash"] = json!(funding_sha);
     funding["time"] = json!(funding_boundary + 1);
     funding["runtime_sequence"] = json!(7);
-    let rows = json!([
+    let mut rows = json!([
         {"raw_sha256":digest(mark_bytes.as_bytes()),"raw":mark_bytes,"facts":[initial_mark]},
         {"raw_sha256":funding_sha,"raw":funding_bytes,"facts":[mark_funding["payload"]["fact"],funding["payload"]["fact"]]}
     ]);
+    let mut valuation_mark = mark_funding.clone();
+    let mut conflicting_mark = None;
+    if late_boundary_mark {
+        let current = &mut valuation_mark["payload"]["fact"];
+        current["fact_id"] = json!("mark-51");
+        current["source_sequence"] = json!(51);
+        current["provider_evidence_id"] = json!("source-row-8");
+        current["ts_event"] = json!("2026-09-01T08:00:00.000001Z");
+        current["ts_init"] = current["ts_event"].clone();
+        current["value"]["value"] = json!("130.00");
+        let raw = json!({"at":current["ts_event"],"price":"130.00"}).to_string();
+        let raw_sha = digest(raw.as_bytes());
+        current["source_record_hash"] = json!(raw_sha);
+        rows.as_array_mut()
+            .unwrap()
+            .push(json!({"raw_sha256":raw_sha,"raw":raw,"facts":[current]}));
+        valuation_mark["time"] = json!(funding_boundary + 1_000);
+        let mut conflict = valuation_mark["payload"]["fact"].clone();
+        conflict["fact_id"] = json!("mark-51-conflict");
+        conflict["provider_evidence_id"] = json!("source-row-8-conflict");
+        conflict["value"]["value"] = json!("131.00");
+        let raw = json!({"at":conflict["ts_event"],"price":"131.00"}).to_string();
+        let raw_sha = digest(raw.as_bytes());
+        conflict["source_record_hash"] = json!(raw_sha);
+        rows.as_array_mut()
+            .unwrap()
+            .push(json!({"raw_sha256":raw_sha,"raw":raw,"facts":[conflict]}));
+        conflicting_mark = Some(event(
+            &valuation_mark,
+            "MARK",
+            json!({"schema_version":1,"fact":conflict}),
+            7,
+            funding_boundary + 2_000,
+        ));
+
+        let received = json!("2026-09-01T08:00:00.000003Z");
+        mark_funding["payload"]["fact"]["ts_init"] = received.clone();
+        funding["payload"]["fact"]["ts_init"] = received;
+        funding["payload"]["mark_fact"] = mark_funding["payload"]["fact"].clone();
+        funding["time"] = json!(funding_boundary + 3_000);
+        rows[1]["facts"] = json!([funding["payload"]["mark_fact"], funding["payload"]["fact"]]);
+    }
     let source = serde_json::to_vec(&rows).unwrap();
     let source_sha = digest(&source);
     let cut = MarketSourceCut::read(&source, &source_sha).unwrap();
@@ -345,6 +396,7 @@ fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_ap
             (false, close_side, 2, 8, 3, "2", "1", "120.00"),
             (false, close_side, 3, 13, 6, "1", "1", "90.00"),
         ] {
+            let start = start + u64::from(late_boundary_mark && !opening);
             let order = format!("runtime-ORDER-{order_number:06}");
             let venue = format!("venue-{order_number}");
             let command_id = format!("submit-{order_number}");
@@ -367,7 +419,7 @@ fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_ap
             let base_time = if opening {
                 first_time
             } else {
-                funding_boundary
+                funding["time"].as_u64().unwrap()
             };
             let admission = event(&inputs[1], "ADMIT", payload, start, base_time + start);
             working.apply(&admission).unwrap();
@@ -443,11 +495,17 @@ fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_ap
                 );
                 apply_original(
                     &mut working,
-                    mark_funding.clone(),
+                    valuation_mark.clone(),
                     &cut,
                     &broker,
                     &mut applied,
                 );
+                if let Some(conflict) = &conflicting_mark {
+                    let before = working.state().unwrap();
+                    let rejected = working.check_original_input(conflict, &cut, &broker, None);
+                    assert_eq!(rejected.err().unwrap().0, "EXECUTION_MARK_STALE");
+                    assert_eq!(working.state().unwrap(), before);
+                }
                 let visible = funding["time"].as_u64().unwrap();
                 let mut history = SourceHistory::new(
                     scope.clone(),
@@ -488,21 +546,61 @@ fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_ap
                         std::iter::empty(),
                     )
                     .unwrap();
+                if late_boundary_mark {
+                    let before = working.state().unwrap();
+                    let mut forged = funding.clone();
+                    forged["payload"]["mark_fact"]["provider_evidence_id"] = json!("wrong-row");
+                    let rejected =
+                        working.check_original_input(&forged, &cut, &broker, Some(&history));
+                    assert_eq!(rejected.err().unwrap().0, "EXECUTION_SOURCE_ORIGINAL");
+
+                    let mut early = funding.clone();
+                    early["time"] = json!(funding_boundary + 2_000);
+                    let rejected =
+                        working.check_original_input(&early, &cut, &broker, Some(&history));
+                    assert_eq!(rejected.err().unwrap().0, "EXECUTION_FUNDING_FUTURE");
+                    assert_eq!(working.state().unwrap(), before);
+                }
                 let original = working
                     .check_original_input(&funding, &cut, &broker, Some(&history))
                     .unwrap();
                 working.apply_verified(&funding, original).unwrap();
                 applied.push(funding.clone());
-                funding_history = Some(history);
                 let state = working.state().unwrap();
                 assert_eq!(
                     state["ledger"]["ledgers"]["cluster"]["snapshot"]["funding"],
                     funding_amount
                 );
+                let account = working.account_snapshot().unwrap();
                 assert_eq!(
-                    working.account_snapshot().unwrap()["maintenance_required"],
-                    "11.00000000"
+                    account["maintenance_required"],
+                    if late_boundary_mark {
+                        "13.00000000"
+                    } else {
+                        "11.00000000"
+                    }
                 );
+                if late_boundary_mark {
+                    assert_eq!(
+                        account["unrealized_pnl"],
+                        if leg == "LONG" {
+                            "30.00000000"
+                        } else {
+                            "-30.00000000"
+                        }
+                    );
+                    assert_eq!(account["occupied_margin"], "20.00000000");
+                    let repeated =
+                        event(&funding, "FUNDING", funding["payload"].clone(), 8, visible);
+                    let original = working
+                        .check_original_input(&repeated, &cut, &broker, Some(&history))
+                        .unwrap();
+                    working.apply_verified(&repeated, original).unwrap();
+                    applied.push(repeated);
+                    assert_eq!(working.account_snapshot().unwrap(), account);
+                    assert_eq!(working.state().unwrap()["ledger"], state["ledger"]);
+                }
+                funding_history = Some(history);
                 continue;
             }
 
@@ -540,8 +638,22 @@ fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_ap
             assert_eq!(partial["position"]["reservations"][0]["remaining"], "1");
             let partial_account = working.account_snapshot().unwrap();
             assert_eq!(partial_account["occupied_margin"], "10.00000000");
-            assert_eq!(partial_account["maintenance_required"], "5.50000000");
-            assert_eq!(partial_account["unrealized_pnl"], unrealized);
+            assert_eq!(
+                partial_account["maintenance_required"],
+                if late_boundary_mark {
+                    "6.50000000"
+                } else {
+                    "5.50000000"
+                }
+            );
+            assert_eq!(
+                partial_account["unrealized_pnl"],
+                match (late_boundary_mark, leg) {
+                    (true, "LONG") => "15.00000000",
+                    (true, "SHORT") => "-15.00000000",
+                    _ => unrealized,
+                }
+            );
             apply_original(&mut working, terminal_input, &cut, &broker, &mut applied);
             let completed = working.state().unwrap();
             assert_eq!(completed["position"]["reservations"][0]["remaining"], "0");
@@ -581,5 +693,26 @@ fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_ap
         assert_eq!(verified.equity_points(), completed.equity_points());
         assert_eq!(completed.result()["execution"]["trade_count"], 3);
         assert_eq!(verified.closed_cycles()["cluster"], 1);
+        if late_boundary_mark {
+            let mut tampered = completed.result().clone();
+            let funding_row = tampered["facts"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|row| row["input"]["op"] == "FUNDING")
+                .unwrap();
+            funding_row["input"]["payload"]["mark_fact"]["value"]["value"] = json!("131.00");
+            funding_row["transaction"] = json!(format!("ETX-{}", hash(&funding_row["input"])));
+            let rejected = crate::verify_finite_backtest_result(
+                &tampered,
+                completed.account_checkpoint(),
+                &config,
+                &kernel,
+                &pin,
+                initial_ns,
+                final_ns,
+            );
+            assert_eq!(rejected.err().unwrap().0, "EXECUTION_SOURCE_ORIGINAL");
+        }
     }
 }

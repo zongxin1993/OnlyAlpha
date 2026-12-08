@@ -3,7 +3,7 @@ use onlyalpha_domain::{
     errors::OnlyDomainError,
     identifiers::{OnlyInstrumentId, OnlyOrderRequestId},
     numeric::{OnlyDecimal, only_add},
-    strategy::{ReadonlyAccountState, ReadonlyPosition},
+    strategy::{OrderIntent, ReadonlyAccountState, ReadonlyPosition},
     time::OnlyTimestamp,
 };
 use std::{
@@ -503,32 +503,60 @@ impl StrategyUniverse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstrumentDecision {
-    quantity: Option<OnlyDecimal>,
-    reason: String,
+pub struct InstrumentDecision(InstrumentAction);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InstrumentAction {
+    Hold(String),
+    TargetQuantity {
+        quantity: OnlyDecimal,
+        reason: String,
+    },
+    ContractOrder(OrderIntent),
 }
 
 impl InstrumentDecision {
     pub fn hold(reason: &str) -> StrategyResult<Self> {
-        Ok(Self {
-            quantity: None,
-            reason: decision_reason(reason)?,
-        })
+        Ok(Self(InstrumentAction::Hold(decision_reason(reason)?)))
     }
 
     pub fn target_quantity(quantity: OnlyDecimal, reason: &str) -> StrategyResult<Self> {
-        Ok(Self {
-            quantity: Some(target_decimal(&quantity, "invalid target quantity")?),
+        Ok(Self(InstrumentAction::TargetQuantity {
+            quantity: target_decimal(&quantity, "invalid target quantity")?,
             reason: decision_reason(reason)?,
-        })
+        }))
     }
 
+    /// 供原生单标的策略提交显式合约限价意图，仍须经过 Runtime 准入。
+    pub fn contract_order(intent: OrderIntent) -> StrategyResult<Self> {
+        if intent.contract_quantity().is_none() {
+            return Err(StrategyError::InvalidDecision("contract order required"));
+        }
+        Ok(Self(InstrumentAction::ContractOrder(intent)))
+    }
+
+    /// 读取现金策略指定的目标数量。
     pub fn quantity(&self) -> Option<&OnlyDecimal> {
-        self.quantity.as_ref()
+        match &self.0 {
+            InstrumentAction::TargetQuantity { quantity, .. } => Some(quantity),
+            _ => None,
+        }
+    }
+
+    pub fn order_intent(&self) -> Option<&OrderIntent> {
+        match &self.0 {
+            InstrumentAction::ContractOrder(intent) => Some(intent),
+            _ => None,
+        }
     }
 
     pub fn reason(&self) -> &str {
-        &self.reason
+        match &self.0 {
+            InstrumentAction::Hold(reason) | InstrumentAction::TargetQuantity { reason, .. } => {
+                reason
+            }
+            InstrumentAction::ContractOrder(intent) => intent.reason_code(),
+        }
     }
 }
 
@@ -648,6 +676,54 @@ fn decision_reason(reason: &str) -> StrategyResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_contract_order_decisions_preserve_explicit_intent() {
+        use onlyalpha_domain::{
+            enums::{OnlyOrderType, OnlyTimeInForce},
+            strategy::OrderIntent,
+            trading::{
+                OnlyCloseScope, OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionEffect,
+                OnlyPositionMode, OnlyPositionSide,
+            },
+        };
+
+        let instrument: OnlyInstrumentId = "BTCUSDT.X".parse().unwrap();
+        let execution = OnlyExecutionIntent::new(
+            OnlyOrderSide::Buy,
+            OnlyPositionSide::Short,
+            OnlyPositionEffect::Close,
+            OnlyCloseScope::Any,
+            OnlyExposureConstraint::ReduceOnly,
+            OnlyPositionMode::Netting,
+        )
+        .unwrap();
+        let order = OrderIntent::contract_limit(
+            instrument.clone(),
+            execution,
+            "1".parse().unwrap(),
+            "100".parse().unwrap(),
+            OnlyTimeInForce::Gtc,
+            "reduce short",
+        )
+        .unwrap();
+        let decision = InstrumentDecision::contract_order(order.clone()).unwrap();
+        assert_eq!(decision.order_intent(), Some(&order));
+        assert_eq!(decision.quantity(), None);
+        assert_eq!(decision.reason(), "reduce short");
+
+        let cash_order = OrderIntent::new(
+            instrument,
+            OnlyOrderSide::Buy,
+            OnlyOrderType::Market,
+            "1".parse().unwrap(),
+            None,
+            OnlyTimeInForce::Gtc,
+            "buy spot",
+        )
+        .unwrap();
+        assert!(InstrumentDecision::contract_order(cash_order).is_err());
+    }
 
     #[test]
     fn native_instrument_load_checks_artifact_schedule_and_declared_aliases() {

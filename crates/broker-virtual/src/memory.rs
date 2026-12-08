@@ -338,7 +338,11 @@ impl MemoryVirtualActor {
     }
     pub fn authenticate(&mut self) -> Result<Connection, Error> {
         let c = self.source.venue.authenticate()?;
-        self.source.venue.account(&self.scope)?;
+        // In the finite linear profile the verified Runtime owns the account.
+        // The virtual venue only provides order matching and observations.
+        if !self.source.venue.config.linear_perpetual {
+            self.source.venue.account(&self.scope)?;
+        }
         self.broker.set_connection(c);
         self.broker.set_health(true, true, true);
         Ok(c)

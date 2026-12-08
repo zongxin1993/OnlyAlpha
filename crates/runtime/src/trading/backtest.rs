@@ -24,6 +24,8 @@ mod inputs;
 mod memory;
 mod memory_venue;
 pub(crate) mod next_open;
+mod perpetual;
+mod perpetual_reference;
 mod playback;
 mod position_cycles;
 pub(crate) mod trading;
@@ -33,6 +35,7 @@ pub use memory_venue::MemoryBacktestVenue;
 pub(crate) use next_open::NextOpenModel;
 pub use next_open::NextOpenPolicy;
 pub use onlyalpha_execution::Error;
+pub use perpetual::{PerpetualBacktestRequest, PerpetualBacktestTask};
 pub use position_cycles::{
     VerifiedBacktestCycleClose, VerifiedBacktestCycleFill, VerifiedBacktestPositionCycles,
 };
@@ -120,6 +123,7 @@ fn sha(s: &str) -> Result<()> {
 pub struct FrozenReplay<'a> {
     panel: &'a ResearchPanel,
     next_row: usize,
+    verified_perpetual_strategy: Option<perpetual::VerifiedPerpetualStrategy>,
 }
 
 impl<'a> FrozenReplay<'a> {
@@ -132,13 +136,18 @@ impl<'a> FrozenReplay<'a> {
             return Err(error("TRADING_REPLAY_SNAPSHOT_MISMATCH"));
         }
         panel.verify_content(expected_content)?;
-        Ok(Self { panel, next_row: 0 })
+        Ok(Self {
+            panel,
+            next_row: 0,
+            verified_perpetual_strategy: None,
+        })
     }
 
     fn genesis(&self) -> Self {
         Self {
             panel: self.panel,
             next_row: 0,
+            verified_perpetual_strategy: None,
         }
     }
 
@@ -181,7 +190,7 @@ impl TradingEventPort for FrozenReplay<'_> {
 impl OnlyAlphaRuntime {
     pub fn backtest_with_ports<'a, S, O, V>(
         &self,
-        replay: FrozenReplay<'a>,
+        mut replay: FrozenReplay<'a>,
         configuration: &RunConfiguration,
         factors: Vec<NamedFactorExpr>,
         strategy: S,
@@ -192,6 +201,11 @@ impl OnlyAlphaRuntime {
         O: FiniteEconomicOwner,
         V: BacktestVenue<O>,
     {
+        // Consume the assembly proof before the caller can recover the replay from the task.
+        let verified_perpetual_strategy = replay.verified_perpetual_strategy.take().is_some();
+        if configuration.record()["schema_version"] == 3 && !verified_perpetual_strategy {
+            return Err(error("PERPETUAL_VERIFIED_STRATEGY_REQUIRED"));
+        }
         match strategy.portfolio_callback() {
             Some(callback)
                 if replay

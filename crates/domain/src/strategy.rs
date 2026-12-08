@@ -7,6 +7,7 @@ use crate::{
     identifiers::OnlyInstrumentId,
     numeric::OnlyDecimal,
     time::OnlyTimestamp,
+    trading::{OnlyExecutionIntent, OnlyPositionSide},
     value::OnlyMoney,
 };
 
@@ -37,28 +38,49 @@ impl NamedFactor {
     }
 }
 
-/// 单只标的的只读持仓视图。数量按持有方向非负记账，方向由账户模型负责。
+/// 单只标的的只读净仓视图。数量始终非负，方向来自已应用的仓位事实。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadonlyPosition {
     instrument: OnlyInstrumentId,
+    side: OnlyPositionSide,
     quantity: OnlyDecimal,
     average_cost: Option<OnlyDecimal>,
 }
 
 impl ReadonlyPosition {
+    /// 构造现金仓位。正数量表示多仓，零表示空仓。
     pub fn new(
         instrument: OnlyInstrumentId,
+        quantity: OnlyDecimal,
+        average_cost: Option<OnlyDecimal>,
+    ) -> Result<Self, OnlyDomainError> {
+        let side = if quantity.is_zero() {
+            OnlyPositionSide::Flat
+        } else {
+            OnlyPositionSide::Long
+        };
+        Self::with_side(instrument, side, quantity, average_cost)
+    }
+
+    /// 构造带显式方向的仓位。多空仓的数量须为正，归零时使用 `Flat`。
+    pub fn with_side(
+        instrument: OnlyInstrumentId,
+        side: OnlyPositionSide,
         quantity: OnlyDecimal,
         average_cost: Option<OnlyDecimal>,
     ) -> Result<Self, OnlyDomainError> {
         if quantity.is_negative() {
             return Err(invalid("readonly position quantity cannot be negative"));
         }
+        if (side == OnlyPositionSide::Flat) != quantity.is_zero() {
+            return Err(invalid("readonly position side does not match quantity"));
+        }
         if average_cost.as_ref().is_some_and(|cost| cost.is_negative()) {
             return Err(invalid("readonly average cost cannot be negative"));
         }
         Ok(Self {
             instrument,
+            side,
             quantity,
             average_cost,
         })
@@ -66,6 +88,10 @@ impl ReadonlyPosition {
 
     pub fn instrument(&self) -> &OnlyInstrumentId {
         &self.instrument
+    }
+
+    pub const fn side(&self) -> OnlyPositionSide {
+        self.side
     }
 
     pub fn quantity(&self) -> &OnlyDecimal {
@@ -132,7 +158,7 @@ impl ReadonlyAccountState {
 
 /// 规范化下单意图：策略唯一被允许产出的操作，尚未经过风控、准入或执行。
 ///
-/// 基础币数量或报价币本金上限必须为正。限价委托需要正限价，每条意图需要理由码。
+/// 委托数量、张数或报价币本金上限必须为正。限价委托需要正限价，每条意图需要理由码。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderIntent {
     instrument: OnlyInstrumentId,
@@ -149,6 +175,10 @@ pub struct OrderIntent {
 pub enum OrderIntentAmount {
     BaseQuantity(OnlyDecimal),
     QuoteBudget(OnlyMoney),
+    Contracts {
+        quantity: OnlyDecimal,
+        execution: OnlyExecutionIntent,
+    },
 }
 
 impl OrderIntent {
@@ -220,6 +250,37 @@ impl OrderIntent {
         })
     }
 
+    /// 以合约张数申请限价委托，买卖方向与开平约束由规范执行意图定义。
+    /// 实际数量精度和步长由已绑定的产品规则在准入时校验。
+    pub fn contract_limit(
+        instrument: OnlyInstrumentId,
+        execution: OnlyExecutionIntent,
+        quantity: OnlyDecimal,
+        limit_price: OnlyDecimal,
+        time_in_force: OnlyTimeInForce,
+        reason_code: &str,
+    ) -> Result<Self, OnlyDomainError> {
+        if quantity.is_negative() || quantity.is_zero() {
+            return Err(invalid("order intent contract quantity must be positive"));
+        }
+        if limit_price.is_negative() || limit_price.is_zero() {
+            return Err(invalid("order intent limit price must be positive"));
+        }
+        Self::validate_reason(reason_code)?;
+        Ok(Self {
+            instrument,
+            side: execution.side(),
+            order_type: OnlyOrderType::Limit,
+            amount: OrderIntentAmount::Contracts {
+                quantity: quantity.canonical(),
+                execution,
+            },
+            limit_price: Some(limit_price.canonical()),
+            time_in_force,
+            reason_code: reason_code.to_owned(),
+        })
+    }
+
     fn validate_reason(reason_code: &str) -> Result<(), OnlyDomainError> {
         if reason_code.trim().is_empty() || reason_code.chars().count() > 128 {
             return Err(invalid(
@@ -248,14 +309,28 @@ impl OrderIntent {
     pub fn quantity(&self) -> Option<&OnlyDecimal> {
         match self.amount() {
             OrderIntentAmount::BaseQuantity(quantity) => Some(quantity),
-            OrderIntentAmount::QuoteBudget(_) => None,
+            _ => None,
         }
     }
 
     pub fn quote_budget(&self) -> Option<&OnlyMoney> {
         match self.amount() {
             OrderIntentAmount::QuoteBudget(budget) => Some(budget),
-            OrderIntentAmount::BaseQuantity(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn contract_quantity(&self) -> Option<&OnlyDecimal> {
+        match self.amount() {
+            OrderIntentAmount::Contracts { quantity, .. } => Some(quantity),
+            _ => None,
+        }
+    }
+
+    pub fn execution_intent(&self) -> Option<&OnlyExecutionIntent> {
+        match self.amount() {
+            OrderIntentAmount::Contracts { execution, .. } => Some(execution),
+            _ => None,
         }
     }
 
