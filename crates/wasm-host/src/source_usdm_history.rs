@@ -1,15 +1,23 @@
-//! Frozen USD-M history selectors, original pages and verified contract bars.
+//! Frozen USD-M history selectors, raw pages and independently verified facts.
 use super::{
     Configuration, Error, Fact, OperationRequest, Result, SourceInstallation, SourceObservation,
-    SourceRaw, bar, source_failure, wit,
+    SourceRaw, bar, market_facts, source_failure, wit,
 };
 use crate::io::{Method, Response, TransportRequest};
-use onlyalpha_json::JsonError;
+use onlyalpha_domain::{
+    market::{OnlyReferencePriceFact, OnlyReferencePriceFactInput},
+    time::{OnlyTimestamp, OnlyUtcDateTime},
+    trading::OnlyReferencePriceKind,
+    value::OnlyPrice,
+};
+use onlyalpha_json::{JsonError, Value};
+use serde_json::value::RawValue;
 
 const MINUTE: i64 = 60_000;
 const MAX_PAGES_BYTES: usize = 8 * 1024 * 1024;
 const BAD_SHAPE: &str = "BINANCE_PUBLIC_RESPONSE_SHAPE_INVALID";
 const BAD_RANGE: &str = "BINANCE_KLINE_RANGE_INVALID";
+const REFERENCE_ID_DOMAIN: &[u8] = b"onlyalpha.binance.usdm-reference-history-fact.v1\0";
 
 struct Page {
     bytes: usize,
@@ -122,13 +130,36 @@ impl UsdmHistory {
             || req.parameters().len() != if funding { 4 } else { 5 }
             || !matches(self.symbol_field, &self.request.instrument.raw_symbol)
             || !matches("startTime", &start.to_string())
-            || !matches("endTime", &(self.request.end_ms - 1).to_string())
+            || !matches("endTime", &(self.page_end(start) - 1).to_string())
             || !matches("limit", &self.limit.to_string())
             || (!funding && !matches("interval", "1m"))
         {
             return Err(invalid_request());
         }
         Ok(())
+    }
+
+    fn reference_kind(&self) -> Option<(&'static str, wit::PriceKind, OnlyReferencePriceKind)> {
+        match self.request.kind {
+            wit::UsdmHistoryKind::Mark => {
+                Some(("MARK", wit::PriceKind::Mark, OnlyReferencePriceKind::Mark))
+            }
+            wit::UsdmHistoryKind::Index => Some((
+                "INDEX",
+                wit::PriceKind::Index,
+                OnlyReferencePriceKind::Index,
+            )),
+            _ => None,
+        }
+    }
+
+    fn page_end(&self, start: i64) -> i64 {
+        let end = self.request.end_ms;
+        if self.reference_kind().is_some() {
+            start + (end - start).min(self.limit as i64 * MINUTE)
+        } else {
+            end
+        }
     }
 
     pub(super) fn verify_page(&mut self, observation: &SourceObservation) -> Result<Option<Error>> {
@@ -178,6 +209,9 @@ impl UsdmHistory {
             .ok_or(BAD_SHAPE)?;
         let instrument = &self.request.instrument;
         let start = self.next_ms.ok_or(BAD_RANGE)?;
+        if let Some(kind) = self.reference_kind() {
+            return self.decode_reference_page(response, rows, kind, start, size);
+        }
         let mut previous = None;
         let mut cursor = start;
         let mut facts = Vec::new();
@@ -227,6 +261,119 @@ impl UsdmHistory {
             next_ms: (rows.len() == self.limit && cursor < self.request.end_ms).then_some(cursor),
             facts,
         })
+    }
+
+    fn decode_reference_page(
+        &self,
+        response: &Response,
+        rows: &[Value],
+        kind: (&str, wit::PriceKind, OnlyReferencePriceKind),
+        start: i64,
+        bytes: usize,
+    ) -> std::result::Result<Page, &'static str> {
+        if rows.is_empty() {
+            return Err(BAD_RANGE);
+        }
+        // The strict page decoder above checks JSON limits and duplicate object keys.
+        // Borrow the same rows again so the evidence hashes the unmodified JSON fragments.
+        let raw_rows: Vec<&RawValue> =
+            serde_json::from_slice(&response.bytes).map_err(|_| BAD_SHAPE)?;
+        if rows.len() != raw_rows.len() {
+            return Err(BAD_SHAPE);
+        }
+        let received = OnlyTimestamp::from_unix_nanos(response.received_at_ns.into())
+            .to_datetime()
+            .map_err(|_| BAD_RANGE)?;
+        let page_end = self.page_end(start);
+        let mut cursor = start;
+        let mut facts = Vec::with_capacity(rows.len());
+        for (row, raw) in rows.iter().zip(raw_rows) {
+            let row = row
+                .as_array()
+                .filter(|row| row.len() == 12)
+                .ok_or(BAD_SHAPE)?;
+            let close = cursor.checked_add(MINUTE).ok_or(BAD_RANGE)?;
+            if cursor >= page_end
+                || row[0].as_i64() != Some(cursor)
+                || row[6].as_i64() != Some(close - 1)
+            {
+                return Err(BAD_RANGE);
+            }
+            facts.push(self.reference_fact(row, raw.get(), kind, cursor, received)?);
+            cursor = close;
+        }
+        Ok(Page {
+            bytes,
+            next_ms: (cursor < self.request.end_ms).then_some(cursor),
+            facts,
+        })
+    }
+
+    fn reference_fact(
+        &self,
+        row: &[Value],
+        raw: &str,
+        (name, wire_kind, domain_kind): (&str, wit::PriceKind, OnlyReferencePriceKind),
+        open_ms: i64,
+        received: OnlyUtcDateTime,
+    ) -> std::result::Result<Fact, &'static str> {
+        let parse_price = |column: usize| {
+            market_facts::wire_decimal(&row[column])
+                .ok()
+                .filter(|price| !price.is_negative() && !price.is_zero())
+                .ok_or(BAD_SHAPE)
+        };
+        let (open, high, low, close) = (
+            parse_price(1)?,
+            parse_price(2)?,
+            parse_price(3)?,
+            parse_price(4)?,
+        );
+        if low > open || low > close || high < open || high < close {
+            return Err(BAD_SHAPE);
+        }
+        let numeric_close = close.to_bounded_plain_string(256, 128).ok_or(BAD_SHAPE)?;
+        let precision = u8::try_from(close.fractional_precision()).map_err(|_| BAD_SHAPE)?;
+        let instrument = &self.request.instrument.id;
+        let data_version = &self.request.data_version;
+        let identity =
+            format!("{instrument}\x1f{name}\x1f{open_ms}\x1f{data_version}\x1f{numeric_close}");
+        let digest = crate::sha256_hex(&[REFERENCE_ID_DOMAIN, identity.as_bytes()].concat());
+        let row_sha256 = crate::sha256_hex(raw.as_bytes());
+        let event = OnlyTimestamp::from_unix_millis((open_ms + MINUTE).into())
+            .to_datetime_exact()
+            .map_err(|_| BAD_RANGE)?;
+        let fact = OnlyReferencePriceFact::new(OnlyReferencePriceFactInput {
+            fact_id: format!("BINANCE-USDM-HISTORY-{name}-{digest}"),
+            instrument_id: instrument.parse().map_err(|_| BAD_SHAPE)?,
+            kind: domain_kind,
+            value: OnlyPrice::new(close, precision).map_err(|_| BAD_SHAPE)?,
+            ts_event: event,
+            ts_init: received,
+            source: "BINANCE_USDM".into(),
+            source_sequence: (open_ms / MINUTE).into(),
+            data_version: data_version.clone(),
+            revision: 0.into(),
+            provider_evidence_id: Some(format!("BINANCE-USDM-HISTORY-ROW-{row_sha256}")),
+            source_record_hash: Some(row_sha256),
+        })
+        .map_err(|_| BAD_SHAPE)?;
+        Ok(Fact::ReferencePrice(wit::ReferencePrice {
+            instrument: instrument.clone(),
+            kind: wire_kind,
+            value: (fact.value().value().to_string(), precision),
+            event_at: event.to_string(),
+            initialized_at: received.to_string(),
+            lineage: wit::FactLineage {
+                fact_id: fact.fact_id().clone(),
+                source: fact.source().clone(),
+                source_sequence: fact.source_sequence().to_string(),
+                data_version: fact.data_version().clone(),
+                revision: fact.revision().to_string(),
+                evidence_id: fact.provider_evidence_id().clone(),
+                source_sha256: fact.source_record_hash().clone(),
+            },
+        }))
     }
 
     pub(super) fn require_complete(&self) -> Result<()> {

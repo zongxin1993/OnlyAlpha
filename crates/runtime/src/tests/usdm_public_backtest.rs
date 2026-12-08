@@ -341,3 +341,62 @@ fn binance_usdm_visible_contract_bars_cannot_replace_a_missing_funding_mark() {
     );
     assert_eq!(session.account_snapshot().unwrap()["cash"], "101.87900000");
 }
+
+#[test]
+fn binance_usdm_history_reference_at_the_boundary_does_not_supply_a_funding_pair() {
+    let open_ms = BOUNDARY / 1_000_000 - 60_000;
+    let raw = format!(
+        r#"[{open_ms},"60001.0","60100.0","59990.0","60000.00","0",{},"0",0,"0","0","0"]"#,
+        open_ms + 59_999
+    );
+    let raw_hash = digest(raw.as_bytes());
+    for kind in ["MARK", "INDEX"] {
+        let mut rows = funding_rows();
+        let mut reference = rows[1]["facts"].as_array_mut().unwrap().remove(0);
+        reference["kind"] = json!(kind);
+        reference["revision"] = json!(0);
+        reference["source_sequence"] = json!(open_ms / 60_000);
+        reference["source_record_hash"] = json!(raw_hash);
+        reference["provider_evidence_id"] = json!(format!("BINANCE-USDM-HISTORY-ROW-{raw_hash}"));
+        let identity = format!(
+            "onlyalpha.binance.usdm-reference-history-fact.v1\0BTCUSDT-PERP.BINANCE\x1f{kind}\x1f{open_ms}\x1f{DATA}\x1f60000"
+        );
+        reference["fact_id"] = json!(format!(
+            "BINANCE-USDM-HISTORY-{kind}-{}",
+            digest(identity.as_bytes())
+        ));
+        rows.as_array_mut().unwrap().push(json!({
+            "raw": raw,
+            "raw_sha256": raw_hash,
+            "facts": [reference],
+        }));
+        let fixture = usdm_fixture(bars(), rows);
+        let mut task = OnlyAlphaRuntime::new()
+            .unwrap()
+            .backtest_perpetual(fixture.request())
+            .unwrap();
+        let failure = task.run(|_, _| Ok(())).unwrap_err();
+        assert!(matches!(
+            failure,
+            crate::TradingRunError::Source(error)
+                if error.0.contains("VENUE_FUNDING_UNRESOLVED")
+                    && error.0.contains("EXECUTION_FUNDING_MARK_MISSING")
+        ));
+        let session = task.session();
+        assert_eq!(
+            session
+                .retained_facts()
+                .iter()
+                .filter(|f| f.input()["op"] == "FILL")
+                .count(),
+            2
+        );
+        assert!(
+            session
+                .retained_facts()
+                .iter()
+                .all(|f| f.input()["op"] != "FUNDING")
+        );
+        assert_eq!(session.account_snapshot().unwrap()["cash"], "101.87900000");
+    }
+}

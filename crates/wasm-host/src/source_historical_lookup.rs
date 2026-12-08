@@ -126,6 +126,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
         let observation = SourceObservation {
             routes_sha256: self.routes_sha256.clone(),
             installation_sha256: self.lookup_binding.clone(),
+            usdm_reference_history: None,
             capture,
             artifact: self.artifact.into(),
             identity: self.profile.identity.clone(),

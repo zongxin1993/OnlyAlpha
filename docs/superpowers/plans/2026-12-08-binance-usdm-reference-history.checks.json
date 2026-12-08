@@ -1,0 +1,6 @@
+[
+  {
+    "argv": ["python3", "scripts/unit_tests.py"],
+    "timeout_seconds": 1200
+  }
+]

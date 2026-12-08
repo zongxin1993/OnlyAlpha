@@ -80,7 +80,9 @@ Source 安装按用途分别绑定经过独立批准的核验工件。`onlyalpha
 
 Rust 侧保留 Source 异步语义。会话通过 `start(request, driver, clock, recorder)` 启动操作，通过 `next` 返回经核验的输出。持续流每次 `next` 执行同一步进协议。WIT 函数同步返回，运输等待发生在 Store 调用之外。Spot 归档由装配方读取快照，以类型化 Bar 进入回放。Tushare 证券结果携带经核对的查询种类，即使原页为空。每行仅包含原页证实的标识、名称、市场与上市／退市日期。日线输入显式绑定资产类型、量价精度和版本化会话模板，ETF 只支持原始价。自 Binance USD-M 取得的账户原件由调用方显式送入私有 Reference 归一化入口。
 
-Spot 时间窗查询保留 `[start_ms,end_ms)` 和原始成交分页。聚合成交仅定位首个原成交 ID，短页、空页和当前时点无数据返回 `observed-window`，不据此证明完整。精确补齐保留包括首末的 ID 区间，逐项核对实际持久化成交严格连续后方认可 `exact-suffix`；单连接订阅只证明收到实际响应，连续流需要真实基线、订阅、断线缺口补齐、已记录的首段与缓冲切换后才 Ready。确定有缺口、冲突、超时或记录失败时保留最近已确认光标并报告原错误。REST 或 WS 的参考价 null 继续表示当前无参考值。USD-M 历史查询返回每一页已确认的原文回执，包括实际收到的空页。Contract 查询同时返回从原页核验的闭合 1 分钟 Bar。Mark、Index、Funding 历史查询的事实列表为空。产生派生事实时，调用方另行提供冻结输入。USD-M `normalize-usdm-source-row` 消费宿主冻结的 exact bytes、SHA、标的、时间、版本和序列，按现有 `source_cut_row` 输出同原 SHA 的原行及标记价、指数价或 Mark/Funding 配对。宿主以原行 UTF-8 原样封存，按 Domain 来源切片入口重新核对真实行和所有事实。
+Spot 时间窗查询保留 `[start_ms,end_ms)` 和原始成交分页。聚合成交仅定位首个原成交 ID，短页、空页和当前时点无数据返回 `observed-window`，不据此证明完整。精确补齐保留包括首末的 ID 区间，逐项核对实际持久化成交严格连续后方认可 `exact-suffix`；单连接订阅只证明收到实际响应，连续流需要真实基线、订阅、断线缺口补齐、已记录的首段与缓冲切换后才 Ready。确定有缺口、冲突、超时或记录失败时保留最近已确认光标并报告原错误。REST 或 WS 的参考价 null 继续表示当前无参考值。
+
+USD-M Contract 历史查询返回由原页核验的闭合 1 分钟 Bar 和原页回执。Funding 返回原页回执。MARK／INDEX 使用 `start_usdm_reference_history` 和独立冻结的 `UsdmReferenceHistoryBinding`，复用既有 WIT `usdm-history` 操作。宿主在窗口闭合后发起请求，按开盘时间逐分钟核对 `[start_ms,end_ms)`，独立重算原页收盘参考价，再核对终态的有序回执与事实。只有严格覆盖且读回通过才交付整窗。回执记录目录摘要及实际发起、接收时间，既有 `normalize-usdm-source-row` 继续处理冻结的点式参考价和资金费原文配对。历史收盘参考价的经济身份包含规范化的收盘价，同槽修订通过新的冻结回执绑定显式采用。
 
 Spot 成交流的宿主从实际 REST 原始成交页和 WS 成交帧核对标的、成交 ID、来源序列及成交时间。宿主从原文价格和数量去除无效尾零，在标的精度内构造 Domain 成交，再逐字段核对 WIT 候选。原价 `10.000000`、标的价格精度为 2 时，唯一可写入的价格为 `("10", 2)`。前次基线从已确认的回执重读，新增成交经 Recorder 写入并读回后进入连续前缀。`Ready`、`Recovering`、`Lost` 的游标均取自宿主已交付的连续前缀。`Ready` 还要求该前缀与持久证据的当前连续位置一致，并由 Recorder 核对基线、订阅及缺口补齐。 [Binance Spot REST 行情协议](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#old-trade-lookup) · [Binance Spot WebSocket 成交协议](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/ws-streams/~#trade-streams)
 

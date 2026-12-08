@@ -2,6 +2,7 @@ use super::*;
 use onlyalpha_data_source_binance::{
     reference_capture::read_json,
     spot_normalize::normalized_kline,
+    usdm_reference_history::{self as reference_history, Family},
     wire::{native_interval, symbol},
 };
 use onlyalpha_domain::{
@@ -16,6 +17,12 @@ enum Phase {
     Finish,
     Done,
 }
+struct ReferenceHistory {
+    family: Family,
+    data_version: String,
+    facts: Vec<Fact>,
+}
+
 pub(super) struct History {
     input: MarketHistory,
     id: OnlyInstrumentId,
@@ -29,6 +36,7 @@ pub(super) struct History {
     bars: Vec<Bar>,
     temporary: bool,
     usdm: Option<UsdmHistoryKind>,
+    reference: Option<ReferenceHistory>,
     receipts: Vec<io::Receipt>,
     total_bytes: usize,
     byte_limit: usize,
@@ -75,6 +83,7 @@ impl History {
             bars: vec![],
             temporary,
             usdm: None,
+            reference: None,
             receipts: vec![],
             total_bytes: 0,
             byte_limit: c.max_response_bytes as usize,
@@ -95,6 +104,11 @@ impl History {
         {
             return Err(invalid());
         }
+        let family = match input.kind {
+            UsdmHistoryKind::Mark => Some(Family::Mark),
+            UsdmHistoryKind::Index => Some(Family::Index),
+            _ => None,
+        };
         Ok(Self {
             id: a.id.parse().map_err(|_| invalid())?,
             cursor: input.start_ms,
@@ -117,6 +131,11 @@ impl History {
             temporary: false,
             byte_limit: c.max_response_bytes as usize,
             usdm: Some(input.kind),
+            reference: family.map(|family| ReferenceHistory {
+                family,
+                data_version: input.data_version,
+                facts: vec![],
+            }),
             receipts: vec![],
             total_bytes: 0,
         })
@@ -125,8 +144,8 @@ impl History {
         match self.usdm {
             None => ("klines", "/api/v3/klines", "symbol"),
             Some(UsdmHistoryKind::Contract) => ("usdm-contract", "/fapi/v1/klines", "symbol"),
-            Some(UsdmHistoryKind::Mark) => ("usdm-mark", "/fapi/v1/markPriceKlines", "symbol"),
-            Some(UsdmHistoryKind::Index) => ("usdm-index", "/fapi/v1/indexPriceKlines", "pair"),
+            Some(UsdmHistoryKind::Mark) => Family::Mark.endpoint(),
+            Some(UsdmHistoryKind::Index) => Family::Index.endpoint(),
             Some(UsdmHistoryKind::Funding) => ("usdm-funding", "/fapi/v1/fundingRate", "symbol"),
         }
     }
@@ -134,15 +153,28 @@ impl History {
         self.phase = Phase::Transport;
         self.request_id = self.request_id.checked_add(1).ok_or_else(invalid)?;
         let (route, _, key) = self.endpoint();
-        let mut query = vec![
-            (key.into(), self.input.instrument.raw_symbol.clone()),
-            ("startTime".into(), self.cursor.to_string()),
-            ("endTime".into(), (self.input.end_ms - 1).to_string()),
-            ("limit".into(), self.limit.to_string()),
-        ];
-        if !matches!(self.usdm, Some(UsdmHistoryKind::Funding)) {
-            query.push(("interval".into(), self.interval.into()))
-        }
+        let symbol = &self.input.instrument.raw_symbol;
+        let query = if let Some(reference) = &self.reference {
+            reference_history::request_parameters(
+                reference.family,
+                symbol,
+                self.cursor,
+                self.input.end_ms,
+                self.limit,
+            )
+            .map_err(|_| invalid())?
+        } else {
+            let mut query = vec![
+                (key.into(), symbol.clone()),
+                ("startTime".into(), self.cursor.to_string()),
+                ("endTime".into(), (self.input.end_ms - 1).to_string()),
+                ("limit".into(), self.limit.to_string()),
+            ];
+            if !matches!(self.usdm, Some(UsdmHistoryKind::Funding)) {
+                query.push(("interval".into(), self.interval.into()));
+            }
+            query
+        };
         Ok(Progress::Transport(io::Request {
             id: self.request_id,
             effect: io::TransportEffect::Http(io::HttpRequest {
@@ -159,7 +191,10 @@ impl History {
         if self.usdm.is_some() {
             Progress::Done(OperationResult::Facts(ObservedFacts {
                 receipts: std::mem::take(&mut self.receipts),
-                facts: bars.into_iter().map(Fact::Bar).collect(),
+                facts: match &mut self.reference {
+                    Some(reference) => std::mem::take(&mut reference.facts),
+                    None => bars.into_iter().map(Fact::Bar).collect(),
+                },
             }))
         } else {
             Progress::Done(OperationResult::Bars(bars))
@@ -214,6 +249,30 @@ impl History {
                         .filter(|n| *n <= 8 * 1024 * 1024)
                         .ok_or_else(invalid)?;
                 }
+                if let Some(reference) = &mut self.reference {
+                    let right =
+                        reference_history::window_end(self.cursor, self.input.end_ms, self.limit)
+                            .map_err(|_| invalid())?;
+                    let page = reference_history::normalize_page(
+                        &r.bytes,
+                        reference.family,
+                        &self.id,
+                        &reference.data_version,
+                        self.cursor,
+                        right,
+                        self.limit,
+                        r.received_at_ns,
+                    )
+                    .map_err(|_| invalid())?;
+                    self.next = page.next_cursor(self.input.end_ms);
+                    let facts = page
+                        .facts
+                        .iter()
+                        .map(super::usdm_row::price)
+                        .collect::<Vec<_>>();
+                    reference.facts.extend(facts.iter().cloned());
+                    return Ok(self.record_page(reply.id, facts));
+                }
                 let doc = read_json(&r.bytes).map_err(|_| invalid())?;
                 let rows = doc
                     .as_array()
@@ -244,14 +303,7 @@ impl History {
                     .filter(|n| (next..self.input.end_ms).contains(n))
                     .ok_or_else(invalid)?;
                     next = open.checked_add(self.stride).ok_or_else(invalid)?;
-                    if matches!(
-                        self.usdm,
-                        Some(
-                            UsdmHistoryKind::Funding
-                                | UsdmHistoryKind::Index
-                                | UsdmHistoryKind::Mark
-                        )
-                    ) {
+                    if matches!(self.usdm, Some(UsdmHistoryKind::Funding)) {
                         continue;
                     }
                     let bar = normalized_kline(
@@ -271,16 +323,7 @@ impl History {
                 if self.temporary {
                     return Ok(self.finish());
                 }
-                self.phase = Phase::Record;
-                Ok(Progress::RecordObservation(Observation {
-                    request_id: reply.id,
-                    stream_id: "rest".into(),
-                    event_type: self.endpoint().1.into(),
-                    provider_event_id: None,
-                    provider_sequence: None,
-                    event_ns: None,
-                    facts: page.into_iter().map(Fact::Bar).collect(),
-                }))
+                Ok(self.record_page(reply.id, page.into_iter().map(Fact::Bar).collect()))
             }
             (Phase::Record, StepInput::Recorded(o)) if o.request_id == self.request_id => {
                 if self.usdm.is_some() {
@@ -297,6 +340,19 @@ impl History {
             (Phase::Finish, StepInput::RecordingFinished) => Ok(self.finish()),
             _ => Err(invalid()),
         }
+    }
+
+    fn record_page(&mut self, request_id: u32, facts: Vec<Fact>) -> Progress {
+        self.phase = Phase::Record;
+        Progress::RecordObservation(Observation {
+            request_id,
+            stream_id: "rest".into(),
+            event_type: self.endpoint().1.into(),
+            provider_event_id: None,
+            provider_sequence: None,
+            event_ns: None,
+            facts,
+        })
     }
 }
 pub(super) fn wire_bar(b: &OnlyBar, minutes: u16) -> Bar {

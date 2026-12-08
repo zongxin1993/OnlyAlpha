@@ -6,7 +6,9 @@ use crate::{
         TransportRequest,
     },
     provider::broker::onlyalpha::provider::authority,
-    source_plugin::{OperationRequest, SourceObservation, SourceRaw, types},
+    source_plugin::{
+        OperationRequest, SourceObservation, SourceRaw, UsdmReferenceHistoryEvidence, types,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Write};
@@ -121,6 +123,8 @@ enum RawMeta {
         status: u16,
         at: i64,
         retry: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usdm_reference_history: Option<UsdmReferenceHistoryEvidence>,
     },
     Frame {
         stream: u64,
@@ -139,17 +143,22 @@ impl SourceObservation {
                     status: r.status,
                     at: r.received_at_ns,
                     retry: r.retry_after_ms,
+                    usdm_reference_history: self.usdm_reference_history.clone(),
                 },
                 &r.bytes,
             ),
-            (TransportRequest::Receive { stream }, SourceRaw::Frame(f)) => (
-                RawMeta::Frame {
-                    stream: *stream,
-                    kind: f.kind,
-                    at: f.received_at_ns,
-                },
-                &f.bytes,
-            ),
+            (TransportRequest::Receive { stream }, SourceRaw::Frame(f))
+                if self.usdm_reference_history.is_none() =>
+            {
+                (
+                    RawMeta::Frame {
+                        stream: *stream,
+                        kind: f.kind,
+                        at: f.received_at_ns,
+                    },
+                    &f.bytes,
+                )
+            }
             _ => return Err(corrupt()),
         };
         encode_record(
@@ -202,12 +211,13 @@ impl SourceObservation {
         {
             return Err(corrupt());
         }
-        let (request, raw) = match meta {
+        let (request, raw, usdm_reference_history) = match meta {
             RawMeta::Http {
                 request,
                 status,
                 at,
                 retry,
+                usdm_reference_history,
             } => (
                 TransportRequest::Http(request.restore(routes, RouteUse::SourceRead, max_bytes)?),
                 SourceRaw::Http(Response {
@@ -216,6 +226,7 @@ impl SourceObservation {
                     retry_after_ms: retry,
                     bytes: raw.to_vec(),
                 }),
+                usdm_reference_history,
             ),
             RawMeta::Frame { stream, kind, at } => (
                 TransportRequest::Receive { stream },
@@ -224,6 +235,7 @@ impl SourceObservation {
                     received_at_ns: at,
                     bytes: raw.to_vec(),
                 }),
+                None,
             ),
         };
         Ok(Self {
@@ -231,6 +243,7 @@ impl SourceObservation {
             artifact,
             routes_sha256,
             installation_sha256,
+            usdm_reference_history,
             identity,
             operation,
             value,
