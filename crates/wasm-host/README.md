@@ -53,6 +53,7 @@
 - `WasmSourceSession::probe_target` 根据冻结声明、已验证的场所配置和用户选择确定探测标的。`start` 接收该标的，宿主用本次请求、响应、深度帧和时钟逐项核验报告。Tushare 的认证、连接与历史数据检查可共用一次日线响应，各项保留各自的结论和错误码。[探测核验](src/source_probe.rs)
 - Broker 轮询一旦开始接收，出错或被取消都会使当前订阅及新单资格失效。重新订阅后须完成账户同步。对当前订阅发起获准的同步会先暂停新单，再读取订阅证据并核对账户和订单；证据读取失败时保持暂停。
 - USD-M 历史查询按原页交付已确认回执，Contract 同时交付已核验的闭合 Bar。Mark、Index、Funding 的派生事实通过 `normalize_usdm_source_row` 生成，输入显式绑定原行、SHA、标的、数据版本、来源序列和接收时间。[Source 会话](src/source_plugin.rs)
+- USD-M 普通资金费接受官方 `Regular` 和既有输入表示。宿主使用原文独立校验 MARKET MARK 与费率在同一经济边界的配对及来源，保留原始字段字节。特殊或未知费率类型仍拒绝。[原行验证](src/source_facts.rs)
 
 `load_strategy` 在加载时冻结规范参数。回放时将保存的完整 `ArtifactBinding` 传给 `get_strategy`，管理器在同一把读锁内核对绑定并返回句柄。`on_event` 接收与 `required_factors` 逐名匹配的因子和只读账户状态，始终使用句柄自己的参数。同一插件 ID 卸载后以其他参数重载，已有句柄仍按原参数执行。
 

@@ -40,6 +40,9 @@ const BOUNDARY: u64 = 1_788_249_600_000_000_000;
 const MINUTE: u64 = 60_000_000_000;
 const MICROSECOND: u64 = 1_000;
 
+#[path = "usdm_public_backtest.rs"]
+mod usdm_public_backtest;
+
 fn fixture_record() -> Value {
     serde_json::from_str(include_str!(
         "../../../../test-data/execution/linear-perpetual.json"

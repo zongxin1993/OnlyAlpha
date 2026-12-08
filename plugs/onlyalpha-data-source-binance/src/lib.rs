@@ -10,6 +10,7 @@ pub mod wire;
 /// Canonical Spot Trade / venue Reference 转换，不隐含已安装事实采集流。
 pub mod spot_facts;
 /// Canonical USD-M 历史参考价、资金费事实转换。
+pub mod usdm_contract_history;
 pub mod usdm_facts;
 
 pub mod reference_capture;

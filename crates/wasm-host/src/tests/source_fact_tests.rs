@@ -143,3 +143,113 @@ fn funding_pair_requires_both_original_facts_and_their_shared_source_evidence() 
     changed.raw_sha256 = crate::sha256_hex(&changed.raw);
     assert!(verify(&changed, &row(&changed, valid.facts)).is_err());
 }
+
+fn fixture_wire_lineage(fact: &Value) -> wit::FactLineage {
+    wit::FactLineage {
+        fact_id: fact["fact_id"].as_str().unwrap().into(),
+        source: fact["source"].as_str().unwrap().into(),
+        source_sequence: fact["source_sequence"].to_string(),
+        data_version: fact["data_version"].as_str().unwrap().into(),
+        revision: fact["revision"].to_string(),
+        evidence_id: fact["provider_evidence_id"].as_str().map(str::to_owned),
+        source_sha256: fact["source_record_hash"].as_str().map(str::to_owned),
+    }
+}
+
+fn fixture_rows() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../../test-data/crypto-backtest/usdm-source-rows.json"
+    ))
+    .unwrap()
+}
+
+fn fixture_wire_facts(fixture: &Value) -> Vec<Fact> {
+    let mut facts = Vec::new();
+    for value in fixture.as_array().unwrap() {
+        if value["kind"] == "MARK" {
+            facts.push(Fact::ReferencePrice(wit::ReferencePrice {
+                instrument: INSTRUMENT.into(),
+                kind: wit::PriceKind::Mark,
+                value: (value["value"]["value"].as_str().unwrap().into(), 2),
+                event_at: value["ts_event"].as_str().unwrap().into(),
+                initialized_at: value["ts_init"].as_str().unwrap().into(),
+                lineage: fixture_wire_lineage(value),
+            }));
+        } else {
+            facts.push(Fact::Funding(wit::FundingRate {
+                instrument: INSTRUMENT.into(),
+                funding_time: value["funding_time"].as_str().unwrap().into(),
+                initialized_at: value["ts_init"].as_str().unwrap().into(),
+                rate: value["rate"].as_str().unwrap().into(),
+                lineage: fixture_wire_lineage(value),
+            }));
+        }
+    }
+    facts
+}
+
+#[test]
+fn official_regular_funding_and_point_mark_pass_independent_host_verification() {
+    let rows = fixture_rows();
+    let contexts = [
+        (wit::UsdmSourceKind::Mark, 1, "2026-09-01T07:58:00Z"),
+        (wit::UsdmSourceKind::FundingPair, 7, "2026-09-01T08:00:01Z"),
+    ];
+    assert_eq!(rows.as_array().unwrap().len(), contexts.len());
+    for (fixture, (kind, source_sequence, received_at)) in
+        rows.as_array().unwrap().iter().zip(contexts)
+    {
+        let mut input = source_input(kind, fixture["raw"].as_str().unwrap().as_bytes());
+        assert_eq!(input.raw_sha256, fixture["raw_sha256"]);
+        input.source_sequence = source_sequence;
+        input.received_at = received_at.into();
+        let facts = fixture_wire_facts(&fixture["facts"]);
+        verify(&input, &row(&input, facts))
+            .expect("official Binance USD-M row must verify against its frozen original");
+    }
+}
+
+#[test]
+fn host_rechecks_funding_wire_variants_and_rejects_changed_lineage() {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/crypto-backtest/usdm-funding-wire-cases.json"
+    ))
+    .unwrap();
+    let rows = fixture_rows();
+    let original = &rows[1];
+    for case in cases.as_array().unwrap() {
+        let raw = case["raw"].as_str().unwrap();
+        let bytes = raw.as_bytes();
+        let source: Value = serde_json::from_slice(bytes).unwrap();
+        let input = source_input(wit::UsdmSourceKind::FundingPair, bytes);
+        let source_hash = case["source_record_hash"].as_str().unwrap();
+        let mut facts = original["facts"].clone();
+        facts[1]["rate"] = source["fundingRate"].clone();
+        // 用每个变体的真实内容摘要构造主张，独立触发费率类型、价格或标的校验。
+        for fact in facts.as_array_mut().unwrap() {
+            fact["source_record_hash"] = source_hash.into();
+            fact["provider_evidence_id"] = format!("BINANCE-USDM-FUNDING-{source_hash}").into();
+        }
+        assert_eq!(
+            verify(&input, &row(&input, fixture_wire_facts(&facts))).is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "{raw}"
+        );
+    }
+
+    let mut input = source_input(
+        wit::UsdmSourceKind::FundingPair,
+        original["raw"].as_str().unwrap().as_bytes(),
+    );
+    let mut facts = original["facts"].clone();
+    facts[1]["provider_evidence_id"] = "wrong-original".into();
+    assert!(verify(&input, &row(&input, fixture_wire_facts(&facts))).is_err());
+
+    let facts = fixture_wire_facts(&original["facts"]);
+    let valid = row(&input, facts.clone());
+    input.data_version = "different-frozen-version".into();
+    assert!(verify(&input, &valid).is_err());
+    input.data_version = "fixture-v2".into();
+    input.raw_sha256 = "0".repeat(64);
+    assert!(verify(&input, &row(&input, facts)).is_err());
+}

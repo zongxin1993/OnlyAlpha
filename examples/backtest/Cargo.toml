@@ -1,5 +1,6 @@
 [package]
 name = "onlyalpha-backtest-example"
+default-run = "onlyalpha-backtest-example"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

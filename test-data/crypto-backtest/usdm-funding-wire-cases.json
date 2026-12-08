@@ -1,0 +1,42 @@
+[
+  {
+    "accept": true,
+    "raw": "{\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"symbol\":\"BTCUSDT\"}",
+    "source_record_hash": "26066c4765ec8b659175258af03fc7a357fce12f3f7316d384a5eb5f7b6d3981"
+  },
+  {
+    "accept": true,
+    "raw": "{\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"rateType\":\"REGULAR\",\"symbol\":\"BTCUSDT\"}",
+    "source_record_hash": "c991229163abdefb32f19139c36549926f9d489b2e18c5be273eead388e30568"
+  },
+  {
+    "accept": true,
+    "raw": "{\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"rateType\":\"FUNDING_RATE\",\"symbol\":\"BTCUSDT\"}",
+    "source_record_hash": "5ef5b27dfe3a9ed12e502a5b938e00c7b3480cb1f5722eeb6f0a85daa9d9b57a"
+  },
+  {
+    "accept": true,
+    "raw": "{\"fundingRate\":\"0\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"rateType\":\"Regular\",\"symbol\":\"BTCUSDT\"}",
+    "source_record_hash": "cc5ef81a2bf09a4a1ea2a431c85e9b546c7120d4f03377a4ec48bc92752330a5"
+  },
+  {
+    "accept": false,
+    "raw": "{\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"rateType\":\"Special\",\"symbol\":\"BTCUSDT\"}",
+    "source_record_hash": "fff2e56eb6ec69e6d945c87c57025024d9b405d8b14b204608e4063b10acd211"
+  },
+  {
+    "accept": false,
+    "raw": "{\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"rateType\":\"Unknown\",\"symbol\":\"BTCUSDT\"}",
+    "source_record_hash": "eaab00e7144f397ebadb28f5b85cab38d91a1aa9784fff604753f66db9fc62ef"
+  },
+  {
+    "accept": false,
+    "raw": "{\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"markPrice\":\"60000.00\",\"rateType\":\"Regular\",\"symbol\":\"ETHUSDT\"}",
+    "source_record_hash": "a006c0b39f38e42b30d290fd4b62cdd9424d9de5d39a95f276d25bfa9d299781"
+  },
+  {
+    "accept": false,
+    "raw": "{\"fundingRate\":\"0.0001\",\"fundingTime\":1788249600000,\"rateType\":\"Regular\",\"symbol\":\"BTCUSDT\"}",
+    "source_record_hash": "596545b51c1f876354d5bfb123b53b5b06355bfe4a70bcec0e0ed2b8aa7a3b8e"
+  }
+]
