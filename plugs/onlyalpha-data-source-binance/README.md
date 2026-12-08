@@ -32,7 +32,7 @@ USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串�
 - [Spot 逐笔与参考价订阅](component/src/facts.rs) 在冻结的 WSS 路由按标的订阅，保留原始帧、实际到达时间与回执。参考价格为 null 时保留无报价事实。无效输入及持久化失败终止该操作。
 - [`reference_capture`](src/reference_capture.rs) 严格读取 Spot 两份或 USD-M 四份原始响应，按 v3 身份域绑定端点、请求范围、原字节 SHA 和相应来源。Spot HTTP 请求和捕获使用同一紧凑 UTF-8 symbols 参数。USD-M 公开源与账户源各自验证，杠杆档的小数直接按精确十进制读取。
 - [`reference_store`](src/reference_store.rs) 在调用方提供的私有根中分别原子发布 Spot 捕获及语义资源。原响应按字节保存，清单与语义文件使用紧凑 UTF-8。publish_spot 的返回值包含首份清单 SHA，调用方独立保存后用于重读和再发布。调用方也可从首次捕获预先计算并保存清单 SHA，用于首写中断后的重试。已有语义资源须提供可信摘要，缺失资源只按该摘要绑定的原内容恢复。
-- [USD-M 历史组件](component/src/history.rs) 提供 USD-M contract/mark/index 的 1m 历史和 funding 历史，保留原始响应，校验半开范围、页内顺序、游标进展与返回标的；Index 使用 `pair`，其他端点使用 `symbol`。另提供 exchangeInfo/fundingInfo 公共规则输入，不查询私有账户/杠杆数据。
+- [USD-M 历史组件](component/src/history.rs) 提供 Contract、MARK、INDEX 的 1m 历史和 Funding 原页查询。MARK 使用 `symbol`，INDEX 使用 `pair`。[`usdm_reference_history`](src/usdm_reference_history.rs) 将目录绑定下的原始页逐分钟校验并生成收盘参考价，游标推进到显式窗口末端后才能完成。另提供 exchangeInfo/fundingInfo 公共规则输入。
 - [`usdm_contract_history::replay_bars`](src/usdm_contract_history.rs) 从冻结原件读取一段连续的 USD-M 1 分钟合约 K 线。调用方提供独立固定的捕获摘要和规范线性永续标的。入口核对原文 SHA-256、端点、价格类型、标的、数据版本及开盘时间窗口，逐行校验完整时间网格并返回闭合 BAR。覆盖不完整或与捕获绑定不符时拒绝返回数据。
 - [`usdm_facts`](src/usdm_facts.rs) 提供 USD-M contract Bar、MARK/INDEX 参考事实及同一资金费时点的 mark/rate 配对。`Context` 显式传入证券、数据集版本、来源序列及实际到达时间。配对事实共用来源摘要及证据 ID，按 Domain 的稳定顺序先 mark 后 rate。
 
@@ -43,6 +43,8 @@ Funding mark 和 rate 的事实 ID 都将 `onlyalpha.binance.funding-fact.v2` �
 协议错误由 `spot_rest::Error` 返回；正式 Source 采用 `SourceError`。无效输入、未知连续性、响应不可用和证据写入失败分别保留错误语义，不降级为空成功。
 
 USD-M 类型化配置提供历史行情和 Reference。公开运输使用 HTTPS 根地址。主机采用 ASCII DNS 字面名称或规范 IPv4。IDNA 编码由安装校验拒绝。驱动依据主机名和端口核对冻结路由。公开 Reference 请求获取 exchangeInfo 和 fundingInfo，两份账户原件由获准的调用方提供。正式应用的交易准入和发布由装配方负责。[Source 配置与运输](src/component_installation.rs)
+
+MARK／INDEX 的原页回执绑定目录摘要、请求发起和接收时间、原始响应与规范事实。重开后先用原目录绑定装配 `FileHistoryRecorder`，再用调用方持有的原有序回执重新核验完整窗口。修订捕获有自己的冻结回执，收盘价变化产生新的事实 ID。一个数据版本标签可以对应多次捕获。[原页持久化](src/observation_store.rs)
 
 ## 状态与生命周期
 

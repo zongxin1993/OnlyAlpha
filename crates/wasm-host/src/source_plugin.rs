@@ -48,6 +48,9 @@ mod trade;
 mod trade_stream;
 #[path = "source_usdm_history.rs"]
 mod usdm_history;
+#[path = "source_usdm_history_binding.rs"]
+mod usdm_history_binding;
+pub use usdm_history_binding::{UsdmReferenceHistoryBinding, UsdmReferenceHistoryEvidence};
 
 pub use wit::{
     Bar, Calendar, CapturedReference, Configuration, DailyObservation, DailyQuery, DailyResult,
@@ -308,10 +311,39 @@ impl WasmSourceSession {
 
     pub fn start<'a, D: TransportDriver, C: IoClock>(
         &'a mut self,
+        input: OperationRequest,
+        driver: &'a mut D,
+        clock: &'a C,
+        recorder: Option<&'a mut dyn SourceRecorder>,
+    ) -> Result<SourceOperation<'a, D, C>> {
+        self.start_operation(input, driver, clock, recorder, None)
+    }
+
+    /// Start a recorded MARK or INDEX history request for the frozen USD-M selector.
+    pub fn start_usdm_reference_history<'a, D: TransportDriver, C: IoClock>(
+        &'a mut self,
+        input: wit::UsdmHistoryRequest,
+        binding: &UsdmReferenceHistoryBinding,
+        driver: &'a mut D,
+        clock: &'a C,
+        recorder: &'a mut dyn SourceRecorder,
+    ) -> Result<SourceOperation<'a, D, C>> {
+        self.start_operation(
+            OperationRequest::UsdmHistory(input),
+            driver,
+            clock,
+            Some(recorder),
+            Some(binding),
+        )
+    }
+
+    fn start_operation<'a, D: TransportDriver, C: IoClock>(
+        &'a mut self,
         mut input: OperationRequest,
         driver: &'a mut D,
         clock: &'a C,
         mut recorder: Option<&'a mut dyn SourceRecorder>,
+        binding: Option<&UsdmReferenceHistoryBinding>,
     ) -> Result<SourceOperation<'a, D, C>> {
         let installation = &self.definition.installation;
         let kind = SourceKind::from(&input);
@@ -330,6 +362,8 @@ impl WasmSourceSession {
             crate::contract::validate_non_empty_id(id, "capture-id")?;
         }
         validate_request(&input)?;
+        let usdm_reference_history =
+            usdm_history_binding::ReferenceHistoryScope::open(&input, binding)?;
         let verifier = if kind.lookup() {
             check_lookup_scope(&installation.configuration, &input)?;
             Some(SourceVerifierWorld::Lookup)
@@ -453,6 +487,7 @@ impl WasmSourceSession {
             temporary,
             reference_price,
             usdm_history,
+            usdm_reference_history,
             deferred_trade: None,
             trade_cursor,
             trade_stream,
@@ -470,6 +505,7 @@ impl WasmSourceSession {
 pub struct SourceObservation {
     pub routes_sha256: String,
     pub installation_sha256: Option<String>,
+    pub usdm_reference_history: Option<UsdmReferenceHistoryEvidence>,
     pub capture: String,
     pub artifact: String,
     pub identity: wit::Identity,
@@ -546,6 +582,7 @@ pub struct SourceOperation<'a, D: TransportDriver, C> {
     temporary: Option<temporary::TemporaryBars>,
     reference_price: Option<reference_price::ReferencePrice>,
     usdm_history: Option<usdm_history::UsdmHistory>,
+    usdm_reference_history: Option<usdm_history_binding::ReferenceHistoryScope>,
     trade_cursor: Option<trade::TradeCursor>,
     deferred_trade: Option<DeferredTrade>,
     trade_stream: Option<trade_stream::TradeStreamTransport>,
@@ -774,6 +811,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                     });
                     let bar_at = self.spot_bars.as_ref().map(|_| self.io.received_at_ns());
                     let clock = self.io.clock();
+                    let usdm_reference_history = self.usdm_reference_history.as_mut();
                     let (transport, completion) = self
                         .io
                         .exchange_staged(
@@ -840,6 +878,9 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                                 Ok(std::future::ready(Ok(())))
                             },
                             |driver, effect, deadline, limit, ()| {
+                                if let Some(history) = usdm_reference_history {
+                                    history.begin(clock.received_at_ns())?;
+                                }
                                 driver.start_read(effect, deadline, limit)
                             },
                         )
@@ -1090,6 +1131,11 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             return Err(source_failure("WASM_SOURCE_BINARY_FACTS"));
         }
         let scope = selected_instrument(&self.input);
+        let usdm_reference_history = self
+            .usdm_reference_history
+            .as_mut()
+            .map(usdm_history_binding::ReferenceHistoryScope::evidence)
+            .transpose()?;
         let mut observation = SourceObservation {
             capture: self
                 .capture
@@ -1098,6 +1144,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             artifact: self.artifact.to_owned(),
             routes_sha256: self.routes_sha256.clone(),
             installation_sha256: None,
+            usdm_reference_history,
             identity: self.profile.identity.clone(),
             operation: self.input.clone(),
             request,
@@ -1117,7 +1164,17 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
         if let Some(reference) = &mut self.reference_price {
             failed = !reference.verify_observation(&mut observation)?;
         }
-        let raw_error = if let Some(history) = &mut self.usdm_history {
+        let failed_reference_time = match (&observation.usdm_reference_history, &observation.raw) {
+            (Some(history), SourceRaw::Http(response)) => {
+                response.received_at_ns < history.request_started_at_ns
+            }
+            (Some(_), _) => true,
+            (None, _) => false,
+        };
+        let raw_error = if failed_reference_time {
+            observation.value.facts.clear();
+            Some(source_failure("WASM_SOURCE_USDM_OBSERVATION_TIME"))
+        } else if let Some(history) = &mut self.usdm_history {
             history.verify_page(&observation)?
         } else {
             for fact in &observation.value.facts {

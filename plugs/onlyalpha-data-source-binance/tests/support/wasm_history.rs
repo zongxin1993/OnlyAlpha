@@ -5,7 +5,9 @@ use onlyalpha_data_source_binance::component_installation::{
 use onlyalpha_wasm_host::io::ExplicitTlsRoots;
 use onlyalpha_wasm_host::{
     io::{AuthenticationFields, Method, Route, RouteProtocol, RouteUse},
-    source_plugin::{SourceInstallation, SourceOutput, SourceRecorder},
+    source_plugin::{
+        SourceInstallation, SourceOutput, SourceRecorder, UsdmReferenceHistoryBinding,
+    },
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
@@ -30,9 +32,12 @@ pub(super) fn contract() -> Instrument {
         instrument_type: "CRYPTO_PERPETUAL".into(),
         market_type: "DERIVATIVE".into(),
         quote_currency: c.clone(),
-        settlement_currency: c,
-        base_currency: None,
-        margin_currency: None,
+        settlement_currency: c.clone(),
+        base_currency: Some(Currency {
+            code: "BTC".into(),
+            ..c.clone()
+        }),
+        margin_currency: Some(c),
         price_precision: 2,
         quantity_precision: 3,
         tick_size: ("0.01".into(), 2),
@@ -94,7 +99,9 @@ async fn usdm_tls_pages_are_confirmed_reopened_and_bound_to_the_original_request
                 serde_json::json!([candle(60_000), candle(0)]).to_string(),
             ],
             UsdmHistoryKind::Funding => vec![r#"[{"symbol":"ETHUSDT","fundingTime":1}]"#.into()],
-            _ => vec![],
+            UsdmHistoryKind::Mark | UsdmHistoryKind::Index => {
+                vec!["[]".into(), serde_json::json!([candle(60_000)]).to_string()]
+            }
         };
         for body in invalid {
             confirmed_pages(kind, route, path, symbol_key, Some(body), false).await;
@@ -111,6 +118,7 @@ async fn confirmed_pages(
     fail_recording: bool,
 ) {
     let funding = matches!(kind, UsdmHistoryKind::Funding);
+    let reference_history = matches!(kind, UsdmHistoryKind::Mark | UsdmHistoryKind::Index);
     let invalid = malformed.is_some();
     let limit = if invalid { 2 } else { 1 };
     let end = if funding { 100 } else { 120_000 };
@@ -150,6 +158,7 @@ async fn confirmed_pages(
         ),
     ];
     let reference = route == "usdm-contract" && !invalid && !fail_recording;
+    let fetch_reference = reference || reference_history;
     let make_routes = |host: &str, port| {
         Routes::new(
             std::iter::once(Route {
@@ -308,35 +317,20 @@ async fn confirmed_pages(
         None,
     )
     .unwrap();
-    let scope = OperationRequest::UsdmHistory(UsdmHistoryRequest {
+    let input = UsdmHistoryRequest {
         instrument: contract(),
         data_version: "series-1".into(),
         start_ms: 0,
         end_ms: end,
         kind,
-    });
+    };
+    let scope = OperationRequest::UsdmHistory(input.clone());
     let root = env::temp_dir().join(format!(
         "onlyalpha-binance-history-{}-{}",
         std::process::id(),
         port
     ));
     fs::create_dir(&root).unwrap();
-    let open = || {
-        FileHistoryRecorder::open(
-            &root,
-            "capture",
-            &hashes[0],
-            identity.clone(),
-            scope.clone(),
-            routes.clone(),
-            1048576,
-            16,
-        )
-    };
-    let mut store = open().unwrap();
-    if fail_recording {
-        fs::create_dir(root.join("capture/.pending")).unwrap();
-    }
     let mut driver = PublicHttpDriver::usdm(&c, &trust, clock).unwrap();
     let server = std::thread::spawn(move || {
         let tls = Arc::new(
@@ -376,13 +370,36 @@ async fn confirmed_pages(
             );
             (stream, header)
         };
+        if fetch_reference {
+            for ((_, _, path), body) in ref_routes.iter().zip(REFERENCE_BODIES) {
+                let (mut stream, header) = read_request();
+                assert!(
+                    String::from_utf8(header)
+                        .unwrap()
+                        .starts_with(&format!("GET {path} "))
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            }
+        }
         let mut sent = Vec::new();
         for start in [0, if funding { 2 } else { 60000 }] {
             let (mut stream, header) = read_request();
             let suffix = if funding { "" } else { "&interval=1m" };
+            let page_end = if reference_history {
+                end.min(start + i64::from(limit) * 60_000)
+            } else {
+                end
+            };
             assert!(String::from_utf8(header).unwrap().starts_with(&format!(
                 "GET {path}?{symbol_key}=BTCUSDT&startTime={start}&endTime={}&limit={limit}{suffix} ",
-                end - 1
+                page_end - 1
             )));
             let body = malformed.clone().unwrap_or_else(|| {
                 if funding && start == 0 {
@@ -401,33 +418,9 @@ async fn confirmed_pages(
                 break;
             }
         }
-        if reference {
-            for ((_, _, path), body) in ref_routes.iter().zip(REFERENCE_BODIES) {
-                let (mut stream, header) = read_request();
-                assert!(
-                    String::from_utf8(header)
-                        .unwrap()
-                        .starts_with(&format!("GET {path} "))
-                );
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-                stream.conn.send_close_notify();
-                stream.flush().unwrap();
-            }
-        }
         sent
     });
-    let result = {
-        let mut op = session
-            .start(scope.clone(), &mut driver, &clock, Some(&mut store))
-            .unwrap();
-        op.next().await
-    };
-    if reference {
+    let binding = if fetch_reference {
         let mut op = session
             .start(
                 OperationRequest::FetchUsdmPublicReference,
@@ -449,7 +442,52 @@ async fn confirmed_pages(
             assert_eq!(part.bytes, original.as_bytes());
             assert_eq!(part.original_sha256, original_sha256(original.as_bytes()));
         }
+        if reference_history {
+            let expected = original_sha256(REFERENCE_BODIES[0].as_bytes());
+            Some(
+                UsdmReferenceHistoryBinding::from_exchange_info(&parts[0], &expected, "BTCUSDT")
+                    .unwrap(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let open = || {
+        let recorder = FileHistoryRecorder::open(
+            &root,
+            "capture",
+            &hashes[0],
+            identity.clone(),
+            scope.clone(),
+            routes.clone(),
+            1048576,
+            16,
+        )?;
+        match &binding {
+            Some(binding) => recorder.with_usdm_reference_history(binding.clone()),
+            None => Ok(recorder),
+        }
+    };
+    let mut store = open().unwrap();
+    if fail_recording {
+        fs::create_dir(root.join("capture/.pending")).unwrap();
     }
+    let result = {
+        let mut op = match &binding {
+            Some(binding) => session.start_usdm_reference_history(
+                input,
+                binding,
+                &mut driver,
+                &clock,
+                &mut store,
+            ),
+            None => session.start(scope.clone(), &mut driver, &clock, Some(&mut store)),
+        }
+        .unwrap();
+        op.next().await
+    };
     let sent = server.join().unwrap();
     if fail_recording {
         assert!(result.is_err());
@@ -493,10 +531,27 @@ async fn confirmed_pages(
         panic!("missing confirmed pages")
     };
     assert_eq!(batch.receipts.len(), 2);
-    assert_eq!(
-        batch.facts.len(),
-        if route == "usdm-contract" { 2 } else { 0 }
-    );
+    assert_eq!(batch.facts.len(), if funding { 0 } else { 2 });
+    if reference_history {
+        let expected_kind = if kind == UsdmHistoryKind::Mark {
+            PriceKind::Mark
+        } else {
+            PriceKind::Index
+        };
+        for (fact, closed_at) in batch
+            .facts
+            .iter()
+            .zip(["1970-01-01T00:01:00Z", "1970-01-01T00:02:00Z"])
+        {
+            let Fact::ReferencePrice(fact) = fact else {
+                panic!("missing USD-M historical reference price")
+            };
+            assert_eq!(fact.kind, expected_kind);
+            assert_eq!(fact.instrument, "BTCUSDT-PERP.BINANCE");
+            assert_eq!(fact.event_at, closed_at);
+            assert_eq!(fact.value, ("2".into(), 0));
+        }
+    }
     drop(store);
     let mut reopened = open().unwrap();
     reopened.finish(&scope, &batch.receipts).unwrap();
@@ -532,6 +587,6 @@ fn candle(start: i64) -> serde_json::Value {
 }
 
 const REFERENCE_BODIES: [&str; 2] = [
-    r#"{"symbols":[{"symbol":"BTCUSDT","contractType":"PERPETUAL"}]}"#,
+    r#"{"symbols":[{"symbol":"BTCUSDT","pair":"BTCUSDT","contractType":"PERPETUAL","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT"}]}"#,
     r#"[{"symbol":"BTCUSDT","fundingIntervalHours":4}]"#,
 ];

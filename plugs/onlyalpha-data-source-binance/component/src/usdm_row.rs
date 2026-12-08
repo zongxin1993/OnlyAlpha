@@ -63,7 +63,7 @@ macro_rules! lineage {
         }
     };
 }
-fn price(f: &OnlyReferencePriceFact) -> Fact {
+pub(super) fn price(f: &OnlyReferencePriceFact) -> Fact {
     Fact::ReferencePrice(ReferencePrice {
         instrument: f.instrument_id().to_string(),
         kind: if *f.kind() == OnlyReferencePriceKind::Mark {
