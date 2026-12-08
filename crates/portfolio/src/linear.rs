@@ -25,8 +25,29 @@ pub(super) fn maximize(
     bounds: Vec<OnlyDecimal>,
     objective: Vec<OnlyDecimal>,
 ) -> Result<LinearSolution, PortfolioError> {
+    maximize_program(coefficients, bounds, objective, None)
+}
+
+pub(super) fn maximize_with_work(
+    coefficients: Vec<Vec<OnlyDecimal>>,
+    bounds: Vec<OnlyDecimal>,
+    objective: Vec<OnlyDecimal>,
+    work: &mut WorkBudget,
+) -> Result<LinearSolution, PortfolioError> {
+    maximize_program(coefficients, bounds, objective, Some(work))
+}
+
+fn maximize_program(
+    coefficients: Vec<Vec<OnlyDecimal>>,
+    bounds: Vec<OnlyDecimal>,
+    objective: Vec<OnlyDecimal>,
+    mut work: Option<&mut WorkBudget>,
+) -> Result<LinearSolution, PortfolioError> {
     let program = IntegerProgram::new(coefficients, bounds, objective)?;
-    let certificate = Dictionary::new(&program)?.solve(DEFAULT_LIMITS)?;
+    if let Some(work) = work.as_deref_mut() {
+        work.charge_dictionary(program.bounds.len(), program.objective.len())?;
+    }
+    let certificate = Dictionary::new(&program)?.solve(DEFAULT_LIMITS, work)?;
     let gain_numerator = program.certify(&certificate)?;
     let gain_denominator = only_multiply(&certificate.denominator, &program.objective_multiplier)?;
     Ok(LinearSolution {
@@ -35,6 +56,34 @@ pub(super) fn maximize(
         gain_numerator,
         gain_denominator,
     })
+}
+
+pub(super) struct WorkBudget {
+    remaining: usize,
+}
+
+impl WorkBudget {
+    pub(super) fn new(cells: usize) -> Self {
+        Self { remaining: cells }
+    }
+
+    fn charge_dictionary(
+        &mut self,
+        constraints: usize,
+        variables: usize,
+    ) -> Result<(), PortfolioError> {
+        // 共享限额按字典的完整面积计量，包含目标行与右端列。
+        let cells = constraints
+            .checked_add(1)
+            .zip(variables.checked_add(1))
+            .and_then(|(rows, columns)| rows.checked_mul(columns))
+            .ok_or_else(|| numeric("linear dictionary cell count exceeded"))?;
+        self.remaining = self
+            .remaining
+            .checked_sub(cells)
+            .ok_or_else(|| numeric("shared linear work budget exceeded"))?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -187,7 +236,11 @@ impl Dictionary {
         })
     }
 
-    fn solve(&mut self, mut limits: Limits) -> Result<Certificate, PortfolioError> {
+    fn solve(
+        &mut self,
+        mut limits: Limits,
+        mut work: Option<&mut WorkBudget>,
+    ) -> Result<Certificate, PortfolioError> {
         let right = self.nonbasic.len();
         let cells_per_pivot = self
             .basic
@@ -204,6 +257,9 @@ impl Dictionary {
                 .cells
                 .checked_sub(cells_per_pivot)
                 .ok_or_else(|| numeric("linear cell update budget exceeded"))?;
+            if let Some(work) = work.as_deref_mut() {
+                work.charge_dictionary(self.basic.len(), right)?;
+            }
             let leaving = self.leaving(entering)?;
             self.pivot(entering, leaving)?;
         }

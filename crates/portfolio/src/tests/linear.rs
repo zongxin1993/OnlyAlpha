@@ -33,7 +33,7 @@ fn repeated_pivots_keep_a_common_denominator_for_primal_and_dual() {
     )
     .unwrap();
     let mut dictionary = Dictionary::new(&program).unwrap();
-    let certificate = dictionary.solve(DEFAULT_LIMITS).unwrap();
+    let certificate = dictionary.solve(DEFAULT_LIMITS, None).unwrap();
     assert_eq!(certificate.primal, decimals(["1", "1"]));
     assert_eq!(certificate.dual, decimals(["1", "1"]));
     assert_eq!(certificate.denominator, decimal("3"));
@@ -55,7 +55,7 @@ fn degenerate_origin_and_leaving_tie_keep_the_original_slack_ids() {
     .unwrap();
     let certificate = Dictionary::new(&program)
         .unwrap()
-        .solve(DEFAULT_LIMITS)
+        .solve(DEFAULT_LIMITS, None)
         .unwrap();
 
     assert_eq!(certificate.primal, decimals(["0", "1"]));
@@ -108,17 +108,20 @@ fn improvement_requires_both_pivot_and_cell_update_capacity() {
     ] {
         let error = Dictionary::new(&program)
             .unwrap()
-            .solve(limits)
+            .solve(limits, None)
             .unwrap_err();
         assert!(matches!(error, PortfolioError::Numeric(_)));
         assert!(error.to_string().contains(reason), "{error}");
     }
     let solution = Dictionary::new(&program)
         .unwrap()
-        .solve(Limits {
-            pivots: 1,
-            cells: 3,
-        })
+        .solve(
+            Limits {
+                pivots: 1,
+                cells: 3,
+            },
+            None,
+        )
         .unwrap();
     assert_eq!(program.certify(&solution).unwrap(), decimal("1"));
 }
@@ -129,12 +132,72 @@ fn origin_is_certified_without_any_pivots_when_no_variable_can_improve() {
         IntegerProgram::new(vec![decimals(["1"])], decimals(["1"]), decimals(["-1"])).unwrap();
     let certificate = Dictionary::new(&program)
         .unwrap()
-        .solve(Limits {
-            pivots: 0,
-            cells: 0,
-        })
+        .solve(
+            Limits {
+                pivots: 0,
+                cells: 0,
+            },
+            None,
+        )
         .unwrap();
     assert_eq!(certificate.primal, decimals(["0"]));
     assert_eq!(certificate.dual, decimals(["0"]));
     assert_eq!(program.certify(&certificate).unwrap(), decimal("0"));
+}
+
+#[test]
+fn shared_work_includes_objective_row_and_rhs_without_a_pivot() {
+    let mut work = WorkBudget::new(5);
+    let error = maximize_with_work(
+        vec![decimals(["1", "1"])],
+        decimals(["1"]),
+        decimals(["-1", "-2"]),
+        &mut work,
+    )
+    .unwrap_err();
+    assert!(matches!(error, PortfolioError::Numeric(_)));
+    assert!(
+        error.to_string().contains("shared linear work budget"),
+        "{error}"
+    );
+    assert_eq!(work.remaining, 5);
+}
+
+#[test]
+fn shared_work_carries_across_solves_and_charges_each_pivot() {
+    for capacity in [13, 14] {
+        let mut work = WorkBudget::new(capacity);
+        // 第一个字典为 2×3，原点已经最优，只扣一次建表额度。
+        let origin = maximize_with_work(
+            vec![decimals(["1", "1"])],
+            decimals(["1"]),
+            decimals(["-1", "-2"]),
+            &mut work,
+        )
+        .unwrap();
+        assert_eq!(origin.variables, decimals(["0", "0"]));
+        assert_eq!(work.remaining, capacity - 6);
+
+        // 第二个字典为 2×2，建表和改进原点所需的一次枢轴各扣四格。
+        let result = maximize_with_work(
+            vec![decimals(["1"])],
+            decimals(["1"]),
+            decimals(["1"]),
+            &mut work,
+        );
+        if capacity == 13 {
+            let error = result.unwrap_err();
+            assert!(matches!(error, PortfolioError::Numeric(_)));
+            assert!(
+                error.to_string().contains("shared linear work budget"),
+                "{error}"
+            );
+            assert_eq!(work.remaining, 3);
+        } else {
+            let solution = result.unwrap();
+            assert_eq!(solution.variables, decimals(["1"]));
+            assert_eq!(solution.denominator, decimal("1"));
+            assert_eq!(work.remaining, 0);
+        }
+    }
 }

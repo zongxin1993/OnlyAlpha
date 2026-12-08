@@ -1,6 +1,8 @@
 use super::covariance::{dot, matrix_product};
+use super::holding_constraints::HoldingLimits;
 use super::optimization_weights::{
-    LinearOptimization, OptimizationStart, OptimizationWeights, publish_fixed, publish_single_unit,
+    LinearOptimization, ObjectiveBound, OptimizationStart, OptimizationWeights, publish_fixed,
+    publish_single_unit,
 };
 use super::{
     Allocation, Budget, PortfolioError, Selected, canonical_risk, decimal_order, linear, numeric,
@@ -9,7 +11,7 @@ use onlyalpha_domain::{
     identifiers::OnlyInstrumentId,
     numeric::{OnlyDecimal, only_add, only_multiply, only_subtract},
 };
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 const MAX_INSTRUMENTS: usize = 64;
 const MAX_SCENARIOS: usize = 256;
@@ -17,11 +19,6 @@ const MAX_SCENARIOS: usize = 256;
 struct Scenarios {
     losses: Vec<Vec<OnlyDecimal>>,
     tail_mass: OnlyDecimal,
-}
-
-struct LowerBound {
-    numerator: OnlyDecimal,
-    denominator: OnlyDecimal,
 }
 
 pub(super) fn construct(
@@ -46,11 +43,30 @@ pub(super) fn construct(
         return publish_single_unit(&selected, &budget, &weights, limits);
     }
 
-    let (numerators, denominator, lower_bound) = scenarios.solve(&initial, &budget)?;
+    let (numerators, denominator, lower_bound) = scenarios.solve(&initial, &budget, None)?;
     let (allocation, published_weights) =
         initial.publish(&selected, &budget, &numerators, &denominator)?;
     scenarios.verify_published(&published_weights, &budget, &lower_bound)?;
     Ok(allocation)
+}
+
+pub(super) fn construct_with_holdings(
+    selected: Vec<Selected<'_>>,
+    budget: Budget,
+    instruments: &[OnlyInstrumentId],
+    scenario_losses: &[Vec<OnlyDecimal>],
+    confidence: &OnlyDecimal,
+    holding: &HoldingLimits,
+) -> Result<Allocation, PortfolioError> {
+    let scenarios = Scenarios::new(&selected, instruments, scenario_losses, confidence)?;
+    holding.optimize(
+        &selected,
+        &budget,
+        Ordering::Less,
+        |weights| scenarios.tail_numerator(weights),
+        |initial, work| scenarios.solve(initial, &budget, Some(work)),
+        |weights, bound| scenarios.verify_published(weights, &budget, bound),
+    )
 }
 
 impl Scenarios {
@@ -141,7 +157,8 @@ impl Scenarios {
         &self,
         initial: &OptimizationWeights<'_>,
         budget: &Budget,
-    ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, LowerBound), PortfolioError> {
+        work: Option<&mut linear::WorkBudget>,
+    ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, ObjectiveBound), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let negative_one: OnlyDecimal = "-1".parse()?;
@@ -166,7 +183,10 @@ impl Scenarios {
         let mut objective = vec![zero.clone(); width];
         objective[threshold_index] = self.tail_mass.clone();
         objective[excess_start..].fill(negative_one);
-        let solution = linear::maximize(coefficients, bounds, objective)?;
+        let solution = match work {
+            Some(work) => linear::maximize_with_work(coefficients, bounds, objective, work)?,
+            None => linear::maximize(coefficients, bounds, objective)?,
+        };
         if solution.variables.len() != width || solution.gain_denominator <= zero {
             return Err(numeric("invalid CVaR linear solution shape or denominator"));
         }
@@ -180,7 +200,7 @@ impl Scenarios {
                 initial.continuous_asset_weights(&numerators, &solution.denominator, budget)?;
             self.tail_numerator(&weights)?
         };
-        let lower_bound = LowerBound {
+        let lower_bound = ObjectiveBound {
             numerator: only_subtract(
                 &only_multiply(
                     &only_multiply(&self.tail_mass, &maximum_loss)?,
@@ -239,7 +259,7 @@ impl Scenarios {
         &self,
         weights: &[OnlyDecimal],
         budget: &Budget,
-        lower_bound: &LowerBound,
+        lower_bound: &ObjectiveBound,
     ) -> Result<(), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let mut width = zero.clone();

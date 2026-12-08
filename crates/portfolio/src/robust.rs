@@ -4,14 +4,16 @@ use super::{
     Allocation, Budget, PortfolioError, RobustReturnEstimate, Selected, canonical_risk,
     capped_allocation::validate_weights,
     covariance::dot,
-    decimal_order, linear, numeric,
+    decimal_order,
+    holding_constraints::HoldingLimits,
+    linear, numeric,
     optimization_weights::{
-        LinearOptimization, OptimizationStart, OptimizationWeights, publish_fixed,
+        LinearOptimization, ObjectiveBound, OptimizationStart, OptimizationWeights, publish_fixed,
         publish_single_unit,
     },
 };
 use onlyalpha_domain::numeric::{OnlyDecimal, only_add, only_multiply, only_subtract};
-use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 const MAX_INSTRUMENTS: usize = 64;
 
@@ -19,11 +21,6 @@ struct ReturnModel {
     nominal: Vec<OnlyDecimal>,
     downside: Vec<OnlyDecimal>,
     uncertainty_budget: OnlyDecimal,
-}
-
-struct UpperBound {
-    numerator: OnlyDecimal,
-    denominator: OnlyDecimal,
 }
 
 pub(super) fn construct(
@@ -47,11 +44,29 @@ pub(super) fn construct(
         return publish_single_unit(&selected, &budget, &weights, limits);
     }
 
-    let (numerators, denominator, upper_bound) = model.solve(&initial, &budget)?;
+    let (numerators, denominator, upper_bound) = model.solve(&initial, &budget, None)?;
     let (allocation, published_weights) =
         initial.publish(&selected, &budget, &numerators, &denominator)?;
     model.verify_published(&published_weights, &budget, &upper_bound)?;
     Ok(allocation)
+}
+
+pub(super) fn construct_with_holdings(
+    selected: Vec<Selected<'_>>,
+    budget: Budget,
+    estimates: &[RobustReturnEstimate],
+    uncertainty_budget: &OnlyDecimal,
+    holding: &HoldingLimits,
+) -> Result<Allocation, PortfolioError> {
+    let model = ReturnModel::new(&selected, estimates, uncertainty_budget)?;
+    holding.optimize(
+        &selected,
+        &budget,
+        Ordering::Greater,
+        |weights| model.worst_return(weights),
+        |initial, work| model.solve(initial, &budget, Some(work)),
+        |weights, bound| model.verify_published(weights, &budget, bound),
+    )
 }
 
 impl ReturnModel {
@@ -121,7 +136,8 @@ impl ReturnModel {
         &self,
         initial: &OptimizationWeights<'_>,
         budget: &Budget,
-    ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, UpperBound), PortfolioError> {
+        work: Option<&mut linear::WorkBudget>,
+    ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, ObjectiveBound), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let negative_one: OnlyDecimal = "-1".parse()?;
@@ -167,7 +183,10 @@ impl ReturnModel {
         objective[threshold_index] = self.uncertainty_budget.clone();
         objective[excess_start..].fill(negative_one);
 
-        let solution = linear::maximize(coefficients, bounds, objective)?;
+        let solution = match work {
+            Some(work) => linear::maximize_with_work(coefficients, bounds, objective, work)?,
+            None => linear::maximize(coefficients, bounds, objective)?,
+        };
         if solution.variables.len() != width {
             return Err(numeric("invalid robust linear solution dimension"));
         }
@@ -179,7 +198,7 @@ impl ReturnModel {
             &dot(&self.nominal, &initial_assets)?,
             &only_multiply(&self.uncertainty_budget, &maximum_exposure)?,
         )?;
-        let upper_bound = UpperBound {
+        let upper_bound = ObjectiveBound {
             numerator: only_add(
                 &only_multiply(&constant, &solution.gain_denominator)?,
                 &solution.gain_numerator,
@@ -243,7 +262,7 @@ impl ReturnModel {
         weights: &[OnlyDecimal],
         denominator: &OnlyDecimal,
         budget: &Budget,
-        upper_bound: &UpperBound,
+        upper_bound: &ObjectiveBound,
     ) -> Result<(), PortfolioError> {
         validate_weights(weights, denominator, budget)?;
         if upper_bound.denominator <= "0".parse()? {
@@ -264,7 +283,7 @@ impl ReturnModel {
         &self,
         weights: &[OnlyDecimal],
         budget: &Budget,
-        upper_bound: &UpperBound,
+        upper_bound: &ObjectiveBound,
     ) -> Result<(), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
