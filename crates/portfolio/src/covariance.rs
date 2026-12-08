@@ -6,10 +6,19 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-const MAX_INSTRUMENTS: usize = 128;
+pub(super) const MAX_INSTRUMENTS: usize = 128;
 
 pub(super) fn selected_covariance(
     selected: &[Selected<'_>],
+    instruments: &[OnlyInstrumentId],
+    covariance: &[Vec<OnlyDecimal>],
+) -> Result<Vec<Vec<OnlyDecimal>>, PortfolioError> {
+    let keys: Vec<_> = selected.iter().map(|asset| asset.key.as_str()).collect();
+    align_covariance(&keys, instruments, covariance)
+}
+
+pub(super) fn align_covariance(
+    keys: &[&str],
     instruments: &[OnlyInstrumentId],
     covariance: &[Vec<OnlyDecimal>],
 ) -> Result<Vec<Vec<OnlyDecimal>>, PortfolioError> {
@@ -50,11 +59,11 @@ pub(super) fn selected_covariance(
             return Err(PortfolioError::InvalidInput("covariance is not symmetric"));
         }
     }
-    let indexes: Vec<_> = selected
+    let indexes: Vec<_> = keys
         .iter()
-        .map(|candidate| {
+        .map(|key| {
             positions
-                .get(&candidate.key)
+                .get(*key)
                 .copied()
                 .ok_or(PortfolioError::InvalidInput(
                     "missing covariance for selected instrument",

@@ -16,7 +16,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
 };
 
-const MAX_WORKING_SET_STEPS: usize = 512;
+pub(super) const MAX_WORKING_SET_STEPS: usize = 512;
 
 mod ratio;
 pub(super) use ratio::{maximum_diversification, maximum_sharpe};
@@ -40,6 +40,26 @@ pub(super) fn construct(
         problem.verify_published(&published, &certificate)?;
     }
     Ok(allocation)
+}
+
+/// 以精确的一阶最优性证书求解，返回权重分子和公共正分母。
+/// 内部整数权重单位在返回前乘以发布量子，供调用方按原风险单位复算。
+pub(super) fn solve_exact(
+    covariance: &[Vec<OnlyDecimal>],
+    linear: &[OnlyDecimal],
+    budget: &Budget,
+    max_steps: usize,
+) -> Result<(Vec<OnlyDecimal>, OnlyDecimal), PortfolioError> {
+    let problem = QuadraticProblem::new(covariance, linear, budget)?;
+    let point = problem
+        .solve_with_certificate(max_steps, CertificateRequirement::Exact)?
+        .point;
+    let numerators = point
+        .numerators
+        .iter()
+        .map(|units| only_multiply(units, &budget.quantum))
+        .collect::<Result<_, _>>()?;
+    Ok((numerators, point.denominator))
 }
 
 impl QuadraticProblem {
@@ -124,6 +144,12 @@ struct Certificate {
     // 这里省略全局固定的目标缩放因子和常数分母 2。
     lower: OnlyDecimal,
     denominator_squared: OnlyDecimal,
+}
+
+#[derive(Clone, Copy)]
+enum CertificateRequirement {
+    RelativeGap,
+    Exact,
 }
 
 struct Solution {
@@ -292,6 +318,14 @@ impl QuadraticProblem {
     }
 
     fn solve(&self, max_steps: usize) -> Result<Solution, PortfolioError> {
+        self.solve_with_certificate(max_steps, CertificateRequirement::RelativeGap)
+    }
+
+    fn solve_with_certificate(
+        &self,
+        max_steps: usize,
+        requirement: CertificateRequirement,
+    ) -> Result<Solution, PortfolioError> {
         let mut point = Point::integer(
             self.linear_vertex(&vec![self.zero.clone(); self.covariance.len()], false)?,
             &self.one,
@@ -299,7 +333,7 @@ impl QuadraticProblem {
         self.ensure_feasible(&point)?;
         let capacity = only_multiply(&self.cap, &self.linear.len().to_string().parse()?)?;
         if capacity == self.invested {
-            return self.finish(point);
+            return self.finish(point, requirement);
         }
 
         let mut active = vec![Bound::Free; point.numerators.len()];
@@ -331,20 +365,26 @@ impl QuadraticProblem {
             self.ensure_feasible(&point)?;
             let exposure = matrix_product(&self.covariance, &point.numerators)?;
             let gradient = self.gradient(&exposure, &point.denominator)?;
-            if let Some(certificate) = self.certificate(&point, &exposure, &gradient)? {
+            if let Some(certificate) =
+                self.certificate(&point, &exposure, &gradient, requirement)?
+            {
                 return Ok(Solution { point, certificate });
             }
             self.release_bound(&mut active, free.first().copied(), &gradient)?;
         }
-        self.finish(point)
+        self.finish(point, requirement)
     }
 
-    fn finish(&self, point: Point) -> Result<Solution, PortfolioError> {
+    fn finish(
+        &self,
+        point: Point,
+        requirement: CertificateRequirement,
+    ) -> Result<Solution, PortfolioError> {
         self.ensure_feasible(&point)?;
         let exposure = matrix_product(&self.covariance, &point.numerators)?;
         let gradient = self.gradient(&exposure, &point.denominator)?;
         let certificate = self
-            .certificate(&point, &exposure, &gradient)?
+            .certificate(&point, &exposure, &gradient, requirement)?
             .ok_or_else(|| numeric("quadratic working set exhausted its step budget"))?;
         Ok(Solution { point, certificate })
     }
@@ -561,6 +601,7 @@ impl QuadraticProblem {
         point: &Point,
         exposure: &[OnlyDecimal],
         gradient: &[OnlyDecimal],
+        requirement: CertificateRequirement,
     ) -> Result<Option<Certificate>, PortfolioError> {
         let oracle = self.linear_vertex(gradient, false)?;
         let gradient_at_point = dot(&point.numerators, gradient)?;
@@ -575,8 +616,12 @@ impl QuadraticProblem {
         let objective = self.objective_numerator(point, exposure, &denominator_squared)?;
         let lower = only_subtract(&objective, &gap)?;
         self.ensure_coefficient(&lower)?;
-        let threshold = only_multiply(&lower, &"1e-14".parse()?)?;
-        if lower <= self.zero || gap < self.zero || gap > threshold {
+        // 风险路径用精确最优点证明可行性和全局下界，任何正差值均不能作为证书。
+        let within_gap = match requirement {
+            CertificateRequirement::RelativeGap => gap <= only_multiply(&lower, &"1e-14".parse()?)?,
+            CertificateRequirement::Exact => gap.is_zero(),
+        };
+        if lower <= self.zero || gap < self.zero || !within_gap {
             return Ok(None);
         }
         Ok(Some(Certificate {
