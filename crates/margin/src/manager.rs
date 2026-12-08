@@ -60,7 +60,7 @@ impl Manager {
             keys.push("entry_profile");
             if observation_capacity.is_none()
                 || config["runtime_kind"] != "BACKTEST"
-                || profile.as_str() != Some("LINEAR_LONG_NETTING_CROSS_OPEN")
+                || profile.as_str() != Some("LINEAR_NETTING_CROSS")
             {
                 return Err(err("MARGIN_ENTRY_PROFILE"));
             }
@@ -133,9 +133,6 @@ impl Manager {
         self.states.values().cloned().collect()
     }
     pub fn release_quote(&self, id: &str, quantity: &str) -> Result<Value, Error> {
-        if self.entry_profile() {
-            return Err(err("MARGIN_ENTRY_PROFILE_CLOSE_UNSUPPORTED"));
-        }
         let state = self.snapshot(id)?;
         let p = currency(&self.config["currency"])?;
         let precision = u8::try_from(uint(&state["quantity_precision"])?)
@@ -217,16 +214,12 @@ impl Manager {
             || (observation
                 && (self.observation_capacity.is_none()
                     || input["scope"]["runtime_kind"] != "BACKTEST"
-                    || input["mode"] != "CROSS"
-                    || input["position_side"] != "LONG"))
+                    || input["mode"] != "CROSS"))
         {
             return Err(err("MARGIN_SCHEMA"));
         }
         if self.entry_profile() {
-            if action == "RELEASE_OCCUPIED" {
-                return Err(err("MARGIN_ENTRY_PROFILE_CLOSE_UNSUPPORTED"));
-            }
-            if input["mode"] != "CROSS" || input["position_side"] != "LONG" {
+            if input["mode"] != "CROSS" {
                 return Err(err("MARGIN_ENTRY_PROFILE"));
             }
         }
@@ -560,6 +553,17 @@ impl Manager {
                         number(&old["maintenance"])? - maintenance,
                         p,
                     );
+                    if self.entry_profile() {
+                        let entry = number(&old["entry_maintenance"])?;
+                        let remaining = &entry - proportional(&entry, quanta, whole, p)?;
+                        set_money(&mut state, "entry_maintenance", remaining, p);
+                        if quanta == whole {
+                            state
+                                .as_object_mut()
+                                .expect("reservation")
+                                .remove("observation_gap");
+                        }
+                    }
                 }
                 _ => return Err(err("MARGIN_ACTION")),
             }

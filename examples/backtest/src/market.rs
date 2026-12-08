@@ -387,9 +387,19 @@ fn order_value(value: &Value) -> Result<wit::SpotOrder> {
         effect: intent.position_effect().as_str().into(),
         order_type: order.order_type().as_str().into(),
         limit_price: order.price().as_ref().map(price_value),
-        quantity: quantity_value(order.quantity()),
+        quantity: quantity_value(
+            order
+                .quantity()
+                .as_ref()
+                .ok_or_else(|| err("SPOT_ORDER_QUANTITY"))?,
+        ),
         filled: quantity_value(order.filled_quantity()),
-        remaining: quantity_value(order.remaining_quantity()),
+        remaining: quantity_value(
+            order
+                .remaining_quantity()
+                .as_ref()
+                .ok_or_else(|| err("SPOT_ORDER_QUANTITY"))?,
+        ),
         fill_count: order.fill_count().to_string(),
         cumulative_price_quantity: order.cumulative_price_quantity().to_string(),
         installed_fee_binding: order

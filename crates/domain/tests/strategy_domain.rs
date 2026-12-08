@@ -79,7 +79,7 @@ fn intent_carries_formal_identity_and_round_trips_its_fields() {
     assert_eq!(accepted.instrument().venue().value(), "XSHG");
     assert_eq!(accepted.side(), OnlyOrderSide::Buy);
     assert_eq!(accepted.order_type(), OnlyOrderType::Limit);
-    assert_eq!(accepted.quantity(), &decimal("100"));
+    assert_eq!(accepted.quantity(), Some(&decimal("100")));
     assert_eq!(accepted.limit_price(), Some(&decimal("10.5")));
     assert_eq!(accepted.time_in_force(), OnlyTimeInForce::Day);
     assert_eq!(accepted.reason_code(), "BREAKOUT");

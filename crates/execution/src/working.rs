@@ -4,6 +4,8 @@ use onlyalpha_domain::{base::OnlyDomainModel, time::OnlyTimestamp};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+const PERPETUAL_RECONCILING: &str = "EXECUTION_PERPETUAL_RECONCILING";
+
 #[path = "attribution.rs"]
 mod attribution;
 pub use attribution::{
@@ -131,6 +133,11 @@ impl WorkingState {
         self.ready()?;
         Ok(boundary(self.owners.order.submission(cluster, order))?.into())
     }
+    /// Read the original fee evidence used by an applied cash-spot fill.
+    pub fn applied_spot_fees(&self, identity: &str) -> Result<Option<&Value>, Error> {
+        self.ready()?;
+        Ok(self.owners.meta["spot"]["fills"][identity]["origin"].get("fees"))
+    }
     pub fn check_plain_input(&self, input: &Value) -> Result<(), Error> {
         self.ready()?;
         self.owners.require_original_evidence(input)
@@ -173,6 +180,55 @@ impl WorkingState {
             origin: Value::Null,
         })
     }
+    /// Bind a spot input to the original journal and its current economic prefix.
+    /// A pending observation is retained by Broker and can be checked again
+    /// after its fee or complete trade prefix becomes available.
+    pub fn check_spot_observation(
+        &self,
+        input: &Value,
+        observed: &onlyalpha_broker::ObservedFact,
+        broker: &onlyalpha_broker::Broker,
+    ) -> Result<OriginalEvidence, Error> {
+        if self.owners.config["schema_version"] != 4 {
+            return Err(err("EXECUTION_SPOT_PROFILE"));
+        }
+        let mut evidence = self.check_cash_observation(input, observed)?;
+        let identity = observed.fact().identity();
+        let original = broker
+            .observed(identity)
+            .map_err(|_| err(crate::spot::RECONCILING))?;
+        if original.fact().record() != observed.fact().record()
+            || original.intent().record() != observed.intent().record()
+            || original.source() != observed.source()
+        {
+            return Err(err("EXECUTION_SPOT_ORIGINAL_JOURNAL"));
+        }
+        crate::spot::validate_observation(input, &original.fact().record())?;
+        evidence.origin = match input["op"].as_str() {
+            Some("ACCEPT") => json!({"kind":"SPOT_ACCEPT","origin":original.source()}),
+            Some("FILL") => {
+                let fees = broker
+                    .spot_trade_fees_at(identity, uint(&input["time"])?)
+                    .map_err(|_| err(crate::spot::RECONCILING))?;
+                json!({"kind":"SPOT_FILL","origin":original.source(),"fees":fees})
+            }
+            Some("TERMINAL") => {
+                let closure = broker
+                    .terminal_closure(identity)
+                    .map_err(|_| err(crate::spot::RECONCILING))?;
+                for (trade, digest) in closure.trades() {
+                    if self.owners.meta["spot"]["fills"][trade]["digest"].as_str()
+                        != Some(digest.as_str())
+                    {
+                        return Err(err(crate::spot::RECONCILING));
+                    }
+                }
+                json!({"kind":"SPOT_TERMINAL","closure":closure.record(),"trades":closure.trades()})
+            }
+            _ => return Err(err("EXECUTION_SPOT_OBSERVATION_KIND")),
+        };
+        Ok(evidence)
+    }
     pub fn check_original_input(
         &self,
         input: &Value,
@@ -187,20 +243,26 @@ impl WorkingState {
         if self.owners.config["perpetual"]["execution_source_binding"] != broker.source_binding() {
             return Err(err("EXECUTION_MEMORY_SOURCE_BINDING"));
         }
-        let origin =
-            self.owners
-                .original_origin(input, cut, broker.original(), source, |intent| {
-                    let Some(admission) = intent["transaction"]
-                        .as_str()
-                        .and_then(|key| self.admissions.get(key))
-                    else {
-                        return Ok(false);
-                    };
-                    Ok(admission.input()["op"] == "ADMIT"
-                        && admission.input()["payload"]["request"] == intent["command"]["request"]
-                        && admission.input()["payload"]["order"] == input["payload"]["order"]
-                        && intent["payload_hash"] == admission.payload_fingerprint())
-                })?;
+        let origin = self
+            .owners
+            .original_origin(input, cut, broker.original(), source, |intent| {
+                let Some(admission) = intent["transaction"]
+                    .as_str()
+                    .and_then(|key| self.admissions.get(key))
+                else {
+                    return Ok(false);
+                };
+                Ok(admission.input()["op"] == "ADMIT"
+                    && admission.input()["payload"]["request"] == intent["command"]["request"]
+                    && admission.input()["payload"]["order"] == input["payload"]["order"]
+                    && intent["payload_hash"] == admission.payload_fingerprint())
+            })
+            .map_err(|error| match error.0.as_str() {
+                "EXECUTION_BROKER_FILL_SCOPE"
+                | "EXECUTION_BROKER_VENUE"
+                | "EXECUTION_PERPETUAL_FILL_EXCEEDS_ORDER" => err(PERPETUAL_RECONCILING),
+                _ => error,
+            })?;
         Ok(OriginalEvidence {
             seal: Arc::clone(&self.seal),
             sequence: self.owners.sequence,
@@ -246,13 +308,47 @@ impl WorkingState {
         self.healthy = false;
         let n = self.owners.validate_planning_input(input)?;
         self.owners.invalidate_payloads();
-        match self.owners.apply_operation(input) {
+        let spot = self.owners.config["schema_version"] == 4;
+        let perpetual_observation =
+            self.owners.config["schema_version"] == 3 && origin.get("observation").is_some();
+        let applied = if spot || perpetual_observation {
+            // An observed venue event can conflict with the current economic proof after
+            // several owners have computed entries. Install those entries only together.
+            let mut candidate = self.owners.clone_data();
+            let result = if spot {
+                candidate.spot_operation(input, &origin)
+            } else {
+                candidate.apply_operation(input)
+            };
+            match result {
+                Ok(()) => {
+                    self.owners = candidate;
+                    Ok(())
+                }
+                Err(_) if perpetual_observation => {
+                    self.healthy = true;
+                    return Err(err(PERPETUAL_RECONCILING));
+                }
+                Err(_) if matches!(input["op"].as_str(), Some("FILL" | "TERMINAL")) => {
+                    self.healthy = true;
+                    return Err(err(crate::spot::RECONCILING));
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            self.owners.apply_operation(input)
+        };
+        match applied {
             Ok(()) => (),
             Err(error)
                 if input["op"] == "ADMIT"
                     && matches!(
                         error.0.as_str(),
-                        "EXECUTION_RISK_DENIED" | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
+                        "EXECUTION_RISK_DENIED"
+                            | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
+                            | "EXECUTION_MARK_UNAVAILABLE"
+                            | "MARGIN_MAINTENANCE_UNAVAILABLE"
+                            | "MARGIN_OBSERVATION_HISTORY_LIMIT"
                     ) =>
             {
                 self.healthy = true;
@@ -260,7 +356,7 @@ impl WorkingState {
             }
             Err(error) => return Err(error),
         }
-        if !origin.is_null() {
+        if !spot && !origin.is_null() {
             let p = &input["payload"];
             let economic = &mut Arc::make_mut(&mut self.owners.meta)["perpetual"];
             let row = if input["op"] == "FUNDING" {
@@ -433,6 +529,12 @@ impl WorkingState {
         {
             return Err(err("MEMORY_COMPLETION_PREFIX"));
         }
+        if self.owners.config["schema_version"] == 4 {
+            if cuts.is_some() || observations.is_some() {
+                return Err(err("EXECUTION_SPOT_ATTRIBUTION_UNAVAILABLE"));
+            }
+            return self.finish_spot(inputs, binding, initial_ns, final_ns);
+        }
         if let Some((start, end)) = &cuts {
             self.check_attribution_cuts(binding, start, end)?;
         }
@@ -535,6 +637,78 @@ impl WorkingState {
             completed,
             attribution: window,
             cash_position_fills,
+        })
+    }
+
+    fn finish_spot(
+        self,
+        inputs: &[Value],
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+    ) -> Result<FinishedWorkingReplay, Error> {
+        let mut facts = Vec::with_capacity(inputs.len());
+        let mut trades = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            let sequence = index as u64 + 1;
+            let time = input["time"]
+                .as_i64()
+                .ok_or_else(|| err("RESULT_INPUT_TIME"))?;
+            let transaction = format!("ETX-{}", hash(input));
+            if time < initial_ns
+                || time > final_ns
+                || self.owners.meta["transactions"][sequence.to_string()] != transaction
+                || self.owners.meta["inputs"][text(&input["input_id"])?] != hash(input)
+            {
+                return Err(err("MEMORY_COMPLETION_PREFIX"));
+            }
+            let fact = json!({"sequence":sequence,"transaction":transaction,"input":input});
+            if input["op"] == "FILL" {
+                let source = boundary(onlyalpha_broker::Fact::decode(&input["broker_record"]))?;
+                let applied = &self.owners.meta["spot"]["fills"][source.identity()];
+                if applied["digest"] != onlyalpha_broker::digest(&input["broker_record"]) {
+                    return Err(err("EXECUTION_SPOT_SETTLEMENT_SOURCE"));
+                }
+                trades.push(fact.clone());
+            }
+            facts.push(fact);
+        }
+        let totals = self.owners.reconcile_spot()?;
+        let source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION",
+            "configuration":hash(&self.owners.config),"inputs":hash(&json!(inputs)),"rows":inputs.len()});
+        let reconciliation = json!({"schema_version":1,"source":source,"status":"MATCHED","totals":totals,"differences":[]});
+        let manifest = json!({"schema_version":1,"configuration":hash(&self.owners.config),
+            "kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],
+            "initial_time":OnlyTimestamp::from_unix_nanos(initial_ns.into()).to_record(),
+            "final_time":OnlyTimestamp::from_unix_nanos(final_ns.into()).to_record(),
+            "inputs":inputs.iter().map(hash).collect::<Vec<_>>()});
+        let result = self
+            .owners
+            .assemble_transcript(
+                &manifest,
+                &json!({"schema_version":1,"status":"COMPLETED","reason":null}),
+                TranscriptParts {
+                    source,
+                    reconciliation,
+                    runtime_performance: json!({"schema_version":1,"status":"UNAVAILABLE",
+                    "reason":"SPOT_PORTFOLIO_VALUATION_UNAVAILABLE","summary":null,"timeline":[]}),
+                    facts,
+                    trades,
+                },
+            )?
+            .into_record();
+        if result["run"]["status"] != "COMPLETED" {
+            return Err(err("MEMORY_ECONOMIC_COMPLETION_REFUSED"));
+        }
+        Ok(FinishedWorkingReplay {
+            completed: CompletedWorkingState {
+                state: self.owners.state_data(),
+                result,
+                account_checkpoint: boundary(self.owners.account.checkpoint_record())?.0,
+                equity_points: Vec::new(),
+            },
+            attribution: None,
+            cash_position_fills: Vec::new(),
         })
     }
 }

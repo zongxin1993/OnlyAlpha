@@ -399,7 +399,7 @@ fn maintenance_observations_preserve_admitted_lifecycle_capacity() {
 fn entry_profile_config() -> Value {
     let mut config = fixture()["config"].clone();
     config["observation_capacity"] = json!(8);
-    config["entry_profile"] = json!("LINEAR_LONG_NETTING_CROSS_OPEN");
+    config["entry_profile"] = json!("LINEAR_NETTING_CROSS");
     config
 }
 fn entry_order(
@@ -507,7 +507,7 @@ fn retained_profiles_keep_the_original_delta_guard_and_positive_reservation() {
 }
 
 #[test]
-fn entry_profile_replays_entry_requirements_and_rejects_close_and_rehashed_state() {
+fn entry_profile_replays_entry_requirements_and_releases_the_actual_close() {
     let config = entry_profile_config();
     let mut manager = Manager::new(config.clone(), 512).unwrap();
     let id = entry_order(&mut manager, "entry-order-1", 1, None, "0.10");
@@ -530,26 +530,18 @@ fn entry_profile_replays_entry_requirements_and_rejects_close_and_rehashed_state
     changed["states"][&id]["entry_maintenance"] = json!("0.00");
     let mut fresh = Manager::new(config, 512).unwrap();
     assert!(fresh.restore(&changed, &digest(&changed)).is_err());
-    assert_eq!(
-        manager.release_quote(&id, "1").unwrap_err().0,
-        "MARGIN_ENTRY_PROFILE_CLOSE_UNSUPPORTED"
-    );
-    assert_eq!(
-        manager
-            .apply(&next(
-                &manager,
-                &id,
-                4,
-                "RELEASE_OCCUPIED",
-                "1",
-                "0.10",
-                "0.50"
-            ))
-            .unwrap_err()
-            .0,
-        "MARGIN_ENTRY_PROFILE_CLOSE_UNSUPPORTED"
-    );
-    assert_eq!(manager.checkpoint(), checkpoint);
+    let release = manager.release_quote(&id, "1").unwrap();
+    assert_eq!(release["amount"], "0.10");
+    assert_eq!(release["maintenance"], "0.50");
+    let mut close = next(&manager, &id, 4, "RELEASE_OCCUPIED", "1", "0.10", "0.50");
+    close["scope"] = manager.snapshot(&id).unwrap()["scope"].clone();
+    manager.apply(&close).unwrap();
+    restored.apply(&close).unwrap();
+    let flat = manager.snapshot(&id).unwrap();
+    assert_eq!(flat["occupied"], "0.00");
+    assert_eq!(flat["entry_maintenance"], "0.00");
+    assert_eq!(flat["maintenance"], "0.00");
+    assert_eq!(manager.checkpoint(), restored.checkpoint());
     let mut missing_observations = entry_profile_config();
     missing_observations
         .as_object_mut()

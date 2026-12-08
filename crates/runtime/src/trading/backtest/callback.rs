@@ -406,7 +406,10 @@ impl CallbackDecision<'_> {
                 vec![],
             ));
         };
-        let quantity = boundary(OnlyQuantity::new(intent.quantity().clone(), self.precision))?;
+        let base_quantity = intent
+            .quantity()
+            .ok_or_else(|| err("BACKTEST_BASE_QUANTITY_REQUIRED"))?;
+        let quantity = boundary(OnlyQuantity::new(base_quantity.clone(), self.precision))?;
         let signal = json!({"schema_version":1,"side":intent.side().as_str(),"quantity":quantity.to_record(),"decision_identity":identity,
             "source":input.source(),"source_sequence":input.sequence(),"signal_input":input.identity(),"signal_time":input.event_ns().to_string()});
         Ok((

@@ -16,11 +16,13 @@
 
 ## 公开接口
 
+现金现货配置 schema 3 按同一成交的 Position 投影和 Settlement 身份应用策略归属。报价币现款和原币费用各自保留，基础币费用随实际净到账或净出库数量计入持仓结果，第三币费用保持原币证据。
+
 [`Manager::apply_position_trade`](src/manager.rs) 核对实际 Position 原成交的策略簇、标的、交易序号、金额及真实分配结果，把完整成交证据身份写入 Ledger 原 TRADE。Funding 在此有序原前缀复核，恢复时即使已有后续成交，也以该笔 Funding 入账时的前缀重建。
 
 Funding effect 的紧凑 lineage 必须与本 Ledger 已记账的 TRADE、cluster、order、execution、原处理序列和 allocation_evidence 独立重推一致；配置相同不等于成交前缀相同。恢复在旧 Funding 处用当时已重放的交易 ID 选择 Position 原 Journal 的连续前缀，不把最终完整仓位误用作旧时点证明。原规范 Funding 重复仍走已保留命令的幂等路径。
 
-BACKTEST 配置 schema 2 支持线性永续开仓。apply_funding 消费 Position 的不透明 FundingEffect，按策略归属记录内部损益与现金，外部资金流保持不变。公开 apply 拒绝 raw FUNDING；restore_with_funding 必须从真实 Position 和冻结 MarketSourceCut 重推原引用与金额。缺来源或重算摘要后的篡改金额仍拒绝，旧现金 Reader 保持原行为。
+BACKTEST 配置 schema 2 支持线性永续净仓多空开平。策略账本按仓位归属核对成交、以已实现盈亏和原费用更新现金、按实际方向计入未实现盈亏。`apply_funding` 消费 Position 的 FundingEffect。`restore_with_funding` 从真实 Position 和冻结 MarketSourceCut 重推原引用与金额。
 
 `Manager::new` 和 `apply` 接收配置和规范记账输入，处理结果通过 `Outcome`、`Status` 和 `Error` 表达。`state` 和 `snapshot` 查询账本。[`Manager::equity_occurrences`](src/manager.rs) 按入账顺序借用各策略簇的权益发生记录，供调用方逐点核对。估值和恢复入口通过 `Manager` 暴露。`digest` 计算记录摘要。
 

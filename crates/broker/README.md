@@ -22,7 +22,13 @@ economic_through_ns 是有符号经济时间的封闭前缀，与本次已观察
 
 [`Broker::observed`](src/protocol.rs) 从原 Journal 返回已派发命令对应的原观察及日志关联，不能由 Fact::decode 产生。economic_prefix 只读取实际 Discovery 的 economic_through_ns；Discovery.as_of 仍是供应商序列。实际 producer 可用 with_economic_through 声明经济时间完整前缀；旧记录缺字段时保持原编码和身份，无法证明 Funding 边界完整。
 
-[`Broker::has_observed`](src/protocol.rs) 按完整 scope 和事实身份核对本地已验证日志前缀中首次观察的完整正文（含 `ts_init`）。经济指纹仍用于协议去重。原文核验覆盖待应用和已确认的回报，也适用于无订单的事实。返回 `false` 表示此前缀未见该身份。跨 scope、已记录协议冲突或同身份异文返回错误。重复场所查询用 `confirmed_occurrence` 核对相同经济事实，向 Runtime 查询回执时使用 Journal 首次收录的完整 Fact。需要核对当前 Journal 时先成功调用 `refresh`。该查询只提供观察信息，执行许可仍由准入与派发端口核验。
+[`Broker::terminal_closure`](src/protocol.rs) 读取同一原派发和场所订单的撤销、过期、拒绝或报价币成交完毕回报。只有可用的场所累计基础币成交和报价币金额与逐笔原成交合计相符，才返回终态引用及所涉成交原文摘要。场所拒绝需显式报告双零累计且没有原成交，允许场所尚未分配订单号。累计不足仍需补证，时点、作用域或累计冲突返回错误。Runtime 需核对所有所涉成交已经应用才可释放余量。[`Broker::spot_trade_fees`](src/protocol.rs) 查询原成交内嵌的费币明细，或者匹配同场所订单与原成交身份的后续费用证据，空明细证明零费，缺证保留待处理成交。
+
+独立费用补证和经济观察分别使用同一配置的待处理容量，费用补证可在经济队列已满时到达。补费的场所单号用于核对原成交关联，订单与场所单号的绑定来自原场所订单及成交回报。[`Broker::check_spot_fee_application`](src/protocol.rs) 在已校验的原日志前缀中核对补费原文、费用证据，以及对应成交已确认的经济事务和应用摘要。原成交尚未确认时返回 `BROKER_APPLICATION_NOT_READY`。查询本身不追加确认记录。已确认的补证保留在原 Journal，经济重放只应用一次成交。
+
+[`Broker::has_observed`](src/protocol.rs) 按完整 scope 和事实身份核对本地已验证日志前缀中首次观察的完整正文（含 `ts_init`）。经济指纹仍用于协议去重。原文核验覆盖待应用和已确认的回报，也适用于无订单的事实。返回 `false` 表示此前缀未见该身份。跨 scope、相关协议冲突或同身份异文返回错误。重复场所查询用 `confirmed_occurrence` 核对相同经济事实，向 Runtime 查询回执时使用 Journal 首次收录的完整 Fact。需要核对当前 Journal 时先成功调用 `refresh`。该查询只提供观察信息，执行许可仍由准入与派发端口核验。
+
+[`Broker::conflict_records`](src/protocol.rs) 提供包含冲突原始回报的 Journal 记录。协议冲突阻止账户范围内的新派发风险，原有受影响订单由 `has_order_conflict` 查询，其他订单仍可读取已验证的原观察。
 
 `BrokerCommand`、`Fact` 和 `Scope` 解码规范记录。[`Scope::backtest`](src/model.rs) 接收类型化的引擎、Runtime、Gateway 和账户标识，以及代际 SHA-256，生成经过同一协议校验的回测作用域。`Broker::recover` 从 Journal 重建协议状态，`dispatch`、`ingest`、`acknowledge`、`reconcile`、`resolve` 推进原命令。`TradingPort`、`RuntimeReader`、`Journal` 及查询端口由调用方实现。
 
@@ -40,9 +46,13 @@ pub use protocol::*;
 
 [`MemoryBroker`](src/finite.rs) 专用于 BACKTEST 的独占内存协议。它复用同一命令／事实／应用确认状态机，接收 `FiniteRuntimeReader`，不公开内部 `RuntimeReader` 或 Journal。`finish` 只在协议就绪、观察队列清空且没有未知／未决派发时返回私有 `CompletedMemoryBroker`，保留实际完整协议记录。该内存结果不能充当持久化提交回执或 SIM／LIVE 派单许可。
 
+[`MemoryBrokerReplay`](src/finite.rs) 使用有限回测的原 Journal 检查点及独立保留的预期摘要恢复，支持尚待处理的成交、费用与终态。按 Runtime 历史应用位置读取准确日志切点。导出前用 `MemoryBroker::verify_replay_intents` 核对原派发对应的不可变准入或撤单凭据。恢复在 INTENT 处重新核对完整命令、事务、正文摘要和原时刻，在 ACK 处核对已经重放的应用回执。恢复保持原作用域、来源绑定、容量和日志顺序，来源健康由运行方重新确认。
+
 [`SourceTimeline`](src/source.rs) 从实际接受的来源步骤维护经济钟、第一条封口和首次观察索引。Funding 继续通过原 `SourceHistory` 的完整性规则；索引和摘要均不是数据源权限或正式发布证明。
 
 ## 状态与生命周期
+
+有限回测可用 [`MemoryBroker::checkpoint_record` 和 `MemoryBrokerReplay`](src/finite.rs) 保留待确认的原日志与摘要。恢复按原序校验记录头和回执，确认过的经济应用由 Runtime 重放提供。日志中发生身份冲突时保留原观察及冲突正文，受影响订单的终态闭合继续待对账。
 
 WASM 派发在发送前用 `check_external_dispatch` 在临界区外回放原 Journal，再由 `consume_external_dispatch` 在授权边界内比较持久拥有者的当前精确前缀并消费一次性资格。`Journal::matches_current_head` 需要与提交推进共用串行顺序，并提供有界的当前头检查。带外部证据的 `INGRESS`、`DISCOVERY` 和 `RESOLVE` 在原 Journal 内绑定原始观察的安装身份、序号和摘要，宿主恢复时重查观察存储。[Broker 协议](src/protocol.rs)
 

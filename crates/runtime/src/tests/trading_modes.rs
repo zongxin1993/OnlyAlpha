@@ -220,7 +220,7 @@ impl<B> EconomicOwner for Owner<B> {
         let mut request =
             execution_test_fixture::original_three_facts()[0]["payload"]["request"].clone();
         request["account_id"] = json!({"schema_version":1,"value":self.scope.record()["account"]});
-        request["quantity"]["value"] = json!(intent.quantity().to_string());
+        request["quantity"]["value"] = json!(intent.quantity().unwrap().to_string());
         let command = BrokerCommand::decode(
             &json!({"schema_version":1,"scope":self.scope.record(),"operation":"SUBMIT",
             "command_id":"submit", "order":"order", "client":"client", "request":request}),

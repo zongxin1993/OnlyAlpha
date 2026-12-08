@@ -29,12 +29,12 @@ Account 的 Margin writer 仅接受 `onlyalpha_margin::Effect`，不接受可写
 
 ## 线性永续的入场与标记价
 
-BACKTEST 正向线性 LONG/NETTING/CROSS 在开仓前预留初始保证金。成交后 RESERVE 转 OCCUPY，以实际成交名义计算增量；由最终成交或可证的场所终态释放未用部分。入场占用按成交记录保持。Position 重新估值后，Margin 的 schema 2 MARK_MAINTENANCE 指令通过原 reservation、剩余开仓量、前版本和状态哈希更新维护要求。多笔开仓按 reservation ID 顺序分摊同一持仓总名义的分段维护额。Account 从实际 Margin 效果更新抵押视图，抵押权益为现金加未实现盈亏，可用抵押再减费用预留及预留/占用保证金。维护额除以正抵押权益形成 maintenance_to_equity，抵押权益非正时该比率为空。抵押不足阻止新风险，真实资金费仍入账。自动追加资金、强平及外部账户对账需要另行安装相关模型。
+BACKTEST 线性 NETTING/CROSS 的多空开仓先预留初始保证金，实际成交按名义增量转入占用。最终成交或可证场所终态释放未用预留。确定的平仓成交释放其对应的原占用，Mark 按剩余总名义重算分段维持保证金。Account 从 Margin 效果更新抵押视图，抵押权益为现金加未实现盈亏，可用抵押再减费用预留及预留和占用的保证金。抵押不足阻止新增风险，已证实的资金费仍正常入账。
 
 显式 BACKTEST 的新 Margin 配置包含 observation_capacity。检查点 schema 2 独立保留履约历史、最多该数量的维护额更新，以及缺证的开始和恢复来源。每条记录仍受总检查点 32 MiB 字节上界约束。RESERVE 不能占用已经用尽的观测额度，已准入订单仍能成交、释放及重建。额度耗尽并首次需要重新定价时，Margin 记录原 reservation、来源及版本，Account 将 maintenance_status 置为 UNAVAILABLE，当前维护额和比率为空，并保留上一次整笔事务已确认的维护额、时间和来源。此后完整 Mark 和资金费继续入账。历史现金配置仍读取原 schema 1。
 
 若原冻结最后一档有上限，Margin 按已开仓数量乘以当前 Mark 的单位合约名义，与同一配置的 model_notional_limit 核对。超过该上限使用 MARK_OUTSIDE_MODEL，当前维护额为空。恢复需新标记事实落在模型定义域内、观测仍有余额，并由所有相关 reservation 重新计量。相邻缺证不重复占用历史；每次恢复至少消耗一次有限观测。新委托纳入原未终结的全部剩余限价名义、已成交总额和当前敞口。若不同成交顺序可能令原预留不足，准入拒绝新增风险。
 
-配置 3 显式选择 `entry_profile=LINEAR_LONG_NETTING_CROSS_OPEN`，只用于本轮 BACKTEST 正向线性 LONG/NETTING/CROSS 开仓。入场累计基数来自 Position 精确 cost × multiplier，只有明确无仓位时为零，其他读取失败传播；不能累加已按货币精度舍入的 Settlement 名义。冻结曲线首档的精确 initial(0)、maintenance(0) 必须均为零。
+配置 3 选择 `entry_profile=LINEAR_NETTING_CROSS`。入场累计基数按 Position 的剩余精确成本乘合约乘数，仅明确无仓位时取零。冻结曲线的精确初始原点与维持原点为零。
 
-货币投影分别 HALF_EVEN 后，合法曲线不保证每笔维护增量小于初始增量。新 profile 因而在保留原订单、数量、来源、版本、amount≤reserved、幂等及守恒约束后，以同一 CROSS 池累计入场维护额 ≤ 累计初始占用核对 OCCUPY。池包含完整 owner、cluster、revision、instrument、mode、isolation、position_side，排除 request/order；不能借用其他池占用。reservation schema2 的 entry_maintenance 仅由原 OCCUPY 历史重建，Mark 不覆盖它，也不接受调用方提供的汇总证明。当前 Mark 维护额可以高于入场占用，已准入成交仍须履约。新 profile 不支持平仓，release_quote 与 RELEASE_OCCUPIED 明确拒绝；未选该 profile 的 schema1/schema2 原编码、增量规则和关闭路径保持。
+OCCUPY 在同一 CROSS 池核对累计入场维护额不超过累计初始占用。池由归属、资金簇、策略版本、标的、保证金模式、隔离范围及仓位方向确定。Mark 独立更新当前维护额。RELEASE_OCCUPIED 按原开仓占用与实际平仓量分摊，使用整数最小货币单位和 HALF_EVEN，末笔清尽余量。恢复依原指令前驱重建入场证明、标记维护额和释放流水。

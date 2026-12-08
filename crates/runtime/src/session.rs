@@ -9,7 +9,17 @@ use onlyalpha_execution::{
     CompletedWorkingState, Components, Error, WorkingState, WorkingStep, digest,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+#[cfg(test)]
+#[path = "tests/spot_reconciliation.rs"]
+mod spot_reconciliation_tests;
+#[path = "trading/spot_replay.rs"]
+mod spot_replay;
+
 fn error(code: &str) -> Error {
     Error(code.into())
 }
@@ -27,6 +37,42 @@ pub struct RunConfiguration {
     fingerprint: String,
 }
 impl RunConfiguration {
+    /// 绑定单标的现金现货的初始逐币余额。订单和成交仍经过有限经济会话。
+    pub fn spot_cash_backtest(
+        scope: &Scope,
+        instrument: &OnlyInstrument,
+        initial_quote_cash: &OnlyMoney,
+        initial_balances: &[OnlyMoney],
+        cluster: &OnlyClusterId,
+        capital: &OnlyMoney,
+        definition: &onlyalpha_strategy::definition::StrategyDefinition,
+    ) -> Result<Self, Error> {
+        let mut record = Self::cash_backtest(
+            scope,
+            instrument,
+            initial_quote_cash,
+            cluster,
+            capital,
+            definition,
+        )?
+        .value;
+        let spec = instrument.specification();
+        let base = spec
+            .base_currency()
+            .as_ref()
+            .ok_or_else(|| error("CASH_BACKTEST_BASE_ASSET"))?;
+        record["schema_version"] = json!(4);
+        record["spot_balances"] = json!(
+            initial_balances
+                .iter()
+                .map(OnlyDomainModel::to_record)
+                .collect::<Vec<_>>()
+        );
+        record["spot_base_currencies"] =
+            json!({(spec.instrument_id().to_string()): base.to_record()});
+        Self::from_record(record)
+    }
+
     /// 单簇回测以冻结定义的内容指纹作为本地策略修订。
     pub fn cash_backtest(
         scope: &Scope,
@@ -205,6 +251,8 @@ pub struct Session {
     facts: Vec<Arc<AppliedEvent>>,
     identities: BTreeMap<String, usize>,
     broker_facts: BTreeMap<String, usize>,
+    reconciling_venue_facts: BTreeSet<String>,
+    spot_originals: spot_replay::Originals,
     economic_through: Option<OnlyTimestamp>,
     acknowledged: usize,
     encoded_bytes: usize,
@@ -252,6 +300,8 @@ impl Session {
             facts: Vec::new(),
             identities: BTreeMap::new(),
             broker_facts: BTreeMap::new(),
+            reconciling_venue_facts: BTreeSet::new(),
+            spot_originals: spot_replay::Originals::default(),
             economic_through: None,
             acknowledged: 0,
             encoded_bytes: 0,
@@ -274,7 +324,18 @@ impl Session {
     pub fn sequence(&self) -> u64 {
         self.state.sequence()
     }
+    fn check_venue_reconciliation(&self, input: &TradingInput) -> Result<(), Error> {
+        let record = input.record();
+        if record["op"] == "ADMIT"
+            && !self.reconciling_venue_facts.is_empty()
+            && record["payload"]["request"]["execution_intent"]["position_effect"] != "CLOSE"
+        {
+            return Err(error("MEMORY_VENUE_RECONCILIATION_REQUIRED"));
+        }
+        Ok(())
+    }
     pub fn apply(&mut self, input: &TradingInput) -> Result<Arc<AppliedEvent>, Error> {
+        self.check_venue_reconciliation(input)?;
         if input.record().get("broker_record").is_some() {
             return Err(error("MEMORY_ORIGINAL_VENUE_REQUIRED"));
         }
@@ -309,8 +370,10 @@ impl Session {
             .map_err(|e| Error(e.to_string()))?;
         let original = fact.record();
         let value = input.record();
-        if self.configuration.record()["schema_version"] == 3
-            || value.get("broker_record") != Some(&original)
+        if matches!(
+            self.configuration.record()["schema_version"].as_u64(),
+            Some(3 | 4)
+        ) || value.get("broker_record") != Some(&original)
             || value["payload"]["order"] != original["payload"]["order"]
             || value["time"] != original["ts_event"]
             || !matches!(
@@ -335,6 +398,138 @@ impl Session {
             .insert(fact.identity().into(), applied.sequence() as usize - 1);
         Ok(applied)
     }
+    /// Apply an original cash-spot observation with the Broker's fills and fee evidence.
+    /// An unclosed original remains in the Broker journal and may be submitted again
+    /// after the remaining facts arrive.
+    pub fn apply_spot_venue(
+        &mut self,
+        input: &TradingInput,
+        broker: &onlyalpha_broker::MemoryBroker,
+    ) -> Result<Arc<AppliedEvent>, Error> {
+        self.ready()?;
+        if self.configuration.record()["schema_version"] != 4 {
+            return Err(error("MEMORY_SPOT_CONFIGURATION"));
+        }
+        self.spot_originals.check_source(broker)?;
+        let value = input.record();
+        let raw = &value["broker_record"];
+        let fact = onlyalpha_broker::Fact::decode(raw).map_err(|e| Error(e.to_string()))?;
+        self.finite_scope(&fact.scope())
+            .map_err(|e| Error(e.to_string()))?;
+        let original = broker.original();
+        let observed = match original.observed(fact.identity()) {
+            Err(err) if err.to_string() == "BROKER_FACT_CONFLICT" => {
+                self.spot_originals.reserve(input.record())?;
+                self.reconciling_venue_facts.insert(fact.identity().into());
+                self.spot_originals
+                    .record(broker, self.sequence(), input, false);
+                return Err(error("EXECUTION_SPOT_RECONCILING"));
+            }
+            result => result.map_err(|err| Error(err.to_string()))?,
+        };
+        let reported = observed.fact().record();
+        if &reported != raw
+            || value["payload"]["order"] != reported["payload"]["order"]
+            || value["time"]
+                .as_u64()
+                .zip(reported["ts_init"].as_u64())
+                .is_none_or(|(now, visible)| now < visible)
+            || !matches!(
+                (value["op"].as_str(), reported["kind"].as_str()),
+                (Some("ACCEPT"), Some("ACCEPTED"))
+                    | (Some("FILL"), Some("TRADE"))
+                    | (
+                        Some("TERMINAL"),
+                        Some("FILLED" | "CANCELLED" | "REJECTED" | "EXPIRED")
+                    )
+            )
+        {
+            return Err(error("MEMORY_ORIGINAL_VENUE_MISMATCH"));
+        }
+        if let Some(&index) = self.broker_facts.get(fact.identity()) {
+            let prior = &self.facts[index];
+            if prior.input() != value {
+                return Err(error("MEMORY_INPUT_CONFLICT"));
+            }
+            return Ok(Arc::clone(prior));
+        }
+        self.spot_originals.reserve(input.record())?;
+        let before = self.sequence();
+        let evidence = match self
+            .state
+            .check_spot_observation(value, &observed, original)
+        {
+            Ok(evidence) => evidence,
+            Err(e) if e.0 == "EXECUTION_SPOT_RECONCILING" => {
+                self.reconciling_venue_facts.insert(fact.identity().into());
+                self.spot_originals.record(broker, before, input, false);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let applied = match self.apply_inner(input, Some(evidence)) {
+            Err(e) if e.0 == "EXECUTION_SPOT_RECONCILING" => {
+                self.reconciling_venue_facts.insert(fact.identity().into());
+                self.spot_originals.record(broker, before, input, false);
+                return Err(e);
+            }
+            result => result?,
+        };
+        self.broker_facts
+            .insert(fact.identity().into(), applied.sequence() as usize - 1);
+        self.reconciling_venue_facts.remove(fact.identity());
+        self.spot_originals.record(broker, before, input, true);
+        Ok(applied)
+    }
+    /// Observed Broker identities whose economic effect is still unresolved.
+    pub fn reconciling_venue_facts(&self) -> impl Iterator<Item = &str> {
+        self.reconciling_venue_facts.iter().map(String::as_str)
+    }
+
+    /// Resolve a supplemental observation once the Broker has confirmed the
+    /// original fill's economic receipt. This only changes reconciliation.
+    pub(crate) fn observe_spot_fee(
+        &mut self,
+        fact: &onlyalpha_broker::Fact,
+        broker: &onlyalpha_broker::MemoryBroker,
+    ) -> Result<(), Error> {
+        use onlyalpha_broker::FiniteRuntimeReader;
+        self.ready()?;
+        self.finite_scope(&fact.scope())
+            .map_err(|err| Error(err.to_string()))?;
+        self.spot_originals.check_source(broker)?;
+        let raw = fact.record();
+        if self.configuration.record()["schema_version"] != 4 || raw["kind"] != "SPOT_FEE" {
+            return Err(error("MEMORY_SPOT_OBSERVATION_KIND"));
+        }
+        let original = broker.original();
+        if !broker.pending().iter().any(|entry| entry == fact)
+            && !original
+                .has_observed(fact)
+                .map_err(|err| Error(err.to_string()))?
+        {
+            return Err(error("MEMORY_ORIGINAL_VENUE_MISMATCH"));
+        }
+        let resolved = self.simulation_receipt(fact).is_ok_and(|receipt| {
+            receipt
+                .is_some_and(|receipt| original.check_spot_fee_application(fact, &receipt).is_ok())
+        });
+        let was_pending = self.reconciling_venue_facts.contains(fact.identity());
+        if was_pending == resolved {
+            self.spot_originals.reserve(&raw)?;
+            self.spot_originals.record_fee(broker, self.sequence(), raw);
+            if resolved {
+                self.reconciling_venue_facts.remove(fact.identity());
+            } else {
+                self.reconciling_venue_facts.insert(fact.identity().into());
+            }
+        }
+        if resolved {
+            Ok(())
+        } else {
+            Err(error("EXECUTION_SPOT_RECONCILING"))
+        }
+    }
     pub fn apply_original(
         &mut self,
         input: &TradingInput,
@@ -343,12 +538,53 @@ impl Session {
         source: Option<&onlyalpha_broker::source::SourceHistory>,
     ) -> Result<Arc<AppliedEvent>, Error> {
         self.ready()?;
+        self.check_venue_reconciliation(input)?;
+        let identity = input.record()["payload"]["broker"]["id"].as_str();
+        if let Some(&index) = identity.and_then(|id| self.broker_facts.get(id)) {
+            let prior = &self.facts[index];
+            if prior.input() != input.record() {
+                return Err(error("MEMORY_INPUT_CONFLICT"));
+            }
+            return Ok(Arc::clone(prior));
+        }
         self.healthy = false;
-        let evidence = self
+        let evidence = match self
             .state
-            .check_original_input(input.record(), cut, broker, source)?;
+            .check_original_input(input.record(), cut, broker, source)
+        {
+            Err(e)
+                if identity.is_some()
+                    && matches!(
+                        e.0.as_str(),
+                        "BROKER_TERMINAL_PREFIX_UNPROVEN"
+                            | "BROKER_TERMINAL_PREFIX_MISMATCH"
+                            | "EXECUTION_PERPETUAL_FILL_EXCEEDS_ORDER"
+                            | "EXECUTION_PERPETUAL_RECONCILING"
+                            | "BROKER_FACT_CONFLICT"
+                    ) =>
+            {
+                self.healthy = true;
+                self.reconciling_venue_facts
+                    .insert(identity.expect("present Broker identity").into());
+                return Err(e);
+            }
+            result => result?,
+        };
         self.healthy = true;
-        self.apply_inner(input, Some(evidence))
+        let event = match self.apply_inner(input, Some(evidence)) {
+            Err(e) if e.0 == "EXECUTION_PERPETUAL_RECONCILING" && identity.is_some() => {
+                self.reconciling_venue_facts
+                    .insert(identity.expect("present Broker identity").into());
+                return Err(e);
+            }
+            result => result?,
+        };
+        if let Some(identity) = identity {
+            self.broker_facts
+                .insert(identity.into(), event.sequence() as usize - 1);
+            self.reconciling_venue_facts.remove(identity);
+        }
+        Ok(event)
     }
     fn apply_inner(
         &mut self,
@@ -398,8 +634,16 @@ impl Session {
             Err(e)
                 if matches!(
                     e.0.as_str(),
-                    "EXECUTION_RISK_DENIED" | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
-                ) =>
+                    "EXECUTION_SPOT_RECONCILING" | "EXECUTION_PERPETUAL_RECONCILING"
+                ) || (input.record()["op"] == "ADMIT"
+                    && matches!(
+                        e.0.as_str(),
+                        "EXECUTION_RISK_DENIED"
+                            | "EXECUTION_ACCOUNT_CAPACITY_DENIED"
+                            | "EXECUTION_MARK_UNAVAILABLE"
+                            | "MARGIN_MAINTENANCE_UNAVAILABLE"
+                            | "MARGIN_OBSERVATION_HISTORY_LIMIT"
+                    )) =>
             {
                 self.healthy = true;
                 return Err(e);
@@ -488,7 +732,9 @@ impl Session {
                     },
                     filled_quantity: order.filled_quantity().value().clone(),
                     remaining_quantity: (!unknown)
-                        .then(|| order.remaining_quantity().value().clone()),
+                        .then(|| order.remaining_quantity().as_ref())
+                        .flatten()
+                        .map(|quantity| quantity.value().clone()),
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -533,6 +779,9 @@ impl Session {
     }
     pub fn finish_between(self, initial_ns: i64, final_ns: i64) -> Result<CompletedSession, Error> {
         self.ready()?;
+        if !self.reconciling_venue_facts.is_empty() {
+            return Err(error("MEMORY_VENUE_RECONCILIATION_REQUIRED"));
+        }
         if self.acknowledged != self.facts.len() {
             return Err(error("MEMORY_EVENTS_NOT_DRAINED"));
         }
@@ -653,15 +902,12 @@ impl Session {
     }
 }
 impl onlyalpha_broker::FiniteRuntimeReader for Session {
-    fn simulation_intent(
+    fn simulation_replay_intent(
         &self,
         command: &onlyalpha_broker::BrokerCommand,
     ) -> Result<onlyalpha_broker::SimulationIntent, onlyalpha_broker::Error> {
-        let (admission, order) = self.finite_order(command)?;
+        let (admission, _) = self.finite_order(command)?;
         if let Some(request) = command.cancel_request() {
-            if order["status"] != "PENDING_CANCEL" {
-                return Err(broker_error("cancel"));
-            }
             let (_, event) = self.finite_cancel(command.scope(), request.request_id().value())?;
             return onlyalpha_broker::SimulationIntent::new(
                 command.clone(),
@@ -669,6 +915,25 @@ impl onlyalpha_broker::FiniteRuntimeReader for Session {
                 event.step.payload_fingerprint().into(),
                 &event.input()["time"],
             );
+        }
+        onlyalpha_broker::SimulationIntent::new(
+            command.clone(),
+            admission.transaction().into(),
+            admission.payload_fingerprint().into(),
+            &admission.input()["time"],
+        )
+    }
+
+    fn simulation_intent(
+        &self,
+        command: &onlyalpha_broker::BrokerCommand,
+    ) -> Result<onlyalpha_broker::SimulationIntent, onlyalpha_broker::Error> {
+        let (admission, order) = self.finite_order(command)?;
+        if command.cancel_request().is_some() {
+            if order["status"] != "PENDING_CANCEL" {
+                return Err(broker_error("cancel"));
+            }
+            return self.simulation_replay_intent(command);
         }
         let cluster = admission.input()["cluster"]
             .as_str()
@@ -695,16 +960,35 @@ impl onlyalpha_broker::FiniteRuntimeReader for Session {
         fact: &onlyalpha_broker::Fact,
     ) -> Result<Option<onlyalpha_broker::ApplicationReceipt>, onlyalpha_broker::Error> {
         self.finite_scope(&fact.scope())?;
-        let Some(index) = self.broker_facts.get(fact.identity()) else {
+        let record = fact.record();
+        let fee_identity = (record["kind"] == "SPOT_FEE")
+            .then(|| record["payload"]["fill_identity"].as_str())
+            .flatten();
+        if fee_identity.is_some() && record["quality"] != json!([]) {
+            return Err(broker_error("spot fee observation quality"));
+        }
+        let identity = fee_identity.unwrap_or_else(|| fact.identity());
+        let Some(index) = self.broker_facts.get(identity) else {
             return Ok(None);
         };
         let event = &self.facts[*index];
         let input = event.input();
-        let matches = if let Some(record) = input.get("broker_record") {
-            record == &fact.record()
+        let matches = if fee_identity.is_some() {
+            let fill = &input["broker_record"];
+            let proof = &record["payload"];
+            fill["kind"] == "TRADE"
+                && fill["payload"]["order"] == proof["order"]
+                && fill["payload"]["fill"]["venue_order_id"]["value"] == proof["venue"]
+                && self
+                    .state
+                    .applied_spot_fees(identity)
+                    .map_err(broker_error)?
+                    == Some(&proof["spot_fees"])
+        } else if let Some(original) = input.get("broker_record") {
+            original == &record
         } else {
             let original = &input["payload"]["broker"];
-            original["record"] == fact.record() && original["fingerprint"] == fact.fingerprint()
+            original["record"] == record && original["fingerprint"] == fact.fingerprint()
         };
         if !matches {
             return Err(broker_error("original"));

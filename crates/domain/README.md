@@ -28,6 +28,10 @@ numeric / value / base 提供精确数值和金融值；identifiers / enums / er
 
 [`OnlyBar`](src/market.rs) 通过 `new` 和 `from_record` 校验价格、数量、时间和 Bar 语义。记录保留精确整数及十进制字符串。
 
+[`OnlyOrderRequest` 与 `OnlyOrderSnapshot`](src/execution.rs) 区分基础币数量和市价买入的报价币本金上限。调用方从 `quantity` 或 `quote_budget` 取得原始委托单位，`fill_quantity_precision` 返回实际成交的基础币精度。按报价币预算委托时，基础币委托数量与剩余数量均为空，成交记录仍保留实际基础币数量、成交价格和累计报价币金额。预算币种属于标的政策约束，由准入层核对。基础币请求与快照沿用版本 1 和 4，报价币请求与快照分别使用版本 2 和 5。
+
+[`OrderIntent`](src/strategy.rs) 在策略入口保留委托金额单位。`new` 接收基础币数量，`quote_market_buy` 接收带币种的正本金上限并固定为市价买入。`amount` 返回互斥的 `OrderIntentAmount`，两种委托分别从 `quantity` 或 `quote_budget` 读取原值。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust

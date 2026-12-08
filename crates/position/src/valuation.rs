@@ -170,8 +170,13 @@ impl Manager {
                     market_value: mv.to_plain_string().parse()?,
                 });
             }
-            market += &mv;
-            cost += &c;
+            if b.short {
+                market -= &mv;
+                cost -= &c;
+            } else {
+                market += &mv;
+                cost += &c;
+            }
         }
         Ok((checkpoint, market, cost))
     }

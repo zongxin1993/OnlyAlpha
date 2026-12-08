@@ -52,6 +52,24 @@ impl Components {
                 row(&config, &fields)?;
                 4
             }
+            Some(4) => {
+                let mut shape = config.clone();
+                shape["schema_version"] = json!(1);
+                let fields = fields
+                    .into_iter()
+                    .chain([
+                        "account_checkpoint_version",
+                        "spot_balances",
+                        "spot_base_currencies",
+                    ])
+                    .collect::<Vec<_>>();
+                row(&shape, &fields)?;
+                if config["account_checkpoint_version"] != 5 || config["runtime_kind"] != "BACKTEST"
+                {
+                    return Err(err("EXECUTION_SPOT_CONFIGURATION"));
+                }
+                5
+            }
             Some(2 | 3) => {
                 let r = config.as_object().ok_or_else(|| err("EXECUTION_RECORD"))?;
                 let perpetual = config["schema_version"] == 3;
@@ -144,6 +162,9 @@ impl Components {
         pc["currency"] = config["currency"].clone();
         pc["clusters"] = json!(profiles.keys().collect::<Vec<_>>());
         pc["instruments"] = config["instruments"].clone();
+        if config["schema_version"] == 4 {
+            crate::spot::configure_position(&config, &mut pc)?;
+        }
         if perpetual {
             pc["schema_version"] = json!(2);
             let t = &config["perpetual"];
@@ -163,9 +184,18 @@ impl Components {
             ac["schema_version"] = json!(3);
         }
         ac["initial_cash"] = config["initial_cash"].clone();
+        if config["schema_version"] == 4 {
+            ac["schema_version"] = json!(4);
+            ac["account_type"] = json!("SPOT");
+            ac["spot_balances"] = config["spot_balances"].clone();
+        }
         let mut lc = base.clone();
         if perpetual {
             lc["schema_version"] = json!(2);
+            lc["position_configuration"] = json!(hash(&pc));
+        }
+        if config["schema_version"] == 4 {
+            lc["schema_version"] = json!(3);
             lc["position_configuration"] = json!(hash(&pc));
         }
         lc["runtime_kind"] = config["runtime_kind"].clone();
@@ -181,6 +211,10 @@ impl Components {
         if perpetual {
             meta["schema_version"] = json!(6);
             meta["perpetual"] = json!({"marks":{},"funding":{},"boundaries":{},"broker_facts":{},"latest_mark":null,"last_disposition":null});
+        }
+        if config["schema_version"] == 4 {
+            meta["schema_version"] = json!(7);
+            meta["spot"] = json!({"fills":{},"terminals":{}});
         }
         Ok(Self {
             projection_data: false,
@@ -209,6 +243,12 @@ impl Components {
     /// Borrowed canonical configuration only; this supplies no source or Ready proof.
     pub fn configuration(&self) -> &Value {
         &self.config
+    }
+    pub(crate) fn require_store_profile(config: &Value) -> Result<(), Error> {
+        if config["schema_version"] == 4 {
+            return Err(err("EXECUTION_SPOT_ORIGINAL_REPLAY_REQUIRED"));
+        }
+        Ok(())
     }
     /// Independent data only; callers still prove their current owning Store.
     pub(crate) fn clone_data(&self) -> Self {
@@ -306,6 +346,7 @@ impl Components {
         mut previous: Vec<String>,
         projection_data: bool,
     ) -> Result<Vec<String>, Error> {
+        Self::require_store_profile(config)?;
         let configuration_hash = hash(config);
         match store.read_prefix(sequence)? {
             Some(records) => {
@@ -393,6 +434,7 @@ impl Components {
         request: &Value,
         at: u64,
     ) -> Result<onlyalpha_domain::execution::OnlyOrderSnapshot, Error> {
+        Self::require_store_profile(configuration)?;
         if onlyalpha_json::compact_len(&request) > 65536 {
             return Err(err("EXECUTION_INPUT_BOUND"));
         }
@@ -650,6 +692,7 @@ impl Components {
         Ok(checkpoint)
     }
     pub fn restore(&mut self, v: &Value, expected: &str) -> Result<(), Error> {
+        Self::require_store_profile(&self.config)?;
         if hash(v) != expected {
             return Err(err("EXECUTION_CHECKPOINT_DIGEST"));
         }
@@ -857,6 +900,7 @@ impl Components {
         Ok(typed_after)
     }
     pub(crate) fn check_projection_scope(&self, p: &Prepared) -> Result<(), Error> {
+        Self::require_store_profile(&self.config)?;
         if !self.projection_data
             && self.config["schema_version"] == 3
             && (p.input()["op"] == "FUNDING"
@@ -1014,7 +1058,7 @@ impl Components {
 pub(crate) fn margin_config(config: &Value) -> Value {
     let mut v = settlement_config(config);
     if config["schema_version"] == 3 {
-        v["entry_profile"] = json!("LINEAR_LONG_NETTING_CROSS_OPEN");
+        v["entry_profile"] = json!("LINEAR_NETTING_CROSS");
         v["model_notional_limit"] = config["perpetual"]["margin_segments"]
             .as_array()
             .expect("validated segments")

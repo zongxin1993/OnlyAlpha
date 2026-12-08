@@ -5,6 +5,7 @@ mod model;
 mod perpetual;
 mod perpetual_fees;
 mod planning;
+mod spot;
 mod working;
 pub use components::Components;
 pub use model::{Error, Prepared, digest, input_id};

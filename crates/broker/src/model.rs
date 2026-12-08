@@ -3,6 +3,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel,
     execution::{OnlyCancelOrderRequest, OnlyOrderFill, OnlyOrderRequest},
     identifiers::{OnlyAccountId, OnlyEngineId, OnlyIdentifier, OnlyRuntimeId},
+    value::OnlyMoney,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -230,6 +231,9 @@ impl BrokerCommand {
                 {
                     return Err(err("BROKER_REQUEST_SCOPE"));
                 }
+                if request.quote_budget().is_some() {
+                    decimal(&v["request"]["quote_budget"]["amount"])?;
+                }
             }
             Operation::Cancel => {
                 let request = OnlyCancelOrderRequest::from_record(&v["request"])
@@ -281,12 +285,13 @@ impl BrokerCommand {
 pub struct OrderView(Value);
 impl OrderView {
     pub fn decode(v: &Value) -> Result<Self, Error> {
-        row(
-            v,
-            &[
-                "scope", "order", "client", "venue", "request", "filled", "status",
-            ],
-        )?;
+        let mut fields = vec![
+            "scope", "order", "client", "venue", "request", "filled", "status",
+        ];
+        if !v["request"]["quote_budget"].is_null() {
+            fields.push("filled_quote");
+        }
+        row(v, &fields)?;
         Scope::decode(&v["scope"])?;
         for k in ["order", "client", "venue"] {
             id(&v[k])?;
@@ -300,16 +305,26 @@ impl OrderView {
             return Err(err("BROKER_ORDER_SCOPE"));
         }
         let filled = decimal(&v["filled"])?;
-        let quantity = decimal(&v["request"]["quantity"]["value"])?;
+        let (overfilled, complete) = if r.quote_budget().is_some() {
+            let budget = decimal(&v["request"]["quote_budget"]["amount"])?;
+            let spent = decimal(&v["filled_quote"])?;
+            if filled.is_zero() != spent.is_zero() {
+                return Err(err("BROKER_ORDER_STATE"));
+            }
+            (spent > budget, spent == budget)
+        } else {
+            let quantity = decimal(&v["request"]["quantity"]["value"])?;
+            (filled > quantity, filled == quantity)
+        };
         let status = text(&v["status"])?;
-        if filled > quantity
+        if overfilled
             || !matches!(
                 status,
                 "ACCEPTED" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED" | "REJECTED" | "EXPIRED"
             )
-            || (status == "FILLED" && filled != quantity)
+            || (status == "FILLED" && (filled.is_zero() || (r.quantity().is_some() && !complete)))
             || (status == "ACCEPTED" && !filled.is_zero())
-            || (status == "PARTIALLY_FILLED" && (filled.is_zero() || filled == quantity))
+            || (status == "PARTIALLY_FILLED" && (filled.is_zero() || complete))
         {
             return Err(err("BROKER_ORDER_STATE"));
         }
@@ -331,6 +346,28 @@ pub struct Fact {
     pub(crate) identity: String,
     pub(crate) fingerprint: String,
 }
+
+#[cfg(test)]
+#[path = "tests/terminal_amount.rs"]
+mod terminal_amount_tests;
+
+fn validate_spot_fees(fees: &Value) -> Result<(), Error> {
+    let entries = fees.as_array().ok_or_else(|| err("BROKER_SPOT_FEES"))?;
+    let mut currencies = BTreeSet::new();
+    for entry in entries {
+        row(entry, &["amount", "from_credit"])?;
+        let raw = &entry["amount"];
+        if decimal(&raw["amount"])?.is_zero() || !entry["from_credit"].is_boolean() {
+            return Err(err("BROKER_SPOT_FEES"));
+        }
+        let amount = OnlyMoney::from_record(raw).map_err(|_| err("BROKER_SPOT_FEES"))?;
+        if amount.to_record() != *raw || !currencies.insert(amount.currency().code().to_owned()) {
+            return Err(err("BROKER_SPOT_FEES"));
+        }
+    }
+    Ok(())
+}
+
 impl Fact {
     pub fn decode(v: &Value) -> Result<Self, Error> {
         row(
@@ -395,8 +432,29 @@ impl Fact {
                 payload["semantic_type"] = json!("ACCEPTED");
                 "EACK-"
             }
-            "CANCELLED" | "REJECTED" | "EXPIRED" => {
-                row(p, &["order", "venue", "reason"])?;
+            "CANCELLED" | "REJECTED" | "EXPIRED" | "FILLED" => {
+                let has_totals = p.get("filled").is_some() || p.get("filled_quote").is_some();
+                if has_totals {
+                    row(p, &["order", "venue", "reason", "filled", "filled_quote"])?;
+                    if kind != "REJECTED" {
+                        id(&p["venue"])?;
+                    }
+                    let filled = decimal(&p["filled"])?;
+                    let filled_quote = decimal(&p["filled_quote"])?;
+                    if filled.is_zero() != filled_quote.is_zero()
+                        || (kind == "FILLED" && filled.is_zero())
+                        || (kind == "REJECTED" && !filled.is_zero())
+                    {
+                        return Err(err("BROKER_TERMINAL_TOTALS"));
+                    }
+                    payload["filled_quantity"] = json!(filled.normalized().to_plain_string());
+                    payload["filled_quote"] = json!(filled_quote.normalized().to_plain_string());
+                } else {
+                    row(p, &["order", "venue", "reason"])?;
+                    if kind == "FILLED" {
+                        return Err(err("BROKER_TERMINAL_TOTALS"));
+                    }
+                }
                 id(&p["order"])?;
                 if !p["venue"].is_null() {
                     id(&p["venue"])?;
@@ -417,7 +475,13 @@ impl Fact {
                 "ETERM-"
             }
             "TRADE" => {
-                row(p, &["order", "fill"])?;
+                if let Some(fees) = p.get("spot_fees") {
+                    row(p, &["order", "fill", "spot_fees"])?;
+                    validate_spot_fees(fees)?;
+                    payload["spot_fees"] = fees.clone();
+                } else {
+                    row(p, &["order", "fill"])?;
+                }
                 id(&p["order"])?;
                 let f = &p["fill"];
                 let fill = OnlyOrderFill::from_record(f).map_err(|_| err("BROKER_FILL"))?;
@@ -456,6 +520,22 @@ impl Fact {
                     payload[k] = x;
                 }
                 "EFILL-"
+            }
+            "SPOT_FEE" => {
+                row(p, &["order", "venue", "fill_identity", "spot_fees"])?;
+                let order = id(&p["order"])?;
+                let venue = id(&p["venue"])?;
+                let fill = id(&p["fill_identity"])?;
+                if !fill.starts_with("EFILL-") {
+                    return Err(err("BROKER_SPOT_FEE_FILL"));
+                }
+                validate_spot_fees(&p["spot_fees"])?;
+                parts.extend([order.into(), venue.into(), fill.into()]);
+                payload["order_id"] = p["order"].clone();
+                payload["venue_order_id"] = p["venue"].clone();
+                payload["fill_identity"] = p["fill_identity"].clone();
+                payload["spot_fees"] = p["spot_fees"].clone();
+                "ESFEE-"
             }
             "CONNECTION" => {
                 row(p, &["state"])?;

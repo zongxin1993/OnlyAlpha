@@ -185,7 +185,7 @@ impl<'a> Fees<'a> {
         let binding = self.domain_binding(order, OnlyTimestamp::from_unix_nanos(time.into()))?;
         let native = self.native_binding(order, self.day)?;
         let q = dec(&order.to_record()["quantity"]["value"])?;
-        let quanta = q * BigDecimal::new(1.into(), -i64::from(order.quantity().precision()));
+        let quanta = q * BigDecimal::new(1.into(), -i64::from(order.fill_quantity_precision()));
         let count = quanta
             .normalized()
             .to_plain_string()

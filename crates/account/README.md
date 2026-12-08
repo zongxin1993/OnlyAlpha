@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+现金现货配置 schema 4 使用 `Manager::new_checkpoint5`。初始 `spot_balances` 声明各币种和余额。账户按币种管理可用、冻结和总余额，上市标的或策略仓位由 Position 管理。预留把本金和费用用途分开，即使它们使用同一币种。现货成交在同一 Account 指令内消耗本单预留、增加收到的资产并扣除实际费币，只有交易明确从该笔收入扣费时才使用其净到账。终结释放对应订单的未用预留。checkpoint 按原资金指令逐笔重放，`asset_balances` 和 `fees_by_asset` 保留原币结果。缺少组合价源时账户汇总估值不可用。
+
 `Manager::check_new_reservation_capacity` 只检查一个新 RESERVE 的容量，复用实际 apply 的上下文、规范化和原 journal 限制，不复制账户历史，不提供准入或提交资格。已有命令不能借此当作新预留。Execution 在该检查后仍须完成真实资金、仓位和风险处理；检查结果不能单独授权交易。
 
 [`Manager::apply_position_trade`](src/manager.rs) 对显式永续 TRADE 核对 Position 已应用原成交的范围、交易关联、金额和账户持仓结果，随后将其完整成交证据身份写入账户原指令。资金费在同一账户、配置和完整原交易前缀上复核。`restore_with_funding` 依原先后顺序验证 TRADE 与 Funding，保留随后成交和原输入重复的结果。
@@ -24,9 +26,9 @@
 
 新永续路径拒绝公开 apply 中未经证明的 ECONOMIC/FUNDING。apply_funding 消费 Position 的不透明 FundingEffect 并复核所属配置；restore_with_funding 要求真实 Position 与冻结 MarketSourceCut，从原引用重新推导金额。没有该上下文的独立新格式恢复拒绝，现金旧 Reader 保持原行为。
 
-配置 3 的 Margin 效果绑定显式 LINEAR_LONG_NETTING_CROSS_OPEN profile；Account 从原 Margin 历史重推完整效果及投影，不接受调用方给出的 CROSS 汇总额。entry_maintenance 是 Margin 的入场证明，与 Account 当前 Mark 维护额分开；账户现金、权益和可用资金仍由原投影计算。恢复必须保持该配置、历史及关联，旧现金 Margin schema1 Reader 保持。
+配置 3 的 Margin 效果绑定显式 `LINEAR_NETTING_CROSS` profile。Account 从原 Margin 历史重推入场占用、实平释放和当前维护额。恢复须校验原抵押配置、历史和效果关联。
 
-配置 schema 3 的 LINEAR_PERPETUAL 消费成交费用、Position 的有符号未实现盈亏、Margin 证明及 ECONOMIC/FUNDING。snapshot 给出抵押权益、可用保证金和维护额与正权益之比。资金费可产生负净值并阻止新风险。
+配置 schema 3 的 `LINEAR_PERPETUAL` 使用 Position 成交证明核对已实现盈亏和开仓费用预留。多空平仓按已实现盈亏加返佣减收费更新现金，合约名义额保留为计算凭据。当前持仓的有符号未实现盈亏、资金费及 Margin 效果统一进入账户视图。抵押不足会阻止新增风险。
 
 Manager::new / apply 接收配置与规范输入，返回资金处理 Outcome；state / snapshot 输出可重放记录。Performance 与 equity_drawdown 提供权益及回撤计算。
 

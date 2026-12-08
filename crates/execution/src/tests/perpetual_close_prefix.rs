@@ -1,0 +1,585 @@
+use crate::{MarketSourceCut, WorkingState, digest, model::hash};
+use onlyalpha_broker::source::{SourceHistory, SourceStep, source_fact_link, source_step_digest};
+use onlyalpha_broker::{
+    self as broker, ApplicationReceipt, BrokerCommand, Capabilities, DispatchResult, Fact,
+    FiniteRuntimeReader, MemoryBroker, OrderView, Scope, SimulationIntent, TradingPort,
+};
+use onlyalpha_domain::{base::OnlyDomainModel, market_rules::OnlyStaticLimitRules};
+use serde_json::{Value, json};
+
+struct RecordedVenue;
+
+impl TradingPort for RecordedVenue {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::new(&["SUBMIT_ORDER", "LIMIT_ORDER"]).unwrap()
+    }
+
+    fn dispatch(&mut self, _: &BrokerCommand) -> Result<DispatchResult, broker::Error> {
+        Ok(DispatchResult::Received)
+    }
+}
+
+struct Admission<'a>(&'a WorkingState);
+
+impl FiniteRuntimeReader for Admission<'_> {
+    fn simulation_intent(
+        &self,
+        command: &BrokerCommand,
+    ) -> Result<SimulationIntent, broker::Error> {
+        let original = self
+            .0
+            .admission(command.order())
+            .map_err(|e| broker::Error::new(&e.0))?;
+        SimulationIntent::new(
+            command.clone(),
+            original.transaction().into(),
+            original.payload_fingerprint().into(),
+            &original.input()["time"],
+        )
+    }
+
+    fn simulation_receipt(&self, _: &Fact) -> Result<Option<ApplicationReceipt>, broker::Error> {
+        Ok(None)
+    }
+
+    fn simulation_order(&self, _: &BrokerCommand) -> Result<Option<OrderView>, broker::Error> {
+        Ok(None)
+    }
+}
+
+fn event(template: &Value, operation: &str, payload: Value, number: u64, clock: u64) -> Value {
+    let mut input = template.clone();
+    input["op"] = json!(operation);
+    input["payload"] = payload;
+    input["runtime_sequence"] = json!(number);
+    input["time"] = json!(clock);
+    input["input_id"] = json!(format!("economic-{number}"));
+    input["source_ref"] = json!(format!("source-{number}"));
+    input
+}
+
+fn observation(template: &Value, kind: &str, payload: Value, number: u64, clock: u64) -> Fact {
+    let mut original = template.clone();
+    original["kind"] = json!(kind);
+    original["correlation"] = payload["order"].clone();
+    original["causation"] = payload["order"].clone();
+    original["payload"] = payload;
+    original["source_sequence"] = json!(number);
+    original["ts_event"] = json!(clock);
+    original["ts_init"] = json!(clock);
+    original["update_id"] = json!(format!("observation-{number}"));
+    Fact::decode(&original).unwrap()
+}
+
+fn observation_payload(order: &str, fact: &Fact) -> Value {
+    json!({"schema_version":2,"order":order,
+        "broker":{"id":fact.identity(),"fingerprint":fact.fingerprint(),"record":fact.record()}})
+}
+
+fn apply_original(
+    working: &mut WorkingState,
+    input: Value,
+    cut: &MarketSourceCut,
+    broker: &MemoryBroker,
+    applied: &mut Vec<Value>,
+) {
+    let evidence = working
+        .check_original_input(&input, cut, broker, None)
+        .unwrap();
+    working.apply_verified(&input, evidence).unwrap();
+    applied.push(input);
+}
+
+#[test]
+fn short_fill_above_reserved_margin_keeps_original_observation_and_allows_cancel() {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let inputs = sample["inputs"].as_array().unwrap();
+    let mark = &inputs[0]["payload"]["fact"];
+    let raw = json!({"at":mark["ts_event"],"price":mark["value"]["value"]}).to_string();
+    let rows = json!([{"raw_sha256":digest(raw.as_bytes()),"raw":raw,"facts":[mark]}]);
+    let bytes = serde_json::to_vec(&rows).unwrap();
+    let source_sha = digest(&bytes);
+    let cut = MarketSourceCut::read(&bytes, &source_sha).unwrap();
+    let template = &inputs[3]["payload"]["broker"]["record"];
+    let scope = Scope::decode(&template["scope"]).unwrap();
+    let binding = json!({"scope":scope.record()});
+    let binding_sha = broker::digest(&binding);
+    let mut config = sample["config"].clone();
+    config["initial_cash"] = json!("100.00000000");
+    config["capitals"]["cluster"] = json!("100.00000000");
+    config["perpetual"]["source_rows"] = rows;
+    config["perpetual"]["source_cut_sha256"] = json!(source_sha);
+    config["perpetual"]["execution_source_binding"] = json!(binding_sha);
+    // Keep fee constant so the price improvement specifically exceeds the initial margin hold.
+    config["perpetual"]["fee_catalog"]["schedules"][0]["rules"][1]["terms"][0] =
+        json!({"kind":"RATE","basis":"CONTRACTS","amount":"0.05"});
+    let mut working = WorkingState::for_run(config, &"b".repeat(64)).unwrap();
+    let mut broker = MemoryBroker::new(scope.clone(), &binding, &binding_sha, 64).unwrap();
+    broker.set_connection(broker::Connection::Ready);
+    broker.set_health(true, true, true);
+    let mut applied = Vec::new();
+    apply_original(&mut working, inputs[0].clone(), &cut, &broker, &mut applied);
+    let now = inputs[0]["time"].as_u64().unwrap();
+    let mut payload = inputs[1]["payload"].clone();
+    let order = payload["order"].as_str().unwrap().to_owned();
+    let request = &mut payload["request"];
+    request["side"] = json!("SELL");
+    request["quantity"]["value"] = json!("1");
+    request["price"]["value"] = json!("100.00");
+    request["execution_intent"]["side"] = json!("SELL");
+    request["execution_intent"]["position_side"] = json!("SHORT");
+    let request = request.clone();
+    let admit = event(&inputs[1], "ADMIT", payload, 2, now + 1);
+    working.apply(&admit).unwrap();
+    let admitted = working.order("cluster", &order).unwrap();
+    let command = BrokerCommand::decode(&json!({"schema_version":1,"scope":scope.record(),
+        "operation":"SUBMIT","command_id":"short-risk","order":order,
+        "client":admitted["client_order_id"]["value"],"request":request}))
+    .unwrap();
+    broker
+        .dispatch(&Admission(&working), &mut RecordedVenue, &command)
+        .unwrap();
+    let submitted = event(
+        &inputs[1],
+        "SUBMISSION",
+        json!({"schema_version":1,"order":order,"outcome":"DISPATCHED"}),
+        3,
+        now + 2,
+    );
+    working.apply(&submitted).unwrap();
+    let venue = "short-venue";
+    let ack = observation(
+        template,
+        "ACCEPTED",
+        json!({"order":order,"venue":venue}),
+        1,
+        now + 3,
+    );
+    broker.ingest(&[ack.clone()]).unwrap();
+    let accept = event(
+        &inputs[1],
+        "ACCEPT",
+        observation_payload(&order, &ack),
+        4,
+        now + 3,
+    );
+    apply_original(&mut working, accept, &cut, &broker, &mut applied);
+
+    let mut fill = inputs[4]["payload"]["broker"]["record"]["payload"]["fill"].clone();
+    fill["venue_order_id"]["value"] = json!(venue);
+    fill["quantity"]["value"] = json!("1");
+    fill["price"]["value"] = json!("120.00");
+    fill["reference_price"]["value"] = json!("120.00");
+    fill["ts_event"]["unix_nanos"] = json!(now + 4);
+    fill["ts_init"]["unix_nanos"] = json!(now + 4);
+    let trade = observation(
+        template,
+        "TRADE",
+        json!({"order":order,"fill":fill}),
+        2,
+        now + 4,
+    );
+    broker.ingest(&[trade.clone()]).unwrap();
+    let input = event(
+        &inputs[1],
+        "FILL",
+        observation_payload(&order, &trade),
+        5,
+        now + 4,
+    );
+    let evidence = working
+        .check_original_input(&input, &cut, &broker, None)
+        .unwrap();
+    let before = working.state().unwrap();
+    assert_eq!(
+        working.account_snapshot().unwrap()["reserved_margin"],
+        "20.00000000"
+    );
+    let error = working.apply_verified(&input, evidence).err().unwrap();
+    assert_eq!(error.0, "EXECUTION_PERPETUAL_RECONCILING");
+    assert_eq!(working.sequence(), 4);
+    assert_eq!(working.state().unwrap(), before);
+    assert_eq!(
+        broker
+            .original()
+            .observed(trade.identity())
+            .unwrap()
+            .fact()
+            .record(),
+        trade.record()
+    );
+
+    let cancel = event(
+        &inputs[1],
+        "CANCEL",
+        json!({"schema_version":1,"order":order,"request_id":"cancel-short","reason":"unapplied trade"}),
+        6,
+        now + 5,
+    );
+    working.apply(&cancel).unwrap();
+    assert_eq!(
+        working.order("cluster", &order).unwrap()["status"],
+        "PENDING_CANCEL"
+    );
+    assert_eq!(
+        working.account_snapshot().unwrap()["reserved_margin"],
+        "20.00000000"
+    );
+}
+
+#[test]
+fn a_partial_linear_close_releases_only_after_the_original_terminal_prefix_is_applied() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let inputs = fixture["inputs"].as_array().unwrap();
+    let mut mark_open = inputs[0].clone();
+    mark_open["payload"]["fact"]["value"]["value"] = json!("100.00");
+    let initial_mark = &mark_open["payload"]["fact"];
+    let mark_bytes =
+        json!({"at":initial_mark["ts_event"],"price":initial_mark["value"]["value"]}).to_string();
+    let mut mark_funding = inputs[5].clone();
+    mark_funding["payload"]["fact"]["value"]["value"] = json!("110.00");
+    let mut funding = inputs[6].clone();
+    let funding_boundary = crate::funding_boundary(&funding["payload"]["fact"]).unwrap();
+    let funding_bytes =
+        json!({"at":mark_funding["payload"]["fact"]["ts_event"],"price":"110.00","rate":"0.001"})
+            .to_string();
+    let funding_sha = digest(funding_bytes.as_bytes());
+    mark_funding["payload"]["fact"]["source_record_hash"] = json!(funding_sha);
+    funding["payload"]["fact"]["source_record_hash"] = json!(funding_sha);
+    funding["time"] = json!(funding_boundary + 1);
+    funding["runtime_sequence"] = json!(7);
+    let rows = json!([
+        {"raw_sha256":digest(mark_bytes.as_bytes()),"raw":mark_bytes,"facts":[initial_mark]},
+        {"raw_sha256":funding_sha,"raw":funding_bytes,"facts":[mark_funding["payload"]["fact"],funding["payload"]["fact"]]}
+    ]);
+    let source = serde_json::to_vec(&rows).unwrap();
+    let source_sha = digest(&source);
+    let cut = MarketSourceCut::read(&source, &source_sha).unwrap();
+    let accepted_template = &inputs[3]["payload"]["broker"]["record"];
+    let fill_template = &inputs[4]["payload"]["broker"]["record"]["payload"]["fill"];
+    let scope = Scope::decode(&accepted_template["scope"]).unwrap();
+    let source_binding = json!({"scope":scope.record()});
+    let binding_sha = broker::digest(&source_binding);
+    let mut config = fixture["config"].clone();
+    let settle = json!({"schema_version":1,"code":"USDT","precision":8,"currency_type":"CRYPTO"});
+    config["initial_cash"] = json!("100.00000000");
+    config["capitals"]["cluster"] = json!("100.00000000");
+    config["currency"] = settle.clone();
+    config["instruments"][0]["multiplier"] = json!("0.5");
+    config["perpetual"]["currency"] = settle;
+    config["perpetual"]["multiplier"] = json!("0.5");
+    config["perpetual"]["margin_segments"][0]["initial_slope"] = json!("0.2");
+    config["perpetual"]["margin_segments"][0]["maintenance_slope"] = json!("0.1");
+    for schedule in config["perpetual"]["fee_catalog"]["schedules"]
+        .as_array_mut()
+        .unwrap()
+    {
+        schedule["scope"]["currency"] = json!("USDT");
+        for rule in schedule["rules"].as_array_mut().unwrap() {
+            if rule["id"] == "taker" {
+                rule["terms"][0] = json!({"kind":"RATE","basis":"CONTRACTS","amount":"0.05"});
+            }
+        }
+    }
+    let mut policy: Value = serde_json::from_str(
+        config["perpetual"]["compiled_policy_json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    policy["settlement_currency"] = json!("USDT");
+    policy["contract_multiplier"] = json!("0.5");
+    policy["margin_segments"] = config["perpetual"]["margin_segments"].clone();
+    let policy_body = policy.to_string();
+    let policy_sha = digest(policy_body.as_bytes());
+    let rules = OnlyStaticLimitRules::from_compiled_policy_json(&policy_body, &policy_sha).unwrap();
+    config["perpetual"]["compiled_policy_json"] = json!(policy_body);
+    config["perpetual"]["policy_fingerprint"] = json!(policy_sha);
+    config["perpetual"]["limit_rules"] = rules.to_record();
+    config["perpetual"]["limit_rules_fingerprint"] = json!(rules.content_fingerprint());
+    config["perpetual"]["source_rows"] = rows;
+    config["perpetual"]["source_cut_sha256"] = json!(source_sha);
+    config["perpetual"]["execution_source_binding"] = json!(binding_sha);
+    let kernel = "a".repeat(64);
+    let pin = "b".repeat(64);
+    let binding = json!({"configuration":hash(&config),"kernel_artifact":kernel,"input_pin":pin});
+    let first_time = inputs[0]["time"].as_u64().unwrap();
+
+    for (leg, open_side, close_side, funding_amount, after_partial, unrealized, final_cash) in [
+        (
+            "LONG",
+            "BUY",
+            "SELL",
+            "-0.11000000",
+            "109.74000000",
+            "5.00000000",
+            "104.69000000",
+        ),
+        (
+            "SHORT",
+            "SELL",
+            "BUY",
+            "0.11000000",
+            "89.96000000",
+            "-5.00000000",
+            "94.91000000",
+        ),
+    ] {
+        let mut broker =
+            MemoryBroker::new(scope.clone(), &source_binding, &binding_sha, 512).unwrap();
+        broker.set_connection(broker::Connection::Ready);
+        broker.set_health(true, true, true);
+        let mut working = WorkingState::for_run(config.clone(), &pin).unwrap();
+        let mut applied = Vec::new();
+        apply_original(&mut working, mark_open.clone(), &cut, &broker, &mut applied);
+        let mut funding_history = None;
+
+        for (opening, side, order_number, start, broker_sequence, quantity, fill_quantity, price) in [
+            (true, open_side, 1, 2, 1, "2", "2", "100.00"),
+            (false, close_side, 2, 8, 3, "2", "1", "120.00"),
+            (false, close_side, 3, 13, 6, "1", "1", "90.00"),
+        ] {
+            let order = format!("runtime-ORDER-{order_number:06}");
+            let venue = format!("venue-{order_number}");
+            let command_id = format!("submit-{order_number}");
+            let mut payload = inputs[1]["payload"].clone();
+            payload["order"] = json!(order);
+            payload["policy_fingerprint"] = json!(policy_sha);
+            let request = &mut payload["request"];
+            request["request_id"]["value"] = json!(format!("request-{order_number}"));
+            let effect = if opening { "OPEN" } else { "CLOSE" };
+            request["side"] = json!(side);
+            request["offset"] = json!(effect);
+            request["price"]["value"] = json!(price);
+            request["quantity"]["value"] = json!(quantity);
+            request["execution_intent"]["side"] = json!(side);
+            request["execution_intent"]["position_effect"] = json!(effect);
+            request["execution_intent"]["position_side"] = json!(leg);
+            request["execution_intent"]["exposure_constraint"] =
+                json!(if opening { "NONE" } else { "REDUCE_ONLY" });
+            let request = request.clone();
+            let base_time = if opening {
+                first_time
+            } else {
+                funding_boundary
+            };
+            let admission = event(&inputs[1], "ADMIT", payload, start, base_time + start);
+            working.apply(&admission).unwrap();
+            applied.push(admission);
+            let snapshot = working.order("cluster", &order).unwrap();
+            let command = BrokerCommand::decode(&json!({"schema_version":1,"scope":scope.record(),
+                "operation":"SUBMIT","command_id":command_id,"order":order,
+                "client":snapshot["client_order_id"]["value"],"request":request}))
+            .unwrap();
+            broker
+                .dispatch(&Admission(&working), &mut RecordedVenue, &command)
+                .unwrap();
+
+            let submitted = event(
+                &inputs[1],
+                "SUBMISSION",
+                json!({"schema_version":1,"order":order,"outcome":"DISPATCHED"}),
+                start + 1,
+                base_time + start + 1,
+            );
+            working.apply(&submitted).unwrap();
+            applied.push(submitted);
+            let ack = observation(
+                accepted_template,
+                "ACCEPTED",
+                json!({"order":order,"venue":venue}),
+                broker_sequence,
+                base_time + start + 2,
+            );
+            broker.ingest(&[ack.clone()]).unwrap();
+            let accepted = event(
+                &inputs[1],
+                "ACCEPT",
+                observation_payload(&order, &ack),
+                start + 2,
+                base_time + start + 2,
+            );
+            apply_original(&mut working, accepted, &cut, &broker, &mut applied);
+
+            let fill_at = base_time + start + 3;
+            let mut fill = fill_template.clone();
+            fill["order_id"]["value"] = json!(order);
+            fill["venue_order_id"]["value"] = json!(venue);
+            fill["trade_id"]["value"] = json!(format!("trade-{order_number}"));
+            fill["venue_trade_id"]["value"] = json!(format!("venue-trade-{order_number}"));
+            fill["quantity"]["value"] = json!(fill_quantity);
+            fill["price"]["value"] = json!(price);
+            fill["reference_price"]["value"] = json!(price);
+            fill["ts_event"]["unix_nanos"] = json!(fill_at);
+            fill["ts_init"]["unix_nanos"] = json!(fill_at);
+            fill["external_event_id"] = json!(format!("fill-{order_number}"));
+            fill["external_sequence"] = json!(broker_sequence + 1);
+            let trade = observation(
+                accepted_template,
+                "TRADE",
+                json!({"order":order,"fill":fill}),
+                broker_sequence + 1,
+                fill_at,
+            );
+            broker.ingest(&[trade.clone()]).unwrap();
+            let trade_input = event(
+                &inputs[1],
+                "FILL",
+                observation_payload(&order, &trade),
+                start + 3,
+                fill_at,
+            );
+            if opening {
+                apply_original(&mut working, trade_input, &cut, &broker, &mut applied);
+                assert_eq!(
+                    working.account_snapshot().unwrap()["occupied_margin"],
+                    "20.00000000"
+                );
+                apply_original(
+                    &mut working,
+                    mark_funding.clone(),
+                    &cut,
+                    &broker,
+                    &mut applied,
+                );
+                let visible = funding["time"].as_u64().unwrap();
+                let mut history = SourceHistory::new(
+                    scope.clone(),
+                    &source_binding,
+                    &binding_sha,
+                    Some((funding_boundary, visible)),
+                )
+                .unwrap();
+                let clock = json!(["CLOCK", fill_at]);
+                let link = source_fact_link("", &trade, &json!(fill_at));
+                let step = source_step_digest(&binding_sha, 1, &clock, 1, &link, None);
+                history
+                    .accept_step(
+                        SourceStep {
+                            sequence: 1,
+                            previous: &binding_sha,
+                            input: &clock,
+                            fact_count: 1,
+                            hash: &step,
+                            protocol_hash: None,
+                        },
+                        [Ok((trade.clone(), json!(fill_at)))],
+                    )
+                    .unwrap();
+                history.observe(&trade).unwrap();
+                let clock = json!(["CLOCK", visible]);
+                let closure = source_step_digest(&step, 2, &clock, 0, "", None);
+                history
+                    .accept_step(
+                        SourceStep {
+                            sequence: 2,
+                            previous: &step,
+                            input: &clock,
+                            fact_count: 0,
+                            hash: &closure,
+                            protocol_hash: None,
+                        },
+                        std::iter::empty(),
+                    )
+                    .unwrap();
+                let original = working
+                    .check_original_input(&funding, &cut, &broker, Some(&history))
+                    .unwrap();
+                working.apply_verified(&funding, original).unwrap();
+                applied.push(funding.clone());
+                funding_history = Some(history);
+                let state = working.state().unwrap();
+                assert_eq!(
+                    state["ledger"]["ledgers"]["cluster"]["snapshot"]["funding"],
+                    funding_amount
+                );
+                assert_eq!(
+                    working.account_snapshot().unwrap()["maintenance_required"],
+                    "11.00000000"
+                );
+                continue;
+            }
+
+            if order_number == 3 {
+                apply_original(&mut working, trade_input, &cut, &broker, &mut applied);
+                let flat = working.account_snapshot().unwrap();
+                assert_eq!(flat["occupied_margin"], "0.00000000");
+                assert_eq!(flat["maintenance_required"], "0.00000000");
+                assert_eq!(flat["cash"], final_cash);
+                continue;
+            }
+
+            let terminal_at = fill_at + 1;
+            let terminal = observation(
+                accepted_template,
+                "CANCELLED",
+                json!({"order":order,"venue":venue,"reason":"","filled":"1","filled_quote":"120"}),
+                5,
+                terminal_at,
+            );
+            broker.ingest(&[terminal.clone()]).unwrap();
+            let terminal_input = event(
+                &inputs[1],
+                "TERMINAL",
+                observation_payload(&order, &terminal),
+                start + 4,
+                terminal_at,
+            );
+            let before = working.state().unwrap();
+            let blocked = working.check_original_input(&terminal_input, &cut, &broker, None);
+            assert_eq!(blocked.err().unwrap().0, "BROKER_TERMINAL_PREFIX_UNPROVEN");
+            assert_eq!(working.state().unwrap(), before);
+            apply_original(&mut working, trade_input, &cut, &broker, &mut applied);
+            let partial = working.state().unwrap();
+            assert_eq!(partial["position"]["reservations"][0]["remaining"], "1");
+            let partial_account = working.account_snapshot().unwrap();
+            assert_eq!(partial_account["occupied_margin"], "10.00000000");
+            assert_eq!(partial_account["maintenance_required"], "5.50000000");
+            assert_eq!(partial_account["unrealized_pnl"], unrealized);
+            apply_original(&mut working, terminal_input, &cut, &broker, &mut applied);
+            let completed = working.state().unwrap();
+            assert_eq!(completed["position"]["reservations"][0]["remaining"], "0");
+            assert_eq!(
+                working.account_snapshot().unwrap()["occupied_margin"],
+                "10.00000000"
+            );
+            assert_eq!(working.account_snapshot().unwrap()["cash"], after_partial);
+        }
+        let mut replay = WorkingState::for_run(config.clone(), &pin).unwrap();
+        for input in &applied {
+            if matches!(input["op"].as_str(), Some("ADMIT" | "SUBMISSION")) {
+                replay.apply(input).unwrap();
+            } else {
+                let original = replay
+                    .check_original_input(input, &cut, &broker, funding_history.as_ref())
+                    .unwrap();
+                replay.apply_verified(input, original).unwrap();
+            }
+        }
+        assert_eq!(replay.state().unwrap(), working.state().unwrap());
+        let initial_ns = first_time as i64;
+        let final_ns = applied.last().unwrap()["time"].as_i64().unwrap();
+        let completed = working
+            .finish(&applied, &binding, initial_ns, final_ns)
+            .unwrap();
+        let verified = crate::verify_finite_backtest_result(
+            completed.result(),
+            completed.account_checkpoint(),
+            &config,
+            &kernel,
+            &pin,
+            initial_ns,
+            final_ns,
+        )
+        .unwrap();
+        assert_eq!(verified.equity_points(), completed.equity_points());
+        assert_eq!(completed.result()["execution"]["trade_count"], 3);
+        assert_eq!(verified.closed_cycles()["cluster"], 1);
+    }
+}

@@ -4,6 +4,9 @@ use crate::support;
 use serde_json::{Value, json};
 use support::{Harness, config, fill, open, stage};
 
+#[path = "perpetual_close_prefix.rs"]
+mod perpetual_close_prefix;
+
 #[test]
 fn perpetual_configuration_rejects_private_markers_in_the_bound_compiled_policy() {
     use onlyalpha_domain::{base::OnlyDomainModel, market_rules::OnlyStaticLimitRules};
@@ -52,6 +55,122 @@ fn perpetual_configuration_rejects_private_markers_in_the_bound_compiled_policy(
 fn apply(history: &mut Harness, input: &Value) {
     let planned = history.prepare(input).unwrap();
     coordinate(&mut history.store, &mut history.components, &planned).unwrap();
+}
+
+#[test]
+fn linear_net_position_reserves_reductions_and_realizes_symmetric_price_pnl() {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let mut configuration = sample["config"].clone();
+    let mark = &sample["inputs"][5]["payload"]["fact"];
+    let funding = &sample["inputs"][6]["payload"]["fact"];
+    let raw = json!({"at":mark["ts_event"],"price":mark["value"]["value"],"rate":funding["rate"]})
+        .to_string();
+    let rows = json!([{"raw_sha256":digest(raw.as_bytes()),"raw":raw,"facts":[mark,funding]}]);
+    let bytes = serde_json::to_vec(&rows).unwrap();
+    let source = digest(&bytes);
+    let cut = crate::MarketSourceCut::read(&bytes, &source).unwrap();
+    configuration["perpetual"]["source_rows"] = rows;
+    configuration["perpetual"]["source_cut_sha256"] = json!(source);
+    let instrument = configuration["perpetual"]["instrument"].as_str().unwrap();
+    let reference = json!({"schema_version":1,"mark":mark["fact_id"],"funding":funding["fact_id"]});
+
+    for (leg, entry, exit, partial_pnl, final_pnl, funding_after_open) in [
+        ("LONG", "BUY", "SELL", "40", "-20", "-0.124"),
+        ("SHORT", "SELL", "BUY", "-40", "20", "0.124"),
+    ] {
+        let mut components = Components::new(configuration.clone()).unwrap();
+        let mut input = sample["inputs"][4].clone();
+        let initial_time = input["time"].as_u64().unwrap();
+        let fill =
+            |components: &mut Components,
+             input: &Value,
+             id: &str,
+             sequence,
+             side: &str,
+             price: &str,
+             quantity: &str| {
+                let mut original = input.clone();
+                original["input_id"] = json!(format!("fill-{id}"));
+                let mut command = components.command(&original, "TRADE", json!({
+                "schema_version":3,"instrument":instrument,"cluster":"cluster","order":id,
+                "trade":format!("trade-{id}"),"venue_trade":format!("venue-{id}"),
+                "execution":format!("execution-{id}"),"sequence":sequence,"side":side,
+                "position_side":leg,"position_mode":"NETTING","price":price,"quantity":quantity,
+                "fee":"0","rebates":"0","bucket":"SETTLED","terminal_fill":true,
+                "economic_time":input["time"],"broker_record_digest":digest(id.as_bytes())
+            }), 0);
+                command["payload"]["trade_evidence"] =
+                    json!(components.position.trade_input_digest(&command).unwrap());
+                components.position_apply(&command).unwrap()
+            };
+        fill(&mut components, &input, "open", 1u64, entry, "100", "2");
+        let reserve = |components: &mut Components, input: &Value, id: &str, quantity: &str| {
+            let mut original = input.clone();
+            original["input_id"] = json!(format!("reserve-{id}"));
+            let command = components.command(
+                &original,
+                "RESERVE",
+                json!({
+                    "schema_version":1,"instrument":instrument,"cluster":"cluster",
+                    "order":id,"quantity":quantity
+                }),
+                0,
+            );
+            components.position_apply(&command)
+        };
+        input["time"] = json!(initial_time + 1);
+        reserve(&mut components, &input, "partial-close", "1").unwrap();
+        assert!(reserve(&mut components, &input, "overbooked", "2").is_err());
+        reserve(&mut components, &input, "final-close", "1").unwrap();
+        input["time"] = json!(initial_time + 2);
+        let partial = fill(
+            &mut components,
+            &input,
+            "partial-close",
+            2,
+            exit,
+            "120",
+            "1",
+        );
+        assert_eq!(
+            crate::model::dec(&partial["realized_pnl"]).unwrap(),
+            partial_pnl.parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+        input["time"] = json!(initial_time + 3);
+        let final_fill = fill(&mut components, &input, "final-close", 3, exit, "90", "1");
+        assert_eq!(
+            crate::model::dec(&final_fill["realized_pnl"]).unwrap(),
+            final_pnl.parse::<bigdecimal::BigDecimal>().unwrap()
+        );
+        assert_eq!(
+            components.position.cluster("cluster", instrument).unwrap()["quantity"],
+            "0"
+        );
+        let amount = |trades: &[String]| {
+            let effect = components
+                .position
+                .funding_at_trade_prefix(&cut, &reference, trades)
+                .unwrap();
+            crate::model::dec(&effect.record()["amount"]).unwrap()
+        };
+        let expected: bigdecimal::BigDecimal = funding_after_open.parse().unwrap();
+        assert_eq!(amount(&["trade-open".into()]), expected);
+        assert_eq!(
+            amount(&["trade-open".into(), "trade-partial-close".into()]),
+            expected / bigdecimal::BigDecimal::from(2)
+        );
+        assert_eq!(
+            amount(&[
+                "trade-open".into(),
+                "trade-partial-close".into(),
+                "trade-final-close".into()
+            ]),
+            bigdecimal::BigDecimal::from(0)
+        );
+    }
 }
 #[test]
 fn limit_fill_prices_use_the_order_side() {
@@ -808,19 +927,58 @@ fn same_configuration_empty_position_cannot_fund_the_populated_account_and_ledge
     );
 
     let (original_terminal, terminal_fact) = terminal("REJECTED", 3, venue);
-    broker.ingest(&[terminal_fact]).unwrap();
+    broker.ingest(&[terminal_fact.clone()]).unwrap();
+    let mut unresolved = crate::WorkingState::for_run(config.clone(), &pin).unwrap();
+    for input in &inputs[..4] {
+        apply_finite_input(&mut unresolved, input, &broker);
+    }
+    assert_eq!(
+        unresolved
+            .check_original_input(&original_terminal, &cut, &broker, None)
+            .err()
+            .unwrap()
+            .0,
+        "BROKER_TERMINAL_PREFIX_MISMATCH"
+    );
+
     for accepted in [false, true] {
+        let original_ack =
+            onlyalpha_broker::Fact::decode(&inputs[3]["payload"]["broker"]["record"]).unwrap();
+        let original_dispatch = protocol.observed(original_ack.identity()).unwrap();
+        let command = onlyalpha_broker::BrokerCommand::decode(
+            &original_dispatch.intent().record()["command"],
+        )
+        .unwrap();
+        let mut terminal_broker = broker::MemoryBroker::new(
+            original_ack.scope().clone(),
+            &source_binding,
+            &source_hash,
+            512,
+        )
+        .unwrap();
+        terminal_broker.set_connection(onlyalpha_broker::Connection::Ready);
+        terminal_broker.set_health(true, true, true);
         let mut terminal_run = crate::WorkingState::for_run(config.clone(), &pin).unwrap();
         let mut terminal_inputs = inputs[..if accepted { 4 } else { 3 }].to_vec();
         terminal_inputs.push(original_terminal.clone());
         for input in &terminal_inputs {
             if matches!(input["op"].as_str(), Some("MARK" | "ACCEPT" | "TERMINAL")) {
+                if input["op"] == "ACCEPT" {
+                    terminal_broker.ingest(&[original_ack.clone()]).unwrap();
+                } else if input["op"] == "TERMINAL" {
+                    terminal_broker.ingest(&[terminal_fact.clone()]).unwrap();
+                }
                 let evidence = terminal_run
-                    .check_original_input(input, &cut, &broker, None)
+                    .check_original_input(input, &cut, &terminal_broker, None)
                     .unwrap();
                 terminal_run.apply_verified(input, evidence).unwrap();
             } else {
                 terminal_run.apply(input).unwrap();
+                if input["op"] == "ADMIT" {
+                    terminal_broker
+                        .dispatch(&FiniteReader(&terminal_run), &mut Port, &command)
+                        .unwrap();
+                }
             }
         }
         let terminal_result = terminal_run

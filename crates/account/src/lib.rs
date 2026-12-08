@@ -4,6 +4,7 @@ mod model;
 mod reconciliation;
 mod recovery;
 mod reservation;
+mod spot;
 pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest};
 
@@ -22,3 +23,7 @@ pub use onlyalpha_analytics::{
 #[cfg(test)]
 #[path = "tests/extension_tests.rs"]
 mod extension_tests;
+
+#[cfg(test)]
+#[path = "tests/spot_balances.rs"]
+mod spot_balances_tests;

@@ -48,6 +48,7 @@ impl Ledger {
         let cycle = uint(&a["cycle"])?;
         let identity = id(&a["identity"])?.to_owned();
         let realized_exact = analytical(&a["realized_exact"])?;
+        let short = a["position_side"] == "SHORT";
         let new_cycle = cycle != existing.cycle;
         if new_cycle {
             if existing.quantity != Decimal::zero()
@@ -59,7 +60,10 @@ impl Ledger {
             {
                 return Err(err("LEDGER_ALLOCATION_CYCLE"));
             }
-        } else if existing.identity.as_ref() != Some(&identity) || version <= existing.version {
+        } else if existing.identity.as_ref() != Some(&identity)
+            || version <= existing.version
+            || existing.short != short
+        {
             return Err(err("LEDGER_ALLOCATION_VERSION_OR_IDENTITY"));
         }
         let notional = nonnegative(&p["notional"], precision)?;
@@ -74,9 +78,10 @@ impl Ledger {
         let buy = text(&p["side"])? == "BUY";
         let multiplier = positive(&p["multiplier"])?;
         let perpetual = self.funding.is_some();
-        if perpetual && !buy {
-            return Err(err("LEDGER_PERPETUAL_OPEN_ONLY"));
+        if short && !perpetual {
+            return Err(err("LEDGER_ALLOCATION_POSITION_SIDE"));
         }
+        let opening = buy != short;
         let cost_factor = if perpetual {
             multiplier.clone()
         } else {
@@ -87,7 +92,7 @@ impl Ledger {
         } else {
             notional.clone()
         };
-        if buy {
+        if opening {
             if quantity <= existing.quantity
                 || cost <= existing.cost
                 || ((&cost - &existing.cost) * &cost_factor)
@@ -131,23 +136,25 @@ impl Ledger {
             }
             self.cash -= &principal + &fee;
         } else {
+            let price_pnl = &realized_exact - &existing.realized_exact;
+            let released_cost = (&existing.cost - &cost) * &cost_factor;
+            let sale_notional = if short { -price_pnl } else { price_pnl } + released_cost;
             if !p["reservation"].is_null()
                 || quantity >= existing.quantity
                 || cost > existing.cost
                 || new_cycle
-                || &realized_exact - &existing.realized_exact + (&existing.cost - &cost)
-                    <= Decimal::zero()
-                || (&realized_exact - &existing.realized_exact + (&existing.cost - &cost))
+                || sale_notional <= Decimal::zero()
+                || sale_notional
                     .with_scale_round(i64::from(precision), bigdecimal::RoundingMode::HalfEven)
                     != notional
             {
                 return Err(err("LEDGER_SELL_ALLOCATION_RELATION"));
             }
-            self.cash += &notional - &fee;
+            self.cash += if perpetual { &rd } else { &notional } - &fee;
         }
         self.rounding_residual +=
             realized_rounding_delta(perpetual, buy, &(&cost - &existing.cost), &notional, &rd);
-        self.realized += rd;
+        self.realized += &rd;
         self.fees += &fee;
         self.trade_sequence = Some(uint(&p["source_sequence"])?);
         self.economic_version += 1;
@@ -162,7 +169,8 @@ impl Ledger {
         let market = (&quantity * &mark * &multiplier)
             .with_scale_round(i64::from(precision), bigdecimal::RoundingMode::HalfEven);
         let unrealized = if perpetual {
-            (&quantity * &mark - &cost) * &multiplier
+            let price_pnl = (&quantity * &mark - &cost) * &multiplier;
+            if short { -price_pnl } else { price_pnl }
         } else {
             &market - &cost * &cost_factor
         };
@@ -176,6 +184,7 @@ impl Ledger {
             Line {
                 allocation: Allocation {
                     identity: Some(identity),
+                    short,
                     cycle,
                     realized_exact,
                     quantity,
@@ -203,9 +212,18 @@ impl Ledger {
                 sequence,
                 precision,
             );
+        } else if !opening && !rd.is_zero() {
+            self.entry("REALIZED_PNL", rd, true, p, sequence, precision);
+        }
+        if let Some(charges_in_currency) = p.get("spot_fees") {
+            self.fee_entries.push(json!({"fee_instruction":p["fee_instruction"],"trade":p["trade"],
+                "order":p["order"],"charges":formatted(&charges,precision),"rebates":formatted(&rebates,precision),
+                "asset_fees":charges_in_currency,"settlement":p["spot_settlement"]}));
+        } else if fee != Decimal::zero() || charges != Decimal::zero() || rebates != Decimal::zero()
+        {
+            self.fee_entries.push(json!({"fee_instruction":p["fee_instruction"],"trade":p["trade"],"order":p["order"],"charges":formatted(&charges,precision),"rebates":formatted(&rebates,precision)}));
         }
         if fee != Decimal::zero() || charges != Decimal::zero() || rebates != Decimal::zero() {
-            self.fee_entries.push(json!({"fee_instruction":p["fee_instruction"],"trade":p["trade"],"order":p["order"],"charges":formatted(&charges,precision),"rebates":formatted(&rebates,precision)}));
             self.entry("FEE", -fee, true, p, sequence, precision);
         }
         Ok(())

@@ -210,6 +210,7 @@ pub(crate) fn day(v: &Value) -> Result<(), Error> {
 #[derive(Clone)]
 pub(crate) struct Allocation {
     pub identity: Option<String>,
+    pub short: bool,
     pub cycle: u64,
     pub realized_exact: D,
     pub quantity: D,
@@ -222,6 +223,7 @@ impl Allocation {
     pub fn empty() -> Self {
         Self {
             identity: None,
+            short: false,
             cycle: 0,
             realized_exact: D::zero(),
             quantity: D::zero(),
@@ -232,7 +234,11 @@ impl Allocation {
         }
     }
     pub fn record(&self, p: u8) -> Value {
-        json!({"schema_version":1,"quantity":self.quantity.normalized().to_plain_string(),"identity":self.identity,"cycle":self.cycle,"realized_exact":analytical_record(&self.realized_exact,p),"cost":analytical_record(&self.cost,p),"realized":analytical_record(&self.realized,p),"version":self.version})
+        let mut record = json!({"schema_version":1,"quantity":self.quantity.normalized().to_plain_string(),"identity":self.identity,"cycle":self.cycle,"realized_exact":analytical_record(&self.realized_exact,p),"cost":analytical_record(&self.cost,p),"realized":analytical_record(&self.realized,p),"version":self.version});
+        if self.short {
+            record["position_side"] = json!("SHORT");
+        }
+        record
     }
 }
 #[derive(Clone)]
@@ -473,19 +479,22 @@ impl Ledger {
     }
 }
 pub(crate) fn normalize_allocation(v: &Value, p: u8) -> Result<Value, Error> {
-    let mut r = row(
-        v,
-        &[
-            "quantity",
-            "cost",
-            "realized",
-            "version",
-            "identity",
-            "cycle",
-            "realized_exact",
-        ],
-    )?
-    .clone();
+    let mut fields = vec![
+        "quantity",
+        "cost",
+        "realized",
+        "version",
+        "identity",
+        "cycle",
+        "realized_exact",
+    ];
+    if v.get("position_side").is_some() {
+        if v["position_side"] != "SHORT" {
+            return Err(err("LEDGER_ALLOCATION_POSITION_SIDE"));
+        }
+        fields.push("position_side");
+    }
+    let mut r = row(v, &fields)?.clone();
     let q = decimal(&r["quantity"])?;
     let c = analytical(&r["cost"])?;
     if q < D::zero() || c < D::zero() || (q == D::zero() && c != D::zero()) {
@@ -503,6 +512,7 @@ pub(crate) fn normalize_allocation(v: &Value, p: u8) -> Result<Value, Error> {
     let realized = analytical(&r["realized"])?;
     if cycle == 0 {
         if !r["identity"].is_null()
+            || r.get("position_side").is_some()
             || version != 0
             || q != D::zero()
             || c != D::zero()
@@ -634,6 +644,32 @@ pub(crate) fn normalize(op: &str, v: &Value, p: u8) -> Result<Value, Error> {
     if op == "TRADE" && v.get("trade_evidence").is_some() {
         fingerprint(&v["trade_evidence"])?;
         fields.push("trade_evidence");
+    }
+    if op == "TRADE" && v.get("spot_settlement").is_some() {
+        use onlyalpha_domain::{base::OnlyDomainModel, value::OnlyMoney};
+        fingerprint(&v["spot_settlement"])?;
+        let fees = v["spot_fees"]
+            .as_array()
+            .filter(|fees| fees.len() <= 64)
+            .ok_or_else(|| err("LEDGER_SPOT_FEES"))?;
+        let mut assets = std::collections::BTreeSet::new();
+        for fee in fees {
+            if fee.as_object().is_none_or(|fields| fields.len() != 2) {
+                return Err(err("LEDGER_SPOT_FEES"));
+            }
+            let amount = OnlyMoney::from_record(&fee["amount"])?;
+            boolean(&fee["from_credit"])?;
+            if amount.amount().is_zero()
+                || amount.amount().is_negative()
+                || !assets.insert(amount.currency().code().to_owned())
+            {
+                return Err(err("LEDGER_SPOT_FEES"));
+            }
+        }
+        if v.get("trade_evidence").is_some() {
+            return Err(err("LEDGER_SPOT_TRADE_PROFILE"));
+        }
+        fields.extend(["spot_fees", "spot_settlement"]);
     }
     let mut r = row(v, &fields)?.clone();
     for k in ids {

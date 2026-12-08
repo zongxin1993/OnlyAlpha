@@ -181,6 +181,217 @@ fn venue_order_is_visible_only_after_its_first_confirmed_fact() {
 }
 
 #[test]
+fn closure_waits_for_missing_trade_and_replays_exact_originals() {
+    let mut f = Fixture::new();
+    let _issued = f.fresh();
+    let first = f.trade(2, "1", "20.00");
+    let late = f.trade(3, "1", "36.00");
+    let terminal = f.observation(
+        "EXPIRED",
+        4,
+        json!({"order":f.command.order(),"venue":"venue",
+        "reason":"","filled":"2","filled_quote":"56.00"}),
+    );
+    let impossible = f.trade(5, "1", "10.00");
+    f.broker
+        .ingest(&mut f.journal, &[first.clone(), terminal.clone()])
+        .unwrap();
+    let fresh = |fixture: &Fixture| {
+        Broker::recover(fixture.command.scope().clone(), &fixture.journal, 4).unwrap()
+    };
+    let pending = fresh(&f);
+    let error = pending.terminal_closure(terminal.identity()).err().unwrap();
+    assert_eq!(error.to_string(), "BROKER_TERMINAL_PREFIX_UNPROVEN");
+    f.broker.ingest(&mut f.journal, &[late.clone()]).unwrap();
+    let expected = fresh(&f);
+    let closure = expected.terminal_closure(terminal.identity()).unwrap();
+    assert_eq!(closure.trades().len(), 2);
+    assert_eq!(closure.trades()[first.identity()], digest(&first.record()));
+    assert_eq!(closure.trades()[late.identity()], digest(&late.record()));
+    f.broker
+        .ingest(&mut f.journal, &[late, impossible])
+        .unwrap();
+    let changed = fresh(&f);
+    let error = changed.terminal_closure(terminal.identity()).err().unwrap();
+    assert_eq!(error.to_string(), "BROKER_TERMINAL_PREFIX_MISMATCH");
+}
+
+impl Fixture {
+    fn observation(&self, kind: &str, seq: u64, payload: Value) -> Fact {
+        Fact::decode(&json!({
+            "scope":self.command.scope().record(),"session":"stream","update_id":format!("u-{seq}"),
+            "source_sequence":seq,"ts_event":seq,"ts_init":seq,"correlation":"feed","causation":"feed",
+            "quality":[],"kind":kind,"payload":payload,
+        }))
+        .unwrap()
+    }
+
+    fn trade(&self, seq: u64, quantity: &str, price: &str) -> Fact {
+        let at = json!({"schema_version":1,"unix_nanos":seq});
+        let id = |value: String| json!({"schema_version":1,"value":value});
+        let trade_id = format!("trade-{seq}");
+        self.observation(
+            "TRADE",
+            seq,
+            json!({
+                "order":self.command.order(),"fill":{
+                    "schema_version":1,"trade_id":id(trade_id.clone()),"order_id":id(self.command.order().into()),
+                    "price":{"schema_version":1,"value":price,"precision":2},
+                    "quantity":{"schema_version":1,"value":quantity,"precision":0},
+                    "ts_event":at,"ts_init":at,"venue_trade_id":id(trade_id),"venue_order_id":id("venue".into()),
+                    "liquidity_side":"TAKER","external_sequence":seq,"external_event_id":null,"metadata":{},
+                    "reference_price":null
+                }
+            }),
+        )
+    }
+}
+
+#[test]
+fn rejection_requires_explicit_zero_totals_to_close_without_a_venue_order() {
+    for explicit_totals in [false, true] {
+        let mut f = Fixture::new();
+        let _issued = f.fresh();
+        let mut payload =
+            json!({"order":f.command.order(),"venue":null,"reason":"INSUFFICIENT_BALANCE"});
+        if explicit_totals {
+            payload["filled"] = json!("0");
+            payload["filled_quote"] = json!("0.00");
+        }
+        let rejection = Fact::decode(&json!({
+            "scope":f.command.scope().record(),"session":"stream","update_id":"rejected",
+            "source_sequence":2,"ts_event":2,"ts_init":2,"correlation":"feed","causation":"feed",
+            "quality":[],"kind":"REJECTED","payload":payload,
+        }))
+        .unwrap();
+        f.broker
+            .ingest(&mut f.journal, std::slice::from_ref(&rejection))
+            .unwrap();
+        let recovered = Broker::recover(f.command.scope().clone(), &f.journal, 4).unwrap();
+        let result = recovered.terminal_closure(rejection.identity());
+        if explicit_totals {
+            let proof = result.unwrap();
+            assert!(proof.trades().is_empty());
+            assert_eq!(proof.record()["venue"], Value::Null);
+            assert_eq!(proof.record()["filled"], "0");
+            assert_eq!(proof.record()["filled_quote"], "0.00");
+            let accepted = f.observation(
+                "ACCEPTED",
+                3,
+                json!({"order":f.command.order(),"venue":"venue"}),
+            );
+            f.broker.ingest(&mut f.journal, &[accepted]).unwrap();
+            let recovered = Broker::recover(f.command.scope().clone(), &f.journal, 4).unwrap();
+            assert_eq!(
+                recovered
+                    .terminal_closure(rejection.identity())
+                    .unwrap_err()
+                    .to_string(),
+                "BROKER_TERMINAL_PREFIX_MISMATCH"
+            );
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "BROKER_TERMINAL_PREFIX_UNPROVEN"
+            );
+        }
+    }
+}
+
+#[test]
+fn spot_fee_acknowledgment_requires_the_applied_original_trade_receipt() {
+    struct Receipts {
+        transaction: &'static str,
+    }
+    impl RuntimeReader for Receipts {
+        fn ready_intent(&self, _: &BrokerCommand) -> Result<ReadyIntent, Error> {
+            unreachable!()
+        }
+        fn application_receipt(&self, fact: &Fact) -> Result<Option<ApplicationReceipt>, Error> {
+            ApplicationReceipt::new(
+                fact,
+                self.transaction.into(),
+                "b".repeat(64),
+                ApplicationStatus::Applied,
+            )
+            .map(Some)
+        }
+        fn order_view(&self, _: &BrokerCommand) -> Result<Option<OrderView>, Error> {
+            unreachable!()
+        }
+    }
+
+    let mut f = Fixture::new();
+    f.broker = Broker::recover(f.command.scope().clone(), &f.journal, 1).unwrap();
+    f.broker.set_connection(Connection::Ready);
+    f.broker.set_health(true, true, true);
+    let fresh = f.fresh();
+    let checked = f
+        .broker
+        .check_external_dispatch(&f.journal, fresh.observation())
+        .unwrap();
+    let dispatch = f.consume(fresh, checked).unwrap();
+    let evidence = ExternalResultEvidence::new(1, "1".repeat(64), 7).unwrap();
+    f.broker
+        .finish_external_dispatch(
+            &mut f.journal,
+            &dispatch,
+            DispatchResult::Received,
+            &evidence,
+        )
+        .unwrap();
+    let prefix = f.broker.journal_prefix(&f.journal, None).unwrap();
+    let trade = f.trade(2, "1", "20.00");
+    let fee = f.observation("SPOT_FEE", 3, json!({
+        "order":f.command.order(),"venue":"venue","fill_identity":trade.identity(),"spot_fees":[],
+    }));
+    f.broker
+        .ingest(&mut f.journal, &[trade.clone(), fee.clone()])
+        .unwrap();
+    assert!(
+        f.broker
+            .spot_trade_fees(trade.identity())
+            .unwrap()
+            .is_empty()
+    );
+    let correct = Receipts {
+        transaction: "original",
+    };
+    assert_eq!(
+        f.broker
+            .acknowledge(&mut f.journal, &correct, fee.identity())
+            .unwrap_err()
+            .to_string(),
+        "BROKER_APPLICATION_NOT_READY"
+    );
+    f.broker
+        .acknowledge(&mut f.journal, &correct, trade.identity())
+        .unwrap();
+    let incorrect = Receipts {
+        transaction: "unrelated",
+    };
+    assert_eq!(
+        f.broker
+            .acknowledge(&mut f.journal, &incorrect, fee.identity())
+            .unwrap_err()
+            .to_string(),
+        "BROKER_RECEIPT_RELATION"
+    );
+    let mut revived = Broker::recover(f.command.scope().clone(), &f.journal, 1).unwrap();
+    assert_eq!(revived.pending(), &[fee.clone()]);
+    revived
+        .acknowledge(&mut f.journal, &correct, fee.identity())
+        .unwrap();
+    assert!(revived.pending().is_empty());
+    assert!(revived.has_observed(&fee).unwrap());
+    let applied = revived
+        .acknowledged_observation_suffix(&f.journal, &prefix)
+        .unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].0, trade);
+}
+
+#[test]
 fn external_batch_overflow_commits_only_a_verified_prefix_and_blocks_new_submissions() {
     let mut f = Fixture::new();
     let scope = f.command.scope().clone();

@@ -384,7 +384,7 @@ impl EconomicOwner for FiniteSessionOwner {
             || intent.order_type().as_str() != "MARKET"
             || intent.time_in_force().as_str() != "GTC"
             || intent.limit_price().is_some()
-            || intent.quantity() != quantity.value()
+            || intent.quantity() != Some(quantity.value())
         {
             return Err(error("FINITE_INTENT_MISMATCH"));
         }

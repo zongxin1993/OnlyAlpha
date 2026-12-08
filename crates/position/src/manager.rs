@@ -2,7 +2,7 @@ use crate::model::*;
 use bigdecimal::Zero;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
-    value::{OnlyMoney, OnlyPrice},
+    value::{OnlyMoney, OnlyPrice, OnlyQuantity},
 };
 use serde_json::{Value, json};
 use std::{
@@ -38,6 +38,9 @@ impl Manager {
             return Err(err("POSITION_CONFIG_BOUND"));
         }
         let mut shape = config.clone();
+        if config["schema_version"] == 3 {
+            shape["schema_version"] = json!(1);
+        }
         if config["schema_version"] == 2 {
             shape["schema_version"] = json!(1);
             if let Some(t) = shape
@@ -365,6 +368,14 @@ impl Manager {
         match version {
             1 => (),
             2 => fields.push("price_precision"),
+            4 if self.config["schema_version"] == 3 => {
+                fields.extend([
+                    "price_precision",
+                    "base_fee",
+                    "quote_principal",
+                    "settlement_reference",
+                ]);
+            }
             3 if self.config.get("funding_rules").is_some() => fields.extend([
                 "economic_time",
                 "trade_evidence",
@@ -390,14 +401,17 @@ impl Manager {
         };
         let order = id(&r["order"])?;
         let trade = id(&r["trade"])?;
-        if r["position_side"] != "LONG" || r["position_mode"] != "NETTING" {
+        let short = r["position_side"] == "SHORT";
+        if (r["position_side"] != "LONG" && !(version == 3 && short))
+            || r["position_mode"] != "NETTING"
+        {
             return Err(err("POSITION_UNSUPPORTED_MODE"));
         }
         let side = text(&r["side"])?;
         if !matches!(side, "BUY" | "SELL") {
             return Err(err("POSITION_SIDE"));
         }
-        let price = if version == 2 {
+        let price = if matches!(version, 2 | 4) {
             let price = positive(&r["price"])?;
             let precision = u8::try_from(uint(&r["price_precision"])?)
                 .map_err(|_| err("POSITION_PRECISION"))?;
@@ -406,7 +420,27 @@ impl Manager {
         } else {
             spec.price(&r["price"])?
         };
-        let quantity = spec.quantity(&r["quantity"])?;
+        let gross_quantity = spec.quantity(&r["quantity"])?;
+        let gross_notional = &price * &gross_quantity;
+        let quantity = if version == 4 {
+            fingerprint(&r["settlement_reference"])?;
+            let base_fee = nonnegative(&r["base_fee"])?;
+            if positive(&r["quote_principal"])? != gross_notional {
+                return Err(err("POSITION_SPOT_QUOTE_PRINCIPAL"));
+            }
+            let net = if side == "BUY" {
+                gross_quantity - base_fee
+            } else {
+                gross_quantity + base_fee
+            };
+            if net <= Decimal::zero() {
+                return Err(err("POSITION_SPOT_NET_QUANTITY"));
+            }
+            OnlyQuantity::new(net.normalized().to_plain_string().parse()?, spec.qp)?;
+            net
+        } else {
+            gross_quantity
+        };
         let fee = nonnegative(&r["fee"])?;
         OnlyMoney::new(fee.to_string().parse()?, self.currency.clone())?;
         let terminal = boolean(&r["terminal_fill"])?;
@@ -459,7 +493,7 @@ impl Manager {
         let mut account = self.state.accounts.get(&i).cloned();
         let mut realized = Decimal::zero();
         let mut released = Decimal::zero();
-        if side == "BUY" {
+        if (side == "BUY") != short {
             for (b, owner) in [
                 (
                     &mut account,
@@ -490,11 +524,16 @@ impl Manager {
                     if let Some(previous) = b.as_ref() {
                         self.state.history.push(json!({"owner":owner,"snapshot":previous.record(&spec,Decimal::zero(),false)?}));
                     }
-                    *b = Some(Book::new(&owner, cycle, at));
+                    let mut opened = Book::new(&owner, cycle, at);
+                    opened.short = short;
+                    *b = Some(opened);
                 }
                 let b = b.as_mut().ok_or_else(|| err("POSITION_STATE"))?;
+                if b.short != short {
+                    return Err(err("POSITION_NETTING_SIDE_CONFLICT"));
+                }
                 b.qty += &quantity;
-                b.cost += &price * &quantity;
+                b.cost += &gross_notional;
                 if settled {
                     b.settled += &quantity;
                 }
@@ -518,7 +557,9 @@ impl Manager {
                 .reservations
                 .get_mut(&order)
                 .ok_or_else(|| err("POSITION_CLOSE_RESERVATION_REQUIRED"))?;
-            if reservation.cluster != c
+            if a.short != short
+                || b.short != short
+                || reservation.cluster != c
                 || reservation.instrument != i
                 || quantity > reservation.remaining
                 || quantity > a.settled
@@ -527,7 +568,10 @@ impl Manager {
                 return Err(err("POSITION_CLOSE_SCOPE_OR_QUANTITY"));
             }
             released = release_cost(&a.cost, &a.qty, &quantity, spec.qp)?;
-            let exact_delta = (&price * &quantity - &released) * &spec.multiplier;
+            let mut exact_delta = (&gross_notional - &released) * &spec.multiplier;
+            if short {
+                exact_delta = -exact_delta;
+            }
             let target = (&a.realized_exact + &exact_delta).with_scale_round(
                 i64::from(self.currency.precision()),
                 bigdecimal::RoundingMode::HalfEven,
@@ -736,6 +780,7 @@ impl Manager {
                     || b.settled > b.qty
                     || b.cost < Decimal::zero()
                     || (b.qty.is_zero() && !b.cost.is_zero())
+                    || (!b.qty.is_zero() && b.short != a.short)
                 {
                     return Err(err("POSITION_ALLOCATION_INVARIANT"));
                 }

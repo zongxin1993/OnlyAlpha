@@ -18,6 +18,8 @@
 
 Manager::new 接收配置；apply 接收规范订单输入并返回 Outcome，ApplyResult 描述应用结果；get / snapshots / open / recent 查询订单投影，恢复方法见 Manager 实现。Error 与 digest 提供失败表示及规范摘要。
 
+[`Manager::apply`](src/manager.rs) 维护报价币市价买的本金预算和实际成交累计量价，拒绝超过本金预算的成交申请。订单尚有报价币预算时没有可确定的基础币剩余量，`executable_remaining` 返回对应错误。对已有成交且未用尽预算的报价币委托，调用方提交 `FILLED` 终态前须核对 Broker 的场所终态及成交前缀已经完成经济应用。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust

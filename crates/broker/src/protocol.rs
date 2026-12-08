@@ -19,6 +19,9 @@ impl AppendIntent {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record(Value);
+pub(crate) const GENESIS_HEAD: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+const FINITE_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 impl Record {
     pub fn new(intent: &AppendIntent) -> Self {
         Self(intent.value.clone())
@@ -33,6 +36,10 @@ impl Record {
         self.0["hash"].as_str().expect("validated hash")
     }
     pub fn decode(v: &Value) -> Result<Self, Error> {
+        Self::validate(v)?;
+        Ok(Self(v.clone()))
+    }
+    fn validate(v: &Value) -> Result<(), Error> {
         row(
             v,
             &[
@@ -51,8 +58,30 @@ impl Record {
         fp(&v["previous"])?;
         fp(&v["hash"])?;
         bounded(v)?;
-        Ok(Self(v.clone()))
+        Ok(())
     }
+}
+
+fn apply_record(
+    state: &mut State,
+    scope: &Scope,
+    capacity: usize,
+    sequence: u64,
+    previous: &str,
+    record: &Record,
+) -> Result<(), Error> {
+    let value = &record.0;
+    Record::validate(value)?;
+    let mut body = value.clone();
+    body.as_object_mut().expect("validated").remove("hash");
+    if value["sequence"] != sequence
+        || value["scope"] != scope.record()
+        || value["previous"] != previous
+        || value["hash"] != digest(&body)
+    {
+        return Err(err("BROKER_JOURNAL_CHAIN"));
+    }
+    apply(state, scope, &value["event"], capacity, sequence)
 }
 /// A serialized, scoped owning journal. Append is atomic, contiguous, immutable and queryable.
 /// Drivers must retain the exact record and reject changed payloads/sequence aliases. Err may
@@ -116,6 +145,7 @@ struct Entry {
 struct JournalObservation {
     first: Arc<Fact>,
     external: Option<Arc<ExternalFactEvidence>>,
+    trade_receipt: Option<Arc<ApplicationReceipt>>,
 }
 
 /// The exact owning observation prefix entries checked before publishing venue facts.
@@ -168,7 +198,64 @@ struct State {
     order_venues: BTreeMap<String, (String, u64)>,
     trades: BTreeMap<String, String>,
     conflict: bool,
+    unscoped_conflict: bool,
+    conflicted_orders: std::collections::BTreeSet<String>,
+    conflicted_identities: std::collections::BTreeSet<String>,
+    ambiguous_orders: std::collections::BTreeSet<String>,
 }
+impl State {
+    fn order_conflict(&self, order: Option<&str>) -> bool {
+        self.unscoped_conflict || order.is_some_and(|order| self.conflicted_orders.contains(order))
+    }
+    fn observation_conflict(&self, identity: &str, order: Option<&str>) -> bool {
+        self.unscoped_conflict
+            || self.conflicted_identities.contains(identity)
+            || order.is_some_and(|order| self.ambiguous_orders.contains(order))
+    }
+}
+
+#[derive(Default)]
+struct PendingCounts {
+    economic: usize,
+    spot_fee: usize,
+}
+impl PendingCounts {
+    fn new(facts: &[Fact]) -> Self {
+        let mut counts = Self::default();
+        for fact in facts {
+            *counts.slot(fact) += 1;
+        }
+        counts
+    }
+
+    fn slot(&mut self, fact: &Fact) -> &mut usize {
+        if fact.value["kind"] == "SPOT_FEE" {
+            &mut self.spot_fee
+        } else {
+            &mut self.economic
+        }
+    }
+
+    fn try_add(&mut self, fact: &Fact, capacity: usize) -> bool {
+        let pending = self.slot(fact);
+        if *pending == capacity {
+            return false;
+        }
+        *pending += 1;
+        true
+    }
+}
+
+fn order_binding_venue(fact: &Fact) -> Option<&str> {
+    let payload = &fact.value["payload"];
+    match fact.value["kind"].as_str() {
+        Some("TRADE") => payload["fill"]["venue_order_id"]["value"].as_str(),
+        // A supplemental fee's venue is an association to verify against its fill.
+        Some("SPOT_FEE") => None,
+        _ => payload["venue"].as_str(),
+    }
+}
+
 fn add_facts(
     state: &mut State,
     scope: &Scope,
@@ -177,26 +264,16 @@ fn add_facts(
     sequence: u64,
     external: Option<Arc<ExternalFactEvidence>>,
 ) -> Result<(), Error> {
+    let mut pending = PendingCounts::new(&state.pending);
     for f in facts {
         if f.scope() != *scope {
             return Err(err("BROKER_FACT_SCOPE"));
         }
+        if observation_conflict(state, f).is_some() {
+            return Err(err("BROKER_FACT_CONFLICT"));
+        }
         if let Some(order) = f.order() {
-            let p = &f.value["payload"];
-            let venue = if f.value["kind"] == "TRADE" {
-                p["fill"]["venue_order_id"]["value"].as_str()
-            } else {
-                p["venue"].as_str()
-            };
-            if let Some(venue) = venue {
-                if state.venues.get(venue).is_some_and(|old| old != order)
-                    || state
-                        .order_venues
-                        .get(order)
-                        .is_some_and(|(old, _)| old != venue)
-                {
-                    return Err(err("BROKER_FACT_CONFLICT"));
-                }
+            if let Some(venue) = order_binding_venue(f) {
                 state.venues.insert(venue.into(), order.into());
                 state
                     .order_venues
@@ -204,24 +281,19 @@ fn add_facts(
                     .or_insert_with(|| (venue.into(), sequence));
             }
             if f.value["kind"] == "TRADE" {
+                let fill = &f.value["payload"]["fill"];
                 for (field, prefix) in [("trade_id", "TRADE"), ("venue_trade_id", "VENUE_TRADE")] {
-                    if let Some(trade) = p["fill"][field]["value"].as_str() {
+                    if let Some(trade) = fill[field]["value"].as_str() {
                         let key = format!("{prefix}:{trade}");
-                        if state.trades.get(&key).is_some_and(|old| old != order) {
-                            return Err(err("BROKER_FACT_CONFLICT"));
-                        }
                         state.trades.insert(key, order.into());
                     }
                 }
             }
         }
-        if let Some(fp) = state.seen.get(f.identity()) {
-            if fp.first.fingerprint() != f.fingerprint() {
-                return Err(err("BROKER_FACT_CONFLICT"));
-            }
+        if state.seen.contains_key(f.identity()) {
             continue;
         }
-        if state.pending.len() == capacity {
+        if !pending.try_add(f, capacity) {
             return Err(err("BROKER_INBOUND_OVERFLOW"));
         }
         state.seen.insert(
@@ -229,12 +301,182 @@ fn add_facts(
             JournalObservation {
                 first: Arc::new(f.clone()),
                 external: external.clone(),
+                trade_receipt: None,
             },
         );
         state.pending.push(f.clone());
     }
     Ok(())
 }
+
+enum ObservationConflict<'a> {
+    Identity(Option<&'a str>),
+    OrderBinding(&'a str),
+}
+
+fn observation_conflict<'a>(state: &'a State, fact: &'a Fact) -> Option<ObservationConflict<'a>> {
+    if let Some(previous) = state.seen.get(fact.identity()) {
+        if previous.first.fingerprint() != fact.fingerprint() {
+            return Some(ObservationConflict::Identity(previous.first.order()));
+        }
+    }
+    let order = fact.order()?;
+    if let Some(venue) = order_binding_venue(fact) {
+        if let Some(previous) = state
+            .venues
+            .get(venue)
+            .filter(|previous| previous.as_str() != order)
+        {
+            return Some(ObservationConflict::OrderBinding(previous));
+        }
+        if state
+            .order_venues
+            .get(order)
+            .is_some_and(|(old, _)| old != venue)
+        {
+            return Some(ObservationConflict::OrderBinding(order));
+        }
+    }
+    if fact.value["kind"] == "TRADE" {
+        let fill = &fact.value["payload"]["fill"];
+        for (field, label) in [("trade_id", "TRADE"), ("venue_trade_id", "VENUE_TRADE")] {
+            if let Some(identity) = fill[field]["value"].as_str()
+                && let Some(previous) = state
+                    .trades
+                    .get(&format!("{label}:{identity}"))
+                    .filter(|previous| previous.as_str() != order)
+            {
+                return Some(ObservationConflict::OrderBinding(previous));
+            }
+        }
+    }
+    None
+}
+
+fn record_conflict(
+    state: &mut State,
+    scope: &Scope,
+    event: &Value,
+    sequence: u64,
+) -> Result<(), Error> {
+    let Some(attempt) = event.get("attempt") else {
+        row(event, &["kind"])?;
+        state.unscoped_conflict = true;
+        state.conflict = true;
+        return Ok(());
+    };
+    row(event, &["kind", "attempt"])?;
+    let facts = match attempt["kind"].as_str() {
+        Some("INGRESS") => &attempt["facts"],
+        Some("DISCOVERY") => &attempt["discovery"]["facts"],
+        _ => return Err(err("BROKER_CONFLICT_PROOF")),
+    }
+    .as_array()
+    .ok_or_else(|| err("BROKER_FACTS"))?
+    .iter()
+    .map(Fact::decode)
+    .collect::<Result<Vec<_>, _>>()?;
+    let mut candidate = state.clone();
+    if !apply(&mut candidate, scope, attempt, usize::MAX, sequence)
+        .is_err_and(|error| error.to_string() == "BROKER_FACT_CONFLICT")
+    {
+        return Err(err("BROKER_CONFLICT_PROOF"));
+    }
+    let mut trial = state.clone();
+    let mut located = false;
+    for fact in &facts {
+        if let Some(conflict) = observation_conflict(&trial, fact) {
+            located = true;
+            match (fact.order(), conflict) {
+                (Some(order), ObservationConflict::Identity(Some(previous))) => {
+                    state.conflicted_orders.insert(order.into());
+                    state.conflicted_orders.insert(previous.into());
+                    state.conflicted_identities.insert(fact.identity().into());
+                }
+                (Some(order), ObservationConflict::OrderBinding(previous)) => {
+                    for implicated in [order, previous] {
+                        state.conflicted_orders.insert(implicated.into());
+                        state.ambiguous_orders.insert(implicated.into());
+                    }
+                }
+                _ => state.unscoped_conflict = true,
+            }
+        } else {
+            add_facts(
+                &mut trial,
+                scope,
+                std::slice::from_ref(fact),
+                usize::MAX,
+                sequence,
+                None,
+            )?;
+        }
+    }
+    state.unscoped_conflict |= !located;
+    state.conflict = true;
+    Ok(())
+}
+
+fn same_application(a: &ApplicationReceipt, b: &ApplicationReceipt) -> bool {
+    a.transaction == b.transaction && a.payload_hash == b.payload_hash
+}
+
+fn check_spot_fee_application(
+    state: &State,
+    fact: &Fact,
+    receipt: &ApplicationReceipt,
+) -> Result<(), Error> {
+    let fee = &fact.value["payload"];
+    let trade = state
+        .seen
+        .get(id(&fee["fill_identity"])?)
+        .ok_or_else(|| err("BROKER_APPLICATION_NOT_READY"))?;
+    let proof = trade
+        .trade_receipt
+        .as_ref()
+        .ok_or_else(|| err("BROKER_APPLICATION_NOT_READY"))?;
+    let raw = &trade.first.value["payload"];
+    if !same_application(proof, receipt)
+        || raw["order"] != fee["order"]
+        || raw["fill"]["venue_order_id"]["value"] != fee["venue"]
+        || raw
+            .get("spot_fees")
+            .is_some_and(|fees| fees != &fee["spot_fees"])
+        || fact.value["quality"] != json!([])
+        || trade.first.value["quality"] != json!([])
+    {
+        return Err(err("BROKER_RECEIPT_RELATION"));
+    }
+    Ok(())
+}
+
+fn record_application(state: &mut State, receipt: ApplicationReceipt) -> Result<(), Error> {
+    let original = state
+        .seen
+        .get(&receipt.identity)
+        .ok_or_else(|| err("BROKER_RECEIPT_RELATION"))?;
+    if !receipt.matches(&original.first) {
+        return Err(err("BROKER_RECEIPT_RELATION"));
+    }
+    match original.first.value["kind"].as_str() {
+        Some("TRADE") => {
+            let original = state.seen.get_mut(&receipt.identity).expect("seen receipt");
+            if let Some(previous) = &original.trade_receipt {
+                if !same_application(previous, &receipt) {
+                    return Err(err("BROKER_RECEIPT_RELATION"));
+                }
+            } else {
+                original.trade_receipt = Some(Arc::new(receipt));
+            }
+        }
+        Some("SPOT_FEE") => {
+            check_spot_fee_application(state, &original.first, &receipt)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn apply(
     state: &mut State,
     scope: &Scope,
@@ -250,12 +492,19 @@ fn apply(
                     row(event, &["kind", "intent", "installation"])?;
                     Some(ExternalDispatchBinding::decode(binding)?)
                 }
+                None if event.get("admitted_at").is_some() => {
+                    row(event, &["kind", "intent", "admitted_at"])?;
+                    if scope.record()["runtime_kind"] != "BACKTEST" {
+                        return Err(err("FINITE_BACKTEST_REQUIRED"));
+                    }
+                    None
+                }
                 None => {
                     row(event, &["kind", "intent"])?;
                     None
                 }
             };
-            let i = ReadyIntent::decode(&event["intent"])?;
+            let i = decode_intent_event(event)?;
             let c = i.command.clone();
             if c.scope() != scope || state.commands.contains_key(c.id()) {
                 return Err(err("BROKER_INTENT_CONFLICT"));
@@ -468,6 +717,19 @@ fn apply(
                         .collect::<Vec<_>>();
                     e.state = CommandState::Resolved;
                     e.resolution_evidence = external;
+                    // Discovery can return fee evidence before its trade. Record
+                    // the applied trade receipts first to validate that relation.
+                    for supplemental in [false, true] {
+                        for receipt in &receipts {
+                            let original = state
+                                .seen
+                                .get(&receipt.identity)
+                                .ok_or_else(|| err("BROKER_RECEIPT_RELATION"))?;
+                            if (original.first.value["kind"] == "SPOT_FEE") == supplemental {
+                                record_application(state, receipt.clone())?;
+                            }
+                        }
+                    }
                     state
                         .pending
                         .retain(|f| !identities.iter().any(|id| id == f.identity()));
@@ -494,19 +756,14 @@ fn apply(
         "ACK" => {
             row(event, &["kind", "receipt"])?;
             let r = ApplicationReceipt::decode(&event["receipt"])?;
-            let f = state
-                .pending
-                .iter()
-                .find(|f| f.identity() == r.identity)
-                .ok_or_else(|| err("BROKER_PENDING_MISSING"))?;
-            if !r.matches(f) {
-                return Err(err("BROKER_RECEIPT_RELATION"));
+            if !state.pending.iter().any(|f| f.identity() == r.identity) {
+                return Err(err("BROKER_PENDING_MISSING"));
             }
             state.pending.retain(|f| f.identity() != r.identity);
+            record_application(state, r)?;
         }
         "CONFLICT" => {
-            row(event, &["kind"])?;
-            state.conflict = true;
+            record_conflict(state, scope, event, sequence)?;
         }
         _ => return Err(err("BROKER_EVENT_KIND")),
     }
@@ -551,27 +808,17 @@ impl Broker {
             return Err(err("BROKER_HISTORY_REWRITTEN"));
         }
         let mut state = State::default();
-        let mut previous = "0".repeat(64);
-        for (n, r) in records.iter().enumerate() {
-            let v = &r.0;
-            Record::decode(v)?;
-            let mut body = v.clone();
-            body.as_object_mut().expect("object").remove("hash");
-            if v["sequence"] != (n + 1) as u64
-                || v["scope"] != self.scope.record()
-                || v["previous"] != previous
-                || v["hash"] != digest(&body)
-            {
-                return Err(err("BROKER_JOURNAL_CHAIN"));
-            }
-            apply(
+        let mut previous = GENESIS_HEAD;
+        for (n, record) in records.iter().enumerate() {
+            apply_record(
                 &mut state,
                 &self.scope,
-                &v["event"],
                 self.capacity,
-                r.sequence(),
+                (n + 1) as u64,
+                previous,
+                record,
             )?;
-            previous = text(&v["hash"])?.into();
+            previous = record.fingerprint();
         }
         self.state = state;
         self.history = records;
@@ -615,7 +862,7 @@ impl Broker {
             let bytes = self
                 .retained_bytes
                 .checked_add(onlyalpha_json::compact_len(&v))
-                .filter(|n| *n <= 128 * 1024 * 1024)
+                .filter(|n| *n <= FINITE_MEMORY_LIMIT)
                 .ok_or_else(|| err("BROKER_MEMORY_BUDGET"))?;
             self.history
                 .try_reserve(1)
@@ -719,7 +966,10 @@ impl Broker {
         if fact.scope() != self.scope {
             return Err(err("BROKER_FACT_SCOPE"));
         }
-        if self.state.conflict {
+        if self
+            .state
+            .observation_conflict(fact.identity(), fact.order())
+        {
             return Err(err("BROKER_FACT_CONFLICT"));
         }
         match self.state.seen.get(fact.identity()) {
@@ -825,11 +1075,10 @@ impl Broker {
         }
         let intent = runtime.ready_intent(command)?;
         if intent.command != *command
-            || self
-                .state
-                .commands
-                .get(command.id())
-                .is_some_and(|e| e.intent.record() != intent.record())
+            || self.state.commands.get(command.id()).is_some_and(|e| {
+                e.intent.record() != intent.record()
+                    || (self.finite && e.intent.admitted_at() != intent.admitted_at())
+            })
         {
             return Err(err("BROKER_RUNTIME_INTENT_RELATION"));
         }
@@ -838,6 +1087,11 @@ impl Broker {
             let mut event = json!({"kind":"INTENT","intent":intent.record()});
             if let Some(binding) = binding {
                 event["installation"] = binding.record();
+            } else if self.finite {
+                event["admitted_at"] = intent
+                    .admitted_at()
+                    .ok_or_else(|| err("BROKER_FINITE_REPLAY_INTENT"))?
+                    .clone();
             }
             self.append(j, event)?;
         }
@@ -1074,9 +1328,10 @@ impl Broker {
 
     /// Read ACKs after an exact owning prefix, in the order they were committed.
     ///
-    /// Only ingress and ACK records may follow the prefix. Each ACK is paired
-    /// with the original occurrence from verified Broker state, including when
-    /// that occurrence precedes the prefix or was later retransmitted.
+    /// Only ingress and ACK records may follow the prefix. Each economic ACK is
+    /// paired with its first observation, including when it precedes the prefix.
+    /// Acknowledged spot fee evidence stays in the source journal and shares the
+    /// trade's application, so it does not produce a second economic occurrence.
     pub fn acknowledged_observation_suffix(
         &mut self,
         journal: &impl Journal,
@@ -1116,7 +1371,9 @@ impl Broker {
                     if !receipt.matches(&original.first) {
                         return Err(err("BROKER_RECEIPT_RELATION"));
                     }
-                    acknowledged.push((original.first.as_ref().clone(), receipt));
+                    if original.first.value["kind"] != "SPOT_FEE" {
+                        acknowledged.push((original.first.as_ref().clone(), receipt));
+                    }
                 }
                 _ => return Err(err("BROKER_RECOVERY_SUFFIX_EVENT")),
             }
@@ -1133,7 +1390,7 @@ impl Broker {
         if !self.contains_prefix(prefix) {
             return Err(err("BROKER_JOURNAL_PREFIX"));
         }
-        if self.state.conflict {
+        if self.has_order_conflict(order) {
             return Err(err("BROKER_FACT_CONFLICT"));
         }
         Ok(self
@@ -1266,11 +1523,22 @@ impl Broker {
             None,
         ) {
             if error.to_string() == "BROKER_FACT_CONFLICT" {
-                self.append(j, json!({"kind":"CONFLICT"}))?;
+                self.append(
+                    j,
+                    json!({"kind":"CONFLICT","attempt":{
+                        "kind":"INGRESS","facts":facts.iter().map(Fact::record).collect::<Vec<_>>(),
+                        "observations":observations.record()
+                    }}),
+                )?;
             }
             return Err(error);
         }
-        let end = self.capacity.min(candidate.pending.len());
+        let mut pending = PendingCounts::new(&self.state.pending);
+        let end = first
+            + candidate.pending[first..]
+                .iter()
+                .take_while(|fact| pending.try_add(fact, self.capacity))
+                .count();
         if end > first {
             self.ingest_external(j, &candidate.pending[first..end], observations)?;
         }
@@ -1288,9 +1556,9 @@ impl Broker {
         if let Some(observations) = observations {
             event["observations"] = observations.record();
         }
-        match self.append(j, event) {
+        match self.append(j, event.clone()) {
             Err(e) if e.to_string() == "BROKER_FACT_CONFLICT" => {
-                self.append(j, json!({"kind":"CONFLICT"}))?;
+                self.append(j, json!({"kind":"CONFLICT","attempt":event}))?;
                 Err(e)
             }
             result => {
@@ -1336,6 +1604,7 @@ impl Broker {
             .iter()
             .find(|f| f.identity() == identity)
             .ok_or_else(|| err("BROKER_PENDING_MISSING"))?;
+        self.validate_spot_fee_receipt_source(f)?;
         let r = runtime
             .application_receipt(f)?
             .ok_or_else(|| err("BROKER_APPLICATION_NOT_READY"))?;
@@ -1417,12 +1686,12 @@ impl Broker {
         if let Some(observations) = observations {
             event["observations"] = observations.record();
         }
-        let result = self.append(j, event);
+        let result = self.append(j, event.clone());
         if result
             .as_ref()
             .is_err_and(|e| e.to_string() == "BROKER_FACT_CONFLICT")
         {
-            self.append(j, json!({"kind":"CONFLICT"}))?;
+            self.append(j, json!({"kind":"CONFLICT","attempt":event}))?;
         }
         result
     }
@@ -1479,6 +1748,7 @@ impl Broker {
             let f = self
                 .confirmed_occurrence(discovered)?
                 .ok_or_else(|| err("BROKER_ORIGINAL_OBSERVATION_MISSING"))?;
+            self.validate_spot_fee_receipt_source(f)?;
             let receipt = runtime
                 .application_receipt(f)?
                 .ok_or_else(|| err("BROKER_APPLICATION_NOT_READY"))?;
@@ -1507,6 +1777,23 @@ pub struct ObservedFact {
     intent: ReadyIntent,
     source: Value,
 }
+
+/// Proof that the observed terminal cumulative totals account for every original
+/// positive fill. The Runtime still verifies that each named fill was applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalClosure {
+    record: Value,
+    trades: BTreeMap<String, String>,
+}
+impl TerminalClosure {
+    pub fn record(&self) -> &Value {
+        &self.record
+    }
+
+    pub fn trades(&self) -> &BTreeMap<String, String> {
+        &self.trades
+    }
+}
 impl ObservedFact {
     pub fn source(&self) -> &Value {
         &self.source
@@ -1519,9 +1806,26 @@ impl ObservedFact {
     }
 }
 impl Broker {
+    pub fn has_order_conflict(&self, order: &str) -> bool {
+        self.state.order_conflict(Some(order))
+    }
+
+    /// Conflicting original observations are retained separately from the
+    /// accepted prefix and are never yielded as economically applied facts.
+    pub fn conflict_records(&self) -> impl Iterator<Item = &Record> {
+        self.history
+            .iter()
+            .filter(|record| record.0["event"]["kind"] == "CONFLICT")
+    }
+
     /// 返回此 Journal 中第一条原观察的完整内容，并验证同订单的原命令先已派发。
     pub fn observed(&self, identity: &str) -> Result<ObservedFact, Error> {
-        if self.state.conflict {
+        let order = self
+            .state
+            .seen
+            .get(identity)
+            .and_then(|original| original.first.order());
+        if self.state.observation_conflict(identity, order) {
             return Err(err("BROKER_FACT_CONFLICT"));
         }
         let mut dispatched = std::collections::BTreeSet::new();
@@ -1596,6 +1900,175 @@ impl Broker {
             .map(|k| self.observed(k))
             .collect()
     }
+
+    /// Read cumulative terminal totals from the original observation and compare
+    /// them with the complete set of observed fills for its dispatched order.
+    pub fn terminal_closure(&self, identity: &str) -> Result<TerminalClosure, Error> {
+        let proven = self.observed(identity)?;
+        let original = &proven.fact.value;
+        let terminal = &original["payload"];
+        if !matches!(
+            original["kind"].as_str(),
+            Some("FILLED" | "CANCELLED" | "EXPIRED" | "REJECTED")
+        ) || terminal["filled"].is_null()
+            || !original["quality"].as_array().is_some_and(Vec::is_empty)
+        {
+            return Err(err("BROKER_TERMINAL_PREFIX_UNPROVEN"));
+        }
+        let order = proven.intent.command.order();
+        if self.has_order_conflict(order) {
+            return Err(err("BROKER_FACT_CONFLICT"));
+        }
+        let venue = &terminal["venue"];
+        let cutoff = integer(&original["ts_event"], false)?;
+        let expected_base = decimal(&terminal["filled"])?;
+        let expected_quote = decimal(&terminal["filled_quote"])?;
+        let mismatch = || err("BROKER_TERMINAL_PREFIX_MISMATCH");
+        if self
+            .state
+            .order_venues
+            .get(order)
+            .is_some_and(|(known, _)| venue.as_str() != Some(known.as_str()))
+        {
+            return Err(mismatch());
+        }
+        let request = proven
+            .intent
+            .command
+            .submit_request()
+            .ok_or_else(mismatch)?;
+        if request.quantity().is_some() && original["kind"] == "FILLED" {
+            return Err(mismatch());
+        }
+        let submitted = &proven.intent.command.value["request"];
+        if (request.quantity().is_some()
+            && expected_base > decimal(&submitted["quantity"]["value"])?)
+            || (request.quote_budget().is_some()
+                && expected_quote > decimal(&submitted["quote_budget"]["amount"])?)
+        {
+            return Err(mismatch());
+        }
+        let mut filled_base = bigdecimal::BigDecimal::from(0);
+        let mut filled_quote = bigdecimal::BigDecimal::from(0);
+        let mut trades = BTreeMap::new();
+        for observation in self.state.seen.values() {
+            let fact = &observation.first;
+            if fact.order() != Some(order) {
+                continue;
+            }
+            if matches!(
+                fact.value["kind"].as_str(),
+                Some("FILLED" | "CANCELLED" | "EXPIRED" | "REJECTED")
+            ) && identity != fact.identity()
+            {
+                return Err(mismatch());
+            }
+            if fact.value["kind"] != "TRADE" {
+                continue;
+            }
+            let trade = self.observed(fact.identity())?;
+            let raw = &trade.fact.value;
+            let fill = &raw["payload"]["fill"];
+            if trade.intent.command != proven.intent.command
+                || &fill["venue_order_id"]["value"] != venue
+                || integer(&raw["ts_event"], false)? > cutoff
+                || !raw["quality"].as_array().is_some_and(Vec::is_empty)
+                || fill["quantity"]["precision"].as_u64()
+                    != Some(u64::from(request.fill_quantity_precision()))
+            {
+                return Err(mismatch());
+            }
+            let quantity = decimal(&fill["quantity"]["value"])?;
+            filled_quote += decimal(&fill["price"]["value"])? * &quantity;
+            filled_base += quantity;
+            if filled_base > expected_base || filled_quote > expected_quote {
+                return Err(mismatch());
+            }
+            trades.insert(fact.identity().into(), digest(raw));
+        }
+        if filled_base != expected_base || filled_quote != expected_quote {
+            return Err(err("BROKER_TERMINAL_PREFIX_UNPROVEN"));
+        }
+        Ok(TerminalClosure {
+            record: json!({"schema_version":1,"identity":identity,"fingerprint":proven.fact.fingerprint(),
+                "scope":original["scope"],"order":order,"venue":venue,"kind":original["kind"],
+                "filled":terminal["filled"],"filled_quote":terminal["filled_quote"],
+                "source":proven.source}),
+            trades,
+        })
+    }
+
+    /// Read fee evidence from the owning journal. Explicit zero is an empty
+    /// list. An absent list leaves the original fill available for reconciliation.
+    pub fn spot_trade_fees(&self, fill_identity: &str) -> Result<Vec<Value>, Error> {
+        self.spot_trade_fees_at(fill_identity, u64::MAX)
+    }
+
+    /// Read the fee evidence available at the economic application time.
+    pub fn spot_trade_fees_at(
+        &self,
+        fill_identity: &str,
+        visible_ns: u64,
+    ) -> Result<Vec<Value>, Error> {
+        let trade = self.observed(fill_identity)?;
+        let visible = bigdecimal::num_bigint::BigInt::from(visible_ns);
+        if trade.fact.value["kind"] != "TRADE"
+            || integer(&trade.fact.value["ts_init"], false)? > visible
+            || !trade.fact.value["quality"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            return Err(err("BROKER_SPOT_FEE_FILL"));
+        }
+        let payload = &trade.fact.value["payload"];
+        let order = trade.intent.command.order();
+        let mut fees = payload.get("spot_fees");
+        for observation in self.state.seen.values() {
+            let fact = &observation.first;
+            let record = &fact.value;
+            let supplemental = &record["payload"];
+            if record["kind"] != "SPOT_FEE"
+                || supplemental["fill_identity"] != fill_identity
+                || integer(&record["ts_init"], false)? > visible
+            {
+                continue;
+            }
+            let related = self.observed(fact.identity())?;
+            if related.intent.command != trade.intent.command
+                || fact.order() != Some(order)
+                || supplemental["venue"] != payload["fill"]["venue_order_id"]["value"]
+                || !record["quality"].as_array().is_some_and(Vec::is_empty)
+                || fees.is_some_and(|first| first != &supplemental["spot_fees"])
+            {
+                return Err(err("BROKER_SPOT_FEE_CONFLICT"));
+            }
+            fees = supplemental.get("spot_fees");
+        }
+        fees.and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| err("BROKER_SPOT_FEE_UNPROVEN"))
+    }
+
+    /// Check a supplemental fee against the original trade receipt already
+    /// confirmed in this journal prefix, without appending a fee ACK.
+    pub fn check_spot_fee_application(
+        &self,
+        fact: &Fact,
+        receipt: &ApplicationReceipt,
+    ) -> Result<(), Error> {
+        if fact.value["kind"] != "SPOT_FEE" || !receipt.matches(fact) || !self.has_observed(fact)? {
+            return Err(err("BROKER_RECEIPT_RELATION"));
+        }
+        self.validate_spot_fee_receipt_source(fact)?;
+        check_spot_fee_application(&self.state, fact, receipt)
+    }
+
+    fn validate_spot_fee_receipt_source(&self, fact: &Fact) -> Result<(), Error> {
+        if fact.value["kind"] == "SPOT_FEE" {
+            self.spot_trade_fees(id(&fact.value["payload"]["fill_identity"])?)?;
+        }
+        Ok(())
+    }
 }
 
 impl Broker {
@@ -1636,4 +2109,104 @@ impl Broker {
     pub(crate) fn into_finite_records(self) -> Vec<Record> {
         self.history
     }
+    pub(crate) fn finite_records(&self) -> &[Record] {
+        &self.history
+    }
+    pub(crate) fn pending_capacity(&self) -> usize {
+        self.capacity
+    }
+    pub(crate) fn scope_record(&self) -> Value {
+        self.scope.record()
+    }
+    pub(crate) fn finite_head(&self) -> (u64, &str) {
+        (
+            self.history.len() as u64,
+            self.history
+                .last()
+                .map_or(GENESIS_HEAD, Record::fingerprint),
+        )
+    }
+    pub(crate) fn verify_finite_intents(
+        &self,
+        runtime: &impl FiniteRuntimeReader,
+    ) -> Result<(), Error> {
+        for record in &self.history {
+            let event = &record.0["event"];
+            if event["kind"] == "INTENT" {
+                verify_finite_intent(event, runtime)?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn replay_finite_record(
+        &mut self,
+        record: Record,
+        runtime: &impl FiniteRuntimeReader,
+    ) -> Result<(), Error> {
+        let event = &record.0["event"];
+        match event["kind"].as_str() {
+            Some("INTENT") => verify_finite_intent(event, runtime)?,
+            Some("ACK") => {
+                let required = ApplicationReceipt::decode(&event["receipt"])?;
+                let original = self
+                    .state
+                    .seen
+                    .get(&required.identity)
+                    .ok_or_else(|| err("BROKER_RECEIPT_RELATION"))?;
+                self.validate_spot_fee_receipt_source(&original.first)?;
+                if runtime.simulation_receipt(&original.first)?.as_ref() != Some(&required) {
+                    return Err(err("BROKER_FINITE_REPLAY_RECEIPT"));
+                }
+            }
+            Some("DISPATCHED" | "RESULT" | "INGRESS")
+                if event.get("installation").is_none() && event.get("observations").is_none() => {}
+            Some("CONFLICT")
+                if event.get("attempt").is_none_or(|attempt| {
+                    attempt["kind"] == "INGRESS" && attempt.get("observations").is_none()
+                }) => {}
+            _ => return Err(err("BROKER_FINITE_REPLAY_EVENT")),
+        }
+        let next_bytes = self
+            .retained_bytes
+            .checked_add(onlyalpha_json::compact_len(&record.0))
+            .filter(|bytes| *bytes <= FINITE_MEMORY_LIMIT)
+            .ok_or_else(|| err("BROKER_MEMORY_BUDGET"))?;
+        self.history
+            .try_reserve(1)
+            .map_err(|_| err("BROKER_MEMORY_BUDGET"))?;
+        let previous = self
+            .history
+            .last()
+            .map_or(GENESIS_HEAD, Record::fingerprint);
+        apply_record(
+            &mut self.state,
+            &self.scope,
+            self.capacity,
+            self.history.len() as u64 + 1,
+            previous,
+            &record,
+        )?;
+        self.history.push(record);
+        self.retained_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+fn decode_intent_event(event: &Value) -> Result<ReadyIntent, Error> {
+    let intent = ReadyIntent::decode(&event["intent"])?;
+    if let Some(at) = event.get("admitted_at") {
+        intent.at_admission(at)
+    } else {
+        Ok(intent)
+    }
+}
+
+fn verify_finite_intent(event: &Value, runtime: &impl FiniteRuntimeReader) -> Result<(), Error> {
+    row(event, &["kind", "intent", "admitted_at"])?;
+    let original = decode_intent_event(event)?;
+    let receipt = runtime.simulation_replay_intent(&original.command)?.0;
+    if original != receipt {
+        return Err(err("BROKER_FINITE_REPLAY_INTENT"));
+    }
+    Ok(())
 }

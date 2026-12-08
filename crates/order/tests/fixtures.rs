@@ -105,7 +105,7 @@ fn native_zero_fee_contract(
     .unwrap();
     let amount = order.price().as_ref().map_or_else(
         || "0".parse().unwrap(),
-        |price| only_multiply(price.value(), order.quantity().value()).unwrap(),
+        |price| only_multiply(price.value(), order.quantity().as_ref().unwrap().value()).unwrap(),
     );
     let principal = OnlyMoney::new(
         only_quantize(&amount, &"0.01".parse().unwrap()).unwrap(),
@@ -133,7 +133,9 @@ fn request(ordinal: u64, side: OnlyOrderSide, price: &str) -> OnlyOrderRequest {
         instrument_id: "600000.XSHG".parse().unwrap(),
         side,
         order_type: OnlyOrderType::Limit,
-        quantity: OnlyQuantity::new("4".parse().unwrap(), 0).unwrap(),
+        quantity: Some(OnlyQuantity::new("4".parse().unwrap(), 0).unwrap()),
+        quote_budget: None,
+        base_quantity_precision: None,
         time_in_force: OnlyTimeInForce::Day,
         account_id: None,
         offset: OnlyOffset::None,

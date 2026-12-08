@@ -27,6 +27,6 @@ Execution metadata schema5 freezes the Settlement owner in its existing six-grou
 
 The library represents all six axes, including delayed booking; it completes only when all six flags are effective. Strict ID/venue, duplicate/restore and complete-booking behavior are independently tested corrections/extensions, not asserted whole Python parity. Source digest is integrity rather than authenticated producer authority. Native codecs and comparison identities do not decode official Python history. Formal Runtime admission, durable storage drivers, deployment upgrade/old-history activation, futures daily MTM, LIVE and Shipping UI acceptance remain separate R3-R8 gates.
 
-## 线性永续开仓的即时结算
+## 线性永续的即时结算
 
-Settlement 指令输入 schema 2 绑定 BACKTEST、BUY 和显式 IMMEDIATE_LINEAR_PERPETUAL 策略版本。日历字段为 null，六个即时生效日期均取原交易日。原成交、数量、名义、Position/Allocation 生命周期、费用及来源证据随指令封存；现金腿为返佣减收费。注册和恢复使用同一 compile，对重用交易或来源、前置订单缺失和策略版本冲突执行原有校验。指令输入 schema 1 继续解析实际现金交易日历。
+Settlement 指令输入 schema 2 表达多空开仓，策略标识为 `IMMEDIATE_LINEAR_PERPETUAL`。schema 4 表达平仓，策略标识为 `IMMEDIATE_LINEAR_PERPETUAL_CLOSE`。两者绑定 BACKTEST 和原冻结策略版本，日历为 null，六个生效日期均取原交易日。原成交、数量、名义、Position 与 Allocation 生命周期、费用及来源证据随指令封存。开仓现金腿为返佣减收费，平仓再计入仓位成交所证实的已实现盈亏。注册与恢复使用同一编译入口，拒绝交易身份或来源复用、前置订单缺失和策略版本冲突。

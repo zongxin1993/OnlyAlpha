@@ -8,7 +8,7 @@ use crate::{
     perpetual_fees::{Fees, fill_day},
     planning::{
         admission_quantity_precision, allocation_before, allocation_witness,
-        checked_admission_request, validate_admission_intent, validate_fill_price,
+        checked_admission_request, validate_fill_price,
     },
     reconciliation::{compare_snapshot_totals, fee_application_entry},
     working::equity_points,
@@ -263,7 +263,7 @@ pub fn verify_finite_backtest_result(
         &applied,
         market_cut.as_ref(),
     )?;
-    let occurrences = expected_occurrences(&applied, &verified_trades)?;
+    let occurrences = expected_occurrences(&applied, &verified_trades, perpetual_epoch.is_some())?;
     let by_cause = applied.into_iter().collect();
     let equity_points = verify_account(
         result,
@@ -398,23 +398,24 @@ struct ExpectedOccurrences<'a> {
 fn expected_occurrences<'a>(
     inputs: &[(&'a str, &'a Value)],
     trades: &VerifiedTrades<'a>,
+    perpetual: bool,
 ) -> Result<ExpectedOccurrences<'a>, Error> {
     let mut expected = ExpectedOccurrences::default();
-    let mut buys = BTreeSet::new();
+    let mut funded_orders = BTreeSet::new();
     for &(cause, input) in inputs {
         let payload = &input["payload"];
         let op = text(&input["op"])?;
-        if op == "ADMIT" && payload["request"]["side"] == "BUY" {
-            buys.insert(id(&payload["order"])?);
+        if op == "ADMIT" && requires_cash_reservation(&payload["request"], perpetual) {
+            funded_orders.insert(id(&payload["order"])?);
         }
-        let buy = payload["order"]
+        let funded = payload["order"]
             .as_str()
-            .is_some_and(|order| buys.contains(order));
+            .is_some_and(|order| funded_orders.contains(order));
         let commands: &[_] = match op {
-            "ADMIT" if buy => &[("RESERVE", 2), ("STAGE", 3)],
-            "SUBMISSION" if buy && payload["outcome"] == "UNKNOWN" => &[("STAGE", 0)],
-            "ACCEPT" | "CANCEL" if buy => &[("STAGE", 0)],
-            "TERMINAL" if buy => &[("RELEASE", 0)],
+            "ADMIT" if funded => &[("RESERVE", 2), ("STAGE", 3)],
+            "SUBMISSION" if funded && payload["outcome"] == "UNKNOWN" => &[("STAGE", 0)],
+            "ACCEPT" | "CANCEL" if funded => &[("STAGE", 0)],
+            "TERMINAL" if funded => &[("RELEASE", 0)],
             "FILL" => &[("TRADE", 0)],
             "FUNDING" => &[("ECONOMIC", 0)],
             _ => &[],
@@ -839,7 +840,7 @@ fn verify_account_commands(
         let cash_delta = match operation {
             "TRADE" => {
                 let principal = if genesis.config["schema_version"] == 3 {
-                    BigDecimal::from(0)
+                    exact(&payload["realized_pnl_delta"])?
                 } else if payload["side"] == "BUY" {
                     -exact(&payload["notional"])?
                 } else {
@@ -1086,6 +1087,14 @@ struct VerifiedTrades<'a> {
     margin_effects: BTreeMap<&'a str, Vec<onlyalpha_margin::Effect>>,
 }
 
+fn requires_cash_reservation(request: &Value, perpetual: bool) -> bool {
+    if perpetual {
+        request["execution_intent"]["position_effect"] == "OPEN"
+    } else {
+        request["side"] == "BUY"
+    }
+}
+
 fn verify_orders_and_positions<'a>(
     result: &Value,
     genesis: &mut Components,
@@ -1132,7 +1141,6 @@ fn verify_orders_and_positions<'a>(
             .ok_or_else(|| err("RESULT_FINITE_POSITION_SCOPE"))?;
         let quantity_precision = if perpetual {
             checked_admission_request(request)?;
-            validate_admission_intent(request, text(&request["side"])?)?;
             admission_quantity_precision(spec, request)?
         } else {
             uint(&spec["quantity_precision"])? as u8
@@ -1220,22 +1228,24 @@ fn verify_orders_and_positions<'a>(
     let mut latest_mark = None;
     let mut margin = perpetual.then(|| genesis.margin_owner()).transpose()?;
     let mut margin_effects = BTreeMap::<_, Vec<_>>::new();
-    let mut settlement = (!perpetual)
-        .then(|| genesis.settlement_owner())
-        .transpose()?;
+    let mut settlement = genesis.settlement_owner()?;
+    let mut last_fill_event = BTreeMap::new();
     for &(cause, input) in applied {
         let payload = &input["payload"];
         match text(&input["op"])? {
             "ADMIT" => {
                 let order = id(&payload["order"])?;
                 let origin = &origins[order];
+                let request = &payload["request"];
+                let funded = requires_cash_reservation(request, perpetual);
+                genesis.create_order(input, order)?;
                 if let Some(owner) = &mut margin {
-                    boundary(genesis.position.admit_new_risk())?;
-                    let request = &payload["request"];
+                    if funded {
+                        boundary(genesis.position.admit_new_risk())?;
+                    }
                     let notional = nonnegative(&request["price"]["value"])?
                         * nonnegative(&request["quantity"]["value"])?
                         * &multiplier;
-                    genesis.create_order(input, order)?;
                     let snapshot = boundary(genesis.order.get(origin.cluster, order))?;
                     let contract = Fees::new(configuration, uint(&input["day_index"])?)?.contract(
                         &snapshot,
@@ -1243,33 +1253,39 @@ fn verify_orders_and_positions<'a>(
                         &notional,
                     )?;
                     genesis.bind_order_fee(input, order, &contract)?;
-                    genesis.begin_order_submission(input, order)?;
-                    let amount = exact(&contract["funding"]["fee_reservation"]["amount"])?;
-                    account_payloads.insert(cause.into(), json!({"schema_version":1,"reservation":order,"order":order,"amount":money(&amount,genesis.precision)?}));
-                    let collateral =
-                        genesis.perpetual_collateral(input, request, None, &notional, owner)?;
-                    let effect = boundary(owner.apply(&collateral["instruction"]))?;
-                    margin_effects.entry(cause).or_default().push(effect);
-                    std::sync::Arc::make_mut(&mut genesis.meta)["orders"][order] =
-                        json!({"request":request});
-                }
-                if let Some(owner) = &mut settlement {
-                    genesis.create_order(input, order)?;
-                    genesis.bind_order_fee(input, order, &payload["fee_contract"])?;
-                    genesis.begin_order_submission(input, order)?;
+                    if funded {
+                        let collateral =
+                            genesis.perpetual_collateral(input, request, None, &notional, owner)?;
+                        let effect = boundary(owner.apply(&collateral["instruction"]))?;
+                        margin_effects.entry(cause).or_default().push(effect);
+                        let amount = exact(&contract["funding"]["fee_reservation"]["amount"])?;
+                        account_payloads.insert(cause.into(), json!({"schema_version":1,"reservation":order,"order":order,"amount":money(&amount,genesis.precision)?}));
+                    }
+                    std::sync::Arc::make_mut(&mut genesis.meta)["orders"][order] = json!({"request":request,"instrument":origin.instrument,"cluster":input["cluster"],"revision":input["revision"]});
+                    let mut admission = input.clone();
+                    admission["payload"]["schema_version"] = json!(1);
                     genesis.admit_settlement_order(
-                        owner,
+                        &mut settlement,
+                        &admission,
+                        &origin.instrument,
+                        origin.quantity_precision,
+                    )?;
+                } else {
+                    genesis.bind_order_fee(input, order, &payload["fee_contract"])?;
+                    genesis.admit_settlement_order(
+                        &mut settlement,
                         input,
                         &origin.instrument,
                         origin.quantity_precision,
                     )?;
                 }
+                genesis.begin_order_submission(input, order)?;
                 if boundary(genesis.ledger.snapshot(origin.cluster))?["lifecycle"] == "CREATED" {
                     let activate =
                         genesis.ledger_command(input, "ACTIVATE", json!({"schema_version":1}), 0);
                     genesis.ledger_apply(&activate)?;
                 }
-                if origin.snapshot["side"] == "SELL" {
+                if !funded {
                     genesis.reserve_position(input, &origin.instrument)?;
                     genesis.stage_position(input, "SENT_TO_BROKER", 3)?;
                 } else {
@@ -1290,6 +1306,8 @@ fn verify_orders_and_positions<'a>(
                 let origin = origins
                     .get(order)
                     .ok_or_else(|| err("RESULT_FINITE_ORDER"))?;
+                let funded =
+                    requires_cash_reservation(&origin.admission["payload"]["request"], perpetual);
                 if !perpetual && matches!(op, "ACCEPT" | "TERMINAL") {
                     Components::require_fill_model_source(
                         &origin.admission["payload"]["settlement_fill_contract"],
@@ -1300,17 +1318,38 @@ fn verify_orders_and_positions<'a>(
                     "SUBMISSION" => genesis.apply_order_submission(input)?,
                     "CANCEL" => genesis.apply_order_cancel(input)?,
                     _ if perpetual => {
-                        genesis.perpetual_broker_order(input)?;
-                        genesis.apply_native_order_fact(
-                            input,
-                            order,
-                            &payload["broker"]["record"],
-                        )?;
+                        let snapshot = genesis.perpetual_broker_order(input)?.to_record();
+                        let broker = &payload["broker"]["record"];
+                        genesis.apply_native_order_fact(input, order, broker)?;
+                        if op == "TERMINAL" {
+                            match broker["kind"].as_str() {
+                                Some("CANCELLED" | "EXPIRED") => {
+                                    let terminal = &broker["payload"];
+                                    let cutoff = uint(&broker["ts_event"])?;
+                                    if last_fill_event
+                                        .get(order)
+                                        .is_some_and(|time| *time > cutoff)
+                                        || nonnegative(&terminal["filled"])?
+                                            != nonnegative(&snapshot["filled_quantity"]["value"])?
+                                        || nonnegative(&terminal["filled_quote"])?
+                                            != nonnegative(&snapshot["cumulative_price_quantity"])?
+                                    {
+                                        return Err(err("RESULT_FINITE_BROKER_TERMINAL"));
+                                    }
+                                }
+                                Some("REJECTED")
+                                    if nonnegative(&snapshot["filled_quantity"]["value"])? != 0 =>
+                                {
+                                    return Err(err("RESULT_FINITE_BROKER_TERMINAL"));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     "ACCEPT" => genesis.apply_spot_order_accept(input, order)?,
                     _ => genesis.apply_order_terminal(input, order)?,
                 }
-                if origin.snapshot["side"] == "SELL" {
+                if !funded {
                     match op {
                         "ACCEPT" => genesis.stage_position(input, "BROKER_ACKNOWLEDGED", 0)?,
                         "CANCEL" | "TERMINAL" => {
@@ -1349,6 +1388,7 @@ fn verify_orders_and_positions<'a>(
                     genesis.ledger_apply(&stage)?;
                 }
                 if op == "TERMINAL"
+                    && funded
                     && let Some(owner) = &mut margin
                 {
                     let state = owner
@@ -1372,10 +1412,7 @@ fn verify_orders_and_positions<'a>(
                 continue;
             }
             "SETTLEMENT_MATURITY" => {
-                let owner = settlement
-                    .as_mut()
-                    .ok_or_else(|| err("RESULT_FINITE_SETTLEMENT"))?;
-                let (effect, instrument) = Components::settlement_effect(owner, input)?;
+                let (effect, instrument) = Components::settlement_effect(&mut settlement, input)?;
                 if let Some(payload) = genesis.settle_position(input, &effect, &instrument)? {
                     let command = genesis.ledger_command(input, "SETTLEMENT", payload, 0);
                     genesis.ledger_apply(&command)?;
@@ -1468,8 +1505,9 @@ fn verify_orders_and_positions<'a>(
         let origin = origins
             .get(order)
             .ok_or_else(|| err("RESULT_FINITE_ORDER_TRADE"))?;
-        let native = (configuration["schema_version"] == 3)
-            .then_some(&payload["broker"]["record"]["payload"]["fill"]);
+        let request = &origin.admission["payload"]["request"];
+        let funded = requires_cash_reservation(request, perpetual);
+        let native = perpetual.then_some(&payload["broker"]["record"]["payload"]["fill"]);
         let (quantity, price, trade) = if let Some(fill) = native {
             (
                 &fill["quantity"]["value"],
@@ -1486,8 +1524,13 @@ fn verify_orders_and_positions<'a>(
         if !trade_ids.insert(trade) {
             return Err(err("RESULT_FINITE_ORDER_TRADE"));
         }
-        validate_fill_price(&origin.admission["payload"]["request"], &price, &quantity)?;
+        validate_fill_price(request, &price, &quantity)?;
         let application = if let Some(native) = native {
+            let event = uint(&payload["broker"]["record"]["ts_event"])?;
+            last_fill_event
+                .entry(order)
+                .and_modify(|last: &mut u64| *last = (*last).max(event))
+                .or_insert(event);
             let snapshot = genesis.perpetual_broker_order(input)?;
             let before = snapshot.to_record();
             let day = uint(&origin.admission["day_index"])?;
@@ -1552,7 +1595,6 @@ fn verify_orders_and_positions<'a>(
                 if unsettled { "UNSETTLED" } else { "SETTLED" },
             )
         };
-        let buy = origin.snapshot["side"] == "BUY";
         let snapshot = if perpetual {
             genesis.apply_native_order_fact(input, order, &payload["broker"]["record"])?
         } else {
@@ -1564,32 +1606,12 @@ fn verify_orders_and_positions<'a>(
         };
         let terminal = snapshot["status"] == "FILLED";
         let instrument = origin.instrument.as_str();
-        if let (Some(owner), Some(native)) = (&mut margin, native) {
-            let collateral = genesis.perpetual_collateral(
-                input,
-                &origin.admission["payload"]["request"],
-                Some(native),
-                &gross,
-                owner,
-            )?;
-            let effect = boundary(owner.apply(&collateral["instruction"]))?;
-            let effects = margin_effects.entry(cause).or_default();
-            effects.push(effect);
-            if terminal {
-                let state =
-                    boundary(owner.snapshot(id(&collateral["instruction"]["reservation"])?))?;
-                let release = Components::derived_margin(
-                    input,
-                    &state,
-                    "RELEASE_RESERVED",
-                    state["unfilled"].clone(),
-                    state["reserved"].clone(),
-                    json!("0.00"),
-                );
-                effects.push(boundary(owner.apply(&release))?);
+        let collateral = match (&margin, native) {
+            (Some(owner), Some(native)) => {
+                Some(genesis.perpetual_collateral(input, request, Some(native), &gross, owner)?)
             }
-            effects.extend(genesis.mark_margin_effects(input, owner)?);
-        }
+            _ => None,
+        };
         let before_allocation = match genesis.position.cluster(origin.cluster, instrument) {
             Ok(snapshot) => Some(snapshot),
             Err(e) if e.0 == "POSITION_ALLOCATION_NOT_FOUND" => None,
@@ -1597,14 +1619,8 @@ fn verify_orders_and_positions<'a>(
         };
         let ledger_before = allocation_before(before_allocation.as_ref(), genesis.precision)?;
         let before_cost = exact(&ledger_before["cost"])?;
-        let command = genesis.position_trade_command(
-            input,
-            instrument,
-            &origin.admission["payload"]["request"],
-            &fee,
-            bucket,
-            terminal,
-        )?;
+        let command =
+            genesis.position_trade_command(input, instrument, request, &fee, bucket, terminal)?;
         let fact = genesis.position_apply(&command)?;
         let position = boundary(genesis.position.account(instrument))?;
         let allocation = boundary(genesis.position.cluster(origin.cluster, instrument))?;
@@ -1614,21 +1630,58 @@ fn verify_orders_and_positions<'a>(
             cause,
             onlyalpha_strategy_ledger::realized_rounding_delta(
                 perpetual,
-                buy,
+                origin.snapshot["side"] == "BUY",
                 &cost_delta,
                 &exact(&json!(notional))?,
                 &realized,
             ),
         );
-        if let Some(owner) = &mut settlement {
-            let instruction = genesis.settlement_instruction(
+        let mut expanded;
+        let settlement_input = if let Some(collateral) = collateral {
+            let broker = genesis.validate_perpetual_broker_input(input)?;
+            let source = genesis.perpetual_fill_settlement(
                 input,
-                &command["payload"],
-                &json!({"notional":notional,"rebates":fee["rebates"]}),
-                &position,
-                &allocation,
+                &genesis.relation(input)?,
+                &broker,
+                &gross,
             )?;
-            boundary(owner.register(&instruction))?;
+            expanded = input.clone();
+            expanded["payload"] = json!({"schema_version":1,"order":order,"trade":trade,"settlement":source,"collateral":collateral});
+            &expanded
+        } else {
+            input
+        };
+        let instruction = genesis.settlement_instruction(
+            settlement_input,
+            &command["payload"],
+            &json!({"notional":notional,"rebates":fee["rebates"],"realized_pnl_delta":money(&realized,genesis.precision)?}),
+            &position,
+            &allocation,
+        )?;
+        boundary(settlement.register(&instruction))?;
+        if let Some(owner) = &mut margin {
+            std::sync::Arc::make_mut(&mut genesis.meta)["settlement_authority"] =
+                settlement.checkpoint();
+            let effects = margin_effects.entry(cause).or_default();
+            if funded {
+                let command = &settlement_input["payload"]["collateral"]["instruction"];
+                effects.push(boundary(owner.apply(command))?);
+                if terminal {
+                    let state = boundary(owner.snapshot(id(&command["reservation"])?))?;
+                    let release = Components::derived_margin(
+                        input,
+                        &state,
+                        "RELEASE_RESERVED",
+                        state["unfilled"].clone(),
+                        state["reserved"].clone(),
+                        json!("0.00"),
+                    );
+                    effects.push(boundary(owner.apply(&release))?);
+                }
+            } else {
+                effects.extend(genesis.close_margin_effects(settlement_input, owner)?);
+            }
+            effects.extend(genesis.mark_margin_effects(input, owner)?);
         }
         let mark = if perpetual {
             latest_mark.ok_or_else(|| err("RESULT_FINITE_ACCOUNT_VALUATION"))?
@@ -1640,7 +1693,7 @@ fn verify_orders_and_positions<'a>(
             return Err(err("RESULT_FINITE_ACCOUNT_VALUATION"));
         }
         let ledger_after = allocation_witness(&allocation, genesis.precision)?;
-        let ledger_trade = genesis.ledger_command(input,"TRADE",json!({"schema_version":1,"trade":trade,"execution":format!("ETX-{cause}"),"venue_trade":venue_trade,"order":order,"fee_instruction":fee["fee_instruction"],"source_sequence":sequence,"side":origin.snapshot["side"],"instrument":instrument,"notional":notional,"charges":fee["charges"],"rebates":fee["rebates"],"reservation":buy.then_some(order),"terminal_fill":terminal,"before":ledger_before,"after":ledger_after,"allocation_evidence":hash(&allocation),"mark":mark.normalized().to_plain_string(),"multiplier":multiplier.normalized().to_plain_string()}),0);
+        let ledger_trade = genesis.ledger_command(input,"TRADE",json!({"schema_version":1,"trade":trade,"execution":format!("ETX-{cause}"),"venue_trade":venue_trade,"order":order,"fee_instruction":fee["fee_instruction"],"source_sequence":sequence,"side":origin.snapshot["side"],"instrument":instrument,"notional":notional,"charges":fee["charges"],"rebates":fee["rebates"],"reservation":funded.then_some(order),"terminal_fill":terminal,"before":ledger_before,"after":ledger_after,"allocation_evidence":hash(&allocation),"mark":mark.normalized().to_plain_string(),"multiplier":multiplier.normalized().to_plain_string()}),0);
         if perpetual {
             let evidence = boundary(genesis.position.trade_evidence(trade))?;
             if boundary(
@@ -1670,7 +1723,7 @@ fn verify_orders_and_positions<'a>(
             cause,
             position_value(books.into_iter(), &multiplier, genesis.precision, perpetual)?,
         );
-        let mut account_payload = json!({"trade":trade,"execution":format!("ETX-{cause}"),"venue_trade":venue_trade,"order":order,"sequence":sequence,"side":origin.snapshot["side"],"notional":notional,"fee_instruction":fee["fee_instruction"],"charges":fee["charges"],"rebates":fee["rebates"],"realized_pnl_delta":exact_record(&realized,genesis.precision),"position_evidence":hash(&position),"reservation":buy.then_some(order),"terminal_fill":terminal,"cash_withdrawable":cash_withdrawable});
+        let mut account_payload = json!({"trade":trade,"execution":format!("ETX-{cause}"),"venue_trade":venue_trade,"order":order,"sequence":sequence,"side":origin.snapshot["side"],"notional":notional,"fee_instruction":fee["fee_instruction"],"charges":fee["charges"],"rebates":fee["rebates"],"realized_pnl_delta":exact_record(&realized,genesis.precision),"position_evidence":hash(&position),"reservation":funded.then_some(order),"terminal_fill":terminal,"cash_withdrawable":cash_withdrawable});
         if perpetual {
             account_payload["trade_evidence"] = command["payload"]["trade_evidence"].clone();
         }
@@ -1751,8 +1804,14 @@ fn position_value<'a>(
     let mut cost = BigDecimal::from(0);
     for (book, mark) in books {
         let gross = exact(&book["quantity"])? * mark * multiplier;
-        market += if perpetual { gross } else { round(gross) };
-        cost += exact(&book["cost"])? * multiplier;
+        let basis = exact(&book["cost"])? * multiplier;
+        if perpetual && book["position_side"] == "SHORT" {
+            market -= gross;
+            cost -= basis;
+        } else {
+            market += if perpetual { gross } else { round(gross) };
+            cost += basis;
+        }
     }
     let unrealized = &market - cost;
     if perpetual {

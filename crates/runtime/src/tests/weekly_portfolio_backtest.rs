@@ -372,7 +372,8 @@ impl EconomicOwner for PortfolioOwner<'_> {
         request["request_id"]["value"] = json!(format!("request-{}", self.admitted + 1));
         request["instrument_id"] = intent.instrument().to_record();
         request["account_id"] = json!({"schema_version":1,"value":"account"});
-        request["quantity"] = OnlyQuantity::new(intent.quantity().clone(), 0)
+        let quantity = intent.quantity().unwrap();
+        request["quantity"] = OnlyQuantity::new(quantity.clone(), 0)
             .map_err(boundary)?
             .to_record();
         request["time_in_force"] = json!(intent.time_in_force().as_str());
@@ -389,7 +390,7 @@ impl EconomicOwner for PortfolioOwner<'_> {
             "admission_at_ns":evidence.admission_at.unix_nanos().to_string(),
             "decision_membership":evidence.decision_membership, "admission_membership":evidence.admission_membership,
         });
-        let notional = support::settlement_money(price, &intent.quantity().to_string());
+        let notional = support::settlement_money(price, &quantity.to_string());
         rebind_fee(
             &mut input["payload"]["fee_contract"],
             &order,
@@ -804,7 +805,10 @@ fn replay_weekly_momentum(second: SecondWeek, max_replacements: Option<i64>) {
             .iter()
             .map(|decision| {
                 let intent = decision.intent();
-                assert_eq!(intent.quantity(), &"10".parse::<OnlyDecimal>().unwrap());
+                assert_eq!(
+                    intent.quantity(),
+                    Some(&"10".parse::<OnlyDecimal>().unwrap())
+                );
                 let proof = decision.portfolio().unwrap();
                 assert_eq!(proof.decision_at(), outcomes[index].timestamp());
                 assert!(!proof.decision_membership().is_empty());

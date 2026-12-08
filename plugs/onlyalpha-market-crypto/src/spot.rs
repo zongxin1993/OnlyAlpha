@@ -503,9 +503,15 @@ impl SpotSimulationPolicy {
             effect: intent.position_effect(),
             order_type: *s.order_type(),
             limit_price: s.price().clone(),
-            quantity: s.quantity().clone(),
+            quantity: s
+                .quantity()
+                .clone()
+                .ok_or_else(|| bad("ORDER_SCOPE_OR_SHAPE"))?,
             filled: s.filled_quantity().clone(),
-            remaining: s.remaining_quantity().clone(),
+            remaining: s
+                .remaining_quantity()
+                .clone()
+                .ok_or_else(|| bad("ORDER_SCOPE_OR_SHAPE"))?,
             fill_count: s.fill_count().clone(),
             cumulative_price_quantity: s.cumulative_price_quantity().clone(),
             installed_fee_binding: s.fee_policy_binding().clone(),

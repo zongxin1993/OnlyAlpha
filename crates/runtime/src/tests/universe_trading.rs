@@ -638,7 +638,8 @@ impl super::super::execution::EconomicOwner for CashReplayOwner {
         assert_eq!(intent.instrument(), &axis()[0]);
         assert_eq!(intent.side(), OnlyOrderSide::Buy);
         assert_eq!(intent.order_type(), OnlyOrderType::Market);
-        assert_eq!(intent.quantity(), &"1000".parse::<OnlyDecimal>().unwrap());
+        let quantity = intent.quantity().unwrap();
+        assert_eq!(quantity, &"1000".parse::<OnlyDecimal>().unwrap());
         assert_eq!(evidence.decision_at, instant("2024-12-01T15:00:00Z"));
         assert_eq!(evidence.admission_at, instant("2024-12-02T09:00:00Z"));
 
@@ -650,7 +651,7 @@ impl super::super::execution::EconomicOwner for CashReplayOwner {
         let price = std::mem::replace(&mut request["price"], Value::Null);
         request["order_type"] = json!(intent.order_type().as_str());
         request["time_in_force"] = json!(intent.time_in_force().as_str());
-        request["quantity"]["value"] = json!(intent.quantity().to_string());
+        request["quantity"]["value"] = json!(quantity.to_string());
         request["account_id"] = json!({"schema_version":1,"value":"account"});
         // Bind the source cut to the immutable ADMIT and to the Broker command.
         request["metadata"] = json!({

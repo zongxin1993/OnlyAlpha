@@ -278,7 +278,7 @@ macro_rules! domain_field {
 pub(crate) use domain_field;
 
 macro_rules! domain_model {
- ($name:ident,$input:ident,$version:literal,$tag:expr,{$($field:ident:$ty:ty),*$(,)?}$(,prepare=$prepare:path)?$(,exact_record=$exact_record:literal)?)=> {
+ ($name:ident,$input:ident,$version:literal,$tag:expr,{$($field:ident:$ty:ty),*$(,)?}$(,prepare=$prepare:path)?$(,exact_record=$exact_record:literal)?$(,record_variant=($encode:path,$decode:path))?)=> {
   #[derive(Clone,Debug,PartialEq,Eq)]
   pub struct $input {$(pub $field:$ty),*}
   #[derive(Clone,Debug,PartialEq,Eq)]
@@ -298,16 +298,20 @@ macro_rules! domain_model {
     let tag:Option<&str>=$tag;
     if let Some(tag)=tag {row.insert("model_type".into(),serde_json::Value::String(tag.into()));}
     $(row.insert(stringify!($field).into(),$crate::base::OnlyField::encode_field(&self.fields.$field));)*
-    serde_json::Value::Object(row)
+    let value=serde_json::Value::Object(row);
+    $(let value=$encode(value);)?
+    value
    }
    fn from_record(value:&serde_json::Value)->Result<Self,$crate::errors::OnlyDomainError> {
     (|| {
      let mut names=vec![$(stringify!($field)),*];let tag:Option<&str>=$tag;
      if tag.is_some(){names.push("model_type");}
+     let _external = value;
+     $(let normalized=$decode(value,$version)?; let value=&normalized;)?
      let row=$crate::base::record(value,$version,&names)?;
      if tag.is_some_and(|tag|row["model_type"].as_str()!=Some(tag)){return Err($crate::base::invalid("instrument model_type mismatch"));}
      let result=Self::new($input {$($field: <$ty as $crate::base::OnlyField>::decode_field(&row[stringify!($field)])?),*})?;
-     $(if $exact_record && result.to_record()!=*value {return Err($crate::base::invalid("noncanonical domain record"));})?
+     $(if $exact_record && result.to_record()!=*_external {return Err($crate::base::invalid("noncanonical domain record"));})?
      Ok(result)
     })().map_err($crate::value::serialization)
    }

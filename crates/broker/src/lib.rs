@@ -4,7 +4,7 @@ mod finite;
 mod model;
 mod ports;
 mod protocol;
-pub use finite::{CompletedMemoryBroker, MemoryBroker};
+pub use finite::{CompletedMemoryBroker, MemoryBroker, MemoryBrokerReplay};
 pub use model::*;
 pub use ports::*;
 pub use protocol::*;

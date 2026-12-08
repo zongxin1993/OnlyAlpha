@@ -202,7 +202,7 @@ impl ExecutionPort for RecordingBook {
             "{} {} {} @ {}",
             intent.instrument(),
             intent.side().as_str(),
-            intent.quantity(),
+            intent.quantity().unwrap(),
             price
         ));
         if self.fail_submission_at == Some(self.submissions.len()) {

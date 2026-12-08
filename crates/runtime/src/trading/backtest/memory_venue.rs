@@ -14,6 +14,7 @@ use onlyalpha_domain::{
     value::{OnlyCurrency, OnlyMoney},
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub struct MemoryBacktestVenue<'a> {
     scope: Scope,
@@ -23,8 +24,11 @@ pub struct MemoryBacktestVenue<'a> {
     configuration: String,
     snapshot: String,
     panel_content: String,
+    input_fingerprint: String,
     terminal_at: i64,
     closed: bool,
+    cash_spot: bool,
+    deferred: BTreeMap<String, (u64, String)>,
 }
 
 impl<'a> MemoryBacktestVenue<'a> {
@@ -117,8 +121,11 @@ impl<'a> MemoryBacktestVenue<'a> {
             configuration: configuration.fingerprint().into(),
             snapshot: panel.snapshot().into(),
             panel_content: panel.content_digest().into(),
+            input_fingerprint: expected_inputs.into(),
             terminal_at,
             closed: false,
+            cash_spot: config["schema_version"] == 4,
+            deferred: BTreeMap::new(),
         })
     }
 
@@ -177,6 +184,13 @@ impl<O: FiniteEconomicOwner> BacktestVenue<O> for MemoryBacktestVenue<'_> {
         }
         Ok(())
     }
+
+    fn frozen_venue_binding(&self) -> Option<(&str, &str)> {
+        Some((
+            self.actor.broker().source_binding(),
+            &self.input_fingerprint,
+        ))
+    }
 }
 
 impl<O: FiniteEconomicOwner> VenueFacts<O> for MemoryBacktestVenue<'_> {
@@ -185,12 +199,40 @@ impl<O: FiniteEconomicOwner> VenueFacts<O> for MemoryBacktestVenue<'_> {
     }
 
     fn stage(&mut self, fact: &Fact) -> Result<ObservationState, Error> {
-        ObservationState::from_broker(self.actor.broker().original(), fact)?
-            .ok_or_else(|| err("VENUE_FACT_UNOBSERVED"))
+        let broker = self.actor.broker().original();
+        if self.cash_spot {
+            if broker.pending().iter().any(|pending| pending == fact) {
+                return Ok(ObservationState::Pending);
+            }
+            if !boundary(broker.has_observed(fact))? {
+                return Err(err("VENUE_FACT_UNOBSERVED"));
+            }
+            return Ok(ObservationState::Acknowledged);
+        }
+        ObservationState::from_broker(broker, fact)?.ok_or_else(|| err("VENUE_FACT_UNOBSERVED"))
     }
 
     fn acknowledge(&mut self, owner: &O, fact: &Fact) -> Result<(), Error> {
-        boundary(self.actor.acknowledge(owner, fact.identity()))
+        boundary(self.actor.acknowledge(owner, fact.identity()))?;
+        self.deferred.remove(fact.identity());
+        Ok(())
+    }
+
+    fn finite_broker(&self) -> Option<(&onlyalpha_broker::MemoryBroker, i64)> {
+        Some((self.actor.broker(), self.actor.now()))
+    }
+
+    fn defer_reconciling_fact(&mut self, fact: &Fact) -> Result<bool, Error> {
+        if !self.cash_spot {
+            return Ok(false);
+        }
+        if !self.actor.pending().iter().any(|pending| pending == fact) {
+            return Err(err("VENUE_FACT_UNOBSERVED"));
+        }
+        let (sequence, head) = self.actor.broker().journal_head();
+        self.deferred
+            .insert(fact.identity().into(), (sequence, head.into()));
+        Ok(true)
     }
 }
 
@@ -225,10 +267,23 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
     }
 
     fn pending_venue(&mut self) -> Result<Option<Fact>, Error> {
-        if self.actor.pending().is_empty() {
+        if self.cash_spot || self.actor.pending().is_empty() {
             boundary(self.actor.publish())?;
         }
-        Ok(self.actor.pending().first().cloned())
+        let pending = self.actor.pending();
+        if !self.cash_spot {
+            return Ok(pending.first().cloned());
+        }
+        let (sequence, head) = self.actor.broker().journal_head();
+        let ready = pending.iter().find(|fact| {
+            self.deferred
+                .get(fact.identity())
+                .is_none_or(|(attempt, digest)| *attempt != sequence || digest != head)
+        });
+        if ready.is_none() && self.closed && !pending.is_empty() {
+            return Err(err("VENUE_SPOT_RECONCILIATION_INCOMPLETE"));
+        }
+        Ok(ready.cloned())
     }
 
     fn dispatch_simulated(

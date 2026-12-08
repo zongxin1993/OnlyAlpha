@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+现金现货的 `spot_budget` 规范化显式按币费用上限，区分事前预留与从同一成交收到的资产扣费。`spot_charges` 消费调用方从原 Broker 成交取得的完整费用证据，以同一订单累计费用核对冻结上限并保留每个费币的原始金额。空列表表达已证明零费，缺证返回错误。证据绑定和提交由 Execution 负责。
+
 显式永续 GTC 费用上界覆盖冻结 FILL_EFFECTIVE 合同中可达的未来生效档和 MAKER/TAKER 角色；未来覆盖有缺口时拒绝新准入。实际费用仍按原成交经济日选档，迟到投递不改费日。
 
 Catalog::selected_schedules(binding, day) 返回订单绑定在该交易日实际解析到的费表副本。Execution 需要表的版本或适用范围构造 Domain 的 order-fixed 与 fill-effective 身份；assess 和 estimate 仅提供计算输出。查阅该副本不产生费用流水，实际成交仍由同一 Catalog::assess 与 Manager::apply 处理。

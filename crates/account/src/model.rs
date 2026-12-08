@@ -193,6 +193,7 @@ impl Reservation {
 #[derive(Clone)]
 pub(crate) struct State {
     pub cash: D,
+    pub spot: Option<crate::spot::SpotBalances>,
     pub perpetual: bool,
     pub last_confirmed_maintenance: Value,
     // Last complete aggregate before any Margin changes from the same economic input.
@@ -225,6 +226,7 @@ impl State {
     pub fn new(cash: D) -> Self {
         Self {
             cash,
+            spot: None,
             perpetual: false,
             last_confirmed_maintenance: Value::Null,
             maintenance_origin: None,
@@ -286,6 +288,9 @@ impl State {
         self.available() - self.unsettled()
     }
     pub fn validate(&self, perpetual: bool) -> Result<(), Error> {
+        if let Some(spot) = &self.spot {
+            spot.validate()?;
+        }
         if !perpetual
             && (self.cash < D::zero()
                 || self.market_value < D::zero()
@@ -340,11 +345,17 @@ impl State {
     }
 }
 pub(crate) fn validate_config(v: &Value) -> Result<u8, Error> {
-    if !matches!(v["schema_version"].as_u64(), Some(2 | 3)) {
+    if !matches!(v["schema_version"].as_u64(), Some(2 | 3 | 4)) {
         return Err(err("ACCOUNT_CONFIG_SCHEMA"));
     }
     let mut shape = v.clone();
     shape["schema_version"] = json!(1);
+    if v["schema_version"] == 4 {
+        shape
+            .as_object_mut()
+            .expect("configuration object")
+            .remove("spot_balances");
+    }
     let r = row(
         &shape,
         &[
@@ -364,10 +375,10 @@ pub(crate) fn validate_config(v: &Value) -> Result<u8, Error> {
     }
     fingerprint(&r["position_configuration"])?;
     if text(&r["account_type"])?
-        != if v["schema_version"] == 3 {
-            "LINEAR_PERPETUAL"
-        } else {
-            "CASH"
+        != match v["schema_version"].as_u64() {
+            Some(3) => "LINEAR_PERPETUAL",
+            Some(4) => "SPOT",
+            _ => "CASH",
         }
     {
         return Err(err("ACCOUNT_UNSUPPORTED_TYPE"));
@@ -380,6 +391,9 @@ pub(crate) fn validate_config(v: &Value) -> Result<u8, Error> {
     Ok(c.precision())
 }
 pub(crate) fn normalize_payload(op: &str, v: &Value, p: u8) -> Result<Value, Error> {
+    if op.starts_with("SPOT_") {
+        return crate::spot::normalize_payload(op, v);
+    }
     let (fields, amounts, ids): (&[&str], &[&str], &[&str]) = match op {
         "MARGIN" => (
             &["config", "capacity", "before_hash", "command", "after_hash"],

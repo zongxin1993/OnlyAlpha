@@ -23,6 +23,7 @@ pub(crate) struct Entity {
     pub snapshot: OnlyOrderSnapshot,
     pub creation: Value,
     pub outcome: String,
+    pub spot_fee_budget: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Manager {
@@ -127,9 +128,14 @@ impl Manager {
     pub fn executable_remaining(&self, cluster: &str, order: &str) -> Result<OnlyQuantity, Error> {
         let s = self.get(cluster, order)?;
         if is_open(*s.status()) {
-            Ok(s.remaining_quantity().clone())
+            s.remaining_quantity()
+                .clone()
+                .ok_or_else(|| err("ORDER_QUOTE_BUDGET_HAS_NO_BASE_REMAINDER"))
         } else {
-            Ok(OnlyQuantity::new("0".parse()?, s.quantity().precision())?)
+            Ok(OnlyQuantity::new(
+                "0".parse()?,
+                s.fill_quantity_precision(),
+            )?)
         }
     }
     pub fn apply(&mut self, value: &Value) -> Result<Outcome, Error> {
@@ -146,6 +152,7 @@ impl Manager {
         }
         let extra: &[&str] = match op {
             "FEE" => &["contract"],
+            "SPOT_FEE" => &["budget_fingerprint"],
             "BEGIN_SUBMIT" | "RECONCILE" => &[],
             "SUBMIT_RESULT" => &["outcome"],
             "CANCEL" => &["request"],
@@ -170,7 +177,7 @@ impl Manager {
                 "sequence",
                 "fill",
             ],
-            "CANCELLED" | "EXPIRED" => &[
+            "CANCELLED" | "EXPIRED" | "FILLED" => &[
                 "runtime_id",
                 "gateway_id",
                 "generation",
@@ -215,7 +222,7 @@ impl Manager {
         let mut cancel_identity = None;
         let external = matches!(
             op,
-            "ACCEPT" | "FILL" | "CANCELLED" | "REJECTED" | "EXPIRED" | "FAILED"
+            "ACCEPT" | "FILL" | "CANCELLED" | "REJECTED" | "EXPIRED" | "FILLED" | "FAILED"
         );
         let mut external_sequence = None;
         let unchanged = |result| Ok(Outcome::unchanged(result, Some(before.clone())));
@@ -309,7 +316,10 @@ impl Manager {
                 let binding = OnlyOrderFeePolicyBinding::from_record(&c["binding"])?;
                 let estimate = OnlyOrderFeeEstimate::from_record(&c["estimate"])?;
                 let funding = OnlyOrderFundingPlan::from_record(&c["funding"])?;
-                if s.status != Status::Created || entity.outcome != "NOT_DISPATCHED" {
+                if s.status != Status::Created
+                    || entity.outcome != "NOT_DISPATCHED"
+                    || entity.spot_fee_budget.is_some()
+                {
                     return unchanged(ApplyResult::Invalid);
                 }
                 if s.fee_policy_binding.is_some() {
@@ -331,10 +341,28 @@ impl Manager {
                 s.fee_estimate = Some(estimate);
                 s.funding_plan = Some(funding);
             }
+            "SPOT_FEE" => {
+                let budget = text(r, "budget_fingerprint")?;
+                fingerprint(budget)?;
+                if let Some(bound) = &entity.spot_fee_budget {
+                    return unchanged(if bound == budget {
+                        ApplyResult::Duplicate
+                    } else {
+                        ApplyResult::Conflict
+                    });
+                }
+                if s.status != Status::Created
+                    || entity.outcome != "NOT_DISPATCHED"
+                    || s.fee_policy_binding.is_some()
+                {
+                    return unchanged(ApplyResult::Invalid);
+                }
+                entity.spot_fee_budget = Some(budget.into());
+            }
             "BEGIN_SUBMIT" => {
                 if s.status != Status::Created
                     || entity.outcome != "NOT_DISPATCHED"
-                    || s.fee_policy_binding.is_none()
+                    || (s.fee_policy_binding.is_none() && entity.spot_fee_budget.is_none())
                 {
                     return unchanged(ApplyResult::Invalid);
                 }
@@ -444,11 +472,14 @@ impl Manager {
                     return unchanged(ApplyResult::Invalid);
                 }
                 let f = OnlyOrderFill::from_record(&r["fill"])?;
-                if f.quantity().precision() != s.quantity.precision() {
+                if f.quantity().precision() != before.fill_quantity_precision() {
                     return unchanged(ApplyResult::Invalid);
                 }
                 let filled = s.filled_quantity.checked_add(f.quantity())?;
-                if filled.value() > s.quantity.value() {
+                if s.quantity
+                    .as_ref()
+                    .is_some_and(|quantity| filled.value() > quantity.value())
+                {
                     return unchanged(ApplyResult::Invalid);
                 }
                 let total = only_add(
@@ -456,6 +487,24 @@ impl Manager {
                     &only_multiply(f.price().value(), f.quantity().value())?,
                 )?;
                 decimal_bound(&total)?;
+                if s.quote_budget
+                    .as_ref()
+                    .is_some_and(|budget| &total > budget.amount())
+                {
+                    return unchanged(ApplyResult::Invalid);
+                }
+                s.remaining_quantity = s
+                    .quantity
+                    .as_ref()
+                    .map(|quantity| quantity.checked_subtract(&filled))
+                    .transpose()?;
+                let complete = s
+                    .remaining_quantity
+                    .as_ref()
+                    .is_some_and(|q| q.value().is_zero())
+                    || s.quote_budget
+                        .as_ref()
+                        .is_some_and(|budget| &total == budget.amount());
                 let precision = f
                     .price()
                     .precision()
@@ -464,21 +513,21 @@ impl Manager {
                 s.average_fill_price = Some(average(&total, filled.value(), precision)?);
                 s.cumulative_price_quantity = total;
                 s.filled_quantity = filled;
-                s.remaining_quantity = s.quantity.checked_subtract(&s.filled_quantity)?;
                 s.fill_count += 1;
                 s.last_trade_id = Some(f.trade_id().clone());
-                if s.remaining_quantity.value().is_zero() {
+                if complete {
                     s.status = Status::Filled;
                     s.filled_at = Some(time(r, "event_at")?);
                 } else if s.status != Status::PendingCancel {
                     s.status = Status::PartiallyFilled;
                 }
             }
-            "CANCELLED" | "REJECTED" | "EXPIRED" | "FAILED" => {
+            "CANCELLED" | "REJECTED" | "EXPIRED" | "FILLED" | "FAILED" => {
                 let target = match op {
                     "CANCELLED" => Status::Cancelled,
                     "REJECTED" => Status::Rejected,
                     "EXPIRED" => Status::Expired,
+                    "FILLED" => Status::Filled,
                     _ => Status::Failed,
                 };
                 // Parse payload even for terminal/no-op observations; malformed proof cannot certify a duplicate.
@@ -509,7 +558,11 @@ impl Manager {
                         | Status::Accepted
                         | Status::PartiallyFilled
                         | Status::PendingCancel
-                ) || (op == "EXPIRED" && s.status == Status::Submitted)
+                ) || (op == "EXPIRED"
+                    && s.status == Status::Submitted
+                    && s.quote_budget.is_none())
+                    || (op == "FILLED"
+                        && (s.quote_budget.is_none() || s.filled_quantity.value().is_zero()))
                 {
                     return unchanged(ApplyResult::Invalid);
                 }
@@ -521,6 +574,7 @@ impl Manager {
                         s.rejection = rejection;
                     }
                     Status::Expired => s.expired_at = Some(at.clone()),
+                    Status::Filled => s.filled_at = Some(time(r, "event_at")?),
                     Status::Failed => {
                         s.failed_at = Some(at.clone());
                         s.failure = failure;
@@ -631,7 +685,12 @@ impl Manager {
         {
             return Err(err("ORDER_REQUEST_SCOPE_OR_RECORD_INVALID"));
         }
-        decimal_bound(request.quantity().value())?;
+        if let Some(quantity) = request.quantity() {
+            decimal_bound(quantity.value())?;
+        }
+        if let Some(budget) = request.quote_budget() {
+            decimal_bound(budget.amount())?;
+        }
         if let Some(price) = request.price() {
             decimal_bound(price.value())?;
         }
@@ -672,7 +731,7 @@ impl Manager {
         let next = self.creation.len() + 1;
         let order = OnlyOrderId::new(&format!("{runtime}-ORDER-{next:06}"))?;
         let client = OnlyClientOrderId::new(&format!("{runtime}-CLIENT-{next:06}"))?;
-        let q = OnlyQuantity::new("0".parse()?, request.quantity().precision())?;
+        let q = OnlyQuantity::new("0".parse()?, request.fill_quantity_precision())?;
         let s = OnlyOrderSnapshot::new(OnlyOrderSnapshotInput {
             order_id: order.clone(),
             request_id: request.request_id().clone(),
@@ -687,6 +746,8 @@ impl Manager {
             order_type: *request.order_type(),
             time_in_force: *request.time_in_force(),
             quantity: request.quantity().clone(),
+            quote_budget: request.quote_budget().clone(),
+            base_quantity_precision: *request.base_quantity_precision(),
             price: request.price().clone(),
             stop_price: request.stop_price().clone(),
             expire_time: request.expire_time().clone(),
@@ -734,13 +795,22 @@ impl Manager {
                 snapshot: s,
                 creation: identity,
                 outcome: "NOT_DISPATCHED".into(),
+                spot_fee_budget: None,
             },
         );
         self.commit(value, size);
         Ok(result)
     }
     pub(crate) fn state_record(&self) -> Value {
-        json!({"sequence":self.sequence,"receipts":self.receipts.iter().map(|((account,id),fp)|json!([account,id,fp])).collect::<Vec<_>>(),"venues":self.venues.iter().map(|((account,venue),id)|json!([account,venue,id])).collect::<Vec<_>>(),"cancels":self.cancels,"orders":self.creation.iter().map(|id|{let e=&self.orders[id];json!({"snapshot":e.snapshot.to_record(),"submission":e.outcome,"creation":e.creation})}).collect::<Vec<_>>()})
+        let orders = self.creation.iter().map(|id| {
+            let e = &self.orders[id];
+            let mut record = json!({"snapshot":e.snapshot.to_record(),"submission":e.outcome,"creation":e.creation});
+            if let Some(budget) = &e.spot_fee_budget {
+                record["spot_fee_budget"] = json!(budget);
+            }
+            record
+        }).collect::<Vec<_>>();
+        json!({"sequence":self.sequence,"receipts":self.receipts.iter().map(|((account,id),fp)|json!([account,id,fp])).collect::<Vec<_>>(),"venues":self.venues.iter().map(|((account,venue),id)|json!([account,venue,id])).collect::<Vec<_>>(),"cancels":self.cancels,"orders":orders})
     }
 }
 fn is_open(status: Status) -> bool {

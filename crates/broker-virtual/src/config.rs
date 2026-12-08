@@ -60,6 +60,8 @@ impl NextOpenMatching {
 #[derive(Clone)]
 pub(crate) struct Config {
     pub next_open: Option<NextOpenMatching>,
+    pub linear_perpetual: bool,
+    pub cash_spot: bool,
     pub fill: Value,
     pub offset: Option<BigDecimal>,
     pub submit_ns: i64,
@@ -86,8 +88,11 @@ impl Config {
         let latency = v.get("latency").unwrap_or(&empty);
         let slip = v.get("slippage").unwrap_or(&empty);
         let simulation = v.get("simulation").unwrap_or(&empty);
-        let next_open = match keyword(matching, "type", "NEXT_BAR")?.as_str() {
-            "NEXT_BAR" => {
+        let matching_type = keyword(matching, "type", "NEXT_BAR")?;
+        let linear_perpetual = matching_type == "NEXT_BAR_LINEAR_PERPETUAL";
+        let cash_spot = matching_type == "NEXT_BAR_CASH_SPOT";
+        let next_open = match matching_type.as_str() {
+            "NEXT_BAR" | "NEXT_BAR_LINEAR_PERPETUAL" | "NEXT_BAR_CASH_SPOT" => {
                 fields(matching, &["type", "maximum_fill_quantity", "partial_fill"])?;
                 None
             }
@@ -215,8 +220,13 @@ impl Config {
             }
             record["matching"] = json!({"type":"NEXT_OPEN_LONG_ONLY_V1", "buy_multiplier":model.buy.to_string(), "sell_multiplier":model.sell.to_string()});
         }
+        if linear_perpetual || cash_spot {
+            record["matching"] = json!({"type": matching_type});
+        }
         Ok(Self {
             next_open,
+            linear_perpetual,
+            cash_spot,
             fill,
             offset,
             submit_ns,

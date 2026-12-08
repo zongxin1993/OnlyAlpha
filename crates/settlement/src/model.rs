@@ -175,33 +175,38 @@ impl Maturity {
 /// Pure compiled-policy input. Producer authentication belongs to the owning Runtime adapter.
 pub fn compile(mut v: Value) -> Result<Instruction, Error> {
     bounded(&v, 8192)?;
-    fields(
-        &v,
-        &[
-            "schema_version",
-            "scope",
-            "order",
-            "trade",
-            "currency",
-            "side",
-            "quantity",
-            "gross_notional",
-            "charges",
-            "rebates",
-            "trading_day",
-            "time",
-            "calendar",
-            "policy",
-            "position",
-            "position_cycle",
-            "allocation",
-            "allocation_cycle",
-            "provenance",
-        ],
-    )?;
-    if !matches!(v["schema_version"].as_u64(), Some(1 | 2)) {
+    if v["schema_version"] == 3 {
+        return crate::spot::compile(v);
+    }
+    let version = uint(&v["schema_version"])?;
+    if !matches!(version, 1 | 2 | 4) {
         return Err(err("SETTLEMENT_SCHEMA"));
     }
+    let mut keys = vec![
+        "schema_version",
+        "scope",
+        "order",
+        "trade",
+        "currency",
+        "side",
+        "quantity",
+        "gross_notional",
+        "charges",
+        "rebates",
+        "trading_day",
+        "time",
+        "calendar",
+        "policy",
+        "position",
+        "position_cycle",
+        "allocation",
+        "allocation_cycle",
+        "provenance",
+    ];
+    if version == 4 {
+        keys.push("realized_pnl_delta");
+    }
+    fields(&v, &keys)?;
     scope(&v["scope"])?;
     for k in ["order", "trade", "position", "allocation"] {
         id(&v[k])?;
@@ -231,17 +236,27 @@ pub fn compile(mut v: Value) -> Result<Instruction, Error> {
     }
     v["quantity"] = json!(q.normalized().to_plain_string());
     v["time"] = time(&v["time"])?.to_record()["unix_nanos"].clone();
-    let (schedule, net) = if v["schema_version"] == 2 {
-        if v["side"] != "BUY"
-            || v["scope"]["runtime_kind"] != "BACKTEST"
+    let (schedule, net) = if version >= 2 {
+        let closing = version == 4;
+        let kind = if closing {
+            "LINEAR_PERPETUAL_CLOSE"
+        } else {
+            "LINEAR_PERPETUAL_OPEN"
+        };
+        if v["scope"]["runtime_kind"] != "BACKTEST"
             || !v["calendar"].is_null()
-            || v["policy"]["kind"] != "LINEAR_PERPETUAL_OPEN"
+            || v["policy"]["kind"] != kind
         {
             return Err(err("SETTLEMENT_PERPETUAL_SCOPE"));
         }
         fields(&v["policy"], &["id", "version", "kind"])?;
         fingerprint(&v["policy"]["version"])?;
-        if v["policy"]["id"] != "IMMEDIATE_LINEAR_PERPETUAL" {
+        let policy_id = if closing {
+            "IMMEDIATE_LINEAR_PERPETUAL_CLOSE"
+        } else {
+            "IMMEDIATE_LINEAR_PERPETUAL"
+        };
+        if v["policy"]["id"] != policy_id {
             return Err(err("SETTLEMENT_PERPETUAL_POLICY"));
         }
         let date = day(&v["trading_day"])?;
@@ -249,7 +264,22 @@ pub fn compile(mut v: Value) -> Result<Instruction, Error> {
         for axis in AXES {
             dates[axis] = date.to_record()["value"].clone();
         }
-        (dates, number(&v["rebates"])? - number(&v["charges"])?)
+        let mut net = number(&v["rebates"])? - number(&v["charges"])?;
+        if closing {
+            let amount = text(&v["realized_pnl_delta"])?;
+            let realized = if let Some(magnitude) = amount.strip_prefix('-') {
+                -number(&json!(magnitude))?
+            } else {
+                number(&v["realized_pnl_delta"])?
+            };
+            let rounded = realized.with_scale(i64::from(p));
+            if rounded != realized {
+                return Err(err("SETTLEMENT_MONEY_PRECISION"));
+            }
+            v["realized_pnl_delta"] = json!(rounded.to_plain_string());
+            net += realized;
+        }
+        (dates, net)
     } else {
         let trade_day = day(&v["trading_day"])?;
         let calendar = external(OnlyTradingCalendar::from_record(&v["calendar"]))?;

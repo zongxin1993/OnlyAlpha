@@ -150,7 +150,10 @@ impl EconomicOwner for Owner {
         let request = command.submit_request().unwrap();
         assert_eq!(intent.instrument(), request.instrument_id());
         assert_eq!(intent.side(), *request.side());
-        assert_eq!(intent.quantity(), request.quantity().value());
+        assert_eq!(
+            intent.quantity(),
+            request.quantity().as_ref().map(|quantity| quantity.value())
+        );
         assert_eq!(
             intent.limit_price(),
             request.price().as_ref().map(|price| price.value())

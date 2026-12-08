@@ -138,13 +138,13 @@ Prepared retains one immutable complete canonical byte body with headers derived
 
 `Prepared::order_snapshot_data` retains only the exact Order rows derived from the same fully canonical Prepared body. It is data, not a Domain/source validator or activity proof. The original-journal reader still checks complete `OnlyOrderSnapshot::from_record` and exact roundtrip, unique Order ID/cluster, Runtime/Account scope, and the full bidirectional metadata relation before producing its schema2 query. Point lookups no longer expand unrelated Account, Position, Ledger or Risk history. The complete body, canonical bytes, hashes, coordinator, readiness and historical artifact obligations remain unchanged.
 
-## BACKTEST 线性永续开仓
+## BACKTEST 线性永续净仓
 
-配置 schema 3 使用 Account checkpoint 5、Execution metadata 6。调用方显式绑定一个账户、策略分配、标的、结算币种、乘数、市场资源和策略指纹、来源、数据版本、保证金分段、资金费时刻及含账户 Broker 合同的完整 Fee Catalog。当前接收 LIMIT BUY OPEN、LONG、NETTING、CROSS。配置及输入走现有 Store 与六组组件原子事务。产品安装须另行准入。
+配置 schema 3 使用 Account checkpoint 5、Execution metadata 6。调用方显式绑定一个账户、策略分配、标的、结算币种、乘数、市场资源、策略指纹、来源、保证金分段、资金费时刻与 Fee Catalog。线性 NETTING/CROSS 有限回测接收限价多空开平。平仓只消耗原订单减仓预留。还可能成交的相反方向开仓会阻止新开仓。配置与输入走同一经济事务。
 
 ADMIT payload 3 保存订单、规范请求和策略指纹。限价乘数量乘合约乘数确定名义敞口。交易现金本金为零，Fee 的现金预算和 Margin 的保证金预留分别由对应所有者消费。SUBMISSION 的 UNKNOWN 继续观察原操作。ACCEPT、FILL、TERMINAL payload 2 保留 Broker 原始记录、语义身份与内容指纹。Execution 调用 Broker 的 Fact 解码，并核对实际 scope、Order 和场所单。真实 MAKER 或 TAKER 选择费用分项，Fee 根据原绑定、成交与累计计费基础计算实际增量。Terminal 事实释放原订单剩余预留。
 
-MARK 保留完整 Domain 标记价。Position 管理原价成本，数量乘价格与乘数得到金额，未实现盈亏计入 Account 与 Ledger 的权益；已经占用的入场保证金继续保留，当前 Mark 更新维护要求。FUNDING 需要近端已接受的同边界 MARK。两种事实必须匹配标的、数据版本、来源、原始记录、提供方证据、来源序列与经济时刻，各自保留原 revision。取该时点的分配持仓，按 long 的负方向乘合约乘数、Mark 与费率，以结算币种 HALF_EVEN 舍入。Account 记录 ECONOMIC/FUNDING，Ledger 记录内部 FUNDING，原资金费事实或边界只能结算一次。未知角色、内容冲突、未覆盖的曲线、错作用域、未安装经济形态均拒绝。
+MARK 保留完整 Domain 标记价。Position 依据仓位方向和原价成本计算未实现盈亏。Account 与 Ledger 将该盈亏计入权益，Margin 以 Mark 更新维护要求。FUNDING 需要已接受的同边界 MARK。两种事实必须匹配标的、数据版本、原始来源、提供方证据、来源序列和经济时刻。资金费按截点的负净张数乘合约乘数、Mark 与费率，并以结算币 HALF_EVEN 舍入。Account 记录 ECONOMIC/FUNDING，Ledger 记录内部 FUNDING，同一原资金费事实及边界只能结算一次。
 
 配置 3 顶层可指定整数 margin_observation_capacity（1 至 512，缺省 512）。原配置内容进入 Runtime 绑定，解析后的额度写入 Margin schema 2 checkpoint。维护观测额度用完后拒绝新风险；第一次需要新维护额但无法取得证明时，Account 保存此前完整事务的最后确认金额、时间和来源，当前维护额和比率返回空值。原始 Mark 可携带独立于委托 tick 的 Domain 价格精度，继续估值并与 Funding 配对。已准入委托的成交、终态和抵押释放继续进入同一持久事务。
 
@@ -154,7 +154,7 @@ MARK 保留完整 Domain 标记价。Position 管理原价成本，数量乘价�
 
 配置 3 仅支持原编译正文明确声明的 timezone=UTC、continuous_24x7=true。原 compile.as_of 所在 UTC 日期是 day_index=1，之后每个 UTC 自然日加一。每条输入的 trading_day 必须等于处理时间的 UTC 日期，day_index 必须符合该锚点；新 ADMIT 不得早于 compile.as_of。成交费用仍以原 Broker ts_event 的经济日选择费档，使用原委托绑定日和 UTC 日期差换算；处理时间晚到不会改变原费日。其他时区或交易日约定拒绝构造，不扩展到现金配置 1/2。
 
-入场初始与维护要求从 Position 精确累计成本 × 合约乘数推导；只有 POSITION_NOT_FOUND 可作零，其他读取失败传播。首档精确原点必须双零，不能先舍入掩盖非零截距。配置 3 选择 Margin 的显式 LINEAR_LONG_NETTING_CROSS_OPEN profile，以原 OCCUPY 历史累计的同池 entry_maintenance 和 occupied 证明分笔及跨单履约，与当前 Mark 维护额分开；当前 Mark 高于入场占用不抹去已成立成交。原预留上限及正值 RESERVE 保持，新 profile 不接纳平仓。
+入场初始与维护要求从 Position 精确剩余成本乘合约乘数推导，只有 POSITION_NOT_FOUND 可作零。首档精确原点必须为零。配置 3 选择 Margin 的 `LINEAR_NETTING_CROSS` profile，由同池 OCCUPY 历史证明累计入场要求。平仓按 reservation ID 升序归还同侧原占用，随后按最新可证 MARK 的剩余敞口重新计量维护额。
 
 配置 3 使用的通用经济投影必须与实际原市场编译正文一致：instrument、market_product、contract_type、position_mode、margin_mode、settlement_currency、multiplier、完整 margin_segments 及 funding_schedule。数值按领域十进制规范化后比较；原 binding、策略 SHA、静态规则 SHA、覆盖区间和 Funding 语义版本仍完整绑定。缺字段、模式重标或替换曲线拒绝构造，合成生产者必须表达同一组必需字段。
 
