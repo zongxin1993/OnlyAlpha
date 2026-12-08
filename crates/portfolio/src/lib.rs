@@ -17,6 +17,8 @@ mod capped_allocation;
 mod covariance;
 mod cvar;
 mod exact;
+mod exposure_constraints;
+mod exposure_weights;
 mod hrp;
 mod linear;
 mod optimization_weights;
@@ -26,7 +28,7 @@ mod robust;
 mod trade_constraints;
 mod turnover;
 
-use optimization_weights::TradeOptimization;
+use optimization_weights::LinearOptimization;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -227,6 +229,48 @@ pub struct TradeConstraints<'a> {
     pub liquidity: Option<&'a [(OnlyInstrumentId, TradeLiquidityLimit)]>,
 }
 
+/// 行业或板块的绝对目标权重区间。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupWeightLimit {
+    pub min_weight: OnlyDecimal,
+    pub max_weight: OnlyDecimal,
+}
+
+/// 调用方按同一分类层冻结的互斥分组。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupWeightConstraint<'a> {
+    /// 入选标的与其唯一组键。
+    pub membership: &'a [(OnlyInstrumentId, &'a str)],
+    /// 声明组与其上下限。允许声明当期没有入选标的的组。
+    pub limits: &'a [(&'a str, GroupWeightLimit)],
+}
+
+/// 目标权重减去基准权重的双向允许偏离。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveWeightLimit {
+    pub benchmark_weight: OnlyDecimal,
+    /// 非负的允许低配量。
+    pub max_underweight: OnlyDecimal,
+    /// 非负的允许超配量。
+    pub max_overweight: OnlyDecimal,
+}
+
+/// 完整的冻结基准权重和按标的及现金提供的偏离限额。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveWeightConstraint<'a> {
+    /// 键恰好覆盖入选标的和基准正权重标的的并集。
+    pub assets: &'a [(OnlyInstrumentId, ActiveWeightLimit)],
+    /// 现金单独核对，基准资产与基准现金权重精确合计 1。
+    pub cash: &'a ActiveWeightLimit,
+}
+
+/// 支持独立启用或联立的目标暴露约束。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExposureConstraints<'a> {
+    pub group_weights: Option<GroupWeightConstraint<'a>>,
+    pub active_weights: Option<ActiveWeightConstraint<'a>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allocation {
     pub weights: Vec<(OnlyInstrumentId, OnlyDecimal)>,
@@ -313,6 +357,12 @@ enum AllocationRule {
 
 impl Budget {
     fn new(constraints: &Constraints) -> Result<Self, PortfolioError> {
+        let (budget, minimum) = Self::parse(constraints)?;
+        budget.require_minimum_cash(&minimum)?;
+        Ok(budget)
+    }
+
+    fn parse(constraints: &Constraints) -> Result<(Self, OnlyDecimal), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let invested_weight = canonical(&constraints.invested_weight, "invested_weight precision")?;
@@ -332,15 +382,22 @@ impl Budget {
             ));
         }
         let cash_weight = only_subtract(&one, &invested_weight)?;
-        if cash_weight < min_cash_weight {
+        Ok((
+            Self {
+                invested_weight,
+                max_weight,
+                cash_weight,
+                quantum: "0.000000000001".parse()?,
+            },
+            min_cash_weight,
+        ))
+    }
+
+    fn require_minimum_cash(&self, minimum: &OnlyDecimal) -> Result<(), PortfolioError> {
+        if &self.cash_weight < minimum {
             return Err(PortfolioError::Infeasible("cash weight below minimum"));
         }
-        Ok(Self {
-            invested_weight,
-            max_weight,
-            cash_weight,
-            quantum: "0.000000000001".parse()?,
-        })
+        Ok(())
     }
 }
 
@@ -481,7 +538,7 @@ pub fn optimize_with_turnover(
         selection,
         objective,
         constraints,
-        Some(TradeInput::Turnover(turnover)),
+        Some(OptimizationInput::Turnover(turnover)),
     )
 }
 
@@ -508,13 +565,46 @@ pub fn optimize_with_trade_constraints(
         selection,
         objective,
         constraints,
-        Some(TradeInput::Limits(trade)),
+        Some(OptimizationInput::Trade(trade)),
     )
 }
 
-enum TradeInput<'a> {
+/// 在分组权重和相对基准偏离约束下求解最小 CVaR 或稳健最大收益。
+/// 支持 All 和 TopK。至少启用一类暴露约束。
+pub fn optimize_with_exposure_constraints(
+    candidates: &[Candidate],
+    selection: Selection<'_>,
+    objective: OptimizationObjective<'_>,
+    constraints: &Constraints,
+    exposure: &ExposureConstraints<'_>,
+) -> Result<Allocation, PortfolioError> {
+    if exposure.group_weights.is_none() && exposure.active_weights.is_none() {
+        return Err(PortfolioError::InvalidInput(
+            "exposure optimization requires group or active weight constraints",
+        ));
+    }
+    if !matches!(
+        objective,
+        OptimizationObjective::MinimumCvar { .. }
+            | OptimizationObjective::RobustMaximumReturn { .. }
+    ) {
+        return Err(PortfolioError::InvalidInput(
+            "exposure optimization requires MinimumCvar or RobustMaximumReturn",
+        ));
+    }
+    optimize_targets(
+        candidates,
+        selection,
+        objective,
+        constraints,
+        Some(OptimizationInput::Exposure(exposure)),
+    )
+}
+
+enum OptimizationInput<'a> {
     Turnover(&'a TurnoverConstraint<'a>),
-    Limits(&'a TradeConstraints<'a>),
+    Trade(&'a TradeConstraints<'a>),
+    Exposure(&'a ExposureConstraints<'a>),
 }
 
 fn optimize_targets(
@@ -522,27 +612,36 @@ fn optimize_targets(
     selection: Selection<'_>,
     objective: OptimizationObjective<'_>,
     constraints: &Constraints,
-    trade: Option<TradeInput<'_>>,
+    input: Option<OptimizationInput<'_>>,
 ) -> Result<Allocation, PortfolioError> {
     if selection.holdings().is_some() {
         return Err(PortfolioError::InvalidInput(
             "optimization requires All or Top-K selection",
         ));
     }
-    let budget = Budget::new(constraints)?;
+    let (budget, min_cash_weight) = Budget::parse(constraints)?;
+    if !matches!(input, Some(OptimizationInput::Exposure(_))) {
+        budget.require_minimum_cash(&min_cash_weight)?;
+    }
     let one = "1".parse()?;
     let mut selected = select(candidates, selection, false, &one)?;
     selected.sort_unstable_by(|left, right| left.key.cmp(&right.key));
     let turnover;
     let limits;
-    let trading = match trade {
-        Some(TradeInput::Turnover(input)) => {
+    let exposure;
+    let linear_limits = match input {
+        Some(OptimizationInput::Turnover(input)) => {
             turnover = turnover::Turnover::new(&selected, input)?;
-            Some(TradeOptimization::Turnover(&turnover))
+            Some(LinearOptimization::Turnover(&turnover))
         }
-        Some(TradeInput::Limits(input)) => {
+        Some(OptimizationInput::Trade(input)) => {
             limits = trade_constraints::TradeLimits::new(&selected, input)?;
-            Some(TradeOptimization::Limits(&limits))
+            Some(LinearOptimization::Limits(&limits))
+        }
+        Some(OptimizationInput::Exposure(input)) => {
+            exposure =
+                exposure_constraints::ExposureLimits::new(&selected, input, min_cash_weight)?;
+            Some(LinearOptimization::Exposure(&exposure))
         }
         None => None,
     };
@@ -558,14 +657,20 @@ fn optimize_targets(
                 instruments,
                 scenario_losses,
                 confidence,
-                trading,
+                linear_limits,
             );
         }
         OptimizationObjective::RobustMaximumReturn {
             estimates,
             uncertainty_budget,
         } => {
-            return robust::construct(selected, budget, estimates, uncertainty_budget, trading);
+            return robust::construct(
+                selected,
+                budget,
+                estimates,
+                uncertainty_budget,
+                linear_limits,
+            );
         }
         OptimizationObjective::MinimumVariance {
             instruments,
@@ -1093,3 +1198,7 @@ mod turnover_optimization_tests;
 #[cfg(test)]
 #[path = "tests/trade_optimization.rs"]
 mod trade_optimization_tests;
+
+#[cfg(test)]
+#[path = "tests/exposure_optimization.rs"]
+mod exposure_optimization_tests;

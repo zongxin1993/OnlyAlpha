@@ -1,7 +1,6 @@
-use super::capped_allocation::{StartingWeights, publish, validate_weights};
 use super::covariance::{dot, matrix_product};
 use super::optimization_weights::{
-    ConstrainedWeights, OptimizationStart, TradeOptimization, publish_fixed, publish_single_unit,
+    LinearOptimization, OptimizationStart, OptimizationWeights, publish_fixed, publish_single_unit,
 };
 use super::{
     Allocation, Budget, PortfolioError, Selected, canonical_risk, decimal_order, linear, numeric,
@@ -31,30 +30,25 @@ pub(super) fn construct(
     instruments: &[OnlyInstrumentId],
     scenario_losses: &[Vec<OnlyDecimal>],
     confidence: &OnlyDecimal,
-    trading: Option<TradeOptimization<'_>>,
+    limits: Option<LinearOptimization<'_>>,
 ) -> Result<Allocation, PortfolioError> {
     let scenarios = Scenarios::new(&selected, instruments, scenario_losses, confidence)?;
-    let prepared = OptimizationStart::new(selected.len(), &budget, trading)?;
-    let (initial, constrained) = match &prepared {
-        OptimizationStart::Unconstrained(initial) => (initial, None),
-        OptimizationStart::Constrained(weights) => (weights.starting(), Some(weights)),
+    let initial = match OptimizationStart::new(selected.len(), &budget, limits)? {
+        OptimizationStart::Variable(weights) => weights,
         OptimizationStart::Fixed(limits, weights) => {
-            let (allocation, published) = publish_fixed(&selected, &budget, limits, weights)?;
+            let (allocation, published) = publish_fixed(&selected, &budget, limits, &weights)?;
             scenarios.tail_numerator(&published)?;
             return Ok(allocation);
         }
     };
     if budget.invested_weight == budget.quantum {
-        let weights = scenarios.single_unit_weights(selected.len(), &budget, trading)?;
-        return publish_single_unit(&selected, &budget, &weights, trading);
+        let weights = scenarios.single_unit_weights(selected.len(), &budget, limits)?;
+        return publish_single_unit(&selected, &budget, &weights, limits);
     }
 
-    let (numerators, denominator, lower_bound) = scenarios.solve(initial, &budget, constrained)?;
-    let (allocation, published_weights) = if let Some(weights) = constrained {
-        weights.publish(&selected, &budget, &numerators, &denominator)?
-    } else {
-        publish(&selected, &budget, &numerators)?
-    };
+    let (numerators, denominator, lower_bound) = scenarios.solve(&initial, &budget)?;
+    let (allocation, published_weights) =
+        initial.publish(&selected, &budget, &numerators, &denominator)?;
     scenarios.verify_published(&published_weights, &budget, &lower_bound)?;
     Ok(allocation)
 }
@@ -145,42 +139,29 @@ impl Scenarios {
 
     fn solve(
         &self,
-        initial: &StartingWeights,
+        initial: &OptimizationWeights<'_>,
         budget: &Budget,
-        constrained: Option<&ConstrainedWeights<'_>>,
     ) -> Result<(Vec<OnlyDecimal>, OnlyDecimal, LowerBound), PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let one: OnlyDecimal = "1".parse()?;
         let negative_one: OnlyDecimal = "-1".parse()?;
         let maximum_loss = self.maximum_loss(budget)?;
-        let threshold_index = initial.movements.len();
+        let threshold_index = initial.movements().len();
         let excess_start = threshold_index + 1;
         let width = excess_start + self.losses.len();
-        let (mut coefficients, mut bounds) = match constrained {
-            Some(weights) => weights.constraints(width)?,
-            None => initial.constraints(width)?,
-        };
-        let asset_at = |coordinate| constrained.map_or(coordinate, |w| w.asset_at(coordinate));
-        let anchor = asset_at(initial.anchor);
-        let start_weights;
-        let started = if let Some(weights) = constrained {
-            start_weights = weights.aggregate(&initial.weights, &one)?;
-            &start_weights
-        } else {
-            &initial.weights
-        };
+        let (mut coefficients, mut bounds) = initial.constraints(width)?;
+        let started = initial.initial_asset_weights()?;
 
         // 阈值以 H−t 表示。t 与各场景的超额损失都为非负变量。
         for (scenario, loss) in self.losses.iter().enumerate() {
             let mut row = vec![zero.clone(); width];
-            for (column, (coordinate, direction)) in initial.movements.iter().enumerate() {
-                let spread = only_subtract(&loss[asset_at(*coordinate)], &loss[anchor])?;
-                row[column] = only_multiply(direction, &spread)?;
+            for (column, movement) in initial.movements().enumerate() {
+                row[column] = movement.project(loss)?;
             }
             row[threshold_index] = one.clone();
             row[excess_start + scenario] = negative_one.clone();
             coefficients.push(row);
-            bounds.push(only_subtract(&maximum_loss, &dot(loss, started)?)?);
+            bounds.push(only_subtract(&maximum_loss, &dot(loss, &started)?)?);
         }
         let mut objective = vec![zero.clone(); width];
         objective[threshold_index] = self.tail_mass.clone();
@@ -194,14 +175,10 @@ impl Scenarios {
             &solution.variables[..threshold_index],
             &solution.denominator,
         )?;
-        let aggregated;
-        let weights = if let Some(tranches) = constrained {
-            aggregated = tranches.aggregate(&numerators, &solution.denominator)?;
-            tranches.verify(&aggregated, &solution.denominator, budget)?;
-            &aggregated
-        } else {
-            validate_weights(&numerators, &solution.denominator, budget)?;
-            &numerators
+        let tail_numerator = {
+            let weights =
+                initial.continuous_asset_weights(&numerators, &solution.denominator, budget)?;
+            self.tail_numerator(&weights)?
         };
         let lower_bound = LowerBound {
             numerator: only_subtract(
@@ -213,7 +190,6 @@ impl Scenarios {
             )?,
             denominator: solution.gain_denominator,
         };
-        let tail_numerator = self.tail_numerator(weights)?;
         if only_multiply(&tail_numerator, &lower_bound.denominator)?
             != only_multiply(&lower_bound.numerator, &solution.denominator)?
         {
@@ -232,12 +208,12 @@ impl Scenarios {
         &self,
         asset_count: usize,
         budget: &Budget,
-        trading: Option<TradeOptimization<'_>>,
+        limits: Option<LinearOptimization<'_>>,
     ) -> Result<Vec<OnlyDecimal>, PortfolioError> {
         let zero: OnlyDecimal = "0".parse()?;
         let mut best: Option<(usize, OnlyDecimal)> = None;
         for asset in 0..asset_count {
-            if let Some(limit) = trading
+            if let Some(limit) = limits
                 && !limit.allows_single_unit(asset, budget)?
             {
                 continue;
