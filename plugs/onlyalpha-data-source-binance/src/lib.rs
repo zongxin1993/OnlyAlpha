@@ -14,6 +14,8 @@ pub mod usdm_archive;
 /// Canonical USD-M 历史参考价、资金费事实转换。
 pub mod usdm_contract_history;
 pub mod usdm_facts;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod usdm_funding_replay;
 pub mod usdm_reference_history;
 
 pub mod reference_capture;

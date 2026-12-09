@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "authority": {
+    "author": "OnlyAlpha",
+    "source": "ONLYALPHA_OFFLINE_SIMULATION",
+    "purpose": "SINGLE_FUNDING_SETTLEMENT"
+  },
+  "as_of": "2026-12-01T07:54:00Z",
+  "scope": {
+    "scenario": "binance-usdm-funding-sim-2026-12-01-v1",
+    "reference_source": "BINANCE_USDM_FUNDING_SIM_REPLAY",
+    "economic_funding_time": "2026-12-01T08:00:00Z",
+    "account": "backtest-account",
+    "runtime_kind": "BACKTEST"
+  },
+  "market": {
+    "coverage_start": "2026-12-01T07:54:00Z",
+    "coverage_end": "2026-12-01T08:01:00Z",
+    "continuous_24x7": true,
+    "timezone": "UTC",
+    "instrument_id": "BTCUSDT-PERP.BINANCE",
+    "market_product": "BINANCE_USDM",
+    "provider_status": "TRADING",
+    "contract_type": "LINEAR",
+    "contract_multiplier": "1",
+    "order_price_precision": 2,
+    "order_quantity_precision": 3,
+    "price_tick": "0.10",
+    "quantity_step": "0.001",
+    "minimum_price": "0.10",
+    "maximum_price": null,
+    "minimum_quantity": "0.001",
+    "maximum_quantity": null,
+    "minimum_notional": "5",
+    "maximum_notional": null,
+    "settlement_currency": "USDT",
+    "funding_schedule": {
+      "interval_seconds": 28800,
+      "boundary_offset_seconds": 0,
+      "valuation_price_kind": "MARK",
+      "provider_semantic_version": "ONLYALPHA_OFFLINE_SIMULATION@1"
+    },
+    "trade_fees": {
+      "maker": "0.0002",
+      "taker": "0.0005",
+      "quantum": "0.00000001",
+      "rounding": "HALF_EVEN"
+    }
+  },
+  "account": {
+    "coverage_start": "2026-12-01T07:54:00Z",
+    "coverage_end": "2026-12-01T08:01:00Z",
+    "position_mode": "NETTING",
+    "margin_mode": "CROSS",
+    "leverage": "10",
+    "settlement_currency": {
+      "schema_version": 1,
+      "code": "USDT",
+      "precision": 8,
+      "currency_type": "CRYPTO"
+    },
+    "initial_cash": "100.00000000",
+    "broker_commission": "0",
+    "margin_segments": [
+      {
+        "lower_bound": "0",
+        "upper_bound": "100000",
+        "initial_slope": "0.10",
+        "initial_intercept": "0",
+        "maintenance_slope": "0.004",
+        "maintenance_intercept": "0"
+      }
+    ]
+  }
+}

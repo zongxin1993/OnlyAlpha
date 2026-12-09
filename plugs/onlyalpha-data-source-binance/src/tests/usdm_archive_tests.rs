@@ -131,6 +131,39 @@ fn independent_csv_pin_rejects_an_economically_revised_archive() {
 }
 
 #[test]
+fn funding_replay_uses_one_source_and_keeps_the_mark_open_separate() {
+    let csv = csv(&lines());
+    let mark = open(&csv, UsdmArchiveKind::Mark).unwrap();
+    let index = open(&csv, UsdmArchiveKind::Index).unwrap();
+    let instrument = instrument();
+
+    assert_eq!(
+        mark.mark_open(&instrument, DAY).unwrap().to_string(),
+        "78633.31"
+    );
+    assert!(index.mark_open(&instrument, DAY).is_err());
+    for archive in [&mark, &index] {
+        let legacy = archive
+            .reference_rows(&instrument, DAY, DAY + MINUTE, "fixture-v1", SIMULATED_DELAY)
+            .unwrap();
+        let simulated = archive
+            .funding_sim_reference_rows(&instrument, DAY, DAY + MINUTE, "fixture-v1", SIMULATED_DELAY)
+            .unwrap();
+        assert_eq!(legacy[0]["raw_sha256"], simulated[0]["raw_sha256"]);
+        assert_ne!(
+            legacy[0]["facts"][0]["fact_id"],
+            simulated[0]["facts"][0]["fact_id"]
+        );
+        assert_eq!(
+            simulated[0]["facts"][0]["source"],
+            crate::usdm_funding_replay::SOURCE
+        );
+        assert_eq!(simulated[0]["facts"][0]["ts_init"], "2026-09-01T00:01:01Z");
+        assert_eq!(simulated[0]["facts"][0]["data_version"], "fixture-v1");
+    }
+}
+
+#[test]
 fn archive_reference_facts_bind_the_original_row_kind_and_simulated_availability() {
     let source_lines = lines();
     let csv = csv(&source_lines);

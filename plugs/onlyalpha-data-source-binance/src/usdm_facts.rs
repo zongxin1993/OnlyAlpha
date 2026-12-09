@@ -132,6 +132,38 @@ pub fn funding_boundary(
     raw: &Value,
     c: &Context<'_>,
 ) -> Result<(OnlyReferencePriceFact, OnlyFundingRateFact)> {
+    let time = validate_funding_boundary(raw, c)?;
+    let encoded =
+        onlyalpha_json::encode(raw, &RESPONSE_JSON_LIMITS).map_err(response_json_error)?;
+    let record_hash = hash(FUNDING_SOURCE_DOMAIN, &encoded);
+    build_funding_boundary(
+        raw,
+        c,
+        time,
+        "BINANCE_USDM",
+        FUNDING_FACT_DOMAIN,
+        record_hash,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn replay_funding_boundary(
+    raw: &Value,
+    c: &Context<'_>,
+    record_hash: String,
+) -> Result<(OnlyReferencePriceFact, OnlyFundingRateFact)> {
+    let time = validate_funding_boundary(raw, c)?;
+    build_funding_boundary(
+        raw,
+        c,
+        time,
+        crate::usdm_funding_replay::SOURCE,
+        b"onlyalpha.binance.tardis-funding-replay-fact.v1\0",
+        record_hash,
+    )
+}
+
+fn validate_funding_boundary(raw: &Value, c: &Context<'_>) -> Result<OnlyUtcDateTime> {
     c.validate()?;
     if let Some(symbol) = raw.get("symbol") {
         let id = c.instrument_id.to_string();
@@ -145,14 +177,21 @@ pub fn funding_boundary(
     {
         return Err(Error::Shape);
     }
-    let time = crate::spot_facts::milliseconds(&raw["fundingTime"])?;
-    let encoded =
-        onlyalpha_json::encode(raw, &RESPONSE_JSON_LIMITS).map_err(response_json_error)?;
-    let record_hash = hash(FUNDING_SOURCE_DOMAIN, &encoded);
+    crate::spot_facts::milliseconds(&raw["fundingTime"])
+}
+
+fn build_funding_boundary(
+    raw: &Value,
+    c: &Context<'_>,
+    time: OnlyUtcDateTime,
+    source: &str,
+    fact_domain: &[u8],
+    record_hash: String,
+) -> Result<(OnlyReferencePriceFact, OnlyFundingRateFact)> {
     let evidence = format!("BINANCE-USDM-FUNDING-{record_hash}");
     let mark = OnlyReferencePriceFact::new(OnlyReferencePriceFactInput {
         fact_id: identity(
-            FUNDING_FACT_DOMAIN,
+            fact_domain,
             "FUNDING_MARK",
             c.instrument_id,
             "MARK",
@@ -165,7 +204,7 @@ pub fn funding_boundary(
         value: price(&raw["markPrice"])?,
         ts_event: time,
         ts_init: c.received_at,
-        source: "BINANCE_USDM".into(),
+        source: source.into(),
         source_sequence: c.source_sequence.into(),
         data_version: c.data_version.into(),
         revision: 1.into(),
@@ -175,7 +214,7 @@ pub fn funding_boundary(
     .map_err(|_| Error::Shape)?;
     let funding = OnlyFundingRateFact::new(OnlyFundingRateFactInput {
         fact_id: identity(
-            FUNDING_FACT_DOMAIN,
+            fact_domain,
             "FUNDING_RATE",
             c.instrument_id,
             "FUNDING",
@@ -187,7 +226,7 @@ pub fn funding_boundary(
         rate: crate::spot_normalize::raw_decimal(&raw["fundingRate"], false)?,
         funding_time: time,
         ts_init: c.received_at,
-        source: "BINANCE_USDM".into(),
+        source: source.into(),
         source_sequence: c.source_sequence.into(),
         data_version: c.data_version.into(),
         revision: 0.into(),
