@@ -1,0 +1,36 @@
+[
+  [
+    "git",
+    "diff",
+    "--check",
+    "HEAD",
+    "--",
+    "plugs/onlyalpha-data-source-binance",
+    "examples/backtest",
+    "test-data/crypto-backtest",
+    "Cargo.lock"
+  ],
+  {
+    "argv": [
+      "python3",
+      "scripts/unit_tests.py"
+    ],
+    "timeout_seconds": 3600
+  },
+  {
+    "argv": [
+      "cargo",
+      "run",
+      "--locked",
+      "--offline",
+      "-p",
+      "onlyalpha-backtest-example",
+      "--bin",
+      "usdm_perpetual",
+      "--",
+      "--funding-sim-archive-dir",
+      "target/binance-replay-funding-2026-12-01/acquisition-20261209T063849.853990Z"
+    ],
+    "timeout_seconds": 3600
+  }
+]
