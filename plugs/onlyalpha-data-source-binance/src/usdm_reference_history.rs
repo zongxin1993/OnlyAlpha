@@ -79,12 +79,14 @@ pub fn request_parameters(
 }
 
 /// 页结果中的每条事实严格对应一个闭合分钟，且连续覆盖到 next_ms。
-pub struct ReferencePage {
+pub struct ReferencePage<'a> {
     pub next_ms: i64,
     pub facts: Vec<OnlyReferencePriceFact>,
+    /// 每条规范事实对应的响应原行，保留原来的十进制和空白。
+    pub originals: Vec<&'a RawValue>,
 }
 
-impl ReferencePage {
+impl ReferencePage<'_> {
     /// 判断当前连续页之后是否还有未证明的外窗范围。
     pub fn next_cursor(&self, end_ms: i64) -> Option<i64> {
         (self.next_ms < end_ms).then_some(self.next_ms)
@@ -122,8 +124,8 @@ fn fact_id(
 }
 
 /// 解码单个严格参考价页。宿主须另外核验实际请求、目录绑定和发起时间。
-pub fn normalize_page(
-    raw: &[u8],
+pub fn normalize_page<'a>(
+    raw: &'a [u8],
     family: Family,
     instrument: &OnlyInstrumentId,
     data_version: &str,
@@ -131,7 +133,7 @@ pub fn normalize_page(
     page_end_ms: i64,
     limit: usize,
     received_at_ns: i64,
-) -> Result<ReferencePage> {
+) -> Result<ReferencePage<'a>> {
     if window_end(cursor_ms, page_end_ms, limit)? != page_end_ms {
         return Err(Error::Range);
     }
@@ -158,7 +160,7 @@ pub fn normalize_page(
     let mut next_ms = cursor_ms;
     let mut facts = Vec::with_capacity(rows.len());
     let (kind_name, kind) = family.fact_kind();
-    for (row, original) in rows.iter().zip(originals) {
+    for (row, original) in rows.iter().zip(&originals) {
         let fields = row
             .as_array()
             .filter(|fields| fields.len() == 12)
@@ -204,7 +206,11 @@ pub fn normalize_page(
             .map_err(|_| Error::Shape)?,
         );
     }
-    Ok(ReferencePage { next_ms, facts })
+    Ok(ReferencePage {
+        next_ms,
+        facts,
+        originals,
+    })
 }
 
 #[cfg(test)]

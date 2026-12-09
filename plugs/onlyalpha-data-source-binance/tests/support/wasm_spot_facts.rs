@@ -112,7 +112,7 @@ async fn unicode_reference_stream_retains_null_and_stops_on_lost_evidence_or_can
             inner: PublicTransport::with_address(http, c, &trust, Some(addr)).unwrap(),
             case,
         };
-        let mut asset = super::history::contract();
+        let mut asset = super::installation::usdm_instrument();
         asset.raw_symbol = SYMBOL.into();
         asset.id = format!("{SYMBOL}.BINANCE");
         asset.instrument_type = "CRYPTO_SPOT".into();

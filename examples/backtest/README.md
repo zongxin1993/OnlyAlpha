@@ -41,9 +41,23 @@ cargo run --locked -p onlyalpha-backtest-example --bin usdm_perpetual
 
 [现货示例](src/bin/spot_quote_budget.rs)通过 `StrategyPort` 提交报价币金额上限，展示本金与手续费预算预留、已成交资产和终态退冻。虚拟场所的成交原件费用为空，手续费预算未使用的余额随终态释放。实际各币种费用走库内原始回报回归。
 
-[USD-M 示例](src/bin/usdm_perpetual.rs)校验冻结的 Contract 历史样本，使用点式 MARK 与普通资金费原行、冻结市场政策及受信任原生策略，走 `backtest_perpetual` 开多和平多。期末现金的独立期望为 101.867 USDT，仓位和保证金均归零。[冻结夹具](../../test-data/crypto-backtest)
+[USD-M 示例](src/bin/usdm_perpetual.rs)校验冻结的 Contract 历史样本，通过 Binance 插件读回 MARK／INDEX 原页，并将冻结清单与 Contract 捕获摘要绑定到回测输入。MARK／INDEX 由 Binance WASM 组件访问本地受控 TLS 服务，经正式 `FileHistoryRecorder` 写入。清单保存此次采集的三份组件摘要、目录摘要、完整路由和有序页回执。受控 UTC 时钟在 07:58:00 闭合行情窗口，于 07:58:00.000001 发起请求，待本地 TLS 响应完成后记录接收时刻 07:58:01。示例使用该页证据确定参考价可见时刻，首笔下单决策在 07:59。 [冻结清单](../../test-data/crypto-backtest/usdm-reference-history/manifest.json)
+
+示例保留资金费原行及其独立配对 MARK，通过 `backtest_perpetual` 开多和平多，核对两笔成交、一次资金费、0.121 USDT 手续费和 101.867 USDT 期末现金。期末仓位、占用和预留保证金归零。
+
+现有本地 TLS 专项每次都会读回生产记录器写入的样本，并对照固定参考行。需要刷新冻结夹具时，为同一专项设置 `ONLYALPHA_USDM_REPLAY_FIXTURE_OUTPUT`，指向宿主临时目录中尚未创建的绝对路径。专项将原页、清单和参考行写入该路径，供复核后冻结。 [TLS 专项](../../plugs/onlyalpha-data-source-binance/tests/support/wasm_history.rs)
 
 `cargo check --locked -p onlyalpha-backtest-example --bins` 核对示例二进制的接线。相同 USD-M 向量的生产者、市场政策和经济结果，以及现货逐币规则，由仓库库单测验证。
+
+### Binance USD-M 官方归档回测
+
+按[冻结清单](../../test-data/crypto-backtest/usdm-official-archive.json)取得 2026-09-01 BTCUSDT 的 Contract、MARK、INDEX 三份 1m 日包和对应的 `.CHECKSUM`。对照清单确认 ZIP 与校验文件的 SHA-256，再使用 `unzip -p` 按原字节解出各包唯一的 `BTCUSDT-1m-2026-09-01.csv`，放入同一目录，依次命名为 `contract.csv`、`mark.csv`、`index.csv`。保留原 ZIP 和校验文件供复核。示例读取 CSV，并按清单中的独立预期摘要和整日时间网格重新核验。
+
+```bash
+cargo run --locked --offline -p onlyalpha-backtest-example --bin usdm_perpetual -- --archive-dir target/usdm-official-archive
+```
+
+回放窗口按开盘时刻左闭右开，为 `07:54–07:59 UTC`。Contract 在 K 线闭合时进入模拟时钟，MARK／INDEX 在闭合后一秒可见。策略以已经可见的 Contract 收盘价计算开多和只减仓限价，模拟券商检查下一根闭合 K 线是否触价。MARK 参与估值，INDEX 作为冻结来源证据进入 Run 绑定。示例执行两次，并核对 Run、成交及账本完全一致。窗口止于模拟资金费边界之前，使用固定的模拟手续费、杠杆和保证金参数。官方日包是事后归档，模拟可见时刻只适用于本回测。 [实施方案](../../docs/superpowers/plans/2026-12-09-binance-usdm-archive-backtest.md)
 
 ## 组合策略装配
 

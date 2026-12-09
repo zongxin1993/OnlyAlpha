@@ -1,0 +1,220 @@
+{
+  "artifacts": {
+    "component_sha256": "8750257ca26cfbf1c2e5f67fc5ec32541d639f86fd224b6b68308547fa5bfeb6",
+    "lookup_verifier_sha256": "ffded00673946f1c36c061ffe4980f1cd3377e00dbddfa68f6a6a643f44ed13b",
+    "reference_verifier_sha256": "1c1b2f8956e9b2ff7cbc03ce4ab6670de24a8d4a8dde92796f2ff9f03ea57a82"
+  },
+  "captures": {
+    "index": {
+      "id": "controlled-index",
+      "receipts": [
+        {
+          "sequence": 1,
+          "sha256": "b35a991591f8b87d4db835cd55e8c0ea75be73b9b3aaee736dc9961a04a52909"
+        }
+      ],
+      "received_at_ns": 1788249481000000000,
+      "request_started_at_ns": 1788249480000001000,
+      "routes": [
+        {
+          "authentication": {
+            "headers": [],
+            "query": []
+          },
+          "credential": null,
+          "host": "LOCALHOST",
+          "key": "usdm-index",
+          "path": "/fapi/v1/indexPriceKlines",
+          "port": 61689,
+          "protocol": {
+            "Https": {
+              "method": "Get",
+              "query_keys": [
+                "pair",
+                "startTime",
+                "endTime",
+                "limit",
+                "interval"
+              ]
+            }
+          },
+          "purpose": "SourceRead"
+        },
+        {
+          "authentication": {
+            "headers": [],
+            "query": []
+          },
+          "credential": null,
+          "host": "LOCALHOST",
+          "key": "usdm-exchange-info",
+          "path": "/fapi/v1/exchangeInfo",
+          "port": 61689,
+          "protocol": {
+            "Https": {
+              "method": "Get",
+              "query_keys": []
+            }
+          },
+          "purpose": "SourceRead"
+        },
+        {
+          "authentication": {
+            "headers": [],
+            "query": []
+          },
+          "credential": null,
+          "host": "LOCALHOST",
+          "key": "usdm-funding-info",
+          "path": "/fapi/v1/fundingInfo",
+          "port": 61689,
+          "protocol": {
+            "Https": {
+              "method": "Get",
+              "query_keys": []
+            }
+          },
+          "purpose": "SourceRead"
+        }
+      ]
+    },
+    "mark": {
+      "id": "controlled-mark",
+      "receipts": [
+        {
+          "sequence": 1,
+          "sha256": "821a87995caffd218e8bb9798b41848802f532593559a9c7324801d3bf90f7c4"
+        }
+      ],
+      "received_at_ns": 1788249481000000000,
+      "request_started_at_ns": 1788249480000001000,
+      "routes": [
+        {
+          "authentication": {
+            "headers": [],
+            "query": []
+          },
+          "credential": null,
+          "host": "LOCALHOST",
+          "key": "usdm-mark",
+          "path": "/fapi/v1/markPriceKlines",
+          "port": 61588,
+          "protocol": {
+            "Https": {
+              "method": "Get",
+              "query_keys": [
+                "symbol",
+                "startTime",
+                "endTime",
+                "limit",
+                "interval"
+              ]
+            }
+          },
+          "purpose": "SourceRead"
+        },
+        {
+          "authentication": {
+            "headers": [],
+            "query": []
+          },
+          "credential": null,
+          "host": "LOCALHOST",
+          "key": "usdm-exchange-info",
+          "path": "/fapi/v1/exchangeInfo",
+          "port": 61588,
+          "protocol": {
+            "Https": {
+              "method": "Get",
+              "query_keys": []
+            }
+          },
+          "purpose": "SourceRead"
+        },
+        {
+          "authentication": {
+            "headers": [],
+            "query": []
+          },
+          "credential": null,
+          "host": "LOCALHOST",
+          "key": "usdm-funding-info",
+          "path": "/fapi/v1/fundingInfo",
+          "port": 61588,
+          "protocol": {
+            "Https": {
+              "method": "Get",
+              "query_keys": []
+            }
+          },
+          "purpose": "SourceRead"
+        }
+      ]
+    }
+  },
+  "data_version": "fixture-v2",
+  "end_ms": 1788249480000,
+  "exchange_info_sha256": "fb75c7833fc5872725cef2c5508ec6cdf058bd0cdd1d838bf94b6bd9e7fe3041",
+  "identity": {
+    "environment": "GLOBAL",
+    "market": "USD_M",
+    "provider": "binance",
+    "source_id": "BINANCE_USDM",
+    "venue": "BINANCE"
+  },
+  "instrument": {
+    "activation": null,
+    "asset_class": "CRYPTOCURRENCY",
+    "base_currency": {
+      "code": "BTC",
+      "kind": "CRYPTO",
+      "precision": 8
+    },
+    "calendar_id": null,
+    "effective_from": null,
+    "effective_to": null,
+    "id": "BTCUSDT-PERP.BINANCE",
+    "instrument_type": "CRYPTO_PERPETUAL",
+    "lot_size": null,
+    "margin_currency": {
+      "code": "USDT",
+      "kind": "CRYPTO",
+      "precision": 8
+    },
+    "market_type": "DERIVATIVE",
+    "maximum_notional": null,
+    "maximum_price": null,
+    "maximum_quantity": null,
+    "minimum_notional": null,
+    "minimum_price": null,
+    "minimum_quantity": null,
+    "multiplier": "1",
+    "price_precision": 2,
+    "quantity_precision": 3,
+    "quote_currency": {
+      "code": "USDT",
+      "kind": "CRYPTO",
+      "precision": 8
+    },
+    "raw_symbol": "BTCUSDT",
+    "session_profile": null,
+    "settlement_currency": {
+      "code": "USDT",
+      "kind": "CRYPTO",
+      "precision": 8
+    },
+    "status": "ACTIVE",
+    "step_size": [
+      "0.001",
+      3
+    ],
+    "tick_size": [
+      "0.01",
+      2
+    ],
+    "timezone": "UTC",
+    "version": "1"
+  },
+  "provenance": "controlled-localhost-tls-wasm",
+  "start_ms": 1788249420000
+}

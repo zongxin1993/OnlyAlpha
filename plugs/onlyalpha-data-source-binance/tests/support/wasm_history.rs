@@ -16,53 +16,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[path = "usdm_replay_fixture.rs"]
+mod replay_fixture;
+
 const CA: &[u8] = include_bytes!("../../../../test-data/private-protocol-tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../test-data/private-protocol-tls/server.pem");
 const KEY: &[u8] = include_bytes!("../../../../test-data/private-protocol-tls/server-key.pem");
-pub(super) fn contract() -> Instrument {
-    let c = Currency {
-        code: "USDT".into(),
-        precision: 8,
-        kind: "CRYPTO".into(),
-    };
-    Instrument {
-        id: "BTCUSDT-PERP.BINANCE".into(),
-        raw_symbol: "BTCUSDT".into(),
-        asset_class: "CRYPTOCURRENCY".into(),
-        instrument_type: "CRYPTO_PERPETUAL".into(),
-        market_type: "DERIVATIVE".into(),
-        quote_currency: c.clone(),
-        settlement_currency: c.clone(),
-        base_currency: Some(Currency {
-            code: "BTC".into(),
-            ..c.clone()
-        }),
-        margin_currency: Some(c),
-        price_precision: 2,
-        quantity_precision: 3,
-        tick_size: ("0.01".into(), 2),
-        step_size: ("0.001".into(), 3),
-        multiplier: "1".into(),
-        minimum_quantity: None,
-        maximum_quantity: None,
-        minimum_notional: None,
-        maximum_notional: None,
-        minimum_price: None,
-        maximum_price: None,
-        lot_size: None,
-        version: "1".into(),
-        activation: None,
-        effective_from: None,
-        effective_to: None,
-        timezone: "UTC".into(),
-        calendar_id: None,
-        session_profile: None,
-        status: "ACTIVE".into(),
-    }
-}
 #[tokio::test]
 async fn usdm_tls_pages_are_confirmed_reopened_and_bound_to_the_original_request() {
-    for (kind, route, path, symbol_key) in [
+    let historical_routes = [
         (
             UsdmHistoryKind::Contract,
             "usdm-contract",
@@ -87,10 +49,27 @@ async fn usdm_tls_pages_are_confirmed_reopened_and_bound_to_the_original_request
             "/fapi/v1/fundingRate",
             "symbol",
         ),
-    ] {
-        confirmed_pages(kind, route, path, symbol_key, None, false).await;
+    ];
+    let mut replay_pages = Vec::new();
+    for (kind, route, path, symbol_key) in historical_routes {
+        if matches!(kind, UsdmHistoryKind::Mark | UsdmHistoryKind::Index) {
+            let captured =
+                confirmed_pages(kind, route, path, symbol_key, HistoryCase::ReplayFixture)
+                    .await
+                    .expect("missing controlled replay capture");
+            replay_pages.push(captured);
+        }
+    }
+    let [mark, index] = replay_pages
+        .try_into()
+        .ok()
+        .expect("expected MARK and INDEX captures");
+    replay_fixture::finish([mark, index]);
+
+    for (kind, route, path, symbol_key) in historical_routes {
+        confirmed_pages(kind, route, path, symbol_key, HistoryCase::Confirmed).await;
         if matches!(kind, UsdmHistoryKind::Contract) {
-            confirmed_pages(kind, route, path, symbol_key, None, true).await;
+            confirmed_pages(kind, route, path, symbol_key, HistoryCase::RecordingFailure).await;
         }
         let invalid = match kind {
             UsdmHistoryKind::Contract => vec![
@@ -104,9 +83,64 @@ async fn usdm_tls_pages_are_confirmed_reopened_and_bound_to_the_original_request
             }
         };
         for body in invalid {
-            confirmed_pages(kind, route, path, symbol_key, Some(body), false).await;
+            let rejected = RejectedPage {
+                status: 200,
+                content_type: Some("application/json"),
+                body,
+            };
+            confirmed_pages(
+                kind,
+                route,
+                path,
+                symbol_key,
+                HistoryCase::Rejected(rejected),
+            )
+            .await;
+        }
+        if matches!(kind, UsdmHistoryKind::Mark) {
+            let restricted = RejectedPage {
+                status: 451,
+                content_type: Some("text/html"),
+                body: "<html>Unavailable</html>".into(),
+            };
+            confirmed_pages(
+                kind,
+                route,
+                path,
+                symbol_key,
+                HistoryCase::Rejected(restricted),
+            )
+            .await;
+        }
+        if matches!(kind, UsdmHistoryKind::Index) {
+            let limited = RejectedPage {
+                status: 429,
+                content_type: None,
+                body: "Too many requests".into(),
+            };
+            confirmed_pages(
+                kind,
+                route,
+                path,
+                symbol_key,
+                HistoryCase::Rejected(limited),
+            )
+            .await;
         }
     }
+}
+
+enum HistoryCase {
+    Confirmed,
+    Rejected(RejectedPage),
+    RecordingFailure,
+    ReplayFixture,
+}
+
+struct RejectedPage {
+    status: u16,
+    content_type: Option<&'static str>,
+    body: String,
 }
 
 async fn confirmed_pages(
@@ -114,14 +148,28 @@ async fn confirmed_pages(
     route: &str,
     path: &'static str,
     symbol_key: &'static str,
-    malformed: Option<String>,
-    fail_recording: bool,
-) {
+    case: HistoryCase,
+) -> Option<replay_fixture::CapturedReplayPage> {
+    let controlled = matches!(case, HistoryCase::ReplayFixture);
+    let fail_recording = matches!(case, HistoryCase::RecordingFailure);
+    let rejected = match case {
+        HistoryCase::Rejected(page) => Some(page),
+        _ => None,
+    };
     let funding = matches!(kind, UsdmHistoryKind::Funding);
     let reference_history = matches!(kind, UsdmHistoryKind::Mark | UsdmHistoryKind::Index);
-    let invalid = malformed.is_some();
+    let invalid = rejected.is_some();
+    let status = rejected.as_ref().map_or(200, |page| page.status);
     let limit = if invalid { 2 } else { 1 };
-    let end = if funding { 100 } else { 120_000 };
+    let (start, end, data_version) = if controlled {
+        (
+            replay_fixture::START_MS,
+            replay_fixture::END_MS,
+            replay_fixture::DATA_VERSION,
+        )
+    } else {
+        (0, if funding { 100 } else { 120_000 }, "series-1")
+    };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let dir = env::var_os("ONLYALPHA_WASM_CORE_DIR").unwrap();
@@ -159,42 +207,46 @@ async fn confirmed_pages(
     ];
     let reference = route == "usdm-contract" && !invalid && !fail_recording;
     let fetch_reference = reference || reference_history;
-    let make_routes = |host: &str, port| {
-        Routes::new(
-            std::iter::once(Route {
-                key: route.into(),
-                host: host.into(),
-                port,
-                path: path.into(),
-                purpose: RouteUse::SourceRead,
-                protocol: RouteProtocol::Https {
-                    method: Method::Get,
-                    query_keys: [symbol_key, "startTime", "endTime", "limit"]
-                        .into_iter()
-                        .chain((!funding).then_some("interval"))
-                        .map(String::from)
-                        .collect(),
-                },
-                credential: None,
-                authentication: AuthenticationFields::default(),
-            })
-            .chain(ref_routes.iter().map(|(_, name, path)| Route {
-                key: name.to_string(),
-                port,
-                host: host.into(),
-                path: path.to_string(),
-                purpose: RouteUse::SourceRead,
-                protocol: RouteProtocol::Https {
-                    method: Method::Get,
-                    query_keys: Default::default(),
-                },
-                credential: None,
-                authentication: Default::default(),
-            })),
-        )
-        .unwrap()
+    let reference_bodies = if controlled {
+        [replay_fixture::EXCHANGE_INFO, REFERENCE_BODIES[1]]
+    } else {
+        REFERENCE_BODIES
     };
-    let routes = make_routes("LOCALHOST", port);
+    let make_routes = |host: &str, port| {
+        std::iter::once(Route {
+            key: route.into(),
+            host: host.into(),
+            port,
+            path: path.into(),
+            purpose: RouteUse::SourceRead,
+            protocol: RouteProtocol::Https {
+                method: Method::Get,
+                query_keys: [symbol_key, "startTime", "endTime", "limit"]
+                    .into_iter()
+                    .chain((!funding).then_some("interval"))
+                    .map(String::from)
+                    .collect(),
+            },
+            credential: None,
+            authentication: AuthenticationFields::default(),
+        })
+        .chain(ref_routes.iter().map(|(_, name, path)| Route {
+            key: name.to_string(),
+            port,
+            host: host.into(),
+            path: path.to_string(),
+            purpose: RouteUse::SourceRead,
+            protocol: RouteProtocol::Https {
+                method: Method::Get,
+                query_keys: Default::default(),
+            },
+            credential: None,
+            authentication: Default::default(),
+        }))
+        .collect::<Vec<_>>()
+    };
+    let route_definitions = make_routes("LOCALHOST", port);
+    let routes = Routes::new(route_definitions.clone()).unwrap();
     let installation = |configuration, routes: Routes| SourceInstallation {
         artifact_sha256: hashes[0].clone(),
         declaration: declaration(),
@@ -258,7 +310,7 @@ async fn confirmed_pages(
                 installation(input.clone(), routes.clone()),
                 None,
             );
-            assert_eq!(wasm.is_ok(), valid, "{url}");
+            assert_eq!(wasm.is_ok(), valid, "{url}: {:?}", wasm.err());
             assert_eq!(
                 PublicHttpDriver::usdm(&input, &trust, clock).is_ok(),
                 valid,
@@ -288,7 +340,7 @@ async fn confirmed_pages(
                 a(0),
                 a(1),
                 a(2),
-                installation(c.clone(), invalid_routes),
+                installation(c.clone(), Routes::new(invalid_routes).unwrap()),
                 None,
             )
             .unwrap();
@@ -318,9 +370,9 @@ async fn confirmed_pages(
     )
     .unwrap();
     let input = UsdmHistoryRequest {
-        instrument: contract(),
-        data_version: "series-1".into(),
-        start_ms: 0,
+        instrument: installation::usdm_instrument(),
+        data_version: data_version.into(),
+        start_ms: start,
         end_ms: end,
         kind,
     };
@@ -331,7 +383,11 @@ async fn confirmed_pages(
         port
     ));
     fs::create_dir(&root).unwrap();
-    let mut driver = PublicHttpDriver::usdm(&c, &trust, clock).unwrap();
+    let mut driver = replay_fixture::HistoryDriver::new(
+        PublicHttpDriver::usdm(&c, &trust, clock).unwrap(),
+        controlled,
+    );
+    let clock = replay_fixture::HistoryClock::new(clock, controlled);
     let server = std::thread::spawn(move || {
         let tls = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -371,7 +427,7 @@ async fn confirmed_pages(
             (stream, header)
         };
         if fetch_reference {
-            for ((_, _, path), body) in ref_routes.iter().zip(REFERENCE_BODIES) {
+            for ((_, _, path), body) in ref_routes.iter().zip(reference_bodies) {
                 let (mut stream, header) = read_request();
                 assert!(
                     String::from_utf8(header)
@@ -389,7 +445,8 @@ async fn confirmed_pages(
             }
         }
         let mut sent = Vec::new();
-        for start in [0, if funding { 2 } else { 60000 }] {
+        let starts = [start, start + if funding { 2 } else { 60_000 }];
+        for start in starts.into_iter().take(if controlled { 1 } else { 2 }) {
             let (mut stream, header) = read_request();
             let suffix = if funding { "" } else { "&interval=1m" };
             let page_end = if reference_history {
@@ -401,7 +458,10 @@ async fn confirmed_pages(
                 "GET {path}?{symbol_key}=BTCUSDT&startTime={start}&endTime={}&limit={limit}{suffix} ",
                 page_end - 1
             )));
-            let body = malformed.clone().unwrap_or_else(|| {
+            let body = if controlled {
+                replay_fixture::body(kind)
+            } else {
+                rejected.as_ref().map(|page| page.body.clone()).unwrap_or_else(|| {
                 if funding && start == 0 {
                     serde_json::json!([{"symbol":"BTCUSDT","fundingTime":1,"markPrice":"10","fundingRate":"0.001"}])
                 } else if funding {
@@ -409,9 +469,22 @@ async fn confirmed_pages(
                 } else {
                     serde_json::json!([candle(start)])
                 }.to_string()
-            });
+            })
+            };
             sent.push(body.clone());
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+            write!(stream, "HTTP/1.1 {status} Response\r\n").unwrap();
+            let content_type = rejected
+                .as_ref()
+                .map_or(Some("application/json"), |page| page.content_type);
+            if let Some(content_type) = content_type {
+                write!(stream, "Content-Type: {content_type}\r\n").unwrap();
+            }
+            write!(
+                stream,
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
             stream.conn.send_close_notify();
             stream.flush().unwrap();
             if invalid || fail_recording {
@@ -420,7 +493,7 @@ async fn confirmed_pages(
         }
         sent
     });
-    let binding = if fetch_reference {
+    let exchange_info = if fetch_reference {
         let mut op = session
             .start(
                 OperationRequest::FetchUsdmPublicReference,
@@ -435,29 +508,33 @@ async fn confirmed_pages(
         };
         assert_eq!(parts.len(), 2);
         for ((part, (role, _, path)), original) in
-            parts.iter().zip(ref_routes).zip(REFERENCE_BODIES)
+            parts.iter().zip(ref_routes).zip(reference_bodies)
         {
             assert_eq!(part.role, role);
             assert_eq!(part.source_ref, path);
             assert_eq!(part.bytes, original.as_bytes());
             assert_eq!(part.original_sha256, original_sha256(original.as_bytes()));
         }
-        if reference_history {
-            let expected = original_sha256(REFERENCE_BODIES[0].as_bytes());
-            Some(
-                UsdmReferenceHistoryBinding::from_exchange_info(&parts[0], &expected, "BTCUSDT")
-                    .unwrap(),
-            )
-        } else {
-            None
-        }
+        parts.into_iter().next()
     } else {
         None
     };
+    let capture_id = match (controlled, kind) {
+        (true, UsdmHistoryKind::Mark) => "controlled-mark",
+        (true, UsdmHistoryKind::Index) => "controlled-index",
+        _ => "capture",
+    };
+    let binding = exchange_info
+        .as_ref()
+        .filter(|_| reference_history)
+        .map(|part| {
+            let expected = original_sha256(reference_bodies[0].as_bytes());
+            UsdmReferenceHistoryBinding::from_exchange_info(part, &expected, "BTCUSDT").unwrap()
+        });
     let open = || {
         let recorder = FileHistoryRecorder::open(
             &root,
-            "capture",
+            capture_id,
             &hashes[0],
             identity.clone(),
             scope.clone(),
@@ -477,7 +554,7 @@ async fn confirmed_pages(
     let result = {
         let mut op = match &binding {
             Some(binding) => session.start_usdm_reference_history(
-                input,
+                input.clone(),
                 binding,
                 &mut driver,
                 &clock,
@@ -499,7 +576,7 @@ async fn confirmed_pages(
         assert_eq!(fs::read_dir(root.join("capture")).unwrap().count(), 1);
         drop(reopened);
         fs::remove_dir_all(root).unwrap();
-        return;
+        return None;
     }
     if invalid {
         assert!(result.is_err());
@@ -510,7 +587,7 @@ async fn confirmed_pages(
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().into_string().unwrap())
             .find(|s| s.starts_with("0000000000000001-"))
-            .unwrap();
+            .unwrap_or_else(|| panic!("missing recorded response with HTTP status {status}"));
         let receipt = onlyalpha_wasm_host::io::Receipt {
             sequence: 1,
             sha256: filename.split_once('-').unwrap().1.into(),
@@ -519,17 +596,39 @@ async fn confirmed_pages(
         let onlyalpha_wasm_host::source_plugin::SourceRaw::Http(raw) = row.raw else {
             panic!("missing raw response")
         };
+        assert_eq!(raw.status, status);
         assert_eq!(raw.bytes, sent[0].as_bytes());
         assert!(row.value.facts.is_empty());
         assert!(reopened.finish(&scope, &[receipt]).is_err());
         drop(reopened);
         fs::remove_dir_all(root).unwrap();
-        return;
+        return None;
     }
     let result = result.unwrap();
     let SourceOutput::Finished(OperationResult::Facts(batch)) = result else {
         panic!("missing confirmed pages")
     };
+    drop(store);
+    let mut reopened = open().unwrap();
+    reopened.finish(&scope, &batch.receipts).unwrap();
+    if controlled {
+        assert_eq!(batch.facts.len(), 1);
+        let capture = replay_fixture::capture(
+            replay_fixture::CaptureContext {
+                root: &root,
+                hashes: &hashes,
+                identity: &identity,
+                input: &input,
+                routes: &route_definitions,
+                exchange_info: exchange_info.as_ref().expect("missing frozen exchangeInfo"),
+            },
+            &reopened,
+            &batch.receipts,
+        );
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+        return Some(capture);
+    }
     assert_eq!(batch.receipts.len(), 2);
     assert_eq!(batch.facts.len(), if funding { 0 } else { 2 });
     if reference_history {
@@ -552,9 +651,6 @@ async fn confirmed_pages(
             assert_eq!(fact.value, ("2".into(), 0));
         }
     }
-    drop(store);
-    let mut reopened = open().unwrap();
-    reopened.finish(&scope, &batch.receipts).unwrap();
     assert!(reopened.finish(&scope, &batch.receipts[..1]).is_err());
     let row = reopened.read_confirmed(&batch.receipts[1]).unwrap();
     assert_eq!(row.operation, scope);
@@ -567,6 +663,7 @@ async fn confirmed_pages(
     drop(reopened);
     assert!(open().is_err());
     fs::remove_dir_all(root).unwrap();
+    None
 }
 
 fn candle(start: i64) -> serde_json::Value {

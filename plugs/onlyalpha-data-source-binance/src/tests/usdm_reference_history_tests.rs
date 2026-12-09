@@ -244,10 +244,11 @@ fn reference_history_checks_price_shape_time_grid_and_closed_receipt() {
             1,
             received,
         )
+        .map(|page| page.facts)
     };
     let at_close = EVENT * 1_000_000;
     assert_eq!(
-        parse(RAW, at_close).unwrap().facts[0].ts_init().to_string(),
+        parse(RAW, at_close).unwrap()[0].ts_init().to_string(),
         "2020-06-04T07:42:00Z"
     );
     assert!(parse(RAW, at_close - 1).is_err());

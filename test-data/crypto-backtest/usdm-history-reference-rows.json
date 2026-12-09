@@ -1,0 +1,72 @@
+[
+  {
+    "facts": [
+      {
+        "data_version": "fixture-v2",
+        "fact_id": "BINANCE-USDM-HISTORY-MARK-63a9b346b05979af9404e10fb13275ba65e39008c9448a8bf0d927f4538553af",
+        "instrument_id": {
+          "schema_version": 1,
+          "symbol": {
+            "schema_version": 1,
+            "value": "BTCUSDT-PERP"
+          },
+          "venue": {
+            "schema_version": 1,
+            "value": "BINANCE"
+          }
+        },
+        "kind": "MARK",
+        "provider_evidence_id": "BINANCE-USDM-HISTORY-ROW-a52f09f860ac57eac0e63003c68968da8a2baac8d07fa959a7bf861f3c8a943e",
+        "revision": 0,
+        "schema_version": 2,
+        "source": "BINANCE_USDM",
+        "source_record_hash": "a52f09f860ac57eac0e63003c68968da8a2baac8d07fa959a7bf861f3c8a943e",
+        "source_sequence": 29804157,
+        "ts_event": "2026-09-01T07:58:00Z",
+        "ts_init": "2026-09-01T07:58:01Z",
+        "value": {
+          "precision": 2,
+          "schema_version": 1,
+          "value": "60000.00"
+        }
+      }
+    ],
+    "raw": "[1788249420000,\"60000.00\",\"60010.00\",\"59980.00\",\"60000.00\",\"0\",1788249479999,\"0\",0,\"0\",\"0\",\"0\"]",
+    "raw_sha256": "a52f09f860ac57eac0e63003c68968da8a2baac8d07fa959a7bf861f3c8a943e"
+  },
+  {
+    "facts": [
+      {
+        "data_version": "fixture-v2",
+        "fact_id": "BINANCE-USDM-HISTORY-INDEX-01177c8cf34913dbd2f0da68ff8abcf68d512006ba85da03496b000a5f343d4a",
+        "instrument_id": {
+          "schema_version": 1,
+          "symbol": {
+            "schema_version": 1,
+            "value": "BTCUSDT-PERP"
+          },
+          "venue": {
+            "schema_version": 1,
+            "value": "BINANCE"
+          }
+        },
+        "kind": "INDEX",
+        "provider_evidence_id": "BINANCE-USDM-HISTORY-ROW-ac24f30ea6c9c36e8b74c20eb2a53e4b3d933367f97c65fb8a824a581f98014a",
+        "revision": 0,
+        "schema_version": 2,
+        "source": "BINANCE_USDM",
+        "source_record_hash": "ac24f30ea6c9c36e8b74c20eb2a53e4b3d933367f97c65fb8a824a581f98014a",
+        "source_sequence": 29804157,
+        "ts_event": "2026-09-01T07:58:00Z",
+        "ts_init": "2026-09-01T07:58:01Z",
+        "value": {
+          "precision": 2,
+          "schema_version": 1,
+          "value": "59990.00"
+        }
+      }
+    ],
+    "raw": "[1788249420000,\"59990.00\",\"60010.00\",\"59980.00\",\"59990.00\",\"0\",1788249479999,\"0\",0,\"0\",\"0\",\"0\"]",
+    "raw_sha256": "ac24f30ea6c9c36e8b74c20eb2a53e4b3d933367f97c65fb8a824a581f98014a"
+  }
+]

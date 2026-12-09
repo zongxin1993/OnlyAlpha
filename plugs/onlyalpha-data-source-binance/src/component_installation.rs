@@ -194,7 +194,7 @@ impl TransportDriver for PublicHttpDriver {
 
 #[path = "observation_store.rs"]
 mod observation_store;
-pub use observation_store::FileHistoryRecorder;
+pub use observation_store::{FileHistoryRecorder, VerifiedUsdmReferenceRow};
 #[path = "component_stream_transport.rs"]
 mod stream_transport;
 pub use stream_transport::PublicTransport;

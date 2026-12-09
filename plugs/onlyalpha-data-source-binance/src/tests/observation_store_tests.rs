@@ -353,6 +353,7 @@ fn complete_usdm_reference_captures_reopen_with_their_original_ordered_receipts(
         assert_eq!(frozen_a[0].initialized_at, "1970-01-01T00:02:00.001000Z");
         assert_ne!(a, b);
         assert!(recorder_a.finish(&operation, &b).is_err());
+        assert!(recorder_a.read_usdm_reference_history(&b).is_err());
         assert!(recorder_a.read_confirmed(&b[0]).is_err());
         assert_eq!(read_window(&mut recorder_a, &operation, &a), frozen_a);
         drop(recorder_a);
@@ -371,8 +372,49 @@ fn complete_usdm_reference_captures_reopen_with_their_original_ordered_receipts(
         assert_eq!(revised[0].value.0, "106");
         assert_ne!(revised[0].lineage.fact_id, frozen_a[0].lineage.fact_id);
         assert_eq!(revised[1].lineage.fact_id, frozen_a[1].lineage.fact_id);
+        let original_rows = reopen("a").read_usdm_reference_history(&a).unwrap();
+        let revised_rows = reopen("b").read_usdm_reference_history(&b).unwrap();
+        assert_eq!(
+            original_rows[0].source_cut_row()["facts"][0]["value"]["value"],
+            "105"
+        );
+        assert_eq!(
+            revised_rows[0].source_cut_row()["facts"][0]["value"]["value"],
+            "106"
+        );
 
         let mut split_recorder = reopen("split");
+        let rows = split_recorder.read_usdm_reference_history(&split).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, raw) in rows.iter().zip([FIRST_PAGE, SECOND_PAGE]) {
+            let original = &raw[1..raw.len() - 1];
+            assert_eq!(row.raw.as_bytes(), original);
+            assert_eq!(
+                row.source_cut_row()["raw_sha256"],
+                original_sha256(original)
+            );
+            assert_eq!(row.request_started_at_ns, END_NS);
+            assert_eq!(row.received_at_ns, RECEIVED_NS);
+        }
+        assert_eq!(
+            rows[0].source_cut_row()["facts"][0]["value"]["value"],
+            "105.00"
+        );
+        assert!(
+            split_recorder
+                .read_usdm_reference_history(&split[..1])
+                .is_err()
+        );
+        assert!(
+            split_recorder
+                .read_usdm_reference_history(&[split[1].clone(), split[0].clone()])
+                .is_err()
+        );
+        assert!(
+            split_recorder
+                .read_usdm_reference_history(&[b[0].clone(), split[1].clone()])
+                .is_err()
+        );
         let repaged = read_window(&mut split_recorder, &operation, &split);
         for (original, split) in frozen_a.iter().zip(&repaged) {
             assert_eq!(original.lineage.fact_id, split.lineage.fact_id);
@@ -397,6 +439,7 @@ fn complete_usdm_reference_captures_reopen_with_their_original_ordered_receipts(
         fs::write(path, b"truncated archive").unwrap();
         assert!(split_recorder.read_confirmed(&split[1]).is_err());
         assert!(split_recorder.finish(&operation, &split).is_err());
+        assert!(split_recorder.read_usdm_reference_history(&split).is_err());
     }
 }
 
@@ -461,6 +504,11 @@ fn independently_hashed_usdm_pages_cannot_replace_proof_or_extend_coverage() {
             let mut recorder = recorder
                 .with_usdm_reference_history(binding.clone())
                 .unwrap();
+            assert!(
+                recorder
+                    .read_usdm_reference_history(std::slice::from_ref(&receipt))
+                    .is_err()
+            );
             assert!(
                 recorder.finish(&operation, &[receipt]).is_err(),
                 "{capture}"
