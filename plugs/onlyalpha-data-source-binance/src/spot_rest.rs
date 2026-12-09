@@ -179,7 +179,7 @@ impl PublicRest {
             .ok_or(Error::Shape)
     }
 }
-fn decode_gzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn decode_gzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
     let decoder = flate2::bufread::MultiGzDecoder::new(bytes);
     let mut out = Vec::new();
     decoder

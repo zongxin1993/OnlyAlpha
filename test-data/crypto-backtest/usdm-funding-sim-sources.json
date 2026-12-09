@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "utc_day": "2026-12-01",
+  "interval": "1m",
+  "spot_instrument": "BTCUSDT.BINANCE",
+  "perpetual_instrument": "BTCUSDT-PERP.BINANCE",
+  "zip_file": "BTCUSDT-1m-2026-12-01.zip",
+  "csv_member": "BTCUSDT-1m-2026-12-01.csv",
+  "archives": {
+    "spot": {
+      "zip_uri": "https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-01.zip",
+      "zip_sha256": "a5cfcc32116a9f642448b8de20f0862878810deddc610a8d7c9256bf5bbf031c",
+      "csv_sha256": "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
+      "checksum_sha256": "4f574e635a64213b1b29a8bfcb7a6336ca9033aff86e7f168ceaa3e904709ff2",
+      "zip_receipt_sha256": "1c23b6fdd46f7ea09c662bdc64af87f58c637249665d1c63dbae53fcd3837cd7",
+      "checksum_receipt_sha256": "59a6a79b2b9831090b2813dd51fb8e6c70bb393feb8b47a892b0ac334182fb84"
+    },
+    "contract": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-01.zip",
+      "zip_sha256": "6ba8499ddaae539e72e75a21d1b9598d5aff5f6cea5f3ceda640ba7c000e23d4",
+      "csv_sha256": "2e8df214cdf2dfaa0e62a64275f4823f730ae82f68984e0f1ec5c0f9c2bd174d",
+      "checksum_sha256": "3b11143b315f5452f74baaadbb40d94c305cabe4e327ba4a28b9836feba4eda5",
+      "zip_receipt_sha256": "4f7dc3ea490879d2e2d09db2ef62de8005d56adacc94dd32493c3d405e69aafe",
+      "checksum_receipt_sha256": "78e0a8a5b91c760c3163e2af7df90f2675719943ada74ab1c57be85b6fcd12bc"
+    },
+    "mark": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/markPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-12-01.zip",
+      "zip_sha256": "5399971e6c8ab4c8491e582ae307872dd69c6f4fa4c400de95b56ca49b60a8be",
+      "csv_sha256": "eff6e9110d36016800c32375181ad6f31582d6e66eeff32aa72b39a28dc827c2",
+      "checksum_sha256": "c95f624f6056521a3633f7caa9dcf1bec8c4a7dc76bbef55d2e652fca96bc19f",
+      "zip_receipt_sha256": "4f49d9004e48add2c14a2388e2e0f8a2b37cf7c845bd31841b3f3206f0f0c943",
+      "checksum_receipt_sha256": "e36c716c24bb5e90aa99a65bbbe06d766967f58a9cf863f1f87d4669646c194f"
+    },
+    "index": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/indexPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-12-01.zip",
+      "zip_sha256": "163aac7113d85e8820e8df13a201826825ccff90a3684be980789f7a6975c844",
+      "csv_sha256": "bd4060926dfed98c7d947dee4839371b81f566752b7cdea047c7f4f14f976d86",
+      "checksum_sha256": "02cb7902fc122b9ba823fbe83f2146a00c0c0d0bb3ff8ddd97be9315fdc0fdc2",
+      "zip_receipt_sha256": "d1309342f3c8fe1205ed61f23457d59f6a7e586d7c5f25aaeacdea8dfb591524",
+      "checksum_receipt_sha256": "6e99e18956b6a8ae2a92fb5a5e558a343369931be0f4b1ff0143d332b0de3b0f"
+    }
+  },
+  "tardis": {
+    "uri": "https://api.tardis.dev/v1/data-feeds/binance-futures?from=2026-12-01&offset=485&sliceSize=3&filters=%5B%7B%22channel%22%3A%22fundingRate%22%2C%22symbols%22%3A%5B%22btcusdt%22%5D%7D%5D",
+    "receipt_sha256": "983b08831aa2023c1d3141340de074c7a9f9351dab6fac9b0292037ea0ebb059",
+    "gzip_sha256": "73298cf2776bf4891f345f5111ee530c87429d5b8c1f75eb78fd80c7c1cefb1a",
+    "ndjson_sha256": "374ef8000b1b897fc60da376d2ad4c782d792fc12c058b84fe6f6f42de4fdee8",
+    "target": {
+      "line_zero_based": 0,
+      "line_sha256": "a7b7d8ad4d273062a7c99274db864e0c3787cc255d9d93ce12c5708d9d1979b8",
+      "tardis_captured_at": "2026-12-01T08:05:00.0209327Z",
+      "stream": "btcusdt@fundingRate",
+      "generated": true,
+      "data": {
+        "symbol": "BTCUSDT",
+        "rateType": "Regular",
+        "fundingTime": 1796112000000,
+        "fundingRate": "0.00009480",
+        "markPrice": "60669.90000000"
+      }
+    },
+    "outside_window": {
+      "included_in_replay": false,
+      "funding_time_ms": 1796140800007
+    },
+    "binance_http_page": null,
+    "binance_published_at": null,
+    "binance_realtime_received_at": null
+  }
+}

@@ -13,6 +13,7 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 31 * 24 * 60;
 const SOURCE: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_PUBLIC_ARCHIVE";
 const DATA_VERSION: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@1";
+const MICROSECOND_DATA_VERSION: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@2";
 
 /// Validated original CSV for one Binance Spot archive file.
 pub struct SpotMinuteArchive {
@@ -20,6 +21,7 @@ pub struct SpotMinuteArchive {
     snapshot: String,
     start_ms: i64,
     end_ms: i64,
+    units_per_ms: i64,
 }
 
 impl SpotMinuteArchive {
@@ -30,6 +32,26 @@ impl SpotMinuteArchive {
         expected_sha256: &str,
         start_ms: i64,
         rows: usize,
+    ) -> Result<Self> {
+        Self::open_with_units(reader, expected_sha256, start_ms, rows, 1)
+    }
+
+    /// 读取原始时间字段使用微秒的档案。窗口参数仍为 Unix 毫秒。
+    pub fn open_microseconds(
+        reader: impl Read,
+        expected_sha256: &str,
+        start_ms: i64,
+        rows: usize,
+    ) -> Result<Self> {
+        Self::open_with_units(reader, expected_sha256, start_ms, rows, 1_000)
+    }
+
+    fn open_with_units(
+        reader: impl Read,
+        expected_sha256: &str,
+        start_ms: i64,
+        rows: usize,
+        units_per_ms: i64,
     ) -> Result<Self> {
         if start_ms < 0 || start_ms % MINUTE_MS != 0 || !(1..=MAX_ROWS).contains(&rows) {
             return Err(Error::Range);
@@ -54,21 +76,23 @@ impl SpotMinuteArchive {
             return Err(Error::Evidence);
         }
         let csv = String::from_utf8(bytes).map_err(|_| Error::Shape)?;
-        let mut expected_open = start_ms;
+        let minute = MINUTE_MS * units_per_ms;
+        let mut expected_open = start_ms.checked_mul(units_per_ms).ok_or(Error::Range)?;
+        let end = end_ms.checked_mul(units_per_ms).ok_or(Error::Range)?;
         for line in csv.lines() {
-            if expected_open == end_ms {
+            if expected_open == end {
                 return Err(Error::Range);
             }
             let row = Kline::parse(line)?;
-            if row.open_ms != expected_open {
+            if row.open != expected_open {
                 return Err(Error::Order);
             }
-            expected_open += MINUTE_MS;
-            if row.close_ms != expected_open - 1 {
+            expected_open += minute;
+            if row.close != expected_open - 1 {
                 return Err(Error::Range);
             }
         }
-        if expected_open != end_ms {
+        if expected_open != end {
             return Err(Error::Range);
         }
         Ok(Self {
@@ -76,6 +100,7 @@ impl SpotMinuteArchive {
             snapshot,
             start_ms,
             end_ms,
+            units_per_ms,
         })
     }
 
@@ -114,11 +139,19 @@ impl SpotMinuteArchive {
             .lines()
             .skip(offset)
             .take(count)
-            .map(|line| spot_normalize::rest_bar(&Kline::parse(line)?.as_rest_row(), instrument))
+            .map(|line| {
+                let normalized = Kline::parse(line)?.as_rest_row(self.units_per_ms);
+                spot_normalize::rest_bar(&normalized, instrument)
+            })
             .collect::<Result<Vec<_>>>()?;
         let id = raw_sha256(SOURCE.as_bytes());
+        let data_version = if self.units_per_ms == 1 {
+            DATA_VERSION
+        } else {
+            MICROSECOND_DATA_VERSION
+        };
         let binding = json!([
-            DATA_VERSION,
+            data_version,
             id,
             self.snapshot,
             from_ms,
@@ -130,6 +163,7 @@ impl SpotMinuteArchive {
             id,
             snapshot: self.snapshot.clone(),
             dataset_binding: raw_sha256(binding.to_string().as_bytes()),
+            data_version,
             bars,
         })
     }
@@ -141,6 +175,7 @@ pub struct SpotMinuteWindow {
     id: String,
     snapshot: String,
     dataset_binding: String,
+    data_version: &'static str,
     bars: Vec<OnlyBar>,
 }
 
@@ -158,7 +193,7 @@ impl SpotMinuteWindow {
     }
 
     pub fn data_version(&self) -> &str {
-        DATA_VERSION
+        self.data_version
     }
 
     pub fn bars(&self) -> &[OnlyBar] {
@@ -172,8 +207,8 @@ impl SpotMinuteWindow {
 
 struct Kline<'a> {
     fields: [&'a str; 12],
-    open_ms: i64,
-    close_ms: i64,
+    open: i64,
+    close: i64,
     trades: i64,
 }
 
@@ -202,22 +237,22 @@ impl<'a> Kline<'a> {
         };
         Ok(Self {
             fields,
-            open_ms: integer(fields[0])?,
-            close_ms: integer(fields[6])?,
+            open: integer(fields[0])?,
+            close: integer(fields[6])?,
             trades: integer(fields[8])?,
         })
     }
 
-    fn as_rest_row(&self) -> Value {
+    fn as_rest_row(&self, units_per_ms: i64) -> Value {
         let f = &self.fields;
         json!([
-            self.open_ms,
+            self.open / units_per_ms,
             f[1],
             f[2],
             f[3],
             f[4],
             f[5],
-            self.close_ms,
+            self.close / units_per_ms,
             f[7],
             self.trades,
             f[9],
@@ -269,6 +304,44 @@ mod tests {
             open(&format!("{FIRST}\n{short}"), 2),
             Err(Error::Shape)
         ));
+    }
+
+    #[test]
+    fn validates_microsecond_boundaries_before_normalizing_to_milliseconds() {
+        let first = FIRST.replace("59999", "59999999");
+        let second = SECOND
+            .replacen("60000", "60000000", 1)
+            .replacen("119999", "119999999", 1);
+        let microsecond_csv = format!("{first}\n{second}\n");
+        let open_micros = |raw: &str| {
+            SpotMinuteArchive::open_microseconds(raw.as_bytes(), &raw_sha256(raw.as_bytes()), 0, 2)
+        };
+        let microsecond_archive = open_micros(&microsecond_csv).unwrap();
+        for bad_close in ["59999998", "60000000", "59999"] {
+            assert!(matches!(
+                open_micros(&microsecond_csv.replace("59999999", bad_close)),
+                Err(Error::Range)
+            ));
+        }
+        assert!(matches!(open(&microsecond_csv, 2), Err(Error::Range)));
+
+        let instrument = spot_normalize::instrument(&json!({
+            "symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","status":"TRADING","filters":[
+                {"filterType":"PRICE_FILTER","tickSize":"0.01000000"},
+                {"filterType":"LOT_SIZE","stepSize":"0.00001000","minQty":"0.00001000"}
+            ]
+        }))
+        .unwrap();
+        let micros = microsecond_archive
+            .bars(&instrument, MINUTE_MS, 2 * MINUTE_MS)
+            .unwrap();
+        let millis = open(&format!("{FIRST}\n{SECOND}\n"), 2)
+            .unwrap()
+            .bars(&instrument, MINUTE_MS, 2 * MINUTE_MS)
+            .unwrap();
+        assert_eq!(micros.bars()[0].to_record(), millis.bars()[0].to_record());
+        assert_eq!(micros.snapshot(), raw_sha256(microsecond_csv.as_bytes()));
+        assert_ne!(micros.dataset_binding(), millis.dataset_binding());
     }
 
     #[test]

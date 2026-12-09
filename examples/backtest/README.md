@@ -59,6 +59,18 @@ cargo run --locked --offline -p onlyalpha-backtest-example --bin usdm_perpetual 
 
 回放窗口按开盘时刻左闭右开，为 `07:54–07:59 UTC`。Contract 在 K 线闭合时进入模拟时钟，MARK／INDEX 在闭合后一秒可见。策略以已经可见的 Contract 收盘价计算开多和只减仓限价，模拟券商检查下一根闭合 K 线是否触价。MARK 参与估值，INDEX 作为冻结来源证据进入 Run 绑定。示例执行两次，并核对 Run、成交及账本完全一致。窗口止于模拟资金费边界之前，使用固定的模拟手续费、杠杆和保证金参数。官方日包是事后归档，模拟可见时刻只适用于本回测。 [实施方案](../../docs/superpowers/plans/2026-12-09-binance-usdm-archive-backtest.md)
 
+### Binance USD-M 单次资金费模拟
+
+用 `--funding-sim-archive-dir` 指向一次留存采集的根目录。目录应包含 `spot`、`contract`、`mark`、`index` 各自的校验文件、ZIP、解压 CSV 和取回记录，以及 `tardis-target` 的 gzip 响应、解码原行和取回记录。
+
+```bash
+cargo run --locked --offline -p onlyalpha-backtest-example --bin usdm_perpetual -- --funding-sim-archive-dir target/binance-replay-funding-2026-12-01/acquisition-20261209T063849.853990Z
+```
+
+例程校验 2026-12-01 同日归档，并使用 Tardis 原行中的标记价和费率回放 08:00 UTC 的单次结算。结算配对按模拟时钟于 08:00:20 可见，08:00:21 推进后入账。Tardis 的实际采集时间为 08:05:00.0209327 UTC。独立对账预期为 0.002 BTC 多仓扣款 0.01150301 USDT，并检查重复推进与错误输入。[冻结模拟规则](../../test-data/crypto-backtest/usdm-funding-sim-rules-v1.json) · [运行配置](../../test-data/crypto-backtest/usdm-funding-sim-configuration-v1.json)
+
+市场和账户模拟规则覆盖 `[07:54:00, 08:01:00) UTC`，费表日序从此模拟交易日开始。高保真历史回放仍需证明当时实际生效的交易所规则和数据的实际可见时间。
+
 ## 组合策略装配
 
 [库目标](src/lib.rs)挂载实际的[每周动量 Rust 作者文件](../strategy/weekly_momentum_top10.rs)，导出 `WEEKLY_MOMENTUM_TOP10` 静态条目。受信任的宿主将它纳入 `NativePortfolioRegistry` 的静态入口表，按冻结定义装载后交给 `PortfolioCallback`，并提供已绑定的投资域、交易日历、因子、经济端口和场所端口。周动量策略与 Runtime 受控回测共用同一份 Rust 实现。

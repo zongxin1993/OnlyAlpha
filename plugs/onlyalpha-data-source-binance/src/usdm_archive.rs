@@ -148,6 +148,57 @@ impl UsdmMinuteArchive {
         data_version: &str,
         visibility_delay_ns: u64,
     ) -> Result<Vec<Value>> {
+        self.reference_rows_for(
+            instrument,
+            from_ms,
+            to_ms,
+            data_version,
+            visibility_delay_ns,
+            ARCHIVE_REFERENCE_SOURCE,
+        )
+    }
+
+    /// 用统一模拟来源生成 MARK 或 INDEX，原档案与原行证据照常绑定。
+    pub fn funding_sim_reference_rows(
+        &self,
+        instrument: &OnlyInstrument,
+        from_ms: i64,
+        to_ms: i64,
+        data_version: &str,
+        visibility_delay_ns: u64,
+    ) -> Result<Vec<Value>> {
+        self.reference_rows_for(
+            instrument,
+            from_ms,
+            to_ms,
+            data_version,
+            visibility_delay_ns,
+            crate::usdm_funding_replay::SOURCE,
+        )
+    }
+
+    /// 读取选定 MARK 原行的开盘价，用于交叉核对结算原行。
+    pub fn mark_open(&self, instrument: &OnlyInstrument, open_ms: i64) -> Result<OnlyDecimal> {
+        if self.kind != UsdmArchiveKind::Mark {
+            return Err(Error::Evidence);
+        }
+        let end_ms = open_ms.checked_add(MINUTE_MS).ok_or(Error::Range)?;
+        let raw = self
+            .window(instrument, open_ms, end_ms)?
+            .next()
+            .ok_or(Error::Range)?;
+        decimal(Minute::parse(raw)?.fields[1])
+    }
+
+    fn reference_rows_for(
+        &self,
+        instrument: &OnlyInstrument,
+        from_ms: i64,
+        to_ms: i64,
+        data_version: &str,
+        visibility_delay_ns: u64,
+        source: &str,
+    ) -> Result<Vec<Value>> {
         let (kind_name, kind) = match self.kind {
             UsdmArchiveKind::Mark => ("MARK", OnlyReferencePriceKind::Mark),
             UsdmArchiveKind::Index => ("INDEX", OnlyReferencePriceKind::Index),
@@ -160,6 +211,11 @@ impl UsdmMinuteArchive {
             return Err(Error::Range);
         }
         let id = instrument.specification().instrument_id();
+        let fact_domain = if source == ARCHIVE_REFERENCE_SOURCE {
+            "BINANCE_USDM_ARCHIVE_BACKTEST_REFERENCE_V1"
+        } else {
+            "BINANCE_USDM_FUNDING_SIM_REPLAY_REFERENCE_V1"
+        };
         self.window(instrument, from_ms, to_ms)?
             .map(|raw| {
                 let row = Minute::parse(raw)?;
@@ -173,7 +229,7 @@ impl UsdmMinuteArchive {
                 let visible_ns = i128::from(end_ms) * 1_000_000 + i128::from(visibility_delay_ns);
                 let row_sha256 = original_sha256(raw.as_bytes());
                 let fact_digest = original_sha256(&onlyalpha_json::compact_bytes(&json!([
-                    "BINANCE_USDM_ARCHIVE_BACKTEST_REFERENCE_V1",
+                    fact_domain,
                     id.to_string(),
                     kind_name,
                     row.open_ms,
@@ -200,7 +256,7 @@ impl UsdmMinuteArchive {
                     ts_init: OnlyTimestamp::from_unix_nanos(visible_ns.into())
                         .to_datetime_exact()
                         .map_err(|_| Error::Range)?,
-                    source: ARCHIVE_REFERENCE_SOURCE.into(),
+                    source: source.into(),
                     source_sequence: (row.open_ms / MINUTE_MS).into(),
                     data_version: data_version.into(),
                     revision: 0.into(),

@@ -1,0 +1,194 @@
+{
+  "schema_version": 3,
+  "account_checkpoint_version": 5,
+  "engine": "engine",
+  "runtime": "runtime",
+  "account": "backtest-account",
+  "gateway": "virtual",
+  "generation": "13a6845af30f385a38a9f14baaeed212fdb6a54e957541ec1f56d4c740a93ab7",
+  "runtime_kind": "BACKTEST",
+  "currency": {
+    "schema_version": 1,
+    "code": "USDT",
+    "precision": 8,
+    "currency_type": "CRYPTO"
+  },
+  "initial_cash": "100.00000000",
+  "capitals": {
+    "cluster": "100.00000000"
+  },
+  "profiles": {
+    "cluster": {
+      "schema_version": 1,
+      "instruments": [
+        "BTCUSDT-PERP.BINANCE"
+      ],
+      "rules": []
+    }
+  },
+  "instruments": [
+    {
+      "schema_version": 1,
+      "id": "BTCUSDT-PERP.BINANCE",
+      "price_precision": 2,
+      "quantity_precision": 3,
+      "multiplier": "1"
+    }
+  ],
+  "perpetual": {
+    "schema_version": 1,
+    "instrument": "BTCUSDT-PERP.BINANCE",
+    "account": "backtest-account",
+    "cluster": "cluster",
+    "data_version": "binance-usdm-funding-sim-2026-12-01-v1",
+    "source": "BINANCE_USDM_FUNDING_SIM_REPLAY",
+    "market_binding": "13a6845af30f385a38a9f14baaeed212fdb6a54e957541ec1f56d4c740a93ab7",
+    "market_product": "BINANCE_USDM",
+    "policy_fingerprint": "d4d0dab5d4b772771b0a67605e9cf7e0b57cd3d28d40106b2b9ef63f16c480e0",
+    "compiled_policy_json": "{\"account_coverage_end\":\"2026-12-01T08:01:00Z\",\"account_coverage_start\":\"2026-12-01T07:54:00Z\",\"account_reference\":\"05b2d497133679edc8e34e9d0ed2f9b97419a63e6d047b15908234d50fc4be07\",\"as_of\":\"2026-12-01T07:54:00Z\",\"binding_fingerprint\":\"13a6845af30f385a38a9f14baaeed212fdb6a54e957541ec1f56d4c740a93ab7\",\"compiled_policy_version\":2,\"continuous_24x7\":true,\"contract_multiplier\":\"1\",\"contract_type\":\"LINEAR\",\"coverage_end\":\"2026-12-01T08:01:00Z\",\"coverage_start\":\"2026-12-01T07:54:00Z\",\"funding_schedule\":{\"boundary_offset_seconds\":0,\"interval_seconds\":28800,\"provider_semantic_version\":\"ONLYALPHA_OFFLINE_SIMULATION@1\",\"valuation_price_kind\":\"MARK\"},\"instrument_id\":\"BTCUSDT-PERP.BINANCE\",\"leverage\":\"10\",\"margin_mode\":\"CROSS\",\"margin_segments\":[{\"initial_intercept\":\"0\",\"initial_slope\":\"0.10\",\"lower_bound\":\"0\",\"maintenance_intercept\":\"0\",\"maintenance_slope\":\"0.004\",\"upper_bound\":\"100000\"}],\"market_product\":\"BINANCE_USDM\",\"market_reference\":\"7159988d4b155746ec1b5618fa89d8bdcb7578e5de8804aa2377dd4a2cee91b9\",\"maximum_notional\":null,\"maximum_price\":null,\"maximum_quantity\":null,\"minimum_notional\":\"5\",\"minimum_price\":\"0.10\",\"minimum_quantity\":\"0.001\",\"position_mode\":\"NETTING\",\"price_tick\":\"0.10\",\"provider_status\":\"TRADING\",\"quantity_step\":\"0.001\",\"rules_authority\":{\"author\":\"OnlyAlpha\",\"purpose\":\"SINGLE_FUNDING_SETTLEMENT\",\"source\":\"ONLYALPHA_OFFLINE_SIMULATION\"},\"rules_sha256\":\"3b7110d96dbc0908331f735384e23edb196c77a43a5b0e90b97b63efebdc5d9a\",\"scenario\":\"binance-usdm-funding-sim-2026-12-01-v1\",\"settlement_currency\":\"USDT\",\"timezone\":\"UTC\"}",
+    "position_mode": "NETTING",
+    "margin_mode": "CROSS",
+    "contract_type": "LINEAR",
+    "multiplier": "1",
+    "currency": {
+      "schema_version": 1,
+      "code": "USDT",
+      "precision": 8,
+      "currency_type": "CRYPTO"
+    },
+    "margin_segments": [
+      {
+        "lower_bound": "0",
+        "upper_bound": "100000",
+        "initial_slope": "0.10",
+        "initial_intercept": "0",
+        "maintenance_slope": "0.004",
+        "maintenance_intercept": "0"
+      }
+    ],
+    "funding_schedule": {
+      "interval_seconds": 28800,
+      "boundary_offset_seconds": 0,
+      "valuation_price_kind": "MARK",
+      "provider_semantic_version": "ONLYALPHA_OFFLINE_SIMULATION@1"
+    },
+    "fee_catalog": {
+      "schema_version": 1,
+      "market_pack": {
+        "id": "ONLYALPHA_OFFLINE_USDM_SIMULATION",
+        "version": "1",
+        "families": [
+          "ONLYALPHA_OFFLINE_USDM_SIMULATION"
+        ]
+      },
+      "broker_contract": {
+        "id": "ONLYALPHA_OFFLINE_SIMULATION_ZERO_COMMISSION",
+        "version": "1",
+        "broker": "virtual",
+        "account": "backtest-account",
+        "families": [
+          "zero"
+        ]
+      },
+      "schedules": [
+        {
+          "namespace": "BROKER",
+          "family": "zero",
+          "version": "1",
+          "from": 1,
+          "to": null,
+          "scope": {
+            "broker": "virtual",
+            "account": "backtest-account",
+            "currency": "USDT"
+          },
+          "rules": [
+            {
+              "direction": "CHARGE",
+              "scope": "FILL",
+              "minimum": null,
+              "maximum": null,
+              "quantum": "0.00000001",
+              "rounding": "HALF_EVEN",
+              "pipeline": "ROUND_THEN_BOUNDS",
+              "side": null,
+              "offset": null,
+              "id": "zero",
+              "type": "BROKER_COMMISSION",
+              "authority": "BROKER",
+              "resolution": "ORDER_FIXED",
+              "terms": [
+                {
+                  "kind": "FIXED",
+                  "amount": "0"
+                }
+              ],
+              "liquidity": null
+            }
+          ]
+        },
+        {
+          "namespace": "MARKET",
+          "family": "ONLYALPHA_OFFLINE_USDM_SIMULATION",
+          "version": "1",
+          "from": 1,
+          "to": null,
+          "scope": {
+            "market": "BINANCE_USDM",
+            "venue": "BINANCE",
+            "instrument_class": "DERIVATIVE",
+            "currency": "USDT"
+          },
+          "rules": [
+            {
+              "direction": "CHARGE",
+              "scope": "FILL",
+              "minimum": null,
+              "maximum": null,
+              "quantum": "0.00000001",
+              "rounding": "HALF_EVEN",
+              "pipeline": "ROUND_THEN_BOUNDS",
+              "side": null,
+              "offset": null,
+              "id": "maker",
+              "type": "MAKER_FEE",
+              "authority": "MARKET",
+              "resolution": "FILL_EFFECTIVE",
+              "terms": [
+                {
+                  "kind": "RATE",
+                  "basis": "NOTIONAL",
+                  "amount": "0.0002"
+                }
+              ],
+              "liquidity": "MAKER"
+            },
+            {
+              "direction": "CHARGE",
+              "scope": "FILL",
+              "minimum": null,
+              "maximum": null,
+              "quantum": "0.00000001",
+              "rounding": "HALF_EVEN",
+              "pipeline": "ROUND_THEN_BOUNDS",
+              "side": null,
+              "offset": null,
+              "id": "taker",
+              "type": "TAKER_FEE",
+              "authority": "MARKET",
+              "resolution": "FILL_EFFECTIVE",
+              "terms": [
+                {
+                  "kind": "RATE",
+                  "basis": "NOTIONAL",
+                  "amount": "0.0005"
+                }
+              ],
+              "liquidity": "TAKER"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
