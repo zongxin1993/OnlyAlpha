@@ -119,3 +119,45 @@ pub(super) fn spot_installation(hash: &str) -> SourceInstallation {
         reference_routes: vec![],
     }
 }
+
+pub(super) fn usdm_instrument() -> Instrument {
+    let c = Currency {
+        code: "USDT".into(),
+        precision: 8,
+        kind: "CRYPTO".into(),
+    };
+    Instrument {
+        id: "BTCUSDT-PERP.BINANCE".into(),
+        raw_symbol: "BTCUSDT".into(),
+        asset_class: "CRYPTOCURRENCY".into(),
+        instrument_type: "CRYPTO_PERPETUAL".into(),
+        market_type: "DERIVATIVE".into(),
+        quote_currency: c.clone(),
+        settlement_currency: c.clone(),
+        base_currency: Some(Currency {
+            code: "BTC".into(),
+            ..c.clone()
+        }),
+        margin_currency: Some(c),
+        price_precision: 2,
+        quantity_precision: 3,
+        tick_size: ("0.01".into(), 2),
+        step_size: ("0.001".into(), 3),
+        multiplier: "1".into(),
+        minimum_quantity: None,
+        maximum_quantity: None,
+        minimum_notional: None,
+        maximum_notional: None,
+        minimum_price: None,
+        maximum_price: None,
+        lot_size: None,
+        version: "1".into(),
+        activation: None,
+        effective_from: None,
+        effective_to: None,
+        timezone: "UTC".into(),
+        calendar_id: None,
+        session_profile: None,
+        status: "ACTIVE".into(),
+    }
+}

@@ -4,7 +4,7 @@ use crate::{
     usdm_reference_history::{Family, normalize_page, request_parameters, window_end},
     wire::{RESPONSE_JSON_LIMITS, native_interval},
 };
-use onlyalpha_domain::market::OnlyReferencePriceFact;
+use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyReferencePriceFact};
 use onlyalpha_wasm_host::{
     Error, Result,
     io::{Method, Receipt, Routes, TransportRequest},
@@ -33,6 +33,26 @@ fn evidence() -> Error {
         message: String::new(),
     }
 }
+
+/// 已从正式历史页重算的参考价及其原始行与采集时钟。
+pub struct VerifiedUsdmReferenceRow {
+    pub raw: String,
+    pub fact: OnlyReferencePriceFact,
+    pub request_started_at_ns: i64,
+    pub received_at_ns: i64,
+}
+
+impl VerifiedUsdmReferenceRow {
+    /// 返回现有 `OnlyMarketSourceCut` 接受的原行与规范事实记录。
+    pub fn source_cut_row(&self) -> serde_json::Value {
+        serde_json::json!({
+            "raw": self.raw,
+            "raw_sha256": original_sha256(self.raw.as_bytes()),
+            "facts": [self.fact.to_record()],
+        })
+    }
+}
+
 pub struct FileHistoryRecorder {
     directory: PathBuf,
     capture: String,
@@ -201,11 +221,28 @@ impl FileHistoryRecorder {
             .ok_or_else(evidence)
     }
 
-    fn finish_usdm_reference_history(
+    /// 从已绑定目录的捕获读回完整窗口。回执须由调用方从原冻结清单提供，
+    /// 顺序与内容均须匹配，读回过程不调用传输。
+    pub fn read_usdm_reference_history(
+        &self,
+        receipts: &[Receipt],
+    ) -> Result<Vec<VerifiedUsdmReferenceRow>> {
+        self.verify_receipts(&self.operation, receipts)?;
+        let OperationRequest::UsdmHistory(history) = &self.operation else {
+            return Err(evidence());
+        };
+        let family = reference_family(history.kind).ok_or_else(evidence)?;
+        let mut rows = Vec::new();
+        self.verify_usdm_reference_pages(history, family, receipts, Some(&mut rows))?;
+        Ok(rows)
+    }
+
+    fn verify_usdm_reference_pages(
         &self,
         history: &UsdmHistoryRequest,
         family: Family,
         receipts: &[Receipt],
+        mut rows: Option<&mut Vec<VerifiedUsdmReferenceRow>>,
     ) -> Result<()> {
         let (_, path, _) = family.endpoint();
         let instrument = history.instrument.id.parse().map_err(|_| evidence())?;
@@ -271,6 +308,7 @@ impl FileHistoryRecorder {
                 response.received_at_ns,
             )
             .map_err(|_| evidence())?;
+            let request_started_at_ns = proof.request_started_at_ns;
             if row
                 .value
                 .facts
@@ -280,8 +318,32 @@ impl FileHistoryRecorder {
                 return Err(evidence());
             }
             cursor = page.next_ms;
+            if let Some(rows) = rows.as_deref_mut() {
+                rows.extend(
+                    page.originals
+                        .into_iter()
+                        .zip(page.facts)
+                        .map(|(original, fact)| VerifiedUsdmReferenceRow {
+                            raw: original.get().to_owned(),
+                            fact,
+                            request_started_at_ns,
+                            received_at_ns: response.received_at_ns,
+                        }),
+                );
+            }
         }
         if cursor != history.end_ms {
+            return Err(evidence());
+        }
+        Ok(())
+    }
+
+    fn verify_receipts(&self, operation: &OperationRequest, receipts: &[Receipt]) -> Result<()> {
+        if self.poisoned
+            || operation != &self.operation
+            || receipts.is_empty()
+            || receipts != self.committed
+        {
             return Err(evidence());
         }
         Ok(())
@@ -449,17 +511,11 @@ impl SourceRecorder for FileHistoryRecorder {
         self.read_committed(r)
     }
     fn finish(&mut self, op: &OperationRequest, receipts: &[Receipt]) -> Result<()> {
-        if self.poisoned
-            || op != &self.operation
-            || receipts.is_empty()
-            || receipts != self.committed
-        {
-            return Err(evidence());
-        }
+        self.verify_receipts(op, receipts)?;
         if let OperationRequest::UsdmHistory(history) = op
             && let Some(family) = reference_family(history.kind)
         {
-            self.finish_usdm_reference_history(history, family, receipts)?;
+            self.verify_usdm_reference_pages(history, family, receipts, None)?;
             self.reference_history_read_only = true;
             return Ok(());
         }

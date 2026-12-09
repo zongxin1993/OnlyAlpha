@@ -34,6 +34,7 @@ USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串�
 - [`reference_store`](src/reference_store.rs) 在调用方提供的私有根中分别原子发布 Spot 捕获及语义资源。原响应按字节保存，清单与语义文件使用紧凑 UTF-8。publish_spot 的返回值包含首份清单 SHA，调用方独立保存后用于重读和再发布。调用方也可从首次捕获预先计算并保存清单 SHA，用于首写中断后的重试。已有语义资源须提供可信摘要，缺失资源只按该摘要绑定的原内容恢复。
 - [USD-M 历史组件](component/src/history.rs) 提供 Contract、MARK、INDEX 的 1m 历史和 Funding 原页查询。MARK 使用 `symbol`，INDEX 使用 `pair`。[`usdm_reference_history`](src/usdm_reference_history.rs) 将目录绑定下的原始页逐分钟校验并生成收盘参考价，游标推进到显式窗口末端后才能完成。另提供 exchangeInfo/fundingInfo 公共规则输入。
 - [`usdm_contract_history::replay_bars`](src/usdm_contract_history.rs) 从冻结原件读取一段连续的 USD-M 1 分钟合约 K 线。调用方提供独立固定的捕获摘要和规范线性永续标的。入口核对原文 SHA-256、端点、价格类型、标的、数据版本及开盘时间窗口，逐行校验完整时间网格并返回闭合 BAR。覆盖不完整或与捕获绑定不符时拒绝返回数据。
+- [`usdm_archive::UsdmMinuteArchive`](src/usdm_archive.rs) 读取已解压的 BTCUSDT USD-M 1m 日归档。宿主从独立清单提供价种、UTC 日期及原 CSV 摘要。`open` 核对整份原文件、表头、分钟顺序和价格形状。`bars` 只从 Contract 归档生成闭合 Bar。`reference_rows` 只从 MARK 或 INDEX 归档生成回测切片，保留原始 CSV 行和摘要。归档参考价采用 `ARCHIVE_REFERENCE_SOURCE`，其 `ts_init` 按闭合时间加显式的模拟延迟计算。该时间用于离线回放，实际归档取得时间由宿主在原件证据中记录。错误标的、摘要不符、跨日窗口和不完整网格均拒绝处理。
 - [`usdm_facts`](src/usdm_facts.rs) 提供 USD-M contract Bar、MARK/INDEX 参考事实及同一资金费时点的 mark/rate 配对。`Context` 显式传入证券、数据集版本、来源序列及实际到达时间。配对事实共用来源摘要及证据 ID，按 Domain 的稳定顺序先 mark 后 rate。
 
 Funding 来源摘要由 `onlyalpha.binance.funding-source.v2`、一个 NUL 字节和完整服务商记录的紧凑 UTF-8 JSON 依次计算 SHA-256。对象键递归排序，数组顺序及扩展字段保留，数字使用精确编码。例如 `1e0` 和 `1e+0` 编码相同，`1`、`1.0`、`1e+0` 各有独立的编码。`provider_evidence_id` 是 `BINANCE-USDM-FUNDING-` 加上该小写十六进制摘要。`source_cut_row` 同时保留原文，并直接对收到的原始行字节计算 `raw_sha256`。
@@ -44,7 +45,7 @@ Funding mark 和 rate 的事实 ID 都将 `onlyalpha.binance.funding-fact.v2` �
 
 USD-M 类型化配置提供历史行情和 Reference。公开运输使用 HTTPS 根地址。主机采用 ASCII DNS 字面名称或规范 IPv4。IDNA 编码由安装校验拒绝。驱动依据主机名和端口核对冻结路由。公开 Reference 请求获取 exchangeInfo 和 fundingInfo，两份账户原件由获准的调用方提供。正式应用的交易准入和发布由装配方负责。[Source 配置与运输](src/component_installation.rs)
 
-MARK／INDEX 的原页回执绑定目录摘要、请求发起和接收时间、原始响应与规范事实。重开后先用原目录绑定装配 `FileHistoryRecorder`，再用调用方持有的原有序回执重新核验完整窗口。修订捕获有自己的冻结回执，收盘价变化产生新的事实 ID。一个数据版本标签可以对应多次捕获。[原页持久化](src/observation_store.rs)
+MARK／INDEX 的原页回执绑定目录摘要、请求发起和接收时间、原始响应与规范事实。重开后先用原目录绑定装配 `FileHistoryRecorder`，再将调用方持有的原有序回执传给 `read_usdm_reference_history`。该入口复核完整窗口，返回逐行原文、规范事实和页的发起与接收时间。`VerifiedUsdmReferenceRow::source_cut_row` 将其转换为现有 `OnlyMarketSourceCut` 接受的原行记录。修订捕获有自己的冻结回执，收盘价变化产生新的事实 ID。一个数据版本标签可以对应多次捕获。[原页持久化](src/observation_store.rs)
 
 ## 状态与生命周期
 

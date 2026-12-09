@@ -137,7 +137,7 @@ async fn an_ahead_trade_is_confirmed_only_after_all_missing_original_trades() {
         let mut transport =
             PublicTransport::with_address(http, c, &trust, Some(ws.local_addr().unwrap())).unwrap();
         let mut session = install(&manager, a(0), a(1), a(2), installation, None).unwrap();
-        let mut asset = super::history::contract();
+        let mut asset = super::installation::usdm_instrument();
         asset.id = "BTCUSDT.BINANCE".into();
         asset.instrument_type = "CRYPTO_SPOT".into();
         asset.market_type = "CASH".into();

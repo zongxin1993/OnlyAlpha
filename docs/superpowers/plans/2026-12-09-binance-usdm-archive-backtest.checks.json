@@ -1,0 +1,14 @@
+[
+  {
+    "argv": ["python3", "scripts/unit_tests.py"],
+    "timeout_seconds": 1200
+  },
+  {
+    "argv": ["cargo", "run", "--locked", "--offline", "-p", "onlyalpha-backtest-example", "--bin", "usdm_perpetual"],
+    "timeout_seconds": 1200
+  },
+  {
+    "argv": ["cargo", "run", "--locked", "--offline", "-p", "onlyalpha-backtest-example", "--bin", "usdm_perpetual", "--", "--archive-dir", "target/usdm-official-archive"],
+    "timeout_seconds": 1200
+  }
+]

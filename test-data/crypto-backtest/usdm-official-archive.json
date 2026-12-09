@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "instrument": "BTCUSDT-PERP.BINANCE",
+  "interval": "1m",
+  "utc_day": "2026-09-01",
+  "day_start_ms": 1788220800000,
+  "locally_verified_at": "2026-12-09T00:41:05Z",
+  "contract": {
+    "uri": "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-09-01.zip",
+    "request_started_at": "2026-12-09T00:28:05Z",
+    "received_at": "2026-12-09T00:28:06Z",
+    "download_time_precision": "seconds",
+    "checksum_sha256": "2a51a646f39650afa3046ccfe1d255ee8b4662e1b015b4f8a6e84a6319c0564f",
+    "zip_sha256": "a856e033ceee252f4e3a262a7262a3f60a8f97138794b5fce4ec15d9c66b480e",
+    "csv_sha256": "6fbde750b6ff6ceb589db5379755da1f82058e44cddda7c1f09c15866ee7943e"
+  },
+  "mark": {
+    "uri": "https://data.binance.vision/data/futures/um/daily/markPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-09-01.zip",
+    "request_started_at": null,
+    "received_at": null,
+    "download_time_precision": null,
+    "checksum_sha256": "e00d7340aee2d1715523fe12d624f25c4f0f9cf38bfaf061a676193c54a3cb44",
+    "zip_sha256": "f5f8f6ebdba47959a5848d2a711ef42b4798fe2c880181ae6efd1c6d520f4c57",
+    "csv_sha256": "47c9f72c0d448bd49d9b9d7ca1f85edd84b0dffaa55df29c06859690e32b6dc6"
+  },
+  "index": {
+    "uri": "https://data.binance.vision/data/futures/um/daily/indexPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-09-01.zip",
+    "request_started_at": null,
+    "received_at": null,
+    "download_time_precision": null,
+    "checksum_sha256": "fe99f972ddd549b032f1a8982623445bd50aafcba75dd57e64aadb895d3b89e8",
+    "zip_sha256": "5767b6e08d4b359a42775037b7e21cebd449e5b786e147409685731ca5f06a8a",
+    "csv_sha256": "916e646bb5036f48b50bfcc0ef53baf588cdc128e030bdb10a652846932988c3"
+  }
+}

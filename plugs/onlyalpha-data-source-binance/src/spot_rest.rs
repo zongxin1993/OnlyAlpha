@@ -119,20 +119,21 @@ impl PublicRest {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
             .and_then(|s| s.checked_mul(1000));
-        let media = response
-            .headers()
-            .get("content-type")
-            .and_then(|h| h.to_str().ok())
-            .ok_or(Error::MediaType)?
-            .split(';')
-            .next()
-            .ok_or(Error::MediaType)?
-            .trim()
-            .to_ascii_lowercase();
-        if media != "application/json"
-            && !(media.starts_with("application/") && media.ends_with("+json"))
-        {
-            return Err(Error::MediaType);
+        // Retain bounded HTTP failure evidence, including non-JSON gateway responses.
+        if !(400..=599).contains(&status) {
+            let media = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|header| header.to_str().ok())
+                .and_then(|header| header.split(';').next())
+                .ok_or(Error::MediaType)?
+                .trim()
+                .to_ascii_lowercase();
+            if media != "application/json"
+                && !(media.starts_with("application/") && media.ends_with("+json"))
+            {
+                return Err(Error::MediaType);
+            }
         }
         let encoding = response
             .headers()

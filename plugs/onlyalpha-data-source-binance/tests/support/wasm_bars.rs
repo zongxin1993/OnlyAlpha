@@ -373,7 +373,7 @@ async fn spot_bars_recover_from_the_checkpoint_and_only_publish_bound_frames() {
             assert!(output.is_err())
         }
     }
-    let mut asset = super::history::contract();
+    let mut asset = super::installation::usdm_instrument();
     asset.id = "BTCUSDT.BINANCE".into();
     asset.instrument_type = "CRYPTO_SPOT".into();
     asset.market_type = "CASH".into();
