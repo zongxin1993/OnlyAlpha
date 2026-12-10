@@ -615,7 +615,7 @@ Not Authority for:
 - live risk permission;
 - execution state.
 
-### Tardis and venue-native market-data specifications
+### Venue-native market-data specifications
 
 Relevant domains:
 
@@ -625,7 +625,7 @@ Relevant domains:
 
 Useful for:
 
-- independent Binance/Tick certification datasets;
+- defining checks against official exchange archives and directly captured venue messages;
 - replay / order-book reconstruction testing.
 
 Not Authority for:

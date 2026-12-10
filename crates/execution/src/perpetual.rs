@@ -4,13 +4,20 @@ use bigdecimal::{BigDecimal, RoundingMode, Zero};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     execution::OnlyOrderSnapshot,
+    funding::{FundingCutoff, FundingReplay, FundingSchedule, FundingTiming, nominal_funding_slot},
     identifiers::OnlyInstrumentId,
     market::{OnlyFundingRateFact, OnlyReferencePriceFact},
     market_rules::OnlyStaticLimitRules,
+    market_source::{ReferenceObservationError, funding_mark_matches},
     time::{OnlyTimestamp, OnlyUtcDateTime},
+    trading::OnlyReferencePriceKind,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(crate) fn cause(input: &Value) -> String {
     input
@@ -53,6 +60,55 @@ fn curve(s: &Value, n: &BigDecimal) -> Result<(BigDecimal, BigDecimal), Error> {
 pub(crate) struct PerpetualMarket {
     rules: OnlyStaticLimitRules,
     compiled_at: OnlyUtcDateTime,
+    ordinary_marks: BTreeSet<String>,
+    // A revision keeps its original occurrence's place relative to funding MARKs.
+    ordinary_mark_origins: BTreeMap<String, Arc<OnlyReferencePriceFact>>,
+    pub(crate) required_references: BTreeMap<String, u64>,
+}
+
+impl PerpetualMarket {
+    fn mark_origin<'a>(&'a self, mark: &'a OnlyReferencePriceFact) -> &'a OnlyReferencePriceFact {
+        self.ordinary_mark_origins
+            .get(mark.fact_id())
+            .map_or(mark, Arc::as_ref)
+    }
+
+    fn mark_order(
+        &self,
+        left: &OnlyReferencePriceFact,
+        right: &OnlyReferencePriceFact,
+    ) -> Ordering {
+        self.mark_origin(left)
+            .stable_order()
+            .cmp(&self.mark_origin(right).stable_order())
+            .then_with(|| left.revision().cmp(right.revision()))
+    }
+
+    fn mark_advances_current(
+        &self,
+        mark: &OnlyReferencePriceFact,
+        previous: &OnlyReferencePriceFact,
+    ) -> Result<bool, Error> {
+        let origin = self.mark_origin(mark);
+        let prior_origin = self.mark_origin(previous);
+        let revised = origin.fact_id() != mark.fact_id();
+        if (self.ordinary_marks.contains(mark.fact_id()) && mark.ts_event() < previous.ts_event())
+            || (revised && origin.stable_order() < prior_origin.stable_order())
+        {
+            return Ok(false);
+        }
+        // Preserve the original source-occurrence conflict check outside an ordinary revision.
+        if (!revised
+            && prior_origin.fact_id() == previous.fact_id()
+            && mark.ts_event() == previous.ts_event()
+            && mark.source_sequence() == previous.source_sequence()
+            && mark.revision() == previous.revision())
+            || self.mark_order(mark, previous) != Ordering::Greater
+        {
+            return Err(err("EXECUTION_MARK_STALE"));
+        }
+        Ok(true)
+    }
 }
 
 fn verified_limit_rules(t: &Value) -> Result<PerpetualMarket, Error> {
@@ -78,37 +134,41 @@ fn verified_limit_rules(t: &Value) -> Result<PerpetualMarket, Error> {
     Ok(PerpetualMarket {
         rules,
         compiled_at: policy.compiled_at,
+        ordinary_marks: BTreeSet::new(),
+        ordinary_mark_origins: BTreeMap::new(),
+        required_references: BTreeMap::new(),
     })
 }
 pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
     let t = &cfg["perpetual"];
-    row(
-        t,
-        &[
-            "instrument",
-            "account",
-            "cluster",
-            "data_version",
-            "source",
-            "market_binding",
-            "market_product",
-            "policy_fingerprint",
-            "limit_rules",
-            "limit_rules_fingerprint",
-            "compiled_policy_json",
-            "source_cut_sha256",
-            "execution_source_binding",
-            "source_rows",
-            "position_mode",
-            "margin_mode",
-            "contract_type",
-            "multiplier",
-            "currency",
-            "margin_segments",
-            "funding_schedule",
-            "fee_catalog",
-        ],
-    )?;
+    let mut required = vec![
+        "instrument",
+        "account",
+        "cluster",
+        "data_version",
+        "source",
+        "market_binding",
+        "market_product",
+        "policy_fingerprint",
+        "limit_rules",
+        "limit_rules_fingerprint",
+        "compiled_policy_json",
+        "source_cut_sha256",
+        "execution_source_binding",
+        "source_rows",
+        "position_mode",
+        "margin_mode",
+        "contract_type",
+        "multiplier",
+        "currency",
+        "margin_segments",
+        "funding_schedule",
+        "fee_catalog",
+    ];
+    if t.get("funding_replay").is_some() {
+        required.push("funding_replay");
+    }
+    row(t, &required)?;
     let cluster = id(&t["cluster"])?;
     if t["account"] != cfg["account"]
         || t["currency"] != cfg["currency"]
@@ -135,8 +195,42 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
     ] {
         fp(&t[key])?;
     }
-    crate::MarketSourceCut::read_record(&t["source_rows"], text(&t["source_cut_sha256"])?)?;
-    let market = verified_limit_rules(t)?;
+    let cut =
+        crate::MarketSourceCut::read_record(&t["source_rows"], text(&t["source_cut_sha256"])?)?;
+    let mut market = verified_limit_rules(t)?;
+    let references = cut
+        .reference_observations(
+            text(&t["instrument"])?,
+            text(&t["source"])?,
+            text(&t["data_version"])?,
+        )
+        .map_err(|error| match error {
+            ReferenceObservationError::Scope(OnlyReferencePriceKind::Mark) => {
+                err("EXECUTION_MARK_SCOPE")
+            }
+            ReferenceObservationError::Scope(_) => err("EXECUTION_INDEX_SCOPE"),
+            ReferenceObservationError::Revision => err("EXECUTION_REFERENCE_REVISION"),
+        })?;
+    for reference in references {
+        if reference.legacy_funding_mark {
+            continue;
+        }
+        let identity = id(&reference.record["fact_id"])?;
+        market
+            .required_references
+            .insert(identity.into(), nanos(*reference.fact.ts_init())?);
+        if reference.original.is_some() {
+            bound_decimal_leaves(reference.record)?;
+        }
+        if *reference.fact.kind() == OnlyReferencePriceKind::Mark {
+            market.ordinary_marks.insert(identity.into());
+            if let Some(original) = reference.original {
+                market
+                    .ordinary_mark_origins
+                    .insert(identity.into(), original);
+            }
+        }
+    }
     let rules = &market.rules;
     if rules.binding() != text(&t["market_binding"])?
         || rules.policy() != text(&t["policy_fingerprint"])?
@@ -160,12 +254,28 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
             "provider_semantic_version",
         ],
     )?;
-    if uint(&schedule["interval_seconds"])? <= uint(&schedule["boundary_offset_seconds"])?
-        || schedule["valuation_price_kind"] != "MARK"
-    {
-        return Err(err("EXECUTION_FUNDING_SCHEDULE"));
-    }
+    FundingSchedule::from_record(schedule)?;
     text(&schedule["provider_semantic_version"])?;
+    let replay = t
+        .get("funding_replay")
+        .map(FundingReplay::from_record)
+        .transpose()?;
+    let rows = t["source_rows"].as_array().expect("validated source cut");
+    if replay.is_none() && rows.iter().any(|row| row.get("funding_timing").is_some()) {
+        return Err(err("EXECUTION_FUNDING_REPLAY_REQUIRED"));
+    }
+    if replay.is_some()
+        && rows.iter().any(|row| {
+            row.get("funding_timing").is_none()
+                && row["facts"]
+                    .as_array()
+                    .expect("validated source facts")
+                    .iter()
+                    .any(|fact| fact.get("funding_time").is_some())
+        })
+    {
+        return Err(err("EXECUTION_FUNDING_TIMING_REQUIRED"));
+    }
     let segments = t["margin_segments"]
         .as_array()
         .filter(|s| !s.is_empty() && s.len() <= 128)
@@ -220,63 +330,55 @@ pub(crate) fn nanos(d: OnlyUtcDateTime) -> Result<u64, Error> {
         .parse()
         .map_err(|_| err("EXECUTION_PERPETUAL_TIME"))
 }
-pub(crate) fn mark_fact(cfg: &Value, raw: &Value) -> Result<OnlyReferencePriceFact, Error> {
+
+pub(crate) fn uses_explicit_funding_timing(configuration: &Value) -> bool {
+    configuration["schema_version"] == 3
+        && configuration["perpetual"].get("funding_replay").is_some()
+}
+fn reference_fact(cfg: &Value, raw: &Value, kind: &str) -> Result<OnlyReferencePriceFact, Error> {
     bound_decimal_leaves(raw)?;
     let f = OnlyReferencePriceFact::from_record(raw)?;
     let t = &cfg["perpetual"];
     if f.to_record() != *raw
-        || raw["kind"] != "MARK"
+        || raw["kind"] != kind
         || t["instrument"] != f.instrument_id().to_string()
         || raw["data_version"] != t["data_version"]
         || raw["source"] != t["source"]
         || nonnegative(&raw["value"]["value"])?.is_zero()
     {
-        return Err(err("EXECUTION_MARK_SCOPE"));
+        return Err(err(if kind == "MARK" {
+            "EXECUTION_MARK_SCOPE"
+        } else {
+            "EXECUTION_INDEX_SCOPE"
+        }));
     }
     Ok(f)
 }
-pub(crate) fn validate_mark_order(
-    mark: &OnlyReferencePriceFact,
-    previous: &OnlyReferencePriceFact,
-) -> Result<(), Error> {
-    if (mark.ts_event() == previous.ts_event()
-        && mark.source_sequence() == previous.source_sequence()
-        && mark.revision() == previous.revision())
-        || mark.stable_order() <= previous.stable_order()
-    {
-        return Err(err("EXECUTION_MARK_STALE"));
-    }
-    Ok(())
+pub(crate) fn mark_fact(cfg: &Value, raw: &Value) -> Result<OnlyReferencePriceFact, Error> {
+    reference_fact(cfg, raw, "MARK")
 }
 
 fn funding_pair(
     cfg: &Value,
     mark: &Value,
     raw: &Value,
+    timing: Option<&FundingTiming>,
 ) -> Result<(OnlyReferencePriceFact, OnlyFundingRateFact), Error> {
     let f = OnlyFundingRateFact::from_record(raw)?;
     dec(&raw["rate"])?;
     let m = mark_fact(cfg, mark)?;
-    let ns = nanos(*f.funding_time())?;
-    let schedule = &cfg["perpetual"]["funding_schedule"];
-    if f.to_record() != *raw
-        || !ns.is_multiple_of(1_000_000_000)
-        || (ns / 1_000_000_000) % uint(&schedule["interval_seconds"])?
-            != uint(&schedule["boundary_offset_seconds"])?
-        || f.funding_time() != m.ts_event()
-        || raw["source_record_hash"].is_null()
-        || raw["provider_evidence_id"].is_null()
-        || [
-            "instrument_id",
-            "data_version",
-            "source",
-            "source_sequence",
-            "provider_evidence_id",
-            "source_record_hash",
-        ]
-        .iter()
-        .any(|k| raw[k] != mark[k])
-    {
+    let terms = &cfg["perpetual"];
+    let exact = nanos(*f.funding_time())?;
+    let slot = if let Some(replay) = terms.get("funding_replay") {
+        FundingReplay::from_record(replay)?.slot(
+            exact,
+            timing.ok_or_else(|| err("EXECUTION_FUNDING_TIMING_REQUIRED"))?,
+        )
+    } else {
+        nominal_funding_slot(&terms["funding_schedule"], exact, timing)
+    };
+    slot.map_err(|_| err("EXECUTION_FUNDING_MARK_PAIR"))?;
+    if f.to_record() != *raw || !funding_mark_matches(mark, raw) {
         return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
     }
     Ok((m, f))
@@ -286,8 +388,13 @@ fn validate_funding_visibility(
     mark: &OnlyReferencePriceFact,
     funding: &OnlyFundingRateFact,
     visible: u64,
+    timing: Option<&FundingTiming>,
 ) -> Result<(), Error> {
-    if nanos(*mark.ts_init())? > visible || nanos(*funding.ts_init())? > visible {
+    let earliest = match timing {
+        Some(timing) => timing.observed_ns(),
+        None => nanos(*mark.ts_init())?.max(nanos(*funding.ts_init())?),
+    };
+    if earliest > visible {
         return Err(err("EXECUTION_FUNDING_FUTURE"));
     }
     Ok(())
@@ -301,6 +408,30 @@ fn historical_funding_mark<'a>(
     latest
         .filter(|latest| applied.is_none() && mark.ts_event() < latest.ts_event())
         .ok_or_else(|| err("EXECUTION_FUNDING_MARK_NOT_HISTORICAL"))
+}
+
+fn verify_funding_selection(
+    cfg: &Value,
+    cut: &crate::MarketSourceCut,
+    funding: &OnlyFundingRateFact,
+    timing: &FundingTiming,
+    visible: u64,
+) -> Result<(), Error> {
+    let replay = FundingReplay::from_record(&cfg["perpetual"]["funding_replay"])?;
+    let candidates = cut.funding_observations(&replay, visible)?;
+    let mut slot = candidates
+        .into_iter()
+        .filter(|candidate| candidate.timing.slot_ns() == timing.slot_ns());
+    let first = slot
+        .next()
+        .ok_or_else(|| err("EXECUTION_FUNDING_CANDIDATE_MISSING"))?;
+    if slot.any(|candidate| candidate.meaning != first.meaning) {
+        return Err(err("EXECUTION_FUNDING_CONFLICT"));
+    }
+    if first.rate["fact_id"].as_str() != Some(funding.fact_id().as_str()) {
+        return Err(err("EXECUTION_FUNDING_FIRST_CANDIDATE"));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_funding_input(
@@ -322,19 +453,29 @@ pub(crate) fn validate_funding_input(
     )?;
     let mark_id = id(&payload["mark_fact_id"])?;
     let raw = &payload["fact"];
-    let mark = supplied_mark
+    let raw_mark = supplied_mark
         .or(applied_mark)
         .ok_or_else(|| err("EXECUTION_FUNDING_MARK_MISSING"))?;
-    if !cut.contains(raw) || !cut.contains(mark) {
+    if !cut.contains(raw) || !cut.contains(raw_mark) {
         return Err(err("EXECUTION_SOURCE_ORIGINAL"));
     }
-    let (mark, funding) = funding_pair(cfg, mark, raw)?;
+    let funding_id = id(&raw["fact_id"])?;
+    let timing = cut.funding_timing(funding_id);
+    let (mark, funding) = funding_pair(cfg, raw_mark, raw, timing)?;
     if mark.fact_id() != mark_id {
         return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
     }
+    if !cut.contains_same_row(raw, raw_mark) {
+        return Err(err("EXECUTION_SOURCE_ORIGINAL"));
+    }
     let visible = uint(&input["time"])?;
-    validate_funding_visibility(&mark, &funding, visible)?;
-    if supplied_mark.is_some() {
+    validate_funding_visibility(&mark, &funding, visible, timing)?;
+    if let Some(timing) = timing {
+        if supplied_mark.is_none() || applied_mark.is_some() {
+            return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
+        }
+        verify_funding_selection(cfg, cut, &funding, timing, visible)?;
+    } else if supplied_mark.is_some() {
         let latest_mark = historical_funding_mark(&mark, latest_mark, applied_mark)?;
         if nanos(*latest_mark.ts_init())? > visible {
             return Err(err("EXECUTION_FUNDING_FUTURE"));
@@ -370,7 +511,11 @@ fn broker(cfg: &Value, v: &Value) -> Result<onlyalpha_broker::Fact, Error> {
     }
     Ok(f)
 }
-pub(crate) fn validate_metadata(cfg: &Value, p: &Value) -> Result<(), Error> {
+pub(crate) fn validate_metadata(
+    cfg: &Value,
+    market: &PerpetualMarket,
+    p: &Value,
+) -> Result<(), Error> {
     fields(
         p,
         &[
@@ -396,7 +541,7 @@ pub(crate) fn validate_metadata(cfg: &Value, p: &Value) -> Result<(), Error> {
         }
         if latest
             .as_ref()
-            .is_none_or(|prior: &OnlyReferencePriceFact| prior.stable_order() < m.stable_order())
+            .is_none_or(|prior| market.mark_order(&m, prior) == Ordering::Greater)
         {
             latest = Some(m);
         }
@@ -406,12 +551,13 @@ pub(crate) fn validate_metadata(cfg: &Value, p: &Value) -> Result<(), Error> {
     }
     let mut boundaries = json!({});
     let funding = rows("funding")?;
-    let cut = funding
-        .values()
-        .any(|row| row.get("mark_fact").is_some())
+    let cut = (!funding.is_empty())
         .then(|| funding_source_cut(cfg))
         .transpose()?;
     for (id, row) in funding {
+        let cut = cut
+            .as_ref()
+            .expect("presence of funding row requires source cut");
         let raw = &row["fact"];
         let mark_id = text(&row["mark_fact_id"])?;
         let applied = marks.get(mark_id);
@@ -419,26 +565,35 @@ pub(crate) fn validate_metadata(cfg: &Value, p: &Value) -> Result<(), Error> {
             .get(mark_id)
             .or_else(|| row.get("mark_fact"))
             .ok_or_else(|| err("EXECUTION_FUNDING_MARK_MISSING"))?;
-        let (mark_fact, f) = funding_pair(cfg, mark, raw)?;
-        if row.get("mark_fact").is_some() {
-            let cut = cut.as_ref().expect("historical mark has a source cut");
-            if !cut.contains(mark) || !cut.contains(raw) {
-                return Err(err("EXECUTION_SOURCE_ORIGINAL"));
-            }
-            historical_funding_mark(&mark_fact, latest.as_ref(), applied)?;
-            validate_funding_visibility(&mark_fact, &f, uint(&row["applied_at"])?)?;
+        let timing = cut.funding_timing(id);
+        let (mark_fact, f) = funding_pair(cfg, mark, raw, timing)?;
+        if !cut.contains_same_row(mark, raw) {
+            return Err(err("EXECUTION_SOURCE_ORIGINAL"));
         }
-        let boundary = text(&raw["funding_time"])?;
+        if row.get("mark_fact").is_some() {
+            if timing.is_none() {
+                historical_funding_mark(&mark_fact, latest.as_ref(), applied)?;
+            } else if applied.is_some() {
+                return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
+            }
+            validate_funding_visibility(&mark_fact, &f, uint(&row["applied_at"])?, timing)?;
+            if let Some(timing) = timing {
+                verify_funding_selection(cfg, cut, &f, timing, uint(&row["applied_at"])?)?;
+            }
+        } else if timing.is_some() {
+            return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
+        }
+        let boundary = funding_slot_key(cut, raw)?;
         if id != f.fact_id()
             || mark_fact.fact_id() != mark_id
-            || !boundaries[boundary].is_null()
+            || !boundaries[&boundary].is_null()
             || row["cashflow"]["account"] != cfg["account"]
             || row["cashflow"]["cluster"] != cfg["perpetual"]["cluster"]
         {
             return Err(err("EXECUTION_FUNDING_IDENTITY"));
         }
         dec(&row["cashflow"]["amount"])?;
-        boundaries[boundary] = json!(id);
+        boundaries[&boundary] = json!(id);
     }
     if boundaries != p["boundaries"] {
         return Err(err("EXECUTION_FUNDING_BOUNDARIES"));
@@ -452,6 +607,23 @@ pub(crate) fn validate_metadata(cfg: &Value, p: &Value) -> Result<(), Error> {
 }
 pub fn funding_boundary(raw: &Value) -> Result<u64, Error> {
     nanos(*OnlyFundingRateFact::from_record(raw)?.funding_time())
+}
+pub(crate) fn funding_slot_key(cut: &crate::MarketSourceCut, raw: &Value) -> Result<String, Error> {
+    if let Some(timing) = cut.funding_timing(id(&raw["fact_id"])?) {
+        let at = OnlyTimestamp::from_unix_nanos(timing.slot_ns().into()).to_datetime_exact()?;
+        Ok(at.to_string())
+    } else {
+        Ok(text(&raw["funding_time"])?.to_owned())
+    }
+}
+pub(crate) fn funding_cutoff(
+    cut: &crate::MarketSourceCut,
+    raw: &Value,
+) -> Result<FundingCutoff, Error> {
+    match cut.funding_timing(id(&raw["fact_id"])?) {
+        Some(timing) => Ok(timing.cutoff().clone()),
+        None => Ok(FundingCutoff::inclusive_simulation(funding_boundary(raw)?)),
+    }
 }
 pub(crate) fn validate_admission_after_funding(admitted: u64, settled: u64) -> Result<(), Error> {
     if admitted <= settled {
@@ -468,13 +640,13 @@ pub(crate) fn validate_terminal_venue(venue: &Value, observed: &Value) -> Result
 fn boundary_source<'a>(
     source: Option<&'a onlyalpha_broker::source::SourceHistory>,
     terms: &Value,
-    at: u64,
+    cutoff: &FundingCutoff,
     visible: u64,
 ) -> Result<(&'a Value, &'a std::collections::BTreeMap<String, String>), Error> {
     boundary(
         source
             .ok_or_else(|| err("BROKER_ECONOMIC_PREFIX_UNPROVEN"))?
-            .funding_closure(text(&terms["execution_source_binding"])?, at, visible),
+            .funding_closure_at(text(&terms["execution_source_binding"])?, cutoff, visible),
     )
 }
 fn scope(input: &Value, inst: &Value, request: &Value) -> Value {
@@ -540,17 +712,25 @@ impl Components {
         }
         let mut origin = Value::Null;
         match input["op"].as_str() {
-            Some("MARK" | "FUNDING") => {
+            Some("MARK" | "INDEX" | "FUNDING") => {
                 if !cut.contains(&input["payload"]["fact"]) {
                     return Err(err("EXECUTION_SOURCE_ORIGINAL"));
                 }
-                if input["op"] == "MARK" {
+                if input["op"] == "INDEX" {
+                    let _ = self.checked_reference(input, "INDEX")?;
+                } else if input["op"] == "MARK" {
+                    if cut
+                        .funding_timing(id(&input["payload"]["fact"]["fact_id"])?)
+                        .is_some()
+                    {
+                        return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
+                    }
                     let _ = self.checked_valuation_mark(input)?;
                 } else {
-                    let funding = self.checked_funding_input(input, cut)?;
-                    let at = nanos(*funding.funding_time())?;
+                    self.checked_funding_input(input, cut)?;
+                    let cutoff = funding_cutoff(cut, &input["payload"]["fact"])?;
                     let visible = uint(&input["time"])?;
-                    let (closure, trades) = boundary_source(source, t, at, visible)?;
+                    let (closure, trades) = boundary_source(source, t, &cutoff, visible)?;
                     for (id, original_digest) in trades {
                         let original = match broker.observed(id) {
                             Err(error)
@@ -570,7 +750,10 @@ impl Components {
                     for found in crate::model::boundary(broker.observed_trades())? {
                         let f = found.fact();
                         let record = f.record();
-                        if uint(&record["ts_event"])? <= at {
+                        if cutoff.includes(
+                            uint(&record["ts_event"])?,
+                            &onlyalpha_broker::digest(&record),
+                        )? {
                             self.check_funding_trade(f.identity(), &record, visible)?;
                         }
                     }
@@ -901,6 +1084,11 @@ impl Components {
         self.validate_perpetual_input_context(input, self.perpetual_epoch_ns()?)?;
         match text(&input["op"])? {
             "MARK" => self.consume_mark(input),
+            "INDEX" => {
+                self.checked_reference(input, "INDEX")?;
+                self.perp_mut()["last_disposition"] = json!("APPLIED");
+                Ok(())
+            }
             "FUNDING" => self.consume_funding(input),
             "ADMIT" => self.perpetual_admit(input),
             "ACCEPT" | "FILL" | "TERMINAL" => self.perpetual_broker(input),
@@ -944,12 +1132,17 @@ impl Components {
     }
     fn perpetual_admit(&mut self, input: &Value) -> Result<(), Error> {
         let admitted = uint(&input["time"])?;
-        for event in self.perp()["funding"]
+        let funding = self.perp()["funding"]
             .as_object()
-            .ok_or_else(|| err("EXECUTION_FUNDING_BOUNDARIES"))?
-            .values()
-        {
-            validate_admission_after_funding(admitted, funding_boundary(&event["fact"])?)?;
+            .ok_or_else(|| err("EXECUTION_FUNDING_BOUNDARIES"))?;
+        if !funding.is_empty() {
+            let cut = self.funding_cut()?;
+            for event in funding.values() {
+                validate_admission_after_funding(
+                    admitted,
+                    funding_cutoff(&cut, &event["fact"])?.through_ns(),
+                )?;
+            }
         }
         self.validate_perpetual_admission_request(input)?;
         let p = &input["payload"];
@@ -1176,54 +1369,123 @@ impl Components {
         self.perp_mut()["last_disposition"] = json!("APPLIED");
         Ok(())
     }
+    pub(crate) fn checked_reference(
+        &self,
+        input: &Value,
+        kind: &str,
+    ) -> Result<OnlyReferencePriceFact, Error> {
+        let payload = &input["payload"];
+        row(payload, &["fact"])?;
+        let fact = reference_fact(&self.config, &payload["fact"], kind)?;
+        let visible = nanos(*fact.ts_init())?;
+        let applied = uint(&input["time"])?;
+        let exact_visibility = kind == "INDEX" || self.is_versioned_mark(fact.fact_id());
+        if visible > applied || exact_visibility && visible != applied {
+            return Err(err(if kind == "MARK" {
+                "EXECUTION_MARK_FUTURE"
+            } else {
+                "EXECUTION_INDEX_VISIBILITY"
+            }));
+        }
+        Ok(fact)
+    }
+
+    fn is_versioned_mark(&self, fact_id: &str) -> bool {
+        self.perpetual_market
+            .as_ref()
+            .expect("validated perpetual market")
+            .ordinary_mark_origins
+            .contains_key(fact_id)
+    }
+
+    pub(crate) fn mark_can_value_positions(
+        &self,
+        raw: &Value,
+        economic_ns: u64,
+        accounts: &[Value],
+    ) -> Result<bool, Error> {
+        if raw["revision"] == 0 || !self.is_versioned_mark(id(&raw["fact_id"])?) {
+            return Ok(true);
+        }
+        for book in accounts {
+            let updated = text(&book["snapshot"]["updated"])?
+                .parse::<u64>()
+                .map_err(|_| err("EXECUTION_PERPETUAL_TIME"))?;
+            if updated > economic_ns {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn checked_valuation_mark(
         &self,
         input: &Value,
-    ) -> Result<Option<OnlyReferencePriceFact>, Error> {
-        let p = &input["payload"];
-        row(p, &["fact"])?;
-        let raw = &p["fact"];
-        let m = mark_fact(&self.config, raw)?;
-        if nanos(*m.ts_init())? > uint(&input["time"])? {
-            return Err(err("EXECUTION_MARK_FUTURE"));
-        }
+    ) -> Result<Option<(OnlyReferencePriceFact, bool)>, Error> {
+        let raw = &input["payload"]["fact"];
+        let m = self.checked_reference(input, "MARK")?;
         if let Some(original) = self.perp()["marks"].get(m.fact_id()) {
             if original != raw {
                 return Err(err("EXECUTION_MARK_CONFLICT"));
             }
             return Ok(None);
         }
-        if let Some(key) = self.perp()["latest_mark"].as_str() {
-            let previous = mark_fact(&self.config, &self.perp()["marks"][key])?;
-            validate_mark_order(&m, &previous)?;
-        }
-        Ok(Some(m))
+        let advances = self.mark_advances_current(
+            &m,
+            self.perp()["latest_mark"]
+                .as_str()
+                .map(|key| mark_fact(&self.config, &self.perp()["marks"][key]))
+                .transpose()?
+                .as_ref(),
+        )?;
+        Ok(Some((m, advances)))
+    }
+
+    pub(crate) fn mark_advances_current(
+        &self,
+        mark: &OnlyReferencePriceFact,
+        previous: Option<&OnlyReferencePriceFact>,
+    ) -> Result<bool, Error> {
+        let market = self
+            .perpetual_market
+            .as_ref()
+            .expect("validated perpetual market");
+        previous.map_or(Ok(true), |prior| market.mark_advances_current(mark, prior))
     }
     fn consume_mark(&mut self, input: &Value) -> Result<(), Error> {
-        let Some(m) = self.checked_valuation_mark(input)? else {
+        let Some((m, advances)) = self.checked_valuation_mark(input)? else {
             self.perp_mut()["last_disposition"] = json!("DUPLICATE");
             return Ok(());
         };
         let raw = &input["payload"]["fact"];
         let at = nanos(*m.ts_event())?;
+        let exposure = self.position.current_exposure();
+        let accounts = exposure["accounts"].as_array().expect("position accounts");
+        if !advances || !self.mark_can_value_positions(raw, at, accounts)? {
+            self.record_perpetual_mark(raw, advances)?;
+            self.perp_mut()["last_disposition"] = json!("APPLIED");
+            return Ok(());
+        }
         let n = &input["runtime_sequence"];
         let inst = &self.config["perpetual"]["instrument"];
-        if !self.position.current_exposure()["accounts"]
-            .as_array()
-            .expect("position accounts")
-            .is_empty()
-        {
+        if !accounts.is_empty() {
             let info = json!({"schema_version":1,"valuation":m.fact_id(),"version":n,"economic_version":self.account.snapshot()["economic_version"],"position_evidence":boundary(self.position.checkpoint_record())?.1,"marks":[{"schema_version":1,"instrument":inst,"mark":raw["value"]["value"],"precision":raw["value"]["precision"],"source_ref":m.fact_id(),"family":"MARK","version":n,"time":at,"as_of_sequence":n}]});
             self.valuation(&expanded(input, info))?;
         }
-        self.record_perpetual_mark(raw)?;
+        self.record_perpetual_mark(raw, true)?;
         self.perp_mut()["last_disposition"] = json!("APPLIED");
         self.mark_margin(input)
     }
-    pub(crate) fn record_perpetual_mark(&mut self, raw: &Value) -> Result<(), Error> {
+    pub(crate) fn record_perpetual_mark(
+        &mut self,
+        raw: &Value,
+        advances: bool,
+    ) -> Result<(), Error> {
         let id = id(&raw["fact_id"])?;
         self.perp_mut()["marks"][id] = raw.clone();
-        self.perp_mut()["latest_mark"] = json!(id);
+        if advances {
+            self.perp_mut()["latest_mark"] = json!(id);
+        }
         Ok(())
     }
     fn mark_margin(&mut self, input: &Value) -> Result<(), Error> {
@@ -1312,7 +1574,7 @@ impl Components {
             {
                 return Err(err("EXECUTION_FUNDING_CONFLICT"));
             }
-        } else if !self.perp()["boundaries"][text(&raw["funding_time"])?].is_null() {
+        } else if !self.perp()["boundaries"][&funding_slot_key(cut, raw)?].is_null() {
             return Err(err("EXECUTION_FUNDING_BOUNDARY"));
         }
         Ok(f)
@@ -1326,7 +1588,7 @@ impl Components {
             self.perp_mut()["last_disposition"] = json!("DUPLICATE");
             return Ok(());
         }
-        let boundary_time = text(&raw["funding_time"])?;
+        let boundary_time = funding_slot_key(&cut, raw)?;
         let mark_id = id(&p["mark_fact_id"])?;
         let effect = boundary(self.position.funding(
             &cut,
@@ -1348,7 +1610,7 @@ impl Components {
             row["applied_at"] = input["time"].clone();
         }
         self.perp_mut()["funding"][f.fact_id()] = row;
-        self.perp_mut()["boundaries"][boundary_time] = json!(f.fact_id());
+        self.perp_mut()["boundaries"][&boundary_time] = json!(f.fact_id());
         self.perp_mut()["last_disposition"] = json!("APPLIED");
         Ok(())
     }

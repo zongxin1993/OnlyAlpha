@@ -15,13 +15,14 @@
 1. **开发基线。** 本次开发先获取远端 `master` 的最新提交，以该提交为开发基线。
 2. **开发环境。** 开发、编译和测试在可用宿主机上原生执行，记录实际验证平台。不进入 Docker 容器开发。
 3. **数据库。** 开发需要数据库时，连接现有 Mac Docker 环境中的数据库服务；切换开发主机不迁移或重建该服务。Rust 库单元测试不连接数据库。
-4. **测试范围。** 现阶段只运行仓库已有的 `python3 scripts/unit_tests.py`，退出码为 `0` 即满足测试要求。单元测试仅指 `crates/` 和 `plugs/` 下 Rust 库由 Cargo `--lib` 执行的模块自测。其他测试一概不跑，包括 Rust 集成测试、产品整体功能测试和跨平台复跑。不得为让脚本执行功能测试而改变其分类或移动其目录。
+4. **测试范围。** 库单元测试继续使用 `python3 scripts/unit_tests.py`，只运行 `crates/` 和 `plugs/` 下 Rust 库的 Cargo `--lib` 目标。Backend 一期恢复第 4.1 节列出的 Backend 功能测试，以及本期的 Cargo 构建、workspace 元数据和差异检查。Rust 库集成测试、Web 整体验证、跨平台复跑等仍须负责人明确授权。
 5. **新增脚本。** 只有负责人明确要求时，才可在工程中新增 Python、Shell 或其他脚本。开发、验证和临时辅助工作均遵守此约束，优先使用已有入口和现成工具。
-6. **产品工程状态。** 本仓库面向后端研发，独立前端工程和原 Backend 均已退役，新的后端服务尚未接入。FastAPI/OpenAPI 是面向前端调用方的接口调研方向，当前没有可用的产品 HTTP 或 OpenAPI 入口。产品服务重建及需客户端配合的契约变更由负责人明确指定范围。
+6. **产品工程状态。** 本仓库面向后端研发。独立前端工程、原 Backend 和 Gateway v1 已退役。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。前端交付、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
 7. **基础组件开发范围。** 除非负责人另有明确指示，本阶段只实现和完善 `crates/` 中职责稳定的基础组件，按各组件的公开契约补齐功能，验证正常输入、边界条件和错误处理的正确性。因子研究统计模块负责按给定输入和统计计划输出客观、可核对的报告。参数搜索、调优实验编排和因子优选等研究决策由外层模块负责，本阶段暂缓开发。
 8. **历史直接清退。** 当前所有开发任务只保留当前契约，允许不兼容变更。遇到已退役的接口、实现或格式，按[第 5 节](#5-兼容发行与质量规则)在任务范围内清退。
+9. **币安回测数据来源。** 币安回测及其历史验收使用 Binance 官方接口原件、官方归档或 OnlyAlpha 直连 Binance 留存的原始报文。导入、接线、夹具、测试和正式验收禁止引入第三方历史行情服务。用于时序和经济语义回归的受控夹具须显式标识模拟时钟与规则。整日验收按实际历史证据核定。
 
-第 3.2 节的 Web 操作流程、第 4 节的功能测试和容器验证流程，仅在负责人明确恢复相应范围后适用。纯文档改动仍按第 4 节检查引用和规则一致性。
+第 3.2 节的 Web 操作流程和第 4 节其余功能测试及容器验证流程，仅在负责人明确恢复相应范围后适用。纯文档改动仍按第 4 节检查引用和规则一致性。
 
 ## 2. 架构边界与工程目录
 
@@ -37,7 +38,7 @@
 - `plugs/` 存放市场交易规则、券商接口实现和数据源接口实现。命名分别采用 `onlyalpha-market-<市场>`、`onlyalpha-broker-<服务商>`、`onlyalpha-data-source-<服务商>`。优先用 Rust，Python 为第二选择。
 - 扩展与插件按四层承载：L1 内置算子静态编译、L2 类型化算子 DAG、L3 纯计算 WASM 沙箱、L4 券商与数据源 I/O WASM；L3/L4 均由 wasm-host 承载。纯计算 world 保持零外部导入，I/O world 仅使用经授权的显式宿主能力。禁止以原生 `.so`／`.dylib` 动态库热卸载；不授予任意非确定 WASI，资源越界按 Fail-Closed 处理。目标与迁移边界见 [ADR 0155](docs/adr/0155-unified-json-schema-and-wasm-plugin-host.md)。
 - 根目录的 Cargo workspace 组织 Rust 组件。现行外部 JSON Schema 与插件 WIT 位于 `contracts/`。后端重建由 Rust 实现产品业务、权限、持久化和恢复，负责进程、数据库和外部协议接线。量化计算与交易执行语义由 `crates/` 的 `OnlyAlphaRuntime` 门面拥有；后端负责装配端口、托管生命周期和提供正式 API，不得自持第二套研究、回测或交易主循环。
-- 根目录 `src/` 已列入退役范围，禁止恢复或新增实现。尚有遗留源码时，只允许退役删除和必要的最小接线调整。先迁移实际调用方和有效测试，再移除被替代实现、入口、依赖和部署接线。开发阶段按第 5 节直接清退旧接口和旧开发数据，不为历史绑定保留旧实现。禁止用旧后端回退、转发层或换目录规避退役。
+- 根目录 `src/` 存放 Rust Backend，按职责划分模块。现有 `src/cli/` 处理进程命令，`src/storage/` 待持久化接入时创建。根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，可执行目标名为 `OnlyAlpha`。旧 Python 后端、SDK 和 Gateway v1 按原决定退役，历史源码和协议禁止作为回退或转发接线。目录决定见 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md)。
 
 以上是工程规则。实际迁移、部署和验收状态以当前工作树和可执行证据为准。具体架构见 [仓库与产品架构](docs/repository-product-architecture.md)、[ADR 0150](docs/adr/0150-product-layout-and-programmable-quant-assets.md) 和 [ADR 0152](docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
 
@@ -94,12 +95,12 @@ Backtest、SIM、LIVE 必须共用 `OnlyAlphaRuntime` 的同一事件主循环�
 
 日常任务按实际影响选择验证。单元测试、无外部服务依赖的 Rust 库功能测试和静态检查可在宿主机运行，记录验证平台。公开 API 变化加跑受影响的 OpenAPI 场景。用户操作变化加跑受影响的 Web 场景。涉及两者时分别验证。纯文档改动检查相关引用、规则一致性和受影响的文档约束。
 
-产品整体功能测试在正式服务及相应操作入口恢复后有两条验收路径。
+产品整体功能测试根据任务获准的正式入口执行。
 
 - **Web 测试**通过正式 Web 界面、版本化 API 和真实应用验收，按普通用户的导航、输入和操作断言可见结果。当前仓内没有对应的测试入口。缺少正常入口时报告具体缺口。不得用直接请求、数据库修改、浏览器注入或特供页面代替用户步骤。
-- **OpenAPI 整体功能测试**在后端重建并恢复验证后，走真实应用的正式 API 和权限边界。Agent 自主流程使用 Agent 正式入口及版本化 API 验证。任务包含人在 Web 发起、查看或接续操作时，这些步骤也要经过 Web。
+- **Backend 功能测试**覆盖实际二进制的 CLI、正式 HTTP/OpenAPI 与 MCP 入口、持久化及恢复，按任务范围走真实应用及权限边界。Agent 自主流程从获准的正式入口发起。未来任务涉及人在 Web 发起、查看或接续操作时，相应步骤通过 Web 验证。
 
-Rust 库功能测试随所属库组织，其他技术检查随被测工程组织。单处消费的测试数据与测试放在一起，多个工程或库共享的参考数据放 `test-data/`。内核、接口契约、静态检查、安全和专项故障测试按实际影响执行。它们各自证明对应性质。
+Rust 库功能测试随所属库组织。Backend 功能测试放在根目录 `test/`，按被测功能划分子目录，例如 `test/cli/`、`test/storage/`，由 `scripts/func_test.py` 运行。Backend 专用夹具放在 `tests-data/`，多个工程或库共享的参考数据仍放 `test-data/`，其余专用数据随测试组织。内核、接口契约、静态检查、安全和专项故障测试按实际影响分别取证。
 
 日常功能测试使用真实应用链路和隔离的受控数据。可控制外部行情、券商响应、时钟和故障注入，优先使用可重复的离线输入。测试准备只能建立前置条件。涉及真实市场、账户、部署、硬件或平台且必须在对应环境验证时，单独记录专项结果。
 
@@ -107,14 +108,19 @@ Rust 库功能测试随所属库组织，其他技术检查随被测工程组织
 
 ### 4.1 本地环境与验证入口
 
-开发数据库由 `deploy/docker-compose.dev.yml` 的 `onlyalpha-dev` 项目管理。Web 和 OpenAPI 整体测试等后端重建后恢复，届时验证绑定当前工作树的冻结只读源码与有效配置。凭据和宿主依赖不得进入冻结源码视图。存在共享可变测试状态时，串行执行或使用确定性隔离。PostgreSQL 复用测试服务，使用 `ONLYALPHA_POSTGRES_DSN` 和 `_test` 后缀校验。ClickHouse 和文件存储使用独立测试命名空间，隔离开发业务库和数据。
+开发数据库由 `deploy/docker-compose.dev.yml` 的 `onlyalpha-dev` 项目管理。Backend 一期在 Mac 宿主按仓库固定工具链构建和验证，数据库用例复用既有 Mac Docker 数据库服务中的隔离测试库和命名空间。验证绑定当前工作树的冻结只读源码与有效配置。凭据和宿主依赖不得进入冻结源码视图。存在共享可变测试状态时，串行执行或使用确定性隔离。PostgreSQL 复用测试服务，使用 `ONLYALPHA_POSTGRES_DSN` 和 `_test` 后缀校验。ClickHouse 和文件存储使用独立测试命名空间，隔离开发业务库和数据。
 
 当前可核对的入口：
 
 - `python3 scripts/unit_tests.py` 运行 `crates/` 和 `plugs/` 里的 Rust 库单元测试，仅选择 Cargo 的 `--lib` 测试目标。
 - `cargo test -p <Cargo 包名> --test <目标名>` 定向运行不依赖外部服务的 Rust 库功能测试。包级 `cargo test -p <Cargo 包名>` 不是单元测试专用命令。
-- 后端服务重建前，Web 和 OpenAPI 整体验证暂停。
+- `cargo build --locked -p onlyalpha --bin OnlyAlpha` 构建本期实际执行目标。Cargo workspace 元数据检查根包归属及依赖方向。
+- `python3 scripts/func_test.py --area cli` 运行本期 CLI 功能测试，检查实际二进制的帮助、版本和参数错误退出。
+- `python3 scripts/func_test.py --area backtest-input` 运行无数据库的第 2 步离线验收。它经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 具名单测，再运行 Binance 数据插件获准的唯一集成目标 `backtest-input-evidence`。通过 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 提供目标日的冻结原件，准备要求见[测试规范](docs/testing.md#功能测试与专项验证)。缺原件、缺必需用例、忽略或失败均以非零退出。
+- 独立 Web 整体验证继续暂停。
 - 选择具体场景前核对当前测试源码、构建配置和入口。若现有入口无法承载要求的整体测试，报告缺口及未取得的证据。不得启动第二套本地拓扑替代。
+
+数据库场景接入后，`python3 scripts/func_test.py --preflight` 经实际 Backend 连接栈核对已授权的 PostgreSQL 测试库、ClickHouse 隔离命名空间和角色权限。`python3 scripts/func_test.py` 届时运行宿主预检及本期全部具名 Backend 功能用例，回测输入离线验收由具名入口独立执行。根 Backend 当前已登记 CLI 目标，宿主预检和整体验证仍缺必需的目标。缺少样本、必需用例或前置条件时以非零退出。
 
 出现资源压力、连续异常超时、Docker 失去响应或用户要求停止时，结束当前验证并保留日志。专项环境和 CI 可以按自身隔离规则运行，不能冒充本地正式环境证据。
 

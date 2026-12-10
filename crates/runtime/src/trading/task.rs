@@ -254,6 +254,12 @@ impl<P: TradingEventPort> VirtualEvents<P> {
                 return Ok(Some(TradingEvent::Venue(fact)));
             }
         }
+        execution
+            .close_market_prefix(bar)
+            .map_err(|error| TradingRunError::Processing {
+                event: Box::new(TradingEvent::Market(bar.clone())),
+                error,
+            })?;
         Ok(self.prepared_market.take().map(TradingEvent::Market))
     }
 }

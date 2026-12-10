@@ -128,6 +128,17 @@ fn amount_in(caps: &Value, currency: &Value, field: &str) -> Result<BigDecimal, 
 impl Components {
     pub(crate) fn spot_operation(&mut self, input: &Value, origin: &Value) -> Result<(), Error> {
         match text(&input["op"])? {
+            "SPOT_VALUATION" if origin["kind"] == "SPOT_VALUATION" => {
+                let rates = &origin["rates"];
+                let command = self.command(
+                    input,
+                    "SPOT_VALUATION",
+                    json!({"schema_version":1,"rates":rates}),
+                    0,
+                );
+                boundary(Arc::make_mut(&mut self.account).apply(&command))?;
+                Ok(())
+            }
             "ADMIT" => self.spot_admit(input),
             "SUBMISSION" => {
                 self.relation(input)?;

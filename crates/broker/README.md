@@ -18,6 +18,14 @@
 
 [`SourceHistory`](src/source.rs) 按绑定代际逐步校验模拟来源的原 CLOCK、闭合 BAR、命令和发布记录。BACKTEST 还可记录 OPEN，绑定原行情序号、非负开盘纳秒、规范标的和正开盘价，经济钟允许与上一根收盘相等。每个子事实的出生时刻须等于该步经济钟。Funding 的最早闭合引用取第一步满足 `B < clock <= input.time` 的原记录，且该步及因果前缀实际已可见（BAR 同时核对 ts_init）。原观察与成交的 Ready 应用须在 Funding 的处理时刻可用。来源保留原时刻不晚于 B 的成交身份与完整原文摘要。`TradingPort::check_dispatch` 在记入 DISPATCHED 前检查原 Ready 准入时刻。
 
+[`SourceTimeline::funding_history_at`](src/source.rs) 可用已绑定的受控毫秒截点读取原成交前缀。经济钟须闭合整个毫秒，同毫秒的声明须覆盖该桶的全部原成交摘要，截点前的声明须符合原步与步内的出生顺序。返回参与结算的原成交身份及摘要，Runtime 继续核对实际观察及应用。
+
+[`FundingSourceTrace::read`](src/source_recovery.rs) 接收外部固定的原轨迹字节摘要、场所绑定和原闭合 Bar，逐步校验后重建同一来源索引。`economic_market_window` 返回首柱开盘至末柱闭合的经济区间，`has_market_opening` 检查指定纳秒是否为轨迹中原柱的开盘时点。结果读侧从该对象复算结算截点的完整成员、首次可见时点与原成交证明，并通过 `completed_venue_facts` 读取原受理、成交、取消、拒绝及到期事实的身份、正文和首次发布时间。发布早于原定可见时点或缺少原发布证据时拒绝。
+
+有限永续回放在同一原轨迹中保存 [`FiniteApplicationOrder`](src/source_recovery.rs)。它以冻结配置和输入摘要绑定原 Run，记录应用输入的身份、正文摘要和当时的 Broker 来源序步。Broker 校验轨迹与锚点格式，提供原 CLOCK、BAR、命令和首次发布的序步供 Execution 核对。原回报发布后可能继续等待对账，发布序步本身无法证明实际经济应用顺序。
+
+有限现货的完成轨迹同时绑定原 Broker 协议日志头与应用顺序。`protocol_head()` 和 `market_bar_count()` 可供 Runtime 核对恢复后的协议日志与冻结 Bar 全数，`drain_at_ns()` 提供原场所终止时点。 [原轨迹读取](src/source_recovery.rs)
+
 economic_through_ns 是有符号经济时间的封闭前缀，与本次已观察的最大事件时间分开。查询可以同时携带较新的已知事实，不能因此声称同刻不会再有事实；旧缺字段 Discovery 编码保持。RuntimeReader::order_view 的 CANCEL 读回仍返回原 SUBMIT 的 OrderView；ready_intent 对取消命令的完整 pending 请求、reason、metadata 和派发资格校验不因只读查询而放宽。
 
 [`Broker::observed`](src/protocol.rs) 从原 Journal 返回已派发命令对应的原观察及日志关联，不能由 Fact::decode 产生。economic_prefix 只读取实际 Discovery 的 economic_through_ns；Discovery.as_of 仍是供应商序列。实际 producer 可用 with_economic_through 声明经济时间完整前缀；旧记录缺字段时保持原编码和身份，无法证明 Funding 边界完整。
@@ -48,7 +56,7 @@ pub use protocol::*;
 
 [`MemoryBrokerReplay`](src/finite.rs) 使用有限回测的原 Journal 检查点及独立保留的预期摘要恢复，支持尚待处理的成交、费用与终态。按 Runtime 历史应用位置读取准确日志切点。导出前用 `MemoryBroker::verify_replay_intents` 核对原派发对应的不可变准入或撤单凭据。恢复在 INTENT 处重新核对完整命令、事务、正文摘要和原时刻，在 ACK 处核对已经重放的应用回执。恢复保持原作用域、来源绑定、容量和日志顺序，来源健康由运行方重新确认。
 
-[`SourceTimeline`](src/source.rs) 从实际接受的来源步骤维护经济钟、第一条封口和首次观察索引。Funding 继续通过原 `SourceHistory` 的完整性规则；索引和摘要均不是数据源权限或正式发布证明。
+[`SourceTimeline`](src/source.rs) 从实际接受的来源步骤维护纳秒经济钟、第一条封口和首次观察索引。闭合 Bar 的 `ts_init` 决定其接收和派生事实的时间，原 `ts_event` 和显式场所时钟推进经济前沿。终止排空只释放到期回报。受控模拟按 `成交经济时间 <= 截点` 选择原成交身份与摘要，经济时间严格越过截点的来源步骤已经可见时才提供闭合前缀。纳秒截点前后和晚到首次观察有[单元回归](src/tests/funding_source_prefix.rs)。历史交易所计费资格和同刻成交顺序需要对应的独立来源证据。
 
 ## 状态与生命周期
 

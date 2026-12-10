@@ -50,6 +50,9 @@ pub trait EconomicOwner {
 
     fn scope(&self) -> &Scope;
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
+    fn strategy_account(&self, at: &OnlyTimestamp) -> Result<Option<ReadonlyAccountState>> {
+        self.account(at).map(Some)
+    }
     fn instrument_open_orders(
         &self,
         _: &OnlyTimestamp,
@@ -88,6 +91,23 @@ pub trait EconomicOwner {
 
 pub trait FiniteEconomicOwner: EconomicOwner + onlyalpha_broker::FiniteRuntimeReader {
     fn configuration(&self) -> &crate::RunConfiguration;
+
+    /// Apply this original cash-spot market occurrence after its visible Broker prefix.
+    fn apply_frozen_spot_market(
+        &mut self,
+        _: &onlyalpha_broker::MemoryBroker,
+        _: &std::sync::Arc<super::spot_owner::SpotMarketCut>,
+        _: usize,
+        _: &MarketBar,
+    ) -> Result<()> {
+        Err(error("TRADING_FROZEN_SPOT_VALUATION_UNSUPPORTED"))
+    }
+
+    /// Expose the current applied prefix and its frozen input pin at the original
+    /// finite venue handoff. Owners without application-order evidence return None.
+    fn finite_application_inputs(&self) -> Option<(&str, &[std::sync::Arc<crate::AppliedEvent>])> {
+        None
+    }
 
     /// Return the venue source fingerprint and the frozen market input fingerprint.
     fn frozen_venue_binding(&self) -> Option<(&str, &str)> {
@@ -231,6 +251,10 @@ pub trait VirtualVenue<O>: VenueFacts<O> {
     fn prepare_market(&mut self, market: &MarketBar) -> Result<()>;
     fn prepare_market_with_owner(&mut self, _: &mut O, market: &MarketBar) -> Result<()> {
         self.prepare_market(market)
+    }
+    /// Called after the same market occurrence's venue facts have been processed.
+    fn close_market_prefix(&mut self, _: &mut O, _: &MarketBar) -> Result<()> {
+        Ok(())
     }
     /// Advance one earlier reference/clock frame without matching a BAR.
     fn advance_reference(&mut self, _: &mut O, _: Option<&MarketBar>) -> Result<bool> {
@@ -479,6 +503,9 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
             .prepare_market_with_owner(&mut self.owner, market)?;
         self.owner.prepare_market(market)
     }
+    pub(super) fn close_market_prefix(&mut self, market: &MarketBar) -> Result<()> {
+        self.venue.close_market_prefix(&mut self.owner, market)
+    }
     pub(super) fn advance_reference(&mut self, before: Option<&MarketBar>) -> Result<bool> {
         self.venue.advance_reference(&mut self.owner, before)
     }
@@ -587,6 +614,9 @@ impl<O: DurableEconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
 impl<O: EconomicOwner, V: VirtualVenue<O>> ExecutionPort for VirtualExecution<O, V> {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
         self.owner.account(at)
+    }
+    fn strategy_account(&self, at: &OnlyTimestamp) -> Result<Option<ReadonlyAccountState>> {
+        self.owner.strategy_account(at)
     }
 
     fn instrument_open_orders(
@@ -912,6 +942,9 @@ impl<O: DurableEconomicOwner, G: AuthorizedLiveGateway<O>> LiveExecution<O, G> {
 impl<O: DurableEconomicOwner, G: AuthorizedLiveGateway<O>> ExecutionPort for LiveExecution<O, G> {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
         self.owner.account(at)
+    }
+    fn strategy_account(&self, at: &OnlyTimestamp) -> Result<Option<ReadonlyAccountState>> {
+        self.owner.strategy_account(at)
     }
 
     fn portfolio_book(&self, at: &OnlyTimestamp) -> Result<PortfolioBook> {

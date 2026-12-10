@@ -20,6 +20,8 @@ One formal Product API remains. Existing URLs, command identities, owner authori
 
 ## Owner refinement: root `src/` retirement (2026-10-29)
 
+> [ADR 0157](0157-rust-backend-root-layout.md) 更新根 `src/` 的目录分配及本文所述旧 Backend 子包归属。以下冻结与删除条款适用于已经退役的 Python 源码。
+
 Root `src/` is frozen, including current uncommitted changes, and must ultimately be deleted. Do not add files, implementations
 or functionality there, including a Python-first backend fix or an SDK-labeled backend extension. Only retirement deletions and
 minimum consumer/import rewiring may change that legacy tree. Implement backend capabilities and fixes directly in their Rust

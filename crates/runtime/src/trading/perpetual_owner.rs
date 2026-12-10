@@ -127,14 +127,24 @@ impl PerpetualSessionOwner {
         &self.session
     }
 
-    pub fn finish(mut self) -> Result<CompletedSession> {
+    pub fn finish(self) -> Result<CompletedSession> {
+        self.finish_with_broker_source(None, None, None)
+    }
+
+    pub(super) fn finish_with_broker_source(
+        mut self,
+        broker_head: Option<&str>,
+        initial_at: Option<i64>,
+        terminal_at: Option<i64>,
+    ) -> Result<CompletedSession> {
         if self.funding_pending {
             return Err(error("MEMORY_PERPETUAL_FUNDING_UNRESOLVED"));
         }
         for sequence in 1..=self.session.sequence() {
             self.session.acknowledge(sequence)?;
         }
-        self.session.finish()
+        self.session
+            .finish_with_broker_source(broker_head, initial_at, terminal_at)
     }
 
     /// Stage a verified host cancellation and return its original finite command.
@@ -528,6 +538,13 @@ impl EconomicOwner for PerpetualSessionOwner {
     ) -> Result<()> {
         match funding {
             Some((mark, history)) => self.apply_funding(fact, mark, broker, visible_ns, history),
+            None if fact["kind"] == "INDEX" => self.apply_reference(
+                "INDEX",
+                json!({"schema_version":1,"fact":fact}),
+                broker,
+                visible_ns,
+                None,
+            ),
             None => self.apply_mark(fact, broker, visible_ns),
         }
     }
@@ -566,6 +583,13 @@ impl FiniteRuntimeReader for PerpetualSessionOwner {
 impl FiniteEconomicOwner for PerpetualSessionOwner {
     fn configuration(&self) -> &RunConfiguration {
         self.session.configuration()
+    }
+
+    fn finite_application_inputs(&self) -> Option<(&str, &[std::sync::Arc<crate::AppliedEvent>])> {
+        Some((
+            self.session.binding().record()["input_pin"].as_str()?,
+            self.session.retained_facts(),
+        ))
     }
 }
 

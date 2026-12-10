@@ -3,25 +3,33 @@ use crate::{RunConfiguration, trading::execution::EconomicOwner};
 use onlyalpha_broker_virtual::MemoryVirtualActor;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
+    funding::{FundingCutoff, FundingReplay, FundingSchedule},
     market::{OnlyFundingRateFact, OnlyReferencePriceFact},
+    market_source::{FundingMeaning, OnlyMarketSourceCut},
     time::{OnlyTimestamp, OnlyUtcDateTime},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 #[derive(Default)]
 pub(super) struct ReferenceFrame {
     clock: bool,
-    marks: Vec<(OnlyReferencePriceFact, Value)>,
-    rates: Vec<Funding>,
+    references: Vec<(OnlyReferencePriceFact, Value, bool)>,
+    rates: Vec<(Funding, Option<FundingMeaning>)>,
 }
 
 struct Funding {
-    boundary: u64,
+    slot: u64,
+    cutoff: FundingCutoff,
     id: String,
     rate: Value,
-    mark_key: String,
+    mark: FundingMark,
     reason: Option<String>,
+}
+
+enum FundingMark {
+    Observed(String),
+    Exact(Value),
 }
 
 /// The frozen reference schedule advances with the original finite venue.
@@ -29,12 +37,15 @@ struct Funding {
 pub(super) struct PerpetualReferences {
     frames: VecDeque<(u64, ReferenceFrame)>,
     visible_marks: BTreeMap<String, Option<(String, Value)>>,
+    unpaired_mark_keys: BTreeSet<String>,
     historic_marks: BTreeSet<String>,
     conflicting_marks: BTreeMap<String, String>,
     last_mark: Option<OnlyReferencePriceFact>,
     pending: BTreeMap<(u64, String), Funding>,
-    interval_ns: u64,
-    next_boundary: u64,
+    seen_funding: HashSet<FundingMeaning>,
+    schedule: FundingSchedule,
+    funding_replay: Option<FundingReplay>,
+    next_boundary: Option<u64>,
     last_visible: u64,
     economic_clock: u64,
 }
@@ -62,33 +73,32 @@ impl PerpetualReferences {
         configuration: &RunConfiguration,
         clocks: &[u64],
         initial_at: u64,
+        sample_start: u64,
+        sample_end: u64,
         terminal_at: u64,
     ) -> Result<Self, Error> {
         let terms = &configuration.record()["perpetual"];
-        let schedule = &terms["funding_schedule"];
-        let duration = |key: &str| {
-            schedule[key]
-                .as_u64()
-                .and_then(|seconds| seconds.checked_mul(1_000_000_000))
-                .ok_or_else(|| err("PERPETUAL_FUNDING_SCHEDULE"))
+        let schedule = boundary(FundingSchedule::from_record(&terms["funding_schedule"]))?;
+        let cut = boundary(OnlyMarketSourceCut::read_record(
+            &terms["source_rows"],
+            terms["source_cut_sha256"]
+                .as_str()
+                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?,
+        ))?;
+        let funding_replay = terms
+            .get("funding_replay")
+            .map(FundingReplay::from_record)
+            .transpose()
+            .map_err(|error| Error(error.to_string()))?;
+        let next_boundary = match &funding_replay {
+            Some(replay) => {
+                if replay.sample() != (sample_start..sample_end) || sample_end > terminal_at {
+                    return Err(err("PERPETUAL_FUNDING_SAMPLE_BINDING"));
+                }
+                replay.next_slot(sample_start)
+            }
+            None => schedule.next_at_or_after(initial_at),
         };
-        let interval_ns = duration("interval_seconds")?;
-        let offset = duration("boundary_offset_seconds")?;
-        if interval_ns == 0 || offset >= interval_ns {
-            return Err(err("PERPETUAL_FUNDING_SCHEDULE"));
-        }
-        let phase = initial_at % interval_ns;
-        let wait = if phase <= offset {
-            offset - phase
-        } else {
-            interval_ns - (phase - offset)
-        };
-        let next_boundary = initial_at
-            .checked_add(wait)
-            .ok_or_else(|| err("PERPETUAL_FUNDING_SCHEDULE"))?;
-        let rows = terms["source_rows"]
-            .as_array()
-            .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?;
         if clocks.len() > 65_536
             || clocks.windows(2).any(|pair| pair[0] >= pair[1])
             || clocks.last().is_some_and(|clock| *clock > terminal_at)
@@ -99,49 +109,94 @@ impl PerpetualReferences {
         for clock in clocks {
             frames.entry(*clock).or_default().clock = true;
         }
-        for row in rows {
-            for raw in row["facts"]
+        if let Some(replay) = &funding_replay {
+            for observation in boundary(cut.funding_observations(replay, terminal_at))? {
+                let id = observation.rate["fact_id"]
+                    .as_str()
+                    .expect("validated funding fact id")
+                    .to_owned();
+                frames
+                    .entry(observation.timing.observed_ns())
+                    .or_default()
+                    .rates
+                    .push((
+                        Funding {
+                            slot: observation.timing.slot_ns(),
+                            cutoff: observation.timing.cutoff().clone(),
+                            id,
+                            rate: observation.rate.clone(),
+                            mark: FundingMark::Exact(observation.mark.clone()),
+                            reason: None,
+                        },
+                        Some(observation.meaning),
+                    ));
+            }
+        } else {
+            for row in terms["source_rows"]
                 .as_array()
-                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?
+                .expect("verified source cut")
             {
-                if raw.get("funding_time").is_some() {
+                for raw in row["facts"].as_array().expect("verified source row") {
+                    if raw.get("funding_time").is_none() {
+                        continue;
+                    }
                     let rate = boundary(OnlyFundingRateFact::from_record(raw))?;
+                    let exact = nanos(*rate.funding_time())?;
                     let at = nanos(*rate.ts_init())?;
                     if at <= terminal_at {
-                        frames.entry(at).or_default().rates.push(Funding {
-                            boundary: nanos(*rate.funding_time())?,
-                            id: rate.fact_id().to_string(),
-                            rate: raw.clone(),
-                            mark_key: pair_key(raw, &raw["funding_time"]),
-                            reason: None,
-                        });
-                    }
-                } else if raw["kind"] == "MARK" {
-                    let mark = boundary(OnlyReferencePriceFact::from_record(raw))?;
-                    let at = nanos(*mark.ts_init())?;
-                    if at <= terminal_at {
-                        frames
-                            .entry(at)
-                            .or_default()
-                            .marks
-                            .push((mark, raw.clone()));
+                        frames.entry(at).or_default().rates.push((
+                            Funding {
+                                slot: exact,
+                                cutoff: FundingCutoff::inclusive_simulation(exact),
+                                id: rate.fact_id().to_string(),
+                                rate: raw.clone(),
+                                mark: FundingMark::Observed(pair_key(raw, &raw["funding_time"])),
+                                reason: None,
+                            },
+                            None,
+                        ));
                     }
                 }
             }
         }
+        let scope = |key: &str| {
+            terms[key]
+                .as_str()
+                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))
+        };
+        let references = cut
+            .reference_observations(
+                scope("instrument")?,
+                scope("source")?,
+                scope("data_version")?,
+            )
+            .map_err(|_| err("PERPETUAL_REFERENCE_SOURCE"))?;
+        for reference in references {
+            let at = nanos(*reference.fact.ts_init())?;
+            if at <= terminal_at {
+                frames.entry(at).or_default().references.push((
+                    reference.fact,
+                    reference.record.clone(),
+                    reference.legacy_funding_mark,
+                ));
+            }
+        }
         for frame in frames.values_mut() {
-            frame
-                .marks
-                .sort_by(|(left, _), (right, _)| left.stable_order().cmp(&right.stable_order()));
+            frame.references.sort_by(|(left, _, _), (right, _, _)| {
+                left.stable_order().cmp(&right.stable_order())
+            });
         }
         Ok(Self {
             frames: frames.into_iter().collect(),
             visible_marks: BTreeMap::new(),
+            unpaired_mark_keys: BTreeSet::new(),
             historic_marks: BTreeSet::new(),
             conflicting_marks: BTreeMap::new(),
             last_mark: None,
             pending: BTreeMap::new(),
-            interval_ns,
+            seen_funding: HashSet::new(),
+            schedule,
+            funding_replay,
             next_boundary,
             last_visible: 0,
             economic_clock: 0,
@@ -153,10 +208,10 @@ impl PerpetualReferences {
     }
 
     pub(super) fn observe_economic_clock(&mut self, at: u64) {
-        self.economic_clock = at;
+        self.economic_clock = self.economic_clock.max(at);
     }
 
-    /// Stage the same-time MARKs before original executions; defer FUNDING
+    /// Deliver the same-time references before original executions; defer FUNDING
     /// until the venue outbox and the economic application prefix have caught up.
     pub(super) fn prepare(
         &mut self,
@@ -169,17 +224,22 @@ impl PerpetualReferences {
         }
         let (_, frame) = self.frames.pop_front().expect("visible reference frame");
         self.last_visible = self.last_visible.max(at);
-        for (mark, raw) in frame.marks {
+        for (mark, raw, paired) in frame.references {
+            if raw["kind"] == "INDEX" {
+                owner.apply_finite_reference(&raw, actor.broker(), at, None)?;
+                continue;
+            }
             let id = mark.fact_id().to_string();
-            if self
+            let older_slot = self
                 .last_mark
                 .as_ref()
-                .is_some_and(|current| mark.ts_event() < current.ts_event())
-            {
+                .is_some_and(|current| mark.ts_event() < current.ts_event());
+            if paired && older_slot {
                 self.historic_marks.insert(id.clone());
             } else {
                 match owner.apply_finite_reference(&raw, actor.broker(), at, None) {
-                    Ok(()) => self.last_mark = Some(mark),
+                    Ok(()) if !older_slot => self.last_mark = Some(mark),
+                    Ok(()) => {}
                     Err(error)
                         if matches!(
                             error.0.as_str(),
@@ -194,14 +254,22 @@ impl PerpetualReferences {
                     Err(error) => return Err(error),
                 }
             }
-            self.visible_marks
-                .entry(pair_key(&raw, &raw["ts_event"]))
-                .and_modify(|mark| *mark = None)
-                .or_insert(Some((id, raw)));
+            let key = pair_key(&raw, &raw["ts_event"]);
+            if paired {
+                self.visible_marks
+                    .entry(key)
+                    .and_modify(|mark| *mark = None)
+                    .or_insert(Some((id, raw)));
+            } else {
+                self.unpaired_mark_keys.insert(key);
+            }
         }
-        for funding in frame.rates {
+        for (funding, meaning) in frame.rates {
+            if meaning.is_some_and(|meaning| !self.seen_funding.insert(meaning)) {
+                continue;
+            }
             self.pending
-                .insert((funding.boundary, funding.id.clone()), funding);
+                .insert((funding.slot, funding.id.clone()), funding);
         }
         owner.set_funding_pending(self.has_unresolved());
         Ok(())
@@ -220,30 +288,42 @@ impl PerpetualReferences {
                 .keys()
                 .nth(1)
                 .is_some_and(|second| second.0 == first.0);
+            let next_due = self.next_due(now);
             let mut entry = self.pending.first_entry().expect("pending funding");
             let funding = entry.get_mut();
-            if funding.boundary > self.next_boundary && self.next_boundary <= now {
+            if next_due && self.next_boundary.is_some_and(|next| funding.slot > next) {
                 break;
             }
             if competing_rates {
                 funding.reason = Some("EXECUTION_FUNDING_CONFLICT".into());
                 break;
             }
-            let Some(candidate) = self.visible_marks.get(&funding.mark_key) else {
-                funding.reason = Some("EXECUTION_FUNDING_MARK_MISSING".into());
-                break;
-            };
-            let Some((mark_id, mark)) = candidate else {
-                funding.reason = Some("EXECUTION_FUNDING_MARK_AMBIGUOUS".into());
-                break;
+            let (mark_id, mark) = match &funding.mark {
+                FundingMark::Exact(mark) => (None, mark),
+                FundingMark::Observed(key) => {
+                    let Some(candidate) = self.visible_marks.get(key) else {
+                        let reason = if self.unpaired_mark_keys.contains(key) {
+                            "EXECUTION_SOURCE_ORIGINAL"
+                        } else {
+                            "EXECUTION_FUNDING_MARK_MISSING"
+                        };
+                        funding.reason = Some(reason.into());
+                        break;
+                    };
+                    let Some((id, mark)) = candidate else {
+                        funding.reason = Some("EXECUTION_FUNDING_MARK_AMBIGUOUS".into());
+                        break;
+                    };
+                    (Some(id), mark)
+                }
             };
             // Reference visibility and the terminal drain do not certify an economic prefix.
-            if self.economic_clock <= funding.boundary {
+            if self.economic_clock <= funding.cutoff.through_ns() {
                 funding.reason = Some("BROKER_ECONOMIC_PREFIX_UNPROVEN".into());
                 break;
             }
             let result = actor
-                .funding_history(funding.boundary, now)
+                .funding_history_at(&funding.cutoff, now)
                 .map_err(|error| Error(error.to_string()))
                 .and_then(|history| {
                     owner.apply_finite_reference(
@@ -255,13 +335,17 @@ impl PerpetualReferences {
                 });
             match result {
                 Ok(()) => {
-                    if funding.boundary == self.next_boundary {
-                        self.next_boundary = self
-                            .next_boundary
-                            .checked_add(self.interval_ns)
-                            .ok_or_else(|| err("PERPETUAL_FUNDING_SCHEDULE"))?;
+                    if Some(funding.slot) == self.next_boundary {
+                        self.next_boundary = funding.slot.checked_add(1).and_then(|after| {
+                            match &self.funding_replay {
+                                Some(replay) => replay.next_slot(after),
+                                None => self.schedule.next_at_or_after(after),
+                            }
+                        });
                     }
-                    self.historic_marks.remove(mark_id);
+                    if let Some(mark_id) = mark_id {
+                        self.historic_marks.remove(mark_id);
+                    }
                     entry.remove();
                 }
                 Err(error)
@@ -280,6 +364,7 @@ impl PerpetualReferences {
                             | "EXECUTION_FUNDING_BOUNDARY"
                             | "EXECUTION_FUNDING_CONFLICT"
                             | "BROKER_FACT_CONFLICT"
+                            | "FUNDING_CUTOFF_ORDER_UNPROVEN"
                     ) =>
                 {
                     funding.reason = Some(error.0);
@@ -293,10 +378,14 @@ impl PerpetualReferences {
     }
 
     fn has_unresolved(&self) -> bool {
-        self.next_boundary <= self.last_visible
+        self.next_due(self.last_visible)
             || !self.pending.is_empty()
             || !self.historic_marks.is_empty()
             || !self.conflicting_marks.is_empty()
+    }
+
+    fn next_due(&self, now: u64) -> bool {
+        self.next_boundary.is_some_and(|boundary| boundary <= now)
     }
 
     pub(super) fn verify_drained(&self) -> Result<(), Error> {
@@ -313,10 +402,13 @@ impl PerpetualReferences {
         if let Some((id, reason)) = self.conflicting_marks.first_key_value() {
             return Err(Error(format!("VENUE_MARK_CONFLICT: {id} ({reason})")));
         }
-        if self.next_boundary <= self.last_visible {
+        if let Some(boundary) = self
+            .next_boundary
+            .filter(|_| self.next_due(self.last_visible))
+        {
             return Err(Error(format!(
                 "VENUE_FUNDING_BOUNDARY_MISSING: {}",
-                self.next_boundary
+                boundary
             )));
         }
         Ok(())

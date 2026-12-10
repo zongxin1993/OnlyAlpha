@@ -1678,6 +1678,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "onlyalpha"
+version = "0.11.1"
+
+[[package]]
 name = "onlyalpha-account"
 version = "0.11.1"
 dependencies = [
@@ -1838,12 +1842,15 @@ dependencies = [
  "onlyalpha-account",
  "onlyalpha-broker",
  "onlyalpha-broker-virtual",
+ "onlyalpha-calculation",
  "onlyalpha-domain",
  "onlyalpha-execution",
  "onlyalpha-json",
  "onlyalpha-market-crypto",
+ "onlyalpha-market-data",
  "onlyalpha-position",
  "onlyalpha-runtime",
+ "onlyalpha-strategy",
  "onlyalpha-strategy-ledger",
  "onlyalpha-wasm-host",
  "reqwest",

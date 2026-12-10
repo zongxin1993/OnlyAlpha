@@ -1,0 +1,56 @@
+[
+  [
+    "git",
+    "diff",
+    "--check",
+    "HEAD"
+  ],
+  {
+    "argv": [
+      "cargo",
+      "build",
+      "--locked",
+      "-p",
+      "onlyalpha",
+      "--bin",
+      "OnlyAlpha"
+    ],
+    "timeout_seconds": 3600
+  },
+  {
+    "argv": [
+      "cargo",
+      "metadata",
+      "--locked",
+      "--no-deps",
+      "--format-version",
+      "1"
+    ],
+    "timeout_seconds": 120
+  },
+  {
+    "argv": [
+      "python3",
+      "scripts/func_test.py",
+      "--area",
+      "cli"
+    ],
+    "timeout_seconds": 300
+  },
+  {
+    "argv": [
+      "python3",
+      "scripts/func_test.py",
+      "--area",
+      "backtest-input"
+    ],
+    "timeout_seconds": 3600
+  },
+  {
+    "argv": [
+      "python3",
+      "scripts/unit_tests.py"
+    ],
+    "timeout_seconds": 3600
+  }
+]

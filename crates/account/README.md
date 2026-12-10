@@ -18,6 +18,8 @@
 
 现金现货配置 schema 4 使用 `Manager::new_checkpoint5`。初始 `spot_balances` 声明各币种和余额。账户按币种管理可用、冻结和总余额，上市标的或策略仓位由 Position 管理。预留把本金和费用用途分开，即使它们使用同一币种。现货成交在同一 Account 指令内消耗本单预留、增加收到的资产并扣除实际费币，只有交易明确从该笔收入扣费时才使用其净到账。终结释放对应订单的未用预留。checkpoint 按原资金指令逐笔重放，`asset_balances` 和 `fees_by_asset` 保留原币结果。缺少组合价源时账户汇总估值不可用。
 
+`SPOT_VALUATION` 按上游经核验的转换价格估算已入账资产余额，按报告币种精度生成权益。现货 `performance` 使用开户及正式估值点计算回撤。非零资产缺转换价格时，权益与市值为空，异币费用仍可按 `fees_by_asset` 核对。成交后用下一个经核验的估值点确认更新后的组合权益。 [现货账户实现](src/spot.rs) · [账户绩效](src/performance.rs)
+
 `Manager::check_new_reservation_capacity` 只检查一个新 RESERVE 的容量，复用实际 apply 的上下文、规范化和原 journal 限制，不复制账户历史，不提供准入或提交资格。已有命令不能借此当作新预留。Execution 在该检查后仍须完成真实资金、仓位和风险处理；检查结果不能单独授权交易。
 
 [`Manager::apply_position_trade`](src/manager.rs) 对显式永续 TRADE 核对 Position 已应用原成交的范围、交易关联、金额和账户持仓结果，随后将其完整成交证据身份写入账户原指令。资金费在同一账户、配置和完整原交易前缀上复核。`restore_with_funding` 依原先后顺序验证 TRADE 与 Funding，保留随后成交和原输入重复的结果。

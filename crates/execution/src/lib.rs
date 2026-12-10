@@ -14,7 +14,7 @@ pub use working::{
     AttributionOwnerCut, AttributionOwnerFee, AttributionOwnerLedger, AttributionOwnerPosition,
     AttributionOwnerWindow, CashAllocationBook, CashFillBefore, CashFillObservation,
     CompletedWorkingState, MemoryAdmission, OriginalEvidence, VerifiedCashPositionFill,
-    WorkingState, WorkingStep,
+    WorkingState, WorkingStep, spot_execution_fingerprint,
 };
 mod coordinator;
 pub use coordinator::{CommitIntent, Record, Store, coordinate, pending_events, recover};
@@ -31,7 +31,10 @@ pub use performance::{RuntimeCashFlowPerformance, RuntimeCashFlowWindow, Runtime
 mod backtest_result;
 pub use backtest_result::{BacktestResult, TranscriptDraft};
 mod finite_result;
-pub use finite_result::{VerifiedFiniteBacktestResult, verify_finite_backtest_result};
+pub use finite_result::{
+    FiniteFundingSource, VerifiedFiniteBacktestResult, verify_finite_backtest_result,
+    verify_finite_backtest_result_with_funding_source,
+};
 
 #[cfg(test)]
 extern crate self as onlyalpha_execution;

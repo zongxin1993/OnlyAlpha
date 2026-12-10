@@ -1,172 +1,179 @@
-//! Tardis 资金费完整原行与冻结模拟来源的转换。
+//! Binance USD-M 官方资金费历史与受控回放输入。
 
 use crate::{
     reference_capture::original_sha256,
     spot_normalize::raw_decimal,
-    spot_rest::decode_gzip,
-    usdm_facts::{Context, replay_funding_boundary},
-    wire::{Error, RESPONSE_JSON_LIMITS, Result, decode_json, response_json_error},
+    usdm_facts::{Context, controlled_funding_boundary},
+    wire::{Error, Result, decode_json, symbol},
 };
 use onlyalpha_domain::{
-    base::OnlyDomainModel, identifiers::OnlyInstrumentId, time::OnlyUtcDateTime,
+    base::OnlyDomainModel,
+    funding::{FundingTiming, funding_time_ns},
+    identifiers::OnlyInstrumentId,
+    time::{OnlyTimestamp, OnlyUtcDateTime},
 };
 use onlyalpha_json::{Value, json};
+use serde_json::value::RawValue;
 
-/// 仅供 USD-M 归档资金费模拟回放的来源身份。
-pub const SOURCE: &str = "BINANCE_USDM_FUNDING_SIM_REPLAY";
+/// 由 Binance 官方归档和结算正文装配的受控回放来源身份。
+pub const SOURCE: &str = "BINANCE_USDM_OFFICIAL_FUNDING_CONTROLLED_REPLAY";
 const MINUTE_MS: i64 = 60_000;
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const NANOS_PER_MILLI: u64 = 1_000_000;
+const NANOS_PER_MINUTE: u64 = MINUTE_MS as u64 * NANOS_PER_MILLI;
 
-/// 对已保留的 Tardis gzip 响应执行有界解压，供调用方核对原件摘要。
-pub fn decode_tardis_response(compressed: &[u8]) -> Result<String> {
-    if compressed.len() > MAX_RESPONSE_BYTES {
-        return Err(Error::TooLarge);
-    }
-    String::from_utf8(decode_gzip(compressed, MAX_RESPONSE_BYTES)?).map_err(|_| Error::Shape)
-}
-
-/// 已解析的一次 Tardis 采集，保留完整原行和采集时间的纳秒精度。
-pub struct TardisFundingObservation<'a> {
+struct Settlement<'a> {
+    millis: i64,
     raw: &'a str,
-    captured_at: &'a str,
-    captured_at_ns: i128,
-    funding_time_ms: i64,
-    envelope: Value,
+    value: Value,
 }
 
-impl<'a> TardisFundingObservation<'a> {
-    /// 输入为含 UTC 时间前缀、去掉换行符的 Tardis 原行。
-    pub fn parse(raw: &'a str) -> Result<Self> {
-        if raw.bytes().any(|byte| matches!(byte, b'\n' | b'\r')) {
+/// 经过独立固定摘要验证的 `/fapi/v1/fundingRate` 原始响应。
+/// 调用方负责核对请求来源、查询范围和覆盖。保留每个 JSON 对象的原始字节。
+pub struct OfficialFundingHistory<'a> {
+    symbol: String,
+    page_sha256: String,
+    settlements: Vec<Settlement<'a>>,
+}
+
+impl<'a> OfficialFundingHistory<'a> {
+    /// 只接受同一标的、严格按原始毫秒递增的常规结算。
+    pub fn open(bytes: &'a [u8], expected_sha256: &str, expected_symbol: &str) -> Result<Self> {
+        if !symbol(expected_symbol) {
             return Err(Error::Shape);
         }
-        let (captured_at, payload) = raw.split_once(' ').ok_or(Error::Shape)?;
-        let captured_at_ns = capture_nanos(captured_at)?;
-        let envelope = decode_json(payload.as_bytes())?;
-        let row = &envelope["data"];
-        let symbol = row["symbol"]
-            .as_str()
-            .filter(|symbol| {
-                !symbol.is_empty()
-                    && symbol.len() <= 64
-                    && symbol
-                        .bytes()
-                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-            })
-            .ok_or(Error::Shape)?;
-        let stream = format!("{}@fundingRate", symbol.to_ascii_lowercase());
-        if envelope["stream"].as_str() != Some(stream.as_str())
-            || envelope["generated"].as_bool() != Some(true)
-            || row["rateType"].as_str() != Some("Regular")
-        {
+        let Value::Array(rows) = decode_json(bytes)? else {
             return Err(Error::Shape);
+        };
+        if original_sha256(bytes) != expected_sha256 {
+            return Err(Error::Evidence);
         }
-        let funding_time_ms = row["fundingTime"]
-            .as_i64()
-            .filter(|time| *time >= 0)
-            .ok_or(Error::Range)?;
-        if captured_at_ns < i128::from(funding_time_ms) * 1_000_000 {
-            return Err(Error::Order);
-        }
-        raw_decimal(&row["fundingRate"], false)?;
-        let mark = raw_decimal(&row["markPrice"], false)?;
-        if mark.is_negative() || mark.is_zero() {
-            return Err(Error::Shape);
+        let originals: Vec<&RawValue> = serde_json::from_slice(bytes).map_err(|_| Error::Json)?;
+        let mut settlements: Vec<Settlement<'a>> = Vec::with_capacity(rows.len());
+        for (value, original) in rows.into_iter().zip(originals) {
+            if value["symbol"].as_str() != Some(expected_symbol)
+                || value["rateType"].as_str() != Some("Regular")
+            {
+                return Err(Error::Shape);
+            }
+            let millis = value["fundingTime"]
+                .as_i64()
+                .filter(|value| *value >= 0)
+                .ok_or(Error::Range)?;
+            if settlements
+                .last()
+                .is_some_and(|previous| previous.millis >= millis)
+            {
+                return Err(Error::Order);
+            }
+            raw_decimal(&value["fundingRate"], false)?;
+            let mark = raw_decimal(&value["markPrice"], false)?;
+            if mark.is_negative() || mark.is_zero() {
+                return Err(Error::Shape);
+            }
+            settlements.push(Settlement {
+                millis,
+                raw: original.get(),
+                value,
+            });
         }
         Ok(Self {
-            raw,
-            captured_at,
-            captured_at_ns,
-            funding_time_ms,
-            envelope,
+            symbol: expected_symbol.to_owned(),
+            page_sha256: expected_sha256.to_owned(),
+            settlements,
         })
     }
 
-    pub fn captured_at(&self) -> &str {
-        self.captured_at
-    }
-
-    pub fn captured_at_nanos(&self) -> i128 {
-        self.captured_at_ns
-    }
-
-    pub fn funding_time_ms(&self) -> i64 {
-        self.funding_time_ms
-    }
-
-    pub fn symbol(&self) -> &str {
-        self.envelope["data"]["symbol"]
-            .as_str()
-            .expect("parsed Tardis symbol")
-    }
-
-    pub fn rate(&self) -> &str {
-        self.envelope["data"]["fundingRate"]
-            .as_str()
-            .expect("parsed Tardis funding rate")
-    }
-
-    pub fn mark_price(&self) -> &str {
-        self.envelope["data"]["markPrice"]
-            .as_str()
-            .expect("parsed Tardis mark price")
-    }
-
-    /// 从该原行重新派生 exact MARK 和资金费，不改变原采集时间。
-    /// 模拟可见时间由调用方冻结，与原始采集时间独立。
+    /// 以调用方指定的受控时钟重放位于整分钟的结算原件，精确毫秒必须匹配原记录。
     pub fn source_row(
         &self,
         instrument: &OnlyInstrumentId,
         data_version: &str,
-        replay_visible: OnlyUtcDateTime,
+        funding_time_ms: i64,
+        visible_at: OnlyUtcDateTime,
     ) -> Result<Value> {
-        if self.funding_time_ms % MINUTE_MS != 0 {
+        if funding_time_ms < 0 || funding_time_ms % MINUTE_MS != 0 {
             return Err(Error::Range);
         }
+        let observed_ns = funding_time_ns(visible_at).map_err(|_| Error::Range)?;
+        self.derive_row(
+            funding_time_ms,
+            instrument,
+            data_version,
+            funding_time_ms / MINUTE_MS,
+            observed_ns,
+        )
+    }
+
+    /// 以显式受控时点回放精确毫秒。名义槽取自声明，按运行配置的日程独立验证。
+    pub fn controlled_source_row(
+        &self,
+        instrument: &OnlyInstrumentId,
+        data_version: &str,
+        timing: &FundingTiming,
+    ) -> Result<Value> {
+        if !timing.slot_ns().is_multiple_of(NANOS_PER_MINUTE) {
+            return Err(Error::Range);
+        }
+        let millis =
+            i64::try_from(timing.exact_ns() / NANOS_PER_MILLI).map_err(|_| Error::Range)?;
+        let sequence =
+            i64::try_from(timing.slot_ns() / NANOS_PER_MINUTE).map_err(|_| Error::Range)?;
+        let mut row = self.derive_row(
+            millis,
+            instrument,
+            data_version,
+            sequence,
+            timing.observed_ns(),
+        )?;
+        row["funding_timing"] = timing.to_record();
+        Ok(row)
+    }
+
+    fn derive_row(
+        &self,
+        millis: i64,
+        instrument: &OnlyInstrumentId,
+        data_version: &str,
+        source_sequence: i64,
+        observed_ns: u64,
+    ) -> Result<Value> {
+        if instrument.to_string().strip_suffix("-PERP.BINANCE") != Some(self.symbol.as_str()) {
+            return Err(Error::Shape);
+        }
+        let index = self
+            .settlements
+            .binary_search_by_key(&millis, |settlement| settlement.millis)
+            .map_err(|_| Error::Evidence)?;
+        let settlement = &self.settlements[index];
+        if i128::from(observed_ns) < i128::from(millis) * i128::from(NANOS_PER_MILLI) {
+            return Err(Error::Order);
+        }
+        let received_at = OnlyTimestamp::from_unix_micros(observed_ns.div_ceil(1000).into())
+            .to_datetime_exact()
+            .map_err(|_| Error::Range)?;
         let context = Context {
             instrument_id: instrument,
             data_version,
-            source_sequence: self.funding_time_ms / MINUTE_MS,
-            received_at: replay_visible,
+            source_sequence,
+            received_at,
         };
-        let normalized = onlyalpha_json::encode(
-            &json!([
-                "BINANCE_USDM_TARDIS_FUNDING_ROW_V1",
-                self.captured_at,
-                self.envelope
-            ]),
-            &RESPONSE_JSON_LIMITS,
-        )
-        .map_err(response_json_error)?;
-        let (mark, rate) = replay_funding_boundary(
-            &self.envelope["data"],
+        let raw_sha256 = original_sha256(settlement.raw.as_bytes());
+        let reference = format!(
+            "BINANCE_USDM_OFFICIAL_FUNDING_ROW_V1\x1f{}\x1f{index}\x1f{raw_sha256}",
+            self.page_sha256
+        );
+        let (mark, funding) = controlled_funding_boundary(
+            &settlement.value,
             &context,
-            original_sha256(&normalized),
+            original_sha256(reference.as_bytes()),
+            observed_ns,
         )?;
         Ok(json!({
-            "raw": self.raw,
-            "raw_sha256": original_sha256(self.raw.as_bytes()),
-            "facts": [mark.to_record(), rate.to_record()]
+            "raw": settlement.raw,
+            "raw_sha256": raw_sha256,
+            "facts": [mark.to_record(), funding.to_record()]
         }))
     }
-}
-
-fn capture_nanos(value: &str) -> Result<i128> {
-    let body = value.strip_suffix('Z').ok_or(Error::Shape)?;
-    let (seconds, fraction) = body.split_once('.').unwrap_or((body, ""));
-    if fraction.len() > 9
-        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
-        || (fraction.is_empty() && seconds != body)
-    {
-        return Err(Error::Shape);
-    }
-    let second: OnlyUtcDateTime = format!("{seconds}Z").parse().map_err(|_| Error::Shape)?;
-    let nanos = if fraction.is_empty() {
-        0
-    } else {
-        fraction.parse::<u32>().map_err(|_| Error::Shape)? * 10_u32.pow(9 - fraction.len() as u32)
-    };
-    Ok(second.timestamp().total_nanoseconds() + i128::from(nanos))
 }
 
 #[cfg(test)]

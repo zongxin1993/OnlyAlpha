@@ -17,6 +17,7 @@ CompiledPolicy::compiled_policy_json 返回编译时散列的紧凑 UTF-8 正文
 - [reference](src/reference.rs) 的 Reference::document 校验 v2 资源文件的实际 SHA、资源 ID、provider 及语义身份。Reference::load 从已绑定的语义记录重建身份。Reference::spot 与 Reference::usdm 对已校验的规则投影采用独立 v3 域及紧凑 UTF-8 编码。USD-M 账户来源按 leverageBracket 和 account profile 的原字节摘要顺序组合。resolve 按标的及 UTC 时刻查询，缺证、跨域或歧义返回错误。Spot 观察时点通过发布文档单独绑定。
 - [market_policy](src/market_policy.rs) 的 MarketBinding::resolve 根据 Product、配置及资源映射核对预期身份与实际账户模式。compile 返回只读 CompiledPolicy。validate_limit 检查静态价格、数量与名义金额，动态价格返回参考证据要求；margin_requirement 返回当前名义金额所在档位的初始、维持保证金额。fee_catalog 组合配置的 Maker/Taker 规则及调用方提供的券商费用契约，按实际角色选择单项费用并绑定原生版本。
 - [Spot 市场客体](component/src/guest/spot.rs) 从原始 exchangeInfo 和采集时间生成规则快照，接收经过 Runtime 校验的运行配置和精确十进制模拟费率，提供估费、委托准入和成交计费。市场费用包和费率表版本绑定实际费率。实际示例通过 [回测装配](../../examples/backtest/src/market.rs) 调用组件。
+- [Spot 离线分钟模型](src/spot.rs) 的 `zero_fee_limit_replay_admission` 检查冻结静态规则的有效期、标的、价格、数量及名义金额，生成零手续费限价委托的准入输入。调用方绑定规则与 Run，模拟券商按实际行情撮合，Execution 管理本金及持仓预留。
 
 ## 状态与生命周期
 

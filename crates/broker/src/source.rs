@@ -5,11 +5,15 @@ use crate::{
 };
 use bigdecimal::num_bigint::BigInt;
 use onlyalpha_domain::{
-    base::OnlyDomainModel, identifiers::OnlyInstrumentId, market::OnlyBar, time::OnlyTimestamp,
-    value::OnlyPrice,
+    base::OnlyDomainModel, funding::FundingCutoff, identifiers::OnlyInstrumentId, market::OnlyBar,
+    time::OnlyTimestamp, value::OnlyPrice,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+#[cfg(test)]
+#[path = "tests/funding_source_prefix.rs"]
+mod funding_source_prefix_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryPhase {
@@ -85,7 +89,7 @@ pub fn source_step_digest(
 pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Result<BigInt, Error> {
     let row = input.as_array().ok_or_else(|| err("BROKER_SOURCE_INPUT"))?;
     let at = match (row.first().and_then(Value::as_str), row.len()) {
-        (Some("CLOCK"), 2) => integer(&row[1], false)?,
+        (Some("CLOCK" | "DRAIN"), 2) => integer(&row[1], false)?,
         (Some("OPEN"), 5) => {
             let invalid = || err("BROKER_SOURCE_OPEN");
             if scope.record()["runtime_kind"] != "BACKTEST"
@@ -116,7 +120,7 @@ pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Res
             if !bar.is_closed() {
                 return Err(err("BROKER_SOURCE_BAR"));
             }
-            OnlyTimestamp::from_datetime(*bar.ts_event()).to_unix_nanos()
+            OnlyTimestamp::from_datetime(*bar.ts_init()).to_unix_nanos()
         }
         (Some("COMMAND" | "NOT_READY"), 2) => {
             if BrokerCommand::decode(&row[1])?.scope() != scope {
@@ -198,8 +202,10 @@ pub struct SourceHistory {
     head: String,
     sequence: u64,
     now: BigInt,
+    economic_clock: BigInt,
     visible_at: BigInt,
-    boundary: Option<(BigInt, BigInt)>,
+    drained: bool,
+    boundary: Option<(FundingCutoff, BigInt)>,
     closure: Option<Value>,
     boundary_trades: BTreeMap<String, String>,
     first_observations: std::collections::BTreeSet<String>,
@@ -226,8 +232,11 @@ impl SourceHistory {
             head: actual,
             sequence: 0,
             now: 0.into(),
+            economic_clock: 0.into(),
             visible_at: 0.into(),
-            boundary: boundary.map(|(at, visible)| (at.into(), visible.into())),
+            drained: false,
+            boundary: boundary
+                .map(|(at, visible)| (FundingCutoff::inclusive_simulation(at), visible.into())),
             closure: None,
             boundary_trades: BTreeMap::new(),
             first_observations: Default::default(),
@@ -256,14 +265,21 @@ impl SourceHistory {
         if self.sequence.checked_add(1) != Some(sequence) || previous != self.head {
             return Err(err("BROKER_SOURCE_PREDECESSOR"));
         }
+        if self.drained && input[0] != "PUBLISHED" {
+            return Err(err("BROKER_SOURCE_AFTER_DRAIN"));
+        }
         let now = source_input_time(&self.now, &self.scope, input)?;
-        let birth_visibility = if input[0] == "BAR" {
-            let bar = OnlyBar::from_record(&input[2]).map_err(|_| err("BROKER_SOURCE_BAR"))?;
-            OnlyTimestamp::from_datetime(*bar.ts_init()).to_unix_nanos()
-        } else {
-            now.clone()
+        let economic_clock = match input[0].as_str() {
+            Some("BAR") => {
+                let bar = OnlyBar::from_record(&input[2]).map_err(|_| err("BROKER_SOURCE_BAR"))?;
+                self.economic_clock
+                    .clone()
+                    .max(OnlyTimestamp::from_datetime(*bar.ts_event()).to_unix_nanos())
+            }
+            Some("CLOCK" | "OPEN") => now.clone(),
+            _ => self.economic_clock.clone(),
         };
-        let visible_at = self.visible_at.clone().max(birth_visibility);
+        let visible_at = now.clone();
         let mut outputs = String::new();
         let mut count = 0u64;
         let mut born = Vec::new();
@@ -280,8 +296,21 @@ impl SourceHistory {
                 .checked_add(1)
                 .ok_or_else(|| err("BROKER_SOURCE_COUNT"))?;
             outputs = source_fact_link(&outputs, &fact, &stream_at);
-            if raw["kind"] == "TRADE" && self.boundary.as_ref().is_some_and(|(at, _)| &now <= at) {
-                born.push((fact.identity().to_owned(), digest(&raw)));
+            if raw["kind"] == "TRADE"
+                && let Some((cutoff, _)) = &self.boundary
+            {
+                let fp = digest(&raw);
+                if cutoff
+                    .includes(
+                        raw["ts_event"]
+                            .as_u64()
+                            .ok_or_else(|| err("BROKER_SOURCE_BIRTH"))?,
+                        &fp,
+                    )
+                    .map_err(|_| err("FUNDING_CUTOFF_ORDER_UNPROVEN"))?
+                {
+                    born.push((fact.identity().to_owned(), fp));
+                }
             }
         }
         let actual = source_step_digest(previous, sequence, input, count, &outputs, witness);
@@ -294,17 +323,22 @@ impl SourceHistory {
             }
         }
         if let Some((boundary, visible)) = &self.boundary {
-            let through = &now - BigInt::from(1);
-            if self.closure.is_none() && &through >= boundary && &visible_at <= visible {
+            let through = &economic_clock - BigInt::from(1);
+            if self.closure.is_none()
+                && through >= BigInt::from(boundary.through_ns())
+                && &visible_at <= visible
+            {
                 self.closure = Some(
-                    json!({"schema_version":1,"source_binding":self.binding,"sequence":sequence,"hash":actual,"visible_at_ns":visible_at.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"clock_ns":now.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"economic_through_ns":through.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling")}),
+                    json!({"schema_version":1,"source_binding":self.binding,"sequence":sequence,"hash":actual,"visible_at_ns":visible_at.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"clock_ns":economic_clock.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"economic_through_ns":through.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling")}),
                 );
             }
         }
         self.sequence = sequence;
         self.head = actual;
         self.now = now;
+        self.economic_clock = economic_clock;
         self.visible_at = visible_at;
+        self.drained |= input[0] == "DRAIN";
         Ok(())
     }
     pub fn observe(&mut self, fact: &Fact) -> Result<(), Error> {
@@ -329,7 +363,25 @@ impl SourceHistory {
         boundary: u64,
         visible: u64,
     ) -> Result<(&Value, &BTreeMap<String, String>), Error> {
-        if binding != self.binding || self.boundary != Some((boundary.into(), visible.into())) {
+        self.funding_closure_at(
+            binding,
+            &FundingCutoff::inclusive_simulation(boundary),
+            visible,
+        )
+    }
+
+    pub fn funding_closure_at(
+        &self,
+        binding: &str,
+        cutoff: &FundingCutoff,
+        visible: u64,
+    ) -> Result<(&Value, &BTreeMap<String, String>), Error> {
+        if binding != self.binding
+            || self
+                .boundary
+                .as_ref()
+                .is_none_or(|(bound, seen)| bound != cutoff || *seen != BigInt::from(visible))
+        {
             return Err(err("BROKER_SOURCE_BOUNDARY"));
         }
         if self.observation_after_visibility {
@@ -342,6 +394,13 @@ impl SourceHistory {
             &self.boundary_trades,
         ))
     }
+
+    pub(crate) fn require_funding_observations(&self) -> Result<(), Error> {
+        if self.first_observations.len() != self.boundary_trades.len() {
+            return Err(err("BROKER_SOURCE_OBSERVATION_MISSING"));
+        }
+        Ok(())
+    }
 }
 
 /// Incremental finite source owner. Keeps compact economic frontier/birth indexes,
@@ -349,8 +408,14 @@ impl SourceHistory {
 pub struct SourceTimeline {
     base: SourceHistory,
     prefixes: BTreeMap<BigInt, Value>,
-    trades: BTreeMap<String, (BigInt, String)>,
+    trades: BTreeMap<String, SourceTrade>,
     observed: BTreeMap<String, BigInt>,
+}
+
+struct SourceTrade {
+    born: BigInt,
+    digest: String,
+    occurrence: (u64, usize),
 }
 impl SourceTimeline {
     pub fn new(scope: Scope, binding: &Value, expected: &str) -> Result<Self, Error> {
@@ -375,15 +440,20 @@ impl SourceTimeline {
         let sequence = step.sequence;
         self.base.accept_step(step, facts.iter().cloned().map(Ok))?;
         let now = self.base.now.clone();
+        let economic = self.base.economic_clock.clone();
         let visible = self.base.visible_at.clone();
-        self.prefixes.entry(now.clone()).or_insert_with(||json!({"schema_version":1,"source_binding":self.base.binding,"sequence":sequence,"hash":self.base.head,"visible_at_ns":visible.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"clock_ns":now.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"economic_through_ns":(&now-BigInt::from(1)).to_string().parse::<onlyalpha_json::Number>().expect("validated integer")}));
-        for (fact, _) in facts {
+        self.prefixes.entry(economic.clone()).or_insert_with(||json!({"schema_version":1,"source_binding":self.base.binding,"sequence":sequence,"hash":self.base.head,"visible_at_ns":visible.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"clock_ns":economic.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"economic_through_ns":(&economic-BigInt::from(1)).to_string().parse::<onlyalpha_json::Number>().expect("validated integer")}));
+        for (index, (fact, _)) in facts.iter().enumerate() {
             if fact.record()["kind"] == "TRADE"
                 && self
                     .trades
                     .insert(
                         fact.identity().into(),
-                        (now.clone(), digest(&fact.record())),
+                        SourceTrade {
+                            born: now.clone(),
+                            digest: digest(&fact.record()),
+                            occurrence: (sequence, index),
+                        },
                     )
                     .is_some()
             {
@@ -393,8 +463,8 @@ impl SourceTimeline {
         Ok(())
     }
     pub fn observe(&mut self, fact: &Fact) -> Result<(), Error> {
-        if let Some((_, original)) = self.trades.get(fact.identity()) {
-            if *original != digest(&fact.record()) {
+        if let Some(original) = self.trades.get(fact.identity()) {
+            if original.digest != digest(&fact.record()) {
                 return Err(err("BROKER_SOURCE_ORIGINAL_FACT_REQUIRED"));
             }
             self.observed
@@ -403,10 +473,21 @@ impl SourceTimeline {
         }
         Ok(())
     }
+    pub(crate) fn visible_at_ns(&self) -> Result<u64, Error> {
+        u64::try_from(&self.base.visible_at).map_err(|_| err("BROKER_SOURCE_OBSERVATION_TIME"))
+    }
     /// Original closed prefix and visibility are derived from actual accepted
     /// source steps and first observations, not a caller-supplied complete flag.
     pub fn funding_history(&self, boundary: u64, visible: u64) -> Result<SourceHistory, Error> {
-        let at = BigInt::from(boundary);
+        self.funding_history_at(&FundingCutoff::inclusive_simulation(boundary), visible)
+    }
+
+    pub fn funding_history_at(
+        &self,
+        cutoff: &FundingCutoff,
+        visible: u64,
+    ) -> Result<SourceHistory, Error> {
+        let at = BigInt::from(cutoff.through_ns());
         let seen = BigInt::from(visible);
         let (_, closure) = self
             .prefixes
@@ -422,23 +503,40 @@ impl SourceTimeline {
         let mut trades = BTreeMap::new();
         let mut observations = std::collections::BTreeSet::new();
         let mut late = false;
-        for (id, (born, fp)) in &self.trades {
-            if born <= &at {
-                trades.insert(id.clone(), fp.clone());
+        let mut same_millisecond = Vec::new();
+        for (id, trade) in &self.trades {
+            if trade.born > at {
+                continue;
+            }
+            let born = u64::try_from(&trade.born).map_err(|_| err("BROKER_SOURCE_BIRTH"))?;
+            if cutoff.requires_same_millisecond_order(born) {
+                same_millisecond.push((trade.occurrence, trade.digest.as_str()));
+            }
+            if cutoff
+                .includes(born, &trade.digest)
+                .map_err(|e| err(&e.to_string()))?
+            {
+                trades.insert(id.clone(), trade.digest.clone());
                 if let Some(when) = self.observed.get(id) {
                     observations.insert(id.clone());
                     late |= when > &seen;
                 }
             }
         }
+        same_millisecond.sort_unstable_by_key(|(occurrence, _)| *occurrence);
+        cutoff
+            .validate_same_millisecond_order(same_millisecond.into_iter().map(|(_, digest)| digest))
+            .map_err(|e| err(&e.to_string()))?;
         Ok(SourceHistory {
             scope: self.base.scope.clone(),
             binding: self.base.binding.clone(),
             head: self.base.head.clone(),
             sequence: self.base.sequence,
             now: self.base.now.clone(),
+            economic_clock: self.base.economic_clock.clone(),
             visible_at: self.base.visible_at.clone(),
-            boundary: Some((at, seen)),
+            drained: self.base.drained,
+            boundary: Some((cutoff.clone(), seen)),
             closure: Some(closure.clone()),
             boundary_trades: trades,
             first_observations: observations,

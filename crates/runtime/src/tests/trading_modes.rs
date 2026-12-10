@@ -682,6 +682,40 @@ fn backtest_matches_research_and_routes_only_post_warmup_intents_to_memory_broke
 }
 
 #[test]
+fn cash_spot_replay_rejects_an_owner_without_original_valuation() {
+    let mut record = config("BACKTEST").record().clone();
+    let base = json!({"schema_version":1,"code":"BASE","precision":0,"currency_type":"CRYPTO"});
+    record["schema_version"] = json!(4);
+    record["account_checkpoint_version"] = json!(5);
+    record["spot_base_currencies"] = json!({(instrument().to_string()):base});
+    record["spot_balances"] = json!([
+        {"schema_version":1,"amount":record["initial_cash"],"currency":record["currency"]},
+        {"schema_version":1,"amount":"0","currency":base},
+    ]);
+    let config = RunConfiguration::from_record(record).unwrap();
+    let panel = panel(&"a".repeat(64), "10");
+    let inputs = inputs(panel.snapshot(), "10.00");
+    let mut task = OnlyAlphaRuntime::new()
+        .unwrap()
+        .backtest_with_ports(
+            replay(&panel),
+            &config,
+            factors(),
+            Strategy::default(),
+            finite_execution(&config, &panel, &inputs),
+        )
+        .unwrap();
+    assert!(
+        matches!(task.run(|_, _| panic!("unsupported valuation must not deliver a bar")),
+        Err(TradingRunError::Processing { event, error })
+            if matches!(*event, TradingEvent::Market(ref bar)
+                if bar.timestamp() == &panel.timestamps()[0])
+                && error.0 == "TRADING_FROZEN_SPOT_VALUATION_UNSUPPORTED")
+    );
+    assert!(task.execution().owner().account_reads.borrow().is_empty());
+}
+
+#[test]
 fn backtest_refuses_different_initial_capital_with_identical_scope() {
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let cfg = config("BACKTEST");

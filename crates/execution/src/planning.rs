@@ -273,11 +273,14 @@ impl Components {
     pub(crate) fn require_original_evidence(&self, input: &Value) -> Result<(), Error> {
         if input.get("broker_record").is_some()
             || (self.config["schema_version"] == 4
-                && matches!(input["op"].as_str(), Some("ACCEPT" | "FILL" | "TERMINAL")))
+                && matches!(
+                    input["op"].as_str(),
+                    Some("ACCEPT" | "FILL" | "TERMINAL" | "SPOT_VALUATION")
+                ))
             || (self.config["schema_version"] == 3
                 && matches!(
                     input["op"].as_str(),
-                    Some("ACCEPT" | "FILL" | "TERMINAL" | "MARK" | "FUNDING")
+                    Some("ACCEPT" | "FILL" | "TERMINAL" | "MARK" | "INDEX" | "FUNDING")
                 ))
         {
             return Err(err("EXECUTION_ORIGINAL_EVIDENCE_REQUIRED"));

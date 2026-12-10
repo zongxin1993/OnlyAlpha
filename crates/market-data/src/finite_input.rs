@@ -36,14 +36,29 @@ impl Axis {
         self.rows
     }
     pub fn check(&self, index: usize, bar: &OnlyBar) -> Result<(), InputError> {
+        if !bar.is_closed() {
+            return Err(InputError::AxisMismatch);
+        }
+        self.check_end(index, &OnlyTimestamp::from_datetime(*bar.bar_end()))
+    }
+
+    pub(crate) fn check_window(&self, index: usize, bar: &OnlyBar) -> Result<(), InputError> {
+        self.check(index, bar)?;
+        let end = OnlyTimestamp::from_datetime(*bar.bar_end());
+        let start = OnlyTimestamp::from_datetime(*bar.bar_start());
+        if end.unix_nanos() - start.unix_nanos() != num_bigint::BigInt::from(self.stride) {
+            return Err(InputError::AxisMismatch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_end(&self, index: usize, actual: &OnlyTimestamp) -> Result<(), InputError> {
         let expected = i128::from(self.start)
             + i128::try_from(index).map_err(|_| InputError::AxisMismatch)?
                 * i128::from(self.stride);
-        let actual = OnlyTimestamp::from_datetime(*bar.bar_end());
         if index >= self.rows
             || expected >= i128::from(self.end)
             || actual.unix_nanos() != &expected.into()
-            || !bar.is_closed()
         {
             return Err(InputError::AxisMismatch);
         }

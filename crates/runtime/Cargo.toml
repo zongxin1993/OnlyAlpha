@@ -23,8 +23,8 @@ onlyalpha-universe = { path = "../universe" }
 onlyalpha-broker-virtual = { path = "../broker-virtual" }
 onlyalpha-clock = { path = "../clock" }
 onlyalpha-strategy = { path = "../strategy" }
-[dev-dependencies]
 onlyalpha-market-data = { path = "../market-data" }
+[dev-dependencies]
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 criterion = { workspace = true }

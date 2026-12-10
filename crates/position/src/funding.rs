@@ -3,9 +3,9 @@ use crate::{Manager, model::*};
 use bigdecimal::{RoundingMode, Zero};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
+    funding::{FundingCutoff, FundingReplay, funding_time_ns, nominal_funding_slot},
     market::{OnlyFundingRateFact, OnlyReferencePriceFact},
     market_source::OnlyMarketSourceCut,
-    time::OnlyTimestamp,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -114,20 +114,25 @@ impl Manager {
         let rate = cut
             .fact(text(&r["funding"])?)
             .ok_or_else(|| err("POSITION_FUNDING_RATE"))?;
+        if !cut.contains_same_row(mark, rate) {
+            return Err(err("POSITION_FUNDING_SOURCE"));
+        }
         let m = OnlyReferencePriceFact::from_record(mark)?;
         let f = OnlyFundingRateFact::from_record(rate)?;
-        let at = OnlyTimestamp::from_datetime(*f.funding_time());
-        let at_ns = at.unix_nanos();
-        let seconds = at_ns
-            .to_string()
-            .parse::<u64>()
-            .map_err(|_| err("POSITION_FUNDING_TIME"))?;
-        let schedule = &t["schedule"];
-        let interval = uint(&schedule["interval_seconds"])?;
-        if interval == 0
-            || seconds % 1_000_000_000 != 0
-            || (seconds / 1_000_000_000) % interval != uint(&schedule["boundary_offset_seconds"])?
-            || rate["source"] != t["source"]
+        let exact = funding_time_ns(*f.funding_time())?;
+        let timing = cut.funding_timing(f.fact_id());
+        let relation = if let Some(replay) = t.get("funding_replay") {
+            FundingReplay::from_record(replay)?.slot(
+                exact,
+                timing.ok_or_else(|| err("POSITION_FUNDING_RELATION"))?,
+            )
+        } else {
+            nominal_funding_slot(&t["schedule"], exact, timing)
+        };
+        relation.map_err(|_| err("POSITION_FUNDING_RELATION"))?;
+        let simulated = FundingCutoff::inclusive_simulation(exact);
+        let cutoff = timing.map_or(&simulated, |t| t.cutoff());
+        if rate["source"] != t["source"]
             || rate["data_version"] != t["data_version"]
             || m.instrument_id().to_string() != text(&t["instrument"])?
             || mark["kind"] != "MARK"
@@ -161,7 +166,11 @@ impl Manager {
             if p["schema_version"] != 3 {
                 return Err(err("POSITION_FUNDING_TRADE_HISTORY"));
             }
-            if &time(&p["economic_time"])? <= at_ns && seen.insert(text(&p["trade"])?) {
+            if cutoff.includes(
+                uint(&p["economic_time"])?,
+                text(&p["broker_record_digest"])?,
+            )? && seen.insert(text(&p["trade"])?)
+            {
                 let filled = positive(&p["quantity"])?;
                 match text(&p["side"])? {
                     "BUY" => quantity += filled,

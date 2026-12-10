@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "utc_day": "2026-12-01",
   "interval": "1m",
   "spot_instrument": "BTCUSDT.BINANCE",
@@ -39,32 +39,5 @@
       "zip_receipt_sha256": "d1309342f3c8fe1205ed61f23457d59f6a7e586d7c5f25aaeacdea8dfb591524",
       "checksum_receipt_sha256": "6e99e18956b6a8ae2a92fb5a5e558a343369931be0f4b1ff0143d332b0de3b0f"
     }
-  },
-  "tardis": {
-    "uri": "https://api.tardis.dev/v1/data-feeds/binance-futures?from=2026-12-01&offset=485&sliceSize=3&filters=%5B%7B%22channel%22%3A%22fundingRate%22%2C%22symbols%22%3A%5B%22btcusdt%22%5D%7D%5D",
-    "receipt_sha256": "983b08831aa2023c1d3141340de074c7a9f9351dab6fac9b0292037ea0ebb059",
-    "gzip_sha256": "73298cf2776bf4891f345f5111ee530c87429d5b8c1f75eb78fd80c7c1cefb1a",
-    "ndjson_sha256": "374ef8000b1b897fc60da376d2ad4c782d792fc12c058b84fe6f6f42de4fdee8",
-    "target": {
-      "line_zero_based": 0,
-      "line_sha256": "a7b7d8ad4d273062a7c99274db864e0c3787cc255d9d93ce12c5708d9d1979b8",
-      "tardis_captured_at": "2026-12-01T08:05:00.0209327Z",
-      "stream": "btcusdt@fundingRate",
-      "generated": true,
-      "data": {
-        "symbol": "BTCUSDT",
-        "rateType": "Regular",
-        "fundingTime": 1796112000000,
-        "fundingRate": "0.00009480",
-        "markPrice": "60669.90000000"
-      }
-    },
-    "outside_window": {
-      "included_in_replay": false,
-      "funding_time_ms": 1796140800007
-    },
-    "binance_http_page": null,
-    "binance_published_at": null,
-    "binance_realtime_received_at": null
   }
 }

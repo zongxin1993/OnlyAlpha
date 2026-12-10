@@ -1,10 +1,12 @@
-use crate::{MarketSourceCut, WorkingState, digest, model::hash};
+use crate::{Components, MarketSourceCut, WorkingState, digest, model::hash};
 use onlyalpha_broker::source::{SourceHistory, SourceStep, source_fact_link, source_step_digest};
 use onlyalpha_broker::{
     self as broker, ApplicationReceipt, BrokerCommand, Capabilities, DispatchResult, Fact,
     FiniteRuntimeReader, MemoryBroker, OrderView, Scope, SimulationIntent, TradingPort,
 };
-use onlyalpha_domain::{base::OnlyDomainModel, market_rules::OnlyStaticLimitRules};
+use onlyalpha_domain::{
+    base::OnlyDomainModel, market_rules::OnlyStaticLimitRules, time::OnlyTimestamp,
+};
 use serde_json::{Value, json};
 
 struct RecordedVenue;
@@ -88,6 +90,250 @@ fn apply_original(
         .unwrap();
     working.apply_verified(&input, evidence).unwrap();
     applied.push(input);
+}
+
+#[test]
+fn original_of_a_revised_mark_requires_exact_first_visibility() {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let mut input = sample["inputs"][0].clone();
+    let mut original = input["payload"]["fact"].clone();
+    original["provider_evidence_id"] = json!("mark-original-row");
+    original["source_record_hash"] = json!(digest(b"mark original"));
+    let mut revised = original.clone();
+    revised["fact_id"] = json!("mark-revised");
+    revised["revision"] = json!(1);
+    revised["ts_init"] = json!("2026-09-01T07:59:01Z");
+    revised["value"]["value"] = json!("31.00");
+    revised["provider_evidence_id"] = json!("mark-revised-row");
+    revised["source_record_hash"] = json!(digest(b"mark revised"));
+    let rows = json!([
+        {"raw":"mark original","raw_sha256":original["source_record_hash"],"facts":[original]},
+        {"raw":"mark revised","raw_sha256":revised["source_record_hash"],"facts":[revised]}
+    ]);
+    let mut configuration = sample["config"].clone();
+    configuration["perpetual"]["source_cut_sha256"] = json!(hash(&rows));
+    configuration["perpetual"]["source_rows"] = rows;
+    let execution = Components::new(configuration).unwrap();
+    let visible = input["time"].as_u64().unwrap();
+
+    input["payload"]["fact"] = original;
+    assert!(execution.checked_reference(&input, "MARK").is_ok());
+    for time in [visible - 1, visible + 1] {
+        input["time"] = json!(time);
+        assert_eq!(
+            execution.checked_reference(&input, "MARK").unwrap_err().0,
+            "EXECUTION_MARK_FUTURE"
+        );
+    }
+}
+
+#[test]
+fn cold_read_requires_all_ordinary_marks_in_first_visibility_order() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let template = &fixture["inputs"][0];
+    let economic = template["time"].as_u64().unwrap();
+    let initial = economic + 2_000_000_000;
+    let visible = initial + 1_000_000_000;
+    let terminal = visible + 1;
+    let utc = |at: u64| {
+        OnlyTimestamp::from_unix_nanos(at.into())
+            .to_datetime_exact()
+            .unwrap()
+            .to_string()
+    };
+    let mut latest = template["payload"]["fact"].clone();
+    latest["fact_id"] = json!("current-mark");
+    latest["provider_evidence_id"] = json!("current-mark-row");
+    latest["ts_event"] = json!(utc(initial));
+    latest["ts_init"] = latest["ts_event"].clone();
+    let historical = [
+        ("earlier-mark", "earlier-reference", economic),
+        ("later-mark", "later-reference", economic + 1_000_000_000),
+    ]
+    .map(|(id, evidence, at)| {
+        let mut fact = template["payload"]["fact"].clone();
+        fact["fact_id"] = json!(id);
+        fact["provider_evidence_id"] = json!(evidence);
+        fact["ts_event"] = json!(utc(at));
+        fact["ts_init"] = json!(utc(visible));
+        fact
+    });
+    let source_row = |mut facts: Vec<Value>| {
+        let raw = json!(
+            facts
+                .iter()
+                .map(|fact| json!({"at":fact["ts_event"],"price":fact["value"]["value"]}))
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        let hash = digest(raw.as_bytes());
+        for fact in &mut facts {
+            fact["source_record_hash"] = json!(hash);
+        }
+        json!({"raw_sha256":hash,"raw":raw,"facts":facts})
+    };
+    let scope =
+        Scope::decode(&fixture["inputs"][3]["payload"]["broker"]["record"]["scope"]).unwrap();
+    let source_binding = json!({"scope":scope.record()});
+    let source_sha = broker::digest(&source_binding);
+    let broker = MemoryBroker::new(scope, &source_binding, &source_sha, 64).unwrap();
+    let kernel = "a".repeat(64);
+    let pin = "b".repeat(64);
+    let initial_ns = initial as i64;
+    let terminal_ns = terminal as i64;
+    let cases: &[(&[(&str, u64)], Option<&str>)] = &[
+        (&[("earlier-mark", visible), ("later-mark", visible)], None),
+        (
+            &[("earlier-mark", visible)],
+            Some("RESULT_FINITE_REFERENCE_MISSING"),
+        ),
+        (
+            &[("earlier-mark", visible), ("later-mark", terminal)],
+            Some("RESULT_FINITE_REFERENCE_VISIBILITY"),
+        ),
+        (
+            &[("later-mark", visible), ("earlier-mark", visible)],
+            Some("RESULT_FINITE_REFERENCE_ORDER"),
+        ),
+    ];
+    for shared_row in [false, true] {
+        let mut rows = vec![source_row(vec![latest.clone()])];
+        if shared_row {
+            // The original row order is independent of the canonical same-time order.
+            rows.push(source_row(vec![
+                historical[1].clone(),
+                historical[0].clone(),
+            ]));
+        } else {
+            rows.extend(historical.iter().map(|fact| source_row(vec![fact.clone()])));
+        }
+        let rows = json!(rows);
+        let cut_bytes = serde_json::to_vec(&rows).unwrap();
+        let cut_sha = digest(&cut_bytes);
+        let cut = MarketSourceCut::read(&cut_bytes, &cut_sha).unwrap();
+        let mut config = fixture["config"].clone();
+        config["perpetual"]["source_rows"] = rows;
+        config["perpetual"]["source_cut_sha256"] = json!(cut_sha);
+        config["perpetual"]["execution_source_binding"] = json!(source_sha);
+        let binding =
+            json!({"configuration":hash(&config),"kernel_artifact":kernel,"input_pin":pin});
+        let input = |fact_id, sequence, at| {
+            event(
+                template,
+                "MARK",
+                json!({"schema_version":1,"fact":cut.fact(fact_id).unwrap()}),
+                sequence,
+                at,
+            )
+        };
+
+        for &(delivery, expected_error) in cases {
+            let mut working = WorkingState::for_run(config.clone(), &pin).unwrap();
+            let mut inputs = Vec::new();
+            apply_original(
+                &mut working,
+                input("current-mark", 1, initial),
+                &cut,
+                &broker,
+                &mut inputs,
+            );
+            let account = working.account_snapshot().unwrap();
+            for (sequence, &(fact_id, at)) in (2..).zip(delivery) {
+                apply_original(
+                    &mut working,
+                    input(fact_id, sequence, at),
+                    &cut,
+                    &broker,
+                    &mut inputs,
+                );
+            }
+            assert_eq!(working.account_snapshot().unwrap(), account);
+            let completed = working
+                .finish(&inputs, &binding, initial_ns, terminal_ns)
+                .unwrap();
+            let failure = crate::verify_finite_backtest_result(
+                completed.result(),
+                completed.account_checkpoint(),
+                &config,
+                &kernel,
+                &pin,
+                initial_ns,
+                terminal_ns,
+            )
+            .err();
+            assert_eq!(
+                failure.as_ref().map(|error| error.0.as_str()),
+                expected_error
+            );
+        }
+    }
+}
+
+#[test]
+fn same_slot_revision_stays_behind_a_funding_mark_with_later_source_order() {
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let paired_mark = &sample["inputs"][5]["payload"]["fact"];
+    let funding = &sample["inputs"][6]["payload"]["fact"];
+    let mut original = paired_mark.clone();
+    original["fact_id"] = json!("ordinary-original");
+    original["source_sequence"] = json!(49);
+    original["revision"] = json!(0);
+    original["provider_evidence_id"] = json!("ordinary-original-row");
+    original["source_record_hash"] = json!(digest(b"original mark row"));
+    let mut revision = original.clone();
+    revision["fact_id"] = json!("ordinary-revision");
+    revision["source_sequence"] = json!(51);
+    revision["revision"] = json!(1);
+    revision["ts_init"] = json!("2026-09-01T08:00:01Z");
+    revision["provider_evidence_id"] = json!("ordinary-revision-row");
+    revision["source_record_hash"] = json!(digest(b"revised mark row"));
+    let mut rows = json!([
+        {"raw":"original mark row","raw_sha256":original["source_record_hash"],"facts":[original]},
+        {"raw":"funding row","raw_sha256":digest(b"funding row"),"facts":[paired_mark,funding]},
+        {"raw":"revised mark row","raw_sha256":revision["source_record_hash"],"facts":[revision]}
+    ]);
+    for includes_revision in [true, false] {
+        let mut config = sample["config"].clone();
+        config["perpetual"]["source_cut_sha256"] = json!(hash(&rows));
+        config["perpetual"]["source_rows"] = rows.clone();
+        let mut execution = Components::new(config.clone()).unwrap();
+        let base = crate::perpetual::mark_fact(&config, &original).unwrap();
+        let exact = crate::perpetual::mark_fact(&config, paired_mark).unwrap();
+        assert!(
+            execution
+                .mark_advances_current(&exact, Some(&base))
+                .unwrap()
+        );
+        execution.record_perpetual_mark(&original, true).unwrap();
+        execution.record_perpetual_mark(paired_mark, true).unwrap();
+        if includes_revision {
+            let latest = crate::perpetual::mark_fact(&config, &revision).unwrap();
+            assert!(
+                !execution
+                    .mark_advances_current(&latest, Some(&exact))
+                    .unwrap()
+            );
+            execution.record_perpetual_mark(&revision, false).unwrap();
+        }
+        let metadata = &execution.meta["perpetual"];
+        assert_eq!(metadata["latest_mark"], json!(exact.fact_id()));
+        crate::perpetual::validate_metadata(
+            &config,
+            execution.perpetual_market.as_deref().unwrap(),
+            metadata,
+        )
+        .unwrap();
+        rows.as_array_mut().unwrap().pop();
+    }
 }
 
 #[test]
@@ -272,6 +518,7 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
     if late_boundary_mark {
         let current = &mut valuation_mark["payload"]["fact"];
         current["fact_id"] = json!("mark-51");
+        current["revision"] = json!(0);
         current["source_sequence"] = json!(51);
         current["provider_evidence_id"] = json!("source-row-8");
         current["ts_event"] = json!("2026-09-01T08:00:00.000001Z");
@@ -286,6 +533,8 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
         valuation_mark["time"] = json!(funding_boundary + 1_000);
         let mut conflict = valuation_mark["payload"]["fact"].clone();
         conflict["fact_id"] = json!("mark-51-conflict");
+        // Exercise the lower-level conflict check outside the completed cold-read window.
+        conflict["ts_init"] = json!("2026-09-01T08:00:01Z");
         conflict["provider_evidence_id"] = json!("source-row-8-conflict");
         conflict["value"]["value"] = json!("131.00");
         let raw = json!({"at":conflict["ts_event"],"price":"131.00"}).to_string();
@@ -299,7 +548,7 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
             "MARK",
             json!({"schema_version":1,"fact":conflict}),
             7,
-            funding_boundary + 2_000,
+            funding_boundary + 1_000_000_000,
         ));
 
         let received = json!("2026-09-01T08:00:00.000003Z");

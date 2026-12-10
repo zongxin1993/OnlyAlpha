@@ -7,6 +7,9 @@ publish.workspace = true
 build = false
 [lib]
 path = "src/lib.rs"
+[[test]]
+name = "backtest-input-evidence"
+path = "tests/backtest_input_evidence.rs"
 [lints]
 workspace = true
 [dependencies]
@@ -36,6 +39,9 @@ onlyalpha-position = { path = "../../crates/position" }
 onlyalpha-strategy-ledger = { path = "../../crates/strategy-ledger" }
 onlyalpha-broker = { path = "../../crates/broker" }
 onlyalpha-broker-virtual = { path = "../../crates/broker-virtual" }
+onlyalpha-calculation = { path = "../../crates/calculation" }
 onlyalpha-execution = { path = "../../crates/execution" }
+onlyalpha-market-data = { path = "../../crates/market-data" }
 onlyalpha-runtime = { path = "../../crates/runtime" }
+onlyalpha-strategy = { path = "../../crates/strategy" }
 wit-component = { version = "=0.263.0", default-features = false }

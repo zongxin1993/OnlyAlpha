@@ -144,10 +144,22 @@ fn funding_replay_uses_one_source_and_keeps_the_mark_open_separate() {
     assert!(index.mark_open(&instrument, DAY).is_err());
     for archive in [&mark, &index] {
         let legacy = archive
-            .reference_rows(&instrument, DAY, DAY + MINUTE, "fixture-v1", SIMULATED_DELAY)
+            .reference_rows(
+                &instrument,
+                DAY,
+                DAY + MINUTE,
+                "fixture-v1",
+                SIMULATED_DELAY,
+            )
             .unwrap();
         let simulated = archive
-            .funding_sim_reference_rows(&instrument, DAY, DAY + MINUTE, "fixture-v1", SIMULATED_DELAY)
+            .funding_sim_reference_rows(
+                &instrument,
+                DAY,
+                DAY + MINUTE,
+                "fixture-v1",
+                SIMULATED_DELAY,
+            )
             .unwrap();
         assert_eq!(legacy[0]["raw_sha256"], simulated[0]["raw_sha256"]);
         assert_ne!(

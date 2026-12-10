@@ -264,6 +264,7 @@ fn steps(policy: &Value, quantity: &Value) -> Result<Vec<(u64, String)>, Error> 
 pub(crate) struct Plan {
     pub id: String,
     pub accepted_bar: u64,
+    pub eligible_at: i64,
     pub steps: Vec<(u64, String)>,
     pub cursor: usize,
     pub version: usize,
@@ -274,6 +275,7 @@ impl Plan {
         command: &onlyalpha_broker::BrokerCommand,
         venue: &str,
         accepted_bar: u64,
+        eligible_at: i64,
     ) -> Result<Self, Error> {
         let c = command.record();
         let request = &c["request"];
@@ -316,6 +318,7 @@ impl Plan {
         Ok(Self {
             id: format!("VPLAN-{}", digest(&identity)),
             accepted_bar,
+            eligible_at,
             steps,
             cursor: 0,
             version: 1,

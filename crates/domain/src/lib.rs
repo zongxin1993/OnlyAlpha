@@ -29,6 +29,7 @@ pub mod instrument;
 
 pub mod catalog;
 
+pub mod funding;
 pub mod market;
 
 pub mod execution;

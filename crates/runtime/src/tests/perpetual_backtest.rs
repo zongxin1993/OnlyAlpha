@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use onlyalpha_broker::{Fact, Scope};
-use onlyalpha_broker_virtual::VirtualBroker;
+use onlyalpha_broker_virtual::{CompletedMemoryVenue, VirtualBroker};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     calendar::OnlyTradingCalendar,
@@ -113,6 +113,20 @@ fn funding_row(
     json!({"raw_sha256":funding_sha,"raw":funding_raw,"facts":[boundary_mark,funding]})
 }
 
+fn controlled_funding_row(slot: u64, exact: u64, observed: u64, sequence: u64) -> Value {
+    let mut row = funding_row(
+        exact,
+        observed.div_ceil(MICROSECOND) * MICROSECOND,
+        "125.00",
+        "0.004",
+        sequence,
+    );
+    row["funding_timing"] = json!({"version":1,"kind":"CONTROLLED_REPLAY",
+        "slot_ns":slot,"exact_ns":exact,"cutoff_ns":exact,"observed_ns":observed,
+        "rule_version":"offline-v1","before":[],"after":[]});
+    row
+}
+
 struct OrderStep<'a> {
     at: u64,
     side: OnlyPositionSide,
@@ -212,17 +226,27 @@ struct BacktestFixture {
 }
 
 struct FixtureEconomics<'a> {
+    multiplier: &'a str,
     opening_fee: &'a str,
     expected_positions: &'a [(u64, &'a str)],
     margin_segments: Option<Value>,
+    funding_offset_seconds: u64,
+    terminal_at: Option<i64>,
+    sample_start: Option<u64>,
+    funding_rule_segments: Option<Value>,
 }
 
 impl Default for FixtureEconomics<'_> {
     fn default() -> Self {
         Self {
+            multiplier: "0.5",
             opening_fee: "0.05",
             expected_positions: &[],
             margin_segments: None,
+            funding_offset_seconds: 0,
+            terminal_at: None,
+            sample_start: None,
+            funding_rule_segments: None,
         }
     }
 }
@@ -231,13 +255,22 @@ fn venue_config() -> Value {
     json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL"}})
 }
 
-fn registry() -> &'static NativeInstrumentRegistry {
-    static REGISTRY: OnceLock<&'static NativeInstrumentRegistry> = OnceLock::new();
-    static ENTRIES: [NativeInstrumentEntry; 2] = [
+pub(crate) fn perpetual_fixture_registry() -> &'static (String, &'static NativeInstrumentRegistry) {
+    static REGISTRY: OnceLock<(String, &'static NativeInstrumentRegistry)> = OnceLock::new();
+    static ENTRIES: [NativeInstrumentEntry; 3] = [
         NativeInstrumentEntry::of::<Scripted<false>>(),
         NativeInstrumentEntry::of::<Scripted<true>>(),
+        crate::tests::CONTROLLED_FUNDING_ENTRY,
     ];
-    REGISTRY.get_or_init(|| NativeInstrumentRegistry::install(&"a".repeat(64), &ENTRIES).unwrap())
+    REGISTRY.get_or_init(|| {
+        let executable = digest(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+        let registry = NativeInstrumentRegistry::install(&executable, &ENTRIES).unwrap();
+        (executable, registry)
+    })
+}
+
+fn registry() -> &'static NativeInstrumentRegistry {
+    perpetual_fixture_registry().1
 }
 
 fn calendar() -> OnlyTradingCalendar {
@@ -245,7 +278,7 @@ fn calendar() -> OnlyTradingCalendar {
         "schema_version":1,"calendar_id":{"schema_version":1,"value":"perpetual"},
         "venue_id":{"schema_version":1,"value":"TST"},
         "timezone":{"schema_version":1,"name":"UTC"},
-        "sessions":[{"schema_version":1,"name":"regular","opens_at":"00:00:00","closes_at":"23:59:59",
+        "sessions":[{"schema_version":1,"name":"regular","opens_at":"00:00:00","closes_at":"00:00:00",
             "session_type":"REGULAR","belongs_to_trading_day_offset":0,"allows_orders":true,"allows_market_data":true}],
         "holidays":[],"weekend_days":[],"session_profile_id":null,"special_schedules":[],
         "calendar_version":1,"effective_from":null,"effective_to":null
@@ -280,9 +313,16 @@ impl BacktestFixture {
         economics: FixtureEconomics<'_>,
     ) -> Self {
         let kernel = "a".repeat(64);
-        let start = OnlyTimestamp::from_datetime(*bars[0].bar_start());
-        let end = OnlyTimestamp::from_datetime(*bars.last().unwrap().bar_end());
-        let terminal_at = i64::try_from(end.unix_nanos()).unwrap() + 1_000;
+        let first_start = OnlyTimestamp::from_datetime(*bars[0].bar_start());
+        let start = economics
+            .sample_start
+            .map(|start| OnlyTimestamp::from_unix_nanos(start.into()))
+            .unwrap_or(first_start);
+        let sample_end = OnlyTimestamp::from_datetime(*bars.last().unwrap().bar_end());
+        let end = OnlyTimestamp::from_datetime(*bars.last().unwrap().ts_init());
+        let terminal_at = economics
+            .terminal_at
+            .unwrap_or_else(|| i64::try_from(end.unix_nanos()).unwrap() + 1_000);
         let source = Source::new(
             &"b".repeat(64),
             &"c".repeat(64),
@@ -359,10 +399,10 @@ impl BacktestFixture {
         config["capitals"]["cluster"] = json!("100.00000000");
         config["profiles"]["cluster"]["revision"] = json!(strategy.definition().fingerprint());
         config["currency"] = currency.clone();
-        config["instruments"][0]["multiplier"] = json!("0.5");
+        config["instruments"][0]["multiplier"] = json!(economics.multiplier);
         let terms = &mut config["perpetual"];
         terms["currency"] = currency;
-        terms["multiplier"] = json!("0.5");
+        terms["multiplier"] = json!(economics.multiplier);
         if let Some(segments) = economics.margin_segments {
             terms["margin_segments"] = segments;
         } else {
@@ -387,8 +427,12 @@ impl BacktestFixture {
         let mut policy: Value =
             serde_json::from_str(terms["compiled_policy_json"].as_str().unwrap()).unwrap();
         policy["settlement_currency"] = json!("USDT");
-        policy["contract_multiplier"] = json!("0.5");
+        policy["contract_multiplier"] = json!(economics.multiplier);
         policy["margin_segments"] = terms["margin_segments"].clone();
+        terms["funding_schedule"]["boundary_offset_seconds"] =
+            json!(economics.funding_offset_seconds);
+        policy["funding_schedule"]["boundary_offset_seconds"] =
+            json!(economics.funding_offset_seconds);
         let policy_body = policy.to_string();
         let policy_sha = digest(policy_body.as_bytes());
         let rules =
@@ -398,6 +442,24 @@ impl BacktestFixture {
         terms["limit_rules"] = rules.to_record();
         terms["limit_rules_fingerprint"] = json!(rules.content_fingerprint());
         terms["source_cut_sha256"] = json!(fingerprint(&rows));
+        if rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row.get("funding_timing").is_some())
+            || economics.funding_rule_segments.is_some()
+        {
+            let start = u64::try_from(start.unix_nanos()).unwrap();
+            let end = u64::try_from(sample_end.unix_nanos()).unwrap();
+            let segments = economics.funding_rule_segments.unwrap_or_else(|| {
+                json!([
+                    {"start_ns":start,"end_ns":end,"schedule":terms["funding_schedule"]}
+                ])
+            });
+            terms["funding_replay"] = json!({
+                "sample_start_ns":start, "sample_end_ns":end, "rule_segments":segments,
+            });
+        }
         terms["source_rows"] = rows;
         terms["execution_source_binding"] = json!(onlyalpha_broker::digest(venue.source_binding()));
         let configuration = RunConfiguration::from_record(config).unwrap();
@@ -448,13 +510,69 @@ impl BacktestFixture {
         &self,
         on_event: impl FnMut(&TradingEvent, EventOutcome) -> Result<(), Error>,
     ) -> CompletedSession {
+        self.run_with_venue(on_event).0
+    }
+
+    fn run_with_venue(
+        &self,
+        on_event: impl FnMut(&TradingEvent, EventOutcome) -> Result<(), Error>,
+    ) -> (CompletedSession, CompletedMemoryVenue) {
         let runtime = OnlyAlphaRuntime::new().unwrap();
         let mut task = runtime.backtest_perpetual(self.request()).unwrap();
         assert!(matches!(
             task.run(on_event).unwrap(),
             TradingRunState::Drained
         ));
-        finish(task)
+        task.finish().unwrap()
+    }
+
+    fn read_funded_result(
+        &self,
+        result: &Value,
+        checkpoint: &Value,
+        venue: &CompletedMemoryVenue,
+    ) -> Result<onlyalpha_execution::VerifiedFiniteBacktestResult, Error> {
+        self.read_funded_result_until(result, checkpoint, venue, self.terminal_at)
+    }
+
+    fn read_funded_result_until(
+        &self,
+        result: &Value,
+        checkpoint: &Value,
+        venue: &CompletedMemoryVenue,
+        terminal_at: i64,
+    ) -> Result<onlyalpha_execution::VerifiedFiniteBacktestResult, Error> {
+        let (bytes, expected_digest) = venue.funding_source_trace().unwrap();
+        self.read_funded_trace(result, checkpoint, terminal_at, &bytes, &expected_digest)
+    }
+
+    fn read_funded_trace(
+        &self,
+        result: &Value,
+        checkpoint: &Value,
+        terminal_at: i64,
+        bytes: &[u8],
+        expected_digest: &str,
+    ) -> Result<onlyalpha_execution::VerifiedFiniteBacktestResult, Error> {
+        let frozen_bar = |sequence: u64| {
+            sequence
+                .checked_sub(1)
+                .and_then(|index| self.replay.inputs.records().get(index as usize))
+                .map(|input| input.bar())
+        };
+        onlyalpha_execution::verify_finite_backtest_result_with_funding_source(
+            result,
+            checkpoint,
+            self.configuration.record(),
+            self.binding.record()["kernel_artifact"].as_str().unwrap(),
+            self.binding.record()["input_pin"].as_str().unwrap(),
+            0..=terminal_at,
+            onlyalpha_execution::FiniteFundingSource {
+                bytes,
+                expected_digest,
+                frozen_bar,
+            },
+        )
     }
 }
 
@@ -515,6 +633,63 @@ fn trade_facts(result: &CompletedSession) -> Vec<&Value> {
         .collect()
 }
 
+#[test]
+fn perpetual_delayed_bar_decision_cannot_match_an_earlier_ohlc_interval() {
+    let first_end = BOUNDARY - MINUTE;
+    let fill_bar_end = BOUNDARY + MINUTE;
+    let fill_visible = fill_bar_end + 2_000_000;
+    let observed = |at, visible| {
+        let mut record = bar(at, "100.00").to_record();
+        record["ts_init"] = json!(utc(visible));
+        OnlyBar::from_record(&record).unwrap()
+    };
+    for (receive_offset, submit_delay) in [(1_000_000, 0), (0, 1_000_000)] {
+        let first_visible = first_end + receive_offset;
+        let mut settings = venue_config();
+        settings["latency"] = json!({"submit_ns":submit_delay});
+        let fixture = BacktestFixture::new(
+            vec![
+                observed(first_end, first_visible),
+                bar(BOUNDARY, "100.00"),
+                observed(fill_bar_end, fill_visible),
+            ],
+            &[OrderStep {
+                at: first_visible,
+                side: OnlyPositionSide::Long,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            reference_rows("0.004", BOUNDARY),
+            settings,
+            vec![BOUNDARY + MICROSECOND],
+        );
+        let mut decisions = Vec::new();
+        let result = fixture.run_observing(|_, outcome| {
+            if let EventOutcome::Market(outcome) = outcome {
+                decisions.push((outcome.timestamp().clone(), outcome.intents().len()));
+            }
+            Ok(())
+        });
+        assert_eq!(
+            decisions,
+            [
+                (stamp(first_visible), 1),
+                (stamp(BOUNDARY), 0),
+                (stamp(fill_visible), 0)
+            ]
+        );
+        let fills = trade_facts(&result);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0]["ts_event"]["unix_nanos"], fill_visible);
+        assert_eq!(fills[0]["price"]["value"], "100.00");
+        assert_eq!(
+            account_at_operation(&result, "FUNDING", 0)["cash"],
+            "100.00000000"
+        );
+    }
+}
+
 fn account_at_operation<'a>(
     result: &'a CompletedSession,
     operation: &str,
@@ -535,6 +710,938 @@ fn account_at_operation<'a>(
         .rev()
         .find(|point| point["provenance"]["upstream_cause"] == cause)
         .unwrap()["snapshot"]
+}
+
+#[test]
+pub(crate) fn same_nanosecond_mark_and_bar_fill_keep_the_original_runtime_order() {
+    for latency in [0, MINUTE] {
+        let tied = BOUNDARY + latency;
+        let visible = BOUNDARY + 2 * MINUTE + MICROSECOND;
+        let mut rows = reference_rows("0.004", visible);
+        rows[1] = controlled_funding_row(BOUNDARY, BOUNDARY + 7_000_000, visible, 50);
+        let mut mark = rows[0]["facts"][0].clone();
+        let original = json!({"kind":"MARK","observed_ns":tied,"price":"115.00"}).to_string();
+        let raw_digest = digest(original.as_bytes());
+        mark["ts_event"] = json!(utc(tied));
+        mark["ts_init"] = json!(utc(tied));
+        mark["source_sequence"] = json!(51);
+        mark["fact_id"] = json!("tied-mark");
+        mark["source_record_hash"] = json!(raw_digest);
+        mark["provider_evidence_id"] = json!("tied-mark-observation");
+        mark["value"]["value"] = json!("115.00");
+        rows.as_array_mut()
+            .unwrap()
+            .push(json!({"raw":original,"raw_sha256":raw_digest,"facts":[mark]}));
+        let mut venue_config = venue_config();
+        venue_config["latency"] = json!({"fill_ns":latency});
+        let fixture = BacktestFixture::new(
+            (0..4)
+                .map(|row| bar(BOUNDARY - MINUTE + row * MINUTE, "100.00"))
+                .collect(),
+            &[OrderStep {
+                at: BOUNDARY - MINUTE,
+                side: OnlyPositionSide::Long,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            rows,
+            venue_config,
+            vec![BOUNDARY + MICROSECOND, visible],
+        );
+        let (completed, venue) = fixture.run_with_venue(|_, _| Ok(()));
+        let result = completed.economic_result();
+        let verified = fixture
+            .read_funded_result(result, completed.account_checkpoint(), &venue)
+            .unwrap();
+        assert_eq!(verified.equity_points(), completed.equity_points());
+        let facts = result["facts"].as_array().unwrap();
+        let mark_at = facts
+            .iter()
+            .position(|row| row["input"]["payload"]["fact"]["fact_id"] == "tied-mark")
+            .unwrap();
+        let fill_at = facts
+            .iter()
+            .position(|row| row["input"]["op"] == "FILL")
+            .unwrap();
+        assert!(mark_at < fill_at);
+        assert_eq!(facts[mark_at]["input"]["time"], json!(tied));
+        assert_eq!(facts[fill_at]["input"]["time"], json!(tied));
+        assert_eq!(
+            facts[fill_at]["input"]["payload"]["broker"]["record"]["ts_event"],
+            json!(BOUNDARY)
+        );
+        let fill_account = account_at_operation(&completed, "FILL", 0);
+        assert_eq!(fill_account["occupied_margin"], "20.00000000");
+        assert_eq!(fill_account["maintenance_required"], "11.50000000");
+        assert_eq!(fill_account["equity"], "114.90000000");
+
+        let mut reordered = result.clone();
+        let changed = reordered["facts"].as_array_mut().unwrap();
+        changed.swap(mark_at, fill_at);
+        for (index, row) in changed.iter_mut().enumerate() {
+            row["sequence"] = facts[index]["sequence"].clone();
+            for field in ["runtime_sequence", "input_id"] {
+                row["input"][field] = facts[index]["input"][field].clone();
+            }
+            row["transaction"] = json!(format!("ETX-{}", fingerprint(&row["input"])));
+        }
+        let input_digests = changed
+            .iter()
+            .map(|row| fingerprint(&row["input"]))
+            .collect::<Vec<_>>();
+        let input_digest = fingerprint(&json!(
+            changed.iter().map(|row| &row["input"]).collect::<Vec<_>>()
+        ));
+        reordered["trades"] = json!([changed[mark_at].clone()]);
+        reordered["manifest"]["inputs"] = json!(input_digests);
+        reordered["source"]["inputs"] = json!(input_digest);
+        reordered["reconciliation"]["source"] = reordered["source"].clone();
+        assert!(
+            matches!(fixture.read_funded_result(&reordered, completed.account_checkpoint(), &venue),
+            Err(error) if error.0 == "RESULT_FINITE_APPLICATION_ORDER")
+        );
+
+        let (original, _) = venue.funding_source_trace().unwrap();
+        let original: Value = serde_json::from_slice(&original).unwrap();
+        let mut without_order = original.clone();
+        without_order["schema_version"] = json!(1);
+        without_order
+            .as_object_mut()
+            .unwrap()
+            .remove("application_order");
+        let mut foreign_order = original.clone();
+        foreign_order["application_order"]["input_pin"] = json!("e".repeat(64));
+        let mark_position = original["application_order"]["anchors"][mark_at][0]
+            .as_u64()
+            .unwrap();
+        let mut after_bar = original.clone();
+        after_bar["application_order"]["anchors"][mark_at][0] = json!(mark_position + 1);
+        let publication_of = |fact: &Value| {
+            let identity = &fact["input"]["payload"]["broker"]["id"];
+            original["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| {
+                    step["action"]["kind"] == "PUBLISHED" && step["action"]["identity"] == *identity
+                })
+                .and_then(|step| step["sequence"].as_u64())
+                .unwrap()
+        };
+        let before_fill_publication = publication_of(&facts[fill_at]) - 1;
+        let mut before_publication = original.clone();
+        let anchors = before_publication["application_order"]["anchors"]
+            .as_array_mut()
+            .unwrap();
+        assert!(mark_position <= before_fill_publication);
+        // The actor publishes its due batch before applying each observation.
+        // Preserve monotonic anchors by putting any earlier batch application
+        // at this same predecessor, after its own earlier publication.
+        for (anchor, fact) in anchors[mark_at + 1..fill_at]
+            .iter_mut()
+            .zip(&facts[mark_at + 1..fill_at])
+        {
+            if anchor[0].as_u64().unwrap() > before_fill_publication {
+                assert_eq!(fact["input"]["op"], "ACCEPT");
+                assert!(publication_of(fact) <= before_fill_publication);
+                anchor[0] = json!(before_fill_publication);
+            }
+        }
+        anchors[fill_at][0] = json!(before_fill_publication);
+        let cases = [
+            (
+                "omitted",
+                without_order,
+                "RESULT_FINITE_APPLICATION_ORDER_MISSING",
+            ),
+            (
+                "foreign",
+                foreign_order,
+                "RESULT_FINITE_APPLICATION_ORDER_BINDING",
+            ),
+            ("after_bar", after_bar, "RESULT_FINITE_APPLICATION_ORDER"),
+            (
+                "before_publication",
+                before_publication,
+                "RESULT_FINITE_APPLICATION_ORDER",
+            ),
+        ];
+        for (case, trace, expected) in cases {
+            let bytes = serde_json::to_vec(&trace).unwrap();
+            let source_pin = digest(&bytes);
+            let verify = fixture.read_funded_trace(
+                result,
+                completed.account_checkpoint(),
+                fixture.terminal_at,
+                &bytes,
+                &source_pin,
+            );
+            assert_eq!(
+                verify.err().as_ref().map(|error| error.0.as_str()),
+                Some(expected),
+                "{case} for fill latency {latency}"
+            );
+        }
+    }
+}
+
+#[test]
+fn millisecond_funding_uses_original_position_after_later_fill_and_cold_reads() {
+    for (side, funded_cash) in [
+        (OnlyPositionSide::Long, "98.85000000"),
+        (OnlyPositionSide::Short, "100.85000000"),
+    ] {
+        check_late_millisecond_funding(side, funded_cash);
+    }
+}
+
+fn check_late_millisecond_funding(side: OnlyPositionSide, funded_cash: &str) {
+    let exact = BOUNDARY + 7_000_000;
+    let visible = BOUNDARY + 2 * MINUTE + 35_576_001;
+    let mut rows = reference_rows("0.004", BOUNDARY);
+    let settlement = controlled_funding_row(BOUNDARY, exact, visible, 50);
+    rows[1] = settlement.clone();
+    let bars = (0..5)
+        .map(|row| bar(BOUNDARY - MINUTE + row * MINUTE, "100.00"))
+        .collect();
+    let orders = [
+        OrderStep {
+            at: BOUNDARY - MINUTE,
+            side,
+            effect: OnlyPositionEffect::Open,
+            quantity: "2",
+            limit: "100",
+        },
+        OrderStep {
+            at: BOUNDARY + MINUTE,
+            side,
+            effect: OnlyPositionEffect::Close,
+            quantity: "1",
+            limit: "100",
+        },
+    ];
+    let fixture = BacktestFixture::with_economics(
+        bars,
+        &orders,
+        rows,
+        venue_config(),
+        vec![visible - 1, visible],
+        FixtureEconomics {
+            multiplier: "1",
+            ..FixtureEconomics::default()
+        },
+    );
+    let (result, venue) = fixture.run_with_venue(|_, _| Ok(()));
+    let fund = result
+        .facts()
+        .iter()
+        .find(|entry| entry.input()["op"] == "FUNDING")
+        .unwrap();
+    let trades = trade_facts(&result);
+    assert_eq!(trades.len(), 2);
+    assert_eq!(fund.input()["time"], json!(visible));
+    assert_eq!(fund.input()["payload"]["fact"], settlement["facts"][1]);
+    assert_eq!(fund.input()["payload"]["mark_fact"], settlement["facts"][0]);
+    assert_eq!(
+        account_at_operation(&result, "FILL", 1)["cash"],
+        "99.85000000"
+    );
+    assert_eq!(
+        account_at_operation(&result, "FUNDING", 0)["cash"],
+        funded_cash
+    );
+    assert_eq!(
+        account_at_operation(&result, "FUNDING", 0)["unrealized_pnl"],
+        "0.00000000"
+    );
+    assert_eq!(
+        result.state()["execution"]["perpetual"]["boundaries"],
+        json!({utc(BOUNDARY):"funding-50"})
+    );
+    let body = result.economic_result();
+    assert_eq!(
+        body["scope"]["perpetual"]["source_rows"][1]["funding_timing"]["observed_ns"],
+        visible
+    );
+    let read =
+        |body: &Value, checkpoint: &Value| fixture.read_funded_result(body, checkpoint, &venue);
+    read(body, result.account_checkpoint()).unwrap();
+    let mut modified = body.clone();
+    modified["scope"]["perpetual"]["source_rows"][1]["funding_timing"]["observed_ns"] =
+        json!(visible - 1);
+    assert!(read(&modified, result.account_checkpoint()).is_err());
+}
+
+#[test]
+fn repeated_millisecond_observations_book_only_the_first_original_pair() {
+    let exact = BOUNDARY + 7_000_000;
+    let first_visible = BOUNDARY + 15_000_000;
+    let repeat_visible = first_visible + 2_000_000;
+    let first = controlled_funding_row(BOUNDARY, exact, first_visible, 50);
+    let mut repeat = controlled_funding_row(BOUNDARY, exact, repeat_visible, 51);
+    // Same source sequence and economic decimal values with different original row spellings.
+    repeat["facts"][0]["value"]["value"] = json!("125.000");
+    repeat["facts"][0]["value"]["precision"] = json!(3);
+    repeat["facts"][1]["rate"] = json!("0.0040");
+    let raw = json!({"at":utc(exact),"observed_at":utc(repeat_visible),"price":"125.000","rate":"0.0040"}).to_string();
+    let raw_digest = digest(raw.as_bytes());
+    repeat["raw"] = json!(raw);
+    repeat["raw_sha256"] = json!(raw_digest);
+    for fact in repeat["facts"].as_array_mut().unwrap() {
+        fact["source_sequence"] = json!(50);
+        fact["source_record_hash"] = json!(raw_digest);
+    }
+    for settlement_clock in [first_visible, repeat_visible + MICROSECOND] {
+        let opening_mark = reference_rows("0.004", BOUNDARY)[0].clone();
+        let fixture = BacktestFixture::with_economics(
+            [BOUNDARY - MINUTE, BOUNDARY, BOUNDARY + MINUTE]
+                .into_iter()
+                .map(|at| bar(at, "100.00"))
+                .collect(),
+            &[OrderStep {
+                at: BOUNDARY - MINUTE,
+                side: OnlyPositionSide::Long,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            json!([opening_mark, first, repeat]),
+            venue_config(),
+            vec![settlement_clock],
+            FixtureEconomics {
+                multiplier: "1",
+                ..FixtureEconomics::default()
+            },
+        );
+        let (completed, venue) = fixture.run_with_venue(|_, _| Ok(()));
+        let funding: Vec<_> = completed
+            .facts()
+            .iter()
+            .filter(|fact| fact.input()["op"] == "FUNDING")
+            .map(|fact| fact.input())
+            .collect();
+        let [posting] = funding.as_slice() else {
+            panic!("one posting expected");
+        };
+        assert_eq!(posting["time"], settlement_clock);
+        assert_eq!(posting["payload"]["mark_fact"], first["facts"][0]);
+        assert_eq!(posting["payload"]["fact"], first["facts"][1]);
+        let result = completed.economic_result();
+        assert_eq!(result["final_account"]["cash"], "98.90000000");
+        assert_eq!(result["scope"]["perpetual"]["source_rows"][2], repeat);
+        fixture
+            .read_funded_result(result, completed.account_checkpoint(), &venue)
+            .unwrap();
+    }
+}
+
+pub(crate) fn run_funding_candidate_regressions() {
+    explicit_funding_orders_by_original_nanoseconds_then_frozen_row();
+    explicit_funding_candidate_visibility_includes_terminal_nanosecond();
+    funding_sample_excludes_warmup_and_next_day_slots();
+    funding_application_requires_its_original_clock_and_publications();
+}
+
+#[test]
+fn funding_application_requires_its_original_clock_and_publications() {
+    let visible = BOUNDARY + 15_000_000;
+    let exact = BOUNDARY + 7_000_000;
+    for latency in [0, visible - BOUNDARY] {
+        let opening_mark = reference_rows("0.004", BOUNDARY)[0].clone();
+        let mut settings = venue_config();
+        settings["latency"] = json!({"fill_ns":latency});
+        let fixture = BacktestFixture::new(
+            [BOUNDARY - MINUTE, BOUNDARY, BOUNDARY + MINUTE]
+                .into_iter()
+                .map(|at| bar(at, "100.00"))
+                .collect(),
+            &[OrderStep {
+                at: BOUNDARY - MINUTE,
+                side: OnlyPositionSide::Long,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            json!([
+                opening_mark,
+                controlled_funding_row(BOUNDARY, exact, visible, 50)
+            ]),
+            settings,
+            vec![visible],
+        );
+        let (completed, venue) = fixture.run_with_venue(|_, _| Ok(()));
+        let result = completed.economic_result();
+        fixture
+            .read_funded_result(result, completed.account_checkpoint(), &venue)
+            .unwrap();
+        let facts = result["facts"].as_array().unwrap();
+        let fill = facts
+            .iter()
+            .position(|row| row["input"]["op"] == "FILL")
+            .unwrap();
+        let funding = facts
+            .iter()
+            .position(|row| row["input"]["op"] == "FUNDING")
+            .unwrap();
+        assert_eq!(funding, fill + 1);
+        assert_eq!(facts[funding]["input"]["time"], json!(visible));
+        let closure = &result["source"]["funding_prefixes"]["funding-50"]["economic_prefix"];
+        let clock = closure["sequence"].as_u64().unwrap();
+        assert_eq!(closure["visible_at_ns"], json!(visible));
+
+        let (bytes, _) = venue.funding_source_trace().unwrap();
+        let mut changed: Value = serde_json::from_slice(&bytes).unwrap();
+        let clock_step = &changed["steps"][usize::try_from(clock - 1).unwrap()];
+        assert_eq!(clock_step["action"], json!({"kind":"CLOCK","at":visible}));
+        let fill_identity = &facts[fill]["input"]["payload"]["broker"]["id"];
+        let published = changed["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| {
+                step["action"]["kind"] == "PUBLISHED"
+                    && step["action"]["identity"] == *fill_identity
+            })
+            .and_then(|step| step["sequence"].as_u64())
+            .unwrap();
+        let anchors = changed["application_order"]["anchors"]
+            .as_array_mut()
+            .unwrap();
+        if latency == 0 {
+            assert!(published < clock);
+            anchors[funding][0] = json!(clock - 1);
+        } else {
+            assert_eq!(facts[fill]["input"]["time"], json!(visible));
+            assert!(published > clock);
+            anchors[fill][0] = json!(clock);
+            anchors[funding][0] = json!(clock);
+        }
+        assert!(
+            anchors
+                .windows(2)
+                .all(|pair| pair[0][0].as_u64() <= pair[1][0].as_u64())
+        );
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        let error = fixture
+            .read_funded_trace(
+                result,
+                completed.account_checkpoint(),
+                fixture.terminal_at,
+                &bytes,
+                &digest(&bytes),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.0, "RESULT_FINITE_FUNDING_APPLICATION_FRONTIER",
+            "fill latency {latency}"
+        );
+    }
+}
+
+fn explicit_funding_orders_by_original_nanoseconds_then_frozen_row() {
+    let exact = BOUNDARY + 7_000_000;
+    let observed = BOUNDARY + 15_000_001;
+    for offset in [0, 1] {
+        let first = controlled_funding_row(BOUNDARY, exact, observed, 90);
+        let competing = controlled_funding_row(BOUNDARY, exact, observed + offset, 10);
+        let opening = reference_rows("0.004", BOUNDARY)[0].clone();
+        let ordered_rows = if offset == 0 {
+            json!([opening, first, competing])
+        } else {
+            // Both facts project to the same microsecond; original observed nanoseconds win.
+            assert_eq!(
+                first["facts"][1]["ts_init"],
+                competing["facts"][1]["ts_init"]
+            );
+            json!([opening, competing, first])
+        };
+        let fixture = BacktestFixture::new(
+            vec![bar(BOUNDARY, "100.00"), bar(BOUNDARY + MINUTE, "100.00")],
+            &[],
+            ordered_rows,
+            venue_config(),
+            vec![observed + 1],
+        );
+        let (completed, venue) = fixture.run_with_venue(|_, _| Ok(()));
+        let result = completed.economic_result();
+        let posting = result["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|fact| fact["input"]["op"] == "FUNDING")
+            .unwrap();
+        assert_eq!(posting["input"]["payload"]["fact"], first["facts"][1]);
+        assert_eq!(posting["input"]["payload"]["mark_fact"], first["facts"][0]);
+        fixture
+            .read_funded_result(result, completed.account_checkpoint(), &venue)
+            .unwrap();
+
+        let mut forged = result.clone();
+        let fact = forged["facts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|fact| fact["input"]["op"] == "FUNDING")
+            .unwrap();
+        let alternate_id = &competing["facts"][1]["fact_id"];
+        fact["input"]["payload"]["fact"] = competing["facts"][1].clone();
+        fact["input"]["payload"]["mark_fact"] = competing["facts"][0].clone();
+        fact["input"]["payload"]["mark_fact_id"] = competing["facts"][0]["fact_id"].clone();
+        fact["input"]["source_ref"] = json!(format!("PERP-FUNDING-{}", fingerprint(alternate_id)));
+        fact["transaction"] = json!(format!("ETX-{}", fingerprint(&fact["input"])));
+        let error = fixture
+            .read_funded_result(&forged, completed.account_checkpoint(), &venue)
+            .err()
+            .unwrap();
+        assert_eq!(error.0, "EXECUTION_FUNDING_FIRST_CANDIDATE");
+    }
+}
+
+fn explicit_funding_candidate_visibility_includes_terminal_nanosecond() {
+    let exact = BOUNDARY + 7_000_000;
+    let terminal = BOUNDARY + MINUTE + MICROSECOND;
+    let fixture = |conflict_visible| {
+        let opening = reference_rows("0.004", BOUNDARY)[0].clone();
+        let first = controlled_funding_row(BOUNDARY, exact, BOUNDARY + 15_000_000, 50);
+        let competing = controlled_funding_row(BOUNDARY, exact + 1_000_000, conflict_visible, 51);
+        BacktestFixture::with_economics(
+            vec![bar(BOUNDARY, "100.00"), bar(BOUNDARY + MINUTE, "100.00")],
+            &[],
+            json!([opening, first, competing]),
+            venue_config(),
+            vec![BOUNDARY + 15_000_000],
+            FixtureEconomics {
+                terminal_at: Some(i64::try_from(terminal).unwrap()),
+                ..FixtureEconomics::default()
+            },
+        )
+    };
+    let admitted = fixture(terminal + 1);
+    let (completed, venue) = admitted.run_with_venue(|_, _| Ok(()));
+    let result = completed.economic_result();
+    admitted
+        .read_funded_result(result, completed.account_checkpoint(), &venue)
+        .unwrap();
+
+    let early_terminal = terminal - 1;
+    let early_time = stamp(early_terminal).to_record();
+    let mut early = result.clone();
+    early["run"]["final_time"] = early_time.clone();
+    early["manifest"]["final_time"] = early_time;
+    let error = admitted
+        .read_funded_result_until(
+            &early,
+            completed.account_checkpoint(),
+            &venue,
+            i64::try_from(early_terminal).unwrap(),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RESULT_FINITE_FUNDING_DRAIN");
+
+    let conflicted = fixture(terminal);
+    let runtime = OnlyAlphaRuntime::new().unwrap();
+    let mut task = runtime.backtest_perpetual(conflicted.request()).unwrap();
+    let failed = task.run(|_, _| Ok(()));
+    assert!(
+        matches!(failed, Err(crate::TradingRunError::Source(ref e)) if e.0.contains("EXECUTION_FUNDING_CONFLICT")),
+        "{failed:?}"
+    );
+    assert_eq!(
+        task.session()
+            .retained_facts()
+            .iter()
+            .filter(|fact| fact.input()["op"] == "FUNDING")
+            .count(),
+        1
+    );
+
+    // Audit a claimed successful result against a frozen suffix which observes the conflict.
+    let mut claimed = result.clone();
+    claimed["scope"] = conflicted.configuration.record().clone();
+    let error = conflicted
+        .read_funded_result(&claimed, completed.account_checkpoint(), &venue)
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RESULT_FINITE_FUNDING_CONFLICT");
+}
+
+fn funding_sample_excludes_warmup_and_next_day_slots() {
+    const MIDNIGHT: u64 = BOUNDARY + 16 * 60 * MINUTE;
+    const SWITCH: u64 = MIDNIGHT + MINUTE;
+    const LAST_CLOSE: u64 = SWITCH + MINUTE;
+    let previous = MIDNIGHT - 60 * MINUTE;
+    let visible = MIDNIGHT + 30_000_000;
+    let switched_visible = SWITCH + 30_000_000;
+    let terminal = LAST_CLOSE + 50_000_000;
+    let opening = reference_rows("0.004", BOUNDARY)[0].clone();
+    let prior_day = controlled_funding_row(previous, previous, previous + 7_000_000, 48);
+    let same_day = controlled_funding_row(MIDNIGHT, MIDNIGHT + 7_000_000, visible, 50);
+    let mut after_sample = controlled_funding_row(LAST_CLOSE, LAST_CLOSE, terminal, 51);
+    after_sample["funding_timing"]["rule_version"] = json!("offline-v2");
+    let mut switched = controlled_funding_row(SWITCH, SWITCH + 7_000_000, switched_visible, 52);
+    switched["funding_timing"]["rule_version"] = json!("offline-v2");
+    let sampled_bar = |close, delivery| {
+        let mut record = bar(close, "100.00").to_record();
+        record["trading_day"] = json!("2026-09-02");
+        record["ts_init"] = json!(utc(delivery));
+        OnlyBar::from_record(&record).unwrap()
+    };
+    let fixture = |rows| {
+        BacktestFixture::with_economics(
+            vec![
+                bar(previous, "100.00"),
+                bar(MIDNIGHT, "100.00"),
+                sampled_bar(SWITCH, SWITCH),
+                sampled_bar(LAST_CLOSE, terminal - MICROSECOND),
+            ],
+            &[],
+            rows,
+            venue_config(),
+            vec![visible, switched_visible],
+            FixtureEconomics {
+                sample_start: Some(MIDNIGHT),
+                terminal_at: Some(i64::try_from(terminal).unwrap()),
+                funding_rule_segments: Some(json!([
+                    {"start_ns":previous,"end_ns":SWITCH,"schedule":{
+                        "interval_seconds":3600,"boundary_offset_seconds":0,
+                        "provider_semantic_version":"offline-v1","valuation_price_kind":"MARK"
+                    }},
+                    {"start_ns":SWITCH,"end_ns":LAST_CLOSE + MINUTE,"schedule":{
+                        "interval_seconds":60,"boundary_offset_seconds":0,
+                        "provider_semantic_version":"offline-v2","valuation_price_kind":"MARK"
+                    }}
+                ])),
+                ..FixtureEconomics::default()
+            },
+        )
+    };
+    let missing_midnight = fixture(json!([opening, prior_day, switched, after_sample]));
+    let wrong_mappings = [
+        (LAST_CLOSE + 1_000_000_000, "FUNDING_TIMING_SCHEDULE"),
+        (LAST_CLOSE + MINUTE, "FUNDING_TIMING_SCHEDULE"),
+        (LAST_CLOSE, "FUNDING_SETTLEMENT_SLOT_CONFLICT"),
+    ]
+    .map(|(slot, reason)| {
+        let mut relabeled = controlled_funding_row(slot, MIDNIGHT + 7_000_000, terminal, 53);
+        relabeled["funding_timing"]["rule_version"] = json!("offline-v2");
+        (
+            fixture(json!([
+                opening,
+                prior_day,
+                same_day,
+                switched,
+                after_sample,
+                relabeled
+            ])),
+            reason,
+        )
+    });
+    let fixture = fixture(json!([
+        opening,
+        prior_day,
+        same_day,
+        switched,
+        after_sample
+    ]));
+    let mut unmapped = fixture.configuration.record().clone();
+    let terms = &mut unmapped["perpetual"];
+    terms["source_rows"][4]
+        .as_object_mut()
+        .unwrap()
+        .remove("funding_timing");
+    terms["source_cut_sha256"] = json!(fingerprint(&terms["source_rows"]));
+    let error = RunConfiguration::from_record(unmapped).err().unwrap();
+    assert_eq!(error.0, "EXECUTION_FUNDING_TIMING_REQUIRED");
+    let (completed, venue) = fixture.run_with_venue(|_, _| Ok(()));
+    let postings = completed
+        .facts()
+        .iter()
+        .filter(|fact| fact.input()["op"] == "FUNDING")
+        .collect::<Vec<_>>();
+    assert_eq!(postings.len(), 2);
+    assert_eq!(postings[0].input()["payload"]["fact"], same_day["facts"][1]);
+    assert_eq!(postings[1].input()["payload"]["fact"], switched["facts"][1]);
+    fixture
+        .read_funded_result(
+            completed.economic_result(),
+            completed.account_checkpoint(),
+            &venue,
+        )
+        .unwrap();
+
+    let mut shifted = completed.economic_result().clone();
+    let report = &mut shifted["scope"]["perpetual"]["funding_replay"];
+    report["sample_start_ns"] = json!(SWITCH);
+    report["rule_segments"].as_array_mut().unwrap().remove(0);
+    let changed_scope = json!(fingerprint(&shifted["scope"]));
+    shifted["manifest"]["configuration"] = changed_scope.clone();
+    shifted["source"]["configuration"] = changed_scope;
+    shifted["reconciliation"]["source"] = shifted["source"].clone();
+    let error = fixture
+        .read_funded_result(&shifted, completed.account_checkpoint(), &venue)
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RESULT_FINITE_SCOPE");
+
+    let runtime = OnlyAlphaRuntime::new().unwrap();
+    for (wrong, reason) in wrong_mappings {
+        let error = runtime.backtest_perpetual(wrong.request()).err().unwrap();
+        assert!(error.0.contains(reason), "{}", error.0);
+
+        let mut claimed = completed.economic_result().clone();
+        claimed["scope"] = wrong.configuration.record().clone();
+        let error = wrong
+            .read_funded_result(&claimed, completed.account_checkpoint(), &venue)
+            .err()
+            .unwrap();
+        assert!(error.0.contains(reason), "{}", error.0);
+    }
+    let mut task = runtime
+        .backtest_perpetual(missing_midnight.request())
+        .unwrap();
+    let failed = task.run(|_, _| Ok(()));
+    assert!(
+        matches!(failed, Err(crate::TradingRunError::Source(ref error)) if error.0.contains("VENUE_FUNDING_UNRESOLVED")),
+        "{failed:?}"
+    );
+    assert!(
+        task.session()
+            .retained_facts()
+            .iter()
+            .all(|fact| fact.input()["op"] != "FUNDING")
+    );
+    let mut claimed = completed.economic_result().clone();
+    claimed["scope"] = missing_midnight.configuration.record().clone();
+    let error = missing_midnight
+        .read_funded_result(&claimed, completed.account_checkpoint(), &venue)
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RESULT_FINITE_FUNDING_SLOT_MISSING");
+}
+
+#[test]
+fn conflicting_millisecond_observations_cannot_book_one_nominal_slot_twice() {
+    let exact = BOUNDARY + 7_000_000;
+    let first_visible = BOUNDARY + 15_000_000;
+    let later_visible = first_visible + 2_000_000;
+    for (competing_time, competing_cutoff, competitor_visible) in [
+        (exact + 1_000_000, exact + 1_000_000, first_visible),
+        (exact + 1_000_000, exact + 1_000_000, later_visible),
+        (exact, exact + 1_000_000, first_visible),
+        (exact, exact + 1_000_000, later_visible),
+    ] {
+        let mut rows = reference_rows("0.004", BOUNDARY);
+        rows[1] = controlled_funding_row(BOUNDARY, exact, first_visible, 50);
+        let mut competing =
+            controlled_funding_row(BOUNDARY, competing_time, competitor_visible, 51);
+        competing["funding_timing"]["cutoff_ns"] = json!(competing_cutoff);
+        rows.as_array_mut().unwrap().push(competing);
+        let bars = vec![
+            bar(BOUNDARY - MINUTE, "100.00"),
+            bar(BOUNDARY, "100.00"),
+            bar(BOUNDARY + MINUTE, "100.00"),
+        ];
+        let fixture = BacktestFixture::with_economics(
+            bars,
+            &[OrderStep {
+                at: BOUNDARY - MINUTE,
+                side: OnlyPositionSide::Long,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            rows,
+            venue_config(),
+            vec![first_visible, later_visible],
+            FixtureEconomics {
+                multiplier: "1",
+                ..FixtureEconomics::default()
+            },
+        );
+        let runtime = OnlyAlphaRuntime::new().unwrap();
+        let mut task = runtime.backtest_perpetual(fixture.request()).unwrap();
+        let result = task.run(|_, _| Ok(()));
+        assert!(
+            matches!(result, Err(crate::TradingRunError::Source(ref error)) if error.0.contains("VENUE_FUNDING_UNRESOLVED") && error.0.contains("EXECUTION_FUNDING_CONFLICT")),
+            "{result:?}"
+        );
+        let session = task.session();
+        let postings: Vec<_> = session
+            .retained_facts()
+            .iter()
+            .filter(|fact| fact.input()["op"] == "FUNDING")
+            .collect();
+        let cash = session.account_snapshot().unwrap()["cash"].clone();
+        if competitor_visible == first_visible {
+            assert!(postings.is_empty());
+            assert_eq!(cash, "99.90000000");
+        } else {
+            assert_eq!(postings.len(), 1);
+            assert_eq!(
+                postings[0].input()["payload"]["fact"]["fact_id"],
+                "funding-50"
+            );
+            assert_eq!(cash, "98.90000000");
+        }
+    }
+}
+
+#[test]
+fn midnight_close_uses_the_nominal_day_even_when_the_exact_time_crosses_midnight() {
+    const MIDNIGHT: u64 = BOUNDARY + 16 * 60 * MINUTE;
+    let opened = MIDNIGHT - 2 * MINUTE;
+    let visible = MIDNIGHT + 20_000_000;
+    let cases = [
+        (MIDNIGHT - 1_000_000_000, MIDNIGHT + 7_000_000, 3599, true),
+        (MIDNIGHT, MIDNIGHT - 7_000_000, 0, false),
+    ];
+    for (slot, exact, offset, owed) in cases {
+        let mut rows = reference_rows("0.004", BOUNDARY);
+        let opening_mark = &mut rows[0]["facts"][0];
+        opening_mark["ts_event"] = json!(utc(opened));
+        opening_mark["ts_init"] = opening_mark["ts_event"].clone();
+        let raw = json!({"at":opening_mark["ts_event"],"price":"100.00"}).to_string();
+        rows[0]["raw_sha256"] = json!(digest(raw.as_bytes()));
+        rows[0]["raw"] = json!(raw);
+        rows[1] = controlled_funding_row(slot, exact, visible, 50);
+        let fixture = BacktestFixture::with_economics(
+            vec![bar(MIDNIGHT - MINUTE, "100.00"), bar(MIDNIGHT, "100.00")],
+            &[OrderStep {
+                at: MIDNIGHT - MINUTE,
+                side: OnlyPositionSide::Long,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            rows,
+            venue_config(),
+            vec![visible],
+            FixtureEconomics {
+                multiplier: "1",
+                funding_offset_seconds: offset,
+                terminal_at: Some(i64::try_from(visible + MICROSECOND).unwrap()),
+                funding_rule_segments: Some(json!([
+                    {"start_ns":opened,"end_ns":MIDNIGHT + 1_000_000_000,"schedule":{
+                        "interval_seconds":3600,"boundary_offset_seconds":offset,
+                        "provider_semantic_version":"offline-v1","valuation_price_kind":"MARK"
+                    }}
+                ])),
+                ..FixtureEconomics::default()
+            },
+        );
+        let (result, venue) = fixture.run_with_venue(|_, _| Ok(()));
+        assert_eq!(trade_facts(&result).len(), 1);
+        let postings = result
+            .facts()
+            .iter()
+            .filter(|entry| entry.input()["op"] == "FUNDING")
+            .collect::<Vec<_>>();
+        if owed {
+            assert_eq!(postings.len(), 1);
+            assert_eq!(postings[0].input()["time"], visible);
+            assert_eq!(
+                postings[0].input()["payload"]["fact"]["funding_time"],
+                utc(exact)
+            );
+            assert_eq!(
+                result.state()["execution"]["perpetual"]["boundaries"],
+                json!({utc(slot):"funding-50"})
+            );
+            assert_eq!(
+                result.economic_result()["final_account"]["cash"],
+                "98.90000000"
+            );
+        } else {
+            assert!(postings.is_empty());
+            assert_eq!(
+                result.economic_result()["final_account"]["cash"],
+                "99.90000000"
+            );
+        }
+        fixture
+            .read_funded_result(
+                result.economic_result(),
+                result.account_checkpoint(),
+                &venue,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn perpetual_funding_debits_long_and_credits_short_by_one_usdt() {
+    for (side, expected_delta, expected_cash) in [
+        (OnlyPositionSide::Long, "-1.00000000", "98.90000000"),
+        (OnlyPositionSide::Short, "1.00000000", "100.90000000"),
+    ] {
+        let rate_visible = BOUNDARY + MICROSECOND;
+        let mut rows = reference_rows("0.004", rate_visible);
+        let settlement = funding_row(BOUNDARY, rate_visible, "125.00", "0.004", 50);
+        rows[1] = settlement.clone();
+        let fixture = BacktestFixture::with_economics(
+            vec![
+                bar(BOUNDARY - MINUTE, "100.00"),
+                bar(BOUNDARY, "100.00"),
+                bar(BOUNDARY + MINUTE, "100.00"),
+            ],
+            &[OrderStep {
+                at: BOUNDARY - MINUTE,
+                side,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            rows,
+            venue_config(),
+            vec![rate_visible],
+            FixtureEconomics {
+                multiplier: "1",
+                ..FixtureEconomics::default()
+            },
+        );
+        let completed = fixture.run();
+        let fills = trade_facts(&completed);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0]["quantity"]["value"], "2");
+        assert_eq!(fills[0]["price"]["value"], "100.00");
+        assert_eq!(
+            account_at_operation(&completed, "FILL", 0)["cash"],
+            "99.90000000"
+        );
+        assert_eq!(
+            account_at_operation(&completed, "FUNDING", 0)["cash"],
+            expected_cash
+        );
+        assert_eq!(
+            completed.economic_result()["final_account"]["cash"],
+            expected_cash
+        );
+
+        let entries: Vec<_> = completed
+            .facts()
+            .iter()
+            .filter(|entry| entry.input()["op"] == "FUNDING")
+            .collect();
+        let [applied] = entries.as_slice() else {
+            panic!("expected one applied funding fact");
+        };
+        assert_eq!(applied.input()["payload"]["fact"], settlement["facts"][1]);
+        assert_eq!(
+            applied.input()["payload"]["mark_fact_id"],
+            settlement["facts"][0]["fact_id"]
+        );
+        let state = completed.state();
+        let postings = state["execution"]["perpetual"]["funding"]
+            .as_object()
+            .unwrap();
+        assert_eq!(postings.len(), 1);
+        let posting = &postings["funding-50"]["cashflow"];
+        assert_eq!(posting["source_fact"], "funding-50");
+        assert_eq!(posting["amount"], expected_delta);
+    }
 }
 
 #[test]
@@ -1155,6 +2262,7 @@ fn late_boundary_mark_is_only_used_for_its_funding_and_wrong_source_stays_unreso
         let mut rows = reference_rows("0.001", BOUNDARY + 3 * MICROSECOND);
         let mut current = rows[1]["facts"][0].clone();
         current["fact_id"] = json!("mark-51");
+        current["revision"] = json!(0);
         current["source_sequence"] = json!(51);
         current["provider_evidence_id"] = json!("source-row-8");
         current["ts_event"] = json!(utc(BOUNDARY + MICROSECOND));
@@ -1211,6 +2319,48 @@ fn late_boundary_mark_is_only_used_for_its_funding_and_wrong_source_stays_unreso
         assert_eq!(account["unrealized_pnl"], "30.00000000");
         assert_eq!(account["maintenance_required"], "13.00000000");
     }
+}
+
+#[test]
+fn funding_mark_and_rate_cannot_claim_one_origin_when_frozen_in_different_rows() {
+    let bars = ["100.00", "100.00", "130.00"]
+        .into_iter()
+        .enumerate()
+        .map(|(row, price)| bar(BOUNDARY - MINUTE + row as u64 * MINUTE, price))
+        .collect();
+    let orders = [OrderStep {
+        at: BOUNDARY - MINUTE,
+        side: OnlyPositionSide::Long,
+        effect: OnlyPositionEffect::Open,
+        quantity: "2",
+        limit: "100",
+    }];
+    let mut rows = reference_rows("0.001", BOUNDARY + 3 * MICROSECOND);
+    let rate = rows[1]["facts"].as_array_mut().unwrap().pop().unwrap();
+    rows[1]["facts"][0]["revision"] = json!(0);
+    let raw = r#"{"at":"2026-09-01T08:00:00Z","rate":"0.001"}"#;
+    rows.as_array_mut().unwrap().push(json!({
+        "raw_sha256": digest(raw.as_bytes()), "raw": raw, "facts": [rate]
+    }));
+    let fixture = BacktestFixture::new(bars, &orders, rows, venue_config(), Vec::new());
+    let runtime = OnlyAlphaRuntime::new().unwrap();
+    let mut task = runtime.backtest_perpetual(fixture.request()).unwrap();
+    let result = task.run(|_, _| Ok(()));
+    assert!(
+        matches!(result, Err(crate::TradingRunError::Source(ref error))
+            if error.0.contains("EXECUTION_SOURCE_ORIGINAL")),
+        "{result:?}"
+    );
+    assert!(
+        task.session()
+            .retained_facts()
+            .iter()
+            .all(|entry| { entry.input()["op"] != "FUNDING" })
+    );
+    assert_eq!(
+        task.session().account_snapshot().unwrap()["cash"],
+        "99.90000000"
+    );
 }
 
 #[test]

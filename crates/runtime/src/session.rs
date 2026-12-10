@@ -213,9 +213,11 @@ impl TradingInput {
                         | "CANCEL"
                         | "FILL"
                         | "VALUATION"
+                        | "SPOT_VALUATION"
                         | "SETTLEMENT_MATURITY"
                         | "TERMINAL"
                         | "MARK"
+                        | "INDEX"
                         | "FUNDING"
                 )
             )
@@ -253,6 +255,8 @@ pub struct Session {
     broker_facts: BTreeMap<String, usize>,
     reconciling_venue_facts: BTreeSet<String>,
     spot_originals: spot_replay::Originals,
+    spot_market: Option<Arc<crate::trading::spot_owner::SpotMarketCut>>,
+    spot_market_count: usize,
     economic_through: Option<OnlyTimestamp>,
     acknowledged: usize,
     encoded_bytes: usize,
@@ -302,6 +306,8 @@ impl Session {
             broker_facts: BTreeMap::new(),
             reconciling_venue_facts: BTreeSet::new(),
             spot_originals: spot_replay::Originals::default(),
+            spot_market: None,
+            spot_market_count: 0,
             economic_through: None,
             acknowledged: 0,
             encoded_bytes: 0,
@@ -551,7 +557,10 @@ impl Session {
         let verified = self
             .state
             .check_original_input(input.record(), cut, broker, source);
-        if matches!(input.record()["op"].as_str(), Some("MARK" | "FUNDING")) {
+        if matches!(
+            input.record()["op"].as_str(),
+            Some("MARK" | "INDEX" | "FUNDING")
+        ) {
             // Evidence lookup does not mutate the economic owners. A missing
             // watermark or mismatched source must leave the safety path open.
             self.healthy = true;
@@ -767,15 +776,52 @@ impl Session {
         Ok(())
     }
     pub fn finish(self) -> Result<CompletedSession, Error> {
-        let final_ns = self
-            .facts
-            .last()
-            .map_or(Some(0), |f| f.input()["time"].as_i64())
+        self.finish_with_broker_source(None, None, None)
+    }
+
+    fn requires_spot_venue_completion(&self) -> bool {
+        self.spot_market.is_some()
+            || (self.configuration.record()["schema_version"] == 4
+                && self.binding.record()["execution"].is_string())
+    }
+
+    pub(crate) fn finish_with_broker_source(
+        self,
+        broker_head: Option<&str>,
+        initial_at: Option<i64>,
+        terminal_at: Option<i64>,
+    ) -> Result<CompletedSession, Error> {
+        if self.requires_spot_venue_completion() {
+            return Err(error("MEMORY_SPOT_VENUE_COMPLETION_REQUIRED"));
+        }
+        let final_ns = terminal_at
+            .or_else(|| {
+                self.facts
+                    .last()
+                    .map_or(Some(0), |f| f.input()["time"].as_i64())
+            })
             .ok_or_else(|| error("RESULT_INPUT_TIME"))?;
-        self.finish_between(0, final_ns)
+        self.finish_between_with_broker_source(initial_at.unwrap_or(0), final_ns, broker_head)
     }
     pub fn finish_between(self, initial_ns: i64, final_ns: i64) -> Result<CompletedSession, Error> {
+        if self.requires_spot_venue_completion() {
+            return Err(error("MEMORY_SPOT_VENUE_COMPLETION_REQUIRED"));
+        }
+        self.finish_between_with_broker_source(initial_ns, final_ns, None)
+    }
+    fn finish_between_with_broker_source(
+        self,
+        initial_ns: i64,
+        final_ns: i64,
+        broker_head: Option<&str>,
+    ) -> Result<CompletedSession, Error> {
         self.ready()?;
+        if let Some(cut) = &self.spot_market
+            && (cut.performance_window()? != (initial_ns, final_ns)
+                || self.spot_market_count != cut.inputs.records().len())
+        {
+            return Err(error("MEMORY_SPOT_MARKET_CUT_INCOMPLETE"));
+        }
         if !self.reconciling_venue_facts.is_empty() {
             return Err(error("MEMORY_VENUE_RECONCILIATION_REQUIRED"));
         }
@@ -787,9 +833,18 @@ impl Session {
             .iter()
             .map(|f| f.input().clone())
             .collect::<Vec<_>>();
-        let state = self
-            .state
-            .finish(&inputs, self.binding.record(), initial_ns, final_ns)?;
+        let state = match broker_head {
+            Some(head) => self.state.finish_with_broker_source(
+                &inputs,
+                self.binding.record(),
+                initial_ns,
+                final_ns,
+                head,
+            ),
+            None => self
+                .state
+                .finish(&inputs, self.binding.record(), initial_ns, final_ns),
+        }?;
         Ok(CompletedSession {
             binding: self.binding,
             state,

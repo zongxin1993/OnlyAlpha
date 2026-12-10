@@ -12,6 +12,8 @@
 
 Spot 规则捕获由公开 REST 与离线归一化消费同一组响应。USD-M 归一化消费交易所及 Funding 两份公开响应和调用方提供的两份账户/杠杆响应。Crypto 市场插件消费独立的规则资源，历史资源保留原始内容、权威身份及覆盖区间。
 
+币安回测采用 Binance 官方接口原件、官方归档或 OnlyAlpha 直连 Binance 留存的原始报文。受控回放显式传入模拟时钟与规则。正式历史回放由已核验的规则有效区间、仓位截点和当时可见性证据约束。
+
 ## 公开接口
 
 [组件装配入口](src/component_installation.rs) 接收执行、Lookup 核验、Reference 核验三个组件的字节和各自预期 SHA-256，以及冻结的安装配置与资源预算。执行会话使用安装时批准的路由；Lookup 核验器从请求及原始响应重建结果，Reference 核验器从捕获原件重建资源。
@@ -34,8 +36,8 @@ USD-M 杠杆档按协议逐字段接纳 JSON number 或既有十进制字符串�
 - [`reference_store`](src/reference_store.rs) 在调用方提供的私有根中分别原子发布 Spot 捕获及语义资源。原响应按字节保存，清单与语义文件使用紧凑 UTF-8。publish_spot 的返回值包含首份清单 SHA，调用方独立保存后用于重读和再发布。调用方也可从首次捕获预先计算并保存清单 SHA，用于首写中断后的重试。已有语义资源须提供可信摘要，缺失资源只按该摘要绑定的原内容恢复。
 - [USD-M 历史组件](component/src/history.rs) 提供 Contract、MARK、INDEX 的 1m 历史和 Funding 原页查询。MARK 使用 `symbol`，INDEX 使用 `pair`。[`usdm_reference_history`](src/usdm_reference_history.rs) 将目录绑定下的原始页逐分钟校验并生成收盘参考价，游标推进到显式窗口末端后才能完成。另提供 exchangeInfo/fundingInfo 公共规则输入。
 - [`usdm_contract_history::replay_bars`](src/usdm_contract_history.rs) 从冻结原件读取一段连续的 USD-M 1 分钟合约 K 线。调用方提供独立固定的捕获摘要和规范线性永续标的。入口核对原文 SHA-256、端点、价格类型、标的、数据版本及开盘时间窗口，逐行校验完整时间网格并返回闭合 BAR。覆盖不完整或与捕获绑定不符时拒绝返回数据。
-- [`usdm_archive::UsdmMinuteArchive`](src/usdm_archive.rs) 读取已解压的 BTCUSDT USD-M 1m 日归档。宿主从独立清单提供价种、UTC 日期及原 CSV 摘要。`open` 核对整份原文件、表头、分钟顺序和价格形状。`bars` 只从 Contract 归档生成闭合 Bar。`reference_rows` 只从 MARK 或 INDEX 归档生成回测切片，保留原始 CSV 行和摘要。归档参考价采用 `ARCHIVE_REFERENCE_SOURCE`，其 `ts_init` 按闭合时间加显式的模拟延迟计算。该时间用于离线回放，实际归档取得时间由宿主在原件证据中记录。错误标的、摘要不符、跨日窗口和不完整网格均拒绝处理。`funding_sim_reference_rows` 以 `BINANCE_USDM_FUNDING_SIM_REPLAY` 生成普通 MARK 和 INDEX，`mark_open` 读取 MARK 原行的开盘价以供独立对账。
-- [`usdm_funding_replay`](src/usdm_funding_replay.rs) 对留存的 Tardis gzip 原件有界解压。`TardisFundingObservation::parse` 接受含 UTC 采集前缀的完整原行，保留纳秒精度与原费率和标记价字符串。`source_row` 只接受对齐分钟的资金费经济时间，按宿主冻结的数据版本和模拟可见时间生成同来源的结算 MARK 与资金费事实，保存完整原行、独立原行摘要及配对证据。采集时间按原件记录，资金费规则和可见时间由离线场景提供。
+- [`usdm_archive::UsdmMinuteArchive`](src/usdm_archive.rs) 读取已解压的 BTCUSDT USD-M 1m 日归档。宿主从独立清单提供价种、UTC 日期及原 CSV 摘要。`open` 核对整份原文件、表头、分钟顺序和价格形状。`bars` 只从 Contract 归档生成闭合 Bar。`reference_rows` 只从 MARK 或 INDEX 归档生成回测切片，保留原始 CSV 行和摘要。归档参考价采用 `ARCHIVE_REFERENCE_SOURCE`，其 `ts_init` 按闭合时间加显式的模拟延迟计算。实际归档取得时间由宿主在原件证据中记录。入口拒绝错误标的、摘要不符、跨日窗口和不完整网格。`funding_sim_reference_rows` 为官方结算受控回放生成普通 MARK 和 INDEX，`mark_open` 读取 MARK 原行的开盘价以供独立对账。
+- [`usdm_funding_replay::OfficialFundingHistory`](src/usdm_funding_replay.rs) 读取币安 USD-M 资金费历史响应。`open` 核对预先固定的原页 SHA-256、标的、时点顺序及同一记录的费率与 MARK。`source_row` 接受整分钟经济时点和明确的模拟可见时间。`controlled_source_row` 接受 `FundingTiming`，按精确毫秒选原行，保留名义槽、仓位截点和纳秒观察时间，并把可见时间向上投影到可表达的微秒。两者派生同源结算 MARK 与资金费，绑定原页摘要和行位置。同一记录在不同观察时点生成不同事实身份。调用方负责核对请求和覆盖，历史可见性及结算资格须另有实际证据。
 - [`usdm_facts`](src/usdm_facts.rs) 提供 USD-M contract Bar、MARK/INDEX 参考事实及同一资金费时点的 mark/rate 配对。`Context` 显式传入证券、数据集版本、来源序列及实际到达时间。配对事实共用来源摘要及证据 ID，按 Domain 的稳定顺序先 mark 后 rate。
 
 Funding 来源摘要由 `onlyalpha.binance.funding-source.v2`、一个 NUL 字节和完整服务商记录的紧凑 UTF-8 JSON 依次计算 SHA-256。对象键递归排序，数组顺序及扩展字段保留，数字使用精确编码。例如 `1e0` 和 `1e+0` 编码相同，`1`、`1.0`、`1e+0` 各有独立的编码。`provider_evidence_id` 是 `BINANCE-USDM-FUNDING-` 加上该小写十六进制摘要。`source_cut_row` 同时保留原文，并直接对收到的原始行字节计算 `raw_sha256`。
@@ -59,6 +61,8 @@ Spot 正式 Bar 流在单一操作中串行读取行情、确认原件并交付 
 离线回测可使用 2024 年 1 月官方 BTCUSDT Spot 1m 归档。将 ZIP 保存在仓库外，用 `shasum -a 256` 对照清单校验 ZIP，解压后以清单的 `content_sha256`、`minimum_timestamp_ms` 和 `record_count` 调用 `SpotMinuteArchive::open`。以毫秒传入 `bars` 的窗口边界，窗口范围应包含策略所需的预热记录。[官方 ZIP](https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2024-01.zip)、[归档清单](../../test-data/binance/public_archive_certification/source-manifest.json)
 
 回测装配需要单标的 exchangeInfo 原始响应、实际采集 UTC 时刻和预期的 Crypto 组件摘要。它先验证归档和组件，再将原始规则交给市场组件。[回测示例](../../examples/backtest/README.md)
+
+币安官方原件驱动的资金费受控回放与整日历史资格均通过 `python3 scripts/func_test.py --area backtest-input` 验证，各自报告证据与结果。归档准备方式及失败条件见[测试规范](../../docs/testing.md#功能测试与专项验证)。
 
 [USD-M 组装测试](tests/usdm_assembled_runtime.rs) 使用原生 Crypto 规则、Virtual Broker 场所调度与内存 Runtime 会话。测试的开发依赖包括 onlyalpha-broker、onlyalpha-broker-virtual、onlyalpha-runtime。Virtual Broker 按自身报价资金容量决定接单与排程；资金 100000 时原订单条件成立，资金 20 时场所会因 120 名义拒单。Runtime 独立验证初始保证金 12，依据真实终态释放原预留。永续权益与 Funding 由 Runtime 会话按真实经济输入解算。
 

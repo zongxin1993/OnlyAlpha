@@ -48,16 +48,26 @@ impl PerpetualBacktestRequest<'_> {
         terminal_at: i64,
         clock_steps: &[u64],
     ) -> String {
-        hash(&json!([
+        let binding = json!([
             "LINEAR_PERPETUAL_REPLAY_V1",
             MemoryBacktestVenue::input_fingerprint(replay.panel(), &replay.inputs, terminal_at),
             clock_steps
-        ]))
+        ]);
+        match replay.report_window {
+            Some(window) => hash(&json!([
+                "LINEAR_PERPETUAL_REPORT_WINDOW_V1",
+                binding,
+                window
+            ])),
+            None => hash(&binding),
+        }
     }
 }
 
 /// 持有已核验策略、冻结输入及执行端口的有限永续回测任务。
 pub struct PerpetualBacktestTask<'a> {
+    initial_at: Option<i64>,
+    terminal_at: i64,
     task: TradingTask<
         VirtualEvents<FrozenReplay<'a>>,
         PerpetualStrategy<'a>,
@@ -93,7 +103,12 @@ impl PerpetualBacktestTask<'_> {
         let (_, _, _, execution) = self.task.into_parts();
         let (owner, venue) = execution.into_parts();
         let venue = venue.finish()?;
-        Ok((owner.finish()?, venue))
+        let completed = owner.finish_with_broker_source(
+            Some(venue.source_fingerprint()),
+            self.initial_at,
+            Some(self.terminal_at),
+        )?;
+        Ok((completed, venue))
     }
 }
 
@@ -210,6 +225,8 @@ impl OnlyAlphaRuntime {
             request.configuration,
             request.clock_steps,
             boundary(u64::try_from(request.replay.initial_ns))?,
+            boundary(u64::try_from(request.replay.start_ns))?,
+            boundary(u64::try_from(request.replay.end_ns))?,
             boundary(u64::try_from(request.terminal_at))?,
         )?);
         let session = Session::new(request.configuration, request.binding)?;
@@ -224,10 +241,20 @@ impl OnlyAlphaRuntime {
             PerpetualStrategy { callback, panel },
             execution,
         )?;
-        Ok(PerpetualBacktestTask { task })
+        Ok(PerpetualBacktestTask {
+            initial_at: request.replay.report_window.map(|[start, _]| start),
+            task,
+            terminal_at: request.terminal_at,
+        })
     }
 }
 
 #[cfg(test)]
 #[path = "../../tests/perpetual_backtest.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{
+    perpetual_fixture_registry, run_funding_candidate_regressions,
+    same_nanosecond_mark_and_bar_fill_keep_the_original_runtime_order,
+};

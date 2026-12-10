@@ -7,6 +7,8 @@
 
 > **部分替代：** [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 替代本文“因子与策略”一节的受限 Python 编写接口及隔离执行安排，改为声明式因子表达式及其类型化算子 DAG（`FactorExpr`／`TargetExpr`）与声明式／WASM 策略模块。保留 `packages/` 目录、Agent 经正式 API 工作、`crates/operators` 与 `crates/indicators` 纯 Rust 无 Python 接口、PostgreSQL 草稿与不可变版本，以及本文其余决定。
 > [ADR 0154](0154-declarative-indicator-factors.md) 将独立指标库的目录安排替代为声明式指标因子。
+>
+> [ADR 0157](0157-rust-backend-root-layout.md) 更新 Backend 目录和 Cargo 根包。下文 `packages/` 布局记录旧产品状态。Agent 经正式 API 工作及其权限边界继续适用。
 
 ## 工程目录和 Agent
 

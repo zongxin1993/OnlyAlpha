@@ -144,7 +144,9 @@ Prepared retains one immutable complete canonical byte body with headers derived
 
 ADMIT payload 3 保存订单、规范请求和策略指纹。限价乘数量乘合约乘数确定名义敞口。交易现金本金为零，Fee 的现金预算和 Margin 的保证金预留分别由对应所有者消费。SUBMISSION 的 UNKNOWN 继续观察原操作。ACCEPT、FILL、TERMINAL payload 2 保留 Broker 原始记录、语义身份与内容指纹。Execution 调用 Broker 的 Fact 解码，并核对实际 scope、Order 和场所单。真实 MAKER 或 TAKER 选择费用分项，Fee 根据原绑定、成交与累计计费基础计算实际增量。Terminal 事实释放原订单剩余预留。
 
-MARK 保留完整 Domain 标记价。Position 依据仓位方向和原价成本计算未实现盈亏。Account 与 Ledger 将该盈亏计入权益，Margin 以 Mark 更新维护要求。FUNDING 按 `mark_fact_id` 引用已应用的同边界 MARK。若该边界价晚到，且更新的 MARK 已用于估值，FUNDING 可以附上完整的 `mark_fact`。两条原始事实都必须已可见，并与同一冻结源切片的原文相等。迟到价格用于计算该笔资金费，当前估值和维持保证金仍取较新 MARK。两种事实必须匹配标的、数据版本、原始来源、提供方证据、来源序列和经济时刻。资金费按截点的负净张数乘合约乘数、Mark 与费率，并以结算币 HALF_EVEN 舍入。Account 记录 ECONOMIC/FUNDING，Ledger 记录内部 FUNDING，同一原资金费事实及边界只能结算一次。
+普通 MARK、INDEX 以 `ts_event` 归属经济槽，以 `ts_init` 按冻结来源交付。每个修订保留来源正文、原槽和独立事实身份，按连续修订号推进。当前槽的 MARK 修订从首次可见起更新观察值，价格的经济时点须覆盖最近一次仓位更新才可用于估值。旧槽修订只进入观察轨迹。INDEX 进入回放事实并供复核，估值和维护保证金继续使用 MARK。冷读从冻结来源核对回放区间内应交付的修订和 INDEX，缺失或时点不符时拒绝完成结果。
+
+MARK 保留完整 Domain 标记价。Position 依据仓位方向和原价成本计算未实现盈亏。Account 与 Ledger 将该盈亏计入权益，Margin 以 Mark 更新维护要求。FUNDING 按 `mark_fact_id` 引用已应用的同边界 MARK。若该边界价晚到，且更新的 MARK 已用于估值，FUNDING 可以附上完整的 `mark_fact`。两条事实都必须已可见，且必须与同一冻结源切片的同一原行中派生的事实完全一致。迟到价格用于计算该笔资金费，当前估值和维持保证金仍取较新 MARK。两种事实必须匹配标的、数据版本、原始来源、提供方证据、来源序列和经济时刻。资金费按截点的负净张数乘合约乘数、Mark 与费率，并以结算币 HALF_EVEN 舍入。Account 记录 ECONOMIC/FUNDING，Ledger 记录内部 FUNDING，同一原资金费事实及边界只能结算一次。
 
 配置 3 顶层可指定整数 margin_observation_capacity（1 至 512，缺省 512）。原配置内容进入 Runtime 绑定，解析后的额度写入 Margin schema 2 checkpoint。维护观测额度用完后拒绝新风险；第一次需要新维护额但无法取得证明时，Account 保存此前完整事务的最后确认金额、时间和来源，当前维护额和比率返回空值。原始 Mark 可携带独立于委托 tick 的 Domain 价格精度，继续估值并与 Funding 配对。已准入委托的成交、终态和抵押释放继续进入同一持久事务。
 
@@ -165,6 +167,8 @@ Funding 的经济边界筛选与签发时的完整成交 lineage 是两条关系
 显式永续的 Position TRADE 以完整规范输入（配置、上游 cause、处理时刻及含经济时刻、价格、数量和关联的原交易投影）计算成交证据。Account、Ledger 只从真实 Position 已应用的该笔交易取得这份证据，并在各自 TRADE 中持久化；恢复按原 TRADE 的身份与关联重新取证。三个 owner 独立核对原输入证据。不同经济时刻的两条真实交易历史即使最终分配相同，也不能互用 FundingEffect。
 
 资金费事务保留原来源绑定、首个闭合步序号、原步摘要和可见经济时钟。结算后新的 ADMIT 必须晚于该经济边界。已准入订单在场所时钟追平成交准入时刻后可正常派发，未知结果继续按原命令观察。
+
+线性永续受控回放可在原市场切片中冻结资金费的名义槽、精确结算毫秒、仓位截点、纳秒观察时刻与规则版本。名义槽决定应结算区间和唯一性，Broker 用原成交顺序证明包含整个截点毫秒的闭合前缀。Runtime 在原始观察时刻或之后处理，微秒表示向未来取整。该结算 MARK 只用于资金费。入账和检查点恢复按同一冻结切片、截点及原成交计算。适用历史日程、账户资格截点和同毫秒顺序仍需从历史证据取得。
 
 配置 3 的 FundingDraft 只表达经济计算值和来源候选。被动行的 ProjectionData::transcript 返回 TranscriptDraft，提供可比较的来源、统计和明细。原 Run 在持久 Ready 前缀上确认封存与结果身份。通用 coordinate、recover、投影安装与 Ready 查询遇到 Funding 或已含 Funding 的前缀时要求原持久化 owner。Runtime 从实际 Run、冻结市场来源和原场所/协议两条历史准备，按同一目的前驱提交，且在自己的持锁介质上确认六组投影和 Ready。
 

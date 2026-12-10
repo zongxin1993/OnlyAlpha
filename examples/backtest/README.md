@@ -61,15 +61,7 @@ cargo run --locked --offline -p onlyalpha-backtest-example --bin usdm_perpetual 
 
 ### Binance USD-M 单次资金费模拟
 
-用 `--funding-sim-archive-dir` 指向一次留存采集的根目录。目录应包含 `spot`、`contract`、`mark`、`index` 各自的校验文件、ZIP、解压 CSV 和取回记录，以及 `tardis-target` 的 gzip 响应、解码原行和取回记录。
-
-```bash
-cargo run --locked --offline -p onlyalpha-backtest-example --bin usdm_perpetual -- --funding-sim-archive-dir target/binance-replay-funding-2026-12-01/acquisition-20261209T063849.853990Z
-```
-
-例程校验 2026-12-01 同日归档，并使用 Tardis 原行中的标记价和费率回放 08:00 UTC 的单次结算。结算配对按模拟时钟于 08:00:20 可见，08:00:21 推进后入账。Tardis 的实际采集时间为 08:05:00.0209327 UTC。独立对账预期为 0.002 BTC 多仓扣款 0.01150301 USDT，并检查重复推进与错误输入。[冻结模拟规则](../../test-data/crypto-backtest/usdm-funding-sim-rules-v1.json) · [运行配置](../../test-data/crypto-backtest/usdm-funding-sim-configuration-v1.json)
-
-市场和账户模拟规则覆盖 `[07:54:00, 08:01:00) UTC`，费表日序从此模拟交易日开始。高保真历史回放仍需证明当时实际生效的交易所规则和数据的实际可见时间。
+单次资金费的两项受控金样由 Binance 数据插件的正式集成测试维护。输入为币安官方结算正文以及显式冻结的模拟时钟和规则。测试入口与目标日原件准备见[测试规范](../../docs/testing.md#功能测试与专项验证)。
 
 ## 组合策略装配
 
