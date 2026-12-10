@@ -202,7 +202,7 @@ Examples of current reference domains include:
 | Factor analysis / Research evidence | Alphalens-family tools, AlphaPurify, factor quality-control projects |
 | Large candidate evaluation | vectorbt, KunQuant-style shared graph execution |
 | Portfolio / risk research | skfolio, Riskfolio-Lib, Macrosynergy |
-| Market-data replay / Tick protocols | Tardis, TqSdk and venue-native specifications |
+| Market-data replay / Tick protocols | Venue-native specifications and TqSdk |
 | Calendars / sessions | exchange_calendars and market-specific reference data |
 | Research integrity | PIT / look-ahead / information-state / null-control / multiple-testing projects, Macrosynergy, QF-Lib |
 | Product/Web comparison | ZVT, QuantMind and other API-first quant workspaces |

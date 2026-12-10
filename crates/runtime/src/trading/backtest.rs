@@ -36,6 +36,11 @@ pub(crate) use next_open::NextOpenModel;
 pub use next_open::NextOpenPolicy;
 pub use onlyalpha_execution::Error;
 pub use perpetual::{PerpetualBacktestRequest, PerpetualBacktestTask};
+#[cfg(test)]
+pub(crate) use perpetual::{
+    perpetual_fixture_registry, run_funding_candidate_regressions,
+    same_nanosecond_mark_and_bar_fill_keep_the_original_runtime_order,
+};
 pub use position_cycles::{
     VerifiedBacktestCycleClose, VerifiedBacktestCycleFill, VerifiedBacktestPositionCycles,
 };
@@ -97,6 +102,20 @@ fn err(s: &str) -> Error {
 }
 fn hash(v: &Value) -> String {
     onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(v))
+}
+pub(super) fn virtual_input_fingerprint(
+    snapshot: &str,
+    content: &str,
+    terminal_at: i64,
+    inputs: &Inputs,
+) -> String {
+    hash(&serde_json::json!([
+        "BACKTEST_VIRTUAL_MARKET_V1",
+        snapshot,
+        content,
+        inputs.fingerprint(),
+        terminal_at
+    ]))
 }
 fn boundary<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> Result<T> {
     r.map_err(|e| err(&e.to_string()))

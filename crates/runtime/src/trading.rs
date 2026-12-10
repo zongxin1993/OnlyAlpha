@@ -456,6 +456,10 @@ pub trait StrategyPort {
 /// 同一份意图重复提交时按事实身份幂等，不得产生第二笔外部成交。
 pub trait ExecutionPort {
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState>;
+    /// A known unavailable account blocks a decision at this input while observations continue.
+    fn strategy_account(&self, at: &OnlyTimestamp) -> Result<Option<ReadonlyAccountState>> {
+        self.account(at).map(Some)
+    }
     fn instrument_open_orders(
         &self,
         _: &OnlyTimestamp,
@@ -621,6 +625,7 @@ pub struct BarOutcome {
     values: Vec<Vec<Cell>>,
     intents: Vec<StrategyDecision>,
     facts: Vec<Value>,
+    decision_block: Option<&'static str>,
     portfolio: Option<PortfolioObservation>,
 }
 
@@ -640,6 +645,10 @@ impl BarOutcome {
 
     pub fn facts(&self) -> &[Value] {
         &self.facts
+    }
+
+    pub fn decision_block(&self) -> Option<&'static str> {
+        self.decision_block
     }
 
     pub fn portfolio(&self) -> Option<&PortfolioObservation> {
@@ -935,6 +944,7 @@ impl TradingEngine {
         }
 
         let mut intents = Vec::new();
+        let mut decision_block = None;
         let mut portfolio = None;
         let mut facts = execution.prior_admission_facts();
         if let Some((binding, universe)) = &self.portfolio {
@@ -1001,22 +1011,25 @@ impl TradingEngine {
             if strategy.portfolio_callback().is_some() {
                 return Err(error("TRADING_PORTFOLIO_BINDING"));
             }
-            let account = execution.account(bar.timestamp())?;
-            for (index, instrument) in self.instruments.iter().enumerate() {
-                let bindings = self.named_values(&values[index])?;
-                let orders = || execution.instrument_open_orders(bar.timestamp(), instrument);
-                for intent in
-                    strategy.decide_with_orders(instrument, &bindings, &account, &orders)?
-                {
-                    if intent.instrument() != instrument {
-                        return Err(error("TRADING_INTENT_INSTRUMENT_MISMATCH"));
+            if let Some(account) = execution.strategy_account(bar.timestamp())? {
+                for (index, instrument) in self.instruments.iter().enumerate() {
+                    let bindings = self.named_values(&values[index])?;
+                    let orders = || execution.instrument_open_orders(bar.timestamp(), instrument);
+                    for intent in
+                        strategy.decide_with_orders(instrument, &bindings, &account, &orders)?
+                    {
+                        if intent.instrument() != instrument {
+                            return Err(error("TRADING_INTENT_INSTRUMENT_MISMATCH"));
+                        }
+                        intents.push(StrategyDecision {
+                            instrument: instrument.clone(),
+                            intent,
+                            portfolio: None,
+                        });
                     }
-                    intents.push(StrategyDecision {
-                        instrument: instrument.clone(),
-                        intent,
-                        portfolio: None,
-                    });
                 }
+            } else {
+                decision_block = Some("TRADING_STRATEGY_ACCOUNT_UNAVAILABLE");
             }
         }
         Ok(PreparedBar {
@@ -1027,6 +1040,7 @@ impl TradingEngine {
                 values,
                 intents,
                 facts,
+                decision_block,
                 portfolio,
             },
             next_intent: 0,

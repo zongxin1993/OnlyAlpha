@@ -22,6 +22,8 @@ PipelineProgram / SourceProgram / ClusterProgram 定义配置；MarketDataPipeli
 
 [`finite_input::Axis`](src/finite_input.rs) 统一有限闭合 Bar 输入的半开区间、计数和逐行连续轴检查，供 Research 与回测共享；该值不证明来源、内容或权限。
 
+[`observations::FrozenMarketObservations`](src/observations.rs) 以可信冻结摘要读取规范闭合 Bar，按完整 Bar 类型和有限经济槽检查初版及连续修订。`latest_at` 读取截点前最后已知版本，`original_bars_through` 向 Runtime 交付最初闭合 Bar 的完整可见前缀。供应商原件核验和来源准入由装配方完成。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
@@ -29,6 +31,8 @@ pub use model::*;
 pub use pipeline::*;
 pub use onlyalpha_market_data_construction as construction;
 pub mod delivery;
+pub mod finite_input;
+pub mod observations;
 pub mod state;
 ```
 

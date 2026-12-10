@@ -251,7 +251,7 @@ impl VirtualBroker {
     // 绑定宿主独占候选，失败后只能从原介质重开；无需复制历史输入和事实来回滚候选。
     fn apply_bound_input(&mut self, input: &Value) -> Result<(), Error> {
         match input[0].as_str() {
-            Some("CLOCK") => self.state.advance(
+            Some("CLOCK" | "DRAIN") => self.state.advance(
                 &self.config,
                 input[1].as_i64().ok_or_else(|| err("VIRTUAL_CLOCK"))?,
             ),
@@ -387,6 +387,10 @@ impl VirtualBroker {
         match input[0].as_str() {
             Some("CLOCK") => {
                 self.advance(input[1].as_i64().ok_or_else(|| err("VIRTUAL_CLOCK"))?)?
+            }
+            Some("DRAIN") => {
+                let at = input[1].as_i64().ok_or_else(|| err("VIRTUAL_CLOCK"))?;
+                self.update(input.clone(), |state, config| state.advance(config, at))?;
             }
             Some("OPEN") => {
                 let (seq, at, instrument, price) = decode_open(input)?;

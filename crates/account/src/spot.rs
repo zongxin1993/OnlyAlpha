@@ -1,4 +1,4 @@
-use crate::model::{Decimal, Error, boolean, err, formatted, id, nonnegative, row};
+use crate::model::{Decimal, Error, analytical, boolean, err, formatted, id, nonnegative, row};
 use bigdecimal::Zero;
 use onlyalpha_domain::{base::OnlyDomainModel, value::OnlyCurrency};
 use serde_json::{Value, json};
@@ -48,6 +48,7 @@ pub(crate) struct SpotBalances {
     balances: BTreeMap<String, Amount>,
     charges: BTreeMap<String, Decimal>,
     reservations: BTreeMap<String, Reservation>,
+    valuation_rates: Option<BTreeMap<String, Decimal>>,
 }
 
 fn amounts(values: &Value, positive: bool) -> Result<BTreeMap<String, Amount>, Error> {
@@ -74,6 +75,23 @@ fn amounts(values: &Value, positive: bool) -> Result<BTreeMap<String, Amount>, E
 
 pub(crate) fn normalize_payload(op: &str, record: &Value) -> Result<Value, Error> {
     let mut result = record.clone();
+    if op == "SPOT_VALUATION" {
+        row(record, &["rates"])?;
+        if record["rates"].is_null() {
+            return Ok(result);
+        }
+        let rates = record["rates"]
+            .as_object()
+            .filter(|rates| rates.len() <= 64)
+            .ok_or_else(|| err("ACCOUNT_SPOT_VALUATION"))?;
+        for (code, value) in rates {
+            id(&json!(code))?;
+            if analytical(value)? <= Decimal::zero() {
+                return Err(err("ACCOUNT_SPOT_VALUATION"));
+            }
+        }
+        return Ok(result);
+    }
     match op {
         "SPOT_RESERVE" => {
             row(record, &["order", "principal", "fees"])?;
@@ -150,6 +168,7 @@ impl SpotBalances {
             balances,
             charges: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            valuation_rates: Some(BTreeMap::new()),
         })
     }
 
@@ -207,6 +226,27 @@ impl SpotBalances {
     }
 
     pub(crate) fn apply(&mut self, op: &str, record: &Value) -> Result<(), Error> {
+        if op == "SPOT_VALUATION" {
+            if record["rates"].is_null() {
+                self.valuation_rates = None;
+                return Ok(());
+            }
+            let rates = record["rates"]
+                .as_object()
+                .ok_or_else(|| err("ACCOUNT_SPOT_VALUATION"))?;
+            self.valuation_rates = Some(
+                rates
+                    .iter()
+                    .map(|(code, rate)| {
+                        if code == &self.reporting_currency || !self.balances.contains_key(code) {
+                            return Err(err("ACCOUNT_SPOT_VALUATION_CURRENCY"));
+                        }
+                        Ok((code.clone(), analytical(rate)?))
+                    })
+                    .collect::<Result<_, _>>()?,
+            );
+            return Ok(());
+        }
         let order = id(&record["order"])?;
         match op {
             "SPOT_RESERVE" => {
@@ -290,6 +330,7 @@ impl SpotBalances {
             .get_mut(credit.currency.code())
             .expect("checked currency")
             .value += credit.value - credit_fee;
+        self.valuation_rates = Some(BTreeMap::new());
         Ok(())
     }
 
@@ -315,22 +356,31 @@ impl SpotBalances {
         snapshot["withdrawable"] = reporting["available"].clone();
         snapshot["available_margin"] = Value::Null;
         snapshot["realized_pnl"] = Value::Null;
-        let unavailable = self
-            .balances
-            .iter()
-            .any(|(code, amount)| *code != self.reporting_currency && !amount.value.is_zero());
-        snapshot["valuation_status"] = json!(if unavailable {
-            "UNAVAILABLE"
-        } else {
-            "CURRENT"
+        let converted = self.valuation_rates.as_ref().and_then(|rates| {
+            self.balances
+                .iter()
+                .filter(|(code, amount)| {
+                    *code != &self.reporting_currency && !amount.value.is_zero()
+                })
+                .try_fold(Decimal::zero(), |sum, (code, amount)| {
+                    rates.get(code).map(|rate| sum + &amount.value * rate)
+                })
         });
-        snapshot["equity"] = if unavailable {
-            Value::Null
+        snapshot["valuation_status"] = json!(if converted.is_some() {
+            "CURRENT"
         } else {
-            reporting["total"].clone()
-        };
-        if unavailable {
-            snapshot["market_value"] = Value::Null;
+            "UNAVAILABLE"
+        });
+        let reporting = &self.balances[&self.reporting_currency];
+        let precision = reporting.currency.precision();
+        snapshot["equity"] = json!(
+            converted
+                .as_ref()
+                .map(|value| formatted(&(&reporting.value + value), precision))
+        );
+        snapshot["market_value"] =
+            json!(converted.as_ref().map(|value| formatted(value, precision)));
+        if converted.is_none() || converted.as_ref().is_some_and(|value| !value.is_zero()) {
             snapshot["unrealized_pnl"] = Value::Null;
         }
         if fees.keys().any(|asset| *asset != self.reporting_currency) {

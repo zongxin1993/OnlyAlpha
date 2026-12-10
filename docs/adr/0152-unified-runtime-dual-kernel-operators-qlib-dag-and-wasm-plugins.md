@@ -11,6 +11,8 @@
 
 > **承载安排部分替代：** [ADR 0155](0155-unified-json-schema-and-wasm-plugin-host.md) 将券商、数据源改为由 wasm-host 承载的 I/O WASM，替代 §2.5 和阶段 4 的独立子进程要求。纯计算 world 的零导入要求保留，I/O world 采用显式授权的宿主能力；目标接受不代表插件迁移已经完成。
 
+> **Backend 目录更新：** [ADR 0157](0157-rust-backend-root-layout.md) 将产品宿主放在根 Rust `src/`。下文 `packages/backend` 记录旧目录，统一 Runtime 门面、依赖方向与 Backend 装配边界继续适用。
+
 ---
 
 ## 1. 背景与动因

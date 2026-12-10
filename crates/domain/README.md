@@ -18,7 +18,13 @@
 
 `OnlyStaticLimitRules::read_compiled_policy` 从同一市场编译正文提取限价规则、经济参数、编译时点和 UTC 日历属性。正文采用紧凑 UTF-8、包含整数 `compiled_policy_version: 2`，并通过原字节 SHA-256 校验。共用入口限制正文为 1 MiB，规则编译者可复用 `market_rules` 的版本和编解码预算常量。`normalize_economics` 对实际配置的同一投影做规范化比较。投影覆盖标的、产品身份、合约类型、账户模式、结算币、乘数、完整保证金曲线和 Funding schedule，保留原 schedule 语义版本。
 
-[`market_rules::OnlyStaticLimitRules`](src/market_rules.rs) 从市场编译生产者的原正文及原策略指纹推导完整静态约束，保留公共与账户覆盖交集、编译时点和完整内容身份，针对实际价格、数量与经济时点验证。[`market_source::OnlyMarketSourceCut`](src/market_source.rs) 读取运行配置绑定摘要的冻结原始切片，校验有界原文、规范事实和唯一身份。`read_record` 由已经持有记录的调用方使用，仍须提供实际来源绑定的摘要。编译规则的 `read_compiled_policy` 从同一份原始正文提取限价规则、经济条款和日历属性。
+[`market_rules::OnlyStaticLimitRules`](src/market_rules.rs) 从市场编译生产者的原正文及原策略指纹推导完整静态约束，保留公共与账户覆盖交集、编译时点和完整内容身份，针对实际价格、数量与经济时点验证。[`market_source::OnlyMarketSourceCut`](src/market_source.rs) 读取运行配置绑定摘要的冻结原始切片，校验有界原文、规范事实和唯一身份。`read_record` 由已经持有记录的调用方使用，仍须提供实际来源绑定的摘要。`contains_same_row` 核对两条不同事实的完整内容及其在冻结切片中的原行归属。编译规则的 `read_compiled_policy` 从同一份原始正文提取限价规则、经济条款和日历属性。
+
+[`funding::FundingTiming`](src/funding.rs) 表达受控回放的名义结算槽、精确毫秒、仓位截点、原始纳秒观察时刻和规则版本。切片核对同一原行中的 MARK、费率及向未来投影的微秒时刻。`nominal_funding_slot` 核对冻结日程及版本，`FundingCutoff` 用完整原成交摘要判定截点同毫秒的先后。正式历史使用仍需要相应的交易所证据。
+
+[`funding::FundingReplay`](src/funding.rs) 读取独立冻结的报告样本半开区间和连续的日程生效分段。日程覆盖报告区间，并可为已留存的相邻结算提供规则。空日程表示暂停。[`OnlyMarketSourceCut::funding_observations`](src/market_source.rs) 对截至指定纳秒可见的每个原对先证成名义槽，核对适用周期、UTC 锚点和语义版本。同一来源、标的及精确结算时点只可映射到一槽。通过后按报告区间筛选，按观察纳秒和冻结行序排列。经济等价比较保留精确时间、截点及顺序、规则与数据版本和经济值。
+
+[`OnlyMarketSourceCut::reference_observations`](src/market_source.rs) 供 Runtime 和 Execution 从同一类型的已校验原切片读取普通 MARK、INDEX。调用方提供冻结的标的、来源和数据版本。显式修订按经济槽核对初版、连续修订号、原行摘要和严格递增的可见时间，返回原正文、规范事实及初版关联。未修订的旧 MARK 继续按原来源次序处理，已有资金费配对仍按各自的结算证据区分。
 
 numeric / value / base 提供精确数值和金融值；identifiers / enums / errors 定义身份与错误；time / ranges / calendar 处理时间和区间；instrument / catalog / venue / market 表达标的及行情；account / trading / market_rules / fee / execution 提供对应领域记录。公开路径见下方导出清单。
 
@@ -54,6 +60,7 @@ pub mod venue;
 pub mod instrument;
 pub mod catalog;
 pub mod market;
+pub mod funding;
 pub mod execution;
 ```
 

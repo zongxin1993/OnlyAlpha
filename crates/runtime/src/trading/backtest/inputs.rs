@@ -5,6 +5,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel, identifiers::OnlyInstrumentId, market::OnlyBar, time::OnlyTimestamp,
     value::OnlyPrice,
 };
+use onlyalpha_market_data::observations::FrozenMarketObservations;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +115,10 @@ impl MarketInput {
     }
     pub fn event_ns(&self) -> BigInt {
         OnlyTimestamp::from_datetime(*self.bar.ts_event()).to_unix_nanos()
+    }
+    /// First proved observation of the original closed bar.
+    pub fn visible_ns(&self) -> BigInt {
+        OnlyTimestamp::from_datetime(*self.bar.ts_init()).to_unix_nanos()
     }
     /// A causal opening view deliberately contains no high, low, close or volume.
     pub fn opening(&self) -> OpeningInput {
@@ -313,9 +318,55 @@ pub struct SingleInstrumentReplay {
     pub(super) initial_ns: i64,
     pub(super) start_ns: i64,
     pub(super) end_ns: i64,
+    pub(super) report_window: Option<[i64; 2]>,
 }
 
 impl SingleInstrumentReplay {
+    /// Assemble the declared report window from the original closed Bars in a verified cut.
+    /// Revisions remain queryable on the cut and cannot enter trading replay.
+    pub fn from_frozen_bars(
+        mut source: Source,
+        observations: &FrozenMarketObservations,
+        sample_start: &OnlyTimestamp,
+        sample_end: &OnlyTimestamp,
+        visible_through: &OnlyTimestamp,
+    ) -> Result<Self, Error> {
+        let bars = observations
+            .original_bars_through(visible_through)
+            .map_err(|_| err("CALLBACK_INPUT_VISIBILITY_ORDER"))?;
+        source.record["dataset_binding"] = json!(hash(&json!([
+            "FROZEN_BAR_OBSERVATIONS_V1",
+            source.record["dataset_binding"],
+            observations.fingerprint(),
+        ])));
+        Self::new_for_window(source, bars, sample_start, sample_end)
+    }
+
+    /// Assemble a replay whose report bounds come from the frozen run input.
+    /// The supplied bars must cover the declared window exactly, without warmup or gaps.
+    pub fn new_for_window(
+        source: Source,
+        bars: Vec<OnlyBar>,
+        sample_start: &OnlyTimestamp,
+        sample_end: &OnlyTimestamp,
+    ) -> Result<Self, Error> {
+        let end_ns =
+            i64::try_from(sample_end.unix_nanos()).map_err(|_| err("CALLBACK_INPUT_TIME"))?;
+        if sample_start >= sample_end
+            || bars
+                .windows(2)
+                .any(|pair| pair[0].bar_end() != pair[1].bar_start())
+        {
+            return Err(err("CALLBACK_SAMPLE_WINDOW"));
+        }
+        let mut replay = Self::new(source, bars, sample_start)?;
+        if replay.initial_ns != replay.start_ns || replay.end_ns != end_ns {
+            return Err(err("CALLBACK_SAMPLE_WINDOW"));
+        }
+        replay.report_window = Some([replay.start_ns, end_ns]);
+        Ok(replay)
+    }
+
     pub fn new(
         source: Source,
         bars: Vec<OnlyBar>,
@@ -334,16 +385,26 @@ impl SingleInstrumentReplay {
             .iter()
             .position(|bar| bar.bar_start() == &sample_start)
             .ok_or_else(|| err("CALLBACK_SAMPLE_START"))?;
-        if bars.iter().any(|bar| {
-            bar.instrument_id() != &instrument
-                || bar.bar_type().semantic() != semantic
-                || bar.ts_init() != bar.ts_event()
-        }) || bars
-            .windows(2)
-            .any(|pair| pair[0].bar_end() > pair[1].bar_start())
+        if bars
+            .iter()
+            .any(|bar| bar.instrument_id() != &instrument || bar.bar_type().semantic() != semantic)
+            || bars
+                .windows(2)
+                .any(|pair| pair[0].bar_end() > pair[1].bar_start())
         {
             return Err(err("CALLBACK_INPUT_BINDING"));
         }
+        if bars
+            .windows(2)
+            .any(|pair| pair[0].ts_init() >= pair[1].ts_init())
+        {
+            return Err(err("CALLBACK_INPUT_VISIBILITY_ORDER"));
+        }
+        let end_ns = i64::try_from(
+            OnlyTimestamp::from_datetime(*bars.last().expect("nonempty bars").ts_event())
+                .unix_nanos(),
+        )
+        .map_err(|_| err("CALLBACK_INPUT_TIME"))?;
         let snapshot = source.record["snapshot"]
             .as_str()
             .expect("validated snapshot");
@@ -354,7 +415,7 @@ impl SingleInstrumentReplay {
         let mut cohort = Cohort::new();
         let mut facts = Vec::with_capacity(bars.len());
         for (row, bar) in bars.into_iter().enumerate() {
-            axis.push(OnlyTimestamp::from_datetime(*bar.ts_event()));
+            axis.push(OnlyTimestamp::from_datetime(*bar.ts_init()));
             for (field, value) in [
                 ("open", bar.open().value()),
                 ("high", bar.high().value()),
@@ -369,8 +430,6 @@ impl SingleInstrumentReplay {
             }
             facts.push(MarketInput::new(source.id(), row as u64 + 1, version, bar)?);
         }
-        let end_ns = i64::try_from(axis.last().expect("nonempty axis").unix_nanos())
-            .map_err(|_| err("CALLBACK_INPUT_TIME"))?;
         let panel = ResearchPanel::new(snapshot, vec![(instrument, axis, cohort)], warmup)?;
         let inputs = Inputs::new(vec![source], facts)?;
         Ok(Self {
@@ -379,11 +438,17 @@ impl SingleInstrumentReplay {
             initial_ns,
             start_ns,
             end_ns,
+            report_window: None,
         })
     }
 
     pub fn panel(&self) -> &ResearchPanel {
         &self.panel
+    }
+
+    /// The same frozen inputs used to derive the research panel and venue binding.
+    pub fn inputs(&self) -> &Inputs {
+        &self.inputs
     }
 }
 

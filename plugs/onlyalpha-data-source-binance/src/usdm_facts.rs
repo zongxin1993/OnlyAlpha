@@ -143,14 +143,16 @@ pub fn funding_boundary(
         "BINANCE_USDM",
         FUNDING_FACT_DOMAIN,
         record_hash,
+        None,
     )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn replay_funding_boundary(
+pub(crate) fn controlled_funding_boundary(
     raw: &Value,
     c: &Context<'_>,
     record_hash: String,
+    observed_ns: u64,
 ) -> Result<(OnlyReferencePriceFact, OnlyFundingRateFact)> {
     let time = validate_funding_boundary(raw, c)?;
     build_funding_boundary(
@@ -158,8 +160,9 @@ pub(crate) fn replay_funding_boundary(
         c,
         time,
         crate::usdm_funding_replay::SOURCE,
-        b"onlyalpha.binance.tardis-funding-replay-fact.v1\0",
+        b"onlyalpha.binance.official-funding-controlled-fact.v1\0",
         record_hash,
+        Some(observed_ns),
     )
 }
 
@@ -187,18 +190,39 @@ fn build_funding_boundary(
     source: &str,
     fact_domain: &[u8],
     record_hash: String,
+    observed_ns: Option<u64>,
 ) -> Result<(OnlyReferencePriceFact, OnlyFundingRateFact)> {
-    let evidence = format!("BINANCE-USDM-FUNDING-{record_hash}");
-    let mark = OnlyReferencePriceFact::new(OnlyReferencePriceFactInput {
-        fact_id: identity(
+    let observation = observed_ns.map(|ns| {
+        let subject = format!("{record_hash}\x1f{ns}");
+        hash(
+            b"onlyalpha.binance.official-funding-controlled-observation.v1\0",
+            subject.as_bytes(),
+        )
+    });
+    let evidence = format!(
+        "BINANCE-USDM-FUNDING-{}",
+        observation.as_deref().unwrap_or(&record_hash)
+    );
+    let fact_id = |family, kind| {
+        let base = identity(
             fact_domain,
-            "FUNDING_MARK",
+            family,
             c.instrument_id,
-            "MARK",
+            kind,
             time,
             c.source_sequence,
             c.data_version,
-        ),
+        );
+        if let Some(observation) = &observation {
+            let subject = format!("{base}\x1f{observation}");
+            let digest = hash(fact_domain, subject.as_bytes());
+            format!("BINANCE-USDM-{family}-{digest}")
+        } else {
+            base
+        }
+    };
+    let mark = OnlyReferencePriceFact::new(OnlyReferencePriceFactInput {
+        fact_id: fact_id("FUNDING_MARK", "MARK"),
         instrument_id: c.instrument_id.clone(),
         kind: OnlyReferencePriceKind::Mark,
         value: price(&raw["markPrice"])?,
@@ -213,15 +237,7 @@ fn build_funding_boundary(
     })
     .map_err(|_| Error::Shape)?;
     let funding = OnlyFundingRateFact::new(OnlyFundingRateFactInput {
-        fact_id: identity(
-            fact_domain,
-            "FUNDING_RATE",
-            c.instrument_id,
-            "FUNDING",
-            time,
-            c.source_sequence,
-            c.data_version,
-        ),
+        fact_id: fact_id("FUNDING_RATE", "FUNDING"),
         instrument_id: c.instrument_id.clone(),
         rate: crate::spot_normalize::raw_decimal(&raw["fundingRate"], false)?,
         funding_time: time,

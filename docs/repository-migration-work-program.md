@@ -6,7 +6,7 @@ This is the construction sequence for [ADR 0142](adr/0142-library-product-bounda
 or second acceptance Authority. Use AGENTS.md for each in-context Task Contract and risk/impact selection. This document-only
 design does not move/delete code, release artifacts, reset data or activate execution. Constitution Impact: NO.
 
-本文保留原 Backend 合并、发行与 Python 清退的历史顺序。下文的产品子包、SDK、构建命令及整体验证入口对应旧开发树，当前主线已移除这些入口。现行组件归属见[仓库与产品架构](repository-product-architecture.md)，验证入口见[测试指南](testing.md)，后端重写待单独启动。
+本文保留原 Backend 合并、发行与 Python 清退的历史顺序。下文的产品子包、SDK、构建命令及整体验证入口对应旧开发树，当前主线已移除这些入口。现行组件归属见[仓库与产品架构](repository-product-architecture.md)。[ADR 0157](adr/0157-rust-backend-root-layout.md) 确定一期 Rust Backend 的根 `src/`、根 Cargo 包和功能测试归属。本期验证入口见[工程指南](../AGENTS.md#41-本地环境与验证入口)。
 
 ## Scope and order
 
@@ -169,6 +169,8 @@ at each step, or broaden the work to unrelated tools. This plan records construc
 The independent Agent migration was canceled by [ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md). Agent clients use the formal OnlyAlpha API.
 
 ## Root `src/` freeze and exit order
+
+> 本节记录旧 Python 源码的冻结与清退顺序。现行根 `src/` 仅用于重建 Rust Backend，目录决定见 [ADR 0157](adr/0157-rust-backend-root-layout.md)。
 
 The owner decision of 2026-10-29 freezes root `src/`, including uncommitted additions. Follow AGENTS.md §2 and the
 [owning architecture](repository-product-architecture.md#root-python-source-retirement): no new files/implementations/functionality

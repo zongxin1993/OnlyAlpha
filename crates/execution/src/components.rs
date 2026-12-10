@@ -169,6 +169,9 @@ impl Components {
             pc["schema_version"] = json!(2);
             let t = &config["perpetual"];
             pc["funding_rules"] = json!({"source_cut_sha256":t["source_cut_sha256"],"source":t["source"],"data_version":t["data_version"],"instrument":t["instrument"],"cluster":t["cluster"],"schedule":t["funding_schedule"],"market_binding":t["market_binding"],"revision":config["profiles"][t["cluster"].as_str().expect("validated")]["revision"]});
+            if let Some(replay) = t.get("funding_replay") {
+                pc["funding_rules"]["funding_replay"] = replay.clone();
+            }
         }
         let mut ac = base.clone();
         ac["gateway"] = config["gateway"].clone();
@@ -792,7 +795,11 @@ impl Components {
                         .as_object_mut()
                         .ok_or_else(|| err("EXECUTION_METADATA"))?
                         .remove("perpetual");
-                    crate::perpetual::validate_metadata(&self.config, &p["perpetual"])?;
+                    let market = self
+                        .perpetual_market
+                        .as_deref()
+                        .expect("validated perpetual market");
+                    crate::perpetual::validate_metadata(&self.config, market, &p["perpetual"])?;
                 }
                 row(
                     &shape,

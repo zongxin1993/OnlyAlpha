@@ -232,6 +232,28 @@ fn fact_inputs(result: &CompletedSession, before: u64) -> Vec<&Value> {
         .collect()
 }
 
+fn assert_index_change(
+    original: &CompletedSession,
+    alternate: &CompletedSession,
+    alternate_price: &str,
+) {
+    let (original_index, original_economics): (Vec<_>, Vec<_>) = fact_inputs(original, u64::MAX)
+        .into_iter()
+        .partition(|input| input["op"] == "INDEX");
+    let (alternate_index, alternate_economics): (Vec<_>, Vec<_>) = fact_inputs(alternate, u64::MAX)
+        .into_iter()
+        .partition(|input| input["op"] == "INDEX");
+    assert_eq!(original_economics, alternate_economics);
+    assert_eq!(original_index.len(), 1);
+    assert_eq!(alternate_index.len(), 1);
+    assert_eq!(original_index[0]["time"], alternate_index[0]["time"]);
+    assert_ne!(original_index[0], alternate_index[0]);
+    assert_eq!(
+        alternate_index[0]["payload"]["fact"]["value"]["value"],
+        alternate_price
+    );
+}
+
 fn account_values(result: &CompletedSession, before: u64) -> Vec<Value> {
     result.economic_result()["account_equity_timeline"]
         .as_array()
@@ -345,6 +367,60 @@ fn binance_usdm_frozen_history_uses_the_public_strategy_and_accounts_exactly() {
             .map(|f| f.record())
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn binance_usdm_ordinary_and_funding_marks_at_the_same_slot_follow_source_order() {
+    let visible = BOUNDARY + 1_000_000_000;
+    let mut rows = source_rows();
+    let paired = rows[2]["facts"][0].clone();
+    let rate = rows[2]["facts"][1].clone();
+    let row = history_row("MARK", BOUNDARY, visible, "60500.00");
+    let ordinary = row["facts"][0].clone();
+    assert_eq!(paired["ts_event"], ordinary["ts_event"]);
+    assert_eq!(paired["revision"], 1);
+    assert_eq!(ordinary["revision"], 0);
+    let pair_sequence = paired["source_sequence"].as_u64().unwrap();
+    assert!(pair_sequence < ordinary["source_sequence"].as_u64().unwrap());
+    rows.insert(2, row);
+    let revised_at = visible + 1_000_000_000;
+    let mut revision = history_row("MARK", BOUNDARY, revised_at, "60600.00");
+    revision["facts"][0]["revision"] = json!(1);
+    revision["facts"][0]["source_sequence"] = json!(pair_sequence - 1);
+    let revised = revision["facts"][0].clone();
+    rows.push(revision);
+    let result = usdm_fixture(bars(), rows).run();
+
+    let at_settlement: Vec<_> = result
+        .facts()
+        .iter()
+        .map(|fact| fact.input())
+        .filter(|input| input["time"] == visible)
+        .collect();
+    let [first, second, funding] = at_settlement.as_slice() else {
+        panic!("unexpected settlement-time inputs: {at_settlement:?}")
+    };
+    assert_eq!(first["op"], "MARK");
+    assert_eq!(first["payload"]["fact"], paired);
+    assert_eq!(second["op"], "MARK");
+    assert_eq!(second["payload"]["fact"], ordinary);
+    assert_eq!(funding["op"], "FUNDING");
+    assert_eq!(funding["payload"]["fact"], rate);
+    assert_eq!(funding["payload"]["mark_fact_id"], paired["fact_id"]);
+    let applied_revision = result
+        .facts()
+        .iter()
+        .map(|fact| fact.input())
+        .find(|input| input["payload"]["fact"] == revised)
+        .unwrap();
+    assert_eq!(applied_revision["time"], revised_at);
+    assert_eq!(
+        result.state()["execution"]["perpetual"]["latest_mark"],
+        revised["fact_id"]
+    );
+    let booked = account_at_operation(&result, "FUNDING", 0);
+    assert_eq!(booked["cash"], "99.92800000");
+    assert_eq!(booked["unrealized_pnl"], "1.00000000");
 }
 
 #[test]
@@ -473,10 +549,7 @@ fn binance_usdm_index_change_preserves_economics_but_is_bound_to_the_run() {
     let (original, original_decisions) = run_with_decisions(&original);
     let (alternate, alternate_decisions) = run_with_decisions(&alternate);
     assert_eq!(original_decisions, alternate_decisions);
-    assert_eq!(
-        fact_inputs(&original, u64::MAX),
-        fact_inputs(&alternate, u64::MAX)
-    );
+    assert_index_change(&original, &alternate, "57000.00");
     assert_eq!(
         account_values(&original, u64::MAX),
         account_values(&alternate, u64::MAX)
@@ -849,6 +922,178 @@ fn binance_usdm_archive_mark_applies_only_at_its_bound_simulated_visibility() {
 }
 
 #[test]
+fn binance_usdm_late_ordinary_revisions_preserve_the_active_mark_and_trades() {
+    let old_close = ARCHIVE_MARK_CLOSE - MINUTE;
+    let first_observed = ARCHIVE_MARK_CLOSE + ARCHIVE_SECOND + MICROSECOND;
+    let visible = ARCHIVE_MARK_CLOSE + 2 * ARCHIVE_SECOND;
+    let old_index = "1788249360000,78649.72847826,78649.74804348,78621.08478261,78624.38739130,0,1788249419999,0,60,0,0,0";
+    let mut original_rows = archive_rows(ARCHIVE_SECOND, ARCHIVE_INDEX);
+    let latest_mark = original_rows[2]["facts"][0]["fact_id"].clone();
+    let old_mark = original_rows[1]["raw"].as_str().unwrap().to_owned();
+    original_rows[1] = archive_reference_row("MARK", &old_mark, first_observed - old_close);
+    original_rows.push(archive_reference_row(
+        "INDEX",
+        old_index,
+        first_observed - old_close,
+    ));
+    let run = |rows| {
+        let fixture = archive_fixture(rows, ARCHIVE_TERMINAL, vec![]);
+        let mut market = Vec::new();
+        let result = fixture.run_observing(|_, outcome| {
+            if let EventOutcome::Market(bar) = outcome {
+                market.push((
+                    bar.timestamp().clone(),
+                    bar.values().to_vec(),
+                    bar.intents().to_vec(),
+                ));
+            }
+            Ok(())
+        });
+        assert_eq!(
+            result.state()["execution"]["perpetual"]["latest_mark"],
+            latest_mark
+        );
+        assert_eq!(
+            result.economic_result()["final_account"]["cash"],
+            "99.81178570"
+        );
+        (result, market)
+    };
+    let account_by_trade = |result: &CompletedSession| {
+        let trades = result
+            .facts()
+            .iter()
+            .map(|fact| fact.input())
+            .filter(|input| input["op"] == "FILL")
+            .map(|input| {
+                (
+                    input["runtime_sequence"].as_u64().unwrap(),
+                    &input["payload"]["broker"]["record"]["payload"]["fill"]["trade_id"],
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut accounts = account_values(result, u64::MAX);
+        // The extra observations move later runtime sequences, while the original trade stays the same.
+        for account in &mut accounts {
+            if let Some(sequence) = account["trade_sequence"].as_u64() {
+                account["trade_sequence"] = trades[&sequence].clone();
+            }
+        }
+        accounts
+    };
+    let (original, decisions) = run(original_rows.clone());
+    for (mark_price, index_price) in [
+        ("78615.10", "78623.11111111"),
+        ("78615.20", "78623.22222222"),
+    ] {
+        let mut rows = original_rows.clone();
+        let mark = old_mark.replace("78614.70000000", mark_price);
+        let index = old_index.replace("78624.38739130", index_price);
+        for (kind, raw) in [("MARK", mark), ("INDEX", index)] {
+            let mut revision = archive_reference_row(kind, &raw, visible - old_close);
+            revision["facts"][0]["revision"] = json!(1);
+            rows.push(revision);
+        }
+        let (revised, revised_decisions) = run(rows);
+        let prefix = fact_inputs(&original, visible);
+        assert!(prefix.iter().any(|input| input["op"] == "FILL"));
+        let first_old: Vec<_> = prefix
+            .iter()
+            .filter(|input| input["time"] == first_observed)
+            .map(|input| {
+                (
+                    input["op"].as_str().unwrap(),
+                    input["payload"]["fact"]["revision"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(first_old, [("INDEX", json!(0)), ("MARK", json!(0))]);
+        assert_eq!(fact_inputs(&revised, visible), prefix);
+        assert_eq!(revised_decisions, decisions);
+        assert_eq!(trade_facts(&revised), trade_facts(&original));
+        let delivered: Vec<_> = fact_inputs(&revised, u64::MAX)
+            .into_iter()
+            .filter(|input| input["payload"]["fact"]["revision"] == 1)
+            .map(|input| {
+                (
+                    input["op"].as_str().unwrap(),
+                    input["time"].as_u64().unwrap(),
+                    input["payload"]["fact"]["value"]["value"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            delivered,
+            [
+                ("INDEX", visible, index_price),
+                ("MARK", visible, mark_price)
+            ]
+        );
+        assert_eq!(
+            account_values(&revised, visible),
+            account_values(&original, visible)
+        );
+        assert_eq!(account_by_trade(&revised), account_by_trade(&original));
+    }
+
+    let mut unrelated = archive_reference_row("MARK", &old_mark, visible - old_close);
+    unrelated["facts"][0]["revision"] = json!(1);
+    unrelated["facts"][0]["instrument_id"]["symbol"]["value"] = json!("ETHUSDT-PERP");
+    let fixture = archive_fixture(original_rows, ARCHIVE_TERMINAL, vec![]);
+    let mut configuration = fixture.configuration.record().clone();
+    let terms = &mut configuration["perpetual"];
+    terms["source_rows"].as_array_mut().unwrap().push(unrelated);
+    terms["source_cut_sha256"] = json!(fingerprint(&terms["source_rows"]));
+    let failure = RunConfiguration::from_record(configuration).unwrap_err();
+    assert_eq!(failure.0, "EXECUTION_MARK_SCOPE");
+}
+
+#[test]
+fn binance_usdm_current_mark_revision_after_a_fill_does_not_revalue_the_older_slot() {
+    let mark_slot = ARCHIVE_MARK_CLOSE - MINUTE;
+    let visible = ARCHIVE_MARK_CLOSE + 2 * ARCHIVE_SECOND;
+    let mut rows = archive_rows(ARCHIVE_SECOND, ARCHIVE_INDEX);
+    rows.remove(2);
+    let raw = rows[1]["raw"]
+        .as_str()
+        .unwrap()
+        .replace("78614.70000000", "78615.10000000");
+    let original = archive_fixture(rows.clone(), ARCHIVE_TERMINAL, vec![]).run();
+    let mut revision = archive_reference_row("MARK", &raw, visible - mark_slot);
+    revision["facts"][0]["revision"] = json!(1);
+    let revised_fact = revision["facts"][0].clone();
+    rows.push(revision);
+    let revised = archive_fixture(rows, ARCHIVE_TERMINAL, vec![]).run();
+
+    let prefix = fact_inputs(&original, visible);
+    let fills: Vec<_> = prefix
+        .iter()
+        .filter(|input| input["op"] == "FILL")
+        .collect();
+    assert_eq!(fills.len(), 1);
+    let fill_at = fills[0]["payload"]["broker"]["record"]["ts_event"]
+        .as_u64()
+        .unwrap();
+    assert!(mark_slot < fill_at && fill_at < visible);
+    assert_eq!(fact_inputs(&revised, visible), prefix);
+
+    let applied = fact_inputs(&revised, visible + 1);
+    assert_eq!(applied.len(), prefix.len() + 1);
+    let mark = applied.last().unwrap();
+    assert_eq!(mark["op"], "MARK");
+    assert_eq!(mark["time"], visible);
+    assert_eq!(mark["payload"]["fact"], revised_fact);
+    assert_eq!(
+        revised.state()["execution"]["perpetual"]["latest_mark"],
+        revised_fact["fact_id"]
+    );
+    assert_eq!(
+        account_values(&revised, visible + 1),
+        account_values(&original, visible + 1)
+    );
+}
+
+#[test]
 fn binance_usdm_archive_run_rejects_replaced_derived_mark_price_with_rehashed_cut() {
     let original_rows = archive_rows(ARCHIVE_SECOND, ARCHIVE_INDEX);
     let mut replaced_rows = original_rows.clone();
@@ -903,10 +1148,7 @@ fn binance_usdm_archive_index_changes_the_bound_input_without_changing_economics
     let (original, original_decisions) = run_with_decisions(&original);
     let (alternate, alternate_decisions) = run_with_decisions(&alternate);
     assert_eq!(original_decisions, alternate_decisions);
-    assert_eq!(
-        fact_inputs(&original, u64::MAX),
-        fact_inputs(&alternate, u64::MAX)
-    );
+    assert_index_change(&original, &alternate, "78625.38739130");
     assert_eq!(
         account_values(&original, u64::MAX),
         account_values(&alternate, u64::MAX)

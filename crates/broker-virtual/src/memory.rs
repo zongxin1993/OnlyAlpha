@@ -4,6 +4,7 @@ use crate::{VirtualBroker, plan::err};
 use onlyalpha_broker::source::{
     SourceHistory, SourceStep, SourceTimeline, source_fact_link, source_step_digest,
 };
+use onlyalpha_broker::source_recovery::FiniteApplicationOrder;
 use onlyalpha_broker::*;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -27,6 +28,7 @@ struct Source {
 #[derive(Debug)]
 pub enum SourceAction {
     Clock(Value),
+    Drain(Value),
     Open {
         sequence: u64,
         at: i64,
@@ -71,6 +73,7 @@ impl SourceTrace {
     pub fn record(&self) -> Value {
         let action = match &self.action {
             SourceAction::Clock(at) => json!({"kind":"CLOCK","at":at}),
+            SourceAction::Drain(at) => json!({"kind":"DRAIN","at":at}),
             SourceAction::Open {
                 sequence,
                 at,
@@ -141,6 +144,7 @@ impl Source {
         );
         let action = match input[0].as_str() {
             Some("CLOCK") => SourceAction::Clock(input[1].clone()),
+            Some("DRAIN") => SourceAction::Drain(input[1].clone()),
             Some("OPEN") => {
                 let (sequence, at, instrument, price) = crate::decode_open(&input)?;
                 SourceAction::Open {
@@ -289,8 +293,10 @@ pub struct MemoryVirtualActor {
 }
 pub struct CompletedMemoryVenue {
     protocol: CompletedMemoryBroker,
+    binding: Value,
     source: String,
     trace: Vec<SourceTrace>,
+    application_order: Option<FiniteApplicationOrder>,
 }
 impl CompletedMemoryVenue {
     pub fn protocol(&self) -> &Value {
@@ -304,6 +310,31 @@ impl CompletedMemoryVenue {
     }
     pub fn source_trace(&self) -> &[SourceTrace] {
         &self.trace
+    }
+
+    /// Retain the completed venue's original source bytes. The caller binds
+    /// the returned digest to the same frozen Run as the economic result.
+    pub fn funding_source_trace(&self) -> Result<(Vec<u8>, String), Error> {
+        onlyalpha_broker::source_recovery::encode_funding_trace_with_application_order(
+            &self.binding,
+            &self.source,
+            self.trace.iter().map(SourceTrace::record),
+            self.application_order.as_ref(),
+        )
+    }
+
+    /// Retain the original spot venue trace together with the same completed protocol head.
+    pub fn spot_source_trace(&self) -> Result<(Vec<u8>, String), Error> {
+        let protocol_head = self.protocol()["head"]
+            .as_str()
+            .ok_or_else(|| err("VIRTUAL_SPOT_PROTOCOL_HEAD"))?;
+        onlyalpha_broker::source_recovery::encode_spot_source_trace(
+            &self.binding,
+            &self.source,
+            self.trace.iter().map(SourceTrace::record),
+            self.application_order.as_ref(),
+            protocol_head,
+        )
     }
 }
 impl MemoryVirtualActor {
@@ -352,6 +383,10 @@ impl MemoryVirtualActor {
     }
     pub fn advance(&mut self, at: i64) -> Result<(), Error> {
         self.source.step(json!(["CLOCK", at]), None)
+    }
+    /// Release due observations without proving a historical market cutoff.
+    pub fn drain(&mut self, at: i64) -> Result<(), Error> {
+        self.source.step(json!(["DRAIN", at]), None)
     }
     pub fn on_open(
         &mut self,
@@ -428,6 +463,9 @@ impl MemoryVirtualActor {
     pub fn broker(&self) -> &MemoryBroker {
         &self.broker
     }
+    pub fn source_sequence(&self) -> u64 {
+        self.source.timeline.sequence()
+    }
     pub fn acknowledge(
         &mut self,
         runtime: &impl FiniteRuntimeReader,
@@ -436,19 +474,38 @@ impl MemoryVirtualActor {
         self.broker.acknowledge(runtime, id)
     }
     pub fn funding_history(&self, boundary: u64, visible: u64) -> Result<SourceHistory, Error> {
+        self.funding_history_at(
+            &onlyalpha_domain::funding::FundingCutoff::inclusive_simulation(boundary),
+            visible,
+        )
+    }
+
+    pub fn funding_history_at(
+        &self,
+        cutoff: &onlyalpha_domain::funding::FundingCutoff,
+        visible: u64,
+    ) -> Result<SourceHistory, Error> {
         if !self.source.healthy {
             return Err(err("VIRTUAL_MEMORY_FAILED"));
         }
-        self.source.timeline.funding_history(boundary, visible)
+        self.source.timeline.funding_history_at(cutoff, visible)
     }
     pub fn finish(self) -> Result<CompletedMemoryVenue, Error> {
+        self.finish_with_application_order(None)
+    }
+    pub fn finish_with_application_order(
+        self,
+        application_order: Option<FiniteApplicationOrder>,
+    ) -> Result<CompletedMemoryVenue, Error> {
         if !self.source.healthy || !self.source.venue.state.finite_quiescent() {
             return Err(err("VIRTUAL_MEMORY_NOT_DRAINED"));
         }
         Ok(CompletedMemoryVenue {
             source: self.source.timeline.head().into(),
+            binding: self.source.venue.source_binding().clone(),
             protocol: self.broker.finish()?,
             trace: self.source.trace,
+            application_order,
         })
     }
 }

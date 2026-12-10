@@ -29,7 +29,7 @@ impl From<serde_json::Error> for Error {
 pub(crate) fn err(code: &str) -> Error {
     Error::new(code)
 }
-fn sha(bytes: &[u8]) -> String {
+pub(crate) fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))

@@ -22,7 +22,11 @@
 
 FundingEffect 除配置和来源外，还携带由 Position 原指令重放得到的紧凑成交 lineage，供 Account 与 Ledger 从各自真实交易记录独立核对；effect 及 Funding 命令不复制整套交易历史。`funding_at_trade_prefix(cut, reference, trades)` 供这两个真实恢复消费者重推旧 Funding：输入是接收方重放到该条时已有的成交 ID，只允许本 Position 原 Journal 的完整连续成交前缀，未知、缺失或非前缀报 `POSITION_FUNDING_TRADE_PREFIX`。它不接收金额或调用方摘要；金额仍按该前缀中经济时间不晚于边界的成交推导。
 
-[`Manager::funding`](src/funding.rs) 是线性永续 FundingEffect 的唯一生产者。它读取冻结 MarketSourceCut 的原 Mark/Funding，核对账户、标的、来源、边界及 lineage，从本 Position 原始交易经济时间重建边界数量，按精确乘数与费率求金额后舍入。FundingEffect 没有公开金额构造器，Account 和 Ledger 消费同一 effect；处理时持仓不能替代边界持仓。
+[`Manager::funding`](src/funding.rs) 是线性永续 FundingEffect 的唯一生产者。它从冻结 MarketSourceCut 的同一原行读取原 Mark/Funding，核对账户、标的、来源、边界及 lineage，从本 Position 原始交易经济时间重建边界数量，按精确乘数与费率求金额后舍入。FundingEffect 没有公开金额构造器，Account 和 Ledger 消费同一 effect；处理时持仓不能替代边界持仓。
+
+显式毫秒回放的资金费配置绑定冻结报告区间及规则分段。Position 使用该名义槽当时生效的日程核对原配对关系，恢复也使用同一配置。
+
+冻结切片含受控毫秒截点时，金额按指定截点和原成交摘要筛选。恢复旧流水同样读取冻结切片和该条流水前原有的逐笔交易，晚到时点的最终净仓不参与原金额计算。
 
 估值配置 schema 2 对线性永续净仓采用 MARK。数量、可平量和成本按绝对值记录，短仓投影携带 `position_side=SHORT`。原开平腿决定已实现和未实现盈亏方向。平仓消费本单预留，终态才释放未用量。资金费按已证实原成交时间前缀计算带符号净仓。
 

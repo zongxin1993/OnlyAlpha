@@ -1,6 +1,8 @@
 //! 现金现货接入 Backtest 的统一事件循环。经济事实仍由 Session 应用。
 use super::{
-    MarketBar, Result, boundary, error,
+    MarketBar, Result,
+    backtest::Inputs,
+    boundary, error,
     execution::{Admission, EconomicOwner, FiniteEconomicOwner},
     finite_owner::account_at,
     task::check_scope,
@@ -14,32 +16,72 @@ use onlyalpha_domain::{
     base::OnlyDomainModel,
     execution::OnlyOrderRequest,
     identifiers::OnlyInstrumentId,
-    numeric::{OnlyDecimal, only_add, only_multiply},
+    numeric::OnlyDecimal,
     strategy::{OrderIntent, ReadonlyAccountState},
     time::OnlyTimestamp,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-/// Bind the original matching source and the verified fixed conversion prices.
-pub fn spot_execution_fingerprint(
-    venue_source: &str,
-    rates: &BTreeMap<String, OnlyDecimal>,
-) -> String {
-    fingerprint(
-        &json!({"kind":"SPOT_FINITE_EXECUTION","venue_source":venue_source,"rates":rates.iter()
-        .map(|(currency,rate)| (currency, rate.to_string()))
-        .collect::<BTreeMap<_,_>>()}),
-    )
+/// Original closed bars tied to the finite venue's complete frozen input pin.
+pub struct SpotMarketCut {
+    pub(crate) record: Value,
+    pub(crate) fingerprint: String,
+    pub(crate) inputs: Inputs,
 }
+
+impl SpotMarketCut {
+    pub(crate) fn new(snapshot: &str, content: &str, terminal_at: i64, inputs: &Inputs) -> Self {
+        let fingerprint =
+            super::backtest::virtual_input_fingerprint(snapshot, content, terminal_at, inputs);
+        let record = json!({"schema_version":1,"snapshot":snapshot,"content":content,"terminal_at":terminal_at,"inputs":inputs.record()});
+        Self {
+            record,
+            fingerprint,
+            inputs: inputs.clone(),
+        }
+    }
+
+    pub(crate) fn from_record(record: &Value) -> Result<Self> {
+        let invalid = || error("MEMORY_SPOT_MARKET_CUT");
+        let snapshot = record["snapshot"]
+            .as_str()
+            .filter(|s| crate::session::sha(s))
+            .ok_or_else(invalid)?;
+        let content = record["content"]
+            .as_str()
+            .filter(|s| crate::session::sha(s))
+            .ok_or_else(invalid)?;
+        let input = Inputs::from_record(&record["inputs"])?;
+        let cut = Self::new(
+            snapshot,
+            content,
+            record["terminal_at"].as_i64().ok_or_else(invalid)?,
+            &input,
+        );
+        if cut.record != *record || !cut.inputs.matches_snapshot(snapshot) {
+            return Err(invalid());
+        }
+        Ok(cut)
+    }
+
+    pub(crate) fn performance_window(&self) -> Result<(i64, i64)> {
+        let invalid = || error("MEMORY_SPOT_MARKET_CUT");
+        let first = self.inputs.records().first().ok_or_else(invalid)?.bar();
+        let initial = i64::try_from(OnlyTimestamp::from_datetime(*first.bar_start()).unix_nanos())
+            .map_err(boundary)?;
+        let terminal = self.record["terminal_at"].as_i64().ok_or_else(invalid)?;
+        Ok((initial, terminal))
+    }
+}
+
+pub use onlyalpha_execution::spot_execution_fingerprint;
 
 pub struct SpotSessionOwner<P> {
     session: Session,
     scope: Scope,
     cluster: String,
     instrument: OnlyInstrumentId,
-    base: String,
-    quote: String,
     venue_source: String,
     valuation_rates: BTreeMap<String, OnlyDecimal>,
     market: Option<(OnlyTimestamp, OnlyDecimal)>,
@@ -79,19 +121,15 @@ where
         let instrument = symbol.parse().map_err(boundary)?;
         let base = config["spot_base_currencies"][symbol]["code"]
             .as_str()
-            .ok_or_else(invalid)?
-            .into();
-        let quote = config["currency"]["code"]
-            .as_str()
-            .ok_or_else(invalid)?
-            .into();
+            .ok_or_else(invalid)?;
+        let quote = config["currency"]["code"].as_str().ok_or_else(invalid)?;
         let balances = session.account_snapshot()?;
         if !crate::session::sha(venue_source)
             || session.binding().record()["execution"]
                 != spot_execution_fingerprint(venue_source, &valuation_rates)
             || valuation_rates.iter().any(|(code, rate)| {
-                code == &base
-                    || code == &quote
+                code == base
+                    || code == quote
                     || rate.is_zero()
                     || rate.is_negative()
                     || balances["asset_balances"].get(code).is_none()
@@ -104,8 +142,6 @@ where
             scope,
             cluster,
             instrument,
-            base,
-            quote,
             venue_source: venue_source.to_owned(),
             valuation_rates,
             market: None,
@@ -118,11 +154,20 @@ where
         &self.session
     }
 
-    pub fn finish(mut self) -> Result<CompletedSession> {
+    /// Finish a frozen spot run against the completed original virtual venue.
+    pub fn finish_with_venue(
+        mut self,
+        venue: &onlyalpha_broker_virtual::CompletedMemoryVenue,
+    ) -> Result<CompletedSession> {
+        let (source, digest) = venue.spot_source_trace().map_err(boundary)?;
+        let protocol_head = venue.protocol()["head"]
+            .as_str()
+            .ok_or_else(|| error("MEMORY_SPOT_VENUE_COMPLETION_REQUIRED"))?;
         for sequence in 1..=self.session.sequence() {
             self.session.acknowledge(sequence)?;
         }
-        self.session.finish()
+        self.session
+            .finish_spot_source(&self.venue_source, protocol_head, &source, &digest)
     }
 
     fn input(&self, at: &OnlyTimestamp, op: &str, payload: Value) -> Result<Value> {
@@ -175,49 +220,27 @@ where
     }
 
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
-        let mut account = self.session.account_snapshot()?;
-        let balances = account["asset_balances"]
-            .as_object()
-            .ok_or_else(|| error("MEMORY_SPOT_BALANCES"))?;
-        let total = |key: &str| -> Result<OnlyDecimal> {
-            balances[key]["total"]
-                .as_str()
-                .ok_or_else(|| error("MEMORY_SPOT_BALANCES"))?
-                .parse()
-                .map_err(boundary)
-        };
-        let price = self
-            .market
-            .as_ref()
-            .filter(|(time, _)| time == at)
-            .map(|(_, price)| price)
-            .ok_or_else(|| error("MEMORY_SPOT_MARK_MISSING"))?;
-        let mut equity = only_add(
-            &total(&self.quote)?,
-            &only_multiply(&total(&self.base)?, price).map_err(boundary)?,
-        )
-        .map_err(boundary)?;
-        for code in balances.keys() {
-            if code == &self.base || code == &self.quote {
-                continue;
-            }
-            let balance = total(code)?;
-            if !balance.is_zero() {
-                let rate = self
-                    .valuation_rates
-                    .get(code)
-                    .ok_or_else(|| error("MEMORY_SPOT_FX_UNAVAILABLE"))?;
-                equity = only_add(&equity, &only_multiply(&balance, rate).map_err(boundary)?)
-                    .map_err(boundary)?;
-            }
+        self.strategy_account(at)?
+            .ok_or_else(|| error("MEMORY_SPOT_EQUITY_UNAVAILABLE"))
+    }
+
+    fn strategy_account(&self, at: &OnlyTimestamp) -> Result<Option<ReadonlyAccountState>> {
+        if !self.session.has_frozen_spot_valuation_at(at) {
+            return Err(error("MEMORY_SPOT_VALUATION_TIME"));
         }
-        account["equity"] = json!(equity.to_string());
+        let account = self.session.account_snapshot()?;
+        if account.get("equity") == Some(&Value::Null)
+            && account["valuation_status"] == "UNAVAILABLE"
+        {
+            return Ok(None);
+        }
         account_at(
             &self.cluster,
             at,
             &account,
             &self.session.position_order_view()?,
         )
+        .map(Some)
     }
 
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission> {
@@ -364,6 +387,46 @@ where
     fn configuration(&self) -> &RunConfiguration {
         self.session.configuration()
     }
+
+    fn finite_application_inputs(&self) -> Option<(&str, &[Arc<crate::AppliedEvent>])> {
+        Some((
+            self.session.binding().record()["input_pin"].as_str()?,
+            self.session.retained_facts(),
+        ))
+    }
+
+    fn apply_frozen_spot_market(
+        &mut self,
+        broker: &MemoryBroker,
+        cut: &Arc<SpotMarketCut>,
+        index: usize,
+        market: &MarketBar,
+    ) -> Result<()> {
+        let observation = cut
+            .inputs
+            .records()
+            .get(index)
+            .ok_or_else(|| error("MEMORY_SPOT_MARKET_CUT"))?;
+        let bar = observation.bar();
+        if market.instruments() != std::slice::from_ref(bar.instrument_id())
+            || market.timestamp().unix_nanos() != &observation.visible_ns()
+        {
+            return Err(error("MEMORY_SPOT_MARKET_SCOPE"));
+        }
+        let rates = self
+            .valuation_rates
+            .iter()
+            .map(|(asset, rate)| (asset.clone(), rate.to_string()))
+            .collect::<BTreeMap<_, _>>();
+        let payload = json!({"schema_version":1,"market_input":observation.record(),"venue_source":self.venue_source,"strategy_rates":rates});
+        let input = TradingInput::from_record(self.input(
+            market.timestamp(),
+            "SPOT_VALUATION",
+            payload,
+        )?)?;
+        self.session.apply_spot_market_input(&input, cut, broker)
+    }
+
     fn frozen_venue_binding(&self) -> Option<(&str, &str)> {
         Some((
             &self.venue_source,

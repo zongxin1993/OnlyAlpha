@@ -1,4 +1,5 @@
 use crate::{Manager, Status};
+use onlyalpha_domain::time::OnlyTimestamp;
 use serde_json::{Value, json};
 
 fn currency(code: &str) -> Value {
@@ -107,6 +108,20 @@ fn spot_quote_reservation_and_third_currency_fees_restore_exactly() {
     assert_balance(&account, "USDT", "44.00", "44.00", "0.00");
     assert_balance(&account, "BTC", "1.500", "1.500", "0.000");
     assert_balance(&account, "BNB", "0.001", "0.001", "0.000");
+    apply(
+        &mut account,
+        &command(
+            5,
+            "SPOT_VALUATION",
+            json!({"schema_version":1,"rates":{"BTC":"110"}}),
+        ),
+    );
+    let snapshot = account.snapshot();
+    assert_eq!(snapshot["valuation_status"], "UNAVAILABLE");
+    assert!(snapshot["equity"].is_null());
+    assert!(snapshot["market_value"].is_null());
+    assert!(snapshot["fees"].is_null());
+    assert_eq!(snapshot["fees_by_asset"]["BNB"], "0.003");
 
     let (bytes, fingerprint) = account.checkpoint().unwrap();
     let mut restored = Manager::new_checkpoint5(setup).unwrap();
@@ -217,4 +232,63 @@ fn spot_selling_consumes_only_the_orders_reserved_base_amount() {
     apply(&mut account, &release(4, "sell"));
     assert_balance(&account, "BTC", "0.800", "0.800", "0.000");
     assert_balance(&account, "USDT", "122.00", "122.00", "0.00");
+}
+
+#[test]
+fn cash_balance_after_a_late_sale_does_not_extend_the_previous_equity_point() {
+    let mut setup = config("1000.00");
+    setup["spot_balances"] = json!([amount("BTC", "0.000"), amount("USDT", "1000.00"),]);
+    let mut account = Manager::new_checkpoint5(setup).unwrap();
+    let begin = OnlyTimestamp::from_unix_nanos(0.into());
+    let mark = |time, price| {
+        command(
+            time,
+            "SPOT_VALUATION",
+            json!({"schema_version":1,"rates":{"BTC":price}}),
+        )
+    };
+    apply(
+        &mut account,
+        &reserve(1, "buy", amount("USDT", "200.00"), vec![]),
+    );
+    apply(
+        &mut account,
+        &trade(
+            2,
+            "buy",
+            amount("USDT", "200.00"),
+            amount("BTC", "2.000"),
+            json!([]),
+        ),
+    );
+    apply(&mut account, &release(3, "buy"));
+    apply(&mut account, &mark(4, "110"));
+    assert_eq!(
+        account.performance(&begin).unwrap().record()["summary"]["final_equity"],
+        "1020.00"
+    );
+    apply(
+        &mut account,
+        &reserve(5, "sell", amount("BTC", "2.000"), vec![]),
+    );
+    apply(
+        &mut account,
+        &trade(
+            6,
+            "sell",
+            amount("BTC", "2.000"),
+            amount("USDT", "240.00"),
+            json!([]),
+        ),
+    );
+    apply(&mut account, &release(7, "sell"));
+    assert_eq!(account.snapshot()["cash"], "1040.00");
+    assert!(
+        matches!(account.performance(&begin), Err(error) if error.to_string() == "ACCOUNT_SPOT_EQUITY_UNAVAILABLE")
+    );
+    apply(&mut account, &mark(8, "115"));
+    assert_eq!(
+        account.performance(&begin).unwrap().record()["summary"]["final_equity"],
+        "1040.00"
+    );
 }

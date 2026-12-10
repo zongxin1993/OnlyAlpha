@@ -283,7 +283,13 @@ impl State {
         }
         self.emit(c, status, payload, 0)
     }
-    fn accept(&mut self, i: usize, cfg: &Config, c: &BrokerCommand) -> Result<(), Error> {
+    fn accept(
+        &mut self,
+        i: usize,
+        cfg: &Config,
+        c: &BrokerCommand,
+        eligible_at: i64,
+    ) -> Result<(), Error> {
         let control = cfg
             .controls
             .get(&(i as u64 + 1))
@@ -323,7 +329,7 @@ impl State {
             return self.terminal(i, c, "REJECTED", json!("NONPOSITIVE_REFERENCE"));
         }
         let venue = self.orders[i].venue.clone();
-        let plan = match Plan::new(&cfg.fill, c, &venue, self.bar_sequence) {
+        let plan = match Plan::new(&cfg.fill, c, &venue, self.bar_sequence, eligible_at) {
             Ok(p) => p,
             Err(e) => return self.terminal(i, c, "REJECTED", json!(e.to_string())),
         };
@@ -375,7 +381,7 @@ impl State {
                 .ok_or_else(|| err("VIRTUAL_ORDER_MISSING"))?;
             match c.operation() {
                 Operation::Submit if self.orders[i].status == "SUBMITTED" => {
-                    self.accept(i, cfg, &c)?
+                    self.accept(i, cfg, &c, due)?
                 }
                 Operation::Cancel
                     if self.orders[i].open() || self.orders[i].status == "SUBMITTED" =>
@@ -454,10 +460,12 @@ impl State {
                 return Err(err("VIRTUAL_BAR_PRICE"));
             }
         }
-        let now = OnlyTimestamp::from_datetime(*bar.ts_event())
+        let now = OnlyTimestamp::from_datetime(*bar.ts_init())
             .unix_nanos()
             .to_string()
             .parse()
+            .map_err(|_| err("VIRTUAL_BAR_TIME"))?;
+        let bar_start = i64::try_from(OnlyTimestamp::from_datetime(*bar.bar_start()).unix_nanos())
             .map_err(|_| err("VIRTUAL_BAR_TIME"))?;
         self.advance(cfg, now)?;
         self.bar_sequence = seq;
@@ -475,6 +483,12 @@ impl State {
             }
             let req = &self.orders[i].submit.record()["request"];
             if req["instrument_id"] != instrument {
+                continue;
+            }
+            let plan = self.orders[i].plan.as_ref().expect("open order has plan");
+            // A whole OHLC interval is only executable for orders already eligible
+            // at its opening. The resulting simulated fact is born at observation.
+            if (cfg.cash_spot || cfg.linear_perpetual) && plan.eligible_at > bar_start {
                 continue;
             }
             let reference = if req["order_type"] == "MARKET" {

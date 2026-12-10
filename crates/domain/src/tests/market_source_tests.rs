@@ -1,5 +1,64 @@
-use super::{OnlyMarketSourceCut, sha};
+use super::{FundingReplay, FundingTiming, OnlyMarketSourceCut, ReferenceObservationError, sha};
+use crate::trading::OnlyReferencePriceKind;
 use serde_json::{Number, Value, json};
+
+#[test]
+fn funding_replay_requires_contiguous_effective_rules_and_unique_half_open_slots() {
+    const SECOND: u64 = 1_000_000_000;
+    let schedule = |interval, anchor, version| {
+        json!({
+            "interval_seconds":interval, "boundary_offset_seconds":anchor,
+            "valuation_price_kind":"MARK", "provider_semantic_version":version,
+        })
+    };
+    let mut record = json!({
+        "sample_start_ns":2 * SECOND, "sample_end_ns":8 * SECOND,
+        "rule_segments":[
+            {"start_ns":0,"end_ns":4 * SECOND,"schedule":schedule(2, 0, "v1")},
+            {"start_ns":4 * SECOND,"end_ns":6 * SECOND,"schedule":null},
+            {"start_ns":6 * SECOND,"end_ns":10 * SECOND,"schedule":schedule(2, 1, "v2")},
+        ],
+    });
+    let replay = FundingReplay::from_record(&record).unwrap();
+    let timing = |slot, rule| {
+        FundingTiming::from_record(&json!({
+            "version":1,"kind":"CONTROLLED_REPLAY","slot_ns":slot,"exact_ns":slot,
+            "cutoff_ns":slot,"observed_ns":slot,"rule_version":rule,"before":[],"after":[],
+        }))
+        .unwrap()
+    };
+    assert_eq!(replay.slot_count(), 2);
+    assert_eq!(replay.next_slot(0), Some(2 * SECOND));
+    assert_eq!(replay.next_slot(3 * SECOND), Some(7 * SECOND));
+    assert_eq!(replay.next_slot(8 * SECOND), None);
+    assert_eq!(
+        replay.slot(7 * SECOND, &timing(7 * SECOND, "v2")).unwrap(),
+        7 * SECOND
+    );
+    assert!(replay.slot(7 * SECOND, &timing(7 * SECOND, "v1")).is_err());
+    assert!(replay.slot(4 * SECOND, &timing(4 * SECOND, "v1")).is_err());
+    assert_eq!(
+        replay
+            .mapped_slot(9 * SECOND, &timing(9 * SECOND, "v2"))
+            .unwrap(),
+        9 * SECOND,
+    );
+    assert!(replay.slot(9 * SECOND, &timing(9 * SECOND, "v2")).is_err());
+
+    for invalid_start in [3 * SECOND, 5 * SECOND] {
+        record["rule_segments"][1]["start_ns"] = json!(invalid_start);
+        assert!(FundingReplay::from_record(&record).is_err());
+    }
+    record["rule_segments"][1]["start_ns"] = json!(4 * SECOND);
+    let mut too_short = record.clone();
+    too_short["rule_segments"][2]["end_ns"] = json!(8 * SECOND - 1);
+    assert!(FundingReplay::from_record(&too_short).is_err());
+    too_short = record.clone();
+    too_short["rule_segments"][0]["start_ns"] = json!(2 * SECOND + 1);
+    assert!(FundingReplay::from_record(&too_short).is_err());
+    record["rule_segments"][2]["schedule"]["boundary_offset_seconds"] = json!(2);
+    assert!(FundingReplay::from_record(&record).is_err());
+}
 
 fn source_row() -> Value {
     let sample: Value = serde_json::from_str(include_str!(
@@ -9,6 +68,117 @@ fn source_row() -> Value {
     let fact = &sample["inputs"][0]["payload"]["fact"];
     let raw = r#"{"at":"2026-09-01T07:59:00Z","price":30,"provider":{"$serde_json::private::Number":1},"price":30.00}"#;
     json!({"raw": raw, "raw_sha256": sha(raw.as_bytes()), "facts": [fact]})
+}
+
+#[test]
+fn source_cut_reference_revisions_keep_original_rows_and_reject_mismatches() {
+    let make_row = |kind, id, revision, at, raw: &str| {
+        let mut fact = source_row()["facts"][0].clone();
+        let digest = sha(raw.as_bytes());
+        fact["kind"] = json!(kind);
+        fact["fact_id"] = json!(id);
+        fact["revision"] = json!(revision);
+        fact["ts_init"] = json!(at);
+        fact["provider_evidence_id"] = json!(id);
+        fact["source_record_hash"] = json!(digest);
+        json!({"raw": raw, "raw_sha256": digest, "facts": [fact]})
+    };
+    let read = |record: &Value| {
+        OnlyMarketSourceCut::read_record(record, &sha(&serde_json::to_vec(record).unwrap()))
+    };
+    let scope = ("SYNTH-PERP.TST", "OFFLINE_TEST", "synthetic-v1");
+    for (kind, role) in [
+        ("MARK", OnlyReferencePriceKind::Mark),
+        ("INDEX", OnlyReferencePriceKind::Index),
+    ] {
+        let original = make_row(kind, "original", 0, "2026-09-01T07:59:00Z", "original row");
+        let revision = make_row(kind, "revision", 1, "2026-09-01T08:00:00Z", "revised row");
+        let source = json!([revision, original]);
+        let cut = read(&source).unwrap();
+        let observations = cut
+            .reference_observations(scope.0, scope.1, scope.2)
+            .unwrap();
+        let [corrected, initial] = observations.as_slice() else {
+            panic!("expected two frozen observations");
+        };
+        assert_eq!(corrected.record, &revision["facts"][0]);
+        assert_eq!(initial.record, &original["facts"][0]);
+        assert_eq!(corrected.fact.ts_event(), initial.fact.ts_event());
+        assert!(corrected.fact.ts_init() > initial.fact.ts_init());
+        assert_eq!(corrected.original.as_ref().unwrap().fact_id(), "original");
+        assert_eq!(initial.original.as_ref().unwrap().fact_id(), "original");
+        assert!(!corrected.legacy_funding_mark && !initial.legacy_funding_mark);
+
+        for (field, wrong) in [
+            ("source", json!("OTHER")),
+            ("data_version", json!("other-version")),
+            (
+                "instrument_id",
+                json!({"schema_version":1,"symbol":{"schema_version":1,"value":"OTHER-PERP"},"venue":{"schema_version":1,"value":"TST"}}),
+            ),
+        ] {
+            let mut wrong_revision = revision.clone();
+            wrong_revision["facts"][0][field] = wrong;
+            let cut = read(&json!([original, wrong_revision])).unwrap();
+            assert!(matches!(
+                cut.reference_observations(scope.0, scope.1, scope.2),
+                Err(ReferenceObservationError::Scope(actual)) if actual == role
+            ));
+        }
+        let other_kind = if kind == "MARK" { "INDEX" } else { "MARK" };
+        for (field, wrong) in [
+            ("kind", json!(other_kind)),
+            ("revision", json!(2)),
+            ("ts_init", original["facts"][0]["ts_init"].clone()),
+            ("source_record_hash", original["raw_sha256"].clone()),
+        ] {
+            let mut wrong_revision = revision.clone();
+            wrong_revision["facts"][0][field] = wrong;
+            let cut = read(&json!([original, wrong_revision])).unwrap();
+            assert!(matches!(
+                cut.reference_observations(scope.0, scope.1, scope.2),
+                Err(ReferenceObservationError::Revision)
+            ));
+        }
+        let mut reused = revision;
+        reused["facts"][0]["fact_id"] = original["facts"][0]["fact_id"].clone();
+        assert!(read(&json!([original, reused])).is_err());
+    }
+}
+
+#[test]
+fn unversioned_mark_requires_its_claimed_original_row() {
+    let mut original = source_row();
+    original["facts"][0]["provider_evidence_id"] = json!("archive-row-1");
+    original["facts"][0]["source_record_hash"] = original["raw_sha256"].clone();
+    let mut unbound = original.clone();
+    unbound["facts"][0]["fact_id"] = json!("unversioned-mark");
+    unbound["facts"][0]["source_sequence"] = json!(51);
+    unbound["facts"][0]["source_record_hash"] = Value::Null;
+    unbound["facts"][0]["provider_evidence_id"] = Value::Null;
+
+    let read = |row: &Value| {
+        let records = json!([row, unbound]);
+        let digest = sha(&serde_json::to_vec(&records).unwrap());
+        OnlyMarketSourceCut::read_record(&records, &digest).unwrap()
+    };
+    let scope = ("SYNTH-PERP.TST", "OFFLINE_TEST", "synthetic-v1");
+    let original_cut = read(&original);
+    let observations = original_cut
+        .reference_observations(scope.0, scope.1, scope.2)
+        .unwrap();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0].record, &original["facts"][0]);
+    assert_eq!(observations[1].record, &unbound["facts"][0]);
+
+    let raw = r#"{"at":"2026-09-01T07:59:00Z","price":31.00}"#;
+    original["raw"] = json!(raw);
+    original["raw_sha256"] = json!(sha(raw.as_bytes()));
+    let replaced = read(&original);
+    assert!(matches!(
+        replaced.reference_observations(scope.0, scope.1, scope.2),
+        Err(ReferenceObservationError::Revision)
+    ));
 }
 
 #[test]

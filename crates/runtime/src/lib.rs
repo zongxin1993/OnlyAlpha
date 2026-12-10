@@ -5,6 +5,8 @@
 //! factor definitions and the same numeric policy (ADR 0152 §2.1, §2.2).
 #[cfg(test)]
 extern crate self as onlyalpha_runtime;
+#[cfg(test)]
+mod tests;
 
 pub mod durability;
 pub mod research;

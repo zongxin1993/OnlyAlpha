@@ -205,8 +205,8 @@ fn main() -> Result<(), Box<dyn StdError>> {
     }
     let (_, _, _, execution) = task.into_parts();
     let (owner, venue) = execution.into_parts();
-    let _venue = venue.finish()?;
-    let session = owner.finish()?;
+    let completed_venue = venue.finish()?;
+    let session = owner.finish_with_venue(&completed_venue)?;
     let result = session.economic_result();
     let fills: Vec<_> = session
         .facts()

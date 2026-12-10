@@ -5,7 +5,8 @@ use onlyalpha_domain::execution::OnlyOrderSnapshot;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     calendar::OnlyTradingCalendar,
-    enums::{OnlyCurrencyType, OnlyOrderSide, OnlyOrderType},
+    enums::{OnlyCurrencyType, OnlyInstrumentType, OnlyOrderSide, OnlyOrderType},
+    execution::OnlyOrderRequest,
     fee::{
         OnlyBrokerFeeContractIdentity, OnlyFeeAssessment, OnlyFeeAssessmentInput,
         OnlyFeeComponentIdentity, OnlyFeeScheduleIdentity, OnlyFeeSubject, OnlyFeeTargetComponent,
@@ -19,7 +20,8 @@ use onlyalpha_domain::{
         OnlyTradeId,
     },
     instrument::OnlyInstrument,
-    numeric::{OnlyDecimal, only_add, only_quantize},
+    market_rules::OnlyStaticLimitRules,
+    numeric::{OnlyDecimal, only_add, only_multiply, only_quantize},
     time::{OnlyTimestamp, OnlyTradingDay},
     trading::{OnlyPositionEffect, OnlyPositionMode, OnlyPositionSide},
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
@@ -119,6 +121,68 @@ fn exact_money(value: &Value, currency: &OnlyCurrency) -> Result<OnlyMoney, Erro
         return Err(bad("MONEY_PRECISION"));
     }
     Ok(m)
+}
+
+/// 根据冻结的静态模型检查限价委托，并为零手续费现货模拟生成准入输入。
+/// `rules` 必须由装配方冻结并绑定到 Run。该模型只证明模拟准入。
+pub fn zero_fee_limit_replay_admission(
+    rules: &OnlyStaticLimitRules,
+    instrument: &OnlyInstrument,
+    request: &OnlyOrderRequest,
+    at: &OnlyTimestamp,
+) -> Result<Value, Error> {
+    let spec = instrument.specification();
+    let base = spec
+        .base_currency()
+        .as_ref()
+        .ok_or_else(|| bad("LIMIT_MODEL_INSTRUMENT"))?;
+    if spec.instrument_type() != &OnlyInstrumentType::CryptoSpot
+        || spec.instrument_id() != request.instrument_id()
+        || spec.instrument_id() != rules.instrument_id()
+        || spec.tick_size().value() != rules.price_tick()
+        || spec.step_size().value() != rules.quantity_step()
+        || spec.contract_multiplier().value() != rules.multiplier()
+        || rules.multiplier() != &boundary("1".parse())?
+        || request.order_type() != &OnlyOrderType::Limit
+    {
+        return Err(bad("LIMIT_MODEL_INSTRUMENT"));
+    }
+    let price = request
+        .price()
+        .as_ref()
+        .ok_or_else(|| bad("LIMIT_MODEL_PRICE"))?;
+    let quantity = request
+        .quantity()
+        .as_ref()
+        .ok_or_else(|| bad("LIMIT_MODEL_QUANTITY"))?;
+    if !boundary(spec.validates_price(price))?
+        || !boundary(spec.validates_quantity(quantity))?
+        || !boundary(rules.validates_at(price, quantity, boundary(at.to_datetime_exact())?))?
+    {
+        return Err(bad("LIMIT_MODEL_RULES"));
+    }
+    let principal = match request.side() {
+        OnlyOrderSide::Buy => boundary(OnlyMoney::new(
+            boundary(only_multiply(quantity.value(), price.value()))?,
+            spec.quote_currency().clone(),
+        ))?,
+        OnlyOrderSide::Sell => boundary(OnlyMoney::new(quantity.value().clone(), base.clone()))?,
+    };
+    let request = request.to_record();
+    let request_digest = digest(&request);
+    let source_ref = format!(
+        "SPOT-LIMIT-MODEL-{}",
+        digest(&json!([
+            rules.content_fingerprint(),
+            request_digest,
+            at.to_record(),
+        ]))
+    );
+    Ok(json!({
+        "schema_version":1,"request":request,"principal":principal.to_record(),"fee_budget":[],
+        "market":{"schema_version":1,"verdict":"ACCEPT","source_ref":source_ref,
+            "request_digest":request_digest},
+    }))
 }
 
 /// Frozen original exchangeInfo occurrence. Current rules are not historical venue evidence.

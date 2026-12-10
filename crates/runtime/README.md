@@ -23,7 +23,7 @@
 
 **派单权限属于执行端口。** 主循环只产出规范化意图并交给调用方注入的 `ExecutionPort`；本库不产出任何外部发单能力，也不绕过风控、准入与持久化。
 
-直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)、[`onlyalpha-json`](../json/README.md)、[`onlyalpha-universe`](../universe/README.md)（标的池历史和规则评估）。
+直接依赖的仓内库：[`onlyalpha-domain`](../domain/README.md)（标的、时间、数值与 `OrderIntent`／只读账户等交易值对象）、[`onlyalpha-operators`](../operators/README.md)（已认证算子与精确十进制）、[`onlyalpha-calculation`](../calculation/README.md)（声明式因子表达式编译、向量与事件内核、快照）、[`onlyalpha-research-statistics`](../research-statistics/README.md)（已求值矩阵的截面统计与报告）、[`onlyalpha-market-data`](../market-data/README.md)（冻结闭合行情与可见前缀）、[`onlyalpha-execution`](../execution/README.md)、[`onlyalpha-broker`](../broker/README.md)、[`onlyalpha-broker-virtual`](../broker-virtual/README.md)（有限回测虚拟场所与原始回报）、[`onlyalpha-clock`](../clock/README.md)（冻结事件时间）、[`onlyalpha-strategy`](../strategy/README.md)（冻结策略执行与回执核验）、[`onlyalpha-observability`](../observability/README.md)、[`onlyalpha-json`](../json/README.md)、[`onlyalpha-universe`](../universe/README.md)（标的池历史和规则评估）。
 
 观测仅接入内存会话及诊断边界（`memory.admission`、`memory.apply`），记录原操作耗时与已有输入计数；不改变事实、恢复结果或状态摘要。公开调用方自行管理诊断 Session，库不读取环境或安装全局订阅器。
 
@@ -135,23 +135,35 @@ let slice = report.slice_view(0, 0)?;
 
 [`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订和 `FrozenFactor::expression_sha256()`。独立因子以编译后的规范表达式 UTF-8 文本重算 SHA-256，组成员的摘要同时绑定组和表达式 DAG 的指纹。
 
-调用方可用 [`RunConfiguration::cash_backtest`](src/session.rs) 校验现货标的和账户资金，唯一策略资金簇的分配本金须等于账户本金。此装配入口以冻结定义的内容指纹作为本地策略修订。[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、按时到达的原始 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
+调用方可用 [`RunConfiguration::cash_backtest`](src/session.rs) 校验现货标的和账户资金，唯一策略资金簇的分配本金须等于账户本金。此装配入口以冻结定义的内容指纹作为本地策略修订。[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、原始闭合 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 要求原始 Bar 按时到达，核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
+
+`SingleInstrumentReplay::from_frozen_bars` 从已核验行情切片选择截至指定时点可见的原柱，要求原柱恰好覆盖所声明的报告窗口，并将切片摘要与原数据集绑定共同纳入回放来源。后续版本留在行情切片供查询。`inputs` 返回与因子面板同一份冻结行情，用于装配模拟场所和恢复校验。
 
 现金现货逐币结算可用 [`RunConfiguration::spot_cash_backtest`](src/session.rs) 绑定单标的、基础币和初始逐币余额。`Session::apply_spot_venue` 从原 Broker 日志复核成交、费用和终态，同一观察重复提交保持幂等；证据齐备后重提交待对账观察，读取已应用事件及逐币余额。线性永续通过 `Session::apply_original` 绑定冻结市场截点和 Broker 来源，经济会话处理净仓多空开平、只减仓、资金费与保证金释放。
 
 [`backtest_perpetual`](src/trading/backtest/perpetual.rs) 接受单标的、单资金簇、单结算币的有限线性净仓配置。调用方先从 Strategy 的可信原生注册表加载入口，用 `SingleInstrumentReplay` 冻结闭合 BAR，并用 `PerpetualBacktestRequest::input_fingerprint` 把 BAR 和纯时钟绑定到 Run。该入口在首个回调前核对策略修订、入口执行摘要、日历及因子，再调用 `backtest_with_ports` 装配统一交易循环和 [永续经济端口](src/trading/perpetual_owner.rs)。永续配置只经该核验入口装配。策略读取真实多空仓位和在途单，返回显式限价合约意图。只有闭合 BAR 推进撮合。资金费在同边界原价及相关成交完成经济应用后结算，再交付该拍策略；缺证期间拒绝新增风险并继续处理可证成交和撤单。任务使用相同冻结输入从头重放。
 
-同一截点结算前已见两条不同身份的资金费事实时，该截点进入待对账，暂缓入账。样本结束仍有未决资金费时，任务返回 `VENUE_FUNDING_UNRESOLVED`，并保留已应用的经济前缀供核对。
+现金现货和有限永续按原闭合 BAR 的首次可见时间 `ts_init` 推进因子、策略和估值，样本及预热仍归属各自的经济区间。单标的输入要求首次可见时间严格递增，同刻或倒序交付拒绝。以闭合 OHLC 驱动的撮合只使用订单在该 BAR 开盘时已具备资格的区间，同一边界按既有收盘决策和下一开盘顺序处理。成交最早在该 BAR 首次可见时形成并交付。资金费资格读取原模拟 Broker 事实及其经济前缀，BAR 的经济结束时间和明确的经济时钟推进共同约束截点证明。终止释放回报只推进可见时钟。
 
-资金费的闭合水位来自截点之后首个已见的冻结 CLOCK 或 BAR。MARK 和 FUNDING 帧只推进参考事实的可见时间，回放末端只推进场所回报的收尾时钟。
+普通 MARK、INDEX 的原始版本及修订随永续配置的 `source_rows` 一同冻结，按各自的 `ts_init` 在同一事件循环交付。当前槽位的 MARK 修订自发布起参与估值。历史槽位的修订进入已应用序列，当前估值仍使用较新槽位。INDEX 进入已应用序列并保留原始正文。资金费使用同一原始来源行证成的结算 MARK。
+
+同一名义槽结算前已见两种冲突的结算内容时，该槽进入待对账，暂缓入账。若冲突发生在首次入账后，保留原账并拒绝第二笔。样本结束仍有未决资金费时，任务返回 `VENUE_FUNDING_UNRESOLVED`，并保留已应用的经济前缀供核对。
+
+资金费的闭合水位来自截点之后首个已见的冻结 CLOCK 或 BAR。MARK、INDEX 和 FUNDING 帧只推进参考事实的可见时间，回放末端只推进场所回报的收尾时钟。
+
+受控毫秒回放用配置中独立冻结的 `funding_replay` 报告区间及连续规则分段枚举名义槽，并与原输入绑定的样本核对。预热提供因子状态，尾部交付和场所 `DRAIN` 推进可见性。报告日期沿用冻结区间。结算帧按原始观察纳秒和冻结行序交付，等价重复只用首个原对入账。入账先闭合仓位截点所在的经济毫秒，并确认截点前的原成交已观察且已应用。回放结果保留原行与各时点，供冷读复核。
 
 [`PerpetualBacktestTask`](src/trading/backtest/perpetual.rs) 持有已核验的策略、引擎和执行端口。通过 `run` 推进并消费事件，通过 `session` 只读查询已应用事实与当前账户。回放排空后，`finish` 依次核对场所与会话均已闭合，返回 `CompletedSession` 和 `CompletedMemoryVenue`。
 
 可信宿主可以在同一有限任务的两次 `run` 之间，通过 `PerpetualBacktestTask::request_cancel` 提交 `OnlyCancelOrderRequest`。入口采用正在运行的场所时钟，并返回原 Broker 的派发状态。场所关闭后会在登记撤单前拒绝请求。派发后继续推进同一任务，只有原始终态和累计成交证明齐备才释放剩余额度。重放含宿主撤单的回测时，在同一可见事件处提交同一请求。[宿主撤单入口](src/trading/backtest/perpetual.rs)
 
-[`SpotSessionOwner`](src/trading/spot_owner.rs) 与 `MemoryBacktestVenue` 通过 `backtest_with_ports` 接入统一事件循环。`OrderIntent::quote_market_buy` 声明报价币本金上限，装配时核对委托单位和金额，并提供冻结费用上限和市场准入政策。策略账户以当前已见收盘价估算基础币，以运行绑定复核的固定报价计算第三币价值。缺少非零币种估值时保留原币余额，策略账户返回估值缺失。待对账回报继续留在原 Broker 日志中，场所允许处理随后到达的事实，并用推进后的原日志重新检查；输入耗尽仍未闭合时返回 `VENUE_SPOT_RECONCILIATION_INCOMPLETE`。
+[`SpotSessionOwner`](src/trading/spot_owner.rs) 与 `MemoryBacktestVenue` 通过 `backtest_with_ports` 接入统一事件循环。`OrderIntent::quote_market_buy` 声明报价币本金上限，装配时核对委托单位和金额，并提供冻结费用上限和市场准入政策。待对账回报继续留在原 Broker 日志中，场所允许处理随后到达的事实，并用推进后的原日志重新检查。输入耗尽后仍未闭合时返回 `VENUE_SPOT_RECONCILIATION_INCOMPLETE`。
 
 [`Session::spot_replay_checkpoint` 和 `restore_spot_prefix`](src/trading/spot_replay.rs) 用调用方保留的摘要绑定现货会话与原 Broker 日志。恢复沿原观察的可见前缀重新验证成交、补费、终态和回执。成交已经入账但 Broker 尚未确认时，补费继续待对账。恢复后先确认原成交，再处理补费，重放期间成交和费用各入账一次。已确认的部分成交及未闭合冻结随同前缀恢复，调用方再接回受控场所。
+
+装配 `SpotSessionOwner` 和 `MemoryBacktestVenue` 时，统一回放先应用闭合行情前缀内可见的 Broker 回报，再用原收盘价和冻结 Run 绑定的固定模型换算价生成本拍 Account 估值。策略与结果共用 Account 权益。非零资产缺少换算价或 Broker 待对账时，本拍权益不可用。因子和回报继续推进，`BarOutcome::decision_block` 给出本拍未调用策略的原因。期初缺价时完整收益和回撤保持不可用。 [有限模拟场所](src/trading/backtest/memory_venue.rs)
+
+`MemoryBacktestVenue::spot_replay_checkpoint` 导出绑定 Run 的冻结行情、原 Broker 观察前缀和会话记录。现场通过 `SpotSessionOwner::finish_with_venue` 核对已完成场所。冷读用 `Session::restore_spot_prefix` 重放，并把返回的 Broker、原场所轨迹字节和单独留存的摘要传入 `Session::finish_spot_replay`。完成时核对冻结 Bar 全数、终止推进时点、Broker 协议日志头和逐笔原回报及应用顺序，所得经济结果绑定原场所轨迹头。绑定了执行驱动的现货会话从首柱前就需要原场所终止证据。终止前可恢复已有前缀，完成请求会被拒绝。 [现货会话恢复](src/trading/spot_replay.rs)
 
 该入口接受一个标的和一个策略资金簇。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 通过公共 `verify_callback_backtest` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
 

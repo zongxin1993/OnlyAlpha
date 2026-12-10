@@ -111,19 +111,37 @@ impl Manager {
     /// Rebuild the whole Account path from its owning journal. Genesis time is explicit.
     pub fn performance(&self, initial_time: &OnlyTimestamp) -> Result<Performance, Error> {
         let mut candidate = self.fresh()?;
-        let initial = analytical(&candidate.snapshot()["equity"])?;
+        let spot = self.state.spot.is_some();
+        let equity_value = |snapshot: &Value| {
+            if spot && snapshot["equity"].is_null() {
+                return Err(err("ACCOUNT_SPOT_EQUITY_UNAVAILABLE"));
+            }
+            analytical(&snapshot["equity"])
+        };
+        let initial = equity_value(&candidate.snapshot())?;
         let mut points = Vec::new();
         let mut external = Decimal::zero();
         let mut occurred = false;
         let mut peak = initial.clone();
         let mut maximum: Option<Decimal> = None;
         let mut current = None;
+        let mut needs_spot_valuation = false;
         let mut flags = BTreeSet::<String>::new();
         let genesis = json!({"configuration":hash(&self.config),"time":initial_time.unix_nanos().to_string()});
         let mut source = json!({"kind":"ACCOUNT_CREATED","command":Value::Null,"cause":hash(&genesis),"source_time":initial_time.unix_nanos().to_string().parse::<onlyalpha_json::Number>().expect("integer spelling")});
         let checkpoint = self.replay_performance(&mut candidate, initial_time, |candidate, step| {
             let is_genesis = step.is_none();
             if let Some(step) = step {
+                if spot {
+                    match step.command["op"].as_str() {
+                        Some("SPOT_VALUATION") => needs_spot_valuation = false,
+                        Some("SPOT_TRADE") => {
+                            needs_spot_valuation = true;
+                            return Ok(());
+                        }
+                        _ => return Ok(()),
+                    }
+                }
                 if let Some(change) = step.cash_change {
                     external += change.cash_delta;
                     occurred = true;
@@ -132,7 +150,7 @@ impl Manager {
                 source = json!({"kind":command["op"],"command":command["command_id"],"cause":hash(command),"upstream_cause":command["cause"],"source_time":command["time"],"outcome":format!("{:?}",step.status)});
             }
             let snapshot = candidate.snapshot();
-            let equity = analytical(&snapshot["equity"])?;
+            let equity = equity_value(&snapshot)?;
             if equity >= peak {
                 peak = equity.clone();
             }
@@ -156,8 +174,11 @@ impl Manager {
             points.push(json!({"sequence":points.len(),"account_sequence":snapshot["sequence"],"time":time,"source":source["kind"],"source_time":source["source_time"],"cause":source["cause"],"provenance":source,"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred,"snapshot":snapshot}));
             Ok(())
         })?;
+        if needs_spot_valuation {
+            return Err(err("ACCOUNT_SPOT_EQUITY_UNAVAILABLE"));
+        }
         let final_snapshot = candidate.snapshot();
-        let final_equity = analytical(&final_snapshot["equity"])?;
+        let final_equity = equity_value(&final_snapshot)?;
         if initial <= Decimal::zero() {
             flags.insert("ZERO_INITIAL_EQUITY".into());
         }

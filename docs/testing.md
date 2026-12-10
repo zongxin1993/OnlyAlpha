@@ -17,7 +17,25 @@ python3 scripts/unit_tests.py
 
 ## 功能测试与专项验证
 
-Rust 库的 Cargo 集成目标属于功能测试，性能基准归所属库的 `benches/`。两者在当前阶段均不执行。原 Backend 和产品集成环境已退役，依赖服务的 Web、OpenAPI、数据库发布和恢复均无可运行验证链路。
+Rust 库的 Cargo 集成目标属于功能测试，性能基准归所属库的 `benches/`。Backend 一期第 2 步仅恢复 Binance 数据插件的 `backtest-input-evidence` 集成目标。
+
+一期 Backend 功能测试放在根 `test/`，按被测功能组织。当前可在 Mac 宿主运行 CLI 用例。
+
+```bash
+python3 scripts/func_test.py --area cli
+```
+
+该入口调用实际构建的 `OnlyAlpha`，检查帮助、版本、回测的三种调用方式，以及缺少必填项或参数冲突时的诊断和退出码。
+
+回测输入验收独立执行，无需数据库。`python3 scripts/func_test.py --area backtest-input` 先经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 的前缀、现货权益和资金费具名单测，再运行 Binance 数据插件的 `backtest-input-evidence`。Runtime 单测使用仓内受控样本。
+
+将 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指向 `2026-12-01 UTC` 币安 BTCUSDT 取证目录。在 `spot/`、`contract/`、`mark/`、`index/` 中分别准备 `official-zip.body`、`official-checksum.body`、`original.csv`，并保留两份响应的 `.capture.json` 与 `.headers`。在 `funding/` 准备 `www-funding-rate`、`funding-paged-1` 至 `funding-paged-3`、`funding-after-right` 和 `funding-exact-slot` 的 `.body` 与 `.json` 原件。验收离线核对固定摘要、来源角色及分钟槽，并用 Mac 宿主的 `/usr/bin/unzip` 核对每个 ZIP 的唯一成员与回放 CSV 字节一致。
+
+整日正例通过 Runtime 的生产入口执行币安 BTCUSDT 现货和 USD-M 两市场，每类官方归档消费 1,440 个连续分钟槽。普通闭合数据在模型收盘时点可见，最后一根在次日零点交付并归入当天。按原始毫秒及同记录 MARK 核对资金费，报告匹配冻结模拟参数和独立数值预期。08:00 和 16:00 的原金样、同刻顺序、晚到修订和冷读恢复另用受控样本验证。缺必需用例、忽略、零执行、缺原件或断言失败均以非零退出。
+
+真实历史规则的生效区间、实际截仓与同毫秒顺序、结算和四类行情首次可见性单独取证，并标注未证字段。分钟回测采用冻结的模拟口径，历史专项的缺证不阻塞这一验收。
+
+`python3 scripts/func_test.py` 运行宿主预检及正式 Backend 功能用例。数据库预检和后续正式入口验收待接入。独立 Web 验证继续暂停。
 
 后续恢复产品验证时，以正式 UI 或版本化 API 进入真实应用，使用受控数据与隔离的测试命名空间。验证 PostgreSQL 时保留 `_test` 身份检查、低权限角色、配对状态、恢复与清理的归属约束。Rust 内存会话的测试不能证明数据库事务已经提交。
 

@@ -1,6 +1,7 @@
 //! 冻结行情与内存虚拟券商的有限回测装配。
 use super::{
-    Error, Inputs, MarketInput, boundary, err, hash, perpetual_reference::PerpetualReferences,
+    Error, Inputs, MarketInput, boundary, err, perpetual_reference::PerpetualReferences,
+    virtual_input_fingerprint,
 };
 use crate::{
     MarketBar, ResearchPanel, RunConfiguration,
@@ -8,6 +9,7 @@ use crate::{
         BacktestVenue, FiniteEconomicOwner, ObservationState, VenueFacts, VirtualVenue,
     },
 };
+use onlyalpha_broker::source_recovery::FiniteApplicationOrder;
 use onlyalpha_broker::{BrokerCommand, CommandState, Fact, Scope};
 use onlyalpha_broker_virtual::{CompletedMemoryVenue, MemoryVirtualActor};
 use onlyalpha_domain::{
@@ -31,19 +33,20 @@ pub struct MemoryBacktestVenue<'a> {
     terminal_at: i64,
     closed: bool,
     cash_spot: bool,
+    spot_market: Option<std::sync::Arc<crate::trading::spot_owner::SpotMarketCut>>,
     references: Option<PerpetualReferences>,
+    application_order: Option<FiniteApplicationOrder>,
     deferred: BTreeMap<String, (u64, String)>,
 }
 
 impl<'a> MemoryBacktestVenue<'a> {
     pub fn input_fingerprint(panel: &ResearchPanel, inputs: &Inputs, terminal_at: i64) -> String {
-        hash(&json!([
-            "BACKTEST_VIRTUAL_MARKET_V1",
+        virtual_input_fingerprint(
             panel.snapshot(),
             panel.content_digest(),
-            inputs.fingerprint(),
-            terminal_at
-        ]))
+            terminal_at,
+            inputs,
+        )
     }
 
     pub fn new(
@@ -73,7 +76,7 @@ impl<'a> MemoryBacktestVenue<'a> {
             for (leg, input) in slice.iter().enumerate() {
                 let bar = input.bar();
                 if bar.instrument_id() != &panel.instrument_ids()[leg]
-                    || &input.event_ns() != panel.timestamps()[row].unix_nanos()
+                    || &input.visible_ns() != panel.timestamps()[row].unix_nanos()
                 {
                     return Err(err("VENUE_BAR_RELATION"));
                 }
@@ -95,7 +98,7 @@ impl<'a> MemoryBacktestVenue<'a> {
         }
         if records
             .last()
-            .is_some_and(|last| last.event_ns() > terminal_at.into())
+            .is_some_and(|last| last.visible_ns() > terminal_at.into())
         {
             return Err(err("VENUE_TERMINAL_TIME"));
         }
@@ -129,7 +132,16 @@ impl<'a> MemoryBacktestVenue<'a> {
             terminal_at,
             closed: false,
             cash_spot: config["schema_version"] == 4,
+            spot_market: (config["schema_version"] == 4).then(|| {
+                std::sync::Arc::new(crate::trading::spot_owner::SpotMarketCut::new(
+                    panel.snapshot(),
+                    panel.content_digest(),
+                    terminal_at,
+                    inputs,
+                ))
+            }),
             references: None,
+            application_order: None,
             deferred: BTreeMap::new(),
         })
     }
@@ -151,6 +163,40 @@ impl<'a> MemoryBacktestVenue<'a> {
 
     fn can_defer_observations(&self) -> bool {
         self.cash_spot || self.references.is_some()
+    }
+
+    fn retain_application_order(&mut self, owner: &impl FiniteEconomicOwner) -> Result<(), Error> {
+        if self.references.is_none() && !self.cash_spot {
+            return Ok(());
+        }
+        let Some((input_pin, events)) = owner.finite_application_inputs() else {
+            if self.cash_spot {
+                return Ok(());
+            }
+            return Err(err("VENUE_APPLICATION_ORDER_UNAVAILABLE"));
+        };
+        let order = match &mut self.application_order {
+            Some(order) => order,
+            slot @ None => slot.insert(boundary(FiniteApplicationOrder::new(
+                &self.configuration,
+                input_pin,
+            ))?),
+        };
+        if !order.matches_run(owner.configuration().fingerprint(), input_pin) {
+            return Err(err("VENUE_APPLICATION_ORDER_BINDING"));
+        }
+        let new_events = events
+            .get(order.anchors().len()..)
+            .ok_or_else(|| err("VENUE_APPLICATION_ORDER_PREFIX"))?;
+        let position = self.actor.source_sequence();
+        for event in new_events {
+            let input = event.input();
+            let identity = input["input_id"]
+                .as_str()
+                .ok_or_else(|| err("VENUE_APPLICATION_ORDER_INPUT"))?;
+            boundary(order.push(position, identity, &onlyalpha_broker::digest(input)))?;
+        }
+        Ok(())
     }
 
     pub(super) fn open(&mut self, opening: &super::OpeningInput) -> Result<(), Error> {
@@ -187,7 +233,27 @@ impl<'a> MemoryBacktestVenue<'a> {
         if let Some(references) = &self.references {
             references.verify_drained()?;
         }
-        boundary(self.actor.finish())
+        if (self.cash_spot || self.references.is_some()) && self.application_order.is_none() {
+            return Err(err("VENUE_APPLICATION_ORDER_UNAVAILABLE"));
+        }
+        boundary(
+            self.actor
+                .finish_with_application_order(self.application_order),
+        )
+    }
+
+    /// 导出现金现货前缀，用原冻结输入和当前有限 Broker 日志恢复经济结果。
+    pub fn spot_replay_checkpoint(
+        &self,
+        session: &crate::Session,
+    ) -> Result<(Value, String), Error> {
+        if !self.cash_spot
+            || session.configuration().fingerprint() != self.configuration
+            || session.binding().record()["input_pin"] != self.input_fingerprint
+        {
+            return Err(err("VENUE_INPUT_BINDING"));
+        }
+        session.spot_replay_checkpoint_with_market(self.actor.broker(), self.spot_market.as_deref())
     }
 }
 
@@ -237,6 +303,7 @@ impl<O: FiniteEconomicOwner> VenueFacts<O> for MemoryBacktestVenue<'_> {
 
     fn acknowledge(&mut self, owner: &O, fact: &Fact) -> Result<(), Error> {
         boundary(self.actor.acknowledge(owner, fact.identity()))?;
+        self.retain_application_order(owner)?;
         self.deferred.remove(fact.identity());
         Ok(())
     }
@@ -260,13 +327,24 @@ impl<O: FiniteEconomicOwner> VenueFacts<O> for MemoryBacktestVenue<'_> {
 }
 
 impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
+    fn close_market_prefix(&mut self, owner: &mut O, market: &MarketBar) -> Result<(), Error> {
+        if let Some(cut) = &self.spot_market {
+            let index = self
+                .cursor
+                .checked_sub(1)
+                .ok_or_else(|| err("VENUE_BAR_RELATION"))?;
+            owner.apply_frozen_spot_market(self.actor.broker(), cut, index, market)?;
+        }
+        Ok(())
+    }
+
     fn prepare_market(&mut self, market: &MarketBar) -> Result<(), Error> {
         let (row, _) = self.records[self.cursor..]
             .split_at_checked(market.instruments().len())
             .ok_or_else(|| err("VENUE_BAR_MISSING"))?;
         for (input, id) in row.iter().zip(market.instruments()) {
             if input.bar().instrument_id() != id
-                || &input.event_ns() != market.timestamp().unix_nanos()
+                || &input.visible_ns() != market.timestamp().unix_nanos()
             {
                 return Err(err("VENUE_BAR_RELATION"));
             }
@@ -275,7 +353,9 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
             boundary(self.actor.on_bar(sequence, input.bar()))?;
         }
         if let Some(references) = &mut self.references {
-            references.observe_economic_clock(boundary(u64::try_from(self.actor.now()))?);
+            for input in row {
+                references.observe_economic_clock(boundary(u64::try_from(input.event_ns()))?);
+            }
         }
         self.cursor += row.len();
         Ok(())
@@ -288,8 +368,18 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
     ) -> Result<(), Error> {
         if let Some(references) = &mut self.references {
             let at = boundary(u64::try_from(market.timestamp().unix_nanos()))?;
+            if references.next_frame() == Some((at, true))
+                && self
+                    .records
+                    .get(self.cursor)
+                    .is_some_and(|input| input.event_ns() < at.into())
+            {
+                boundary(self.actor.advance(boundary(i64::try_from(at))?))?;
+                references.observe_economic_clock(at);
+            }
             references.prepare(at, &self.actor, owner)?;
         }
+        self.retain_application_order(owner)?;
         <Self as VirtualVenue<O>>::prepare_market(self, market)
     }
 
@@ -312,6 +402,7 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
             references.observe_economic_clock(at);
         }
         references.prepare(at, &self.actor, owner)?;
+        self.retain_application_order(owner)?;
         Ok(true)
     }
 
@@ -322,6 +413,7 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
                 references.verify_drained()?;
             }
         }
+        self.retain_application_order(owner)?;
         Ok(())
     }
 
@@ -330,7 +422,11 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
             return Err(err("VENUE_UNCONSUMED_BARS"));
         }
         if !self.closed {
-            boundary(self.actor.advance(self.terminal_at))?;
+            if self.references.is_some() || self.cash_spot {
+                boundary(self.actor.drain(self.terminal_at))?;
+            } else {
+                boundary(self.actor.advance(self.terminal_at))?;
+            }
             self.closed = true;
         }
         Ok(())
@@ -368,6 +464,7 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
         if self.closed {
             return Err(err("VENUE_INPUT_CLOSED"));
         }
+        self.retain_application_order(owner)?;
         boundary(self.actor.dispatch(owner, command))
     }
 }

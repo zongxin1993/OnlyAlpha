@@ -25,9 +25,7 @@ use onlyalpha_runtime::{
     CompletedSession, OnlyAlphaRuntime, RunBinding, RunConfiguration, TradingRunState,
     trading::{
         NamedFactorExpr,
-        backtest::{
-            PerpetualBacktestRequest, PerpetualBacktestTask, SingleInstrumentReplay, Source,
-        },
+        backtest::{PerpetualBacktestRequest, SingleInstrumentReplay, Source},
         callback::FrozenFactor,
     },
 };
@@ -54,10 +52,6 @@ use std::{error::Error, fs, path::Path};
 
 #[path = "../usdm_archive_replay.rs"]
 mod archive;
-#[path = "../usdm_funding_sim_replay.rs"]
-mod funding_sim;
-#[path = "../funding_sim_evidence.rs"]
-mod funding_sim_evidence;
 
 const DATA_VERSION: &str = "fixture-v2";
 const FUNDING_BOUNDARY: u64 = 1_788_249_600_000_000_000;
@@ -279,10 +273,9 @@ fn read_reference_rows(
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    static STRATEGIES: [NativeInstrumentEntry; 3] = [
+    static STRATEGIES: [NativeInstrumentEntry; 2] = [
         NativeInstrumentEntry::of::<LongRoundTrip>(),
         NativeInstrumentEntry::of::<archive::ArchiveRoundTrip>(),
-        NativeInstrumentEntry::of::<funding_sim::FundingLong>(),
     ];
     let kernel = sha256_hex(&fs::read(std::env::current_exe()?)?);
     let registry = NativeInstrumentRegistry::install(&kernel, &STRATEGIES)?;
@@ -295,13 +288,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&result)?);
             return Ok(());
         }
-        (Some(option), Some(directory), None) if option == "--funding-sim-archive-dir" => {
-            let result = funding_sim::run(Path::new(&directory), &runner)?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
-            return Ok(());
-        }
         _ => {
-            return Err("usage: usdm_perpetual [--archive-dir <directory> | --funding-sim-archive-dir <directory>]".into());
+            return Err("usage: usdm_perpetual [--archive-dir <directory>]".into());
         }
     }
     let session = run_sample(controlled_sample(&instrument()?)?, &runner)?;
@@ -446,25 +434,7 @@ fn run_sample(
     sample: ReplaySample<'_>,
     runner: &ReplayRunner,
 ) -> Result<CompletedSession, Box<dyn Error>> {
-    run_configured_sample(
-        sample,
-        runner,
-        serde_json::from_str(SIMULATION_CONFIGURATION)?,
-        |mut task| {
-            if !matches!(task.run(|_, _| Ok(()))?, TradingRunState::Drained) {
-                return Err("USD-M sample did not drain".into());
-            }
-            Ok(task.finish()?.0)
-        },
-    )
-}
-
-fn run_configured_sample<T>(
-    sample: ReplaySample<'_>,
-    runner: &ReplayRunner,
-    mut config: Value,
-    run: impl FnOnce(PerpetualBacktestTask<'_>) -> Result<T, Box<dyn Error>>,
-) -> Result<T, Box<dyn Error>> {
+    let mut config: Value = serde_json::from_str(SIMULATION_CONFIGURATION)?;
     let calendar = OnlyTradingCalendar::from_record(&json!({
         "schema_version":1,"calendar_id":{"schema_version":1,"value":"binance-usdm"},
         "venue_id":{"schema_version":1,"value":"BINANCE"},
@@ -537,7 +507,7 @@ fn run_configured_sample<T>(
         revision,
         strategy.execution_fingerprint(),
     )?;
-    let task = OnlyAlphaRuntime::new()?.backtest_perpetual(PerpetualBacktestRequest {
+    let mut task = OnlyAlphaRuntime::new()?.backtest_perpetual(PerpetualBacktestRequest {
         replay: &sample.replay,
         calendar: &calendar,
         configuration: &configuration,
@@ -548,7 +518,10 @@ fn run_configured_sample<T>(
         terminal_at: sample.terminal_at,
         clock_steps: &sample.clocks,
     })?;
-    run(task)
+    if !matches!(task.run(|_, _| Ok(()))?, TradingRunState::Drained) {
+        return Err("USD-M sample did not drain".into());
+    }
+    Ok(task.finish()?.0)
 }
 
 fn flat_at_end(result: &Value) -> bool {

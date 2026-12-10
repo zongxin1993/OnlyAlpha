@@ -54,7 +54,21 @@ impl SingleInstrumentReplay {
         calendar: &OnlyTradingCalendar,
     ) -> Result<StrategyInputBinding, Error> {
         let bar = self.inputs.records()[0].bar();
-        single_instrument_input_binding(bar.instrument_id(), bar.bar_type().semantic(), calendar)
+        let mut binding = single_instrument_input_binding(
+            bar.instrument_id(),
+            bar.bar_type().semantic(),
+            calendar,
+        )?;
+        if self
+            .inputs
+            .records()
+            .iter()
+            .any(|input| input.bar().ts_init() != input.bar().ts_event())
+        {
+            binding.visibility_policy_sha256 =
+                hash(&json!({"schema_version":1,"kind":"ORDERED_FIRST_VISIBLE_RAW_BAR_CLOSE"}));
+        }
+        Ok(binding)
     }
 }
 
@@ -77,6 +91,14 @@ impl<'a> BoundCallbackBacktest<'a> {
         strategy: &'a dyn CallbackStrategy,
         policy: &dyn NextOpenPolicy,
     ) -> Result<Self, Error> {
+        if replay
+            .inputs
+            .records()
+            .iter()
+            .any(|input| input.bar().ts_init() != input.bar().ts_event())
+        {
+            return Err(err("CALLBACK_INPUT_BINDING"));
+        }
         let config = configuration.record();
         let scope = broker.scope().record();
         let cash = broker.initial_cash();

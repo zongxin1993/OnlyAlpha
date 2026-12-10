@@ -25,10 +25,13 @@ impl StrategyPort for BuyAtStart {
     fn decide(
         &self,
         instrument: &OnlyInstrumentId,
-        _: &[NamedFactor],
+        factors: &[NamedFactor],
         account: &ReadonlyAccountState,
     ) -> Result<Vec<OrderIntent>> {
-        if account.timestamp() != &self.first_close {
+        let trigger = "100".parse().unwrap();
+        if account.timestamp() != &self.first_close
+            || factors.first().and_then(NamedFactor::value) != Some(&trigger)
+        {
             return Ok(Vec::new());
         }
         assert_eq!(account.total_equity(), &self.equity);
@@ -60,23 +63,69 @@ fn run_spot_backtest(
     matching_quantity: &str,
     capacity: Option<CapacityCase<'_>>,
 ) {
-    let bars = vec![
-        bars::bar(1, "100.00"),
-        bars::bar(2, "100.00"),
-        bars::bar(3, "120.00"),
-    ];
+    observe_spot_backtest(intent_amount, matching_quantity, capacity, None, |_, _| {
+        Ok(())
+    });
+}
+
+fn observe_spot_backtest(
+    intent_amount: &str,
+    matching_quantity: &str,
+    capacity: Option<CapacityCase<'_>>,
+    prefix_bars: Option<Vec<onlyalpha_domain::market::OnlyBar>>,
+    observe: impl FnMut(&TradingEvent, EventOutcome) -> Result<()>,
+) {
+    observe_spot_case(
+        intent_amount,
+        matching_quantity,
+        capacity,
+        prefix_bars,
+        false,
+        Some("25"),
+        observe,
+    );
+}
+
+fn observe_spot_case(
+    intent_amount: &str,
+    matching_quantity: &str,
+    capacity: Option<CapacityCase<'_>>,
+    prefix_bars: Option<Vec<onlyalpha_domain::market::OnlyBar>>,
+    equity_sample: bool,
+    fee_asset_rate: Option<&str>,
+    observe: impl FnMut(&TradingEvent, EventOutcome) -> Result<()>,
+) {
+    let check_prefix = prefix_bars.is_some();
+    let bars = prefix_bars.unwrap_or_else(|| {
+        if equity_sample {
+            vec![
+                bars::bar(1, "100.00"),
+                bars::bar(2, "100.00"),
+                bars::bar(3, "110.00"),
+                bars::bar(4, "90.00"),
+            ]
+        } else {
+            vec![
+                bars::bar(1, "100.00"),
+                bars::bar(2, "100.00"),
+                bars::bar(3, "120.00"),
+            ]
+        }
+    });
     let symbol = bars[0].instrument_id().to_string();
     let first_close = OnlyTimestamp::from_datetime(*bars[0].ts_event());
     let start = OnlyTimestamp::from_datetime(*bars[0].bar_start());
     let terminal_at =
-        i64::try_from(OnlyTimestamp::from_datetime(*bars[2].ts_event()).unix_nanos()).unwrap() + 1;
+        i64::try_from(OnlyTimestamp::from_datetime(*bars.last().unwrap().ts_event()).unix_nanos())
+            .unwrap()
+            + 1;
     let feed = Source::new(
         &"a".repeat(64),
         &"b".repeat(64),
         &"c".repeat(64),
         "recorded",
         1,
-        3,
+        bars.len() as u64,
     )
     .unwrap();
     let inputs = Inputs::new(
@@ -95,7 +144,10 @@ fn run_spot_backtest(
     let btc = json!({"schema_version":1,"code":"BTC","precision":3,"currency_type":"CRYPTO"});
     let bnb = json!({"schema_version":1,"code":"BNB","precision":3,"currency_type":"CRYPTO"});
     let usdt = json!({"schema_version":1,"code":"USDT","precision":2,"currency_type":"CRYPTO"});
-    let principal = json!({"schema_version":1,"amount":"100.00","currency":usdt});
+    let principal_amount = if equity_sample { "200.00" } else { "100.00" };
+    let start_cash = if equity_sample { "1000.00" } else { "100.00" };
+    let principal = json!({"schema_version":1,"amount":principal_amount,"currency":usdt});
+    let opening_balance = json!({"schema_version":1,"amount":start_cash,"currency":usdt});
     let budgets = capacity
         .as_ref()
         .map_or_else(|| std::slice::from_ref(&intent_amount), |case| case.budgets);
@@ -109,15 +161,15 @@ fn run_spot_backtest(
     config["schema_version"] = json!(4);
     config["account_checkpoint_version"] = json!(5);
     config["currency"] = usdt.clone();
-    config["initial_cash"] = json!("100.00");
-    config["capitals"]["cluster"] = json!("100.00");
+    config["initial_cash"] = json!(start_cash);
+    config["capitals"]["cluster"] = json!(start_cash);
     config["instruments"][0]["id"] = json!(symbol);
     config["instruments"][0]["quantity_precision"] = json!(3);
     config["profiles"]["cluster"]["instruments"] = json!([symbol]);
-    config["spot_balances"] = json!([principal,
+    config["spot_balances"] = json!([opening_balance,
         {"schema_version":1,"amount":"0.000","currency":btc},
         {"schema_version":1,"amount":"1.000","currency":bnb}]);
-    if capacity.is_some() {
+    if capacity.is_some() || equity_sample {
         config["spot_balances"].as_array_mut().unwrap().pop();
     }
     config["spot_base_currencies"] = json!({(symbol):btc});
@@ -126,25 +178,32 @@ fn run_spot_backtest(
     let configuration = RunConfiguration::from_record(config.clone()).unwrap();
     let input_pin = MemoryBacktestVenue::input_fingerprint(panel, &inputs, terminal_at);
     let artifact = "d".repeat(64);
-    let rates = if capacity.is_some() {
+    let rates = if capacity.is_some() || equity_sample {
         BTreeMap::new()
     } else {
-        BTreeMap::from([("BNB".into(), "25".parse().unwrap())])
+        fee_asset_rate
+            .map(|rate| ("BNB".into(), rate.parse().unwrap()))
+            .into_iter()
+            .collect()
     };
     let mut venue_settings = json!({"matching":{"type":"NEXT_BAR_CASH_SPOT","partial_fill":{"mode":"SCHEDULE","steps":[
         {"bar_offset":1,"quantity":"0.2"},{"bar_offset":2,"quantity":"0.3"}
     ]}},"latency":{"fill_ns":1}});
+    if equity_sample {
+        venue_settings = json!({"matching":{"type":"NEXT_BAR_CASH_SPOT","partial_fill":{"mode":"SCHEDULE","steps":[{"bar_offset":1,"quantity":"2.000"}]}}});
+    }
     let source = |settings: &Value| {
         let venue = VirtualBroker::new(
             scope.clone(),
             &artifact,
-            OnlyMoney::from_record(&principal).unwrap(),
+            OnlyMoney::from_record(&opening_balance).unwrap(),
             settings,
         )
         .unwrap();
-        onlyalpha_broker::digest(venue.source_binding())
+        venue.source_binding().clone()
     };
-    let declared_source = source(&venue_settings);
+    let broker_binding = source(&venue_settings);
+    let declared_source = onlyalpha_broker::digest(&broker_binding);
     let binding = RunBinding::for_callback(
         &configuration,
         &artifact,
@@ -156,8 +215,11 @@ fn run_spot_backtest(
     .unwrap()
     .with_execution_fingerprint(&spot_execution_fingerprint(&declared_source, &rates))
     .unwrap();
-    venue_settings["matching"]["partial_fill"]["steps"][1]["quantity"] = json!(matching_quantity);
-    let actual_source = source(&venue_settings);
+    if !equity_sample {
+        venue_settings["matching"]["partial_fill"]["steps"][1]["quantity"] =
+            json!(matching_quantity);
+    }
+    let actual_source = onlyalpha_broker::digest(&source(&venue_settings));
     let venue = MemoryBacktestVenue::new(
         &configuration,
         panel,
@@ -180,10 +242,12 @@ fn run_spot_backtest(
     request["price"] = Value::Null;
     let request = OnlyOrderRequest::from_record(&request).unwrap().to_record();
     let reserve_quote_fee = capacity.is_some();
-    let fee = if reserve_quote_fee {
-        json!({"schema_version":1,"amount":"1.00","currency":usdt})
+    let fees = if equity_sample {
+        json!([])
+    } else if reserve_quote_fee {
+        json!([{"maximum":{"schema_version":1,"amount":"1.00","currency":usdt},"from_credit":false}])
     } else {
-        json!({"schema_version":1,"amount":"0.003","currency":bnb})
+        json!([{"maximum":{"schema_version":1,"amount":"0.003","currency":bnb},"from_credit":false}])
     };
     let owner = SpotSessionOwner::new(
         Session::new(&configuration, &binding).unwrap(),
@@ -201,7 +265,7 @@ fn run_spot_backtest(
             request["quote_budget"] = principal.clone();
             Ok(
                 json!({"schema_version":1,"request":request,"principal":principal,
-                "fee_budget":[{"maximum":fee,"from_credit":false}],
+                "fee_budget":fees,
                 "market":{"schema_version":1,"verdict":"ACCEPT",
                     "source_ref":format!("market-{}", intent.reason_code()),
                     "request_digest":fingerprint(&request)}}),
@@ -218,9 +282,15 @@ fn run_spot_backtest(
         BuyAtStart {
             first_close,
             budgets: intent_budgets,
-            equity: if reserve_quote_fee { "100" } else { "125" }
-                .parse()
-                .unwrap(),
+            equity: if equity_sample {
+                "1000"
+            } else if reserve_quote_fee {
+                "100"
+            } else {
+                "125"
+            }
+            .parse()
+            .unwrap(),
         },
         execution,
     );
@@ -229,6 +299,55 @@ fn run_spot_backtest(
         return;
     }
     let mut task = task.unwrap();
+    if !check_prefix
+        && !equity_sample
+        && capacity.is_none()
+        && intent_amount == "100.00"
+        && fee_asset_rate.is_some()
+    {
+        assert!(matches!(
+            task.run(|_, outcome| {
+                let EventOutcome::Market(outcome) = outcome else {
+                    panic!("the first market callback must precede all venue reports");
+                };
+                assert_eq!(outcome.intents().len(), 1);
+                assert!(outcome.decision_block().is_none());
+                Err(error("inspect the Account at the first strategy callback"))
+            }),
+            Err(TradingRunError::Consumption {error, ..})
+                if error.0 == "inspect the Account at the first strategy callback"
+        ));
+        let session = task.execution().owner().session();
+        let account = session.account_snapshot().unwrap();
+        assert_eq!(account["cash"], "100.00");
+        assert_eq!(account["equity"], "125.00");
+        let (checkpoint, digest) = task
+            .execution()
+            .venue()
+            .spot_replay_checkpoint(session)
+            .unwrap();
+        let (restored, _) = Session::restore_spot_prefix(
+            &configuration,
+            &binding,
+            &broker_binding,
+            &declared_source,
+            65536,
+            &checkpoint,
+            &digest,
+        )
+        .unwrap();
+        assert_eq!(restored.account_snapshot().unwrap(), account);
+        let mut forged = session.retained_facts()[0].input().clone();
+        assert_eq!(forged["op"], "SPOT_VALUATION");
+        forged["payload"]["strategy_rates"]["BNB"] = json!("26");
+        let working =
+            onlyalpha_execution::WorkingState::new(configuration.record().clone()).unwrap();
+        let execution = binding.record()["execution"].as_str().unwrap();
+        assert!(
+            matches!(working.check_spot_valuation(&forged, &bars[0], execution, true),
+            Err(error) if error.0 == "EXECUTION_SPOT_VALUATION_RATES")
+        );
+    }
     if let Some(case) = &capacity {
         assert!(matches!(
             task.run(|_, outcome| {
@@ -249,6 +368,7 @@ fn run_spot_backtest(
         let admitted: Vec<_> = session
             .retained_facts()
             .iter()
+            .filter(|event| event.input()["op"] != "SPOT_VALUATION")
             .map(|event| {
                 let input = event.input();
                 assert_eq!(input["op"], "ADMIT");
@@ -294,18 +414,59 @@ fn run_spot_backtest(
             );
         }
     }
-    let run = task.run(|_, _| Ok(()));
-    if capacity.is_none() && intent_amount != "100.00" {
+    let run = task.run(observe);
+    if fee_asset_rate.is_none() {
+        assert!(matches!(run.unwrap(), TradingRunState::Drained));
+        let (_, _, _, execution) = task.into_parts();
+        let (owner, venue) = execution.into_parts();
+        let completed_venue = venue.finish().unwrap();
+        let completed = owner.finish_with_venue(&completed_venue).unwrap();
+        let result = completed.economic_result();
+        assert_eq!(result["runtime_performance"]["status"], "UNAVAILABLE");
+        assert_eq!(result["execution"]["trade_count"], 0);
+        assert_eq!(result["final_account"]["equity"], Value::Null);
+        assert_eq!(
+            result["final_account"]["asset_balances"]["BNB"]["total"],
+            "1.000"
+        );
+        return;
+    }
+    if check_prefix {
+        assert!(matches!(run.unwrap(), TradingRunState::Drained));
+        return;
+    }
+    if !equity_sample && capacity.is_none() && intent_amount != "100.00" {
         assert!(
             matches!(run, Err(TradingRunError::Processing {error, ..}) if error.0 == "MEMORY_SPOT_INTENT_MISMATCH")
         );
-        assert_eq!(task.execution().owner().session().sequence(), 0);
+        assert!(
+            task.execution()
+                .owner()
+                .session()
+                .retained_facts()
+                .iter()
+                .all(|fact| fact.input()["op"] == "SPOT_VALUATION")
+        );
         return;
     }
     assert!(matches!(run.unwrap(), TradingRunState::Drained));
     let (_, _, _, execution) = task.into_parts();
     let (owner, venue) = execution.into_parts();
+    let checkpoint = equity_sample.then(|| venue.spot_replay_checkpoint(owner.session()).unwrap());
     let venue = venue.finish().unwrap();
+    if let Some((checkpoint, digest)) = checkpoint {
+        let (source_bytes, source_digest) = venue.spot_source_trace().unwrap();
+        assert_spot_equity(
+            owner.finish_with_venue(&venue).unwrap(),
+            &configuration,
+            &binding,
+            &broker_binding,
+            &declared_source,
+            (&checkpoint, &digest),
+            (&source_bytes, &source_digest),
+        );
+        return;
+    }
     if let Some(case) = capacity {
         let dispatched = venue
             .protocol_records()
@@ -314,10 +475,16 @@ fn run_spot_backtest(
             .count();
         assert_eq!(dispatched, case.admitted);
         if case.admitted == 0 {
-            assert!(owner.session().retained_facts().is_empty());
+            assert!(
+                owner
+                    .session()
+                    .retained_facts()
+                    .iter()
+                    .all(|fact| fact.input()["op"] == "SPOT_VALUATION")
+            );
             return;
         }
-        let completed = owner.finish().unwrap();
+        let completed = owner.finish_with_venue(&venue).unwrap();
         let result = completed.economic_result();
         let balances = &result["final_account"]["asset_balances"];
         assert_eq!(balances["USDT"]["frozen"], "0.00");
@@ -347,7 +514,7 @@ fn run_spot_backtest(
         })
         .collect::<Vec<_>>();
     assert_eq!(arrivals, ["ACCEPTED", "TRADE", "EXPIRED", "TRADE"]);
-    let completed = owner.finish().unwrap();
+    let completed = owner.finish_with_venue(&venue).unwrap();
     let result = completed.economic_result();
     assert_eq!(result["execution"]["trade_count"], 2);
     assert_eq!(
@@ -389,8 +556,214 @@ fn assert_first_buy(result: &Value, budget: &str) {
 }
 
 #[test]
+fn spot_equity_replays_the_account_and_visible_broker_prefix() {
+    observe_spot_case("200.00", "0.3", None, None, true, Some("25"), |_, _| Ok(()));
+}
+
+#[test]
+fn missing_spot_equity_keeps_market_progress_and_blocks_strategy() {
+    let mut closes = Vec::new();
+    observe_spot_case("100.00", "0.3", None, None, false, None, |_, outcome| {
+        let EventOutcome::Market(outcome) = outcome else {
+            panic!("a strategy without a current account cannot submit any order");
+        };
+        assert_eq!(
+            outcome.decision_block(),
+            Some("TRADING_STRATEGY_ACCOUNT_UNAVAILABLE")
+        );
+        assert!(outcome.intents().is_empty());
+        closes.push(outcome.values()[0][0].clone());
+        Ok(())
+    });
+    assert_eq!(
+        closes,
+        [
+            Some("100".parse().unwrap()),
+            Some("100".parse().unwrap()),
+            Some("120".parse().unwrap())
+        ]
+    );
+}
+
+fn assert_spot_equity(
+    completed: crate::CompletedSession,
+    config: &RunConfiguration,
+    binding: &RunBinding,
+    broker_binding: &Value,
+    broker_source: &str,
+    (checkpoint, digest): (&Value, &str),
+    (source_bytes, source_digest): (&[u8], &str),
+) {
+    let result = completed.economic_result();
+    let performance = &result["runtime_performance"];
+    let points = performance["timeline"].as_array().unwrap();
+    assert_eq!(result["execution"]["trade_count"], 1);
+    assert_eq!(points.len(), 5);
+    assert_eq!(points[3]["snapshot"]["cash"], "800.00");
+    assert_eq!(points[4]["snapshot"]["cash"], "800.00");
+    assert_eq!(
+        points[2]["snapshot"]["asset_balances"]["BTC"]["total"],
+        "2.000"
+    );
+    assert_eq!(points[3]["snapshot"]["equity"], "1020.00");
+    assert_eq!(points[4]["snapshot"]["equity"], "980.00");
+    assert_eq!(performance["summary"]["maximum_drawdown"], "-0.03921569");
+    let projected = completed.equity_points();
+    let trade = completed
+        .facts()
+        .iter()
+        .find(|fact| fact.input()["op"] == "FILL")
+        .unwrap();
+    assert!(projected[2]["execution_prefix"].as_u64().unwrap() > trade.sequence());
+    assert_eq!(projected[4]["drawdown"], "-0.03921569");
+
+    let restore = |raw: &Value, expected: &str| {
+        Session::restore_spot_prefix(
+            config,
+            binding,
+            broker_binding,
+            broker_source,
+            65536,
+            raw,
+            expected,
+        )
+    };
+    let (mut restored, restored_broker) = restore(checkpoint, digest).unwrap();
+    for seq in 1..=restored.sequence() {
+        restored.acknowledge(seq).unwrap();
+    }
+    let restored = restored
+        .finish_spot_replay(restored_broker, source_bytes, source_digest)
+        .unwrap();
+    assert_eq!(restored.economic_result(), result);
+    assert_eq!(restored.equity_points(), projected);
+
+    let first_valuation = checkpoint["applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|input| input["op"] == "SPOT_VALUATION")
+        .unwrap();
+    for (key, value) in [
+        ("ts_init", json!("2026-12-01T00:00:00.000Z")),
+        ("close", bars::bar(1, "90.00").to_record()["close"].clone()),
+    ] {
+        let mut forged = checkpoint.clone();
+        forged["applied"][first_valuation]["payload"]["market_input"]["bar"][key] = value;
+        let actual = fingerprint(&forged);
+        assert!(
+            matches!(restore(&forged, &actual), Err(error) if error.0 == "MEMORY_SPOT_MARKET_CUT")
+        );
+    }
+    let mut wrong_instrument = checkpoint.clone();
+    wrong_instrument["applied"][first_valuation]["payload"]["market_input"]["bar"]["bar_type"]["instrument_id"] =
+        "B.X".parse::<OnlyInstrumentId>().unwrap().to_record();
+    let actual = fingerprint(&wrong_instrument);
+    assert!(
+        matches!(restore(&wrong_instrument, &actual), Err(error) if error.0 == "MEMORY_SPOT_MARKET_CUT")
+    );
+    let mut missing = checkpoint.clone();
+    missing.as_object_mut().unwrap().remove("market");
+    assert!(restore(&missing, &fingerprint(&missing)).is_err());
+}
+
+#[test]
 fn public_backtest_ports_apply_budget_fills_and_terminal_in_the_shared_loop() {
     run_spot_backtest("100.00", "0.3", None);
+}
+
+#[test]
+fn changed_spot_suffix_keeps_the_first_decision_and_matches_the_next_bar_open_price() {
+    use onlyalpha_domain::market::OnlyBar;
+    use onlyalpha_market_data::{finite_input::Axis, observations::FrozenMarketObservations};
+
+    let first = bars::bar(1, "100.00");
+    let first_at = OnlyTimestamp::from_datetime(*first.bar_end());
+    let first_ns = i64::try_from(first_at.unix_nanos()).unwrap();
+    let revision_at = OnlyTimestamp::from_unix_nanos((first_ns + 1_000_000_000).into());
+    let next = |high: &str| {
+        let mut record = bars::bar(2, "91.00").to_record();
+        record["open"]["value"] = json!("107.00");
+        record["high"]["value"] = json!(high);
+        OnlyBar::from_record(&record).unwrap()
+    };
+    let replay = |bars| {
+        let mut prefix = None;
+        let mut prices = Vec::new();
+        observe_spot_backtest("100.00", "0.3", None, Some(bars), |event, outcome| {
+            match (event, outcome) {
+                (TradingEvent::Market(bar), EventOutcome::Market(outcome)) if prefix.is_none() => {
+                    prefix = Some((
+                        bar.timestamp().clone(),
+                        bar.cohort()[0]["close"].clone(),
+                        outcome.values().to_vec(),
+                        outcome.intents().to_vec(),
+                    ));
+                }
+                (TradingEvent::Market(_), EventOutcome::Market(outcome)) => {
+                    assert!(outcome.intents().is_empty());
+                }
+                (TradingEvent::Venue(fact), EventOutcome::VenueObserved) => {
+                    let record = fact.record();
+                    if record["kind"] == "TRADE" {
+                        prices.push(record["payload"]["fill"]["price"].clone());
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        (prefix.unwrap(), prices)
+    };
+    let (truncated, prices) = replay(vec![first.clone()]);
+    assert!(prices.is_empty());
+    let (at, close, factors, intents) = &truncated;
+    assert_eq!(at, &OnlyTimestamp::from_datetime(*first.ts_event()));
+    assert_eq!(close, &Some("100".parse().unwrap()));
+    assert_eq!(factors, &vec![vec![Some("100".parse().unwrap())]]);
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].intent().reason_code(), "spot-entry-0");
+
+    for (high, revised_close) in [("107.00", "81.00"), ("121.00", "119.00")] {
+        let mut revision = first.to_record();
+        revision["revision"] = json!(1);
+        revision["ts_init"] = json!(revision_at.to_datetime_exact().unwrap().to_string());
+        for field in ["open", "high", "low", "close"] {
+            revision[field]["value"] = json!(revised_close);
+        }
+        let following = next(high);
+        let full_at = OnlyTimestamp::from_datetime(*following.bar_end());
+        let observations = json!([first.to_record(), revision, following.to_record()]);
+        let bytes = onlyalpha_json::compact_bytes(&observations);
+        let minute = 60_000_000_000;
+        let axis = Axis::new(first_ns, first_ns + 2 * minute, minute, 2).unwrap();
+        let cut = FrozenMarketObservations::read(
+            &bytes,
+            &onlyalpha_market_data::digest(&observations),
+            axis,
+            first.bar_type(),
+        )
+        .unwrap();
+        assert_eq!(
+            cut.latest_at(0, &first_at).unwrap().to_record(),
+            first.to_record()
+        );
+        assert_eq!(
+            cut.latest_at(0, &revision_at).unwrap().to_record(),
+            revision
+        );
+        assert_eq!(
+            cut.original_bars_through(&first_at).unwrap(),
+            [first.clone()]
+        );
+
+        let (prefix, prices) = replay(cut.original_bars_through(&full_at).unwrap());
+        assert_eq!(prefix, truncated);
+        assert_eq!(
+            prices,
+            [json!({"schema_version":1,"value":"107.00","precision":2})]
+        );
+    }
 }
 
 #[test]

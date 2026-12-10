@@ -388,11 +388,21 @@ fn same_configuration_empty_position_cannot_fund_the_populated_account_and_ledge
             Ok(None)
         }
     }
-    let sample: Value = serde_json::from_str(include_str!(
+    let mut sample: Value = serde_json::from_str(include_str!(
         "../../../../test-data/execution/linear-perpetual.json"
     ))
     .unwrap();
     let mut config = sample["config"].clone();
+    // The initial mark is available before this fixture's admission and broker receipts.
+    let initial_mark = &mut sample["inputs"][0];
+    let mark_ns = initial_mark["time"].as_u64().unwrap() - 1_000;
+    let mark_time = onlyalpha_domain::time::OnlyTimestamp::from_unix_nanos(mark_ns.into())
+        .to_datetime_exact()
+        .unwrap()
+        .to_string();
+    initial_mark["time"] = json!(mark_ns);
+    initial_mark["payload"]["fact"]["ts_event"] = json!(mark_time);
+    initial_mark["payload"]["fact"]["ts_init"] = json!(mark_time);
     let inputs = sample["inputs"].as_array().unwrap();
     let mut rows = Vec::new();
     for input in inputs.iter().filter(|v| v["op"] == "MARK") {
@@ -760,7 +770,7 @@ fn same_configuration_empty_position_cannot_fund_the_populated_account_and_ledge
     let mut finite_inputs = inputs[..6].to_vec();
     let mut duplicate = finite_inputs[4].clone();
     duplicate["runtime_sequence"] = json!(7);
-    duplicate["time"] = finite_inputs[5]["time"].clone();
+    duplicate["time"] = json!(fund_visible);
     duplicate["input_id"] = json!("duplicate-finite-fill");
     duplicate["source_ref"] = json!("duplicate-finite-fill");
     finite_inputs.push(duplicate);
@@ -1007,7 +1017,7 @@ fn same_configuration_empty_position_cannot_fund_the_populated_account_and_ledge
                 &changed,
                 terminal_result.account_checkpoint(),
                 final_ns,
-                "EXECUTION_MARK_UNAVAILABLE",
+                "RESULT_FINITE_REFERENCE_MISSING",
             );
 
             for (input, code) in &invalid_requests {

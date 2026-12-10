@@ -16,11 +16,13 @@
 
 ## 公开接口
 
-配置 schema 4 接收显式现金现货初始资产和标的基础币映射。准入冻结本金、费用及市场证据，订单经济输入通过 `WorkingState::check_spot_observation` 绑定原 Broker 观察。持仓、订单、风险、费用、结算和逐币账户变化经同一个候选前缀成功后才一起安装。未知费用、冲突或没有闭合成交前缀的终态进入对账，保留冻结及原观察。完成时对照实际逐币资金指令、汇总余额和策略账本；当前接口没有冻结组合汇率的输入，完整绩效显式不可用。
+配置 schema 4 接收显式现金现货初始资产和标的基础币映射。准入冻结本金、费用及市场证据，订单经济输入通过 `WorkingState::check_spot_observation` 绑定原 Broker 观察。持仓、订单、风险、费用、结算和逐币账户变化经同一个候选前缀成功后才一起安装。未知费用、冲突或没有闭合成交前缀的终态进入对账，保留冻结及原观察。完成时对照逐币资金指令、余额和策略账本。
+
+`WorkingState::check_spot_valuation` 对照 Runtime 已核验的原闭合行情和估值时点，把同标的基础币价格交给 Account。有限结果按资金指令和 Account 的正式估值点生成权益曲线，缺少必要价格时返回 `SPOT_PORTFOLIO_VALUATION_UNAVAILABLE`。 [执行会话与有限结果](src/working.rs)
 
 schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/trading/spot_replay.rs) 核对实际 Broker 前缀。`Components::checkpoint` 只提供本地快照供观察。该配置下，通用 Store、`Components::restore` 与仅凭检查点复算准入会返回 `EXECUTION_SPOT_ORIGINAL_REPLAY_REQUIRED`。
 
-[`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs)提供未发布的常驻经济 owner。工作会话使用所属组件的订单、准入、费用、资金、仓位及结算规则。准入风险拒绝、账户容量拒绝和新开仓所需保证金数据缺证保留当前经济前缀。schema 3 的 MARK、FUNDING、成交和终态使用原凭据；schema 4 的多币种事务在候选前缀成功后才安装。Prepared、Store Ready 和外部派发权限仍由对应宿主管理。
+[`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs)提供未发布的常驻经济 owner。工作会话使用所属组件的订单、准入、费用、资金、仓位及结算规则。准入风险拒绝、账户容量拒绝和新开仓所需保证金数据缺证保留当前经济前缀。schema 3 的 MARK、INDEX、FUNDING、成交和终态使用原凭据。schema 4 的多币种事务在候选前缀成功后才安装。Prepared、Store Ready 和外部派发权限仍由对应宿主管理。
 
 [`Error::is_admission_rejection`](src/model.rs) 识别准入写入前的拒单。超过冻结保证金档位或已有委托的预留无法覆盖最坏成交顺序时，保留原拒单原因和经济前缀，继续处理后续可证成交与撤单。
 
@@ -32,13 +34,21 @@ schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/tr
 
 配置 3 还核对原编译正文的完整通用经济投影：产品/标的、LINEAR、账户模式、结算币、乘数、保证金曲线和完整 Funding schedule，不能保留原策略身份却替换经济参数。Funding 的当前成交 lineage 与经济边界数量分开证明；恢复在旧输入对应的真实连续交易前缀重新签发，不使用最终仓位替代旧前缀。
 
+对受控毫秒绑定，Execution 按名义槽确认唯一入账，按原始纳秒观察时刻校验可见性，要求现结 MARK 与费率为同一原行，并按毫秒仓位截点核对经济前缀。[有限结果冷读](src/finite_result.rs)接收独立固定的原 Broker 轨迹摘要、轨迹字节和冻结 Bar，复核同毫秒全部成员、首次发布、截至入账时已应用的成交和原入账前缀。显式毫秒 Run 的结果还绑定由已完成场所提供的整段轨迹终点摘要。每条已应用的受理、成交和终态必须按身份和完整正文对应原 Broker 事实，首次应用必须在原发布时点或之后，且完成结果须覆盖所有原事实。随后由 Position 和 Account 复算资金费及权益。缺原件、轨迹错配或使用旧的纯结果读入口均拒绝显式毫秒结算。
+
+显式毫秒 Run 从配置的 `funding_replay` 枚举样本应结算槽。样本起点必须是原 Broker 轨迹中的一根柱的开盘时点，终点必须等于轨迹中最后一根柱的闭合时点。允许轨迹在样本起点前包含预热柱。原 `DRAIN` 另与调用方冻结的 Run 终点核对。入账和恢复核对首个等价原对。整段冷读还拒绝后续观察到的经济冲突。原经济时钟须严格越过仓位截点，完整成交前缀仍单独验证。场所保留执行输入的原身份、正文摘要及当时的 Broker 步，冷读用这些原顺序锚验证同刻 MARK、FUNDING、委托及回报的实际应用关系。
+
+资金费应用锚须到达原 Broker 首次跨过经济截点的步骤和所有该截点纳入成交的首次发布步骤。冷读同时校验各步骤的实际可见时点，并核对进入仓位计算的成交已在该笔资金费前应用。
+
 配置 3 绑定 compiled_policy_json、原 policy_fingerprint、完整 limit_rules 及 limit_rules_fingerprint。构造和每次 ADMIT 从原编译正文重推规则，验证实际请求与经济时点。prepare_perpetual 对普通永续输入读取冻结 MarketSourceCut 与原 Journal 恢复的 Broker。Funding 草稿另需全局闭合与全部边界前原成交的应用证据。
+
+[`OnlyMarketSourceCut::reference_observations`](../domain/src/market_source.rs) 校验普通 MARK 和 INDEX 的修订链，绑定标的、角色、来源、数据版本、原行摘要、经济槽和严格递增的可见时点。Execution 和 Runtime 读取同一已校验切片契约。INDEX 及其修订进入回放事实，账户估值和维持保证金使用 MARK。旧经济槽的 MARK 只保留观察。当前槽的 MARK 修订在可见时更新已观察价格，经济时点覆盖当前仓位更新时才形成新估值和保证金投影。[有限结果冷读](src/finite_result.rs)复核回放窗口内全部应交付的 INDEX 及 MARK 版本链，拒绝缺失或者可见时点错配的记录。
 
 该配置只支持原编译正文声明的 UTC/24×7；compile.as_of 日期为 day_index=1，之后按 UTC 自然日递增。输入日期和序号须对应实际处理时刻，ADMIT 不早于编译时点，实际费用按原成交经济日选档。
 
 入场保证金的累计名义读取 Position 的精确成本乘合约乘数，只有确切无仓位可取零，其他读取错误传播。冻结曲线首档在精确原点的初始及维护要求均须为零。配置 3 选择 Margin 的 `LINEAR_NETTING_CROSS` profile，用累计入场要求证明分笔履约，并按实际平仓成交释放原占用。
 
-BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT 绑定原请求及策略，平仓通过可减数量预留。ACCEPT/FILL/TERMINAL 接收 Broker 原事实，取消或过期要求成交前缀闭合后才释放未用预留。MARK 和 FUNDING 接收 Domain 原始事实。FUNDING 可携带同一冻结切片中已可见的迟到边界价，当前估值和维持保证金继续使用已应用的较新 MARK。 [执行契约](../../docs/execution.md#backtest-线性永续净仓)
+BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT 绑定原请求及策略，平仓通过可减数量预留。ACCEPT/FILL/TERMINAL 接收 Broker 原事实，取消或过期要求成交前缀闭合后才释放未用预留。MARK 和 FUNDING 接收 Domain 原始事实。执行、有限结果验证和恢复均核对该笔 FUNDING 的费率与结算 MARK 来自冻结切片中的同一原行。FUNDING 可引用已可见的迟到边界价，当前估值和维持保证金继续使用已应用的较新 MARK。 [执行契约](../../docs/execution.md#backtest-线性永续净仓)
 
 有限永续会话通过 `WorkingState::check_original_input` 核对 Broker 原件。`apply_verified` 仅在各经济组件应用成功后安装候选状态。场所关联、成交量或经济证明冲突时返回 `EXECUTION_PERPETUAL_RECONCILING`，保留原观察、已有经济状态及预留，仍可提交撤单请求和处理后续已证实事实。
 

@@ -158,7 +158,7 @@ impl UsdmMinuteArchive {
         )
     }
 
-    /// 用统一模拟来源生成 MARK 或 INDEX，原档案与原行证据照常绑定。
+    /// 用官方原件受控回放来源生成 MARK 或 INDEX，保留原档案和原行证据。
     pub fn funding_sim_reference_rows(
         &self,
         instrument: &OnlyInstrument,
@@ -214,7 +214,7 @@ impl UsdmMinuteArchive {
         let fact_domain = if source == ARCHIVE_REFERENCE_SOURCE {
             "BINANCE_USDM_ARCHIVE_BACKTEST_REFERENCE_V1"
         } else {
-            "BINANCE_USDM_FUNDING_SIM_REPLAY_REFERENCE_V1"
+            "BINANCE_USDM_OFFICIAL_FUNDING_CONTROLLED_REPLAY_REFERENCE_V1"
         };
         self.window(instrument, from_ms, to_ms)?
             .map(|raw| {

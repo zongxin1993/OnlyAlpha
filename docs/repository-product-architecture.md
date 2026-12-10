@@ -1,14 +1,15 @@
 # Repository and product architecture
 
 This is the target architecture derived from the Constitution, [ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md), [ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) and [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md), and retains the flat Rust layout from [ADR 0149](adr/0149-flat-rust-library-layout.md).
-本页说明长期职责和当前目录。ADR 0150 记录原产品目录决策，当前主线的目录以下方工作区为准。
+本页说明长期职责和目录归属。[ADR 0157](adr/0157-rust-backend-root-layout.md) 记录 Rust Backend 一期的根目录安排，ADR 0150 记录原产品目录决定。
 
 ## Repository structure
 
-本仓库面向后端研发。独立前端工程和原产品后端均已退役，主线采用根目录的 Cargo workspace，已移除原产品子包目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
+本仓库面向后端研发。独立前端工程和原产品后端均已退役，主线采用根目录的 Cargo workspace，已移除原产品子包目录。下方列出当前目录和 Backend 一期规划中的目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
 
 ```text
-Cargo.toml / Cargo.lock                 one root workspace and development lock
+Cargo.toml / Cargo.lock                 root workspace and onlyalpha package, one development lock
+src/                                    Rust Backend for the OnlyAlpha binary (phase one)
 crates/                                 one directory per reusable Rust library
   domain/  clock/  event/  calculation/  strategy/
   market-data/                          pipeline, state and delivery
@@ -21,7 +22,10 @@ plugs/                                 market rules, brokers, data sources (Rust
 contracts/                             external JSON Schema and versioned plugin WIT
 examples/                              factor, strategy and backtest examples
 database/  deploy/                      SQL migrations and development database configuration
-scripts/                               library unit test entry point
+test/                                  Backend functional tests by capability (phase one)
+test-data/                             shared test reference data
+tests-data/                            planned Backend-only fixtures (phase one)
+scripts/                               library unit and Backend functional test entry points
 ```
 
 Each library directory uses its responsibility name, with a Cargo package name prefixed by `onlyalpha-` and Rust source in
@@ -33,7 +37,9 @@ deployable unit requires a distinct lifecycle, resource, fault or upgrade bounda
 
 BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/broker-virtual/README.md) 提供，真实券商协议适配器由 `plugs/` 中的插件实现。插件职责、实际装配限制及发行单元对应关系见[插件能力与历史边界](plugin-capabilities.md)。
 
-目标产品宿主负责权限、正式 API、持久化和生命周期。量化计算与交易执行由 `OnlyAlphaRuntime` 提供。FastAPI/OpenAPI 是供前端调用方调研后端接口的方向，当前没有运行中的产品 HTTP 服务或 OpenAPI 入口。正式产品宿主的职责及 Rust 实现目标见 [ADR 0141](adr/0141-rust-product-backend-and-isolated-python-calculations.md)。
+产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
+
+根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `test/cli/`，通过 `scripts/func_test.py --area cli` 运行。后续 `storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出、MCP 和数据库预检随相应阶段接入。
 
 ### Rust 库的内部目录与说明
 
@@ -60,18 +66,18 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 使用与验证。内容明确负责与不负责的范围、事实归属、输入输出、主要公开模块/类型/trait/函数、错误及约束、
 直接依赖和适用的持久化恢复语义，并链接实际 Rust 公开入口。没有状态或持久化能力时明确说明。
 README 是职责和调用导航，详细签名以源码及 Rust 文档为准，不创造另一份正式契约或验收 Authority。
-修改公开接口时同步维护 README。Agent 经正式 API 工作的边界继续适用，依赖服务的产品流程暂停。发行元数据见[发行规则](release-versioning.md)。
+修改公开接口时同步维护 README。Agent 经正式 API 工作。依赖运行服务的能力按已批准的一期范围分批接入和验证。发行元数据见[发行规则](release-versioning.md)。
 
 ## Root Python source retirement
 
-根目录原 Python `src/` 已清退。不得恢复该目录，后端能力缺口由对应的 Rust 组件负责。Rust 库和插件继续使用各自的 `src/`。
+根目录原 Python `src/` 已清退。根 `src/` 现为 Rust Backend 的源码目录，旧 Python 服务、SDK 和 Gateway v1 继续退役。Rust 库和插件使用各自的 `src/`。
 
 For each complete capability, migrate real consumers and valid independent assertions, verify the affected closure, then remove
 obsolete Python implementation, exports, dependencies, entry points and build/deployment wiring. Relocation alone is not migration;
 Python business hidden behind an SDK, worker, plugin or forwarding facade does not satisfy the target. Still-required consumers
 must migrate before deletion; they do not justify expanding legacy implementations.
 
-Python 可用于职责明确的工具和经正式边界承载的插件实现。因子以声明式表达式编写，策略作者可使用 Python 或 Rust 回调，实际工件遵循 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和现行开发指南。示例放在 `examples/`，不得依赖已清退的根目录 `src/`。历史工件按原契约解释，实施和验收适用 [工程指南](../AGENTS.md#2-架构边界与工程目录)。
+Python 可用于职责明确的工具和经正式边界承载的插件实现。因子以声明式表达式编写，策略作者可使用 Python 或 Rust 回调，实际工件遵循 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和现行开发指南。示例放在 `examples/`，通过正式公开入口使用相应组件。历史工件按原契约解释，实施和验收适用 [工程指南](../AGENTS.md#2-架构边界与工程目录)。
 
 ## Library and module boundaries
 
@@ -94,7 +100,7 @@ contract. Do not extract generic reservation, checkpoint, recovery or worker-man
 
 [`analytics`](../crates/analytics/README.md) 根据调用方提供的类型化权益观测和周期收益计算派生指标。Account 与 Strategy Ledger 保留各自的金融事实归属，Execution 验证运行来源。Backtest Result 的分析消费层可以复用公式。见 [ADR 0156](adr/0156-financial-performance-analytics.md)。
 
-Backend's `transport` calls Application Commands/Queries; it does not bypass them to mutate DB/Kernel state. Backend is a thin product shell: it assembles ports and supervises lifecycle but does not own quantitative calculation, factor/strategy semantics, a second research or backtest driver, or a second trading event loop (ADR 0152). Product persistence
+In the target Backend, `transport` calls Application Commands/Queries through the application layer. Backend is a thin product shell: it assembles ports and supervises lifecycle but does not own quantitative calculation, factor/strategy semantics, a second research or backtest driver, or a second trading event loop (ADR 0152). Product persistence
 implements owning business storage without exposing databases as cross-node integration APIs. `execution` assembles library
 ports; `workers` coordinates existing Run/Attempt/Generation authorities rather than creating another status or binding store.
 Bootstrap owns configuration and construction. Agent clients use the formal API, and client-side provenance does not grant
@@ -103,10 +109,9 @@ separate release units or external control APIs.
 
 ## Processes and lifecycle
 
-原产品进程及其服务和 Worker 角色已退役。未来的产品宿主仍须在资源、安全和生命周期边界内监督获准的工作，避免重复认领或重复派单。
+原产品进程及其服务和 Worker 角色已退役。当前根包提供 CLI，服务与执行 Worker 待接入。产品宿主接入后须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。
 
-API/control remains responsive during bounded execution load. Execution workers claim only work admitted to their exact
-implementation/Generation. Agent clients use the formal versioned API.
+The target control API must remain responsive under bounded execution load. Execution workers may claim only work admitted to their exact implementation/Generation. Agent clients use the formal versioned API.
 External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host
 through versioned WIT. The composition supplies actual I/O, credentials and durable-owner ports; pure computation
 plugins keep zero external imports. A loaded component or capability declaration is not execution authorization.
