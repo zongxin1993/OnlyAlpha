@@ -145,3 +145,42 @@ capability or a different running image refuses native admission, without curren
 substitution. Existing installed SDK resource checks remain necessary for the Python mathematical
 nodes and grant no native Kernel equivalence. Complete graph execution and equivalence evidence,
 Research permission, Run ownership, Freeze, Qualification and Promotion retain their own gates.
+
+## Native Rust Research input admission
+
+当前纯 Rust Backend 使用 Manifest2 的单一 `BACKEND_RUNTIME` ELF。3.2 注册
+`onlyalpha.research.input-admission/1`，覆盖实际具备的输入准备和受理能力。作业执行能力由后续实际实现和验证独立登记。
+
+原 CoreExecution1 的 distribution、version 和 artifact SHA 指向同一静态链接的 Rust Backend 工件。
+Artifact2 的 `tested_core_execution_fingerprint` 必须等于该 CoreExecution1 的规范摘要。
+`ONLYALPHA_NATIVE_RUST_TESTED_CORE_V1` 保留源码及依赖闭包、锁文件、工具链、构建配置、Catalog、
+算子与数值语义和实际运行的数值探针。安装证据
+`ONLYALPHA_INSTALLED_NATIVE_RUST_RESEARCH_ENVIRONMENT_V1` 绑定这个闭包、实际加载 ELF、
+Artifact2、原 RuntimeGeneration1 及原验证记录。构建来源从冻结快照及元数据重算，加载映像从
+`/proc/self/exe` 读取校验，并以实际发行清单核对。原单一生命周期账本持有激活和工作绑定。
+
+正式宿主启动后先验工件。每次新受理消费 capability 前在该宿主内复核实际映像、原
+`NEW_WORK`、因子 Authoring Generation 与 READY 关系。生命周期锁保留至原受理提交的确定边界。
+已受理的原回执可由独立观察凭原授权和原关系查回。旧 Manifest1 的原格式和历史身份继续按其原契约解释。
+
+### 本地 Backtest 准备发布清单
+
+部署签发者通过 `OnlyAlpha runtime-generation issue-backtest-release <Generation>` 为
+`BTC_SPOT_NEXT_OPEN_BACKTEST_V1` 签发版本 2 清单。语义库、用途、profile、Artifact2、
+加载 ELF 的摘要及大小、目标及版本、Generation、原安装证明和原验证证据共同进入清单。
+`market_rule` 另绑定实际规则组件 ID、版本、完全限定 WIT world、工件摘要、规范配置与摘要、
+规则原件摘要，以及组件从这些原件返回的规则版本、市场、标的、周期、适用区间和模拟口径。
+同一 Generation 可签出多份清单。准备请求通过 `release_manifest_fingerprint` 选择其中之一。
+
+选择文件为部署私有目录下的 `/run/onlyalpha-deployment/backtest-market-rule.json`，
+字段为 `schema_version`（1）、`semantic_store_id`、`profile`、`plugin_id`、
+`plugin_version`、`world`、`artifact_sha256`、`configuration` 和 `snapshot_sha256`。
+同目录的 `market-rule-inputs/<工件摘要>.wasm` 与 `market-rule-inputs/<快照摘要>.json`
+由部署方提供。选择文件和原件使用只读模式 0400，部署根目录使用 0700。
+签发时宿主按实际字节校验工件和 WIT、运行元数据检查并绑定原配置及快照。
+原件按摘要保存在 Generation 目录的 `backtest-rule-originals/`，与清单一同确认持久化。
+[市场规则宿主契约](../plugin-wit-host-contract.md)
+
+新准备用提交的摘要打开确切的版本 2 清单，复核实际安装、原规则工件和快照，持有生命周期锁至受理提交。
+恢复校验从预约关联的原清单重开相同工件和规则。原件缺失或不符时规则不可用，已提交回执仍按原准备命令查证。
+版本 1 清单的历史读取保留原字段和摘要，其用途限于历史查证。

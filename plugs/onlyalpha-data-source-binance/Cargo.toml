@@ -13,6 +13,8 @@ path = "tests/backtest_input_evidence.rs"
 [lints]
 workspace = true
 [dependencies]
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+onlyalpha-wasm-guest = { path = "../../crates/wasm-guest" }
 onlyalpha-market-crypto = { path = "../onlyalpha-market-crypto" }
 onlyalpha-domain = { path = "../../crates/domain" }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
@@ -31,7 +33,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net"
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
-flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+
 
 [dev-dependencies]
 onlyalpha-account = { path = "../../crates/account" }

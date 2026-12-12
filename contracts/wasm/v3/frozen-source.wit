@@ -1,0 +1,31 @@
+package onlyalpha:provider@1.0.0;
+
+// All inputs belong to one installed Integration revision. No ambient I/O.
+interface frozen-history {
+    record original { role: string, sha256: string, bytes: list<u8> }
+    record history-request { instrument: string, minutes: u16, start-ms: s64, end-ms: s64 }
+    // The canonical domain Bar record preserves all decimal precisions and clocks.
+    record observation { fact-id: string, bar: string }
+    record page { binding: string, ordinal: u32, observations: list<observation>, complete: bool }
+
+    metadata: func() -> tuple<string, string>;
+    validate-configuration: func(configuration: string) -> bool;
+    create: func(configuration: string) -> result<string, string>;
+    begin: func(request: history-request, binding: string, originals: list<original>) -> result<string, string>;
+    read-page: func(binding: string, ordinal: u32, limit: u16) -> result<page, string>;
+}
+interface frozen-verification {
+    record original { role: string, sha256: string, bytes: list<u8> }
+    record history-request { instrument: string, minutes: u16, start-ms: s64, end-ms: s64 }
+    // The canonical domain Bar record preserves all decimal precisions and clocks.
+    record observation { fact-id: string, bar: string }
+    record page { binding: string, ordinal: u32, observations: list<observation>, complete: bool }
+
+    metadata: func() -> tuple<string, string>;
+    validate-configuration: func(configuration: string) -> bool;
+    create: func(configuration: string) -> result<string, string>;
+    begin: func(request: history-request, binding: string, originals: list<original>) -> result<string, string>;
+    read-page: func(binding: string, ordinal: u32, limit: u16) -> result<page, string>;
+}
+world frozen-source-v1 { export frozen-history; }
+world frozen-source-verifier-v1 { export frozen-verification; }

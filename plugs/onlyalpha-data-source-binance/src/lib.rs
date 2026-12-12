@@ -1,5 +1,6 @@
 //! Binance provider protocols and WASM installation.
-#[cfg(not(target_arch = "wasm32"))]
+pub mod frozen;
+mod official_zip;
 pub mod spot_archive;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spot_rest;

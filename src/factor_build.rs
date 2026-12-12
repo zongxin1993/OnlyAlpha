@@ -1,0 +1,534 @@
+//! Backend authority for certifying a published, immutable factor revision.
+
+mod certification;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    fs::File,
+    io::Read,
+    sync::OnceLock,
+};
+
+use onlyalpha_calculation::factor_expr::{FactorAsset, FactorBindingRequest, FactorExpr};
+use onlyalpha_json::{Value, encode_record, json, parse_record};
+use onlyalpha_operators::{
+    algebra::{MAX_INPUT_DIGITS, MAX_INPUT_SCALE},
+    registry::{NUMERIC_POLICY, SEMANTIC_VERSION},
+};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    admission::AuthenticatedSubject,
+    factor_confirmation::{FactorConfirmationError, PublishedFactor},
+    storage::{PostgresSettings, StorageError, build_factor, read_ready_factor, sha256_hex},
+};
+use certification::CaseSuite;
+
+pub use onlyalpha_calculation::factor_expr::FactorParameter;
+
+const PARAMETERS_LIMIT: usize = 256 * 1024;
+pub(crate) const SOURCE_LIMIT: usize = 1024 * 1024;
+const RECORD_LIMIT: usize = 8 * 1024 * 1024;
+const ARTIFACT_OBSERVATION: &str = if cfg!(target_os = "linux") {
+    "LINUX_LOADED_EXECUTABLE"
+} else {
+    "LOCAL_EXECUTABLE_FILE"
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuildError {
+    Denied,
+    Unavailable,
+    OutcomeUnknown,
+    Corrupt,
+    MissingPublicationEvidence,
+    NotReady,
+    InvalidParameters,
+    UnsupportedCertification,
+    CertificationFailed,
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Denied => "无权构建或读取该因子版本",
+            Self::Unavailable => "因子构建权威不可用",
+            Self::OutcomeUnknown => "因子构建结果未知，请查询原构建请求",
+            Self::Corrupt => "因子版本、构建记录或认证证明不匹配",
+            Self::MissingPublicationEvidence => "缺少原因子发布、确认或回执证明",
+            Self::NotReady => "该版本与精确参数尚无 READY 证明",
+            Self::InvalidParameters => "因子参数不符合原版本声明",
+            Self::UnsupportedCertification => "该因子组合缺少获准的独立数值认证用例",
+            Self::CertificationFailed => "因子实际执行未通过数值认证",
+        })
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+impl From<StorageError> for BuildError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::Denied => Self::Denied,
+            StorageError::OutcomeUnknown => Self::OutcomeUnknown,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<FactorConfirmationError> for BuildError {
+    fn from(error: FactorConfirmationError) -> Self {
+        match error {
+            FactorConfirmationError::Denied => Self::Denied,
+            FactorConfirmationError::MissingEvidence => Self::MissingPublicationEvidence,
+            FactorConfirmationError::Corrupt | FactorConfirmationError::Conflict => Self::Corrupt,
+            FactorConfirmationError::OutcomeUnknown => Self::OutcomeUnknown,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+pub struct FactorBuildService {
+    settings: PostgresSettings,
+    artifact: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadyFactorBinding {
+    factor_id: String,
+    revision_fingerprint: String,
+    source_sha256: String,
+    program_fingerprint: String,
+    parameters_fingerprint: String,
+    certificate_fingerprint: String,
+    proof_fingerprint: String,
+    requested_parameters_fingerprint: String,
+    request_context: String,
+    implementation_artifact: String,
+    interface_fingerprint: String,
+}
+
+impl ReadyFactorBinding {
+    pub fn factor_id(&self) -> &str {
+        &self.factor_id
+    }
+
+    pub fn revision_fingerprint(&self) -> &str {
+        &self.revision_fingerprint
+    }
+
+    pub fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    pub fn program_fingerprint(&self) -> &str {
+        &self.program_fingerprint
+    }
+
+    pub fn parameters_fingerprint(&self) -> &str {
+        &self.parameters_fingerprint
+    }
+
+    pub fn certificate_fingerprint(&self) -> &str {
+        &self.certificate_fingerprint
+    }
+
+    pub fn proof_fingerprint(&self) -> &str {
+        &self.proof_fingerprint
+    }
+
+    pub fn requested_parameters_fingerprint(&self) -> &str {
+        &self.requested_parameters_fingerprint
+    }
+
+    pub fn request_context(&self) -> &str {
+        &self.request_context
+    }
+
+    pub fn builder_artifact(&self) -> &str {
+        &self.implementation_artifact
+    }
+
+    pub fn primitive_artifact(&self) -> &str {
+        &self.implementation_artifact
+    }
+
+    pub fn interface_fingerprint(&self) -> &str {
+        &self.interface_fingerprint
+    }
+}
+
+impl FactorBuildService {
+    pub fn from_env() -> Result<Self, BuildError> {
+        Ok(Self {
+            settings: PostgresSettings::from_env().map_err(StorageError::Startup)?,
+            artifact: executable_fingerprint()?,
+        })
+    }
+
+    /// Build the exact parameter binding and verify READY on an independent reader.
+    pub async fn build(
+        &self,
+        subject: &AuthenticatedSubject,
+        factor: &PublishedFactor,
+        overrides: &BTreeMap<String, FactorParameter>,
+    ) -> Result<ReadyFactorBinding, BuildError> {
+        factor.verify_original(&self.settings, subject).await?;
+        build_factor(&self.settings, self.artifact, factor, overrides).await?;
+        self.ready(subject, factor, overrides).await
+    }
+
+    /// Read the original READY facts for exactly this published factor and request.
+    pub async fn ready(
+        &self,
+        subject: &AuthenticatedSubject,
+        factor: &PublishedFactor,
+        overrides: &BTreeMap<String, FactorParameter>,
+    ) -> Result<ReadyFactorBinding, BuildError> {
+        factor.verify_original(&self.settings, subject).await?;
+        let planned = PreparedBuild::new(self.artifact, factor, factor.source_text(), overrides)?;
+        read_ready_factor(&self.settings, &planned).await
+    }
+
+    pub(crate) async fn ready_with_expression(
+        &self,
+        subject: &AuthenticatedSubject,
+        factor: &PublishedFactor,
+        overrides: &BTreeMap<String, FactorParameter>,
+    ) -> Result<(ReadyFactorBinding, FactorExpr), BuildError> {
+        factor.verify_original(&self.settings, subject).await?;
+        let planned = PreparedBuild::new(self.artifact, factor, factor.source_text(), overrides)?;
+        let ready = read_ready_factor(&self.settings, &planned).await?;
+        Ok((ready, planned.expr))
+    }
+}
+
+// Calculation and Operators are statically linked into the build artifact.
+// The local file observation cannot establish a Runtime Generation.
+fn executable_fingerprint() -> Result<&'static str, BuildError> {
+    static EXECUTABLE: OnceLock<String> = OnceLock::new();
+    if let Some(fingerprint) = EXECUTABLE.get() {
+        return Ok(fingerprint);
+    }
+    let path = if cfg!(target_os = "linux") {
+        std::path::PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe().map_err(|_| BuildError::Unavailable)?
+    };
+    let mut binary = File::open(&path).map_err(|_| BuildError::Unavailable)?;
+    let original = binary.metadata().map_err(|_| BuildError::Unavailable)?;
+    if !original.is_file() || original.len() == 0 {
+        return Err(BuildError::Unavailable);
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 65536];
+    let mut observed_len = 0_u64;
+    loop {
+        let count = binary
+            .read(&mut buffer)
+            .map_err(|_| BuildError::Unavailable)?;
+        if count == 0 {
+            break;
+        }
+        observed_len += count as u64;
+        if observed_len > original.len() {
+            return Err(BuildError::Unavailable);
+        }
+        hash.update(&buffer[..count]);
+    }
+    let final_file = binary.metadata().map_err(|_| BuildError::Unavailable)?;
+    let path_file = std::fs::metadata(path).map_err(|_| BuildError::Unavailable)?;
+    if observed_len != original.len()
+        || !same_file(&original, &final_file)
+        || !same_file(&original, &path_file)
+    {
+        return Err(BuildError::Unavailable);
+    }
+    let fingerprint: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let _ = EXECUTABLE.set(fingerprint);
+    EXECUTABLE
+        .get()
+        .map(String::as_str)
+        .ok_or(BuildError::Unavailable)
+}
+
+#[cfg(unix)]
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    left.dev() == right.dev()
+        && left.ino() == right.ino()
+        && left.size() == right.size()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+}
+
+#[cfg(not(unix))]
+fn same_file(_left: &std::fs::Metadata, _right: &std::fs::Metadata) -> bool {
+    false
+}
+
+pub(crate) struct Record {
+    pub(crate) payload: String,
+    pub(crate) fingerprint: String,
+}
+
+impl Record {
+    fn new(value: &Value, limit: usize) -> Result<Self, BuildError> {
+        let bytes = encode_record(value, limit).map_err(|_| BuildError::Corrupt)?;
+        let fingerprint = sha256_hex(&bytes);
+        let payload = String::from_utf8(bytes).map_err(|_| BuildError::Corrupt)?;
+        Ok(Self {
+            payload,
+            fingerprint,
+        })
+    }
+}
+
+pub(crate) struct PreparedBuild {
+    ready: ReadyFactorBinding,
+    pub(crate) requests_default: bool,
+    pub(crate) request: Record,
+    pub(crate) environment: String,
+    pub(crate) program: Record,
+    pub(crate) parameters: Record,
+    pub(crate) certificate: Record,
+    pub(crate) proof: Record,
+    pub(crate) build_key: String,
+    default_expr: FactorExpr,
+    expr: FactorExpr,
+    suite: CaseSuite,
+}
+
+impl PreparedBuild {
+    pub(crate) fn new(
+        artifact: &str,
+        factor: &PublishedFactor,
+        source: &str,
+        overrides: &BTreeMap<String, FactorParameter>,
+    ) -> Result<Self, BuildError> {
+        if source != factor.source_text()
+            || source.len() > SOURCE_LIMIT
+            || sha256_hex(source.as_bytes()) != factor.source_sha256()
+        {
+            return Err(BuildError::Corrupt);
+        }
+        let asset = FactorAsset::from_json(&format!("{}.json", factor.asset_name()), source)
+            .map_err(|_| BuildError::Corrupt)?;
+        let declaration =
+            parse_record(source.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt)?;
+        let allowed = BTreeSet::from(["close".to_owned()]);
+        let (default_expr, defaults) = bind(&asset, &declaration, &allowed, &BTreeMap::new())?;
+        let (expr, effective) = if overrides.is_empty() {
+            (default_expr.clone(), defaults.clone())
+        } else {
+            bind(&asset, &declaration, &allowed, overrides)?
+        };
+        let suite = CaseSuite::for_expression(&expr)?;
+        let request = Record::new(&requested_parameters(overrides)?, PARAMETERS_LIMIT)?;
+        let parameters = Record::new(&effective, PARAMETERS_LIMIT)?;
+        let environment = Record::new(
+            &json!({
+                "contract": "ONLYALPHA_FACTOR_BUILD_ENVIRONMENT_V1",
+                "artifact": artifact,
+            "artifact_observation": ARTIFACT_OBSERVATION,
+                "numeric_policy": NUMERIC_POLICY,
+                "operator_semantic_version": SEMANTIC_VERSION,
+            }),
+            RECORD_LIMIT,
+        )?
+        .fingerprint;
+        let interface = json!({
+            "contract": "ONLYALPHA_SINGLE_SERIES_FACTOR_INTERFACE_V1",
+            "factor_set": asset.factor_set(),
+            "factor_set_version": asset.factor_set_version(),
+            "name": asset.name(),
+            "parameters": declaration.get("parameters").cloned().unwrap_or_else(|| json!({})),
+            "inputs": default_expr.inputs(),
+            "output": "SIGNAL",
+        });
+        let interface_fingerprint = Record::new(&interface, RECORD_LIMIT)?.fingerprint;
+        let program = Record::new(
+            &json!({
+                "contract": "FACTOR_PROGRAM_CONTAINER_V1",
+                "implementation": "ONLYALPHA_NATIVE_FACTOR_EXPR_V1",
+                "source_sha256": factor.source_sha256(),
+                "numeric_policy": NUMERIC_POLICY,
+                "operator_semantic_version": SEMANTIC_VERSION,
+                "interface_fingerprint": interface_fingerprint,
+                "interface": interface,
+                "builder_artifact": artifact,
+                "primitive_artifact": artifact,
+            "artifact_observation": ARTIFACT_OBSERVATION,
+                "default_program": graph_record(&default_expr),
+                "default_parameters": defaults,
+            }),
+            RECORD_LIMIT,
+        )?;
+        let suite_record = suite.record();
+        let suite_fingerprint = Record::new(&suite_record, RECORD_LIMIT)?.fingerprint;
+        let build_key = Record::new(
+            &json!({
+                "contract": "ONLYALPHA_NATIVE_FACTOR_BUILD_KEY_V1",
+                "revision_fingerprint": factor.revision_fingerprint(),
+                "program_fingerprint": program.fingerprint,
+                "parameters_fingerprint": parameters.fingerprint,
+                "build_environment_fingerprint": environment,
+                "case_suite_fingerprint": suite_fingerprint,
+            }),
+            RECORD_LIMIT,
+        )?
+        .fingerprint;
+        let proof = Record::new(
+            &json!({
+                "contract": "ONLYALPHA_NATIVE_FACTOR_CERTIFICATION_V1",
+                "build_key": build_key,
+                "revision_fingerprint": factor.revision_fingerprint(),
+                "program_fingerprint": program.fingerprint,
+                "parameters_fingerprint": parameters.fingerprint,
+                "bound_program": graph_record(&expr),
+                "case_suite_fingerprint": suite_fingerprint,
+                "cases": suite_record,
+            }),
+            RECORD_LIMIT,
+        )?;
+        let certificate = Record::new(
+            &json!({
+                "contract": "FACTOR_PARAMETER_CERTIFICATE_V1",
+                "revision_fingerprint": factor.revision_fingerprint(),
+                "source_sha256": factor.source_sha256(),
+                "program_fingerprint": program.fingerprint,
+                "parameters_fingerprint": parameters.fingerprint,
+                "numeric_policy": NUMERIC_POLICY,
+                "certifier_artifact": artifact,
+                "case_suite_fingerprint": suite_fingerprint,
+                "bound_program": graph_record(&expr),
+                "build_key": build_key,
+                "proof_fingerprint": proof.fingerprint,
+            }),
+            RECORD_LIMIT,
+        )?;
+        let ready = ReadyFactorBinding {
+            factor_id: factor.factor_id().to_owned(),
+            revision_fingerprint: factor.revision_fingerprint().to_owned(),
+            source_sha256: factor.source_sha256().to_owned(),
+            program_fingerprint: program.fingerprint.clone(),
+            parameters_fingerprint: parameters.fingerprint.clone(),
+            certificate_fingerprint: certificate.fingerprint.clone(),
+            proof_fingerprint: proof.fingerprint.clone(),
+            requested_parameters_fingerprint: request.fingerprint.clone(),
+            request_context: environment.clone(),
+            implementation_artifact: artifact.to_owned(),
+            interface_fingerprint,
+        };
+        Ok(Self {
+            ready,
+            requests_default: overrides.is_empty(),
+            request,
+            environment,
+            program,
+            parameters,
+            certificate,
+            proof,
+            build_key,
+            default_expr,
+            expr,
+            suite,
+        })
+    }
+
+    pub(crate) fn certify(&self) -> Result<(), BuildError> {
+        self.suite.certify(&self.expr)
+    }
+
+    pub(crate) fn verify_frozen_expression(
+        &self,
+        canonical: &str,
+        fingerprint: &str,
+    ) -> Result<(), BuildError> {
+        if self.default_expr.canonical() != canonical
+            || self.default_expr.fingerprint() != fingerprint
+        {
+            return Err(BuildError::Corrupt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn binding(&self) -> &ReadyFactorBinding {
+        &self.ready
+    }
+
+    pub(crate) fn ready_for_context(&self, context: &str) -> ReadyFactorBinding {
+        let mut ready = self.ready.clone();
+        ready.request_context = context.to_owned();
+        ready
+    }
+}
+
+fn bind(
+    asset: &FactorAsset,
+    declaration: &Value,
+    allowed: &BTreeSet<String>,
+    overrides: &BTreeMap<String, FactorParameter>,
+) -> Result<(FactorExpr, Value), BuildError> {
+    if declaration.get("precision").is_none() {
+        if !overrides.is_empty() {
+            return Err(BuildError::InvalidParameters);
+        }
+        return asset
+            .compile_with_allowed_fields(allowed)
+            .map(|expr| (expr, json!({})))
+            .map_err(|_| BuildError::UnsupportedCertification);
+    }
+    let request =
+        FactorBindingRequest::asset(asset.factor_set(), asset.factor_set_version(), asset.name())
+            .with_parameters(overrides.clone());
+    let bound = asset
+        .bind_with_allowed_fields(&request, &[], allowed)
+        .map_err(|_| {
+            if overrides.is_empty() {
+                BuildError::UnsupportedCertification
+            } else {
+                BuildError::InvalidParameters
+            }
+        })?;
+    Ok((bound.expr().clone(), bound.record()["parameters"].clone()))
+}
+
+fn requested_parameters(
+    overrides: &BTreeMap<String, FactorParameter>,
+) -> Result<Value, BuildError> {
+    let mut requested = onlyalpha_json::Map::new();
+    for (name, parameter) in overrides {
+        let normalized = match parameter {
+            FactorParameter::Integer(value) => json!(value),
+            FactorParameter::Decimal(value) => {
+                if value.as_bigint_and_scale().1.unsigned_abs() > MAX_INPUT_SCALE as u64
+                    || value.digits() > MAX_INPUT_DIGITS
+                {
+                    return Err(BuildError::InvalidParameters);
+                }
+                json!(value.normalized().to_plain_string())
+            }
+        };
+        requested.insert(name.clone(), normalized);
+    }
+    Ok(Value::Object(requested))
+}
+
+fn graph_record(expr: &FactorExpr) -> Value {
+    json!({
+        "canonical": expr.canonical(),
+        "fingerprint": expr.fingerprint(),
+        "inputs": expr.inputs(),
+        "operators": expr.operator_ids(),
+        "minimum_observations": expr.minimum_observations(),
+    })
+}

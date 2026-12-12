@@ -12,7 +12,23 @@ The Backtest samples bar opens from 2025-01-03 00:00 UTC inclusive to 12:00 UTC 
 
 ## Preparation and original identity
 
+Rust Backend 的单标的原生回调使用版本 2 的私有策略作者正文。正式 operator 的 `save_private_strategy_draft` 接收 `command_id`、`strategy_id`、`expected_revision_fingerprint`、`expected_draft_fingerprint` 及 `callback`。两个前任均按确切值比较，首次创建使用 JSON null。`publish_private_strategy_revision` 使用独立 `command_id`、`strategy_id`、`save_command_id` 和 `draft_fingerprint` 发布该次保存。`observe_private_strategy_revision` 用相同发布请求读回原修订。已认证主体拥有其创建的私有策略，读取修订须同时核对原保存及发布记录的主体。
+
+`callback` 固定 `schema_version=2`、`interface_version=onlyalpha:strategy@2.0.0`、`entry_point=moving_average_strategy`、实际加载的 `executable_sha256` 和 `catalog_generation_fingerprint`。`definition` 是 strategy 库的规范 StrategyDefinition 记录，含静态入口清单摘要、原生单标的收盘调度、`fast` 和 `slow` 的版本和表达式摘要、正十进制 `target_quantity` 及冻结输入范围。`factor_publications` 为每个别名保存 `factor_id`、原 `confirmation_command_id`、`publication_command_id` 和确切 `parameters`。保存、发布和原准备均以主体授权的发布原件与同一 ELF 的 READY 构建核对表达式和绑定，并通过已安装 ELF 的 NativeInstrumentRegistry 装载声明。修订指纹为规范 JSON 记录的 SHA-256，正文含版本化契约、策略身份、主体、父修订、原保存命令及草稿指纹和原回调。`describe_private_strategy_callback` 给出安装映像的接口、入口、原生清单摘要和算子目录身份。
+
+查询插件或本地文件的选择使用原 V2 正文。显式录制行情使用 V3，原有 source 字段之外固定 `kind=RECORDED_REVISION`、`market_data_revision_fingerprint`、规范 `bar_semantic` 和以开盘纳秒计的半开区间 `[start_ns,end_ns)`。意图和受理正文的契约后缀分别使用该次输入版本，V2 继续使用原规范字节及预约公式。首次受理按原命令和未来命令协调排他锁，在同一事务核对精确策略、来源授权、目录、发布凭证及当前 Generation，写入 ACCEPTED 和预约。原命令重放或观察依原准备和回执核对冻结输入，不随新发布改变。
+
+Rust 本地 `observe_backtest_preparation` 按当前语义库、认证主体和两条原命令获取主体范围的观察屏障。`ACCEPTED` 返回主体与精确原正文匹配的既有回执。`NO_PREPARATION_FOR_SUBJECT` 确认合资格主体在本次观察时无该次准备，调用方保留原意图并继续观察。`UNRESOLVED` 保留原准备在途或屏障忙。错配和读证失败分别返回所属错误。正式 HTTP 的全局命令观察继续独立证明 `Binding None` 及无操作行。正式写入沿用全局唯一性检查。
+
 Backtest preparation input version 2 carries a tagged origin. `MANUAL_STRATEGY` selects the exact existing private Strategy ID and revision fingerprint; private IDs keep their existing bounded identifier language and are not UUIDs. `FROZEN_STRATEGY` selects exact frozen Strategy, Freeze relation, Qualification Decision and Promotion references. Common source, release, expected Generation and original future Backtest Command remain explicit. Command and reserved Run identities remain UUID4-domain identities under the existing reservation formula.
+
+### 回测行情与市场规则绑定
+
+插件查询和本地文件导入沿用 V2。Backend 按发布的 Integration、精确配置修订、来源、环境、标的和用途核对授权。需要外部查询时，数据源插件接收标的、时间窗与 Bar 周期。本地文件通过独立的 `onlyalpha-data-source-local` 解析 CSV、JSONL 或 Parquet。两路返回同一项目 Bar 类型，保留原始事实身份、事件时间和可见时间。
+
+使用已录制行情时，调用同一 `prepare_backtest` 并提交 V3。它在原 source 字段中增加 `kind=RECORDED_REVISION`、`market_data_revision_fingerprint`、`bar_semantic`、`start_ns` 和 `end_ns`。调用方可通过 `list_recorded_revisions` 按已获准的来源列示候选，明确选择一份修订。Backend 按原 Acquisition 和 Attempt 对应的 COMPLETE 结果与 Seal 校验 PostgreSQL 目录，通过精确 Segment 读取 ClickHouse。请求用左闭右开的 Bar 起点区间，每根闭合 Bar 的事件时间为该根的右端点。Backend 核对完整封存轴后取子窗。后续同窗修订有独立身份。同一准备命令重放仍绑定原修订与窗口。
+
+`release_manifest_fingerprint` 固定市场规则工件、版本与配置。本阶段通过 `validate_backtest_input` 重新打开已受理的准备和封存样本，把实读的标准 Bar 交给原规则。缺行、缺证、规则原件改变或授权撤销时，调用方可独立观察原准备回执，并按实际错误处理。执行阶段在 READY 前重新核验冻结输入，经 `OnlyAlphaRuntime` 运行同一交易循环。
 
 The original preparation owns data acquisition/materialization, executable validation, Freeze, Qualification and Promotion. It does not require a not-yet-produced admission in order to accept a manual preparation. Existing source authorization, namespace and physical-session checks remain mandatory. The expected active Generation is the Human-observed compare-and-set predecessor. The existing installed environment producer may prepare and activate the selected release in the same Registry under the original preparation Command; the durable environment output records the actual resulting Generation and original reserved-work binding. Readers and execution bind that actual Generation rather than substituting the predecessor. No new Runtime mode or parallel environment is introduced.
 

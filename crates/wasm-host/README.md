@@ -72,3 +72,9 @@ python3 scripts/unit_tests.py
 ```bash
 cargo test --locked -p onlyalpha-wasm-host --test portable_market_rule
 ```
+
+[历史 Bar 规则宿主](src/market_history.rs)按实际组件摘要和零导入 world 加载插件，核对插件身份与版本，将已选配置和快照绑定到该实例的规则资源。每次 `check_page` 携带原请求、页首在完整序列中的行号及规范 Bar 正文。调用方核对整段覆盖并保存完整输入摘要。规则拒绝携带违规位置和原因，宿主调用失败则无法提供判定。
+
+`FrozenSource::install` 按分别钉住的 SHA-256、实际 WIT 和插件身份装载冻结行情执行、核验工件，检查配置及创建后的 profile。`read` 在两个新 Store 中对相同原件和查询分页执行，核对来源、规范 Bar、事实 ID、请求轴及完整状态，返回 `FrozenOutput`。宿主拒绝超出对象、行、页、fuel 或内存限额的读取。[冻结行情宿主](src/frozen_source.rs)
+
+`source_plugin::HistoryDeployment::install` 从受保护的 WIT 声明、配置、profile、核验工件和路由创建在线会话。`WasmSourceSession::read_history` 经实际 History 接口及调用方的持久 `SourceRecorder` 返回规范 Bar。离线重放可使用 `RecordedHttpTransport` 按原路由、主机、端口、路径与编码后的完整查询，逐页交付已核 SHA-256 的只读 HTTP 原始响应，并在结束后核对输入已耗尽。[历史查询入口](src/source_history.rs)

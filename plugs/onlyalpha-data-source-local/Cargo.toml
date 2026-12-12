@@ -1,0 +1,18 @@
+[package]
+name = "onlyalpha-data-source-local"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array = { version = "=59.3.2", default-features = false }
+arrow-schema = { version = "=59.3.2", default-features = false }
+bytes = { version = "=1.12.1", default-features = false, features = ["std"] }
+parquet = { version = "=59.3.2", default-features = false, features = ["arrow", "crc"] }
+onlyalpha-wasm-guest = { path = "../../crates/wasm-guest" }
+onlyalpha-domain = { path = "../../crates/domain" }
+onlyalpha-json = { path = "../../crates/json", default-features = false }

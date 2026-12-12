@@ -1,0 +1,585 @@
+//! The private authoring owner for native single-instrument callback revisions.
+
+use onlyalpha_json::{Value, json, parse_record};
+use onlyalpha_strategy::{
+    callback::{
+        InstrumentStrategy, NativeInstrumentEntry, NativeInstrumentRegistry, StrategyParameter,
+    },
+    definition::{CALLBACK_WIT_VERSION, StrategyDefinition},
+};
+use std::sync::OnceLock;
+use tokio_postgres::Transaction;
+
+use super::{
+    AdmissionError as Error, AdmissionService, AuthenticatedSubject, CommandId,
+    backtest::{pin, text},
+    exact_fields,
+    operator::parse_parameters,
+    research::semantic_root,
+};
+use crate::{
+    factor_build::{BuildError, FactorBuildService},
+    factor_confirmation::{FactorConfirmationError, FactorConfirmationService},
+    runtime_generation::{RuntimeGenerations, describe_native_runtime},
+    storage::{
+        AuthoritySession, AuthorityTransaction, canonical, insert_command, insert_receipt,
+        sha256_hex, stamp,
+    },
+};
+
+#[path = "../../examples/strategy/moving_average_strategy.rs"]
+mod moving_average_strategy;
+
+use moving_average_strategy::MovingAverageStrategy;
+const SAVE: &str = "SAVE_PRIVATE_STRATEGY_DRAFT";
+const PUBLISH: &str = "PUBLISH_PRIVATE_STRATEGY_REVISION";
+const OUTCOME: &str = "PRIVATE_STRATEGY_AUTHORING";
+const LIMIT: usize = 256 * 1024;
+type Result<T> = std::result::Result<T, Error>;
+
+struct NativeCallback {
+    registry: &'static NativeInstrumentRegistry,
+    descriptor: Value,
+}
+
+fn native_callback() -> Result<&'static NativeCallback> {
+    // Installation is a process-wide property of the actually executing image.
+    static NATIVE: OnceLock<Result<NativeCallback>> = OnceLock::new();
+    static ENTRIES: [NativeInstrumentEntry; 1] =
+        [NativeInstrumentEntry::of::<MovingAverageStrategy>()];
+    if let Some(captured) = NATIVE.get() {
+        return captured.as_ref().map_err(|error| *error);
+    }
+    let installed = describe_native_runtime()?;
+    let executable = pin(&installed["loaded_image"]["artifact_sha256"])?;
+    let catalog = pin(&installed["catalog"]["catalog_generation_fingerprint"])?;
+    NATIVE
+        .get_or_init(|| {
+            let registry = NativeInstrumentRegistry::install(executable, &ENTRIES)
+                .map_err(|_| Error::Corrupt)?;
+            let manifest = registry
+                .artifact_manifest(MovingAverageStrategy::ENTRY_POINT)
+                .map_err(|_| Error::Corrupt)?;
+            Ok(NativeCallback {
+                registry,
+                descriptor: json!({
+                    "schema_version":2,"interface_version":CALLBACK_WIT_VERSION,
+                    "entry_point":MovingAverageStrategy::ENTRY_POINT,
+                    "executable_sha256":executable,"catalog_generation_fingerprint":catalog,
+                    "artifact_sha256":sha256_hex(&manifest),
+                }),
+            })
+        })
+        .as_ref()
+        .map_err(|error| *error)
+}
+
+pub(super) fn describe_callback() -> Result<Value> {
+    Ok(native_callback()?.descriptor.clone())
+}
+
+fn factor_error(error: FactorConfirmationError) -> Error {
+    match error {
+        FactorConfirmationError::Denied => Error::Denied,
+        FactorConfirmationError::MissingEvidence => Error::MissingEvidence,
+        FactorConfirmationError::Corrupt => Error::Corrupt,
+        FactorConfirmationError::Conflict => Error::Conflict,
+        _ => Error::Unavailable,
+    }
+}
+
+async fn verify_callback(subject: &AuthenticatedSubject, callback: &Value) -> Result<()> {
+    exact_fields(
+        callback,
+        &[
+            "schema_version",
+            "interface_version",
+            "entry_point",
+            "executable_sha256",
+            "catalog_generation_fingerprint",
+            "definition",
+            "factor_publications",
+        ],
+    )?;
+    let native = native_callback()?;
+    for field in [
+        "schema_version",
+        "interface_version",
+        "entry_point",
+        "executable_sha256",
+        "catalog_generation_fingerprint",
+    ] {
+        if callback[field] != native.descriptor[field] {
+            return Err(Error::Conflict);
+        }
+    }
+    let definition =
+        StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
+    let factors = definition.factors().clone();
+    let params = definition.params();
+    if params.len() != 1
+        || !matches!(params.get("target_quantity"), Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())
+    {
+        return Err(Error::Invalid);
+    }
+    native
+        .registry
+        .load(MovingAverageStrategy::ENTRY_POINT, definition)
+        .map_err(|_| Error::Conflict)?;
+    let publications = &callback["factor_publications"];
+    exact_fields(publications, MovingAverageStrategy::FACTORS)?;
+    let owner = FactorConfirmationService::from_env().map_err(factor_error)?;
+    let builder = FactorBuildService::from_env().map_err(|_| Error::Unavailable)?;
+    for (alias, binding) in factors {
+        let source = &publications[&alias];
+        exact_fields(
+            source,
+            &[
+                "factor_id",
+                "confirmation_command_id",
+                "publication_command_id",
+                "parameters",
+            ],
+        )?;
+        let confirmed = owner
+            .observe_confirmation(subject, &command(&source["confirmation_command_id"])?)
+            .await
+            .map_err(factor_error)?;
+        let published = owner
+            .observe_publication(
+                subject,
+                &command(&source["publication_command_id"])?,
+                &confirmed,
+            )
+            .await
+            .map_err(factor_error)?;
+        if source["factor_id"] != published.factor_id()
+            || binding.revision != published.revision_fingerprint()
+        {
+            return Err(Error::Conflict);
+        }
+        let parameters = parse_parameters(&source["parameters"])?;
+        let (ready, expression) = builder
+            .ready_with_expression(subject, &published, &parameters)
+            .await
+            .map_err(|error| match error {
+                BuildError::Denied => Error::Denied,
+                BuildError::Unavailable | BuildError::OutcomeUnknown => Error::Unavailable,
+                BuildError::Corrupt => Error::Corrupt,
+                _ => Error::MissingEvidence,
+            })?;
+        if ready.builder_artifact()
+            != native.descriptor["executable_sha256"]
+                .as_str()
+                .ok_or(Error::Corrupt)?
+            || binding.expression_sha256 != sha256_hex(expression.canonical().as_bytes())
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
+
+fn command(value: &Value) -> Result<CommandId> {
+    CommandId::parse(text(value)?)
+}
+
+pub(super) fn strategy_id(value: &Value) -> Result<&str> {
+    let id = text(value)?;
+    let name = id.strip_prefix("private.strategy.").ok_or(Error::Invalid)?;
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || !name.split(['.', '_', '-']).all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(id)
+}
+
+fn validate_request(kind: &str, request: &Value) -> Result<()> {
+    let fields: &[&str] = if kind == SAVE {
+        &[
+            "command_id",
+            "strategy_id",
+            "expected_revision_fingerprint",
+            "expected_draft_fingerprint",
+            "callback",
+        ]
+    } else {
+        &[
+            "command_id",
+            "strategy_id",
+            "save_command_id",
+            "draft_fingerprint",
+        ]
+    };
+    exact_fields(request, fields)?;
+    command(&request["command_id"])?;
+    strategy_id(&request["strategy_id"])?;
+    if kind == SAVE {
+        for field in [
+            "expected_revision_fingerprint",
+            "expected_draft_fingerprint",
+        ] {
+            if !request[field].is_null() {
+                pin(&request[field])?;
+            }
+        }
+    } else {
+        command(&request["save_command_id"])?;
+        if request["command_id"] == request["save_command_id"] {
+            return Err(Error::Invalid);
+        }
+        pin(&request["draft_fingerprint"])?;
+    }
+    Ok(())
+}
+
+fn intent(subject: &AuthenticatedSubject, kind: &str, request: &Value) -> Result<String> {
+    Ok(canonical(
+        &json!({"contract":"ONLYALPHA_PRIVATE_CALLBACK_AUTHORING_INTENT_V2",
+        "owner":subject.id(),"kind":kind,"input":request}),
+    )?
+    .1)
+}
+
+fn draft(subject: &AuthenticatedSubject, request: &Value) -> Value {
+    json!({"schema_version":2,"contract":"ONLYALPHA_PRIVATE_CALLBACK_DRAFT_V2",
+        "strategy_id":request["strategy_id"],"owner":subject.id(),"save_command_id":request["command_id"],
+        "base_revision_fingerprint":request["expected_revision_fingerprint"],"callback":request["callback"]})
+}
+
+fn revision(draft: &Value, digest: &str) -> Value {
+    json!({"schema_version":2,"contract":"ONLYALPHA_PRIVATE_CALLBACK_REVISION_V2",
+        "strategy_id":draft["strategy_id"],"owner":draft["owner"],"save_command_id":draft["save_command_id"],
+        "parent_revision_fingerprint":draft["base_revision_fingerprint"],"draft_fingerprint":digest,
+        "callback":draft["callback"]})
+}
+
+fn decode(raw: &str) -> Result<Value> {
+    parse_record(raw.as_bytes(), LIMIT).map_err(|_| Error::Corrupt)
+}
+
+// Project the independently joined original command, outcome and receipt.
+async fn read_outcome(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    kind: &str,
+    id: &CommandId,
+) -> Result<Option<Value>> {
+    let row = tx.query_opt("SELECT o.strategy_id,o.fingerprint,o.payload::text,o.schema_version,
+        a.command_fingerprint,a.schema_version,r.outcome_id,r.schema_version,r.outcome_kind,
+        r.accepted_at=(o.payload->>'accepted_at')::timestamptz,a.command_kind
+        FROM public.private_strategy_authoring_outcome o
+        LEFT JOIN public.product_command_admission a USING(command_id)
+        LEFT JOIN public.product_command_receipt r USING(command_id,command_kind,command_fingerprint)
+        WHERE o.owner=$1 AND o.command_id=$2::text::uuid", &[&subject.id(), &id.as_str()])
+        .await.map_err(|_| Error::Unavailable)?;
+    let Some(row) = row else { return Ok(None) };
+    let record = decode(row.get(2))?;
+    let request = &record["input"];
+    validate_request(kind, request).map_err(|_| Error::Corrupt)?;
+    exact_fields(
+        &record,
+        &[
+            "schema_version",
+            "contract",
+            "owner",
+            "kind",
+            "input",
+            "result",
+            "accepted_at",
+        ],
+    )
+    .map_err(|_| Error::Corrupt)?;
+    if record["schema_version"] != 2
+        || record["contract"] != "ONLYALPHA_PRIVATE_CALLBACK_AUTHORING_OUTCOME_V2"
+        || record["owner"] != subject.id()
+        || record["kind"] != kind
+        || request["command_id"] != id.as_str()
+        || request["strategy_id"] != row.get::<_, &str>(0)
+        || row.get::<_, i32>(3) != 1
+        || row.get::<_, Option<i16>>(5) != Some(1)
+        || row.get::<_, Option<i16>>(7) != Some(1)
+        || row.get::<_, Option<&str>>(8) != Some(OUTCOME)
+        || row.get::<_, Option<bool>>(9) != Some(true)
+        || row.get::<_, Option<&str>>(10) != Some(kind)
+        || row.get::<_, Option<&str>>(4) != Some(intent(subject, kind, request)?.as_str())
+        || row.get::<_, Option<&str>>(6) != Some(row.get::<_, &str>(1))
+        || canonical(&record)?.1 != row.get::<_, &str>(1)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some(record))
+}
+
+async fn finish(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    kind: &str,
+    request: &Value,
+    result: Value,
+) -> Result<Value> {
+    let at = stamp(tx).await?.0;
+    let id = command(&request["command_id"])?;
+    let intent = intent(subject, kind, request)?;
+    let outcome = json!({"schema_version":2,"contract":"ONLYALPHA_PRIVATE_CALLBACK_AUTHORING_OUTCOME_V2",
+        "owner":subject.id(),"kind":kind,"input":request,"result":result,"accepted_at":at});
+    let (payload, hash) = canonical(&outcome)?;
+    insert_command(tx, &id, kind, &intent).await?;
+    tx.execute("INSERT INTO public.private_strategy_authoring_outcome
+        (command_id,strategy_id,owner,fingerprint,payload,schema_version) VALUES($1::text::uuid,$2,$3,$4,$5::text::jsonb,1)",
+        &[&id.as_str(), &strategy_id(&request["strategy_id"])?, &subject.id(), &hash, &payload])
+        .await.map_err(|_| Error::Unavailable)?;
+    insert_receipt(tx, &id, kind, &intent, OUTCOME, &hash, &at).await?;
+    Ok(result)
+}
+
+async fn original_draft(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    id: &str,
+    save: &CommandId,
+) -> Result<(Value, String)> {
+    let original = read_outcome(tx, subject, SAVE, save)
+        .await?
+        .ok_or(Error::Denied)?;
+    let draft = draft(subject, &original["input"]);
+    let digest = canonical(&draft)?.1;
+    if draft["strategy_id"] != id
+        || original["result"] != json!({"strategy_id":id,"draft_fingerprint":digest})
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok((draft, digest))
+}
+
+async fn original_revision(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    id: &str,
+    hash: &str,
+) -> Result<Value> {
+    // The owning publication, rather than a caller-supplied ID, selects the command.
+    let row = tx.query_opt("SELECT v.payload::text,v.definition_fingerprint,v.parent_revision_fingerprint,v.schema_version,
+            o.command_id::text FROM public.private_strategy_revision v JOIN public.private_strategy_authoring_outcome o
+            ON o.strategy_id=v.strategy_id AND o.owner=$1 AND o.payload->'result'->>'revision_fingerprint'=v.revision_fingerprint
+            WHERE v.strategy_id=$2 AND v.revision_fingerprint=$3", &[&subject.id(), &id, &hash])
+        .await.map_err(|_| Error::Unavailable)?.ok_or(Error::Denied)?;
+    let original = read_outcome(tx, subject, PUBLISH, &CommandId::parse(row.get(4))?)
+        .await?
+        .ok_or(Error::MissingEvidence)?;
+    let req = &original["input"];
+    let (draft, draft_hash) =
+        original_draft(tx, subject, id, &command(&req["save_command_id"])?).await?;
+    let expected = revision(&draft, &draft_hash);
+    let def = StrategyDefinition::from_record(&expected["callback"]["definition"])
+        .map_err(|_| Error::Corrupt)?;
+    if req["draft_fingerprint"] != draft_hash
+        || req["strategy_id"] != id
+        || original["result"] != json!({"strategy_id":id,"revision_fingerprint":hash})
+        || decode(row.get(0))? != expected
+        || row.get::<_, &str>(1) != def.fingerprint()
+        || row.get::<_, Option<&str>>(2) != expected["parent_revision_fingerprint"].as_str()
+        || row.get::<_, i32>(3) != 1
+        || canonical(&expected)?.1 != hash
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(expected)
+}
+
+pub(super) async fn verify_strategy_origin(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    origin: &Value,
+    verify_native: bool,
+) -> Result<()> {
+    let revision = original_revision(
+        authority.sql(),
+        subject,
+        strategy_id(&origin["strategy_id"])?,
+        pin(&origin["strategy_revision_fingerprint"])?,
+    )
+    .await?;
+    if verify_native {
+        verify_callback(subject, &revision["callback"]).await?;
+    }
+    Ok(())
+}
+
+impl AdmissionService {
+    pub(super) async fn strategy_operation(
+        &self,
+        subject: &AuthenticatedSubject,
+        operation: &str,
+        request: &Value,
+    ) -> Result<Value> {
+        let save = operation == "save_private_strategy_draft";
+        let kind = if save { SAVE } else { PUBLISH };
+        validate_request(kind, request)?;
+        let id = strategy_id(&request["strategy_id"])?;
+        let original_command = command(&request["command_id"])?;
+        if operation == "observe_private_strategy_revision" {
+            return AuthoritySession::connect(&self.settings)
+                .await?
+                .control_snapshot(async |authority| {
+                    let tx = authority.sql();
+                    let outcome = read_outcome(tx, subject, PUBLISH, &original_command)
+                        .await?
+                        .ok_or(Error::Denied)?;
+                    if outcome["input"] != *request {
+                        return Err(Error::Conflict);
+                    }
+                    let record = original_revision(
+                        tx,
+                        subject,
+                        id,
+                        pin(&outcome["result"]["revision_fingerprint"])?,
+                    )
+                    .await?;
+                    RuntimeGenerations::open(&semantic_root()?, authority.semantic_store())?
+                        .verify_current_image()?;
+                    verify_callback(subject, &record["callback"]).await?;
+                    Ok(publication(record, &outcome["result"]))
+                })
+                .await;
+        }
+        RuntimeGenerations::open(&semantic_root()?, self.settings.semantic_store())?
+            .verify_current_image()?;
+        self.with_writer(async |session| {
+            session
+                .durable(async |authority| {
+                    write_strategy(authority, subject, kind, id, &original_command, request).await
+                })
+                .await
+        })
+        .await
+    }
+}
+
+fn publication(record: Value, result: &Value) -> Value {
+    json!({"strategy_id":result["strategy_id"],"revision_fingerprint":result["revision_fingerprint"],
+        "revision":record})
+}
+
+async fn write_strategy(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    kind: &str,
+    id: &str,
+    original_command: &CommandId,
+    request: &Value,
+) -> Result<Value> {
+    let save = kind == SAVE;
+    authority.lock_command(original_command).await?;
+    let tx = authority.sql();
+    if let Some(outcome) = read_outcome(tx, subject, kind, original_command).await? {
+        if outcome["input"] != *request {
+            return Err(Error::Conflict);
+        }
+        let callback = if save {
+            original_draft(tx, subject, id, original_command).await?.0
+        } else {
+            original_revision(
+                tx,
+                subject,
+                id,
+                pin(&outcome["result"]["revision_fingerprint"])?,
+            )
+            .await?
+        };
+        verify_callback(subject, &callback["callback"]).await?;
+        return Ok(if save {
+            outcome["result"].clone()
+        } else {
+            publication(callback, &outcome["result"])
+        });
+    }
+    tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.private-strategy:' || $1::text,0))", &[&id])
+                .await.map_err(|_| Error::Unavailable)?;
+    let state = tx.query_opt("SELECT a.current_revision_fingerprint,a.schema_version,d.payload::text,
+                d.base_revision_fingerprint,d.schema_version FROM public.private_strategy_asset a
+                LEFT JOIN public.private_strategy_draft d USING(strategy_id) WHERE a.strategy_id=$1",
+                &[&id]).await.map_err(|_| Error::Unavailable)?;
+    let current: Option<String> = state.as_ref().and_then(|row| row.get(0));
+    let prior = if let Some(row) = &state {
+        let raw: Option<&str> = row.get(2);
+        let stored = decode(raw.ok_or(Error::MissingEvidence)?)?;
+        if stored["owner"] != subject.id() {
+            return Err(Error::Denied);
+        }
+        let save_id = command(&stored["save_command_id"])?;
+        let (original, digest) = original_draft(tx, subject, id, &save_id).await?;
+        if stored != original
+            || row.get::<_, i32>(1) != 1
+            || row.get::<_, Option<i32>>(4) != Some(1)
+            || row.get::<_, Option<&str>>(3) != stored["base_revision_fingerprint"].as_str()
+        {
+            return Err(Error::Corrupt);
+        }
+        if let Some(hash) = &current {
+            original_revision(tx, subject, id, hash).await?;
+        }
+        Some((stored, digest))
+    } else {
+        None
+    };
+    if save {
+        if request["expected_revision_fingerprint"] != json!(current)
+            || request["expected_draft_fingerprint"] != json!(prior.as_ref().map(|(_, hash)| hash))
+        {
+            return Err(Error::Conflict);
+        }
+        verify_callback(subject, &request["callback"]).await?;
+        let (payload, hash) = canonical(&draft(subject, request))?;
+        if state.is_none() {
+            tx.execute("INSERT INTO public.private_strategy_asset(strategy_id,schema_version) VALUES($1,1)",
+                        &[&id]).await.map_err(|_| Error::Unavailable)?;
+        }
+        tx.execute("INSERT INTO public.private_strategy_draft(strategy_id,base_revision_fingerprint,payload,schema_version)
+                    VALUES($1,$2,$3::text::jsonb,1) ON CONFLICT(strategy_id) DO UPDATE
+                    SET base_revision_fingerprint=EXCLUDED.base_revision_fingerprint,payload=EXCLUDED.payload",
+                    &[&id,&current,&payload]).await.map_err(|_| Error::Unavailable)?;
+        finish(
+            tx,
+            subject,
+            SAVE,
+            request,
+            json!({"strategy_id":id,"draft_fingerprint":hash}),
+        )
+        .await
+    } else {
+        let (draft, digest) = prior.ok_or(Error::Denied)?;
+        if request["save_command_id"] != draft["save_command_id"]
+            || request["draft_fingerprint"] != digest
+            || draft["base_revision_fingerprint"] != json!(current)
+        {
+            return Err(Error::Conflict);
+        }
+        verify_callback(subject, &draft["callback"]).await?;
+        let record = revision(&draft, &digest);
+        let (payload, hash) = canonical(&record)?;
+        let definition = StrategyDefinition::from_record(&record["callback"]["definition"])
+            .map_err(|_| Error::Corrupt)?;
+        tx.execute("INSERT INTO public.private_strategy_revision
+                    (strategy_id,revision_fingerprint,parent_revision_fingerprint,definition_fingerprint,payload,schema_version)
+                    VALUES($1,$2,$3,$4,$5::text::jsonb,1)", &[&id,&hash,&current,&definition.fingerprint(),&payload])
+                    .await.map_err(|_| Error::Unavailable)?;
+        tx.execute("UPDATE public.private_strategy_asset SET current_revision_fingerprint=$2 WHERE strategy_id=$1",
+                    &[&id,&hash]).await.map_err(|_| Error::Unavailable)?;
+        let result = finish(
+            tx,
+            subject,
+            PUBLISH,
+            request,
+            json!({"strategy_id":id,"revision_fingerprint":hash}),
+        )
+        .await?;
+        Ok(publication(record, &result))
+    }
+}

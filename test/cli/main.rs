@@ -38,6 +38,16 @@ fn unknown_option_fails_with_a_help_hint() {
     assert!(error.contains("--help"), "{error:?}");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_executable_cannot_publish_linux_runtime_descriptor() {
+    let output = invoke(&["--describe-native-runtime"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8(output.stderr).expect("错误输出使用 UTF-8");
+    assert_eq!(error.trim_end(), "RESEARCH_RUNTIME_LOADED_IMAGE_MISMATCH");
+}
+
 #[test]
 fn backtest_help_lists_the_three_supported_invocations() {
     let output = invoke(&["backtest", "--help"]);

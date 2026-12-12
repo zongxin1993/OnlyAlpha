@@ -545,3 +545,29 @@ interface market {
 world market-provider {
     export market;
 }
+
+// Versioned, zero-import market validation of historical standard Bars.
+interface market-history {
+    record declaration { plugin-id: string, version: string }
+    record rule-profile {
+        rule-version: string,
+        market: string,
+        instrument: string,
+        from-ns: s64,
+        until-ns: s64,
+        basis: string,
+        minutes: u16,
+        configuration-sha256: string,
+        snapshot-sha256: string,
+    }
+    record window { instrument: string, minutes: u16, start-ns: s64, end-ns: s64 }
+    record violation { row: option<u32>, code: string }
+    resource rules {
+        profile: func() -> rule-profile;
+        // Each element is one canonical OnlyBar domain record in request order.
+        check-page: func(request: window, offset: u32, bars: list<list<u8>>) -> result<_, violation>;
+    }
+    metadata: func() -> declaration;
+    bind: func(configuration: list<u8>, snapshot: list<u8>) -> result<rules, string>;
+}
+world market-history-provider { export market-history; }

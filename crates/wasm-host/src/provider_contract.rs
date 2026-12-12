@@ -15,6 +15,7 @@ fn provider_contract() -> &'static (Resolve, PackageId) {
     CONTRACT.get_or_init(|| {
         let mut sources = SourceMap::default();
         for (name, source) in [
+            ("frozen-source.wit", include_str!("../../../contracts/wasm/v3/frozen-source.wit")),
             (
                 "authority.wit",
                 include_str!("../../../contracts/wasm/v3/authority.wit"),

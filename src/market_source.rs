@@ -1,0 +1,369 @@
+//! Verification of the exact market catalog and its ClickHouse projection.
+//! This evidence is one input to Dataset materialization. It carries no
+//! Dataset Snapshot, Runtime Generation, or Research admission authority.
+
+mod acquisition;
+mod catalog;
+mod physical;
+mod publication;
+mod recorded;
+mod wal;
+
+pub(crate) use recorded::{
+    authorize_backtest_source, check_backtest_source_access, list_recorded_revisions,
+    select_recorded_bars,
+};
+
+pub(crate) use acquisition::{import as import_frozen_bars, query_history};
+
+use physical::VerifiedMarketSegment;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use onlyalpha_domain::{
+    base::OnlyDomainModel, enums::OnlyAdjustmentType, market::OnlyBar, time::OnlyUtcDateTime,
+};
+use onlyalpha_json::{JsonError, Value, encode_record, json, parse_record};
+
+use crate::storage::{
+    AuthorityTransaction, ClickHouseConnection, ClickHouseSettings, physical_fields,
+};
+
+const MAX_CATALOG_BYTES: usize = 512 * 1024;
+const MAX_SEGMENTS: usize = 1_440;
+const MAX_PHYSICAL_ROWS: usize = 50_000;
+const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceProofError {
+    InvalidRequest,
+    MissingEvidence,
+    Mismatch,
+    Unavailable,
+    BudgetExceeded,
+}
+
+/// Exact frozen slice read from the catalog and physical fact owner.
+pub(crate) struct VerifiedDatasetSource {
+    scope: Value,
+    evidence: Value,
+    segments: Value,
+    bars: Vec<OnlyBar>,
+    fact_ids: Vec<String>,
+}
+
+impl VerifiedDatasetSource {
+    pub(crate) fn scope(&self) -> &Value {
+        &self.scope
+    }
+
+    pub(crate) fn revision(&self) -> &Value {
+        &self.evidence["revision"]
+    }
+
+    pub(crate) fn seal(&self) -> &Value {
+        &self.evidence["seal"]
+    }
+
+    pub(crate) fn evidence(&self) -> &Value {
+        &self.evidence
+    }
+
+    pub(crate) fn segments(&self) -> &Value {
+        &self.segments
+    }
+
+    pub(crate) fn bars(&self) -> &[OnlyBar] {
+        &self.bars
+    }
+}
+
+/// An immutable catalog cut. The database transaction ends before a potentially large
+/// physical read; all physical rows are still bound to the original digests and segments.
+struct FrozenCatalog {
+    catalog: catalog::SealedCatalog,
+    scope: Value,
+    grid: (i64, i64, i64),
+}
+
+async fn load_catalog(
+    tx: &AuthorityTransaction<'_, '_>,
+    revision: &str,
+    expected_scope: &Value,
+) -> Result<FrozenCatalog, SourceProofError> {
+    if !is_digest(revision) {
+        return Err(SourceProofError::InvalidRequest);
+    }
+    let scope = catalog::Scope::parse(expected_scope).map_err(|e| match e {
+        SourceProofError::Mismatch => SourceProofError::InvalidRequest,
+        other => other,
+    })?;
+    let catalog = catalog::Catalog::new(tx).load(revision, &scope).await?;
+    Ok(FrozenCatalog {
+        catalog,
+        scope: expected_scope.clone(),
+        grid: scope.grid(),
+    })
+}
+
+pub(crate) async fn verify_sealed_source(
+    reader: &mut crate::storage::AuthoritySession,
+    clickhouse: &ClickHouseSettings,
+    revision: &str,
+    expected_scope: &Value,
+) -> Result<VerifiedDatasetSource, SourceProofError> {
+    let cut = reader
+        .control_snapshot(async |tx| load_catalog(tx, revision, expected_scope).await)
+        .await?;
+    read_catalog(cut, clickhouse).await
+}
+
+impl From<crate::storage::StorageError> for SourceProofError {
+    fn from(_: crate::storage::StorageError) -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Rebuilds exact bar membership and coverage after verifying all physical tables.
+pub(crate) async fn verify_source_revision(
+    tx: &AuthorityTransaction<'_, '_>,
+    clickhouse: &ClickHouseSettings,
+    revision_fingerprint: &str,
+    expected_scope: &Value,
+) -> Result<VerifiedDatasetSource, SourceProofError> {
+    read_catalog(
+        load_catalog(tx, revision_fingerprint, expected_scope).await?,
+        clickhouse,
+    )
+    .await
+}
+
+async fn read_catalog(
+    cut: FrozenCatalog,
+    clickhouse: &ClickHouseSettings,
+) -> Result<VerifiedDatasetSource, SourceProofError> {
+    use SourceProofError::{BudgetExceeded, Mismatch, Unavailable};
+    let FrozenCatalog {
+        catalog,
+        scope: expected_scope,
+        grid: (start, end, stride),
+    } = cut;
+    let clickhouse = ClickHouseConnection::verified(clickhouse)
+        .await
+        .map_err(|_| Unavailable)?;
+    let count = usize::try_from((i128::from(end) - i128::from(start)) / i128::from(stride))
+        .map_err(|_| BudgetExceeded)?;
+    let fields = physical_fields("market_bar").ok_or(Mismatch)?;
+    let mut bars = BTreeMap::new();
+    let mut normalizers = BTreeSet::new();
+    let mut segment_records = Vec::new();
+    let mut proofs = Vec::new();
+    let mut remaining_rows = MAX_PHYSICAL_ROWS;
+    let mut remaining_bytes = MAX_PHYSICAL_BYTES;
+    for segment in catalog.segments {
+        let rows = segment
+            .partitions
+            .iter()
+            .map(|part| part.rows)
+            .sum::<usize>();
+        remaining_rows = remaining_rows.checked_sub(rows).ok_or(BudgetExceeded)?;
+        let (used_bytes, physical_bars) = clickhouse
+            .verify_market_segment(&segment.id, &segment.partitions, remaining_bytes)
+            .await?;
+        remaining_bytes = remaining_bytes
+            .checked_sub(used_bytes)
+            .ok_or(BudgetExceeded)?;
+        for row in physical_bars {
+            let bar = |name| {
+                let index = fields
+                    .iter()
+                    .position(|field| *field == name)
+                    .ok_or(Mismatch)?;
+                text(array(&row)?.get(index).ok_or(Mismatch)?)
+            };
+            let payload =
+                parse_record(bar("canonical_payload_json")?.as_bytes(), MAX_CATALOG_BYTES)
+                    .map_err(|_| Mismatch)?;
+            let event = bar("ts_event_ns")?.parse::<i64>().map_err(|_| Mismatch)?;
+            let source = bar("source_id")?;
+            let fact = bar("canonical_fact_id")?;
+            let instrument = bar("instrument_id")?;
+            if bar("segment_id")? != segment.id
+                || bar("segment_content_hash")? != text(&segment.record["content_hash"])?
+                || bar("capture_session_id")? != text(&segment.record["capture_session_id"])?
+                || source != text(&expected_scope["source_id"])?
+                || instrument != text(&expected_scope["instrument_id"])?
+                || payload["source_id"] != source
+                || payload["instrument_id"] != instrument
+                || payload["update_id"] != fact
+                || payload["ts_event"].as_i64() != Some(event)
+                || payload["data_type"] != "BAR"
+                || payload["payload"]["kind"] != "BAR"
+                || payload["data_version"] != expected_scope["data_version"]
+                || fingerprint(&payload)? != bar("canonical_payload_hash")?
+            {
+                return Err(Mismatch);
+            }
+            let value = OnlyBar::from_record(&payload["payload"]["value"]).map_err(|_| Mismatch)?;
+            let value_end = i64::try_from(value.bar_end().timestamp().total_nanoseconds())
+                .map_err(|_| Mismatch)?;
+            let value_start = i64::try_from(value.bar_start().timestamp().total_nanoseconds())
+                .map_err(|_| Mismatch)?;
+            let initialized = i64::try_from(value.ts_init().timestamp().total_nanoseconds())
+                .map_err(|_| Mismatch)?;
+            if !*value.is_closed()
+                || value.ts_event() != value.bar_end()
+                || value.adjustment_type() != &OnlyAdjustmentType::Raw
+                || value.instrument_id().to_string() != instrument
+                || value_end != event
+                || payload["ts_init"].as_i64() != Some(initialized)
+                || bar("bar_start_ns")?.parse::<i64>().ok() != Some(value_start)
+                || bar("bar_end_ns")?.parse::<i64>().ok() != Some(value_end)
+                || value_end.checked_sub(value_start) != Some(stride)
+                || bar("quality_state")? != "VALID"
+                || fingerprint(&value.bar_type().to_record())? != text(&expected_scope["bar_type"])?
+            {
+                return Err(Mismatch);
+            }
+            if start < event && event <= end {
+                let normalizer = (
+                    bar("normalizer_id")?.to_owned(),
+                    bar("normalizer_version")?.to_owned(),
+                );
+                normalizers.insert(normalizer);
+                if bars.insert(event, (fact.to_owned(), value)).is_some() {
+                    return Err(Mismatch);
+                }
+            }
+        }
+        segment_records.push(segment.record);
+        proofs.push(segment.proof);
+    }
+    if bars.len() != count
+        || bars.keys().zip(1_i64..).any(|(event, offset)| {
+            i128::from(*event) != i128::from(start) + i128::from(offset) * i128::from(stride)
+        })
+        || catalog.revision["normalizers"] != json!(normalizers)
+        || catalog.manifest["proof"]
+            != json!([
+                format!("canonical_fact_count={count}"),
+                format!("bar_grid_count={count}"),
+                "closed_external_bar=true",
+            ])
+    {
+        return Err(Mismatch);
+    }
+    let (fact_ids, bars): (Vec<_>, Vec<_>) = bars.into_values().unzip();
+    if fact_ids.iter().collect::<BTreeSet<_>>().len() != count {
+        return Err(Mismatch);
+    }
+    Ok(VerifiedDatasetSource {
+        scope: expected_scope,
+        evidence: json!({
+            "revision":catalog.revision,"manifest":catalog.manifest,"seal":catalog.seal,
+            "physical_proofs":proofs,
+        }),
+        segments: json!(segment_records),
+        bars,
+        fact_ids,
+    })
+}
+
+pub(crate) struct PhysicalPartition {
+    pub(crate) table: String,
+    pub(crate) rows: usize,
+    pub(crate) digest: String,
+}
+
+const PARTITION_NAMES: [&str; 4] = [
+    "market_bar",
+    "market_raw_event",
+    "market_reference_price",
+    "market_trade",
+];
+
+fn fingerprint(value: &Value) -> Result<String, SourceProofError> {
+    fingerprint_with_limit(value, MAX_CATALOG_BYTES)
+}
+
+fn fingerprint_with_limit(value: &Value, max_bytes: usize) -> Result<String, SourceProofError> {
+    // These catalog identities contain exact integers and strings. Do not
+    // reinterpret legacy floating point metadata as current typed identities.
+    fn has_inexact_number(value: &Value) -> bool {
+        match value {
+            Value::Number(number) => number.as_str().contains(['.', 'e', 'E']),
+            Value::Object(object) => object.values().any(has_inexact_number),
+            Value::Array(items) => items.iter().any(has_inexact_number),
+            _ => false,
+        }
+    }
+    if has_inexact_number(value) {
+        return Err(SourceProofError::Mismatch);
+    }
+    let bytes = encode_record(value, max_bytes).map_err(|error| match error {
+        JsonError::ResourceLimit => SourceProofError::BudgetExceeded,
+        _ => SourceProofError::Mismatch,
+    })?;
+    Ok(crate::storage::sha256_hex(&bytes))
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn text(value: &Value) -> Result<&str, SourceProofError> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty() && text.trim() == *text)
+        .ok_or(SourceProofError::Mismatch)
+}
+
+fn integer(value: &Value) -> Result<i64, SourceProofError> {
+    value.as_i64().ok_or(SourceProofError::Mismatch)
+}
+
+fn array(value: &Value) -> Result<&[Value], SourceProofError> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or(SourceProofError::Mismatch)
+}
+
+fn exact_fields(value: &Value, fields: &[&str]) -> Result<(), SourceProofError> {
+    if value.as_object().is_some_and(|object| {
+        object.len() == fields.len() && fields.iter().all(|name| object.contains_key(*name))
+    }) {
+        Ok(())
+    } else {
+        Err(SourceProofError::Mismatch)
+    }
+}
+
+fn utc(value: &Value) -> Result<OnlyUtcDateTime, SourceProofError> {
+    text(value)?.parse().map_err(|_| SourceProofError::Mismatch)
+}
+
+fn normalize_utc(value: &mut Value) -> Result<(), SourceProofError> {
+    let time = utc(value)?.to_string();
+    let time = time.strip_suffix('Z').ok_or(SourceProofError::Mismatch)?;
+    *value = format!("{time}+00:00").into();
+    Ok(())
+}
+
+// Source identities omit the schema markers of nested construction records.
+fn construction_projection(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(name, _)| name.as_str() != "schema_version")
+                .map(|(name, value)| (name.clone(), construction_projection(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(construction_projection).collect()),
+        _ => value.clone(),
+    }
+}

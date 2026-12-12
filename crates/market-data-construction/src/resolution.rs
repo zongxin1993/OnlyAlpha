@@ -140,6 +140,43 @@ pub(crate) fn positive_mod(value: BigInt, modulus: &BigInt) -> BigInt {
     }
 }
 impl OnlyConstructionResolutionPlan {
+    /// Resolve an immutable fixed-duration historical Bar source without
+    /// requiring or granting a realtime capability for that source.
+    pub fn resolve_historical_native(
+        target: OnlyBarSemantic,
+        capabilities: &[OnlyConstructionCapability],
+        context: OnlyConstructionResolutionContext,
+    ) -> OnlyConstructionResult<Self> {
+        if !target.is_aligned()
+            || target.price_type() != &OnlyPriceType::Last
+            || target.adjustment_policy() != &OnlyAdjustmentType::Raw
+        {
+            return Err(err("RESOLUTION_UNSUPPORTED"));
+        }
+        let mut candidates = capabilities.iter().filter(|candidate| {
+            candidate.semantic == target
+                && candidate.calendar == context.calendar
+                && candidate.historical
+                && candidate.origin.is_some()
+        });
+        let origin = candidates
+            .next()
+            .and_then(|candidate| candidate.origin.clone())
+            .ok_or_else(|| err("RESOLUTION_CAPABILITY_UNAVAILABLE_OR_AMBIGUOUS"))?;
+        if candidates.next().is_some() {
+            return Err(err("RESOLUTION_CAPABILITY_UNAVAILABLE_OR_AMBIGUOUS"));
+        }
+        let recipe = OnlyConstructionRecipe::native(target.clone());
+        let stride = target.stride_minutes().map_err(err)? * 60_000_000_000i64;
+        Ok(Self {
+            target,
+            requirement: OnlyConstructionRequirement::Exact(Box::new(recipe.clone())),
+            recipe,
+            context,
+            origin: positive_mod(origin, &stride),
+        })
+    }
+
     /// 历史原生日线用已冻结的交易日历定位边界。该入口不授予实时能力。
     pub fn resolve_historical_day(
         target: OnlyBarSemantic,

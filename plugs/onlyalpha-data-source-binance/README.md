@@ -69,3 +69,8 @@ Spot 正式 Bar 流在单一操作中串行读取行情、确认原件并交付 
 仓库单测入口为 `python3 scripts/unit_tests.py`。获准执行组件专项时，以 `ONLYALPHA_WASM_CORE_DIR` 指定本次构建的 core Wasm 目录，运行 `cargo test -p onlyalpha-data-source-binance --test wasm_artifacts`。独立期望值位于 [`tests/canonical_facts.rs`](tests/canonical_facts.rs)，USD-M 分页、拒绝及原件读回见[受控 TLS 专项](tests/support/wasm_history.rs)，Bar 断线恢复、逐笔补齐及原始帧故障分别见 [Bar 专项](tests/support/wasm_bars.rs)、[逐笔专项](tests/support/wasm_trade_gap.rs) 和[逐帧证据专项](tests/support/wasm_spot_facts.rs)。测试使用受控输入，不能替代真实 Binance/Testnet 专项或正式应用权限验收。
 
 协议参考：[Spot Market](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market)、[USD-M Market Data](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)。市场规则、账户模式和费用的解释归 Crypto/Broker 对应边界。
+
+GLOBAL Spot 安装可以另选 `frozen-source-v1` 与 `frozen-source-verifier-v1`。两个独立组件按受保护配置中的 `day_start_ms`、`member_sha256` 和 `objects`（archive、checksum、exchange_info 三个物理 SHA-256）重开官方日档，按分钟窗口返回原归档身份、时间、规范 Bar 与事实 ID。`environment` 为 GLOBAL，`schema_version` 为 1，`timeout_ns` 为正整数。执行、核验分别由 frozen-component、frozen-verifier 包构建。[归档输入](src/frozen.rs) · [WIT](../../contracts/wasm/v3/frozen-source.wit)
+
+
+受保护安装可通过 `descriptor.history` 绑定同一修订的在线 History 和官方日档。装配方用 `global_spot_history_deployment` 生成类型化的声明、配置、调用预算、精确路由与 profile。安装分别记录在线执行、lookup 核验和 reference 核验工件的摘要。History 通过在线组件先查询标的，再查询指定分钟窗口。重放原件保留原编码查询、主机、路径、响应状态、接收时间和响应正文。HTTP 原件核验使用 `schema_version=2`、`GLOBAL`、正的 `timeout_ns` 以及 `objects.exchange_info`、`objects.klines` 两个摘要，核对 `BINANCE_SPOT_REST_KLINES_MS@1` 毫秒时间网格与逐根事实身份。日档继续使用原微秒版本。该配置支持一页已捕获的 BTCUSDT 分钟响应。[配置与路由](src/component_installation/public_history.rs) · [原件核验](src/frozen.rs)

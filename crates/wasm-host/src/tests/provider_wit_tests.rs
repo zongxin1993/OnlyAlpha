@@ -14,7 +14,7 @@ fn provider_worlds_link_only_their_named_interfaces() {
     let (resolve, package) = contract();
     let package = &resolve.packages[package];
     assert_eq!(package.name.to_string(), "onlyalpha:provider@1.0.0");
-    assert_eq!(package.worlds.len(), 7);
+    assert_eq!(package.worlds.len(), 10);
     let authority = package.interfaces["authority"];
     let resources: BTreeSet<_> = resolve.interfaces[authority]
         .types
@@ -36,6 +36,9 @@ fn provider_worlds_link_only_their_named_interfaces() {
     assert!(resolve.interfaces[authority].functions.is_empty());
     for (world_name, exported, imports_authority) in [
         ("market-provider", "market", false),
+        ("market-history-provider", "market-history", false),
+        ("frozen-source-v1", "frozen-history", false),
+        ("frozen-source-verifier-v1", "frozen-verification", false),
         ("data-source-provider", "source", true),
         ("broker-provider", "broker", true),
         ("broker-verifier", "broker-verification", false),

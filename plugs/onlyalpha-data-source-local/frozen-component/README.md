@@ -1,0 +1,21 @@
+# local 冻结行情执行组件
+
+## 目的与职责
+
+本包将 CSV、JSONL 和 Parquet 本地 Bar 文件的执行入口编译为独立的 WASM Component。返回逐页 Bar、规范事实 ID 和来源声明。
+
+## 边界与依赖
+
+原件由宿主按安装的配置授权，受分页、原件大小、内存和 fuel 限额约束。组件使用 [来源实现](../src/frozen.rs) 和 [WASM Guest SDK](../../../crates/wasm-guest/src/frozen.rs)，world 为零外部导入。
+
+## 公开接口
+
+[frozen-source-v1](../../../contracts/wasm/v3/frozen-source.wit) 导出 frozen-history。组件报告实际身份和版本，创建实例时验证配置，以原件角色、SHA-256 和确切的时间窗建立请求。ABI 由[组件入口](src/lib.rs)导出。
+
+## 状态与生命周期
+
+每次调用建立独立的内存会话。分页携带原请求绑定与连续页号，在声明的最后一行结束。角色、页序、内容或窗口不符时返回错误。
+
+## 使用与验证
+
+使用固定 Rust 工具链执行 `cargo build --release --locked --target wasm32-unknown-unknown -p onlyalpha-data-source-local-frozen-component --lib`，再用 `wasm-tools component new` 编码组件。配置中钉住实际组件 SHA-256。安装和完整原件验证走 [FrozenSource](../../../crates/wasm-host/src/frozen_source.rs)。

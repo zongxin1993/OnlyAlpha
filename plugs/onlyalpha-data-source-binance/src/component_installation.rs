@@ -20,6 +20,8 @@ pub struct Artifact<'a> {
     pub bytes: &'a [u8],
     pub sha256: &'a str,
 }
+mod public_history;
+pub use public_history::global_spot_history_deployment;
 pub fn install(
     manager: &WasmPluginManager,
     execution: Artifact<'_>,

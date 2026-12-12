@@ -55,6 +55,10 @@ fn money(value: &wit::Money) -> Result<OnlyMoney> {
 }
 
 pub(super) fn validate_bar(bar: &Bar) -> Result<()> {
+    domain_bar(bar).map(|_| ())
+}
+
+pub(super) fn domain_bar(bar: &Bar) -> Result<OnlyBar> {
     let formation = match &bar.semantic.formation {
         wit::Formation::Minutes(minutes) => {
             OnlyBarSemantic::fixed_duration((*minutes).into(), None)
@@ -109,7 +113,6 @@ pub(super) fn validate_bar(bar: &Bar) -> Result<()> {
         trading_day: parse(&bar.day)?,
         session_type: parse(&bar.session_kind)?,
     })
-    .map(|_| ())
     .map_err(|_| invalid())
 }
 

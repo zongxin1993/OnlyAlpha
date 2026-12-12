@@ -1,6 +1,6 @@
 use onlyalpha_json::{JsonError, JsonLimits, Value};
 use std::fmt;
-const MINUTE_MS: i64 = 60_000;
+pub(crate) const MINUTE_MS: i64 = 60_000;
 pub const NATIVE_MINUTES: [u16; 8] = [1, 3, 5, 15, 30, 60, 120, 240];
 pub fn native_interval(minutes: u16) -> Result<(&'static str, i64)> {
     let interval = match minutes {

@@ -1,0 +1,463 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use onlyalpha_calculation::factor_expr::FactorAsset;
+use onlyalpha_json::{Value, json};
+use tokio_postgres::Transaction;
+
+use super::records::{
+    OperationOwner, Stamp, command, db, decode, digest, encode, fingerprint, pin, read_operation,
+    required_pin, text,
+};
+use super::{ConfirmedFactor, Error, ProposalGrant, Result, StageFactorProposal, authoring};
+use crate::admission::CommandId;
+
+pub(super) const GRANT: &str = "CREATE_PROPOSAL_GRANT";
+pub(super) const REVOKE: &str = "REVOKE_PROPOSAL_GRANT";
+pub(super) const STAGE: &str = "STAGE_FACTOR_PROPOSAL";
+pub(super) const CONFIRM: &str = "CONFIRM_FACTOR_PROPOSAL";
+const WITHDRAW: &str = "WITHDRAW_FACTOR_PROPOSAL";
+
+pub(super) struct Grant {
+    pub(super) id: String,
+    pub(super) owner: String,
+    pub(super) service: String,
+    pub(super) fingerprint: String,
+    credential_sha256: String,
+    expires_at: i64,
+    proposal_limit: i64,
+}
+
+impl Grant {
+    pub(super) fn effect(&self) -> Value {
+        json!({"grant_id":self.id,"grant_fingerprint":self.fingerprint})
+    }
+}
+
+fn service_name(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.len() <= 64
+        && subject.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+pub(super) fn grant_body(input: &ProposalGrant) -> Result<Value> {
+    if !service_name(&input.service_subject) || !(1..=100).contains(&input.proposal_limit) {
+        return Err(Error::Invalid);
+    }
+    required_pin(&input.credential_sha256)?;
+    Ok(json!({
+        "schema_version":1,"grant_id":input.grant_id.as_str(),"service_subject":input.service_subject,
+        "credential_sha256":input.credential_sha256,"proposal_limit":input.proposal_limit,
+        "expires_at_unix_ms":input.expires_at_unix_ms,
+    }))
+}
+
+pub(super) async fn write_grant(
+    tx: &Transaction<'_>,
+    input: &ProposalGrant,
+    owner: &str,
+    command: &CommandId,
+    body: Value,
+) -> Result<String> {
+    let record =
+        json!({"schema_version":1,"owner":owner,"command_id":command.as_str(),"input":body});
+    let fingerprint = fingerprint(&record)?;
+    let payload = encode(&record)?;
+    tx.execute("INSERT INTO public.factor_proposal_grant (grant_id, fingerprint, payload) VALUES ($1::text::uuid, $2, $3::text::jsonb)", &[&input.grant_id.as_str(), &fingerprint, &payload]).await.map_err(db)?;
+    Ok(fingerprint)
+}
+
+pub(super) async fn load_grant(tx: &Transaction<'_>, grant_id: &str, lock: bool) -> Result<Grant> {
+    let query = if lock {
+        "SELECT fingerprint, payload::text FROM public.factor_proposal_grant WHERE grant_id=$1::text::uuid FOR UPDATE"
+    } else {
+        "SELECT fingerprint, payload::text FROM public.factor_proposal_grant WHERE grant_id=$1::text::uuid"
+    };
+    let row = tx
+        .query_opt(query, &[&grant_id])
+        .await
+        .map_err(db)?
+        .ok_or(Error::MissingEvidence)?;
+    let observed: &str = row.get(0);
+    let record = decode(row.get(1))?;
+    let body = &record["input"];
+    let owner = text(&record, "owner")?;
+    let grant_command = command(&record, "command_id")?;
+    let original = read_operation(tx, OperationOwner::Proposal, &grant_command, owner, GRANT)
+        .await?
+        .ok_or(Error::MissingEvidence)?;
+    let typed = ProposalGrant {
+        grant_id: command(body, "grant_id")?,
+        service_subject: text(body, "service_subject")?.to_owned(),
+        credential_sha256: text(body, "credential_sha256")?.to_owned(),
+        proposal_limit: body["proposal_limit"]
+            .as_u64()
+            .and_then(|limit| limit.try_into().ok())
+            .ok_or(Error::Corrupt)?,
+        expires_at_unix_ms: body["expires_at_unix_ms"].as_i64().ok_or(Error::Corrupt)?,
+    };
+    if typed.grant_id.as_str() != grant_id
+        || grant_body(&typed).map_err(|_| Error::Corrupt)? != *body
+        || record["schema_version"].as_i64() != Some(1)
+        || fingerprint(&record)? != observed
+        || original.actor != "HUMAN"
+        || original.request != *body
+        || original.effect != json!({"grant_id":grant_id,"grant_fingerprint":observed})
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(Grant {
+        id: grant_id.to_owned(),
+        owner: owner.to_owned(),
+        service: typed.service_subject,
+        fingerprint: observed.to_owned(),
+        credential_sha256: typed.credential_sha256,
+        proposal_limit: i64::from(typed.proposal_limit),
+        expires_at: typed.expires_at_unix_ms,
+    })
+}
+
+pub(super) async fn revocation(tx: &Transaction<'_>, grant_id: &str) -> Result<Option<String>> {
+    Ok(tx.query_opt("SELECT command_id::text FROM public.factor_proposal_revocation WHERE grant_id=$1::text::uuid", &[&grant_id]).await.map_err(db)?.map(|row| row.get(0)))
+}
+
+pub(super) async fn grant_for_credential(tx: &Transaction<'_>, credential: &str) -> Result<Grant> {
+    // The three-part audience identifier is fixed. No credential bytes are retained or logged.
+    let prefix = "oa-proposal-v1.";
+    let Some(rest) = credential.strip_prefix(prefix) else {
+        return Err(Error::Denied);
+    };
+    let Some((id, secret)) = rest.split_once('.') else {
+        return Err(Error::Denied);
+    };
+    if !crate::storage::uuid4(id) || !pin(secret) {
+        return Err(Error::Denied);
+    }
+    let grant = load_grant(tx, id, true).await.map_err(|error| {
+        if error == Error::MissingEvidence {
+            Error::Denied
+        } else {
+            error
+        }
+    })?;
+    let actual = digest(credential.as_bytes());
+    let mut difference = 0;
+    for (left, right) in actual.bytes().zip(grant.credential_sha256.bytes()) {
+        difference |= std::hint::black_box(left ^ right);
+    }
+    if difference != 0
+        || revocation(tx, id).await?.is_some()
+        || grant.expires_at <= Stamp::now(tx).await?.unix_ms
+    {
+        return Err(Error::Denied);
+    }
+    Ok(grant)
+}
+
+fn label(value: &str, limit: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
+}
+
+pub(super) fn stage_body(input: &StageFactorProposal) -> Result<Value> {
+    if input.source_text.len() > 16_384
+        || !label(&input.asset_name, 64)
+        || !label(&input.display_name, 400)
+        || !label(&input.usage_summary, 4_000)
+        || !label(&input.hypothesis, 4_000)
+    {
+        return Err(Error::Invalid);
+    }
+    for value in [
+        &input.origin.event_fingerprint,
+        &input.origin.result_fingerprint,
+        &input.origin.workflow_fingerprint,
+        &input.origin.model_revision,
+    ]
+    .into_iter()
+    .chain(
+        [
+            &input.expected_proposal_fingerprint,
+            &input.expected_draft_fingerprint,
+            &input.expected_display_fingerprint,
+        ]
+        .into_iter()
+        .filter_map(Option::as_ref),
+    ) {
+        required_pin(value)?;
+    }
+    Ok(json!({
+        "schema_version":1,"origin":{
+            "session_id":input.origin.session_id.as_str(),"event_fingerprint":input.origin.event_fingerprint,
+            "result_fingerprint":input.origin.result_fingerprint,"workflow_fingerprint":input.origin.workflow_fingerprint,
+            "model_revision":input.origin.model_revision,
+        },
+        "candidate":{"name":input.display_name,"purpose":input.usage_summary,"hypothesis":input.hypothesis,
+            "asset_name":input.asset_name,"source_text":input.source_text},
+        "expected_proposal_fingerprint":input.expected_proposal_fingerprint,
+        "expected_draft_fingerprint":input.expected_draft_fingerprint,
+        "expected_display_fingerprint":input.expected_display_fingerprint,
+    }))
+}
+
+fn factor_id(owner: &str, service: &str, session: &str) -> Result<String> {
+    Ok(format!(
+        "private.factor.agent_{}",
+        fingerprint(&json!({"owner":owner,"service":service,"session":session}))?
+    ))
+}
+
+pub(super) fn snapshot_body(grant: &Grant, command_id: &CommandId, stage: &Value) -> Result<Value> {
+    let expected_pin = |key| -> Result<Option<String>> {
+        if stage[key].is_null() {
+            return Ok(None);
+        }
+        Ok(Some(text(stage, key)?.to_owned()))
+    };
+    let origin = &stage["origin"];
+    let session_id = command(origin, "session_id")?;
+    let candidate = &stage["candidate"];
+    let asset_name = text(candidate, "asset_name")?;
+    let source = text(candidate, "source_text")?;
+    if source.len() > 16_384 || !label(asset_name, 64) {
+        return Err(Error::Invalid);
+    }
+    let asset = FactorAsset::from_json(&format!("{asset_name}.json"), source)
+        .map_err(|_| Error::Invalid)?;
+    let fields = ["open", "high", "low", "close", "volume"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let compiled = asset
+        .compile_with_allowed_fields(&fields)
+        .map_err(|_| Error::Invalid)?;
+    if !compiled.supports_single_series_events() || compiled.inputs().is_empty() {
+        return Err(Error::Invalid);
+    }
+    let typed = StageFactorProposal {
+        origin: super::ProposalOrigin {
+            session_id,
+            event_fingerprint: text(origin, "event_fingerprint")?.to_owned(),
+            result_fingerprint: text(origin, "result_fingerprint")?.to_owned(),
+            workflow_fingerprint: text(origin, "workflow_fingerprint")?.to_owned(),
+            model_revision: text(origin, "model_revision")?.to_owned(),
+        },
+        asset_name: asset_name.to_owned(),
+        source_text: source.to_owned(),
+        display_name: text(candidate, "name")?.to_owned(),
+        usage_summary: text(candidate, "purpose")?.to_owned(),
+        hypothesis: text(candidate, "hypothesis")?.to_owned(),
+        expected_proposal_fingerprint: expected_pin("expected_proposal_fingerprint")?,
+        expected_draft_fingerprint: expected_pin("expected_draft_fingerprint")?,
+        expected_display_fingerprint: expected_pin("expected_display_fingerprint")?,
+    };
+    if stage_body(&typed)? != *stage {
+        return Err(Error::Corrupt);
+    }
+    let id = factor_id(
+        &grant.owner,
+        &grant.service,
+        typed.origin.session_id.as_str(),
+    )?;
+    let draft = json!({
+        "schema_version":1,"factor_id":id,"base_revision_fingerprint":null,"asset_name":asset.name(),
+        "source_text":source,"source_sha256":digest(source.as_bytes()),"canonical_expression":compiled.canonical(),
+        "expression_fingerprint":compiled.fingerprint(),"allowed_inputs":compiled.inputs().iter().collect::<Vec<_>>(),
+        "hypothesis":typed.hypothesis,
+    });
+    Ok(json!({
+        "schema_version":1,"owner":grant.owner,"service_subject":grant.service,"grant_fingerprint":grant.fingerprint,
+        "command_id":command_id.as_str(),"origin":origin,"factor_id":id,
+        "preview":{"name":typed.display_name,"purpose":typed.usage_summary,"hypothesis":typed.hypothesis,
+            "formula":compiled.canonical(),"draft_fingerprint":fingerprint(&draft)?,"draft":draft,"execution_admitted":false},
+        "expected_draft_fingerprint":typed.expected_draft_fingerprint,
+        "expected_display_fingerprint":typed.expected_display_fingerprint,"supersedes":typed.expected_proposal_fingerprint,
+    }))
+}
+
+pub(super) async fn write_snapshot(
+    tx: &Transaction<'_>,
+    grant: &Grant,
+    snapshot: &Value,
+    pin: &str,
+) -> Result<()> {
+    let count: i64 = tx
+        .query_one(
+            "SELECT count(*) FROM public.factor_proposal_snapshot WHERE grant_id=$1::text::uuid",
+            &[&grant.id],
+        )
+        .await
+        .map_err(db)?
+        .get(0);
+    if count >= grant.proposal_limit {
+        return Err(Error::GrantExhausted);
+    }
+    let id = text(snapshot, "factor_id")?;
+    let origin = &snapshot["origin"];
+    let payload = encode(snapshot)?;
+    tx.execute("INSERT INTO public.factor_proposal_snapshot (fingerprint, factor_id, grant_id, session_id, event_fingerprint, payload) VALUES ($1,$2,$3::text::uuid,$4::text::uuid,$5,$6::text::jsonb)",
+        &[&pin,&id,&grant.id,&text(origin,"session_id")?,&text(origin,"event_fingerprint")?,&payload]).await.map_err(db)?;
+    tx.execute("INSERT INTO public.factor_proposal_head (factor_id,fingerprint) VALUES ($1,$2) ON CONFLICT (factor_id) DO UPDATE SET fingerprint=EXCLUDED.fingerprint", &[&id,&pin]).await.map_err(db)?;
+    Ok(())
+}
+
+pub(super) async fn load_snapshot(tx: &Transaction<'_>, pin: &str, owner: &str) -> Result<Value> {
+    let row = tx.query_opt("SELECT factor_id, grant_id::text, session_id::text, event_fingerprint, payload::text FROM public.factor_proposal_snapshot WHERE fingerprint=$1", &[&pin]).await.map_err(db)?.ok_or(Error::MissingEvidence)?;
+    let snapshot = decode(row.get(4))?;
+    if text(&snapshot, "owner")? != owner {
+        return Err(Error::Denied);
+    }
+    let grant = load_grant(tx, row.get(1), false).await?;
+    let stage_command = command(&snapshot, "command_id")?;
+    let accepted = read_operation(tx, OperationOwner::Proposal, &stage_command, owner, STAGE)
+        .await?
+        .ok_or(Error::MissingEvidence)?;
+    if grant.owner != owner
+        || accepted.actor != grant.service
+        || accepted.request != json!({"grant":grant.fingerprint,"stage":accepted.request["stage"]})
+        || accepted.effect != json!({"proposal_fingerprint":pin})
+        || fingerprint(&snapshot)? != pin
+        || row.get::<_, &str>(0) != text(&snapshot, "factor_id")?
+        || row.get::<_, &str>(2) != text(&snapshot["origin"], "session_id")?
+        || row.get::<_, &str>(3) != text(&snapshot["origin"], "event_fingerprint")?
+        || snapshot_body(&grant, &stage_command, &accepted.request["stage"])
+            .map_err(|_| Error::Corrupt)?
+            != snapshot
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(snapshot)
+}
+
+pub(super) async fn lock_lineage(tx: &Transaction<'_>, factor_id: &str) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1,619))",
+        &[&factor_id],
+    )
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+const MAX_PROPOSAL_CHAIN: usize = 512;
+
+pub(super) struct ProposalHead {
+    pub(super) fingerprint: Option<String>,
+    chain_length: usize,
+}
+
+impl ProposalHead {
+    pub(super) fn verify_capacity(&self) -> Result<()> {
+        (self.chain_length < MAX_PROPOSAL_CHAIN)
+            .then_some(())
+            .ok_or(Error::GrantExhausted)
+    }
+}
+
+pub(super) async fn verified_head(
+    tx: &Transaction<'_>,
+    factor_id: &str,
+    owner: &str,
+) -> Result<ProposalHead> {
+    let head: Option<String> = tx
+        .query_opt(
+            "SELECT fingerprint FROM public.factor_proposal_head WHERE factor_id=$1",
+            &[&factor_id],
+        )
+        .await
+        .map_err(db)?
+        .map(|row| row.get(0));
+    let rows = tx.query("SELECT fingerprint FROM public.factor_proposal_snapshot WHERE factor_id=$1 ORDER BY fingerprint LIMIT $2", &[&factor_id, &((MAX_PROPOSAL_CHAIN + 1) as i64)]).await.map_err(db)?;
+    if rows.is_empty() {
+        return if head.is_none() {
+            Ok(ProposalHead {
+                fingerprint: None,
+                chain_length: 0,
+            })
+        } else {
+            Err(Error::Corrupt)
+        };
+    }
+    let chain_length = rows.len();
+    if chain_length > MAX_PROPOSAL_CHAIN {
+        return Err(Error::Unavailable);
+    }
+    let terminal = head.as_deref().ok_or(Error::Corrupt)?;
+    let mut chain = BTreeMap::new();
+    let mut superseded = BTreeSet::new();
+    for row in rows {
+        let pin: String = row.get(0);
+        let snapshot = load_snapshot(tx, &pin, owner).await?;
+        let previous = snapshot["supersedes"].as_str().map(str::to_owned);
+        if let Some(previous) = &previous
+            && !superseded.insert(previous.clone())
+        {
+            return Err(Error::Corrupt);
+        }
+        chain.insert(pin, previous);
+    }
+    if superseded.contains(terminal) {
+        return Err(Error::Corrupt);
+    }
+    let mut next = Some(terminal.to_owned());
+    while let Some(pin) = next {
+        next = chain.remove(&pin).ok_or(Error::Corrupt)?;
+    }
+    if chain.is_empty() {
+        Ok(ProposalHead {
+            fingerprint: head,
+            chain_length,
+        })
+    } else {
+        Err(Error::Corrupt)
+    }
+}
+
+pub(super) async fn load_confirmation(
+    tx: &Transaction<'_>,
+    owner: &str,
+    confirmation_command: &CommandId,
+) -> Result<ConfirmedFactor> {
+    let operation = read_operation(
+        tx,
+        OperationOwner::Proposal,
+        confirmation_command,
+        owner,
+        CONFIRM,
+    )
+    .await?
+    .ok_or(Error::MissingEvidence)?;
+    let proposal = text(&operation.request, "proposal_fingerprint")?;
+    if operation.actor != "HUMAN"
+        || operation.request != json!({"proposal_fingerprint":proposal})
+        || text(&operation.effect, "proposal_fingerprint")? != proposal
+    {
+        return Err(Error::Corrupt);
+    }
+    let actual = tx.query_opt("SELECT command_id::text FROM public.factor_proposal_confirmation WHERE proposal_fingerprint=$1", &[&proposal]).await.map_err(db)?.ok_or(Error::MissingEvidence)?;
+    if actual.get::<_, &str>(0) != confirmation_command.as_str() {
+        return Err(Error::Corrupt);
+    }
+    if let Some(row) = tx.query_opt("SELECT command_id::text FROM public.factor_proposal_withdrawal WHERE proposal_fingerprint=$1", &[&proposal]).await.map_err(db)? {
+        let withdrawal = CommandId::parse(row.get(0)).map_err(|_| Error::Corrupt)?;
+        let _ = read_operation(tx, OperationOwner::Proposal, &withdrawal, owner, WITHDRAW).await?.ok_or(Error::MissingEvidence)?;
+        return Err(Error::Corrupt);
+    }
+    let snapshot = load_snapshot(tx, proposal, owner).await?;
+    let verified = authoring::verify_saved_draft(
+        tx,
+        confirmation_command,
+        &snapshot,
+        owner,
+        &operation.effect,
+    )
+    .await?;
+    Ok(ConfirmedFactor {
+        owner: owner.to_owned(),
+        command_id: confirmation_command.clone(),
+        proposal_fingerprint: proposal.to_owned(),
+        factor_id: text(&snapshot, "factor_id")?.to_owned(),
+        draft_fingerprint: verified.draft_fingerprint,
+        display_fingerprint: verified.display_fingerprint,
+    })
+}

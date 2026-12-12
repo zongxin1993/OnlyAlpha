@@ -1,5 +1,14 @@
 //! Generated Rust bindings for OnlyAlpha WASM guests.
 
+pub mod frozen;
+#[cfg(target_arch = "wasm32")]
+pub mod frozen_execution {
+    wit_bindgen::generate!({ path: "../../contracts/wasm/v3", world: "frozen-source-v1", pub_export_macro: true });
+}
+#[cfg(target_arch = "wasm32")]
+pub mod frozen_verification {
+    wit_bindgen::generate!({ path: "../../contracts/wasm/v3", world: "frozen-source-verifier-v1", pub_export_macro: true });
+}
 #[cfg(target_arch = "wasm32")]
 pub mod market {
     wit_bindgen::generate!({
@@ -84,4 +93,13 @@ macro_rules! retain_source_authority_types {
             static RECONCILE: fn(authority::BrokerReconcile) = drop;
         };
     };
+}
+
+#[cfg(target_arch = "wasm32")]
+pub mod market_history {
+    wit_bindgen::generate!({
+        path: "../../contracts/wasm/v3",
+        world: "market-history-provider",
+        pub_export_macro: true,
+    });
 }

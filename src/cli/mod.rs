@@ -1,4 +1,6 @@
 mod backtest;
+mod market_source;
+mod research;
 
 use std::env;
 use std::ffi::OsStr;
@@ -10,11 +12,29 @@ pub(crate) fn run() -> ExitCode {
     if first.as_deref() == Some(OsStr::new("backtest")) {
         return backtest::run(args.collect());
     }
+    if first.as_deref() == Some(OsStr::new("market-source")) {
+        return market_source::run(args.collect());
+    }
+    if first.as_deref() == Some(OsStr::new("research")) {
+        return research::run(args);
+    }
+    if first.as_deref() == Some(OsStr::new("runtime-generation")) {
+        return generation_operator(args);
+    }
     match (first.as_deref(), args.next()) {
         (None, None) => print_help(),
         (Some(option), None) if option == OsStr::new("--help") => print_help(),
         (Some(option), None) if option == OsStr::new("--version") => {
             println!("OnlyAlpha {}", env!("CARGO_PKG_VERSION"));
+        }
+        (Some(option), None) if option == OsStr::new("--describe-native-runtime") => {
+            match onlyalpha::runtime_generation::describe_native_runtime() {
+                Ok(descriptor) => println!("{descriptor}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(1);
+                }
+            }
         }
         _ => {
             eprintln!("OnlyAlpha 参数无效。使用 --help 查看用法。");
@@ -29,6 +49,69 @@ fn print_help() {
         "用法: OnlyAlpha [--help | --version | backtest --help]\n\
            --help           显示用法\n\
            --version        显示版本\n\
+           --describe-native-runtime  输出当前 Linux Runtime 工件证明\n\
+           market-source --help  显示数据源配置、历史查询与录制读取用法\n\
+           runtime-generation --help  显示本机部署操作用法\n\
            backtest --help  显示回测命令用法"
     );
+}
+
+fn generation_operator(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    use onlyalpha::runtime_generation::{
+        GenerationOperatorCommand as Command, run_generation_operator,
+    };
+
+    let args = args.collect::<Vec<_>>();
+    let values = args
+        .iter()
+        .map(|value| value.to_str())
+        .collect::<Option<Vec<_>>>();
+    let command = match values.as_deref() {
+        Some(["--help"]) => {
+            println!(
+                "用法: OnlyAlpha runtime-generation initialize-deployment\n\
+                 OnlyAlpha runtime-generation extend-strategy-research\n\
+                 OnlyAlpha runtime-generation install\n\
+                 OnlyAlpha runtime-generation issue-backtest-release <Generation>\n\
+                 OnlyAlpha runtime-generation grant-backtest-source <操作 UUID> <主体> <Integration UUID> <修订摘要> <来源 ID> <环境> <标的>\n\
+                 OnlyAlpha runtime-generation revoke-backtest-source <操作 UUID> <主体> <Integration UUID> <修订摘要> <来源 ID> <环境> <标的>\n\
+                 OnlyAlpha runtime-generation observe-backtest-source <操作 UUID>\n\
+                 OnlyAlpha runtime-generation observe-backtest-release <清单 SHA-256>\n\
+                 OnlyAlpha runtime-generation activate <命令 UUID> <Generation> <前序 Generation 或 none>\n\
+                 OnlyAlpha runtime-generation observe <工作 UUID> <Generation>\n\
+                 OnlyAlpha runtime-generation observe-activation <命令 UUID>"
+            );
+            return ExitCode::SUCCESS;
+        }
+        Some(["initialize-deployment"]) => Command::InitializeDeployment,
+        Some(["extend-strategy-research"]) => Command::ExtendStrategyResearch,
+        Some(["install"]) => Command::Install,
+        Some(["issue-backtest-release", generation]) => Command::IssueBacktestRelease { generation },
+        Some([verb @ ("grant-backtest-source" | "revoke-backtest-source"), operation, subject, integration, revision, source, environment, instrument]) => Command::SetBacktestSource {
+            operation, subject, integration, revision, selection: [source, environment, instrument], authorized: *verb == "grant-backtest-source",
+        },
+        Some(["observe-backtest-source", operation]) => Command::ObserveBacktestSource { operation },
+        Some(["observe-backtest-release", fingerprint]) => Command::ObserveBacktestRelease { fingerprint },
+        Some(["activate", command, generation, expected]) => Command::Activate {
+            command,
+            generation,
+            expected_current: (*expected != "none").then_some(*expected),
+        },
+        Some(["observe", work, generation]) => Command::Observe { work, generation },
+        Some(["observe-activation", command]) => Command::ObserveActivation { command },
+        _ => {
+            eprintln!("OnlyAlpha Generation 参数无效。使用 runtime-generation --help 查看用法。");
+            return ExitCode::from(2);
+        }
+    };
+    match run_generation_operator(command) {
+        Ok(result) => {
+            println!("{result}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    }
 }

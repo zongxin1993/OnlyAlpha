@@ -1,0 +1,156 @@
+//! Rust application boundary for binding and observing original finite-job commands.
+
+mod release;
+mod research;
+pub use operator::AdmissionOperator;
+pub(crate) use operator::exact_fields;
+mod operator;
+
+pub(crate) use research::{ResearchRequest, novelty_subject_for_run_spec};
+mod backtest;
+pub use backtest::BacktestPreparationObservation;
+pub(crate) use backtest::validate_input as validate_backtest_input;
+mod strategy;
+use onlyalpha_json::Value;
+use std::{fmt, ops::AsyncFnOnce, sync::Arc};
+
+use crate::storage::{
+    AuthoritySession, ControlWriter, PostgresSettings, PreflightError, StorageError,
+    observe_original_command, uuid4,
+};
+
+/// An identity provided by the authenticated host context.
+///
+/// The Rust host is responsible for authenticating the caller before creating
+/// this value. Request bodies must not be used to construct it.
+pub struct AuthenticatedSubject(String);
+
+impl AuthenticatedSubject {
+    pub fn from_authenticated_identity(identity: &str) -> Result<Self, AdmissionError> {
+        if identity.is_empty()
+            || identity.len() > 512
+            || identity.trim() != identity
+            || identity.chars().any(char::is_control)
+        {
+            return Err(AdmissionError::Invalid);
+        }
+        Ok(Self(identity.to_owned()))
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandId(String);
+
+impl CommandId {
+    pub fn parse(value: &str) -> Result<Self, AdmissionError> {
+        if !uuid4(value) {
+            return Err(AdmissionError::Invalid);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunCommandKind {
+    Research,
+    Backtest,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum AdmissionObservation {
+    Accepted { receipt: Value },
+    NotAccepted { observed_at_unix_ms: i64 },
+    Unresolved,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionError {
+    Invalid,
+    Configuration(PreflightError),
+    Denied,
+    Conflict,
+    MissingEvidence,
+    NoveltyExtensionMissing,
+    Corrupt,
+    Unavailable,
+    OutcomeUnknown,
+}
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("命令身份或主体无效"),
+            Self::Configuration(error) => error.fmt(f),
+            Self::Denied => f.write_str("当前主体无权读取原命令"),
+            Self::Conflict => f.write_str("命令身份或冻结输入与原记录冲突"),
+            Self::MissingEvidence => f.write_str("缺少原命令的完整受理证据"),
+            Self::NoveltyExtensionMissing => f.write_str("缺少当前 Qualification 来源扩展"),
+            Self::Corrupt => f.write_str("原命令的持久事实不一致"),
+            Self::Unavailable => f.write_str("暂时无法核验原命令"),
+            Self::OutcomeUnknown => f.write_str("原命令提交结果未知"),
+        }
+    }
+}
+
+impl std::error::Error for AdmissionError {}
+
+pub struct AdmissionService {
+    pub(crate) settings: PostgresSettings,
+    writer: Arc<ControlWriter>,
+}
+
+impl AdmissionService {
+    pub fn from_env() -> Result<Self, AdmissionError> {
+        Self::from_env_with_writer(Arc::default())
+    }
+
+    pub(crate) fn from_env_with_writer(writer: Arc<ControlWriter>) -> Result<Self, AdmissionError> {
+        Ok(Self {
+            settings: PostgresSettings::from_env().map_err(AdmissionError::Configuration)?,
+            writer,
+        })
+    }
+
+    /// Observe one exact original command on a fresh authority connection.
+    ///
+    /// Inspect the original preparation for this subject and command. A
+    /// verified preparation without proof of the original Run is incomplete.
+    pub async fn observe(
+        &self,
+        subject: &AuthenticatedSubject,
+        command_id: CommandId,
+        kind: RunCommandKind,
+    ) -> Result<AdmissionObservation, AdmissionError> {
+        observe_original_command(&self.settings, subject, command_id, kind).await
+    }
+
+    pub(crate) async fn with_writer<T>(
+        &self,
+        operation: impl AsyncFnOnce(&mut AuthoritySession) -> Result<T, AdmissionError>,
+    ) -> Result<T, AdmissionError> {
+        self.writer.run(&self.settings, operation).await
+    }
+
+    pub(crate) async fn close(&self) -> Result<(), AdmissionError> {
+        self.writer.close().await.map_err(Into::into)
+    }
+}
+
+impl From<StorageError> for AdmissionError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::OutcomeUnknown => Self::OutcomeUnknown,
+            StorageError::CommitRejected => Self::Conflict,
+            StorageError::Denied => Self::Denied,
+            _ => Self::Unavailable,
+        }
+    }
+}

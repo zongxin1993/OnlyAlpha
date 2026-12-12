@@ -35,7 +35,51 @@ python3 scripts/func_test.py --area cli
 
 真实历史规则的生效区间、实际截仓与同毫秒顺序、结算和四类行情首次可见性单独取证，并标注未证字段。分钟回测采用冻结的模拟口径，历史专项的缺证不阻塞这一验收。
 
-`python3 scripts/func_test.py` 运行宿主预检及正式 Backend 功能用例。数据库预检和后续正式入口验收待接入。独立 Web 验证继续暂停。
+`python3 scripts/func_test.py --preflight` 通过 Backend 存储入口只读核验隔离 PostgreSQL 和 ClickHouse。使用现有 `onlyalpha-dev` 的获准宿主连接，运行前从工程外安全注入以下配置。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `ONLYALPHA_POSTGRES_DSN` | Node 的普通登录连接 |
+| `ONLYALPHA_POSTGRES_BUILDER_DSN`、`ONLYALPHA_POSTGRES_READER_DSN` | 独立构建与结果读取的普通登录连接 |
+| `ONLYALPHA_POSTGRES_TEST_DATABASE`、`ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID` | 独立固定的期望测试库名和语义命名空间。库名必须以 `_test` 结尾 |
+| `ONLYALPHA_CLICKHOUSE_URL`、`ONLYALPHA_CLICKHOUSE_TEST_DATABASE` | 实际连接地址及独立固定的隔离数据库名 |
+| `ONLYALPHA_CLICKHOUSE_USER`、`ONLYALPHA_CLICKHOUSE_PASSWORD` | 获准的行情只读登录 |
+| `ONLYALPHA_CLICKHOUSE_ROLES`、`ONLYALPHA_CLICKHOUSE_STORAGE_POLICY` | 预期启用角色及存储策略。角色名以逗号分隔，空字符串用于无启用角色 |
+| `ONLYALPHA_CLICKHOUSE_POLICY_READER_USER`、`ONLYALPHA_CLICKHOUSE_POLICY_READER_PASSWORD` | 独立的预检身份，仅直接授予本测试库 `SHOW ROW POLICIES ON <测试库>.*` |
+
+两库的 `onlyalpha_schema_migration` 账本须对应仓内迁移原文件，由获准的环境准备身份初始化。PostgreSQL 的 [0093 迁移](../database/postgres/migrations/0093_research_source_record_permissions.sql) 收回历史写入函数的 PUBLIC 执行权，保留 Node 控制组的授权。缺少配置、实际权限或身份不符、账本缺失以及不可达均以非零退出。当前 PostgreSQL 预检连接支持显式配置的本机回环明文或 Unix socket，ClickHouse 支持 HTTPS 和本机回环 HTTP。
+
+预检功能测试还需同一套服务内的独立反例夹具。`ONLYALPHA_PREFLIGHT_PG_UNDERPRIVILEGED_DSN` 和 `ONLYALPHA_PREFLIGHT_PG_OVERPRIVILEGED_DSN` 指向基准测试库的欠权、过权登录。以下环境变量指向保留相同语义标识、各自只引入一处差异的 PostgreSQL 隔离库。
+
+| 环境变量 | 隔离差异 |
+| --- | --- |
+| `ONLYALPHA_PREFLIGHT_PG_BAD_LEDGER_DATABASE` | 一条迁移摘要不符 |
+| `ONLYALPHA_PREFLIGHT_PG_DISABLED_HISTORY_DATABASE` | `research_run_source_history_update` 停用 |
+| `ONLYALPHA_PREFLIGHT_PG_DISABLED_FACTOR_ENQUEUE_DATABASE` | `private_factor_revision` 的 `factor_enqueue_default_build` 停用 |
+| `ONLYALPHA_PREFLIGHT_PG_UNPRIVILEGED_FACTOR_ENQUEUE_DATABASE` | `factor_enqueue_default_build` 的函数所有者缺少入队权限 |
+| `ONLYALPHA_PREFLIGHT_PG_DEFERRABLE_FACTOR_REQUEST_DATABASE` | `factor_build_request` 的主键允许延迟检查 |
+| `ONLYALPHA_PREFLIGHT_PG_UNPROTECTED_HISTORY_DATABASE` | `research_source_history_immutable_trigger` 停用 |
+| `ONLYALPHA_PREFLIGHT_PG_MISSING_HISTORY_FRONTIER_DATABASE` | `research_source_history_frontier` 缺少初始游标行 |
+| `ONLYALPHA_PREFLIGHT_PG_HISTORY_WITHOUT_KEY_DATABASE` | `research_source_history` 缺少事件序号主键 |
+| `ONLYALPHA_PREFLIGHT_PG_CLOSED_CUT_WITHOUT_KEY_DATABASE` | `research_source_closed_cut` 缺少封闭切点指纹主键 |
+
+`ONLYALPHA_PREFLIGHT_CH_ROW_POLICY_DATABASE` 指向含行情行策略的独立命名空间，配套运行身份和策略目录审计身份分别由 `ONLYALPHA_PREFLIGHT_CH_ROW_POLICY_USER`、`ONLYALPHA_PREFLIGHT_CH_ROW_POLICY_PASSWORD` 和 `ONLYALPHA_PREFLIGHT_CH_ROW_POLICY_AUDIT_USER`、`ONLYALPHA_PREFLIGHT_CH_ROW_POLICY_AUDIT_PASSWORD` 指定。测试使用这些预置夹具，经 Backend 公开入口只读验证。
+
+正例使用本轮配对命名空间。复用既有 PostgreSQL 负例库时，使用 `ONLYALPHA_PREFLIGHT_PG_FIXTURE_STORE_ID` 和 `ONLYALPHA_PREFLIGHT_PG_FIXTURE_NODE_DSN`、`ONLYALPHA_PREFLIGHT_PG_FIXTURE_BUILDER_DSN`、`ONLYALPHA_PREFLIGHT_PG_FIXTURE_READER_DSN` 提供原语义库 UUID 及该组夹具的连接。权限和结构负例先通过目标身份核对，再触发各自断言。
+
+`python3 scripts/func_test.py` 先运行预检，再运行已登记的正式 Backend 功能用例。存储、HTTP 和 MCP 的后续功能目标随阶段接入。独立 Web 验证继续暂停。
+
+原命令观察入口 `onlyalpha::admission::AdmissionService::observe` 接收可信宿主交付的认证主体、原命令 UUID 和作业类型。入口核对该主体的原准备记录、Admission、Receipt 和正文摘要，取得全局原命令锁后，在同一独立连接的新语句快照核对原 Run、授权、Novelty 和冻结登记。锁忙返回 `Unresolved`。原关系完整时返回原回执，证明不存在时返回带观察时间的 `NotAccepted`。
+
+用 `python3 scripts/func_test.py --area storage-admission` 在现有 `onlyalpha-dev` 串行运行 3.2 具名用例。因子用例通过正式接口登记提案、人工确认、发布、认证并读取 READY，从独立连接查回回执丢失的确认命令。Linux 用例以实际 ELF 的 `OnlyAlpha research operator` 通过专用继承管道调用正式应用。Mac 入口使用 `ONLYALPHA_STORAGE_LINUX_TEST_CONTAINER` 提供短时验证容器的完整身份，核对已固定镜像、只读源码和工件挂载、当前源码摘要以及两份 Linux ELF 与测试程序的实际摘要后运行具名用例。完整 `--area storage` 还要求接管、发布和冷读。
+
+3.2 的数据源部署配置由 `ONLYALPHA_SOURCE_INSTALLATIONS` 指定。Binance 数据源的冻结配置钉住官方日档 ZIP、checksum、归档成员及验收用 exchangeInfo。样本为 2026-12-01 UTC 的 BTCUSDT 现货 1 分钟数据，exchangeInfo 原件 SHA-256 为 `17c1af454f64fa886870ea0c9b4faf276c98f10385084d13062c442cd1248afc`。本地文件插件另有独立的安装目录、文件清单和配置修订。两路取数均通过正式 API 接收请求，由插件校验格式并返回标准 Bar。Backend 通过原 Intent、Attempt、WAL、ClickHouse 及 PostgreSQL 目录封存。宿主使用配对的 `ONLYALPHA_SEMANTIC_STORE_ROOT`、`ONLYALPHA_OPERATOR_SUBJECT_ID` 及获准的 ClickHouse 导入身份。查询入口与文件入口见 `OnlyAlpha market-source --help`。
+
+录制行情通过 Backend 的来源目录选择具体修订，按原 Segment 及物理证明从 ClickHouse 实读。独立观察在供应商或原导入文件离线时仍可查原准备。Linux 的 `storage_admission_observes_exact_backtest_v2_preparation` 场景使用 `ONLYALPHA_BACKTEST_PREPARATION_FIXTURE` 指定的只读样本，包含经正式部署签发的 A/B 发布清单和已封存的来源选择。场景经正式入口创建策略和准备、重开原命令并校验样本，R1 的物理故障仅作用于其精确 Segment。整日取 1,440 根闭合 Bar，按收盘时点可见。3.2 的验收记录原预约与规则校验，3.3 验证实际启动与统计。
+
+`storage_dataset_v2_seals_and_recovers_official_input` 通过正式 Backend 市场归档导入、Dataset 封存和独立查回入口，核对 2026-12-01 的 1,440 个闭合分钟槽，以及 12 行固定窗口、原修订绑定、首末收盘价和 9 个可用标签。`storage_dataset_v2_rejects_inexact_source_or_content` 对错误归档摘要、标的、窗口、缺失修订和不匹配的物化标识调用同一 Backend 入口，并复查原 Dataset。
+
+负例另经只读回环转发在指定 ClickHouse 原分区响应中删去一行，验证正式读取拒绝不完整的 Segment。在单独临时目录复制原 Dataset 文件后，验证完整副本可查回，再翻转复制的 Parquet 分区中的一个字节，验证独立查回拒绝损坏分区。测试结束后经正式 API 复核原 Dataset 正文。
 
 后续恢复产品验证时，以正式 UI 或版本化 API 进入真实应用，使用受控数据与隔离的测试命名空间。验证 PostgreSQL 时保留 `_test` 身份检查、低权限角色、配对状态、恢复与清理的归属约束。Rust 内存会话的测试不能证明数据库事务已经提交。
 
