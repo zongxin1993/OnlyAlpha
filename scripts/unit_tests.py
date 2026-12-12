@@ -18,10 +18,12 @@ BACKTEST_RUNTIME_CASES = {
 }
 
 
-def run_named_cargo_tests(command: list[str], required: set[str], *filters: str) -> int:
+def run_named_cargo_tests(
+    command: list[str], required: set[str], *filters: str, argument_separator: tuple[str, ...] = ("--",),
+) -> int:
     def list_tests(*flags: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [*command, "--", "--list", "--format", "terse", *flags],
+            [*command, *argument_separator, "--list", "--format", "terse", *flags],
             cwd=ROOT, stdout=subprocess.PIPE, text=True, check=False,
         )
 
@@ -49,7 +51,7 @@ def run_named_cargo_tests(command: list[str], required: set[str], *filters: str)
         return 1
 
     result = subprocess.run(
-        [*command, "--", "--format", "pretty", "--color", "never", *filters],
+        [*command, *argument_separator, "--format", "pretty", "--color", "never", *filters],
         cwd=ROOT, stdout=subprocess.PIPE, text=True, check=False,
     )
     print(result.stdout, end="", flush=True)

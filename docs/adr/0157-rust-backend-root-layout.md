@@ -18,6 +18,8 @@
 
 Backend 功能测试放在根 `test/`，按被测功能划分子目录，入口为 `scripts/func_test.py`。Backend 专用夹具放在 `tests-data/`，共享参考数据复用 `test-data/`。在 Mac 宿主运行已批准的构建和测试，数据库场景复用现有 Mac Docker 数据库服务的隔离测试库。库单元测试继续由 `scripts/unit_tests.py` 运行。验证约束见 [工程指南](../../AGENTS.md#4-测试与验收)。
 
+ADR 0117 的 3.2 正式 Research 工件验证使用同一 Mac 的 Docker Desktop 运行一次性 Linux arm64 构建与验收。用冻结只读源码、原 Cargo 锁文件、固定工具链与镜像摘要构建正式 `OnlyAlpha` ELF。Linux 进程核对原运行映像与工作绑定，连接既有 `onlyalpha-dev` 内部网络中的配对隔离数据库。Mac 原生回归继续核对宿主能力。此例外限 ADR 0117 工件与受理验证。 [ADR 0117](0117-immutable-distribution-runtime-generation-and-new-work-activation.md#native-rust-research-input-admission)
+
 ## 决策关系
 
 更新 [ADR 0141](0141-rust-product-backend-and-isolated-python-calculations.md) 的根目录分配、[ADR 0150](0150-product-layout-and-programmable-quant-assets.md) 的产品宿主目录，以及 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 的 Backend 路径。旧 Python Backend、旧 SDK 和 [Gateway v1](0153-retire-gateway-v1.md) 的退役决定继续有效。人和 Agent 继续通过获准的正式入口操作，交易内核与统一 Runtime 的职责归属沿用 ADR 0152。

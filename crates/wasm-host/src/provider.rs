@@ -41,6 +41,7 @@ pub(crate) enum World {
     Broker,
     DataSource,
     Market,
+    MarketHistory,
 }
 
 impl World {
@@ -49,6 +50,7 @@ impl World {
             Self::Broker => "broker-provider",
             Self::DataSource => "data-source-provider",
             Self::Market => "market-provider",
+            Self::MarketHistory => "market-history-provider",
         }
     }
 }
@@ -80,7 +82,7 @@ impl ProviderComponent {
             compiled,
             budget,
             handles,
-            requires_authority: !matches!(world, World::Market),
+            requires_authority: matches!(world, World::Broker | World::DataSource),
         })
     }
 

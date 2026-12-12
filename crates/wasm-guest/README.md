@@ -19,3 +19,7 @@
 ## 使用与验证
 
 插件和核验工件分别选择对应 world，实现生成的 trait 并各自导出组件。宿主通过 [装载入口](../wasm-host/src/manager.rs) 核对实际组件及其 WIT 类型。
+
+`market_history` 对应市场规则的零导入历史 Bar world。插件从配置和快照创建实例内规则资源，按请求窗口与全局行号校验有界的规范 Bar 页。见 [市场规则 WIT](../../contracts/wasm/v3/market.wit)。
+
+`frozen::FrozenReader` 实现配置解释、打开有限原件及逐页规范化。`export_frozen_component!` 和 `export_frozen_verifier!` 分别导出零导入 world，客体会话核对冻结对象、请求绑定、行限额和结束状态，使用领域 Bar、严格 JSON 和 SHA-256。[冻结行情客体接口](src/frozen.rs)

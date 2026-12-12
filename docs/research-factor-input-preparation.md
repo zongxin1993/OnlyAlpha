@@ -125,6 +125,9 @@ correctness requirements for both readers, not historical Python defects to repr
 
 ## Guarded executable-input preflight and remaining execution gate
 
+当前纯 Rust Backend 按 [ADR 0117 的原生 Research 受理能力](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#native-rust-research-input-admission)
+绑定 Manifest2、实际 ELF 和原工作 Generation。下文描述原 Manifest1 与其历史读取的输入证明规则。
+
 The internal preflight retains the existing Generation ledger's shared lifecycle lock, verifies its
 hash chain and eligible exact Generation/validation record, and requires the original active
 owner-tagged NEW_WORK binding for the same work identity. It never writes a second registry, selects

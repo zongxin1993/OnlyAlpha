@@ -61,6 +61,10 @@ pub use wit::{
 #[path = "source_historical_lookup.rs"]
 mod historical_lookup;
 
+#[path = "source_history.rs"]
+mod history;
+pub use history::{HistoryDeployment, RecordedHttpExchange, RecordedHttpTransport};
+
 pub struct SourceInstallation {
     pub artifact_sha256: String,
     pub declaration: Declaration,

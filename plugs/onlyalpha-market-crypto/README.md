@@ -26,3 +26,9 @@ Reference、MarketBinding、CompiledPolicy 各自持有不可变的输入。公�
 ## 使用与验证
 
 [组件专项](tests/wasm_artifacts.rs)从实际构建工件验证市场会话。[回测示例](../../examples/backtest/README.md)说明冻结 CSV、规则原件、采集时间、组件文件和期望摘要的命令行参数。原资源文件、观测边界、费率角色、保证金分段和身份负例见 [market_resources.rs](tests/market_resources.rs)，既有模型回归见 [spot_simulation.rs](tests/spot_simulation.rs)。资金事实及账户经济变化由真实 Execution/Runtime 验证。
+
+### 冻结模拟规则下的历史 Bar
+
+将 `onlyalpha-market-crypto-component` 以 `historical-bars` feature 构建为 Wasm 后，按[历史市场规则 world](../../contracts/wasm/v3/market.wit)封装组件。此 world 没有宿主导入。它读取原始 BTCUSDT 单标的 Spot exchangeInfo 字节和规范 JSON 配置，将快照解释为显式的冻结模拟规则。原始文件的 SHA-256、采集时间、模拟适用区间与规则版本分别进入绑定。
+
+配置版本为 1。`market` 取 `CRYPTO_SPOT`，`instrument` 取 `BTCUSDT.BINANCE`，`calendar` 取 `UTC_CONTINUOUS`，`basis` 取 `FROZEN_SIMULATION`。`schema_version`、`rule_version`、`period_minutes`、`from_ns`、`until_ns`、`captured_at_ns` 和 `snapshot_sha256` 均为必填字段。时段采用左闭右开 UTC 纳秒区间，选择的周期以分钟计。插件依照 UTC 连续交易日历和该周期核对每根 Bar 的开闭网格、交易日、收盘事件、价格口径与 tick 精度。聚合成交量核对基础资产精度，允许零成交。失败结果带有原因以及适用时的原序列行号。

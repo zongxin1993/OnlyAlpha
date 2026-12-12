@@ -8,7 +8,6 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 const RESPONSE_BUDGET: usize = 8 * 1024 * 1024;
-pub(crate) const MINUTE_MS: i64 = 60_000;
 #[cfg(test)]
 use crate::wire::symbol;
 pub use crate::wire::{Error, NATIVE_MINUTES, Result, native_interval};

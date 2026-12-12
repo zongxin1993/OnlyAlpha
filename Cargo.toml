@@ -15,8 +15,40 @@ path = "src/main.rs"
 name = "cli"
 path = "test/cli/main.rs"
 
+[[test]]
+name = "preflight"
+path = "test/preflight/main.rs"
+
+[[test]]
+name = "storage"
+path = "test/storage/main.rs"
+
+[dependencies]
+arrow-array = { version = "=59.3.2", default-features = false }
+arrow-schema = { version = "=59.3.2", default-features = false }
+base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
+getrandom = { version = "=0.4.3", default-features = false, features = ["std"] }
+onlyalpha-calculation = { path = "crates/calculation" }
+onlyalpha-domain = { path = "crates/domain" }
+onlyalpha-json = { path = "crates/json" }
+onlyalpha-market-data-construction = { path = "crates/market-data-construction" }
+onlyalpha-operators = { path = "crates/operators" }
+onlyalpha-runtime = { path = "crates/runtime" }
+onlyalpha-strategy = { path = "crates/strategy" }
+onlyalpha-wasm-host = { path = "crates/wasm-host" }
+parquet = { version = "=59.3.2", default-features = false, features = ["arrow", "zstd", "crc"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+rustix = { version = "=1.1.5", default-features = false, features = ["fs", "process", "std"] }
+sha2 = { version = "=0.11.1", default-features = false }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "macros", "sync"] }
+tokio-postgres = { version = "=0.7.19", default-features = false, features = ["runtime"] }
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
 
 [workspace]
 members = ["crates/json", "crates/observability", "plugs/onlyalpha-broker-binance", "crates/broker-virtual", "plugs/onlyalpha-market-cn-ashare", "plugs/onlyalpha-market-crypto", "plugs/onlyalpha-data-source-binance", "plugs/onlyalpha-data-source-tushare", "crates/runtime", "crates/research-statistics", "crates/margin","crates/settlement","crates/broker",
@@ -26,6 +58,8 @@ members = ["crates/json", "crates/observability", "plugs/onlyalpha-broker-binanc
     "plugs/onlyalpha-data-source-tushare/component", "plugs/onlyalpha-data-source-tushare/daily-verifier",
     "plugs/onlyalpha-data-source-binance/component", "plugs/onlyalpha-data-source-binance/lookup-verifier",
     "plugs/onlyalpha-data-source-binance/reference-verifier",
+    "plugs/onlyalpha-data-source-binance/frozen-component", "plugs/onlyalpha-data-source-binance/frozen-verifier",
+    "plugs/onlyalpha-data-source-local", "plugs/onlyalpha-data-source-local/frozen-component", "plugs/onlyalpha-data-source-local/frozen-verifier",
     "plugs/onlyalpha-broker-binance/component", "plugs/onlyalpha-broker-binance/verifier", "crates/universe", "crates/portfolio", "crates/analytics", "crates/backtest-analysis"]
 resolver = "3"
 

@@ -2,7 +2,7 @@
 //! content digest and full-file range from the archive manifest.
 use crate::{
     spot_normalize,
-    spot_rest::{Error, MINUTE_MS, Result},
+    wire::{Error, MINUTE_MS, Result},
 };
 use onlyalpha_domain::{instrument::OnlyInstrument, market::OnlyBar, time::OnlyTimestamp};
 use onlyalpha_market_crypto::reference::raw_sha256;
@@ -15,6 +15,13 @@ const SOURCE: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_PUBLIC_ARCHIVE";
 const DATA_VERSION: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@1";
 const MICROSECOND_DATA_VERSION: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@2";
 
+/// Digests pinned by the owner of the captured Binance download.
+pub struct OfficialSpotDayPins<'a> {
+    pub archive_sha256: &'a str,
+    pub checksum_sha256: &'a str,
+    pub member_sha256: &'a str,
+}
+
 /// Validated original CSV for one Binance Spot archive file.
 pub struct SpotMinuteArchive {
     csv: String,
@@ -25,6 +32,53 @@ pub struct SpotMinuteArchive {
 }
 
 impl SpotMinuteArchive {
+    /// Stable source and schema identities for the official microsecond archive.
+    pub fn official_day_source() -> (String, &'static str) {
+        (raw_sha256(SOURCE.as_bytes()), MICROSECOND_DATA_VERSION)
+    }
+
+    /// Verify a retained Binance BTCUSDT Spot daily ZIP and its official checksum
+    /// before exposing any normalized observations. The whole UTC day is checked.
+    pub fn open_official_day(
+        archive: &[u8],
+        checksum: &[u8],
+        pins: &OfficialSpotDayPins<'_>,
+        start_ms: i64,
+    ) -> Result<Self> {
+        const DAY_MS: i64 = 24 * 60 * MINUTE_MS;
+        const ROWS: usize = 24 * 60;
+        if start_ms < 0 || start_ms % DAY_MS != 0 {
+            return Err(Error::Range);
+        }
+        if archive.len() as u64 > MAX_BYTES || checksum.len() > 4096 {
+            return Err(Error::TooLarge);
+        }
+        if raw_sha256(archive) != pins.archive_sha256
+            || raw_sha256(checksum) != pins.checksum_sha256
+        {
+            return Err(Error::Evidence);
+        }
+        let day = OnlyTimestamp::from_unix_millis(start_ms.into())
+            .to_datetime_exact()
+            .map_err(|_| Error::Range)?
+            .to_string();
+        let (date, _) = day.split_once('T').ok_or(Error::Range)?;
+        let name = format!("BTCUSDT-1m-{date}");
+        let zip = format!("{name}.zip");
+        let mut fields = std::str::from_utf8(checksum)
+            .map_err(|_| Error::Evidence)?
+            .split_ascii_whitespace();
+        if fields.next() != Some(pins.archive_sha256)
+            || fields.next() != Some(zip.as_str())
+            || fields.next().is_some()
+        {
+            return Err(Error::Evidence);
+        }
+        let member = format!("{name}.csv");
+        let csv = crate::official_zip::csv_member(archive, member.as_bytes(), MAX_BYTES as usize)?;
+        Self::open_microseconds(csv.as_slice(), pins.member_sha256, start_ms, ROWS)
+    }
+
     /// Read an already decompressed, headerless millisecond archive. The
     /// expected SHA-256 covers the original CSV bytes, including line endings.
     pub fn open(
@@ -192,7 +246,7 @@ impl SpotMinuteWindow {
         &self.dataset_binding
     }
 
-    pub fn data_version(&self) -> &str {
+    pub fn data_version(&self) -> &'static str {
         self.data_version
     }
 

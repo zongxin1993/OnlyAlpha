@@ -4,6 +4,10 @@
 
 Binance 和 Tushare 分别通过类型化安装参数装入执行工件及独立核验工件。调用方提供已确认摘要、版本化声明、冻结路由、权限与预算。宿主在同一安装下核对实际请求、原件及结果。受控测试使用显式 TLS 信任根和预解析地址，HTTP Host、WebSocket 订阅和 TLS 名称仍属于原始路由。[Binance 装配](../plugs/onlyalpha-data-source-binance/src/component_installation.rs) · [Tushare 装配](../plugs/onlyalpha-data-source-tushare/src/wasm.rs)
 
+本地 operator 的 `market-source query-history` 从标准输入接收 `integration_id`、`integration_revision_fingerprint`、`instrument_id`、`minutes`、`start_ms` 和 `end_ms`。时间窗按 UTC 毫秒表示，包含起点、不含终点。部署在 `ONLYALPHA_SOURCE_INSTALLATIONS/<type_id>/installation.json` 的 `descriptor.history` 记录原发布配置 `source_configuration`、在线 `world`、类型化 `deployment` 与 `capture`。其中 `capture` 列出标的、原插件 selector、分钟网格、冻结原件核验配置、按角色选择的 `files`，以及依序绑定角色、路由、主机、端口、路径、原编码查询、状态码、接收纳秒的 `pages`。执行及两个核验工件分别按 `descriptor.artifacts.history/lookup/reference` 校验；部署的 `history_readers` 按主体与标的授予查询权限。[安装核验与原始页回读](../src/integration/history.rs)
+
+显式查询先在现有 Market Data owner 登记 Acquisition Intent 和 Attempt，再进入已核验的标的查询及 History 会话。查询结果返回原采集、Market Data Revision、Seal、规范 Bar 与事实 ID。独立进程用 `market-source observe-history` 提交含原 `request` 和 `acquisition_id` 的 JSON，重验持久 HTTP 页回执、原件、目录与物理行。对已经封存的行情修订，`market-source read` 走目录和实际存储读端。[采集与封存](../src/market_source/acquisition.rs) · [录制行情读取](../src/market_source/recorded.rs)
+
 Tushare 的采集请求和读回绑定由调用方保管。日线回放核对原批次绑定，使用冻结标的规格、会话模板、原始日线和复权因子重推结果。独立证券及日历查询保存原页和请求，宿主按原确认重放。应用层负责发布、查询授权、数据库及图表。[日线归档](../plugs/onlyalpha-data-source-tushare/src/wasm/evidence.rs) · [查询归档](../plugs/onlyalpha-data-source-tushare/src/wasm/lookup_archive.rs) · [能力和消费者](plugin-capabilities.md)
 
 ## Temporary workstation display

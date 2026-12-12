@@ -9,6 +9,7 @@
 | ExtendedOperator | `onlyalpha:plugin/extended-operator-plugin@1.0.0` | 保留向量、事件、快照和认证。零导入。[WIT](../contracts/wasm/v1/onlyalpha-plugin.wit) |
 | Strategy | `onlyalpha:plugin/strategy-plugin@1.0.0` 或冻结版本选定的 `onlyalpha:strategy/callback-strategy@2.0.0` | 保留两种策略既有接口及各自的动作、上下文和参数。选择由冻结定义决定。零导入。[WIT v1](../contracts/wasm/v1/onlyalpha-plugin.wit) · [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit) |
 | MarketRule | `onlyalpha:provider/market-provider@1.0.0` | 市场 Reference、编译、费率、保证金和仿真政策。零导入。[WIT](../contracts/wasm/v3/market.wit) |
+| MarketRule | `onlyalpha:provider/market-history-provider@1.0.0` | 零导入历史 Bar 校验。元数据提供插件 ID 和版本，绑定冻结配置、快照后返回规则资源。每页包含原窗口、标的、周期、首行号和规范 OnlyBar 正文，规则拒绝返回适用的行号及原因。[WIT](../contracts/wasm/v3/market.wit) |
 | DataSource | `onlyalpha:provider/data-source-provider@1.0.0` | 数据源会话和有界操作，唯一导入为同包的 `authority`。[WIT](../contracts/wasm/v3/source.wit) |
 | Broker | `onlyalpha:provider/broker-provider@1.0.0` | 券商会话、读操作、交易与恢复。唯一导入同上。[WIT](../contracts/wasm/v3/broker.wit) |
 | Broker 核验器 | `onlyalpha:provider/broker-verifier@1.0.0` | 独立核对交易请求、响应、读操作、流、对账、同步和恢复。零导入。[WIT](../contracts/wasm/v3/broker-verifier.wit) |

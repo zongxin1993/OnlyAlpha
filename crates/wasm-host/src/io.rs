@@ -326,7 +326,8 @@ pub trait IoClock {
     fn until(&self, deadline_ns: u64) -> impl Future<Output = ()>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IoBudget {
     pub timeout_ns: u64,
     pub requests: u32,

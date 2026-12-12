@@ -8,6 +8,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+onlyalpha-json = { path = "../json", default-features = false }
+onlyalpha-domain = { path = "../domain" }
+sha2 = { version = "=0.11.1", default-features = false }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
 wit-bindgen = { version = "=0.57.1", default-features = false, features = ["macros", "realloc"] }

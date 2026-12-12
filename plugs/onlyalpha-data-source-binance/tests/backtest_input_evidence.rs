@@ -9,7 +9,7 @@ use std::{
 use onlyalpha_calculation::factor_expr::TargetExpr;
 use onlyalpha_data_source_binance::{
     reference_capture::{original_sha256, read_json},
-    spot_archive::SpotMinuteArchive,
+    spot_archive::{OfficialSpotDayPins, SpotMinuteArchive},
     usdm_archive::{UsdmArchiveKind, UsdmMinuteArchive},
     usdm_facts::{Context, funding_boundary},
     usdm_funding_replay::{OfficialFundingHistory, SOURCE},
@@ -320,14 +320,21 @@ fn retained_archive_bytes_cover_the_four_official_minute_series() {
             "{directory} ZIP 在验证期间发生变化"
         );
     }
-    let spot = retained_input("spot", "original.csv");
-    SpotMinuteArchive::open_microseconds(
-        spot.as_slice(),
-        "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
-        DAY_START_MS,
-        1440,
-    )
-    .expect("验证现货原件及完整 UTC 日分钟槽");
+    let mut zip = retained_input("spot", "official-zip.body");
+    let checksum = retained_input("spot", "official-checksum.body");
+    let spot = &pins["archives"]["spot"];
+    let spot_pins = OfficialSpotDayPins {
+        archive_sha256: spot["zip_sha256"].as_str().unwrap(),
+        checksum_sha256: spot["checksum_sha256"].as_str().unwrap(),
+        member_sha256: spot["csv_sha256"].as_str().unwrap(),
+    };
+    SpotMinuteArchive::open_official_day(&zip, &checksum, &spot_pins, DAY_START_MS)
+        .expect("通过正式插件入口验证现货 ZIP 原件及完整 UTC 日分钟槽");
+    zip[100] ^= 1;
+    assert_eq!(
+        SpotMinuteArchive::open_official_day(&zip, &checksum, &spot_pins, DAY_START_MS).err(),
+        Some(Error::Evidence),
+    );
 
     const MARK_DIGEST: &str = "eff6e9110d36016800c32375181ad6f31582d6e66eeff32aa72b39a28dc827c2";
     for (directory, kind, digest) in [
