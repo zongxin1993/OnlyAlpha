@@ -1,0 +1,125 @@
+from __future__ import annotations
+
+from .offline import reject
+from pathlib import Path
+from support import _backend_checks as backend
+from types import SimpleNamespace
+from unittest.mock import patch
+import hashlib
+import json
+import os
+import tempfile
+
+from support._backend_checks import (
+    DEPLOYMENT_VIEW, ROOT, SPOT_HISTORY_SHA256, deployment_mounts, fixture_record,
+    market_rule_inputs, native_build_inputs, native_handoff, paired_description,
+    prepare_native_candidates, preserve_registry_times, reuse_cargo_source_times, runtime_mounts,
+    source_files,
+)
+
+
+def check_runtime_native_artifacts():
+    fields = dict(repository="OnlyAlpha", source_revision="a" * 40, source_snapshot="b" * 64,
+                  cargo_lock="c" * 64, toolchain="rustc-1.99.1-58cf8f9c3-musl")
+    for purpose in (None, "launch", "completion"):
+        bindings = fields
+        prefix = "release"
+        if purpose:
+            scope = json.dumps({"purpose": purpose})
+            bindings = dict(fields, diagnostic_scope=scope)
+            prefix = f"diag-{purpose}-v1-{hashlib.sha256(scope.encode()).hexdigest()}"
+        a, first = native_build_inputs(bindings, "A")
+        b, second = native_build_inputs(bindings, "B")
+        if (a == b or a.replace(b"post_link=none\n", b"post_link=strip--strip-all\n") != b
+                or first["ONLYALPHA_NATIVE_BUILD_PROFILE"] != prefix + "-strip-none"
+                or second["ONLYALPHA_NATIVE_BUILD_PROFILE"] != prefix + "-strip-symbols"
+                or first["ONLYALPHA_NATIVE_BUILD_CLOSURE_SHA256"] != hashlib.sha256(a).hexdigest()
+                or second["ONLYALPHA_NATIVE_BUILD_CLOSURE_SHA256"] != hashlib.sha256(b).hexdigest()):
+            raise ValueError("两个槽位必须分别绑定自身后处理、配置及闭包")
+    reject("拒绝诊断", prepare_native_candidates, ROOT, scope="unexpected")
+    reject("配对身份", prepare_native_candidates, ROOT, purpose="launch")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        source = root / "batch/source"
+        source.mkdir(parents=True)
+        output = root / "out"
+        output.mkdir()
+
+        def freeze_example(stamp, body):
+            for name, content in (("lib.rs", body), ("other.rs", b"unchanged")):
+                path = source / name
+                path.write_bytes(content)
+                os.utime(path, (stamp, stamp))
+            manifest = source_files(source)
+            reuse_cargo_source_times(source, manifest, output)
+            if source_files(source) != manifest:
+                raise ValueError("复用编译输入时间改变了冻结内容")
+            return tuple((source / name).stat().st_mtime for name in ("lib.rs", "other.rs"))
+
+        if (freeze_example(100, b"a") != (100, 100) or freeze_example(200, b"a") != (100, 100)
+                or freeze_example(300, b"b") != (300, 100) or freeze_example(400, b"a") != (400, 100)):
+            raise ValueError("Cargo 未隔离未变、改动与回改的源码")
+        lock = source / "Cargo.lock"
+        registry = root / "registry"
+        member = registry / "src/dependency/build.rs"
+        member.parent.mkdir(parents=True)
+        for stamp, content, expected in ((500, b"a", 500), (600, b"a", 500), (700, b"b", 700), (800, b"a", 800)):
+            lock.write_bytes(content)
+            os.utime(lock, (stamp, stamp))
+            reuse_cargo_source_times(source, source_files(source), output)
+            member.write_bytes(b"unchanged")
+            preserve_registry_times(source, registry)
+            if (member.stat().st_mtime != expected or member.parent.stat().st_mtime != expected
+                    or member.read_bytes() != b"unchanged"):
+                raise ValueError("依赖展开副本未跟随已核对的锁文件身份")
+        view = root / "deployment"
+        view.mkdir(mode=0o700)
+        issuer = root / "issuer.json"
+        fixture_record(issuer, {"offline": True})
+        mounts = deployment_mounts(view, issuer)
+        if ((view / "issuer.json").read_bytes() or mounts != [
+                "--mount", f"type=bind,src={view},dst={DEPLOYMENT_VIEW},readonly",
+                "--mount", f"type=bind,src={issuer},dst={DEPLOYMENT_VIEW}/issuer.json,readonly"]):
+            raise ValueError("签发登录必须单独只读投递，挂载点不得含有登录内容")
+        reject("组合", runtime_mounts, root, "C")
+        reject("缺失", runtime_mounts, root, "A")
+        fixture_record(root / f"{SPOT_HISTORY_SHA256}.wasm", {"wrong": True})
+        reject("认证的内容", market_rule_inputs, root)
+        (root / "spot-probe.wasm").write_bytes(b"unapproved")
+        for slots in (("A",), ("B",), ("A", "B")):
+            reject("摘要", runtime_mounts, root, *slots)
+        canonical = b'{"schema_version":2}\n'
+        if native_handoff(canonical) != {"schema_version": 2}:
+            raise ValueError("规范交接无法读回")
+        for malformed in (canonical[:-1], canonical + b"\n", b'{"schema_version":1,"schema_version":2}\n'):
+            reject("规范", native_handoff, malformed)
+        # 只替代离线子进程，真实文件的替换和跨配对隔离由当前入口判定。
+        for slot in "AB":
+            (root / f"OnlyAlpha-{slot}").write_bytes(slot.encode())
+        build = SimpleNamespace(container=True)
+        descriptions = {}
+        with patch.object(backend, "describe_native", side_effect=["a", "b", "other"]) as probe:
+            for slot, expected in (("A", "a"), ("B", "b"), ("A", "a"), ("B", "b")):
+                if paired_description(build, root, slot, descriptions, "default") != expected:
+                    raise ValueError("离线探针在两个槽位之间串用")
+            if paired_description(build, root, "A", {}, "default") != "other" or probe.call_count != 3:
+                raise ValueError("离线描述必须按配对和映像各执行一次")
+            reject("构建绑定", paired_description, build, root, "A", descriptions, "launch")
+            (root / "new").write_bytes(b"A")
+            (root / "new").replace(root / "OnlyAlpha-A")
+            reject("映像", paired_description, build, root, "A", descriptions, "default")
+            (root / "spot-probe.wasm").write_bytes(b"changed")
+            reject("探针", paired_description, build, root, "B", descriptions, "default")
+
+        def replace_during_probe(*_):
+            (root / "new").write_bytes(b"A")
+            (root / "new").replace(root / "OnlyAlpha-A")
+            return "stale"
+
+        descriptions = {}
+        with patch.object(backend, "describe_native", side_effect=replace_during_probe):
+            reject("读取运行描述期间", paired_description, build, root, "A", descriptions, "default")
+        with patch.object(backend, "describe_native", side_effect=ValueError("探针失败")):
+            reject("探针失败", paired_description, build, root, "A", descriptions, "default")
+        if descriptions:
+            raise ValueError("换件或失败的探针不能留作后续复用")

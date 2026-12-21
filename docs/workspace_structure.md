@@ -8,7 +8,7 @@
 | [crates](../crates/) | Rust 基础库。`runtime` 装配研究、回测、模拟和实盘任务，`broker-virtual` 提供模拟场所，其他库各自负责所属交易语义。 |
 | [plugs](../plugs/) | 市场规则、券商和数据源插件。 |
 | [contracts](../contracts/) | 对外 JSON Schema 和版本化插件 WIT。 |
-| [`test/`](../test/) | 按功能划分的一期 Backend 功能测试。当前已有 [`test/cli/`](../test/cli/)，`test/storage/` 随持久化接入。 |
+| [`tests/`](../tests/) | 按 api、mcp、issue、release 组织功能测试，support 存放共享辅助与 Cargo 挂载。 |
 | `tests-data/` | Backend 专用测试夹具的规划位置，随需要的用例创建。 |
 | [test-data](../test-data/) | 多个组件使用的参考数据。各库专用测试与基准位于库内。 |
 | [examples](../examples/) | 因子、策略与回测示例。 |
