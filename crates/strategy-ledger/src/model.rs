@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     str::FromStr,
+    sync::Arc,
 };
 pub(crate) type Decimal = D;
 pub(crate) const MAX_COMMANDS: usize = 4096;
@@ -277,8 +278,9 @@ pub(crate) struct Ledger {
     pub max_drawdown: D,
     pub day_start: D,
     pub day_external: D,
-    pub entries: Vec<Value>,
-    pub fee_entries: Vec<Value>,
+    // 已入账的正文不可变。候选状态可以共享它们，追加仍只改变当前候选。
+    pub entries: Vec<Arc<Value>>,
+    pub fee_entries: Vec<Arc<Value>>,
 }
 pub fn equity_return(equity: &D, base: &D) -> Result<Option<String>, Error> {
     for value in [equity, base] {
@@ -297,9 +299,9 @@ impl Ledger {
             cash: initial.clone(),
             high_water: initial.clone(),
             day_start: initial.clone(),
-            entries: vec![
+            entries: vec![Arc::new(
                 json!({"kind":"INITIAL_ALLOCATION","amount":formatted(&initial,p),"sequence":0,"affects_cash":true}),
-            ],
+            )],
             initial,
             external: D::zero(),
             funding: None,
@@ -475,7 +477,9 @@ impl Ledger {
         snapshot
     }
     pub fn record(&self, p: u8) -> Value {
-        json!({"snapshot":self.snapshot(p),"reservations":self.reservations.iter().map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"lines":self.lines.iter().map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"external_occurred":self.external_occurred,"day_flow_occurred":self.day_flow_occurred,"day_external":formatted(&self.day_external,p),"entries":self.entries,"fee_entries":self.fee_entries})
+        json!({"snapshot":self.snapshot(p),"reservations":self.reservations.iter().map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"lines":self.lines.iter().map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"external_occurred":self.external_occurred,"day_flow_occurred":self.day_flow_occurred,"day_external":formatted(&self.day_external,p),
+            "entries":self.entries.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+            "fee_entries":self.fee_entries.iter().map(Arc::as_ref).collect::<Vec<_>>()})
     }
 }
 pub(crate) fn normalize_allocation(v: &Value, p: u8) -> Result<Value, Error> {

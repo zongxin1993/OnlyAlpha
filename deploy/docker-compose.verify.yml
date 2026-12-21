@@ -1,0 +1,110 @@
+# 无凭据的轻量核验。由功能入口分用途展开并核对，禁止整组启动。
+services:
+  metadata: &offline
+    profiles: [offline]
+    image: docker.io/library/rust@sha256:0a555e8b51945db91fd7b8411b4272bb5b8bfa04261d31eaeb2ada564bc02632
+    platform: linux/arm64
+    pull_policy: never
+    restart: "no"
+    network_mode: none
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 384m
+    memswap_limit: 384m
+    init: true
+    stdin_open: true
+    tty: false
+    working_dir: /source
+    entrypoint: ["/usr/bin/timeout"]
+    command: ["60", "/usr/bin/head", "-c", "32"]
+    environment: &env
+      HOME: /tmp
+      CARGO_HOME: /tmp/cargo
+      CARGO_TARGET_DIR: /tmp/target
+      CARGO_BUILD_JOBS: "1"
+      CARGO_NET_OFFLINE: "true"
+      CARGO_TERM_COLOR: never
+      RUST_TEST_THREADS: "1"
+      RUSTUP_TOOLCHAIN: 1.99.1-aarch64-unknown-linux-musl
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    volumes:
+      - &source
+        type: bind
+        source: ${OA_FROZEN_SOURCE:?}
+        target: /source
+        read_only: true
+        bind:
+          create_host_path: false
+    labels:
+      onlyalpha.verify.batch: ${OA_BATCH:?}
+      onlyalpha.verify.source: ${OA_SOURCE_SHA256:?}
+  schedule:
+    <<: *offline
+    profiles: [schedule]
+    mem_limit: 768m
+    memswap_limit: 768m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+      - /out:rw,exec,nosuid,nodev,size=16m,mode=1777
+  graph:
+    <<: *offline
+    profiles: [graph]
+    environment:
+      <<: *env
+      CARGO_HOME: /tmp
+    volumes:
+      - *source
+      - type: bind
+        source: ${OA_BATCH_DIR:?}/registry
+        target: /tmp/registry
+        read_only: true
+        bind:
+          create_host_path: false
+  bootstrap:
+    <<: *offline
+    profiles: [bootstrap]
+    mem_limit: 640m
+    memswap_limit: 640m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+      - /out:rw,exec,nosuid,nodev,size=16m,mode=1777
+    volumes:
+      - <<: *source
+        source: ${OA_FROZEN_SOURCE:?}/test/storage/control/stop_watch.rs
+        target: /source/stop_watch.rs
+  channel:
+    <<: *offline
+    profiles: [channel]
+    entrypoint: ["/stop-watch"]
+    command: ["watch"]
+    environment:
+      <<: *env
+      OA_STOP_BINDING: ${OA_STOP_BINDING:-unbound}
+    volumes:
+      - <<: *source
+        source: ${OA_BATCH_DIR:?}/stop-watch
+        target: /stop-watch
+  compile-tree:
+    <<: *offline
+    profiles: [compile-tree]
+    mem_limit: 640m
+    memswap_limit: 640m
+    entrypoint: ["/stop-watch"]
+    command: ["tree"]
+    environment:
+      <<: *env
+      OA_TREE_BINDING: ${OA_TREE_BINDING:-unbound}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+      - /out:rw,exec,nosuid,nodev,size=16m,mode=1777
+    volumes:
+      - <<: *source
+        source: ${OA_FROZEN_SOURCE:?}/test/storage/control/stop_watch.rs
+        target: /source/stop_watch.rs
+      - <<: *source
+        source: ${OA_BATCH_DIR:?}/stop-watch
+        target: /stop-watch

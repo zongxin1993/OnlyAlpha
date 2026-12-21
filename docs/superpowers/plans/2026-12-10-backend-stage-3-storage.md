@@ -200,6 +200,8 @@ Backend 接收标的、查询起止时间、K 线周期和所选数据源。插�
 
 ### 3.3 认领、执行与恢复
 
+按 [3.3 §24.11](2026-12-12-backend-stage-3-3-worker-linux.md#2411-按二进制验收-worker) 和 [ADR 0159](../../adr/0159-linux-container-deployment-and-verification.md) 恢复开发验收。3.2 的分片和环境装配只作历史上下文，原断言和原件保留，按实际工件与角色验证。
+
 - 在 `src/` 以职责拆分应用用例、输入装配与 Worker，按实际调用定目录。复用原 research/backtest Run 和 Attempt 表。认领、续租、终态及接管校验原 Run 修订、活动 Attempt、Worker、Generation，以及 Research 的 `attempt_number` 或 Backtest 的 `fencing_token`。按既有顺序锁原 Run／Attempt 后再取 PostgreSQL `clock_timestamp()` 判断租约，包括锁等待期间过期。用短事务完成认领和恢复 CAS，计算期间不持 Run 行锁。原 Claim 提交未确认时不派发。新 Attempt 前锁内确认原发布结论，旧 Attempt 过期且按现行规则可接管才执行。 [锁后时钟与续租参考](../../../database/postgres/migrations/0050_chart_native_execution_entry.sql)
 - 本阶段提供真实宿主进程入口 `OnlyAlpha worker`，由根 CLI 启动并监督有限作业。控制宿主启动时取得 ADR 0104 的 PostgreSQL 单写会话锁，确认同一 `AuthoritySession` 后接收应用命令、认领和发布。第二个控制宿主持有者未释放前拒绝启动。两个计算执行端可以竞争同一宿主的工作，计算端没有写权限。并发受理通过同一受权宿主的两个应用调用实测，测试连接可只持精确锁构造争用，不作为第二写者。恢复观察的写侧角色仍在当前持原单写锁的 AuthoritySession 临时切换，独立冷读用 job reader。原写连接撤销后，新会话只有重新校验并取得原单写锁才可继续观察和接管。
 - Claim 确认后，由控制宿主在进程内签发私有 DispatchPermit，绑定原 Run、Attempt、Worker、fence、Generation 和冻结输入。同一正式二进制受宿主启动为计算子进程，使用继承的专用匿名管道交换有界的输入与候选结果。宿主构造无业务写凭据的子进程环境，进程消息不能反序列化成 Claim、DispatchPermit 或 CompletedJobCandidate。宿主核对实际子进程工件及原绑定，校验生产 Runtime 返回的真实完成事实、轨迹和结果，并确认该原进程正常退出并成功回收，才签发不透明的发布候选。失败、超时或断流按原 Attempt 收尾，未确认回收时保留原进程句柄与容量，拒绝发布。正常和重启场景通过实际 `OnlyAlpha` 二进制和已授权的应用边界运行，等待 `READY`／已确认认领等真实生命周期事实，使用有界 IPC 或数据库锁定位，不增测试开关。

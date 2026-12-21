@@ -317,6 +317,22 @@ impl CompiledComponent {
         expected_sha256: &str,
         budget: ResourceBudget,
     ) -> Result<Self> {
+        Self::check_artifact(wasm_bytes, expected_sha256, budget)?;
+        let component = Component::new(engine.engine(), wasm_bytes).map_err(|err| {
+            Error::InvalidArtifact(format!("component compilation failed: {err:?}"))
+        })?;
+        Ok(Self {
+            engine,
+            component,
+            artifact_sha256: expected_sha256.into(),
+        })
+    }
+
+    pub(crate) fn check_artifact(
+        wasm_bytes: &[u8],
+        expected_sha256: &str,
+        budget: ResourceBudget,
+    ) -> Result<()> {
         budget.validate()?;
         if wasm_bytes.is_empty() {
             return Err(Error::InvalidArtifact("empty wasm artifact".into()));
@@ -341,15 +357,7 @@ impl CompiledComponent {
             });
         }
 
-        let component = Component::new(engine.engine(), wasm_bytes).map_err(|err| {
-            Error::InvalidArtifact(format!("component compilation failed: {err:?}"))
-        })?;
-
-        Ok(Self {
-            engine,
-            component,
-            artifact_sha256: actual_sha256,
-        })
+        Ok(())
     }
 
     pub(crate) fn engine(&self) -> &Arc<WasmHostEngine> {

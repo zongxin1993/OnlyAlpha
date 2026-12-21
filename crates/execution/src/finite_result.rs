@@ -1103,7 +1103,12 @@ fn verify_account_commands(
                     .valuation_positions
                     .get(cause)
                     .ok_or_else(|| err("RESULT_FINITE_ACCOUNT_POSITION"))?;
-                if hash(&payload["position"]) != *position_digest {
+                let matches_position = if genesis.next_open_model.is_some() {
+                    payload["position_ref"]["checkpoint"] == position_digest.as_str()
+                } else {
+                    hash(&payload["position"]) == *position_digest
+                };
+                if !matches_position {
                     return Err(err("RESULT_FINITE_ACCOUNT_POSITION"));
                 }
                 let intent = &payload["intent"];
@@ -1466,12 +1471,7 @@ fn verify_orders_and_positions<'a>(
         .iter()
         .map(|spec| Ok((id(&spec["id"])?, spec)))
         .collect::<Result<BTreeMap<_, _>, Error>>()?;
-    let fee_config = &genesis.meta["fee_authority"];
-    let mut fee_owner = boundary(onlyalpha_fee::Manager::new(
-        fee_config["config"].clone(),
-        usize::try_from(uint(&fee_config["capacity"])?)
-            .map_err(|_| err("RECONCILIATION_FEE_CAPACITY"))?,
-    ))?;
+    let mut fee_owner = crate::components::fee_owner(configuration)?;
     let mut fees = BTreeMap::new();
     let mut rounding_deltas = BTreeMap::new();
     let mut account_payloads = BTreeMap::new();
@@ -1865,7 +1865,7 @@ fn verify_orders_and_positions<'a>(
                 };
                 genesis.value_ledgers(input, &ledger_valuation, &exposure)?;
                 valuation_positions
-                    .insert(cause, boundary(genesis.position.checkpoint_record())?.1);
+                    .insert(cause, boundary(genesis.position.checkpoint_fingerprint())?);
                 for ((_, instrument), mark) in &mut fill_marks {
                     *mark = marks[instrument].clone();
                 }

@@ -1,7 +1,9 @@
+use crate::checkpoint::{Bindings, ClosedHistory, Reservations};
 use bigdecimal::{BigDecimal as D, RoundingMode, Signed, Zero};
 use num_bigint::BigInt;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
+    execution_history::HistoryError,
     identifiers::{OnlyIdentifier, OnlyInstrumentId},
     numeric::OnlyDecimal,
     value::{OnlyCurrency, OnlyMultiplier, OnlyPrice, OnlyQuantity},
@@ -21,6 +23,11 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<HistoryError> for Error {
+    fn from(error: HistoryError) -> Self {
+        Self(format!("POSITION_HISTORY_{error:?}"))
+    }
+}
 impl From<onlyalpha_domain::errors::OnlyDomainError> for Error {
     fn from(e: onlyalpha_domain::errors::OnlyDomainError) -> Self {
         Self(e.to_string())
@@ -34,11 +41,21 @@ impl From<serde_json::Error> for Error {
 pub(crate) fn err(s: &str) -> Error {
     Error(s.into())
 }
+pub(crate) fn next_version(value: u64) -> Result<u64, Error> {
+    value
+        .checked_add(1)
+        .ok_or_else(|| err("POSITION_SEQUENCE_OVERFLOW"))
+}
 pub fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    digest_hex(&Sha256::digest(bytes))
+}
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for byte in bytes {
+        write!(result, "{byte:02x}").expect("write to string");
+    }
+    result
 }
 pub(crate) fn hash(v: &Value) -> String {
     digest(&onlyalpha_json::compact_bytes(v))
@@ -319,14 +336,14 @@ impl Reservation {
 pub(crate) struct State {
     pub accounts: BTreeMap<String, Book>,
     pub allocations: BTreeMap<(String, String), Book>,
-    pub history: Vec<Value>,
-    pub reservations: BTreeMap<String, Reservation>,
+    pub history: ClosedHistory,
+    pub reservations: Reservations,
     pub restrictions: BTreeMap<String, Value>,
     pub brokers: BTreeMap<String, Value>,
     pub stale: BTreeMap<String, Value>,
     pub watermarks: BTreeMap<String, (u64, BigInt, String)>,
-    pub receipts: BTreeMap<String, String>,
-    pub commands: BTreeMap<String, String>,
+    pub receipts: Bindings,
+    pub commands: Bindings,
     pub journal: Vec<Value>,
     pub sequence: u64,
     pub now: BigInt,

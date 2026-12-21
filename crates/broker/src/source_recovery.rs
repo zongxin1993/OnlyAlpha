@@ -36,7 +36,53 @@ pub fn encode_spot_source_trace(
     protocol_head: &str,
 ) -> Result<(Vec<u8>, String), Error> {
     fp(&json!(protocol_head))?;
+    if crate::finite::next_open_binding(binding) {
+        let mut out = Vec::new();
+        write_spot_source_trace(&mut out, binding, head, steps, order, protocol_head)
+            .map_err(|_| err("BROKER_FUNDING_TRACE_ENCODING"))?;
+        let digest = sha(&out);
+        return Ok((out, digest));
+    }
+    // 分币种现货与资金费仍沿用原恢复契约。
     encode_source_trace(binding, head, steps, order, Some(protocol_head))
+}
+
+/// 按版本 3 的规范字段顺序输出，不把所有来源步骤聚合成一个 JSON 值。
+pub fn write_spot_source_trace(
+    mut out: impl std::io::Write,
+    binding: &Value,
+    head: &str,
+    steps: impl Iterator<Item = Value>,
+    order: Option<&FiniteApplicationOrder>,
+    protocol_head: &str,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::from(ErrorKind::InvalidData);
+    let mut steps = steps.peekable();
+    if steps.peek().is_none() || fp(&json!(protocol_head)).is_err() {
+        return Err(invalid());
+    }
+    out.write_all(b"{\"application_order\":")?;
+    match order {
+        Some(order) => order.write_record(&mut out)?,
+        None => out.write_all(b"null")?,
+    }
+    out.write_all(b",\"binding\":")?;
+    onlyalpha_json::validate_record(binding).map_err(|_| invalid())?;
+    serde_json::to_writer(&mut out, binding)?;
+    out.write_all(b",\"head\":")?;
+    serde_json::to_writer(&mut out, head)?;
+    out.write_all(b",\"protocol_head\":")?;
+    serde_json::to_writer(&mut out, protocol_head)?;
+    out.write_all(b",\"schema_version\":3,\"steps\":[")?;
+    for (i, value) in steps.enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        onlyalpha_json::validate_record(&value).map_err(|_| invalid())?;
+        serde_json::to_writer(&mut out, &value)?;
+    }
+    out.write_all(b"]}")
 }
 
 fn encode_source_trace(
@@ -46,15 +92,17 @@ fn encode_source_trace(
     order: Option<&FiniteApplicationOrder>,
     protocol_head: Option<&str>,
 ) -> Result<(Vec<u8>, String), Error> {
-    let steps = steps.collect::<Vec<_>>();
+    // 逐步执行原有的 JSON 值转换，避免组装封套时同时保留两份完整轨迹。
+    let steps = steps.map(|step| json!(step)).collect::<Vec<_>>();
     if steps.is_empty() {
         return Err(err("BROKER_FUNDING_TRACE_MISSING"));
     }
-    let mut body = json!({"schema_version":1,"binding":binding,"head":head,"steps":steps});
+    let mut body = json!({"schema_version":1,"binding":binding,"head":head});
+    body["steps"] = Value::Array(steps);
     if let Some(protocol_head) = protocol_head {
         body["schema_version"] = json!(3);
         body["protocol_head"] = json!(protocol_head);
-        body["application_order"] = json!(order.map(FiniteApplicationOrder::record));
+        body["application_order"] = order.map_or(Value::Null, FiniteApplicationOrder::record);
     } else if let Some(order) = order {
         body["schema_version"] = json!(2);
         body["application_order"] = order.record();
@@ -107,7 +155,17 @@ impl FiniteApplicationOrder {
         Ok(())
     }
 
-    fn record(&self) -> Value {
+    /// 按原始字段次序写入已验证的应用锚点，避免建立锚点数组的第二份副本。
+    fn write_record(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(b"{\"anchors\":")?;
+        serde_json::to_writer(&mut out, &self.anchors)?;
+        out.write_all(b",\"configuration\":")?;
+        serde_json::to_writer(&mut out, &self.configuration)?;
+        out.write_all(b",\"input_pin\":")?;
+        serde_json::to_writer(&mut out, &self.input_pin)?;
+        out.write_all(b"}")
+    }
+    pub fn record(&self) -> Value {
         json!({"configuration":self.configuration,"input_pin":self.input_pin,"anchors":self.anchors})
     }
 

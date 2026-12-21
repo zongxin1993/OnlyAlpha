@@ -4,9 +4,9 @@ use onlyalpha::{
 };
 use onlyalpha_json::{Value, json, parse_record};
 
-pub(super) mod fault;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod acquisition_reentry;
+pub(super) mod fault;
 
 const DAY: i64 = 1_796_083_200_000;
 const NEXT_DAY: i64 = 1_796_169_600_000;
@@ -37,7 +37,7 @@ async fn publish(api: &AdmissionOperator, id: &str, previous: &Value, timeout: u
     let request = json!({"command_id":super::unique_command().as_str(),"integration_id":id,"expected_revision":previous,
         "configuration":{"schema_version":1,"environment":"GLOBAL","timeout_ns":timeout,"day_start_ms":DAY,
             "member_sha256":pins["csv_sha256"],"objects":{"archive":pins["zip_sha256"],
-            "checksum":pins["checksum_sha256"],"exchange_info":"17c1af454f64fa886870ea0c9b4faf276c98f10385084d13062c442cd1248afc"}}});
+            "checksum":pins["checksum_sha256"],"exchange_info":"1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b"}}});
     let publication = api.dispatch("publish_data_source", &request).await.unwrap();
     assert_eq!(
         api.dispatch("publish_data_source", &request).await.unwrap(),

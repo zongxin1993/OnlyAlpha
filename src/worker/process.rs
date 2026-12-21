@@ -1,0 +1,341 @@
+//! Each supervisor keeps the original Child until the OS confirms its exit.
+mod lifecycle;
+mod terminal;
+
+use super::pipe;
+use crate::{
+    admission::{Execution, RunCommandKind},
+    runtime_generation::VerifiedExecution,
+    storage::attempt::{Claim, Failure},
+};
+pub(super) use lifecycle::Dispatch;
+use lifecycle::{Pipes, Purpose, Supervisor};
+use onlyalpha_json::{Value, json};
+use pipe::TransferError;
+use std::{
+    os::unix::process::{CommandExt, ExitStatusExt},
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{
+        Semaphore, SemaphorePermit,
+        mpsc::{self, Sender},
+        oneshot,
+    },
+    task,
+};
+
+pub(super) struct Response {
+    members: pipe::Members,
+    digest: String,
+    economics: Option<pipe::EconomicDigests>,
+}
+
+pub(super) struct Completed {
+    response: Response,
+    _reservation: SemaphorePermit<'static>,
+}
+
+impl Completed {
+    pub fn record_content(&self, event: &mut Value) {
+        event["content_sha256"] = json!(self.response.digest);
+        event["body_bytes"] = json!(self.response.members.len());
+        if let Some(hashes) = &self.response.economics {
+            hashes.record(event);
+        }
+    }
+
+    pub fn members(&self) -> &pipe::Members {
+        &self.response.members
+    }
+}
+
+pub(super) type Exit = lifecycle::Exit;
+pub(super) type SpawnError = lifecycle::SpawnError;
+pub(super) type Event = lifecycle::Event<Option<Response>, TransferError>;
+pub(super) type Release = lifecycle::Release<Option<Response>, TransferError>;
+
+impl SpawnError {
+    pub(super) fn record(self, event: &mut Value) {
+        event["spawn_error"] = json!({
+            "raw_os_error":self.raw_os_error,
+            "kind":format!("{:?}", self.kind),
+        });
+    }
+}
+
+impl Exit {
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn record(&self, event: &mut Value) {
+        event["pid"] = json!(self.pid);
+        event["exit_code"] = json!(self.status.code());
+        event["signal"] = json!(self.status.signal());
+        event["elapsed_ms"] = json!(self.elapsed.as_millis());
+        event["reaped"] = json!(true);
+    }
+}
+
+impl Release {
+    #[cfg(feature = "worker-launch-diagnostic")]
+    pub(super) fn confirmed_not_directory(&self) -> bool {
+        matches!(
+            self,
+            Self::NotCreated {
+                reason: Some(TransferError::Confirmed(Failure::Start)),
+                spawn: Some(SpawnError {
+                    raw_os_error: Some(20),
+                    kind: std::io::ErrorKind::NotADirectory
+                })
+            }
+        )
+    }
+    pub(super) fn outcome(self) -> Result<Completed, TransferError> {
+        let (exit, operation, reservation) = match self {
+            Self::NotCreated { reason, .. } => return Err(reason.unwrap_or(Failure::Start.into())),
+            Self::Joined {
+                exit,
+                operation,
+                reservation,
+            } => (exit, operation, reservation),
+        };
+        match terminal::classify(exit.status, operation) {
+            terminal::Decision::Candidate(response) => Ok(Completed {
+                response,
+                _reservation: reservation,
+            }),
+            terminal::Decision::Execution => Err(Failure::Execution.into()),
+            terminal::Decision::Protocol => Err(Failure::Protocol.into()),
+            terminal::Decision::Process => Err(Failure::Process.into()),
+            terminal::Decision::Unverified => {
+                Err(TransferError::Unverified("VERIFICATION_MISSING".into()))
+            }
+            terminal::Decision::Failed(error) => Err(error),
+        }
+    }
+}
+
+pub(super) fn launch(
+    slot: usize,
+    claim: &Claim,
+    job: Execution,
+    generation: &str,
+    proof: Arc<VerifiedExecution>,
+    events: Sender<Event>,
+    stop: oneshot::Receiver<()>,
+    deadline: Instant,
+) -> task::JoinHandle<()> {
+    let started = Instant::now();
+    let scope = json!({"run":claim.run_id().as_str(),"attempt":claim.attempt_id().as_str(),
+        "worker":claim.worker(),"number":claim.number(),"generation":generation,"binding":job.binding});
+    let dispatch = Supervisor {
+        slot,
+        started,
+        events,
+        stop,
+        reservations: &RESERVATIONS,
+        purpose: Purpose::Execution,
+    };
+    let kind = claim.kind();
+    #[cfg(feature = "worker-launch-diagnostic")]
+    let inject = crate::runtime_generation::diagnostic::launch_failure(claim, slot);
+    supervise(dispatch, proof, deadline, move || {
+        #[cfg(feature = "worker-launch-diagnostic")]
+        let directory = if inject.map_err(|_| Failure::Protocol)? {
+            use std::os::unix::fs::FileTypeExt;
+            if !std::fs::symlink_metadata("/dev/null").is_ok_and(|m| m.file_type().is_char_device())
+            {
+                return Err(Failure::Protocol);
+            }
+            "/dev/null"
+        } else {
+            "/"
+        };
+        #[cfg(not(feature = "worker-launch-diagnostic"))]
+        let directory = "/";
+        if matches!(kind, RunCommandKind::Backtest) != job.objects.is_some() {
+            return Err(Failure::Protocol);
+        }
+        pipe::Transfer::new(scope, job.input, job.objects, false)
+            .map(|t| (t, directory))
+            .map_err(|_| Failure::Protocol)
+    })
+}
+
+pub(super) const LIMIT: Duration = lifecycle::LIMIT;
+pub(super) const REAP_WINDOW: Duration = lifecycle::REAP_WINDOW;
+
+// Reserve a complete execution, including retained response, before encoding
+// or opening pipes. A late join and an unpublished candidate both keep a permit.
+static RESERVATIONS: Semaphore = Semaphore::const_new(2);
+
+fn supervise(
+    supervisor: Supervisor<Option<Response>, TransferError>,
+    proof: Arc<VerifiedExecution>,
+    deadline: Instant,
+    prepare: impl FnOnce() -> Result<(pipe::Transfer, &'static str), Failure> + Send + 'static,
+) -> task::JoinHandle<()> {
+    let purpose = supervisor.purpose;
+    tokio::spawn(supervisor.start(
+        deadline,
+        move |launch| {
+            let (transfer, directory) = prepare()?;
+            #[cfg(target_os = "macos")]
+            let mut command = Command::new(std::env::current_exe().map_err(|_| Failure::Start)?);
+            #[cfg(not(target_os = "macos"))]
+            let mut command = Command::new("/proc/self/exe");
+            command
+                .arg0(transfer.name())
+                .env_clear()
+                .current_dir(directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            #[cfg(target_os = "macos")]
+            launch
+                .spawn_compute(&mut command)
+                .map_err(|_| Failure::Start)?;
+            #[cfg(not(target_os = "macos"))]
+            launch
+                .spawn(|| command.stderr(Stdio::null()).spawn())
+                .map_err(|_| Failure::Start)?;
+            Ok(transfer)
+        },
+        move |transfer,
+              Pipes {
+                  pid,
+                  input,
+                  mut output,
+                  gate,
+              }| {
+            let actual = pipe::read_frame(&mut output, pipe::DESCRIPTOR, false).map_err(
+                |error| match error.kind() {
+                    std::io::ErrorKind::OutOfMemory => {
+                        TransferError::Unverified("DESCRIPTOR_ALLOCATION".into())
+                    }
+                    std::io::ErrorKind::InvalidData => Failure::Handshake.into(),
+                    _ => Failure::Process.into(),
+                },
+            )?;
+            proof
+                .verify_child(&actual)
+                .map_err(|_| Failure::Handshake)?;
+            proof.verify_process(pid).map_err(|error| match error {
+                crate::runtime_generation::Error::Missing
+                | crate::runtime_generation::Error::Unavailable => Failure::Process,
+                _ => Failure::Handshake,
+            })?;
+            let image = actual["loaded_image"]["artifact_sha256"]
+                .as_str()
+                .ok_or(Failure::Handshake)?;
+            if purpose == Purpose::Validation {
+                drop(proof.hold().map_err(|_| Failure::Handshake)?);
+            }
+            let finish_dispatch = gate.begin().ok_or(Failure::Process)?;
+            Ok(transfer
+                .exchange(input, output, image, finish_dispatch)?
+                .map(|(members, economics)| Response {
+                    digest: members.digest(),
+                    members,
+                    economics,
+                }))
+        },
+        Child::try_wait,
+    ))
+}
+
+/// A late supervisor still belongs to this host. Its outcome cannot be
+/// promoted to a business proof, even if it eventually terminates cleanly.
+pub(crate) enum UnconfirmedValidation {
+    Ended,
+    Draining(task::JoinHandle<()>),
+}
+
+/// Uses a private event channel for a single registered preparation. No claim,
+/// attempt, execution authorization or economic result is produced.
+pub(crate) async fn validate_preparation(
+    scope: Value,
+    input: Value,
+    objects: [Vec<u8>; 4],
+    proof: Arc<VerifiedExecution>,
+    stop: oneshot::Receiver<()>,
+) -> Result<(Result<Value, Failure>, Value), UnconfirmedValidation> {
+    let started = Instant::now();
+    let (events, mut rx) = mpsc::channel(5);
+    let supervisor = Supervisor {
+        slot: 0,
+        started,
+        events,
+        stop,
+        reservations: &RESERVATIONS,
+        purpose: Purpose::Validation,
+    };
+    let handle = supervise(supervisor, proof, started + LIMIT, move || {
+        pipe::Transfer::new(scope, input, Some(objects), true)
+            .map(|t| (t, "/"))
+            .map_err(|_| Failure::Protocol)
+    });
+    let mut started_pid = None;
+    let mut observed = None;
+    while let Some(event) = rx.recv().await {
+        match event {
+            Event::Started(0, pid) if started_pid.is_none() => started_pid = Some(pid),
+            Event::Reaped(0, exit) if started_pid == Some(exit.pid()) && observed.is_none() => {
+                observed = Some(exit);
+            }
+            Event::Released(0, release) => {
+                handle.await.map_err(|_| UnconfirmedValidation::Ended)?;
+                if !release.matches(started_pid, observed.as_ref()) || started.elapsed() >= LIMIT {
+                    return Err(UnconfirmedValidation::Ended);
+                }
+                let Some(exit) = observed else {
+                    return Ok((Err(Failure::Start), Value::Null));
+                };
+                let mut evidence = json!({});
+                exit.record(&mut evidence);
+                let outcome = match release.outcome() {
+                    Ok(value) => Ok(value),
+                    Err(TransferError::Confirmed(failure)) => Err(failure),
+                    Err(TransferError::Unverified(_)) => return Err(UnconfirmedValidation::Ended),
+                };
+                let result = outcome.and_then(|value| {
+                    value.record_content(&mut evidence);
+                    let pipe::Members::Single(bytes) = value.members() else {
+                        return Err(Failure::Protocol);
+                    };
+                    onlyalpha_json::parse_record(bytes, 256 * 1024).map_err(|_| Failure::Protocol)
+                });
+                return Ok((result, evidence));
+            }
+            unresolved => {
+                // Report the unresolved operation now. Keep its only supervisor,
+                // receiver and any late child alive, without a result channel.
+                return Err(UnconfirmedValidation::Draining(tokio::spawn(
+                    quarantine_validation(unresolved, rx, handle),
+                )));
+            }
+        }
+    }
+    let _ = handle.await;
+    Err(UnconfirmedValidation::Ended)
+}
+
+async fn quarantine_validation(
+    first: Event,
+    mut rx: mpsc::Receiver<Event>,
+    handle: task::JoinHandle<()>,
+) {
+    let mut next = Some(first);
+    while let Some(event) = next {
+        match event {
+            Event::Released(..) => break,
+            Event::Ready(_, permit) => permit.revoke(),
+            _ => {}
+        }
+        next = rx.recv().await;
+    }
+    let _ = handle.await;
+}

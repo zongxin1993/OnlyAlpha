@@ -2,6 +2,7 @@ use bigdecimal::{BigDecimal as D, Zero};
 use num_bigint::BigInt;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
+    execution_history::{HistoryError, ReceiptIndex},
     identifiers::{OnlyIdentifier, OnlyInstrumentId},
     numeric::OnlyDecimal,
     value::OnlyCurrency,
@@ -12,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     str::FromStr,
+    sync::Arc,
 };
 pub(crate) type Decimal = D;
 pub(crate) const MAX_COMMANDS: usize = 4096;
@@ -24,6 +26,11 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl From<HistoryError> for Error {
+    fn from(error: HistoryError) -> Self {
+        Self(format!("ACCOUNT_HISTORY_{error:?}"))
+    }
+}
 impl From<onlyalpha_domain::errors::OnlyDomainError> for Error {
     fn from(e: onlyalpha_domain::errors::OnlyDomainError) -> Self {
         Self(e.to_string())
@@ -172,7 +179,7 @@ pub(crate) fn key(family: &str, id: &str) -> SemanticKey {
 pub(crate) fn semantic_key_text(key: &SemanticKey) -> String {
     onlyalpha_json::compact_text(&json!(key))
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Reservation {
     pub order: String,
     pub original: D,
@@ -190,6 +197,11 @@ impl Reservation {
         json!({"order":self.order,"original":formatted(&self.original,p),"consumed":formatted(&self.consumed,p),"remaining":formatted(&self.remaining,p),"released":formatted(&self.released,p),"sent":self.sent,"acknowledged":self.acknowledged,"unknown":self.unknown,"cancel_pending":self.cancel_pending,"terminal_outcome":self.terminal_outcome})
     }
 }
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static RESERVATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone)]
 pub(crate) struct State {
     pub cash: D,
@@ -203,14 +215,17 @@ pub(crate) struct State {
     pub unrealized: D,
     pub fees: D,
     pub market_value: D,
+    // checkpoint6 只在可变表中保留未终结责任。旧配置继续在原表中维护全部预留。
     pub reservations: BTreeMap<String, Reservation>,
+    pub terminal_reservations: Arc<ReceiptIndex<String, Reservation>>,
+    pub reservation_orders: Arc<ReceiptIndex<String>>,
     pub margin: BTreeMap<String, Value>,
     pub margin_owner: Value,
-    pub position_trades: BTreeMap<String, Value>,
+    pub position_trades: ReceiptIndex<String, Value>,
     pub receivables: BTreeMap<String, D>,
-    pub receipts: BTreeMap<String, String>,
-    pub semantic: BTreeMap<SemanticKey, String>,
-    pub journal: Vec<std::sync::Arc<Value>>,
+    pub receipts: ReceiptIndex<String>,
+    pub semantic: ReceiptIndex<SemanticKey>,
+    pub journal: onlyalpha_domain::execution_history::CommandJournal,
     pub sequence: u64,
     pub economic_version: u64,
     pub valuation_version: u64,
@@ -236,13 +251,15 @@ impl State {
             fees: D::zero(),
             market_value: D::zero(),
             reservations: BTreeMap::new(),
+            terminal_reservations: Arc::default(),
+            reservation_orders: Arc::default(),
             margin: BTreeMap::new(),
             margin_owner: Value::Null,
-            position_trades: BTreeMap::new(),
+            position_trades: ReceiptIndex::default(),
             receivables: BTreeMap::new(),
-            receipts: BTreeMap::new(),
-            semantic: BTreeMap::new(),
-            journal: vec![],
+            receipts: ReceiptIndex::default(),
+            semantic: ReceiptIndex::default(),
+            journal: onlyalpha_domain::execution_history::CommandJournal::Continuous(Vec::new()),
             sequence: 0,
             economic_version: 0,
             valuation_version: 0,
@@ -258,7 +275,11 @@ impl State {
     pub fn reserved(&self) -> D {
         self.reservations
             .values()
-            .map(|r| r.remaining.clone())
+            .map(|r| {
+                #[cfg(test)]
+                RESERVATION_VISITS.with(|visits| visits.set(visits.get() + 1));
+                r.remaining.clone()
+            })
             .sum()
     }
     pub fn unsettled(&self) -> D {
@@ -276,13 +297,20 @@ impl State {
             })
             .sum()
     }
-    pub fn available(&self) -> D {
+    fn available_after_holds(&self, reserved: &D, reserved_margin: &D, occupied_margin: &D) -> D {
         let collateral = if self.perpetual {
             &self.cash + &self.market_value
         } else {
             self.cash.clone()
         };
-        collateral - self.reserved() - self.margin_total("reserved") - self.margin_total("occupied")
+        collateral - reserved - reserved_margin - occupied_margin
+    }
+    pub fn available(&self) -> D {
+        self.available_after_holds(
+            &self.reserved(),
+            &self.margin_total("reserved"),
+            &self.margin_total("occupied"),
+        )
     }
     pub fn withdrawable(&self) -> D {
         self.available() - self.unsettled()
@@ -331,7 +359,7 @@ impl State {
             return Err(err("ACCOUNT_RESOURCE_BOUND"));
         }
         let mut families = BTreeMap::<&str, usize>::new();
-        for [family, _] in self.semantic.keys() {
+        for ([family, _], _) in self.semantic.iter() {
             let count = families.entry(family).or_default();
             *count += 1;
             if *count > 1024 {
@@ -341,7 +369,39 @@ impl State {
         Ok(())
     }
     pub fn snapshot(&self, p: u8) -> Value {
-        json!({"reserved_margin":formatted(&self.margin_total("reserved"),p),"occupied_margin":formatted(&self.margin_total("occupied"),p),"released_margin":formatted(&self.margin_total("released"),p),"maintenance_required":formatted(&self.margin_total("maintenance"),p),"available_margin":formatted(&self.available(),p),"cash":formatted(&self.cash,p),"reserved":formatted(&self.reserved(),p),"unsettled":formatted(&self.unsettled(),p),"trade_available":formatted(&self.available(),p),"withdrawable":formatted(&self.withdrawable(),p),"market_value":formatted(&self.market_value,p),"equity":formatted(&(&self.cash+&self.market_value),p),"realized_pnl":analytical_record(&self.realized,p),"realized_rounding_adjustment":analytical_record(&self.realized_rounding_adjustment,p),"unrealized_pnl":analytical_record(&self.unrealized,p),"fees":formatted(&self.fees,p),"sequence":self.sequence,"economic_version":self.economic_version,"valuation_version":self.valuation_version,"trade_sequence":self.trade_sequence,"position_evidence":self.position_evidence,"status":if self.flags.is_empty(){"ACTIVE"}else{"RECONCILING"},"flags":self.flags,"time":self.now.as_ref().map(|t|t.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"))})
+        let reserved = self.reserved();
+        let reserved_margin = self.margin_total("reserved");
+        let occupied_margin = self.margin_total("occupied");
+        let unsettled = self.unsettled();
+        let available = self.available_after_holds(&reserved, &reserved_margin, &occupied_margin);
+        let withdrawable = &available - &unsettled;
+        let available = formatted(&available, p);
+        json!({
+            "reserved_margin": formatted(&reserved_margin, p),
+            "occupied_margin": formatted(&occupied_margin, p),
+            "released_margin": formatted(&self.margin_total("released"), p),
+            "maintenance_required": formatted(&self.margin_total("maintenance"), p),
+            "available_margin": available,
+            "cash": formatted(&self.cash, p),
+            "reserved": formatted(&reserved, p),
+            "unsettled": formatted(&unsettled, p),
+            "trade_available": available,
+            "withdrawable": formatted(&withdrawable, p),
+            "market_value": formatted(&self.market_value, p),
+            "equity": formatted(&(&self.cash + &self.market_value), p),
+            "realized_pnl": analytical_record(&self.realized, p),
+            "realized_rounding_adjustment": analytical_record(&self.realized_rounding_adjustment, p),
+            "unrealized_pnl": analytical_record(&self.unrealized, p),
+            "fees": formatted(&self.fees, p),
+            "sequence": self.sequence,
+            "economic_version": self.economic_version,
+            "valuation_version": self.valuation_version,
+            "trade_sequence": self.trade_sequence,
+            "position_evidence": self.position_evidence,
+            "status": if self.flags.is_empty() { "ACTIVE" } else { "RECONCILING" },
+            "flags": self.flags,
+            "time": self.now.as_ref().map(|t| t.to_string().parse::<onlyalpha_json::Number>().expect("validated integer")),
+        })
     }
 }
 pub(crate) fn validate_config(v: &Value) -> Result<u8, Error> {

@@ -15,7 +15,7 @@
 
 - 负责版本化 WIT 核验、沙箱、算子认证、插件生命周期和 I/O 权限、预算、回执核验。
 - Broker 和 Runtime 分别拥有券商命令与交易经济事实。装配方提供冻结路由、时钟、运输驱动、实际持久化端口、独立 Provider 核验工件及正式授权。Provider 专有协议由插件和核验工件解释。
-- 直接依赖 `onlyalpha-domain`、`onlyalpha-strategy`、`onlyalpha-operators`、`onlyalpha-broker`、`onlyalpha-runtime`、`onlyalpha-json`，以及 pinned `wasmtime`、`wit-parser`、`sha2`、`serde_json` 和用于校验 USD-M 目的地址的 `http`。库内组件夹具使用 `wat` 和 `wit-component`。全库遵守 workspace `unsafe_code = "forbid"`。
+- 直接依赖 `onlyalpha-domain`、`onlyalpha-strategy`、`onlyalpha-operators`、`onlyalpha-broker`、`onlyalpha-runtime`、`onlyalpha-json`、`onlyalpha-fee`，以及 pinned `wasmtime`、`wit-parser`、`sha2`、`serde`、`serde_json` 和用于校验 USD-M 目的地址的 `http`。库内组件夹具使用 `wat` 和 `wit-component`。全库遵守 workspace `unsafe_code = "forbid"`。
 
 [`onlyalpha-json`](../json/README.md) 提供规范记录编码及字节计量。
 
@@ -32,6 +32,10 @@
 - 策略冻结工件验证（[src/manager.rs](src/manager.rs)）：`WasmPluginManager` 实现策略库的 `ArtifactVerifier`。首次验证使用管理器默认预算，复核使用原绑定中的完整预算并核对宿主执行契约版本。两者走同一回调装载校验，返回实际通过校验的 `CallbackExecutionBinding`。
 - 热插拔生命周期管理（[src/manager.rs](src/manager.rs)）：`WasmPluginManager`、`LoadedPluginSummary`、`UnloadReceipt`。
 - `WasmPluginManager::load_market_provider` 核对实际组件的 SHA-256、精确零导入 world 和冻结声明。返回的会话提供 A 股 Reference、政策与费用，以及 Crypto Reference、政策、保证金和 Spot 仿真入口。资源句柄限于当前 Store，卸载时撤销调用资格。[市场组件会话](src/market_provider.rs)
+- [ResourceBudget::to_record 和 from_record](src/config.rs) 保存并恢复全部 11 个资源上限。恢复时按本机整数范围及宿主硬上限校验，拒绝缺项、额外字段和无效值。
+- [spot_market::SpotMarket::load](src/spot_market.rs) 接收组件字节、安装声明、预算、选定产品、单标的规则原件、日历与场所标识。宿主核对原件 SHA、带原件摘要的来源、UTC 采集时间、规范 symbol 内容和规则指纹。`instrument()`、`calendar()` 和 `snapshot()` 返回对应的标的、日历及快照只读引用。原始文件与发行身份由装配方留存。
+- `SpotMarket::bind` 消费当前规则句柄，接收单簇现金回测的 `RunConfiguration` 和模拟费率，返回实现 Runtime `NextOpenPolicy` 的 `SpotPolicy`。它在同一组件实例上执行分析报价、规则准入和整笔成交，用 [Fee Catalog](src/spot_market/fee.rs) 独立核对报价、绑定、估算及评估。部分成交、费用绑定与原时刻不一致、作用域或组件输出不符均返回 Runtime 回测错误。策略、撮合、入账及事实核验仍由 Runtime 和模拟券商负责。
+- [`SpotPolicy::required_baseline_quote`](src/spot_market.rs) 从 [WIT 市场接口](../../contracts/wasm/v3/market.wit) 的 `quote` 返回值读取错误类型。只有客体明确返回 `invalid` 时，才向 Runtime 保留原始报价错误码。其他客体错误、宿主调用失败和校验错误按普通错误返回。`admit` 的拒单仍是市场准入结果。
 - `WasmPluginManager::load_source` 和 `load_broker` 按 [WIT v3](../../contracts/wasm/v3/authority.wit) 和冻结装配信息检查实际组件，再发布会话。`source_plugin` 提供 Source 操作、持久 Recorder 和日线证据读取入口。`io` 定义有限队列、绝对截止时间、类型化运输请求和驱动端口。[Source 会话](src/source_plugin.rs) · [运输边界](src/io.rs)
 - `load_source` 分别接收查询、Reference 与日线回放的 `SourceVerifierInstallation`，每项绑定独立审核的 SHA-256、实际组件字节和对应零导入 world。同一 world 重复安装或工件与 world 不匹配时拒绝。缺少对应工件时拒绝该操作。`WasmSourceSession::bind_daily_evidence` 保存原安装的工件、路由和凭证版本，以及日线请求与已确认批次。回放经 `DailyEvidence` 从原拥有者一次读回完整证据。[Source 核验接口](../../contracts/wasm/v3/source-verifier.wit)
 - 历史证券或区间日历查询要求传入 `SourceRecorder`。宿主按冻结 HTTPS 端点、操作请求和实际原页核验结果，完成原页保存、读回和确认后交付 `SourceOutput::HistoricalLookup`。`replay_historical_lookup` 用原请求、原回执和同一安装重新核验，适用于重开后的读回。[查询与回放](src/source_historical_lookup.rs)
@@ -44,6 +48,7 @@
 ## 状态与生命周期
 
 - `WasmPluginManager` 以 `RwLock<BTreeMap<String, LoadedEntry>>` 持有当前已加载的已编译组件与元数据；扩展算子仅在自动双内核认证全部通过并签发 `ReadyCertificate` 后方可注册为 READY。
+- `SpotMarket` 和 `HistoricalMarketRules` 在进程内按各自的 WIT world 最多保留一份已编译代码。每次打开都核对传入的字节、SHA-256、资源预算、句柄上限、WIT 和声明，重新创建 Store 并绑定本次规则原件。替换代码不影响已打开的实例。热加载管理器和需要外部访问权限的插件不使用这两份缓存。
 - 每次向量求值、市场规则校验和策略 `on_event` 均在独立的全新 `wasmtime::Store<SandboxState>` 中运行，调用结束后立即销毁 Store 并回收全部线性内存。
 - `WasmOperatorStream` 独占一个隔离 `Store`，保存增量事件状态，支持 `capture_state`／`restore_state` 跨新实例确定性恢复；`WasmPluginManager::unload` 从注册表移除插件并报告剩余引用。已有事件流继续持有自己的 Store，释放后可通过 `HostMetricsSnapshot::live_linear_memory_bytes` 核对内存回收。
 - 历史回放通过 `ArtifactBinding` 核对 `.wasm` SHA-256、WIT 契约版本、宿主执行契约版本与规范参数。准入或执行语义变化会改变宿主执行契约标识；WIT 版本单独绑定客体接口。

@@ -35,13 +35,21 @@ impl FundingEffect {
         &self.ledger_lineage
     }
 }
+pub(crate) fn account_trade_relation(command: &Value, fact: &Value) -> Value {
+    let p = &command["payload"];
+    let mut relation = json!({"position_evidence":hash(&fact["details"]["account"]),"cause":command["cause"],"time":command["time"],"order":p["order"],"execution":p["execution"],"venue_trade":p["venue_trade"],"sequence":p["sequence"]});
+    if let Some(evidence) = p.get("trade_evidence") {
+        relation["trade_evidence"] = evidence.clone();
+    }
+    relation
+}
 impl Manager {
     // 来自原 Position 指令及真实执行结果；不是传入的汇总或未验证 checkpoint 字段。
     pub(crate) fn trade_lineage(&self) -> Result<(Value, Value), Error> {
         let mut replay = Self::new(self.config.clone())?;
         let mut account = serde_json::Map::new();
         let mut ledger = serde_json::Map::new();
-        for command in &self.state.journal {
+        for command in self.journal() {
             let outcome = replay.apply(command)?;
             if command["op"] == "TRADE" && outcome.status == crate::Status::Applied {
                 let p = &command["payload"];
@@ -49,11 +57,7 @@ impl Manager {
                     .fact
                     .ok_or_else(|| err("POSITION_FUNDING_TRADE_FACT"))?;
                 let trade = id(&p["trade"])?;
-                account.insert(trade.clone(),json!({"position_evidence":hash(&fact["details"]["account"]),"cause":command["cause"],"time":command["time"],"order":p["order"],"execution":p["execution"],"venue_trade":p["venue_trade"],"sequence":p["sequence"]}));
-                if let Some(evidence) = p.get("trade_evidence") {
-                    account.get_mut(&trade).expect("inserted trade")["trade_evidence"] =
-                        evidence.clone();
-                }
+                account.insert(trade.clone(), account_trade_relation(command, &fact));
                 if let Some(cluster) = p["cluster"].as_str() {
                     let allocation = replay.cluster(cluster, text(&p["instrument"])?)?;
                     ledger.insert(trade.clone(),json!({"cluster":p["cluster"],"order":p["order"],"execution":p["execution"],"venue_trade":p["venue_trade"],"sequence":p["sequence"],"cause":command["cause"],"time":command["time"],"allocation_evidence":hash(&allocation)}));
@@ -83,7 +87,7 @@ impl Manager {
             return replay.funding(cut, reference);
         }
         let mut seen = BTreeSet::new();
-        for command in &self.state.journal {
+        for command in self.journal() {
             let outcome = replay.apply(command)?;
             if command["op"] == "TRADE" && outcome.status == crate::Status::Applied {
                 let trade = text(&command["payload"]["trade"])?;
@@ -158,7 +162,7 @@ impl Manager {
         }
         let mut quantity = Decimal::zero();
         let mut seen = BTreeSet::new();
-        for c in &self.state.journal {
+        for c in self.journal() {
             let p = &c["payload"];
             if c["op"] != "TRADE" || p["instrument"] != i || p["cluster"] != t["cluster"] {
                 continue;

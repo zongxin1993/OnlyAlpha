@@ -1,7 +1,12 @@
 #[cfg(test)]
 std::thread_local! { pub(crate) static DATA_FORKS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)}; }
 use crate::model::*;
-use onlyalpha_domain::{base::OnlyDomainModel, value::OnlyCurrency};
+use onlyalpha_domain::{
+    base::OnlyDomainModel,
+    calendar::OnlyTradingCalendar,
+    numeric::OnlyDecimal,
+    value::{OnlyCurrency, OnlyQuantity},
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 #[cfg(test)]
@@ -10,7 +15,180 @@ std::thread_local! {
     pub(crate) static FULL_STATE_CONSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static PROJECTION_RESTORES: std::cell::Cell<[u64;6]> = const { std::cell::Cell::new([0;6]) };
     pub(crate) static METADATA_CHECKPOINT_DECODERS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+    pub(crate) static SETTLEMENT_RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+/// Unpublished whole-fill owners. Their complete records are materialized at
+/// observation and reconciliation, never restored from a previous event's JSON.
+#[derive(Clone)]
+pub(crate) struct CashOwners {
+    pub fee: Arc<onlyalpha_fee::Manager>,
+    pub settlement: Arc<onlyalpha_settlement::Authority>,
+}
+impl CashOwners {
+    pub(crate) fn capture(&self, meta: &mut Value) {
+        meta["fee_authority"] = self.fee.checkpoint();
+        meta["settlement_authority"] = self.settlement.checkpoint();
+    }
+}
+
+// Runtime 核对原面板、逐根输入以及券商来源。Execution 仍须独立核对收到的
+// 绑定结构，避免两个缺字段都经 Value 索引读为 null，重算摘要后相互通过。
+fn check_next_open_records(run: &Value, frozen: &Value) -> Result<(), Error> {
+    let invalid = || err("EXECUTION_NEXT_OPEN_BINDING");
+    let has_fields = |value: &Value, keys: &[&str]| {
+        value.as_object().is_some_and(|object| {
+            object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+        })
+    };
+    let panel = &frozen["panel"];
+    let venue = &frozen["venue"];
+    let settings = &frozen["policy_settings"];
+    let policy = &settings["policy"];
+    let matching = &venue["settings"]["matching"];
+    row(
+        frozen,
+        &[
+            "kind",
+            "configuration",
+            "policy_settings",
+            "initial_ns",
+            "cluster",
+            "resolver",
+            "initial_factor_state",
+            "venue",
+            "panel",
+        ],
+    )?;
+    row(
+        policy,
+        &[
+            "kind",
+            "quantity",
+            "buy_multiplier",
+            "sell_multiplier",
+            "start_ns",
+            "end_ns",
+        ],
+    )?;
+    if !has_fields(
+        run,
+        &[
+            "schema_version",
+            "configuration",
+            "kernel_artifact",
+            "input_pin",
+            "strategy_revision",
+            "strategy_definition",
+            "callback_execution",
+            "execution",
+        ],
+    ) || !has_fields(panel, &["snapshot", "content", "warmup"])
+        || !has_fields(venue, &["artifact", "source", "settings"])
+        || !has_fields(&venue["settings"], &["matching"])
+        || !has_fields(matching, &["type", "buy_multiplier", "sell_multiplier"])
+        || !has_fields(
+            settings,
+            &[
+                "schema_version",
+                "execution",
+                "calendar",
+                "instrument",
+                "policy",
+            ],
+        )
+        || !settings["instrument"].is_null()
+        || run["strategy_definition"] != run["strategy_revision"]
+        || frozen["resolver"]["kind"]
+            .as_str()
+            .is_none_or(str::is_empty)
+    {
+        return Err(invalid());
+    }
+    fp(&panel["snapshot"])?;
+    fp(&panel["content"])?;
+    let nanos = |v: &Value| {
+        v.as_str()
+            .and_then(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .filter(|n| *n >= 0 && n.to_string() == s)
+            })
+            .ok_or_else(invalid)
+    };
+    let initial = nanos(&frozen["initial_ns"])?;
+    let start = nanos(&policy["start_ns"])?;
+    let end = nanos(&policy["end_ns"])?;
+    let quantity = OnlyQuantity::from_record(&policy["quantity"])?;
+    let multiplier = |v: &Value| {
+        v.as_str()
+            .filter(|s| s.len() <= 36 && s.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
+            .and_then(|s| s.parse::<OnlyDecimal>().ok())
+            .filter(|n| n.fractional_precision() <= 18 && !n.is_zero())
+            .ok_or_else(invalid)
+    };
+    let one: OnlyDecimal = "1".parse().expect("unit multiplier");
+    if initial > start
+        || start >= end
+        || uint(&panel["warmup"])? >= 65_536
+        || quantity.to_record() != policy["quantity"]
+        || quantity.value().is_zero()
+        || json!(quantity.precision())
+            != frozen["configuration"]["instruments"][0]["quantity_precision"]
+        || multiplier(&policy["buy_multiplier"])? < one
+        || multiplier(&policy["sell_multiplier"])? > one
+        || OnlyTradingCalendar::from_record(&settings["calendar"])?.to_record()
+            != settings["calendar"]
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// 仅用于有限收尾。Ledger 归因需要完整日志，其余只保留对账和结果所需的状态。
+pub(crate) struct CompletionRecords {
+    pub(crate) position: Arc<Value>,
+    pub(crate) account: Arc<Value>,
+    pub(crate) ledger: LedgerEvidence,
+    risk: Value,
+}
+
+pub(crate) enum LedgerEvidence {
+    Complete(Arc<Value>),
+    State { config: Value, state: Value },
+}
+
+impl LedgerEvidence {
+    pub(crate) fn fields(&self) -> (&Value, &Value) {
+        match self {
+            Self::Complete(record) => (&record["config"], &record["state"]),
+            Self::State { config, state } => (config, state),
+        }
+    }
+}
+
+impl CompletionRecords {
+    fn validate_states(&self) -> Result<(), Error> {
+        if [
+            &self.account["state"],
+            &self.position["state"],
+            self.ledger.fields().1,
+            &self.risk,
+        ]
+        .into_iter()
+        .all(Value::is_object)
+        {
+            Ok(())
+        } else {
+            Err(err("EXECUTION_CHECKPOINT_COMPONENTS"))
+        }
+    }
+
+    pub(crate) fn into_replay_checkpoint(self) -> Result<Arc<Value>, Error> {
+        self.validate_states()?;
+        Ok(self.account)
+    }
+}
+
 /// Technical component composition. Queries fail while a committed projection prefix is incomplete.
 pub struct Components {
     pub(crate) projection_data: bool,
@@ -23,6 +201,11 @@ pub struct Components {
     pub(crate) ledger: Arc<onlyalpha_strategy_ledger::Manager>,
     pub(crate) risk: Arc<onlyalpha_risk::Manager>,
     pub(crate) meta: Arc<Value>,
+    // Only a finite cash session keeps the last owner and its exact record.
+    pub(crate) working_settlement: Option<(Value, onlyalpha_settlement::Authority)>,
+    pub(crate) cash_owners: Option<CashOwners>,
+    // Supplied only after checking the original Run, venue, inputs and policy.
+    pub(crate) next_open_model: Option<Arc<Value>>,
     pub(crate) sequence: u64,
     pub(crate) pending: Option<(String, usize)>,
     // One optional pure-data result, never a source/Ready/reconciliation proof.
@@ -34,6 +217,71 @@ pub struct Components {
 }
 impl Components {
     pub fn new(config: Value) -> Result<Self, Error> {
+        Self::build(config, None)
+    }
+    /// Same immutable, previously verified composition with no event history.
+    /// Only used to reconstruct the opening ledger in a completed transcript.
+    pub(crate) fn transcript_genesis(&self) -> Result<Self, Error> {
+        Self::build(self.config.clone(), self.next_open_model.clone())
+    }
+    pub(super) fn for_next_open(
+        config: Value,
+        run: &Value,
+        frozen: &Value,
+        input_pin: &str,
+        policy: &Value,
+    ) -> Result<Self, Error> {
+        check_next_open_records(run, frozen)?;
+        let settings = &frozen["policy_settings"];
+        let resolver = &frozen["resolver"];
+        let matching = &frozen["venue"]["settings"]["matching"];
+        let cluster = id(&frozen["cluster"])?;
+        // 公开入口可能直接收到重封的原件，先按 Runtime 相同的绑定预算计量。
+        onlyalpha_json::measure(frozen, 128 * 1024 * 1024)
+            .map_err(|_| err("EXECUTION_NEXT_OPEN_BINDING"))?;
+        if frozen["configuration"] != config || settings["execution"] != config {
+            return Err(err("EXECUTION_NEXT_OPEN_BINDING"));
+        }
+        let mut expected_policy = resolver.clone();
+        let model = json!({"schema_version":1,"kind":"GUARANTEED_WHOLE_FILL","runtime_kind":"BACKTEST",
+            "maximum_fill_count":1,"configuration_fingerprint":hash(&config),"policy_fingerprint":hash(resolver)});
+        expected_policy["execution_model"] = model.clone();
+        for key in [
+            "kernel_artifact",
+            "input_pin",
+            "strategy_revision",
+            "strategy_definition",
+            "callback_execution",
+        ] {
+            fp(&run[key])?;
+        }
+        fp(&frozen["venue"]["source"])?;
+        fp(&frozen["venue"]["artifact"])?;
+        if config["schema_version"] != 5
+            || run["schema_version"] != 2
+            || run["input_pin"] != input_pin
+            || run["configuration"] != hash(&config)
+            || run["execution"] != hash(frozen)
+            || run["strategy_revision"] != config["profiles"][cluster]["revision"]
+            || frozen["kind"] != "FINITE_BACKTEST"
+            || frozen["initial_factor_state"] != "GENESIS"
+            || settings["schema_version"] != 2
+            || settings["policy"]["kind"] != "NEXT_OPEN_LONG_ONLY_V1"
+            || resolver["schema_version"] != 1
+            || resolver.get("execution_model").is_some()
+            || resolver["configuration"] != run["configuration"]
+            || resolver["reference_policy"] != "MODEL_NEXT_OPEN"
+            || !resolver["settlement_policy"].is_object()
+            || matching["type"] != settings["policy"]["kind"]
+            || matching["buy_multiplier"] != settings["policy"]["buy_multiplier"]
+            || matching["sell_multiplier"] != settings["policy"]["sell_multiplier"]
+            || policy != &expected_policy
+        {
+            return Err(err("EXECUTION_NEXT_OPEN_BINDING"));
+        }
+        Self::build(config, Some(Arc::new(model)))
+    }
+    fn build(config: Value, next_open_model: Option<Arc<Value>>) -> Result<Self, Error> {
         let fields = [
             "engine",
             "runtime",
@@ -48,6 +296,24 @@ impl Components {
             "instruments",
         ];
         let account_version = match config["schema_version"].as_u64() {
+            Some(5) if next_open_model.is_some() => {
+                let mut shape = config.clone();
+                shape["schema_version"] = json!(1);
+                let fields = fields
+                    .into_iter()
+                    .chain(["account_checkpoint_version", "admission_limits"])
+                    .collect::<Vec<_>>();
+                row(&shape, &fields)?;
+                if config["account_checkpoint_version"] != 6
+                    || config["runtime_kind"] != "BACKTEST"
+                    || config["admission_limits"]
+                        != json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"})
+                {
+                    return Err(err("EXECUTION_NEXT_OPEN_CONFIGURATION"));
+                }
+                6
+            }
+            Some(5) => return Err(err("EXECUTION_NEXT_OPEN_BINDING_REQUIRED")),
             Some(1) => {
                 row(&config, &fields)?;
                 4
@@ -123,6 +389,17 @@ impl Components {
             .as_array()
             .filter(|a| !a.is_empty())
             .ok_or_else(|| err("EXECUTION_INSTRUMENTS"))?;
+        let finite = next_open_model.is_some();
+        if finite
+            && (profiles.len() != 1
+                || instruments.len() != 1
+                || profiles.iter().any(|(cluster, profile)| {
+                    profile["instruments"] != json!([instruments[0]["id"]])
+                        || config["capitals"][cluster] != config["initial_cash"]
+                }))
+        {
+            return Err(err("EXECUTION_NEXT_OPEN_SCOPE"));
+        }
         for i in instruments {
             if config["schema_version"] != 3 && i["multiplier"] != "1" {
                 return Err(err("EXECUTION_T0_MULTIPLIER"));
@@ -209,8 +486,12 @@ impl Components {
         rc["runtime_kind"] = config["runtime_kind"].clone();
         rc["currency"] = config["currency"].clone();
         rc["clusters"] = config["profiles"].clone();
-        rc["admission_limits"] = json!({"schema_version":1,"commands":4096,"journal_bytes":8388608,"checkpoint_bytes":33554432,"reservations":1024});
-        let mut meta = json!({"schema_version":5,"orders":{},"inputs":{},"sources":{},"fee_authority":boundary(onlyalpha_fee::Manager::new(json!({"engine":config["engine"],"runtime":config["runtime"],"account":config["account"],"gateway":config["gateway"],"runtime_kind":config["runtime_kind"],"generation":config["generation"]}),4096))?.checkpoint(),"margin_authority":boundary(onlyalpha_margin::Manager::new(margin_config(&config),512))?.checkpoint(),"settlement_authority":boundary(onlyalpha_settlement::Authority::new(settlement_config(&config),512))?.checkpoint(),"markets":{},"valuations":{},"last_runtime_sequence":0,"transactions":{},"marks":{},"valuation_marks":{},"valuation_sources":{}});
+        rc["admission_limits"] = if finite {
+            config["admission_limits"].clone()
+        } else {
+            json!({"schema_version":1,"commands":4096,"journal_bytes":8388608,"checkpoint_bytes":33554432,"reservations":1024})
+        };
+        let mut meta = json!({"schema_version":5,"orders":{},"inputs":{},"sources":{},"fee_authority":fee_owner(&config)?.checkpoint(),"margin_authority":boundary(onlyalpha_margin::Manager::new(margin_config(&config),512))?.checkpoint(),"settlement_authority":settlement_authority(&config)?.checkpoint(),"markets":{},"valuations":{},"last_runtime_sequence":0,"transactions":{},"marks":{},"valuation_marks":{},"valuation_sources":{}});
         if perpetual {
             meta["schema_version"] = json!(6);
             meta["perpetual"] = json!({"marks":{},"funding":{},"boundaries":{},"broker_facts":{},"latest_mark":null,"last_disposition":null});
@@ -219,23 +500,41 @@ impl Components {
             meta["schema_version"] = json!(7);
             meta["spot"] = json!({"fills":{},"terminals":{}});
         }
+        let oc = json!({"schema_version":1,"engine_id":config["engine"],"runtime_id":config["runtime"],"gateway_id":config["gateway"],"generation":config["generation"]});
         Ok(Self {
             projection_data: false,
             precision: currency.precision(),
             perpetual_market,
-            order: Arc::new(boundary(onlyalpha_order::Manager::new(
-                json!({"schema_version":1,"engine_id":config["engine"],"runtime_id":config["runtime"],"gateway_id":config["gateway"],"generation":config["generation"]}),
-            ))?),
-            position: Arc::new(boundary(onlyalpha_position::Manager::new(pc))?),
-            account: Arc::new(boundary(if account_version == 5 {
-                onlyalpha_account::Manager::new_checkpoint5(ac)
+            order: Arc::new(boundary(if finite {
+                onlyalpha_order::Manager::new_finite_cash(oc)
             } else {
-                onlyalpha_account::Manager::new(ac)
+                onlyalpha_order::Manager::new(oc)
             })?),
-            ledger: Arc::new(boundary(onlyalpha_strategy_ledger::Manager::new(lc))?),
-            risk: Arc::new(boundary(onlyalpha_risk::Manager::new(rc))?),
+            position: Arc::new(boundary(if finite {
+                onlyalpha_position::Manager::new_finite_cash(pc)
+            } else {
+                onlyalpha_position::Manager::new(pc)
+            })?),
+            account: Arc::new(boundary(match account_version {
+                6 => onlyalpha_account::Manager::new_checkpoint6(ac),
+                5 => onlyalpha_account::Manager::new_checkpoint5(ac),
+                _ => onlyalpha_account::Manager::new(ac),
+            })?),
+            ledger: Arc::new(boundary(if finite {
+                onlyalpha_strategy_ledger::Manager::new_finite_cash(lc)
+            } else {
+                onlyalpha_strategy_ledger::Manager::new(lc)
+            })?),
+            risk: Arc::new(boundary(if finite {
+                onlyalpha_risk::Manager::new_finite_cash(rc)
+            } else {
+                onlyalpha_risk::Manager::new(rc)
+            })?),
+            next_open_model,
             config: config.clone(),
             meta: Arc::new(meta),
+            working_settlement: None,
+            cash_owners: None,
             sequence: 0,
             pending: None,
             reconciliation_data: Arc::new(std::sync::Mutex::new(None)),
@@ -248,6 +547,9 @@ impl Components {
         &self.config
     }
     pub(crate) fn require_store_profile(config: &Value) -> Result<(), Error> {
+        if config["schema_version"] == 5 {
+            return Err(err("EXECUTION_NEXT_OPEN_STORE_UNSUPPORTED"));
+        }
         if config["schema_version"] == 4 {
             return Err(err("EXECUTION_SPOT_ORIGINAL_REPLAY_REQUIRED"));
         }
@@ -268,6 +570,9 @@ impl Components {
             ledger: self.ledger.clone(),
             risk: self.risk.clone(),
             meta: self.meta.clone(),
+            next_open_model: self.next_open_model.clone(),
+            working_settlement: None,
+            cash_owners: self.cash_owners.clone(),
             sequence: self.sequence,
             pending: self.pending.clone(),
             reconciliation_data: Arc::clone(&self.reconciliation_data),
@@ -496,7 +801,33 @@ impl Components {
         self.ready_source(store)?;
         self.position_order_data()
     }
-    pub(crate) fn position_order_data(&self) -> Result<Value, Error> {
+    pub(crate) fn current_cash_exposure(&self) -> Result<Value, Error> {
+        let cluster = self.config["profiles"]
+            .as_object()
+            .filter(|profiles| profiles.len() == 1)
+            .and_then(|profiles| profiles.keys().next())
+            .ok_or_else(|| err("EXECUTION_ORDER_VIEW_RELATION"))?;
+        let mut active = Vec::new();
+        for snapshot in self.order.open(cluster) {
+            let id = snapshot.order_id().value();
+            if self.meta["orders"][id]["cluster"] != cluster.as_str()
+                || self.config["runtime"] != snapshot.runtime_id().value()
+                || self.config["account"] != snapshot.account_id().value()
+                || !Self::order_snapshot_is_active(&snapshot)
+            {
+                return Err(err("EXECUTION_ORDER_VIEW_RELATION"));
+            }
+            active.push(id.to_owned());
+        }
+        active.sort();
+        let position = self.position.current_exposure();
+        Ok(
+            json!({"active_order_ids":active, "position_accounts":position["accounts"],
+            "position_allocations":position["allocations"],
+            "economic_version":self.account.snapshot()["economic_version"]}),
+        )
+    }
+    fn verified_active_order_ids(&self) -> Result<Vec<String>, Error> {
         let relations = self.meta["orders"]
             .as_object()
             .ok_or_else(|| err("EXECUTION_ORDER_VIEW_RELATION"))?;
@@ -532,6 +863,16 @@ impl Components {
             return Err(err("EXECUTION_ORDER_VIEW_RELATION"));
         }
         active.sort();
+        Ok(active)
+    }
+    pub(crate) fn verify_position_orders(&self) -> Result<(), Error> {
+        // 收尾也逐一核对终态订单及仓位指纹，无须再复制历史订单视图。
+        self.verified_active_order_ids()?;
+        self.payload_digest(1)?;
+        Ok(())
+    }
+    pub(crate) fn position_order_data(&self) -> Result<Value, Error> {
+        let active = self.verified_active_order_ids()?;
         let position = self.position.current_exposure();
         let account = self.account.snapshot();
         Ok(
@@ -557,7 +898,89 @@ impl Components {
         Ok(self.state_data())
     }
     pub(crate) fn state_data(&self) -> Value {
-        json!({"schema_version":1,"execution_sequence":self.sequence,"account":self.account.state(),"position":self.position.state(),"ledger":self.ledger.state(),"risk":self.risk.state(),"execution":self.meta.as_ref()})
+        let mut state = self.component_states();
+        state["execution"] = self.meta.as_ref().clone();
+        state
+    }
+    pub(crate) fn into_state_data(self) -> Value {
+        let mut state = self.component_states();
+        state["execution"] = Arc::unwrap_or_clone(self.meta);
+        state
+    }
+    fn component_states(&self) -> Value {
+        Self::assemble_states(
+            self.sequence,
+            self.account.state(),
+            self.position.state(),
+            self.ledger.state(),
+            self.risk.state(),
+        )
+    }
+    fn assemble_states(
+        sequence: u64,
+        account: Value,
+        position: Value,
+        ledger: Value,
+        risk: Value,
+    ) -> Value {
+        let mut state = json!({"schema_version":1,"execution_sequence":sequence});
+        state["account"] = account;
+        state["position"] = position;
+        state["ledger"] = ledger;
+        state["risk"] = risk;
+        state
+    }
+    // 仍按原顺序计算全部六个组件的完整检查点摘要。导出或恢复原件只走 capture_owner_records。
+    pub(crate) fn completion_records(&self, attribution: bool) -> Result<CompletionRecords, Error> {
+        let (position, _) = self.owner_checkpoint_record(1)?;
+        let (account, _) = self.owner_checkpoint_record(2)?;
+        let ledger = if attribution {
+            LedgerEvidence::Complete(self.owner_checkpoint_record(3)?.0)
+        } else {
+            let (config, state, _) = self.ledger.checkpoint_state();
+            LedgerEvidence::State {
+                config: config.clone(),
+                state,
+            }
+        };
+        let (risk, _) = self.risk.checkpoint_state();
+        self.require_account_checkpoint(&account)?;
+        let _ = hash(&self.meta);
+        Ok(CompletionRecords {
+            position,
+            account,
+            ledger,
+            risk,
+        })
+    }
+
+    pub(crate) fn into_completed_state(
+        self,
+        records: CompletionRecords,
+    ) -> Result<(Value, Arc<Value>), Error> {
+        records.validate_states()?;
+        fn take_state(record: Arc<Value>) -> Value {
+            match Arc::try_unwrap(record) {
+                Ok(mut owned) => owned["state"].take(),
+                Err(shared) => shared["state"].clone(),
+            }
+        }
+        let sequence = self.sequence;
+        let meta = Arc::clone(&self.meta);
+        drop(self);
+        let ledger = match records.ledger {
+            LedgerEvidence::Complete(record) => take_state(record),
+            LedgerEvidence::State { state, .. } => state,
+        };
+        let mut state = Self::assemble_states(
+            sequence,
+            records.account["state"].clone(),
+            take_state(records.position),
+            ledger,
+            records.risk,
+        );
+        state["execution"] = Arc::unwrap_or_clone(meta);
+        Ok((state, records.account))
     }
     fn require_account_checkpoint_for_config(config: &Value, value: &Value) -> Result<(), Error> {
         Self::require_account_checkpoint_version(config, value["schema_version"].as_u64())
@@ -566,7 +989,12 @@ impl Components {
         config: &Value,
         version: Option<u64>,
     ) -> Result<(), Error> {
-        let expected = if config["schema_version"] == 1 { 4 } else { 5 };
+        let expected = match config["schema_version"].as_u64() {
+            Some(1) => 4,
+            Some(2..=4) => 5,
+            Some(5) => 6,
+            _ => return Err(err("EXECUTION_ACCOUNT_CHECKPOINT_FORMAT")),
+        };
         if version != Some(expected) {
             return Err(err("EXECUTION_ACCOUNT_CHECKPOINT_FORMAT"));
         }
@@ -615,30 +1043,47 @@ impl Components {
             self.require_account_checkpoint(&payloads.0[2])?;
             return Ok(std::sync::Arc::clone(&payloads.0));
         }
-        let mut ps = vec![];
+        let (records, fingerprints) = self.capture_owner_records()?;
+        let payloads = Arc::new(
+            records
+                .iter()
+                .map(|record| record.as_ref().clone())
+                .collect(),
+        );
+        let _ = self.payload_cache.set((payloads, fingerprints));
+        Ok(Arc::clone(
+            &self.payload_cache.get().expect("codec image initialized").0,
+        ))
+    }
+
+    // 终态核对同样读取全部六份原件和摘要，但无需再构造可独立修改的投影副本。
+    pub(crate) fn capture_owner_records(&self) -> Result<([Arc<Value>; 6], Vec<String>), Error> {
         let mut fingerprints = Vec::with_capacity(6);
-        for index in 0..5 {
+        let mut capture = |index| -> Result<_, Error> {
             let (record, fingerprint) = self.owner_checkpoint_record(index)?;
             #[cfg(test)]
             PAYLOAD_CAPTURE_BYTES.with(|count| {
                 count.set(count.get() + record.to_string().len() as u64);
             });
-            ps.push(record.as_ref().clone());
             fingerprints.push(fingerprint);
-        }
+            Ok(record)
+        };
+        let records = [
+            capture(0)?,
+            capture(1)?,
+            capture(2)?,
+            capture(3)?,
+            capture(4)?,
+            Arc::clone(&self.meta),
+        ];
         #[cfg(test)]
         PAYLOAD_CAPTURE_BYTES
             .with(|count| count.set(count.get() + self.meta.to_string().len() as u64));
-        ps.push(self.meta.as_ref().clone());
-        self.require_account_checkpoint(&ps[2])?;
+        self.require_account_checkpoint(&records[2])?;
         // Each actual owner already hashed its exact canonical bytes above.
         // Metadata has no separate encoder and retains its complete value hash.
-        fingerprints.push(hash(&ps[5]));
-        let payloads = std::sync::Arc::new(ps);
-        let _ = self.payload_cache.set((payloads, fingerprints));
-        Ok(std::sync::Arc::clone(
-            &self.payload_cache.get().expect("codec image initialized").0,
-        ))
+        fingerprints.push(hash(&records[5]));
+        Ok((records, fingerprints))
     }
     pub(crate) fn payload_hashes(&self) -> Result<&[String], Error> {
         let _ = self.payloads()?;
@@ -654,6 +1099,9 @@ impl Components {
         }
         // A partial installation invalidates the whole codec image. Read only
         // this actual owner here; completion still captures all six owners.
+        if index == 1 && self.config["schema_version"] == 5 {
+            return boundary(self.position.checkpoint_fingerprint());
+        }
         if index == 5 {
             #[cfg(test)]
             PAYLOAD_CAPTURE_BYTES
@@ -831,10 +1279,7 @@ impl Components {
                         observed[0] += 1;
                         counts.set(observed);
                     });
-                    let mut fee = boundary(onlyalpha_fee::Manager::new(
-                        json!({"engine":self.config["engine"],"runtime":self.config["runtime"],"account":self.config["account"],"gateway":self.config["gateway"],"runtime_kind":self.config["runtime_kind"],"generation":self.config["generation"]}),
-                        4096,
-                    ))?;
+                    let mut fee = fee_owner(&self.config)?;
                     boundary(fee.restore(
                         &p["fee_authority"],
                         &onlyalpha_fee::digest(&p["fee_authority"]),
@@ -847,10 +1292,7 @@ impl Components {
                         observed[1] += 1;
                         counts.set(observed);
                     });
-                    let mut settlement = boundary(onlyalpha_settlement::Authority::new(
-                        settlement_config(&self.config),
-                        512,
-                    ))?;
+                    let mut settlement = settlement_authority(&self.config)?;
                     boundary(settlement.restore(
                         &p["settlement_authority"],
                         &onlyalpha_settlement::digest(&p["settlement_authority"]),
@@ -1081,6 +1523,24 @@ pub(crate) fn margin_config(config: &Value) -> Value {
     v
 }
 
+pub(crate) fn fee_owner(config: &Value) -> Result<onlyalpha_fee::Manager, Error> {
+    let scope = json!({"engine":config["engine"],"runtime":config["runtime"],"account":config["account"],"gateway":config["gateway"],"runtime_kind":config["runtime_kind"],"generation":config["generation"]});
+    boundary(if config["schema_version"] == 5 {
+        onlyalpha_fee::Manager::new_finite_cash(scope)
+    } else {
+        onlyalpha_fee::Manager::new(scope, 4096)
+    })
+}
+pub(crate) fn settlement_authority(
+    config: &Value,
+) -> Result<onlyalpha_settlement::Authority, Error> {
+    let scope = settlement_config(config);
+    boundary(if config["schema_version"] == 5 {
+        onlyalpha_settlement::Authority::new_finite_cash(scope)
+    } else {
+        onlyalpha_settlement::Authority::new(scope, 512)
+    })
+}
 pub(crate) fn settlement_config(config: &Value) -> Value {
     let mut value = json!({"currency":config["currency"]});
     for key in [

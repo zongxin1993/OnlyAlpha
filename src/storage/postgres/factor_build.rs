@@ -247,13 +247,36 @@ pub(crate) async fn read_ready_factor(
 ) -> Result<ReadyFactorBinding, BuildError> {
     let mut session = AuthoritySession::connect_reader(settings).await?;
     session
+        .snapshot(async |authority| read_binding(authority.sql(), build).await)
+        .await
+}
+
+/// All aliases in a callback must have complete READY evidence in the same
+/// independent reader snapshot. Keep the exact plans used for verification.
+pub(crate) async fn read_ready_factors(
+    settings: &PostgresSettings,
+    plans: BTreeMap<String, PreparedBuild>,
+) -> Result<BTreeMap<String, (ReadyFactorBinding, PreparedBuild)>, BuildError> {
+    AuthoritySession::connect_reader(settings)
+        .await?
         .snapshot(async |authority| {
-            let tx = authority.sql();
-            let context = request_context(tx, build, false).await?;
-            verify_ready(tx, build, context).await?;
-            Ok(build.ready_for_context(context))
+            let mut verified = BTreeMap::new();
+            for (alias, plan) in plans {
+                let ready = read_binding(authority.sql(), &plan).await?;
+                verified.insert(alias, (ready, plan));
+            }
+            Ok(verified)
         })
         .await
+}
+
+async fn read_binding(
+    tx: &Transaction<'_>,
+    build: &PreparedBuild,
+) -> Result<ReadyFactorBinding, BuildError> {
+    let context = request_context(tx, build, false).await?;
+    verify_ready(tx, build, context).await?;
+    Ok(build.ready_for_context(context))
 }
 
 async fn verify_ready(

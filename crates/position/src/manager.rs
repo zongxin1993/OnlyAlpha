@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::{checkpoint::Retained, model::*};
 use bigdecimal::Zero;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -25,12 +25,13 @@ pub struct Manager {
     pub(crate) currency: onlyalpha_domain::value::OnlyCurrency,
     pub(crate) clusters: BTreeSet<String>,
     pub(crate) state: State,
+    pub(crate) finite: Option<crate::PositionPrefix>,
     pub(crate) checkpoint_cache: OnceLock<Arc<CachedCheckpoint>>,
 }
 #[cfg(test)]
 std::thread_local! {
     // Counts actual complete state JSON construction, not a view call or a grant.
-    static FULL_STATE_CONSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static FULL_STATE_CONSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 impl Manager {
     pub fn new(config: Value) -> Result<Self, Error> {
@@ -95,6 +96,7 @@ impl Manager {
             currency,
             clusters,
             state: State::default(),
+            finite: None,
             checkpoint_cache: OnceLock::new(),
         })
     }
@@ -118,10 +120,17 @@ impl Manager {
                 .get(i)
                 .is_some_and(|v| v["blocking"] == true)
     }
-    pub(crate) fn holds(&self, i: &str, c: Option<&str>, local: bool) -> Decimal {
+    fn reservations_for(&self, instrument: &str) -> impl Iterator<Item = &Reservation> {
         self.state
             .reservations
             .values()
+            .map(std::ops::Deref::deref)
+            .filter(move |r| r.instrument == instrument)
+    }
+    pub(crate) fn holds(&self, i: &str, c: Option<&str>, local: bool) -> Decimal {
+        self.state
+            .reservations
+            .live()
             .filter(|r| {
                 r.instrument == i && c.is_none_or(|c| r.cluster == c) && (!local || r.local())
             })
@@ -204,8 +213,18 @@ impl Manager {
         self.state
             .reservations
             .get(o)
-            .map(Reservation::record)
+            .map(|r| r.record())
             .ok_or_else(|| err("POSITION_RESERVATION_NOT_FOUND"))
+    }
+    /// 与完整状态中的预留顺序和剩余量表示一致，保留已确认、待释放和零余额项。
+    pub fn reservation_remainders(
+        &self,
+        instrument: &str,
+    ) -> Result<impl Iterator<Item = (&str, String)>, Error> {
+        self.spec(instrument)?;
+        Ok(self
+            .reservations_for(instrument)
+            .map(|r| (r.cluster.as_str(), number(&r.remaining))))
     }
     fn current_exposure_rows(&self) -> (Vec<Value>, Vec<Value>) {
         let accounts: Vec<_> = self
@@ -223,14 +242,45 @@ impl Manager {
         let (accounts, allocations) = self.current_exposure_rows();
         json!({"accounts":accounts,"allocations":allocations})
     }
+    pub(crate) fn state_fields(&self) -> Value {
+        let (accounts, allocations) = self.current_exposure_rows();
+        json!({
+            "sequence":self.state.sequence,
+            "now":if self.state.sequence == 0 {Value::Null} else {json!(self.state.now.to_string())},
+            "accounts":accounts, "allocations":allocations,
+            "history":null, "reservations":null, "commands":null, "receipts":null,
+            "restrictions":self.state.restrictions, "brokers":self.state.brokers,
+            "stale":self.state.stale,
+            "watermarks":self.state.watermarks.iter().map(|(i,(s,t,id))|json!([i,s,t.to_string(),id])).collect::<Vec<_>>()
+        })
+    }
     pub fn state(&self) -> Value {
         #[cfg(test)]
         FULL_STATE_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
-        let (accounts, allocations) = self.current_exposure_rows();
-        json!({"sequence":self.state.sequence,"now":if self.state.journal.is_empty() {Value::Null} else {json!(self.state.now.to_string())},"accounts":accounts,"allocations":allocations,"history":self.state.history,"reservations":self.state.reservations.values().map(Reservation::record).collect::<Vec<_>>(),"restrictions":self.state.restrictions,"brokers":self.state.brokers,"stale":self.state.stale,"watermarks":self.state.watermarks.iter().map(|(i,(s,t,id))|json!([i,s,t.to_string(),id])).collect::<Vec<_>>(),"receipts":self.state.receipts,"commands":self.state.commands})
+        let mut state = self.state_fields();
+        state["history"] = Value::Array(
+            self.state
+                .history
+                .iter()
+                .map(|row| (**row).clone())
+                .collect(),
+        );
+        state["reservations"] = Value::Array(
+            self.state
+                .reservations
+                .values()
+                .map(|r| r.record())
+                .collect(),
+        );
+        state["receipts"] = self.state.receipts.record();
+        state["commands"] = self.state.commands.record();
+        state
     }
     /// New-risk admission only. Existing accepted observations and close processing must continue.
     pub fn admit_new_risk(&self) -> Result<(), Error> {
+        if self.finite.is_some() {
+            return self.check_finite_capacity();
+        }
         if self.state.journal.len() >= MAX_JOURNAL
             || onlyalpha_json::measure(&self.state.journal, MAX_JOURNAL_BYTES).is_err()
             || self.state.allocations.len() + self.state.history.len() > 256
@@ -245,7 +295,9 @@ impl Manager {
         Ok(())
     }
     pub fn apply(&mut self, command: &Value) -> Result<Outcome, Error> {
-        if onlyalpha_json::compact_len(&command) > 16384 {
+        if self.finite.is_some() {
+            crate::finite::check_item(command)?;
+        } else if onlyalpha_json::compact_len(command) > 16384 {
             return Err(err("POSITION_COMMAND_BOUND"));
         }
         let r = row(
@@ -290,10 +342,7 @@ impl Manager {
                 fact: None,
             });
         }
-        if !self.state.journal.is_empty()
-            && !matches!(op, "TRADE" | "BROKER")
-            && at < self.state.now
-        {
+        if self.state.sequence != 0 && !matches!(op, "TRADE" | "BROKER") && at < self.state.now {
             return Err(err("POSITION_LOCAL_TIME_REGRESSION"));
         }
         let mut candidate = Self {
@@ -302,11 +351,12 @@ impl Manager {
             currency: self.currency.clone(),
             clusters: self.clusters.clone(),
             state: self.state.clone(),
+            finite: self.finite.clone(),
             // Every successful command records a new immutable journal state.
             // Failure leaves the receiver and its existing memo untouched.
             checkpoint_cache: OnceLock::new(),
         };
-        candidate.state.now = if self.state.journal.is_empty() {
+        candidate.state.now = if self.state.sequence == 0 {
             at.clone()
         } else {
             candidate.state.now.max(at.clone())
@@ -328,14 +378,24 @@ impl Manager {
             // but changes no economics, business time or source fact occurrence.
             candidate.state = self.state.clone();
         }
-        candidate.state.sequence += 1;
+        candidate.state.sequence = next_version(candidate.state.sequence)?;
         candidate
             .state
             .commands
-            .insert(command_id.clone(), signature.clone());
-        candidate.state.journal.push(command.clone());
+            .bind(command_id.clone(), signature.clone())?;
         candidate.validate()?;
         let fact = json!({"schema_version":1,"config":self.config,"sequence":candidate.state.sequence,"command_id":command_id,"cause":r["cause"],"input_fingerprint":signature,"outcome":if status==Status::Stale{"STALE_OBSERVED"}else{"APPLIED"},"details":details,"realized_pnl":details.get("realized_pnl").cloned().unwrap_or(Value::Null)});
+        if let Some(prefix) = &mut candidate.finite {
+            prefix.append(
+                command,
+                &fact,
+                status == Status::Applied,
+                candidate.state.sequence,
+            )?;
+            candidate.check_finite_capacity()?;
+        } else {
+            candidate.state.journal.push(command.clone());
+        }
         *self = candidate;
         Ok(Outcome {
             status,
@@ -444,6 +504,9 @@ impl Manager {
         let fee = nonnegative(&r["fee"])?;
         OnlyMoney::new(fee.to_string().parse()?, self.currency.clone())?;
         let terminal = boolean(&r["terminal_fill"])?;
+        if self.finite.is_some() && (!terminal || c.is_empty()) {
+            return Err(err("POSITION_FINITE_WHOLE_FILL_REQUIRED"));
+        }
         let settled = match text(&r["bucket"])? {
             "SETTLED" => true,
             "UNSETTLED" => false,
@@ -481,7 +544,7 @@ impl Manager {
                 json!({"input":v,"at":at.to_string(),"reason":"UNAPPLIED_STALE_TRADE"}),
             );
             for alias in aliases {
-                self.state.receipts.insert(alias, signature.clone());
+                self.state.receipts.bind(alias, signature.clone())?;
             }
             return Ok((
                 Status::Stale,
@@ -520,9 +583,9 @@ impl Manager {
                 ),
             ] {
                 if b.as_ref().is_none_or(|b| b.qty.is_zero()) {
-                    let cycle = b.as_ref().map_or(1, |b| b.cycle + 1);
+                    let cycle = b.as_ref().map_or(Ok(1), |b| next_version(b.cycle))?;
                     if let Some(previous) = b.as_ref() {
-                        self.state.history.push(json!({"owner":owner,"snapshot":previous.record(&spec,Decimal::zero(),false)?}));
+                        self.state.history.push(Retained::new(json!({"owner":owner,"snapshot":previous.record(&spec,Decimal::zero(),false)?})));
                     }
                     let mut opened = Book::new(&owner, cycle, at);
                     opened.short = short;
@@ -556,12 +619,14 @@ impl Manager {
                 .state
                 .reservations
                 .get_mut(&order)
-                .ok_or_else(|| err("POSITION_CLOSE_RESERVATION_REQUIRED"))?;
+                .ok_or_else(|| err("POSITION_CLOSE_RESERVATION_REQUIRED"))?
+                .edit();
             if a.short != short
                 || b.short != short
                 || reservation.cluster != c
                 || reservation.instrument != i
                 || quantity > reservation.remaining
+                || (self.finite.is_some() && quantity != reservation.remaining)
                 || quantity > a.settled
                 || quantity > b.settled
             {
@@ -592,7 +657,7 @@ impl Manager {
             }
             reservation.remaining -= &quantity;
             reservation.consumed += &quantity;
-            reservation.version += 1;
+            reservation.version = next_version(reservation.version)?;
             if terminal {
                 reservation.released += &reservation.remaining;
                 reservation.remaining = Decimal::zero();
@@ -616,13 +681,13 @@ impl Manager {
         for b in [&mut account, &mut allocation] {
             b.fees += &fee;
             b.updated = at.clone();
-            b.version += 1;
+            b.version = next_version(b.version)?;
         }
         self.state.accounts.insert(i.clone(), account);
         self.state.allocations.insert(key, allocation);
         self.state.watermarks.insert(i.clone(), position);
         for alias in aliases {
-            self.state.receipts.insert(alias, signature.clone());
+            self.state.receipts.bind(alias, signature.clone())?;
         }
         Ok((
             Status::Applied,
@@ -738,7 +803,7 @@ impl Manager {
                         return Err(err("POSITION_SETTLEMENT_EXCESS"));
                     }
                     allocation.settled += &q;
-                    allocation.version += 1;
+                    allocation.version = next_version(allocation.version)?;
                     allocation.updated = at.clone();
                     total += q;
                 }
@@ -749,8 +814,8 @@ impl Manager {
                     .ok_or_else(|| err("POSITION_REQUIRED"))?;
                 account.settled += total;
                 account.updated = at.clone();
-                account.version += 1;
-                self.state.receipts.insert(source_key, source_signature);
+                account.version = next_version(account.version)?;
+                self.state.receipts.bind(source_key, source_signature)?;
             }
             _ => return Err(err("POSITION_OPERATION")),
         }
@@ -803,12 +868,8 @@ impl Manager {
             }
             self.account(i)?;
         }
-        for r in self.state.reservations.values() {
-            if &r.remaining + &r.consumed + &r.released != r.quantity
-                || r.remaining < Decimal::zero()
-            {
-                return Err(err("POSITION_RESERVATION_CONSERVATION"));
-            }
+        if !self.state.reservations.conserved() {
+            return Err(err("POSITION_RESERVATION_CONSERVATION"));
         }
         for ((c, i), b) in &self.state.allocations {
             if self.holds(i, Some(c), false) > b.settled {

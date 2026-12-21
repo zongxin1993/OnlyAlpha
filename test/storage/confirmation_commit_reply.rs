@@ -22,7 +22,8 @@ async fn storage_factor_confirmation_recovers_after_lost_commit_reply() {
             confirmation.confirm(&human, original, &proposal).await,
             Err(FactorConfirmationError::OutcomeUnknown),
         );
-        println!("已发送确认的原因子提案 {proposal}");
+        // 单线程 libtest 会在 stdout 的同一行先写用例名。让父进程单独核对回执。
+        eprintln!("已发送确认的原因子提案 {proposal}");
         return;
     }
 
@@ -75,13 +76,12 @@ async fn storage_factor_confirmation_recovers_after_lost_commit_reply() {
         .expect("独立观察未找到原确认");
     assert_eq!(confirmation.command_id(), &original);
     let expected = format!(
-        "已发送确认的原因子提案 {}",
+        "已发送确认的原因子提案 {}\n",
         confirmation.proposal_fingerprint()
     );
     assert!(
-        String::from_utf8_lossy(&child.stdout)
-            .lines()
-            .any(|line| line == expected)
+        child.stderr == expected.as_bytes(),
+        "子进程发送的原提案与独立观察到的确认不符"
     );
 }
 

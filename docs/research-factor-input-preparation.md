@@ -218,14 +218,11 @@ history. Reentry verifies the same complete semantic-store ID before binding the
 
 ### Explicit Strategy research owner extension
 
-The base `ONLYALPHA_FACTOR_RESEARCH_OWNER_PROFILE_V1`, its original fingerprint and
-`.onlyalpha-semantic-store.json` remain unchanged. Its original `source_roots` mapping is retained
-for exact historical enum1 cuts, including the legacy `research/qualification-decisions` owner.
-Adding Strategy evidence does not initialize a second semantic namespace, rebind PostgreSQL,
-move existing Factor results or reset model/conversation data.
+基础 `ONLYALPHA_FACTOR_RESEARCH_OWNER_PROFILE_V1`、指纹和 `.onlyalpha-semantic-store.json` 保持原样。
+原 `source_roots` 映射中的 `research/qualification-decisions` 用于核验空目录。
+添加策略证据时沿用同一语义库和 PostgreSQL 绑定，保留已有因子结果、模型和对话数据。
 
-Current Strategy/Qualification source capture requires the separate immutable
-`.onlyalpha-strategy-research-owner-extension-v1.json` record. Its canonical identity contains:
+启用手工资格需要先安装不可变的 `.onlyalpha-strategy-research-owner-extension-v1.json`。V1 扩展记录如下。
 
 ```json
 {
@@ -245,43 +242,43 @@ Current Strategy/Qualification source capture requires the separate immutable
 }
 ```
 
-Only Qualification enumeration changes. Decision schema1, the mandatory family set, other Source
-schemas and enumeration versions, Novelty Policy and all retained historical identities remain
-unchanged. New current Q cuts enumerate the canonical Decision owner; their enum2 identity cannot
-be confused with an empty historical enum1 cut. A historical enum1 reference selects its original
-legacy owner and exact retained cut. A missing original cut is unavailable; readers never fall
-back to the canonical owner, a new cut, a current projection or a latest Policy. Unknown versions
-fail closed. Older readers that do not understand enum2 remain historical-only readers; they do
-not acquire current capture/admission authority by ignoring the extension.
+#### 启用手工回测资格来源
 
-`initialize-deployment` retains its original V1 initialization/binding behavior. With the existing
-Node quiesced, the explicit operator command `extend-strategy-research` (or native
-`--extend-strategy-research-namespace ROOT`) extends that already bound deployment. The native
-operator uses the configured PostgreSQL DSN only when it explicitly selects `sslmode=disable`;
-Prefer and Require are rejected, never downgraded. The DSN remains protected process
-configuration and is not a command-line argument or diagnostic payload.
+先停止旧 Node 写入。由部署方完成 [PostgreSQL 迁移与角色核验](postgresql-job-publication.md)，核对语义库及受保护目录后，在原部署环境依次执行所需的显式操作。PostgreSQL 连接使用既有受保护配置，须显式选择 `sslmode=disable`，不得把 DSN 放进命令行。应用启动、Worker、只读查询和重放都不安装配置。
 
-The extension holds the original physical Node `AuthoritySession` and verifies its original
-PostgreSQL namespace binding before any provisioning. It verifies all original V1 owners, locks
-and Policy and refuses unsupported nonempty legacy Qualification history rather than hiding,
-copying or adopting it. The explicit operation may provision only the new healthy topology,
-install the unchanged shipped `experimental-backtest@1` Policy through its existing owner, then
-publish the extension record last through fsynced staging and no-replace rename. Error or
-cancellation revokes the original session. An uncertain publication is reconciled by reading the
-same extension; no second namespace or extension identity is generated.
+1. `OnlyAlpha runtime-generation initialize-deployment` 只负责新部署的基础 profile 与原语义库绑定。已绑定的部署保留原身份和全部原件。
+2. `OnlyAlpha runtime-generation extend-strategy-research` 负责 V1、两个旧来源目录及 `experimental-backtest/1` 和 `experimental-sim/1`。已提交时只读核验，不安装手工政策。
+3. `OnlyAlpha runtime-generation extend-manual-backtest` 是启用枚举 3 的唯一操作。原物理 `AuthoritySession` 持有单写锁，验证迁移账本、原 namespace、profile、V1 和两条政策，按既有顺序取得来源屏障后锁定 PostgreSQL frontier。两个资格文件目录均须为空。首次安装时发现已发布的决定组、单项决定、资格切面、资格决定或无法识别的原件均拒绝。来源日志与当前业务行要双向一致，拒绝漏记、未知或未支持的历史。
 
-A committed extension is verify-only on reentry. Missing/corrupt metadata, Policy or named owners
-remain unavailable and cannot be recreated as empty. Healthy empty directories from interrupted
-explicit provisioning may be inspected and reused before the extension commits; positive
-unprofiled Qualification history is refused. Unknown auxiliary stages remain auxiliary and are
-not deleted or promoted by guesswork. Ordinary Node startup only opens and verifies the committed
-extension and exact shipped Policy; it does not provision owners or install Policy revisions.
+第三步在 `research/strategy/qualification-policies/manual-backtest/1/manifest.json` 安装固定政策。门槛为 `MANUAL_STRATEGY_TO_BACKTEST`，仅接受 `STRATEGY_VALIDATION` 的 `strategy.execution_validation_passed EQ 1`，聚合为 ALL，缺证拒绝。签名沿用资格政策的规范编码与域 `onlyalpha.strategy.qualification-policy`。最后同步暂存记录并以不可覆盖方式发布 `research/.onlyalpha-strategy-research-owner-extension-v2.json`。扩展指纹是下列正文去掉自身指纹字段后按规范编码计算的 SHA-256。
 
-The native current Q enum2 reader in this slice supports `RESEARCH_TO_BACKTEST` Decisions bound to
-typed Research Result evidence. Other gates or Evidence kinds are unavailable and must never be
-filtered into an empty source inventory. Historical enum1 inspection selects the original legacy
-owner and retained cut without requiring the new canonical owner. Owning source-reader and
-captured-proof semantics remain separate from this Infrastructure compatibility record.
+```json
+{
+  "schema_version": 2,
+  "contract": "ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V2",
+  "semantic_store_id": "<原语义库 UUID>",
+  "base_profile_fingerprint": "<原基础 profile 指纹>",
+  "v1_extension_fingerprint": "<原 V1 扩展指纹>",
+  "policy_fingerprint": "<manual-backtest/1 指纹>",
+  "postgres_source_extensions": [
+    {
+      "family": "QUALIFICATION_DECISION",
+      "owner": "public.qualification_command_admission",
+      "source_schema_version": 2,
+      "enumeration_contract_version": 3
+    }
+  ],
+  "extension_fingerprint": "<扩展指纹>"
+}
+```
+
+首次部署中断时，只能由同一显式操作核对原阶段并接续。已落盘的政策、暂存内容、语义库和指纹必须完全一致。发布结果不明时先查原标记。已有标记的重入只读复核，缺政策、配置互换、损坏、已有枚举 3 切面或决定却缺标记时均拒绝修补。禁止删除旧记录后重新初始化。旧二进制必须通过迁移账本精确匹配才可写入。
+
+#### 按原日志截止点重开
+
+资格来源只接受枚举 3。采集与重开都核验 V2 扩展及其全部原绑定，并在持锁时检查两处资格目录为空。原决定组的全部 PostgreSQL 切面必须共用同一截止点。按该截止点复算日志前缀与组身份，当前采集还要核对业务行。缺件、错关联、枚举 1、2 或未知版本均拒绝。
+
+手工资格决定只由业务事务在 `qualification_command_admission` 一次写入。触发器用原资格命令 UUID 记录 `QUALIFICATION_DECISION` 的版本、定位及摘要，读取时沿 [原验证、冻结和政策](manual-backtest-strategy-validation.md) 逐条重评。手工资格拒绝不计为 Research 失败。文件只保留部署配置和原证明，不记录新的业务决定。
 
 Run status, original receipt recovery and Human cancellation consume the original committed Run
 grant and operational facts; they must remain available independently of current Agent/Source

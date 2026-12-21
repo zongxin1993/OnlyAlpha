@@ -77,9 +77,9 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut rules)?;
     let market =
-        market::Market::load(&fs::read(market_artifact)?, &market_sha, rules, observed_at)?;
-    let instrument = &market.instrument;
-    let calendar = &market.calendar;
+        market::load(&fs::read(market_artifact)?, &market_sha, rules, observed_at)?;
+    let instrument = market.instrument();
+    let calendar = market.calendar();
     let window = archive.bars(instrument, ARCHIVE_START_MS, SAMPLE_END_MS)?;
     let source = Source::new(
         window.id(),

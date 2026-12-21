@@ -78,6 +78,83 @@ fn malformed_input_is_distinct_from_resource_limits() {
 
 #[test]
 fn reader_work_counts_whole_input_and_each_raw_value() {
+    // 正文通常已经按键排序。非规范顺序仍按解码后的键检查，不改变首个失败的归属。
+    for raw in [
+        r#"{"a":[0],"b":{"x":1,"x":2}}"#,
+        r#"{"b":{"x":1,"x":2},"\u0061":[0]}"#,
+    ] {
+        let cap = JsonLimits {
+            max_nodes: 2,
+            ..limits()
+        };
+        assert_eq!(
+            parse_value_with_work_limit(raw.as_bytes(), &cap, 4096),
+            Err(JsonError::ResourceLimit),
+        );
+        assert_eq!(
+            parse_value_with_work_limit(raw.as_bytes(), &limits(), 4096),
+            Err(JsonError::DuplicateKey),
+        );
+    }
+    let count = 33_000;
+    let long = format!("[{}0]", "0,".repeat(count - 1));
+    let mut cap = JsonLimits {
+        max_input_bytes: long.len(),
+        max_nodes: count + 1,
+        ..limits()
+    };
+    let work = long.len() * 2 + count;
+    let values = parse_value_with_work_limit(long.as_bytes(), &cap, work).unwrap();
+    assert_eq!(values.as_array().unwrap().len(), count);
+    assert_eq!(compact_bytes(&values), long.as_bytes());
+    assert_eq!(
+        parse_value_with_work_limit(long.as_bytes(), &cap, work - 1),
+        Err(JsonError::ResourceLimit)
+    );
+    cap.max_nodes -= 2;
+    assert_eq!(
+        parse_value(long.as_bytes(), &cap),
+        Err(JsonError::ResourceLimit)
+    );
+    let duplicate = format!(r#"[{{"a":1,"\u0061":2}},{}0]"#, "0,".repeat(count - 10));
+    assert_eq!(duplicate.len(), cap.max_input_bytes + 1);
+    assert_eq!(
+        parse_value(duplicate.as_bytes(), &cap),
+        Err(JsonError::ResourceLimit)
+    );
+    cap.max_input_bytes = duplicate.len();
+    assert_eq!(
+        parse_value(duplicate.as_bytes(), &cap),
+        Err(JsonError::DuplicateKey)
+    );
+    let deep = format!(
+        "{}\"{}\"{}",
+        "[".repeat(127),
+        "x".repeat(65_536),
+        "]".repeat(127)
+    );
+    let mut depth_cap = JsonLimits {
+        max_depth: 127,
+        max_input_bytes: deep.len(),
+        ..limits()
+    };
+    assert!(parse_value(deep.as_bytes(), &depth_cap).is_ok());
+    depth_cap.max_depth -= 1;
+    assert_eq!(
+        parse_value(deep.as_bytes(), &depth_cap),
+        Err(JsonError::ResourceLimit)
+    );
+    let many = (0..31)
+        .map(|i| (format!("field-{i:02}"), json!([i])))
+        .collect::<Map<_, _>>();
+    let bytes = compact_bytes(&Value::Object(many.clone()));
+    let decoded = parse_value_with_work_limit(&bytes, &limits(), 4096).unwrap();
+    assert_eq!(decoded, Value::Object(many));
+    assert_eq!(compact_bytes(&decoded), bytes);
+    for value in decoded.as_object().unwrap().values() {
+        let items = value.as_array().unwrap();
+        assert_eq!(items.capacity(), items.len());
+    }
     for (raw, work) in [
         (" {} ", 6),
         ("[ [],[] ]", 22),
@@ -226,6 +303,176 @@ fn encoding_sorts_nested_keys_preserves_types_and_returns_no_partial_result() {
     assert_eq!(
         check_encoding_limits(value.value(), &cap),
         Err(JsonError::ResourceLimit)
+    );
+}
+
+fn check_fragment_limits(
+    record: &Value,
+    nodes: usize,
+    deepest: usize,
+    encode_fragment: impl Fn(&JsonLimits) -> Result<(Vec<u8>, usize), JsonError>,
+) {
+    let bytes = encode(record, &limits()).unwrap();
+    let exact = JsonLimits {
+        max_depth: deepest,
+        max_nodes: nodes,
+        max_object_members: 2,
+        max_output_bytes: bytes.len(),
+        ..limits()
+    };
+    let spare = JsonLimits {
+        max_depth: deepest + 1,
+        max_nodes: nodes + 1,
+        max_object_members: 3,
+        max_output_bytes: bytes.len() + 1,
+        ..limits()
+    };
+    for cap in [&exact, &spare] {
+        assert_eq!(encode_fragment(cap), Ok((bytes.clone(), nodes)));
+    }
+    for cap in [
+        JsonLimits {
+            max_depth: deepest - 1,
+            ..exact.clone()
+        },
+        JsonLimits {
+            max_nodes: nodes - 1,
+            ..exact.clone()
+        },
+        JsonLimits {
+            max_object_members: 1,
+            ..exact.clone()
+        },
+        JsonLimits {
+            max_output_bytes: bytes.len() - 1,
+            ..exact
+        },
+    ] {
+        assert_eq!(encode_fragment(&cap), Err(JsonError::ResourceLimit));
+    }
+}
+
+#[test]
+fn nested_record_encoding_preserves_bytes_nodes_and_limits() {
+    let record = parse_value(
+        r#"{"b":["币🌕\n",null,{"x":1e+3}],"a":true}"#.as_bytes(),
+        &limits(),
+    )
+    .unwrap();
+    check_fragment_limits(&record, 7, 7, |cap| encode_record_at(&record, 4, cap));
+    for (length, exponent, valid) in [(3, 3, false), (4, 2, false), (4, 3, true), (5, 4, true)] {
+        let cap = JsonLimits {
+            max_number_bytes: length,
+            max_abs_exponent: Some(exponent),
+            ..limits()
+        };
+        let result = encode_record_at(&record, 4, &cap);
+        if valid {
+            assert_eq!(result, Ok((encode(&record, &cap).unwrap(), 7)));
+        } else {
+            assert_eq!(result, Err(JsonError::ResourceLimit));
+        }
+    }
+}
+
+#[test]
+fn borrowed_string_map_matches_record_encoding_and_limits() {
+    let entries = std::collections::BTreeMap::from([
+        ("甲🌕".to_owned(), "a\tb".to_owned()),
+        ("a\n".to_owned(), "币\"\\\u{1}".to_owned()),
+        (String::new(), "省略".to_owned()),
+    ]);
+    let record = json!({"甲🌕":"a\tb", "a\n":"币\"\\\u{1}"});
+    check_fragment_limits(&record, 3, 5, |cap| {
+        encode_string_map_at(entries.iter().filter(|(key, _)| !key.is_empty()), 4, cap)
+    });
+    let cap = JsonLimits {
+        max_nodes: 1,
+        max_object_members: 0,
+        max_depth: 0,
+        max_output_bytes: 2,
+        ..limits()
+    };
+    assert_eq!(
+        encode_string_map_at(std::iter::empty(), 0, &cap),
+        Ok((b"{}".to_vec(), 1))
+    );
+    assert_eq!(
+        encode_string_map_at(entries.iter(), 0, &cap),
+        Err(JsonError::ResourceLimit)
+    );
+}
+
+#[test]
+fn record_fragments_enforce_absolute_container_depth() {
+    let cap = JsonLimits {
+        max_depth: usize::MAX,
+        ..limits()
+    };
+    let entries = std::collections::BTreeMap::from([("a".to_owned(), "b".to_owned())]);
+    assert_eq!(
+        encode_record_at(&Value::Null, 127, &cap),
+        Ok((b"null".to_vec(), 1))
+    );
+    assert_eq!(
+        encode_record_at(&json!([[0]]), 125, &cap),
+        Ok((b"[[0]]".to_vec(), 3))
+    );
+    assert_eq!(
+        encode_record_at(&json!([[0]]), 126, &cap),
+        Err(JsonError::ResourceLimit)
+    );
+    assert_eq!(
+        encode_string_map_at(entries.iter(), 126, &cap),
+        Ok((br#"{"a":"b"}"#.to_vec(), 2))
+    );
+    for depth in [127, 128, usize::MAX] {
+        assert_eq!(
+            encode_record_at(&json!({}), depth, &cap),
+            Err(JsonError::ResourceLimit)
+        );
+        assert_eq!(
+            encode_string_map_at(std::iter::empty(), depth, &cap),
+            Err(JsonError::ResourceLimit)
+        );
+    }
+    assert_eq!(
+        encode_record_at(&Value::Null, 128, &cap),
+        Err(JsonError::ResourceLimit)
+    );
+}
+
+#[test]
+fn record_fragments_reject_reserved_first_keys_and_nonincreasing_maps() {
+    for marker in [
+        "$serde_json::private::Number",
+        "$serde_json::private::RawValue",
+    ] {
+        let mut entries = std::collections::BTreeMap::from([(marker.to_owned(), "12".to_owned())]);
+        let record = json!({(marker):"12"});
+        assert_eq!(
+            encode_record_at(&record, 1, &limits()),
+            Err(JsonError::Syntax)
+        );
+        assert_eq!(
+            encode_string_map_at(entries.iter(), 1, &limits()),
+            Err(JsonError::Syntax)
+        );
+        entries.insert("!".to_owned(), "ok".to_owned());
+        let allowed = json!({"!":"ok", (marker):"12"});
+        let expected = Ok((encode(&allowed, &limits()).unwrap(), 3));
+        assert_eq!(encode_record_at(&allowed, 1, &limits()), expected);
+        assert_eq!(encode_string_map_at(entries.iter(), 1, &limits()), expected);
+    }
+    let a = "a".to_owned();
+    let b = "b".to_owned();
+    assert_eq!(
+        encode_string_map_at([(&b, &a), (&a, &b)].into_iter(), 0, &limits()),
+        Err(JsonError::Syntax)
+    );
+    assert_eq!(
+        encode_string_map_at([(&a, &a), (&a, &b)].into_iter(), 0, &limits()),
+        Err(JsonError::DuplicateKey)
     );
 }
 

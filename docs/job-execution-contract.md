@@ -10,6 +10,8 @@ PostgreSQL 拥有资产版本、构建程序／认证、Command／Run／Attempt�
 
 ## 冻结身份
 
+单标的现货执行仅接受 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md) 的执行契约 `onlyalpha.backtest.spot-next-open-execution/2`、探针 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 与核准的当前组件。退役或混合声明整组拒绝，不能产生新认领或 Attempt。当前契约下原工作仍绑定原 Generation、冻结输入和授权。提交结果未知时查证原操作，不得另建 Run 重发。
+
 `FrozenJobBinding` schema1 使用现有 canonical JSON fingerprint 算法，身份字段包括：
 
 | 字段 | 含义 |
@@ -135,5 +137,7 @@ AttemptClaim 继续由现有认领模块私有构造，不新增可由客户端�
 总墙钟按排他阶段及真实并行等待解释，嵌套span不相加；准备、交易、收尾各单列，未闭合耗时明确列出。冻结代码／工件、机器／资源、输入／版本、样本数、缓存、内存预算和观测开关。既有300/120秒门槛不放宽，不新增硬吞吐阈值；新长时专项须有单独预算。
 
 ## 验证边界
+
+一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 在目标平台上使用同一目标的已安装静态 ELF。重启容器、切换镜像或增加副本不产生写权或执行许可。父子均应核对真实运行身份与冻结工件，进程句柄、原管道、原工作和 Attempt 必须相符。缺证时禁止认领或接纳候选。另行证明进程已退出且已回收。跨平台切换不产生对原 Run 的接管资格。见 [原生执行绑定](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#有限作业执行能力与原工作绑定)。
 
 当前纯契约回归证明规范化身份、精确绑定比较、错误分类和结果计划规则；不证明数据库原子性、证书真实性、CH正文、进程恢复、回测性能或Web产品通过。这些证据分别由[实施计划](superpowers/plans/2026-11-14-research-backtest-pg-memory-framework.md)各阶段取得。

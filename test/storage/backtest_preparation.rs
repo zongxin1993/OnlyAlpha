@@ -1,11 +1,16 @@
 //! The Linux operator owns all authoring and preparation writes. The fixture identifies
 //! previously issued releases and authorized sources from the paired deployment process.
 
+mod manual;
 mod sync_fault;
+pub(super) use manual::{
+    accepted_manual, cancel_manual, confirm_manual, consumes_only_original_reservation,
+    ready_below_notional, ready_completion, ready_manual, reopens_evidence,
+};
 
 use super::{
     admission_recovery::interrupt_backtest_prepare, factor_confirmation::publish_test_factor,
-    required, research_operator::Operator, unique_command,
+    preparation_fixture as fixture, required, research_operator::Operator, unique_command,
 };
 use onlyalpha::admission::AuthenticatedSubject;
 use onlyalpha_domain::{
@@ -28,22 +33,6 @@ fn new_id() -> String {
     unique_command().as_str().to_owned()
 }
 
-fn fixture() -> Value {
-    let path = required("ONLYALPHA_BACKTEST_PREPARATION_FIXTURE");
-    let fixture = parse_record(
-        &fs::read(path).expect("缺已签发清单与精确来源选择的只读夹具"),
-        131_072,
-    )
-    .unwrap();
-    assert_eq!(fixture["schema_version"], 1);
-    assert_ne!(fixture["release_a"], fixture["release_b"]);
-    assert_ne!(
-        fixture["sources"]["recorded_a"]["market_data_revision_fingerprint"],
-        fixture["sources"]["recorded_b"]["market_data_revision_fingerprint"]
-    );
-    fixture
-}
-
 pub(super) fn request(origin: &Value, source: &Value, generation: &str, release: &Value) -> Value {
     json!({"preparation_command_id":new_id(),"input":{
         "schema_version":if source["kind"] == "RECORDED_REVISION" {3} else {2},
@@ -53,7 +42,43 @@ pub(super) fn request(origin: &Value, source: &Value, generation: &str, release:
     }})
 }
 
+pub(super) async fn assert_reserved(req: &Value, receipt: &Value) {
+    let (client, connection) = super::isolated_config()
+        .connect(tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let row = client.query_one(
+        "SELECT p.command_id::text, p.accepted_fingerprint, p.accepted_payload
+           FROM public.research_preparation p
+           JOIN public.product_command_receipt r USING(command_id)
+           JOIN public.product_command_admission a USING(command_id,command_kind,command_fingerprint)
+          WHERE p.preparation_kind='BACKTEST_PREPARATION' AND p.owner=$1
+            AND a.command_kind='PREPARE_BACKTEST' AND r.outcome_kind='RESEARCH_PREPARATION_OPERATION'
+            AND r.outcome_id=p.accepted_fingerprint
+            AND p.accepted_fingerprint=encode(sha256(convert_to(p.accepted_payload,'UTF8')),'hex')
+            AND p.accepted_payload::jsonb->'input'->>'backtest_command_id'=$2
+            AND NOT EXISTS (SELECT FROM public.strategy_validation_publication v
+                            WHERE v.preparation_command_id=p.command_id)
+            AND NOT EXISTS (SELECT FROM public.product_command_admission WHERE command_id=$2::text::uuid)",
+        &[&ACTOR, &req["input"]["backtest_command_id"].as_str().unwrap()],
+    ).await.unwrap();
+    assert_eq!(req["preparation_command_id"], row.get::<_, &str>(0));
+    assert_eq!(receipt["command_id"], req["preparation_command_id"]);
+    assert_eq!(receipt["accepted_fingerprint"], row.get::<_, &str>(1));
+    let accepted = parse_record(row.get::<_, &str>(2).as_bytes(), 8 * 1024 * 1024).unwrap();
+    assert_eq!(accepted["input"], req["input"]);
+    assert_eq!(accepted["runtime_work_id"], receipt["runtime_work_id"]);
+    assert_eq!(accepted["accepted_at"], receipt["accepted_at"]);
+    drop(client);
+    driver.await.unwrap().unwrap();
+}
+
 pub(super) async fn private_strategy(binary: &Path, actor: &str) -> Value {
+    private_strategy_with_quantity(binary, actor, "0.01").await
+}
+
+async fn private_strategy_with_quantity(binary: &Path, actor: &str, quantity: &str) -> Value {
     let subject = AuthenticatedSubject::from_authenticated_identity(actor).unwrap();
     let mut bindings = BTreeMap::new();
     let mut publications = json!({});
@@ -110,7 +135,7 @@ pub(super) async fn private_strategy(binary: &Path, actor: &str) -> Value {
         bindings,
         [(
             "target_quantity".into(),
-            StrategyParameter::Decimal("0.01".parse().unwrap()),
+            StrategyParameter::Decimal(quantity.parse().unwrap()),
         )]
         .into(),
         scope,
@@ -156,6 +181,20 @@ pub(super) async fn private_strategy(binary: &Path, actor: &str) -> Value {
             .call("save_private_strategy_draft", &wrong)
             .await
             .is_err()
+    );
+    // Keep the first factor valid. A shared snapshot must still rejoin the
+    // second publication to its own confirmation, even for the same owner.
+    let mut crossed = save.clone();
+    crossed["command_id"] = json!(new_id());
+    crossed["strategy_id"] = json!(format!("private.strategy.negative-{}", new_id()));
+    crossed["callback"]["factor_publications"]["slow"]["confirmation_command_id"] =
+        save["callback"]["factor_publications"]["fast"]["confirmation_command_id"].clone();
+    assert_eq!(
+        operator
+            .call("save_private_strategy_draft", &crossed)
+            .await
+            .unwrap_err()["code"],
+        "CONFLICT"
     );
     wrong["callback"] = save["callback"].clone();
     wrong["callback"]["definition"]["params"]["target_quantity"] = json!({"decimal":"-0.01"});
@@ -341,6 +380,13 @@ async fn assert_research_reservation_is_read_only(
 }
 
 pub(super) async fn exact_preparation() {
+    use std::{
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+    let directory = PathBuf::from(required("ONLYALPHA_STORAGE_TEST_PREPARATION_CONTEXT"));
+    let context_id = super::preparation_context_id(&directory);
+    assert!(directory.read_dir().unwrap().next().is_none());
     let fixture = fixture();
     let binary = PathBuf::from(required("ONLYALPHA_LINUX_RESEARCH_BIN_A"));
     let generation = required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION");
@@ -692,8 +738,7 @@ pub(super) async fn exact_preparation() {
     assert_eq!(checked["rule_validation"]["bars_sha256"], baseline.unwrap());
     super::market_rule_fixture::assert_validated(&checked["rule_validation"], &b);
     let mut subwindow = b_req.clone();
-    subwindow["input"]["source"]["start_ns"] = json!(1_796_140_380_000_000_000_i64);
-    subwindow["input"]["source"]["end_ns"] = json!(1_796_141_100_000_000_000_i64);
+    super::market_rule_fixture::select_subwindow(&mut subwindow["input"]["source"]);
     subwindow["preparation_command_id"] = json!(new_id());
     subwindow["input"]["backtest_command_id"] = json!(new_id());
     reader.call("prepare_backtest", &subwindow).await.unwrap();
@@ -735,6 +780,8 @@ pub(super) async fn exact_preparation() {
         &accepted[4].2,
         &a,
         &b,
+        &fixture["release_generation_b"],
+        &fixture["negative_rule_releases"]["price_tick"],
         &fixture["collection_eligible_segment"],
     )
     .await;
@@ -827,20 +874,39 @@ pub(super) async fn exact_preparation() {
     super::backtest_release_generation::verifies_cutover(
         &fixture,
         &origin,
-        &fixture["sources"]["query"],
+        &fixture["sources"]["recorded_a"],
     )
     .await;
-    // The Mac coordinator drives the isolated deployment and business processes.
-    // Only the public input from this successful run crosses that boundary.
-    if let Some(path) = std::env::var_os("ONLYALPHA_STORAGE_TEST_PREPARATION_CONTEXT") {
-        use std::io::Write;
-        let peer_subject = format!("onlyalpha-storage-observer-{}", new_id());
-        let peer = private_strategy(&binary, &peer_subject).await;
-        let mut output = fs::File::create_new(path).unwrap();
-        writeln!(output, "{}", json!({"origin":origin,"generation":generation,
-            "peer_subject":peer_subject,"peer_origin":peer,"release":fixture["release_a"],
-            "query":fixture["sources"]["query"],"local":fixture["sources"]["csv"],
-            "accepted_a":accepted[0].1,"receipt_a":accepted[0].2,"a":fixture["sources"]["recorded_a"],
-            "b":fixture["sources"]["recorded_b"]})).unwrap();
-    }
+    // 全部准备断言成功后才交付公开原件。失败时不覆盖或重用旧文件。
+    let peer_subject = format!("onlyalpha-storage-observer-{}", new_id());
+    let peer = private_strategy(&binary, &peer_subject).await;
+    let context = json!({
+        "context_id":context_id, "semantic_store_id":required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID"),
+        "origin":origin,"generation":generation,
+        "peer_subject":peer_subject,"peer_origin":peer,"release":fixture["release_a"],
+        "query":fixture["sources"]["query"],"local":fixture["sources"]["csv"],
+        "accepted_a":accepted[0].1,"receipt_a":accepted[0].2,"a":fixture["sources"]["recorded_a"],
+        "b":fixture["sources"]["recorded_b"]
+    });
+    let bytes = onlyalpha_json::encode_record(&context, 131_072).unwrap();
+    let digest = crate::sha256(&bytes);
+    assert_eq!(super::preparation_context_id(&directory), context_id);
+    assert!(directory.read_dir().unwrap().next().is_none());
+    let mut output = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join(format!("{digest}.json")))
+        .unwrap();
+    output.write_all(&bytes).unwrap();
+    output
+        .set_permissions(fs::Permissions::from_mode(0o400))
+        .unwrap();
+    output.sync_all().unwrap();
+    assert_eq!(
+        output.metadata().unwrap().permissions().mode() & 0o7777,
+        0o400
+    );
+    drop(output);
+    super::report(format_args!("preparation created {context_id} {digest}"));
 }

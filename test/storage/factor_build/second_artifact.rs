@@ -37,24 +37,12 @@ pub(super) async fn run(factor: &PublishedFactor, original: &ReadyFactorBinding)
         .create(&directory)
         .expect("无法创建隔离的第二构建工件目录");
     let fixture = TestArtifact(directory);
-    let image = fixture.0.join("storage");
-    fs::copy(env::current_exe().unwrap(), &image).expect("无法复制 Backend 功能测试工件");
-
-    // Sign a new executable artifact using the native host. Current Calculation,
-    // Backend, and DB APIs remain the same in both independently observed images.
-    let sign = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-", "--identifier"])
-        .arg(format!(
-            "onlyalpha.stage3.factor-build.{}",
-            identity.as_str()
-        ))
-        .arg(&image)
-        .output()
-        .expect("无法签署隔离的第二构建工件");
-    assert!(
-        sign.status.success(),
-        "{}",
-        String::from_utf8_lossy(&sign.stderr)
+    // 同一轮构建的第二份 ELF 只移除调试节。认证时还要通过实际进程核对工件变化。
+    let image = PathBuf::from("/artifacts/storage-second");
+    assert_eq!(image.canonicalize().unwrap(), image);
+    assert_ne!(
+        fs::metadata(&image).unwrap().len(),
+        fs::metadata(env::current_exe().unwrap()).unwrap().len()
     );
     let input = format!(
         "{} {} {} {} {} {} {}",
@@ -141,7 +129,7 @@ struct TestArtifact(PathBuf);
 
 impl Drop for TestArtifact {
     fn drop(&mut self) {
-        for member in ["storage", "stdout.log", "stderr.log"] {
+        for member in ["stdout.log", "stderr.log"] {
             let _ = fs::remove_file(self.0.join(member));
         }
         let _ = fs::remove_dir(&self.0);

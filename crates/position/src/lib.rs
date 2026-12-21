@@ -1,5 +1,8 @@
 //! Isolated Position semantics. No Runtime activation or external effects.
+mod checkpoint;
+mod finite;
 mod manager;
+pub use finite::PositionPrefix;
 mod valuation;
 pub use valuation::{CashPositionValue, ValuationEffect};
 mod model;
@@ -14,3 +17,7 @@ pub use onlyalpha_domain::market_source::OnlyMarketSourceCut as MarketSourceCut;
 
 mod trade_evidence;
 pub use trade_evidence::TradeEvidence;
+
+#[cfg(test)]
+#[path = "tests/finite_cash.rs"]
+mod finite_cash_tests;

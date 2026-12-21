@@ -1,4 +1,4 @@
-use crate::{Manager, model::*};
+use crate::{Manager, manager::history_error, model::*};
 use bigdecimal::Zero;
 use serde_json::{Value, json};
 impl Manager {
@@ -29,7 +29,10 @@ impl Manager {
         if self.reservations.contains_key(&order) {
             return Err(err("RISK_ORDER_REQUEST_CONFLICT"));
         }
-        let r = &self.request_inputs[&k]["request"];
+        let r = &self
+            .request_inputs
+            .get(&k)
+            .expect("decision has an accepted request")["request"];
         let q = (!r["quantity"].is_null())
             .then(|| dec(&r["quantity"], 18))
             .transpose()?;
@@ -68,7 +71,9 @@ impl Manager {
             cancel_pending: false,
             terminal: None,
         };
-        self.request_orders.insert(k, order.clone());
+        self.request_orders
+            .bind(k, order.clone())
+            .map_err(history_error)?;
         self.reservations.insert(order, hold);
         self.advance_epoch()?;
         Ok(false)
@@ -115,12 +120,8 @@ impl Manager {
                 &onlyalpha_json::compact_text(&json!([order, id(&r["stage"])?])),
             ));
         }
-        let existing = aliases
-            .iter()
-            .filter(|k| self.aliases.contains_key(*k))
-            .count();
-        if existing > 0 {
-            if existing == aliases.len() && aliases.iter().all(|k| self.aliases[k] == h) {
+        if aliases.iter().any(|k| self.aliases.get(k).is_some()) {
+            if aliases.iter().all(|k| self.aliases.get(k) == Some(&h)) {
                 return Ok(true);
             }
             return Err(err("RISK_FACT_ID_CONFLICT"));
@@ -208,7 +209,7 @@ impl Manager {
             _ => return Err(err("RISK_OPERATION_UNKNOWN")),
         }
         for k in aliases {
-            self.aliases.insert(k, h.clone());
+            self.aliases.bind(k, h.clone()).map_err(history_error)?;
         }
         self.advance_epoch()?;
         Ok(false)

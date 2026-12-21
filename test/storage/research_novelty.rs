@@ -1,13 +1,19 @@
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use onlyalpha_json::{Value, encode_record, json, parse_record};
-use sha2::{Digest, Sha256};
 use tokio::time::{interval, timeout};
 use tokio_postgres::NoTls;
 
 use super::{
     WAIT, factor_confirmation::publish_test_factor, isolated_config, required,
-    research_dataset::import_research_sample, research_operator::Operator, subject, unique_command,
+    research_dataset::import_research_sample, research_operator::Operator,
+    runtime_generation::deployment, subject, unique_command,
 };
 
 const OPERATOR: &str = "onlyalpha-storage-operator";
@@ -15,6 +21,9 @@ const SOURCE_START: i64 = 1_796_140_380_000_000_000; // 15:53 UTC
 const SOURCE_END: i64 = 1_796_141_100_000_000_000; // 16:05 UTC
 const OBSERVATION_START: i64 = 1_796_140_560_000_000_000; // 15:56 UTC
 const OBSERVATION_END: i64 = 1_796_141_160_000_000_000; // 16:06 UTC
+const MANUAL_MARKER: &str = ".onlyalpha-strategy-research-owner-extension-v2.json";
+const MANUAL_POLICY: &str = "strategy/qualification-policies/manual-backtest/1/manifest.json";
+const MANUAL_EXTENSION: &[&str] = &["runtime-generation", "extend-manual-backtest"];
 
 pub(super) struct ResearchFixture {
     binary: PathBuf,
@@ -31,7 +40,9 @@ impl ResearchFixture {
     }
 
     pub(super) async fn for_artifact(binary: PathBuf, generation: String) -> Self {
+        let stage = super::Stage::start("import");
         let source = import_research_sample().await;
+        drop(stage);
         assert_eq!(source["scope"]["start_ns"], SOURCE_START);
         assert_eq!(source["scope"]["end_ns"], SOURCE_END);
         let asset_name = format!("novelty_{}", unique_command().as_str().replace('-', ""));
@@ -41,7 +52,9 @@ impl ResearchFixture {
             "name":asset_name,
             "expression":"Mean($close, 3)",
         });
+        let stage = super::Stage::start("publish");
         let factor = publish_test_factor(&subject(), &asset_name, &asset.to_string()).await;
+        drop(stage);
         let factor_request = json!({
             "factor_confirmation_command_id":factor.confirmation_command_id().as_str(),
             "factor_publication_command_id":factor.publication_command_id().as_str(),
@@ -68,6 +81,10 @@ impl ResearchFixture {
         request["observations_start_ns"] = json!(OBSERVATION_START);
         request["observations_end_ns"] = json!(OBSERVATION_END);
         request["forecast_bars"] = json!(1);
+        request["sampling"] = json!({
+            "expected_block_length":5, "replicates":4096, "confidence_bps":9500,
+            "seed":"a4".repeat(32)
+        });
         request["source_revision_fingerprint"] = source["revision_fingerprint"].clone();
         request["source_scope"] = source["scope"].clone();
         request["runtime_generation_fingerprint"] = json!(generation);
@@ -85,9 +102,13 @@ impl ResearchFixture {
     }
 
     pub(super) fn request(&self) -> Value {
+        self.request_for(&json!({"command_id":unique_command().as_str(),"preparation_command_id":unique_command().as_str()}))
+    }
+
+    pub(super) fn request_for(&self, job: &Value) -> Value {
         let mut request = self.request.clone();
-        request["command_id"] = json!(unique_command().as_str());
-        request["preparation_command_id"] = json!(unique_command().as_str());
+        request["command_id"] = job["command_id"].clone();
+        request["preparation_command_id"] = job["preparation_command_id"].clone();
         request
     }
 
@@ -99,6 +120,646 @@ impl ResearchFixture {
             .expect("正式 Research 准备失败");
         request
     }
+}
+
+fn record(path: &Path) -> Value {
+    parse_record(&fs::read(path).unwrap(), 8 * 1024 * 1024).unwrap()
+}
+
+fn fingerprint(value: &Value) -> String {
+    super::sha256(&encode_record(value, 8 * 1024 * 1024).unwrap())
+}
+
+async fn qualification_cut(
+    client: &tokio_postgres::Client,
+    root: &Path,
+    request: &Value,
+    decision: &Value,
+) -> (i64, Vec<i64>) {
+    let group = record(
+        &root
+            .join("novelty-decision-groups")
+            .join(request["command_id"].as_str().unwrap())
+            .join("group.json"),
+    );
+    assert_eq!(
+        group["group_fingerprint"],
+        decision["decision_group_fingerprint"]
+    );
+    assert_eq!(group["product_command_id"], request["command_id"]);
+    let mut recomputed = group.clone();
+    reseal(
+        &mut recomputed,
+        "group_fingerprint",
+        Some("onlyalpha.research.novelty-decision-group-v1"),
+    );
+    assert_eq!(recomputed, group);
+    let cuts = group["members"][0]["witness"]["source_manifest"]["cuts"]
+        .as_array()
+        .unwrap();
+    let cut = cuts
+        .iter()
+        .find(|c| c["source_family"] == "QUALIFICATION_DECISION")
+        .unwrap();
+    assert_eq!(cut["enumeration_contract_version"], 3);
+    assert_eq!(cut["source_schema_version"], 2);
+    let retained = client
+        .query_one(
+            "SELECT frontier,canonical_document FROM public.research_source_closed_cut
+         WHERE source_family='QUALIFICATION_DECISION' AND cut_fingerprint=$1 AND schema_version=1",
+            &[&cut["cut_fingerprint"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    let frontier: i64 = retained.get(0);
+    let mut doc = parse_record(retained.get::<_, &str>(1).as_bytes(), 8 * 1024 * 1024).unwrap();
+    assert_eq!(
+        doc.as_object_mut()
+            .unwrap()
+            .remove("cut_fingerprint")
+            .unwrap(),
+        cut["cut_fingerprint"]
+    );
+    assert_eq!(fingerprint(&doc), cut["cut_fingerprint"]);
+    assert_eq!(doc["cut_boundary"], format!("JOURNAL_INDEX:{frontier}"));
+    for family in [
+        "QUALIFICATION_DECISION",
+        "PRODUCT_COMMAND_ADMISSION",
+        "PRODUCT_COMMAND_RECEIPT",
+        "RESEARCH_RUN",
+        "RESEARCH_ATTEMPT",
+    ] {
+        assert_eq!(
+            cuts.iter().find(|c| c["source_family"] == family).unwrap()["cut_boundary"],
+            doc["cut_boundary"]
+        );
+    }
+    let rows = client.query(
+        "SELECT h.event_index,h.native_locator,h.operation,h.source_row::text,q.decision_fingerprint,
+                q.policy_fingerprint,q.preparation_command_id::text,q.freeze_record_fingerprint
+           FROM public.research_source_history h
+           LEFT JOIN public.qualification_command_admission q ON q.command_id::text=h.native_locator
+          WHERE h.source_family='QUALIFICATION_DECISION' AND h.event_index <= $1 ORDER BY h.event_index",
+        &[&frontier],
+    ).await.unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), rows.len());
+    let mut indices = Vec::new();
+    for (entry, row) in entries.iter().zip(rows) {
+        let index: i64 = row.get(0);
+        let id: &str = row.get(1);
+        assert_eq!(row.get::<_, &str>(2), "INSERT");
+        let source = parse_record(row.get::<_, &str>(3).as_bytes(), 16_384).unwrap();
+        assert_eq!(
+            source,
+            json!({"schema_version":2,"command_id":id,
+            "decision_fingerprint":row.get::<_,&str>(4),"policy_fingerprint":row.get::<_,&str>(5),
+            "preparation_command_id":row.get::<_,&str>(6),"freeze_record_fingerprint":row.get::<_,&str>(7)})
+        );
+        let digest = fingerprint(&json!({"schema_version":1,"event_index":index,
+            "source_family":"QUALIFICATION_DECISION","native_locator":id,"source_row":source,"operation":"INSERT"}));
+        assert_eq!(
+            *entry,
+            json!({"locator":format!("{index:020}"),"identity":digest,"content_fingerprint":digest})
+        );
+        indices.push(index);
+    }
+    (frontier, indices)
+}
+
+fn reseal(record: &mut Value, key: &str, domain: Option<&str>) {
+    record.as_object_mut().unwrap().remove(key).unwrap();
+    let mut identity = record.clone();
+    if let Some(domain) = domain {
+        identity["domain"] = json!(domain);
+    }
+    record[key] = json!(fingerprint(&identity));
+}
+
+async fn rejects_changed_group(
+    root: &Path,
+    fixture: &ResearchFixture,
+    request: &Value,
+    other: &Value,
+) {
+    let path = |body: &Value| {
+        root.join("novelty-decision-groups")
+            .join(body["command_id"].as_str().unwrap())
+            .join("group.json")
+    };
+    let marker = path(request);
+    let original = record(&marker);
+    let index = original["members"][0]["witness"]["source_manifest"]["cuts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|cut| cut["source_family"] == "QUALIFICATION_DECISION")
+        .unwrap();
+    let alternate =
+        record(&path(other))["members"][0]["witness"]["source_manifest"]["cuts"][index].clone();
+    assert_ne!(
+        original["members"][0]["witness"]["source_manifest"]["cuts"][index],
+        alternate
+    );
+    let backup = root
+        .parent()
+        .unwrap()
+        .join(format!(".group-{}", unique_command().as_str()));
+    fs::rename(&marker, &backup).unwrap();
+    let restore = QualificationRestore {
+        marker,
+        backup,
+        pending: true,
+    };
+    for change in ["enum1", "enum2", "crossed", "truncated", "subject"] {
+        let mut changed = original.clone();
+        let member = &mut changed["members"][0];
+        let witness = &mut member["witness"];
+        let manifest = &mut witness["source_manifest"];
+        match change {
+            "enum1" => manifest["cuts"][index]["enumeration_contract_version"] = json!(1),
+            "enum2" => manifest["cuts"][index]["enumeration_contract_version"] = json!(2),
+            "crossed" => manifest["cuts"][index] = alternate.clone(),
+            "truncated" => {
+                manifest["cuts"].as_array_mut().unwrap().remove(index);
+            }
+            "subject" => {}
+            _ => unreachable!(),
+        }
+        reseal(manifest, "manifest_fingerprint", None);
+        if change == "subject" {
+            witness["subject"]["product_command_id"] = other["command_id"].clone();
+        }
+        reseal(
+            witness,
+            "witness_fingerprint",
+            Some("onlyalpha.research.novelty-decision-witness-v2"),
+        );
+        member["decision"]["witness_fingerprint"] =
+            member["witness"]["witness_fingerprint"].clone();
+        reseal(
+            &mut member["decision"],
+            "decision_fingerprint",
+            Some("onlyalpha.research.novelty-decision-v2"),
+        );
+        reseal(
+            &mut changed,
+            "group_fingerprint",
+            Some("onlyalpha.research.novelty-decision-group-v1"),
+        );
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o400)
+            .open(&restore.marker)
+            .unwrap();
+        file.write_all(&encode_record(&changed, 8 * 1024 * 1024).unwrap())
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let mut reader = fixture.operator();
+        let expected = if change == "subject" {
+            "CONFLICT"
+        } else {
+            "CORRUPT"
+        };
+        for operation in ["observe_research_novelty", "issue_research_novelty"] {
+            assert_eq!(
+                reader.call(operation, request).await.unwrap_err()["code"],
+                expected,
+                "{change}"
+            );
+        }
+        let run = json!({"kind":"RESEARCH","command_id":request["command_id"]});
+        assert_eq!(
+            reader.call("observe_run", &run).await.unwrap()["state"],
+            "NOT_ACCEPTED"
+        );
+        reader.close().await;
+        assert_eq!(record(&restore.marker), changed);
+        fs::remove_file(&restore.marker).unwrap();
+    }
+    drop(restore);
+    assert_eq!(record(&path(request)), original);
+}
+
+const DECISION_DIRS: [&str; 4] = [
+    "qualification-decisions",
+    "strategy/qualification-decisions",
+    "novelty-decision-groups",
+    "novelty-decisions",
+];
+
+#[tokio::test]
+async fn storage_checks_manual_extension() {
+    let _stage = super::Stage::start("extension");
+    onlyalpha::storage::preflight().await.unwrap();
+    let root = PathBuf::from(required("ONLYALPHA_SEMANTIC_STORE_ROOT")).join("research");
+    let store = required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID");
+    let (client, conn) = isolated_config().connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(conn);
+    let row = client
+        .query_one(
+            "SELECT current_database()::text, semantic_store_id::text,login_name::text,subject_id,
+                NOT EXISTS (SELECT FROM public.qualification_command_admission)
+                AND NOT EXISTS (SELECT FROM public.research_source_closed_cut)
+                AND NOT EXISTS (SELECT FROM public.research_novelty_admission)
+                AND NOT EXISTS (SELECT FROM public.research_source_history
+                                WHERE source_family='QUALIFICATION_DECISION')
+          FROM public.backtest_deployment_issuer
+          WHERE enabled AND semantic_store_id=$1::text::uuid
+            AND NOT EXISTS (
+                SELECT FROM pg_catalog.pg_stat_activity
+                WHERE datname=current_database() AND pid<>pg_backend_pid() AND usename IS NOT NULL
+            )",
+            &[&store],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, &str>(0), required(super::DATABASE));
+    assert_eq!(row.get::<_, &str>(1), store);
+    let issuer = format!("{}\0{}", row.get::<_, &str>(2), row.get::<_, &str>(3));
+    let digest = super::sha256(issuer.as_bytes());
+    drop(client);
+    driver.await.unwrap().unwrap();
+    let v1 = root.join(".onlyalpha-strategy-research-owner-extension-v1.json");
+    assert!(v1.symlink_metadata().unwrap().is_file());
+    assert_eq!(record(&v1)["semantic_store_id"], store.as_str());
+    let binary = PathBuf::from(required("ONLYALPHA_LINUX_RESEARCH_BIN_A"));
+    let staged = root.join(".stage-onlyalpha-strategy-research-owner-extension-v2.json");
+    assert_eq!(
+        staged.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let marker = root.join(MANUAL_MARKER);
+    let policy = root.join(MANUAL_POLICY);
+    let version = if marker.try_exists().unwrap() {
+        assert!(marker.symlink_metadata().unwrap().is_file());
+        assert!(policy.symlink_metadata().unwrap().is_file());
+        verify_extension_reentry(&root, &binary);
+        "V2"
+    } else {
+        assert_eq!(
+            marker.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            root.join("strategy/qualification-policies/manual-backtest")
+                .symlink_metadata()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(row.get::<_, bool>(4), "首次安装前已有资格或决定事实");
+        // V1 已存在时，原部署入口只读核实两项政策、来源锁和空资格集合。
+        deployment(&binary, &["runtime-generation", "extend-strategy-research"]).unwrap();
+        for name in ["novelty-decision-groups", "novelty-decisions"] {
+            let path = root.join(name);
+            assert!(path.symlink_metadata().unwrap().is_dir());
+            assert!(fs::read_dir(path).unwrap().next().is_none());
+        }
+        "V1"
+    };
+    super::report(format_args!("extension {store} {version} {digest}"));
+}
+
+async fn install_manual(root: &Path, binary: &Path) {
+    let _stage = super::Stage::start("install");
+    use super::admission_recovery::interrupt_manual_extension;
+    assert!(
+        !root.join(MANUAL_MARKER).try_exists().unwrap(),
+        "首次安装需要已停写的 V1 配对环境"
+    );
+    let policy = root.join(MANUAL_POLICY);
+    assert!(!policy.try_exists().unwrap(), "首次安装前不应存在手工政策");
+    let v1 = root.join(".onlyalpha-strategy-research-owner-extension-v1.json");
+    let backup = root
+        .parent()
+        .unwrap()
+        .join(format!(".uncommitted-{}", unique_command().as_str()));
+    fs::rename(&v1, &backup).unwrap();
+    let restore = QualificationRestore {
+        marker: v1,
+        backup,
+        pending: true,
+    };
+    assert!(deployment(binary, MANUAL_EXTENSION).is_err());
+    drop(restore);
+    assert!(!policy.exists());
+    for directory in DECISION_DIRS {
+        let unsupported = root.join(directory).join(unique_command().as_str());
+        fs::create_dir(&unsupported).unwrap();
+        let refused = deployment(binary, MANUAL_EXTENSION);
+        fs::remove_dir(unsupported).unwrap();
+        assert!(refused.is_err());
+        assert!(!policy.exists());
+    }
+    interrupt_manual_extension(binary, false).await;
+    let original = fs::read(&policy).expect("断线后应保留已同步的原政策");
+    assert!(!root.join(MANUAL_MARKER).exists());
+    deployment(binary, &["runtime-generation", "extend-strategy-research"]).unwrap();
+    assert!(!root.join(MANUAL_MARKER).exists());
+    interrupt_manual_extension(binary, true).await;
+    assert!(root.join(MANUAL_MARKER).is_file());
+    assert_eq!(fs::read(policy).unwrap(), original);
+    verify_extension_reentry(root, binary);
+}
+
+pub(super) async fn rechecks_manual_decision_history() {
+    let root = PathBuf::from(required("ONLYALPHA_SEMANTIC_STORE_ROOT")).join("research");
+    let binary = PathBuf::from(required("ONLYALPHA_LINUX_RESEARCH_BIN_A"));
+    install_manual(&root, &binary).await;
+    let fixture = ResearchFixture::new().await;
+    let mut writer = fixture.operator();
+    let before = fixture.prepare(&mut writer).await;
+    let during = fixture.prepare(&mut writer).await;
+    let after = fixture.prepare(&mut writer).await;
+    let first = writer
+        .call("issue_research_novelty", &before)
+        .await
+        .unwrap();
+    writer.close().await;
+    // There are no manual qualifications yet. This read can only be for the
+    // research command's own published factor on its admission connection.
+    rejects_missing_admission_input(
+        &fixture,
+        &before,
+        b"FROM public.private_factor_revision WHERE revision_fingerprint=$1",
+    )
+    .await;
+    let marker = root.join(MANUAL_MARKER);
+    let backup = root
+        .parent()
+        .unwrap()
+        .join(format!(".empty-cut-{}", unique_command().as_str()));
+    fs::rename(&marker, &backup).unwrap();
+    let restore = QualificationRestore {
+        marker,
+        backup,
+        pending: true,
+    };
+    assert!(deployment(&binary, MANUAL_EXTENSION).is_err());
+    assert!(!restore.marker.exists());
+    drop(restore);
+    let manual = super::backtest_preparation::accepted_manual().await;
+    let mut writer = fixture.operator();
+    let advance = writer.send("advance_backtest_preparation", &manual).await;
+    let capture = writer.send("issue_research_novelty", &during).await;
+    let mut replies = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let (id, result) = writer.receive().await;
+        assert!(replies.insert(id, result.unwrap()).is_none());
+    }
+    let ready = &replies[&advance];
+    assert_eq!(ready["state"], "READY");
+    assert_eq!(
+        ready["preparation_command_id"],
+        manual["preparation_command_id"]
+    );
+    let last = writer.call("issue_research_novelty", &after).await.unwrap();
+    writer.close().await;
+    let (client, connection) = isolated_config().connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let event: i64 = client
+        .query_one(
+            "SELECT event_index FROM public.research_source_history
+         WHERE source_family='QUALIFICATION_DECISION' AND native_locator=$1
+           AND source_row->>'decision_fingerprint'=$2 AND source_row->>'preparation_command_id'=$3",
+            &[
+                &ready["outputs"]["qualification_command_id"]
+                    .as_str()
+                    .unwrap(),
+                &ready["outputs"]["qualification_decision_fingerprint"]
+                    .as_str()
+                    .unwrap(),
+                &manual["preparation_command_id"].as_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let (left, earlier) = qualification_cut(&client, &root, &before, &first).await;
+    let (boundary, concurrent) =
+        qualification_cut(&client, &root, &during, &replies[&capture]).await;
+    let (right, later) = qualification_cut(&client, &root, &after, &last).await;
+    assert!(left < event && event <= right && left <= boundary && boundary <= right);
+    assert!(earlier.is_empty());
+    assert!(!earlier.contains(&event));
+    assert_eq!(later.iter().filter(|&&e| e == event).count(), 1);
+    assert_eq!(concurrent, if boundary < event { earlier } else { later });
+    drop(client);
+    driver.await.unwrap().unwrap();
+    rejects_changed_group(&root, &fixture, &after, &before).await;
+    rejects_manual_replacement(&root, &fixture, &before, &after).await;
+    // The grant is new to the first cut and already in the last cut's prefix.
+    // Both admissions must reopen its validation in their own transaction.
+    for request in [&before, &after] {
+        rejects_missing_admission_input(
+            &fixture,
+            request,
+            b"SELECT validation_payload,producer_payload FROM public.strategy_validation_publication",
+        )
+        .await;
+    }
+    for (request, expected) in [
+        (&before, &first),
+        (&during, &replies[&capture]),
+        (&after, &last),
+    ] {
+        let mut reader = fixture.operator();
+        assert_eq!(
+            reader
+                .call("observe_research_novelty", request)
+                .await
+                .unwrap(),
+            *expected
+        );
+        reader.close().await;
+    }
+    for read in [
+        &b"FROM public.research_source_history WHERE event_index <= $1 ORDER BY event_index"[..],
+        b"FROM public.qualification_command_admission WHERE command_id=",
+    ] {
+        let (settings, missing, proxy) = super::admission_recovery::missing_read(read).await;
+        let program = binary.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(program)
+                .args(MANUAL_EXTENSION)
+                .env("ONLYALPHA_OPERATOR_SUBJECT_ID", OPERATOR)
+                .envs(settings)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        timeout(WAIT, missing)
+            .await
+            .unwrap()
+            .expect("原件读取必须命中缺证故障");
+        assert_eq!(result.status.code(), Some(1));
+        proxy.abort();
+        assert!(proxy.await.unwrap_err().is_cancelled());
+        deployment(&binary, MANUAL_EXTENSION).unwrap();
+    }
+}
+
+async fn rejects_missing_admission_input(
+    fixture: &ResearchFixture,
+    request: &Value,
+    query: &'static [u8],
+) {
+    let (settings, missing, proxy) = super::admission_recovery::missing_read(query).await;
+    let mut writer = fixture.operator_through(settings);
+    let result = writer.call("admit_research", request).await;
+    timeout(WAIT, missing)
+        .await
+        .unwrap()
+        .expect("受理事务未读取指定原件");
+    assert_eq!(result.unwrap_err()["code"], "MISSING_EVIDENCE");
+    writer.close().await;
+    proxy.abort();
+    assert!(proxy.await.unwrap_err().is_cancelled());
+
+    let mut reader = fixture.operator();
+    let lookup = json!({"kind":"RESEARCH","command_id":request["command_id"]});
+    let observed = reader.call("observe_run", &lookup).await.unwrap();
+    assert_eq!(observed["state"], "NOT_ACCEPTED");
+    reader.close().await;
+}
+
+async fn rejects_manual_replacement(
+    root: &Path,
+    fixture: &ResearchFixture,
+    before: &Value,
+    after: &Value,
+) {
+    let mut writer = fixture.operator();
+    let fresh = fixture.prepare(&mut writer).await;
+    writer.close().await;
+    for (file, field, value) in [
+        (
+            MANUAL_MARKER,
+            "semantic_store_id",
+            json!(unique_command().as_str()),
+        ),
+        (MANUAL_POLICY, "gate", json!("RESEARCH_TO_BACKTEST")),
+    ] {
+        let marker = root.join(file);
+        let mut changed = record(&marker);
+        let backup = root
+            .parent()
+            .unwrap()
+            .join(format!(".manual-{}", unique_command().as_str()));
+        fs::rename(&marker, &backup).unwrap();
+        let restore = QualificationRestore {
+            marker,
+            backup,
+            pending: true,
+        };
+        for replaced in [false, true] {
+            if replaced {
+                changed[field] = value.clone();
+                let key = if file == MANUAL_MARKER {
+                    "extension_fingerprint"
+                } else {
+                    "policy_fingerprint"
+                };
+                changed.as_object_mut().unwrap().remove(key).unwrap();
+                let mut identity = changed.clone();
+                if file == MANUAL_POLICY {
+                    identity["domain"] = json!("onlyalpha.strategy.qualification-policy");
+                }
+                changed[key] = json!(fingerprint(&identity));
+                let mut output = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o400)
+                    .open(&restore.marker)
+                    .unwrap();
+                output
+                    .write_all(&encode_record(&changed, 16_384).unwrap())
+                    .unwrap();
+                output.sync_all().unwrap();
+            }
+            assert!(
+                deployment(&fixture.binary, MANUAL_EXTENSION).is_err(),
+                "已发布的扩展禁止补造"
+            );
+            deployment(
+                &fixture.binary,
+                &["runtime-generation", "extend-strategy-research"],
+            )
+            .unwrap();
+            assert_eq!(restore.marker.exists(), replaced);
+            let mut reader = fixture.operator();
+            for request in [before, after] {
+                assert!(
+                    reader
+                        .call("observe_research_novelty", request)
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(reader.call("issue_research_novelty", &fresh).await.is_err());
+            assert!(reader.call("admit_research", before).await.is_err());
+            assert_eq!(
+                reader
+                    .call(
+                        "observe_run",
+                        &json!({"kind":"RESEARCH","command_id":before["command_id"]})
+                    )
+                    .await
+                    .unwrap()["state"],
+                "NOT_ACCEPTED"
+            );
+            reader.close().await;
+        }
+        drop(restore);
+    }
+    verify_extension_reentry(root, &fixture.binary);
+}
+
+fn verify_extension_reentry(root: &Path, binary: &Path) {
+    let original = [
+        ".onlyalpha-factor-research-owner-profile.json",
+        ".onlyalpha-strategy-research-owner-extension-v1.json",
+        ".onlyalpha-semantic-store.json",
+        "strategy/qualification-policies/experimental-backtest/1/manifest.json",
+        "strategy/qualification-policies/experimental-sim/1/manifest.json",
+    ];
+    let snapshot = |name: &str| {
+        let path = root.join(name);
+        (fs::metadata(&path).unwrap().ino(), fs::read(path).unwrap())
+    };
+    let previous = original.map(snapshot);
+    let deployed = deployment(binary, MANUAL_EXTENSION).unwrap();
+    assert_eq!(
+        deployed["owner_extension"],
+        "ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V2"
+    );
+    let manual = [MANUAL_MARKER, MANUAL_POLICY].map(snapshot);
+    let marker = record(&root.join(MANUAL_MARKER));
+    let policy = record(&root.join(MANUAL_POLICY));
+    assert_eq!(
+        marker["semantic_store_id"],
+        required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID")
+    );
+    assert_eq!(marker["policy_fingerprint"], policy["policy_fingerprint"]);
+    assert_eq!(
+        marker["v1_extension_fingerprint"],
+        record(&root.join(original[1]))["extension_fingerprint"]
+    );
+    assert_eq!(policy["policy_id"], "manual-backtest");
+    assert_eq!(
+        policy["criteria"],
+        json!([{"criterion_id":"execution-validation-passed",
+        "evidence_kind":"STRATEGY_VALIDATION","metric":"strategy.execution_validation_passed",
+        "comparison":"EQ","threshold":"1"}])
+    );
+    assert_eq!(deployment(binary, MANUAL_EXTENSION).unwrap(), deployed);
+    deployment(binary, &["runtime-generation", "extend-strategy-research"]).unwrap();
+    assert_eq!(original.map(snapshot), previous);
+    assert_eq!([MANUAL_MARKER, MANUAL_POLICY].map(snapshot), manual);
 }
 
 pub(super) async fn rechecks_original_decision() {
@@ -254,10 +915,7 @@ async fn rejects_missing_or_legacy_qualification(operator: &mut Operator, reques
         .remove("extension_fingerprint")
         .unwrap();
     legacy["file_source_extensions"][0]["enumeration_contract_version"] = json!(1);
-    let hash: String = Sha256::digest(encode_record(&legacy, 16_384).unwrap())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = super::sha256(&encode_record(&legacy, 16_384).unwrap());
     legacy["extension_fingerprint"] = json!(hash);
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -289,6 +947,19 @@ struct QualificationRestore {
     marker: PathBuf,
     backup: PathBuf,
     pending: bool,
+}
+
+pub(super) fn hide_manual_policy() -> impl Drop {
+    let root = PathBuf::from(required("ONLYALPHA_SEMANTIC_STORE_ROOT"));
+    let marker = root.join("research").join(MANUAL_POLICY);
+    let backup = root.join(format!(".original-policy-{}", unique_command().as_str()));
+    assert!(!backup.exists());
+    fs::rename(&marker, &backup).unwrap();
+    QualificationRestore {
+        marker,
+        backup,
+        pending: true,
+    }
 }
 
 impl Drop for QualificationRestore {
@@ -386,6 +1057,13 @@ pub(super) async fn rejects_identity_conflicts() {
         .unwrap();
     let receipt = writer.call("admit_research", &request).await.unwrap();
 
+    let mut wrong_body = request.clone();
+    wrong_body["sampling"]["seed"] = json!("b3".repeat(32));
+    let mismatch = writer
+        .call("admit_research", &wrong_body)
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch["code"], "CONFLICT");
     let mut wrong_body = request.clone();
     wrong_body["forecast_bars"] = json!(2);
     let mismatch = writer

@@ -28,7 +28,9 @@
 
 economic_through_ns 是有符号经济时间的封闭前缀，与本次已观察的最大事件时间分开。查询可以同时携带较新的已知事实，不能因此声称同刻不会再有事实；旧缺字段 Discovery 编码保持。RuntimeReader::order_view 的 CANCEL 读回仍返回原 SUBMIT 的 OrderView；ready_intent 对取消命令的完整 pending 请求、reason、metadata 和派发资格校验不因只读查询而放宽。
 
-[`Broker::observed`](src/protocol.rs) 从原 Journal 返回已派发命令对应的原观察及日志关联，不能由 Fact::decode 产生。economic_prefix 只读取实际 Discovery 的 economic_through_ns；Discovery.as_of 仍是供应商序列。实际 producer 可用 with_economic_through 声明经济时间完整前缀；旧记录缺字段时保持原编码和身份，无法证明 Funding 边界完整。
+[`Broker::observed`](src/protocol.rs) 按事实身份查回 Journal 中首次观察的原文、序号、哈希和同一订单先前派发的 `SUBMIT` 命令。首次观察早于派发时，事后派发或重复回报都不能补成有效关联。原观察缺失返回 `BROKER_ORIGINAL_OBSERVATION_MISSING`，缺少先行派发返回 `BROKER_ORIGINAL_DISPATCH_MISSING`，事实冲突返回 `BROKER_FACT_CONFLICT`。同一订单出现第二次 `SUBMIT` 派发时拒绝建立歧义关联。恢复时从原 Journal 重建索引，单独解码 `Fact` 无法证明派发和观察顺序。
+
+`economic_prefix` 只读取实际 Discovery 的 `economic_through_ns`。`Discovery.as_of` 仍是供应商序列。生产方可用 `with_economic_through` 声明经济时间完整前缀。旧记录缺字段时保持原编码和身份，无法证明 Funding 边界完整。
 
 [`Broker::terminal_closure`](src/protocol.rs) 读取同一原派发和场所订单的撤销、过期、拒绝或报价币成交完毕回报。只有可用的场所累计基础币成交和报价币金额与逐笔原成交合计相符，才返回终态引用及所涉成交原文摘要。场所拒绝需显式报告双零累计且没有原成交，允许场所尚未分配订单号。累计不足仍需补证，时点、作用域或累计冲突返回错误。Runtime 需核对所有所涉成交已经应用才可释放余量。[`Broker::spot_trade_fees`](src/protocol.rs) 查询原成交内嵌的费币明细，或者匹配同场所订单与原成交身份的后续费用证据，空明细证明零费，缺证保留待处理成交。
 
@@ -38,7 +40,7 @@ economic_through_ns 是有符号经济时间的封闭前缀，与本次已观察
 
 [`Broker::conflict_records`](src/protocol.rs) 提供包含冲突原始回报的 Journal 记录。协议冲突阻止账户范围内的新派发风险，原有受影响订单由 `has_order_conflict` 查询，其他订单仍可读取已验证的原观察。
 
-`BrokerCommand`、`Fact` 和 `Scope` 解码规范记录。[`Scope::backtest`](src/model.rs) 接收类型化的引擎、Runtime、Gateway 和账户标识，以及代际 SHA-256，生成经过同一协议校验的回测作用域。`Broker::recover` 从 Journal 重建协议状态，`dispatch`、`ingest`、`acknowledge`、`reconcile`、`resolve` 推进原命令。`TradingPort`、`RuntimeReader`、`Journal` 及查询端口由调用方实现。
+`BrokerCommand`、`Fact` 和 `Scope` 解码规范记录。[`BrokerCommand::same_request_id`](src/model.rs) 借用两条已解码命令比较完整请求标识。协议和模拟券商各自检查作用域、命令重交及订单关系。[`Scope::backtest`](src/model.rs) 接收类型化的引擎、Runtime、Gateway 和账户标识，以及代际 SHA-256，生成经过同一协议校验的回测作用域。`Broker::recover` 从 Journal 重建协议状态，`dispatch`、`ingest`、`acknowledge`、`reconcile`、`resolve` 推进原命令。`TradingPort`、`RuntimeReader`、`Journal` 及查询端口由调用方实现。
 
 `begin_external_dispatch` 在原 INTENT 上追加冻结 WASM 安装关系，并为本次已确认的 DISPATCHED 返回可消费一次的资格。`consume_external_dispatch` 重读原派发、当前 Broker 健康与 Runtime 资格。`recover_external_dispatch` 返回原观察和状态，供核验结果和对账使用。`journal_prefix` 与 `commands_at` 从同一个已验证 Journal 取得原前缀和派发关联。`venue_order_at` 按同一前缀返回规范事实首次确立的场所单号。调用方按操作预算限制原命令数量，超限时整次查询失败。恢复时，`acknowledged_observation_suffix` 核对原前缀和后续日志，仅返回已确认 ACK 对应的首次观察及其原应用凭据。发现新命令、冲突或待处理事实时返回错误。`discovery_facts_at` 读取同一前缀下指定原命令已确认的发现事实，核对重复身份与正文摘要。[命令状态机](src/protocol.rs) · [派发端口](src/ports.rs)
 
@@ -62,6 +64,10 @@ pub use protocol::*;
 
 有限回测可用 [`MemoryBroker::checkpoint_record` 和 `MemoryBrokerReplay`](src/finite.rs) 保留待确认的原日志与摘要。恢复按原序校验记录头和回执，确认过的经济应用由 Runtime 重放提供。日志中发生身份冲突时保留原观察及冲突正文，受影响订单的终态闭合继续待对账。
 
+[下一开盘模拟协议](src/finite.rs)按冻结来源绑定识别整笔成交。历史日志不消耗未决容量，按原序受检计量和恢复。其他来源的显式预算仍适用。[来源原件写入器](src/source_recovery.rs)按版本 3 输出绑定、应用顺序与步骤，分块不改变协议链头或原始摘要。
+
+协议候选共享命令表和不可变索引页。新增命令或变更命令状态时才复制命令表。派发序号、首次观察、场所订单双向关联、成交标识和首次成交应用回执均从完整日志重建。重复观察沿用首次原文和序号，对账时重复确认须对应同一事务和负载摘要。重放历史 ACK 时须逐项匹配原回执，包括应用状态。有限回测在记录与容量校验通过后安装候选，持久化路径仍须从原 Journal 读回并核对追加结果。索引不写入检查点。
+
 WASM 派发在发送前用 `check_external_dispatch` 在临界区外回放原 Journal，再由 `consume_external_dispatch` 在授权边界内比较持久拥有者的当前精确前缀并消费一次性资格。`Journal::matches_current_head` 需要与提交推进共用串行顺序，并提供有界的当前头检查。带外部证据的 `INGRESS`、`DISCOVERY` 和 `RESOLVE` 在原 Journal 内绑定原始观察的安装身份、序号和摘要，宿主恢复时重查观察存储。[Broker 协议](src/protocol.rs)
 
 CommandState 表达命令状态；日志端口是可信持久化边界。未知提交结果保留原命令继续查询及对账，不能盲目重发；摘要仅证明完整性，不授予权限。
@@ -72,10 +78,10 @@ CommandState 表达命令状态；日志端口是可信持久化边界。未知�
 
 现有示例：[`identity`](examples/identity.rs)、[`restart`](examples/restart.rs)；可在仓库根目录用 `cargo run -p onlyalpha-broker --example <示例名>` 运行。
 
-在仓库根目录执行：
+执行组包含[原观察归属、冲突和待处理回报的重放用例](src/tests/finite_replay.rs)。在仓库根目录可运行以下命令。
 
 ```sh
-cargo test -p onlyalpha-broker
+python3 scripts/unit_tests.py --trading-golden execution
 cargo doc -p onlyalpha-broker --no-deps
 ```
 

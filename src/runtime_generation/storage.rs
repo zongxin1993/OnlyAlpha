@@ -27,9 +27,76 @@ impl Access {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Directory(ProtectedDirectory);
 
+/// Keep the verified inode alive while its contents are checked outside the
+/// control transaction. A later path replacement or write invalidates the pin.
+pub(super) struct PinnedFile {
+    directory: ProtectedDirectory,
+    name: String,
+    file: File,
+    before: Stat,
+    read_only: bool,
+}
+
+impl PinnedFile {
+    pub(super) fn verify(&self) -> Result<()> {
+        self.directory.verify_file(&self.name, &self.file)?;
+        if self.read_only {
+            require_read_only(&self.directory)?;
+            require_read_only(&self.file)?;
+        }
+        let now = fs::fstat(&self.file)?;
+        if !same_stat(&self.before, &now) || self.before.st_mode != now.st_mode {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+}
+
+fn require_read_only(fd: &impl AsFd) -> Result<()> {
+    if fs::fstatvfs(fd)?
+        .f_flag
+        .contains(fs::StatVfsMountFlags::RDONLY)
+    {
+        Ok(())
+    } else {
+        Err(Error::UnprovenBuild)
+    }
+}
+
 impl Directory {
+    /// 部署输入同时要求目录和文件所在挂载只读，0400 本身不能阻止属主替换文件。
+    pub(super) fn deployed_record(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<(Vec<u8>, PinnedFile)> {
+        self.require_private()?;
+        let mut pin = self.pin(name, Access::Record)?;
+        pin.read_only = true;
+        pin.verify()?;
+        let bytes = read_bounded(&mut pin.file, limit)?;
+        pin.verify()?;
+        Ok((bytes, pin))
+    }
+
+    pub(super) fn pin(&self, name: &str, access: Access) -> Result<PinnedFile> {
+        let file = self.0.open_file(name)?;
+        let before = fs::fstat(&file)?;
+        if before.st_mode & 0o777 != access.mode() {
+            return Err(Error::Corrupt);
+        }
+        Ok(PinnedFile {
+            directory: self.0.clone(),
+            name: name.into(),
+            file,
+            before,
+            read_only: false,
+        })
+    }
+
     pub(super) fn open(path: &Path) -> Result<Self> {
         Ok(Self(ProtectedDirectory::open_root(path)?))
     }
@@ -116,6 +183,14 @@ impl Directory {
     }
 
     pub(super) fn record_names(&self) -> Result<Vec<String>> {
+        self.names(true)
+    }
+
+    pub(super) fn deployed_names(&self) -> Result<Vec<String>> {
+        self.names(false)
+    }
+
+    fn names(&self, allow_staging: bool) -> Result<Vec<String>> {
         self.0.verify()?;
         let mut names = Vec::new();
         let mut seen = 0;
@@ -130,9 +205,10 @@ impl Directory {
                 return Err(Error::Limit);
             }
             let name = std::str::from_utf8(raw).map_err(|_| Error::Corrupt)?;
-            if name
-                .strip_prefix(".generation-stage-")
-                .is_some_and(|suffix| suffix.len() == 32 && super::lower_hex(suffix))
+            if allow_staging
+                && name
+                    .strip_prefix(".generation-stage-")
+                    .is_some_and(|suffix| suffix.len() == 32 && super::lower_hex(suffix))
             {
                 continue;
             }

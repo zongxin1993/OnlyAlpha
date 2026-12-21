@@ -249,11 +249,6 @@ impl FiniteSessionOwner {
                 let evidence = self
                     .policy
                     .fill(&snapshot, &current.price, &quantity, &ctx)?;
-                self.model.verify_notional(
-                    &current.price,
-                    &quantity,
-                    &evidence["gross_notional"],
-                )?;
                 let n = self.session.sequence() + 1;
                 let payload = self.model.fill_payload(
                     &current.opening,
@@ -361,13 +356,13 @@ impl EconomicOwner for FiniteSessionOwner {
         &self.scope
     }
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
-        let book = self.session.position_order_view()?;
-        require_no_active_orders(&book)?;
+        let book = self.session.current_exposure_book()?;
+        require_no_active_orders(book)?;
         account_at(
             &self.model.cluster,
             at,
             &self.session.account_snapshot()?,
-            &book,
+            book,
         )
     }
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission> {
@@ -388,14 +383,14 @@ impl EconomicOwner for FiniteSessionOwner {
         {
             return Err(error("FINITE_INTENT_MISMATCH"));
         }
-        let book = self.session.position_order_view()?;
-        require_no_active_orders(&book)?;
+        let book = self.session.current_exposure_book()?;
+        require_no_active_orders(book)?;
         check_open_position(
             &account_at(
                 &self.model.cluster,
                 at,
                 &self.session.account_snapshot()?,
-                &book,
+                book,
             )?,
             intent.instrument(),
             intent.side().as_str(),
@@ -412,28 +407,18 @@ impl EconomicOwner for FiniteSessionOwner {
                 .ok_or_else(|| error("FINITE_OPEN_TIME"))?,
         )?;
         let admission = self.policy.admission(&preview, &price, &ctx)?;
-        let proof = &admission["market_provenance"];
-        if admission["schema_version"] != 1
-            || proof["kind"] != "MODEL_RULE_DECISION"
-            || proof["reference_policy"] != "MODEL_NEXT_OPEN"
-            || proof["venue_acceptance_proven"] != false
-        {
-            return Err(error("MODEL_ADMISSION_PROOF"));
-        }
+        let rejection = self
+            .model
+            .market_rejection(&price, &quantity, &ctx, &admission)?;
         let mut output = json!({"schema_version":1,"signal":signal,"opening":opening.record(),"execution_price":price.to_record(),"admission":admission});
         let mut command = None;
-        match (admission["accepted"].as_bool(), proof["verdict"].as_str()) {
-            (Some(false), Some("MODEL_REJECT"))
-                if admission["reason"].as_str().is_some_and(|s| !s.is_empty()) =>
-            {
+        match rejection {
+            Some(reason) => {
                 output["status"] = json!("REJECTED");
-                output["reason"] = admission["reason"].clone();
+                output["reason"] = json!(reason);
                 self.result = Some(output);
             }
-            (Some(true), Some("MODEL_ACCEPT")) => {
-                self.model.verify_settlement_policy(&admission)?;
-                self.model
-                    .verify_notional(&price, &quantity, &admission["notional"])?;
+            None => {
                 let order = preview["order_id"]["value"]
                     .as_str()
                     .ok_or_else(|| error("FINITE_ORDER_ID"))?;
@@ -476,7 +461,6 @@ impl EconomicOwner for FiniteSessionOwner {
                     });
                 }
             }
-            _ => return Err(error("MODEL_ADMISSION_PROOF")),
         }
         self.prepared = None;
         Ok(Admission {

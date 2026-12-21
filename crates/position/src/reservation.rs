@@ -44,7 +44,7 @@ impl Manager {
                 version: 1,
             };
             let details = reservation.record();
-            self.state.reservations.insert(order, reservation);
+            self.state.reservations.insert(reservation)?;
             return Ok((Status::Applied, details));
         }
         let fields = if op == "STAGE" {
@@ -59,7 +59,8 @@ impl Manager {
             .state
             .reservations
             .get_mut(&order)
-            .ok_or_else(|| err("POSITION_RESERVATION_REQUIRED"))?;
+            .ok_or_else(|| err("POSITION_RESERVATION_REQUIRED"))?
+            .edit();
         if reservation.cluster != cluster {
             return Err(err("POSITION_RESERVATION_OWNER"));
         }
@@ -99,7 +100,7 @@ impl Manager {
                 reservation.state = "RELEASED".into();
             }
         }
-        reservation.version += 1;
+        reservation.version = next_version(reservation.version)?;
         Ok((Status::Applied, json!({"reservation":reservation.record()})))
     }
 }

@@ -79,7 +79,8 @@ impl Default for ResourceBudget {
 }
 
 impl ResourceBudget {
-    pub(crate) fn to_record(self) -> Value {
+    /// Preserve every budget field for replay without assuming any future defaults.
+    pub fn to_record(self) -> Value {
         let Self {
             max_memory_bytes,
             max_table_elements,
@@ -108,7 +109,8 @@ impl ResourceBudget {
         })
     }
 
-    pub(crate) fn from_record(record: &Value) -> Result<Self> {
+    /// Recover a complete budget and reject missing, extra or out-of-bounds values.
+    pub fn from_record(record: &Value) -> Result<Self> {
         let number = |key: &str| {
             record[key].as_u64().ok_or_else(|| {
                 Error::InvalidBudget(format!("expected an unsigned integer for {key}"))

@@ -5,12 +5,12 @@ use onlyalpha_json::json;
 
 use super::{factor_confirmation::publish_test_factor, subject, unique_command};
 
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
 mod second_artifact;
 
 #[tokio::test]
 async fn storage_factor_build_certifies_exact_parameters_and_reads_ready() {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
     if let Some(original) = second_artifact::original_publication() {
         second_artifact::certify(original).await;
         return;
@@ -115,7 +115,7 @@ async fn storage_factor_build_certifies_exact_parameters_and_reads_ready() {
         four_ready
     );
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "linux")]
     {
         second_artifact::run(&factor, &default_ready).await;
         assert_eq!(

@@ -14,7 +14,7 @@
 
 `parse_value` 复用严格解析，直接返回有界 JSON 值，适合调用方已保留原始响应的入口。`Document::raw_object_fields` 提供直接对象成员的 Serde 原始值借用，用于接入仍使用 `RawValue` 的已类型化接口。只保留数字字面量的读取入口可以仅用数值文本字节限额约束指数，Schema 目录编译和实例校验须指定指数绝对值上限，以约束后续算术。
 
-`parse_with_work_limit` 和 `parse_value_with_work_limit` 另设累计扫描预算，计入整份输入以及每个被访问节点的原字节数。`raw_object_fields` 也可直接读取已有 `RawValue` 的对象成员，保留字面量并拒绝重复的直接键。整个输入的结构和重复键由严格解析入口校验。
+`parse_with_work_limit` 和 `parse_value_with_work_limit` 另设累计扫描预算，计入整份输入以及每个被访问节点的原字节数。长数组按原顺序逐个解码子项，保留完整返回值，避免同时保留所有元素的原文引用表。`raw_object_fields` 也可直接读取已有 `RawValue` 的对象成员，保留字面量并拒绝重复的直接键。整个输入的结构和重复键由严格解析入口校验。
 
 入口为 [src/lib.rs](src/lib.rs)。`parse` 接收原始字节与 `JsonLimits`，返回不可变 `Document`。`raw()` 保留原文，`value()` 返回只读值，`object_fields()` 返回对象直接成员的原始字面量。重复键按解码后的名字比较，所有嵌套对象均检查。需要检查原始数字词法时，直接读取原文或成员字面量。
 
@@ -27,6 +27,8 @@
 `compact_bytes`、`compact_text`、`compact_array` 和 `compact_without_root_member` 为已由所属模块校验的记录提供现有规范编码。身份摘要由调用方计算。`measure` 在显式字节预算内计量可序列化值，`compact_len` 计算已有记录的紧凑长度，两者均不保留输出缓冲。
 
 `validate_record` 核对持久化记录的精确数字和容器深度，拒绝会在原记录读回规则中被重解释的标记对象。`encode_record` 在该校验和字节预算下生成编码。`parse_record` 严格读取同类记录，原文比较和摘要由所属边界负责。一般 JSON 文档使用 `parse` 或 `parse_value`，其中对象成员保持普通数据语义。
+
+[`encode_record_at` 和 `encode_string_map_at`](src/encode.rs) 按片段在完整记录中的实际深度校验，根深度为 0，最多嵌套 127 层容器。前者接收 `Value`，后者逐项借用字符串键值对，要求键按原字符串严格升序且唯一。两者均拒绝保留标记作为对象首键，遵守 `JsonLimits` 的编码限制，返回与 `encode` 相同的紧凑字节和片段实际节点数。对象自身和每个值各计一个节点，键只计入成员数和编码字节。调用方负责累计所有片段与外层结构的用量，并核对整份记录的预算。
 
 宿主 `SchemaCatalog::compile` 接收显式 `SchemaResource` 集合和 `SchemaLimits`，预编译固定目录。`validate` 只检查已有值的当前结构；`parse_and_validate` 先严格解析，再按调用方指定的精确 ID 校验。对象 schema 声明 Draft 2020-12；不自动下载缺失引用，不使用 latest，不填 default，不强制转换类型。已解析值的校验不能追溯此前被丢弃的重复键。
 

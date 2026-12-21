@@ -160,7 +160,10 @@ pub(crate) struct Profile {
     pub instruments: BTreeSet<String>,
     pub rules: Vec<Rule>,
 }
-pub(crate) fn config(v: &Value) -> Result<(u8, BTreeMap<String, Profile>), Error> {
+pub(crate) fn config(
+    v: &Value,
+    finite_cash: bool,
+) -> Result<(u8, BTreeMap<String, Profile>), Error> {
     let r = row(
         v,
         &[
@@ -184,24 +187,33 @@ pub(crate) fn config(v: &Value) -> Result<(u8, BTreeMap<String, Profile>), Error
     if currency.to_record() != r["currency"] {
         return Err(err("RISK_CURRENCY_NONCANONICAL"));
     }
-    let limits = row(
-        &r["admission_limits"],
-        &[
-            "commands",
-            "journal_bytes",
-            "checkpoint_bytes",
-            "reservations",
-        ],
-    )?;
-    for (field, maximum) in [
-        ("commands", MAX_COMMANDS as u64),
-        ("reservations", 1024),
-        ("journal_bytes", 8 * 1024 * 1024),
-        ("checkpoint_bytes", MAX_CHECKPOINT as u64),
-    ] {
-        let value = uint(&limits[field])?;
-        if value == 0 || value > maximum {
+    if finite_cash {
+        if r["runtime_kind"] != "BACKTEST"
+            || r["admission_limits"] != json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"})
+            || r["clusters"].as_object().map(|m| m.len()) != Some(1)
+        {
             return Err(err("RISK_ADMISSION_LIMIT_INVALID"));
+        }
+    } else {
+        let limits = row(
+            &r["admission_limits"],
+            &[
+                "commands",
+                "journal_bytes",
+                "checkpoint_bytes",
+                "reservations",
+            ],
+        )?;
+        for (field, maximum) in [
+            ("commands", MAX_COMMANDS as u64),
+            ("reservations", 1024),
+            ("journal_bytes", 8 * 1024 * 1024),
+            ("checkpoint_bytes", MAX_CHECKPOINT as u64),
+        ] {
+            let value = uint(&limits[field])?;
+            if value == 0 || value > maximum {
+                return Err(err("RISK_ADMISSION_LIMIT_INVALID"));
+            }
         }
     }
     let p = currency.precision();

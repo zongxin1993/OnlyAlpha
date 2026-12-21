@@ -77,23 +77,27 @@ fn submit(id: &str, side: &str, instrument: &OnlyInstrumentId) -> BrokerCommand 
     BrokerCommand::decode(&json!({"schema_version":1,"scope":scope("BACKTEST").record(),"operation":"SUBMIT","command_id":id,"order":format!("order-{id}"),"client":format!("client-{id}"),"request":request})).unwrap()
 }
 
+fn limit_open(id: &str, side: &str, bar: &OnlyBar, quantity: &str) -> BrokerCommand {
+    let mut command = submit(id, "BUY", bar.instrument_id()).record();
+    let request = &mut command["request"];
+    request["quantity"]["value"] = json!(quantity);
+    request["order_type"] = json!("LIMIT");
+    request["price"] = bar.open().to_record();
+    if side == "SHORT" {
+        request["side"] = json!("SELL");
+        request["execution_intent"]["side"] = json!("SELL");
+        request["execution_intent"]["position_side"] = json!("SHORT");
+    }
+    BrokerCommand::decode(&command).unwrap()
+}
+
 #[test]
 fn linear_perpetual_open_matches_when_cash_is_below_contract_notional() {
     let cfg = json!({"matching": {"type": "NEXT_BAR_LINEAR_PERPETUAL"}});
     let regular = json!({});
     let bar = bar(30, "10.00");
     for side in ["LONG", "SHORT"] {
-        let mut command = submit("open", "BUY", bar.instrument_id()).record();
-        let request = &mut command["request"];
-        request["quantity"]["value"] = json!("200");
-        request["order_type"] = json!("LIMIT");
-        request["price"] = bar.open().to_record();
-        if side == "SHORT" {
-            request["side"] = json!("SELL");
-            request["execution_intent"]["side"] = json!("SELL");
-            request["execution_intent"]["position_side"] = json!("SHORT");
-        }
-        let command = BrokerCommand::decode(&command).unwrap();
+        let command = limit_open("open", side, &bar, "200");
         let mut simulated = venue(&cfg);
         assert_eq!(
             simulated.dispatch(&command).unwrap(),
@@ -128,6 +132,111 @@ fn linear_perpetual_open_matches_when_cash_is_below_contract_notional() {
             cash_venue.on_bar(1, &bar).unwrap();
             assert_eq!(cash_venue.checkpoint()["facts"][0]["kind"], "REJECTED");
         }
+    }
+}
+
+#[test]
+fn netting_distinguishes_active_orders_from_positions_after_a_full_fill() {
+    let cfg = json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL","maximum_fill_quantity":"2"}});
+    let first = bar(30, "10.00");
+    for (side, opposite) in [("LONG", "SHORT"), ("SHORT", "LONG")] {
+        let mut simulated = venue(&cfg);
+        simulated.advance(start(&first)).unwrap();
+        let original = limit_open("original", side, &first, "4");
+        assert_eq!(
+            simulated.dispatch(&original).unwrap(),
+            DispatchResult::Received
+        );
+        simulated.advance(simulated.now()).unwrap();
+
+        let check = |owner: &mut VirtualBroker, status: &str, filled: &str, reason: &str| {
+            let before = owner.state.orders[0].record();
+            assert_eq!(before["status"], status);
+            assert_eq!(before["filled"], filled);
+            let order = limit_open(&format!("against-{status}"), opposite, &first, "4");
+            let next = owner.state.facts.len();
+            assert_eq!(owner.dispatch(&order).unwrap(), DispatchResult::Received);
+            owner.advance(owner.now()).unwrap();
+            assert_eq!(owner.state.orders[0].record(), before);
+            assert_eq!(owner.state.facts.len(), next + 1);
+            let rejected = owner.state.facts[next].record();
+            assert_eq!(rejected["kind"], "REJECTED");
+            assert_eq!(rejected["causation"], order.id());
+            assert_eq!(
+                rejected["payload"],
+                json!({"order":order.order(),"venue":null,"reason":json!(reason).to_string(),
+                       "filled":"0","filled_quote":"0"})
+            );
+            assert_eq!(
+                owner.state.orders.last().unwrap().record()["detail"],
+                reason
+            );
+        };
+        check(&mut simulated, "ACCEPTED", "0", "NETTING_POSITION_CONFLICT");
+        simulated.on_bar(1, &first).unwrap();
+        check(
+            &mut simulated,
+            "PARTIALLY_FILLED",
+            "2",
+            "NETTING_POSITION_CONFLICT",
+        );
+        simulated.on_bar(2, &bar(31, "10.00")).unwrap();
+        // 全成订单退出活动检查，实际持仓仍阻止反向开仓。
+        check(&mut simulated, "FILLED", "4", "INSUFFICIENT_VENUE_CAPACITY");
+    }
+}
+
+#[test]
+fn netting_checks_active_orders_past_terminal_orders_by_instrument_and_side() {
+    let cfg = json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL"},
+        "simulation":{"submissions":[{"submission_index":1,"action":"ACCEPT_THEN_EXPIRE"}]}});
+    let first = bar(30, "10.00");
+    let pending = limit_open("pending", "SHORT", &first, "4");
+    let cancel = BrokerCommand::decode(&json!({
+        "schema_version":1,"scope":scope("BACKTEST").record(),"operation":"CANCEL","command_id":"cancel",
+        "order":pending.order(),"client":pending.client(),
+        "request":{"schema_version":1,"request_id":{"schema_version":1,"value":"cancel-request"},
+                   "order_id":{"schema_version":1,"value":pending.order()},"reason":"user","metadata":{}}
+    })).unwrap();
+    let mut other = limit_open("other", "SHORT", &first, "4").record();
+    other["request"]["instrument_id"]["symbol"]["value"] = json!("B");
+    let mut simulated = venue(&cfg);
+    simulated.advance(start(&first)).unwrap();
+    // 同刻按派发顺序受理，后续尚未受理的订单不能阻止前一笔。
+    for command in [
+        limit_open("expired", "SHORT", &first, "4"),
+        pending,
+        cancel,
+        limit_open("long", "LONG", &first, "4"),
+        limit_open("opposite", "SHORT", &first, "4"),
+        limit_open("same", "LONG", &first, "4"),
+        BrokerCommand::decode(&other).unwrap(),
+    ] {
+        assert_eq!(
+            simulated.dispatch(&command).unwrap(),
+            DispatchResult::Received
+        );
+    }
+    simulated.advance(simulated.now()).unwrap();
+    let cut = simulated.checkpoint();
+    assert_eq!(cut["orders"][0]["status"], "EXPIRED");
+    assert_eq!(cut["orders"][1]["status"], "CANCELLED");
+    assert_eq!(cut["orders"][3]["detail"], "NETTING_POSITION_CONFLICT");
+    let facts = cut["facts"].as_array().unwrap();
+    let expected = [
+        ("ACCEPTED", "expired"),
+        ("EXPIRED", "expired"),
+        ("ACCEPTED", "pending"),
+        ("CANCELLED", "cancel"),
+        ("ACCEPTED", "long"),
+        ("REJECTED", "opposite"),
+        ("ACCEPTED", "same"),
+        ("ACCEPTED", "other"),
+    ];
+    assert_eq!(facts.len(), expected.len());
+    for (fact, (kind, command)) in facts.iter().zip(expected) {
+        assert_eq!(fact["kind"], kind);
+        assert_eq!(fact["causation"], command);
     }
 }
 
@@ -258,6 +367,59 @@ fn next_open_fills_each_side_in_full_at_the_open_and_replays_the_original_facts(
 }
 
 #[test]
+fn next_open_keeps_request_identity_for_filled_and_rejected_commands() {
+    let cfg = matching();
+    let mut venue = venue(&cfg);
+    let bar = bar(30, "10.00");
+    let filled = submit("first", "BUY", bar.instrument_id());
+    let rejected = submit("second", "BUY", bar.instrument_id());
+    venue
+        .on_open(1, start(&bar), bar.instrument_id(), bar.open())
+        .unwrap();
+    assert_eq!(venue.dispatch(&filled).unwrap(), DispatchResult::Received);
+    assert_eq!(venue.dispatch(&rejected).unwrap(), DispatchResult::Rejected);
+    venue.on_bar(1, &bar).unwrap();
+    let cut = venue.checkpoint();
+    let mut restored = VirtualBroker::restore(
+        scope("BACKTEST"),
+        &"b".repeat(64),
+        cash(),
+        &cfg,
+        &cut,
+        &digest(&cut),
+    )
+    .unwrap();
+    for owner in [&mut venue, &mut restored] {
+        for (old, outcome) in [
+            (&filled, DispatchResult::Received),
+            (&rejected, DispatchResult::Rejected),
+        ] {
+            assert_eq!(owner.dispatch(old).unwrap(), outcome);
+            let mut changed = old.record();
+            changed["command_id"] = json!("different");
+            // 请求与订单同时冲突时，仍先裁决同一条原命令的请求身份。
+            for distinct_order in [false, true] {
+                if distinct_order {
+                    changed["order"] = json!("order-third");
+                    changed["client"] = json!("client-third");
+                }
+                assert_eq!(
+                    owner.dispatch(&BrokerCommand::decode(&changed).unwrap()),
+                    Err(Error::new("VIRTUAL_REQUEST_CONFLICT"))
+                );
+            }
+            changed["request"]["request_id"]["value"] = json!("third");
+            changed["order"] = json!(old.order());
+            assert_eq!(
+                owner.dispatch(&BrokerCommand::decode(&changed).unwrap()),
+                Err(Error::new("VIRTUAL_ORDER_CONFLICT"))
+            );
+            assert_eq!(owner.checkpoint(), cut);
+        }
+    }
+}
+
+#[test]
 fn finite_source_records_each_open_and_close_once_even_after_redelivery() {
     let mut actor = actor();
     let bar = bar(30, "10.00");
@@ -275,6 +437,7 @@ fn finite_source_records_each_open_and_close_once_even_after_redelivery() {
         .unwrap();
     actor.on_bar(1, &bar).unwrap();
     assert_eq!(actor.now(), closed_at);
+    let charged = actor.source_bytes_for_test();
     let completed = actor.finish().unwrap();
     let trace = completed.source_trace();
     assert_eq!(trace.len(), 2);
@@ -287,6 +450,54 @@ fn finite_source_records_each_open_and_close_once_even_after_redelivery() {
         trace[1].record()["action"],
         json!({"kind":"BAR_REFERENCE","sequence":1,"content":digest(&bar.to_record())})
     );
+    // 同一输入重交不再计费。闭合步同时计入完整原柱和只含引用的轨迹记录。
+    let open = json!([
+        "OPEN",
+        1,
+        at,
+        bar.instrument_id().to_record(),
+        bar.open().to_record()
+    ]);
+    let close = json!(["BAR", 1, bar.to_record()]);
+    let expected = [open, close, trace[0].record(), trace[1].record()]
+        .iter()
+        .map(onlyalpha_json::compact_len)
+        .sum::<usize>();
+    assert_eq!(charged, expected);
+}
+
+#[test]
+fn finite_source_budget_checks_input_and_trace_bytes_at_the_limit_and_overflow() {
+    use crate::memory::charged_source_bytes;
+
+    let mut actor = actor();
+    actor.advance(1).unwrap();
+    let charged = actor.source_bytes_for_test();
+    let completed = actor.finish().unwrap();
+    let input = json!(["CLOCK", 1]);
+    let trace = completed.source_trace()[0].record();
+    let input_bytes = serde_json::to_vec(&input).unwrap().len();
+    let trace_bytes = serde_json::to_vec(&trace).unwrap().len();
+    assert_eq!(charged, input_bytes + trace_bytes);
+
+    // 用真实步骤的两份记录分别抵达边界，只给计量函数传入前缀长度，避免构造 128 MiB 历史。
+    let limit = 128 << 20;
+    for total in [limit - 1, limit, limit + 1] {
+        for (record, bytes) in [(&input, input_bytes), (&trace, trace_bytes)] {
+            assert_eq!(
+                charged_source_bytes(total - bytes, record, true).unwrap(),
+                total
+            );
+            assert_eq!(
+                charged_source_bytes(total - bytes, record, false).is_ok(),
+                total <= limit
+            );
+            assert_eq!(
+                charged_source_bytes(usize::MAX - bytes + 1, record, true),
+                Err(Error::new("VIRTUAL_SOURCE_OVERFLOW"))
+            );
+        }
+    }
 }
 
 #[test]

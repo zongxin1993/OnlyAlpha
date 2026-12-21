@@ -67,6 +67,68 @@ fn source_step(source: &mut SourceTimeline, input: Value, at: u64, born: Option<
 }
 
 #[test]
+fn source_trace_versions_preserve_canonical_bytes_and_digest() {
+    use crate::source_recovery::{
+        FiniteApplicationOrder, encode_funding_trace_with_application_order,
+        encode_spot_source_trace,
+    };
+
+    let binding = json!({"driver": "controlled"});
+    let head = "a".repeat(64);
+    let protocol = "b".repeat(64);
+    let configuration = "c".repeat(64);
+    let input_pin = "d".repeat(64);
+    let mut order = FiniteApplicationOrder::new(&configuration, &input_pin).unwrap();
+    order.push(1, "成交\"1", &head).unwrap();
+    // 只检验编码。原先对整个数组调用 json! 会规范化指数写法，模拟时钟的纳秒值仍需精确。
+    let mut steps = vec![
+        json!({"sequence": 1, "action": {"kind": "CLOCK"}, "born": []}),
+        json!({"sequence": 2, "action": {"kind": "DRAIN", "at": BOUNDARY}, "born": []}),
+    ];
+    steps[0]["action"]["at"] =
+        Value::Number(serde_json::Number::from_string_unchecked("1E1".into()));
+
+    for (version, anchors) in [(1, None), (2, Some(&order)), (3, None), (3, Some(&order))] {
+        let encode = |rows: Vec<Value>| {
+            let rows = rows.into_iter();
+            if version == 3 {
+                encode_spot_source_trace(&binding, &head, rows, anchors, &protocol)
+            } else {
+                encode_funding_trace_with_application_order(&binding, &head, rows, anchors)
+            }
+        };
+        let mut expected = json!({
+            "schema_version": version, "binding": binding, "head": head, "steps": steps
+        });
+        if version == 3 {
+            expected["protocol_head"] = json!(protocol);
+            expected["application_order"] = Value::Null;
+        }
+        if anchors.is_some() {
+            expected["application_order"] = json!({
+                "configuration": configuration, "input_pin": input_pin,
+                "anchors": [[1, "成交\"1", head]]
+            });
+        }
+        let (bytes, fingerprint) = encode(steps.clone()).unwrap();
+        assert_eq!(bytes, onlyalpha_json::compact_bytes(&expected));
+        assert_eq!(fingerprint, digest(&expected));
+        assert_eq!(
+            encode(vec![]).unwrap_err(),
+            err("BROKER_FUNDING_TRACE_MISSING")
+        );
+        assert_eq!(
+            encode(vec![json!({"$serde_json::private::Number": "12"})]).unwrap_err(),
+            err("BROKER_FUNDING_TRACE_ENCODING")
+        );
+    }
+    assert_eq!(
+        encode_spot_source_trace(&binding, &head, std::iter::empty(), None, "bad").unwrap_err(),
+        err("BROKER_DIGEST")
+    );
+}
+
+#[test]
 fn delayed_bar_and_terminal_drain_do_not_advance_the_economic_cutoff() {
     let (mut source, scope, binding) = timeline();
     let template: Vec<Value> = serde_json::from_str(include_str!(

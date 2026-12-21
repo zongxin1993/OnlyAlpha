@@ -1,4 +1,4 @@
-//! Reconstruct the original Fee and Domain values at the WIT/Runtime boundary.
+//! Reconstruct the original Fee and Domain values at the market-provider boundary.
 use super::{Result, checked, config_currency, currency_value, err, id, integer, money, text, wit};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -10,9 +10,137 @@ use onlyalpha_domain::{
     value::OnlyCurrency,
 };
 use onlyalpha_fee::Catalog;
+use onlyalpha_operators::algebra::Decimal;
 use serde_json::{Value, json};
 
-pub(super) fn catalog_record(value: &wit::FeeCatalog) -> Result<Value> {
+/// Retain the validated catalog and its exact scope for independent native
+/// evaluation of the guest's order-free quote, bind, estimate and assessment.
+pub(super) struct Fees {
+    pub catalog: Catalog,
+    subject: Value,
+}
+
+impl Fees {
+    pub fn new(
+        catalog: &wit::FeeCatalog,
+        config: &wit::SpotModelConfig,
+        venue: &str,
+    ) -> Result<Self> {
+        let catalog = catalog_from_wit(catalog)?;
+        let record = catalog.record();
+        let schedules = record["schedules"]
+            .as_array()
+            .ok_or_else(|| err("SPOT_FEE_SCHEDULE"))?;
+        let schedule = |namespace: &str| {
+            schedules
+                .iter()
+                .find(|s| s["namespace"] == namespace)
+                .filter(|s| s["rules"].as_array().is_some_and(|r| r.len() == 1))
+                .ok_or_else(|| err("SPOT_FEE_SCHEDULE"))
+        };
+        let market = schedule("MARKET")?;
+        let broker = schedule("BROKER")?;
+        let scope = &market["scope"];
+        let rate = checked(
+            config
+                .fee_rate
+                .parse::<onlyalpha_domain::numeric::OnlyDecimal>(),
+        )?
+        .to_bounded_plain_string(19, 18)
+        .ok_or_else(|| err("SPOT_FEE_RATE"))?;
+        if schedules.len() != 2
+            || scope["venue"] != venue
+            || scope["instrument_class"] != "CASH"
+            || scope["currency"] != config.currency.code
+            || record["broker_contract"]["account"] != config.account
+            || market["rules"][0]["terms"]
+                != json!([{"kind":"RATE","basis":"NOTIONAL","amount":rate}])
+            || broker["rules"][0]["terms"] != json!([{"kind":"FIXED","amount":"0"}])
+        {
+            return Err(err("SPOT_FEE_SCHEDULE"));
+        }
+        let subject = json!({
+            "engine":config.engine,"runtime":config.runtime,"account":config.account,
+            "broker":record["broker_contract"]["broker"],"gateway":config.gateway,
+            "generation":config.generation,"runtime_kind":"BACKTEST","cluster":config.cluster,
+            "revision":config.revision,"instrument":config.instrument,"market":scope["market"],
+            "venue":venue,"instrument_class":"CASH","currency":config_currency(&config.currency)?,
+            "side":"BUY","offset":"OPEN",
+        });
+        Ok(Self { catalog, subject })
+    }
+
+    pub fn quote(&self, context: &wit::SimulationContext, basis: Value) -> Result<Value> {
+        Ok(checked(self.catalog.quote_one_fill(
+            self.subject.clone(),
+            context.day_index,
+            context.at_ns,
+            basis,
+            None,
+        ))?
+        .record())
+    }
+
+    pub fn bind(&self, order: &wit::SpotOrder, day: u64) -> Result<onlyalpha_fee::Binding> {
+        let mut subject = self.subject.clone();
+        subject["side"] = json!(order.side);
+        subject["offset"] = json!(order.effect);
+        subject["order"] = json!(order.order);
+        checked(self.catalog.bind(subject, day))
+    }
+}
+
+pub(super) fn basis_for(
+    price: &wit::Price,
+    quantity: &wit::Quantity,
+    currency: &str,
+) -> Result<(String, Value)> {
+    let number = |s: &str| {
+        let n = checked(s.parse::<Decimal>())?;
+        if s.len() > 128 || n < 0 || n.as_bigint_and_exponent().1.unsigned_abs() > 18 {
+            return Err(err("SPOT_FEE_BASIS"));
+        }
+        Ok(n)
+    };
+    let quantity = number(&quantity.0)?;
+    let exact = number(&price.0)? * &quantity;
+    Ok((
+        exact.to_plain_string(),
+        json!({
+            "notional":exact.normalized().to_plain_string(),
+            "quantity":quantity.to_plain_string(),"contracts":null,"currency":currency,
+        }),
+    ))
+}
+
+pub(super) fn verify_money(
+    value: &wit::Money,
+    expected: &Value,
+    currency: &wit::Currency,
+) -> Result<()> {
+    let amount = checked(text(expected)?.parse::<onlyalpha_domain::numeric::OnlyDecimal>())?;
+    if &value.unit != currency || super::money_value(value)?.amount() != &amount {
+        return Err(err("SPOT_FEE_AMOUNT"));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_totals(fill: &wit::SimulationFill, currency: &wit::Currency) -> Result<()> {
+    let mut charges = Decimal::from(0);
+    let mut rebates = Decimal::from(0);
+    for component in &fill.assessment.components {
+        let target = checked(component.target.parse::<Decimal>())?;
+        match component.identity.direction.as_str() {
+            "CHARGE" => charges += target,
+            "REBATE" => rebates += target,
+            _ => return Err(err("SPOT_FEE_DIRECTION")),
+        }
+    }
+    verify_money(&fill.charges, &json!(charges.to_string()), currency)?;
+    verify_money(&fill.rebates, &json!(rebates.to_string()), currency)
+}
+
+fn catalog_from_wit(value: &wit::FeeCatalog) -> Result<Catalog> {
     let market = &value.market_pack;
     let broker = &value.broker_contract;
     let schedules: Vec<_> = value.schedules.iter().map(schedule_record).collect();
@@ -23,7 +151,7 @@ pub(super) fn catalog_record(value: &wit::FeeCatalog) -> Result<Value> {
             "account":broker.account,"families":broker.families},
         "schedules":schedules,
     });
-    Ok(checked(Catalog::new(catalog))?.record())
+    checked(Catalog::new(catalog))
 }
 
 fn schedule_record(value: &wit::FeeSchedule) -> Value {
@@ -115,7 +243,7 @@ fn native_components(values: &[wit::NativeFeeComponent]) -> Vec<Value> {
 
 pub(super) fn quote_record(value: &wit::NativeFeeQuote) -> Result<Value> {
     Ok(json!({
-        "schema_version":1,"kind":"ANALYTICAL_ESTIMATE","catalog":catalog_record(&value.catalog)?,
+        "schema_version":1,"kind":"ANALYTICAL_ESTIMATE","catalog":catalog_from_wit(&value.catalog)?.record(),
         "subject":fee_context(&value.subject)?,"day":value.day_index,"time":value.at_ns,
         "basis":basis(&value.basis),"liquidity":value.liquidity,
         "components":native_components(&value.components),"charges":value.charges,"rebates":value.rebates,
@@ -126,13 +254,13 @@ pub(super) fn native_binding_record(value: &wit::FeeBinding) -> Result<Value> {
     let mut subject = fee_context(&value.subject.context)?;
     subject["order"] = json!(value.subject.order);
     Ok(
-        json!({"schema_version":1,"catalog":catalog_record(&value.catalog)?,"subject":subject,"day":value.day_index}),
+        json!({"schema_version":1,"catalog":catalog_from_wit(&value.catalog)?.record(),"subject":subject,"day":value.day_index}),
     )
 }
 
 pub(super) fn native_assessment_record(value: &wit::NativeFeeAssessment) -> Result<Value> {
     Ok(json!({
-        "schema_version":1,"catalog":catalog_record(&value.catalog)?,
+        "schema_version":1,"catalog":catalog_from_wit(&value.catalog)?.record(),
         "binding":native_binding_record(&value.binding)?,"day":value.day_index,
         "trade":value.trade,"time":value.at_ns,"fill":basis(&value.fill),
         "cumulative":basis(&value.cumulative),"liquidity":value.liquidity,

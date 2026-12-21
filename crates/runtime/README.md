@@ -67,6 +67,8 @@ impl OnlyAlphaRuntime {
 
 **纯因子研究**
 
+单标的研究由 [`Study::new` 和 `OnlyAlphaRuntime::run_time_series`](src/time_series.rs) 绑定观测窗、预测跨度、抽样参数和固定种子。受理方保存 `Study::to_record()` 中的完整四项比较族。Runtime 先核对预热行、时间轴和因子输入，再对开发段及样本外段分别排除跨界标签。返回的 `Completion` 包含计算序列、两条统计记录、报告与因果证据。宿主按原冻结输入独立重算后使用 `verify_members` 比对全部内容。超预算、错轴和正文不一致均返回错误。此接口不授予认领、发布或进程回收证明。
+
 参数化独立因子在 Calculation 绑定后，把同一份 `BoundFactorAsset::expr()` 交给 `ResearchPlan::new`，交易用 `NamedFactorExpr::from_bound_asset` 保留来源和参数身份。运行、报告和恢复均使用绑定后的表达式指纹。冻结策略回调摘要同时绑定该独立因子的精确身份。布林带三轨通过既有的组入口和检查点装配。[Rust 交易装配](src/trading.rs)
 
 1. `ResearchPanel::new(snapshot, instruments, warmup)` 接受读取方提供的冻结快照引用，以及逐标的的 `(OnlyInstrumentId, Vec<OnlyTimestamp>, Cohort)`。`Cohort` 按字段存放 `Option<Decimal>` 列。构造器排序标的，拒绝重复标的，核对各标的严格递增的 i64 纳秒时间轴、字段集合和列长，并在计算摘要前限制输入总格数和字段名字节长度。字段名上限沿用表达式解析器的 `MAX_IDENT_LEN`。预热行参与因子求值；从 `warmup` 下标开始计入统计。需要历史成员时调用 `with_universe`，传入冻结池及逐时点的可见截止、日历与可见性规则摘要。缺证或成员不在标的轴内时拒绝；成员绑定参与面板摘要，报告可读取 `membership_digest()`。重放时，用 `verify_content` 将实际面板摘要与原先留存的预期值核对。快照授权与原始行情封印由读取方负责。[面板实现](src/research_panel.rs)
@@ -135,7 +137,15 @@ let slice = report.slice_view(0, 0)?;
 
 [`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订和 `FrozenFactor::expression_sha256()`。独立因子以编译后的规范表达式 UTF-8 文本重算 SHA-256，组成员的摘要同时绑定组和表达式 DAG 的指纹。
 
-调用方可用 [`RunConfiguration::cash_backtest`](src/session.rs) 校验现货标的和账户资金，唯一策略资金簇的分配本金须等于账户本金。此装配入口以冻结定义的内容指纹作为本地策略修订。[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、原始闭合 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 要求原始 Bar 按时到达，核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
+[`RunConfiguration::cash_backtest`](src/session.rs) 创建通用现金配置 2。[`RunConfiguration::next_open_cash_backtest`](src/session.rs) 创建专用配置 5。两者都要求单现金标的、单位乘数、单个策略资金簇、分配本金等于账户初始现金，并以冻结定义的内容指纹作为本地策略修订。逐币现金现货另用配置 4。
+
+配置 5 限于 `BACKTEST` 下的 `NEXT_OPEN_LONG_ONLY_V1` 整笔成交模型。Runtime 用原 Run、冻结执行记录、输入指纹和政策调用 [`WorkingState::for_next_open`](../execution/src/working.rs)。普通 `Session::new`、`FillQuantum` 和部分成交路径不能使用这份配置。Account 检查点 6 和 `NO_CUMULATIVE_LIMIT` 固定在配置中。历史订单、成交、闭合周期的数量不触发拒单。每笔交易仍需核对资金、预留、可卖量、费用、市场规则和风控。若历史原件无法完整记录或复核，计算失败，不返回可发布收益。
+
+[下一开盘执行](src/trading/backtest/next_open.rs)在预留资金和派单前核对市场结论。政策绑定规则快照时，准入和拒单都必须附上同一快照、证据版本、参考价、事件时间、起因、拒因字段和未舍入的价量乘积。未绑定快照的政策也须保证所附证据与本次开盘一致。合法拒单保留原因并继续回放。矛盾或缺少必需证据时停止计算。成交入账前另按币种精度核对金额，并检查证据版本、费用、返佣与结算政策。核验失败保留已受理的订单及原有事实，不能将该笔记为成交或输出成功结果。
+
+[普通回调复演](src/trading/backtest/finite.rs) 从冻结输入重新执行策略与模拟场所，核对两份执行记录并逐步应用到新会话。收尾由 [Execution](../execution/src/working.rs) 对照重算的事务和成交归属逐行比较原件，避免再复制整组输入。接收外部正文时还须比较原账户检查点。任何差异均拒绝该结果。
+
+[`SingleInstrumentReplay`](src/trading/backtest/inputs.rs) 接收可信来源、原始闭合 Bar 和样本首根开盘时间，从同一批 Bar 构建行情输入与 OHLCV 面板。[`BoundCallbackBacktest`](src/trading/backtest/callback.rs) 要求原始 Bar 按时到达，核对券商作用域、本金、回调定义与本地修订的关联以及策略输入，绑定市场政策与场所来源。调用 `request(&factors)` 得到 `backtest_callback` 所需的请求。
 
 `SingleInstrumentReplay::from_frozen_bars` 从已核验行情切片选择截至指定时点可见的原柱，要求原柱恰好覆盖所声明的报告窗口，并将切片摘要与原数据集绑定共同纳入回放来源。后续版本留在行情切片供查询。`inputs` 返回与因子面板同一份冻结行情，用于装配模拟场所和恢复校验。
 
@@ -167,13 +177,27 @@ let slice = report.slice_view(0, 0)?;
 
 该入口接受一个标的和一个策略资金簇。预热期间只推进因子，样本期按收盘可见状态调用策略。[公共适配层](src/trading/callback.rs) 绑定因子、生成回调上下文，并把目标总持仓与已确认仓位的差额换算为精确订单意图。普通准入拒绝保留原因，已准入订单消费下一开盘的虚拟券商原始回报。`run` 完成后调用 `finish`，由 `CompletedCallbackBacktest::verify` 通过公共 `verify_callback_backtest` 重放因子、回调、经济前缀和场所事实，再返回证据、权益曲线和分析基准。冻结回调目前接入单标的有限回测，SIM／LIVE 仍由宿主传入 `StrategyPort`。
 
+[`finish_with_cause`](src/trading/backtest/callback.rs) 完成同一收尾和复核。原始回放首次计算买入持有基准时，[`NextOpenPolicy::required_baseline_quote`](src/trading/backtest/next_open.rs) 可以通过 `BacktestFinishError::InvalidBaselineQuote` 保留报价方返回的无效输入码和原错误。该方法默认沿用 `analytical_entry_quote`，覆盖时必须保持同一报价和校验。普通订单拒绝仍按事件处理，复核时重算报价失败只返回普通错误。运行宿主须结合冻结的规则解释错误码，并独立复算才能确认确定性拒绝。
+
+[开盘复演](src/trading/backtest/finite.rs)只借用开盘投影，每次独立重建政策绑定、订单请求和模拟场所。逐项核对开盘字段、决策、拒因及受理与成交回报的原文和顺序，不能用交易摘要代替原文比较。
+
+[跨进程交接](src/trading/backtest/completion.rs)时，子进程用 `CompletedCallbackBacktest::write_completion` 按规范顺序写出原件。父端以自己的冻结请求与政策独立运行、复演并逐块比对长度、内容、摘要和 EOF。正式管道不按声明分配整件，不解析对端的完整 JSON 树。`completion_bytes` 和 `OnlyAlphaRuntime::verify_callback_completion` 用于库内导出和独立重开已持有的规范原件。宿主仍须核实认领、子进程退出、回收和发布资格。
+
+仅[隔离诊断映像](../../docs/adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#隔离诊断映像)的完成预算专项启用 `completion-diagnostic`。`CompletedCallbackBacktest::write_diagnostic_completion` 与普通入口共用编码实现，固定 `DIAGNOSTIC_BYTES` 为 65,536 字节。默认计算和安装探针使用普通编码，准备验证仍核对单件绑定。
+
+[`Session::execution_preflight_peak`](src/session.rs) 返回已通过容量预检的候选前缀中事实条数与输入字节数的独立峰值，含随后被业务规则拒绝的候选，排除幂等重复和未通过容量预检的输入。`Session::recorded_order_commands` 只借用已提交的 Order 命令，按原序迭代。会话失效后拒绝读取命令。候选峰值、留存事实和订单命令分开计量。
+
+[`PlaybackLimit`](src/trading/backtest/completion.rs) 区分 Order 单条命令、执行绑定、单件对象与深度保护及隔离诊断预算。`maximum()` 给出该项预算。`from_execution` 仅识别在原计算路径上由所属组件唯一计量的错误，通用解析失败和分配失败均无法证明实际超限。宿主需独立复算原请求才能确认执行拒绝。
+
+以下单期归因与逐笔仓位周期扩展适用于通用现金配置 2。配置 5 保留常规完成结果中的闭合周期统计，不开放这两个扩展。
+
 单期归因可用 [BacktestAttributionSelection](src/trading/backtest/attribution.rs) 指定两个样本内的 MarketInput 身份，并调用 [finish_with_attribution](src/trading/backtest/callback.rs)。完成验证按精确收盘事件保留两端 owner 状态和窗口内已应用费用。已完成结果的 `attribution_window()` 提供只读投影，读取时无需再执行策略。投影用于尚未发布的库级回测结果。
 
 仓位周期分析可用 [finish_with_position_cycles](src/trading/backtest/callback.rs) 沿现有完成复核保留单簇、单标的现金回测的成交及收盘证据。`position_cycles()` 返回 [VerifiedBacktestPositionCycles](src/trading/backtest/position_cycles.rs)，其中每笔实际成交保留前后分配仓位、费项与完成事件顺序，每个 RAW 收盘保留同一运行的 MarketInput、分配快照及执行前缀。运行、输入及日历随投影冻结，Backtest Analysis 负责选择统计窗口、核对采样覆盖和计算输入。
 
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
-**内存会话（[src/session.rs](src/session.rs)）**：[`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供有限作业的内存边界。配置使用真实 Components 校验，绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前 typed owner，按输入身份核对重复和冲突；事件须按序 `acknowledge`，未 drain、失败、未满足经济结束条件均不能 `finish`。普通资金／风控拒绝保留未变化的经济状态；其他异常使会话失效。
+**内存会话**由 [`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供。装配时按对应路径校验组件和运行绑定。绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前组件状态，按输入身份核对重复和冲突。事件须按序 `acknowledge`，未排空、执行失败或未满足经济结束条件均不能 `finish`。普通资金和风控拒绝保留未变化的经济状态，其他异常使会话失效。
 
 **组合交易（[portfolio](src/trading/portfolio.rs)）** 通过 `PortfolioCallback` 将冻结标的池、交易日历、策略和因子接入 `backtest_with_ports`、`sim` 和 `live`。每个调仓事件调用一次组合策略，提供当期有资格的候选、全量当前持仓和未终结订单。退出成员通过持仓或订单继续留存。`EconomicOwner` 在策略读取账簿前确认该拍估值，再执行账户和风控准入。估值端口可以显式确认本拍无需更新，缺少确认时跳过策略决策。`Session::portfolio_book` 读取有限现金会话的账簿，`apply_cash_venue` 按原 Broker 日志应用接受、部分成交和终结回报，`cash_cancel_command` 从已应用的撤单请求生成有限场所命令。[执行端口](src/trading/execution.rs)
 
@@ -183,7 +207,7 @@ let slice = report.slice_view(0, 0)?;
 
 组合 SIM／LIVE 的恢复同时核对成员证据、行情位置、Broker 前缀和经济事实封存。行情封存之后的场所回报须有原 Broker 确认，经济事务追加须与对应的原应用凭据逐笔吻合。无法核对时进入恢复状态。有限回测的 [FillQuantum](src/trading/backtest.rs) 将冻结成交单位及费用估计绑定到原准入。实际成交与订单总量必须是该单位的整数倍。
 
-只保存紧凑输入、事件和幂等索引，限制单输入 64 KiB、事实总编码 128 MiB、最多一百万条事实；该上限不包含分配器开销，RSS 须另测。结束时一次性生成 Account／Ledger 时间线、对账和完整经济结果；不把每步的完整 checkpoint 保存为历史。`CompletedSession` 只证明本会话结束，行情耗尽由 Backtest 证明，Backend 另加作业与发布条件。内存丢失后不能宣称可断点续算，由后端在新 Attempt 上按原冻结输入重算。
+只保存紧凑输入、事件和幂等索引，单输入上限 64 KiB。配置 5 允许历史事实增长，其他会话仍限制事实总编码 128 MiB 和一百万条事实。进程内存另行测量。结束时一次性生成 Account／Ledger 时间线、对账和完整经济结果；不把每步的完整 checkpoint 保存为历史。`CompletedSession` 只证明本会话结束，行情耗尽由 Backtest 证明，Backend 另加作业与发布条件。内存丢失后不能宣称可断点续算，由后端在新 Attempt 上按原冻结输入重算。
 
 **持续交易持久端口（[src/durability.rs](src/durability.rs)）**：`DurableFactPort` 提供提交与恢复。`TradingBinding` 从校验过的 SIM／LIVE 配置、内核工件绑定流身份和版本。`RecoveryFacts::from_records` 需要同一快照内的绑定、水位和原事务，按序验证每条原输入、计划及经济投影，重建六个执行组件并对账；投影状态不是 `MATCHED` 时以 `TRADING_RECONCILIATION_MISMATCH` 拒绝恢复。绑定冲突、缺行、投影前驱未就绪或经济内容不符时同样拒绝。仅末条可处于已提交待投影状态；此时可读取恢复后的投影和原记录，必须由仓储确认原事务 Ready，重新读取后才能继续准备。`prepare` 生成的 `PreparedTradingFacts` 绑定原前驱、计划和事件；PG 适配器应在同一事务核对前驱并提交。`DurableCommitReceipt` 核对绑定与完整提交计划，只提供提交观察。数据库暂不可读和提交结果未知分别返回 `Unavailable`、`UnknownCommit`，由驱动继续核对原交易。
 
@@ -192,6 +216,8 @@ let slice = report.slice_view(0, 0)?;
 技术组合与持久化边界见[持久化契约](../../docs/rust-runtime-persistence.md)。旧 SQLite 存储、文件 journal、codec 及只读快照入口已随 ADR 0151 退役。
 
 ## 状态与生命周期
+
+[回测完成正文](src/trading/backtest/completion.rs)从已完成的会话借用执行事实、经济结果、收盘曲线与账户原件。导出按实际嵌套深度检查单件、受检计量并顺序写入。接收方按独立复演的紧凑编码逐字节核对。两端不共享校验结果。
 
 - **统一门面（`OnlyAlphaRuntime`）**：持有无状态研究引擎。研究计划和面板按调用借入，报告由调用方持有。
 - **研究（`ResearchEngine`）**：完全只读，不改变输入面板、因子或标签，也不推进任何事件状态；同一输入重复运行结果逐位相同。
@@ -208,10 +234,13 @@ let slice = report.slice_view(0, 0)?;
 
 [单标的双均线回测](../../examples/backtest/) 从外层使用 `RunConfiguration::cash_backtest`、`SingleInstrumentReplay` 和 `BoundCallbackBacktest` 装配资金、冻结行情、策略与券商。运行结束后，`CompletedCallbackBacktest::summary` 从已复核的 Account 和 Strategy Ledger 结果读取现金、权益和费用。币安数据源及 Crypto 市场政策由示例注入。
 
-在仓库根目录执行：
+[整日基准](../../examples/backtest/benches/spot_day.rs) 通过 `next_open_cash_backtest` 独立装配所选行情前缀，分别计量主循环、收尾复演、编码和独立复核。原件与计时范围见[回测执行与恢复契约](../../docs/rust-backtest-replay.md#验证和计量)。定向单元测试包含[同会话连续交易与闭合周期](src/tests/finite_cash_cycles.rs)，执行仓库全量单元测试时无需再运行定向组。
+
+在仓库根目录可按验证范围选择以下入口。
 
 ```sh
 python3 scripts/unit_tests.py
+python3 scripts/unit_tests.py --trading-golden runtime
 cargo test -p onlyalpha-runtime --test memory_session --test memory_perpetual --test perpetual_economics
 cargo doc -p onlyalpha-runtime --no-deps
 ```

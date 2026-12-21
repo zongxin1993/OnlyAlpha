@@ -206,7 +206,7 @@ impl FactorBuildService {
 
 // Calculation and Operators are statically linked into the build artifact.
 // The local file observation cannot establish a Runtime Generation.
-fn executable_fingerprint() -> Result<&'static str, BuildError> {
+pub(crate) fn executable_fingerprint() -> Result<&'static str, BuildError> {
     static EXECUTABLE: OnceLock<String> = OnceLock::new();
     if let Some(fingerprint) = EXECUTABLE.get() {
         return Ok(fingerprint);
@@ -463,6 +463,10 @@ impl PreparedBuild {
 
     pub(crate) fn binding(&self) -> &ReadyFactorBinding {
         &self.ready
+    }
+
+    pub(crate) fn expression(&self) -> &FactorExpr {
+        &self.expr
     }
 
     pub(crate) fn ready_for_context(&self, context: &str) -> ReadyFactorBinding {

@@ -1,5 +1,5 @@
 //! A declared deterministic whole-fill model. Strategy and economic state remain with their owners.
-use super::{Error, MarketInput, OpeningInput, boundary, err, fields, hash};
+use super::{Error, MarketInput, OpeningInput, amount, boundary, err, fields, hash, text};
 use onlyalpha_clock::BigInt;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -9,6 +9,29 @@ use onlyalpha_domain::{
     value::{OnlyPrice, OnlyQuantity},
 };
 use serde_json::{Value, json};
+
+/// Only the required, non-order baseline quote in the original playback can
+/// supply an invalid-input code. Its meaning belongs to the bound policy.
+/// Replaying a completed result always returns an ordinary verification error.
+#[derive(Debug)]
+pub enum BacktestFinishError {
+    InvalidBaselineQuote { code: String, source: Error },
+    Execution(Error),
+}
+
+impl From<Error> for BacktestFinishError {
+    fn from(error: Error) -> Self {
+        Self::Execution(error)
+    }
+}
+
+impl BacktestFinishError {
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::InvalidBaselineQuote { source, .. } | Self::Execution(source) => source,
+        }
+    }
+}
 
 /// Pure, exactly bound model-rule and Fee-owner adapter. It grants no venue or LIVE authority.
 /// Implementations must derive their outputs from these explicit inputs and immutable binding.
@@ -20,6 +43,17 @@ pub trait NextOpenPolicy {
         quantity: &OnlyQuantity,
         context: &Value,
     ) -> Result<Value, Error>;
+    /// Same quote and checks as `analytical_entry_quote`. An adapter can
+    /// preserve a structured provider cause for the initial calculation.
+    fn required_baseline_quote(
+        &self,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        context: &Value,
+    ) -> Result<Value, BacktestFinishError> {
+        self.analytical_entry_quote(price, quantity, context)
+            .map_err(BacktestFinishError::Execution)
+    }
     fn admission(
         &self,
         order: &Value,
@@ -38,7 +72,8 @@ pub trait NextOpenPolicy {
 /// Both consumers use the same native algorithm. The read-only consumer only
 /// compares original Ready inputs and reads their retained owning projections.
 pub(crate) trait NativeExecution {
-    fn position_order_view(&self) -> Result<Value, Error>;
+    fn current_exposure_book(&self) -> Result<&Value, Error>;
+    fn position_checkpoint_fingerprint(&self) -> Result<String, Error>;
     fn sequence(&self) -> usize;
 }
 pub(crate) struct NextOpenModel {
@@ -47,6 +82,7 @@ pub(crate) struct NextOpenModel {
     pub(crate) cluster: String,
     revision: Value,
     binding: Value,
+    execution_model: Value,
     pub(crate) start: BigInt,
     pub(crate) end: BigInt,
     pub(crate) quantity: OnlyQuantity,
@@ -123,6 +159,9 @@ impl NextOpenModel {
             || binding["configuration"] != hash(&configuration)
             || binding["reference_policy"] != "MODEL_NEXT_OPEN"
             || binding["kind"].as_str().is_none_or(str::is_empty)
+            || binding
+                .get("rules_snapshot")
+                .is_some_and(|v| !v.is_object())
             || !binding["settlement_policy"].is_object()
         {
             return Err(err("NEXT_OPEN_BINDING"));
@@ -145,12 +184,15 @@ impl NextOpenModel {
         if start < initial_ns || end <= start {
             return Err(err("NEXT_OPEN_WINDOW"));
         }
+        // 每次装配独立绑定配置和政策。模型在本次回放中不可变。
+        let execution_model = json!({"schema_version":1,"kind":"GUARANTEED_WHOLE_FILL","runtime_kind":"BACKTEST","maximum_fill_count":1,"configuration_fingerprint":binding["configuration"],"policy_fingerprint":hash(&binding)});
         Ok(Self {
             configuration,
             calendar: settings["calendar"].clone(),
             cluster: cluster.into(),
             revision,
             binding,
+            execution_model,
             start,
             end,
             quantity,
@@ -158,17 +200,59 @@ impl NextOpenModel {
             sell_multiplier,
         })
     }
-    fn execution_model(&self) -> Value {
-        // The native driver emits exactly one full-quantity FILL per admitted
-        // model Order. Canonical Execution/Settlement independently enforce it.
-        json!({"schema_version":1,"kind":"GUARANTEED_WHOLE_FILL","runtime_kind":"BACKTEST","maximum_fill_count":1,"configuration_fingerprint":hash(&self.configuration),"policy_fingerprint":hash(&self.binding)})
-    }
     pub(crate) fn binding(&self) -> Value {
         let mut value = self.binding.clone();
-        value["execution_model"] = self.execution_model();
+        value["execution_model"] = self.execution_model.clone();
         value
     }
-    pub(crate) fn verify_settlement_policy(&self, evidence: &Value) -> Result<(), Error> {
+
+    // 主算和复演各自在本次开盘上核对政策原件。只有自洽的拒单才能继续回放。
+    pub(in crate::trading) fn market_rejection<'a>(
+        &self,
+        price: &OnlyPrice,
+        quantity: &OnlyQuantity,
+        ctx: &Value,
+        admission: &'a Value,
+    ) -> Result<Option<&'a str>, Error> {
+        let market = &admission["market_provenance"];
+        let rules = self.binding.get("rules_snapshot");
+        // 绑定了规则快照的政策必须返回完整依据。其他政策也不能附带矛盾的值。
+        let matches = |key: &str, expected: &Value| match market.get(key) {
+            Some(actual) => actual == expected,
+            None => rules.is_none(),
+        };
+        if admission["schema_version"] != 1
+            || market["kind"] != "MODEL_RULE_DECISION"
+            || market["reference_policy"] != "MODEL_NEXT_OPEN"
+            || market["venue_acceptance_proven"] != false
+            || market.get("rules_snapshot") != rules
+            || !matches("schema_version", &admission["schema_version"])
+            || !matches("reference_price", &price.to_record())
+            || !matches("cause", &ctx["cause"])
+            || !matches("time", &ctx["time"])
+            || !matches("reason", &admission["reason"])
+        {
+            return Err(err("FINITE_ADMISSION"));
+        }
+        // 规则判定使用未舍入的价量乘积。入账金额另按币种精度核对。
+        let exact = boundary(only_multiply(price.value(), quantity.value()))?;
+        match market.get("exact_notional") {
+            Some(value) if exact_notional_matches(value, &exact) => {}
+            None if rules.is_none() => {}
+            _ => return Err(err("FINITE_ADMISSION")),
+        }
+        match (admission["accepted"].as_bool(), market["verdict"].as_str()) {
+            (Some(true), Some("MODEL_ACCEPT")) if admission["reason"].is_null() => {
+                self.verify_settlement_policy(admission)?;
+                self.verify_notional(&exact, &admission["notional"])?;
+                Ok(None)
+            }
+            (Some(false), Some("MODEL_REJECT")) => Ok(Some(text(&admission["reason"])?)),
+            _ => Err(err("FINITE_ADMISSION")),
+        }
+    }
+
+    fn verify_settlement_policy(&self, evidence: &Value) -> Result<(), Error> {
         if evidence["settlement_policy"] != self.binding["settlement_policy"] {
             return Err(err("MODEL_SETTLEMENT_POLICY"));
         }
@@ -197,21 +281,15 @@ impl NextOpenModel {
         boundary(OnlyQuantity::new(fixed, precision))
     }
 
-    pub(crate) fn verify_notional(
-        &self,
-        price: &OnlyPrice,
-        quantity: &OnlyQuantity,
-        value: &Value,
-    ) -> Result<(), Error> {
+    fn verify_notional(&self, exact: &OnlyDecimal, value: &Value) -> Result<(), Error> {
         use onlyalpha_domain::{
             numeric::only_quantize,
             value::{OnlyCurrency, OnlyMoney},
         };
         let currency = boundary(OnlyCurrency::from_record(&self.configuration["currency"]))?;
-        let exact = boundary(only_multiply(price.value(), quantity.value()))?;
         let quantum = boundary(format!("1e-{}", currency.precision()).parse())?;
         let expected = boundary(OnlyMoney::new(
-            boundary(only_quantize(&exact, &quantum))?,
+            boundary(only_quantize(exact, &quantum))?,
             currency,
         ))?;
         let money = boundary(OnlyMoney::from_record(value))?;
@@ -257,7 +335,7 @@ impl NextOpenModel {
             || quote["kind"] != "ANALYTICAL_ESTIMATE"
             || quote["reference_policy"] != "MODEL_NEXT_OPEN"
             || quote["venue_acceptance_proven"] != false
-            || quote["policy_fingerprint"] != hash(&self.binding)
+            || quote["policy_fingerprint"] != self.execution_model["policy_fingerprint"]
             || quote["execution_price"] != price.to_record()
             || quote["quantity"] != self.quantity.to_record()
             || quote["context"] != *context
@@ -337,8 +415,13 @@ impl NextOpenModel {
             input,
             signal["side"].as_str().ok_or_else(|| err("SIGNAL_SIDE"))?,
         )?;
-        let cause = hash(&json!([signal, input.record(), self.binding]));
-        let ctx = context(&cause, input.event_ns(), &input.record()["trading_day"])?;
+        let opening = input.projection();
+        let cause = onlyalpha_execution::digest(&onlyalpha_json::compact_array(&[
+            signal,
+            opening,
+            &self.binding,
+        ]));
+        let ctx = context(&cause, input.event_ns(), &opening["trading_day"])?;
         Ok((price, ctx))
     }
 
@@ -350,7 +433,7 @@ impl NextOpenModel {
     ) -> Result<Value, Error> {
         let side = &signal["side"];
         let quantity = self.order_quantity(signal)?;
-        let request = json!({"schema_version":1,"request_id":{"schema_version":1,"value":format!("NEXT-{cause}")},"instrument_id":input.instrument_id().to_record(),"side":side,"order_type":"MARKET","quantity":quantity.to_record(),"time_in_force":"GTC","account_id":{"schema_version":1,"value":self.configuration["account"]},"offset":if side=="BUY"{"NONE"}else{"CLOSE"},"price":null,"stop_price":null,"expire_time":null,"tags":[],"metadata":{"replay_policy":hash(&self.binding),"signal":signal["decision_identity"]},"execution_intent":{"schema_version":2,"side":side,"position_side":"LONG","position_effect":if side=="BUY"{"OPEN"}else{"CLOSE"},"position_mode":"NETTING","close_scope":"ANY","exposure_constraint":"NONE"}});
+        let request = json!({"schema_version":1,"request_id":{"schema_version":1,"value":format!("NEXT-{cause}")},"instrument_id":input.instrument_id().to_record(),"side":side,"order_type":"MARKET","quantity":quantity.to_record(),"time_in_force":"GTC","account_id":{"schema_version":1,"value":self.configuration["account"]},"offset":if side=="BUY"{"NONE"}else{"CLOSE"},"price":null,"stop_price":null,"expire_time":null,"tags":[],"metadata":{"replay_policy":self.execution_model["policy_fingerprint"],"signal":signal["decision_identity"]},"execution_intent":{"schema_version":2,"side":side,"position_side":"LONG","position_effect":if side=="BUY"{"OPEN"}else{"CLOSE"},"position_mode":"NETTING","close_scope":"ANY","exposure_constraint":"NONE"}});
         Ok(boundary(OnlyOrderRequest::from_record(&request))?.to_record())
     }
 
@@ -363,13 +446,12 @@ impl NextOpenModel {
         payload: Value,
     ) -> Value {
         let e = &self.configuration;
-        let id = format!(
-            "REPLAY-{}",
-            hash(
-                &json!({"market":identity,"cause":ctx["cause"],"sequence":n,"op":op,"payload":payload,"policy":self.binding})
-            )
-        );
-        json!({"schema_version":1,"engine":e["engine"],"runtime":e["runtime"],"account":e["account"],"gateway":e["gateway"],"generation":e["generation"],"runtime_kind":"BACKTEST","cluster":self.cluster,"revision":self.revision,"input_id":id,"source_ref":format!("CAUSE-{}",hash(&json!([identity,ctx["cause"],n,op]))),"time":ctx["time"],"runtime_sequence":n,"trading_day":ctx["trading_day"],"day_index":ctx["day_index"],"op":op,"payload":payload})
+        let mut original = json!({"market":identity,"cause":ctx["cause"],"sequence":n,"op":op,"policy":self.binding});
+        original["payload"] = payload;
+        let id = format!("REPLAY-{}", hash(&original));
+        let mut command = json!({"schema_version":1,"engine":e["engine"],"runtime":e["runtime"],"account":e["account"],"gateway":e["gateway"],"generation":e["generation"],"runtime_kind":"BACKTEST","cluster":self.cluster,"revision":self.revision,"input_id":id,"source_ref":format!("CAUSE-{}",hash(&json!([identity,ctx["cause"],n,op]))),"time":ctx["time"],"runtime_sequence":n,"trading_day":ctx["trading_day"],"day_index":ctx["day_index"],"op":op});
+        command["payload"] = original["payload"].take();
+        command
     }
 
     pub(crate) fn admit_payload(
@@ -380,8 +462,8 @@ impl NextOpenModel {
         price: &OnlyPrice,
         admission: &Value,
     ) -> Value {
-        let model = self.execution_model();
-        let fill_contract = json!({"schema_version":1,"kind":"BACKTEST_WHOLE_FILL","maximum_fill_count":1,"model_fingerprint":hash(&model),"model":model,"fee_estimate_assumptions_fingerprint":admission["contract"]["estimate"]["assumptions_fingerprint"]});
+        let model = &self.execution_model;
+        let fill_contract = json!({"schema_version":1,"kind":"BACKTEST_WHOLE_FILL","maximum_fill_count":1,"model_fingerprint":hash(model),"model":model,"fee_estimate_assumptions_fingerprint":admission["contract"]["estimate"]["assumptions_fingerprint"]});
         json!({"schema_version":2,"request":request,"fee_contract":admission["contract"],"fee_budget":admission["fee_budget"],"settlement_fill_contract":fill_contract,"market":{"schema_version":1,"verdict":"ACCEPT","source_ref":format!("MODEL-MARKET-{cause}"),"request_digest":hash(request),"reference_price":price.to_record(),"notional":admission["notional"],"rounding":"HALF_EVEN"},"order":order,"collateral":no_collateral()})
     }
 
@@ -394,7 +476,10 @@ impl NextOpenModel {
     ) -> Result<Option<&'static str>, Error> {
         match result {
             Ok(()) => Ok(None),
-            Err(error) if error.0 == "EXECUTION_ACCOUNT_CAPACITY_DENIED" => {
+            Err(error)
+                if self.configuration["schema_version"] != 5
+                    && error.0 == "EXECUTION_ACCOUNT_CAPACITY_DENIED" =>
+            {
                 Ok(Some("ACCOUNT_JOURNAL_BOUND"))
             }
             Err(error) if error.0 == "EXECUTION_RISK_DENIED" => {
@@ -428,6 +513,13 @@ impl NextOpenModel {
         n: u64,
         fill: &Value,
     ) -> Result<Value, Error> {
+        if evidence["schema_version"] != 1
+            || amount(&evidence["charge_target"])?.is_negative()
+            || amount(&evidence["rebate_target"])?.is_negative()
+            || evidence["gross_notional"] != admitted["market"]["notional"]
+        {
+            return Err(err("FINITE_FILL_EVIDENCE"));
+        }
         self.verify_settlement_policy(evidence)?;
         let cause = fill_context["cause"]
             .as_str()
@@ -436,6 +528,8 @@ impl NextOpenModel {
         let order = &admitted["order"];
         let request = &admitted["request"];
         let quantity = boundary(OnlyQuantity::from_record(&request["quantity"]))?;
+        let exact = boundary(only_multiply(price.value(), quantity.value()))?;
+        self.verify_notional(&exact, &evidence["gross_notional"])?;
         let scope = json!({"schema_version":1,"engine":self.configuration["engine"],"runtime":self.configuration["runtime"],"account":self.configuration["account"],"gateway":self.configuration["gateway"],"generation":self.configuration["generation"],"runtime_kind":"BACKTEST","cluster":self.cluster,"revision":self.revision,"instrument":input.instrument_id().to_string(),"request":request["request_id"]["value"]});
         let mut fee = json!({"schema_version":1,"instruction":format!("MODEL-FEE-{cause}"),"source_ref":format!("MODEL-FEE-{cause}"),"policy":admitted["fee_contract"]["binding"]["fingerprint"],"order":order,"trade":trade,"currency":self.configuration["currency"],"charge_target":evidence["charge_target"],"rebate_target":evidence["rebate_target"]});
         let mut settlement = json!({"schema_version":1,"instruction":format!("MODEL-SET-{cause}"),"source_ref":format!("MODEL-SET-{cause}"),"order":order,"trade":trade,"currency":self.configuration["currency"],"model":"CASH_SETTLEMENT","calendar":self.calendar,"policy":self.binding["settlement_policy"],"gross_notional":evidence["gross_notional"],"rounding":"HALF_EVEN"});
@@ -451,10 +545,29 @@ impl NextOpenModel {
             proof["as_of_sequence"] = json!(n);
             proof["source_digest"] = json!(hash(proof));
         }
-        Ok(
-            json!({"schema_version":1,"order":order,"trade":trade,"venue_trade":fill["venue_trade_id"]["value"],"venue_order":fill["venue_order_id"]["value"],"quantity":quantity.value().to_string(),"price":price.value().to_string(),"price_precision":price.precision(),"fees":fee,"settlement":settlement,"valuation":valuation,"collateral":no_collateral()}),
-        )
+        let mut payload = json!({"schema_version":1,"order":order,"trade":trade,"venue_trade":fill["venue_trade_id"]["value"],"venue_order":fill["venue_order_id"]["value"],"quantity":quantity.value().to_string(),"price":price.value().to_string(),"price_precision":price.precision(),"collateral":no_collateral()});
+        payload["fees"] = fee;
+        payload["settlement"] = settlement;
+        payload["valuation"] = valuation;
+        Ok(payload)
     }
+}
+
+// 价量乘积可比单项费用更长。按既有结果的精度核对十进制原文，不解析外部指数。
+fn exact_notional_matches(value: &Value, exact: &OnlyDecimal) -> bool {
+    let Some(raw) = value.as_str() else {
+        return false;
+    };
+    let normalized = match raw.split_once('.') {
+        Some((_, "")) => return false,
+        Some((whole, fraction)) if fraction.bytes().all(|b| b == b'0') => whole,
+        Some(_) => raw.trim_end_matches('0'),
+        None => raw,
+    };
+    exact
+        .to_bounded_plain_string(normalized.len() as u64, exact.fractional_precision())
+        .as_deref()
+        == Some(normalized)
 }
 
 fn no_collateral() -> Value {

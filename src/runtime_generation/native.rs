@@ -1,6 +1,6 @@
 //! Evidence from the ELF actually executing this Backend process.
 
-use std::{collections::BTreeMap, fs::File, io::Read};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 use onlyalpha_calculation::{
     ImplementationArtifact,
@@ -15,20 +15,49 @@ use onlyalpha_operators::{
 };
 use onlyalpha_runtime::{OnlyAlphaRuntime, ResearchPanel, ResearchPlan};
 
-use super::{Error, Result, digest, hash, identity, signed, text};
+use super::{Error, Result, digest, exact_fields, hash, identity, signed, text};
+use crate::admission::RunCommandKind;
+use crate::worker::spot::{PROBE_SHA256, PROBE_SIZE};
 
 pub(super) const MAX_ELF_BYTES: usize = 256 * 1024 * 1024;
-pub(super) const CONTRACT: &str = "onlyalpha.research.input-admission/1";
+const INPUT: &str = "onlyalpha.research.input-admission/1";
+const EXECUTION_PROBE: &str = "ONLYALPHA_NATIVE_RUST_WORKER_PROBE_V1";
+const TIME_SERIES: &str = "onlyalpha.research.time-series-execution/1";
+const FINITE_SPOT: &str = "onlyalpha.backtest.spot-next-open-execution/2";
+const JOBS: [RunCommandKind; 2] = [RunCommandKind::Research, RunCommandKind::Backtest];
 const DISTRIBUTION: &str = "onlyalpha-backend";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Inspect the native Backend image and the closed Research input capability it provides.
+/// Inspect the loaded Backend image and only the capabilities its probes verified.
 pub fn describe_native_runtime() -> Result<Value> {
     Ok(LoadedRuntime::capture()?.installed)
 }
 
+/// Check the current adapter's exact pair against the verified probe inventory.
+/// This does not authenticate the image or grant admission, claim or dispatch.
+/// Only a verified installation and the exact, live work binding can do so.
+pub fn execution_advertised(kind: RunCommandKind, descriptor: &Value) -> Result<bool> {
+    let declared = verified_declarations(descriptor)?;
+    let wanted = execution_capability(kind);
+    Ok(declared
+        .as_array()
+        .is_some_and(|entries| entries.contains(&wanted)))
+}
+
+pub(super) fn verified_declarations(descriptor: &Value) -> Result<Value> {
+    let probe = &descriptor["tested_core"]["probe"];
+    let declared = capabilities_for_probe(probe)?;
+    if descriptor["catalog"]["installed_probe"] != *probe
+        || descriptor["loaded_image"]["execution_capabilities"] != declared
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(declared)
+}
+
 pub(super) struct LoadedRuntime {
     pub(super) bytes: Vec<u8>,
+    pub(super) image_stat: rustix::fs::Stat,
     pub(super) artifact: Value,
     pub(super) manifest: Value,
     pub(super) validation: Value,
@@ -40,8 +69,15 @@ impl LoadedRuntime {
     pub(super) fn capture() -> Result<Self> {
         let target = target()?;
         let provenance = provenance()?;
-        let bytes = loaded_bytes()?;
+        let (bytes, image_stat) = loaded_bytes(Path::new("/proc/self/exe")).map_err(|err| {
+            if err == Error::Missing {
+                Error::WrongImage
+            } else {
+                err
+            }
+        })?;
         verify_arm64_static_elf(&bytes)?;
+        verify_post_link(&bytes, text(&provenance, "build_profile")?)?;
         let image_sha = hash(&bytes);
         let logical_name = format!("onlyalpha_backend-{VERSION}-{target}.elf");
         let resource =
@@ -61,9 +97,10 @@ impl LoadedRuntime {
             "distribution_version": VERSION, "artifact_sha256": image_sha
         });
         let tested_core = digest(&core)?;
-        let installed_probe = probe()?;
+        let installed_probe = installed_probe(&image_sha)?;
+        let capabilities = capabilities_for_probe(&installed_probe)?;
         let build_handoff = json!({
-            "schema_version": 2,
+            "schema_version": super::build_evidence::VERSION,
             "contract": super::build_evidence::CONTRACT,
             "source": provenance,
             "image": {
@@ -116,7 +153,7 @@ impl LoadedRuntime {
                 "provider_version": provider["manifest"]["provider_version"],
                 "provider_content_fingerprint": provider["content_fingerprint"],
                 "assets": assets, "implementations": implementations,
-                "execution_capabilities": [{"kind": "RESEARCH", "contract": CONTRACT}]
+                "execution_capabilities": capabilities
             }),
             "manifest_fingerprint",
         )?;
@@ -173,6 +210,7 @@ impl LoadedRuntime {
         )?;
         Ok(Self {
             bytes,
+            image_stat,
             artifact,
             manifest,
             validation,
@@ -180,6 +218,116 @@ impl LoadedRuntime {
             build_handoff,
         })
     }
+
+    /// A native Generation has exactly one BACKEND_RUNTIME. Calculation
+    /// registrations and a preparation release cannot satisfy an execution pair.
+    pub(super) fn require_execution(&self, kind: RunCommandKind) -> Result<()> {
+        if self.manifest["artifact_sha256s"] != json!([self.artifact["artifact_sha256"]])
+            || self.manifest["artifact_manifest_fingerprints"]
+                != json!([self.artifact["manifest_fingerprint"]])
+            || self.artifact["role"] != "BACKEND_RUNTIME"
+            || self.artifact["schema_version"] != 2
+            || self.artifact["execution_capabilities"]
+                != self.installed["loaded_image"]["execution_capabilities"]
+        {
+            return Err(Error::Corrupt);
+        }
+        if !execution_advertised(kind, &self.installed)? {
+            return Err(Error::Missing);
+        }
+        Ok(())
+    }
+}
+
+fn execution_capability(kind: RunCommandKind) -> Value {
+    match kind {
+        RunCommandKind::Research => json!({
+            "kind": "RESEARCH", "contract": TIME_SERIES
+        }),
+        RunCommandKind::Backtest => json!({
+            "kind": "BACKTEST", "contract": FINITE_SPOT
+        }),
+    }
+}
+
+fn installed_probe(image_sha: &str) -> Result<Value> {
+    let input = probe()?;
+    let mut executions = Vec::new();
+    for kind in JOBS {
+        let evidence = crate::worker::execution_probe(kind, image_sha)?;
+        executions.push(json!({"capability":execution_capability(kind), "evidence":evidence}));
+    }
+    Ok(json!({
+        "contract": EXECUTION_PROBE, "input_admission": input, "executions": executions
+    }))
+}
+
+/// Historical reads use the original test evidence, never the adapters or test
+/// results of the observing process. The 3.2 input-only record stays unchanged.
+fn capabilities_for_probe(probe: &Value) -> Result<Value> {
+    let input = json!({
+        "contract":"ONLYALPHA_NATIVE_RUST_RESEARCH_PROBE_V1",
+        "expression":"Mean($close, 3)", "input":["2","6","10","14"],
+        "values":[null,null,"6","10"]
+    });
+    let mut capabilities = vec![json!({"kind":"RESEARCH", "contract":INPUT})];
+    if *probe == input {
+        return Ok(Value::Array(capabilities));
+    }
+    exact_fields(probe, &["contract", "input_admission", "executions"])?;
+    let executions = probe["executions"].as_array().ok_or(Error::Corrupt)?;
+    if probe["contract"] != EXECUTION_PROBE
+        || probe["input_admission"] != input
+        || executions.is_empty()
+        || executions.len() > JOBS.len()
+    {
+        return Err(Error::Corrupt);
+    }
+    // Each job may occur once, in the same order as the native probes.
+    let mut allowed = JOBS.into_iter();
+    for execution in executions {
+        exact_fields(execution, &["capability", "evidence"])?;
+        let pair = &execution["capability"];
+        let kind = verify_execution_probe(pair, &execution["evidence"])?;
+        if !allowed.any(|next| next == kind) {
+            return Err(Error::Corrupt);
+        }
+        capabilities.push(pair.clone());
+    }
+    Ok(Value::Array(capabilities))
+}
+
+fn verify_execution_probe(pair: &Value, evidence: &Value) -> Result<RunCommandKind> {
+    exact_fields(pair, &["kind", "contract"])?;
+    let contract = text(pair, "contract")?;
+    let content = text(evidence, "content_sha256")?;
+    let (kind, expected) = match (text(pair, "kind")?, contract) {
+        ("RESEARCH", TIME_SERIES) => (
+            RunCommandKind::Research,
+            json!({
+                "contract":"ONLYALPHA_TIME_SERIES_EXECUTION_PROBE_V1",
+                "complete_pairs":[4,4], "altered_body_rejected":true,
+                "altered_binding_rejected":true, "content_sha256":content,
+            }),
+        ),
+        ("BACKTEST", FINITE_SPOT) => (
+            RunCommandKind::Backtest,
+            json!({
+                "contract":"ONLYALPHA_SPOT_EXECUTION_PROBE_V2",
+                "execution_config_version":5, "account_checkpoint_version":6, "final_quantity":"0",
+                "bars":6, "trades":2, "fill_sequences":[4,6],
+                "fees":"0.00200000", "final_cash":"9999.99760000",
+                "artifact_size":PROBE_SIZE, "artifact_sha256":PROBE_SHA256,
+                "altered_body_rejected":true, "altered_binding_rejected":true,
+                "content_sha256":content,
+            }),
+        ),
+        _ => return Err(Error::Corrupt),
+    };
+    if !super::is_digest(content) || *evidence != expected {
+        return Err(Error::Corrupt);
+    }
+    Ok(kind)
 }
 
 fn implementation_summaries(implementations: &[Value]) -> Result<Vec<Value>> {
@@ -248,6 +396,7 @@ fn provenance() -> Result<Value> {
     if !identity(repository)
         || !identity(toolchain)
         || !identity(profile)
+        || profile != super::diagnostic::profile(profile.ends_with("-strip-symbols"))?
         || !matches!(revision.len(), 40 | 64)
         || !super::lower_hex(revision)
         || [source, closure, lock]
@@ -313,10 +462,6 @@ fn probe() -> Result<Value> {
                 .map(|value| value.normalized().to_plain_string())
         })
         .collect::<Vec<_>>();
-    let values = json!(values);
-    if values != json!([null, null, "6", "10"]) {
-        return Err(Error::Corrupt);
-    }
     Ok(
         json!({"contract": "ONLYALPHA_NATIVE_RUST_RESEARCH_PROBE_V1",
         "expression": formula, "input": input, "values": values}),
@@ -330,21 +475,34 @@ fn target() -> Result<&'static str> {
         target_env = "musl"
     )) {
         Ok("aarch64-unknown-linux-musl")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_arch = "aarch64",
-        target_env = "gnu"
-    )) {
-        Ok("aarch64-unknown-linux-gnu")
     } else {
         Err(Error::WrongImage)
     }
 }
 
-fn loaded_bytes() -> Result<Vec<u8>> {
+pub(super) fn verify_process(pid: u32, descriptor: &Value) -> Result<()> {
+    let (bytes, _) = loaded_bytes(Path::new(&format!("/proc/{pid}/exe")))?;
+    let expected = &descriptor["loaded_image"];
+    if expected["artifact_size"] != bytes.len()
+        || hash(&bytes) != text(expected, "artifact_sha256")?
+    {
+        return Err(Error::WrongImage);
+    }
+    Ok(())
+}
+
+fn loaded_bytes(path: &Path) -> Result<(Vec<u8>, rustix::fs::Stat)> {
     use rustix::fs::{FileType, fstat};
 
-    let executable = File::open("/proc/self/exe").map_err(|_| Error::WrongImage)?;
+    // The process can exit between its descriptor and either observation.
+    // A missing procfs entry is not a positive image mismatch.
+    let open_image = || {
+        File::open(path).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => Error::Missing,
+            _ => Error::Unavailable,
+        })
+    };
+    let executable = open_image()?;
     let before = fstat(&executable)?;
     let length = usize::try_from(before.st_size).map_err(|_| Error::WrongImage)?;
     if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile || length == 0 {
@@ -358,34 +516,38 @@ fn loaded_bytes() -> Result<Vec<u8>> {
         .take(MAX_ELF_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     let after = fstat(&executable)?;
-    let selected = fstat(File::open("/proc/self/exe").map_err(|_| Error::WrongImage)?)?;
+    let selected = fstat(open_image()?)?;
     if !super::storage::same_stat(&before, &after)
         || !super::storage::same_stat(&before, &selected)
         || length != bytes.len()
     {
         return Err(Error::WrongImage);
     }
-    Ok(bytes)
+    Ok((bytes, before))
+}
+
+fn number<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]> {
+    bytes
+        .get(offset..offset.checked_add(N).ok_or(Error::WrongImage)?)
+        .and_then(|value| value.try_into().ok())
+        .ok_or(Error::WrongImage)
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Result<u16> {
+    Ok(u16::from_le_bytes(number(bytes, at)?))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
+    Ok(u32::from_le_bytes(number(bytes, at)?))
+}
+
+fn usize_at(bytes: &[u8], at: usize) -> Result<usize> {
+    u64::from_le_bytes(number(bytes, at)?)
+        .try_into()
+        .map_err(|_| Error::WrongImage)
 }
 
 pub(super) fn verify_arm64_static_elf(bytes: &[u8]) -> Result<()> {
-    fn number<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]> {
-        bytes
-            .get(offset..offset.checked_add(N).ok_or(Error::WrongImage)?)
-            .and_then(|value| value.try_into().ok())
-            .ok_or(Error::WrongImage)
-    }
-    fn u16_at(bytes: &[u8], at: usize) -> Result<u16> {
-        Ok(u16::from_le_bytes(number(bytes, at)?))
-    }
-    fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
-        Ok(u32::from_le_bytes(number(bytes, at)?))
-    }
-    fn usize_at(bytes: &[u8], at: usize) -> Result<usize> {
-        u64::from_le_bytes(number(bytes, at)?)
-            .try_into()
-            .map_err(|_| Error::WrongImage)
-    }
     if bytes.get(..7) != Some(b"\x7fELF\x02\x01\x01")
         || !matches!(u16_at(bytes, 16)?, 2 | 3)
         || u16_at(bytes, 18)? != 183
@@ -433,6 +595,97 @@ pub(super) fn verify_arm64_static_elf(bytes: &[u8]) -> Result<()> {
         }
     }
     if !loadable {
+        return Err(Error::WrongImage);
+    }
+    Ok(())
+}
+
+/// Check the V2 post-link claim against the actual ELF64 section table. A
+/// dynamic symbol table used for relocations cannot stand in for .symtab.
+pub(super) fn verify_post_link(bytes: &[u8], profile: &str) -> Result<()> {
+    const SECTION_SIZE: usize = 64;
+    const SYMBOL_SIZE: usize = 24;
+    const SHT_SYMTAB: u32 = 2;
+    const SHT_STRTAB: u32 = 3;
+    let offset = usize_at(bytes, 40)?;
+    let count = usize::from(u16_at(bytes, 60)?);
+    let names = usize::from(u16_at(bytes, 62)?);
+    if offset < SECTION_SIZE
+        || usize::from(u16_at(bytes, 58)?) != SECTION_SIZE
+        || count == 0
+        || names == 0
+        || names >= count
+    {
+        return Err(Error::WrongImage);
+    }
+    let table = bytes
+        .get(offset..)
+        .and_then(|b| b.get(..count * SECTION_SIZE))
+        .ok_or(Error::WrongImage)?;
+    let section = |index: usize| {
+        table
+            .chunks_exact(SECTION_SIZE)
+            .nth(index)
+            .ok_or(Error::WrongImage)
+    };
+    let contents = |header: &[u8]| {
+        let start = usize_at(header, 24)?;
+        let size = usize_at(header, 32)?;
+        bytes
+            .get(start..)
+            .and_then(|b| b.get(..size))
+            .ok_or(Error::WrongImage)
+    };
+    let strings = |index| {
+        let header = section(index)?;
+        let data = contents(header)?;
+        if u32_at(header, 4)? != SHT_STRTAB || data.first() != Some(&0) || data.last() != Some(&0) {
+            return Err(Error::WrongImage);
+        }
+        Ok(data)
+    };
+    let names_table = strings(names)?;
+    let mut present = false;
+    for header in table.chunks_exact(SECTION_SIZE) {
+        let name = names_table
+            .get(u32_at(header, 0)? as usize..)
+            .ok_or(Error::WrongImage)?;
+        let regular = u32_at(header, 4)? == SHT_SYMTAB;
+        if regular != name.starts_with(b".symtab\0") {
+            return Err(Error::WrongImage);
+        }
+        if !regular {
+            continue;
+        }
+        let linked = u32_at(header, 40)? as usize;
+        let symbols = contents(header)?;
+        if present
+            || linked == names
+            || usize_at(header, 56)? != SYMBOL_SIZE
+            || symbols.len() < 2 * SYMBOL_SIZE
+            || symbols.len() % SYMBOL_SIZE != 0
+            || symbols[..SYMBOL_SIZE] != [0; SYMBOL_SIZE]
+        {
+            return Err(Error::WrongImage);
+        }
+        let strings = strings(linked)?;
+        let mut named = false;
+        for symbol in symbols.chunks_exact(SYMBOL_SIZE) {
+            let name = *strings
+                .get(u32_at(symbol, 0)? as usize)
+                .ok_or(Error::WrongImage)?;
+            named |= name != 0;
+        }
+        if !named {
+            return Err(Error::WrongImage);
+        }
+        present = true;
+    }
+    if !profile.ends_with(if present {
+        "-strip-none"
+    } else {
+        "-strip-symbols"
+    }) {
         return Err(Error::WrongImage);
     }
     Ok(())

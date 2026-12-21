@@ -26,6 +26,39 @@ pub(super) struct Operator {
 
 impl Operator {
     #[cfg(target_os = "linux")]
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn saturate_output(&self) -> usize {
+        assert!(self.output.buffer().is_empty());
+        super::supervision::saturate_pipe(self.output.get_ref())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn expect_delivery_failure(mut self, size: usize) {
+        // Keep both pipes open, without draining a single response byte.
+        let status = timeout(WAIT, async {
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    break status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("响应背压阻塞了验证监督或关闭");
+        self.finished = true;
+        assert_eq!(status.code(), Some(1));
+        assert!(self.output.buffer().is_empty());
+        assert_eq!(
+            rustix::io::ioctl_fionread(self.output.get_ref()).unwrap(),
+            size as u64
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn open(binary: &Path, subject: &str) -> Self {
         Self::spawn(&mut Command::new(binary), subject)
     }
@@ -86,6 +119,19 @@ impl Operator {
     }
 
     pub(super) async fn call(&mut self, operation: &str, body: &Value) -> Result<Value, Value> {
+        let _stage = super::Stage::start(match operation {
+            "prepare_research" | "prepare_backtest" => "prepare",
+            "build_factor" | "observe_factor_ready" | "advance_backtest_preparation" => "ready",
+            "issue_research_novelty" => "issue",
+            "admit_research" | "admit_backtest" => "admit",
+            "cancel_research" | "cancel_backtest" | "cancel_backtest_preparation" => "cancel",
+            "observe_research_novelty"
+            | "observe_backtest_preparation"
+            | "read_backtest_preparation"
+            | "observe_run" => "reopen",
+            "publish_private_strategy_revision" => "publish",
+            _ => "operator",
+        });
         let sent = self.send(operation, body).await;
         let (received, result) = self.receive().await;
         assert_eq!(received, sent);

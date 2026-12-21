@@ -7,7 +7,7 @@ use onlyalpha_strategy::{
     },
     definition::{CALLBACK_WIT_VERSION, StrategyDefinition},
 };
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 use tokio_postgres::Transaction;
 
 use super::{
@@ -18,19 +18,22 @@ use super::{
     research::semantic_root,
 };
 use crate::{
-    factor_build::{BuildError, FactorBuildService},
-    factor_confirmation::{FactorConfirmationError, FactorConfirmationService},
+    factor_build::{BuildError, PreparedBuild, ReadyFactorBinding, executable_fingerprint},
+    factor_confirmation::{FactorConfirmationError, load_confirmed_publication},
     runtime_generation::{RuntimeGenerations, describe_native_runtime},
     storage::{
-        AuthoritySession, AuthorityTransaction, canonical, insert_command, insert_receipt,
-        sha256_hex, stamp,
+        AuthoritySession, AuthorityTransaction, PostgresSettings, canonical, insert_command,
+        insert_receipt, read_ready_factors, sha256_hex, stamp,
     },
 };
 
+mod manual;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
+pub(crate) use manual::{ManualStrategy, historical_strategy, manual_strategy};
 
 use moving_average_strategy::MovingAverageStrategy;
+pub(crate) const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
 const SAVE: &str = "SAVE_PRIVATE_STRATEGY_DRAFT";
 const PUBLISH: &str = "PUBLISH_PRIVATE_STRATEGY_REVISION";
 const OUTCOME: &str = "PRIVATE_STRATEGY_AUTHORING";
@@ -42,32 +45,55 @@ struct NativeCallback {
     descriptor: Value,
 }
 
-fn native_callback() -> Result<&'static NativeCallback> {
-    // Installation is a process-wide property of the actually executing image.
-    static NATIVE: OnceLock<Result<NativeCallback>> = OnceLock::new();
+// The capability probe runs while describing the loaded image. Only the
+// caller that inspected that image supplies its digest, never a work request.
+pub(crate) fn registry_for_executable(
+    executable: &str,
+) -> Result<&'static NativeInstrumentRegistry> {
+    static REGISTRY: OnceLock<Result<(String, &'static NativeInstrumentRegistry)>> =
+        OnceLock::new();
     static ENTRIES: [NativeInstrumentEntry; 1] =
         [NativeInstrumentEntry::of::<MovingAverageStrategy>()];
+    let (pinned, registry) = REGISTRY
+        .get_or_init(|| {
+            let registry = NativeInstrumentRegistry::install(executable, &ENTRIES)
+                .map_err(|_| Error::Corrupt)?;
+            Ok((executable.to_owned(), registry))
+        })
+        .as_ref()
+        .map_err(|error| *error)?;
+    if pinned != executable {
+        return Err(Error::Conflict);
+    }
+    Ok(*registry)
+}
+
+fn callback_descriptor(installed: &Value, manifest: &[u8]) -> Result<Value> {
+    Ok(json!({
+        "schema_version":2,"interface_version":CALLBACK_WIT_VERSION,
+        "entry_point":MOVING_AVERAGE_ENTRY,
+        "executable_sha256":pin(&installed["loaded_image"]["artifact_sha256"])?,
+        "catalog_generation_fingerprint":pin(&installed["catalog"]["catalog_generation_fingerprint"])?,
+        "artifact_sha256":sha256_hex(manifest),
+    }))
+}
+
+fn native_callback() -> Result<&'static NativeCallback> {
+    static NATIVE: OnceLock<Result<NativeCallback>> = OnceLock::new();
     if let Some(captured) = NATIVE.get() {
         return captured.as_ref().map_err(|error| *error);
     }
     let installed = describe_native_runtime()?;
     let executable = pin(&installed["loaded_image"]["artifact_sha256"])?;
-    let catalog = pin(&installed["catalog"]["catalog_generation_fingerprint"])?;
     NATIVE
         .get_or_init(|| {
-            let registry = NativeInstrumentRegistry::install(executable, &ENTRIES)
-                .map_err(|_| Error::Corrupt)?;
+            let registry = registry_for_executable(executable)?;
             let manifest = registry
                 .artifact_manifest(MovingAverageStrategy::ENTRY_POINT)
                 .map_err(|_| Error::Corrupt)?;
             Ok(NativeCallback {
                 registry,
-                descriptor: json!({
-                    "schema_version":2,"interface_version":CALLBACK_WIT_VERSION,
-                    "entry_point":MovingAverageStrategy::ENTRY_POINT,
-                    "executable_sha256":executable,"catalog_generation_fingerprint":catalog,
-                    "artifact_sha256":sha256_hex(&manifest),
-                }),
+                descriptor: callback_descriptor(&installed, &manifest)?,
             })
         })
         .as_ref()
@@ -88,7 +114,44 @@ fn factor_error(error: FactorConfirmationError) -> Error {
     }
 }
 
-async fn verify_callback(subject: &AuthenticatedSubject, callback: &Value) -> Result<()> {
+struct VerifiedFactor {
+    ready: ReadyFactorBinding,
+    plan: PreparedBuild,
+}
+
+fn build_error(error: BuildError) -> Error {
+    match error {
+        BuildError::Denied => Error::Denied,
+        BuildError::Unavailable | BuildError::OutcomeUnknown => Error::Unavailable,
+        BuildError::Corrupt => Error::Corrupt,
+        _ => Error::MissingEvidence,
+    }
+}
+
+async fn verify_callback(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    callback: &Value,
+) -> Result<()> {
+    let native = native_callback()?;
+    verify_published_factors(
+        tx,
+        subject,
+        callback,
+        &native.descriptor,
+        Some(native.registry),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn verify_published_factors(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    callback: &Value,
+    descriptor: &Value,
+    loaded: Option<&NativeInstrumentRegistry>,
+) -> Result<BTreeMap<String, VerifiedFactor>> {
     exact_fields(
         callback,
         &[
@@ -101,7 +164,6 @@ async fn verify_callback(subject: &AuthenticatedSubject, callback: &Value) -> Re
             "factor_publications",
         ],
     )?;
-    let native = native_callback()?;
     for field in [
         "schema_version",
         "interface_version",
@@ -109,7 +171,7 @@ async fn verify_callback(subject: &AuthenticatedSubject, callback: &Value) -> Re
         "executable_sha256",
         "catalog_generation_fingerprint",
     ] {
-        if callback[field] != native.descriptor[field] {
+        if callback[field] != descriptor[field] {
             return Err(Error::Conflict);
         }
     }
@@ -122,14 +184,21 @@ async fn verify_callback(subject: &AuthenticatedSubject, callback: &Value) -> Re
     {
         return Err(Error::Invalid);
     }
-    native
-        .registry
-        .load(MovingAverageStrategy::ENTRY_POINT, definition)
-        .map_err(|_| Error::Conflict)?;
+    if let Some(registry) = loaded {
+        registry
+            .load(MovingAverageStrategy::ENTRY_POINT, definition)
+            .map_err(|_| Error::Conflict)?;
+    }
+    let image = pin(&descriptor["executable_sha256"])?;
     let publications = &callback["factor_publications"];
     exact_fields(publications, MovingAverageStrategy::FACTORS)?;
-    let owner = FactorConfirmationService::from_env().map_err(factor_error)?;
-    let builder = FactorBuildService::from_env().map_err(|_| Error::Unavailable)?;
+    if loaded.is_some() && executable_fingerprint().map_err(build_error)? != image {
+        return Err(Error::Conflict);
+    }
+    // Keep the immutable authoring commands in the strategy owner's transaction.
+    // READY still requires its own login and read snapshot.
+    let settings = PostgresSettings::from_env().map_err(|_| Error::Unavailable)?;
+    let mut plans = BTreeMap::new();
     for (alias, binding) in factors {
         let source = &publications[&alias];
         exact_fields(
@@ -141,43 +210,42 @@ async fn verify_callback(subject: &AuthenticatedSubject, callback: &Value) -> Re
                 "parameters",
             ],
         )?;
-        let confirmed = owner
-            .observe_confirmation(subject, &command(&source["confirmation_command_id"])?)
-            .await
-            .map_err(factor_error)?;
-        let published = owner
-            .observe_publication(
-                subject,
-                &command(&source["publication_command_id"])?,
-                &confirmed,
-            )
-            .await
-            .map_err(factor_error)?;
+        let published = load_confirmed_publication(
+            tx,
+            subject,
+            &command(&source["confirmation_command_id"])?,
+            &command(&source["publication_command_id"])?,
+        )
+        .await
+        .map_err(factor_error)?;
         if source["factor_id"] != published.factor_id()
             || binding.revision != published.revision_fingerprint()
         {
             return Err(Error::Conflict);
         }
-        let parameters = parse_parameters(&source["parameters"])?;
-        let (ready, expression) = builder
-            .ready_with_expression(subject, &published, &parameters)
-            .await
-            .map_err(|error| match error {
-                BuildError::Denied => Error::Denied,
-                BuildError::Unavailable | BuildError::OutcomeUnknown => Error::Unavailable,
-                BuildError::Corrupt => Error::Corrupt,
-                _ => Error::MissingEvidence,
-            })?;
-        if ready.builder_artifact()
-            != native.descriptor["executable_sha256"]
-                .as_str()
-                .ok_or(Error::Corrupt)?
-            || binding.expression_sha256 != sha256_hex(expression.canonical().as_bytes())
-        {
+        let plan = PreparedBuild::new(
+            image,
+            &published,
+            published.source_text(),
+            &parse_parameters(&source["parameters"])?,
+        )
+        .map_err(build_error)?;
+        if binding.expression_sha256 != sha256_hex(plan.expression().canonical().as_bytes()) {
             return Err(Error::Conflict);
         }
+        plans.insert(alias, plan);
     }
-    Ok(())
+    read_ready_factors(&settings, plans)
+        .await
+        .map_err(build_error)?
+        .into_iter()
+        .map(|(alias, (ready, plan))| {
+            if ready.builder_artifact() != image {
+                return Err(Error::Conflict);
+            }
+            Ok((alias, VerifiedFactor { ready, plan }))
+        })
+        .collect()
 }
 
 fn command(value: &Value) -> Result<CommandId> {
@@ -407,7 +475,7 @@ pub(super) async fn verify_strategy_origin(
     )
     .await?;
     if verify_native {
-        verify_callback(subject, &revision["callback"]).await?;
+        verify_callback(authority.sql(), subject, &revision["callback"]).await?;
     }
     Ok(())
 }
@@ -444,7 +512,7 @@ impl AdmissionService {
                     .await?;
                     RuntimeGenerations::open(&semantic_root()?, authority.semantic_store())?
                         .verify_current_image()?;
-                    verify_callback(subject, &record["callback"]).await?;
+                    verify_callback(tx, subject, &record["callback"]).await?;
                     Ok(publication(record, &outcome["result"]))
                 })
                 .await;
@@ -493,7 +561,7 @@ async fn write_strategy(
             )
             .await?
         };
-        verify_callback(subject, &callback["callback"]).await?;
+        verify_callback(tx, subject, &callback["callback"]).await?;
         return Ok(if save {
             outcome["result"].clone()
         } else {
@@ -535,7 +603,7 @@ async fn write_strategy(
         {
             return Err(Error::Conflict);
         }
-        verify_callback(subject, &request["callback"]).await?;
+        verify_callback(tx, subject, &request["callback"]).await?;
         let (payload, hash) = canonical(&draft(subject, request))?;
         if state.is_none() {
             tx.execute("INSERT INTO public.private_strategy_asset(strategy_id,schema_version) VALUES($1,1)",
@@ -561,7 +629,7 @@ async fn write_strategy(
         {
             return Err(Error::Conflict);
         }
-        verify_callback(subject, &draft["callback"]).await?;
+        verify_callback(tx, subject, &draft["callback"]).await?;
         let record = revision(&draft, &digest);
         let (payload, hash) = canonical(&record)?;
         let definition = StrategyDefinition::from_record(&record["callback"]["definition"])

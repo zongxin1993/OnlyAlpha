@@ -103,3 +103,7 @@ pub mod market_history {
         pub_export_macro: true,
     });
 }
+
+#[cfg(test)]
+#[path = "tests/frozen_window.rs"]
+mod frozen_window;

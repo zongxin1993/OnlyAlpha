@@ -1,20 +1,23 @@
-//! The Mac host alone launches the real Linux operator and the short-lived issuer.
-//! A separate connection controls PostgreSQL locks, without writing business state.
-use super::{WAIT, isolated_config, required, research_operator::Operator, unique_command};
+//! 业务视图只启动当前映像，独立签发方在指定屏障后执行冻结的来源决定。
+use super::{
+    WAIT,
+    deployment_issuance::{BINARY, Pending},
+    isolated_config, required,
+    research_operator::Operator,
+    unique_command,
+};
 use onlyalpha_json::{Value, json, parse_record};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output},
 };
 use tokio::time::timeout;
 use tokio_postgres::{Client, NoTls, Transaction};
 
 const ACTOR: &str = "onlyalpha-storage-operator";
 const NO_PREPARATION: &str = "NO_PREPARATION_FOR_SUBJECT";
-const BINARY: &str = "/artifacts/OnlyAlpha-A";
-const IMAGE: &str = "docker.io/library/rust@sha256:0a555e8b51945db91fd7b8411b4272bb5b8bfa04261d31eaeb2ada564bc02632";
 
 fn id() -> String {
     unique_command().as_str().to_owned()
@@ -32,58 +35,126 @@ fn output(result: Output) -> Value {
 }
 
 struct Deployment {
-    runner: String,
-    artifacts: PathBuf,
-    issuer: PathBuf,
     namespace: String,
     context: Value,
 }
 
+fn read_context() -> (Value, String, String) {
+    use std::{
+        fs::File,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let path = PathBuf::from(required("ONLYALPHA_STORAGE_TEST_PREPARATION_CONTEXT"));
+    let directory = path.parent().unwrap();
+    let id = super::preparation_context_id(directory);
+    let mut files = directory.read_dir().unwrap();
+    assert_eq!(files.next().unwrap().unwrap().path(), path);
+    assert!(files.next().is_none());
+    let mut file = File::options()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(&path)
+        .unwrap();
+    let meta = file.metadata().unwrap();
+    assert!(meta.is_file() && meta.nlink() == 1 && meta.len() <= 131_072);
+    assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(meta.mode() & 0o7777, 0o400);
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(131_073)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes.len() as u64, meta.len());
+    for after in [file.metadata().unwrap(), path.symlink_metadata().unwrap()] {
+        assert_eq!(
+            (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()),
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        );
+    }
+    let digest = crate::sha256(&bytes);
+    assert_eq!(path, directory.join(format!("{digest}.json")));
+    let context = parse_record(&bytes, 131_072).unwrap();
+    assert_eq!(
+        onlyalpha_json::encode_record(&context, 131_072).unwrap(),
+        bytes
+    );
+    assert_eq!(context["context_id"], id);
+    assert_eq!(
+        context["semantic_store_id"],
+        required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID")
+    );
+    assert_eq!(
+        context["generation"],
+        required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION")
+    );
+    let fixture = super::preparation_fixture();
+    assert_eq!(context["release"], fixture["release_a"]);
+    for (key, source) in [
+        ("a", "recorded_a"),
+        ("b", "recorded_b"),
+        ("local", "csv"),
+        ("query", "query"),
+    ] {
+        assert!(context[key].is_object());
+        assert_eq!(context[key], fixture["sources"][source]);
+    }
+    for key in ["release", "generation"] {
+        let hash = field(&context, key);
+        assert!(
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+    }
+    assert_eq!(context["origin"]["kind"], "MANUAL_STRATEGY");
+    assert_eq!(context["peer_origin"]["kind"], "MANUAL_STRATEGY");
+    assert_ne!(context["origin"], context["peer_origin"]);
+    let peer = field(&context, "peer_subject")
+        .strip_prefix("onlyalpha-storage-observer-")
+        .unwrap();
+    super::CommandId::parse(peer).unwrap();
+    let request = &context["accepted_a"];
+    let receipt = &context["receipt_a"];
+    let command = field(request, "preparation_command_id");
+    super::CommandId::parse(command).unwrap();
+    let input = &request["input"];
+    assert_eq!(input["schema_version"], 2);
+    assert_eq!(input["profile"], "BTC_SPOT_NEXT_OPEN_BACKTEST_V1");
+    assert_eq!(input["initialize_fresh_runtime"], false);
+    let future = field(input, "backtest_command_id");
+    assert_ne!(command, future);
+    assert_eq!(receipt["command_id"], command);
+    assert_eq!(
+        receipt["runtime_work_id"],
+        super::derived_run("BACKTEST", future)
+    );
+    assert_eq!(input["expected_active_generation"], context["generation"]);
+    assert_eq!(input["release_manifest_fingerprint"], context["release"]);
+    assert_eq!(input["origin"], context["origin"]);
+    assert_eq!(input["source"], context["query"]);
+    let accepted = json!({
+        "schema_version":2,"contract":"ONLYALPHA_ACCEPTED_BACKTEST_PREPARATION_V2",
+        "semantic_store_id":context["semantic_store_id"],"owner":ACTOR,
+        "command_id":command,"input":input,"runtime_work_id":receipt["runtime_work_id"],
+        "accepted_at":receipt["accepted_at"]
+    });
+    assert_eq!(
+        receipt["accepted_fingerprint"],
+        crate::sha256(&onlyalpha_json::compact_bytes(&accepted))
+    );
+    (context, id, digest)
+}
+
 impl Deployment {
-    fn open() -> Self {
-        let runner = required("ONLYALPHA_STORAGE_LINUX_TEST_CONTAINER");
-        assert!(runner.len() == 64 && runner.bytes().all(|c| c.is_ascii_hexdigit()));
-        let path = required("ONLYALPHA_STORAGE_TEST_PREPARATION_CONTEXT");
-        let context = output(
-            Command::new("docker")
-                .args(["exec", &runner, "cat", &path])
-                .output()
-                .unwrap(),
+    fn open(context: Value) -> Self {
+        assert_eq!(required("ONLYALPHA_LINUX_RESEARCH_BIN_A"), BINARY);
+        assert_eq!(required("ONLYALPHA_SEMANTIC_STORE_ROOT"), "/owners");
+        assert!(
+            matches!(std::fs::symlink_metadata("/run/onlyalpha-deployment"), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
         );
-        assert_eq!(context["origin"]["kind"], "MANUAL_STRATEGY");
-        let issuer =
-            std::fs::canonicalize(required("ONLYALPHA_STORAGE_TEST_ISSUER_DIRECTORY")).unwrap();
-        assert!(issuer.join("issuer.json").is_file());
-        let mounts = output(
-            Command::new("docker")
-                .args([
-                    "inspect",
-                    "--type",
-                    "container",
-                    "--format",
-                    "{{json .Mounts}}",
-                    &runner,
-                ])
-                .output()
-                .unwrap(),
-        );
-        let mounts = mounts.as_array().unwrap();
-        for mount in mounts {
-            let source = Path::new(field(mount, "Source"));
-            assert!(
-                !issuer.starts_with(source) && !source.starts_with(&issuer),
-                "业务容器可访问部署凭据目录"
-            );
-        }
-        let artifacts = mounts
-            .iter()
-            .find(|m| m["Destination"] == "/artifacts")
-            .unwrap();
-        assert_eq!(artifacts["RW"], false);
         Self {
-            runner,
-            artifacts: field(artifacts, "Source").into(),
-            issuer,
             namespace: required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID"),
             context,
         }
@@ -92,16 +163,7 @@ impl Deployment {
         self.operator_for(ACTOR)
     }
     fn operator_for(&self, subject: &str) -> Operator {
-        let mut docker = Command::new("docker");
-        docker.args([
-            "exec",
-            "-i",
-            "--env",
-            "ONLYALPHA_OPERATOR_SUBJECT_ID",
-            &self.runner,
-            BINARY,
-        ]);
-        Operator::spawn(&mut docker, subject)
+        Operator::open(Path::new(BINARY), subject)
     }
     fn request(&self, source: &Value) -> Value {
         json!({"preparation_command_id":id(),"input":{"schema_version":2,"profile":"BTC_SPOT_NEXT_OPEN_BACKTEST_V1",
@@ -109,38 +171,10 @@ impl Deployment {
             "expected_active_generation":self.context["generation"],"initialize_fresh_runtime":false,"backtest_command_id":id()}})
     }
 
-    // Wait for the container before taking a lock subject to the Backend lock timeout.
-    // The host pipe carries one start signal. All command arguments are fixed at spawn.
-    fn issuer_ready(&self, source: &Value, operation: &str, subject: &str, grant: bool) -> Child {
-        let mut child = Command::new("docker")
-            .args([
-                "run",
-                "--rm",
-                "-i",
-                "--read-only",
-                "--platform",
-                "linux/arm64",
-                "--network",
-                &format!("container:{}", self.runner),
-                "--mount",
-                &format!(
-                    "type=bind,src={},dst=/artifacts,readonly",
-                    self.artifacts.display()
-                ),
-                "--mount",
-                &format!(
-                    "type=bind,src={},dst=/run/onlyalpha-deployment,readonly",
-                    self.issuer.display()
-                ),
-                "--env",
-                "ONLYALPHA_SEMANTIC_STORE_ROOT=/owners",
-                IMAGE,
-                "/bin/sh",
-                "-ec",
-                r#"echo READY && IFS= read -r start && [ "$start" = START ] && exec "$@""#,
-                "issuer",
-                BINARY,
-                "runtime-generation",
+    fn issuer_ready(&self, source: &Value, operation: &str, subject: &str, grant: bool) -> Pending {
+        Pending::ready(
+            "issuer",
+            &[
                 if grant {
                     "grant-backtest-source"
                 } else {
@@ -153,40 +187,21 @@ impl Deployment {
                 field(source, "source_id"),
                 field(source, "environment"),
                 field(source, "instrument_id"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut out = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        out.read_line(&mut line).unwrap();
-        assert_eq!(line, "READY\n", "部署容器未启动");
-        child.stdout = Some(out.into_inner());
-        child
+            ],
+        )
     }
     fn decision(
         &self,
-        child: Child,
+        child: Pending,
         operation: &str,
         source: &Value,
         subject: &str,
         allowed: bool,
     ) -> Value {
-        let receipt = output(child.wait_with_output().unwrap());
+        let receipt = child.success();
         let observed = output(
-            Command::new("docker")
-                .args([
-                    "exec",
-                    "--env",
-                    "ONLYALPHA_OPERATOR_SUBJECT_ID",
-                    &self.runner,
-                    BINARY,
-                    "runtime-generation",
-                    "observe-backtest-source",
-                    operation,
-                ])
+            Command::new(BINARY)
+                .args(["runtime-generation", "observe-backtest-source", operation])
                 .env("ONLYALPHA_OPERATOR_SUBJECT_ID", subject)
                 .output()
                 .unwrap(),
@@ -217,12 +232,9 @@ impl Deployment {
     }
     fn set_for(&self, source: &Value, operation: &str, subject: &str, grant: bool) -> Value {
         let mut child = self.issuer_ready(source, operation, subject, grant);
-        start(&mut child);
+        child.start();
         self.decision(child, operation, source, subject, grant)
     }
-}
-fn start(child: &mut Child) {
-    child.stdin.take().unwrap().write_all(b"START\n").unwrap();
 }
 
 async fn config(op: &mut Operator, original: &Value) -> Value {
@@ -546,7 +558,7 @@ async fn revoke_race(
         let sent = op.send("prepare_backtest", &req).await;
         // The preparation has taken its shared source lock and reached the Integration row.
         let preparing = waiter(&row, &node, None).await;
-        start(&mut child);
+        child.start();
         waiter(&row, issuer, Some(preparing)).await;
         row.rollback().await.unwrap();
         sent
@@ -566,7 +578,7 @@ async fn revoke_race(
             .query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
             .await
             .unwrap();
-        start(&mut child);
+        child.start();
         waiter(&scope, issuer, None).await;
         let sent = op.send("prepare_backtest", &req).await;
         waiter(&command, &node, None).await;
@@ -714,8 +726,15 @@ async fn integration_race(
 }
 
 pub(super) async fn verify() {
-    let host = Deployment::open();
+    let (context, context_id, digest) = read_context();
+    let host = Deployment::open(context);
     let mut op = host.operator();
+    let original = op
+        .call("observe_backtest_preparation", &host.context["accepted_a"])
+        .await
+        .unwrap();
+    assert_eq!(original["state"], "ACCEPTED");
+    assert_eq!(original["receipt"], host.context["receipt_a"]);
     let a = config(&mut op, &host.context["a"]).await;
     let b = config(&mut op, &host.context["b"]).await;
     let mut expected = a.clone();
@@ -752,12 +771,6 @@ pub(super) async fn verify() {
     verify_subject_observation(&host, &mut client, &source).await;
     drop(client);
     driver.await.unwrap().unwrap();
-    super::deployment_issuance::verify(
-        &host.runner,
-        &host.artifacts,
-        &host.issuer,
-        &host.namespace,
-        &host.context,
-    )
-    .await;
+    super::deployment_issuance::verify(&host.namespace, &host.context).await;
+    super::report(format_args!("preparation rechecked {context_id} {digest}"));
 }

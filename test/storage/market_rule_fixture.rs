@@ -1,10 +1,12 @@
-//! Independent expectations for the official BTCUSDT Spot sample and its original rule release.
-use onlyalpha_json::{Value, compact_bytes};
+//! Independent expectations for the official BTCUSDT sample and the frozen simulation rules.
+use onlyalpha_json::{Value, compact_bytes, json, parse_record};
 use sha2::{Digest, Sha256};
 
 const DAY_NS: i64 = 1_796_083_200_000_000_000;
 const MINUTE_NS: i64 = 60_000_000_000;
-const SNAPSHOT: &str = "17c1af454f64fa886870ea0c9b4faf276c98f10385084d13062c442cd1248afc";
+const SUBWINDOW_START: i64 = DAY_NS + (15 * 60 + 53) * MINUTE_NS;
+const SUBWINDOW_END: i64 = DAY_NS + (16 * 60 + 5) * MINUTE_NS;
+const SNAPSHOT: &str = "1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b";
 
 // Start with the ZIP/member pins in test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json.
 // Read the verified CSV in order. Spot normalizes each decimal before constructing OnlyPrice
@@ -15,8 +17,21 @@ const DAY_BARS: &str = "fccbb573203804fda37740d0a593fdac5dd12de8eec2dbe52292a9da
 const SUBWINDOW_BARS: &str = "38bc9aabdb991f338809217b8b1eeaacf455ec7f5d1cb9e2cbb3df662f131f00";
 const FIRST_TWO_BARS: &str = "dd22a1d7ffbeee72de2df3433dc8ee71ba92c0c3c1a5c18ebd4c87e2f90fa27c";
 
+/// 只选择已有官方原件中有独立摘要的 12 根，保留原修订及授权。
+pub(super) fn select_subwindow(source: &mut Value) {
+    assert_eq!(source["kind"], "RECORDED_REVISION");
+    assert_eq!(source["start_ns"], DAY_NS);
+    assert_eq!(source["end_ns"], DAY_NS + 1440 * MINUTE_NS);
+    source["start_ns"] = json!(SUBWINDOW_START);
+    source["end_ns"] = json!(SUBWINDOW_END);
+}
+
 fn digest(value: &Value) -> String {
-    Sha256::digest(compact_bytes(value))
+    sha256(&compact_bytes(value))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -64,8 +79,136 @@ pub(super) fn assert_rejected(
 }
 
 pub(super) fn assert_validated(validation: &Value, release: &Value) {
-    assert_eq!(release["schema_version"], 2);
-    assert_eq!(release["contract"], "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V2");
+    assert_execution_market(release);
+    assert_bar_validation(validation, release);
+}
+
+pub(super) fn assert_execution_market(release: &Value) {
+    assert_eq!(release["schema_version"], 3);
+    assert_eq!(release["contract"], "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V3");
+    check_self_digest(release, "release_manifest_fingerprint");
+    let history = &release["market_rule"];
+    let market = &release["execution_market"];
+    let installation = &market["installation"];
+    assert_eq!(release["execution_market_sha256"], digest(market));
+    assert_eq!(release["simulation_sha256"], digest(&release["simulation"]));
+    assert_eq!(
+        release["simulation"],
+        json!({
+            "basis":"FROZEN_SIMULATION","reference_policy":"MODEL_NEXT_OPEN",
+            "initial_cash":"10000","currency":"USDT","positions":[],
+            "buy_multiplier":"1.0002","sell_multiplier":"0.9998",
+            "fee_rate":"0.001","fee_currency":"USDT"
+        })
+    );
+    assert_eq!(installation["plugin_id"], "onlyalpha-market-crypto");
+    assert_eq!(installation["plugin_version"], "0.11.1");
+    assert_eq!(market["artifact_size"], 2_281_870);
+    assert_eq!(
+        installation["artifact_sha256"],
+        "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058"
+    );
+    assert_eq!(history["artifact_size"], 1_189_672);
+    assert_eq!(
+        history["artifact_sha256"],
+        "9bde1be423b8caef4f38987112d57533d93a421f652bef03ecbea143f0c858d4"
+    );
+    assert_eq!(installation["plugin_id"], history["plugin_id"]);
+    assert_eq!(installation["plugin_version"], history["plugin_version"]);
+    assert_eq!(installation["implementation"], "rust-component");
+    assert_eq!(
+        installation["world"],
+        "onlyalpha:provider/market-provider@1.0.0"
+    );
+    assert_eq!(
+        installation["products"],
+        json!([
+            "CRYPTO_SPOT",
+            "CRYPTO_USDM",
+            "BINANCE_SPOT_EXPERIMENTAL_NEXT_OPEN"
+        ])
+    );
+    assert_eq!(
+        installation["selected_product"],
+        "BINANCE_SPOT_EXPERIMENTAL_NEXT_OPEN"
+    );
+    assert_eq!(
+        installation["host_runtime_version"],
+        "onlyalpha-wasm-host/3.0.0"
+    );
+    assert_eq!(installation["component_handles"], 16);
+    assert_eq!(
+        installation["budget"],
+        json!({
+            "max_memory_bytes":16777216,"max_table_elements":10000,"max_instances":16,
+            "max_tables":16,"max_memories":4,"max_fuel_per_call":50000000,
+            "max_certification_fuel":50000000,"max_artifact_bytes":16777216,
+            "max_host_lift_bytes":16777216,"max_snapshot_bytes":262144,"max_output_items":100000
+        })
+    );
+    assert_ne!(installation["artifact_sha256"], history["artifact_sha256"]);
+    let root = std::path::PathBuf::from(std::env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT").unwrap())
+        .join("runtime/backtest-rule-originals");
+    for (descriptor, size) in [
+        (history, &history["artifact_size"]),
+        (installation, &market["artifact_size"]),
+    ] {
+        let sha = descriptor["artifact_sha256"].as_str().unwrap();
+        let bytes = std::fs::read(root.join(format!("{sha}.wasm"))).unwrap();
+        assert!((1..=16 * 1024 * 1024).contains(&bytes.len()));
+        assert_eq!(size.as_u64(), Some(bytes.len() as u64));
+        assert_eq!(sha, sha256(&bytes));
+    }
+    for key in ["snapshot_sha256", "period_minutes", "from_ns", "until_ns"] {
+        assert_eq!(market[key], history[key]);
+    }
+    let sha = history["snapshot_sha256"].as_str().unwrap();
+    assert_eq!(sha, SNAPSHOT);
+    let bytes = std::fs::read(root.join(format!("{sha}.snapshot.json"))).unwrap();
+    assert_eq!(bytes.len(), 5_428);
+    assert_eq!(sha, sha256(&bytes));
+    let document = parse_record(&bytes, 128 * 1024).unwrap();
+    assert_eq!(document["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(document["serverTime"], 1_797_675_174_874_i64);
+    assert_eq!(market["captured_at_ns"], 1_797_675_174_874_000_000_i64);
+    assert_eq!(
+        market["symbol_sha256"],
+        "cf0b6a96a49e0c7815b5cacf0d8208912ca3a1c5966095a3e34a57c3605afe8a"
+    );
+    assert_eq!(
+        market["rules_fingerprint"],
+        "c61dc50b1f93cfe2327544f892904905fa99ab1a8d9fb17bf27300fb88d04e2f"
+    );
+    let symbol = &document["symbols"][0];
+    assert_eq!(market["symbol_sha256"], digest(symbol));
+    assert_eq!(
+        market["captured_at_ns"],
+        history["configuration"]["captured_at_ns"]
+    );
+    assert_eq!(market["source_ref"], format!("exchangeInfo#{sha}"));
+    assert_eq!(
+        market["rules_fingerprint"],
+        digest(&json!({
+            "schema_version":1,"kind":"BINANCE_SPOT_RULE_SNAPSHOT",
+            "captured_at":{"schema_version":1,"unix_nanos":market["captured_at_ns"]},
+            "source_ref":market["source_ref"],"source_digest":market["symbol_sha256"],"raw_symbol":symbol
+        }))
+    );
+    let instrument = &market["instrument"];
+    assert_eq!(instrument["raw_symbol"]["value"], "BTCUSDT");
+    assert_eq!(instrument["base_currency"]["code"], "BTC");
+    assert_eq!(instrument["quote_currency"]["code"], "USDT");
+    assert_eq!(
+        instrument["settlement_currency"],
+        instrument["quote_currency"]
+    );
+    assert_eq!(instrument["price_precision"], 2);
+    assert_eq!(instrument["quantity_precision"], 5);
+    assert_eq!(market["calendar"]["calendar_id"]["value"], "CRYPTO_UTC");
+    assert_eq!(market["calendar"]["timezone"]["name"], "UTC");
+}
+
+fn assert_bar_validation(validation: &Value, release: &Value) {
     check_self_digest(release, "release_manifest_fingerprint");
     check_self_digest(validation, "validation_fingerprint");
     assert_eq!(validation["schema_version"], 1);
@@ -108,16 +251,17 @@ pub(super) fn assert_validated(validation: &Value, release: &Value) {
     } else if start == DAY_NS && end == DAY_NS + 2 * MINUTE_NS {
         (2, FIRST_TWO_BARS)
     } else {
-        assert_eq!(start, DAY_NS + (15 * 60 + 53) * MINUTE_NS);
-        assert_eq!(end, DAY_NS + (16 * 60 + 5) * MINUTE_NS);
+        assert_eq!(start, SUBWINDOW_START);
+        assert_eq!(end, SUBWINDOW_END);
         (12, SUBWINDOW_BARS)
     };
     assert_eq!(validation["bar_count"], expected.0);
     assert_eq!(validation["bars_sha256"], expected.1);
 }
 
-/// The original files stay in the paired test store. Only the independently opened
-/// test view loses A's configuration. The Postgres receipts and ClickHouse rows are shared.
+/// The original files stay in the paired test store. Only the independently
+/// opened test view loses or swaps rule originals. PostgreSQL and ClickHouse
+/// still serve the same receipts and sealed rows.
 pub(super) async fn assert_original_rule_recovery(
     binary: &std::path::Path,
     actor: &str,
@@ -126,6 +270,8 @@ pub(super) async fn assert_original_rule_recovery(
     a_receipt: &Value,
     a_release: &Value,
     b_release: &Value,
+    other_generation: &Value,
+    price_tick: &Value,
     collection_eligible_segment: &Value,
 ) {
     use super::{research_dataset::fault::copy_tree, research_operator::Operator, unique_command};
@@ -159,6 +305,118 @@ pub(super) async fn assert_original_rule_recovery(
             .env("ONLYALPHA_SOURCE_INSTALLATIONS", &installations);
         Operator::spawn(&mut process, actor)
     };
+    // Challenge the content address and the semantic binding independently.
+    let originals = copy.0.join("runtime/backtest-rule-originals");
+    let artifact = |descriptor: &Value| {
+        originals.join(format!(
+            "{}.wasm",
+            descriptor["artifact_sha256"].as_str().unwrap()
+        ))
+    };
+    let execution = artifact(&a_release["execution_market"]["installation"]);
+    let preserved = copy.0.join("retained-execution");
+    fs::rename(&execution, &preserved).unwrap();
+    for failure in ["MISSING_EVIDENCE", "CORRUPT"] {
+        if failure == "CORRUPT" {
+            fs::copy(artifact(&b_release["market_rule"]), &execution).unwrap();
+        }
+        let mut operator = open();
+        assert_eq!(
+            operator
+                .call("validate_backtest_input", a_request)
+                .await
+                .unwrap_err()["code"],
+            failure
+        );
+        assert_eq!(
+            operator
+                .call("observe_backtest_preparation", a_request)
+                .await
+                .unwrap()["receipt"],
+            *a_receipt
+        );
+        operator.close().await;
+    }
+    fs::rename(preserved, &execution).unwrap();
+    let alternate = super::runtime_generation::deployment(
+        binary,
+        &[
+            "runtime-generation",
+            "observe-backtest-release",
+            price_tick.as_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(alternate["release_manifest_fingerprint"], *price_tick);
+    assert_eq!(alternate["schema_version"], 3);
+    assert_eq!(
+        alternate["semantic_store_id"],
+        a_release["semantic_store_id"]
+    );
+    assert_ne!(
+        alternate["market_rule"]["snapshot_sha256"],
+        a_release["market_rule"]["snapshot_sha256"]
+    );
+    let snapshot = |release: &Value| {
+        originals.join(format!(
+            "{}.snapshot.json",
+            release["market_rule"]["snapshot_sha256"].as_str().unwrap()
+        ))
+    };
+    let primary = snapshot(a_release);
+    let retained_snapshot = copy.0.join("retained-snapshot");
+    fs::rename(&primary, &retained_snapshot).unwrap();
+    fs::copy(snapshot(&alternate), &primary).unwrap();
+    let mut substituted = open();
+    assert_eq!(
+        substituted
+            .call("validate_backtest_input", a_request)
+            .await
+            .unwrap_err()["code"],
+        "CORRUPT"
+    );
+    assert_eq!(
+        substituted
+            .call("observe_backtest_preparation", a_request)
+            .await
+            .unwrap()["receipt"],
+        *a_receipt
+    );
+    substituted.close().await;
+    fs::rename(retained_snapshot, &primary).unwrap();
+    let (client, connection) = super::isolated_config()
+        .connect(tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let before = authority_counts(&client).await;
+    let mut unissued = super::runtime_generation::deployment(
+        binary,
+        &[
+            "runtime-generation",
+            "observe-backtest-release",
+            other_generation.as_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(unissued["market_rule"], a_release["market_rule"]);
+    assert_ne!(
+        unissued["runtime_generation_fingerprint"],
+        b_release["runtime_generation_fingerprint"]
+    );
+    for key in [
+        "market_rule",
+        "execution_market",
+        "execution_market_sha256",
+        "simulation",
+        "simulation_sha256",
+    ] {
+        unissued[key] = b_release[key].clone();
+    }
+    assert_resealed_foreign_release_denied(binary, actor, &copy.0, a_release, unissued);
+    assert_eq!(authority_counts(&client).await, before);
+    drop(client);
+    driver.await.unwrap().unwrap();
     let config = |release: &Value| {
         let sha = release["market_rule"]["configuration_sha256"]
             .as_str()
@@ -248,4 +506,115 @@ pub(super) async fn assert_original_rule_recovery(
     assert_eq!(seen["receipt"], receipt);
     assert!(!sealed.try_exists().unwrap());
     independent.close().await;
+}
+
+async fn authority_counts(client: &tokio_postgres::Client) -> Vec<i64> {
+    client
+        .query_one(
+            "SELECT ARRAY[(SELECT count(*) FROM public.backtest_release_issuance),
+                      (SELECT count(*) FROM public.research_preparation),
+                      (SELECT count(*) FROM public.backtest_run_attempt),
+                      (SELECT count(*) FROM public.backtest_source_authorization)]",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+fn assert_resealed_foreign_release_denied(
+    binary: &std::path::Path,
+    actor: &str,
+    root: &std::path::Path,
+    original: &Value,
+    unissued: Value,
+) {
+    use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, process::Command};
+    let mut changed = original.clone();
+    changed["execution_market"]["captured_at_ns"] = json!(
+        original["execution_market"]["captured_at_ns"]
+            .as_i64()
+            .unwrap()
+            + 1000
+    );
+    let mut budget = original.clone();
+    budget["execution_market"]["installation"]["budget"]["max_tables"] = json!(15);
+    let mut instrument = original.clone();
+    instrument["execution_market"]["instrument"]["quantity_precision"] = json!(4);
+    let mut candidates = vec![changed, budget, instrument];
+    for candidate in &mut candidates {
+        candidate["execution_market_sha256"] = json!(digest(&candidate["execution_market"]));
+    }
+    let mut retired = original.clone();
+    for field in [
+        "execution_market",
+        "execution_market_sha256",
+        "simulation",
+        "simulation_sha256",
+    ] {
+        retired.as_object_mut().unwrap().remove(field).unwrap();
+        let mut incomplete = original.clone();
+        incomplete.as_object_mut().unwrap().remove(field).unwrap();
+        candidates.push(incomplete);
+    }
+    retired["market_rule"]
+        .as_object_mut()
+        .unwrap()
+        .remove("artifact_size")
+        .unwrap();
+    retired["schema_version"] = json!(2);
+    retired["contract"] = json!("ONLYALPHA_LOCAL_BACKTEST_RELEASE_V2");
+    candidates.push(retired.clone());
+    retired
+        .as_object_mut()
+        .unwrap()
+        .remove("market_rule")
+        .unwrap();
+    retired["schema_version"] = json!(1);
+    retired["contract"] = json!("ONLYALPHA_LOCAL_BACKTEST_RELEASE_V1");
+    candidates.push(retired);
+    let mut missing = original.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("market_rule")
+        .unwrap();
+    candidates.push(missing);
+    let corrupt = candidates
+        .into_iter()
+        .map(|value| (value, "RESEARCH_RUNTIME_HISTORY_CORRUPT"));
+    for (mut candidate, expected) in
+        corrupt.chain([(unissued, "RESEARCH_RUNTIME_ORIGINAL_MISSING")])
+    {
+        let key = "release_manifest_fingerprint";
+        candidate.as_object_mut().unwrap().remove(key).unwrap();
+        let fingerprint = digest(&candidate);
+        candidate[key] = json!(fingerprint);
+        check_self_digest(&candidate, key);
+        let path = root
+            .join("runtime/backtest-release-manifests")
+            .join(format!("{fingerprint}.json"));
+        let mut bytes = compact_bytes(&candidate);
+        bytes.push(b'\n');
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o400)
+            .open(path)
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        let output = Command::new(binary)
+            .env("ONLYALPHA_SEMANTIC_STORE_ROOT", root)
+            .env("ONLYALPHA_OPERATOR_SUBJECT_ID", actor)
+            .args([
+                "runtime-generation",
+                "observe-backtest-release",
+                &fingerprint,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr.trim_ascii_end(), expected.as_bytes());
+    }
 }

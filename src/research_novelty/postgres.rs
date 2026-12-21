@@ -5,8 +5,13 @@ use tokio_postgres::{Row, Transaction};
 
 use super::{
     Error, LIMIT, MAX_ENTRIES, OriginalAdmission, Result, canonical, digest,
-    identity::subject_guard, parse, pin, profile::PG_FAMILIES, signed,
+    identity::subject_guard,
+    parse, pin,
+    profile::{MANUAL_FAMILY, PG_FAMILIES},
+    signed,
 };
+
+mod lifecycle;
 
 pub(super) async fn verify_namespace(tx: &Transaction<'_>, expected: &str) -> Result<()> {
     let binding = tx.query_opt(
@@ -57,6 +62,7 @@ pub(super) async fn verify_pristine(tx: &Transaction<'_>) -> Result<()> {
     if empty { Ok(()) } else { Err(Error::Conflict) }
 }
 
+#[derive(PartialEq)]
 struct SourceEvent {
     index: i64,
     family: String,
@@ -115,7 +121,7 @@ pub(super) async fn history(
         let key = match family.as_str() {
             "RESEARCH_RUN" => "run_id",
             "RESEARCH_ATTEMPT" => "attempt_id",
-            "PRODUCT_COMMAND_ADMISSION" | "PRODUCT_COMMAND_RECEIPT" => "command_id",
+            "PRODUCT_COMMAND_ADMISSION" | "PRODUCT_COMMAND_RECEIPT" | MANUAL_FAMILY => "command_id",
             _ => return Err(Error::Invalid),
         };
         let first = prior.insert((family.clone(), locator.clone()));
@@ -129,7 +135,24 @@ pub(super) async fn history(
         if source_row[key] != locator {
             return Err(Error::Invalid);
         }
-        if family == "RESEARCH_RUN" {
+        if family == MANUAL_FAMILY {
+            if operation != "INSERT"
+                || source_row["schema_version"] != 2
+                || source_row.as_object().map(onlyalpha_json::Map::len) != Some(6)
+                || !source_row["preparation_command_id"]
+                    .as_str()
+                    .is_some_and(crate::storage::uuid4)
+            {
+                return Err(Error::Invalid);
+            }
+            for field in [
+                "decision_fingerprint",
+                "policy_fingerprint",
+                "freeze_record_fingerprint",
+            ] {
+                pin(&source_row[field])?;
+            }
+        } else if family == "RESEARCH_RUN" && first {
             if source_row["state"] != "QUEUED"
                 || source_row["revision"].as_u64() != Some(0)
                 || source_row["origin_kind"] != "GENERAL"
@@ -154,10 +177,6 @@ pub(super) async fn history(
                 return Err(Error::Invalid);
             }
             pin(&source_row["admission_resolution_fingerprint"])?;
-        } else if family == "RESEARCH_ATTEMPT" {
-            // Attempt and scientific histories have dedicated readers in the
-            // subsequent lifecycle stages. A partial reader cannot certify absence.
-            return Err(Error::Unavailable);
         }
         events.push(SourceEvent {
             index,
@@ -167,6 +186,7 @@ pub(super) async fn history(
             operation,
         });
     }
+    lifecycle::verify(&events)?;
     if exact_head {
         verify_current_rows(tx, frontier).await?;
     }
@@ -185,6 +205,11 @@ async fn verify_current_rows(tx: &Transaction<'_>, frontier: i64) -> Result<()> 
             UNION ALL SELECT 'RESEARCH_ATTEMPT',attempt_id::text,to_jsonb(t) FROM public.research_run_attempt t
             UNION ALL SELECT 'PRODUCT_COMMAND_ADMISSION',command_id::text,to_jsonb(a) FROM public.product_command_admission a
             UNION ALL SELECT 'PRODUCT_COMMAND_RECEIPT',command_id::text,to_jsonb(p) FROM public.product_command_receipt p
+            UNION ALL SELECT 'QUALIFICATION_DECISION',q.command_id::text,jsonb_build_object(
+                'command_id',q.command_id,'decision_fingerprint',q.decision_fingerprint,
+                'policy_fingerprint',q.policy_fingerprint,'preparation_command_id',q.preparation_command_id,
+                'freeze_record_fingerprint',q.freeze_record_fingerprint,'schema_version',q.schema_version)
+                FROM public.qualification_command_admission q
         )
         SELECT NOT EXISTS (SELECT FROM public.research_source_history WHERE event_index > $1)
           AND NOT EXISTS(
@@ -202,10 +227,40 @@ async fn verify_current_rows(tx: &Transaction<'_>, frontier: i64) -> Result<()> 
 }
 
 impl History {
+    pub(super) fn has_qualifications(&self) -> bool {
+        self.0.iter().any(|event| event.family == MANUAL_FAMILY)
+    }
+
+    /// A verified decision covers only its exact, immutable journal prefix in
+    /// this transaction. A matching index or command ID alone is insufficient.
+    pub(super) fn new_qualifications(
+        &self,
+        verified: Option<&History>,
+    ) -> Result<impl Iterator<Item = (&str, &Value)>> {
+        let remaining = match verified {
+            Some(prefix) => self
+                .0
+                .strip_prefix(prefix.0.as_slice())
+                .ok_or(Error::Invalid)?,
+            None => self.0.as_slice(),
+        };
+        Ok(remaining
+            .iter()
+            .filter(|event| event.family == MANUAL_FAMILY)
+            .map(|event| (event.locator.as_str(), &event.source_row)))
+    }
+
     pub(super) fn cut(&self, family: &str, selected: i64) -> Result<Value> {
-        if !(0..=self.0.len() as i64).contains(&selected) || !PG_FAMILIES.contains(&family) {
+        if !(0..=self.0.len() as i64).contains(&selected) {
             return Err(Error::Invalid);
         }
+        let (schema, enumeration) = if family == MANUAL_FAMILY {
+            (2, 3)
+        } else if PG_FAMILIES.contains(&family) {
+            (1, 1)
+        } else {
+            return Err(Error::Invalid);
+        };
         let mut entries = Vec::new();
         for event in self.0[..selected as usize]
             .iter()
@@ -218,8 +273,8 @@ impl History {
         }
         signed(
             json!({
-                "schema_version":1, "source_family":family, "source_schema_version":1,
-                "enumeration_contract_version":1, "cut_boundary":format!("JOURNAL_INDEX:{selected}"),
+                "schema_version":1, "source_family":family, "source_schema_version":schema,
+                "enumeration_contract_version":enumeration, "cut_boundary":format!("JOURNAL_INDEX:{selected}"),
                 "completeness_proof":"SOURCE_TRANSACTIONAL_JOURNAL_V1", "entries":entries,
             }),
             "cut_fingerprint",
@@ -260,7 +315,7 @@ impl History {
                         return Err(Error::Invalid);
                     }
                 }
-                "RESEARCH_RUN" => {
+                "RESEARCH_RUN" if event.operation != "UPDATE" => {
                     if runs
                         .insert(event.locator.as_str(), &event.source_row)
                         .is_some()
@@ -268,6 +323,7 @@ impl History {
                         return Err(Error::Invalid);
                     }
                 }
+                "RESEARCH_RUN" | "RESEARCH_ATTEMPT" | MANUAL_FAMILY => {}
                 _ => return Err(Error::Unavailable),
             }
         }
@@ -285,6 +341,10 @@ impl History {
                 let run_id = receipt["outcome_id"].as_str().ok_or(Error::Invalid)?;
                 if receipt["outcome_kind"] != "RESEARCH_RUN"
                     || !runs.contains_key(run_id)
+                    || receipt["accepted_at"] != runs[run_id]["queued_at"]
+                    || crate::storage::research_run_id(
+                        &crate::admission::CommandId::parse(command).map_err(|_| Error::Invalid)?,
+                    ) != run_id
                     || receipts_by_run
                         .insert(run_id, (*command, *receipt))
                         .is_some()
@@ -294,6 +354,7 @@ impl History {
             }
         }
         const COMMANDS_PER_BATCH: usize = 16;
+        let mut seen_subject = false;
         let ordered_runs: Vec<_> = runs.into_iter().collect();
         for batch in ordered_runs.chunks(COMMANDS_PER_BATCH) {
             let commands: Vec<_> = batch
@@ -328,9 +389,7 @@ impl History {
                 } else {
                     exact_admission(tx, original).await?
                 };
-                if identity == subject {
-                    return Err(Error::Stale);
-                }
+                seen_subject |= identity == subject;
             }
         }
         // Admit-only commands (for example an unrelated grant) may be present,
@@ -340,7 +399,11 @@ impl History {
                 return Err(Error::Unavailable);
             }
         }
-        Ok(())
+        if seen_subject {
+            Err(Error::Stale)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -361,10 +424,14 @@ async fn admission_rows(
         "SELECT proof.* FROM unnest($1::text[]) requested(command_id)
          CROSS JOIN LATERAL (
              SELECT row_to_json(a)::text, row_to_json(m)::text, h.fingerprint,
-                    CASE WHEN octet_length(h.payload) <= $2 THEN h.payload END, a.command_id::text
+                    CASE WHEN octet_length(h.payload) <= $2 THEN h.payload END, a.command_id::text,
+                    to_char(c.accepted_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
              FROM public.research_novelty_admission a
              JOIN public.research_novelty_admission_subject m USING (command_id, admission_fingerprint)
              JOIN public.research_factor_study_authorization h ON h.command_id=a.command_id AND h.run_id=a.run_id
+             JOIN public.product_command_receipt c ON c.command_id=h.command_id AND c.outcome_id=h.run_id::text
+                 AND c.command_kind='CREATE_RESEARCH_RUN' AND c.outcome_kind='RESEARCH_RUN'
+                 AND c.command_fingerprint=a.command_fingerprint
              WHERE a.command_id=requested.command_id::uuid ORDER BY m.ordinal LIMIT 2
          ) proof",
         &[&commands, &(max_payload_bytes as i32)],
@@ -411,7 +478,44 @@ fn verify_admission_row(row: &Row, original: OriginalAdmission<'_>) -> Result<St
         .ok_or(Error::Unavailable)?;
     let authorization = parse(auth.as_bytes())?;
     let specification_fingerprint = digest(specification)?;
+    let owner = authorization["actor_id"].as_str().ok_or(Error::Invalid)?;
+    crate::admission::AuthenticatedSubject::from_authenticated_identity(owner)
+        .map_err(|_| Error::Invalid)?;
+    let input = &authorization["request"];
+    let contract = match specification["study"]["schema_version"].as_u64() {
+        Some(1) if input.get("sampling").is_none() => "ONLYALPHA_NATIVE_RESEARCH_RUN_COMMAND_V1",
+        Some(2)
+            if crate::admission::study_for(input)
+                .is_ok_and(|plan| plan.to_record() == specification["study"]) =>
+        {
+            "ONLYALPHA_NATIVE_RESEARCH_RUN_COMMAND_V2"
+        }
+        _ => return Err(Error::Invalid),
+    };
+    let expected = digest(&json!({"contract":contract,"owner":owner,"input":input}))?;
+    let prepared = &authorization["prepared_inputs"];
+    let binding = &prepared["frozen_binding"];
     if crate::storage::sha256_hex(auth.as_bytes()) != auth_digest
+        || canonical(&authorization)? != auth
+        || expected != command_fingerprint
+        || authorization["accepted_at"] != row.try_get::<_, &str>(5).map_err(|_| Error::Invalid)?
+        || authorization["factor_id"] != specification["revision"]["factor_id"]
+        || authorization["factor_revision_fingerprint"]
+            != specification["revision"]["revision_fingerprint"]
+        || authorization["factor_proposal_fingerprint"]
+            != specification["revision"]["proposal_fingerprint"]
+        || authorization["factor_confirmation_command_id"]
+            != input["factor_confirmation_command_id"]
+        || prepared["authoring_generation_fingerprint"]
+            != specification["authoring_generation_fingerprint"]
+        || binding["scope"] != json!({"run_id":run_id,"owner":owner,"namespace":namespace})
+        || binding["kind"] != "RESEARCH"
+        || binding["schema_version"] != 1
+        || binding["specification_fingerprint"] != specification_fingerprint
+        || binding["runtime_generation"] != specification["runtime_generation_fingerprint"]
+        || binding["runtime_work_binding"] != prepared["runtime_work_binding"]
+        || input["runtime_generation_fingerprint"]
+            != specification["runtime_generation_fingerprint"]
         || parent["schema_version"].as_u64() != Some(2)
         || parent["command_id"] != command_id
         || parent["command_fingerprint"] != command_fingerprint

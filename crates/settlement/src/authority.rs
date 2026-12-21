@@ -1,14 +1,19 @@
-use crate::model::*;
+use crate::{
+    finite::{Finite, check_order, unfilled_terminal},
+    model::*,
+};
 use bigdecimal::{BigDecimal, Zero};
-use onlyalpha_domain::base::OnlyDomainModel;
+use onlyalpha_domain::{base::OnlyDomainModel, execution::OnlyOrderSnapshot};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone)]
 pub struct Authority {
     config: Value,
     capacity: usize,
-    instructions: BTreeMap<String, Value>,
-    orders: BTreeMap<String, Value>,
+    instructions: BTreeMap<String, Arc<Value>>,
+    orders: BTreeMap<String, Arc<Value>>,
+    issued: u64,
+    finite: Option<Finite>,
 }
 impl Authority {
     pub fn new(config: Value, capacity: usize) -> Result<Self, Error> {
@@ -40,7 +45,69 @@ impl Authority {
             capacity,
             instructions: BTreeMap::new(),
             orders: BTreeMap::new(),
+            issued: 0,
+            finite: None,
         })
+    }
+
+    /// Only for an externally authenticated single-instrument BACKTEST whole-fill model.
+    /// Each of the 512 slots covers one outstanding instruction or future whole fill.
+    pub fn new_finite_cash(config: Value) -> Result<Self, Error> {
+        let mut owner = Self::new(config, 512)?;
+        if owner.config["runtime_kind"] != "BACKTEST" {
+            return Err(err("SETTLEMENT_FINITE_CASH_CONFIG"));
+        }
+        owner.finite = Some(Finite::new(&owner.config, &owner.checkpoint())?);
+        Ok(owner)
+    }
+
+    /// The admitted contract is usable only while this exact order still has
+    /// its future whole-fill slot. Both execution and confirmed release consume it.
+    pub fn pending_whole_fill(&self, order: &str) -> Result<&Value, Error> {
+        let state = self
+            .finite
+            .as_ref()
+            .ok_or_else(|| err("SETTLEMENT_FINITE_CASH_CONFIG"))?;
+        let admitted = self
+            .orders
+            .get(order)
+            .ok_or_else(|| err("SETTLEMENT_ORDER_NOT_ADMITTED"))?;
+        if !state.future.contains(order) {
+            return Err(err("SETTLEMENT_WHOLE_FILL_NOT_PENDING"));
+        }
+        admitted
+            .get("fill_contract")
+            .ok_or_else(|| err("SETTLEMENT_FILL_CONTRACT"))
+    }
+
+    /// Return the original instruction input. Registration and cold replay
+    /// both reject a second instruction for the same trade before indexing it.
+    pub fn finite_trade(&self, trade: &str) -> Result<&Value, Error> {
+        let finite = self
+            .finite
+            .as_ref()
+            .ok_or_else(|| err("SETTLEMENT_FINITE_CASH_CONFIG"))?;
+        finite
+            .trades
+            .get(trade)
+            .and_then(|id| self.instructions.get(id))
+            .map(|row| &row["instruction"]["input"])
+            .filter(|input| input["trade"] == trade)
+            .ok_or_else(|| err("SETTLEMENT_FINITE_TRADE_PROOF"))
+    }
+
+    /// Execution must supply the authenticated Order owner snapshot from the
+    /// same candidate. Neither a cancel request nor a missing fill is proof.
+    pub fn release_unfilled(&mut self, snapshot: &OnlyOrderSnapshot) -> Result<(), Error> {
+        let finite = self
+            .finite
+            .as_mut()
+            .ok_or_else(|| err("SETTLEMENT_FINITE_CASH_CONFIG"))?;
+        let order = self
+            .orders
+            .get(snapshot.order_id().value())
+            .ok_or_else(|| err("SETTLEMENT_ORDER_NOT_ADMITTED"))?;
+        finite.release(snapshot, order)
     }
 
     /// Resource admission before external submission. Quantity precision is the owning Instrument's.
@@ -126,33 +193,47 @@ impl Authority {
         if total == 0 {
             return Err(err("SETTLEMENT_ORDER_QUANTITY"));
         }
-        if let FillLimit::Quantum(quantum) = fill_limit(contract, precision)?
+        let limit = fill_limit(contract, precision)?;
+        if self.finite.is_some() && !matches!(limit, FillLimit::Whole) {
+            return Err(err("SETTLEMENT_FINITE_CASH_MODEL"));
+        }
+        if let FillLimit::Quantum(quantum) = limit
             && total % quantum != 0
         {
             return Err(err("SETTLEMENT_FILL_QUANTUM_ORDER"));
         }
-        let ordinal = self
-            .orders
-            .get(order)
-            .map(|v| v["ordinal"].clone())
-            .unwrap_or_else(|| json!(self.orders.len() + 1));
+        let ordinal = match self.orders.get(order) {
+            Some(original) => uint(&original["ordinal"])?,
+            None => self
+                .issued
+                .checked_add(1)
+                .ok_or_else(|| err("SETTLEMENT_SEQUENCE_EXHAUSTED"))?,
+        };
         let mut value = json!({"ordinal":ordinal,"order":order,"scope":scope_value,"side":side,"quantity":amount,"precision":precision});
         if let Some(contract) = contract {
             value["fill_contract"] = contract.clone();
         }
-        bounded(&value, 2048)?;
         if let Some(old) = self.orders.get(order) {
-            return if *old == value {
+            return if old.as_ref() == &value {
                 Ok(())
             } else {
                 Err(err("SETTLEMENT_ORDER_BINDING_CONFLICT"))
             };
         }
+        let value = Arc::new(value);
+        if let Some(finite) = &mut self.finite {
+            finite.admit(order, value.clone(), self.capacity, !self.orders.is_empty())?;
+            self.orders.insert(order.into(), value);
+            self.issued = ordinal;
+            return Ok(());
+        }
+        bounded(&value, 2048)?;
         if self.orders.len() >= self.capacity {
             return Err(err("SETTLEMENT_ADMISSION_CAPACITY"));
         }
         let mut candidate = self.clone();
         candidate.orders.insert(order.into(), value);
+        candidate.issued = ordinal;
         candidate.check_budget()?;
         candidate.check_size()?;
         *self = candidate;
@@ -203,19 +284,7 @@ impl Authority {
         }
         Ok(())
     }
-    pub fn register(&mut self, instruction: &Instruction) -> Result<(), Error> {
-        let input = &instruction.value["input"];
-        if OWNER.iter().any(|k| self.config[k] != input["scope"][k])
-            || self.config["currency"] != input["currency"]
-        {
-            return Err(err("SETTLEMENT_OWNER_CONTEXT"));
-        }
-        if let Some(old) = self.instructions.get(instruction.id()) {
-            if old["instruction"] != instruction.value {
-                return Err(err("SETTLEMENT_INSTRUCTION_CONFLICT"));
-            }
-            return Ok(());
-        }
+    fn check_original_sources(&self, input: &Value) -> Result<(), Error> {
         for old in self.instructions.values() {
             let prior = &old["instruction"]["input"];
             if prior["trade"] == input["trade"]
@@ -237,6 +306,25 @@ impl Authority {
                 return Err(err("SETTLEMENT_CALENDAR_VERSION_CONFLICT"));
             }
         }
+        Ok(())
+    }
+
+    pub fn register(&mut self, instruction: &Instruction) -> Result<(), Error> {
+        let input = &instruction.value["input"];
+        if OWNER.iter().any(|k| self.config[k] != input["scope"][k])
+            || self.config["currency"] != input["currency"]
+        {
+            return Err(err("SETTLEMENT_OWNER_CONTEXT"));
+        }
+        if let Some(old) = self.instructions.get(instruction.id()) {
+            if old["instruction"] != instruction.value {
+                return Err(err("SETTLEMENT_INSTRUCTION_CONFLICT"));
+            }
+            return Ok(());
+        }
+        if self.finite.is_none() {
+            self.check_original_sources(input)?;
+        }
 
         let order = self
             .orders
@@ -254,10 +342,11 @@ impl Authority {
         match fill_limit(order.get("fill_contract"), precision)? {
             FillLimit::Whole
                 if quantity != units(&order["quantity"], precision)?
-                    || self
-                        .instructions
-                        .values()
-                        .any(|v| v["instruction"]["input"]["order"] == input["order"]) =>
+                    || self.finite.is_none()
+                        && self
+                            .instructions
+                            .values()
+                            .any(|v| v["instruction"]["input"]["order"] == input["order"]) =>
             {
                 return Err(err("SETTLEMENT_WHOLE_FILL_QUANTITY_OR_COUNT"));
             }
@@ -266,7 +355,7 @@ impl Authority {
             }
             _ => {}
         }
-        if self.instructions.len() >= self.capacity {
+        if self.finite.is_none() && self.instructions.len() >= self.capacity {
             return Err(err("SETTLEMENT_ADMISSION_CAPACITY"));
         }
         let mut flags = json!({});
@@ -290,6 +379,12 @@ impl Authority {
             &maturity_body(&state, &request, json!(transitions), true, true)?,
             4096 - 80,
         )?;
+        let state = Arc::new(state);
+        if let Some(finite) = &mut self.finite {
+            finite.register(instruction.id(), state.clone(), &self.instructions)?;
+            self.instructions.insert(instruction.id().into(), state);
+            return Ok(());
+        }
         let mut candidate = self.clone();
         candidate
             .instructions
@@ -302,11 +397,14 @@ impl Authority {
     pub fn snapshot(&self, instruction: &str) -> Result<Value, Error> {
         self.instructions
             .get(instruction)
-            .cloned()
+            .map(|s| s.as_ref().clone())
             .ok_or_else(|| err("SETTLEMENT_INSTRUCTION_UNKNOWN"))
     }
     pub fn snapshots(&self) -> Vec<Value> {
-        self.instructions.values().cloned().collect()
+        self.instructions
+            .values()
+            .map(|s| s.as_ref().clone())
+            .collect()
     }
     pub fn sequence_head(&self) -> u64 {
         self.instructions
@@ -317,12 +415,22 @@ impl Authority {
     pub fn due(&self, through: &str) -> Result<Vec<Value>, Error> {
         let end = day(&json!(through))?;
         let mut rows = vec![];
-        for (id, s) in &self.instructions {
+        let mut visit = |id: &str, s: &Value| -> Result<(), Error> {
             for k in AXES {
                 let effective = &s["instruction"]["schedule"][k];
                 if s["flags"][k] == false && day(effective)? <= end {
                     rows.push(json!({"instruction":id,"transition":k,"effective_on":effective,"version":s["version"],"before_hash":digest(s),"scope":s["instruction"]["input"]["scope"]}));
                 }
+            }
+            Ok(())
+        };
+        if let Some(finite) = &self.finite {
+            for id in &finite.pending {
+                visit(id, &self.instructions[id])?;
+            }
+        } else {
+            for (id, s) in &self.instructions {
+                visit(id, s)?;
             }
         }
         rows.sort_by_key(|r| {
@@ -348,6 +456,7 @@ impl Authority {
         let old = self
             .instructions
             .get(id)
+            .map(Arc::as_ref)
             .ok_or_else(|| err("SETTLEMENT_INSTRUCTION_UNKNOWN"))?;
         for item in old["maturities"].as_array().expect("maturities") {
             if item["request"] == request {
@@ -392,7 +501,13 @@ impl Authority {
             .as_array_mut()
             .expect("array")
             .push(json!({"request":request,"result":result}));
-        bounded(&state, 49152)?;
+        let state = Arc::new(state);
+        if let Some(finite) = &mut self.finite {
+            finite.mature(id, &state, self.instructions.len())?;
+            self.instructions.insert(id.into(), state);
+            return Ok(Maturity { value: result });
+        }
+        bounded(&state, STATE_BYTES)?;
         let mut candidate = self.clone();
         candidate.instructions.insert(id.into(), state);
         candidate.check_budget()?;
@@ -401,7 +516,7 @@ impl Authority {
         Ok(Maturity { value: result })
     }
     fn check_size(&self) -> Result<(), Error> {
-        if onlyalpha_json::compact_len(&self.checkpoint()) > 33554432 {
+        if onlyalpha_json::compact_len(&self.checkpoint()) > CHECKPOINT_BYTES {
             return Err(err("SETTLEMENT_CHECKPOINT_BOUND"));
         }
         Ok(())
@@ -416,11 +531,57 @@ impl Authority {
         } else {
             1
         };
-        json!({"schema_version":version,"config":self.config,"capacity":self.capacity,"orders":self.orders,"instructions":self.instructions})
+        let orders = self
+            .orders
+            .iter()
+            .map(|(k, v)| (k, v.as_ref()))
+            .collect::<BTreeMap<_, _>>();
+        let instructions = self
+            .instructions
+            .iter()
+            .map(|(k, v)| (k, v.as_ref()))
+            .collect::<BTreeMap<_, _>>();
+        json!({"schema_version":version,"config":self.config,"capacity":self.capacity,"orders":orders,"instructions":instructions})
     }
 
     pub fn restore(&mut self, v: &Value, expected: &str) -> Result<(), Error> {
-        bounded(v, 33554432)?;
+        self.restore_inner(v, expected, None)
+    }
+
+    /// For a verified finite cash composition, replay the exact Order inventory
+    /// along with the original Settlement checkpoint. The latter has no field
+    /// for unused orders. Without Order evidence `restore` keeps them reserved.
+    pub fn restore_with_orders<'a>(
+        &mut self,
+        v: &Value,
+        expected: &str,
+        orders: impl IntoIterator<Item = &'a OnlyOrderSnapshot>,
+    ) -> Result<(), Error> {
+        if self.finite.is_none() {
+            return Err(err("SETTLEMENT_FINITE_CASH_CONFIG"));
+        }
+        let originals = v["orders"]
+            .as_object()
+            .ok_or_else(|| err("SETTLEMENT_CHECKPOINT_ORDERS"))?;
+        let mut inventory = BTreeMap::new();
+        for order in orders {
+            let id = order.order_id().value();
+            if !originals.contains_key(id) || inventory.insert(id, order).is_some() {
+                return Err(err("SETTLEMENT_CHECKPOINT_ORDER_COVERAGE"));
+            }
+        }
+        self.restore_inner(v, expected, Some(inventory))
+    }
+
+    fn restore_inner(
+        &mut self,
+        v: &Value,
+        expected: &str,
+        inventory: Option<BTreeMap<&str, &OnlyOrderSnapshot>>,
+    ) -> Result<(), Error> {
+        if self.finite.is_none() {
+            bounded(v, CHECKPOINT_BYTES)?;
+        }
         fields(
             v,
             &[
@@ -432,27 +593,77 @@ impl Authority {
             ],
         )?;
         if !matches!(v["schema_version"].as_u64(), Some(1 | 2))
-            || digest(v) != expected
             || v["config"] != self.config
             || v["capacity"] != self.capacity
         {
             return Err(err("SETTLEMENT_CHECKPOINT_CONTEXT"));
         }
+        if self.finite.is_some() {
+            Finite::check_checkpoint(v)?;
+        }
+        if digest(v) != expected {
+            return Err(err("SETTLEMENT_CHECKPOINT_CONTEXT"));
+        }
+        let rows = v["instructions"]
+            .as_object()
+            .filter(|r| self.finite.is_some() || r.len() <= self.capacity)
+            .ok_or_else(|| err("SETTLEMENT_CHECKPOINT_INSTRUCTIONS"))?;
+        let orders = v["orders"]
+            .as_object()
+            .filter(|r| self.finite.is_some() || r.len() <= self.capacity)
+            .ok_or_else(|| err("SETTLEMENT_CHECKPOINT_ORDERS"))?;
+        let mut by_order = BTreeMap::<&str, Vec<(&String, &Value)>>::new();
+        for (id, state) in rows {
+            let order = text(&state["instruction"]["input"]["order"])?;
+            if !orders.contains_key(order) {
+                return Err(err("SETTLEMENT_CHECKPOINT_INSTRUCTION"));
+            }
+            by_order.entry(order).or_default().push((id, state));
+        }
+        let mut terminals = BTreeMap::new();
+        if let Some(inventory) = inventory {
+            if inventory.len() != orders.len() {
+                return Err(err("SETTLEMENT_CHECKPOINT_ORDER_COVERAGE"));
+            }
+            for (id, snapshot) in inventory {
+                let order = orders
+                    .get(id)
+                    .ok_or_else(|| err("SETTLEMENT_CHECKPOINT_ORDER_COVERAGE"))?;
+                check_order(snapshot, order)?;
+                // Only the authenticated whole-fill path has this one-to-one
+                // relation. A pending order has no settlement instruction yet.
+                let consistent = match by_order.get(id).map(Vec::as_slice) {
+                    None => snapshot.filled_quantity().value().is_zero(),
+                    Some([(_, state)]) => {
+                        snapshot.status().as_str() == "FILLED"
+                            && snapshot.fill_count() == &bigdecimal::num_bigint::BigInt::from(1)
+                            && snapshot.last_trade_id().as_ref().is_some_and(|trade| {
+                                state["instruction"]["input"]["trade"] == trade.value()
+                            })
+                    }
+                    Some(_) => false,
+                };
+                if !consistent {
+                    return Err(err("SETTLEMENT_CHECKPOINT_ORDER_FILL"));
+                }
+                if unfilled_terminal(snapshot) {
+                    terminals.insert(id, snapshot);
+                }
+            }
+        }
         if !self.instructions.is_empty() || !self.orders.is_empty() {
-            return if self.checkpoint() == *v {
+            let matches = self.finite.as_ref().is_none_or(|finite| {
+                finite.released.len() == terminals.len()
+                    && terminals.iter().all(|(id, snapshot)| {
+                        finite.released.get(*id) == Some(&digest(&snapshot.to_record()))
+                    })
+            });
+            return if matches && self.checkpoint() == *v {
                 Ok(())
             } else {
                 Err(err("SETTLEMENT_RESTORE_FRESH_ONLY"))
             };
         }
-        let rows = v["instructions"]
-            .as_object()
-            .filter(|r| r.len() <= self.capacity)
-            .ok_or_else(|| err("SETTLEMENT_CHECKPOINT_INSTRUCTIONS"))?;
-        let orders = v["orders"]
-            .as_object()
-            .filter(|r| r.len() <= self.capacity)
-            .ok_or_else(|| err("SETTLEMENT_CHECKPOINT_ORDERS"))?;
         let mut ordered = Vec::new();
         for (key, value) in orders {
             let mut order_fields =
@@ -470,10 +681,14 @@ impl Authority {
             ordered.push((uint(&value["ordinal"])?, key, value));
         }
         ordered.sort_by_key(|row| row.0);
-        let mut fresh = Self::new(self.config.clone(), self.capacity)?;
+        let mut fresh = if self.finite.is_some() {
+            Self::new_finite_cash(self.config.clone())?
+        } else {
+            Self::new(self.config.clone(), self.capacity)?
+        };
         // Replay complete preceding orders before later admissions. Remaining-quantity slots only decrease.
         for (ordinal, key, value) in ordered {
-            if ordinal != fresh.orders.len() as u64 + 1 {
+            if Some(ordinal) != fresh.issued.checked_add(1) {
                 return Err(err("SETTLEMENT_CHECKPOINT_ORDER_SEQUENCE"));
             }
             let precision = u8::try_from(uint(&value["precision"])?)
@@ -504,13 +719,13 @@ impl Authority {
                 }
                 None => fresh.admit_order(scope_value, key, side, quantity, precision)?,
             }
-            if fresh.orders[key] != *value {
+            if fresh.orders[key].as_ref() != value {
                 return Err(err("SETTLEMENT_CHECKPOINT_ORDER_CANONICAL"));
             }
-            for (id, state) in rows
-                .iter()
-                .filter(|(_, s)| s["instruction"]["input"]["order"] == *key)
-            {
+            if let Some(snapshot) = terminals.get(key.as_str()) {
+                fresh.release_unfilled(snapshot)?;
+            }
+            for (id, state) in by_order.remove(key.as_str()).unwrap_or_default() {
                 let instruction = compile(state["instruction"]["input"].clone())?;
                 if instruction.id() != id || instruction.value != state["instruction"] {
                     return Err(err("SETTLEMENT_CHECKPOINT_INSTRUCTION"));
@@ -688,3 +903,7 @@ fn validate_fill_quantum_contract(contract: &Value, precision: u8) -> Result<(),
 #[cfg(test)]
 #[path = "tests/authority_fill_quantum.rs"]
 mod fill_quantum_tests;
+
+#[cfg(test)]
+#[path = "tests/finite_cash.rs"]
+mod finite_cash_tests;

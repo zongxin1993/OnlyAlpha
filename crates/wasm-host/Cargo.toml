@@ -18,6 +18,7 @@ http = { version = "=1.5.0", default-features = false, features = ["std"] }
 onlyalpha-broker = { path = "../broker" }
 onlyalpha-json = { path = "../json", default-features = false }
 onlyalpha-domain = { path = "../domain" }
+onlyalpha-fee = { path = "../fee" }
 onlyalpha-operators = { path = "../operators" }
 onlyalpha-runtime = { path = "../runtime" }
 onlyalpha-strategy = { path = "../strategy" }

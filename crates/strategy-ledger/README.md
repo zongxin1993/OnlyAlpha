@@ -16,6 +16,10 @@
 
 ## 公开接口
 
+[`Manager::checkpoint_state`](src/recovery.rs) 返回原配置的借用、策略账本状态和完整检查点的 SHA-256。普通对账借用原始命令计算摘要，归因和恢复另取完整原件。
+
+[`Manager::new_finite_cash`](src/manager.rs) 只接受 `BACKTEST`、配置 schema 1 和单个策略资金簇，分配本金须等于账户初始现金。该路径把命令按段写入内存，沿用原资金、费用、别名与成交归属。已结束周期可精确查回。通用 `new` 保留原准入限制。
+
 现金现货配置 schema 3 按同一成交的 Position 投影和 Settlement 身份应用策略归属。报价币现款和原币费用各自保留，基础币费用随实际净到账或净出库数量计入持仓结果，第三币费用保持原币证据。
 
 [`Manager::apply_position_trade`](src/manager.rs) 核对实际 Position 原成交的策略簇、标的、交易序号、金额及真实分配结果，把完整成交证据身份写入 Ledger 原 TRADE。Funding 在此有序原前缀复核，恢复时即使已有后续成交，也以该笔 Funding 入账时的前缀重建。
@@ -36,11 +40,13 @@ pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest, equity_return};
 ```
 
-[恢复入口](src/recovery.rs) 支持按原文字节和调用方持有的摘要恢复。`restore_record` 用于已经持有记录的组件，校验规范表示和同一摘要，并复用所属 Manager 的配置、重放和候选安装检查。 `restore_record_with_funding` 需要原 Position 与冻结来源证明。`restore_record_extension` 仅接受当前日志的精确延伸。
+[恢复入口](src/recovery.rs) 使用接收方的独立配置和预期摘要。有限现金路径对外仍按检查点 2 输出完整有序的命令。`restore` 和 `restore_record` 分别从原文字节和规范记录重放，`restore_record_with_funding` 需要原 Position 与冻结来源证明。`restore_exact_extension` 和 `restore_record_extension` 还要求原命令前缀逐项相同且严格增长，每条新增命令须产生一条新回执。完整状态与摘要核对通过后才替换当前账本。
 
 ## 状态与生命周期
 
 账本由内存状态和经过校验的恢复记录构成；Execution / Runtime 协调持久化和账户、持仓的关联提交。策略归属与执行身份必须保留，不能以汇总值代替原始引用。
+
+候选按页共享不可变的回执、别名、订单归属、已入账成交关系和仓位分配归属。迟到的成交观察可以确认订单归属，费用调整仍须核对已入账成交、订单和策略簇。检查点 2 保留完整映射，冷恢复按原命令重建索引。
 
 ## 使用与验证
 
@@ -48,10 +54,10 @@ pub use model::{Error, Outcome, Status, digest, equity_return};
 
 当前没有独立 Cargo 示例目标；可从公开入口和所属测试查看调用方式。
 
-在仓库根目录执行：
+执行组包含[有限现金账本延伸用例](src/tests/recovery_extension_tests.rs)。在仓库根目录可运行以下命令。
 
 ```sh
-cargo test -p onlyalpha-strategy-ledger
+python3 scripts/unit_tests.py --trading-golden execution
 cargo doc -p onlyalpha-strategy-ledger --no-deps
 ```
 

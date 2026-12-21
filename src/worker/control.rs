@@ -1,0 +1,850 @@
+//! One bounded batch. Only this task owns the original writer connection.
+mod cancellation;
+use super::{
+    channel::{Commands, Reporter},
+    pipe,
+    process::{self, Completed, Event},
+    schedule::{Control, Operation, Schedule},
+};
+use crate::{
+    admission::{
+        AdmissionError, AdmissionService, CommandId, Execution, OperatorRequest, RunCommandKind,
+        admission_error, cancellation_command, semantic_root,
+    },
+    runtime_generation::{RuntimeGenerations, VerifiedExecution},
+    storage::{
+        self, AuthoritySession,
+        attempt::{self, Candidate, Claim, Ownership, Stopped},
+    },
+};
+use cancellation::Cancellation;
+use onlyalpha_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{sleep_until, timeout_at},
+};
+
+type Result<T> = std::result::Result<T, String>;
+const TIMEOUT: &str = "控制会话超过时限，停止派发并按原命令查证。";
+const BUDGET: Duration = Duration::from_secs(5);
+fn message(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+struct Pending {
+    candidate: Candidate,
+    input: Option<Execution>,
+    proof: Arc<VerifiedExecution>,
+}
+
+struct Active {
+    #[cfg(feature = "worker-launch-diagnostic")]
+    slot: usize,
+    claim: Claim,
+    proof: Arc<VerifiedExecution>,
+    stop: Option<oneshot::Sender<()>>,
+    supervisor: Option<tokio::task::JoinHandle<()>>,
+    pid: Option<u32>,
+    result: Option<std::result::Result<Completed, Stopped>>,
+    spawn_error: Option<process::SpawnError>,
+    cancelled: bool,
+    dispatched: bool,
+    pending: bool,
+    exit: Option<process::Exit>,
+}
+
+impl Active {
+    fn awaiting_dispatch(&self) -> bool {
+        self.pid.is_some()
+            && self.exit.is_none()
+            && self.result.is_none()
+            && !self.pending
+            && !self.cancelled
+            && !self.dispatched
+    }
+
+    async fn join(&mut self, release: &process::Release) -> Result<()> {
+        if !release.matches(self.pid, self.exit.as_ref()) {
+            return Err("缺少与原启动对应的释放证明。".into());
+        }
+        // 收到结束事件时启动、回收和复核已经汇合。这里仅确认监督任务本身退出。
+        self.supervisor
+            .take()
+            .ok_or("原监督任务丢失。")?
+            .await
+            .map_err(message)?;
+        self.stop.take();
+        Ok(())
+    }
+
+    fn event(&self, generation: &str, name: &str) -> Value {
+        let mut value = json!({"event":name,"worker_id":self.claim.worker(),"generation":generation,
+            "run_id":self.claim.run_id().as_str(),"attempt_id":self.claim.attempt_id().as_str(),
+            "attempt_number":self.claim.number(),"fencing_token":self.claim.fence(),
+            "kind":match self.claim.kind(){ RunCommandKind::Research=>"RESEARCH",RunCommandKind::Backtest=>"BACKTEST" }});
+        #[cfg(feature = "worker-launch-diagnostic")]
+        {
+            value["slot"] = json!(self.slot);
+            if let Some(pid) = self.pid {
+                value["pid"] = json!(pid);
+            }
+        }
+        if let Some(exit) = &self.exit {
+            exit.record(&mut value);
+        }
+        value
+    }
+
+    fn update(&mut self, owned: Ownership) -> Result<()> {
+        match owned {
+            Ownership::Lost | Ownership::Stopped(_) => {
+                return Err("执行权已失效，停止原尝试。".into());
+            }
+            Ownership::CancelRequested => {
+                self.cancelled = true;
+                if let Some(stop) = self.stop.take() {
+                    // 只有已确认的取消才发送。失权、隔离和排空仍关闭通道。
+                    let _ = stop.send(());
+                }
+            }
+            Ownership::Active => {}
+        }
+        Ok(())
+    }
+}
+
+type PreparedRows = Vec<(CommandId, std::result::Result<Pending, AdmissionError>)>;
+
+struct Assembly {
+    deadline: Instant,
+    task: tokio::task::JoinHandle<Result<PreparedRows>>,
+}
+
+// Retain the join handle on timeout. Losing a select race to a heartbeat
+// must not restart the page budget or detach a blocked reader.
+async fn next_page(pending: &mut Option<Assembly>) -> Result<PreparedRows> {
+    let assembly = pending.as_mut().ok_or(TIMEOUT)?;
+    let deadline = assembly.deadline;
+    let result = timeout_at(deadline.into(), &mut assembly.task)
+        .await
+        .map_err(|_| TIMEOUT)?;
+    pending.take();
+    if Instant::now() >= deadline {
+        return Err(TIMEOUT.into());
+    }
+    result.map_err(message)?
+}
+
+struct Batch {
+    shutdown: super::Shutdown,
+    scan: attempt::Scan,
+    assembling: Option<Assembly>,
+    worker: String,
+    generation: String,
+    queue: VecDeque<Pending>,
+    slots: [Option<Active>; 2],
+    events: mpsc::Sender<Event>,
+    ready: Option<(usize, Arc<process::Dispatch>)>,
+    failed: bool,
+    output: Reporter,
+    commands: Option<Commands>,
+    cancel: Option<Cancellation>,
+}
+
+impl Batch {
+    fn skip(&mut self, id: &CommandId, reason: &str) {
+        self.failed = true;
+        self.output
+            .report(json!({"event":"candidate_skipped","run_id":id.as_str(),"reason":reason}));
+    }
+
+    fn request(&mut self, request: OperatorRequest, schedule: Option<&mut Schedule>) {
+        let id = request.id;
+        let (original, kind) = match (cancellation_command(&request.body), request.op.as_str()) {
+            (Ok(original), "cancel_research") => (original, RunCommandKind::Research),
+            (Ok(original), "cancel_backtest") => (original, RunCommandKind::Backtest),
+            _ => {
+                self.output.report(
+                    json!({"request_id":id,"error":admission_error(AdmissionError::Invalid)}),
+                );
+                return;
+            }
+        };
+        if self.output.is_draining()
+            || self.cancel.is_some()
+            || self.ready.is_some()
+            || schedule.is_some_and(|s| s.enqueue(Control::Command).is_err())
+        {
+            self.output.report(
+                json!({"request_id":id,"error":admission_error(AdmissionError::Unavailable)}),
+            );
+            return;
+        }
+        self.cancel = Some(Cancellation::new(id, original, kind));
+    }
+
+    fn receive_command(
+        &mut self,
+        frame: Result<Option<OperatorRequest>>,
+        schedule: Option<&mut Schedule>,
+    ) -> bool {
+        match frame {
+            Ok(Some(request)) => {
+                self.request(request, schedule);
+                true
+            }
+            Ok(None) => false,
+            Err(_) => {
+                self.output.report(json!({"event":"control_rejected","error":admission_error(AdmissionError::Invalid)}));
+                self.failed = true;
+                false
+            }
+        }
+    }
+
+    async fn cancel(&mut self, session: &mut AuthoritySession) -> Result<()> {
+        let subject = &self.commands.as_ref().ok_or("认证主体缺失。")?.subject;
+        let (id, command, result) =
+            Cancellation::submit(&mut self.cancel, async |command, kind| {
+                attempt::request_cancel(session, subject, command, kind).await
+            })
+            .await?;
+        match result {
+            Ok(()) => {
+                self.output.report(json!({"request_id":id,"result":{"command_id":command.as_str(),"cancellation_recorded":true}}));
+                for slot in self.slots.iter_mut().flatten() {
+                    if slot.claim.command_id() == &command {
+                        slot.update(Ownership::CancelRequested)?;
+                    }
+                }
+                // 保留原队序。预读过的 RUNNING 可能已无活动尝试，仍须锁内核对并
+                // 收尾。排队时已经取消的作业由同一检查跳过，不派发新尝试。
+            }
+            Err(e) => {
+                let fatal = match &e {
+                    attempt::Error::Storage(_) => Some(TIMEOUT.to_owned()),
+                    attempt::Error::OutsideScope => Some(message(&e)),
+                    _ => None,
+                };
+                self.output
+                    .report(json!({"request_id":id,"error":admission_error(e.into())}));
+                if let Some(reason) = fatal {
+                    return Err(reason);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn claim(
+        &mut self,
+        session: &mut AuthoritySession,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<()> {
+        let Some(next) = self.queue.pop_front() else {
+            return Ok(());
+        };
+        let decision = match attempt::claim(
+            session,
+            &next.candidate,
+            &next.proof,
+            &self.worker,
+            #[cfg(feature = "worker-launch-diagnostic")]
+            index,
+            next.input
+                .as_ref()
+                .map(|input| (input.specification.as_str(), input.admission.as_str())),
+            &mut self.shutdown,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(
+                error @ (attempt::Error::Unresolved
+                | attempt::Error::Missing
+                | attempt::Error::Mismatch),
+            ) => {
+                if crate::runtime_generation::diagnostic::ENABLED {
+                    return Err(message(error));
+                }
+                self.skip(
+                    &next.candidate.run_id,
+                    match error {
+                        attempt::Error::Unresolved => "UNRESOLVED",
+                        attempt::Error::Missing => "MISSING_EVIDENCE",
+                        _ => "MISMATCH",
+                    },
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(message(error)),
+        };
+        let Some(claim) = decision else { return Ok(()) };
+        if Instant::now() >= deadline || claim.valid_until() <= deadline {
+            return Err(TIMEOUT.into());
+        }
+        let input = next.input.ok_or("收尾作业没有计算输入。")?;
+        let (send, stop) = oneshot::channel();
+        let slot = self.slots[index].insert(Active {
+            #[cfg(feature = "worker-launch-diagnostic")]
+            slot: index,
+            claim,
+            proof: next.proof,
+            stop: Some(send),
+            supervisor: None,
+            pid: None,
+            result: None,
+            spawn_error: None,
+            cancelled: false,
+            dispatched: false,
+            pending: false,
+            exit: None,
+        });
+        self.output.report(slot.event(&self.generation, "claimed"));
+        slot.supervisor = Some(process::launch(
+            index,
+            &slot.claim,
+            input,
+            &self.generation,
+            slot.proof.clone(),
+            self.events.clone(),
+            stop,
+            deadline,
+        ));
+        Ok(())
+    }
+
+    async fn receive(&mut self, event: Event, schedule: &mut Schedule) -> Result<()> {
+        match event {
+            Event::Started(index, pid) => self.started(index, pid)?,
+            Event::Ready(index, release) => {
+                if !self.slots[index]
+                    .as_ref()
+                    .is_some_and(Active::awaiting_dispatch)
+                {
+                    release.revoke();
+                    return Ok(());
+                }
+                if self.ready.is_some() {
+                    release.revoke();
+                    return Err("派发位置已占用。".into());
+                }
+                self.ready = Some((index, release));
+                if self.cancel.is_none() {
+                    schedule.enqueue(Control::Command).map_err(|_| TIMEOUT)?;
+                }
+            }
+            Event::Pending(index) => self.quarantine(index, None, None)?,
+            Event::Reaped(index, exit) => self.reaped(index, exit)?,
+            Event::Released(index, release) => {
+                let slot = self.slots[index].as_mut().ok_or("未找到待收尾的原尝试。")?;
+                slot.join(&release).await?;
+                if slot.pending {
+                    self.slots[index] = None;
+                    return Ok(());
+                }
+                #[cfg(feature = "worker-launch-diagnostic")]
+                if crate::runtime_generation::diagnostic::launch_failure(&slot.claim, index)
+                    .map_err(message)?
+                    && !release.confirmed_not_directory()
+                {
+                    return Err("缺少原 B 启动未创建的系统证明".into());
+                }
+                if let process::Release::NotCreated { spawn, .. } = &release {
+                    slot.spawn_error = *spawn;
+                }
+                slot.result = Some(if release.cancelled_after_join(slot.cancelled) {
+                    Err(Stopped::Cancelled)
+                } else {
+                    match release.outcome() {
+                        Ok(done) => Ok(done),
+                        Err(pipe::TransferError::Confirmed(failure)) => {
+                            Err(Stopped::Failed(failure))
+                        }
+                        Err(pipe::TransferError::Unverified(reason)) => {
+                            self.quarantine(index, None, Some(reason))?;
+                            // 已联结原监督任务，不再等待第二次 Released。
+                            self.slots[index] = None;
+                            return Ok(());
+                        }
+                    }
+                });
+                schedule
+                    .enqueue(Control::Finish(index))
+                    .map_err(|_| TIMEOUT)?;
+            }
+            Event::Unreaped(index, pid) => self.quarantine(index, Some(pid), None)?,
+        }
+        Ok(())
+    }
+
+    fn started(&mut self, index: usize, pid: u32) -> Result<()> {
+        let slot = self.slots[index].as_mut().ok_or("未找到原启动请求。")?;
+        if slot.pid.is_some() || slot.exit.is_some() {
+            return Err("重复的启动身份。".into());
+        }
+        slot.pid = Some(pid);
+        let mut event = slot.event(&self.generation, "child_started");
+        event["pid"] = json!(pid);
+        self.output.report(event);
+        Ok(())
+    }
+
+    fn reaped(&mut self, index: usize, exit: process::Exit) -> Result<()> {
+        let slot = self.slots[index].as_mut().ok_or("回收身份丢失")?;
+        if slot.pid != Some(exit.pid()) || slot.exit.is_some() {
+            return Err("回收证明与原进程不符。".into());
+        }
+        slot.exit = Some(exit);
+        self.output.report(slot.event(&self.generation, "stopped"));
+        Ok(())
+    }
+
+    fn quarantine(
+        &mut self,
+        index: usize,
+        unreaped: Option<u32>,
+        reason: Option<String>,
+    ) -> Result<()> {
+        let slot = self.slots[index].as_mut().ok_or("未找到原监督身份。")?;
+        let mut event = if let Some(pid) = unreaped {
+            if slot.pid != Some(pid) || slot.exit.is_some() {
+                return Err("待回收身份与原进程不符。".into());
+            }
+            let mut event = slot.event(&self.generation, "reap_unconfirmed");
+            event["pid"] = json!(pid);
+            event
+        } else {
+            slot.event(&self.generation, "supervision_pending")
+        };
+        if let Some(reason) = reason {
+            event["reason"] = json!(reason);
+        }
+        slot.pending = true;
+        slot.stop.take();
+        self.output.report(event);
+        self.output
+            .draining
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.failed = true;
+        Ok(())
+    }
+
+    async fn step(
+        &mut self,
+        session: &mut AuthoritySession,
+        op: Operation,
+        deadline: Instant,
+    ) -> Result<()> {
+        match op {
+            Operation::Idle => {
+                // Only one ordinary control position is available for dispatch.
+                // The child runs in parallel once its handshake is complete.
+                if !self.output.is_draining()
+                    && self.slots.iter().flatten().all(|s| s.dispatched)
+                    && let Some(index) = self.slots.iter().position(Option::is_none)
+                {
+                    if self.queue.is_empty() && !self.scan.exhausted() && self.assembling.is_none()
+                    {
+                        self.page(session).await?;
+                    } else {
+                        self.claim(session, index, deadline).await?;
+                    }
+                }
+            }
+            Operation::Renew(index) => {
+                if let Some(slot) = &mut self.slots[index]
+                    && !slot.pending
+                {
+                    let ownership = attempt::renew(session, &mut slot.claim, &slot.proof)
+                        .await
+                        .map_err(message)?;
+                    slot.update(ownership)?;
+                    if !slot.cancelled {
+                        self.output.report(slot.event(&self.generation, "renewed"));
+                    }
+                }
+            }
+            Operation::Control(Control::Command) => {
+                if self.cancel.is_some() {
+                    return self.cancel(session).await;
+                }
+                let (index, release) = self.ready.take().ok_or("派发事件缺失。")?;
+                let Some(slot) = self.slots[index].as_mut() else {
+                    release.revoke();
+                    if self.output.is_draining() {
+                        return Ok(());
+                    }
+                    return Err("派发身份缺失。".into());
+                };
+                if !slot.awaiting_dispatch() {
+                    release.revoke();
+                    return Ok(());
+                }
+                let ownership = attempt::check(session, &mut slot.claim, &slot.proof)
+                    .await
+                    .map_err(message)?;
+                slot.update(ownership)?;
+                if slot.awaiting_dispatch() {
+                    let until = deadline.min(slot.claim.valid_until());
+                    if Instant::now() >= until {
+                        return Err(TIMEOUT.into());
+                    }
+                    // 执行权检查期间原进程可能已退出。仍由原监督者报告回收和
+                    // 汇合，单槽停止等待本身不代表写会话失权。
+                    if release.grant(until) {
+                        slot.dispatched = true;
+                        self.output
+                            .report(slot.event(&self.generation, "dispatched"));
+                    }
+                } else {
+                    release.revoke();
+                }
+            }
+            Operation::Control(Control::Finish(index)) => {
+                let mut slot = self.slots[index].take().ok_or("收尾身份缺失。")?;
+                let reported = match slot.result.take().ok_or("回收记录缺失。")? {
+                    _ if slot.cancelled => Stopped::Cancelled,
+                    Err(stopped) => stopped,
+                    Ok(done) => {
+                        if !slot.dispatched {
+                            return Err("未派发的尝试不得交接候选。".into());
+                        }
+                        let owned = attempt::check(session, &mut slot.claim, &slot.proof)
+                            .await
+                            .map_err(message)?;
+                        slot.update(owned)?;
+                        if slot.cancelled {
+                            // Cancellation discovered at handoff needs its own control slot.
+                            slot.result = Some(Ok(done));
+                            self.slots[index] = Some(slot);
+                            return Ok(());
+                        }
+                        if Instant::now() >= deadline.min(slot.claim.valid_until()) {
+                            return Err(TIMEOUT.into());
+                        }
+                        let mut event = slot.event(&self.generation, "candidate_verified");
+                        done.record_content(&mut event);
+                        // 3.4 will receive the private members here. No durable success or publication.
+                        let _members = done.members();
+                        self.output.report(event);
+                        return Ok(());
+                    }
+                };
+                // 只报告已提交的判定。收尾时才查到的取消优先于进程错误。
+                match attempt::finish_stopped(session, &mut slot.claim, &slot.proof, reported)
+                    .await
+                    .map_err(message)?
+                {
+                    Stopped::Cancelled => self
+                        .output
+                        .report(slot.event(&self.generation, "cancelled")),
+                    Stopped::Failed(failure) => {
+                        self.failed = true;
+                        let mut event = slot.event(&self.generation, "attempt_failed");
+                        event["stage"] = json!(format!("{failure:?}"));
+                        if let Some(error) = slot.spawn_error {
+                            error.record(&mut event);
+                        }
+                        self.output.report(event);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn page(&mut self, session: &mut AuthoritySession) -> Result<()> {
+        let free = self.slots.iter().filter(|s| s.is_none()).count();
+        let rows = attempt::candidates(session, &mut self.scan, free)
+            .await
+            .map_err(message)?;
+        // No writer, control slot or scheduler thread during dataset and image checks.
+        let deadline = Instant::now() + process::LIMIT;
+        let task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(async move {
+                let service = AdmissionService::from_env().map_err(message)?;
+                let root = semantic_root().map_err(message)?;
+                let registry = RuntimeGenerations::open(&root, service.settings.semantic_store())
+                    .map_err(message)?;
+                let mut prepared = Vec::new();
+                for (id, row) in rows {
+                    if Instant::now() >= deadline {
+                        return Err(TIMEOUT.into());
+                    }
+                    let candidate = match row {
+                        Ok((locator, finish_only)) => {
+                            prepare(&service, &registry, locator, finish_only).await
+                        }
+                        Err(e) => Err(e.into()),
+                    };
+                    prepared.push((id, candidate));
+                }
+                Ok(prepared)
+            })
+        });
+        self.assembling = Some(Assembly { deadline, task });
+        Ok(())
+    }
+
+    fn accept_page(&mut self, rows: PreparedRows) -> Result<()> {
+        for (id, pending) in rows {
+            match pending {
+                Ok(job) => self.queue.push_back(job),
+                Err(
+                    error @ (AdmissionError::Unavailable
+                    | AdmissionError::Configuration(_)
+                    | AdmissionError::OutcomeUnknown),
+                ) => return Err(message(error)),
+                Err(error) if crate::runtime_generation::diagnostic::ENABLED => {
+                    return Err(message(error));
+                }
+                Err(error) => self.skip(
+                    &id,
+                    match error {
+                        AdmissionError::MissingEvidence => "MISSING_EVIDENCE",
+                        AdmissionError::Denied => "DENIED",
+                        _ => "MISMATCH",
+                    },
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute(
+        &mut self,
+        session: &mut AuthoritySession,
+        rx: &mut mpsc::Receiver<Event>,
+    ) -> Result<()> {
+        let mut read = self.commands.is_some();
+        // 首次认领前没有续租时钟。等待原件时也响应控制管道，仍只允许一个普通请求。
+        let first = loop {
+            while read && self.output.accepts_input() {
+                let frame = match self
+                    .commands
+                    .as_mut()
+                    .expect("active command pipe")
+                    .try_next()
+                {
+                    Ok(std::task::Poll::Pending) => break,
+                    Ok(std::task::Poll::Ready(command)) => Ok(command),
+                    Err(error) => Err(error),
+                };
+                read = self.receive_command(frame, None);
+            }
+            if self.cancel.is_some() {
+                tokio::time::timeout(BUDGET, self.cancel(session))
+                    .await
+                    .map_err(|_| TIMEOUT)??;
+                continue;
+            }
+            if self.assembling.is_some() {
+                tokio::select! {
+                    prepared = next_page(&mut self.assembling) => self.accept_page(prepared?)?,
+                    request = async { self.commands.as_mut().expect("active command pipe").next().await },
+                        if read && self.output.accepts_input() => {
+                            read = self.receive_command(request, None);
+                        }
+                }
+                continue;
+            }
+            if self.queue.is_empty() && !self.scan.exhausted() && !self.output.is_draining() {
+                tokio::time::timeout(BUDGET, self.page(session))
+                    .await
+                    .map_err(|_| TIMEOUT)??;
+                continue;
+            }
+            if self.queue.is_empty() || self.output.is_draining() {
+                if !self.failed {
+                    self.output.report(json!({"event":"idle","worker_id":self.worker,"generation":self.generation}));
+                }
+                return Ok(());
+            }
+            let start = Instant::now();
+            let limit = start + BUDGET;
+            timeout_at(limit.into(), self.claim(session, 0, limit))
+                .await
+                .map_err(|_| TIMEOUT)??;
+            if self.slots[0].is_some() {
+                break start;
+            }
+        };
+        let mut schedule = Schedule::after_first_claim(first);
+        while self.slots.iter().flatten().any(|s| !s.pending)
+            || self.cancel.is_some()
+            || (!self.output.is_draining()
+                && (!self.queue.is_empty() || !self.scan.exhausted() || self.assembling.is_some()))
+        {
+            tokio::select! {
+                biased;
+                event=rx.recv()=>{
+                    self.receive(event.ok_or("监督通道已关闭。")?,&mut schedule).await?;
+                }
+                _=sleep_until(schedule.next_start().into())=>{
+                    let window=schedule.begin(Instant::now()).map_err(|_|TIMEOUT)?;
+                    let deadline=window.deadline();
+                    if self.slots.iter().flatten().any(|s|!s.pending && s.claim.valid_until()<=deadline){
+                        return Err(TIMEOUT.into());
+                    }
+                    let op=window.operation();
+                    timeout_at(deadline.into(),self.step(session,op,deadline)).await.map_err(|_|TIMEOUT)??;
+                    schedule.complete(window,Instant::now()).map_err(|_|TIMEOUT)?;
+                    if op == Operation::Control(Control::Command) {
+                        process::Dispatch::requeue_after_command(&mut self.ready, &mut schedule, |index| {
+                            self.slots[index].as_ref().is_some_and(Active::awaiting_dispatch)
+                        }).map_err(|_| TIMEOUT)?;
+                    }
+                    if let Operation::Control(Control::Finish(index))=op
+                        && self.slots[index].as_ref().is_some_and(|slot|slot.cancelled && slot.result.is_some()){
+                        schedule.enqueue(Control::Finish(index)).map_err(|_|TIMEOUT)?;
+                    }
+                }
+                prepared=next_page(&mut self.assembling), if self.assembling.is_some()=>{
+                    self.accept_page(prepared?)?;
+                }
+                request=async {self.commands.as_mut().expect("active command pipe").next().await},if read && self.output.accepts_input()=>{
+                    read = self.receive_command(request, Some(&mut schedule));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop(&mut self, rx: &mut mpsc::Receiver<Event>) -> Result<()> {
+        if let Some((_, permit)) = self.ready.take() {
+            permit.revoke();
+        }
+        if let Some(cancel) = self.cancel.take() {
+            let (id, error) = cancel.interrupted();
+            self.output
+                .report(json!({"request_id":id,"error":admission_error(error)}));
+        }
+        let mut pending = self.slots.each_mut().map(|slot| {
+            slot.as_mut().is_some_and(|s| {
+                s.stop.take();
+                s.result.is_none()
+            })
+        });
+        while pending.contains(&true) {
+            match rx.recv().await.ok_or("回收证明缺失。")? {
+                Event::Started(index, pid) => self.started(index, pid)?,
+                Event::Ready(_, release) => release.revoke(),
+                Event::Pending(index) => self.quarantine(index, None, None)?,
+                Event::Reaped(index, exit) => self.reaped(index, exit)?,
+                Event::Released(index, release) => {
+                    let slot = self.slots[index].as_mut().ok_or("未找到待排空的原尝试。")?;
+                    slot.join(&release).await?;
+                    pending[index] = false;
+                }
+                Event::Unreaped(index, pid) => self.quarantine(index, Some(pid), None)?,
+            }
+        }
+        if let Some(work) = self.assembling.take() {
+            work.task.await.map_err(message)??;
+        }
+        Ok(())
+    }
+}
+
+async fn prepare(
+    service: &AdmissionService,
+    registry: &RuntimeGenerations,
+    candidate: Candidate,
+    finish_only: bool,
+) -> std::result::Result<Pending, AdmissionError> {
+    let input = match (finish_only, candidate.kind) {
+        (true, _) => None,
+        (false, RunCommandKind::Research) => Some(service.reopen_research(&candidate).await?),
+        (false, RunCommandKind::Backtest) => Some(service.reopen_backtest(&candidate).await?),
+    };
+    let proof = registry.verify_execution(
+        candidate.kind,
+        &candidate.run_id,
+        &candidate.owner,
+        &candidate.generation,
+        &candidate.original_binding,
+    )?;
+    if let Some(input) = &input
+        && input.objects.is_none()
+    {
+        pipe::encode(&input.input, pipe::INPUT - 1024).map_err(|_| AdmissionError::Invalid)?;
+    }
+    Ok(Pending {
+        candidate,
+        input,
+        proof: Arc::new(proof),
+    })
+}
+
+async fn run_batch(generation: String, output: Reporter, shutdown: super::Shutdown) -> Result<()> {
+    storage::preflight().await.map_err(message)?;
+    let service = AdmissionService::from_env().map_err(message)?;
+    let root = semantic_root().map_err(message)?;
+    let registry =
+        RuntimeGenerations::open(&root, service.settings.semantic_store()).map_err(message)?;
+    registry.verify_current_image().map_err(message)?;
+    let worker = attempt::new_worker().map_err(message)?;
+    let commands = Commands::open()?;
+    let (events, mut rx) = mpsc::channel(10);
+    let mut batch = Batch {
+        scan: attempt::Scan::new(&generation),
+        shutdown,
+        assembling: None,
+        generation,
+        worker,
+        queue: VecDeque::new(),
+        slots: [None, None],
+        events,
+        ready: None,
+        commands,
+        cancel: None,
+        output,
+        failed: false,
+    };
+    let mut session = AuthoritySession::connect_writer(&service.settings)
+        .await
+        .map_err(message)?;
+    batch.output.report(
+        json!({"event":"worker_ready","worker_id":batch.worker,"generation":batch.generation}),
+    );
+    match batch.execute(&mut session, &mut rx).await {
+        Ok(()) => {
+            // A quarantined supervisor can still be waiting for a late
+            // OS exit. It cannot issue a command or keep the writer alive.
+            let release = session.release_writer().await.map_err(message);
+            batch.stop(&mut rx).await?;
+            release?;
+            if batch.failed {
+                return Err("部分作业未能执行，请核对原作业和尝试记录。".into());
+            }
+            Ok(())
+        }
+        Err(error) => {
+            session.revoke();
+            batch.stop(&mut rx).await?;
+            Err(error)
+        }
+    }
+}
+
+pub(super) async fn run(generation: String) -> Result<()> {
+    let (output, receipt) = Reporter::open()?;
+    let shutdown = super::Shutdown::open(output.clone())?;
+    let watcher = output.watch_shutdown()?;
+    let outcome = run_batch(generation, output.clone(), shutdown).await;
+    watcher.abort();
+    if let Err(error) = watcher.await
+        && !error.is_cancelled()
+    {
+        return Err(message(error));
+    }
+    let flushed = output.flush(receipt).await;
+    outcome.and(flushed)
+}

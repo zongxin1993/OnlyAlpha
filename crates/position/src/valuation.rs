@@ -1,9 +1,10 @@
 //! Source-derived mark valuation. Position remains the only cost/quantity owner.
 use crate::{Manager, model::*};
 use bigdecimal::{RoundingMode, Zero};
+use onlyalpha_domain::execution_history::{ReceiptIndex, TradeRelationMatch};
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, numeric::OnlyDecimal};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 /// The value of a nonzero cash position under a validated Position valuation.
 #[derive(Debug, PartialEq, Eq)]
@@ -21,13 +22,37 @@ pub struct CashPositionValue {
 pub struct ValuationEffect {
     input: Value,
     result: Value,
+    prefix: Option<crate::PositionPrefix>,
 }
 impl ValuationEffect {
     pub fn record(&self) -> Value {
-        self.result.clone()
+        let mut result = self.result.clone();
+        if let Some(prefix) = &self.prefix {
+            result["trades"] = prefix.trade_records();
+        }
+        result
+    }
+    /// 核对完整的成交关系。只有两边都未变的已核对页可复用，其余按键和值精确比较。
+    pub fn finite_valuation_for(
+        &self,
+        trades: &ReceiptIndex<String, Value>,
+        checked: &mut TradeRelationMatch,
+    ) -> Option<&Value> {
+        self.prefix
+            .as_ref()?
+            .matches_trades(trades, checked)
+            .then_some(&self.result)
     }
     pub fn replay_input(&self) -> Value {
         self.input.clone()
+    }
+    /// 借用与 `replay_input` 完全相同的原件，供调用方逐项核对估值来源。
+    pub fn replay_input_ref(&self) -> &Value {
+        &self.input
+    }
+    /// checkpoint6 的精确原件。原估值格式不携带此字段。
+    pub fn position_prefix(&self) -> Option<&crate::PositionPrefix> {
+        self.prefix.as_ref()
     }
     pub fn rederive(proof: &Value) -> Result<Self, Error> {
         row(proof, &["position", "intent"])?;
@@ -39,17 +64,29 @@ impl ValuationEffect {
 }
 impl Manager {
     pub fn value(&self, intent: &Value) -> Result<ValuationEffect, Error> {
-        let (checkpoint, mut market, cost) = self.mark_position_values(intent, None)?;
-        let (trades, _) = self.trade_lineage()?;
+        if self.finite.is_some() {
+            crate::finite::check_item(intent)?;
+        }
+        let (mut market, cost) = self.mark_position_values(intent, None)?;
+        let input = if let Some(prefix) = &self.finite {
+            json!({"schema_version":1,"position_ref":prefix.reference(&intent["position_evidence"]),"intent":intent})
+        } else {
+            let checkpoint = self.checkpoint_record()?.0;
+            json!({"schema_version":1,"position":checkpoint.as_ref(),"intent":intent})
+        };
         let unrealized = &market - &cost;
         if self.config["schema_version"] == 2 {
             market = unrealized
                 .with_scale_round(i64::from(self.currency.precision()), RoundingMode::HalfEven);
         }
-        let result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"trades":trades,"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
+        let mut result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
+        if self.finite.is_none() {
+            result["trades"] = self.trade_lineage()?.0;
+        }
         Ok(ValuationEffect {
-            input: json!({"schema_version":1,"position":checkpoint.as_ref(),"intent":intent}),
+            input,
             result,
+            prefix: self.finite.clone(),
         })
     }
 
@@ -69,7 +106,7 @@ impl Manager {
         &self,
         intent: &Value,
         mut cash_lines: Option<&mut Vec<CashPositionValue>>,
-    ) -> Result<(Arc<Value>, Decimal, Decimal), Error> {
+    ) -> Result<(Decimal, Decimal), Error> {
         row(
             intent,
             &[
@@ -87,11 +124,11 @@ impl Manager {
             return Err(err("POSITION_VALUATION_VERSION"));
         }
         let at = time(&intent["time"])?;
-        let (checkpoint, evidence) = self.checkpoint_record()?;
+        let evidence = self.checkpoint_fingerprint()?;
         if intent["position_evidence"] != evidence {
             return Err(err("POSITION_VALUATION_SOURCE"));
         }
-        if !self.state.journal.is_empty() && at < self.state.now {
+        if self.state.sequence != 0 && at < self.state.now {
             return Err(err("POSITION_VALUATION_TIME"));
         }
         let rows = intent["marks"]
@@ -178,6 +215,6 @@ impl Manager {
                 cost += &c;
             }
         }
-        Ok((checkpoint, market, cost))
+        Ok((market, cost))
     }
 }

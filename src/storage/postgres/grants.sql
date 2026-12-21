@@ -103,6 +103,8 @@ control_functions(signature) AS (VALUES
     ('public.trading_fact_install_projection(text,bigint)')
 ),
 closed_functions(signature) AS (VALUES
+    ('public.manual_backtest_content_guard()'),
+    ('public.manual_qualification_source_capture()'),
     ('public.backtest_deployment_registration_guard()'),
     ('public.backtest_source_scope_guard()'),
     ('public.backtest_deployment_issuance_guard()'),

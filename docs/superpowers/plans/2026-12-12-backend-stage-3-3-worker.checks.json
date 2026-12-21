@@ -1,0 +1,71 @@
+[
+  [
+    "git",
+    "diff",
+    "--check",
+    "HEAD"
+  ],
+  [
+    "python3",
+    "-I",
+    "-B",
+    "-c",
+    "import sys,ast,pathlib\nP=pathlib.Path\nassert __debug__\nfor path in (\"func_test\",\"func_tests\",\"api_test\",\"utils_tests\"):\n    assert not P(\"scripts\",path+\".py\").exists()\nassert {p.name for p in P(\"scripts\").glob(\"*_tests.py\")}=={p+\"_tests.py\" for p in (\"unit\",\"api\",\"issue\",\"mcp\",\"release\")}\nfor path in (\"unit_tests\",\"api_tests\",\"mcp_tests\",\"issue_tests\",\"release_tests\",\"_backend_checks\"):\n    s=P(\"scripts\",path+\".py\").read_text()\n    ast.parse(s)\n    for old in (\"from func_test import\",\"import func_test\",\"scripts/func_test.py\",\"scripts/func_tests.py\",\"scripts/api_test.py\"):\n        assert old not in s,(path,old)\n    if path in (\"api_tests\",\"mcp_tests\"):\n        assert not any(k in s for k in (\"_backend_checks\",\"issue_tests\",\"release_tests\",\"unit_tests\"))\nci=P(\".github/workflows/quality.yml\").read_text()\nassert all(f\"scripts/{p}.py\" in ci for p in (\"unit_tests\",\"api_tests\",\"mcp_tests\"))\nassert not any(p in ci for p in (\"issue_tests.py\",\"release_tests.py\",\"func_test.py\",\"continue-on-error: true\",\"|| true\"))\nsys.path.insert(0,\"scripts\")\nimport _backend_checks as f\nf.check_fault_scenarios()\nf.check_takeover_receipts()\nassert len(f.WORKER_SCHEDULE_CASES)==5 and len(f.DIAGNOSTICS)==9\nassert len(f.REQUIRED_STORAGE_ADMISSION_CASES)==27\nupgrade={f.MIGRATION,f.INSTALL}\ncurrent=f.REQUIRED_STORAGE_ADMISSION_CASES-upgrade\nassert len(current)==25\nassert {x.name for x in f.admission_plan(current,False)}==current\nassert {x.name for x in f.admission_plan(upgrade,True)}==upgrade\nfor cases,fresh in ((upgrade,False),(current,True)):\n    try: f.admission_plan(cases,fresh)\n    except ValueError: pass\n    else: raise AssertionError(\"版本前提错误\")\nfor extend,n in ((False,29),(True,32)):\n    rows=f.takeover_plan(None,extend)\n    assert len(rows)+5==n\n    assert [(x.batch,x.name) for x in rows]==[(b,k) for b in (\"first\",\"second\") for k in sorted(f.TAKEOVER_CASES)]+([(\"extended\",k) for k in (f.HISTORY,f.PRESSURE,f.EXIT)] if extend else [])\nfor group,count,order in ((\"process-faults\",10,[\"process\",\"launch\"]),(\"queue-faults\",3,[\"queue\"]),(\"spot-faults\",3,[\"spot\"]),(\"completion-faults\",3,[\"spot\",\"completion\"])):\n    rows=f.takeover_plan(set(f.FAULT_GROUPS[group]),False)\n    assert len(rows)==count and tuple(x.name for x in rows)==f.FAULT_GROUPS[group]\n    assert list(f.storage_groups(group.removesuffix(\"-faults\"),rows))==order\nprint(\"入口及诊断、接管、升级分组完成核对\")"
+  ],
+  [
+    "python3",
+    "-I",
+    "-B",
+    "-c",
+    "import sys, io, contextlib, subprocess\nfrom unittest.mock import patch\nsys.path.insert(0,\"scripts\")\nimport _backend_checks as f\nassert __debug__\ndef refuse(*a,**kw):\n    raise AssertionError(\"离线参数核对不得准备或执行实际检查\")\nf.require_isolated_role=f.run_storage=f.linux_build=f.linux_test=subprocess.Popen=refuse\nimport issue_tests as i,release_tests as r\ndef cli(entry,args,expected):\n    out=io.StringIO()\n    with patch.object(sys,\"argv\",[\"scripts/\"+entry.__name__+\".py\",*args.split()]),contextlib.redirect_stdout(out),contextlib.redirect_stderr(out):\n        try: rc=entry.main()\n        except SystemExit as ex: rc=ex.code\n    assert rc==expected,(args,rc,out.getvalue()[-300:])\n    return out.getvalue()\nfor bad in (\"\",\"--linux\",\"--area storage --linux\",\"--area storage-installation --linux\",\"--area storage-admission --group installation --linux\",\"--area storage-admission --case \"+f.INSTALL+\" --linux\",\"--area storage-admission --case \"+f.MIGRATION+\" --linux\",\"--area storage-takeover --group queue --group spot --linux\",\"--area storage-takeover --group queue --extend-history --linux\",\"--check admission-upgrade --linux\"):\n    cli(i,bad,2)\nfor bad in (\"\",\"--linux\",\"--check admission-upgrade\",\"--check bogus --linux\",\"--check storage-installation --check storage-installation --linux\",\"--check storage-installation --linux --linux\",\"--check storage-installation --linux --case bad\",\"--check admission-upgrade --list --linux\",\"--area storage-takeover --linux\",\"--list --linux\"):\n    cli(r,bad,2)\nassert \"storage-takeover\" in cli(i,\"--list\",0)\nlisting=cli(r,\"--list\",0)\nassert all(k in listing for k in (\"admission-upgrade\",\"storage-installation\"))\nprint(\"故障与发版入口无隐式执行，跨组拒绝\")"
+  ],
+  [
+    "python3",
+    "-I",
+    "-B",
+    "-c",
+    "import sys,io,contextlib,subprocess\nfrom unittest.mock import Mock,patch\nsys.path.insert(0,\"scripts\")\nimport _backend_checks as f\nassert __debug__\ndef forbid(*a,**kw): raise AssertionError(\"离线检查禁止启动外部程序\")\nsubprocess.Popen=forbid\nf.require_isolated_role=Mock()\nf.selected_space=Mock(side_effect=lambda *_:contextlib.nullcontext((None,Mock())))\nf.linux_build=Mock(side_effect=lambda:contextlib.nullcontext(Mock()))\nf.verification_source_sha256=Mock(return_value=\"a\"*64)\nf.Progress=Mock(side_effect=lambda *_:Mock(failed=False))\nf.verify_linux_endpoints=Mock()\nf.DeploymentCases=Mock()\nf.PreparationContext=Mock()\nf.preflight=Mock(return_value=0)\nimport issue_tests as i,release_tests as r\nup=[f.MIGRATION,f.INSTALL]\nnormal=sorted(f.BASE_ADMISSION-{f.MIGRATION})+sorted(f.V2_ADMISSION-{f.INSTALL})+[f.RECHECK]\nassert len(set(normal))==len(normal)==25 and not set(up)&set(normal)\none=\"storage_admission_rejects_identity_conflicts\"\nfor entry,args,role,scope,expected,fresh in (\n    (r,\"--check admission-upgrade\",\"admission\",None,up,True),\n    (r,\"--check storage-installation\",\"installation\",None,up,True),\n    (i,\"--area storage-admission\",\"admission\",None,normal,False),\n    (i,\"--area storage-admission --case \"+one,\"diagnostic\",\"admission\",[one],False)):\n    for mode in (\"ok\",\"wrong\",\"missing\",\"fail\"):\n        routes=[];writes=[];checks=[]\n        def pairs(groups,actual,*_):\n            routes.append((actual,list(groups)))\n            return {scope:Mock(runner=\"runner\",purpose=scope,active={},jobs=(),env={})}\n        def version(*_):\n            checks.append(True)\n            if mode==\"missing\": raise ValueError(\"缺证\")\n            return not fresh if mode==\"wrong\" else fresh\n        def run(env,item,*a,**kw):\n            assert checks\n            writes.append(item.name)\n            if mode==\"fail\": raise subprocess.CalledProcessError(17,[\"case\"])\n            return []\n        f.storage_pairs=pairs\n        f.check_versions=version\n        f.discover_storage=Mock(return_value=Mock(run=run))\n        argv=[\"scripts/\"+entry.__name__+\".py\",*args.split(),\"--linux\"]\n        out=io.StringIO()\n        with patch.object(sys,\"argv\",argv),contextlib.redirect_stdout(out),contextlib.redirect_stderr(out):\n            try: rc=entry.main()\n            except SystemExit as ex: rc=ex.code\n        assert routes==[(role,[scope])] and checks==[True],(args,mode,routes,checks,out.getvalue()[-250:])\n        if mode==\"ok\": assert rc==0 and writes==expected,(args,writes,out.getvalue()[-250:])\n        elif mode==\"fail\": assert rc==17 and writes==expected[:1]\n        else: assert isinstance(rc,int) and rc!=0 and not writes,(args,mode,writes)\nprint(\"两种升级、整组及局部受理的实际选择、版本和失败传递已离线核对\")"
+  ],
+  [
+    "python3",
+    "-I",
+    "-B",
+    "-c",
+    "import subprocess,sys\nassert __debug__\nok=True\nfor name,kind in ((\"api_tests\",\"HTTP/OpenAPI\"),(\"mcp_tests\",\"MCP\")):\n    p=subprocess.run([sys.executable,\"-B\",f\"scripts/{name}.py\"],capture_output=True,text=True)\n    expected=f\"{kind} 未就绪，执行 0 项\\n\"\n    print(p.stdout,end=\"\")\n    print(p.stderr,end=\"\",file=sys.stderr)\n    ok &= p.returncode==3 and not p.stdout and p.stderr==expected\nif not ok: raise SystemExit(\"当前阶段接口未就绪报告与预期不符\")\nprint(\"只核对未就绪行为，未验证任何 HTTP 或 MCP 功能\")"
+  ],
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/unit_tests.py",
+      "--linux"
+    ],
+    "timeout_seconds": 3600
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "worker-local",
+      "--group",
+      "lifecycle",
+      "--linux"
+    ],
+    "timeout_seconds": 900
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "storage-takeover",
+      "--case",
+      "control::storage_takeover_cancels_active_run",
+      "--linux"
+    ],
+    "timeout_seconds": 14400
+  }
+]

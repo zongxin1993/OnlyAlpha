@@ -67,6 +67,9 @@ impl From<RunCommandKind> for PreparationContract {
 impl PreparationContract {
     fn for_input(kind: RunCommandKind, input: &Value) -> Result<Self, AdmissionError> {
         let mut contract = Self::from(kind);
+        if kind == RunCommandKind::Research && input.get("sampling").is_some() {
+            contract.intent = "ONLYALPHA_FACTOR_RESEARCH_PREPARATION_V2";
+        }
         if kind == RunCommandKind::Backtest {
             match input["schema_version"].as_u64() {
                 Some(2) => {}
@@ -157,6 +160,9 @@ pub(crate) async fn read_preparation(
 }
 
 pub(crate) struct OriginalPreparation {
+    pub(crate) state: String,
+    pub(crate) phase: String,
+    pub(crate) revision: i64,
     pub(crate) id: String,
     pub(crate) accepted: Value,
     pub(crate) outputs: Value,
@@ -289,8 +295,23 @@ async fn read_preparation_record_by(
     let state = field::<&str>(&row, 7)?;
     let phase = field::<&str>(&row, 9)?;
     let revision = field::<i64>(&row, 10)?;
+    if crate::runtime_generation::diagnostic::ENABLED
+        && state == "READY"
+        && (field::<&str>(&row, 11)? != "null"
+            || (kind == RunCommandKind::Research
+                && (phase != "INPUT_READY"
+                    || revision != 2
+                    || document.as_object().map(onlyalpha_json::Map::len) != Some(8))))
+    {
+        return Err(AdmissionError::Corrupt);
+    }
     let outputs = match state {
         "READY" => exact_payload(&row, 8)?,
+        "RUNNING" | "UNKNOWN" | "BLOCKED" | "INPUT_PENDING" | "CANCEL_REQUESTED" | "CANCELLED"
+            if kind == RunCommandKind::Backtest && revision > 0 =>
+        {
+            exact_payload(&row, 8)?
+        }
         "CANCELLED"
             if contract.kind == "FACTOR_RESEARCH" && phase == "CANCELLATION" && revision == 3 =>
         {
@@ -312,6 +333,9 @@ async fn read_preparation_record_by(
         None
     };
     Ok(OriginalPreparation {
+        state: state.into(),
+        phase: phase.into(),
+        revision,
         id: preparation_id.to_owned(),
         accepted: document,
         outputs,
@@ -496,6 +520,31 @@ pub(crate) async fn insert_command(
     Ok(())
 }
 
+/// The future command is reserved at acceptance. Only the confirming owner
+/// can consume it, while holding that exact preparation and command lock.
+pub(crate) async fn consume_backtest_reservation(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    preparation: &CommandId,
+    command: &CommandId,
+    ready: &str,
+    fingerprint: &str,
+) -> Result<(), AdmissionError> {
+    lock_product_command(tx, command).await?;
+    if tx.execute(
+        "INSERT INTO public.product_command_admission(command_id,command_kind,command_fingerprint,schema_version)
+         SELECT $1::text::uuid,'CREATE_BACKTEST_RUN',$2,1 FROM public.research_preparation p
+          WHERE p.command_id=$3::text::uuid AND p.owner=$4 AND p.preparation_kind='BACKTEST_PREPARATION'
+            AND p.state='RUNNING' AND p.phase='CONFIRMING'
+            AND p.accepted_payload::jsonb->'input'->>'backtest_command_id'=$1
+            AND p.accepted_payload::jsonb->>'runtime_work_id'=$5
+            AND p.outputs_payload::jsonb->>'preparation_fingerprint'=$6
+            AND NOT (p.outputs_payload::jsonb ?| ARRAY['confirmation','cancel_request','cancellation'])",
+        &[&command.as_str(),&fingerprint,&preparation.as_str(),&subject.id(),&backtest_run_id(command),&ready]
+    ).await.map_err(write_error)?!=1 {return Err(AdmissionError::Conflict)}
+    Ok(())
+}
+
 pub(super) async fn lock_product_command(
     tx: &Transaction<'_>,
     command: &CommandId,
@@ -558,7 +607,10 @@ pub(crate) async fn admission_receipt(
                   OR EXISTS (SELECT FROM public.backtest_run WHERE run_id=$3::text::uuid)",
              &[&research_run_id(command), &id, &backtest_run_id(command)],
         ).await.map_err(|_| AdmissionError::Unavailable)?;
-        return if field::<bool>(&orphan, 0)? {
+        return if field::<bool>(&orphan, 0)?
+            || (kind == RunCommandKind::Backtest
+                && preparation_outputs.get("confirmation").is_some())
+        {
             Err(AdmissionError::Corrupt)
         } else {
             Ok(None)
@@ -583,7 +635,17 @@ pub(crate) async fn admission_receipt(
         return Err(AdmissionError::Corrupt);
     }
     if kind == RunCommandKind::Backtest {
-        return Err(AdmissionError::MissingEvidence);
+        return crate::admission::backtest_receipt(
+            authority,
+            subject,
+            command,
+            preparation,
+            preparation_outputs,
+            stored_fingerprint,
+            field(&row, 6)?,
+        )
+        .await
+        .map(Some);
     }
     let at = field::<&str>(&row, 6)?;
     let relation = tx.query_opt(
@@ -606,11 +668,35 @@ pub(crate) async fn admission_receipt(
         .ok_or(AdmissionError::Corrupt)?
         .remove("frozen_binding")
         .ok_or(AdmissionError::Corrupt)?;
+    // A retained input-only receipt is still observable. It confers no execution rights.
+    let contract = match spec["study"]["schema_version"].as_u64() {
+        Some(1) if preparation["input"].get("sampling").is_none() => {
+            "ONLYALPHA_NATIVE_RESEARCH_RUN_COMMAND_V1"
+        }
+        Some(2)
+            if crate::admission::study_for(&preparation["input"])
+                .is_ok_and(|study| study.to_record() == spec["study"]) =>
+        {
+            "ONLYALPHA_NATIVE_RESEARCH_RUN_COMMAND_V2"
+        }
+        _ => return Err(AdmissionError::Corrupt),
+    };
     let (_, recomputed_command) = canonical(&json!({
-        "contract":"ONLYALPHA_NATIVE_RESEARCH_RUN_COMMAND_V1", "owner":subject.id(),
+        "contract":contract, "owner":subject.id(),
         "input":preparation["input"],
     }))?;
     if stored_fingerprint != recomputed_command
+        || preparation["study"] != spec["study"]
+        || preparation["factor_confirmation"] != spec["revision"]
+        || authorization["schema_version"] != 1
+        || authorization["contract"] != "ONLYALPHA_FACTOR_RESEARCH_AUTHORIZATION_V1"
+        || authorization["command_fingerprint"] != stored_fingerprint
+        || authorization["factor_id"] != spec["revision"]["factor_id"]
+        || authorization["factor_proposal_fingerprint"] != spec["revision"]["proposal_fingerprint"]
+        || authorization["factor_confirmation_command_id"]
+            != preparation["input"]["factor_confirmation_command_id"]
+        || authorization["factor_revision_fingerprint"] != spec["revision"]["revision_fingerprint"]
+        || authorization["accepted_at"] != at
         || authorization["actor_id"] != subject.id()
         || authorization["command_id"] != id
         || authorization["run_id"] != run

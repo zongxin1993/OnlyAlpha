@@ -3,21 +3,22 @@
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    fs,
-    io::{self, BufRead, Read, Write},
-    os::unix::fs::FileTypeExt,
+    io::{self, BufRead, Read},
+    os::fd::AsFd,
     process::ExitCode,
     rc::Rc,
 };
 
-use onlyalpha::admission::AdmissionOperator;
-use onlyalpha_json::{Value, encode_record, json, parse_record};
+use onlyalpha::admission::{AdmissionError, AdmissionOperator, OperatorRequest as Request};
+use onlyalpha_json::{Value, encode_record, json};
 use tokio::{
+    io::AsyncWriteExt,
+    net::unix::pipe::Sender,
     sync::mpsc,
     task::{JoinSet, LocalSet},
 };
 
-const FRAME_LIMIT: usize = 1024 * 1024;
+const FRAME_LIMIT: usize = Request::FRAME_LIMIT;
 const ACTIVE_LIMIT: usize = 8;
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -35,12 +36,16 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(2);
         }
     }
-    if !cfg!(target_os = "linux")
-        || ["/proc/self/fd/0", "/proc/self/fd/1"]
-            .into_iter()
-            .any(|fd| !fs::metadata(fd).is_ok_and(|metadata| metadata.file_type().is_fifo()))
+    fn is_pipe(fd: impl AsFd) -> bool {
+        rustix::fs::fstat(fd).is_ok_and(|stat| {
+            rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Fifo
+        })
+    }
+    if !cfg!(any(target_os = "macos", target_os = "linux"))
+        || !is_pipe(io::stdin())
+        || !is_pipe(io::stdout())
     {
-        eprintln!("Research operator 需要 Linux 工件和继承的标准输入输出管道。");
+        eprintln!("Research operator 需要受支持的本机平台和继承的标准输入输出管道。");
         return ExitCode::from(2);
     }
     match run_operator() {
@@ -56,6 +61,7 @@ fn run_operator() -> Result<(), &'static str> {
     let operator =
         Rc::new(AdmissionOperator::from_env().map_err(|_| "Research operator 配置或授权无效。")?);
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .thread_keep_alive(std::time::Duration::from_secs(125))
         .enable_all()
         .build()
         .map_err(|_| "无法启动 Research operator。")?;
@@ -67,12 +73,6 @@ fn run_operator() -> Result<(), &'static str> {
     LocalSet::new().block_on(&runtime, handle_requests(operator, rx))
 }
 
-struct Request {
-    id: String,
-    op: String,
-    body: Value,
-}
-
 fn read_requests(tx: mpsc::Sender<Result<Request, &'static str>>) {
     let mut input = io::stdin().lock();
     loop {
@@ -82,7 +82,7 @@ fn read_requests(tx: mpsc::Sender<Result<Request, &'static str>>) {
             .read_until(b'\n', &mut frame)
         {
             Ok(0) => return,
-            Ok(_) => decode(frame),
+            Ok(_) => Request::decode(frame),
             Err(_) => Err("无法读取 Research operator 请求。"),
         };
         let stop = result.is_err();
@@ -90,35 +90,6 @@ fn read_requests(tx: mpsc::Sender<Result<Request, &'static str>>) {
             return;
         }
     }
-}
-
-fn decode(mut frame: Vec<u8>) -> Result<Request, &'static str> {
-    const INVALID: &str = "Research operator 请求帧无效。";
-    if frame.pop() != Some(b'\n') || frame.len() > FRAME_LIMIT {
-        return Err(INVALID);
-    }
-    let value = parse_record(&frame, FRAME_LIMIT).map_err(|_| INVALID)?;
-    let id = value["request_id"].as_str().ok_or(INVALID)?;
-    let op = value["op"].as_str().ok_or(INVALID)?;
-    if value.as_object().is_none_or(|object| object.len() != 3)
-        || value["body"].as_object().is_none()
-        || !valid_token(id)
-        || !valid_token(op)
-    {
-        return Err(INVALID);
-    }
-    Ok(Request {
-        id: id.to_owned(),
-        op: op.to_owned(),
-        body: value["body"].clone(),
-    })
-}
-
-fn valid_token(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 async fn handle_requests(
@@ -129,15 +100,45 @@ async fn handle_requests(
     let mut active = BTreeSet::new();
     let mut accepting = true;
     let mut failure = None;
-    let mut output = io::stdout().lock();
+    // Own a bounded reply queue independently of the current-thread operator.
+    // Slow readers must not park child supervision or cancellation.
+    let fd = io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|_| "无法复制响应管道。")?;
+    let mut output = Sender::from_owned_fd(fd).map_err(|_| "无法打开响应管道。")?;
+    // Classify requests before reserving reply space. A burst of busy
+    // replies must not borrow the one preparation cancellation position.
+    let (send, mut replies) = mpsc::channel::<Vec<u8>>(ACTIVE_LIMIT);
+    let (cancel, mut cancellations) = mpsc::channel::<Vec<u8>>(1);
+    let (reject, mut rejections) = mpsc::channel::<Vec<u8>>(ACTIVE_LIMIT);
+    let writer = tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                Some(frame) = cancellations.recv() => frame,
+                Some(frame) = replies.recv() => frame,
+                Some(frame) = rejections.recv() => frame,
+                else => break,
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), output.write_all(&frame))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+        }
+        Ok::<_, ()>(())
+    });
     while accepting || !pending.is_empty() {
         tokio::select! {
             biased;
+            _ = send.closed(), if accepting => {
+                accepting = false;
+                failure.get_or_insert("Research operator 响应管道已关闭。");
+            }
             completed = pending.join_next(), if !pending.is_empty() => {
                 match completed {
-                    Some(Ok((id, response))) => {
+                    Some(Ok((id, permit, response))) => {
                         active.remove(&id);
-                        if write_response(&mut output, &response).is_err() {
+                        if queue_response(permit, &response).is_err() {
                             accepting = false;
                             failure.get_or_insert("无法发送 Research operator 响应。");
                         }
@@ -148,7 +149,7 @@ async fn handle_requests(
                     }
                 }
             }
-            request = input.recv(), if accepting && pending.len() < ACTIVE_LIMIT => {
+            request = input.recv(), if accepting => {
                 match request {
                     None => accepting = false,
                     Some(Err(error)) => {
@@ -161,29 +162,50 @@ async fn handle_requests(
                             failure.get_or_insert("Research operator 请求标识与在途请求重复。");
                             continue;
                         }
+                        let queue = if request.op == "cancel_backtest_preparation" {
+                            &cancel
+                        } else {
+                            &send
+                        };
+                        let Ok(permit) = queue.clone().try_reserve_owned() else {
+                            active.remove(&request.id);
+                            let busy = json!({"request_id":request.id,
+                                "error":{"code":"UNAVAILABLE","message":AdmissionError::Unavailable.to_string()}});
+                            if reject.clone().try_reserve_owned().map_err(|_| ())
+                                .and_then(|slot| queue_response(slot, &busy)).is_err() {
+                                accepting = false;
+                                failure.get_or_insert("无法发送 Research operator 拒绝答复。");
+                            }
+                            continue;
+                        };
                         let operator = operator.clone();
                         pending.spawn_local(async move {
                             let response = match operator.dispatch(&request.op, &request.body).await {
                                 Ok(value) => json!({"request_id":request.id,"result":value}),
                                 Err(error) => json!({"request_id":request.id,"error":error}),
                             };
-                            (request.id, response)
+                            (request.id, permit, response)
                         });
                     }
                 }
             }
         }
     }
-    operator
-        .close()
-        .await
-        .map_err(|_| "无法确认 Research operator 已释放写会话。")?;
+    drop(send);
+    drop(cancel);
+    drop(reject);
+    if operator.close().await.is_err() {
+        failure.get_or_insert("无法确认 Research operator 已释放写会话或完成验证回收。");
+    }
+    if !matches!(writer.await, Ok(Ok(()))) {
+        failure.get_or_insert("Research operator 响应交付未确认。");
+    }
     failure.map_or(Ok(()), Err)
 }
 
-fn write_response(output: &mut impl Write, response: &Value) -> Result<(), ()> {
-    let bytes = encode_record(response, FRAME_LIMIT).map_err(|_| ())?;
-    output.write_all(&bytes).map_err(|_| ())?;
-    output.write_all(b"\n").map_err(|_| ())?;
-    output.flush().map_err(|_| ())
+fn queue_response(permit: mpsc::OwnedPermit<Vec<u8>>, response: &Value) -> Result<(), ()> {
+    let mut frame = encode_record(response, FRAME_LIMIT).map_err(|_| ())?;
+    frame.push(b'\n');
+    permit.send(frame);
+    Ok(())
 }

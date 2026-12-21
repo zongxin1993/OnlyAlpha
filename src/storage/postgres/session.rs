@@ -9,9 +9,11 @@ use tokio::{task::JoinHandle, time::timeout};
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
 
 use super::{
-    CONNECT_TIMEOUT, ConnectionPurpose, INSPECTION_TIMEOUT, Login, PostgresSettings, PreflightError,
-    connect, isolated_config, verify_semantic_store, verify_transaction,
+    CONNECT_TIMEOUT, ConnectionPurpose, INSPECTION_TIMEOUT, Login, PostgresSettings,
+    PreflightError, connect, isolated_config, verify_semantic_store, verify_transaction,
 };
+
+mod limits;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AuthorityLogin {
@@ -237,6 +239,10 @@ pub(crate) struct AuthorityTransaction<'client, 'scope> {
 }
 
 impl AuthorityTransaction<'_, '_> {
+    pub(super) fn backend(&self) -> &(i32, String) {
+        &self.identity.backend
+    }
+
     pub(crate) fn semantic_store(&self) -> &str {
         &self.identity.namespace
     }
@@ -326,7 +332,7 @@ impl AuthorityTransaction<'_, '_> {
         Ok(result)
     }
 
-    async fn verify(&self) -> Result<(), StorageError> {
+    pub(crate) async fn verify(&self) -> Result<(), StorageError> {
         self.connection.ensure_active()?;
         self.identity
             .verify(self.tx, self.role.name(&self.identity.user))
@@ -529,7 +535,27 @@ impl AuthoritySession {
     where
         E: From<StorageError>,
     {
-        self.transact(TransactionUse::Durable, operation).await
+        self.transact(TransactionUse::Durable, None, operation)
+            .await
+    }
+
+    /// A stop observed before BEGIN suppresses only this new claim. In-flight
+    /// transactions retain the ordinary durable commit and restoration checks.
+    pub(super) async fn durable_claim<T, E>(
+        &mut self,
+        draining: &mut crate::worker::Shutdown,
+        operation: impl for<'a, 'b> AsyncFnOnce(
+            &mut AuthorityTransaction<'a, 'b>,
+        ) -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E>
+    where
+        E: From<StorageError>,
+    {
+        if self.login != AuthorityLogin::Writer {
+            return Err(StorageError::Denied.into());
+        }
+        self.transact(TransactionUse::Durable, Some((draining, None)), operation)
+            .await
     }
 
     pub(crate) async fn observe<T, E>(
@@ -539,7 +565,8 @@ impl AuthoritySession {
     where
         E: From<StorageError>,
     {
-        self.transact(TransactionUse::Observation, operation).await
+        self.transact(TransactionUse::Observation, None, operation)
+            .await
     }
 
     pub(crate) async fn snapshot<T, E>(
@@ -549,7 +576,8 @@ impl AuthoritySession {
     where
         E: From<StorageError>,
     {
-        self.transact(TransactionUse::Snapshot, operation).await
+        self.transact(TransactionUse::Snapshot, None, operation)
+            .await
     }
 
     pub(crate) async fn control_snapshot<T, E>(
@@ -559,13 +587,14 @@ impl AuthoritySession {
     where
         E: From<StorageError>,
     {
-        self.transact(TransactionUse::ControlSnapshot, operation)
+        self.transact(TransactionUse::ControlSnapshot, None, operation)
             .await
     }
 
     async fn transact<T, E>(
         &mut self,
         purpose: TransactionUse,
+        stop_before_begin: Option<(&mut crate::worker::Shutdown, T)>,
         operation: impl for<'a, 'b> AsyncFnOnce(&mut AuthorityTransaction<'a, 'b>) -> Result<T, E>,
     ) -> Result<T, E>
     where
@@ -604,6 +633,13 @@ impl AuthoritySession {
         } else {
             IsolationLevel::ReadCommitted
         };
+        if let Some((draining, stopped)) = stop_before_begin {
+            self.connection.ensure_active()?;
+            if draining.before_begin().await {
+                guard.restored();
+                return Ok(stopped);
+            }
+        }
         let tx = timeout(
             CONNECT_TIMEOUT,
             self.client
@@ -617,7 +653,9 @@ impl AuthoritySession {
         .map_err(|_| StorageError::Unavailable)?;
 
         let result = timeout(INSPECTION_TIMEOUT, async {
-            apply_limits(&tx).await?;
+            limits::apply(&tx)
+                .await
+                .map_err(|_| StorageError::Unavailable)?;
             self.identity.verify(&tx, &self.identity.user).await?;
             if role != EffectiveRole::Control {
                 role.select(&tx).await?;
@@ -755,20 +793,6 @@ async fn writer_lock_held(client: &(impl GenericClient + Sync)) -> Result<bool, 
         .map_err(|_| StorageError::Unavailable)?
         .try_get::<_, bool>(0)
         .map_err(|_| StorageError::Unavailable)
-}
-
-async fn apply_limits(tx: &Transaction<'_>) -> Result<(), StorageError> {
-    tx.batch_execute("SET LOCAL search_path = pg_catalog; SET LOCAL TIME ZONE 'UTC'")
-        .await
-        .map_err(|_| StorageError::Unavailable)?;
-    // pg_settings reports these two values in milliseconds. Keep stricter local settings.
-    tx.query(
-        "SELECT set_config(name, LEAST(COALESCE(NULLIF(setting::int, 0), limits.maximum), limits.maximum)::text, true) \
-         FROM pg_settings JOIN (VALUES ('statement_timeout', 5000), ('lock_timeout', 2000)) limits(guc, maximum) \
-         ON name = limits.guc",
-        &[],
-    ).await.map_err(|_| StorageError::Unavailable)?;
-    Ok(())
 }
 
 async fn require_durability(tx: &Transaction<'_>) -> Result<(), StorageError> {

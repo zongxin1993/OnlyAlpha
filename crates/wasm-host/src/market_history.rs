@@ -1,8 +1,6 @@
 //! Execute the exact zero-import historical market rule component and its frozen rule resource.
-use std::sync::Arc;
-
 use crate::{
-    Error, ResourceBudget, Result, WasmHostEngine,
+    Error, ResourceBudget, Result,
     provider::{ProviderComponent, ProviderInstance, World},
 };
 use wasmtime::component::ResourceAny;
@@ -45,9 +43,7 @@ impl HistoricalMarketRules {
                 "historical market rule input too large".into(),
             ));
         }
-        let engine = Arc::new(WasmHostEngine::new()?);
-        let component = ProviderComponent::compile(
-            engine,
+        let component = ProviderComponent::frozen_market(
             World::MarketHistory,
             wasm,
             artifact_sha256,

@@ -149,7 +149,7 @@ impl Manager {
     fn checkpoint5(&self) -> Result<Value, Error> {
         let mut positions = Map::new();
         let mut journal = Vec::with_capacity(self.state.journal.len());
-        for command in &self.state.journal {
+        for command in self.state.journal.iter() {
             if command["op"] != "VALUATION" {
                 journal.push(command.as_ref().clone());
                 continue;
@@ -188,6 +188,7 @@ impl Manager {
                 json!({"schema_version":4,"config":self.config,"journal":self.state.journal.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>(),"state":self.state()})
             }
             5 => self.checkpoint5()?,
+            6 => self.checkpoint6()?,
             _ => return Err(err("COMPONENT_CHECKPOINT_SCHEMA")),
         };
         let bytes = compact_bytes(&value);
@@ -199,6 +200,14 @@ impl Manager {
         });
         let _ = self.checkpoint_cache.set(Arc::clone(&checkpoint));
         Ok(checkpoint)
+    }
+    pub(crate) fn matching_checkpoint(&self, other: &Self) -> Result<Option<String>, Error> {
+        let left = self.cached_checkpoint()?;
+        let right = other.cached_checkpoint()?;
+        Ok(
+            (left.bytes == right.bytes && left.fingerprint == right.fingerprint)
+                .then(|| left.fingerprint.clone()),
+        )
     }
     pub fn checkpoint(&self) -> Result<(Vec<u8>, String), Error> {
         let checkpoint = self.cached_checkpoint()?;
@@ -213,7 +222,24 @@ impl Manager {
             checkpoint.fingerprint.clone(),
         ))
     }
-    /// Verify the canonical journal, receipt and index bindings without replay.
+    /// All trade and fee commands in the exact current checkpoint. This is a
+    /// borrowed owner query, not a way to authenticate or restore external data.
+    pub fn checkpoint_fee_commands(
+        &self,
+        record: &Value,
+    ) -> Result<impl Iterator<Item = &Value>, Error> {
+        if self.cached_checkpoint()?.record.as_ref() != record {
+            return Err(err("ACCOUNT_CHECKPOINT_STATE"));
+        }
+        Ok(self
+            .state
+            .journal
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|command| matches!(command["op"].as_str(), Some("TRADE" | "FEE"))))
+    }
+    /// Verify canonical journal, receipt and index bindings. Checkpoint6 also
+    /// replays each referenced Position version before exposing compact commands.
     /// The finite result caller must prove that each returned command was applied.
     pub fn checkpoint_commands<'a>(
         &self,
@@ -222,6 +248,9 @@ impl Manager {
         final_snapshot: &Value,
     ) -> Result<Vec<(Cow<'a, Value>, String)>, Error> {
         self.verify_record(checkpoint, expected, MAX_CHECKPOINT)?;
+        if self.checkpoint_version == 6 {
+            return self.commands6(checkpoint, final_snapshot);
+        }
         let state = &checkpoint["state"];
         let template = self.state();
         let state_fields = state
@@ -285,10 +314,11 @@ impl Manager {
         Ok(commands)
     }
     fn check_checkpoint_record(&self, value: &Value) -> Result<(), Error> {
-        let fields: &[&str] = if self.checkpoint_version == 4 {
-            &["config", "journal", "state"]
-        } else {
-            &["config", "journal", "positions", "state"]
+        let fields: &[&str] = match self.checkpoint_version {
+            4 => &["config", "journal", "state"],
+            5 => &["config", "journal", "positions", "state"],
+            6 => &["config", "segments", "positions", "head", "state"],
+            _ => return Err(err("COMPONENT_CHECKPOINT_SCHEMA")),
         };
         let record = checkpoint_row(value, self.checkpoint_version, fields)?;
         if record["config"] != self.config {
@@ -304,8 +334,24 @@ impl Manager {
         if digest(bytes) != expected {
             return Err(err("ACCOUNT_CHECKPOINT_DIGEST"));
         }
-        let value = parse_record(bytes, bytes.len())
-            .map_err(|_| err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
+        let value = if self.checkpoint_version == 6 {
+            let work = bytes
+                .len()
+                .checked_mul(63)
+                .ok_or_else(|| err("ACCOUNT_TECHNICAL_OVERFLOW"))?;
+            onlyalpha_json::parse_value_with_work_limit(
+                bytes,
+                &onlyalpha_domain::execution_history::checkpoint_limits(bytes.len()),
+                work,
+            )
+            .and_then(|value| {
+                validate_record(&value)?;
+                Ok(value)
+            })
+        } else {
+            parse_record(bytes, bytes.len())
+        }
+        .map_err(|_| err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
         if compact_bytes(&value) != bytes {
             return Err(err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"));
         }
@@ -316,7 +362,7 @@ impl Manager {
         fingerprint(&json!(expected))?;
         validate_record(value).map_err(|_| err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
         let bytes = compact_bytes(value);
-        if bytes.len() > max_bytes {
+        if self.checkpoint_version != 6 && bytes.len() > max_bytes {
             return Err(err("ACCOUNT_CHECKPOINT_BOUND"));
         }
         if digest(&bytes) != expected {
@@ -373,6 +419,13 @@ impl Manager {
             &onlyalpha_position::MarketSourceCut,
         )>,
     ) -> Result<(), Error> {
+        if self.checkpoint_version == 6 {
+            if context.is_some() {
+                return Err(err("ACCOUNT_FINITE_CASH_CONFIG"));
+            }
+            *self = self.replay6(record, false)?;
+            return Ok(());
+        }
         let journal = record["journal"]
             .as_array()
             .ok_or_else(|| err("ACCOUNT_CHECKPOINT_JOURNAL"))?;
@@ -394,8 +447,8 @@ impl Manager {
                         &candidate
                             .state
                             .position_trades
-                            .keys()
-                            .cloned()
+                            .iter()
+                            .map(|(trade, _)| trade.clone())
                             .collect::<Vec<_>>(),
                     )
                     .map_err(|e| Error(e.0))?;
@@ -447,6 +500,10 @@ impl Manager {
         self.extend_checked_record(record, expected)
     }
     fn extend_checked_record(&mut self, record: &Value, expected: &str) -> Result<(), Error> {
+        if self.checkpoint_version == 6 {
+            *self = self.replay6(record, true)?;
+            return Ok(());
+        }
         let journal = record["journal"]
             .as_array()
             .ok_or_else(|| err("ACCOUNT_CHECKPOINT_JOURNAL"))?;
@@ -454,7 +511,7 @@ impl Manager {
         if journal.len() <= prefix {
             return Err(err("ACCOUNT_CHECKPOINT_PREFIX"));
         }
-        for (encoded, original) in journal.iter().zip(&self.state.journal) {
+        for (encoded, original) in journal.iter().zip(self.state.journal.iter()) {
             if !original_command_matches(self.checkpoint_version, record, encoded, original)? {
                 return Err(err("ACCOUNT_CHECKPOINT_PREFIX"));
             }

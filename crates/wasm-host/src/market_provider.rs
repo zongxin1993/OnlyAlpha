@@ -21,18 +21,44 @@ pub(crate) struct MarketDefinition {
 }
 
 impl MarketDefinition {
-    pub(crate) fn load(
-        engine: Arc<WasmHostEngine>,
-        bytes: &[u8],
-        installation: MarketInstallation,
-        budget: ResourceBudget,
-    ) -> Result<Self> {
+    fn check_declaration(installation: &MarketInstallation) -> Result<()> {
         crate::contract::validate_non_empty_id(&installation.declaration.plugin_id, "plugin_id")?;
         crate::contract::validate_non_empty_id(
             &installation.declaration.implementation,
             "implementation",
         )?;
         crate::contract::validate_non_empty_id(&installation.declaration.version, "version")?;
+        Ok(())
+    }
+
+    pub(crate) fn open_frozen(
+        bytes: &[u8],
+        installation: MarketInstallation,
+        budget: ResourceBudget,
+    ) -> Result<WasmMarketSession> {
+        Self::check_declaration(&installation)?;
+        let component = ProviderComponent::frozen_market(
+            World::Market,
+            bytes,
+            &installation.artifact_sha256,
+            budget,
+            installation.component_handles,
+        )?;
+        Arc::new(Self {
+            component,
+            declaration: installation.declaration,
+            lease: Lease::default(),
+        })
+        .open()
+    }
+
+    pub(crate) fn load(
+        engine: Arc<WasmHostEngine>,
+        bytes: &[u8],
+        installation: MarketInstallation,
+        budget: ResourceBudget,
+    ) -> Result<Self> {
+        Self::check_declaration(&installation)?;
         let component = ProviderComponent::compile(
             engine,
             World::Market,
@@ -474,17 +500,25 @@ impl SpotSimulation {
         size: &wit::Quantity,
         context: &wit::SimulationContext,
     ) -> Result<wit::SimulationQuote> {
+        self.quote_result(price, size, context)?
+            .map_err(guest_error)
+    }
+
+    /// Keep the component result distinct from sandbox and lease failures.
+    pub(crate) fn quote_result(
+        &mut self,
+        price: &wit::Price,
+        size: &wit::Quantity,
+        context: &wit::SimulationContext,
+    ) -> Result<std::result::Result<wit::SimulationQuote, wit::MarketError>> {
         let session = &mut self.rules.session;
         let market = session.world.onlyalpha_provider_market();
         session.definition.lease.with_current(|| {
-            session
-                .instance
-                .call(|store| {
-                    market
-                        .spot_simulation()
-                        .call_quote(store, self.handle, price, size, context)
-                })?
-                .map_err(guest_error)
+            session.instance.call(|store| {
+                market
+                    .spot_simulation()
+                    .call_quote(store, self.handle, price, size, context)
+            })
         })
     }
 
@@ -695,7 +729,7 @@ impl Drop for EquityFees<'_> {
     }
 }
 
-fn guest_error(error: wit::MarketError) -> Error {
+pub(crate) fn guest_error(error: wit::MarketError) -> Error {
     Error::GuestError {
         code: error.code,
         message: format!("{:?}", error.kind),

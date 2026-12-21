@@ -74,9 +74,7 @@ impl TradingPort for Venue {
         Ok(DispatchResult::Received)
     }
 }
-struct Runtime {
-    applied: bool,
-}
+struct Runtime(Option<ApplicationStatus>);
 impl FiniteRuntimeReader for Runtime {
     fn simulation_intent(&self, command: &BrokerCommand) -> Result<SimulationIntent, Error> {
         SimulationIntent::new(
@@ -87,14 +85,9 @@ impl FiniteRuntimeReader for Runtime {
         )
     }
     fn simulation_receipt(&self, fact: &Fact) -> Result<Option<ApplicationReceipt>, Error> {
-        self.applied
-            .then(|| {
-                ApplicationReceipt::new(
-                    fact,
-                    "applied-trade".into(),
-                    "c".repeat(64),
-                    ApplicationStatus::Applied,
-                )
+        self.0
+            .map(|status| {
+                ApplicationReceipt::new(fact, "applied-trade".into(), "c".repeat(64), status)
             })
             .transpose()
     }
@@ -136,7 +129,7 @@ fn an_unowned_known_dispatch_cannot_be_exported_or_replayed_as_runtime_history()
     }
 
     let scene = Scenario::new();
-    let runtime = Runtime { applied: false };
+    let runtime = Runtime(None);
     let owned = scene.command("owned");
     let extra = scene.command("extra");
     let mut broker = scene.broker(2);
@@ -203,7 +196,7 @@ fn a_fee_observed_before_its_trade_cannot_bind_the_venue_order() {
     let command = scene.command("order");
     let mut broker = scene.broker(2);
     broker
-        .dispatch(&Runtime { applied: false }, &mut Venue, &command)
+        .dispatch(&Runtime(None), &mut Venue, &command)
         .unwrap();
     let trade = scene.trade(&command);
     let fee = scene.fact(
@@ -234,12 +227,138 @@ fn a_fee_observed_before_its_trade_cannot_bind_the_venue_order() {
 }
 
 #[test]
+fn first_observation_binds_only_a_prior_dispatch_even_after_duplicates() {
+    let scene = Scenario::new();
+    let command = scene.command("order");
+    let trade = scene.trade(&command);
+    let initial = Runtime(None);
+    let mut unowned = scene.broker(2);
+    unowned.ingest(std::slice::from_ref(&trade)).unwrap();
+    let assert_unowned = |broker: &MemoryBroker| {
+        assert_eq!(
+            broker
+                .original()
+                .observed(trade.identity())
+                .err()
+                .unwrap()
+                .to_string(),
+            "BROKER_ORIGINAL_DISPATCH_MISSING"
+        );
+    };
+    assert_unowned(&unowned);
+    unowned.dispatch(&initial, &mut Venue, &command).unwrap();
+    unowned.ingest(std::slice::from_ref(&trade)).unwrap();
+    assert_unowned(&unowned);
+    let mut broker = scene.broker(2);
+    broker.dispatch(&initial, &mut Venue, &command).unwrap();
+    broker.ingest(std::slice::from_ref(&trade)).unwrap();
+    let (sequence, head) = broker.journal_head();
+    let source = json!({"sequence":sequence,"hash":head});
+    broker.ingest(std::slice::from_ref(&trade)).unwrap();
+    let original = broker.original().observed(trade.identity()).unwrap();
+    assert_eq!(original.source(), &source);
+    assert_eq!(original.fact().record(), trade.record());
+    assert_eq!(&original.intent().command, &command);
+    let (checkpoint, digest) = broker.checkpoint_record();
+    let (sequence, head) = broker.journal_head();
+    let mut replay = MemoryBrokerReplay::new(
+        scene.scope.clone(),
+        &scene.binding,
+        &scene.digest,
+        2,
+        &checkpoint,
+        &digest,
+    )
+    .unwrap();
+    replay.advance_to(sequence, head, &initial).unwrap();
+    let replay = replay.finish().unwrap();
+    let recovered = replay.original().observed(trade.identity()).unwrap();
+    assert_eq!(recovered.source(), &source);
+    assert_eq!(recovered.fact().record(), trade.record());
+    assert_eq!(recovered.intent(), original.intent());
+}
+
+#[test]
+fn finite_indexes_preserve_first_observations_and_discard_overflowing_batches() {
+    let scene = Scenario::new();
+    let runtime = Runtime(Some(ApplicationStatus::Applied));
+    let mut broker = scene.broker(1);
+    let mut originals = vec![];
+    for i in (1..=65).rev() {
+        let command = scene.command(&format!("order-{i:03}"));
+        broker.dispatch(&runtime, &mut Venue, &command).unwrap();
+        let accepted = scene.fact(
+            68 - i,
+            "ACCEPTED",
+            json!({"venue":format!("venue-{i:03}")}),
+            &command,
+        );
+        broker.ingest(std::slice::from_ref(&accepted)).unwrap();
+        let source = broker.original().observed(accepted.identity()).unwrap();
+        broker.acknowledge(&runtime, accepted.identity()).unwrap();
+        originals.push(source);
+    }
+    let first = originals[0].fact();
+    let mut delayed = first.record();
+    delayed["ts_init"] = json!(100);
+    broker.ingest(&[Fact::decode(&delayed).unwrap()]).unwrap();
+    assert!(broker.pending().is_empty());
+
+    let rejected = scene.command("rejected");
+    let next = scene.command("next");
+    broker.dispatch(&runtime, &mut Venue, &rejected).unwrap();
+    broker.dispatch(&runtime, &mut Venue, &next).unwrap();
+    let before = broker.checkpoint_record();
+    let trade = scene.trade(&rejected);
+    let second = scene.fact(101, "ACCEPTED", json!({"venue":"other-venue"}), &next);
+    assert_eq!(
+        broker
+            .ingest(&[trade.clone(), second.clone()])
+            .unwrap_err()
+            .to_string(),
+        "BROKER_INBOUND_OVERFLOW"
+    );
+    assert_eq!(broker.checkpoint_record(), before);
+    assert!(!broker.original().ready());
+    assert!(broker.pending().is_empty());
+    assert!(!broker.original().has_observed(&trade).unwrap());
+    assert!(!broker.original().has_observed(&second).unwrap());
+    // 两条失败观察都不能占用场所号、订单关联或任一成交别名。
+    let valid = scene.trade(&next);
+    broker.ingest(std::slice::from_ref(&valid)).unwrap();
+    broker.acknowledge(&runtime, valid.identity()).unwrap();
+    let (checkpoint, digest) = broker.checkpoint_record();
+    let (sequence, head) = broker.journal_head();
+    let mut replay = MemoryBrokerReplay::new(
+        scene.scope,
+        &scene.binding,
+        &scene.digest,
+        1,
+        &checkpoint,
+        &digest,
+    )
+    .unwrap();
+    replay.advance_to(sequence, head, &runtime).unwrap();
+    let restored = replay.finish().unwrap();
+    assert_eq!(restored.checkpoint_record(), (checkpoint, digest));
+    for saved in originals {
+        let observed = restored
+            .original()
+            .observed(saved.fact().identity())
+            .unwrap();
+        assert_eq!(observed.source(), saved.source());
+        assert_eq!(observed.intent(), saved.intent());
+        assert_eq!(observed.fact(), saved.fact());
+    }
+}
+
+#[test]
 fn finite_replay_requires_historical_receipts_and_retains_undrained_observations() {
     let scene = Scenario::new();
     let command = scene.command("order");
     let mut broker = scene.broker(2);
-    let initial = Runtime { applied: false };
-    let applied = Runtime { applied: true };
+    let initial = Runtime(None);
+    let applied = Runtime(Some(ApplicationStatus::Applied));
     broker.dispatch(&initial, &mut Venue, &command).unwrap();
     let trade = scene.trade(&command);
     let terminal = scene.fact(
@@ -283,6 +402,18 @@ fn finite_replay_requires_historical_receipts_and_retains_undrained_observations
     );
     assert!(missing.broker().is_err());
 
+    // 重放历史 ACK 时，即使应用事务和正文都一致，状态也须与原回执完全相同。
+    let mut changed = restore().unwrap();
+    let duplicate = Runtime(Some(ApplicationStatus::Duplicate));
+    assert_eq!(
+        changed
+            .advance_to(final_sequence, final_head, &duplicate)
+            .unwrap_err()
+            .to_string(),
+        "BROKER_FINITE_REPLAY_RECEIPT"
+    );
+    assert!(changed.broker().is_err());
+
     let mut replay = restore().unwrap();
     assert!(replay.advance_to(before_ack, final_head, &initial).is_err());
     replay.advance_to(before_ack, &head, &initial).unwrap();
@@ -322,8 +453,8 @@ fn conflicting_original_is_retained_while_an_unrelated_dispatch_remains_queryabl
     let scene = Scenario::new();
     let command = scene.command("order");
     let other = scene.command("other");
-    let runtime = Runtime { applied: false };
-    let applied = Runtime { applied: true };
+    let runtime = Runtime(None);
+    let applied = Runtime(Some(ApplicationStatus::Applied));
     let mut broker = scene.broker(4);
     broker.dispatch(&runtime, &mut Venue, &command).unwrap();
     broker.dispatch(&runtime, &mut Venue, &other).unwrap();

@@ -87,3 +87,13 @@ Execution selects this API only for an Account projection whose actual committed
 `Manager::valuation_intents` borrows the original accepted valuation intents in full journal order. Both checkpoint formats retain the same complete canonical in-memory commands; this current read neither expands a dictionary nor encodes a checkpoint, copies a Position source, caches a proof or changes checkpoint bytes. Mutation and arbitrary recovery remain with the original owning APIs.
 
 The private checkpoint codec memo reuses one successful canonical encoding of an unchanged Manager. Clones share immutable accepted journal commands and encoding bytes; their journal vectors and mutable state remain independent. Each accepted candidate starts a fresh encoding, including a newly retained semantic-duplicate receipt. Failure leaves the original owner and its bytes unchanged. Both original checkpoint formats, size checks and complete cold/extension readers remain authoritative; neither shared data nor an encoding supplies a Store/source/Ready proof.
+
+### 有限现金回测的 checkpoint6
+
+已核实的 Execution 配置 5 通过 [`Manager::new_checkpoint6`](../crates/account/src/manager.rs) 选择单现金账户配置 schema 2，配对 [Position 有限现金构造](position.md#有限现金持仓及估值原件)。Execution 配置 1 仍使用 checkpoint4，配置 2、3、4 使用 checkpoint5。接收实例按自身选择的版本、配置与外部预期摘要验证原文，禁止根据原文切换版本。旧配置的 4 MiB、4,096 条准入及 checkpoint5 完整展开保护保持原口径。
+
+checkpoint6 的封闭字段为 `schema_version, config, segments, head, positions, state`。`segments` 按本地序号连续，`head` 为最后一段摘要，空历史为 `null`。每段绑定组件、含作用域的原配置摘要、段号、首尾序号、前段摘要、命令净字节数、记录及本段摘要。记录包含关联 Runtime 序号、当时的状态版本和完整规范命令。组件没有独立 Runtime 序号时保留 `null`，由 Execution 核对实际来源。段摘要是去掉自身 `digest` 后规范原文的 SHA-256。首段前摘要为 `null`，段目标为 64 条或 1 MiB，达到目标时在下一条记录前续段。
+
+`positions` 在尚无估值时为空，其余情形以账户绑定的 `position_configuration` 为唯一键，保存原配置及完整连续的 Position 分段命令。每个 `VALUATION` 的 `payload` 只含 `schema_version, intent, position_ref`。引用包含配置、首尾序号、状态版本、命令前缀摘要、逐笔成交关系摘要和完整 Position 检查点 2 摘要。重放按引用推进到当时可见的版本，核实原估值意图、价格时点、经济版本、关联成交、持仓成本和盈亏。相同语义重送只新增原命令回执。跨版本、回退、缺件、无主原件、重复键和重封后错关联均拒绝。
+
+[恢复实现](../crates/account/src/finite.rs) 在私有候选中重建完整历史和索引，逐项核实回执及最终状态。精确延伸还要求所有既有原件逐项不变、命令数严格增加，允许末段续写或封存。失败保留原持有者。账户绩效和有限结果查询复用上述原件与估值语义，紧凑命令摘要绑定实际引用。此路径不按累计历史作经济拒单。单件上限 16 KiB，检查点按实际原文字节约束节点和成员，保留深度 127 与单件校验。活动与终态预留合计须与订单索引一致。解析和原件访问共用原文字节数乘 64 的工作量上限。技术错误由调用方停止本次计算。完整结果及进程预算仍由上层单独核对。

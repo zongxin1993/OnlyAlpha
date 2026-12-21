@@ -69,14 +69,14 @@ impl Manager {
         if let Some(old) = self.state.brokers.get(&i)
             && (seq <= uint(&old["snapshot"]["sequence"])? || at < &time(&old["time"])?)
         {
-            self.state.receipts.insert(receipt, sig);
+            self.state.receipts.bind(receipt, sig)?;
             return Ok((
                 Status::Stale,
                 json!({"instrument":i,"reason":"STALE_BROKER_OBSERVATION"}),
             ));
         }
         if self.state.accounts.get(&i).is_some_and(|b| at < &b.updated) {
-            self.state.receipts.insert(receipt, sig);
+            self.state.receipts.bind(receipt, sig)?;
             return Ok((
                 Status::Stale,
                 json!({"instrument":i,"reason":"BROKER_PRECEDES_LOCAL_ECONOMICS"}),
@@ -128,7 +128,7 @@ impl Manager {
         }
         let result = json!({"instrument":i,"snapshot":v,"time":at.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"blocking":blocking,"differences":differences,"actions":if blocking{vec!["RECORD_DIFFERENCE","QUERY_ORDERS_AND_TRADES","BLOCK_INSTRUMENT"]}else{vec!["RECORD_COMPARISON"]}});
         self.state.brokers.insert(i, result.clone());
-        self.state.receipts.insert(receipt, sig);
+        self.state.receipts.bind(receipt, sig)?;
         Ok((Status::Applied, result))
     }
 }

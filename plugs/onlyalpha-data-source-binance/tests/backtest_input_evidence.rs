@@ -3,7 +3,6 @@ use std::{
     fs::File,
     io::{Read, Seek},
     path::PathBuf,
-    process::{Command, Stdio},
 };
 
 use onlyalpha_calculation::factor_expr::TargetExpr;
@@ -13,7 +12,7 @@ use onlyalpha_data_source_binance::{
     usdm_archive::{UsdmArchiveKind, UsdmMinuteArchive},
     usdm_facts::{Context, funding_boundary},
     usdm_funding_replay::{OfficialFundingHistory, SOURCE},
-    wire::Error,
+    wire::{self, Error},
 };
 use onlyalpha_domain::{funding::FundingTiming, numeric::OnlyDecimal, time::OnlyTimestamp};
 use onlyalpha_runtime::{
@@ -22,6 +21,10 @@ use onlyalpha_runtime::{
     trading::callback::FrozenFactor,
 };
 use serde_json::{Value, json};
+
+// 同一原件由功能入口用标准库独立复核。实际测试程序只需要已认证的 ZIP 和 CSV。
+#[path = "../src/official_zip.rs"]
+mod official_zip;
 
 #[path = "support/backtest_funding_goldens.rs"]
 mod goldens;
@@ -37,7 +40,7 @@ const OFFICIAL_FUNDING_SHA: &str =
     "480fb0679d7953eba1593cc3368e7e4d945072ed5ef03eaef431f2b42db7eed5";
 const ARCHIVE_SOURCE_PINS: &[u8] =
     include_bytes!("../../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json");
-const ARCHIVE_PINS_SHA: &str = "6015e32397d755f822ab80fef1c0e6431e6b641027536308916338e1bc37c33e";
+const ARCHIVE_PINS_SHA: &str = "8804440f249ede9c75fcdb7bad992f031b23351b281b94c2c12f26a7da2b4da1";
 const DAY_START_MS: i64 = 1_796_083_200_000;
 const DAY_END_MS: i64 = 1_796_169_600_000;
 
@@ -115,22 +118,6 @@ fn read_zip(file: &mut File) -> Vec<u8> {
     bytes
 }
 
-fn unzip_verified_file(zip: &mut File, arguments: &[&str]) -> Vec<u8> {
-    zip.rewind().unwrap();
-    let result = Command::new("/usr/bin/unzip")
-        .env_clear()
-        .args(arguments)
-        .stdin(Stdio::from(zip.try_clone().unwrap()))
-        .output()
-        .expect("执行宿主 unzip，核对已经校验摘要的官方归档");
-    assert!(
-        result.status.success(),
-        "官方归档解包失败。{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    result.stdout
-}
-
 fn verify_archive_receipt(directory: &str, file: &str, uri: &str, pin: &str, body: &[u8]) {
     let original = retained_input(directory, &format!("{file}.capture.json"));
     assert_eq!(original_sha256(&original), pin);
@@ -167,7 +154,7 @@ fn retained_official_funding() -> Vec<u8> {
         1_796_054_340_000,
         1_796_169_660_000,
         1000,
-        "b529f337e3d5ba89c743d1d6a023f9326df292b5eb1559d5929b59164ac91e35",
+        "f277ffa8c71d7d3ddeb4ac2826d9ca4b7a1b14cf1aed133bde68205a65e9ce33",
     );
     assert_eq!(body, OFFICIAL_FUNDING);
     body
@@ -181,25 +168,25 @@ fn verify_official_funding_pagination() {
             "funding-paged-1",
             1_796_054_340_000,
             2,
-            "26b0ad58a14268e5ab581813b9701d112d171199efda58f440254344b38a5170",
+            "a5253bde30a56923b6397258bd940583634a5c932686da8bfb81e6a49b53512d",
         ),
         (
             "funding-paged-2",
             1_796_083_200_001,
             2,
-            "518a53a423dfb0a24d10931d048abfea9470bcbe2b53ae8a3aacb823265ed3a9",
+            "2ac0db83b3b07f05913cbdc05980a0872204bbce8499f066a777ca514abe0c33",
         ),
         (
             "funding-paged-3",
             1_796_140_800_008,
             1,
-            "994a4861dfdd4c4d27808f74bedf1d23430789365217b51d61ead36cac17cd39",
+            "d9365f1d7ab43d658a6dc85f04ba0a2745054ff825417812d60150e0df6b62c2",
         ),
         (
             "funding-after-right",
             1_796_169_600_001,
             0,
-            "717b6b38149ea0f8a4cb2ce9b1f4bd12f97a88dda291ed5b9b312dbe9f9742db",
+            "6d8efe2a30b1d534173632708fe08d434f6a4fa777d4c889bec4ff416b8f87c7",
         ),
     ] {
         if let Some(last) = observed.last() {
@@ -218,7 +205,7 @@ fn verify_official_funding_pagination() {
         1_796_140_800_007,
         1_796_140_800_007,
         2,
-        "1dcbeaab929ffbd6b00df87b685d6fe5d857160d4303c6e9f93256efb8d43008",
+        "5a5c44918568c067946a31c84079590a81097c5ab56b68b50ab2bd7fe8e53e7f",
     );
     assert_eq!(read_json(&exact).unwrap(), json!([range[3]]));
 }
@@ -301,15 +288,27 @@ fn retained_archive_bytes_cover_the_four_official_minute_series() {
             &checksum,
         );
         let expected_member = pins["csv_member"].as_str().unwrap();
-        let listing = unzip_verified_file(&mut zip_file, &["-Z1", "/dev/fd/0"]);
-        assert_eq!(
-            std::str::from_utf8(&listing)
-                .unwrap()
-                .lines()
-                .collect::<Vec<_>>(),
-            [expected_member]
-        );
-        let extracted = unzip_verified_file(&mut zip_file, &["-p", "/dev/fd/0", expected_member]);
+        let unix = directory != "spot";
+        let extract = |bytes: &[u8], metadata| {
+            official_zip::csv_member(
+                bytes,
+                expected_member.as_bytes(),
+                16 * 1024 * 1024,
+                metadata,
+            )
+        };
+        let extracted =
+            extract(&zip, unix).expect("固定归档必须且只能包含所选 CSV，长度和 CRC 均须匹配");
+        assert!(extract(&zip, !unix).is_err());
+        if unix {
+            let local = 30 + expected_member.len();
+            let central = zip.len() - 22 - 24;
+            for offset in [28, local, local + 5, local + 13, central + 2, central + 19] {
+                let mut damaged = zip.clone();
+                damaged[offset] ^= 1;
+                assert!(extract(&damaged, true).is_err());
+            }
+        }
         assert_eq!(original_sha256(&extracted), pinned["csv_sha256"]);
         assert!(
             extracted == retained_input(directory, "original.csv"),

@@ -16,6 +16,16 @@
 
 ## 公开接口
 
+[有限现金检查点摘要](src/checkpoint.rs) 在命令和回执索引页上复用未变的规范字节。已关闭的持仓周期每 32 行共享一页，尾页只追加。页边界不进入正文，仍按原键序、原行序和完整节点计费。
+
+[`Manager::new_finite_cash`](src/finite.rs) 由已核实的 Execution 配置 5 选择，仅接受配置 schema 1、单簇、单现金标的和单位乘数。成交必须属于该簇并整笔终结，平仓还须与本单剩余预留精确匹配。普通 `Manager::new` 保持原有行为。两条路径都按同一套规则处理成本、已实现盈亏、可卖量和重复成交。
+
+[`ValuationEffect::finite_valuation_for`](src/valuation.rs) 对照 Account 的只读成交索引和 Position 的完整成交关系，仅相等时借出本次估值字段。调用方在同一候选内保留 `TradeRelationMatch`。独立恢复重新核对全部绑定。
+
+[`ValuationEffect::position_prefix`](src/valuation.rs) 在有限现金路径返回 Position 签发的只读 [`PositionPrefix`](src/finite.rs)，由 Account checkpoint6 消费。`continues` 允许同一持仓版本重复估值，新增命令须接在同一配置、逐项相同的原命令之后。`record` 输出一份分段原件。`replay_input` 保留原估值意图及配置、首末序号、状态版本、命令前缀、成交关系和检查点的精确引用。`replay_input_ref` 只读借用同一份输入。恢复时由 Account 从字典原件按序重建到引用版本。普通估值仍携带完整 Position 检查点。
+
+[`Manager::checkpoint_fingerprint`](src/finite.rs) 返回完整检查点 2 规范字节的 SHA-256。有限现金估值按原顺序延续配置和日志的哈希计算，复用未变的历史和预留行编码，对完整字节和节点做受检累加，索引与原命令逐项核对。预留按订单号排序，分页保存。修改只使本候选的该行及所在页的编码、守恒检查和余额标记失效。余额为零的页仍完整导出和恢复，计算冻结量时按原键序累加非零项。计量溢出或编码失败返回 `POSITION_CHECKPOINT_ENCODING`。摘要不能代替原件，导出和恢复仍逐项核验完整记录。
+
 现金现货成交 payload schema 4 同时保留毛成交量和基础币费用。买入的可售量增加净收到的基础币，买入成本按原报价币本金计。卖出按毛成交和基础币费合计减少可售量，再按实际本金与释放成本计算盈亏。Settlement 原指令身份和原成交关系由 Execution 绑定。
 
 [`TradeEvidence`](src/trade_evidence.rs) 由 `Manager::trade_evidence` 从首次已应用的原 TRADE 重放取得。其身份绑定原 Broker 成交摘要、经济时间、价格、数量、费用、相关订单和配置，另带该成交的实际投影结果供 Account 和 Ledger 核对。`trade_input_digest` 生成原命令身份。恢复发现经济字段变化而身份未随之变化时返回 `POSITION_TRADE_EVIDENCE_CONFLICT`。
@@ -34,9 +44,12 @@ FundingEffect 除配置和来源外，还携带由 Position 原指令重放得�
 
 Manager::new / apply 接收配置及规范输入并返回 Outcome；state 输出整体状态，account / cluster / reservation 查询对应投影，估值入口返回 ValuationEffect；预留与恢复能力通过 Manager 方法暴露。Status / Error 描述状态与失败。
 
+[`Manager::reservation_remainders`](src/manager.rs) 按订单 ID 顺序只读返回指定标的每笔预留的簇和剩余量字符串。返回值与 `state` 的预留记录一致，包含已确认、待释放和终态零余额项。未知标的返回 `POSITION_UNKNOWN_INSTRUMENT`。Execution 在平仓准入时逐笔核对和返还同一批预留，无须展开完整持仓历史。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
+pub use finite::PositionPrefix;
 pub use valuation::{CashPositionValue, ValuationEffect};
 pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest};
@@ -46,7 +59,11 @@ pub use model::{Error, Outcome, Status, digest};
 
 ## 状态与生命周期
 
+有限现金估值按完整键顺序计算检查点摘要。[命令和回执索引](src/checkpoint.rs)把规范编码保存在不可变的键值绑定中。成员与非首项分隔符一起送入 SHA-256。每次遍历按当前键序确定首项，拆页和候选分叉可复用同一绑定的字节。每次计算仍计入全部成员、字节和节点，核对深度和对象首键。完整导出和冷恢复从原始键值重建。
+
 Manager 持有内存状态并校验恢复引用；持久化、跨组件一致性和交易提交由 Execution / Runtime 负责。不可用或对账缺证不能推断持仓已匹配。
+
+有限现金路径在内存中共享已封存的命令段和已结束的持仓周期。历史数量不占用新增风险名额，未释放预留仍扣减可卖量。`checkpoint`、`checkpoint_record` 保留 Position 检查点 2 的全部字段与原件顺序。候选按完整键共享命令和回执的只读索引，检查点仍导出两个完整对象。恢复按接收实例的独立配置重放，序号溢出、超出技术预算或历史不一致时，原状态保持不变。
 
 ## 使用与验证
 
@@ -54,10 +71,12 @@ Manager 持有内存状态并校验恢复引用；持久化、跨组件一致性
 
 现有示例：[`valuation`](examples/valuation.rs)；可在仓库根目录用 `cargo run -p onlyalpha-position --example <示例名>` 运行。
 
+[有限现金单测](src/tests/finite_cash.rs) 核对第 129、130 个周期、跨段预留、整笔成交和冷恢复。仓库单元测试入口为 `python3 scripts/unit_tests.py`。
+
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-position
+python3 scripts/unit_tests.py --trading-golden position
 cargo doc -p onlyalpha-position --no-deps
 ```
 

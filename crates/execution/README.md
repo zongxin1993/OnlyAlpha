@@ -16,19 +16,35 @@
 
 ## 公开接口
 
+[有限执行收尾](src/working.rs) 按组件原顺序核对六份证据。订单、策略账本和风险可借用完整日志计算检查点摘要，归因保留账本原件。比较独立复演结果时分别核对两处权益时间线，省去临时状态树和重复的时间线副本。
+
 配置 schema 4 接收显式现金现货初始资产和标的基础币映射。准入冻结本金、费用及市场证据，订单经济输入通过 `WorkingState::check_spot_observation` 绑定原 Broker 观察。持仓、订单、风险、费用、结算和逐币账户变化经同一个候选前缀成功后才一起安装。未知费用、冲突或没有闭合成交前缀的终态进入对账，保留冻结及原观察。完成时对照逐币资金指令、余额和策略账本。
 
 `WorkingState::check_spot_valuation` 对照 Runtime 已核验的原闭合行情和估值时点，把同标的基础币价格交给 Account。有限结果按资金指令和 Account 的正式估值点生成权益曲线，缺少必要价格时返回 `SPOT_PORTFOLIO_VALUATION_UNAVAILABLE`。 [执行会话与有限结果](src/working.rs)
 
 schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/trading/spot_replay.rs) 核对实际 Broker 前缀。`Components::checkpoint` 只提供本地快照供观察。该配置下，通用 Store、`Components::restore` 与仅凭检查点复算准入会返回 `EXECUTION_SPOT_ORIGINAL_REPLAY_REQUIRED`。
 
-[`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs)提供未发布的常驻经济 owner。工作会话使用所属组件的订单、准入、费用、资金、仓位及结算规则。准入风险拒绝、账户容量拒绝和新开仓所需保证金数据缺证保留当前经济前缀。schema 3 的 MARK、INDEX、FUNDING、成交和终态使用原凭据。schema 4 的多币种事务在候选前缀成功后才安装。Prepared、Store Ready 和外部派发权限仍由对应宿主管理。
+[`WorkingState::for_next_open`](src/working.rs) 为配置 5 打开下一开盘整笔成交的有限现金回测。它接收配置、原 Run 绑定、冻结执行记录、输入指纹和经济政策。[组件装配](src/components.rs) 核对 RunBinding 2、ExecutionBinding 1、策略设置 2、`NEXT_OPEN_LONG_ONLY_V1` 与撮合买卖乘数，再按同一模型构造 Order、Position、Account、Strategy Ledger、Risk、Fee 和 Settlement。仅限 `BACKTEST`、单簇、单现金标的、单位乘数，策略本金须等于账户初始现金。`Components::new`、`WorkingState::for_run` 和通用 Store 不能仅凭配置号或摘要进入此路径。
+
+配置 5 固定 Account 检查点 6 和 `NO_CUMULATIVE_LIMIT`。累计订单、成交和已结束持仓周期不参与经济准入。现有资金、预留、可卖量、费用、市场政策和明确配置的风控限制仍逐笔生效。[准入处理](src/planning.rs) 仅在通用现金路径将 `ACCOUNT_JOURNAL_BOUND` 转为 `EXECUTION_ACCOUNT_CAPACITY_DENIED`。配置 5 的技术预算耗尽或原件核验失败会终止本次计算，不能作为普通拒单继续生成收益。
+
+装配时逐项校验原始字段，包括面板指纹、预热行数、日历、回放时段、策略定义、数量与精度。场所和策略同时缺少一个乘数时仍拒绝，即使调用者已重算执行指纹。Runtime 还要核对实际面板、逐根输入和场所来源。配置 5 请求归因或仓位周期扩展时，收尾入口在调用基准报价前返回错误。
+
+[`WorkingState::MAX_ORDER_COMMAND_BYTES`](src/working.rs) 取自 Order 的单条紧凑命令预算。`ORDER_COMMAND_BOUND` 表示该条命令超过预算，与活动委托数、累计历史和账户可用资金分别计量。
+
+[`WorkingState::recorded_order_commands`](src/working.rs) 借用当前已提交前缀的 Order 命令，按日志原序迭代。未安装的候选不进入序列，工作状态失效后拒绝读取。
+
+[`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs) 提供尚未发布的内存工作状态。准入风险拒绝和新开仓所需保证金数据缺证保留当前经济前缀。schema 3 的 MARK、INDEX、FUNDING、成交和终态使用原凭据。schema 4 的多币种事务在候选前缀成功后才安装。Prepared、Store Ready 和外部派发权限仍由对应宿主管理。
 
 [`Error::is_admission_rejection`](src/model.rs) 识别准入写入前的拒单。超过冻结保证金档位或已有委托的预留无法覆盖最坏成交顺序时，保留原拒单原因和经济前缀，继续处理后续可证成交与撤单。
 
 现金回测的 `WorkingState::check_cash_observation` 将 Broker 已观察的原回报及其派发命令与本次运行的准入请求、事务和正文摘要逐项核对。`apply_verified` 在同一经济前缀应用该回报，订单和有限结果重建使用场所原始成交编号、时间和参考价。
 
-`finish` 核对实际输入前缀、费用重放及 Account／Ledger 对账，复用完整 transcript 组装，返回字段私有的结束对象；不证明市场输入耗尽、子进程回收或正式结果已发布。收尾可以生成一次完整状态，逐步推进不生成全组件历史投影。
+[`WorkingStep::input_fingerprint`](src/working.rs) 返回这次成功应用的不可变输入的规范摘要，供同一事件的事务标识和回报引用使用。收尾和独立复演仍按原始输入重新计算。普通内存回放在完成组件核验后释放不再需要的检查点和缓存，再独立重放账户并组装事实与成交明细。归因和仓位周期核对保留所需原件。
+
+[`WorkingState::matches_replay`](src/working.rs) 消费独立复演的工作状态，执行相同的输入、费用、结算、组件和账户收尾检查。普通现金复演逐行核对事实和成交，比较完整经济结果、权益序列及传入的账户检查点。结果不一致返回 `false`，复演失败返回原错误。此方法只供比较，不返回可发布的完成对象。Runtime 负责重建策略和模拟场所，跨进程核验必须传入原账户检查点。
+
+`finish` 核对实际输入前缀、费用重放及 Account／Ledger 对账。[`finish_with_input_refs`](src/working.rs) 借用会话保留的原始输入，可同时提交券商来源末端摘要。它执行相同的顺序、事务、来源与经济核对，拒绝缺失、重排或替换的输入。配置 5 在收尾时汇集本会话的费用和结算记录，核对全量订单，用 [`Authority::restore_with_orders`](../settlement/src/authority.rs) 对照原订单重建待履约责任，并通过 [`Manager::checkpoint_fee_commands`](../account/README.md) 核对费用流水。完成对象不证明市场输入耗尽、子进程回收或正式结果已发布。
 
 [`ProjectionData::evaluate_funding`](src/projection_data.rs) 按输入的市场切片、来源步和逐笔应用原文计算 FundingDraft，保留首次闭合的原步。草稿仅公开规范数据。通用 Store 的新提交、已有行恢复、投影安装和 Ready 查询在遇到该操作时要求原 Run 的具体写者。新 ADMIT 要晚于本 Run 已结算的经济边界。`FILL` 将完整 Broker 原文摘要、经济时间和金额决定字段交给 Position，两个经济投影核对同一笔已应用成交。
 
@@ -60,6 +76,8 @@ BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT �
 
 [`verify_finite_backtest_result`](src/finite_result.rs) 接收 `WorkingState::finish` 留存的经济正文与 Account checkpoint，以及受信的冻结配置、Kernel 工件指纹、输入指纹和起止纳秒。它校验有序执行输入和原事实关联，核对永续 Broker、MARK、FUNDING 正文与冻结来源绑定。永续订单核对准入时可见的 MARK 和 Margin 前缀，再用生产 Order 命令重建各输入前缀并比对完整终态快照。永续或配置风控规则的作业复用生产操作处理程序检查截至最后一次准入的执行前缀，核对当时的维护状态、资金与风控限制。实际原件凭据在 `WorkingState::check_original_input` 中校验。校验复用 Position、Margin、Settlement 和 StrategyLedger 的所属计算，核对 Account 命令、逐点权益、各 cluster 时间线和对账。`VerifiedFiniteBacktestResult` 通过 `equity_points()` 提供逐 Account 点的执行前缀、账户序号、NAV、高水位和回撤，通过 `closed_cycles()` 提供各 cluster 的平仓周期数。缺失字段、非规范金额或关联不符时返回 `Error`。调用方负责验证行情耗尽、Runtime 和 Strategy 的完成证据与正式发布。
 
+配置 5 的完整验证由 [Runtime 回调复演](../runtime/src/trading/backtest/completion.rs) 按冻结请求和原政策执行。上述 `verify_finite_backtest_result` 无法仅凭经济正文和检查点完成该验证。配置 5 也不支持下述归因和逐笔仓位周期扩展。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 [`WorkingState::attribution_cut`](src/attribution.rs) 在单簇、单标的现金回测工作前缀读取 Position 标记市值、Account 账面现金与权益、Ledger 权益和各自检查点。有持仓时必须给出该前缀实际应用的完整估值。[`finish_with_attribution`](src/working.rs) 随同一工作回放完成校验，返回所选前缀区间的 owner 投影、已应用逐笔费用及两类无流证据。错误的工作状态、估值或日志关联拒绝读取。行情时钟、收盘相位、完整回测和发布均由相应所属流程核验。
@@ -89,6 +107,8 @@ pub use backtest_result::{BacktestResult, TranscriptDraft};
 
 ## 状态与生命周期
 
+通用现金配置 2 在配置和结算检查点正文完全相同时复用本会话的结算状态。配置 5 在会话内保留 Fee 与 Settlement 实例，只有候选变更全部通过才与其余组件一起安装。独立复演和冷恢复各自建立状态。[`WorkingState::position_order_book`](src/working.rs) 借用当前已核验的持仓和订单视图，`position_order_view` 返回独立副本。经济状态推进后重新构建视图，普通拒单保留原视图，会话失效后拒绝读取。
+
 准备与提交按显式顺序处理；恢复以已提交记录为依据，不能猜测未知操作。Store 由外部实现，数据库事务和真实外部副作用不隐藏在纯计划内。
 
 ## 使用与验证
@@ -100,7 +120,7 @@ pub use backtest_result::{BacktestResult, TranscriptDraft};
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-execution
+python3 scripts/unit_tests.py --trading-golden execution
 cargo doc -p onlyalpha-execution --no-deps
 ```
 

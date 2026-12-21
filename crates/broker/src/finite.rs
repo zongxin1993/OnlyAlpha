@@ -45,6 +45,10 @@ impl CompletedMemoryBroker {
         &self.records
     }
 }
+pub(crate) fn next_open_binding(binding: &Value) -> bool {
+    binding["configuration"]["matching"]["type"] == "NEXT_OPEN_LONG_ONLY_V1"
+}
+
 impl MemoryBroker {
     pub fn new(
         scope: Scope,
@@ -52,11 +56,12 @@ impl MemoryBroker {
         expected: &str,
         capacity: usize,
     ) -> Result<Self, Error> {
+        let next_open = next_open_binding(binding);
         if crate::digest(binding) != expected || binding["scope"] != scope.record() {
             return Err(Error::new("BROKER_SOURCE_GENESIS"));
         }
         Ok(Self {
-            broker: Broker::finite(scope, capacity)?,
+            broker: Broker::finite(scope, capacity, next_open)?,
             source_binding: expected.into(),
         })
     }
@@ -161,7 +166,8 @@ impl MemoryBrokerReplay {
         let rows = checkpoint["records"]
             .as_array()
             .ok_or_else(|| err("BROKER_FINITE_REPLAY_CHECKPOINT"))?;
-        if onlyalpha_json::compact_len(checkpoint) > (129 * 1024 * 1024)
+        if (!next_open_binding(binding)
+            && onlyalpha_json::compact_len(checkpoint) > (129 * 1024 * 1024))
             || crate::digest(checkpoint) != expected_digest
             || checkpoint["schema_version"] != 1
             || checkpoint["scope"] != scope.record()

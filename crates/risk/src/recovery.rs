@@ -3,18 +3,39 @@ use onlyalpha_json::{compact_bytes, parse_record, validate_record};
 use serde_json::{Value, json};
 use std::sync::Arc;
 impl Manager {
+    /// 返回组件终态和包含全部原命令的检查点摘要，不创建恢复原件。
+    pub fn checkpoint_state(&self) -> (Value, String) {
+        let state = self.state();
+        let fingerprint = self.journal.checkpoint_fingerprint(1, &self.config, &state);
+        (state, fingerprint)
+    }
+
+    fn checkpoint_value(&self, journal: Vec<Value>) -> Value {
+        let mut record = json!({"schema_version":1,"config":self.config});
+        record["journal"] = Value::Array(journal);
+        record["state"] = self.state();
+        record
+    }
+
+    pub(crate) fn checkpoint_size(&self, journal_bytes: usize) -> Option<usize> {
+        // Replace the empty array with the full array, counting brackets once.
+        let envelope =
+            onlyalpha_json::measure(&self.checkpoint_value(Vec::new()), usize::MAX).ok()?;
+        envelope.checked_add(journal_bytes.checked_sub(2)?)
+    }
+
     fn cached_checkpoint(&self) -> Result<&CachedCheckpoint, Error> {
         if let Some(checkpoint) = self.checkpoint_cache.get() {
             return Ok(checkpoint.as_ref());
         }
         #[cfg(test)]
         CHECKPOINT_ENCODINGS.with(|n| n.set(n.get() + 1));
-        let record = Arc::new(json!({
-            "schema_version": 1,
-            "config": self.config,
-            "journal": self.journal,
-            "state": self.state()
-        }));
+        let journal = self
+            .journal
+            .iter()
+            .map(|row| row.as_ref().clone())
+            .collect();
+        let record = Arc::new(self.checkpoint_value(journal));
         let bytes = compact_bytes(record.as_ref());
         let fingerprint = digest(&bytes);
         let checkpoint = CachedCheckpoint {
@@ -78,7 +99,11 @@ impl Manager {
         let journal = r["journal"]
             .as_array()
             .ok_or_else(|| err("RISK_CHECKPOINT_JOURNAL"))?;
-        let mut candidate = Self::new(self.config.clone())?;
+        let mut candidate = if self.journal.is_segmented() {
+            Self::new_finite_cash(self.config.clone())?
+        } else {
+            Self::new(self.config.clone())?
+        };
         for c in journal {
             let before = candidate.journal.len();
             candidate.apply(c)?;
@@ -86,7 +111,7 @@ impl Manager {
                 return Err(err("RISK_REPLAY_RECEIPT"));
             }
         }
-        if serde_json::to_value(&candidate.journal)? != r["journal"]
+        if candidate.journal.iter().map(Arc::as_ref).ne(journal.iter())
             || candidate.state() != r["state"]
         {
             return Err(err("RISK_CHECKPOINT_STATE"));

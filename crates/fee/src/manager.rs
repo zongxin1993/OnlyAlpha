@@ -3,8 +3,12 @@ use crate::{
     policy::{Assessment, Catalog},
 };
 use bigdecimal::{BigDecimal, Zero};
+use onlyalpha_domain::execution_history::{CommandJournal, ExecutionHistory};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 #[derive(Clone, Debug)]
 pub struct Application {
     pub(crate) value: Value,
@@ -14,14 +18,26 @@ impl Application {
         self.value.clone()
     }
 }
+
+// The normalized input lives in the command journal. Keep its exact offset
+// and the original result so a candidate can share both with its predecessor.
+#[derive(Clone)]
+struct Applied {
+    source: usize,
+    result: Arc<Value>,
+}
+
 /// One scoped Fee authority. Owning Execution persists its checkpoint atomically with economics.
 #[derive(Clone)]
 pub struct Manager {
     pub(crate) config: Value,
     pub(crate) capacity: usize,
-    pub(crate) history: Vec<Value>,
-    pub(crate) applications: BTreeMap<String, Value>,
-    pub(crate) orders: BTreeMap<String, Value>,
+    history: CommandJournal,
+    // Only the whole-fill constructor can prove one final application per order.
+    admitted_sources: BTreeSet<String>,
+    admitted_instructions: BTreeSet<String>,
+    applications: BTreeMap<String, Applied>,
+    orders: BTreeMap<String, Arc<Value>>,
     pub(crate) heads: BTreeMap<String, Value>,
     pub(crate) evidence: BTreeMap<String, Value>,
     pub(crate) decisions: BTreeMap<String, Value>,
@@ -58,7 +74,9 @@ impl Manager {
         Ok(Self {
             config,
             capacity,
-            history: Vec::new(),
+            history: CommandJournal::Continuous(Vec::new()),
+            admitted_sources: BTreeSet::new(),
+            admitted_instructions: BTreeSet::new(),
             applications: BTreeMap::new(),
             orders: BTreeMap::new(),
             heads: BTreeMap::new(),
@@ -67,6 +85,16 @@ impl Manager {
             adjustments: Vec::new(),
             blockers: BTreeMap::new(),
         })
+    }
+    /// The owning Execution has authenticated the finite BACKTEST whole-fill model.
+    /// This port consumes one final aggregate per fill, never a partial assessment.
+    pub fn new_finite_cash(config: Value) -> Result<Self, Error> {
+        let mut owner = Self::new(config, 4096)?;
+        if owner.config["runtime_kind"] != "BACKTEST" {
+            return Err(err("FEE_FINITE_CASH_CONFIG"));
+        }
+        owner.history = CommandJournal::Segmented(ExecutionHistory::new("FEE", &owner.config));
+        Ok(owner)
     }
     pub fn config(&self) -> &Value {
         &self.config
@@ -87,6 +115,16 @@ impl Manager {
         Ok(())
     }
     pub(crate) fn append(&mut self, command: Value) -> Result<Value, Error> {
+        let command = Arc::new(command);
+        if self.history.is_segmented() {
+            // Two levels in the original schema1 envelope: history and its item.
+            bound(&command, 2)?;
+            fields(&command, &["kind", "input"])?;
+            if command["kind"] != "ADMITTED_TARGET" {
+                return Err(err("FEE_FINITE_CASH_OPERATION"));
+            }
+            return self.admitted(&command);
+        }
         bound(&command, 0)?;
         let order = if command["kind"] == "ASSESS" {
             &command["input"]["binding"]["subject"]["order"]
@@ -101,19 +139,22 @@ impl Manager {
         }
         let mut candidate = self.clone();
         let result = candidate.execute(&command)?;
-        candidate.history.push(command);
+        candidate
+            .history
+            .try_push(command, None, 0)
+            .map_err(|e| Error(format!("FEE_HISTORY_{e:?}")))?;
         bound(&candidate.checkpoint(), 0)?;
         *self = candidate;
         Ok(result)
     }
-    fn execute(&mut self, c: &Value) -> Result<Value, Error> {
+    fn execute(&mut self, c: &Arc<Value>) -> Result<Value, Error> {
         fields(c, &["kind", "input"])?;
         match text(&c["kind"])? {
             "ASSESS" => {
                 let a = Catalog::read_assessment(&c["input"])?;
                 self.accrue(&a.value)
             }
-            "ADMITTED_TARGET" => self.admitted(&c["input"]),
+            "ADMITTED_TARGET" => self.admitted(c),
             "RECONCILE" => self.reconcile_inner(&c["input"]),
             _ => Err(err("FEE_OPERATION")),
         }
@@ -122,11 +163,11 @@ impl Manager {
         let trade = text(&a.value["trade"])?;
         let key = format!("native:{trade}");
         if let Some(old) = self.applications.get(&key) {
-            if old["input"] != a.value {
+            if self.history[old.source]["input"] != a.value {
                 return Err(err("FEE_TRADE_CONFLICT"));
             }
             return Ok(Application {
-                value: old["result"].clone(),
+                value: old.result.as_ref().clone(),
             });
         }
         Ok(Application {
@@ -142,7 +183,7 @@ impl Manager {
         if self
             .applications
             .values()
-            .any(|a| a["result"]["trade"] == trade)
+            .any(|a| a.result["trade"] == trade)
         {
             return Err(err("FEE_TRADE_CONFLICT"));
         }
@@ -150,13 +191,13 @@ impl Manager {
         if self
             .applications
             .values()
-            .any(|a| a["result"]["id"] == application_id)
+            .any(|a| a.result["id"] == application_id)
         {
             return Err(err("FEE_APPLICATION_ID_CONFLICT"));
         }
         let p = currency(&subject["currency"])?;
         let binding = digest(&a["binding"]);
-        let old = self.orders.get(order);
+        let old = self.orders.get(order).map(Arc::as_ref);
         if old.is_some_and(|o| o["binding"] != binding || o["subject"] != *subject) {
             return Err(err("FEE_ORDER_BINDING_CONFLICT"));
         }
@@ -224,10 +265,15 @@ impl Manager {
         state["quantity"] = a["cumulative"]["quantity"].clone();
         state["notional"] = a["cumulative"]["notional"].clone();
         state["time"] = a["time"].clone();
-        self.orders.insert(order.into(), state);
+        self.orders.insert(order.into(), Arc::new(state));
         let result = json!({"schema_version":1,"id":application_id,"trade":trade,"order":order,"subject":subject,"time":a["time"],"charges":amount(&charges,p)?,"rebates":amount(&rebates,p)?,"components":components,"detail_available":true,"assessment":digest(a)});
-        self.applications
-            .insert(key, json!({"input":a,"result":result}));
+        self.applications.insert(
+            key,
+            Applied {
+                source: self.history.len(),
+                result: Arc::new(result.clone()),
+            },
+        );
         Ok(result)
     }
     /// Trusted owning Runtime admission of the current normalized cumulative-source contract.
@@ -236,18 +282,19 @@ impl Manager {
     pub fn apply_admitted_target(&mut self, proof: &Value) -> Result<Application, Error> {
         let key = format!("admitted:{}", text(&proof["trade"])?);
         if let Some(old) = self.applications.get(&key) {
-            if old["input"] != *proof {
+            if self.history[old.source]["input"] != *proof {
                 return Err(err("FEE_TRADE_CONFLICT"));
             }
             return Ok(Application {
-                value: old["result"].clone(),
+                value: old.result.as_ref().clone(),
             });
         }
         Ok(Application {
             value: self.append(json!({"kind":"ADMITTED_TARGET","input":proof}))?,
         })
     }
-    fn admitted(&mut self, p: &Value) -> Result<Value, Error> {
+    fn admitted(&mut self, command: &Arc<Value>) -> Result<Value, Error> {
+        let p = &command["input"];
         fields(
             p,
             &[
@@ -321,26 +368,53 @@ impl Manager {
         }
         let order = text(&p["order"])?;
         let trade = text(&p["trade"])?;
-        text(&p["instruction"])?;
-        text(&p["source_ref"])?;
+        let instruction = text(&p["instruction"])?;
+        let source = text(&p["source_ref"])?;
         let precision = currency(&p["currency"])?;
-        if self
+        if self.history.is_segmented() {
+            if self.applications.contains_key(&format!("admitted:{trade}"))
+                || self.admitted_instructions.contains(instruction)
+            {
+                return Err(err("FEE_TRADE_OR_APPLICATION_CONFLICT"));
+            }
+            if self.admitted_sources.contains(source) {
+                return Err(err("FEE_SOURCE_ALIAS"));
+            }
+            if self.orders.contains_key(order) {
+                return Err(err("FEE_WHOLE_FILL_COUNT"));
+            }
+            for key in ["cluster", "revision", "instrument", "request"] {
+                text(&p["scope"][key])?;
+            }
+            if let Some(first) = self.history.iter().next() {
+                let original = &first["input"];
+                if original["currency"] != p["currency"]
+                    || ["cluster", "revision", "instrument"]
+                        .into_iter()
+                        .any(|key| original["scope"][key] != p["scope"][key])
+                {
+                    return Err(err("FEE_FINITE_CASH_SCOPE"));
+                }
+            }
+        } else if self
             .applications
             .values()
-            .any(|a| a["result"]["trade"] == trade || a["result"]["id"] == p["instruction"])
+            .any(|a| a.result["trade"] == trade || a.result["id"] == p["instruction"])
         {
             return Err(err("FEE_TRADE_OR_APPLICATION_CONFLICT"));
         }
         exact_amount(&num(&p["charge_target"])?, precision)?;
         exact_amount(&num(&p["rebate_target"])?, precision)?;
-        for a in self.applications.values() {
-            let old = &a["input"];
-            if old["instruction"] == p["instruction"] || old["source_ref"] == p["source_ref"] {
-                return Err(err("FEE_SOURCE_ALIAS"));
+        if !self.history.is_segmented() {
+            for a in self.applications.values() {
+                let old = &self.history[a.source]["input"];
+                if old["instruction"] == p["instruction"] || old["source_ref"] == p["source_ref"] {
+                    return Err(err("FEE_SOURCE_ALIAS"));
+                }
             }
         }
         let zero = json!({"scope":p["scope"],"currency":p["currency"],"policy":p["policy"],"charges":"0","rebates":"0"});
-        let old = self.orders.get(order).unwrap_or(&zero);
+        let old = self.orders.get(order).map(Arc::as_ref).unwrap_or(&zero);
         if old["scope"] != p["scope"]
             || old["currency"] != p["currency"]
             || old["policy"] != p["policy"]
@@ -355,18 +429,63 @@ impl Manager {
             return Err(err("FEE_ACCRUAL_NEGATIVE_INCREMENT"));
         }
         let result = json!({"schema_version":1,"id":p["instruction"],"trade":trade,"order":order,"subject":p["scope"],"time":p["as_of_sequence"],"charges":amount(&charges,precision)?,"rebates":amount(&rebates,precision)?,"components":[],"detail_available":false,"assessment":digest(p)});
-        self.orders.insert(order.into(),json!({"scope":p["scope"],"currency":p["currency"],"policy":p["policy"],"charges":amount(&charge,precision)?,"rebates":amount(&rebate,precision)?}));
+        let state = json!({"scope":p["scope"],"currency":p["currency"],"policy":p["policy"],"charges":amount(&charge,precision)?,"rebates":amount(&rebate,precision)?});
+        let source_index = self.history.len();
+        if self.history.is_segmented() {
+            let next = source_index
+                .checked_add(1)
+                .ok_or_else(|| err("FEE_SEQUENCE"))?;
+            let version = u64::try_from(next).map_err(|_| err("FEE_SEQUENCE"))?;
+            self.history
+                .try_push(
+                    command.clone(),
+                    Some(unsigned(&p["as_of_sequence"])?),
+                    version,
+                )
+                .map_err(|e| Error(format!("FEE_HISTORY_{e:?}")))?;
+            self.admitted_sources.insert(source.into());
+            self.admitted_instructions.insert(instruction.into());
+        }
+        self.orders.insert(order.into(), Arc::new(state));
         self.applications.insert(
             format!("admitted:{trade}"),
-            json!({"input":p,"result":result}),
+            Applied {
+                source: source_index,
+                result: Arc::new(result.clone()),
+            },
         );
         Ok(result)
     }
     pub fn checkpoint(&self) -> Value {
-        json!({"schema_version":1,"config":self.config,"capacity":self.capacity,"history":self.history,"state_hash":digest(&json!([self.applications,self.orders,self.heads,self.evidence,self.decisions,self.adjustments,self.blockers]))})
+        let applications = self
+            .applications
+            .iter()
+            .map(|(key, applied)| {
+                let input = &self.history[applied.source]["input"];
+                (
+                    key.clone(),
+                    json!({"input":input,"result":applied.result.as_ref()}),
+                )
+            })
+            .collect();
+        let orders = self
+            .orders
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_ref().clone()))
+            .collect();
+        let state_hash = digest(&Value::Array(vec![
+            Value::Object(applications),
+            Value::Object(orders),
+            json!(self.heads),
+            json!(self.evidence),
+            json!(self.decisions),
+            json!(self.adjustments),
+            json!(self.blockers),
+        ]));
+        let history = self.history.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        json!({"schema_version":1,"config":self.config,"capacity":self.capacity,"history":history,"state_hash":state_hash})
     }
     pub fn restore(&mut self, v: &Value, expected: &str) -> Result<(), Error> {
-        bound(v, 0)?;
         fields(
             v,
             &[
@@ -377,6 +496,22 @@ impl Manager {
                 "state_hash",
             ],
         )?;
+        // 仅整笔回测的历史容器可增长。求摘要前按检查点中的实际深度检查每条命令。
+        let history = if self.history.is_segmented() {
+            for key in ["schema_version", "config", "capacity", "state_hash"] {
+                bound(&v[key], 1)?;
+            }
+            let commands = v["history"]
+                .as_array()
+                .ok_or_else(|| err("FEE_ARRAY_BOUND"))?;
+            for command in commands {
+                bound(command, 2)?;
+            }
+            commands
+        } else {
+            bound(v, 0)?;
+            array(&v["history"])?
+        };
         if v["schema_version"] != 1
             || digest(v) != expected
             || v["config"] != self.config
@@ -390,8 +525,12 @@ impl Manager {
             }
             return Err(err("FEE_RESTORE_FRESH_ONLY"));
         }
-        let mut fresh = Self::new(self.config.clone(), self.capacity)?;
-        for c in array(&v["history"])? {
+        let mut fresh = if self.history.is_segmented() {
+            Self::new_finite_cash(self.config.clone())?
+        } else {
+            Self::new(self.config.clone(), self.capacity)?
+        };
+        for c in history {
             fresh.append(c.clone())?;
         }
         if fresh.checkpoint() != *v {
@@ -410,14 +549,14 @@ impl Manager {
         if self
             .applications
             .values()
-            .any(|a| a["result"]["detail_available"] != true)
+            .any(|a| a.result["detail_available"] != true)
         {
             return Err(err("FEE_QUERY_PROOF_UNAVAILABLE"));
         }
         Ok(self
             .applications
             .values()
-            .map(|a| &a["result"])
+            .map(|a| a.result.as_ref())
             .filter(|a| matches_query(a, s))
             .cloned()
             .collect())
@@ -498,3 +637,7 @@ pub(crate) fn matches_query(a: &Value, s: &Value) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "tests/finite_cash.rs"]
+mod finite_cash_tests;

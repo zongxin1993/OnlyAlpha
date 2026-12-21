@@ -4,6 +4,8 @@ Date: 2026-08-18
 
 Status: Accepted
 
+单写 Backend 的心跳连接要求由 [ADR 0158](0158-worker-heartbeat-and-control-session.md) 更新。执行权、锁后时钟和失权规则保持有效。
+
 ## Context
 
 ADR 0089 made `ResearchRun` the PostgreSQL operational intent/outcome authority while keeping Dataset, Calculation, Statistics, Research

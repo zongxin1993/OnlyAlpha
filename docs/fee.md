@@ -50,3 +50,11 @@ The Python formula/rounding/accrual/reconciliation responsibilities are historic
 `Catalog::quote_one_fill` returns a private-field `FeeQuote` for one hypothetical whole-fill analysis. Its strict subject carries the existing scoped fields except `order`; execution identity fields such as `order` and `trade` are rejected. The schema1 `ANALYTICAL_ESTIMATE` record binds the exact Catalog, subject, day, time, whole basis, liquidity, selected component identities and charge/rebate targets. It shares the real assessment's basis validation, formula, bounds, rounding and schedule selection. It constructs no Order Binding, Trade, Assessment, accrual or Application, and grants no trading permission. The whole basis is used for both fill and order-cumulative rules; it is not a split-fill forecast or a fee application.
 
 The experimental Binance next-open plugin's `analytical_entry_quote` uses its same immutable model policy, dated rules and Fee Catalog, preserving the independent modeled price precision and typed settlement currency. Its record additionally binds the exact context and explicitly retains `venue_acceptance_proven: false`. This supports a same-size/cost buy-and-hold analysis without manufacturing Strategy or venue Fill facts; the caller separately declares its mark-to-last-close and no-exit-fee convention.
+
+## 有限现金回测的整笔成交
+
+Execution 配置 5 在核对冻结的 `NEXT_OPEN` 整笔成交模型、规则、初始资金和单一现金标的后，显式选择 [`Manager::new_finite_cash`](../crates/fee/src/manager.rs)。工作状态、冷恢复和结果复核都须由同一配置选择费用路径。费用检查点本身不能授权切换构造方式。
+
+调用方须核实原成交、订单、来源、策略簇、版本、币种与 Runtime 序号的关联。费用组件只接收 `ADMITTED_TARGET`，按货币精度核对收取和返还金额。一个整笔成交订单只能产生一次费用应用。相同成交和原件重投查回原回执，冲突的成交、指令和来源引用均拒绝。没有成交就没有本笔费用应用。该路径不增加明细对账能力，通用 `Manager::new` 的累计容量和增量计费规则保持原样。
+
+费用原件和返回结果随有限回测保存在内存中。分段不重置来源索引、成交身份、累计计量或状态版本。检查点继续使用版本 1，按原序输出全部命令和完整状态摘要。配置 5 的 `history` 按实际命令数增长，逐条核对结构、来源、顺序和回执。单条命令内的数组仍限 4,096 项，通用构造仍按显式容量准入。已计费订单不占用在途名额。恢复时在新实例逐条重放，再与完整检查点核对。失败不能改写原持有者或生成经济拒单。

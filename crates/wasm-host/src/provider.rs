@@ -1,7 +1,7 @@
 use crate::config::{HostMetrics, SandboxState};
 use crate::sandbox::{CompiledComponent, with_metered_store};
 use crate::{Error, ResourceBudget, Result, WasmHostEngine, provider_contract};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wasmtime::{
     Store,
     component::{Instance, Linker, ResourceType},
@@ -56,7 +56,7 @@ impl World {
 }
 
 pub(crate) struct ProviderComponent {
-    compiled: CompiledComponent,
+    compiled: Arc<CompiledComponent>,
     budget: ResourceBudget,
     handles: usize,
     requires_authority: bool,
@@ -71,19 +71,70 @@ impl ProviderComponent {
         budget: ResourceBudget,
         handles: usize,
     ) -> Result<Self> {
+        Self::check_handles(handles)?;
+        let compiled = CompiledComponent::compile_artifact(engine, bytes, artifact, budget)?;
+        provider_contract::verify(compiled.component(), world.name())?;
+        Ok(Self {
+            compiled: Arc::new(compiled),
+            budget,
+            handles,
+            requires_authority: matches!(world, World::Broker | World::DataSource),
+        })
+    }
+
+    fn check_handles(handles: usize) -> Result<()> {
         if !(3..=4096).contains(&handles) {
             return Err(Error::InvalidBudget(
                 "invalid provider component handle limit".into(),
             ));
         }
-        let compiled = CompiledComponent::compile_artifact(engine, bytes, artifact, budget)?;
-        provider_contract::verify(compiled.component(), world.name())?;
-        Ok(Self {
-            compiled,
+        Ok(())
+    }
+
+    /// Only the two immutable rule worlds retain code between opens. A managed
+    /// plugin must release its own compiled reference on unload.
+    pub(crate) fn frozen_market(
+        world: World,
+        bytes: &[u8],
+        artifact: &str,
+        budget: ResourceBudget,
+        handles: usize,
+    ) -> Result<Self> {
+        static MARKET: Mutex<Option<Arc<CompiledComponent>>> = Mutex::new(None);
+        static HISTORY: Mutex<Option<Arc<CompiledComponent>>> = Mutex::new(None);
+        let slot = match world {
+            World::Market => &MARKET,
+            World::MarketHistory => &HISTORY,
+            _ => {
+                return Err(Error::InvalidHostInput(
+                    "expected frozen market rules".into(),
+                ));
+            }
+        };
+        let mut slot = slot.lock().map_err(|_| Error::LockPoisoned)?;
+        if let Some(code) = slot.as_ref().filter(|c| c.artifact_sha256() == artifact) {
+            let compiled = Arc::clone(code);
+            drop(slot);
+            Self::check_handles(handles)?;
+            CompiledComponent::check_artifact(bytes, artifact, budget)?;
+            provider_contract::verify(compiled.component(), world.name())?;
+            return Ok(Self {
+                compiled,
+                budget,
+                handles,
+                requires_authority: false,
+            });
+        }
+        let current = Self::compile(
+            Arc::new(WasmHostEngine::new()?),
+            world,
+            bytes,
+            artifact,
             budget,
             handles,
-            requires_authority: matches!(world, World::Broker | World::DataSource),
-        })
+        )?;
+        *slot = Some(Arc::clone(&current.compiled));
+        Ok(current)
     }
 
     pub(crate) fn artifact(&self) -> &str {

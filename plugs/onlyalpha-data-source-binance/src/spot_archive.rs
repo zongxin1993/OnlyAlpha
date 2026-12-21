@@ -75,7 +75,8 @@ impl SpotMinuteArchive {
             return Err(Error::Evidence);
         }
         let member = format!("{name}.csv");
-        let csv = crate::official_zip::csv_member(archive, member.as_bytes(), MAX_BYTES as usize)?;
+        let csv =
+            crate::official_zip::csv_member(archive, member.as_bytes(), MAX_BYTES as usize, false)?;
         Self::open_microseconds(csv.as_slice(), pins.member_sha256, start_ms, ROWS)
     }
 

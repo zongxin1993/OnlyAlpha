@@ -15,6 +15,9 @@ use std::{
 };
 
 #[cfg(test)]
+#[path = "tests/spot_cumulative.rs"]
+mod spot_cumulative_tests;
+#[cfg(test)]
 #[path = "tests/spot_reconciliation.rs"]
 mod spot_reconciliation_tests;
 #[path = "trading/spot_replay.rs"]
@@ -82,6 +85,54 @@ impl RunConfiguration {
         capital: &OnlyMoney,
         definition: &onlyalpha_strategy::definition::StrategyDefinition,
     ) -> Result<Self, Error> {
+        Self::from_record(Self::cash_record(
+            scope,
+            instrument,
+            initial_cash,
+            cluster,
+            capital,
+            definition,
+        )?)
+    }
+
+    /// Single-instrument finite playback. Only a frozen callback driver with
+    /// matching next-open policy, inputs and venue can instantiate this run.
+    pub fn next_open_cash_backtest(
+        scope: &Scope,
+        instrument: &OnlyInstrument,
+        initial_cash: &OnlyMoney,
+        cluster: &OnlyClusterId,
+        capital: &OnlyMoney,
+        definition: &onlyalpha_strategy::definition::StrategyDefinition,
+    ) -> Result<Self, Error> {
+        let mut value = Self::cash_record(
+            scope,
+            instrument,
+            initial_cash,
+            cluster,
+            capital,
+            definition,
+        )?;
+        if value["runtime_kind"] != "BACKTEST" {
+            return Err(error("CASH_BACKTEST_CONFIGURATION"));
+        }
+        value["schema_version"] = json!(5);
+        value["account_checkpoint_version"] = json!(6);
+        value["admission_limits"] = json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"});
+        Ok(Self {
+            fingerprint: fingerprint(&value),
+            value,
+        })
+    }
+
+    fn cash_record(
+        scope: &Scope,
+        instrument: &OnlyInstrument,
+        initial_cash: &OnlyMoney,
+        cluster: &OnlyClusterId,
+        capital: &OnlyMoney,
+        definition: &onlyalpha_strategy::definition::StrategyDefinition,
+    ) -> Result<Value, Error> {
         let instrument = instrument.specification();
         if instrument.market_type().as_str() != "CASH"
             || instrument.contract_multiplier().value() != &"1".parse().expect("unit multiplier")
@@ -117,7 +168,7 @@ impl RunConfiguration {
             "schema_version":1,"id":id,"price_precision":instrument.price_precision(),
             "quantity_precision":instrument.quantity_precision(),"multiplier":"1",
         }]);
-        Self::from_record(record)
+        Ok(record)
     }
 
     pub fn from_record(value: Value) -> Result<Self, Error> {
@@ -243,7 +294,9 @@ impl AppliedEvent {
         self.step.input()
     }
     pub fn record(&self) -> Value {
-        json!({"schema_version":1,"sequence":self.sequence(),"transaction":format!("ETX-{}",fingerprint(self.input())),"input":self.input()})
+        let mut record = json!({"schema_version":1,"sequence":self.sequence(),"transaction":format!("ETX-{}",self.step.input_fingerprint())});
+        record["input"] = self.input().clone();
+        record
     }
 }
 pub struct Session {
@@ -260,8 +313,33 @@ pub struct Session {
     economic_through: Option<OnlyTimestamp>,
     acknowledged: usize,
     encoded_bytes: usize,
+    preflight_peak: (usize, usize),
     healthy: bool,
 }
+
+fn charged_execution_bytes(
+    used: usize,
+    facts: usize,
+    input: &TradingInput,
+    next_open: bool,
+) -> Result<usize, Error> {
+    let next = used
+        .checked_add(onlyalpha_json::compact_len(input.record()))
+        .ok_or_else(|| error("MEMORY_EXECUTION_OVERFLOW"))?;
+    let count = facts
+        .checked_add(1)
+        .ok_or_else(|| error("MEMORY_EXECUTION_OVERFLOW"))?;
+    if !next_open {
+        if next > 128 << 20 {
+            return Err(error("MEMORY_EXECUTION_BYTES_EXCEEDED"));
+        }
+        if count > 1_000_000 {
+            return Err(error("MEMORY_EXECUTION_FACTS_EXCEEDED"));
+        }
+    }
+    Ok(next)
+}
+
 /// Complete unpublished economic work. It does not establish market exhaustion
 /// or child join; the Backtest and backend execution owners add those barriers.
 /// ```compile_fail
@@ -297,10 +375,34 @@ impl Session {
         if binding.record()["configuration"] != configuration.fingerprint() {
             return Err(error("MEMORY_BINDING_MISMATCH"));
         }
-        Ok(Self {
+        let state = WorkingState::for_run(configuration.record().clone(), binding.fingerprint())?;
+        Ok(Self::from_working(configuration, binding, state))
+    }
+    pub(crate) fn for_next_open(
+        configuration: &RunConfiguration,
+        binding: &RunBinding,
+        frozen: &Value,
+        input_pin: &str,
+        policy: &Value,
+    ) -> Result<Self, Error> {
+        let state = WorkingState::for_next_open(
+            configuration.record().clone(),
+            binding.record(),
+            frozen,
+            input_pin,
+            policy,
+        )?;
+        Ok(Self::from_working(configuration, binding, state))
+    }
+    fn from_working(
+        configuration: &RunConfiguration,
+        binding: &RunBinding,
+        state: WorkingState,
+    ) -> Self {
+        Self {
             configuration: configuration.clone(),
             binding: binding.clone(),
-            state: WorkingState::for_run(configuration.record().clone(), binding.fingerprint())?,
+            state,
             facts: Vec::new(),
             identities: BTreeMap::new(),
             broker_facts: BTreeMap::new(),
@@ -311,8 +413,9 @@ impl Session {
             economic_through: None,
             acknowledged: 0,
             encoded_bytes: 0,
+            preflight_peak: (0, 0),
             healthy: true,
-        })
+        }
     }
     fn ready(&self) -> Result<(), Error> {
         if self.healthy {
@@ -544,6 +647,9 @@ impl Session {
         source: Option<&onlyalpha_broker::source::SourceHistory>,
     ) -> Result<Arc<AppliedEvent>, Error> {
         self.ready()?;
+        if self.configuration.record()["schema_version"] == 5 {
+            return Err(error("EXECUTION_MEMORY_ORIGINAL_BINDING"));
+        }
         self.check_venue_reconciliation(input)?;
         let identity = input.record()["payload"]["broker"]["id"].as_str();
         if let Some(&index) = identity.and_then(|id| self.broker_facts.get(id)) {
@@ -606,10 +712,15 @@ impl Session {
         evidence: Option<onlyalpha_execution::OriginalEvidence>,
     ) -> Result<Arc<AppliedEvent>, Error> {
         self.ready()?;
-        self.healthy = false;
-        if evidence.is_none() {
-            self.state.check_plain_input(input.record())?;
+        if evidence.is_none()
+            && let Err(error) = self.state.check_plain_input(input.record())
+        {
+            if self.configuration.record()["schema_version"] != 5 {
+                self.healthy = false;
+            }
+            return Err(error);
         }
+        self.healthy = false;
         let id = input.record()["input_id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -622,18 +733,18 @@ impl Session {
             self.healthy = true;
             return Ok(Arc::clone(original));
         }
-        let size = onlyalpha_json::compact_len(&input.record());
-        let next = self
-            .encoded_bytes
-            .checked_add(size)
-            .filter(|n| *n <= 128 * 1024 * 1024)
-            .ok_or_else(|| error("MEMORY_BUDGET_EXCEEDED"))?;
-        if self.facts.len() >= 1_000_000 {
-            return Err(error("MEMORY_BUDGET_EXCEEDED"));
-        }
+        let next = charged_execution_bytes(
+            self.encoded_bytes,
+            self.facts.len(),
+            input,
+            self.configuration.record()["schema_version"] == 5,
+        )?;
+        // 当前输入可能随后被业务拒绝，预检峰值不能由留存历史倒推。
+        self.preflight_peak.0 = self.preflight_peak.0.max(self.facts.len() + 1);
+        self.preflight_peak.1 = self.preflight_peak.1.max(next);
         self.facts
             .try_reserve(1)
-            .map_err(|_| error("MEMORY_BUDGET_EXCEEDED"))?;
+            .map_err(|_| error("MEMORY_EXECUTION_ALLOCATION"))?;
         let time = OnlyTimestamp::from_record(
             &json!({"schema_version":1,"unix_nanos":input.record()["time"]}),
         )
@@ -686,6 +797,14 @@ impl Session {
     pub fn position_order_view(&self) -> Result<Value, Error> {
         self.ready()?;
         self.state.position_order_view()
+    }
+    pub(crate) fn current_exposure_book(&self) -> Result<&Value, Error> {
+        self.ready()?;
+        self.state.current_exposure_book()
+    }
+    pub(crate) fn position_checkpoint_fingerprint(&self) -> Result<String, Error> {
+        self.ready()?;
+        self.state.position_checkpoint_fingerprint()
     }
     /// Read current portfolio positions and all unfinished orders from the economic owners.
     /// `eligible` comes from the caller's reference-data cut for the same event time.
@@ -762,6 +881,17 @@ impl Session {
     pub fn retained_facts(&self) -> &[Arc<AppliedEvent>] {
         &self.facts
     }
+    /// 已通过容量预检的候选前缀，分别取事实数和输入字节峰值。
+    pub fn execution_preflight_peak(&self) -> (usize, usize) {
+        self.preflight_peak
+    }
+    /// 在当前已提交的前缀上按原序查看 Order 命令，排除预览和回滚的候选。
+    pub fn recorded_order_commands(&self) -> Result<impl Iterator<Item = &Value>, Error> {
+        self.ready()?;
+        self.state
+            .recorded_order_commands()
+            .map_err(|e| Error(e.to_string()))
+    }
     pub fn pending_events(&self) -> Result<&[Arc<AppliedEvent>], Error> {
         self.ready()?;
         Ok(&self.facts[self.acknowledged..])
@@ -828,23 +958,19 @@ impl Session {
         if self.acknowledged != self.facts.len() {
             return Err(error("MEMORY_EVENTS_NOT_DRAINED"));
         }
-        let inputs = self
-            .facts
-            .iter()
-            .map(|f| f.input().clone())
-            .collect::<Vec<_>>();
-        let state = match broker_head {
-            Some(head) => self.state.finish_with_broker_source(
-                &inputs,
-                self.binding.record(),
-                initial_ns,
-                final_ns,
-                head,
-            ),
-            None => self
-                .state
-                .finish(&inputs, self.binding.record(), initial_ns, final_ns),
-        }?;
+        // 会话已停止接收输入。收尾从原应用事实逐项复核，无须再保留去重索引和场所回放材料。
+        drop(self.identities);
+        drop(self.broker_facts);
+        drop(self.spot_originals);
+        drop(self.spot_market);
+        let inputs = self.facts.iter().map(|f| f.input()).collect::<Vec<_>>();
+        let state = self.state.finish_with_input_refs(
+            &inputs,
+            self.binding.record(),
+            initial_ns,
+            final_ns,
+            broker_head,
+        )?;
         Ok(CompletedSession {
             binding: self.binding,
             state,
@@ -1062,5 +1188,91 @@ impl onlyalpha_broker::FiniteRuntimeReader for Session {
             return Ok(None);
         }
         onlyalpha_broker::OrderView::decode(&json!({"scope":command.scope().record(),"order":order["order_id"]["value"],"client":order["client_order_id"]["value"],"venue":order["venue_order_id"]["value"],"request":admission.input()["payload"]["request"],"filled":order["filled_quantity"]["value"],"status":order["status"]})).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod execution_budget_tests {
+    use super::*;
+    use crate::{support, trading::backtest::PlaybackLimit};
+
+    #[test]
+    fn next_open_counts_history_without_changing_other_execution_limits() {
+        const INPUT_BYTES: usize = 65_536;
+        let input = TradingInput::from_record(support::stage(2, 1, "UNKNOWN")).unwrap();
+        let size = serde_json::to_vec(input.record()).unwrap().len();
+        let bytes = 128 << 20;
+        let facts = 1_000_000;
+        // 只测 TradingInput 封装和去重后的计量，不把重复的受控记录当成已入账的经济事实。
+        let sized = |length: usize| {
+            let mut record = input.record().clone();
+            record["source_ref"] = json!("");
+            let overhead = serde_json::to_vec(&record).unwrap().len();
+            record["source_ref"] = Value::String("x".repeat(length - overhead));
+            assert_eq!(serde_json::to_vec(&record).unwrap().len(), length);
+            TradingInput::from_record(record)
+        };
+        sized(INPUT_BYTES).unwrap();
+        sized(INPUT_BYTES - 1).unwrap();
+        let error = sized(INPUT_BYTES + 1).unwrap_err();
+        assert_eq!(error.0, "MEMORY_INPUT_INVALID");
+        assert_eq!(PlaybackLimit::from_execution(&error), None);
+
+        for total in [bytes - 1, bytes, bytes + 1] {
+            for count in [facts - 1, facts, facts + 1] {
+                assert_eq!(
+                    charged_execution_bytes(total - size, count, &input, true).unwrap(),
+                    total
+                );
+                let other = charged_execution_bytes(total - size, count, &input, false);
+                assert_eq!(other.is_ok(), total <= bytes && count < facts);
+            }
+        }
+        for (used, count) in [(usize::MAX - size + 1, 0), (0, usize::MAX)] {
+            let overflow = charged_execution_bytes(used, count, &input, true).unwrap_err();
+            assert_eq!(overflow.0, "MEMORY_EXECUTION_OVERFLOW");
+            assert_eq!(PlaybackLimit::from_execution(&overflow), None);
+            assert!(!overflow.is_admission_rejection());
+        }
+    }
+
+    #[test]
+    fn redelivery_is_free_and_byte_refusal_preserves_the_applied_prefix() {
+        let config = RunConfiguration::from_record(support::config()).unwrap();
+        let binding = RunBinding::for_callback(
+            &config,
+            &"b".repeat(64),
+            &"c".repeat(64),
+            &"d".repeat(64),
+            &"e".repeat(64),
+            &"f".repeat(64),
+        )
+        .unwrap();
+        let mut session = Session::new(&config, &binding).unwrap();
+        let first = TradingInput::from_record(support::open(1, "BUY")).unwrap();
+        let second = TradingInput::from_record(support::stage(2, 1, "UNKNOWN")).unwrap();
+        let applied = session.apply(&first).unwrap();
+        session.acknowledge(applied.sequence()).unwrap();
+        let before = session.state().unwrap();
+        let first_size = serde_json::to_vec(first.record()).unwrap().len();
+        let second_size = serde_json::to_vec(second.record()).unwrap().len();
+        assert_eq!(session.encoded_bytes, first_size);
+        // 只给拒绝路径设置剩余容量，第二条差一字节。重交首条必须直接找回已确认的原件。
+        let used = (128 << 20) - second_size + 1;
+        session.encoded_bytes = used;
+        assert!(Arc::ptr_eq(&session.apply(&first).unwrap(), &applied));
+        assert!(session.pending_events().unwrap().is_empty());
+        assert_eq!(session.encoded_bytes, used);
+        let error = session.apply(&second).unwrap_err();
+        assert_eq!(error.0, "MEMORY_EXECUTION_BYTES_EXCEEDED");
+        assert!(!error.is_admission_rejection());
+        assert_eq!(session.encoded_bytes, used);
+        assert_eq!(session.sequence(), 1);
+        assert_eq!(session.acknowledged, 1);
+        assert_eq!(session.identities.len(), 1);
+        assert_eq!(session.retained_facts().len(), 1);
+        assert!(Arc::ptr_eq(&session.retained_facts()[0], &applied));
+        assert_eq!(session.state.state().unwrap(), before);
+        assert!(matches!(session.finish(), Err(error) if error.0 == "MEMORY_SESSION_FAILED"));
     }
 }

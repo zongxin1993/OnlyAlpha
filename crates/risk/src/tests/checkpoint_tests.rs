@@ -3,6 +3,9 @@ use crate::{Status, digest};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[path = "admission.rs"]
+mod admission;
+
 fn config() -> Value {
     json!({"schema_version":1,"engine":"e","runtime":"r","account":"a","generation":"g","runtime_kind":"BACKTEST","admission_limits":{"schema_version":1,"commands":4096,"journal_bytes":8388608,"checkpoint_bytes":33554432,"reservations":1024},"currency":{"schema_version":1,"code":"USD","precision":2,"currency_type":"FIAT"},"clusters":{"c":{"schema_version":1,"revision":"revision","instruments":["BTCUSDT.BINANCE"],"rules":[]}}})
 }
@@ -13,17 +16,32 @@ fn kill(n: u64, active: bool) -> Value {
 
 fn assert_original_encoding(manager: &Manager) {
     // This is the unchanged encoder expression from before representation reuse.
-    let expected = serde_json::to_vec(&json!({
-        "schema_version": 1,
-        "config": manager.config,
-        "journal": manager.journal,
-        "state": manager.state()
-    }))
-    .unwrap();
+    assert_eq!(manager.journal_bytes, Some(journal_size(manager)));
+    let expected = original_checkpoint(manager, &manager.config);
+    assert_eq!(
+        manager.checkpoint_size(manager.journal_bytes.unwrap()),
+        Some(expected.len())
+    );
     let (record, fingerprint) = manager.checkpoint_record().unwrap();
     assert_eq!(serde_json::to_vec(record.as_ref()).unwrap(), expected);
     assert_eq!(fingerprint, digest(&expected));
     assert_eq!(manager.checkpoint().unwrap(), (expected, fingerprint));
+}
+
+fn journal_size(manager: &Manager) -> usize {
+    serde_json::to_vec(&manager.journal.iter().map(Arc::as_ref).collect::<Vec<_>>())
+        .unwrap()
+        .len()
+}
+
+fn original_checkpoint(manager: &Manager, config: &Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema_version": 1,
+        "config": config,
+        "journal": manager.journal.iter().map(Arc::as_ref).collect::<Vec<_>>(),
+        "state": manager.state()
+    }))
+    .unwrap()
 }
 
 fn quote_evaluation() -> Value {
@@ -109,7 +127,10 @@ fn quote_order_cannot_pass_an_enforcing_limit_on_unknown_base_quantity() {
 
 #[test]
 fn a_close_at_a_better_price_consumes_only_its_admitted_hold() {
-    let mut manager = Manager::new(config()).unwrap();
+    let mut limited = config();
+    limited["admission_limits"]["journal_bytes"] = json!(1);
+    limited["admission_limits"]["checkpoint_bytes"] = json!(1);
+    let mut manager = Manager::new(limited.clone()).unwrap();
     let mut evaluate = quote_evaluation();
     let payload = &mut evaluate["payload"];
     payload["request"] = json!({"schema_version":1,"request_id":"req","instrument":"BTCUSDT.BINANCE","side":"SELL","effect":"CLOSE","position_side":"LONG","position_mode":"NETTING","order_type":"LIMIT","quantity":"1","price":"100","notional":"100","fee":"0","cash_requirement":"0"});
@@ -134,6 +155,12 @@ fn a_close_at_a_better_price_consumes_only_its_admitted_hold() {
     assert_eq!(hold["state"], "CONSUMED");
     assert_eq!(hold["consumed_notional"], "100.00");
     assert_eq!(hold["remaining_notional"], "0.00");
+    assert_original_encoding(&manager);
+    let (bytes, hash) = manager.checkpoint().unwrap();
+    let mut restored = Manager::new(limited).unwrap();
+    restored.restore(&bytes, &hash).unwrap();
+    assert_eq!(restored.state(), manager.state());
+    assert_original_encoding(&restored);
 }
 
 #[test]
@@ -157,6 +184,20 @@ fn cold_and_warm_records_reuse_one_exact_encoding() {
         &manager.checkpoint_record().unwrap().0
     ));
     CHECKPOINT_ENCODINGS.with(|n| assert_eq!(n.get(), 2));
+}
+
+#[test]
+fn new_risk_capacity_measurement_does_not_materialize_checkpoint() {
+    let mut manager = Manager::new(config()).unwrap();
+    CHECKPOINT_ENCODINGS.with(|n| n.set(0));
+    for command in open_orders() {
+        manager.apply(&command).unwrap();
+        CHECKPOINT_ENCODINGS.with(|n| assert_eq!(n.get(), 0));
+        assert!(manager.checkpoint_cache.get().is_none());
+    }
+    assert_original_encoding(&manager);
+    assert_original_encoding(&manager);
+    CHECKPOINT_ENCODINGS.with(|n| assert_eq!(n.get(), 1));
 }
 
 #[test]
@@ -270,6 +311,13 @@ fn rejected_duplicate_and_restore_paths_preserve_exact_owner_state() {
     let bytes = serde_json::to_vec(&corrupt).unwrap();
     assert!(manager.restore(&bytes, &digest(&bytes)).is_err());
     assert!(manager.restore(&checkpoint.0, &"f".repeat(64)).is_err());
+    let short = &checkpoint.0[..checkpoint.0.len() - 1];
+    assert!(manager.restore(short, &digest(short)).is_err());
+    let mut foreign = original.as_ref().clone();
+    foreign["config"]["admission_limits"]["commands"] = json!(3);
+    let bytes = serde_json::to_vec(&foreign).unwrap();
+    assert!(manager.restore(&bytes, &digest(&bytes)).is_err());
+    assert_original_encoding(&manager);
     assert!(Arc::ptr_eq(
         &original,
         &manager.checkpoint_record().unwrap().0
@@ -284,4 +332,284 @@ fn rejected_duplicate_and_restore_paths_preserve_exact_owner_state() {
     manager.restore(&updated.0, &updated.1).unwrap();
     assert_eq!(manager.checkpoint().unwrap(), updated);
     assert_original_encoding(&manager);
+}
+
+fn open_orders() -> [Value; 4] {
+    let mut first = quote_evaluation();
+    first["payload"]["request"]["fee"] = json!("0.10");
+    let mut second = quote_evaluation();
+    second["command_id"] = json!("评估-\\\"-3");
+    second["runtime_sequence"] = json!(3);
+    second["time"] = json!(3);
+    let payload = &mut second["payload"];
+    payload["request"]["request_id"] = json!("second");
+    payload["views"]["market"]["source_ref"] = json!("second-market");
+    payload["views"]["market"]["data"]["request_digest"] =
+        json!(digest(&serde_json::to_vec(&payload["request"]).unwrap()));
+    let reserve = |n, request, order| {
+        let mut command = kill(n, false);
+        command["op"] = json!("RESERVE");
+        command["payload"] = json!({"schema_version":1,"request_id":request,"order":order});
+        command
+    };
+    [
+        first,
+        reserve(2, "req", "one"),
+        second,
+        reserve(4, "second", "two"),
+    ]
+}
+
+#[test]
+fn open_limits_match_full_array_and_checkpoint_for_evaluation_and_reservation() {
+    let commands = open_orders();
+    let mut reference = Manager::new(config()).unwrap();
+    for (index, command) in commands.iter().enumerate() {
+        let expected = reference.apply(command).unwrap();
+        if let Some(decision) = &expected.decision {
+            assert_eq!(decision["outcome"], "ACCEPT");
+        }
+        if index < 2 {
+            continue;
+        }
+        for (field, size) in [
+            ("commands", reference.journal.len()),
+            ("journal_bytes", journal_size(&reference)),
+            (
+                "checkpoint_bytes",
+                original_checkpoint(&reference, &config()).len(),
+            ),
+            ("reservations", reference.reservations.len()),
+        ] {
+            for delta in [-1, 0, 1] {
+                let mut limited = config();
+                let mut bound = size.checked_add_signed(delta).unwrap();
+                if bound == 0 {
+                    continue; // The smallest legal reservation limit is one.
+                }
+                limited["admission_limits"][field] = json!(bound);
+                if field == "checkpoint_bytes" {
+                    // The limit's own digit count contributes to the wire size.
+                    bound = original_checkpoint(&reference, &limited)
+                        .len()
+                        .checked_add_signed(delta)
+                        .unwrap();
+                    limited["admission_limits"][field] = json!(bound);
+                    assert_eq!(
+                        original_checkpoint(&reference, &limited)
+                            .len()
+                            .checked_add_signed(delta),
+                        Some(bound)
+                    );
+                }
+                let mut owner = Manager::new(limited.clone()).unwrap();
+                for earlier in &commands[..index] {
+                    owner.apply(earlier).unwrap();
+                }
+                let before = owner.checkpoint().unwrap();
+                let state = owner.state();
+                let result = owner.apply(command);
+                if delta < 0 {
+                    assert_eq!(
+                        result.unwrap_err().0,
+                        "RISK_CAPACITY_NEW_RISK_BLOCKED",
+                        "{field}"
+                    );
+                    assert_eq!(owner.checkpoint().unwrap(), before);
+                    assert_eq!(owner.state(), state);
+                    assert_original_encoding(&owner);
+                    owner.apply(&kill(index as u64 + 1, true)).unwrap();
+                } else {
+                    let actual = result.unwrap();
+                    assert_eq!(actual.status, expected.status);
+                    assert_eq!(actual.decision, expected.decision);
+                    assert_eq!(owner.state(), reference.state());
+                    assert_eq!(
+                        owner.checkpoint().unwrap().0,
+                        original_checkpoint(&reference, &limited)
+                    );
+                }
+                assert_original_encoding(&owner);
+                let (bytes, hash) = owner.checkpoint().unwrap();
+                let mut cold = Manager::new(limited).unwrap();
+                cold.restore(&bytes, &hash).unwrap();
+                assert_eq!(cold.state(), owner.state());
+                assert_original_encoding(&cold);
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_cash_admission_preserves_decisions_across_segments() {
+    let mut settings = config();
+    assert!(Manager::new_finite_cash(settings.clone()).is_err());
+    settings["admission_limits"] = json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"});
+    assert!(Manager::new(settings.clone()).is_err());
+    let mut wrong = settings.clone();
+    wrong["runtime_kind"] = json!("LIVE");
+    assert!(Manager::new_finite_cash(wrong).is_err());
+    let mut manager = Manager::new_finite_cash(settings.clone()).unwrap();
+    let [evaluate, reserve, mut second, ..] = open_orders();
+    let first = manager.apply(&evaluate).unwrap().decision.unwrap();
+    manager.apply(&reserve).unwrap();
+    for i in 3..=64 {
+        manager.apply(&kill(i, true)).unwrap();
+    }
+    let prefix = manager.clone();
+    manager.apply(&kill(65, true)).unwrap();
+    second["runtime_sequence"] = json!(66);
+    second["time"] = json!(66);
+    // 候选已写入新的账户来源，但随后的账本来源冲突。相同命令号仍可用于合法输入。
+    let mut conflict = second.clone();
+    conflict["payload"]["views"]["account"]["source_ref"] = json!("new-account");
+    conflict["payload"]["views"]["ledger"]["version"] = json!(2);
+    let accepted = manager.checkpoint().unwrap();
+    assert_eq!(
+        manager.apply(&conflict).unwrap_err().0,
+        "RISK_SOURCE_ID_CONFLICT"
+    );
+    assert_eq!(manager.checkpoint().unwrap(), accepted);
+    assert!(
+        manager
+            .sources
+            .get(&crate::model::key("ACCOUNT", "new-account"))
+            .is_none()
+    );
+    let denied = manager.apply(&second).unwrap().decision.unwrap();
+    assert_ne!(denied["outcome"], "ACCEPT");
+    assert_eq!(manager.snapshot("c").unwrap()["active_count"], 1);
+    let request = crate::model::key("c", "req");
+    let source = crate::model::key("ACCOUNT", "ACCOUNT-view");
+    assert!(std::ptr::eq(
+        prefix.receipts.get("kill-1").unwrap(),
+        manager.receipts.get("kill-1").unwrap()
+    ));
+    for (old, new) in [
+        (&prefix.decisions, &manager.decisions),
+        (&prefix.request_inputs, &manager.request_inputs),
+    ] {
+        assert!(std::ptr::eq(
+            old.get(&request).unwrap(),
+            new.get(&request).unwrap()
+        ));
+    }
+    assert!(std::ptr::eq(
+        prefix.request_orders.get(&request).unwrap(),
+        manager.request_orders.get(&request).unwrap()
+    ));
+    assert!(std::ptr::eq(
+        prefix.sources.get(&source).unwrap(),
+        manager.sources.get(&source).unwrap()
+    ));
+    assert!(prefix.receipts.get("kill-65").is_none());
+    assert!(
+        prefix
+            .decisions
+            .get(&crate::model::key("c", "second"))
+            .is_none()
+    );
+    let before = manager.checkpoint().unwrap();
+    assert_original_encoding(&manager);
+    let mut cold = Manager::new_finite_cash(settings).unwrap();
+    cold.restore(&before.0, &before.1).unwrap();
+    assert!(!std::ptr::eq(
+        manager.receipts.get("kill-1").unwrap(),
+        cold.receipts.get("kill-1").unwrap()
+    ));
+    for owner in [&mut manager, &mut cold] {
+        assert_eq!(
+            owner.apply(&evaluate).unwrap().decision.as_ref(),
+            Some(&first)
+        );
+        assert_eq!(owner.apply(&reserve).unwrap().status, Status::Duplicate);
+        assert_eq!(
+            owner.apply(&second).unwrap().decision.as_ref(),
+            Some(&denied)
+        );
+        assert_eq!(owner.checkpoint().unwrap(), before);
+        let mut terminal = kill(67, false);
+        terminal["op"] = json!("TERMINAL");
+        terminal["payload"] =
+            json!({"schema_version":1,"order":"one","outcome":"EXPIRED","source_ref":"expiry"});
+        assert_eq!(owner.apply(&terminal).unwrap().status, Status::Applied);
+        assert_eq!(owner.snapshot("c").unwrap()["active_count"], 0);
+        assert_eq!(owner.apply(&terminal).unwrap().status, Status::Duplicate);
+        assert_eq!(owner.journal.len(), 67);
+    }
+    assert_eq!(manager.checkpoint().unwrap(), cold.checkpoint().unwrap());
+    assert_eq!(prefix.snapshot("c").unwrap()["active_count"], 1);
+}
+
+#[test]
+fn duplicate_open_preserves_the_decision_and_only_new_receipts_extend_history() {
+    let mut limited = config();
+    limited["admission_limits"]["commands"] = json!(2);
+    let mut owner = Manager::new(limited.clone()).unwrap();
+    let [evaluate, reserve, ..] = open_orders();
+    let decision = owner.apply(&evaluate).unwrap().decision;
+    assert_eq!(owner.journal[0]["payload"]["request"]["fee"], "0.1");
+    owner.apply(&reserve).unwrap();
+    for (seq, mut command, expected) in [(3, evaluate, decision), (4, reserve, None)] {
+        let before = owner.checkpoint().unwrap();
+        let same = owner.apply(&command).unwrap();
+        assert_eq!(same.status, Status::Duplicate);
+        assert_eq!(same.decision, expected);
+        assert_eq!(owner.checkpoint().unwrap(), before);
+        command["command_id"] = json!(format!("确认-\\\"-{seq}"));
+        command["runtime_sequence"] = json!(seq);
+        command["time"] = json!(seq);
+        let other = owner.apply(&command).unwrap();
+        assert_eq!(other.status, Status::Duplicate);
+        assert_eq!(other.decision, expected);
+        assert_eq!(owner.journal.len(), seq);
+        assert_eq!(owner.receipts.len(), seq);
+        assert_original_encoding(&owner);
+    }
+    let (bytes, hash) = owner.checkpoint().unwrap();
+    let mut cold = Manager::new(limited).unwrap();
+    cold.restore(&bytes, &hash).unwrap();
+    for manager in [&mut owner, &mut cold] {
+        manager.apply(&kill(5, true)).unwrap();
+        assert_original_encoding(manager);
+    }
+    assert_eq!(cold.checkpoint().unwrap(), owner.checkpoint().unwrap());
+}
+
+#[test]
+fn counter_overflow_blocks_new_exposure_without_blocking_control_or_recovery() {
+    let [evaluate, reserve, ..] = open_orders();
+    for command in [&evaluate, &reserve] {
+        let mut owner = Manager::new(config()).unwrap();
+        if command["op"] == "RESERVE" {
+            owner.apply(&evaluate).unwrap();
+        }
+        let mut accepted = owner.clone();
+        accepted.apply(command).unwrap();
+        let growth = journal_size(&accepted) - journal_size(&owner);
+        // Overflow while appending, only when adding the envelope, or earlier.
+        for bytes in [Some(usize::MAX), Some(usize::MAX - growth), None] {
+            let mut fork = owner.clone();
+            fork.journal_bytes = bytes;
+            let before = fork.checkpoint().unwrap();
+            assert_eq!(
+                fork.apply(command).unwrap_err().0,
+                "RISK_CAPACITY_NEW_RISK_BLOCKED"
+            );
+            assert_eq!(fork.state(), owner.state());
+            assert_eq!(fork.journal_bytes, bytes);
+            assert_eq!(fork.checkpoint().unwrap(), before);
+            fork.apply(&kill(3, true)).unwrap();
+            if bytes != Some(usize::MAX - growth) {
+                assert_eq!(fork.journal_bytes, None);
+            }
+            let (wire, hash) = fork.checkpoint().unwrap();
+            let mut cold = Manager::new(config()).unwrap();
+            cold.restore(&wire, &hash).unwrap();
+            assert_eq!(cold.state(), fork.state());
+            assert_original_encoding(&cold);
+            assert_eq!(cold.checkpoint().unwrap(), (wire, hash));
+        }
+        assert_original_encoding(&owner);
+    }
 }

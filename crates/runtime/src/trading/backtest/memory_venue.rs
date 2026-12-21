@@ -102,24 +102,7 @@ impl<'a> MemoryBacktestVenue<'a> {
         {
             return Err(err("VENUE_TERMINAL_TIME"));
         }
-        let scope = boundary(Scope::decode(&json!({
-            "engine":config["engine"], "runtime":config["runtime"], "gateway":config["gateway"],
-            "account":config["account"], "generation":config["generation"], "runtime_kind":config["runtime_kind"],
-        })))?;
-        let currency = boundary(OnlyCurrency::from_record(&config["currency"]))?;
-        let amount = config["initial_cash"]
-            .as_str()
-            .ok_or_else(|| err("VENUE_INITIAL_CASH"))?;
-        let cash = boundary(OnlyMoney::new(boundary(amount.parse())?, currency))?;
-        let mut actor = boundary(MemoryVirtualActor::new(
-            scope.clone(),
-            artifact,
-            cash,
-            venue_config,
-            expected_source,
-        ))?;
-        boundary(actor.connect())?;
-        boundary(actor.authenticate())?;
+        let (scope, actor) = open_actor(config, artifact, venue_config, expected_source)?;
         Ok(Self {
             scope,
             actor,
@@ -255,6 +238,34 @@ impl<'a> MemoryBacktestVenue<'a> {
         }
         session.spot_replay_checkpoint_with_market(self.actor.broker(), self.spot_market.as_deref())
     }
+}
+
+/// 执行和所属模块复核都从冻结账户及场所配置建立独占的模拟场所。
+pub(super) fn open_actor(
+    config: &Value,
+    artifact: &str,
+    venue_config: &Value,
+    expected_source: &str,
+) -> Result<(Scope, MemoryVirtualActor), Error> {
+    let scope = boundary(Scope::decode(&json!({
+        "engine":config["engine"], "runtime":config["runtime"], "gateway":config["gateway"],
+        "account":config["account"], "generation":config["generation"], "runtime_kind":config["runtime_kind"],
+    })))?;
+    let currency = boundary(OnlyCurrency::from_record(&config["currency"]))?;
+    let amount = config["initial_cash"]
+        .as_str()
+        .ok_or_else(|| err("VENUE_INITIAL_CASH"))?;
+    let cash = boundary(OnlyMoney::new(boundary(amount.parse())?, currency))?;
+    let mut actor = boundary(MemoryVirtualActor::new(
+        scope.clone(),
+        artifact,
+        cash,
+        venue_config,
+        expected_source,
+    ))?;
+    boundary(actor.connect())?;
+    boundary(actor.authenticate())?;
+    Ok((scope, actor))
 }
 
 impl<O: FiniteEconomicOwner> BacktestVenue<O> for MemoryBacktestVenue<'_> {

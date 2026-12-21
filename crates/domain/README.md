@@ -16,6 +16,16 @@
 
 ## 公开接口
 
+[`ReceiptIndex::page_views`](src/execution_history.rs) 按键序返回每页的只读成员和派生值 `C`。未变化的页可共享派生值，写入和拆页会重新初始化变动页。`CommandJournal::checkpoint_fingerprint` 借用全部原始命令，按组件指定的版本、配置和状态计算完整四字段检查点的 SHA-256，不授予恢复权限。
+
+`execution_history::CommandJournal` 让组件按外部已核实的配置选择连续记录或分段历史。两种存储均按局部顺序遍历，写入失败时原记录保持可读。
+
+[`execution_history::ReceiptIndex<K, V = String>`](src/execution_history.rs) 供 Account 和 Position 在重放原命令时重建回执摘要和完整成交关系的索引。`get` 按完整键精确查询，`iter` 按键有序遍历。`bind` 对同键同值保持幂等，遇到冲突返回 `HistoryError::InvalidRecord` 并保留原绑定。候选共享不可变绑定，写入只替换涉及的页。键和值均为字符串时，`record` 导出完整对象。页布局不进入检查点或身份计算。
+
+[`TradeRelationMatch::verify`](src/execution_history.rs) 核对两份字符串键和完整 JSON 成交关系。只在两边仍为上次逐项匹配的同一对不可变页时复用比较结果。页边界不一致时按键序完整比较，缺项、多项或值不同均返回 `false`。此对象只随候选保留，不能作为恢复凭据。
+
+[`execution_history::ExecutionHistory`](src/execution_history.rs) 保存有限执行中单个组件经核验的有序记录。`new` 绑定所属组件及含作用域的原配置，`try_push` 先检查序号、版本、编码和累计字节。`get` 与 `iter` 查回原件，`segments` 导出按原顺序连接的段供所有者重放核对。第 1 版在 64 条或 1 MiB 原件处切段，超出段目标的合法单件独占一段。`record_digest` 按原紧凑编码增量计算摘要，`checkpoint_limits` 只接收实际已持有的原件长度。封存段只读共享，切段不释放业务责任。`HistoryError` 区分顺序或计量溢出、记录错误和分配失败。组件仍负责核对单件、外部因果、最终封套及恢复时的累计解码预算。
+
 `OnlyStaticLimitRules::read_compiled_policy` 从同一市场编译正文提取限价规则、经济参数、编译时点和 UTC 日历属性。正文采用紧凑 UTF-8、包含整数 `compiled_policy_version: 2`，并通过原字节 SHA-256 校验。共用入口限制正文为 1 MiB，规则编译者可复用 `market_rules` 的版本和编解码预算常量。`normalize_economics` 对实际配置的同一投影做规范化比较。投影覆盖标的、产品身份、合约类型、账户模式、结算币、乘数、完整保证金曲线和 Funding schedule，保留原 schedule 语义版本。
 
 [`market_rules::OnlyStaticLimitRules`](src/market_rules.rs) 从市场编译生产者的原正文及原策略指纹推导完整静态约束，保留公共与账户覆盖交集、编译时点和完整内容身份，针对实际价格、数量与经济时点验证。[`market_source::OnlyMarketSourceCut`](src/market_source.rs) 读取运行配置绑定摘要的冻结原始切片，校验有界原文、规范事实和唯一身份。`read_record` 由已经持有记录的调用方使用，仍须提供实际来源绑定的摘要。`contains_same_row` 核对两条不同事实的完整内容及其在冻结切片中的原行归属。编译规则的 `read_compiled_policy` 从同一份原始正文提取限价规则、经济条款和日历属性。
@@ -62,6 +72,9 @@ pub mod catalog;
 pub mod market;
 pub mod funding;
 pub mod execution;
+pub mod execution_history;
+pub mod market_source;
+pub mod strategy;
 ```
 
 ## 状态与生命周期

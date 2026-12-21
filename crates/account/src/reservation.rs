@@ -1,6 +1,33 @@
 use crate::{Manager, model::*};
 use bigdecimal::Zero;
 use serde_json::Value;
+use std::sync::Arc;
+
+impl State {
+    pub(crate) fn reservation(&self, id: &str) -> Option<&Reservation> {
+        self.reservations
+            .get(id)
+            .or_else(|| self.terminal_reservations.get(id))
+    }
+
+    // 仅由 checkpoint6 私有候选在 validate 核对本笔及全部活动预留的守恒后调用。
+    pub(crate) fn archive_terminal_reservation(&mut self, id: &str) -> Result<(), Error> {
+        let r = self
+            .reservations
+            .get(id)
+            .ok_or_else(|| err("ACCOUNT_RESERVATION_UNKNOWN"))?;
+        if r.terminal_outcome.is_none() || r.unknown || r.cancel_pending || !r.remaining.is_zero() {
+            return Ok(());
+        }
+        let (key, row) = self
+            .reservations
+            .remove_entry(id)
+            .ok_or_else(|| err("ACCOUNT_RESERVATION_UNKNOWN"))?;
+        Arc::make_mut(&mut self.terminal_reservations).bind(key, row)?;
+        Ok(())
+    }
+}
+
 impl Manager {
     pub(crate) fn reserve(&mut self, p: &Value) -> Result<(), Error> {
         let amount = nonnegative(&p["amount"], self.precision)?;
@@ -12,10 +39,16 @@ impl Manager {
         {
             return Err(err("ACCOUNT_RESERVE_BLOCKED_OR_INSUFFICIENT"));
         }
-        if self.state.reservations.contains_key(&rid)
-            || self.state.reservations.values().any(|r| r.order == order)
-        {
+        let known_order = if self.checkpoint_version == 6 {
+            self.state.reservation_orders.get(&order).is_some()
+        } else {
+            self.state.reservations.values().any(|r| r.order == order)
+        };
+        if self.state.reservation(&rid).is_some() || known_order {
             return Err(err("ACCOUNT_RESERVATION_ORDER_CONFLICT"));
+        }
+        if self.checkpoint_version == 6 {
+            Arc::make_mut(&mut self.state.reservation_orders).bind(order.clone(), rid.clone())?;
         }
         self.state.reservations.insert(
             rid,
@@ -35,11 +68,14 @@ impl Manager {
         Ok(())
     }
     pub(crate) fn stage(&mut self, p: &Value) -> Result<(), Error> {
-        let r = self
-            .state
-            .reservations
-            .get_mut(text(&p["reservation"])?)
-            .ok_or_else(|| err("ACCOUNT_RESERVATION_UNKNOWN"))?;
+        let id = text(&p["reservation"])?;
+        let Some(r) = self.state.reservations.get_mut(id) else {
+            return Err(err(if self.state.terminal_reservations.get(id).is_some() {
+                "ACCOUNT_RESERVATION_TERMINAL"
+            } else {
+                "ACCOUNT_RESERVATION_UNKNOWN"
+            }));
+        };
         if r.terminal_outcome.is_some()
             || (self.config["account_type"] != "LINEAR_PERPETUAL" && r.remaining.is_zero())
         {
@@ -72,10 +108,10 @@ impl Manager {
         Ok(())
     }
     pub(crate) fn release(&mut self, p: &Value) -> Result<Status, Error> {
+        let id = text(&p["reservation"])?;
         let r = self
             .state
-            .reservations
-            .get_mut(text(&p["reservation"])?)
+            .reservation(id)
             .ok_or_else(|| err("ACCOUNT_RESERVATION_UNKNOWN"))?;
         let observed = text(&p["outcome"])?;
         if let Some(terminal) = &r.terminal_outcome {
@@ -85,6 +121,11 @@ impl Manager {
                 Err(err("ACCOUNT_TERMINAL_OUTCOME_CONFLICT"))
             };
         }
+        let r = self
+            .state
+            .reservations
+            .get_mut(id)
+            .ok_or_else(|| err("ACCOUNT_RESERVATION_UNKNOWN"))?;
         match observed {
             "UNKNOWN" => {
                 r.sent = true;
@@ -115,8 +156,7 @@ impl Manager {
         let id = text(&p["reservation"])?;
         let r = self
             .state
-            .reservations
-            .get(id)
+            .reservation(id)
             .ok_or_else(|| err("ACCOUNT_BUY_REQUIRES_RESERVATION"))?;
         let perpetual = self.config["account_type"] == "LINEAR_PERPETUAL";
         if text(&p["order"])? != r.order
@@ -134,7 +174,7 @@ impl Manager {
             .state
             .reservations
             .get_mut(id)
-            .expect("validated reservation");
+            .ok_or_else(|| err("ACCOUNT_BUY_REQUIRES_RESERVATION"))?;
         // An observed Fill proves submission even when the send callback has not arrived.
         r.sent = true;
         let covered = debit.min(&r.remaining).clone();

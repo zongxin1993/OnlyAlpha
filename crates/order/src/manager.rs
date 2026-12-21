@@ -7,6 +7,7 @@ use onlyalpha_domain::{
         OnlyCancelOrderRequest, OnlyOrderFailure, OnlyOrderFill, OnlyOrderRejection,
         OnlyOrderRequest, OnlyOrderSnapshot, OnlyOrderSnapshotInput,
     },
+    execution_history::{CommandJournal, ExecutionHistory, HistoryError, ReceiptIndex},
     fee::{OnlyOrderFeeEstimate, OnlyOrderFeePolicyBinding, OnlyOrderFundingPlan},
     identifiers::{
         OnlyAccountId, OnlyClientOrderId, OnlyClusterId, OnlyEngineId, OnlyIdentifier, OnlyOrderId,
@@ -17,6 +18,11 @@ use onlyalpha_domain::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+fn history_error(error: HistoryError) -> Error {
+    Error(format!("ORDER_HISTORY_{error:?}"))
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entity {
@@ -28,20 +34,45 @@ pub(crate) struct Entity {
 #[derive(Clone, Debug)]
 pub struct Manager {
     pub(crate) config: Value,
-    pub(crate) orders: BTreeMap<String, Entity>,
+    pub(crate) orders: BTreeMap<String, Arc<Entity>>,
     pub(crate) creation: Vec<String>,
-    requests: BTreeMap<String, String>,
+    active: BTreeMap<u64, String>,
+    clients: ReceiptIndex<String, (u64, String)>,
+    issued: u64,
+    requests: ReceiptIndex<String>,
     cancels: BTreeMap<String, Value>,
-    receipts: BTreeMap<(String, String), String>,
-    venues: BTreeMap<(String, String), String>,
-    pub(crate) journal: Vec<Value>,
+    receipts: ReceiptIndex<(String, String)>,
+    venues: ReceiptIndex<(String, String)>,
+    pub(crate) journal: CommandJournal,
     journal_bytes: usize,
     pub(crate) sequence: u64,
     // Pure canonical representation of this state, never source or Ready proof.
-    pub(crate) checkpoint_cache:
-        std::sync::OnceLock<std::sync::Arc<crate::recovery::CachedCheckpoint>>,
+    pub(crate) checkpoint_cache: Arc<OnceLock<crate::recovery::CachedCheckpoint>>,
 }
 impl Manager {
+    #[cfg(test)]
+    pub(crate) fn assert_shared_receipt_prefix(&self, candidate: &Self) {
+        assert!(!self.receipts.is_empty());
+        for (key, original) in self.receipts.iter() {
+            assert!(std::ptr::eq(original, candidate.receipts.get(key).unwrap()));
+        }
+    }
+
+    /// 两类订单日志都按单条完整命令的紧凑 JSON 字节数检查此上限。
+    pub const MAX_COMMAND_BYTES: usize = crate::model::MAX_COMMAND_BYTES;
+
+    /// 按入账顺序借用命令原文，不构造检查点或复制历史。
+    pub fn recorded_commands(&self) -> impl Iterator<Item = &Value> {
+        self.journal.iter().map(Arc::as_ref)
+    }
+
+    /// 由有限现金回放装配方显式选择。原始 Order 记录不决定准入方式。
+    pub fn new_finite_cash(config: Value) -> Result<Self, Error> {
+        let mut owner = Self::new(config)?;
+        owner.journal = CommandJournal::Segmented(ExecutionHistory::new("ORDER", &owner.config));
+        Ok(owner)
+    }
+
     pub fn new(config: Value) -> Result<Self, Error> {
         let r = row(
             &config,
@@ -60,14 +91,17 @@ impl Manager {
             config,
             orders: BTreeMap::new(),
             creation: Vec::new(),
-            requests: BTreeMap::new(),
+            active: BTreeMap::new(),
+            clients: ReceiptIndex::default(),
+            issued: 0,
+            requests: ReceiptIndex::default(),
             cancels: BTreeMap::new(),
-            receipts: BTreeMap::new(),
-            venues: BTreeMap::new(),
-            journal: Vec::new(),
+            receipts: ReceiptIndex::default(),
+            venues: ReceiptIndex::default(),
+            journal: CommandJournal::Continuous(Vec::new()),
             journal_bytes: 2,
             sequence: 0,
-            checkpoint_cache: std::sync::OnceLock::new(),
+            checkpoint_cache: Arc::default(),
         })
     }
     pub fn get(&self, cluster: &str, order: &str) -> Result<OnlyOrderSnapshot, Error> {
@@ -90,8 +124,8 @@ impl Manager {
         Ok(&self.orders[order].outcome)
     }
     pub fn open(&self, cluster: &str) -> Vec<OnlyOrderSnapshot> {
-        self.creation
-            .iter()
+        self.active
+            .values()
             .filter_map(|id| self.orders.get(id))
             .filter(|e| e.snapshot.cluster_id().value() == cluster && is_open(*e.snapshot.status()))
             .map(|e| e.snapshot.clone())
@@ -116,12 +150,8 @@ impl Manager {
         cluster: &str,
         client: &str,
     ) -> Result<Option<OnlyOrderSnapshot>, Error> {
-        match self
-            .orders
-            .values()
-            .find(|e| e.snapshot.client_order_id().value() == client)
-        {
-            Some(e) => self.get(cluster, e.snapshot.order_id().value()).map(Some),
+        match self.clients.get(client) {
+            Some((_, id)) => self.get(cluster, id).map(Some),
             None => Ok(None),
         }
     }
@@ -140,7 +170,7 @@ impl Manager {
     }
     pub fn apply(&mut self, value: &Value) -> Result<Outcome, Error> {
         let size = onlyalpha_json::compact_len(&value);
-        if size > MAX_COMMAND_BYTES {
+        if size > Self::MAX_COMMAND_BYTES {
             return Err(err("ORDER_COMMAND_BOUND"));
         }
         let object = value
@@ -215,9 +245,10 @@ impl Manager {
         let id = text(r, "order_id")?;
         let before = self.get(cluster, id)?;
         let at = time(r, "at")?;
-        let mut entity = self.orders[id].clone();
+        let mut entity = self.orders[id].as_ref().clone();
         let mut s = before.input();
         let mut receipt_keys = Vec::new();
+        let mut external_fingerprint = None;
         let mut venue = None;
         let mut cancel_identity = None;
         let external = matches!(
@@ -286,6 +317,7 @@ impl Manager {
             if matched {
                 return unchanged(ApplyResult::Duplicate);
             }
+            external_fingerprint = Some(fp);
             if let Some(v) = &venue
                 && (s.venue_order_id.as_ref().is_some_and(|old| old != v)
                     || self
@@ -599,73 +631,103 @@ impl Manager {
         s.updated_at = s.updated_at.max(at);
         s.version += 1;
         entity.snapshot = OnlyOrderSnapshot::new(s)?;
-        let result = self.prepare_result(
-            op,
-            &entity.snapshot,
-            value,
-            &entity.creation,
-            &entity.outcome,
-        )?;
-        self.capacity(size, &entity.snapshot, false)?;
-        // All validation, arithmetic and result construction precede the single owned commit.
-        if let Some(v) = venue {
-            self.venues.insert(
-                (entity.snapshot.account_id().to_string(), v.to_string()),
-                id.into(),
-            );
+        let fingerprint = external_fingerprint.unwrap_or_else(|| hash(value));
+        let result = self.prepare_result(op, &entity, value, size, &fingerprint)?;
+        let &(ordinal, _) = self
+            .clients
+            .get(entity.snapshot.client_order_id().value())
+            .ok_or_else(|| history_error(HistoryError::InvalidRecord))?;
+        // 事件、成交、场所成交和场所订单必须同时生效。先在私有页上完成全部可失败的绑定。
+        let indexes = if external {
+            let mut receipts = self.receipts.clone();
+            for key in receipt_keys {
+                receipts
+                    .bind(key, fingerprint.clone())
+                    .map_err(history_error)?;
+            }
+            let mut venues = self.venues.clone();
+            if let Some(v) = venue {
+                let key = (entity.snapshot.account_id().to_string(), v.to_string());
+                venues.bind(key, id.into()).map_err(history_error)?;
+            }
+            Some((receipts, venues))
+        } else {
+            None
+        };
+        self.commit(value, size)?;
+        if let Some((receipts, venues)) = indexes {
+            self.receipts = receipts;
+            self.venues = venues;
+        }
+        if !is_open(*entity.snapshot.status()) {
+            self.active.remove(&ordinal);
         }
         if let Some((key, identity)) = cancel_identity {
             self.cancels.insert(key, identity);
         }
-        for key in receipt_keys {
-            self.receipts.insert(key, hash(value));
-        }
-        self.orders.insert(id.into(), entity);
-        self.commit(value, size);
+        self.orders.insert(id.into(), Arc::new(entity));
         Ok(result)
     }
-    fn capacity(
-        &self,
-        size: usize,
-        snapshot: &OnlyOrderSnapshot,
-        increasing: bool,
-    ) -> Result<(), Error> {
+    fn capacity(&self, size: usize, snapshot: &Value, increasing: bool) -> Result<(), Error> {
         if (increasing
+            && !self.journal.is_segmented()
             && (self.journal.len() >= MAX_JOURNAL
                 || self.journal_bytes + size + 1 > MAX_JOURNAL_BYTES
-                || self.checkpoint()?.0.len() + size > MAX_CHECKPOINT))
-            || onlyalpha_json::compact_len(&snapshot.to_record()) > 65536
+                || self.checkpoint_len() + size > MAX_CHECKPOINT))
+            || onlyalpha_json::compact_len(snapshot) > 65536
         {
             return Err(err("ORDER_CAPACITY_EXHAUSTED"));
         }
         Ok(())
     }
-    fn commit(&mut self, value: &Value, size: usize) {
-        // Both actual mutation paths join here after all fallible checks.
-        // No checkpoint read or callback intervenes after their state writes.
-        let _ = self.checkpoint_cache.take();
-        self.journal.push(value.clone());
-        self.journal_bytes += size + 1;
-        self.sequence += 1;
+    fn commit(&mut self, value: &Value, size: usize) -> Result<(), Error> {
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| err("ORDER_SEQUENCE_EXHAUSTED"))?;
+        let bytes = self
+            .journal_bytes
+            .checked_add(size + 1)
+            .ok_or_else(|| err("ORDER_JOURNAL_OVERFLOW"))?;
+        self.journal
+            .try_push(Arc::new(value.clone()), None, sequence)
+            .map_err(history_error)?;
+        self.checkpoint_cache = Arc::default();
+        self.journal_bytes = bytes;
+        self.sequence = sequence;
+        Ok(())
     }
     fn prepare_result(
         &self,
         op: &str,
-        snapshot: &OnlyOrderSnapshot,
+        entity: &Entity,
         input: &Value,
-        creation: &Value,
-        outcome: &str,
+        size: usize,
+        fingerprint: &str,
     ) -> Result<Outcome, Error> {
+        // 容量计量与事实使用同一份规范快照。创建和更新保留各自的拒绝顺序。
+        let record = entity.snapshot.to_record();
+        if op == "CREATE" {
+            let increasing = input["request"]["execution_intent"]["position_effect"] != "CLOSE";
+            self.capacity(size, &record, increasing)?;
+        }
         let seq = self
             .sequence
             .checked_add(1)
             .ok_or_else(|| err("ORDER_SEQUENCE_EXHAUSTED"))?;
+        let mut fact = json!({
+            "schema_version":1, "sequence":seq, "op":op, "config":self.config,
+            "input_fingerprint":fingerprint, "cause":entity.creation["cause"],
+            "submission_outcome":entity.outcome, "snapshot":null,
+        });
+        if op != "CREATE" {
+            self.capacity(size, &record, false)?;
+        }
+        fact["snapshot"] = record;
         Ok(Outcome {
             result: ApplyResult::Applied,
-            snapshot: Some(snapshot.clone()),
-            fact: Some(
-                json!({"schema_version":1,"sequence":seq,"op":op,"config":self.config,"input_fingerprint":hash(input),"cause":creation["cause"],"submission_outcome":outcome,"snapshot":snapshot.to_record()}),
-            ),
+            snapshot: Some(entity.snapshot.clone()),
+            fact: Some(fact),
         })
     }
     fn create_order(&mut self, value: &Value, size: usize) -> Result<Outcome, Error> {
@@ -718,8 +780,9 @@ impl Manager {
         {
             return Err(err("ORDER_EXPIRY_INVALID"));
         }
-        if self.creation.len() >= MAX_ORDERS
-            && request.to_record()["execution_intent"]["position_effect"] != "CLOSE"
+        if !self.journal.is_segmented()
+            && self.creation.len() >= MAX_ORDERS
+            && r["request"]["execution_intent"]["position_effect"] != "CLOSE"
         {
             return Err(err("ORDER_CAPACITY_EXHAUSTED"));
         }
@@ -728,7 +791,10 @@ impl Manager {
                 .as_str()
                 .ok_or_else(|| err("ORDER_CONFIG_INVALID"))?,
         )?;
-        let next = self.creation.len() + 1;
+        let next = self
+            .issued
+            .checked_add(1)
+            .ok_or_else(|| err("ORDER_SEQUENCE_EXHAUSTED"))?;
         let order = OnlyOrderId::new(&format!("{runtime}-ORDER-{next:06}"))?;
         let client = OnlyClientOrderId::new(&format!("{runtime}-CLIENT-{next:06}"))?;
         let q = OnlyQuantity::new("0".parse()?, request.fill_quantity_precision())?;
@@ -780,37 +846,63 @@ impl Manager {
             funding_plan: None,
             execution_intent: request.execution_intent().clone(),
         })?;
-        self.capacity(
-            size,
-            &s,
-            request.to_record()["execution_intent"]["position_effect"] != "CLOSE",
-        )?;
-        let result = self.prepare_result("CREATE", &s, value, &identity, "NOT_DISPATCHED")?;
-        self.requests
-            .insert(request.request_id().to_string(), order.to_string());
+        let entity = Entity {
+            snapshot: s,
+            creation: identity,
+            outcome: "NOT_DISPATCHED".into(),
+            spot_fee_budget: None,
+        };
+        let result = self.prepare_result("CREATE", &entity, value, size, &hash(value))?;
+        let mut clients = self.clients.clone();
+        let mut requests = self.requests.clone();
+        clients
+            .bind(
+                entity.snapshot.client_order_id().to_string(),
+                (next, order.to_string()),
+            )
+            .map_err(history_error)?;
+        requests
+            .bind(request.request_id().to_string(), order.to_string())
+            .map_err(history_error)?;
+        self.commit(value, size)?;
+        self.clients = clients;
+        self.requests = requests;
+        self.issued = next;
+        self.active.insert(next, order.to_string());
         self.creation.push(order.to_string());
-        self.orders.insert(
-            order.to_string(),
-            Entity {
-                snapshot: s,
-                creation: identity,
-                outcome: "NOT_DISPATCHED".into(),
-                spot_fee_budget: None,
-            },
-        );
-        self.commit(value, size);
+        self.orders.insert(order.to_string(), Arc::new(entity));
         Ok(result)
     }
     pub(crate) fn state_record(&self) -> Value {
-        let orders = self.creation.iter().map(|id| {
-            let e = &self.orders[id];
-            let mut record = json!({"snapshot":e.snapshot.to_record(),"submission":e.outcome,"creation":e.creation});
-            if let Some(budget) = &e.spot_fee_budget {
-                record["spot_fee_budget"] = json!(budget);
-            }
-            record
-        }).collect::<Vec<_>>();
-        json!({"sequence":self.sequence,"receipts":self.receipts.iter().map(|((account,id),fp)|json!([account,id,fp])).collect::<Vec<_>>(),"venues":self.venues.iter().map(|((account,venue),id)|json!([account,venue,id])).collect::<Vec<_>>(),"cancels":self.cancels,"orders":orders})
+        let orders = self
+            .creation
+            .iter()
+            .map(|id| {
+                let e = &self.orders[id];
+                let mut record = json!({"submission":e.outcome});
+                record["snapshot"] = e.snapshot.to_record();
+                record["creation"] = e.creation.clone();
+                if let Some(budget) = &e.spot_fee_budget {
+                    record["spot_fee_budget"] = json!(budget);
+                }
+                record
+            })
+            .collect::<Vec<_>>();
+        let mut state = json!({"sequence":self.sequence,"cancels":self.cancels});
+        state["receipts"] = Value::Array(
+            self.receipts
+                .iter()
+                .map(|((account, id), fp)| json!([account, id, fp]))
+                .collect(),
+        );
+        state["venues"] = Value::Array(
+            self.venues
+                .iter()
+                .map(|((account, venue), id)| json!([account, venue, id]))
+                .collect(),
+        );
+        state["orders"] = Value::Array(orders);
+        state
     }
 }
 fn is_open(status: Status) -> bool {

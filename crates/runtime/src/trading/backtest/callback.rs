@@ -1,7 +1,9 @@
 use super::{
-    BacktestAttributionSelection, Error, ExecutionBinding, FrozenReplay, FrozenVenue, Inputs,
-    MarketInput, MemoryRunSpec, NextOpenModel, NextOpenPolicy, SingleInstrumentReplay,
-    VerifiedBacktestAttribution, VerifiedBacktestPositionCycles, boundary, err,
+    BacktestAttributionSelection, BacktestFinishError, Error, ExecutionBinding, FrozenReplay,
+    FrozenVenue, Inputs, MarketInput, MemoryRunSpec, NextOpenModel, NextOpenPolicy,
+    SingleInstrumentReplay, VerifiedBacktestAttribution, VerifiedBacktestPositionCycles, boundary,
+    completion::VenueEvidence,
+    err,
     finite::{PlaybackSelection, VerifiedPlayback, verify_playback},
     hash,
     memory::complete_curve,
@@ -539,6 +541,13 @@ impl CallbackBacktestTask<'_> {
     }
 
     pub fn finish(self) -> Result<CompletedCallbackBacktest, Error> {
+        self.finish_with_cause()
+            .map_err(BacktestFinishError::into_error)
+    }
+
+    /// Complete and verify the same playback as `finish`, retaining the
+    /// provider's structured cause if the required initial baseline quote fails.
+    pub fn finish_with_cause(self) -> Result<CompletedCallbackBacktest, BacktestFinishError> {
         self.finish_selected(PlaybackSelection::Plain)
     }
 
@@ -549,19 +558,21 @@ impl CallbackBacktestTask<'_> {
         selection: BacktestAttributionSelection,
     ) -> Result<CompletedCallbackBacktest, Error> {
         self.finish_selected(PlaybackSelection::Attribution(&selection))
+            .map_err(BacktestFinishError::into_error)
     }
 
     /// Finish the ordinary Callback and retain independently consumable
     /// closed-position analysis evidence from the same finite verification.
     pub fn finish_with_position_cycles(self) -> Result<CompletedCallbackBacktest, Error> {
         self.finish_selected(PlaybackSelection::PositionCycles)
+            .map_err(BacktestFinishError::into_error)
     }
 
     fn finish_selected(
         self,
         selection: PlaybackSelection<'_>,
-    ) -> Result<CompletedCallbackBacktest, Error> {
-        let mut playback = self.playback.finish()?;
+    ) -> Result<CompletedCallbackBacktest, BacktestFinishError> {
+        let mut playback = self.playback.finish(&selection)?;
         complete_curve(&playback.session, &mut playback.curve)?;
         let mut completed = CompletedCallbackBacktest {
             execution_binding: playback.binding,
@@ -678,14 +689,14 @@ impl CompletedCallbackBacktest {
         verify_callback_backtest_selected(
             request,
             policy,
-            &self.execution_binding,
+            self.execution_binding.record(),
             self.binding(),
             &self.facts.iter().collect::<Vec<_>>(),
             &self.curve.iter().collect::<Vec<_>>(),
             self.session.economic_result(),
             self.session.equity_points(),
             &self.baseline,
-            &self.venue,
+            VenueEvidence::Local(&self.venue),
             selection,
         )
     }
@@ -708,37 +719,35 @@ pub fn verify_callback_backtest(
     verify_callback_backtest_selected(
         request,
         policy,
-        execution_binding,
+        execution_binding.record(),
         run,
         facts,
         curve,
         economic_result,
         equity_points,
         baseline,
-        venue,
+        VenueEvidence::Local(venue),
         PlaybackSelection::Plain,
     )
     .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_callback_backtest_selected(
+pub(super) fn verify_callback_backtest_selected(
     request: &BacktestRequest<'_>,
     policy: &dyn NextOpenPolicy,
-    execution_binding: &ExecutionBinding,
+    execution_binding: &Value,
     run: &RunBinding,
     facts: &[&Value],
     curve: &[&Value],
     economic_result: &Value,
     equity_points: &[Value],
     baseline: &Value,
-    venue: &CompletedMemoryVenue,
+    venue: VenueEvidence<'_>,
     selection: PlaybackSelection<'_>,
 ) -> Result<VerifiedPlayback, Error> {
     let (binding, model, callback) = request.prepare(policy)?;
-    if execution_binding.record() != binding.record()
-        || run.record() != request.spec.binding.record()
-    {
+    if execution_binding != binding.record() || run.record() != request.spec.binding.record() {
         return Err(err("CALLBACK_RUN_BINDING"));
     }
     let mut replay = request.replay.genesis();
@@ -767,13 +776,13 @@ fn verify_callback_backtest_selected(
             };
             let outcome = engine.advance::<FiniteCallback<'_>, _>(&bar, None, &mut unused)?;
             let factors = engine.named_values(&outcome.values()[0])?;
-            let book = working.position_order_view()?;
-            require_no_active_orders(&book)?;
+            let book = working.current_exposure_book()?;
+            require_no_active_orders(book)?;
             let account = account_at(
                 &model.cluster,
                 bar.timestamp(),
                 &working.account_snapshot()?,
-                &book,
+                book,
             )?;
             let (close, _) = decide.evaluate(row, input, &factors, &account, in_sample)?;
             Ok((close.raw, close.policy))

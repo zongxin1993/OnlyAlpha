@@ -5,27 +5,29 @@ services:
     image: postgres:18.6@sha256:4ef4dbc939d61acea57712655ddb4b4ab27419c913f94cca0cd57cb3ea3c2280
     environment:
       POSTGRES_USER: onlyalpha
-      POSTGRES_PASSWORD: onlyalpha
+      POSTGRES_PASSWORD: ${OA_DEV_PG_INIT:?Missing local postgres initialization}
       POSTGRES_DB: ${ONLYALPHA_POSTGRES_DB:-onlyalpha}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U onlyalpha -d ${ONLYALPHA_POSTGRES_DB:-onlyalpha}"]
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
       timeout: 5s
       retries: 30
       start_period: 10s
     volumes:
       - postgres-data:/var/lib/postgresql
-    networks: [database]
+    ports:
+      - "127.0.0.1:25433:5432"
+    networks: [database, host]
 
   clickhouse:
     image: clickhouse/clickhouse-server:26.3@sha256:ad76fddfd4f1787b03cdc0045e0ccdf23a7508e1bc0301295f024389de323568
     environment:
       CLICKHOUSE_USER: onlyalpha
-      CLICKHOUSE_PASSWORD: onlyalpha
+      CLICKHOUSE_PASSWORD: ${OA_DEV_CH_INIT:?Missing local clickhouse initialization}
       CLICKHOUSE_DB: ${ONLYALPHA_CLICKHOUSE_DATABASE:-onlyalpha}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     healthcheck:
-      test: ["CMD-SHELL", "clickhouse-client --user onlyalpha --password onlyalpha --query 'SELECT 1'"]
+      test: ["CMD-SHELL", 'clickhouse-client --user "$${CLICKHOUSE_USER}" --query "SELECT 1"']
       interval: 5s
       timeout: 5s
       retries: 60
@@ -36,12 +38,20 @@ services:
         hard: 262144
     volumes:
       - clickhouse-data:/var/lib/clickhouse
-    networks: [database]
+    ports:
+      - "127.0.0.1:28133:8123"
+    networks: [database, host]
 
 networks:
   database:
     name: ${ONLYALPHA_COMPOSE_NAMESPACE:-onlyalpha-dev}-database
     internal: true
+  host:
+    name: ${ONLYALPHA_COMPOSE_NAMESPACE:-onlyalpha-dev}-host
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"
 
 volumes:
   postgres-data:

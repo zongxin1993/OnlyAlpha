@@ -31,6 +31,56 @@ fn extend(manager: &mut Manager, bytes: &[u8], fingerprint: &str) -> Result<(), 
     manager.restore_exact_extension(bytes, fingerprint)
 }
 #[test]
+fn finite_cash_extension_checks_sealed_prefix_and_tail() {
+    let mut owner = Manager::new_finite_cash(configuration()).unwrap();
+    let mut cold = Manager::new_finite_cash(configuration()).unwrap();
+    for i in 1..=129 {
+        assert_eq!(
+            owner.apply(&command(i, false)).unwrap().status,
+            Status::Applied
+        );
+        if matches!(i, 63..=65 | 128..=129) {
+            let (bytes, hash) = owner.checkpoint().unwrap();
+            let prefix = cold.clone();
+            extend(&mut cold, &bytes, &hash).unwrap();
+            if i > 63 {
+                let alias = key("cashflow", "flow-2");
+                assert!(std::ptr::eq(
+                    prefix.receipts.get("flow-2").unwrap(),
+                    cold.receipts.get("flow-2").unwrap()
+                ));
+                assert!(std::ptr::eq(
+                    prefix.aliases.get(&alias).unwrap(),
+                    cold.aliases.get(&alias).unwrap()
+                ));
+                assert!(prefix.receipts.get(&format!("flow-{i}")).is_none());
+            }
+            assert_eq!(owner.state(), cold.state());
+            assert_eq!(
+                cold.apply(&command(2, false)).unwrap().status,
+                Status::Duplicate
+            );
+            assert_eq!(cold.checkpoint().unwrap(), (bytes, hash));
+        }
+    }
+    let before = cold.checkpoint().unwrap();
+    let mut other = Manager::new_finite_cash(configuration()).unwrap();
+    for i in 1..=130 {
+        other.apply(&command(i, true)).unwrap();
+    }
+    let (bytes, hash) = other.checkpoint().unwrap();
+    assert!(extend(&mut cold, &bytes, &hash).is_err());
+    assert_eq!(cold.checkpoint().unwrap(), before);
+    other.restore(&before.0, &before.1).unwrap();
+    assert_eq!(other.checkpoint().unwrap(), before);
+    assert_eq!(other.snapshot("c1").unwrap()["cash"], "1000.00");
+    assert!(!std::ptr::eq(
+        other.receipts.get("flow-2").unwrap(),
+        cold.receipts.get("flow-2").unwrap()
+    ));
+}
+
+#[test]
 fn exact_prefix_recovery_applies_each_original_command_once() {
     for count in [16_u64, 32] {
         let expected = prefixes(count, false);
@@ -194,29 +244,167 @@ fn immutable_checkpoint_encoding_is_shared_until_actual_ledger_changes() {
     assert_eq!(owner.checkpoint().unwrap(), original);
 }
 
-#[test]
-fn terminal_redelivery_retains_new_receipt_and_replaces_warmed_encoding() {
+fn reserved_order() -> Manager {
     let mut owner = Manager::new(configuration()).unwrap();
     owner.apply(&command(1, false)).unwrap();
     let mut reserve = command(2, false);
     reserve["op"] = json!("RESERVE");
     reserve["payload"] = json!({"schema_version":1,"reservation":"r","order":"o","amount":"10.00"});
     owner.apply(&reserve).unwrap();
+    owner
+}
+
+fn released_reservation() -> (Manager, Value) {
+    let mut owner = reserved_order();
     let mut release = command(3, false);
     release["op"] = json!("RELEASE");
     release["payload"] = json!({"schema_version":1,"reservation":"r","outcome":"NOT_SENT"});
     owner.apply(&release).unwrap();
+    (owner, release)
+}
+
+#[test]
+fn terminal_redelivery_retains_new_receipt_and_replaces_warmed_encoding() {
+    let (mut owner, mut release) = released_reservation();
     let original = owner.checkpoint().unwrap();
     release["command_id"] = json!("new-receipt");
     release["runtime_sequence"] = json!(4);
     assert_eq!(owner.apply(&release).unwrap().status, Status::Duplicate);
     let changed = owner.checkpoint().unwrap();
     assert_ne!(changed, original);
-    assert!(owner.receipts.contains_key("new-receipt"));
+    assert!(owner.receipts.get("new-receipt").is_some());
     assert_eq!(owner.journal.len(), 4);
     let mut restored = Manager::new(configuration()).unwrap();
     restored.restore(&changed.0, &changed.1).unwrap();
     assert_eq!(restored.checkpoint().unwrap(), changed);
+}
+
+fn check_receipt_only_redelivery(mut reference: Manager, redelivery: Value) {
+    let (bytes, fingerprint) = reference.checkpoint().unwrap();
+    let mut direct = Manager::new_finite_cash(configuration()).unwrap();
+    direct.restore(&bytes, &fingerprint).unwrap();
+    let mut extended = direct.clone();
+    let mut expected = reference.state();
+    expected["receipts"]["second-receipt"] = json!(hash(&redelivery));
+    for owner in [&mut reference, &mut direct] {
+        let outcome = owner.apply(&redelivery).unwrap();
+        assert_eq!(outcome.status, Status::Duplicate);
+        assert!(outcome.fact.is_none());
+        assert_eq!(owner.state(), expected);
+        assert_eq!(owner.journal[owner.journal.len() - 1].as_ref(), &redelivery);
+    }
+    assert!(extended.receipts.get("second-receipt").is_none());
+    if redelivery["op"] == "RELEASE" || redelivery["op"] == "TRADE" {
+        assert!(std::ptr::eq(
+            direct.orders.get("o").unwrap(),
+            extended.orders.get("o").unwrap()
+        ));
+    }
+    if redelivery["op"] == "TRADE" {
+        assert!(std::ptr::eq(
+            direct.trades.get("trade").unwrap(),
+            extended.trades.get("trade").unwrap()
+        ));
+        assert!(std::ptr::eq(
+            direct.allocation_owners.get("allocation").unwrap(),
+            extended.allocation_owners.get("allocation").unwrap()
+        ));
+    }
+    let checkpoint = reference.checkpoint().unwrap();
+    extend(&mut extended, &checkpoint.0, &checkpoint.1).unwrap();
+    let mut cold = Manager::new_finite_cash(configuration()).unwrap();
+    cold.restore(&checkpoint.0, &checkpoint.1).unwrap();
+
+    let next = command(reference.sequence + 1, false);
+    let mut regressed = next.clone();
+    regressed["runtime_sequence"] = json!(reference.sequence);
+    let mut conflict = redelivery.clone();
+    conflict["cause"] = json!("b".repeat(64));
+    assert_eq!(reference.apply(&next).unwrap().status, Status::Applied);
+    for mut owner in [direct, extended, cold] {
+        assert_eq!(owner.checkpoint().unwrap(), checkpoint);
+        assert_eq!(owner.apply(&redelivery).unwrap().status, Status::Duplicate);
+        assert_eq!(owner.apply(&conflict).unwrap().status, Status::Conflict);
+        if redelivery["op"] == "CASH_FLOW" {
+            let mut changed = redelivery.clone();
+            changed["command_id"] = json!("changed-flow");
+            changed["payload"]["amount"] = json!("3.00");
+            assert_eq!(owner.apply(&changed).unwrap().status, Status::Conflict);
+        } else if redelivery["op"] == "TRADE" {
+            let mut fee = next.clone();
+            fee["op"] = json!("FEE");
+            fee["payload"] = json!({
+                "schema_version":1,"fee_instruction":"adjustment","source_fact":"fee-source",
+                "order":"other","trade":"trade","charges":"1.00","rebates":"0.00"
+            });
+            assert_eq!(
+                owner.apply(&fee).unwrap_err().0,
+                "LEDGER_FEE_SOURCE_RELATION"
+            );
+        }
+        assert_eq!(
+            owner.apply(&regressed).unwrap_err().0,
+            "LEDGER_RUNTIME_SEQUENCE"
+        );
+        assert_eq!(owner.checkpoint().unwrap(), checkpoint);
+        assert_eq!(owner.apply(&next).unwrap().status, Status::Applied);
+        assert_eq!(owner.checkpoint().unwrap(), reference.checkpoint().unwrap());
+    }
+}
+
+#[test]
+fn finite_cash_older_alias_redelivery_preserves_runtime_sequence() {
+    let mut owner = Manager::new(configuration()).unwrap();
+    let mut flow = command(2, false);
+    flow["payload"]["amount"] = json!("2.00");
+    owner.apply(&command(1, false)).unwrap();
+    owner.apply(&flow).unwrap();
+    for i in 3..=65 {
+        owner.apply(&command(i, false)).unwrap();
+    }
+    flow["command_id"] = json!("second-receipt");
+    check_receipt_only_redelivery(owner, flow);
+
+    // 成交重送还必须保留订单、成交与分配的归属，不能重新记账或放行错单费用。
+    let mut owner = reserved_order();
+    let mut trade = command(3, false);
+    trade["op"] = json!("TRADE");
+    trade["payload"] = json!({
+        "schema_version":1,"trade":"trade","execution":"execution","venue_trade":"venue",
+        "order":"o","fee_instruction":"fee","source_sequence":3,"side":"BUY",
+        "instrument":"BTCUSDT.BINANCE","notional":"9.00","charges":"1.00","rebates":"0.00",
+        "reservation":"r","terminal_fill":true,"before":Allocation::empty().record(2),
+        "after":{"schema_version":1,"quantity":"1","cost":"9.00","realized":"0.00",
+            "realized_exact":"0.00","version":1,"identity":"allocation","cycle":1},
+        "allocation_evidence":"b".repeat(64),"mark":"9","multiplier":"1"
+    });
+    let mut wrong = trade.clone();
+    wrong["payload"]["after"]["cost"] = json!("8.00");
+    let before = owner.state();
+    assert_eq!(
+        owner.apply(&wrong).unwrap_err().0,
+        "LEDGER_BUY_ALLOCATION_RELATION"
+    );
+    assert_eq!(owner.state(), before);
+    assert_eq!(owner.apply(&trade).unwrap().status, Status::Applied);
+    owner.apply(&command(4, false)).unwrap();
+    let booked = owner.state();
+    assert_eq!(booked["trades"]["trade"], json!(["c1", "o"]));
+    assert_eq!(
+        booked["allocation_owners"]["allocation"],
+        json!(["c1", "BTCUSDT.BINANCE", 1])
+    );
+    assert_eq!(owner.snapshot("c1").unwrap()["cash"], "990.00");
+    trade["command_id"] = json!("second-receipt");
+    check_receipt_only_redelivery(owner, trade);
+}
+
+#[test]
+fn finite_cash_future_terminal_redelivery_preserves_runtime_sequence() {
+    let (owner, mut release) = released_reservation();
+    release["command_id"] = json!("second-receipt");
+    release["runtime_sequence"] = json!(9);
+    check_receipt_only_redelivery(owner, release);
 }
 
 #[test]

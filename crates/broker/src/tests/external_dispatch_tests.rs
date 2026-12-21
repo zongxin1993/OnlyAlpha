@@ -367,6 +367,30 @@ fn spot_fee_acknowledgment_requires_the_applied_original_trade_receipt() {
     f.broker
         .acknowledge(&mut f.journal, &correct, trade.identity())
         .unwrap();
+    // 对账读回的同一笔应用允许报告 DUPLICATE，但不能改事务或负载。
+    let mut candidate = f.broker.state.clone();
+    let mut repeated = correct.application_receipt(&trade).unwrap().unwrap();
+    repeated.status = ApplicationStatus::Duplicate;
+    record_application(&mut candidate, repeated.clone()).unwrap();
+    for field in ["transaction", "payload_hash", "fingerprint"] {
+        let mut changed = repeated.record();
+        changed[field] = json!("d".repeat(64));
+        assert_eq!(
+            record_application(
+                &mut candidate,
+                ApplicationReceipt::decode(&changed).unwrap()
+            )
+            .unwrap_err()
+            .to_string(),
+            "BROKER_RECEIPT_RELATION"
+        );
+    }
+    check_spot_fee_application(
+        &candidate,
+        &fee,
+        &correct.application_receipt(&fee).unwrap().unwrap(),
+    )
+    .unwrap();
     let incorrect = Receipts {
         transaction: "unrelated",
     };

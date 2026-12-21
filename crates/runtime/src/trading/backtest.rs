@@ -6,6 +6,7 @@ use super::{
     task::{FactorCheckpointRecovery, check_scope},
 };
 use crate::{OnlyAlphaRuntime, ResearchPanel, RunConfiguration};
+use onlyalpha_domain::numeric::OnlyDecimal;
 use onlyalpha_domain::time::OnlyTimestamp;
 use onlyalpha_domain::value::OnlyQuantity;
 
@@ -15,11 +16,13 @@ pub use attribution::{
     VerifiedBacktestAttributionFee,
 };
 mod callback;
+mod completion;
 mod finite;
 pub use callback::{
     BacktestRequest, BoundCallbackBacktest, CallbackBacktestSummary, CallbackBacktestTask,
     CompletedCallbackBacktest, single_instrument_input_binding, verify_callback_backtest,
 };
+pub use completion::{CompletionError, PlaybackLimit, VerifiedCallbackCompletion};
 mod inputs;
 mod memory;
 mod memory_venue;
@@ -33,7 +36,7 @@ pub use inputs::{Inputs, MarketInput, OpeningInput, SingleInstrumentReplay, Sour
 pub use memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
 pub use memory_venue::MemoryBacktestVenue;
 pub(crate) use next_open::NextOpenModel;
-pub use next_open::NextOpenPolicy;
+pub use next_open::{BacktestFinishError, NextOpenPolicy};
 pub use onlyalpha_execution::Error;
 pub use perpetual::{PerpetualBacktestRequest, PerpetualBacktestTask};
 #[cfg(test)]
@@ -62,7 +65,10 @@ impl FillQuantum {
     ) -> Result<Self> {
         sha(policy)?;
         if configuration.record()["runtime_kind"] != "BACKTEST"
-            || configuration.record()["schema_version"] == 3
+            || matches!(
+                configuration.record()["schema_version"].as_u64(),
+                Some(3 | 5)
+            )
             || minimum_fill.value().is_zero()
         {
             return Err(err("FILL_QUANTUM"));
@@ -103,6 +109,35 @@ fn err(s: &str) -> Error {
 fn hash(v: &Value) -> String {
     onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(v))
 }
+
+fn text(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| err("FINITE_TEXT"))
+}
+
+fn amount(value: &Value) -> Result<OnlyDecimal> {
+    let text = text(value)?;
+    let (significand, exponent) = text.split_once('E').unwrap_or((text, "0"));
+    if text.len() > 64
+        || significand
+            .trim_start_matches('-')
+            .bytes()
+            .any(|byte| !byte.is_ascii_digit() && byte != b'.')
+        || !exponent
+            .parse::<i64>()
+            .is_ok_and(|n| (-64..64).contains(&n))
+    {
+        return Err(err("FINITE_AMOUNT"));
+    }
+    let amount: OnlyDecimal = boundary(text.parse())?;
+    if significand != text && amount.to_string() != text {
+        return Err(err("FINITE_AMOUNT"));
+    }
+    Ok(amount)
+}
+
 pub(super) fn virtual_input_fingerprint(
     snapshot: &str,
     content: &str,

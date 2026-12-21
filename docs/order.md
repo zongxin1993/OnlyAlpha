@@ -162,7 +162,7 @@ config, replays all commands into a candidate, requires every one APPLIED, compa
 Bad recovery leaves receiver unchanged. A coherent alternate history plus attacker-chosen expected digest is not authenticated.
 No business stores, projections, migration or real service upgrade are implied by this component checkpoint.
 
-Bounds: 64 orders, 4096 applied commands, 32KiB per command, 4MiB serialized journal budget, 64KiB per Snapshot and 16MiB checkpoint.
+通用 `Manager::new` 保留 64 单、4096 条已应用命令、4 MiB 日志和 16 MiB 检查点限制。有限现金下一开盘路径由配置 5 选择 `new_finite_cash`，终态订单退出活动集合，累计订单、命令和日志不占用新交易名额。原命令、别名、回执和终态保留在完整历史，按外部预期配置重放，原检查点 1 按命令原顺序编码。两条路径均核对 32 KiB 单命令、64 KiB 单快照和十进制边界。分段中的计数溢出、字节或分配错误终止计算。
 Decimal coefficients are bounded to1024 digits and scale -256..256 before arithmetic. Capacity failure precedes mutation; journal
 compaction is a future owning recovery design, not an automatic reset. Existing formal execution may not use this component until
 admission, durable transaction, retained-history and product gates are implemented.
