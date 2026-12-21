@@ -2,12 +2,15 @@
 
 import argparse
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from api import run
 
 
 def main() -> int:
     argparse.ArgumentParser(description=__doc__, allow_abbrev=False).parse_args()
-    print("HTTP/OpenAPI 未就绪，执行 0 项", file=sys.stderr)
-    return 3
+    return run()
 
 
 if __name__ == "__main__":

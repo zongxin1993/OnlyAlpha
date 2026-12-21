@@ -36,7 +36,7 @@ plugs/                                 market rules, brokers, data sources (Rust
 contracts/                             external JSON Schema and versioned plugin WIT
 examples/                              factor, strategy and backtest examples
 database/  deploy/                      SQL migrations and development database configuration
-test/                                  Backend functional tests by capability (phase one)
+tests/                                 Backend tests by entry point (api, mcp, issue, release) and shared support
 test-data/                             shared test reference data
 tests-data/                            planned Backend-only fixtures (phase one)
 scripts/                               library unit and Backend functional test entry points
@@ -53,7 +53,7 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 
 产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
 
-根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `test/cli/`，通过 `scripts/issue_tests.py --area cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
+根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `scripts/issue_tests.py --area cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
 
 ### Rust 库的内部目录与说明
 

@@ -16,7 +16,7 @@
 
 一期范围为同一完整 UTC 日的 Binance BTCUSDT 现货及 USD-M 线性永续从因子研究到回测。独立前端、SIM、LIVE 和自动寻优另行授权。服务、契约和业务闭环的完成状态以实际验证证据为准。
 
-Backend 功能测试放在根 `test/`，按被测功能划分子目录，正式对外 HTTP/OpenAPI 与 MCP 分别由 `scripts/api_tests.py` 和 `scripts/mcp_tests.py` 验证。已知问题、断线恢复、接管及必要对照由 `scripts/issue_tests.py` 按需执行，升级与兼容性由 `scripts/release_tests.py` 显式选择。Backend 专用夹具放在 `tests-data/`，共享参考数据复用 `test-data/`。在目标平台上执行验收构建和测试，数据库场景复用现有 Mac Docker 数据库服务的隔离测试库。库单元测试继续由 `scripts/unit_tests.py` 运行。验证约束见 [工程指南](../../AGENTS.md#4-测试与验收)。
+Backend 功能测试放在根 `tests/`，按入口职责划分子目录，正式对外 HTTP/OpenAPI 与 MCP 分别由 `scripts/api_tests.py` 和 `scripts/mcp_tests.py` 验证。已知问题、断线恢复、接管及必要对照由 `scripts/issue_tests.py` 按需执行，升级与兼容性由 `scripts/release_tests.py` 显式选择。Backend 专用夹具放在 `tests-data/`，共享参考数据复用 `test-data/`。在目标平台上执行验收构建和测试，数据库场景复用现有 Mac Docker 数据库服务的隔离测试库。`crates/` 库单元测试由 `scripts/unit_tests.py` 运行。验证约束见 [工程指南](../../AGENTS.md#4-测试与验收)。
 
 一期部署与验收按 [ADR 0159](0159-linux-container-deployment-and-verification.md) 执行。Mac 仅作无凭据快速反馈与外层监督。开发 Compose 只提供 PostgreSQL 和 ClickHouse。构建使用冻结只读源码、固定 Linux 工具和原锁文件。新工作须满足 [ADR 0117](0117-immutable-distribution-runtime-generation-and-new-work-activation.md#本机构建与实际加载证明) 的静态 ELF、批准基线、原安装和实际加载证明。
 

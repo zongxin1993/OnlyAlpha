@@ -4,11 +4,13 @@
 
 ## 日常开发
 
+五个 `scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。单测入口仅选择 `crates/` 下的 Rust 库。其余四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。每个用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
+
 五个测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。每轮开发验证和 CI 独立调用前三项，分别报告结果，全库只执行一次。示例中的 `python3` 使用 Python 3.11 或更新版本。Mac 系统自带的 Python 3.9 无法加载 Backend 执行模块。
 
 | 命令 | 检查内容 | 运行时机 |
 | --- | --- | --- |
-| `python3 scripts/unit_tests.py` | Rust 库单测，含回测、Research、行情与插件各自的组件行为 | 每轮 |
+| `python3 scripts/unit_tests.py` | `crates/` 库单测，含回测、Research 和行情计算 | 每轮 |
 | `python3 scripts/api_tests.py` | 正式 HTTP 路由、请求、状态码、权限、响应体与实际导出的 OpenAPI | 每轮 |
 | `python3 scripts/mcp_tests.py` | 正式 MCP 传输、会话、发现、授权、工具调用、返回与拒绝 | 每轮 |
 | `python3 scripts/issue_tests.py --list` | 只列出已知问题、故障恢复、必要对照和诊断选择 | 按问题显式选用 |
@@ -20,7 +22,7 @@
 
 ### 局部调试与问题回归
 
-`issue_tests.py` 和 `release_tests.py` 无参均拒绝执行。两者复用[内部执行模块](../scripts/_backend_checks.py)。引用[上游案例](superpowers/plans/2026-12-12-backend-stage-3-3-worker-upstream.md)时说明触发条件、旧行为、正确预期、回归名称和依赖。仅把适用于本工程的风险转为可复现用例。例如 [LEAN #10091](https://github.com/QuantConnect/Lean/issues/10091) 报告启动失败后剩余作业丢失，使用 `storage-takeover` 的 `process-faults` 组核对原队列和后续作业。
+`issue_tests.py` 和 `release_tests.py` 无参均拒绝执行。两者复用[内部执行模块](../tests/support/_backend_checks.py)。引用[上游案例](superpowers/plans/2026-12-12-backend-stage-3-3-worker-upstream.md)时说明触发条件、旧行为、正确预期、回归名称和依赖。仅把适用于本工程的风险转为可复现用例。例如 [LEAN #10091](https://github.com/QuantConnect/Lean/issues/10091) 报告启动失败后剩余作业丢失，使用 `storage-takeover` 的 `process-faults` 组核对原队列和后续作业。
 
 先说明保护的事实、故障边界和正反例。将适用的上游 issue 转为最小回归。跨段、跨帧和计量溢出优先用真实小件、独立字节预期和受控计量起值验证。性能目标、样本大小与累计历史不决定交易准入。保留授权、协议安全、完整独立复演和恢复要求。
 
@@ -54,20 +56,20 @@ env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/i
 python3 scripts/unit_tests.py
 ```
 
-脚本从 Cargo 工作区选取 `crates/` 和 `plugs/` 下的 Rust 库，只运行 Cargo `--lib` 测试目标。测试由库内 Rust 模块挂载，无需启动应用或数据库。Cargo 集成目标、文档测试及默认忽略的测试仍由各自的专项入口运行。
+脚本从 Cargo 工作区选取 `crates/` 下的 Rust 库，只运行 Cargo `--lib` 测试目标。测试由库内 Rust 模块挂载，无需启动应用或数据库。Cargo 集成目标、文档测试及默认忽略的测试仍由各自的专项入口运行。
 [持续 CI](../.github/workflows/quality.yml) 单独运行全库，两个协议分别报告，不触发故障回归或发版检查。
 原 Gateway v1 协议及其验证入口已按 [ADR 0153](adr/0153-retire-gateway-v1.md)清退。现行插件契约以版本化 WIT 为准。
 Mac 原生快测按影响选择库与具名黄金项，不触发 Docker。正式单测执行 `python3 scripts/unit_tests.py --linux`，保留依赖方向检查和 Cargo 的库目标。记录实际执行平台。
 
-两平台都逐库核对 Cargo 工件、完整用例、忽略清单、实际执行和唯一汇总。全库中，[登记表](../scripts/unit_tests.py)列出的 14 个 wasm32 专用入口在原生清单和忽略清单均空且没有必需项时，仍执行原目标并检查成功退出和全零汇总，单列“仅构建，原生用例 0”。组件增加原生逻辑时移出登记表。真实用例逐项核验，构建数量不计入测试数，也不能抵扣 WIT 与真实宿主检查。单包、单例、黄金组及整个批次均须有实际执行。
+两平台都逐库核对 Cargo 工件、完整用例、忽略清单、实际执行和唯一汇总。[组件登记表](../tests/support/libraries.py)继续核对插件入口的包、路径和目标身份，插件不参与库单测构建与执行。单包、单例、黄金组及整个批次均须有实际执行。
 
-`--package` 只接收工作区内可测库的完整 Cargo 包名。保留全工作区依赖方向检查和所选包的必需项校验。默认运行该包全部未忽略的单元测试，列出忽略数。`--case` 必须与包名同用，按发现的完整名称精确匹配一个未忽略用例。未命中、零执行、必需项遗漏或忽略均失败。定向选择不能与 `--trading-golden`、`--backtest-input` 或 `--linux` 混用。无参数和 CI 仍运行全库。
+`--package` 只接收 `crates/` 内可测库的完整 Cargo 包名。保留全工作区依赖方向检查和所选包的必需项校验。默认运行该包全部未忽略的单元测试，列出忽略数。`--case` 必须与包名同用，按发现的完整名称精确匹配一个未忽略用例。未命中、零执行、必需项遗漏或忽略均失败。定向选择不能与 `--trading-golden`、`--backtest-input` 或 `--linux` 混用。无参数和 CI 仍运行全库。
 
 ### Mac 本机验证的资源保护
 
 本节及下文的资源就绪、停派与编译树要求仅适用于原资源、性能和故障注入专项。按 [§24.11](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2411-按二进制验收-worker)，普通编译、Worker 及数据库功能验证均不以专项、全机 Swap、外层监督或全局双锁为前置。只对共享输出或测试空间互斥。
 
-持有开发验证锁与生命周期锁的外层进程通过 [内部执行模块](../scripts/_backend_checks.py)的 `supervised_local` 监督独立的本机命令。该函数只管理无业务写入的进程组。监控每秒读取一次系统压力、已用 Swap 和实际换入换出页数，启动前至少观察 5 秒，派发与退出各补一次。进程组绑定前禁止执行。原始输出和资源时间线分别保存在源码外。监控异常、失联、压力危急或未知、命令组未回收均停止验证。
+持有开发验证锁与生命周期锁的外层进程通过 [内部执行模块](../tests/support/_backend_checks.py)的 `supervised_local` 监督独立的本机命令。该函数只管理无业务写入的进程组。监控每秒读取一次系统压力、已用 Swap 和实际换入换出页数，启动前至少观察 5 秒，派发与退出各补一次。进程组绑定前禁止执行。原始输出和资源时间线分别保存在源码外。监控异常、失联、压力危急或未知、命令组未回收均停止验证。
 
 5 秒窗口内 Swap 净增达到 64 MiB、换入换出合计达到平均 32 MiB/s，或相邻样本、同一秒定时区间内累计换页达到 128 MiB 时停止。补样不清零累计量。压力为 2 且上述条件均正常时允许功能验证。独立编译在正常时最多两个作业，警告下新命令只开一个。性能对比从开始采样至收尾须持续为 1。功能验证固定一个编译作业，入口把 `RUST_TEST_THREADS=1` 转为一次显式的 `--test-threads=1`，用例内部竞争和并发仍按原设计执行。未受控预检默认四线程。
 
@@ -83,9 +85,9 @@ Linux 资源专项保留同一宿主双锁和停验线。先核实容器及虚�
 
 - `python3 scripts/issue_tests.py --linux-check metadata` 从容器内执行固定的 Cargo 元数据命令。标准输出保留 JSON 原文，诊断和证据目录写入标准错误。
 - `python3.12 scripts/issue_tests.py --area spot-dependencies --linux` 要求宿主 Python 3.11 以上的 `tomllib`。按锁文件核对本地包、索引和归档，只读挂载本次筛选的缓存，不带入 Cargo 登录或配置。在固定 Linux ARM64 工具链上用 `cargo tree --locked --offline` 解析回测示例，逐项查验来源和版本，并比对完整输出摘要。工具链或依赖变化后须复核原文差异。依赖解析不证明编译、WASM 工具齐备或回测通过。
-- `python3 scripts/issue_tests.py --area worker-local --group claim-schedule --linux` 用固定 rustc 直接构建[调度专项](../test/storage/claim_schedule.rs)，按全名发现并串行执行两例。检查首次认领后两个槽的续租顺序、普通控制位置和超期停派。该专项只使用标准库和实际调度模块，不抵扣原 storage、五项调度与能力检查、真实认领或退出验收。
+- `python3 scripts/issue_tests.py --area worker-local --group claim-schedule --linux` 用固定 rustc 直接构建[调度专项](../tests/support/storage/claim_schedule.rs)，按全名发现并串行执行两例。检查首次认领后两个槽的续租顺序、普通控制位置和超期停派。该专项只使用标准库和实际调度模块，不抵扣原 storage、五项调度与能力检查、真实认领或退出验收。
 - `python3 scripts/issue_tests.py --area worker-local --group memory-readiness --linux` 只在负责人另行明确授权后手动发起一次，固定次序，不支持单例、附加参数、默认执行或环境开关。按[独立内存就绪检查](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2444-独立的无凭据-linux-内存就绪检查)核对原批次和未决对象。未能排除占用、关联或残留时停下。原 38 项、S5 和后续验收均不会随之启动。
-  - 外层先核对授权原文和旧件，独占建立源码外的 `/private/tmp/oa33-memory-readiness-<有效 UID>`（0700），仅放同属主、单硬链接的普通文件 `manual.request`（0600，至多 16 KiB）。登记使用 Python `json.dumps(..., sort_keys=True, ensure_ascii=False)` 的 UTF-8 字节加单个换行。按[内部执行模块](../scripts/_backend_checks.py)的 `readiness_binding` 核对用途、完整命令、工作树、冻结源摘要、获批计划和清单摘要、镜像、工具链、挂载源与 Compose。追加不同的 `authorization` 和 `batch`（分别关联本次人工授权和全新批次的 UUID4 小写 32 位十六进制）、从留存原件复核的 `prior`（全部原验证容器完整 ID）、`pids`（原宿主进程和进程组号，正整数）和 `databases`（按固定两库顺序的身份、健康及启动记录原字节 SHA-256）。两个列表必须非空、去重、升序。禁止在登记中放凭据。登记用于核对一次操作，不能代替负责人的明确授权。
+  - 外层先核对授权原文和旧件，独占建立源码外的 `/private/tmp/oa33-memory-readiness-<有效 UID>`（0700），仅放同属主、单硬链接的普通文件 `manual.request`（0600，至多 16 KiB）。登记使用 Python `json.dumps(..., sort_keys=True, ensure_ascii=False)` 的 UTF-8 字节加单个换行。按[内部执行模块](../tests/support/_backend_checks.py)的 `readiness_binding` 核对用途、完整命令、工作树、冻结源摘要、获批计划和清单摘要、镜像、工具链、挂载源与 Compose。追加不同的 `authorization` 和 `batch`（分别关联本次人工授权和全新批次的 UUID4 小写 32 位十六进制）、从留存原件复核的 `prior`（全部原验证容器完整 ID）、`pids`（原宿主进程和进程组号，正整数）和 `databases`（按固定两库顺序的身份、健康及启动记录原字节 SHA-256）。两个列表必须非空、去重、升序。禁止在登记中放凭据。登记用于核对一次操作，不能代替负责人的明确授权。
   - 在工作树根目录用严格无凭据环境发起。入口自行取得双锁，外层不重复加锁。外层独立保留原命令、时间、两路原文和退出码。入口先独占创建 `consumed`，再核对登记、环境和双锁，证据保留在 `consumed/<batch>`。发起即计次，缺登记、争用、预检失败、超时或未知都停止。禁止删除登记重试或沿用旧批次。实际失败时按原始记录列出未执行点和未决收尾。
   - 先做至少 5 秒的宿主采样。按单作业功能核验和原资源保护执行，60 秒含收尾。只使用原 `bootstrap` 配置的一台临时断网容器，内存及内存加交换均为 640 MiB。双库检查限创建前和原对象退出后各一对，正常共 4 次统计 GET 和 4 次引擎身份 GET，每对严格小于 2 秒。容器内只读两组内存原文，中间只核对一次源文件和工具摘要。不得编译、接库、执行样本或领取工作。两次读数须来自同一容器，VM 总量与引擎一致。保留原件、起止、间隔、分项及可见回收计数。只允许一次 `start` 和随后同一对象的 `closed`。原回显、退出、独立仲裁与观察、双锁、来源、宿主末次采样全通过才判就绪。
   - VM 可用量不高于 640 MiB、连续两点不高于 1,280 MiB 或原保护条件触发时立即停派，仅做必要收尾。首点告警后第二点高于 1,280 MiB 可恢复。仅末点告警按“告警，暂不就绪”非零退出，不补第三点。退出 0 只表示本次完整链路和余量通过。保留临时对象待核实无引用并结案后定向释放。原专项仍须新授权、从头采样并独立计时及裁决。
@@ -98,8 +100,8 @@ Linux 资源专项保留同一宿主双锁和停验线。先核实容器及虚�
   - 看护在释放、原 wait、双路空 EOF 和清点后记录 `gXY <rustc> <ld>`。独立观察者在原标记关闭后记录 `clear <看护身份> <标记> XY`。X、Y 分别为各自对 rustc 和 ld 实读的错误号，两侧可不同。零创建只用 `-` 替代 XY，禁止 g 行。看护再用 `sZ <观察者>` 记录对观察者的实读。失败按来源、阶段、角色和错误号分列，不用后续清理覆盖首因。
   - 两路输出首字节即通知停派，分别保留前 4,096 字节并继续排空至 EOF，各自的标准 Base64 最多 5,464 字节。其余字段合计上限 5,456 字节。只有编译树的内存事件改用带填充的标准 Base64，每条原文至多 512 字节，编码至多 684 字节，整行计入其余字段。严格解码并逐字节回编码，沿用原内存判据。四条有效采样合计至多 3,046 字节，在场记录至多 767 字节，正常、零创建、在途拒绝三种路径的元数据上界分别为 4,060、1,676、4,081 字节。按四条最大异常采样、并发首因和收尾错误、控制及监督超期合计，保守上界为 4,951 字节。日志写入不得阻塞撤销与排空。
   - 只有正常例能读工件。先核实独立观察原句柄正常退出、两路原文到 sZ 及 clear 的阶段、身份、wait 和双 EOF，再隔离读回。退出时复核原前缀、原 D、R 及独立容器终态。两路记录各限 16 KiB。接收前、每次返回及最终返回均检查原件身份与字节。终点接收的两份声明各带两路 ASCII 原文和换行，接收进程逐项复核长度、摘要、角色、顺序和实际分支。含转义及其余字段的整包保守上界为 15,132 字节，限额仍为 32 KiB。拒绝重复键、旧格式、错绑、额外行、异常诊断及非空编译输出。
-  - [看护](../test/storage/control/stop_watch.rs)与只读观察者各自识别原进程、组和符号管道，宿主复核后才可触发在途故障。原 rustc 的 wait、两路 EOF、独立清点和原退出分别取证。首例另核对在场早报与四项接收反例，封存唯一诊断 ELF，禁止运行、分发或用作引导件。预定拒绝须逐例结案。末例保留原对象和退出 125，单凭退出码不能认定通过。实际异常优先停批，未决时保留原 ID、首因和未执行项，禁止重连、接管或重建。
-- `python3 scripts/issue_tests.py --area worker-local --group stop-channel --linux` 只接受这组固定参数。先核对实时双锁与采样、离线控制帧和保护条件，再用固定 rustc 单次编译[标准库看护](../test/storage/control/stop_watch.rs)。引导只读挂载冻结树内的单个源文件。编译后核对原进程表、唯一 ELF 与读回，再把本批产物只读交给独立样本容器。上次失败的引导件不得重用。
+  - [看护](../tests/support/storage/control/stop_watch.rs)与只读观察者各自识别原进程、组和符号管道，宿主复核后才可触发在途故障。原 rustc 的 wait、两路 EOF、独立清点和原退出分别取证。首例另核对在场早报与四项接收反例，封存唯一诊断 ELF，禁止运行、分发或用作引导件。预定拒绝须逐例结案。末例保留原对象和退出 125，单凭退出码不能认定通过。实际异常优先停批，未决时保留原 ID、首因和未执行项，禁止重连、接管或重建。
+- `python3 scripts/issue_tests.py --area worker-local --group stop-channel --linux` 只接受这组固定参数。先核对实时双锁与采样、离线控制帧和保护条件，再用固定 rustc 单次编译[标准库看护](../tests/support/storage/control/stop_watch.rs)。引导只读挂载冻结树内的单个源文件。编译后核对原进程表、唯一 ELF 与读回，再把本批产物只读交给独立样本容器。上次失败的引导件不得重用。
 
   持锁端按原操作逐次仲裁，容器内看护只能启动同一程序的无业务管道样本。控制输入输出与原样本分离。前一个心跳未确认时不预发新帧，等待不改变原 2 秒截止时间。失联、错误响应或超期锁停，原父进程关闭输入、排空输出并等待原子进程，另核原容器的退出与回收。按原件分别核对预期拒绝、正常收尾和未决状态。小样本不能抵扣完整停验、进程树、长编译或 Worker 接管。
 
@@ -138,12 +140,12 @@ Linux 资源专项保留同一宿主双锁和停验线。先核实容器及虚�
 
 #### Linux Cargo 长编译的离线核算
 
-[§24.4.9](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2449-linux-cargo-长编译的资源预算与受控退出) 与 [§24.4.10](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#24410-linux-定向中断独立观察与首次测量预算) 的专项预算和保护机制继续适用。[§24.4.13](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#24413-单进程-pidfd-看护回收与独立观察的实施方案) 第一阶段与 [§24.4.14](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#24414-linux-独立观察接线与第七例裁决) 只核对静态原文和内存合成事件。[内部执行模块](../scripts/_backend_checks.py)的 `check_cargo_examples` 分别核对普通构建的拒绝条件、Worker 用例与工件选择、长编译专项八项缺口和完整根包禁用第七例。小目标没有命令行入口。
+[§24.4.9](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2449-linux-cargo-长编译的资源预算与受控退出) 与 [§24.4.10](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#24410-linux-定向中断独立观察与首次测量预算) 的专项预算和保护机制继续适用。[§24.4.13](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#24413-单进程-pidfd-看护回收与独立观察的实施方案) 第一阶段与 [§24.4.14](superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#24414-linux-独立观察接线与第七例裁决) 只核对静态原文和内存合成事件。[离线场景调度](../tests/issue/offline.py)的 `check_cargo_examples` 分别核对普通构建的拒绝条件、Worker 用例与工件选择、长编译专项八项缺口和完整根包禁用第七例。小目标没有命令行入口。
 
 在仓库根目录用 Python 3.11 及以上版本调用现有函数，可核对两种用途的输入、预算、请求竞争、回收和观察记录。
 
 ```console
-python3 -IB -c 'import sys; sys.path.insert(0, "scripts"); import _backend_checks as f; f.check_cargo_examples()'
+python3 -IB -c 'import sys; sys.path.insert(0, "tests"); from issue.offline import check_cargo_examples; check_cargo_examples()'
 ```
 
 本次离线核对使用 `/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12`，实测版本为 Python 3.12.16，`stat` 显示为 `zongxin:staff` 所有的可执行普通文件。该解释器只用于静态和纯内存核对，不是实机长编译已独立核准的 Python 3.11 以上工具及原件基线，不能代替工具摘要、闭包或真实平台证据。
@@ -231,7 +233,7 @@ Linux 库单测的准备时间包括冻结源码、校验并展开依赖。元�
 
 Rust 库的 Cargo 集成目标属于功能测试，性能基准归所属库的 `benches/`。Backend 一期第 2 步仅恢复 Binance 数据插件的 `backtest-input-evidence` 集成目标。
 
-一期 Backend 功能测试放在根 `test/`。按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 选择目标。正式功能命令均须加 `--linux`，以下其余场景仅列选择参数时同样适用。Mac 不运行包含签名或父约束的完整 CLI。可直接在 Linux 执行，Mac 由外层适配器提供 Linux 环境。运行成品无需工具链或 Docker。若入口、工件或角色缺失，停在该步骤，不回退或计作通过。
+一期 Backend 功能测试放在根 `tests/`。按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 选择目标。正式功能命令均须加 `--linux`，以下其余场景仅列选择参数时同样适用。Mac 不运行包含签名或父约束的完整 CLI。可直接在 Linux 执行，Mac 由外层适配器提供 Linux 环境。运行成品无需工具链或 Docker。若入口、工件或角色缺失，停在该步骤，不回退或计作通过。
 
 ```bash
 python3 scripts/issue_tests.py --area cli --linux
@@ -251,7 +253,7 @@ python3 scripts/issue_tests.py --area cli --linux
 
 在 Mac 工作树直接执行 `python3 scripts/issue_tests.py --area preflight-local`。不传登录、配对、业务输入或额外选择参数。入口锁定构建一个预检目标，核对完整的 19 项和忽略列表，单线程精确执行缺少 PostgreSQL 配置与拒绝非测试库两项。内层必须在连接前返回预期错误，外层核对两项通过、17 项未执行。只记录局部结果。完整预检失败时不会自动改跑局部检查。
 
-两项局部用例还分别检查 [PostgreSQL 与 ClickHouse 不可达时的命令装配](../test/preflight/unreachable.rs)。仅在本例持有的临时回环监听上取地址，用合成标记逐项核对字段、角色、参数和端口。访问故障侧配置、错端、漏项、额外输入或标记残留均失败。合成命令不启动、不发送请求。原两次配置错误检查仍调用真实子进程，核对退出码 101 和精确错误。局部结果不证明系统隔离、真实连接或驱动超时。
+两项局部用例还分别检查 [PostgreSQL 与 ClickHouse 不可达时的命令装配](../tests/support/preflight/unreachable.rs)。仅在本例持有的临时回环监听上取地址，用合成标记逐项核对字段、角色、参数和端口。访问故障侧配置、错端、漏项、额外输入或标记残留均失败。合成命令不启动、不发送请求。原两次配置错误检查仍调用真实子进程，核对退出码 101 和精确错误。局部结果不证明系统隔离、真实连接或驱动超时。
 
 Linux 无库验证离线运行，限定本例只读输入，不接开发库或配对。各平台保留适用的回环和管道断言。
 
@@ -328,11 +330,11 @@ docker compose -p onlyalpha-dev --env-file "$HOME/.config/onlyalpha/dev-33/contr
 
 [在线取消](../src/worker/control/cancellation.rs)排空时按原请求标识答复。尚未开始的请求返回 `UNAVAILABLE`。已经交给写会话、在取得答复前被控制时限中断的请求返回 `OUTCOME_UNKNOWN`，须按原命令查证，禁止重发。已取得答复的请求只答复一次。无库控制组覆盖这三种状态，提交事实仍须由实库查证。
 
-[控制帧检查](../test/storage/worker/diagnostics.rs)逐帧限时，含换行最多 2,048 字节。原队列观察与交互控制分别保留 64 KiB、512 KiB 总上限。读取达到上限不能认作 EOF。逐次认领核对就绪帧中的 Worker 和 Generation，再核对启动、派发、回收和收尾的身份与先后顺序。普通映像最多同时在管两个 Attempt，带槽号的诊断映像还要核对原槽收尾后才复用。监督未决时允许回收迟到的原进程及另一有效槽续租，禁止继续认领或向未决槽派发。Worker 成功退出时不得遗留未收尾的认领。中断时保留未决状态，按原操作另行查证。
+[控制帧检查](../tests/support/storage/worker/diagnostics.rs)逐帧限时，含换行最多 2,048 字节。原队列观察与交互控制分别保留 64 KiB、512 KiB 总上限。读取达到上限不能认作 EOF。逐次认领核对就绪帧中的 Worker 和 Generation，再核对启动、派发、回收和收尾的身份与先后顺序。普通映像最多同时在管两个 Attempt，带槽号的诊断映像还要核对原槽收尾后才复用。监督未决时允许回收迟到的原进程及另一有效槽续租，禁止继续认领或向未决槽派发。Worker 成功退出时不得遗留未收尾的认领。中断时保留未决状态，按原操作另行查证。
 
 Mac 控制组还直接核对末帧复核结果与退出状态的组合、V2 请求分项与求和溢出、完成正文跨帧、错序、改写和伪造长度。这里只验证判定逻辑。真实进程的原帧、EOF、独立复算和现货经济结果仍由末帧组与探针组分别验证。
 
-两个单作业认领故障从启动到 EOF 只能看到一次 `worker_ready`，进程应以 1 退出。输出关闭后仍须在 30 秒内通过原句柄确认退出，期间转发任务继续运行。[转发端](../test/storage/attempt/wire.rs)按独立固定的摘要核对[生产认领语句](../src/storage/postgres/attempt/claim_sql.rs)，在同一连接逐项核对参数、执行、单行插入和提交。无库反例用空输出和仍在等待输入的子进程验证提前 EOF，配对验收须再核实原写会话撤销和真实 Worker 进程。提交前断开时原作业保持排队，服务端提交后丢回执时原作业仅新增一次匹配的 ACTIVE。研究和现货均须核实错身份失权及锁后的到期边界。
+两个单作业认领故障从启动到 EOF 只能看到一次 `worker_ready`，进程应以 1 退出。输出关闭后仍须在 30 秒内通过原句柄确认退出，期间转发任务继续运行。[转发端](../tests/support/storage/attempt/wire.rs)按独立固定的摘要核对[生产认领语句](../src/storage/postgres/attempt/claim_sql.rs)，在同一连接逐项核对参数、执行、单行插入和提交。无库反例用空输出和仍在等待输入的子进程验证提前 EOF，配对验收须再核实原写会话撤销和真实 Worker 进程。提交前断开时原作业保持排队，服务端提交后丢回执时原作业仅新增一次匹配的 ACTIVE。研究和现货均须核实错身份失权及锁后的到期边界。
 
 原租约仍有效、映像代次不符、三次丢回执后耗尽尝试或原取消恢复时，单作业无交互对照只接受同一 Worker 和预期代次的 `worker_ready`、`idle` 两帧。耗尽时还须从数据库逐条核实三次认领和三次过期。每个接管用例正常结束前确认写会话已退出、显式释放观察锁并等待观察连接任务结束。下一例仍独立核实服务端状态。
 
@@ -340,7 +342,7 @@ Mac 控制组还直接核对末帧复核结果与退出状态的组合、V2 请�
 
 #### Linux Worker 局部验证
 
-在 [CLI 看护用例](../test/cli/main.rs)中分别核验研究计算、回测验证和回测计算。以活进程、原句柄和 `/proc` 实际映像核对预期程序、另一份测试程序和预期程序，依次相符、不符、相符。无法读取不得据此断言不符。保留握手、父死、暂停恢复与回收等原断言。正式准入还须核实独立基线、原父子实物和权限。
+在 [CLI 看护用例](../tests/issue/test_cli_parent_watch.rs)中分别核验研究计算、回测验证和回测计算。以活进程、原句柄和 `/proc` 实际映像核对预期程序、另一份测试程序和预期程序，依次相符、不符、相符。无法读取不得据此断言不符。保留握手、父死、暂停恢复与回收等原断言。正式准入还须核实独立基线、原父子实物和权限。
 
 Linux 子进程握手前核实父进程、空环境、工作目录、输入输出管道和指向 `/dev/null` 的标准错误，拒绝多余描述符。核对父死信号注册前后父进程一致，保持输入端打开验证父死，不以请求 EOF 代替。额外高编号句柄、错误目录、早退、错误帧和回收未决必须单独验证。
 
@@ -366,7 +368,7 @@ Mac 提供 Linux 环境时，将上表输入按相对路径放在 `~/.config/onl
 
 后两组仅显式选择，亦可逐个指定对应的完整 `--case`。各平台按单测试线程运行，使用共享构建输出时互斥。不得混选或传入其他变量、额外继承描述符。每条阶段记录绑定本次原生进程与全名。创建、回收、汇合逐项核对子进程与槽位。原进程已退出而管道另有写端、或复核尚未结束时，仍不得释放槽位。缺项、重复、错序、非零退出和任何业务回执均失败。无库通过后仍须在配对环境核验队列零增量。
 
-也可用 `--case worker::expired_slots_and_late_receipts_stop_the_writer` 这样的[完整名称](../scripts/_backend_checks.py)单跑一项。每项仅收到所需输入，无选择器时需要两种原件。整日实际计算耗时另用[现货性能目标](../examples/backtest/README.md#整日现货性能测量)测量。
+也可用 `--case worker::expired_slots_and_late_receipts_stop_the_writer` 这样的[完整名称](../tests/support/_backend_checks.py)单跑一项。每项仅收到所需输入，无选择器时需要两种原件。整日实际计算耗时另用[现货性能目标](../examples/backtest/README.md#整日现货性能测量)测量。
 
 停验专项只接受 `--area worker-local --case control::memory_stop_prevents_restart --linux`。由持有验证锁和生命周期锁的宿主监督入口在冻结源码上以单作业、单测试线程、无凭据环境执行。该项独立于上表五项和业务组。测试通过私有 Unix 套接字核对原进程、批次和工件，使用一次性派发许可，比较系统退出通知、原句柄回收记录及精确用例结果。故障覆盖错绑、许可送达后启动前撤销、前端提前退出、断管、心跳失联、暂停、拒停后迟退、重放、重连、迟到许可和收尾日志失败。故障注入使用受控子进程，不能证明真实 Worker 的在途事务、排空或接管。
 
@@ -444,7 +446,7 @@ Linux 原生 `storage` 目标可先核对这五项生命周期和两项末帧的
 
 两项续租分别核实一份 RESEARCH 回执、原 Attempt 和接管 Attempt、一次真实租约等待、一次接管后续租和一次在线取消。锁后跨期只在原写会话撤销后运行共用取锁与资格检查，不授予测试程序续租权。锁超时由真实 Worker 发起。每例核对原心跳、到期时刻、修订和围栏值，并检查未发布。进程用例将认领、实际创建、生命周期、回收、候选复核、宿主就绪和退出分别计数。未决、确定未创建、已退出和已回收分别记录。
 
-三项现货拒绝专项各用一份真实 BACKTEST 回执。选用 2026 年 12 月 1 日 UTC 15:53 至 16:05 的 12 根官方分钟线，结束时刻不含在内。核对[该窗口的独立摘要](../test/storage/market_rule_fixture.rs)、原修订、规则和 12 份行情身份。有效目标量 `0.00001` 通过准备，执行时首开盘价 `60844.09` 计入滑点后，基准名义额 `0.60856258818` 低于 `NOTIONAL` 下限 5。整日重算及接管仍使用 1,440 根。
+三项现货拒绝专项各用一份真实 BACKTEST 回执。选用 2026 年 12 月 1 日 UTC 15:53 至 16:05 的 12 根官方分钟线，结束时刻不含在内。核对[该窗口的独立摘要](../tests/support/storage/market_rule_fixture.rs)、原修订、规则和 12 份行情身份。有效目标量 `0.00001` 通过准备，执行时首开盘价 `60844.09` 计入滑点后，基准名义额 `0.60856258818` 低于 `NOTIONAL` 下限 5。整日重算及接管仍使用 1,440 根。
 
 原管道派发完成后，只在下一次调度前观察同一 PID 的完整拒绝帧和原请求摘要。从放开派发 COMMIT 前开始计时，输入和取证共用 5 秒上限。窗口不足、未恢复宿主或未收到完整帧均判取证失败。原样回送的对照必须经 Worker 复算为 `FINISH` 阶段的 `SPOT_SIMULATION_NOTIONAL`。矛盾例只将此码改成另一有效值 `SPOT_SIMULATION_MIN_NOTIONAL`，原 Worker 必须报 `Protocol`。两例各核对一次认领、回收、退出码 1，重启前后各重开一次终态。
 
@@ -462,7 +464,7 @@ Linux 原生 `storage` 目标可先核对这五项生命周期和两项末帧的
 
 #### 配对隔离与完整验证
 
-开发者在本机显式调用 [内部执行模块](../scripts/_backend_checks.py) 的 `prepare_native_candidates` 准备离线候选。外层在备齐未启用测试空间的配置、登录、签发登记和规则后，调用 `prepare_development_handoff(lane, batch, purpose, scope=...)`。默认件省略 scope，两个诊断用途必须由受控分配提供编译前固定的原范围。该步骤使用原生命周期锁和空间互斥，重核构建和实际端点、配对归属、启用的签发登记，独占写入四份只读交接并重开核对。首次公布前按明确的批号准备。向已分配批次增加用途时，先在同级 `.<用途>.preparing` 目录准备，配置中的路径指向最终用途。完成全部核对后再由管理方在原互斥下移入不存在的目标目录。出现中断、冲突或已有目标时保留现场。构建、发现和运行用例不补写交接。准备反例在 `check_cargo_examples()` 中单独验证，不抵扣实库结果。
+开发者在本机显式调用 [内部执行模块](../tests/support/_backend_checks.py) 的 `prepare_native_candidates` 准备离线候选。外层在备齐未启用测试空间的配置、登录、签发登记和规则后，调用 `prepare_development_handoff(lane, batch, purpose, scope=...)`。默认件省略 scope，两个诊断用途必须由受控分配提供编译前固定的原范围。该步骤使用原生命周期锁和空间互斥，重核构建和实际端点、配对归属、启用的签发登记，独占写入四份只读交接并重开核对。首次公布前按明确的批号准备。向已分配批次增加用途时，先在同级 `.<用途>.preparing` 目录准备，配置中的路径指向最终用途。完成全部核对后再由管理方在原互斥下移入不存在的目标目录。出现中断、冲突或已有目标时保留现场。构建、发现和运行用例不补写交接。准备反例在 `check_cargo_examples()` 中单独验证，不抵扣实库结果。
 
 同次执行中，每个配对的每个映像只需运行一次离线加载描述和双探针。只在该配对内存中保留完整核验成功的结果，换配对、换用途或重新执行时重新核验。每次仍核对源码、提交、工具镜像、锁文件、构建闭包、四件实物摘要、只读交接、作用域和 Generation。交接原文须与 Rust 的规范单行编码逐字节相同。读取描述期间换件、同名替换、同字节换文件或绑定改变时停止使用该配对。实际进程加载、角色授权、数据库状态、心跳、队列历史和独立复演都按原用例执行。
 
@@ -474,7 +476,7 @@ Linux 原生 `storage` 目标可先核对这五项生命周期和两项末帧的
 
 故障专项只接受一个全名或一个组，禁止与 `--extend-history` 混用。单选 `limit` 或 `mismatch` 对应的全名时，在同次运行先执行默认对照。若对照失败，停止依赖项。仅 `process-faults` 和 `completion-faults` 按上表切换空间，写入前须唯一确认同批所有配对和[诊断映像作用域](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#隔离诊断映像)。默认 `admission` 仅供参考。每组独立加载配置，核实实际目录及主体、独占使用权、Linux 调度五项、参考与当前空间各 19 项预检、V2、空闲及工件，收尾后再切换。逐库延续原历史，按预分配命令逐笔核对新增 Run 和消费，遇到已消费、陌生待办、历史变化或身份漂移立即停止。仅槽位复用和两项诊断预算拒绝使用各自的诊断 A/B，其 `storage` 与市场 WASM 须与参考组字节一致。其余用例四件均须一致。
 
-仅获准角色按 `scripts/_backend_checks.py` 的 `pair_variables` 规则逐行核实当组获准字段，仅在第一个等号处分隔，完整保留值中的空格和等号。禁止向编排进程或容器环境导入 `host.env` 或 `preflight.env`，不得用 Shell 的 `source` 加载。完整配对仍须核对独立的摄取登录，只有实际摄取才下发摄取密码。普通用例不得调用 Docker 管理接口。登录与签发故障由原有权角色核对和执行，外层只接收与批次、进程、对象及一次请求绑定的非秘密结果，独立观察方另查原登记。禁止将连接串打印到终端、日志或写入临时文件。
+仅获准角色按 `tests/support/_backend_checks.py` 的 `pair_variables` 规则逐行核实当组获准字段，仅在第一个等号处分隔，完整保留值中的空格和等号。禁止向编排进程或容器环境导入 `host.env` 或 `preflight.env`，不得用 Shell 的 `source` 加载。完整配对仍须核对独立的摄取登录，只有实际摄取才下发摄取密码。普通用例不得调用 Docker 管理接口。登录与签发故障由原有权角色核对和执行，外层只接收与批次、进程、对象及一次请求绑定的非秘密结果，独立观察方另查原登记。禁止将连接串打印到终端、日志或写入临时文件。
 
 | 用途 | 配对字段归属前缀 |
 | --- | --- |

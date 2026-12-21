@@ -17,15 +17,15 @@ path = "src/main.rs"
 
 [[test]]
 name = "cli"
-path = "test/cli/main.rs"
+path = "tests/support/cli/main.rs"
 
 [[test]]
 name = "preflight"
-path = "test/preflight/main.rs"
+path = "tests/support/preflight/main.rs"
 
 [[test]]
 name = "storage"
-path = "test/storage/main.rs"
+path = "tests/support/storage/main.rs"
 
 [dependencies]
 arrow-array = { version = "=59.3.2", default-features = false }

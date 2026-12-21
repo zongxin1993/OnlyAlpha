@@ -74,7 +74,7 @@ services:
       - /out:rw,exec,nosuid,nodev,size=16m,mode=1777
     volumes:
       - <<: *source
-        source: ${OA_FROZEN_SOURCE:?}/test/storage/control/stop_watch.rs
+        source: ${OA_FROZEN_SOURCE:?}/tests/support/storage/control/stop_watch.rs
         target: /source/stop_watch.rs
   channel:
     <<: *offline
@@ -103,7 +103,7 @@ services:
       - /out:rw,exec,nosuid,nodev,size=16m,mode=1777
     volumes:
       - <<: *source
-        source: ${OA_FROZEN_SOURCE:?}/test/storage/control/stop_watch.rs
+        source: ${OA_FROZEN_SOURCE:?}/tests/support/storage/control/stop_watch.rs
         target: /source/stop_watch.rs
       - <<: *source
         source: ${OA_BATCH_DIR:?}/stop-watch
