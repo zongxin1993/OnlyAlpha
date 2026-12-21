@@ -155,3 +155,11 @@ The Rust `position` Manager implements `Clone` only as an independent in-memory 
 
 
 `Manager::current_exposure()` returns only the complete current `accounts` and `allocations` book projections. It uses the same private row builder as the corresponding fields of `state()`, including all Cluster and Unallocated books, original `Book::record`, reservation holds, restrictions, Broker caps and reconciliation blocks. It omits retained command, receipt and closed-cycle history from this query; no book, amount, cost or availability is reconstructed by another owner. The complete `state()` value, canonical checkpoint bytes/hash and original restore/admission paths are unchanged. The view is independent read-only data, never a Ready/source proof, new admission, valuation effect or durable write capability.
+
+### 有限现金持仓及估值原件
+
+[`Manager::new_finite_cash`](../crates/position/src/finite.rs) 仅由已核实的 Execution 配置 5 选择。持仓配置为 schema 1、单簇、单标的、单位乘数。成交须有簇归属且整笔终结，平仓成交量须等于该订单剩余预留。未释放责任、对账状态、可卖量、成本、盈亏和费用仍走原交易处理。已结束周期与已消费预留保留原身份及其全部事实，累计数量不再限制新增风险。普通构造继续执行原配置的限制。
+
+Position 检查点 2 仍输出原有配置、完整有序 `journal` 和 `state`。分段只用于内存历史及 [Account checkpoint6 的估值证据](account.md#有限现金回测的-checkpoint6)。接收方根据自身构造重放，验证每个命令的归属、顺序、回执、状态及重建的下一个序号。技术预算超限、版本溢出或重放不一致时拒绝候选。组件检查点本身不提供切换容量策略的权限。
+
+有限现金的 `ValuationEffect` 携带由 Position 原持有者产生的只读 `PositionPrefix`。每个前缀从含作用域的配置摘要开始，按顺序绑定每条原命令的输入摘要和版本。成交关系另按实际生效顺序绑定原成交身份、命令时间、原因、订单、执行、场所成交、序号和账户持仓快照摘要。空前缀的首尾均为零，其他前缀从一开始。完整原件随 Account 检查点提供，恢复时按本次引用重建，仍用原 Position 检查点 2 的规范摘要验证 `position_evidence`。不包含后续成交的估值不得读取未来持仓。

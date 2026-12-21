@@ -63,6 +63,25 @@ fn external_rejection(broker_record: &Value) -> Value {
     json!({"schema_version":1,"code":"EXTERNAL_REJECTION","message":reason})
 }
 
+fn closing_position_for_risk<'a>(
+    account_available: &Value,
+    cluster_available: &Value,
+    cluster: &str,
+    reservations: impl Iterator<Item = (&'a str, String)>,
+) -> Result<(String, String), Error> {
+    let mut account = dec(account_available)?;
+    let mut allocation = dec(cluster_available)?;
+    // Risk 会扣除同一批预留。按原顺序逐笔返还，保留每笔的精度与边界检查。
+    for (owner, remaining) in reservations {
+        let remaining = dec(&Value::String(remaining))?;
+        account += &remaining;
+        if owner == cluster {
+            allocation += remaining;
+        }
+    }
+    Ok((account.to_plain_string(), allocation.to_plain_string()))
+}
+
 /// 单次只读验证中的准入复算基线；不授予 Store、Ready、运行或提交资格。
 /// 调用方仍须逐次证明 checkpoint 来自本次验证的确切原始前缀。
 /// 完整 checkpoint 改变时冷恢复；每个输入从独立候选执行，不保留拒绝结果。
@@ -81,13 +100,13 @@ impl AdmissionPreview {
         checkpoint: &Value,
         input: &Value,
     ) -> Result<Option<Error>, Error> {
+        Components::require_store_profile(configuration)?;
         if self.baseline.as_ref().is_some_and(|(original, baseline)| {
             original != checkpoint || baseline.configuration() != configuration
         }) {
-            // 来源内容或配置变化，即使新输入 scope 无效也不保留旧基线。
+            // 支持的 Store 来源发生变化，即使新输入 scope 无效也不保留旧基线。
             self.baseline = None;
         }
-        Components::require_store_profile(configuration)?;
         if input["op"] != "ADMIT" || checkpoint["config"] != *configuration {
             return Err(err("EXECUTION_ADMISSION_PREVIEW_SCOPE"));
         }
@@ -216,6 +235,14 @@ impl Components {
             return crate::spot::validate_observation(input, record);
         }
         let fact = boundary(onlyalpha_broker::Fact::decode(record))?;
+        self.validate_cash_broker_terms(input, record, &fact)
+    }
+    pub(crate) fn validate_cash_broker_terms(
+        &self,
+        input: &Value,
+        record: &Value,
+        fact: &onlyalpha_broker::Fact,
+    ) -> Result<(), Error> {
         let p = &input["payload"];
         if self.config["schema_version"] == 3
             || self.config["runtime_kind"] != "BACKTEST"
@@ -272,6 +299,8 @@ impl Components {
     }
     pub(crate) fn require_original_evidence(&self, input: &Value) -> Result<(), Error> {
         if input.get("broker_record").is_some()
+            || (self.next_open_model.is_some()
+                && matches!(input["op"].as_str(), Some("ACCEPT" | "FILL" | "TERMINAL")))
             || (self.config["schema_version"] == 4
                 && matches!(
                     input["op"].as_str(),
@@ -284,6 +313,15 @@ impl Components {
                 ))
         {
             return Err(err("EXECUTION_ORIGINAL_EVIDENCE_REQUIRED"));
+        }
+        if self.next_open_model.is_some() {
+            match input["op"].as_str() {
+                Some("ADMIT") => Self::require_whole_fill_admission(&input["payload"])?,
+                Some("MARK" | "INDEX" | "FUNDING" | "SPOT_VALUATION") => {
+                    return Err(err("EXECUTION_OPERATION"));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -506,7 +544,11 @@ impl Components {
         if o.result != onlyalpha_order::ApplyResult::Applied {
             return Err(err("EXECUTION_ORDER_NOT_APPLIED"));
         }
-        Ok(o.snapshot.map(|s| s.to_record()).unwrap_or(Value::Null))
+        let mut fact = o.fact.ok_or_else(|| err("EXECUTION_ORDER_NOT_APPLIED"))?;
+        fact.get_mut("snapshot")
+            .filter(|snapshot| snapshot.is_object())
+            .map(Value::take)
+            .ok_or_else(|| err("EXECUTION_ORDER_NOT_APPLIED"))
     }
     pub(crate) fn account_apply(&mut self, c: &Value) -> Result<(), Error> {
         if boundary(Arc::make_mut(&mut self.account).apply(c))?.status
@@ -649,6 +691,10 @@ impl Components {
         }
         if self.config["runtime_kind"] != "BACKTEST"
             || request["order_type"] != "MARKET"
+            || self
+                .next_open_model
+                .as_deref()
+                .is_some_and(|expected| expected != model)
             || contract["kind"] != "BACKTEST_WHOLE_FILL"
             || contract["maximum_fill_count"] != 1
             || model["kind"] != "GUARANTEED_WHOLE_FILL"
@@ -725,6 +771,18 @@ impl Components {
         input: &Value,
     ) -> Result<Option<Error>, Error> {
         AdmissionPreview::default().check(configuration, checkpoint, input)
+    }
+    fn require_whole_fill_admission(payload: &Value) -> Result<(), Error> {
+        let contract = &payload["settlement_fill_contract"];
+        if payload["schema_version"] != 2
+            || contract["kind"] != "BACKTEST_WHOLE_FILL"
+            || contract["model"]["kind"] != "GUARANTEED_WHOLE_FILL"
+            || contract["maximum_fill_count"] != 1
+            || contract["model"]["maximum_fill_count"] != 1
+        {
+            return Err(err("EXECUTION_WHOLE_FILL_CONTRACT"));
+        }
+        Ok(())
     }
     pub(crate) fn admit(&mut self, input: &Value) -> Result<(), Error> {
         let p = &input["payload"];
@@ -903,22 +961,12 @@ impl Components {
                 return Err(err("EXECUTION_RISK_DENIED"));
             }
             let c = boundary(self.position.cluster(cluster, &inst))?;
-            let state = self.position.state();
-            let reservations = state["reservations"]
-                .as_array()
-                .ok_or_else(|| err("EXECUTION_RESERVATIONS"))?;
-            let mut aa = dec(&a["available"])?;
-            let mut ca = dec(&c["available"])?;
-            for h in reservations {
-                if h["instrument"] == inst {
-                    let remaining = dec(&h["remaining"])?;
-                    aa += &remaining;
-                    if h["cluster"] == cluster {
-                        ca += remaining;
-                    }
-                }
-            }
-            (aa.to_plain_string(), ca.to_plain_string())
+            closing_position_for_risk(
+                &a["available"],
+                &c["available"],
+                cluster,
+                boundary(self.position.reservation_remainders(&inst))?,
+            )?
         };
         let cash_field = if self.config["schema_version"] == 3 {
             "equity"
@@ -956,7 +1004,7 @@ impl Components {
                 2,
             ))
         {
-            if error.0 != "ACCOUNT_JOURNAL_BOUND" {
+            if self.next_open_model.is_some() || error.0 != "ACCOUNT_JOURNAL_BOUND" {
                 return Err(Error(error.0));
             }
             // Preserve the old failure order: a malformed proposed Order/fee
@@ -975,7 +1023,7 @@ impl Components {
             return Err(err("EXECUTION_ACCOUNT_CAPACITY_DENIED"));
         }
         // Both ordinary rejections are settled before any owning mutation.
-        Arc::make_mut(&mut self.meta)["settlement_authority"] = settlement_owner.checkpoint();
+        self.install_settlement(settlement_owner);
         self.economic_source("markets", &p["market"])?;
         if let Some(ledger) = activated {
             self.ledger = Arc::new(ledger);
@@ -1180,7 +1228,11 @@ impl Components {
         row(p, &fields)?;
         let order = id(&p["order"])?;
         if let Some(contract) = relation.get("settlement_fill_contract") {
-            if self.meta["settlement_authority"]["orders"][order]["fill_contract"] != *contract {
+            let admitted = match &self.cash_owners {
+                Some(owners) => boundary(owners.settlement.pending_whole_fill(order))?,
+                None => &self.meta["settlement_authority"]["orders"][order]["fill_contract"],
+            };
+            if admitted != contract {
                 return Err(err("EXECUTION_SETTLEMENT_FILL_CONTRACT"));
             }
             if contract["kind"] == "BACKTEST_FILL_QUANTUM" {
@@ -1198,11 +1250,12 @@ impl Components {
                 )?;
                 if nonnegative(&p["quantity"])?
                     != nonnegative(&relation["request"]["quantity"]["value"])?
-                    || self.meta["settlement_authority"]["instructions"]
-                        .as_object()
-                        .ok_or_else(|| err("EXECUTION_SETTLEMENT_STATE"))?
-                        .values()
-                        .any(|v| v["instruction"]["input"]["order"] == order)
+                    || self.cash_owners.is_none()
+                        && self.meta["settlement_authority"]["instructions"]
+                            .as_object()
+                            .ok_or_else(|| err("EXECUTION_SETTLEMENT_STATE"))?
+                            .values()
+                            .any(|v| v["instruction"]["input"]["order"] == order)
                 {
                     return Err(err("EXECUTION_WHOLE_FILL_QUANTITY_OR_COUNT"));
                 }
@@ -1354,14 +1407,16 @@ impl Components {
         };
         let cash_withdrawable = schedule["cash_withdrawable"] == input["trading_day"];
         fp(&fee["policy"])?;
-        let mut fee_owner = boundary(onlyalpha_fee::Manager::new(
-            json!({"engine":self.config["engine"],"runtime":self.config["runtime"],"account":self.config["account"],"gateway":self.config["gateway"],"runtime_kind":self.config["runtime_kind"],"generation":self.config["generation"]}),
-            4096,
-        ))?;
-        boundary(fee_owner.restore(
-            &self.meta["fee_authority"],
-            &onlyalpha_fee::digest(&self.meta["fee_authority"]),
-        ))?;
+        let mut fee_owner = if let Some(owners) = &self.cash_owners {
+            owners.fee.as_ref().clone()
+        } else {
+            let mut manager = crate::components::fee_owner(&self.config)?;
+            boundary(manager.restore(
+                &self.meta["fee_authority"],
+                &onlyalpha_fee::digest(&self.meta["fee_authority"]),
+            ))?;
+            manager
+        };
         let application = if perpetual {
             let a = crate::perpetual_fees::decode_assessment(&input["fee_assessment"])?;
             boundary(fee_owner.apply(&a))?
@@ -1374,7 +1429,11 @@ impl Components {
         }
         let charges = money(&nonnegative(&application["charges"])?, self.precision)?;
         let rebates = money(&nonnegative(&application["rebates"])?, self.precision)?;
-        Arc::make_mut(&mut self.meta)["fee_authority"] = fee_owner.checkpoint();
+        if let Some(owners) = &mut self.cash_owners {
+            owners.fee = Arc::new(fee_owner);
+        } else {
+            Arc::make_mut(&mut self.meta)["fee_authority"] = fee_owner.checkpoint();
+        }
         let price = nonnegative(&p["price"])?;
         let qty = nonnegative(&p["quantity"])?;
         let opening = relation["request"]["execution_intent"]["position_effect"] == "OPEN";
@@ -1422,7 +1481,7 @@ impl Components {
         }
         Arc::make_mut(&mut self.meta)["marks"][cluster][inst] =
             json!(mark.normalized().to_plain_string());
-        let position_state = self.position.state();
+        let position_state = self.position.current_exposure();
         let mut new_market = BigDecimal::zero();
         let mut total_cost = BigDecimal::zero();
         for book in position_state["allocations"]
@@ -1505,7 +1564,7 @@ impl Components {
         )?;
         let mut owner = self.settlement_owner()?;
         boundary(owner.register(&instruction))?;
-        Arc::make_mut(&mut self.meta)["settlement_authority"] = owner.checkpoint();
+        self.install_settlement(owner);
         self.risk_apply(&self.risk_command(input,"FILL",json!({"schema_version":1,"order":order,"trade":p["trade"],"source_ref":input["source_ref"],"quantity":p["quantity"],"notional":notional_s,"final_fill":terminal}),0))?;
         self.fill_collateral(input)?;
         Ok(())
@@ -1537,6 +1596,12 @@ impl Components {
         let order = text(&p["order"])?;
         let outcome = text(&p["outcome"])?;
         self.apply_order_terminal(input, order)?;
+        if self.next_open_model.is_some() {
+            let snapshot = boundary(self.order.get(id(&input["cluster"])?, order))?;
+            let mut settlement = self.settlement_owner()?;
+            boundary(settlement.release_unfilled(&snapshot))?;
+            self.install_settlement(settlement);
+        }
         if relation["request"]["execution_intent"]["position_effect"] == "OPEN" {
             let payload = json!({"schema_version":1,"reservation":order,"outcome":outcome});
             self.account_apply(&self.command(input, "RELEASE", payload.clone(), 0))?;
@@ -1566,6 +1631,10 @@ impl Components {
         precision: u8,
     ) -> Result<(), Error> {
         let payload = &input["payload"];
+        // 完成结果复核也直接走结算准入，不能只依赖会话入口的预检。
+        if self.next_open_model.is_some() {
+            Self::require_whole_fill_admission(payload)?;
+        }
         let request = &payload["request"];
         let scope = json!({"schema_version":1,"engine":input["engine"],"runtime":input["runtime"],"account":input["account"],"gateway":input["gateway"],"generation":input["generation"],"runtime_kind":input["runtime_kind"],"cluster":input["cluster"],"revision":input["revision"],"instrument":instrument,"request":request["request_id"]["value"]});
         let order = id(&payload["order"])?;
@@ -1617,15 +1686,33 @@ impl Components {
         boundary(onlyalpha_settlement::compile(record))
     }
     pub(crate) fn settlement_owner(&self) -> Result<onlyalpha_settlement::Authority, Error> {
-        let mut owner = boundary(onlyalpha_settlement::Authority::new(
-            crate::components::settlement_config(&self.config),
-            512,
-        ))?;
-        boundary(owner.restore(
-            &self.meta["settlement_authority"],
-            &onlyalpha_settlement::digest(&self.meta["settlement_authority"]),
-        ))?;
+        if let Some(owners) = &self.cash_owners {
+            return Ok(owners.settlement.as_ref().clone());
+        }
+        let config = crate::components::settlement_config(&self.config);
+        let record = &self.meta["settlement_authority"];
+        if let Some((checkpoint, owner)) = &self.working_settlement
+            && checkpoint["config"] == config
+            && checkpoint == record
+        {
+            return Ok(owner.clone());
+        }
+        #[cfg(test)]
+        crate::components::SETTLEMENT_RESTORES.with(|count| count.set(count.get() + 1));
+        let mut owner = crate::components::settlement_authority(&self.config)?;
+        boundary(owner.restore(record, &onlyalpha_settlement::digest(record)))?;
         Ok(owner)
+    }
+    fn install_settlement(&mut self, owner: onlyalpha_settlement::Authority) {
+        if let Some(owners) = &mut self.cash_owners {
+            owners.settlement = Arc::new(owner);
+            return;
+        }
+        let record = owner.checkpoint();
+        if self.working_settlement.is_some() {
+            self.working_settlement = Some((record.clone(), owner));
+        }
+        Arc::make_mut(&mut self.meta)["settlement_authority"] = record;
     }
     fn settlement_maturity(&mut self, input: &Value) -> Result<(), Error> {
         let mut owner = self.settlement_owner()?;
@@ -1636,7 +1723,7 @@ impl Components {
         if !nonnegative(&effect["cash_amount"])?.is_zero() {
             self.account_apply(&self.command(input,"SETTLE",json!({"schema_version":1,"instruction":effect["id"],"source_trade":effect["trade"],"amount":effect["cash_amount"]}),0))?;
         }
-        Arc::make_mut(&mut self.meta)["settlement_authority"] = owner.checkpoint();
+        self.install_settlement(owner);
         Ok(())
     }
     pub(crate) fn settlement_effect(
@@ -1714,3 +1801,26 @@ pub(crate) fn allocation_witness(a: &Value, p: u8) -> Result<Value, Error> {
 #[cfg(test)]
 #[path = "tests/admission_preview_tests.rs"]
 mod admission_preview_tests;
+
+#[cfg(test)]
+mod close_risk_tests {
+    use super::*;
+
+    #[test]
+    fn returns_holds_by_owner_and_checks_each_decimal_before_summing() {
+        let available = |holds| closing_position_for_risk(&json!("1"), &json!("0.55"), "a", holds);
+        let holds = [("a", "0.45".to_owned()), ("b", "0.55".to_owned())];
+        // 两个字符串原样进入 Risk 的来源摘要，不能归一化累计后的尾零。
+        assert_eq!(
+            available(holds.into_iter()).unwrap(),
+            ("2.00".to_owned(), "1.00".to_owned())
+        );
+        for invalid in ["1e-19".to_owned(), "9".repeat(129)] {
+            let bad = [("a", "0.45".to_owned()), ("b", invalid)];
+            assert_eq!(
+                available(bad.into_iter()).unwrap_err().0,
+                "EXECUTION_DECIMAL_BOUND"
+            );
+        }
+    }
+}

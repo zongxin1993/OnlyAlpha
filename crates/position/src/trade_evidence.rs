@@ -107,7 +107,7 @@ impl Manager {
     /// 从正式 Journal 重放到首次已应用的指定成交，保留该时刻账户与分配结果。
     pub fn trade_evidence(&self, trade: &str) -> Result<TradeEvidence, Error> {
         let mut replay = Self::new(self.config.clone())?;
-        for command in &self.state.journal {
+        for command in self.journal() {
             let outcome = replay.apply(command)?;
             let p = &command["payload"];
             if command["op"] == "TRADE" && p["trade"] == trade && outcome.status == Status::Applied

@@ -17,6 +17,44 @@ use crate::{
     },
 };
 
+mod confirm;
+mod manual;
+mod preparation;
+use crate::research_novelty::NoveltyAuthority;
+use crate::storage::{
+    OriginalPreparation, admission_receipt, insert_command, insert_receipt, read_preparation_record,
+};
+use crate::worker::spot;
+pub(crate) use confirm::{backtest_receipt, verify_backtest_candidate};
+pub(crate) use manual::verify_manual_decision;
+pub(super) use preparation::Supervisors;
+use tokio_postgres::Transaction;
+const KIND: RunCommandKind = RunCommandKind::Backtest;
+
+fn digest(value: &Value) -> Result<String> {
+    Ok(canonical(value)?.1)
+}
+fn command(value: &Value) -> Result<CommandId> {
+    CommandId::parse(text(value)?)
+}
+fn policy(namespace: &str) -> Result<Value> {
+    Ok(NoveltyAuthority::manual_policy(
+        &semantic_root()?,
+        namespace,
+    )?)
+}
+fn db(error: tokio_postgres::Error) -> Error {
+    use tokio_postgres::error::SqlState;
+    match error.code() {
+        Some(&SqlState::UNIQUE_VIOLATION) => Error::Conflict,
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE) => Error::Denied,
+        _ => Error::Unavailable,
+    }
+}
+fn ensure(ok: bool) -> Result<()> {
+    if ok { Ok(()) } else { Err(Error::Corrupt) }
+}
+
 type Result<T> = std::result::Result<T, Error>;
 
 /// Preparation evidence scoped to the authenticated subject and exact input.
@@ -35,10 +73,15 @@ impl AdmissionService {
         input: &Value,
     ) -> Result<Value> {
         let future = validate_input(input, &preparation)?;
+        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Backtest,preparation.as_str(),&future)?;
         let namespace = self.settings.semantic_store();
         self.with_writer(async |session| {
             session.durable(async |authority| {
                 authority.lock_commands([&preparation, &future]).await?;
+                if crate::runtime_generation::diagnostic::ENABLED {
+                    let generation = input["expected_active_generation"].as_str().ok_or(Error::Conflict)?;
+                    crate::storage::attempt::check_scope(authority, generation).await?;
+                }
                 if !lock_subject_preparation(authority, subject, &preparation, &future, true).await? {
                     return Err(Error::Unavailable);
                 }

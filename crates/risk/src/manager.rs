@@ -1,7 +1,16 @@
 use crate::model::*;
 use num_bigint::BigInt;
+use onlyalpha_domain::execution_history::{
+    CommandJournal, ExecutionHistory, HistoryError, ReceiptIndex,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+pub(crate) fn history_error(error: HistoryError) -> Error {
+    Error(format!("RISK_HISTORY_{error:?}"))
+}
+
 // One representation bundle for this exact accepted Risk state. It carries
 // checkpoint data only, never Runtime source or Ready authority.
 pub(crate) struct CachedCheckpoint {
@@ -16,15 +25,20 @@ pub struct Manager {
     pub(crate) precision: u8,
     pub(crate) profiles: BTreeMap<String, Profile>,
     pub(crate) reservations: BTreeMap<String, Hold>,
-    pub(crate) decisions: BTreeMap<String, Value>,
-    pub(crate) request_inputs: BTreeMap<String, Value>,
-    pub(crate) request_orders: BTreeMap<String, String>,
-    pub(crate) receipts: BTreeMap<String, (String, Option<Value>)>,
-    pub(crate) aliases: BTreeMap<String, String>,
-    pub(crate) sources: BTreeMap<String, String>,
+    // 请求、决定、来源和事实一经绑定即不可改写。候选只共享已接受的不可变绑定。
+    pub(crate) decisions: ReceiptIndex<String, Arc<Value>>,
+    pub(crate) request_inputs: ReceiptIndex<String, Arc<Value>>,
+    pub(crate) request_orders: ReceiptIndex<String>,
+    pub(crate) receipts: ReceiptIndex<String, (String, Option<Arc<Value>>)>,
+    pub(crate) aliases: ReceiptIndex<String>,
+    pub(crate) sources: ReceiptIndex<String>,
     pub(crate) kills: BTreeSet<String>,
-    pub(crate) audits: Vec<Value>,
-    pub(crate) journal: Vec<Value>,
+    pub(crate) audits: Vec<Arc<Value>>,
+    pub(crate) journal: CommandJournal,
+    // Exact compact byte length of the persisted journal array, including
+    // brackets and separators. None means the counter could not be
+    // represented and therefore cannot authorize another new risk admission.
+    pub(crate) journal_bytes: Option<usize>,
     pub(crate) sequence: u64,
     pub(crate) epoch: u64,
     pub(crate) watermark: u64,
@@ -32,26 +46,41 @@ pub struct Manager {
     pub(crate) checkpoint_cache: std::sync::OnceLock<std::sync::Arc<CachedCheckpoint>>,
 }
 impl Manager {
-    pub fn new(mut config_value: Value) -> Result<Self, Error> {
-        let (p, profiles) = config(&config_value)?;
+    pub fn new(config_value: Value) -> Result<Self, Error> {
+        Self::build(config_value, false)
+    }
+    pub fn new_finite_cash(config_value: Value) -> Result<Self, Error> {
+        Self::build(config_value, true)
+    }
+    fn build(mut config_value: Value, finite_cash: bool) -> Result<Self, Error> {
+        let (p, profiles) = config(&config_value, finite_cash)?;
+        if finite_cash && profiles.values().any(|p| p.instruments.len() != 1) {
+            return Err(err("RISK_ADMISSION_LIMIT_INVALID"));
+        }
         for (cluster, profile) in &profiles {
             config_value["clusters"][cluster]["instruments"] = json!(profile.instruments);
             config_value["clusters"][cluster]["rules"]=json!(profile.rules.iter().map(|r|json!({"schema_version":1,"id":r.id,"scope":r.scope,"order":r.order,"mode":if r.observing{"OBSERVING"}else{"ENFORCING"},"kind":r.kind,"limit":norm(&r.limit)})).collect::<Vec<_>>());
         }
+        let journal = if finite_cash {
+            CommandJournal::Segmented(ExecutionHistory::new("RISK", &config_value))
+        } else {
+            CommandJournal::Continuous(Vec::new())
+        };
         Ok(Self {
             config: config_value,
             precision: p,
             profiles,
             reservations: BTreeMap::new(),
-            decisions: BTreeMap::new(),
-            request_inputs: BTreeMap::new(),
-            request_orders: BTreeMap::new(),
-            receipts: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-            sources: BTreeMap::new(),
+            decisions: ReceiptIndex::default(),
+            request_inputs: ReceiptIndex::default(),
+            request_orders: ReceiptIndex::default(),
+            receipts: ReceiptIndex::default(),
+            aliases: ReceiptIndex::default(),
+            sources: ReceiptIndex::default(),
             kills: BTreeSet::new(),
             audits: vec![],
-            journal: vec![],
+            journal,
+            journal_bytes: Some(2),
             sequence: 0,
             epoch: 0,
             watermark: 0,
@@ -80,7 +109,28 @@ impl Manager {
             .iter()
             .map(|(k, v)| (k, v.record(self.precision)))
             .collect();
-        json!({"reservations":holds,"decisions":self.decisions,"request_inputs":self.request_inputs,"request_orders":self.request_orders,"receipts":self.receipts,"aliases":self.aliases,"sources":self.sources,"kill_switches":self.kills,"audits":self.audits,"sequence":self.sequence,"admission_epoch":self.epoch,"economic_watermark":self.watermark,"time":self.now.as_ref().map(ToString::to_string),"active_count":self.reservations.values().filter(|r|r.state=="ACTIVE").count()})
+        fn records(values: &ReceiptIndex<String, Arc<Value>>) -> BTreeMap<&str, &Value> {
+            values
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_ref()))
+                .collect()
+        }
+        let receipts = self
+            .receipts
+            .iter()
+            .map(|(k, (fp, d))| (k, (fp, d.as_deref())))
+            .collect::<BTreeMap<_, _>>();
+        let audits = self.audits.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let mut state = json!({
+            "reservations":holds,"decisions":records(&self.decisions),"request_inputs":records(&self.request_inputs),
+            "receipts":receipts,"kill_switches":self.kills,"audits":audits,"sequence":self.sequence,
+            "admission_epoch":self.epoch,"economic_watermark":self.watermark,"time":self.now.as_ref().map(ToString::to_string),
+            "active_count":self.reservations.values().filter(|r|r.state=="ACTIVE").count()
+        });
+        state["request_orders"] = self.request_orders.record();
+        state["aliases"] = self.aliases.record();
+        state["sources"] = self.sources.record();
+        state
     }
     pub fn apply(&mut self, input: &Value) -> Result<Outcome, Error> {
         if onlyalpha_json::compact_len(&input) > 65536 {
@@ -117,12 +167,13 @@ impl Manager {
         fp(&r["causal"])?;
         let n = uint(&r["runtime_sequence"])?;
         let now = time(&r["time"])?;
-        let fingerprint = hash(&command);
+        let encoded = onlyalpha_json::compact_bytes(&command);
+        let fingerprint = digest(&encoded);
         if let Some((old, d)) = self.receipts.get(&receipt) {
             return if old == &fingerprint {
                 Ok(Outcome {
                     status: Status::Duplicate,
-                    decision: d.clone(),
+                    decision: d.as_deref().cloned(),
                 })
             } else {
                 Err(err("RISK_COMMAND_ID_CONFLICT"))
@@ -186,7 +237,8 @@ impl Manager {
         candidate.now = Some(now);
         candidate
             .receipts
-            .insert(receipt, (fingerprint, decision.clone()));
+            .bind(receipt, (fingerprint, decision.clone()))
+            .map_err(history_error)?;
         // Capacity is admission backpressure, never permission to abandon accepted risk.
         // Every accepted safety occurrence retains complete receipts/history and remains recoverable.
         let increases = match op {
@@ -197,24 +249,40 @@ impl Manager {
                 .is_some_and(|v| v["request"]["effect"] == "OPEN"),
             _ => false,
         };
-        candidate.journal.push(command);
-        if increases && status != Status::Duplicate {
-            let limits = &candidate.config["admission_limits"];
-            let count = candidate.journal.len() as u64;
-            let journal_bytes = onlyalpha_json::measure(&candidate.journal, usize::MAX)
-                .map_err(|_| err("RISK_CAPACITY_NEW_RISK_BLOCKED"))?
-                as u64;
-            let checkpoint_bytes = candidate.checkpoint()?.0.len() as u64;
-            if count > uint(&limits["commands"])?
-                || journal_bytes > uint(&limits["journal_bytes"])?
-                || checkpoint_bytes > uint(&limits["checkpoint_bytes"])?
-                || candidate.reservations.len() as u64 > uint(&limits["reservations"])?
-            {
-                return Err(err("RISK_CAPACITY_NEW_RISK_BLOCKED"));
-            }
+        candidate.journal_bytes = candidate.journal_bytes.and_then(|bytes| {
+            bytes
+                .checked_add(encoded.len())?
+                .checked_add(usize::from(!candidate.journal.is_empty()))
+        });
+        candidate
+            .journal
+            .try_push(Arc::new(command), Some(n), n)
+            .map_err(history_error)?;
+        if !candidate.journal.is_segmented() && increases && status != Status::Duplicate {
+            candidate.require_admission_capacity()?;
         }
         *self = candidate;
-        Ok(Outcome { status, decision })
+        Ok(Outcome {
+            status,
+            decision: decision.as_deref().cloned(),
+        })
+    }
+    fn require_admission_capacity(&self) -> Result<(), Error> {
+        let blocked = || err("RISK_CAPACITY_NEW_RISK_BLOCKED");
+        let limits = &self.config["admission_limits"];
+        let journal = self.journal_bytes.ok_or_else(blocked)?;
+        let checkpoint = self.checkpoint_size(journal).ok_or_else(blocked)?;
+        for (field, size) in [
+            ("commands", self.journal.len()),
+            ("journal_bytes", journal),
+            ("checkpoint_bytes", checkpoint),
+            ("reservations", self.reservations.len()),
+        ] {
+            if u64::try_from(size).map_err(|_| blocked())? > uint(&limits[field])? {
+                return Err(blocked());
+            }
+        }
+        Ok(())
     }
     fn normalize(&self, c: &mut Value) -> Result<(), Error> {
         fn normalize_decimal(record: &mut Value, field: &str, precision: u8) -> Result<(), Error> {
@@ -344,7 +412,7 @@ impl Manager {
         if self.sources.get(&k).is_some_and(|old| old != &h) {
             return Err(err("RISK_SOURCE_ID_CONFLICT"));
         }
-        self.sources.insert(k, h);
+        self.sources.bind(k, h).map_err(history_error)?;
         if at < self.watermark {
             return Ok(None);
         }

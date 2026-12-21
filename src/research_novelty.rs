@@ -16,7 +16,7 @@ use crate::{
 };
 use files::{Barrier, Directory};
 pub(crate) use identity::NoveltySubject;
-use profile::{ALL_FAMILIES, PG_FAMILIES, SOURCE_LOCK};
+use profile::{ALL_FAMILIES, MANUAL_FAMILY, PG_FAMILIES, SOURCE_LOCK};
 
 const MAX_ENTRIES: usize = 32768;
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -83,6 +83,11 @@ pub(crate) struct NoveltyAuthority {
     namespace: String,
 }
 
+/// Keep both historical source locks until the original writer finishes COMMIT.
+pub(crate) struct ExtensionHold {
+    _barriers: BTreeMap<String, Barrier>,
+}
+
 impl NoveltyAuthority {
     /// The deployment operation requires the original singleton writer and a
     /// separately provisioned, pristine PostgreSQL semantic namespace.
@@ -117,12 +122,102 @@ impl NoveltyAuthority {
 
     pub(crate) fn open(root: &Path, namespace: &str) -> Result<Self> {
         let owner = Self::open_history(root, namespace)?;
-        profile::verify_extension(&owner.research, namespace)?;
+        profile::verify_manual(&owner.research, namespace)?;
         Ok(owner)
     }
 
-    /// Reentry to retained Decision proof does not require an unrelated current
-    /// source. Enum2 evidence still verifies its originating extension.
+    pub(crate) fn manual_policy(root: &Path, namespace: &str) -> Result<Value> {
+        let owner = Self::open_history(root, namespace)?;
+        profile::verify_manual(&owner.research, namespace)
+    }
+
+    pub(crate) fn verify_manual_policy_record(policy: &Value) -> Result<()> {
+        profile::verify_manual_policy_record(policy)
+    }
+
+    pub(crate) async fn extend_manual(
+        authority: &AuthorityTransaction<'_, '_>,
+        root: &Path,
+        namespace: &str,
+    ) -> Result<ExtensionHold> {
+        let tx = authority.sql();
+        postgres::verify_namespace(tx, namespace).await?;
+        let owner = Self::open_history(root, namespace)?;
+        profile::verify_extension(&owner.research, namespace)?;
+        let barriers = owner.lock_source_paths()?;
+        let frontier = postgres::frontier(tx, true).await?;
+        let history = postgres::history(tx, frontier, true).await?;
+        check_qualification_directories(&barriers)?;
+        match owner.research.read(profile::MANUAL_EXTENSION) {
+            Ok(_) => owner.recheck_manual(tx, &history, None).await?,
+            Err(Error::Missing) => {
+                // A database cut (even an empty one) proves that enum3 was
+                // already enabled. Losing the marker cannot reset this owner.
+                let prior: bool = tx.query_one(
+                    "SELECT EXISTS (SELECT FROM public.research_source_closed_cut WHERE source_family=$1)",
+                    &[&MANUAL_FAMILY],
+                ).await.map_err(postgres::db)?.try_get(0).map_err(|_|Error::Invalid)?;
+                if prior || history.has_qualifications() {
+                    return Err(Error::MissingExtension);
+                }
+                owner.require_unpublished_decisions()?;
+                profile::stage_manual(&owner.research, namespace)?;
+                authority.verify().await?;
+                if postgres::frontier(tx, false).await? != frontier {
+                    return Err(Error::Conflict);
+                }
+                check_qualification_directories(&barriers)?;
+                verify_barriers(&barriers)?;
+                owner.require_unpublished_decisions()?;
+                profile::publish_manual(&owner.research, namespace)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(ExtensionHold {
+            _barriers: barriers,
+        })
+    }
+
+    fn require_unpublished_decisions(&self) -> Result<()> {
+        for name in ["novelty-decision-groups", "novelty-decisions"] {
+            if !self.research.child(name)?.names()?.is_empty() {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    async fn recheck_manual(
+        &self,
+        tx: &Transaction<'_>,
+        history: &postgres::History,
+        verified: Option<&postgres::History>,
+    ) -> Result<()> {
+        use crate::admission::AdmissionError;
+        let policy = profile::verify_manual(&self.research, &self.namespace)?;
+        for (locator, source) in history.new_qualifications(verified)? {
+            if source["command_id"] != locator
+                || source["policy_fingerprint"] != policy["policy_fingerprint"]
+            {
+                return Err(Error::Invalid);
+            }
+            crate::admission::verify_manual_decision(tx, &self.namespace, source, &policy)
+                .await
+                .map_err(|error| match error {
+                    AdmissionError::MissingEvidence => Error::Missing,
+                    AdmissionError::NoveltyExtensionMissing => Error::MissingExtension,
+                    AdmissionError::Unavailable
+                    | AdmissionError::Configuration(_)
+                    | AdmissionError::Denied => Error::Unavailable,
+                    AdmissionError::OutcomeUnknown => Error::OutcomeUnknown,
+                    AdmissionError::Conflict
+                    | AdmissionError::Corrupt
+                    | AdmissionError::Invalid => Error::Invalid,
+                })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_history(root: &Path, namespace: &str) -> Result<Self> {
         let research = Directory::open(root)?.child("research")?;
         profile::verify_base(&research, namespace)?;
@@ -150,14 +245,15 @@ impl NoveltyAuthority {
                 let tx = authority.sql();
                 postgres::verify_namespace(tx, &self.namespace).await?;
                 lock_subject(tx, &subject.guard_key()?).await?;
-                let cuts = self.source_barriers()?;
                 self.ensure_no_single_decision(command)?;
                 if let Some(existing) = self.load_group(command)? {
+                    let cuts = self.source_barriers()?;
                     self.verify_original(tx, command, subject, &existing, &cuts)
                         .await?;
                     return Ok::<_, Error>((existing, cuts));
                 }
-                let capture = self.capture(tx, &cuts, subject).await?;
+                let cuts = self.source_barriers()?;
+                let capture = self.capture(tx, &cuts, subject, None).await?;
                 let projection = identity::project(capture)?;
                 self.write_projection(&projection)?;
                 verify_barriers(&cuts)?;
@@ -186,26 +282,13 @@ impl NoveltyAuthority {
         subject: &NoveltySubject,
     ) -> Result<Decision> {
         let group = self.load_group(command)?.ok_or(Error::Missing)?;
-        let references = group["members"][0]["witness"]["source_manifest"]["cuts"]
-            .as_array()
-            .ok_or(Error::Invalid)?;
-        let qualification = references
-            .iter()
-            .find(|reference| reference["source_family"] == "QUALIFICATION_DECISION")
-            .ok_or(Error::Invalid)?;
-        let cuts = match qualification["enumeration_contract_version"].as_u64() {
-            Some(1) => self.lock_source_paths(false)?,
-            Some(2) => {
-                profile::verify_extension(&self.research, &self.namespace)?;
-                self.lock_source_paths(true)?
-            }
-            _ => return Err(Error::Invalid),
-        };
+        let cuts = self.source_barriers()?;
         session
             .control_snapshot(async |authority| {
                 postgres::verify_namespace(authority.sql(), &self.namespace).await?;
                 self.verify_original(authority.sql(), command, subject, &group, &cuts)
                     .await
+                    .map(|_| ())
             })
             .await?;
         Decision::from_group(group)
@@ -225,9 +308,9 @@ impl NoveltyAuthority {
         lock_subject(tx, &guard).await?;
         let cuts = self.source_barriers()?;
         let group = self.load_group(command)?.ok_or(Error::Missing)?;
-        self.verify_original(tx, command, subject, &group, &cuts)
+        let capture = self
+            .capture(tx, &cuts, subject, Some((command, &group)))
             .await?;
-        let capture = self.capture(tx, &cuts, subject).await?;
         let projection = identity::project(capture)?;
         self.write_projection(&projection)?;
         let (_, fresh) = identity::absence_queries(subject, &projection)?;
@@ -258,24 +341,19 @@ impl NoveltyAuthority {
 
     fn source_barriers(&self) -> Result<BTreeMap<String, Barrier>> {
         profile::verify_base(&self.research, &self.namespace)?;
-        profile::verify_extension(&self.research, &self.namespace)?;
-        let barriers = self.lock_source_paths(true)?;
-        profile::require_empty_source(
-            barriers
-                .get("qualification-decisions")
-                .ok_or(Error::Missing)?,
-        )?;
-        Ok(barriers)
+        profile::verify_manual(&self.research, &self.namespace)?;
+        self.lock_source_paths()
     }
 
-    fn lock_source_paths(&self, current: bool) -> Result<BTreeMap<String, Barrier>> {
+    fn lock_source_paths(&self) -> Result<BTreeMap<String, Barrier>> {
         let mut barriers = BTreeMap::new();
-        for parts in profile::source_paths(current) {
+        for parts in profile::source_paths() {
             let directory = self.research.nested(parts)?;
             let barrier = directory.lock(SOURCE_LOCK, false)?;
             barriers.insert(parts.join("/"), barrier);
         }
         verify_barriers(&barriers)?;
+        check_qualification_directories(&barriers)?;
         Ok(barriers)
     }
 
@@ -284,28 +362,34 @@ impl NoveltyAuthority {
         tx: &Transaction<'_>,
         barriers: &BTreeMap<String, Barrier>,
         subject: &NoveltySubject,
+        original: Option<(&CommandId, &Value)>,
     ) -> Result<Value> {
         let frontier = postgres::frontier(tx, true).await?;
+        // Both cuts are now protected by the same source barriers and frontier
+        // lock. Reopen the original first, including its own lifecycle and cuts.
+        let verified = match original {
+            Some((command, group)) => Some(
+                self.verify_original(tx, command, subject, group, barriers)
+                    .await?,
+            ),
+            None => None,
+        };
         let history = postgres::history(tx, frontier, true).await?;
+        self.recheck_manual(tx, &history, verified.as_ref()).await?;
         history
             .verify_admissions(tx, &subject.fingerprint()?, &self.namespace)
             .await?;
         let mut refs = Vec::new();
         for family in ALL_FAMILIES {
-            let cut = if PG_FAMILIES.contains(&family) {
+            let cut = if PG_FAMILIES.contains(&family) || family == MANUAL_FAMILY {
                 let cut = history.cut(family, frontier)?;
                 postgres::write_cut(tx, &cut, frontier).await?;
                 cut
             } else {
-                let enumeration = if family == "QUALIFICATION_DECISION" {
-                    2
-                } else {
-                    1
-                };
-                let (name, version) = profile::source_for(family, enumeration)?;
+                let (name, version) = profile::source_for(family, 1)?;
                 let barrier = barriers.get(name).ok_or(Error::Missing)?;
                 profile::require_empty_source(barrier)?;
-                let cut = file_cut(family, version, enumeration)?;
+                let cut = file_cut(family, version, 1)?;
                 write_file_cut(&barrier.directory, &cut)?;
                 cut
             };
@@ -325,7 +409,7 @@ impl NoveltyAuthority {
         subject: &NoveltySubject,
         group: &Value,
         barriers: &BTreeMap<String, Barrier>,
-    ) -> Result<()> {
+    ) -> Result<postgres::History> {
         let witness = &group["members"][0]["witness"];
         let manifest = &witness["source_manifest"];
         verify_signed(manifest, "manifest_fingerprint", None)?;
@@ -338,35 +422,11 @@ impl NoveltyAuthority {
             return Err(Error::Invalid);
         }
         let history = postgres::history(tx, frontier, false).await?;
+        self.recheck_manual(tx, &history, None).await?;
         history
             .verify_admissions(tx, &subject.fingerprint()?, &self.namespace)
             .await?;
-        for (family, reference) in ALL_FAMILIES.into_iter().zip(refs) {
-            let expected = if PG_FAMILIES.contains(&family) {
-                let cut = history.cut(family, frontier)?;
-                postgres::verify_cut(tx, &cut, frontier).await?;
-                cut
-            } else {
-                let version = reference["enumeration_contract_version"]
-                    .as_u64()
-                    .ok_or(Error::Invalid)?;
-                let (name, schema) = profile::source_for(family, version)?;
-                let barrier = barriers.get(name).ok_or(Error::Missing)?;
-                let expected = file_cut(family, schema, version)?;
-                let fp = pin(&expected["cut_fingerprint"])?;
-                let actual = barrier
-                    .directory
-                    .nested(&["closed-cuts", "sha256", &fp[..2], fp])?
-                    .read("manifest.json")?;
-                if actual != expected {
-                    return Err(Error::Invalid);
-                }
-                expected
-            };
-            if *reference != cut_reference(&expected) {
-                return Err(Error::Invalid);
-            }
-        }
+        verify_retained_cuts(tx, &history, frontier, refs, barriers).await?;
         let projection = identity::project(manifest.clone())?;
         if projection["revision_fingerprint"] != witness["projection_revision_fingerprint"] {
             return Err(Error::Invalid);
@@ -390,7 +450,8 @@ impl NoveltyAuthority {
         if *group != computed {
             return Err(Error::Conflict);
         }
-        verify_barriers(barriers)
+        verify_barriers(barriers)?;
+        Ok(history)
     }
 
     fn ensure_no_single_decision(&self, command: &CommandId) -> Result<()> {
@@ -529,6 +590,50 @@ impl ActionProof {
     }
 }
 
+fn check_qualification_directories(barriers: &BTreeMap<String, Barrier>) -> Result<()> {
+    for path in profile::QUALIFICATION_PATHS {
+        let lock = barriers.get(&path.join("/")).ok_or(Error::Missing)?;
+        profile::require_empty_source(lock)?;
+    }
+    Ok(())
+}
+
+async fn verify_retained_cuts(
+    tx: &Transaction<'_>,
+    history: &postgres::History,
+    frontier: i64,
+    refs: &[Value],
+    barriers: &BTreeMap<String, Barrier>,
+) -> Result<()> {
+    for (family, reference) in ALL_FAMILIES.into_iter().zip(refs) {
+        let version = reference["enumeration_contract_version"]
+            .as_u64()
+            .ok_or(Error::Invalid)?;
+        let expected = if PG_FAMILIES.contains(&family) || family == MANUAL_FAMILY {
+            let cut = history.cut(family, frontier)?;
+            postgres::verify_cut(tx, &cut, frontier).await?;
+            cut
+        } else {
+            let (name, schema) = profile::source_for(family, version)?;
+            let barrier = barriers.get(name).ok_or(Error::Missing)?;
+            let expected = file_cut(family, schema, version)?;
+            let fp = pin(&expected["cut_fingerprint"])?;
+            let actual = barrier
+                .directory
+                .nested(&["closed-cuts", "sha256", &fp[..2], fp])?
+                .read("manifest.json")?;
+            if actual != expected {
+                return Err(Error::Invalid);
+            }
+            expected
+        };
+        if *reference != cut_reference(&expected) {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
+
 fn verify_barriers(barriers: &BTreeMap<String, Barrier>) -> Result<()> {
     for barrier in barriers.values() {
         barrier.verify()?;
@@ -548,11 +653,13 @@ async fn lock_subject(tx: &Transaction<'_>, guard: &str) -> Result<()> {
 
 fn cut_frontier(refs: &[Value]) -> Result<i64> {
     let mut selected = None;
-    for reference in refs {
-        if !reference["source_family"]
-            .as_str()
-            .is_some_and(|family| PG_FAMILIES.contains(&family))
+    for (family, reference) in ALL_FAMILIES.into_iter().zip(refs) {
+        if reference["source_family"] != family
+            || (family == MANUAL_FAMILY && reference["enumeration_contract_version"] != 3)
         {
+            return Err(Error::Invalid);
+        }
+        if !PG_FAMILIES.contains(&family) && family != MANUAL_FAMILY {
             continue;
         }
         let frontier = reference["cut_boundary"]

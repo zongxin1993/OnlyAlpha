@@ -457,6 +457,26 @@ async fn load_publication(
     if load_confirmation(tx, subject.id(), &confirmed.command_id).await? != *confirmed {
         return Err(Error::Corrupt);
     }
+    publication_for_confirmation(tx, command, confirmed).await
+}
+
+/// Resolve both immutable commands in the caller's control snapshot. A
+/// confirmation supplied by another request still goes through load_publication.
+pub(crate) async fn load_confirmed_publication(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    confirmation: &CommandId,
+    publication: &CommandId,
+) -> Result<PublishedFactor> {
+    let confirmed = load_confirmation(tx, subject.id(), confirmation).await?;
+    publication_for_confirmation(tx, publication, &confirmed).await
+}
+
+async fn publication_for_confirmation(
+    tx: &Transaction<'_>,
+    command: &CommandId,
+    confirmed: &ConfirmedFactor,
+) -> Result<PublishedFactor> {
     let publish = Publish::new(command, confirmed)?;
     let original = publish
         .intent

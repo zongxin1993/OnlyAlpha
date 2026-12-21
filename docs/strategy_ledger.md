@@ -9,6 +9,8 @@ Ledger 是策略虚拟账，不修改券商现金，也不把账户合并均价�
 Research Runtime 不拥有 Strategy Ledger；Research Job 的收益或资金曲线属于 immutable Research Result，不构成 Cluster
 资本归因或正式交易账务。
 
+单簇有限现金下一开盘回测由配置 5 显式选择 `new_finite_cash`。当前资金、未释放预留及成交归属持续生效，已结束周期及估值按原顺序分段保留。通用 `new` 的新风险准入预算继续按累计命令、别名、日志和检查点计量。有限现金路径仍逐项核对原命令、别名、交易、费用和资金守恒，编码与重放沿用检查点 2，重开方式由调用者的独立配置决定。
+
 第一版只实现 Fixed Capital、单 Account、单币种、Long-only 股票/ETF、Average Cost Allocation 和 Linear PnL。它不实现
 Shared Pool、动态资本再分配、多币种换汇、融资、分红、System Ledger 或策略间资金转移。
 

@@ -54,3 +54,49 @@ fn actual_component_for_another_world_is_rejected_before_start() {
     );
     assert!(matches!(result, Err(Error::ContractExportMismatch { .. })));
 }
+
+#[test]
+fn frozen_market_rechecks_bytes_world_and_limits_on_every_open() {
+    let budget = ResourceBudget::default();
+    for world in [World::Market, World::MarketHistory] {
+        let bytes = component(world);
+        let digest = crate::sha256_hex(&bytes);
+        let open = |world, bytes: &[u8], budget, handles| {
+            ProviderComponent::frozen_market(world, bytes, &digest, budget, handles)
+        };
+        let original = open(world, &bytes, budget, 16).unwrap();
+        let first = original.instantiate().unwrap();
+        let second = open(world, &bytes, budget, 8)
+            .unwrap()
+            .instantiate()
+            .unwrap();
+        drop(first);
+        drop(second);
+        let mut changed = bytes.clone();
+        changed[0] ^= 1;
+        assert!(matches!(
+            open(world, &changed, budget, 16),
+            Err(Error::Sha256Mismatch { .. })
+        ));
+        let mut reduced = budget;
+        reduced.max_artifact_bytes = bytes.len() - 1;
+        assert!(matches!(
+            open(world, &bytes, reduced, 16),
+            Err(Error::InvalidArtifact(_))
+        ));
+        assert!(matches!(
+            open(world, &bytes, budget, 2),
+            Err(Error::InvalidBudget(_))
+        ));
+        let other = if matches!(world, World::Market) {
+            World::MarketHistory
+        } else {
+            World::Market
+        };
+        assert!(matches!(
+            open(other, &bytes, budget, 16),
+            Err(Error::ContractExportMismatch { .. })
+        ));
+        assert!(open(World::Broker, &bytes, budget, 16).is_err());
+    }
+}

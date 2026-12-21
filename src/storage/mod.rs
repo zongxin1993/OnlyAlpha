@@ -10,12 +10,13 @@ pub(crate) use clickhouse::{
 };
 pub(crate) use postgres::ControlWriter;
 pub(crate) use postgres::admission::{
-    admission_receipt, backtest_run_id, canonical, insert_command, insert_receipt,
-    observe_original_command, preparation_identity_taken, prepare_original,
-    read_backtest_preparation_by_id, read_preparation, read_preparation_record, research_run_id,
-    stamp,
+    OriginalPreparation, admission_receipt, backtest_run_id, canonical,
+    consume_backtest_reservation, insert_command, insert_receipt, observe_original_command,
+    preparation_identity_taken, prepare_original, read_backtest_preparation_by_id,
+    read_preparation, read_preparation_record, research_run_id, stamp,
 };
-pub(crate) use postgres::factor_build::{build_factor, read_ready_factor};
+pub(crate) use postgres::attempt;
+pub(crate) use postgres::factor_build::{build_factor, read_ready_factor, read_ready_factors};
 pub(crate) use postgres::{AuthoritySession, AuthorityTransaction, StorageError};
 
 use reqwest::Url;
@@ -47,6 +48,8 @@ impl PostgresSettings {
     }
 
     fn read(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self, PreflightError> {
+        crate::runtime_generation::require_business_view()
+            .map_err(|_| PreflightError::PostgresPermissions)?;
         let required = required_setting(lookup);
         let dsn = required("ONLYALPHA_POSTGRES_DSN")?;
         let builder_dsn = required("ONLYALPHA_POSTGRES_BUILDER_DSN")?;

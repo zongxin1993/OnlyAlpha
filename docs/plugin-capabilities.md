@@ -31,7 +31,7 @@
 | Tushare 历史数据 | 执行工件搭配独立的查询核验和日线核验工件。查询在宿主取得原页回执后交付已上市股票、基金候选或逐日核验的区间日历。日线从冻结资产、会话模板、原价量和实际因子重放。[装配](../plugs/onlyalpha-data-source-tushare/src/wasm.rs) · [日线归档](../plugs/onlyalpha-data-source-tushare/src/wasm/evidence.rs) · [工件专项](../plugs/onlyalpha-data-source-tushare/tests/wasm_artifacts.rs) | 每份安装绑定 XSHG、XSHE 或 XBSE。股票前复权要求显式基准。ETF 日线只支持 RAW，资产类型取自冻结标的规格。能力限于历史查询和授权 Probe。 |
 | Binance Spot Broker | 装配执行组件与独立核验器，通过会话查询、订阅、派发、撤单、对账及同步观察。[装配入口](../plugs/onlyalpha-broker-binance/src/component.rs) · [工件专项](../plugs/onlyalpha-broker-binance/tests/wasm_artifacts.rs) | Broker Journal 与 Runtime 分别拥有派发与应用回执。未知发送继续按原操作对账。Spot 余额不代表完整账户权益；USD-M 纯编码不授予派发能力。 |
 
-运行产品的安装和授权由对应应用负责。当前后端重写尚未启动。独立工件专项、回测命令行和协议算法各自验证其实际入口。内置[模拟券商](../crates/broker-virtual/README.md)随 Rust 基础库发行。
+独立插件按[发行规则](release-versioning.md#发行工件)交付编译后的 `.wasm` 二进制。宿主负责安装、核验和授权。独立工件专项、回测命令行和协议算法各自验证其实际入口。内置[模拟券商](../crates/broker-virtual/README.md)随 Rust 基础库发行。
 
 ## 发行单元与历史身份
 

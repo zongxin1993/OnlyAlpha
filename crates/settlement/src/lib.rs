@@ -1,5 +1,6 @@
 //! Pure scoped cash-securities Settlement; Plugin policy and Runtime admission stay outside.
 mod authority;
+mod finite;
 mod model;
 mod spot;
 pub use authority::Authority;

@@ -163,6 +163,36 @@ pub(crate) async fn rejects_partial_backtest_preparation(
     original.close().await;
 }
 
+/// One controlled read fault on the deployment operator's single connection.
+pub(crate) async fn missing_read(
+    sql: &'static [u8],
+) -> (
+    [(&'static str, String); 3],
+    oneshot::Receiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let config = isolated_config();
+    let [Host::Tcp(host)] = config.get_hosts() else {
+        panic!("需要本机 PostgreSQL 夹具");
+    };
+    let target = (
+        host.clone(),
+        config.get_ports().first().copied().unwrap_or(5432),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let endpoints = role_endpoints(&config, listener.local_addr().unwrap().port());
+    let (report, injected) = oneshot::channel();
+    let proxy = tokio::spawn(relay_connections(
+        listener,
+        target,
+        Arc::new(AtomicBool::new(true)),
+        ReadFault::Missing,
+        sql,
+        report,
+    ));
+    (endpoints, injected, proxy)
+}
+
 async fn relay_connections(
     listener: TcpListener,
     target: (String, u16),
@@ -207,6 +237,10 @@ async fn alter_record_read(
     intercepted_query: &'static [u8],
     report: oneshot::Sender<()>,
 ) -> io::Result<()> {
+    // Forward each protocol frame immediately, as in the commit fault relay.
+    // This connection may carry every transition of a single preparation.
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
     let (mut request, mut response) = client.into_split();
     let (mut reply, mut query) = server.into_split();
     let size = request.read_u32().await?;

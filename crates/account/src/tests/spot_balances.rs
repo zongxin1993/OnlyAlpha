@@ -63,6 +63,31 @@ fn apply(manager: &mut Manager, command: &Value) {
     assert_eq!(manager.apply(command).unwrap().status, Status::Applied);
 }
 
+#[test]
+fn spot_capacity_blocks_only_new_reservations_and_keeps_release_recoverable() {
+    let mut owner = Manager::new_checkpoint5(config("100.00")).unwrap();
+    let original = reserve(1, "first", amount("USDT", "1.00"), vec![]);
+    apply(&mut owner, &original);
+    let before = owner.checkpoint().unwrap();
+    let count = owner.journal_bytes;
+    owner.journal_bytes = 4 * 1024 * 1024;
+    assert_eq!(owner.apply(&original).unwrap().status, Status::Duplicate);
+    let next = reserve(2, "next", amount("USDT", "1.00"), vec![]);
+    assert_eq!(owner.apply(&next).unwrap_err().0, "ACCOUNT_JOURNAL_BOUND");
+    assert_eq!(owner.journal_bytes, 4 * 1024 * 1024);
+    assert_eq!(owner.checkpoint().unwrap(), before);
+    apply(&mut owner, &release(2, "first"));
+    let released = owner.checkpoint().unwrap();
+    let mut restored = Manager::new_checkpoint5(config("100.00")).unwrap();
+    restored.restore(&released.0, &released.1).unwrap();
+    assert_eq!(restored.checkpoint().unwrap(), released);
+    assert_eq!(
+        restored.journal_bytes,
+        count + 1 + serde_json::to_vec(&release(2, "first")).unwrap().len()
+    );
+    assert_balance(&restored, "USDT", "100.00", "100.00", "0.00");
+}
+
 fn assert_balance(account: &Manager, code: &str, total: &str, available: &str, frozen: &str) {
     let state = account.snapshot();
     assert_eq!(state["asset_balances"][code]["total"], total);

@@ -2,6 +2,10 @@
 
 This contract implements [ADR 0148](adr/0148-manual-strategy-admission-for-experimental-backtest.md) under the unchanged Project Constitution. Manual Backtest is an additional verified origin at the existing Strategy Freeze authority, not a bypass around immutable Strategy identity, Qualification, Promotion or execution admission.
 
+## Rust Backend 一期范围
+
+一期只接入认证的本地 operator 和有限作业 Worker。实际样本使用已封存的 BTCUSDT 一分钟现货，单次至多 1,440 根。手工策略为双均线，快慢周期分别取构建证书覆盖的 2 至 4，快线周期严格小于慢线。Callback 仅在可见事件上作出决策，交易按下一开盘处理。准备不产生订单和收益。下述 Web 与其他策略场景保留其原产品范围。
+
 ## User path and scope
 
 The formal Shipping Web path is: select a published exact Factor Revision, save the Strategy Definition, choose a data source, confirm the Strategy and prepare Backtest, wait for READY, separately confirm start, then inspect progress and results. The source selector uses the existing Product source query; Factor selection uses the existing Private Assets registry and exact-revision reader. No Study, Research Run, Agent connection or model call is required. Existing strategy and preparation history remains discoverable after reload, including tasks that have not created a Run.
@@ -28,7 +32,43 @@ Backtest preparation input version 2 carries a tagged origin. `MANUAL_STRATEGY` 
 
 使用已录制行情时，调用同一 `prepare_backtest` 并提交 V3。它在原 source 字段中增加 `kind=RECORDED_REVISION`、`market_data_revision_fingerprint`、`bar_semantic`、`start_ns` 和 `end_ns`。调用方可通过 `list_recorded_revisions` 按已获准的来源列示候选，明确选择一份修订。Backend 按原 Acquisition 和 Attempt 对应的 COMPLETE 结果与 Seal 校验 PostgreSQL 目录，通过精确 Segment 读取 ClickHouse。请求用左闭右开的 Bar 起点区间，每根闭合 Bar 的事件时间为该根的右端点。Backend 核对完整封存轴后取子窗。后续同窗修订有独立身份。同一准备命令重放仍绑定原修订与窗口。
 
-`release_manifest_fingerprint` 固定市场规则工件、版本与配置。本阶段通过 `validate_backtest_input` 重新打开已受理的准备和封存样本，把实读的标准 Bar 交给原规则。缺行、缺证、规则原件改变或授权撤销时，调用方可独立观察原准备回执，并按实际错误处理。执行阶段在 READY 前重新核验冻结输入，经 `OnlyAlphaRuntime` 运行同一交易循环。
+上述两种准备输入使用同一个 `release_manifest_fingerprint` 字段选择[发布清单 V3](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#本地-backtest-准备发布清单)。
+签发、受理、重开和验柱只接受完整的 V3 清单。重放已受理命令仍须查证原回执。
+清单缺件时不得补签，不得据此断言原命令未受理。
+
+当前映像只为具备[现货下一开盘执行能力 `/2`](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#有限作业执行能力与原工作绑定)
+和 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 的安装签发、受理和装配。
+准备选择输入及重开装配时，原清单的 Generation、ELF 和算子目录必须与原预约和实际加载的回调一致。
+V2、V3 准备输入和 V3 发布清单各自说明数据格式，均不授予执行权。
+
+部署签发时冻结验柱组件、交易组件、同一份单标的规则原件和一次采集时刻。
+清单的 `simulation` 使用以下精确值。十进制数量、倍率和费率使用字符串。
+
+```json
+{
+  "basis": "FROZEN_SIMULATION",
+  "reference_policy": "MODEL_NEXT_OPEN",
+  "initial_cash": "10000",
+  "currency": "USDT",
+  "positions": [],
+  "buy_multiplier": "1.0002",
+  "sell_multiplier": "0.9998",
+  "fee_rate": "0.001",
+  "fee_currency": "USDT"
+}
+```
+
+买卖开盘价按对应倍率全精度计算，费用按报价币计。目标量取实际冻结的策略回调，
+双均线样本为 0.01 BTC。捕获的规则只用于冻结模拟，不证明交易所在历史时点接受订单。
+`validate_backtest_input` 重开原预约、清单、签发凭证和封存样本，把实读的标准 Bar 交给原验柱规则。
+缺行、缺证、规则原件改变或授权撤销时，调用方可独立观察原准备回执，并按实际错误处理。
+
+READY 前按原预约核验数据修订、时间窗、验柱证据和交易规则。由原准备把实际
+`RunConfiguration`（版本 5，账户检查点版本 6）、账户与簇、策略修订、Generation、标的精度和费率投影至
+[`SpotModelConfig`](../contracts/wasm/v3/market.wit)，核对返回的规则、结算、费用及模型指纹。
+版本 5 的 `admission_limits` 固定为 `{"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"}`。
+已结束的订单数量不限制后续订单受理。资金、仓位、风险、市场规则、在途责任和资源预算仍逐项核对。
+最终准备和 Run 共同绑定这些执行输入与发布清单指纹，由 `OnlyAlphaRuntime` 运行统一交易循环。
 
 The original preparation owns data acquisition/materialization, executable validation, Freeze, Qualification and Promotion. It does not require a not-yet-produced admission in order to accept a manual preparation. Existing source authorization, namespace and physical-session checks remain mandatory. The expected active Generation is the Human-observed compare-and-set predecessor. The existing installed environment producer may prepare and activate the selected release in the same Registry under the original preparation Command; the durable environment output records the actual resulting Generation and original reserved-work binding. Readers and execution bind that actual Generation rather than substituting the predecessor. No new Runtime mode or parallel environment is introduced.
 
@@ -40,7 +80,7 @@ The reply reports that this original HTTP invocation did not start preparation; 
 
 ## 构建认证、作业输入校验和正式发布
 
-本节依据[ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md)演进；[有限作业契约](job-execution-contract.md)定义冻结输入、精确认证及正式结果成员。当前第一阶段只补契约，旧实现尚未切换。
+本节依据[ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md)演进；[有限作业契约](job-execution-contract.md)定义冻结输入、精确认证及正式结果成员。Rust Backend 的受理与 Worker 按下列边界交接。
 
 独立构建任务消费精确作者／因子版本、完整类型程序、实现及数值规范，对每个精确参数绑定执行受控的batch/event逐点比较、因果前缀、缺失值、warmup和必要状态恢复认证。创建不可变版本后自动构建默认参数，新参数单独认证。真实Research或手工Backtest准备不重复运行受控案例全集，不以有限样例声明全域证明。
 
@@ -49,6 +89,30 @@ The reply reports that this original HTTP invocation did not start preparation; 
 原准备Command仍拥有受理、保留Run和冻结意图。有效输入校验及精确构建证书的关系由原Authority持久化到PostgreSQL，不再先发布manifest文件再写引用。普通读取不能伪造producer、完成或Freeze许可。子进程原owner必须正向完成kill/wait/join；未知清理保留原归属并阻止发布。
 
 发布前中断先观察原Command／Run的真实提交与发布；已发布复用，确定未发布且获得新有效Claim才从冻结输入重算。无锁查空、错误码、调用方boolean或自签JSON不能证明未提交。取消终态不发布部分结果；已完成发布不被迟到取消撤销。
+
+### 原准备的推进、确认和取消
+
+所有操作使用同一认证管道和部署主体。外层信封为 `request_id`、`op` 和 `body`。下表列出正文中允许的字段。
+
+| 操作 | 请求 | 可观察结果 |
+| --- | --- | --- |
+| `advance_backtest_preparation` | 原 `preparation_command_id`、完整 `input`。V2 另带原验柱所需的 `market_data_revision_fingerprint`、`bar_semantic`、`start_ns`、`end_ns` | 固定选择、绑定原工作、登记唯一验证代次。并发推进观察已登记状态。 |
+| `read_backtest_preparation` | 原 `preparation_command_id`、完整 `input` | 只读返回原准备身份、`state`、`outputs` 和 `preparation_fingerprint`。尚未形成最终指纹时为 null。 |
+| `admit_backtest` | 原 `preparation_command_id`、原未来 `command_id`、最终 `preparation_fingerprint` | 按原证明创建唯一排队 Run。重放核对原回执和冻结登记。 |
+| `cancel_backtest_preparation` | 原 `preparation_command_id`、原未来 `command_id`、独立 `cancellation_command_id` | 先查已受理 Run。未消费时登记取消。已确认时返回原 Run 回执。八个普通调用位置之外保留一个准备取消位置，超额请求返回 `UNAVAILABLE` 且不落库。 |
+| `cancel_backtest` | 原创建命令 `command_id` | 在持有写权的宿主上取消原 Run，执行中须等待实际回收。 |
+
+准备依次保留 `INPUT_SELECTED`、`WORK_BOUND` 和 `VALIDATING`，验证代次绑定第三个修订。验证进程专用用途为 `BACKTEST_PREPARATION_VALIDATION`，不分配 Attempt。父端独立重算，核验原输出、进程状态、EOF 和回收后重锁原准备。验证确定被拒时保留阻断原因。回收不明时不补发验证，不释放工作。
+
+当前进程只使用 `ONLYALPHA_SPOT_PIPE_V2`。验证代次与 `BACKTEST_EXECUTION` 的 Attempt 分别绑定原请求。首次确认须重开原 READY 证据、原工作和实际装配，锁内再查授权后才消费原预约。当前契约下，跨代次的 READY 和已受理 Run 仍归原 Generation。退役声明、探针或组件一律拒绝。新映像不能代为确认、计算或重签。查询原回执和取消继续使用原身份与原授权，无须运行当前探针补件。
+
+签发写入前须再次核对策略、政策、发布原件、来源和原工作持有。确定拒绝时由原生产者把退出凭据与拒绝原因一同保留为 `BLOCKED/VALIDATION_FAILED`，原主体可显式取消。数据库不可达或提交结果不明时，先按原身份查证。监督未决时停止接受新验证，保留原槽。宿主关闭时先释放单写会话，再等待迟到进程和监督任务结束，不以迟到结果补签。
+
+重开历史资格时，按原工作绑定核对留存的执行映像、签发记录和两个市场组件。验证正文保留回调工件清单的原始字节，读取方据此核对原作者修订、原映像的算子目录和已签发的因子证书。切换 Generation 后仍可查验原决定。查验不在当前进程注册或执行历史回调，也不授予新作业执行权。
+
+准备就绪时为 `READY/INPUT_READY`，原事务内经 `RUNNING/CONFIRMING` 到 `READY/CONFIRMED`。最终准备指纹保持不变。受理结果不明时使用原 `observe_run` 与准备读入口核对。取消回执仅代表取消请求。活动验证须经 `CANCEL_REQUESTED` 并核对原代次收尾，已确认回收才可进入 `CANCELLED/OWNER_DRAINED`。提交已确认且预约未消费时，按原生命周期账本精确释放；未绑定不补建。准备与 Run 均不允许换 UUID 来规避未知结果。
+
+取消可能发生在登记验证代次之后、创建子进程之前。只有原监督任务和已提交的启动任务在期限内正常结束，且明确没有创建子进程时，才可用原代次、`validation_failure={"process":null,"reason":"Start"}` 和 `cancellation.exit=null` 证明启动已停止。此时不记录 PID 或进程回收标记。已经创建子进程时必须取得原 PID、实际退出状态、回收与任务结束证据。任务异常、超时、回收未决或仅观察到 PID 消失时，禁止签发、终结取消或释放工作绑定。
 
 ## Freeze, Qualification and Promotion
 

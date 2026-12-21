@@ -1,8 +1,12 @@
 //! Exclusive, unpublished economic work. It has no Store or dispatch receipt.
-use crate::{Components, Error, backtest_result::TranscriptParts, model::*};
+use crate::{Components, Error, model::*};
 use onlyalpha_domain::{base::OnlyDomainModel, numeric::OnlyDecimal, time::OnlyTimestamp};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 const PERPETUAL_RECONCILING: &str = "EXECUTION_PERPETUAL_RECONCILING";
 
@@ -38,6 +42,7 @@ pub struct WorkingStep {
     seal: Arc<()>,
     sequence: u64,
     input: Arc<Value>,
+    input_fingerprint: String,
     payload_fingerprint: String,
 }
 impl WorkingStep {
@@ -46,6 +51,10 @@ impl WorkingStep {
     }
     pub fn input(&self) -> &Value {
         &self.input
+    }
+    /// 本次成功应用的完整输入摘要，仅描述这一步，不证明其他前缀或外部原件。
+    pub fn input_fingerprint(&self) -> &str {
+        &self.input_fingerprint
     }
     pub fn payload_fingerprint(&self) -> &str {
         &self.payload_fingerprint
@@ -60,6 +69,8 @@ pub struct WorkingState {
     admissions: BTreeMap<String, Arc<MemoryAdmission>>,
     admission_orders: BTreeMap<String, String>,
     owners: Components,
+    position_order_book: OnceLock<Result<Value, Error>>,
+    current_book: OnceLock<Result<Value, Error>>,
     healthy: bool,
 }
 /// Produced only by the final economic barrier, never by deserializing a result.
@@ -76,6 +87,59 @@ struct FinishedWorkingReplay {
     completed: CompletedWorkingState,
     attribution: Option<AttributionOwnerWindow>,
     cash_position_fills: Vec<VerifiedCashPositionFill>,
+}
+
+// 核验只返回比较结果，不能把省去明细副本的中间值当作完成对象。
+struct ReplayCheck<'a> {
+    result: &'a Value,
+    points: &'a [Value],
+    checkpoint: Option<&'a Value>,
+}
+
+enum FinishOutput {
+    Complete(FinishedWorkingReplay),
+    Compared(bool),
+}
+
+impl ReplayCheck<'_> {
+    fn matches_rows(
+        &self,
+        header: &Value,
+        inputs: &[&Value],
+        transactions: &[(String, bool)],
+    ) -> bool {
+        let (Some(fields), Some(actual), Some(facts), Some(trades)) = (
+            header.as_object(),
+            self.result.as_object(),
+            self.result["facts"].as_array(),
+            self.result["trades"].as_array(),
+        ) else {
+            return false;
+        };
+        if actual.len() != fields.len() + 3
+            || actual.get("account_equity_timeline")
+                != Some(&header["runtime_performance"]["timeline"])
+            || fields
+                .iter()
+                .any(|(key, value)| actual.get(key) != Some(value))
+            || facts.len() != inputs.len()
+            || transactions.len() != inputs.len()
+        {
+            return false;
+        }
+        let mut trades = trades.iter();
+        for (index, ((transaction, is_trade), fact)) in transactions.iter().zip(facts).enumerate() {
+            if fact.as_object().map(|r| r.len()) != Some(3)
+                || fact.get("sequence") != Some(&Value::from(index as u64 + 1))
+                || fact.get("transaction").and_then(Value::as_str) != Some(transaction.as_str())
+                || fact.get("input") != Some(inputs[index])
+                || (*is_trade && trades.next() != Some(fact))
+            {
+                return false;
+            }
+        }
+        trades.next().is_none()
+    }
 }
 impl CompletedWorkingState {
     pub fn state(&self) -> &Value {
@@ -116,8 +180,44 @@ pub struct OriginalEvidence {
     origin: Value,
 }
 impl WorkingState {
+    /// Order 独立计量单条命令，调用方据此核对确证超限的最低字节数。
+    pub const MAX_ORDER_COMMAND_BYTES: usize = onlyalpha_order::Manager::MAX_COMMAND_BYTES;
+
+    /// 仅可读取已提交到当前工作前缀的订单命令。
+    pub fn recorded_order_commands(&self) -> Result<impl Iterator<Item = &Value>, Error> {
+        self.ready()?;
+        Ok(self.owners.order.recorded_commands())
+    }
+
     pub fn new(configuration: Value) -> Result<Self, Error> {
-        let owners = Components::new(configuration)?;
+        Self::with_owners(Components::new(configuration)?)
+    }
+    /// Opens an unpublished, whole-fill playback using the original Run and
+    /// frozen execution records. A configuration digest alone cannot open it.
+    pub fn for_next_open(
+        configuration: Value,
+        run: &Value,
+        frozen: &Value,
+        input_pin: &str,
+        policy: &Value,
+    ) -> Result<Self, Error> {
+        let owners = Components::for_next_open(configuration, run, frozen, input_pin, policy)?;
+        let mut state = Self::with_owners(owners)?;
+        state.evidence_binding = Some(hash(run));
+        Ok(state)
+    }
+    fn with_owners(mut owners: Components) -> Result<Self, Error> {
+        if owners.next_open_model.is_some() {
+            owners.cash_owners = Some(crate::components::CashOwners {
+                fee: Arc::new(crate::components::fee_owner(&owners.config)?),
+                settlement: Arc::new(crate::components::settlement_authority(&owners.config)?),
+            });
+        } else if owners.config["schema_version"] == 2 {
+            owners.working_settlement = Some((
+                owners.meta["settlement_authority"].clone(),
+                owners.settlement_owner()?,
+            ));
+        }
         let configuration_fingerprint = hash(owners.configuration());
         Ok(Self {
             configuration_fingerprint,
@@ -126,6 +226,8 @@ impl WorkingState {
             admissions: BTreeMap::new(),
             admission_orders: BTreeMap::new(),
             owners,
+            position_order_book: OnceLock::new(),
+            current_book: OnceLock::new(),
             healthy: true,
         })
     }
@@ -252,6 +354,16 @@ impl WorkingState {
         {
             return Err(err("EXECUTION_CASH_OBSERVATION_MISMATCH"));
         }
+        if self.owners.next_open_model.is_some() {
+            self.owners
+                .validate_cash_broker_terms(input, &broker, fact)?;
+            if input["op"] == "FILL"
+                && nonnegative(&input["payload"]["quantity"])?
+                    != nonnegative(&admission.input()["payload"]["request"]["quantity"]["value"])?
+            {
+                return Err(err("EXECUTION_WHOLE_FILL_QUANTITY_OR_COUNT"));
+            }
+        }
         if input["op"] == "TERMINAL" {
             let snapshot = self.order(id(&input["cluster"])?, order)?;
             let venue = &snapshot["venue_order_id"]["value"];
@@ -323,7 +435,10 @@ impl WorkingState {
         source: Option<&onlyalpha_broker::source::SourceHistory>,
     ) -> Result<OriginalEvidence, Error> {
         self.ready()?;
-        if self.evidence_binding.is_none() || self.owners.config["runtime_kind"] != "BACKTEST" {
+        if self.owners.next_open_model.is_some()
+            || self.evidence_binding.is_none()
+            || self.owners.config["runtime_kind"] != "BACKTEST"
+        {
             return Err(err("EXECUTION_MEMORY_ORIGINAL_BINDING"));
         }
         if self.owners.config["perpetual"]["execution_source_binding"] != broker.source_binding() {
@@ -369,7 +484,7 @@ impl WorkingState {
             self.healthy = false;
             return Err(err("EXECUTION_MEMORY_ORIGINAL_OWNER"));
         }
-        self.apply_inner(input, evidence.origin)
+        self.apply_inner(input, Some(evidence))
     }
     fn ready(&self) -> Result<(), Error> {
         if self.healthy {
@@ -384,25 +499,97 @@ impl WorkingState {
     pub fn apply(&mut self, input: &Value) -> Result<WorkingStep, Error> {
         self.ready()?;
         if let Err(error) = self.check_plain_input(input) {
-            self.healthy = false;
+            if self.owners.next_open_model.is_none() {
+                self.healthy = false;
+            }
             return Err(error);
         }
-        self.apply_inner(input, Value::Null)
+        self.apply_inner(input, None)
     }
-    fn apply_inner(&mut self, input: &Value, origin: Value) -> Result<WorkingStep, Error> {
+    // Each operation touches at most one order, one market decision and the
+    // supplied valuation sources. Retain the exact prior entries so aliases
+    // still fail in the original order. Sequence and input aliases are checked
+    // on the complete owner before building this private candidate.
+    fn cash_candidate(&self, input: &Value) -> Components {
+        let mut candidate = self.owners.clone_data();
+        let prior = &self.owners.meta;
+        let mut view = json!({
+            "margin_authority":prior["margin_authority"],
+            "marks":prior["marks"],"valuation_marks":prior["valuation_marks"],
+            "orders":{}, "markets":{}, "valuations":{}, "valuation_sources":{}
+        });
+        let mut select = |family: &str, key: &Value| {
+            if let Some(key) = key.as_str()
+                && let Some(entry) = prior[family].get(key)
+            {
+                view[family][key] = entry.clone();
+            }
+        };
+        let payload = &input["payload"];
+        select("orders", &payload["order"]);
+        select("markets", &payload["market"]["source_ref"]);
+        select("valuations", &payload["valuation"]["source_ref"]);
+        if let Some(marks) = payload["marks"].as_array() {
+            for mark in marks {
+                select("valuation_sources", &mark["source_ref"]);
+            }
+        }
+        candidate.meta = Arc::new(view);
+        candidate
+    }
+
+    fn install_cash_candidate(&mut self, mut candidate: Components) {
+        let mut changes = Arc::unwrap_or_clone(candidate.meta);
+        let meta = Arc::make_mut(&mut self.owners.meta);
+        for family in ["orders", "markets", "valuations", "valuation_sources"] {
+            let Value::Object(entries) = changes[family].take() else {
+                unreachable!("cash candidate index")
+            };
+            meta[family]
+                .as_object_mut()
+                .expect("cash index")
+                .extend(entries);
+        }
+        for family in ["marks", "valuation_marks", "margin_authority"] {
+            meta[family] = changes[family].take();
+        }
+        candidate.meta = Arc::clone(&self.owners.meta);
+        self.owners = candidate;
+    }
+
+    fn apply_inner(
+        &mut self,
+        input: &Value,
+        evidence: Option<OriginalEvidence>,
+    ) -> Result<WorkingStep, Error> {
         self.ready()?;
         self.healthy = false;
         let n = self.owners.validate_planning_input(input)?;
+        let next_sequence = self
+            .owners
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| err("EXECUTION_SEQUENCE_OVERFLOW"))?;
         self.owners.invalidate_payloads();
+        // apply_verified 在本次不可变借用上刚核对了所有者、前缀和原文。
+        let (origin, verified_hash) = match evidence {
+            Some(proof) => (proof.origin, Some(proof.input)),
+            None => (Value::Null, None),
+        };
         let spot = self.owners.config["schema_version"] == 4;
         let perpetual_observation =
             self.owners.config["schema_version"] == 3 && origin.get("observation").is_some();
         let perpetual_funding =
             self.owners.config["schema_version"] == 3 && input["op"] == "FUNDING";
-        let applied = if spot || perpetual_observation || perpetual_funding {
+        let finite = self.owners.next_open_model.is_some();
+        let applied = if spot || perpetual_observation || perpetual_funding || finite {
             // An observed venue event can conflict with the current economic proof after
             // several owners have computed entries. Install those entries only together.
-            let mut candidate = self.owners.clone_data();
+            let mut candidate = if finite {
+                self.cash_candidate(input)
+            } else {
+                self.owners.clone_data()
+            };
             let result = if spot {
                 candidate.spot_operation(input, &origin)
             } else {
@@ -410,14 +597,18 @@ impl WorkingState {
             };
             match result {
                 Ok(()) => {
-                    self.owners = candidate;
+                    if finite {
+                        self.install_cash_candidate(candidate);
+                    } else {
+                        self.owners = candidate;
+                    }
                     Ok(())
                 }
                 Err(_) if perpetual_observation => {
                     self.healthy = true;
                     return Err(err(PERPETUAL_RECONCILING));
                 }
-                Err(_) if matches!(input["op"].as_str(), Some("FILL" | "TERMINAL")) => {
+                Err(_) if spot && matches!(input["op"].as_str(), Some("FILL" | "TERMINAL")) => {
                     self.healthy = true;
                     return Err(err(crate::spot::RECONCILING));
                 }
@@ -446,19 +637,17 @@ impl WorkingState {
                 row["origin"] = origin;
             }
         }
-        self.owners.sequence = self
-            .owners
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| err("EXECUTION_SEQUENCE_OVERFLOW"))?;
+        self.owners.sequence = next_sequence;
         let sequence = self.owners.sequence;
-        let fingerprint = hash(input);
+        let fingerprint = verified_hash.unwrap_or_else(|| hash(input));
         let meta = Arc::make_mut(&mut self.owners.meta);
         meta["inputs"][text(&input["input_id"])?] = json!(fingerprint);
         meta["sources"][text(&input["source_ref"])?] = json!(fingerprint);
         meta["last_runtime_sequence"] = json!(n);
         meta["transactions"][sequence.to_string()] = json!(format!("ETX-{fingerprint}"));
         self.owners.invalidate_payloads();
+        self.position_order_book.take();
+        self.current_book.take();
         self.healthy = true;
         let input = Arc::new(input.clone());
         let payload_fingerprint = hash(
@@ -483,20 +672,49 @@ impl WorkingState {
             seal: Arc::clone(&self.seal),
             sequence,
             input,
+            input_fingerprint: fingerprint,
             payload_fingerprint,
         })
     }
     pub fn state(&self) -> Result<Value, Error> {
         self.ready()?;
-        Ok(self.owners.state_data())
+        let mut data = self.owners.state_data();
+        if let Some(cash) = &self.owners.cash_owners {
+            cash.capture(&mut data["execution"]);
+        }
+        Ok(data)
     }
     pub fn account_snapshot(&self) -> Result<Value, Error> {
         self.ready()?;
         Ok(self.owners.account.snapshot())
     }
     pub fn position_order_view(&self) -> Result<Value, Error> {
+        self.position_order_book().cloned()
+    }
+    /// Borrow the validated position and order relations for this working prefix.
+    pub fn position_order_book(&self) -> Result<&Value, Error> {
         self.ready()?;
-        self.owners.position_order_data()
+        self.position_order_book
+            .get_or_init(|| self.owners.position_order_data())
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+    /// Current exposure and unfinished orders for the next event. Unlike
+    /// position_order_book, this never represents the historical order set.
+    pub fn current_exposure_book(&self) -> Result<&Value, Error> {
+        self.ready()?;
+        if self.owners.cash_owners.is_none() {
+            return self.position_order_book();
+        }
+        self.current_book
+            .get_or_init(|| self.owners.current_cash_exposure())
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+    /// Exact checkpoint digest for a valuation, without serializing every order.
+    pub fn position_checkpoint_fingerprint(&self) -> Result<String, Error> {
+        self.ready()?;
+        self.owners.payload_digest(1)
     }
     pub fn order(&self, cluster: &str, order: &str) -> Result<Value, Error> {
         self.ready()?;
@@ -535,8 +753,13 @@ impl WorkingState {
         initial_ns: i64,
         final_ns: i64,
     ) -> Result<CompletedWorkingState, Error> {
-        self.finish_inner(inputs, binding, initial_ns, final_ns, None, None, None)
-            .map(|finished| finished.completed)
+        self.finish_with_input_refs(
+            &inputs.iter().collect::<Vec<_>>(),
+            binding,
+            initial_ns,
+            final_ns,
+            None,
+        )
     }
 
     /// Complete a finite run with the original Broker source's final hash.
@@ -548,6 +771,25 @@ impl WorkingState {
         final_ns: i64,
         broker_head: &str,
     ) -> Result<CompletedWorkingState, Error> {
+        self.finish_with_input_refs(
+            &inputs.iter().collect::<Vec<_>>(),
+            binding,
+            initial_ns,
+            final_ns,
+            Some(broker_head),
+        )
+    }
+
+    /// Borrow the original applied inputs through reconciliation. Each input
+    /// still has to match its transaction and the complete, ordered prefix.
+    pub fn finish_with_input_refs(
+        self,
+        inputs: &[&Value],
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+        broker_head: Option<&str>,
+    ) -> Result<CompletedWorkingState, Error> {
         self.finish_inner(
             inputs,
             binding,
@@ -555,7 +797,7 @@ impl WorkingState {
             final_ns,
             None,
             None,
-            Some(broker_head),
+            broker_head,
         )
         .map(|finished| finished.completed)
     }
@@ -573,7 +815,7 @@ impl WorkingState {
         end: AttributionOwnerCut,
     ) -> Result<(CompletedWorkingState, AttributionOwnerWindow), Error> {
         let finished = self.finish_inner(
-            inputs,
+            &inputs.iter().collect::<Vec<_>>(),
             binding,
             initial_ns,
             final_ns,
@@ -598,7 +840,7 @@ impl WorkingState {
         observations: Vec<CashFillObservation>,
     ) -> Result<(CompletedWorkingState, Vec<VerifiedCashPositionFill>), Error> {
         let finished = self.finish_inner(
-            inputs,
+            &inputs.iter().collect::<Vec<_>>(),
             binding,
             initial_ns,
             final_ns,
@@ -609,9 +851,41 @@ impl WorkingState {
         Ok((finished.completed, finished.cash_position_fills))
     }
 
+    /// 使用本次独立回放的所有者完成原有收尾，逐行比较经济结果，不生成第二份明细。
+    /// 调用方仍须独立核对市场、策略与场所来源。比较成功不授予发布权限。
+    pub fn matches_replay(
+        self,
+        inputs: &[&Value],
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+        result: &Value,
+        points: &[Value],
+        checkpoint: Option<&Value>,
+    ) -> Result<bool, Error> {
+        let check = ReplayCheck {
+            result,
+            points,
+            checkpoint,
+        };
+        match self.finish_economic(
+            inputs,
+            binding,
+            initial_ns,
+            final_ns,
+            None,
+            None,
+            None,
+            Some(check),
+        )? {
+            FinishOutput::Compared(matches) => Ok(matches),
+            FinishOutput::Complete(_) => unreachable!("comparison cannot publish a result"),
+        }
+    }
+
     fn finish_inner(
         self,
-        inputs: &[Value],
+        inputs: &[&Value],
         binding: &Value,
         initial_ns: i64,
         final_ns: i64,
@@ -619,10 +893,39 @@ impl WorkingState {
         observations: Option<Vec<CashFillObservation>>,
         broker_head: Option<&str>,
     ) -> Result<FinishedWorkingReplay, Error> {
+        match self.finish_economic(
+            inputs,
+            binding,
+            initial_ns,
+            final_ns,
+            cuts,
+            observations,
+            broker_head,
+            None,
+        )? {
+            FinishOutput::Complete(finished) => Ok(finished),
+            FinishOutput::Compared(_) => unreachable!("completion requires the full result"),
+        }
+    }
+
+    fn finish_economic(
+        mut self,
+        inputs: &[&Value],
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+        cuts: Option<(AttributionOwnerCut, AttributionOwnerCut)>,
+        observations: Option<Vec<CashFillObservation>>,
+        broker_head: Option<&str>,
+        check: Option<ReplayCheck<'_>>,
+    ) -> Result<FinishOutput, Error> {
         self.ready()?;
         fp(&binding["kernel_artifact"])?;
         fp(&binding["input_pin"])?;
-        if binding["configuration"] != hash(&self.owners.config) {
+        if binding["configuration"] != hash(&self.owners.config)
+            || self.owners.next_open_model.is_some()
+                && self.evidence_binding.as_ref() != Some(&hash(binding))
+        {
             return Err(err("MEMORY_BINDING_MISMATCH"));
         }
         if initial_ns > final_ns
@@ -635,7 +938,33 @@ impl WorkingState {
             if cuts.is_some() || observations.is_some() {
                 return Err(err("EXECUTION_SPOT_ATTRIBUTION_UNAVAILABLE"));
             }
-            return self.finish_spot(inputs, binding, initial_ns, final_ns, broker_head);
+            let finished = self.finish_spot(inputs, binding, initial_ns, final_ns, broker_head)?;
+            return Ok(if let Some(check) = check {
+                let completed = finished.completed;
+                FinishOutput::Compared(
+                    completed.result() == check.result
+                        && completed.equity_points() == check.points
+                        && check
+                            .checkpoint
+                            .is_none_or(|c| c == completed.account_checkpoint()),
+                )
+            } else {
+                FinishOutput::Complete(finished)
+            });
+        }
+        if self.owners.next_open_model.is_some() && (cuts.is_some() || observations.is_some()) {
+            return Err(err("EXECUTION_NEXT_OPEN_ATTRIBUTION_UNSUPPORTED"));
+        }
+        // No further preview or lookup is possible after this consuming barrier.
+        self.position_order_book.take();
+        self.current_book.take();
+        self.admissions.clear();
+        self.admission_orders.clear();
+        if let Some(cash) = self.owners.cash_owners.take() {
+            cash.capture(Arc::make_mut(&mut self.owners.meta));
+            self.owners.invalidate_payloads();
+            // Check the complete archived order set once before closing.
+            self.owners.verify_position_orders()?;
         }
         if let Some((start, end)) = &cuts {
             self.check_attribution_cuts(binding, start, end)?;
@@ -648,14 +977,12 @@ impl WorkingState {
         if let Some(head) = broker_head {
             fp(&json!(head))?;
         }
-        let mut fee = boundary(onlyalpha_fee::Manager::new(
-            self.owners.meta["fee_authority"]["config"].clone(),
-            usize::try_from(uint(&self.owners.meta["fee_authority"]["capacity"])?)
-                .map_err(|_| err("RECONCILIATION_FEE_CAPACITY"))?,
-        ))?;
+        let mut fee = crate::components::fee_owner(&self.owners.config)?;
         let mut expected = BTreeMap::new();
-        let mut facts = Vec::with_capacity(inputs.len());
-        let mut trades = Vec::new();
+        let mut transactions = Vec::with_capacity(inputs.len());
+        let mut input_hashes = Vec::with_capacity(inputs.len());
+        let mut input_digest = Sha256::new();
+        input_digest.update(b"[");
         let mut funding_prefixes = serde_json::Map::new();
         let market_cut = inputs
             .iter()
@@ -663,19 +990,27 @@ impl WorkingState {
             .then(|| self.owners.funding_cut())
             .transpose()?;
         let mut seen_native_fills = std::collections::BTreeSet::new();
-        for (i, input) in inputs.iter().enumerate() {
+        for (i, &input) in inputs.iter().enumerate() {
             let sequence = i as u64 + 1;
-            let transaction = format!("ETX-{}", hash(input));
+            // 同一份规范字节同时核对交易身份和整个有序输入数组的摘要。
+            let canonical = onlyalpha_json::compact_bytes(input);
+            if i != 0 {
+                input_digest.update(b",");
+            }
+            input_digest.update(&canonical);
+            let input_hash = hash_canonical(&canonical);
+            let transaction = format!("ETX-{input_hash}");
             let time = input["time"]
                 .as_i64()
                 .ok_or_else(|| err("RESULT_INPUT_TIME"))?;
             if time < initial_ns
                 || time > final_ns
                 || self.owners.meta["transactions"][sequence.to_string()] != transaction
-                || self.owners.meta["inputs"][text(&input["input_id"])?] != hash(input)
+                || self.owners.meta["inputs"][text(&input["input_id"])?] != input_hash
             {
                 return Err(err("MEMORY_COMPLETION_PREFIX"));
             }
+            input_hashes.push(input_hash);
             let native = input["op"] == "FILL"
                 && input["payload"]["schema_version"] == 2
                 && input["payload"]["broker"].is_object();
@@ -691,7 +1026,6 @@ impl WorkingState {
             if let Some(value) = &normalized {
                 crate::reconciliation::record_fee_input(value.as_ref(), &mut fee, &mut expected)?;
             }
-            let fact = json!({"sequence":sequence,"transaction":transaction,"input":input});
             if input["op"] == "FUNDING" {
                 let identity = id(&input["payload"]["fact"]["fact_id"])?;
                 if market_cut
@@ -705,23 +1039,36 @@ impl WorkingState {
                     funding_prefixes.insert(identity.into(), original.clone());
                 }
             }
-            if input["op"] == "FILL" && !duplicate {
-                trades.push(fact.clone());
-            }
-            facts.push(fact);
+            transactions.push((transaction, input["op"] == "FILL" && !duplicate));
         }
+        drop(seen_native_fills);
+        input_digest.update(b"]");
+        let input_digest = digest_hex(&input_digest.finalize());
         if fee.checkpoint() != self.owners.meta["fee_authority"] {
             return Err(err("RECONCILIATION_FEE_HISTORY_UNAVAILABLE"));
         }
-        let owners = self.owners.payloads()?;
-        let (totals, differences) = crate::reconciliation::compare(
+        drop(fee);
+        let orders = crate::backtest_result::TranscriptOrders::capture(&self.owners.order);
+        let owners = self.owners.completion_records(cuts.is_some())?;
+        let account = &owners.account;
+        if self.owners.next_open_model.is_some() {
+            let record = &self.owners.meta["settlement_authority"];
+            let mut settlement = crate::components::settlement_authority(&self.owners.config)?;
+            boundary(settlement.restore_with_orders(
+                record,
+                &onlyalpha_settlement::digest(record),
+                self.owners.order.snapshots(),
+            ))?;
+        }
+        let (totals, differences) = crate::reconciliation::compare_commands(
             &self.owners.config,
-            &owners[2],
-            &owners[3],
+            account,
+            owners.ledger.fields(),
             &expected,
             self.owners.precision,
+            boundary(self.owners.account.checkpoint_fee_commands(account))?,
         )?;
-        let mut source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":hash(&self.owners.config),"inputs":hash(&json!(inputs)),"rows":inputs.len()});
+        let mut source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":hash(&self.owners.config),"inputs":input_digest,"rows":inputs.len()});
         if let Some(head) = broker_head {
             source["broker_source_head"] = json!(head);
         }
@@ -731,53 +1078,116 @@ impl WorkingState {
         let reconciliation = json!({"schema_version":1,"source":source,"status":if differences.is_empty(){"MATCHED"}else{"MISMATCHED"},"totals":totals,"differences":differences});
         let initial = OnlyTimestamp::from_unix_nanos(initial_ns.into());
         let final_time = OnlyTimestamp::from_unix_nanos(final_ns.into());
-        let manifest = json!({"schema_version":1,"configuration":hash(&self.owners.config),"kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],"initial_time":initial.to_record(),"final_time":final_time.to_record(),"inputs":inputs.iter().map(hash).collect::<Vec<_>>()});
-        let performance = boundary(self.owners.account.performance(&initial))?.record();
-        let equity_points = equity_points(inputs, &performance)?;
-        let window = cuts
-            .map(|(start, end)| {
-                attribution::owner_window(start, end, &facts, &expected, &owners[2], &owners[3])
-            })
-            .transpose()?;
-        let cash_position_fills = observations
-            .map(|observations| {
-                self.verified_cash_position_fills(binding, &trades, &expected, observations)
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let result = self
-            .owners
-            .assemble_transcript(
-                &manifest,
-                &json!({"schema_version":1,"status":"COMPLETED","reason":null}),
-                TranscriptParts {
-                    source,
-                    reconciliation,
-                    runtime_performance: performance,
-                    facts,
-                    trades,
-                },
-            )?
-            .into_record();
+        let mut manifest = json!({"schema_version":1,"configuration":hash(&self.owners.config),"kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],"initial_time":initial.to_record(),"final_time":final_time.to_record()});
+        manifest["inputs"] =
+            Value::Array(input_hashes.iter().cloned().map(Value::String).collect());
+        let make_rows = |transactions: Vec<(String, bool)>| {
+            let mut facts = Vec::with_capacity(inputs.len());
+            let mut trades = Vec::new();
+            for (i, (input, (transaction, is_trade))) in
+                inputs.iter().copied().zip(transactions).enumerate()
+            {
+                let mut fact = json!({"sequence":i as u64 + 1});
+                fact["transaction"] = Value::String(transaction);
+                fact["input"] = input.clone();
+                if is_trade {
+                    trades.push(fact.clone());
+                }
+                facts.push(fact);
+            }
+            (facts, trades)
+        };
+        // 普通回放只留下 Account 做逐笔独立复演。归因和仓位周期需要先读原组件与事实。
+        let replay = |account_owner: &onlyalpha_account::Manager| {
+            let performance = boundary(account_owner.performance(&initial))?.into_record();
+            let points = equity_points_for_hashes(input_hashes, &performance)?;
+            Ok::<_, Error>((performance, points))
+        };
+        self.owners.invalidate_payloads();
+        let parts = self.owners.transcript_parts(
+            &manifest,
+            &json!({"schema_version":1,"status":"COMPLETED","reason":null}),
+            &owners.position["state"],
+            orders,
+            source,
+            reconciliation,
+        );
+        drop(manifest);
+        let mut window = None;
+        let mut cash_position_fills = Vec::new();
+        let (completed_state, header, replayed, rows) = if cuts.is_none() && observations.is_none()
+        {
+            drop(expected);
+            let account_owner = Arc::clone(&self.owners.account);
+            if let Some(check) = check {
+                // 逐个检查组件状态，无须组装随后即丢弃的整棵状态树。
+                drop(self.owners);
+                let checkpoint = owners.into_replay_checkpoint();
+                let header = parts.map(|parts| parts.into_header());
+                let (performance, points) = replay(&account_owner)?;
+                drop(account_owner);
+                let trade_count = transactions.iter().filter(|(_, trade)| *trade).count();
+                let value = header?.with_counts(performance, inputs.len(), trade_count);
+                if value["run"]["status"] != "COMPLETED" {
+                    return Err(err("MEMORY_ECONOMIC_COMPLETION_REFUSED"));
+                }
+                let checkpoint = checkpoint?;
+                return Ok(FinishOutput::Compared(
+                    check.matches_rows(&value, inputs, &transactions)
+                        && points == check.points
+                        && check.checkpoint.is_none_or(|c| c == checkpoint.as_ref()),
+                ));
+            }
+            let state = self.owners.into_completed_state(owners);
+            let header = parts.map(|parts| parts.into_header());
+            let replayed = replay(&account_owner)?;
+            drop(account_owner);
+            (state, header, replayed, make_rows(transactions))
+        } else {
+            let replayed = replay(&self.owners.account)?;
+            let (facts, trades) = make_rows(transactions);
+            window = cuts
+                .map(|(start, end)| {
+                    let crate::components::LedgerEvidence::Complete(ledger) = &owners.ledger else {
+                        return Err(err("EXECUTION_CHECKPOINT_COMPONENTS"));
+                    };
+                    attribution::owner_window(start, end, &facts, &expected, account, ledger)
+                })
+                .transpose()?;
+            if let Some(observations) = observations {
+                cash_position_fills =
+                    self.verified_cash_position_fills(binding, &trades, &expected, observations)?;
+            }
+            (
+                self.owners.into_completed_state(owners),
+                parts.map(|parts| parts.into_header()),
+                replayed,
+                (facts, trades),
+            )
+        };
+        let (performance, equity_points) = replayed;
+        let (facts, trades) = rows;
+        let result = header?.assemble(performance, facts, trades).into_record();
         if result["run"]["status"] != "COMPLETED" {
             return Err(err("MEMORY_ECONOMIC_COMPLETION_REFUSED"));
         }
+        let (state, account_checkpoint) = completed_state?;
         let completed = CompletedWorkingState {
-            state: self.owners.state_data(),
             result,
-            account_checkpoint: boundary(self.owners.account.checkpoint_record())?.0,
+            account_checkpoint,
             equity_points,
+            state,
         };
-        Ok(FinishedWorkingReplay {
+        Ok(FinishOutput::Complete(FinishedWorkingReplay {
             completed,
             attribution: window,
             cash_position_fills,
-        })
+        }))
     }
 
     fn finish_spot(
         self,
-        inputs: &[Value],
+        inputs: &[&Value],
         binding: &Value,
         initial_ns: i64,
         final_ns: i64,
@@ -785,7 +1195,7 @@ impl WorkingState {
     ) -> Result<FinishedWorkingReplay, Error> {
         let mut facts = Vec::with_capacity(inputs.len());
         let mut trades = Vec::new();
-        for (index, input) in inputs.iter().enumerate() {
+        for (index, &input) in inputs.iter().enumerate() {
             let sequence = index as u64 + 1;
             let time = input["time"]
                 .as_i64()
@@ -821,7 +1231,7 @@ impl WorkingState {
             "kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],
             "initial_time":OnlyTimestamp::from_unix_nanos(initial_ns.into()).to_record(),
             "final_time":OnlyTimestamp::from_unix_nanos(final_ns.into()).to_record(),
-            "inputs":inputs.iter().map(hash).collect::<Vec<_>>()});
+            "inputs":inputs.iter().copied().map(hash).collect::<Vec<_>>()});
         let mut performance = json!({"schema_version":1,"status":"UNAVAILABLE",
             "reason":"SPOT_PORTFOLIO_VALUATION_UNAVAILABLE","summary":null,"timeline":[]});
         let mut equity = Vec::new();
@@ -832,8 +1242,8 @@ impl WorkingState {
                 .performance(&OnlyTimestamp::from_unix_nanos(initial_ns.into()))
             {
                 Ok(result) => {
-                    performance = result.record();
-                    equity = equity_points(inputs, &performance)?;
+                    performance = result.into_record();
+                    equity = equity_points(inputs.iter().copied(), &performance)?;
                 }
                 Err(error) if error.to_string() == "ACCOUNT_SPOT_EQUITY_UNAVAILABLE" => (),
                 Err(error) => return Err(Error(error.to_string())),
@@ -841,27 +1251,28 @@ impl WorkingState {
         }
         let result = self
             .owners
-            .assemble_transcript(
+            .transcript_parts(
                 &manifest,
                 &json!({"schema_version":1,"status":"COMPLETED","reason":null}),
-                TranscriptParts {
-                    source,
-                    reconciliation,
-                    runtime_performance: performance,
-                    facts,
-                    trades,
-                },
+                &self.owners.position.state(),
+                crate::backtest_result::TranscriptOrders::Record(
+                    boundary(self.owners.order.checkpoint_record())?.0,
+                ),
+                source,
+                reconciliation,
             )?
+            .into_header()
+            .assemble(performance, facts, trades)
             .into_record();
         if result["run"]["status"] != "COMPLETED" {
             return Err(err("MEMORY_ECONOMIC_COMPLETION_REFUSED"));
         }
         Ok(FinishedWorkingReplay {
             completed: CompletedWorkingState {
-                state: self.owners.state_data(),
                 result,
                 account_checkpoint: boundary(self.owners.account.checkpoint_record())?.0,
                 equity_points: equity,
+                state: self.owners.into_state_data(),
             },
             attribution: None,
             cash_position_fills: Vec::new(),
@@ -875,6 +1286,13 @@ pub(crate) fn equity_points<'a>(
     inputs: impl IntoIterator<Item = &'a Value>,
     performance: &Value,
 ) -> Result<Vec<Value>, Error> {
+    equity_points_for_hashes(inputs.into_iter().map(hash), performance)
+}
+
+fn equity_points_for_hashes(
+    hashes: impl IntoIterator<Item = String>,
+    performance: &Value,
+) -> Result<Vec<Value>, Error> {
     use onlyalpha_domain::numeric::OnlyDecimal;
     let number = |v: &Value| -> Result<OnlyDecimal, Error> {
         boundary(
@@ -883,10 +1301,10 @@ pub(crate) fn equity_points<'a>(
                 .parse(),
         )
     };
-    let causes = inputs
+    let causes = hashes
         .into_iter()
         .enumerate()
-        .map(|(i, v)| (hash(v), i as u64 + 1))
+        .map(|(i, hash)| (hash, i as u64 + 1))
         .collect::<BTreeMap<_, _>>();
     let mut peak = number(&performance["summary"]["initial_equity"])?;
     let mut maximum: Option<OnlyDecimal> = None;

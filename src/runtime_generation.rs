@@ -1,12 +1,14 @@
 //! Deployment-owned artifact, Generation and original work-binding authority.
 
 mod build_evidence;
+pub(crate) mod diagnostic;
 mod ledger;
-mod native;
 mod market_rules;
+mod native;
 mod operator;
 mod release;
 mod storage;
+mod work;
 
 use std::{
     fmt,
@@ -18,7 +20,7 @@ use onlyalpha_json::{Value, encode_record, json, parse_record};
 use rustix::io::Errno;
 
 use crate::{
-    admission::{AuthenticatedSubject, CommandId},
+    admission::{AuthenticatedSubject, CommandId, RunCommandKind},
     factor_build::ReadyFactorBinding,
     factor_confirmation::PublishedFactor,
     storage::{sha256_hex, uuid4},
@@ -27,17 +29,27 @@ use build_evidence::BuildEvidence;
 use ledger::{Event, EventKind, Journal};
 use native::LoadedRuntime;
 use storage::{Access, Directory};
+use work::work_reason;
+pub(crate) use work::{ExecutionHold, VerifiedExecution};
 
-pub use native::describe_native_runtime;
+pub use native::{describe_native_runtime, execution_advertised};
 pub use operator::{GenerationOperatorCommand, run_generation_operator};
 mod deployment;
-pub(crate) use deployment::require_issued;
+pub(crate) use deployment::{require_business_view, require_issued};
 pub(crate) use release::BACKTEST_PROFILE;
 
 const LIMIT: usize = 8 * 1024 * 1024;
 const NAMESPACE_RECORD: &str = ".semantic-store.json";
 const LEDGER: &str = "generation-events.jsonl";
 const LIFECYCLE_LOCK: &str = ".generation-authority.lock";
+
+/// 仅 Worker 启动需要在建立控制会话前核准本次程序。描述命令仍可供部署方独立核对。
+pub(crate) fn approved_worker() -> Result<Value> {
+    require_business_view()?;
+    let loaded = LoadedRuntime::capture()?;
+    BuildEvidence::approval(&loaded.build_handoff, None)?;
+    Ok(loaded.installed)
+}
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -116,11 +128,12 @@ pub(crate) struct RuntimeGenerations {
     namespace: String,
 }
 
-/// Live shared lifecycle lock and verified original binding for a formal new Research submission.
+/// Live shared lifecycle lock and verified original binding for a formal submission.
 /// Keep this returned value alive through the PostgreSQL outcome, including an unknown outcome.
 pub(crate) struct RuntimeInputHold {
     journal: Journal,
     loaded: LoadedRuntime,
+    kind: RunCommandKind,
     work_id: CommandId,
     work_owner: String,
     generation: String,
@@ -133,6 +146,10 @@ pub(crate) struct RuntimeInputHold {
 }
 
 impl RuntimeInputHold {
+    pub(crate) fn require_execution(&self) -> Result<()> {
+        self.loaded.require_execution(self.kind)
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         self.journal.verify()?;
         verify_installed(&self.journal, &self.loaded)?;
@@ -151,7 +168,8 @@ impl RuntimeInputHold {
         factor: &PublishedFactor,
         ready: &ReadyFactorBinding,
     ) -> Result<AuthoringGeneration> {
-        if self.work_owner != subject.id()
+        if self.kind != RunCommandKind::Research
+            || self.work_owner != subject.id()
             || factor.owner_subject_id() != subject.id()
             || factor.factor_id() != ready.factor_id()
             || factor.revision_fingerprint() != ready.revision_fingerprint()
@@ -238,6 +256,7 @@ impl RuntimeGenerations {
     }
 
     fn target(semantic_root: &Path, namespace: &str) -> Result<Self> {
+        diagnostic::namespace(namespace)?;
         if !uuid4(namespace) {
             return Err(Error::Invalid);
         }
@@ -259,6 +278,7 @@ impl RuntimeGenerations {
     /// image. A draining image can serve its existing work after activation
     /// moves on. New work and its exact binding are checked by their own owner.
     pub(crate) fn verify_current_image(&self) -> Result<()> {
+        diagnostic::primary()?;
         let journal = self.journal(false)?;
         let loaded = LoadedRuntime::capture()?;
         let generation = text(&loaded.manifest, "runtime_generation_fingerprint")?;
@@ -283,6 +303,7 @@ impl RuntimeGenerations {
         let generation = text(&loaded.manifest, "runtime_generation_fingerprint")?.to_owned();
         let mut journal = self.journal(true)?;
         install(&journal, &loaded, &witness)?;
+        witness.verify_approval()?;
         if !journal.history().contains_generation(&generation) {
             journal.append(operator, at, Event::new(EventKind::Prepared, &generation))?;
         }
@@ -296,6 +317,7 @@ impl RuntimeGenerations {
             .require_activation_candidate_or_active(&generation)?;
         verify_installed(&journal, &loaded)?;
         journal.verify()?;
+        witness.verify_approval()?;
         Ok(generation)
     }
 
@@ -308,6 +330,7 @@ impl RuntimeGenerations {
         expected: Option<&str>,
         at: OnlyUtcDateTime,
     ) -> Result<Value> {
+        diagnostic::primary()?;
         require_digest(generation)?;
         if let Some(expected) = expected {
             require_digest(expected)?;
@@ -370,27 +393,25 @@ impl RuntimeGenerations {
         Ok(original.clone())
     }
 
-    /// Bind the reserved original Research work to the exact active generation.
-    pub(crate) fn bind_research_work(
+    /// Bind a reserved Run once. On reentry the original assignment wins even
+    /// after cutover, but a new root binding must use the active Generation.
+    pub(crate) fn bind_work(
         &self,
+        kind: RunCommandKind,
         owner: &AuthenticatedSubject,
         work: &CommandId,
         generation: &str,
         at: OnlyUtcDateTime,
     ) -> Result<Value> {
         require_digest(generation)?;
+        diagnostic::work(owner.id(),kind,work.as_str())?;
         let mut journal = self.journal(true)?;
-        if let Some(binding) = journal.history().binding(work.as_str()) {
+        let binding = journal.history().binding(work.as_str());
+        if binding.is_some() {
             journal
                 .history()
-                .verify_research_binding(work.as_str(), generation)?;
-            if binding["actor"] != owner.id() {
-                return Err(Error::WorkBindingConflict);
-            }
-            journal.verify()?;
-            return Ok(binding.clone());
-        }
-        if journal.history().active() != Some(generation) {
+                .verify_work_binding(kind, work.as_str(), owner.id(), generation)?;
+        } else if journal.history().active() != Some(generation) {
             return Err(Error::WorkBindingConflict);
         }
         let loaded = LoadedRuntime::capture()?;
@@ -398,15 +419,23 @@ impl RuntimeGenerations {
             return Err(Error::WrongImage);
         }
         verify_installed(&journal, &loaded)?;
+        if kind == RunCommandKind::Backtest {
+            loaded.require_execution(kind)?;
+        }
+        if let Some(original) = binding {
+            journal.verify()?;
+            return Ok(original.clone());
+        }
         let mut event = Event::new(EventKind::Bound, generation);
-        event.reason = "research".into();
+        event.reason = work_reason(kind).into();
         event.work = work.as_str().into();
         journal.append(owner, at, event)
     }
 
     /// Release after the owning application has durably resolved the work and dropped its holds.
-    pub(crate) fn release_research_work(
+    pub(crate) fn release_work(
         &self,
+        kind: RunCommandKind,
         operator: &AuthenticatedSubject,
         work: &CommandId,
         generation: &str,
@@ -414,26 +443,67 @@ impl RuntimeGenerations {
     ) -> Result<Value> {
         require_digest(generation)?;
         let mut journal = self.journal(true)?;
-        if let Some(prior) = journal
-            .history()
-            .release_receipt(work.as_str(), generation)?
+        if let Some(prior) =
+            journal
+                .history()
+                .release_receipt(kind, work.as_str(), operator.id(), generation)?
         {
             journal.verify()?;
             return Ok(prior.clone());
         }
         journal
             .history()
-            .verify_research_binding(work.as_str(), generation)?;
+            .verify_work_binding(kind, work.as_str(), operator.id(), generation)?;
         let mut event = Event::new(EventKind::Released, generation);
         event.work = work.as_str().into();
-        event.reason = "research".into();
+        event.reason = work_reason(kind).into();
         journal.append(operator, at, event)
+    }
+
+    /// Prove absence from the complete lifecycle history, including a binding
+    /// whose database transaction never returned. A missing journal is an error.
+    pub(crate) fn reserved_backtest(
+        &self,
+        owner: &AuthenticatedSubject,
+        work: &CommandId,
+        generation: &str,
+    ) -> Result<Option<Value>> {
+        let journal = self.journal(false)?;
+        require_digest(generation)?;
+        let history = journal.history();
+        if !history.contains_generation(generation) {
+            return Err(Error::Missing);
+        }
+        let Some(binding) = history.binding(work.as_str()) else {
+            journal.verify()?;
+            return Ok(None);
+        };
+        let release = history.release_receipt(
+            RunCommandKind::Backtest,
+            work.as_str(),
+            owner.id(),
+            generation,
+        )?;
+        journal.verify()?;
+        Ok(Some(json!({"binding":binding,"release":release})))
     }
 
     /// Independently read the original retained occurrence, including a released binding.
     /// This read is available without the old ELF actually running and grants no execution.
-    pub(crate) fn observe_research_work(
+    pub(crate) fn observe_work(
         &self,
+        kind: RunCommandKind,
+        owner: &AuthenticatedSubject,
+        work: &CommandId,
+        generation: &str,
+    ) -> Result<Value> {
+        self.observe_binding(Some(kind), owner, work, generation)
+    }
+
+    fn observe_binding(
+        &self,
+        expected: Option<RunCommandKind>,
+        owner: &AuthenticatedSubject,
         work: &CommandId,
         generation: &str,
     ) -> Result<Value> {
@@ -442,24 +512,30 @@ impl RuntimeGenerations {
         let binding = journal
             .history()
             .binding(work.as_str())
+            .filter(|binding| binding["actor"] == owner.id())
             .ok_or(Error::Missing)?;
-        if binding["kind"] != EventKind::Bound.wire()
-            || binding["reason"] != "research"
-            || binding["generation_fingerprint"] != generation
-        {
+        let kind = match text(binding, "reason")? {
+            "research" => RunCommandKind::Research,
+            "backtest" => RunCommandKind::Backtest,
+            _ => return Err(Error::WorkBindingConflict),
+        };
+        if expected.is_some_and(|expected| expected != kind) {
             return Err(Error::WorkBindingConflict);
         }
-        let release = journal
-            .history()
-            .release_receipt(work.as_str(), generation)?;
+        let release =
+            journal
+                .history()
+                .release_receipt(kind, work.as_str(), owner.id(), generation)?;
         verify_retained_native(&journal, generation)?;
         journal.verify()?;
         Ok(json!({"binding": binding, "release": release}))
     }
 
     /// Formal new-work check of the exact original binding and this process' current image.
-    pub(crate) fn hold_research_work(
+    pub(crate) fn hold_work(
         &self,
+        kind: RunCommandKind,
+        owner: &AuthenticatedSubject,
         work: &CommandId,
         generation: &str,
     ) -> Result<RuntimeInputHold> {
@@ -467,12 +543,7 @@ impl RuntimeGenerations {
         let journal = self.journal(false)?;
         journal
             .history()
-            .verify_research_binding(work.as_str(), generation)?;
-        let original = journal
-            .history()
-            .binding(work.as_str())
-            .ok_or(Error::Missing)?;
-        let work_owner = text(original, "actor")?.to_owned();
+            .verify_work_binding(kind, work.as_str(), owner.id(), generation)?;
         let loaded = LoadedRuntime::capture()?;
         if loaded.manifest["runtime_generation_fingerprint"] != generation {
             return Err(Error::WrongImage);
@@ -481,8 +552,9 @@ impl RuntimeGenerations {
         journal.verify()?;
         Ok(RuntimeInputHold {
             journal,
+            kind,
             work_id: work.clone(),
-            work_owner,
+            work_owner: owner.id().into(),
             generation: generation.into(),
             artifact: text(&loaded.artifact, "artifact_sha256")?.into(),
             installed_proof: text(&loaded.installed, "installed_proof_fingerprint")?.into(),
@@ -495,10 +567,26 @@ impl RuntimeGenerations {
     }
 }
 
-fn install(journal: &Journal, loaded: &LoadedRuntime, witness: &BuildEvidence) -> Result<()> {
-    let sha = text(&loaded.artifact, "artifact_sha256")?;
+fn installation_records(loaded: &LoadedRuntime) -> Result<[(Vec<&str>, &str, &Value); 3]> {
     let generation = text(&loaded.manifest, "runtime_generation_fingerprint")?;
     let proof = text(&loaded.installed, "installed_proof_fingerprint")?;
+    Ok([
+        (vec!["runtime-generations"], generation, &loaded.manifest),
+        (
+            vec!["runtime-generation-validation"],
+            generation,
+            &loaded.validation,
+        ),
+        (
+            vec!["runtime-generation-installed-proof", generation],
+            proof,
+            &loaded.installed,
+        ),
+    ])
+}
+
+fn install(journal: &Journal, loaded: &LoadedRuntime, witness: &BuildEvidence) -> Result<()> {
+    let sha = text(&loaded.artifact, "artifact_sha256")?;
     let artifact = journal
         .directory()
         .open_path(&["artifacts", &sha[..2]], true)?;
@@ -515,19 +603,7 @@ fn install(journal: &Journal, loaded: &LoadedRuntime, witness: &BuildEvidence) -
         Err(error) => return Err(error),
     }
     verify_artifact(journal, loaded)?;
-    for (parts, name, value) in [
-        (vec!["runtime-generations"], generation, &loaded.manifest),
-        (
-            vec!["runtime-generation-validation"],
-            generation,
-            &loaded.validation,
-        ),
-        (
-            vec!["runtime-generation-installed-proof", generation],
-            proof,
-            &loaded.installed,
-        ),
-    ] {
+    for (parts, name, value) in installation_records(loaded)? {
         let directory = journal.directory().open_path(&parts, true)?;
         let bytes = canonical_line(value)?;
         directory.put(&format!("{name}.json"), &bytes, Access::Record, LIMIT)?;
@@ -535,7 +611,7 @@ fn install(journal: &Journal, loaded: &LoadedRuntime, witness: &BuildEvidence) -
     journal.verify()
 }
 
-fn verify_artifact(journal: &Journal, loaded: &LoadedRuntime) -> Result<()> {
+fn verify_artifact(journal: &Journal, loaded: &LoadedRuntime) -> Result<Vec<storage::PinnedFile>> {
     let sha = text(&loaded.artifact, "artifact_sha256")?;
     let artifact = journal
         .directory()
@@ -551,30 +627,17 @@ fn verify_artifact(journal: &Journal, loaded: &LoadedRuntime) -> Result<()> {
     BuildEvidence::verify_retained(&artifact, &loaded.build_handoff)
 }
 
-fn verify_installed(journal: &Journal, loaded: &LoadedRuntime) -> Result<()> {
-    verify_artifact(journal, loaded)?;
-    let generation = text(&loaded.manifest, "runtime_generation_fingerprint")?;
-    let proof = text(&loaded.installed, "installed_proof_fingerprint")?;
-    for (parts, name, expected) in [
-        (vec!["runtime-generations"], generation, &loaded.manifest),
-        (
-            vec!["runtime-generation-validation"],
-            generation,
-            &loaded.validation,
-        ),
-        (
-            vec!["runtime-generation-installed-proof", generation],
-            proof,
-            &loaded.installed,
-        ),
-    ] {
+fn verify_installed(journal: &Journal, loaded: &LoadedRuntime) -> Result<Vec<storage::PinnedFile>> {
+    let approval = verify_artifact(journal, loaded)?;
+    for (parts, name, expected) in installation_records(loaded)? {
         let directory = journal.directory().open_path(&parts, false)?;
         let bytes = directory.read(&format!("{name}.json"), Access::Record, LIMIT)?;
         if parse_line(&bytes)? != *expected {
             return Err(Error::Corrupt);
         }
     }
-    Ok(())
+    approval.iter().try_for_each(storage::PinnedFile::verify)?;
+    Ok(approval)
 }
 
 /// Observe the original archived bytes and conclusions without opening the new-work capability.
@@ -591,14 +654,12 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
     let bytes = directory.read("artifact.elf", Access::Executable, native::MAX_ELF_BYTES)?;
     native::verify_arm64_static_elf(&bytes)?;
     let core = digest(&manifest["core_execution"])?;
-    let capabilities = json!([{"kind":"RESEARCH", "contract":native::CONTRACT}]);
     if artifact["schema_version"] != 2
         || artifact["role"] != "BACKEND_RUNTIME"
         || artifact["tested_core_execution_fingerprint"] != core
         || artifact["artifact_sha256"] != image
         || artifact["artifact_size"] != bytes.len()
         || hash(&bytes) != image
-        || artifact["execution_capabilities"] != capabilities
         || manifest["artifact_manifest_fingerprints"] != json!([artifact_id])
         || artifact["implementations"] != manifest["implementations"]
         || manifest["providers"]
@@ -619,19 +680,24 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
     let catalog = &proof["catalog"];
     let tested = &proof["tested_core"];
     let handoff = &proof["build_handoff"];
+    let capabilities = native::verified_declarations(&proof)?;
     let validation = root.open_path(&["runtime-generation-validation"], false)?;
     let validation =
         parse_line(&validation.read(&format!("{generation}.json"), Access::Record, LIMIT)?)?;
     if proof_name != &format!("{proof_id}.json")
         || proof["contract"] != "ONLYALPHA_INSTALLED_NATIVE_RUST_RESEARCH_ENVIRONMENT_V1"
         || proof["schema_version"] != 1
+        || tested["schema_version"] != 1
+        || tested["contract"] != "ONLYALPHA_NATIVE_RUST_TESTED_CORE_V1"
+        || catalog["schema_version"] != 1
+        || catalog["contract"] != "ONLYALPHA_NATIVE_RUST_RESEARCH_CATALOG_V1"
         || proof["runtime_generation_fingerprint"] != generation
         || proof["artifact_manifest_fingerprint"] != artifact_id
         || proof["validation_evidence_fingerprint"]
             != checked_digest(&validation, "validation_evidence_fingerprint")?
         || proof["loaded_image"]["artifact_sha256"] != image
         || proof["loaded_image"]["artifact_size"] != bytes.len()
-        || proof["loaded_image"]["execution_capabilities"] != capabilities
+        || artifact["execution_capabilities"] != capabilities
         || proof["loaded_image"]["version"] != artifact["distribution_version"]
         || proof["loaded_image"]["target"] != catalog["target"]
         || !matches!(
@@ -640,9 +706,10 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
                 handoff["contract"].as_str()
             ),
             (Some(1), Some("ONLYALPHA_NATIVE_RUST_BUILD_HANDOFF_V1"))
-                | (Some(2), Some(build_evidence::CONTRACT))
+                | (Some(2), Some(build_evidence::ELF_HANDOFF))
         )
         || handoff["source"] != catalog["native_build"]
+        || (tested["probe"]["executions"].is_array() && handoff["schema_version"] != 2)
         || handoff["image"]
             != json!({
                 "artifact_sha256": image, "artifact_size": bytes.len(),
@@ -657,7 +724,6 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
         || tested["numeric_policy"] != catalog["numeric_policy"]
         || tested["operator_semantic_version"] != catalog["operator_semantic_version"]
         || tested["target"] != catalog["target"]
-        || tested["probe"] != catalog["installed_probe"]
         || checked_digest(catalog, "catalog_generation_fingerprint")?
             != manifest["catalog_generation_fingerprint"]
     {
@@ -665,7 +731,8 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
     }
     checked_digest(tested, "closure_fingerprint")?;
     if handoff["schema_version"] == 2 {
-        BuildEvidence::verify_retained(&directory, handoff)?;
+        BuildEvidence::observe_elf(&directory, handoff)?;
+        native::verify_post_link(&bytes, text(&handoff["source"], "build_profile")?)?;
     }
     Ok(proof)
 }

@@ -138,6 +138,90 @@ fn value(value: &str) -> Metric<OnlyDecimal> {
 }
 
 #[test]
+fn g13_g14_trade_valuation_cold_replay_and_resealed_foreign_lineage() {
+    let (config, _, source) = setup();
+    let position_config = source.checkpoint_record().unwrap().0["config"].clone();
+    let mut position =
+        onlyalpha_position::Manager::new_finite_cash(position_config.clone()).unwrap();
+    let mut owner = Manager::new_checkpoint6(config.clone()).unwrap();
+    open_position(&mut owner, &mut position);
+    valuation(&mut owner, &position, 3, 3, 1, "11.00").unwrap();
+    valuation(&mut owner, &position, 4, 4, 2, "12.00").unwrap();
+    assert_eq!(owner.snapshot()["cash"], "90.00");
+    assert_eq!(owner.snapshot()["reserved"], "0.00");
+    assert_eq!(owner.snapshot()["equity"], "102.00");
+    let (record, digest) = owner.checkpoint_record().unwrap();
+    let mut cold = Manager::new_checkpoint6(config.clone()).unwrap();
+    cold.restore_record(&record, &digest).unwrap();
+    for account in [&mut owner, &mut cold] {
+        let filled = account.reservation("hold").unwrap();
+        assert_eq!(filled["terminal_outcome"], "FILLED");
+        assert_eq!(filled["consumed"], "10.00");
+        assert_eq!(filled["remaining"], "0.00");
+        crate::model::RESERVATION_VISITS.with(|visits| visits.set(0));
+        assert_eq!(account.snapshot()["trade_available"], "90.00");
+        assert_eq!(
+            crate::model::RESERVATION_VISITS.with(|visits| visits.get()),
+            0
+        );
+        let mut second = record["segments"][0]["records"][1][2].clone();
+        assert_eq!(account.apply(&second).unwrap().status, Status::Duplicate);
+        second["command_id"] = json!("second");
+        second["time"] = json!(5);
+        second["payload"]["sequence"] = json!(2);
+        for key in ["trade", "execution", "venue_trade", "fee_instruction"] {
+            second["payload"][key] = json!(format!("second-{key}"));
+        }
+        assert_eq!(
+            account.apply(&second).unwrap_err().0,
+            "ACCOUNT_RESERVATION_SCOPE_OR_TERMINAL"
+        );
+        second["payload"]["reservation"] = json!("absent");
+        assert_eq!(
+            account.apply(&second).unwrap_err().0,
+            "ACCOUNT_BUY_REQUIRES_RESERVATION"
+        );
+        assert_eq!(account.checkpoint_record().unwrap().0, record);
+    }
+    assert_eq!(cold.checkpoint().unwrap(), owner.checkpoint().unwrap());
+    assert_eq!(
+        cold.cash_flow_performance(&at(0)).unwrap().end().equity(),
+        Some(&"102".parse().unwrap())
+    );
+
+    // 独立重建一个金额、仓位、价格均相同，仅成交归属不同的完整 Position。
+    // 使用真实生产者重新签发估值，重算两条命令回执、前后摘要及证据字典。
+    let mut alternate = onlyalpha_position::Manager::new_finite_cash(position_config).unwrap();
+    let mut trade = position.checkpoint_record().unwrap().0["journal"][0].clone();
+    trade["payload"]["execution"] = json!("different-execution");
+    alternate.apply(&trade).unwrap();
+    assert_eq!(
+        alternate.account(INSTRUMENT).unwrap(),
+        position.account(INSTRUMENT).unwrap()
+    );
+    let mut bad = record.as_ref().clone();
+    let key = config["position_configuration"].as_str().unwrap();
+    for index in [2, 3] {
+        let command = &mut bad["segments"][0]["records"][index][2];
+        let mut intent = command["payload"]["intent"].clone();
+        intent["position_evidence"] = json!(alternate.checkpoint_record().unwrap().1);
+        let alternate_effect = alternate.value(&intent).unwrap();
+        command["payload"] = alternate_effect.replay_input();
+        let receipt = crate::model::hash(command);
+        let command_id = command["command_id"].as_str().unwrap().to_owned();
+        bad["state"]["receipts"][&command_id] = json!(receipt);
+        bad["positions"][key] = alternate_effect.position_prefix().unwrap().record();
+    }
+    bad["head"] = crate::checkpoint6_tests::seal(&mut bad["segments"]);
+    let expected = crate::model::hash(&bad);
+    assert_eq!(
+        cold.restore_record(&bad, &expected).unwrap_err().0,
+        "ACCOUNT_VALUATION_SOURCE_RELATION"
+    );
+    assert_eq!(cold.checkpoint().unwrap(), owner.checkpoint().unwrap());
+}
+
+#[test]
 fn cash_flow_history_retains_same_time_facts_and_replays_exactly() {
     let (config, mut account, _) = setup();
     let genesis = at(0);
@@ -245,7 +329,12 @@ fn cash_flow_history_retains_same_time_facts_and_replays_exactly() {
     restored.restore(&checkpoint.0, &checkpoint.1).unwrap();
     assert_eq!(restored.cash_flow_performance(&genesis).unwrap(), result);
 
-    restored.state.journal.pop();
+    let onlyalpha_domain::execution_history::CommandJournal::Continuous(rows) =
+        &mut restored.state.journal
+    else {
+        panic!("expected original journal")
+    };
+    rows.pop();
     assert_eq!(
         restored.cash_flow_performance(&genesis).unwrap_err().0,
         "PERFORMANCE_HISTORY_HEAD"

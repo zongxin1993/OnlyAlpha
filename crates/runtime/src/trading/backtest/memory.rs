@@ -38,14 +38,16 @@ impl ExecutionBinding {
         super::sha(&venue.source)?;
         let matching = &venue.settings["matching"];
         if matching["type"] != "NEXT_OPEN_LONG_ONLY_V1"
+            || !matching["buy_multiplier"].is_string()
+            || !matching["sell_multiplier"].is_string()
             || matching["buy_multiplier"] != settings["policy"]["buy_multiplier"]
             || matching["sell_multiplier"] != settings["policy"]["sell_multiplier"]
         {
             return Err(err("MEMORY_VENUE_MODEL"));
         }
         let record = json!({"schema_version":1,"kind":"FINITE_BACKTEST","configuration":configuration.record(),"policy_settings":settings,"initial_ns":initial_ns.to_string(),"cluster":cluster,"resolver":resolver,"initial_factor_state":"GENESIS","venue":{"artifact":venue.artifact,"settings":venue.settings,"source":venue.source},"panel":{"snapshot":panel.snapshot(),"content":panel.content_digest(),"warmup":panel.warmup()}});
-        if onlyalpha_json::compact_len(&record) > 128 * 1024 * 1024 {
-            return Err(err("MEMORY_BUDGET"));
+        if onlyalpha_json::compact_len(&record) > super::PlaybackLimit::BindingBytes.maximum() {
+            return Err(err("BINDING_BYTES_EXCEEDED"));
         }
         Ok(Self {
             fingerprint: hash(&record),
@@ -92,8 +94,11 @@ pub(super) fn complete_curve(session: &CompletedSession, curve: &mut [Value]) ->
 }
 
 impl NativeExecution for Session {
-    fn position_order_view(&self) -> Result<Value, Error> {
-        self.position_order_view()
+    fn current_exposure_book(&self) -> Result<&Value, Error> {
+        self.current_exposure_book()
+    }
+    fn position_checkpoint_fingerprint(&self) -> Result<String, Error> {
+        self.position_checkpoint_fingerprint()
     }
     fn sequence(&self) -> usize {
         self.sequence() as usize

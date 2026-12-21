@@ -28,6 +28,7 @@ mod provider_contract;
 pub mod sandbox;
 pub mod source_plugin;
 mod source_verifier;
+pub mod spot_market;
 pub mod strategy_plugin;
 
 pub use callback_plugin::{CallbackExecutionBinding, WasmCallbackStrategy};

@@ -16,9 +16,13 @@
 
 ## 公开接口
 
+[`Manager::new_checkpoint6`](src/manager.rs) 接收已核实的单现金账户配置 schema 2。仅 Execution 配置 5 的有限整笔成交回测选用此构造器，并与 [`onlyalpha_position::Manager::new_finite_cash`](../position/src/finite.rs) 配对。`apply_valuation` 只接受配套 Position 签发的估值，核对完整成交关系、原件前缀、配置、时点和经济版本。同一候选只复用双方都未变化的已核对成交页。独立复演和恢复从空索引开始，重新核对每笔成交。原 `new` 选择 checkpoint4，`new_checkpoint5` 选择 checkpoint5。三种读取器都拒绝混用。
+
 现金现货配置 schema 4 使用 `Manager::new_checkpoint5`。初始 `spot_balances` 声明各币种和余额。账户按币种管理可用、冻结和总余额，上市标的或策略仓位由 Position 管理。预留把本金和费用用途分开，即使它们使用同一币种。现货成交在同一 Account 指令内消耗本单预留、增加收到的资产并扣除实际费币，只有交易明确从该笔收入扣费时才使用其净到账。终结释放对应订单的未用预留。checkpoint 按原资金指令逐笔重放，`asset_balances` 和 `fees_by_asset` 保留原币结果。缺少组合价源时账户汇总估值不可用。
 
 `SPOT_VALUATION` 按上游经核验的转换价格估算已入账资产余额，按报告币种精度生成权益。现货 `performance` 使用开户及正式估值点计算回撤。非零资产缺转换价格时，权益与市值为空，异币费用仍可按 `fees_by_asset` 核对。成交后用下一个经核验的估值点确认更新后的组合权益。 [现货账户实现](src/spot.rs) · [账户绩效](src/performance.rs)
+
+`Manager::checkpoint_fee_commands` 先核对给定检查点与当前账户原件完全相同，再按顺序借出所有段的成交和费用命令供对账。错配返回错误。外部原件仍须按对应配置独立恢复。
 
 `Manager::check_new_reservation_capacity` 只检查一个新 RESERVE 的容量，复用实际 apply 的上下文、规范化和原 journal 限制，不复制账户历史，不提供准入或提交资格。已有命令不能借此当作新预留。Execution 在该检查后仍须完成真实资金、仓位和风险处理；检查结果不能单独授权交易。
 
@@ -32,7 +36,7 @@
 
 配置 schema 3 的 `LINEAR_PERPETUAL` 使用 Position 成交证明核对已实现盈亏和开仓费用预留。多空平仓按已实现盈亏加返佣减收费更新现金，合约名义额保留为计算凭据。当前持仓的有符号未实现盈亏、资金费及 Margin 效果统一进入账户视图。抵押不足会阻止新增风险。
 
-Manager::new / apply 接收配置与规范输入，返回资金处理 Outcome；state / snapshot 输出可重放记录。Performance 与 equity_drawdown 提供权益及回撤计算。
+Manager::new / apply 接收配置与规范输入，返回资金处理 Outcome。state / snapshot 输出可重放记录。Performance 与 equity_drawdown 提供权益及回撤计算。[`Performance::into_record`](src/performance.rs) 消费已核算的结果，将含完整时间线的记录移交给调用方，内容与 `record` 一致。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
@@ -48,7 +52,17 @@ pub use performance::{Performance, equity_drawdown};
 
 ## 状态与生命周期
 
+[绩效复演](src/performance.rs)从初态独立应用命令。时间线接收本次复演事实随附的账户快照，未产生应用事实时从当前候选投影。完成时仍核对候选与原账户的检查点全文和摘要。
+
 Manager 持有内存投影；恢复输入与检查点约束由所属实现校验，持久化及多组件原子提交由 Execution / Runtime 协调。
+
+checkpoint4/5 对新增资金预留、现货预留、保证金预留和 `CASH_CHANGE` 检查历史容量。计入新命令后，展开的规范命令合计最多 4 MiB、4,096 条，字节数扣除命令间的逗号。已受理订单的成交和释放不受这项新增准入检查限制。预检只测量规范化后的新命令，实际提交复用计算命令摘要时取得的长度。检查点和恢复仍核对完整原文，计数不作为恢复凭据。
+
+[checkpoint6](src/finite.rs) 按段保存原命令，每次估值引用同一份 Position 原件中当时可见的精确前缀。累计历史条数和上述 4 MiB 限制不参与这条路径的经济准入，资金和预留守恒仍逐笔检查。单条命令最多 16 KiB，深度上限为 127。检查点按实际收到的规范字节计量，解析及引用共用原文长度的 64 倍工作量。按重放核对回执、语义和成交关系，活动与终态预留合计须与订单索引一致。技术预算不足、关联错误或重放不一致均返回错误，调用方应停止本次计算，禁止将错误记为普通拒单。
+
+checkpoint6 计算冻结资金时只遍历活动预留。[预留处理](src/reservation.rs) 在整笔成交或明确释放后核对原金额等于已消耗、已释放与剩余金额之和。只有终态已确认、剩余为零、提交和撤单均无未决结果时，才把预留移入共享的只读索引。`UNKNOWN` 和待撤预留仍冻结相应资金。同一订单不能重新预留。`Manager::reservation` 按原编号查回明细，`state` 和检查点仍导出全部预留。两类预留合计受同一对象成员预算约束，恢复时按原命令重建索引。checkpoint4/5 继续使用原有预留表。
+
+`restore` 和 `restore_record` 在全新候选中逐条复核，`restore_exact_extension` 和 `restore_record_extension` 还要求原历史逐项相同且严格增长。命令回执按完整命令编号索引，业务别名按类别和原编号共同索引。候选共享只读绑定，三版检查点仍导出全部回执及别名，恢复时从原命令重建。`checkpoint_commands` 核实完整记录后返回借用的紧凑原命令及摘要。绩效按原顺序恢复当时的持仓和估值。
 
 ## 使用与验证
 
@@ -56,10 +70,12 @@ Manager 持有内存投影；恢复输入与检查点约束由所属实现校验
 
 当前没有独立 Cargo 示例目标；可从公开入口和所属测试查看调用方式。
 
+有限现金的切段、延伸、预留跨页查回、技术预算及错误引用见[检查点单测](src/tests/checkpoint6.rs)。不同配置下的未决资金和终态明细见[预留快照单测](src/tests/extension_tests.rs)。实际成交与估值关联见[账户现金流单测](src/tests/cash_flow_performance.rs)。仓库单元测试入口为 `python3 scripts/unit_tests.py`。
+
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-account
+python3 scripts/unit_tests.py --trading-golden account
 cargo doc -p onlyalpha-account --no-deps
 ```
 

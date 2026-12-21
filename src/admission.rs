@@ -3,16 +3,22 @@
 mod release;
 mod research;
 pub use operator::AdmissionOperator;
+pub use operator::OperatorRequest;
 pub(crate) use operator::exact_fields;
+pub(crate) use operator::{admission_error, cancellation_command};
 mod operator;
 
-pub(crate) use research::{ResearchRequest, novelty_subject_for_run_spec};
+pub(crate) use research::{
+    Execution, ResearchRequest, novelty_subject_for_run_spec, semantic_root, study_for,
+};
 mod backtest;
 pub use backtest::BacktestPreparationObservation;
 pub(crate) use backtest::validate_input as validate_backtest_input;
+pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_manual_decision};
 mod strategy;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
+pub(crate) use strategy::{MOVING_AVERAGE_ENTRY, registry_for_executable};
 
 use crate::storage::{
     AuthoritySession, ControlWriter, PostgresSettings, PreflightError, StorageError,
@@ -105,6 +111,7 @@ impl std::error::Error for AdmissionError {}
 pub struct AdmissionService {
     pub(crate) settings: PostgresSettings,
     writer: Arc<ControlWriter>,
+    preparations: backtest::Supervisors,
 }
 
 impl AdmissionService {
@@ -116,6 +123,7 @@ impl AdmissionService {
         Ok(Self {
             settings: PostgresSettings::from_env().map_err(AdmissionError::Configuration)?,
             writer,
+            preparations: Default::default(),
         })
     }
 
@@ -140,7 +148,9 @@ impl AdmissionService {
     }
 
     pub(crate) async fn close(&self) -> Result<(), AdmissionError> {
-        self.writer.close().await.map_err(Into::into)
+        let released = self.writer.close().await;
+        self.preparations.drain().await?;
+        released.map_err(Into::into)
     }
 }
 

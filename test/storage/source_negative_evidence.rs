@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -222,6 +222,8 @@ pub(super) async fn assert_local_ingress(binary: &Path, actor: &str) {
             &parquet[..parquet.len() - 8],
         ),
     ];
+    // copy_tree 保留原安装文件的只读权限。只允许本例的私有副本注入反例。
+    fs::set_permissions(root.policy(), fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(root.policy(), encode_record(&policy, 65_536).unwrap()).unwrap();
 
     let mut writer = Operator::spawn(&mut root.command(binary), actor);
@@ -318,6 +320,55 @@ fn observe_release(binary: &Path, actor: &str, fingerprint: &Value) -> Value {
     parse_record(result.stdout.trim_ascii_end(), 262_144).unwrap()
 }
 
+fn assert_period_mismatch(rule: &Value, bars: &Value, start_ns: i64, end_ns: i64) {
+    use onlyalpha_wasm_host::market_history::{HistoricalMarketRules, PAGE_ROWS, Window};
+    let root = PathBuf::from(env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT").unwrap())
+        .join("runtime/backtest-rule-originals");
+    let artifact = rule["artifact_sha256"].as_str().unwrap();
+    let snapshot = rule["snapshot_sha256"].as_str().unwrap();
+    let mut config = rule["configuration"].clone();
+    config["period_minutes"] = json!(3);
+    let bytes = compact_bytes(&config);
+    let mut component = HistoricalMarketRules::load(
+        &fs::read(root.join(format!("{artifact}.wasm"))).unwrap(),
+        artifact,
+        rule["plugin_id"].as_str().unwrap(),
+        rule["plugin_version"].as_str().unwrap(),
+        &bytes,
+        &fs::read(root.join(format!("{snapshot}.snapshot.json"))).unwrap(),
+    )
+    .unwrap();
+    let profile = component.profile();
+    assert_eq!(profile.minutes, 3);
+    assert_eq!(profile.instrument, "BTCUSDT.BINANCE");
+    assert_eq!(profile.snapshot_sha256, snapshot);
+    assert_eq!(profile.configuration_sha256, sha(&bytes));
+    assert_eq!(rule["rule_version"], profile.rule_version);
+    assert_eq!(rule["from_ns"], profile.from_ns);
+    assert_eq!(rule["until_ns"], profile.until_ns);
+    let window = Window {
+        instrument: profile.instrument.clone(),
+        minutes: 1,
+        start_ns,
+        end_ns,
+    };
+    assert_eq!(
+        sha(&compact_bytes(bars)),
+        "38bc9aabdb991f338809217b8b1eeaacf455ec7f5d1cb9e2cbb3df662f131f00"
+    );
+    let rows = bars.as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    for (index, page) in rows.chunks(PAGE_ROWS).enumerate() {
+        let records: Vec<_> = page.iter().map(compact_bytes).collect();
+        let violation = component
+            .check_page(&window, (index * PAGE_ROWS) as u32, &records)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(violation.code, "SPOT_HISTORY_INSTRUMENT_OR_PERIOD");
+        assert_eq!(violation.row, None);
+    }
+}
+
 pub(super) async fn assert_market_rule_negatives(
     binary: &Path,
     actor: &str,
@@ -327,10 +378,12 @@ pub(super) async fn assert_market_rule_negatives(
     let input = &accepted_recorded_request["input"];
     assert_eq!(input["schema_version"], 3);
     let good = observe_release(binary, actor, &input["release_manifest_fingerprint"]);
-    let period = observe_release(binary, actor, &releases["period"]);
     let coverage = observe_release(binary, actor, &releases["coverage"]);
     let price_tick = observe_release(binary, actor, &releases["price_tick"]);
-    assert_eq!(period["market_rule"]["period_minutes"], 3);
+    for release in [&good, &coverage, &price_tick] {
+        assert_eq!(release["schema_version"], 3);
+        assert_eq!(release["contract"], "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V3");
+    }
     assert_eq!(coverage["market_rule"]["period_minutes"], 1);
     assert!(
         coverage["market_rule"]["from_ns"].as_i64().unwrap()
@@ -370,7 +423,6 @@ pub(super) async fn assert_market_rule_negatives(
     subset["start_ns"] = json!(start);
     subset["end_ns"] = json!(end);
     let valid_subset = prepare(&subset, &good);
-    let period_mismatch = prepare(&subset, &period);
     let coverage_gap = prepare(&input["source"], &coverage);
     let mut first_minute = input["source"].clone();
     first_minute["end_ns"] = json!(day_ns + MINUTE_NS);
@@ -381,12 +433,7 @@ pub(super) async fn assert_market_rule_negatives(
     let off_grid = prepare(&off_grid, &good);
     let mut writer = Operator::open(binary, actor);
     let mut issued = Vec::new();
-    for candidate in [
-        &valid_subset,
-        &period_mismatch,
-        &coverage_gap,
-        &price_mismatch,
-    ] {
+    for candidate in [&valid_subset, &coverage_gap, &price_mismatch] {
         issued.push(writer.call("prepare_backtest", candidate).await.unwrap());
     }
     assert_eq!(
@@ -409,6 +456,31 @@ pub(super) async fn assert_market_rule_negatives(
         .await
         .unwrap();
     assert_validated(&window["rule_validation"], &good);
+    let source = &valid_subset["input"]["source"];
+    let raw = reader
+        .call("read_recorded_bars", &json!({"source":source}))
+        .await
+        .unwrap();
+    assert_eq!(raw["source"], *source);
+    assert_eq!(raw["evidence"]["acquisition_id"], day["acquisition_id"]);
+    assert_eq!(
+        raw["evidence"]["catalog"]["seal"]["seal_id"],
+        day["seal_id"]
+    );
+    for field in [
+        "acquisition_id",
+        "seal_id",
+        "segment_ids",
+        "market_data_revision_fingerprint",
+    ] {
+        assert_eq!(window[field], day[field]);
+    }
+    assert_eq!(raw["bar_fact_ids"], window["bar_fact_ids"]);
+    assert_eq!(
+        window["bar_fact_ids"].as_array().unwrap().as_slice(),
+        &day["bar_fact_ids"].as_array().unwrap()[953..965]
+    );
+    assert_period_mismatch(good_rule, &raw["bars"], start, end);
     // The original rule passed all 1440 rows. Bind the price-grid rejection to
     // its first fact, the same physical evidence, and the exact one-row digest
     // computed independently from the official original.
@@ -425,22 +497,15 @@ pub(super) async fn assert_market_rule_negatives(
     });
     for (candidate, receipt, release, baseline, violation) in [
         (
-            &period_mismatch,
-            &issued[1],
-            &period,
-            &window,
-            json!({"code":"SPOT_HISTORY_INSTRUMENT_OR_PERIOD","row_index":null}),
-        ),
-        (
             &coverage_gap,
-            &issued[2],
+            &issued[1],
             &coverage,
             &day,
             json!({"code":"SPOT_HISTORY_RULE_COVERAGE","row_index":null}),
         ),
         (
             &price_mismatch,
-            &issued[3],
+            &issued[2],
             &price_tick,
             &first_bar,
             json!({"code":"SPOT_HISTORY_PRICE","row_index":0}),

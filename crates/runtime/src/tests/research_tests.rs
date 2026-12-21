@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn time_series_excludes_warmup_and_each_split_exit_and_binds_verified_members() {
+    use super::time_series::{Study, Sampling};
+    let study = Study::new(3, 13, 1, 1, Sampling {
+        expected_block_length: 5, replicates: 4096, confidence_bps: 9500, seed: [13; 32],
+    }).unwrap();
+    let runtime = crate::OnlyAlphaRuntime::new().unwrap();
+    let factor = FactorExpr::compile("Mean($close, 3)").unwrap();
+    let make = |next| ResearchPanel::new(
+        SNAPSHOT,
+        vec![instrument("S.TEST", &(1..=12).collect::<Vec<_>>(), cohort(&[(
+            "close", &["8","8","8","16","32","16","8",next,"16","8","4","8"],
+        )]))],
+        2,
+    ).unwrap();
+    let first = runtime.run_time_series(&make("32"), &factor, SNAPSHOT, &study).unwrap();
+    let second = runtime.run_time_series(&make("64"), &factor, SNAPSHOT, &study).unwrap();
+    assert_eq!(first.samples()[0].diagnostics().complete_pairs, 4);
+    assert_eq!(first.samples()[1].diagnostics().complete_pairs, 4);
+    assert_eq!(first.samples()[0].pearson(), second.samples()[0].pearson());
+    assert_eq!(first.samples()[0].spearman(), second.samples()[0].spearman());
+    let mut forged = first.members();
+    first.verify_members(&forged).unwrap();
+    forged["CALCULATION_VALUES"][2]["feature"] = "9".into();
+    assert!(first.verify_members(&forged).is_err());
+    assert!(second.verify_members(&first.members()).is_err());
+    assert!(Study::new(3,13,1,1,Sampling{
+        expected_block_length:1, replicates:4096, confidence_bps:9500, seed:[13;32]
+    }).is_err());
+}
+
+#[test]
 fn historical_membership_controls_each_cross_section_and_signal_sample() {
     use onlyalpha_universe::{
         Adjustment, AdjustmentRevision, Anchor, Coverage, SourceEvidence, Universe,

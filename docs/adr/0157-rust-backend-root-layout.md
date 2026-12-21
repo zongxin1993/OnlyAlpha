@@ -16,9 +16,13 @@
 
 一期范围为同一完整 UTC 日的 Binance BTCUSDT 现货及 USD-M 线性永续从因子研究到回测。独立前端、SIM、LIVE 和自动寻优另行授权。服务、契约和业务闭环的完成状态以实际验证证据为准。
 
-Backend 功能测试放在根 `test/`，按被测功能划分子目录，入口为 `scripts/func_test.py`。Backend 专用夹具放在 `tests-data/`，共享参考数据复用 `test-data/`。在 Mac 宿主运行已批准的构建和测试，数据库场景复用现有 Mac Docker 数据库服务的隔离测试库。库单元测试继续由 `scripts/unit_tests.py` 运行。验证约束见 [工程指南](../../AGENTS.md#4-测试与验收)。
+Backend 功能测试放在根 `test/`，按被测功能划分子目录，正式对外 HTTP/OpenAPI 与 MCP 分别由 `scripts/api_tests.py` 和 `scripts/mcp_tests.py` 验证。已知问题、断线恢复、接管及必要对照由 `scripts/issue_tests.py` 按需执行，升级与兼容性由 `scripts/release_tests.py` 显式选择。Backend 专用夹具放在 `tests-data/`，共享参考数据复用 `test-data/`。在目标平台上执行验收构建和测试，数据库场景复用现有 Mac Docker 数据库服务的隔离测试库。库单元测试继续由 `scripts/unit_tests.py` 运行。验证约束见 [工程指南](../../AGENTS.md#4-测试与验收)。
 
-ADR 0117 的 3.2 正式 Research 工件验证使用同一 Mac 的 Docker Desktop 运行一次性 Linux arm64 构建与验收。用冻结只读源码、原 Cargo 锁文件、固定工具链与镜像摘要构建正式 `OnlyAlpha` ELF。Linux 进程核对原运行映像与工作绑定，连接既有 `onlyalpha-dev` 内部网络中的配对隔离数据库。Mac 原生回归继续核对宿主能力。此例外限 ADR 0117 工件与受理验证。 [ADR 0117](0117-immutable-distribution-runtime-generation-and-new-work-activation.md#native-rust-research-input-admission)
+一期部署与验收按 [ADR 0159](0159-linux-container-deployment-and-verification.md) 执行。Mac 仅作无凭据快速反馈与外层监督。开发 Compose 只提供 PostgreSQL 和 ClickHouse。构建使用冻结只读源码、固定 Linux 工具和原锁文件。新工作须满足 [ADR 0117](0117-immutable-distribution-runtime-generation-and-new-work-activation.md#本机构建与实际加载证明) 的静态 ELF、批准基线、原安装和实际加载证明。
+
+本机按操作准备权限。[局部无凭据检查](../testing.md#本机无凭据预检)按 [Backend 3.3 §24.10](../superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2410-日常开发与正式验收分开) 直接使用当前工作树，核对源码和实际目标，隔离输入。不要求双锁、资源监督、数据库、签发或部署准备。独立数据库预检只要求本次受控角色链、测试目标、两库和授权夹具。受限预检父子及观察方仍须逐进程核对。构建、发现离线进行，权限证明缺失时在投递登录前拒绝。预检结果不授予其他用途的权限。
+
+3.3 在同一 linux/arm64 平台验证实际 Worker、同一正式二进制启动的计算子进程、两份原生映像与故障接管。保持只读源码和工件、原服务和签发凭据隔离。接管队列单独使用已授权的配对测试空间，不能复用受理回归留下的队列。不要求交叉编译或异平台复验，单个平台的通过仅证明该平台。见 [ADR 0158](0158-worker-heartbeat-and-control-session.md)。
 
 ## 决策关系
 

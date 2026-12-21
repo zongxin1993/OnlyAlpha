@@ -36,6 +36,8 @@ columns(table_name, column_name, type_name) AS (VALUES
     ('research_source_closed_cut', 'canonical_document', 'text'),
     ('research_source_closed_cut', 'schema_version', 'int2'),
     ('backtest_run', 'run_id', 'uuid'),
+    ('backtest_run', 'specification_schema_version', 'int2'),
+    ('backtest_run', 'admission_resolution_schema_version', 'int2'),
     ('research_run_attempt', 'attempt_id', 'uuid'),
     ('backtest_run_attempt', 'attempt_id', 'uuid'),
     ('research_factor_study_authorization', 'payload', 'text'),
@@ -53,6 +55,9 @@ columns(table_name, column_name, type_name) AS (VALUES
     ('job_publication', 'publication_fingerprint', 'text')
 ),
 keys(table_name, kind, column_names) AS (VALUES
+    ('strategy_validation_publication', 'p', ARRAY['preparation_command_id']),
+    ('strategy_freeze_record', 'u', ARRAY['freeze_record_fingerprint','preparation_command_id','strategy_fingerprint']),
+    ('qualification_command_admission', 'p', ARRAY['command_id']),
     ('market_acquisition_source_origin', 'p', ARRAY['acquisition_id']),
     ('backtest_source_policy', 'p', ARRAY['semantic_store_id','type_id','descriptor_fingerprint','configuration_fingerprint','instrument_id']),
     ('backtest_deployment_issuer', 'p', ARRAY['semantic_store_id','login_oid']),
@@ -81,6 +86,7 @@ keys(table_name, kind, column_names) AS (VALUES
     ('job_publication', 'p', ARRAY['job_kind','run_id'])
 ),
 foreign_keys(table_name, local_columns, target_name, target_columns, deferred) AS (VALUES
+    ('qualification_command_admission', ARRAY['freeze_record_fingerprint','preparation_command_id','subject_strategy_fingerprint'], 'strategy_freeze_record', ARRAY['freeze_record_fingerprint','preparation_command_id','strategy_fingerprint'], false),
     ('market_acquisition_source_origin', ARRAY['acquisition_id'], 'market_acquisition_intent', ARRAY['acquisition_id'], false),
     ('market_acquisition_source_origin', ARRAY['integration_id','integration_revision'], 'integration_revision', ARRAY['integration_id','revision_fingerprint'], false),
     ('backtest_deployment_issuer', ARRAY['semantic_store_id'], 'research_deployment_semantic_store_binding', ARRAY['semantic_store_id'], false),
@@ -102,6 +108,9 @@ foreign_keys(table_name, local_columns, target_name, target_columns, deferred) A
 -- PostgreSQL's expression printer preserves these argument types. Keep the
 -- comparison to the complete SHA predicate so OR true and other rewrites fail.
 digest_checks(table_name, content_column, digest_column) AS (VALUES
+    ('strategy_validation_publication', 'validation_payload', 'validation_fingerprint'),
+    ('strategy_catalog', 'definition_payload', 'strategy_fingerprint'),
+    ('qualification_command_admission', 'decision_payload', 'decision_fingerprint'),
     ('research_factor_study_authorization', 'payload', 'fingerprint'),
     ('job_frozen_binding', 'payload', 'binding_fingerprint'),
     ('job_result_member', 'content', 'content_fingerprint'),
@@ -109,6 +118,21 @@ digest_checks(table_name, content_column, digest_column) AS (VALUES
 ),
 guard_sources(name, body) AS (
     SELECT * FROM unnest($1::text[], $2::text[])
+),
+-- Compare the two branches of each 0098 CHECK with the embedded migration,
+-- independently of the ledger and the state of other fixture databases.
+-- PostgreSQL expands BETWEEN, annotates text literals and parenthesizes
+-- scalar operands. Keep the OR at the outer level under IS TRUE.
+manual_checks AS (
+    SELECT t.name, c.conname, c.conkey, t.oid, pg_get_expr(c.conbin,t.oid,false) AS actual,
+        regexp_replace(split_part(split_part($3::text,
+            'ADD CONSTRAINT ' || c.conname::text || ' CHECK ((', 2), ') IS TRUE);', 1),
+            '(octet_length\([a-z_]+\)) BETWEEN 1 AND 262144',
+            '\1 >= 1 AND \1 <= 262144', 'g') AS expected
+    FROM tables t JOIN pg_constraint c ON c.conrelid=t.oid
+    WHERE c.contype='c' AND c.convalidated AND c.conenforced AND c.conislocal
+      AND c.conname IN ('manual_validation_content','manual_strategy_content',
+                        'manual_qualification_content','manual_backtest_binding')
 ),
 source_recorder AS (
     SELECT p.* FROM pg_proc p
@@ -128,7 +152,7 @@ source_checks(table_name, expression) AS (
         ('research_source_closed_cut', 'frontier >= 0'),
         ('research_source_closed_cut', 'schema_version = 1')
     UNION ALL
-    SELECT table_name, $$source_family = ANY (ARRAY['RESEARCH_RUN'::text, 'RESEARCH_ATTEMPT'::text, 'PRODUCT_COMMAND_ADMISSION'::text, 'PRODUCT_COMMAND_RECEIPT'::text])$$
+    SELECT table_name, $$source_family = ANY (ARRAY['RESEARCH_RUN'::text, 'RESEARCH_ATTEMPT'::text, 'PRODUCT_COMMAND_ADMISSION'::text, 'PRODUCT_COMMAND_RECEIPT'::text, 'QUALIFICATION_DECISION'::text])$$
     FROM (VALUES ('research_source_history'), ('research_source_closed_cut')) families(table_name)
 ),
 active_indexes(table_name, index_name) AS (VALUES
@@ -137,6 +161,14 @@ active_indexes(table_name, index_name) AS (VALUES
 ),
 -- pg_trigger.tgtype encodes row/before and the required DML events.
 triggers(table_name, trigger_name, function_name, trigger_type, deferred, definer, argument) AS (VALUES
+    ('strategy_validation_publication', 'strategy_validation_publication_relation', 'strategy_validation_publication_relation_guard', 5, true, true, ''),
+    ('strategy_validation_publication', 'strategy_validation_publication_immutable', 'private_asset_revision_immutable', 58, false, false, ''),
+    ('strategy_validation_publication', 'manual_validation_required', 'manual_backtest_content_guard', 7, false, false, ''),
+    ('strategy_catalog', 'manual_strategy_required', 'manual_backtest_content_guard', 19, false, false, ''),
+    ('strategy_catalog', 'manual_strategy_retain', 'private_asset_revision_immutable', 42, false, false, ''),
+    ('qualification_command_admission', 'manual_decision_required', 'manual_backtest_content_guard', 23, false, false, ''),
+    ('qualification_command_admission', 'manual_decision_retain', 'private_asset_revision_immutable', 42, false, false, ''),
+    ('qualification_command_admission', 'manual_qualification_source_history', 'manual_qualification_source_capture', 5, false, false, ''),
     ('market_acquisition_source_origin', 'market_acquisition_source_origin_immutable', 'private_asset_revision_immutable', 58, false, false, ''),
     ('backtest_deployment_issuer', 'backtest_deployment_registration_guard', 'backtest_deployment_registration_guard', 23, false, false, ''),
     ('backtest_deployment_issuer', 'backtest_deployment_registration_retain', 'private_asset_revision_immutable', 42, false, false, ''),
@@ -194,6 +226,30 @@ SELECT NOT EXISTS (
     WHERE a.atttypid IS DISTINCT FROM to_regtype(e.type_name) OR NOT a.attnotnull
 )
 AND NOT EXISTS (
+    SELECT 1 FROM (VALUES
+        ('strategy_validation_publication','validation_version','int2'),
+        ('strategy_validation_publication','validation_payload','text'),
+        ('strategy_validation_publication','producer_payload','text'),
+        ('strategy_catalog','definition_payload','text'),
+        ('strategy_catalog','source_payload','text'),
+        ('qualification_command_admission','decision_payload','text'),
+        ('qualification_command_admission','policy_payload','text'),
+        ('qualification_command_admission','policy_fingerprint','text'),
+        ('qualification_command_admission','preparation_command_id','uuid'),
+        ('qualification_command_admission','freeze_record_fingerprint','text')
+    ) e(table_name,column_name,type_name)
+    LEFT JOIN tables t ON t.name=e.table_name
+    LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attname=e.column_name AND a.attnum>0 AND NOT a.attisdropped
+    WHERE a.atttypid IS DISTINCT FROM to_regtype(e.type_name) OR a.atthasdef OR a.attnotnull
+)
+AND EXISTS (
+    SELECT 1 FROM tables t JOIN pg_index i ON i.indrelid=t.oid
+    JOIN pg_attribute a ON a.attrelid=t.oid AND a.attname='decision_fingerprint'
+    WHERE t.name='qualification_command_admission' AND i.indisunique AND i.indisvalid
+        AND i.indisready AND i.indislive AND i.indimmediate AND i.indnatts=1 AND i.indkey[0]=a.attnum
+        AND pg_get_expr(i.indpred,t.oid,true)='schema_version = 2'
+)
+AND NOT EXISTS (
     SELECT table_name, expression FROM source_checks
     EXCEPT
     SELECT t.name, pg_get_expr(c.conbin, t.oid, true)
@@ -233,6 +289,52 @@ AND NOT EXISTS (
             AND NOT EXISTS (
                 SELECT 1 FROM pg_trigger f WHERE f.tgconstraint = c.oid AND f.tgenabled NOT IN ('O','A')
             )
+    )
+)
+AND NOT EXISTS (
+    -- The non-manual branch of manual_backtest_binding excludes (4,3).
+    -- It cannot enforce the two version domains on its own.
+    SELECT 1 FROM (VALUES
+        ('specification_schema_version', '1,2,3,4'),
+        ('admission_resolution_schema_version', '1,2,3')
+    ) AS e(field,versions)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM tables t JOIN pg_constraint c ON c.conrelid=t.oid
+        WHERE t.name='backtest_run' AND c.contype='c' AND c.convalidated AND c.conenforced
+            AND c.conislocal AND c.conname='backtest_run_' || e.field || '_check'
+            AND replace(regexp_replace(pg_get_expr(c.conbin,t.oid,true),
+                    '([0-9]+)::smallint', '\1', 'g'), ' ', '') COLLATE "C"
+                = e.field || '=ANY(ARRAY[' || e.versions || '])'
+    )
+)
+AND NOT EXISTS (
+    SELECT 1 FROM (VALUES
+        ('strategy_validation_publication','manual_validation_content',
+            ARRAY['validation_version','validation_payload','producer_payload','preparation_command_id',
+                  'validation_fingerprint','accepted_fingerprint','private_strategy_revision_fingerprint']),
+        ('strategy_catalog','manual_strategy_content',
+            ARRAY['definition_payload','source_payload','strategy_fingerprint','semantic_namespace_id']),
+        ('qualification_command_admission','manual_qualification_content',
+            ARRAY['schema_version','state','policy_id','policy_version','policy_fingerprint',
+                  'preparation_command_id','freeze_record_fingerprint','decision_payload','policy_payload',
+                  'subject_strategy_fingerprint','evidence_payload']),
+        ('backtest_run','manual_backtest_binding',
+            ARRAY['specification_schema_version','admission_resolution_schema_version','specification_payload',
+                  'admission_resolution_payload','run_id','specification_fingerprint'])
+    ) AS e(table_name,check_name,fields)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM manual_checks c
+        WHERE c.name=e.table_name AND c.conname=e.check_name
+            AND c.actual LIKE '(((%)) IS TRUE)'
+            AND length(replace(split_part(c.actual,' OR ',1),')',''))
+                - length(replace(split_part(c.actual,' OR ',1),'(','')) = 2
+            AND translate(replace(c.actual,'''::text',''''),'() ','') COLLATE "C"
+                = translate(c.expected, E'() \n\t\r','') || 'ISTRUE'
+            AND ARRAY(SELECT m[1] FROM regexp_matches(c.actual, $$'([^']*)'$$, 'g') AS m)
+                = ARRAY(SELECT m[1] FROM regexp_matches(c.expected, $$'([^']*)'$$, 'g') AS m)
+            AND ARRAY(SELECT a.attname::text FROM pg_attribute a
+                WHERE a.attrelid=c.oid AND a.attnum=ANY(c.conkey) AND NOT a.attisdropped
+                ORDER BY a.attname::text) = ARRAY(SELECT field FROM unnest(e.fields) field ORDER BY field)
     )
 )
 AND NOT EXISTS (
@@ -312,7 +414,7 @@ AND NOT EXISTS (
 AND NOT EXISTS (
     SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
     JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public' AND p.proname IN ('job_research_source_capture', 'research_source_capture_change')
+    WHERE n.nspname = 'public' AND p.proname IN ('job_research_source_capture', 'research_source_capture_change', 'manual_qualification_source_capture')
         AND NOT EXISTS (
             SELECT 1 FROM triggers e JOIN tables s ON s.name = e.table_name
             WHERE s.oid = t.tgrelid AND e.trigger_name = t.tgname AND e.function_name = p.proname

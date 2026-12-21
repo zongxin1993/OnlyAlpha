@@ -1,4 +1,5 @@
 //! Market-independent scoped cash state. No official Runtime admission or effects.
+mod finite;
 mod manager;
 mod model;
 mod reconciliation;
@@ -23,6 +24,10 @@ pub use onlyalpha_analytics::{
 #[cfg(test)]
 #[path = "tests/extension_tests.rs"]
 mod extension_tests;
+
+#[cfg(test)]
+#[path = "tests/checkpoint6.rs"]
+mod checkpoint6_tests;
 
 #[cfg(test)]
 #[path = "tests/spot_balances.rs"]

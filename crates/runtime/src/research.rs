@@ -15,6 +15,9 @@ use std::sync::Arc;
 #[path = "research_panel.rs"]
 mod panel;
 
+#[path = "time_series.rs"]
+pub mod time_series;
+
 pub use onlyalpha_research_statistics::{
     ComparisonRef, DiagnosticsPlan, ExpectedGrid, FactorReport, FoldAccessTrace,
     FoldEvaluationAccess, FoldEvidence, FoldEvidenceSubject, ForwardReturnDefinition,

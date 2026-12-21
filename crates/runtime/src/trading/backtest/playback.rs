@@ -1,5 +1,8 @@
 use super::memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
-use super::{FrozenReplay, Inputs, MemoryBacktestVenue, NextOpenModel, NextOpenPolicy, err};
+use super::{
+    BacktestFinishError, FrozenReplay, Inputs, MemoryBacktestVenue, NextOpenModel, NextOpenPolicy,
+    err, finite::PlaybackSelection,
+};
 use crate::trading::{
     execution::{VirtualExecution, VirtualVenue},
     finite_owner::FiniteSessionOwner,
@@ -68,23 +71,53 @@ struct Playback<'a> {
     events: Vec<Value>,
     curve: Vec<Value>,
     bytes: usize,
+    next_open: bool,
+}
+
+pub(super) fn charge_playback_bytes(
+    bytes: &mut usize,
+    value: &Value,
+    next_open: bool,
+) -> Result<(), Error> {
+    let next = bytes
+        .checked_add(onlyalpha_json::compact_len(value))
+        .ok_or_else(|| err("PLAYBACK_OVERFLOW"))?;
+    if !next_open && next > 128 << 20 {
+        return Err(err("PLAYBACK_BYTES_EXCEEDED"));
+    }
+    *bytes = next;
+    Ok(())
+}
+
+pub(super) fn playback_input_bytes(inputs: &Inputs, next_open: bool) -> Result<usize, Error> {
+    let mut bytes = 0;
+    for input in inputs.records() {
+        charge_playback_bytes(&mut bytes, &input.record(), next_open)?;
+    }
+    Ok(bytes)
+}
+
+pub(super) fn append_playback_record(
+    bytes: &mut usize,
+    records: &mut Vec<Value>,
+    row: Value,
+    next_open: bool,
+) -> Result<(), Error> {
+    let mut next = *bytes;
+    charge_playback_bytes(&mut next, &row, next_open)?;
+    records
+        .try_reserve(1)
+        .map_err(|_| err("PLAYBACK_ALLOCATION"))?;
+    records.push(row);
+    *bytes = next;
+    Ok(())
 }
 
 impl Playback<'_> {
-    fn charge(&mut self, value: &Value) -> Result<(), Error> {
-        self.bytes = self
-            .bytes
-            .checked_add(onlyalpha_json::compact_len(&value))
-            .filter(|n| *n <= 128 * 1024 * 1024)
-            .ok_or_else(|| err("MEMORY_BUDGET"))?;
-        Ok(())
-    }
     fn event(&mut self, family: &str, body: Value) -> Result<(), Error> {
         let row =
             json!({"schema_version":1,"sequence":self.events.len()+1,"family":family,"body":body});
-        self.charge(&row)?;
-        self.events.push(row);
-        Ok(())
+        append_playback_record(&mut self.bytes, &mut self.events, row, self.next_open)
     }
     fn drain(&mut self, execution: &mut MarketExecution<'_>) -> Result<(), Error> {
         for row in execution.owner_mut().drain_events()? {
@@ -107,8 +140,7 @@ impl Playback<'_> {
             self.event("BAR", json!({"input_identity":input.identity(),"source_sequence":input.sequence(),"raw_signal":raw,"policy":policy}))?;
             if self.row >= self.warmup {
                 let marker = json!({"bar_start_ns":input.opening().event_ns().to_string(),"bar_end_ns":input.event_ns().to_string(),"execution_prefix":execution.market.owner().session().sequence()});
-                self.charge(&marker)?;
-                self.curve.push(marker);
+                append_playback_record(&mut self.bytes, &mut self.curve, marker, self.next_open)?;
             }
             self.row += 1;
             self.opened = false;
@@ -226,21 +258,21 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
             end,
             &source,
         )?;
-        let owner = FiniteSessionOwner::new(
-            Session::new(&spec.configuration, &spec.binding)?,
-            venue.scope().clone(),
-            model,
-            policy,
-        )?;
+        let next_open = spec.configuration.record()["schema_version"] == 5;
+        let session = if next_open {
+            Session::for_next_open(
+                &spec.configuration,
+                &spec.binding,
+                binding.record(),
+                &inputs.fingerprint(),
+                &model.binding(),
+            )?
+        } else {
+            Session::new(&spec.configuration, &spec.binding)?
+        };
+        let owner = FiniteSessionOwner::new(session, venue.scope().clone(), model, policy)?;
         let market = VirtualExecution::new(owner, venue)?;
         super::verify_backtest_ports(&replay, &spec.configuration, &market)?;
-        let mut bytes = 0usize;
-        for input in inputs.records() {
-            bytes = bytes
-                .checked_add(onlyalpha_json::compact_len(&input.record()))
-                .filter(|n| *n <= 128 * 1024 * 1024)
-                .ok_or_else(|| err("MEMORY_BUDGET"))?;
-        }
         let tape = Playback {
             replay,
             inputs,
@@ -254,7 +286,8 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
             warmup: panel.warmup(),
             events: vec![],
             curve: vec![],
-            bytes,
+            bytes: playback_input_bytes(inputs, next_open)?,
+            next_open,
         };
         let task = TradingTask::new(
             engine,
@@ -296,7 +329,10 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         self.completed = true;
         Ok(())
     }
-    pub(super) fn finish(self) -> Result<PlaybackCompletion, Error> {
+    pub(super) fn finish(
+        self,
+        selection: &PlaybackSelection<'_>,
+    ) -> Result<PlaybackCompletion, BacktestFinishError> {
         let (engine, tape, _, execution) = self.task.into_parts();
         if !self.completed
             || !tape.exhausted
@@ -304,8 +340,9 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
             || tape.row != tape.inputs.records().len()
             || engine.events() != tape.row as u64
         {
-            return Err(err("MEMORY_INCOMPLETE"));
+            return Err(err("MEMORY_INCOMPLETE").into());
         }
+        selection.validate_binding(&tape.binding)?;
         let (owner, venue) = execution.market.into_parts();
         let first = &tape.inputs.records()[tape.warmup];
         let last = tape
@@ -317,7 +354,7 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         let quote =
             owner
                 .policy()
-                .analytical_entry_quote(&price, &owner.model().quantity, &context)?;
+                .required_baseline_quote(&price, &owner.model().quantity, &context)?;
         let baseline = owner.model().retained_baseline(first, last, &quote)?;
         let venue = venue.finish()?;
         let (session, policy) = owner.finish(self.initial, self.end)?;

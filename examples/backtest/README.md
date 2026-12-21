@@ -15,6 +15,8 @@
 
 ## 执行
 
+以下命令说明示例用法。Backend 验收在[独立 Linux 容器](../../docs/adr/0159-linux-container-deployment-and-verification.md)中使用冻结只读源码、已核准的工具与独立输出。Mac 快测不代替正式工件证明。
+
 在仓库根目录构建 Cargo 包 `onlyalpha-market-crypto-component`。使用固定 Rust 1.99.1 的 `wasm32-unknown-unknown` 目标和 `wasm-tools 1.263.0` 的 `component new` 将 core Wasm 封装成组件。安装期望摘要取自已确认来源的组件。回测执行时校验实际文件 SHA-256、声明和 `onlyalpha:provider/market-provider@1.0.0` 的零导入类型。
 
 ```bash
@@ -24,11 +26,37 @@ wasm-tools component wit /path/to/market-crypto.wasm
 cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.csv /path/to/exchangeInfo.json 2026-11-30T04:26:09Z /path/to/market-crypto.wasm <已确认的组件SHA-256>
 ```
 
-示例宿主为本地可执行文件安装一个静态双均线入口，以冻结定义的内容指纹作为本地策略修订。回测执行绑定保留现货规则快照、实际组件摘要及组件燃料上限。示例输出首笔成交、成交笔数、期末现金、策略资金簇权益和累计费用。使用同一可执行文件、实际组件、两个原件和采集时间可离线重跑，并比较绑定和结果。
+示例宿主为本地可执行文件安装一个静态双均线入口，以冻结定义的内容指纹作为本地策略修订。[示例装配](src/market.rs)提供安装声明、16 个句柄、每次调用 50,000,000 fuel、规则原件与来源、日历和场所标识。[SpotMarket](../../crates/wasm-host/src/spot_market.rs) 核对安装与快照，使用本次回测配置和模拟费率生成策略执行所需的市场政策，并复核费用。回测执行绑定保留现货规则快照、实际组件摘要及组件燃料上限。示例输出首笔成交、成交笔数、期末现金、策略资金簇权益和累计费用。使用同一可执行文件、实际组件、两个原件和采集时间可离线重跑，并比较绑定和结果。
 
 [离线回放专项](tests/wasm_replay.rs)调用本例的实际可执行文件，并比较重复运行的成交、费用和资金结果。
 
 专项通过 `ONLYALPHA_BACKTEST_MARKET_SHA256` 读取已确认的 Crypto 组件摘要，另通过 `ONLYALPHA_BACKTEST_RULES_SHA256` 读取规则原件摘要。两个值均由装配方从本次冻结的输入清单提供。
+
+## 整日现货性能测量
+
+[spot_day](benches/spot_day.rs) 使用 2026-12-01 UTC 的 BTCUSDT 官方现货日包。按[测试规范](../../docs/testing.md#功能测试与专项验证)准备 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR`，其 `spot/` 下须有 `official-zip.body`、`official-checksum.body` 和 `original.csv`。三个原件均须匹配[当日清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)。将 `ONLYALPHA_BACKTEST_RULES` 和 `ONLYALPHA_BACKTEST_MARKET_WASM` 分别指向与已核实 V3 清单一致的只读 `exchangeInfo` 原件和现货组件。基准独立核对原件摘要、固定采集时刻对应的规则指纹、安装声明和资源预算。只提供这三项输入，不传数据库配置、签发目录或密钥。
+
+```bash
+cargo bench --locked --offline -p onlyalpha-backtest-example --bench spot_day
+```
+
+默认验证完整的 1,440 根分钟线。也可将 `ONLYALPHA_BENCH_BARS` 设为 `136`、`360` 或 `720`，每次从当日首根独立装配。使用 `RunConfiguration::next_open_cash_backtest`、回放时钟、冻结规则、2 和 3 根的收盘均线、10,000 USDT 初始资金和 0.01 BTC 目标，按下一开盘模拟整笔成交。买卖价格系数分别为 1.0002 和 0.9998，模拟费率为 0.001。基准不连接业务库或取得正式执行权。
+
+新实例完成正文复核后，[基准校验](benches/spot_day/mod.rs)按[独立核算表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)逐根核对均线、信号、委托、开盘成交、费用、资金、仓位、估值与收盘曲线，另核对每次账户变动和最大回撤。预期第 136 根完成第 49 笔成交，第 360 根截断时卖出意图因 `INPUT_EXHAUSTED` 取消，完整一天成交 523 笔，保留 0.01 BTC。任何意外拒单、缺失事实、字段不符或中间反例漏检均非零退出。输入身份、计算过程及各窗口期末值见[独立核算与认证说明](../../docs/audits/spot_next_open_2026_12_01_linux_rules.md)。
+
+单次执行按微秒输出 `us`。`read` 包含归档校验和可执行文件摘要，`assemble` 包含规则安装与回放装配。`create`、`run`、`count_commands`、`finish` 分别记录任务创建、主循环、原始订单命令计量和含复演的收尾。随后 `encode`、`retain_and_release`、`reassemble`、`verify` 分别记录正文编码、保留核对所需信息并释放原结果、独立重装和原字节复核。`create_to_verified` 覆盖这八段，`total` 还包含读件和首次装配。`post_verify` 单列复核后的结果对照与黄金断言。编译、进程启动、打印和可选导出另计。首次执行单列，在相同构建、输入、负载下保留至少三次热运行的逐次值、中位数及范围，失败也保留。
+
+`us.measure` 单列对照完成后的统计开销。`intervals` 用纳秒记录主循环相邻回调的间隔，首段从进入 `run` 开始。`venue` 和 `market` 按本次回调类型分组，`bars` 按连续收盘回调划分，再按开盘结果汇总到 `filled`、`no_pending`、`rejected`。两种分组的总和各加最后一根回调后的 `tail` 都须等于 `intervals.run`。每个非空分组给出均值、P50、P95、最大值及最慢的柱号，柱号从 1 开始。间隔还包含上根收盘后的记账、读取、开盘处理、估值和事件推进，不能单独用作撮合耗时。
+
+`resources` 按已复核原件核算执行事实、输入、绑定、回放、完成正文、解析工作量和检查点。累计事实、字节和节点只报告 `used`。单件和解析工作量按各自边界核对。`account` 和 `position` 分别列出原始命令及段数、累计字节、最大单件和最大段规模。正文长度与各部分编码之和必须相符。进程实际内存和候选复制量另行测量。
+
+`resources.execution_preflight_peak` 分别报告通过容量预检的候选事实数 `facts` 和输入字节 `input_bytes` 峰值。按[原件推导的预期](../../docs/audits/spot_next_open_2026_12_01_linux_rules.md#正式资源上限的样本可达性)核对留存量与预检峰值。无拒单样本两者相等。两组资金不足样本中，拒绝前的最后一次预检比留存量多一条候选，字节峰值也必须更大。`resources.order_commands` 只统计已提交前缀（`scope=committed`）。`maximum` 为单条命令预算，`bytes` 按 15 种操作逐条记录原命令紧凑编码长度，`peak` 给出各操作最大值。未触达的操作分别保留空数组和 `null`，例如 `FEE` 与 `SPOT_FEE` 分列。
+
+默认输出 `purpose=OFFICIAL_GOLDEN` 并逐根比对。仅在完整日可设置 `ONLYALPHA_BENCH_G16` 选择可选的经济与计量对照样本，格式为 `快线/慢线@目标BTC数量`。只接受 `2/3@0.00009`、`2/3@0.1`、`2/3@0.10226`、`2/4@0.01`、`2/4@0.11662`、`2/4@0.168`、`2/4@0.16844`、`3/4@0.01`、`3/4@0.11286`。这些样本核对独立推导的成交笔数、拒单、期末现金、权益和费用，输出 `purpose=G16_MEASUREMENT` 和 `golden=null`。
+
+只有 `2/4@0.16844` 预期零成交。按全日最低开盘价 59,298.45 USDT 计入买入滑点，本金和费用分别半偶取到 8 位，共需 10,000.21879274 USDT，超过初始资金。逐根比较最近两根与前两根的收盘价之和，预期 707 次买入通过模拟市场规则后因资金不足被拒，首笔在第 8 根，另有 733 根开盘无待执行意图。末根新买入意图随输入耗尽取消。全程无订单、持仓或手续费，现金和权益均为 10,000 USDT。`resources.position=null` 表示检查点仓位字典为空，账户与仓位命令引用均为零。回放事件、场所来源和完成正文均记录实际用量。独立的买入持有基准按首根开盘及末根收盘核算，期末权益为 10,002.02174379 USDT。该报价不产生订单。`2/4@0.168` 仍要求两笔成交和 706 次资金拒单。两组资金拒单都必须证明资金不足。完整日逐根核算、Worker 独立交接与隔离诊断故障分别验证。
+
+`open` 统计成交、无待执行信号和拒绝情况，出现拒绝时错误包含首根拒绝柱号及原因计数。`golden` 给出核算表摘要、账户权益点数、最大回撤、盈亏、期末持仓及末根取消方向。`sha256` 是完成正文摘要，须结合 `executable`、`binding` 和样本长度比较。需要逐项定位时，将 `ONLYALPHA_BENCH_COMPLETION` 指向源码外尚不存在的文件。新实例复核通过后，基准在黄金比对前独占写出原字节，便于在比对失败时诊断。导出文件只证明该步已完成。不同构建分别核对身份变化与经济结果。真实 Worker 的认领、进程回收和失权重算仍由接管验证覆盖。
 
 ## 报价币现货与 USD-M 永续离线示例
 

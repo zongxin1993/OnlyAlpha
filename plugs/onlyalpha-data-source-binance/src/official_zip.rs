@@ -10,7 +10,13 @@ const END_HEADER: usize = 22;
 const CENTRAL_HEADER: usize = 46;
 const LOCAL_HEADER: usize = 30;
 
-pub(super) fn csv_member(archive: &[u8], member: &[u8], limit: usize) -> Result<Vec<u8>> {
+pub(super) fn csv_member(
+    archive: &[u8],
+    member: &[u8],
+    limit: usize,
+    unix_metadata: bool,
+) -> Result<Vec<u8>> {
+    let (local_extra, central_extra) = if unix_metadata { (28, 24) } else { (0, 0) };
     let end_offset = archive.len().checked_sub(END_HEADER).ok_or(Error::Shape)?;
     let end = &archive[end_offset..];
     if &end[..4] != b"PK\x05\x06" || end[4..12] != [0, 0, 0, 0, 1, 0, 1, 0] || u16_at(end, 20) != 0
@@ -21,20 +27,23 @@ pub(super) fn csv_member(archive: &[u8], member: &[u8], limit: usize) -> Result<
     let central = archive
         .get(central_offset..end_offset)
         .ok_or(Error::Shape)?;
+    let central_name_end = CENTRAL_HEADER + member.len();
     if central.len() != u32_at(end, 12) as usize
-        || central.len() != CENTRAL_HEADER + member.len()
+        || central.len() != central_name_end + central_extra
         || &central[..4] != b"PK\x01\x02"
         || u16_at(central, 8) != 0
         || u16_at(central, 10) != 8
         || usize::from(u16_at(central, 28)) != member.len()
-        || central[30..36] != [0; 6]
+        || usize::from(u16_at(central, 30)) != central_extra
+        || central[32..36] != [0; 4]
         || u32_at(central, 42) != 0
-        || &central[CENTRAL_HEADER..] != member
+        || &central[CENTRAL_HEADER..central_name_end] != member
     {
         return Err(Error::Shape);
     }
 
-    let start = LOCAL_HEADER + member.len();
+    let local_name_end = LOCAL_HEADER + member.len();
+    let start = local_name_end + local_extra;
     let local = archive
         .get(..central_offset)
         .filter(|bytes| bytes.len() > start)
@@ -42,11 +51,27 @@ pub(super) fn csv_member(archive: &[u8], member: &[u8], limit: usize) -> Result<
     if &local[..4] != b"PK\x03\x04"
         || local[6..26] != central[8..28]
         || usize::from(u16_at(local, 26)) != member.len()
-        || u16_at(local, 28) != 0
-        || &local[LOCAL_HEADER..start] != member
+        || usize::from(u16_at(local, 28)) != local_extra
+        || &local[LOCAL_HEADER..local_name_end] != member
         || local.len() - start != u32_at(local, 18) as usize
     {
         return Err(Error::Shape);
+    }
+
+    if unix_metadata {
+        // USD-M 日包使用 Info-ZIP 的 UT 和 ux。中央目录只保存 mtime，
+        // 本地头另有 atime。属主信息只做字节核对，绝不用于写文件。
+        let a = &local[local_name_end..start];
+        let b = &central[central_name_end..];
+        if a[..5] != *b"UT\x09\x00\x03"
+            || b[..5] != *b"UT\x05\x00\x03"
+            || a[5..9] != b[5..9]
+            || a[13..] != b[9..]
+            || b[9..15] != *b"ux\x0b\x00\x01\x04"
+            || b[19] != 4
+        {
+            return Err(Error::Shape);
+        }
     }
 
     let size = u32_at(local, 22) as usize;

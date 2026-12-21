@@ -1,13 +1,27 @@
 use crate::{JsonError, JsonLimits, Number, Value, parse_value};
 // The compact persistence formats read by a Serde Value reader admit at most
 // 127 nested containers. The scalar inside the innermost one is not a container.
-const MAX_RECORD_CONTAINERS: usize = 127;
+pub(crate) const MAX_RECORD_CONTAINERS: usize = 127;
 
 /// Check that an internal compact persistence record can be re-read unchanged.
 /// This admits exact Numbers and rejects objects whose first key was reserved
 /// by the original record reader. General JSON documents use `parse_value`.
 pub fn validate_record(record: &Value) -> Result<(), JsonError> {
-    check_record(record, 0, true)
+    validate_record_at(record, 0)
+}
+
+pub(crate) fn validate_record_at(record: &Value, depth: usize) -> Result<(), JsonError> {
+    if depth > MAX_RECORD_CONTAINERS {
+        return Err(JsonError::ResourceLimit);
+    }
+    check_record(record, depth, true)
+}
+
+pub(crate) fn check_first_key(key: &str) -> Result<(), JsonError> {
+    match key {
+        "$serde_json::private::Number" | "$serde_json::private::RawValue" => Err(JsonError::Syntax),
+        _ => Ok(()),
+    }
 }
 
 fn check_record(value: &Value, depth: usize, check_numbers: bool) -> Result<(), JsonError> {
@@ -30,13 +44,8 @@ fn check_record(value: &Value, depth: usize, check_numbers: bool) -> Result<(), 
             }
         }
         Value::Object(fields) => {
-            if fields.keys().next().is_some_and(|key| {
-                matches!(
-                    key.as_str(),
-                    "$serde_json::private::Number" | "$serde_json::private::RawValue"
-                )
-            }) {
-                return Err(JsonError::Syntax);
+            if let Some(key) = fields.keys().next() {
+                check_first_key(key)?;
             }
             for value in fields.values() {
                 check_record(value, depth + 1, check_numbers)?;

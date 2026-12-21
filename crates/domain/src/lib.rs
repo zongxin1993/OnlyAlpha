@@ -33,6 +33,7 @@ pub mod funding;
 pub mod market;
 
 pub mod execution;
+pub mod execution_history;
 pub mod market_source;
 
 pub mod strategy;

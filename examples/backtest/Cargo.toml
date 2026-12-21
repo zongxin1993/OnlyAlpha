@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bench]]
+name = "spot_day"
+harness = false
+
 [dependencies]
 onlyalpha-broker = { path = "../../crates/broker" }
 onlyalpha-broker-virtual = { path = "../../crates/broker-virtual" }
@@ -16,9 +20,8 @@ onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-runtime = { path = "../../crates/runtime" }
 onlyalpha-strategy = { path = "../../crates/strategy" }
 onlyalpha-data-source-binance = { path = "../../plugs/onlyalpha-data-source-binance" }
-onlyalpha-fee = { path = "../../crates/fee" }
 onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
 
 [dev-dependencies]
 wit-component = { version = "=0.263.0", default-features = false }

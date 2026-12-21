@@ -218,6 +218,104 @@ fn current_exposure_preserves_reservations_broker_caps_restrictions_and_sticky_b
     );
     assert_eq!(compare(&stale)["accounts"][0]["snapshot"]["available"], "0");
 }
+
+#[test]
+fn reservation_remainders_keep_order_scope_and_pending_partial_fills_after_restore() {
+    let btc = "BTCUSDT.BINANCE";
+    let eth = "ETHUSDT.BINANCE";
+    let mut configuration = config();
+    configuration["instruments"][0]["quantity_precision"] = json!(2);
+    let mut other = configuration["instruments"][0].clone();
+    other["id"] = json!(eth);
+    configuration["instruments"]
+        .as_array_mut()
+        .unwrap()
+        .push(other);
+    let mut m = Manager::new(configuration.clone()).unwrap();
+    assert!(m.reservation_remainders(btc).unwrap().next().is_none());
+    assert_eq!(
+        m.reservation_remainders("OTHER.BINANCE").err().unwrap().0,
+        "POSITION_UNKNOWN_INSTRUMENT"
+    );
+    for (at, cluster, instrument) in [(1, "a", btc), (2, "b", btc), (3, "a", eth)] {
+        let id = format!("buy-{at}");
+        let mut open = trade(&id, Some(cluster), "BUY", "10.00", "1", at, true);
+        open["payload"]["instrument"] = json!(instrument);
+        open["payload"]["order"] = json!(format!("open-{at}"));
+        apply(&mut m, open);
+    }
+    // 创建顺序与订单 ID 顺序相反，中间夹入另一个标的的同簇预留。
+    for (at, cluster, instrument, order, quantity) in [
+        (4, "b", btc, "order-b", "0.55"),
+        (5, "a", eth, "order-ab", "0.90"),
+        (6, "a", btc, "order-a", "0.60"),
+    ] {
+        let mut hold = reserve(at, quantity);
+        hold["payload"]["cluster"] = json!(cluster);
+        hold["payload"]["instrument"] = json!(instrument);
+        hold["payload"]["order"] = json!(order);
+        apply(&mut m, hold);
+    }
+    for (at, stage) in [(7, "SENT_TO_BROKER"), (8, "BROKER_ACKNOWLEDGED")] {
+        apply(
+            &mut m,
+            command(
+                &format!("stage-{at}"),
+                "STAGE",
+                at,
+                json!({"schema_version":1,"order":"order-a","cluster":"a","stage":stage}),
+            ),
+        );
+    }
+    let release = |at, confirmed| {
+        command(
+            &format!("release-{at}"),
+            "RELEASE",
+            at,
+            json!({"schema_version":1,"order":"order-a","cluster":"a","broker_confirmed":confirmed}),
+        )
+    };
+    apply(&mut m, release(9, false));
+    apply(
+        &mut m,
+        trade("close-a", Some("a"), "SELL", "12.00", "0.15", 10, false),
+    );
+    let (bytes, fingerprint) = m.checkpoint().unwrap();
+    let mut cold = Manager::new(configuration).unwrap();
+    cold.restore(&bytes, &fingerprint).unwrap();
+    for owner in [&m, &cold] {
+        let hold = owner.reservation("order-a").unwrap();
+        assert_eq!(hold["stage"], "RELEASE_PENDING");
+        assert_eq!(hold["acknowledged"], true);
+        assert_eq!(hold["state"], "PARTIALLY_CONSUMED");
+        assert_eq!(owner.account(btc).unwrap()["available"], "0.85");
+        assert_eq!(owner.cluster("a", btc).unwrap()["available"], "0.4");
+        assert_eq!(
+            owner
+                .reservation_remainders(btc)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [("a", "0.45".to_owned()), ("b", "0.55".to_owned())]
+        );
+        assert_eq!(
+            owner
+                .reservation_remainders(eth)
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [("a", "0.9".to_owned())]
+        );
+    }
+    apply(&mut cold, release(11, true));
+    assert_eq!(cold.account(btc).unwrap()["available"], "1.3");
+    assert_eq!(
+        cold.reservation_remainders(btc)
+            .unwrap()
+            .collect::<Vec<_>>(),
+        [("a", "0".to_owned()), ("b", "0.55".to_owned())]
+    );
+    assert_eq!(m.checkpoint().unwrap(), (bytes, fingerprint));
+}
+
 #[test]
 fn current_exposure_avoids_complete_state_construction_as_retained_command_history_grows() {
     for count in [16, 64] {
@@ -249,6 +347,12 @@ fn current_exposure_avoids_complete_state_construction_as_retained_command_histo
         FULL_STATE_CONSTRUCTIONS.with(|value| value.set(0));
         for _ in 0..4 {
             assert_eq!(current(&m), expected);
+            assert_eq!(
+                m.reservation_remainders("BTCUSDT.BINANCE")
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                [("a", "0".to_owned())]
+            );
         }
         assert_eq!(
             FULL_STATE_CONSTRUCTIONS.with(std::cell::Cell::get),

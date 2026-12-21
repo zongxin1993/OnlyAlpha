@@ -115,6 +115,10 @@ can present a confirmatory evaluation. This pure module grants no holdout access
 
 ## Integration and acceptance
 
+原生研究准备与创建命令的指纹使用 V2。原有 PostgreSQL 准备回执外层保持 V1，Specification 外层保持第 6 版。内层 `study.schema_version=2` 按分钟观测窗中点向下取整切分，冻结两段各自的 Pearson 和 Spearman、方法、数值精度和随机流版本。调用方在 `sampling` 提交 `expected_block_length`、`replicates`、`confidence_bps` 和 64 位小写十六进制 `seed`。各项在准备时校验，随后进入同一 Specification、Novelty 和授权链。旧回执仍可核验，缺少完整计划的 Run 不可派发。
+
+Backend 从原 Dataset 读取收盘时间和价格，核对所选因子、参数、证书、Generation 和目标表达式。Runtime 在原时间轴上保留预热行，再按样本段统计。每段产生一条记录。完成证明使用宿主持有的原输入重算，比对完整四项内容。子进程的身份、执行耗时与回收记录独立于科学内容。发布和冷读须另行验证。
+
 The backend internal implementation consumes exact supplied series and returns deterministic
 point/interval results and digests. No new crate/service, API, mutable metric store, Python numeric
 fallback, Generation activation or automatic research loop is introduced by this foundation.

@@ -62,7 +62,7 @@ Spot 正式 Bar 流在单一操作中串行读取行情、确认原件并交付 
 
 回测装配需要单标的 exchangeInfo 原始响应、实际采集 UTC 时刻和预期的 Crypto 组件摘要。它先验证归档和组件，再将原始规则交给市场组件。[回测示例](../../examples/backtest/README.md)
 
-币安官方原件驱动的资金费受控回放与整日历史资格均通过 `python3 scripts/func_test.py --area backtest-input` 验证，各自报告证据与结果。归档准备方式及失败条件见[测试规范](../../docs/testing.md#功能测试与专项验证)。
+币安官方原件驱动的资金费受控回放与整日历史资格均通过 `python3 scripts/issue_tests.py --area backtest-input --linux` 验证，各自报告证据与结果。归档准备方式及失败条件见[测试规范](../../docs/testing.md#功能测试与专项验证)。
 
 [USD-M 组装测试](tests/usdm_assembled_runtime.rs) 使用原生 Crypto 规则、Virtual Broker 场所调度与内存 Runtime 会话。测试的开发依赖包括 onlyalpha-broker、onlyalpha-broker-virtual、onlyalpha-runtime。Virtual Broker 按自身报价资金容量决定接单与排程；资金 100000 时原订单条件成立，资金 20 时场所会因 120 名义拒单。Runtime 独立验证初始保证金 12，依据真实终态释放原预留。永续权益与 Funding 由 Runtime 会话按真实经济输入解算。
 

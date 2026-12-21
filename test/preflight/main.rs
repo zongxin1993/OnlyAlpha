@@ -1,6 +1,12 @@
-use std::{env, net::TcpListener, process::Command};
+use std::{env, process::Command};
 
 use onlyalpha::storage::{PreflightError, preflight};
+
+#[path = "../postgres_fixture.rs"]
+mod postgres_fixture;
+mod unreachable;
+use postgres_fixture::{fixture_config, verify_logins};
+use unreachable::Fault;
 
 const NODE_DSN: &str = "ONLYALPHA_POSTGRES_DSN";
 const BUILDER_DSN: &str = "ONLYALPHA_POSTGRES_BUILDER_DSN";
@@ -9,6 +15,22 @@ const POSTGRES_DATABASE: &str = "ONLYALPHA_POSTGRES_TEST_DATABASE";
 const POSTGRES_STORE: &str = "ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID";
 const CLICKHOUSE_DATABASE: &str = "ONLYALPHA_CLICKHOUSE_TEST_DATABASE";
 const PREFLIGHT_CASE: &str = "configured_isolated_databases_pass_backend_preflight";
+// 只允许存储预检实际读取的字段。反例使用同名覆盖，不传递夹具目录或其他登录。
+const SETTINGS: [&str; 13] = [
+    NODE_DSN,
+    BUILDER_DSN,
+    READER_DSN,
+    POSTGRES_DATABASE,
+    POSTGRES_STORE,
+    CLICKHOUSE_DATABASE,
+    "ONLYALPHA_CLICKHOUSE_URL",
+    "ONLYALPHA_CLICKHOUSE_USER",
+    "ONLYALPHA_CLICKHOUSE_PASSWORD",
+    "ONLYALPHA_CLICKHOUSE_ROLES",
+    "ONLYALPHA_CLICKHOUSE_STORAGE_POLICY",
+    "ONLYALPHA_CLICKHOUSE_POLICY_READER_USER",
+    "ONLYALPHA_CLICKHOUSE_POLICY_READER_PASSWORD",
+];
 
 #[tokio::test]
 async fn configured_isolated_databases_pass_backend_preflight() {
@@ -19,20 +41,31 @@ async fn configured_isolated_databases_pass_backend_preflight() {
 
 #[test]
 fn preflight_rejects_missing_postgres_configuration() {
-    let mut command = preflight_command();
-    command.env_clear();
+    unreachable::check_projection(Fault::Postgres);
+    let command = empty_preflight_command();
+    assert_eq!(command.get_envs().count(), 0);
     assert_preflight_rejection(command, PreflightError::MissingSetting(NODE_DSN));
 }
 
 #[test]
 fn preflight_rejects_non_test_database_configuration() {
-    let mut command = preflight_command();
-    command.env_clear().envs([
+    unreachable::check_projection(Fault::ClickHouse);
+    let mut command = empty_preflight_command();
+    let placeholders = [
         (NODE_DSN, "host=127.0.0.1"),
         (BUILDER_DSN, "host=127.0.0.1"),
         (READER_DSN, "host=127.0.0.1"),
         (POSTGRES_DATABASE, "onlyalpha"),
-    ]);
+    ];
+    command.envs(placeholders);
+    assert_eq!(command.get_envs().count(), placeholders.len());
+    for (key, value) in command.get_envs() {
+        assert!(
+            placeholders
+                .iter()
+                .any(|(name, raw)| key == *name && value == Some(std::ffi::OsStr::new(raw)))
+        );
+    }
     assert_preflight_rejection(command, PreflightError::InvalidSetting(POSTGRES_DATABASE));
 }
 
@@ -166,80 +199,45 @@ fn preflight_rejects_clickhouse_row_policy() {
 
 #[test]
 fn preflight_rejects_unreachable_postgres() {
-    let listener = unresponsive_loopback();
-    let port = listener.local_addr().expect("回环监听地址").port();
-    let database = required_fixture_setting(POSTGRES_DATABASE);
-    let mut command = preflight_command();
-    for (key, user) in [
-        (NODE_DSN, "preflight_node"),
-        (BUILDER_DSN, "preflight_builder"),
-        (READER_DSN, "preflight_reader"),
-    ] {
-        command.env(
-            key,
-            format!("host=127.0.0.1 port={port} user={user} dbname={database} sslmode=disable"),
-        );
-    }
-    assert_preflight_rejection(command, PreflightError::PostgresConnection);
+    unreachable::check_connection(Fault::Postgres);
 }
 
 #[test]
 fn preflight_rejects_unreachable_clickhouse() {
-    let listener = unresponsive_loopback();
-    let address = listener.local_addr().expect("回环监听地址");
-    let mut command = preflight_command();
-    command.env("ONLYALPHA_CLICKHOUSE_URL", format!("http://{address}"));
-    assert_preflight_rejection(command, PreflightError::ClickHouseConnection);
-}
-
-fn unresponsive_loopback() -> TcpListener {
-    // Hold the address until the real driver ends its bounded attempt. No reply is sent.
-    TcpListener::bind(("127.0.0.1", 0)).expect("为不可达场景保留回环地址")
+    unreachable::check_connection(Fault::ClickHouse);
 }
 
 fn assert_postgres_login_rejected(fixture_dsn: &str) {
-    let fixture_dsn = required_fixture_setting(fixture_dsn);
-    let config: tokio_postgres::Config = fixture_dsn.parse().expect("预检角色夹具 DSN 无效");
-    let database = config.get_dbname().expect("预检角色夹具缺少显式库名");
+    let database = required_fixture_setting(POSTGRES_DATABASE);
+    verify_logins(
+        &[NODE_DSN, BUILDER_DSN, READER_DSN, fixture_dsn].map(|key| fixture_config(&database, key)),
+    );
     let mut command = preflight_command();
-    configure_fixture_database(&mut command, database);
-    command.env(NODE_DSN, fixture_dsn);
+    command.env(NODE_DSN, required_fixture_setting(fixture_dsn));
     assert_preflight_rejection(command, PreflightError::PostgresPermissions);
 }
 
 fn assert_postgres_database_rejected(fixture_database: &str, expected: PreflightError) {
     let database = required_fixture_setting(fixture_database);
-    assert_ne!(required_fixture_setting(POSTGRES_DATABASE), database);
+    let base = required_fixture_setting(POSTGRES_DATABASE);
+    assert_ne!(base, database);
+    let prefix = fixture_database.strip_suffix("_DATABASE").unwrap();
+    let mut configs = [NODE_DSN, BUILDER_DSN, READER_DSN]
+        .map(|key| fixture_config(&base, key))
+        .to_vec();
     let mut command = preflight_command();
-    configure_fixture_database(&mut command, &database);
-    assert_preflight_rejection(command, expected);
-}
-
-fn configure_fixture_database(command: &mut Command, database: &str) {
-    assert!(database.ends_with("_test"));
-    assert!(
-        database
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    );
-    command.env(POSTGRES_DATABASE, database);
-    if let Ok(store) = env::var("ONLYALPHA_PREFLIGHT_PG_FIXTURE_STORE_ID") {
-        command.env(POSTGRES_STORE, store);
-    }
-    for (key, fixture_key) in [
-        (NODE_DSN, "ONLYALPHA_PREFLIGHT_PG_FIXTURE_NODE_DSN"),
-        (BUILDER_DSN, "ONLYALPHA_PREFLIGHT_PG_FIXTURE_BUILDER_DSN"),
-        (READER_DSN, "ONLYALPHA_PREFLIGHT_PG_FIXTURE_READER_DSN"),
+    command.env(POSTGRES_DATABASE, &database);
+    for (key, role) in [
+        (NODE_DSN, "NODE"),
+        (BUILDER_DSN, "BUILDER"),
+        (READER_DSN, "READER"),
     ] {
-        let dsn = env::var(fixture_key).unwrap_or_else(|_| required_fixture_setting(key));
-        // Both driver DSN forms apply the last dbname parameter.
-        let separator = if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
-            if dsn.contains('?') { "&" } else { "?" }
-        } else {
-            " "
-        };
-        command.env(key, format!("{dsn}{separator}dbname={database}"));
+        let fixture_key = format!("{prefix}_{role}_DSN");
+        configs.push(fixture_config(&database, &fixture_key));
+        command.env(key, required_fixture_setting(&fixture_key));
     }
+    verify_logins(&configs);
+    assert_preflight_rejection(command, expected);
 }
 
 fn required_fixture_setting(key: &str) -> String {
@@ -250,14 +248,50 @@ fn required_fixture_setting(key: &str) -> String {
 }
 
 fn preflight_command() -> Command {
-    // A new process allows per-case settings without changing the test process environment.
-    let mut command = Command::new(env::current_exe().expect("预检测试二进制路径"));
-    command.args(["--exact", PREFLIGHT_CASE, "--nocapture"]);
+    let mut command = empty_preflight_command();
+    command.envs(
+        SETTINGS
+            .into_iter()
+            .filter_map(|key| env::var_os(key).map(|value| (key, value))),
+    );
     command
 }
 
-fn assert_preflight_rejection(mut command: Command, expected: PreflightError) {
-    let output = command.output().expect("启动隔离预检用例");
+fn empty_preflight_command() -> Command {
+    let mut command = Command::new(env::current_exe().expect("预检测试二进制路径"));
+    command.env_clear();
+    command.args(["--exact", PREFLIGHT_CASE, "--nocapture"]);
+    if env::var("RUST_TEST_THREADS").as_deref() == Ok("1") {
+        command.arg("--test-threads=1");
+    }
+    command
+}
+
+fn assert_preflight_rejection(command: Command, expected: PreflightError) {
+    observe_rejection(command, expected, None);
+}
+
+fn observe_rejection(
+    mut command: Command,
+    expected: PreflightError,
+    listener: Option<&std::net::TcpListener>,
+) {
+    assert!(
+        command
+            .get_envs()
+            .all(|(key, _)| SETTINGS.iter().any(|name| key == *name))
+    );
+    assert_eq!(
+        command
+            .get_args()
+            .filter(|arg| *arg == "--test-threads=1")
+            .count(),
+        usize::from(env::var("RUST_TEST_THREADS").as_deref() == Ok("1")),
+    );
+    let output = match listener {
+        Some(listener) => unreachable::observe(command, listener),
+        None => command.output().expect("启动隔离预检用例"),
+    };
     assert_eq!(output.status.code(), Some(101), "预检应以失败退出");
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 failed"));
     let diagnosis = format!("Backend 预检错误 {expected:?}");

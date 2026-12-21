@@ -3,6 +3,9 @@ use crate::support;
 use onlyalpha_domain::{fee::OnlyOrderFeePolicyBinding, time::OnlyTimestamp};
 use serde_json::json;
 
+#[path = "pending_cash_orders.rs"]
+mod pending_cash_orders;
+
 fn finite_owner() -> (WorkingState, Value) {
     let mut configuration = support::config();
     configuration["schema_version"] = json!(2);

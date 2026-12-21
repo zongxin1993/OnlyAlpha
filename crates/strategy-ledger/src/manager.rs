@@ -1,7 +1,15 @@
 use crate::model::*;
 use bigdecimal::Zero;
+use onlyalpha_domain::execution_history::{
+    CommandJournal, ExecutionHistory, HistoryError, ReceiptIndex,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+fn history_error(error: HistoryError) -> Error {
+    Error(format!("LEDGER_HISTORY_{error:?}"))
+}
+
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static STATE_CONSTRUCTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -20,14 +28,14 @@ pub struct Manager {
     pub(crate) config: Value,
     pub(crate) precision: u8,
     pub(crate) ledgers: BTreeMap<String, Ledger>,
-    pub(crate) receipts: BTreeMap<String, String>,
-    pub(crate) aliases: BTreeMap<String, String>,
+    pub(crate) receipts: ReceiptIndex<String>,
+    pub(crate) aliases: ReceiptIndex<String>,
     // Observed attribution includes reservations and non-booked stale Fill observations.
-    pub(crate) orders: BTreeMap<String, String>,
+    pub(crate) orders: ReceiptIndex<String>,
     // Only booked Trades establish the relation used by fee adjustments.
-    pub(crate) trades: BTreeMap<String, (String, String)>,
-    pub(crate) allocation_owners: BTreeMap<String, Value>,
-    pub(crate) journal: Vec<std::sync::Arc<Value>>,
+    pub(crate) trades: ReceiptIndex<String, (String, String)>,
+    pub(crate) allocation_owners: ReceiptIndex<String, Value>,
+    pub(crate) journal: CommandJournal,
     pub(crate) timeline: Vec<std::sync::Arc<Value>>,
     pub(crate) sequence: u64,
     pub(crate) now: Option<num_bigint::BigInt>,
@@ -36,6 +44,18 @@ pub struct Manager {
     pub(crate) checkpoint_cache: std::sync::OnceLock<std::sync::Arc<CachedCheckpoint>>,
 }
 impl Manager {
+    pub fn new_finite_cash(config: Value) -> Result<Self, Error> {
+        let mut owner = Self::new(config)?;
+        if owner.config["runtime_kind"] != "BACKTEST"
+            || owner.config["schema_version"] != 1
+            || owner.ledgers.len() != 1
+        {
+            return Err(err("LEDGER_FINITE_CASH_CONTEXT"));
+        }
+        owner.journal =
+            CommandJournal::Segmented(ExecutionHistory::new("STRATEGY_LEDGER", &owner.config));
+        Ok(owner)
+    }
     pub fn new(mut config: Value) -> Result<Self, Error> {
         let mut shape = config.clone();
         let perpetual = config["schema_version"] == 2;
@@ -107,12 +127,12 @@ impl Manager {
             config,
             precision: p,
             ledgers,
-            receipts: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-            orders: BTreeMap::new(),
-            trades: BTreeMap::new(),
-            allocation_owners: BTreeMap::new(),
-            journal: vec![],
+            receipts: ReceiptIndex::default(),
+            aliases: ReceiptIndex::default(),
+            orders: ReceiptIndex::default(),
+            trades: ReceiptIndex::default(),
+            allocation_owners: ReceiptIndex::default(),
+            journal: CommandJournal::Continuous(Vec::new()),
             timeline: vec![],
             sequence: 0,
             now: None,
@@ -172,7 +192,18 @@ impl Manager {
                 (cluster.clone(), record)
             })
             .collect::<BTreeMap<_, _>>();
-        json!({"schema_version":1,"config":self.config,"ledgers":ledgers,"receipts":self.receipts,"aliases":self.aliases,"orders":self.orders,"trades":self.trades,"timeline":self.timeline.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>(),"allocation_owners":self.allocation_owners,"sequence":self.sequence,"time":self.now.as_ref().map(|n|n.to_string().parse::<onlyalpha_json::Number>().expect("integer")),"trading_day":self.trading_day,"day_index":self.day_index})
+        let mut state = json!({
+            "schema_version":1,"config":self.config,"ledgers":ledgers,
+            "trades":self.trades.iter().collect::<BTreeMap<_,_>>(),
+            "timeline":self.timeline.iter().map(std::sync::Arc::as_ref).collect::<Vec<_>>(),
+            "allocation_owners":self.allocation_owners.iter().collect::<BTreeMap<_,_>>(),
+            "sequence":self.sequence,"time":self.now.as_ref().map(|n|n.to_string().parse::<onlyalpha_json::Number>().expect("integer")),
+            "trading_day":self.trading_day,"day_index":self.day_index
+        });
+        state["receipts"] = self.receipts.record();
+        state["aliases"] = self.aliases.record();
+        state["orders"] = self.orders.record();
+        state
     }
     fn marker_spot_valuation(&self, ledger: &Ledger, snapshot: &mut Value) {
         if self.config["schema_version"] != 3 {
@@ -216,11 +247,12 @@ impl Manager {
         }
         let mut command = input.clone();
         command["payload"] = json!({"schema_version":1,"cashflow":flow["cashflow"],"source_fact":flow["source_fact"],"amount":flow["amount"],"funding_source":effect.reference(),"trade_lineage":effect.ledger_lineage()});
-        if let Some(original) = self
+        let original = self
             .journal
             .iter()
             .find(|c| c["op"] == "FUNDING" && c["payload"]["cashflow"] == flow["cashflow"])
-        {
+            .cloned();
+        if let Some(original) = original {
             let mut retained = original.as_ref().clone();
             retained["command_id"] = command["command_id"].clone();
             if retained != command {
@@ -229,7 +261,7 @@ impl Manager {
             return self.apply_inner(&command);
         }
         let mut lineage = BTreeMap::new();
-        for original in &self.journal {
+        for original in self.journal.iter() {
             let p = &original["payload"];
             if original["op"] != "TRADE" {
                 continue;
@@ -339,7 +371,7 @@ impl Manager {
                 Status::Conflict
             }));
         }
-        let admission = matches!(op, "RESERVE" | "ACTIVATE");
+        let admission = !self.journal.is_segmented() && matches!(op, "RESERVE" | "ACTIVATE");
         if admission
             && (self.journal.len() >= MAX_COMMANDS
                 || self
@@ -459,11 +491,19 @@ impl Manager {
         // A terminal redelivery may have reset candidate from self above.
         // Every retained receipt/journal append changes its canonical bytes.
         let _ = candidate.checkpoint_cache.take();
-        candidate.receipts.insert(cid, h);
+        candidate.receipts.bind(cid, h).map_err(history_error)?;
         for a in aliases {
-            candidate.aliases.insert(a, sh.clone());
+            candidate
+                .aliases
+                .bind(a, sh.clone())
+                .map_err(history_error)?;
         }
-        candidate.journal.push(std::sync::Arc::new(cmd));
+        // 重送只新增回执。原序号留在完整命令中，段内水位只跟随实际发生的账本事件。
+        let event_sequence = (status != Status::Duplicate).then_some(seq);
+        candidate
+            .journal
+            .try_push(std::sync::Arc::new(cmd), event_sequence, candidate.sequence)
+            .map_err(history_error)?;
         if admission && candidate.aliases.len() > 16384 {
             return Err(err("LEDGER_ALIAS_BOUND"));
         }
@@ -505,7 +545,9 @@ impl Manager {
             {
                 return Err(err("LEDGER_ALLOCATION_OWNER_CONFLICT"));
             }
-            self.allocation_owners.insert(identity, owner);
+            self.allocation_owners
+                .bind(identity, owner)
+                .map_err(history_error)?;
         }
         let l = self.ledgers.get_mut(c).expect("scope");
         if l.lifecycle == "CLOSED" {
@@ -538,7 +580,7 @@ impl Manager {
                 }
                 let rid = id(&p["reservation"])?;
                 let order = id(&p["order"])?;
-                if l.reservations.contains_key(&rid) || self.orders.contains_key(&order) {
+                if l.reservations.contains_key(&rid) || self.orders.get(&order).is_some() {
                     return Err(err("LEDGER_RESERVATION_CONFLICT"));
                 }
                 l.reservations.insert(
@@ -556,7 +598,7 @@ impl Manager {
                         terminal_outcome: None,
                     },
                 );
-                self.orders.insert(order, c.into());
+                self.orders.bind(order, c.into()).map_err(history_error)?;
                 l.entry(op, -amount, false, p, sequence, precision);
             }
             "STAGE" | "RELEASE" => {
@@ -655,7 +697,7 @@ impl Manager {
                 l.cash -= &fee;
                 l.fees += &fee;
                 l.economic_version += 1;
-                l.fee_entries.push(p.clone());
+                l.fee_entries.push(std::sync::Arc::new(p.clone()));
                 l.entry(op, -fee, true, p, sequence, precision);
             }
             "TRADE" => {
@@ -668,7 +710,9 @@ impl Manager {
                 {
                     l.flags.insert("STALE_TRADE".into());
                     // Observation proves ownership even when economics require reconciliation.
-                    self.orders.insert(id(&p["order"])?, c.into());
+                    self.orders
+                        .bind(id(&p["order"])?, c.into())
+                        .map_err(history_error)?;
                     return Ok(Status::Stale);
                 }
                 if self.config["schema_version"] == 3 {
@@ -685,9 +729,12 @@ impl Manager {
                     }
                 }
                 l.trade(p, precision, sequence)?;
-                self.orders.insert(id(&p["order"])?, c.into());
+                self.orders
+                    .bind(id(&p["order"])?, c.into())
+                    .map_err(history_error)?;
                 self.trades
-                    .insert(id(&p["trade"])?, (c.into(), id(&p["order"])?));
+                    .bind(id(&p["trade"])?, (c.into(), id(&p["order"])?))
+                    .map_err(history_error)?;
             }
             "SETTLEMENT" => {
                 let line = l

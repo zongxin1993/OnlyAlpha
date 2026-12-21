@@ -1,41 +1,82 @@
-//! Mac-hosted deployment tests over the paired Linux ELF and PostgreSQL store.
-use std::{
-    env, fs,
-    io::{self, BufRead, BufReader, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Output, Stdio},
+//! 受理进程只观察业务结果。独立部署进程与管理员夹具由外层按具名步骤调度。
+use super::{
+    DATABASE, NODE_DSN, WAIT, isolated_config, required, research_operator::Operator,
+    unique_command,
 };
-
 use onlyalpha_json::{Value, encode_record, json, parse_record};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader as AsyncReader},
-    net::unix::pipe::Receiver,
-    time::timeout,
+use std::{
+    fs,
+    io::{self, BufRead, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Output},
 };
+use tokio::time::timeout;
 use tokio_postgres::{Client, Config, IsolationLevel, NoTls, config::Host, error::SqlState};
 
-use super::{
-    DATABASE, NODE_DSN, WAIT, confirmation_commit_reply::relay_dsn, isolated_config, required,
-    research_operator::Operator, unique_command,
-};
-
-const IMAGE: &str = "docker.io/library/rust@sha256:0a555e8b51945db91fd7b8411b4272bb5b8bfa04261d31eaeb2ada564bc02632";
-const BINARY: &str = "/artifacts/OnlyAlpha-A";
+pub(super) const BINARY: &str = "/artifacts/OnlyAlpha-A";
 const ACTOR: &str = "onlyalpha-storage-operator";
 const RELEASE_DIRECTORY: &str = "runtime/backtest-release-manifests";
 const CONFIG_LIMIT: usize = 16 * 1024;
 const UNAVAILABLE: &str = "RESEARCH_RUNTIME_UNAVAILABLE";
 const MISSING: &str = "RESEARCH_RUNTIME_ORIGINAL_MISSING";
 
-pub(super) async fn verify(
-    runner: &str,
-    artifacts: &Path,
-    issuer: &Path,
-    namespace: &str,
-    context: &Value,
-) {
-    let fixture = Fixture::open(runner, artifacts, issuer, namespace);
+fn read_message() -> Value {
+    let mut data = Vec::new();
+    io::stdin()
+        .lock()
+        .take(262145)
+        .read_until(b'\n', &mut data)
+        .unwrap();
+    assert_eq!(data.pop(), Some(b'\n'));
+    parse_record(&data, 262143).expect("独立执行方未返回有效回执")
+}
+
+fn request(message: Value) -> Value {
+    let bytes = encode_record(&message, 16384).unwrap();
+    let mut output = io::stderr().lock();
+    output.write_all(b"ONLYALPHA_ISSUANCE ").unwrap();
+    output.write_all(&bytes).unwrap();
+    output.write_all(b"\n").unwrap();
+    drop(output);
+    read_message()
+}
+
+/// 每次只有一项待执行操作。START 不能更改已就绪的命令。
+pub(super) struct Pending {
+    started: bool,
+}
+impl Pending {
+    pub(super) fn ready(role: &str, args: &[&str]) -> Self {
+        assert_eq!(request(json!(["ready", role, args])), "READY");
+        Self { started: false }
+    }
+    pub(super) fn start(&mut self) {
+        assert!(!self.started);
+        assert_eq!(request(json!(["start"])), "STARTED");
+        self.started = true;
+    }
+    fn run(role: &str, args: &[&str]) -> Self {
+        let mut pending = Self::ready(role, args);
+        pending.start();
+        pending
+    }
+    fn finish(self) -> Value {
+        assert!(self.started);
+        request(json!(["finish"]))
+    }
+    pub(super) fn success(self) -> Value {
+        let result = self.finish();
+        assert_eq!(result["code"], 0);
+        assert!(result["receipt"].is_object());
+        result["receipt"].clone()
+    }
+    fn denied(self, code: &str) {
+        assert_eq!(self.finish(), json!({"code":1,"error":code}));
+    }
+}
+pub(super) async fn verify(namespace: &str, context: &Value) {
+    let _stage = super::Stage::start("issuance");
+    let fixture = Fixture::open(namespace);
     let (oracle, driver) = isolated_config().connect(NoTls).await.unwrap();
     let driver = tokio::spawn(driver);
     let registration = oracle
@@ -52,6 +93,8 @@ pub(super) async fn verify(
     let counts = authority_counts(&oracle, namespace).await;
     let files = fixture.releases();
     let original = fixture.read_release(field(context, "release"));
+    assert_eq!(original["schema_version"], 3);
+    assert_eq!(original["contract"], "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V3");
     assert_eq!(
         original["runtime_generation_fingerprint"],
         context["generation"]
@@ -65,19 +108,10 @@ pub(super) async fn verify(
     );
     let source = &context["query"];
 
-    let issuer_config = read_json(&fixture.issuer_file, CONFIG_LIMIT);
-    assert_eq!(issuer_config["subject"], issuer_subject);
-    let issuer_dsn = field(&issuer_config, "dsn")
-        .parse::<Config>()
-        .ok()
-        .expect("隔离签发连接配置无效");
-    assert_eq!(issuer_config["semantic_store_id"], namespace);
-    assert_eq!(issuer_dsn.get_dbname(), Some(fixture.database.as_str()));
-    assert_eq!(issuer_dsn.get_user(), Some(login));
-    assert_eq!(issuer_dsn.get_hosts(), &[Host::Tcp("127.0.0.1".into())]);
-    assert!(issuer_dsn.get_ports().len() <= 1);
-    let linux_port = issuer_dsn.get_ports().first().copied().unwrap_or(5432);
-
+    assert_eq!(
+        request(json!(["registration", oid, login, issuer_subject])),
+        "MATCH"
+    );
     let mut application_logins = std::collections::BTreeSet::new();
     for (key, capability, access) in [
         (NODE_DSN, "onlyalpha_node_control", "USAGE"),
@@ -98,47 +132,24 @@ pub(super) async fn verify(
             .expect("测试角色连接配置无效");
         assert!(application_logins.insert(role.get_user().unwrap().to_owned()));
         verify_application_login(&role, &fixture.database, login, capability, access).await;
-        let invalid = fixture.scratch.0.join("application-login.json");
-        write_config(
-            &invalid,
-            &json!({"semantic_store_id":namespace,"subject":issuer_subject,
-            "database":fixture.database,"dsn":relay_dsn(&role, linux_port)}),
-        );
         let operation = unique_command();
         let grant = source_args(operation.as_str(), source);
         for args in [&release[..], &grant[..]] {
-            let output = fixture.deployment(&invalid).args(args).output().unwrap();
-            assert_error(output, UNAVAILABLE);
+            Pending::run(key, args).denied(UNAVAILABLE);
         }
         fixture.assert_source_absent(operation.as_str());
-        fs::remove_file(invalid).unwrap();
     }
     assert_eq!(authority_counts(&oracle, namespace).await, counts);
     assert_eq!(fixture.releases(), files);
-
-    let mut revocation = Registration::new(&fixture.database, namespace, oid);
     let operation = unique_command();
     let grant = source_args(operation.as_str(), source);
-    let mut denied = fixture.ready(&grant);
-    let mut admin = revocation.session().unwrap();
-    let blocker = admin.begin(&revocation.lock()).unwrap();
-    start(&mut denied);
+    let mut denied = Pending::ready("issuer", &grant);
+    let blocker = lock("registration_lock");
+    denied.start();
     wait_for_issuer(&oracle, login, blocker).await;
-    // The real issuer connection has already passed its startup checks and reached the lock.
-    revocation.restore = true;
-    admin.execute(&revocation.change(false)).unwrap();
-    assert_error(
-        denied.wait_with_output().unwrap(),
-        "BACKTEST_DEPLOYMENT_ISSUER_DENIED",
-    );
-    assert_error(
-        fixture
-            .deployment(&fixture.issuer_file)
-            .args(release)
-            .output()
-            .unwrap(),
-        UNAVAILABLE,
-    );
+    assert_eq!(request(json!(["disable"])), "DISABLED");
+    denied.denied("BACKTEST_DEPLOYMENT_ISSUER_DENIED");
+    Pending::run("issuer", &release).denied(UNAVAILABLE);
     fixture.assert_source_absent(operation.as_str());
     assert_eq!(fixture.read_release(field(context, "release")), original);
     let mut observer = fixture.operator();
@@ -149,17 +160,27 @@ pub(super) async fn verify(
     assert_eq!(receipt["state"], "ACCEPTED");
     assert_eq!(&receipt["receipt"], original_receipt);
     observer.close().await;
-    revocation.restore_registration().unwrap();
+    assert_eq!(request(json!(["restore"])), "RESTORED");
     assert_eq!(fixture.read_release(field(context, "release")), original);
     assert_eq!(authority_counts(&oracle, namespace).await, counts);
     assert_eq!(fixture.releases(), files);
-
-    let mut interrupted = fixture.ready(&release);
-    let mut admin = revocation.session().unwrap();
-    let blocker = admin
-        .begin("LOCK TABLE public.backtest_release_issuance IN SHARE MODE;")
-        .unwrap();
-    start(&mut interrupted);
+    for invalid in [
+        "swapped",
+        "incomplete",
+        "fuel",
+        "product",
+        "fee",
+        "period",
+        "imprecise",
+        "extra",
+    ] {
+        Pending::run(invalid, &release).denied("BACKTEST_MARKET_RULE_INSTALLATION_INVALID");
+    }
+    assert_eq!(authority_counts(&oracle, namespace).await, counts);
+    assert_eq!(fixture.releases(), files);
+    let mut interrupted = Pending::ready("issuer", &release);
+    let blocker = lock("publication_lock");
+    interrupted.start();
     let writing = wait_for_issuer(&oracle, login, blocker).await;
     // The application publishes its file before attempting to insert the PostgreSQL proof.
     let all = fixture.releases();
@@ -172,44 +193,42 @@ pub(super) async fn verify(
     assert_digest(fingerprint);
     let original_bytes = fs::read(fixture.owner.join(RELEASE_DIRECTORY).join(new[0])).unwrap();
     let candidate = parse_record(&original_bytes, 131_072).unwrap();
+    assert_eq!(candidate["schema_version"], 3);
+    assert_eq!(candidate["contract"], "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V3");
+    assert_eq!(candidate["execution_market"], original["execution_market"]);
+    assert_eq!(candidate["simulation"], original["simulation"]);
+    assert_ne!(
+        candidate["market_rule"]["rule_version"],
+        original["market_rule"]["rule_version"]
+    );
     assert_eq!(candidate["release_manifest_fingerprint"], fingerprint);
     assert_eq!(
         candidate["runtime_generation_fingerprint"],
         context["generation"]
     );
-    admin.execute(&format!("DO $fixture$ BEGIN
-        IF NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid={writing} AND usesysid={oid}::oid AND datname=current_database()
-            AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) OR NOT pg_terminate_backend({writing}, 5000)
-        THEN RAISE EXCEPTION 'fixture writer is not blocked'; END IF; END $fixture$; ROLLBACK;"
-    )).unwrap();
-    assert_error(interrupted.wait_with_output().unwrap(), UNAVAILABLE);
+    assert_eq!(request(json!(["interrupt", writing])), "INTERRUPTED");
+    interrupted.denied(UNAVAILABLE);
     assert_eq!(authority_counts(&oracle, namespace).await, counts);
     assert_error(fixture.observe(fingerprint), MISSING);
-
-    verify_snapshot_revocation(
-        &fixture,
-        &mut revocation,
-        &issuer_dsn,
-        &oracle,
-        &candidate,
-        source,
-    )
-    .await;
+    let operations = [unique_command(), unique_command()];
+    assert_eq!(
+        request(json!([
+            "snapshots",
+            fingerprint,
+            operations[0].as_str(),
+            operations[1].as_str()
+        ])),
+        "SNAPSHOTS"
+    );
+    for operation in operations {
+        fixture.assert_source_absent(operation.as_str());
+    }
     assert_eq!(authority_counts(&oracle, namespace).await, counts);
     assert_error(fixture.observe(fingerprint), MISSING);
-
-    fixture
-        .withhold_commit_reply(&issuer_config, &issuer_dsn, linux_port, &release)
-        .await;
+    Pending::run("withhold", &release).denied("RUNTIME_GENERATION_OUTCOME_UNKNOWN");
     let read_back = fixture.read_release(fingerprint);
     assert_eq!(read_back, candidate);
-    let retry = successful_json(
-        fixture
-            .deployment(&fixture.issuer_file)
-            .args(release)
-            .output()
-            .unwrap(),
-    );
+    let retry = Pending::run("issuer", &release).success();
     assert_eq!(retry, read_back);
     assert_eq!(
         authority_counts(&oracle, namespace).await,
@@ -223,23 +242,81 @@ pub(super) async fn verify(
     driver.await.unwrap().unwrap();
 }
 
-async fn verify_snapshot_revocation(
-    fixture: &Fixture<'_>,
-    registration: &mut Registration<'_>,
-    issuer: &Config,
-    observer: &Client,
-    candidate: &Value,
-    source: &Value,
-) {
-    let local_port = isolated_config()
-        .get_ports()
-        .first()
-        .copied()
-        .unwrap_or(5432);
-    let config = relay_dsn(issuer, local_port)
+fn lock(action: &str) -> i32 {
+    let pid = i32::try_from(request(json!([action])).as_i64().unwrap()).unwrap();
+    assert!(pid > 0);
+    pid
+}
+
+// 在断网的独立部署视图中核对专用原件。仅回传非秘密的回环监听端口。
+pub(super) fn verify_role_inputs() {
+    let input = read_message();
+    let mut deployment_password = None;
+    let mut port = None;
+    for name in ["issuer", "node", "builder", "reader", "withhold"] {
+        let path = Path::new("/run/onlyalpha-deployment").join(format!("{name}.json"));
+        let bytes = fs::read(path).unwrap();
+        let record = parse_record(&bytes, CONFIG_LIMIT).expect("部署原件格式错误");
+        assert_eq!(record.as_object().unwrap().len(), 4);
+        for key in ["subject", "database", "semantic_store_id"] {
+            assert!(field(&record, key) == field(&input, key));
+        }
+        if matches!(name, "node" | "builder" | "reader") {
+            let digest = crate::sha256(field(&record, "dsn").as_bytes());
+            assert!(digest == field(&input["bindings"], name));
+        }
+        let config = field(&record, "dsn")
+            .parse::<Config>()
+            .ok()
+            .expect("部署连接配置无效");
+        assert!(config.get_dbname() == Some(field(&input, "database")));
+        assert!(config.get_user() == Some(field(&input["logins"], name)));
+        assert_eq!(config.get_hosts(), &[Host::Tcp("127.0.0.1".into())]);
+        assert!(config.get_hostaddrs().is_empty() && config.get_options().is_none());
+        assert_eq!(
+            config.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Disable
+        );
+        let password = config
+            .get_password()
+            .filter(|p| !p.is_empty())
+            .expect("未投递本次登录");
+        if name == "withhold" {
+            let [listener] = config.get_ports() else {
+                panic!("缺少独立故障端口")
+            };
+            assert!(*listener >= 49152);
+            assert!(deployment_password.as_deref() == Some(password));
+            port = Some(*listener);
+        } else {
+            assert_eq!(config.get_ports(), &[25433]);
+            if name == "issuer" {
+                deployment_password = Some(password.to_vec());
+            }
+        }
+    }
+    writeln!(io::stderr().lock(), "ROLE_INPUTS {}", port.unwrap()).unwrap();
+}
+
+// 仅独立签发测试进程可见原件。两笔旧快照均已建立后才允许撤权。
+pub(super) async fn revoked_snapshots() {
+    let input = read_message();
+    let namespace = field(&input, "namespace");
+    let database = field(&input, "database");
+    let candidate = &input["candidate"];
+    let source = &input["source"];
+    let credential = fs::read("/run/onlyalpha-deployment/issuer.json").unwrap();
+    let record = parse_record(&credential, CONFIG_LIMIT).unwrap();
+    assert_eq!(record["semantic_store_id"], namespace);
+    assert_eq!(record["database"], database);
+    let config = field(&record, "dsn")
         .parse::<Config>()
         .ok()
         .expect("隔离签发连接配置无效");
+    assert_eq!(config.get_dbname(), Some(database));
+    assert_eq!(config.get_user(), Some(field(&input, "login")));
+    assert_eq!(config.get_hosts(), &[Host::Tcp("127.0.0.1".into())]);
+    assert_eq!(config.get_ports(), &[25433]);
     let (mut repeatable, repeatable_driver) = config.connect(NoTls).await.unwrap();
     let repeatable_driver = tokio::spawn(repeatable_driver);
     let (mut serializable, serializable_driver) = config.connect(NoTls).await.unwrap();
@@ -264,7 +341,7 @@ async fn verify_snapshot_revocation(
             "serializable",
         ),
     ];
-    let namespace = registration.namespace;
+
     let snapshot_sql = "SELECT pg_backend_pid(), current_database()::text, session_user::text,
           current_setting('transaction_isolation'), enabled, system_user IS NOT NULL
         FROM public.backtest_deployment_issuer
@@ -276,25 +353,21 @@ async fn verify_snapshot_revocation(
             .await
             .unwrap();
         assert!(sessions.insert(before.get::<_, i32>(0)));
-        assert_eq!(before.get::<_, &str>(1), fixture.database);
-        assert_eq!(before.get::<_, &str>(2), issuer.get_user().unwrap());
+        assert_eq!(before.get::<_, &str>(1), database);
+        assert_eq!(before.get::<_, &str>(2), config.get_user().unwrap());
         assert_eq!(&before.get::<_, &str>(3), isolation);
         assert!(before.get::<_, bool>(4));
         assert!(before.get::<_, bool>(5));
     }
-    let mut admin = registration.session().unwrap();
-    let administrator = admin.begin(&registration.lock()).unwrap();
-    assert!(sessions.insert(administrator));
-    registration.restore = true;
-    admin.execute(&registration.change(false)).unwrap();
-    let enabled = observer.query_one(
-        "SELECT enabled FROM public.backtest_deployment_issuer WHERE semantic_store_id=$1::text::uuid AND login_oid=$2::text::oid",
-        &[&namespace, &registration.oid.to_string()],
-    ).await.unwrap().get::<_, bool>(0);
-    assert!(!enabled);
-
-    let mut source_operations = Vec::new();
-    for (mut snapshot, _) in snapshots {
+    writeln!(
+        io::stderr().lock(),
+        "SNAPSHOTS {} {}",
+        sessions.first().unwrap(),
+        sessions.last().unwrap()
+    )
+    .unwrap();
+    assert_eq!(read_message(), "DISABLED");
+    for (index, (mut snapshot, _)) in snapshots.into_iter().enumerate() {
         let original = snapshot
             .query_one(snapshot_sql, &[&namespace])
             .await
@@ -319,27 +392,21 @@ async fn verify_snapshot_revocation(
         );
         release.rollback().await.unwrap();
 
-        let operation = unique_command();
+        let operation = input["operations"][index].as_str().unwrap();
+        super::CommandId::parse(operation).unwrap();
         assert_isolation_denied(snapshot.execute(
             "INSERT INTO public.backtest_source_authorization
               (semantic_store_id,operation_id,subject_id,integration_id,integration_revision,source_id,environment,instrument_id,purpose,authorized)
              VALUES ($1::text::uuid,$2::text::uuid,$3,$4::text::uuid,$5,$6,$7,$8,$9,true)",
-            &[&namespace,&operation.as_str(),&ACTOR,&field(source,"integration_id"),&field(source,"integration_revision_fingerprint"),
+            &[&namespace,&operation,&ACTOR,&field(source,"integration_id"),&field(source,"integration_revision_fingerprint"),
               &field(source,"source_id"),&field(source,"environment"),&field(source,"instrument_id"),&field(candidate,"purpose")],
         ).await);
         snapshot.rollback().await.unwrap();
-        source_operations.push(operation);
     }
     drop((repeatable, serializable));
     repeatable_driver.await.unwrap().unwrap();
     serializable_driver.await.unwrap().unwrap();
-    registration.restore_registration().unwrap();
-    for operation in source_operations {
-        fixture.assert_source_absent(operation.as_str());
-    }
-    println!("REPEATABLE READ 与 SERIALIZABLE 撤权旧快照的发布和来源授权均被原数据库触发器拒绝");
 }
-
 fn assert_isolation_denied(result: Result<u64, tokio_postgres::Error>) {
     let failure = result.expect_err("原数据库允许撤权前快照直接追加签发记录");
     let denial = failure.as_db_error().expect("必须由原 PostgreSQL 返回拒绝");
@@ -442,50 +509,12 @@ fn assert_digest(digest: &str) {
     );
 }
 
-fn read_json(path: &Path, limit: usize) -> Value {
-    parse_record(fs::read(path).unwrap().trim_ascii_end(), limit)
-        .ok()
-        .expect("隔离测试配置无效")
-}
-
-fn write_config(path: &Path, record: &Value) {
-    let bytes = encode_record(record, CONFIG_LIMIT)
-        .ok()
-        .expect("隔离测试配置无效");
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o400)
-        .open(path)
-        .unwrap()
-        .write_all(&bytes)
-        .unwrap();
-}
-
-fn start(child: &mut Child) {
-    child.stdin.take().unwrap().write_all(b"START\n").unwrap();
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Fixture<'a> {
-    runner: &'a str,
-    artifacts: &'a Path,
-    issuer_file: PathBuf,
+struct Fixture {
     owner: PathBuf,
     database: String,
-    scratch: Scratch,
 }
-
-impl<'a> Fixture<'a> {
-    fn open(runner: &'a str, artifacts: &'a Path, issuer: &Path, namespace: &str) -> Self {
-        assert_digest(runner);
+impl Fixture {
+    fn open(namespace: &str) -> Self {
         onlyalpha::admission::CommandId::parse(namespace).expect("无效语义库身份");
         let database = required(DATABASE);
         assert_eq!(isolated_config().get_dbname(), Some(database.as_str()));
@@ -495,75 +524,11 @@ impl<'a> Fixture<'a> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         );
-        let mounts = successful_json(
-            Command::new("docker")
-                .args([
-                    "inspect",
-                    "--type",
-                    "container",
-                    "--format",
-                    "{{json .Mounts}}",
-                    runner,
-                ])
-                .output()
-                .unwrap(),
-        );
-        let owner = mounts
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|mount| {
-                mount["Destination"] == "/owners" && mount["Type"] == "bind" && mount["RW"] == true
-            })
-            .map(|mount| PathBuf::from(field(mount, "Source")))
-            .expect("缺少原配对语义库挂载");
-        assert!(owner.is_absolute());
-
-        let scratch = Scratch(
-            env::temp_dir()
-                .canonicalize()
-                .unwrap()
-                .join(format!("onlyalpha-issuance-{}", unique_command().as_str())),
-        );
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&scratch.0)
-            .unwrap();
-        let rule = artifacts.parent().unwrap().join("rule-choice-A");
-        let mut choice = read_json(&rule.join("backtest-market-rule.json"), CONFIG_LIMIT);
-        assert_eq!(choice["semantic_store_id"], namespace);
-        assert_eq!(choice["configuration"]["basis"], "FROZEN_SIMULATION");
-        choice["configuration"]["rule_version"] =
-            json!(format!("issuance-{}", unique_command().as_str()));
-        write_config(&scratch.0.join("backtest-market-rule.json"), &choice);
-        write_config(&scratch.0.join("issuer.json"), &Value::Null);
-        let destination = scratch.0.join("market-rule-inputs");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&destination)
-            .unwrap();
-        for (key, extension) in [("artifact_sha256", "wasm"), ("snapshot_sha256", "json")] {
-            let digest = field(&choice, key);
-            assert_digest(digest);
-            let name = format!("{digest}.{extension}");
-            fs::copy(
-                rule.join("market-rule-inputs").join(&name),
-                destination.join(&name),
-            )
-            .unwrap();
-        }
-        let issuer_file = issuer.join("issuer.json");
-        assert!(issuer_file.is_file());
         Self {
-            runner,
-            artifacts,
-            issuer_file,
-            owner,
+            owner: PathBuf::from("/owners"),
             database,
-            scratch,
         }
     }
-
     fn releases(&self) -> Vec<String> {
         let mut names = fs::read_dir(self.owner.join(RELEASE_DIRECTORY))
             .unwrap()
@@ -574,155 +539,14 @@ impl<'a> Fixture<'a> {
         names
     }
 
-    fn deployment(&self, issuer: &Path) -> Command {
-        let mut command = self.deployment_base(issuer);
-        command.args([IMAGE, BINARY, "runtime-generation"]);
-        command
-    }
-
-    fn deployment_base(&self, issuer: &Path) -> Command {
-        let mut command = Command::new("docker");
-        command
-            .args([
-                "run",
-                "--rm",
-                "--read-only",
-                "--platform",
-                "linux/arm64",
-                "--network",
-                &format!("container:{}", self.runner),
-                "--mount",
-                &format!(
-                    "type=bind,src={},dst=/artifacts,readonly",
-                    self.artifacts.display()
-                ),
-                "--mount",
-                &format!("type=bind,src={},dst=/owners", self.owner.display()),
-                "--mount",
-                &format!(
-                    "type=bind,src={},dst=/run/onlyalpha-deployment,readonly",
-                    self.scratch.0.display()
-                ),
-                "--mount",
-                &format!(
-                    "type=bind,src={},dst=/run/onlyalpha-deployment/issuer.json,readonly",
-                    issuer.display()
-                ),
-                "--env",
-                "ONLYALPHA_SEMANTIC_STORE_ROOT=/owners",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
-    }
-
-    fn ready(&self, arguments: &[&str]) -> Child {
-        let mut child = self
-            .deployment_base(&self.issuer_file)
-            .args([
-                "-i",
-                IMAGE,
-                "/bin/sh",
-                "-ec",
-                r#"echo READY && IFS= read -r start && [ "$start" = START ] && exec "$@""#,
-                "issuer",
-                BINARY,
-                "runtime-generation",
-            ])
-            .args(arguments)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        assert_eq!(line, "READY\n", "部署容器未启动");
-        child.stdout = Some(output.into_inner());
-        child
-    }
-
-    async fn withhold_commit_reply(
-        &self,
-        issuer_config: &Value,
-        issuer_dsn: &Config,
-        upstream: u16,
-        arguments: &[&str],
-    ) {
-        let mut relay = Command::new("docker")
-            .args([
-                "exec",
-                "--env",
-                &format!("ONLYALPHA_TEST_ISSUER_COMMIT_UPSTREAM_PORT={upstream}"),
-                self.runner,
-                "/artifacts/storage",
-                "--ignored",
-                "--exact",
-                "storage_deployment_commit_reply_relay",
-                "--nocapture",
-                "--format",
-                "terse",
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = Receiver::from_owned_fd(relay.stdout.take().unwrap().into()).unwrap();
-        let mut lines = AsyncReader::new(input).lines();
-        let port = timeout(WAIT, async {
-            while let Some(line) = lines.next_line().await.unwrap() {
-                if let Some(port) = line.strip_prefix("release relay listening ") {
-                    return port.parse::<u16>().unwrap();
-                }
-            }
-            panic!("未获得 Linux 签发故障代理的实际回环端口");
-        })
-        .await
-        .unwrap();
-
-        let path = self.scratch.0.join("commit-reply-issuer.json");
-        let mut redirected = issuer_config.clone();
-        redirected["dsn"] = json!(relay_dsn(issuer_dsn, port));
-        write_config(&path, &redirected);
-        let mut issue = self.deployment(&path);
-        issue.args(arguments);
-        let issue = tokio::task::spawn_blocking(move || issue.output().unwrap());
-        let caught = timeout(WAIT, async {
-            let mut caught = false;
-            while let Some(line) = lines.next_line().await.unwrap() {
-                caught |= line == "release COMMIT withheld";
-            }
-            caught
-        })
-        .await
-        .expect("等待真实签发 COMMIT 回执截断超时");
-        assert!(relay.wait().unwrap().success());
-        assert!(caught, "隔离代理未确认截断签发 COMMIT 回执");
-        let reply = timeout(WAIT, issue).await.unwrap().unwrap();
-        fs::remove_file(&path).unwrap();
-        assert_error(reply, "RUNTIME_GENERATION_OUTCOME_UNKNOWN");
-        println!(
-            "原 PostgreSQL 签发 COMMIT 回执已截留，Linux CLI 返回 RUNTIME_GENERATION_OUTCOME_UNKNOWN"
-        );
-    }
-
     fn observer(&self) -> Command {
-        let mut command = Command::new("docker");
-        command
-            .args([
-                "exec",
-                "-i",
-                "--env",
-                "ONLYALPHA_OPERATOR_SUBJECT_ID",
-                self.runner,
-                BINARY,
-            ])
-            .env("ONLYALPHA_OPERATOR_SUBJECT_ID", ACTOR);
+        let mut command = Command::new(BINARY);
+        command.env("ONLYALPHA_OPERATOR_SUBJECT_ID", ACTOR);
         command
     }
-
     fn operator(&self) -> Operator {
-        Operator::spawn(&mut self.observer(), ACTOR)
+        Operator::open(Path::new(BINARY), ACTOR)
     }
-
     fn observe(&self, fingerprint: &str) -> Output {
         self.observer()
             .args([
@@ -746,147 +570,5 @@ impl<'a> Fixture<'a> {
                 .unwrap(),
             MISSING,
         );
-    }
-}
-
-struct Registration<'a> {
-    database: &'a str,
-    namespace: &'a str,
-    oid: u32,
-    restore: bool,
-}
-
-impl<'a> Registration<'a> {
-    fn new(database: &'a str, namespace: &'a str, oid: u32) -> Self {
-        Self {
-            database,
-            namespace,
-            oid,
-            restore: false,
-        }
-    }
-
-    fn session(&self) -> io::Result<Admin> {
-        let mut child = Command::new("docker")
-            .args([
-                "compose",
-                "-p",
-                "onlyalpha-dev",
-                "-f",
-                "deploy/docker-compose.dev.yml",
-                "exec",
-                "-T",
-                "--user",
-                "postgres",
-                "postgres",
-                "sh",
-                "-ec",
-                r#"PGPASSWORD="${POSTGRES_PASSWORD:?}" exec psql -XqAtw -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:?}" -d "$1""#,
-                "onlyalpha-storage-fixture",
-                self.database,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let output = BufReader::new(child.stdout.take().unwrap());
-        Ok(Admin {
-            child,
-            output,
-            namespace: self.namespace.to_owned(),
-            database: self.database.to_owned(),
-        })
-    }
-
-    fn lock(&self) -> String {
-        format!(
-            "SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.backtest-issuer:{}', 0));",
-            self.namespace
-        )
-    }
-
-    fn change(&self, enabled: bool) -> String {
-        format!(
-            "DO $fixture$ BEGIN UPDATE public.backtest_deployment_issuer SET enabled={enabled}
-                  WHERE semantic_store_id='{namespace}'::uuid AND login_oid={oid}::oid;
-                  IF NOT FOUND THEN RAISE EXCEPTION 'missing fixture issuer'; END IF;
-                 END $fixture$; COMMIT;",
-            namespace = self.namespace,
-            oid = self.oid
-        )
-    }
-
-    fn restore_registration(&mut self) -> io::Result<()> {
-        let mut admin = self.session()?;
-        admin.begin(&self.lock())?;
-        admin.execute(&self.change(true))?;
-        self.restore = false;
-        Ok(())
-    }
-}
-
-impl Drop for Registration<'_> {
-    fn drop(&mut self) {
-        if self.restore && self.restore_registration().is_err() {
-            eprintln!(
-                "部署签发夹具未能恢复数据库 {} 的原登记 {}",
-                self.database, self.oid
-            );
-        }
-    }
-}
-
-struct Admin {
-    child: Child,
-    output: BufReader<ChildStdout>,
-    namespace: String,
-    database: String,
-}
-
-impl Admin {
-    fn begin(&mut self, lock: &str) -> io::Result<i32> {
-        let (database, namespace) = (&self.database, &self.namespace);
-        self.send(&format!("BEGIN; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='8s';
-            DO $fixture$ BEGIN
-              IF current_database()<>'{database}' OR NOT EXISTS (
-                 SELECT FROM public.research_deployment_semantic_store_binding WHERE semantic_store_id='{namespace}'::uuid)
-              THEN RAISE EXCEPTION 'wrong isolated fixture database'; END IF;
-            END $fixture$; {lock} SELECT pg_backend_pid();"))?;
-        loop {
-            let line = self.line()?;
-            if !line.trim().is_empty() {
-                return line.trim().parse().map_err(io::Error::other);
-            }
-        }
-    }
-
-    fn execute(&mut self, sql: &str) -> io::Result<()> {
-        self.send(&format!("{sql}\n\\echo fixture-done"))?;
-        loop {
-            if self.line()?.trim_end() == "fixture-done" {
-                return Ok(());
-            }
-        }
-    }
-
-    fn send(&mut self, sql: &str) -> io::Result<()> {
-        writeln!(self.child.stdin.as_mut().unwrap(), "{sql}")
-    }
-
-    fn line(&mut self) -> io::Result<String> {
-        let mut line = String::new();
-        if self.output.read_line(&mut line)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "隔离 PostgreSQL 夹具异常退出",
-            ));
-        }
-        Ok(line)
-    }
-}
-
-impl Drop for Admin {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.wait();
     }
 }

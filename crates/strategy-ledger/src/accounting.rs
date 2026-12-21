@@ -1,6 +1,7 @@
 use crate::model::*;
 use bigdecimal::Zero;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub fn realized_rounding_delta(
     perpetual: bool,
@@ -28,7 +29,7 @@ impl Ledger {
         sequence: u64,
         p: u8,
     ) {
-        self.entries.push(json!({"kind":kind,"amount":formatted(&amount,p),"affects_cash":affects,"sequence":sequence,"source":input}));
+        self.entries.push(Arc::new(json!({"kind":kind,"amount":formatted(&amount,p),"affects_cash":affects,"sequence":sequence,"source":input})));
     }
     pub(crate) fn trade(&mut self, p: &Value, precision: u8, sequence: u64) -> Result<(), Error> {
         let inst = instrument(&p["instrument"])?;
@@ -216,12 +217,12 @@ impl Ledger {
             self.entry("REALIZED_PNL", rd, true, p, sequence, precision);
         }
         if let Some(charges_in_currency) = p.get("spot_fees") {
-            self.fee_entries.push(json!({"fee_instruction":p["fee_instruction"],"trade":p["trade"],
+            self.fee_entries.push(Arc::new(json!({"fee_instruction":p["fee_instruction"],"trade":p["trade"],
                 "order":p["order"],"charges":formatted(&charges,precision),"rebates":formatted(&rebates,precision),
-                "asset_fees":charges_in_currency,"settlement":p["spot_settlement"]}));
+                "asset_fees":charges_in_currency,"settlement":p["spot_settlement"]})));
         } else if fee != Decimal::zero() || charges != Decimal::zero() || rebates != Decimal::zero()
         {
-            self.fee_entries.push(json!({"fee_instruction":p["fee_instruction"],"trade":p["trade"],"order":p["order"],"charges":formatted(&charges,precision),"rebates":formatted(&rebates,precision)}));
+            self.fee_entries.push(Arc::new(json!({"fee_instruction":p["fee_instruction"],"trade":p["trade"],"order":p["order"],"charges":formatted(&charges,precision),"rebates":formatted(&rebates,precision)})));
         }
         if fee != Decimal::zero() || charges != Decimal::zero() || rebates != Decimal::zero() {
             self.entry("FEE", -fee, true, p, sequence, precision);

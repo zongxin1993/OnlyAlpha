@@ -1,14 +1,16 @@
 use crate::{Document, JsonError, JsonLimits, Map, Number, Value};
 use serde::{
     Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
+    de::{MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 const DUPLICATE: &str = "duplicate JSON object key";
 
-struct Fields<'a>(BTreeMap<String, &'a RawValue>);
+// 规范正文的键已经有序。直接收集连续成员，首次逆序才需要树索引。
+// 仍然在读取重复成员的值之前报错，子项始终按解码后的键顺序处理。
+struct Fields<'a>(Vec<(String, &'a RawValue)>);
 impl<'de> Deserialize<'de> for Fields<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Object;
@@ -18,12 +20,25 @@ impl<'de> Deserialize<'de> for Fields<'de> {
                 out.write_str("JSON object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut fields = BTreeMap::new();
+                let mut fields: Vec<(String, &'de RawValue)> = Vec::new();
                 while let Some(key) = access.next_key::<String>()? {
-                    if fields.contains_key(&key) {
-                        return Err(serde::de::Error::custom(DUPLICATE));
+                    if let Some((last, _)) = fields.last()
+                        && key <= *last
+                    {
+                        let mut sorted = BTreeMap::from_iter(fields);
+                        let mut next = Some(key);
+                        while let Some(key) = next {
+                            let std::collections::btree_map::Entry::Vacant(entry) =
+                                sorted.entry(key)
+                            else {
+                                return Err(serde::de::Error::custom(DUPLICATE));
+                            };
+                            entry.insert(access.next_value::<&RawValue>()?);
+                            next = access.next_key::<String>()?;
+                        }
+                        return Ok(Fields(sorted.into_iter().collect()));
                     }
-                    fields.insert(key, access.next_value::<&RawValue>()?);
+                    fields.push((key, access.next_value::<&RawValue>()?));
                 }
                 Ok(Fields(fields))
             }
@@ -49,6 +64,10 @@ impl Document {
 }
 
 fn read_fields(input: &str) -> Result<BTreeMap<String, &RawValue>, JsonError> {
+    read_members(input).map(|fields| fields.into_iter().collect())
+}
+
+fn read_members(input: &str) -> Result<Vec<(String, &RawValue)>, JsonError> {
     serde_json::from_str::<Fields<'_>>(input)
         .map(|fields| fields.0)
         .map_err(|error| {
@@ -80,12 +99,66 @@ pub(crate) fn number_limit(text: &str, limits: &JsonLimits) -> Result<(), JsonEr
     Ok(())
 }
 
-fn count_node(depth: usize, nodes: &mut usize, limits: &JsonLimits) -> Result<(), JsonError> {
+pub(crate) fn count_node(
+    depth: usize,
+    nodes: &mut usize,
+    limits: &JsonLimits,
+) -> Result<(), JsonError> {
     *nodes = nodes.checked_add(1).ok_or(JsonError::ResourceLimit)?;
     if depth > limits.max_depth || *nodes > limits.max_nodes {
         Err(JsonError::ResourceLimit)
     } else {
         Ok(())
+    }
+}
+
+// 外层 RawValue 已核实语法。长数组按原顺序逐项读取，避免在完整结果之外
+// 再分配与数组同长的原文引用表。短数组仍一次按实际元素数分配。
+struct ArrayReader<'a> {
+    failure: &'a mut Option<JsonError>,
+    depth: usize,
+    nodes: &'a mut usize,
+    limits: &'a JsonLimits,
+    work_left: &'a mut Option<usize>,
+}
+
+impl<'de> Visitor<'de> for ArrayReader<'_> {
+    type Value = Value;
+
+    fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("JSON array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(item) = input.next_element::<&RawValue>()? {
+            let value = match read(
+                item,
+                self.depth + 1,
+                self.nodes,
+                self.limits,
+                self.work_left,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    *self.failure = Some(error);
+                    return Err(serde::de::Error::custom("invalid array member"));
+                }
+            };
+            if values.len() == values.capacity() {
+                let remaining = self.limits.max_nodes - *self.nodes + 1;
+                if values
+                    .try_reserve_exact(remaining.min(values.len().max(8)))
+                    .is_err()
+                {
+                    *self.failure = Some(JsonError::ResourceLimit);
+                    return Err(serde::de::Error::custom("array allocation failed"));
+                }
+            }
+            values.push(value);
+        }
+        values.shrink_to_fit();
+        Ok(Value::Array(values))
     }
 }
 
@@ -105,22 +178,44 @@ fn read(
     }
     match text.as_bytes().first() {
         Some(b'{') => {
-            let fields = read_fields(text)?;
+            let fields = read_members(text)?;
             check_object_members(fields.len(), limits)?;
+            // 大对象由有序成员一次构建，避免按升序逐键插入引起反复分裂。
+            if fields.len() >= 12 {
+                let mut entries = Vec::with_capacity(fields.len().min(limits.max_nodes - *nodes));
+                for (key, value) in fields {
+                    entries.push((key, read(value, depth + 1, nodes, limits, work_left)?));
+                }
+                return Ok(Value::Object(Map::from_iter(entries)));
+            }
             let mut values = Map::new();
             for (key, value) in fields {
                 values.insert(key, read(value, depth + 1, nodes, limits, work_left)?);
             }
             Ok(Value::Object(values))
         }
+        // 只在浅层保留活动的 Serde 访问器，深层沿用原读取路径，避免递归叠加解析栈。
+        Some(b'[') if depth <= 4 && text.len() >= 64 * 1024 => {
+            let mut input = serde_json::Deserializer::from_str(text);
+            let mut failure = None;
+            (&mut input)
+                .deserialize_seq(ArrayReader {
+                    failure: &mut failure,
+                    depth,
+                    nodes,
+                    limits,
+                    work_left,
+                })
+                .map_err(|_| failure.unwrap_or(JsonError::Syntax))
+        }
         Some(b'[') => {
             let items: Vec<&RawValue> =
                 serde_json::from_str(text).map_err(|_| JsonError::Syntax)?;
-            items
-                .into_iter()
-                .map(|item| read(item, depth + 1, nodes, limits, work_left))
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Array)
+            let mut values = Vec::with_capacity(items.len().min(limits.max_nodes - *nodes));
+            for item in items {
+                values.push(read(item, depth + 1, nodes, limits, work_left)?);
+            }
+            Ok(Value::Array(values))
         }
         Some(b'"') => serde_json::from_str(text)
             .map(Value::String)
@@ -196,7 +291,7 @@ pub fn parse_value_with_work_limit(
     decode(input, limits, Some(max_work)).map(|(_, value)| value)
 }
 
-fn check_object_members(len: usize, limits: &JsonLimits) -> Result<(), JsonError> {
+pub(crate) fn check_object_members(len: usize, limits: &JsonLimits) -> Result<(), JsonError> {
     if len > limits.max_object_members {
         return Err(JsonError::ResourceLimit);
     }
@@ -208,6 +303,15 @@ pub(crate) fn check_value(
     limits: &JsonLimits,
     excluded_root_member: Option<&str>,
 ) -> Result<(), JsonError> {
+    check_value_at(value, 0, limits, excluded_root_member).map(|_| ())
+}
+
+pub(crate) fn check_value_at(
+    value: &Value,
+    depth: usize,
+    limits: &JsonLimits,
+    excluded_root_member: Option<&str>,
+) -> Result<usize, JsonError> {
     fn visit(
         value: &Value,
         depth: usize,
@@ -232,5 +336,7 @@ pub(crate) fn check_value(
             _ => Ok(()),
         }
     }
-    visit(value, 0, &mut 0, limits, excluded_root_member)
+    let mut nodes = 0;
+    visit(value, depth, &mut nodes, limits, excluded_root_member)?;
+    Ok(nodes)
 }

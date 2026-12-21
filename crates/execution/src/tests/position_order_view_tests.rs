@@ -225,6 +225,7 @@ fn activity_query_rejects_incomplete_metadata_owner_relations_even_at_a_hash_mat
     for fault in ["orphan", "cluster", "missing-cluster", "omitted"] {
         let mut h = Harness::new(configuration(true)).unwrap();
         apply(&mut h, &open(1, "BUY"));
+        h.components.verify_position_orders().unwrap();
         match fault {
             "orphan" => {
                 std::sync::Arc::make_mut(&mut h.components.meta)["orders"]["orphan-order"] =
@@ -254,6 +255,10 @@ fn activity_query_rejects_incomplete_metadata_owner_relations_even_at_a_hash_mat
         assert!(
             current_view(&h.components, &h.store).is_err(),
             "incomplete {fault} relation became an activity/absence verdict"
+        );
+        assert!(
+            h.components.verify_position_orders().is_err(),
+            "completion accepted a broken {fault} relation"
         );
         assert_eq!(h.store.rows, rows);
         assert_eq!(h.components.checkpoint().unwrap(), checkpoint);

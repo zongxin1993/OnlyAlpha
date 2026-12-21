@@ -21,7 +21,7 @@ use super::{
 
 mod publication_recheck;
 
-pub(super) use publication_recheck::rejects_partial_backtest_preparation;
+pub(super) use publication_recheck::{missing_read, rejects_partial_backtest_preparation};
 
 pub(super) async fn observes_absent() {
     let fixture = ResearchFixture::new().await;
@@ -222,6 +222,7 @@ async fn prepared_request(fixture: &ResearchFixture) -> Value {
 
 #[derive(Clone, Copy)]
 enum Scenario {
+    BeforeStatement,
     BeforeCommit,
     AfterCommit,
     VerifyCommit,
@@ -275,16 +276,12 @@ async fn through_database(
     .await
 }
 
-async fn through_database_for(
-    open: impl FnOnce([(&'static str, String); 3]) -> Operator,
+async fn through_database_for<T>(
+    open: impl FnOnce([(&'static str, String); 3]) -> T,
     scenario: Scenario,
     synchronous_commit: &'static str,
     write_statement: &'static [u8],
-) -> (
-    Operator,
-    oneshot::Receiver<Trace>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (T, oneshot::Receiver<Trace>, tokio::task::JoinHandle<()>) {
     let config = isolated_config();
     let [Host::Tcp(host)] = config.get_hosts() else {
         panic!("PostgreSQL must use loopback")
@@ -364,6 +361,11 @@ async fn relay(
                 let includes =
                     |content: &[u8]| bytes.windows(content.len()).any(|window| window == content);
                 if includes(write_statement) {
+                    if matches!(scenario, Scenario::BeforeStatement) {
+                        return Ok(Some(Trace::Interrupted {
+                            raised: raised.load(Ordering::Acquire),
+                        }));
+                    }
                     run.store(true, Ordering::Release);
                     eprintln!("原受理连接已发出 Run 写入，已用 {:?}", began.elapsed());
                 }
@@ -510,10 +512,65 @@ pub(super) async fn write_frame(
     writer.write_all(&frame).await
 }
 
+pub(super) async fn interrupt_manual_extension(binary: &std::path::Path, after_commit: bool) {
+    let binary = binary.to_owned();
+    let (scenario, query) = if after_commit {
+        (Scenario::AfterCommit,&b"SELECT last_index FROM public.research_source_history_frontier WHERE singleton FOR UPDATE"[..])
+    } else {
+        (
+            Scenario::BeforeStatement,
+            &b"SELECT last_index FROM public.research_source_history_frontier WHERE singleton\0"[..],
+        )
+    };
+    let (child, reached, relay) = through_database_for(
+        |settings| {
+            tokio::task::spawn_blocking(move || {
+                Command::new(binary)
+                    .args(["runtime-generation", "extend-manual-backtest"])
+                    .env(
+                        "ONLYALPHA_OPERATOR_SUBJECT_ID",
+                        "onlyalpha-storage-operator",
+                    )
+                    .envs(settings)
+                    .output()
+                    .unwrap()
+            })
+        },
+        scenario,
+        "off",
+        query,
+    )
+    .await;
+    let result = timeout(WAIT, child).await.unwrap().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(matches!(
+        timeout(WAIT, reached).await.unwrap().unwrap(),
+        Trace::Interrupted { raised: true }
+    ));
+    relay.await.unwrap();
+}
+
 /// Cut one actual preparation transaction at the PostgreSQL protocol boundary.
 pub(super) async fn interrupt_backtest_prepare(
     binary: &std::path::Path,
     request: &Value,
+    committed: bool,
+) {
+    interrupt_backtest_operation(
+        binary,
+        "prepare_backtest",
+        request,
+        b"INSERT INTO public.research_preparation",
+        committed,
+    )
+    .await
+}
+
+pub(super) async fn interrupt_backtest_operation(
+    binary: &std::path::Path,
+    operation: &str,
+    request: &Value,
+    write: &'static [u8],
     committed: bool,
 ) {
     let scenario = if committed {
@@ -529,11 +586,11 @@ pub(super) async fn interrupt_backtest_prepare(
         },
         scenario,
         "off",
-        b"INSERT INTO public.research_preparation",
+        write,
     )
     .await;
     let error = operator
-        .call("prepare_backtest", request)
+        .call(operation, request)
         .await
         .expect_err("故障后的调用不应返回成功");
     if committed {

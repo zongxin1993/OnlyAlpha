@@ -919,3 +919,7 @@ pub fn continuous_calendar(
         &json!({"schema_version":1,"calendar_id":{"schema_version":1,"value":calendar_id},"venue_id":{"schema_version":1,"value":venue_id},"timezone":{"schema_version":1,"name":"UTC"},"sessions":[{"schema_version":1,"name":"continuous","opens_at":"00:00:00","closes_at":"00:00:00","session_type":"CONTINUOUS","belongs_to_trading_day_offset":0,"allows_orders":true,"allows_market_data":true}],"holidays":[],"weekend_days":[],"session_profile_id":null,"special_schedules":[],"calendar_version":1,"effective_from":null,"effective_to":null}),
     ))
 }
+
+#[cfg(test)]
+#[path = "tests/spot_quantity.rs"]
+mod quantity_tests;

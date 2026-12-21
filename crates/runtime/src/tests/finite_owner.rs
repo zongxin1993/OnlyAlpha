@@ -7,6 +7,8 @@ use onlyalpha_domain::{
 
 #[path = "../../tests/support/bar.rs"]
 mod bar_support;
+#[path = "finite_cash_cycles.rs"]
+mod finite_cash_cycles;
 #[path = "../../tests/support/memory_run.rs"]
 mod fixtures;
 

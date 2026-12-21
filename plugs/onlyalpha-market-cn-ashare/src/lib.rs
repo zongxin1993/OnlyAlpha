@@ -4,6 +4,9 @@
 mod fees;
 mod policy;
 mod reference;
+#[cfg(test)]
+#[path = "tests/reference_ranges.rs"]
+mod reference_ranges;
 pub use fees::{FeeComposition, FeePack};
 pub use policy::{CompiledPolicy, PolicyCompiler};
 pub use reference::{Reference, ReferenceAuthority};

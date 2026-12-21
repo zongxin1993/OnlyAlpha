@@ -334,6 +334,16 @@ pub(crate) async fn active_publication(
     revision: &str,
 ) -> Result<Value> {
     lock_integration(tx.sql(), id).await?;
+    observe_active_publication(tx, id, revision).await
+}
+
+/// Read-only preflight. A caller granting new work must use active_publication
+/// again in its writer transaction to keep the Integration locked until commit.
+pub(crate) async fn observe_active_publication(
+    tx: &AuthorityTransaction<'_, '_>,
+    id: &CommandId,
+    revision: &str,
+) -> Result<Value> {
     let (state, current) = head(tx.sql(), id).await?;
     if state != "ACTIVE" || current.as_deref() != Some(revision) {
         return Err(Error::Conflict);

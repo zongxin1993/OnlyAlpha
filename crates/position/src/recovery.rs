@@ -5,8 +5,47 @@ use std::sync::Arc;
 
 #[cfg(test)]
 std::thread_local! {
-    static CHECKPOINT_ENCODINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static CHECKPOINT_ENCODINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // 仅计构造缓存时复制的命令条数、参与摘要的规范字节数与摘要次数。
+    pub(crate) static CACHE_WORK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    // 恢复校验只计规范字节的重编码与摘要，包括被拒绝的原件。解析及限额预检另计。
+    pub(crate) static RESTORE_WORK: std::cell::Cell<RestoreWork> = const { std::cell::Cell::new(RestoreWork {
+        encodings: 0, encoded_bytes: 0, digests: 0, hashed_bytes: 0,
+    }) };
 }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RestoreWork {
+    pub encodings: usize,
+    pub encoded_bytes: usize,
+    pub digests: usize,
+    pub hashed_bytes: usize,
+}
+
+fn restore_bytes(value: &Value) -> Vec<u8> {
+    let bytes = compact_bytes(value);
+    #[cfg(test)]
+    RESTORE_WORK.with(|work| {
+        let mut current = work.get();
+        current.encodings += 1;
+        current.encoded_bytes += bytes.len();
+        work.set(current);
+    });
+    bytes
+}
+
+fn restore_digest(bytes: &[u8]) -> String {
+    #[cfg(test)]
+    RESTORE_WORK.with(|work| {
+        let mut current = work.get();
+        current.digests += 1;
+        current.hashed_bytes += bytes.len();
+        work.set(current);
+    });
+    digest(bytes)
+}
+
 impl Manager {
     fn cached_checkpoint(&self) -> Result<&CachedCheckpoint, Error> {
         if let Some(checkpoint) = self.checkpoint_cache.get() {
@@ -14,15 +53,23 @@ impl Manager {
         }
         #[cfg(test)]
         CHECKPOINT_ENCODINGS.with(|count| count.set(count.get() + 1));
-        let mut record = json!({
-            "schema_version":2,"config":self.config,
-            "state":self.state()
-        });
-        record["journal"] = serde_json::to_value(&self.state.journal)
+        let mut record = json!({"schema_version":2,"config":self.config});
+        // 直接移入已构造的完整状态，避免 json! 再遍历并复制全部历史。
+        record["state"] = self.state();
+        record["journal"] = Value::Array(self.journal().cloned().collect());
+        onlyalpha_json::validate_record(&record)
             .map_err(|_| err("POSITION_CHECKPOINT_ENCODING"))?;
-        let bytes = onlyalpha_json::encode_record(&record, usize::MAX)
-            .map_err(|_| err("POSITION_CHECKPOINT_ENCODING"))?;
+        let bytes = compact_bytes(&record);
         let fingerprint = digest(&bytes);
+        #[cfg(test)]
+        CACHE_WORK.with(|work| {
+            let (commands, encoded, digests) = work.get();
+            work.set((
+                commands + record["journal"].as_array().unwrap().len(),
+                encoded + bytes.len(),
+                digests + 1,
+            ));
+        });
         let checkpoint = CachedCheckpoint {
             bytes,
             fingerprint,
@@ -51,12 +98,28 @@ impl Manager {
     }
     pub fn restore(&mut self, bytes: &[u8], expected: &str) -> Result<(), Error> {
         fingerprint(&json!(expected))?;
-        if digest(bytes) != expected {
+        if restore_digest(bytes) != expected {
             return Err(err("POSITION_CHECKPOINT_DIGEST"));
         }
-        let value = parse_record(bytes, bytes.len())
-            .map_err(|_| err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"))?;
-        if compact_bytes(&value) != bytes {
+        let value = if self.finite.is_some() {
+            let work = bytes
+                .len()
+                .checked_mul(64)
+                .ok_or_else(|| err("POSITION_TECHNICAL_WORK"))?;
+            onlyalpha_json::parse_value_with_work_limit(
+                bytes,
+                &onlyalpha_domain::execution_history::checkpoint_limits(bytes.len()),
+                work,
+            )
+            .and_then(|value| {
+                validate_record(&value)?;
+                Ok(value)
+            })
+        } else {
+            parse_record(bytes, bytes.len())
+        }
+        .map_err(|_| err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"))?;
+        if restore_bytes(&value) != bytes {
             return Err(err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"));
         }
         self.restore_checked_record(&value)
@@ -66,8 +129,8 @@ impl Manager {
     pub fn restore_record(&mut self, value: &Value, expected: &str) -> Result<(), Error> {
         fingerprint(&json!(expected))?;
         validate_record(value).map_err(|_| err("POSITION_CHECKPOINT_CANONICAL_OR_CONTEXT"))?;
-        let bytes = compact_bytes(value);
-        if digest(&bytes) != expected {
+        let bytes = restore_bytes(value);
+        if restore_digest(&bytes) != expected {
             return Err(err("POSITION_CHECKPOINT_DIGEST"));
         }
         self.restore_checked_record(value)
@@ -81,13 +144,23 @@ impl Manager {
         let journal = r["journal"]
             .as_array()
             .ok_or_else(|| err("POSITION_CHECKPOINT_JOURNAL"))?;
-        let mut candidate = Self::new(self.config.clone())?;
+        let mut candidate = if self.finite.is_some() {
+            if r["state"]["commands"]
+                .as_object()
+                .is_none_or(|commands| commands.len() != journal.len())
+            {
+                return Err(err("POSITION_CHECKPOINT_COMMANDS"));
+            }
+            Self::new_finite_cash(self.config.clone())?
+        } else {
+            Self::new(self.config.clone())?
+        };
         for item in journal {
-            let before = candidate.state.journal.len();
+            let next = next_version(candidate.state.sequence)?;
             if !matches!(
                 candidate.apply(item)?.status,
                 Status::Applied | Status::Stale | Status::Duplicate
-            ) || candidate.state.journal.len() != before + 1
+            ) || candidate.state.sequence != next
             {
                 return Err(err("POSITION_CHECKPOINT_REPLAY"));
             }

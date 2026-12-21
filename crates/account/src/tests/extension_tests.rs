@@ -1,21 +1,27 @@
 use crate::{Manager, Status, digest};
 use serde_json::{Value, json};
 
-fn setup(version: u8) -> (Manager, onlyalpha_position::Manager) {
+pub(super) fn setup(version: u8) -> (Manager, onlyalpha_position::Manager) {
     let position = json!({"schema_version":1,"engine":"e","runtime":"r","account":"a","gateway":"g","generation":"a".repeat(64),"currency":{"schema_version":1,"code":"USD","precision":2,"currency_type":"FIAT"},"clusters":["c"],"instruments":[{"schema_version":1,"id":"BTCUSDT.BINANCE","price_precision":2,"quantity_precision":0,"multiplier":"1"}]});
     let config = json!({"schema_version":2,"engine":"e","runtime":"r","account":"a","gateway":"g","generation":"a".repeat(64),"currency":position["currency"],"account_type":"CASH","initial_cash":"100.00","position_configuration":onlyalpha_position::digest(position.to_string().as_bytes())});
-    let account = if version == 4 {
-        Manager::new(config)
-    } else {
-        Manager::new_checkpoint5(config)
+    let account = match version {
+        4 => Manager::new(config),
+        5 => Manager::new_checkpoint5(config),
+        6 => Manager::new_checkpoint6(config),
+        _ => unreachable!(),
     }
     .unwrap();
-    (account, onlyalpha_position::Manager::new(position).unwrap())
+    let position = if version == 6 {
+        onlyalpha_position::Manager::new_finite_cash(position)
+    } else {
+        onlyalpha_position::Manager::new(position)
+    };
+    (account, position.unwrap())
 }
-fn command(n: u64, op: &str, payload: Value) -> Value {
+pub(super) fn command(n: u64, op: &str, payload: Value) -> Value {
     json!({"schema_version":1,"engine":"e","runtime":"r","account":"a","gateway":"g","generation":"a".repeat(64),"command_id":format!("command-{n}"),"cause":"b".repeat(64),"time":n,"op":op,"payload":payload})
 }
-fn append_valuation(
+pub(super) fn append_valuation(
     account: &mut Manager,
     position: &mut onlyalpha_position::Manager,
     n: u64,
@@ -47,6 +53,323 @@ fn encode(value: &Value) -> (Vec<u8>, String) {
     let bytes = serde_json::to_vec(value).unwrap();
     let hash = digest(&bytes);
     (bytes, hash)
+}
+
+pub(super) fn reserve() -> Value {
+    command(
+        20,
+        "RESERVE",
+        json!({"schema_version":1,"reservation":"预留-\\\"","order":"order","amount":"1"}),
+    )
+}
+
+#[test]
+fn receipt_pages_preserve_original_checkpoints_across_forks_and_cold_replay() {
+    let credit = |n| {
+        command(
+            n,
+            "CASH_CHANGE",
+            json!({"schema_version":1,"kind":"DEPOSIT","amount":"0.01",
+                "change":format!("change-{n}"),"source_fact":format!("来源-\\\"-{n}")}),
+        )
+    };
+    let journal: Vec<_> = (1..=65).map(credit).collect();
+    for version in [4, 5, 6] {
+        let (mut owner, _) = setup(version);
+        let mut state = owner.state();
+        for input in &journal {
+            assert_eq!(owner.apply(input).unwrap().status, Status::Applied);
+            // 由原输入独立计算完整命令和去掉命令编号后的两个业务别名。
+            let mut semantic = input.clone();
+            let id = semantic
+                .as_object_mut()
+                .unwrap()
+                .remove("command_id")
+                .unwrap();
+            state["receipts"][id.as_str().unwrap()] = json!(encode(input).1);
+            let signature = encode(&semantic).1;
+            for field in ["change", "source_fact"] {
+                let alias =
+                    serde_json::to_string(&json!([field, input["payload"][field]])).unwrap();
+                state["semantic"][alias] = json!(signature);
+            }
+        }
+        for key in [
+            "cash",
+            "available_margin",
+            "trade_available",
+            "withdrawable",
+            "equity",
+        ] {
+            state["snapshot"][key] = json!("100.65");
+        }
+        for key in ["time", "sequence", "economic_version"] {
+            state["snapshot"][key] = json!(65);
+        }
+        assert_eq!(owner.state(), state);
+        let original = owner.checkpoint().unwrap();
+        if version < 6 {
+            let mut envelope = json!({"schema_version":version,"config":owner.config,
+                "journal":journal,"state":state});
+            if version == 5 {
+                envelope["positions"] = json!({});
+            }
+            assert_eq!(original, encode(&envelope));
+        }
+        let mut cold = setup(version).0;
+        cold.restore(&original.0, &original.1).unwrap();
+        for i in [0, 31, 32, 63, 64] {
+            assert_eq!(cold.apply(&journal[i]).unwrap().status, Status::Duplicate);
+            let mut changed = journal[i].clone();
+            changed["payload"]["amount"] = json!("1.00");
+            assert_eq!(cold.apply(&changed).unwrap().status, Status::Conflict);
+            changed["command_id"] = json!("other");
+            assert_eq!(cold.apply(&changed).unwrap().status, Status::Conflict);
+        }
+        assert_eq!(cold.state(), state);
+        assert_eq!(cold.checkpoint().unwrap(), original);
+        let mut fork = cold.clone();
+        assert_eq!(fork.apply(&credit(66)).unwrap().status, Status::Applied);
+        assert_eq!(fork.snapshot()["cash"], "100.66");
+        assert_eq!(cold.state(), state);
+        assert_eq!(cold.checkpoint().unwrap(), original);
+        assert_eq!(owner.checkpoint().unwrap(), original);
+    }
+}
+
+#[test]
+fn snapshot_counts_pending_cash_once_until_the_terminal_receipt() {
+    for version in [4, 5, 6] {
+        let (mut owner, _) = setup(version);
+        let held = reserve();
+        let mut second = command(21, "RESERVE", held["payload"].clone());
+        second["payload"]["reservation"] = json!("second");
+        second["payload"]["order"] = json!("other");
+        second["payload"]["amount"] = json!("2.40");
+        let release = |n, outcome: &str| {
+            command(
+                n,
+                "RELEASE",
+                json!({"schema_version":1,"reservation":held["payload"]["reservation"],"outcome":outcome}),
+            )
+        };
+        for (input, reserved, available, total, pending) in [
+            (held.clone(), "1.00", "99.00", 1, 1),
+            (second, "3.40", "96.60", 2, 2),
+            (release(22, "UNKNOWN"), "3.40", "96.60", 2, 2),
+            (release(23, "CANCELLED"), "2.40", "97.60", 2, 1),
+        ] {
+            let fact = owner.apply(&input).unwrap().fact.unwrap();
+            crate::model::RESERVATION_VISITS.with(|visits| visits.set(0));
+            let snapshot = owner.snapshot();
+            assert_eq!(
+                crate::model::RESERVATION_VISITS.with(|visits| visits.get()),
+                if version == 6 { pending } else { total }
+            );
+            let all = owner.state()["reservations"].clone();
+            assert_eq!(all.as_object().unwrap().len(), total);
+            let id = held["payload"]["reservation"].as_str().unwrap();
+            assert_eq!(owner.reservation(id).unwrap(), all[id]);
+            assert_eq!(snapshot, fact["snapshot"]);
+            assert_eq!(snapshot["reserved"], reserved);
+            for key in ["available_margin", "trade_available", "withdrawable"] {
+                assert_eq!(snapshot[key], available, "{key}");
+            }
+            let (bytes, digest) = owner.checkpoint().unwrap();
+            let mut cold = setup(version).0;
+            cold.restore(&bytes, &digest).unwrap();
+            assert_eq!(cold.snapshot(), snapshot);
+            assert_eq!(cold.state()["reservations"], all);
+            assert_eq!(cold.apply(&input).unwrap().status, Status::Duplicate);
+            assert_eq!(cold.checkpoint().unwrap(), (bytes, digest));
+        }
+    }
+}
+
+#[test]
+fn snapshot_keeps_unsettled_proceeds_and_margin_separate() {
+    let (mut owner, _) = setup(6);
+    owner.apply(&reserve()).unwrap();
+    // 仅对照快照算术。未交割额只影响可取，只有永续把市值加入抵押品。
+    let state = &mut owner.state;
+    state.market_value = "5.00".parse().unwrap();
+    state
+        .receivables
+        .insert("sale".into(), "0.31".parse().unwrap());
+    let cash = state.snapshot(2);
+    assert_eq!(cash["equity"], "105.00");
+    assert_eq!(cash["trade_available"], "99.00");
+    assert_eq!(cash["withdrawable"], "98.69");
+    state.perpetual = true;
+    state.margin.insert(
+        "margin".into(),
+        json!({"reserved":"1.25","occupied":"2.50","released":"0.15","maintenance":"0.50"}),
+    );
+    let margin = state.snapshot(2);
+    assert_eq!(margin["reserved"], "1.00");
+    assert_eq!(margin["reserved_margin"], "1.25");
+    assert_eq!(margin["occupied_margin"], "2.50");
+    assert_eq!(margin["released_margin"], "0.15");
+    assert_eq!(margin["maintenance_required"], "0.50");
+    assert_eq!(margin["available_margin"], "100.25");
+    assert_eq!(margin["trade_available"], "100.25");
+    assert_eq!(margin["unsettled"], "0.31");
+    assert_eq!(margin["withdrawable"], "99.94");
+}
+
+// Original admission rule, independent of the checkpoint's array separators.
+fn net_length(owner: &Manager) -> usize {
+    owner
+        .state
+        .journal
+        .iter()
+        .map(|item| serde_json::to_vec(item.as_ref()).unwrap().len())
+        .sum()
+}
+
+#[test]
+fn reservation_budget_counts_normalized_commands_without_array_separators() {
+    let mut normalized = reserve();
+    normalized["payload"]["amount"] = json!("1.00");
+    let size = serde_json::to_vec(&normalized).unwrap().len();
+    assert_eq!(size, serde_json::to_vec(&reserve()).unwrap().len() + 3);
+    let limit = 4 * 1024 * 1024;
+    for total in [limit - 1, limit, limit + 1] {
+        let (mut owner, mut position) = setup(5);
+        append_valuation(&mut owner, &mut position, 1, &"b".repeat(64));
+        append_valuation(&mut owner, &mut position, 2, &"b".repeat(64));
+        // Size-only fixture for the read path. No synthetic record is restored.
+        let padding = total - size - net_length(&owner) - 2;
+        let onlyalpha_domain::execution_history::CommandJournal::Continuous(rows) =
+            &mut owner.state.journal
+        else {
+            panic!("expected original journal")
+        };
+        rows.push(json!("x".repeat(padding)).into());
+        owner.journal_bytes = net_length(&owner) + owner.state.journal.len() - 1;
+        assert_eq!(net_length(&owner) + size, total);
+        let observed = owner.check_new_reservation_capacity(&reserve());
+        if total <= limit {
+            observed.unwrap();
+        } else {
+            assert_eq!(observed.unwrap_err().0, "ACCOUNT_JOURNAL_BOUND");
+            assert_eq!(
+                owner.apply(&reserve()).unwrap_err().0,
+                "ACCOUNT_JOURNAL_BOUND"
+            );
+        }
+    }
+}
+
+#[test]
+fn reservation_budget_checks_count_before_accepting_another_command() {
+    let (mut owner, _) = setup(4);
+    let entry = std::sync::Arc::new(reserve());
+    for count in [4095, 4096, 4097] {
+        let onlyalpha_domain::execution_history::CommandJournal::Continuous(rows) =
+            &mut owner.state.journal
+        else {
+            panic!("expected original journal")
+        };
+        rows.resize(count, entry.clone());
+        owner.journal_bytes = net_length(&owner) + count - 1;
+        assert_eq!(
+            owner.check_new_reservation_capacity(&reserve()).is_ok(),
+            count < 4096
+        );
+    }
+}
+
+#[test]
+fn admission_measures_only_the_prospective_command_and_reuses_the_receipt_encoding() {
+    use crate::manager::ADMISSION_MEASUREMENTS;
+    for version in [4, 5] {
+        let (mut owner, mut position) = setup(version);
+        for n in 1..=3 {
+            append_valuation(&mut owner, &mut position, n, &"b".repeat(64));
+        }
+        let before = owner.checkpoint().unwrap();
+        let mut extended = owner.clone();
+        let count = owner.state.journal.len();
+        assert_eq!(owner.journal_bytes, net_length(&owner) + count - 1);
+        ADMISSION_MEASUREMENTS.with(|n| n.set(0));
+        owner.check_new_reservation_capacity(&reserve()).unwrap();
+        ADMISSION_MEASUREMENTS.with(|n| assert_eq!(n.replace(0), 1));
+        assert_eq!(owner.checkpoint().unwrap(), before);
+        assert_eq!(owner.apply(&reserve()).unwrap().status, Status::Applied);
+        ADMISSION_MEASUREMENTS.with(|n| assert_eq!(n.get(), 0));
+        assert_eq!(owner.journal_bytes, net_length(&owner) + count);
+        let mut normalized = reserve();
+        normalized["payload"]["amount"] = json!("1.00");
+        assert_eq!(*owner.state.journal[count], normalized);
+        assert_eq!(
+            owner.state()["receipts"]["command-20"],
+            encode(&normalized).1
+        );
+        let accepted = owner.checkpoint().unwrap();
+        assert_eq!(
+            owner
+                .check_new_reservation_capacity(&reserve())
+                .unwrap_err()
+                .0,
+            "ACCOUNT_NEW_RESERVATION_REQUIRED"
+        );
+        assert_eq!(owner.apply(&normalized).unwrap().status, Status::Duplicate);
+        normalized["payload"]["amount"] = json!("2.00");
+        assert_eq!(owner.apply(&normalized).unwrap().status, Status::Conflict);
+        assert_eq!(owner.checkpoint().unwrap(), accepted);
+        extend(&mut extended, &accepted.0, &accepted.1).unwrap();
+        let mut cold = setup(version).0;
+        cold.restore(&accepted.0, &accepted.1).unwrap();
+        for restored in [extended, cold] {
+            assert_eq!(restored.journal_bytes, owner.journal_bytes);
+            assert_eq!(restored.state(), owner.state());
+            assert_eq!(restored.checkpoint().unwrap(), accepted);
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_admission_does_not_change_receipts_or_accepted_state() {
+    let (mut owner, mut position) = setup(5);
+    append_valuation(&mut owner, &mut position, 1, &"b".repeat(64));
+    append_valuation(&mut owner, &mut position, 2, &"b".repeat(64));
+    let before = owner.checkpoint().unwrap();
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("../../../../test-data/margin/common-v1.json")).unwrap();
+    for field in ["engine", "runtime", "account", "gateway"] {
+        fixture["config"][field] = owner.config[field].clone();
+        fixture["reserve"]["scope"][field] = owner.config[field].clone();
+    }
+    fixture["config"]["currency"] = owner.config["currency"].clone();
+    let mut margin = onlyalpha_margin::Manager::new(fixture["config"].clone(), 512).unwrap();
+    let effect = margin.apply(&fixture["reserve"]).unwrap();
+    let input = command(20, "MARGIN", Value::Null);
+    let deposit = command(
+        20,
+        "CASH_CHANGE",
+        json!({"schema_version":1,"change":"deposit","source_fact":"source","kind":"DEPOSIT","amount":"1"}),
+    );
+    for bytes in [0, usize::MAX] {
+        let mut fork = owner.clone();
+        fork.journal_bytes = bytes;
+        for err in [
+            fork.check_new_reservation_capacity(&reserve()).unwrap_err(),
+            fork.apply(&reserve()).unwrap_err(),
+            fork.apply(&deposit).unwrap_err(),
+            fork.apply_margin(&input, &effect).unwrap_err(),
+        ] {
+            assert_eq!(err.0, "ACCOUNT_JOURNAL_BOUND");
+        }
+        assert_eq!(fork.journal_bytes, bytes);
+        assert_eq!(fork.state(), owner.state());
+        assert_eq!(fork.checkpoint().unwrap(), before);
+    }
+    assert_eq!(
+        owner.apply_margin(&input, &effect).unwrap().status,
+        Status::Applied
+    );
+    assert_eq!(owner.journal_bytes, net_length(&owner) + 2);
 }
 
 #[test]

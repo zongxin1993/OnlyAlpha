@@ -3,6 +3,20 @@
 This is the target architecture derived from the Constitution, [ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md), [ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) and [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md), and retains the flat Rust layout from [ADR 0149](adr/0149-flat-rust-library-layout.md).
 本页说明长期职责和目录归属。[ADR 0157](adr/0157-rust-backend-root-layout.md) 记录 Rust Backend 一期的根目录安排，ADR 0150 记录原产品目录决定。
 
+## 工程基本准则
+
+以下准则适用于产品、插件、构建和测试工具，遵循项目宪章的[插件边界](../PROJECT_CONSTITUTION.md#7-plugin-boundary)和[基础设施边界](../PROJECT_CONSTITUTION.md#11-infrastructure-boundary)。
+
+1. **Docker 只提供运行环境。** 它可以承载构建、测试、部署和依赖服务。业务逻辑、资源监控和任务状态归 OnlyAlpha 管理。Docker 镜像可以封装发行件，镜像标签、容器标识和退出码不能代替工件身份、作业结果或交易事实。
+2. **后端发布 Rust 编译的原生可执行文件，插件发布编译好的 WebAssembly 二进制。** 按目标操作系统和架构构建 `OnlyAlpha`。独立插件以 `.wasm` 交付，由 `wasm-host` 按版本化 WIT 契约核验并加载。使用方无需现场编译源码。内置算子和声明式资产保留各自的归属。工件版本、摘要和来源见[发行规则](release-versioning.md)。
+3. **所有资源监控均为工程内部功能。所有监控和系统接口必须跨平台。** 工程统一定义指标含义、单位、作用范围、可用性和错误语义。进程生命周期、信号、时钟、文件和资源采集等平台差异封装在适配层。业务代码通过统一接口使用这些能力，不依赖 Docker 命令、特定系统工具或内核文件路径。容器上限和宿主余量须分别标识。
+4. **优先复用成熟实现。** 可以引入跨平台第三方依赖，按[工程选型规则](../AGENTS.md#31-复用简化和选型)核对支持平台、许可、安全、维护和接入成本。各支持平台须验证同一接口的正常、缺失和失败行为。无法采集或能力不足时明确返回不可用及原因，禁止以零值或成功代替。必要的安全条件无法确认时停止受影响的操作，保留观察、对账和恢复能力。
+5. **按职责组织验证。** 每轮独立调用 `unit_tests.py`、`api_tests.py` 和 `mcp_tests.py`，全库单测只跑一次。HTTP/OpenAPI 和 MCP 只经各自正式入口验收，尚未接入时明确报告未就绪。已知问题和故障恢复按需选 `issue_tests.py`，发版与兼容性显式选 `release_tests.py`。 普通编译、库单测和[本地无凭据快测](testing.md#日常开发)直接运行，不要求全机内存采样、固定编译并发或数据库锁。只在实际共享可变状态时隔离或互斥。受控任务按用途落实资源、权限和真实环境要求，局部结果不能抵扣正式验收。
+6. **开发阶段只保留当前契约。** API、认证、配置或工件变更时，全部调用方同批切换，删除退役入口、兼容解析、别名、回退路径和失效示例。保留拒绝反例与审计记录。当前契约下的不同用途、原工作绑定和恢复证据仍须独立校验。[清退规则](../AGENTS.md#5-兼容发行与质量规则)
+7. **以业务正确性决定验收条件。** 每条门槛明确事实、边界和正反例。把上游缺陷转为最小回归。合法交易历史按段保存、按帧交接、按原件独立复演。样本大小、诊断预算和性能目标不限制累计交易。按[工程指南](../AGENTS.md#4-测试与验收)复用不可变输入和同条件证据，局部修复先验证受影响范围。
+
+具体部署目标和实际验证范围见[部署说明](deployment.md)。单个平台的验收结果只证明该平台的行为。
+
 ## Repository structure
 
 本仓库面向后端研发。独立前端工程和原产品后端均已退役，主线采用根目录的 Cargo workspace，已移除原产品子包目录。下方列出当前目录和 Backend 一期规划中的目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
@@ -39,7 +53,7 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 
 产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
 
-根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `test/cli/`，通过 `scripts/func_test.py --area cli` 运行。后续 `storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出、MCP 和数据库预检随相应阶段接入。
+根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `test/cli/`，通过 `scripts/issue_tests.py --area cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
 
 ### Rust 库的内部目录与说明
 
@@ -109,7 +123,9 @@ separate release units or external control APIs.
 
 ## Processes and lifecycle
 
-原产品进程及其服务和 Worker 角色已退役。当前根包提供 CLI，服务与执行 Worker 待接入。产品宿主接入后须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。
+一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 以 Linux ARM64 二进制部署和验收，直接运行或由现有 Docker 提供环境。Mac 用于快测和外层编排。原开发 Compose 只托管两项数据库服务。构建和发现无凭据，部署签发、业务、计算和独立观察按用途隔离。容器重启与副本不能改变原 Run 的归属或单写会话。
+
+原产品进程及其服务和 Worker 角色已退役。当前根包提供 CLI 和执行 Worker，服务入口待接入。Worker 按批认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。3.3 的候选留在内存，3.4 负责正式发布。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。
 
 The target control API must remain responsive under bounded execution load. Execution workers may claim only work admitted to their exact implementation/Generation. Agent clients use the formal versioned API.
 External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host

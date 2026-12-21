@@ -10,7 +10,7 @@ use std::{
 use onlyalpha_domain::time::OnlyUtcDateTime;
 use onlyalpha_json::{Value, json};
 
-use crate::admission::{AuthenticatedSubject, CommandId};
+use crate::admission::{AuthenticatedSubject, CommandId, RunCommandKind};
 
 use super::{
     Error, LEDGER, LIFECYCLE_LOCK, LIMIT, NAMESPACE_RECORD, Result, canonical_line, checked_digest,
@@ -262,11 +262,18 @@ impl History {
             .and_then(|work| self.events.get(work.original))
     }
 
-    pub(super) fn release_receipt(&self, work: &str, generation: &str) -> Result<Option<&Value>> {
+    pub(super) fn release_receipt(
+        &self,
+        kind: RunCommandKind,
+        work: &str,
+        owner: &str,
+        generation: &str,
+    ) -> Result<Option<&Value>> {
         let work = self.works.get(work).ok_or(Error::Missing)?;
         let original = &self.events[work.original];
         if original["kind"] != EventKind::Bound.wire()
-            || original["reason"] != "research"
+            || original["reason"] != super::work_reason(kind)
+            || original["actor"] != owner
             || original["generation_fingerprint"] != generation
         {
             return Err(Error::WorkBindingConflict);
@@ -274,12 +281,20 @@ impl History {
         Ok(work.release.map(|index| &self.events[index]))
     }
 
-    pub(super) fn verify_research_binding(&self, work: &str, generation: &str) -> Result<()> {
-        if self.release_receipt(work, generation)?.is_some()
+    pub(super) fn verify_work_binding(
+        &self,
+        kind: RunCommandKind,
+        work: &str,
+        owner: &str,
+        generation: &str,
+    ) -> Result<()> {
+        if self
+            .release_receipt(kind, work, owner, generation)?
+            .is_some()
             || self.closed.contains(work)
             || !matches!(
                 self.states.get(generation),
-                Some(State::Ready | State::Active | State::Draining)
+                Some(State::Active | State::Draining)
             )
         {
             return Err(Error::WorkBindingConflict);
@@ -425,6 +440,9 @@ impl History {
                 if prior.release.is_some()
                     || original["generation_fingerprint"] != generation
                     || original["reason"] != event["reason"]
+                    || (original["kind"] == Bound.wire()
+                        && matches!(original["reason"].as_str(), Some("research" | "backtest"))
+                        && original["actor"] != event["actor"])
                 {
                     return Err(Error::Corrupt);
                 }

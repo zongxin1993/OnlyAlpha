@@ -25,6 +25,7 @@ use super::{Error, Result, RuntimeGenerations};
 pub enum GenerationOperatorCommand<'a> {
     InitializeDeployment,
     ExtendStrategyResearch,
+    ExtendManualBacktest,
     Install,
     IssueBacktestRelease { generation: &'a str },
     SetBacktestSource {
@@ -117,7 +118,7 @@ pub fn run_generation_operator(command: GenerationOperatorCommand<'_>) -> Result
                     match command {
                         GenerationOperatorCommand::Observe { work, generation } => {
                             let work = CommandId::parse(work).map_err(|_| Error::Invalid)?;
-                            owner.observe_research_work(&work, generation)
+                            owner.observe_binding(None, &subject, &work, generation)
                         }
                         GenerationOperatorCommand::ObserveActivation { command } => {
                             let command = CommandId::parse(command).map_err(|_| Error::Invalid)?;
@@ -128,8 +129,13 @@ pub fn run_generation_operator(command: GenerationOperatorCommand<'_>) -> Result
                 })
                 .await;
         }
+        super::diagnostic::namespace(settings.semantic_store())?;
+        if !matches!(command, GenerationOperatorCommand::Install) {
+            super::diagnostic::primary()?;
+        }
         let mut session = AuthoritySession::connect_writer(&settings).await?;
         let reached_journal_receipt = Cell::new(false);
+        let mut extension_hold = None;
         // Use the original physical Node authority during the explicit filesystem
         // operation. The journal is its own durable boundary; a lost connection
         // after publication leaves the operation to original receipt observation.
@@ -156,6 +162,11 @@ pub fn run_generation_operator(command: GenerationOperatorCommand<'_>) -> Result
                         verify_deployment(&root, namespace)?;
                         NoveltyAuthority::extend_strategy(&ctx, &root, namespace).await?;
                         Ok(json!({"semantic_store_id":namespace,"owner_extension":"ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V1"}))
+                    }
+                    GenerationOperatorCommand::ExtendManualBacktest => {
+                        verify_deployment(&root, namespace)?;
+                        extension_hold = Some(NoveltyAuthority::extend_manual(&ctx, &root, namespace).await?);
+                        Ok(json!({"semantic_store_id":namespace,"owner_extension":"ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V2"}))
                     }
                     GenerationOperatorCommand::Install => {
                         let owner = RuntimeGenerations::open(&root, namespace)?;
@@ -186,6 +197,7 @@ pub fn run_generation_operator(command: GenerationOperatorCommand<'_>) -> Result
                 result
             })
             .await;
+        drop(extension_hold);
         let released = session.release_writer().await;
         match (result, released) {
             (Ok(value), Ok(())) => Ok(value),

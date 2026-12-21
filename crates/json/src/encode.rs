@@ -78,17 +78,27 @@ fn write<W: Write>(
     writer: W,
     limit: usize,
 ) -> Result<Bounded<W>, JsonError> {
+    write_bounded(writer, limit, |output| {
+        serde_json::to_writer(output, &value).map_err(|_| JsonError::Unavailable)
+    })
+}
+
+fn write_bounded<W: Write>(
+    writer: W,
+    limit: usize,
+    serialize: impl FnOnce(&mut Bounded<W>) -> Result<(), JsonError>,
+) -> Result<Bounded<W>, JsonError> {
     let mut output = Bounded {
         writer,
         count: 0,
         limit,
         exceeded: false,
     };
-    if serde_json::to_writer(&mut output, &value).is_err() {
+    if let Err(error) = serialize(&mut output) {
         return Err(if output.exceeded {
             JsonError::ResourceLimit
         } else {
-            JsonError::Unavailable
+            error
         });
     }
     Ok(output)
@@ -127,8 +137,63 @@ pub fn encode_without_root_member(
 }
 
 fn encode_ordered(value: Ordered<'_>, limits: &JsonLimits) -> Result<Vec<u8>, JsonError> {
-    crate::parse::check_value(value.value, limits, value.excluded_root_member)?;
-    write(value, Vec::new(), limits.max_output_bytes).map(|output| output.writer)
+    encode_ordered_at(value, 0, limits).map(|(bytes, _)| bytes)
+}
+
+fn encode_ordered_at(
+    value: Ordered<'_>,
+    depth: usize,
+    limits: &JsonLimits,
+) -> Result<(Vec<u8>, usize), JsonError> {
+    let nodes =
+        crate::parse::check_value_at(value.value, depth, limits, value.excluded_root_member)?;
+    let output = write(value, Vec::new(), limits.max_output_bytes)?;
+    Ok((output.writer, nodes))
+}
+
+/// 按完整记录中的实际深度（根为 0）校验并编码，返回片段字节和含自身的节点数。
+pub fn encode_record_at(
+    value: &Value,
+    depth: usize,
+    limits: &JsonLimits,
+) -> Result<(Vec<u8>, usize), JsonError> {
+    crate::record::validate_record_at(value, depth)?;
+    encode_ordered_at(Ordered::new(value), depth, limits)
+}
+
+/// 按记录规则直接编码严格升序的借用字符串映射。对象和各值计入节点数，键不计节点。
+pub fn encode_string_map_at<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a String)>,
+    depth: usize,
+    limits: &JsonLimits,
+) -> Result<(Vec<u8>, usize), JsonError> {
+    if depth >= crate::record::MAX_RECORD_CONTAINERS {
+        return Err(JsonError::ResourceLimit);
+    }
+    let mut nodes = 0;
+    crate::parse::count_node(depth, &mut nodes, limits)?;
+    let output = write_bounded(Vec::new(), limits.max_output_bytes, |writer| {
+        let mut serializer = serde_json::Serializer::new(writer);
+        let mut map = serializer
+            .serialize_map(None)
+            .map_err(|_| JsonError::Unavailable)?;
+        let mut previous: Option<&String> = None;
+        for (key, value) in entries {
+            match previous {
+                None => crate::record::check_first_key(key)?,
+                Some(last) if last == key => return Err(JsonError::DuplicateKey),
+                Some(last) if last > key => return Err(JsonError::Syntax),
+                Some(_) => {}
+            }
+            crate::parse::count_node(depth + 1, &mut nodes, limits)?;
+            crate::parse::check_object_members(nodes - 1, limits)?;
+            map.serialize_entry(key, value)
+                .map_err(|_| JsonError::Unavailable)?;
+            previous = Some(key);
+        }
+        SerializeMap::end(map).map_err(|_| JsonError::Unavailable)
+    })?;
+    Ok((output.writer, nodes))
 }
 
 /// Compact bytes of an owner-validated record. The workspace Value map

@@ -3,18 +3,28 @@ use onlyalpha_json::{compact_bytes, parse_record, validate_record};
 use serde_json::{Value, json};
 use std::sync::Arc;
 impl Manager {
+    /// 返回对账所需的原配置、终态和包含全部原命令的检查点摘要，不创建恢复原件。
+    pub fn checkpoint_state(&self) -> (&Value, Value, String) {
+        let state = self.state();
+        let fingerprint = self.journal.checkpoint_fingerprint(2, &self.config, &state);
+        (&self.config, state, fingerprint)
+    }
+
     fn cached_checkpoint(&self) -> Result<&CachedCheckpoint, Error> {
         if let Some(checkpoint) = self.checkpoint_cache.get() {
             return Ok(checkpoint.as_ref());
         }
         #[cfg(test)]
         CHECKPOINT_ENCODINGS.with(|n| n.set(n.get() + 1));
-        let record = Arc::new(json!({
-            "schema_version": 2,
-            "config": self.config,
-            "journal": self.journal.iter().map(Arc::as_ref).collect::<Vec<_>>(),
-            "state": self.state()
-        }));
+        let mut record = json!({"schema_version":2,"config":self.config});
+        record["journal"] = Value::Array(
+            self.journal
+                .iter()
+                .map(|row| row.as_ref().clone())
+                .collect(),
+        );
+        record["state"] = self.state();
+        let record = Arc::new(record);
         let bytes = compact_bytes(record.as_ref());
         let fingerprint = digest(&bytes);
         let checkpoint = CachedCheckpoint {
@@ -102,7 +112,7 @@ impl Manager {
         if journal.len() <= self.journal.len()
             || journal[..self.journal.len()]
                 .iter()
-                .zip(&self.journal)
+                .zip(self.journal.iter())
                 .any(|(a, b)| a != b.as_ref())
         {
             return Err(err("LEDGER_CHECKPOINT_EXTENSION_PREFIX"));
@@ -176,7 +186,11 @@ impl Manager {
         let journal = r["journal"]
             .as_array()
             .ok_or_else(|| err("LEDGER_CHECKPOINT_JOURNAL"))?;
-        let mut candidate = Self::new(self.config.clone())?;
+        let mut candidate = if self.journal.is_segmented() {
+            Self::new_finite_cash(self.config.clone())?
+        } else {
+            Self::new(self.config.clone())?
+        };
         for command in journal {
             let before = candidate.journal.len();
             let input = command;
@@ -187,7 +201,11 @@ impl Manager {
                     .funding_at_trade_prefix(
                         cut,
                         &input["payload"]["funding_source"],
-                        &candidate.trades.keys().cloned().collect::<Vec<_>>(),
+                        &candidate
+                            .trades
+                            .iter()
+                            .map(|(trade, _)| trade.clone())
+                            .collect::<Vec<_>>(),
                     )
                     .map_err(|e| Error(e.0))?;
                 candidate.apply_funding(input, &effect)?;

@@ -7,6 +7,11 @@ use super::{Error, Result, signed, verify_signed};
 
 pub(super) const PROFILE: &str = ".onlyalpha-factor-research-owner-profile.json";
 pub(super) const EXTENSION: &str = ".onlyalpha-strategy-research-owner-extension-v1.json";
+pub(super) const MANUAL_EXTENSION: &str = ".onlyalpha-strategy-research-owner-extension-v2.json";
+pub(super) const MANUAL_FAMILY: &str = "QUALIFICATION_DECISION";
+const MANUAL_STAGE: &str = ".stage-onlyalpha-strategy-research-owner-extension-v2.json";
+const MANUAL_PARENT: &[&str] = &["strategy", "qualification-policies"];
+const MANUAL_POLICY_STAGE: &str = ".stage-manual-backtest-1";
 const STORE: &str = ".onlyalpha-semantic-store.json";
 const PROFILE_DIGEST: &str = "e65c1f68866533f9779f85f6f254ce1b43115ea22b6a33bb4cd7af31ba8fc01b";
 const POLICY_DIGEST: &str = "84c78af3aa013a6b8c74cb73c85b2ee94ea641305dcdda5c5a780ca88b6d1d5b";
@@ -25,6 +30,7 @@ const QUAL_SIM_ROOT: &[&str] = &[
 ];
 const LEGACY_QUALIFICATION: &str = "qualification-decisions";
 const ACTIVE_QUALIFICATION: &[&str] = &["strategy", "qualification-decisions"];
+pub(super) const QUALIFICATION_PATHS: [&[&str]; 2] = [&[LEGACY_QUALIFICATION], ACTIVE_QUALIFICATION];
 const EVIDENCE_AUXILIARY: [&str; 2] = ["calculation-results", "calculation-execution-evidence"];
 const TS_ARTIFACTS: &[&str] = &["artifacts", "research-time-series-v1", "sha256"];
 const STRATEGY_ARTIFACTS: &[&str] = &["artifacts", "research-strategy-v1", "runs"];
@@ -128,25 +134,38 @@ fn extension(namespace: &str) -> Result<Value> {
     )
 }
 
-fn qualification_policy(sim: bool) -> Result<Value> {
-    let (id, gate, criteria) = if sim {
-        (
+enum Qualification {
+    Research,
+    Sim,
+    Manual,
+}
+
+fn qualification_policy(policy: Qualification) -> Result<Value> {
+    let (id, gate, criteria) = match policy {
+        Qualification::Sim => (
             "experimental-sim",
             "BACKTEST_TO_SIM",
             json!([
                 {"criterion_id":"close-curve-point-count","evidence_kind":"BACKTEST_EVIDENCE","metric":"backtest.close_curve_point_count","comparison":"GE","threshold":"1"},
                 {"criterion_id":"execution-completed","evidence_kind":"BACKTEST_EVIDENCE","metric":"backtest.execution_completed","comparison":"EQ","threshold":"1"},
             ]),
-        )
-    } else {
-        (
+        ),
+        Qualification::Research => (
             "experimental-backtest",
             "RESEARCH_TO_BACKTEST",
             json!([
                 {"criterion_id":"calculation-count","evidence_kind":"RESEARCH_RESULT","metric":"research.calculation_result_count","comparison":"GE","threshold":"1"},
                 {"criterion_id":"statistics-count","evidence_kind":"RESEARCH_RESULT","metric":"research.statistics_result_count","comparison":"GE","threshold":"2"},
             ]),
-        )
+        ),
+        Qualification::Manual => (
+            "manual-backtest",
+            "MANUAL_STRATEGY_TO_BACKTEST",
+            json!([{
+                "criterion_id":"execution-validation-passed", "evidence_kind":"STRATEGY_VALIDATION",
+                "metric":"strategy.execution_validation_passed","comparison":"EQ","threshold":"1",
+            }]),
+        ),
     };
     signed(
         json!({
@@ -156,6 +175,115 @@ fn qualification_policy(sim: bool) -> Result<Value> {
         "policy_fingerprint",
         Some("onlyalpha.strategy.qualification-policy"),
     )
+}
+
+pub(super) fn verify_manual_policy_record(policy: &Value) -> Result<()> {
+    if *policy == qualification_policy(Qualification::Manual)? {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+fn manual_extension(namespace: &str, policy: &Value) -> Result<Value> {
+    signed(
+        json!({
+            "schema_version":2, "contract":"ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V2",
+            "semantic_store_id":namespace, "base_profile_fingerprint":PROFILE_DIGEST,
+            "v1_extension_fingerprint":extension(namespace)?["extension_fingerprint"],
+            "policy_fingerprint":policy["policy_fingerprint"],
+            "postgres_source_extensions":[{
+                "family":MANUAL_FAMILY, "owner":"public.qualification_command_admission",
+                "source_schema_version":2, "enumeration_contract_version":3,
+            }],
+        }),
+        "extension_fingerprint",
+        None,
+    )
+}
+
+fn require_manual_policy(version: &Directory, expected: &Value) -> Result<()> {
+    if version.names()? != ["manifest.json"] || version.read("manifest.json")? != *expected {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+pub(super) fn verify_manual(research: &Directory, namespace: &str) -> Result<Value> {
+    verify_extension(research, namespace)?;
+    let marker = research
+        .read(MANUAL_EXTENSION)
+        .map_err(|error| match error {
+            Error::Missing => Error::MissingExtension,
+            other => other,
+        })?;
+    let policy = qualification_policy(Qualification::Manual)?;
+    if marker != manual_extension(namespace, &policy)? {
+        return Err(Error::Invalid);
+    }
+    let owner = research.nested(MANUAL_PARENT)?.child("manual-backtest")?;
+    if owner.names()? != ["1"] {
+        return Err(Error::Invalid);
+    }
+    require_manual_policy(&owner.child("1")?, &policy)?;
+    Ok(policy)
+}
+
+/// Only the explicit extension operator can resume this deterministic stage.
+/// Never repair a published directory or replace a conflicting staged record.
+pub(super) fn stage_manual(research: &Directory, namespace: &str) -> Result<()> {
+    let policy = qualification_policy(Qualification::Manual)?;
+    let expected = manual_extension(namespace, &policy)?;
+    let staged = match research.read(MANUAL_STAGE) {
+        Ok(marker) if marker == expected => true,
+        Ok(_) => return Err(Error::Conflict),
+        Err(Error::Missing) => false,
+        Err(error) => return Err(error),
+    };
+    let policies = research.nested(MANUAL_PARENT)?;
+    let owner = if staged {
+        policies.child("manual-backtest")?
+    } else {
+        policies.create_child("manual-backtest", false)?
+    };
+    match owner.names()?.as_slice() {
+        [version] if version == "1" => {}
+        names if !staged && (names.is_empty() || names == [MANUAL_POLICY_STAGE]) => {
+            let stage = owner.create_child(MANUAL_POLICY_STAGE, names.is_empty())?;
+            if stage.names()?.is_empty() {
+                stage.write_new("manifest.json", &policy)?;
+            }
+            require_manual_policy(&stage, &policy)?;
+            stage.sync()?;
+            owner.rename_new(MANUAL_POLICY_STAGE, "1")?;
+        }
+        _ => return Err(Error::Conflict),
+    }
+    let version = owner.child("1")?;
+    require_manual_policy(&version, &policy)?;
+    version.sync()?;
+    if !staged {
+        research.write_new(MANUAL_STAGE, &expected)?;
+    }
+    research.sync()
+}
+
+pub(super) fn publish_manual(research: &Directory, namespace: &str) -> Result<()> {
+    verify_base(research, namespace)?;
+    verify_extension(research, namespace)?;
+    let policy = qualification_policy(Qualification::Manual)?;
+    require_manual_policy(
+        &research
+            .nested(MANUAL_PARENT)?
+            .nested(&["manual-backtest", "1"])?,
+        &policy,
+    )?;
+    if research.read(MANUAL_STAGE)? != manual_extension(namespace, &policy)? {
+        return Err(Error::Conflict);
+    }
+    research.rename_new(MANUAL_STAGE, MANUAL_EXTENSION)?;
+    verify_manual(research, namespace).map_err(|_| Error::OutcomeUnknown)?;
+    Ok(())
 }
 
 pub(super) fn initialize(root: &Path, namespace: &str) -> Result<()> {
@@ -245,10 +373,21 @@ pub(super) fn extend(root: &Path, namespace: &str) -> Result<()> {
             let legacy = research
                 .child(LEGACY_QUALIFICATION)?
                 .lock(SOURCE_LOCK, false)?;
-            return require_empty_source(&legacy);
+            let active = research
+                .nested(ACTIVE_QUALIFICATION)?
+                .lock(SOURCE_LOCK, false)?;
+            require_empty_source(&legacy)?;
+            return require_empty_source(&active);
         }
         Err(Error::Missing) => {}
         Err(error) => return Err(error),
+    }
+    for name in [MANUAL_EXTENSION, MANUAL_STAGE] {
+        match research.read(name) {
+            Ok(_) => return Err(Error::MissingExtension),
+            Err(Error::Missing) => {}
+            Err(error) => return Err(error),
+        }
     }
     let legacy = research
         .child(LEGACY_QUALIFICATION)?
@@ -264,12 +403,12 @@ pub(super) fn extend(root: &Path, namespace: &str) -> Result<()> {
     policies.create_child("experimental-backtest", false)?.put(
         "1",
         "manifest.json",
-        &qualification_policy(false)?,
+        &qualification_policy(Qualification::Research)?,
     )?;
     policies.create_child("experimental-sim", false)?.put(
         "1",
         "manifest.json",
-        &qualification_policy(true)?,
+        &qualification_policy(Qualification::Sim)?,
     )?;
     let name = format!(".stage-{}", random_hex()?);
     research.write_new(&name, &extension(namespace)?)?;
@@ -312,8 +451,10 @@ pub(super) fn verify_extension(research: &Directory, namespace: &str) -> Result<
     })?;
     verify_signed(&marker, "extension_fingerprint", None)?;
     if marker != extension(namespace)?
-        || research.nested(QUAL_POLICY_ROOT)?.read("manifest.json")? != qualification_policy(false)?
-        || research.nested(QUAL_SIM_ROOT)?.read("manifest.json")? != qualification_policy(true)?
+        || research.nested(QUAL_POLICY_ROOT)?.read("manifest.json")?
+            != qualification_policy(Qualification::Research)?
+        || research.nested(QUAL_SIM_ROOT)?.read("manifest.json")?
+            != qualification_policy(Qualification::Sim)?
     {
         return Err(Error::Invalid);
     }
@@ -326,24 +467,20 @@ pub(super) fn verify_extension(research: &Directory, namespace: &str) -> Result<
     Ok(())
 }
 
-pub(super) fn source_paths(current: bool) -> impl Iterator<Item = &'static [&'static str]> {
-    let base: [&[&str]; 5] = [
+pub(super) fn source_paths() -> [&'static [&'static str]; 6] {
+    [
         &["agent-provenance"],
-        &[LEGACY_QUALIFICATION],
+        QUALIFICATION_PATHS[0],
         &["results"],
         &["search-provenance"],
         &["statistics-results"],
-    ];
-    base.into_iter()
-        .chain(current.then_some(ACTIVE_QUALIFICATION))
+        QUALIFICATION_PATHS[1],
+    ]
 }
 
 pub(super) fn source_for(family: &str, version: u64) -> Result<(&'static str, u64)> {
     for (candidate, path, schema) in SOURCES {
-        if candidate == family {
-            if family == "QUALIFICATION_DECISION" && version == 2 {
-                return Ok(("strategy/qualification-decisions", schema));
-            }
+        if candidate == family && family != MANUAL_FAMILY {
             return (version == 1)
                 .then_some((path, schema))
                 .ok_or(Error::Invalid);

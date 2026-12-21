@@ -146,7 +146,7 @@ impl State {
         let raw = c.record();
         let request = &raw["request"];
         for old in self.commands.values() {
-            if old.record()["request"]["request_id"] == request["request_id"] {
+            if old.same_request_id(c) {
                 return Err(err("VIRTUAL_REQUEST_CONFLICT"));
             }
             if (old.order() == c.order()
@@ -340,10 +340,9 @@ impl State {
         };
         let side = &req["execution_intent"]["position_side"];
         if req["execution_intent"]["position_effect"] == "OPEN"
-            && self.orders.iter().any(|o| {
+            && self.orders.iter().filter(|o| o.open()).any(|o| {
                 let r = &o.submit.record()["request"];
-                o.open()
-                    && r["instrument_id"] == req["instrument_id"]
+                r["instrument_id"] == req["instrument_id"]
                     && r["execution_intent"]["position_side"] != *side
             })
         {

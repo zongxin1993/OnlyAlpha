@@ -1,5 +1,8 @@
 //! One connection to the paired store for the release recovery test.
-use std::{env, io, net::Ipv4Addr};
+use std::{
+    io::{self, Write},
+    net::Ipv4Addr,
+};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -14,13 +17,20 @@ use super::{
 };
 
 pub(super) async fn run() {
-    let port = env::var("ONLYALPHA_TEST_ISSUER_COMMIT_UPSTREAM_PORT").unwrap();
-    let upstream = (Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap());
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    println!(
+    let upstream = (Ipv4Addr::LOCALHOST, 25433);
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).unwrap();
+    let port = line.trim_end().parse::<u16>().unwrap();
+    assert!(port >= 49152);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    writeln!(
+        io::stderr().lock(),
         "release relay listening {}",
         listener.local_addr().unwrap().port()
-    );
+    )
+    .unwrap();
     timeout(WAIT, async {
         let (connection, _) = listener.accept().await?;
         intercept_release_commit(connection, TcpStream::connect(upstream).await?).await
@@ -28,7 +38,7 @@ pub(super) async fn run() {
     .await
     .expect("等待正式发行 COMMIT 超时")
     .expect("未确认正式发行 COMMIT 命令标签");
-    println!("release COMMIT withheld");
+    writeln!(io::stderr().lock(), "release COMMIT withheld").unwrap();
 }
 
 async fn intercept_release_commit(client: TcpStream, upstream: TcpStream) -> io::Result<()> {

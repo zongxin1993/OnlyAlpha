@@ -1,6 +1,7 @@
-use crate::{Manager, model::*};
+use crate::{Manager, manager::history_error, model::*};
 use bigdecimal::Zero;
 use serde_json::{Value, json};
+use std::sync::Arc;
 struct Check {
     scope: u8,
     order: u64,
@@ -14,7 +15,7 @@ impl Manager {
         cluster: &str,
         payload: &Value,
         n: u64,
-    ) -> Result<(Value, bool), Error> {
+    ) -> Result<(Arc<Value>, bool), Error> {
         let p = row(payload, &["request", "views"])?;
         let r = row(
             &p["request"],
@@ -36,10 +37,14 @@ impl Manager {
         let request = id(&r["request_id"])?;
         let k = key(cluster, &request);
         if let Some(old) = self.request_inputs.get(&k) {
-            if old != payload {
+            if old.as_ref() != payload {
                 return Err(err("RISK_REQUEST_ID_CONFLICT"));
             }
-            return Ok((self.decisions[&k].clone(), true));
+            let decision = self
+                .decisions
+                .get(&k)
+                .expect("accepted request has a decision");
+            return Ok((decision.clone(), true));
         }
         let i = instrument(&r["instrument"])?;
         let side = text(&r["side"])?;
@@ -371,8 +376,13 @@ impl Manager {
             }
         }
         let decision = json!({"schema_version":1,"request":request,"cluster":cluster,"revision":self.profiles[cluster].revision,"profile_digest":hash(&self.config["clusters"][cluster]),"input_digest":hash(payload),"outcome":outcome,"rule":failed,"code":code,"evaluated":evaluated,"observations":observations,"admission_epoch":self.epoch,"runtime_sequence":n});
-        self.request_inputs.insert(k.clone(), payload.clone());
-        self.decisions.insert(k, decision.clone());
+        let decision = Arc::new(decision);
+        self.request_inputs
+            .bind(k.clone(), Arc::new(payload.clone()))
+            .map_err(history_error)?;
+        self.decisions
+            .bind(k, decision.clone())
+            .map_err(history_error)?;
         self.audits.push(decision.clone());
         Ok((decision, false))
     }

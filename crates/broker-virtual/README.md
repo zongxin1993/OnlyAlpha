@@ -36,6 +36,8 @@
 
 `CompletedMemoryVenue` 保存协议记录和类型化 `SourceTrace`。`OPEN` 记录序号、开盘纳秒、标的与原始开盘价，`BAR_REFERENCE` 引用冻结闭合行情的序号和正文摘要；轨迹也保存显式时钟、原始命令、各步产生的事实、发布记录和协议见证。有限作业在发布前中断时，由原 Run 的新 Attempt 按冻结输入重算。
 
+[模拟场所](src/memory.rs)按步骤累计原始输入和轨迹的紧凑字节。下一开盘整笔成交路径允许历史增长，其他模型保留 128 MiB 来源预算。溢出或分配失败使当前计算失效。`CompletedMemoryVenue::write_spot_source_trace` 输出绑定、锚点和每个步骤，`matches_spot_source` 逐项比对独立保留的原件。闭合行情输入包含完整原柱，轨迹记录仅保留原柱引用。幂等重交的开盘和闭合行情不会重复计费。核算时需从冻结行情还原原柱，导出轨迹封套的字节数单独统计。
+
 [`CompletedMemoryVenue::funding_source_trace`](src/memory.rs) 从完成场所导出原始轨迹字节与摘要，供宿主与同一 Run 固定。独立读侧通过 Broker 重建原成交出生和首次发布顺序，按结算所用的截点及可见时点重新计算经济前缀。
 
 [`CompletedMemoryVenue::spot_source_trace`](src/memory.rs) 导出完成的现货原轨迹与摘要。轨迹内含 Broker 协议日志头及 Runtime 应用顺序，由调用方保存原摘要供完成冷读。场所完成前可留存前缀，完成入口要求原场所已推进至冻结终点并排空。

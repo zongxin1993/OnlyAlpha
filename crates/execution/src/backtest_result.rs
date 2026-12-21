@@ -1,7 +1,7 @@
 use crate::{Components, Store, model::*};
 use onlyalpha_domain::{base::OnlyDomainModel, time::OnlyTimestamp};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Immutable finalization of an explicitly declared Execution transcript.
 /// This is not market-driver exhaustion, Runtime admission or an Evidence publication.
@@ -72,13 +72,82 @@ pub(crate) fn cluster_summary(snapshot: &Value) -> Value {
     )
 }
 
+// 仅在收尾内部使用。还没有完整事实、成交或账户表现，不能作为结果返回。
 pub(crate) struct TranscriptParts {
-    pub source: Value,
-    pub reconciliation: Value,
-    pub runtime_performance: Value,
-    pub facts: Vec<Value>,
-    pub trades: Vec<Value>,
+    header: TranscriptHeader,
+    orders: TranscriptOrders,
 }
+
+pub(crate) enum TranscriptOrders {
+    Record(Arc<Value>),
+    Rows(Value),
+}
+
+impl TranscriptOrders {
+    pub(crate) fn capture(owner: &onlyalpha_order::Manager) -> Self {
+        if let Some((record, _)) = owner.cached_checkpoint_record() {
+            Self::Record(record)
+        } else {
+            Self::Rows(owner.checkpoint_orders().0)
+        }
+    }
+
+    fn rows(&self) -> &Value {
+        match self {
+            Self::Record(record) => &record["state"]["orders"],
+            Self::Rows(rows) => rows,
+        }
+    }
+}
+
+pub(crate) struct TranscriptHeader {
+    value: Value,
+    expected: usize,
+}
+
+impl TranscriptParts {
+    pub(crate) fn into_header(mut self) -> TranscriptHeader {
+        // 释放订单组件后可直接移交数组，复演账户时不必留存整份订单日志。
+        self.header.value["orders"] = match self.orders {
+            TranscriptOrders::Record(record) => match Arc::try_unwrap(record) {
+                Ok(mut owned) => owned["state"]["orders"].take(),
+                Err(shared) => shared["state"]["orders"].clone(),
+            },
+            TranscriptOrders::Rows(rows) => rows,
+        };
+        self.header
+    }
+}
+
+impl TranscriptHeader {
+    pub(crate) fn with_counts(
+        self,
+        runtime_performance: Value,
+        observed: usize,
+        trade_count: usize,
+    ) -> Value {
+        let mut value = self.value;
+        value["closure"] = json!({"complete":observed == self.expected,"observed":observed,"expected":self.expected});
+        value["execution"]["transaction_count"] = json!(observed);
+        value["execution"]["trade_count"] = json!(trade_count);
+        value["runtime_performance"] = runtime_performance;
+        value
+    }
+
+    pub(crate) fn assemble(
+        self,
+        runtime_performance: Value,
+        facts: Vec<Value>,
+        trades: Vec<Value>,
+    ) -> TranscriptDraft {
+        let mut value = self.with_counts(runtime_performance, facts.len(), trades.len());
+        value["account_equity_timeline"] = value["runtime_performance"]["timeline"].clone();
+        value["trades"] = Value::Array(trades);
+        value["facts"] = Value::Array(facts);
+        TranscriptDraft { value }
+    }
+}
+
 impl Components {
     /// Caller declares the immutable input pin, exact artifact, config and complete ordered
     /// transaction-input hashes. Only the admitted Runtime driver can bind these to a Dataset
@@ -189,41 +258,34 @@ impl Components {
             return Err(err("RESULT_SOURCE_CHANGED"));
         }
         let runtime_performance = performance["performance"].clone();
-        self.assemble_transcript(
-            manifest,
-            outcome,
-            TranscriptParts {
+        Ok(self
+            .transcript_parts(
+                manifest,
+                outcome,
+                &self.position.state(),
+                TranscriptOrders::Record(boundary(self.order.checkpoint_record())?.0),
                 source,
                 reconciliation,
-                runtime_performance,
-                facts,
-                trades,
-            },
-        )
+            )?
+            .into_header()
+            .assemble(runtime_performance, facts, trades))
     }
-    pub(crate) fn assemble_transcript(
+
+    pub(crate) fn transcript_parts(
         &self,
         manifest: &Value,
         outcome: &Value,
-        parts: TranscriptParts,
-    ) -> Result<TranscriptDraft, Error> {
-        let TranscriptParts {
-            source,
-            reconciliation,
-            runtime_performance,
-            facts,
-            trades,
-        } = parts;
+        position: &Value,
+        orders: TranscriptOrders,
+        source: Value,
+        reconciliation: Value,
+    ) -> Result<TranscriptParts, Error> {
         let requested = text(&outcome["status"])?;
         let expected = manifest["inputs"]
             .as_array()
             .ok_or_else(|| err("RESULT_MANIFEST_INPUTS"))?;
-        let complete = facts.len() == expected.len();
         let account = self.account.snapshot();
-        let position = self.position.state();
-        let ledger = self.ledger.state();
-        let (orders, _) = boundary(self.order.checkpoint_record())?;
-        let genesis = Self::new(self.config.clone())?;
+        let genesis = self.transcript_genesis()?;
         let mut diagnostics = Vec::new();
         if requested != "COMPLETED" {
             diagnostics.push(diagnostic("DRIVER_TERMINATION", outcome.clone()));
@@ -288,17 +350,16 @@ impl Components {
             let mut timeline = vec![
                 json!({"timeline_sequence":0,"source":"LEDGER_CREATED","time":manifest["initial_time"],"snapshot":boundary(genesis.ledger.snapshot(cluster))?}),
             ];
-            for point in ledger["timeline"]
-                .as_array()
-                .ok_or_else(|| err("RESULT_LEDGER_TIMELINE"))?
-            {
+            for point in self.ledger.equity_occurrences() {
                 if point["cluster"] == *cluster {
                     timeline.push(json!({"timeline_sequence":timeline.len(),"source":"LEDGER_OCCURRENCE","point":point}));
                 }
             }
             let summary = cluster_summary(&snapshot);
             clusters.push(json!({"cluster":cluster,"revision":self.config["profiles"][cluster]["revision"],"cluster_performance":{"authority":"STRATEGY_LEDGER","summary":summary},"final_ledger":snapshot}));
-            timelines.push(json!({"cluster":cluster,"points":timeline}));
+            let mut series = json!({"cluster":cluster});
+            series["points"] = Value::Array(timeline);
+            timelines.push(series);
             final_ledgers.push(snapshot);
         }
         let blocked = diagnostics
@@ -312,13 +373,24 @@ impl Components {
             } else {
                 requested
             };
-        let value = json!({"schema_version":1,"semantic_version":"BACKTEST_RESULT@1","completion_scope":"EXECUTION_TRANSCRIPT","scope":self.config,"manifest":manifest,"source":source,
+        let mut value = json!({"schema_version":1,"semantic_version":"BACKTEST_RESULT@1","completion_scope":"EXECUTION_TRANSCRIPT","scope":self.config,"manifest":manifest,
             "run":{"status":status,"requested_outcome":outcome,"initial_time":manifest["initial_time"],"final_time":manifest["final_time"]},
-            "closure":{"complete":complete,"observed":facts.len(),"expected":expected.len()},
-            "execution":{"transaction_count":facts.len(),"order_count":orders["state"]["orders"].as_array().ok_or_else(||err("RESULT_ORDER_STATE"))?.len(),"trade_count":trades.len()},
-            "runtime_performance":runtime_performance,"final_account":account,"final_positions":position["accounts"],"final_allocations":position["allocations"],"final_ledgers":final_ledgers,
-            "orders":orders["state"]["orders"],"trades":trades,"facts":facts,"cluster_results":clusters,
-            "account_equity_timeline":runtime_performance["timeline"],"cluster_equity_timelines":timelines,"reconciliation":reconciliation,"diagnostics":diagnostics});
-        Ok(TranscriptDraft { value })
+            "execution":{"order_count":orders.rows().as_array().ok_or_else(||err("RESULT_ORDER_STATE"))?.len()}});
+        value["final_account"] = account;
+        value["final_positions"] = position["accounts"].clone();
+        value["final_allocations"] = position["allocations"].clone();
+        value["final_ledgers"] = Value::Array(final_ledgers);
+        value["cluster_results"] = Value::Array(clusters);
+        value["cluster_equity_timelines"] = Value::Array(timelines);
+        value["diagnostics"] = Value::Array(diagnostics);
+        value["source"] = source;
+        value["reconciliation"] = reconciliation;
+        Ok(TranscriptParts {
+            header: TranscriptHeader {
+                value,
+                expected: expected.len(),
+            },
+            orders,
+        })
     }
 }

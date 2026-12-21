@@ -24,6 +24,8 @@ Catalog::selected_schedules(binding, day) 返回订单绑定在该交易日实�
 
 Catalog::new / bind / estimate / assess / quote_one_fill 从目录和主题生成 Binding、Assessment 或 FeeQuote；Manager::apply 返回 Application，query / reconcile 查询与核对证据，permits 判断指定风险变化是否获准。
 
+[`Manager::new_finite_cash(config)`](src/manager.rs) 仅供已核实整笔成交模型的有限现金回测使用。成功时返回该作用域的费用管理器，非 `BACKTEST` 配置返回 `Error`。调用方须先核实来源与经济归属，再通过 `apply_admitted_target` 传入每笔成交的最终累计目标，取得 `Application`。同一成交原件重投返回原回执。重复下发不同内容、一个订单出现第二笔成交、跨簇或跨币种均拒绝。此入口不接受 `ASSESS` 或 `RECONCILE` 命令。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
@@ -36,6 +38,8 @@ pub use policy::{Assessment, Binding, Catalog, FeeQuote};
 
 Manager 保存内存费用决策、调整与 blockers，通过 checkpoint / restore 校验恢复。调用方负责保存记录和应用关联投影，失败不得被当作费用匹配。
 
+有限现金路径在内存分段保留完整原件。已应用的订单不再占用后续订单的业务名额。检查点仍按版本 1 输出完整有序的 `history`。按实际命令数重放，单条命令内的字段、深度和成员限制保持不变。恢复须由调用方以同一已核实的配置构造新实例。通用构造 `Manager::new` 保持显式容量约束。详见[费用契约](../../docs/fee.md#有限现金回测的整笔成交)。
+
 ## 使用与验证
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。
@@ -45,7 +49,7 @@ Manager 保存内存费用决策、调整与 blockers，通过 checkpoint / rest
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-fee
+python3 scripts/unit_tests.py --trading-golden settlement
 cargo doc -p onlyalpha-fee --no-deps
 ```
 

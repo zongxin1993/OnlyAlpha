@@ -1,11 +1,10 @@
 //! Reopen the rule installation named by the release, independent of the current deployment choice.
-use std::path::Path;
-
 use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBar};
 use onlyalpha_json::{Value, encode_record, json, parse_record};
 use onlyalpha_wasm_host::market_history::{
     BAR_BYTES, CONFIG_BYTES, HistoricalMarketRules, PAGE_ROWS, SNAPSHOT_BYTES, WORLD, Window,
 };
+use onlyalpha_wasm_host::spot_market::SpotMarket;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -17,17 +16,28 @@ const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 const ORIGINALS: &[&str] = &["backtest-rule-originals"];
 const MAX_BARS: usize = 1440;
 
+mod execution;
+use execution::ExecutionMarket;
+
 pub(super) struct RuleOriginals {
     artifact: Vec<u8>,
     config: Vec<u8>,
     snapshot: Vec<u8>,
     pub(super) binding: Value,
     rules: HistoricalMarketRules,
+    execution: ExecutionMarket,
 }
 
 impl RuleOriginals {
-    pub(super) fn selected(namespace: &str) -> Result<Self> {
-        let root = Directory::open(Path::new("/run/onlyalpha-deployment"))?;
+    pub(super) fn into_objects(self) -> [Vec<u8>; 4] {
+        [
+            self.artifact,
+            self.config,
+            self.snapshot,
+            self.execution.artifact,
+        ]
+    }
+    pub(super) fn selected(namespace: &str, root: &Directory) -> Result<Self> {
         root.require_private()?;
         let bytes = root.read("backtest-market-rule.json", Access::Record, 16 * 1024)?;
         let choice = parse_record(&bytes, 16 * 1024).map_err(|_| Error::Invalid)?;
@@ -43,33 +53,41 @@ impl RuleOriginals {
                 "artifact_sha256",
                 "configuration",
                 "snapshot_sha256",
+                "execution_market",
+                "simulation",
             ],
         )?;
-        if choice["schema_version"] != 1
+        if choice["schema_version"] != 2
             || choice["semantic_store_id"] != namespace
             || choice["profile"] != BACKTEST_PROFILE
         {
             return Err(Error::Invalid);
         }
         let dir = root.open_path(&["market-rule-inputs"], false)?;
-        let read = |field: &str, suffix, limit| {
-            let digest = text(&choice, field)?;
-            require_digest(digest)?;
-            dir.read(&format!("{digest}.{suffix}"), Access::Record, limit)
-        };
+        let installation = &choice["execution_market"];
         Self::bind(
             &choice,
-            read("artifact_sha256", "wasm", ARTIFACT_LIMIT)?,
-            encode_record(&choice["configuration"], CONFIG_BYTES).map_err(|_| Error::Invalid)?,
-            read("snapshot_sha256", "json", SNAPSHOT_BYTES)?,
+            installation,
+            &choice["simulation"],
+            [
+                original(&dir, &choice, "artifact_sha256", "wasm", ARTIFACT_LIMIT)?,
+                encode_record(&choice["configuration"], CONFIG_BYTES).map_err(|_| Error::Invalid)?,
+                original(&dir, &choice, "snapshot_sha256", "json", SNAPSHOT_BYTES)?,
+                original(&dir, installation, "artifact_sha256", "wasm", ARTIFACT_LIMIT)?,
+            ],
         )
     }
 
-    fn bind(choice: &Value, artifact: Vec<u8>, config: Vec<u8>, snapshot: Vec<u8>) -> Result<Self> {
+    fn bind(choice: &Value, installation: &Value, simulation: &Value, objects: [Vec<u8>; 4]) -> Result<Self> {
+        let [artifact, config, snapshot, market] = objects;
         let artifact_sha256 = text(choice, "artifact_sha256")?;
         let plugin = text(choice, "plugin_id")?;
         let version = text(choice, "plugin_version")?;
         if choice["world"] != WORLD
+            || artifact.len() > ARTIFACT_LIMIT
+            || config.len() > CONFIG_BYTES
+            || snapshot.len() > SNAPSHOT_BYTES
+            || hash(&artifact) != artifact_sha256
             || hash(&snapshot) != text(choice, "snapshot_sha256")?
             || [plugin, version]
                 .iter()
@@ -93,58 +111,112 @@ impl RuleOriginals {
             "configuration":configuration,"configuration_sha256":profile.configuration_sha256,
             "snapshot_sha256":profile.snapshot_sha256,"rule_version":profile.rule_version,"market":profile.market,
             "instrument":profile.instrument,"from_ns":profile.from_ns,"until_ns":profile.until_ns,
-            "period_minutes":profile.minutes,"basis":profile.basis,
+            "period_minutes":profile.minutes,"basis":profile.basis,"artifact_size":artifact.len(),
         });
+        let execution = ExecutionMarket::load(installation, simulation, market, &binding, &snapshot)?;
         Ok(Self {
             artifact,
             config,
             snapshot,
             rules,
             binding,
+            execution,
         })
     }
 
-    pub(super) fn reopen(journal: &Journal, binding: &Value) -> Result<Self> {
-        let dir = journal.directory().open_path(ORIGINALS, false)?;
-        let read = |field: &str, suffix, limit| {
-            let digest = text(binding, field)?;
-            require_digest(digest)?;
-            dir.read(&format!("{digest}.{suffix}"), Access::Record, limit)
-        };
-        let original = Self::bind(
-            binding,
-            read("artifact_sha256", "wasm", ARTIFACT_LIMIT)?,
-            read("configuration_sha256", "config.json", CONFIG_BYTES)?,
-            read("snapshot_sha256", "snapshot.json", SNAPSHOT_BYTES)?,
-        )?;
-        if original.binding != *binding {
-            return Err(Error::Corrupt);
-        }
-        Ok(original)
+    pub(super) fn execution_binding(&self) -> (&Value, &Value) {
+        (&self.execution.binding, &self.execution.simulation)
     }
 
-    fn objects(&self) -> [(&str, &str, &[u8], usize); 3] {
+    pub(super) fn into_market(self) -> SpotMarket {
+        self.execution.market
+    }
+
+    pub(super) fn reopen(journal: &Journal, release: &Value) -> Result<Self> {
+        let dir = journal.directory().open_path(ORIGINALS, false)?;
+        let binding = &release["market_rule"];
+        let history = original(&dir, binding, "artifact_sha256", "wasm", ARTIFACT_LIMIT)?;
+        let config = original(
+            &dir,
+            binding,
+            "configuration_sha256",
+            "config.json",
+            CONFIG_BYTES,
+        )?;
+        let snapshot = original(
+            &dir,
+            binding,
+            "snapshot_sha256",
+            "snapshot.json",
+            SNAPSHOT_BYTES,
+        )?;
+        let execution = original(
+            &dir,
+            &release["execution_market"]["installation"],
+            "artifact_sha256",
+            "wasm",
+            ARTIFACT_LIMIT,
+        )?;
+        Self::restore(release, [history, config, snapshot, execution])
+    }
+
+    pub(super) fn restore(release: &Value, objects: [Vec<u8>; 4]) -> Result<Self> {
+        if release["schema_version"] != 3 {
+            return Err(Error::RuleInstallation);
+        }
+        let [history, _, _, execution] = &objects;
+        let binding = &release["market_rule"];
+        let market = &release["execution_market"];
+        if execution.len() > ARTIFACT_LIMIT
+            || binding["artifact_size"] != history.len()
+            || market["artifact_size"] != execution.len()
+            || market["installation"]["artifact_sha256"] != hash(execution)
+        {
+            return Err(Error::Corrupt);
+        }
+        let rules = Self::bind(binding, &market["installation"], &release["simulation"], objects)
+            .map_err(|_| Error::Corrupt)?;
+        if rules.binding != *binding
+            || rules.execution_binding() != (market, &release["simulation"])
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(rules)
+    }
+
+    fn objects(&self) -> [(&Value, &str, &[u8], usize); 4] {
         [
-            ("artifact_sha256", "wasm", &self.artifact, ARTIFACT_LIMIT),
             (
-                "configuration_sha256",
+                &self.binding["artifact_sha256"],
+                "wasm",
+                &self.artifact,
+                ARTIFACT_LIMIT,
+            ),
+            (
+                &self.binding["configuration_sha256"],
                 "config.json",
                 &self.config,
                 CONFIG_BYTES,
             ),
             (
-                "snapshot_sha256",
+                &self.binding["snapshot_sha256"],
                 "snapshot.json",
                 &self.snapshot,
                 SNAPSHOT_BYTES,
+            ),
+            (
+                &self.execution.binding["installation"]["artifact_sha256"],
+                "wasm",
+                &self.execution.artifact,
+                ARTIFACT_LIMIT,
             ),
         ]
     }
 
     pub(super) fn publish(&self, journal: &Journal) -> Result<()> {
         let dir = journal.directory().open_path(ORIGINALS, true)?;
-        for (field, suffix, bytes, limit) in self.objects() {
-            let name = format!("{}.{suffix}", text(&self.binding, field)?);
+        for (digest, suffix, bytes, limit) in self.objects() {
+            let name = format!("{}.{suffix}", digest.as_str().ok_or(Error::Corrupt)?);
             dir.put(&name, bytes, Access::Record, limit)?;
         }
         Ok(())
@@ -152,8 +224,8 @@ impl RuleOriginals {
 
     pub(super) fn verify(&self, journal: &Journal) -> Result<()> {
         let dir = journal.directory().open_path(ORIGINALS, false)?;
-        for (field, suffix, bytes, _) in self.objects() {
-            let name = format!("{}.{suffix}", text(&self.binding, field)?);
+        for (digest, suffix, bytes, _) in self.objects() {
+            let name = format!("{}.{suffix}", digest.as_str().ok_or(Error::Corrupt)?);
             dir.confirm_record(&name, bytes)?;
         }
         Ok(())
@@ -220,4 +292,16 @@ impl RuleOriginals {
             "validation_fingerprint",
         )
     }
+}
+
+fn original(
+    dir: &Directory,
+    binding: &Value,
+    field: &str,
+    suffix: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let digest = text(binding, field)?;
+    require_digest(digest)?;
+    dir.read(&format!("{digest}.{suffix}"), Access::Record, limit)
 }

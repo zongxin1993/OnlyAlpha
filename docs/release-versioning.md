@@ -5,6 +5,27 @@ updated by [ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md);
 [repository architecture](repository-product-architecture.md) defines ownership. AGENTS.md governs execution/validation.
 This document explains release policy, not implementation status or a second version/acceptance ledger.
 
+## 发行工件
+
+开发期替换接口、认证方式或工件时，当前分支同步切换调用方，清退旧读写入口与兼容别名。既有发布记录、标签和审计原件保持不可变。组件摘要变化时，正式部署独立核准各用途，不能凭同一版本号继续使用旧授权。[本机测试自动交接](adr/0159-linux-container-deployment-and-verification.md#决策)仅适用于已认证组件和隔离开发库，不能用于正式部署或发行。
+
+遵循[工程基本准则](repository-product-architecture.md#工程基本准则)。后端按目标平台发布 Rust 编译的 `OnlyAlpha` 可执行文件。独立插件发布编译后的 `.wasm` 二进制。一个插件含多个组件或独立核验器时，逐件绑定所需的 WIT 接口版本、内容摘要及构建来源。宿主按实际装载的工件校验兼容性与授权。
+
+运行成品无需源码、编译工具链或 Docker。Docker 镜像可封装这些工件，部署时另行绑定镜像摘要。重新封装不改变内部相同字节的工件身份，也不自动授权升级或接管历史作业。下表列出现有版本来源。后端发行入口尚未启用，本规则不分配新版本或标签。
+
+## 发版检查
+
+用 `python3 scripts/release_tests.py --list` 只读查看关键点。只在发版前显式执行选定的检查，日常开发和故障回归不触发升级。
+
+| 选择命令 | 前置条件 | 核对结果 |
+| --- | --- | --- |
+| `python3 scripts/release_tests.py --check admission-upgrade --linux` | 正式受理空间为全新 V1 | 核实 0098 权限、新建与回滚账本，首次启用 V2 后重开原决定 |
+| `python3 scripts/release_tests.py --check storage-installation --linux` | 受理参考空间已启用 V2，另备全新 V1 安装空间 | 独立核对相同迁移原件、权限和升级结果，拒绝重复安装或错用受理空间 |
+
+[配对与迁移夹具](testing.md#配对隔离与完整验证)只能证明实际核对的版本组合。预置迁移的检查与真实部署升级分别取证。未执行的组合明确列为未验证。验证通过不授予发行权限。
+
+对照上次发布与待发版本的接口、结果、变更依据及适用范围。经确认的变化按最新契约同步修改调用方、夹具、独立预期与旧输入拒绝用例，再执行检查。未解释的差异按回归处理，禁止从本轮输出自动刷新黄金或改写已发布工件。
+
 ## Independent metadata authorities
 
 Keep one repository and root Cargo workspace; independent versions do not require independent repositories or a lock per worker.

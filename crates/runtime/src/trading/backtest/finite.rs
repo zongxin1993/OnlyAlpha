@@ -1,11 +1,14 @@
 use super::{
     BacktestAttributionSelection, Error, ExecutionBinding, Inputs, MarketInput, NextOpenPolicy,
     OpeningInput, VerifiedBacktestAttribution, VerifiedBacktestCycleClose,
-    VerifiedBacktestCycleFill, VerifiedBacktestPositionCycles,
+    VerifiedBacktestCycleFill, VerifiedBacktestPositionCycles, amount,
     attribution::AttributionCapture,
-    boundary, err, fields, hash,
+    boundary,
+    completion::VenueEvidence,
+    err, fields, hash,
+    memory_venue::open_actor,
     next_open::{NextOpenModel, context},
-    sha,
+    sha, text,
     trading::{BarOperation, bar_request},
 };
 use crate::{
@@ -13,13 +16,14 @@ use crate::{
     trading::finite_owner::{account_at, check_open_position, require_no_active_orders},
 };
 use onlyalpha_broker::{
-    AppendIntent, Broker, BrokerCommand, Fact, Journal, Operation, Record, Scope,
+    ApplicationReceipt, ApplicationStatus, BrokerCommand, Fact, FiniteRuntimeReader, OrderView,
+    Scope, SimulationIntent,
 };
-use onlyalpha_broker_virtual::{CompletedMemoryVenue, SourceTrace};
+use onlyalpha_broker_virtual::MemoryVirtualActor;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
     fee::{OnlyOrderFeeEstimate, OnlyOrderFeePolicyBinding, OnlyOrderFundingPlan},
-    numeric::{OnlyDecimal, only_divide, only_quantize, only_subtract},
+    numeric::{only_divide, only_quantize, only_subtract},
     value::{OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_execution::{CashFillObservation, WorkingState, WorkingStep};
@@ -29,6 +33,16 @@ pub(super) enum PlaybackSelection<'a> {
     Plain,
     Attribution(&'a BacktestAttributionSelection),
     PositionCycles,
+}
+
+impl PlaybackSelection<'_> {
+    pub(super) fn validate_binding(&self, binding: &ExecutionBinding) -> Result<(), Error> {
+        if binding.record()["configuration"]["schema_version"] == 5 && !matches!(self, Self::Plain)
+        {
+            return Err(err("EXECUTION_NEXT_OPEN_ATTRIBUTION_UNSUPPORTED"));
+        }
+        Ok(())
+    }
 }
 
 pub(super) enum VerifiedPlayback {
@@ -53,7 +67,7 @@ pub(super) fn verify_playback(
     economic_result: &Value,
     equity_points: &[Value],
     analytical_baseline: &Value,
-    venue: &CompletedMemoryVenue,
+    venue: VenueEvidence<'_>,
     run: &RunBinding,
     selection: PlaybackSelection<'_>,
     mut decide: impl FnMut(
@@ -92,6 +106,7 @@ pub(super) fn verify_playback(
     if frozen["initial_ns"] != initial.to_string() || frozen["cluster"] != cluster.as_str() {
         return Err(err("FINITE_RUN_BINDING"));
     }
+    selection.validate_binding(execution_binding)?;
     let model = NextOpenModel::new(settings, policy.binding(), initial.into(), cluster)?;
     let final_ns = i64::try_from(&model.end).map_err(|_| err("FINITE_END_TIME"))?;
     let mut transcript = Transcript {
@@ -99,8 +114,18 @@ pub(super) fn verify_playback(
         fact_index: 0,
         execution: array(&economic_result["facts"])?,
         execution_index: 0,
-        working: WorkingState::for_run(configuration.clone(), run.fingerprint())?,
-        venue: VenueCursor::new(venue, text(&frozen["venue"]["source"])?)?,
+        working: if configuration["schema_version"] == 5 {
+            WorkingState::for_next_open(
+                configuration.clone(),
+                run.record(),
+                frozen,
+                &inputs.fingerprint(),
+                &model.binding(),
+            )?
+        } else {
+            WorkingState::for_run(configuration.clone(), run.fingerprint())?
+        },
+        venue: VenueCursor::new(configuration, &frozen["venue"])?,
         position_cycles: matches!(selection, PlaybackSelection::PositionCycles)
             .then(PositionCycleCapture::default),
     };
@@ -127,23 +152,36 @@ pub(super) fn verify_playback(
         {
             return Err(err("FINITE_INPUT_BINDING"));
         }
-        transcript.venue.market(&json!({"kind":"OPEN","sequence":input.sequence(),"bar_start":opening.record()["time"]["unix_nanos"],"instrument":opening.instrument_id().to_record(),"open":opening.price().to_record()}))?;
+        boundary(transcript.venue.actor.on_open(
+            input.sequence(),
+            boundary(i64::try_from(&start))?,
+            opening.instrument_id(),
+            opening.price(),
+        ))?;
         verify_opening(&model, policy, &opening, &pending, &mut transcript)?;
-        transcript.venue.market(&json!({"kind":"BAR_REFERENCE","sequence":input.sequence(),"content":onlyalpha_broker::digest(&input.bar().to_record())}))?;
-        let book = transcript.working.position_order_view()?;
-        let held = super::trading::native_bar_has_exposure(&book)?;
+        boundary(transcript.venue.actor.on_bar(input.sequence(), input.bar()))?;
+        let book = transcript.working.current_exposure_book()?;
+        let held = super::trading::native_bar_has_exposure(book)?;
         let valuation = held
             .then(|| verify_mark(input, &binding, &mut equity, &mut transcript))
             .transpose()?;
         let in_sample = start >= model.start && start < model.end;
         let (raw_signal, close) = decide(row, input, held, in_sample, &transcript.working)?;
-        pending = close["signal"].clone();
         let market_identity = input.identity();
-        if *transcript.next("BAR")?
-            != json!({"input_identity":market_identity,"source_sequence":input.sequence(),"raw_signal":raw_signal,"policy":close})
+        let bar = transcript.next("BAR")?;
+        if fields(
+            bar,
+            &["input_identity", "source_sequence", "raw_signal", "policy"],
+        )
+        .is_err()
+            || bar["input_identity"] != market_identity
+            || bar["source_sequence"] != input.sequence()
+            || bar["raw_signal"] != raw_signal
+            || bar["policy"] != close
         {
             return Err(err("FINITE_BAR"));
         }
+        pending = close["signal"].clone();
         if in_sample {
             let prefix = transcript.execution_index;
             let point = equity.at(prefix)?;
@@ -186,18 +224,24 @@ pub(super) fn verify_playback(
     {
         return Err(err("FINITE_END"));
     }
-    transcript.venue.finish(final_ns)?;
-    let execution_inputs: Vec<_> = transcript
-        .execution
-        .iter()
-        .map(|f| f["input"].clone())
-        .collect();
+    boundary(transcript.venue.actor.advance(final_ns))?;
+    venue.verify(&boundary(transcript.venue.actor.finish())?)?;
+    let inputs = || transcript.execution.iter().map(|f| &f["input"]);
     let mut selected_attribution = None;
     let mut selected_cycles = None;
-    let replay = if let Some(capture) = capture {
+    let checkpoint = match venue {
+        VenueEvidence::Retained(evidence) => Some(&evidence["account_checkpoint"]),
+        VenueEvidence::Local(_) => None,
+    };
+    let matches = |replay: onlyalpha_execution::CompletedWorkingState| {
+        replay.result() == economic_result
+            && replay.equity_points() == equity_points
+            && checkpoint.is_none_or(|value| replay.account_checkpoint() == value)
+    };
+    let consistent = if let Some(capture) = capture {
         let [(start, start_owner), (end, end_owner)] = capture.finish()?;
         let (replay, owners) = transcript.working.finish_with_attribution(
-            &execution_inputs,
+            &inputs().cloned().collect::<Vec<_>>(),
             run.record(),
             initial,
             final_ns,
@@ -205,11 +249,11 @@ pub(super) fn verify_playback(
             end_owner,
         )?;
         selected_attribution = Some(([start, end], owners));
-        replay
+        matches(replay)
     } else if let Some(capture) = transcript.position_cycles.take() {
         let (ordinals, observations): (Vec<_>, Vec<_>) = capture.fills.into_iter().unzip();
         let (replay, fills) = transcript.working.finish_with_cash_position_fills(
-            &execution_inputs,
+            &inputs().cloned().collect::<Vec<_>>(),
             run.record(),
             initial,
             final_ns,
@@ -224,13 +268,19 @@ pub(super) fn verify_playback(
             .map(|(ordinal, execution)| VerifiedBacktestCycleFill { ordinal, execution })
             .collect();
         selected_cycles = Some((fills, capture.closes));
-        replay
+        matches(replay)
     } else {
-        transcript
-            .working
-            .finish(&execution_inputs, run.record(), initial, final_ns)?
+        transcript.working.matches_replay(
+            &inputs().collect::<Vec<_>>(),
+            run.record(),
+            initial,
+            final_ns,
+            economic_result,
+            equity_points,
+            checkpoint,
+        )?
     };
-    if replay.result() != economic_result || replay.equity_points() != equity_points {
+    if !consistent {
         return Err(err("FINITE_ECONOMIC_REPLAY"));
     }
     let (first, last) = sample.ok_or_else(|| err("FINITE_SAMPLE_WINDOW"))?;
@@ -267,7 +317,7 @@ struct Transcript<'a> {
     execution: &'a [Value],
     execution_index: usize,
     working: WorkingState,
-    venue: VenueCursor<'a>,
+    venue: VenueCursor,
     position_cycles: Option<PositionCycleCapture>,
 }
 
@@ -302,10 +352,22 @@ impl<'a> Transcript<'a> {
             .get(self.execution_index)
             .ok_or_else(|| err("FINITE_EXECUTION_MISSING"))?;
         self.execution_index += 1;
-        if *fact
-            != json!({"sequence":self.execution_index,"transaction":format!("ETX-{}",hash(expected)),"input":expected})
-            || *body
-                != json!({"schema_version":1,"sequence":self.execution_index,"transaction":fact["transaction"],"input":expected})
+        // 两份事实各自核对完整字段和原始输入，避免为比较复制两次执行输入。
+        let transaction = format!("ETX-{}", hash(expected));
+        let matches_execution = |row: &Value| {
+            row["sequence"] == self.execution_index
+                && row["transaction"] == transaction
+                && &row["input"] == expected
+        };
+        if fields(fact, &["sequence", "transaction", "input"]).is_err()
+            || !matches_execution(fact)
+            || fields(
+                body,
+                &["schema_version", "sequence", "transaction", "input"],
+            )
+            .is_err()
+            || body["schema_version"] != 1
+            || !matches_execution(body)
         {
             return Err(err("FINITE_EXECUTION_RELATION"));
         }
@@ -314,7 +376,13 @@ impl<'a> Transcript<'a> {
             .transpose()?;
         let step = if let Some(record) = expected.get("broker_record") {
             let fact = boundary(Fact::decode(record))?;
-            let observed = boundary(self.venue.broker.observed(fact.identity()))?;
+            let observed = boundary(
+                self.venue
+                    .actor
+                    .broker()
+                    .original()
+                    .observed(fact.identity()),
+            )?;
             let evidence = self.working.check_cash_observation(expected, &observed)?;
             self.working.apply_verified(expected, evidence)?
         } else {
@@ -330,165 +398,106 @@ impl<'a> Transcript<'a> {
     }
 }
 
-struct CompletedJournal<'a>(&'a [Record]);
-
-impl Journal for CompletedJournal<'_> {
-    fn records(&self) -> Result<Vec<Record>, onlyalpha_broker::Error> {
-        Ok(self.0.to_vec())
-    }
-
-    fn append(&mut self, _: &AppendIntent) -> Result<(), onlyalpha_broker::Error> {
-        Err(onlyalpha_broker::Error::new(
-            "FINITE_COMPLETED_JOURNAL_READ_ONLY",
-        ))
-    }
+/// 核验时只向模拟场所提供原冻结行情和已由经济 owner 重建的应用步骤。
+/// 管道中的命令、回报和摘要都不能驱动这个场所。
+struct VenueCursor {
+    scope: Scope,
+    actor: MemoryVirtualActor,
 }
 
-/// 两个游标只消费完成场所持有的原件。每个开盘必须在本行收盘前完成派发、观察和确认。
-struct VenueCursor<'a> {
-    broker: Broker,
-    source: std::slice::Iter<'a, SourceTrace>,
-    protocol: std::slice::Iter<'a, Record>,
-}
-
-impl<'a> VenueCursor<'a> {
-    fn new(venue: &'a CompletedMemoryVenue, genesis: &str) -> Result<Self, Error> {
-        let trace = venue.source_trace();
-        if trace
-            .first()
-            .is_none_or(|s| s.record()["previous"] != genesis)
-            || trace
-                .last()
-                .is_none_or(|s| s.fingerprint() != venue.source_fingerprint())
-        {
-            return Err(err("FINITE_VENUE_BINDING"));
-        }
-        let records = venue.protocol_records();
-        let scope = boundary(Scope::decode(&venue.protocol()["scope"]))?;
-        let broker = boundary(Broker::recover(scope, &CompletedJournal(records), 65536))?;
-        Ok(Self {
-            broker,
-            source: trace.iter(),
-            protocol: records.iter(),
-        })
+impl VenueCursor {
+    fn new(configuration: &Value, venue: &Value) -> Result<Self, Error> {
+        let (scope, actor) = open_actor(
+            configuration,
+            text(&venue["artifact"])?,
+            &venue["settings"],
+            text(&venue["source"])?,
+        )?;
+        Ok(Self { scope, actor })
     }
 
-    fn step(&mut self) -> Result<Value, Error> {
-        self.source
-            .next()
-            .map(SourceTrace::record)
-            .ok_or_else(|| err("FINITE_SOURCE_MISSING"))
-    }
-
-    fn market(&mut self, action: &Value) -> Result<(), Error> {
-        let step = self.step()?;
-        if step["action"] != *action || !array(&step["born"])?.is_empty() {
-            return Err(err("FINITE_SOURCE_MARKET"));
-        }
-        Ok(())
-    }
-
-    fn protocol_record(&mut self, kind: &str) -> Result<Value, Error> {
-        let record = self
-            .protocol
-            .next()
-            .ok_or_else(|| err("FINITE_PROTOCOL_MISSING"))?
-            .record();
-        if record["event"]["kind"] != kind {
-            return Err(err("FINITE_PROTOCOL_ORDER"));
-        }
-        Ok(record)
-    }
-
-    fn dispatch(&mut self, admitted: &WorkingStep, client: &Value) -> Result<[Fact; 2], Error> {
-        let step = self.step()?;
-        let intent = self.protocol_record("INTENT")?;
-        let dispatch = self.protocol_record("DISPATCHED")?;
-        let result = self.protocol_record("RESULT")?;
-        let input = admitted.input();
-        let command = boundary(BrokerCommand::decode(&step["action"]["command"]))?;
-        let scope = command.scope().record();
-        let ready = &intent["event"]["intent"];
-        if command.operation() != Operation::Submit
-            || step["action"]["kind"] != "COMMAND"
-            || step["action"]["ready"] != true
-            || step["dispatch"]["record"] != dispatch
-            || step["dispatch"]["admitted_at"] != input["time"]
-            || step["dispatch"]["outcome"] != "RECEIVED"
-            || dispatch["event"]["command_id"] != command.id()
-            || result["event"]
-                != json!({"kind":"RESULT","command_id":command.id(),"result":"RECEIVED"})
-            || ready["command"] != command.record()
-            || ready["transaction"] != format!("ETX-{}", hash(input))
-            || ready["payload_hash"] != admitted.payload_fingerprint()
-            || command.record()["request"] != input["payload"]["request"]
-            || input["payload"]["order"] != command.order()
-            || client != command.client()
-            || [
-                "engine",
-                "runtime",
-                "account",
-                "gateway",
-                "generation",
-                "runtime_kind",
-            ]
-            .iter()
-            .any(|k| scope[*k] != input[*k])
-        {
-            return Err(err("FINITE_DISPATCH_RELATION"));
-        }
-        let [accepted, trade] = array(&step["born"])? else {
+    fn dispatch(
+        &mut self,
+        admitted: &WorkingStep,
+        client: &Value,
+        cause: &str,
+    ) -> Result<[(String, Value); 2], Error> {
+        let payload = &admitted.input()["payload"];
+        let command = boundary(BrokerCommand::decode(&json!({
+            "schema_version": 1,
+            "scope": self.scope.record(),
+            "operation": "SUBMIT",
+            "command_id": format!("SUBMIT-{cause}"),
+            "order": payload["order"],
+            "client": client,
+            "request": payload["request"],
+        })))?;
+        boundary(self.actor.dispatch(&ReplayStep(admitted), &command))?;
+        let count = boundary(self.actor.publish())?;
+        let [accepted, trade] = self.actor.pending() else {
             return Err(err("FINITE_VENUE_BIRTH"));
         };
-        let facts = [
-            boundary(Fact::decode(&accepted["fact"]))?,
-            boundary(Fact::decode(&trade["fact"]))?,
-        ];
-        for (fact, kind) in facts.iter().zip(["ACCEPTED", "TRADE"]) {
-            let raw = fact.record();
-            if raw["kind"] != kind
-                || raw["scope"] != scope
-                || raw["payload"]["order"] != command.order()
-                || raw["ts_event"] != input["time"]
-            {
-                return Err(err("FINITE_VENUE_BIRTH"));
-            }
-            let ingress = self.protocol_record("INGRESS")?;
-            let observed = self.step()?;
-            if ingress["event"]["facts"] != json!([raw])
-                || observed["action"]
-                    != json!({"kind":"PUBLISHED","identity":fact.identity(),"content":fact.fingerprint()})
-                || observed["protocol"]
-                    != onlyalpha_broker::digest(&json!([ingress["hash"], Value::Null]))
-                || !array(&observed["born"])?.is_empty()
-            {
-                return Err(err("FINITE_VENUE_OBSERVATION"));
-            }
+        let acceptance = accepted.record();
+        let fill = trade.record();
+        if count != 2 || acceptance["kind"] != "ACCEPTED" || fill["kind"] != "TRADE" {
+            return Err(err("FINITE_VENUE_BIRTH"));
         }
-        Ok(facts)
+        Ok([
+            (accepted.identity().into(), acceptance),
+            (trade.identity().into(), fill),
+        ])
     }
 
-    fn acknowledge(&mut self, original: &Fact, applied: &WorkingStep) -> Result<(), Error> {
-        let ack = self.protocol_record("ACK")?;
-        verify_receipt(&ack["event"]["receipt"], original, applied)
-    }
-
-    fn finish(mut self, end: i64) -> Result<(), Error> {
-        self.market(&json!({"kind":"CLOCK","at":end}))?;
-        if self.source.next().is_some() || self.protocol.next().is_some() {
-            return Err(err("FINITE_VENUE_TRAILING_EVIDENCE"));
-        }
-        Ok(())
+    fn acknowledge(&mut self, identity: &str, applied: &WorkingStep) -> Result<(), Error> {
+        boundary(self.actor.acknowledge(&ReplayStep(applied), identity))
     }
 }
 
-fn verify_receipt(receipt: &Value, original: &Fact, applied: &WorkingStep) -> Result<(), Error> {
-    if receipt
-        != &json!({"scope":original.scope().record(),"identity":original.identity(),"fingerprint":original.fingerprint(),"transaction":format!("ETX-{}",hash(applied.input())),"payload_hash":applied.payload_fingerprint(),"status":"APPLIED"})
-    {
-        return Err(err("FINITE_APPLICATION_RECEIPT"));
+struct ReplayStep<'a>(&'a WorkingStep);
+
+impl FiniteRuntimeReader for ReplayStep<'_> {
+    fn simulation_intent(
+        &self,
+        command: &BrokerCommand,
+    ) -> Result<SimulationIntent, onlyalpha_broker::Error> {
+        let input = self.0.input();
+        if input["op"] != "ADMIT"
+            || input["payload"]["request"] != command.record()["request"]
+            || input["payload"]["order"] != command.order()
+        {
+            return Err(onlyalpha_broker::Error::new("FINITE_DISPATCH_RELATION"));
+        }
+        SimulationIntent::new(
+            command.clone(),
+            format!("ETX-{}", self.0.input_fingerprint()),
+            self.0.payload_fingerprint().into(),
+            &input["time"],
+        )
     }
-    Ok(())
+
+    fn simulation_receipt(
+        &self,
+        fact: &Fact,
+    ) -> Result<Option<ApplicationReceipt>, onlyalpha_broker::Error> {
+        let input = self.0.input();
+        if input["broker_record"] != fact.record() {
+            return Err(onlyalpha_broker::Error::new("FINITE_APPLICATION_RECEIPT"));
+        }
+        ApplicationReceipt::new(
+            fact,
+            format!("ETX-{}", self.0.input_fingerprint()),
+            self.0.payload_fingerprint().into(),
+            ApplicationStatus::Applied,
+        )
+        .map(Some)
+    }
+
+    fn simulation_order(
+        &self,
+        _: &BrokerCommand,
+    ) -> Result<Option<OrderView>, onlyalpha_broker::Error> {
+        Err(onlyalpha_broker::Error::new("FINITE_ORDER_UNAVAILABLE"))
+    }
 }
 
 struct EquityCursor<'a> {
@@ -580,15 +589,15 @@ fn verify_opening(
     }
     let (price, ctx) = model.opening_terms(opening, pending)?;
     let quantity = model.order_quantity(pending)?;
-    let book = transcript.working.position_order_view()?;
-    require_no_active_orders(&book)?;
+    let book = transcript.working.current_exposure_book()?;
+    require_no_active_orders(book)?;
     let at = onlyalpha_domain::time::OnlyTimestamp::from_unix_nanos(opening.event_ns());
     check_open_position(
         &account_at(
             &model.cluster,
             &at,
             &transcript.working.account_snapshot()?,
-            &book,
+            book,
         )?,
         opening.instrument_id(),
         text(&pending["side"])?,
@@ -605,7 +614,6 @@ fn verify_opening(
         .map(|row| &row["body"])
         .ok_or_else(|| err("FINITE_OPEN_MISSING"))?;
     let admission = &output["admission"];
-    let mut expected = json!({"schema_version":1,"signal":pending,"opening":opening.record(),"execution_price":price.to_record(),"admission":admission});
     verify_admission(model, &price, &quantity, &request, &ctx, admission)?;
     let at = ctx["time"]
         .as_u64()
@@ -617,7 +625,7 @@ fn verify_opening(
     if resolved != *admission {
         return Err(err("FINITE_ADMISSION"));
     }
-    match text(&output["status"])? {
+    let matches_outcome = match text(&output["status"])? {
         "REJECTED" => {
             let reason = text(&output["reason"])?;
             let working = &mut transcript.working;
@@ -635,8 +643,19 @@ fn verify_opening(
             if proved != Some(reason) {
                 return Err(err("FINITE_OPEN_REJECTION"));
             }
-            expected["status"] = json!("REJECTED");
-            expected["reason"] = json!(reason);
+            fields(
+                output,
+                &[
+                    "schema_version",
+                    "signal",
+                    "opening",
+                    "execution_price",
+                    "admission",
+                    "status",
+                    "reason",
+                ],
+            )
+            .is_ok()
         }
         "FILLED" if admission["accepted"] == true => {
             let order = text(&preview["order_id"]["value"])?;
@@ -650,11 +669,16 @@ fn verify_opening(
             );
             let admitted = transcript.consume_execution(&admit)?;
             let original_order = transcript.working.order(&model.cluster, order)?;
-            let [accept, trade] = transcript
-                .venue
-                .dispatch(&admitted, &original_order["client_order_id"]["value"])?;
-            let accepted = accept.record();
-            let traded = trade.record();
+            if original_order["status"] != "SUBMITTED"
+                || transcript.working.order_submission(&model.cluster, order)? != "DISPATCHING"
+            {
+                return Err(err("FINITE_DISPATCH_RELATION"));
+            }
+            let [(accept, accepted), (trade, traded)] = transcript.venue.dispatch(
+                &admitted,
+                &original_order["client_order_id"]["value"],
+                cause,
+            )?;
             let raw_fill = &traded["payload"]["fill"];
             verify_observed_fill(&accepted, raw_fill, &request, opening, &price, &ctx)?;
             let submission = model.request(
@@ -666,7 +690,7 @@ fn verify_opening(
             );
             transcript.consume_execution(&submission)?;
             let mut acknowledge = model.request(transcript.working.sequence() + 1, &identity, &ctx, "ACCEPT", json!({"schema_version":1,"order":order,"venue_order":accepted["payload"]["venue"]}));
-            acknowledge["broker_record"] = accepted.clone();
+            acknowledge["broker_record"] = accepted;
             let applied = transcript.consume_execution(&acknowledge)?;
             transcript.venue.acknowledge(&accept, &applied)?;
 
@@ -674,7 +698,6 @@ fn verify_opening(
             let mut fill_context = ctx.clone();
             fill_context["trade"] = raw_fill["trade_id"]["value"].clone();
             let evidence = policy.fill(&snapshot, &price, &quantity, &fill_context)?;
-            verify_fill(model, &price, &quantity, admission, &evidence)?;
             let n = transcript.working.sequence() + 1;
             let fill_payload = model.fill_payload(
                 opening,
@@ -686,18 +709,41 @@ fn verify_opening(
                 raw_fill,
             )?;
             let mut fill = model.request(n, &identity, &ctx, "FILL", fill_payload);
-            fill["broker_record"] = traded.clone();
+            fill["broker_record"] = traded;
             let applied = transcript.consume_execution(&fill)?;
             transcript.venue.acknowledge(&trade, &applied)?;
-            expected["status"] = json!("FILLED");
-            expected["order"] = json!(order);
-            expected["trade"] = fill_context["trade"].clone();
-            expected["economic_evidence"] = evidence;
-            expected["venue_facts"] = json!([accepted, traded]);
+            fields(
+                output,
+                &[
+                    "schema_version",
+                    "signal",
+                    "opening",
+                    "execution_price",
+                    "admission",
+                    "status",
+                    "order",
+                    "trade",
+                    "economic_evidence",
+                    "venue_facts",
+                ],
+            )
+            .is_ok()
+                && output["order"] == order
+                && output["trade"] == fill_context["trade"]
+                && output["economic_evidence"] == evidence
+                && matches!(output["venue_facts"].as_array().map(Vec::as_slice),
+                    Some([first,second]) if first == &acknowledge["broker_record"] && second == &fill["broker_record"])
         }
         _ => return Err(err("FINITE_OPEN_STATUS")),
-    }
-    if *transcript.next("OPEN")? != expected {
+    };
+    // 必须恰好消费预读的同一行。准入结论、拒因和场所原件已由本次复演逐项重建。
+    if !std::ptr::eq(transcript.next("OPEN")?, output)
+        || !matches_outcome
+        || output["schema_version"] != 1
+        || &output["signal"] != pending
+        || &output["opening"] != opening.projection()
+        || output["execution_price"] != price.to_record()
+    {
         return Err(err("FINITE_OPEN"));
     }
     Ok(())
@@ -731,47 +777,18 @@ fn verify_admission(
     ctx: &Value,
     admission: &Value,
 ) -> Result<(), Error> {
-    let market = &admission["market_provenance"];
-    let accepted = admission["accepted"]
-        .as_bool()
-        .ok_or_else(|| err("FINITE_ADMISSION"))?;
-    let verdict = if accepted {
-        "MODEL_ACCEPT"
-    } else {
-        "MODEL_REJECT"
-    };
-    if admission["schema_version"] != 1
-        || market["kind"] != "MODEL_RULE_DECISION"
-        || market["verdict"] != verdict
-        || market["reference_policy"] != "MODEL_NEXT_OPEN"
-        || market["venue_acceptance_proven"] != false
-        || market
-            .get("reference_price")
-            .is_some_and(|value| *value != price.to_record())
-        || market
-            .get("cause")
-            .is_some_and(|value| *value != ctx["cause"])
-        || market
-            .get("time")
-            .is_some_and(|value| *value != ctx["time"])
+    if model
+        .market_rejection(price, quantity, ctx, admission)?
+        .is_some()
     {
-        return Err(err("FINITE_ADMISSION"));
-    }
-    if !accepted {
-        let reason = text(&admission["reason"])?;
-        if market.get("reason").is_some_and(|value| *value != reason) {
-            return Err(err("FINITE_ADMISSION"));
-        }
         return Ok(());
     }
-    model.verify_settlement_policy(admission)?;
     let contract = &admission["contract"];
     fields(contract, &["binding", "estimate", "funding"])?;
     let binding = boundary(OnlyOrderFeePolicyBinding::from_record(&contract["binding"]))?;
     let estimate = boundary(OnlyOrderFeeEstimate::from_record(&contract["estimate"]))?;
     let funding = boundary(OnlyOrderFundingPlan::from_record(&contract["funding"]))?;
     let budget = amount(&admission["fee_budget"])?;
-    model.verify_notional(price, quantity, &admission["notional"])?;
     if binding.to_record() != contract["binding"]
         || estimate.to_record() != contract["estimate"]
         || funding.to_record() != contract["funding"]
@@ -782,23 +799,6 @@ fn verify_admission(
         return Err(err("FINITE_ADMISSION_CONTRACT"));
     }
     Ok(())
-}
-
-fn verify_fill(
-    model: &NextOpenModel,
-    price: &OnlyPrice,
-    quantity: &OnlyQuantity,
-    admission: &Value,
-    fill: &Value,
-) -> Result<(), Error> {
-    if fill["schema_version"] != 1
-        || amount(&fill["charge_target"])?.is_negative()
-        || amount(&fill["rebate_target"])?.is_negative()
-        || fill["gross_notional"] != admission["notional"]
-    {
-        return Err(err("FINITE_FILL_EVIDENCE"));
-    }
-    model.verify_notional(price, quantity, &fill["gross_notional"])
 }
 
 fn verify_mark(
@@ -845,7 +845,7 @@ fn verify_mark(
     if equity.index != before_index + 1
         || after["execution_prefix"] != n
         || entry["source"] != "VALUATION"
-        || entry["provenance"]["upstream_cause"] != hash(&expected)
+        || entry["provenance"]["upstream_cause"] != step.input_fingerprint()
         || snapshot["valuation_version"] != n
         || snapshot["economic_version"] != *economic_version
         || snapshot["position_evidence"] != position
@@ -888,34 +888,6 @@ fn array(value: &Value) -> Result<&[Value], Error> {
         .ok_or_else(|| err("FINITE_ARRAY"))
 }
 
-fn text(value: &Value) -> Result<&str, Error> {
-    value
-        .as_str()
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| err("FINITE_TEXT"))
-}
-
-fn amount(value: &Value) -> Result<OnlyDecimal, Error> {
-    let text = text(value)?;
-    let (significand, exponent) = text.split_once('E').unwrap_or((text, "0"));
-    if text.len() > 64
-        || significand
-            .trim_start_matches('-')
-            .bytes()
-            .any(|byte| !byte.is_ascii_digit() && byte != b'.')
-        || !exponent
-            .parse::<i64>()
-            .is_ok_and(|n| (-64..64).contains(&n))
-    {
-        return Err(err("FINITE_AMOUNT"));
-    }
-    let amount: OnlyDecimal = boundary(text.parse())?;
-    if significand != text && amount.to_string() != text {
-        return Err(err("FINITE_AMOUNT"));
-    }
-    Ok(amount)
-}
-
 #[cfg(test)]
 #[path = "../../tests/finite_verification.rs"]
 mod verification_tests;
@@ -923,6 +895,7 @@ mod verification_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onlyalpha_domain::numeric::OnlyDecimal;
 
     #[test]
     fn finite_amount_accepts_exact_fee_records_at_eight_decimal_places() {

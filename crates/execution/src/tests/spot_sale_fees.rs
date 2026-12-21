@@ -383,6 +383,29 @@ fn confirmed_filled_after_exact_quote_spend_records_original_without_releasing_a
 }
 
 #[test]
+fn spot_finish_keeps_unvalued_portfolio_and_its_own_checkpoint() {
+    let (config, _) = configuration();
+    let binding = json!({
+        "configuration": hash(&config), "kernel_artifact": "a".repeat(64), "input_pin": "b".repeat(64)
+    });
+    let work = crate::WorkingState::new(config).unwrap();
+    let before = work.state().unwrap();
+    let completed = work.finish(&[], &binding, 0, 0).unwrap();
+    assert_eq!(completed.state(), &before);
+    assert_eq!(completed.account_checkpoint()["schema_version"], 5);
+    assert_eq!(completed.account_checkpoint()["state"], before["account"]);
+    assert_eq!(
+        completed.result()["final_positions"],
+        before["position"]["accounts"]
+    );
+    assert_eq!(
+        completed.result()["runtime_performance"]["reason"],
+        "SPOT_PORTFOLIO_VALUATION_UNAVAILABLE"
+    );
+    assert!(completed.equity_points().is_empty());
+}
+
+#[test]
 fn spot_configuration_rejects_store_and_checkpoint_only_admission_paths() {
     let (config, _) = configuration();
     let mut owner = Components::new(config.clone()).unwrap();

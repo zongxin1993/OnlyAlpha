@@ -23,3 +23,9 @@ Validation has one immutable artifact owner and an append-only publication-occur
 The canonical Qualification source inventory fully verifies manual evidence. A manual rejection is not a Research-result failure and does not invent a Research novelty facet. Reusing an existing BACKTEST admission requires its actual owning proofs and exact immutable Strategy; a repeated preparation does not invent a BACKTEST-to-BACKTEST promotion.
 
 This slice reuses the Rust backend and Trading Kernel, existing calculation SDK, PostgreSQL/immutable stores, Ant Design and ECharts. It introduces no alternative Backtest engine, numerical engine, environment or external service. The initial product scope remains the approved single-instrument BTCUSDT one-minute profile. Research product improvements and SIM/LIVE are outside this delivery.
+
+## Rust Backend 的手工策略准入
+
+一期 3.3 的入口为认证宿主的 [Research operator](../../src/admission/operator.rs)。手工双均线回调沿用原作者修订、精确参数构建和已安装 ELF。准备时用独立验证进程在实际窗口核对向量计算、事件推进、因果前缀和恢复，关闭下单能力。验证成功且原进程已回收后，同一 PostgreSQL 事务保留验证原件、首份策略表示、手工冻结、资格授予和准备结果。首次授予必须按 `manual-backtest/1` 重评。复用时独立核验首次授予和本次冻结。
+
+[迁移 0098](../../database/postgres/migrations/0098_manual_backtest_evidence.sql) 让已有事实的拥有者保存原件。资格决定与 Research 来源共用连续序号。重开手工验证、冻结和资格时须核对完整正文与原关联。运行确认单独消费原未来命令和预约身份。现货执行使用统一 Runtime、模拟券商和清单 V3 的两套组件，当前 Worker 仅交付内存候选。准备取消、原件重开及执行条件以[手工准备契约](../manual-backtest-strategy-validation.md)为准。

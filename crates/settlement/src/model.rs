@@ -174,7 +174,7 @@ impl Maturity {
 }
 /// Pure compiled-policy input. Producer authentication belongs to the owning Runtime adapter.
 pub fn compile(mut v: Value) -> Result<Instruction, Error> {
-    bounded(&v, 8192)?;
+    bounded(&v, CASH_INPUT_BYTES)?;
     if v["schema_version"] == 3 {
         return crate::spot::compile(v);
     }
@@ -362,23 +362,35 @@ pub fn resolve_schedule(
     }
     Ok(schedule)
 }
+pub(crate) const CASH_INPUT_BYTES: usize = 8192;
+pub(crate) const CHECKPOINT_BYTES: usize = 33_554_432;
+pub(crate) const CHECKPOINT_NODES: usize = 2_000_000;
+pub(crate) const MEMBER_LIMIT: usize = 4096;
+pub(crate) const STATE_BYTES: usize = 49_152;
+
 pub(crate) fn bounded(v: &Value, bytes: usize) -> Result<(), Error> {
-    let mut pending = vec![(v, 0u8)];
+    measure(v, bytes, 0).map(|_| ())
+}
+
+/// A checkpoint member starts two levels below the root. Count the original
+/// record itself, including containers, under the same limits as cold replay.
+pub(crate) fn measure(v: &Value, bytes: usize, depth: u8) -> Result<(usize, usize), Error> {
+    let mut pending = vec![(v, depth)];
     let mut nodes = 0usize;
     while let Some((v, depth)) = pending.pop() {
         nodes += 1;
-        if depth > 48 || nodes > 2000000 {
+        if depth > 48 || nodes > CHECKPOINT_NODES {
             return Err(err("SETTLEMENT_STRUCTURE_BOUND"));
         }
         match v {
             Value::Array(a) => {
-                if a.len() > 4096 {
+                if a.len() > MEMBER_LIMIT {
                     return Err(err("SETTLEMENT_ARRAY_BOUND"));
                 }
                 pending.extend(a.iter().map(|v| (v, depth + 1)));
             }
             Value::Object(o) => {
-                if o.len() > 4096 {
+                if o.len() > MEMBER_LIMIT {
                     return Err(err("SETTLEMENT_OBJECT_BOUND"));
                 }
                 pending.extend(o.values().map(|v| (v, depth + 1)));
@@ -386,10 +398,11 @@ pub(crate) fn bounded(v: &Value, bytes: usize) -> Result<(), Error> {
             _ => {}
         }
     }
-    if onlyalpha_json::compact_len(&v) > bytes {
+    let size = onlyalpha_json::compact_len(&v);
+    if size > bytes {
         return Err(err("SETTLEMENT_SIZE_BOUND"));
     }
-    Ok(())
+    Ok((size, nodes))
 }
 
 pub(crate) fn units(q: &Value, precision: u8) -> Result<u64, Error> {

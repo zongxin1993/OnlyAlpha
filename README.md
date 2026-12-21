@@ -2,7 +2,17 @@
 
 OnlyAlpha 是个人量化交易系统。本仓库面向后端研发，当前包含 Rust 基础库、市场与服务商插件、接口契约、示例及开发数据库配置。主线已移除旧前端工程和 `packages/` 目录，使用根目录的 Cargo 工作区组织 Rust 组件。
 
+[工程基本准则](docs/repository-product-architecture.md#工程基本准则)规定 Docker 只提供运行环境。后端以 Rust 编译的 `OnlyAlpha` 可执行文件发行，独立插件以 `.wasm` 二进制发行。资源监控由工程内部负责，监控和系统接口必须跨平台。
+
+开发期只保留当前接口与认证方式。替换时同步更新调用方、样例、测试和文档，移除旧入口及兼容路径。现货执行所需的声明、工件与原工作绑定见 [ADR 0117](docs/adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md)。
+
 Rust Backend 一期使用根 `src/`，可执行目标为 `OnlyAlpha`。当前可运行 CLI。后续按 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md) 接入面向 UI 的版本化 HTTP/OpenAPI，以及供 Agent 进行因子研究的 MCP。
+
+每轮分别执行 `python3 scripts/unit_tests.py`、`python3 scripts/api_tests.py` 和 `python3 scripts/mcp_tests.py`。全库单测只跑一次。目前 HTTP/OpenAPI 和 MCP 各自报告未就绪，执行 0 项并退出 3。故障及恢复回归按需从 `python3 scripts/issue_tests.py --list` 选择，发版与兼容性检查见 `python3 scripts/release_tests.py --list`。两份清单只读。
+
+局部调试可以按包运行 `python3 scripts/unit_tests.py --package onlyalpha-json`。Mac 上可直接运行 `python3 scripts/issue_tests.py --area worker-local --group control`。两者均可离线使用已有依赖，无需启动数据库或容器。更多选择见[日常开发](docs/testing.md#日常开发)。
+
+一期 Worker 在 [Linux ARM64](docs/adr/0159-linux-container-deployment-and-verification.md) 直接运行 `OnlyAlpha` 和 WASM 插件。Mac 可用现有 Docker 提供 Linux 环境。开发 Compose 仅提供数据库。实际可用范围见[部署](docs/deployment.md)和[测试规范](docs/testing.md)。
 
 - [工作区结构](docs/workspace_structure.md)
 - [仓库与产品架构](docs/repository-product-architecture.md)

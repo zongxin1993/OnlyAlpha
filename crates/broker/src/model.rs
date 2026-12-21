@@ -269,6 +269,10 @@ impl BrokerCommand {
     pub fn client(&self) -> &str {
         self.value["client"].as_str().expect("validated")
     }
+    /// 只比较已解码请求的完整标识。命令、订单、作用域和重交正文仍需分别核对。
+    pub fn same_request_id(&self, other: &Self) -> bool {
+        self.value["request"]["request_id"] == other.value["request"]["request_id"]
+    }
     pub fn submit_request(&self) -> Option<OnlyOrderRequest> {
         (self.operation == Operation::Submit).then(|| {
             OnlyOrderRequest::from_record(&self.value["request"]).expect("validated request")

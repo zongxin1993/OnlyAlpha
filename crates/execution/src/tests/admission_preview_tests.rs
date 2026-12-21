@@ -192,3 +192,28 @@ fn checkpoint5_and_independent_contexts_keep_their_own_cold_restore() {
     assert!(first.baseline.is_none());
     assert!(second.baseline.is_some());
 }
+
+#[test]
+fn next_open_store_rejection_preserves_the_exact_preview_baseline() {
+    let mut cash = config();
+    cash["schema_version"] = json!(2);
+    cash["account_checkpoint_version"] = json!(5);
+    let checkpoint = Components::new(cash.clone()).unwrap().checkpoint().unwrap();
+    let input = open(1, "BUY");
+    let mut preview = AdmissionPreview::default();
+    assert_eq!(preview.check(&cash, &checkpoint, &input), Ok(None));
+
+    let mut finite = cash.clone();
+    finite["schema_version"] = json!(5);
+    finite["account_checkpoint_version"] = json!(6);
+    finite["admission_limits"] = json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"});
+    assert_eq!(
+        preview.check(&finite, &checkpoint, &input).unwrap_err().0,
+        "EXECUTION_NEXT_OPEN_STORE_UNSUPPORTED"
+    );
+    let (original, baseline) = preview.baseline.as_ref().unwrap();
+    assert_eq!(original, &checkpoint);
+    assert_eq!(baseline.checkpoint().unwrap(), checkpoint);
+    assert_eq!(preview.check(&cash, &checkpoint, &input), Ok(None));
+    assert_eq!(preview.restores, 1);
+}

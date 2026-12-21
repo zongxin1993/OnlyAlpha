@@ -9,7 +9,8 @@ mod parse;
 mod record;
 pub use encode::{
     check_encoding_limits, compact_array, compact_bytes, compact_len, compact_text,
-    compact_without_root_member, encode, encode_record, encode_without_root_member, measure,
+    compact_without_root_member, encode, encode_record, encode_record_at, encode_string_map_at,
+    encode_without_root_member, measure,
 };
 pub use parse::{
     parse, parse_value, parse_value_with_work_limit, parse_with_work_limit, raw_object_fields,

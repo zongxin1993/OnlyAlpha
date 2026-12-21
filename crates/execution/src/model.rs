@@ -44,17 +44,24 @@ pub(crate) fn boundary<T, E: fmt::Display>(r: Result<T, E>) -> Result<T, Error> 
     r.map_err(|e| Error(e.to_string()))
 }
 pub fn digest(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|v| format!("{v:02x}"))
-        .collect()
+    digest_hex(&Sha256::digest(b))
+}
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for byte in bytes {
+        write!(result, "{byte:02x}").expect("write to string");
+    }
+    result
 }
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static HASHED_CANONICAL_WATCH: std::cell::RefCell<Option<(String,u64)>> = const { std::cell::RefCell::new(None) };
 }
 pub(crate) fn hash(v: &Value) -> String {
-    let canonical = onlyalpha_json::compact_bytes(v);
+    hash_canonical(&compact_bytes(v))
+}
+pub(crate) fn hash_canonical(canonical: &[u8]) -> String {
     #[cfg(test)]
     HASHED_CANONICAL_WATCH.with(|watch| {
         if let Some((expected, count)) = watch.borrow_mut().as_mut()
@@ -63,7 +70,7 @@ pub(crate) fn hash(v: &Value) -> String {
             *count += 1;
         }
     });
-    digest(&canonical)
+    digest(canonical)
 }
 pub(crate) fn row<'a>(v: &'a Value, fields: &[&str]) -> Result<&'a Map<String, Value>, Error> {
     let r = v.as_object().ok_or_else(|| err("EXECUTION_RECORD"))?;

@@ -460,11 +460,32 @@ pub(crate) fn compare(
     expected: &BTreeMap<String, Value>,
     precision: u8,
 ) -> Result<(Value, Vec<Value>), Error> {
+    if config["schema_version"] == 5 {
+        return Err(err("RECONCILIATION_FEE_HISTORY_UNAVAILABLE"));
+    }
+    compare_commands(
+        config,
+        account,
+        (&ledger["config"], &ledger["state"]),
+        expected,
+        precision,
+        array(&account["journal"])?,
+    )
+}
+
+pub(crate) fn compare_commands<'a>(
+    config: &Value,
+    account: &Value,
+    (ledger_config, ledger_state): (&Value, &Value),
+    expected: &BTreeMap<String, Value>,
+    precision: u8,
+    commands: impl IntoIterator<Item = &'a Value>,
+) -> Result<(Value, Vec<Value>), Error> {
     #[cfg(test)]
     FEE_COMPARISONS.with(|count| count.set(count.get() + 1));
     for (owner, keys) in [
         (
-            account,
+            &account["config"],
             vec![
                 "engine",
                 "runtime",
@@ -475,7 +496,7 @@ pub(crate) fn compare(
             ],
         ),
         (
-            ledger,
+            ledger_config,
             vec![
                 "engine",
                 "runtime",
@@ -487,19 +508,19 @@ pub(crate) fn compare(
         ),
     ] {
         for k in keys {
-            if owner["config"][k] != config[k] {
+            if owner[k] != config[k] {
                 return Err(err("RECONCILIATION_OWNER_SCOPE"));
             }
         }
     }
     if account["config"]["initial_cash"] != config["initial_cash"]
-        || ledger["config"]["account_initial_cash"] != config["initial_cash"]
-        || ledger["config"]["capitals"] != config["capitals"]
+        || ledger_config["account_initial_cash"] != config["initial_cash"]
+        || ledger_config["capitals"] != config["capitals"]
     {
         return Err(err("RECONCILIATION_CAPITAL_CONFIGURATION"));
     }
     let configured = object(&config["capitals"])?;
-    let ledgers = object(&ledger["state"]["ledgers"])?;
+    let ledgers = object(&ledger_state["ledgers"])?;
     if configured.is_empty()
         || configured.keys().collect::<Vec<_>>() != ledgers.keys().collect::<Vec<_>>()
     {
@@ -519,7 +540,7 @@ pub(crate) fn compare(
             return Err(err("RECONCILIATION_SNAPSHOT_SCOPE"));
         }
     }
-    if ledger["state"]["config"] != ledger["config"] {
+    if &ledger_state["config"] != ledger_config {
         return Err(err("RECONCILIATION_OWNER_CONFIGURATION"));
     }
 
@@ -542,7 +563,7 @@ pub(crate) fn compare(
             "account_difference":exact_record(&(&account_fees-&source_fees),precision),"ledger_difference":exact_record(&(&ledger_fees-&source_fees),precision)}}));
     }
     let mut account_entries = BTreeMap::<String, Vec<Value>>::new();
-    for command in array(&account["journal"])? {
+    for command in commands {
         if command["op"] == "TRADE" {
             let entry = fee_entry(&command["payload"])?;
             account_entries
@@ -564,7 +585,7 @@ pub(crate) fn compare(
                 .push(json!({"cluster":cluster,"entry":normalized}));
         }
     }
-    let trades = object(&ledger["state"]["trades"])?;
+    let trades = object(&ledger_state["trades"])?;
     let account_trades = object(&account["state"]["position_trades"])?;
     let union: BTreeSet<_> = expected
         .keys()

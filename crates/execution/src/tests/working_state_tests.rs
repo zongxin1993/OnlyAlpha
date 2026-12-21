@@ -173,7 +173,9 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
                 position_before_first_fill =
                     Some(owner.owners.position.checkpoint_record().unwrap().0);
             }
-            owner.apply(input).unwrap();
+            let step = owner.apply(input).unwrap();
+            assert_eq!(step.input_fingerprint(), hash(input));
+            assert_eq!(step.input(), input);
         }
         let mut inputs = inputs.to_vec();
         if !inputs.is_empty() {
@@ -188,7 +190,123 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
             owner.apply(&valuation).unwrap();
             inputs.push(valuation);
         }
+        let before = owner.state().unwrap();
+        let (ledger_config, ledger_state, ledger_digest) = owner.owners.ledger.checkpoint_state();
+        let (risk_state, risk_digest) = owner.owners.risk.checkpoint_state();
+        {
+            let (record, digest) = owner.owners.ledger.checkpoint_record().unwrap();
+            assert_eq!(&record["config"], ledger_config);
+            assert_eq!(record["state"], ledger_state);
+            assert_eq!(digest, ledger_digest);
+            let (record, digest) = owner.owners.risk.checkpoint_record().unwrap();
+            assert_eq!(record["state"], risk_state);
+            assert_eq!(digest, risk_digest);
+        }
+        let (original, fingerprint) = owner.owners.account.checkpoint_record().unwrap();
+        let retained =
+            (closed_cycles == 1).then(|| owner.owners.capture_owner_records().unwrap().0);
+        // 不保留强引用，验证独占时直接移交订单数组，共享原件时另存结果。
+        let (uncached, order_digest) = owner.owners.order.checkpoint_orders();
+        let (orders, expected_digest) = owner.owners.order.checkpoint_record().unwrap();
+        assert_eq!(uncached, orders["state"]["orders"]);
+        assert_eq!(order_digest, expected_digest);
+        let rows = orders["state"]["orders"].as_array().unwrap();
+        let old_buffer = (!rows.is_empty()).then(|| rows.as_ptr());
+        drop(orders);
+        let input_bytes = onlyalpha_json::compact_array(&inputs.iter().collect::<Vec<_>>());
         let completed = owner.finish(&inputs, &binding, 0, 9).unwrap();
+        if let Some(old) = old_buffer {
+            let current = completed.result()["orders"].as_array().unwrap();
+            assert_eq!(old == current.as_ptr(), retained.is_none());
+        }
+        assert_eq!(completed.state(), &before);
+        assert_eq!(completed.account_checkpoint(), original.as_ref());
+        assert_eq!(hash(completed.account_checkpoint()), fingerprint);
+        assert_eq!(completed.result()["source"]["inputs"], digest(&input_bytes));
+        let compare = |expected: &Value, points: &[Value], checkpoint: &Value| {
+            let mut independent = WorkingState::new(config.clone()).unwrap();
+            for input in &inputs {
+                independent.apply(input).unwrap();
+            }
+            independent
+                .matches_replay(
+                    &inputs.iter().collect::<Vec<_>>(),
+                    &binding,
+                    0,
+                    9,
+                    expected,
+                    points,
+                    Some(checkpoint),
+                )
+                .unwrap()
+        };
+        let points = completed.equity_points();
+        assert!(compare(completed.result(), points, &original));
+        if closed_cycles == 1 {
+            assert!(!compare(completed.result(), points, &Value::Null));
+            assert!(!compare(completed.result(), &points[1..], &original));
+            for path in [
+                "/facts/0/sequence",
+                "/facts/0/transaction",
+                "/facts/0/input",
+                "/trades/0/input",
+                "/execution/trade_count",
+                "/runtime_performance/timeline/0",
+                "/account_equity_timeline/0",
+            ] {
+                let mut changed = completed.result().clone();
+                let value = changed.pointer_mut(path).unwrap();
+                assert!(!value.is_null());
+                *value = Value::Null;
+                assert!(!compare(&changed, points, &original), "{path}");
+            }
+            let mut changed = completed.result().clone();
+            changed["facts"][0]["extra"] = Value::Null;
+            assert!(!compare(&changed, points, &original));
+            let mut changed = completed.result().clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .remove("account_equity_timeline");
+            changed["unrelated"] = Value::Null;
+            assert!(!compare(&changed, points, &original));
+        }
+        if let Some(records) = retained {
+            assert_eq!(records[0]["state"]["orders"], completed.result()["orders"]);
+            for (index, field) in [(1, "position"), (2, "account"), (3, "ledger"), (4, "risk")] {
+                assert_eq!(records[index]["state"], before[field]);
+            }
+            assert_eq!(records[5].as_ref(), &before["execution"]);
+        }
+        if closed_cycles == 1 {
+            let replay = |refs: &[&Value]| {
+                let mut other = WorkingState::new(config.clone()).unwrap();
+                for input in &inputs {
+                    other.apply(input).unwrap();
+                }
+                other.finish_with_input_refs(refs, &binding, 0, 9, None)
+            };
+            let mut refs = inputs.iter().collect::<Vec<_>>();
+            let borrowed = replay(&refs).unwrap();
+            assert_eq!(borrowed.state(), completed.state());
+            assert_eq!(borrowed.result(), completed.result());
+            assert_eq!(
+                borrowed.account_checkpoint(),
+                completed.account_checkpoint()
+            );
+            assert_eq!(borrowed.equity_points(), completed.equity_points());
+            let reject = |refs: &[&Value]| {
+                assert_eq!(replay(refs).err().unwrap().0, "MEMORY_COMPLETION_PREFIX");
+            };
+            reject(&refs[..refs.len() - 1]);
+            refs.swap(2, 3);
+            reject(&refs);
+            refs.swap(2, 3);
+            let mut changed = inputs[3].clone();
+            changed["payload"]["price"] = json!("12.01");
+            refs[3] = &changed;
+            reject(&refs);
+        }
         let verify = |result: &Value| {
             verify_finite_backtest_result(
                 result,
@@ -570,7 +688,11 @@ fn finite_result_rejects_resealed_trade_rounding_prefix() {
     let kernel = "a".repeat(64);
     let pin = "b".repeat(64);
     let binding = json!({"configuration":hash(&config),"kernel_artifact":kernel,"input_pin":pin});
+    let before = owner.state().unwrap();
     let completed = owner.finish(&inputs, &binding, 0, 4).unwrap();
+    assert_eq!(completed.state(), &before);
+    assert_eq!(completed.account_checkpoint()["schema_version"], 4);
+    assert_eq!(completed.account_checkpoint()["state"], before["account"]);
     let verify = |result: &Value, checkpoint: &Value| {
         verify_finite_backtest_result(result, checkpoint, &config, &kernel, &pin, 0, 4)
     };
@@ -633,6 +755,59 @@ fn finite_result_rejects_resealed_trade_rounding_prefix() {
 }
 
 #[test]
+fn working_book_tracks_applied_steps_and_rejects_poisoned_reads() {
+    let mut work = WorkingState::new(support::config()).unwrap();
+    let mut detached = work.position_order_view().unwrap();
+    detached["orders"] = Value::Null;
+    assert!(
+        work.position_order_book().unwrap()["orders"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    work.apply(&support::open(1, "BUY")).unwrap();
+    let book = work.position_order_book().unwrap();
+    assert_eq!(book["orders"].as_object().unwrap().len(), 1);
+    assert_eq!(book, &work.owners.position_order_data().unwrap());
+    assert!(std::ptr::eq(book, work.position_order_book().unwrap()));
+    assert!(work.apply(&support::open(1, "BUY")).is_err());
+    assert!(work.position_order_book().is_err());
+}
+
+#[test]
+fn cash_work_reuses_only_its_exact_settlement_prefix() {
+    use crate::components::SETTLEMENT_RESTORES;
+    let mut config = support::config();
+    config["schema_version"] = json!(2);
+    config["account_checkpoint_version"] = json!(5);
+    let mut work = WorkingState::new(config.clone()).unwrap();
+    work.apply(&support::open(1, "BUY")).unwrap();
+    work.apply(&support::stage(2, 1, "UNKNOWN")).unwrap();
+    work.apply(&support::fill(3, 1, "1", "10.00", "1.00"))
+        .unwrap();
+    let record = &work.owners.meta["settlement_authority"];
+    assert!(!record["instructions"].as_object().unwrap().is_empty());
+    let mut cold = Components::new(config).unwrap();
+    cold.meta = work.owners.meta.clone();
+    let expected = cold.settlement_owner().unwrap().checkpoint();
+    assert_eq!(&expected, record);
+    SETTLEMENT_RESTORES.with(|count| count.set(0));
+    for _ in 0..2 {
+        assert_eq!(
+            work.owners.settlement_owner().unwrap().checkpoint(),
+            expected
+        );
+    }
+    assert_eq!(SETTLEMENT_RESTORES.with(|count| count.get()), 0);
+    work.owners.config["generation"] = json!("b".repeat(64));
+    assert!(work.owners.settlement_owner().is_err());
+    work.owners.config = cold.config.clone();
+    Arc::make_mut(&mut work.owners.meta)["settlement_authority"]["orders"] = json!({});
+    assert!(work.owners.settlement_owner().is_err());
+    assert_eq!(SETTLEMENT_RESTORES.with(|count| count.get()), 2);
+}
+
+#[test]
 fn exclusive_admission_does_not_fork_all_owners_and_normal_rejection_is_atomic() {
     let mut owner = WorkingState::new(support::config()).unwrap();
     DATA_FORKS.with(|n| n.set(0));
@@ -647,12 +822,14 @@ fn exclusive_admission_does_not_fork_all_owners_and_normal_rejection_is_atomic()
     config["capitals"]["cluster"] = json!("1.00");
     let mut owner = WorkingState::new(config).unwrap();
     let before = owner.state().unwrap();
+    let book = owner.position_order_view().unwrap();
     DATA_FORKS.with(|n| n.set(0));
     assert_eq!(
         owner.apply(&support::open(1, "BUY")).unwrap_err().0,
         "EXECUTION_RISK_DENIED"
     );
     assert_eq!(owner.state().unwrap(), before);
+    assert_eq!(owner.position_order_book().unwrap(), &book);
     assert_eq!(owner.sequence(), 0);
     assert_eq!(DATA_FORKS.with(|n| n.get()), 0);
 }

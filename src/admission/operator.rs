@@ -8,7 +8,7 @@ use crate::{
     factor_build::{BuildError, FactorBuildService, FactorParameter},
     factor_confirmation::{FactorConfirmationError, FactorConfirmationService},
     research_novelty::{Decision, NoveltyAuthority},
-    runtime_generation::RuntimeGenerations,
+    runtime_generation::{RuntimeGenerations, diagnostic},
     storage::{AuthoritySession, ControlWriter, PostgresSettings},
 };
 
@@ -16,6 +16,44 @@ use super::{
     AdmissionError, AdmissionObservation, AdmissionService, AuthenticatedSubject,
     BacktestPreparationObservation, CommandId, ResearchRequest, RunCommandKind,
 };
+
+pub struct OperatorRequest {
+    pub id: String,
+    pub op: String,
+    pub body: Value,
+}
+
+impl OperatorRequest {
+    pub const FRAME_LIMIT: usize = 1024 * 1024;
+    pub fn decode(mut frame: Vec<u8>) -> Result<Self, &'static str> {
+        const INVALID: &str = "Research operator 请求帧无效。";
+        if frame.pop() != Some(b'\n') || frame.len() > Self::FRAME_LIMIT {
+            return Err(INVALID);
+        }
+        let value = onlyalpha_json::parse_record(&frame, Self::FRAME_LIMIT).map_err(|_| INVALID)?;
+        let id = value["request_id"].as_str().ok_or(INVALID)?;
+        let op = value["op"].as_str().ok_or(INVALID)?;
+        if value.as_object().is_none_or(|object| object.len() != 3)
+            || value["body"].as_object().is_none()
+            || !valid_token(id)
+            || !valid_token(op)
+        {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            op: op.to_owned(),
+            body: value["body"].clone(),
+        })
+    }
+}
+
+fn valid_token(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
 
 pub struct AdmissionOperator {
     subject: AuthenticatedSubject,
@@ -60,13 +98,20 @@ impl AdmissionOperator {
             "issue_research_novelty"
                 | "prepare_research"
                 | "admit_research"
+                | "cancel_research" | "cancel_backtest" | "advance_backtest_preparation" | "cancel_backtest_preparation" | "admit_backtest"
                 | "release_research"
                 | "save_private_strategy_draft"
                 | "publish_private_strategy_revision"
                 | "describe_private_strategy_callback"
                 | "build_factor"
+        ) || diagnostic::ENABLED && matches!(
+            operation,
+            "prepare_backtest" | "register_data_source" | "publish_data_source"
+                | "disable_data_source" | "import_frozen_bars" | "query_history"
         ) {
             self.write_ready.map_err(admission_error)?;
+            diagnostic::business(self.settings.semantic_store(),self.subject.id())
+                .map_err(|error|admission_error(error.into()))?;
         }
         match operation {
             "register_data_source" | "publish_data_source" | "disable_data_source" => {
@@ -120,6 +165,14 @@ impl AdmissionOperator {
                 }
                 .map_err(admission_error)
             }
+            "cancel_research" | "cancel_backtest" => {
+                let kind=if operation=="cancel_backtest" {RunCommandKind::Backtest} else {RunCommandKind::Research};
+                let original = cancellation_command(body).map_err(admission_error)?;
+                self.service.with_writer(async |session| {
+                    crate::storage::attempt::request_cancel(session,&self.subject,&original,kind).await?;
+                    Ok(json!({"command_id":original.as_str(),"cancellation_recorded":true}))
+                }).await.map_err(admission_error)
+            }
             "observe_run" => self.observe_run(body).await.map_err(admission_error),
             "describe_private_strategy_callback" => {
                 exact_fields(body, &[]).map_err(admission_error)?;
@@ -128,6 +181,7 @@ impl AdmissionOperator {
             "save_private_strategy_draft" | "publish_private_strategy_revision"
             | "observe_private_strategy_revision" => self.service
                 .strategy_operation(&self.subject, operation, body).await.map_err(admission_error),
+            "advance_backtest_preparation" | "read_backtest_preparation" | "admit_backtest" | "cancel_backtest_preparation" => self.service.backtest_operation(&self.subject,operation,body).await.map_err(admission_error),
             "prepare_backtest" | "observe_backtest_preparation" => {
                 exact_fields(body, &["preparation_command_id", "input"])
                     .map_err(admission_error)?;
@@ -193,12 +247,15 @@ impl AdmissionOperator {
         let first=recorded.bars.first().ok_or(AdmissionError::MissingEvidence)?;
         let minutes=first.bar_type().semantic().stride_minutes().map_err(|_|AdmissionError::Invalid)?;
         let runtime=RuntimeGenerations::open(&self.root,self.settings.semantic_store())?;
-        let result=runtime.validate_backtest_bars(
+        let (release, result)=runtime.validate_backtest_bars(
             input["release_manifest_fingerprint"].as_str().ok_or(AdmissionError::Invalid)?,
             source["instrument_id"].as_str().ok_or(AdmissionError::Invalid)?,
             u16::try_from(minutes).map_err(|_|AdmissionError::Invalid)?,
             source["start_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
             source["end_ns"].as_i64().ok_or(AdmissionError::Invalid)?, &recorded.bars)?;
+        observer.observe(async |tx| {
+            crate::runtime_generation::require_issued(tx,&release).await.map_err(AdmissionError::from)
+        }).await?;
         Ok(json!({"release_manifest_fingerprint":input["release_manifest_fingerprint"],
             "market_data_revision_fingerprint":source["market_data_revision_fingerprint"],
             "acquisition_id":recorded.evidence["acquisition_id"],"seal_id":recorded.evidence["catalog"]["seal"]["seal_id"],
@@ -215,9 +272,17 @@ impl AdmissionOperator {
         let namespace = self.settings.semantic_store();
         if issue {
             let subject = self.service.resolve_novelty(&self.subject, request).await?;
-            let owner = NoveltyAuthority::open(&self.root, namespace)?;
+            let owner = NoveltyAuthority::open_history(&self.root, namespace)?;
             self.service
-                .with_writer(async |session| Ok(owner.issue(session, command, &subject).await?))
+                .with_writer(async |session| {
+                    if diagnostic::ENABLED {
+                        let generation = request.generation()?;
+                        session.observe(async |authority| {
+                            crate::storage::attempt::check_scope(authority, generation).await
+                        }).await?;
+                    }
+                    Ok(owner.issue(session, command, &subject).await?)
+                })
                 .await
         } else {
             let subject = self
@@ -359,7 +424,12 @@ fn decision_response(decision: Decision) -> Value {
     })
 }
 
-fn admission_error(error: AdmissionError) -> Value {
+pub(crate) fn cancellation_command(body: &Value) -> Result<CommandId, AdmissionError> {
+    exact_fields(body, &["command_id"])?;
+    command(&body["command_id"])
+}
+
+pub(crate) fn admission_error(error: AdmissionError) -> Value {
     let code = match error {
         AdmissionError::Invalid => "INVALID",
         AdmissionError::Configuration(_) => "CONFIGURATION",

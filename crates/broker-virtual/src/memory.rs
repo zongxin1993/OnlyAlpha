@@ -13,6 +13,21 @@ use onlyalpha_domain::{
     value::{OnlyMoney, OnlyPrice},
 };
 use serde_json::{Value, json};
+
+pub(super) fn charged_source_bytes(
+    used: usize,
+    record: &Value,
+    next_open: bool,
+) -> Result<usize, Error> {
+    let next = used
+        .checked_add(onlyalpha_json::compact_len(record))
+        .ok_or_else(|| err("VIRTUAL_SOURCE_OVERFLOW"))?;
+    if !next_open && next > 128 << 20 {
+        return Err(err("VIRTUAL_MEMORY_BUDGET"));
+    }
+    Ok(next)
+}
+
 struct Source {
     venue: VirtualBroker,
     timeline: SourceTimeline,
@@ -111,11 +126,11 @@ impl Source {
             return Err(err("VIRTUAL_MEMORY_FAILED"));
         }
         self.healthy = false;
-        let bytes = self
-            .bytes
-            .checked_add(onlyalpha_json::compact_len(&input))
-            .filter(|n| *n <= 128 * 1024 * 1024)
-            .ok_or_else(|| err("VIRTUAL_MEMORY_BUDGET"))?;
+        let next_open = self.venue.config.next_open.is_some();
+        let bytes = charged_source_bytes(self.bytes, &input, next_open)?;
+        self.trace
+            .try_reserve(1)
+            .map_err(|_| err("VIRTUAL_SOURCE_ALLOCATION"))?;
         let previous = self.timeline.head().to_owned();
         let sequence = self
             .timeline
@@ -196,10 +211,7 @@ impl Source {
                 original
             }),
         };
-        let bytes = bytes
-            .checked_add(onlyalpha_json::compact_len(&trace.record()))
-            .filter(|n| *n <= 128 * 1024 * 1024)
-            .ok_or_else(|| err("VIRTUAL_MEMORY_BUDGET"))?;
+        let bytes = charged_source_bytes(bytes, &trace.record(), next_open)?;
         self.timeline.accept_step(
             SourceStep {
                 sequence,
@@ -321,6 +333,46 @@ impl CompletedMemoryVenue {
             self.trace.iter().map(SourceTrace::record),
             self.application_order.as_ref(),
         )
+    }
+
+    /// 按版本 3 的规范字段顺序输出，不把所有来源步骤聚合成一个 JSON 值。
+    pub fn write_spot_source_trace(&self, out: impl std::io::Write) -> std::io::Result<()> {
+        let head = self.protocol()["head"]
+            .as_str()
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        onlyalpha_broker::source_recovery::write_spot_source_trace(
+            out,
+            &self.binding,
+            &self.source,
+            self.trace.iter().map(SourceTrace::record),
+            self.application_order.as_ref(),
+            head,
+        )
+    }
+
+    /// 与独立保留的原件逐字段比对，步骤按原序逐条读取。
+    pub fn matches_spot_source(&self, source: &Value) -> bool {
+        source
+            .as_object()
+            .is_some_and(|fields| fields.len() == 6 && fields.contains_key("application_order"))
+            && source["schema_version"] == 3
+            && source["binding"] == self.binding
+            && source["head"] == self.source
+            && source["protocol_head"] == self.protocol()["head"]
+            && source["application_order"]
+                == self
+                    .application_order
+                    .as_ref()
+                    .map_or(Value::Null, FiniteApplicationOrder::record)
+            && source["steps"].as_array().is_some_and(|rows| {
+                !rows.is_empty()
+                    && rows.len() == self.trace.len()
+                    && self
+                        .trace
+                        .iter()
+                        .zip(rows)
+                        .all(|(step, row)| step.record() == *row)
+            })
     }
 
     /// Retain the original spot venue trace together with the same completed protocol head.
@@ -465,6 +517,10 @@ impl MemoryVirtualActor {
     }
     pub fn source_sequence(&self) -> u64 {
         self.source.timeline.sequence()
+    }
+    #[cfg(test)]
+    pub(super) fn source_bytes_for_test(&self) -> usize {
+        self.source.bytes
     }
     pub fn acknowledge(
         &mut self,

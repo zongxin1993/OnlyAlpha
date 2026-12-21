@@ -1,6 +1,25 @@
 use crate::model::*;
 use bigdecimal::Zero;
+use onlyalpha_domain::execution_history::{CommandJournal, ExecutionHistory, TradeRelationMatch};
 use serde_json::{Value, json};
+use std::{borrow::Cow, collections::BTreeMap};
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ADMISSION_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn admission_command_size(command: &Value) -> usize {
+    #[cfg(test)]
+    ADMISSION_MEASUREMENTS.with(|count| count.set(count.get() + 1));
+    onlyalpha_json::compact_len(command)
+}
+
+fn next_economic_version(value: u64) -> Result<u64, Error> {
+    value
+        .checked_add(1)
+        .ok_or_else(|| err("ACCOUNT_ECONOMIC_VERSION_OVERFLOW"))
+}
 
 pub(crate) fn command_aliases(command: &Value) -> Result<Vec<SemanticKey>, Error> {
     let p = &command["payload"];
@@ -50,6 +69,8 @@ pub struct Manager {
     pub(crate) precision: u8,
     pub(crate) state: State,
     pub(crate) checkpoint_version: u8,
+    pub(crate) position_prefix: Option<onlyalpha_position::PositionPrefix>,
+    matched_trades: TradeRelationMatch,
     // Rebuildable canonical byte count; neither state nor source authority.
     pub(crate) journal_bytes: usize,
     // Pure canonical encoding of this immutable state, never a source proof.
@@ -61,6 +82,9 @@ impl Manager {
         Self::configured(config, 4)
     }
     fn configured(mut config: Value, checkpoint_version: u8) -> Result<Self, Error> {
+        if checkpoint_version == 6 && config["schema_version"] != 2 {
+            return Err(err("ACCOUNT_FINITE_CASH_CONFIG"));
+        }
         if config["schema_version"] == 3 && checkpoint_version != 5 {
             return Err(err("ACCOUNT_PERPETUAL_CHECKPOINT_FORMAT"));
         }
@@ -81,11 +105,16 @@ impl Manager {
             State::new(cash)
         };
         state.perpetual = config["account_type"] == "LINEAR_PERPETUAL";
+        if checkpoint_version == 6 {
+            state.journal = CommandJournal::Segmented(ExecutionHistory::new("ACCOUNT", &config));
+        }
         Ok(Self {
             config,
             precision: p,
             state,
             checkpoint_version,
+            position_prefix: None,
+            matched_trades: TradeRelationMatch::default(),
             journal_bytes: 0,
             checkpoint_cache: std::sync::OnceLock::new(),
         })
@@ -93,6 +122,11 @@ impl Manager {
     /// Explicit bounded self-contained dictionary format. Existing `new` stays schema4.
     pub fn new_checkpoint5(config: Value) -> Result<Self, Error> {
         Self::configured(config, 5)
+    }
+    /// 仅接受绑定 Position 配置的有限现金账户，恢复时不会按原件自报版本切换。
+    pub fn new_checkpoint6(config: Value) -> Result<Self, Error> {
+        crate::finite::check_item(&config)?;
+        Self::configured(config, 6)
     }
     pub(crate) fn fresh(&self) -> Result<Self, Error> {
         Self::configured(self.config.clone(), self.checkpoint_version)
@@ -136,10 +170,7 @@ impl Manager {
         snapshot
     }
     pub fn reservation(&self, id: &str) -> Option<Value> {
-        self.state
-            .reservations
-            .get(id)
-            .map(|r| r.record(self.precision))
+        self.state.reservation(id).map(|r| r.record(self.precision))
     }
     /// Original accepted valuation intents in journal order. This borrowed data
     /// query neither encodes a checkpoint nor supplies a source or Ready proof.
@@ -150,8 +181,28 @@ impl Manager {
             .filter(|command| command["op"] == "VALUATION")
             .map(|command| &command["payload"]["intent"])
     }
+    fn position_trades(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.state
+            .position_trades
+            .iter()
+            .map(|(id, row)| (id.as_str(), row))
+    }
+    fn trade_lineage(&self) -> BTreeMap<&str, &Value> {
+        self.position_trades().collect()
+    }
     pub fn state(&self) -> Value {
-        let mut state = json!({"schema_version":1,"snapshot":self.snapshot(),"reservations":self.state.reservations.iter().map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<std::collections::BTreeMap<_,_>>(),"margin":self.state.margin,"margin_owner":self.state.margin_owner,"position_trades":self.state.position_trades,"receipts":self.state.receipts,"semantic":self.state.semantic.iter().map(|(key, fingerprint)| (semantic_key_text(key), fingerprint)).collect::<std::collections::BTreeMap<_,_>>(),"broker":self.state.broker,"broker_sequence":self.state.broker_sequence,"differences":self.state.differences});
+        let mut state = json!({
+            "schema_version":1, "snapshot":self.snapshot(),
+            "reservations":self.state.reservations.iter().chain(self.state.terminal_reservations.iter())
+                .map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<BTreeMap<_,_>>(),
+            "receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<BTreeMap<_,_>>(),
+            "margin":self.state.margin, "margin_owner":self.state.margin_owner,
+            "position_trades":self.trade_lineage(),
+            "semantic":self.state.semantic.iter().map(|(key, fingerprint)| (semantic_key_text(key), fingerprint)).collect::<BTreeMap<_,_>>(),
+            "broker":self.state.broker, "broker_sequence":self.state.broker_sequence,
+            "differences":self.state.differences
+        });
+        state["receipts"] = self.state.receipts.record();
         if let Some(balances) = &self.state.spot {
             state["spot_reservations"] = balances.reservations_record();
         }
@@ -176,11 +227,17 @@ impl Manager {
         command["payload"]["kind"] = json!("FUNDING");
         command["payload"]["instrument"] = flow["instrument"].clone();
         // 已保留的同一原命令先走原幂等路径，不以未来成交改写旧 Funding。
-        if let Some(original) = self.state.journal.iter().find(|c| {
-            c["op"] == "ECONOMIC"
-                && c["payload"]["kind"] == "FUNDING"
-                && c["payload"]["cashflow"] == flow["cashflow"]
-        }) {
+        let original = self
+            .state
+            .journal
+            .iter()
+            .find(|c| {
+                c["op"] == "ECONOMIC"
+                    && c["payload"]["kind"] == "FUNDING"
+                    && c["payload"]["cashflow"] == flow["cashflow"]
+            })
+            .cloned();
+        if let Some(original) = original {
             let mut retained = original.as_ref().clone();
             retained["command_id"] = command["command_id"].clone();
             if retained != command {
@@ -193,9 +250,8 @@ impl Manager {
                 && c["payload"]["instrument"] == flow["instrument"]
                 && c["payload"]["trade"]
                     .as_str()
-                    .is_none_or(|id| !self.state.position_trades.contains_key(id))
-        }) || effect.account_lineage()
-            != hash(&serde_json::to_value(&self.state.position_trades)?)
+                    .is_none_or(|id| self.state.position_trades.get(id).is_none())
+        }) || effect.account_lineage() != hash(&serde_json::to_value(self.trade_lineage())?)
         {
             return Err(err("ACCOUNT_FUNDING_SOURCE_RELATION"));
         }
@@ -247,9 +303,15 @@ impl Manager {
         if input["op"] != "VALUATION" {
             return Err(err("ACCOUNT_VALUATION_OP"));
         }
+        if (self.checkpoint_version == 6) != effect.position_prefix().is_some() {
+            return Err(err("ACCOUNT_VALUATION_FORMAT"));
+        }
+        if self.checkpoint_version == 6 {
+            return self.apply_command(input, Some(effect));
+        }
         let mut command = input.clone();
         command["payload"] = effect.replay_input();
-        self.apply_inner(&command)
+        self.apply_command(&command, Some(effect))
     }
     pub fn apply_margin(
         &mut self,
@@ -268,7 +330,9 @@ impl Manager {
         &self,
         input: &Value,
     ) -> Result<(Value, String, num_bigint::BigInt, String), Error> {
-        if onlyalpha_json::compact_len(&input)
+        if self.checkpoint_version == 6 {
+            crate::finite::check_item(input)?;
+        } else if onlyalpha_json::compact_len(input)
             > if input["op"] == "VALUATION" {
                 32 * 1024 * 1024
             } else {
@@ -277,8 +341,14 @@ impl Manager {
         {
             return Err(err("ACCOUNT_COMMAND_BOUND"));
         }
+        self.normalize_command(Cow::Borrowed(input))
+    }
+    fn normalize_command(
+        &self,
+        mut command: Cow<'_, Value>,
+    ) -> Result<(Value, String, num_bigint::BigInt, String), Error> {
         let r = row(
-            input,
+            &command,
             &[
                 "engine",
                 "runtime",
@@ -300,28 +370,41 @@ impl Manager {
         let cid = id(&r["command_id"])?;
         fingerprint(&r["cause"])?;
         let t = time(&r["time"])?;
-        let op = text(&r["op"])?;
+        let op = text(&r["op"])?.to_owned();
         if self.state.spot.is_some() != op.starts_with("SPOT_") {
             return Err(err("ACCOUNT_SPOT_PROFILE"));
         }
         if op == "TRADE" && self.state.perpetual != r["payload"].get("trade_evidence").is_some() {
             return Err(err("ACCOUNT_TRADE_EVIDENCE_PROFILE"));
         }
-        let mut command = input.clone();
-        command["payload"] = normalize_payload(op, &r["payload"], self.precision)?;
-        Ok((command, cid, t, op.to_owned()))
-    }
-    fn require_admission_capacity(&self, command: &Value) -> Result<(), Error> {
-        if self.state.journal.len() >= MAX_COMMANDS
-            || self
-                .state
-                .journal
-                .iter()
-                .map(|v| onlyalpha_json::compact_len(v))
-                .sum::<usize>()
-                + onlyalpha_json::compact_len(&command)
-                > 4 * 1024 * 1024
+        if self.checkpoint_version == 6 && op == "VALUATION" {
+            row(&r["payload"], &["position_ref", "intent"])?;
+        } else {
+            let payload = normalize_payload(&op, &r["payload"], self.precision)?;
+            command.to_mut()["payload"] = payload;
+        }
+        if self.checkpoint_version == 6
+            && op == "TRADE"
+            && command["payload"]["terminal_fill"] != true
         {
+            return Err(err("ACCOUNT_FINITE_WHOLE_FILL_REQUIRED"));
+        }
+        Ok((command.into_owned(), cid, t, op))
+    }
+    fn require_admission_capacity(&self, command_bytes: usize) -> Result<(), Error> {
+        let count = self.state.journal.len();
+        if self.checkpoint_version == 6 {
+            return self.check_finite_append(command_bytes);
+        }
+        if count >= MAX_COMMANDS {
+            return Err(err("ACCOUNT_JOURNAL_BOUND"));
+        }
+        // Checkpoint expansion includes commas. Admission sums commands only.
+        let net_bytes = self
+            .journal_bytes
+            .checked_sub(count.saturating_sub(1))
+            .and_then(|size| size.checked_add(command_bytes));
+        if net_bytes.is_none_or(|size| size > 4 * 1024 * 1024) {
             return Err(err("ACCOUNT_JOURNAL_BOUND"));
         }
         Ok(())
@@ -330,17 +413,43 @@ impl Manager {
     /// Uses the same command checks, normalization and journal limit as apply.
     pub fn check_new_reservation_capacity(&self, input: &Value) -> Result<(), Error> {
         let (command, cid, _, op) = self.checked_command(input)?;
-        if op != "RESERVE" || self.state.receipts.contains_key(&cid) {
+        if op != "RESERVE" || self.state.receipts.get(&cid).is_some() {
             return Err(err("ACCOUNT_NEW_RESERVATION_REQUIRED"));
         }
-        self.require_admission_capacity(&command)
+        self.require_admission_capacity(admission_command_size(&command))
     }
     pub(crate) fn apply_inner(&mut self, input: &Value) -> Result<Outcome, Error> {
+        self.apply_command(input, None)
+    }
+    fn apply_command(
+        &mut self,
+        input: &Value,
+        valuation: Option<&onlyalpha_position::ValuationEffect>,
+    ) -> Result<Outcome, Error> {
         #[cfg(test)]
         crate::recovery::ACCOUNT_COMMAND_REPLAYS.with(|count| count.set(count.get() + 1));
-        let (command, cid, t, operation) = self.checked_command(input)?;
+        let (checked, encoded) = if self.checkpoint_version == 6 && input["op"] == "VALUATION" {
+            let mut command = Cow::Borrowed(input);
+            if let Some(effect) = valuation
+                && input.get("payload") != Some(effect.replay_input_ref())
+            {
+                // 即使调用方的占位内容会被替换，原命令也必须满足单件预算。
+                crate::finite::check_item(input)?;
+                command.to_mut()["payload"] = effect.replay_input();
+            }
+            // 只有这类命令的规范化不改写任何字段，受限编码即为回执原文。
+            let encoded = crate::finite::encode_item(&command)?;
+            (self.normalize_command(command)?, encoded)
+        } else {
+            let checked = self.checked_command(input)?;
+            let encoded = onlyalpha_json::compact_bytes(&checked.0);
+            (checked, encoded)
+        };
+        let (command, cid, t, operation) = checked;
         let op = operation.as_str();
-        let encoded = onlyalpha_json::compact_bytes(&command);
+        if self.checkpoint_version == 6 && encoded.len() > crate::finite::MAX_COMMAND {
+            return Err(err("ACCOUNT_TECHNICAL_COMMAND_BYTES"));
+        }
         let h = digest(&encoded);
         if let Some(old) = self.state.receipts.get(&cid) {
             return Ok(outcome(if old == &h {
@@ -351,8 +460,8 @@ impl Manager {
         }
         let admission = matches!(op, "RESERVE" | "CASH_CHANGE" | "SPOT_RESERVE")
             || (op == "MARGIN" && command["payload"]["command"]["action"] == "RESERVE");
-        if admission {
-            self.require_admission_capacity(&command)?;
+        if admission || self.checkpoint_version == 6 {
+            self.require_admission_capacity(encoded.len())?;
         }
         let p = &command["payload"];
         let aliases = command_aliases(&command)?;
@@ -370,6 +479,8 @@ impl Manager {
             precision: self.precision,
             state: self.state.clone(),
             checkpoint_version: self.checkpoint_version,
+            position_prefix: self.position_prefix.clone(),
+            matched_trades: self.matched_trades.clone(),
             journal_bytes: self.journal_bytes,
             checkpoint_cache: std::sync::OnceLock::new(),
         };
@@ -390,16 +501,20 @@ impl Manager {
                     ));
                 }
             }
-            candidate.transition(op, p, &t)?
+            candidate.transition(op, p, &t, valuation)?
         };
         if op == "TRADE" && status == Status::Applied {
             candidate
                 .state
                 .position_trades
-                .insert(id(&p["trade"])?, position_trade_record(&command));
+                .bind(id(&p["trade"])?, position_trade_record(&command))?;
         }
         if status != Status::Duplicate {
-            candidate.state.sequence += 1;
+            candidate.state.sequence = candidate
+                .state
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| err("ACCOUNT_SEQUENCE_OVERFLOW"))?;
             candidate.state.now = Some(
                 candidate
                     .state
@@ -408,16 +523,20 @@ impl Manager {
                     .map_or(t.clone(), |old| old.max(&t).clone()),
             );
         }
-        candidate.state.receipts.insert(cid, h);
+        candidate.state.receipts.bind(cid, h)?;
         for a in aliases {
-            candidate.state.semantic.insert(a, sh.clone());
+            candidate.state.semantic.bind(a, sh.clone())?;
         }
         candidate.journal_bytes = candidate
             .journal_bytes
             .checked_add(encoded.len())
             .and_then(|size| size.checked_add(usize::from(!candidate.state.journal.is_empty())))
             .ok_or_else(|| err("ACCOUNT_CHECKPOINT_BOUND"))?;
-        candidate.state.journal.push(std::sync::Arc::new(command));
+        candidate.state.journal.try_push(
+            std::sync::Arc::new(command),
+            None,
+            candidate.state.sequence,
+        )?;
         let perpetual = candidate.config["account_type"] == "LINEAR_PERPETUAL";
         if perpetual {
             if candidate.state.available() < Decimal::zero()
@@ -437,7 +556,16 @@ impl Manager {
                 candidate.journal_bytes,
             )?;
         }
-        if admission {
+        if candidate.checkpoint_version == 6 {
+            // 这两类命令已校验预留编号且不改写原编号。卖出成交没有现金预留。
+            if status == Status::Applied
+                && matches!(op, "RELEASE" | "TRADE")
+                && let Some(id) = input["payload"]["reservation"].as_str()
+            {
+                candidate.state.archive_terminal_reservation(id)?;
+            }
+            candidate.check_finite_indexes()?;
+        } else if admission {
             candidate.state.validate_admission()?;
             if candidate.checkpoint()?.0.len() > MAX_CHECKPOINT {
                 return Err(err("ACCOUNT_CHECKPOINT_BOUND"));
@@ -445,22 +573,28 @@ impl Manager {
         }
 
         let fact = if status == Status::Applied {
-            Some(
-                json!({"schema_version":1,"sequence":candidate.state.sequence,"cause":input["cause"],"op":op,"snapshot":candidate.snapshot()}),
-            )
+            let mut fact = json!({"schema_version":1,"sequence":candidate.state.sequence,"cause":input["cause"],"op":op});
+            fact["snapshot"] = candidate.snapshot();
+            Some(fact)
         } else {
             None
         };
         *self = candidate;
         Ok(Outcome { status, fact })
     }
-    fn transition(&mut self, op: &str, p: &Value, t: &num_bigint::BigInt) -> Result<Status, Error> {
+    fn transition(
+        &mut self,
+        op: &str,
+        p: &Value,
+        t: &num_bigint::BigInt,
+        valuation: Option<&onlyalpha_position::ValuationEffect>,
+    ) -> Result<Status, Error> {
         if op != "TRADE" && op != "BROKER" && self.state.now.as_ref().is_some_and(|old| t < old) {
             return Err(err("ACCOUNT_TIME_REGRESSION"));
         }
         if let Some(spot) = &mut self.state.spot {
             spot.apply(op, p)?;
-            self.state.economic_version += 1;
+            self.state.economic_version = next_economic_version(self.state.economic_version)?;
             return Ok(Status::Applied);
         }
         match op {
@@ -482,7 +616,7 @@ impl Manager {
                     }
                     _ => return Err(err("ACCOUNT_CASH_CHANGE_KIND")),
                 }
-                self.state.economic_version += 1;
+                self.state.economic_version = next_economic_version(self.state.economic_version)?;
             }
             "ECONOMIC" => {
                 let amount = money(&p["amount"], self.precision)?;
@@ -492,7 +626,7 @@ impl Manager {
                     _ => return Err(err("ACCOUNT_ECONOMIC_KIND")),
                 }
                 self.state.cash += amount;
-                self.state.economic_version += 1;
+                self.state.economic_version = next_economic_version(self.state.economic_version)?;
             }
             "SETTLE" => {
                 let source = text(&p["source_trade"])?;
@@ -506,12 +640,34 @@ impl Manager {
                     return Err(err("ACCOUNT_SETTLEMENT_AMOUNT"));
                 }
                 *left -= amount;
-                self.state.economic_version += 1;
+                self.state.economic_version = next_economic_version(self.state.economic_version)?;
             }
             "VALUATION" => {
-                let effect = onlyalpha_position::ValuationEffect::rederive(p)
-                    .map_err(|e| err(&e.to_string()))?;
-                let result = effect.record();
+                let restored;
+                let result = if self.checkpoint_version == 6 {
+                    let effect =
+                        valuation.ok_or_else(|| err("ACCOUNT_VALUATION_PRODUCER_REQUIRED"))?;
+                    let prefix = effect
+                        .position_prefix()
+                        .ok_or_else(|| err("ACCOUNT_VALUATION_FORMAT"))?;
+                    if self
+                        .position_prefix
+                        .as_ref()
+                        .is_some_and(|old| !prefix.continues(old))
+                    {
+                        return Err(err("ACCOUNT_POSITION_PREFIX_CONFLICT"));
+                    }
+                    let fields = effect
+                        .finite_valuation_for(&self.state.position_trades, &mut self.matched_trades)
+                        .ok_or_else(|| err("ACCOUNT_VALUATION_SOURCE_RELATION"))?;
+                    self.position_prefix = Some(prefix.clone());
+                    fields
+                } else {
+                    restored = onlyalpha_position::ValuationEffect::rederive(p)
+                        .map_err(|e| err(&e.to_string()))?
+                        .record();
+                    &restored
+                };
                 let intent = &result["intent"];
                 for f in [
                     "engine",
@@ -526,7 +682,8 @@ impl Manager {
                     }
                 }
                 if result["configuration"] != self.config["position_configuration"]
-                    || result["trades"] != serde_json::to_value(&self.state.position_trades)?
+                    || (self.checkpoint_version != 6
+                        && result["trades"] != serde_json::to_value(self.trade_lineage())?)
                 {
                     return Err(err("ACCOUNT_VALUATION_SOURCE_RELATION"));
                 }
@@ -603,7 +760,7 @@ impl Manager {
         self.state.realized_rounding_adjustment = analytical(&p["realized_rounding_adjustment"])?;
         self.state.position_evidence = Some(text(&p["position_evidence"])?.into());
         self.state.trade_sequence = Some(seq);
-        self.state.economic_version += 1;
+        self.state.economic_version = next_economic_version(self.state.economic_version)?;
         Ok(Status::Applied)
     }
 }
@@ -699,7 +856,7 @@ impl Manager {
             return Err(err("ACCOUNT_MARGIN_ADMISSION"));
         }
         self.state.margin.insert(key.into(), after.clone());
-        self.state.economic_version += 1;
+        self.state.economic_version = next_economic_version(self.state.economic_version)?;
         Ok(())
     }
 }

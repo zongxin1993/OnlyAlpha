@@ -77,9 +77,10 @@ pub(crate) fn currency(v: &Value) -> Result<u8, Error> {
     }
     Ok(c.precision())
 }
+pub(crate) const ARRAY_ITEMS: usize = 4096;
 pub(crate) fn array(v: &Value) -> Result<&Vec<Value>, Error> {
     v.as_array()
-        .filter(|a| a.len() <= 4096)
+        .filter(|a| a.len() <= ARRAY_ITEMS)
         .ok_or_else(|| err("FEE_ARRAY_BOUND"))
 }
 pub(crate) fn bound(v: &Value, depth: u8) -> Result<(), Error> {
@@ -88,7 +89,7 @@ pub(crate) fn bound(v: &Value, depth: u8) -> Result<(), Error> {
     }
     match v {
         Value::Array(a) => {
-            if a.len() > 4096 {
+            if a.len() > ARRAY_ITEMS {
                 return Err(err("FEE_ARRAY_BOUND"));
             }
             for x in a {

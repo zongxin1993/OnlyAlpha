@@ -30,6 +30,9 @@ impl Components {
         Ok(owner)
     }
     fn margin_trade(&self, trade: &str) -> Result<Value, Error> {
+        if let Some(cash) = &self.cash_owners {
+            return boundary(cash.settlement.finite_trade(trade)).cloned();
+        }
         let rows = self.meta["settlement_authority"]["instructions"]
             .as_object()
             .ok_or_else(|| err("EXECUTION_MARGIN_TRADE_PROOF"))?;

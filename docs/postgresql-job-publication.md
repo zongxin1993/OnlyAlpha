@@ -12,6 +12,8 @@
 
 ## 权限和连接
 
+有限作业按 [ADR 0158](adr/0158-worker-heartbeat-and-control-session.md) 在原控制会话中独立调度续租短事务。单写锁、角色恢复和提交确认均纳入同一操作时限。接入发布时必须验证与其他作业续租及控制请求的并发预算。
+
 构建、读取、发布和 Node 控制分别使用 `onlyalpha_factor_builder`、`onlyalpha_job_reader`、`onlyalpha_job_publisher`、`onlyalpha_node_control`，均为 NOLOGIN、NOINHERIT、无管理权限的组。构建组追加程序和证书，并推进构建请求；读取组只读；发布组插入结果及更新原 Run／Attempt 的必要终态列，没有认领、心跳或任意 Source 历史写权限。Node 控制组的确切表与列由 [0081](../database/postgres/migrations/0081_node_control_permissions.sql) 定义，不直接获得构建／发布内容权限，不更新结果指纹。PUBLIC 无新表和封闭辅助函数权限。
 
 仓储要求真实认证的 `session_user` 是无管理权限 LOGIN，`current_user` 是获准的组；管理员连接 SET ROLE 不能伪装普通运行连接，RESET ROLE 也不得升为管理员。Node LOGIN 仅继承控制组，不能 SET 到该组；reader／publisher 成员关系为 INHERIT FALSE、SET TRUE、ADMIN FALSE，不获得 builder 成员关系。迁移管理员和独立 builder 账户继续分离。权限是受信 Backend 服务边界，不是允许客户端任意选择 owner 的租户 API；owner 不能取未鉴权请求字段。
@@ -56,3 +58,11 @@ BuildPublication、FrozenBindingRegistration 和 CompletedJobCandidate 必须由
 Research Run 的 `calculation_execution_evidence_fingerprints` 引用当前 PG 发布中的 `CAUSAL_EVIDENCE` 成员正文摘要，按字典序去重；它不包装旧文件协议。成员保留实际计算完成、真实 join 和其他结果成员的精确关联，引用列表不能独立授予完成许可。[0083](../database/postgres/migrations/0083_research_publication_causal_references.sql) 将已批准的 publisher 结果写职责补齐到该引用列，并以延迟约束要求引用精确等于原发布的全部因果成员。Node 控制角色仍无该列 UPDATE 权限。发布写入、完整读取、原 Run 与 Source history 必须一致，缺失、外来引用和非完成态提前写入均拒绝。
 
 执行侧 READY 因子的声明元数据由构建者写入精确参数证书 `execution_metadata`，纳入证书 canonical 身份和原有读取预算。执行 reader 不读取私有因子源码表，不获得额外列权限；读取时仍验证元数据版本、源码摘要、接口和程序签名。开发阶段直接要求当前证书形状，旧证书缺失该字段时明确拒绝，不做兼容补读或执行时构建。
+
+## 手工现货准备与授权
+
+[0098](../database/postgres/migrations/0098_manual_backtest_evidence.sql) 在原验证、策略目录和资格记录保存规范正文。单条上限为 256 KiB。验证的身份不含进程号和耗时，另存的生产者记录同时绑定验证指纹、代次、结果摘要与回收凭据。策略身份仍由 StrategyDefinition 确定，目录保留首份来源，手工 Freeze V5 关联各次原验证。资格决定正文不含自身摘要，政策原件包含经核验的政策指纹。首条晋升 V3 只从 FROZEN 到 BACKTEST。重开手工准备时缺少任一必需正文即拒绝，不得补签。
+
+控制角色沿用原表 INSERT 和限定列 UPDATE。资格记录完成时由触发器在同一事务追加 `QUALIFICATION_DECISION`，保留原命令定位和决定、政策、冻结、准备的关系。读者从原行重开。新枚举要求显式启用[手工资格来源](research-factor-input-preparation.md#explicit-strategy-research-owner-extension)。数据库迁移不会安装政策。
+
+确认在准备锁内消费原预约，写入规格 V4、准入解析 V3 和创建回执。只有冻结绑定登记切到原作业发布角色，之后恢复控制角色。冻结登记只保留身份与摘要，行情由封存的 Segment 重开，规则从原发行工件重开。认领与接管按同一 Run 递增尝试号和 fencing token。3.3 只在内存核验候选，正式结果发布另按有限作业发布协议完成。

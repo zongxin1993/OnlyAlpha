@@ -127,7 +127,7 @@ impl MarketInput {
             "schema_version": 1, "source": self.source, "sequence": self.sequence,
             "data_version": self.data_version, "instrument_id": self.bar.instrument_id().to_record(),
             "open": self.bar.open().to_record(), "time": time.to_record(),
-            "trading_day": self.bar.to_record()["trading_day"],
+            "trading_day": self.bar.trading_day().to_string(),
         });
         record["input_identity"] = json!(hash(&record));
         OpeningInput {
@@ -177,6 +177,10 @@ pub struct OpeningInput {
     open: OnlyPrice,
 }
 impl OpeningInput {
+    pub(super) fn projection(&self) -> &Value {
+        &self.record
+    }
+
     pub fn source(&self) -> &str {
         self.record["source"].as_str().expect("derived source")
     }

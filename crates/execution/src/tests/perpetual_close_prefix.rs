@@ -929,6 +929,12 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
         let completed = working
             .finish(&applied, &binding, initial_ns, final_ns)
             .unwrap();
+        assert_eq!(completed.state(), &replay.state().unwrap());
+        assert_eq!(completed.account_checkpoint()["schema_version"], 5);
+        assert_eq!(
+            completed.account_checkpoint()["state"],
+            completed.state()["account"]
+        );
         let verified = crate::verify_finite_backtest_result(
             completed.result(),
             completed.account_checkpoint(),

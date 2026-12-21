@@ -1,4 +1,4 @@
-//! 对同一冻结面板上的已求值因子和研究标签作截面统计（ADR 0082、0119）。
+//! 对已求值的因子和研究标签作截面统计及单标的时序关联分析（ADR 0082、0119、0147）。
 mod decay;
 mod diagnostics;
 mod family;
@@ -15,6 +15,7 @@ mod report_inference;
 mod research;
 mod research_view;
 mod summary;
+pub mod time_series;
 mod view;
 
 pub use decay::{DecayPoint, DecayStatistics, IcDecayReport};

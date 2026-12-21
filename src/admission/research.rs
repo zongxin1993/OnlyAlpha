@@ -2,16 +2,23 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use onlyalpha_calculation::factor_expr::{FactorExpr, TargetExpr};
+use onlyalpha_calculation::factor_expr::FactorExpr;
 use onlyalpha_domain::base::OnlyDomainModel;
 use onlyalpha_json::{Value, json};
+use onlyalpha_runtime::research::time_series::{Sampling, Study};
 
 use super::{
     AdmissionError as Error, AdmissionService, AuthenticatedSubject, CommandId, RunCommandKind,
 };
 use crate::{
-    factor_build::{BuildError, FactorBuildService, FactorParameter, ReadyFactorBinding},
-    factor_confirmation::{FactorConfirmationError, FactorConfirmationService, PublishedFactor},
+    factor_build::{
+        BuildError, FactorBuildService, FactorParameter, PreparedBuild, ReadyFactorBinding,
+        executable_fingerprint,
+    },
+    factor_confirmation::{
+        FactorConfirmationError, FactorConfirmationService, PublishedFactor,
+        load_confirmed_publication,
+    },
     market_source::{SourceProofError, verify_source_revision},
     research_dataset::{DatasetError, DatasetStore, DatasetWindow, MaterializedDataset},
     research_novelty::{Error as NoveltyError, NoveltyAuthority, NoveltySubject},
@@ -21,13 +28,73 @@ use crate::{
     storage::{
         AuthoritySession, AuthorityTransaction, ClickHouseSettings, admission_receipt, canonical,
         insert_command, insert_receipt, preparation_identity_taken, prepare_original,
-        read_preparation, research_run_id, stamp,
+        read_preparation, read_ready_factor, research_run_id, stamp,
     },
 };
 
 type Result<T> = std::result::Result<T, Error>;
+mod execution;
+pub(crate) use execution::Execution;
+
+struct Reopened {
+    hold: RuntimeInputHold,
+    dataset: MaterializedDataset,
+    expression: FactorExpr,
+}
 const CREATE: &str = "CREATE_RESEARCH_RUN";
 const BAR_NS: i64 = 60_000_000_000;
+
+/// Decode only the parameters chosen before authorization. Intervals, metrics and
+/// family size are derived by the Runtime from the approved observation window.
+pub(crate) fn study_for(input: &Value) -> Result<Study> {
+    let sampling = &input["sampling"];
+    super::exact_fields(
+        sampling,
+        &[
+            "expected_block_length",
+            "replicates",
+            "confidence_bps",
+            "seed",
+        ],
+    )?;
+    let count = |value: &Value| {
+        value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::Invalid)
+    };
+    let encoded = sampling["seed"].as_str().ok_or(Error::Invalid)?;
+    if encoded.len() != 64
+        || !encoded
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::Invalid);
+    }
+    let mut seed = [0; 32];
+    for (byte, pair) in seed.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| Error::Invalid)?, 16)
+            .map_err(|_| Error::Invalid)?;
+    }
+    Study::new(
+        input["observations_start_ns"]
+            .as_i64()
+            .ok_or(Error::Invalid)?,
+        input["observations_end_ns"]
+            .as_i64()
+            .ok_or(Error::Invalid)?,
+        BAR_NS,
+        count(&input["forecast_bars"])?,
+        Sampling {
+            expected_block_length: count(&sampling["expected_block_length"])?,
+            replicates: count(&sampling["replicates"])?,
+            confidence_bps: u16::try_from(count(&sampling["confidence_bps"])?)
+                .map_err(|_| Error::Invalid)?,
+            seed,
+        },
+    )
+    .map_err(|_| Error::Invalid)
+}
 
 pub(crate) struct ResearchRequest {
     command: CommandId,
@@ -50,6 +117,7 @@ impl ResearchRequest {
             "observations_start_ns",
             "observations_end_ns",
             "forecast_bars",
+            "sampling",
             "parameters",
             "runtime_generation_fingerprint",
         ];
@@ -82,6 +150,7 @@ impl ResearchRequest {
             input,
         };
         request.window(0)?;
+        study_for(&request.input)?;
         Ok(request)
     }
 
@@ -125,7 +194,7 @@ impl ResearchRequest {
 
     fn fingerprint(&self, subject: &AuthenticatedSubject) -> Result<String> {
         digest(&json!({
-            "contract":"ONLYALPHA_NATIVE_RESEARCH_RUN_COMMAND_V1", "owner":subject.id(), "input":self.input,
+            "contract":"ONLYALPHA_NATIVE_RESEARCH_RUN_COMMAND_V2", "owner":subject.id(), "input":self.input,
         }))
     }
 }
@@ -136,6 +205,7 @@ impl AdmissionService {
         subject: &AuthenticatedSubject,
         request: &ResearchRequest,
     ) -> Result<Value> {
+        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Research,request.preparation.as_str(),&request.command)?;
         let root = semantic_root()?;
         let runtime = RuntimeGenerations::open(&root, self.settings.semantic_store())?;
         let dataset = DatasetStore::open(&root)?;
@@ -160,10 +230,24 @@ impl AdmissionService {
                 &request.command, RunCommandKind::Research).await
             {
                 Ok((id, document, outputs)) => {
+                    if crate::runtime_generation::diagnostic::ENABLED {
+                        crate::storage::attempt::check_scope(authority, request.generation()?).await?;
+                    }
                     request_matches(request, &id, &document)?;
                     return Ok::<_, Error>((outputs, None));
                 }
-                Err(Error::Denied) => {}
+                Err(Error::Denied) => {
+                    if crate::runtime_generation::diagnostic::ENABLED {
+                        crate::storage::attempt::check_pending(
+                            authority,
+                            request.generation()?,
+                            crate::runtime_generation::diagnostic::QueueCheck::Enqueue {
+                                command: &request.command,
+                            },
+                        )
+                        .await?;
+                    }
+                }
                 Err(error) => return Err(error),
             }
             if preparation_identity_taken(
@@ -178,13 +262,13 @@ impl AdmissionService {
                 &request.input["source_scope"],
             ).await?;
             let materialized = dataset.materialize(window, &source, &now)?;
-            let bind = runtime.bind_research_work(
-                subject, &run, request.generation()?,
+            let bind = runtime.bind_work(
+                RunCommandKind::Research, subject, &run, request.generation()?,
                 now.parse().map_err(|_| Error::Corrupt)?,
             )?;
-            let hold = runtime.hold_research_work(&run, request.generation()?)?;
+            let hold = runtime.hold_work(RunCommandKind::Research, subject, &run, request.generation()?)?;
             let authoring = hold.authoring_generation(subject, &published, &ready)?;
-            let frozen = prepared(&published, &ready, &authoring, &expression, &materialized, window, &bind)?;
+            let frozen = prepared(&published, &ready, &authoring, &expression, &materialized, window, &bind, &study_for(&request.input)?)?;
             let accepted = json!({
                 "schema_version":1, "contract":"ONLYALPHA_ACCEPTED_RESEARCH_PREPARATION_V1",
                 "command_id":request.preparation.as_str(), "owner":subject.id(), "input":request.input,
@@ -220,6 +304,7 @@ impl AdmissionService {
         request: &ResearchRequest,
         loaded: bool,
     ) -> Result<NoveltySubject> {
+        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Research,request.preparation.as_str(),&request.command)?;
         let root = semantic_root()?;
         let mut session = AuthoritySession::connect(&self.settings).await?;
         session
@@ -245,6 +330,7 @@ impl AdmissionService {
         subject: &AuthenticatedSubject,
         request: &ResearchRequest,
     ) -> Result<Value> {
+        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Research,request.preparation.as_str(),&request.command)?;
         let root = semantic_root()?;
         let fingerprint = request.fingerprint(subject)?;
         self.with_writer(async |session| {
@@ -259,18 +345,50 @@ impl AdmissionService {
                 {
                     return Ok::<_, Error>((receipt, None));
                 }
-                let runtime = self.verify_frozen(authority, subject, request, &root, &frozen, true)
-                    .await?.ok_or(Error::MissingEvidence)?;
+                if crate::runtime_generation::diagnostic::ENABLED {
+                    crate::storage::attempt::check_pending(
+                        authority, request.generation()?,
+                        crate::runtime_generation::diagnostic::QueueCheck::Enqueue { command: &request.command },
+                    ).await?;
+                }
+                // Reject a known wrong image even if no Novelty decision exists yet.
+                // Only hold_work below can establish the original execution authority.
+                let image = pin(&frozen["specification"]["execution_binding"]["artifact_sha256"])?;
+                if executable_fingerprint()? != image {
+                    return Err(Error::Conflict);
+                }
                 let novelty = NoveltyAuthority::open(&root, self.settings.semantic_store())?;
                 let evaluation = novelty_subject_for_run_spec(&frozen["specification"])?;
                 let action = novelty.authorize_action(authority, &request.command, &evaluation).await?;
+                // Take the subject/frontier locks before retaining the Generation lock.
+                let runtime = self.verify_frozen(authority, subject, request, &root, &frozen, true)
+                    .await?.ok_or(Error::MissingEvidence)?.hold;
+                runtime.require_execution()?;
                 let run = runtime.work_id().as_str();
                 let parent = action.parent_record(&fingerprint, run)?;
                 let admission = pin(&parent["admission_fingerprint"])?;
                 let (specification, spec_fp) = canonical(&frozen["specification"])?;
                 let (at, _) = stamp(tx).await?;
+                if crate::runtime_generation::diagnostic::ENABLED {
+                    let ordered: bool = tx
+                        .query_one(
+                            "SELECT NOT EXISTS (
+                                SELECT FROM public.research_run
+                                WHERE state IN ('QUEUED','RUNNING','CANCEL_REQUESTED')
+                                  AND (queued_at,run_id) >= ($1::text::timestamptz,$2::text::uuid)
+                            )",
+                            &[&at, &run],
+                        )
+                        .await
+                        .map_err(|_| Error::Unavailable)?
+                        .get(0);
+                    if !ordered {
+                        return Err(Error::Conflict);
+                    }
+                }
                 let binding = frozen_binding(subject, self.settings.semantic_store(), run, &frozen)?;
                 let (binding_body, binding_fp) = canonical(&binding)?;
+                if binding_body.len() > crate::storage::attempt::BINDING_LIMIT { return Err(Error::Invalid); }
                 let mut prepared = frozen.clone();
                 prepared["frozen_binding"] = binding;
                 let auth = json!({
@@ -328,7 +446,7 @@ impl AdmissionService {
         root: &std::path::Path,
         frozen: &Value,
         loaded: bool,
-    ) -> Result<Option<RuntimeInputHold>> {
+    ) -> Result<Option<Reopened>> {
         let materialization = text(&frozen["materialization_id"])?;
         let mut authoring = frozen["authoring"].clone();
         let authoring_pin = pin(&frozen["authoring_generation_fingerprint"])?;
@@ -365,7 +483,12 @@ impl AdmissionService {
         }
         let run = CommandId::parse(&research_run_id(&request.command))?;
         let runtime = RuntimeGenerations::open(root, self.settings.semantic_store())?;
-        let observed = runtime.observe_research_work(&run, request.generation()?)?;
+        let observed = runtime.observe_work(
+            RunCommandKind::Research,
+            subject,
+            &run,
+            request.generation()?,
+        )?;
         if observed["binding"] != frozen["runtime_work_binding"]
             || observed["binding"]["actor"] != subject.id()
         {
@@ -374,34 +497,51 @@ impl AdmissionService {
         if !loaded {
             return Ok(None);
         }
-        let hold = runtime.hold_research_work(&run, request.generation()?)?;
-        let factors = FactorConfirmationService::from_env()?;
-        let confirmed = factors
-            .observe_confirmation(subject, &request.confirmation)
-            .await?;
-        let published = factors
-            .observe_publication(subject, &request.publication, &confirmed)
-            .await?;
-        let (ready, expr) = FactorBuildService::from_env()?
-            .ready_with_expression(subject, &published, &request.parameters)
-            .await?;
+        // Reopen both immutable authoring commands in the caller's transaction.
+        // The READY proof still requires a separate reader and snapshot.
+        let published = load_confirmed_publication(
+            authority.sql(),
+            subject,
+            &request.confirmation,
+            &request.publication,
+        )
+        .await?;
+        let build = PreparedBuild::new(
+            executable_fingerprint()?,
+            &published,
+            published.source_text(),
+            &request.parameters,
+        )?;
+        let ready = read_ready_factor(&self.settings, &build).await?;
+        let expr = build.expression();
         if request.window(expr.minimum_observations().saturating_sub(1))? != window {
             return Err(Error::Corrupt);
         }
+        let hold = runtime.hold_work(
+            RunCommandKind::Research,
+            subject,
+            &run,
+            request.generation()?,
+        )?;
         let exact = hold.authoring_generation(subject, &published, &ready)?;
         if prepared(
             &published,
             &ready,
             &exact,
-            &expr,
+            expr,
             &rebuilt,
             window,
             &observed["binding"],
+            &study_for(&request.input)?,
         )? != *frozen
         {
             return Err(Error::Corrupt);
         }
-        Ok(Some(hold))
+        Ok(Some(Reopened {
+            hold,
+            dataset: rebuilt,
+            expression: expr.clone(),
+        }))
     }
 }
 
@@ -421,25 +561,17 @@ fn prepared(
     dataset: &MaterializedDataset,
     window: DatasetWindow,
     work_binding: &Value,
+    study: &Study,
 ) -> Result<Value> {
+    let observations = (window.observations_end_ns - window.observations_start_ns) / BAR_NS;
+    if dataset.bars().len().checked_sub(window.warmup_rows) != Some(observations as usize) {
+        return Err(Error::Invalid);
+    }
     let record = authoring.record();
     let execution = &record["execution_binding"];
     let graph = expression.fingerprint();
-    let split = window.observations_start_ns
-        + ((window.observations_end_ns - window.observations_start_ns) / (2 * BAR_NS)) * BAR_NS;
-    let study = json!({
-        "schema_version":1, "bar_ns":BAR_NS, "horizon_bars":window.forecast_bars,
-        "samples":[
-            {"role":"DEVELOPMENT","start_ns":window.observations_start_ns,"end_ns":split},
-            {"role":"OUT_OF_SAMPLE","start_ns":split,"end_ns":window.observations_end_ns},
-        ],
-        "policy":"NO_PROTECTED_ACCESS_V1",
-    });
-    let label = TargetExpr::compile(&format!(
-        "Lead($close, {}) / $close - 1",
-        window.forecast_bars
-    ))
-    .map_err(|_| Error::Invalid)?;
+    let label = study.target().map_err(|_| Error::Invalid)?;
+    let study = study.to_record();
     let label = json!({
         "contract":"CLOSE_FORWARD_RETURN_V1","canonical":label.canonical(),
         "fingerprint":label.fingerprint(),"horizon_bars":window.forecast_bars,
@@ -584,7 +716,7 @@ fn frozen_binding(
     }))
 }
 
-pub(super) fn semantic_root() -> Result<PathBuf> {
+pub(crate) fn semantic_root() -> Result<PathBuf> {
     std::env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

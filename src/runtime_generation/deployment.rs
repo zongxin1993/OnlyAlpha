@@ -3,41 +3,87 @@ use std::path::Path;
 
 use onlyalpha_json::{Value, json};
 
+use super::{
+    BACKTEST_PROFILE, BuildEvidence, Directory, Error, LoadedRuntime, Result, RuntimeGenerations,
+    require_digest, storage::PinnedFile, text,
+};
 use crate::{
     admission::AuthenticatedSubject,
     storage::{AuthoritySession, AuthorityTransaction, uuid4},
 };
-use super::{Access, BACKTEST_PROFILE, Directory, Error, Result, RuntimeGenerations, require_digest, text};
 
 const PURPOSE: &str = "BACKTEST_PREPARATION";
+const DIRECTORY: &str = "/run/onlyalpha-deployment";
+
+/// 业务和计算进程的文件视图中不得投递签发目录，连空目录和链接也拒绝。
+pub(crate) fn require_business_view() -> Result<()> {
+    match std::fs::symlink_metadata(DIRECTORY) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Error::UnauthorizedIssuer),
+    }
+}
 
 struct Issuer {
+    directory: Directory,
     session: AuthoritySession,
     subject: AuthenticatedSubject,
     namespace: String,
+    originals: Vec<PinnedFile>,
+}
+
+fn verify_originals(originals: &[PinnedFile]) -> Result<()> {
+    originals
+        .iter()
+        .try_for_each(PinnedFile::verify)
+        .map_err(|_| Error::UnauthorizedIssuer)
 }
 
 impl Issuer {
     async fn connect() -> Result<Self> {
-        let directory = Directory::open(Path::new("/run/onlyalpha-deployment"))?;
-        directory.require_private()?;
-        let bytes = directory.read("issuer.json", Access::Record, 16 * 1024)?;
+        super::diagnostic::backtest_issuer()?;
+        let directory = Directory::open(Path::new(DIRECTORY))
+            .map_err(|_| Error::UnauthorizedIssuer)?;
+        // 只有两个签发操作使用此入口。先核准当前进程，再读取专用登录。
+        let loaded = LoadedRuntime::capture().map_err(|_| Error::UnauthorizedIssuer)?;
+        let (mut originals, _) = BuildEvidence::approval(&loaded.build_handoff, None)
+            .map_err(|_| Error::UnauthorizedIssuer)?;
+        let (bytes, credential) = directory
+            .deployed_record("issuer.json", 16 * 1024)
+            .map_err(|_| Error::UnauthorizedIssuer)?;
+        originals.push(credential);
         let config = onlyalpha_json::parse_record(&bytes, 16 * 1024).map_err(|_| Error::Invalid)?;
         if config.as_object().is_none_or(|values| values.len() != 4) {
             return Err(Error::Invalid);
         }
         let namespace = text(&config, "semantic_store_id")?;
-        if !uuid4(namespace) { return Err(Error::Invalid); }
+        if !uuid4(namespace) {
+            return Err(Error::Invalid);
+        }
+        super::diagnostic::namespace(namespace)?;
         let subject = AuthenticatedSubject::from_authenticated_identity(text(&config, "subject")?)
             .map_err(|_| Error::Invalid)?;
+        verify_originals(&originals)?;
         let session = AuthoritySession::connect_deployment(
-            text(&config, "dsn")?, text(&config, "database")?, namespace,
-        ).await?;
-        Ok(Self { session, subject, namespace: namespace.to_owned() })
+            text(&config, "dsn")?,
+            text(&config, "database")?,
+            namespace,
+        )
+        .await?;
+        verify_originals(&originals)?;
+        Ok(Self {
+            directory,
+            originals,
+            session,
+            subject,
+            namespace: namespace.to_owned(),
+        })
     }
 }
 
-async fn require_issuer(tx: &AuthorityTransaction<'_, '_>, subject: &AuthenticatedSubject) -> Result<()> {
+async fn require_issuer(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+) -> Result<()> {
     tx.sql().query_one(
         "SELECT pg_advisory_xact_lock_shared(hashtextextended('onlyalpha.backtest-issuer:' || $1::text,0))",
         &[&tx.semantic_store()],
@@ -52,7 +98,10 @@ async fn require_issuer(tx: &AuthorityTransaction<'_, '_>, subject: &Authenticat
     permitted.then_some(()).ok_or(Error::UnauthorizedIssuer)
 }
 
-pub(super) async fn lock_release(tx: &AuthorityTransaction<'_, '_>, fingerprint: &str) -> Result<()> {
+pub(super) async fn lock_release(
+    tx: &AuthorityTransaction<'_, '_>,
+    fingerprint: &str,
+) -> Result<()> {
     require_digest(fingerprint)?;
     tx.sql().query_one(
         "SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.backtest-release:' || $1::text,0))",
@@ -62,50 +111,98 @@ pub(super) async fn lock_release(tx: &AuthorityTransaction<'_, '_>, fingerprint:
 }
 
 /// Historical credentials are valid for their original operation after revocation.
-pub(crate) async fn require_issued(tx: &AuthorityTransaction<'_, '_>, release: &Value) -> Result<()> {
-    let namespace = tx.semantic_store();
-    if release["semantic_store_id"] != namespace || release["purpose"] != PURPOSE
-        || release["profile"] != BACKTEST_PROFILE {
+pub(crate) async fn require_issued(
+    tx: &AuthorityTransaction<'_, '_>,
+    release: &Value,
+) -> Result<()> {
+    verify_recorded_issuance(tx.sql(), tx.semantic_store(), release, None).await
+}
+
+pub(super) async fn verify_recorded_issuance(
+    tx: &tokio_postgres::Transaction<'_>,
+    namespace: &str,
+    release: &Value,
+    current_issuer: Option<&str>,
+) -> Result<()> {
+    if release["semantic_store_id"] != namespace
+        || release["purpose"] != PURPOSE
+        || release["profile"] != BACKTEST_PROFILE
+        || release["schema_version"] != 3
+        || release["contract"] != super::release::CONTRACT
+    {
         return Err(Error::Corrupt);
     }
-    let valid: bool = tx.sql().query_one(
+    let fingerprint = super::checked_digest(release, "release_manifest_fingerprint")?;
+    let valid: bool = tx.query_one(
         "SELECT EXISTS (SELECT FROM public.backtest_release_issuance a
             JOIN public.backtest_deployment_issuer i ON
                 (i.semantic_store_id,i.login_oid,i.login_name,i.subject_id)
                 =(a.semantic_store_id,a.issuer_oid,a.issuer_login,a.issuer_subject)
             WHERE a.semantic_store_id=$1::text::uuid AND a.purpose=$2 AND a.profile=$3
-              AND a.release_fingerprint=$4 AND a.generation_fingerprint=$5)",
-        &[&namespace,&PURPOSE,&BACKTEST_PROFILE,&text(release,"release_manifest_fingerprint")?,
-          &text(release,"runtime_generation_fingerprint")?],
+              AND a.release_fingerprint=$4 AND a.generation_fingerprint=$5
+              AND ($6::text IS NULL OR (a.issuer_subject=$6 AND i.enabled AND a.issuer_login=session_user)))",
+        &[&namespace,&PURPOSE,&BACKTEST_PROFILE,&fingerprint,
+          &text(release,"runtime_generation_fingerprint")?, &current_issuer],
     ).await.map_err(|_| Error::Unavailable)?.get(0);
     valid.then_some(()).ok_or(Error::Missing)
 }
 
 pub(super) async fn issue(root: &Path, generation: &str) -> Result<Value> {
-    let Issuer { mut session, namespace, subject } = Issuer::connect().await?;
+    let Issuer {
+        directory,
+        mut session,
+        namespace,
+        subject,
+        originals,
+    } = Issuer::connect().await?;
     let owner = RuntimeGenerations::open(root, &namespace)?;
-    let hold = session.durable(async |tx| {
-        require_issuer(tx, &subject).await?;
-        let hold = owner.issue_backtest_release(generation)?;
-        let fingerprint = text(hold.manifest(), "release_manifest_fingerprint")?;
-        lock_release(tx, fingerprint).await?;
-        hold.publish()?;
-        tx.sql().execute(
-            "INSERT INTO public.backtest_release_issuance
+    let hold = session
+        .durable(async |tx| {
+            require_issuer(tx, &subject).await?;
+            verify_originals(&originals)?;
+            let selected = owner.select_backtest_release(generation, &directory)?;
+            lock_release(tx, selected.fingerprint()?).await?;
+            let hold = owner.hold_for_issue(selected)?;
+            let fingerprint = text(hold.manifest(), "release_manifest_fingerprint")?;
+            hold.publish()?;
+            tx.sql()
+                .execute(
+                    "INSERT INTO public.backtest_release_issuance
                 (semantic_store_id,purpose,profile,release_fingerprint,generation_fingerprint)
              VALUES ($1::text::uuid,$2,$3,$4,$5)
              ON CONFLICT (semantic_store_id,purpose,release_fingerprint) DO NOTHING",
-            &[&namespace,&PURPOSE,&BACKTEST_PROFILE,&fingerprint,&generation],
-        ).await.map_err(|_| Error::Unavailable)?;
-        require_issued(tx, hold.manifest()).await?;
-        // The journal guard stays alive through the actual PostgreSQL commit.
-        Ok::<_, Error>(hold)
-    }).await?;
+                    &[
+                        &namespace,
+                        &PURPOSE,
+                        &BACKTEST_PROFILE,
+                        &fingerprint,
+                        &generation,
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            // A conflict on the content address cannot make another deployment
+            // identity the issuer of the existing immutable registration.
+            verify_recorded_issuance(
+                tx.sql(),
+                tx.semantic_store(),
+                hold.manifest(),
+                Some(subject.id()),
+            )
+            .await?;
+            hold.verify()?;
+            verify_originals(&originals)?;
+            // The journal guard stays alive through the actual PostgreSQL commit.
+            Ok::<_, Error>(hold)
+        })
+        .await?;
     Ok(hold.manifest().clone())
 }
 
 async fn source_operation_lock(tx: &AuthorityTransaction<'_, '_>, operation: &str) -> Result<()> {
-    if !uuid4(operation) { return Err(Error::Invalid); }
+    if !uuid4(operation) {
+        return Err(Error::Invalid);
+    }
     tx.sql().query_one(
         "SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.backtest-source-operation:' || $1::text,0))",
         &[&operation],
@@ -113,7 +210,10 @@ async fn source_operation_lock(tx: &AuthorityTransaction<'_, '_>, operation: &st
     Ok(())
 }
 
-async fn source_receipt(tx: &AuthorityTransaction<'_, '_>, operation: &str) -> Result<Option<Value>> {
+async fn source_receipt(
+    tx: &AuthorityTransaction<'_, '_>,
+    operation: &str,
+) -> Result<Option<Value>> {
     let row = tx.sql().query_opt(
         "SELECT a.subject_id,a.integration_id::text,a.integration_revision,a.source_id,a.environment,
                 a.instrument_id,a.purpose,a.authorized,a.revision,a.issuer_subject,a.issuer_login::text
@@ -123,7 +223,9 @@ async fn source_receipt(tx: &AuthorityTransaction<'_, '_>, operation: &str) -> R
          WHERE a.semantic_store_id=$1::text::uuid AND a.operation_id=$2::text::uuid",
         &[&tx.semantic_store(), &operation],
     ).await.map_err(|_| Error::Unavailable)?;
-    let Some(row) = row else { return Ok(None); };
+    let Some(row) = row else {
+        return Ok(None);
+    };
     if row.get::<_, &str>(6) != PURPOSE {
         return Err(Error::Corrupt);
     }
@@ -138,29 +240,50 @@ async fn source_receipt(tx: &AuthorityTransaction<'_, '_>, operation: &str) -> R
 }
 
 pub(super) async fn observe_source(
-    tx: &AuthorityTransaction<'_, '_>, operation: &str, subject: &AuthenticatedSubject,
+    tx: &AuthorityTransaction<'_, '_>,
+    operation: &str,
+    subject: &AuthenticatedSubject,
 ) -> Result<Value> {
     source_operation_lock(tx, operation).await?;
-    source_receipt(tx, operation).await?
-        .filter(|record| record["subject"] == subject.id()).ok_or(Error::Missing)
+    source_receipt(tx, operation)
+        .await?
+        .filter(|record| record["subject"] == subject.id())
+        .ok_or(Error::Missing)
 }
 
 pub(super) async fn set_source(
-    operation: &str, beneficiary: &str, integration: &str, revision: &str,
-    selection: [&str; 3], authorized: bool,
+    operation: &str,
+    beneficiary: &str,
+    integration: &str,
+    revision: &str,
+    selection: [&str; 3],
+    authorized: bool,
 ) -> Result<Value> {
-    if !uuid4(operation) || !uuid4(integration) { return Err(Error::Invalid); }
+    if !uuid4(operation) || !uuid4(integration) {
+        return Err(Error::Invalid);
+    }
     require_digest(revision)?;
     let [source, environment, instrument] = selection;
-    if selection.iter().any(|v| v.is_empty() || v.len() > 512 || v.trim() != *v) {
+    if selection
+        .iter()
+        .any(|v| v.is_empty() || v.len() > 512 || v.trim() != *v)
+    {
         return Err(Error::Invalid);
     }
     let beneficiary = AuthenticatedSubject::from_authenticated_identity(beneficiary)
         .map_err(|_| Error::Invalid)?;
-    let Issuer { mut session, namespace, subject } = Issuer::connect().await?;
+    let Issuer {
+        mut session,
+        namespace,
+        subject,
+        originals,
+        ..
+    } = Issuer::connect().await?;
+    super::diagnostic::business(&namespace, beneficiary.id())?;
     session.durable(async |tx| {
         require_issuer(tx, &subject).await?;
         source_operation_lock(tx, operation).await?;
+        verify_originals(&originals)?;
         if let Some(original) = source_receipt(tx, operation).await? {
             if original["subject"] != beneficiary.id() || original["integration_id"] != integration
                 || original["integration_revision_fingerprint"] != revision || original["authorized"] != authorized
@@ -168,6 +291,7 @@ pub(super) async fn set_source(
                 || original["instrument_id"] != instrument || original["issuer_subject"] != subject.id() {
                 return Err(Error::CommandConflict);
             }
+            verify_originals(&originals)?;
             return Ok(original);
         }
         tx.sql().execute(
@@ -177,6 +301,8 @@ pub(super) async fn set_source(
              VALUES ($1::text::uuid,$2::text::uuid,$3,$4::text::uuid,$5,$6,$7,$8,$9,$10)",
             &[&namespace,&operation,&beneficiary.id(),&integration,&revision,&source,&environment,&instrument,&PURPOSE,&authorized],
         ).await.map_err(|_| Error::Unavailable)?;
-        source_receipt(tx, operation).await?.ok_or(Error::Corrupt)
+        let receipt = source_receipt(tx, operation).await?.ok_or(Error::Corrupt)?;
+        verify_originals(&originals)?;
+        Ok(receipt)
     }).await
 }

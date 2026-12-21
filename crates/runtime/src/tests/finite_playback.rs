@@ -17,6 +17,47 @@ fn actions(run: &CompletedCallbackBacktest, kind: &str) -> Vec<Value> {
 }
 
 #[test]
+fn opening_matches_canonical_fields_and_rejects_unclosed_or_reordered_inputs() {
+    use super::{Inputs, hash};
+    use onlyalpha_domain::{base::OnlyDomainModel, time::OnlyTimestamp};
+    use onlyalpha_json::compact_bytes;
+
+    let inputs = fixture::parts("100.00", false, &["1.00", "5.00", "8.00"]).inputs;
+    let original = inputs.record();
+    for (index, input) in inputs.records().iter().enumerate() {
+        let record = &original["records"][index];
+        let bar = input.bar().to_record();
+        assert_eq!(record["bar"], bar);
+        assert_eq!(input.identity(), hash(record));
+        let time =
+            OnlyTimestamp::from_datetime(bar["bar_start"].as_str().unwrap().parse().unwrap());
+        let mut expected = json!({
+            "schema_version":1, "source":record["source"], "sequence":record["sequence"],
+            "data_version":record["data_version"], "instrument_id":bar["bar_type"]["instrument_id"],
+            "open":bar["open"], "time":time.to_record(), "trading_day":bar["trading_day"],
+        });
+        let identity = hash(&expected);
+        expected["input_identity"] = json!(identity);
+        let opening = input.opening();
+        assert_eq!(opening.identity(), identity);
+        assert_eq!(opening.event_ns(), time.to_unix_nanos());
+        assert_eq!(opening.record(), expected);
+        assert_eq!(compact_bytes(&opening.record()), compact_bytes(&expected));
+    }
+    let mut out_of_order = original.clone();
+    out_of_order["records"].as_array_mut().unwrap().swap(0, 1);
+    assert!(Inputs::from_record(&out_of_order).is_err());
+    for (key, value) in [("is_closed", json!(false)), ("revision", json!(1))] {
+        let mut invalid = original.clone();
+        invalid["records"][0]["bar"][key] = value;
+        assert!(Inputs::from_record(&invalid).is_err());
+    }
+    let reopened = Inputs::from_record(&original).unwrap();
+    assert_eq!(compact_bytes(&reopened.record()), compact_bytes(&original));
+    assert_eq!(reopened.fingerprint(), inputs.fingerprint());
+}
+
+#[test]
 fn signal_dispatches_at_the_following_open_and_each_original_fill_is_applied_once() {
     let run = fixture::parts(
         "100.00",

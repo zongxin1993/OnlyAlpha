@@ -68,7 +68,7 @@ pub(crate) fn valuation_input(
     c: &impl NativeExecution,
     day_index: Value,
 ) -> Result<Option<Value>, Error> {
-    let state = c.position_order_view()?;
+    let state = c.current_exposure_book()?;
     let positions = state["position_accounts"]
         .as_array()
         .ok_or_else(|| err("POSITION"))?;
@@ -79,7 +79,7 @@ pub(crate) fn valuation_input(
             {
                 return Err(err("TRADING_CONTEXT"));
             }
-            if !native_bar_has_exposure(&state)? {
+            if !native_bar_has_exposure(state)? {
                 return Ok(None);
             }
         }
@@ -95,7 +95,7 @@ pub(crate) fn valuation_input(
             Ok(json!({"schema_version":1,"instrument":p["instrument"],"mark":input.bar().to_record()["close"]["value"],"source_ref":format!("BAR-{}",input.identity()),"family":"CLOSED_BAR","version":n,"time":now,"as_of_sequence":n}))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let payload = json!({"schema_version":1,"valuation":format!("VALUATION-{}",input.identity()),"version":n,"position_evidence":state["position_checkpoint_fingerprint"],"economic_version":state["economic_version"],"marks":marks});
+    let payload = json!({"schema_version":1,"valuation":format!("VALUATION-{}",input.identity()),"version":n,"position_evidence":c.position_checkpoint_fingerprint()?,"economic_version":state["economic_version"],"marks":marks});
     Ok(Some(bar_request(
         binding,
         input,
