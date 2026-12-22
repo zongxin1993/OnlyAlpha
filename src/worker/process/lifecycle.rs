@@ -46,13 +46,19 @@ pub(crate) enum Release<T, E> {
     },
 }
 
+// 只在持权复核确认取消意图后调用。隔离、失权和排空只关闭通道。
+pub(crate) fn confirm_cancel(cancelled: &mut bool, stop: &mut Option<oneshot::Sender<()>>) -> bool {
+    *cancelled = true;
+    stop.take().is_some_and(|sender| sender.send(()).is_ok())
+}
+
 impl<T, E> Release<T, E> {
-    // 调用者先核实原进程及回收记录。单凭停止通知或退出码不能证明取消。
-    pub(crate) fn cancelled_after_join(&self, confirmed: bool) -> bool {
+    // 只核对退出和汇合。控制层还需排除未确证结果，再按锁内意图收尾。
+    pub(crate) fn joined_on_cancel(&self, confirmed: bool) -> bool {
         confirmed
             && matches!(
                 self,
-                Self::Joined { exit, operation: Some(Ok(_)), .. } if exit.status.success()
+                Self::Joined { exit, operation: Some(_), .. } if exit.status.success()
             )
     }
 
@@ -417,7 +423,8 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
                     && observed.status.success()
                     && now < until
                     && killing.is_some_and(|deadline| now < deadline)
-                    && matches!(result, Some(Ok(_)));
+                    // 正常汇合的错误仍携带确证或未决分类，由控制层裁决。
+                    && result.is_some();
                 self.release(Release::Joined {
                     exit: observed.clone(),
                     operation: if pending || (abort && !joined_on_cancel) {

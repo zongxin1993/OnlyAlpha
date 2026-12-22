@@ -17,8 +17,36 @@ fn time_series_excludes_warmup_and_each_split_exit_and_binds_verified_members() 
     ).unwrap();
     let first = runtime.run_time_series(&make("32"), &factor, SNAPSHOT, &study).unwrap();
     let second = runtime.run_time_series(&make("64"), &factor, SNAPSHOT, &study).unwrap();
-    assert_eq!(first.samples()[0].diagnostics().complete_pairs, 4);
-    assert_eq!(first.samples()[1].diagnostics().complete_pairs, 4);
+    use onlyalpha_research_statistics::time_series::Point;
+    // 去掉各段最后一根后，开发段均价秩 [1,2,3,4]，收益秩 [3.5,3.5,1.5,1.5]。
+    // 中心化内积为 -4，平方和为 5 和 4，故 ρ = -2/√5。
+    // 样本外均价秩 [3,3,3,1]，收益秩 [2,2,2,4]，故 ρ = -1。
+    let mut members = first.members();
+    let statistics = members["STATISTICS"].as_array().unwrap();
+    let intervals = members["CAUSAL_EVIDENCE"]["study"]["samples"].as_array().unwrap();
+    assert_eq!(statistics.len(), 2);
+    assert_eq!(intervals.len(), 2);
+    for (index, role, start, end, q12, decimal) in [
+        (0, "DEVELOPMENT", 3, 8, -894_427_191_000, "-0.894427191"),
+        (1, "OUT_OF_SAMPLE", 8, 13, -1_000_000_000_000, "-1"),
+    ] {
+        let sample = &first.samples()[index];
+        assert_eq!((sample.plan().start_ns, sample.plan().end_ns), (start, end));
+        assert_eq!(sample.diagnostics().complete_pairs, 4);
+        assert_eq!(sample.diagnostics().boundary_exclusions, 1);
+        assert_eq!(sample.spearman().point, Point::EstimateQ12(q12));
+        let record = &statistics[index];
+        assert_eq!(record["plan"]["start_ns"], start);
+        assert_eq!(record["plan"]["end_ns"], end);
+        assert_eq!(record["diagnostics"]["complete_pairs"], 4);
+        assert_eq!(record["spearman"]["point"]["decimal_value"], decimal);
+        assert_eq!(record, &sample.to_record());
+        assert_eq!(intervals[index]["role"], role);
+        assert_eq!(intervals[index]["start_ns"], start);
+        assert_eq!(intervals[index]["end_ns"], end);
+    }
+    members["STATISTICS"].as_array_mut().unwrap().swap(0, 1);
+    assert!(first.verify_members(&members).is_err());
     assert_eq!(first.samples()[0].pearson(), second.samples()[0].pearson());
     assert_eq!(first.samples()[0].spearman(), second.samples()[0].spearman());
     let mut forged = first.members();

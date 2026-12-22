@@ -1,5 +1,7 @@
 //! 现货用独立的有界分帧。握手后先核对用途、原身份和所有长度，再分配原件。
 use super::spot_frames::*;
+#[path = "transfer_error.rs"]
+mod transfer_error;
 use super::*;
 use crate::{
     storage::attempt::Failure,
@@ -9,6 +11,8 @@ use crate::{
     },
 };
 use onlyalpha_wasm_host::is_valid_sha256_hex;
+pub(in crate::worker) use transfer_error::TransferError;
+use transfer_error::transport;
 
 const DOCUMENT: usize = 8 * INPUT;
 const INPUT_LIMITS: onlyalpha_json::JsonLimits = onlyalpha_json::JsonLimits {
@@ -187,18 +191,6 @@ impl EconomicDigests {
     }
 }
 
-// 本机缺证既不能证明对端违规，也不能证明原进程丢失。只有前一种枚举分支能写入失败事实。
-pub(in crate::worker) enum TransferError {
-    Confirmed(Failure),
-    Unverified(String),
-}
-
-impl From<Failure> for TransferError {
-    fn from(error: Failure) -> Self {
-        Self::Confirmed(error)
-    }
-}
-
 type Computed = (Members, Option<EconomicDigests>);
 type Reply = Result<Option<Computed>, TransferError>;
 
@@ -287,14 +279,6 @@ impl Transfer {
                 .map(|members| members.map(|bytes| (Members::Single(bytes), None)))
                 .map_err(transport)
         }
-    }
-}
-
-fn transport(error: io::Error) -> TransferError {
-    match error.kind() {
-        io::ErrorKind::OutOfMemory => TransferError::Unverified("FRAME_ALLOCATION".into()),
-        io::ErrorKind::InvalidData => Failure::Protocol.into(),
-        _ => Failure::Process.into(),
     }
 }
 

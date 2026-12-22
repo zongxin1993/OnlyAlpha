@@ -377,6 +377,10 @@ PROCESS_FLOWS = {
         "supervision_pending", *OTHER_FINISH, PROBE_JOIN,
         PROBE_START, *PROBE_REAP, "verify", "supervision_pending", PROBE_JOIN,
         OTHER_START, PROBE_START, *PROBE_REAP, "verify", "stop_after_reap", *OTHER_FINISH, PROBE_JOIN,
+        # 槽 0 的 EOF 屏障保持至槽 1 汇合之后，随后才有槽 0 的 verify 记录。
+        OTHER_START, PROBE_START, *PROBE_REAP, "trailing_after_reap", *OTHER_FINISH, "verify", PROBE_JOIN,
+        OTHER_START, PROBE_START, *PROBE_REAP, "close_after_reap", *OTHER_FINISH, "verify", PROBE_JOIN,
+        OTHER_START, PROBE_START, *PROBE_REAP, "unverified_after_reap", *OTHER_FINISH, "verify", PROBE_JOIN,
     ),
 }
 
@@ -2026,6 +2030,9 @@ DURATIONS = {
 }
 SUPERVISION_OFFSETS = {
     "stop_after_reap",
+    "trailing_after_reap",
+    "close_after_reap",
+    "unverified_after_reap",
     "not_created", "launch_lost", "supervision_pending", "joined", "late_child", "wait_error", "verifier_blocked",
     *(key for events in TERMINAL_OBSERVATIONS.values() for key in events),
 }
