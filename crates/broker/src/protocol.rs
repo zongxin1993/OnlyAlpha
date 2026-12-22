@@ -82,7 +82,9 @@ fn apply_record(
     {
         return Err(err("BROKER_JOURNAL_CHAIN"));
     }
-    apply(state, scope, &value["event"], capacity, sequence)
+    let command = prepare_event(state, scope, &value["event"], capacity, sequence)?;
+    state.install_command(command);
+    Ok(())
 }
 /// A serialized, scoped owning journal. Append is atomic, contiguous, immutable and queryable.
 /// Drivers must retain the exact record and reject changed payloads/sequence aliases. Err may
@@ -208,9 +210,65 @@ fn bind<V: Clone + Eq>(
         })
 }
 
+// 只由已核实的命令变更维护，不作为派发或恢复凭证。
+#[derive(Clone, Default)]
+struct CommandIndex {
+    requests: std::collections::BTreeSet<Vec<u8>>,
+    order_by_client: BTreeMap<String, String>,
+    client_by_order: BTreeMap<String, String>,
+    cancelling: std::collections::BTreeSet<String>,
+    uncertain: std::collections::BTreeSet<String>,
+}
+
+impl CommandIndex {
+    // 两种请求均已按契约解码并核对重编码结果，按完整规范标识比较。
+    fn request_key(command: &BrokerCommand) -> Vec<u8> {
+        onlyalpha_json::compact_bytes(&command.value["request"]["request_id"])
+    }
+
+    fn conflicts(&self, command: &BrokerCommand) -> bool {
+        let client = command.client();
+        let order = command.order();
+        self.order_by_client
+            .get(client)
+            .is_some_and(|old| old != order)
+            || self.requests.contains(&Self::request_key(command))
+            || self.client_by_order.get(order).is_some_and(|old| {
+                old != client
+                    || command.operation() == Operation::Submit
+                    || self.cancelling.contains(order)
+            })
+    }
+
+    fn observe(&mut self, entry: &Entry) {
+        let c = &entry.intent.command;
+        if entry.state == CommandState::Durable {
+            self.requests.insert(Self::request_key(c));
+            self.order_by_client
+                .insert(c.client().into(), c.order().into());
+            self.client_by_order
+                .insert(c.order().into(), c.client().into());
+            if c.operation() == Operation::Cancel {
+                self.cancelling.insert(c.order().into());
+            }
+        } else if entry.state == CommandState::Resolved && c.operation() == Operation::Cancel {
+            self.cancelling.remove(c.order());
+        }
+        if matches!(
+            entry.state,
+            CommandState::Unknown | CommandState::Reconciling
+        ) {
+            self.uncertain.insert(c.id().into());
+        } else {
+            self.uncertain.remove(c.id());
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct State {
     commands: Arc<BTreeMap<Arc<str>, Arc<Entry>>>,
+    command_index: Arc<CommandIndex>,
     // Only a validated DISPATCHED event can populate this index. It is
     // rebuilt from the same ordered journal on recovery and finite replay.
     submitted: Bindings<(u64, String)>,
@@ -227,6 +285,13 @@ struct State {
     ambiguous_orders: std::collections::BTreeSet<String>,
 }
 impl State {
+    fn install_command(&mut self, change: Option<Arc<Entry>>) {
+        if let Some(entry) = change {
+            Arc::make_mut(&mut self.command_index).observe(&entry);
+            Arc::make_mut(&mut self.commands).insert(entry.intent.command.id().into(), entry);
+        }
+    }
+
     fn order_conflict(&self, order: Option<&str>) -> bool {
         self.unscoped_conflict || order.is_some_and(|order| self.conflicted_orders.contains(order))
     }
@@ -413,7 +478,7 @@ fn record_conflict(
     .map(Fact::decode)
     .collect::<Result<Vec<_>, _>>()?;
     let mut candidate = state.clone();
-    if !apply(&mut candidate, scope, attempt, usize::MAX, sequence)
+    if !prepare_event(&mut candidate, scope, attempt, usize::MAX, sequence)
         .is_err_and(|error| error.to_string() == "BROKER_FACT_CONFLICT")
     {
         return Err(err("BROKER_CONFLICT_PROOF"));
@@ -518,13 +583,15 @@ fn record_application(state: &mut State, receipt: ApplicationReceipt) -> Result<
     Ok(())
 }
 
-fn apply(
+// 对候选应用其他字段，命令表与索引延迟到所有检查成功后一起更新。
+fn prepare_event(
     state: &mut State,
     scope: &Scope,
     event: &Value,
     capacity: usize,
     sequence: u64,
-) -> Result<(), Error> {
+) -> Result<Option<Arc<Entry>>, Error> {
+    let mut change = None;
     let kind = text(&event["kind"])?;
     match kind {
         "INTENT" => {
@@ -546,46 +613,32 @@ fn apply(
                 }
             };
             let i = decode_intent_event(event)?;
-            let c = i.command.clone();
+            let c = &i.command;
             if c.scope() != scope || state.commands.contains_key(c.id()) {
                 return Err(err("BROKER_INTENT_CONFLICT"));
             }
-            for e in state.commands.values() {
-                if (e.intent.command.client() == c.client()
-                    && e.intent.command.order() != c.order())
-                    || e.intent.command.same_request_id(&c)
-                {
-                    return Err(err("BROKER_ORDER_COMMAND_CONFLICT"));
-                }
-                if e.intent.command.order() == c.order()
-                    && (e.intent.command.client() != c.client()
-                        || c.operation() == Operation::Submit
-                        || (e.intent.command.operation() == c.operation()
-                            && e.state != CommandState::Resolved))
-                {
-                    return Err(err("BROKER_ORDER_COMMAND_CONFLICT"));
-                }
+            if state.command_index.conflicts(c) {
+                return Err(err("BROKER_ORDER_COMMAND_CONFLICT"));
             }
-            Arc::make_mut(&mut state.commands).insert(
-                c.id().into(),
-                Arc::new(Entry {
-                    intent: i,
-                    binding,
-                    state: CommandState::Durable,
-                    result_recorded: false,
-                    external_result: None,
-                    discovery: None,
-                    discovery_evidence: None,
-                    resolution_evidence: None,
-                }),
-            );
+            change = Some(Arc::new(Entry {
+                intent: i,
+                binding,
+                state: CommandState::Durable,
+                result_recorded: false,
+                external_result: None,
+                discovery: None,
+                discovery_evidence: None,
+                resolution_evidence: None,
+            }));
         }
         "DISPATCHED" | "RESULT" | "DISCOVERY" | "RESOLVE" => {
             let key = text(&event["command_id"])?;
-            let e = Arc::make_mut(&mut state.commands)
-                .get_mut(key)
-                .map(Arc::make_mut)
+            let mut entry = state
+                .commands
+                .get(key)
+                .cloned()
                 .ok_or_else(|| err("BROKER_COMMAND_MISSING"))?;
+            let e = Arc::make_mut(&mut entry);
             match kind {
                 "DISPATCHED" => {
                     row(event, &["kind", "command_id"])?;
@@ -788,6 +841,7 @@ fn apply(
                 }
                 _ => unreachable!(),
             }
+            change = Some(entry);
         }
         "INGRESS" => {
             let external = if let Some(observations) = event.get("observations") {
@@ -819,7 +873,7 @@ fn apply(
         }
         _ => return Err(err("BROKER_EVENT_KIND")),
     }
-    Ok(())
+    Ok(change)
 }
 pub struct Broker {
     finite: bool,
@@ -902,7 +956,7 @@ impl Broker {
     ) -> Result<(), Error> {
         self.refresh(j)?;
         let mut candidate = self.state.clone();
-        apply(
+        let command = prepare_event(
             &mut candidate,
             &self.scope,
             &event,
@@ -923,6 +977,8 @@ impl Broker {
                 .map_err(|_| err("BROKER_MEMORY_BUDGET"))?;
             self.history.push(Record(v));
             self.state = candidate;
+            // 此时旧候选引用已释放，独占的表无需整表复制。
+            self.state.install_command(command);
             self.retained_bytes = bytes;
             return Ok(());
         }
@@ -969,13 +1025,12 @@ impl Broker {
             && self.discovery_complete
             && self.stream_trusted
             && !self.state.conflict
-            && !self.state.commands.iter().any(|(id, entry)| {
-                Some(id.as_ref()) != current
-                    && matches!(
-                        entry.state,
-                        CommandState::Unknown | CommandState::Reconciling
-                    )
-            })
+            && self
+                .state
+                .command_index
+                .uncertain
+                .iter()
+                .all(|id| Some(id.as_str()) == current)
     }
     pub fn command_state(&self, id: &str) -> Option<CommandState> {
         self.state.commands.get(id).map(|e| e.state)

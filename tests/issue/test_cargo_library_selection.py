@@ -1,8 +1,17 @@
 from __future__ import annotations
 
-from .offline import reject
+import io
+import re
+import subprocess
+import tempfile
+import threading
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from .offline import reject
+from support import _backend_checks as backend
 from support.libraries import (
     WASM_ENTRIES, check_component, library_batches, library_requirements, library_selection,
     trading_cases,
@@ -46,3 +55,320 @@ def check_cargo_library_selection():
     for change in (dict(name="unknown"), dict(kind=["lib"]), dict(crate_types=["lib"]),
                    dict(src_path="/other/src/lib.rs")):
         reject("登记不符", check_component, dict(package, targets=[dict(target, **change)]), root)
+    check_linux_library_schedule()
+
+
+def check_linux_library_schedule():
+    """保留真实发现、选择、调度和逐例核对，只替换构建来源和外部进程。"""
+    # 普通字典序会先派发 calculation 与 order，Runtime 无法进入首批。
+    runtime, other, last = "onlyalpha-runtime", "onlyalpha-calculation", "onlyalpha-order"
+    host = "onlyalpha-wasm-host"
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        contracts = root / "contracts/wasm"
+        contracts.mkdir(parents=True)
+        workspace, targets = {}, {}
+        for name in (runtime, other, last, host):
+            path = root / name
+            path.write_bytes(name.encode())
+            path.chmod(0o700)
+            targets[name] = (path, True)
+            workspace[name] = {"manifest_path": f"/source/crates/{name}/Cargo.toml"}
+        build = SimpleNamespace(
+            source=root, root=Path("/source"), target=root, batch=root, output=root / "out", container=True,
+            artifact=lambda path: path, verify=lambda: None,
+            libraries=lambda: (workspace, {}, set(workspace)),
+        )
+        with patch.object(backend, "library_requirements", return_value={host: {"b"}}), patch.object(
+            backend, "library_targets", side_effect=lambda _, packages, *a, **kw: {k: targets[k] for k in packages}
+        ):
+            _exercise_linux_units(build, None, runtime, other, last)
+            _exercise_linux_units(build, {runtime: {"a"}, host: {"b"}}, runtime, host, None)
+            _exercise_linux_units(build, {runtime: {"a"}}, runtime, None, None)
+            for fault in ("exit", "exception", "changed", "missing", "duplicate", "summary", "unexpected",
+                          "ignored", "queued", "early", "invalid-stderr"):
+                _exercise_linux_units(build, None, runtime, other, last, fault)
+            for stage in ("wait", "submit", "registration", "read", "stdout", "stderr", "result", "verify"):
+                _stop_linux_units(build, stage)
+            build.container = False
+            _exercise_linux_units(build, {runtime: {"a"}, other: {"b"}}, runtime, other, None)
+
+
+def _stop_linux_units(build, stage):
+    """派发、等待或核对时中断，先收齐结果，再抛出原异常。"""
+    count = 1 if stage in ("submit", "registration") else 2
+    collecting = stage in ("read", "stdout", "stderr", "result", "verify")
+    ready = threading.Barrier(count if collecting else count + 1, timeout=5)
+    original_wait, original_submit = backend.wait, backend.ThreadPoolExecutor.submit
+    original_verify, original_read = backend.LinuxProgram.verify, Path.read_text
+    original_result = backend.named_result
+    failure = RuntimeError("无法再启动线程") if stage == "submit" else KeyboardInterrupt()
+    owner = threading.current_thread()
+    started, verified, checked = [], [], []
+    triggered = False
+    fast = "onlyalpha-calculation"
+
+    class InterruptLog(io.StringIO):
+        def flush(self):
+            super().flush()
+            if stage in ("stdout", "stderr") and f"[{fast} {stage}]" in self.getvalue():
+                trigger()
+
+    out, err = InterruptLog(), InterruptLog()
+    queued = threading.Event()
+    released = threading.Event()
+
+    class Registration(threading.Event):
+        def wait(self, timeout=5):
+            queued.set()
+            if not super().wait(timeout):
+                raise AssertionError("中断后未释放登记屏障")
+            released.set()
+            return True
+
+    def trigger():
+        nonlocal triggered
+        if not triggered:
+            triggered = True
+            raise failure
+
+    def read(path, *args, **kwargs):
+        if stage == "read" and path.name == fast + ".stdout":
+            trigger()
+        return original_read(path, *args, **kwargs)
+
+    def result(stdout, code, expected, found):
+        if stage == "result" and code == 0:
+            trigger()
+        status = original_result(stdout, code, expected, found)
+        checked.append(status)
+        return status
+
+    def verify(program):
+        if started and threading.current_thread() is owner:
+            if stage == "verify" and program.executable.name == fast:
+                trigger()
+            verified.append(program.executable.name)
+        original_verify(program)
+
+    def launch(argv, **kwargs):
+        stop = threading.Event()
+        name = Path(argv[argv.index("--entrypoint") + 1]).name
+
+        def wait():
+            started.append(name)
+            if stage == "registration" and name == fast:
+                # 旧实现允许未登记的第二库抢先启动。
+                queued.set()
+                return 0
+            ready.wait()
+            if collecting and name == fast:
+                kwargs["stdout"].write(b"running 2 tests\ntest a ... ok\ntest b ... ok\n"
+                                       b"test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; "
+                                       b"0 filtered out; finished in 0.01s\n")
+                return 0
+            if not stop.wait(5):
+                raise AssertionError("未停止在途库")
+            return -15
+
+        return SimpleNamespace(args=argv, wait=wait, terminate=stop.set)
+
+    def interrupt(running, **kwargs):
+        if stage == "wait" and not triggered:
+            ready.wait()
+            trigger()
+        return original_wait(running, **kwargs)
+
+    def discover(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, "" if "--ignored" in argv else "a: test\nb: test\n")
+
+    submitted = 0
+
+    def submit(pool, *args):
+        nonlocal submitted
+        submitted += 1
+        if stage == "submit" and submitted == 2:
+            ready.wait()
+            trigger()
+        if stage == "registration" and submitted == 2:
+            ready.wait()
+            # 真正入队后，让工作线程先走到启动屏障，再中断尚未返回的 submit。
+            args[0].__self__.registered = Registration()
+            original_submit(pool, *args)
+            if not queued.wait(5):
+                raise AssertionError("未重现提交与登记之间的窗口")
+            trigger()
+        return original_submit(pool, *args)
+
+    with (patch.object(backend.ThreadPoolExecutor, "submit", submit), patch.object(backend, "wait", interrupt),
+          patch.object(backend.LinuxProgram, "verify", verify), patch.object(Path, "read_text", read),
+          patch.object(backend, "named_result", result),
+          patch.object(subprocess, "run", discover), patch.object(subprocess, "Popen", launch),
+          redirect_stdout(out), redirect_stderr(err)):
+        try:
+            backend.LinuxBuild.units(build, None)
+        except type(failure) as exc:
+            if (exc is not failure or len(started) != count or sorted(verified) != sorted(started)
+                    or (stage == "registration" and not released.is_set())
+                    or checked.count(0) != int(collecting) or checked.count(-15) != count - int(collecting)
+                    or err.getvalue().count(f"[{fast} stderr]") != int(fast in started)
+                    or out.getvalue().count("退出 -15") != count - int(collecting)
+                    or out.getvalue().count("退出 0") != int(collecting)
+                    or out.getvalue().count("test result:") != int(collecting)):
+                raise ValueError(f"{stage} 中断后在途库未全部回收、复核并唯一报告")
+        else:
+            raise ValueError("中断被吞掉")
+
+
+def _exercise_linux_units(build, selected, runtime, other, last, fault=None):
+    pair = threading.Barrier(2, timeout=5)
+    release = threading.Event()
+    guard = threading.Lock()
+    started, finished, lists = [], [], []
+    temp_dirs = set()
+
+    class DiagnosticLog(io.StringIO):
+        def write(self, text):
+            if (fault == "early" and f"[{runtime} stderr]" in text) or (fault == "queued" and last in text):
+                release.set()
+            return super().write(text)
+
+    out, err = io.StringIO(), DiagnosticLog()
+    logs = {}
+
+    def invoke(argv, **kwargs):
+        executable = Path(argv[argv.index("--entrypoint") + 1] if build.container else argv[0])
+        name = executable.name
+        if "--list" in argv:
+            ignored = "--ignored" in argv
+            lists.append((name, ignored))
+            if ignored and fault == "ignored" and name == "onlyalpha-wasm-host":
+                return subprocess.CompletedProcess(argv, 0, "b: test\n")
+            return subprocess.CompletedProcess(argv, 0, "" if ignored else "a: test\nb: test\n")
+        with guard:
+            started.append(name)
+            if len(started) - len(finished) > 2 or (name == last and not finished):
+                raise AssertionError("第三库未等待空位")
+        if other and name in (runtime, other):
+            try:
+                pair.wait()
+            except threading.BrokenBarrierError as exc:
+                raise AssertionError("两个独立库未能同时到达执行屏障") from exc
+        if fault == "queued" and name == runtime:
+            (build.source / last).write_bytes(b"swapped")
+        if fault in ("queued", "early") and name == other and not release.wait(5):
+            raise AssertionError("未收到换件或首个失败的证据")
+        if name == runtime and last and not fault and not release.wait(5):
+            raise AssertionError("另一库完成后未补位")
+        if name == last:
+            release.set()
+        cases = sorted(selected[name]) if selected else ["a", "b"]
+        flags = argv[argv.index("--color") + 2:]
+        if flags != ["--test-threads=1", *(["--exact", *cases] if selected else [])]:
+            raise AssertionError(f"执行范围或单线程参数错误 {flags}")
+        cwd = argv[argv.index("--workdir") + 1] if build.container else str(kwargs["cwd"])
+        if cwd != f"/source/crates/{name}":
+            raise AssertionError("测试工作目录串库")
+        mount = f"type=bind,src={build.source}/contracts/wasm,dst=/source/contracts/wasm,readonly"
+        if (mount in argv) != (name == "onlyalpha-wasm-host"):
+            raise AssertionError("WASM 输入未按库只读交付")
+        with guard:
+            if not build.container:
+                tmp = Path(kwargs["env"]["TMPDIR"])
+                if tmp.parent != build.batch or not tmp.is_dir() or tmp in temp_dirs:
+                    raise AssertionError("原生 Linux 临时目录未隔离")
+                temp_dirs.add(tmp)
+            finished.append(name)
+        count = len(cases)
+        lines = [f"running {count} test{'s' if count != 1 else ''}", *(f"test {case} ... ok" for case in cases)]
+        code = 0
+        if fault == "exit":
+            code = 71 if name == runtime else 72
+        elif fault == "early" and name == runtime:
+            code = 71
+        elif fault == "exception":
+            raise OSError(f"launch-{name}")
+        elif fault == "unexpected" and name == other:
+            raise RuntimeError("运行意外中断")
+        elif fault == "unexpected":
+            code = 71
+        elif fault == "changed":
+            executable.write_bytes(b"replacement")
+        elif fault == "missing":
+            lines.pop()
+        elif fault == "duplicate":
+            lines[-1] = lines[1]
+        elif fault == "summary":
+            count += 1
+        lines.append(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; "
+                     f"{2-count} filtered out; finished in 0.01s")
+        return subprocess.CompletedProcess(argv, code, "\n".join(lines) + "\n", f"diagnostic-{name}\n")
+
+    def launch(argv, **kwargs):
+        def wait():
+            result = invoke(argv, **kwargs)
+            logs[name][0].write(result.stdout.encode())
+            return result.returncode
+
+        executable = Path(argv[argv.index("--entrypoint") + 1] if build.container else argv[0])
+        name = executable.name
+        stdout, stderr = kwargs["stdout"], kwargs["stderr"]
+        logs[name] = (stdout, stderr)
+        stderr.write(f"diagnostic-{name}\n".encode())
+        if fault == "invalid-stderr":
+            stderr.write(b"\xff\n")
+        if not Path(stderr.name).read_bytes().startswith(b"diagnostic-"):
+            raise AssertionError("进程结束前未保留标准错误")
+        return SimpleNamespace(wait=wait, args=argv)
+
+    with (patch.object(subprocess, "run", invoke), patch.object(subprocess, "Popen", launch),
+          redirect_stdout(out), redirect_stderr(err)):
+        if fault == "ignored":
+            reject("被忽略", backend.LinuxBuild.units, build, selected)
+            if started or logs:
+                raise ValueError("末库忽略必需项时提前执行")
+            return
+        try:
+            status = backend.LinuxBuild.units(build, selected)
+        except RuntimeError as exc:
+            if fault != "unexpected" or str(exc) != "运行意外中断":
+                raise
+            status = 1
+        else:
+            if fault == "unexpected":
+                raise ValueError("意外异常被吞掉")
+    planned = set(selected or build.libraries()[2])
+    expected = {runtime, other} if fault and fault != "invalid-stderr" else planned
+    if sorted(lists) != sorted((name, ignored) for name in planned for ignored in (False, True)):
+        raise ValueError("完整与忽略发现必须每库各一次")
+    if (runtime not in started[:2] or sorted(started) != sorted(expected) or sorted(finished) != sorted(expected)):
+        raise ValueError(f"首批、停派或回收错误 {started} {finished}")
+    if (bool(status) != (fault not in (None, "invalid-stderr")) or (fault == "exit" and status not in (71, 72))
+            or (fault == "early" and status != 71)):
+        raise ValueError(f"执行结果错误 {fault} {status} {err.getvalue()}")
+    if fault == "queued" and (last in logs or last not in err.getvalue()):
+        raise ValueError("排队期间替换的工件未在启动前拒绝")
+    if fault == "exception":
+        if any(err.getvalue().count(f"launch-{name}") != 1 for name in expected):
+            raise ValueError("并发启动异常未全部报告")
+        return
+    reports = expected - {other} if fault == "unexpected" else expected
+    if fault == "unexpected" and other not in err.getvalue():
+        raise ValueError("意外异常未标识所属库")
+    for name in reports:
+        count = len(selected[name]) if selected else 2
+        match = re.search(rf"Linux 库 {name} 发现 2 项，选择 {count} 项，起止 ([0-9.]+)\.\.([0-9.]+)，耗时 ([0-9.]+)s", out.getvalue())
+        if not match:
+            raise ValueError(f"逐库计数或计时缺失 {name}")
+        start, end, elapsed = map(float, match.groups())
+        if end < start or abs(end - start - elapsed) > 0.000002:
+            raise ValueError("单调时钟与六位小数耗时不一致")
+        if fault == "invalid-stderr" and (name not in logs or not Path(logs[name][1].name).read_bytes().endswith(b"\xff\n")):
+            raise ValueError("标准错误的原始字节丢失")
+        if (err.getvalue().count(f"[{name} stderr]\ndiagnostic-{name}\n") != 1
+                or out.getvalue().count(f"[{name} stdout]\nrunning ") != 1):
+            raise ValueError(f"未保留各库的两路原始输出 {fault} {name}")
+    if fault == "exit" and not all(f"退出 {code}" in out.getvalue() for code in (71, 72)):
+        raise ValueError("并发退出码未全部报告")
+    if out.getvalue().count("test result:") != len(reports):
+        raise ValueError("未保留原始汇总")

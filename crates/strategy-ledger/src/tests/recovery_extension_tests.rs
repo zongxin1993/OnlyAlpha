@@ -367,17 +367,7 @@ fn finite_cash_older_alias_redelivery_preserves_runtime_sequence() {
 
     // 成交重送还必须保留订单、成交与分配的归属，不能重新记账或放行错单费用。
     let mut owner = reserved_order();
-    let mut trade = command(3, false);
-    trade["op"] = json!("TRADE");
-    trade["payload"] = json!({
-        "schema_version":1,"trade":"trade","execution":"execution","venue_trade":"venue",
-        "order":"o","fee_instruction":"fee","source_sequence":3,"side":"BUY",
-        "instrument":"BTCUSDT.BINANCE","notional":"9.00","charges":"1.00","rebates":"0.00",
-        "reservation":"r","terminal_fill":true,"before":Allocation::empty().record(2),
-        "after":{"schema_version":1,"quantity":"1","cost":"9.00","realized":"0.00",
-            "realized_exact":"0.00","version":1,"identity":"allocation","cycle":1},
-        "allocation_evidence":"b".repeat(64),"mark":"9","multiplier":"1"
-    });
+    let mut trade = opening_trade();
     let mut wrong = trade.clone();
     wrong["payload"]["after"]["cost"] = json!("8.00");
     let before = owner.state();
@@ -419,8 +409,8 @@ fn cloned_owner_shares_immutable_journal_commands_without_changing_history() {
         std::ptr::eq(a, b),
         "a clone deep-copied an immutable accepted journal command"
     );
-    let a: &Value = &owner.timeline[0];
-    let b: &Value = &fork.timeline[0];
+    let a: &Value = owner.equity_occurrences().next().unwrap();
+    let b: &Value = fork.equity_occurrences().next().unwrap();
     assert!(
         std::ptr::eq(a, b),
         "a clone deep-copied an immutable historical snapshot"
@@ -506,4 +496,272 @@ fn checkpoint_record_clone_mutation_and_failed_transitions_preserve_original_rep
     assert_eq!(cold.checkpoint_record().unwrap(), changed);
     owner.restore_exact_extension(&bytes, &changed.1).unwrap();
     assert_eq!(owner.checkpoint_record().unwrap(), changed);
+}
+
+fn occurrence(sequence: u64, op: &str, payload: Value) -> Value {
+    let mut input = command(sequence, false);
+    input["op"] = json!(op);
+    input["payload"] = payload;
+    input
+}
+
+fn reservation_cycle(n: u64) -> [Value; 2] {
+    [
+        occurrence(
+            n,
+            "RESERVE",
+            json!({
+                "schema_version":1, "reservation":format!("r-{n}"),
+                "order":format!("o-{n}"), "amount":"10.00"
+            }),
+        ),
+        occurrence(
+            n + 1,
+            "RELEASE",
+            json!({
+                "schema_version":1, "reservation":format!("r-{n}"), "outcome":"NOT_SENT"
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn finite_reservations_match_full_history_across_pages_and_extension() {
+    let mut finite = Manager::new_finite_cash(configuration()).unwrap();
+    let mut full = Manager::new(configuration()).unwrap();
+    for owner in [&mut finite, &mut full] {
+        owner.apply(&command(1, false)).unwrap();
+    }
+    let mut prefix = None;
+    for i in 0..65 {
+        for input in reservation_cycle(2 + 2 * i) {
+            let actual = finite.apply(&input).unwrap();
+            let expected = full.apply(&input).unwrap();
+            assert_eq!(actual.status, Status::Applied);
+            assert_eq!(actual.status, expected.status);
+            assert_eq!(actual.fact, expected.fact);
+        }
+        if i == 62 {
+            prefix = Some(finite.clone());
+        }
+        if i >= 62 {
+            assert_eq!(finite.state(), full.state());
+            assert_eq!(finite.checkpoint().unwrap(), full.checkpoint().unwrap());
+            assert_eq!(finite.snapshot("c1").unwrap()["available"], "1000.00");
+        }
+    }
+    let original = finite.state();
+    let entries = original["ledgers"]["c1"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 131);
+    assert_eq!(entries[0]["kind"], "INITIAL_ALLOCATION");
+    for (i, row) in entries.iter().enumerate().skip(1) {
+        assert_eq!(row["sequence"], i + 1);
+        assert_eq!(row["kind"], if i % 2 == 1 { "RESERVE" } else { "RELEASE" });
+    }
+    for (i, row) in finite.equity_occurrences().enumerate() {
+        assert_eq!(row["sequence"], i + 1);
+    }
+    let mut fork = prefix.unwrap();
+    let cp = finite.checkpoint().unwrap();
+    extend(&mut fork, &cp.0, &cp.1).unwrap();
+    assert_eq!(fork.checkpoint().unwrap(), cp);
+    let [mut reserve, mut release] = reservation_cycle(2);
+    reserve["command_id"] = json!("reserve-again");
+    assert_eq!(fork.apply(&reserve).unwrap().status, Status::Duplicate);
+    reserve["command_id"] = json!("other-order");
+    reserve["payload"]["order"] = json!("other");
+    assert_eq!(fork.apply(&reserve).unwrap().status, Status::Conflict);
+    release["command_id"] = json!("new-terminal");
+    release["runtime_sequence"] = json!(132);
+    assert_eq!(fork.apply(&release).unwrap().status, Status::Duplicate);
+    let after = fork.checkpoint().unwrap();
+    assert_eq!(fork.equity_occurrences().count(), 131);
+    release["command_id"] = json!("conflict");
+    release["payload"]["outcome"] = json!("FAILED");
+    assert_eq!(
+        fork.apply(&release).unwrap_err().0,
+        "LEDGER_TERMINAL_CONFLICT"
+    );
+    release["cluster"] = json!("other");
+    assert_eq!(fork.apply(&release).unwrap_err().0, "LEDGER_SCOPE");
+    let stage = occurrence(
+        132,
+        "STAGE",
+        json!({"schema_version":1,"reservation":"r-2","stage":"SUBMIT_UNKNOWN"}),
+    );
+    assert_eq!(
+        fork.apply(&stage).unwrap_err().0,
+        "LEDGER_RESERVATION_TERMINAL"
+    );
+    assert_eq!(fork.checkpoint().unwrap(), after);
+    let mut cold = Manager::new_finite_cash(configuration()).unwrap();
+    cold.restore(&after.0, &after.1).unwrap();
+    assert_eq!(cold.checkpoint().unwrap(), after);
+    let mut bad = cold.checkpoint_record().unwrap().0.as_ref().clone();
+    bad["state"]["ledgers"]["c1"]["reservations"]["r-2"]["released"] = json!("9.99");
+    let changed = compact_bytes(&bad);
+    assert_eq!(
+        cold.restore(&changed, &digest(&changed)).unwrap_err().0,
+        "LEDGER_CHECKPOINT_STATE"
+    );
+    bad["journal"][1]["command_id"] = json!("wrong-prefix");
+    let changed = compact_bytes(&bad);
+    assert_eq!(
+        extend(&mut finite, &changed, &digest(&changed))
+            .unwrap_err()
+            .0,
+        "LEDGER_CHECKPOINT_EXTENSION_PREFIX"
+    );
+    assert_eq!(finite.checkpoint().unwrap(), cp);
+    assert_eq!(cold.checkpoint().unwrap(), after);
+    assert!(std::ptr::eq(
+        finite.ledgers["c1"].reservation("r-2").unwrap(),
+        fork.ledgers["c1"].reservation("r-2").unwrap()
+    ));
+}
+
+fn opening_trade() -> Value {
+    let mut trade = command(3, false);
+    trade["op"] = json!("TRADE");
+    trade["payload"] = json!({
+        "schema_version":1,"trade":"trade","execution":"execution","venue_trade":"venue",
+        "order":"o","fee_instruction":"fee","source_sequence":3,"side":"BUY",
+        "instrument":"BTCUSDT.BINANCE","notional":"9.00","charges":"1.00","rebates":"0.00",
+        "reservation":"r","terminal_fill":true,"before":Allocation::empty().record(2),
+        "after":{"schema_version":1,"quantity":"1","cost":"9.00","realized":"0.00",
+            "realized_exact":"0.00","version":1,"identity":"allocation","cycle":1},
+        "allocation_evidence":"b".repeat(64),"mark":"9","multiplier":"1"
+    });
+    trade
+}
+
+#[test]
+fn partial_trade_and_unconfirmed_cancel_keep_funds_until_release_commits() {
+    let mut manager = Manager::new_finite_cash(configuration()).unwrap();
+    manager.apply(&command(1, false)).unwrap();
+    let mut reserve = reservation_cycle(2)[0].clone();
+    reserve["payload"] = json!({"schema_version":1,"reservation":"r","order":"o","amount":"12.00"});
+    manager.apply(&reserve).unwrap();
+    let mut trade = opening_trade();
+    let mut filled = manager.clone();
+    assert_eq!(filled.apply(&trade).unwrap().status, Status::Applied);
+    let record = filled.ledgers["c1"].reservation("r").unwrap();
+    assert_eq!(record.terminal_outcome.as_deref(), Some("FILLED"));
+    assert!(std::ptr::eq(
+        record,
+        filled.clone().ledgers["c1"].reservation("r").unwrap()
+    ));
+    assert_eq!(record.record(2)["released"], "2.00");
+    assert_eq!(filled.snapshot("c1").unwrap()["reserved"], "0.00");
+    trade["payload"]["terminal_fill"] = json!(false);
+    assert_eq!(manager.apply(&trade).unwrap().status, Status::Applied);
+    let stage = |n, s| {
+        occurrence(
+            n,
+            "STAGE",
+            json!({"schema_version":1,"reservation":"r","stage":s}),
+        )
+    };
+    let release = |n, s| {
+        occurrence(
+            n,
+            "RELEASE",
+            json!({"schema_version":1,"reservation":"r","outcome":s}),
+        )
+    };
+    for input in [
+        stage(4, "SUBMIT_UNKNOWN"),
+        stage(5, "CANCEL_REQUESTED"),
+        release(6, "UNKNOWN"),
+    ] {
+        assert_eq!(manager.apply(&input).unwrap().status, Status::Applied);
+        let snapshot = manager.snapshot("c1").unwrap();
+        assert_eq!(snapshot["cash"], "990.00");
+        assert_eq!(snapshot["reserved"], "2.00");
+        assert_eq!(snapshot["available"], "988.00");
+    }
+    let prefix = manager.checkpoint().unwrap();
+    let state = manager.state();
+    assert_eq!(
+        manager.apply(&release(7, "NOT_SENT")).unwrap_err().0,
+        "LEDGER_RELEASE_UNPROVEN"
+    );
+    let terminal = release(7, "CANCELLED");
+    let journal = manager.journal.clone();
+    manager
+        .journal
+        .try_push(Arc::new(json!({})), Some(8), 8)
+        .unwrap();
+    assert_eq!(
+        manager.apply(&terminal).unwrap_err().0,
+        "LEDGER_HISTORY_Sequence"
+    );
+    assert_eq!(manager.journal.len(), journal.len() + 1);
+    manager.journal = journal;
+    assert_eq!(manager.state(), state);
+    assert_eq!(manager.checkpoint().unwrap(), prefix);
+    assert_eq!(manager.apply(&terminal).unwrap().status, Status::Applied);
+    let row = &manager.state()["ledgers"]["c1"]["reservations"]["r"];
+    assert_eq!(row["consumed"], "10.00");
+    assert_eq!(row["released"], "2.00");
+    assert_eq!(row["remaining"], "0.00");
+    assert_eq!(manager.snapshot("c1").unwrap()["available"], "990.00");
+    let mut next = trade.clone();
+    next["command_id"] = json!("later");
+    next["runtime_sequence"] = json!(8);
+    let p = &mut next["payload"];
+    for field in ["trade", "execution", "venue_trade", "fee_instruction"] {
+        p[field] = json!(format!("next-{field}"));
+    }
+    p["source_sequence"] = json!(8);
+    p["before"] = trade["payload"]["after"].clone();
+    p["after"]["version"] = json!(2);
+    p["after"]["quantity"] = json!("2");
+    p["after"]["cost"] = json!("18.00");
+    let before = manager.checkpoint().unwrap();
+    assert_eq!(
+        manager.apply(&next).unwrap_err().0,
+        "LEDGER_RESERVATION_SCOPE_OR_AMOUNT"
+    );
+    assert_eq!(manager.checkpoint().unwrap(), before);
+    next["payload"]["source_sequence"] = json!(2);
+    assert_eq!(manager.apply(&next).unwrap().status, Status::Stale);
+    assert_eq!(manager.snapshot("c1").unwrap()["cash"], "990.00");
+    assert!(manager.trades.get("next-trade").is_none());
+    let cp = manager.checkpoint().unwrap();
+    let mut cold = Manager::new_finite_cash(configuration()).unwrap();
+    cold.restore(&cp.0, &cp.1).unwrap();
+    assert_eq!(cold.state(), manager.state());
+}
+
+#[test]
+fn finite_release_history_passes_513_while_the_general_limit_stays_at_512() {
+    let mut finite = Manager::new_finite_cash(configuration()).unwrap();
+    finite.apply(&command(1, false)).unwrap();
+    // 用同一组已确认释放的原件独立重建普通账本的完整预留表，直接核对它的容量检查。
+    let mut ordinary = finite.ledgers["c1"].clone();
+    for i in 1..=513 {
+        for input in reservation_cycle(2 * i) {
+            assert_eq!(finite.apply(&input).unwrap().status, Status::Applied);
+        }
+        let key = format!("r-{}", 2 * i);
+        let row = finite.ledgers["c1"].reservation(&key).unwrap();
+        assert_eq!(row.terminal_outcome.as_deref(), Some("NOT_SENT"));
+        assert!(ordinary.reservations.insert(key, row.clone()).is_none());
+        if i == 512 {
+            ordinary.validate_admission().unwrap();
+        }
+    }
+    assert_eq!(
+        ordinary.validate_admission().unwrap_err().0,
+        "LEDGER_RESOURCE_BOUND"
+    );
+    assert_eq!(finite.snapshot("c1").unwrap()["reserved"], "0.00");
+    assert_eq!(
+        finite.state()["ledgers"]["c1"]["reservations"]
+            .as_object()
+            .unwrap()
+            .len(),
+        513
+    );
 }

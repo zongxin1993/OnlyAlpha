@@ -5,7 +5,7 @@ import sys
 from support._backend_checks import (
     ADMISSION_GROUPS, CLAIM_SCHEDULE, CONTROL_CASES, CURRENT_ADMISSION, FAULT_GROUPS, LINUX_INPUTS,
     LINUX_INPUT_DIGESTS, LOCAL_GROUPS, MEMORY_STOP, PRIVATE_PROBES, PROBE, READINESS,
-    READINESS_CASE, STOP_CHANNEL, TAKEOVER_DISCOVERY, TAKEOVER_GROUPS, TREE, TREE_CASE,
+    READINESS_CASE, SOURCE_EXECUTION, STOP_CHANNEL, TAKEOVER_DISCOVERY, TAKEOVER_GROUPS, TREE, TREE_CASE,
     WORKER_SCHEDULE_CASES, WORKER_STORAGE_CASES, check_fault_scenarios, diagnostic_scope,
 )
 
@@ -20,7 +20,7 @@ def selected_cases(area, case, group):
                          | (CLAIM_SCHEDULE if group == "claim-schedule" else set())
                          | (STOP_CHANNEL if group == "stop-channel" else set())
                          | (READINESS_CASE if group == READINESS else TREE_CASE if group == TREE else set())),
-        "storage-admission": (ADMISSION_GROUPS, CURRENT_ADMISSION),
+        "storage-admission": (ADMISSION_GROUPS, CURRENT_ADMISSION | {SOURCE_EXECUTION}),
         "storage-takeover": (TAKEOVER_GROUPS, TAKEOVER_DISCOVERY),
     }
     if area not in selectors:

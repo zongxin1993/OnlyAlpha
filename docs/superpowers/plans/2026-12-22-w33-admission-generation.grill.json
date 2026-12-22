@@ -1,0 +1,43 @@
+{
+  "task": "b3216537321fde738f3549394c4e5b88",
+  "goal": "在 95a9 对当前版本的 25 项实库受理及双映像 Generation 错绑、释放后拒绝逐项核对并独立复审。",
+  "scope": "本会话原生工作树现有测试和现有 onlyalpha-dev。用户已授权独立受理配对及树外临时工具。完整入口还要同批的独立空队列 V2 与全新安装 V1 作为预检对照。正式分配缺失，首次启用原受理 V2 需显式选择独立检查。",
+  "sources": [
+    "当前任务约定",
+    "PROJECT_CONSTITUTION.md §4、14",
+    "AGENTS.md §1.1、§4、§4.1–4.3",
+    "docs/adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md",
+    "docs/adr/0159-linux-container-deployment-and-verification.md",
+    "docs/superpowers/plans/2026-12-12-backend-stage-3-3-worker-selection.md §26.1–26.3",
+    "docs/superpowers/plans/2026-12-12-backend-stage-3-3-worker.md §27",
+    "docs/testing.md 配对隔离与完整验证",
+    "docs/deployment.md 本机角色与工件交接",
+    "docs/release-versioning.md 发版检查",
+    "tests/support/_backend_checks.py admission_plan、allocation、check_versions、run_paired_cases",
+    "tests/issue/test_storage_generation_binding.rs",
+    "tests/support/storage/runtime_generation.rs",
+    "tests/release/__init__.py"
+  ],
+  "constraints": "累计验证硬限 1800 秒，含构建、配对准备、预检、检查、失败复验和收尾。保留业务断言和验收门槛，不启动 Worker 实库接管，不占用其他分配，不改全局环境，不执行独立安装测试或真实发版。主库只读，不暂存、提交、推送。",
+  "acceptance": "按实际 Linux ARM64 同源 A/B 工件和隔离权限预检后，正式受理入口在 V2 按原顺序逐个执行 11+13+1，具名清单与执行完全相等，无遗漏、重复、忽略。分别核对原工作与切换、错代查证与释放冲突、释放幂等、双映像拒绝再次受理、保留原绑定且拒绝篡改。两用例在 25 项内只计一次。保留原件和独立复审结论。",
+  "failure": "缺权、缺件、预检失败、版本不符、结果未决、真实错误或余量不足，停派并查原操作，保护现场。不得借用诊断配对充当正式结果，禁止掩盖失败、自动重试或扩大时限。同一问题最多三次尝试。",
+  "rounds": [
+    {
+      "questions": [
+        {
+          "id": "Q1",
+          "question": "是否显式选择本轮隔离测试的 admission-upgrade，并同时准备完整受理强制核对的两个配套空间？",
+          "recommendation": "仅授权本批 admission-upgrade 和配套空队列 V2、独立安装 V1 的准备与预检。只在新受理空间执行首次启用，禁止接管、独立安装测试、真实发版。",
+          "reason": "当前 formal/allocation 缺失。正式 25 项要求同批三组预检，受理已启用 V2。docs/testing.md 与 §26.3 限定新正式受理空间首次启用只走显式指定的 release_tests.py --check admission-upgrade --linux，常规受理不能自动升级。"
+        }
+      ],
+      "receipt": "374f6eeb43a2c65d0642cd0cd85c3128a18e82e1a101e4e7e4499e479a3fbb4e",
+      "answers": {
+        "Q1": {
+          "status": "RESOLVED",
+          "decision": "授权本批 admission-upgrade 及两个配套空间的准备与预检"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,153 @@
+[
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-B",
+      "/Users/zongxin/.local/share/mycodexconfig/releases/f4c35e269df38588169f/scripts/check_acceptance_clauses.py",
+      "docs/superpowers/plans/2026-12-22-w33-local-g16a-prefix.acceptance.json",
+      "--strict"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "-c",
+      "import sys,subprocess as sp\nfrom pathlib import Path\ndef run(*args):\n print(*args,flush=True)\n sp.run(args,check=True)\nassert __debug__\nrun(\"git\",\"diff\",\"--check\",\"HEAD\")\nrun(\"git\",\"diff\",\"--exit-code\",\"HEAD\",\"--\",\"src\",\"scripts\",\"Cargo.toml\",\"Cargo.lock\",\"rust-toolchain.toml\",\"PROJECT_CONSTITUTION.md\",\"quality-policy.toml\",\"contracts\",\"examples\",\"plugs\",\"test-data\")\nrun(\"rustfmt\",\"--edition\",\"2024\",\"--check\",\"crates/runtime/src/tests/finite_verification.rs\",\"tests/support/storage/supervision/spot_terminal.rs\")\nsys.path.insert(0,str(Path(\"tests\").resolve()))\nfrom support import _backend_checks as h\nassert [len(group) for group in (h.WORKER_SCHEDULE_CASES,h.PROCESS_FLOWS,h.TERMINAL_OBSERVATIONS,h.CLAIM_SCHEDULE,h.LINUX_CLI_CASES)]==[5,5,2,2,23]\nassert len(h.WORKER_STORAGE_CASES|h.CLAIM_SCHEDULE)==14\nprint('Linux Worker',sorted(h.WORKER_STORAGE_CASES|h.CLAIM_SCHEDULE),'CLI',sorted(h.LINUX_CLI_CASES),flush=True)\nok=True\nfor name,kind in ((\"api_tests\",\"HTTP/OpenAPI\"),(\"mcp_tests\",\"MCP\")):\n    p=sp.run([sys.executable,\"-B\",f\"scripts/{name}.py\"],capture_output=True,text=True)\n    print(name,'exit',p.returncode,flush=True)\n    expected=f\"{kind} 未就绪，执行 0 项\\n\"\n    print(p.stdout,end=\"\")\n    print(p.stderr,end=\"\",file=sys.stderr)\n    ok &= p.returncode==3 and not p.stdout and p.stderr==expected\nif not ok: raise SystemExit(\"当前阶段接口未就绪报告与预期不符\")\nprint(\"只核对未就绪行为，未验证任何 HTTP 或 MCP 功能\")"
+    ],
+    "timeout_seconds": 20
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "worker-local",
+      "--linux"
+    ],
+    "timeout_seconds": 90
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "worker-local",
+      "--group",
+      "lifecycle",
+      "--linux"
+    ],
+    "timeout_seconds": 60
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "worker-local",
+      "--group",
+      "terminal",
+      "--linux"
+    ],
+    "timeout_seconds": 60
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "worker-local",
+      "--group",
+      "claim-schedule",
+      "--linux"
+    ],
+    "timeout_seconds": 30
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "cli",
+      "--linux"
+    ],
+    "timeout_seconds": 80
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/unit_tests.py",
+      "--trading-golden",
+      "execution",
+      "--linux"
+    ],
+    "timeout_seconds": 75
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/unit_tests.py",
+      "--trading-golden",
+      "runtime",
+      "--linux"
+    ],
+    "timeout_seconds": 110
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "-u",
+      "-c",
+      "import sys,json,os,subprocess as sp,time,re,tempfile\nfrom decimal import Decimal as D\nfrom pathlib import Path\nsys.path.insert(0,str(Path('tests').resolve()))\nfrom support import _backend_checks as h\nstart=time.monotonic()\nh.check_local_inputs()\nos.environ['CARGO_BUILD_JOBS']='3'\nbase=Path('/Users/zongxin/.config/onlyalpha/dev-33')\npaths=json.loads(sys.argv[9])\nfiles=[(base/f,Path('/')/f) for f in paths]\ndef inputs():\n return [(h.tool_identity(p.lstat()),h.target_digest(p,d)) for (p,_),d in zip(files,sys.argv[1:6],strict=True)]\nassert __debug__ and all(p.stat().st_mode & 0o222 == 0 for p,_ in files)\npins=inputs()\nprint('inputs',pins)\nh.target_digest(h.ROOT/'test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json',sys.argv[6])\nwith h.linux_build() as b:\n assert b.container\n logs=Path(tempfile.mkdtemp(prefix='spot-97898516-',dir=b.output.parent))\n print(logs,h.verification_source_sha256(b.source),h.LINUX_IMAGE,h.LINUX_TOOLCHAIN,h.target_digest(b.source/'Cargo.lock'))\n print(b.capture(['rustc','-vV']),b.capture(['cargo','-V']))\n print('clippy probe',sp.run(b.prefix+['cargo','clippy','-V'],cwd=b.source,env=b.env,timeout=10).returncode)\n def run(label,args):\n  t=time.monotonic()\n  cid=logs/(label+'.cid')\n  cmd=args[:2]+['--cidfile',str(cid)]+args[2:]\n  print(label,cmd,t-start)\n  if t-start>=480: raise TimeoutError(label)\n  out=logs/(label+'.stdout')\n  err=logs/(label+'.stderr')\n  with out.open('xb') as f,err.open('xb') as e:\n   try:\n    proc=sp.run(cmd,cwd=b.source,env=b.env,stdout=f,stderr=e,timeout=480-(t-start))\n   except sp.TimeoutExpired:\n    key=cid.read_text().strip()\n    if re.fullmatch('[0-9a-f]{64}',key):\n     sp.run(['docker','stop','-t','5',key],env=b.env,timeout=15,check=True)\n    raise\n  print(label,proc.returncode,time.monotonic()-t,h.target_digest(out),h.target_digest(err))\n  if proc.returncode: print(err.read_text(errors='replace')[-4000:])\n  proc.check_returncode()\n  b.verify()\n  assert inputs()==pins\n  return out.read_text()\n (b.output/logs.name).mkdir(mode=0o700)\n raw=run('cargo',b.prefix+['cargo','bench','--locked','--offline','-p','onlyalpha-backtest-example','--bench','spot_day','--no-run','--verbose','--target-dir',str(b.target/logs.name),'--message-format=json'])\n rec,=[r for r in h.cargo_executables(raw) if r['target']['name']=='spot_day' and r['target']['kind']==['bench'] and r['target']['src_path']=='/source/examples/backtest/benches/spot_day.rs']\n print(rec)\n assert rec['manifest_path']=='/source/examples/backtest/Cargo.toml'\n exe=Path(rec['executable'])\n p=h.LinuxProgram(b,exe)\n cmd=p.command(inputs=files,day='/inputs/day')\n for n,count,fee,cash,equity,qty,cancel,points,pnl,unpnl,dd in json.loads(sys.argv[8]):\n  p.verify()\n  flags=['-e','ONLYALPHA_BACKTEST_RULES=/inputs/rules/exchangeInfo.json','-e','ONLYALPHA_BACKTEST_MARKET_WASM=/artifacts/spot-probe.wasm','-e',f'ONLYALPHA_BENCH_BARS={n}']\n  output=run(str(n),cmd[:2]+flags+cmd[2:])\n  p.verify()\n  print(output)\n  r=json.loads(output)\n  assert r['bars']==n and r['purpose']=='OFFICIAL_GOLDEN' and r['executable']==p.identities[exe][-1]\n  assert r['parameters']==dict(fast=2,slow=3,target_quantity='0.01')\n  assert (r['clock'],r['model'],r['basis'])==('REPLAY_UTC','MODEL_NEXT_OPEN','FROZEN_SIMULATION')\n  assert r['trades']==count and r['open']==dict(filled=count,no_pending=n-count,rejections={},first_rejection_bar=None)\n  assert [D(r[k]) for k in ('fees','cash','equity')]==list(map(D,(fee,cash,equity)))\n  assert r['golden']['equity_points']==points and r['bytes']>0 and r['us']['verify']>0\n  assert D(r['golden']['quantity'])==D(qty) and r['golden']['cancelled_at_end']==cancel\n  assert [D(r['golden'][k]) for k in ('realized_pnl','unrealized_pnl','maximum_drawdown')]==list(map(D,(pnl,unpnl,dd)))\n  assert r['golden']['csv_sha256']==sys.argv[7]\n  assert all(re.fullmatch('[0-9a-f]{64}',r[k]) for k in ('binding','sha256'))\nprint('elapsed',time.monotonic()-start)",
+      "a5cfcc32116a9f642448b8de20f0862878810deddc610a8d7c9256bf5bbf031c",
+      "4f574e635a64213b1b29a8bfcb7a6336ca9033aff86e7f168ceaa3e904709ff2",
+      "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
+      "1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b",
+      "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058",
+      "8804440f249ede9c75fcdb7bad992f031b23351b281b94c2c12f26a7da2b4da1",
+      "d77c01ec365a0be3e0c37ce879e13d68cbaa847b015ec4c376fda5b2981b4f3e",
+      "[[360,125,\"75.07903972\",\"9310.02827634\",\"9914.54157634\",\"0.01\",\"SELL\",491,\"-10.26858330\",\"-0.11080064\",\"-0.00854685\"],[720,270,\"163.39633102\",\"9808.92400258\",\"9808.92400258\",\"0\",null,1038,\"-27.67966640\",\"0\",\"-0.01910760\"]]",
+      "[\"inputs/day/spot/official-zip.body\",\"inputs/day/spot/official-checksum.body\",\"inputs/day/spot/original.csv\",\"inputs/rules/exchangeInfo.json\",\"artifacts/spot-probe.wasm\"]"
+    ],
+    "timeout_seconds": 535
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/unit_tests.py",
+      "--linux"
+    ],
+    "timeout_seconds": 605
+  },
+  {
+    "argv": [
+      "git",
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--untracked-files=all"
+    ],
+    "timeout_seconds": 10
+  }
+]

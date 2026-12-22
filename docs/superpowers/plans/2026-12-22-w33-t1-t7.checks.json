@@ -1,0 +1,117 @@
+[
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-B",
+      "/Users/zongxin/.local/share/mycodexconfig/releases/f4c35e269df38588169f/scripts/check_acceptance_clauses.py",
+      "docs/superpowers/plans/2026-12-22-w33-t1-t7.acceptance.json",
+      "--strict"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "git",
+      "diff",
+      "--check",
+      "HEAD"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "git",
+      "diff",
+      "--exit-code",
+      "HEAD",
+      "--",
+      "src",
+      "scripts",
+      "Cargo.toml",
+      "Cargo.lock",
+      "rust-toolchain.toml",
+      "PROJECT_CONSTITUTION.md",
+      "quality-policy.toml",
+      "contracts",
+      "examples",
+      "plugs",
+      "test-data"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/issue_tests.py",
+      "--list"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "-c",
+      "import sys\nfrom pathlib import Path\nsys.path.insert(0,str(Path('tests').resolve()))\nfrom issue.selection import selected_cases\nfrom issue.test_worker_group_selection import check_worker_group_selection\nfrom issue.test_storage_takeover_selection import check_storage_takeover_selection\nfrom issue.test_storage_observation_inputs import check_storage_observation_inputs\nfrom support import _backend_checks as f\nassert __debug__\ncheck_worker_group_selection()\ncheck_storage_takeover_selection()\ncheck_storage_observation_inputs()\nname='storage_backtest_executes_original_sources_consistently'\none=selected_cases('storage-admission',name,None)\nassert one=={name} and f.diagnostic_scope('storage-admission',one)=='admission'\nassert f.admission_plan(one,False)==[f.Case('linux','admission',name)]\nassert len(f.REQUIRED_STORAGE_ADMISSION_CASES)==27 and len(f.CURRENT_ADMISSION)==25\nassert len(f.admission_plan(None,False))==25 and {x.name for x in f.admission_plan(None,False)}==f.CURRENT_ADMISSION\nassert [x.name for x in f.admission_plan(f.UPGRADE_CASES,True)]==[f.MIGRATION,f.INSTALL]\nassert name not in f.REQUIRED_STORAGE_ADMISSION_CASES|f.TAKEOVER_DISCOVERY|f.WORKER_STORAGE_CASES\nassert all(name not in names for names in f.ADMISSION_GROUPS.values())\nassert selected_cases('worker-local','worker::official_spot_series_respects_the_registered_family_and_tail_budget',None)=={f.SERIES}\nassert len(f.WORKER_SCHEDULE_CASES)==5 and len(f.takeover_plan(None,False))==24 and len(f.takeover_plan(None,True))==27\nfor fn,args in [(selected_cases,('storage-takeover',name,None)),(selected_cases,('worker-local',name,None)),(selected_cases,('storage-admission',name,'manual-backtest')),(f.admission_plan,(one,True)),(f.admission_plan,(one|f.CURRENT_ADMISSION,False)),(f.admission_plan,(one|f.UPGRADE_CASES,True))]:\n    try: fn(*args)\n    except ValueError: continue\n    raise AssertionError(args)\nprint('T1 isolated selection and rejection checks, T7 series, existing groups preserved')"
+    ],
+    "timeout_seconds": 15
+  },
+  {
+    "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "import json,subprocess,sys\ncmd=json.load(open('docs/superpowers/plans/2026-12-12-backend-stage-3-3-worker.checks.json'))[3]\nassert cmd[:4]==['python3','-I','-B','-c'] and len(cmd)==5\nsys.exit(subprocess.call(cmd))"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "import json,subprocess,sys\ncmd=json.load(open('docs/superpowers/plans/2026-12-12-backend-stage-3-3-worker.checks.json'))[4]\nassert cmd[:4]==['python3','-I','-B','-c'] and len(cmd)==5\nsys.exit(subprocess.call(cmd))"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "scripts/issue_tests.py",
+      "--area",
+      "worker-local",
+      "--case",
+      "worker::official_spot_series_respects_the_registered_family_and_tail_budget",
+      "--linux"
+    ],
+    "timeout_seconds": 230
+  },
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "-I",
+      "-B",
+      "-c",
+      "import os,sys\nfrom pathlib import Path\nsys.path.insert(0,str(Path('tests').resolve()))\nfrom support import _backend_checks as f\npath=f.require_isolated_role('storage')/'diagnostics'/'allocation'\nif f.role_record(path,257).decode('ascii').removesuffix('\\n')!='w3395a9t17':\n    raise SystemExit('T1 独立受理诊断配对未就绪，停止执行')\nos.execv(sys.executable,[sys.executable,'-I','-B','scripts/issue_tests.py','--area','storage-admission','--case','storage_backtest_executes_original_sources_consistently','--linux'])"
+    ],
+    "timeout_seconds": 970
+  },
+  {
+    "argv": [
+      "git",
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--untracked-files=all"
+    ],
+    "timeout_seconds": 10
+  }
+]

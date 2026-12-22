@@ -119,13 +119,20 @@ fn apply_command(
     owner: &mut FiniteSessionOwner,
     venue: &mut MemoryVirtualActor,
     command: &BrokerCommand,
+    mut measured: impl FnMut(&'static str),
 ) {
     venue.dispatch(owner, command).unwrap();
+    measured("dispatch");
     assert_eq!(venue.publish().unwrap(), 2);
-    for fact in venue.pending().to_vec() {
+    measured("publish");
+    // 受控整笔成交固定先受理、再成交，逐笔历史断言另核对顺序。
+    for (index, fact) in venue.pending().to_vec().into_iter().enumerate() {
         let original = venue.broker().original().observed(fact.identity()).unwrap();
         owner.apply_observed(&original).unwrap();
+        let trade = index == 1;
+        measured(if trade { "fill" } else { "accept" });
         venue.acknowledge(owner, fact.identity()).unwrap();
+        measured(if trade { "ack_fill" } else { "ack_accept" });
     }
 }
 
@@ -138,7 +145,7 @@ fn account_journal_capacity_rejects_without_risk_decision_or_new_facts() {
         .unwrap()
         .command
         .unwrap();
-    apply_command(&mut case.owner, &mut case.venue, &first);
+    apply_command(&mut case.owner, &mut case.venue, &first, |_| {});
     case.owner.take_open_result().unwrap();
     let mut prior = case.bar;
     let mut denied_state = None;
@@ -172,7 +179,7 @@ fn account_journal_capacity_rejects_without_risk_decision_or_new_facts() {
                 .unwrap();
             if let Some(command) = admission.command {
                 assert!(denied_state.is_none());
-                apply_command(&mut case.owner, &mut case.venue, &command);
+                apply_command(&mut case.owner, &mut case.venue, &command, |_| {});
                 assert_eq!(case.owner.take_open_result().unwrap()["status"], "FILLED");
             } else {
                 let open = case.owner.take_open_result().unwrap();

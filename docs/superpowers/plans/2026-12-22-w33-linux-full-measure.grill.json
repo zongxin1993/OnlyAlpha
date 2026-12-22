@@ -1,0 +1,16 @@
+{
+  "task": "5d1019b1edca2fc75c2d2f4db95db24a",
+  "goal": "在 95a9 对已优化的 Linux 库单测执行一次真实全库验证，核对 1401 项逐例身份，按入口墙钟与优化前实测值比较。",
+  "scope": "仅在本会话已有原生工作树使用 scripts/unit_tests.py --linux，保留现有未提交优化和原始证据。用已留存的串行日志作为对照。",
+  "sources": [
+    "负责人本次关于全库运行次数、完整性、计时和范围的指令",
+    "AGENTS.md 第 1.1、4、4.1 节，quality-policy.toml，docs/testing.md 单元测试，ADR 0159",
+    "scripts/unit_tests.py，tests/support/_backend_checks.py 的 LinuxBuild.units，tests/support/libraries.py 的 named_result 和 UnitTimings",
+    "基线 Guard 批次 68925ae327be0adda534529b9e5bd8b5 第 11 项，29 库、1401 项，入口 729.095655 秒"
+  ],
+  "constraints": "30 分钟硬上限，不重复运行，不启动实库、集成测试或阶段验收，不改源码、脚本、测试、主库或 Git 历史，不提交、不推送。",
+  "acceptance": "优化后入口成功且未超时。按库名和完整测试名逐项核对原始结果与基线的多重集合，29 库共 1401 项各一次，缺失、重复、额外、失败、忽略均为 0。按两次实测入口总用时给出节省秒数、耗时降幅和加速倍数，说明工件、缓存及单次对比的局限。",
+  "failure": "非零、超时、身份或计数不符、证据不完整均保留原始结果和差异，禁止重跑和通过推算补证。",
+  "rounds": [],
+  "clear": "测试入口、对照批次、唯一性口径、运行次数和时间限制均可核实。既有基线可复用，完整性以逐例比对和逐库汇总共同判断。"
+}

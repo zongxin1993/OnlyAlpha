@@ -31,11 +31,16 @@ pub(crate) struct Entity {
     pub outcome: String,
     pub spot_fee_budget: Option<String>,
 }
+
+// 页只用于候选共享。订单号按原字典序检索，创建次序与页边界无关。
+const ORDERS_PER_PAGE: usize = 64;
+type OrderPage = Arc<Vec<Arc<Entity>>>;
+
 #[derive(Clone, Debug)]
 pub struct Manager {
     pub(crate) config: Value,
-    pub(crate) orders: BTreeMap<String, Arc<Entity>>,
-    pub(crate) creation: Vec<String>,
+    pub(crate) orders: ReceiptIndex<String, usize>,
+    creation: Vec<OrderPage>,
     active: BTreeMap<u64, String>,
     clients: ReceiptIndex<String, (u64, String)>,
     issued: u64,
@@ -89,7 +94,7 @@ impl Manager {
         fingerprint(text(r, "generation")?)?;
         Ok(Self {
             config,
-            orders: BTreeMap::new(),
+            orders: ReceiptIndex::default(),
             creation: Vec::new(),
             active: BTreeMap::new(),
             clients: ReceiptIndex::default(),
@@ -104,29 +109,61 @@ impl Manager {
             checkpoint_cache: Arc::default(),
         })
     }
-    pub fn get(&self, cluster: &str, order: &str) -> Result<OnlyOrderSnapshot, Error> {
-        let entity = self
+    fn at(&self, index: usize) -> &Entity {
+        &self.creation[index / ORDERS_PER_PAGE][index % ORDERS_PER_PAGE]
+    }
+
+    fn created(&self) -> impl DoubleEndedIterator<Item = &Entity> {
+        self.creation
+            .iter()
+            .flat_map(|page| page.iter().map(Arc::as_ref))
+    }
+
+    // 创建和更新都先在独立页上构造结果。日志提交失败时丢弃该页。
+    fn candidate_page(&self, index: usize, entity: Entity) -> Result<OrderPage, Error> {
+        let mut page = Vec::new();
+        page.try_reserve_exact(ORDERS_PER_PAGE)
+            .map_err(|_| history_error(HistoryError::Allocation))?;
+        if let Some(old) = self.creation.get(index / ORDERS_PER_PAGE) {
+            page.extend(old.iter().cloned());
+        }
+        if index == self.orders.len() {
+            page.push(Arc::new(entity));
+        } else {
+            page[index % ORDERS_PER_PAGE] = Arc::new(entity);
+        }
+        Ok(Arc::new(page))
+    }
+
+    fn locate(&self, cluster: &str, order: &str) -> Result<(usize, &Entity), Error> {
+        let index = *self
             .orders
             .get(order)
             .ok_or_else(|| err("ORDER_NOT_FOUND"))?;
+        let entity = self.at(index);
         if entity.snapshot.cluster_id().value() != cluster {
             return Err(err("ORDER_SCOPE_MISMATCH"));
         }
-        Ok(entity.snapshot.clone())
+        Ok((index, entity))
+    }
+
+    pub fn get(&self, cluster: &str, order: &str) -> Result<OnlyOrderSnapshot, Error> {
+        Ok(self.locate(cluster, order)?.1.snapshot.clone())
     }
     /// Complete immutable current owner inventory, including terminal Orders.
     /// This is data only; the caller retains its owning source/authority checks.
     pub fn snapshots(&self) -> impl Iterator<Item = &OnlyOrderSnapshot> {
-        self.orders.values().map(|entity| &entity.snapshot)
+        self.orders
+            .iter()
+            .map(|(_, &index)| &self.at(index).snapshot)
     }
     pub fn submission(&self, cluster: &str, order: &str) -> Result<&str, Error> {
-        self.get(cluster, order)?;
-        Ok(&self.orders[order].outcome)
+        Ok(&self.locate(cluster, order)?.1.outcome)
     }
     pub fn open(&self, cluster: &str) -> Vec<OnlyOrderSnapshot> {
         self.active
             .values()
-            .filter_map(|id| self.orders.get(id))
+            .filter_map(|id| self.orders.get(id).map(|&index| self.at(index)))
             .filter(|e| e.snapshot.cluster_id().value() == cluster && is_open(*e.snapshot.status()))
             .map(|e| e.snapshot.clone())
             .collect()
@@ -136,10 +173,8 @@ impl Manager {
             return Err(err("ORDER_QUERY_BOUND"));
         }
         Ok(self
-            .creation
-            .iter()
+            .created()
             .rev()
-            .filter_map(|id| self.orders.get(id))
             .filter(|e| e.snapshot.cluster_id().value() == cluster)
             .take(limit)
             .map(|e| e.snapshot.clone())
@@ -243,9 +278,10 @@ impl Manager {
         let r = row(value, &fields)?;
         let cluster = text(r, "cluster_id")?;
         let id = text(r, "order_id")?;
-        let before = self.get(cluster, id)?;
+        let (index, current) = self.locate(cluster, id)?;
         let at = time(r, "at")?;
-        let mut entity = self.orders[id].as_ref().clone();
+        let mut entity = current.clone();
+        let before = &current.snapshot;
         let mut s = before.input();
         let mut receipt_keys = Vec::new();
         let mut external_fingerprint = None;
@@ -654,18 +690,19 @@ impl Manager {
         } else {
             None
         };
+        let page = self.candidate_page(index, entity)?;
         self.commit(value, size)?;
         if let Some((receipts, venues)) = indexes {
             self.receipts = receipts;
             self.venues = venues;
         }
-        if !is_open(*entity.snapshot.status()) {
+        self.creation[index / ORDERS_PER_PAGE] = page;
+        if !is_open(*self.at(index).snapshot.status()) {
             self.active.remove(&ordinal);
         }
         if let Some((key, identity)) = cancel_identity {
             self.cancels.insert(key, identity);
         }
-        self.orders.insert(id.into(), Arc::new(entity));
         Ok(result)
     }
     fn capacity(&self, size: usize, snapshot: &Value, increasing: bool) -> Result<(), Error> {
@@ -763,7 +800,11 @@ impl Manager {
             .ok_or_else(|| err("ORDER_RECORD_REQUIRED"))?
             .remove("at");
         if let Some(id) = self.requests.get(request.request_id().value()) {
-            let entity = &self.orders[id];
+            let index = self
+                .orders
+                .get(id)
+                .ok_or_else(|| history_error(HistoryError::InvalidRecord))?;
+            let entity = self.at(*index);
             return Ok(Outcome::unchanged(
                 if entity.creation == identity {
                     ApplyResult::Duplicate
@@ -781,7 +822,7 @@ impl Manager {
             return Err(err("ORDER_EXPIRY_INVALID"));
         }
         if !self.journal.is_segmented()
-            && self.creation.len() >= MAX_ORDERS
+            && self.orders.len() >= MAX_ORDERS
             && r["request"]["execution_intent"]["position_effect"] != "CLOSE"
         {
             return Err(err("ORDER_CAPACITY_EXHAUSTED"));
@@ -864,21 +905,35 @@ impl Manager {
         requests
             .bind(request.request_id().to_string(), order.to_string())
             .map_err(history_error)?;
+        let index = self.orders.len();
+        let mut orders = self.orders.clone();
+        orders
+            .bind(order.to_string(), index)
+            .map_err(history_error)?;
+        let page = self.candidate_page(index, entity)?;
+        let page_index = index / ORDERS_PER_PAGE;
+        if page_index == self.creation.len() {
+            self.creation
+                .try_reserve(1)
+                .map_err(|_| history_error(HistoryError::Allocation))?;
+        }
         self.commit(value, size)?;
         self.clients = clients;
         self.requests = requests;
         self.issued = next;
         self.active.insert(next, order.to_string());
-        self.creation.push(order.to_string());
-        self.orders.insert(order.to_string(), Arc::new(entity));
+        self.orders = orders;
+        if page_index == self.creation.len() {
+            self.creation.push(page);
+        } else {
+            self.creation[page_index] = page;
+        }
         Ok(result)
     }
     pub(crate) fn state_record(&self) -> Value {
         let orders = self
-            .creation
-            .iter()
-            .map(|id| {
-                let e = &self.orders[id];
+            .created()
+            .map(|e| {
                 let mut record = json!({"submission":e.outcome});
                 record["snapshot"] = e.snapshot.to_record();
                 record["creation"] = e.creation.clone();

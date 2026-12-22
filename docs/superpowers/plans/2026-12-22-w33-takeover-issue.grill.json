@@ -1,0 +1,22 @@
+{
+  "task": "8e07beaccbeea04283696fad34b8b9e4",
+  "goal": "将 Worker 实库接管从 Backend 3.3 强制验收中移出，作为按需显式选择的 issue 功能测试保留。",
+  "scope": "仅同步 AGENTS.md 项目规则、ADR 0157 的验证范围、测试规范、第 3 阶段计划和 3.3 Worker 主计划。保留既有测试、业务断言和已冻结附件。",
+  "sources": [
+    "负责人本次对 3.3 接管验收范围的决定",
+    "PROJECT_CONSTITUTION.md",
+    "AGENTS.md §3、§4、§4.1、§5",
+    "docs/adr/0157-rust-backend-root-layout.md",
+    "docs/adr/0158-worker-heartbeat-and-control-session.md",
+    "docs/adr/0159-linux-container-deployment-and-verification.md",
+    "docs/testing.md",
+    "docs/superpowers/plans/2026-12-10-backend-stage-3-storage.md §3.3、阶段结算",
+    "docs/superpowers/plans/2026-12-12-backend-stage-3-3-worker.md §24 至 §26 及所引附件",
+    "scripts/issue_tests.py、tests/issue/__init__.py、tests/issue/selection.py、tests/issue/test_storage_takeover_selection.py、tests/support/_backend_checks.py"
+  ],
+  "constraints": "只在已绑定的 95a9 中工作。保留其余阶段条件、实际 Worker、双映像、计算子进程、接管业务语义、受理回归、独立复演与复审。保留既有改动和历史原件。不启动实库或发版，不提交、不推送。",
+  "acceptance": "未选择实库接管时，3.3 不因缺少该项回执受阻，也不得记为通过。显式选择时仍走 storage-takeover 的 Linux 隔离队列，保留两批各 12 项、显式延长 3 项及全部诊断、失败判据与证据。离线核对入口、清单、引用和差异。",
+  "failure": "禁止以本次范围调整掩盖已知故障、绕开其他验收、削弱恢复语义、修改测试及调度或把未执行记为成功。遇上位规范冲突、范围外变化或核查失败，保留证据并停止受影响的交付。",
+  "rounds": [],
+  "clear": "负责人已明确验收范围和不变项。现有 issue 入口已按需选择接管，需消除阶段规范中的强制要求。无待决业务取舍。"
+}

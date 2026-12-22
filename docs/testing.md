@@ -63,6 +63,10 @@ Mac 原生快测按影响选择库与具名黄金项，不触发 Docker。正式
 
 两平台都逐库核对 Cargo 工件、完整用例、忽略清单、实际执行和唯一汇总。[组件登记表](../tests/support/libraries.py)继续核对插件入口的包、路径和目标身份，插件不参与库单测构建与执行。单包、单例、黄金组及整个批次均须有实际执行。
 
+Linux 全库和多库交易黄金组沿用同一批次的输出锁，按原 Cargo 特性分组构建，每个库目标只构建一次。全部库完成发现后，优先派发选中的 Runtime，其他库按包名补位，最多两个库测试进程并行。每进程使用一次 `--test-threads=1`，同一库的用例仍串行执行，4,000 笔连续交易仍在同一会话完成。各库使用自己的包目录、只读工件和独立临时目录，仅向需要的库挂载只读输入。单库选择、回测输入及其他功能入口不扩大范围，数据库队列不参与该调度。
+
+执行前打印本批独占日志目录 `target/phase33-linux/units-*/`。各进程直接写入 `<包名>.stdout` 与 `<包名>.stderr`，中断时保留已写出的原始字节。入口按库汇总两路输出、发现数、选择数、单调时钟起止、耗时、线程参数及退出码。并行区间会重叠，整批耗时看入口总用时。每库核对原始逐例记录、唯一汇总和工件身份，发现失败后停止补位，收齐并报告其余在途结果后再释放输出锁。定向黄金组只证明所选范围。
+
 `--package` 只接收 `crates/` 内可测库的完整 Cargo 包名。保留全工作区依赖方向检查和所选包的必需项校验。默认运行该包全部未忽略的单元测试，列出忽略数。`--case` 必须与包名同用，按发现的完整名称精确匹配一个未忽略用例。未命中、零执行、必需项遗漏或忽略均失败。定向选择不能与 `--trading-golden`、`--backtest-input` 或 `--linux` 混用。无参数和 CI 仍运行全库。
 
 ### Mac 本机验证的资源保护
@@ -318,6 +322,8 @@ docker compose -p onlyalpha-dev --env-file "$HOME/.config/onlyalpha/dev-33/contr
 
 用 `python3 scripts/issue_tests.py --area storage-admission --linux` 在现有 `onlyalpha-dev` 上串行运行 Linux 受理用例。因子用例通过正式接口登记提案、人工确认、发布、认证并读取 READY，从独立连接查回回执丢失的确认命令。以真实 Linux 映像的 `OnlyAlpha research operator` 通过专用继承管道调用正式应用。逐组核对只读源码、双映像、工具基线、测试程序和工件摘要。接管单独指定，原子发布和冷读不计入此组结果。
 
+Worker 实库接管是按需执行的 issue 功能测试。按 [Backend 3.3 §27](superpowers/plans/2026-12-12-backend-stage-3-3-worker.md#二十七实库接管按需回归)，未选择时不要求接管执行回执，不阻塞 3.3，也不计为通过。显式选择后，按所选范围核对用例、业务断言、时限和原始证据。缺证、失败或未决均保留原判定，不能改记为未选择。
+
 `python3 scripts/issue_tests.py --area storage-takeover --linux` 先在 Linux 验证 [ADR 0158](adr/0158-worker-heartbeat-and-control-session.md) 的调度时限、映像能力和研究长窗。用当组获准的固定只读挂载中币安现货官方原件的前 202 根分钟线，保留两行预热，开发段和样本外段各有 99 对。两段的 Pearson、Spearman 共同构成四项比较族。固定预期块长 5、族置信水平 95%，分别以 400 次与 4,096 次抽样检查尾部精度不足和可用区间。
 
 在 Linux 内按用途只读挂载以默认交易特性构建的现货组件。由[现货探针](../src/worker/spot/probe.rs)校验该文件的长度和 SHA-256，使用独立模拟时钟与规则重放六根柱，核对第 4、6 根的买卖、现金与手续费，拒绝修改正文或重新封装的错误绑定。安装映像用已核实只读工件目录中的 `spot-probe.wasm`，与部署清单原件分开。受控向量只能证明计算行为，缺少真实原预约和执行权不能创建正式回测。
@@ -404,7 +410,13 @@ Mac 提供 Linux 环境时，将上表输入按相对路径放在 `~/.config/onl
 | `attempt::queue_isolates_jobs_in_batch` | `queue` | 同批作业故障隔离，核对各自的认领与过期 | RESEARCH × 3 |
 | `attempt::queue_dispatches_past_blocked_page` | `queue` | 前两项受阻时仍能认领第三项，前两项没有 Attempt | RESEARCH × 3 |
 
-受理仍发现 27 个不同的用例全名。故障入口只选其中 25 个，要求在首次业务写入前确认 V2。V1、缺证、混入升级单例或组均拒绝，不自动补装。迁移和首次安装仅由[发版入口](../scripts/release_tests.py)成对执行。选中回测准备或独立复查中的任一项，均依次执行 `storage_admission_observes_exact_backtest_v2_preparation` 和 `storage_admission_rechecks_exact_backtest_v2_preparation`。前者在本次私有目录内按原件摘要创建唯一只读文件。后者在进入业务流程前校验摘要、原始字节、目录身份和来源夹具，再独立查回原命令。完成签发、故障对照和收尾核查后才移除文件。失败时保留原件，后续执行不得复用。
+受理和升级保留原有 27 个用例，另发现下述独立单例。常规受理只选原有的 25 个，要求在首次业务写入前确认 V2。V1、缺证、混入升级单例或组均拒绝，不自动补装。迁移和首次安装仅由[发版入口](../scripts/release_tests.py)成对执行。选中回测准备或独立复查中的任一项，均依次执行 `storage_admission_observes_exact_backtest_v2_preparation` 和 `storage_admission_rechecks_exact_backtest_v2_preparation`。前者在本次私有目录内按原件摘要创建唯一只读文件。后者在进入业务流程前校验摘要、原始字节、目录身份和来源夹具，再独立查回原命令。完成签发、故障对照和收尾核查后才移除文件。失败时保留原件，后续执行不得复用。
+
+用 `python3 scripts/issue_tests.py --area storage-admission --case storage_backtest_executes_original_sources_consistently --linux` 在全新独立 V2 受理诊断空间验证五路原预约。核对本批双映像、19 项预检与空队列后，依次从查询插件、CSV、JSONL、Parquet、已录制 R1 执行同一官方整日样本。逐一核实原 Integration 修订和文件格式、READY、重放、首次 Attempt 及[逐事件经济轨迹](audits/spot_next_open_2026_12_01_linux_rules.md#跨运行经济轨迹-v1)。每笔核实候选后按原命令取消，等待真实租约到期，查回无重领、无发布和取消终态。保留五份来源记录和前后队列快照。单例不随常规受理、升级、接管或具名组运行。
+
+五路单例的外层检查限时 1180 秒。从进入存储验证到派发前，宿主准备达到 70 秒即停止派发。Linux 单例从启动起共用 1080 秒，另留 30 秒给入口、进程启动与最终查回。每路复核队列后，剩余时间须超过 300 秒才能新增预约。取得 READY 后再检查一次，剩余时间须超过 270 秒才能首次确认入队。两次检查都为计算子进程和真实租约各留 120 秒，并保留收尾时间。停派按失败处理，已入队的工作仍按原流程收尾。
+
+用 `python3 scripts/issue_tests.py --area worker-local --group series --linux` 独立核对研究长窗，无需配对。前 202 根按 2 加 200 读取，核对连续输入、跨界标签、两段各 99 对及四项相关。按[时序统计契约](research-time-series-statistics.md)从收盘价以整数分计算三点均值和下一期收益，取 Q12 后对完整对做中心化内积计算。两段按同一随机流各抽样 4096 次，每次重排平均秩后取第 25 与 4072 个有序估计。32 字节全为 `33` 和全为 `34` 的十六进制种子分别核算。按抽样次序和段内次序把各轮 99 个零基下标按单字节连接，独立核算得到的 SHA-256 分别为 `4a6aa2642f859c3c40b77a35dd8b1abaf23441152513485d8e4a388a1c7abfdb` 和 `2a8e9676b9604bf89c4023a9973b44185c2dbb0757fd1caaffc9225be749b5e4`。两组均无退化。400 次尾部精度不足的对照保持不变。
 
 接管诊断保留Linux 调度和能力探针、诊断受理与接管两套预检，在相应队列上只执行所选业务一次。不给接管进程受理组的配置。
 
@@ -485,7 +497,9 @@ Linux 原生 `storage` 目标可先核对这五项生命周期和两项末帧的
 | `installation` | `ONLYALPHA_INSTALLATION_` |
 | 所选诊断空间 | `ONLYALPHA_DIAGNOSTIC_` |
 
-表中前缀只标记归属，不能用于批量导入凭据。接管诊断还需单独核对同批 `diagnostics` 中受理参考组。各业务进程只接收本组的最小配置。完整验证必须准备三组正式空间，逐组核实部署身份、双映像和测试工件。显式指定 `--area storage-admission --linux` 依次运行 11 项基础、13 项后续和 1 项独立复核。受理空间首次启用只由 `release_tests.py --check admission-upgrade --linux` 执行。完整接管在同一队列连续执行两批。`--area storage-takeover --extend-history` 再依次验证 Research Attempt 历史、双槽压力和子进程退出。`release_tests.py --check storage-installation --linux` 在第二个全新受理空间独立验证预检、迁移权限和首次启用，拒绝回落到常规受理空间。
+表中前缀只标记归属，不能用于批量导入凭据。接管诊断还需单独核对同批 `diagnostics` 中受理参考组。各业务进程只接收本组的最小配置。完整验证必须准备三组正式空间，逐组核实部署身份、双映像、测试工件、预检及版本。即使只选完整受理，仍须核对三组配对及接管库 V2，但不会启动接管业务用例。
+
+显式指定 `--area storage-admission --linux` 依次运行 11 项基础、13 项后续和 1 项独立复核。受理空间首次启用只由 `release_tests.py --check admission-upgrade --linux` 执行。完整接管在同一队列连续执行两批。`--area storage-takeover --extend-history --linux` 再依次验证 Research Attempt 历史、双槽压力和子进程退出。`release_tests.py --check storage-installation --linux` 在第二个全新受理空间独立验证预检、迁移权限和首次启用，拒绝回落到常规受理空间。
 
 接管每例前后核对两类 Run、原命令、修订、状态和所有 Attempt 的身份、Worker、状态与围栏值。历史和新增回执中的命令、Run 均须为规范 UUIDv4。按作业类型和原命令重算 Run，拒绝跨类型重复的命令或 Run。预分配的准备命令不能出现在作业命令中，已消费的作业命令必须精确匹配本类型的派生 Run。
 
@@ -505,7 +519,7 @@ Linux 原生 `storage` 目标可先核对这五项生命周期和两项末帧的
 
 3.2 的数据源部署配置由 `ONLYALPHA_SOURCE_INSTALLATIONS` 指定。Binance 数据源的冻结配置钉住官方日档 ZIP、checksum、归档成员及验收用 exchangeInfo。样本为 2026-12-01 UTC 的 BTCUSDT 现货 1 分钟数据，exchangeInfo 原件 SHA-256 为 `1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b`。本地文件插件另有独立的安装目录、文件清单和配置修订。两路取数均通过正式 API 接收请求，由插件校验格式并返回标准 Bar。Backend 通过原 Intent、Attempt、WAL、ClickHouse 及 PostgreSQL 目录封存。宿主使用配对的 `ONLYALPHA_SEMANTIC_STORE_ROOT`、`ONLYALPHA_OPERATOR_SUBJECT_ID` 及获准的 ClickHouse 导入身份。查询入口与文件入口见 `OnlyAlpha market-source --help`。
 
-录制行情通过 Backend 的来源目录选择具体修订，按原 Segment 及物理证明从 ClickHouse 实读。独立观察在供应商或原导入文件离线时仍可查原准备。本机 `storage_admission_observes_exact_backtest_v2_preparation` 场景使用 `ONLYALPHA_BACKTEST_PREPARATION_FIXTURE` 指定的只读样本，包含经正式部署签发的 A/B 发布清单和已封存的来源选择。场景经正式入口创建策略和准备、重开原命令并校验样本，R1 的物理故障仅作用于其精确 Segment。整日取 1,440 根闭合 Bar，按收盘时点可见。3.2 的验收记录原预约与规则校验，3.3 验证原预约确认、实际执行、经济结果重算和接管，候选未发布时不能计作正式 Run 统计。
+录制行情通过 Backend 的来源目录选择具体修订，按原 Segment 及物理证明从 ClickHouse 实读。独立观察在供应商或原导入文件离线时仍可查原准备。本机 `storage_admission_observes_exact_backtest_v2_preparation` 场景使用 `ONLYALPHA_BACKTEST_PREPARATION_FIXTURE` 指定的只读样本，包含经正式部署签发的 A/B 发布清单和已封存的来源选择。场景经正式入口创建策略和准备、重开原命令并校验样本，R1 的物理故障仅作用于其精确 Segment。整日取 1,440 根闭合 Bar，按收盘时点可见。3.2 的验收记录原预约与规则校验，3.3 验证原预约确认、实际执行和经济结果重算。候选未发布时不能计作正式 Run 统计。实库接管按需另行验证，单独记录结果。
 
 回测准备夹具保持 `schema_version=1`。准备输入 V2、V3 的受理与重开仅使用[发布清单 V3](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#本地-backtest-准备发布清单)。夹具按同一语义库、实际签发原件和已授权主体提供下列内容。
 

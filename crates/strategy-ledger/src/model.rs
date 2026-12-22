@@ -2,6 +2,7 @@ use bigdecimal::{BigDecimal as D, Zero};
 use num_bigint::BigInt;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
+    execution_history::{HistoryError, ReceiptIndex},
     identifiers::{OnlyIdentifier, OnlyInstrumentId},
     numeric::OnlyDecimal,
     time::OnlyTradingDay,
@@ -167,7 +168,7 @@ pub(crate) fn formatted(d: &D, p: u8) -> String {
 pub(crate) fn key(family: &str, id: &str) -> String {
     onlyalpha_json::compact_text(&json!([family, id]))
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Reservation {
     pub order: String,
     pub original: D,
@@ -255,6 +256,29 @@ impl Line {
         json!({"allocation":self.allocation.record(p),"allocation_evidence":self.allocation.evidence,"mark":self.mark.normalized().to_plain_string(),"multiplier":self.multiplier.normalized().to_plain_string(),"market_value":formatted(&self.market,p),"unrealized":analytical_record(&self.unrealized,p)})
     }
 }
+/// 分录和权益时间线只追加。整页共享，分叉后只复制尾页的引用。
+#[derive(Clone, Default)]
+pub(crate) struct LedgerRows {
+    pages: Vec<Arc<[Arc<Value>]>>,
+    tail: Vec<Arc<Value>>,
+}
+
+impl LedgerRows {
+    pub(crate) fn push(&mut self, row: Arc<Value>) {
+        self.tail.push(row);
+        if self.tail.len() == 64 {
+            self.pages.push(std::mem::take(&mut self.tail).into());
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<Value>> {
+        self.pages
+            .iter()
+            .flat_map(|page| page.iter())
+            .chain(&self.tail)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Ledger {
     precision: u8,
@@ -270,6 +294,7 @@ pub(crate) struct Ledger {
     pub lifecycle: String,
     pub flags: BTreeSet<String>,
     pub reservations: BTreeMap<String, Reservation>,
+    terminal_reservations: ReceiptIndex<String, Reservation>,
     pub lines: BTreeMap<String, Line>,
     pub economic_version: u64,
     pub valuation_version: u64,
@@ -279,8 +304,8 @@ pub(crate) struct Ledger {
     pub day_start: D,
     pub day_external: D,
     // 已入账的正文不可变。候选状态可以共享它们，追加仍只改变当前候选。
-    pub entries: Vec<Arc<Value>>,
-    pub fee_entries: Vec<Arc<Value>>,
+    pub entries: LedgerRows,
+    pub fee_entries: LedgerRows,
 }
 pub fn equity_return(equity: &D, base: &D) -> Result<Option<String>, Error> {
     for value in [equity, base] {
@@ -294,14 +319,16 @@ pub fn equity_return(equity: &D, base: &D) -> Result<Option<String>, Error> {
 
 impl Ledger {
     pub fn new(initial: D, p: u8) -> Self {
+        let mut entries = LedgerRows::default();
+        entries.push(Arc::new(
+            json!({"kind":"INITIAL_ALLOCATION","amount":formatted(&initial,p),"sequence":0,"affects_cash":true}),
+        ));
         Self {
             precision: p,
             cash: initial.clone(),
             high_water: initial.clone(),
             day_start: initial.clone(),
-            entries: vec![Arc::new(
-                json!({"kind":"INITIAL_ALLOCATION","amount":formatted(&initial,p),"sequence":0,"affects_cash":true}),
-            )],
+            entries,
             initial,
             external: D::zero(),
             funding: None,
@@ -313,15 +340,45 @@ impl Ledger {
             lifecycle: "CREATED".into(),
             flags: BTreeSet::new(),
             reservations: BTreeMap::new(),
+            terminal_reservations: ReceiptIndex::default(),
             lines: BTreeMap::new(),
             economic_version: 0,
             valuation_version: 0,
             trade_sequence: None,
             max_drawdown: D::zero(),
             day_external: D::zero(),
-            fee_entries: vec![],
+            fee_entries: LedgerRows::default(),
         }
     }
+    pub fn reservation(&self, id: &str) -> Option<&Reservation> {
+        self.reservations
+            .get(id)
+            .or_else(|| self.terminal_reservations.get(id))
+    }
+
+    pub fn reservation_mut(&mut self, id: &str) -> Result<&mut Reservation, Error> {
+        self.reservations
+            .get_mut(id)
+            .ok_or_else(|| err("LEDGER_RESERVATION_UNKNOWN"))
+    }
+
+    // 仅由有限现金账本在本次守恒校验成功后调用，未知或待撤的预留继续参与后续核验。
+    pub fn archive_terminal(&mut self, id: &str) -> Result<(), HistoryError> {
+        if let Some(row) = self.reservations.get(id)
+            && row.terminal_outcome.is_some()
+            && row.remaining.is_zero()
+            && !row.unknown
+            && !row.cancel_pending
+        {
+            let (id, row) = self
+                .reservations
+                .remove_entry(id)
+                .expect("checked reservation");
+            self.terminal_reservations.bind(id, row)?;
+        }
+        Ok(())
+    }
+
     pub fn reserved(&self) -> D {
         self.reservations
             .values()
@@ -477,7 +534,7 @@ impl Ledger {
         snapshot
     }
     pub fn record(&self, p: u8) -> Value {
-        json!({"snapshot":self.snapshot(p),"reservations":self.reservations.iter().map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"lines":self.lines.iter().map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"external_occurred":self.external_occurred,"day_flow_occurred":self.day_flow_occurred,"day_external":formatted(&self.day_external,p),
+        json!({"snapshot":self.snapshot(p),"reservations":self.reservations.iter().chain(self.terminal_reservations.iter()).map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"lines":self.lines.iter().map(|(k,v)|(k.clone(),v.record(p))).collect::<BTreeMap<_,_>>(),"external_occurred":self.external_occurred,"day_flow_occurred":self.day_flow_occurred,"day_external":formatted(&self.day_external,p),
             "entries":self.entries.iter().map(Arc::as_ref).collect::<Vec<_>>(),
             "fee_entries":self.fee_entries.iter().map(Arc::as_ref).collect::<Vec<_>>()})
     }

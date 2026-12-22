@@ -1,0 +1,16 @@
+{
+  "task": "80820a280f799499ee49cc7def9426c1",
+  "goal": "缩短 Backend 3.3 Linux ARM64 库单测墙钟耗时，先并行独立库，同时保留原始证据和验收强度。",
+  "scope": "本会话 95a9 原生工作树。Linux 全库和走同一路径的多库交易黄金组按整库调度，Runtime 在首批，最多同时执行两个库，每进程一个 libtest 测试线程。调整现有编排、库选择回归与测试说明。",
+  "sources": [
+    "负责人本次直接指令、确认的 95a9 范围及转交要求",
+    "AGENTS.md 第 1.1、3、4 节，ADR 0159，docs/testing.md 单元测试，Worker Linux 计划第 24.11 节",
+    "scripts/unit_tests.py、tests/support/_backend_checks.py、tests/support/libraries.py、tests/issue/test_cargo_library_selection.py",
+    "原批次 68925ae327be0adda534529b9e5bd8b5 的 Linux 单测原始记录和 crates/runtime/src/tests/finite_cash_cycles.rs"
+  ],
+  "constraints": "保留所有测试、断言、原始日志、30 分钟硬上限与真实 120 秒时限。仅有界定向验证。禁止并发同一实库队列、启动超预算整体验收、修改主库、提交、推送、删除旧证据、新增脚本或依赖。",
+  "acceptance": "每目标沿用原有分批构建、列表发现和摘要校验。两个独立库可以重叠，第三库不能超额，逐库 stdout、stderr、结果和计时可区分，任何缺失、重复、异常、换件、非零均失败。单库和功能入口保持原范围。",
+  "failure": "无法证明隔离的对象不并发。失败停派并收齐已启动结果，缺证、超时、资源异常或用户叫停均停止受影响工作，保留日志，不重试掩盖失败。",
+  "rounds": [],
+  "clear": "负责人指定先按整库分组，只有安全且不引入不必要复杂度时才考虑库内分组。原规范逐库核对唯一汇总，整库优先能利用 Runtime 与其他库的重叠，故本批保留 4000 笔完整单例及原库唯一汇总，不拆同一二进制。无需改变业务验收或测试清单。"
+}
