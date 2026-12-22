@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::{model::*, reservation::Reservations};
 use num_bigint::BigInt;
 use onlyalpha_domain::execution_history::{
     CommandJournal, ExecutionHistory, HistoryError, ReceiptIndex,
@@ -24,7 +24,7 @@ pub struct Manager {
     pub(crate) config: Value,
     pub(crate) precision: u8,
     pub(crate) profiles: BTreeMap<String, Profile>,
-    pub(crate) reservations: BTreeMap<String, Hold>,
+    pub(crate) reservations: Reservations,
     // 请求、决定、来源和事实一经绑定即不可改写。候选只共享已接受的不可变绑定。
     pub(crate) decisions: ReceiptIndex<String, Arc<Value>>,
     pub(crate) request_inputs: ReceiptIndex<String, Arc<Value>>,
@@ -70,7 +70,7 @@ impl Manager {
             config: config_value,
             precision: p,
             profiles,
-            reservations: BTreeMap::new(),
+            reservations: Reservations::default(),
             decisions: ReceiptIndex::default(),
             request_inputs: ReceiptIndex::default(),
             request_orders: ReceiptIndex::default(),
@@ -94,8 +94,8 @@ impl Manager {
         }
         let holds: Vec<_> = self
             .reservations
-            .values()
-            .filter(|h| h.cluster == cluster && h.state == "ACTIVE")
+            .active()
+            .filter(|h| h.cluster == cluster)
             .collect();
         let notional: Decimal = holds.iter().map(|h| h.remaining_notional()).sum();
         let cash: Decimal = holds.iter().map(|h| h.cash()).sum();
@@ -125,7 +125,7 @@ impl Manager {
             "reservations":holds,"decisions":records(&self.decisions),"request_inputs":records(&self.request_inputs),
             "receipts":receipts,"kill_switches":self.kills,"audits":audits,"sequence":self.sequence,
             "admission_epoch":self.epoch,"economic_watermark":self.watermark,"time":self.now.as_ref().map(ToString::to_string),
-            "active_count":self.reservations.values().filter(|r|r.state=="ACTIVE").count()
+            "active_count":self.reservations.active().count()
         });
         state["request_orders"] = self.request_orders.record();
         state["aliases"] = self.aliases.record();

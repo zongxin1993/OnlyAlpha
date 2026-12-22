@@ -18,6 +18,7 @@ def list_cases():
   --case supervision::exit_waits_for_verifier
 --area storage-admission  丢失提交回执后查回原命令，禁止重复受理，需要 V2
   --case storage_admission_recovers_original_receipt_after_lost_commit_reply
+  --case storage_backtest_executes_original_sources_consistently  独立 V2 诊断空间，五种来源分别首次执行
 --area storage-takeover  失权、取消和异常退出后核对原尝试及队列，需要 V2
   --case control::storage_takeover_cancels_active_run
   仅整组可加 --extend-history。实库单例和具名组使用独立诊断空间。

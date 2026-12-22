@@ -106,8 +106,7 @@ impl Ledger {
             }
             let rid = text(&p["reservation"])?;
             let r = self
-                .reservations
-                .get_mut(rid)
+                .reservation(rid)
                 .ok_or_else(|| err("LEDGER_RESERVATION_UNKNOWN"))?;
             let gross = &principal + &charges;
             let terminal = boolean(&p["terminal_fill"])?;
@@ -120,6 +119,7 @@ impl Ledger {
             {
                 return Err(err("LEDGER_RESERVATION_SCOPE_OR_AMOUNT"));
             }
+            let r = self.reservation_mut(rid)?;
             r.sent = true;
             let covered = gross.min(r.remaining.clone());
             r.consumed += &covered;

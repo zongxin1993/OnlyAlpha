@@ -59,6 +59,12 @@ pub(super) fn check_lengths() {
         let max = if size == 18 { 17 } else { size };
         assert!(spot_frames::receive(&mut Unread, &[("a", max), ("b", 2)], &parts).is_err());
     }
+    // 单件求和合法，但 Vec<u8> 无法表示该容量，必须在读取正文前返回分配错误。
+    let parts = json!([part("input", usize::MAX)]);
+    let spec = [("input", usize::MAX)];
+    assert_eq!(lengths(&spec, &parts).unwrap(), [usize::MAX]);
+    let error = spot_frames::receive(&mut Unread, &spec, &parts).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
     for size in [
         PAYLOAD - 1,
         PAYLOAD,

@@ -404,10 +404,14 @@ def libtest_threads(env, filters=(), *, default=None):
     return [] if default is None else [f"--test-threads={default}"]
 
 
+def libtest_command(command, filters, env, *, default_threads=None):
+    return [*command, "--format", "pretty", "--color", "never",
+            *libtest_threads(env, filters, default=default_threads), *filters]
+
+
 def run_libtest(command, filters, cwd, env, *, default_threads=None):
     return subprocess.run(
-        [*command, "--format", "pretty", "--color", "never",
-         *libtest_threads(env, filters, default=default_threads), *filters],
+        libtest_command(command, filters, env, default_threads=default_threads),
         cwd=cwd, env=env, stdout=subprocess.PIPE, text=True, check=False,
     )
 

@@ -226,10 +226,10 @@ impl Manager {
         };
         let ac = cash_of(&account)?;
         let lc = cash_of(&ledger)?;
-        let ac_holds: Decimal = self.reservations.values().map(Hold::cash).sum();
+        let ac_holds: Decimal = self.reservations.active().map(Hold::cash).sum();
         let lc_holds: Decimal = self
             .reservations
-            .values()
+            .active()
             .filter(|h| h.cluster == cluster)
             .map(Hold::cash)
             .sum();
@@ -271,10 +271,9 @@ impl Manager {
             if let Some((ac, lc)) = pv {
                 let account_held: Decimal = self
                     .reservations
-                    .values()
+                    .active()
                     .filter(|h| {
                         !h.increasing
-                            && h.state == "ACTIVE"
                             && h.instrument == i
                             && h.position_side == position
                             && h.position_mode == position_mode
@@ -283,10 +282,9 @@ impl Manager {
                     .sum();
                 let cluster_held: Decimal = self
                     .reservations
-                    .values()
+                    .active()
                     .filter(|h| {
                         !h.increasing
-                            && h.state == "ACTIVE"
                             && h.instrument == i
                             && h.position_side == position
                             && h.position_mode == position_mode
@@ -314,14 +312,11 @@ impl Manager {
         for rule in &self.profiles[cluster].rules {
             let holds: Vec<_> = self
                 .reservations
-                .values()
-                .filter(|h| {
-                    h.state == "ACTIVE"
-                        && match rule.scope.as_str() {
-                            "CLUSTER" => h.cluster == cluster,
-                            "INSTRUMENT" => h.instrument == i,
-                            _ => true,
-                        }
+                .active()
+                .filter(|h| match rule.scope.as_str() {
+                    "CLUSTER" => h.cluster == cluster,
+                    "INSTRUMENT" => h.instrument == i,
+                    _ => true,
                 })
                 .collect();
             let amount = match rule.kind.as_str() {

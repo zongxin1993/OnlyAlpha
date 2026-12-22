@@ -1,0 +1,21 @@
+{
+  "task": "2801a5014f6c2d6499af673cf156ed1f",
+  "goal": "修正 T1 五路原预约执行的提前停派，在新独立受理配对完成同批 T1 与 T7 的定向回归和独立审核。",
+  "scope": "95a9 原生工作树的测试预算、时间边界反例、必要编排和测试说明。仅在源码树外为新批次准备临时工具、只读原件和配对。",
+  "sources": [
+    "本轮用户任务及独立受理与树外工具授权",
+    "PROJECT_CONSTITUTION.md",
+    "AGENTS.md §1.1、§3、§4.1",
+    "docs/superpowers/plans/2026-12-12-backend-stage-3-3-worker.md T1、T7、§27",
+    "docs/superpowers/plans/2026-12-22-w33-t1-t7.md",
+    "docs/testing.md",
+    "tests/issue/test_storage_backtest_reservation.rs:25",
+    "tests/support/_backend_checks.py:4580",
+    "上轮 Guard d72342231a2ac71ebce56f8a42b7125a 第 9 项及原始进度、队列终态"
+  ],
+  "constraints": "新一轮累计验证不超过 1800 秒。保留全部测试、业务断言、验收要求及真实 120 秒租期。严禁 Worker 实库接管、并发同队列、改产品、改主库、暂存、提交、推送或真实发版。",
+  "acceptance": "预算充足时第 739.1859 秒可开第五路。边界不足时拒绝新增预约。独立空受理队列实际完成查询、CSV、JSONL、Parquet、录制 R1 各 1 次，5 条轨迹及终态全部核实，T7 长窗精确通过，原始日志可核，独立复审按项核销。",
+  "failure": "超预算风险或缺证先停派并查回，保留原状态。失权、未决、观察不符、用例失败或无独立回执不得核销。",
+  "rounds": [],
+  "clear": "用户已明确授权新配对及树外工具，并确定当前轮累计上限和禁止操作。上轮已证实第 5 路被单例内预算拦截，原队列非空。需重算安全预留并在新隔离空间全程验证，原业务门槛均明确。"
+}

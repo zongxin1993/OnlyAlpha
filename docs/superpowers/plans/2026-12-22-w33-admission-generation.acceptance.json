@@ -1,0 +1,40 @@
+{
+  "acceptance": [
+    {
+      "id": "A33-BOUND",
+      "criterion": "当开始本批实测时，必须用同一单调时钟累计构建、准备、检查、失败和收尾，1800 秒内停止验证并记录真实状态。原断言、源码、计时门槛及已有工作树差异须保持不变。"
+    },
+    {
+      "id": "A33-SPACE",
+      "criterion": "当准备正式配对时，必须在原 onlyalpha-dev 中独占本批三个空间，分别核对测试库、语义 UUID、登录、签发、文件根和回环端点。初态依次为受理 V1、空队列 V2、独立安装 V1，必须拒绝混用、旧件及未决状态。"
+    },
+    {
+      "id": "A33-ARTIFACT",
+      "criterion": "当交付各空间时，必须用当前 Linux ARM64 冻结源码、锁文件和工具链核对 A/B 不同的 ELF、Generation、安装证明、双探针、storage 和 WASM，并逐空间查验四份独占只读交接和 A 激活回执。"
+    },
+    {
+      "id": "A33-INPUT",
+      "criterion": "当准备受理输入时，必须经正式入口核实原始官方行情、六份独立修订和授权、两根历史查询、R1 分段、同代两份及另一代 V3 清单、规则反例、签发及撤权夹具，缺证不得代填。"
+    },
+    {
+      "id": "A33-UPGRADE",
+      "criterion": "当显式运行 admission-upgrade 时，三组配对必须各自通过 19 项预检，受理库须从全新 V1 按顺序通过迁移权限与首次启用 2 项，核对 0098 新建与回滚、原决定重开和 V2。两个参考空间不得执行升级测试。"
+    },
+    {
+      "id": "A33-ADMIT",
+      "criterion": "当运行完整 storage-admission 时，必须重新核对三组各 19 项预检及 V2、V2、V1，受理组须严格按 11 项基础、13 项后续、1 项独立复核逐名执行且全部通过，零遗漏、零重复、零忽略。"
+    },
+    {
+      "id": "A33-MISMATCH",
+      "criterion": "当 A 的原工作遇到 B 激活时，B 在原决定签发前后尝试新受理均须返回 CONFLICT 且查回 NOT_ACCEPTED。A 须能完成原受理，B 重放须返回同一回执，恢复 A 后过时恢复须拒绝。错代查证和错代释放须分别返回 RUNTIME_WORK_GENERATION_BINDING_CONFLICT 和 CONFLICT。"
+    },
+    {
+      "id": "A33-RELEASE",
+      "criterion": "当原准备取消并释放时，必须核对唯一 RuntimeWorkReleased 与相同重复释放回执，A、B 重新受理均须拒绝为 MISSING_EVIDENCE。B 须查回原绑定与释放，隔离副本改主体或类别后重算摘要均须拒绝为 RESEARCH_RUNTIME_HISTORY_CORRUPT。"
+    },
+    {
+      "id": "A33-END",
+      "criterion": "当汇总结果时，必须核对两套清单、原始日志、逐例状态、实际退出码、原始凭据隔离、两参考空间零业务用例、无接管及原进程回收。未获当前源码独立复审通过或缺证时必须保留未核销项。"
+    }
+  ]
+}
