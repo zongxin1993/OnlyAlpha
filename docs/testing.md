@@ -420,7 +420,7 @@ Mac 提供 Linux 环境时，将上表输入按相对路径放在 `~/.config/onl
 | `supervision::launch_task_lost_after_handoff` | 原进程句柄交接后任务异常，同一 PID 终止并回收 |
 | `supervision::late_child_gets_no_input` | 监督期限后原进程迟到，原管道没有输入，收回原进程 |
 | `supervision::wait_error_retains_child` | 首次等待报错后仍以原句柄确认退出和回收 |
-| `supervision::exit_waits_for_verifier` | 子进程退出后保留许可至复核汇合。已回收且退出码为零时，持权取消与正常汇合只能进入锁内取消收尾，不能交接候选或重派，另一槽需独立完成。超时仍须隔离。另在原进程正常回收后让复核线程异常退出，不发送停止信号，先报告未决再释放，禁止将复核缺证记为进程失败 |
+| `supervision::exit_waits_for_verifier` | 子进程退出后保留许可至复核汇合。原进程退出 0 且回收后，执行槽持权取消时保留正常汇合的成功结果和尾随帧导致的确证协议失败，交由锁内取消意图裁决。另一槽在释放 EOF 屏障前独立完成。仅关闭停止端、复核缺证或超时不得据此确认取消或交接候选。原进程正常回收后复核线程异常退出时，先报告未决再释放，禁止将复核缺证记为进程失败。无库屏障只验证收尾判据，实库另核原尝试终态 |
 | `supervision::interrupt_before_descriptor` | 进程暂停时累计写字节和写调用均为零，原输出为空，中断后读到 EOF。未能截获该时点则失败 |
 | `supervision::interrupt_after_handshake` | 派发已获许可，原派发锁、管道和派发事件一致，在首个结果输出前中断 |
 | `supervision::abnormal_exit_after_success` | 原协议完整成功尾帧及 EOF 后核实异常退出，拒绝候选 |

@@ -1,8 +1,9 @@
 //! One bounded batch. Only this task owns the original writer connection.
 mod cancellation;
+mod finish;
 use super::{
     channel::{Commands, Reporter},
-    pipe,
+    pipe::{self, TransferError},
     process::{self, Completed, Event},
     schedule::{Control, Operation, Schedule},
 };
@@ -106,11 +107,8 @@ impl Active {
                 return Err("执行权已失效，停止原尝试。".into());
             }
             Ownership::CancelRequested => {
-                self.cancelled = true;
-                if let Some(stop) = self.stop.take() {
-                    // 只有已确认的取消才发送。失权、隔离和排空仍关闭通道。
-                    let _ = stop.send(());
-                }
+                // 回收后接收端可能已退出，持权取消仍需按锁内意图收尾。
+                let _ = process::confirm_cancel(&mut self.cancelled, &mut self.stop);
             }
             Ownership::Active => {}
         }
@@ -359,22 +357,16 @@ impl Batch {
                 if let process::Release::NotCreated { spawn, .. } = &release {
                     slot.spawn_error = *spawn;
                 }
-                slot.result = Some(if release.cancelled_after_join(slot.cancelled) {
-                    Err(Stopped::Cancelled)
-                } else {
-                    match release.outcome() {
-                        Ok(done) => Ok(done),
-                        Err(pipe::TransferError::Confirmed(failure)) => {
-                            Err(Stopped::Failed(failure))
-                        }
-                        Err(pipe::TransferError::Unverified(reason)) => {
-                            self.quarantine(index, None, Some(reason))?;
-                            // 已联结原监督任务，不再等待第二次 Released。
-                            self.slots[index] = None;
-                            return Ok(());
-                        }
+                let joined = release.joined_on_cancel(slot.cancelled);
+                match finish::decide(joined, release.outcome()) {
+                    Ok(result) => slot.result = Some(result),
+                    Err(reason) => {
+                        self.quarantine(index, None, Some(reason))?;
+                        // 已联结原监督任务，不再等待第二次 Released。
+                        self.slots[index] = None;
+                        return Ok(());
                     }
-                });
+                }
                 schedule
                     .enqueue(Control::Finish(index))
                     .map_err(|_| TIMEOUT)?;

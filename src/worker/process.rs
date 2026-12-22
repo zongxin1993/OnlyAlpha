@@ -8,7 +8,7 @@ use crate::{
     runtime_generation::VerifiedExecution,
     storage::attempt::{Claim, Failure},
 };
-pub(super) use lifecycle::Dispatch;
+pub(super) use lifecycle::{Dispatch, confirm_cancel};
 use lifecycle::{Pipes, Purpose, Supervisor};
 use onlyalpha_json::{Value, json};
 use pipe::TransferError;

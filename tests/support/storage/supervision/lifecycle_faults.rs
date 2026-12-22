@@ -1,5 +1,10 @@
 //! 只验证生产私有生命周期。没有受理、认领、数据库写入或候选交接。
-use super::lifecycle::{self, Exit, Launch, Pipes, Purpose, Supervisor};
+use crate::worker::history::{Failure, Stopped};
+#[path = "../../../../src/worker/control/finish.rs"]
+mod finish;
+#[path = "../../../../src/worker/pipe/transfer_error.rs"]
+mod transfer_error;
+use super::lifecycle::{self, Event, Exit, Launch, Pipes, Purpose, Release, Supervisor};
 use crate::{Stage, WAIT, report};
 use std::{
     io::{self, Read, Write},
@@ -15,19 +20,27 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinHandle,
 };
+use transfer_error::{TransferError, transport};
 
-type Event = lifecycle::Event<(), io::Error>;
-type Release = lifecycle::Release<(), io::Error>;
 type Slots = &'static Semaphore;
 
-struct Probe {
+struct Probe<E = io::Error> {
     slot: usize,
     started: Instant,
-    events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<Event<(), E>>,
     stop: Option<oneshot::Sender<()>>,
+    cancelled: bool,
 }
 
 fn setup(slot: usize, reservations: Slots, purpose: Purpose) -> (Supervisor<(), io::Error>, Probe) {
+    setup_probe(slot, reservations, purpose)
+}
+
+fn setup_probe<E>(
+    slot: usize,
+    reservations: Slots,
+    purpose: Purpose,
+) -> (Supervisor<(), E>, Probe<E>) {
     let (events, receiver) = mpsc::channel(5);
     let (sender, stop) = oneshot::channel();
     let started = Instant::now();
@@ -45,13 +58,18 @@ fn setup(slot: usize, reservations: Slots, purpose: Purpose) -> (Supervisor<(), 
             started,
             events: receiver,
             stop: Some(sender),
+            cancelled: false,
         },
     )
 }
 
-impl Probe {
+impl<E> Probe<E> {
     fn stop(&mut self) {
-        self.stop.take().unwrap().send(()).expect("停止端提前丢失");
+        assert!(
+            lifecycle::confirm_cancel(&mut self.cancelled, &mut self.stop),
+            "缺少停止端或接收端提前丢失"
+        );
+        assert!(self.cancelled && self.stop.is_none());
     }
 
     fn offset(&self, name: &str) {
@@ -70,7 +88,7 @@ impl Probe {
         ));
     }
 
-    async fn next(&mut self) -> Event {
+    async fn next(&mut self) -> Event<(), E> {
         let event = self.events.recv().await.expect("监督通道提前关闭");
         let slot = match &event {
             Event::Started(slot, _)
@@ -125,18 +143,21 @@ impl Probe {
             Err(mpsc::error::TryRecvError::Empty)
         ));
     }
+}
 
+impl Probe {
     async fn joined(&mut self, task: JoinHandle<()>, exit: Exit, slots: Slots, accepted: bool) {
         let Event::Released(_, proof) = self.next().await else {
             panic!("监督任务未汇合")
         };
         task.await.unwrap();
         assert!(proof.matches(Some(exit.pid), Some(&exit)));
-        assert!(!proof.cancelled_after_join(false));
-        assert_eq!(
-            proof.cancelled_after_join(self.stop.is_none()),
-            accepted && self.stop.is_none()
-        );
+        assert!(!proof.joined_on_cancel(false));
+        let joined = proof.joined_on_cancel(self.cancelled);
+        assert_eq!(joined, accepted && self.cancelled);
+        if joined {
+            assert_eq!(finish::decide(joined, Ok(())), Ok(Err(Stopped::Cancelled)));
+        }
         assert!(!proof.matches(None, None));
         assert!(!proof.matches(Some(exit.pid), None));
         assert!(!proof.matches(Some(0), Some(&exit)));
@@ -655,6 +676,18 @@ pub(super) async fn wait_error_retains_child(slots: Slots, purpose: Purpose) {
     assert_eq!(slots.available_permits(), 2);
 }
 
+fn launch_with_output(
+    owner: Launch<'_>,
+    reader: io::PipeReader,
+    writer: io::PipeWriter,
+) -> io::Result<u32> {
+    owner.spawn(move || {
+        let mut child = command().stdout(writer).spawn()?;
+        child.stdout = Some(OwnedFd::from(reader).into());
+        Ok(child)
+    })
+}
+
 pub(super) async fn exit_waits_for_verifier(slots: Slots, purpose: Purpose) {
     let other = OtherSlot::start(slots, purpose).await;
     let (supervisor, mut probe) = setup(0, slots, purpose);
@@ -666,13 +699,7 @@ pub(super) async fn exit_waits_for_verifier(slots: Slots, purpose: Purpose) {
     let (ready, at_eof) = oneshot::channel();
     let task = tokio::spawn(supervisor.start(
         Instant::now() + WAIT,
-        move |owner| {
-            owner.spawn(move || {
-                let mut child = command().stdout(writer).spawn()?;
-                child.stdout = Some(OwnedFd::from(reader).into());
-                Ok(child)
-            })
-        },
+        move |owner| launch_with_output(owner, reader, writer),
         move |pid, pipes| {
             echo_until_eof(pid, pipes, || ready.send(pid).unwrap())?;
             trigger.send(pid).unwrap();
@@ -714,6 +741,13 @@ pub(super) async fn exit_waits_for_verifier(slots: Slots, purpose: Purpose) {
     // 同样先证实原进程退出 0，再分别触发复核异常和持权取消。
     join_after_reap(slots, purpose, false).await;
     join_after_reap(slots, purpose, true).await;
+    for case in [
+        AfterExit::Trailing,
+        AfterExit::Closed,
+        AfterExit::Unverified,
+    ] {
+        verify_after_exit(slots, purpose, case).await;
+    }
 }
 
 async fn join_after_reap(slots: Slots, purpose: Purpose, cancel: bool) {
@@ -760,4 +794,115 @@ async fn join_after_reap(slots: Slots, purpose: Purpose, cancel: bool) {
         probe.joined(task, exit, slots, false).await;
     }
     assert_eq!(slots.available_permits(), 2);
+}
+
+#[derive(Clone, Copy)]
+enum AfterExit {
+    Trailing,
+    Closed,
+    Unverified,
+}
+
+async fn verify_after_exit(slots: Slots, purpose: Purpose, case: AfterExit) {
+    use super::frame;
+    let other = OtherSlot::start(slots, purpose).await;
+    let (supervisor, mut probe) = setup_probe::<TransferError>(0, slots, purpose);
+    let (reader, writer) = io::pipe().unwrap();
+    let mut held = writer.try_clone().unwrap();
+    let (ready, at_frame) = oneshot::channel();
+    let task = tokio::spawn(supervisor.start(
+        Instant::now() + WAIT,
+        move |owner| launch_with_output(owner, reader, writer).map_err(transport),
+        move |pid, mut pipes| {
+            let finish = pipes.gate.begin().unwrap();
+            let _stage = Stage::start("verify");
+            frame::write_frame(&mut pipes.input, b"{}").unwrap();
+            assert!(finish());
+            drop(pipes.input);
+            ready.send(pid).unwrap();
+            frame::read_frame(&mut pipes.output, frame::OUTPUT, true).map_err(transport)?;
+            if matches!(case, AfterExit::Unverified) {
+                return Err(transport(io::ErrorKind::OutOfMemory.into()));
+            }
+            Ok(())
+        },
+        Child::try_wait,
+    ));
+    let pid = probe.started().await;
+    probe.dispatch(purpose).await;
+    assert_eq!(at_frame.await.unwrap(), pid);
+    let exit = probe.reaped(pid).await;
+    assert!(exit.status.success());
+    probe.retained(slots);
+    let stopping = Instant::now();
+    match case {
+        AfterExit::Closed => {
+            probe.offset("close_after_reap");
+            drop(probe.stop.take().unwrap());
+        }
+        AfterExit::Trailing | AfterExit::Unverified => {
+            probe.offset(if matches!(case, AfterExit::Trailing) {
+                "trailing_after_reap"
+            } else {
+                "unverified_after_reap"
+            });
+            probe.stop();
+        }
+    }
+    other.finish().await;
+    if matches!(case, AfterExit::Trailing) {
+        // 读端发现首个尾随字节即可关闭。先编码，再将完整小帧一次写入管道。
+        let mut trailing = Vec::new();
+        frame::write_frame(&mut trailing, b"{}").unwrap();
+        assert_eq!(held.write(&trailing).unwrap(), trailing.len());
+    }
+    drop(held);
+    let Event::Released(_, proof) = probe.next().await else {
+        panic!("正常汇合未释放")
+    };
+    task.await.unwrap();
+    assert!(stopping.elapsed() < lifecycle::REAP_WINDOW);
+    assert!(proof.matches(Some(pid), Some(&exit)));
+    assert!(!proof.joined_on_cancel(false));
+    let joined = proof.joined_on_cancel(probe.cancelled);
+    assert_eq!(
+        joined,
+        purpose == Purpose::Execution && !matches!(case, AfterExit::Closed)
+    );
+    let Release::Joined {
+        operation,
+        reservation,
+        ..
+    } = proof
+    else {
+        panic!("未回收")
+    };
+    match (purpose, case) {
+        (Purpose::Execution, AfterExit::Trailing) => {
+            assert!(matches!(
+                operation,
+                Some(Err(TransferError::Confirmed(Failure::Protocol)))
+            ));
+            assert_eq!(
+                finish::decide(joined, operation.unwrap()),
+                Ok(Err(Stopped::Cancelled))
+            );
+        }
+        (Purpose::Execution, AfterExit::Unverified) => {
+            assert!(matches!(
+                &operation,
+                Some(Err(TransferError::Unverified(reason))) if reason == "FRAME_ALLOCATION"
+            ));
+            assert_eq!(
+                finish::decide(joined, operation.unwrap()),
+                Err("FRAME_ALLOCATION".into())
+            );
+        }
+        _ => assert!(operation.is_none()),
+    }
+    assert_eq!(slots.available_permits(), 1);
+    drop(reservation);
+    assert_eq!(slots.available_permits(), 2);
+    assert!(probe.events.recv().await.is_none());
+    probe.child_event("joined", pid);
 }

@@ -4,7 +4,7 @@ mod cancellation;
 pub(super) mod diagnostics;
 pub(crate) use onlyalpha::worker::schedule;
 #[path = "../../../src/storage/postgres/attempt/history.rs"]
-mod history;
+pub(super) mod history;
 use schedule::{Control, Operation, Schedule, ScheduleError};
 use std::time::{Duration, Instant};
 
