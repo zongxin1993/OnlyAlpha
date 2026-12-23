@@ -19,6 +19,66 @@ from support._backend_checks import (
 )
 
 
+def prepare_tree_registration(binding, record):
+    """用合成的外层观察和独立的七例预期覆盖完整登记核对，禁止写入实测目录。"""
+    import hashlib
+    from pathlib import Path
+    from support import _backend_checks as checks
+
+    out = checks.TREE_RUN_ROOT
+    if out != checks.ROOT.parent / "observations" or checks.TREE_ROOT != out.parent / "tree":
+        raise ValueError("离线用例必须使用独立目录")
+    out.mkdir(mode=0o700)
+
+    def encoded(value):
+        return (json.dumps(value, sort_keys=True, ensure_ascii=False) + "\n").encode()
+
+    def save(name, value):
+        with (out / (name + ".json")).open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(encoded(value))
+
+    def observation(name, args, lines):
+        save(name, [1, 2, args, 0, lines, ""])
+
+    stamp = "2026-01-01T00:00:00Z"
+    prior = record["prior"]
+    previous = {cid: dict(name=checks.TREE_PENDING[cid], code=125, started=stamp, finished=stamp,
+                          proof="a" * 64, path=str(out / cid)) for cid in prior}
+    observation("context", ["context", "inspect", "desktop-linux", "--format", "{{.Endpoints.docker.Host}}"],
+                f"unix://{Path.home()}/.docker/run/docker.sock\n")
+    observation("inventory", ["ps", "--all", "--no-trunc", "--filter", "label=onlyalpha.verify.batch",
+                              "--format", "{{.ID}} {{.State}}"], "".join(f"{cid} exited\n" for cid in prior))
+    inspect = ["inspect", "--type", "container", "--format"]
+    observation("states", [*inspect, "{{.Id}} {{.Name}} {{.State.Status}} {{.State.Pid}} {{.State.ExitCode}} "
+                           "{{.State.OOMKilled}} {{.RestartCount}} {{.State.StartedAt}} {{.State.FinishedAt}}", *prior],
+                "".join(f"{cid} {previous[cid]['name']} exited 0 125 false 0 {stamp} {stamp}\n" for cid in prior))
+    db = "".join(f"/{name} {letter * 64} running healthy {stamp} 0\n" for name, letter in zip(checks.DB_NAMES, "ab"))
+    observation("databases", [*inspect, "{{.Name}} {{.Id}} {{.State.Status}} {{.State.Health.Status}} "
+                              "{{.State.StartedAt}} {{.RestartCount}}", *checks.DB_NAMES], db)
+    record["databases"] = hashlib.sha256(db.encode()).hexdigest()
+    check = dict(prior=prior, pids=record["pids"])
+    pre = dict(check=check, previous=previous, clock=3, pressure=1, disk=2**31, socket=[1, 2],
+               dbsha=record["databases"], source=record["source"],
+               locks=[[1, i, 2, i, str(path)] for i, path in enumerate(checks.STOP_LOCKS, 1)])
+    save("precheck", pre)
+    cases = ("tree_normal", "tree_queued", "tree_late", "tree_replay",
+             "tree_frontend", "tree_timeout", "tree_disconnect")
+    if binding["scenarios"] != list(cases):
+        raise ValueError("短编译场景顺序不符")
+    expected = [dict(index=i, case=name, reason="closed" if i == 1 else name, watch_exit=0 if i == 1 else 125,
+                     trees=trees, observer_exit=0, arbiter_exit=0 if i == 1 else 125)
+                for i, (name, trees) in enumerate(zip(cases, (1, 0, 0, 0, 1, 1, 1)), 1)]
+    save("source", dict(binding=binding, check=check, expected=expected, files=2, guard="b" * 64,
+                        head="c" * 40, previous=previous))
+    save("registration", dict(authorization=record["authorization"], owner=record["authorization_text"],
+         session=record["session"], batch=record["batch"], clock=4, source=record["source"], guard_source="b" * 64,
+         binding_sha256=hashlib.sha256(encoded(binding)).hexdigest(), precheck=hashlib.sha256(encoded(pre)).hexdigest(),
+         directory=str(checks.TREE_ROOT / "consumed" / record["batch"]), request_sha256=hashlib.sha256(encoded(record)).hexdigest(),
+         expected=expected, bootstrap_mib=640, tree_mib=640, pairs=18, final=125,
+         receivers=["tree_live", "tree_wait", "tree_stdout_eof", "tree_stderr_eof", "tree_identity", "complete"]))
+
+
 def run_trees(batch, files, digest, image, databases):
     with (batch.evidence / "cases").open("x") as out:
         out.writelines(name + "\n" for name in TREE_CASES)

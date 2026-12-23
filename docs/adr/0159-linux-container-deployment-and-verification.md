@@ -1,9 +1,7 @@
 # ADR 0159 按目标平台验收后端二进制
 
 - 状态 Accepted
-- 按 [Backend 3.3 §24.14](../superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2414-本机测试工件自动交接) 修订决策 2，限定本机测试工件自动交接
-- 按 [Backend 3.3 §24.13](../superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2413-复用开发库验收真实-worker) 补充决策 4 的接入、切换与配对条件
-- 日期 2026-12-17，2026-12-19 按 [Backend 3.3 §24.11](../superpowers/plans/2026-12-12-backend-stage-3-3-worker-linux.md#2411-按二进制验收-worker) 修订开发验收边界
+- 日期 2026-12-17，2026-12-19 修订开发验收边界
 - Constitution Impact 为 NO
 
 ## 背景和范围
