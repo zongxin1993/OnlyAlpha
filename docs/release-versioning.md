@@ -118,6 +118,8 @@ Links, duplicate/escaping paths, missing/extra payload and same-version source d
 
 产品服务重建后，正式组合还须绑定前后端各自选定的版本、实际二进制和 Web 内容摘要，核对 HTTP 与 WebSocket 契约以及真实运行的兼容性。发行、安装、Generation 激活和实盘权限各自需要对应证据。
 
+未来 [Web 工程](architecture/web-workbench.md#构建产物与发布)发行时，核对源码、Node.js 与 pnpm 的实际版本、依赖锁文件、生成所用的契约与客户端、构建配置和静态资源。不得把构建机的凭据或缓存作为发行输入。单端升级也要核对实际组合及旧页面访问新服务时的拒绝与恢复行为，不因浏览器刷新而重发原命令。当前未设 Web 发行入口。
+
 ## 已退役市场插件
 
 Generic T0 Cash 的 Python 发行单元 `plugin-generic-t0-cash` 已停止参与当前 workspace、CI 与新发行。

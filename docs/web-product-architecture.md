@@ -1,17 +1,8 @@
-# OnlyAlpha Web Product Architecture
+# Research Studio 历史设计与浏览器职责
 
-> 新 Web 工作台的技术选型、前端分层和交互方案见[Web 工作台与前后端交互设计](architecture/web-workbench.md)。下文历史框架、页面和接口示例仅供理解原设计。
-
-> 本页保留 P8.4 Research Studio 的设计与 Web 权责边界。旧前端和产品后端均已从主线移除。本页中的工作区、路由和界面描述用于理解原设计，当前目录见[仓库与产品架构](repository-product-architecture.md)。
-
-> Forward productization note (ADR 0135): this document remains the detailed record of the P8.4 Research Studio architecture and its
-> reusable Research/authority constraints. It is **not** the permanent future navigation contract. New Web product work follows
-> `docs/web-product-development-mode.md`: a chart-centric, TradingView-referenced, product-driven vertical-slice workflow. Where the
-> Research-first shell/navigation in this document conflicts with ADR 0135, ADR 0135 governs future product organization. ADR 0092's
-> browser-authority rules and ADR 0094's renderer boundaries remain in force.
-
-
-This document describes the target Web product shape that P8.4 should implement and that later Backtest/Sim/Live Web surfaces should reuse where compatible. It complements [ADR 0092](adr/0092-web-scientific-workstation-and-browser-authority-boundary.md), which owns the durable architectural constraints. Exact pixels, component names, colors, and implementation details remain adaptable unless explicitly frozen by an ADR.
+> 新 Web 工程采用[工作台设计](architecture/web-workbench.md)与[产品开发方式](web-product-development-mode.md)。本页保留 P8.4 的研究流程、科学结果展示及引用依据。旧组件、目录、路由、阶段编号和接口示例不用于新开发。
+>
+> 浏览器职责沿用 [ADR 0092](adr/0092-web-scientific-workstation-and-browser-authority-boundary.md)，渲染器分工见 [ADR 0094](adr/0094-web-visualization-renderer-boundaries.md)。新工作台按 [ADR 0135](adr/0135-chart-centric-product-driven-vertical-slice-development.md) 围绕图表和用户任务组织，导航不受旧研究首页限制。
 
 P8.4.3 的原设计包含持久化工作区、研究构建器、提交和查询 Run，以及从已完成 Run 定位精确 Result 的路径。浏览器负责输入和展示，Definition 解析、Run 事实及科学证据归各自的领域与存储所有者。
 
@@ -653,49 +644,7 @@ The architecture should allow `System`, `Light`, and `Dark` modes even if Dark r
 
 ## 11. Frontend package boundaries
 
-A future Web client can organize its source by feature ownership.
-
-A target shape is:
-
-```text
-app/
-    shell/
-    router/
-    providers/
-    theme/
-
-features/
-    research/
-        new/
-        runs/
-        results/
-
-domain/
-    research/
-
-api/
-    research/
-
-components/
-    workspace/
-    inspector/
-    table/
-    chart/
-    form/
-
-shared/
-```
-
-Responsibilities:
-
-```text
-Feature → owns workflow and page composition
-Domain  → owns admitted client-side value models/projections
-API     → owns transport clients and DTO admission
-Shared  → owns reusable presentation primitives
-```
-
-Do not create a second client semantic model that competes with the canonical server contracts.
+原前端已退役。前端源码、正式客户端、领域查询、工作流和展示组件的分工见[工作台与前端分层](architecture/web-workbench.md#工作台与前端分层)。领域事实与权限仍归后端。
 
 ## 12. Future product growth
 
@@ -746,26 +695,8 @@ These can change through normal product implementation and review:
 - whether the Inspector is a drawer at a particular breakpoint;
 - exact component library;
 - exact command-palette implementation;
-- exact table/chart library, provided authority boundaries remain intact.
+- 表格呈现可按任务调整。图表库的自由替换条款已由 [ADR 0094](adr/0094-web-visualization-renderer-boundaries.md) 取代，渲染器变更需显式架构审查。
 
 ## 14. P8.4 implementation guidance
 
-P8.4 should not start by drawing all final screens against ad-hoc JSON. The recommended sequence is:
-
-```text
-1. Freeze/implement Research Studio semantic product contracts
-2. Add discovery/read contracts needed by structured authoring
-3. Implement New Research + Runs on the formal contracts
-4. Evolve Result/Artifact/Query evidence for scientific views
-5. Expand Results workspace only as evidence becomes available
-```
-
-Every UI feature should be traceable to one of three ownership classes:
-
-```text
-User intent owned by a formal versioned product/domain contract
-Operational fact owned by Research Run/PostgreSQL operational authority
-Scientific fact owned by immutable Result/Artifact authorities
-```
-
-If ownership cannot be identified, the feature is not ready to implement.
+旧实施顺序随原工程退役。建设顺序见[路线图](roadmap.md#web-productization-sequence)。展示内容仍须能追溯到正式意图、运行记录或已核验的科学结果，缺少事实来源时不应在浏览器补造。

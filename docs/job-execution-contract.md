@@ -1,18 +1,20 @@
 # 有限作业的冻结身份、结果计划与接口
 
-本契约落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。[Runtime](../crates/runtime/README.md) 承担内存执行。构建准入、任务认领、数据库输入与[原子发布](postgresql-job-publication.md)仍归产品宿主；原 Backend 退役后这些产品链路暂停。
+本契约落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。[Runtime](../crates/runtime/README.md) 负责内存执行。构建准入、任务认领、冻结输入与[原子发布](postgresql-job-publication.md)归产品宿主。
+
+当前 Rust Backend 已有[准入](../src/admission/)、[认领与租约](../src/storage/postgres/attempt.rs)、[输入读取与执行](../src/worker/)等接线。Worker 提供内存候选。完整结果的正式发布和对外查询仍待接入，不能以候选或创建回执代替发布。下文接口名说明契约职责，当前对外能力见[产品传输契约](architecture/product-transport-contracts.md)。
 
 ## 事实归属和权限
 
 PostgreSQL 拥有资产版本、构建程序／认证、Command／Run／Attempt／租约／取消及正式结果。ClickHouse 拥有 K 线及其精确版本。有限作业内存保存计算状态和未发布过程；持续交易正式意图、场所观察、成交、资金及因果事实逐步写 PostgreSQL。
 
-数据模型只能表达引用和检查值。`FrozenJobBinding::from_record`、`FactorExecutionBinding::check_certificate` 和 `ResultPlan::check_inventory` 均不产生认证、数据源访问、发布、定版、晋升或实盘许可。调用方提供的 READY、boolean、hash 和 JSON 不能代替所属 owner 的真实证明。运行角色不能直接通过写数据库绕过正式命令。
+冻结绑定、因子证书与结果清单的结构核对只能验证内容和引用，不能单独授予认证、数据源访问、发布、定版、晋升或实盘许可。调用方提供的 READY、布尔值、摘要和 JSON 不能代替所属模块的真实证明。运行角色不能直接通过写数据库绕过正式命令。
 
 ## 冻结身份
 
 单标的现货执行仅接受 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md) 的执行契约 `onlyalpha.backtest.spot-next-open-execution/2`、探针 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 与核准的当前组件。退役或混合声明整组拒绝，不能产生新认领或 Attempt。当前契约下原工作仍绑定原 Generation、冻结输入和授权。提交结果未知时查证原操作，不得另建 Run 重发。
 
-`FrozenJobBinding` schema1 使用现有 canonical JSON fingerprint 算法，身份字段包括：
+冻结作业的身份按所属版本的规范编码校验。下表按语义列出需要直接保存或经不可变引用核实的内容。不同作业的实际记录结构由各自的准入契约定义。
 
 | 字段 | 含义 |
 |---|---|
@@ -27,7 +29,7 @@ PostgreSQL 拥有资产版本、构建程序／认证、Command／Run／Attempt�
 | market | 原 Dataset snapshot、source revision、Bar 语义、商品集合、时间范围、版本／Seal／segment、轴、行数和内容摘要 |
 | result_plan | 下文完整正式结果成员的声明 |
 
-上表为 ADR 0152 的目标字段；当前源码仍按清退前的 `strategy_revision`／`signal_graph` 组合 Research 绑定。阶段 3–4 更新契约与全部调用方时同步替换字段并删除旧字段，不保留兼容 reader。
+[研究受理](../src/admission/research.rs)直接绑定 `factor_bindings` 和 `target_expressions`，不要求策略修订或信号图。[手工回测确认](../src/admission/backtest/confirm.rs)通过原准备、策略规格、准入与输入指纹关联精确版本。不能把两类作业拼成统一的客户端请求体，也不提供旧信号图的兼容入口。
 
 已有 Dataset／Source／策略版本指纹保持其所属算法，本模型只组合引用，不重新铸造这些事实身份。除已有 UUID4 身份外，摘要采用64位小写十六进制。引用完整性、真实内容和访问权限仍须 owning reader 验证，格式正确不是真实性证明。
 
@@ -43,7 +45,7 @@ Run 属业务 scope，不能随重试替换。Attempt、lease、fence、PID、�
 
 BUILDING／READY／FAILED 仅表示这个精确认证绑定的状态，不是整个参数域或作业状态。READY 且所有绑定相同才满足值一致谓词；真实证书存在、签发 owner、程序内容、关联和状态由 PostgreSQL owning reader 在准入时验证。版本创建自动构建并认证默认参数；新参数只做绑定和受影响认证，同一表达式版本不重新解析为另一份程序。未就绪作业明确拒绝，不在 Research 热路径补跑认证。
 
-数值规范 `DECIMAL28_HALF_EVEN_Q12_V1`：28位有效数字、HALF_EVEN、输出量化12位小数、统一正零；null／warmup／错误／除零由原语和输出类型显式定义。不能用二进制浮点或运算重排改变值；不能据此修改资金、数量或 Ledger 的所属精度。第一阶段只定义该绑定标识，程序执行和数值认证由第三阶段实现。
+[算子数值规范](../crates/operators/src/registry.rs) `DECIMAL28_HALF_EVEN_Q12_V1` 采用 28 位有效数字、HALF_EVEN、输出量化到 12 位小数、统一正零。空值、预热、错误和除零行为由原语与输出类型明确。不能用二进制浮点或运算重排改变值，也不能据此修改资金、数量或账本的所属精度。
 
 ## 正式结果成员和消费者
 
@@ -67,11 +69,11 @@ Research 不再发布 `SIGNAL_VALUES`；该角色随策略纯信号图退役，�
 
 ## 生命周期和失败分类
 
-沿用各所属模块现有 Run／Attempt、租约时钟、领域生命周期时钟及 fencing，不另建状态机。`validate_terminal_result` 目前复用既有 Backtest `RunState`，只表达完整发布与状态的一致谓词；Research 接线时同样遵循此规则，不将 Backtest 类型硬塞成其持久化状态。
+沿用所属模块的 Run、Attempt、租约时钟、领域生命周期时钟和执行权校验。研究和回测各自核对终态与完整发布的一致性，不另建状态机，不混用持久化状态。
 
 COMPLETED 必须同事务拥有完整正式结果；CANCELLED／FAILED 不发布部分结果或假零结果；活动状态不对外暴露正式候选。CANCEL_REQUESTED 是取消意图，不能自行撤销已完成发布。完成／取消竞争由正式 owner 在受控事务中裁定，不能靠本模块的值谓词改变状态。
 
-ContractError 分开表达 Invalid、MissingEvidence、Unavailable、Mismatch、NotReady、OutcomeUnknown、BudgetExceeded、UnexpectedResult。缺证、读失败和确定不匹配不是同一件事；OutcomeUnknown不是新的失败终态。它们是内部错误分类，尚未注册为新的公开HTTP错误码。
+内部错误按原因区分非法输入、缺证、暂不可读、确定不匹配、未就绪、结果未知、超出预算及结果异常。结果未知不能充当失败终态。公开 HTTP 错误须按真实操作另行定义，不能直接复制内部枚举。
 
 ## 分阶段接口和权限约束
 
@@ -83,7 +85,7 @@ ContractError 分开表达 Invalid、MissingEvidence、Unavailable、Mismatch、
 
 同一精确构建键在明确的 Read Committed 自有事务内通过 PostgreSQL 非等待事务锁隔离在途构建，已忙时结构化拒绝，只有正向 join 后才原子持久化证明。事务锁的生命周期参考 [PostgreSQL 18 锁文档](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS)；平台行为不替代 OnlyAlpha 的正文校验与事实归属。历史工件保留原严格验证，新作业没有旧受控执行回退。
 
-以下是实现者必须遵守的接口约定。产品宿主负责仓储 publish／observe／read 原语；read 直接由 PublicationRepository 实现，不另加空壳 ResultReader。其他接口按后续阶段落实，没有返回伪成功或 todo 的生产 stub。
+下表定义目标职责与核验要求，接口名用于说明分工。发布、观察和结果读取由产品宿主的同一仓储边界提供。尚未接入的操作不得返回伪成功。
 
 | 所属模块／接口 | 输入和输出 | 必需的真实检查 |
 |---|---|---|

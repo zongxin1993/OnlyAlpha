@@ -6,7 +6,9 @@ OnlyAlpha 是个人量化交易系统。本仓库面向后端研发，当前包�
 
 开发期只保留当前接口与认证方式。替换时同步更新调用方、样例、测试和文档，移除旧入口及兼容路径。现货执行所需的声明、工件与原工作绑定见 [ADR 0117](docs/adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md)。
 
-Rust Backend 一期使用根 `src/`，可执行目标为 `OnlyAlpha`。当前可运行 CLI。后续按 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md) 接入面向 UI 的版本化 HTTP/OpenAPI，以及供 Agent 进行因子研究的 MCP。
+Rust Backend 一期使用根 `src/`，可执行目标为 `OnlyAlpha`。当前有 [CLI](docs/cli.md) 和执行 Worker。按 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md) 接入面向 UI 的版本化 HTTP/OpenAPI 及供 Agent 研究使用的 MCP。实际入口见[产品传输契约](docs/architecture/product-transport-contracts.md)。
+
+[Web 工作台设计](docs/architecture/web-workbench.md)面向未来同仓库的独立 `web/` 工程。首版优先通过 HTTP 完成因子研究、回测和历史复盘，按需接入连续行情。当前尚未启用 Web 开发和整体验证。日常 Rust 构建无需 Node.js。
 
 每轮分别执行 `python3 scripts/unit_tests.py`、`python3 scripts/api_tests.py` 和 `python3 scripts/mcp_tests.py`。全库单测只跑一次。目前 HTTP/OpenAPI 和 MCP 各自报告未就绪，执行 0 项并退出 3。故障及恢复回归按需从 `python3 scripts/issue_tests.py --list` 选择，发版与兼容性检查见 `python3 scripts/release_tests.py --list`。两份清单只读。
 

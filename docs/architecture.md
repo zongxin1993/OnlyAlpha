@@ -1,23 +1,21 @@
 # OnlyAlpha Architecture
 
-本文档描述长期结构、依赖方向与 Authority 边界。当前实现事实必须由源码、测试和可执行行为判断；历史工程过程由 Git history
-保存，不在架构文档维护进度或验收状态。
+本文说明依赖方向与事实归属。目录和工程职责见[仓库与产品架构](repository-product-architecture.md)，产品接口见[传输契约](architecture/product-transport-contracts.md)。历史模型中的类名、阶段号、路径和版本只说明决策背景，不是现行入口。
 
 ## Repository taxonomy and protocol boundary
 
 ```text
-Web / Agent clients
-    ↓ versioned Product API（目标产品边界）
-Product HTTP adapter → Application Commands/Queries（产品宿主职责，原服务已退役）
-    ↓ explicit library ports and canonical semantics
-Reusable Rust libraries (crates/; Kernel and Infrastructure remain distinct)
-Concrete plugins (plugs/) → WIT / WASM host → public library ports
-Backend assembles concrete implementations; libraries do not import plugins.
+人 → Web 工作台 → 版本化 HTTP 命令与查询，按需订阅 WebSocket
+研究 Agent → 正式 API 或获准的 MCP 工具
+                         ↓
+Rust Backend → 应用层准入、权限、持久化、任务及恢复
+                         ↓
+OnlyAlphaRuntime → 研究计算或统一交易执行
+                         ↓
+公开端口 ← 宿主装配的市场、券商与数据源插件
 ```
 
-仓库采用一个 Cargo workspace，Rust 基础库统一版本，独立插件按各自工件发行。原前端工程及产品子包目录已移除。未来产品宿主负责 HTTP、应用命令和生命周期，Web 及 Agent 通过正式版本化 API 接入。Web 和 HTTP 位于交易内核之外，插件在 WIT 与宿主公开端口终止外部市场差异。
-
-现行目录见[仓库与产品架构](repository-product-architecture.md)。下文保留过往设计中的模块和阶段名称。产品权限、业务持久化及 API 接线待新宿主实现；有限回放入口见 [Runtime](../crates/runtime/src/trading/backtest.rs)。
+根 Cargo workspace 组织 Rust 组件。根 `src/` 中的 Backend 已提供 [CLI](cli.md)、存储接线和 Worker。上述产品服务与[Web 工作台](architecture/web-workbench.md)是目标边界。旧产品包、Python 宿主和 Gateway v1 已退役。Web 获准后在同一仓库的 `web/` 独立构建。交易内核不依赖产品宿主、前端或具体插件。
 
 Runtime 产品分类与迁移方向由 [ADR 0068](adr/0068-runtime-product-taxonomy-and-trading-semantic-equivalence.md) 决定；多市场
 拓扑与异构生命周期由 [ADR 0080](adr/0080-multi-market-platform-and-heterogeneous-runtime-lifecycle.md) 决定；目标 Live
@@ -26,7 +24,7 @@ Runtime 产品分类与迁移方向由 [ADR 0068](adr/0068-runtime-product-taxon
 
 ## 1. Architecture Principles
 
-OnlyAlpha 采用 Monorepo + 模块化单体 Core + 插件化 DataSource/Broker + typed Engine/Runtime composition。
+OnlyAlpha 在同一仓库内维护 Rust 基础库、产品宿主与插件。以下 Engine 表示宿主对实例的装配职责，同一交易实例的可变经济状态归 Runtime。
 
 核心不变量：
 
@@ -60,41 +58,9 @@ OnlyAlpha 是多市场平台：Domain 定义跨市场 canonical vocabulary，具
 
 ## 2. Engine / Runtime Model
 
-早期 `OnlyEngine` 设计用下图描述运行实例与工作负载的关系。当前 Rust 库的计算与交易门面为 [`OnlyAlphaRuntime`](../crates/runtime/src/lib.rs)。
+计算与交易执行统一经 [OnlyAlphaRuntime](../crates/runtime/README.md) 门面。Backend 固定执行输入和工件，管理准入、装配、生命周期与持久化。执行 Worker 在获准的任务和尝试下运行。正式结果由宿主按[发布契约](postgresql-job-publication.md)核验和提交，查询读取获准的事实。Worker 产出的内存候选不能充当正式发布。
 
-```text
-OnlyEngine
-├── Research Runtime
-│   ├── Research Job A
-│   └── Research Job B
-├── Backtest Runtime
-│   ├── Cluster A
-│   └── Cluster B
-├── Sim Runtime
-│   └── Cluster C
-└── Live Runtime
-    ├── Cluster D
-    └── Manual Workload E
-```
-
-`OnlyEngine` 是 Kernel 内部 execution composition owner，不是外部产品入口。产品调用链为：
-
-```text
-Web / Agent
-→ Versioned Product API
-→ Product Command / Query
-→ Application admission / Worker
-→ OnlyEngine (internal)
-→ Trading Runtime Planner / Research Workload Plan
-→ OnlyEngineRunAssembler
-→ Runtime Factory
-→ Runtime Product
-→ Trading Cluster or Research Job/Sweep
-```
-
-Engine 负责 Cluster Definition、typed specification/extension validation、Runtime environment grouping、Runtime/Cluster Session、共享资源引用、装配、生命周期、Result/Artifact 聚合、`user_data` 布局和失败清理。Engine 不拥有 Order、Position、Account 或其他交易经济状态。
-
-历史 Python 实现中，`OnlyEngine.run()` 驱动有限回测，流式任务和 Research 通过各自的生命周期方法运行。P7.11 当时拒绝在同一 Engine 中混合 Research 和 Trading。
+研究执行纯因子向量计算。回测、模拟和实盘复用同一事件主循环与经济状态机，事件源和时钟、券商两类端口承载模式差异。产品宿主不复制主循环，不直接改写订单、账户或仓位。原 Python `OnlyEngine` 装配类不再提供产品入口。
 
 独立启停仍是多实例产品宿主的设计目标。有限 Research 或 Backtest 完成后，其他 SIM 或 LIVE 实例继续按各自的授权和生命周期运行。跨实例结果和诊断仅提供只读汇总。
 
@@ -115,24 +81,17 @@ projection 不得反向驱动控制流，Recovery timeout 只作为 stuck-operat
 
 ## 4. Research Runtime
 
-Research Runtime 的正式边界是 Historical + Vectorized/Batch + Research-oriented。它只拥有有限执行状态；Dataset、Calculation、
-Statistics、Research Result 与 Artifact 仍由既有 immutable content-addressed Store 拥有，不属于 Runtime mutable authority。它不拥有
-formal trading Account、Position、Order、Broker、Market Product、Risk Reservation、checkpoint 或 durable Trading Transaction authority。
-
-目标研究链：
+研究使用历史数据执行有限的向量计算。它不执行策略回调，不拥有交易账户、仓位、订单、券商、风险预占或持久交易事务。输入版本、报告和正式发布由各自的持久化边界管理。
 
 ```text
-Historical Dataset
-→ Vectorized Indicator
-→ Factor / Feature
-→ Parameter Sweep
-→ Statistics
-→ Immutable Research Result / Artifact
-→ Query / API
-→ Web / Notebook / CLI
+冻结数据、计算定义和统计计划
+→ 声明式因子与独立评估标签
+→ 向量计算与研究统计
+→ 结果核验和正式发布
+→ 获准的查询与展示
 ```
 
-Research 可复用 MarketData Domain、Instrument、Reference、Calendar、canonical data model 和无交易副作用的 Indicator/Factor 定义。Research Job / Plan 描述 Dataset、Universe、Time Range、计算定义、Parameter Grid、Statistics 与 Output，不伪装成 Trading Cluster。
+研究可以复用市场数据、标的、日历和因子定义。一个因子只输出一个标量。交易侧通过相同冻结定义的事件内核计算，逐点结果必须一致。
 
 当前[研究统计库](../crates/research-statistics/README.md)根据输入和统计计划输出客观报告。参数搜索、调优和因子优选由外层负责。
 
@@ -243,20 +202,9 @@ callback；未处理输入的 checkpoint/restart/gap recovery 仍属于后续阶
 
 ## 6. Cluster / Strategy / Factor / Indicator
 
-ADR 0110 freezes the quantitative asset boundary without adding execution frameworks:
+按 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和 [ADR 0154](adr/0154-declarative-indicator-factors.md)，指标以声明式因子表达，使用同一套类型化算子图。研究和交易复用因子定义。策略读取已绑定的因子及只读交易上下文。研究候选和[手工策略准备](manual-backtest-strategy-validation.md)均可按各自证据进入回测，手工验证不得冒充研究结论。
 
-```text
-Operator → Indicator → Feature
-→ Factor → Factor Value/Score
-→ Strategy → Signal/Selection/Rank
-→ Portfolio/Risk/Execution
-```
-
-Calculation and its Graph remain the only calculation abstraction and DAG authority. Operator/Indicator are public reusable capabilities;
-production Factor/Strategy assets are private, while the main repository keeps non-production DB import seeds. Feature remains an
-output port, Factor carries a hypothesis, and immutable StrategyRevision remains runtime Strategy authority. Generic
-cross-sectional rank/percentile is Operator mathematics rather than a Factor hypothesis. Target and Research statistics remain
-orthogonal evaluation infrastructure.
+下文 Cluster 表示交易工作负载的隔离范围。
 
 Cluster 是 Trading Runtime workload：
 
@@ -270,57 +218,22 @@ One Strategy
 
 Cluster 是隔离容器，不是 Strategy，也不是 Research Job。它不拥有 Account/Position Manager、Broker 或 Clock，不访问其他 Cluster 私有 Order/Allocation/Ledger，不直接修改 Runtime state。
 
-同一行情时间片的交易计算顺序显式固定为：
-
-```text
-MarketData Validate / Process
-→ Cache / Aggregation
-→ Indicator
-→ Time-Series Factor
-→ Cross-Section Factor
-→ Factor Snapshot / Score
-→ Strategy
-→ Market Rule / Risk / Order
-```
+同一规范行情时间片先校验输入并推进冻结因子，再调用策略、换算订单意图并经市场规则和风控处理。研究标签不得进入策略可见上下文。
 
 Indicator 和 Factor 提供计算值。Python／Rust 策略回调读取冻结因子和只读交易上下文，返回维持或目标决策。Runtime 将目标换算为 `OrderIntent`，Portfolio、Risk、Order 和经济状态继续由各自模块负责。正式策略身份由不可变修订绑定。[现行策略契约](strategy.md)
 
-Trading Resolver 只验证 Revision 已绑定的 exact TRADING implementation，不导入或要求 RESEARCH runtime backend。Research Calculation
-在读取 Dataset 行前冻结 exact per-node implementation plan，并把 Result producer provenance 发布为独立 immutable Execution Evidence；
-Calculation Result identity 不包含 implementation identity。Completed Run 持有 exact Evidence fingerprints，legacy Run 缺少 provenance
-时不可 Freeze。Freeze 阶段只从 Run-linked Evidence 读取 historical RESEARCH implementation，并由 actual-backend Equivalence Evidence
-V2 验证 exact node + Research/Trading pair + system profile/corpus；current RESEARCH Registry 不得重解释历史事实。P9.0 BAR admission 只允许
-`FINAL_ONLY + RAW_ONLY`。Calculation registration 显式声明 `STATELESS/CHECKPOINTABLE`；Promotion 顺序只由
-`previous_record_fingerprint` 链重建，audit timestamp 不参与语义排序。
-
-Runtime-readable Strategy authority 固定为 `strategy/frozen-revisions`。`OnlyStrategyRevision(...)` 仍是 Domain constructor，但只有
-verified Freeze 可获得内部 publisher capability；Runtime、Cluster、Backtest、SIM 与 Promotion 只接收 reader capability。旧 raw
-`strategy/revisions` namespace 不会被自动信任、复制或用于 Runtime resolution。
+交易执行核对冻结版本所绑定的实现。研究来源的冻结须使用原运行关联的执行和等价证据，禁止用当前注册表重解释历史。手工来源须核对原验证、冻结关系与资格。只有已核验的不可变版本可进入对应执行流程，目录名、可变草稿或命令回执均不能证明资格。
 
 ### 6.1 Target LIVE Manual Workload
 
 目标 `MANUAL` workload 只存在于 LIVE，与 Strategy Cluster 并列但不伪装成 Strategy。它拥有独立 workload identity、Allocation、
 Ledger、operator provenance、permission 与 audit，mutable authority 仍由 Live Runtime 独占。人工订单从 authenticated
-Application/API 经 Engine 进入同一 Market Rule、Risk、Reservation、Order、Broker、Durable Transaction 与 Ordered Projection
+Application/API 经 Backend 进入同一 Market Rule、Risk、Reservation、Order、Broker、Durable Transaction 与 Ordered Projection
 链。Backtest、Sim、Research 不接受产品级交互式人工交易。
 
 ## 7. Runtime Environment Composition
 
-Kernel 内部组合链：
-
-```text
-OnlyClusterRunConfig
-→ OnlyRuntimeEnvironmentBuilder
-→ immutable environment identity / resource claims
-→ OnlyRuntimePlanner
-→ OnlyRuntimePlan
-→ OnlyEngineRunAssembler
-→ Runtime Factory
-```
-
-`OnlyRuntimeEnvironmentBuilder` 是 Runtime-shared semantics 的唯一投影，涵盖 clock/replay、DataSource、Broker、Account、Market/fee/reference 和 persistence。Planner 只按相同 environment 分组、生成稳定 Runtime identity 并验证 representative config；Assembler 只经 Factory Registry 选择具体 Runtime。
-
-`OnlyInfrastructureRegistry` 只校验 canonical claim、检测 key/fingerprint 冲突、引用计数和归零释放。相同逻辑资源 ID 配置冲突必须 fail closed，不得通过创建第二个 Runtime 产生两个 mutable global authority。详见 [ADR 0064](adr/0064-runtime-environment-composition-authority.md)。
+宿主按冻结配置核对时钟、事件源、券商、账户、市场规则、费用、标的资料及持久化绑定，向 Runtime 注入公开端口。仅允许复用语义相同且可共享的资源，保持实例身份稳定、生命周期独立。相同逻辑资源的绑定或指纹冲突时拒绝装配，不能创建第二个同名可变事实源。资源归属依据见 [ADR 0064](adr/0064-runtime-environment-composition-authority.md)。
 
 ## 8. Market Product Composition
 
@@ -507,8 +420,7 @@ Projection Ready 进度由 PostgreSQL 保存，进程丢失后恢复 typed owner
 Forward recovery 的约束不变：committed fact 不删除、不回滚、不按当前规则重算；失败 projection 不跳过；schema、identity 或
 fingerprint 不兼容时 fail closed。
 
-Backtest 与 SIM 各自具备其 lifecycle 下的进程丢失恢复闭环并共享 forward recovery semantics；Live 与长期生产 recovery 仍是
-后续任务。
+这些规则定义恢复目标。现有 [Worker](../src/worker/) 按原任务和新尝试处理有限作业接管。完整发布、持续交易进程恢复和实盘对账仍需按各自入口接入并验证。有限作业重算不能证明 SIM 或 LIVE 已具备恢复能力。
 
 ## 16. Result / Analytics / Artifact
 
@@ -521,24 +433,13 @@ Projection Ready Committed Fact
 → Artifact / Report
 ```
 
-Collector 是只读消费者，不从 Broker、EventBus 或最终 Manager snapshot 反推交易历史。Result/Artifact 必须稳定序列化、保持 Cluster/Runtime scope、使用 canonical Decimal/Enum/Timestamp，并通过 manifest、relative path 与 fingerprint 表达 provenance。
+Collector 只读已提交的正式事实，不从券商、事件通知或最终状态快照反推交易历史。正式结果按[原子发布契约](postgresql-job-publication.md)核对原 Run、获胜 Attempt、冻结绑定、完整成员及正文摘要。保持工作负载和运行范围、精确数值、枚举及时间语义。导出文件可用清单和相对路径组织，路径不能证明发布或结果身份。
 
-Observation 是只读诊断，不成为交易 authority，不能阻塞核心 Runtime，停止后不得继续增长。Research Artifact 与 Trading Result
-是不同 DTO/语义；P7.12 Research Web 的数据读取只通过 HTTP v2 Query/API 消费 immutable Artifact projection。Exact nanosecond 使用
-`bigint`，Decimal 使用 string；chart seconds/number 是可失败、不可反向传播的 presentation projection。
+运行观察只提供诊断，不阻塞执行，停止后不得继续增长。研究结果与交易结果各有独立语义。Web 通过正式查询按发布身份读取图表、统计和明细。精确十进制值、大整数时间和序号以字符串传输，图表使用的秒数和浮点坐标只用于显示，不能反向构造查询或业务事实。
 
-ADR 0138 adds a separate, non-publishing Application Chart Study Query for ordinary W3 observation. It consumes verified
-bounded owning Market Data reads and the same exact registered Calculation SPI backend, then projects
-`CHART_STUDY_TRANSIENT / DISPLAY_ONLY / NOT_A_RESEARCH_RESULT`. It owns no Research Command, Run, Attempt, Result, Evidence,
-Artifact or Runtime Work and does not acquire data. Formal W6 overlays retain Verified Artifact -> Research Query admission.
-The owner-approved ADR 0138 fourteen-family extension adds grouped numeric outputs and separately labeled owning-stream
-previews, without expanding formal Research readiness. Support requires the explicit numeric binding, real manifest/Provider/Catalog closure, trusted caller/source
-entitlement and resource proofs; metadata discovery is not execution permission. The renderer never computes semantics and
-transient values cannot be promoted into scientific or trading truth.
+按 [ADR 0138](adr/0138-chart-study-transient-evaluation-and-formal-research-separation.md)，临时图表指标由后端在获准的数据窗口和资源范围内计算，明确标为仅供展示。它不创建研究任务或证据，不触发数据采集。正式研究图层须核对原研究发布与查询权限。回测复盘读取该次回测的正式发布和冻结因子证据，手工路径不要求补建研究报告。浏览器不得将临时值升级为研究或交易依据。
 
-目标 Web 同时是 authenticated control client：生命周期和 LIVE Manual/Liquidation 请求经 Application/API → OnlyEngine → target
-Runtime Command boundary，必须具有 authorization、stable request identity、idempotency 和 audit。Web 不访问 Manager、Broker SDK
-或 Persistence，也不成为 Runtime control/economic authority。
+Web 采集用户意图，命令经正式 API 核验授权、原操作身份、幂等与审计。未来人工交易、实盘变更与清仓受独立权限约束。Web 不访问内部 Manager、券商 SDK 或存储，不向 Worker 发送控制命令。
 
 ## 17. Plugin Boundaries
 
@@ -582,59 +483,21 @@ identity. Backend derives private publication ordinals from verified history. Re
 submission; later current names are auxiliary and task titles remain editable. This is target design, with no legacy-data
 compatibility/backfill requirement and no change to current `description` fingerprint semantics.
 
-ADR 0111 remains the optional source/distribution loading contract for interoperability and executable materialization. It does not
-require a private checkout, editable install, wheel or package for DB-native authoring.
+### 原生工件与运行绑定
 
-ADR 0112 defines the common `onlyalpha.quant_assets` management SPI. Each Operator/Indicator/Factor distribution contributes a versioned, content-addressed
-provider to one immutable catalog generation. Refresh validates a complete generation and atomically publishes it for new work; existing
-work retains its prior snapshot. This management catalog does not replace Calculation Graph, `onlyalpha.calculations`, Product API, Freeze
-or StrategyRevision authorities.
+因子与策略修订确定语义，构建认证证明特定实现和参数，Catalog 确定可用内容，Runtime Generation 绑定实际执行环境。运行结果由对应研究或交易执行产生。版本、证据、资格、激活与实盘授权不能互相替代。
 
-ADR 0115 remains the exact identity/admission contract after authoring: positive-integer asset versions identify immutable Factor/Strategy
-semantics; implementation fingerprints identify exact executable code; positive-integer provider versions identify admitted content;
-immutable distributions identify released artifacts; Catalog Generation selects an exact provider set for new work; Research Evidence
-owns outcomes; and verified Freeze alone creates the StrategyRevision used at runtime. Git commit and deterministic authoring
-experiment identity are optional provenance for imported/exported work, not private authoring Authority. These identities cannot
-substitute for one another. Production private namespaces are `private.factor.*` and `private.strategy.*`; no `latest` aliases exist.
-
-Private Asset Draft/Revision validation and admission reject semantic/provider drift and retain failed history. A future DB-native
-Revision may be exported or materialized into an isolated candidate/provider artifact when an executable Provider is required, but
-that artifact is not the authoring Authority. Hot plug and rollback create/select isolated process generations for new work; they
-never reload modules or rebind an active Run/StrategyRevision. Missing exact historical artifacts fail closed rather than falling
-forward. Dynamic Research outcomes remain in OnlyAlpha Evidence, not Asset/Draft/Revision status fields or registries.
-
-ADR 0116 规定候选来源的执行绑定。Authoring Execution Generation 将确切 Revision、源码、候选可执行内容、Candidate Provider 和完整 Catalog Generation 绑定到同一执行组合。产品宿主须在认领前核对该绑定和保留的安装。普通 Research Worker 只能认领未绑定的 Run，Authoring Worker 只能在原事务性 Attempt Authority 中认领绑定到自身确切 Generation 的 Run。活动 Run 保持原绑定，Evidence 准入要求可执行 Provider 内容一致。Release、Catalog 激活、Strategy 晋级和 LIVE 授权各有正式归属。
-
-ADR 0117 规定发行工件与 Runtime 的绑定。与位置无关的 Distribution Artifact Manifest 绑定确切 wheel 字节、源码版本、Provider 内容、资产清单、实现指纹及已验证的执行身份。产品宿主的 Runtime Registry 负责核对内容寻址工件与完整 Provider、Catalog、实现闭包。后端准备流程绑定保留的隔离编写环境和原生可执行映像，再生成不可变 RuntimeGeneration。`PREPARING → READY` 只接受正式 RuntimeGeneration Validation Evidence。Worker 在具备认领能力前核对安装封印、保留的确切 wheel、安装文件摘要和完整实现闭包。
+新工作按 [ADR 0117 的原生 Rust 准入](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#native-rust-research-input-admission)核对冻结源码、工具链、目标平台、构建原件、实际加载的执行映像和验证证据。当前平台与交接要求见 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md)。受理固定工作与 Generation 的关联。Worker 认领与执行时再次核对原绑定、实际安装和执行权，缺证或错配即拒绝。原 Python 包发现、wheel 安装与未绑定任务的认领方式已退役。
 
 同一 Artifact Store 可以保留 [Rust 开发](rust-kernel-development.md#retained-native-diagnostic-artifacts) 定义的 SUPPORT 专用 Linux Kernel 诊断 ELF。其 target 和确切字节属于保留输入。正式准入仍要求相应执行工件及验证证据。
 
 旧 Python Generation manager 的比较服务和 Rust `predicate-diagnostic` 均已退役。[历史比较契约](predicate-comparison.md) 用于解释原诊断工件和记录。Runtime 准入和原生执行覆盖仍须独立验证。
 
-One append-only hash-chained generation ledger is the durable operational Authority for READY, `ACTIVE_FOR_NEW_WORK`, DRAINING/RETIRED
-and immutable work bindings. Activation and rollback are expected-current compare-and-set transitions; a Run reads the pointer once and
-retains its exact binding. Restart replays the committed facts rather than inspecting newest packages or process order. Historical
-StrategyRevision resolution matches exact RESEARCH/TRADING implementation fingerprints and fails closed when unavailable or ambiguous.
-`CatalogGeneration != RuntimeGeneration`, `StrategyRevision != RuntimeGeneration`, artifact identity excludes its locator, and neither
-release nor activation grants Agent or LIVE authority.
-
-### 原 Python 产品的 Generation 接线
-
-下文记录原 Worker 的绑定和领取流程。后端重写时需重新接入正式 Generation 与作业契约。
-
-The retired Core exposed the `onlyalpha.runtime_generation_work_authority` port and installed entry-point group needed by formal Research
-and Backtest admission/claim paths. The runtime-generation-manager supplies the sole concrete binding/activation Authority; Core workers do
-not import that infrastructure implementation. Formal admission binds the existing Product Run ID before durable queue acceptance, while
-claim predicates select only IDs bound to the process generation and execution rechecks the same immutable binding. Run stores remain the
-Run lifecycle Authorities and never become a second RuntimeGeneration-binding store.
-The generic Application binding port contains only Generation/work-binding operations. Backtest execution and result validation
-belong to its Backtest-specific port in `onlyalpha.backtest.runtime_generation`; they are not imported by generic Research
-consumers. The lifecycle-only Backtest composition supplies a rejecting executor, never a Python Engine fallback.
-If a Worker is started without both RuntimeGeneration arguments, it enters an explicit lifecycle-only no-claim composition: health,
-presence and shutdown remain operable, but the authority returns no eligible work and all bind/require operations fail closed. Supplying
-only one argument is invalid; formal claim capability always requires the pair and successful hosted-generation verification.
+运行环境的激活和回退只影响新工作，须核对预期的当前状态。既有任务保留原绑定，重启和接管按已提交记录恢复，不能按最新安装、进程顺序或文件位置推定版本。历史策略修订须能核实原实现及适用证据。
 
 ### DB-native Example / Private Asset Contract Parity
+
+下文示例范围记录原产品的资产验证背景。现行作者接口和示例见[策略契约](strategy.md)及[工作区结构](workspace_structure.md)。
 
 开源因子示例按来源及因子集放在[因子示例目录](../examples/factor/)。原产品曾从 `examples/private-assets/factor` 和 `examples/private-assets/strategy` 导入私有资产示例。产品契约要求公开示例与私有资产使用相同的导入、不可变版本、校验与执行边界；缺少公开示例覆盖时以 `EXAMPLE_CONTRACT_COVERAGE_REQUIRED` 拒绝。
 
@@ -650,18 +513,9 @@ OBV and Stochastic retain explicit financial inputs and do not create a second F
 
 ## 18. Public vs Internal API
 
-正式外部 Product 使用入口为：
+人通过 Web 与正式 API 操作。Agent 经版本化 API 或获准的 MCP 工具执行研究任务。面向 Web 的命令和查询采用 HTTP，连续推送使用 WebSocket。两者复用同一应用层授权和事实来源。传输层不拥有研究准入、命令身份、生命周期或重试权限，失败后不得改调 Runtime。
 
-```text
-Human → Web
-Agent / Automation → canonical versioned Product API
-→ HTTPS / JSON
-→ 产品 HTTP/WebSocket 传输边界（待接入服务）
-→ Product Command / Query
-→ Stateful Kernel / Application authority
-```
-
-产品客户端须遵循正式版本化 API。当前仓库没有产品 HTTP 服务、OpenAPI 入口、Python Product SDK 或产品 CLI。见[产品传输契约](architecture/product-transport-contracts.md)。传输层不得拥有研究准入、命令身份、生命周期或重试权限，也不得在请求失败后转去直接调用 Runtime。
+当前 Rust [CLI](cli.md) 已有参数入口。正式 HTTP、OpenAPI 导出、WebSocket、MCP 及新 Web 客户端仍待接入。命令可解析不代表已有服务。职责与生成方式见[产品传输契约](architecture/product-transport-contracts.md)。
 
 Runtime Planner、Environment Builder、Assembly Plan、Assembler、Session、Manager、Registry 内部容器、ExecutionProcessor 内部步骤、Projection applier、Recovery orchestration state 和 persistence schema 属于内部实现。
 
@@ -680,13 +534,13 @@ MarketData, Market Rule, Risk, Order, Execution authorities
         ↑
 Trading Runtime orchestration      Research Runtime orchestration
         ↑                                  ↑
-OnlyEngine planning / lifecycle / aggregation (internal)
+OnlyAlphaRuntime
         ↑
-Stateful Kernel / Application Command + Query
+Rust Backend 应用层、装配与持久化
         ↑
-Product HTTP Adapter
+正式 HTTP / WebSocket / MCP 适配层
         ↑
-OpenAPI-derived Web / external API consumers
+Web、获准的 Agent 与 API 客户端
 
 Concrete plugins → public Plugin API / Ports
 ```

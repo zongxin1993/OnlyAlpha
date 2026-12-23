@@ -1,8 +1,8 @@
-# OnlyAlpha Target Strategy Product Architecture
+# 早期策略产品设计与决策背景
 
-> Status: **Target / Reference Architecture**
+> 本页保留 [ADR 0093](adr/0093-decision-definition-graph-and-cross-runtime-semantic-equivalence.md) 所引用的早期模型。下文的受限决策表达式、研究先行流程和旧界面属于当时的设计，不能用于确定当前实现顺序或准入条件。
 >
-> 本文描述 OnlyAlpha 的长期策略产品语义、Research → Backtest → Sim → Live 晋升关系，以及 Web / LLM Agent 的目标操作边界。它不是当前实现完成声明，也不预先冻结 P8 之后的 milestone 编号。具体实现开始前仍必须重新读取当时 Repository truth，并通过 ADR 冻结最终类型、字段、状态机和 migration。
+> 现行[策略契约](strategy.md)采用 Python／Rust 回调。[纯因子研究](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)无需策略回调，研究与交易共用冻结因子定义。除研究候选路径外，[手工策略准备](manual-backtest-strategy-validation.md)允许不先生成研究报告。冻结、资格、证据与实盘人工授权要求继续适用。产品交互见[Web 工作台设计](architecture/web-workbench.md)。
 
 ## 1. 产品目标
 

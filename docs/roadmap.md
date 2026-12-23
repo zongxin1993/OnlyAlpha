@@ -46,58 +46,27 @@ Existing Spot foundation
 
 ## Research / Strategy / Promotion
 
-```text
-immutable Dataset Snapshot
-→ versioned Calculation / Factor / Feature
-→ deterministic Research Run and Result
-→ exact Evidence
-→ Freeze immutable Strategy Revision
-→ Backtest evidence
-→ SIM evidence
-→ explicit human-authorized LIVE promotion
-```
+- **研究路径。** 冻结数据、因子定义、参数和研究标签，执行纯因子研究。从已核验的结果选取候选，按所属契约冻结策略并取得回测准入。
+- **手工实验路径。** 按 [ADR 0148](adr/0148-manual-strategy-admission-for-experimental-backtest.md) 选择已发布的因子修订，定义策略并验证执行条件，经同一套定版、资格与准入机制准备回测。无需先生成研究报告。准备就绪后单独确认启动。手工验证证据只适用于对应的回测范围，不能代替研究证据或授予 SIM、LIVE 资格。
 
-同一 Strategy Revision 跨 Runtime 保持相同语义。Portfolio Profile、Execution Profile、Runtime Permission 和 capital binding 不进入
-Strategy identity。Agent 可执行 Research、Backtest、SIM 和 evidence analysis，但永远不拥有 LIVE Authority。
+[统一 Runtime](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 保持策略修订在回测、模拟与实盘中的执行语义。组合、执行环境、权限和资金绑定各有独立身份。晋升另行核验所需证据与授权，不能从一次回测成功推定。Agent 可在授权范围内研究、回测、模拟和分析证据，永远不拥有实盘权限。
 
 ## Product control plane
 
-Product capabilities 按以下依赖进入版本化 API：
-
-```text
-canonical application authority
-→ durable/idempotent Command or read-only Query
-→ API DTO mapping
-→ governed OpenAPI projection
-→ Web / Agent consumer
-```
-
-Runtime specification 与 Runtime instance 必须分离。Product Runtime 不从 YAML/JSON/ENV 或 direct Python Engine construction admission。
-Long-running work 在 durable admission 后脱离 HTTP request lifetime，由 Kernel/Worker/Runtime lifecycle authority 执行和恢复。
+人通过 Web 操作，命令行客户端复用正式 HTTP，Agent 通过显式登记的 MCP 工具使用同一应用层能力。查询只读，命令按原身份受理与查证。正式受理的长期工作脱离请求生命周期，由后端负责托管与恢复。连续行情与变化通知按需增加 WS，不新增写入通路。接口现状及导出边界见[产品传输契约](architecture/product-transport-contracts.md)。
 
 ## Web productization sequence
 
-在 foundational Kernel / Research / Backtest / Product API 能力存在之后，Web 产品化默认遵守 ADR 0135 的
-**Product-Driven Vertical Slice Development**，而不是继续 backend-first 横向铺功能。
+正式 Web 获准且相关能力具备后，遵循 [ADR 0135](adr/0135-chart-centric-product-driven-vertical-slice-development.md) 与[产品开发方式](web-product-development-mode.md)。以金融图表作为研究和交易证据的共同上下文，围绕用户目标组织页面。每次从可见操作、实际接口和缺失能力出发，交付一条可验证的完整流程。
 
-~~~text
-TradingView-like reference interaction
-→ concrete operator goal
-→ UI / product slice
-→ existing Product API inspection
-→ minimum missing canonical capability
-→ formal Product API
-→ browser integration
-→ E2E
-→ real operator use / dogfooding
-→ next slice
-~~~
+| 阶段 | 用户可以完成的工作 | 依赖与边界 |
+| --- | --- | --- |
+| 首版研究与回测 | 选取确切数据、因子或策略，提交研究或确认回测，离开后找回任务，从正式报告定位历史图表、成交和证据 | 版本化 HTTP、按需轮询、正式结果和复盘。先完成一条获准的流程，其他入口随能力开放 |
+| 连续行情 | 切换标的和周期，查看报价、历史与实时衔接，识别过期和缺口 | 按需接入 WS、自选列表和恢复。实时行情不阻塞首版历史复盘 |
+| 模拟交易 | 观察账户、订单、成交和风险状态，核查未决操作 | 另行授权，模拟券商与账户对账能力就绪 |
+| 实盘交易 | 人明确授权后执行获准操作，持续观察、对账与降险 | 独立核验实际执行能力、证据与人类授权。Agent 不得代为启用或变更实盘策略 |
 
-长期主工作区采用 chart-centric workstation 方向；Research、Backtest、SIM、LIVE 在保持各自 Authority 的前提下进入同一产品工作流。
-产品页面不得按内部 package/entity 一对一组织，也不得为了 UI 便利绕过正式 API。
-
-推荐 W0–W12 的具体工作顺序记录在 `docs/web-product-development-mode.md`。该顺序只表达建设方向，不表达任何阶段已经完成，
-也不拥有改变 Constitution、Architecture 或当前 Implementation Truth 的 Authority。
+画线、提醒、筛选、多图等功能按实际工作流安排。各阶段只描述依赖与建设方向，不作为任务授权或交付证明。具体技术和异常行为见[工作台设计](architecture/web-workbench.md)。
 
 ## Production execution sequence
 
