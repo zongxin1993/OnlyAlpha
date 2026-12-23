@@ -2568,7 +2568,7 @@ def backend_output(directory=None):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("等待同一 Cargo 输出目录的 Backend 快测结束", flush=True)
+            print("等待同一 Cargo 输出目录的 Backend 快测结束", file=sys.stderr, flush=True)
             fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
