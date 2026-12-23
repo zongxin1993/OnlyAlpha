@@ -86,7 +86,9 @@
 
 ### 第 3 步｜宿主预检、发布与恢复
 
-- **STORAGE-PREFLIGHT**。经实际 Backend 连接栈从 Mac 宿主直连已获准的现有测试服务。检查 PostgreSQL 精确库名及 `_test` 后缀、真实登录/有效角色、ACL、有序迁移账本及摘要，核对 ClickHouse 精确隔离命名空间及有效权限。预检只读。缺配置、错库、越权、迁移错配或不可达均非零退出。
+[第三阶段验收](2026-12-10-backend-stage-3-storage.md#实施顺序与内部关口)分别核对受理、Worker 执行及结果发布。正式二进制与实库接入遵循 [ADR 0159](../../adr/0159-linux-container-deployment-and-verification.md)。
+
+- **STORAGE-PREFLIGHT**。经实际 Backend 连接栈按本次验证用途只读连接已获准的现有测试服务。检查 PostgreSQL 精确库名及 `_test` 后缀、真实登录/有效角色、ACL、有序迁移账本及摘要，核对 ClickHouse 精确隔离命名空间及有效权限。预检只读。缺配置、错库、越权、迁移错配或不可达均非零退出。
 - **STORAGE-COMMIT**。使用迁移 0078/0085，发布四个现行成员、唯一获胜 Attempt 与终态。真实 pgwire 代理和明确同步点分别验证三窗。COMMIT 未转发且回滚后，持锁确认无发布、无结果成员和成功 Attempt。服务端已产生 `CommandComplete(COMMIT)` 后扣留成功回执并断开，调用端见 `OutcomeUnknown`，新的独立 reader 按原 Run 见唯一完整发布。原事务仍持原 Run 锁时观察为 `Unresolved`，保留原身份，释放后收敛。应用层故障注入可作定向回归，正式验收以真实事务、线协议和独立读回为据。 [PostgreSQL 协议流](https://www.postgresql.org/docs/18/protocol-flow.html) · [Convex #487](https://github.com/convex/convex-backend/issues/487)
 - **STORAGE-RECOVERY**。并发同主体同提交身份与相同请求只受理一次，同键异请求冲突。授权查询按主体、命令类型和原提交身份查 Command Receipt、冻结关联和原 Run。沿用原 Command Admission 与 Receipt 的归属和身份。确定未受理须由原命令的权威观察证明，单次读空、在途锁和读取故障不能签出确定未受理。认领持久化后、发布前，从已证同步点令真实 Worker 进程退出，新 Attempt 承接原 Run 和原冻结输入。旧 fence 发布拒绝且无副作用。独立低权限入口核对获胜 Attempt、完整成员正文和终态。原获胜许可重放同正文返回 `AlreadyPublished`。 [命令与回执契约](../../adr/0104-product-command-idempotency-and-kernel-recovery-closure.md) · [Airflow #58570](https://github.com/apache/airflow/issues/58570) · [原子持久化修复](https://github.com/apache/airflow/pull/65594)
 

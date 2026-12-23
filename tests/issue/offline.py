@@ -9,7 +9,7 @@ def reject(reason, fn, *args, **kw):
 
 
 def check_cargo_examples():
-    """合成边界回归。无登记、引擎、构建、系统信号或可消费的控制会话。"""
+    """合成边界回归。只用临时原件，不触碰现场登记、引擎、实测构建或控制会话。"""
     from .test_development_handoff import check_development_handoff
     from .test_preparation_permissions import check_preparation_permissions
     from .test_cargo_build_selection import check_cargo_build_selection
@@ -20,6 +20,7 @@ def check_cargo_examples():
     from .test_deployment_source_arguments import check_deployment_source_arguments
     from .test_storage_observation_inputs import check_storage_observation_inputs
     from .test_worker_group_selection import check_worker_group_selection
+    from .test_worker_memory_readiness import check_readiness_requests
     from .test_cargo_artifact_discovery import check_cargo_artifact_discovery
     from .test_storage_takeover_selection import check_storage_takeover_selection
     from .test_cargo_library_selection import check_cargo_library_selection
@@ -36,6 +37,7 @@ def check_cargo_examples():
     check_deployment_source_arguments()
     check_storage_observation_inputs()
     check_worker_group_selection()
+    check_readiness_requests()
     check_cargo_artifact_discovery()
     check_storage_takeover_selection()
     check_cargo_library_selection()

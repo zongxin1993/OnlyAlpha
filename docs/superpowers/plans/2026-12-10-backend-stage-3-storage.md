@@ -1,14 +1,14 @@
 # OnlyAlpha Backend 第 3 阶段实施计划
 
-基线为远端 `master` 的 `f68af1e8989d65fdc0e461af559a016b45a05d51`。规划工作树为 `/Volumes/workspace/.codex/worktreee/be21/OnlyAlpha`。开工前重新获取并核对远端基线，有变动先复核差异和计划。Constitution Impact 为 NO。依据 [一期五阶段计划](2026-12-09-backend-phase-one.md#阶段关口)、[有限作业契约](../../job-execution-contract.md)、[PostgreSQL 发布契约](../../postgresql-job-publication.md)、[ADR 0104](../../adr/0104-product-command-idempotency-and-kernel-recovery-closure.md)、[ADR 0151](../../adr/0151-postgresql-business-publication-and-memory-work.md)、[ADR 0152](../../adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和 [ADR 0157](../../adr/0157-rust-backend-root-layout.md)。
+Constitution Impact 为 NO。依据 [一期五阶段计划](2026-12-09-backend-phase-one.md#阶段关口)、[有限作业契约](../../job-execution-contract.md)、[PostgreSQL 发布契约](../../postgresql-job-publication.md)、[ADR 0104](../../adr/0104-product-command-idempotency-and-kernel-recovery-closure.md)、[ADR 0151](../../adr/0151-postgresql-business-publication-and-memory-work.md)、[ADR 0152](../../adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和 [ADR 0157](../../adr/0157-rust-backend-root-layout.md)。
 
 ## 需求复盘
 
-第 2 阶段已交付实际 CLI 参数契约及币安官方离线整日分钟模型。第 3.2 步目前已接通因子确认、不可变版本发布、构建和 READY 查回。根 Backend 已登记 CLI、预检和存储测试目标。原 Run 观察入口能核对原准备记录，在缺完整关联时返回 `MissingEvidence`。Dataset V2、两类 Generation 的确切关联、Novelty 决策和原 Run 原子受理是本次修订待实现的链路。
+本阶段按同一命令、正式回执、原 Run、冻结输入和执行代际核对因子研究与回测。能力是否已接通以正式入口与实际证据为准。
 
 | 需求 | 交付与关口 |
 | --- | --- |
-| S3-1 环境 | 从 Mac 宿主用实际 Backend 配置及驱动只读核对既有隔离服务，错连接、错库、越权、迁移错配或不可达时阻止应用与测试继续。 |
+| S3-1 环境 | 用目标环境的实际 Backend 配置及驱动只读核对既有隔离服务，错连接、错库、越权、迁移错配或不可达时阻止应用与测试继续。 |
 | S3-2 受理 | 以已授权主体和规范命令创建一次原 Run、冻结绑定和 Receipt。并发重复可读回原回执，冲突或越权无副作用。确定未受理可证明，在途或缺证继续观察。 |
 | S3-3 执行与恢复 | Research 和 Backtest 共用受理与生命周期接线，按各自 Runtime 入口执行。失联恢复保留原 Run、精确输入及 Generation，新 Attempt 取得现行 lease/fence 后才可工作。进程退出后能完成原 Run，旧 Attempt 不能提交。 |
 | S3-4 原子发布 | 一个 PostgreSQL 事务保存完整四成员正文与唯一发布、获胜 Attempt 和 Run 终态。提交结果未知时按原 Run 观察。独立低权限读者可在进程退出后重验全套结果。 |
@@ -32,7 +32,7 @@
 
 ### 3.1 宿主与只读预检
 
-- 根 `src/storage/` 管 PostgreSQL、ClickHouse 连接与读取。固定 PostgreSQL 连接、driver 及角色作用域，释放时核对原会话。角色恢复失败、连接关闭、取消或 COMMIT 未知时撤销该连接。沿用已选的 tokio-postgres 及 reqwest，根包直接接线。当前锁文件已有 reqwest 和 tokio，未登记 tokio-postgres。实施先核对要加的锁定版本、最小 feature、现有 feature 并集、许可、相关公告和 Rust 1.99.1；共享升级、换驱动和额外服务超出本案。
+- 根 `src/storage/` 管 PostgreSQL、ClickHouse 连接与读取。固定 PostgreSQL 连接、driver 及角色作用域，释放时核对原会话。角色恢复失败、连接关闭、取消或 COMMIT 未知时撤销该连接。沿用已选的 tokio-postgres 及 reqwest，根包直接接线。实际依赖和版本见[根包](../../../Cargo.toml)及[锁文件](../../../Cargo.lock)。
 - PostgreSQL 核对实际数据库名与独立配置的精确预期、`_test`、数据库语义 namespace、真实 LOGIN、有效角色、列 ACL、角色继承和 PUBLIC、对象所有权及授权选项。有序迁移账本的编号和摘要需与现行 SQL 原件相符，核对现行发布和控制约束实际存在。ClickHouse 核对 `currentDatabase`、有效用户／角色和获准测试命名空间内所需权限及结构。区分正常运行读角色和隔离测试数据准备身份。正常启动只读，缺前置记录具体服务、权限或迁移差异。只使用已授权的测试库与命名空间，现有宿主端口及凭据尚待实际核验，配置中无可假定的宿主转发端口。若缺隔离服务接入或原迁移账本的受控准备入口，停在本关并记录明确依赖，禁止以默认口令、管理员替代、放宽校验或开第二套拓扑填补。
 - 关口 `STORAGE-PREFLIGHT`。真实连接正例，缺配置、错库、PG 角色无权限或权限过宽、CH 错命名空间、迁移摘要不符和不可达各为负例。错误不输出凭据，预检无数据库修改。精确核对现有迁移包括命令、Run/Attempt、Job 发布、权限和胜者关联。仅实施所需的最小增量迁移，若发现正式契约与现存 SQL 冲突，提供差异和样本后按工程指南处理。
 
@@ -45,14 +45,12 @@
 - 同一原命令的写者在写之前共用按全局 Command ID 定位的 PostgreSQL 事务级锁，完整身份由原 Admission 唯一键与正文核对。独立观察在同一 authority 上尝试原命令锁，锁忙返回 `Unresolved`，取得后用新语句快照精确读原关系。完整已证回执返回原 Run，只有同一观察区间已排除在途写入、具备按该主体查询的授权且原关联确定无受理时，返回截至该观察的 `NotAccepted`。若 Admission 存在而回执缺失、事务状态不清、读失败或关联损坏，保持独立错误语义，禁止返回确定未受理。该证明不授予自动重提。
 - 关口 `STORAGE-ADMISSION`。同一合法宿主的两个应用调用按确定屏障并发提交，同主体同命令同请求读回同一 Receipt／Run，库存只有一份。覆盖同 ID 异正文、异命令、异主体，持锁在途与释放后的查证、确凿未受理、已受理但未发布、回执错配，以及读失败不签出已知结果。数据库受理提交回执丢失后，仅用原身份查回同一成功回执。使用真实应用命令与查询端口，测试准备仅提供原数据、环境和调用身份。
 
-#### 3.2 修订的环境与工件决定
+#### 3.2 验收环境与工件
 
-- 同一台 Mac、同一个 Docker Desktop、同一个 `onlyalpha-dev` Compose 项目。已只读检查 Docker daemon 为 Linux arm64，PostgreSQL 18.6 和 ClickHouse 26.3 健康，`onlyalpha-dev-database` 为原内部桥接网络。Mac 原生开发、构建、库单测、CLI、现有预检及离线回归照常执行。Mac 有库验证复用此前实测通过的宿主机专用回环转发及工程外配置，开跑前通过 Backend 预检核对实际目标、角色与语义库。原转发已退出时，授权恢复同一服务的短时固定上游回环转发，保持原网络和服务端口配置，无须重启两库。现有缓存未核实有可用的 Linux Rust 构建和验证镜像，交叉编译目标与链接工具也尚未就绪。
-- **本计划请求批准的例外**为 Docker Desktop 中一次性的 Linux arm64 工件构建和正式 API 功能验收，限定 3.2 的 ADR 0117 证据。批准后先按 ADR 0157 一期验证边界及工程指南记录例外，再接线。构建从隔离工作树冻结只读源码，使用仓内 Rust 1.99.1、`Cargo.lock`、已核对并按 digest 固定的 arm64 构建镜像与系统工具，锁定 target、features 和静态链接参数，构建时无数据库凭据。生成当前根包的正式 `OnlyAlpha` Linux arm64 ELF，目标优先采用 `aarch64-unknown-linux-musl`，检查 ELF 架构、静态链接、来源提交加冻结源码摘要、锁文件摘要、工具链、SHA-256 和大小。原始构建报告保留。镜像或静态链接闭环无法按上述要求建立时，停止工件验收。
-- Linux 工件验收进程只读挂载冻结源码和工件，使用独立受保护的文件根及最小测试角色。接入现有内部网络，用进程网络域内的固定上游字节转发提供本地回环 PostgreSQL 和 ClickHouse 连接。时序故障代理只用于原会话和正式 API 测试，核对它与实际服务、角色及语义命名空间的关系。容器无外部端口、Docker socket 或特权模式，构建和运行均使用短时任务。保留 Backend 现行明文地址约束与服务权限。
-- **本计划请求批准的测试数据范围**为在上述两库内建立一组新的逻辑验收命名空间，配套受保护的文件根和唯一语义库 UUID。原 `onlyalpha_storage_test` 已有正式命令历史，当前缺同一 UUID 的文件 owner 原件。显式部署操作负责初始化并核对新配对状态，保留原测试库和数据并复用原服务与卷。缺原 owner 的已有语义库继续报缺证，拒绝将新目录绑定为它的历史。在新命名空间发布两份经完整验证的正式 Linux 工件及其两份 Generation。由同一 operator 先激活第一份，再按账本 expected-current CAS 激活第二份，分别验证原 work 和后续 work 的准确绑定。两份工件均从同一冻结源码以显式记录的不同受控发布构建配置生成，以实测的不同工件、Core 闭包和 Generation 身份为准。获准的 operator 还在同语义库、控制宿主停止时走一次现有 `extend-strategy-research` 语义，核验原 V1 profile、owner 和政策，按原契约发布 extension、启用现行 Qualification enum2 和签出的 `experimental-backtest@1`。用同一作用域的缺 extension 或旧 enum1 输入验证拒绝。启动和普通业务调用由已有记录恢复。正式部署另行授权。 [部署 owner 合约](../../research-factor-input-preparation.md#product-preparation-and-deployment-owners) · [Qualification 扩展](../../research-factor-input-preparation.md#explicit-strategy-research-owner-extension) · [ADR 0157](../../adr/0157-rust-backend-root-layout.md)
-- **纯 Rust 工件契约补充提案**。当前原生路线采用 ADR 0117 的单一 Manifest2 `BACKEND_RUNTIME` ELF，按实际已实现的 Research 能力注册。由 Backend 工件 owner 核验实际 Linux 进程的 `/proc/self/exe` SHA、大小、target、版本和能力描述。通过正式本地 operator 的描述、验证与构建入口驱动同一应用用例，使正式因子证书绑定该 ELF 的真实构建与原语工件。Cargo 功能测试进程负责调用和断言。绑定的 tested Core 来自该 ELF 实际静态接入的 Rust Runtime／Calculation／Operators 的源码及依赖闭包、构建参数和经核验的能力及实现清单，与同一 Generation 的 Core execution identity 精确一致。先明确规范编码和可独立重算的内容，版本化新增当前 Rust proof，沿用原 RuntimeGeneration1 账本、工件身份与历史解释。实际工件 SHA 作为独立字段进入绑定，核心闭包摘要不能取代工件 SHA。ADR 0117 的旧 Manifest1、历史四字段描述和旧 Core 关联继续按原身份解释。批准范围包括将这条当前纯 Rust 证明规则写入现行 ADR 0117 和输入契约，旧 Python 后端、wheel 及运行器不接回。若发现现行规范不能在保留确切 tested-Core、安装验证和原工作绑定的前提下表达此路线，报告 `PLAN_CONFLICT` 并提交具体契约差异。
-- 功能正例须实际启动并复核所选 `OnlyAlpha` ELF。**新受理由与本次 Runtime Generation 绑定的实际 Linux ELF 单写宿主执行。** 在本次受理消费能力前，宿主从当前进程重新读取 `/proc/self/exe`，核对加载映像、原工件、验证记录、精确证书及本次 work 绑定。使用同一正式 ELF 的本地 operator 会话承载正式 Rust Backend API，经进程继承的专用管道传递有界请求和结果。宿主使用已认证的 operator 上下文构造主体，应用负责相同权限和原命令校验。测试驱动经该正式入口在同一宿主用确定屏障发起两个并发调用，并用真实连接故障验证独立恢复。在保留工件 A 的有效静态证明时，用工件 B 运行、或 A 不在并且尝试在其他映像受理原 work，必须拒绝新受理。已提交回执由独立观察按原授权、原命令和持久关系查回。测试进程自身的摘要、Mac Mach-O 认证和 ELF header 各自记录。此次 operator 接线限部署、工件验证和本地应用受理，阶段 4 的 HTTP、OpenAPI、MCP 及面向产品用户的 CLI 提交流程按原阶段安排。 [ADR 0117](../../adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#native-backend-calculation-capability-binding) · [Docker 内部桥接网络](https://docs.docker.com/engine/network/drivers/bridge/) · [Linux 进程可执行文件](https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html)
+- 按 [ADR 0159](../../adr/0159-linux-container-deployment-and-verification.md) 验证实际 Linux ARM64 静态 ELF。开发机复用原 `onlyalpha-dev` 的 PostgreSQL 和 ClickHouse。按[本机角色与工件交接](../../deployment.md#本机角色与工件交接)核对回环端点、受信输入和实际映像，禁止临时转发及另建数据库服务。
+- 受理与接管使用各自获准的隔离配对。只读核对测试库、语义库 UUID、ClickHouse 命名空间和受保护文件根。缺少原身份时不得用新目录替换原历史。准备、签发与读取权限分开，见[部署职责](../../research-factor-input-preparation.md#product-preparation-and-deployment-owners)及[资格扩展](../../research-factor-input-preparation.md#explicit-strategy-research-owner-extension)。
+- 按 [ADR 0117](../../adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#native-backend-calculation-capability-binding) 检查实际实现、安装证明和运行代际。构建及发现不交付数据库凭据。功能测试通过受测二进制核对实际能力，禁止夹具代签。
+- 功能正例须实际启动并复核所选 `OnlyAlpha` ELF。**新受理由与本次 Runtime Generation 绑定的实际 Linux ELF 单写宿主执行。** 在本次受理消费能力前，宿主从当前进程重新读取 `/proc/self/exe`，核对加载映像、原工件、验证记录、精确证书及本次 work 绑定。使用同一正式 ELF 的本地 operator 会话承载正式 Rust Backend API，经进程继承的专用管道传递有界请求和结果。宿主使用已认证的 operator 上下文构造主体，应用负责相同权限和原命令校验。测试驱动经该正式入口在同一宿主用确定屏障发起两个并发调用，并用真实连接故障验证独立恢复。在保留工件 A 的有效静态证明时，用工件 B 运行、或 A 不在并且尝试在其他映像受理原 work，必须拒绝新受理。已提交回执由独立观察按原授权、原命令和持久关系查回。测试进程自身的摘要、Mac Mach-O 认证和 ELF header 各自记录。此次 operator 接线限部署、工件验证和本地应用受理，阶段 4 的 HTTP、OpenAPI、MCP 及面向产品用户的 CLI 提交流程按原阶段安排。 [ADR 0117](../../adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#native-backend-calculation-capability-binding) · [Linux 进程可执行文件](https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html)
 
 #### 3.2 生产链路与验收顺序
 
@@ -69,7 +67,7 @@ Dataset 的独立数值用例使用 `Mean($close,3)`、观察区间 `[15:56,16:0
 
 #### 3.2 单独验收
 
-受理回归使用 `python3 scripts/issue_tests.py --area storage-admission --linux`。它先验证现有两库，要求 Mac 上已有的因子与观察回归、Linux 实际工件和上述四个关口的具名实测，覆盖现有 storage 目标内全部 3.2 受理与观察要求。工件和本轮验证输入必须与同一冻结源码、语义库、原命令及实际进程关联。缺原件、工件或运行器、用例缺失、跳过、零执行、关联错配或非零退出均使关口失败。传输工件或外部缓存必须由实际独立验证及重跑证明，不能提交预生成 JSON 代替执行。
+受理回归使用 `python3 scripts/issue_tests.py --area storage-admission --linux`。它先验证现有两库，在 Linux 上使用实际工件核对因子、观察回归和上述四个关口的具名用例，覆盖现有 storage 目标内全部 3.2 受理与观察要求。工件和本轮验证输入必须与同一冻结源码、语义库、原命令及实际进程关联。缺原件、工件或运行器、用例缺失、跳过、零执行、关联错配或非零退出均使关口失败。传输工件或外部缓存必须由实际独立验证及重跑证明，不能提交预生成 JSON 代替执行。
 
 新增测试至少分别具名覆盖 `storage_dataset_v2_seals_and_recovers_official_input`、`storage_dataset_v2_rejects_inexact_source_or_content`、`storage_generation_binds_loaded_linux_artifact_and_exact_work`、`storage_generation_rejects_mismatched_or_released_binding`、`storage_novelty_issues_and_rechecks_original_decision`、`storage_novelty_rejects_incomplete_or_superseded_cut`、`storage_admission_rejects_partial_commit_and_preserves_durability` 和 `storage_admission_observes_exact_backtest_v2_preparation`。原 `storage_admission_*` 所列五个尚缺场景及已有因子回归全部保留。每项由测试入口声明并核对执行结果。Mac 检查与 Linux 工件检查各保存实际平台、完整命令、退出码及原始日志。
 
@@ -77,7 +75,7 @@ Dataset 的独立数值用例使用 `Mean($close,3)`、观察区间 `[15:56,16:0
 
 #### 3.2 补齐 Backtest V2 首次准备
 
-本补充解决正式 `prepare_backtest` 首次调用缺少权威输入的问题。当前入口能查回已受理记录，合法的新请求返回 `MissingEvidence`。仍使用原 3.2 的 `STORAGE-ADMISSION` 关口、具名用例与检查清单。本次新增路径限于 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1` 的 `MANUAL_STRATEGY` 原准备受理。插件查询和本地文件继续使用 V2 的输入字段、原预约公式及历史回执。第三种输入需显式指定行情修订和窗口，采用下文的版本化准备正文。两种 origin 的既有精确读取语义继续适用。新 `FROZEN_STRATEGY` 请求缺原 Freeze、Qualification 和 Promotion 证明时拒绝。 [现行准备入口](../../../src/admission/backtest.rs) · [V2 准备契约](../../manual-backtest-strategy-validation.md#preparation-and-original-identity)
+首次准备和重复观察按 `STORAGE-ADMISSION` 核对。手工策略用例覆盖 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1` 的 `MANUAL_STRATEGY` 原准备受理。插件查询和本地文件继续使用 V2 的输入字段、原预约公式及历史回执。第三种输入需显式指定行情修订和窗口，采用下文的版本化准备正文。两种 origin 的既有精确读取语义继续适用。新 `FROZEN_STRATEGY` 请求缺原 Freeze、Qualification 和 Promotion 证明时拒绝。 [现行准备入口](../../../src/admission/backtest.rs) · [V2 准备契约](../../manual-backtest-strategy-validation.md#preparation-and-original-identity)
 
 | 顺序 | 实现与职责 | 通过条件 |
 | --- | --- | --- |
@@ -89,7 +87,7 @@ Dataset 的独立数值用例使用 `Mean($close,3)`、观察区间 `[15:56,16:0
 
 在现有正式本地 operator 加入独立只读的 Backtest 准备观察，由原准备命令 ID 定位并核对主体、完整规范输入与摘要、未来命令、准备状态及原回执关系、语义库和确定性预约公式。该查询使用独立 PostgreSQL 会话。锁忙、读失败或关系缺证保留相应未决、不可用或缺证状态。以原准备命令锁内的完整查证判断是否有原回执，同时保留现有 `observe_run` 对未来 Backtest 命令的观察。测试在原写会话退出后通过只读入口查证实际提交前中断无原回执，实际提交成功后丢回执仍能独立查回原回执及预约，再以未来命令断言 Run 受理状态。请求中的 `expected_active_generation` 是观察到的前任。后续实际运行所绑定的 Generation 仍由其所属阶段建立。 [工件与 Generation](../../adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md)
 
-验收沿用同一台 Mac、同一套 `onlyalpha-dev`、现有隔离语义库及冻结源码实编 Linux arm64 ELF。以现有正式本地 operator 和拥有者 API 完成策略发布、来源发布与授权、原准备首次受理、并发重放和独立观察。正式数据链仅用此前冻结的币安官方原件。测试代码限夹具准备、故障控制和断言，经真实连接验证提交前中断与提交回执丢失。具名 `storage_admission_observes_exact_backtest_v2_preparation` 纳入上述正反例，保留 Research、Dataset、Generation、Novelty 和临时角色撤销已有回归。修订后仍须通过八项 Guard 检查及当前源码独立复审才结算 3.2。
+验收沿用同一台 Mac、同一套 `onlyalpha-dev`、现有隔离语义库及冻结源码实编 Linux arm64 ELF。以现有正式本地 operator 和拥有者 API 完成策略发布、来源发布与授权、原准备首次受理、并发重放和独立观察。正式数据链仅用此前冻结的币安官方原件。测试代码限夹具准备、故障控制和断言，经真实连接验证提交前中断与提交回执丢失。具名 `storage_admission_observes_exact_backtest_v2_preparation` 纳入上述正反例，保留 Research、Dataset、Generation、Novelty 和临时角色撤销已有回归。按本节受理回归和独立复审核对结果。
 
 Constitution Impact 为 NO。产品与存储接线位于 Backend，`crates/` 继续提供通用回调、工件核验和交易语义，插件继续拥有 Binance 来源身份。补充范围限于原预约前的正式归属和 `ACCEPTED`。回测行情封存与 READY、创建 Run、Worker 认领和执行按 3.3 的原阶段安排。阶段 4 继续负责 HTTP、OpenAPI 和 MCP 接线，阶段 5 继续负责正式入口整体闭环和 `examples/backtest` 清退。出现无法表达精确策略、来源或发布身份的契约冲突时，记录 `PLAN_CONFLICT` 并停止受影响实现。
 
@@ -117,7 +115,7 @@ Backend 接收标的、查询起止时间、K 线周期和所选数据源。插�
 
    实施同步调整准备契约、版本化原件编码、精确读者、必要的前向 SQL 约束以及从准备、冻结到 Run 的有效调用方。新旧版本共用原命令锁、原预约和回执关系。V2 字节、指纹、历史读取及两类 origin 继续按原版解释。3.2 验收三种输入各自的正式受理与独立观察，并用已经封存的样本实测三者共用的规则校验。规则选择仍由请求中已钉住的 `release_manifest_fingerprint` 唯一确定。原作业在 READY 前重开其冻结行情及规则，3.3 依原预约把通过校验的输入交给同一 `OnlyAlphaRuntime`。查询型及本地文件型继续要求各自的活动配置和精确授权，local 修订钉住不可变文件清单。
 
-**验收。** 复用现有 Dataset 正反用例及 `storage_admission_observes_exact_backtest_v2_preparation`。测试只传入配置、原件与请求，控制故障并断言公开结果。插件负责外部输入解析和市场规则校验，Backend 负责封存行情读取。三种输入共享同一正式 Backend API、同一套 onlyalpha-dev，沿用八项 Guard 检查及当前源码独立复审。
+**验收。** 复用现有 Dataset 正反用例及 `storage_admission_observes_exact_backtest_v2_preparation`。测试只传入配置、原件与请求，控制故障并断言公开结果。插件负责外部输入解析和市场规则校验，Backend 负责封存行情读取。三种输入共享同一正式 Backend API、同一套 onlyalpha-dev，核对当批受理回归及当前源码独立复审。
 
 - **插件查询与文件输入。** 用真实已安装工件证明查询端实际收到了所给标的、时间窗和 K 线周期，核对 2026-12-01 UTC 完整币安官方现货日档的 1,440 根、时间轴、OHLCV、可见时点和来源。CSV、JSONL、Parquet 各从冻结文件取得同一组标准 Bar，用独立预期核对精度、顺序、边界及内容，确认无币安数据源安装也可读取。分别验证错文件摘要、错标的／周期、缺列、时间单位错、截断、越界路径和读失败。用仅有在线 history 能力或另一工件的安装申请冻结输入时，核对拒绝原因及没有本次成功 Seal。
 - **相同的市场规则校验。** 让插件查询、本地文件和已录制修订三路的相同规范样本经同一市场规则校验，分别核对实际调用的插件、原工件、规则版本、输入及结论。提供不相容的市场插件、规则覆盖缺口、结构正确但违反所选市场周期网格的 Bar，要求独立观察到校验拒绝且输入不具备启动资格。验证更换数据源不会隐式更换市场规则，更换规则须重新校验。本轮以样本上的真实校验结果为证，真实启动与统计在原执行阶段验收。
@@ -139,7 +137,7 @@ Backend 接收标的、查询起止时间、K 线周期和所选数据源。插�
 
 - **签发。** 现有部署 owner 核对实际语义库、部署授权、目标 Generation 的完整账本和 READY 安装，重开 Artifact2、原安装与验证证据，核实实际加载的静态 ELF 及保存的原工件。按固定版本和规范字段生成清单，正文绑定语义库 UUID、获准用途和准备 profile、Artifact2 manifest 指纹、原 ELF SHA-256／大小／目标／版本、Runtime Generation 指纹、安装证明指纹及原验证证据指纹。用现行规范编码计算独立 SHA-256，即本地输入中的 `release_manifest_fingerprint`。重用原受保护文件根、锁和原子发布能力，按清单摘要不覆盖发布并同步目录。相同输入重读同一正文；发布未知时按原摘要复验，正文不完整或不匹配时拒绝使用。清单的签发沿用部署 owner 权限和文件保护。 本次把市场规则选择纳入新签发的本地清单版本 2。部署 owner 从受保护的 profile 明确选择市场规则插件和快照，核对实际工件与只读规则原件后，保存其版本、精确 WIT world、工件 SHA-256、规范规则配置及快照指纹、适用市场／标的／区间及模拟口径。全部成员纳入同一清单规范摘要，按原身份保留对应工件和规则原件。相同 Generation 可以签出选择不同规则的不同清单。已签发的版本 1 和历史准备继续按原格式独立读回；缺少唯一规则选择的清单仅可查历史，不能为新的准备提供规则证明。
 - **受理。** 首次准备使用请求明确钉住的清单摘要读回同一版本和完整正文。按原账本生命周期屏障复核已安装映像、语义库、适用 profile、Generation 状态与 `expected_active_generation`。本阶段正例要求清单声明的 Generation、加载映像所属 Generation、账本当前激活 Generation 三者一致。保持该屏障直至原 PostgreSQL 受理事务提交结果确定，保护验证到落库之间的激活竞态。已受理请求先按主体和原命令核对精确原正文与回执；独立观察只查原历史关系，后续激活不会改写原准备。历史发布指纹继续按原格式解释。清单使用现有部署 ownership 和 Generation 账本，不新增激活指针或发布流水线。正式产品发行、生产部署和 Backtest 执行能力归后续独立授权。 首次受理须以请求中的清单指纹核对该版本 2 清单及其已签发凭证，按其规则引用重开工件、配置和快照。三种回测输入共用这条规则绑定。已接受的命令先查原受理关系；后续准备、执行和恢复均不能按部署当前默认值替代原清单。
-- **验收。** 在同一台 Mac 的现有隔离库上以两份真实 Linux ELF 独立复核清单全部成员及摘要。经部署 API 签发、重放和独立读回。经正式准备与观察 API 验证正确清单能生成原回执，错误或缺失清单、正文错配、另一可核验 ELF、跨语义库、错误 profile 或过期激活前任均不能受理。使用实际 A→B 激活验证新请求应拒绝旧 A 清单，A 已受理的原请求仍可独立查回。延续已登记的 `storage_admission_observes_exact_backtest_v2_preparation` 与原八项检查。
+- **验收。** 在同一台 Mac 的现有隔离库上以两份真实 Linux ELF 独立复核清单全部成员及摘要。经部署 API 签发、重放和独立读回。经正式准备与观察 API 验证正确清单能生成原回执，错误或缺失清单、正文错配、另一可核验 ELF、跨语义库、错误 profile 或过期激活前任均不能受理。使用实际 A→B 激活验证新请求应拒绝旧 A 清单，A 已受理的原请求仍可独立查回。延续已登记的 `storage_admission_observes_exact_backtest_v2_preparation` 用例。
 
 - **持久性确认。** 清单首次发布先同步原文件，再原子挂接并同步完整目录链。新受理在同一个生命周期保护范围内，使用已核验的原文件句柄确认其身份和字节，完成必要的原文件与目录链同步，并复核仍是同一原件，再允许 PostgreSQL 受理提交。复用现有保护目录的原身份同步能力。文件虽可见但持久性未能确认、同步失败或路径身份变化时拒绝新受理。显式部署重放只按原摘要查验并重新同步；恢复后保持原清单身份。验收控制真实文件发布与同步之间的故障，要求未能确认同步时不产生正式准备回执，完成同一清单的同步恢复后才可受理。文件故障夹具只控制 I/O，签发与回执观察均走正式入口。 [现有发布和同步边界](../../../src/storage/protected_files.rs)
 - **签发权限验收。** 同一具名场景用完整正确的工件和清单成员验证普通业务主体或只读身份仍不能签发，且独立观察确认没有新清单。普通 Backend 启动和业务准备只能消费精确已签发的清单。签发从部署入口受信的授权上下文取得，业务命令、普通 Node 写会话或请求字段均不产生签发权。授权部署 owner 的签发结果须可由独立入口按原摘要读回。
@@ -152,7 +150,7 @@ Backend 接收标的、查询起止时间、K 线周期和所选数据源。插�
 2. **限制数据库权限。** 原部署配置者执行具名迁移、登记与凭据配置。为该 LOGIN 仅授目标库连接、必要的 schema 使用、精确归属与授权记录查询、追加本地清单签发凭证和追加来源授权／撤销记录的列权限。签发者列由数据库从真实 `session_user` 写入，调用方无该列写权。约束绑定原语义库、部署身份、操作作用域及原内容指纹。授权原件不可覆盖。Node 对这两类授权原件仅可查询；业务表、Run、Receipt、来源行情和 Generation 激活仍走各自原有 owner。部署 LOGIN 无业务表写权限、对象所有权、建库建角色、授权选项、提升权限或切换为既有角色的能力；既有应用角色也不能切换为该登录。预检同时核对直接、继承、PUBLIC、函数及列权限，以及实际对象、约束和迁移校验和。配对库以外不授本次能力。 [登录权限](../../../src/storage/postgres/login.sql) · [原权限预检](../../../src/storage/postgres/grants.sql)
 3. **绑定授权与原件。** 清单正文继续由原 Generation 部署 owner 在生命周期锁内生成、按摘要发布并同步。独立登录在同次操作中追加仅含精确语义库、用途、profile、Generation、清单摘要及签发身份的授权凭证。文件与凭证分别证明内容和签发权。先确认文件与目录持久，再提交凭证，持生命周期锁到提交返回或进入结果未知处理。独立观察和新准备同时复核两件原件。只见其中一件、关联错配或未能读证时不能据此受理。文件同步后数据库提交前中断可由有资格的原部署入口按同一摘要恢复；提交应答丢失时先独立查原凭证与原文件，使用原唯一键收敛。对已受理准备，仍按原命令及原回执查回。
 4. **来源授权与撤销。** 使用同一部署登录在 PostgreSQL 中处理对业务主体的来源选择授权，原件钉住所属语义库、主体、Integration 及不可变修订、来源、环境、标的和操作。独立核对已发布 Integration 与经插件导入的官方归档之间的原采集关联。对同一作用域串行登记授权和撤销，依据原操作身份查回结果。新准备在原受理事务内按同一屏障重读有效授权并保持至提交。部署资格撤销也与正在签发的事务按该资格的同一屏障排序，取得屏障后以新语句复核有效登记与物理会话。关闭旧连接、命令结果未知和主体复用不能绕过这次核验。禁用 LOGIN 后另行撤销受保护登记，使已建立的连接也不能继续出具新授权。
-5. **实测与结算。** 在原 `--preflight` 和 `storage_admission_observes_exact_backtest_v2_preparation` 中验证两份真实 ELF、同一配对库和正式 Backend 入口。正例用专用登录签发、独立查原清单、授权精确来源、完成原准备及回执恢复。反例给 Node 完整正确的输入和与部署者相同的显示主体，分别用 Node、Reader、Builder 实际登录试签发及授权，断言均拒绝，独立观察确认没有新签发或授权原件。验证请求伪造身份、替换连接、错库、角色继承越权、签发者缺席及已打开会话的资格撤销。另验发布文件后提交前失联、提交后丢答复、同一来源撤销与新准备并发的两种先后顺序；重放只产生一份原凭证和原回执。管理员只做受控前置配置，功能正例使用最小权限身份。采用现有测试对公开入口的调用、真实连接故障控制和独立观察，沿用原八项检查及独立代码复审。
+5. **实测与结算。** 在原 `--preflight` 和 `storage_admission_observes_exact_backtest_v2_preparation` 中验证两份真实 ELF、同一配对库和正式 Backend 入口。正例用专用登录签发、独立查原清单、授权精确来源、完成原准备及回执恢复。反例给 Node 完整正确的输入和与部署者相同的显示主体，分别用 Node、Reader、Builder 实际登录试签发及授权，断言均拒绝，独立观察确认没有新签发或授权原件。验证请求伪造身份、替换连接、错库、角色继承越权、签发者缺席及已打开会话的资格撤销。另验发布文件后提交前失联、提交后丢答复、同一来源撤销与新准备并发的两种先后顺序；重放只产生一份原凭证和原回执。管理员只做受控前置配置，功能正例使用最小权限身份。采用现有测试对公开入口的调用、真实连接故障控制和独立观察，按受理回归和独立审查核对。
 
 授权记录的数据库写入保护与资格配置的更新保护共用事务锁，持锁后的检查以真实登录、启用的登记和用途为准。保护须覆盖直接 INSERT，检查触发器启用状态、固定函数正文和受保护的名称解析路径。部署会话中途失效不得转用 Node 写入。对未知提交，独立读者取得原操作屏障并读完整原件后才可判断已提交或确定缺席。凭证唯一键按语义库、用途和清单摘要定位；来源授权保留原操作、精确授权作用域和有序的授权／撤销关系。旧清单、旧准备与已完成回执继续按原版本解释。两份新工件均按本次新授权路径实测。
 
@@ -160,11 +158,11 @@ Backend 接收标的、查询起止时间、K 线周期和所选数据源。插�
 
 **凭据交付实测。** 在现有 `scripts/issue_tests.py` 的宿主编排中，将短时部署进程与普通 Linux 验证进程置于分开的进程与挂载命名空间，同用获准镜像、冻结 ELF 和原数据库网络。仅给部署进程挂载权限受限的专用凭据文件，连接配置显式读取这一文件。普通进程按用途白名单传环境并关闭无关文件描述符。普通验证容器、构建容器及其子进程均看不到该文件、相同凭据的其他路径、部署连接和可代其启动部署命令的控制端口。由宿主测试编排调用真实部署二进制；业务夹具只持公开的输入和回执。原门禁检查实际启动的部署、普通 Backend、独立观察、构建和本阶段已有子进程的环境键、挂载、可读权限和继承句柄。分别验证只有部署进程可用部署凭据建立经认证的连接；普通进程即使采用相同主体名和相同工件也无法取得该配置或调用签发。通过原启动路径对误注入凭据定位符或继承句柄做负例，要求拒绝启动或拒绝验收；输出只记录进程用途、存在性、权限及结果。3.3 的 Worker 在其接线阶段沿用同一启动隔离验收。 [现有 Linux 验证入口](../../../scripts/issue_tests.py) · [进程启动边界](../../../tests/support/storage/research_operator.rs)
 
-本次权限调整只申请上述登录、该库的授权记录、必要 ACL、预检及部署入口接线。获批后才在现有配对库配置新身份。3.2 的结算条件为同一源码通过八项 Guard 检查并通过独立代码复审。3.3 从该结算点之后开始。
+只有获权管理方可在现有配对内配置最小权限身份。登录、ACL、签发和预检接线按用途独立核验。
 
 ##### 3.2 独立复审修复与复验
 
-停用及切换采用上文单写者验收。以下工作落实原 3.2 的生产行为与实测要求，在同一 Mac `onlyalpha-dev` 上执行。测试只控制前置条件、故障或顺序，并通过正式 Backend 入口断言业务结果。沿用八项检查、当前源码独立复审和五阶段顺序。Constitution Impact 为 NO，写权、历史事实归属和阶段边界由原 owner 负责。
+停用及切换采用上文单写者验收。以下工作落实原 3.2 的生产行为与实测要求，在同一 Mac `onlyalpha-dev` 上执行。测试只控制前置条件、故障或顺序，并通过正式 Backend 入口断言业务结果。按实际调用边界取证并对同一源码独立复审。Constitution Impact 为 NO，写权、历史事实归属和阶段边界由原 owner 负责。
 
 | 发现 | 实现及通过证据 |
 | --- | --- |
@@ -181,28 +179,11 @@ Backend 接收标的、查询起止时间、K 线周期和所选数据源。插�
 
 单写者四序以依赖活动配置的 V2 首次准备取证。V3 已录制行情继续按原冻结修订与精确现行读取授权判断。
 
-实现后先复验受影响的真实用例，再冻结同一源码执行完整 Guard。独立复审逐项核对原日志与持久证据，3.2 所有发现关闭且 Guard 记录通过后，进入 3.3。
-
-##### 3.2 配对验收数据容量恢复
-
-隔离库 `onlyalpha_s32_01a259e3_test` 已累积 200 个私有因子资产，达到正式因子确认的库存上限。当前 Guard 第六项在 Linux 的四个用例中确认新资产均返回 `UNAVAILABLE`，单独复验同样失败。库存上限继续按现有行为执行。 [因子确认库存检查](../../../src/factor_confirmation/authoring.rs#L200)
-
-1. 在现有 Mac `onlyalpha-dev` 的 PostgreSQL 和 ClickHouse 实例内新建一组本轮专用的逻辑命名空间，配置一套新的 `_test` 库、语义库 UUID 和配对的受保护文件根。保留原配对库、原件及日志供查证，后续验收写入只使用新配对。复用现有容器、卷、回环端口和内部网络。Constitution Impact 为 NO。
-2. 管理员按现行迁移和既有最小权限范围配置新配对。Node、Builder、Reader、ClickHouse 按实际用途隔离，部署签发者仅获该新配对的显式资格，凭据仍由各进程独立领取。初始化后只读确认因子库存为空、两库与文件根的身份匹配。保留原预检的正反例及退出规则。
-3. 使用冻结源码的两份真实 Linux ELF，经正式 Backend 入口重新安装并激活 Generation，使用原官方 Binance 样本和已有格式夹具重新生成采集、封存、市场规则发布与授予的前置证据。准备、Run、Receipt 和观察证据由本轮正式入口实际产生。原配对的引用、原回执和通过记录保留原语义库归属。正式用例的第一项写入前记录因子库存和本轮配对身份，同一轮 Mac、Linux、独立部署与配对用例均核对这一组身份。
-4. 在新配对上执行原八项 Guard 与同源独立复审。使用正式入口验证此前四个失败用例和此前未进入的 Mac／Linux 配对场景，保留本轮前后库存计数和真实退出码。源码、工件、回执及日志随该轮绑定。各项时限按检查清单执行，测试断言、生产限额、五阶段顺序和结算标准维持现行约定，全部通过后进入 3.3。
-
-##### 3.2 Guard 第六项执行时限
-
-源码 `14180a51f820ac177060091d1066891706b76c83e9aefeac4398c63ca6d6aa98` 的第六项中，只读预检、Mac 11 项及 Linux 11 项均通过，实际分别耗时 17.58、888.37 和 2,164.10 秒。随后执行的 Mac 配对用例达到 3,600 秒总时限时被中断，Guard 退出码为 `124`。用该轮保留的 Linux 原命令上下文单独复跑，Mac 配对用例通过，耗时 529.01 秒。四批测试合计 3,599.06 秒，整个检查还包括启动、用例发现、工件校验和收尾。
-
-第六项 `storage-admission` 的总执行时限改为 4,200 秒。仍在同一配对环境串行运行原用例，保留实际退出码。全部八项以当轮 Guard 结果结算，随后对同一源码和对应工件做独立代码复审。其余七项时限、检查顺序、用例与断言、生产命令和锁等待时限、五阶段结算标准均按原约定执行。Constitution Impact 为 NO。
+3.2 通过[受理与发布专项](../../testing.md#功能测试与专项验证)及同源独立复审核对，保留退出码、原回执和持久证据。隔离库达到[因子库存上限](../../../src/factor_confirmation/authoring.rs)时停止新增，按[配对规范](../../testing.md#配对隔离与完整验证)核对空间归属及剩余容量。获权后才能准备新的隔离配对。禁止放宽业务限额、覆盖旧数据或将未决工作计作已完成。
 
 ### 3.3 认领、执行与恢复
 
-按 [3.3 §24.11](2026-12-12-backend-stage-3-3-worker-linux.md#2411-按二进制验收-worker) 和 [ADR 0159](../../adr/0159-linux-container-deployment-and-verification.md) 恢复开发验收。3.2 的分片和环境装配只作历史上下文，原断言和原件保留，按实际工件与角色验证。
-
-Worker 实库接管按 [3.3 §27](2026-12-12-backend-stage-3-3-worker.md#二十七实库接管按需回归)归入按需执行的 issue 测试。未选择时，接管专项不阻塞 3.3，也不计为通过。以下认领、执行与恢复的业务约束仍须满足。
+[ADR 0159](../../adr/0159-linux-container-deployment-and-verification.md) 规定二进制和环境边界。[Worker 验收场景](../../testing.md#worker-验收场景)覆盖认领、失权、故障隔离、统计与交易重算。实库接管按需明确选择，未选择时不阻塞 3.3，也不计为通过。
 
 - 在 `src/` 以职责拆分应用用例、输入装配与 Worker，按实际调用定目录。复用原 research/backtest Run 和 Attempt 表。认领、续租、终态及接管校验原 Run 修订、活动 Attempt、Worker、Generation，以及 Research 的 `attempt_number` 或 Backtest 的 `fencing_token`。按既有顺序锁原 Run／Attempt 后再取 PostgreSQL `clock_timestamp()` 判断租约，包括锁等待期间过期。用短事务完成认领和恢复 CAS，计算期间不持 Run 行锁。原 Claim 提交未确认时不派发。新 Attempt 前锁内确认原发布结论，旧 Attempt 过期且按现行规则可接管才执行。 [锁后时钟与续租参考](../../../database/postgres/migrations/0050_chart_native_execution_entry.sql)
 - 本阶段提供真实宿主进程入口 `OnlyAlpha worker`，由根 CLI 启动并监督有限作业。控制宿主启动时取得 ADR 0104 的 PostgreSQL 单写会话锁，确认同一 `AuthoritySession` 后接收应用命令、认领和发布。第二个控制宿主持有者未释放前拒绝启动。两个计算执行端可以竞争同一宿主的工作，计算端没有写权限。并发受理通过同一受权宿主的两个应用调用实测，测试连接可只持精确锁构造争用，不作为第二写者。恢复观察的写侧角色仍在当前持原单写锁的 AuthoritySession 临时切换，独立冷读用 job reader。原写连接撤销后，新会话只有重新校验并取得原单写锁才可继续观察和接管。

@@ -6774,14 +6774,15 @@ def watch_diagnostics(probe, raw, code, client, info):
 READINESS_ROOT = Path("/private/tmp") / f"oa33-memory-readiness-{os.geteuid()}"
 
 
-TREE_PLAN = "f9ad3e11539d253cfc264ef8694d6c02c300615ac2906c509b147166665ae3f3"
-TREE_ROOT = Path("/private/tmp") / f"oa33-compile-tree-{os.geteuid()}-{TREE_PLAN}"
-TREE_RUN_ROOT = Path("/private/tmp") / f"oa33-tree-run-{os.geteuid()}-{TREE_PLAN}"
-TREE_SESSION = "01a268a2-56a1-7e42-96fa-5884ebc2312c"
-# 仅本次已批修复，旧调用和未决对象均不得由换目录消除。
-TREE_SPENT = {
+# 只定位原登记和消费屏障。换摘要或换源码不能获得一个未消费的新目录。
+TREE_DIRECTORY_ID = "f9ad3e11539d253cfc264ef8694d6c02c300615ac2906c509b147166665ae3f3"
+TREE_ROOT = Path("/private/tmp") / f"oa33-compile-tree-{os.geteuid()}-{TREE_DIRECTORY_ID}"
+TREE_RUN_ROOT = Path("/private/tmp") / f"oa33-tree-run-{os.geteuid()}-{TREE_DIRECTORY_ID}"
+# 已知已消费的标识禁止跨用途或在授权号和批号之间复用。外层仍须核实全量记录。
+SPENT_PROBE_IDS = {
     "2f6cac72f66647078d60b341e7b6279b", "af0eda84393d4f8da67df38d33e24a4c",
     "4b5024120e2e4728958d6c1e6ebcd4f9", "45f457194a6543edbb5cbc7bb0fe95fb",
+    "9f495a97f8654449b524802ff087b0bc",
 }
 TREE_PENDING = {
     "120885c1de6fff542099b530cd8efebd50021e9b7cf45e6973936bf7024e4c09":
@@ -6828,8 +6829,7 @@ def tree_precheck(record, registration, originals):
     check = {k: record[k] for k in ("prior", "pids")}
     previous = pre["previous"]
     prior = record["prior"]
-    binding = {k: v for k, v in record.items() if k not in
-               ("authorization", "authorization_text", "batch", "prior", "pids", "databases")}
+    binding = {k: v for k, v in record.items() if k not in TREE_REQUEST_FIELDS}
     if (set(pre) != {"check", "previous", "clock", "pressure", "disk", "socket", "dbsha", "source", "locks"}
             or set(source) != {"binding", "check", "expected", "files", "guard", "head", "previous"}
             or tree_json(source["binding"]) != tree_json(binding)
@@ -6913,8 +6913,9 @@ def tree_anchor(evidence, source, *, consumed=True):
         code = 0 if index == 1 else 125
         expected.append(dict(index=index, case=name, reason=name if code else "closed", watch_exit=code,
                              trees=int(name not in TREE_EMPTY), observer_exit=0, arbiter_exit=code))
-    actual = dict(authorization=record["authorization"], owner=record["authorization_text"], session=TREE_SESSION,
-                  batch=record["batch"], source=source, plan=TREE_PLAN, guard_source=originals["source"]["guard"],
+    actual = dict(authorization=record["authorization"], owner=record["authorization_text"], session=record["session"],
+                  batch=record["batch"], source=source, guard_source=originals["source"]["guard"],
+                  binding_sha256=hashlib.sha256(tree_json(originals["source"]["binding"])).hexdigest(),
                   clock=reg["clock"], directory=str(evidence), request_sha256=manual[-1], expected=expected,
                   precheck=hashlib.sha256(tree_json(originals["precheck"])).hexdigest(),
                   bootstrap_mib=640, tree_mib=640, pairs=18, final=125,
@@ -6932,58 +6933,51 @@ def tree_anchor(evidence, source, *, consumed=True):
     return record, hashlib.sha256(tree_json(signatures)).hexdigest()
 
 
+REQUEST_FIELDS = frozenset({"authorization", "batch", "prior", "pids", "databases"})
+TREE_REQUEST_FIELDS = REQUEST_FIELDS | {"authorization_text", "session"}
+
+
 def readiness_binding(source, purpose=READINESS):
-    plan = ROOT / "docs/superpowers/plans/2026-12-12-backend-stage-3-3-worker.md"
-    checks = plan.with_suffix(".checks.json")
-    subject = dict(text=plan.read_text(), checks=json.loads(checks.read_bytes()))
-    attachments = set()
-    for line in subject["text"].splitlines():
-        if line.startswith("[") and "SHA-256" in line and ".md" in line:
-            name = line.split("](", 1)[1].split(")", 1)[0].split("#", 1)[0]
-            if (not re.fullmatch(plan.stem + r"-[a-z-]+\.md", name)
-                    or file_sha256(plan.parent / name) not in re.findall("[a-f0-9]{64}", line)):
-                raise ValueError("就绪登记的计划附件不符")
-            attachments.add(name)
-    if len(attachments) != 7:
-        raise ValueError("就绪登记的计划附件缺失")
-    digest = hashlib.sha256(json.dumps(subject, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    if purpose == TREE:
-        if digest != TREE_PLAN:
-            raise ValueError("编译进程树计划未核准")
-        return dict(purpose=TREE, argv=["python3", "scripts/issue_tests.py", *TREE_ARGS],
-                    root=str(ROOT), source=source, plan=digest, checks=file_sha256(checks),
-                    image=LINUX_IMAGE, toolchain=LINUX_TOOLCHAIN, scenarios=list(TREE_CASES),
-                    command=TREE_COMMAND, tools=OfflineProbe.bootstrap_paths(file_sha256(ROOT / WATCH_SOURCE)),
-                    compose=file_sha256(ROOT / "deploy/docker-compose.verify.yml"))
-    if purpose != READINESS:
+    """从实际专项输入复核登记范围。生成这些字段不授予实测权限。"""
+    if purpose not in (READINESS, TREE):
         raise ValueError("未登记的用途")
-    return dict(purpose=READINESS, argv=["python3", "scripts/issue_tests.py", *READINESS_ARGS],
-                root=str(ROOT), source=source, plan=digest, checks=file_sha256(checks),
-                image=LINUX_IMAGE, toolchain=LINUX_TOOLCHAIN, watch=file_sha256(ROOT / WATCH_SOURCE),
-                compose=file_sha256(ROOT / "deploy/docker-compose.verify.yml"))
+    if not isinstance(source, str) or not re.fullmatch("[a-f0-9]{64}", source):
+        raise ValueError("冻结来源摘要不符")
+    args = TREE_ARGS if purpose == TREE else READINESS_ARGS
+    binding = dict(contract="onlyalpha.worker-probe/2", purpose=purpose,
+                   argv=["python3", "scripts/issue_tests.py", *args], root=str(ROOT), source=source,
+                   image=LINUX_IMAGE, toolchain=LINUX_TOOLCHAIN,
+                   tools=OfflineProbe.bootstrap_paths(file_sha256(ROOT / WATCH_SOURCE)),
+                   compose=file_sha256(ROOT / "deploy/docker-compose.verify.yml"))
+    if purpose == TREE:
+        binding.update(scenarios=list(TREE_CASES), command=TREE_COMMAND)
+    return binding
 
 
 def readiness_request(raw, source, purpose=READINESS):
     record = json.loads(raw)
     binding = readiness_binding(source, purpose)
-    fields = {"authorization", "batch", "prior", "pids", "databases"}
+    fields = TREE_REQUEST_FIELDS if purpose == TREE else REQUEST_FIELDS
+    if (not isinstance(record, dict) or set(record) != binding.keys() | fields
+            or any(record[key] != value for key, value in binding.items()) or raw != tree_json(record)):
+        raise ValueError("就绪登记的参数、用途或来源不符")
     if purpose == TREE:
-        fields.add("authorization_text")
-        approval = record.get("authorization_text") if isinstance(record, dict) else None
+        session = record["session"]
+        if (not isinstance(session, str) or not re.fullmatch(
+                r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", session)
+                or not UUID(session).int):
+            raise ValueError("缺少实测授权会话")
+        approval = record["authorization_text"]
         if (not isinstance(approval, str) or not approval.strip() or len(approval.encode()) > 2048
                 or re.match(r"approve\s+plan\b", approval.strip(), re.I)
                 or re.fullmatch(r"(?:批准|同意|确认)(?:该|此|上述|本)?(?:方案|计划)"
                                 r"(?:\s*[a-f0-9]{64})?[。.!！]?", approval.strip(), re.I)
                 or re.fullmatch(r"(?:批准|同意|确认)\s*(?:方案|计划)?\s*[a-f0-9]{64}", approval.strip(), re.I)
-                or "\x00" in approval or not re.fullmatch("[a-f0-9]{64}", source)):
+                or "\x00" in approval):
             raise ValueError("缺少本批单次实测授权原文")
-    if (not isinstance(record, dict) or set(record) != binding.keys() | fields
-            or any(record[key] != value for key, value in binding.items())
-            or raw != (json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n").encode()):
-        raise ValueError("就绪登记的参数、用途或来源不符")
     auth, batch = record["authorization"], record["batch"]
     if (auth == batch or any(not isinstance(v, str) or UUID(v, version=4).hex != v for v in (auth, batch))
-            or purpose == TREE and {auth, batch} & TREE_SPENT):
+            or {auth, batch} & SPENT_PROBE_IDS):
         raise ValueError("缺少独立授权或新批次")
     prior, pids = record["prior"], record["pids"]
     if (not isinstance(prior, list) or not isinstance(pids, list)
@@ -7024,14 +7018,14 @@ def consume_readiness_request(purpose=READINESS):
         if original != record or tree_original(request, 16384)[1][:5] != (
                 st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns):
             raise ValueError("消费前原件被替换")
-        with os.fdopen(os.open(evidence / "request", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600),
-                       "wb") as copy:
-            copy.write(raw)
+    with os.fdopen(os.open(evidence / "request", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600),
+                   "wb") as copy:
+        copy.write(raw)
+    if purpose == TREE:
         _, anchor = tree_anchor(evidence, source)
         if tree_anchor(evidence, source, consumed=False)[1] != before:
             raise ValueError("消费期间登记被替换")
         return evidence, source, anchor
-    (evidence / "request").write_bytes(raw)
     return evidence, source, hashlib.sha256(raw).hexdigest()
 
 
@@ -7991,7 +7985,7 @@ class OfflineProbe:
         if self.run("rm", self.cid).strip().decode() != self.cid:
             raise ValueError("未确认原容器已释放")
 
-# §24.4.9 仅复算给定观测，不创建许可、进程或文件。§24.4.10 各端按本地起点计算相对 ns。
+# 长编译专项仅复算给定观测，不创建许可、进程或文件。各端按本地起点计算相对 ns。
 CARGO_WINDOW = 3600 * SECOND
 CARGO_REFERENCE = ("cargo", "build", "--locked", "-p", "onlyalpha-fee", "--example", "reference")
 CARGO_GAPS = (

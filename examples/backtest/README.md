@@ -50,7 +50,7 @@ cargo bench --locked --offline -p onlyalpha-backtest-example --bench spot_day
 
 `resources` 按已复核原件核算执行事实、输入、绑定、回放、完成正文、解析工作量和检查点。累计事实、字节和节点只报告 `used`。单件和解析工作量按各自边界核对。`account` 和 `position` 分别列出原始命令及段数、累计字节、最大单件和最大段规模。正文长度与各部分编码之和必须相符。进程实际内存和候选复制量另行测量。
 
-`resources.execution_preflight_peak` 分别报告通过容量预检的候选事实数 `facts` 和输入字节 `input_bytes` 峰值。按[原件推导的预期](../../docs/audits/spot_next_open_2026_12_01_linux_rules.md#正式资源上限的样本可达性)核对留存量与预检峰值。无拒单样本两者相等。两组资金不足样本中，拒绝前的最后一次预检比留存量多一条候选，字节峰值也必须更大。`resources.order_commands` 只统计已提交前缀（`scope=committed`）。`maximum` 为单条命令预算，`bytes` 按 15 种操作逐条记录原命令紧凑编码长度，`peak` 给出各操作最大值。未触达的操作分别保留空数组和 `null`，例如 `FEE` 与 `SPOT_FEE` 分列。
+`resources.execution_preflight_peak` 分别报告通过容量预检的候选事实数 `facts` 和输入字节 `input_bytes` 峰值。按[原件推导的预期](../../docs/audits/spot_next_open_2026_12_01_linux_rules.md#样本容量与预检峰值)核对留存量与预检峰值。无拒单样本两者相等。两组资金不足样本中，拒绝前的最后一次预检比留存量多一条候选，字节峰值也必须更大。`resources.order_commands` 只统计已提交前缀（`scope=committed`）。`maximum` 为单条命令预算，`bytes` 按 15 种操作逐条记录原命令紧凑编码长度，`peak` 给出各操作最大值。未触达的操作分别保留空数组和 `null`，例如 `FEE` 与 `SPOT_FEE` 分列。
 
 默认输出 `purpose=OFFICIAL_GOLDEN` 并逐根比对。仅在完整日可设置 `ONLYALPHA_BENCH_G16` 选择可选的经济与计量对照样本，格式为 `快线/慢线@目标BTC数量`。只接受 `2/3@0.00009`、`2/3@0.1`、`2/3@0.10226`、`2/4@0.01`、`2/4@0.11662`、`2/4@0.168`、`2/4@0.16844`、`3/4@0.01`、`3/4@0.11286`。这些样本核对独立推导的成交笔数、拒单、期末现金、权益和费用，输出 `purpose=G16_MEASUREMENT` 和 `golden=null`。
 
