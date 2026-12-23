@@ -24,6 +24,7 @@ def check_cargo_examples():
     from .test_cargo_artifact_discovery import check_cargo_artifact_discovery
     from .test_storage_takeover_selection import check_storage_takeover_selection
     from .test_cargo_library_selection import check_cargo_library_selection
+    from .test_cargo_plugin_selection import check_cargo_plugin_selection
     from .test_cargo_deadline import check_cargo_deadline
     from .test_cargo_fault_trace import check_cargo_fault_trace
 
@@ -41,5 +42,6 @@ def check_cargo_examples():
     check_cargo_artifact_discovery()
     check_storage_takeover_selection()
     check_cargo_library_selection()
+    check_cargo_plugin_selection()
     check_cargo_deadline()
     check_cargo_fault_trace()

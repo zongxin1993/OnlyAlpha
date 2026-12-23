@@ -72,7 +72,8 @@ impl UserStream {
                     .into(),
             ))
             .unwrap();
-            while let Ok(Some(frame)) = recv.recv_timeout(Duration::from_secs(45)) {
+            // 用例装载或重开 WASM 期间可以没有推送。由 finish 或发送端释放结束会话。
+            while let Ok(Some(frame)) = recv.recv() {
                 ws.send(Message::Text(frame.to_string().into())).unwrap();
             }
         });

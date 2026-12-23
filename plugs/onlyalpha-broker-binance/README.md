@@ -29,7 +29,7 @@
 
 ## 使用与验证
 
-在仓库根目录执行 `python3 scripts/unit_tests.py` 运行库单测。构建 `onlyalpha-broker-binance-component` 和 `onlyalpha-broker-binance-verifier` 的 `wasm32-unknown-unknown` release 目标，再将该目录传入 `ONLYALPHA_WASM_CORE_DIR`，以 `cargo test -p onlyalpha-broker-binance --test wasm_artifacts` 运行[实际工件功能测试](tests/wasm_artifacts.rs)。
+按[插件验证](../../docs/plugin_testing.md)构建 `onlyalpha-broker-binance-component` 和 `onlyalpha-broker-binance-verifier` 的 `wasm32-unknown-unknown` release 目标，再将该目录传入 `ONLYALPHA_WASM_CORE_DIR`，以 `python3 scripts/plug_tests.py --package onlyalpha-broker-binance` 运行[实际工件功能测试](tests/wasm_artifacts.rs)。
 
 专项在本机 HTTPS/WSS 对端验证签名、首写、撤销、限流、原单对账、成交回放、持久化回执及故障后重开。双意图用例在首笔成功、第二笔准入前中断，核对重启后没有再次拉取行情或为第二笔生成准入记录。测试凭证和测试信任根仅用于回环场所。生产后端接入及真实账户启用由部署方另行授权。
 
