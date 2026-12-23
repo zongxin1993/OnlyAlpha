@@ -2,11 +2,11 @@
 
 > Status: **Long-Term Target / Reference Architecture**
 >
-> This document refines the LLM/Agent direction in `docs/strategy_product_architecture.md`. It does not claim autonomous factor mining, Research → Backtest promotion, Sim promotion, or Live deployment is currently implemented. Each executable milestone must be redesigned against then-current repository truth and frozen by ADR before implementation.
+> 本文描述研究客户端的目标能力。自主挖掘、跨阶段晋级与部署分别遵守正式授权和验收要求。
 
 ## Independent Agent product placement
 
-[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 已取消 ADR 0146 的独立 Agent 工程、部署和发行设想。本文后续流程用于说明研究客户端的目标能力。Agent 经正式 OnlyAlpha API 工作，后端负责搜索预算、研究事实、证据、候选接纳和权限。模型、工具和文献来源供研究溯源。当前仓库的产品接口状态见[产品传输契约](architecture/product-transport-contracts.md)。
+[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 规定研究客户端与后端的职责。Agent 经正式 OnlyAlpha API 工作，后端负责搜索预算、研究事实、证据、候选接纳和权限。模型、工具和文献来源供研究溯源。当前仓库的产品接口状态见[产品传输契约](architecture/product-transport-contracts.md)。
 
 ## 1. Product target
 
@@ -147,7 +147,7 @@ Existing Component          Missing Component
              Human Live Approval
 ```
 
-P8 记录了原产品对早期 Web 研究流程的实现。原 Web 和产品宿主现已退役，这条流程仍需在新宿主及正式操作入口接通后验证。
+研究流程须经[正式产品入口](architecture/product-transport-contracts.md)验证。
 
 ## 5. Literature and hypothesis extraction
 

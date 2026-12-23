@@ -1,7 +1,9 @@
-# Factor 与 Cluster Pipeline
+# 因子执行与可见性
 
-`OnlyFactorDependencyGraph` 生成稳定拓扑 `OnlyFactorExecutionPlan`。每个 Bar 逻辑时间点执行 MarketData ready barrier 后，Cluster Pipeline 更新匹配 BarType 的 Indicator，再按计划执行时序 Factor 和截面 Factor，生成 Snapshot/Score bundle，最后检查 Strategy Required Factors。
+[统一 Runtime](../crates/runtime/README.md)按已冻结的[因子定义](factor.md)执行。计算依赖由 [Calculation](../crates/calculation/README.md) 校验，缺失引用和循环依赖在执行前拒绝。不得按注册顺序、事件订阅顺序或页面展示顺序推断计算次序。
 
-依赖 Factor 未 READY 时，下游 Factor 不执行；Required Factor 未 READY 时 Strategy 不执行。截面 Context 只包含相同 `bar_end` 的资产，并按 Instrument ID 稳定排序，避免未来函数和输入顺序漂移。
+- **研究**按冻结行情、标的集合、时间轴与窗口进行向量求值。标签与因子分开绑定，目标的未来窗口不得进入因子。截面只比较同一观察时点可见且满足该次样本条件的输入。
+- **交易**按规范事件和可见边界推进算子状态。只把声明绑定且符合回调契约的值交给[策略](strategy.md)。预热、缺失、失败和未知须保留各自含义，不能用零或旧值补成就绪。是否调用策略及如何维持仓位由相应执行契约确定。
+- **核对**使用相同冻结定义、精确参数、输入顺序和可见时点比较向量与事件输出。计算就绪不授予来源访问、任务执行或实盘权限。计算状态与依赖核验见[声明式指标与 Calculation 状态](indicator_registry.md)。
 
-失败由 Cluster Manager 隔离；一个 Cluster 失败不会默认停止同 Runtime 其他 Cluster。Pipeline 不用 EventBus 表达命令顺序。
+声明式资产只能组合已认证的算子，滚动状态由算子内核维护。

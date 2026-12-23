@@ -1,21 +1,21 @@
 # ADR 0116: Authoring Execution Generation and Research Binding
 
-> Component-placement supersession: [ADR 0142](0142-library-product-boundaries-and-independent-releases.md) moves authoring execution into backend modules/roles rather than a separately released worker package. Exact Generation verification, candidate binding, claim fencing and all semantic Authorities below remain unchanged. Existing paths remain source-navigation references until migration.
+> 研究执行的进程编排归 [Backend](0142-library-product-boundaries-and-independent-releases.md)。代际选择、工作认领与研究证据分别核验。
 
 - Status: Accepted
 - Date: 2026-09-04
-- Related: ADR 0075, 0086, 0088, 0090, 0108, 0110, 0111, 0112, 0115
+- Related: ADR 0075, 0086, 0088, 0090, 0108, 0110, 0112, 0115
 
-> Compatibility note: Under ADR 0129, an exact database Private L3 Revision/source fingerprint may supply the authoring source
-> snapshot in a future implementation. Git/source-path and candidate-artifact loading remain optional input mechanisms; this ADR's
-> exact authoring-generation, claim and Evidence-binding rules remain unchanged.
+> 根据 ADR 0129，私有因子以数据库中的不可变修订和来源指纹绑定。
+> 代码所在目录不能代替执行工件，提案来源也不能证明实际执行代际。
+> 工作认领必须在同一事务中检查代际资格。
 
 ## Context
 
-ADR 0115 binds a private candidate's Git Snapshot, Provider content and Catalog generation into durable Research authoring
-provenance. That linkage does not by itself prove execution: the normal Research Worker resolves Calculations from the Provider set
-installed when its process starts, while an isolated candidate loader currently exits after producing a descriptor. A Run could
-therefore carry exact candidate provenance while being executed by another process generation.
+候选版本的来源与实际执行环境须分别证明。
+研究输入绑定原始修订、精确实现及目录代际。
+宿主须核对运行中的工件、能力和代际。
+只持有候选描述文件不能取得工作执行权。
 
 The missing fact is neither Calculation semantics nor another Research result. It is the immutable process-composition fact that
 selects which exact executable Provider set may claim and execute a Run.
@@ -30,7 +30,7 @@ The authorities remain separate:
 
 | Fact | Authority |
 |---|---|
-| source revision/tree | Git Snapshot |
+| source revision/tree | immutable database revision and verified source fingerprint |
 | candidate executable content | verified candidate artifact/Provider content |
 | authoring execution generation | generation admission service |
 | Run/Attempt/lease | existing Research Product/PostgreSQL authority |
@@ -43,14 +43,9 @@ Research Worker may claim only Runs without an authoring generation. An authorin
 fingerprint equals its verified process generation. Claim filtering occurs inside the existing transactional Attempt authority;
 claiming first and rejecting later is forbidden because it would consume another generation's retry budget.
 
-`packages/onlyalpha-authoring-execution-worker/` is the independently buildable non-plugin component that verifies and hosts one
-authoring process generation. Git/source-path and candidate-artifact handling terminate in this component and the private authoring
-repositories. Core receives only the stable generation identity and claim selector; it never imports private assets, scans Git,
-mutates `sys.path`, or resolves a path as semantic identity.
+产品宿主负责执行代际和精确工件核验。内核仅消费明确的代际身份、选取条件与已核验的输入。Git、文件路径和运行环境不能代替业务身份。私有资产按 [ADR 0129](0129-private-l3-l4-database-native-architecture-freeze.md) 绑定数据库修订。
 
-Controlled local Research may build the generation from an exact clean source checkout as allowed by ADR 0111. Distributed or
-production-like deployment uses an immutable content-addressed artifact. Both modes must produce the same Provider content and
-Catalog generation identities. The operational locator is never part of semantic or generation identity.
+本地或部署环境均需核实原始代码、实际工件、提供方内容和精确目录代际。运行路径不参与语义身份。
 
 The Worker validates its generation before presence registration or claim. It then establishes one immutable Calculation registry
 for its process lifetime. Restart reconstructs the same generation from its immutable manifest and exact source/artifact; missing,

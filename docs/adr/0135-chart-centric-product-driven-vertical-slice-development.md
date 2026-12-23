@@ -201,7 +201,7 @@ implemented capabilities, but future product organization is chart-centric and w
 - Treat the existing P8.4 Research navigation as the permanent top-level user workflow.
 - Build an admin dashboard that exposes backend entities one-for-one.
 - Reproduce tradingview.com pixel-for-pixel or copy proprietary assets/implementation.
-- Let React compensate for missing canonical APIs by reading stores or recomputing semantics.
+- Let the browser compensate for missing canonical APIs by reading stores or recomputing semantics.
 - Replace Lightweight Charts implicitly because TradingView is the product interaction reference.
 - Implement many future backend capabilities before a real product slice needs them.
 

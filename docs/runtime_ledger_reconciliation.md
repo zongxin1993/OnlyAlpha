@@ -34,10 +34,6 @@ Account marks consolidated quantity once per Instrument, while Clusters mark the
 
 ## Reference and admission boundary
 
-Python `src/onlyalpha/runtime/reconciliation.py` is the audited economic comparison reference. Its Backtest final seal and post-recovery validation are existing consumers, not Rust activation targets. It validates Runtime/Account/currency and seven aggregate fields plus expected Trade net-fee attribution, but has no independently configured full Cluster universe, explicit duplicate-Ledger proof or complete unexpected-entry/charges/rebates relation check. These are classified reference limitations, not expected native behavior. The recovery caller's initial-equity fallback is not a native input rule.
-
-Shared independent vectors are at `test-data/execution/reconciliation-v1.jsonl`. The real native owning query is compared in Debug and Release against the literals; the comparator checks the full corpus without constructing legacy Python snapshots or invoking the old service. Native exact fractional residuals and complete source/relationship guards remain independently tested. Direct fixture comparison is technical evidence, not Shipping Web acceptance or a real account/deployment certificate.
-
-This isolated diagnostic does not activate the official Rust Runtime, seal a formal Rust Backtest, retire Python, translate official history, certify service upgrade/restart, add FX/funding/liquidation or authorize LIVE. Future Backtest final seal/recovery admission must consume the exact source-bound result through its formal owning Runtime boundary; a matching local report alone cannot waive R3–R8.
+[账本核对样本](../test-data/execution/reconciliation-v1.jsonl)提供独立预期。按账户、策略分配、时点及来源核对输入，检查精确差额与缺失证据。库内核对不能代替实际账户、部署恢复或产品入口验证。
 
 Engineering evidence is advisory. [Nautilus #5000](https://github.com/nautechsystems/nautilus_trader/issues/5000) motivates complete-input and omitted-fact tests. [Nautilus #3622](https://github.com/nautechsystems/nautilus_trader/issues/3622) motivates explicit unresolved-difference diagnostics rather than retry/repair masquerading as convergence. Neither venue-state reset, inferred fills, retry policy nor upstream tolerance is adopted.

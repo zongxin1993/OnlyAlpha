@@ -4,26 +4,16 @@ Date: 2026-08-18
 
 Status: Accepted
 
-单写 Backend 的心跳连接要求由 [ADR 0158](0158-worker-heartbeat-and-control-session.md) 更新。执行权、锁后时钟和失权规则保持有效。
-
-## Context
-
-ADR 0089 made `ResearchRun` the PostgreSQL operational intent/outcome authority while keeping Dataset, Calculation, Statistics, Research
-Result and Artifact in their existing immutable semantic Stores. A durable QUEUED Run still needed an execution protocol that remains
-correct under concurrent workers, process loss, lease expiry, stale workers, cancellation and partial semantic completion.
-
-Physical computation cannot be guaranteed exactly once across pauses and partitions. The required property is at most one authoritative
-ACTIVE ownership, fenced operational finalization, deterministic semantic re-entry and eventual terminal Run convergence.
+运行与恢复分工见 [ADR 0151](0151-postgresql-business-publication-and-memory-work.md) 和 [ADR 0158](0158-worker-heartbeat-and-control-session.md)。
 
 ## Decision: Run and Attempt identities
 
-`OnlyResearchRunAttemptId` and `OnlyResearchWorkerInstanceId` are application-generated canonical UUID4 values. Attempt identity is
-independent from Run identity; a process restart creates a new Worker identity. Hostname, PID and address are diagnostics only.
+Attempt 与 Worker 实例分别使用应用生成的规范 UUIDv4。每次尝试独立于 Run 身份，进程重启后使用新的 Worker 身份。主机名、进程号和地址只用于诊断。
 
 Attempt numbers are positive and monotonically allocated per Run while holding the Run row lock. PostgreSQL enforces
 `UNIQUE(run_id, attempt_number)`. Attempt states mean:
 
-- `ACTIVE`: this exact Attempt and Worker currently hold lease-governed operational authority;
+- `ACTIVE` 表示本次尝试仍登记为活动状态。续租和持权操作还须核实原工作绑定、执行权和有效租期。
 - `SUCCEEDED`: this Attempt completed the execution and finalization protocol;
 - `FAILED`: this Attempt ended with an explicit execution failure;
 - `EXPIRED`: its lease crossed the fencing boundary and cannot be revived;
@@ -35,30 +25,19 @@ RUNNING. A retryable failed/expired Attempt leaves the Run RUNNING with no ACTIV
 
 ## Decision: transactional deterministic claim
 
-Claim is one short PostgreSQL transaction. It locks the earliest eligible Run by `(queued_at, run_id)` with
-`FOR UPDATE OF research_run SKIP LOCKED`, rechecks eligibility and attempt budget, assigns the next number, creates the ACTIVE Attempt and,
-for first claim, commits `QUEUED -> RUNNING` in the same transaction. Multiple workers therefore select the earliest currently unlocked
-candidate; CPU start order is not claimed to be globally strict.
+[候选扫描](../../src/storage/postgres/attempt/queue.rs)按本批固定上界和 `(queued_at, kind, run_id)` 顺序前进。同一入队时刻，回测在研究之前。扫描只用于调度，不能证明租约已到期或执行权已转移。
 
-An execution transaction is committed before semantic work begins. No database transaction remains open while Research runs.
+[认领](../../src/storage/postgres/attempt.rs)在 PostgreSQL 短事务中对指定候选执行 `FOR UPDATE OF r SKIP LOCKED`，锁后复核原工作绑定、代际、当前状态、历次尝试和剩余预算。被锁住的作业跳过，不能改领另一作业。首次认领在同一事务完成 `QUEUED → RUNNING`、分配尝试号和创建 `ACTIVE` 记录。提交确认后再开始计算，计算期间不持有认领事务。
 
 ## Decision: lease clock, heartbeat and fencing
 
-PostgreSQL `clock_timestamp()` is the only lease coordination clock because it represents actual server time rather than transaction-start
-time. Run lifecycle timestamps continue to use the application UTC clock; these clocks answer different questions.
+研究和现货回测按 [ADR 0158](0158-worker-heartbeat-and-control-session.md) 使用 120 秒租期、30 秒心跳和最多三次尝试。心跳独立调度，通过唯一控制会话运行短事务。锁住原 Run 和 Attempt 后核对 Run 修订、代际、原 Worker、Attempt 身份及状态、尝试号和适用的 fencing token。租约判定以锁后 PostgreSQL 的 `clock_timestamp()` 为准。
 
-The default policy uses a two-minute lease, thirty-second heartbeat and three-attempt bound; `heartbeat_interval < lease_duration` is a
-Domain invariant. Heartbeat uses its own connection and short transaction and succeeds only for the exact Attempt ID, Worker ID, ACTIVE
-state and unexpired lease. An expired Attempt cannot be renewed or reassigned. Recovery marks it EXPIRED and creates a new Attempt.
+- [续租和持权收尾](../../src/storage/postgres/attempt/renewal.rs)要求原尝试处于 `ACTIVE`，上次心跳时间不晚于判定时刻，且截止时间严格晚于判定时刻。条件不满足时禁止按原执行权继续提交。
+- [标记过期](../../src/storage/postgres/attempt.rs)要求原尝试仍为 `ACTIVE` 且截止时间小于或等于判定时刻。过期检查更新零行不代表已失权，也不能作为已过期的证据。已过期的尝试不能续租或转交其他 Worker。
+- 数据库不可用时执行权未确认，禁止提交结果。原 Worker 即使继续计算，也不能凭计算结果恢复执行权。
 
-Heartbeat, expiry and every success/failure/cancellation finalization re-prove exact Attempt ID, exact Worker ID, ACTIVE state and a valid
-lease. Zero matching rows means ownership lost. Database unavailability means ownership is uncertain and forbids operational finalization.
-Worker cooperation improves resource use but is not a correctness premise: stale workers may continue deterministic semantic computation,
-but PostgreSQL rejects their outcome.
-
-The general P8.1 PostgreSQL Run Store is correspondingly restricted to user-side cancellation intent (`QUEUED -> CANCELLED` and
-`RUNNING -> CANCEL_REQUESTED`). It cannot claim a Run or commit execution terminal outcomes; those mutations exist only on the fenced
-Execution Store business transactions.
+用户侧操作仅记录排队取消或运行中取消请求。尝试认领与执行终态由带执行权校验的事务处理。
 
 ## Decision: retry, cancellation and recovery
 
@@ -67,49 +46,11 @@ produce `RETRY` or `FINAL_FAIL`. Semantic drift, corrupt verified authority and 
 temporary operational failures may retry. Lease expiry remains retryable while budget remains. Exhaustion records
 `ATTEMPT_LIMIT_EXHAUSTED` and transitions the Run to FAILED.
 
-QUEUED cancellation remains `QUEUED -> CANCELLED` with no Attempt. A claimed Run uses
-`RUNNING -> CANCEL_REQUESTED -> CANCELLED`; Worker checks cancellation before Dataset work and between Runtime job/sweep/statistics/result/
-artifact safe boundaries. Synchronous calculations may finish before the next boundary. Once Result and Artifact have committed and passed
-verified load, success finalization wins a cancellation race and preserves `cancel_requested_at`; immutable semantic facts are never
-rolled back.
+排队中的作业可直接取消，已认领的作业先记录取消意图，并在安全边界处理。关闭时停止新认领并按授权排空。进程失联只触发核查。锁后确认租约到期，才能按到期规则认定原尝试失权。失联或到期均不能证明作业已经取消、发布或失败。
 
-Shutdown stops new claims and drains current work while heartbeats continue. Forced process loss simply stops heartbeats and follows the
-same expiry/reclaim path; no PAUSED/STOPPING Run state exists.
+## 恢复和原子发布
 
-For `CANCEL_REQUESTED`, lease expiry proves only that the Attempt lost authority; it does not prove the Research outcome. Expiry leaves
-the Run pending with no ACTIVE Attempt. An application reconciliation boundary deterministically resolves the stored Specification,
-compares admission evidence, and performs a non-mutating verified load of the exact Research Result Plan and the Artifact keyed by that
-Result. PostgreSQL and Scheduler remain semantics-blind. The authoritative inspection is the cancellation-recovery linearization point:
-if both exact authorities are present and verified, completion wins; if full completion is absent, cancellation wins without producing
-missing semantic work; corrupt or conflicting authority fails the Run closed. PostgreSQL then commits the decision with exact Run
-revision/state and no-ACTIVE preconditions. This creates no Attempt and is independent of execution retry budget.
-
-## Decision: semantic re-entry and finalization order
-
-Worker reloads the exact Run, verified-loads its Dataset, deterministically resolves its canonical Specification, compares current
-admission evidence, and executes only through `OnlyEngine -> OnlyResearchRuntime`. Runtime cooperative control is an operational-neutral
-checkpoint Port and does not depend on Scheduler, Worker, Attempt or PostgreSQL.
-
-Recovery stores no factor/node/progress checkpoint. A new Attempt recomputes the same Workload and relies on existing immutable Stores to
-verified-load/reuse already committed Calculation, Statistics, Result and Artifact facts. Success ordering is:
-
-```text
-immutable semantic commits
--> verified Result and Artifact
--> fenced PostgreSQL transaction
--> Attempt SUCCEEDED + Run COMPLETED
-```
-
-An Artifact-commit/process-crash window therefore leaves Run RUNNING; after expiry a new Attempt verified-reuses the exact Artifact and
-completes operational finalization.
-
-The preceding new-Attempt path applies to non-cancelled `RUNNING` recovery. For `CANCEL_REQUESTED`, reconciliation never claims an
-execution Attempt: it only inspects already committed immutable facts and atomically projects `COMPLETED`, `CANCELLED`, or fail-closed
-`FAILED`. Once that projection commits, stale Workers remain fenced from every operational finalization; later immutable idempotent writes
-cannot rewrite the terminal Run.
-
-## Consequences
-
-PostgreSQL migration `0003_research_run_attempt_authority` adds only Attempt, ownership, lease, heartbeat and failure-history facts plus
-minimal constraints/indexes. Published `0001`, `0002` and `0003` remain byte-immutable. There is no Worker registry, in-memory durable queue,
-semantic progress table, mutable Research checkpoint, Redis/Kafka/Celery, HTTP command or Web control in this increment.
+- 先沿原 Run、Attempt、受理输入和发布身份核对。数据库不可用时保留不确定结果，禁止以重跑或写失败来探测结果。
+- 原工作尚未发布、旧尝试已失权且满足重试条件时，新尝试须持有有效执行权并核对原冻结输入、工件和代际。有限作业从头重算，不依赖逐节点或逐 Bar 持久化进度。
+- 取消、失败和发布按当前状态及执行权裁定。取消不发布部分结果，已正式完成的结果不因迟到取消撤销。正式结果、完整成员、唯一发布记录和终态按[发布契约](../postgresql-job-publication.md)同一事务提交。
+- COMMIT 未确认时撤销原控制会话。恢复方重获单写锁后只观察原身份，缺证、冲突、不可读与已确认发布分别处理。

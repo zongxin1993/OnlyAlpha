@@ -3,31 +3,11 @@
 - Status: Accepted
 - Date: 2026-08-16
 
-## Context
+## 查询与结果
 
-P7.9 established a portable, immutable Research Artifact that independently verifies exact Statistics, Research Result, and
-Artifact identities. CLI, Notebook, and future Web consumers still lacked one stable contract and would otherwise need to understand
-Parquet layout or execution-store topology.
+正式查询只投影已核验的[研究结果](../research.md)，按确切发布与成员身份读取。查询层不重算统计，不扫描物理存储，不拼接来自不同发布的结果。界面缓存不授予发布、修改或恢复权限。
 
-## Decision
-
-`onlyalpha.research.query` is the transport-neutral public consumer boundary. Its only upstream Port is
-`OnlyResearchArtifactReader.load_verified(exact_research_result_fingerprint)`. Query results are immutable ephemeral projections,
-not durable authorities: they have schema version 1 but no Query/Plan/Result fingerprint, Store, cache, mutable index, latest pointer,
-or recovery state.
-
-V1 supports exact Artifact summary, a canonical exact Statistics catalog, and one Statistics series. Series filtering uses UTC
-nanosecond `[from,to)`, cursor semantics use `ts_event_ns > after_ts_event_ns`, and pagination reads `limit + 1`; only a non-terminal
-page returns its last timestamp as the next cursor. Query may select, sort, filter, paginate, and project existing Artifact facts. It
-may not recompute Statistics or analytics, scan upstream Stores, inspect physical Artifact files, or infer composition.
-
-The HTTP adapter is a separate `onlyalpha-backend` workspace package. It owns FastAPI/Pydantic/Uvicorn dependencies and exposes exactly
-three GET product endpoints under `/api/v1`; Core has no reverse dependency. Decimal values are JSON strings, event timestamps retain
-exact nanosecond integers, and audit `created_at` is UTC ISO-8601. Exact lower-case SHA256 addressing is mandatory. Missing Artifact,
-corrupt Artifact, unknown Statistics, and invalid query remain distinct stable errors; corruption is never empty, missing, repaired,
-or rebuilt.
-
-Research and Live Runtime factories remain unsupported. Web UI remains future work.
+按 UTC 纳秒过滤时间序列时采用左闭右开区间。翻页游标绑定相同发布、时间范围、排序和筛选。只有严格唯一的事件时间才能单独用作游标。精确时间与十进制值按[传输契约](../architecture/product-transport-contracts.md)交换。缺失、损坏、不可读、身份不符和非法查询必须分别报告，不能修补为空结果。
 
 ## Rejected Alternatives
 
@@ -38,9 +18,3 @@ Research and Live Runtime factories remain unsupported. Web UI remains future wo
 - Artifact catalog/search/latest would invent an authority that does not exist.
 - Query caching or persisted Query Results would add unnecessary state and recovery ownership.
 - Calculating mean IC, ranking, optimization, or new rolling values would create a second analytics plane.
-
-## Consequences
-
-CLI, Notebook, and future Web clients can share one versioned read contract while execution persistence remains hidden. Each request
-may repeat full Artifact verification; correctness takes priority until profiling justifies a separately designed disposable cache.
-P7.10 adds no Web UI, authentication, Trading API, Runtime control, Research Runtime lifecycle, or new Statistics semantics.

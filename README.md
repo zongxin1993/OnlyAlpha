@@ -1,6 +1,6 @@
 # OnlyAlpha
 
-OnlyAlpha 是个人量化交易系统。本仓库面向后端研发，当前包含 Rust 基础库、市场与服务商插件、接口契约、示例及开发数据库配置。主线已移除旧前端工程和 `packages/` 目录，使用根目录的 Cargo 工作区组织 Rust 组件。
+OnlyAlpha 是个人量化交易系统。本仓库当前面向后端研发，根 Cargo workspace 组织 Rust Backend、基础库及插件。仓库同时维护正式契约、示例和开发数据库配置。
 
 [工程基本准则](docs/repository-product-architecture.md#工程基本准则)规定 Docker 只提供运行环境。后端以 Rust 编译的 `OnlyAlpha` 可执行文件发行，独立插件以 `.wasm` 二进制发行。资源监控由工程内部负责，监控和系统接口必须跨平台。
 

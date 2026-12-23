@@ -1,6 +1,6 @@
 # 开发部署
 
-[开发 Compose 配置](../deploy/docker-compose.dev.yml)定义 `onlyalpha-dev` 的 PostgreSQL 和 ClickHouse 服务、各自的数据卷与内部网络。原 Backend 的 API、Worker、Agent 接线、应用镜像与验证容器均已退役。依赖服务的 Web、OpenAPI、发布和恢复流程暂停。
+[开发 Compose 配置](../deploy/docker-compose.dev.yml)定义 `onlyalpha-dev` 的 PostgreSQL 和 ClickHouse 服务、各自的数据卷与内部网络。该配置仅提供数据库。后端可执行文件和插件按目标平台独立构建、交付与核验。
 
 ## 开发与数据
 

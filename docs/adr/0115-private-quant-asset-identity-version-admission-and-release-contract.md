@@ -2,24 +2,9 @@
 
 - Status: Accepted
 - Date: 2026-09-03 (amended 2026-09-04)
-- Related: ADR 0097, 0098, 0110, 0111, 0112, 0113, 0114
+- Related: ADR 0097, 0098, 0110, 0112, 0113, 0114
 
-> Superseded in part by ADR 0129 for Private L3/L4 production authoring Authority, source-location Authority and mandatory
-> private-repository/Git workflow. The identity, Evidence, Qualification, Admission, Provider, Catalog, Distribution, Runtime and
-> StrategyRevision rules remain authoritative when a database Revision is admitted or materialized for executable work; Git is now
-> optional provenance/interoperability.
-
-## Context
-
-ADR 0110 places production L3 Factor and L4 Strategy authoring assets in independent private repositories. ADR 0111 defines
-explicit source/editable and installed-distribution loading, while ADR 0112 defines versioned providers and immutable catalog
-generations. Those decisions do not yet freeze the complete relationship between authoring provenance, experiments, semantic
-identity, executable implementation, releases, catalog activation, Research Evidence and StrategyRevision.
-
-Private repositories change quickly and an Agent may create many mutable experiments. Git branches, source paths, package versions
-and a current catalog are therefore useful provenance or selection facts, but none may become Calculation semantics or runtime
-Strategy authority. Release and admission tooling also needs deterministic rules that prevent content drift under an existing
-identity and prevent historical artifacts from being overwritten or silently replaced by a newer version.
+> 私有资产以 [ADR 0129](0129-private-l3-l4-database-native-architecture-freeze.md) 规定的数据库草稿与不可变版本为准。Git 和发行包可记录来源，不能单独授予准入、晋级或执行权限。
 
 ## Decision
 
@@ -27,7 +12,7 @@ The lifecycle has distinct, non-substitutable authorities:
 
 | Identity | Authority | Meaning |
 |---|---|---|
-| Git commit SHA | Git | exact authoring-source provenance |
+| Git commit SHA | Git | optional source provenance |
 | Experiment identity | private authoring workflow | one isolated mutable candidate context |
 | Asset semantic version | Calculation or L4 authoring contract | one immutable mathematical or strategy-authoring meaning |
 | Implementation fingerprint | Calculation implementation contract | exact executable implementation |
@@ -55,68 +40,17 @@ identify different content. Deterministic admission gates reject unchanged versi
 version change over identical content as `UNNECESSARY_PROVIDER_VERSION_CHANGE` unless a separately accepted exceptional policy
 exists.
 
-Private distributions use PEP 440 CalVer `YYYY.M.D.N`, derived from the UTC release date and immutable same-day release/tag state,
-unless an existing published repository contract requires a documented compatible scheme. Distribution version is provenance and
-need not equal provider version. Providers derive installed distribution identity from package metadata rather than keeping a
-second hand-edited version. Repackaging byte-identical provider content changes distribution/catalog provenance but not semantic or
-provider content identity.
-
-An experiment is mutable authoring workflow, not an admitted asset. Its deterministic opaque identity derives from a canonical
-manifest of stable authoring inputs, excluding wall-clock time, temporary paths, model-response formatting and Research results.
-Every reproducible iteration binds an exact Git commit or candidate source-bundle fingerprint. Candidate providers are explicit,
-content-exact, non-production objects and are never registered in normal installed production entry points. Formal registration on
-the admitted branch, followed by the required semantic/provider version transitions, is a separate action.
-
-L3 continues to execute only through `onlyalpha.calculations` and is managed through `onlyalpha.quant_assets`. L4 exposes only
-canonical authoring resources through `onlyalpha.quant_assets`; it is not a Trading execution plugin. Strategy resources reference
-exact Calculation type IDs and semantic versions, never private Python implementation paths. Documentation, notes, papers, UI text
-and dynamic Research results are excluded from canonical L4 resource content unless they are required to define semantics.
+发行身份、内容身份和业务语义版本分别核对。相同内容重新打包不改变数学语义。实验可以编辑，复现实验时必须绑定明确的输入、定义、参数和工件。只有经正式发布和准入的版本才可供作业消费。运行时绑定精确的类型和语义版本，不以文件路径、说明文字或动态研究结果决定资产身份。
 
 Engineering admission proves contract, determinism, identity, provenance, package/discovery correctness and applicable
 RESEARCH/TRADING/checkpoint equivalence. It is distinct from future evidence-backed Alpha qualification. Source repositories may
 retain hypotheses and static explanation but do not store current IC, Sharpe, backtest status, qualification snapshots or a second
 Factor/Strategy status database as operational truth.
 
-Each immutable release records a derived artifact manifest containing repository identity, Git commit, distribution identity,
-wheel filename/SHA-256, provider identity/version/content fingerprint, admitted asset inventory and the exact tested OnlyAlpha
-distribution. Nondeterministic build time is excluded from the canonical manifest fingerprint. Previously released versions, tags
-and artifact paths cannot be overwritten. Artifacts referenced by Evidence or StrategyRevision remain retrievable; missing exact
-historical implementations fail closed and never fall forward to a newer version.
-
-Hot plug means validating an immutable provider set and selecting its Catalog Generation for **new work**. It uses isolated
-process/worker environment generations. It never means `importlib.reload`, global `sys.path` mutation, module replacement, or
-rebinding an active Run or StrategyRevision. Rollback selects an older exact artifact set for a new worker generation; existing
-work continues on its bound generation or is explicitly cancelled and restarted.
-
-Git admission for the two private repositories is enforced by repository-tracked local hooks. Commit and pre-push hooks invoke one
-canonical `local_strict_gate.py` which runs the semantic/provider transition validator, Ruff check, Ruff format check, strict mypy,
-the complete pytest suite, wheel build, clean isolated installation and installed entry-point/provider discovery. Strategies also
-runs its installed Resolve → Research → Freeze lifecycle proof. A pull request may be opened or pushed only after this gate passes
-on the exact clean candidate commit; pre-push reruns it after any later working-tree or dependency change. `--no-verify` is
-forbidden for Agents and never constitutes admission. No remote CI workflow or required-status check is required for PR acceptance
-in these two development repositories. Release remains a separate gate over clean admitted `master`; it repeats the canonical
-validation, builds and installs the wheel, and creates a new immutable CalVer tag, artifact and release manifest.
-
-`master` therefore denotes admitted source, not current production activation. Experiment branches may contain incomplete iterations
-without provider-version churn, but formal registration, semantic-version changes when required, provider-version changes, tests and
-provenance must enter `master` atomically in the final squash commit. Commit messages and Git branch names classify workflow intent
-only; content-derived identities remain authoritative. Neither `--no-verify` nor an Agent policy exception can turn a failed local
-gate into an admission result. Agents may prepare experiment branches and pull requests, but may not push or merge `master`, publish from
-an experiment branch, move release tags, activate a Catalog, or acquire LIVE authority.
+发行和准入证据保留确切工件摘要、提供方身份、版本、内容指纹、已准入资产清单及实际验证的运行环境。已绑定的工件不得覆盖。切换或回退只影响新工作，已有工作保持原代际与修订。缺少对应工件时拒绝执行，不能以新版本补位。
 
 Deprecation is authoring guidance and does not mutate identity. Retirement omits an asset from a new Provider generation while its
 historical artifacts remain exact and addressable. No successor alias or `latest` resolution is introduced.
-
-## Consequences
-
-`OnlyAlpha-alpha` and `OnlyAlpha-strategies` can evolve independently without becoming dependencies of OnlyAlpha Core. Cheap,
-isolated experiments remain outside formal Providers until explicit admission. Releases, catalog activation, Research Evidence and
-Strategy Freeze remain separate observable transitions. Exact historical Research and runtime behavior can be reproduced from
-immutable semantic, implementation, distribution and catalog evidence.
-
-Release/admission tooling in each private repository must enforce semantic/provider drift, immutable artifacts, installed entry
-point discovery and source-versus-wheel equivalence. Deployment owns process-generation activation and artifact storage topology;
-private packages do not add another Catalog manager or runtime.
 
 ## Rejected alternatives
 

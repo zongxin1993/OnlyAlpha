@@ -1,15 +1,13 @@
 # ADR 0140 — Deterministic Domain and cross-language representation
 
 - Status: Accepted (owner decisions, 2026-10-17)
-- Scope: Python `src/onlyalpha/domain/` and Rust `crates/domain/`
+- Scope: Rust `crates/domain/` and its cross-language contracts
 - Refines: ADR 0005, ADR 0006 and ADR 0139; subject to the Constitution
 
 ## Decision
 
 Domain is a complete functional module, with isolated builds and no reverse dependency on Kernel orchestration, Runtime,
-Application, storage, Web or concrete plugins. Both implementations consume one canonical Contract and independent test inputs.
-Python is audited and corrected before its behavior becomes a comparison baseline. Neither implementation may normalize a
-mismatch away or become a second official writer. Python and Rust coexist until the separate activation/retirement gates hold.
+Application, storage, Web or concrete plugins. All consumers use the same canonical contract and independent test inputs. Identity mismatches cannot be normalized away.
 
 ### Financial operations
 
@@ -50,7 +48,7 @@ DST gaps fail; folds require the existing explicit disambiguation Contract. No c
 Owner confirmed strict temporal records: explicit UTC `YYYY-MM-DDTHH:MM:SS[.1..6 fractional digits]Z` or `+00:00`,
 `YYYY-MM-DD` dates and timezone-free `HH:MM:SS[.1..6 fractional digits]` wall times. Alternate ISO spellings and
 sub-microsecond datetime text are rejected, not truncated; exact nanoseconds remain in OnlyTimestamp.
-Both languages preserve the full Python year 1..9999 range. Jiff is limited to civil calendar operations; tz-rs uses
+The supported calendar year range is 1..9999. Jiff is limited to civil calendar operations. tz-rs uses
 explicit shared TZif bytes for absolute time and timezone conversion, with no OS discovery, clock input or fallback.
 The strict input change requires explicit historical migration outside current readers; no business stores are mutated here.
 

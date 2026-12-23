@@ -3,17 +3,7 @@
 - Status: **ACCEPTED**
 - Date: 2026-09-01
 - Decision maker: repository owner
-- Scope: post-Spot P9 engineering sequence through Research/Backtest Futures conformance
-- Supersession: only the Research/Backtest provider-scope restrictions and provider sequencing identified precisely below
-- Does not supersede: the Spot Golden Vertical decision, P9.0 Strategy Revision/Promotion semantics, provider-neutral Core boundaries, authority, determinism, recovery, fail-closed safety, or the long-term QMT/CTP/LIVE goals
-
-## Context
-
-`docs/adr/0099-binance-spot-first-golden-vertical-and-provider-sequencing.md` selected Binance Spot as the first Golden Vertical and preferred QMT Market Data before Binance USD-M Futures. The next increment instead closes the universal Spot/Futures Research and Backtest semantic envelope before another provider-oriented vertical.
-
-This is a sequencing change, not a product-scope reduction. Binance Spot remains the first Golden Vertical. QMT Market Data, later LIVE work, QMT Broker, and CTP remain long-term work. The change brings forward the canonical economic semantics required to prove that Spot and Futures are configurations of one Trading Kernel rather than separate engines.
-
-The decision conforms to `PROJECT_CONSTITUTION.md`: universal trading semantics remain in Core; provider and venue rules remain in Market Product, Plugin, Adapter, or Gateway boundaries.
+- 适用范围为通用现货与期货研究、回测的建设顺序，不授予实盘权限。
 
 ## Decision
 
@@ -27,34 +17,11 @@ Existing Spot foundation
 → later Web / SIM / LIVE / QMT / CTP / Agent work
 ```
 
-The subordinate future construction and dependency plan is:
+实施依赖见[建设路线图](../roadmap.md)。
 
-```text
-docs/p9_universal_spot_futures_research_backtest_execution_plan.md
-```
+## 适用边界
 
-This ADR determines the applicability of that plan. The plan is not a Task Contract, task-status record, authorization mechanism, or acceptance authority.
-
-## Precise supersession
-
-This ADR supersedes only these parts of `docs/adr/0099-binance-spot-first-golden-vertical-and-provider-sequencing.md`:
-
-- section 1's prohibition on Futures entering active product scope before the full Spot Golden Vertical, solely for universal Research/Backtest semantics and Binance USD-M Research/Backtest conformance;
-- section 2's P9.1+ Spot-only restriction, solely to admit the bounded P9.U Research/Backtest scope;
-- section 8's preference for QMT Market Data before Binance USD-M, replacing it with the sequence in this ADR.
-
-It also supersedes only these corresponding L3 sequencing statements in `docs/p9_binance_spot_golden_vertical_execution_plan.md`:
-
-- section 1's exclusion of Binance Futures, solely for the bounded P9.U Research/Backtest scope;
-- section 5's post-Spot provider order.
-
-The original documents remain historical decision records and must not be rewritten. An acceptance change adds only a `Superseded in part by ADR 0106` cross-reference identifying the clauses above.
-
-Binance Spot remains the first production/LIVE Golden Vertical. This decision does not authorize a Binance USD-M LIVE vertical, alter Spot LIVE requirements, or declare the Spot Golden Vertical complete. It only permits the universal semantics and Research/Backtest conformance work after the existing Spot foundation.
-
-## Boundary decisions
-
-The sequence must preserve these authorities:
+生产实盘的首个目标仍按 [ADR 0099](0099-binance-spot-first-golden-vertical-and-provider-sequencing.md) 执行。以下职责在不同市场保持一致。
 
 ```text
 Strategy Revision

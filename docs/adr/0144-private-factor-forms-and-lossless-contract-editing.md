@@ -5,7 +5,6 @@
 - Decision maker: repository owner, explicitly accepting the three forms, independent per-section advanced mode and independent required/default controls, then requesting documentation only.
 - Related: PROJECT_CONSTITUTION.md; ADRs 0092, 0104, 0124, 0135, 0141, 0143.
 - Owning architecture: [Private Factor authoring](../private-factor-authoring.md#structured-contract-editing-target).
-- Construction order: [Repository work program](../repository-migration-work-program.md#private-factor-contract-form-follow-up).
 
 ## Decision
 

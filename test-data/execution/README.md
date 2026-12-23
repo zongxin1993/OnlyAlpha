@@ -1,7 +1,12 @@
-# Execution reference inputs
+# 交易执行参考数据
 
-Controlled hermetic inputs, never real market/account/deployment evidence. `domain-inputs.json` retains its frozen canonical bytes; the native Order fixture test derives the complete request and Order/Fee contracts from native owners and rejects byte drift. The old Python fixture writer is retired. `economics-v1.json` contains independent hand-derived nonzero cumulative-fee cash/cost expectations consumed by native real-component tests. `partial-close-v1.json` preserves the independently specified quantity, cost, cash, realized-PnL and incremental-fee values for the two-part 400-unit close. The native lifecycle test asserts the full records directly; the output checker reads the same literals without starting a legacy Python Runtime. Implementation/provenance identities are intentionally distinct. Fractional cumulative-PnL corrections are Rust-specific regressions, not claims of Python equivalence.
+本目录的受控输入用于核对交易语义。实际行情、账户和部署状态须另行取证。
 
-`reconciliation-v1.jsonl` supplies independent aggregate literals for configured genesis, Fill, profit/loss marks, realized close PnL and a real multi-Cluster rounding mismatch. Native tests build each source through the owning Execution protocol; the comparator checks the complete literal corpus without loading a Python backend. Exact residuals, complete source/identity guards and adversarial relations remain native invariants.
-
-`backtest-result-v1.jsonl` contains hand-derived Result counts/equity/return expectations for empty single/multiple Cluster, zero capital and partial-fill/cancel cases. Native owners produce full source-bound records; the comparator validates independent literals and canonical content identities without loading a Python backend. Rust tests retain outcome-sensitive identity, source/recovery and economic assertions. It does not certify whole Runtime or Shipping UI equivalence.
+| 输入 | 核对内容 |
+| --- | --- |
+| [订单与费用](domain-inputs.json) | [订单夹具用例](../../crates/order/tests/fixtures.rs)从请求、订单快照和费用契约核对冻结字节。 |
+| [成交核算](economics-v1.json) | 非零累计费用下的现金与成本。 |
+| [分批平仓](partial-close-v1.json) | 400 单位分两次平仓的数量、成本、现金、已实现盈亏与增量费用。 |
+| [线性永续](linear-perpetual.json) | 线性永续合约的受控交易输入。 |
+| [对账](reconciliation-v1.jsonl) | 初始状态、成交、浮盈浮亏、平仓盈亏和多 Cluster 舍入差异，见[对账用例](../../crates/execution/tests/reconciliation.rs)。 |
+| [回测结果](backtest-result-v1.jsonl) | 无交易的单个和多个 Cluster、零本金、部分成交后撤单的计数、权益及收益率，见[结果用例](../../crates/execution/tests/backtest_result.rs)。 |

@@ -26,4 +26,4 @@ Backend 功能测试放在根 `tests/`，按入口职责划分子目录，正式
 
 ## 决策关系
 
-更新 [ADR 0141](0141-rust-product-backend-and-isolated-python-calculations.md) 的根目录分配、[ADR 0150](0150-product-layout-and-programmable-quant-assets.md) 的产品宿主目录，以及 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 的 Backend 路径。旧 Python Backend、旧 SDK 和 [Gateway v1](0153-retire-gateway-v1.md) 的退役决定继续有效。人和 Agent 继续通过获准的正式入口操作，交易内核与统一 Runtime 的职责归属沿用 ADR 0152。
+更新 [ADR 0141](0141-rust-product-backend-and-isolated-python-calculations.md) 的根目录分配、[ADR 0150](0150-product-layout-and-programmable-quant-assets.md) 的产品宿主目录，以及 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 的 Backend 路径。人和 Agent 继续通过获准的正式入口操作，交易内核与统一 Runtime 的职责归属沿用 ADR 0152。

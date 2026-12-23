@@ -14,6 +14,6 @@ TA-Lib 因子以可执行的 JSON 数学公式发布。技术指标、K 线形�
 
 Rust 算子保持市场无关和确定性。冻结输入与恢复由既有事实边界负责。旧 Rust 指标库内的 OnlyAlpha 自有指标随库退役，现有因子资产保留其定义、参数及冻结身份。
 
-直接清退 `crates/indicators` 及其 Cargo 接线。已验证的 TA-Lib 因子随目录调整继续通过原有 JSON 入口调用。其余 TA-Lib 函数按上述分类分批实现，每批以官方 Rust 参考结果验收。
+TA-Lib 因子以声明式资产交付，按分类用独立的官方 Rust 参考结果验证。
 
-本决定替代 [ADR 0150 的库目录安排](0150-product-layout-and-programmable-quant-assets.md) 和 [ADR 0152 第 2.3 节、第 4.1 节及阶段 1 的指标库归属](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。原有纯 Rust 算子、认证双内核、统一 Runtime、因子冻结和恢复原则继续适用。
+指标通过 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 规定的认证双内核与统一 Runtime 执行。因子冻结和恢复原则同样适用。

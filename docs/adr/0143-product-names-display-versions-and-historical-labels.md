@@ -5,7 +5,6 @@
 - Decision maker: repository owner, explicitly accepting the naming/history rules and requesting their documentation; active-development cutover without historical compatibility work.
 - Related: PROJECT_CONSTITUTION.md; ADRs 0092, 0104, 0117, 0124, 0129, 0130, 0135, 0141, 0142.
 - Owning architecture: [Product display identity](../product-display-identity.md).
-- Construction sequence: [Repository migration work program](../repository-migration-work-program.md#product-display-migration).
 
 ## Decision
 

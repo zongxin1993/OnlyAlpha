@@ -4,36 +4,13 @@
 - Date: 2026-08-25
 - Planning baseline: `0e6d3f0b3408f7125d8ce68460c9a7df62f86708`
 
-## Context
+## 决策
 
-P8 already established a durable Research control plane and an external HTTP surface. The current `onlyalpha-backend` package uses FastAPI/Pydantic/Uvicorn, publishes a generated OpenAPI contract, requires UUID4 idempotency for Research submission, returns `202 Accepted` only after durable PostgreSQL commit, and keeps Worker/Engine execution outside the HTTP request lifecycle.
+### 1. 产品控制与内核职责
 
-P9.0 then established a much stronger semantic authority chain: exact Research execution evidence, exact RESEARCH/TRADING equivalence evidence, unique Candidate Freeze, immutable Strategy Revision identity, read-only runtime Strategy authority, append-only Promotion, and deterministic publication/reconciliation rules.
+Rust Backend 负责控制接口、鉴权、命令、查询和持久化装配。交易语义和事件循环归 [OnlyAlphaRuntime](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。进程退出、客户端重连与部署变化不能重置已受理的业务事实。
 
-At the same time the repository still exposes product-operation capabilities through multiple Python surfaces. The top-level `onlyalpha` package exports Engine/Runtime/Cluster types, the `onlyalpha` CLI directly constructs `OnlyEngine`, and some operator CLI paths directly access persistence/application objects. If Portfolio, Risk, Execution, Broker and LIVE product work grows on top of those surfaces, OnlyAlpha would accumulate multiple external mutation paths and make authorization, idempotency, audit, recovery and future Agent control harder to keep uniquely authoritative.
-
-The project therefore needs an architecture gate between P9.0 and P9.1. The gate is not an HTTP rewrite and is not a microservice migration. It changes the product ownership model from "external code controls a Python framework" to "a long-lived OnlyAlpha Kernel owns business state transitions and external actors submit intent through one product boundary".
-
-## Decision
-
-### 1. Insert P9.K before P9.1
-
-After P9.0 is fully closed under the project owner's chosen gate policy, the next architecture stage is:
-
-```text
-P9.0
-Strategy / Evidence / Freeze authority foundation
-        ↓
-P9.K
-Stateful Kernel & Protocol Boundary
-        ↓
-P9.1+
-Market Product / Data / Broker / LIVE vertical
-```
-
-P9.K does not alter the certified P9.0 Strategy identity, Freeze, Execution Evidence, Equivalence Evidence, StrategyDecision or Promotion semantics.
-
-### 2. OnlyAlpha becomes a Stateful Quant Kernel
+### 2. 有状态的交易内核
 
 The target product identity is a modular, long-running Stateful Quant Kernel that owns:
 
@@ -50,7 +27,7 @@ A Kernel may be composed from multiple explicit domain/application authorities. 
 
 ### 3. External actors submit intent; Kernel produces facts
 
-Product external actors include Web, Python SDK, Agent, automation, notebook integrations and any retained CLI UX.
+产品客户端和 Agent 经正式接口提交获准的意图。实盘关键授权由人显式操作。
 
 They may submit Commands/Queries and exact references. They MUST NOT author authoritative facts such as:
 
@@ -70,25 +47,25 @@ The Kernel/Application authority resolves, validates, transitions and persists t
 
 The architectural product boundary is a versioned OpenAPI contract over HTTPS/JSON.
 
-The initial HTTP adapter remains FastAPI because the repository already has a working FastAPI/OpenAPI Research API. FastAPI is a replaceable adapter, not a Kernel dependency and not an architectural authority.
+HTTP 接入按 [ADR 0157](0157-rust-backend-root-layout.md) 使用 Axum 和 Utoipa。MCP 与 HTTP 复用正式业务操作和授权边界。
 
 ```text
 External Actor
     ↓ HTTPS / JSON
 OpenAPI Product Contract
     ↓
-FastAPI Adapter
+Axum Adapter
     ↓
 Command / Query Boundary
     ↓
 OnlyAlpha Kernel
 ```
 
-`src/onlyalpha` MUST NOT depend on FastAPI, Starlette, HTTP request objects or API DTOs.
+基础库不依赖 HTTP 框架、请求对象或产品 DTO。
 
 ### 5. API DTO, Domain model and Persistence schema are distinct
 
-HTTP/Pydantic models are transport contracts. Domain values remain framework-neutral. Persistence models remain infrastructure contracts.
+Public HTTP models are transport contracts. Domain values remain framework-neutral. Persistence models remain infrastructure contracts.
 
 Explicit mapping is required:
 
@@ -113,8 +90,6 @@ Queries MUST NOT create hidden state transitions.
 ### 7. Long-running work is durable and detached from HTTP request lifetime
 
 Research, Backtest, SIM and later Deployment are durable lifecycle resources. HTTP acceptance ends after the authoritative command is durably admitted; execution continues under Kernel/Worker/Runtime lifecycle authority.
-
-P8 Research Run semantics are the reference pattern rather than a compatibility obstacle.
 
 ### 8. Product mutation is idempotent at the transport/application boundary
 
@@ -147,7 +122,7 @@ Mutation Commands are rejected before `READY`. Startup validates semantic namesp
 
 P9.K V1 is a modular monolith/control-plane service, not a multi-master system.
 
-Running multiple independent FastAPI worker processes that each host a mutation-capable Kernel is forbidden unless a later ADR introduces explicit leader election, epoch/fencing and recovery semantics.
+Running multiple independent HTTP server processes that each host a mutation-capable Kernel is forbidden unless a later ADR introduces explicit leader election, epoch/fencing and recovery semantics.
 
 Research Workers may remain separate execution agents because they do not become the Research Run lifecycle authority.
 
@@ -205,18 +180,16 @@ If future Market/Broker/Runtime streams require multi-process, multi-consumer ev
 
 P9.K MUST NOT introduce Kafka/NATS/Redis/event-bus infrastructure merely for architectural appearance. Deterministic in-process business pipelines remain direct typed calls.
 
-### 16. Existing direct product paths are migration targets, not permanent authorities
+### 16. 正式产品操作边界
 
-Current top-level Engine/Runtime exports and direct Kernel-mutating CLI behavior may remain temporarily during staged migration, but P9.K must inventory them, migrate legitimate external use to the Product Control Plane, and mechanically seal unsupported direct mutation paths by the final P9.K increment.
-
-If CLI UX is retained, it becomes an OpenAPI client. If a Python SDK is retained, it is a separate `onlyalpha-client` style API client rather than a package that imports mutation capabilities from `onlyalpha`.
+命令行客户端、Web 和 Agent 复用正式应用层行为与权限。运维命令与业务操作各有授权范围，不能通过库入口直接修改已受理的产品事实。
 
 ### 17. OpenAPI is governed as a product contract
 
 OnlyAlpha uses code-authoritative, contract-frozen API governance:
 
 ```text
-FastAPI routes + API DTO
+Axum routes + public DTOs + Utoipa
         ↓
 generated OpenAPI
         ↓
@@ -231,13 +204,10 @@ API contract fingerprints/version metadata MUST NOT enter Strategy identity.
 
 ## Consequences
 
-- P8 Research HTTP work is reused and generalized rather than replaced.
-- FastAPI remains useful but becomes explicitly replaceable.
-- Web, Agent, SDK and optional CLI converge on one product contract.
+- Web、命令行客户端和 Agent 使用已授权的正式产品契约。HTTP 适配器独立于内核。
 - Kernel internals remain network-free and strongly typed.
-- P9.1+ Market/Broker/LIVE features grow behind an already-sealed product boundary instead of adding new direct Python control paths.
+- 市场、券商及实盘接线均须遵守产品权限和交易边界。
 - Future QMT/CTP gateways can use a machine-to-machine protocol without polluting the public OpenAPI surface.
-- P9.K increases architecture/recovery work before adding market features, but substantially reduces later LIVE authorization, retry, split-brain and bypass risk.
 
 ## Non-goals
 
@@ -255,7 +225,3 @@ P9.K does not by itself implement:
 - Kafka/NATS as mandatory infrastructure;
 - GraphQL as product control plane;
 - full microservice decomposition.
-
-## Implementation plan
-
-The normative execution plan is maintained in [`../p9_k_stateful_kernel_protocol_boundary.md`](../p9_k_stateful_kernel_protocol_boundary.md).

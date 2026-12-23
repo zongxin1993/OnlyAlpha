@@ -20,12 +20,6 @@
 
 回测使用已准备的行情、策略与规则，检查信号时点、下一开盘、成交唯一性、费用、资金、仓位、权益及收尾。Research 检查预热、样本划分、逐点值、样本外边界、统计和报告归属。内部节点在所属库核对，协议场景只断言调用者可见的输入、过程、结果和错误。读取行情单独核对标的、范围、精度与数据。插件加载、WASM 能力和交易规则由组件验证，回测无需每轮搭建行情接入、安装插件或准备实库。
 
-### 早期验证记录的路径
-
-Backend 3.3 的[主计划](superpowers/plans/2026-12-12-backend-stage-3-3-worker.md)及附件参与[就绪核验](../tests/support/_backend_checks.py)，引用旧路径时保留原文。核对当时的 `test/` 和 `scripts/_backend_checks.py` 可查提交 `8b5ccbd5`，更早的 `scripts/func_test.py` 可查 `b82c9cc6`。例如用 `git show 8b5ccbd5:scripts/_backend_checks.py` 阅读当时的实现。
-
-当前功能测试按职责放在 [tests](../tests/) 下，内部执行模块已移入 [tests/support](../tests/support/)。运行验证请使用上表当前入口，不能把历史命令或旧结果当作本次证据。
-
 ### 第三方工具的证据范围
 
 静态审查、安全扫描和第三方测试工具只为明确的问题提供辅助证据，产品行为和验收依据仍由正式契约及对应测试确定。按[工程指南](../AGENTS.md#31-复用简化和选型)核对现有能力、许可、安全和维护成本。新增工具须说明现有检查的具体缺口。专项记录工具版本与适用范围，在问题归属处修复，禁止为通过检查扩大豁免。临时报告留在任务上下文。
@@ -566,7 +560,7 @@ Linux 的 Cargo 测试构建关闭调试信息，第三方依赖使用一级优�
 
 Golden Evidence 治理（永久规则）：Golden Snapshot、已认证 Canonical Projection
 或期望历史 Fingerprint 的任何变更，都必须附带显式书面 justification，并落成 `docs/audits/` 下的
-独立 re-certification 记录（例如 `docs/audits/recovery_baseline_recertification.md`），说明旧/新
+独立复核记录（如[下一开盘成交基准复核](audits/spot_next_open_2026_12_01_recertification.md)），说明变更前后的
 身份、语义原因、迁移理由、受影响工件与可复现的证明方式。仅为让 CI 变绿而重生成 golden 证据是被
 禁止的（FORBIDDEN）；CI green 本身永远不能认证一次 baseline 变更。重生成脚本只允许作为只读复现
 证明使用，其输出不得在未附 re-certification 记录的情况下提交；任何 lane 或 CI 工作流都不得自动

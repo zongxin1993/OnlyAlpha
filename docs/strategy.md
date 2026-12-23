@@ -1,6 +1,6 @@
 # 策略作者与执行契约
 
-策略以 Python 或 Rust 源码编写，通过 `on_bar` 或 `on_rebalance` 读取声明绑定的因子和只读上下文，返回维持、目标总数量或目标权重。宿主按冻结定义构造输入并解释目标，风控、订单、成交及经济状态由各自模块管理。[作者示例](../examples/strategy/) · [接口设计](superpowers/specs/2026-11-28-python-strategy-interface-design.md)
+策略以 Python 或 Rust 源码编写，通过 `on_bar` 或 `on_rebalance` 读取声明绑定的因子和只读上下文。现金单标的回调返回维持或目标总数量，组合回调返回维持或目标权重。支持合约动作的原生单标的入口还可通过 [`InstrumentDecision::contract_order`](../crates/strategy/src/callback.rs) 返回具有显式开平约束的限价委托意图。Runtime 按冻结定义核验和处理决策，风控、订单、成交及经济状态由各自模块管理。该库能力不代表 Web、Worker 或实盘已开放对应操作。[作者示例](../examples/strategy/) · [接口设计](superpowers/specs/2026-11-28-python-strategy-interface-design.md)
 
 ## 作者回调与冻结
 

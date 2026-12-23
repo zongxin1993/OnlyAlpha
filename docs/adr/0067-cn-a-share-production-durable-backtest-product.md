@@ -170,7 +170,7 @@ Rule `SELLABLE_POSITION` boundary and must not reach the Virtual Broker or creat
 next legal trading-day maturity, the exact due quantity becomes sellable and SELL CLOSE may proceed through the same
 market-neutral execution kernel.
 
-No A-share, venue, or `T_PLUS_ONE` branch may be added to `src/onlyalpha/execution/` to achieve this behavior.
+No A-share, venue, or `T_PLUS_ONE` branch may be added to `crates/execution/` to achieve this behavior.
 
 ## Durable lifecycle and economic contract
 

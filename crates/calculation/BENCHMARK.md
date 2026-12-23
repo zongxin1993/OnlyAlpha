@@ -34,7 +34,7 @@ Criterion为每case至少10个原始样本；表中使用Criterion的median估�
 
 ## 原生算子适配基准
 
-`cargo bench --frozen --offline -p onlyalpha-calculation --bench native_operator`。`rolling_mean` 和 `delay` 都绑定 20 期窗口，按 16、128、740 个样本测量 `OperatorStream::push`。每组在计时前核对检查点恢复，计时外创建流实例。迁移前的口径与实测数据见[原生算子历史基准](BENCHMARK-native-operator-history.md)。
+`cargo bench --frozen --offline -p onlyalpha-calculation --bench native_operator`。`rolling_mean` 和 `delay` 都绑定 20 期窗口，按 16、128、740 个样本测量 `OperatorStream::push`。每组在计时前核对检查点恢复，计时外创建流实例。
 
 ## 旧 JSON 因子程序历史基准
 

@@ -27,15 +27,12 @@ Transaction 表达 Supplemental Charge 或 Refund。Broker 返回的是独立 `O
 raw/target/applied 以及 Fill count/version；后者 entity scope 是 Fee Application。两者都支持 codec、Projection replay 和
 checkpoint。Authority 输入侧详细决策见 ADR 0060；durable accrual/application 决策见 ADR 0059。
 
-`CN_A_SHARE_PRODUCTION_MARKET_FEES@2025.06.30` 是普通 CNY A 股现金股票的生产 Market Authority，覆盖 XSHG/XSHE
-且从 2025-06-30 开始。它包含 SELL-only 印花税与双边过户费；Broker 佣金（含最低佣金）只能由严格的 Account Contract
-Snapshot 提供。测试 Pack 不在默认 Composition 或公共 Pack export 中。该费用产品不开放 A 股 Durable Execution。
+[A 股费用插件](../plugs/onlyalpha-market-cn-ashare/README.md)的 `CN_A_SHARE_PRODUCTION_MARKET_FEES@2025.06.30` 覆盖沪深普通人民币现金股票，从 2025-06-30 起适用。市场费包包含卖方印花税与双边过户费。券商佣金及最低佣金取自冻结的账户合同，最低佣金按订单累计口径 `ORDER_CUMULATIVE` 计算。监管费和交易经手费已包含在客户佣金中，禁止再向账户单独扣收。测试费包不能用于正式装配。费包本身不授予交易执行资格。
 
 Order 创建时的 fee estimate/funding plan 属于同一次 Order planning operation。LIMIT 以 Order price 计算；启用 realtime reference 的
 risk-increasing MARKET 以该 operation 已解析的 explicit planning price 计算。Fee Resolver 不重新读取 mutable realtime state，生成的
 `funding_plan.principal_reservation` 必须与随后 Account/Strategy cash reservation 使用的 principal 完全一致。成交费用仍以 venue Fill
 事实和既有 Fee Authority 计算；planning price 不成为成交价 Authority。
-
 
 ## Rust Fee component boundary
 
@@ -43,7 +40,7 @@ risk-increasing MARKET 以该 operation 已解析的 explicit planning price 计
 
 Execution consumes Fee applications and freezes the Fee checkpoint in Execution metadata schema4 within the existing ordered commit. Its explicit admitted cumulative-target port remains subject to owning Runtime source authentication; an integrity digest does not prove producer authority. Aggregate targets do not manufacture detailed component evidence. Fee adjustment outputs are immutable instructions; they do not themselves write Account/Strategy Ledger state or authorize trading. Official full fee-reconciliation transaction admission remains an R3–R8 Runtime integration gate.
 
-The Python formula/rounding/accrual/reconciliation responsibilities are historical audited references; the native application checker retains the independent cumulative/per-Fill literals and exact checkpoint continuation without invoking that Python stack; concrete factory/provisioning, policy selection, storage and Runtime transaction orchestration keep their existing owners. Split estimates use a conservative full-basis upper bound and reserve gross charges; no rebate offsets funding. Explicit zero rules do not require a meaningless split assumption. These are scoped correctness decisions, not claimed whole Python implementation parity. See the [design](superpowers/specs/2026-10-19-rust-fee-design.md).
+[费用库](../crates/fee/README.md)以独立的逐笔和累计预期值核对计费、舍入、累计与对账。
 
 逐 Fill 的非零费用只在无 bounds、无 fixed term 且 FLOOR 舍入时可直接使用完整 Order basis 上界；其他逐 Fill 规则要求明确 maximum fill count。保守 maximum 使用完整 Order basis 的单 Fill target 乘该 count：每个非负 Fill basis 不超过完整 basis，公式、bounds 和 rounding 均单调，因此覆盖每个 Fill。该值是安全上界，并非最紧费用预测。缺失相关 liquidity 不构成 non-match。外部金额和 admitted target 必须精确符合货币精度。aggregate admission 缺失 broker/economic-time 查询证明时，typed query 明确 unavailable。
 

@@ -1,4 +1,4 @@
-# 插件能力、接口与历史边界
+# 插件能力与接口
 
 本清单描述 `plugs/` 的职责和能力边界，配合[仓库架构](repository-product-architecture.md)、[ADR 0149](adr/0149-flat-rust-library-layout.md)、[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 和 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 使用。具体输入、输出和错误以对应 Rust 公开接口及正式契约为准。目录、语言、配置声明和能力标签都不能单独证明插件已经接入正式运行流程。
 
@@ -47,9 +47,11 @@
 
 这些已经登记的 ID 不因本次命名对齐而重写。发行 ID、包名、Provider/Product identity、接口版本与实现指纹分别管理；例如 A 股历史 Provider `onlyalpha-plugin-cn-ashare` 不等于当前工程路径。旧事实、标签和归档使用原身份。
 
-删除 Python 实现前，必须迁移实际调用方和有效断言，并保留原工件及读取能力。新 Rust ELF、当前插件或当前规则不能冒充旧 wheel、旧规则快照或旧 Generation。历史读取继续校验原 manifest、SHA、工作身份和关联；缺失或不匹配时明确拒绝，不重建、猜测或降级为成功。
+已绑定的工件、规则和运行代际须按原身份核验，不能用当前工件或当前配置补位。
 
 ## 验证边界
+
+核对[市场版本与适用范围](market_profiles.md)后，按[插件验证](plugin_testing.md)分别取证。
 
 每项能力应覆盖正常值、错误身份与关联、缺失、篡改、取消及适用的未知结果。数据源核对行情边界、单位、序列/去重/断线恢复；模拟券商核对事件顺序、检查点与恢复后结果；真实券商核对签名、预算、未知发送与对账。旧测试中的独立期望值和事故断言必须保留其有效含义，不能以新实现输出生成期望值。
 

@@ -1,6 +1,6 @@
 # 市场规则版本与适用范围
 
-市场制度归市场插件，标的事实来自对应交易日的 Reference。交易内核通过公开端口使用已解析的规则。研究可以复用日历和标的资料，不维护交易账务。现有组件和接线见[插件能力清单](plugin-capabilities.md)。旧 Python 宿主的 YAML、类名和内建市场列表不再表示可用配置或生产支持。
+市场制度归市场插件，标的事实来自对应交易日的 Reference。交易内核通过公开端口使用已解析的规则。研究可以复用日历和标的资料，不维护交易账务。现有组件和接线见[插件能力清单](plugin-capabilities.md)。
 
 ## 规则如何确定
 
@@ -12,6 +12,12 @@
 
 ## 如何判断可用能力
 
-按[市场一致性验证](market_conformance_suite.md)核对每项声明及证据。规则版本存在、枚举可解析、接口已预留都不能证明正式支持。历史 [A 股规则样例](a_share_market_profile.md)保留版本切换和数值边界，实际行为以对应插件公开契约与验证为准。
+按[市场一致性验证](market_conformance_suite.md)核对每项声明及证据。规则版本存在、枚举可解析、接口已预留都不能证明正式支持。
+
+## A 股现金股票的冻结规则
+
+[A 股市场插件](../plugs/onlyalpha-market-cn-ashare/src/policy.rs)按 [ADR 0056](adr/0056-a-share-pre-trade-rule-decision-authority.md) 依据交易日选择版本并编译当日标的政策。`2025.1` 适用于 `[2025-01-01, 2026-07-06)`，`2026.07` 从 2026-07-06 起生效。主板普通股票两版均为 10%，风险警示股票分别为 5% 和 10%。创业板与科创板均为 20%。以上为插件中冻结的涨跌幅参数。按原始前收盘价计算价格带，对齐到最小变价单位，并检查距前收盘价至少一档。
+
+主板与创业板买入最低 100 股、按 100 股递增，科创板最低 200 股、按 1 股递增。零股卖出须一次卖完未预留的可卖数量。佣金及市场费用分开核对，见[费用契约](fee.md)。
 
 版本选择和规则归属见 [ADR 0025](adr/0025-versioned-market-profile-and-conformance.md)、[ADR 0026](adr/0026-unified-market-runtime-rules.md)。当前交易执行边界见 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。

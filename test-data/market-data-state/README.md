@@ -1,15 +1,5 @@
-# Independent Market Data State vectors
+# 行情状态参考数据
 
-`operations-v1.jsonl` records explicit valid operations and hand-specified retained end minutes/counters. Time offsets use
-2026-01-05T01:30:00Z. A type is [instrument, window]; an update Bar is [instrument, window, end minute]. Bars use UTC
-alignment, RAW, CONTINUOUS, OHLC 10.00/10.10/9.90/10.05 (precision 2), volume 100 (precision 0), trade count 1.
-`restore` replaces state through each implementation's own existing checkpoint format; `seed_version` supplies an exact
-counter as controlled initial state. Neither consumer generates expected histories or counters from the other implementation.
+[状态操作](operations-v1.jsonl)记录操作、保留的结束分钟和预期计数器。时间偏移基于 `2026-01-05T01:30:00Z`。类型按 `[instrument, window]` 表示，更新按 `[instrument, window, end minute]` 表示。Bar 采用 UTC 对齐、RAW 和 CONTINUOUS。开高低收为 10.00、10.10、9.90、10.05，成交量为整数 100，成交笔数为 1。
 
-`records-v2.jsonl` contains full explicit independent schema-2 expectations, including nanosecond logical init and a visible
-but unmaterialized secondary series. Rust writers and readers must preserve these facts. Python has no schema-2/Engine-bound
-cache reader: its former common consumer checked Domain Bars and available snapshot semantics. The retired Python Runtime participant used `market-data.cache` schema 1. Current Rust fixture coverage is in [State conformance tests](../../crates/market-data/tests/state_conformance.rs).
-
-Python's known coercive/non-atomic restore, weak nested validation, history-limit bypass, out-of-view query behavior and
-indicator-bearing snapshots are reference deviations. Corrected Rust adversarial tests are separate; common vectors cannot
-certify whole-module parity, Source/Construction/Generation proof, Runtime readiness, real restart/upgrade or latency.
+`restore` 通过检查点恢复状态，`seed_version` 指定受控的初始计数器。[版本 2 记录](records-v2.jsonl)保留纳秒级逻辑初始化时刻和可见但尚未物化的次序列。[状态用例](../../crates/market-data/tests/state_conformance.rs)核对读写结果和独立预期。

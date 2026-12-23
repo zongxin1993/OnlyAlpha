@@ -1,30 +1,14 @@
-# Portable Predicate vectors
+# 标量比较参考向量
 
-> 历史参考数据。对应谓词执行库与 JSON 策略链路已退役。保留独立数值向量供追溯，现行策略接口见[策略契约](../../docs/strategy.md)。
+本目录保存独立计算的真值与数值边界。读取时保留原始文本、空值位置、左右操作数顺序和既定预期，不用被测实现重生成答案。这些文件只描述测试数据，不能据此推断策略接口支持某种表达式或具备交易权限。
 
-`boolean-v1.tsv` is the recorded exhaustive input/output table for the six stateless Boolean/terminal primitives in
-[the Predicate semantic contract](../../docs/predicate-semantics.md). The former Python tests consumed it through the registered
-TRADING and RESEARCH backends. Reusing these vectors requires retaining their independent expected results.
-It is test data, not equivalence Evidence, an implementation identity, a Runtime binding or product certification.
+| 文件 | 内容 |
+| --- | --- |
+| [boolean-v1.tsv](boolean-v1.tsv) | 六类布尔与终结操作的真值表。单目操作右侧固定为 `null`。 |
+| [integer-refs-v1.tsv](integer-refs-v1.tsv) | 整数双引用比较，包含大整数、两种大小方向、相等值与空值。 |
+| [decimal-refs-v1.tsv](decimal-refs-v1.tsv) | 十进制定点数双引用比较，覆盖不同小数位和带符号的零。 |
+| [decimal-literal-v1.tsv](decimal-literal-v1.tsv) | 输入与字面量比较。`literal_left` 标明字面量位置。 |
+| [integer-literal-v1.tsv](integer-literal-v1.tsv) | 整数输入与字面量的比较及其位置。 |
+| [scalar-equality-v1.tsv](scalar-equality-v1.tsv) | 布尔、文本等标量的相等与不等比较。 |
 
-The UTF-8 file has LF endings, a header and six tab-separated fields: `case_id`, exact `type_id`, exact `semantic_version`,
-`left`, `right`, `expected`. Scalars are the case-sensitive tokens `true`, `false`, `null`. For unary operations `left` supplies
-`value`; `right` is the fixed unused token `null`. The table order is explicit and stable. No time, floating point or locale is used.
-
-The original generator and byte-check commands have been retired. The committed truth tables preserve independently defined expectations.
-
-`integer-refs-v1.tsv` records 216 cases for the six double-reference integer comparisons in
-[the integer Contract](../../docs/integer-predicate-semantics.md). It uses the same six-column layout; operands are canonical signed
-ASCII decimal integers or `null`, outputs are `true`/`false`/`null`. Case identities use mathematical boundary names.
-The original generator declared each pair's mathematical relation and an explicit operator truth table independently of Python/Rust backend results. Both directions of unequal examples,
-large equal values and all missing positions are retained. It does not change the Boolean corpus or certify a worker protocol.
-
-`decimal-refs-v1.tsv` records 264 independent finite Decimal comparisons under
-[the Decimal Contract](../../docs/decimal-predicate-semantics.md), in the same six-column layout. Operands use signed fixed-point
-ASCII or `null`; equal numeric values may have different scales or zero signs. Explicit mathematical relations produced these expectations independently of the former Python and Rust backends.
-
-
-`decimal-literal-v1.tsv` records 504 cases from the same independent Decimal relations, using the seven-column
-`case_id/type_id/semantic_version/input/literal/literal_left/expected` layout. Each non-missing side is the literal in turn;
-position is retained even when outcomes coincide.
-The owning [Decimal Contract](../../docs/decimal-predicate-semantics.md) defines the typed configuration and validation boundary.
+文件使用 UTF-8、LF 换行和制表符分隔。双引用表按左右操作数记录，字面量表用 `literal_left` 指明位置，标量相等表同时保留两类字段。各表的字段顺序见首行，结果为 `true`、`false` 或 `null`。

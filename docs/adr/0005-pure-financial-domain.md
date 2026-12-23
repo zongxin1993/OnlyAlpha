@@ -32,4 +32,4 @@
 
 ## 验证
 
-pytest 覆盖值对象、币种、ID、Instrument、linear/inverse/quanto 约束、订单状态、账户多币种、行情、订单簿、日历和 JSON 往返；mypy strict、ruff 和 Domain 禁止依赖扫描必须持续通过。
+[Domain 单元测试](../../crates/domain/README.md)覆盖值对象、币种、ID、Instrument、linear/inverse/quanto 约束、订单状态、账户多币种、行情、订单簿、日历和 JSON 往返。依赖方向按[工程指南](../../AGENTS.md)核验。

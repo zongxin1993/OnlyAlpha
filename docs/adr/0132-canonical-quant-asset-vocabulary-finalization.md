@@ -3,14 +3,8 @@
 - Status: Accepted
 - Date: 2026-09-18
 - Decision maker: repository owner
-- Related: ADR 0110–0112, ADR 0129–0131
+- Related: ADR 0110, 0112, 0129, 0130
 - Constitution Impact: NO
-
-## Context
-
-ADR 0131 established the PostgreSQL-native private-asset authoring boundary but used `ALPHA` as the private quant-asset kind. That
-name conflicts with the canonical domain vocabulary: a production private predictive asset is a Factor, while financial alpha remains
-a valid product and research concept.
 
 ## Decision
 
@@ -27,21 +21,13 @@ STRATEGY
 runtime bindings, API fields, examples and PostgreSQL tables use Factor terminology and the `private.factor.*` namespace. Strategy
 authoring remains PostgreSQL-native and produces `PrivateStrategyRevision`; it is not a package-backed Catalog provider.
 
-This ADR supersedes only the ALPHA asset-kind, private-alpha identity and private-alpha persistence portions of ADR 0131. ADR 0131
-remains historical evidence for the migration and continues to govern the PostgreSQL-native authoring and private-repository retirement
-decisions that are not changed here.
+私有因子只接受 `FACTOR` 及其正式命名空间。私有策略由 PostgreSQL 管理。不得重写已绑定的资产身份。词汇切换涉及的表非空时，[迁移 0028](../../database/postgres/migrations/0028_private_alpha_strategy_vocabulary.sql) 和 [迁移 0029](../../database/postgres/migrations/0029_private_factor_strategy_vocabulary.sql) 按各自检查范围拒绝执行。
 
-There are no active Alpha asset aliases, dual parsers, fallback loaders, or package-backed Private Strategy authoring resources.
-Portable examples are import/demo seeds only and do not execute directly or become Provider authority.
+对支持导入的私有资产示例，必须显式发起、严格校验并保证幂等，禁止启动时自动导入。通过正式草稿和发布流程取得不可变修订。策略依赖在导入时解析到确切的已导入因子修订。作者示例源码本身不授予执行权，也不能直接注册为 Provider。
 
 ## Consequences
 
-- `OnlyQuantAssetKind.FACTOR` and `OnlyPrivateAssetKind.FACTOR` are the active Factor identities.
-- Native Factor execution closes through the exact DB Revision, Source Artifact, Provider Snapshot, Catalog and Runtime contracts.
-- The Factor API delegates overlapping stateless semantics to the canonical `onlyalpha.calculation` authority.
-- Historical ADR wording, product branding, financial alpha, alpha discovery, and unrelated market/governance layer names remain valid.
-- Existing immutable Alpha-era database history is never silently rewritten; the forward development migration fails closed for non-empty
-  legacy tables and requires export/reset/re-import through the current Authority.
+- 因子执行核对确切的数据库修订、源内容、实现、目录和运行代际。算法语义归 [Calculation](../../crates/calculation/README.md)。
 
 ## Rejected alternatives
 

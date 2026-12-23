@@ -1,17 +1,11 @@
-# Event independent vectors
+# 事件记录与投递参考数据
 
-`records-v2.jsonl` contains complete explicit schema-2 expected Event records: exact negative nanoseconds, sequences beyond
-64 bits, causal IDs, all current scalar payload families, nested mapping data and a Domain Bar. The Bar record reuses the
-independent Domain `fact-records-v1.jsonl` expectation; no implementation generated these expected values.
+[事件记录](records-v2.jsonl)给出版本 2 的完整预期，含负纳秒、超过 64 位的序列号、因果标识、标量载荷、嵌套映射及 Bar。Bar 引用 [Domain 事实向量](../domain/fact-records-v1.jsonl)的独立预期。身份、因果与作用域字段必须原样保留，JSON 对象成员顺序不参与身份。
 
-`delivery-v1.jsonl` contains explicit capacities, policies, UUIDs and ordered actions. Expected observer outcomes use
-`event_uuid|subscription_uuid|handler_name|OK-or-ERR`; errors use `zero_based_action_index:category`; replacements use
-`displaced_event_uuid|accepted_event_uuid`. Event IDs are the zero-padded UUID spelling of the supplied sequence, with zero
-Unix event/init nanoseconds and explicit Engine/Runtime scope. No source of random IDs or time supplies expected results.
-Python subscription UUID creation is controlled at its existing UUID allocation boundary with these recorded identities.
+[投递向量](delivery-v1.jsonl)显式给出容量、策略、订阅 UUID 和有序操作。事件 UUID 由给定序号补零构成，事件与初始化时刻均为 Unix 零纳秒，Engine 和 Runtime 作用域显式指定。[投递用例](../../crates/event/tests/conformance.rs)按以下格式核对结果。
 
-Publication-result cases check the pure port value's count-conservation contract; no routing or durable delivery occurs.
-Both consumers preserve all identity/causal/scope fields. Object member order is not semantic wire identity. Diagnosed Python
-mutability/reentrant/concurrent dispatch, unbounded samples and legacy/coercive readers are outside common equivalence;
-Rust adversarial/capability/lifecycle tests enforce the approved corrected contract separately. Passing common vectors is not
-whole-module parity, Runtime admission, deployment recovery or a benchmark. These files are test transport, not a new journal.
+- 观察结果为 `event_uuid|subscription_uuid|handler_name|OK-or-ERR`。
+- 错误为 `zero_based_action_index:category`。
+- 替换关系为 `displaced_event_uuid|accepted_event_uuid`。
+
+发布结果的计数守恒只验证端口返回值，不能证明路由或持久化投递已经完成。

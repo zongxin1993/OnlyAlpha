@@ -40,4 +40,4 @@ Runtime 时间和 Timer 行为可独立测试、稳定重放；Cluster 不能推
 ## 验证
 
 Clock 专项测试验证 UTC/纳秒、推进、deadline/sequence 顺序、100 次重放、重入、异常、关闭、单调等待、
-单 scheduler thread、Runtime 权限隔离和直接时间访问白名单。ruff、mypy strict 与全量 pytest 必须通过。
+单 scheduler thread、Runtime 权限隔离和直接时间访问白名单。

@@ -68,6 +68,3 @@ The proof chain is unique: verified Dataset and exact Research Graph produce imm
 actual-backend Evidence V2 certifies the exact Research/Trading pair for each exact node; verified Freeze alone publishes the immutable
 Revision into the frozen namespace; Runtime can only verified-load that exact fingerprint and resolve its bound TRADING implementation.
 Unknown, missing, ambiguous, corrupt, legacy, or incompatible authority fails closed.
-
-P9.0 remains `Closure-2 / IN PROGRESS` until the complete quality matrix and exact immutable Final-SHA Certification workflow produce an
-`ACCEPTED` artifact.

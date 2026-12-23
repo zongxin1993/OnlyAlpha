@@ -248,13 +248,11 @@ RESEARCH never instantiates Trading Authorities for structural symmetry
 ## Superseded / Clarified ADR References
 
 - [ADR 0001](0001-engine-runtime-cluster.md) 的 `Engine -> Runtime -> workload` 分层继续有效。本 ADR 澄清：Trading Runtime 使用 Cluster；Research Runtime 使用 Research Job / Plan，不必拥有 Cluster trading workload。
-- [ADR 0019](0019-runtime-agnostic-config-factory-and-output.md) 已由 ADR 0021 supersede，保持历史不变；其中五种源码 spelling 和 unsupported Factory 是当时实现事实，不再定义目标 taxonomy。
-- [ADR 0020](0020-cluster-strategy-factor-indicator-model.md) 的 Cluster/Strategy/Factor/Indicator 决策继续有效。本 ADR 澄清它主要是 Trading Runtime workload model；Research 可以复用纯 Indicator/Factor 定义而不进入 Strategy/Cluster trading semantics。
-- [ADR 0021](0021-engine-cluster-cli-and-user-data-layout.md) 的 OnlyEngine 产品入口、Cluster config、Runtime planning/grouping、Session、资源与 `user_data` 决策继续有效；其 Runtime vocabulary 被本 ADR 部分替代。
+- Cluster 组织交易工作负载，Research Job 独立管理研究输入和产出。两者复用冻结的因子定义，见 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
 - [ADR 0026](0026-unified-market-runtime-rules.md) 的 unified Market Rule authority 继续有效；其 `Backtest/Paper/Live/Shadow` vocabulary 被 `BACKTEST/SIM/LIVE` Trading Runtime taxonomy 部分替代，Research 不承担正式交易 Market Rule lifecycle。
 - [ADR 0027](0027-deterministic-multi-market-scenario-framework.md) / [ADR 0028](0028-multi-market-conformance-and-profile-stability.md) 的 Scenario/Conformance 决策继续有效；其中 `PAPER/LIVE/SHADOW` capability vocabulary 只记录当时源码状态，其 taxonomy 部分由本 ADR 替代。
 - [ADR 0031](0031-unified-fee-authority-and-reconciliation.md) 的 immutable fee authority 继续有效；其按 Backtest/Paper/Live label 推断 confirmed/provisional 的表述被后续 explicit fee evidence/reconciliation authorities 与本 ADR 的 `Runtime Type != Execution Permission` 原则替代。
 - [ADR 0064](0064-runtime-environment-composition-authority.md) 的 Runtime Environment、composition、identity 和 resource authority 决策继续有效；该 ADR 的历史 scope 不因本决策重写。
 - [ADR 0065](0065-durable-execution-capability-semantic-authority.md) / [ADR 0066](0066-durable-broker-driven-order-lifecycle.md) 的 market-neutral `OnlyExecutionCapabilityResolver` 和 durable lifecycle admission 继续有效，并构成本 ADR `Runtime Type != Execution Permission` 的直接先例。
 - [ADR 0067](0067-cn-a-share-production-durable-backtest-product.md) 的 `CN_A_SHARE_DURABLE_BACKTEST_V1` 有限 Backtest 产品合同及其认证语义继续有效；本决策不扩大或削弱该合同。
-- 其他早期 ADR 中的 `PAPER`、`SHADOW` 或 `Paper/Live` 表述保留为历史实现/范围记录；自本 ADR 起，它们不再具有目标 Runtime taxonomy authority。
+- 正式运行模式只有 Research、Backtest、SIM 与 LIVE。

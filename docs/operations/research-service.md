@@ -1,6 +1,6 @@
 # Research Service Operations
 
-原 API 与 Worker 已退役。以下是产品宿主恢复时须满足的运行、排空与恢复约束。数据库拓扑见[部署说明](../deployment.md)。PostgreSQL 服务器时间用于判断 lease；进程在线状态仅供诊断。验证角色、schema 与命名空间前禁止受理或认领任务。
+数据库拓扑见[部署说明](../deployment.md)。PostgreSQL 服务器时间用于判断 lease；进程在线状态仅供诊断。验证角色、schema 与命名空间前禁止受理或认领任务。
 
 ## Operational PostgreSQL I/O bounds
 
@@ -32,7 +32,6 @@ Attempt, or PostgreSQL state.
 
 进程退出或系统信号本身不构成语义取消或失败。
 
-
 If the Worker is forcibly killed, its heartbeat stops. After the lease expires, the existing Scheduler expires the Attempt and a fresh Worker creates a new Attempt for forward recovery. Never reset a Run or Attempt.
 
 ## Health and diagnostics
@@ -51,12 +50,11 @@ Each operational snapshot is one PostgreSQL `READ ONLY`, `REPEATABLE READ` trans
 
 Never edit an applied migration, repair the checksum ledger, delete an unknown migration, or use a force flag. `AHEAD`, `CHECKSUM_MISMATCH`, and `HISTORY_DIVERGED` require investigation and fail closed.
 
-产品迁移工具已随 Backend 退役。迁移必须显式执行，以 advisory lock 和事务核验迁移历史。缺少经过验证的成对备份和恢复路径时，不得对正式数据执行迁移或恢复。
+迁移必须显式执行，以 advisory lock 和事务核验迁移历史。缺少经过验证的成对备份和恢复路径时，不得对正式数据执行迁移或恢复。
 
 ## Backup and restore
 
 下面记录成对备份与恢复必须满足的条件，不是可直接执行的步骤。
-旧备份和隔离恢复验证脚本已退役，当前没有这一整套已验证的替代入口。
 备份应记录内容校验值、工具与服务器版本及迁移身份，不得包含 DSN 或凭据。
 
 The PostgreSQL backup contains the deployment's expected semantic-store ID. The paired filesystem snapshot contains the immutable

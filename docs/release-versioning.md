@@ -35,7 +35,7 @@ Keep one repository and root Cargo workspace; independent versions do not requir
 | Reusable Rust libraries | Root `Cargo.toml` workspace package version, inherited by the selected library set | `libs-vX.Y.Z` |
 | Concrete plugin distribution | Its own package metadata; multi-language projections of one distribution derive from one selected authority | unambiguous `plugin-<name>-v<distribution-version>` |
 
-当前源码可识别的发行单元为 Rust 基础库和独立插件。原前端和 Backend 发行入口均已退役，既有发行身份和工件保持不可变。
+Rust 基础库和独立发行的插件按对应元数据管理。根 Rust Backend 的包与可执行目标见 [ADR 0157](adr/0157-rust-backend-root-layout.md)。规划中的 Web 独立构建与发行，具体版本和可用组合以发布证据为准。
 
 SemVer release lines use actual declared support/compatibility boundaries and ADR 0130 breaking-change classification. During
 `0.y.z`, classify all changes explicitly and do not pretend initial development means permanent patch compatibility. Major-zero
@@ -67,7 +67,7 @@ Start with immutable source bundles and content verification, without a private 
 existing Distribution Artifact records where needed; it is not another work-binding or activation Authority. A path/registry URL
 is an operational locator, never semantic identity. Artifact retention/availability is independently required by bound history.
 
-新插件发布只建立该发行单元的工件，采用它的宿主还须精确选择并验证实际装配内容。旧 Backend Python 基座、SDK wheel 与应用镜像已退役。独立插件的运行环境与依赖仍须按各自的发行工件锁定。
+新插件发布只建立该发行单元的工件，采用它的宿主还须精确选择并验证实际装配内容。独立插件的运行环境与依赖仍须按各自的发行工件锁定。
 Private Factor/Strategy Draft/Revision remains DB-native under ADR 0129. Exact algorithm plugins and materialized Revisions enter
 isolated environments through existing artifact/Catalog/Generation admission. Keep base runtime and author code identities
 separate; changing a Factor does not require a backend release. Retain the original exact environment for already-bound work.
@@ -120,10 +120,4 @@ Links, duplicate/escaping paths, missing/extra payload and same-version source d
 
 未来 [Web 工程](architecture/web-workbench.md#构建产物与发布)发行时，核对源码、Node.js 与 pnpm 的实际版本、依赖锁文件、生成所用的契约与客户端、构建配置和静态资源。不得把构建机的凭据或缓存作为发行输入。单端升级也要核对实际组合及旧页面访问新服务时的拒绝与恢复行为，不因浏览器刷新而重发原命令。当前未设 Web 发行入口。
 
-## 已退役市场插件
-
-Generic T0 Cash 的 Python 发行单元 `plugin-generic-t0-cash` 已停止参与当前 workspace、CI 与新发行。
-发行清单仅接受该单元的精确退役；其他单元的新增、删除或连带移除仍须独立批准。
-既有版本、标签、源码归档、wheel、manifest 和历史身份不因此改写或覆盖。
-历史发行元数据与源码应按原提交或原快照校验；当前源码清单不能替代历史基线。
-运行恢复继续读取原 Generation 绑定的确切工件，缺失或不匹配时拒绝恢复，不从当前源码重建退役插件。
+运行恢复必须读取原 Generation 绑定的确切工件。缺失或不匹配时拒绝恢复，不从当前源码重建替代件。

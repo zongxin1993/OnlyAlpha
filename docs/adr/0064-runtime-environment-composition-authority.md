@@ -4,8 +4,6 @@ Status: Accepted
 
 Date: 2026-08-09
 
-Historical scope note: the statement below that CN A-share durable execution remained unsupported records this ADR's decision-time scope. [ADR 0067](0067-cn-a-share-production-durable-backtest-product.md) later accepted the finite product contract, and the [P4.3 conformance report](../reports/p4_3_cn_a_share_production_durable_product_conformance.md) records its certification; this note does not rewrite the original decision.
-
 ## Context
 
 Runtime planning and infrastructure refcounting independently projected Cluster config into fingerprints. The projections
@@ -48,8 +46,7 @@ reconciliation policy fails closed with existing/requested fingerprints. Failed 
 Cluster residue. The Runtime environment fingerprint is written to artifacts but is not a checkpoint schema field, so no
 persistence schema version changes.
 
-CN A-share durable execution remains unsupported. Reference-provider neutralization, capability-driven execution redesign,
-Paper recovery, Live, and multi-account/multi-broker/multi-source products remain out of scope.
+A 股有限回测的额外约束见 [ADR 0067](0067-cn-a-share-production-durable-backtest-product.md)。本决定不授予模拟交易恢复、实盘、多账户、多券商或多来源的产品准入。
 
 ## Rejected alternatives
 

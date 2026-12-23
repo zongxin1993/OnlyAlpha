@@ -91,28 +91,6 @@ Infrastructure 建设围绕 node identity、versioned interfaces、compatibility
 failure domains 和 lifecycle。具体 Docker/Kubernetes/database 技术不成为产品 Identity 或 Trading Authority。跨节点通信使用明确协议，
 Database 不是默认 integration API。
 
-## Rust Kernel migration and current QMT adapter retirement
-
-[ADR 0139](adr/0139-linux-first-rust-trading-kernel-migration.md) 记录了原 Linux-first Rust 迁移和 MiniQMT 适配器退役的决策。通用市场语义、参考数据和历史事实沿用各自契约。
-
-The [Rust Kernel migration work program](rust-kernel-migration-work-program.md) decomposes the dependencies:
-
-```text
-Current MiniQMT retirement → stable Python semantic slices/vectors → Linux Rust modules
-→ isolated equivalence comparison and Python worker boundaries
-→ Backtest → SIM → human-authorized LIVE → maintained Python Kernel retirement
-```
-
-现行指标与其他因子使用声明式表达式，由 Rust 算子执行。插件采用版本化 WIT 与 WASM 宿主，现行开发和验证在宿主机执行。详见 [ADR 0154](adr/0154-declarative-indicator-factors.md)、[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md)及[工程指南](../AGENTS.md)。
-
-## Repository/product organization and Python retirement
-
-[ADR 0142](adr/0142-library-product-boundaries-and-independent-releases.md) 记录原发行模型。[仓库架构](repository-product-architecture.md)说明当前 Cargo workspace、基础库、插件和未来产品宿主边界。原目录迁移与 Python 清退顺序见[历史建设计划](repository-migration-work-program.md)。
-
-Every eligible migrated capability includes obsolete Python implementation/consumer removal, preserving minimal algorithm
-APIs, independent vectors and exact historical artifacts/readers. R8 remains the final aggregate Kernel retirement gate.
-Repository reorganization is not proof of native capability, Python retirement, Product acceptance or LIVE readiness.
-
 ## Roadmap constraints
 
 - Roadmap 不授权修改 Constitution、Architecture 或 public Contract。

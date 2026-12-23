@@ -19,7 +19,7 @@ This is the target architecture derived from the Constitution, [ADR 0142](adr/01
 
 ## Repository structure
 
-本仓库面向后端研发。旧前端和原产品后端均已退役，主线使用根目录的 Cargo workspace，已移除原产品子包目录。下方列出当前目录和 Backend 一期规划中的目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验。I/O 能力通过显式宿主端口授予。
+本仓库面向后端研发。Rust 工程使用根目录的 Cargo workspace。下方列出当前目录和 Backend 一期规划中的目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验。I/O 能力通过显式宿主端口授予。
 
 ```text
 Cargo.toml / Cargo.lock                 root workspace and onlyalpha package, one development lock
@@ -88,16 +88,9 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 README 是职责和调用导航，详细签名以源码及 Rust 文档为准，不创造另一份正式契约或验收 Authority。
 修改公开接口时同步维护 README。Agent 经正式 API 工作。依赖运行服务的能力按已批准的一期范围分批接入和验证。发行元数据见[发行规则](release-versioning.md)。
 
-## Root Python source retirement
+## 编写语言与宿主职责
 
-根目录原 Python `src/` 已清退。根 `src/` 现为 Rust Backend 的源码目录，旧 Python 服务、SDK 和 Gateway v1 继续退役。Rust 库和插件使用各自的 `src/`。
-
-For each complete capability, migrate real consumers and valid independent assertions, verify the affected closure, then remove
-obsolete Python implementation, exports, dependencies, entry points and build/deployment wiring. Relocation alone is not migration;
-Python business hidden behind an SDK, worker, plugin or forwarding facade does not satisfy the target. Still-required consumers
-must migrate before deletion; they do not justify expanding legacy implementations.
-
-Python 可用于职责明确的工具和经正式边界承载的插件实现。因子以声明式表达式编写，策略作者可使用 Python 或 Rust 回调，实际工件遵循 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和现行开发指南。示例放在 `examples/`，通过正式公开入口使用相应组件。历史工件按原契约解释，实施和验收适用 [工程指南](../AGENTS.md#2-架构边界与工程目录)。
+Python 可用于职责明确的工具和经正式边界承载的插件实现。因子以声明式表达式编写，策略作者可使用 Python 或 Rust 回调，实际工件遵循 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和现行开发指南。示例放在 `examples/`，通过正式公开入口使用相应组件。实施和验收适用 [工程指南](../AGENTS.md#2-架构边界与工程目录)。
 
 ## Library and module boundaries
 
@@ -131,7 +124,7 @@ separate release units or external control APIs.
 
 一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 以 Linux ARM64 二进制部署和验收，直接运行或由现有 Docker 提供环境。Mac 用于快测和外层编排。原开发 Compose 只托管两项数据库服务。构建和发现无凭据，部署签发、业务、计算和独立观察按用途隔离。容器重启与副本不能改变原 Run 的归属或单写会话。
 
-原产品进程及其服务和 Worker 角色已退役。当前根包提供 CLI 和执行 Worker，服务入口待接入。Worker 按批认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。3.3 的候选留在内存，3.4 负责正式发布。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。
+当前根包提供 CLI 和执行 Worker，服务入口待接入。Worker 按批认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。3.3 的候选留在内存，3.4 负责正式发布。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。
 
 The target control API must remain responsive under bounded execution load. Execution workers may claim only work admitted to their exact implementation/Generation. Agent clients use the formal versioned API.
 External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host
@@ -150,11 +143,11 @@ termination, child failures and interrupted durable boundaries. Role/permission 
 
 激活与回退仅影响新任务；已绑定的工作保留原工件、读取能力、事实及密钥。进程重启不能替代交接协议。
 
-## 原工程职责与退役边界
+## 运行与交付边界
 
 交易语义归 [Runtime](../crates/runtime/README.md)。冻结策略回调的回测通过 `backtest_callback` 进入统一交易主循环，自行装配端口的调用方使用 `backtest_with_ports`。完整接入方式见 [Rust 回测契约](rust-backtest-replay.md)。
 
-旧 Backend 的服务端、私有算法客户端、Python SDK、随包资源和 Gateway v1 协议已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
+正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
 每个独立工程维护自己的依赖清单与锁文件。部署使用与发行元数据一致的工件，启动时不解析最新依赖，不从宿主机的虚拟环境或 `node_modules` 加载容器依赖。
 
 不可变因子版本以声明式表达式加载，策略版本绑定 Python／Rust 回调的 WASM 工件或受信任 Rust 原生入口。正式运行通过工件、Catalog 和 Runtime Generation 契约绑定所用版本。使用已注册算子的表达式可以在同一进程加载。
@@ -162,13 +155,6 @@ termination, child failures and interrupted durable boundaries. Role/permission 
 随包插件或执行器发生变化时，由所属发行单元更新。算法子进程不得拥有产品存储、命令、交易状态或 Generation 选择权。
 
 Rust 库和独立交付的插件按发行边界绑定精确源码、工件、锁文件、工具链和目标平台。未来声明客户端与产品宿主的兼容组合时，须提供正式 API 契约的验证证据。发行元数据、标签和拒绝条件见[发行规则](release-versioning.md)。
-
-Every selected Rust migration includes removal of obsolete Python code when its actual callers and semantic/product/recovery
-gates permit. Preserve independent expected vectors and fault/replay assertions; delete obsolete dual-implementation-only
-wiring after replacing its useful assertions. Retain the minimal Python algorithm API where still genuinely needed, not an
-entire second Kernel. Exact historical artifact/readers remain under their owning contracts, without new legacy loaders or
-source shims. [The work program](repository-migration-work-program.md) defines sequencing and required proofs; it does not
-declare a module migrated or authorize deletion by directory name.
 
 ## 内置算子、指标与因子表达
 
@@ -191,7 +177,7 @@ declare a module migrated or authorize deletion by directory name.
 禁止以二进制浮点或运算重排改变结果，也不得据此修改资金、数量或 Ledger 的所属精度。截面算子要求调用方证明同一
 事件时刻的完整规范平面，时间序列不能冒充截面。
 
-已注册算子的定义、实现清单与执行工件绑定见[计算库](../crates/calculation/README.md#原生计算适配器)。正式运行必须核实宿主提供的工件身份。旧 Python AST 因子接口的历史背景见 [factor-program.md](factor-program.md)。
+已注册算子的定义、实现清单与执行工件绑定见[计算库](../crates/calculation/README.md#原生计算适配器)。正式运行必须核实宿主提供的工件身份。构建与认证见[因子程序](factor-program.md)。
 
 ## Research／回测存储与信号边界演进
 

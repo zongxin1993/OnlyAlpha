@@ -59,10 +59,6 @@ Backtest and SIM continue to share one Cluster Factory and one Revision resolver
 equivalence evidence, RAW provenance, namespace coherence, checkpoint compatibility, or Promotion chain integrity fails closed with a
 stable domain error.
 
-P9.0 remains **Closure in progress** until all focused, architecture, equivalence, checkpoint, store, PostgreSQL, Backtest/SIM, full
-quality and exact-final-SHA certification gates pass. Only an immutable exact SHA with an accepted certification artifact may be called
-`DONE / CERTIFIED`.
-
 ## Rejected alternatives
 
 - Retaining `OnlyStrategy` callbacks as a compatibility or testing execution path.

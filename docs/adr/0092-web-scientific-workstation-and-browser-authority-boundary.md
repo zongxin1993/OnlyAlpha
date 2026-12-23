@@ -97,7 +97,7 @@ Research Semantic Authority
 
 The browser may perform presentation-only operations such as layout, sorting visible rows, display filtering, formatting, chart zoom/pan, selected tab, column visibility, series visibility, and explicitly lossy plotting projection.
 
-The browser must not create or replace authoritative Factor Score, Feature value, Signal, Eligibility result, Target, IC/RankIC, Statistics, candidate ranking, Research Result, or Artifact truth. If a scientific visualization needs evidence that current Result/Artifact contracts do not expose, the authoritative Result/Artifact/Query contract must evolve rather than moving semantic computation into React.
+The browser must not create or replace authoritative Factor Score, Feature value, Signal, Eligibility result, Target, IC/RankIC, Statistics, candidate ranking, Research Result, or Artifact truth. If a scientific visualization needs evidence that current Result/Artifact contracts do not expose, the authoritative Result/Artifact/Query contract must evolve rather than moving semantic computation into the browser.
 
 ### Immutable Result read boundary
 
@@ -123,7 +123,7 @@ The Web must not manufacture a percentage progress bar or inferred semantic phas
 
 Shareable/refreshable product selection belongs in the URL whenever practical, including Run identity, Result identity, Statistics identity, and comparable page-level selections.
 
-Local browser state is limited to disposable presentation preferences such as inspector open/closed state, selected visual tab, theme, panel sizing, chart viewport, or column layout. React memory/cache must not be the only authority for durable Research Definition, Run state, Result, or Artifact facts.
+Local browser state is limited to disposable presentation preferences such as inspector open/closed state, selected visual tab, theme, panel sizing, chart viewport, or column layout. Browser memory/cache must not be the only authority for durable Research Definition, Run state, Result, or Artifact facts.
 
 ### Contextual Inspector
 
@@ -149,7 +149,7 @@ Theme/color/spacing values are implementation details, but components must not d
 
 ## Consequences
 
-- P8.4 Domain/API work is derived from explicit user Research intent rather than from arbitrary React state or existing endpoint shapes.
+- Research domain and API requirements follow explicit user intent and verified evidence.
 - Product navigation remains stable as internal architecture evolves.
 - Backtest/Sim/Live can later enter the same workstation shell without forcing a second Web architecture.
 - Missing scientific evidence becomes a Result/Artifact/Query contract problem, not an excuse for browser-side semantic recomputation.

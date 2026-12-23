@@ -52,6 +52,6 @@ Domain 负责币种、量价精度、时区、日期和 Session 模板。CN A �
 
 ### F2 验证限制
 
-仓库单测使用合成的 300 券权重、RAW 行情、公司事项和官方点位及独立模拟回执，经真实 Callback 回放和分析库公开入口验证构成守恒、普通分红、已知缺证、跨切点相位及重读。两个收益按各自的来源和口径核对。真实验收仍需经授权留存的期初完整权重、逐券原始行情与事项、官方日终点位及独立发布和取得凭证。公开名单、点位回查和发行人公告可对照字段与算术。 [合成公开入口用例](src/tests/csi300_attribution.rs) · [F2 计划及开放样本](../../docs/superpowers/plans/2026-12-07-analytics-f2-csi300-benchmark-and-total-return.md)
+仓库单测使用合成的 300 券权重、RAW 行情、公司事项和官方点位及独立模拟回执，经真实 Callback 回放和分析库公开入口验证构成守恒、普通分红、已知缺证、跨切点相位及重读。两个收益按各自的来源和口径核对。真实验收仍需经授权留存的期初完整权重、逐券原始行情与事项、官方日终点位及独立发布和取得凭证。公开名单、点位回查和发行人公告可对照字段与算术。 [合成公开入口用例](src/tests/csi300_attribution.rs)
 
 服务商协议与单位见 [HTTP 协议](https://tushare.pro/document/1?doc_id=130)、[日线单位](https://tushare.pro/document/2?doc_id=27)、[交易日历](https://tushare.pro/document/2?doc_id=26)及[动态复权](https://tushare.pro/document/2?doc_id=146)。

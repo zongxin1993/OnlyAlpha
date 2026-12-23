@@ -85,7 +85,7 @@ cargo run --locked -p onlyalpha-backtest-example --bin usdm_perpetual
 cargo run --locked --offline -p onlyalpha-backtest-example --bin usdm_perpetual -- --archive-dir target/usdm-official-archive
 ```
 
-回放窗口按开盘时刻左闭右开，为 `07:54–07:59 UTC`。Contract 在 K 线闭合时进入模拟时钟，MARK／INDEX 在闭合后一秒可见。策略以已经可见的 Contract 收盘价计算开多和只减仓限价，模拟券商检查下一根闭合 K 线是否触价。MARK 参与估值，INDEX 作为冻结来源证据进入 Run 绑定。示例执行两次，并核对 Run、成交及账本完全一致。窗口止于模拟资金费边界之前，使用固定的模拟手续费、杠杆和保证金参数。官方日包是事后归档，模拟可见时刻只适用于本回测。 [实施方案](../../docs/superpowers/plans/2026-12-09-binance-usdm-archive-backtest.md)
+回放窗口按开盘时刻左闭右开，为 `07:54–07:59 UTC`。Contract 在 K 线闭合时进入模拟时钟，MARK／INDEX 在闭合后一秒可见。策略以已经可见的 Contract 收盘价计算开多和只减仓限价，模拟券商检查下一根闭合 K 线是否触价。MARK 参与估值，INDEX 作为冻结来源证据进入 Run 绑定。示例执行两次，并核对 Run、成交及账本完全一致。窗口止于模拟资金费边界之前，使用固定的模拟手续费、杠杆和保证金参数。官方日包是事后归档，模拟可见时刻只适用于本回测。
 
 ### Binance USD-M 单次资金费模拟
 

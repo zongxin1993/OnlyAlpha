@@ -1,3 +1,5 @@
-# Strategy Ledger reference vectors
+# 策略账本估值参考数据
 
-Hand-authored valuation-v1.jsonl is consumed by native Rust lifecycle tests and the independent output checker without loading the Python Ledger/Allocation/Valuation stack. Native test Allocation cost is the exact price-times-quantity product; the separately supplied currency settlement amount remains rounded. The fractional case explicitly retains 1.002 cost while settling 1.00. Its 1.00 marked market value gives -0.002 analytical unrealized PnL; the separately attributed +0.002 settlement residual keeps cash/PnL equity at 1000.00. The older Python Money projection rounded cost/PnL and is not the native precision contract. It covers same-instrument independent Cluster costs, losses, zero fees and exact cumulative cost with half-even rounding. Rust-only adversarial lifecycle cases classify unsupported Python rebate/partial-reservation and identity/recovery defects separately; these vectors do not certify Runtime admission or deployment history.
+[估值向量](valuation-v1.jsonl)覆盖同标的不同 Cluster 的独立成本、亏损、零费用和累计成本舍入。[账本用例](../../crates/strategy-ledger/tests/lifecycle.rs)按成交价与数量的精确乘积计算 Allocation 成本，结算金额另按币种精度舍入。
+
+小数用例的成本为 1.002，实际结算 1.00。按市值 1.00 计，未实现盈亏为 -0.002。另行归属的结算尾差为 +0.002，现金与盈亏核算得到的权益仍为 1000.00。

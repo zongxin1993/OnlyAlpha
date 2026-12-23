@@ -10,7 +10,7 @@
 
 ## 原件、绑定和时钟
 
-G02、G03 取自[Binance 官方日包清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)的 `archives.spot`。先核对 ZIP、官方校验文件、唯一成员与独立保存的 CSV，再逐行检查时间网格。[V3 规则核对](../../test/storage/market_rule_fixture.rs)和[基准装配](../../examples/backtest/benches/spot_day.rs)使用同一组冻结规则及模拟参数。
+G02、G03 取自[Binance 官方日包清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)的 `archives.spot`。先核对 ZIP、官方校验文件、唯一成员与独立保存的 CSV，再逐行检查时间网格。[V3 规则核对](../../tests/support/storage/market_rule_fixture.rs)和[基准装配](../../examples/backtest/benches/spot_day.rs)使用同一组冻结规则及模拟参数。
 
 | 原件或派生物 | SHA-256 |
 | --- | --- |
@@ -151,11 +151,11 @@ G01 的六次处理依次为 `HOLD`、`HOLD`、`PENDING`、`AT_TARGET`、`PENDIN
 | `事件数组[3810][7][3]`，第 262 笔 `FILL` 手续费 | `0.61297278` → `0.61297279` | `7d5a2af8e509ba61a89d7f9c7a8d2e6841ac6c8b74b6171100ed35ea70b9ca80` |
 | `事件数组[3801][3][2]`，账户序号 1006 的 `VALUATION` 权益点 | `9815.56476102` → `9815.56476103` | `9441a74c3626713fa25979be60fb5a271ca2277ae7b7c59495980d305860b74a` |
 
-这些反例验证独立轨迹对中间记录的敏感性。[真实接管场景](../../test/storage/attempt/spot.rs)须另外核实实际窗口、冻结规则、参数及原身份。只有匹配 G03 经济输入的首轮和第三轮持权尝试才分别与 G03 比对，第二轮失权不得输出候选或轨迹摘要。不同合法参数须另行核算。
+这些反例验证独立轨迹对中间记录的敏感性。[真实接管场景](../../tests/support/storage/attempt/spot.rs)须另外核实实际窗口、冻结规则、参数及原身份。只有匹配 G03 经济输入的首轮和第三轮持权尝试才分别与 G03 比对，第二轮失权不得输出候选或轨迹摘要。不同合法参数须另行核算。
 
 ### 完成预算诊断窗口
 
-从同一份 CSV 的零基第 953 行起取 12 行，即 UTC `[15:53,16:05)`。窗口规范柱数组的 `H(OnlyBar[])` 为 `38bc9aabdb991f338809217b8b1eeaacf455ec7f5d1cb9e2cbb3df662f131f00`，供[来源核验](../../test/storage/market_rule_fixture.rs)使用。参数指纹以逐柱各自取摘要后组成的数组为输入，见上表。沿用 G03 的资金、数量、规则和 2/3 均线，窗口开始时空仓。
+从同一份 CSV 的零基第 953 行起取 12 行，即 UTC `[15:53,16:05)`。窗口规范柱数组的 `H(OnlyBar[])` 为 `38bc9aabdb991f338809217b8b1eeaacf455ec7f5d1cb9e2cbb3df662f131f00`，供[来源核验](../../tests/support/storage/market_rule_fixture.rs)使用。参数指纹以逐柱各自取摘要后组成的数组为输入，见上表。沿用 G03 的资金、数量、规则和 2/3 均线，窗口开始时空仓。
 
 | 窗口内柱号 | 方向 | 开盘价 | 模拟成交价 | 手续费 | 成交后现金 |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -201,7 +201,7 @@ G01 的六次处理依次为 `HOLD`、`HOLD`、`PENDING`、`AT_TARGET`、`PENDIN
 
 [目标转换](../../crates/runtime/src/trading/callback.rs)以实际持仓求差，同量不下单。[成交核验](../../crates/runtime/src/trading/finite_owner.rs)要求整笔数量与请求相同。对空仓开始、固定正目标与零之间切换的路径，[市价规则](../../plugs/onlyalpha-market-crypto/src/spot.rs)同时检查两组数量过滤器。所以能成交的正目标量必为 0.00001 BTC 的整数倍，且 `q ≤ floor(148.085402 × 100000) = 14808540`。再按上述最小名义额排除 1 至 8。这个区间仅是成交的必要条件。落在区间外的请求仍须查明能否进入准备、产生拒绝或计入正文，不能从字节核算中直接删除。
 
-[准入核对](../../src/admission/backtest/manual.rs)要求 `2 ≤ fast < slow ≤ 4` 且 `slow ≤ n ≤ 1440`。对固定官方日，即使先不排除其他前置失败，按窗口起点和长度枚举，慢线为 3 或 4 时分别有 `1438 × 1439 / 2` 和 `1437 × 1438 / 2` 个候选连续窗口。每段从空仓开始，前 `slow − 1` 根预热，最后一个收盘没有后继开盘。每段最多有 `n − slow` 次执行机会。数量的[准入条件](../../src/admission/strategy.rs)为正十进制，另须经[精度与策略装配](../../src/worker/spot/calculation.rs)、原市场规则及实际准备检查。不能用[测试请求](../../test/storage/backtest_preparation/manual.rs)的十组数量替代合法域。[冻结模拟](../../src/runtime_generation/market_rules/execution.rs)要求 10,000 USDT、空仓、买卖系数 1.0002 和 0.9998、费率 0.001。资金不足、低于名义额、成交和未成交须分开统计。未知关联不能按零成本处理。
+[准入核对](../../src/admission/backtest/manual.rs)要求 `2 ≤ fast < slow ≤ 4` 且 `slow ≤ n ≤ 1440`。对固定官方日，即使先不排除其他前置失败，按窗口起点和长度枚举，慢线为 3 或 4 时分别有 `1438 × 1439 / 2` 和 `1437 × 1438 / 2` 个候选连续窗口。每段从空仓开始，前 `slow − 1` 根预热，最后一个收盘没有后继开盘。每段最多有 `n − slow` 次执行机会。数量的[准入条件](../../src/admission/strategy.rs)为正十进制，另须经[精度与策略装配](../../src/worker/spot/calculation.rs)、原市场规则及实际准备检查。不能用[测试请求](../../tests/support/storage/backtest_preparation/manual.rs)的十组数量替代合法域。[冻结模拟](../../src/runtime_generation/market_rules/execution.rs)要求 10,000 USDT、空仓、买卖系数 1.0002 和 0.9998、费率 0.001。资金不足、低于名义额、成交和未成交须分开统计。未知关联不能按零成本处理。
 
 **固定日首次买入的资金条件。** 对每个已经预热且有下一根开盘的收盘点，按整数分计算最近快线和慢线各自的收盘价之和。仅当快线之和乘慢线长度严格大于慢线之和乘快线长度时，取下一根开盘价。三组均线各自取到的最低价均为第 114 根的 59367.90 USDT。全天最低开盘价 59298.45 不满足这个信号条件。子窗口独立预热不会引入更低的合格开盘价。
 

@@ -1,5 +1,5 @@
-# Position comparison data
+# 持仓与估值参考数据
 
-Independent literal semantic vectors and actual native lifecycle outputs. No Runtime admission or business history conversion. Position IDs are a new component identity, not Python durable identity compatibility.
+[持仓用例](../../crates/position/tests/lifecycle.rs)读取[生命周期向量](lifecycle-v1.jsonl)，按既定操作及独立预期核对持仓状态。
 
-`valuation-v1.jsonl` contains independently calculated consolidated valuation vectors, including exact cost residuals and HALF_EVEN ties. `valuation-order-contract.json` retains the frozen zero-fee contract unchanged. The Order fixture test derives the complete contract from real native Order snapshots and existing typed Fee Domain constructors, then compares every field with that fixture. Execution separately checks its second-Cluster read-only preview scope and unchanged checkpoint. The canonical valuation lane requires this test's actual receipt before comparing native valuation outputs. It does not load a Python Order factory or Position implementation. Native exact-cost residuals remain independently specified, rather than using the older rounded-average PnL result as an oracle.
+[合并估值向量](valuation-v1.jsonl)保留精确成本尾差和 `HALF_EVEN` 中点舍入。盈亏按精确成本核对，不能用舍入后的平均成本替换。[零费用订单契约](valuation-order-contract.json)由[订单夹具用例](../../crates/order/tests/fixtures.rs)从订单快照和费用类型逐字段复核。

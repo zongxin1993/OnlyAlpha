@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+[交易日历](src/calendar.rs)用市场的 [IANA 时区](src/resources/tzdata/README.md)、交易时段锚点、交易日偏移和有效日历确定交易日。跨午夜时段的交易日不能直接取 UTC 日期或本地自然日。日线按所属市场的交易时段划分，不默认在 UTC 零点切分。
+
 [`ReceiptIndex::page_views`](src/execution_history.rs) 按键序返回每页的只读成员和派生值 `C`。未变化的页可共享派生值，写入和拆页会重新初始化变动页。`CommandJournal::checkpoint_fingerprint` 借用全部原始命令，按组件指定的版本、配置和状态计算完整四字段检查点的 SHA-256，不授予恢复权限。
 
 `execution_history::CommandJournal` 让组件按外部已核实的配置选择连续记录或分段历史。两种存储均按局部顺序遍历，写入失败时原记录保持可读。

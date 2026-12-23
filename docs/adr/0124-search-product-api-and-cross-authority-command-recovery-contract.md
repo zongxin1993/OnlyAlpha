@@ -566,7 +566,7 @@ The Parameter Product adapter delegates transitions to `OnlyParameterSearchContr
 `OnlyParameterSearchControllerV1.reconcile_open_plans()`, or the nearest stable canonical application adapter preserving those exact
 semantics. It may not construct a Feedback Decision, Plan batch, Evidence score, or STOP.
 
-HTTP is a thin adapter over the transport-neutral Product boundary and belongs only under `packages/backend/`. It may
+HTTP is a thin adapter over the transport-neutral Product boundary in the Rust Backend. It may
 not import Search persistence Stores, manipulate PostgreSQL Search data, or call method internals directly.
 
 ### Query operation classification
@@ -721,9 +721,7 @@ spelling remains non-semantic. HTTP cannot be used as a Store integration API.
 
 ### Placement and dependency order
 
-Future transport-neutral Product command/query values belong in `src/onlyalpha/application/search_product.py` or the nearest accepted
-application boundary. Method-specific adapters may live under `src/onlyalpha/research/search/product/` or the nearest stable Search
-application boundary. HTTP remains in `packages/backend/`; the first-class OpenAPI contract remains under `contracts/`.
+产品命令、查询、授权及正式 HTTP 接线由 [Rust Backend](0157-rust-backend-root-layout.md) 负责。研究计算和可复用方法通过基础库的公开接口装配。接口契约由实际路由和公开 DTO 导出。
 
 The dependency map is:
 

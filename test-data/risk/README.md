@@ -1,3 +1,5 @@
-# Risk independent reference vectors
+# 风控决策与预留参考数据
 
-`decisions-v1.jsonl` pins independently specified single-order quantity limits, enforcing outcomes and observing counts. `reservations-v1.jsonl` pins exact partial-fill/terminal risk-exposure conservation. Native lifecycle tests execute the real decision and reservation owners and assert every literal directly; the output checker does not import a Python Pipeline or Reservation Manager. Existing identity, overfill, UNKNOWN, permission, fail-closed and complete recovery tests remain separate native requirements. These vectors do not certify Runtime admission or product acceptance.
+[决策向量](decisions-v1.jsonl)独立指定单笔数量限制、强制执行结果与观察计数。[预留向量](reservations-v1.jsonl)核对部分成交和终态下的风险敞口守恒。
+
+[风控用例](../../crates/risk/tests/lifecycle.rs)通过决策与预留组件逐项断言。身份错误、超量成交、结果未知、权限不足和恢复完整性需要独立验证。

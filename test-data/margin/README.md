@@ -1,3 +1,3 @@
-# Controlled Margin vectors
+# 保证金参考数据
 
-Independent collateral/quantity scenarios consumed by native tests and the exact amount/recovery checker without a Python Margin Manager. CROSS/ISOLATED and LONG/SHORT remain explicit cases; complete runs and resumed prefixes must produce the same checkpoint and suffix snapshots. These are controlled semantic facts, not a real account, venue policy, deployed writer or admission evidence.
+[保证金向量](common-v1.json)给出抵押品和数量的独立预期，分别覆盖全仓、逐仓及多空方向。[生命周期用例](../../crates/margin/tests/lifecycle.rs)比较连续运行与前缀恢复后的检查点和后续快照。输入只用于受控核算，不能作为实际账户余额、场所政策或准入证明。
