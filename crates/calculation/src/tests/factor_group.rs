@@ -9,30 +9,7 @@ use onlyalpha_operators::{
 use serde_json::{Value, json};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
-
-const MACD_GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/macd.group.json");
-const MACD_MEMBERS: [(&str, &str); 5] = [
-    (
-        "macd_dif.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_dif.json"),
-    ),
-    (
-        "macd_dea.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_dea.json"),
-    ),
-    (
-        "macd_bar.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_bar.json"),
-    ),
-    (
-        "macd_gold_cross.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_gold_cross.json"),
-    ),
-    (
-        "macd_dead_cross.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_dead_cross.json"),
-    ),
-];
+use crate::talib_case_support::{MACD_GROUP, MACD_MEMBERS, check_member_descriptions};
 
 fn macd() -> FactorGroup {
     FactorGroup::from_json("macd.group.json", MACD_GROUP, &MACD_MEMBERS).unwrap()
@@ -79,38 +56,19 @@ fn published_macd_members_load_in_manifest_order_with_chinese_descriptions() {
         .unwrap()
         .bind(&request())
         .unwrap();
+    check_member_descriptions(&group, &MACD_MEMBERS);
     assert_eq!(
         group
             .members()
             .iter()
-            .map(|m| (m.name(), m.description(), m.expr().source()))
+            .map(|m| (m.name(), m.expr().source()))
             .collect::<Vec<_>>(),
         [
-            (
-                "macd_dif",
-                "MACD 主线，为快线与慢线指数移动平均之差，在信号线就绪后输出。",
-                "RequireValid(#dif, #dea)"
-            ),
-            (
-                "macd_dea",
-                "MACD 信号线，为 DIF 按信号周期计算的指数移动平均。",
-                "#dea"
-            ),
-            (
-                "macd_bar",
-                "MACD 柱值，为 DIF 减去 DEA，以小数点后 12 位半偶舍入输出。",
-                "#bar"
-            ),
-            (
-                "macd_gold_cross",
-                "MACD 金叉。前一根柱值小于或等于零，当前柱值大于零时输出 1。两根柱值均有效且未触发时输出 0，缺值时输出空值。",
-                "#bar > 0 && Ref(#bar, 1) <= 0"
-            ),
-            (
-                "macd_dead_cross",
-                "MACD 死叉。前一根柱值大于或等于零，当前柱值小于零时输出 1。两根柱值均有效且未触发时输出 0，缺值时输出空值。",
-                "#bar < 0 && Ref(#bar, 1) >= 0"
-            ),
+            ("macd_dif", "RequireValid(#dif, #dea)"),
+            ("macd_dea", "#dea"),
+            ("macd_bar", "#bar"),
+            ("macd_gold_cross", "#bar > 0 && Ref(#bar, 1) <= 0"),
+            ("macd_dead_cross", "#bar < 0 && Ref(#bar, 1) >= 0"),
         ],
     );
     let original = macd().bind(&request()).unwrap();
@@ -222,7 +180,7 @@ fn changing_only_description_keeps_calculation_identity() {
         .bind(&request())
         .unwrap();
     let original = macd().bind(&request()).unwrap();
-    assert_eq!(edit.members()[0].description(), "用于展示的新版说明。");
+    check_member_descriptions(&edit, &supplied);
     assert_eq!(edit.record(), original.record());
     assert_eq!(edit.fingerprint(), original.fingerprint());
 }

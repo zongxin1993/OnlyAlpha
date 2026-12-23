@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 
 use crate::factor_expr::{BoundFactorAsset, FactorAsset};
-use crate::talib_case_support::{Cell, FIELDS, Inputs, check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{
+    Cell, FIELDS, Inputs, check_description, check_modes, inputs, official, row, rows,
+};
 
 const ASSET: &str = include_str!("../../../../examples/tb-lib/indicator/adosc.json");
 const AD: &str = include_str!("../../../../examples/tb-lib/indicator/ad.json");
@@ -17,7 +19,7 @@ fn bind(
     slow: Option<FactorParameter>,
 ) -> crate::Result<BoundFactorAsset> {
     let asset = FactorAsset::from_json("adosc.json", ASSET)?;
-    assert!(asset.description().unwrap().contains("蔡金振荡指标"));
+    check_description(ASSET, asset.description().unwrap());
     let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "adosc")
         .with_parameters(
             [("fast_period", fast), ("slow_period", slow)]

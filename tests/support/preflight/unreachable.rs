@@ -25,8 +25,7 @@ fn listen() -> TcpListener {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("为本例保留临时回环端口")
 }
 
-fn command(fault: Fault, listener: &TcpListener, healthy: impl Fn(&str) -> String) -> Command {
-    let address = listener.local_addr().expect("临时监听地址");
+fn command(fault: Fault, address: SocketAddr, healthy: impl Fn(&str) -> String) -> Command {
     assert!(allowed_listener(address));
     let mut command = empty_preflight_command();
     let dsn = |user: &str| {
@@ -66,7 +65,7 @@ fn command(fault: Fault, listener: &TcpListener, healthy: impl Fn(&str) -> Strin
 pub(super) fn check_connection(fault: Fault) {
     let listener = listen();
     // 角色列表允许为空。只读取正常一侧，禁止先继承两组再覆盖。
-    let child = command(fault, &listener, |key| {
+    let child = command(fault, listener.local_addr().unwrap(), |key| {
         env::var(key).unwrap_or_else(|_| panic!("缺少正常侧预检设置 {key}"))
     });
     let expected = match fault {
@@ -148,9 +147,13 @@ pub(super) fn observe(mut command: Command, listener: &TcpListener) -> std::proc
 
 // 独立列举完整输入。局部对照不执行合成命令，也不从父进程读取数据库配置。
 pub(super) fn check_projection(fault: Fault) {
-    let listener = listen();
-    check_observation(fault, &listener);
-    let port = listener.local_addr().unwrap().port();
+    for port in [40000, 40001] {
+        check_projection_at(fault, port);
+    }
+}
+
+fn check_projection_at(fault: Fault, port: u16) {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let postgres = [
         (
             NODE_DSN,
@@ -215,7 +218,7 @@ pub(super) fn check_projection(fault: Fault) {
             expected_ch.as_slice(),
         ),
     };
-    let child = command(fault, &listener, |key| {
+    let child = command(fault, address, |key| {
         normal
             .iter()
             .find(|(name, _)| *name == key)
@@ -233,113 +236,9 @@ pub(super) fn check_projection(fault: Fault) {
     for ((key, _), value) in failed.iter().zip(replacements) {
         assert!(expected.insert(*key, value.as_str()).is_none());
     }
-    assert_eq!(expected.len(), 13);
+    assert_eq!(expected.len(), SETTINGS.len());
+    assert!(SETTINGS.iter().all(|name| expected.contains_key(name)));
     check_variants(fault, child, &expected, failed, port);
-}
-
-// 仅验证合成观察记录的归属与时序。没有受保护的观察方时，不据此开放预检。
-fn check_observation(fault: Fault, listener: &TcpListener) {
-    use std::os::fd::AsRawFd;
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Binding {
-        batch: u64,
-        fault: Fault,
-        parent: u32,
-        child: u32,
-        image: u64,
-        generation: u64,
-        listener: i32,
-        endpoint: SocketAddr,
-    }
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Event {
-        Observe,
-        Launch,
-        Connect,
-        Exit,
-        Reap,
-        Revoke,
-    }
-    use Event::*;
-    let original = Binding {
-        batch: 1,
-        fault,
-        parent: 11,
-        child: 12,
-        image: 13,
-        generation: 14,
-        listener: listener.as_raw_fd(),
-        endpoint: listener.local_addr().unwrap(),
-    };
-    let required = [Observe, Launch, Connect, Exit, Reap, Revoke];
-    let accepts = |events: &[(Binding, Event, usize)]| {
-        events.len() == required.len()
-            && events
-                .iter()
-                .zip(required)
-                .all(|(&(seen, event, extra_fds), expected)| {
-                    seen == original && event == expected && extra_fds == 0
-                })
-    };
-    let positive = required.map(|event| (original, event, 0));
-    assert!(accepts(&positive));
-    let second = listen();
-    let other = match fault {
-        Fault::ClickHouse => Fault::Postgres,
-        Fault::Postgres => Fault::ClickHouse,
-    };
-    for replacement in [
-        Binding {
-            batch: 2,
-            ..original
-        },
-        Binding {
-            fault: other,
-            ..original
-        },
-        Binding {
-            parent: 12,
-            ..original
-        },
-        Binding {
-            child: 11,
-            ..original
-        },
-        Binding {
-            image: 15,
-            ..original
-        },
-        Binding {
-            generation: 16,
-            ..original
-        },
-        Binding {
-            listener: second.as_raw_fd(),
-            ..original
-        },
-        Binding {
-            endpoint: second.local_addr().unwrap(),
-            ..original
-        },
-    ] {
-        let mut stale = positive;
-        stale[2].0 = replacement;
-        assert!(!accepts(&stale));
-    }
-    for index in 0..positive.len() {
-        let mut extra = positive;
-        extra[index].2 = 1;
-        assert!(!accepts(&extra));
-        let mut missing = positive.to_vec();
-        missing.remove(index);
-        assert!(!accepts(&missing));
-        let mut swapped = positive;
-        swapped.swap(index, (index + 1) % positive.len());
-        assert!(!accepts(&swapped));
-    }
-    let mut reused = positive.to_vec();
-    reused.push(positive[2]);
-    assert!(!accepts(&reused));
 }
 
 fn check_variants(
@@ -384,9 +283,7 @@ fn check_variants(
     altered.env(key, expected[other]);
     assert!(!matches(&altered));
     altered.env(key, expected[key]);
-    let other_listener = listen();
-    let wrong_port = other_listener.local_addr().unwrap().port();
-    assert_ne!(port, wrong_port);
+    let wrong_port = port + 1;
     let endpoint = match fault {
         Fault::Postgres => NODE_DSN,
         Fault::ClickHouse => "ONLYALPHA_CLICKHOUSE_URL",

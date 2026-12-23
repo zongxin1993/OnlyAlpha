@@ -1,38 +1,16 @@
+use crate::factor_expr::FactorParameter;
 use crate::factor_expr::FactorParameter::Integer;
-use crate::factor_expr::{FactorBindingRequest, FactorParameter};
 use std::collections::BTreeMap;
 
 use bigdecimal::RoundingMode;
 use onlyalpha_operators::algebra::Decimal;
 use serde_json::Value;
 
-use crate::factor_expr::{BoundFactorGroup, DagState, FactorExpr, FactorGroup, PanelDagState};
+use crate::factor_expr::{BoundFactorGroup, DagState, FactorExpr, PanelDagState};
+use crate::talib_case_support::bind_macd;
 
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/cases.tsv");
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/macd/outputs.tsv");
-const GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/macd.group.json");
-const MEMBERS: [(&str, &str); 5] = [
-    (
-        "macd_dif.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_dif.json"),
-    ),
-    (
-        "macd_dea.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_dea.json"),
-    ),
-    (
-        "macd_bar.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_bar.json"),
-    ),
-    (
-        "macd_gold_cross.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_gold_cross.json"),
-    ),
-    (
-        "macd_dead_cross.json",
-        include_str!("../../../../examples/tb-lib/indicator/macd_dead_cross.json"),
-    ),
-];
 const NAMES: [&str; 5] = [
     "macd_dif",
     "macd_dea",
@@ -48,12 +26,7 @@ type Inputs = BTreeMap<String, Column>;
 type Step = BTreeMap<String, Option<Decimal>>;
 
 fn bind(parameters: Option<BTreeMap<String, FactorParameter>>) -> BoundFactorGroup {
-    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "macd")
-        .with_parameters(parameters.unwrap_or_default());
-    FactorGroup::from_json("macd.group.json", GROUP, &MEMBERS)
-        .unwrap()
-        .bind(&request)
-        .unwrap()
+    bind_macd(parameters.unwrap_or_default()).unwrap()
 }
 
 fn full_parameters([fast, slow, signal]: [usize; 3]) -> BTreeMap<String, FactorParameter> {

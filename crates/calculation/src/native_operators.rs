@@ -692,6 +692,54 @@ pub fn provider_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onlyalpha_operators::registry::{ExecutionShape, all};
+    use std::collections::BTreeMap;
+
+    fn registered_states() -> BTreeMap<String, &'static str> {
+        let mut states = BTreeMap::new();
+        for spec in all() {
+            let state = match (spec.shape, spec.state()) {
+                (ExecutionShape::CrossSection, _) => "RESEARCH_ONLY",
+                (ExecutionShape::TimeSeries, StateCapability::Stateless) => "STATELESS",
+                (ExecutionShape::TimeSeries, StateCapability::Checkpointable) => "CHECKPOINTABLE",
+            };
+            assert!(
+                states.insert(spec.type_id(), state).is_none(),
+                "注册表重复项 {:?}",
+                spec.name
+            );
+        }
+        assert!(!states.is_empty());
+        states
+    }
+
+    // 仅逐标的算子有标量交易后端。研究后端不持有交易检查点。
+    fn check_backends<'a>(rows: impl Iterator<Item = (&'a Value, &'a Value, Option<&'a Value>)>) {
+        let mut expected = BTreeMap::new();
+        for (id, state) in registered_states() {
+            expected.insert((id.clone(), "RESEARCH"), None);
+            if state != "RESEARCH_ONLY" {
+                expected.insert((id, "TRADING"), Some(state));
+            }
+        }
+        for (id, backend, metadata) in rows {
+            let key = (id.as_str().unwrap().to_owned(), backend.as_str().unwrap());
+            let state = expected
+                .remove(&key)
+                .unwrap_or_else(|| panic!("未知或重复的算子后端 {key:?}"));
+            if let Some(row) = metadata {
+                let version = (state == Some("CHECKPOINTABLE")).then_some(1);
+                assert_eq!(row.get("state_capability"), Some(&json!(state)), "{key:?}");
+                assert_eq!(
+                    row.get("checkpoint_schema_version"),
+                    Some(&json!(version)),
+                    "{key:?}"
+                );
+            }
+        }
+        assert!(expected.is_empty(), "缺少算子后端 {expected:?}");
+    }
+
     fn resolve(name: &str, parameters: Value) -> OperatorCalculation {
         let id = format!("onlyalpha.operator.{name}");
         let mut bindings = Map::new();
@@ -709,29 +757,19 @@ mod tests {
         let image = "a".repeat(64);
         let artifact = ImplementationArtifact::new("lib/adapter", &image).unwrap();
         let changed = ImplementationArtifact::new("lib/adapter", &"b".repeat(64)).unwrap();
-        let all = calculations().unwrap();
-        assert_eq!(all.len(), 64);
-        assert_eq!(
-            all.iter()
-                .filter(|c| c.state_capability() == "STATELESS")
-                .count(),
-            15
-        );
-        assert_eq!(
-            all.iter()
-                .filter(|c| c.state_capability() == "CHECKPOINTABLE")
-                .count(),
-            42
-        );
-        assert_eq!(
-            all.iter()
-                .filter(|c| c.state_capability() == "RESEARCH_ONLY")
-                .count(),
-            7
-        );
-        for c in all {
-            assert!(c.type_declaration().is_ok());
+        let mut expected = registered_states();
+        for c in calculations().unwrap() {
             let record = c.definition().to_record();
+            let id = record["type_id"].as_str().unwrap();
+            let state = expected
+                .remove(id)
+                .unwrap_or_else(|| panic!("未知或重复的算子 {id}"));
+            assert_eq!(c.state_capability(), state, "{id}");
+            assert_eq!(
+                c.checkpoint_schema_version(),
+                (state == "CHECKPOINTABLE").then_some(1),
+                "{id}"
+            );
             let declaration =
                 TypeDeclaration::from_record(&c.type_declaration().unwrap(), WORK).unwrap();
             assert_eq!(
@@ -749,17 +787,26 @@ mod tests {
                 c.implementation_manifest("RESEARCH", &changed).unwrap()["implementation_fingerprint"]
             );
         }
+        assert!(expected.is_empty(), "缺少算子 {expected:?}");
         let resources = json!([{"relative_path":"lib/adapter","byte_sha256":image}]);
         let manifests = implementation_manifests(&artifact).unwrap();
-        assert_eq!(manifests.len(), 121);
-        assert!(manifests.iter().all(|row| row["resources"] == resources));
+        check_backends(manifests.iter().map(|row| {
+            assert_eq!(row["resources"], resources);
+            (
+                &row["calculation_type_reference"]["type_id"],
+                &row["backend_kind"],
+                None,
+            )
+        }));
         let catalog = catalog_rows(&artifact).unwrap();
-        assert_eq!(catalog.len(), 121);
-        assert!(
-            catalog
-                .iter()
-                .all(|row| row["implementation"]["resources"] == resources)
-        );
+        check_backends(catalog.iter().map(|row| {
+            let implementation = &row["implementation"];
+            let id = &row["type_declaration"]["descriptor"]["type_id"];
+            assert_eq!(implementation["resources"], resources);
+            assert_eq!(implementation["calculation_type_reference"]["type_id"], *id);
+            assert_eq!(implementation["backend_kind"], row["backend_kind"]);
+            (id, &row["backend_kind"], Some(row))
+        }));
     }
     #[test]
     fn rolling_statistics_preserve_their_parameters_and_checkpoint_identity() {
@@ -915,7 +962,11 @@ mod tests {
             json!({"schema_version":1,"provider_id":"onlyalpha.operator.library","provider_version":"8","kind":"OPERATOR","source":{"kind":"DISTRIBUTION","distribution_name":"sample-host","distribution_version":"0.9.0"}})
         );
         let calculations = provider["calculations"].as_array().unwrap();
-        assert_eq!(calculations.len(), 121);
+        check_backends(
+            calculations
+                .iter()
+                .map(|row| (&row["type"]["type_id"], &row["backend"], Some(row))),
+        );
         let coalesce = resolve("coalesce", json!({}));
         assert_eq!(coalesce.state_capability(), "STATELESS");
         let definition = coalesce.definition().to_record();

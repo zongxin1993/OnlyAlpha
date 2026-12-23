@@ -18,7 +18,7 @@ from support._backend_checks import (
 
 def check_readiness_requests():
     """只在临时目录验证登记。没有计划文件、实机授权、控制会话或容器。"""
-    from .test_worker_compile_tree import prepare_tree_registration
+    from .test_worker_compile_tree import CompileTreeProbe, prepare_tree_registration
 
     with TemporaryDirectory() as temp:
         base = Path(temp).resolve()
@@ -28,12 +28,37 @@ def check_readiness_requests():
         for path, value in ((watch, b"watch"), (compose, b"compose")):
             path.parent.mkdir(parents=True)
             path.write_bytes(value)
-        source = checks.verification_source_sha256(root)
+            path.chmod(0o644)
         with (patch.object(checks, "ROOT", root), patch.object(Path, "cwd", return_value=root),
               patch.object(checks, "READINESS_ROOT", base / "memory"),
               patch.object(checks, "TREE_ROOT", base / "tree"),
               patch.object(checks, "TREE_RUN_ROOT", base / "observations"),
               patch.object(sys, "argv", ["scripts/issue_tests.py"])):
+            source = checks.verification_source_sha256(root)
+            files = checks.source_files(root)
+            probe = checks.OfflineProbe(base, source, "graph")
+            project = {"name": probe.name, "services": {"graph": probe.service}}
+            with patch.object(probe, "run", return_value=json.dumps(project).encode()) as expand:
+                reject("摘要", probe.check_assembly, {})
+                probe.check_assembly(files)
+                compose.write_bytes(b"changed")
+                reject("摘要", probe.check_assembly, files)
+                if expand.call_count != 1:
+                    raise ValueError("冻结装配变更后仍尝试展开")
+                compose.write_bytes(b"compose")
+                compose.chmod(0o600)
+                reject("权限", probe.check_assembly, files)
+                compose.chmod(0o644)
+                project["services"]["graph"] = dict(probe.service, read_only=False)
+                expand.return_value = json.dumps(project).encode()
+                reject("权限", probe.check_assembly, files)
+            (base / "stop-watch").write_bytes(b"watch")
+            (base / "request").write_bytes(b"fixture")
+            tree = CompileTreeProbe(base / "tree_normal", source, "compile-tree", parent=base, scenario="tree_normal")
+            with (patch.object(tree, "prepare", side_effect=ValueError("停止在准备阶段")) as prepare,
+                  patch.object(tree, "failure")):
+                reject("停止在准备阶段", tree.run_case, files, None)
+                prepare.assert_called_once_with(files)
             for purpose, authorization, batch in (
                 ("memory-readiness", "80fef5abaaff47a4a4a221d6dea81002", "a20ed45d902743f2985995708c548a79"),
                 ("compile-tree", "ac5ee778fffa4aa79f8cabfc90445201", "6beda44ff053475f8ecbdc26beea184a"),

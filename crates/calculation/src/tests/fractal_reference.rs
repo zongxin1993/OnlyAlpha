@@ -3,7 +3,7 @@ use crate::factor_expr::FactorParameter::Integer;
 use std::collections::BTreeSet;
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
-use crate::talib_case_support::{Cell, check_modes, inputs, rows};
+use crate::talib_case_support::{Cell, check_member_descriptions, check_modes, inputs, rows};
 
 const GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/fractal.group.json");
 const MEMBERS: [(&str, &str); 2] = [
@@ -72,6 +72,7 @@ fn check_cases(selected: impl Fn(&str) -> bool) {
             continue;
         }
         let group = group.unwrap();
+        check_member_descriptions(&group, &MEMBERS);
         let left = left.unwrap_or(2);
         let right = right.unwrap_or(2);
         let lookback = left + right;
@@ -92,8 +93,6 @@ fn check_cases(selected: impl Fn(&str) -> bool) {
         for (index, (member, reference)) in
             group.members().iter().zip(fields[5].split(';')).enumerate()
         {
-            assert_eq!(member.name(), MEMBERS[index].0.trim_end_matches(".json"));
-            assert!(member.description().contains("图表按右侧根数向左绘制"));
             let expected = expected(&input[FIELDS[index]], left, right, index == 0);
             let expr = member.expr();
             assert_eq!(expr.minimum_observations(), lookback + 1);

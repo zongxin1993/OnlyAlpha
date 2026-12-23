@@ -16,11 +16,8 @@ fn official_spot_series_respects_the_registered_family_and_tail_budget() {
         64 * 1024,
     )
     .unwrap();
-    #[cfg(target_os = "macos")]
     let csv = PathBuf::from(super::required("ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR"))
         .join("spot/original.csv");
-    #[cfg(target_os = "linux")]
-    let csv = PathBuf::from("/inputs/day/spot/original.csv");
     assert!(fs::metadata(&csv).unwrap().len() < 1024 * 1024);
     let data = fs::read_to_string(csv).unwrap();
     let digest = super::sha256(data.as_bytes());

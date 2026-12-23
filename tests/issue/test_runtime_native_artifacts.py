@@ -18,7 +18,39 @@ from support._backend_checks import (
 )
 
 
+def check_source_freeze():
+    """Git 清单独立于目录扫描。工作树的缓存和默认组权限不进入冻结副本。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve() / "work"
+        root.mkdir()
+        code = root / "lib.rs"
+        code.write_bytes(b"fn main() {}")
+        code.chmod(0o664)
+        for cache in (".mypy_cache", ".VSCodeCounter"):
+            (root / cache).mkdir()
+            (root / cache / "cache").write_bytes(b"host only")
+        frozen = root.parent / "frozen"
+        with patch.object(backend, "ROOT", root), patch.object(backend, "inspect_output", return_value=b"lib.rs\0"):
+            manifest = backend.freeze_linux_source(frozen)
+            if (set(manifest) != {"lib.rs"} or source_files(frozen) != manifest
+                    or (frozen / "lib.rs").stat().st_mode & 0o777 != 0o644
+                    or code.stat().st_mode & 0o777 != 0o664):
+                raise ValueError("冻结结果混入本机缓存或改动工作树权限")
+            (frozen / "lib.rs").write_bytes(b"changed")
+            if source_files(frozen) == manifest:
+                raise ValueError("冻结副本篡改未被发现")
+            for mode in (0o666, 0o755, 0o4644):
+                code.chmod(mode)
+                reject("未核实输入", backend.freeze_linux_source, root.parent / "bad")
+            code.chmod(0o644)
+            (root / "unlisted.rs").write_bytes(b"extra")
+            reject("冻结来源", backend.freeze_linux_source, root.parent / "bad")
+            (root / "link").symlink_to(code)
+            reject("符号链接", backend.freeze_linux_source, root.parent / "bad")
+
+
 def check_runtime_native_artifacts():
+    check_source_freeze()
     fields = dict(repository="OnlyAlpha", source_revision="a" * 40, source_snapshot="b" * 64,
                   cargo_lock="c" * 64, toolchain="rustc-1.99.1-58cf8f9c3-musl")
     for purpose in (None, "launch", "completion"):

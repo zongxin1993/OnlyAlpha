@@ -6,6 +6,7 @@ use bigdecimal::BigDecimal as Decimal;
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
 
 use crate::factor_expr::{DagState, FactorAsset, FactorExpr, FactorGroup};
+use crate::talib_case_support::check_member_descriptions;
 
 const MIDPOINT: &str = include_str!("../../../../examples/tb-lib/indicator/midpoint.json");
 const MIDPRICE: &str = include_str!("../../../../examples/tb-lib/indicator/midprice.json");
@@ -62,6 +63,7 @@ fn bind(
     if function == "donchian" {
         let group = FactorGroup::from_json("donchian.group.json", DONCHIAN, &MEMBERS)?
             .bind_with_allowed_fields(&request, &allowed)?;
+        check_member_descriptions(&group, &MEMBERS);
         let names: Vec<_> = group.members().iter().map(|member| member.name()).collect();
         assert_eq!(
             names,
@@ -70,10 +72,7 @@ fn bind(
         let factors = group
             .members()
             .iter()
-            .map(|member| {
-                assert!(!member.description().is_empty());
-                member.expr().clone()
-            })
+            .map(|member| member.expr().clone())
             .collect();
         Ok((group.parameters()["period"], factors))
     } else {

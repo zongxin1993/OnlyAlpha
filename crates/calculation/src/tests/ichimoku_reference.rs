@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use bigdecimal::BigDecimal as Decimal;
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
-use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{
+    Cell, Inputs, check_member_descriptions, check_modes, inputs, official, row, rows,
+};
 
 const GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/ichimoku.group.json");
 const MEMBERS: [(&str, &str); 4] = [
@@ -92,6 +94,7 @@ fn ichimoku_matches_four_official_outputs_and_keeps_shifts_on_the_display_axis()
             continue;
         }
         let group = bound.unwrap();
+        check_member_descriptions(&group, &MEMBERS);
         let periods = std::array::from_fn(|i| overrides[i].unwrap_or(DEFAULTS[i]));
         let longest = periods.into_iter().max().unwrap();
         let lookback = longest - 1;
@@ -126,12 +129,6 @@ fn ichimoku_matches_four_official_outputs_and_keeps_shifts_on_the_display_axis()
             .zip(expected)
             .enumerate()
         {
-            assert_eq!(member.name(), MEMBERS[index].0.trim_end_matches(".json"));
-            assert!(member.description().contains("一目均衡表"));
-            assert_eq!(
-                member.description().contains("图表按基准周期向前绘制"),
-                index >= 2
-            );
             let expr = member.expr();
             assert_eq!(expr.minimum_observations(), longest);
             assert_eq!(expr.resource_budget().max_lookahead, 0);

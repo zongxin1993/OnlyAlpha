@@ -186,11 +186,7 @@ fn every_valuation_commit_cut_hides_prefix_and_recovers_identically() {
         assert_eq!(again.state(&h.store).unwrap(), a);
     }
 }
-#[test]
-fn fresh_valuation_recovery_child() {
-    let Ok(path) = std::env::var("ONLYALPHA_VALUATION_RECOVERY_FILE") else {
-        return;
-    };
+fn fresh_valuation_recovery_child(path: std::path::PathBuf) {
     let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let mut store = MemoryStore::default();
     store.rows = v
@@ -209,6 +205,10 @@ fn fresh_valuation_recovery_child() {
 }
 #[test]
 fn committed_valuation_recovers_from_real_file_in_new_process() {
+    const CASE: &str = "committed_valuation_recovers_from_real_file_in_new_process";
+    if let Some(path) = recovery_input(CASE) {
+        return fresh_valuation_recovery_child(path);
+    }
     let mut h = loaded();
     let p = h.prepare(&valuation(&h, 4, "12.00")).unwrap();
     h.install_projection(&p, 0).unwrap();
@@ -222,11 +222,7 @@ fn committed_valuation_recovers_from_real_file_in_new_process() {
         serde_json::to_vec(&h.store.rows.iter().map(Record::record).collect::<Vec<_>>()).unwrap(),
     )
     .unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fresh_valuation_recovery_child", "--nocapture"])
-        .env("ONLYALPHA_VALUATION_RECOVERY_FILE", &path)
-        .output()
-        .unwrap();
+    let out = run_recovery(CASE, &path);
     std::fs::remove_file(path).unwrap();
     assert!(
         out.status.success(),

@@ -31,9 +31,6 @@ async fn scenario(name: &'static str, work: impl Future<Output = ()>) {
 mod attempt;
 #[cfg(target_os = "linux")]
 mod control;
-#[cfg(target_os = "macos")]
-#[path = "control/memory_stop.rs"]
-mod control;
 mod factor_confirmation;
 #[path = "../postgres_fixture.rs"]
 mod postgres_fixture;
@@ -257,6 +254,13 @@ fn isolated_config() -> Config {
 
 fn required(name: &str) -> String {
     env::var(name).unwrap_or_else(|_| panic!("缺少测试配置 {name}"))
+}
+
+fn spot_probe_path() -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(required("ONLYALPHA_BACKTEST_MARKET_WASM"));
+    assert_eq!(path, path.canonicalize().unwrap());
+    assert_eq!(path.file_name().unwrap(), "spot-probe.wasm");
+    path
 }
 
 fn service() -> AdmissionService {

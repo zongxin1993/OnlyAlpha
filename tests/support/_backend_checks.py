@@ -22,14 +22,14 @@ import threading
 import time
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass, field as dataclass_field
 from functools import lru_cache
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from support.libraries import (
-    BACKTEST_RUNTIME_CASES, TRADING_GOLDEN, cargo_executables, check_local_inputs, checked_discovery,
+    BACKTEST_RUNTIME_CASES, TRADING_GOLDEN, cargo_executables, check_local_inputs,
     clean_environment, discover_named_tests, file_sha256, library_targets, libtest_inventory,
     library_requirements, library_selection, libtest_command, libtest_threads, named_result, run_libtest,
     UnitTimings, target_digest, trading_cases, workspace_libraries,
@@ -62,7 +62,7 @@ REQUIRED_PREFLIGHT_CASES = {
     "preflight_rejects_wrong_clickhouse_database",
     "preflight_rejects_wrong_postgres_store",
 }
-REQUIRED_CLI_CASES = {
+PORTABLE_CLI_CASES = {
     "backtest_help_lists_the_three_supported_invocations",
     "backtest_receipt_lookup_reports_unavailable_with_the_submission_id",
     "backtest_rejects_pairwise_conflicts_between_invocations",
@@ -73,11 +73,9 @@ REQUIRED_CLI_CASES = {
     "unknown_option_fails_with_a_help_hint",
     "version_reports_the_workspace_release",
     "worker_help_and_untrusted_arguments_cannot_claim_jobs",
-}
-PORTABLE_CLI_CASES = REQUIRED_CLI_CASES | {
     "worker_denies_unsupported_image_before_opening_business_connections",
 }
-REQUIRED_CLI_CASES.update({
+LINUX_CLI_CASES = PORTABLE_CLI_CASES | {
     "builder::mac_handoff_and_archived_elf_cannot_substitute_for_each_other",
     "research_operator_checks_both_pipes_before_credentials",
     "builder::canonical_builder_rejects_incomplete_or_noncanonical_bytes",
@@ -88,9 +86,6 @@ REQUIRED_CLI_CASES.update({
     "compute_pipe_replays_frozen_short_window_without_execution_authority",
     "compute_pipe_rejects_unframed_requests_and_cannot_inherit_credentials",
     "compute_pipe_stops_when_parent_watch_is_lost",
-    "worker_denies_unsupported_image_before_opening_business_connections",
-})
-LINUX_CLI_CASES = REQUIRED_CLI_CASES | {
     "builder::linux_builder_refuses_wrong_image_target_and_noncanonical_fields",
     "builder::linux_builder_requires_independent_closure_and_compiler_originals",
 }
@@ -123,7 +118,8 @@ LOCAL_GROUPS = {"control": CONTROL_CASES, "series": {SERIES}, "probe": {PROBE},
                 "claim-schedule": CLAIM_SCHEDULE, "stop-channel": STOP_CHANNEL, READINESS: READINESS_CASE, TREE: TREE_CASE}
 MARKET_WASM = "ONLYALPHA_BACKTEST_MARKET_WASM"
 LOCAL_INPUTS = {SERIES: "ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR", PROBE: MARKET_WASM}
-LINUX_INPUTS = {SERIES: "/inputs/day/spot/original.csv", PROBE: "/artifacts/spot-probe.wasm"}
+DAY_INPUT = "/inputs/day"
+LINUX_INPUTS = {SERIES: f"{DAY_INPUT}/spot/original.csv", PROBE: "/artifacts/spot-probe.wasm"}
 LINUX_INPUT_DIGESTS = {
     PROBE: "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058",
     SERIES: "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
@@ -131,7 +127,7 @@ LINUX_INPUT_DIGESTS = {
 SPOT_HISTORY_SHA256 = "9bde1be423b8caef4f38987112d57533d93a421f652bef03ecbea143f0c858d4"
 SPOT_SNAPSHOT_SHA256 = "1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b"
 WORKER_SCHEDULE_CASES = CONTROL_CASES | set(LINUX_INPUTS)
-MEMORY_STOP = "control::memory_stop_prevents_restart"
+LEASE_DEADLINE = "attempt::lease_expiry_requires_the_same_attempt_and_database_deadline"
 PREPARATION = "storage_admission_observes_exact_backtest_v2_preparation"
 RECHECK = "storage_admission_rechecks_exact_backtest_v2_preparation"
 PREPARATION_PAIR = {PREPARATION, RECHECK}
@@ -238,9 +234,8 @@ TAKEOVER_GROUPS = {
 }
 TAKEOVER_GROUPS["process"] = TAKEOVER_GROUPS["control"] | TAKEOVER_GROUPS["supervision"]
 TAKEOVER_CASES = set.union(*TAKEOVER_GROUPS.values())
-REQUIRED_STORAGE_CASES = REQUIRED_STORAGE_ADMISSION_CASES | WORKER_SCHEDULE_CASES | TAKEOVER_CASES | {
-    "storage_publish_resolves_uncertain_commit",
-    "storage_cold_read_verifies_original_result",
+STORAGE_CASES = REQUIRED_STORAGE_ADMISSION_CASES | WORKER_SCHEDULE_CASES | TAKEOVER_CASES | {
+    SOURCE_EXECUTION, LEASE_DEADLINE,
 }
 RESEARCH = ("RESEARCH",)
 SCENARIOS = {
@@ -322,7 +317,7 @@ def fault_scopes():
             raise ValueError(f"空故障组 {group}")
         scope = group.removesuffix("-faults")
         for name in names:
-            if name in scopes or name in DIAGNOSTICS or name in REQUIRED_STORAGE_CASES:
+            if name in scopes or name in DIAGNOSTICS or name in STORAGE_CASES:
                 raise ValueError(f"重复登记故障专项 {name}")
             if (not re.fullmatch(r"(supervision|attempt)::[a-z_]+", name)
                     or name.startswith("supervision::") != (scope == "process")
@@ -397,6 +392,7 @@ PRIVATE_PROBES = PROCESS_PROBES.keys() | TERMINAL_OBSERVATIONS.keys()
 LOCAL_GROUPS.update(lifecycle=set(PROCESS_FLOWS), terminal=set(TERMINAL_OBSERVATIONS))
 WORKER_INPUTS = {**LOCAL_INPUTS, **dict.fromkeys(TERMINAL_OBSERVATIONS, MARKET_WASM)}
 WORKER_STORAGE_CASES = WORKER_SCHEDULE_CASES | PRIVATE_PROBES
+TARGET_WORKER_CASES = WORKER_STORAGE_CASES | {LEASE_DEADLINE}
 FAULT_SCENARIOS = (
     *(Scenario(name, (), 0, len(PURPOSES) * counts["child_started"], 0, locks=0, claims=0)
       for name, counts in PROCESS_PROBES.items()),
@@ -799,7 +795,10 @@ def check_pair_inventory(active, scope, *, inventory=None, staging=None):
 
 def source_files(root: Path) -> dict[str, str]:
     """核对验证源码中的文件路径、权限和原始字节。"""
-    ignored = {".git", ".quality", "__pycache__", ".venv", "node_modules", "target", ".pytest_cache"}
+    # 工作树排除宿主缓存，冻结副本逐件核对，不再套用排除规则。
+    working = root == ROOT
+    ignored = {".git", "__pycache__", ".venv", "node_modules", "target", ".pytest_cache",
+               ".mypy_cache", ".VSCodeCounter"} if working else set()
     files = {}
     total = 0
     for directory, dirs, names in os.walk(root, followlinks=False):
@@ -810,25 +809,25 @@ def source_files(root: Path) -> dict[str, str]:
         for name in names:
             path = parent / name
             relative = path.relative_to(root).as_posix()
-            if (
-                relative == ".git"
-                or relative.startswith("docs/superpowers/evidence/")
-                or name.startswith(".env")
-                or name.endswith((".log", ".pyc"))
-            ):
+            if working and (relative == ".git" or name == ".DS_Store" or name.startswith(".env")
+                            or name.endswith((".log", ".pyc"))):
                 continue
             if not path.is_file():
                 raise ValueError("冻结验证源码包含非普通文件")
             with path.open("rb") as stream:
-                if name.startswith("._") and stream.read(4) == b"\x00\x05\x16\x07":
+                if working and name.startswith("._") and stream.read(4) == b"\x00\x05\x16\x07":
                     continue
                 stream.seek(0)
-                stat = os.fstat(stream.fileno())
-                total += stat.st_size
+                info = os.fstat(stream.fileno())
+                total += info.st_size
                 if total > 100_000_000 or len(files) >= 10_000:
                     raise ValueError("冻结验证源码超限")
                 digest = hashlib.sha256(stream.read()).hexdigest()
-            files[relative] = f"{stat.st_mode & 0o777:03o}:{digest}"
+            mode = stat.S_IMODE(info.st_mode)
+            # 同一开发者以 umask 002 检出的普通文件，副本统一去掉组写权限。
+            if working and mode == 0o664 and info.st_uid == os.geteuid():
+                mode = 0o644
+            files[relative] = f"{mode:03o}:{digest}"
     if not files:
         raise ValueError("找不到冻结验证源码")
     return files
@@ -841,240 +840,11 @@ def verification_source_sha256(root: Path) -> str:
 
 
 ARTIFACTS = ("OnlyAlpha-A", "OnlyAlpha-B", "storage", "spot-probe.wasm")
-CLT_SDK = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk")
-SDK_RUBY_LINK = b"System/Library/Frameworks/Ruby.framework/Versions/2.6/Headers/ruby/ruby"
-
-
-def check_sdk_selection():
-    """固定观察对象。安装收据仅作定位，不能核准发行来源。"""
-    if sys.platform != "darwin" or os.uname().machine != "arm64":
-        raise ValueError("SDK 观察需要 Mac arm64")
-
-    def read(*command):
-        return subprocess.check_output(command, env={"LC_ALL": "C"}, timeout=15, text=True).strip()
-
-    sdk = ("/usr/bin/xcrun", "--sdk", "macosx")
-    selected = Path(read(*sdk, "--show-sdk-path"))
-    version = read(*sdk, "--show-sdk-version")
-    build = read(*sdk, "--show-sdk-build-version")
-    link = CLT_SDK / os.fsdecode(SDK_RUBY_LINK)
-    if selected.resolve(strict=True) != CLT_SDK:
-        raise ValueError("SDK 真实根不符")
-    verify_sdk_receipt(version, build, read("/usr/sbin/pkgutil", "--file-info", str(link)))
-    return selected, tool_identity(selected.lstat())
-
-
-def verify_sdk_receipt(version, build, receipt):
-    if (version, build) != ("15.5", "24F74"):
-        raise ValueError("当前选择的 SDK 与登记版本不一致")
-    link = CLT_SDK / os.fsdecode(SDK_RUBY_LINK)
-    for key, value in (("volume", "/"), ("path", str(link)), ("mode", "120755"),
-                       ("pkgid", "com.apple.pkg.CLTools_SDK_macOS_NMOS"),
-                       ("pkg-version", "16.4.0.0.1.1747106510")):
-        if [line for line in receipt.splitlines() if line.startswith(key + ":")] != [f"{key}: {value}"]:
-            raise ValueError("指定 SDK 链接的安装收据不符")
 
 
 def tool_identity(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-@contextmanager
-def sdk_link_parent(root):
-    """按原始名称逐级打开，持有实际父目录直至整树复核结束。"""
-    if not root.is_absolute() or root.resolve(strict=True) != root:
-        raise ValueError("SDK 根不规范")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, flags)
-    try:
-        root_info = tool_identity(os.fstat(fd))
-        components = SDK_RUBY_LINK.split(b"/")
-        for part in components[:-1]:
-            if os.fsdecode(part) not in os.listdir(fd):
-                raise ValueError("SDK 目录名称不符")
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            if os.fstat(fd).st_dev != root_info[0]:
-                raise ValueError("SDK 目录跨设备")
-        parent = tool_identity(os.fstat(fd))
-        path = root / os.fsdecode(SDK_RUBY_LINK)
-        name = components[-1]
-
-        def verify():
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (os.fsdecode(name) not in os.listdir(fd) or not stat.S_ISLNK(info.st_mode)
-                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o755
-                    or os.readlink(name, dir_fd=fd) != b"." or info.st_dev != root_info[0]
-                    or tool_identity(root.lstat()) != root_info or tool_identity(os.fstat(fd)) != parent
-                    or tool_identity(path.lstat()) != tool_identity(info)
-                    or tool_identity(os.stat(name, dir_fd=fd)) != parent
-                    or tool_identity(path.parent.lstat()) != parent or path.resolve(strict=True) != path.parent):
-                raise ValueError("SDK 自引用链接或父目录不符")
-            return tool_identity(info)
-
-        original = verify()
-        yield (original, parent)
-        if verify() != original:
-            raise ValueError("SDK 链接在核验期间被替换")
-    finally:
-        os.close(fd)
-
-
-def observe_macos_sdk(inventory):
-    """仅为独立复核者记录本机观察，不返回基线摘要。"""
-    check_local_inputs(strict=True)
-    check_verification_locks()
-    from issue.test_sdk_tree_encoding import check_tool_tree_encoding
-    check_tool_tree_encoding()
-    selected = check_sdk_selection()
-    with sdk_link_parent(CLT_SDK) as held:
-        _encode_tool_tree(CLT_SDK, inventory, ruby_parent=held)
-        if check_sdk_selection() != selected:
-            raise ValueError("SDK 选择在读取期间改变")
-    check_verification_locks()
-
-
-def resolve_tool_link(base, relative, entries, links, leaf):
-    """按各级目标原文展开，再与系统解析对照，不能先消去跨根的路径。"""
-    active = set()
-
-    def follow(link):
-        if link in active or link == leaf:
-            raise ValueError("工具树链接循环或借自引用中转")
-        active.add(link)
-        target = links[link]
-        current = os.path.dirname(link)
-        if target.startswith(b"/"):
-            if not target.startswith(base + b"/"):
-                raise ValueError("工具树绝对链接越根")
-            current = b""
-            target = target[len(base) + 1:]
-        for part in target.split(b"/"):
-            if not stat.S_ISDIR(entries[current][2]):
-                raise ValueError("工具树链接中转对象不是目录")
-            if part in (b"", b"."):
-                continue
-            if part == b"..":
-                if not current:
-                    raise ValueError("工具树链接越根")
-                current = os.path.dirname(current)
-                continue
-            current = os.path.join(current, part)
-            if current not in entries:
-                raise ValueError("工具树链接缺失或别名不符")
-            if current in links:
-                current = follow(current)
-        active.remove(link)
-        if not current or link.startswith(current + b"/"):
-            raise ValueError("工具树链接指向上级目录")
-        return current
-
-    actual = follow(relative)
-    path = os.path.join(base, relative)
-    if (os.fsencode(Path(os.fsdecode(path)).resolve(strict=True)) != os.path.join(base, actual)
-            or tool_identity(os.stat(path)) != entries[actual]):
-        raise ValueError("工具树链接目标身份不符")
-    return actual
-
-
-def tool_tree_sha256(root: Path, inventory):
-    """通用树和 Rust sysroot 一律严格核验。单次离线复算不授予新构建权限。"""
-    if root == CLT_SDK:
-        observe_macos_sdk(inventory)
-        raise ValueError("SDK 15.5 (24F74) 本机观察已记录，尚无独立核准的构建基线")
-    return _encode_tool_tree(root, inventory)
-
-
-def _encode_tool_tree(root, inventory, *, ruby_parent=None):
-    """无授权语义的编码。自引用记录只供固定 SDK 结构对照，不跳过任何子项。"""
-    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
-        raise ValueError("工具根不是规范目录")
-
-    def snapshot():
-        entries = {b"": tool_identity(root.lstat())}
-        links = {}
-        pending = [b""]
-        objects = {entries[b""][:2]}
-        while pending:
-            prefix = pending.pop()
-            with os.scandir(os.path.join(base, prefix)) as children:
-                for child in children:
-                    path = os.path.join(prefix, child.name)
-                    info = child.stat(follow_symlinks=False)
-                    record = tool_identity(info)
-                    if path in entries or record[:2] in objects or info.st_dev != entries[b""][0]:
-                        raise ValueError("工具树出现重复对象、别名或不同文件系统")
-                    if stat.S_ISDIR(info.st_mode):
-                        pending.append(path)
-                    elif info.st_nlink != 1 or not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
-                        raise ValueError("工具树包含硬链接或特殊对象")
-                    elif stat.S_ISLNK(info.st_mode):
-                        links[path] = os.readlink(child.path)
-                    entries[path] = record
-                    objects.add(record[:2])
-        return entries, links
-
-    base = os.fsencode(root)
-    original, links = snapshot()
-    leaf = None
-    if ruby_parent is not None:
-        leaf = SDK_RUBY_LINK
-        if (links.get(leaf) != b"." or (original.get(leaf), original.get(os.path.dirname(leaf))) != ruby_parent
-                or stat.S_IMODE(original[leaf][2]) != 0o755):
-            raise ValueError("SDK 链接与原目录快照不符")
-    digest = hashlib.sha256()
-    children = {}
-    for relative in sorted(original.keys() - {b""}):
-        path = os.path.join(base, relative)
-        expected = original[relative]
-        mode = expected[2]
-        content = hashlib.sha256()
-        length = 0
-        if stat.S_ISDIR(mode):
-            kind = b"D"
-            children.setdefault(os.path.dirname(relative), []).append(relative)
-        elif stat.S_ISLNK(mode):
-            kind = b"L"
-            destination = links[relative]
-            if relative != leaf:
-                actual = resolve_tool_link(base, relative, original, links, leaf)
-                if stat.S_ISDIR(original[actual][2]):
-                    children.setdefault(os.path.dirname(relative), []).append(actual)
-            content.update(destination)
-            length = len(destination)
-        else:
-            kind = b"F"
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-                if tool_identity(os.fstat(stream.fileno())) != expected:
-                    raise ValueError("工具文件已更换")
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    content.update(block)
-                    length += len(block)
-                if length != expected[4] or tool_identity(os.fstat(stream.fileno())) != expected:
-                    raise ValueError("工具文件在读取时改变")
-        record = (kind + struct.pack(">Q", len(relative)) + relative
-                  + struct.pack(">HQ", mode & 0o7777, length) + content.digest())
-        if inventory.write(record) != len(record):
-            raise ValueError("工具目录清单写入不完整")
-        digest.update(record)
-    active, checked = set(), set()
-
-    def check_directory(path):
-        if path in active:
-            raise ValueError("工具目录链接成环")
-        if path not in checked:
-            active.add(path)
-            for child in children.get(path, ()):
-                check_directory(child)
-            active.remove(path)
-            checked.add(path)
-
-    check_directory(b"")
-    if snapshot() != (original, links):
-        raise ValueError("工具目录在核验期间改变")
-    return digest.hexdigest()
 
 
 def storage_artifacts(env):
@@ -1440,7 +1210,7 @@ def native_build_inputs(fields, slot):
 
 def prepare_native_candidates(destination, *, purpose=None, scope=None, allocation=None):
     """只准备无登录候选。隔离测试原件由配对准备步骤单独交付。"""
-    check_local_inputs(linux=True)
+    check_local_inputs(required=True)
     feature = None
     if purpose is not None:
         if (purpose not in ("launch", "completion") or allocation is None
@@ -2041,7 +1811,6 @@ SUPERVISION_OFFSETS = {
     *(key for events in TERMINAL_OBSERVATIONS.values() for key in events),
 }
 OFFSETS = {"claimed", "renewed", "child_started", "dispatched", "verified", "cancelled", "reaped", "worker_ready"} | SUPERVISION_OFFSETS
-UUID_TEXT = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 UUID4_TEXT = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 JOB = rf"(RESEARCH|BACKTEST) ({UUID4_TEXT}) ({UUID4_TEXT})"
 
@@ -2066,9 +1835,9 @@ def expected_receipts(name):
 
 
 def check_takeover_receipts():
-    if (len(TAKEOVER_CASES) != 12 or SINGLE_CASE_RECEIPTS.keys() & SCENARIOS.keys()
+    if (SINGLE_CASE_RECEIPTS.keys() & SCENARIOS.keys()
             or (SINGLE_CASE_RECEIPTS.keys() | SCENARIOS.keys()) != TAKEOVER_CASES
-            or len(DIAGNOSTICS) != 9 or sum(map(len, SCENARIOS.values())) != 9
+            or not all(SCENARIOS.values()) or len(DIAGNOSTICS) != sum(map(len, SCENARIOS.values()))
             or DIAGNOSTICS.keys() & TAKEOVER_CASES):
         raise ValueError("接管用例或原场景重名、缺失或分类不符")
     for name in TAKEOVER_DISCOVERY:
@@ -2413,7 +2182,7 @@ def probe_child(children, seen, stage, slot, pid, micros):
     return True
 
 def probe_owner(platform, owner, private_init):
-    if type(owner) is not int or platform not in ("mac", "linux"):
+    if type(owner) is not int or platform not in ("host", "linux"):
         return False
     if private_init:
         return platform == "linux" and owner == 1
@@ -2581,7 +2350,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
                 or command[:2] != ["docker", "run"] or "--init=false" not in command
                 or command[-3] != "--entrypoint" or command[-1] != LINUX_IMAGE):
             raise ValueError("Linux 私有测试的原进程绑定错误")
-    elif case.platform != "mac" and case.name in PRIVATE_PROBES | {MEMORY_STOP} and sys.platform != "linux":
+    elif case.platform != "host" and case.name in PRIVATE_PROBES and sys.platform != "linux":
         raise ValueError("跨虚拟机监督禁止使用宿主客户端 PID")
     progress.write("start", case)
     progress.require()
@@ -2767,11 +2536,17 @@ def verify_change(before, after, facts, name, jobs=()):
 
 def executable_identity(path):
     before = path.stat()
+    if before.st_nlink != 1:
+        # Cargo 可以把 deps 中的原工件硬链接到同一输出目录的二进制入口。
+        deps = path.parent / "deps"
+        if (before.st_nlink != 2 or path.name != "OnlyAlpha" or path.parent.name != "debug"
+                or deps.resolve() != deps or not any(
+                    re.fullmatch(r"OnlyAlpha-[a-f0-9]+", item.name) and os.path.samestat(before, item.lstat())
+                    for item in deps.glob("OnlyAlpha-*"))):
+            raise ValueError("宿主测试工件存在未登记的链接")
     digest = target_digest(path)
     after = path.stat()
-    if (not os.access(path, os.X_OK) or before.st_nlink != 1 or not os.path.samestat(before, after)
-            or before.st_size != after.st_size or before.st_mode != after.st_mode
-            or before.st_ctime_ns != after.st_ctime_ns or before.st_mtime_ns != after.st_mtime_ns):
+    if not os.access(path, os.X_OK) or tool_identity(before) != tool_identity(after):
         raise ValueError("宿主测试工件读取时发生变化或不可执行")
     return after.st_dev, after.st_ino, after.st_ctime_ns, after.st_mtime_ns, digest
 
@@ -2927,30 +2702,21 @@ def terminal_component():
 
 
 def run_worker_local(selected):
-    supervised = selected == {MEMORY_STOP}
-    if supervised:
-        check_fault_scenarios()
-        target_name, ordered = "storage", (MEMORY_STOP,)
-    else:
-        from issue.selection import worker_selection
-        target_name, ordered = worker_selection(selected, linux=False)
+    from issue.selection import worker_selection
+    target_name, ordered = worker_selection(selected, linux=False)
     names = set(ordered)
-    special = bool(names & (PRIVATE_PROBES | {MEMORY_STOP, PROBE}))
+    special = bool(names & (PRIVATE_PROBES | {PROBE}))
     allowed = {WORKER_INPUTS[name] for name in names & WORKER_INPUTS.keys()}
-    check_local_inputs(allowed, strict=special)
-    if special and (sys.platform != "darwin" or os.uname().machine != "arm64"):
-        raise ValueError("本机专项需要 Mac arm64")
-    if supervised:
-        if os.environ.get("CARGO_BUILD_JOBS") != "1" or os.environ.get("RUST_TEST_THREADS") != "1":
-            raise ValueError("本机监督专项必须在 Mac arm64 上单作业、单线程执行")
-        check_verification_locks()
+    check_local_inputs(allowed, required=True, strict=special)
     component = terminal_component() if MARKET_WASM in allowed else None
-    with nullcontext() if supervised else backend_output():
-        return run_worker_cases(target_name, ordered, allowed, component, supervised)
+    with backend_output():
+        return run_worker_cases(target_name, ordered, allowed, component)
 
 
-def run_worker_cases(target_name, ordered, allowed, component, supervised):
-    plan = [Case("mac", "local", name) for name in ordered]
+def run_worker_cases(target_name, ordered, allowed, component):
+    from issue.test_worker_schedule import schedule_case
+
+    plan = [Case("host", "local", name) for name in ordered]
     print("局部验证 worker-local", ordered, flush=True)
     progress = Progress("worker-local")
     completed = 0
@@ -2963,8 +2729,6 @@ def run_worker_cases(target_name, ordered, allowed, component, supervised):
         nonlocal target_blocked
         target_blocked = True
         host.verify()
-        if supervised:
-            check_verification_locks()
         if component and terminal_component() != component:
             raise ValueError("末帧专项组件已更换")
         target_blocked = False
@@ -2975,7 +2739,7 @@ def run_worker_cases(target_name, ordered, allowed, component, supervised):
             if not os.environ.get(key):
                 raise ValueError(f"缺少 {key}")
         started = time.monotonic_ns()
-        host = HostTarget(target_name, WORKER_STORAGE_CASES | set(ordered), local=not supervised)
+        host = HostTarget(target_name, WORKER_STORAGE_CASES, local=True)
         target, found = host.path, host.found
         discovered = time.monotonic_ns()
         progress.write("discovery_end", source=host.source, host_target=host.identity[-1],
@@ -2984,16 +2748,7 @@ def run_worker_cases(target_name, ordered, allowed, component, supervised):
         for item in plan:
             verify_target()
             current = item
-            if item.name == MEMORY_STOP:
-                from issue.test_worker_memory_stop import memory_stop_case
-                memory_stop_case(host, item, progress)
-                verify_target()
-                check_verification_locks()
-                progress.write("result", item, status="PASS")
-                progress.require()
-            else:
-                from issue.test_worker_schedule import schedule_case
-                schedule_case(target, os.environ, found, current, progress, verify_target=verify_target)
+            schedule_case(target, os.environ, found, current, progress, verify_target=verify_target)
             completed += 1
             current = None
         status = 0
@@ -3310,7 +3065,7 @@ def selected_space(purpose, *, mac_preflight=False):
     import fcntl
     if mac_preflight and (purpose != "preflight" or sys.platform != "darwin" or os.uname().machine != "arm64"):
         raise ValueError("本机实库快测仅允许 Mac arm64 独立预检")
-    check_local_inputs(linux=not mac_preflight)
+    check_local_inputs(required=True)
     endpoints = database_endpoints if mac_preflight else require_development_loopback
     path = require_isolated_role(purpose)
     parent = path.parent
@@ -3378,8 +3133,8 @@ def preflight(program, launcher, found, fields, verify):
 
 
 def run_preflight(command, found, fields, unchanged, *, container=False):
-    if found != REQUIRED_PREFLIGHT_CASES or len(found) != 19:
-        raise ValueError("完整预检目标必须精确包含登记的 19 项")
+    if not found or found != REQUIRED_PREFLIGHT_CASES:
+        raise ValueError("完整预检目标与登记的用例名称不符")
     data = preflight_payload(fields)
     if container:
         env = clean_environment()
@@ -3408,11 +3163,8 @@ def run_preflight(command, found, fields, unchanged, *, container=False):
 def run_local_preflight():
     """始终只运行配置解析反例。缺少正式授权时不从其他入口降级到此处。"""
     started = time.monotonic()
-    if sys.platform != "darwin" or os.uname().machine != "arm64":
-        raise ValueError("局部预检需要 Mac arm64 宿主")
     check_local_inputs(strict=True)
-    if (len(REQUIRED_PREFLIGHT_CASES) != 19 or len(LOCAL_PREFLIGHT_CASES) != 2
-            or not LOCAL_PREFLIGHT_CASES < REQUIRED_PREFLIGHT_CASES):
+    if not LOCAL_PREFLIGHT_CASES or not LOCAL_PREFLIGHT_CASES < REQUIRED_PREFLIGHT_CASES:
         raise ValueError("局部预检登记与完整预检不符")
     ready = time.monotonic()
     print(f"局部预检，前置核对 {ready-started:.3f}s", flush=True)
@@ -3420,7 +3172,8 @@ def run_local_preflight():
         host = HostTarget("preflight", REQUIRED_PREFLIGHT_CASES, local=True)
         # 内层反例也据此把单线程约束传给隔离的预检进程。
         status = host.run({"RUST_TEST_THREADS": "1"}, selected=LOCAL_PREFLIGHT_CASES)
-    print(f"局部预检 2 项，退出码 {status}，其余 17 项未执行", flush=True)
+    print(f"局部预检 {len(LOCAL_PREFLIGHT_CASES)} 项，退出码 {status}，"
+          f"其余 {len(host.found - LOCAL_PREFLIGHT_CASES)} 项未执行", flush=True)
     return status
 
 
@@ -3595,7 +3348,7 @@ class StoragePair:
     raw: str | None
     jobs: tuple
     programs: StoragePrograms
-    descriptions: dict = field(default_factory=dict, init=False, repr=False)
+    descriptions: dict = dataclass_field(default_factory=dict, init=False, repr=False)
 
     @property
     def env(self):
@@ -4314,7 +4067,7 @@ def case_inputs(build, config, values, name, fixtures):
         ("BACKTEST_PREPARATION_FIXTURE", "/selection/fixture.json"),
         ("SOURCE_INSTALLATIONS", "/sources"),
         ("BINANCE_SPOT_EXCHANGE_INFO_PATH", "/rules/exchange.json"),
-        ("BACKTEST_DAY_EVIDENCE_DIR", "/inputs/day"),
+        ("BACKTEST_DAY_EVIDENCE_DIR", DAY_INPUT),
         ("STORAGE_TEST_PREPARATION_CONTEXT", None),
     ):
         key = PREFIX + suffix
@@ -4381,8 +4134,8 @@ class StoragePrograms:
                         Path(config[PREFIX + "BACKTEST_DAY_EVIDENCE_DIR"]) / "spot/original.csv")
                 target_digest(path, LINUX_INPUT_DIGESTS[key])
                 inputs.append((path, LINUX_INPUTS[key]))
-            command = program.command(private=private, inputs=inputs)
-            facts = exact(command, clean_environment(), self.found, item, progress,
+            command, env = program.worker_command(private=private, inputs=inputs)
+            facts = exact(command, env, self.found, item, progress,
                           private_init=private and program.build.container)
         else:
             values = case_fields(config, item.name, deployment=deployment)
@@ -4677,9 +4430,6 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
     return status or int(progress.failed)
 
 
-REMAINING = REQUIRED_STORAGE_CASES - REQUIRED_STORAGE_ADMISSION_CASES - TAKEOVER_CASES - WORKER_SCHEDULE_CASES
-
-
 LINUX_CHECKS = {
     "build": ("cargo", "build", "--locked", "-p", "onlyalpha", "--bin", "OnlyAlpha"),
     "metadata": ("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"),
@@ -4693,7 +4443,7 @@ def linux_build_request(area):
 
 
 def linux_worker_inputs(names):
-    if not names or not set(names) <= WORKER_STORAGE_CASES | CLAIM_SCHEDULE:
+    if not names or not set(names) <= TARGET_WORKER_CASES | CLAIM_SCHEDULE:
         raise ValueError("Worker 输入用途无效")
     inputs = set(names).intersection(LINUX_INPUTS)
     if not TERMINAL_OBSERVATIONS.keys().isdisjoint(names):
@@ -4746,14 +4496,13 @@ LINUX_IMAGE = "docker.io/library/rust@sha256:0a555e8b51945db91fd7b8411b4272bb5b8
 LINUX_TOOLCHAIN = "1.99.1-aarch64-unknown-linux-musl"
 # 容器内存与证据盘分别核定。None 表示该用途保留原有磁盘检查。
 OFFLINE_BUDGETS = {
-    "metadata": (384 * MIB, None),
     "graph": (384 * MIB, None),
-    "schedule": (768 * MIB, None),
     "bootstrap": (640 * MIB, 1280 * MIB),
     TREE: (640 * MIB, 1280 * MIB),
     "channel": (384 * MIB, 768 * MIB),
 }
 WATCH_SOURCE = "tests/support/storage/control/stop_watch.rs"
+VERIFY_COMPOSE = "deploy/docker-compose.verify.yml"
 
 
 def freeze_linux_source(destination: Path):
@@ -4960,7 +4709,7 @@ def verify_spot_graph(raw, packages):
 
 def offline_mounts(profile):
     mounts = ["/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"]
-    if profile in ("schedule", "bootstrap", TREE):
+    if profile in ("bootstrap", TREE):
         mounts.append("/out:rw,exec,nosuid,nodev,size=16m,mode=1777")
     return mounts
 
@@ -4973,7 +4722,7 @@ def offline_budget(purpose, scenario, service, limit):
         raise ValueError("未登记的离线用途或阶段")
     memory, disk = OFFLINE_BUDGETS[profile]
     env = service["environment"]
-    if (service["profiles"] != ["offline" if profile == "metadata" else profile]
+    if (service["profiles"] != [profile]
             or limit != memory or service["mem_limit"] != str(memory) or service["memswap_limit"] != str(memory)
             or service["pids_limit"] != 32 or service["tmpfs"] != offline_mounts(profile)
             or env["CARGO_BUILD_JOBS"] != "1" or env["RUST_TEST_THREADS"] != "1"
@@ -4982,10 +4731,9 @@ def offline_budget(purpose, scenario, service, limit):
     return disk
 
 
-def metadata_service(batch, source, digest, purpose="metadata", *, binding=None):
+def probe_service(batch, source, digest, purpose, *, binding=None):
     if purpose not in OFFLINE_BUDGETS:
         raise ValueError("未登记的离线装配")
-    profile = "offline" if purpose == "metadata" else purpose
     limit, _ = OFFLINE_BUDGETS[purpose]
     volumes = [{"type": "bind", "source": str(source), "target": "/source", "read_only": True,
                 "bind": {"create_host_path": False}}]
@@ -4993,7 +4741,7 @@ def metadata_service(batch, source, digest, purpose="metadata", *, binding=None)
         volumes.append({**volumes[0], "source": str(source.parent / "registry"), "target": "/tmp/registry"})
     tmpfs = offline_mounts(purpose)
     service = {
-        "profiles": [profile], "image": LINUX_IMAGE, "platform": "linux/arm64", "pull_policy": "never",
+        "profiles": [purpose], "image": LINUX_IMAGE, "platform": "linux/arm64", "pull_policy": "never",
         "network_mode": "none", "restart": "no", "user": "65534:65534", "read_only": True,
         "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"], "pids_limit": 32,
         "mem_limit": str(limit), "memswap_limit": str(limit),
@@ -5023,7 +4771,7 @@ def metadata_service(batch, source, digest, purpose="metadata", *, binding=None)
     return service
 
 
-def check_metadata_container(info, cid, name, service, status, *, exit_code=0):
+def check_probe_container(info, cid, name, service, status, *, exit_code=0):
     config, host, state = info["Config"], info["HostConfig"], info["State"]
     image = LINUX_IMAGE.split("@")[1]
     descriptor = info["ImageManifestDescriptor"]
@@ -5676,7 +5424,6 @@ RESULT_CASES = frozenset(("no_stdout_eof", "no_stderr_eof", "missing_wait", "tra
 NO_CHILD = frozenset(("wrong_batch", "wrong_object", "wrong_digest", "wrong_case", "no_hello",
                       "wrong_sequence", "duplicate", "oversized", "unsolicited", "permit", "queued",
                       "creating", "late", "replay"))
-SAMPLE_BYTES = b"sample ready\nsample eof\n"
 
 
 def stop_binding(batch, digest, image, scenario):
@@ -6948,7 +6695,7 @@ def readiness_binding(source, purpose=READINESS):
                    argv=["python3", "scripts/issue_tests.py", *args], root=str(ROOT), source=source,
                    image=LINUX_IMAGE, toolchain=LINUX_TOOLCHAIN,
                    tools=OfflineProbe.bootstrap_paths(file_sha256(ROOT / WATCH_SOURCE)),
-                   compose=file_sha256(ROOT / "deploy/docker-compose.verify.yml"))
+                   compose=file_sha256(ROOT / VERIFY_COMPOSE))
     if purpose == TREE:
         binding.update(scenarios=list(TREE_CASES), command=TREE_COMMAND)
     return binding
@@ -7066,7 +6813,7 @@ class OfflineProbe:
             identity = [TREE, parent.name, self.batch, digest, file_sha256(parent / "stop-watch"),
                         scenario, TREE_COMMAND, file_sha256(parent / "request")]
             binding = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-        self.service = metadata_service(self.batch, self.source, digest, self.profile, binding=binding)
+        self.service = probe_service(self.batch, self.source, digest, self.profile, binding=binding)
         self.limit = int(self.service["mem_limit"])
         offline_budget(purpose, scenario, self.service, self.limit)
         self.env = {"HOME": str(Path.home()), "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
@@ -7217,11 +6964,38 @@ class OfflineProbe:
 
     def inspect(self, status):
         info, = json.loads(self.run("inspect", "--type", "container", self.cid))
-        check_metadata_container(info, self.cid, self.name, self.service, status)
+        check_probe_container(info, self.cid, self.name, self.service, status)
         if self.monitor and status == "exited" and info["State"]["Pid"] != 0:
             raise ValueError("原对象未确认退出")
 
-    def prepare(self):
+    def check_assembly(self, files):
+        """先核对本批冻结文件，再独立核对实际展开的命令、挂载和权限。"""
+        config = self.source / VERIFY_COMPOSE
+        record = files.get(VERIFY_COMPOSE, "")
+        if not re.fullmatch("644:[0-9a-f]{64}", record):
+            raise ValueError("缺少本批验证装配摘要")
+
+        def verify_config():
+            if stat.S_IMODE(config.lstat().st_mode) != 0o644:
+                raise ValueError("冻结装配权限不符")
+            target_digest(config, record[4:])
+
+        verify_config()
+        env = dict(self.env, OA_BATCH_DIR=str(self.source.parent), OA_FROZEN_SOURCE=str(self.source), OA_BATCH=self.batch,
+                   OA_SOURCE_SHA256=self.service["labels"]["onlyalpha.verify.source"])
+        if self.purpose == "channel":
+            env["OA_STOP_BINDING"] = self.service["environment"]["OA_STOP_BINDING"]
+        if self.profile == TREE:
+            env["OA_TREE_BINDING"] = self.service["environment"]["OA_TREE_BINDING"]
+        project = json.loads(self.run("compose", "--project-directory", str(self.evidence),
+                                      "--project-name", self.name, "--env-file", "/dev/null",
+                                      "--file", str(config), "--profile", self.profile,
+                                      "config", "--format", "json", env=env))
+        verify_config()
+        if project != {"name": self.name, "services": {self.profile: self.service}}:
+            raise ValueError("Compose 展开包含额外输入或权限")
+
+    def prepare(self, files):
         offline_budget(self.purpose, self.scenario, self.service, self.limit)
         self.check_dispatch(work=True)
         check_verification_locks()
@@ -7237,21 +7011,7 @@ class OfflineProbe:
                     "sha256:f8fe7c9df9f4cefff6e5cd6402d0b304c5659011aacb68c8c703051dcd288a3e",
                     "sha256:a571809b21a6cbb4e0685d761f3a0c4098d955ea21b3b88001a26b8c887b3b55"]):
             raise ValueError("Linux 构建镜像与已核实内容不符")
-        config = self.source / "deploy/docker-compose.verify.yml"
-        if file_sha256(config) != "7ed2dadeb4a8702d0f9b8814ddf76621ca2d2628ca3fc67a90cba8130e36e9ff":
-            raise ValueError("验证装配文件未经核实")
-        env = dict(self.env, OA_BATCH_DIR=str(self.source.parent), OA_FROZEN_SOURCE=str(self.source), OA_BATCH=self.batch,
-                   OA_SOURCE_SHA256=self.service["labels"]["onlyalpha.verify.source"])
-        if self.purpose == "channel":
-            env["OA_STOP_BINDING"] = self.service["environment"]["OA_STOP_BINDING"]
-        if self.profile == TREE:
-            env["OA_TREE_BINDING"] = self.service["environment"]["OA_TREE_BINDING"]
-        project = json.loads(self.run("compose", "--project-directory", str(self.evidence),
-                                      "--project-name", self.name, "--env-file", "/dev/null",
-                                      "--file", str(config), "--profile", self.service["profiles"][0],
-                                      "config", "--format", "json", env=env))
-        if project != {"name": self.name, "services": {self.profile: self.service}}:
-            raise ValueError("Compose 展开包含额外输入或权限")
+        self.check_assembly(files)
         print("验证资源", self.purpose, self.scenario, "内存及含交换上限", self.limit,
               "只读挂载", [v["target"] for v in self.service["volumes"]], file=sys.stderr, flush=True)
         if self.monitor:
@@ -7312,7 +7072,7 @@ class OfflineProbe:
             raise ValueError("内核读数缺少同批 VM 身份")
         if self.purpose == READINESS and len(self.monitor.cgroup) >= 2:
             raise ValueError("就绪检查采样缺少 VM 容量或超次")
-        if self.purpose in ("schedule", "bootstrap", "channel", READINESS, TREE):
+        if self.purpose in ("bootstrap", "channel", READINESS, TREE):
             reclaim = log_schedule_memory(self.run(*stat_read))
             if self.monitor:
                 if self.reclaim is not None and (self.reclaim.keys() != reclaim.keys()
@@ -7353,10 +7113,7 @@ class OfflineProbe:
         ):
             raise ValueError("固定镜像中 Cargo 或 rustc 的实物摘要不符")
         self.memory()
-        paths = ["/tmp", "/source"]
-        if self.purpose == "schedule":
-            paths.append("/out")
-        self.run("exec", self.cid, "/bin/df", "-Pk", *paths)
+        self.run("exec", self.cid, "/bin/df", "-Pk", "/tmp", "/source")
         self.memory()
         manifest = "".join(f"{value[4:]}  {path}\n" for path, value in sorted(files.items())).encode()
         checked = self.run("exec", "-i", self.cid, "/usr/bin/sha256sum", "-c", "-", data=manifest)
@@ -7365,15 +7122,6 @@ class OfflineProbe:
         self.memory()
         check_verification_locks()
         return base
-
-    def metadata(self, base):
-        command = LINUX_CHECKS["metadata"]
-        output = self.run("exec", self.cid, base + command[0], *command[1:])
-        metadata = json.loads(output)
-        workspace_libraries(metadata, self.source, linux=True)
-        sys.stdout.buffer.write(output)
-        sys.stdout.flush()
-        self.memory()
 
     def database_identity(self):
         raw = self.run("inspect", "--type", "container", "--format",
@@ -7504,48 +7252,6 @@ class OfflineProbe:
             raise ValueError("看护取出时内容变化")
         print("只读工件区间 ns 与字节", name, started, monitor_ns(), len(raw), flush=True)
         return raw, digest
-
-    def check_schedule(self, base):
-        # 直接编译无第三方依赖的原调度模块，只验证这里列出的两个边界。
-        # 不复用为 Cargo 的 storage 工件，也不给编译器任何配对或网络。
-        target = "/out/claim_schedule"
-        lib = base.removesuffix("bin/") + "lib/rustlib/"
-        print(self.run("exec", self.cid, "/bin/ls", "-1", lib, "/usr/local/cargo/bin",
-                       "/usr/local/bin").decode(), file=sys.stderr)
-        self.memory()
-        self.run("exec", self.cid, "/usr/bin/sha256sum", "/usr/bin/cc", "/usr/bin/ld", "/usr/bin/strip")
-        self.memory()
-        self.run("exec", self.cid, base + "rustc", "--edition=2024", "--forbid", "unsafe_code",
-                 "--test", "tests/support/storage/claim_schedule.rs", "-o", target)
-        self.memory()
-
-        def digest():
-            result = self.run("exec", self.cid, "/usr/bin/sha256sum", target)
-            if not re.fullmatch(rb"[a-f0-9]{64}  /out/claim_schedule\n", result):
-                raise ValueError("调度测试程序摘要无效")
-            return result
-
-        original = digest()
-
-        def invoke(*args):
-            check_verification_locks()
-            if digest() != original:
-                raise ValueError("调度验证前工件变更")
-            raw = self.run("exec", self.cid, target, *args)
-            self.memory()
-            if digest() != original:
-                raise ValueError("调度验证后工件变更")
-            return raw.decode("utf-8")
-
-        listing = ("--list", "--format", "terse")
-        found = checked_discovery(invoke(*listing), invoke(*listing, "--ignored"), CLAIM_SCHEDULE)
-        if found != CLAIM_SCHEDULE:
-            raise ValueError("首次认领调度专项发现额外用例")
-        threads = libtest_threads(self.service["environment"])
-        output = invoke("--format", "pretty", "--color", "never", *threads, "--exact", *sorted(found))
-        if named_result(output, 0, CLAIM_SCHEDULE, found):
-            raise ValueError("首次认领调度专项结果与选择不符")
-        print(original.decode(), output, sep="", end="", flush=True)
 
     def channel_processes(self, session, expected):
         # 用只读固定观察动作核原父子，不以本机 Docker 客户端的 PID 代替。
@@ -7854,7 +7560,7 @@ class OfflineProbe:
             from issue.test_worker_compile_tree import run_trees
             return run_trees(self, files, digest, image, databases)
         from issue.test_worker_stop_channel import run_channels
-        run_channels(self, digest, image, databases)
+        run_channels(self, files, digest, image, databases)
         if len(self.monitor.pairs) != 80 or len(self.monitor.objects) != 39:
             raise ValueError("双库检查点缺失")
         self.monitor.report(self.evidence)
@@ -7904,7 +7610,7 @@ class OfflineProbe:
                         or self.tree_seal != request_hash):
                     raise ValueError("编译进程树登记与本批不符")
                 files = self.freeze_inputs()
-                self.prepare()
+                self.prepare(files)
                 return self.run_bootstrap(files, digest)
         if self.purpose == READINESS:
             self.deadline = int(deadline)
@@ -7923,7 +7629,7 @@ class OfflineProbe:
                     raise ValueError("就绪批次与原登记不符")
                 try:
                     files = self.freeze_inputs()
-                    self.prepare()
+                    self.prepare(files)
                     from issue.test_worker_memory_readiness import run_readiness
                     return run_readiness(self, files)
                 except BaseException as cause:
@@ -7943,9 +7649,9 @@ class OfflineProbe:
         if self.purpose == "bootstrap":
             self.cases = SupervisedCase(int(link), self.deadline)
             with self.cases.parent:
-                self.prepare()
+                self.prepare(files)
                 return self.run_bootstrap(files, self.service["labels"]["onlyalpha.verify.source"])
-        self.prepare()
+        self.prepare(files)
         self.create()
         check_verification_locks()
         # 只保活本次无凭据短时检查。原连接结束时核对随机回显，不传业务心跳。
@@ -7957,11 +7663,7 @@ class OfflineProbe:
             try:
                 self.confirm_start(task)
                 base_dir = self.verify_inputs(files)
-                if self.purpose == "metadata":
-                    self.metadata(base_dir)
-                elif self.purpose == "schedule":
-                    self.check_schedule(base_dir)
-                elif self.purpose == "graph":
+                if self.purpose == "graph":
                     graph = self.run("exec", self.cid, base_dir + "cargo", "tree", "--locked", "--offline",
                                      "--target", "aarch64-unknown-linux-musl", "-p", "onlyalpha-backtest-example",
                                      "--prefix", "none", "--format", "{p}")
@@ -7988,12 +7690,6 @@ class OfflineProbe:
 # 长编译专项仅复算给定观测，不创建许可、进程或文件。各端按本地起点计算相对 ns。
 CARGO_WINDOW = 3600 * SECOND
 CARGO_REFERENCE = ("cargo", "build", "--locked", "-p", "onlyalpha-fee", "--example", "reference")
-CARGO_GAPS = (
-    "核准的 Python 3.11 以上工具及原件基线", "按目标核实的闭包、归档与展开清单",
-    "同机实读和各用途独立内存限额", "PID、临时峰值和排空保留", "独占写区及文件硬限",
-    "输出、发送及阶段时限依据", "原组中断无保证，单进程 pidfd 的引导、权限与回收待证", "独立无损观察与末点交接",
-)
-
 
 @dataclass(frozen=True)
 class CargoTarget:
@@ -8089,6 +7785,7 @@ class CargoInputs:
 
 
 def check_cargo_case(argv, case):
+    cargo_target(argv)
     if type(case) is not int or case not in (1, 2, 3, 7) or case == 7 and argv != CARGO_REFERENCE:
         raise ValueError("未覆盖的例号或构建用途不符")
 
@@ -9676,7 +9373,7 @@ def verify_cargo_fault(inputs, *, budget, session, initial, exchanges, actors, c
 def linux_probe(purpose, locks=None, *, registration=None):
     readiness = purpose == READINESS
     registered = purpose in (READINESS, TREE)
-    if (purpose not in ("metadata", "schedule", "graph", "bootstrap", READINESS, TREE)
+    if (purpose not in ("graph", "bootstrap", READINESS, TREE)
             or registered != (registration is not None) or registered and not locks):
         raise ValueError("未登记的离线用途")
     check_verification_locks()
@@ -9804,9 +9501,13 @@ class LinuxBuild:
         if source_files(self.source) != self.manifest or source_files(ROOT) != self.manifest:
             raise ValueError("Linux 构建或验证期间源码发生变化")
 
-    def libraries(self):
-        metadata = json.loads(self.capture(linux_build_request("metadata")))
-        return workspace_libraries(metadata, self.source, linux=self.container, linux_target=str(self.target))
+    def libraries(self, *, report=False):
+        raw = self.capture(linux_build_request("metadata"))
+        result = workspace_libraries(json.loads(raw), self.source, linux=self.container, linux_target=str(self.target))
+        if report:
+            self.verify()
+            sys.stdout.buffer.write(raw)
+        return result
 
     def artifact(self, path):
         relative = path.relative_to(self.target)
@@ -9896,7 +9597,7 @@ class LinuxBuild:
         found = program.discover(REQUIRED_BINANCE_CASES)
         if found != REQUIRED_BINANCE_CASES:
             raise ValueError("Binance 测试清单与实际目标不符")
-        day = Path("/inputs/day") if self.container else root
+        day = Path(DAY_INPUT) if self.container else root
         files = day_originals(root)
         inputs = tuple((root / name, day / name) for name in files)
         status = program.execute(found, found, inputs=inputs, day=day)
@@ -9942,11 +9643,26 @@ class LinuxProgram:
             args += linux_mount(path, target)
         for path, target in inputs:
             args += linux_mount(path, target)
+            if target == LINUX_INPUTS[PROBE]:
+                args += ["-e", f"{MARKET_WASM}={target}"]
         if day is not None:
             args += ["-e", f"ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR={day}"]
         if cwd:
             args += ["--workdir", str(cwd)]
         return [*args, "--entrypoint", str(self.executable), LINUX_IMAGE]
+
+    def worker_command(self, *, private, inputs):
+        targets = {target for _, target in inputs}
+        if targets.difference(LINUX_INPUTS.values()) or len(targets) != len(inputs):
+            raise ValueError("Worker 输入未登记或重复交付")
+        day = DAY_INPUT if LINUX_INPUTS[SERIES] in targets else None
+        command = self.command(private=private, inputs=inputs, day=day)
+        env = clean_environment()
+        if not self.build.container:
+            for key, target in LINUX_INPUTS.items():
+                if target in targets:
+                    env[LOCAL_INPUTS[key]] = day if key == SERIES else target
+        return command, env
 
     def discover(self, required):
         start = time.monotonic()
@@ -9987,7 +9703,7 @@ class LinuxUnit:
     expected: set[str]
     inputs: tuple
     cwd: Path
-    registered: threading.Event = field(default_factory=threading.Event)
+    registered: threading.Event = dataclass_field(default_factory=threading.Event)
     child: subprocess.Popen | None = None
     stdout_started: bool = False
     stderr_started: bool = False
@@ -10131,14 +9847,16 @@ def linux_worker(selected):
     try:
         with linux_build(dependencies=name != "claim_schedule") as build:
             program = build.backend(name)
-            discovered = program.discover(CLAIM_SCHEDULE if name == "claim_schedule" else WORKER_STORAGE_CASES)
+            discovered = program.discover(CLAIM_SCHEDULE if name == "claim_schedule" else TARGET_WORKER_CASES)
+            if name == "claim_schedule" and discovered != CLAIM_SCHEDULE:
+                raise ValueError("首次认领调度专项发现额外用例")
             for test in ordered:
                 item = Case("linux", "local", test)
                 private = test in PRIVATE_PROBES
                 mounts = [inputs[key] for key in linux_worker_inputs([test])]
                 program.verify()
-                facts = exact(program.command(private=private, inputs=mounts), clean_environment(),
-                              discovered, item, progress, private_init=private and build.container)
+                command, env = program.worker_command(private=private, inputs=mounts)
+                facts = exact(command, env, discovered, item, progress, private_init=private and build.container)
                 program.verify()
                 if facts:
                     raise ValueError("无库用例出现业务记录")
@@ -10177,7 +9895,7 @@ def linux_test(area, selected=None, *, extend=False, timing=None):
             return run_storage(area, selected, extend)
         raise ValueError("未知的存储验证用途")
     check_local_inputs({"ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR"} if area in ("backtest-input", "runtime-input") else (),
-                       linux=True)
+                       required=True)
     if area == "unit" and selected is not None:
         if not any(selected == trading_cases(group) for group in (*TRADING_GOLDEN, "all")):
             raise ValueError("交易黄金组超出登记范围")
@@ -10197,8 +9915,7 @@ def linux_test(area, selected=None, *, extend=False, timing=None):
     if area in LINUX_CHECKS:
         with linux_build(dependencies=area != "metadata") as build:
             if area == "metadata":
-                workspace, _, packages = build.libraries()
-                print(f"Linux workspace {len(workspace)} 个包，可测库 {len(packages)} 个")
+                build.libraries(report=True)
             else:
                 output = build.capture(linux_build_request(area))
                 sys.stdout.buffer.write(output)

@@ -1,5 +1,27 @@
 #![allow(dead_code)]
 use serde_json::{Value, json};
+
+const RECOVERY_FILE: &str = "ONLYALPHA_EXECUTION_RECOVERY_FILE";
+
+fn recovery_args(case: &str) -> [&str; 4] {
+    ["--exact", case, "--nocapture", "--test-threads=1"]
+}
+
+// 同一个用例在新进程中只复演文件。单独选中它时仍须执行完整的准备和结果核对。
+pub fn recovery_input(case: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os(RECOVERY_FILE)?;
+    assert!(std::env::args_os().skip(1).eq(recovery_args(case)));
+    Some(path.into())
+}
+
+pub fn run_recovery(case: &str, path: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(recovery_args(case))
+        .env(RECOVERY_FILE, path)
+        .output()
+        .unwrap()
+}
+
 pub fn config() -> Value {
     let g = "a".repeat(64);
     let currency = json!({"schema_version":1,"code":"CNY","precision":2,"currency_type":"FIAT"});

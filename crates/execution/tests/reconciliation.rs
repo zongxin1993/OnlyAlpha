@@ -236,11 +236,7 @@ fn complete_zero_capital_clusters_are_retained_in_the_proof() {
     assert_eq!(report["cluster_ids"].as_array().unwrap().len(), 32);
     assert_eq!(report["source"]["owners"].as_array().unwrap().len(), 6);
 }
-#[test]
-fn fresh_reconciliation_recovery_child() {
-    let Ok(path) = std::env::var("ONLYALPHA_RECONCILIATION_RECOVERY_FILE") else {
-        return;
-    };
+fn fresh_reconciliation_recovery_child(path: std::path::PathBuf) {
     let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let mut store = MemoryStore::default();
     store.rows = v["rows"]
@@ -256,6 +252,10 @@ fn fresh_reconciliation_recovery_child() {
 }
 #[test]
 fn actual_file_and_new_process_reproduce_the_exact_report() {
+    const CASE: &str = "actual_file_and_new_process_reproduce_the_exact_report";
+    if let Some(path) = recovery_input(CASE) {
+        return fresh_reconciliation_recovery_child(path);
+    }
     let mut h = loaded();
     let v = valuation(&h, 4, "12.00");
     apply(&mut h, &v);
@@ -265,15 +265,7 @@ fn actual_file_and_new_process_reproduce_the_exact_report() {
     ));
     assert!(!path.exists());
     std::fs::write(&path,serde_json::to_vec(&json!({"rows":h.store.rows.iter().map(Record::record).collect::<Vec<_>>(),"expected":h.components.reconcile(&h.store).unwrap().record()})).unwrap()).unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "fresh_reconciliation_recovery_child",
-            "--nocapture",
-        ])
-        .env("ONLYALPHA_RECONCILIATION_RECOVERY_FILE", &path)
-        .output()
-        .unwrap();
+    let child = run_recovery(CASE, &path);
     std::fs::remove_file(path).unwrap();
     assert!(
         child.status.success(),

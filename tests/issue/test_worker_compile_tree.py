@@ -11,7 +11,7 @@ import sys
 
 from support._backend_checks import (
     OfflineProbe, ROOT, SECOND, StopAuthority, StopSession, TREE, TREE_CASES, TREE_EMPTY,
-    check_metadata_container, check_recovery_receipt, check_verification_locks, file_sha256,
+    check_probe_container, check_recovery_receipt, check_verification_locks, file_sha256,
     monitor_ns, relay_frame, source_files, stop_io, stop_observer, time_left, tree_bytes,
     tree_commands, tree_diagnostic, tree_exit_records, tree_fdinfo, tree_identity, tree_line,
     tree_memory, tree_original, tree_payload, tree_proc, tree_status, verify_recovery,
@@ -97,7 +97,7 @@ def run_trees(batch, files, digest, image, databases):
             probe.deadline = started + 60 * SECOND
             probe.cases.end = probe.deadline
             probe.registration, probe.tree_seal = batch.registration, batch.tree_seal
-            probe.run_case(databases)
+            probe.run_case(files, databases)
             time_left(probe.deadline)
             completed.append(name)
             print("短编译结案", name, monitor_ns() - started, flush=True)
@@ -606,11 +606,11 @@ class CompileTreeProbe(OfflineProbe):
             raise ValueError("缺少原客户端退出或输出记录")
         return code, rest
 
-    def run_case(self, databases):
+    def run_case(self, files, databases):
         self.failures = deque()
         self.barrier_job = self.artifact_job = None
         try:
-            self.run_tree(databases)
+            self.run_tree(files, databases)
         except BaseException as error:
             self.failure("case", error)
             # 线程池此时已退出。只取原任务及原文件，不发起任何后续动作。
@@ -647,10 +647,10 @@ class CompileTreeProbe(OfflineProbe):
                 print("编译树未决", *failure, file=sys.stderr, flush=True)
             raise
 
-    def run_tree(self, databases):
+    def run_tree(self, files, databases):
         self.revoked = self.reader_done = False
         self.trigger = self.reader = None
-        self.prepare()
+        self.prepare(files)
         if self.database_identity() != databases or file_sha256(self.source.parent / "stop-watch") != self.image:
             raise ValueError("编译树准备期间工件或原两库变更")
         self.control = self.cases.begin()
@@ -677,7 +677,7 @@ class CompileTreeProbe(OfflineProbe):
             if code != expected or rest or (self.front.poll() is not None) != (self.scenario == "tree_frontend"):
                 raise ValueError("原始退出、后继计数或前端状态异常")
             info, = json.loads(self.run("inspect", "--type", "container", self.cid))
-            check_metadata_container(info, self.cid, self.name, self.service, "exited", exit_code=expected)
+            check_probe_container(info, self.cid, self.name, self.service, "exited", exit_code=expected)
             if info["State"]["Pid"] != 0:
                 raise ValueError("退出后存在原 PID")
             clear = self.diagnostics(code)

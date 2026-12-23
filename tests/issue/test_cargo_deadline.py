@@ -9,7 +9,7 @@ from support._backend_checks import (
 
 def check_cargo_deadline():
     limits = (SECOND,) * 4
-    # IO-5 逐一使首停、动作和总时窗成为最早的截止，等于截止也必须拒绝。
+    # 逐一使首停、动作和总时窗成为最早的截止，等于截止也必须拒绝。
     for cutoff, window, earliest in ((30, 60, 11), (8, 60, 8), (30, 10, 7)):
         timing = dict(stopped=SECOND, cutoff=cutoff * SECOND, window=window * SECOND)
         edge = earliest * SECOND

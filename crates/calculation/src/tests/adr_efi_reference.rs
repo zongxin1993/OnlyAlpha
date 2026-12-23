@@ -6,6 +6,7 @@ use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
 
 use crate::factor_expr::{BoundFactorAsset, DagState, FactorAsset, FactorExpr};
+use crate::talib_case_support::check_description;
 
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/adr-efi/cases.tsv");
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/adr-efi/outputs.tsv");
@@ -32,13 +33,7 @@ fn bind(
         _ => panic!("unknown factor {name}"),
     };
     let asset = FactorAsset::from_json(&file, source)?;
-    assert!(
-        asset
-            .description()
-            .unwrap()
-            .chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-    );
+    check_description(source, asset.description().unwrap());
     let mut request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name);
     if let Some(period) = period {
         request.parameters.insert("period".into(), period);

@@ -25,8 +25,7 @@ mod moving_average_strategy;
 mod simulation;
 
 const PROBE_SIZE: usize = 2_281_870;
-const PROBE_SHA256: &str =
-    "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058";
+const PROBE_SHA256: &str = "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058";
 const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
 
 fn current_image() -> &'static str {
@@ -58,17 +57,11 @@ fn registry_for_executable(image: &str) -> Result<&'static NativeInstrumentRegis
 }
 
 pub(super) fn probe_directory() -> PathBuf {
-    #[cfg(target_os = "linux")]
-    return PathBuf::from("/artifacts");
+    let path = crate::spot_probe_path();
+    let directory = path.parent().unwrap();
     #[cfg(target_os = "macos")]
-    {
-        let path = PathBuf::from(crate::required("ONLYALPHA_BACKTEST_MARKET_WASM"));
-        assert_eq!(path, path.canonicalize().unwrap());
-        assert_eq!(path.file_name().unwrap(), "spot-probe.wasm");
-        let directory = path.parent().unwrap();
-        assert!(directory.metadata().unwrap().permissions().readonly());
-        directory.to_owned()
-    }
+    assert!(directory.metadata().unwrap().permissions().readonly());
+    directory.to_owned()
 }
 
 pub(super) struct Fixture {

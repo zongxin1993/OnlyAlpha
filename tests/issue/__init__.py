@@ -14,8 +14,9 @@ def list_cases():
 --preflight  核对隔离库、权限和连接故障，需要独立预检配置
 --area backtest-input  官方行情缺失、错源或内容不符时拒绝，需要 Linux 和冻结原件
 --area worker-local  无库调度、子进程回收及末帧核验，按组提供输入
-  W33-CANCEL-JOIN  退出后取消曾被误隔离，正常汇合后只允许取消收尾
+  退出后取消曾被误隔离，正常汇合后只允许取消收尾
   --case supervision::exit_waits_for_verifier
+  --case attempt::lease_expiry_requires_the_same_attempt_and_database_deadline  无库核对原尝试与租约期限
 --area storage-admission  丢失提交回执后查回原命令，禁止重复受理，需要 V2
   --case storage_admission_recovers_original_receipt_after_lost_commit_reply
   --case storage_backtest_executes_original_sources_consistently  独立 V2 诊断空间，五种来源分别首次执行
@@ -89,17 +90,11 @@ def main() -> int:
         if args.area == "spot-dependencies":
             parser.error("回测依赖图核验需要 --linux")
         if args.area == "backtest-input":
-            parser.error("完整回测输入验收需要 --linux，Mac 快测可选 unit_tests.py --backtest-input")
+            parser.error("完整回测输入验收需要 --linux，局部快测可选 unit_tests.py --backtest-input")
         if args.area == "worker-local":
-            if sys.platform != "darwin":
-                parser.error("Linux Worker 验证须指定 --linux")
-            if selected is None or not selected <= f.CONTROL_CASES | f.PRIVATE_PROBES | {f.PROBE}:
-                parser.error("Mac Worker 快测须明确选择 control、lifecycle、terminal、probe 或其中一个用例")
             return f.run_worker_local(selected)
         if args.area == "cli":
-            f.check_local_inputs()
-            if sys.platform != "darwin":
-                parser.error("正式 CLI 验证需要 --linux")
+            f.check_local_inputs(required=True)
             with f.backend_output():
                 return f.HostTarget("cli", f.PORTABLE_CLI_CASES, local=True).run(
                     f.test_environment(), selected=f.PORTABLE_CLI_CASES)

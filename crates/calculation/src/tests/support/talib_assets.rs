@@ -1,5 +1,6 @@
 use crate::factor_expr::{BoundFactorAsset, BoundFactorGroup, FactorAsset, FactorGroup};
 use crate::factor_expr::{FactorBindingRequest, FactorParameter};
+use crate::talib_case_support::{check_description, check_member_descriptions};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STANDALONE: [(&str, &str); 12] = [
@@ -75,13 +76,7 @@ pub(super) fn asset(name: &str) -> FactorAsset {
         .find(|(basename, _)| *basename == file)
         .unwrap();
     let asset = FactorAsset::from_json(&file, source).unwrap();
-    assert!(
-        asset
-            .description()
-            .unwrap()
-            .chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-    );
+    check_description(source, asset.description().unwrap());
     asset
 }
 
@@ -131,9 +126,11 @@ pub(super) fn bind_standalone(
 pub(super) fn bind_bbands(
     params: BTreeMap<String, FactorParameter>,
 ) -> crate::Result<BoundFactorGroup> {
-    bbands().bind_with_dependencies(
+    let group = bbands().bind_with_dependencies(
         &bbands_request().with_parameters(params),
         &bbands_dependencies(),
         Some(&BTreeSet::from(["close".to_owned()])),
-    )
+    )?;
+    check_member_descriptions(&group, &MEMBERS);
+    Ok(group)
 }

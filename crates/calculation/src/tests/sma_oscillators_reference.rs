@@ -7,6 +7,7 @@ use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
 use serde_json::{Value, json};
 
 use crate::factor_expr::{BoundFactorAsset, DagState, FactorAsset, FactorExpr};
+use crate::talib_case_support::check_description;
 
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/sma-oscillators/cases.tsv");
 const OUTPUTS: &str =
@@ -51,14 +52,9 @@ fn bind_asset(
     dependencies: &[(&str, &str)],
     allowed: &[&str],
 ) -> crate::Result<BoundFactorAsset> {
-    let asset = FactorAsset::from_json(&format!("{name}.json"), source(name))?;
-    assert!(
-        asset
-            .description()
-            .unwrap()
-            .chars()
-            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-    );
+    let document = source(name);
+    let asset = FactorAsset::from_json(&format!("{name}.json"), document)?;
+    check_description(document, asset.description().unwrap());
     let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", name)
         .with_parameters(params);
     asset.bind_with_allowed_fields(

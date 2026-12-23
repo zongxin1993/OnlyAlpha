@@ -13,7 +13,7 @@ from unittest.mock import patch
 from .offline import reject
 from support import _backend_checks as backend
 from support.libraries import (
-    WASM_ENTRIES, check_component, library_batches, library_requirements, library_selection,
+    WASM_ENTRIES, check_component, check_components, library_batches, library_requirements, library_selection,
     trading_cases,
 )
 
@@ -45,9 +45,13 @@ def check_cargo_library_selection():
     kernel = {name: root / "crates" / name.removeprefix("onlyalpha-") for name in trading_cases("all")}
     required = library_requirements(kernel, root, empty, full=False)
     reject("缺少登记", library_requirements, kernel, root, required.keys() - {runtime}, full=True)
-    if len(WASM_ENTRIES) != 14 or required.keys() & WASM_ENTRIES.keys():
+    if required.keys() & WASM_ENTRIES.keys():
         raise ValueError("组件登记或单测范围错误")
-    check_component(package, root)
+    with patch.dict(WASM_ENTRIES, {component: directory.relative_to(root)}, clear=True):
+        check_components({component: package}, root)
+        reject("缺失", check_components, {}, root)
+        reject("未登记", check_components, {"other": dict(package, name="other")}, root)
+        reject("未登记", check_components, {component: package, "extra": dict(package, name="extra")}, root)
     reject("必需集合为空", library_selection, runtime, empty, empty, {})
     reject("缺少必需", library_selection, runtime, empty, empty, {runtime: sample})
     reject("被忽略", library_selection, runtime, sample, sample, {})

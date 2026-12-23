@@ -30,7 +30,7 @@ def check_cargo_fault_trace():
                        watch, reader, ("control", "observe", "tail", "out", "err", "write"), host, vm,
                        LINUX_CHECKS["build"], 1, (0, 41), ((0, 10, 17),))
 
-    # PI-2 至 PI-4 先区分未调用、调用边界缺失和确已进入。返回状态不得代替原 wait。
+    # 先区分未调用、调用边界缺失和确已进入。返回状态不得代替原 wait。
     def stop_cases(scope):
         handle = CargoHandle(scope, watch, original, 9, ("cloexec", "exclusive", "waitable"))
         request = CargoRequest(handle, "SIGINT", 0, scope.locks, reader)
@@ -124,7 +124,7 @@ def check_cargo_fault_trace():
     for command in (CARGO_REFERENCE, LINUX_CHECKS["build"]):
         stop_cases(replace(scope, argv=command))
     reject("原构建组", check_cargo_group, replace(original, image="other"), (replace(original, image="other"),))
-    # PI-5、PI-6 完整证据包含原父回收，最后一条不能从两路接收数量倒推。
+    # 完整证据包含原父回收，最后一条不能从两路接收数量倒推。
     births = ((1, 11, "born", original, watch), (2, 12, "born", child, original),
               (3, 13, "exit", child, 0), (4, 14, "reap", child, original),
               (5, 15, "exit", original, 0), (6, 16, "reap", original, watch))
@@ -333,7 +333,7 @@ def check_cargo_fault_trace():
     files = tuple((k, "f/" + k, 10, "a" * 64, 0o644) for k in ("local", "index", "archive", "expanded"))
     base_inputs = CargoInputs("a" * 32, "b" * 64, "c" * 64, "d" * 64, ("/example", (3, 11, 0), "e" * 64),
                               CARGO_REFERENCE, LINUX_IMAGE, LINUX_TOOLCHAIN, "cold", "warm", files, None, 1)
-    # PI-1 两份独立声明只描述合成输入。原件摘要、库摘要和归档校验和分开。
+    # 两份独立声明只描述合成输入。原件摘要、库摘要和归档校验和分开。
     import tomllib
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
     versions = {"rustix": "1.1.5", "bitflags": "2.13.2", "linux-raw-sys": "0.12.1"}
@@ -492,7 +492,7 @@ def check_cargo_fault_trace():
                     ("撤销", dict(closure=replace(closure, stopped=accepted))),
                     ("原退出", dict(closure=replace(closure, terminal=terminal[:-1])))):
                 reject(reason, verify_cargo_trace, **{**args, **changes})
-            # PI-6 两路共漏、末条丢失、跨域换钟和交接空洞均独立拒绝。
+            # 两路共漏、末条丢失、跨域换钟和交接空洞均独立拒绝。
             for why, evidence in (
                     ("权限", replace(retained, access=(*rights, ("uid:65534", "tail", ("write",))))),
                     ("权限", replace(retained, access=(rights[0], (reader, "observe", ("signal",)), rights[2]))),
@@ -555,7 +555,7 @@ def check_cargo_fault_trace():
                                (vm, compile_at, "compile", None)))
             return events
 
-        # IO-3 原 pidfd 首次可读在前，原 wait 在后。通知宿主不等待确认。
+        # 原 pidfd 首次可读在前，原 wait 在后。通知宿主不等待确认。
         if case == 7:
             reject("例号", verify_cargo_trace, **args)
             linker = CargoProcess(13, 12, 11, 13, 65534, "ld", "test", (1, 13))
@@ -685,7 +685,7 @@ def check_cargo_fault_trace():
                     ("达到截止，原首因 exit-before-wait", dict(finished=left[-1].written + 10 * SECOND))):
                 reject(why, verify_cargo_fault, **dict(fault, **changed))
 
-            # IO-4 共用同一份未改的 7A。只移动或替换后代收尾，重算每份副本的序号和字节范围。
+            # 共用同一份未改的 7A。只移动或替换后代收尾，重算每份副本的序号和字节范围。
             late_exit = (vs + 3, "exit", child, 0)
             later_write = (vs - 1, "write", linker, "target")
             adoption = (vs - 1, "adopt", child, (group_scope.namespace, 1))
@@ -774,7 +774,7 @@ def check_cargo_fault_trace():
                                 ((child,), (), extra), None)
             continue
 
-        # PI-3、PI-8 不给故障轨迹填候选、E、R 或接纳。分别模拟原父回收、零退出及 P 未消费。
+        # 不给故障轨迹填候选、E、R 或接纳。分别模拟原父回收、零退出及 P 未消费。
         for empty, status in (((True, None),) if case == 2 else ((False, -2), (False, 0))):
             n = 1 if empty else 5
             left, right = local[:2 if empty else n], remote[:n]
