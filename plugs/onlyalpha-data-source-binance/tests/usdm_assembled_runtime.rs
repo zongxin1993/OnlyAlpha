@@ -419,7 +419,8 @@ impl Run {
                 "REJECTED" => "TERMINAL",
                 other => panic!("unexpected {other}"),
             };
-            let proof = json!({"id":fact.identity(),"fingerprint":fact.fingerprint(),"record":body});
+            let proof =
+                json!({"id":fact.identity(),"fingerprint":fact.fingerprint(),"record":body});
             let input = self.input(
                 ms,
                 op,
@@ -690,11 +691,20 @@ fn conflicting_unavailable_and_foreign_funding_leave_the_recomputed_prefix_intac
             "funding_time" => fact[key] = json!("2026-09-01T07:59:00Z"),
             _ => fact[key] = json!("foreign"),
         }
-        assert!(run.accept(&input).is_err(), "{key}");
-        assert_eq!(
-            run.session.state().unwrap_err().0,
-            "MEMORY_SESSION_FAILED"
-        );
+        let error = run.accept(&input).unwrap_err();
+        if key == "account" {
+            assert_eq!(error.0, "EXECUTION_CONTEXT");
+            assert_eq!(run.session.state().unwrap_err().0, "MEMORY_SESSION_FAILED");
+        } else {
+            // 原件核验在经济状态推进前拒绝，原会话仍能读取完整前缀。
+            let expected = match key {
+                "mark_fact_id" => "EXECUTION_FUNDING_MARK_MISSING",
+                _ => "EXECUTION_SOURCE_ORIGINAL",
+            };
+            assert_eq!(error.0, expected, "{key}");
+            assert_eq!(run.state(), prior, "{key}");
+        }
+        assert_eq!(records(&run), prior_records, "{key}");
         run = run.recompute();
         assert_eq!(run.state(), prior);
         assert_eq!(records(&run), prior_records);
@@ -731,17 +741,20 @@ fn conflicting_unavailable_and_foreign_funding_leave_the_recomputed_prefix_intac
     // 合法的另一份来源行可以重算摘要，但不能替换已冻结的切片。
     let instrument = INSTRUMENT.parse().unwrap();
     let raw = br#"{"symbol":"BTCUSDT","fundingTime":1788249600000,"markPrice":"60000.00","fundingRate":"0.0001","extra":1e-7}"#;
-    let row = usdm_facts::source_cut_row(
-        raw,
-        None,
-        &usdm_facts::Context {
-            instrument_id: &instrument,
-            data_version: VERSION,
-            source_sequence: 5,
-            received_at: "2026-09-01T08:00:00Z".parse().unwrap(),
-        },
-    )
-    .unwrap();
+    let funding_row = |source_sequence| {
+        usdm_facts::source_cut_row(
+            raw,
+            None,
+            &usdm_facts::Context {
+                instrument_id: &instrument,
+                data_version: VERSION,
+                source_sequence,
+                received_at: "2026-09-01T08:00:00Z".parse().unwrap(),
+            },
+        )
+        .unwrap()
+    };
+    let row = funding_row(5);
     assert_eq!(row["facts"][1]["fact_id"], f["fact_id"]);
     assert_ne!(
         row["facts"][1]["source_record_hash"],
@@ -761,7 +774,7 @@ fn conflicting_unavailable_and_foreign_funding_leave_the_recomputed_prefix_intac
         .as_array()
         .unwrap()
         .clone();
-    *rows.last_mut().unwrap() = row.clone();
+    *rows.last_mut().unwrap() = row;
     let bytes = serde_json::to_vec(&rows).unwrap();
     let sha256 = onlyalpha_market_crypto::reference::raw_sha256(&bytes);
     run.cut = MarketSourceCut::read(&bytes, &sha256).unwrap();
@@ -770,16 +783,11 @@ fn conflicting_unavailable_and_foreign_funding_leave_the_recomputed_prefix_intac
     assert_eq!(run.state(), prior);
     assert_eq!(records(&run), prior_records);
 
-    // 同一切片中的两条原始行各有合法事实，但它们不属于同一个来源配对。
+    // 两条原始行各自保留完整的标记价格和费率，只在提交时跨行错配。
     let mut cfg = run.cfg.clone();
     let rows = cfg["perpetual"]["source_rows"].as_array_mut().unwrap();
-    rows.last_mut().unwrap()["facts"]
-        .as_array_mut()
-        .unwrap()
-        .truncate(1);
-    let mut rate_row = row;
-    rate_row["facts"].as_array_mut().unwrap().remove(0);
-    let foreign_rate = rate_row["facts"][0].clone();
+    let rate_row = funding_row(7);
+    let foreign_rate = rate_row["facts"][1].clone();
     rows.push(rate_row);
     let bytes = serde_json::to_vec(rows).unwrap();
     cfg["perpetual"]["source_cut_sha256"] =
@@ -790,6 +798,7 @@ fn conflicting_unavailable_and_foreign_funding_leave_the_recomputed_prefix_intac
     let (mixed_mark, _) = fills(&mut mixed, "0.002");
     assert!(mixed.cut.contains(&mixed_mark));
     assert!(mixed.cut.contains(&foreign_rate));
+    assert!(!mixed.cut.contains_same_row(&mixed_mark, &foreign_rate));
     let wrong_pair = mixed.input(
         BOUNDARY + 1,
         "FUNDING",
@@ -804,26 +813,20 @@ fn conflicting_unavailable_and_foreign_funding_leave_the_recomputed_prefix_intac
     run = run.recompute();
     let after = run.state();
     let after_records = records(&run);
-    let mut other = original.clone();
-    other["payload"]["fact"]["rate"] = json!("0.0002");
-    assert!(run.accept(&other).is_err());
-    assert_eq!(
-        run.session.state().unwrap_err().0,
-        "MEMORY_SESSION_FAILED"
-    );
-    run = run.recompute();
-    assert_eq!(records(&run), after_records);
-    let mut other = f.clone();
-    other["rate"] = json!("0.0002");
-    let other = run.input(BOUNDARY + 1, "FUNDING", funding_payload(&m, &other));
-    assert!(run.accept(&other).is_err());
-    assert_eq!(
-        run.session.state().unwrap_err().0,
-        "MEMORY_SESSION_FAILED"
-    );
-    run = run.recompute();
-    assert_eq!(records(&run), after_records);
-    assert_eq!(run.state(), after);
+    // 重放原输入和提交新输入都不能用改写的费率覆盖已入账事实。
+    let next = run.input(BOUNDARY + 1, "FUNDING", funding_payload(&m, &f));
+    for mut other in [original, next] {
+        other["payload"]["fact"]["rate"] = json!("0.0002");
+        assert_eq!(
+            run.accept(&other).unwrap_err().0,
+            "EXECUTION_SOURCE_ORIGINAL"
+        );
+        assert_eq!(run.state(), after);
+        assert_eq!(records(&run), after_records);
+        run = run.recompute();
+        assert_eq!(run.state(), after);
+        assert_eq!(records(&run), after_records);
+    }
 }
 
 #[test]
@@ -1033,10 +1036,7 @@ fn original_broker_facts_must_match_the_recorded_observation() {
         run.accept(&input).unwrap_err().0,
         "EXECUTION_BROKER_ORIGINAL_CONFLICT"
     );
-    assert_eq!(
-        run.session.state().unwrap_err().0,
-        "MEMORY_SESSION_FAILED"
-    );
+    assert_eq!(run.session.state().unwrap_err().0, "MEMORY_SESSION_FAILED");
     let mut restored = run.recompute();
     assert_eq!(records(&restored), ready);
     assert_eq!(restored.state(), before);

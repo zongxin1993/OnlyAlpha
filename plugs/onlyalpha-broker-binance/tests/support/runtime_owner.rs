@@ -196,6 +196,10 @@ fn start_record(p: &LiveInputStart) -> Value {
     json!({"binding":p.binding,"stream":p.source.stream(),"sequence":p.source.sequence(),"input":p.source.input(),"previous":checkpoint(&p.previous),"facts":fact_cut(&p.facts_before)})
 }
 fn parse_start(v: &Value) -> Result<LiveInputStart> {
+    // 此夹具只驱动单标的现货订单，不接受组合策略的输入证据。
+    if !v["portfolio"].is_null() {
+        return Err(fail("INPUT_START_CONFLICT"));
+    }
     Ok(LiveInputStart {
         binding: string(&v["binding"])?.into(),
         source: MarketSourcePosition::new(
@@ -205,6 +209,7 @@ fn parse_start(v: &Value) -> Result<LiveInputStart> {
         )?,
         previous: parse_checkpoint(&v["previous"])?,
         facts_before: parse_cut(&v["facts"])?,
+        portfolio: None,
     })
 }
 pub struct FileOwner {
@@ -688,7 +693,10 @@ impl DurableEconomicOwner for FileOwner {
         }))
     }
     fn begin_live_input(&mut self, start: &LiveInputStart) -> Result<()> {
-        if self.opened.is_some() || self.confirmed_fact_position()? != start.facts_before {
+        if start.portfolio.is_some()
+            || self.opened.is_some()
+            || self.confirmed_fact_position()? != start.facts_before
+        {
             return Err(fail("INPUT_START_CONFLICT"));
         }
         let mut data = self.db.read()?;

@@ -66,7 +66,7 @@ Spot 正式 Bar 流在单一操作中串行读取行情、确认原件并交付 
 
 [USD-M 组装测试](tests/usdm_assembled_runtime.rs) 使用原生 Crypto 规则、Virtual Broker 场所调度与内存 Runtime 会话。测试的开发依赖包括 onlyalpha-broker、onlyalpha-broker-virtual、onlyalpha-runtime。Virtual Broker 按自身报价资金容量决定接单与排程；资金 100000 时原订单条件成立，资金 20 时场所会因 120 名义拒单。Runtime 独立验证初始保证金 12，依据真实终态释放原预留。永续权益与 Funding 由 Runtime 会话按真实经济输入解算。
 
-仓库单测入口为 `python3 scripts/unit_tests.py`。获准执行组件专项时，以 `ONLYALPHA_WASM_CORE_DIR` 指定本次构建的 core Wasm 目录，运行 `cargo test -p onlyalpha-data-source-binance --test wasm_artifacts`。独立期望值位于 [`tests/canonical_facts.rs`](tests/canonical_facts.rs)，USD-M 分页、拒绝及原件读回见[受控 TLS 专项](tests/support/wasm_history.rs)，Bar 断线恢复、逐笔补齐及原始帧故障分别见 [Bar 专项](tests/support/wasm_bars.rs)、[逐笔专项](tests/support/wasm_trade_gap.rs) 和[逐帧证据专项](tests/support/wasm_spot_facts.rs)。测试使用受控输入，不能替代真实 Binance/Testnet 专项或正式应用权限验收。
+本插件的[离线功能测试](../../docs/plugin_testing.md)使用 `python3 scripts/plug_tests.py --package onlyalpha-data-source-binance`。获准执行组件专项时，以 `ONLYALPHA_WASM_CORE_DIR` 指定本次构建的 core Wasm 目录，运行 `python3 scripts/plug_tests.py --package onlyalpha-data-source-binance --test wasm_artifacts`。独立期望值位于 [`tests/canonical_facts.rs`](tests/canonical_facts.rs)，USD-M 分页、拒绝及原件读回见[受控 TLS 专项](tests/support/wasm_history.rs)，Bar 断线恢复、逐笔补齐及原始帧故障分别见 [Bar 专项](tests/support/wasm_bars.rs)、[逐笔专项](tests/support/wasm_trade_gap.rs) 和[逐帧证据专项](tests/support/wasm_spot_facts.rs)。测试使用受控输入，不能替代真实 Binance/Testnet 专项或正式应用权限验收。
 
 协议参考：[Spot Market](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market)、[USD-M Market Data](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)。市场规则、账户模式和费用的解释归 Crypto/Broker 对应边界。
 

@@ -197,7 +197,7 @@ let slice = report.slice_view(0, 0)?;
 
 `EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
-**内存会话**由 [`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供。装配时按对应路径校验组件和运行绑定。绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前组件状态，按输入身份核对重复和冲突。事件须按序 `acknowledge`，未排空、执行失败或未满足经济结束条件均不能 `finish`。普通资金和风控拒绝保留未变化的经济状态，其他异常使会话失效。
+**内存会话**由 [`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供。装配时按对应路径校验组件和运行绑定。绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前组件状态，按输入身份核对重复和冲突。事件须按序 `acknowledge`，未排空、执行失败或未满足经济结束条件均不能 `finish`。普通资金和风控拒绝保留原经济状态。`Session::apply_original` 在推进前核验 MARK、INDEX 和 FUNDING 的原件，证据缺失或错配时拒绝输入，已确认的状态和事实仍可读取。通过原件核验后，账户上下文错绑等执行错误会使会话失效。
 
 **组合交易（[portfolio](src/trading/portfolio.rs)）** 通过 `PortfolioCallback` 将冻结标的池、交易日历、策略和因子接入 `backtest_with_ports`、`sim` 和 `live`。每个调仓事件调用一次组合策略，提供当期有资格的候选、全量当前持仓和未终结订单。退出成员通过持仓或订单继续留存。`EconomicOwner` 在策略读取账簿前确认该拍估值，再执行账户和风控准入。估值端口可以显式确认本拍无需更新，缺少确认时跳过策略决策。`Session::portfolio_book` 读取有限现金会话的账簿，`apply_cash_venue` 按原 Broker 日志应用接受、部分成交和终结回报，`cash_cancel_command` 从已应用的撤单请求生成有限场所命令。[执行端口](src/trading/execution.rs)
 
@@ -225,7 +225,7 @@ let slice = report.slice_view(0, 0)?;
 - **检查点（`checkpoint`／`restore_checkpoint`）**：只保存恢复内核所需的最小状态——标的集合、最后事件时间、事件数与每个因子的名字、表达式指纹、内核布局和算子状态。恢复时先核对版本、数量、标的、时间与行情计数的组合，再在临时副本中恢复各因子，校验绑定、布局及各自的步数。整份检查点通过后才一起替换因子状态与最后行情时间。任一校验或恢复失败，调用前的引擎状态完整保留。账户与外部成交事实的恢复和对账由执行端口的持久化事实负责，不进入内核检查点。恢复因子检查点也无法解除当前引擎的提交故障。
 - [**因子组检查点**](src/trading/checkpoint.rs)：`group_checkpoint()` 返回含组指纹的检查点记录及整批记录的 SHA-256 摘要，`checkpoint_position()` 返回已处理的行情截面数及最后一根行情的精确时间。引擎恢复接口要求宿主独立提供冻结组绑定、精确位置和可信的原始摘要，校验通过后一次性安装整批因子状态。普通 `restore_checkpoint` 遇到组绑定引擎或带组指纹的记录时返回 `TRADING_CHECKPOINT_GROUP_EVIDENCE_REQUIRED`。
 - [**任务恢复**](src/trading/task.rs)：SIM／LIVE 的宿主在对齐事件源和执行端口后，可用 `TradingTask::restore_group_checkpoint` 恢复因子状态。有限回测任务通过原冻结输入从头重放，调用此恢复入口会返回 `TRADING_CHECKPOINT_FINITE_REPLAY_REQUIRED`。[恢复契约](../../docs/execution_runtime_recovery.md)
-- **有限作业会话（`Session`）**：纯内存运行，不写文件或 SQLite。事件须按序 `acknowledge`，任意异常使会话进入失效状态并拒绝继续推进。
+- **有限作业会话（`Session`）**：纯内存运行，不写文件或 SQLite。事件须按序 `acknowledge`。按上述内存会话规则区分可恢复的拒绝和使会话失效的执行错误。失效后拒绝继续推进。
 - **持续交易持久端口（`durability`）**：由后端 PostgreSQL 适配实现，维护原绑定、前驱与 committed-unready 投影边界；恢复失败或数据库不可用时拒绝新增风险，保留观察和恢复能力。
 
 ## 使用与验证

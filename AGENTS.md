@@ -19,7 +19,7 @@
 1. **开发基线。** 本次开发先获取远端 `master` 的最新提交，以该提交为开发基线。 同一任务沿用已核实的工作树基线，局部修改和复验不重复同步。
 2. **开发环境。** 按目标平台运行 Rust 二进制和 WASM 插件。当前 3.2 工件和 3.3 Worker 正式目标为 Linux ARM64，直接运行或由开发机现有 Docker 提供 Linux。Mac 可做无凭据快测与编排，不要求 Mac 签名、SDK 或父约束专项。
 3. **数据库。** 开发需要数据库时，连接现有 Mac Docker 环境中的数据库服务；切换开发主机不迁移或重建该服务。Rust 库单元测试不连接数据库。
-4. **测试范围。** 库单元测试继续使用 `python3 scripts/unit_tests.py`，只运行 `crates/` 下 Rust 库的 Cargo `--lib` 目标。按第 4 节区分每轮验证和显式专项。Backend 一期保留第 4.1 节列出的功能测试及 Cargo 构建、workspace 元数据和差异检查。Rust 库集成测试、Web 整体验证、跨平台复跑等仍须负责人明确授权。
+4. **测试范围。** 库单元测试继续使用 `python3 scripts/unit_tests.py`，只运行 `crates/` 下 Rust 库的 Cargo `--lib` 目标。各插件自身的功能测试通过 `python3 scripts/plug_tests.py` 按需运行。按第 4 节区分每轮验证和显式专项。Backend 一期保留第 4.1 节列出的功能测试及 Cargo 构建、workspace 元数据和差异检查。Rust 库集成测试、Web 整体验证、跨平台复跑等仍须负责人明确授权。
 5. **新增脚本。** 只有负责人明确要求时，才可在工程中新增 Python、Shell 或其他脚本。开发、验证和临时辅助工作均遵守此约束，优先使用已有入口和现成工具。
 6. **产品工程状态。** 本仓库面向后端研发。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI 和执行 Worker。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。新 Web 工程、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
 7. **基础组件开发范围。** 除非负责人另有明确指示，本阶段只实现和完善 `crates/` 中职责稳定的基础组件，按各组件的公开契约补齐功能，验证正常输入、边界条件和错误处理的正确性。因子研究统计模块负责按给定输入和统计计划输出客观、可核对的报告。参数搜索、调优实验编排和因子优选等研究决策由外层模块负责，本阶段暂缓开发。
@@ -110,15 +110,16 @@ Web 获准开发后，Codex 按以下分工执行。
 - **单元测试**仅指 `crates/` 下 Rust 库的模块自测，由 Cargo 原生测试机制运行。源码中的 `#[cfg(test)]` 模块可内联或挂载本库 `src/tests/` 内的测试文件；不通过 Web、API、外部网络或数据库。`scripts/unit_tests.py` 是仓库级唯一单元测试脚本，不增设其他语言或测试框架的单测入口。
 - **功能测试**验证通过被测对象公开边界可观察的行为，包括 Rust 库的 Cargo 集成测试和产品整体测试。回归、恢复、场景等描述验证目的，不是第三种测试。静态、构建和性能检查各自提供专项证据，不另立测试类别。
 
-五个 `scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。单测入口仅选择 `crates/` 下的 Rust 库。其余四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。每个用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
+`scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。`unit_tests.py` 只运行 `crates/` 下的库单测。`plug_tests.py` 只运行 `plugs/<插件>/tests/` 下各插件自身的 Cargo 功能测试。Backend 的四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
 
-仓库测试入口统一使用小写 `<职责>_tests.py`，按业务职责和调用边界选择，耗时不决定归属。保留上述两种测试定义。每轮开发验证和 CI 分别记录以下前三项，整轮只跑一次全库。后两项只在明确选择时执行。
+仓库测试入口统一使用小写 `<职责>_tests.py`，按业务职责和调用边界选择，耗时不决定归属。保留上述两种测试定义。每轮开发验证和 CI 分别记录以下前三项，整轮只跑一次全库。其余入口按需选择。
 
 | 脚本 | 验证范围 | 运行时机 |
 | --- | --- | --- |
 | `scripts/unit_tests.py` | Rust 库自身的计算、状态和错误，包括回测与 Research | 每轮全库 |
 | `scripts/api_tests.py` | 正式对外 HTTP 请求、响应、权限和 OpenAPI 契约 | 每轮单独调用 |
 | `scripts/mcp_tests.py` | 正式 MCP 会话、发现、授权和工具调用 | 每轮单独调用 |
+| `scripts/plug_tests.py` | [插件功能测试](docs/plugin_testing.md)，可按插件包、目标或用例筛选 | 插件变更时按需运行 |
 | `scripts/issue_tests.py` | 适用的开源 issue、项目缺陷、断线、恢复、接管和必要对照 | 按问题显式选择 |
 | `scripts/release_tests.py` | 发版、升级、迁移、版本兼容与明确拒绝 | 发版前显式指定关键点 |
 
@@ -150,6 +151,7 @@ Backend 3.3 在同一 Linux 目标上验证实际 Worker、双映像和计算子
 Backend 二进制正式验收使用 `--linux`，受测程序、发现与执行均在指定 Linux 目标上。`--linux-check` 限 `build`、`metadata`、`example` 三个固定检查。选择支持情况与实际验证均须另核，缺实现或缺证即停，禁止回退。局部调试按影响选择，Mac 快测不抵扣正式覆盖。
 
 - `python3 scripts/unit_tests.py` 运行 `crates/` 里的 Rust 库单元测试，仅选择 Cargo 的 `--lib` 测试目标。 日常可加 `--package <完整包名>`，再加 `--case <完整用例名>` 精确定位。
+- `python3 scripts/plug_tests.py --list` 列出插件和测试目标。无参数时运行离线目标，提供 `ONLYALPHA_WASM_CORE_DIR` 后一并验证实际工件。插件入口不运行回测输入综合验收或真实服务专项。
 - `cargo test -p <Cargo 包名> --test <目标名>` 定向运行不依赖外部服务的 Rust 库功能测试。包级 `cargo test -p <Cargo 包名>` 不是单元测试专用命令。
 - `cargo build --locked -p onlyalpha --bin OnlyAlpha` 构建本期实际执行目标。Cargo workspace 元数据检查根包归属及依赖方向。
 - `python3 scripts/issue_tests.py --area cli --linux` 运行本期 CLI 功能测试，检查实际二进制的帮助、版本和参数错误退出。

@@ -4,15 +4,16 @@
 
 ## 日常开发
 
-五个 `scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。单测入口仅选择 `crates/` 下的 Rust 库。其余四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。每个用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
+`scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。`unit_tests.py` 只运行 `crates/` 下的库单测。`plug_tests.py` 只运行 `plugs/<插件>/tests/` 下各插件自身的 Cargo 功能测试。Backend 的四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
 
-五个测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。每轮开发验证和 CI 独立调用前三项，分别报告结果，全库只执行一次。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
+仓库测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。每轮开发验证和 CI 独立调用前三项，分别报告结果，全库只执行一次。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
 
 | 命令 | 检查内容 | 运行时机 |
 | --- | --- | --- |
 | `python3 scripts/unit_tests.py` | `crates/` 库单测，含回测、Research 和行情计算 | 每轮 |
 | `python3 scripts/api_tests.py` | 正式 HTTP 路由、请求、状态码、权限、响应体与实际导出的 OpenAPI | 每轮 |
 | `python3 scripts/mcp_tests.py` | 正式 MCP 传输、会话、发现、授权、工具调用、返回与拒绝 | 每轮 |
+| `python3 scripts/plug_tests.py` | 各插件 `tests/` 下的[功能测试](plugin_testing.md)，可按包、目标或用例筛选 | 按需 |
 | `python3 scripts/issue_tests.py --list` | 只列出已知问题、故障恢复、必要对照和诊断选择 | 按问题显式选用 |
 | `python3 scripts/release_tests.py --list` | 只列出升级、迁移和兼容性关键点 | 发版前按[发行规则](release-versioning.md#发版检查)逐项指定 |
 
@@ -45,6 +46,7 @@
 ```bash
 python3 scripts/unit_tests.py --package onlyalpha-json
 python3 scripts/unit_tests.py --package onlyalpha-json --case strict_json_tests::rejects_decoded_duplicate_keys_at_every_depth
+python3 scripts/plug_tests.py --package onlyalpha-market-crypto --test spot_simulation
 python3 scripts/issue_tests.py --area cli
 python3 scripts/issue_tests.py --area worker-local --group control
 ```
@@ -262,7 +264,7 @@ Linux 库单测的准备时间包括冻结源码、校验并展开依赖。元�
 
 ## 功能测试与专项验证
 
-Rust 库的 Cargo 集成目标属于功能测试，性能基准归所属库的 `benches/`。Backend 一期第 2 步仅恢复 Binance 数据插件的 `backtest-input-evidence` 集成目标。
+Rust 库的 Cargo 集成目标属于功能测试，性能基准归所属库的 `benches/`。各插件自身的测试按[插件验证](plugin_testing.md)运行。Backend 一期第 2 步的回测输入综合验收只调用 Binance 数据插件的 `backtest-input-evidence` 集成目标。
 
 一期 Backend 功能测试放在根 `tests/`。按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 选择目标。正式功能命令均须加 `--linux`，以下其余场景仅列选择参数时同样适用。局部快测只核对显式选择的可移植用例，不抵扣正式工件、身份和进程监督检查。运行成品无需工具链或 Docker。若入口、工件或角色缺失，停在该步骤，不回退或计作通过。
 
