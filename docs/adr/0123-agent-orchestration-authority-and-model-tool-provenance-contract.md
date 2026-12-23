@@ -852,22 +852,7 @@ but an implementation that cannot express this least-privilege surface must fail
 
 ### Repository placement
 
-Future stable, market-agnostic Agent provenance values, verification protocols, and application-facing ports belong at the nearest
-accepted Core boundary, expected as:
-
-```text
-src/onlyalpha/research/agent/
-```
-
-The independently buildable, versioned, deployable high-change Orchestrator belongs at:
-
-```text
-packages/onlyalpha-agent-orchestrator/
-```
-
-Concrete model provider SDK integrations belong behind the Orchestrator's provider adapter boundary. They do not belong in stable Core
-and are not OnlyAlpha market/provider Plugins. If later split into independently deployable components, each must follow the component
-naming rule and a separately accepted boundary decision. No path is created by B3.4.0.
+Agent 作为研究客户端通过正式 API 使用获准的工具。模型服务商适配与会话记录由客户端管理。搜索预算、准入、权限、证据与恢复由后端按正式契约核验。模型服务商的 SDK 不进入交易内核，也不取得交易执行或实盘授权。见 [ADR 0150](0150-product-layout-and-programmable-quant-assets.md)。
 
 ### Stable workflow failure taxonomy
 

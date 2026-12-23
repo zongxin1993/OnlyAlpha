@@ -1,5 +1,5 @@
-# Account comparison data
+# 账户现金与收益参考数据
 
-Literal balances are independently specified from cash conservation. Native Account lifecycle tests apply each explicit reservation/fill and compare cash, remaining reservation, fees, realized PnL and equity against every expected row, including fresh restoration after each fill. The output checker uses the same literals without importing a Python Manager or Execution reducer. Common economics do not certify old reader parity, Runtime activation or deployment/history migration.
+[现金向量](cash-v1.jsonl)由现金守恒独立推导。[账户生命周期用例](../../crates/account/tests/lifecycle.rs)按预留和成交顺序核对现金、剩余预留、费用、已实现盈亏和权益，并检查每笔成交后重建账户的结果。返佣超过买入成本时保留负净费用，仍按成交消耗原预留。
 
-The rebate-exceeds-buy case retains an authoritative rebate greater than purchase cost and its negative net fee. The older Python direct AccountTradeCashFlow DTO could not represent that input; removing the old comparison path does not remove this case or weaken the native signed-fee contract.
+[收益向量](performance-v1.jsonl)给出初始与期末权益、盈亏、费用、外部现金流和收益率的预期，供[收益核算用例](../../crates/account/tests/performance.rs)读取。

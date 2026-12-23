@@ -1,59 +1,16 @@
-# OnlyAlpha Governance
+# 工程规范与宪章核验
 
-This directory defines how long-term product intent is protected from implementation drift.
+[项目宪章](../../PROJECT_CONSTITUTION.md)规定产品目标、权限与不可变约束。[工程指南](../../AGENTS.md#1-阅读顺序与规范冲突)规定阅读顺序和冲突处理。架构与公开契约、已接受的 ADR、路线图、任务约定依次受上位规范约束。源码和测试只能证明当前实现。
 
-## Authority order
+普通工程变更不得修改宪章或[固定指纹](PROJECT_CONSTITUTION.sha256)。任务与宪章冲突时停止受影响的工作，报告 `PLAN_CONFLICT` 和所需决定。只有仓库负责人在普通开发流程之外作出的明确治理决定才能改变宪章。Git 写权限和 [CODEOWNERS 归属](../../.github/CODEOWNERS)不授予修改宪章的权限。
 
-```text
-L0  PROJECT_CONSTITUTION.md
-    immutable product identity, boundaries and fundamental invariants
+## 提交前核验
 
-L1  Architecture / public Contracts
-    target technical structure derived from L0
+在仓库根目录对照本次开发基线分别检查文件内容和版本差异。以下命令适用于已获取远端主线的 Linux 环境。
 
-L2  Accepted ADRs
-    local design decisions; MUST remain subordinate to L0/L1
-
-L3  Roadmap / Work Program
-    sequencing and decomposition; cannot redefine product scope
-
-L4  Task Contract / Codex Prompt
-    current authorized implementation scope only
-
-L5  Source / Tests
-    authoritative evidence of what is implemented now
+```sh
+sha256sum -c docs/governance/PROJECT_CONSTITUTION.sha256
+git diff --exit-code origin/master -- PROJECT_CONSTITUTION.md docs/governance/PROJECT_CONSTITUTION.sha256
 ```
 
-Normative target truth and observational implementation truth are intentionally separate.
-
-Source and tests can prove that a capability is not implemented. They cannot prove that the capability is no longer a goal.
-
-## Mandatory agent behavior
-
-Before architecture analysis, planning, implementation, refactoring or audit, Codex/Agents MUST read `PROJECT_CONSTITUTION.md` and the root `AGENTS.md` before relying on ADRs, roadmaps, prompts or current implementation.
-
-If a task conflicts with the Constitution, the correct result is:
-
-```text
-PLAN_CONFLICT
-```
-
-The Agent must explain the conflict and stop implementation. It must not modify the Constitution, narrow the goal, or create an ADR that supersedes it.
-
-## Constitution immutability
-
-`PROJECT_CONSTITUTION.md` and its pinned SHA-256 fingerprint are protected governance artifacts.
-
-Normal engineering tasks MUST NOT modify either file. The repository governance workflow verifies both the fingerprint and ordinary-PR immutability.
-
-Repository administrators always retain physical Git authority. That administrative ability is not engineering authority: any founding-level constitutional change must be an explicit owner governance action outside ordinary implementation work.
-
-## ADR rule
-
-Codex may draft a proposed ADR when needed, but an ADR cannot override the Constitution. A local design decision that conflicts with the Constitution is invalid regardless of ADR status.
-
-Sequencing changes are not product-goal changes. Implementation difficulty is not evidence for reducing the target architecture.
-
-## Prompt rule
-
-Historical prompts are implementation artifacts, not product authority. A prompt may narrow a task's local modification scope, but it may not narrow the long-term product goal or reinterpret an invariant.
+第一项检查正文是否匹配固定指纹。第二项检查正文和指纹是否与开发基线一致，防止同时改动两份文件后仅凭摘要匹配放行。任一检查失败都须先核实差异，禁止通过重新生成指纹消除异常。

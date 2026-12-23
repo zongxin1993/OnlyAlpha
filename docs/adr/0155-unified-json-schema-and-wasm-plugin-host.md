@@ -31,6 +31,6 @@ JSON Schema 仅用于正式对外 JSON 接口的输入和输出，适用性由�
 
 本决定替代 ADR 0152 §2.5、阶段 4 以及 ADR 0153 中 L4 必须采用独立子进程/IPC 的承载安排；保留 L1 静态算子、L2 声明式因子、统一 Runtime、纯计算确定性及事实边界。对 I/O world 的白名单能力规则替代全插件一律零导入的表述，不放宽纯计算 world。
 
-接受目标架构不代表数据源/券商 WASM 已实现。具体 WIT、市场能力映射、I/O 准入、身份变化和恢复协议先按[设计](../superpowers/specs/2026-12-02-json-contracts-and-wasm-retirement-design.md)及[计划](../superpowers/plans/2026-12-02-json-contracts-and-wasm-retirement.md)定稿并审查，缺失时不删除有效消费者。前后端不因此恢复开发，现阶段测试入口不扩大。
+接受目标架构不代表数据源/券商 WASM 已实现。具体 WIT、市场能力映射、I/O 准入、身份变化和恢复协议先按[设计](../superpowers/specs/2026-12-02-json-contracts-and-wasm-retirement-design.md)定稿并审查，缺失时不删除有效消费者。产品接线和测试范围按实际任务授权确定。
 
 本 ADR 不覆盖已发行工件，不改变 Constitution，不以库单测代替实际 WASM 工件和完整插件链路证据。

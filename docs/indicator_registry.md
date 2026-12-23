@@ -17,8 +17,4 @@ prevent readiness. An optional dependency still blocks its required consumer; un
 degradation. Foreign/mixed-generation bindings, duplicate/missing dependencies, cycles and incomplete expectation context fail.
 A READY barrier is not Source/Generation admission, complete historical input proof, Research Evidence or execution permission.
 
-The worker Rust adapter consumes this state and owns a schema2 checkpoint bundle pairing native worker schema1 bytes and the
-Rust state record under one caller-expected SHA-256. Native algorithm output, cursor and local snapshot relations are validated;
-restore installs local state only after exact worker acknowledgment. A cancellation or poisoned process withdraws current
-snapshots as UNKNOWN, including before the next request. No old-envelope fallback, official checkpoint participant, durable store
-or Runtime activation is introduced. See the [state design](superpowers/specs/2026-10-18-rust-calculation-state-design.md).
+[Calculation](../crates/calculation/README.md) 提供状态和就绪检查。恢复时必须核对确切的冻结定义、当前输入位置和输出关系。持久化、来源和执行授权分别由所属组件证明。

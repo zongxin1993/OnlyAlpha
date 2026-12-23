@@ -5,12 +5,7 @@
 - Decision maker: repository owner, approving the chat/two-confirmation flow, candidate review and condition-grouped evidence ordering, then requesting documentation only.
 - Related: ADRs 0110, 0118, 0120, 0122, 0135, 0138, 0139, 0141, 0142, 0143, 0144.
 - Owning architecture: [Conversational Factor Research](../conversational-factor-research.md).
-- Construction order: [Repository work program](../repository-migration-work-program.md#conversational-factor-research-follow-up), [Agent work program](../agent_factor_mining_work_program.md#14-deliberate-sequencing).
-
-> **Partial supersession:** [ADR 0146](0146-independent-agent-product-and-python-langgraph.md) selects the independent
-> Python LangGraph Agent product, four main release lines and split frontend APIs. Earlier Agent-in-backend/Python-only-algorithms
-> placement statements below are historical decisions superseded only in that scope; canonical Rust business, semantic identity,
-> permission and Research/Evidence requirements remain. The new decision is documentation, not implementation evidence.
+- [研究客户端实施顺序](../agent_factor_mining_work_program.md#14-deliberate-sequencing)遵守 [ADR 0150](0150-product-layout-and-programmable-quant-assets.md) 的后端权限与正式 API 边界。
 
 ## Decision
 

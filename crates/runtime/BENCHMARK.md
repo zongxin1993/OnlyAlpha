@@ -16,7 +16,7 @@
 - `cargo bench --frozen --offline -p onlyalpha-runtime --bench retained`（`OA_BENCH_ROUNDS` 默认 3，`OA_BENCH_DIAGNOSTICS=off|detail`）。
 - `cargo bench --frozen --offline -p onlyalpha-runtime --bench recovery`。
 
-输入/元数据准备在计时外；各阶段含其内部复核，每轮核对完整结果摘要一致。原 SQLite 产物已退役，不再作为新基准的隐含输入，也不与旧 SQLite 样本直接比较声称优化。
+输入/元数据准备在计时外；各阶段含其内部复核，每轮核对完整结果摘要一致。
 
 ## 限制
 

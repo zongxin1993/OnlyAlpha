@@ -2,7 +2,7 @@
 
 This target architecture derives from the Constitution and [ADR 0143](adr/0143-product-names-display-versions-and-historical-labels.md).
 It governs Indicator, Factor, Strategy, workspace calculation, Research and Backtest presentation. It is not a claim that their
-Rust Product flows or metadata contracts are implemented. Construction follows the existing [migration work program](repository-migration-work-program.md).
+Rust Product flows or metadata contracts are implemented.
 
 ## Terms and identity boundaries
 

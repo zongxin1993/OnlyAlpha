@@ -5,50 +5,15 @@
 - Decision maker: repository owner through the A0 implementation authorization
 - Related: ADR 0072, 0089–0091, 0097–0098, 0101, 0103–0104, 0106–0107
 
-## Context
+## 从研究进入回测
 
-OnlyAlpha already owns durable Research Runs, immutable Research Evidence, verified Strategy Freeze and Revision authorities,
-an append-only Promotion ledger, and one internal Backtest Engine using the Trading Kernel.  The formal Product API ends after
-Research, however.  A Web, SDK or Agent would therefore have to import internal Python services to Freeze, Promote and Backtest.
-That violates the Product API and Agent boundaries even though the underlying semantic authorities already exist.
+Web 和 Agent 只通过获准的正式接口表达意图。后台按[产品传输契约](../architecture/product-transport-contracts.md)核对原主体、权限、命令类型、命令身份与意图。研究与实验回测不授予实盘权限。
 
-Freeze also crosses two persistence domains.  The immutable Strategy authority is filesystem-backed while Product Command
-receipts and operational projections are PostgreSQL-backed.  Treating publication and receipt insertion as one transaction would
-claim atomicity that does not exist.
-
-## Decision
-
-1. The v2 Product API is the only external Research-to-Backtest control surface.  Existing Research routes and operation IDs remain
-   backward compatible.  Strategy and Backtest routes are added to the same application and OpenAPI family.
-2. A client submits only Freeze intent: exact Research Run, Candidate, actor and comment.  The existing Strategy Freeze service
-   remains the sole Strategy Revision and Freeze authority.
-3. Freeze uses a typed PostgreSQL admission record keyed by the global Product Command ID and canonical intent fingerprint.  It is
-   persisted before immutable publication.  Retry or Kernel recovery re-executes the deterministic Freeze, verified-loads the one
-   authoritative outcome, then records the receipt/projection.  A command ID bound to another kind or intent fails closed.
-4. Promotion uses the existing append-only Promotion authority.  The A0 API admits only `RESEARCH -> BACKTEST`, requires a verified
-   Freeze relation reference, and atomically persists the Promotion record with its Product Command receipt.
-5. `OnlyBacktestSpecification` is a strict portable product-intent document.  It references one Strategy fingerprint, one immutable
-   Dataset economic-binding fingerprint, one resolved Market Product composition fingerprint, versioned Portfolio/Risk/Execution
-   profiles, exact initial capital/base currency, and deterministic runtime options.  It contains no Engine, worker, queue,
-   database, path, YAML or HTTP detail.
-6. Specification identity and Run identity are distinct.  Admission resolves and verifies the exact Strategy Revision, Promotion
-   stage, Dataset/economic facts, Market Product and profiles, producing a separate admission-resolution fingerprint.
-7. Backtest Run is the durable user execution intent.  Backtest Attempt is lease/fencing-governed worker ownership.  Worker loss
-   creates another Attempt for the same Run, never another Run.  PostgreSQL is their sole operational authority.
-8. HTTP admission returns after `QUEUED` and receipt commit.  HTTP transport never calls `OnlyEngine.run()`.
-9. The worker is the only Product adapter allowed to assemble the internal Engine.  It verified-loads and re-resolves admission,
-   then executes the same Trading Kernel used by other Trading Runtimes.  Cancellation is checked at deterministic ordered-fact
-   boundaries.
-10. The existing Backtest result and determinism fingerprints remain authoritative.  A Product Evidence manifest binds them to the
-    Run, specification, admission, Strategy Revision, Dataset/economic binding, Market Product, exact implementations and artifact
-    hashes.  Publication is content-addressed, staged, read-back verified and never overwrites corrupt content.
-11. The existing Dataset Snapshot identity is not forked.  `OnlyResearchDatasetEconomicBinding` is persisted as the immutable
-    Spot/Futures Backtest input closure.  Missing required Mark, Funding or Settlement evidence fails admission.
-12. The canonical v2 projection moves from `contracts/research-api/v2/openapi.json` to
-    `contracts/product-api/v2/openapi.json`.  Routes and DTOs remain the authoring authority; only one canonical projection is kept.
-13. Compose reuses the existing PostgreSQL 18.6 and ClickHouse deployment.  Deterministic acceptance uses frozen Binance-derived
-    datasets and an external HTTP-only client that neither installs nor imports `onlyalpha`.  Online Binance acquisition and
-    certification is a separate explicit lane.
+- 研究晋级须精确绑定相应的研究证据、候选、冻结的策略修订和晋级决定。不能由客户端生成正式冻结结果或自行赋予资格。
+- [手工策略回测](0148-manual-strategy-admission-for-experimental-backtest.md)按独立的验证、冻结、资格和准备流程进行，不要求虚构上游研究。
+- 回测定义绑定确切策略、行情和经济输入、市场规则、初始资金、币种、组合与风险策略和确定性运行选项。涉及标记价格、资金费或结算时必须有适用证据。路径、工作进程和请求连接不构成交易语义。
+- Run 代表持久受理的作业，Attempt 代表一次有租约和执行权的尝试。接管重新核对原始输入和工件，不新建 Run。执行由后端装配统一 Runtime，不在 HTTP 请求处理器内运行交易主循环。
+- 受理与发布分别取证。正式结果、必要成员、发布和终态按 [ADR 0151](0151-postgresql-business-publication-and-memory-work.md) 同事务提交。
 
 ## Failure and retry semantics
 
@@ -57,21 +22,4 @@ claim atomicity that does not exist.
 - A dangling, malformed or mismatched receipt/admission is corruption; it is never replaced silently.
 - Database failure before durable admission returns failure, never a provisional success.
 - A stale/fenced Attempt cannot finalize a Run or publish its Evidence reference.
-- If verified Evidence exists but the terminal PostgreSQL projection is absent, reconciliation may only project that verified truth
-  forward; PostgreSQL never repairs or overwrites immutable Evidence.
-
-## Consequences
-
-- Future Agent, Web and SDK clients can complete Research → Evidence → Freeze → Promotion → Backtest → Evidence using only HTTP.
-- Strategy, Dataset, Promotion, Trading Kernel and Backtest result identities remain unique.
-- A0 adds operational schema and worker complexity, but does not add a second Engine or provider-specific Core branch.
-- SIM, LIVE, Web Backtest UI, autonomous Agent implementation and LIVE authorization remain outside this decision.
-
-## Rejected alternatives
-
-- Client-authored Strategy Revision, Evidence or arbitrary implementation bindings.
-- Synchronous Backtest execution inside an HTTP request.
-- Backtest admission from mutable database queries, `latest` aliases or YAML paths.
-- A generic workflow engine or receipt lifecycle state machine.
-- A second Strategy, Dataset, result fingerprint, Backtest Engine or Binance-specific Kernel path.
-- Treating the filesystem and PostgreSQL as one atomic transaction.
+- COMMIT 结果未知时，按原命令、Run 和发布身份只读核查。未决状态不能改写成失败，也不能自动重新提交。

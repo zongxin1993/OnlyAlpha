@@ -1,12 +1,5 @@
-# Construction conformance inputs
+# 行情构建参考数据
 
-Records are hand-specified current recipe1, graph1, requirement1, resolution plan3, identity2 and compiled lane1 values.
-Expected fingerprints use standard SHA-256 of sorted compact UTF-8 JSON, independently of either implementation. Arithmetic
-outputs are literal OHLC/volume/count expectations. No production encoder or executor generates the expected results.
-Both Rust and Python consume these files through their real APIs. Operations use the explicit Shanghai calendar from the
-shared test fixture and explicit close-time logical init. Rust additionally restores into a fresh executor mid-window.
+[模型向量](models-v1.jsonl)给出 recipe1、graph1、requirement1、resolution plan3、identity2 和 compiled lane1 的独立记录。指纹以按键排序的紧凑 JSON 的 UTF-8 字节计算 SHA-256，开高低收、成交量及笔数由独立预期给出。
 
-Common valid behavior is a reference, not whole-module or checkpoint wire parity. Rust tests separately reject coercive
-owner aliases, duplicate checkpoint rows, unnormalized grid origins, late/duplicate source input and partial restore;
-Python audit found absent unregister mutation and duplicate checkpoint row collapse. Those defects are not Rust oracles.
-Rust component manager schema4 is not admitted to Python Runtime schema3 and grants no Source/Generation readiness.
+[操作向量](operations-v1.jsonl)使用受控的上海交易日历，以收盘时刻为逻辑初始化时间。[构建用例](../../crates/market-data-construction/tests/conformance.rs)还在窗口内用新执行器从检查点恢复，核对后续聚合。来源身份、重复输入及不完整恢复的拒绝条件须单独验证。

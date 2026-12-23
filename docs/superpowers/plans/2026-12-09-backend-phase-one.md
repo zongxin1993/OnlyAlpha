@@ -2,11 +2,9 @@
 
 ## 目标、基线与范围
 
-原五步顺序和同一完整 UTC 日的目标沿用。最终由根包 `onlyalpha` 的 `OnlyAlpha backtest` 经正式版本化 API 提交并读取回测统计。Binance BTCUSDT 现货与 USD-M 线性永续分别提交，按各自正式 Run 查询。HTTP/OpenAPI 和 MCP 共享授权、提交身份、应用用例和正式结果。
+一期分五步完成同一完整 UTC 日的研究和回测。最终由根包 `onlyalpha` 的 `OnlyAlpha backtest` 经正式版本化 API 提交并读取回测统计。Binance BTCUSDT 现货与 USD-M 线性永续分别提交，按各自正式 Run 查询。HTTP/OpenAPI 和 MCP 共享授权、提交身份、应用用例和正式结果。
 
-第 1 步以 `98f1b806` 起步。第 2 步继续使用基线为 `04dcddc1` 的现有隔离工作树，复用该树已实现的受控回放和验证原件。接续前核对远端 `master` 和当前树差异。需要接续新基线时保留现有改动和原件，重新绑定源码后复验。目标布局及验证范围随第 1 步治理改动生效。
-
-宪章影响为 NO。Backend 拥有应用调度、授权、持久化和生命周期，交易事件链复用 `OnlyAlphaRuntime`。`crates/` 拥有与市场无关的经济事实和统计口径，`plugs/` 拥有供应商协议和市场规则。旧 Python Backend、SDK 和 Gateway v1 继续退役。第 2 阶段使用已批准的官方离线分钟模型和既有 Binance 插件集成目标。历史高保真取证单独报告。Binance 回测的行情及历史验收只采用 Binance 官方端点、官方归档或 OnlyAlpha 直接采集的 Binance 原始报文。禁止接入同类第三方历史行情服务，规则覆盖实现、配置、夹具、测试和正式证据。独立前端、SIM、LIVE、自动寻优和共享依赖安全升级仍在一期范围外。
+宪章影响为 NO。Backend 拥有应用调度、授权、持久化和生命周期，交易事件链复用 `OnlyAlphaRuntime`。`crates/` 拥有与市场无关的经济事实和统计口径，`plugs/` 拥有供应商协议和市场规则。第 2 阶段使用已批准的官方离线分钟模型和既有 Binance 插件集成目标。历史高保真取证单独报告。Binance 回测的行情及历史验收只采用 Binance 官方端点、官方归档或 OnlyAlpha 直接采集的 Binance 原始报文。禁止接入同类第三方历史行情服务，规则覆盖实现、配置、夹具、测试和正式证据。独立前端、SIM、LIVE、自动寻优和共享依赖安全升级仍在一期范围外。
 
 ## 需求与验收对象
 
@@ -41,7 +39,7 @@
 ### 第 1 步｜工程规则、选型与 CLI 契约
 
 - 接续根包 `onlyalpha`、二进制 `OnlyAlpha`、相关 AGENTS、ADR 0141/0150/0152/0157 和目录约定。核对 workspace 依赖方向。沿用 Axum 与 Utoipa 的实际路由导出、tokio-postgres 与现行迁移、ClickHouse 的 reqwest、rmcp 类型化 Transport 和对外 JSON 的 `onlyalpha-json`。按原计划核对锁定版本、最小 feature、许可、维护、漏洞和工具链。超出已批范围的共享升级另行处理。
-- 用 `test/cli/` 启动 Cargo 构建的实际二进制。根帮助、版本和回测帮助退出 `0` 并写入 stdout，stderr 为空。无效参数、缺必填项和模式冲突退出 `2`，stdout 为空，stderr 给出用法提示。三种合法回测调用在服务接入前均退出 `1`，stdout 为空，stderr 给出尚未接入的诊断和对应提交 ID 或 Run ID。核对以上必需用例实际运行，缺用例或跳过不结算。第 1 步冻结 R1/R2 契约。接通正式调用和实际成功输出分别在第 4/5 步验证。
+- 用 [CLI 功能测试](../../../tests/issue/) 启动 Cargo 构建的实际二进制。根帮助、版本和回测帮助退出 `0` 并写入 stdout，stderr 为空。无效参数、缺必填项和模式冲突退出 `2`，stdout 为空，stderr 给出用法提示。三种合法回测调用在服务接入前均退出 `1`，stdout 为空，stderr 给出尚未接入的诊断和对应提交 ID 或 Run ID。核对以上必需用例实际运行，缺用例或跳过不结算。第 1 步冻结 R1/R2 契约。接通正式调用和实际成功输出分别在第 4/5 步验证。
 
 ### 第 2 步｜币安官方离线整日分钟回测
 
@@ -62,7 +60,7 @@
 - 将三条官方记录与上述名义槽显式一一绑定，沿既有 `FundingReplay` 校验有序、唯一、完整的应结算范围。相邻日记录仅用于核对边界，禁止按整点、近邻或容差改写经济时点。金额按官方同一原行的费率、结算 MARK 及原 `fundingTime` 推导，`1796140800007` 必须精确往返为 `16:00:00.007Z`。普通 MARK／INDEX 与结算 MARK 分开验证，结算 MARK 不回滚现时估值。
 - 日间规则、期初资金、手续费、步长、限额、合约乘数、保证金档以及资金费的资格和可见策略均作为明确标示的冻结模拟参数。整日正例以原 `fundingTime` 同时作为模型截点毫秒和模型可见时点。Broker 经济时钟必须严格越过完整截点毫秒，且此前应计入的 Broker 成交原件已观察及应用，才允许入账。入账时点单列。使用既有分钟 BAR 或确有序的 CLOCK，普通行情的可见标记及 `DRAIN` 不独立提供此证明。整日策略避开三个截点所在毫秒，逐一核对当时没有同毫秒成交。存在相同毫秒成交的顺序、未知顺序拒绝及恢复用另外的受控样本验证。
 - 整日经济金样均从 1,000 USDT 和空仓开始，冻结一份 `$close` 因子，在 `15:55Z` 和 `16:05Z` 的闭合回调分别产生买入／开多和卖出／减仓信号。现货数量为 `0.002 BTC`，永续等值数量为 `0.002`，合约乘数为 1。冻结两次限价 `61050.00`、`61060.00`，两份官方成交行情的合格柱均满足触价，于 `15:56Z` 和 `16:06Z` 闭合时形成成交。模拟现货手续费取零，永续 Taker 费率取 `0.0005`，费用以 USDT 计价。合约保证金按现有受控 NETTING/CROSS 规则冻结。永续账户在 `00:00`／`08:00` 为零仓，在 `16:00:00.007Z` 持仓非零，结算后平仓。以当日下一条分钟 BAR 推进，模型在 `00:01Z`、`08:01Z`、`16:01Z` 可分别核对三个应处理槽。独立预期为各两笔成交，前两槽零资金费，16:00 槽 `−0.01090040 USDT`。模型账本若仅保留非零流水，从完整已处理槽和零持仓证据核对零。以各自期末平仓为前提，独立手算的期末现金及权益为现货 `1000.02 USDT`、永续 `999.88698960 USDT`。保证金和最大回撤及其逐点来源在运行前从官方原列与冻结模型独立固定。
-- 归档适配和原始资金费配对在 Binance 数据插件，模拟市场规则在市场插件及现有类型化装配，市场交付在既有回放端口，匹配在模拟 Broker。资金费截点、经济事实和结果校验由 Domain、Runtime、Execution、Position、Account 及 Ledger 沿现行接口负责。生产装配缺口补在所属模块，Backend 负责产品装配、持久化和正式查询。根 `test/` 只校验实际 CLI、HTTP 或 MCP，插件目标只准备夹具、调公开接口和断言。第 2 步可在不接数据库的 Runtime 公开入口完成，第 5 步通过正式 Backend 运行同一冻结模型。 [官方解码](../../../plugs/onlyalpha-data-source-binance/src/usdm_funding_replay.rs) · [Runtime 资金费推进](../../../crates/runtime/src/trading/backtest/perpetual_reference.rs) · [结果冷读](../../../crates/execution/src/finite_result.rs)
+- 归档适配和原始资金费配对在 Binance 数据插件，模拟市场规则在市场插件及现有类型化装配，市场交付在既有回放端口，匹配在模拟 Broker。资金费截点、经济事实和结果校验由 Domain、Runtime、Execution、Position、Account 及 Ledger 沿现行接口负责。生产装配缺口补在所属模块，Backend 负责产品装配、持久化和正式查询。根 `tests/` 按职责验证实际 CLI、HTTP、MCP 及持久化和恢复，插件目标只准备夹具、调公开接口和断言。第 2 步可在不接数据库的 Runtime 公开入口完成，第 5 步通过正式 Backend 运行同一冻结模型。 [官方解码](../../../plugs/onlyalpha-data-source-binance/src/usdm_funding_replay.rs) · [Runtime 资金费推进](../../../crates/runtime/src/trading/backtest/perpetual_reference.rs) · [结果冷读](../../../crates/execution/src/finite_result.rs)
 
 #### 历史事实专项取证
 
@@ -78,8 +76,8 @@
 | `input_funding`、原 08:00 和 16:00 金样 | 保留准确毫秒、重复和冲突、同毫秒已证先后与未证顺序、原 Broker 接受／成交／终态及发布顺序的冷读正负例。保留应用锚、前沿和范围绑定、防伪及恢复的拒绝用例。保留 08:00 `−0.01150301 USDT` 与 16:00 `−0.01090040 USDT` 原受控预期。 |
 | 官方来源及故障检查 | 保留四类原件的 ZIP 成员、CSV 字节、独立原始摘要和原结算同源配对检查。错来源、重封或漏交再生结果须拒绝。保持已经清退的第三方接线与旧 Demo 参数无有效调用。历史专项缺证以独立报告或拒绝用例留下，禁止用分钟输入签认历史证据。 |
 
-- 第 2 阶段清单第 5 条继续用 `python3 scripts/func_test.py --area backtest-input`。复用 `scripts/unit_tests.py --backtest-input` 的三个 Runtime 具名单测和既有 Binance 插件集成目标 `backtest-input-evidence`。现有 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指向已冻结官方原件目录，离线读取。核对用例发现、执行数及原始退出码，缺用例、被忽略、零执行、原件缺失和行为失败均返回非零。第 6 条运行全库 `python3 scripts/unit_tests.py`。
-- 在同一当前源码快照上验收分钟整日正例、受控用例、全库单测和独立复审。复审核对 `crates/` 的通用语义、插件来源归属、`test/` 的实际入口、现货估值权威、行情原证绑定和 Broker 冷读。历史专项缺证只影响历史高保真结论。
+- 第 2 阶段使用 `python3 scripts/issue_tests.py --area backtest-input --linux`。复用 `scripts/unit_tests.py --backtest-input` 的三个 Runtime 具名单测和既有 Binance 插件集成目标 `backtest-input-evidence`。现有 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指向已冻结官方原件目录，离线读取。核对用例发现、执行数及原始退出码，缺用例、被忽略、零执行、原件缺失和行为失败均返回非零。全库单测使用 `python3 scripts/unit_tests.py`。
+- 在同一当前源码快照上验收分钟整日正例、受控用例、全库单测和独立复审。复审核对 `crates/` 的通用语义、插件来源归属、`tests/` 的实际入口、现货估值权威、行情原证绑定和 Broker 冷读。历史专项缺证只影响历史高保真结论。
 
 - **INPUT-PREFIX**。同一可见前缀分别截断并接两组不同后缀，比较截点前的观察、因子值、意图和正常成交。独立小样本中，前一根收盘 100 时触发，下一根开盘 107、收盘 91。没有下一根时只有意图，按本场景的模拟规则，有下一根时只成交一笔，成交价格为下一开盘价 107。另按整日所用 NEXT_BAR 入口断言回报生于合格柱的闭合。比较排除截断运行引入的终止事件和运行身份。另对缺分钟、重复槽、错误标的或角色、来源错配和独立原件摘要失败逐项拒绝。用同槽不同版本证明晚到的普通 MARK/INDEX 和 K 线修订不能改变可见前缀，该测试验证可见时点和修订的通用语义。整日分钟模型固定一个官方归档版本。 [Freqtrade #11346](https://github.com/freqtrade/freqtrade/issues/11346) · [收盘可见测试](https://github.com/freqtrade/freqtrade/blob/develop/tests/strategy/test_strategy_helpers.py#L16-L60) · [LEAN #9518](https://github.com/QuantConnect/Lean/issues/9518) · [订单回归](https://github.com/QuantConnect/Lean/pull/9534/files)
 - **INPUT-SPOT-EQUITY**。零费受控样本以 1,000 USDT 按 100 买入 2 单位资产。无新成交时现金为 800 USDT，按已证价格 110 和 90 估值，权益分别为 1,020 和 980 USDT，最大回撤按独立两点预期 `40 / 1020` 和正式舍入核对。另测估值缺失、未来或错标的价格，确认无证权益与跨币种汇总不会变成真实零或成功的总额。已应用的异币费用保留原币种。旧双均线 WASM 金样按原场景保留，逐币现货另有正例。 [现货估值缺口](../../../crates/execution/src/working.rs) · [NautilusTrader #3899](https://github.com/nautechsystems/nautilus_trader/issues/3899) · [估值和陈旧观测测试](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/portfolio/tests/portfolio.rs#L7900-L7973) · [逐币测试](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/portfolio/tests/portfolio.rs#L9461-L9520)
@@ -103,11 +101,11 @@
 - **RESEARCH-CLOSURE**。用第 2 步验收通过的同一 Binance 官方离线日期与分钟模型用实际版本化 HTTP 和获准 MCP 执行因子校验、Research 提交、状态及报告读取。两端使用同一提交身份时核对唯一 Research Run，读回 `CALCULATION_VALUES`、`STATISTICS`、`RESEARCH_REPORT`、`CAUSAL_EVIDENCE` 的正文、关联和发布状态。按冻结定义、精确参数、算子注册表与认证对应关系核对它和两种 Backtest 的因子绑定，在共同可见输入轴逐点对账。核对 Research 因子校验和读取权限的负例。正式读回和同源绑定未证时，一期闭环失败。
 - **BACKTEST-CLI**。每个市场从实际 `OnlyAlpha backtest` 提交、等待并拿到完整统计，按第 2 步冻结的官方离线分钟模型和独立预期核对两市场经济字段与正式结果成员。以同一受理身份重放查同一个 Run。另发新身份复跑，比较冻结输入语义、规范经济事实和统计。新 Run 身份与操作时间可不同。
 - **BACKTEST-RESTART**。终止原 Backend 进程，以同一已预检命名空间启动实际新进程，从 CLI、HTTP 和新建 MCP 会话查询原 Run，核对原发布指纹与统计，自始至终只对应一次发布，并以作业和 Worker 观察证明纯查询未重新执行策略。覆盖正在运行、已发布、失败或取消。未发布状态无成功摘要。
-- **BACKTEST-RETIRE**。Backend 或所属模块的承接用例通过后，删除 `examples/backtest`、workspace/锁文件条目与旧目标，清理活动文档和构建引用。确认原 WASM 工件和 CSV 校验及负例、报价币本金和手续费预留与退冻、永续 TLS、官方归档和官方结算正文驱动的单笔受控回归仍有有效断言。周动量作者示例由受信宿主经公开入口编译装配。根目录产品测试通过正式 Backend 入口。保持共享 `test-data/`、作者示例和历史有效记录归属。通过 workspace 元数据和活动引用核对清退。 [原现货 WASM 回归](https://github.com/zongxin1993/OnlyAlpha/blob/04dcddc1d283c5602a44aabab91477e62417f019/examples/backtest/tests/wasm_replay.rs) · [资金费历史专项记录](2026-12-09-binance-historical-funding-replay.md)
+- **BACKTEST-RETIRE**。Backend 或所属模块的承接用例通过后，删除 `examples/backtest`、workspace/锁文件条目与旧目标，清理活动文档和构建引用。确认原 WASM 工件和 CSV 校验及负例、报价币本金和手续费预留与退冻、永续 TLS、官方归档和官方结算正文驱动的单笔受控回归仍有有效断言。周动量作者示例由受信宿主经公开入口编译装配。根目录产品测试通过正式 Backend 入口。保持共享 `test-data/`、作者示例和历史有效记录归属。通过 workspace 元数据和活动引用核对清退。 见[回测示例和数据要求](../../../examples/backtest/README.md)。
 
 ## 执行入口、停止条件与留证
 
-- Mac 宿主用固定 Rust 工具链原生构建和测试。仅复用现有 Mac Docker PostgreSQL/ClickHouse 的隔离测试库和命名空间。库单测走 `scripts/unit_tests.py` 的 Cargo `--lib`。Backend 功能测试以根 `test/` 的显式 Cargo 目标和现有 `scripts/func_test.py` 驱动。共享夹具在 `test-data/`，Backend 专用夹具在 `tests-data/`。不增平行脚本、数据库拓扑或测试专用产品路由。
-- 当前 [第 2 阶段检查清单](2026-12-09-backend-phase-one.stage-2.checks.json) 依次运行差异检查、根二进制构建、Cargo workspace 元数据检查、CLI 功能测试、离线输入功能测试、全库单测，沿用原计划各命令的超时。数据库预检随第 3 阶段登记，全量 Backend 功能测试随第 5 阶段整体结算。
+- 按[测试规范](../../testing.md)检查差异、根二进制、Cargo workspace 元数据、CLI、离线输入和全库单测。正式二进制验收使用指定 Linux 目标，Mac 无凭据快测单独记录。数据库用例复用既有 Mac Docker 服务的隔离测试空间。
+- 根 `tests/` 按职责组织 Backend 功能测试，专用夹具在 `tests-data/`，共享参考数据在 `test-data/`。HTTP/OpenAPI 和 MCP 分开核验，缺少正式实现时分别报告未就绪。
 - 数据和统计预期来自冻结原件、独立手算或保留的原金样。同步、故障和进程退出以有界屏障、协议事件或可观察持久化状态定位。保留源码摘要、工具链、脱敏后的环境和 Run 身份、输入和输出摘要、具名用例、原始输出与退出码。验证前仅将任务涉及的新文件纳入索引，使 `git diff --check HEAD` 覆盖它们。
 - 本次结算第 2 阶段。审查待提交差异，仅纳入第 2 阶段及其所需、尚未在主线提交的第 1 阶段内容。校验官方归档、受控夹具、文档与 Cargo 依赖的归属。发布提交排除临时产物、原始采集目录和凭据。审计通过后按本次授权提交，以普通推送更新 `origin/master`。提交前重新获取远端并确认可快进，核对提交树与已审计源码。推送后重新获取远端，核对本次提交已进入主线。源码、远端基线或发布范围变化时重新检查相应证据。

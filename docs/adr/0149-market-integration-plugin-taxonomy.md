@@ -2,9 +2,6 @@
 
 Status: Accepted
 
-The Indicator and Operator placement and distribution provisions are superseded by
-[ADR 0150](0150-product-layout-and-programmable-quant-assets.md). The market, broker and data source taxonomy remains in effect.
-
 Date: 2026-11-04
 
 ## Decision
@@ -24,9 +21,7 @@ Market rule libraries are organized by market family. Use one
 common rule implementations. Represent exchange and instrument differences
 with parameters carrying source and version. Separate behavior only where
 parameters cannot represent a demonstrated difference. Keep each Market
-Product's semantic identity. Retire the Generic T0 Cash project and its
-remaining active references while preserving the exact artifacts required
-by historical bindings.
+Product's semantic identity and exact executable artifact binding.
 
 Keep Binance broker and data source integration in separate provider
 packages. Broker integration owns private account and execution protocol
@@ -35,20 +30,4 @@ market and reference data. Market rules interpret those inputs and apply
 the applicable versioned policies. The data source category also covers
 fundamentals, financial statements and macroeconomic data.
 
-Place Indicators and Operators under `packages/onlyalpha-indicators` and
-`packages/onlyalpha-operators`. Their existing distributions, imports,
-registration keys and asset identities are retained. Place the Research
-Target implementation inside `onlyalpha-backend-algorithms`, retaining
-its separate module, registration and semantic type
-`onlyalpha.target.forward_return@1`. Bind new implementation artifacts
-according to their actual contents. Historical runs keep their original
-exact artifact bindings.
-
-## Scope of supersession
-
-This decision supersedes the distribution naming rule in ADR 0107 and
-the affected placement provisions of ADR 0142. It also updates the
-Targets distribution placement in ADR 0110. Existing protocol, semantic
-identity, dependency direction, execution authority and exact recovery
-requirements continue to apply. This decision defines the target layout
-and does not attest that migration or artifact recovery has completed.
+内置算子归 `crates/operators`。指标与其他因子共用声明式资产，研究标签使用 `TargetExpr`。具体约束见 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 和 [ADR 0154](0154-declarative-indicator-factors.md)。市场、券商和数据源的分类不改变运行时工件身份、依赖方向或恢复要求。

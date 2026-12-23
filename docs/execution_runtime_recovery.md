@@ -1,9 +1,7 @@
 # Runtime 恢复与提交事实
 
 本页描述当前恢复契约，落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md)；值接口见
-[有限作业契约](job-execution-contract.md) 和 [Rust Runtime 状态、持久化与恢复](rust-runtime-persistence.md)。原
-Participant Registry、Checkpoint envelope schema v3、`runtime.sqlite3`、文件 journal、durable Outbox 和逐 Bar checkpoint
-恢复均已退役，不保留兼容读取或回退。
+[有限作业契约](job-execution-contract.md) 和 [Rust Runtime 状态、持久化与恢复](rust-runtime-persistence.md)。
 
 恢复只有两种，按 runtime 类型区分，不互相替代：
 
@@ -73,7 +71,7 @@ prepare → commit（committed / unready）→ 投影 → ready → 业务查询
 
 ### SIM 恢复入口
 
-产品宿主恢复 SIM 时须先校验绑定为 `SIM`，再读取原事实。原服务入口已退役。
+产品宿主恢复 SIM 时须先校验绑定为 `SIM`，再读取原事实。
 
 - 尾行已 Ready：直接返回恢复结果；
 - 尾行未 Ready：在原前缀上重新安装投影、重新读回，要求同一 Prepared 行变为 Ready 且前缀不变，否则
@@ -99,4 +97,4 @@ Projection Before/After、Committed Fact、authority hash 与 payload hash 中�
 
 ## 验证
 
-库单元测试按[工程指南](../AGENTS.md)在可用宿主机上原生运行。SIM 正式恢复、PostgreSQL 发布、结果读回与吞吐仍须由实际产品宿主分别验证。原组合基准与 OpenAPI 服务测试现已退役。
+库单元测试按[工程指南](../AGENTS.md)在可用宿主机上原生运行。SIM 正式恢复、PostgreSQL 发布、结果读回与吞吐仍须由实际产品宿主分别验证。

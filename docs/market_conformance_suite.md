@@ -1,6 +1,6 @@
 # 市场规则一致性验证
 
-这里说明如何证明某一[市场规则版本](market_profiles.md)具备声明的能力。原 Python 宿主的场景 YAML、pytest 命令和 Pack Runner 已退出当前工程。现有验证入口见[插件验证](plugin_testing.md)和[测试规范](testing.md)。本文不宣称任何完整场景包已交付，也不授予 SIM 或 LIVE 执行权限。
+这里说明如何证明某一[市场规则版本](market_profiles.md)具备声明的能力。现有验证入口见[插件验证](plugin_testing.md)和[测试规范](testing.md)。本文不宣称任何完整场景包已交付，也不授予 SIM 或 LIVE 执行权限。
 
 ## 从输入到可核对的结果
 

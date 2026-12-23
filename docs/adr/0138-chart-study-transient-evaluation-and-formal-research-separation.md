@@ -87,9 +87,7 @@ ADR 0135 and Web Product Development Mode distinguish W3 Indicator/Factor from W
 integration expressly requires sealed inputs and Engine-hosted Research and rejects Preview/HTTP evaluation. A production transient
 route therefore needs an explicit owner decision, recorded above, not an inference from a merge or a generic instruction to continue.
 
-Current source relations and the normative constraint matrix are in the accompanying
-[design](../superpowers/specs/2026-10-11-chart-study-transient-evaluation-design.md).
-The [slice and acceptance plan](../plans/chart-study-transient-evaluation.md) specifies future proofs, not completion status.
+交互与图表边界见[工作台设计](../architecture/web-workbench.md)。
 Architecture adoption is distinct from implementation admission. Source observations below describe prerequisites, not availability.
 
 ## Decision
@@ -211,11 +209,7 @@ the same scope restriction; this decision does not amend their W6 publication, i
 > missing closure blocks support. This adds no Research publication exception or general permission to resolve other unspecified
 > numerics. Any actual semantic change requires a new Calculation version; Provider-content changes require a new Provider version.
 
-**Related L1/other documents:** ADR 0092 and `web-product-architecture.md` scientific Result read rules remain unchanged;
-their scientific chart language must not be generalized to say transient values are scientific facts. The adopted amendment adds
-the explicit parallel non-scientific source to `chart-catalog-navigation-contract.md` without changing test-fixture ownership or
-claiming discovery is execution admission. Scope the 2026-10-01 W3-B Proposed design to W6 formal Chart Research; its Research
-admission/preparation/Compilation contracts stay intact. ADR 0135 already supplies the product sequencing, not this exception.
+ADR 0092 的正式研究结果读取、准入、准备与编译约束继续适用。图表临时求值不得发布为正式研究事实。发现可用的展示项不授予执行资格，测试夹具不能充当正式数据。
 
 The recorded owner approval covers these limited scope changes, the non-publishing SPI invocation/composition policy and the
 API/quality semantics below, including legacy Decimal resolution and its real provenance prerequisite. API implementation and
@@ -224,10 +218,7 @@ Constitution or higher-level contract conflict that cannot be resolved within th
 
 ### 4. Product contract and display semantics
 
-Recommend `POST /api/v2/chart/studies/evaluate` for bounded typed JSON **Query** input, not a durable Command. The candidate
-request/response, strict error matrix and alternative GET assessment are specified in the accompanying design, not added to
-OpenAPI here. No Research admission, idempotency receipt, queue, acquisition or persistent query-result store is created.
-Authentication, subject/source authorization, input/CPU/memory bounds and failure diagnostics still apply to a POST Query.
+临时图表求值属于有界的只读查询。正式路由、请求与错误体以实际发布的[产品传输契约](../architecture/product-transport-contracts.md)为准。查询仍需认证、主体与来源授权、输入和资源上限及失败诊断，不能隐式启动采集、排队、创建研究准入回执或持久化研究结果。
 
 Both capabilities and evaluation require a trusted caller identity. The HTTP adapter authenticates that identity; Source access
 is checked against an explicit subject-to-Source entitlement before source lookup or computation. Integration IDs, browser

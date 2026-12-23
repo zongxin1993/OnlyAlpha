@@ -28,7 +28,7 @@
 
 持仓加权均价使用 Domain 的 `domain-exact-28-half-even-v1` 数值政策。可表示为有限十进制的商保留精确结果；非终止除法依政策保留 28 位有效数字，再按成交价格精度执行 HALF_EVEN 量化。
 
-原生场所的多头权益采用现金加持仓市值。模拟空头开仓不收本金，平仓时只结算开平价差，因此空头权益采用现金加未实现盈亏。旧 Python 在开仓和平仓也按价差处理，却将空头持仓市值全额加到权益中。本修正仅用于绑定新 Rust 工件的运行；历史观察按原身份精确读取。
+原生场所的多头权益采用现金加持仓市值。模拟空头开仓不收本金，平仓时只结算开平价差，因此空头权益采用现金加未实现盈亏。
 
 [`MemoryVirtualActor`](src/memory.rs) 为有限 BACKTEST 独占原生场所和 `MemoryBroker`。在开盘撮合模式，每根 Bar（含预热）先调用 `on_open(sequence, bar_start, instrument, open)`。序号从 1 连续递增，`bar_start` 为 Unix 纳秒。此步仅设置当时可见的参考价和场所时钟。Runtime 按该开盘完成准入后才调用 `dispatch`；场所对每个开盘最多接受一份多头市价买开或卖平命令，在同一开盘生成 `ACCEPTED` 和整笔 `TRADE`。两条事实及成交载荷的 `ts_event`、`ts_init` 均为 `bar_start`。`publish` 按生成顺序交给 Broker，Runtime 应用后逐条确认。
 

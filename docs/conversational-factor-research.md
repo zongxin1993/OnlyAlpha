@@ -4,8 +4,7 @@
 > [ADR 0145](adr/0145-conversational-factor-research-and-candidate-review.md) and
 > [ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md).
 > This is an approved product direction, not evidence that the Rust Research or Agent path is implemented.
-> Construction order belongs to the [repository work program](repository-migration-work-program.md#conversational-factor-research-follow-up)
-> and [Agent work program](agent_factor_mining_work_program.md#14-deliberate-sequencing).
+> 研究流程分阶段实施，见[研究客户端计划](agent_factor_mining_work_program.md#14-deliberate-sequencing)。
 
 ## Purpose and chosen approach
 

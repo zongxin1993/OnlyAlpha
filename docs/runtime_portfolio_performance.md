@@ -34,12 +34,10 @@ Execution 新增 `Components::cash_flow_performance`。对现货，从同一条�
 
 ## References and admission boundary
 
-Python `account/performance.py`, its Trading Kernel observer and Backtest final result consumer are audited comparison references under ADR0034/0023/0139. Shared independent literals exercise actual native owners and the actual Python projector on its correct common subset. Comparison normalizes typed decimal rendering only after proving exact numeric equality; it discards no source/authority fields from a claim of full record equivalence, because no such whole-record parity is claimed.
-
-Known Python reference deviations are classified: simple-return gating looks only at net external flow, zero high-water handling returns a zero drawdown, decimal operations use ambient context, and checkpoint restoration is not staged atomically. These are not Rust expected behavior. Python is not structurally refactored by this task; its currently admitted production authority remains intact.
+[组合绩效库](../crates/portfolio/README.md)按独立输入核对收益、外部现金流、高水位、回撤和恢复。数值相同不能替代来源与归属核验。
 
 The owning Execution contract currently admits Trade/valuation/settlement/Margin and existing lifecycle facts, but not a new independent external-cash-flow or fee-adjustment transaction. Account performance covers its complete admitted Account command vocabulary; this task does not pretend an isolated Account flow test is official Execution transaction admission. Future transaction families must join their real owning composition and complete-source/replay contracts together.
 
-Formal Rust Runtime activation, Backtest Result/final seal, SIM/LIVE, Python retirement, history migration, Shipping Web UI and report/artifact export remain separate gates. No Sharpe, FIFO trade statistics, win rate, FX or new provider rules are introduced.
+组合绩效验证不授予交易准入，报告发布、正式结果、服务恢复和界面展示分别取证。
 
 [Nautilus issue2701](https://github.com/nautechsystems/nautilus_trader/issues/2701) motivates immutable historical-point/detached-result tests. Existing FP-STORAGE-001 motivates complete history, missing-fact rejection and real-file/new-process reconstruction. Upstream mutable snapshots, float statistics and date-only collapsing are not adopted.

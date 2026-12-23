@@ -220,4 +220,4 @@ Funding 完整提供方记录的来源身份以本节新 encode 的字节相等�
 5. 定稿全插件 WIT、I/O、市场能力和恢复契约，迁移具体插件。
 6. 在实际消费者与证据齐备后删除 integration-contract，完成独立审查与本地提交。
 
-各阶段分别报告真实覆盖范围；前一阶段完成不代表后一阶段验收。执行顺序和任务文件见[实施计划](../plans/2026-12-02-json-contracts-and-wasm-retirement.md)。
+各阶段分别报告实际覆盖范围，按[插件 WIT 与宿主契约](../../plugin-wit-host-contract.md)核对交付边界。

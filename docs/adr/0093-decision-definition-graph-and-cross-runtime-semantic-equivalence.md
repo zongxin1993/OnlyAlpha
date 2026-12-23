@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-08-19
-- Related: ADR 0068, 0070, 0079, 0088, 0092; P8.4 Research Studio Web; `docs/strategy_product_architecture.md`
+- Related: ADR 0068, 0070, 0079, 0088, 0092.
 
 ## Context
 
@@ -287,7 +287,7 @@ A human-readable Python-like preview/export may exist as presentation, but it is
 Implementations derived from this ADR must verify:
 
 1. Web, programmatic clients, and future Agents can target the same versioned semantic contract.
-2. Exact Graph is produced by deterministic server/domain resolution rather than React-private graph construction.
+2. The server resolves the exact graph deterministically from the domain contract.
 3. Eligibility, Entry, and Exit remain separate semantic facts.
 4. Signal expressions are closed, typed, canonical, and fail closed on unknown/incompatible references.
 5. Candidate-relative signals bind to exact candidate Calculation outputs.

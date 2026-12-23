@@ -2,8 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-08-19
-- Related: ADR 0092, 0093; P8.4 Research Studio Web
-- Supersedes: the statement in `docs/web-product-architecture.md` §13 that the exact chart library is freely adaptable without an ADR. Renderer replacement now requires explicit architecture review because the three renderer families and their ownership boundaries are intentionally frozen here.
+- 现行交互见[工作台设计](../architecture/web-workbench.md)。替换图表渲染器须经过明确的架构审查，并核对三类视图各自的数据与交互职责。
 
 ## Context
 
@@ -222,7 +221,7 @@ Rejected:
 
 - one universal chart library for all OnlyAlpha visualization needs;
 - full TradingView Charting Library as the default P8 research renderer;
-- React/ECharts calculating authoritative Factor/Signal/IC/RankIC results;
+- Browser-side calculation of authoritative Factor, Signal, IC or RankIC results.
 - Graphviz DOT as execution authority;
 - editable Graphviz/node-editor strategy authoring in P8;
 - rendering all Sweep candidate graphs at once;

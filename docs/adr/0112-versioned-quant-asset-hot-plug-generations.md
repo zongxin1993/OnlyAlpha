@@ -2,58 +2,29 @@
 
 - Status: Accepted
 - Date: 2026-09-03
-- Related: ADR 0069, 0076, 0098, 0108, 0110, 0111
+- Related: ADR 0069, 0076, 0098, 0108, 0110
 
-## Context
+## 决策
 
-L1 Operator, L2 Indicator, L3 Factor and L4 Strategy authoring libraries evolve independently, with private L3/L4 changing most often
-during Agent research. Installing or importing a package is not sufficient version management: mutable code replacement under an existing
-identity would make Research, Freeze and replay depend on process timing and module cache state.
+目录中的定义、精确版本和工件须分别核实。计算注册不能替代资产发布，目录发现不能替代作业准入。
 
-## Decision
+Provider 以 `provider_id`、`provider_version` 和所属层级标识。目录按类型描述、后端种类、精确实现指纹、状态和检查点能力独立计算内容指纹。对随发行包交付的实现，另核对实际发行名、版本与工件，防止冒用其他构建的身份。
 
-All four layers expose an asset-management provider through the `onlyalpha.quant_assets` entry-point group. L1/L2/L3 providers carry their
-existing exact Calculation registrations; `onlyalpha.calculations` remains the only Calculation execution SPI. L4 providers carry immutable
-authoring resources and do not become an execution SPI.
-
-Each provider declares `provider_id + provider_version + layer` and its owning
-`distribution_name + distribution_version`. Installed discovery verifies the latter pair against entry-point metadata, so a provider cannot
-silently claim a different package build. The catalog independently computes `content_fingerprint` from:
-
-- exact Calculation type descriptors, backend kind, implementation fingerprints and state/checkpoint capabilities for L1/L2/L3;
-- exact semantic asset version plus SHA-256, size and relative path of every L4 authoring resource.
+数据库中的因子快照绑定不可变修订、来源和实现，不虚构发行包身份。策略由 PostgreSQL 中的修订经 Freeze 绑定，不能作为目录中的资源包 Provider。具体边界见 [ADR 0129](0129-private-l3-l4-database-native-architecture-freeze.md) 和 [ADR 0132](0132-canonical-quant-asset-vocabulary-finalization.md)。
 
 The complete sorted provider set produces one immutable `catalog_generation_fingerprint`. A refresh constructs and validates the complete
 candidate generation before taking the manager lock, then atomically switches the pointer used by new work. Holders of an earlier snapshot
 continue using that snapshot. Failed refresh leaves the active generation unchanged. Prior generations remain addressable by fingerprint
 inside the manager lifecycle.
 
-The same `provider_id + provider_version` may never identify different content. Such drift fails closed. A content or implementation change
-requires a new provider version; a semantic change also requires the corresponding Calculation semantic version or L4 asset semantic
-version. No `latest` alias or lexical version ordering exists: consumers resolve exact identities or explicitly select a catalog generation.
-Distribution identity is provenance in the catalog-generation identity, but is not provider content: repackaging byte-identical registered
-implementations/resources under a new distribution version does not falsely trigger content drift. The repository's four reference/official
-provider distribution versions participate in the existing workspace `version_sync.py` authority; external private repositories must
-provide the equivalent release check in their own build pipeline.
+同一个 Provider 身份和版本不能对应不同内容。内容或实现变化必须使用新版本，计算语义变化还须更新相应语义版本。按精确身份或明确选择的目录代际解析，不允许 `latest` 别名或按版本字符串排序选取。
+发行身份用于追溯，同一组注册实现仅重新打包时不改变内容身份。发行版本和工件记录见[发行规范](../release-versioning.md)。
 
-Hot plug means adding/removing an admitted provider generation for **new** Research authoring and admission. It does not mean mutating Python
-modules in place, replacing providers inside an active Run, or changing a frozen StrategyRevision. Package installation and process/worker
-rollout remain Infrastructure concerns. Existing Strategy Revisions continue to require their exact implementation fingerprints; missing
-historical artifacts fail closed.
-
-Path and distribution loading from ADR 0111 converge to the same provider object. Explicit source providers are permitted in controlled
-development/Agent admission. Production catalog discovery uses installed distribution metadata. Agent interaction with a running OnlyAlpha
-deployment still uses the versioned Product API and cannot install code, refresh LIVE execution, or bypass Code Admission by Python import.
-
-## Consequences
-
-Agent-generated assets can be tested from a checkout, packaged, admitted as a new exact version and made available to new Research work
-without changing Core calculation semantics. Catalog and content identities make updates observable and reproducible. L4 participates in
-asset discovery while StrategyRevision remains the sole runtime Strategy authority.
+加载新目录前核验完整的来源、能力、版本和实现绑定。只有全部通过后才能切换新工作的选择。已有 Run 和冻结策略继续引用原目录与工件。缺少原件时拒绝，不能选择当前目录代替。Agent 只通过正式 API 工作，无权安装代码、切换实盘执行或绕过准入。
 
 ## Rejected alternatives
 
-- In-place `importlib.reload`, recursive directory watching or runtime `sys.path` mutation.
+- 通过原地替换已加载的实现或监听目录变化绕过代际验证。
 - Reusing one provider/semantic version after content changes.
 - A second Calculation graph or execution SPI for asset management.
 - Rebinding active Runs or Strategy Revisions to the current catalog.

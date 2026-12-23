@@ -1,23 +1,11 @@
 # ADR 0117: Immutable Distribution Runtime Generation and New-Work Activation
 
-> Component-placement supersession: [ADR 0142](0142-library-product-boundaries-and-independent-releases.md) places the Generation manager in backend modules and the minimal Python base environment in backend release artifacts. The existing sole ledger/binding Authority, exact artifacts, activation/draining and historical-resolution rules below remain unchanged. The old package path is not the final layout.
+> 运行代际由 [Rust 产品宿主](0157-rust-backend-root-layout.md)管理。工件、工作绑定和实际加载证明各自核对。
 
 - Status: Accepted
 - Date: 2026-09-05
 - Decision maker: repository owner through the B2.4 implementation authorization
-- Related: ADR 0064, 0069, 0097, 0111, 0112, 0115, 0116
-
-> Compatibility note: ADR 0129 makes database Revision the intended Private L3/L4 authoring Authority. This ADR remains the exact
-> executable materialization and Runtime Generation contract after an admitted Revision is converted into runtime artifacts; it does
-> not make Git, a wheel or a package the required production authoring Authority.
-
-## Context
-
-ADR 0115 freezes private source, semantic, implementation, Provider, distribution, Catalog and StrategyRevision identities. ADR
-0116 binds controlled authoring Research to one exact process composition. Production release bytes, executable process
-generations and the durable selection used by new formal work remain unspecified. An installed package, mutable path or in-process
-Catalog pointer cannot prove which exact bytes execute, cannot survive restart as activation Authority, and cannot resolve the
-implementation fingerprints of a historical StrategyRevision without a forbidden latest-version fallback.
+- Related: ADR 0064, 0069, 0097, 0112, 0115, 0116
 
 ## Decision
 
@@ -33,9 +21,7 @@ fingerprints. Its fingerprint excludes host, PID, process start time, environmen
 and random identifiers. A candidate is built in a clean isolated environment, from exact verified artifacts, and becomes READY
 only after installed entry-point discovery recomputes and matches its Provider, Catalog and implementation closure.
 
-The independently buildable `packages/onlyalpha-runtime-generation-manager/` component owns artifact transport, isolated
-construction and the durable operational generation ledger. Core owns only the stable market-agnostic DTOs and validation
-semantics. Core does not install packages, create environments, scan private paths, know Gitea or activate a deployment.
+Backend 管理执行工件交接、隔离装配和持久化代际记录。内核只拥有市场无关的类型与校验语义，不能安装依赖、扫描私有目录或决定部署激活。接线见 [ADR 0157](0157-rust-backend-root-layout.md)。
 
 The generation ledger is append-only and hash chained. Its deterministic projection is the sole Authority for READY state,
 `ACTIVE_FOR_NEW_WORK`, DRAINING/RETIRED state and immutable work bindings. Activation is an expected-current compare-and-set under
@@ -71,80 +57,31 @@ Exact executable bytes can be validated, activated, rolled back and reconstructe
 work. Immutable manifests provide a rebuildable implementation-to-generation index rather than a second semantic Authority.
 Artifacts needed by historical Evidence or StrategyRevision remain retrievable even after their process generation drains.
 
-Public L3/L4 examples and private repositories consume the same artifact and generation contracts. A private-only installation,
-Catalog or runtime path is forbidden. Runtime construction costs an isolated environment/process per candidate, which is accepted
-to preserve exactness and fail-closed behavior.
+公开示例经正式导入后，与数据库中的私有资产遵循同一工件和代际契约。禁止私有资产另设安装、目录或执行路径。每个候选代际在隔离环境中验证，缺证或冲突时拒绝激活。
 
 ## Rejected alternatives
 
 - Package `latest`, newest mtime, highest version or ambient installed packages as execution selection.
-- Extending StrategyRevision with wheel, process, host, registry or environment details.
+- 将发行包、进程、主机、注册表或运行环境信息写入策略修订的语义身份。
 - Replacing CatalogGeneration with RuntimeGeneration or maintaining a second Provider registry.
 - Mutable status files/databases that are not derived from durable generation facts.
-- In-place `sys.path` mutation, directory watching, `importlib.reload` or active Run rebinding.
+- 直接替换运行中的实现或把已有作业重新绑定到其他代际。
 - Blindly choosing one of multiple historical generations with an incomplete exact binding.
-
-## Native Research input runtime composition
-
-The native backend may be retained as a `RESEARCH_RUNTIME` artifact in the same immutable artifact
-set, independently of `BACKTEST_RUNTIME`. At most one of each role belongs to a Generation. This is
-an auxiliary backend artifact with the backend's version, not another package or release line.
-Its native logical name is `onlyalpha_backend-<version>-<target>.elf`, distribution `onlyalpha-backend`,
-OnlyAlpha Git provenance, and mandatory `tested_core_execution_fingerprint` equal to this exact
-Generation's Core identity. It is not installed as a Python wheel. The existing clean builder checks
-its actual `--describe-research-runtime` response against protocol `onlyalpha.research.executor/1`,
-actual artifact SHA, declared target and version before retaining it as an executable runtime.
-
-Native input admission re-verifies the selected runtime's physical bytes and its original manifest
-relation. Its managed algorithm process verifies that every used pure SDK semantic resource matches
-that selected Core wheel's actual bytes, without importing Core business modules. The minimal SDK
-package bootstrap remains separately pinned in its installation artifact; bootstrap differences do
-not assert whole-Core execution equivalence. The precise supported contract is native Factor
-Definition/source/input preparation with the declared algorithm ABI and ADR 0147 statistics, not
-Python Trading Kernel equivalence or an unrestricted executor capability.
-
-READY and matching package versions alone are insufficient. Missing runtime/Core resources,
-substituted native bytes, different tested Core or unavailable original resources refuse admission.
-This composition does not grant Human Research permission, create a Run, activate a Generation,
-certify scientific quality, or authorize publication/SIM/LIVE. Actual Run execution still binds this
-same selected artifact and must preserve the existing Command, lease, cancellation and recovery gates.
 
 ## Native backend Calculation capability binding
 
-Distribution Artifact Manifest2 adds the `BACKEND_RUNTIME` role for the single native
-`OnlyAlpha` executable. It retains Manifest1's source, byte, distribution and tested-Core bindings,
-and adds the strict `execution_capabilities` array of exact `kind` and versioned `contract` pairs.
-Calculation implementations use the existing complete ImplementationManifest1 and Artifact summary
-format. A Calculation capability is not an execution, work-admission or publication grant.
+Manifest2 使用 `BACKEND_RUNTIME` 角色绑定唯一的原生 `OnlyAlpha` 可执行映像。声明的 `execution_capabilities` 按精确的 `kind` 和版本化 `contract` 核验。计算能力声明不授予执行、认领或发布权限。
 
-Each native Predicate implementation binds its actual logical Rust entrypoint and the SHA-256 of
-the complete linked backend executable as an implementation resource. Parameters and input edges remain
-in the Calculation Definition. Rebuilding the backend may conservatively change implementation
-identity even when a Calculation's semantic identity is unchanged. A metadata or source digest
-cannot substitute for this actual executable resource.
+具体实现必须绑定实际执行工件。重新构建可能改变实现身份，即使计算语义未变。源码或元数据摘要不能代替实际可执行文件的摘要。
 
 One artifact SHA continues to have one immutable manifest. When the same backend image supports
 more than one execution capability, those capabilities belong to that one `BACKEND_RUNTIME`
-manifest; the bytes must not be republished under a second runtime role or as a synthetic wheel.
+manifest.
 Each requested execution capability must resolve to exactly one artifact in the exact work-bound
 Generation. An advertised capability must be actually implemented by that image. TRADING
 Calculation registrations do not themselves imply a Backtest execution capability.
 
-The backend's versioned native descriptor derives from the verified executable backing the running process
-and the finite adapters compiled into that image. The existing Research descriptor retains its
-four-field wire. Native admission verifies the selected sealed release, stored Artifact2,
-complete native implementation summaries and actual loaded-image SHA/target/version before
-consuming native capabilities. New Generation preparation retains that actual observation in
-Installed Research Environment V2 proof and checks its complete artifact/private-Factor
-implementation closure. The unchanged RuntimeGeneration1 wire binds these new exact values.
-
-Manifest1 and its existing `RESEARCH_RUNTIME` and `BACKTEST_RUNTIME` facts retain their original
-semantics and bytes; they are not translated or amended into native Calculation grants.
-Historical reads remain distinct from current executable admission. Missing exact Artifact2
-capability or a different running image refuses native admission, without current/latest
-substitution. Existing installed SDK resource checks remain necessary for the Python mathematical
-nodes and grant no native Kernel equivalence. Complete graph execution and equivalence evidence,
-Research permission, Run ownership, Freeze, Qualification and Promotion retain their own gates.
+准入须核实选定发行、原部署绑定、执行能力、实现清单、目标平台、实际加载映像与字节摘要。任何缺失或冲突都不能用其他版本补齐。工作归属、研究权限、资格、冻结和晋级各自核验。
 
 ## Native Rust Research input admission
 

@@ -1,20 +1,10 @@
 # ADR 0107: Repository Taxonomy and Plugin/Component Boundary
 
-> Placement/naming supersession: [ADR 0142](0142-library-product-boundaries-and-independent-releases.md) selects reusable libraries under `crates/`, only backend/frontend product packages under `packages/`, and independently versioned plugins under `plugs/`. The decisions below record the earlier layout; their protocol and Authority boundaries remain. Target paths are not current-source claims.
-
 - Status: Accepted
 - Date: 2026-09-02
 
 ## Decision
 
-1. `src/onlyalpha/` is the stable, market-agnostic OnlyAlpha core/application and Plugin SPI.
-2. `plugs/` contains concrete implementations discovered and assembled through that SPI.
-3. `packages/` contains independently buildable/versioned/deployable non-plugin components.
-4. Plugin distributions use `onlyalpha-plugin-<NAME>`; components use `onlyalpha-<FUNC>-<NAME>`.
-5. Category-first wrappers (`apps`, `packages/provider`, `market`, `api`, `protocol`, `factor`, `indicator`, `target`, `fake`) are abolished.
-6. Web is a component, not a Plugin. The HTTP server is a replaceable transport component, not Kernel.
-7. The OpenAPI Product Contract remains a first-class root contract under `contracts/`.
-8. Plugin type and capability are expressed by descriptor/SPI semantics, not first-level repository taxonomy.
-
-This decision supersedes only repository locations and package naming in older ADR examples; it does not change their authority, API semantics,
-idempotency, Stateful Kernel, or Web boundary conclusions.
+- [仓库与产品架构](../repository-product-architecture.md)规定根 Rust 产品宿主、可复用库、插件和客户端的依赖方向。
+- 市场、券商和数据源插件各自按 [ADR 0149](0149-market-integration-plugin-taxonomy.md) 命名。具体能力由正式契约和准入证据确定，不能按目录名推断。
+- Web 是独立交付的客户端。HTTP 是产品传输边界，正式契约由实际后端导出。两者均不拥有交易内核状态。

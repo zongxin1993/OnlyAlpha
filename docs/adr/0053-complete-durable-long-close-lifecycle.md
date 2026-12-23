@@ -1,7 +1,6 @@
 # ADR 0053: Complete Durable Long Close Lifecycle
 
-> Capability admission portions are superseded by ADR 0065. Long Close transaction, projection, and recovery decisions remain
-> in force; Market Profile identity no longer grants permission and planners no longer resolve capability.
+> 准入资格由 ADR 0065 规定。多策略共用账户时，平仓成本归属以订单所属的 Cluster Allocation 为准，账户 Position 汇总各 Allocation。详见[仓位契约](../position.md)和[仓位状态转换](../../crates/position/src/manager.rs)。
 
 - Status: Accepted
 - Date: 2026-07-30
@@ -21,18 +20,14 @@ Close 专用 Store、Coordinator、Recovery Phase、Manager 或结果模型。
 
 ### Exact Close Cost Authority
 
-Position 与 Allocation 必须共同调用纯函数 `only_reduce_average_cost_close()`。设 Close 前精确累计开仓价数量为 `C`、数量为
-`Q`、本次成交量为 `q`：
+平仓前先核对账户、策略簇、标的、订单和预留身份，以及账户总量、总成本与各 Allocation 的聚合关系。存在尚未归属的仓位时拒绝该平仓路径。以订单所属 Allocation 的精确成本为 `C`、数量为 `Q`，本次平仓量为 `q`，仅计算一次释放成本。
 
 ```text
 q == Q: released_cost = C, remaining_cost = 0
 q <  Q: released_cost = C × q / Q, remaining_cost = C - released_cost
 ```
 
-计算在局部 Decimal context 中执行，使用足以覆盖输入有效位与数量精度的精度及 `ROUND_HALF_EVEN`；不修改全局 Decimal
-context。最终 Fill 无条件释放全部剩余精确成本，因此所有 Fill 的 released cost 之和严格等于初始 `C`，最终成本严格为零。
-Realized PnL 的唯一权威是 Position reducer 的 `(fill_price × q - released_cost) × multiplier`；Allocation、Account、Strategy
-Ledger 与 Committed Fact 只消费该增量，不重新计算。
+最后一笔释放全部剩余成本。将同一份释放成本和成交数量同时从所属 Allocation 与账户 Position 扣除，按各自剩余成本和数量推导均价。禁止用账户平均成本代替策略成本。多头平仓的精确毛损益为 `(fill_price × q - released_cost) × multiplier`。所属 Allocation 的累计精确损益按币种精度以半偶舍入确定累计目标，减去已确认金额得到本次入账增量。Position、Account、Strategy Ledger 与成交事实共用该增量。
 
 ### Multi-Close Authority
 
@@ -40,7 +35,7 @@ Ledger 与 Committed Fact 只消费该增量，不重新计算。
 Fill Index 和 Transaction ID 语义。Order 累计 filled/remaining/value/count；Position 与 Allocation 逐笔减少；Position
 Reservation 和 Risk Reservation 显式累计 `consumed`，中间 Fill 保留 remaining；Risk Active Count 只在最终 Fill 减少一次。
 Fee Resolver 仍生成唯一 Fee Instruction，Order Fee Accrual 把订单累计最低佣金转换为本次增量；FeeManager 只安装已决定事实。
-Account 和 Ledger 分别消费相同 sale cash、fee 与 Position realized-PnL delta。
+Account 和 Ledger 消费同一笔卖出现金、费用和已实现损益增量。
 
 Virtual Broker 不增加 SELL/CLOSE 分支。既有 WHOLE/MAX_PER_BAR/SCHEDULE Fill Plan、ONE_PER_BAR/ALL_DUE、stable Step
 identity、pending publish 与 checkpoint cursor 同时适用于开仓和 Long Close，因此同 Bar及跨 Bar `300 → 400 → 300`

@@ -1,168 +1,33 @@
-# Private Factor authoring
+# 私有因子编辑、确认与发布
 
-> 原 Backend 和 Python 因子 SDK 已退役。本文保留私有因子的产品契约、编辑要求和历史实现记录，供后端重写时核对。当前 Rust 基础库接受声明式 [`FactorExpr`](../crates/calculation/src/factor_expr/mod.rs)，按 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md) 编译和执行。产品宿主负责 PostgreSQL 草稿、不可变版本、精确参数绑定和授权。
+## 草稿与不可变版本
 
-This Product capability derives from ADRs 0104, 0124, 0129 and 0142. PostgreSQL Private Asset tables own mutable Drafts and
-immutable Revisions. The backend owns authoring Commands; Web submits intent and displays returned facts. Saving authoring content never executes source, admits a Calculation, activates a Generation, qualifies a Factor or starts Research/Backtest. Immutable publication requests an independent build under ADR 0151; it does not claim build success.
+[因子确认服务](../src/factor_confirmation.rs)区分 Agent 的受限提案权限、人的确认、草稿保存和显式发布。系统保留提案来源、版本、命令、草稿和展示信息的精确绑定。确认前核实主体、授权、有效期、使用额度与所选内容。保存草稿或修改展示信息不能执行策略、发起研究或授予交易资格。
 
-## 历史构建边界（ADR 0151）
+- 因子稳定身份与名称、用途分开。名称和用途按[展示身份](product-display-identity.md)维护。版本说明随对应版本保存，改名不重写已冻结内容。
+- 编辑基于读取时的草稿或展示信息指纹。并发修改时保留本地输入，读取新版本并显式解决冲突，不自动覆盖。
+- 同一主体、命令与意图只能产生一份正式结果。响应不确定时查询原命令和回执，不能用最新草稿推测先前发布是否成功。
+- 发布创建不可变版本。构建与精确参数认证见[因子程序](factor-program.md)，研究使用的输入须满足[准备契约](research-factor-input-preparation.md)。筛选或搜索命中不能证明可执行。
 
-原产品在保存草稿后保留可编辑内容，冻结版本后由后台单独构建并认证默认参数。原编译器只解析受限 Python AST，生成 Rust 执行的有界程序。认证绑定确切程序与参数，同一程序可以分别认证多组参数。历史数值、构建和恢复规则见[因子程序说明](factor-program.md)。
+## 对话与页面
 
-新宿主仍需分别证明版本保存、精确参数准入和作业完成。公开示例与私有资产共用导入、校验和执行边界。作业的发布与读取语义见[有限作业契约](job-execution-contract.md)。
+[对话式研究](conversational-factor-research.md)把因子确认与研究确认分开。页面应明确展示将保存的表达式、所需数据和参数。发布、构建、研究授权及报告分别显示状态。详情按确切版本读取，草稿不能混入已发布目录。缺失、无权、读取失败与确认无匹配分别提示。
 
-## Conversational consumer boundary
-
-[Conversational Factor Research](conversational-factor-research.md) and
-[ADR 0145](adr/0145-conversational-factor-research-and-candidate-review.md) define a planned alternative authoring consumer:
-chat-generated drafts with readable formula/logic previews and separate Factor and Research confirmations.
-[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) defines Agent as a research client of the formal API. Formal acceptance is submitted through Web to the backend against its validated immutable proposal snapshot. It reuses this
-Draft/Revision/display Authority and leaves manual forms/advanced details available. A saved or published draft, collected asset
-or confirmed preview does not acquire execution admission. Research must bind exact admitted immutable content through its own
-formal path. Candidate/common/history are views of existing identities. The future host must separately prove chat, validation and Research execution.
-
-[Exact Research input preparation](research-factor-input-preparation.md) specifies the bounded preview/Draft/Revision
-consistency check, original Calculation Graph materialization and explicit warmup/forecast coverage. Compilation never
-publishes/rebases content or replaces the owning acceptance, source/Dataset proof and executable Generation admission.
-
-## Content and concurrency
-
-Asset IDs retain `private.factor.<name>` and are independent of human names. The current Product contract applies
-[ADR 0143](adr/0143-product-names-display-versions-and-historical-labels.md) and [Product display identity](product-display-identity.md).
-A Factor owns mutable display metadata in `private_factor_display`, separately from immutable content. Backend inventory
-supplies new-object defaults such as "私有因子 1" and "自定义计算；用途待完善。"; these are presentation, not validation claims.
-The initial saved Draft creates its Asset and selected/default display metadata atomically. Later content saves cannot rename it.
-
-Display records have schema 1, the stable Factor ID, `display_name`, `usage_summary` and `edit_number`. Names are nonblank,
-at most 100 Unicode characters/400 UTF-8 bytes without control characters; summaries are nonblank, at most 1000 characters/
-4000 bytes, allowing newline/tab but no other controls. `edit_number` is a positive safe JSON integer, advanced by each accepted
-metadata update, not an algorithm/publication version. Its canonical `ONLYALPHA_PRIVATE_FACTOR_DISPLAY_V1` fingerprint binds
-the full record for concurrency, including ABA protection. Missing/corrupt metadata is unavailable, never inferred from
-`description`. No old-row seeding, backfill or compatibility path is provided.
-
-`description` and `economic_rationale` remain version-bound content and keep their existing fingerprint participation.
-The ordinary editor separates name/usage from version annotations; renaming does not copy metadata into content or publish a
-Revision. Backend returns history as exact `{display_version, revision}` entries only after verifying the complete chain;
-ordinals start at 1, stay attached to their exact Revision and are independent of `semantic_version`, filtering and rename.
-Revision/source/API identities retain their existing canonical contracts. API V1's frozen fingerprint is
-`18235355e46a704c55b115242e50999cf7d583ab72e100b5b12bdde4ddd14ccd`; the retired Python algorithm SDK defined this historical binding. Mutable Draft identity is the canonical fingerprint of
-`{"contract":"ONLYALPHA_PRIVATE_FACTOR_DRAFT_V1","draft":DRAFT}`. It is a concurrency token, never a Revision or runtime identity.
-
-Saving includes the full Draft and expected saved-Draft fingerprint (null for first save), with Draft base equal to the exact
-current Revision. The same operation creates a previously absent Asset and its first Draft atomically. Concurrent editors with
-an older token fail explicitly. Publishing includes the exact saved-Draft fingerprint and requires its base to remain current.
-It creates the canonical immutable Revision and advances the existing Asset head atomically. The saved Draft remains unchanged;
-continuing authoring starts from the current Revision with its exact parent, using the still-current saved-Draft token.
-
-Draft input and its stored JSONB representation are bounded to 256 KiB, source to 64 KiB. NUL content/keys are invalid. Tags normalize to sorted unique strings. Canonical nested metadata permits
-null/string/boolean/integer/array/object values, never floating financial values. Incomplete/invalid executable code may be stored
-as authoring content; storage/publication is explicitly not static, mathematical, security or execution validation.
-
-## Commands and recoverability
-
-`SAVE_PRIVATE_FACTOR_DRAFT`, `PUBLISH_PRIVATE_FACTOR_REVISION` and `UPDATE_PRIVATE_FACTOR_DISPLAY` use the existing global UUID4 Admission/Receipt Authority.
-Commands, the authoring effect and the business outcome snapshot commit in one transaction. Global command lock precedes the
-Asset row lock. New Asset capacity is serialized between these locks. Same ID/kind/intent returns the original exact result; a different intent/owner/kind conflicts. Admission without
-an outcome remains UNKNOWN. Commit acknowledgement loss is unavailable until an exact Command query proves its result; no
-blind resubmission or latest substitution is allowed.
-
-`private_factor_authoring_outcome` stores the immutable business result needed to reconstruct an old accepted draft after later
-edits. It has a deferred foreign key to the global Receipt and does not replace Admission or Receipt. Its canonical fingerprint
-binds the command ID, Asset ID, full command input and exact result under `ONLYALPHA_PRIVATE_FACTOR_AUTHORING_OUTCOME_V1`.
-Metadata update intent also binds the authenticated Human actor; the existing immutable outcome and Receipt retain the
-accepted name/summary, edit number, command intent and operational timestamp. Content outcomes retain their observed display
-record for audit, not as a query of current names. Receipt reads re-prove kind, intent, owner, result content and outcome identity. Missing/corrupt relations are unavailable, never
-accepted, absent or permission to repeat an effect.
-
-## Product API and UI
-
-本节记录原工作台因子编辑的 HTTP 契约与权限要求。旧服务已退役，下列路由在当前仓库不可调用。正式产品恢复时，人机操作继续走经授权的 Web 与版本化 API，并核对会话、同源与 CSRF、节点就绪及持久化写权限。
-
-- `GET /api/v2/private-assets/factors`: bounded authoring inventory including unpublished Assets and the API V1 identity.
-- `GET /api/v2/private-assets/factors/{factor_id}`: saved Draft/token, current head and exact oldest-to-newest Revision history.
-- `PUT /api/v2/private-assets/factors/{factor_id}/draft`: save/create with `Idempotency-Key`, Draft, expected token and required nullable `initial_display`; non-null initial names are allowed only for a newly created Asset.
-- `PUT /api/v2/private-assets/factors/{factor_id}/display`: owner-authorized name/summary update with `Idempotency-Key` and the exact expected display fingerprint.
-- `POST /api/v2/private-assets/factors/{factor_id}/revisions`: publish the selected saved token with `Idempotency-Key`.
-- `GET /api/v2/private-assets/factors/{factor_id}/commands/{command_id}`: exact accepted result, null for proved non-admission,
-  or explicit UNKNOWN/unavailable/conflict. A null response never automatically repeats a command.
-
-Authoring inventory/history is bounded (200 Assets, 200 Revisions per Asset, 8 MiB checked history work per Asset); exhaustion is explicit
-unavailability, not partial completeness. Writes prove that the resulting state remains readable before committing; capacity
-rejection rolls back the effect and Command together. Readers verify the complete parent chain, payload/column identity and saved-Draft base.
-Web retains the pending Command ID, Asset ID and operation in session storage before sending; storage failure refuses submission.
-Reload preserves exact-result lookup and never allocates a replacement Command automatically. Corrupt/unreadable retained state
-blocks new mutations. Accepted effects are reloaded through the owning current-state query before further editing.
-Web displays loading/empty/error/conflict/saved/published/UNKNOWN states, preserves unsaved content on failure and offers exact
-Command-result lookup. Publication is labelled as authoring only. Normal entry, editing, saving, publishing and historical reads
-must work without entering internal fingerprints, database access or debugging tools.
-
-Authoring result records contain required nullable Draft/fingerprint/Revision/display-version fields plus an exact display
-record and its fingerprint. Metadata-only results have all content fields null; publish results include their proven ordinal.
-The selected operation constrains this shape. Historical Command results remain exact after later content and display edits.
-The client retains separate content and display edit bases: saving display metadata preserves unsaved source/JSON input and
-must not advance the content CAS token to a concurrently changed Draft. UNKNOWN metadata updates use the same retained-ID
-query path as content; no blind retry or invented success is permitted.
-
-## Published Factor directory and exact details
-
-The retired `GET /api/v2/private-assets` response represented immutable content in `entries` under the
-`ONLYALPHA_PRODUCT_ASSET_REGISTRY_V1` identity. Its separate required `factor_presentations` array contains one
-entry per published Factor, sorted by Factor ID: the same exact `locator`, owning `display` record and `display_fingerprint`,
-and backend-derived `display_version`. It contains no Strategy presentation or draft-only Factor. This is a read projection,
-not a second current-name Authority, stored search index or new identity. Renaming changes this presentation, not the Registry
-fingerprint, Revision/source/API fingerprints or publication count.
-
-A single repeatable-read query transaction obtains the current Registry and reuses the authoring owner's verified state for
-Factor presentation. Whole linear history must prove the ordinal and current locator; missing display or corrupt/forked history
-is explicit unavailability/corruption, never a guessed description, partial list or successful no-match. Additional aggregate
-proof work (published Factor history, display and saved-Draft payloads) is bounded to 8 MiB before materialization. The existing
-8 MiB Registry response-work and per-object limits remain; exhaustion is explicit unavailable. Session/withdrawal fences and
-no-store behavior remain mandatory.
-
-Shipping directory/search/details present current names and purposes first, with published 第 N 版 labels. Search filters the
-existing bounded, fully validated live inventory by name/usage and existing technical/category/tag text; it does not call or
-implement the deferred `/private-assets/search` service. A query failure is distinct from a successful empty filter result.
-Client validation requires a complete, unique presentation-to-Factor-locator join; it never fills missing labels from content.
-
-Selecting a directory item retains its exact locator and backend-provided ordinal. Later metadata refresh associates a current
-name/usage through stable Factor ID only. A newer head may be shown as separate current context but cannot replace the selected
-Revision, its ordinal or source content. If current display cannot be refreshed, say so explicitly while retaining exact selected
-content; cached display is not presented as a successful current lookup. Version annotations and exact IDs/fingerprints remain
-under technical details. The exact Revision endpoint and its immutable response are unchanged.
-
-原 Python 查询投影、缓存和算法 SDK 已随宿主退役。重建产品查询时，Registry 仍按精确身份、顺序和草稿排除规则返回结果。执行准备从已导入的确切 Revision 解析引用，搜索结果只用于展示和选择。
-
-Acceptance requires ordinary Web creation/publication, directory discovery by name and purpose, exact selection, rename and a
-second publication without retargeting an already open detail, plus reload/restart and clear error/empty states. Prove stable
-original Registry/content pins after rename, full-history and aggregate-budget rejection, exact-read mismatch/missing behavior,
-complete client joins, and no current import of retired modules. Validate only these owners and their direct consumers; no
-public catalog/workspace/Research execution, compatibility shim, new tools or automatic dev/release deployment is introduced.
+具体操作、错误和原命令查询以[正式接口](architecture/product-transport-contracts.md)为准。规划中的[工作台](architecture/web-workbench.md)通过生成的客户端访问后端。
 
 ## Structured contract editing target
 
-[ADR 0144](adr/0144-private-factor-forms-and-lossless-contract-editing.md) records the owner-approved editing decision.
-This section specifies target UI behavior; it does not claim the current JSON textareas implement it. Input, parameter and
-output contracts remain the existing three objects in the Draft/Revision, not a new schema or a second persisted form model.
-The Shipping editor calls them **所需数据**, **可调参数** and **计算结果**. Each has add/remove rows and its own **高级 JSON**
-mode. A complex contract keeps only its own section in advanced mode; the other two remain independently editable.
+按 [ADR 0144](adr/0144-private-factor-forms-and-lossless-contract-editing.md)，所需数据、可调参数和计算结果分别提供普通编辑与高级 JSON 视图。这些视图的字段必须来自正式资产契约。只有能无损表示的部分才可使用表单编辑。
 
-### Fields and defaults
+### 字段与默认值
 
-Type selectors present 精确数值 / 整数 / 是或否 / 文本 and map to the existing `DECIMAL` / `INTEGER` / `BOOLEAN` / `STRING`
-tokens. This vocabulary does not certify execution support or admit a calculation. Chinese explanatory labels for known keys
-(e.g. 收盘价 for `close`, 因子值 for `value`) are UI help, never new contract properties or lookup identities. Custom keys remain
-visible with their exact spelling; the editor must not infer a market binding or rewrite Python source after a key rename.
+| 分区 | 编辑约束 |
+| --- | --- |
+| 所需数据 | 显示声明的字段和类型，不能隐式绑定数据集、标的或来源。 |
+| 可调参数 | 参数定义和运行时参数分开。只展示契约允许的类型、默认值与限制。 |
+| 计算结果 | 每个因子仅一个标量表达式和输出端口。多信号由独立因子和组清单组合，不能在同一因子上增加输出行。 |
 
-| Section | Ordinary fields | New-object / new-row defaults and expanded controls |
-|---|---|---|
-| 所需数据 | 代码中的名称, 数据类型 | A new Factor retains the current `close` input with `type: DECIMAL`. A new row has an empty name and DECIMAL selected. Expanded 允许缺失 displays false when neither existing nullable spelling is present; reading this default does not insert a property. |
-| 可调参数 | 代码中的名称, 参数类型, 使用时必须填写, 设置默认值 and its typed value | A new Factor retains `{}` and shows 没有可调参数. A new row starts with an empty name, INTEGER, required true and no default. Required and default are independent controls; an explicit required true is never disabled merely because a default exists. |
-| 计算结果 | 结果字段名, 数据类型 | A new Factor retains `value` with `type: DECIMAL`. A new row has an empty name and DECIMAL selected. Expanded 允许缺失 displays false and 结果含义 displays the existing default FACTOR_VALUE when absent, without inserting either property. Custom or otherwise unrepresentable semantic metadata stays advanced. |
-
-These are initialization defaults for an explicitly new Factor/row, not read-time normalization. Existing empty `{}` contracts
-remain empty and gain no default row. Do not add range, enum, unit, data-source, instrument or period-binding fields that the
-current private Factor mapping does not expose. 所需数据 declares inputs, not a Dataset/source selection; 可调参数 declares
-parameter definitions/defaults, not parameter values for a submitted run. Source editing remains part of authoring.
+创建时的默认值不能用来改写读取到的内容。字段缺省、显式空值和有效的零值分别保留。
 
 For a new default value, INTEGER uses an exact integer literal within the ordinary editor's safely representable range;
 DECIMAL uses a finite exact decimal string (e.g. `"0.10"`, preserving its spelling); BOOLEAN uses true/false and STRING uses
@@ -171,13 +36,7 @@ including integer versus numeric string; a value beyond the form's lossless capa
 STRING or BOOLEAN false is a value, not an absent default. Preserve null as distinct from absence even where ordinary
 parameter validation cannot accept it.
 
-The current parameter mapping derives omitted `required` as `"default" not in contract`. The UI displays that effective value
-without materializing it. With required true, a recorded default does not supply a missing run parameter. With required false,
-a valid explicit non-null default is necessary for the ordinary form. If changing default presence would change an omitted
-required's effective value, preserve the user's independent required selection through a visible, confirmed combined patch
-(e.g. explicitly record required true when adding a default to an implicitly required parameter). Never silently toggle the
-selection or silently add the companion property. Removing a necessary default leaves an incomplete editable form with a
-specific error; it does not auto-enable required, invent a value or discard the user's edit.
+只有正式契约支持时才显示“必填”和“默认值”设置。缺省规则按该契约解释。修改默认值会连带改变必填语义时，先向用户展示联动变更并取得确认。不得自行增加缺失字段。
 
 ### Validation and visible states
 
@@ -233,7 +92,7 @@ existing formal API and Rust Authority. Tests may observe exact pins; user steps
 
 | Scenario | Required evidence |
 |---|---|
-| Normal authoring | Create without JSON: see close / no parameters / value defaults, add and edit rows, save, reload and publish content; fields and typed values survive. No execution/Research/Generation/Backtest is triggered or claimed. |
+| 普通编辑 | 使用有效的单输出示例，编辑输入和参数后保存、重开并显式发布。核对精确值与字段类型，拒绝多输出。确认没有自动开始研究、回测或切换代际。 |
 | Independent modes | Keep any one of the three contracts complex in advanced JSON while editing each of the other two as forms. Preserve nested/unknown fields and prove that unsupported-for-form is not labelled invalid-for-storage. |
 | No-op and revert | Open/reopen and switch modes repeatedly for empty objects, absent/explicit flags, both existing nullable spellings separately, implicit/explicit required, absent/null/false/empty defaults, exact integers/decimal strings and nested arrays. No hidden command occurs; a save in an otherwise identical context retains canonical content/identity. Edit then undo restores original values and field presence. |
 | Required/default independence | Cover all explicit required/default-presence combinations and omitted required with/without default. Adding/removing default never silently changes required; combined patches are shown and cancellable. Required true still requires a supplied parameter; an optional invalid/missing default has an explanatory form error. |
@@ -243,4 +102,4 @@ existing formal API and Rust Authority. Tests may observe exact pins; user steps
 
 ## 现行因子示例
 
-公开声明式因子按来源和因子集收录。例如，[Qlib Alpha158](../examples/factor/qlib/alpha158/) 中的表达式由 Rust 编译为算子 DAG。预热期和除零产生的缺值按算子契约保留。产品草稿和版本的持久化、作业准入及正式结果发布由未来产品宿主接线。
+公开声明式因子按来源和因子集收录。例如，[Qlib Alpha158](../examples/factor/qlib/alpha158/) 中的表达式由 Rust 编译为算子 DAG。预热期和除零产生的缺值按算子契约保留。Agent 提案的人工确认、草稿保存和显式发布见 [Backend 确认流程](../src/factor_confirmation.rs)。发布后的不可变修订按[因子构建契约](factor-program.md)编译和认证，作业准入与正式结果发布分别核验。

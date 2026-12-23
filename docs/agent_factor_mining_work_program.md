@@ -70,7 +70,7 @@ This work program must remain consistent with:
 PROJECT_CONSTITUTION.md
 AGENTS.md
 docs/agentic_alpha_discovery_architecture.md
-docs/architecture.md
+docs/repository-product-architecture.md
 ADR 0115 — Private Quant Asset Identity, Version, Admission and Release Contract
 ADR 0116 — Authoring Execution Generation and Research Binding
 ADR 0117 — Immutable Distribution, Runtime Generation and New-Work Activation
@@ -967,12 +967,11 @@ RL is not required for initial Agent Factor Mining success.
 
 ## 14. Deliberate sequencing
 
-[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 取消了原独立 Agent 的 A1–A6 迁移方案。后续按研究客户端经正式 API 工作的边界设计。客户端记录会话、模型与工具来源，后端负责正式搜索与研究预算、授权、准入及证据。框架检查点无权替换这些事实。
+[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 规定 Agent 作为研究客户端通过正式 API 工作。客户端记录会话、模型与工具来源，后端负责正式搜索与研究预算、授权、准入及证据。框架检查点无权替换这些事实。
 
 [ADR 0145](adr/0145-conversational-factor-research-and-candidate-review.md) selects a human-led conversational product slice
 before autonomous batch mining. The complete interaction/authorization/evidence design is owned by
-[Conversational Factor Research](conversational-factor-research.md); the repository's bounded implementation order and proof
-are in [the migration follow-up](repository-migration-work-program.md#conversational-factor-research-follow-up).
+[Conversational Factor Research](conversational-factor-research.md).
 
 The product delivery order is:
 
@@ -1136,16 +1135,16 @@ OnlyAlpha
 Private Asset Authority / PostgreSQL
 → production Private Factor/Strategy Assets, mutable Drafts and immutable Revisions; stored source is not execution permission
 
-examples/private-assets/
-→ portable import/demo seeds; never authoring or Runtime Authority
+examples/factor/、examples/tb-lib/、examples/strategy/
+→ 公开示例与作者接口，不作为运行时资产身份
 
-OnlyAlpha-Agent
-→ high-change research orchestration, search methods, literature/knowledge adapters
+研究客户端
+→ 假设、文献和工具交互，经正式 API 请求获准的研究操作
 ```
 
-[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 已取消独立 Agent 工程。研究客户端使用正式 API，搜索、研究、新颖性判定及准入事实仍归后端。模型配置、文献适配和工具出处供研究客户端溯源。会话绑定精确的流程和环境版本，缺少原实现时按恢复契约处理。
+[ADR 0150](adr/0150-product-layout-and-programmable-quant-assets.md) 规定研究客户端使用正式 API，搜索、研究、新颖性判定及准入事实仍归后端。模型配置、文献适配和工具出处供研究客户端溯源。会话绑定精确的流程和环境版本，缺少原实现时按恢复契约处理。
 
-原产品的 PA-1 实现覆盖数据库身份、Draft/Revision 发布、精确持久读取和研究作者溯源。原产品宿主已退役，本文按未来产品建设讨论相应能力。当前基础库及产品入口见[仓库与产品架构](repository-product-architecture.md)。
+现行接入方式与能力范围见[仓库与产品架构](repository-product-architecture.md)。
 
 Search algorithms belong with the Agent/research-control side unless they are proven generic deterministic quantitative semantics needed independently of Agent orchestration.
 

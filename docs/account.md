@@ -1,43 +1,8 @@
-# Account 组件
+# 账户资金、预留与恢复
 
-`OnlyAccountManager` 是每个 Trading Runtime 的本地账户单写入者，第一版支持 CNY 现金账户、Long-only 股票/ETF、现金、冻结、
-待结算现金、费用、账户级盈亏、持仓市值、权益和 Reservation。内部状态受控可变，所有 Query、Context、Risk 和 Report
-边界只读取 frozen `OnlyAccountSnapshot`。
+[Account](../crates/account/README.md)管理本地账户投影。外部余额、成交与费用回报按来源和时点对账，禁止用观察值直接覆盖本地历史。Research 不开设交易账户，研究曲线不能代替账户账务。
 
-Account 与 Strategy Ledger 是两本独立账：Account 表示 Trading Runtime 账户合并真值；每个 Strategy Ledger 只表示一个 Cluster
-的虚拟资金与归因。Account 也不引用 Broker Store；Broker Snapshot 只能经 Runtime inbound queue 到达字段级 reconciliation，
-冲突不能静默覆盖本地历史。
-
-Research Runtime 不拥有 formal trading Account 或 Strategy Ledger；研究资金曲线只能是 Research Result，不得冒充交易账务真值。
-
-现金账户不变量为：
-
-```text
-cash_balance >= 0
-frozen_cash >= 0
-unsettled_cash >= 0
-trade_available_cash = cash_balance - frozen_cash
-withdrawable_cash = trade_available_cash - unsettled_cash
-equity = cash_balance + position_market_value
-```
-
-Order 创建后，Trading Runtime 同时协调 Risk Reservation、Account Cash Reservation 与 Strategy Cash Reservation。它们各有独立
-状态和生命周期，不共享内部对象。成交后 Account 从标准化 Trade Cash Flow 更新，估值使用账户 Position 与已关闭行情。
-Trade Cash Flow 的 fee 必须来自 Runtime 订单累计权威生成的 `OnlyFeeApplicationInstruction`；AccountManager 不读取
-Market Profile、Broker Schedule 或外部费用证据，也不计算佣金。Strategy Ledger 与 Fee Application Ledger 应用同一指令投影。
-
-受支持的 multi-fill Long Close 每笔使用 `gross_cash_inflow = sale notional`、`net_cash_inflow = sale notional -
-incremental authoritative fee`。Account 不建立或消费现金 Reservation，frozen cash 保持不变；它只消费 Position 给出的
-realized-PnL delta，并与 Strategy Ledger 的 cash、fee、realized PnL 和 valuation authority 在 Prepared Transaction 不变量中
-交叉校验。Terminal Cancel/Reject/Expire 不产生现金流、Fee、realized PnL 或 Account Projection。
-
-第一版不支持多币种换汇、保证金、融资融券、负债、期货/期权账户和 corporate action 现金流。
-
-所有 Broker Account Update 由 ExecutionProcessor 分派到 `OnlyAccountReconciliationService`；Trade cash flow 位于 Ledger 后、
-Reservation 前。Account Manager 事实经 Processor 缓冲，不会在后续 Reservation/Risk/Invariant 失败时形成完整成功事件。
-# Close PnL 输入
-
-Account 不计算平仓 PnL。它只消费 Planner 已由 Cluster Allocation 成本归因得到的 `realized_pnl_delta`；Runtime 对账比较 Account 与所有 Strategy Ledger 的聚合值。
+现金、未结算应收和订单预留分别记录。成交按本次有效现金流与费用入账，撤销或失败仅按确认的剩余责任释放。毛损益按[仓位归属](position.md)产生的同一增量入账，账户和[策略账本](strategy_ledger.md)不得重算平仓成本。合约保证金与资金费按对应执行模型和原始事实单独核对。
 
 ## Rust component ownership and recovery boundary
 
@@ -47,16 +12,13 @@ The actual cash identities are `trade_available = ledger_cash - order_reserved_c
 
 Configuration, commands and checkpoints use separately versioned closed records. Exact scope, currency precision, full-payload receipt conflicts, signed times, ordered trade/Broker sequences, valuation economic basis and bounded resources are checked before candidate commit. Broker snapshots only compare; unverified or stale proof cannot overwrite economics or clear stale-trade blocks. Canonical checkpoints bind the complete journal/state and replay into a fresh owner before atomic replacement. See the [component design](superpowers/specs/2026-10-19-rust-account-design.md) for input limits and errors.
 
-Python direct Manager and the formal Execution reducer are separate reference paths. Direct Manager's ID-only dedup, incomplete receipt restoration and mutation-before-validation are audited deviations, not expected Rust behavior. The complete literal cash corpus is asserted directly by native Rust and its independent output checker; neither invokes those old Python paths. Signed-fee cases, reservation effects and fresh owner restoration remain required. Rust does not introduce a second official writer, Runtime admission, durable cross-authority transaction, business history migration, Shipping UI acceptance or deployment certification. Margin/futures/FX/fee accrual/funding-policy derivation and reporting orchestration retain their owning boundaries and future admission tests.
-
 Signed net Trade effects are accepted when the final cash invariants hold: charge/rebate components remain nonnegative, but fees can exceed sale proceeds and rebates can exceed purchase cost. A nonpositive sale net creates no positive unsettled receivable. A Fill proves submission even without an earlier send callback and can never permit NOT_SENT release of remaining authority. The input coefficient bound applies after canonical currency-precision padding, so every admitted config is readable by its checkpoint reader.
 
-Reference distinction: the Python formal reducer adds a signed cash delta to unsettled receivables when a SELL is not withdrawable; a net-negative sale would violate its nonnegative receivable model. Rust instead records the real signed cash outflow without fabricating a negative settlement claim. This case has an independent Rust invariant test; it is not claimed as Python parity.
+卖出净额为负时记录实际现金流出，不能产生负的未结算应收。
 
 The [Rust Account recovery implementation](../crates/account/src/recovery.rs) owns the checkpoint record, including schema4 and schema5 encoding and replay. New-risk admission budgets are distinct from complete safety history; observed fills, releases and proved reduction retain complete replayable history beyond admission ceilings. The [Execution boundary](execution.md#rust-component-execution-boundary) specifies how the owning economic components are recovered together.
 
 Rust pending withdrawal claims follow the actual positive Trade cash flow for both SELL and BUY (including a rebate exceeding purchase cost). Release consumes that exact Trade's receivable through an immutable settlement instruction; trading-available cash is not confused with withdrawable cash.
-
 
 Native Account checkpoint schema4 adds exact before/version/owner-bound Margin projections. Margin collateral reduces trade/withdrawal availability and remains separate from cash/equity; snapshots expose reserved/occupied/released/maintenance totals. Margin Authority retains reservation truth. See [Margin](margin_model.md#rust-margin-responsibility-and-consumer-boundary).
 
@@ -66,9 +28,7 @@ Account 的估值 writer 仅接受 Position owner 生成的 `ValuationEffect`。
 
 原生 Account config schema2 必须显式绑定 `position_configuration` 指纹；applied Trade index 与 Position producer 重新执行的完整成交关系一致后才可估值。同 Scope、同最终 Snapshot 均不能替代完整 cause/configuration/Trade lineage。
 
-
 The Rust `account` Manager implements `Clone` only as an independent in-memory data copy. It retains the exact configuration, complete canonical journal, state, receipts and indexes; later mutation of either copy does not mutate the other. Cloning performs no I/O, recovery, reconciliation or dispatch and grants no Runtime admission, source freshness or durable write authority. The owning Execution composition must prove its actual source independently; persisted bytes still require the existing complete checkpoint restore reader. Clone does not authenticate caller data or replace crash/restart recovery.
-
 
 ### Explicit native checkpoint5 source dictionary
 

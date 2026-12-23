@@ -614,7 +614,7 @@ must remain self-verifying without upstream Stores.
 
 Query and Product API/OpenAPI must later gain versioned typed summary descriptors/read endpoints before Web or Agent can consume these
 metrics. They may filter, select and project Artifact-owned typed values but may not load raw IC rows to derive a mean or IR. Browser
-sorting, formatting and plotting remain disposable presentation operations; React never computes an official metric.
+sorting, formatting and plotting remain disposable presentation operations; the browser never computes an official metric.
 
 ## Historical compatibility
 

@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-17
 - Decision maker: repository owner
-- Related: ADR 0103, ADR 0109, ADR 0129
+- Related: ADR 0103, ADR 0129
 - Constitution Impact: NO
 
 ## Context
@@ -22,7 +22,7 @@ currently `DEVELOPMENT_UNFROZEN`, recorded by its repository-owned compatibility
 
 Unless the repository owner explicitly marks a contract compatibility-frozen or externally supported during active development:
 
-1. internal Python APIs, schemas, DTOs, runtime manifests and PostgreSQL data contracts do not require historical compatibility beyond
+1. internal APIs, schemas, DTOs, runtime manifests and PostgreSQL data contracts do not require historical compatibility beyond
    the current architecture's migration, replay and integrity requirements;
 2. Product API contracts may change incompatibly in their current major;
 3. the current canonical contract is updated directly and all in-repository consumers migrate atomically;
@@ -54,18 +54,14 @@ correctness obligations. They are not legacy compatibility and remain mandatory.
 
 ## Relationship to prior decisions
 
-ADR 0103 remains authoritative for FastAPI Routes and DTOs as the Product API authoring authority, canonical OpenAPI bytes and SHA-256,
+ADR 0103 remains authoritative for Rust HTTP routes and DTOs as the Product API authoring authority, canonical OpenAPI bytes and SHA-256,
 immutable Git comparison, compatibility analysis, structural/policy lint and generated TypeScript freshness. This ADR supersedes ADR
 0103's old-client-to-new-server obligation, new-major requirement, old-family support requirement and automatic breaking-diff blocker
 only for contract families explicitly marked `DEVELOPMENT_UNFROZEN`.
 
-ADR 0109 remains the historical record of the A0 correction. This ADR supersedes its post-A0 Product API v2 freeze statement while the
-family is `DEVELOPMENT_UNFROZEN`; its exact one-shot historical authorization remains valid evidence and is not generalized.
-
 ## Consequences
 
-- Product API v2 may adopt PA-1's DB-native Research Authoring Provenance directly while retaining full breaking-diff visibility.
-- A future owner decision can mark Product API v2 `COMPATIBILITY_FROZEN`; later breaking changes then become blockers again.
+- Whether compatibility is frozen is an explicit decision for each contract family.
 - External support or compatibility commitments must be explicit and cannot be inferred from an API major alone.
 - This decision does not authorize unrelated scope changes or weaken current correctness, migration, security or Authority boundaries.
 

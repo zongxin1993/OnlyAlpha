@@ -8,7 +8,7 @@
 
 依次核对相关架构与公开契约、已接受的 ADR、路线图与任务要求，再结合本指南检查当前代码、测试和实际行为。Constitution 是最高规范。架构与契约定义边界，ADR 记录具体决策，路线图描述顺序，任务约定定义授权范围。当前代码和测试只能证明实现现状。不得创建第二份任务验收 Authority，也不得用进度记录或 CI 快照代替现行规范与实际证据。
 
-普通工程任务不得修改 Constitution 或其指纹，也不得弱化或重新解释其约束。任务要求冲突，或无法确认拟议修复符合 Constitution 时，停止受影响的实现并报告 `PLAN_CONFLICT`，说明冲突和需要的决定。若现有代码、测试或下位文档有冲突，上位规范清楚且修复在授权内，指出问题并纠正。范围外只报告，新的架构决定走相应审批流程。
+普通工程任务不得修改 Constitution 或其[固定指纹](docs/governance/PROJECT_CONSTITUTION.sha256)，也不得弱化或重新解释其约束。核验方式见[宪章核验](docs/governance/README.md#提交前核验)。任务要求冲突，或无法确认拟议修复符合 Constitution 时，停止受影响的实现并报告 `PLAN_CONFLICT`，说明冲突和需要的决定。若现有代码、测试或下位文档有冲突，上位规范清楚且修复在授权内，指出问题并纠正。范围外只报告，新的架构决定走相应审批流程。
 
 ### 工程基本准则
 
@@ -21,7 +21,7 @@
 3. **数据库。** 开发需要数据库时，连接现有 Mac Docker 环境中的数据库服务；切换开发主机不迁移或重建该服务。Rust 库单元测试不连接数据库。
 4. **测试范围。** 库单元测试继续使用 `python3 scripts/unit_tests.py`，只运行 `crates/` 下 Rust 库的 Cargo `--lib` 目标。按第 4 节区分每轮验证和显式专项。Backend 一期保留第 4.1 节列出的功能测试及 Cargo 构建、workspace 元数据和差异检查。Rust 库集成测试、Web 整体验证、跨平台复跑等仍须负责人明确授权。
 5. **新增脚本。** 只有负责人明确要求时，才可在工程中新增 Python、Shell 或其他脚本。开发、验证和临时辅助工作均遵守此约束，优先使用已有入口和现成工具。
-6. **产品工程状态。** 本仓库面向后端研发。旧前端、原 Backend 和 Gateway v1 已退役。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI 和执行 Worker。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。新 Web 工程、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
+6. **产品工程状态。** 本仓库面向后端研发。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI 和执行 Worker。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。新 Web 工程、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
 7. **基础组件开发范围。** 除非负责人另有明确指示，本阶段只实现和完善 `crates/` 中职责稳定的基础组件，按各组件的公开契约补齐功能，验证正常输入、边界条件和错误处理的正确性。因子研究统计模块负责按给定输入和统计计划输出客观、可核对的报告。参数搜索、调优实验编排和因子优选等研究决策由外层模块负责，本阶段暂缓开发。
 8. **历史直接清退。** 开发阶段只保留当前契约。API、认证方式、配置或工件发生不兼容变更时，按[第 5 节](#5-兼容发行与质量规则)同批切换调用方并删除旧入口、旧实现、兼容别名、回退路径和失效示例。保留能证明旧输入被拒绝的反例和审计记录。
 9. **币安回测数据来源。** 币安回测及其历史验收使用 Binance 官方接口原件、官方归档或 OnlyAlpha 直连 Binance 留存的原始报文。导入、接线、夹具、测试和正式验收禁止引入第三方历史行情服务。用于时序和经济语义回归的受控夹具须显式标识模拟时钟与规则。整日验收按实际历史证据核定。
@@ -42,7 +42,7 @@
 - `plugs/` 存放市场交易规则、券商接口实现和数据源接口实现。命名分别采用 `onlyalpha-market-<市场>`、`onlyalpha-broker-<服务商>`、`onlyalpha-data-source-<服务商>`。优先用 Rust，Python 为第二选择。
 - 扩展与插件按四层承载：L1 内置算子静态编译、L2 类型化算子 DAG、L3 纯计算 WASM 沙箱、L4 券商与数据源 I/O WASM；L3/L4 均由 wasm-host 承载。纯计算 world 保持零外部导入，I/O world 仅使用经授权的显式宿主能力。禁止以原生 `.so`／`.dylib` 动态库热卸载；不授予任意非确定 WASI，资源越界按 Fail-Closed 处理。目标与迁移边界见 [ADR 0155](docs/adr/0155-unified-json-schema-and-wasm-plugin-host.md)。
 - 根目录的 Cargo workspace 组织 Rust 组件。现行外部 JSON Schema 与插件 WIT 位于 `contracts/`。后端重建由 Rust 实现产品业务、权限、持久化和恢复，负责进程、数据库和外部协议接线。量化计算与交易执行语义由 `crates/` 的 `OnlyAlphaRuntime` 门面拥有；后端负责装配端口、托管生命周期和提供正式 API，不得自持第二套研究、回测或交易主循环。
-- 根目录 `src/` 存放 Rust Backend。`src/cli/` 处理进程命令，`src/storage/` 负责持久化接线，`src/worker/` 托管执行工作。根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，可执行目标名为 `OnlyAlpha`。旧 Python 后端、SDK 和 Gateway v1 按原决定退役，历史源码和协议禁止作为回退或转发接线。目录决定见 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md)。
+- 根目录 `src/` 存放 Rust Backend。`src/cli/` 处理进程命令，`src/storage/` 负责持久化接线，`src/worker/` 托管执行工作。根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，可执行目标名为 `OnlyAlpha`。不得通过退役的后端、SDK 或协议回退或转发。目录决定见 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md)。
 
 以上是工程规则。实际迁移、部署和验收状态以当前工作树和可执行证据为准。具体架构见 [仓库与产品架构](docs/repository-product-architecture.md)、[ADR 0150](docs/adr/0150-product-layout-and-programmable-quant-assets.md) 和 [ADR 0152](docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
 
@@ -58,7 +58,7 @@ Backtest、SIM、LIVE 必须共用 `OnlyAlphaRuntime` 的同一事件主循环�
 
 一个因子只输出一个标量信号。时序和截面因子在每个标的、每个时点各输出一个值，计算定义只声明一个输出端口。声明式因子使用 `<因子名>.json`，其中 `expression` 是一条标量公式。多个相关信号各写一份因子 JSON，并以 `<组名>.group.json` 组合至少两个不同成员。组清单可声明共享参数和子表达式，各成员计算自己的单一信号。Calculation 在读取资产、组清单和计算定义时校验这些约束。[MACD 因子组](examples/tb-lib/indicator/macd.group.json)
 
-因子和策略在 PostgreSQL 中采用可编辑草稿和不可变版本。冻结版本绑定规范化表达式或 WASM 工件摘要、算子注册表版本、精确参数和接口版本。已运行的任务继续引用原版本。TA-Lib 示例按技术指标、K 线形态、统计函数分别收录于 `examples/tb-lib/indicator/`、`examples/tb-lib/pattern/`、`examples/tb-lib/statistic/`。其他开源示例因子集收录于 `examples/factor/<因子源名称>/<因子集名称>/`。`examples/private-assets/strategy/` 收录可导入的策略示例。正式接口行为影响示例时，同步更新示例，通过同一套导入、校验与执行路径验证。因子和策略需要新增能力时先通过正式接口和公开示例证明，缺少覆盖时按 `EXAMPLE_CONTRACT_COVERAGE_REQUIRED` 拒绝。
+因子和策略在 PostgreSQL 中采用可编辑草稿和不可变版本。冻结版本绑定规范化表达式或 WASM 工件摘要、算子注册表版本、精确参数和接口版本。已运行的任务继续引用原版本。TA-Lib 示例按技术指标、K 线形态、统计函数分别收录于 `examples/tb-lib/indicator/`、`examples/tb-lib/pattern/`、`examples/tb-lib/statistic/`。其他开源示例因子集收录于 `examples/factor/<因子源名称>/<因子集名称>/`。策略作者示例见下文。正式接口行为影响示例时，同步更新示例，通过同一套导入、校验与执行路径验证。因子和策略需要新增能力时先通过正式接口和公开示例证明，缺少覆盖时按 `EXAMPLE_CONTRACT_COVERAGE_REQUIRED` 拒绝。
 
 `examples/strategy/` 保留两种策略的 Python 与 Rust 作者示例：单标的双均线（[Python](examples/strategy/moving_average_strategy.py)、[Rust](examples/strategy/moving_average_strategy.rs)）和多标的动量前十（[Python](examples/strategy/weekly_momentum_top10.py)、[Rust](examples/strategy/weekly_momentum_top10.rs)）。每个文件只包含所需导入、一个策略类型及其声明与回调。文件名取入口类型名的 `snake_case` 形式并加相应语言后缀。上下文由宿主提供。策略接口或行为变化时，同步更新两种语言的受影响示例及[接口设计说明](docs/superpowers/specs/2026-11-28-python-strategy-interface-design.md)，核对示例的输入与预期决策。
 

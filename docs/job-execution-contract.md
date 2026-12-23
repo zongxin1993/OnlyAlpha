@@ -79,7 +79,7 @@ COMPLETED 必须同事务拥有完整正式结果；CANCELLED／FAILED 不发布
 
 产品宿主准备冻结输入时，须核对以下身份。`market.source_revision` 使用既有 Revision fingerprint，读取 `market-data-revision:<fingerprint>`；`seals` 使用既有 `seal:` 后的摘要；`segments` 使用每个完整 `[segment_id, content_hash]` 引用的 canonical fingerprint；`versions` 使用原 data_version 字符串的 canonical fingerprint，不要求外部版本字符串本身是摘要。`bar_semantic` 使用原语义记录摘要，`axis` 使用有序 `[instrument_id, bar_start_ns, bar_end_ns, ts_event_ns, revision]` 行列的 canonical fingerprint。完整原值仍由所属 Revision／Seal／segment 证明，不用这些摘要推断权限。
 
-`MemoryBudget` 同时限制行数、传输／保留的逻辑字节及声明分配量；加载前检查计数、整数运算和向量槽位，再从 owning reader 读取精确不可变程序／证书／参数的声明字节数，按当前加载和绑定路径预留工作区，不对每个小因子机械预留存储最大值。该查询只计费、不产生 READY；正文仍需独立完整核验。物理读取使用更小的每次上限，不修改共享 Host 配置；加载中继续计费，超限不 spill。该预算不是操作系统 RSS 限额，RSS 单独实测。正式 Run／Attempt 与完成发布不在输入模块内创建；其后续接线仍须真实 owner 证明。原 Backend 为[旧 JSON 因子程序](factor-program.md)的解码与绑定副本预留 64 倍编码字节，这一倍率随该执行路径退役。
+`MemoryBudget` 同时限制行数、传输／保留的逻辑字节及声明分配量；加载前检查计数、整数运算和向量槽位，再从 owning reader 读取精确不可变程序／证书／参数的声明字节数，按当前加载和绑定路径预留工作区，不对每个小因子机械预留存储最大值。该查询只计费、不产生 READY；正文仍需独立完整核验。物理读取使用更小的每次上限，不修改共享 Host 配置；加载中继续计费，超限不 spill。该预算不是操作系统 RSS 限额，RSS 单独实测。正式 Run／Attempt 与完成发布不在输入模块内创建；其后续接线仍须真实 owner 证明。
 
 受控图证明须由产品构建方在明确的构建准备中写入 PostgreSQL `calculation_build_proof`，精确绑定图／参数、实现／工件、Source 构建语义和固定合成语料；六类案例及逐节点覆盖完整保留。实际作业携带原证明引用，`restore_strategy_inputs` 和恢复缺证只拒绝，不构建、不选择最新证明。Formal Run 和手工策略验证的 owning 读取事务核对该原始不可变事实；逐节点 Witness 使用相同完整正文派生。合成语料不是实际行情事实，不能替代 ClickHouse 切片验证或 Source 权限。
 
@@ -101,25 +101,7 @@ COMPLETED 必须同事务拥有完整正式结果；CANCELLED／FAILED 不发布
 
 AttemptClaim 继续由现有认领模块私有构造，不新增可由客户端反序列化的 claim。CompletedJobCandidate 只由真实 owner 和 joined 证明构造。Backend 派单还要求正式仓储确认提交及既有准入后产生的私有 DispatchPermit；内存结果、任意port实现及外部布尔值不可转换。第一阶段不新增这些权限对象的伪构造器。
 
-## 历史实施分工
-
-下表为原迁移分工，左列保留退役时的名称，现行回测入口见 [Runtime 有限回测](../crates/runtime/src/trading/backtest/playback.rs)。
-
-| 原入口／消费者 | 迁移目的地 | 实施阶段 |
-|---|---|---|
-| private_assets/authoring、private_factor_postgres、Python private_factor_execution | 因子表达式规范化、类型化算子 DAG 编译与精确认证；旧 Python 因子执行路径清退 | 一、四 |
-| strategy_research/execution::observe_graph／run_case、workers/research | 纯因子 Research 向量化执行；解除策略修订与信号图绑定 | 一、三、四、六 |
-| workers/trading_program、strategy::Executor、backtest::next_open | 统一事件主循环；策略读取因子与只读状态，账户访问只在后续交易环节 | 一、三、五 |
-| backtest_service／backtest_worker、RunLoop、Runtime::create/open | 精确输入＋内存会话；新Attempt冻结重算 | 四至六 |
-| job_publication、finite_job | PostgreSQL全成员和唯一发布；GET只读结果 | 二、六 |
-| strategy_validation、frozen_strategy、qualification、strategy_promotion | 读取真实构建与输入验证／正式发布关系；保留各自Authority；其中受控构建证明的直接消费者在第四阶段迁移 | 三、四、六 |
-| runtime::SqliteStore、broker_source_store、perpetual_sources、virtual broker/source_host | 有限内存／持续PG事实适配；退役文件业务journal | 五、七、八 |
-| native host/startup测试、benches、镜像、依赖门禁 | 消费新接口并移除旧Source文件假设 | 八、九 |
-| Product／Agent API、Web与生成类型 | 沿正式入口暴露实际构建／作业状态，不添加特供绕过入口 | 三、六、九 |
-
-第一阶段未改变HTTP响应，因此不生成声称已上线的新端点或schema。涉及接口更新的后续阶段必须同时更新真实 serving 声明、OpenAPI、Agent描述、生成TypeScript与实际入口测试，不能仅改静态JSON。正常人操作和Agent权限边界保持不变。
-
-## 性能计量边界和现有bench迁移
+## 性能计量边界
 
 以下名称是后续观测接线的统一口径；第一阶段没有新增已生效span，也不以契约测试耗时宣称引擎性能。
 
@@ -142,4 +124,4 @@ AttemptClaim 继续由现有认领模块私有构造，不新增可由客户端�
 
 一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 在目标平台上使用同一目标的已安装静态 ELF。重启容器、切换镜像或增加副本不产生写权或执行许可。父子均应核对真实运行身份与冻结工件，进程句柄、原管道、原工作和 Attempt 必须相符。缺证时禁止认领或接纳候选。另行证明进程已退出且已回收。跨平台切换不产生对原 Run 的接管资格。见 [原生执行绑定](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#有限作业执行能力与原工作绑定)。
 
-当前纯契约回归证明规范化身份、精确绑定比较、错误分类和结果计划规则；不证明数据库原子性、证书真实性、CH正文、进程恢复、回测性能或Web产品通过。这些证据分别由[实施计划](superpowers/plans/2026-11-14-research-backtest-pg-memory-framework.md)各阶段取得。
+契约回归用于核对规范化身份、精确绑定、错误分类和结果计划。数据库原子性、证书真实性、ClickHouse 正文、进程恢复、回测性能和 Web 产品行为分别通过相应的实际入口验证。

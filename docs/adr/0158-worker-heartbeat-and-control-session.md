@@ -6,11 +6,11 @@
 
 ## 背景
 
-[ADR 0090](0090-research-execution-attempt-lease-fencing-and-recovery.md) 要求独立连接续租。[ADR 0104](0104-product-command-idempotency-and-kernel-recovery-closure.md) 和[发布契约](../postgresql-job-publication.md#权限和连接)将写权限绑定到唯一控制宿主持锁的 PostgreSQL 会话。另一个连接无法随原会话丢锁原子失效。进程内检查和先查锁后写入均存在失权后续租的窗口。
+[命令与恢复契约](0104-product-command-idempotency-and-kernel-recovery-closure.md)和[发布契约](../postgresql-job-publication.md#权限和连接)将写权限绑定到唯一控制宿主持锁的 PostgreSQL 会话。独立连接无法随原会话丢锁原子失效，进程内检查和先查锁后写入均存在失权后续租的窗口。
 
 ## 决策
 
-对该单写 Backend，独立调度的心跳与其他写操作复用唯一的 `AuthoritySession`，每次续租使用独立短事务。仅替代 ADR 0090 对心跳物理连接的要求。继续执行 [ADR 0151](0151-postgresql-business-publication-and-memory-work.md) 的内存计算、失败恢复与 PostgreSQL 原子发布规则。不新增写连接、登录或角色权限。
+对该单写 Backend，独立调度的心跳与其他写操作复用唯一的 `AuthoritySession`，每次续租使用独立短事务。执行权、锁后时钟和失权处理遵循 [ADR 0090](0090-research-execution-attempt-lease-fencing-and-recovery.md)。继续执行 [ADR 0151](0151-postgresql-business-publication-and-memory-work.md) 的内存计算、失败恢复与 PostgreSQL 原子发布规则。不新增写连接、登录或角色权限。
 
 研究和现货回测均使用 120 秒租期、30 秒心跳和最多三次尝试。每次锁住原 Run 及 Attempt 后以数据库 `clock_timestamp()` 判定，截止时刻及以后禁止续租。核实原 Run 修订、ACTIVE、原 Worker、Generation 及 Research 的尝试号或 Backtest 的 fencing token。调用前的单调时间只用于提前停派和限制操作耗时。提交确认丢失时撤销原会话，恢复方重新取得原单写锁并观察确切结果。
 

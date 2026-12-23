@@ -1,61 +1,10 @@
-# MarketData Pipeline
+# 行情准备与交付
 
-MarketData Snapshot 只表达标准化、聚合后的不可变行情视图。具体指标不再附着在 Bar Subscription 或策略可见的 MarketData View；Factor 通过 Cluster-scoped Indicator Registry 创建和读取强类型 Indicator Snapshot。
+[行情流水线](../crates/market-data/README.md)接收规范化输入，按来源及顺序检查、[行情构造](../crates/market-data-construction/README.md)、闭合 Bar 状态更新、订阅交付规划、计算准备和消费回执的顺序处理。准备完成不授予交易权限。研究和交易可复用[因子定义](factor.md)，各自管理计算状态和执行资格。
 
-本文的 Cache、Aggregation、Dispatcher 与 Cluster 边界属于 Trading Runtime。Research 可以复用 canonical Bar、Indicator
-和 Factor 定义，但只拥有 Dataset/Calculation/Result state，不为结构对称创建 Trading Cluster 或交易 authority。
+## 输入与构造
 
-## 1. Provider 输入
-
-Pipeline 有两种 provider 入口：`process_bar(OnlyBar)` 处理 provider-native 已关闭 Bar；
-`process_trade(OnlyTradeTick)` 只在 Construction Graph 存在 `TRADE → BAR` lane 时驱动已注册 executor。
-Strategy 的交付语义始终是 closed Bar，raw Trade 不会直接 dispatch。executor 未闭合 Bar 时不产生
-Cache/Snapshot/dispatch；闭合后的真实 Bar 进入与 provider Bar 共用的 commit 路径。
-
-Provider Bar 要求 `ts_event == bar_end`、Runtime Clock 不早于事件、BarType 内顺序单调；重复、乱序、
-迟到与修订默认拒绝，不静默覆盖已用于策略决策的数据。
-
-## 2. 固定数据准备顺序
-
-```text
-校验/去重 → Runtime Aggregation Manager → 已关闭 Bar 校验/Cache
-→ 不可变 MarketData Snapshot → Dispatcher → Cluster Pipeline
-→ scoped Indicator → TimeSeries Factor → CrossSection Factor → Required Factor Barrier → Strategy
-```
-
-Pipeline 内是直接同步调用，EventBus 只传播完成事实。`OnlyDataReadyBarrier` 的 Cache、Aggregation、
-Indicator、Required Dependency 和 Snapshot 五项全部 ready 后，Dispatcher 才能执行。
-
-## 3. 聚合与 Session 边界
-
-一个 Trading Runtime 的 `OnlyBarAggregationManager` 按 Construction Lane ID 持有 Executor；多个 Cluster 用引用计数
-共享相同 Recipe 与 Source Binding 的结果，不共享可变策略状态。当前同一 Bar Semantic 的 Native 与 Derived
-Construction 不能同时激活，显式报 `RUNTIME_CONSTRUCTION_LANE_CONFLICT`。派生处理顺序是 dependency level
-递增、同层 Construction Lane ID 递增；edge 声明和 Cluster 注册顺序不参与执行顺序。
-
-`OnlyTimeBarAggregator` 使用 `OnlyTradingCalendar.session_intervals_for_trading_day()` 锚定窗口，区间
-`[start,end)`，不对 Unix timestamp 取模。上午、午休、下午、夜盘、DST 与特殊 Session 由同一 Calendar
-解释，禁止跨 Session 拼接。Session 尾部不足一个目标周期默认 DROP；REJECT 可配置。首版不生成 partial，
-因此 Snapshot 的 `latest_closed` 不可能隐式返回 partial。
-
-固定时长 Bar 的 canonical semantic 分别绑定 `window_minutes`（Bar 覆盖时长）与 `stride_minutes`（输出网格间隔）；
-旧 `step=N` 不再被配置、Contract 或持久化入口接受。现有 `TIME_BAR@1`
-由 `OnlyAlignedTumblingWindowPolicy` 实现且只接受 `window == stride`；rolling semantic 使用独立的
-`ROLLING_TIME_BAR@1` recipe identity，但执行仍 fail closed，尚未启用 sliding policy。
-
-`OnlyBarConstructionRecipe` 是 Native/Derived construction 的唯一 Authority；`OnlyBarType` 只绑定 instrument 与
-`OnlyBarSemantic`。Resolution plan schema v3、Construction identity schema v2 与 Bar semantic schema v3 才是
-当前持久格式；旧 identity 不静默重解释，读取时要求 rebuild。
-
-Construction Graph schema v1 使用 typed BAR/TRADE provider input node；TRADE→BAR 可以表达和持久化，
-未注册的 TICK_BAR/VOLUME_BAR/VALUE_BAR executor fail closed。TIME_BAR@1 由 Algorithm Registry 的 factory 创建，
-Manager 不选择具体算法。Runtime Lane ID 绑定 output、recipe fingerprint 与 source binding identity；
-Dataset 的 ConstructionIdentity 仍是独立的 durable evidence。Bar Subscription schema v3 与 Aggregation checkpoint
-participant v3 拒绝旧格式并要求 rebuild。Compiled Graph 以 provider lane 和 derived lane 为路由 Authority，按
-topological level、lane ID 稳定顺序同步传播到 fixpoint；任一 Construction executor 失败都会令
-Manager fail-stop，且在有效 constructed Bar 进入 Cache/dispatch 前失败。
-同一 provider trigger 返回重复 BarType 也属于 executor result contract violation，由 Manager 在 transaction 内 fail-stop；
-后续调用必须先完成 Construction recovery，Pipeline 的防御检查不拥有该 transaction authority。
+已闭合的原生 Bar 和经注册构造器生成的闭合 Bar 进入同一状态边界。逐笔成交输入只按已声明的通道处理。事件时间、来源序号、逻辑初始化时间、交易日和时段都由输入及日历确定。不能跨休市区间拼接窗口，也不能用本机时间补齐缺口。
 
 ### Rust Construction library boundary
 
@@ -93,13 +42,6 @@ executors before a single replacement. It requires the receiver's expected typed
 not import another configuration. Duplicate rows, owner aliases, foreign contexts, malformed states and count mismatches
 reject without changing the prior state or recovery-required flag. Row order may normalize; history order never does.
 
-The retired Python Runtime used aggregation participant schema3, distinct from the Rust Construction component schema4. There is no
-fallback, conversion, production cutover, existing-history mutation or real restart/upgrade certification in this module.
-Future admission must separately bind Generation, immutable input and checkpoint authority, preserve durable history and
-prove real lifecycle behavior. Shared vectors demonstrate common valid semantics only; Python defects in absent unregister,
-checkpoint duplicate collapse and permissive readers are not Rust requirements. See the
-[Construction design](superpowers/specs/2026-10-18-rust-market-data-construction-design.md).
-
 ### Rust composed preparation boundary
 
 `crates/market-data/` composes the existing Construction, State, Delivery and Calculation owners. The program binds exact
@@ -108,17 +50,14 @@ has one Source owner; native and derived ownership cannot overlap. Inputs carry 
 Closed Bar roots advance strictly; Trade roots can share event time under increasing sequence and can yield no closed Bar.
 An ordered-prefix SHA-256 chain binds receipts to earlier admitted inputs without reserializing retained history for each Bar.
 
-Calculation runs through the Infrastructure-owned managed Python worker port. Readiness uses each scope's current intended input
+The [CalculationPort and PreparationConsumer interfaces](../crates/market-data/src/model.rs) bind calculation and delivery to the program. Readiness uses each scope's current intended input
 position, including explicit unobserved optional inputs. A route plan alone never proves invocation: each result reports actual pure
 consumer invocation/outcome. A failed or uncertain consumer quarantines only its Cluster; shared construction/state or unknown/malformed
 calculation receipts fail-stop this component until explicit complete restore. There is no automatic retry or process recreation.
 
 Component checkpoint schema3 captures all Source managers, State, planning watermarks, scoped calculation bundles, expected input
 positions, last attempted Bars, ordered frontiers, latest actual preparation receipts and quarantines under caller-expected SHA-256.
-The consumer is deterministic
-and non-effectful: it owns no recoverable trading truth. This component is not an official Runtime participant, Source-grant or gap
-continuity proof, Research Evidence, economic execution or deployment/history migration. Python remains the active Runtime reference.
-See the [composition design](superpowers/specs/2026-10-18-rust-market-data-pipeline-design.md).
+The consumer is deterministic and non-effectful. Its receipt cannot prove Source admission, input continuity, Research qualification, a strategy callback or economic execution.
 
 The composed checkpoint includes a derived composition manifest binding each manager checkpoint SHA-256 to its exact root-frontier
 projection and the global ordered input prefix. Neither older manager bytes nor an older manager-plus-binding can be transplanted
@@ -128,11 +67,7 @@ may legitimately lag. The externally retained expected checkpoint digest is the 
 not authentication of a fully rewritten checkpoint accompanied by an attacker-chosen expected digest. It does not interpret or
 redefine a custom Construction executor's opaque state.
 
-Prepared output schema2 additionally exposes immutable scoped Delivery plans alongside actual preparation receipts. Current Rust consumers
-use this explicit schema; no schema1 output reader or fallback is retained. The plans remain data projections, not proof of Strategy execution.
-The Infrastructure Strategy coordinator uses `NoCalculations` here to avoid consuming the same algorithm input twice, checks the accepted
-preparation receipt, then invokes its separately owning Strategy executor. Checkpoint schema3 retains each latest actual preparation receipt with its input prefix. Its `program_fingerprint` binds the exact immutable Program already held by this owner.
-A downstream Strategy cut must match this Pipeline-owned acknowledgment, not an independently asserted coordinator prefix.
+Prepared output schema2 exposes immutable scoped Delivery plans alongside actual preparation receipts. A downstream Strategy cut must match the Pipeline-owned acknowledgement. A plan alone cannot prove an invocation.
 
 内部 v3 检查点上限为 64 MiB。恢复先核对原文字节摘要、紧凑编码、Program 指纹及各子记录的结构和归属，再调用构造工厂和计算端口创建候选。候选的恢复和校验全部成功后才替换现有状态。
 
@@ -156,23 +91,14 @@ Validation failures leave configuration/cursors unchanged. The returned plans ar
 that callbacks occurred. Actual Cluster error isolation and all calculation barriers remain the coordinator's responsibility.
 At-most-once planning applies within a continuously active registration; unregister retires that lifetime and its cursor.
 This does not grant actual execution on re-registration, global historical ID uniqueness or durable exactly-once execution.
-The future Runtime coordinator must enforce its own exact lifecycle/admission and ADR0009 execution guarantees.
 
-Subscription component schema1 is Rust-owned and distinct from Python subscription schema3; there is no fallback reader.
+Subscription component records use schema1.
 Delivery checkpoint schema1 binds exact Engine/Runtime and all registrations (Cluster ID, subscription record, nullable
 last-planned event nanoseconds). Receiver configuration must already match exactly; restore never adopts another configuration.
 Strict fields/types, duplicate rejection, nested graph equality and exactly representable Domain timestamp checks precede
-one replacement. Parsed state grants neither execution authority nor proof of durable history/Generation readiness. This
-component is not registered in the official Runtime checkpoint system; activation, causal binding, real restart/upgrade and
-existing-history integrity require separate scoped work.
+one replacement. Parsed state grants neither execution authority nor proof of durable history or Generation.
 
-The Python reference retains its current official implementation. Common vectors exercise real Pipeline/Dispatcher calls;
-coercive result readers, decoded ready barriers and unbounded historical slice sets are classified reference limitations,
-not Rust expected behavior. See the [Delivery design](superpowers/specs/2026-10-18-rust-market-data-delivery-design.md).
-
-## 4. Cache
-
-`OnlyMarketDataCache` 是 Trading Runtime 所有的可变内部真值，按 BarType 保存 latest closed、history 与单调 version。
+## 行情状态与查询
 只有 Pipeline 可更新。Cluster 不获得 Cache 引用，只读取 Snapshot 中复制为 tuple/MappingProxy 的数据。
 
 ### Rust State library boundary
@@ -197,68 +123,16 @@ series has positive version >= retained length; checkpoint history cannot exceed
 all rows plus exact receiver owner/config before replacing state. It never unions, coerces, trims malformed imports or
 silently converts old records.
 
-This library is not admitted as a Runtime checkpoint participant. The actual Python `market-data.cache` participant remains
-schema 1; its registration, reader and stored artifacts are unchanged. Future activation requires separately authorized
-outer Generation/Source/Construction binding, historical migration/integrity and real restart/upgrade evidence. Cache-only
-restore and common Python/Rust vectors cannot certify these properties or a user-visible latency improvement.
-See the [selected design](superpowers/specs/2026-10-18-rust-market-data-state-design.md).
+## 因子就绪与重放
 
-## 5. Indicator 与 Factor Ready Barrier
+按[因子执行与可见性](factor_pipeline.md)检查各自依赖、可见时点、质量与预热状态。就绪依据来自计算方。行情视图不创建指标实例，策略不从注册表取未绑定的值，缺失或未知状态不能由界面推断为就绪。
 
-Cluster Pipeline 按完整 Runtime/Cluster/Factor/Indicator Scope 更新匹配 BarType 的 Indicator，再按稳定依赖计划执行 Factor。Indicator/Factor Snapshot 的 Ready 与质量显式输出；Required Factor 未 Ready 时 Strategy 不执行。Runtime/Assembly 不识别具体指标，Strategy 不读 Indicator Registry。
+[不可变快照](../crates/market-data/src/state/record.rs)校验作用域、主 Bar、已更新序列、历史与质量信息。查询只能收窄可见范围。最新闭合值与同一事件时间的值分别检查，不能把其他周期的旧值当成本周期新值。
 
-## 6. Snapshot
+有限输入用 [Axis](../crates/market-data/src/finite_input.rs) 检查半开区间、行数及连续性。[FrozenMarketObservations](../crates/market-data/src/observations.rs) 按冻结摘要读取闭合 Bar 和连续修订，分别提供指定截点可知的最新版本和最初闭合的可见前缀。修订不得静默覆盖已参与决策的输入。
 
-`OnlyMarketDataSnapshot` 使用 Unix 纳秒 ts_event/ts_init、Runtime/Cluster Scope、主 Bar、当前时间片 updated
-BarTypes、latest closed/history、TradingDay、SessionType 和 quality flags。所有映射只读，Bar 本身 frozen。Cluster View 只包含其订阅的 BarType。
+[统一 Runtime](../crates/runtime/README.md) 负责事件推进和策略执行。库内交付回执不能证明产品已接入实时行情、模拟交易或实盘交易。
 
-Snapshot 通过 `from_record` 恢复内部记录，复用 Domain 的 Bar 和 BarType 读取。Snapshot 校验作用域、主 Bar 锚点和历史关系，并保留精确纳秒和历史版本。
+## 标准数据入口
 
-查询 API 包括 `latest_closed/require_latest_closed/current_partial/was_updated/require_same_event_time`、
-`history`。`require_same_event_time` 只接受 `bar_end == primary_bar.end`。
-
-## 7. 主周期与多 Cluster
-
-PRIMARY_ONLY 下，默认主周期是订阅中最小 fixed-duration stride；显式 `primary_bar_type` 覆盖。若含 Tick/Volume/Value
-等不可自然比较 Bar，必须显式指定。只有主周期在 `updated_bar_types` 中时才调用，每 Cluster/纳秒时间片
-最多一次。多个周期同时关闭仍只调用一次，策略从 Snapshot 读取其他周期。
-
-Dispatcher 按稳定 Cluster ID 遍历，不以注册顺序表达业务依赖；单 Cluster 异常形成失败结果，其他 Cluster
-继续。Runtime 装配中 Dispatcher 将执行委托给 ClusterManager，FAILED/STOPPED Cluster 不再调用。不同
-Runtime 的 Cache、Aggregator、Indicator 和 Dispatcher 实例完全隔离。
-
-## 8. 缺失数据与不完整 Bar
-
-默认 Missing Policy 为 REJECT；可用 SKIP_WINDOW 明确跳过受损窗口。EMIT_PARTIAL、INSERT_EMPTY、
-FILL_FORWARD 与 TRUNCATE 接口已预留但首版明确拒绝，避免把无成交、缺失、停牌或闭市混为一谈。
-
-## 9. 重放
-
-Event、Bar Subscription、provider-Bar Update Result、Snapshot 和 Dispatch Result 均提供稳定 DTO。Trade construction
-使用独立 immutable result，保留 input Trade 和 constructed Bars，不伪造 provider base Bar。Event/Snapshot 保存
-Unix 纳秒，Bar 保存 Decimal/UTC/强类型 Domain DTO。相同序列在新 Runtime Pipeline 中重放，Snapshot、
-主 Bar、updated types、调用次数与调用时刻一致。Backtest、Sim 与 future Live 共用同一 prepare/dispatch 语义。当前
-Backtest 已装配完整同步路径，SIM 已装配 realtime/streaming path。
-
-历史 Trade bootstrap 与正常实时 Trade 共享 Processor 的 scope/source/instrument/lookahead/dedup/sequence/gap/quality admission，
-但 consequence authority 显式分离：bootstrap 只进入 Construction，不更新 realtime execution-reference projection；正常实时
-Trade 按 Runtime 已组合的 Construction/Reference requirement 执行 construction-only、reference-only 或二者。一个
-Trade-trigger transaction 若产生重复 BarType，会在 Cache、Indicator、Snapshot 与 dispatch 前 fail closed，避免映射覆盖造成
-静默丢失。
-
-## 10. 已知限制
-
-- 支持 provider-native 1m TIME Bar 到同标的、同价格类型、derived N>1 分钟 TIME Bar；产品层仍须独立限制请求范围。
-- Domain 接受任意正数 fixed-duration window/stride（stride 不大于 window）；当前 Resolution 层对超过 240m
-  返回 `BAR_RESOLUTION_UNSUPPORTED`。
-- 尚无正式 Tick/Volume/Value Aggregator、partial Bar、修订替换或自动填充；Construction executor state 已纳入
-  graph/lane-aware checkpoint 恢复。
-- 核心路径同步串行；长策略 callback 会阻塞该 Runtime 的后续输入。
-- Pipeline/Dispatcher 已装配进同步 Backtest RuntimeContext 与 SIM streaming path；Live 的 Real Broker 组合尚未实现。
-- Indicator 值首版限 Decimal/int/string/bool/None，复杂向量需后续稳定 DTO。
-
-## 11. 标准数据入口
-
-Pipeline 不负责连接、读文件、推进 Clock、Source 去重或数据质量判定。所有生产输入先成为带 Source/Sequence/Version/Quality 的
-`OnlyMarketDataInboundUpdate`，实时经独立 Queue、历史经 ReplayService，再由 `OnlyMarketDataProcessor` 调用 Pipeline。输入
-Quality 合并进 immutable Snapshot；重复 Update 在 Pipeline 前停止。
+连接、文件读取、时钟推进和来源核验各归对应组件。上游核对来源、序列、数据版本与质量后，才可把规范化输入交给行情处理流程。去重不得丢失真实修订，快照保留质量信息。现行数据源入口见[插件能力](plugin-capabilities.md)。

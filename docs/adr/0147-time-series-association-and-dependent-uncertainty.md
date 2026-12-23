@@ -4,7 +4,7 @@
 - Decision: owner requires dependence-corrected uncertainty in the first single-instrument Research
   and approves paired stationary bootstrap as the sole first-release uncertainty method.
 - Constitution Impact: NO
-- Related: ADRs 0082, 0119, 0143, 0145, 0146.
+- Related: ADRs 0082, 0119, 0143, 0145.
 - Owning contract: [Research time-series statistics](../research-time-series-statistics.md).
 
 ## Decision
@@ -34,5 +34,5 @@ path in this slice. Weak-dependence/stationarity assumptions and finite-sample l
 visible. Short/gapped/degenerate inputs yield unavailable uncertainty without IID fallback.
 
 This adds no second Research authority, Statistics crate, orchestrator, automatic search or LIVE
-permission. It refines ADR 0145/0146 first-release requirements: uncertainty cannot be deferred.
+permission. It refines ADR 0145 first-release requirements: uncertainty cannot be deferred.
 Pure statistical execution is a prerequisite, not completion of the Research/Product vertical slice.

@@ -1,40 +1,17 @@
-# Execution Authority
+# 交易执行与经济事实
 
-The durable Trade chain is `Broker Update → immutable Prepared Transaction → Runtime Persistence Store → ordered Projection →
-Projection Ready → durable Outbox`. Each Fill is an independent transaction; the Order is the cumulative authority.
+[Execution](../crates/execution/README.md)组合所属组件并协调经济状态转换。[Runtime](../crates/runtime/README.md) 按统一事件顺序驱动。有限回测以冻结输入重算并整体发布，持续交易按[持久化与恢复契约](rust-runtime-persistence.md)保留事实、投影和对账进度。适用的交易规划见[成交处理](execution_trade_planning.md)。
 
-PR4.3.2 opens Generic T0 Cash LIMIT BUY OPEN partial-fill accounting. Order alone determines terminal Fill; Position/Allocation
-retain exact cumulative cost; independent Order Fee Accrual converts cumulative fee targets into Fill deltas; cash and Risk
-reservations consume incrementally; Account, Strategy Ledger and Risk receive explicit deltas. Each Fill remains one immutable,
-Projection Ready transaction with a contiguous per-Order Fill index. Duplicate Fill identity is idempotent and conflicting payload
-fails before authority mutation. See ADR 0049, ADR 0050 and `execution_trade_planning.md`.
+## 成交、撤单与释放
 
-PR4.3.3 adds the plugin-owned deterministic Virtual Broker Fill Plan and complete Generic T0 Cash LIMIT BUY OPEN Multi-Fill
-Recovery. WHOLE, legacy MAX_PER_BAR and explicit SCHEDULE share one execution chain; ONE_PER_BAR and ALL_DUE produce one
-independent immutable Runtime transaction per Step. Broker execute-before-publish, Commit, Projection, Outbox and partial-plan
-checkpoint boundaries recover through the existing phases. The same Fill Plan is now also proven for Long Close.
+- 每次成交独立核对订单身份、成交身份、顺序和完整载荷。同一事实重复到达不得重复入账。相同身份携带冲突内容时保留证据并对账。
+- [订单](order.md)累计成交。部分成交后仍需处理剩余敞口。订单终态与成交分别记账，撤单、拒绝或过期不能生成虚假成交。已经受理的事实与降险动作不能因新增风险预算耗尽而丢失。
+- [费用](fee.md)按成交或订单累计目标计算本次差额，Account 与 Strategy Ledger 消费同一经济事实。[风险预留](risk.md)与资金、仓位预留分别依所属组件规则消耗和释放。
+- 发送结果未知时，恢复、观察和对账始终沿原订单进行。实时恢复应核对有序事实、未决后缀和连续性。计时与诊断不能替代连续性证明。
 
-PR4.4.2 completes the deliberately narrow Close slice in that same chain: `GENERIC_T0_CASH + LIMIT + SELL + CLOSE + LONG +
-NETTING`, cash account, one currency and Margin disabled. Every partial or final Fill is an independent transaction. The Planner captures existing Position, Allocation,
-Position Reservation, Risk Reservation, Account, Strategy Ledger, fee, settlement and valuation authority before producing one
-immutable transaction. Its projection order is Order, Position, Allocation, Settlement, Order Fee Accrual, Fee, Account,
-Strategy Ledger, Position Reservation, Risk Reservation, Risk and Valuation. Removed non-durable execution source is absent;
-unsupported shapes fail closed.
+## Attributed Close Cost
 
-Position is the single realized-PnL authority: `(fill price × fill quantity - exact released cost) × multiplier`. Position and
-Allocation use one cumulative-cost reducer; partial fills release `cumulative cost × fill quantity / quantity before`, while the
-final Fill releases every remaining cost unit and sets cumulative cost exactly to zero. Allocation, Account, Strategy Ledger and
-committed fact consume that exact delta. Gross cash inflow is sale notional,
-net cash inflow is notional less the authoritative Fee instruction. Close carries no cash Reservation; its Position Reservation
-is consumed inside the same ordered projection batch. Existing Fill identity/index, Coordinator, recovery phases, Event Gate and
-at-least-once Outbox semantics are unchanged. Partial Fill Cancel/Reject/Expire uses an `ORDER_TERMINAL` transaction with stable
-`ETERM-...` identity, no Trade ID and four ordered projections. Same identity/same payload is idempotent; a conflicting payload
-fails closed. Terminal Facts are excluded from Trade Results. Short, Hedging, CloseToday/CloseYesterday, Futures/Margin and
-SIM/Live products remain outside this implemented Backtest scope. SIM 的相同经济 shape 由共享 Trading Kernel 和独立 streaming
-product tests 证明；Live 仍是未来目标。See ADR 0053 and ADR 0068.
-# Attributed Close Cost
-
-`OnlyTradeExecutionTransactionPlanner` 在 reducer 前创建 `OnlyAttributedCloseCostAuthority`。只有 builder 调用平均成本归约函数；Position 和 Allocation reducer 安装 Authority 给出的 after state，不再独立计算 released cost 或 PnL。缺失 Allocation、scope 冲突、数量不足或 Position 成本无法由 Allocation 聚合解释时，在 commit 前 fail closed。
+按 [ADR 0053](adr/0053-complete-durable-long-close-lifecycle.md)，平仓成本由订单所属 Allocation 的精确累计成本和数量计算一次。Position 汇总仓位，共用同一份成本释放与损益增量。账户均价不能代替归属策略的成本。末笔释放全部剩余成本，账户、策略账本及正式事实不得重新计算。
 
 ## Rust component execution boundary
 
@@ -56,7 +33,7 @@ Within one immutably borrowed read operation, complete current-owner and configu
 
 The Store port is the sole durable execution authority: atomically commit Prepared + pending Events, verify the immediate predecessor Ready, install ordered component results, durably mark Ready, then expose business/outbox results. Public technical projection installation requires the exact owning Store record; completion requires its observed Ready state. Events have stable identity and at-least-once delivery. Applied progress is a rebuildable index. Failure retains the installed prefix, blocks new plans and proceeds by forward recovery; no cross-component rollback, blind UNKNOWN retry or alternate order identity is introduced.
 
-New-risk history budgets cannot block accepted observations, fills, cancellations, releases or proved close. Extended safety history remains complete and fresh-reader recoverable. These admission ceilings are not physical storage quotas; the official durable owner still needs storage pressure handling. Actual-file test adapter reopen evidence is technical library evidence, not official Runtime startup, Shipping UI or deployment-upgrade certification. See the [design](superpowers/specs/2026-10-19-rust-execution-design.md) and existing migration gates.
+New-risk history budgets cannot block accepted observations, fills, cancellations, releases or proved close. Extended safety history remains complete and fresh-reader recoverable. These admission ceilings are not physical storage quotas; the official durable owner still needs storage pressure handling. Actual-file test adapter reopen evidence is technical library evidence, not official Runtime startup, Shipping UI or deployment-upgrade certification.
 
 Rust Prepared schema1 is an isolated comparison representation with ordered atomic component groups: Order, Position+Allocation+sell hold, Account+cash holds, Strategy Ledger+cash holds, Risk, then Execution fee/settlement/identity metadata. The full committed payload binds every result before installation; all prefixes remain non-business-visible. It is not Python Prepared schema4, does not decode that wire format, and does not change the existing formal Runtime projection order. Official admission must resolve the owning integration/public-contract and history gates atomically; this library introduces no adapter or compatibility fallback.
 
@@ -69,7 +46,6 @@ Generic T0 monetary inputs explicitly bind currency, resolved notional and HALF_
 Market and valuation source references identify immutable evidence occurrences within their respective family. Reuse for a new request, watermark or payload is rejected. Positive quantity/exact gross can resolve to zero currency settlement; this does not make the Fill absent or waive price/quantity/settlement proof.
 
 Rust cash Settlement now consumes explicit Calendar/policy input and owns registration plus `SETTLEMENT_MATURITY` through the existing coordinator; metadata schema5 replaces the former settlement alias-only map. See [Settlement](settlement_model.md#rust-settlement-responsibility-and-admission-boundary) for supported economic shapes, preserved resource bounds and deferred activation/history gates.
-
 
 Native metadata schema5 includes the Margin owner. Explicit collateral declarations join ADMIT/FILL/TERMINAL atomically; UNKNOWN/cancel request do not release, actual closing Trade relations determine lifecycle-bound release. The existing six projection groups and Store authority remain. See [Margin](margin_model.md#rust-margin-responsibility-and-consumer-boundary) for capability and source-admission boundaries.
 
@@ -87,40 +63,31 @@ The Infrastructure [native Runtime persistence adapter](rust-runtime-persistence
 (`DurableFactPort`) and the in-memory session. It preserves this library's opaque commit capability and six-owner projection
 order; it does not activate a formal Runtime.
 
-
 Complete six-owner payload Values may be shared as a private immutable codec image while the component data is unchanged. This memo stores only the checkpoint data produced by the original owner readers, never Ready, Store, lineage, reconciliation or admission proof. Every outward source observation still reads its actual current Store and checks the complete owning lineage independently. Detached checkpoints are owned copies and cannot mutate the memo.
 
 The candidate invalidates its own image before any planning mutation, including the checkpoint-based Risk-denial preview. Every projection-install attempt clears the image before calling an owner restore reader, including failed attempts. Component restore constructs and validates a fresh instance before replacing the old one. Sequence and pending-projection control are serialized from their current fields and are never part of this memo. Public checkpoint/Prepared schemas, canonical bytes and identity formulas are unchanged.
 
 `Components::fork_ready` copies an independent typed in-memory head only after requiring no pending projection, the exact current Store head, and the original full reconciliation. The Runtime adapter reads the actual complete record source and reconciles the copy again. Planning may copy its already source-checked component data before applying its explicit input, without replaying its own checkpoint journals. These copies grant no commit, admission, external dispatch, source freshness or crash-recovery authority; persisted checkpoint readers and original recovery remain unchanged.
 
-
 The private payload codec image stores the six complete Values and their canonical SHA-256 values together in one `OnceLock` initialization. The hashes are derived from those exact immutable Values and are invalidated with them before every owning mutation. Ready and reconciliation readers take their current-owner hash expectations only from that same private image; no caller can pair supplied hashes with unrelated Values. Actual Store/head, every retained row, scope, predecessor and Ready checks are still performed independently for every query. Configuration hashing may be reused within one immutably borrowed row scan without removing any per-row configuration comparison. This caches deterministic encoding data, never a successful source comparison or authorization.
-
 
 Execution configuration schema1 retains its exact original fields, Account checkpoint4 constructor and genesis identities. Configuration schema2 adds only the mandatory fixed `account_checkpoint_version: 5` field and is restricted to BACKTEST. It selects Account's explicit `new_checkpoint5` constructor; there is no first-row inference, latest selection, retry of another codec or implicit conversion. The complete configuration participates in its original fingerprint, so the new variant has a distinct execution identity while the Strategy Revision remains unchanged.
 
 Every Account projection must use the version selected by its Execution configuration. Cold restore, cached payload images, projection installation and original typed-after copies enforce this binding, including idempotent projection returns. Persisted checkpoint restore remains the owning reader's responsibility. Account checkpoint5 enforces its explicit 16 MiB bound on the equivalent complete expanded checkpoint; this BACKTEST resource profile does not impose a new bound on checkpoint4 or alter LIVE safety paths. Existing single-Step/Record decoder and transport limits remain unchanged.
 
-
 The private immutable Prepared canonical body and its validated derived fields are shared by native `Arc`. Construction and cold transport decode each validate their complete body before deriving data. Cloning preserves the original planner-origin flag, shares an existing immutable expansion when present and drops the optional linear typed after-state. Compact copies retain exact canonical data while releasing optional expanded and typed state; passive observations also remove planner origin. Sharing data never creates that state or upgrades decoded data into a new-commit grant. Equality retains complete Value semantics, and `record()` returns an owned detached complete Value. Canonical encoding, identities, Debug and every Store/projection/source check remain unchanged; no Serde `rc` feature is introduced.
-
 
 `Record::with_observed_flags` creates an independent data snapshot from an existing immutable Prepared and newly supplied flags; it rejects delivery before Ready. It shares only the immutable Prepared allocation and never changes earlier snapshots, the Prepared planner-origin marker or canonical body. Supplied flags do not prove Store readiness and grant no commit, completion, dispatch or recovery authority. Every caller must retain its original owning Store and source checks.
 
 During a partial projection installation, a cold selected-owner digest reads only that actual owner's complete canonical checkpoint bytes and its owning SHA-256 result; Account still checks its explicitly selected checkpoint format. A warm complete codec image can serve the same selected digest without recapturing history. A cold selected read does not install a partial six-owner image. The final completion, public checkpoint and full-source readers retain their original complete six-owner captures and checks. No Store observation or readiness proof is retained by this optimization.
 
-
 `Prepared::input_fingerprint` returns the unchanged SHA-256 of its complete canonical input. Original transaction-identity validation computes it from that actual immutable input. A private `OnceLock` shares only this derived encoding data together with the same immutable body across Clone; cold decoding creates and validates its own new body and memo. Neither the memo nor its initialization enters equality, serialized bytes, identity formulas or planner-origin authority. It does not certify a Store, source cut, Ready state or permission to commit.
 
-
 `Record::observation_snapshot` explicitly removes planner origin and any transient typed after-state while sharing only the existing immutable canonical body and its pure input-fingerprint memo. It validates observed Ready/delivery flags with the original delivery-before-Ready rule, leaves the source and earlier snapshots unchanged, and grants no new commit, dispatch or Ready proof. The private Backtest Memory Store uses this passive snapshot when marking an already committed record Ready, preserving the original transport-roundtrip authority drop without copying or decoding its validated body again. Ordinary cloning and `with_observed_flags` retain their original origin semantics; external and legacy transport decoding still performs the full original canonical verifier. Full canonical bytes, equality, identity formulas, source checks and recovery readers are unchanged.
-
 
 `Components::position_order_view` is a fixed current-use canonical read query, guarded by the same complete `ready_source` checks as `state`. Its current schema2 data fields are `schema_version: 2`, `orders`, `active_order_ids`, `position_accounts`, `position_allocations`, `economic_version` and `position_checkpoint_fingerprint`. Position, Account and metadata fields retain their original sources; the last field is the SHA-256 of the complete current canonical Position checkpoint. Under the same immutable owning query, each metadata Order reference passes the actual Order owner's scoped `get`, then its complete borrowed snapshot inventory is checked in reverse for exact identity, cluster, Runtime and Account and equal cardinality. Omitted, orphan, duplicate or foreign ownership cannot yield an empty activity list. The active IDs are sorted and use the original five terminal states; CREATED, SUBMITTED, ACCEPTED, PARTIALLY_FILLED and PENDING_CANCEL remain active, including a nonterminal Order with UNKNOWN submission. The pure typed status helper provides no Source, Ready or dispatch authority. Native consumers require schema2 and reject missing, duplicate or unowned activity IDs rather than falling back to per-Order source queries.
 
 The query does not reconstruct Ledger timelines or Account receipt histories, calculate another economic result, change any checkpoint/identity bytes, or cache a successful source proof. Missing, foreign, unready and pending source remains unavailable. The complete state/checkpoint readers remain in use for callers that need them. Schema2 is an explicit current query contract; it does not convert retained facts or authorize another artifact to read historical work. The Order owner's borrowed `snapshots()` iterator includes its complete immutable current inventory, including terminal entities, without filtering or dropping missing metadata relationships.
-
 
 Prepared carries a private, nonserialized pure-transition data slot alongside its exact immutable body. Canonical transport decoding and initial planning leave it absent. Only a successful private coordination continuation may establish it: the continuation must enter with no pending index, the exact predecessor sequence and all six actual current-owner hashes equal to the original six before-hashes, then perform the original ordered installation, Ready observation and complete validation. Partial/lost-index recovery, reused result owners and the full-Ready shortcut cannot establish a new slot. Clone may share this data with the same body without changing planner origin; passive observations still remove planner origin and typed after-state. The slot does not mean aggregate reconciliation matched, current source exists or any action is authorized.
 
@@ -128,9 +95,7 @@ A cold body must still pass the original independent genesis/ordered-owner repla
 
 Valuation metadata validation scans Account’s borrowed original valuation intents in their complete journal order. It retains every existing mark-shape, watermark, source-alias and exact final metadata comparison, while avoiding an unrelated complete Account checkpoint encoding and parse. This data access does not change the source/Ready, projection, recovery, configuration, time or economic checks.
 
-
 The technical `Store` Port has an additive optional `read_prefix(sequence) -> Result<Option<Vec<Record>>, Error>` data query. Its default returns `None` without a head query or any `get` callback. Core then retains its original per-record `get` immediately followed by Account-format, Ready, exact sequence/configuration and complete six-owner lineage validation; it does not collect a generic Store before validating earlier records. `Some` must contain exactly the requested ordered prefix, which passes that same private row validator. Any query error, malformed prefix or failed row is terminal for this call and never falls back to point reads. These are observations of the same Store, not an alternative authority or successful-proof cache. Each preflight, ordered projection, mutation and completion retains its original independent source boundary.
-
 
 Prepared retains one immutable complete canonical byte body with headers derived only after its original full verifier succeeds. Ordinary source checks read the original input, event, identity, configuration, six before/result hashes and explicit Account format from those same body-bound headers; they still check the complete actual Store prefix, current flags, scope, lineage, current owners and Fee history. Headers and fixed position/order data are rebuildable pure data, never Store freshness, Ready, planner or execution grants. New planned values must round-trip through the original bounded JSON reader without changing their meaning before compact observations can release their expanded form. Cold transport keeps its original canonical and full-body validation before deriving headers.
 
