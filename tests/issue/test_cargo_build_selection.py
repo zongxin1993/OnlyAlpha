@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -31,19 +32,25 @@ def check_cargo_build_selection():
     raw = b'{ "packages": [] }\n'
     build = SimpleNamespace(capture=Mock(return_value=raw), verify=Mock(), source=Path("/source"),
                             container=True, target=Path("/out"))
-    output = io.BytesIO()
-    with (patch.object(checks, "workspace_libraries") as validate,
-          patch("sys.stdout", SimpleNamespace(buffer=output))):
-        checks.LinuxBuild.libraries(build, report=True)
+    with (io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True) as output,
+          patch.object(checks, "workspace_libraries") as validate,
+          patch("sys.stdout", output), patch("sys.stderr", io.StringIO()) as diagnostics):
+        # 第一次获取输出目录锁遇到竞争，等待提示不能混入元数据。
+        with (TemporaryDirectory() as directory,
+              patch("fcntl.flock", side_effect=[BlockingIOError, None]) as lock,
+              checks.backend_output(Path(directory))):
+            checks.LinuxBuild.libraries(build, report=True)
         build.capture.assert_called_once_with(expected["metadata"])
         validate.assert_called_once_with({"packages": []}, build.source, linux=True, linux_target="/out")
         build.verify.assert_called_once_with()
-        if output.getvalue() != raw:
+        if output.buffer.getvalue() != raw:
             raise ValueError("元数据输出未保留原文")
+        if lock.call_count != 2 or not diagnostics.getvalue().strip():
+            raise ValueError("未等待输出目录锁或缺少标准错误诊断")
         build.verify.side_effect = ValueError("源码变更")
         reject("源码变更", checks.LinuxBuild.libraries, build, report=True)
         build.verify.side_effect = None
         validate.side_effect = ValueError("元数据不符")
         reject("元数据不符", checks.LinuxBuild.libraries, build, report=True)
-        if output.getvalue() != raw:
+        if output.buffer.getvalue() != raw:
             raise ValueError("复核失败仍报告了元数据")
