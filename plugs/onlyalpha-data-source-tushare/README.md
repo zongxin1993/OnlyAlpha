@@ -46,7 +46,7 @@ Domain 负责币种、量价精度、时区、日期和 Session 模板。CN A �
 
 ### F1 验证限制
 
-本插件源码中的 F1 单测使用合成 Tushare 响应、独立模拟回执和受控回测验证归因行为。用例覆盖原件解析、确定性重放、期初缺证处理和公开归因入口。数值用例单独注入合成总收益并按期初权重手算行业贡献。[公开回测归因入口用例](src/tests/industry_attribution_tests.rs)
+通过[插件测试入口](../../docs/plugin_testing.md)运行 `python3 scripts/plug_tests.py --package onlyalpha-data-source-tushare --lib`。其中 F1 单测使用合成 Tushare 响应、独立模拟回执和受控回测验证归因行为。用例覆盖原件解析、确定性重放、期初缺证处理和公开归因入口。数值用例单独注入合成总收益并按期初权重手算行业贡献。[公开回测归因入口用例](src/tests/industry_attribution_tests.rs)
 
 本批真实数据验收待证。申万 2021 版公开文档可核对体系发行和行业代码，AKShare 提供当前下载的历史分类数据，公开 Equal_Industry 文件列出了归属区间。本次未找到同时具备可留存授权、逐条发布与生效证明及当时实际取得的独立同批回执的固定数据。正式验收需要获授权保留的原件及上述凭证，并沿同一回测归因入口重放。[申万 2021 版说明](https://wxweb.swsresearch.com/swsreport/2021_08/328340.pdf#page=1) · [AKShare 历史分类读取](https://github.com/akfamily/akshare/blob/main/akshare/stock/research/stock_industry_sw.py) · [Equal_Industry 公开目录](https://huggingface.co/buckets/q1232990/Quant_DataLake-bucket?direction=desc)
 

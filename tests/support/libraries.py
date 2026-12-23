@@ -565,10 +565,10 @@ def library_selection(key, found, ignored, required, *, selected=None, focused=F
     return expected
 
 
-def report_library_counts(counts):
+def report_library_counts(counts, *, label="库"):
     units = sum(n for k, n in counts.items() if not k.test)
     functional = sum(n for k, n in counts.items() if k.test)
-    print(f"库测试通过，共 {len({k.package for k in counts})} 个库，{len(counts)} 个目标，"
+    print(f"{label}测试通过，共 {len({k.package for k in counts})} 个{label}，{len(counts)} 个目标，"
           f"单元测试 {units} 项，功能测试 {functional} 项，合计 {units + functional} 项", flush=True)
 
 

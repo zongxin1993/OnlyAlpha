@@ -28,6 +28,8 @@ source_id,data_version,instrument,minutes,price_kind,adjustment,start_us,end_us,
 
 ## 使用与验证
 
+在仓库根目录运行 `python3 scripts/plug_tests.py --package onlyalpha-data-source-local`，通过[插件测试入口](../../docs/plugin_testing.md)验证 [CSV 引号边界和本地来源身份](src/tests/frozen.rs)。
+
 用仓库工具链为 `wasm32-unknown-unknown` 以 release 构建 `onlyalpha-data-source-local-frozen-component`、`onlyalpha-data-source-local-frozen-verifier`，分别将核心模块编码为 Component Model 工件。由部署配置钉住两份工件的摘要，再经 [FrozenSource](../../crates/wasm-host/src/frozen_source.rs) 装载与查询。[格式解析](src/frozen.rs) · [Parquet 逻辑类型核验](src/parquet.rs)
 
 本地自有行情可以仅授予 `file` 原件，配置里省略 `content_sha256`。此时 `provider=LOCAL`、`data_version=ONLYALPHA_LOCAL_BAR@1`。来源 ID 为紧凑 JSON 数组 `["ONLYALPHA_LOCAL_BAR_SOURCE_V1",venue,market,source_definition]` 的 SHA-256。每行事实 ID 为 `["ONLYALPHA_LOCAL_BAR_FACT_V1",source_id,data_version,规范 Bar 正文]` 的 SHA-256。外部来源须采用前述带上游原件和独立规范投影的配置。
