@@ -25,6 +25,8 @@ Reference、MarketBinding、CompiledPolicy 各自持有不可变的输入。公�
 
 ## 使用与验证
 
+在仓库根目录运行 `python3 scripts/plug_tests.py --package onlyalpha-market-crypto`。[插件测试入口](../../docs/plugin_testing.md)同时验证[现货最小数量](src/tests/spot_quantity.rs)、[永续合约回放规则](src/tests/usdm_backtest_policy.rs)和公开接口行为。
+
 [组件专项](tests/wasm_artifacts.rs)从实际构建工件验证市场会话。[回测示例](../../examples/backtest/README.md)说明冻结 CSV、规则原件、采集时间、组件文件和期望摘要的命令行参数。原资源文件、观测边界、费率角色、保证金分段和身份负例见 [market_resources.rs](tests/market_resources.rs)，既有模型回归见 [spot_simulation.rs](tests/spot_simulation.rs)。资金事实及账户经济变化由真实 Execution/Runtime 验证。
 
 ### 冻结模拟规则下的历史 Bar

@@ -44,6 +44,8 @@
 
 ## 使用与验证
 
+在仓库根目录运行 `python3 scripts/plug_tests.py --package onlyalpha-market-cn-ashare`，通过[插件测试入口](../../docs/plugin_testing.md)执行[参考数据生效区间单测](src/tests/reference_ranges.rs)和公开接口功能测试。
+
 [A 股市场组件](component/Cargo.toml) 由 Cargo 包 `onlyalpha-market-cn-ashare-component` 构建。使用仓库固定 Rust 工具链的 `wasm32-unknown-unknown` 目标和 `wasm-tools 1.263.0` 的 `component new`，生成零导入的 `market-provider` 组件。经 [市场装载入口](../../crates/wasm-host/src/manager.rs) 传入实际字节、独立确认的 SHA-256 和声明。
 
 实际组件装载、交易日查询和费用绑定由[工件专项](tests/wasm_artifacts.rs)覆盖。
