@@ -1,4 +1,6 @@
-# China A-Share Cash Profile
+# A 股现金账户规则的历史样例
+
+以下版本、方法名和数值用于核对原有规则边界。当前接入范围见[插件能力清单](plugin-capabilities.md)，版本选择见[市场规则版本与适用范围](market_profiles.md)。不得把样例直接作为现行交易规则或可调用入口。
 
 `CN_A_SHARE_CASH@2025.1` 的有效区间是 `[2025-01-01, 2026-07-06)`，`CN_A_SHARE_CASH@2026.07`
 自 `2026-07-06` 起生效。Registry 必须按订单 Trading Day 唯一解析版本；显式固定的版本超出有效区间同样 Fail Closed。

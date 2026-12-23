@@ -1,11 +1,17 @@
-# Market Profiles
+# 市场规则版本与适用范围
 
-`OnlyMarketProfileResolver` 按 `profile_id + effective date` 要求唯一有效版本。内容指纹覆盖 Session、Settlement、Position、Short、
-Margin、Price、Quantity、Fee、Liquidity、Slippage 与 Matching；改变 T+0/T+1、费率、lot、margin 或撮合配置会改变指纹。
+市场制度归市场插件，标的事实来自对应交易日的 Reference。交易内核通过公开端口使用已解析的规则。研究可以复用日历和标的资料，不维护交易账务。现有组件和接线见[插件能力清单](plugin-capabilities.md)。旧 Python 宿主的 YAML、类名和内建市场列表不再表示可用配置或生产支持。
 
-当前内建：`CN_A_SHARE_CASH@2025.1`、`CN_A_SHARE_CASH@2026.07`、`GENERIC_T0_CASH`、
-`GENERIC_MARGIN_FUTURES`、`GENERIC_24X7_CRYPTO_SPOT`。HK/US/CN Futures/Crypto derivatives/FX ID 仅预留，
-不代表正式市场支持。
+## 规则如何确定
 
-A 股最终价格与数量 Policy 不是 Raw Profile 的静态字段：Compiler 使用有效 Profile Version、Trading Day 和已解析
-Reference 制度矩阵生成最终 Policy，并将其完整内容纳入 compiled fingerprint。
+- 区分制度族和具体版本。按交易日选择唯一适用版本，有效期左闭右开，区间不得重叠。跨日重新解析。显式指定的版本也必须在有效期内。已移除版本不可选，已弃用版本仅限明确固定的历史复演。
+- 按交易场所、标的、交易日和运行模式绑定版本、来源和标的事实。最小变价单位、数量步长、交易单位、最低名义金额、合约乘数等取自相应版本的标的资料。缺证、冲突或超出适用范围时拒绝使用。
+- 市场制度与仿真执行分别绑定。按 [ADR 0070 的市场规则决定](adr/0070-generic-t0-cash-market-product-and-canonical-market-ir.md)，市场规则只包含已编译的标的条款、交易时段、价格与数量、持仓、卖空、结算及保证金政策。对应指纹核对实际生效的规则，改变制度须另行定义版本。
+- 模拟券商独立冻结和核验流动性、滑点、延迟、撮合模型及成交时序。只有实际开放的仿真假设才允许调整，不能借执行参数改变市场制度。按[费用规则](multi_market_fees.md)另行核对市场费包、券商合同及账户适用范围。通用测试费率不能充当真实费率。
+- 回放须使用原规则、标的资料、费用及执行绑定，禁止按当前默认值重建历史。
+
+## 如何判断可用能力
+
+按[市场一致性验证](market_conformance_suite.md)核对每项声明及证据。规则版本存在、枚举可解析、接口已预留都不能证明正式支持。历史 [A 股规则样例](a_share_market_profile.md)保留版本切换和数值边界，实际行为以对应插件公开契约与验证为准。
+
+版本选择和规则归属见 [ADR 0025](adr/0025-versioned-market-profile-and-conformance.md)、[ADR 0026](adr/0026-unified-market-runtime-rules.md)。当前交易执行边界见 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。

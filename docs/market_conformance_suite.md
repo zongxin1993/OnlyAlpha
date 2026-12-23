@@ -1,11 +1,20 @@
-# Market Conformance Suite
+# 市场规则一致性验证
 
-正式链路为 `Pack → OnlyMarketScenarioRunner → OnlyEngine → standard facts → coverage → stability/release gate`。首个
-`GENERIC_T0_CASH` Engine Scenario 已可运行并用于自动化 Pack Runner 测试；CN A-share、Futures、Crypto 与 Cross-Version 的完整
-capability packs 尚未全部建立，因此不得将内建 Profile 标为 Stable。
+这里说明如何证明某一[市场规则版本](market_profiles.md)具备声明的能力。原 Python 宿主的场景 YAML、pytest 命令和 Pack Runner 已退出当前工程。现有验证入口见[插件验证](plugin_testing.md)和[测试规范](testing.md)。本文不宣称任何完整场景包已交付，也不授予 SIM 或 LIVE 执行权限。
 
-Conformance Pack 将 Profile 与版本化 Scenario 列表绑定。正式完成条件是 Synthetic Reference/Bar 与 Deterministic Action Strategy 经 `Historical Replay → Pipeline → Strategy → Risk → Virtual Broker → ExecutionProcessor → Results` 运行；禁止 Runner 直接构造成交或修改 Position/Account。
+## 从输入到可核对的结果
 
-当前已实现 Pack/Scenario 身份、Capability coverage gate、Scenario Domain/Parser、runtime-neutral planning、Assertion Core 和
-input fingerprint。正式 Action Strategy、Engine Runner、Artifact 及 A 股/T0/Futures/Crypto/跨版本 Packs 尚未实现，因此没有
-Profile 被标为 Stable。
+1. 固定场景版本、来源、规则版本请求、标的 Reference、带 UTC 时间的行情、确定性操作及独立预期。价格、数量、金额和费率使用精确十进制表示。受控场景明确标识合成输入、模拟时钟与规则。币安历史验收只使用官方原件、官方归档或直连留存的原始报文。
+2. 解析只校验输入，规划只把操作映射到正式命令。场景通过公开入口进入统一 Runtime、风控和券商端口。验证工具不得构造成交、改写账户或持仓、替代市场规则，缺少所需能力时明确报告，禁止降级到另一运行模式。
+3. 用稳定业务身份选择标准事实，核对存在性、数量、顺序及精确值。近似比较必须有明确依据和容差。断言不读私有状态，不重算费用、结算、保证金、T+1 或撮合。未提供的事实按缺证处理。
+4. 保留定义、计划、操作、标准事实、断言、诊断和对应规则时间线。证据包含格式版本、行数、摘要及输入和结果指纹，空结果也须能核对结构。机器名、进程号、本机路径、墙钟与随机运行标识不参与确定性指纹。
+
+## 能力覆盖与查询
+
+场景包以包标识和版本区分，记录来源、格式版本、规则族与版本、稳定排序的场景绑定，以及每项能力所需场景和最低通过数。场景包不定义市场规则。分别列出声明、要求和已覆盖的能力，列明全部场景及通过、失败和缺失的身份。覆盖只来自必需场景的正式通过结果。
+
+只有绑定场景包、全部启用能力的覆盖、确定性、工件和相应质量检查满足要求，才有依据将版本从实验状态改为稳定状态。评估只汇总证据，不执行场景或自动修改登记。禁止以测试名称、手工标志或单项解析成功认定能力已交付。
+
+未来 Web 查询经[正式产品接口](architecture/product-transport-contracts.md)鉴权，读取带版本的不可变规则、能力、场景及决定摘要，明细按业务身份查询，列表支持稳定排序、过滤与分页。查询不触发运行，不暴露内部可变对象或存储路径。
+
+场景与覆盖的决策依据见 [ADR 0027](adr/0027-deterministic-multi-market-scenario-framework.md) 和 [ADR 0028](adr/0028-multi-market-conformance-and-profile-stability.md)。

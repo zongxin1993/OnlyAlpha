@@ -1,6 +1,6 @@
 # PostgreSQL 构建内容与有限作业发布
 
-本说明落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与[有限作业契约](job-execution-contract.md)，约束产品存储边界。原仓储实现随 Backend 退役。因子编译、行情加载、交易执行及内存结果核验各归所属组件。
+本说明落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与[有限作业契约](job-execution-contract.md)，约束产品存储边界。当前 Rust Backend 已有[构建存储](../src/storage/postgres/factor_build.rs)、[准入登记](../src/admission/)与[执行尝试](../src/storage/postgres/attempt.rs)。正式结果发布与读取仍待接入。以下接口名说明目标职责，不能据此推断对外服务已开放。因子编译、行情加载、交易执行和内存核验各归所属组件。
 
 ## 表与事实归属
 
@@ -49,9 +49,9 @@ PublicationError 区分 Denied、MissingEvidence、Unavailable、Integrity、Mis
 
 原 Backend 的 PostgreSQL 发布测试与组合基准已退役。恢复验证须使用隔离测试数据库、真实低权限 LOGIN 和实际事务。分别验证准备、锁、终态与成员、COMMIT、独立读取和不确定结果，不得用 Rust 内存完成或存储夹具替代正式发布证据。
 
-BuildPublication、FrozenBindingRegistration 和 CompletedJobCandidate 必须由其真实构建、受理和结束 owner 签发，不接受外部 JSON、布尔值或任意 hash 获取许可。Research 原受理消费已验证的策略 Run、PreparedInputs、实际保留 Dataset 与 PostgreSQL 封闭行情元数据，核对 Source、Runtime、输入轴和精确执行绑定，再在原 Run、授权与回执的同一事务中登记。重复受理只读取原登记；缺证或不匹配不能从当前准备输入补写。冻结输入登记不证明物理行情已加载、交易执行已结束或结果已发布。
+构建、受理和执行结束分别由负责该事实的模块核验。外部 JSON、布尔值或任意摘要均不能授予许可。[研究受理](../src/admission/research.rs)核对纯因子修订、参数与认证、研究标签、数据集及封闭行情元数据，绑定来源、运行环境、输入轴和执行证据，在原 Run、授权与回执的同一事务内登记。重复受理只读取原登记。缺证或不匹配时不得从当前输入补写。冻结登记不证明物理行情已加载、执行已结束或结果已发布。
 
-恢复决策的拒绝分支保留原 `ConfirmedUnpublished`，终结控制必须重新核对该原 Run、状态和修订，不能把拒绝原因当作不存在结果的证明。 `ResearchExecution::claim_recompute` 自行在原 AuthoritySession 的 publisher 作用域取得发布观察，然后恢复控制角色，在原 Run 锁内重新检查同一证明；仅有效、未发布、无 ACTIVE 且未耗尽的策略 Research 可以取得新 Claim。认领不加载行情、不认证程序，也不授予 Source 权限；提交丢失响应时不返回 Claim。
+恢复被拒绝时保留原观察，拒绝原因不能证明未发布。终结控制或重新认领须在原 Run 锁内重新核实发布、状态、修订和执行权。按[认领事务](../src/storage/postgres/attempt.rs)处理原有尝试，已过期的 Attempt 须先正式终结。仅当确认未发布、没有 ACTIVE 执行者、未进入取消且仍有资格与剩余尝试次数时，才可认领重算。本地估计超时、锁忙或跳过行都不能证明原执行权已解除。认领不替代构建认证或来源授权，提交结果不明时不得派发。
 
 有限回测用尽三次 Attempt 后，由原 Node 控制会话将同一 Run 明确结为 `FAILED`；取消收尾同样不产生结果。两者须在原 Run 锁内重新核对已确认未发布、没有 ACTIVE owner 的证明，拒绝旧观察。迁移 [0082](../database/postgres/migrations/0082_backtest_failure_control.sql) 只补齐既有失败控制职责所需的三个失败字段 UPDATE 权限，不授予结果指纹或发布权限，普通启动仍不自动授权。
 

@@ -21,7 +21,7 @@
 3. **数据库。** 开发需要数据库时，连接现有 Mac Docker 环境中的数据库服务；切换开发主机不迁移或重建该服务。Rust 库单元测试不连接数据库。
 4. **测试范围。** 库单元测试继续使用 `python3 scripts/unit_tests.py`，只运行 `crates/` 下 Rust 库的 Cargo `--lib` 目标。按第 4 节区分每轮验证和显式专项。Backend 一期保留第 4.1 节列出的功能测试及 Cargo 构建、workspace 元数据和差异检查。Rust 库集成测试、Web 整体验证、跨平台复跑等仍须负责人明确授权。
 5. **新增脚本。** 只有负责人明确要求时，才可在工程中新增 Python、Shell 或其他脚本。开发、验证和临时辅助工作均遵守此约束，优先使用已有入口和现成工具。
-6. **产品工程状态。** 本仓库面向后端研发。独立前端工程、原 Backend 和 Gateway v1 已退役。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。前端交付、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
+6. **产品工程状态。** 本仓库面向后端研发。旧前端、原 Backend 和 Gateway v1 已退役。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI 和执行 Worker。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。新 Web 工程、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
 7. **基础组件开发范围。** 除非负责人另有明确指示，本阶段只实现和完善 `crates/` 中职责稳定的基础组件，按各组件的公开契约补齐功能，验证正常输入、边界条件和错误处理的正确性。因子研究统计模块负责按给定输入和统计计划输出客观、可核对的报告。参数搜索、调优实验编排和因子优选等研究决策由外层模块负责，本阶段暂缓开发。
 8. **历史直接清退。** 开发阶段只保留当前契约。API、认证方式、配置或工件发生不兼容变更时，按[第 5 节](#5-兼容发行与质量规则)同批切换调用方并删除旧入口、旧实现、兼容别名、回退路径和失效示例。保留能证明旧输入被拒绝的反例和审计记录。
 9. **币安回测数据来源。** 币安回测及其历史验收使用 Binance 官方接口原件、官方归档或 OnlyAlpha 直连 Binance 留存的原始报文。导入、接线、夹具、测试和正式验收禁止引入第三方历史行情服务。用于时序和经济语义回归的受控夹具须显式标识模拟时钟与规则。整日验收按实际历史证据核定。
@@ -42,7 +42,7 @@
 - `plugs/` 存放市场交易规则、券商接口实现和数据源接口实现。命名分别采用 `onlyalpha-market-<市场>`、`onlyalpha-broker-<服务商>`、`onlyalpha-data-source-<服务商>`。优先用 Rust，Python 为第二选择。
 - 扩展与插件按四层承载：L1 内置算子静态编译、L2 类型化算子 DAG、L3 纯计算 WASM 沙箱、L4 券商与数据源 I/O WASM；L3/L4 均由 wasm-host 承载。纯计算 world 保持零外部导入，I/O world 仅使用经授权的显式宿主能力。禁止以原生 `.so`／`.dylib` 动态库热卸载；不授予任意非确定 WASI，资源越界按 Fail-Closed 处理。目标与迁移边界见 [ADR 0155](docs/adr/0155-unified-json-schema-and-wasm-plugin-host.md)。
 - 根目录的 Cargo workspace 组织 Rust 组件。现行外部 JSON Schema 与插件 WIT 位于 `contracts/`。后端重建由 Rust 实现产品业务、权限、持久化和恢复，负责进程、数据库和外部协议接线。量化计算与交易执行语义由 `crates/` 的 `OnlyAlphaRuntime` 门面拥有；后端负责装配端口、托管生命周期和提供正式 API，不得自持第二套研究、回测或交易主循环。
-- 根目录 `src/` 存放 Rust Backend，按职责划分模块。现有 `src/cli/` 处理进程命令，`src/storage/` 待持久化接入时创建。根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，可执行目标名为 `OnlyAlpha`。旧 Python 后端、SDK 和 Gateway v1 按原决定退役，历史源码和协议禁止作为回退或转发接线。目录决定见 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md)。
+- 根目录 `src/` 存放 Rust Backend。`src/cli/` 处理进程命令，`src/storage/` 负责持久化接线，`src/worker/` 托管执行工作。根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，可执行目标名为 `OnlyAlpha`。旧 Python 后端、SDK 和 Gateway v1 按原决定退役，历史源码和协议禁止作为回退或转发接线。目录决定见 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md)。
 
 以上是工程规则。实际迁移、部署和验收状态以当前工作树和可执行证据为准。具体架构见 [仓库与产品架构](docs/repository-product-architecture.md)、[ADR 0150](docs/adr/0150-product-layout-and-programmable-quant-assets.md) 和 [ADR 0152](docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
 
@@ -82,7 +82,14 @@ Backtest、SIM、LIVE 必须共用 `OnlyAlphaRuntime` 的同一事件主循环�
 
 ### 3.2 Web 产品开发
 
-后续 Web 技术选型、前端分层、API 客户端生成与数据恢复见 [Web 工作台与前后端交互设计](docs/architecture/web-workbench.md)。该设计不改变当前开发授权范围。
+[Web 工作台与前后端交互设计](docs/architecture/web-workbench.md)规定新 Web 的技术选型、分层、契约生成与数据恢复。[产品传输契约](docs/architecture/product-transport-contracts.md)说明入口状态。旧界面、示例路由和历史阶段号不得作为新工程的实施依据。本节不授权创建工程、安装依赖、恢复 Web 验证或启用交易。
+
+Web 获准开发后，Codex 按以下分工执行。
+
+- 在同仓库根目录的 `web/` 使用 Node.js LTS 和 pnpm，按项目锁定的版本与命令工作。仓库根不引入 JavaScript 工作区，Rust 构建不依赖前端工具。子目录指南只能补充本节，不能放宽工程约束。
+- 使用 Vue 3、TypeScript、Vite 与 Nuxt UI，先复用业务入口和公共组件。页面不直接管理网络连接，浏览器不计算正式量化结果。工具、依赖和权限变更遵循第 3.1 节。
+- 协议变更从 Rust 公开边界导出，使用 Orval 更新客户端和 Zod 模型，同批核对调用方。不得手改生成物、复制一套 DTO 或绕过校验。普通改页不顺带更新锁文件、放宽脚本权限或安装 Agent 技能。
+- 按第 4 节分别说明静态检查、构建、真实接口与用户流程取得的证据。核对[前端验证边界](docs/testing.md#web-工作台验证边界)，不能用生成成功或模拟响应替代产品验收。
 
 未来恢复正式 Web 操作流程时，从用户要完成的工作出发，明确入口、主要操作、必要输入、可见状态、现有 API 以及缺失能力。优先复用正式接口。需要补齐能力时，在负责该行为的层实现当前流程所需的最小完整能力。按 [Web 产品开发方式](docs/web-product-development-mode.md) 集成并验收。
 

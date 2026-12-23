@@ -1,42 +1,28 @@
 # OnlyAlpha 架构原则
 
+下文涉及早期组件名称时，指其承担的业务职责。实际接口与接线见[仓库与产品架构](repository-product-architecture.md)和[统一 Runtime](../crates/runtime/README.md)。策略可见范围以[回调契约](strategy.md)为准，不能据旧类名或上下文字段推导可调用接口。
+
 ## Runtime taxonomy 与 authority
 
 - Rule: 唯一目标 Runtime vocabulary 是 `RESEARCH`、`BACKTEST`、`SIM`、`LIVE`。
 - Rule: 历史 `PAPER` 与 standalone `SHADOW` active product path 已删除，不得重新引入或增加兼容 alias。
-- Rule: Research Runtime 使用 Research Job / Plan，只拥有 research execution、Dataset、Calculation、Result 与 Artifact state。
+- Research Runtime 负责有限的内存计算与核验。数据集、作业和正式结果分别由所属存储和产品宿主管理。内存候选未经核验和原子发布不能当作正式结果。
 - Rule: Research 不得为父类对称或代码复用创建 Order、Position、Account、Broker、Reservation 或 Trading Transaction authority。
 - Rule: Backtest、Sim 与 Live 是 Trading Runtime，并共享一套 Trading Semantic Core。
 - Rule: 正式 Backtest 保持 Historical、Event-driven、Virtual Broker 与完整 Trading Kernel；Vectorized execution 只属于 Research。
 - Rule: Runtime Type 不等于 Execution Permission；Strategy 和交易经济逻辑不得按 Runtime type 分支。
-- Rule: Runtime 差异主要限于 Clock Driver、MarketData Driver、Broker Adapter 和 Lifecycle Driver。
+- 交易主循环的模式差异只通过事件源与时钟、券商两类端口注入。宿主负责装配、权限和生命周期。
 - Rule: Sim 使用 Realtime、Virtual Broker 和完整 Trading Kernel，绝不能向 Real Broker 提交订单。
 - Rule: 旧 Runtime spelling 与实现不保留 alias、deprecated spelling 或 wrapper。
 
-## Target Strategy Product
+## 因子、策略与运行权限
 
-以下规则描述长期 Strategy Product 目标，不表示当前代码已经存在 `StrategyRevision` 类型；实现时必须通过 ADR 与迁移把现行 `OnlyStrategy` / Cluster execution surface 收敛到同一策略语义，而不能形成第二套策略 authority。
-
-- Rule: Research Run 表示一次研究执行，未来 immutable Strategy Revision 表示被批准进入 Trading verification 的策略语义；二者不得复用 identity。
-- Rule: 同一个 Strategy Revision 在 Backtest、Sim、Live 中必须保持完全相同的策略语义，不得出现 Runtime-specific strategy code branch。
-- Rule: Universe 与 Decision Mode 必须正交；单票可以默认 Time-Series，多票/全市场可以默认 Cross-Sectional，但股票数量不能永久决定策略类型。
-- Rule: 用户友好的 Instrument/Universe selection 必须在 Research execution 前解析为 exact immutable Dataset Snapshot；动态数据库查询不能直接成为正式 Research 输入。
-- Rule: Indicator 是无交易副作用 Calculation，并通过 stable named Feature 暴露可被研究、可视化和决策引用的结果。
-- Rule: Factor 必须提供稳定 Snapshot/Score；第一阶段策略消费优先使用明确 primary score，不允许 Web/Agent 临时重算一个未注册的新 score truth。
-- Rule: Eligibility / Filter 可以复用 Calculation infrastructure，但其 semantic role 与普通 Entry/Exit predicate 必须分离。
-- Rule: 第一阶段 Strategy Decision 优先使用有限、结构化、canonical 的 `AND/OR/NOT + comparison` Expression，而不是把核心策略语义隐藏在任意脚本 callback 中。
-- Rule: Entry / Exit Decision Expression 必须稳定序列化、fingerprint、测试和确定性重放；Web builder 与 LLM Agent 必须生成同一 canonical representation。
-- Rule: Strategy semantic output 首先是 Signal / Candidate / Rank，不直接等同于资金规模、账户仓位或 Broker execution permission。
-- Rule: Strategy Revision、Portfolio Profile、Execution Profile、Runtime Permission 必须保持独立 authority/contract。
-- Rule: Backtest 也必须显式绑定 Portfolio/Execution Profile；Live 不得成为第一个才定义仓位语义的 Runtime。
-- Rule: Research Candidate 只有经过显式 Freeze 才能形成 immutable Strategy Revision；Strategy Revision 一旦冻结不可修改，任何代码、参数、Feature、Factor、Eligibility 或 Decision 变化都必须产生新 Revision。
-- Rule: Strategy Revision 必须保存足够的 exact code/type/version、resolved parameters、decision semantics 与 origin Research evidence，以支持未来验证和审计；不能用可变“当前策略”覆盖历史版本。
-- Rule: Research → Backtest → Sim → Live Promotion 是 evidence-driven forward process；历史 Research/Backtest/Sim evidence 不得被后续 Runtime 改写。
-- Rule: Strategy Revision 存在或 Backtest/Sim evidence 通过都不自动授予 Live execution permission；真实资金权限必须显式授权并继续经过 Market Rule、Risk、Reservation、Broker 与 Durable Transaction authority。
-- Rule: Web 是 Strategy/Research control + presentation client，不是 Calculation、Strategy、Trading 或 permission authority。
-- Rule: LLM / Agent 可以作为 Author / Operator Client 创建或修改草稿、选择参数和提交受控命令，但必须经过与人工相同的 Code Admission、determinism、identity、evidence、promotion 与 authorization gate。
-- Rule: LLM / Agent 生成的代码不得直接载入 Live，不得修改 immutable Strategy Revision，不得伪造 evidence，也不得使用自然语言 fuzzy/latest resolution 绕过 exact version contract。
-- Rule: 当前 `OnlyStrategy` / Cluster callback 是现行 Trading implementation surface，不自动等价于未来 Strategy Revision；未来迁移必须避免现行 callback strategy 与新的 structured strategy 长期并存为两个 semantic truth。
+- 研究输入在执行前固定数据集版本、标的范围、时点、计算定义、参数和统计计划。标的数量不决定策略的决策方式。研究评估标签不得进入策略输入。
+- 指标按[声明式因子](adr/0154-declarative-indicator-factors.md)管理。一个因子一个标量输出。研究与交易复用冻结定义，向量和事件内核逐点等价。浏览器和 Agent 不补算正式数值。
+- [策略回调](strategy.md)读取绑定的因子及只读交易上下文，返回维持或目标决策。Runtime 负责生成订单意图、风控、预占、派发及入账。回测、模拟、实盘使用相同的策略语义与交易主循环。
+- 研究运行、策略修订、组合与执行配置、准入和资金权限各有独立身份。冻结修订绑定精确工件、参数、依赖、可见规则和原始证据。改变语义须创建新修订，不改写历史。
+- 研究候选可经核验、冻结和准入进入回测。也可按 [ADR 0148](adr/0148-manual-strategy-admission-for-experimental-backtest.md) 直接准备手工回测，再单独确认启动。两条路径复用同一资格体系，手工验证不产生研究结论或模拟、实盘资格。
+- 后续晋升逐项核验证据与授权。Web 负责展示事实和采集意图。Agent 只能提交获准的请求，不得直接加载实盘代码、修改冻结版本或用模糊名称替代精确版本。实盘启用、策略变更和重大风险授权必须由人明确操作。
 
 ## Product-style Demo
 
@@ -44,10 +30,12 @@
 - Rule: Demo 不得通过手工装配多个 Manager 模拟产品运行。
 - Rule: Demo 必须使用正式 Runtime、配置、DataSource、Context、Broker 和 Result API。
 - Rule: 合成数据源必须实现正式 HistoricalDataSource Port。
-- Rule: 示例策略必须实现正式 Cluster 接口并且只读取 Context View。
+- 示例策略使用正式回调端口，仅读取声明绑定的因子与只读交易上下文。
 - Rule: 完整回测 Demo 必须覆盖数据、策略、订单、风控、执行、仓位、账本和账户全链路。
 - Rule: 每个关键系统能力应优先通过可运行的 Product-Style Demo 验证。
 - Rule: Demo 的预期结果必须自动化测试和确定性重放。
+
+## 时间、事件与交易状态
 
 - Rule: 所有业务当前时间必须来自 Runtime Clock。
 - Rule: Domain 和 Cluster 禁止直接读取系统时间。
@@ -82,7 +70,7 @@
 - Rule: Snapshot 属于单次回调上下文，不能复用为可变全局状态。
 - Rule: Backtest、Sim 与 Live 必须使用相同 Cluster 回调接口。
 - Rule: 每个 Trading Runtime 拥有一个订单状态域和一个 OnlyOrderManager，Cluster 不拥有 OrderManager。
-- Rule: Cluster 只能通过 ctx.orders 使用订单能力，且不能访问其他 Cluster 的订单。
+- 策略只能读取自身范围内获准的订单事实，不直接发单或操作其他工作负载的订单。
 - Rule: Order Command、Query 和 State Mutation 使用函数调用。
 - Rule: Order Event 只表达状态已经成功变化的事实，EventBus 不负责订单状态迁移。
 - Rule: OnlyOrderManager 是 Runtime 内订单状态唯一可信来源。
@@ -147,27 +135,12 @@
 - Rule: Source、Sequence、Version、UTC 双时间与 Quality 必须可追踪。
 - Rule: Gap Detection 必须理解 TradingCalendar 与 Session。
 - Rule: Cluster 不得访问 DataSource、MarketDataGateway、ReplayService、Processor 或 Inbound Queue。
-- Rule: OnlyEngine 管理 Runtime；Trading Runtime 管理多个相互隔离的 OnlyCluster，Research Runtime 管理 Research Job / Plan。
-- Rule: 一个 OnlyCluster 只能持有一个 OnlyStrategy，并可持有多个 OnlyFactor。
-- Rule: 一个计算型 OnlyFactor 可以使用一个或多个 OnlyIndicator。
-- Rule: OnlyStrategy 读取 Factor Snapshot/Score，不主持通用 Indicator。
-- Rule: OnlyFactor 不得提交订单或修改 Position、Ledger、Account 与 Risk 状态。
-- Rule: OnlyIndicator 是无交易副作用的最底层计算单元，专有结果通过强类型 Snapshot 输出。
-- Rule: Indicator Canonical Score 必须保留 Dimension；原始 Snapshot 是权威结果。
-- Rule: Factor 必须输出 Factor Snapshot 和 Factor Score。
-- Rule: Trading Indicator 实例必须按 Runtime、Cluster、Factor、Indicator Scope 隔离；Research 计算状态按 Research Job 隔离。
-- Rule: Factor 在 on_initialize 中通过 Indicator Factory Registry 创建 Indicator。
-- Rule: Runtime 和 Assembly 不得识别 MACD、RSI 等具体指标。
-- Rule: 通用 Indicator 可位于核心库；示例 Factor 与 Strategy 必须位于独立插件包。
-- Rule: MarketData → Indicator → TimeSeries Factor → CrossSection Factor → Strategy → Order 顺序固定。
-- Rule: Versioned Product API 是唯一外部产品入口；OnlyEngine 只属于内部 composition。
-- Rule: Runtime semantic input 必须是 validated typed specification，不从任意配置文件 admission。
-- Rule: Engine.add_cluster 只接收强类型 Cluster specification，不接受文件路径。
-- Rule: Engine 必须提供事务性动态加载和安全卸载 Cluster 的正式接口；失败必须回滚。
-- Rule: 共享基础设施必须通过 Registry、配置冲突检查和引用计数管理。
-- Rule: 同一资源 ID 对应不同配置必须拒绝，禁止后配置覆盖前配置。
-- Rule: 所有非源码运行产物必须写入 user_data。
-- Rule: 测试配置只位于 `test-data/`（跨区域/golden）或对应 `tests/<area>/fixtures/`（单区域），并明确不是 Product Runtime surface。
-- Rule: 示例 Strategy 和 Factor 必须位于独立插件包。
-- Rule: Human 通过 Web、Agent 通过 Versioned Product API 使用 OnlyAlpha；不存在 Product CLI。
-- Rule: 回测必须通过 Synthetic DataSource、Virtual Broker 和完整 ExecutionProcessor 链。
+
+## 装配与产品边界
+
+- 宿主装配 [OnlyAlphaRuntime](../crates/runtime/README.md)，隔离各工作负载的策略、因子和可变状态。研究状态按任务隔离，交易状态按运行实例与工作负载归属隔离。运行时只接受已校验的类型化输入。
+- 先校验行情和可见边界，再推进因子、调用策略和处理订单意图。滚动状态归算子内核，通用装配不按 MACD、RSI 等指标名称分支。因子不得提交订单或修改交易状态。
+- 共享资源按身份和配置核对，绑定冲突时拒绝装配。按生命周期管理引用，失败后回滚未提交的装配，保留已产生的正式事实和恢复责任。
+- 人通过 Web 使用正式 API，Agent 通过获准的正式接口研究。[命令行客户端](cli.md)使用同一产品接口，不能绕过授权和业务准入。现有入口及目标职责见[产品传输契约](architecture/product-transport-contracts.md)。
+- 回测经过正式事件源、统一交易主循环和模拟券商。受控场景须标明模拟输入，币安历史验收使用[规定的原件](../AGENTS.md#11-当前开发约束)。不得从合成数据推定历史可用性。
+- 示例、夹具和数据按[工作区结构](workspace_structure.md)与[测试规范](testing.md)归属管理。运行数据与凭据不得提交到源码仓库。

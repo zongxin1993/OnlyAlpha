@@ -1,435 +1,66 @@
-# Web Product Development Mode
-
-本页描述后续正式 Web 操作流程开发和验收的方法，架构决策见 [ADR 0135](adr/0135-chart-centric-product-driven-vertical-slice-development.md)。当前仓库已移除前端工程和原产品后端。相关流程须在正式产品服务及操作入口具备后验证。
-
-## 1. Goal
-
-Build OnlyAlpha as a coherent operator product by completing one user-visible workflow at a time.
-
-The product development unit is not:
-
-~~~text
-backend module
-API endpoint
-React page
-database table
-~~~
+# Web 产品开发方式
 
-It is:
+按 [ADR 0135](adr/0135-chart-centric-product-driven-vertical-slice-development.md)，每次交付一个用户能在正式界面完成的目标。技术选型、模块分工和异常处理见[工作台设计](architecture/web-workbench.md)，建设顺序见[路线图](roadmap.md#web-productization-sequence)，授权和验收范围见[工程指南](../AGENTS.md)。当前仍处于 Backend 一期，独立 Web 工程与整体验证尚未启用。
 
-~~~text
-one complete user goal
-→ formal product boundary
-→ observable browser behavior
-~~~
+## 1. 先确定用户要完成的事
 
-The Web is therefore both a client and a pressure test for Domain, API, lifecycle and state design.
+把入口、用户目标、必要输入、正常步骤、可见状态、正式接口、缺失能力、受影响范围、验证方式及范围外事项写在本次任务上下文中。对操作延迟或交互成本有要求时给出依据。不要另建一套进度或验收文档。
 
-## 2. Product reference model
+例如“用户从原任务打开报告，点选某笔成交并核对当时可见的因子与费用”。完成这件事需要用相同发布身份取到图、表和明细，核实缺失证据如何呈现，并能返回原任务。只实现图表组件或单个端点不能完成这个目标。
 
-Use TradingView Supercharts as the primary interaction reference for the chart-centric workstation:
+## 2. 选择交互与组件
 
-~~~text
-symbol
-timeframe
-chart
-indicator / factor
-drawing
-watchlist / details
-replay
-research
-backtest
-orders / positions
-alerts
-screening
-multi-chart
-~~~
+- 新增工作流，或明显改变导航、信息层级、关键操作时，查看成熟产品实际界面、官方截图或演示。图表和自选交互可参考 TradingView Supercharts，研究和回测组织可参考 QuantConnect，对话研究采用负责人选定的参考。已有调研适用时可复用。
+- 在任务上下文说明参考来源、观察到的步骤、采用和舍弃的做法以及原因。缺少界面证据时说明缺口。参考产品不定义 OnlyAlpha 的业务规则。局部文案、对齐或溢出修正按现行界面规范核查。
+- 先查工程已有组件、浏览器与标准库能力，再按[复用与选型规则](../AGENTS.md#31-复用简化和选型)比较成熟方案。新增或替换依赖、服务和部署方式，或拟自研已有成熟方案的通用能力时，说明需求覆盖、边界、平台、维护、安全、许可和成本，取得确认。授权范围内已确认的选择无需重复审批。
 
-OnlyAlpha does not attempt to clone every TradingView product. Community, social, Pine ecosystem, proprietary assets and unrelated
-features are outside the reference contract unless separately required.
+## 3. 沿一条真实流程开发
 
-The target is:
+1. 定义用户从哪里进入、能看见和操作什么。列出加载、空结果、输入错误、无权访问、服务不可用、部分可用、数据过期和结果未决等适用状态。
+2. 对照[产品传输契约](architecture/product-transport-contracts.md)检查实际接口、权限和响应，复用现有查询与命令。未实现的设计、原型和退役 API 不能作为接通证据。
+3. 按下节确定缺口归属。只在授权范围内补齐当前流程需要的最小完整能力。涉及契约时从 Rust 导出，再生成客户端、核验数据并接入页面。不得先写一份前端模型作为正式定义。
+4. 通过真实界面完成主路径、相关失败路径和恢复动作，复核用户是否能理解结果。检查受影响的后端行为与共享组件。完成本次目标后停止，后续功能按任务另行选择。
 
-~~~text
-proven chart-centric interaction model
-+
-OnlyAlpha Research / Backtest / SIM / LIVE authorities
-~~~
-
-### Interface research and presentation discipline
+## 4. 识别缺失能力
 
-AGENTS.md §3.2 requires interface research for new workflows or material changes to navigation, information hierarchy or key actions.
-Inspect relevant product screens, official screenshots or interaction demonstrations before implementation. Use references matched to the task: TradingView for
-chart/watchlist interaction, QuantConnect for research/backtest organization, and the owner's selected conversation reference for
-chat research. Reuse applicable prior research. Record sources, observed layout and actions, information hierarchy, adopted/rejected
-patterns and their OnlyAlpha application in the active task context; do not create another progress or acceptance report. If visual
-evidence is unavailable, disclose that gap instead of claiming that documentation-only research proves the interface.
-
-Default screens expose the current user's task, meaningful financial/quantitative information, state and next action. Put connection
-and model configuration in settings. Keep advanced options, code, logs, schemas and exact diagnostic identities behind discoverable
-details. Use natural language and ordinary quantitative vocabulary, not internal type names, fingerprints, revision hashes, leases,
-raw exception messages or error codes. An internal word translated literally is not necessarily understandable product copy.
+| 观察到的缺口 | 应当修改的边界 |
+| --- | --- |
+| 有正式数据，用户找不到入口、看不懂状态或无法完成交互 | 页面、布局与业务组件 |
+| 已有事实，缺少按主体、来源、时间或发布读取的能力 | 正式只读查询与结果投影 |
+| 缺少可授权、可审计、可查回的操作 | 应用层命令及其公开契约 |
+| 缺少计算、交易语义或确定性证据 | 拥有该语义的领域模块。先确认市场差异是否应落在插件 |
+| 无法确认事实归属、身份、发布或恢复边界 | 查阅所属契约，按工程指南报告缺口并在获得决定后继续受影响部分 |
+| 缺少身份认证、兼容、部署或运行保障 | 宿主与基础设施边界 |
 
-Errors explain what happened, whether the requested action took effect and how to continue. An unconfirmed result stays visibly
-unconfirmed and offers observation of the original operation; it never becomes a generic failure with a blind retry. Concision must
-preserve relevant source/sample conditions, costs and limits, permission scope, risks, confirmation subjects and irreversible effects.
-OnlyAlpha authorities retain exact identity and provenance; presentation simplification changes no safety or correctness semantics.
-
-Validate hierarchy, readable typography, spacing, alignment, scrolling, narrow screens, keyboard/focus and natural copy in the real
-official Web flow. A rendered component or a green test suite alone cannot establish usability.
+界面可以保留未保存表单、布局、排序、视口和选中项。正式因子值、IC、收益、成交、权限及任务终态均由后端给出。页面不直接访问数据库、交易所、内部 Manager 或 Worker，不从临时图层、当前余额或内存进度推导正式结果。认证成功也不授予实盘权限。
 
-### Reuse mature components and confirm feature choices
+与安全、数据完整性、身份、恢复、对账或质量基础设施直接相关的工作，以及负责人已授权的独立后端任务，仍按各自范围执行。
 
-AGENTS.md §3.1 requires research and owner confirmation for new technology choices or material changes to cost, security or permissions.
-Within approved scope, established components, standard-library features and approved choices can be reused directly.
-Evaluate existing project components first, then mature third-party UI components and established projects / platform tools for
-generic capabilities such as user management, authentication, release version management and deployment. Do not rebuild their
-internals when they already meet the current need. Native / standard-library capabilities remain preferred where sufficient.
+## 5. 选择首个流程
 
-Bring a sourced comparison and a concrete recommendation to the owner: requirement coverage, boundary fit, maintenance maturity,
-license, security/privacy, stack compatibility, integration and ongoing cost, and the minimum OnlyAlpha-specific work. UI research
-also inspects actual screens under AGENTS.md §3.2. Research is bounded to the feature and its real impact; unavailable sources are a gap,
-not a completed selection. Previously approved scope/choices need no repeat approval; new technology choices and material selection changes
-need explicit confirmation before implementation, dependency installation or service introduction. Custom implementation requires
-evidence that existing capabilities and mature alternatives cannot satisfy the necessary requirements, and owner confirmation.
+首版优先使用版本化 HTTP 和按需轮询。历史图表可以先服务研究与复盘。无需预先完成实时连接、画线、自选列表和多图布局。按实际可用的能力选择入口。
 
-Reuse never transfers OnlyAlpha business authority to a component or platform: authentication does not confer business or LIVE
-authorization, and deployment/release tooling cannot redefine semantic versions, fact identities or Runtime Generation. Preserve
-formal API boundaries, permissions, deterministic behavior, recovery, traceability and fail-closed semantics. Integrate only what
-the current workflow needs; this rule neither requires a heavyweight platform nor authorizes a repository-wide replacement effort.
+| 用户目标 | 正常结果 | 必须能解释的异常 |
+| --- | --- | --- |
+| 研究一个已冻结的因子 | 核实数据、参数和目标后提交，重开后查看原报告与统计 | 样本不足、数据版本错误、结果读取超时 |
+| 用手工策略进行实验性回测 | 选取因子修订和策略，准备就绪后单独确认启动，查回原任务 | 准备尚未受理为 Run、取消与确认竞争、丢回执 |
+| 对照正式成交复盘 | 从原报告定位成交、费用、因子与决策依据 | 缺柱、证据缺失、行情修订或当前账户无权读取 |
 
-## 3. Mandatory development loop
+用户可以直接进入已获准的手工回测，无需先完成研究。连续看盘、账户监控和实盘操作随阶段及权限启用。历史设计中的阶段编号不规定新工程的实施顺序。
 
-Every normal product slice follows:
+## 6. 界面与反馈
 
-~~~text
-1. Reference
-   What proven interaction are we using or deliberately rejecting?
+- 以图表和数据为中心，桌面优先并适应窄屏。通过对齐、间距、字重和克制的状态色表达层级。状态不能只用颜色区分。
+- 默认呈现当前任务、数据来源、样本范围、费用、权限、风险及下一步。模型和连接配置进入设置。完整引用、原始精确值、代码和诊断信息可按需展开，日常操作无需记住内部 ID。
+- 错误说明发生了什么、操作是否生效、用户还能做什么。结果未知时保留查询原操作的入口。不能把危险动作做成默认选择，也不能让恢复网络或重新登录自动代用户确认。
+- 检查文字、对比度、表格滚动、窄屏布局、弹窗焦点、键盘操作和返回路径。用实际任务验证便利性，点击次数或自动化通过本身不能证明可用。
 
-2. User Goal
-   What can the operator accomplish after this slice?
+## 7. 通过正式界面验证
 
-3. Observable Behavior
-   What is visible, clickable, editable, loading, empty, failed or degraded?
+Web 恢复后，从正常入口或用户实际使用的深链接开始，经可发现的界面输入和操作，走真实应用、正式 API 和后端权责边界，核实可见状态、结果与恢复。每条主要流程保留浏览器端到端验证与实际试用。可用无障碍属性定位真实控件。
 
-4. UI/Product Slice
-   Build or define the interaction without inventing backend semantics.
+准备工作只建立明确前置条件。允许以可控外部响应、时钟和隔离数据进入真实应用。若任务目标包含创建数据源，就必须从界面创建，不能预置后只看最终列表。不能用接口直调、数据库写入、控制台或状态注入、特供路由、模拟响应、预计算结果替代用户操作。隔离场景不能证明真实行情新鲜度、真实账户或部署链路。
 
-5. Gap Analysis
-   What exact Product Query / Command / projection already exists?
-   What exact capability is missing?
+按[测试规范](testing.md)分别核对受影响的接口、业务规则、生成结果、渲染、安全与恢复。浏览器操作不能替代正式 API 验证，静态检查、构建和单个接口通过也不能证明用户可完成流程。缺少正常入口时记录具体缺口，保持相应验收未完成。
 
-6. Minimal Canonical Backend
-   Reuse current capability first.
-   Add only the smallest complete missing Authority/API capability.
-
-7. Formal Integration
-   Web uses the versioned Product API / generated client.
-   No direct DB/store/internal-Core path.
-
-8. E2E
-   Exercise the main user workflow through a real browser path.
-
-9. Dogfood / Review
-   Use the feature as an operator and identify workflow/API/domain friction.
-
-10. Close or Repair
-   Close only when the workflow is actually usable.
-   Otherwise fix the model before expanding breadth.
-~~~
-
-## 4. Product Slice Contract
-
-Before implementing a Web product slice, the active Task Contract should additionally state:
-
-~~~text
-Product Slice
-Reference Interaction
-User Goal
-Primary User Flow
-Visible States
-Existing Product API
-Missing Product API / Authority Capability
-E2E Acceptance
-Out of Scope
-~~~
-
-### Product Slice
-
-One bounded operator capability, for example:
-
-~~~text
-Symbol + historical/realtime chart
-Add Momentum factor to current chart
-Run Research from selected chart context
-Backtest one frozen Strategy Revision and overlay trades
-Observe SIM position and orders on chart
-~~~
-
-Avoid slices such as:
-
-~~~text
-Improve Web
-Finish Research UI
-Build trading backend
-Add all alerts
-~~~
-
-because they do not define an observable closure boundary.
-
-### Reference Interaction
-
-Record which interaction pattern is being used and what OnlyAlpha intentionally changes.
-
-Reference does not create product Authority. It is UX evidence.
-
-### Visible States
-
-At minimum consider:
-
-~~~text
-loading
-ready
-empty
-invalid input
-permission denied
-backend unavailable
-degraded / stale where relevant
-retry/recovery where relevant
-~~~
-
-Do not design only the happy path.
-
-### Existing Product API
-
-List the exact formal Queries/Commands/projections already available. Prefer reuse.
-
-### Missing Product API / Authority Capability
-
-If the UI needs something that does not exist, classify the gap before coding:
-
-~~~text
-PRESENTATION_GAP
-QUERY_GAP
-COMMAND_GAP
-DOMAIN_GAP
-AUTHORITY_GAP
-INFRASTRUCTURE_GAP
-~~~
-
-A UI inconvenience is not automatically a reason to create a new Authority.
-
-## 5. Default product sequence
-
-The following is the preferred productization sequence. It is direction, not implementation status, and must not be used as proof that a
-capability exists.
-
-~~~text
-W0  Workspace shell
-    chart-centric layout, product controls, panels, responsive desktop baseline
-
-W1  Symbol + K-line + realtime
-    search/switch instrument, historical bars, realtime update, loading/recovery states
-
-W2  Core chart interaction
-    timeframe, chart type, crosshair, zoom/pan, viewport/history loading
-
-W3  Indicator / Factor
-    catalog search, parameters, overlay/pane, exact identity and errors
-
-W4  Watchlist
-    lists, add/remove/reorder, quote state, symbol-to-chart navigation
-
-W5  Drawing tools
-    only after a renderer/interaction path is explicitly supported
-
-W6  Research on chart
-    create/resolve/run Research from chart context; inspect exact evidence
-
-W7  Strategy + Backtest
-    frozen Strategy Revision, backtest intent, result, trade/signal overlays, evidence
-
-W8  Replay
-    deterministic historical event/bar replay appropriate to supported data contracts
-
-W9  Orders / Positions / SIM / LIVE surfaces
-    only for formally implemented Runtime/Broker capability and explicit execution permission
-
-W10 Alerts
-    user-defined observable conditions with durable lifecycle if formalized
-
-W11 Screener
-    cross-sectional discovery over formal data/query capability
-
-W12 Multi-chart workspace
-    synchronized or independent chart contexts without duplicating semantic authority
-~~~
-
-The owner may reorder slices. Reordering does not change the development method.
-
-## 6. Backend implementation rule
-
-During productization:
-
-~~~text
-needed by active slice
-→ implement minimum complete canonical capability
-
-not needed by active slice
-→ do not build speculatively
-~~~
-
-This does not block independently necessary work for:
-
-- data integrity;
-- Authority correctness;
-- security;
-- deterministic identity;
-- persistence/recovery/reconciliation;
-- production safety;
-- CI/quality infrastructure;
-- an explicitly approved non-Web roadmap unit.
-
-## 7. Web Authority rules
-
-Permanent rules:
-
-~~~text
-Web = Control + Presentation
-Web != Research Authority
-Web != Trading Authority
-Web != Runtime Authority
-Web != Persistence Authority
-~~~
-
-Allowed:
-
-- product navigation;
-- temporary incomplete form/draft state;
-- presentation sorting/filtering/layout;
-- chart viewport and visible series state;
-- submitting formal Commands;
-- reading formal Query projections.
-
-Forbidden:
-
-- direct database writes;
-- reconstructing scientific truth from internal stores;
-- calculating authoritative Factor/Signal/IC/RankIC in the browser;
-- changing Strategy/Run/Promotion state without a formal Command;
-- inferring unavailable durable progress and presenting it as fact.
-
-## 8. E2E closure
-
-For a normal Web vertical slice, browser E2E should prove the main path wherever the environment is reasonably automatable.
-
-A slice is not closed by:
-
-~~~text
-API returns 200
-component renders
-unit tests pass
-~~~
-
-alone.
-
-Closure should prove:
-
-~~~text
-operator intent
-→ browser action
-→ formal Product API
-→ canonical application behavior
-→ authoritative result/state
-→ browser projection
-~~~
-
-Risk-specific backend tests remain required when the slice changes correctness-sensitive behavior.
-
-### 8.1 Acceptance through the official Web interface
-
-AGENTS.md §4 requires the official Web interface for human product workflows. Agent clients exercise the formal versioned API.
-Kernel, API and infrastructure checks supply their own technical evidence. When a change affects a human workflow, exercise
-the affected steps through the official Web interface.
-
-Start at the normal product entry, use discoverable navigation and controls, enter
-the same user inputs, and observe the same visible results, errors and recovery.
-Do not replace a user step with a direct API call, database seed, SDK/Python action,
-injected React/browser state, hidden test button, fixture-only page or test shortcut.
-If a supported normal deep link is the user's intended entry, exercise that same
-entry; a test-only route is not equivalent. Accessibility/test locators may identify
-real controls without creating special product behavior.
-
-Normal UI → formal Product API → canonical Authority → UI projection must be real.
-Mocked API responses, a controlled renderer/backend fixture, precomputed results,
-component tests and endpoint PASS remain technical evidence only. They do not certify
-that an operator can complete the business workflow. Controlled external payloads
-and hermetic data remain valid inputs when they reach the real owning application;
-they never certify current market freshness, a real account or deployment transport.
-
-Preparation may establish the task's explicit existing conditions, such as an
-admitted dataset or initialized isolated environment. It must not silently perform
-an operation within the user's goal. For example, a source-management slice must
-create/configure/publish through its real UI; pre-seeding that Source and testing only
-the final screen cannot close that slice. Infrastructure provisioning, deterministic
-Kernel tests and safety diagnostics keep their own entry points and evidence scope.
-
-When the UI cannot express a required action, record the concrete presentation,
-Query, Command, Domain, Authority or Infrastructure gap and leave product acceptance
-open. Do not certify the workflow from endpoint availability or weaken backend checks.
-This rule does not retroactively promote earlier fixture PASS into product evidence.
-
-### 8.2 User convenience and workflow parity
-
-Define acceptance from the user's goal, not from an implementation checklist:
-
-- The entry and next action are discoverable without developer knowledge.
-- Defaults reduce unnecessary input but do not grant implicit permission.
-- Labels explain user concepts; normal operation does not require internal IDs,
-  database queries, console scripts or switching to engineering tools.
-- Each meaningful operation has visible loading, success and actionable failure;
-  empty, stale/degraded and permission-denied states are not disguised as ready.
-- Corrections, cancellation and supported recovery stay in the normal UI; UNKNOWN
-  remains explicit and never becomes an automatic/blind resubmission.
-- Keyboard/focus behavior and the slice's declared viewports remain usable.
-- The active Task Contract states the ordinary steps, necessary inputs, visible
-  feedback and evidence-based interaction/latency budgets. Dogfooding uses this
-  exact path; minimum clicks or a green automation run alone do not prove usability.
-
-Kernel validation remains centered on deterministic transitions, unique identity
-and Authority, integrity, traceability, recovery and fail-closed behavior. Frontend
-unit/contract/renderer/security regressions also remain required where impacted;
-neither layer substitutes for the business UI acceptance above.
-
-## 9. Design and finish quality
-
-OnlyAlpha keeps its existing product direction:
-
-- desktop-first and responsive;
-- professional and low-decoration;
-- high information density without visual clutter;
-- thin boundaries and restrained status color;
-- chart/data-first rather than dashboard-card-first;
-- exact identity/evidence available without dominating the primary workflow.
-
-For design-sensitive changes, existing repository design tooling and surface briefs remain applicable. Product-driven development does not
-mean accepting lower visual quality; it means judging visual quality inside a real user workflow.
-
-## 10. Relationship to existing Web implementation
-
-原 P8.4 Research Studio 的工作流和权责设计可见 [Web 产品架构](web-product-architecture.md)。前端源码已退役，后续工作按正式接口和实际用户流程验证。正确定义事实身份、证据和权责仍是验收要求。
-
-## 11. Stop condition for each slice
-
-Stop the slice when:
-
-~~~text
-user goal works end to end
-AND formal Authority/API boundaries are preserved
-AND required visible states are intentional
-AND targeted tests pass
-AND required browser E2E passes
-AND no Critical/High finding remains in the real impact scope
-~~~
-
-Then return to product use and choose the next slice. Do not automatically continue into the next W-stage.
+本次目标可从头到尾完成、必要状态与权责边界正确、适用验证和独立审查完成且实际影响范围内无严重或高风险问题后，按工程指南收尾。

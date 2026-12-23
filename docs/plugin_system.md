@@ -7,3 +7,5 @@
 - [宿主装配入口](plugin_entry_points.md)
 - [插件能力和现有调用方](plugin-capabilities.md)
 - [WIT 与宿主核验契约](plugin-wit-host-contract.md)
+- [市场规则版本与适用范围](market_profiles.md)
+- [插件验证](plugin_testing.md)

@@ -19,7 +19,7 @@ This is the target architecture derived from the Constitution, [ADR 0142](adr/01
 
 ## Repository structure
 
-本仓库面向后端研发。独立前端工程和原产品后端均已退役，主线采用根目录的 Cargo workspace，已移除原产品子包目录。下方列出当前目录和 Backend 一期规划中的目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验，I/O 能力通过显式宿主端口授予。
+本仓库面向后端研发。旧前端和原产品后端均已退役，主线使用根目录的 Cargo workspace，已移除原产品子包目录。下方列出当前目录和 Backend 一期规划中的目录。[ADR 0155](adr/0155-unified-json-schema-and-wasm-plugin-host.md) 确定由 `crates/json` 提供统一 JSON 读写，适用的正式对外 JSON Schema 集中在 `contracts/json/`。插件由 `wasm-host` 按 WIT 装载与核验。I/O 能力通过显式宿主端口授予。
 
 ```text
 Cargo.toml / Cargo.lock                 root workspace and onlyalpha package, one development lock
@@ -54,6 +54,12 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
 
 根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `scripts/issue_tests.py --area cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
+
+### Web 工程与宿主边界
+
+新 Web 获准后与 Rust Backend 共用 Git 仓库，独立位于根目录的 `web/`。Node.js LTS 与 pnpm 仅用于前端开发和构建，Web 产出静态资源。Rust 使用 Cargo。两端独立管理依赖与发行身份，共用版本化的公开契约。不得从基础库引用 Web、宿主或插件实现。
+
+人经 Web 使用正式 API，研究 Agent 经获准的 MCP 工具使用同一应用层能力。查询与业务命令采用 HTTP，连续推送按需增加 WS。Web 不读取内部数据表、执行检查点或控制 Worker。具体入口见[产品传输契约](architecture/product-transport-contracts.md)，目标结构、生成与恢复规则见[工作台设计](architecture/web-workbench.md)。
 
 ### Rust 库的内部目录与说明
 
@@ -149,14 +155,11 @@ termination, child failures and interrupted durable boundaries. Role/permission 
 交易语义归 [Runtime](../crates/runtime/README.md)。冻结策略回调的回测通过 `backtest_callback` 进入统一交易主循环，自行装配端口的调用方使用 `backtest_with_ports`。完整接入方式见 [Rust 回测契约](rust-backtest-replay.md)。
 
 旧 Backend 的服务端、私有算法客户端、Python SDK、随包资源和 Gateway v1 协议已退役，见 [ADR 0153](adr/0153-retire-gateway-v1.md)。正式业务准入、工件验证、Generation 的不可变工作绑定、数据库发布和恢复仍属产品宿主的职责。
-Use one authoritative dependency description per actual installation closure; package metadata and deployment
-must agree. Do not resolve latest packages on startup or use the host venv/node_modules as container dependencies.
+每个独立工程维护自己的依赖清单与锁文件。部署使用与发行元数据一致的工件，启动时不解析最新依赖，不从宿主机的虚拟环境或 `node_modules` 加载容器依赖。
 
 不可变因子版本以声明式表达式加载，策略版本绑定 Python／Rust 回调的 WASM 工件或受信任 Rust 原生入口。正式运行通过工件、Catalog 和 Runtime Generation 契约绑定所用版本。使用已注册算子的表达式可以在同一进程加载。
 
-Changing bundled
-plugin or executor content requires the owning release. No algorithm child may own backend Product stores, Commands,
-trading state or Generation selection.
+随包插件或执行器发生变化时，由所属发行单元更新。算法子进程不得拥有产品存储、命令、交易状态或 Generation 选择权。
 
 Rust 库和独立交付的插件按发行边界绑定精确源码、工件、锁文件、工具链和目标平台。未来声明客户端与产品宿主的兼容组合时，须提供正式 API 契约的验证证据。发行元数据、标签和拒绝条件见[发行规则](release-versioning.md)。
 
