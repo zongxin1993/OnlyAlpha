@@ -292,7 +292,7 @@ pub(crate) fn config(
     }
     Ok((p, profiles))
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Hold {
     pub cluster: String,
     pub request: String,

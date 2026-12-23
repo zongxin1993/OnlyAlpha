@@ -1,0 +1,89 @@
+[
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "/Users/zongxin/.local/share/mycodexconfig/releases/f4c35e269df38588169f/scripts/check_acceptance_clauses.py",
+      "docs/superpowers/plans/2026-12-22-w33-linux-unit-parallel.acceptance.json",
+      "--strict"
+    ],
+    "timeout_seconds": 30
+  },
+  {
+    "argv": [
+      "git",
+      "diff",
+      "--check",
+      "HEAD"
+    ],
+    "timeout_seconds": 30
+  },
+  {
+    "argv": [
+      "python3",
+      "-I",
+      "-B",
+      "-c",
+      "import sys; sys.path.insert(0, 'tests'); from issue.test_cargo_library_selection import check_cargo_library_selection; check_cargo_library_selection(); print('库选择和 Linux 并行调度离线对照通过')"
+    ],
+    "timeout_seconds": 60
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/unit_tests.py",
+      "--trading-golden",
+      "runtime",
+      "--linux"
+    ],
+    "timeout_seconds": 540
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/unit_tests.py",
+      "--trading-golden",
+      "execution",
+      "--linux"
+    ],
+    "timeout_seconds": 420
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/unit_tests.py",
+      "--backtest-input",
+      "--linux"
+    ],
+    "timeout_seconds": 300
+  },
+  {
+    "argv": [
+      "git",
+      "diff",
+      "--exit-code",
+      "HEAD",
+      "--",
+      "crates",
+      "src",
+      "scripts",
+      "AGENTS.md",
+      "PROJECT_CONSTITUTION.md",
+      "quality-policy.toml"
+    ],
+    "timeout_seconds": 30
+  },
+  {
+    "argv": [
+      "git",
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--untracked-files=all"
+    ],
+    "timeout_seconds": 30
+  }
+]

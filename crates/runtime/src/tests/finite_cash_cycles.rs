@@ -537,6 +537,25 @@ fn controlled_owner(
     FiniteSessionOwner::new(session, broker.scope().clone(), model, Box::new(policy)).unwrap()
 }
 
+#[derive(Default)]
+struct Stage {
+    calls: usize,
+    total: Duration,
+    slowest: Duration,
+    bar: u64,
+}
+
+impl Stage {
+    fn observe(&mut self, elapsed: Duration, bar: u64) {
+        self.calls += 1;
+        self.total += elapsed;
+        if self.calls == 1 || elapsed > self.slowest {
+            self.slowest = elapsed;
+            self.bar = bar;
+        }
+    }
+}
+
 // 独立测量受控交易内核，不产生正式单日 Worker 请求、回放正文或发布证据。
 // 由原受信构造绑定的同一会话持续执行，耗时分开记录，不把中途历史核对计入事件处理。
 #[test]
@@ -570,9 +589,21 @@ fn finite_cash_kernel_measures_1000_2000_4000_trades_in_one_session() {
         let mut interval = Duration::ZERO;
         let mut active_checks = Duration::ZERO;
         let mut interval_slowest = (Duration::ZERO, 0);
+        let mut stages = std::collections::BTreeMap::<&str, Stage>::new();
         for (i, bar) in bars.iter().enumerate() {
             let mut active_check = Duration::ZERO;
             let tick = Instant::now();
+            let mut last = tick;
+            let mut mark = |name: &'static str| {
+                if i >= 2 {
+                    let now = Instant::now();
+                    stages
+                        .entry(name)
+                        .or_default()
+                        .observe(now - last, bar.sequence());
+                    last = Instant::now();
+                }
+            };
             let opening = bar.opening();
             venue
                 .on_open(
@@ -583,6 +614,7 @@ fn finite_cash_kernel_measures_1000_2000_4000_trades_in_one_session() {
                 )
                 .unwrap();
             if i >= 2 {
+                mark("open");
                 let prior = &bars[i - 1];
                 let side = if prior.bar().close().value() > &"2.5".parse().unwrap() {
                     OnlyOrderSide::Buy
@@ -591,25 +623,32 @@ fn finite_cash_kernel_measures_1000_2000_4000_trades_in_one_session() {
                 };
                 let (signal, intent) = signal_and_intent(prior, &opening, side);
                 owner.prepare_open(&opening, &signal).unwrap();
+                mark("prepare");
                 let admission = owner
                     .admit(&intent, &OnlyTimestamp::from_unix_nanos(opening.event_ns()))
                     .unwrap();
                 let Some(command) = admission.command else {
                     panic!("第 {} 笔未获受理 {:?}", i - 1, owner.take_open_result());
                 };
+                mark("admit");
                 let check = Instant::now();
                 assert_eq!(
                     owner.session().current_exposure_book().unwrap()["active_order_ids"],
                     json!([format!("runtime-ORDER-{:06}", i - 1)])
                 );
                 active_check = check.elapsed();
-                apply_command(&mut owner, &mut venue, &command);
+                mark("active_check");
+                apply_command(&mut owner, &mut venue, &command, &mut mark);
                 assert_eq!(owner.take_open_result().unwrap()["status"], "FILLED");
                 trades += 1;
             }
+            mark("result");
             venue.on_bar(bar.sequence(), bar.bar()).unwrap();
+            mark("bar");
             owner.valuation(&binding, bar).unwrap();
+            mark("valuation");
             let drained = owner.drain_events().unwrap().len();
+            mark("drain");
             let step = tick.elapsed();
             elapsed += step;
             if step > slowest.0 {
@@ -627,7 +666,9 @@ fn finite_cash_kernel_measures_1000_2000_4000_trades_in_one_session() {
             }
             assert_eq!(drained, 4 + trades % 2);
             // 原累计计时保留活动订单断言。区间只扣除这次测试侧查询和断言。
-            let net = step - active_check;
+            let net = step
+                .checked_sub(active_check)
+                .expect("计时异常，活动订单断言耗时超过单根行情耗时");
             interval += net;
             active_checks += active_check;
             if net > interval_slowest.0 {
@@ -667,6 +708,28 @@ fn finite_cash_kernel_measures_1000_2000_4000_trades_in_one_session() {
                     interval_slowest.0,
                     measure.elapsed()
                 ));
+                // 各阶段互斥。原区间净值已扣除活动订单断言，余量包括计时操作本身。
+                let mut accounted = Duration::ZERO;
+                for (name, stage) in &stages {
+                    assert_eq!(stage.calls, count, "{name}");
+                    accounted += stage.total;
+                    timing(format_args!(
+                        "kernel_stage end={trades} name={name} calls={} ns={} ns_per_trade={} slowest_bar={} max_ns={}",
+                        stage.calls,
+                        stage.total.as_nanos(),
+                        stage.total.as_nanos() / count as u128,
+                        stage.bar,
+                        stage.slowest.as_nanos()
+                    ));
+                }
+                timing(format_args!(
+                    "kernel_stage end={trades} remainder_ns={}",
+                    (interval + active_checks)
+                        .checked_sub(accounted)
+                        .expect("计时异常，阶段累计耗时超过区间总耗时")
+                        .as_nanos()
+                ));
+                stages.clear();
                 previous_trades = trades;
                 previous_facts = facts.len();
                 interval = Duration::ZERO;
@@ -678,7 +741,11 @@ fn finite_cash_kernel_measures_1000_2000_4000_trades_in_one_session() {
         let finish = Instant::now();
         let end = bars.last().unwrap().event_ns().try_into().unwrap();
         venue.advance(end).unwrap();
-        drop(venue.finish().unwrap());
+        let closed = venue.finish().unwrap();
+        let venue_head = closed.source_fingerprint().to_owned();
+        let protocol = crate::session::fingerprint(closed.protocol());
+        drop(closed);
+        let venue_elapsed = finish.elapsed();
         let (completed, _) = owner.finish(spec.initial_ns, end).unwrap();
         let finished = finish.elapsed();
         let check = Instant::now();
@@ -687,6 +754,12 @@ fn finite_cash_kernel_measures_1000_2000_4000_trades_in_one_session() {
             "controlled_kernel trades=4000 finish={finished:?} check={:?} total={:?}",
             check.elapsed(),
             start.elapsed()
+        ));
+        timing(format_args!(
+            "kernel_finish venue={venue_elapsed:?} session={:?} source={venue_head} protocol={protocol} binding={} reconciliation={}",
+            finished - venue_elapsed,
+            completed.binding().fingerprint(),
+            crate::session::fingerprint(&completed.economic_result()["reconciliation"])
         ));
     });
 }
@@ -719,9 +792,15 @@ fn next_open_plain_entry_rejections_preserve_the_applied_prefix() {
         assert_eq!(work.apply(&admit).unwrap().sequence(), 1);
         let peak = (1, onlyalpha_json::compact_len(&admit));
         assert_eq!(session.execution_preflight_peak(), peak);
-        let commands: Vec<_> = session.recorded_order_commands().unwrap().cloned().collect();
+        let commands: Vec<_> = session
+            .recorded_order_commands()
+            .unwrap()
+            .cloned()
+            .collect();
         assert!(commands.iter().map(|c| c["op"].as_str().unwrap()).eq([
-            "CREATE", "FEE", "BEGIN_SUBMIT"
+            "CREATE",
+            "FEE",
+            "BEGIN_SUBMIT"
         ]));
         assert!(work.recorded_order_commands().unwrap().eq(&commands));
         let before = session.state().unwrap();

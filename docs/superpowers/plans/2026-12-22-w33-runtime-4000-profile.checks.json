@@ -1,0 +1,82 @@
+[
+  {
+    "argv": [
+      "/Users/zongxin/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12",
+      "/Users/zongxin/.local/share/mycodexconfig/releases/f4c35e269df38588169f/scripts/check_acceptance_clauses.py",
+      "docs/superpowers/plans/2026-12-22-w33-runtime-4000-profile.acceptance.json",
+      "--strict"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "git",
+      "diff",
+      "--check",
+      "HEAD"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "git",
+      "diff",
+      "--exit-code",
+      "HEAD",
+      "--",
+      "src",
+      "scripts",
+      "Cargo.toml",
+      "Cargo.lock",
+      "rust-toolchain.toml",
+      "AGENTS.md",
+      "PROJECT_CONSTITUTION.md",
+      "quality-policy.toml",
+      "contracts",
+      "crates/*/Cargo.toml"
+    ],
+    "timeout_seconds": 10
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/unit_tests.py",
+      "--trading-golden",
+      "order",
+      "--linux"
+    ],
+    "timeout_seconds": 120
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/unit_tests.py",
+      "--trading-golden",
+      "execution",
+      "--linux"
+    ],
+    "timeout_seconds": 155
+  },
+  {
+    "argv": [
+      "python3",
+      "-B",
+      "scripts/unit_tests.py",
+      "--linux"
+    ],
+    "timeout_seconds": 715
+  },
+  {
+    "argv": [
+      "git",
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--untracked-files=all"
+    ],
+    "timeout_seconds": 10
+  }
+]

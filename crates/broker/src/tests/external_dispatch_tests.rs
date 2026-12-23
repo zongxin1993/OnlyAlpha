@@ -652,3 +652,259 @@ fn reconciled_unknown_cannot_supply_the_original_dispatch_result() {
         .collect::<Vec<_>>();
     assert_eq!(sequences, [1, 2]);
 }
+
+fn intent(command: &Value) -> Value {
+    let command = BrokerCommand::decode(command).unwrap();
+    let ready = ReadyIntent::new(command, "admission".to_owned(), "b".repeat(64)).unwrap();
+    json!({"kind":"INTENT","intent":ready.record(),"admitted_at":1})
+}
+
+// 用原始全扫描做独立对照。不能从新建索引推导期望值。
+fn check_command_index(broker: &Broker, raw: &Value, expected: bool) {
+    let command = BrokerCommand::decode(raw).unwrap();
+    let conflict = broker.state.commands.values().any(|entry| {
+        let old = &entry.intent.command;
+        (old.client() == command.client() && old.order() != command.order())
+            || old.same_request_id(&command)
+            || (old.order() == command.order()
+                && (old.client() != command.client()
+                    || command.operation() == Operation::Submit
+                    || (old.operation() == command.operation()
+                        && entry.state != CommandState::Resolved)))
+    });
+    assert_eq!(conflict, expected);
+    assert_eq!(broker.state.command_index.conflicts(&command), conflict);
+}
+
+#[test]
+fn finite_intents_bind_original_identities_across_replay() {
+    let mut raw = Fixture::new().command.record();
+    raw["scope"]["runtime_kind"] = json!("BACKTEST");
+    let scope = Scope::decode(&raw["scope"]).unwrap();
+    let mut broker = Broker::finite(scope.clone(), 1, true).unwrap();
+    let mut journal = JournalFixture::default();
+    let mut originals = Vec::new();
+    for i in 1..=65 {
+        raw["command_id"] = json!(format!("cmd-{i}"));
+        raw["client"] = json!(format!("client-{i}"));
+        raw["order"] = json!(format!("order-{i}"));
+        raw["request"]["request_id"]["value"] = json!(format!("request-{i}"));
+        let directory = Arc::as_ptr(&broker.state.commands);
+        check_command_index(&broker, &raw, false);
+        broker.append(&mut journal, intent(&raw)).unwrap();
+        // 独占的命令目录只追加一项。整表写时复制会在原表仍存活时另行分配。
+        assert_eq!(Arc::as_ptr(&broker.state.commands), directory);
+        originals.push(BrokerCommand::decode(&raw).unwrap());
+        if i >= 63 {
+            assert_eq!(broker.state.commands.len(), i);
+            assert!(broker.state.submitted.is_empty());
+        }
+    }
+    let saved = broker.history.clone();
+    journal.records = saved.clone();
+    let mut reopened = Broker::recover(scope, &journal, 1).unwrap();
+    let mut cancel = raw.clone();
+    cancel["command_id"] = json!("cancel");
+    cancel["operation"] = json!("CANCEL");
+    cancel["request"] = json!({"schema_version":1,"request_id":{"schema_version":1,"value":"cancel-1"},
+        "order_id":{"schema_version":1,"value":"order-65"},"reason":"user","metadata":{}});
+    for owner in [&mut broker, &mut reopened] {
+        let mut sink = JournalFixture {
+            records: saved.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            owner
+                .append(&mut sink, intent(&raw))
+                .unwrap_err()
+                .to_string(),
+            "BROKER_INTENT_CONFLICT"
+        );
+        for old in [0, 62, 63, 64] {
+            for field in ["client", "order", "request"] {
+                let mut conflict = raw.clone();
+                conflict["command_id"] = json!("different");
+                conflict["order"] = json!("unused-order");
+                conflict["client"] = json!("unused-client");
+                conflict["request"]["request_id"]["value"] = json!("unused-request");
+                conflict[field] = originals[old].record()[field].clone();
+                if field == "request" {
+                    conflict["request"]["metadata"] = json!({"changed":"yes"});
+                }
+                check_command_index(owner, &conflict, true);
+                assert_eq!(
+                    owner
+                        .append(&mut sink, intent(&conflict))
+                        .unwrap_err()
+                        .to_string(),
+                    "BROKER_ORDER_COMMAND_CONFLICT"
+                );
+                assert_eq!(owner.history, saved);
+                assert_eq!(sink.records, saved);
+            }
+        }
+        let mut resubmit = raw.clone();
+        resubmit["command_id"] = json!("submit-again");
+        resubmit["request"]["request_id"]["value"] = json!("other-request");
+        check_command_index(owner, &resubmit, true);
+        // 首次撤单没有重复提交或未决撤单，唯一冲突是原订单绑定了其他客户订单号。
+        let mut wrong_client = cancel.clone();
+        wrong_client["client"] = json!("unused-client");
+        check_command_index(owner, &wrong_client, true);
+        assert_eq!(
+            owner
+                .append(&mut sink, intent(&wrong_client))
+                .unwrap_err()
+                .to_string(),
+            "BROKER_ORDER_COMMAND_CONFLICT"
+        );
+        assert_eq!(owner.history, saved);
+        assert_eq!(sink.records, saved);
+        assert_eq!(owner.command_state("cancel"), None);
+        let index = &owner.state.command_index;
+        assert_eq!(index.client_by_order["order-65"], "client-65");
+        assert_eq!(index.order_by_client["client-65"], "order-65");
+        assert!(!index.order_by_client.contains_key("unused-client"));
+        // 用相同的命令和请求标识纠正客户订单号，确认拒绝未占用它们。
+        check_command_index(owner, &cancel, false);
+        owner.append(&mut sink, intent(&cancel)).unwrap();
+        let mut next = cancel.clone();
+        next["command_id"] = json!("cancel-again");
+        next["request"]["request_id"]["value"] = json!("cancel-2");
+        assert_eq!(
+            owner
+                .append(&mut sink, intent(&next))
+                .unwrap_err()
+                .to_string(),
+            "BROKER_ORDER_COMMAND_CONFLICT"
+        );
+        assert_eq!(owner.command_state("cancel"), Some(CommandState::Durable));
+        assert!(owner.state.submitted.is_empty());
+        owner.set_connection(Connection::Ready);
+        owner.set_health(true, true, true);
+        owner
+            .append(
+                &mut sink,
+                json!({"kind":"DISPATCHED","command_id":"cmd-65"}),
+            )
+            .unwrap();
+        assert!(owner.ready_with_dispatch(Some("cmd-65")));
+        owner
+            .append(
+                &mut sink,
+                json!({"kind":"DISPATCHED","command_id":"cancel"}),
+            )
+            .unwrap();
+        assert!(!owner.ready_with_dispatch(Some("cmd-65")));
+        assert!(!owner.ready_with_dispatch(Some("cancel")));
+        for id in ["cmd-65", "cancel"] {
+            owner
+                .append(
+                    &mut sink,
+                    json!({"kind":"RESULT","command_id":id,"result":"RECEIVED"}),
+                )
+                .unwrap();
+        }
+        assert!(owner.ready());
+        check_command_index(owner, &next, true);
+        let view = OrderView::decode(
+            &json!({"scope":raw["scope"],"order":raw["order"],"client":raw["client"],
+            "request":raw["request"],"venue":"venue","filled":"0","status":"CANCELLED"}),
+        )
+        .unwrap();
+        let discovery = |n| {
+            Discovery::new(
+                BrokerCommand::decode(&cancel).unwrap(),
+                format!("discovery-{n}"),
+                n,
+                Presence::Present,
+                Some(view.clone()),
+                Vec::new(),
+            )
+            .unwrap()
+            .record()
+        };
+        owner
+            .append(
+                &mut sink,
+                json!({"kind":"DISCOVERY","command_id":"cancel","discovery":discovery(1)}),
+            )
+            .unwrap();
+        assert!(!owner.ready());
+        check_command_index(owner, &next, true);
+        let resolve = |n| {
+            json!({"kind":"RESOLVE","command_id":"cancel","discovery":discovery(n),
+            "local":view.record(),"receipts":[]})
+        };
+        assert_eq!(
+            owner.append(&mut sink, resolve(1)).unwrap_err().to_string(),
+            "BROKER_STALE_DISCOVERY"
+        );
+        assert!(!owner.ready());
+        check_command_index(owner, &next, true);
+        owner.append(&mut sink, resolve(2)).unwrap();
+        assert!(owner.ready());
+        check_command_index(owner, &next, false);
+        check_command_index(owner, &cancel, true);
+        owner.append(&mut sink, intent(&next)).unwrap();
+    }
+    assert_eq!(broker.history, reopened.history);
+}
+
+#[test]
+fn finite_dispatch_budget_rejection_preserves_durable_command_and_readiness() {
+    let mut raw = Fixture::new().command.record();
+    raw["scope"]["runtime_kind"] = json!("BACKTEST");
+    let command = BrokerCommand::decode(&raw).unwrap();
+    let mut broker = Broker::finite(command.scope().clone(), 1, false).unwrap();
+    let mut journal = JournalFixture::default();
+    broker.set_connection(Connection::Ready);
+    broker.set_health(true, true, true);
+    broker.append(&mut journal, intent(&raw)).unwrap();
+    let history = broker.history.clone();
+    let prefix = broker.current_prefix();
+    let bytes = broker.retained_bytes;
+    let dispatch = json!({"kind":"DISPATCHED","command_id":command.id()});
+    assert!(broker.ready());
+    // 只注入计量边界。真实候选先通过派发校验，再在日志追加前耗尽预算。
+    broker.retained_bytes = FINITE_MEMORY_LIMIT;
+    assert_eq!(
+        broker
+            .append(&mut journal, dispatch.clone())
+            .unwrap_err()
+            .to_string(),
+        "BROKER_MEMORY_BUDGET"
+    );
+    assert_eq!(
+        broker.command_state(command.id()),
+        Some(CommandState::Durable)
+    );
+    assert!(broker.ready());
+    assert!(broker.state.submitted.is_empty());
+    assert_eq!(broker.current_prefix(), prefix);
+    assert_eq!(broker.history, history);
+    assert_eq!(broker.retained_bytes, FINITE_MEMORY_LIMIT);
+    broker.retained_bytes = bytes;
+    broker.append(&mut journal, dispatch.clone()).unwrap();
+    assert_eq!(
+        broker.command_state(command.id()),
+        Some(CommandState::Unknown)
+    );
+    assert!(!broker.ready());
+    assert!(broker.ready_with_dispatch(Some(command.id())));
+    assert_eq!(
+        broker.state.submitted.get(command.order()),
+        Some(&(2, command.id().to_owned()))
+    );
+    let dispatched = broker.current_prefix();
+    assert_eq!(dispatched.sequence(), 2);
+    assert_eq!(
+        broker
+            .append(&mut journal, dispatch)
+            .unwrap_err()
+            .to_string(),
+        "BROKER_DISPATCH_TRANSITION"
+    );
+    assert_eq!(broker.current_prefix(), dispatched);
+    assert!(journal.records.is_empty());
+}

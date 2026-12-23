@@ -211,3 +211,130 @@ fn quote_budget_distinguishes_one_cent_remaining_exact_and_one_cent_excess() {
         ApplyResult::Duplicate
     );
 }
+
+#[test]
+fn create_preview_shares_history_and_keeps_order_identifiers_after_rejection() {
+    let (sample, config) = fixture();
+    let mut command = sample.recorded_commands().next().unwrap().clone();
+    let mut owner = Manager::new_finite_cash(config.clone()).unwrap();
+    for n in 1..=65 {
+        command["request"]["request_id"]["value"] = json!(format!("request-{n}"));
+        let id = format!("runtime-ORDER-{n:06}");
+        if n >= 63 {
+            let original = owner.checkpoint().unwrap();
+            let mut preview = owner.clone();
+            let mut expired = command.clone();
+            expired["request"]["expire_time"] = json!({"schema_version":1,"unix_nanos":1});
+            assert_eq!(
+                preview.apply(&expired).unwrap_err().0,
+                "ORDER_EXPIRY_INVALID"
+            );
+            assert_eq!(preview.checkpoint().unwrap(), original);
+            // 注入落后于现有日志的版本，让候选在完成编号及索引准备后才被日志拒绝。
+            let prior = preview.sequence;
+            preview.sequence = 0;
+            assert_eq!(
+                preview.apply(&command).unwrap_err().0,
+                "ORDER_HISTORY_Sequence"
+            );
+            preview.sequence = prior;
+            assert_eq!(preview.recorded_commands().count(), n - 1);
+            assert_eq!(preview.snapshots().count(), n - 1);
+            assert!(preview.get("cluster", &id).is_err());
+            assert!(
+                preview
+                    .find_by_client("cluster", &format!("runtime-CLIENT-{n:06}"))
+                    .unwrap()
+                    .is_none()
+            );
+            let predicted = preview.apply(&command).unwrap();
+            assert_eq!(predicted.result, ApplyResult::Applied);
+            assert_eq!(predicted.snapshot.as_ref().unwrap().order_id().value(), id);
+            assert_eq!(owner.checkpoint().unwrap(), original);
+            assert_eq!(owner.recorded_commands().count(), n - 1);
+            assert!(owner.get("cluster", &id).is_err());
+            for ((key, _), (other, _)) in owner.orders.iter().zip(preview.orders.iter()) {
+                assert!(std::ptr::eq(key, other), "不应复制历史订单键 {key}");
+            }
+            assert_eq!(owner.apply(&command).unwrap(), predicted);
+            assert_eq!(owner.checkpoint().unwrap(), preview.checkpoint().unwrap());
+        } else {
+            assert_eq!(owner.apply(&command).unwrap().result, ApplyResult::Applied);
+        }
+    }
+    let original = owner.checkpoint().unwrap();
+    let mut restored = Manager::new_finite_cash(config).unwrap();
+    restored.restore(&original.0, &original.1).unwrap();
+    for current in [&mut owner, &mut restored] {
+        assert_eq!(
+            current.apply(&command).unwrap().result,
+            ApplyResult::Duplicate
+        );
+        let mut conflict = command.clone();
+        conflict["cause"] = json!("a".repeat(64));
+        assert_eq!(
+            current.apply(&conflict).unwrap().result,
+            ApplyResult::Conflict
+        );
+        assert_eq!(current.checkpoint().unwrap(), original);
+        let mut failed = current.clone();
+        let fail = json!({"schema_version":1,"op":"FAIL","cluster_id":"cluster",
+            "order_id":"runtime-ORDER-000001","at":2,
+            "failure":{"schema_version":1,"code":"LOCAL","message":"not dispatched"}});
+        // 更新已在旧页上的订单也必须等到日志提交后才可见。
+        let prior = failed.sequence;
+        failed.sequence = 0;
+        assert_eq!(failed.apply(&fail).unwrap_err().0, "ORDER_HISTORY_Sequence");
+        failed.sequence = prior;
+        assert_eq!(
+            failed.get("cluster", "runtime-ORDER-000001").unwrap(),
+            current.get("cluster", "runtime-ORDER-000001").unwrap()
+        );
+        assert_eq!(failed.open("cluster"), current.open("cluster"));
+        assert!(failed.recorded_commands().eq(current.recorded_commands()));
+        assert_eq!(failed.checkpoint().unwrap(), original);
+        assert_eq!(failed.apply(&fail).unwrap().result, ApplyResult::Applied);
+        assert_eq!(failed.recorded_commands().count(), 66);
+        assert_eq!(failed.open("cluster").len(), 64);
+        assert_eq!(current.open("cluster").len(), 65);
+        assert_eq!(current.checkpoint().unwrap(), original);
+        assert_eq!(
+            failed.recent("cluster", 1).unwrap()[0].order_id().value(),
+            "runtime-ORDER-000065"
+        );
+    }
+}
+
+#[test]
+fn recent_filters_by_cluster_before_taking_orders_across_pages() {
+    let (sample, config) = fixture();
+    let mut command = sample.recorded_commands().next().unwrap().clone();
+    let mut owner = Manager::new_finite_cash(config.clone()).unwrap();
+    for n in 1..=65 {
+        command["cluster_id"] = json!(if n == 64 { "other" } else { "cluster" });
+        command["request"]["request_id"]["value"] = json!(format!("request-{n}"));
+        assert_eq!(owner.apply(&command).unwrap().result, ApplyResult::Applied);
+    }
+    let original = owner.checkpoint().unwrap();
+    let mut restored = Manager::new_finite_cash(config).unwrap();
+    restored.restore(&original.0, &original.1).unwrap();
+    for current in [&owner, &restored] {
+        let ids = |cluster| {
+            current
+                .recent(cluster, 3)
+                .unwrap()
+                .into_iter()
+                .map(|snapshot| snapshot.order_id().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids("cluster"),
+            [
+                "runtime-ORDER-000065",
+                "runtime-ORDER-000063",
+                "runtime-ORDER-000062"
+            ]
+        );
+        assert_eq!(ids("other"), ["runtime-ORDER-000064"]);
+    }
+}

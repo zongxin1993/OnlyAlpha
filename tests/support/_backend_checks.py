@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -31,7 +31,7 @@ from uuid import UUID, uuid4
 from support.libraries import (
     BACKTEST_RUNTIME_CASES, TRADING_GOLDEN, cargo_executables, check_local_inputs, checked_discovery,
     clean_environment, discover_named_tests, file_sha256, library_targets, libtest_inventory,
-    library_requirements, library_selection, libtest_threads, named_result, run_libtest,
+    library_requirements, library_selection, libtest_command, libtest_threads, named_result, run_libtest,
     UnitTimings, target_digest, trading_cases, workspace_libraries,
 )
 
@@ -193,6 +193,8 @@ EXIT = "supervision::storage_takeover_verifies_child_exit"
 BASE_ADMISSION = REQUIRED_STORAGE_ADMISSION_CASES - V2_ADMISSION - {RECHECK}
 UPGRADE_CASES = {MIGRATION, INSTALL}
 CURRENT_ADMISSION = REQUIRED_STORAGE_ADMISSION_CASES - UPGRADE_CASES
+SOURCE_EXECUTION = "storage_backtest_executes_original_sources_consistently"
+ORIGINAL_SOURCES = ("query", "csv", "jsonl", "parquet", "recorded_a")
 ADMISSION_GROUPS = {
     "manual-backtest": {
         "storage_manual_preparation_reopens_evidence",
@@ -472,6 +474,8 @@ def admission_plan(selected, fresh):
         if not fresh:
             raise ValueError("首次安装必须使用全新 V1 配对空间")
         return [Case("linux", "admission", MIGRATION), Case("linux", "install", INSTALL)]
+    if names == {SOURCE_EXECUTION} and not fresh:
+        return [Case("linux", "admission", SOURCE_EXECUTION)]
     if not names or not names <= CURRENT_ADMISSION:
         raise ValueError("受理回归不得混入升级或未知用例")
     if fresh:
@@ -2634,6 +2638,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
         PRESSURE: {"pressure", "renewed", "worker_exit"}, EXIT: {"child_exit", "worker_exit"},
         "supervision::storage_takeover_fences_late_worker": {"late_worker"},
         SPOT: {"replay", "child_lifetime", "verified"},
+        SOURCE_EXECUTION: {"verify", "lock", "lease", "child_lifetime", "claimed", "verified", "reaped"},
     }.get(case.name, set())
     if case.batch == "paired":
         required.add("issuance")
@@ -2702,6 +2707,36 @@ def derived_run(kind, command):
               "BACKTEST": b"ONLYALPHA_NEXT_OPEN_BACKTEST_RUN_ID_V1"}[kind]
     digest = hashlib.sha256(domain + b"\x1f" + command.encode("ascii")).digest()
     return str(UUID(bytes=digest[:16], version=4))
+
+
+def verify_source_start(elapsed_ns):
+    """五路实测留出 1080 秒，另留 30 秒给进程启动和最终查回。"""
+    if not 0 <= elapsed_ns < 70 * SECOND:
+        raise ValueError("五路来源准备时间超出预算，停止派发")
+
+
+def verify_source_executions(before, after, facts):
+    """每一条经济轨迹都与独立整日答案比较，按原命令核对实际新增历史。"""
+    trace = "00371fb9648aad483baf497ebcbaaaed111688f765ec133df1b7086f450edb85"
+    digest = r"[0-9a-f]{64}"
+    seen = set()
+    added = set()
+    if len(facts) != len(ORIGINAL_SOURCES):
+        raise ValueError("来源执行记录缺失或多余")
+    for source, line in zip(ORIGINAL_SOURCES, facts, strict=True):
+        record = re.fullmatch(
+            rf"source {source} ({UUID4_TEXT}) ({digest}) ({digest}) ({UUID4_TEXT}) "
+            rf"({UUID4_TEXT}) ({UUID4_TEXT}) ({digest}) {trace}", line)
+        if not record:
+            raise ValueError("来源、内容或整日经济轨迹错误")
+        prep, integration, revision, command, run, attempt, body = record.groups()
+        identities = {prep, integration, revision, command, run, attempt}
+        if len(identities) != 6 or seen & identities or run != derived_run("BACKTEST", command):
+            raise ValueError("来源、预约、Run 或 Attempt 错绑")
+        seen.update(identities)
+        added.add(("BACKTEST", run, command))
+    if not before.items() <= after.items() or after.keys() - before.keys() != added:
+        raise ValueError("历史或新增 Run 与五路回执不符")
 
 
 def verify_change(before, after, facts, name, jobs=()):
@@ -4217,7 +4252,7 @@ class DeploymentCases:
 
 
 def case_fields(env, name, *, deployment=None):
-    if name not in REQUIRED_STORAGE_ADMISSION_CASES | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION}:
+    if name not in REQUIRED_STORAGE_ADMISSION_CASES | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION}:
         raise ValueError("未登记的配对验证用途")
     if name in PRIVATE_PROBES | WORKER_SCHEDULE_CASES:
         raise ValueError("无库用例禁止接收业务配置")
@@ -4232,7 +4267,7 @@ def case_fields(env, name, *, deployment=None):
         return {PREFIX + key: env[PREFIX + key] for key in DATABASE_FIELDS | MANUAL_FIXTURES}
     fields = set(BUSINESS_FIELDS)
     if ((name in TAKEOVER_DISCOVERY and name != CAPABILITIES)
-            or name in V2_ADMISSION | {RECHECK} or name.startswith(("storage_dataset_v2_", "research_dataset::"))):
+            or name in V2_ADMISSION | {RECHECK, SOURCE_EXECUTION} or name.startswith(("storage_dataset_v2_", "research_dataset::"))):
         fields.update(INGEST_FIELDS)
     if name == OBSERVER:
         # Queue::open 同样执行双库只读预检。诊断队列还要从 A 的实际能力重建作用域。
@@ -4384,12 +4419,12 @@ def discover_storage(build, progress):
         progress.write("built", name=name, cached=cached, digest=programs[name].identities[executable][-1])
     storage, checks = programs["storage"], programs["preflight"]
     found = storage.discover(REQUIRED_STORAGE_ADMISSION_CASES | WORKER_STORAGE_CASES
-                             | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION})
+                             | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION})
     preflight_cases = checks.discover(REQUIRED_PREFLIGHT_CASES)
     if preflight_cases != REQUIRED_PREFLIGHT_CASES:
         raise ValueError("完整预检目标与本批清单不符")
     fixtures = build.storage_fixtures(storage)
-    if fixtures[1].discover(REQUIRED_STORAGE_ADMISSION_CASES) != found:
+    if fixtures[1].discover(REQUIRED_STORAGE_ADMISSION_CASES | {SOURCE_EXECUTION}) != found:
         raise ValueError("第二份因子构建测试程序与本批清单不符")
     launcher = build.preflight_launcher()
     build.verify()
@@ -4412,11 +4447,12 @@ STORAGE_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, subproce
 
 
 def run_storage(area, selected, extend=False):
+    started_ns = time.monotonic_ns()
     with selected_space("storage") as (_, verify_space), linux_build() as build:
-        return run_paired_cases(area, selected, extend, build, verify_space)
+        return run_paired_cases(area, selected, extend, build, verify_space, started_ns)
 
 
-def run_paired_cases(area, selected, extend, build, verify_space):
+def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
     takeover = area == "storage-takeover"
     scope = diagnostic_scope(area, selected)
     upgrade = area in ("storage-admission-upgrade", "storage-installation")
@@ -4548,6 +4584,14 @@ def run_paired_cases(area, selected, extend, build, verify_space):
                 commands = {job["command_id"] for job in jobs}
                 if tuple(job["role"] for job in jobs) != DIAGNOSTIC_ROLES.get(item.name, ()) or commands & before[1]:
                     raise ValueError("当前用例的预分配命令缺失、错序或已消费")
+            if item.name == SOURCE_EXECUTION:
+                if pair.purpose != "admission" or role != "diagnostic" or pair.jobs:
+                    raise ValueError("首次执行仅限独立受理诊断空间")
+                reason = "queue"
+                history, used = pair.observe("before", progress)
+                if history or used:
+                    raise ValueError("首次执行要求全新空队列")
+                verify_source_start(time.monotonic_ns() - started_ns)
             child_env = env
             if item.name in PREPARATION_PAIR:
                 if item.name == PREPARATION and context is None:
@@ -4572,6 +4616,12 @@ def run_paired_cases(area, selected, extend, build, verify_space):
                 previous[runner] = after
                 progress.write("verified", item, prior=len(before[0]), added=len(facts), total=len(after[0]),
                                purpose=pair.purpose, consumed=sorted(commands))
+            elif item.name == SOURCE_EXECUTION:
+                final, used = pair.observe("after", progress)
+                if used:
+                    raise ValueError("受理空间出现诊断作业")
+                verify_source_executions(history, final, facts)
+                progress.write("verified", item, prior=len(history), total=len(final), sources=facts)
             elif item.name in PREPARATION_PAIR:
                 context.confirm(item, facts)
             elif facts:
@@ -9809,7 +9859,10 @@ class LinuxBuild:
         targets = library_targets(workspace, packages, lambda command: self.capture(command).decode(),
                                   linux_target=self.target, timing=timing)
         self.verify()
-        for name, (executable, cached) in sorted(targets.items()):
+        # 全部清单核实后才开放执行。Runtime 先占一席，其他库按包名依次补位。
+        units = deque()
+        for name in sorted(targets, key=lambda key: (key != "onlyalpha-runtime", key)):
+            executable, cached = targets[name]
             print(f"Linux 库 {name}，缓存 {cached}", flush=True)
             timing.enter("工件摘要")
             program = LinuxProgram(self, executable)
@@ -9823,12 +9876,10 @@ class LinuxBuild:
             inputs = ()
             if name == "onlyalpha-wasm-host":
                 inputs = ((self.source / "contracts/wasm", self.root / "contracts/wasm"),)
-            timing.enter("工件摘要")
-            status = program.execute(found, expected, inputs=inputs, cwd=cwd, timing=timing)
-            timing.enter("收尾")
-            if status:
-                return status
-        return 0
+            units.append(LinuxUnit(name, program, found, expected, inputs, cwd))
+        logs = Path(tempfile.mkdtemp(prefix="units-", dir=self.output.parent))
+        print(f"Linux 库单测原始日志 {logs}", flush=True)
+        return run_linux_units(units, timing, logs)
 
     def binance_input(self, root):
         name = "backtest-input-evidence"
@@ -9915,27 +9966,142 @@ class LinuxProgram:
             raise ValueError("目标包含未登记的用例")
         return self.execute(found, required)
 
-    def execute(self, found, expected, *, inputs=(), cwd=None, day=None, timing=None):
+    def execute(self, found, expected, *, inputs=(), cwd=None, day=None):
+        args = self.prepare_test(found, expected, inputs=inputs, cwd=cwd, day=day)
+        result = run_libtest(*args, default_threads=1)
+        print(result.stdout, end="", flush=True)
+        self.verify()
+        return named_result(result.stdout, result.returncode, expected, found)
+
+    def prepare_test(self, found, expected, *, inputs=(), cwd=None, day=None):
         if not expected or not expected <= found:
             raise ValueError("实际目标未发现指定用例")
         filters = () if expected == found else ("--exact", *sorted(expected))
-        result = self.run_target(filters, inputs=inputs, cwd=cwd, day=day, timing=timing)
-        return named_result(result.stdout, result.returncode, expected, found)
-
-    def run_target(self, filters, *, inputs=(), cwd=None, day=None, timing=None):
         env = clean_environment()
         if day is not None and not self.build.container:
             env["ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR"] = str(day)
         command = self.command(inputs=inputs, cwd=cwd, day=day)
         self.verify()
-        if timing is not None:
-            timing.enter("执行")
-        result = run_libtest(command, filters, ROOT if self.build.container else cwd or ROOT, env, default_threads=1)
-        if timing is not None:
-            timing.enter("核对")
-        print(result.stdout, end="", flush=True)
-        self.verify()
-        return result
+        return command, filters, ROOT if self.build.container else cwd or ROOT, env
+
+
+@dataclass
+class LinuxUnit:
+    name: str
+    program: LinuxProgram
+    found: set[str]
+    expected: set[str]
+    inputs: tuple
+    cwd: Path
+    registered: threading.Event = field(default_factory=threading.Event)
+    child: subprocess.Popen | None = None
+    stdout_started: bool = False
+    stderr_started: bool = False
+    reported: bool = False
+
+    def run(self, logs, interrupted):
+        # submit 返回前线程就可能开始运行。登记完成前不能打开日志或启动进程。
+        self.registered.wait()
+        if interrupted.is_set():
+            raise InterruptedError("已停止派发")
+        # 子进程直接写入独占文件。即使外层被终止，已写出的字节也不依赖收尾转发。
+        with ((logs / f"{self.name}.stdout").open("xb", buffering=0) as out,
+              (logs / f"{self.name}.stderr").open("xb", buffering=0) as err):
+            command, filters, cwd, env = self.program.prepare_test(
+                self.found, self.expected, inputs=self.inputs, cwd=self.cwd)
+            if not self.program.build.container:
+                # 容器已有私有 /tmp。原生临时目录随 linux_build 批次清理。
+                env["TMPDIR"] = tempfile.mkdtemp(dir=self.program.build.batch)
+            args = libtest_command(command, filters, env, default_threads=1)
+            if interrupted.is_set():
+                raise InterruptedError("已停止派发")
+            start = time.monotonic()
+            self.child = subprocess.Popen(args, cwd=cwd, env=env, stdout=out, stderr=err)
+            if interrupted.is_set():
+                self.child.terminate()
+            code = self.child.wait()
+            return code, start, time.monotonic()
+
+    def report(self, logs, code, start, end):
+        # 只在调度线程输出和判定。即使换件或同时失败也先保留原始输出和退出码。
+        stdout = (logs / f"{self.name}.stdout").read_text(errors="backslashreplace")
+        stderr = (logs / f"{self.name}.stderr").read_text(errors="backslashreplace")
+        # 每路只向控制台写一次。中断后补齐未开始的输出并继续核对，完整原件始终留在文件中。
+        if not self.stdout_started:
+            threads = [arg for arg in self.child.args if arg.startswith("--test-threads")]
+            message = (f"Linux 库 {self.name} 发现 {len(self.found)} 项，选择 {len(self.expected)} 项，"
+                       f"起止 {start:.6f}..{end:.6f}，耗时 {end-start:.6f}s，退出 {code}，"
+                       f"参数 {' '.join(threads)}\n[{self.name} stdout]\n{stdout}")
+            self.stdout_started = True
+            print(message, end="", flush=True)
+        if not self.stderr_started:
+            self.stderr_started = True
+            print(f"[{self.name} stderr]\n{stderr}", end="", file=sys.stderr, flush=True)
+        return named_result(stdout, code, self.expected, self.found)
+
+
+def run_linux_units(units, timing, logs):
+    if not units or len({unit.cwd for unit in units}) != len(units):
+        raise ValueError("Linux 库测试目标为空或共享工作目录")
+    status = 0
+    unexpected = None
+    running = {}
+    interrupted = threading.Event()
+
+    def collect(future):
+        nonlocal status, unexpected
+        # 复核完成前不移出在途表。复核被中断时只补复核，不重复输出整库结果。
+        unit = running[future]
+        if not unit.reported:
+            try:
+                code = unit.report(logs, *future.result())
+            except Exception as exc:
+                print(f"Linux 库 {unit.name} 执行异常 {exc!r}", file=sys.stderr, flush=True)
+                if not isinstance(exc, (OSError, ValueError, subprocess.SubprocessError)):
+                    unexpected = unexpected or exc
+                code = 1
+            unit.reported = True
+            status = status or code
+        try:
+            unit.program.verify()
+        except (OSError, ValueError) as exc:
+            print(f"Linux 库 {unit.name} 工件复核失败 {exc}", file=sys.stderr, flush=True)
+            status = status or 1
+        del running[future]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            while running or (units and not status):
+                timing.enter("执行")
+                # 只提交在途任务。先核对所有已返回的结果，发现失败后只收尾。
+                while units and not status and len(running) < 2 and not any(f.done() for f in running):
+                    unit = units.popleft()
+                    try:
+                        running[pool.submit(unit.run, logs, interrupted)] = unit
+                        unit.registered.set()
+                    except BaseException:
+                        # 已入队但未登记的线程也要退出，避免线程池收尾时一直等待。
+                        interrupted.set()
+                        unit.registered.set()
+                        raise
+                wait(running, return_when=FIRST_COMPLETED)
+                timing.enter("核对")
+                for future in list(running):
+                    if future.done():
+                        collect(future)
+        except BaseException:
+            interrupted.set()
+            for future, active in running.items():
+                if not future.done() and active.child is not None:
+                    active.child.terminate()
+            wait(running)
+            for future in list(running):
+                collect(future)
+            raise
+    timing.enter("收尾")
+    if unexpected is not None:
+        raise unexpected
+    return status
 
 
 @contextmanager
