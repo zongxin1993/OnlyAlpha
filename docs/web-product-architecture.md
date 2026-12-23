@@ -1,5 +1,7 @@
 # OnlyAlpha Web Product Architecture
 
+> 新 Web 工作台的技术选型、前端分层和交互方案见[Web 工作台与前后端交互设计](architecture/web-workbench.md)。下文历史框架、页面和接口示例仅供理解原设计。
+
 > 本页保留 P8.4 Research Studio 的设计与 Web 权责边界。旧前端和产品后端均已从主线移除。本页中的工作区、路由和界面描述用于理解原设计，当前目录见[仓库与产品架构](repository-product-architecture.md)。
 
 > Forward productization note (ADR 0135): this document remains the detailed record of the P8.4 Research Studio architecture and its
