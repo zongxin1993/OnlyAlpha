@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from .offline import reject
-from .selection import worker_selection
+from .selection import selected_cases, worker_selection
+from support import _backend_checks as checks
 
 from support._backend_checks import (
     CLAIM_SCHEDULE, CONTROL_CASES, LOCAL_GROUPS, PRIVATE_PROBES, PROBE, PROCESS_PROBES, SERIES,
@@ -10,6 +15,33 @@ from support._backend_checks import (
 
 
 def check_worker_group_selection():
+    probe_path = checks.LINUX_INPUTS[PROBE]
+    series_path = checks.LINUX_INPUTS[SERIES]
+    day = checks.LOCAL_INPUTS[SERIES]
+    program = object.__new__(checks.LinuxProgram)
+    program.executable, program.files = Path("/storage"), {}
+    for container in (False, True):
+        program.build = SimpleNamespace(container=container)
+        for target, expected in ((None, {}), (probe_path, {checks.MARKET_WASM: probe_path}),
+                                 (series_path, {day: str(Path(series_path).parents[1])})):
+            mounts = [(Path(target), target)] if target else []
+            with patch.object(checks, "linux_mount", return_value=[]):
+                command, env = program.worker_command(private=True, inputs=mounts)
+            bindings = [command[i + 1] for i, arg in enumerate(command) if arg == "-e"]
+            if (bindings != ([f"{k}={v}" for k, v in expected.items()] if container else [])
+                    or {k: env[k] for k in (day, checks.MARKET_WASM) if k in env} != ({} if container else expected)):
+                raise ValueError("Worker 只允许读取本例实际交付的输入")
+    program.build = SimpleNamespace(container=False)
+    reject("未登记", program.worker_command, private=False, inputs=[(Path("/other"), "/other")])
+    reject("重复", program.worker_command, private=False, inputs=[(Path(probe_path), probe_path)] * 2)
+    reject("约定路径", program.worker_command, private=True, inputs=[(Path("/other"), probe_path)])
+    lease = "attempt::lease_expiry_requires_the_same_attempt_and_database_deadline"
+    if (selected_cases("worker-local", lease, None) != {lease}
+            or worker_selection({lease}, linux=True) != ("storage", (lease,))
+            or linux_worker_inputs([lease]) or lease in WORKER_SCHEDULE_CASES):
+        raise ValueError("租约期限反例只能在正式目标上独立无库运行")
+    reject("不支持", worker_selection, {lease}, linux=False)
+    reject("未接入", selected_cases, "worker-local", "control::memory_stop_prevents_restart", None)
     for group, expected in ((None, WORKER_SCHEDULE_CASES), ("control", CONTROL_CASES),
                             ("series", {SERIES}), ("probe", {PROBE}),
                             ("lifecycle", PROCESS_PROBES.keys()), ("terminal", TERMINAL_OBSERVATIONS.keys()),

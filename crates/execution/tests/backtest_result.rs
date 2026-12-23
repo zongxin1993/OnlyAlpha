@@ -425,11 +425,7 @@ fn all_clusters_and_real_rounding_mismatch_are_retained_and_force_failure() {
         assert_eq!(r["run"]["requested_outcome"]["status"], status);
     }
 }
-#[test]
-fn fresh_result_recovery_child() {
-    let Ok(path) = std::env::var("ONLYALPHA_BACKTEST_RESULT_RECOVERY_FILE") else {
-        return;
-    };
+fn fresh_result_recovery_child(path: std::path::PathBuf) {
     let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let mut store = MemoryStore::default();
     store.rows = v["rows"]
@@ -448,6 +444,10 @@ fn fresh_result_recovery_child() {
 }
 #[test]
 fn real_file_and_new_process_reproduce_canonical_result_bytes() {
+    const CASE: &str = "real_file_and_new_process_reproduce_canonical_result_bytes";
+    if let Some(path) = recovery_input(CASE) {
+        return fresh_result_recovery_child(path);
+    }
     let h = loaded();
     let m = manifest(&h);
     let out = outcome("COMPLETED");
@@ -457,11 +457,7 @@ fn real_file_and_new_process_reproduce_canonical_result_bytes() {
     ));
     assert!(!path.exists());
     std::fs::write(&path,serde_json::to_vec(&json!({"rows":h.store.rows.iter().map(Record::record).collect::<Vec<_>>(),"manifest":m,"outcome":out,"expected":h.components.backtest_result(&h.store,&m,&out).unwrap().record()})).unwrap()).unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fresh_result_recovery_child", "--nocapture"])
-        .env("ONLYALPHA_BACKTEST_RESULT_RECOVERY_FILE", &path)
-        .output()
-        .unwrap();
+    let child = run_recovery(CASE, &path);
     std::fs::remove_file(path).unwrap();
     assert!(
         child.status.success(),

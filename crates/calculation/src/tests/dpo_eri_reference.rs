@@ -8,6 +8,7 @@ use onlyalpha_operators::algebra::{MAX_CELLS, MAX_WINDOW_WORK};
 use crate::factor_expr::{
     BoundFactorAsset, BoundFactorGroup, DagState, FactorAsset, FactorExpr, FactorGroup,
 };
+use crate::talib_case_support::{check_description, check_member_descriptions};
 
 const SMA: (&str, &str) = (
     "sma.json",
@@ -52,7 +53,7 @@ fn bind_dpo(
     fields: &[&str],
 ) -> crate::Result<BoundFactorAsset> {
     let dpo = FactorAsset::from_json("dpo.json", DPO)?;
-    check_description(dpo.description().unwrap());
+    check_description(DPO, dpo.description().unwrap());
     dpo.bind_with_allowed_fields(&request("dpo", period), dependencies, &allowed(fields))
 }
 
@@ -66,10 +67,6 @@ fn bind_eri(
         dependencies,
         Some(&allowed(fields)),
     )
-}
-
-fn check_description(text: &str) {
-    assert!(text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
 }
 
 fn allowed(fields: &[&str]) -> BTreeSet<String> {
@@ -93,6 +90,7 @@ fn bind(name: &str, period: Option<FactorParameter>) -> crate::Result<(usize, Ve
         ))
     } else {
         let eri = bind_eri(period, &[EMA], fields(name))?;
+        check_member_descriptions(&eri, &ERI_MEMBERS);
         let members = eri.members();
         assert_eq!(
             members
@@ -102,7 +100,6 @@ fn bind(name: &str, period: Option<FactorParameter>) -> crate::Result<(usize, Ve
             ["eri_bull_power", "eri_bear_power"]
         );
         for (member, field) in members.iter().zip(["high", "low"]) {
-            check_description(member.description());
             assert_eq!(member.expr().inputs(), &allowed(&[field, "close"]));
         }
         Ok((

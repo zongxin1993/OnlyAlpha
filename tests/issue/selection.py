@@ -1,22 +1,20 @@
 from __future__ import annotations
 
-import sys
-
 from support._backend_checks import (
     ADMISSION_GROUPS, CLAIM_SCHEDULE, CONTROL_CASES, CURRENT_ADMISSION, FAULT_GROUPS, LINUX_INPUTS,
-    LINUX_INPUT_DIGESTS, LOCAL_GROUPS, MEMORY_STOP, PRIVATE_PROBES, PROBE, READINESS,
+    LINUX_INPUT_DIGESTS, TARGET_WORKER_CASES, LOCAL_GROUPS, PRIVATE_PROBES, PROBE, READINESS,
     READINESS_CASE, SOURCE_EXECUTION, STOP_CHANNEL, TAKEOVER_DISCOVERY, TAKEOVER_GROUPS, TREE, TREE_CASE,
     WORKER_SCHEDULE_CASES, WORKER_STORAGE_CASES, check_fault_scenarios, diagnostic_scope,
 )
 
 
 def selected_cases(area, case, group):
-    if area == "worker-local" and sys.platform not in ("darwin", "linux"):
-        raise ValueError("Worker 验证需要本机或 Linux 目标环境")
     if case is None and group is None:
         return None
+    if area == "worker-local" and case == "control::memory_stop_prevents_restart":
+        raise ValueError("独立停验监督尚未接入，禁止作为普通 Worker 用例执行")
     selectors = {
-        "worker-local": (LOCAL_GROUPS, WORKER_STORAGE_CASES | {MEMORY_STOP}
+        "worker-local": (LOCAL_GROUPS, TARGET_WORKER_CASES
                          | (CLAIM_SCHEDULE if group == "claim-schedule" else set())
                          | (STOP_CHANNEL if group == "stop-channel" else set())
                          | (READINESS_CASE if group == READINESS else TREE_CASE if group == TREE else set())),
@@ -30,7 +28,7 @@ def selected_cases(area, case, group):
     groups, baseline = selectors[area]
     selected = {case} if case is not None else groups.get(group)
     if not selected or not selected <= baseline:
-        raise ValueError("用例或组为空、未知、平台不符或不属于指定区域")
+        raise ValueError("用例或组为空、未知或不属于指定区域")
     if area == "storage-takeover":
         scope = diagnostic_scope(area, selected)
         if group in FAULT_GROUPS and (scope != group.removesuffix("-faults") or selected != set(FAULT_GROUPS[group])):
@@ -48,9 +46,9 @@ def worker_selection(selected, *, linux):
         return "storage", tuple(sorted(WORKER_SCHEDULE_CASES))
     if linux and selected == CLAIM_SCHEDULE:
         return "claim_schedule", tuple(sorted(CLAIM_SCHEDULE))
-    allowed = WORKER_STORAGE_CASES if linux else CONTROL_CASES | PRIVATE_PROBES | {PROBE}
+    allowed = TARGET_WORKER_CASES if linux else CONTROL_CASES | PRIVATE_PROBES | {PROBE}
     if not selected or not selected <= allowed:
-        raise ValueError("当前平台不支持该 Worker 业务选择")
+        raise ValueError("当前入口不支持该 Worker 业务选择")
     if len(selected) > 1 and selected not in (CONTROL_CASES, LOCAL_GROUPS["lifecycle"], LOCAL_GROUPS["terminal"]):
         raise ValueError("Worker 业务组不得混选")
     if selected & PRIVATE_PROBES:

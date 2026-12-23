@@ -222,11 +222,7 @@ fn isolated_collateral_requires_an_explicit_matching_close_pool() {
     apply(&mut h, &v);
     assert_eq!(margin_state(&h)["status"], "CLOSED");
 }
-#[test]
-fn fresh_margin_recovery_child() {
-    let Ok(path) = std::env::var("ONLYALPHA_MARGIN_RECOVERY_FILE") else {
-        return;
-    };
+fn fresh_margin_recovery_child(path: std::path::PathBuf) {
     let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let mut store = MemoryStore::default();
     store.rows = v
@@ -245,6 +241,10 @@ fn fresh_margin_recovery_child() {
 }
 #[test]
 fn committed_margin_recovers_from_real_file_in_a_new_process() {
+    const CASE: &str = "committed_margin_recovers_from_real_file_in_a_new_process";
+    if let Some(path) = recovery_input(CASE) {
+        return fresh_margin_recovery_child(path);
+    }
     let mut h = Harness::new(config()).unwrap();
     apply(&mut h, &reserve_order(1));
     apply(&mut h, &stage(2, 1, "UNKNOWN"));
@@ -262,11 +262,7 @@ fn committed_margin_recovers_from_real_file_in_a_new_process() {
         serde_json::to_vec(&h.store.rows.iter().map(Record::record).collect::<Vec<_>>()).unwrap(),
     )
     .unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fresh_margin_recovery_child", "--nocapture"])
-        .env("ONLYALPHA_MARGIN_RECOVERY_FILE", &path)
-        .output()
-        .unwrap();
+    let out = run_recovery(CASE, &path);
     std::fs::remove_file(path).unwrap();
     assert!(
         out.status.success(),

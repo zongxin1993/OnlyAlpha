@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 
 use crate::factor_expr::FactorAsset;
-use crate::talib_case_support::{check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{check_description, check_modes, inputs, official, row, rows};
 
 const ASSET: &str = include_str!("../../../../examples/tb-lib/indicator/marketfi.json");
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/marketfi/cases.tsv");
@@ -14,12 +14,7 @@ const FIELDS: &[&str] = &["high", "low", "volume"];
 #[test]
 fn marketfi_matches_official_and_decimal_across_modes() {
     let asset = FactorAsset::from_json("marketfi.json", ASSET).unwrap();
-    assert!(
-        asset
-            .description()
-            .unwrap()
-            .contains("威廉姆斯市场促进指数")
-    );
+    check_description(ASSET, asset.description().unwrap());
     let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "marketfi");
     let allowed: BTreeSet<_> = FIELDS.iter().copied().map(str::to_owned).collect();
     let bound = asset

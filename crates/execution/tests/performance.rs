@@ -113,11 +113,7 @@ fn missing_foreign_unready_and_changed_cause_are_never_performance_sources() {
     assert!(h.components.performance(&changed, &at(0)).is_err());
     assert_eq!(h.checkpoint().unwrap(), before);
 }
-#[test]
-fn fresh_performance_recovery_child() {
-    let Ok(path) = std::env::var("ONLYALPHA_PERFORMANCE_RECOVERY_FILE") else {
-        return;
-    };
+fn fresh_performance_recovery_child(path: std::path::PathBuf) {
     let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let mut store = MemoryStore::default();
     store.rows = v["rows"]
@@ -136,6 +132,10 @@ fn fresh_performance_recovery_child() {
 }
 #[test]
 fn actual_file_and_new_process_reproduce_the_exact_report() {
+    const CASE: &str = "actual_file_and_new_process_reproduce_the_exact_report";
+    if let Some(path) = recovery_input(CASE) {
+        return fresh_performance_recovery_child(path);
+    }
     let mut h = loaded();
     let v = valuation(&h, 4, "12.00");
     apply(&mut h, &v);
@@ -143,11 +143,7 @@ fn actual_file_and_new_process_reproduce_the_exact_report() {
         std::env::temp_dir().join(format!("onlyalpha-performance-{}.json", std::process::id()));
     assert!(!path.exists());
     std::fs::write(&path,serde_json::to_vec(&json!({"rows":h.store.rows.iter().map(Record::record).collect::<Vec<_>>(),"expected":h.components.performance(&h.store, &at(0)).unwrap().record()})).unwrap()).unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fresh_performance_recovery_child", "--nocapture"])
-        .env("ONLYALPHA_PERFORMANCE_RECOVERY_FILE", &path)
-        .output()
-        .unwrap();
+    let child = run_recovery(CASE, &path);
     std::fs::remove_file(path).unwrap();
     assert!(
         child.status.success(),

@@ -1,4 +1,3 @@
-#[cfg_attr(target_os = "macos", test)]
 pub(super) fn memory_stop_prevents_restart() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -23,9 +22,6 @@ pub(super) fn memory_stop_prevents_restart() {
     let root = required("OA_STOP_DIR");
     let root = Path::new(&root);
     assert_eq!(root.canonicalize().unwrap(), root);
-    #[cfg(target_os = "macos")]
-    assert_eq!(root.parent(), Some(Path::new("/private/tmp")));
-    #[cfg(target_os = "linux")]
     assert_eq!(root.parent(), Some(Path::new("/tmp")));
     let uid = process::geteuid().as_raw();
     let meta = root.symlink_metadata().unwrap();

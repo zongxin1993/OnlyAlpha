@@ -1,5 +1,6 @@
 use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
 use crate::factor_expr::{DagState, FactorExpr};
+use crate::talib_case_support::bind_macd;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use std::{collections::BTreeMap, ops::Range};
 
@@ -23,7 +24,7 @@ type Inputs = BTreeMap<String, Column>;
 
 #[test]
 fn first_batch_factor_formulas_match_official_rust() {
-    assert_eq!(verify(FIRST_CASES, FIRST_OUTPUTS, false), (42, 5, 641));
+    assert_eq!(verify(FIRST_CASES, FIRST_OUTPUTS, false), (43, 6, 641));
 }
 
 #[test]
@@ -47,6 +48,7 @@ fn bind(kind: &str, encoded: &str) -> crate::Result<Vec<FactorExpr>> {
     let parsed = encoded.split(',').collect::<Vec<_>>();
     let names: &[&str] = match kind {
         "obv" => &[],
+        "macd" => &["fast_period", "slow_period", "signal_period"],
         "ma" => &["period", "ma_type"],
         "bbands" => &["period", "upper_multiplier", "lower_multiplier", "ma_type"],
         _ => &["period"],
@@ -68,14 +70,19 @@ fn bind(kind: &str, encoded: &str) -> crate::Result<Vec<FactorExpr>> {
             Some((name.to_owned(), value))
         })
         .collect();
-    if kind == "bbands" {
+    if kind == "macd" {
+        let group = bind_macd(params)?;
+        // TA-Lib 只输出 DIF、DEA 和柱值。组内的金叉和死叉另作逐点核对。
+        let columns = &group.members()[..3];
+        assert!(
+            columns
+                .iter()
+                .map(|member| member.name())
+                .eq(["macd_dif", "macd_dea", "macd_bar"])
+        );
+        Ok(columns.iter().map(|member| member.expr().clone()).collect())
+    } else if kind == "bbands" {
         let group = bind_bbands(params)?;
-        assert!(group.members().iter().all(|member| {
-            member
-                .description()
-                .chars()
-                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-        }));
         assert!(group.members().iter().map(|member| member.name()).eq([
             "bbands_upper",
             "bbands_middle",
@@ -262,17 +269,13 @@ fn verify(cases: &str, outputs: &str, has_lookback: bool) -> (usize, usize, usiz
     for row in rows(outputs) {
         reference.entry(row[0]).or_default().push(row[1..].to_vec());
     }
-    let (mut valid_cases, mut rejected, mut values) = (0, 0, 0);
+    let (mut checked_cases, mut rejected, mut values) = (0, 0, 0);
     for row in rows(cases) {
         let [id, kind, params, limits, raw]: [&str; 5] = row.try_into().unwrap();
         let rows = reference
             .remove(id)
             .unwrap_or_else(|| panic!("{id} reference missing"));
-        if id == "macd_bad_fast" {
-            assert_eq!(rows, [vec!["BadParam"]]);
-            continue;
-        }
-        valid_cases += 1;
+        checked_cases += 1;
         let input = inputs(raw);
         let bound = bind(kind, params);
         if limits == "-" {
@@ -293,6 +296,12 @@ fn verify(cases: &str, outputs: &str, has_lookback: bool) -> (usize, usize, usiz
                 assert_eq!(
                     bound[0].evaluate_vector(&missing).unwrap_err().to_string(),
                     "FACTOR_EXPR_MISSING_INPUT"
+                );
+            } else if kind == "macd" {
+                assert_eq!(
+                    bound.unwrap_err().to_string(),
+                    "FACTOR_GROUP_PARAMETER_PERIOD_INVALID",
+                    "{id}"
                 );
             } else {
                 let error = bound.unwrap_err().to_string();
@@ -342,5 +351,5 @@ fn verify(cases: &str, outputs: &str, has_lookback: bool) -> (usize, usize, usiz
         "unused outputs: {:?}",
         reference.keys()
     );
-    (valid_cases, rejected, values)
+    (checked_cases, rejected, values)
 }

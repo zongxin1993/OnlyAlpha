@@ -2,11 +2,7 @@
 #[test]
 fn spot_probe_rejects_altered_economics() {
     use onlyalpha::{runtime_generation::Error, worker::verify_spot_probe};
-    #[cfg(target_os = "macos")]
-    let wasm = super::required("ONLYALPHA_BACKTEST_MARKET_WASM");
-    #[cfg(target_os = "linux")]
-    let wasm = "/artifacts/spot-probe.wasm";
-    let mut bytes = std::fs::read(wasm).unwrap();
+    let mut bytes = std::fs::read(crate::spot_probe_path()).unwrap();
     let proof = verify_spot_probe(&bytes).unwrap();
     assert_eq!(proof["contract"], "ONLYALPHA_SPOT_EXECUTION_PROBE_V2");
     assert_eq!(proof["execution_config_version"], 5);

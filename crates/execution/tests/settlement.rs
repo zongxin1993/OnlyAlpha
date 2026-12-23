@@ -281,11 +281,7 @@ fn maturity_commit_cuts_preserve_one_effect_and_wrong_scope_is_atomic() {
         );
     }
 }
-#[test]
-fn fresh_recovery_child() {
-    let Ok(path) = std::env::var("ONLYALPHA_SETTLEMENT_RECOVERY_FILE") else {
-        return;
-    };
+fn fresh_recovery_child(path: std::path::PathBuf) {
     let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let mut store = MemoryStore::default();
     store.rows = value
@@ -304,6 +300,10 @@ fn fresh_recovery_child() {
 }
 #[test]
 fn committed_maturity_rehydrates_in_real_fresh_process() {
+    const CASE: &str = "committed_maturity_rehydrates_in_real_fresh_process";
+    if let Some(path) = recovery_input(CASE) {
+        return fresh_recovery_child(path);
+    }
     let mut h = Harness::new(config()).unwrap();
     apply(&mut h, &open(1, "BUY"));
     apply(&mut h, &stage(2, 1, "UNKNOWN"));
@@ -321,11 +321,7 @@ fn committed_maturity_rehydrates_in_real_fresh_process() {
         serde_json::to_vec(&h.store.rows.iter().map(Record::record).collect::<Vec<_>>()).unwrap(),
     )
     .unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fresh_recovery_child", "--nocapture"])
-        .env("ONLYALPHA_SETTLEMENT_RECOVERY_FILE", &path)
-        .output()
-        .unwrap();
+    let output = run_recovery(CASE, &path);
     std::fs::remove_file(path).unwrap();
     assert!(
         output.status.success(),

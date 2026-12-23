@@ -109,8 +109,10 @@ pub(super) enum ClaimTrace {
 }
 
 const BEGIN: &[u8] = b"START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE\0";
-// 六个参数的位置依赖整条语句。相同表名和列名不能证明参数含义相同。
-const RESEARCH_INSERT: &str = "3b5f0e9787b51b1bb20117140d3bd24595bb56d19ea45bf995d59ed338571582";
+// 独立核对完整认领语句，防止同类型的身份或修订参数互换后仍命中提交屏障。
+// $1 至 $6 依次绑定 Attempt、Run、尝试号、Worker、Run 修订和围栏。
+const RESEARCH_INSERT_SHA256: &str =
+    "3b5f0e9787b51b1bb20117140d3bd24595bb56d19ea45bf995d59ed338571582";
 
 impl ClaimTrace {
     pub(super) fn request(
@@ -140,7 +142,7 @@ impl ClaimTrace {
             (b'P', _) => {
                 let statement = name(&mut data);
                 let sql = name(&mut data);
-                if sql.len() == 865 && crate::sha256(sql) == RESEARCH_INSERT {
+                if crate::sha256(sql) == RESEARCH_INSERT_SHA256 {
                     if !matches!(self, Self::Writing) || data != [0, 0] || statement.is_empty() {
                         return Err("认领语句没有唯一的写事务");
                     }
@@ -268,7 +270,7 @@ pub(super) fn check_claim_trace() {
 
     let sql = crate::claim_sql::insert(crate::RunCommandKind::Research);
     let spot = crate::claim_sql::insert(crate::RunCommandKind::Backtest);
-    assert_eq!(crate::sha256(sql.as_bytes()), RESEARCH_INSERT);
+    assert_eq!(crate::sha256(sql.as_bytes()), RESEARCH_INSERT_SHA256);
     assert_eq!(
         crate::sha256(spot.as_bytes()),
         "599b525d1a71be8f3aca2832345b311d481c3d22bf8c233be94dc1af46782945"

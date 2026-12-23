@@ -6,15 +6,15 @@ import select
 import subprocess
 
 from support._backend_checks import (
-    OfflineProbe, RESULT_CASES, ROOT, SECOND, STOP_CASES, check_metadata_container,
+    OfflineProbe, RESULT_CASES, ROOT, SECOND, STOP_CASES, check_probe_container,
     check_verification_locks, file_sha256, memory_record, monitor_ns, stop_observer, time_left,
     verification_source_sha256, watch_diagnostics,
 )
 
 
-def run_channel(batch, scenario, databases):
+def run_channel(batch, files, scenario, databases):
     batch.cases.end = batch.deadline
-    batch.prepare()
+    batch.prepare(files)
     if batch.database_identity() != databases or file_sha256(batch.source.parent / "stop-watch") != batch.image:
         raise ValueError("看护或原两库变更")
     batch.control = batch.cases.begin()
@@ -60,7 +60,7 @@ def run_channel(batch, scenario, databases):
                 base.with_suffix(".stdout").write_bytes(rest)
                 base.with_suffix(".exit").write_text(f"{monitor_ns()} {task.pid} {code}\n")
         info, = json.loads(batch.run("inspect", "--type", "container", batch.cid))
-        check_metadata_container(info, batch.cid, batch.name, batch.service, "exited", exit_code=expected)
+        check_probe_container(info, batch.cid, batch.name, batch.service, "exited", exit_code=expected)
         if (code != expected or rest or batch.trigger != (scenario if expected else None)
                 or (batch.front.poll() is not None) != (scenario in ("frontend", "output"))):
             raise ValueError("看护或原客户端的退出或故障命中错误")
@@ -74,7 +74,7 @@ def run_channel(batch, scenario, databases):
     print("停验观察", scenario, code, batch.sample_seen, flush=True)
 
 
-def run_channels(batch, digest, image, databases):
+def run_channels(batch, files, digest, image, databases):
     with (batch.evidence / "cases").open("x") as out:
         out.write("".join(name + "\n" for name in STOP_CASES))
     for scenario in STOP_CASES:
@@ -85,7 +85,7 @@ def run_channels(batch, digest, image, databases):
         probe = OfflineProbe(case, digest, "channel", parent=batch.evidence, scenario=scenario)
         probe.image, probe.cases, probe.monitor = image, batch.cases, batch.monitor
         probe.deadline = started + 60 * SECOND
-        run_channel(probe, scenario, databases)
+        run_channel(probe, files, scenario, databases)
     batch.deadline = probe.deadline
     if verification_source_sha256(batch.source) != digest or verification_source_sha256(ROOT) != digest:
         raise ValueError("停验检查期间源码变更")

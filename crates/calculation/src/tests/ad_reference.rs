@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 
 use crate::factor_expr::{FactorAsset, FactorExpr};
-use crate::talib_case_support::{Cell, FIELDS, Inputs, check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{
+    Cell, FIELDS, Inputs, check_description, check_modes, inputs, official, row, rows,
+};
 
 const ASSET: &str = include_str!("../../../../examples/tb-lib/indicator/ad.json");
 const CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/ad/cases.tsv");
 const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/ad/outputs.tsv");
 fn expression() -> FactorExpr {
     let asset = FactorAsset::from_json("ad.json", ASSET).unwrap();
-    let description = asset.description().unwrap();
-    assert!(description.contains("累积／派发线"));
+    check_description(ASSET, asset.description().unwrap());
     let request = FactorBindingRequest::asset("onlyalpha.talib.indicators", "1", "ad");
     let fields = FIELDS.map(str::to_owned);
     assert!(

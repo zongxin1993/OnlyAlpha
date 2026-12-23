@@ -255,9 +255,9 @@ def clean_environment():
     return {key: os.environ[key] for key in keys if key in os.environ}
 
 
-def check_local_inputs(allowed=(), *, strict=False, linux=False):
+def check_local_inputs(allowed=(), *, strict=False, required=False):
     """在准备本机无凭据目标前拒绝意外输入。错误信息不得带出环境内容。"""
-    if sys.platform != "darwin" and not linux:
+    if not (required or strict) and sys.platform != "darwin":
         return
     if strict:
         # 系统 Python 启动时可由 xcrun 补充工具链路径。这些值不传给构建或测试。
@@ -527,6 +527,19 @@ def check_component(package, root):
         raise ValueError(f"{name} 的 wasm32 入口与登记不符")
 
 
+def check_components(workspace, root):
+    components = {
+        name for name, package in workspace.items()
+        if Path(package["manifest_path"]).is_relative_to(root / "plugs")
+        and any("cdylib" in target["kind"] for target in package["targets"])
+    }
+    if components != WASM_ENTRIES.keys():
+        raise ValueError(f"插件组件与登记不符，缺失 {sorted(WASM_ENTRIES.keys() - components)}，"
+                         f"未登记 {sorted(components - WASM_ENTRIES.keys())}")
+    for name in components:
+        check_component(workspace[name], root)
+
+
 def library_selection(name, found, ignored, required, *, selected=None):
     if name in required:
         require_tests(found, ignored, required[name])
@@ -725,10 +738,7 @@ def workspace_libraries(metadata, root: Path, *, linux=False, linux_target="/tmp
     plugs = root / "plugs"
     boundary_roots = [base for base in (crates, plugs) if base.is_dir()]
     kernel_libraries = {}
-    for name in WASM_ENTRIES:
-        if name not in workspace:
-            raise ValueError(f"缺少登记的组件 {name}")
-        check_component(workspace[name], Path("/source") if linux else root)
+    check_components(workspace, Path("/source") if linux else root)
     for name, package in workspace.items():
         manifest = source_path(package["manifest_path"])
         directory = manifest.parent.resolve()
@@ -748,7 +758,7 @@ def workspace_libraries(metadata, root: Path, *, linux=False, linux_target="/tmp
     if not isinstance(approvals, dict):
         raise ValueError("approved-third-party-paths 必须是实际包名到目录的映射")
     allowed_paths = kernel_libraries.copy()
-    reserved = [base for base in (crates, root / "packages", plugs) if base.is_dir()]
+    reserved = [base for base in (crates, plugs, root / "src", root / "examples", root / "tests") if base.is_dir()]
     for name, relative in approvals.items():
         if not isinstance(relative, str):
             raise ValueError(f"第三方依赖 {name} 的目录必须是字符串")

@@ -8,16 +8,18 @@ use onlyalpha_domain::{
     },
     value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
-use std::str::FromStr;
+use std::{collections::BTreeSet, str::FromStr};
 
 #[test]
 fn independent_numeric_policy_vectors_preserve_exact_results() {
+    let mut operations = BTreeSet::new();
     for line in include_str!("../../../test-data/domain/numeric-v1.tsv")
         .lines()
         .filter(|s| !s.starts_with('#'))
     {
         let row: Vec<_> = line.split('\t').collect();
         assert_eq!(row.len(), 4);
+        operations.insert(row[0]);
         let left = OnlyDecimal::from_str(row[1]).unwrap();
         let right = OnlyDecimal::from_str(row[2]).unwrap();
         let result = match row[0] {
@@ -32,6 +34,17 @@ fn independent_numeric_policy_vectors_preserve_exact_results() {
         .unwrap();
         assert_eq!(result.to_string(), row[3], "{line}");
     }
+    assert_eq!(
+        operations,
+        BTreeSet::from([
+            "add",
+            "subtract",
+            "multiply",
+            "divide",
+            "quantize",
+            "remainder"
+        ])
+    );
 }
 
 #[test]
@@ -108,9 +121,17 @@ fn identifiers_preserve_symbol_dots_and_unicode_length() {
 fn independent_record_vectors_have_exact_bytes_and_errors() {
     use onlyalpha_domain::value::{OnlyMultiplier, OnlyPercentage, OnlyRate};
     use serde_json::Value;
-    let mut count = 0;
+    let mut seen = BTreeSet::new();
     for line in include_str!("../../../test-data/domain/value-records-v1.jsonl").lines() {
         let row: Value = serde_json::from_str(line).unwrap();
+        let id = row["id"].as_str().unwrap();
+        assert!(!id.is_empty() && seen.insert(id.to_owned()), "{line}");
+        assert_ne!(
+            row.get("expected").is_some(),
+            row.get("error").is_some(),
+            "{id}"
+        );
+        assert!(row["input"].is_object(), "{id}");
         let payload = &row["input"];
         let result = match row["type"].as_str().unwrap() {
             "OnlyCurrency" => OnlyCurrency::from_record(payload).map(|v| v.to_record().to_string()),
@@ -131,7 +152,8 @@ fn independent_record_vectors_have_exact_bytes_and_errors() {
             }
             _ => panic!("unknown independent record"),
         };
-        if row.get("error").is_some() {
+        if let Some(error) = row.get("error") {
+            assert_eq!(error, "SERIALIZATION", "{id}");
             assert!(
                 matches!(
                     result,
@@ -142,9 +164,31 @@ fn independent_record_vectors_have_exact_bytes_and_errors() {
         } else {
             assert_eq!(result.unwrap(), row["expected"].as_str().unwrap(), "{line}");
         }
-        count += 1;
     }
-    assert!(count >= 19);
+    for required in [
+        "usd-normalized",
+        "currency-unicode-uppercase",
+        "currency-open-code",
+        "pinned_unicode_currency_uppercase",
+        "OnlyPrice-١٢٣.٤٥",
+        "OnlyQuantity--0.00",
+        "OnlyRate-1.000000000000000000",
+        "OnlyPercentage-12.5",
+        "OnlyMultiplier-10",
+        "OnlyPrice-1.25",
+        "OnlyPrice-NaN",
+        "OnlyPrice-Infinity",
+        "OnlyQuantity--1",
+        "OnlyMultiplier-0",
+        "OnlyPrice-1.001",
+        "symbol-unicode-trim",
+        "symbol-embedded-whitespace",
+        "venue-dot-rejected",
+        "instrument-injective",
+        "money-negative",
+    ] {
+        assert!(seen.contains(required), "缺少独立样本 {required}");
+    }
 }
 
 #[test]

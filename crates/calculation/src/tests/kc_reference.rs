@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
-use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{
+    Cell, Inputs, check_member_descriptions, check_modes, inputs, official, row, rows,
+};
 
 const GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/kc.group.json");
 const MEMBERS: [(&str, &str); 3] = [
@@ -144,6 +146,7 @@ fn check_reference_cases(selected: impl Fn(&str) -> bool) {
             continue;
         }
         let group = bound.unwrap();
+        check_member_descriptions(&group, &MEMBERS);
         let (ema, atr) = (ema.unwrap_or(20), atr.unwrap_or(10));
         let multiplier: Decimal = if multiplier == "-" {
             2.into()
@@ -177,8 +180,6 @@ fn check_reference_cases(selected: impl Fn(&str) -> bool) {
             .zip(expected)
             .enumerate()
         {
-            assert_eq!(member.name(), MEMBERS[index].0.trim_end_matches(".json"));
-            assert!(member.description().contains("肯特纳通道"));
             let expr = member.expr();
             assert_eq!(expr.minimum_observations(), lookback + 1);
             let reference = official(reference, count);

@@ -17,28 +17,6 @@ fn compute(name: &str) -> (Command, std::io::PipeWriter) {
     (cmd, parent)
 }
 
-// 只核实本次 CLI 的真实计算映像。工具的显示结果不是部署批准值。
-#[cfg(target_os = "macos")]
-fn code_directory_hash(path: &std::path::Path) -> String {
-    let output = Command::new("/usr/bin/codesign")
-        .env_clear()
-        .env("LC_ALL", "C")
-        .args(["--display", "--verbose=4"])
-        .arg(path)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let report = std::str::from_utf8(&output.stderr).unwrap();
-    let mut hashes = report
-        .lines()
-        .filter_map(|line| line.strip_prefix("CDHash="));
-    let hash = hashes.next().unwrap();
-    assert!(hashes.next().is_none());
-    assert_eq!(hash.len(), 40);
-    assert!(hash.bytes().all(|c| c.is_ascii_hexdigit()));
-    hash.to_owned()
-}
-
 #[cfg(target_os = "linux")]
 #[path = "../../../src/worker/pipe/linux.rs"]
 mod linux;

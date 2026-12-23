@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 
 use crate::factor_expr::{BoundFactorGroup, FactorGroup};
-use crate::talib_case_support::{Cell, Inputs, check_modes, inputs, official, row, rows};
+use crate::talib_case_support::{
+    Cell, Inputs, check_member_descriptions, check_modes, inputs, official, row, rows,
+};
 
 const GROUP: &str = include_str!("../../../../examples/tb-lib/indicator/cksp.group.json");
 const MEMBERS: [(&str, &str); 2] = [
@@ -150,6 +152,7 @@ fn chande_kroll_stops_match_official_outputs_and_execution_modes() {
             continue;
         }
         let group = bound.unwrap();
+        check_member_descriptions(&group, &MEMBERS);
         let names: Vec<_> = group.members().iter().map(|member| member.name()).collect();
         assert_eq!(names, ["cksp_high_stop", "cksp_low_stop"]);
         let (period, stop) = (period.unwrap_or(10), stop.unwrap_or(9));
@@ -177,7 +180,6 @@ fn chande_kroll_stops_match_official_outputs_and_execution_modes() {
         };
         assert_eq!(values.len(), 2);
         for ((member, highest), values) in group.members().iter().zip([true, false]).zip(values) {
-            assert!(member.description().contains("止损线"));
             let expr = member.expr();
             assert_eq!(expr.minimum_observations(), lookback + 1);
             let official = official(values, count);

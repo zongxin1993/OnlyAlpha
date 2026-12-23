@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from .offline import reject
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import json
 
 from support._backend_checks import (
-    CONTROL_CASES, WORKER_STORAGE_CASES, backend_artifacts,
+    CONTROL_CASES, WORKER_STORAGE_CASES, backend_artifacts, executable_identity,
 )
 from support.libraries import (
     cargo_executables, checked_discovery, named_result,
@@ -13,6 +14,25 @@ from support.libraries import (
 
 
 def check_cargo_artifact_discovery():
+    with TemporaryDirectory() as directory:
+        debug = Path(directory).resolve() / "debug"
+        deps = debug / "deps"
+        deps.mkdir(parents=True)
+        program = debug / "OnlyAlpha"
+        program.write_bytes(b"executable")
+        program.chmod(0o700)
+        original = executable_identity(program)
+        linked = deps / "OnlyAlpha-abcd"
+        linked.hardlink_to(program)
+        if executable_identity(program)[-1] != original[-1]:
+            raise ValueError("同一构建的发布路径与原工件内容不符")
+        reject("链接", executable_identity, linked)
+        extra = debug / "unregistered"
+        extra.hardlink_to(program)
+        reject("链接", executable_identity, program)
+        linked.unlink()
+        linked.symlink_to(extra)
+        reject("链接", executable_identity, program)
     root, out = Path("/source"), Path("/out")
     test = dict(reason="compiler-artifact", manifest_path="/source/Cargo.toml", package_id="onlyalpha",
                 target=dict(kind=["test"], name="storage", src_path="/source/tests/support/storage/main.rs"),

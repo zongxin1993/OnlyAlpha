@@ -86,7 +86,10 @@ fn input_segments_require_each_original_checkpoint_and_exact_new_inputs() {
             .restore_input_segment(first_inputs, first_pin)?
             .restore_input_segment(last_inputs, &digest(&last))
     };
-    assert_eq!(recover(&digest(&first), last_inputs).unwrap().checkpoint(), last);
+    assert_eq!(
+        recover(&digest(&first), last_inputs).unwrap().checkpoint(),
+        last
+    );
     assert!(recover(&digest(&last), last_inputs).is_err());
     let duplicated = [first_inputs.as_slice(), last_inputs].concat();
     assert!(recover(&digest(&first), &duplicated).is_err());
@@ -111,7 +114,10 @@ fn product_descriptor_and_native_configuration_match_the_bound_venue() {
             normalize_configuration(&config).unwrap(),
             venue.source_binding()["configuration"]
         );
-        assert_eq!(venue.source_binding()["version"], document["implementation_version"]);
+        assert_eq!(
+            venue.source_binding()["version"],
+            document["implementation_version"]
+        );
         assert_eq!(venue.source_binding()["plugin_id"], document["provider_id"]);
     }
     for invalid in [
@@ -697,6 +703,57 @@ impl TradingPort for LostAck<'_> {
     }
 }
 #[test]
+fn a_conflicting_query_cannot_replace_a_recorded_trade() {
+    let mut v = venue(&json!({}));
+    let command = submit("query");
+    assert_eq!(v.dispatch(&command).unwrap(), DispatchResult::Received);
+    v.advance(0).unwrap();
+    v.on_bar(1, &bar(0, "9.00")).unwrap();
+    let trades = v.trades(&scope(), None).unwrap();
+    let [original] = trades.as_slice() else {
+        panic!("应当只查到一笔成交");
+    };
+    let orders = queries(&v);
+    let [order] = orders.as_slice() else {
+        panic!("应当只查到一张订单");
+    };
+    let positions = v.positions(&scope()).unwrap();
+    let [position] = positions.as_slice() else {
+        panic!("应当只查到一条持仓");
+    };
+    assert_eq!(
+        position.record()["payload"]["quantity"]["value"],
+        original.record()["payload"]["fill"]["quantity"]["value"]
+    );
+    assert_eq!(order["status"], "FILLED");
+    assert_eq!(order["order"], command.order());
+    assert_eq!(order["client"], command.client());
+    assert_eq!(order["request"], command.record()["request"]);
+    let cut = v.checkpoint();
+    let facts = cut["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0]["kind"], "ACCEPTED");
+    assert_eq!(facts[0]["causation"], command.id());
+    assert_eq!(facts[0]["payload"]["venue"], order["venue"]);
+    assert_eq!(facts[1], original.record());
+    assert_eq!(facts[1]["causation"], command.order());
+    assert_eq!(
+        facts[1]["payload"]["fill"]["venue_order_id"]["value"],
+        order["venue"]
+    );
+    let mut changed = original.record();
+    changed["payload"]["fill"]["price"]["value"] = json!("9.01");
+    let conflict = Fact::decode(&changed).unwrap();
+    assert_eq!(conflict.identity(), original.identity());
+    assert_ne!(conflict.fingerprint(), original.fingerprint());
+    assert_eq!(reopen_cut(&json!({}), &cut).unwrap().checkpoint(), cut);
+    let mut forged = cut;
+    forged["facts"][1] = changed;
+    assert!(reopen_cut(&json!({}), &forged).is_err());
+    assert_eq!(v.trades(&scope(), None).unwrap(), trades);
+}
+
+#[test]
 fn unknown_submit_is_queried_and_resolved_only_with_the_original_facts_and_receipts() {
     let cfg = json!({});
     let mut v = venue(&cfg);
@@ -733,7 +790,10 @@ fn unknown_submit_is_queried_and_resolved_only_with_the_original_facts_and_recei
     let mut wrong_view = discovery.clone();
     wrong_view["presence"] = json!("ABSENT_PROVEN");
     assert!(v.verify_discovery(&prefix, &c, &wrong_view).is_err());
-    assert!(v.verify_discovery(&j.records().unwrap(), &c, &discovery).is_err());
+    assert!(
+        v.verify_discovery(&j.records().unwrap(), &c, &discovery)
+            .is_err()
+    );
     assert!(v.resolve(&mut b, &mut j, &reader, c.id()).is_err());
     v.advance(0).unwrap();
     assert!(v.verify_discovery(&prefix, &c, &discovery).is_err());

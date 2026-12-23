@@ -2,11 +2,64 @@ use std::collections::BTreeMap;
 
 use bigdecimal::BigDecimal as Decimal;
 
-use crate::factor_expr::{DagState, FactorExpr};
+use crate::factor_expr::{
+    BoundFactorGroup, DagState, FactorBindingRequest, FactorExpr, FactorGroup, FactorParameter,
+};
 
 pub(crate) const FIELDS: [&str; 4] = ["high", "low", "close", "volume"];
 pub(crate) type Cell = Option<Decimal>;
 pub(crate) type Inputs = BTreeMap<String, Vec<Cell>>;
+
+pub(crate) const MACD_GROUP: &str =
+    include_str!("../../../../../examples/tb-lib/indicator/macd.group.json");
+pub(crate) const MACD_MEMBERS: [(&str, &str); 5] = [
+    (
+        "macd_dif.json",
+        include_str!("../../../../../examples/tb-lib/indicator/macd_dif.json"),
+    ),
+    (
+        "macd_dea.json",
+        include_str!("../../../../../examples/tb-lib/indicator/macd_dea.json"),
+    ),
+    (
+        "macd_bar.json",
+        include_str!("../../../../../examples/tb-lib/indicator/macd_bar.json"),
+    ),
+    (
+        "macd_gold_cross.json",
+        include_str!("../../../../../examples/tb-lib/indicator/macd_gold_cross.json"),
+    ),
+    (
+        "macd_dead_cross.json",
+        include_str!("../../../../../examples/tb-lib/indicator/macd_dead_cross.json"),
+    ),
+];
+
+pub(crate) fn bind_macd(
+    parameters: BTreeMap<String, FactorParameter>,
+) -> crate::Result<BoundFactorGroup> {
+    let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "macd")
+        .with_parameters(parameters);
+    FactorGroup::from_json("macd.group.json", MACD_GROUP, &MACD_MEMBERS)?.bind(&request)
+}
+
+pub(crate) fn check_description(source: &str, actual: &str) {
+    let document: serde_json::Value = serde_json::from_str(source).unwrap();
+    assert_eq!(document["description"].as_str(), Some(actual));
+    assert!(
+        actual
+            .chars()
+            .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    );
+}
+
+pub(crate) fn check_member_descriptions(group: &BoundFactorGroup, sources: &[(&str, &str)]) {
+    assert_eq!(group.members().len(), sources.len());
+    for (member, (file, source)) in group.members().iter().zip(sources) {
+        assert_eq!(member.name(), file.strip_suffix(".json").unwrap());
+        check_description(source, member.description());
+    }
+}
 
 pub(crate) fn rows(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter(|line| !line.starts_with('#'))

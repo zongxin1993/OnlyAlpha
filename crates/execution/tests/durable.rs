@@ -347,15 +347,8 @@ fn failed_ready_keeps_new_plans_blocked_and_missing_apply_index_is_recoverable()
     assert_eq!(pending_events(&s, &c).unwrap().len(), 1);
 }
 
-#[test]
-fn subprocess_recovery_child() {
-    let Ok(path) = std::env::var("ONLYALPHA_EXECUTION_TEST_STORE") else {
-        return;
-    };
-    let mut store = FileStore {
-        path: PathBuf::from(path),
-        fail: None,
-    };
+fn subprocess_recovery_child(path: std::path::PathBuf) {
+    let mut store = FileStore { path, fail: None };
     let mut c = Components::new(config()).unwrap();
     recover(&mut store, &mut c).unwrap();
     println!("RECOVERED_COMPONENTS_JSON {}", c.checkpoint().unwrap());
@@ -363,6 +356,10 @@ fn subprocess_recovery_child() {
 }
 #[test]
 fn committed_fill_rehydrates_in_a_real_fresh_process() {
+    const CASE: &str = "committed_fill_rehydrates_in_a_real_fresh_process";
+    if let Some(path) = recovery_input(CASE) {
+        return subprocess_recovery_child(path);
+    }
     let mut s = FileStore::new("fresh-process");
     let mut c = Components::new(config()).unwrap();
     commit(&mut s, &mut c, &open(1, "BUY"));
@@ -372,16 +369,7 @@ fn committed_fill_rehydrates_in_a_real_fresh_process() {
     for i in 0..3 {
         c.install_projection(&s, &p, i).unwrap();
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "subprocess_recovery_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("ONLYALPHA_EXECUTION_TEST_STORE", &s.path)
-        .output()
-        .unwrap();
+    let output = run_recovery(CASE, &s.path);
     assert!(
         output.status.success(),
         "{}",

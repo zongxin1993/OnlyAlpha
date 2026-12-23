@@ -6,7 +6,7 @@ use onlyalpha_operators::registry::{
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-const EVERY_OPERATOR: [Operator; 64] = [
+const EVERY_OPERATOR: &[Operator] = &[
     Operator::SecondOrderFilter,
     Operator::Coalesce,
     Operator::ExactRollingMean,
@@ -82,7 +82,12 @@ fn registry_owns_one_row_per_operator_with_unique_identity() {
         .map(|spec| spec.name)
         .collect::<BTreeSet<_>>();
     assert_eq!(names.len(), REGISTRY.len());
-    for operator in EVERY_OPERATOR {
+    let mut expected = BTreeSet::new();
+    for &operator in EVERY_OPERATOR {
+        assert!(
+            expected.insert(operator.type_id()),
+            "重复的算子 {operator:?}"
+        );
         assert_eq!(
             REGISTRY
                 .iter()
@@ -117,14 +122,20 @@ fn canonical_type_ids_require_the_exact_prefix_and_name() {
 
 #[test]
 fn state_capabilities_follow_shape_and_warmup() {
-    let count = |capability| {
-        REGISTRY
-            .iter()
-            .filter(|spec| spec.state() == capability)
-            .map(|spec| spec.name)
-            .collect::<Vec<_>>()
-    };
-    let mut stateless = count(StateCapability::Stateless);
+    let mut stateless = Vec::new();
+    for spec in all() {
+        if spec.warmup == WarmupRule::Current {
+            assert_eq!(spec.state(), StateCapability::Stateless, "{}", spec.name);
+            stateless.push(spec.name);
+        } else {
+            assert_eq!(
+                spec.state(),
+                StateCapability::Checkpointable,
+                "{}",
+                spec.name
+            );
+        }
+    }
     stateless.sort_unstable();
     assert_eq!(
         stateless,
@@ -153,7 +164,6 @@ fn state_capabilities_follow_shape_and_warmup() {
             "where"
         ]
     );
-    assert_eq!(count(StateCapability::Checkpointable).len(), 42);
 }
 
 #[test]
