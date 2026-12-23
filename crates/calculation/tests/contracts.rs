@@ -335,19 +335,23 @@ fn quantum_exponent_is_numeric_semantics_not_scalar_scale() {
 #[test]
 fn malformed_deep_values_reject_before_recursive_copy() {
     const CHILD: &str = "ONLYALPHA_NESTED_RECORD_TEST_CHILD";
+    const VERIFIED: &str = "deep input checks completed";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "malformed_deep_values_reject_before_recursive_copy",
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .status()
+            .output()
             .unwrap();
         assert!(
-            status.success(),
-            "malformed borrowed values must return errors, not abort"
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(VERIFIED),
+            "deep input validation failed ({}): {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     }
@@ -393,4 +397,5 @@ fn malformed_deep_values_reject_before_recursive_copy() {
             .is_err()
     );
     std::mem::forget(v);
+    println!("{VERIFIED}");
 }

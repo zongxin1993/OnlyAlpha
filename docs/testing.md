@@ -4,13 +4,13 @@
 
 ## 日常开发
 
-`scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。`unit_tests.py` 只运行 `crates/` 下的库单测。`plug_tests.py` 只运行 `plugs/<插件>/tests/` 下各插件自身的 Cargo 功能测试。Backend 的四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
+`scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。`unit_tests.py` 统一运行 `crates/` 各库的单元测试和本库 `tests/` 下的功能测试，分别统计两类结果。`plug_tests.py` 只运行 `plugs/<插件>/tests/` 下各插件自身的 Cargo 功能测试。Backend 的四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
 
 仓库测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。每轮开发验证和 CI 独立调用前三项，分别报告结果，全库只执行一次。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
 
 | 命令 | 检查内容 | 运行时机 |
 | --- | --- | --- |
-| `python3 scripts/unit_tests.py` | `crates/` 库单测，含回测、Research 和行情计算 | 每轮 |
+| `python3 scripts/unit_tests.py` | `crates/` 下的[库单测和功能测试](#库测试)，含回测、Research 和行情计算 | 每轮 |
 | `python3 scripts/api_tests.py` | 正式 HTTP 路由、请求、状态码、权限、响应体与实际导出的 OpenAPI | 每轮 |
 | `python3 scripts/mcp_tests.py` | 正式 MCP 传输、会话、发现、授权、工具调用、返回与拒绝 | 每轮 |
 | `python3 scripts/plug_tests.py` | 各插件 `tests/` 下的[功能测试](plugin_testing.md)，可按包、目标或用例筛选 | 按需 |
@@ -51,7 +51,7 @@ python3 scripts/issue_tests.py --area cli
 python3 scripts/issue_tests.py --area worker-local --group control
 ```
 
-后两条用于无凭据快测。日常编译、检查、库单测和这些本地入口无需 Docker、数据库、外层监督、全局双锁或系统压力采样。编译并行度沿用 Cargo 和开发者配置。遇到进程失控、真实 OOM、系统危急、明显卡顿、磁盘不足或用户叫停，停止受影响操作。全机 Swap 短时变化不触发中断。正式验收、资源专项与性能测量仍按原约束执行，不允许从受控入口回退到快测。适用边界见 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md#影响与取舍)。
+后两条用于无凭据快测。日常编译、检查、库测试和这些本地入口无需 Docker、数据库、外层监督、全局双锁或系统压力采样。编译并行度沿用 Cargo 和开发者配置。遇到进程失控、真实 OOM、系统危急、明显卡顿、磁盘不足或用户叫停，停止受影响操作。全机 Swap 短时变化不触发中断。正式验收、资源专项与性能测量仍按原约束执行，不允许从受控入口回退到快测。适用边界见 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md#影响与取舍)。
 
 生命周期、末帧、探针和局部预检需要最小环境，入口自行设置单测试线程。禁止额外凭据、注入变量或继承描述符。末帧与探针还需显式提供[只读组件](#worker-无库快测)。
 
@@ -62,26 +62,38 @@ env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/i
 
 上述 Backend 快测每次只构建一个目标，列出完整用例和忽略列表各一次。构建前后和整组收尾核对源码内容，每次发现和执行前后核对构建参数、环境、测试程序和对应 Backend 实物。末次核对失败使本批失效。只复用 Cargo 构建缓存，同一调用内复用已核实的目标和发现列表。各组使用独立初态，不复用业务结果。同一 Cargo 输出目录的 Backend 快测共用 `debug/OnlyAlpha`，入口仅在该目录内串行构建和验证，退出即释放。不同输出目录可并行。直接运行的 Cargo 命令不参与排队，若替换了工件，本批快测失败。
 
-## 单元测试
+## 库测试
 
-在仓库根目录执行唯一的单元测试脚本：
+在仓库根目录运行全库测试。无参数与 CI 的执行范围一致。
 
 ```bash
 python3 scripts/unit_tests.py
 ```
 
-脚本从 Cargo 工作区选取 `crates/` 下的 Rust 库，只运行 Cargo `--lib` 测试目标。测试由库内 Rust 模块挂载，无需启动应用或数据库。Cargo 集成目标、文档测试及默认忽略的测试仍由各自的专项入口运行。
+脚本读取 Cargo 工作区元数据，只选择 `crates/` 下的 Rust 库。每个库的 `--lib` 目标运行源码内联单测和 `src/tests/` 挂载的单测。每个库根目录 `tests/` 中由 Cargo 识别的集成目标分别运行，按功能测试统计。没有集成目标的库仍运行单测。共享辅助模块和夹具随目标加载。库测试无需启动应用、连接数据库或访问外部服务。插件、Backend、示例、文档测试和基准不在此入口的执行范围内。
+
+以 [Account](../crates/account/README.md) 为例，下面的命令依次选择整库、单元测试、估值功能测试和其中一个用例。
+
+```bash
+python3 scripts/unit_tests.py --package onlyalpha-account
+python3 scripts/unit_tests.py --package onlyalpha-account --lib
+python3 scripts/unit_tests.py --package onlyalpha-account --test valuation
+python3 scripts/unit_tests.py --package onlyalpha-account --test valuation --case same_scope_unfunded_position_history_cannot_create_account_equity
+```
+
+`--package` 使用完整 Cargo 包名。单独指定包时运行两类测试的所有未忽略用例，并报告忽略数。`--lib` 与 `--test <目标名>` 互斥。`--case` 按完整用例名精确匹配，未限定目标时先查找该包的所有目标。名称重复时必须指定目标。指定的目标或用例不存在、选中忽略项、没有可执行用例或必需项缺失时，命令以非零状态退出。按包选择不能与交易黄金组、回测输入专项或受控全库模式混用。
+
 [持续 CI](../.github/workflows/quality.yml) 单独运行全库，两个协议分别报告，不触发故障回归或发版检查。
 原 Gateway v1 协议及其验证入口已按 [ADR 0153](adr/0153-retire-gateway-v1.md)清退。现行插件契约以版本化 WIT 为准。
 日常快测按影响选择库与具名黄金项。正式验证按[部署与验证决策](adr/0159-linux-container-deployment-and-verification.md)选择对应入口，保留依赖方向检查和 Cargo 的库目标。
 
-逐库核对 Cargo 工件、完整用例、忽略清单、实际执行和唯一汇总。按 Cargo 元数据找出插件的 `cdylib` 目标，与[组件登记表](../tests/support/libraries.py)逐项核对包名、目录和目标。新增未登记组件、遗漏或错绑均失败。组件不参与库单测构建与执行。单包、单例、黄金组及整个批次均须有实际执行。
+按包名和目标区分不同库的同名测试，逐个核对所属包、源码路径、目标类型、工件身份、完整清单和忽略清单。全库模式下任一目标为空、用例被忽略、漏跑、重复、汇总与逐例记录不符或退出异常均失败。每个目标只输出一份测试汇总。用例需要启动子测试进程时，自行捕获并验证子进程的输出与退出状态。全部成功后分别报告单元测试和功能测试的用例数。
 
-正式全库和多库交易黄金组沿用同一批次的输出锁，按原 Cargo 特性分组构建，每个库目标只构建一次。全部库完成发现后，优先派发选中的 Runtime，其他库按包名补位，最多两个库测试进程并行。每进程使用一次 `--test-threads=1`，同一库的用例仍串行执行，4,000 笔连续交易仍在同一会话完成。各库使用自己的包目录、只读工件和独立临时目录，仅向需要的库挂载只读输入。单库选择、回测输入及其他功能入口不扩大范围，数据库队列不参与该调度。
+全库、按包和交易黄金组构建关闭调试信息，对第三方依赖做一级优化，保留调试断言和溢出检查。`--backtest-input` 局部快测沿用 Cargo 默认测试配置。按 Cargo 元数据找出插件的 `cdylib` 目标，与[组件登记表](../tests/support/libraries.py)逐项核对包名、目录和目标。新增未登记组件、遗漏或错绑均失败。组件不参与库测试构建与执行。
 
-执行前打印本批独占日志目录 `target/phase33-linux/units-*/`。各进程直接写入 `<包名>.stdout` 与 `<包名>.stderr`，中断时保留已写出的原始字节。入口按库汇总两路输出、发现数、选择数、单调时钟起止、耗时、线程参数及退出码。并行区间会重叠，整批耗时看入口总用时。每库核对原始逐例记录、唯一汇总和工件身份，发现失败后停止补位，收齐并报告其余在途结果后再释放输出锁。定向黄金组只证明所选范围。
+正式全库和多库交易黄金组沿用同一批次的输出锁，按原 Cargo 特性分组构建，每个库目标只构建一次。全部库完成发现后，优先派发选中的 Runtime，其他库按包名补位，最多两个库测试进程并行。每进程使用一次 `--test-threads=1`，同一库的多个目标和目标内用例均串行执行，4,000 笔连续交易仍在同一会话完成。各库使用自己的包目录、只读工件和独立临时目录，仅向需要的库挂载只读输入。交易黄金组和回测输入专项仍只运行选定的单元测试，数据库队列不参与该调度。
 
-`--package` 只接收 `crates/` 内可测库的完整 Cargo 包名。保留全工作区依赖方向检查和所选包的必需项校验。默认运行该包全部未忽略的单元测试，列出忽略数。`--case` 必须与包名同用，按发现的完整名称精确匹配一个未忽略用例。未命中、零执行、必需项遗漏或忽略均失败。定向选择不能与 `--trading-golden`、`--backtest-input` 或 `--linux` 混用。无参数和 CI 仍运行全库。
+受控执行前打印本批独占日志目录 `target/phase33-linux/units-*/`。单测用包名、功能测试用 `<包名>.<目标名>` 作为文件名前缀，分别写入 `.stdout` 与 `.stderr`，中断时保留已写出的原始字节。入口按目标汇总两路输出、发现数、选择数、单调时钟起止、耗时、线程参数及退出码。并行区间会重叠，整批耗时看入口总用时。发现失败后停止补位，收齐并报告其余在途结果后再释放输出锁。定向黄金组只证明所选范围。
 
 ### 资源专项的保护措施
 
@@ -252,19 +264,19 @@ python3 scripts/unit_tests.py --trading-golden runtime-long
 python3 scripts/unit_tests.py --trading-golden all
 ```
 
-每次指定一个完整组名，可选 `order`、`position`、`settlement`、`account`、`risk`、`execution`、`runtime`、`runtime-long` 或 `all`。`settlement` 同时检查结算和费用，`execution` 包含执行、交易历史分段、策略账本、券商协议和模拟券商。`runtime-long` 包含 500 和 513 个闭合周期的回调与同会话 1,000、2,000、4,000 笔内核交易。历史增长、跨段恢复或长负载改动须运行相关长例。日常 `runtime` 不重复这两项。`all` 含长组，按 Cargo 包和测试全名合并去重。[单测入口](../scripts/unit_tests.py)中的 `TRADING_GOLDEN` 列出实际范围。重复参数、空值、缩写、未知组名和与 `--backtest-input` 混用均会失败。
+每次指定一个完整组名，可选 `order`、`position`、`settlement`、`account`、`risk`、`execution`、`runtime`、`runtime-long` 或 `all`。`settlement` 同时检查结算和费用，`execution` 包含执行、交易历史分段、策略账本、券商协议和模拟券商。`runtime-long` 包含 500 和 513 个闭合周期的回调与同会话 1,000、2,000、4,000 笔内核交易。历史增长、跨段恢复或长负载改动须运行相关长例。日常 `runtime` 不重复这两项。`all` 含长组，按 Cargo 包和测试全名合并去重。[库测试调度模块](../tests/support/libraries.py)中的 `TRADING_GOLDEN` 列出实际范围。重复参数、空值、缩写、未知组名和与 `--backtest-input` 混用均会失败。
 
-单测入口先核对工作区、包路径和依赖方向，每个选中的 `--lib` 目标只构建一次。全库和 `all` 将 `runtime` 快组的两个包单独放在同一次 Cargo 调用中，避免其他根包合并依赖特性后改变待核对的 Runtime 测试程序。各次构建单独核对 Cargo 消息，再核对全批包名和工件路径互不重复。单包和快组不扩大选择。每个交易库按完整必需集合核对 `--list` 与 `--list --ignored`，再用 `--exact` 执行本次选中的用例。无参数时仍执行所有库，各交易库只跑一次完整集合。逐项结果、过滤数、汇总与退出码必须一致。必需用例缺失、重名、被忽略、少跑或多跑，输出截断或测试目标变化，均以非零退出。比较耗时时分别记录构建缓存命中情况、准备、发现、执行、核对及入口总用时。
+库测试入口先核对工作区、包路径和依赖方向，每个选中的测试目标只构建一次。交易黄金组和回测输入专项仅选择需要的 `--lib` 目标。全库和 `all` 将 `runtime` 快组的两个包单独放在同一次 Cargo 调用中，避免其他根包合并依赖特性后改变待核对的 Runtime 测试程序。各次构建单独核对 Cargo 消息，再核对全批的包与目标组合唯一、工件路径互不重复。单包和快组不扩大选择。每个交易库按完整必需集合核对 `--list` 与 `--list --ignored`，再用 `--exact` 执行本次选中的用例。无参数时仍执行所有库，各交易库只跑一次完整集合。逐项结果、过滤数、汇总与退出码必须一致。必需用例缺失、重名、被忽略、少跑或多跑，输出截断或测试目标变化，均以非零退出。比较耗时时分别记录构建缓存命中情况、准备、发现、执行、核对及入口总用时。
 
-Linux 库单测的准备时间包括冻结源码、校验并展开依赖。元数据、目标构建、工件摘要、发现、执行、核对和收尾分别计时。执行时间包含启动目标进程和读取完整结果，单个测试程序自己的用时以 libtest 汇总为准。整批入口总用时不能计作准备或回测用时。
+受控库测试的准备时间包括冻结源码、校验并展开依赖。元数据、目标构建、工件摘要、发现、执行、核对和收尾分别计时。执行时间包含启动目标进程和读取完整结果，单个测试程序自己的用时以 libtest 汇总为准。整批入口总用时不能计作准备或回测用时。
 
 每个用例重新建立可变状态，只能使用库内类型、受控事件和独立参考数据。`runtime` 组包括下一开盘主算和独立复演，以及 WASM 宿主对规则快照、原始精度和错误类型的核验。准入规则使用未舍入的价量乘积，入账才按币种精度核算。库内结果只证明相应组件行为。真实 WASM 探针、官方整日回放和 Linux Worker 故障接管分别通过下述功能入口验证。
 
-核对 交易黄金用例的跨进程隔离时，保留同一冻结源码上 `--trading-golden runtime` 和无参数全库两次独立进程的原始输出。先核对 `onlyalpha-runtime` 测试目标的 SHA-256 相同、隔离用例均成功，再核对每份日志各有一行 `controlled_isolation`。A 和 B 的摘要应彼此不同，且各自跨进程一致。目标不同或缺少任一记录时，保留缺证，不能由同进程重复执行推断跨进程一致。
+核对交易黄金用例的跨进程隔离时，保留同一冻结源码上 `--trading-golden runtime` 和无参数全库两次独立进程的原始输出。先核对 `onlyalpha-runtime` 测试目标的 SHA-256 相同、隔离用例均成功，再核对每份日志各有一行 `controlled_isolation`。A 和 B 的摘要应彼此不同，且各自跨进程一致。目标不同或缺少任一记录时，保留缺证，不能由同进程重复执行推断跨进程一致。
 
 ## 功能测试与专项验证
 
-Rust 库的 Cargo 集成目标属于功能测试，性能基准归所属库的 `benches/`。各插件自身的测试按[插件验证](plugin_testing.md)运行。Backend 一期第 2 步的回测输入综合验收只调用 Binance 数据插件的 `backtest-input-evidence` 集成目标。
+Rust 库的 Cargo 集成目标属于功能测试，由[库测试入口](#库测试)统一调度。性能基准归所属库的 `benches/`。各插件自身的测试按[插件验证](plugin_testing.md)运行。Backend 一期第 2 步的回测输入综合验收只调用 Binance 数据插件的 `backtest-input-evidence` 集成目标。
 
 一期 Backend 功能测试放在根 `tests/`。按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 选择目标。正式功能命令均须加 `--linux`，以下其余场景仅列选择参数时同样适用。局部快测只核对显式选择的可移植用例，不抵扣正式工件、身份和进程监督检查。运行成品无需工具链或 Docker。若入口、工件或角色缺失，停在该步骤，不回退或计作通过。
 

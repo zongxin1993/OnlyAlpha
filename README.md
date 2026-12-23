@@ -10,9 +10,9 @@ Rust Backend 一期使用根 `src/`，可执行目标为 `OnlyAlpha`。当前有
 
 [Web 工作台设计](docs/architecture/web-workbench.md)面向未来同仓库的独立 `web/` 工程。首版优先通过 HTTP 完成因子研究、回测和历史复盘，按需接入连续行情。当前尚未启用 Web 开发和整体验证。日常 Rust 构建无需 Node.js。
 
-每轮分别执行 `python3 scripts/unit_tests.py`、`python3 scripts/api_tests.py` 和 `python3 scripts/mcp_tests.py`。全库单测只跑一次。目前 HTTP/OpenAPI 和 MCP 各自报告未就绪，执行 0 项并退出 3。各插件自身的功能测试按需运行 `python3 scripts/plug_tests.py`，筛选和工件要求见[插件验证](docs/plugin_testing.md)。故障及恢复回归按需从 `python3 scripts/issue_tests.py --list` 选择，发版与兼容性检查见 `python3 scripts/release_tests.py --list`。两份清单只读。
+每轮分别执行 `python3 scripts/unit_tests.py`、`python3 scripts/api_tests.py` 和 `python3 scripts/mcp_tests.py`。其中全库测试只运行一次，覆盖 `crates/` 各库的单元测试和功能测试。目前 HTTP/OpenAPI 和 MCP 各自报告未就绪，执行 0 项并退出 3。各插件自身的功能测试按需运行 `python3 scripts/plug_tests.py`，筛选和工件要求见[插件验证](docs/plugin_testing.md)。故障及恢复回归按需从 `python3 scripts/issue_tests.py --list` 选择，发版与兼容性检查见 `python3 scripts/release_tests.py --list`。两份清单只读。
 
-局部调试可以按包运行 `python3 scripts/unit_tests.py --package onlyalpha-json`。Mac 上可直接运行 `python3 scripts/issue_tests.py --area worker-local --group control`。两者均可离线使用已有依赖，无需启动数据库或容器。更多选择见[日常开发](docs/testing.md#日常开发)。
+局部调试可用 `python3 scripts/unit_tests.py --package onlyalpha-account` 运行一个库，加 `--lib` 只跑单测，加 `--test valuation` 只跑估值功能测试。Worker 控制组可用 `python3 scripts/issue_tests.py --area worker-local --group control` 做无凭据快测。两者均可离线使用已有依赖，无需启动数据库或容器。更多选择见[日常开发](docs/testing.md#日常开发)。
 
 一期 Worker 在 [Linux ARM64](docs/adr/0159-linux-container-deployment-and-verification.md) 直接运行 `OnlyAlpha` 和 WASM 插件。Mac 可用现有 Docker 提供 Linux 环境。开发 Compose 仅提供数据库。实际可用范围见[部署](docs/deployment.md)和[测试规范](docs/testing.md)。
 

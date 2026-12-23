@@ -1,4 +1,4 @@
-"""Rust 库单测的选择、构建、发现和结果核对。"""
+"""Rust 库单元测试与功能测试的选择、构建、发现和结果核对。"""
 
 from __future__ import annotations
 
@@ -12,8 +12,11 @@ import sys
 from collections import Counter
 from pathlib import Path
 from time import monotonic
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
+# 批量链接测试程序时省去调试段，第三方依赖做一级优化。保留测试断言和溢出检查。
+TEST_PROFILE = ("--config", "profile.test.debug=0", "--config", 'profile.test.package."*".opt-level=1')
 LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 # 这里只登记没有原生逻辑的 wasm32 入口。包名、目录和库目标必须同时相符。
 WASM_ENTRIES = {
@@ -433,8 +436,8 @@ class UnitTimings:
         # 只列实际进入的阶段。失败时也保留最后一段已消耗的墙钟时间。
         self.enter("收尾")
         parts = "，".join(f"{key} {value:.6f}s" for key, value in self.seconds.items())
-        print(f"单元测试分段用时 {parts}", flush=True)
-        print(f"单元测试入口总用时 {self.since - self.started:.6f}s", flush=True)
+        print(f"库测试分段用时 {parts}", flush=True)
+        print(f"库测试入口总用时 {self.since - self.started:.6f}s", flush=True)
 
 
 def run_named_cargo_tests(
@@ -540,19 +543,60 @@ def check_components(workspace, root):
         check_component(workspace[name], root)
 
 
-def library_selection(name, found, ignored, required, *, selected=None):
-    if name in required:
-        require_tests(found, ignored, required[name])
+class LibraryTarget(NamedTuple):
+    package: str
+    test: str = ""  # 空值表示本包的 --lib 目标。
+
+    def __str__(self):
+        return f"{self.package}.{self.test}" if self.test else self.package
+
+
+def library_selection(key, found, ignored, required, *, selected=None, focused=False, case=None):
+    if not key.test and key.package in required:
+        require_tests(found, ignored, required[key.package])
+    if case is not None:
+        if case not in found:
+            return set()
+        selected = {case}
+    elif focused:
+        selected = found - ignored
     expected = found if selected is None else selected
     require_tests(found, ignored, expected)
     return expected
 
 
-def library_request(packages):
-    if not packages:
-        raise ValueError("不能构建空的库测试集合")
-    return ["cargo", "test", "--locked", "--lib", "--no-run", "--message-format=json-render-diagnostics",
-            *(arg for name in sorted(packages) for arg in ("-p", name))]
+def report_library_counts(counts):
+    units = sum(n for k, n in counts.items() if not k.test)
+    functional = sum(n for k, n in counts.items() if k.test)
+    print(f"库测试通过，共 {len({k.package for k in counts})} 个库，{len(counts)} 个目标，"
+          f"单元测试 {units} 项，功能测试 {functional} 项，合计 {units + functional} 项", flush=True)
+
+
+def library_plan(workspace, packages, *, lib_only, test, linux_target):
+    plan = {}
+    for name in packages:
+        package = workspace[name]
+        if not test:
+            plan[LibraryTarget(name)] = test_library(package)
+        if lib_only:
+            continue
+        directory = Path(package["manifest_path"]).parent / "tests"
+        for target in package["targets"]:
+            if target["kind"] != ["test"] or not target["test"]:
+                continue
+            key = LibraryTarget(name, target["name"])
+            path = Path(target["src_path"])
+            # 受控构建的源码路径已由 workspace_libraries 映射到冻结树核对。
+            if (not path.is_relative_to(directory) or ".." in path.parts
+                    or (linux_target is None and (not path.is_file() or path.resolve() != path))):
+                raise ValueError(f"{key} 的源码不属于本库 tests/")
+            if not test or test == key.test:
+                if not key.test or key in plan:
+                    raise ValueError(f"{name} 的功能测试目标名为空或重复")
+                plan[key] = target
+        if test and LibraryTarget(name, test) not in plan:
+            raise ValueError(f"{name} 缺少功能测试目标 {test}")
+    return plan
 
 
 def library_batches(packages):
@@ -563,48 +607,56 @@ def library_batches(packages):
     return (packages,)
 
 
-def library_targets(workspace, packages, capture, *, linux_target=None, timing):
+def library_targets(workspace, packages, capture, *, linux_target=None, timing, lib_only=False, test=None):
     """每个目标只构建一次。各次 Cargo 输出独立核销，再核对整批的唯一性。"""
+    if not packages or (test and (lib_only or len(packages) != 1)):
+        raise ValueError("库或目标选择无效")
+    flags = ["--lib"] if lib_only else ["--lib", "--tests"]
+    if test:
+        flags = ["--test", test]
     targets = {}
     for group in library_batches(packages):
+        plan = library_plan(workspace, group, lib_only=lib_only, test=test, linux_target=linux_target)
         timing.enter("目标构建")
-        result = capture(library_request(group))
+        result = capture(["cargo", "test", "--locked", *flags, "--no-run", "--message-format=json-render-diagnostics",
+                          *(arg for name in sorted(group) for arg in ("-p", name))])
         timing.enter("核对")
-        built = library_records(workspace, group, result, linux_target=linux_target)
+        built = library_records(workspace, plan, result, linux_target=linux_target)
         if targets.keys() & built.keys():
-            raise ValueError("不同构建批次重复返回同一个库")
+            raise ValueError("不同构建批次重复返回同一测试目标")
         targets.update(built)
-    if targets.keys() != packages or len({path for path, _ in targets.values()}) != len(packages):
+    if {k.package for k in targets} != packages or len({path for path, _ in targets.values()}) != len(targets):
         raise ValueError("全批库测试目标缺失或路径重复")
     return targets
 
 
-def library_records(workspace, packages, result, *, linux_target=None):
-    by_id = {workspace[name]["id"]: name for name in packages}
+def library_records(workspace, plan, result, *, linux_target=None):
+    by_id = {workspace[k.package]["id"]: k.package for k in plan}
     targets = {}
     for record in cargo_executables(result):
         name = by_id.get(record.get("package_id"))
         if not name or record["profile"].get("test") is not True:
             raise ValueError("构建返回了非指定包或非库测试目标")
         package = workspace[name]
-        library = test_library(package)
         target = record["target"]
-        if (record.get("manifest_path") != package["manifest_path"] or target.get("test") is not True
-                or any(target.get(key) != library[key] for key in ("name", "kind", "crate_types", "src_path"))):
+        key = LibraryTarget(name, target.get("name") if target["kind"] == ["test"] else "")
+        expected = plan.get(key)
+        if (expected is None or record.get("manifest_path") != package["manifest_path"]
+                or any(target.get(k) != expected[k] for k in ("name", "kind", "crate_types", "src_path", "test"))):
             raise ValueError(f"{name} 的库测试工件与当前工作区目标不符")
         path = Path(record["executable"])
         if linux_target is None:
-            path = path.resolve(strict=True)
-            if not path.is_file():
-                raise ValueError(f"{name} 的库测试目标缺失")
+            if not path.is_file() or path.resolve(strict=True) != path:
+                raise ValueError(f"{key} 的库测试目标缺失或路径异常")
         elif (path.parent != linux_target / "debug/deps" or str(path) != record["executable"]
-              or not re.fullmatch(re.escape(library["name"]) + "-[0-9a-f]+", path.name)):
+              or not re.fullmatch(re.escape(expected["name"].replace("-", "_")) + "-[0-9a-f]+", path.name)):
             raise ValueError(f"{name} 的库测试路径与构建不符")
-        if name in targets or any(path == p for p, _ in targets.values()):
-            raise ValueError(f"{name} 的库测试目标缺失或重复：{path}")
-        targets[name] = path, record["fresh"]
-    if packages - targets.keys():
-        raise ValueError(f"缺少库测试目标：{', '.join(sorted(packages - targets.keys()))}")
+        if key in targets:
+            raise ValueError(f"重复的库测试目标 {key}")
+        targets[key] = path, record["fresh"]
+    missing = plan.keys() - targets.keys()
+    if missing:
+        raise ValueError(f"缺少库测试目标：{', '.join(map(str, sorted(missing)))}")
     return targets
 
 
@@ -625,22 +677,27 @@ def target_digest(path: Path, expected: str | None = None) -> str:
     return actual
 
 
-def run_library_tests(workspace, packages, required, selected, env, timing: UnitTimings, *, focused=False, case=None):
+def run_library_tests(workspace, packages, required, selected, env, timing: UnitTimings, *,
+                      focused=False, lib_only=False, test=None, case=None):
     """全库、黄金组和单包选择共用构建、发现与逐例结果核对。"""
     if selected is not None and not (packages == selected.keys() <= required.keys()):
         raise ValueError("所选包与交易黄金单测清单不符")
-    def capture(command):
-        return subprocess.check_output(command, cwd=ROOT, env=env, text=True)
 
-    targets = library_targets(workspace, packages, capture, timing=timing)
+    def capture(command):
+        return subprocess.check_output([*command, *TEST_PROFILE], cwd=ROOT, env=env, text=True)
+
+    targets = library_targets(workspace, packages, capture, timing=timing,
+                              lib_only=lib_only or selected is not None, test=test)
     timing.enter("准备")
     print(f"构建 {len(targets)} 个库测试目标，用时 {timing.seconds['目标构建']:.6f}s", flush=True)
-    for name in sorted(targets):
+    # 先发现后执行。跨目标查找单例时，必须在启动任何用例前排除重名。
+    plan = {}
+    for key in sorted(targets):
         timing.enter("准备")
         before = timing.seconds.copy()
-        path, cached = targets[name]
-        cwd = Path(workspace[name]["manifest_path"]).parent
-        print(f"运行 {name}，缓存命中 {cached}，目标 {path}", flush=True)
+        path, cached = targets[key]
+        cwd = Path(workspace[key.package]["manifest_path"]).parent
+        print(f"发现 {key}，缓存命中 {cached}，目标 {path}", flush=True)
         timing.enter("工件摘要")
         digest = target_digest(path)
         timing.enter("发现")
@@ -648,14 +705,24 @@ def run_library_tests(workspace, packages, required, selected, env, timing: Unit
             [str(path)], (), cwd=cwd, env=env, verify_target=lambda: target_digest(path, digest),
         )
         timing.enter("准备")
-        full = not focused and selected is None
-        choice = None if selected is None else selected[name]
+        choice = None if selected is None else selected[key.package]
+        if choice is not None and not choice <= required[key.package]:
+            raise ValueError(f"{key} 的选择超出必需用例")
+        expected = library_selection(key, found, ignored, required, selected=choice, focused=focused, case=case)
+        if not expected:
+            continue
+        if case is not None and plan:
+            raise ValueError(f"用例名重复，请用 --lib 或 --test 指定目标：{case}")
         if focused:
-            choice = {case} if case is not None else found - ignored
-        elif choice is not None and not choice <= required[name]:
-            raise ValueError(f"{name} 的选择超出必需用例")
-        expected = library_selection(name, found, ignored, required, selected=choice)
-        filters = [] if full else ["--exact", *sorted(expected)]
+            print(f"{key} 清单中忽略 {len(ignored)} 项", flush=True)
+        plan[key] = (path, digest, cwd, found, expected, timing.seconds - before)
+    if not plan:
+        raise ValueError(f"所选目标中用例不存在：{case}")
+    counts = {}
+    for key, (path, digest, cwd, found, expected, elapsed) in plan.items():
+        before = timing.seconds.copy()
+        print(f"运行 {key}，发现 {len(found)} 项，选择 {len(expected)} 项，SHA-256 {digest}", flush=True)
+        filters = [] if expected == found else ["--exact", *sorted(expected)]
         timing.enter("工件摘要")
         target_digest(path, digest)
         timing.enter("执行")
@@ -669,18 +736,17 @@ def run_library_tests(workspace, packages, required, selected, env, timing: Unit
         except (OSError, ValueError) as error:
             if not status:
                 raise
-            print(f"{name} 的库测试目标复核失败 {error}", file=sys.stderr)
-        timing.enter("收尾")
+            print(f"{key} 的库测试目标复核失败 {error}", file=sys.stderr)
+        timing.enter("核对")
         status = named_result(result.stdout, status, expected, found)
-        elapsed = timing.seconds - before
-        if focused and not status:
-            print(f"{name} 执行 {len(expected)} 项，清单中忽略 {len(ignored)} 项", flush=True)
-        prefix = f"{name} SHA-256 {digest}"
-        discovery = f"发现 {len(found)} 项 {elapsed['发现']:.6f}s，"
-        print(f"{prefix}，准备 {elapsed['准备']:.6f}s，{discovery}工件摘要 {elapsed['工件摘要']:.6f}s，"
-              f"执行 {elapsed['执行']:.6f}s，核对 {elapsed['核对']:.6f}s", flush=True)
+        timing.enter("收尾")
+        elapsed.update(timing.seconds - before)
+        print(f"{key} 准备 {elapsed['准备']:.6f}s，发现 {elapsed['发现']:.6f}s，"
+              f"工件摘要 {elapsed['工件摘要']:.6f}s，执行 {elapsed['执行']:.6f}s，核对 {elapsed['核对']:.6f}s", flush=True)
         if status:
             return status
+        counts[key] = len(expected)
+    report_library_counts(counts)
     return 0
 
 
@@ -810,9 +876,9 @@ def run_unit_tests(parser, args, env, timing: UnitTimings) -> int:
                 parser.error("--package 必须是 crates/ 下可测库的完整包名")
             test_library(workspace[args.package])
             return run_library_tests(workspace, {args.package}, required, None, env, timing,
-                                     focused=True, case=args.case)
+                                     focused=True, lib_only=args.lib, test=args.test, case=args.case)
         packages = set(selected) if selected is not None else test_packages
-        print(f"交易黄金单测组 {args.trading_golden}" if selected else "全库单元测试", flush=True)
+        print(f"交易黄金单测组 {args.trading_golden}" if selected else "全库单元测试和功能测试", flush=True)
         return run_library_tests(workspace, packages, required, selected, env, timing)
     finally:
         timing.enter("收尾")

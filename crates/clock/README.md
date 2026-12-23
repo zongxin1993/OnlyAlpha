@@ -42,7 +42,7 @@ pub use virtual_clock::{OnlyVirtualClock, VirtualCallback, VirtualClockContext};
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-clock
+python3 scripts/unit_tests.py --package onlyalpha-clock
 cargo doc -p onlyalpha-clock --no-deps
 ```
 

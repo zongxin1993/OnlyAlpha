@@ -215,7 +215,20 @@ fn completely_missing_inputs_follow_each_operator_policy() {
             "{} with a missing first input",
             spec.name
         );
-        if spec.inputs == 2 {
+        if spec.operator == Operator::LaggedPercentChange {
+            // 滞后三期，只有最后一个分母为零。非零分母不读取备用值。
+            for (fallback, last) in [("null", "null"), ("-7", "-7")] {
+                check(
+                    spec.name,
+                    period_parameters(),
+                    vec![
+                        values(&["1", "2", "3", "0", "5", "6", "7"]),
+                        values(&[fallback; 7]),
+                    ],
+                    &["null", "null", "null", "-100", "150", "100", last],
+                );
+            }
+        } else if spec.inputs == 2 {
             let mut columns = vec![values(&["1", "2", "3", "4", "5", "6"])];
             columns.push(vec![None; 6]);
             assert!(

@@ -204,26 +204,69 @@ fn original_memory_venue_trade_mark_and_funding_preserve_independent_economics()
     let completed = session.finish().unwrap();
     assert_eq!(completed.facts().len(), 7);
 }
+
+// 原件校验失败不改变已确认的经济前缀。补齐真实水位和原件后，原会话只能入账一次。
+fn verify_funding_recovery(
+    mut session: Session,
+    before: &Value,
+    venue: &MemoryVirtualActor,
+    cut: &MarketSourceCut,
+    funding: &Value,
+) {
+    assert_eq!(&session.state().unwrap(), before);
+    assert!(session.pending_events().unwrap().is_empty());
+    let sequence = funding["runtime_sequence"].as_u64().unwrap();
+    assert_eq!(session.sequence() + 1, sequence);
+    let history = venue
+        .funding_history(
+            onlyalpha_execution::funding_boundary(&funding["payload"]["fact"]).unwrap(),
+            funding["time"].as_u64().unwrap(),
+        )
+        .unwrap();
+    let event = session
+        .apply_original(
+            &TradingInput::from_record(funding.clone()).unwrap(),
+            cut,
+            venue.broker(),
+            Some(&history),
+        )
+        .unwrap();
+    assert_eq!(event.sequence(), sequence);
+    assert_eq!(event.input(), funding);
+    session.acknowledge(sequence).unwrap();
+    let completed = session.finish().unwrap();
+    assert_eq!(completed.facts().len() as u64, sequence);
+    let paid = &completed.state()["ledger"]["ledgers"]["cluster"]["snapshot"]["funding"];
+    assert_eq!(
+        paid.as_str().unwrap().parse::<OnlyDecimal>().unwrap(),
+        "-0.124".parse().unwrap()
+    );
+}
+
 #[test]
 fn incomplete_original_economic_prefix_cannot_pay_funding() {
-    let (mut session, venue, cut, funding) = prepare(false, false);
+    let (mut session, mut venue, cut, funding) = prepare(false, false);
+    let before = session.state().unwrap();
     let boundary = onlyalpha_execution::funding_boundary(&funding["payload"]["fact"]).unwrap();
     assert!(
         venue
             .funding_history(boundary, funding["time"].as_u64().unwrap())
             .is_err()
     );
-    assert!(
+    assert_eq!(
         session
             .apply_original(
-                &TradingInput::from_record(funding).unwrap(),
+                &TradingInput::from_record(funding.clone()).unwrap(),
                 &cut,
                 venue.broker(),
                 None
             )
-            .is_err()
+            .unwrap_err()
+            .0,
+        "BROKER_ECONOMIC_PREFIX_UNPROVEN"
     );
-    assert!(session.finish().is_err());
+    venue.advance(i64::try_from(boundary).unwrap() + 1).unwrap();
+    verify_funding_recovery(session, &before, &venue, &cut, &funding);
 }
 
 #[test]
@@ -361,19 +404,23 @@ fn memory_venue_refuses_live_and_bar_replay_rejects_changed_aliases() {
 #[test]
 fn wrong_cut_original_body_and_source_artifact_are_refused() {
     for changed_market in [false, true] {
-        let (mut session, venue, cut, mut funding) = prepare(true, false);
-        if changed_market {
+        let (mut session, venue, cut, original) = prepare(true, false);
+        let before = session.state().unwrap();
+        let mut funding = original.clone();
+        let expected = if changed_market {
             funding["payload"]["fact"]["rate"] = json!("0.002");
+            "EXECUTION_SOURCE_ORIGINAL"
         } else {
             funding["payload"]["mark_fact_id"] = json!("foreign-mark");
-        }
+            "EXECUTION_FUNDING_MARK_MISSING"
+        };
         let history = venue
             .funding_history(
                 onlyalpha_execution::funding_boundary(&funding["payload"]["fact"]).unwrap(),
                 funding["time"].as_u64().unwrap(),
             )
             .unwrap();
-        assert!(
+        assert_eq!(
             session
                 .apply_original(
                     &TradingInput::from_record(funding).unwrap(),
@@ -381,9 +428,11 @@ fn wrong_cut_original_body_and_source_artifact_are_refused() {
                     venue.broker(),
                     Some(&history)
                 )
-                .is_err()
+                .unwrap_err()
+                .0,
+            expected
         );
-        assert!(session.finish().is_err());
+        verify_funding_recovery(session, &before, &venue, &cut, &original);
     }
     let (_cfg, inputs) = support::scenario();
     let (scope, cash, settings) = support::venue_config(&inputs);
@@ -397,8 +446,9 @@ fn wrong_cut_original_body_and_source_artifact_are_refused() {
     let wrong_binding = onlyalpha_broker::digest(original.source_binding());
     let wrong =
         MemoryVirtualActor::new(scope, &"0".repeat(64), cash, &settings, &wrong_binding).unwrap();
-    let (mut session, _, cut, _) = prepare(true, false);
-    assert!(
+    let (mut session, venue, cut, funding) = prepare(true, false);
+    let before = session.state().unwrap();
+    assert_eq!(
         session
             .apply_original(
                 &TradingInput::from_record(inputs[0].clone()).unwrap(),
@@ -406,7 +456,9 @@ fn wrong_cut_original_body_and_source_artifact_are_refused() {
                 wrong.broker(),
                 None
             )
-            .is_err()
+            .unwrap_err()
+            .0,
+        "EXECUTION_MEMORY_SOURCE_BINDING"
     );
-    assert!(session.finish().is_err());
+    verify_funding_recovery(session, &before, &venue, &cut, &funding);
 }

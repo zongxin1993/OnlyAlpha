@@ -11,7 +11,7 @@ use perpetual_run::*;
 
 // 非供应商合成市场的实际编译生产者：改变规则时必须创建新的策略身份。
 fn compile_synthetic_rules(cfg: &mut Value, inputs: &mut [Value]) {
-    use onlyalpha_domain::{base::OnlyDomainModel, market_rules::{COMPILED_POLICY_VERSION, OnlyStaticLimitRules}};
+    use onlyalpha_domain::market_rules::{COMPILED_POLICY_VERSION, OnlyStaticLimitRules};
     bind_venue(cfg, inputs);
     let r = &cfg["perpetual"]["limit_rules"];
     let mut p = json!({"timezone":"UTC","continuous_24x7":true,"instrument_id":cfg["perpetual"]["instrument"],"binding_fingerprint":r["binding"],"provider_status":"TRADING","coverage_start":r["effective_from"],"coverage_end":r["effective_to"],"account_coverage_start":r["effective_from"],"account_coverage_end":r["effective_to"],"as_of":r["effective_from"],"contract_multiplier":r["multiplier"]});
@@ -234,6 +234,8 @@ fn missing_mark_margin_tier_preserves_the_original_valuation_and_funding() {
     back["time"] = json!(1788249660000000000_u64);
     let raw = &mut back["payload"]["fact"];
     raw["fact_id"] = json!("mark-51");
+    // 新时点的普通 MARK 从初版开始，不能继承资金费配对行的修订号。
+    raw["revision"] = json!(0);
     raw["source_sequence"] = json!(51);
     raw["value"]["value"] = json!("30.00");
     raw["ts_event"] = json!("2026-09-01T08:01:00Z");
@@ -599,8 +601,13 @@ fn perpetual_flat_fractional_fills_use_exact_cost_before_rounding_cash() {
         refresh_fill_observation(&mut second);
         let mut mark = inputs[5].clone();
         mark["runtime_sequence"] = json!(7);
-        mark["payload"]["fact"]["value"] =
-            json!({"schema_version":1,"value":"30.051","precision":3});
+        let fact = &mut mark["payload"]["fact"];
+        fact["revision"] = json!(0);
+        fact["value"] = json!({"schema_version":1,"value":"30.051","precision":3});
+        fact["provider_evidence_id"] = json!("fractional-mark-row");
+        fact["source_record_hash"] = json!(onlyalpha_execution::digest(
+            br#"{"at":"2026-09-01T08:00:00Z","price":"30.051"}"#
+        ));
         inputs.truncate(5);
         inputs.push(second.clone());
         inputs.push(mark.clone());
@@ -854,6 +861,7 @@ fn rounded_margin_fill_case(case: MarginFillCase, precision: u8) {
         later_mark["runtime_sequence"] = json!(6);
         let mark = &mut later_mark["payload"]["fact"];
         mark["fact_id"] = json!("rounded-margin-later-mark");
+        mark["revision"] = json!(0);
         mark["value"] = json!({"schema_version":1,"precision":2,"value":"1.00"});
         mark["provider_evidence_id"] = json!("rounded-later-original-row");
         let raw = json!({"at":mark["ts_event"],"price":"1.00"}).to_string();

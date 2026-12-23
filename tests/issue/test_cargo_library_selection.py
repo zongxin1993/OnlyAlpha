@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 from .offline import reject
 from support import _backend_checks as backend
+from support import libraries
 from support.libraries import (
     WASM_ENTRIES, check_component, check_components, library_batches, library_requirements, library_selection,
     trading_cases,
@@ -52,14 +54,84 @@ def check_cargo_library_selection():
         reject("缺失", check_components, {}, root)
         reject("未登记", check_components, {"other": dict(package, name="other")}, root)
         reject("未登记", check_components, {component: package, "extra": dict(package, name="extra")}, root)
-    reject("必需集合为空", library_selection, runtime, empty, empty, {})
-    reject("缺少必需", library_selection, runtime, empty, empty, {runtime: sample})
-    reject("被忽略", library_selection, runtime, sample, sample, {})
+    unit = libraries.LibraryTarget(runtime)
+    reject("必需集合为空", library_selection, unit, empty, empty, {})
+    reject("缺少必需", library_selection, unit, empty, empty, {runtime: sample})
+    reject("被忽略", library_selection, unit, sample, sample, {})
+    functional = libraries.LibraryTarget(runtime, "backtest_inputs")
+    if library_selection(functional, sample, empty, {runtime: quick}) != sample:
+        raise ValueError("功能测试错误套用了单测必需清单")
+    mixed = sample | {"ignored"}
+    if library_selection(unit, mixed, {"ignored"}, {}, focused=True) != sample:
+        raise ValueError("按包选择必须排除非必需的忽略项")
+    if library_selection(functional, mixed, {"ignored"}, {}, case="native::test") != sample:
+        raise ValueError("无关的忽略项阻断了单例")
+    reject("被忽略", library_selection, unit, mixed, {"ignored"}, {}, case="ignored")
+    reject("被忽略", library_selection, unit, mixed, {"ignored"}, {runtime: {"ignored"}}, focused=True)
+    reject("被忽略", library_selection, functional, mixed, {"ignored"}, {})
     reject("登记不符", check_component, dict(package, manifest_path="/other/Cargo.toml"), root)
     for change in (dict(name="unknown"), dict(kind=["lib"]), dict(crate_types=["lib"]),
                    dict(src_path="/other/src/lib.rs")):
         reject("登记不符", check_component, dict(package, targets=[dict(target, **change)]), root)
+    check_library_targets()
     check_linux_library_schedule()
+
+
+def check_library_targets():
+    """同名目标跨库隔离，默认批次必须同时核销单测和功能测试。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        workspace, records = {}, []
+        for name in ("onlyalpha-a", "onlyalpha-b"):
+            base = root / "crates" / name
+            manifest = base / "Cargo.toml"
+            targets = []
+            workspace[name] = dict(id=name, name=name, manifest_path=str(manifest), targets=targets)
+            for kind, key, source in (("lib", name.replace("-", "_"), "src/lib.rs"),
+                                      ("test", "lifecycle", "tests/lifecycle.rs")):
+                path = base / source
+                path.parent.mkdir(parents=True)
+                path.touch()
+                target = dict(kind=[kind], name=key, test=True, src_path=str(path),
+                              crate_types=["lib" if kind == "lib" else "bin"])
+                targets.append(target)
+                output = root / f"{name}-{key}"
+                output.touch()
+                records.append(dict(reason="compiler-artifact", package_id=name, manifest_path=str(manifest),
+                                    target=target, executable=str(output), profile=dict(test=True), fresh=True))
+
+        def build(rows, **options):
+            def capture(command):
+                if not options and "--tests" not in command:
+                    raise ValueError("默认构建遗漏库功能测试")
+                return "".join(json.dumps(row) + "\n" for row in (*rows, dict(reason="build-finished", success=True)))
+            return libraries.library_targets(workspace, set(workspace), capture,
+                                             timing=libraries.UnitTimings(), **options)
+
+        targets = build(records)
+        if {(k.package, k.test) for k in targets} != {(p, t) for p in workspace for t in ("", "lifecycle")}:
+            raise ValueError("不同包的同名目标被合并")
+        if len(build(records[::2], lib_only=True)) != 2:
+            raise ValueError("定向单测扩大了构建范围")
+        # 包内重名时不能先执行第一个匹配项，再报告歧义。
+        one = {k: v for k, v in targets.items() if k.package == "onlyalpha-a"}
+        with (patch.object(libraries, "library_targets", return_value=one),
+              patch.object(libraries, "libtest_inventory", return_value=({"same"}, set())),
+              patch.object(libraries, "run_libtest") as execute, redirect_stdout(io.StringIO())):
+            for case, reason in (("same", "重复"), ("sam", "不存在")):
+                reject(reason, libraries.run_library_tests, workspace, {"onlyalpha-a"}, {}, None, {},
+                       libraries.UnitTimings(), focused=True, case=case)
+            execute.assert_not_called()
+        reject("缺少", build, records[:-1])
+        reject("重复", build, records + records[-1:])
+        reject("不符", build, [*records[:-1], dict(records[-1], target=records[1]["target"])])
+        reject("重复", build, [*records[:-1], dict(records[-1], executable=records[0]["executable"])])
+        reject("不符", build, records, lib_only=True)
+        alias = root / "linked"
+        alias.symlink_to(records[-1]["executable"])
+        reject("路径", build, [*records[:-1], dict(records[-1], executable=str(alias))])
+        workspace["onlyalpha-a"]["targets"][1]["src_path"] = records[3]["target"]["src_path"]
+        reject("tests/", build, records)
 
 
 def check_linux_library_schedule():
@@ -84,9 +156,19 @@ def check_linux_library_schedule():
             libraries=lambda: (workspace, {}, set(workspace)),
         )
         with patch.object(backend, "library_requirements", return_value={host: {"b"}}), patch.object(
-            backend, "library_targets", side_effect=lambda _, packages, *a, **kw: {k: targets[k] for k in packages}
+            backend, "library_targets", side_effect=lambda _, packages, *a, **kw: {
+                libraries.LibraryTarget(k): targets[k] for k in packages
+            }
         ):
             _exercise_linux_units(build, None, runtime, other, last)
+            sibling = libraries.LibraryTarget(runtime, "history")
+            program = root / str(sibling)
+            program.write_bytes(b"history")
+            program.chmod(0o700)
+            mixed = {libraries.LibraryTarget(k): v for k, v in targets.items()}
+            mixed[sibling] = (program, False)
+            with patch.object(backend, "library_targets", return_value=mixed):
+                _exercise_linux_units(build, None, runtime, other, last, sibling=str(sibling))
             _exercise_linux_units(build, {runtime: {"a"}, host: {"b"}}, runtime, host, None)
             _exercise_linux_units(build, {runtime: {"a"}}, runtime, None, None)
             for fault in ("exit", "exception", "changed", "missing", "duplicate", "summary", "unexpected",
@@ -224,7 +306,7 @@ def _stop_linux_units(build, stage):
             raise ValueError("中断被吞掉")
 
 
-def _exercise_linux_units(build, selected, runtime, other, last, fault=None):
+def _exercise_linux_units(build, selected, runtime, other, last, fault=None, *, sibling=None):
     pair = threading.Barrier(2, timeout=5)
     release = threading.Event()
     guard = threading.Lock()
@@ -251,6 +333,8 @@ def _exercise_linux_units(build, selected, runtime, other, last, fault=None):
             return subprocess.CompletedProcess(argv, 0, "" if ignored else "a: test\nb: test\n")
         with guard:
             started.append(name)
+            if name == sibling and runtime not in finished:
+                raise AssertionError("同一库的单元测试和功能测试并发占用工作目录")
             if len(started) - len(finished) > 2 or (name == last and not finished):
                 raise AssertionError("第三库未等待空位")
         if other and name in (runtime, other):
@@ -271,7 +355,7 @@ def _exercise_linux_units(build, selected, runtime, other, last, fault=None):
         if flags != ["--test-threads=1", *(["--exact", *cases] if selected else [])]:
             raise AssertionError(f"执行范围或单线程参数错误 {flags}")
         cwd = argv[argv.index("--workdir") + 1] if build.container else str(kwargs["cwd"])
-        if cwd != f"/source/crates/{name}":
+        if cwd != f"/source/crates/{runtime if name == sibling else name}":
             raise AssertionError("测试工作目录串库")
         mount = f"type=bind,src={build.source}/contracts/wasm,dst=/source/contracts/wasm,readonly"
         if (mount in argv) != (name == "onlyalpha-wasm-host"):
@@ -342,6 +426,10 @@ def _exercise_linux_units(build, selected, runtime, other, last, fault=None):
             if fault == "unexpected":
                 raise ValueError("意外异常被吞掉")
     planned = set(selected or build.libraries()[2])
+    if sibling:
+        planned.add(sibling)
+        if "单元测试 8 项，功能测试 2 项" not in out.getvalue():
+            raise ValueError("同包测试统计混淆或缺失")
     expected = {runtime, other} if fault and fault != "invalid-stderr" else planned
     if sorted(lists) != sorted((name, ignored) for name in planned for ignored in (False, True)):
         raise ValueError("完整与忽略发现必须每库各一次")

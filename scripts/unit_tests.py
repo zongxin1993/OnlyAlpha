@@ -1,4 +1,4 @@
-"""运行 crates/ 下 Rust 库的 Cargo 单元测试。"""
+"""统一运行 crates/ 下 Rust 库的单元测试和 tests/ 功能测试。"""
 
 import argparse
 import subprocess
@@ -17,8 +17,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--linux", action="store_true", help="仅在受控 Linux 构建环境执行")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--package", help="本地只运行一个 crates/ 库的单元测试，使用完整 Cargo 包名")
-    parser.add_argument("--case", help="在 --package 指定的库内精确运行一个未忽略的完整用例名")
+    selection.add_argument("--package", help="只运行 crates/ 中的一个库，使用完整 Cargo 包名")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--lib", action="store_true", help="在指定包中只运行库单元测试")
+    target.add_argument("--test", help="在指定包中只运行一个 tests/ 功能测试目标")
+    parser.add_argument("--case", help="精确运行指定包内的一个用例，重名时用 --lib 或 --test 限定目标")
     selection.add_argument("--backtest-input", action="store_true", help="只运行回测输入具名 Runtime 单测")
     selection.add_argument("--trading-golden", choices=(*TRADING_GOLDEN, "all"),
                            help="只运行指定组的交易黄金单测，all 合并全部组")
@@ -28,8 +31,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.package is not None and (not args.package or args.linux):
         parser.error("--package 仅接受非空包名，不能与 --linux 同用")
-    if args.case is not None and (args.package is None or not args.case):
-        parser.error("--case 需要 --package 和非空用例全名")
+    if (args.lib or args.test is not None or args.case is not None) and not args.package:
+        parser.error("--lib、--test 和 --case 需要 --package")
+    if args.test == "" or args.case == "":
+        parser.error("测试目标和用例全名不能为空")
     env = clean_environment()
     try:
         check_local_inputs({"ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR"} if args.backtest_input else ())

@@ -52,7 +52,7 @@ pub use model::{ApplyResult, Error, Outcome, digest};
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-order
+python3 scripts/unit_tests.py --package onlyalpha-order
 cargo doc -p onlyalpha-order --no-deps
 ```
 

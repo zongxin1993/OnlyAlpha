@@ -80,7 +80,7 @@ pub use implementation_artifact::ImplementationArtifact;
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-calculation
+python3 scripts/unit_tests.py --package onlyalpha-calculation
 cargo doc -p onlyalpha-calculation --no-deps
 ```
 
