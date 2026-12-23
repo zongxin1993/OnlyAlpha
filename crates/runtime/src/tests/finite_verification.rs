@@ -943,6 +943,22 @@ fn callback_completion_counts_streamed_bytes_and_refuses_overflow() {
 
 #[test]
 fn callback_completion_charges_the_exact_encoded_length() {
+    use std::io::{self, Write};
+
+    struct FailsAfterPrefix<'a>(&'a mut [u8]);
+    impl Write for FailsAfterPrefix<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::ErrorKind::OutOfMemory.into());
+            }
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     let f = fixture::parts("100.00", false, &["1.00", "5.00", "8.00"]);
     let result = f.run().unwrap();
     let bytes = result.completion_bytes().unwrap();
@@ -970,6 +986,21 @@ fn callback_completion_charges_the_exact_encoded_length() {
             assert!(written.len() <= maximum && bytes.starts_with(&written));
         }
     }
+    // 原文恰好能写完时，写入端分配失败也不能作为诊断超限或交接依据。
+    for limit in [None, Some(size)] {
+        let mut prefix = [0; 8];
+        let error = result
+            .encode_completion(FailsAfterPrefix(&mut prefix), limit)
+            .unwrap_err();
+        assert!(matches!(error, CompletionError::Evidence(_)));
+        assert_eq!(prefix, bytes[..prefix.len()]);
+        assert!(
+            OnlyAlphaRuntime::new()
+                .unwrap()
+                .verify_callback_completion(&f.request(), &f.policy, &prefix)
+                .is_err()
+        );
+    }
     #[cfg(feature = "completion-diagnostic")]
     {
         assert_eq!(CompletedCallbackBacktest::DIAGNOSTIC_BYTES, 65_536);
@@ -989,6 +1020,15 @@ fn callback_completion_requires_exact_bytes_and_eof() {
     runtime
         .verify_callback_completion(&f.request(), &f.policy, &input)
         .unwrap();
+    // 在规范原字节上追加同值键，避免构造 JSON 对象时覆盖已有字段。
+    let mut duplicate = input.strip_suffix(b"}").unwrap().to_vec();
+    duplicate.extend_from_slice(br#","schema_version":1}"#);
+    let error = runtime
+        .verify_callback_completion(&f.request(), &f.policy, &duplicate)
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "BACKTEST_REPLAY_JSON_DUPLICATE_KEY");
+    assert_eq!(PlaybackLimit::from_execution(&error), None);
     for extra in [b' ', 0, b'}'] {
         input.push(extra);
         let error = runtime

@@ -1,5 +1,5 @@
 //! Real preparations, proofs and reservation consumption on the admission
-//! namespace. No claim is issued by this suite.
+//! namespace. The separate first-execution case owns all Worker calls.
 
 use super::{
     ACTOR, Operator, Value, deployment_read, fixture, json, new_id, private_strategy, request,
@@ -570,7 +570,7 @@ async fn reject_missing_grant(origin: &Value) {
     assert_eq!(effects().await, prior);
 }
 
-async fn queued_once(req: &Value, accepted: &Value, receipt: &Value) {
+pub(crate) async fn queued_once(req: &Value, accepted: &Value, receipt: &Value) {
     assert_eq!(receipt["run_id"], accepted["runtime_work_id"]);
     let run = receipt["run_id"].as_str().unwrap();
     let (mut client, driver) = isolated_config().connect(NoTls).await.unwrap();
@@ -1026,6 +1026,71 @@ async fn cancellation_faults(origin: &Value) {
             cancelled(&req, Some(&ready), &cancel).await;
         }
     }
+}
+
+/// 按真实 Integration 修订辨认文件格式，防止同一来源被换名后重复执行。
+pub(crate) async fn verified_source(origin: &Value, key: &str) -> (Value, Value, Value) {
+    let (req, selection, accepted) = accepted(origin, key).await;
+    super::assert_reserved(&req, &accepted).await;
+    let source = &req["input"]["source"];
+    let mut reader = operator();
+    let observed = reader
+        .call(
+            "observe_data_source",
+            &json!({
+                "integration_id":source["integration_id"],
+                "integration_revision_fingerprint":source["integration_revision_fingerprint"],
+            }),
+        )
+        .await
+        .unwrap();
+    reader.close().await;
+    let publication = &observed["publication"];
+    assert_eq!(observed["integration_id"], source["integration_id"]);
+    assert_eq!(
+        observed["integration_revision_fingerprint"],
+        source["integration_revision_fingerprint"]
+    );
+    let mut expected = source.clone();
+    let kind = match key {
+        "query" => "binance.spot.history",
+        "recorded_a" => {
+            assert_eq!(req["input"]["schema_version"], 3);
+            assert_eq!(selection, req);
+            assert_eq!(source["kind"], "RECORDED_REVISION");
+            assert_ne!(
+                source["market_data_revision_fingerprint"],
+                fixture()["sources"]["recorded_b"]["market_data_revision_fingerprint"]
+            );
+            "binance.spot.market_data"
+        }
+        "csv" | "jsonl" | "parquet" => {
+            assert_eq!(
+                publication["installation"]["configuration"]["format"],
+                key.to_ascii_uppercase()
+            );
+            "local.market_data"
+        }
+        _ => panic!("未知来源"),
+    };
+    assert_eq!(publication["type_id"], kind);
+    assert_eq!(source["expected_type_id"], kind);
+    if key != "recorded_a" {
+        assert_eq!(req["input"]["schema_version"], 2);
+        expected["kind"] = "RECORDED_REVISION".into();
+        for field in [
+            "market_data_revision_fingerprint",
+            "bar_semantic",
+            "start_ns",
+            "end_ns",
+        ] {
+            expected[field] = selection[field].clone();
+        }
+    }
+    let ready = advance(&req, &selection).await;
+    assert_eq!(ready["outputs"]["source"], expected);
+    verify_chain(&req, &ready).await;
+    (req, accepted, ready)
 }
 
 pub(crate) async fn consumes_only_original_reservation() {

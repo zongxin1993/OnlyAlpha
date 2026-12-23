@@ -36,7 +36,7 @@ pub struct Manager {
     pub(crate) trades: ReceiptIndex<String, (String, String)>,
     pub(crate) allocation_owners: ReceiptIndex<String, Value>,
     pub(crate) journal: CommandJournal,
-    pub(crate) timeline: Vec<std::sync::Arc<Value>>,
+    pub(crate) timeline: LedgerRows,
     pub(crate) sequence: u64,
     pub(crate) now: Option<num_bigint::BigInt>,
     pub(crate) trading_day: Option<String>,
@@ -133,7 +133,7 @@ impl Manager {
             trades: ReceiptIndex::default(),
             allocation_owners: ReceiptIndex::default(),
             journal: CommandJournal::Continuous(Vec::new()),
-            timeline: vec![],
+            timeline: LedgerRows::default(),
             sequence: 0,
             now: None,
             trading_day: None,
@@ -483,6 +483,12 @@ impl Manager {
                 let l = candidate.ledgers.get_mut(&cluster).expect("scope");
                 l.refresh();
                 l.validate()?;
+                if self.journal.is_segmented()
+                    && matches!(op, "TRADE" | "RELEASE")
+                    && let Some(rid) = p["reservation"].as_str()
+                {
+                    l.archive_terminal(rid).map_err(history_error)?;
+                }
                 let snap = candidate.snapshot(&cluster)?;
                 candidate.timeline.push(std::sync::Arc::new(json!({"sequence":seq,"cluster":cluster,"time":input["time"],"cause":input["cause"],"snapshot":snap,"status":format!("{status:?}")})));
             }
@@ -580,7 +586,7 @@ impl Manager {
                 }
                 let rid = id(&p["reservation"])?;
                 let order = id(&p["order"])?;
-                if l.reservations.contains_key(&rid) || self.orders.get(&order).is_some() {
+                if l.reservation(&rid).is_some() || self.orders.get(&order).is_some() {
                     return Err(err("LEDGER_RESERVATION_CONFLICT"));
                 }
                 l.reservations.insert(
@@ -602,9 +608,9 @@ impl Manager {
                 l.entry(op, -amount, false, p, sequence, precision);
             }
             "STAGE" | "RELEASE" => {
+                let rid = text(&p["reservation"])?;
                 let r = l
-                    .reservations
-                    .get_mut(text(&p["reservation"])?)
+                    .reservation(rid)
                     .ok_or_else(|| err("LEDGER_RESERVATION_UNKNOWN"))?;
                 if op == "STAGE" {
                     if r.terminal_outcome.is_some()
@@ -612,6 +618,7 @@ impl Manager {
                     {
                         return Err(err("LEDGER_RESERVATION_TERMINAL"));
                     }
+                    let r = l.reservation_mut(rid)?;
                     match text(&p["stage"])? {
                         "SENT_TO_BROKER" => {
                             if r.sent {
@@ -645,6 +652,7 @@ impl Manager {
                             Err(err("LEDGER_TERMINAL_CONFLICT"))
                         };
                     }
+                    let r = l.reservation_mut(rid)?;
                     if observed == "UNKNOWN" {
                         r.sent = true;
                         r.unknown = true;

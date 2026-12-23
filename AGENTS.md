@@ -138,7 +138,7 @@ Rust 库功能测试随所属库组织。Backend 功能测试按上述职责放�
 
 Linux 实库验收先按[本机角色与工件交接](docs/deployment.md#本机角色与工件交接)核对实际网络状态、服务端和无凭据协议响应。切换 Desktop 本机网络、停机及回退须另获具体窗口授权。缺少配对时由获权管理方在原服务内按[配对规范](docs/testing.md#配对隔离与完整验证)准备独立测试空间与最小权限登录。不得扩权既有业务身份或从历史目录取登录。预检不依赖发行核准，构建和测试程序均不得自行核准工件。
 
-3.3 在同一 Linux 目标上验证实际 Worker、双映像、计算子进程和故障接管。接管与受理分别使用已授权的配对隔离测试空间，核对原队列和每轮作业归属。不得另建服务或通过清空未知作业制造测试条件。控制会话与调度要求见 [ADR 0158](docs/adr/0158-worker-heartbeat-and-control-session.md)。
+Backend 3.3 在同一 Linux 目标上验证实际 Worker、双映像和计算子进程。Worker 实库接管归入按需执行的 issue 功能测试。未选择该专项时，缺少接管结果不阻塞 3.3 验收，也不计为通过。接管与受理分别使用已授权的配对隔离测试空间，核对原队列和每轮作业归属。不得另建服务或通过清空未知作业制造测试条件。控制会话与调度要求见 [ADR 0158](docs/adr/0158-worker-heartbeat-and-control-session.md)。
 
 Backend 二进制正式验收使用 `--linux`，受测程序、发现与执行均在指定 Linux 目标上。`--linux-check` 限 `build`、`metadata`、`example` 三个固定检查。选择支持情况与实际验证均须另核，缺实现或缺证即停，禁止回退。局部调试按影响选择，Mac 快测不抵扣正式覆盖。
 
@@ -149,7 +149,7 @@ Backend 二进制正式验收使用 `--linux`，受测程序、发现与执行�
 - `python3 scripts/issue_tests.py --area worker-local --linux` 默认运行五项 Linux 调度与能力检查。显式加 `--group lifecycle` 或 `--group terminal` 分别运行五项生命周期或两项末帧，详见[本机故障专项](docs/testing.md#本机故障专项)。无库结果不能代替真实 Worker 与配对接管证据。
 - Mac 无凭据快测可直接选择 `--area cli`、`--area worker-local` 的 control、lifecycle、terminal、probe 组或其单例。按[测试规范](docs/testing.md#日常开发)提供最小环境和所需组件。
 - `python3 scripts/issue_tests.py --area preflight-local` 发现完整 19 项，仅执行缺配置和非测试库两个反例，无需 Docker、端口试连或部署准备。`python3 scripts/issue_tests.py --preflight` 在 Mac ARM64 直接执行本批独立开发库预检。独立预检与各组数据库验证仍要求全部 19 项、实机隔离和端点核对。
-- `python3 scripts/issue_tests.py --area storage-admission --linux` 运行已启用 V2 的 25 项受理回归，不自动升级。`--area storage-takeover --linux` 运行宿主调度、长窗统计和独立接管队列上的连续两批验证。两组环境及原件要求见[测试规范](docs/testing.md#功能测试与专项验证)。
+- `python3 scripts/issue_tests.py --area storage-admission --linux` 运行已启用 V2 的 25 项受理回归，不自动升级。按需显式选择 `python3 scripts/issue_tests.py --area storage-takeover --linux`，运行宿主调度、长窗统计和独立接管队列上的连续两批验证。两组环境及原件要求见[测试规范](docs/testing.md#功能测试与专项验证)。
 - `python3 scripts/issue_tests.py --area backtest-input --linux` 运行无数据库的第 2 步离线验收。它经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 具名单测，再运行 Binance 数据插件获准的唯一集成目标 `backtest-input-evidence`。通过 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 提供目标日的冻结原件，准备要求见[测试规范](docs/testing.md#功能测试与专项验证)。缺原件、缺必需用例、忽略或失败均以非零退出。
 - 独立 Web 整体验证继续暂停。
 - 选择具体场景前核对当前测试源码、构建配置和入口。若现有入口无法承载要求的整体测试，报告缺口及未取得的证据。不得启动第二套本地拓扑替代。

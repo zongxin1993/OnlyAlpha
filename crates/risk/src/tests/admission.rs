@@ -449,3 +449,176 @@ fn explicit_limits_and_finite_cash_diverge_at_1025_reservations_and_4097_command
         assert_eq!(manager.snapshot("c").unwrap()["active_count"], 1);
     }
 }
+
+fn reservation_cycle(n: u64) -> [Value; 3] {
+    [
+        evaluate(n, "100.1", None, "ACCEPT"),
+        reservation(n + 1),
+        command(
+            n + 2,
+            "TERMINAL",
+            json!({
+                "schema_version":1, "order":format!("order-{}", n + 1),
+                "outcome":"NOT_SENT", "source_ref":format!("release-{n}")
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn finite_reservations_match_full_history_across_pages_and_cold_replay() {
+    let mut finite = owner(None);
+    let mut full = Manager::new(config()).unwrap();
+    for i in 0..65 {
+        for input in reservation_cycle(1 + i * 3) {
+            let actual = finite.apply(&input).unwrap();
+            let expected = full.apply(&input).unwrap();
+            assert_eq!(actual.status, Status::Applied);
+            assert_eq!(actual.status, expected.status);
+            assert_eq!(actual.decision, expected.decision);
+        }
+        if i >= 62 {
+            assert_eq!(finite.state(), full.state());
+            assert_eq!(finite.reservations.len(), i as usize + 1);
+            assert_eq!(finite.snapshot("c").unwrap()["cash_hold"], "0.00");
+        }
+    }
+    let checkpoint = finite.checkpoint().unwrap();
+    let mut fork = finite.clone();
+    let [_, reserved, terminal] = reservation_cycle(1);
+    for (n, row) in [(196, reserved), (197, terminal.clone())] {
+        let input = command(n, row["op"].as_str().unwrap(), row["payload"].clone());
+        assert_eq!(fork.apply(&input).unwrap().status, Status::Duplicate);
+    }
+    let mut replay = terminal["payload"].clone();
+    replay["outcome"] = json!("FAILED");
+    let prefix = fork.checkpoint().unwrap();
+    assert_eq!(
+        fork.apply(&command(198, "TERMINAL", replay.clone()))
+            .unwrap_err()
+            .0,
+        "RISK_FACT_ID_CONFLICT"
+    );
+    replay["source_ref"] = json!("new-source");
+    assert_eq!(
+        fork.apply(&command(198, "TERMINAL", replay)).unwrap_err().0,
+        "RISK_HOLD_TERMINAL"
+    );
+    let mut wrong = terminal;
+    wrong["cluster"] = json!("foreign");
+    assert_eq!(fork.apply(&wrong).unwrap_err().0, "RISK_CLUSTER_UNKNOWN");
+    assert_eq!(fork.checkpoint().unwrap(), prefix);
+    check(
+        &mut fork,
+        evaluate(198, "100.1", None, "ACCEPT"),
+        "ACCEPT",
+        "OK",
+    );
+    let mut reused = reservation(199);
+    reused["payload"]["order"] = json!("order-2");
+    assert_eq!(
+        fork.apply(&reused).unwrap_err().0,
+        "RISK_ORDER_REQUEST_CONFLICT"
+    );
+    reserve(&mut fork, 199);
+    assert_eq!(fork.snapshot("c").unwrap()["cash_hold"], "100.10");
+    assert_eq!(finite.checkpoint().unwrap(), checkpoint);
+    let (bytes, hash) = fork.checkpoint().unwrap();
+    let mut cold = owner(None);
+    cold.restore(&bytes, &hash).unwrap();
+    assert_eq!(cold.state(), fork.state());
+    assert_eq!(cold.checkpoint().unwrap().0, bytes);
+    let mut bad = cold.checkpoint_record().unwrap().0.as_ref().clone();
+    bad["state"]["reservations"]["order-2"]["released_notional"] = json!("99.99");
+    let changed = onlyalpha_json::compact_bytes(&bad);
+    assert_eq!(
+        cold.restore(&changed, &digest(&changed)).unwrap_err().0,
+        "RISK_CHECKPOINT_STATE"
+    );
+    assert_eq!(cold.checkpoint().unwrap().0, bytes);
+    assert!(std::ptr::eq(
+        finite.reservations.get("order-2").unwrap(),
+        fork.reservations.get("order-2").unwrap()
+    ));
+}
+
+#[test]
+fn failed_final_fill_keeps_pending_risk_and_allows_the_original_retry() {
+    let mut manager = owner(Some(("MAX_ACTIVE_ORDERS", "1")));
+    check(
+        &mut manager,
+        evaluate(1, "100.1", None, "ACCEPT"),
+        "ACCEPT",
+        "OK",
+    );
+    reserve(&mut manager, 2);
+    for (n, stage) in [(3, "UNKNOWN"), (4, "CANCEL_PENDING")] {
+        manager
+            .apply(&command(
+                n,
+                "STAGE",
+                json!({"schema_version":1,"order":"order-2","stage":stage}),
+            ))
+            .unwrap();
+    }
+    let first = json!({"schema_version":1,"order":"order-2","trade":"t1","source_ref":"f1",
+                        "quantity":"3","notional":"30","final_fill":false});
+    manager.apply(&command(5, "FILL", first.clone())).unwrap();
+    check(
+        &mut manager,
+        evaluate(6, "201", None, "ACCEPT"),
+        "REJECT",
+        "MAX_ACTIVE_ORDERS",
+    );
+    let fill = command(
+        7,
+        "FILL",
+        json!({"schema_version":1,"order":"order-2","trade":"t2",
+                    "source_ref":"f2","quantity":"7","notional":"69","final_fill":true}),
+    );
+    let state = manager.state();
+    let cp = manager.checkpoint().unwrap();
+    let journal = manager.journal.clone();
+    // 在候选终态写入之后，分段日志拒绝倒退的序号。撤掉故障后同一原件仍应首交生效。
+    manager
+        .journal
+        .try_push(Arc::new(json!({})), Some(8), 8)
+        .unwrap();
+    assert_eq!(manager.apply(&fill).unwrap_err().0, "RISK_HISTORY_Sequence");
+    assert_eq!(manager.journal.len(), journal.len() + 1);
+    manager.journal = journal;
+    assert_eq!(manager.state(), state);
+    assert_eq!(manager.checkpoint().unwrap(), cp);
+    assert_eq!(manager.snapshot("c").unwrap()["cash_hold"], "100.10");
+    assert_eq!(manager.apply(&fill).unwrap().status, Status::Applied);
+    let hold = &manager.state()["reservations"]["order-2"];
+    assert!(std::ptr::eq(
+        manager.reservations.get("order-2").unwrap(),
+        manager.clone().reservations.get("order-2").unwrap()
+    ));
+    assert_eq!(hold["consumed_notional"], "99.00");
+    assert_eq!(hold["released_notional"], "1.00");
+    assert_eq!(
+        manager
+            .apply(&command(8, "FILL", first.clone()))
+            .unwrap()
+            .status,
+        Status::Duplicate
+    );
+    let mut conflict = first;
+    conflict["notional"] = json!("29");
+    assert_eq!(
+        manager.apply(&command(9, "FILL", conflict)).unwrap_err().0,
+        "RISK_FACT_ID_CONFLICT"
+    );
+    check(
+        &mut manager,
+        evaluate(9, "100.1", None, "ACCEPT"),
+        "ACCEPT",
+        "OK",
+    );
+    let (bytes, hash) = manager.checkpoint().unwrap();
+    let mut cold = owner(Some(("MAX_ACTIVE_ORDERS", "1")));
+    cold.restore(&bytes, &hash).unwrap();
+    assert_eq!(cold.state(), manager.state());
+}

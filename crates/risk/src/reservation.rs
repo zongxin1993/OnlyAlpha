@@ -1,6 +1,34 @@
 use crate::{Manager, manager::history_error, model::*};
 use bigdecimal::Zero;
+use onlyalpha_domain::execution_history::ReceiptIndex;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// 通用模式保留原表。有限现金模式只把已确认的终态移入不可变索引。
+#[derive(Clone, Default)]
+pub(crate) struct Reservations {
+    mutable: BTreeMap<String, Hold>,
+    terminal: ReceiptIndex<String, Hold>,
+}
+
+impl Reservations {
+    pub(crate) fn len(&self) -> usize {
+        self.mutable.len() + self.terminal.len()
+    }
+
+    pub(crate) fn get(&self, order: &str) -> Option<&Hold> {
+        self.mutable.get(order).or_else(|| self.terminal.get(order))
+    }
+
+    pub(crate) fn active(&self) -> impl Iterator<Item = &Hold> {
+        self.mutable.values().filter(|hold| hold.state == "ACTIVE")
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Hold)> {
+        self.mutable.iter().chain(self.terminal.iter())
+    }
+}
+
 impl Manager {
     pub(crate) fn reserve(&mut self, cluster: &str, v: &Value) -> Result<bool, Error> {
         let r = row(v, &["request_id", "order"])?;
@@ -26,7 +54,7 @@ impl Manager {
         if d["outcome"] != "ACCEPT" || uint(&d["admission_epoch"])? != self.epoch {
             return Err(err("RISK_ACCEPTANCE_STALE_OR_DENIED"));
         }
-        if self.reservations.contains_key(&order) {
+        if self.reservations.get(&order).is_some() {
             return Err(err("RISK_ORDER_REQUEST_CONFLICT"));
         }
         let r = &self
@@ -74,7 +102,7 @@ impl Manager {
         self.request_orders
             .bind(k, order.clone())
             .map_err(history_error)?;
-        self.reservations.insert(order, hold);
+        self.reservations.mutable.insert(order, hold);
         self.advance_epoch()?;
         Ok(false)
     }
@@ -131,6 +159,7 @@ impl Manager {
         }
         let hold = self
             .reservations
+            .mutable
             .get_mut(&order)
             .ok_or_else(|| err("RISK_RESERVATION_MISSING"))?;
         match op {
@@ -207,6 +236,18 @@ impl Manager {
                 self.watermark = n;
             }
             _ => return Err(err("RISK_OPERATION_UNKNOWN")),
+        }
+        // 别名和订单关系仍指向完整原件，重送先核对身份，再判终态。
+        if self.journal.is_segmented() && hold.terminal.is_some() {
+            let (order, hold) = self
+                .reservations
+                .mutable
+                .remove_entry(&order)
+                .ok_or_else(|| err("RISK_RESERVATION_MISSING"))?;
+            self.reservations
+                .terminal
+                .bind(order, hold)
+                .map_err(history_error)?;
         }
         for k in aliases {
             self.aliases.bind(k, h.clone()).map_err(history_error)?;

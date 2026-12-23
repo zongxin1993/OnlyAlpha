@@ -5,7 +5,8 @@ mod manual;
 mod sync_fault;
 pub(super) use manual::{
     accepted_manual, cancel_manual, confirm_manual, consumes_only_original_reservation,
-    ready_below_notional, ready_completion, ready_manual, reopens_evidence,
+    queued_once, ready_below_notional, ready_completion, ready_manual, reopens_evidence,
+    verified_source,
 };
 
 use super::{

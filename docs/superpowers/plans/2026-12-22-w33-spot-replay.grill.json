@@ -1,0 +1,16 @@
+{
+  "task": "017f67c65ba457b14442561bb0536841",
+  "goal": "在 95a9 当前源码完成 BTCUSDT 2026-12-01 UTC 官方现货前 136 根和完整 1440 根的独立复演与逐根经济核对。",
+  "scope": "仅使用现有 Rust spot_day、核算表和本机 Linux ARM64 无库构建与执行工具。保留已有未提交改动、原件及原始日志。只新增本任务本地计划材料和验证输出。",
+  "sources": [
+    "负责人本轮指定的两个独立窗口与累计预算",
+    "PROJECT_CONSTITUTION.md 第 4、14 节，AGENTS.md 第 1 至 4 节，quality-policy.toml，docs/repository-product-architecture.md，docs/adr/0159-linux-container-deployment-and-verification.md",
+    "docs/rust-backtest-replay.md、docs/testing.md、3.3 Worker §24.12、§25.3 V25-4 和 §26",
+    "docs/audits/spot_next_open_2026_12_01_linux_rules.md、examples/backtest/README.md、examples/backtest/benches/spot_day.rs 及 spot_day/ 逐根核对、test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv、tests/support/_backend_checks.py"
+  ],
+  "constraints": "从第一项实际检查到收尾累计最多 1800 秒，含准备和编译。禁止修改生产代码、测试、黄金、依赖或门槛，不接入实库、启动接管、改主库、提交或推送。",
+  "acceptance": "W33-SPOT-INPUT 冻结当前工作树和核准原件，固定工具链一次构建。W33-SPOT-136 第 135 根结束为 48 笔，第 136 根开盘买入第 49 笔。W33-SPOT-DAY 从头执行全天 523 笔。W33-SPOT-ECON 两窗各在新实例完整复核正文并逐根对照黄金、费用、持仓、资金、盈亏、曲线和对账，零拒单。W33-SPOT-LIMIT 留存两次原始输出、摘要、时间和退出状态，独立复审。",
+  "failure": "原件、身份、基准、结果、退出状态、预算或复审证据任一异常即停止相应验收，保留原始证据和未验项。禁止重试、降级、替代或延长时限。",
+  "rounds": [],
+  "clear": "已明确树、窗口、范围、顺序和时限。按现行独立核算说明固定模拟时钟、2/3 双均线和 0.01 BTC。只验本轮官方行情专项，无业务改动，无需另选策略或授权实库。"
+}

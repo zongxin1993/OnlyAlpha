@@ -1,0 +1,16 @@
+{
+  "acceptance": [
+    {
+      "id": "W33-PUSH",
+      "criterion": "当远端 master 位于 3502fb21 且核验和独立审查均通过时，执行者必须只把 c1925c2f 以普通快进方式推送到 origin 的 refs/heads/master。"
+    },
+    {
+      "id": "W33-PUSH-STOP",
+      "criterion": "若远端偏离 3502fb21、来源不匹配或前置核验失败，则执行者必须停止推送，远端写入次数为 0。"
+    },
+    {
+      "id": "W33-PUSH-VERIFY",
+      "criterion": "当推送完成或传输结果未知时，执行者必须重新获取远端 master，核实其是否包含 c1925c2f，报告远端实际提交和本地主库状态。"
+    }
+  ]
+}

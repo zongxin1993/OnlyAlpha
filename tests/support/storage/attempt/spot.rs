@@ -335,21 +335,55 @@ pub(super) async fn budget_control() {
         bytes > DIAGNOSTIC,
         "现货对照正文 {bytes} 字节未触发诊断预算"
     );
-    cancel_manual(&receipt).await;
+    cancel_candidate(&mut queue, &receipt, &original).await;
+    queue.close().await;
+}
+
+async fn cancel_candidate(queue: &mut Queue, receipt: &Value, original: &Value) {
+    let run = receipt["run_id"].as_str().unwrap();
+    cancel_manual(receipt).await;
     let cancelling = [(JOB, run, "CANCEL_REQUESTED")];
     queue.verify_all(&cancelling).await;
     queue
         .expiry(JOB, original["attempt_id"].as_str().unwrap())
         .await;
-    let events = Worker::start(&queue, &cancelling, Fault::None)
+    let events = Worker::start(queue, &cancelling, Fault::None)
         .await
         .finish(true)
         .await;
     assert!(events.iter().all(|e| e.get("attempt_id").is_none()));
+    assert!(super::only_idle(
+        &events,
+        original["generation"].as_str().unwrap()
+    ));
     queue.verify_all(&[(JOB, run, "CANCELLED")]).await;
-    attempts(&queue, run, &[(&original, "EXPIRED")]).await;
-    queue.unpublished_job(JOB, &receipt).await;
-    queue.close().await;
+    attempts(queue, run, &[(original, "EXPIRED")]).await;
+    queue.unpublished_job(JOB, receipt).await;
+}
+
+/// 仅处理本轮原预约，等待原租约到期后只收敛取消，禁止二次认领。
+pub(crate) async fn execute_original(queue: &mut Queue, receipt: &Value) -> Value {
+    let run = receipt["run_id"].as_str().unwrap();
+    assert_eq!(
+        run,
+        super::derived_run(JOB, receipt["command_id"].as_str().unwrap())
+    );
+    queue.verify_all(&[(JOB, run, "QUEUED")]).await;
+    let candidate = first_candidate(queue, receipt, DAY_TRACE).await;
+    assert_eq!(candidate["attempt_number"], 1);
+    assert_eq!(candidate["fencing_token"], 1);
+    cancel_candidate(queue, receipt, &candidate).await;
+    queue.writer(0).await;
+
+    // 在同一独占会话下只追加刚核过的终态，前几笔的回执和 Attempt 历史必须原样保留。
+    let mut history = Queue::history(&queue.client, &[]).await;
+    let id = (JOB.to_owned(), run.to_owned());
+    let row = history.remove(&id).unwrap();
+    assert_eq!(history, queue.baseline);
+    assert_eq!(row.0, "CANCELLED");
+    assert_eq!(row.3, receipt["command_id"].as_str().unwrap());
+    assert!(queue.baseline.insert(id, row).is_none());
+    candidate
 }
 
 pub(super) async fn replay() {
