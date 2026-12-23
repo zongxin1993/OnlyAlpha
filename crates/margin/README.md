@@ -44,7 +44,7 @@ Manager 保存内存状态，checkpoint / restore 通过期望摘要核对候选
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-margin
+python3 scripts/unit_tests.py --package onlyalpha-margin
 cargo doc -p onlyalpha-margin --no-deps
 ```
 

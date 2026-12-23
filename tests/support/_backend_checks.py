@@ -29,10 +29,10 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from support.libraries import (
-    BACKTEST_RUNTIME_CASES, TRADING_GOLDEN, cargo_executables, check_local_inputs,
+    BACKTEST_RUNTIME_CASES, TEST_PROFILE, TRADING_GOLDEN, cargo_executables, check_local_inputs,
     clean_environment, discover_named_tests, file_sha256, library_targets, libtest_inventory,
     library_requirements, library_selection, libtest_command, libtest_threads, named_result, run_libtest,
-    UnitTimings, target_digest, trading_cases, workspace_libraries,
+    UnitTimings, report_library_counts, target_digest, trading_cases, workspace_libraries,
 )
 
 
@@ -9476,7 +9476,7 @@ class LinuxBuild:
         # 仅 Cargo 测试目标。每次启动均需读取真实映像并编译 WASM。
         # 保持本工程的调试断言、溢出检查、独立复演和超时，剔除调试段并优化第三方依赖。
         if argv[:2] == ["cargo", "test"]:
-            argv = [*argv, "--config", "profile.test.debug=0", "--config", 'profile.test.package."*".opt-level=1']
+            argv = [*argv, *TEST_PROFILE]
         return subprocess.check_output([*self.prefix, *argv], cwd=self.source, env=self.env)
 
     def storage_fixtures(self, program):
@@ -9550,31 +9550,37 @@ class LinuxBuild:
             required = library_requirements(kernel, self.source, available, full=selected is None)
         packages = available if selected is None else set(selected)
         if not packages <= available:
-            raise ValueError("单测选择超出可测库")
+            raise ValueError("测试选择超出可测库")
         targets = library_targets(workspace, packages, lambda command: self.capture(command).decode(),
-                                  linux_target=self.target, timing=timing)
+                                  linux_target=self.target, timing=timing, lib_only=selected is not None)
         self.verify()
         # 全部清单核实后才开放执行。Runtime 先占一席，其他库按包名依次补位。
         units = deque()
-        for name in sorted(targets, key=lambda key: (key != "onlyalpha-runtime", key)):
-            executable, cached = targets[name]
-            print(f"Linux 库 {name}，缓存 {cached}", flush=True)
+        counts = {}
+        for key in sorted(targets, key=lambda k: (k.package != "onlyalpha-runtime", k)):
+            name = key.package
+            executable, cached = targets[key]
+            print(f"Linux 库 {key}，缓存 {cached}", flush=True)
             timing.enter("工件摘要")
             program = LinuxProgram(self, executable)
             timing.enter("发现")
             found, ignored = libtest_inventory(program.command(), (), env=clean_environment(),
                                                 verify_target=program.verify)
             timing.enter("准备")
-            expected = library_selection(name, found, ignored, required,
+            expected = library_selection(key, found, ignored, required,
                                          selected=None if selected is None else selected[name])
+            counts[key] = len(expected)
             cwd = Path(workspace[name]["manifest_path"]).parent
             inputs = ()
             if name == "onlyalpha-wasm-host":
                 inputs = ((self.source / "contracts/wasm", self.root / "contracts/wasm"),)
-            units.append(LinuxUnit(name, program, found, expected, inputs, cwd))
+            units.append(LinuxUnit(str(key), program, found, expected, inputs, cwd))
         logs = Path(tempfile.mkdtemp(prefix="units-", dir=self.output.parent))
-        print(f"Linux 库单测原始日志 {logs}", flush=True)
-        return run_linux_units(units, timing, logs)
+        print(f"Linux 库测试原始日志 {logs}", flush=True)
+        status = run_linux_units(units, timing, logs)
+        if not status:
+            report_library_counts(counts)
+        return status
 
     def binance_input(self, root):
         name = "backtest-input-evidence"
@@ -9751,8 +9757,8 @@ class LinuxUnit:
 
 
 def run_linux_units(units, timing, logs):
-    if not units or len({unit.cwd for unit in units}) != len(units):
-        raise ValueError("Linux 库测试目标为空或共享工作目录")
+    if not units or len({unit.name for unit in units}) != len(units):
+        raise ValueError("Linux 库测试目标为空或重复")
     status = 0
     unexpected = None
     running = {}
@@ -9785,7 +9791,12 @@ def run_linux_units(units, timing, logs):
                 timing.enter("执行")
                 # 只提交在途任务。先核对所有已返回的结果，发现失败后只收尾。
                 while units and not status and len(running) < 2 and not any(f.done() for f in running):
-                    unit = units.popleft()
+                    # 同一包的多个目标共用工作目录，串行运行。空闲位置留给其他包。
+                    busy = {active.cwd for active in running.values()}
+                    unit = next((item for item in units if item.cwd not in busy), None)
+                    if unit is None:
+                        break
+                    units.remove(unit)
                     try:
                         running[pool.submit(unit.run, logs, interrupted)] = unit
                         unit.registered.set()

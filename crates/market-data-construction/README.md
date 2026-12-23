@@ -46,7 +46,7 @@ pub use manager::*;
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-market-data-construction
+python3 scripts/unit_tests.py --package onlyalpha-market-data-construction
 cargo doc -p onlyalpha-market-data-construction --no-deps
 ```
 

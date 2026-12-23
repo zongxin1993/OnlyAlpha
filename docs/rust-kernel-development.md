@@ -15,7 +15,7 @@
 
 ## Toolchain and build boundary
 
-按 [rust-toolchain.toml](../rust-toolchain.toml) 和 [Cargo.lock](../Cargo.lock) 构建。[单元测试入口](../scripts/unit_tests.py) 仅选择 `crates/` 下 Rust 库的 Cargo `--lib` 目标。插件及产品验证按[测试规范](testing.md)选择，库单测不能代替这些证据。
+按 [rust-toolchain.toml](../rust-toolchain.toml) 和 [Cargo.lock](../Cargo.lock) 构建。[库测试入口](../scripts/unit_tests.py)统一运行 `crates/` 下的库单元测试和 `tests/` 功能测试，支持[按包、目标和用例选择](testing.md#库测试)。插件及产品验证按[测试规范](testing.md)选择，库测试不能代替这些证据。
 
 ## Engineering references and derived protections
 

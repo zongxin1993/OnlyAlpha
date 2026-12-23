@@ -1,6 +1,6 @@
 # 插件验证
 
-[插件测试入口](../scripts/plug_tests.py)从 Cargo 工作区发现 `plugs/<插件>/tests/` 的测试目标，按插件公开接口验证能力声明、生命周期、错误处理、事件转换和市场规则。用例和夹具留在各插件目录，`tests/support/` 中的辅助文件由所属测试目标加载。[库单测入口](../scripts/unit_tests.py)仍只运行 `crates/` 下的 Rust 库单测。
+[插件测试入口](../scripts/plug_tests.py)从 Cargo 工作区发现 `plugs/<插件>/tests/` 的测试目标，按插件公开接口验证能力声明、生命周期、错误处理、事件转换和市场规则。用例和夹具留在各插件目录，`tests/support/` 中的辅助文件由所属测试目标加载。[库测试入口](../scripts/unit_tests.py)只处理 `crates/` 下的 Rust 库单测与库功能测试。
 
 ## 运行和筛选
 

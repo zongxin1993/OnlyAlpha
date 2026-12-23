@@ -60,4 +60,4 @@
 
 [撮合模块单测](src/tests/matching.rs) 给出开盘买卖、输入重投、开闭不一致及普通 `NEXT_BAR` 固定滑点的逐笔预期。
 
-从 [Rust 端口集成用例](tests/venue.rs) 查看提交、驱动 Bar、查询、成交身份冲突、发布、UNKNOWN 对账、内存回放和恢复调用。在可用宿主机上原生运行 `python3 scripts/unit_tests.py`，仓库脚本会选中本库的 `--lib` 单元测试。正常产品调用需由各自正式装配入口和权限检查接入。
+从 [Rust 端口集成用例](tests/venue.rs) 查看提交、驱动 Bar、查询、成交身份冲突、发布、UNKNOWN 对账、内存回放和恢复调用。运行 `python3 scripts/unit_tests.py --package onlyalpha-broker-virtual` 验证本库单测和 `venue` 功能测试。正常产品调用需由各自正式装配入口和权限检查接入。

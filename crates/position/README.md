@@ -71,7 +71,7 @@ Manager 持有内存状态并校验恢复引用；持久化、跨组件一致性
 
 现有示例：[`valuation`](examples/valuation.rs)；可在仓库根目录用 `cargo run -p onlyalpha-position --example <示例名>` 运行。
 
-[有限现金单测](src/tests/finite_cash.rs) 核对第 129、130 个周期、跨段预留、整笔成交和冷恢复。仓库单元测试入口为 `python3 scripts/unit_tests.py`。
+[有限现金单测](src/tests/finite_cash.rs) 核对第 129、130 个周期、跨段预留、整笔成交和冷恢复。运行 `python3 scripts/unit_tests.py --package onlyalpha-position` 可同时验证本库单测和生命周期功能测试。
 
 在仓库根目录执行：
 

@@ -16,7 +16,7 @@ Clock 不判断交易日、Session、午休、夜盘或 DST，也不依赖 Engin
 
 ## 10. Rust module and capability boundary
 
-Rust Clock is an independent `crates/clock/` library (package `onlyalpha-clock`) and depends locally on Domain. Domain retains immutable time/interval semantics. The [unit test entry](../scripts/unit_tests.py) checks declared workspace dependencies.
+Rust Clock is an independent `crates/clock/` library (package `onlyalpha-clock`) and depends locally on Domain. Domain retains immutable time/interval semantics. The [library test entry](../scripts/unit_tests.py) checks declared workspace dependencies.
 
 The Rust scheduler and virtual driver receive explicit exact integer instants and controls; only `native.rs` reads OS time,
 waits or creates a scheduler worker. Virtual callbacks receive `VirtualClockContext`, whose private owner reference cannot be

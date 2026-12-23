@@ -16,7 +16,7 @@ jobs:
         timeout-minutes: 20
         steps:
             - uses: actions/checkout@v6
-            - name: Run Rust library unit tests
+            - name: Run Rust library unit and functional tests
               run: python3 scripts/unit_tests.py
 
     interface-readiness:

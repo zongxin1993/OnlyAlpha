@@ -46,10 +46,10 @@ Document 不可变；目录在成功构建后不可变并复用校验器，没�
 
 从公开入口选择 parse/encode 或宿主目录方法，显式提供边界限额；schema 通过后继续调用领域构造与业务检查。Rust 库模块单测在 [src/tests/strict_json.rs](src/tests/strict_json.rs)。
 
-仓库唯一单测入口：
+使用统一的库测试入口运行本库单测和编码功能测试。
 
 ```sh
-python3 scripts/unit_tests.py
+python3 scripts/unit_tests.py --package onlyalpha-json
 ```
 
 该入口不证明 WASM 客体构建、所有插件功能或产品链路已通过。接口与 schema 的迁移边界见 [ADR 0155](../../docs/adr/0155-unified-json-schema-and-wasm-plugin-host.md)。

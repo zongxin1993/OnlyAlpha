@@ -66,16 +66,16 @@
 
 ## 使用与验证
 
-从仓库根目录运行 Rust 库单元测试，脚本通过 Cargo 的 `--lib` 目标执行本库和其他 `crates/` 库的模块自测。
+从仓库根目录运行全库测试，覆盖本库单测和市场规则功能测试。
 
 ```bash
 python3 scripts/unit_tests.py
 ```
 
-跨平台复核时，在 macOS 和 Linux 的同一份源码上分别运行以下目标。[市场规则功能测试](tests/portable_market_rule.rs) 读取随测试保存的同一份 `.wasm`，先核对 SHA-256，再逐字段核对买入放行和卖出拒绝的结果。
+需要单独复核时，运行以下目标。[市场规则功能测试](tests/portable_market_rule.rs) 读取随测试保存的同一份 `.wasm`，先核对 SHA-256，再逐字段核对买入放行和卖出拒绝的结果。
 
 ```bash
-cargo test --locked -p onlyalpha-wasm-host --test portable_market_rule
+python3 scripts/unit_tests.py --package onlyalpha-wasm-host --test portable_market_rule
 ```
 
 [历史 Bar 规则宿主](src/market_history.rs)按实际组件摘要和零导入 world 加载插件，核对插件身份与版本，将已选配置和快照绑定到该实例的规则资源。每次 `check_page` 携带原请求、页首在完整序列中的行号及规范 Bar 正文。调用方核对整段覆盖并保存完整输入摘要。规则拒绝携带违规位置和原因，宿主调用失败则无法提供判定。

@@ -52,7 +52,7 @@ Risk 管理器按规范命令的实际编码长度累计完整 journal 数组大
 在仓库根目录执行：
 
 ```sh
-cargo test -p onlyalpha-risk
+python3 scripts/unit_tests.py --package onlyalpha-risk
 cargo doc -p onlyalpha-risk --no-deps
 ```
 

@@ -75,7 +75,7 @@ cargo doc -p onlyalpha-operators --no-deps
 
 [`registry`](tests/registry.rs) 核对每个算子的身份唯一性、输入元数、参数及执行形态。[`certification`](tests/certification.rs) 使用独立数值 golden 核对输出，并比较向量和逐事件结果、多个事件前缀及检查点恢复后的后缀。时序用例包含预热、缺值、常量窗口和非默认缩放系数；截面用例按完整事件核对标的输出。
 
-[`talib_operator_tests`](src/tests/talib_operator_tests.rs) 通过仓库单测入口验证指标新增原语的十进制参考值、预热、缺值、恢复、向量预算和事件提交。
+[`talib_operator_tests`](src/tests/talib_operator_tests.rs) 通过仓库的库测试入口验证指标新增原语的十进制参考值、预热、缺值、恢复、向量预算和事件提交。
 
 独立单元测试统一集中在 `src/tests/`，仍由原业务模块挂载并保留私有访问；内联测试可保留，不为占位创建空的 Cargo 集成测试目录。 无外部服务依赖的库验证可在宿主机运行并记录平台；数据库或运行中应用验证使用固定 `onlyalpha-dev` 环境。
 

@@ -236,12 +236,12 @@ let slice = report.slice_view(0, 0)?;
 
 [整日基准](../../examples/backtest/benches/spot_day.rs) 通过 `next_open_cash_backtest` 独立装配所选行情前缀，分别计量主循环、收尾复演、编码和独立复核。原件与计时范围见[回测执行与恢复契约](../../docs/rust-backtest-replay.md#验证和计量)。定向单元测试包含[同会话连续交易与闭合周期](src/tests/finite_cash_cycles.rs)，执行仓库全量单元测试时无需再运行定向组。
 
-在仓库根目录可按验证范围选择以下入口。
+在仓库根目录可按验证范围选择以下入口。`--package onlyalpha-runtime` 覆盖本库单测和全部功能测试。只验证一个目标时，可用 `--test` 指定 `memory_session`、`memory_perpetual` 或 `perpetual_economics` 等目标。
 
 ```sh
 python3 scripts/unit_tests.py
 python3 scripts/unit_tests.py --trading-golden runtime
-cargo test -p onlyalpha-runtime --test memory_session --test memory_perpetual --test perpetual_economics
+python3 scripts/unit_tests.py --package onlyalpha-runtime --test memory_session
 cargo doc -p onlyalpha-runtime --no-deps
 ```
 

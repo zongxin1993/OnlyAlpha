@@ -70,7 +70,7 @@ checkpoint6 计算冻结资金时只遍历活动预留。[预留处理](src/rese
 
 当前没有独立 Cargo 示例目标；可从公开入口和所属测试查看调用方式。
 
-有限现金的切段、延伸、预留跨页查回、技术预算及错误引用见[检查点单测](src/tests/checkpoint6.rs)。不同配置下的未决资金和终态明细见[预留快照单测](src/tests/extension_tests.rs)。实际成交与估值关联见[账户现金流单测](src/tests/cash_flow_performance.rs)。仓库单元测试入口为 `python3 scripts/unit_tests.py`。
+有限现金的切段、延伸、预留跨页查回、技术预算及错误引用见[检查点单测](src/tests/checkpoint6.rs)。不同配置下的未决资金和终态明细见[预留快照单测](src/tests/extension_tests.rs)。实际成交与估值关联见[账户现金流单测](src/tests/cash_flow_performance.rs)。运行 `python3 scripts/unit_tests.py --package onlyalpha-account` 可同时验证本库单测和 `tests/` 下的检查点字典、生命周期、绩效与估值功能测试。
 
 在仓库根目录执行：
 
