@@ -35,6 +35,10 @@ def check_cargo_build_selection():
                     [test, dict(binary, executable="/tmp/other")], [test, binary, binary]):
         reject("回测示例", replay_artifacts, records, package, debug)
     with TemporaryDirectory() as empty, patch.dict(os.environ, {}, clear=True):
+        # 即使环境变量为空，直接继承额外的文件描述符也必须在读取配置前拒绝。
+        with open(os.devnull, "rb") as extra:
+            os.set_inheritable(extra.fileno(), True)
+            reject("额外继承描述符", run_backtest_example)
         reject("ONLYALPHA_BACKTEST_INPUT_DIR", run_backtest_example)
         os.environ.update(ONLYALPHA_BACKTEST_INPUT_DIR=empty, ONLYALPHA_WASM_CORE_DIR=empty,
                           ONLYALPHA_BACKTEST_RULES_SHA256="0" * 64, ONLYALPHA_BACKTEST_MARKET_SHA256="bad")

@@ -11,7 +11,36 @@ permissions:
     contents: read
 
 jobs:
+    scope:
+        name: 判断是否仅改动文档
+        runs-on: ubuntu-latest
+        outputs:
+            docs_only: ${{ steps.changes.outputs.docs_only }}
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  fetch-depth: 0
+                  sparse-checkout: .github
+                  persist-credentials: false
+            - id: changes
+              env:
+                  BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+              shell: bash
+              run: |
+                  # 核对整次推送或 PR 合并结果。手动触发、基线缺失或无法比较时保留完整回归。
+                  # 文件名符合文档约定时，仍要排除符号链接、子模块和可执行文件。
+                  if [ -n "$BASE" ] && git diff --quiet --no-renames "$BASE" HEAD -- . \
+                      ':(exclude,glob)docs/**/*.md' ':(exclude,glob)**/README.md' \
+                      ':(exclude,glob)crates/*/BENCHMARK.md' ':(exclude)AGENTS.md' ':(exclude)CONTEXT.md' &&
+                      git diff --raw --no-renames "$BASE" HEAD |
+                      awk '$1 !~ /^:(100644|000000)$/ || $2 !~ /^(100644|000000)$/ { exit 1 }'
+                  then
+                      echo "docs_only=true" >> "$GITHUB_OUTPUT"
+                  fi
+
     unit-tests:
+        needs: scope
+        if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
         timeout-minutes: 20
         steps:
@@ -27,6 +56,8 @@ jobs:
 
     offline-tests:
         name: ${{ matrix.suite }} 离线测试
+        needs: scope
+        if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
         strategy:
             fail-fast: false
@@ -40,14 +71,32 @@ jobs:
               env:
                   ENTRY: scripts/${{ matrix.suite }}_tests.py
                   CARGO_NET_OFFLINE: "true"
-              run: python3 "$ENTRY"
+              shell: python
+              run: |
+                  import os
+                  import subprocess
+                  import sys
+
+                  # 只继承标准流。信号终止按 shell 约定报告 128 加信号编号。
+                  status = subprocess.call([sys.executable, os.environ["ENTRY"]], close_fds=True)
+                  sys.exit(status if status >= 0 else 128 - status)
 
     offline-regressions:
         name: 测试调度与隔离回归
+        needs: scope
+        if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v6
-            - run: python3 scripts/issue_tests.py --area offline
+            - name: 离线回归
+              shell: python
+              run: |
+                  import subprocess
+                  import sys
+
+                  command = [sys.executable, "scripts/issue_tests.py", "--area", "offline"]
+                  status = subprocess.call(command, close_fds=True)
+                  sys.exit(status if status >= 0 else 128 - status)
 
     interface-readiness:
         name: 核对 ${{ matrix.protocol }} 未就绪报告
