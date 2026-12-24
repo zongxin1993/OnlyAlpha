@@ -509,7 +509,9 @@ mod tests {
         let original = construction(&"e".repeat(64), &"c".repeat(64));
         let manifest = &mut market["manifest"];
         manifest["definition_fingerprint"] = json!(digest(&manifest["definition"]));
-        manifest["dataset_schema_fingerprint"] = json!("2".repeat(64));
+        manifest["schema_version"] = json!(2);
+        manifest["dataset_schema"] = json!({"columns":["instrument","close"]});
+        manifest["dataset_schema_fingerprint"] = json!(digest(&manifest["dataset_schema"]));
         manifest["content_fingerprint"] = json!("3".repeat(64));
         manifest["construction_fingerprint"] = json!(original);
         let snapshot = digest(&json!({
@@ -524,6 +526,19 @@ mod tests {
         market["lineage"]["dataset_snapshot_fingerprint"] = json!(snapshot);
         let spec = json!({"dataset_snapshot_fingerprint":snapshot});
         verify_research_snapshot(&market, &spec).unwrap();
+        for key in ["definition", "dataset_schema"] {
+            let mut changed = market.clone();
+            changed["manifest"][key] = json!({});
+            assert!(matches!(
+                verify_research_snapshot(&changed, &spec),
+                Err(Error::Integrity)
+            ));
+            changed["manifest"].as_object_mut().unwrap().remove(key);
+            assert!(matches!(
+                verify_research_snapshot(&changed, &spec),
+                Err(Error::Integrity)
+            ));
+        }
 
         for (revision, seal) in [
             ("f".repeat(64), "c".repeat(64)),

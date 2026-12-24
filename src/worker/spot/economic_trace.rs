@@ -217,6 +217,7 @@ fn parameters(
 
 struct Trace<'a> {
     facts: &'a [Value],
+    rules_snapshot: &'a Value,
     result: &'a Value,
     points: &'a [Value],
     accounts: &'a [Value],
@@ -452,6 +453,12 @@ impl<'a> Trace<'a> {
             let accepted = admission["accepted"].as_bool().ok_or(Error::Corrupt)?;
             if !version_one(admission, if accepted { 9 } else { 4 })
                 || !version_one(market, 11)
+                || market["kind"] != "MODEL_RULE_DECISION"
+                || market["reference_policy"] != "MODEL_NEXT_OPEN"
+                || market["venue_acceptance_proven"] != false
+                || !self.rules_snapshot.is_object()
+                || market["rules_snapshot"] != *self.rules_snapshot
+                || (accepted && !admission["reason"].is_null())
                 || market["verdict"]
                     != if accepted {
                         "MODEL_ACCEPT"
@@ -728,6 +735,7 @@ pub(crate) fn from_records(
     let (opens, bars) = market(steps, curve.len())?;
     let mut trace = Trace {
         facts,
+        rules_snapshot: &binding["resolver"]["rules_snapshot"],
         result,
         points,
         accounts: rows(&result["account_equity_timeline"])?,

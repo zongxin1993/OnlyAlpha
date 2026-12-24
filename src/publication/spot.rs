@@ -84,6 +84,19 @@ pub(crate) fn check_probe(payload: &[u8], start: i64, trace: &str) -> Result<()>
         ("/0/schema_version", json!(2)),
         ("/0/body", json!({"status":"NO_PENDING","extra":true})),
         ("/10/body/admission/accepted", json!(false)),
+        (
+            "/10/body/admission/market_provenance/venue_acceptance_proven",
+            json!(true),
+        ),
+        ("/10/body/admission/market_provenance/kind", json!("VENUE")),
+        (
+            "/10/body/admission/market_provenance/reference_policy",
+            json!("OTHER"),
+        ),
+        (
+            "/10/body/admission/market_provenance/rules_snapshot",
+            json!({}),
+        ),
         ("/10/body/venue_facts", json!([])),
         ("/20/body/execution_price/value", json!("99.990000")),
         (

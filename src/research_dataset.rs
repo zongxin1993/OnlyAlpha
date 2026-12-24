@@ -270,14 +270,21 @@ pub(crate) fn verify_snapshot(manifest: &Value, expected: &Value) -> Result<()> 
         text(&evidence["seal"]["seal_id"])?,
     )?;
     let rows = usize::try_from(integer(&manifest["row_count"])?).map_err(|_| Error::Corrupt)?;
+    let definition = fingerprint(&manifest["definition"])?;
+    let dataset_schema = fingerprint(&manifest["dataset_schema"])?;
     let snapshot = snapshot_fingerprint(
-        digest_text(&manifest["definition_fingerprint"])?,
-        digest_text(&manifest["dataset_schema_fingerprint"])?,
+        &definition,
+        &dataset_schema,
         digest_text(&manifest["content_fingerprint"])?,
         rows,
         &construction,
     )?;
-    if manifest["construction_fingerprint"] != construction
+    if manifest["schema_version"] != 2
+        || !manifest["definition"].is_object()
+        || !manifest["dataset_schema"].is_object()
+        || manifest["definition_fingerprint"] != definition
+        || manifest["dataset_schema_fingerprint"] != dataset_schema
+        || manifest["construction_fingerprint"] != construction
         || manifest["snapshot_fingerprint"] != snapshot
         || *expected != snapshot
     {
