@@ -6,7 +6,10 @@ use super::{
 use bigdecimal::{RoundingMode, Signed, ToPrimitive, Zero};
 use onlyalpha_operators::algebra::{MAX_CELLS, MAX_INPUT_DIGITS, MAX_INPUT_SCALE, MAX_WINDOW_WORK};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, f64::consts::SQRT_2};
+use std::{
+    collections::BTreeMap,
+    f64::consts::{EULER_GAMMA, SQRT_2},
+};
 
 const INFERENCE_VERSION: &str = "onlyalpha.research.mean-inference.v1";
 const BOOTSTRAP_DOMAIN: &[u8] = b"onlyalpha.research.moving-block-index.v1\0";
@@ -765,12 +768,11 @@ fn expected_maximum_sharpe(
     variance: &Decimal,
     effective_trials: &Decimal,
 ) -> Result<Decimal, Error> {
-    const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
     let q = 1.0 / to_float(effective_trials)?;
     let ordinary_maximum = normal_quantile_from_survival(q).ok_or_else(numeric_failure)?;
     let euler_maximum =
         normal_quantile_from_survival(q / std::f64::consts::E).ok_or_else(numeric_failure)?;
-    let maximum = (1.0 - EULER_MASCHERONI) * ordinary_maximum + EULER_MASCHERONI * euler_maximum;
+    let maximum = (1.0 - EULER_GAMMA) * ordinary_maximum + EULER_GAMMA * euler_maximum;
     Ok(sqrt(variance)? * from_float(maximum)?)
 }
 

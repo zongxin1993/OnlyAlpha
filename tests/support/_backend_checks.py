@@ -629,6 +629,8 @@ REQUIRED_BINANCE_CASES = {
 
 def test_command(*targets: str) -> list[str]:
     command = ["cargo", "test", "--locked", "-p", "onlyalpha"]
+    if {"storage", "preflight"}.intersection(targets):
+        command.extend(("--features", "backend-test"))
     for target in targets:
         command.extend(("--test", target))
     return command
@@ -2635,7 +2637,7 @@ def local_backend_selection(name, found, case):
 
 def build_settings(name, *, local=False):
     selectors = {"lib": ["--lib"], "bin": ["--bin", "OnlyAlpha"]}
-    command = [*test_command(), *selectors.get(name, ["--test", name])]
+    command = [*test_command(), *selectors[name]] if name in selectors else test_command(name)
     if local:
         command.extend(("--offline", *TEST_PROFILE))
     return ([*command, "--no-run", "--message-format=json-render-diagnostics"], clean_environment())
@@ -8041,7 +8043,7 @@ class CargoBootstrap:
         if self.backend != "linux_raw" or self.features != ("std", "process", "fs", "event"):
             raise ValueError("引导特性或后端漂移")
         if (tuple((k, v) for k, v, _ in self.crates) !=
-                (("rustix", "1.1.5"), ("bitflags", "2.13.2"), ("linux-raw-sys", "0.12.1"))
+                (("rustix", "1.1.6"), ("bitflags", "2.13.2"), ("linux-raw-sys", "0.12.1"))
                 or any(not re.fullmatch("[a-f0-9]{64}", sha) for _, _, sha in self.crates)):
             raise ValueError("引导依赖与候选闭包不符")
         if self.flags != ("--edition=2024", "--forbid", "unsafe_code", "--extern", "rustix=deps/librustix.rlib",
@@ -9893,7 +9895,8 @@ class LinuxBuild:
         name = "backtest-input-evidence"
         package = "onlyalpha-data-source-binance"
         messages = self.capture(["cargo", "test", "--locked", "-p", package, "--test", name,
-                                 "--no-run", "--message-format=json-render-diagnostics"]).decode()
+                                 "--features", "day-evidence-test", "--no-run",
+                                 "--message-format=json-render-diagnostics"]).decode()
         records = cargo_executables(messages)
         if len(records) != 1:
             raise ValueError("Binance 输入测试目标不唯一")

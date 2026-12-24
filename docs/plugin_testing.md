@@ -29,7 +29,7 @@ python3 scripts/plug_tests.py --package onlyalpha-market-crypto --case snapshot_
 
 按默认范围运行时，入口列出未选目标及原因。通过 `ONLYALPHA_WASM_CORE_DIR` 提供本次构建的 core Wasm 目录后，所选插件的 `wasm_artifacts` 也会运行，结果计入功能测试。该目标反复编译、装载组件，单独用 Cargo 的 `--release` 构建测试宿主。单测和常规功能目标使用默认测试配置。
 
-仅验证工件时使用 `--package <完整包名> --test wasm_artifacts`，未提供工件时会报错。`--lib` 始终只执行主包单测，无需工件。
+仅验证工件时使用 `--package <完整包名> --test wasm_artifacts`，未提供工件时会报错。脚本只为该目标启用 `wasm-test`，直接运行默认 Cargo 测试不会装载工件。`--lib` 始终只执行主包单测，无需工件。
 
 例如，[Binance 券商插件](../plugs/onlyalpha-broker-binance/README.md)使用以下命令构建两个组件。将 `ONLYALPHA_WASM_CORE_DIR` 指向对应的 release 目录，默认是 `target/wasm32-unknown-unknown/release`，再执行第二条命令。
 

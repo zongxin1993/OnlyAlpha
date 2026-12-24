@@ -9,6 +9,13 @@ build = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+wasm-test = []
+
+[[test]]
+name = "wasm_artifacts"
+required-features = ["wasm-test"]
+
 [lints]
 workspace = true
 

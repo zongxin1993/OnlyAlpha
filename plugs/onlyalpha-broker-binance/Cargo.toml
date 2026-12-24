@@ -9,6 +9,13 @@ build = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+wasm-test = []
+
+[[test]]
+name = "wasm_artifacts"
+required-features = ["wasm-test"]
+
 [lints]
 workspace = true
 
@@ -36,4 +43,4 @@ hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
 onlyalpha-runtime = { path = "../../crates/runtime" }
 onlyalpha-execution = { path = "../../crates/execution" }
 wit-component = { version = "=0.263.0", default-features = false }
-wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
+wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }

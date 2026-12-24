@@ -17,6 +17,14 @@
 
 按 [rust-toolchain.toml](../rust-toolchain.toml) 和 [Cargo.lock](../Cargo.lock) 构建。[库测试入口](../scripts/unit_tests.py)统一运行 `crates/` 下的库单元测试、`tests/` 功能测试和 Rust 文档测试，支持[按包、目标和用例选择](testing.md#库测试)。插件及产品验证按[测试规范](testing.md)选择，库测试不能代替这些证据。
 
+## 依赖补丁复核
+
+核对 [RustSec](https://rustsec.org/advisories/) 的受影响版本和修复区间，再按锁文件、目标和 feature 检查实际依赖链。用 `cargo tree --locked -p onlyalpha -e normal -i <包名>` 核对宿主的普通依赖，插件和 WASM 按实际包、目标分别检查。开发依赖、构建依赖与业务调用路径分别记录。例如 `ctutils` 还经 `digest`、`hmac` 和 `postgres-protocol` 进入 PostgreSQL 客户端，单查插件签名会漏掉这条路径。
+
+审查结论区分锁定版本命中公告、当前构建包含相关功能、产品实际路径可达、已观察到影响四种证据。公告评级沿用上游出处。仅有版本和依赖链时明确写出尚未在产品中复现，不据此声称攻击成功。使用受支持的安全补丁无需等待利用复现。
+
+保留直接依赖的精确版本和既有能力范围，同批更新必要的清单与锁文件。核对新增节点、来源和校验和、许可、工具链、功能开关及受影响的调用方。按[工程指南](../AGENTS.md#31-复用简化和选型)处理新增依赖和权限变更。补丁影响数值、原件、插件或恢复时，复验对应的固定预期、拒绝路径和实际工件。
+
 ## Engineering references and derived protections
 
 - [Official Rust 1.99.1 release](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/): upstream fixes include an x86-64 FFI Boolean

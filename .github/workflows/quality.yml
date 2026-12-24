@@ -17,7 +17,7 @@ jobs:
         outputs:
             docs_only: ${{ steps.changes.outputs.docs_only }}
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
               with:
                   fetch-depth: 0
                   sparse-checkout: .github
@@ -45,7 +45,7 @@ jobs:
         # 整个作业包含冷构建、长历史交易回归、文档测试和单独编译的完成诊断。
         timeout-minutes: 30
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 准备锁定的依赖
               run: cargo fetch --locked
             - name: 库单元测试、功能测试与文档测试
@@ -65,7 +65,7 @@ jobs:
             matrix:
                 suite: [backend, plug]
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 准备锁定的依赖
               run: cargo fetch --locked
             - name: 单元测试与常规功能测试
@@ -88,7 +88,7 @@ jobs:
         if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 离线回归
               shell: python
               run: |
@@ -111,7 +111,7 @@ jobs:
                     - protocol: MCP
                       entry: scripts/mcp_tests.py
         steps:
-            - uses: actions/checkout@v6
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 核对退出码及零用例报告
               env:
                   ENTRY: ${{ matrix.entry }}

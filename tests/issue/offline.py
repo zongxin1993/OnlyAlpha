@@ -156,7 +156,8 @@ def run_backtest_example() -> int:
     env = clean_environment()
     package = ROOT / "examples/backtest"
     command = ["cargo", "test", "--locked", "--offline", "-p", "onlyalpha-backtest-example",
-               "--test", "wasm_replay", *TEST_PROFILE, "--no-run", "--message-format=json-render-diagnostics"]
+               "--test", "wasm_replay", "--features", "wasm-test", *TEST_PROFILE,
+               "--no-run", "--message-format=json-render-diagnostics"]
     records = cargo_executables(subprocess.check_output(command, cwd=ROOT, env=env, text=True))
     debug = ROOT / env.get("CARGO_TARGET_DIR", "target") / "debug"
     program, binary = replay_artifacts(records, package, debug)

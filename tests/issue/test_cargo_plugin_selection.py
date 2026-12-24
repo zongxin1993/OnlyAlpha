@@ -104,6 +104,9 @@ def check_plugin_build(package, program):
         with patch("subprocess.check_output", return_value=stream) as cargo:
             result = build_targets(package, set(keys), {})
             command = cargo.call_args.args[0]
+            features = [command[i + 1] for i, arg in enumerate(command) if arg == "--features"]
+            if features != (["wasm-test"] if keys == ("wasm_artifacts",) else []):
+                raise ValueError("只有显式选择工件目标时才能启用 WASM 测试特性")
             if ("--release" in command) != (keys == ("wasm_artifacts",)):
                 raise ValueError("常规目标与 WASM 工件目标的构建方式不符")
             tests = [command[i + 1] for i, flag in enumerate(command) if flag == "--test"]

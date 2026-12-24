@@ -10,6 +10,15 @@ path = "src/lib.rs"
 [[test]]
 name = "backtest-input-evidence"
 path = "tests/backtest_input_evidence.rs"
+required-features = ["day-evidence-test"]
+[features]
+wasm-test = []
+day-evidence-test = []
+
+[[test]]
+name = "wasm_artifacts"
+required-features = ["wasm-test"]
+
 [lints]
 workspace = true
 [dependencies]
