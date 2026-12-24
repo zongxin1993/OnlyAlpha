@@ -37,8 +37,8 @@ pub(crate) struct ConfirmedUnpublished {
     pub(crate) state: String,
 }
 
-pub(crate) enum Observation {
-    Published(Published),
+pub(crate) enum Observation<T = Published> {
+    Published(T),
     Unpublished(ConfirmedUnpublished),
     Unresolved,
 }
@@ -202,7 +202,7 @@ pub(crate) fn manifest(
 }
 
 pub(crate) async fn read(
-    session: &mut AuthoritySession,
+    mut session: AuthoritySession,
     subject: &AuthenticatedSubject,
     kind: RunCommandKind,
     run: &CommandId,
@@ -210,22 +210,24 @@ pub(crate) async fn read(
     if !session.is_reader() {
         return Err(Error::Denied);
     }
-    session
+    let captured = session
         .snapshot(async |authority| {
             Scope::new(authority.semantic_store(), subject.id(), kind, run)
-                .read(authority.sql())
+                .capture(authority.sql())
                 .await
         })
-        .await
+        .await?;
+    drop(session);
+    captured.verify().await
 }
 
 /// 仅原写者可作未发布判断。先锁原行，发现发布则在同一事务完整重读。
-pub(crate) async fn observe(
+async fn observe(
     session: &mut AuthoritySession,
     subject: &AuthenticatedSubject,
     kind: RunCommandKind,
     run: &CommandId,
-) -> Result<Observation> {
+) -> Result<Observation<readback::Captured>> {
     let result = session
         .durable(async |authority| {
             match success::inspect(authority, subject.id(), kind, run).await? {
@@ -239,7 +241,7 @@ pub(crate) async fn observe(
                 None => {
                     let scope = Scope::new(authority.semantic_store(), subject.id(), kind, run);
                     let stored = authority
-                        .job_publisher(async |tx| scope.read(tx).await)
+                        .job_publisher(async |tx| scope.capture(tx).await)
                         .await?;
                     Ok(Observation::Published(stored))
                 }
@@ -266,7 +268,11 @@ pub(crate) async fn recover(
     };
     let observed = observe(&mut session, subject, kind, run).await?;
     session.release_writer().await?;
-    Ok(observed)
+    Ok(match observed {
+        Observation::Published(captured) => Observation::Published(captured.verify().await?),
+        Observation::Unpublished(fact) => Observation::Unpublished(fact),
+        Observation::Unresolved => Observation::Unresolved,
+    })
 }
 
 pub(crate) async fn publish(

@@ -20,6 +20,32 @@ struct Header {
     causal: Option<Vec<String>>,
 }
 
+/// 一次快照内已授权的原件，尚未通过正文复核。不能交付给调用方。
+pub(super) struct Captured {
+    run: CommandId,
+    head: Header,
+    members: Vec<Member>,
+    digests: Vec<String>,
+}
+
+impl Captured {
+    /// 验算只使用快照内的原件，不再访问数据库，也不占用控制会话或异步执行线程。
+    pub(super) async fn verify(self) -> Result<Published> {
+        tokio::task::spawn_blocking(move || {
+            self.head
+                .verify_members(&self.run, &self.members, &self.digests)?;
+            Ok(Published {
+                binding: self.head.binding,
+                members: self.members,
+                fingerprint: self.head.fingerprint,
+                attempt: self.head.winner.attempt,
+            })
+        })
+        .await
+        .map_err(|_| Error::Storage(StorageError::Unavailable))?
+    }
+}
+
 pub(super) fn joined(
     join: &Value,
     run: &CommandId,
@@ -434,7 +460,7 @@ impl<'a> Scope<'a> {
         Ok(())
     }
 
-    pub(super) async fn read(&self, tx: &Transaction<'_>) -> Result<Published> {
+    pub(super) async fn capture(&self, tx: &Transaction<'_>) -> Result<Captured> {
         let head = self.header(tx).await?;
         let plan = head.binding["result_plan"]["members"]
             .as_array()
@@ -453,12 +479,11 @@ impl<'a> Scope<'a> {
             });
             digests.push(row.try_get::<_, String>("content_fingerprint")?);
         }
-        head.verify_members(self.run, &members, &digests)?;
-        Ok(Published {
-            binding: head.binding,
+        Ok(Captured {
+            run: self.run.clone(),
+            head,
             members,
-            fingerprint: head.fingerprint,
-            attempt: head.winner.attempt,
+            digests,
         })
     }
 }
@@ -651,6 +676,25 @@ mod tests {
             check(binding, &mut prepared),
             Err(Error::Integrity)
         ));
+    }
+
+    #[tokio::test]
+    async fn captured_snapshot_requires_valid_originals_before_delivery() {
+        let original = || {
+            let (binding, prepared) = research_candidate(&"a".repeat(64));
+            Captured {
+                run: CommandId::parse(binding["scope"]["run_id"].as_str().unwrap()).unwrap(),
+                head: research_row(binding, &prepared),
+                members: prepared.members,
+                digests: prepared.inventory.digests,
+            }
+        };
+        let good = original();
+        let expected = good.head.fingerprint.clone();
+        assert_eq!(good.verify().await.unwrap().fingerprint, expected);
+        let mut bad = original();
+        bad.members[0].content.push(' ');
+        assert!(matches!(bad.verify().await, Err(Error::Integrity)));
     }
 
     #[test]
