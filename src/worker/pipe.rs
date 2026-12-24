@@ -9,7 +9,10 @@ mod spot;
 mod spot_frames;
 pub(super) use frame::{INPUT, encode, read_frame};
 use frame::{VERSION, invalid, write_frame};
-pub(super) use spot::{EconomicDigests, Transfer, TransferError};
+pub(super) use spot::{DOCUMENT, EconomicDigests, PARTS, Transfer, TransferError};
+pub(super) const RESEARCH_OUTPUT: usize = frame::OUTPUT;
+pub(super) const SPOT_HEADER: usize = spot_frames::META;
+pub(super) const SPOT_CHUNK: usize = spot_frames::CHUNK;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use spot::{check_probe_frames, check_probe_rejection};
 pub(super) use spot_frames::Members;
@@ -216,6 +219,61 @@ pub(super) fn child() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_completion_matches_the_original_protocol_across_chunk_boundaries() {
+        let request = sha256_hex(b"frozen");
+        for len in [
+            1,
+            SPOT_CHUNK - 1,
+            SPOT_CHUNK,
+            SPOT_CHUNK + 1,
+            2 * SPOT_CHUNK + 3,
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let mut expected = Vec::new();
+            spot_frames::write_success(
+                &mut expected,
+                &request,
+                false,
+                &Members::Single(data.clone()),
+            )
+            .unwrap();
+            let mut received = Vec::new();
+            spot::stream_completion(&mut received, &request, |out| {
+                for fragment in data.chunks(789) {
+                    out.write_all(fragment).unwrap();
+                }
+                Ok(len)
+            })
+            .unwrap();
+            assert!(received == expected, "分块结果不一致，长度 {len}");
+        }
+    }
+
+    #[test]
+    fn parent_reserves_each_block_before_extending_the_candidate() {
+        use spot_frames::{BlockWriter, Blocks};
+        let mut blocks = Blocks::default();
+        let mut remaining = SPOT_CHUNK;
+        let mut writer = BlockWriter {
+            blocks: &mut blocks,
+            reserve: |n| {
+                remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::OutOfMemory)?;
+                Ok(())
+            },
+        };
+        writer.write_all(&[1]).unwrap();
+        writer.write_all(&vec![2; SPOT_CHUNK - 1]).unwrap();
+        assert_eq!(
+            writer.write_all(&[3]).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        let body = Members::Spot(blocks);
+        assert_eq!(body.len(), SPOT_CHUNK);
+        assert_eq!(body.chunks().count(), 1);
+        assert_eq!(remaining, 0);
+    }
 
     #[test]
     fn completion_meter_rejects_empty_or_overflowing_payloads() {

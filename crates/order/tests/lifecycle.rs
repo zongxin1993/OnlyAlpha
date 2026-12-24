@@ -74,6 +74,50 @@ fn request_duplicates_require_full_payload_scope_and_cause() {
     assert_eq!(before, m.checkpoint().unwrap());
 }
 #[test]
+fn unsupported_trailing_orders_leave_no_recoverable_state() {
+    let mut owner = ready();
+    let before = owner.checkpoint().unwrap();
+    let mut valid = create();
+    valid["at"] = json!(3);
+    valid["request"]["request_id"]["value"] = json!("request-2");
+
+    // 一期只检验创建边界。枚举可解码，不能据此创建或恢复跟踪止损单。
+    let unsupported = "unsupported first-phase order type";
+    for (kind, reason) in [
+        ("TRAILING_STOP_MARKET", unsupported),
+        ("TRAILING_STOP_LIMIT", unsupported),
+        (
+            "LIMIT",
+            "stop orders are not implemented in the first Order phase",
+        ),
+    ] {
+        let mut candidate = valid.clone();
+        candidate["request"]["order_type"] = json!(kind);
+        if kind == "TRAILING_STOP_MARKET" {
+            candidate["request"]["price"] = Value::Null;
+        } else if kind == "LIMIT" {
+            candidate["request"]["stop_price"] = valid["request"]["price"].clone();
+        }
+        assert_eq!(owner.apply(&candidate).unwrap_err().0, reason, "{kind}");
+        assert_eq!(owner.checkpoint().unwrap(), before, "{kind}");
+    }
+
+    let (bytes, digest) = owner.checkpoint().unwrap();
+    let mut restored = Manager::new(config()).unwrap();
+    restored.restore(&bytes, &digest).unwrap();
+    assert_eq!(restored.checkpoint().unwrap(), before);
+    for manager in [&mut owner, &mut restored] {
+        assert_eq!(manager.snapshots().count(), 1);
+        let created = manager.apply(&valid).unwrap();
+        assert_eq!(created.result, ApplyResult::Applied);
+        assert_eq!(
+            created.snapshot.unwrap().order_id().value(),
+            "runtime-ORDER-000002"
+        );
+    }
+    assert_eq!(restored.checkpoint().unwrap(), owner.checkpoint().unwrap());
+}
+#[test]
 fn complete_lifecycle_pending_cancel_and_exact_partial_fills() {
     let mut m = ready();
     m.apply(&accept(1, 3)).unwrap();

@@ -128,3 +128,63 @@ fn snapshot_survives_updates_without_alias() {
     assert_eq!(old.version(&a).unwrap(), 1u32.into());
     assert!(std::sync::Arc::ptr_eq(&old.series()[0], &view.series()[0]));
 }
+
+#[test]
+fn evicted_bar_is_released_only_after_the_last_snapshot_drops() {
+    let mut s = state(1);
+    let k = kind(A, 1);
+    let old = apply(&mut s, &[bar(A, 1, 1)], &k, 1);
+    let retained = std::sync::Arc::downgrade(&old.history(&k, 1).unwrap()[0]);
+    let view = old
+        .restrict("c".parse().unwrap(), std::slice::from_ref(&k), &k)
+        .unwrap();
+
+    apply(&mut s, &[bar(A, 1, 2)], &k, 2);
+    drop(old);
+    assert_eq!(s.history(&k, 2).unwrap(), [bar(A, 1, 2)]);
+    assert_eq!(
+        view.require_latest_closed(&k).unwrap(),
+        bar(A, 1, 1).as_ref()
+    );
+    assert!(retained.upgrade().is_some());
+    drop(view);
+    assert!(retained.upgrade().is_none());
+    assert_eq!(s.version(&k), 2u32.into());
+}
+
+#[test]
+fn same_instrument_frequencies_keep_independent_history_and_freshness() {
+    let mut s = state(2);
+    let fast = kind(A, 1);
+    let slow = kind(A, 3);
+    let first = apply(&mut s, &[bar(A, 1, 3), bar(A, 3, 3)], &fast, 3);
+    apply(&mut s, &[bar(A, 1, 4)], &fast, 4);
+    let next = apply(&mut s, &[bar(A, 1, 5)], &fast, 5);
+    assert_eq!(
+        next.history(&fast, 3).unwrap(),
+        [bar(A, 1, 4), bar(A, 1, 5)]
+    );
+    assert_eq!(next.history(&slow, 3).unwrap(), [bar(A, 3, 3)]);
+    assert!(!next.was_updated(&slow).unwrap());
+    assert_eq!(
+        next.require_same_event_time(&slow),
+        Err(OnlyMarketDataStateError::Time)
+    );
+
+    let latest = apply(&mut s, &[bar(A, 3, 6)], &slow, 6);
+    assert_eq!(
+        latest.history(&slow, 3).unwrap(),
+        [bar(A, 3, 3), bar(A, 3, 6)]
+    );
+    assert_eq!(latest.version(&slow).unwrap(), 2u32.into());
+    assert_eq!(latest.version(&fast).unwrap(), 3u32.into());
+    assert_eq!(latest.updated_bar_types(), [slow.clone()]);
+    assert_eq!(
+        first.require_same_event_time(&slow).unwrap(),
+        bar(A, 3, 3).as_ref()
+    );
+    assert_eq!(
+        first.require_same_event_time(&fast).unwrap(),
+        bar(A, 1, 3).as_ref()
+    );
+}

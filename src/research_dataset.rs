@@ -24,8 +24,8 @@ use record::{
 };
 pub(crate) use store::DatasetStore;
 
-const LIMIT: usize = 128 * 1024 * 1024;
-const MAX_ROWS: usize = 8_192;
+pub(crate) const LIMIT: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_ROWS: usize = 8_192;
 const MINUTE_NS: i64 = 60_000_000_000;
 
 type Result<T> = std::result::Result<T, DatasetError>;

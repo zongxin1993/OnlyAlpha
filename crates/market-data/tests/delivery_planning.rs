@@ -193,6 +193,44 @@ fn same_timestamp_can_plan_different_clusters_in_separate_input_batches() {
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0].cluster_id().value(), "three");
 }
+
+#[test]
+fn partial_unsubscribe_preserves_the_survivor_and_resets_only_the_rejoined_cursor() {
+    let mut d = delivery();
+    let slow = subscription("three", 3, OnlyBarFreshness::LatestClosed);
+    d.register("slow".parse().unwrap(), slow.clone()).unwrap();
+    d.register(
+        "fast".parse().unwrap(),
+        subscription("one", 1, OnlyBarFreshness::LatestClosed),
+    )
+    .unwrap();
+    let mut s = state(2);
+    let minute = apply(&mut s, &[bar(A, 1, 3)], &kind(A, 1), 3);
+    let three = apply(&mut s, &[bar(A, 3, 3)], &kind(A, 3), 3);
+    assert_eq!(d.route(&minute).unwrap().len(), 1);
+    let original = d.route(&three).unwrap();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].subscription_id().value(), "three");
+
+    d.unregister(&"slow".parse().unwrap()).unwrap();
+    assert!(d.route(&three).unwrap().is_empty());
+    assert_eq!(d.route(&minute), Err(OnlyDeliveryError::Sequence));
+    let next = apply(&mut s, &[bar(A, 1, 4)], &kind(A, 1), 4);
+    let survivor = d.route(&next).unwrap();
+    assert_eq!(survivor.len(), 1);
+    assert_eq!(survivor[0].subscription_id().value(), "one");
+
+    d.register("slow".parse().unwrap(), slow).unwrap();
+    assert_eq!(d.route(&three).unwrap(), original);
+    assert_eq!(d.route(&three), Err(OnlyDeliveryError::Sequence));
+    assert_eq!(d.route(&next), Err(OnlyDeliveryError::Sequence));
+    let both = apply(&mut s, &[bar(A, 1, 6), bar(A, 3, 6)], &kind(A, 1), 6);
+    let plans = d.route(&both).unwrap();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].subscription_id().value(), "one");
+    assert_eq!(plans[1].subscription_id().value(), "three");
+}
+
 #[test]
 fn late_duplicate_does_not_consume_earlier_fresh_registration() {
     let mut d = delivery();

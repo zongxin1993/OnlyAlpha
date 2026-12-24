@@ -66,6 +66,29 @@ def run_offline() -> int:
     return 0
 
 
+def run_cache(targets) -> int:
+    """复用具名测试的完整发现、忽略检查和逐例结果核对。"""
+    from support import _backend_checks as backend
+    from support.libraries import TEST_PROFILE, check_local_inputs, clean_environment, run_named_cargo_tests
+
+    check_local_inputs(required=True)
+    env = clean_environment()
+    for (package, target), names in targets.items():
+        flags = ["--test", target] if target else ["--lib"]
+        command = ["cargo", "test", "--locked", "--offline", "-p", package, *flags, *TEST_PROFILE]
+        print("缓存回归", package, *flags, f"{len(names)} 项", flush=True)
+        if package == "onlyalpha":
+            if target:
+                raise ValueError("缓存专项仅允许根包库单测")
+            status = backend.run_backend_tests("lib", None, lib_cases=names)
+        else:
+            status = run_named_cargo_tests(command, names, "--exact", *sorted(names), env=env)
+        if status:
+            return status
+    print("缓存与状态回归通过", sum(map(len, targets.values())), "项")
+    return 0
+
+
 def replay_artifacts(records, package, debug):
     import re
     from pathlib import Path

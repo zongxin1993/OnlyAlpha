@@ -147,6 +147,61 @@ fn catalogs_resolve_one_effective_version_and_pnl_uses_contract_semantics() {
     .unwrap();
     assert_eq!(pnl.amount().to_string(), "-5.00");
 }
+
+#[test]
+fn historical_perpetual_resolves_only_within_its_effective_interval() {
+    use onlyalpha_domain::catalog::OnlyInstrumentCatalog;
+
+    let start = "2025-01-01T00:00:00Z".parse().unwrap();
+    let end = "2025-02-01T00:00:00Z".parse().unwrap();
+    let mut fields = spec().input();
+    fields.asset_class = OnlyAssetClass::Cryptocurrency;
+    fields.base_currency = Some(OnlyCurrency::new("SYN", 8, OnlyCurrencyType::Crypto).unwrap());
+    fields.instrument_type = OnlyInstrumentType::CryptoPerpetual;
+    fields.market_type = OnlyMarketType::Derivative;
+    fields.margin_currency = Some(fields.quote_currency.clone());
+    fields.effective_from = Some(start);
+    fields.effective_to = Some(end);
+    let historical = OnlyInstrument::new(
+        OnlyInstrumentSpecification::new(fields).unwrap(),
+        OnlyInstrumentKind::CryptoPerpetual(OnlyContractType::Linear),
+    )
+    .unwrap();
+
+    // 同名现货仍有效，不能替代另一场所已失效的合约。
+    let mut spot = spec().input();
+    spot.instrument_id = "A.Y".parse().unwrap();
+    spot.asset_class = OnlyAssetClass::Cryptocurrency;
+    spot.instrument_type = OnlyInstrumentType::CryptoSpot;
+    spot.base_currency = historical.specification().base_currency().clone();
+    let active = OnlyInstrument::new(
+        OnlyInstrumentSpecification::new(spot).unwrap(),
+        OnlyInstrumentKind::CryptoSpot,
+    )
+    .unwrap();
+    let catalog = OnlyInstrumentCatalog::new(vec![active.clone(), historical.clone()]).unwrap();
+    let id = historical.specification().instrument_id();
+    assert_eq!(
+        catalog
+            .resolve(active.specification().instrument_id(), end)
+            .unwrap(),
+        &active
+    );
+    assert!(catalog.resolve(id, end).is_err());
+    assert!(
+        catalog
+            .resolve(id, "2024-12-31T23:59:59Z".parse().unwrap())
+            .is_err()
+    );
+    assert_eq!(catalog.resolve(id, start).unwrap(), &historical);
+    assert_eq!(
+        catalog
+            .resolve(id, "2025-01-31T23:59:59Z".parse().unwrap())
+            .unwrap(),
+        &historical
+    );
+}
+
 #[test]
 fn independent_records_cover_every_builtin_instrument_variant() {
     for line in include_str!("../../../test-data/domain/instrument-records-v2.jsonl").lines() {

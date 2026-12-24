@@ -1,4 +1,4 @@
-//! 受控整笔成交。时间为递增的模拟纳秒，价格 10 买、11 卖，每笔 2 单位。
+//! 受控整笔成交。时间为递增的模拟纳秒，默认价格 10 买、11 卖，每笔 2 单位。
 use crate::{Manager, Status, digest, model::hash};
 use serde_json::{Value, json};
 
@@ -146,6 +146,57 @@ fn checkpoint2_keeps_exact_bytes_and_rejects_resealed_closed_history() {
         "POSITION_CHECKPOINT_STATE"
     );
     assert_eq!(cold.checkpoint().unwrap(), owner.checkpoint().unwrap());
+}
+
+#[test]
+fn reopening_after_restore_preserves_each_closed_cycle_and_its_pnl() {
+    let mut owner = Manager::new_finite_cash(config()).unwrap();
+    let scopes = [
+        json!(["ACCOUNT", "r", "a", INSTRUMENT]),
+        json!(["CLUSTER", "r", "a", INSTRUMENT, "c"]),
+    ];
+    let books = |manager: &Manager| {
+        [
+            manager.account(INSTRUMENT).unwrap(),
+            manager.cluster("c", INSTRUMENT).unwrap(),
+        ]
+    };
+    let mut history = Vec::new();
+    // 各周期买入成本均为 20，卖出收入分别为 22 和 16，费用单列。
+    for (cycle, price, fee, pnl, fees) in [
+        (1, "11.00", "0.01", "2", "0.02"),
+        (2, "8.00", "0.03", "-4", "0.04"),
+    ] {
+        let end = 3 * cycle;
+        apply(&mut owner, &trade(end - 2, "BUY"));
+        apply(&mut owner, &reserve(end - 1));
+        let mut sell = trade(end, "SELL");
+        sell["payload"]["price"] = json!(price);
+        sell["payload"]["fee"] = json!(fee);
+        apply(&mut owner, &sell);
+        for (scope, book) in scopes.iter().zip(books(&owner)) {
+            assert_eq!(book["id"], format!("POS-{}", hash(&json!([scope, cycle]))));
+            assert_eq!(book["status"], "CLOSED");
+            assert_eq!(book["cycle"], cycle);
+            assert_eq!(book["realized_pnl"], pnl);
+            assert_eq!(book["fees"], fees);
+            history.push(json!({"owner":scope, "snapshot":book}));
+        }
+    }
+
+    let (bytes, fingerprint) = owner.checkpoint().unwrap();
+    let mut restored = Manager::new_finite_cash(config()).unwrap();
+    restored.restore(&bytes, &fingerprint).unwrap();
+    apply(&mut restored, &trade(7, "BUY"));
+    assert_eq!(restored.state()["history"], json!(history));
+    for (scope, book) in scopes.iter().zip(books(&restored)) {
+        assert_eq!(book["id"], format!("POS-{}", hash(&json!([scope, 3]))));
+        assert_eq!(book["cycle"], 3);
+        assert_eq!(book["status"], "OPEN");
+        assert_eq!(book["cost"], "20");
+        assert_eq!(book["realized_pnl"], "0");
+        assert_eq!(book["fees"], "0.01");
+    }
 }
 
 #[test]
