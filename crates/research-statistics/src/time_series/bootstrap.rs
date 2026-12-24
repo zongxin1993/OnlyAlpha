@@ -99,7 +99,7 @@ fn ranks(groups: &[usize], indices: &[usize]) -> Vec<i64> {
 }
 
 /// 每行的五个整数贡献只依赖原始配对。抽样不变的是数值，变化的是取用次数和秩。
-struct Series {
+pub(super) struct Series {
     moments: Vec<[BigInt; 5]>,
     x_groups: Vec<usize>,
     y_groups: Vec<usize>,
@@ -180,13 +180,22 @@ fn percentile(mut values: Vec<i64>, planned: usize, lower: usize) -> Interval {
     }
 }
 
-pub(super) fn estimates(plan: &Plan, data: &Sample) -> Result<[Estimate; 2], Error> {
+fn tail(plan: &Plan) -> (usize, usize) {
+    (
+        10_000 - usize::from(plan.confidence_bps),
+        20_000 * plan.family.len(),
+    )
+}
+
+/// 仅用原配对确定点估计和抽样资格。读回时止于此处。
+pub(super) fn original(
+    plan: &Plan,
+    data: &Sample,
+) -> Result<(Series, [Point; 2], Option<Interval>), Error> {
     let count = data.pairs.len();
     let series = Series::new(&data.pairs);
     let points = series.points(&(0..count).collect::<Vec<_>>())?;
-    let numerator = 10_000 - usize::from(plan.confidence_bps);
-    let denominator = 20_000 * plan.family.len();
-    let r = plan.replicates;
+    let (numerator, denominator) = tail(plan);
     let blocked = if !matches!(points[0], Point::EstimateQ12(_)) {
         Some(Interval::PointUnavailable)
     } else if data.interior_gap.is_some() {
@@ -195,15 +204,23 @@ pub(super) fn estimates(plan: &Plan, data: &Sample) -> Result<[Estimate; 2], Err
         Some(Interval::InsufficientPairs)
     } else if count / 10 < plan.expected_block_length {
         Some(Interval::InsufficientBlocks)
-    } else if r * numerator < 20 * denominator {
+    } else if plan.replicates * numerator < 20 * denominator {
         Some(Interval::TailResolution)
     } else {
         None
     };
+    Ok((series, points, blocked))
+}
+
+pub(super) fn estimates(plan: &Plan, data: &Sample) -> Result<[Estimate; 2], Error> {
+    let (series, points, blocked) = original(plan, data)?;
     if let Some(interval) = blocked {
         return Ok(points.map(|point| Estimate { point, interval }));
     }
 
+    let count = data.pairs.len();
+    let (numerator, denominator) = tail(plan);
+    let r = plan.replicates;
     let lower = ((r + 1) * numerator / denominator).max(1);
     let mut values = [Vec::with_capacity(r), Vec::with_capacity(r)];
     for replicate in 0..r {

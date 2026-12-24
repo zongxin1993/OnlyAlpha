@@ -9,6 +9,96 @@ use preparation::{Identity, Material, response, transition};
 mod cancel;
 pub(super) use cancel::{drain, verify_cancel};
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ready() -> (Value, Value) {
+        let generation = "a".repeat(64);
+        let future = "2a389e21-7332-479a-816e-3d193958101f";
+        let run = backtest_run_id(&CommandId::parse(future).unwrap());
+        let source = json!({
+            "kind":"RECORDED_REVISION", "instrument_id":"BTCUSDT.BINANCE",
+            "bar_semantic":onlyalpha_domain::market::OnlyBarSemantic::fixed_duration(1.into(), None)
+                .unwrap().to_record(),
+            "market_data_revision_fingerprint":"b".repeat(64),
+            "start_ns":0, "end_ns":240_000_000_000_i64
+        });
+        let accepted = json!({
+            "input":{"schema_version":3, "backtest_command_id":future,
+                "expected_active_generation":generation,"source":source},
+            "owner":"analyst","semantic_store_id":"c73415d7-0b61-477c-8347-9a40cc3bdaa8",
+            "command_id":"65fa9389-8e87-44fb-9b02-808b75b50e76","runtime_work_id":run
+        });
+        let outputs = json!({
+            "source":source, "preparation_fingerprint":"1".repeat(64),
+            "runtime_work_binding":{"work_id":run,"actor":"analyst","reason":"backtest",
+                "generation_fingerprint":generation},
+            "strategy_fingerprint":"2".repeat(64),"validation_fingerprint":"3".repeat(64),
+            "freeze_record_fingerprint":"4".repeat(64),"producer":{"input_fingerprint":"5".repeat(64)},
+            "grant_preparation_command_id":"d8fc5160-ede3-4771-b20c-821c289c286a",
+            "qualification_command_id":"2a4d00a8-1232-4421-bbdb-4a03b4763b50",
+            "qualification_decision_fingerprint":"6".repeat(64),"promotion_fingerprint":"7".repeat(64)
+        });
+        (accepted, outputs)
+    }
+
+    #[test]
+    fn confirmation_freezes_the_sample_axis_and_defers_only_execution_counts() {
+        let (accepted, outputs) = ready();
+        let frozen = Reservation::new(&accepted, &outputs).unwrap();
+        let plan = &frozen.binding["result_plan"];
+        assert_eq!(plan["kind"], "BACKTEST");
+        let members = plan["members"].as_array().unwrap();
+        assert_eq!(members.len(), 4);
+        for (member, role) in members.iter().zip([
+            "CAUSAL_EVIDENCE",
+            "CLOSE_CURVE",
+            "ECONOMIC_RESULT",
+            "EXECUTION_FACTS",
+        ]) {
+            assert_eq!(member["kind"], role);
+            assert_eq!(member["key"], role.to_ascii_lowercase());
+            pin(&member["schema"]).unwrap();
+        }
+        for root in [&members[0], &members[2]] {
+            assert_eq!(root["rows"], 1);
+            assert_eq!(root.get("axis"), Some(&Value::Null));
+            assert!(root.get("axis_rule").is_none());
+        }
+        assert_eq!(members[1]["rows"], 4);
+        // 四个半开分钟区间，按收盘点的十进制字符串对独立计算。
+        assert_eq!(
+            members[1]["axis"],
+            "87c00489a34e1584ef6bfd2b13ccab2955bdd4696bd3ba203d70b1ce9b5799cc"
+        );
+        assert_eq!(members[3].get("rows"), Some(&Value::Null));
+        assert_eq!(members[3].get("axis"), Some(&Value::Null));
+        assert_eq!(
+            members[3]["axis_rule"],
+            "2f3c823df0817d0786bbeb9eb3e939f712432c00c1d23f2cd0a5915cb2d9b5ef"
+        );
+        let mut missing_plan = frozen.binding.clone();
+        missing_plan.as_object_mut().unwrap().remove("result_plan");
+        assert_ne!(
+            digest(&missing_plan).unwrap(),
+            frozen.confirmation["binding_fingerprint"]
+        );
+    }
+
+    #[test]
+    fn confirmation_refuses_a_changed_or_incomplete_sample_window() {
+        let (mut accepted, mut outputs) = ready();
+        outputs["source"]["end_ns"] = json!(180_000_000_000_i64);
+        assert!(Reservation::new(&accepted, &outputs).is_err());
+        for end in [0, 240_000_000_001_i64, 86_460_000_000_000_i64, i64::MAX] {
+            outputs["source"]["end_ns"] = json!(end);
+            accepted["input"]["source"] = outputs["source"].clone();
+            assert!(Reservation::new(&accepted, &outputs).is_err());
+        }
+    }
+}
+
 struct Reservation {
     fingerprint: String,
     specification: Value,
@@ -59,12 +149,14 @@ impl Reservation {
             "qualification_decision_fingerprint":pin(&o["qualification_decision_fingerprint"])?,
             "promotion_fingerprint":pin(&o["promotion_fingerprint"])?});
         let resolution = digest(&admission)?;
+        preparation::check_selection(&a["input"], &o["source"])?;
+        let plan = crate::admission::backtest_result_plan(&o["source"])?;
         let binding = json!({"schema_version":1,"contract":"ONLYALPHA_FROZEN_BACKTEST_V1","kind":"BACKTEST",
             "scope":{"namespace":ns,"owner":owner,"run_id":run},"command_id":future.as_str(),
             "preparation_command_id":preparation.as_str(),"preparation_fingerprint":ready,
             "specification_fingerprint":spec,"admission_fingerprint":resolution,
             "runtime_generation":generation,"runtime_work_binding":binding,
-            "input_fingerprint":specification["input_fingerprint"]});
+            "input_fingerprint":specification["input_fingerprint"],"result_plan":plan});
         let (bytes, binding_fp) = canonical(&binding)?;
         if bytes.len() > BINDING_LIMIT {
             return Err(Error::Invalid);
@@ -297,9 +389,13 @@ impl AdmissionService {
                     ensure(row.accepted == original.accepted && row.outputs == original.outputs)?;
                     if crate::runtime_generation::diagnostic::ENABLED {
                         crate::storage::attempt::check_pending(
-                            a, generation,
-                            crate::runtime_generation::diagnostic::QueueCheck::Enqueue { command: &id.future },
-                        ).await?;
+                            a,
+                            generation,
+                            crate::runtime_generation::diagnostic::QueueCheck::Enqueue {
+                                command: &id.future,
+                            },
+                        )
+                        .await?;
                     }
                     let validation = manual::verify_ready(a.sql(), &row, &policy(ns)?).await?;
                     ensure(validation["material"] == material.evidence)?;
@@ -385,6 +481,10 @@ impl AdmissionService {
         let verified = spot::validate(&material.input, material.objects.clone(), image)?;
         ensure(verified == record["result"])?;
         Ok(Execution {
+            publication: Some(crate::publication::Inputs {
+                binding: Reservation::new(&row.accepted, &row.outputs)?.binding,
+                axis: Value::Null,
+            }),
             input: material.input,
             objects: Some(material.objects),
             binding: candidate.binding_fingerprint.clone(),

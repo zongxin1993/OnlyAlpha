@@ -12,7 +12,7 @@ async fn storage_backtest_executes_original_sources_consistently() {
 
     let _stage = Stage::start("verify");
     let started = Instant::now();
-    // 五路共用一个窗口。为子进程和原租约各留 120 秒，准备与收尾各留 30 秒。
+    // 五路共用一个窗口。为计算、发布和独立读回预留时间，首次确认前仍核对剩余预算。
     let remaining = |elapsed| Duration::from_secs(1080).saturating_sub(elapsed);
     let can_confirm = |elapsed| remaining(elapsed) > Duration::from_secs(270);
     let can_prepare = |elapsed| remaining(elapsed) > Duration::from_secs(300);
@@ -64,7 +64,7 @@ async fn storage_backtest_executes_original_sources_consistently() {
                 "来源或预约身份重复"
             );
         }
-        // READY 可能耗时，首次入队前重查。入队后必须完成取消、查回及重放。
+        // READY 可能耗时，首次入队前重查。入队后核对发布、独立读回和原命令重放。
         assert!(
             can_confirm(started.elapsed()),
             "{key} 剩余窗口不足，停止确认入队"

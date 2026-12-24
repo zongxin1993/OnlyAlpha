@@ -231,22 +231,30 @@ pub(super) fn check_selection(input: &Value, source: &Value) -> Result<()> {
             expected[field] = source[field].clone();
         }
     }
+    if *source != expected {
+        return Err(Error::Invalid);
+    }
+    sample_window(source).map(|_| ())
+}
+
+pub(super) const MINUTE_NS: i64 = 60_000_000_000;
+
+pub(super) fn sample_window(source: &Value) -> Result<(i64, i64)> {
     let start = source["start_ns"].as_i64().ok_or(Error::Invalid)?;
     let end = source["end_ns"].as_i64().ok_or(Error::Invalid)?;
-    let minute = 60_000_000_000i64;
     let semantic = onlyalpha_domain::market::OnlyBarSemantic::fixed_duration(1.into(), None)
         .map_err(|_| Error::Invalid)?;
     pin(&source["market_data_revision_fingerprint"])?;
-    if *source != expected
+    if source["kind"] != "RECORDED_REVISION"
         || source["instrument_id"] != "BTCUSDT.BINANCE"
         || source["bar_semantic"] != semantic.to_record()
-        || start.rem_euclid(minute) != 0
-        || end.rem_euclid(minute) != 0
-        || !matches!(end.checked_sub(start),Some(n) if n>0 && n<=1440*minute)
+        || start.rem_euclid(MINUTE_NS) != 0
+        || end.rem_euclid(MINUTE_NS) != 0
+        || !matches!(end.checked_sub(start),Some(n) if n>0 && n<=1440*MINUTE_NS)
     {
         return Err(Error::Invalid);
     }
-    Ok(())
+    Ok((start, end))
 }
 
 pub(super) struct Material {
@@ -432,7 +440,13 @@ impl AdmissionService {
         if future == preparation {
             return Err(Error::Invalid);
         }
-        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),KIND,preparation.as_str(),&future)?;
+        crate::runtime_generation::diagnostic::request(
+            self.settings.semantic_store(),
+            subject.id(),
+            KIND,
+            preparation.as_str(),
+            &future,
+        )?;
         let id = Identity {
             subject,
             preparation,

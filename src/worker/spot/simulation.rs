@@ -23,7 +23,7 @@ use onlyalpha_wasm_host::{
     spot_market::{SpotMarket, SpotPolicy},
 };
 const PRODUCT: &str = "BINANCE_SPOT_EXPERIMENTAL_NEXT_OPEN";
-const START: i64 = 1_736_207_640_000_000_000;
+pub(super) const START: i64 = 1_736_207_640_000_000_000;
 const BAR: i64 = 60_000_000_000;
 pub(super) const LIMIT: usize = 4 * 1024 * 1024;
 pub(super) fn minimum_notional() -> Value {

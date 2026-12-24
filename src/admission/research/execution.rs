@@ -7,6 +7,7 @@ use super::{
 use crate::storage::attempt::{BINDING_LIMIT, Candidate};
 
 pub(crate) struct Execution {
+    pub(crate) publication: Option<crate::publication::Inputs>,
     pub(crate) input: Value,
     pub(crate) objects: Option<[Vec<u8>; 4]>,
     pub(crate) specification: String,
@@ -81,7 +82,10 @@ impl AdmissionService {
                 "forecast_bars":original["forecast_bars"], "sampling":original["sampling"],
                 "study":spec["study"],
             });
-            Ok(Execution {objects:None,input, specification, admission, binding:binding_fp})
+            let axis = super::market_axis(&reopened.dataset)?;
+            if digest(&axis)? != binding["market"]["axis"] { return Err(Error::Corrupt); }
+            Ok(Execution {objects:None,input, specification, admission, binding:binding_fp,
+                publication:Some(crate::publication::Inputs { binding, axis })})
         }).await
     }
 }

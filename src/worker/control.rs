@@ -5,7 +5,7 @@ use super::{
     channel::{Commands, Reporter},
     job_memory::{self, JobMemory},
     pipe::TransferError,
-    process::{self, Completed, Event},
+    process::{self, Event, Ready},
     schedule::{Control, Operation, Schedule},
 };
 use crate::{
@@ -53,7 +53,8 @@ struct Active {
     stop: Option<oneshot::Sender<()>>,
     supervisor: Option<tokio::task::JoinHandle<()>>,
     pid: Option<u32>,
-    result: Option<std::result::Result<Completed, Stopped>>,
+    inputs: Option<(crate::publication::Inputs, Arc<job_memory::AttemptMemory>)>,
+    result: Option<std::result::Result<Ready, Stopped>>,
     spawn_error: Option<process::SpawnError>,
     cancelled: bool,
     dispatched: bool,
@@ -180,6 +181,8 @@ struct Batch {
     memory: MemoryManager,
     deferred: VecDeque<Deferred>,
     assembling: Option<Assembly>,
+    publishing:
+        tokio::task::JoinSet<(usize, std::result::Result<Ready, crate::publication::Error>)>,
     worker: String,
     generation: String,
     queue: VecDeque<Pending>,
@@ -332,7 +335,8 @@ impl Batch {
         if Instant::now() >= deadline || claim.valid_until() <= deadline {
             return Err(TIMEOUT.into());
         }
-        let (input, memory) = next.input.ok_or("收尾作业没有计算输入。")?;
+        let (mut input, memory) = next.input.ok_or("收尾作业没有计算输入。")?;
+        let inputs = input.publication.take().ok_or("缺少原冻结结果计划。")?;
         let memory = memory.bind(&claim)?;
         let (send, stop) = oneshot::channel();
         let slot = self.slots[index].insert(Active {
@@ -343,6 +347,7 @@ impl Batch {
             stop: Some(send),
             supervisor: None,
             pid: None,
+            inputs: Some((inputs, memory.clone())),
             result: None,
             spawn_error: None,
             cancelled: false,
@@ -405,7 +410,22 @@ impl Batch {
                 }
                 let joined = release.joined_on_cancel(slot.cancelled);
                 match finish::decide(joined, release.outcome()) {
-                    Ok(result) => slot.result = Some(result),
+                    Ok(Ok(done)) => {
+                        if !slot.dispatched {
+                            return Err("未派发的尝试不得交接候选。".into());
+                        }
+                        let joined = done.join_record(&slot.claim)?;
+                        let event = slot.event(&self.generation, "candidate_verified");
+                        let (inputs, _hold) = slot.inputs.take().ok_or("缺少原冻结绑定。")?;
+                        // 规范编码和复核不占用控制会话，另一个槽仍可续租或取消。
+                        self.publishing
+                            .spawn_blocking(move || (index, done.prepare(inputs, joined, event)));
+                        return Ok(());
+                    }
+                    Ok(Err(stopped)) => {
+                        drop(slot.inputs.take());
+                        slot.result = Some(Err(stopped));
+                    }
                     Err(reason) => {
                         self.quarantine(index, None, Some(reason))?;
                         // 已联结原监督任务，不再等待第二次 Released。
@@ -479,6 +499,7 @@ impl Batch {
         session: &mut AuthoritySession,
         op: Operation,
         deadline: Instant,
+        publication_identity: &mut Option<Value>,
     ) -> Result<()> {
         match op {
             Operation::Idle => {
@@ -556,10 +577,17 @@ impl Batch {
                         if !slot.dispatched {
                             return Err("未派发的尝试不得交接候选。".into());
                         }
-                        let owned = attempt::check(session, &mut slot.claim, &slot.proof)
-                            .await
-                            .map_err(message)?;
-                        slot.update(owned)?;
+                        // 交接事务须先确认原资格。已见发布时只允许仓储复验同一赢家，
+                        // 核准前不报告候选，也不据此重新派发。
+                        let replay =
+                            match attempt::check(session, &mut slot.claim, &slot.proof).await {
+                                Ok(owned) => {
+                                    slot.update(owned)?;
+                                    false
+                                }
+                                Err(attempt::Error::PublicationUnverified) => true,
+                                Err(error) => return Err(message(error)),
+                            };
                         if slot.cancelled {
                             // Cancellation discovered at handoff needs its own control slot.
                             slot.result = Some(Ok(done));
@@ -569,11 +597,42 @@ impl Batch {
                         if Instant::now() >= deadline.min(slot.claim.valid_until()) {
                             return Err(TIMEOUT.into());
                         }
-                        let mut event = slot.event(&self.generation, "candidate_verified");
-                        done.record_content(&mut event);
-                        // 3.4 will receive the private members here. No durable success or publication.
-                        let _members = done.members();
-                        self.output.report(event);
+                        if !replay {
+                            self.output.report(done.event.clone());
+                            *publication_identity =
+                                Some(slot.event(&self.generation, "publication_unknown"));
+                        }
+                        use storage::publication::{Outcome, publish};
+                        let outcome = publish(session, &slot.claim, &slot.proof, &done.prepared)
+                            .await
+                            .map_err(|error| {
+                                if matches!(
+                                    error,
+                                    storage::publication::Error::Storage(
+                                        storage::StorageError::OutcomeUnknown
+                                    )
+                                ) && let Some(event) = publication_identity.take()
+                                {
+                                    self.output.report(event);
+                                }
+                                message(error)
+                            })?;
+                        match outcome {
+                            Outcome::Published(digest) | Outcome::AlreadyPublished(digest) => {
+                                if replay {
+                                    self.output.report(done.event);
+                                }
+                                let mut event = slot.event(&self.generation, "published");
+                                event["publication_fingerprint"] = json!(digest);
+                                self.output.report(event);
+                            }
+                            Outcome::OwnershipLost => return Err("发布时原尝试已经失权。".into()),
+                            Outcome::CancelRequested => {
+                                slot.cancelled = true;
+                                slot.result = Some(Err(Stopped::Cancelled));
+                                self.slots[index] = Some(slot);
+                            }
+                        }
                         return Ok(());
                     }
                 };
@@ -782,7 +841,13 @@ impl Batch {
                         return Err(TIMEOUT.into());
                     }
                     let op=window.operation();
-                    timeout_at(deadline.into(),self.step(session,op,deadline)).await.map_err(|_|TIMEOUT)??;
+                    let mut publication_identity=None;
+                    timeout_at(deadline.into(),self.step(session,op,deadline,&mut publication_identity)).await.map_err(|_|{
+                        if session.commit_pending() {
+                            if let Some(event)=publication_identity { self.output.report(event); }
+                            "事务提交结果未知，停止派发并按原身份查证。"
+                        } else {TIMEOUT}
+                    })??;
                     schedule.complete(window,Instant::now()).map_err(|_|TIMEOUT)?;
                     if op == Operation::Control(Control::Command) {
                         process::Dispatch::requeue_after_command(&mut self.ready, &mut schedule, |index| {
@@ -792,6 +857,21 @@ impl Batch {
                     if let Operation::Control(Control::Finish(index))=op
                         && self.slots[index].as_ref().is_some_and(|slot|slot.cancelled && slot.result.is_some()){
                         schedule.enqueue(Control::Finish(index)).map_err(|_|TIMEOUT)?;
+                    }
+                }
+                Some(completed)=self.publishing.join_next(), if !self.publishing.is_empty()=>{
+                    let (index,result)=completed.map_err(message)?;
+                    match result {
+                        Ok(ready)=>{
+                            let slot=self.slots[index].as_mut().ok_or("原候选槽位丢失。")?;
+                            if !ready.belongs_to(&slot.claim) {return Err("原候选归属变更。".into());}
+                            slot.result=Some(Ok(ready));
+                            schedule.enqueue(Control::Finish(index)).map_err(|_|TIMEOUT)?;
+                        }
+                        Err(error)=>{
+                            self.quarantine(index,None,Some(format!("PUBLICATION_{error:?}")))?;
+                            self.slots[index]=None;
+                        }
                     }
                 }
                 prepared=next_page(&mut self.assembling), if self.assembling.is_some()=>{
@@ -817,7 +897,7 @@ impl Batch {
         let mut pending = self.slots.each_mut().map(|slot| {
             slot.as_mut().is_some_and(|s| {
                 s.stop.take();
-                s.result.is_none()
+                s.supervisor.is_some()
             })
         });
         while pending.contains(&true) {
@@ -837,7 +917,16 @@ impl Batch {
         if let Some(work) = self.assembling.take() {
             work.task.await.map_err(message)??;
         }
-        Ok(())
+        let mut drained = Ok(());
+        while let Some(done) = self.publishing.join_next().await {
+            let outcome = done.map_err(message).and_then(|(_, result)| {
+                result
+                    .map(drop)
+                    .map_err(|error| format!("收尾时准备发布失败，{error:?}"))
+            });
+            drained = drained.and(outcome);
+        }
+        drained
     }
 }
 
@@ -853,7 +942,15 @@ async fn prepare(
             RunCommandKind::Backtest => service.reopen_backtest(&candidate).await?,
         };
         memory
-            .loaded(&input.input, input.objects.as_ref())
+            .loaded(
+                &input.input,
+                input.objects.as_ref(),
+                input
+                    .publication
+                    .as_ref()
+                    .ok_or(AdmissionError::MissingEvidence)?
+                    .bytes(),
+            )
             .map_err(PreparationError::Memory)?;
         Some((input, memory))
     } else {
@@ -891,6 +988,7 @@ async fn run_batch(generation: String, output: Reporter, shutdown: super::Shutdo
         deferred: VecDeque::new(),
         shutdown,
         assembling: None,
+        publishing: tokio::task::JoinSet::new(),
         generation,
         worker,
         queue: VecDeque::new(),

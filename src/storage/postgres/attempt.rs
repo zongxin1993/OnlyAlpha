@@ -1,4 +1,4 @@
-//! 原 Run 的领取、续租和未发布恢复。只有确认提交后才签发 Claim。
+//! 原 Run 的领取、续租、发布资格和恢复。只有确认提交后才签发 Claim。
 
 use std::{
     fmt,
@@ -165,6 +165,15 @@ impl Claim {
     pub(crate) fn valid_until(&self) -> Instant {
         self.valid_until
     }
+    pub(crate) fn binding_fingerprint(&self) -> &str {
+        &self.original.binding_fingerprint
+    }
+    pub(super) fn owner(&self) -> &str {
+        &self.original.owner
+    }
+    pub(crate) fn generation(&self) -> &str {
+        &self.original.generation
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +186,10 @@ pub(crate) enum Ownership {
 
 mod claim_sql;
 mod history;
-use claim_sql::tables;
+pub(super) mod success;
+pub(super) fn tables(kind: RunCommandKind) -> (&'static str, &'static str) {
+    claim_sql::tables(kind)
+}
 use history::{Active, Lease};
 pub(crate) use history::{Failure, MAX_ATTEMPTS, Stopped, advances_heartbeat, retryable};
 
@@ -383,6 +395,25 @@ fn read_lease(row: &Row) -> Result<Lease> {
     })
 }
 
+fn attempt_record(a: &Row) -> Result<history::Record<'_>> {
+    if !uuid4(a.try_get(1)?)
+        || !uuid4(a.try_get(0)?)
+        || a.try_get::<_, Option<bool>>(5)? != Some(true)
+    {
+        return Err(Error::Mismatch);
+    }
+    Ok(history::Record {
+        number: a.try_get(2)?,
+        state: a.try_get(3)?,
+        code: a.try_get(4)?,
+        fence: a.try_get(6)?,
+        phase: a.try_get("failure_phase")?,
+        detail: a.try_get("failure_detail")?,
+        lease: read_lease(a)?,
+        finished: a.try_get("finished_at")?,
+    })
+}
+
 /// This value never leaves the transaction that locked both sets of rows.
 struct ConfirmedUnpublished {
     run: Candidate,
@@ -395,6 +426,19 @@ struct ConfirmedUnpublished {
 /// Exact observation uses NOWAIT. Heartbeats may wait within the shorter
 /// original lock timeout and must check the database clock after that wait.
 async fn unpublished(
+    authority: &AuthorityTransaction<'_, '_>,
+    kind: RunCommandKind,
+    id: &CommandId,
+    wait: bool,
+) -> Result<ConfirmedUnpublished> {
+    let locked = inspect_unpublished(authority, kind, id, wait).await?;
+    if locked.state == "FAILED" {
+        return Err(Error::Lost);
+    }
+    Ok(locked)
+}
+
+async fn inspect_unpublished(
     authority: &AuthorityTransaction<'_, '_>,
     kind: RunCommandKind,
     id: &CommandId,
@@ -413,7 +457,7 @@ async fn unpublished(
         })?
         .ok_or(Error::Missing)?;
     // The original Run lock survives SET LOCAL ROLE and restoration. A manifest
-    // alone cannot prove a winner before the 3.4 complete reader is available.
+    // alone cannot prove a winner. Only a full publication read may do that.
     let (binding, published, members) = authority.job_publisher(async |tx| {
         let facts = tx.query_one(
             "SELECT EXISTS(SELECT FROM public.job_publication WHERE job_kind=$2 AND run_id=$1::text::uuid),
@@ -447,34 +491,20 @@ async fn unpublished(
     match (state.as_str(), version, tries) {
         ("QUEUED", 0, 0) | ("RUNNING", 1, 1..) | ("CANCEL_REQUESTED", 2, 1..) => {}
         ("CANCELLED", 1, 0) | ("CANCELLED", 3, 1..) => {}
-        ("FAILED", _, _) => return Err(Error::Lost),
+        ("FAILED", 2, 1..) => {}
         _ => return Err(Error::Mismatch),
     }
     let mut active = None;
     let mut previous = None;
     for a in &attempts {
-        let worker: &str = a.try_get(1)?;
-        let attempt = CommandId::parse(a.try_get(0)?).map_err(|_| Error::Mismatch)?;
-        if !uuid4(worker) || a.try_get::<_, Option<bool>>(5)? != Some(true) {
-            return Err(Error::Mismatch);
-        }
-        let record = history::Record {
-            number: a.try_get(2)?,
-            state: a.try_get(3)?,
-            code: a.try_get(4)?,
-            fence: a.try_get(6)?,
-            phase: a.try_get("failure_phase")?,
-            detail: a.try_get("failure_detail")?,
-            lease: read_lease(a)?,
-            finished: a.try_get("finished_at")?,
-        };
+        let record = attempt_record(a)?;
         if !record.valid(kind, &state, tries, previous.as_ref()) {
             return Err(Error::Mismatch);
         }
         if record.state == "ACTIVE" {
             active = Some(Active {
-                id: attempt,
-                worker: worker.to_owned(),
+                id: CommandId::parse(a.try_get(0)?).map_err(|_| Error::Mismatch)?,
+                worker: a.try_get(1)?,
                 number: record.number,
                 fence: record.fence,
                 lease: record.lease,
@@ -904,7 +934,12 @@ pub(crate) async fn request_cancel(
         let authorized:bool = tx.query_one(guard,
             &[&command.as_str(),&id.as_str(),&subject.id()]).await?.get(0);
         if !authorized {return Err(Error::Denied)}
-        let locked = unpublished(authority,kind,&id,false).await?;
+        // 已授权的原命令在持锁后见到发布记录，即失去取消资格。这里仅拒绝修改，
+        // 不向调用方证明发布成功，完整结果仍由独立 reader 查证。
+        let locked = match unpublished(authority,kind,&id,false).await {
+            Err(Error::PublicationUnverified) => return Err(Error::Lost),
+            other => other?,
+        };
         if locked.run.owner!=subject.id() || locked.run.command_id!=*command {return Err(Error::Denied)}
         queue::check_scope(authority, &locked.run.generation).await?;
         match locked.state.as_str() {
@@ -922,4 +957,38 @@ pub(crate) async fn request_cancel(
         }
     }).await;
     checked(session, outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Duration, RunCommandKind, SystemTime,
+        history::{Lease, Record},
+    };
+
+    #[test]
+    fn winner_is_last_and_finishes_strictly_before_lease_expiry() {
+        let at = SystemTime::UNIX_EPOCH;
+        let mut winner = Record {
+            number: 1,
+            fence: 1,
+            lease: Lease {
+                claimed: at,
+                heartbeat: at,
+                expires: at + Lease::TERM,
+            },
+            finished: Some(at + Duration::from_secs(1)),
+            state: "SUCCEEDED",
+            phase: None,
+            code: None,
+            detail: None,
+        };
+        for kind in [RunCommandKind::Research, RunCommandKind::Backtest] {
+            assert!(winner.valid(kind, "COMPLETED", 1, None));
+            assert!(!winner.valid(kind, "RUNNING", 1, None));
+            assert!(!winner.valid(kind, "COMPLETED", 2, None));
+        }
+        winner.finished = Some(winner.lease.expires);
+        assert!(!winner.valid(RunCommandKind::Research, "COMPLETED", 1, None));
+    }
 }

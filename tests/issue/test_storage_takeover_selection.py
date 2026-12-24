@@ -6,7 +6,7 @@ from .selection import selected_cases
 from support._backend_checks import (
     CANCEL_ACTIVE, CANCEL_QUEUED, CAPABILITIES, DETERMINISTIC, DIAGNOSTICS, EXHAUSTED,
     EXIT, HISTORY, INCONSISTENT, LATE_WORKER, PRESSURE, PREVIOUS_ATTEMPT, QUEUE, RECOVER,
-    SIGNALS, SPOT, TAKEOVER_CASES, check_takeover_receipts,
+    PUBLICATION_REPLY_LOSS, SIGNALS, SPOT, TAKEOVER_CASES, check_takeover_receipts,
 )
 
 
@@ -15,7 +15,7 @@ def check_storage_takeover_selection():
     expected = {
         "control": {SIGNALS, CANCEL_ACTIVE, PRESSURE},
         "supervision": {PRESSURE, EXIT, LATE_WORKER},
-        "queue": {HISTORY, RECOVER, QUEUE, CANCEL_QUEUED, EXHAUSTED},
+        "queue": {HISTORY, RECOVER, PUBLICATION_REPLY_LOSS, QUEUE, CANCEL_QUEUED, EXHAUSTED},
         "spot": {CAPABILITIES, SPOT},
     }
     if set.union(*expected.values()) != TAKEOVER_CASES:

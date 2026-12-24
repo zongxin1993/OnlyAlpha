@@ -1,10 +1,10 @@
 #[tokio::test]
 async fn storage_takeover_drains_on_signals() {
     for signal in [Signal::TERM, Signal::INT] {
-        let mut queue = timeout(WAIT, Queue::open()).await.unwrap();
-        let (first, a) = queue.admit().await;
+        let queue = timeout(WAIT, Queue::open()).await.unwrap();
+        let (_first, a) = queue.admit().await;
         let a_id = a["run_id"].as_str().unwrap();
-        let (second, b) = queue.admit_next(&[(RESEARCH, a_id, "QUEUED")]).await;
+        let (_second, b) = queue.admit_next(&[(RESEARCH, a_id, "QUEUED")]).await;
         let b_id = b["run_id"].as_str().unwrap();
         let queued = [(RESEARCH, a_id, "QUEUED"), (RESEARCH, b_id, "QUEUED")];
 
@@ -67,18 +67,16 @@ async fn storage_takeover_drains_on_signals() {
         identity.check(&dispatch);
         let result = pending.event("candidate_verified").await;
         identity.assert_success(&result);
+        let published_a = pending.event("published").await;
         let events = pending.finish(true).await;
         identity.only_work(&events);
         queue.writer(0).await;
-        queue
-            .verify_all(&[(RESEARCH, a_id, "RUNNING"), queued[1]])
-            .await;
+        let paused = [(RESEARCH, a_id, "COMPLETED"), queued[1]];
+        queue.verify_all(&paused).await;
         queue.attempts(b_id, &[]).await;
-        queue.unpublished(&a).await;
-        cancel(&first, &a).await;
+        super::attempt::assert_published(RESEARCH, &a, &identity.attempt, &published_a).await;
 
         // 已获派发许可的真实进程在管。排空后仍须续租，恢复计算并确认回收。
-        let paused = [(RESEARCH, a_id, "CANCEL_REQUESTED"), queued[1]];
         let mut running = Worker::start(&queue, &paused, Fault::Dispatch).await;
         let child = running.dispatch_frozen(&queue, b_id).await;
         running.drain(signal).await;
@@ -100,30 +98,23 @@ async fn storage_takeover_drains_on_signals() {
         child.signal(Signal::CONT);
         let result = running.event("candidate_verified").await;
         child.assert_success(&result);
+        let published_b = running.event("published").await;
         let events = running.finish(true).await;
         child.only_work(&events);
         queue.writer(0).await;
-        queue
-            .verify_all(&[paused[0], (RESEARCH, b_id, "RUNNING")])
-            .await;
-        queue.unpublished(&b).await;
-        cancel(&second, &b).await;
+        let completed = [paused[0], (RESEARCH, b_id, "COMPLETED")];
+        queue.verify_all(&completed).await;
+        super::attempt::assert_published(RESEARCH, &b, &child.attempt, &published_b).await;
 
-        queue.wait_for_expiry(&identity.attempt).await;
-        queue.wait_for_expiry(&child.attempt).await;
-        let cancelling = [paused[0], (RESEARCH, b_id, "CANCEL_REQUESTED")];
-        let mut recovery = Worker::start(&queue, &cancelling, Fault::None).await;
+        let mut recovery = Worker::start(&queue, &completed, Fault::None).await;
         recovery.event("idle").await;
         assert_eq!(recovery.finish(true).await.len(), 2);
-        queue
-            .verify_all(&[(RESEARCH, a_id, "CANCELLED"), (RESEARCH, b_id, "CANCELLED")])
-            .await;
-        for (receipt, original) in [(&a, identity), (&b, child)] {
+        queue.verify_all(&completed).await;
+        for original in [identity, child] {
             assert_eq!(
-                queue.attempts(&original.run, &["EXPIRED"]).await,
+                queue.attempts(&original.run, &["SUCCEEDED"]).await,
                 [(original.attempt, original.worker)]
             );
-            queue.unpublished(receipt).await;
         }
         queue.close().await;
     }

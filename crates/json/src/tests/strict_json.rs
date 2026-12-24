@@ -1,5 +1,15 @@
 use super::*;
 
+#[test]
+fn compact_comparison_rejects_changed_prefix_and_suffix() {
+    let value = json!({"example":["西",true,37]});
+    let raw = r#"{"example":["西",true,37]}"#.as_bytes();
+    assert!(compact_matches(&value, raw));
+    assert!(!compact_matches(&value, &raw[..raw.len() - 1]));
+    assert!(!compact_matches(&value, br#"{"example": [0]}"#));
+    assert!(!compact_matches(&value, &[raw, b" "].concat()));
+}
+
 fn limits() -> JsonLimits {
     JsonLimits {
         max_input_bytes: 4096,
@@ -187,6 +197,23 @@ fn reader_work_counts_whole_input_and_each_raw_value() {
         parse_value_with_work_limit(br#"{"a":1,"\u0061":2}"#, &limits(), 100),
         Err(JsonError::DuplicateKey),
     );
+}
+
+#[test]
+fn borrowed_record_fields_preserve_raw_child_and_reject_ambiguous_envelope() {
+    let line = r#"{"a":[1,{"b":"\"}"}],"nested":{},"z":-0}"#;
+    let parts = record_fields(line, 3).unwrap();
+    assert_eq!(parts["a"], r#"[1,{"b":"\"}"}]"#);
+    assert_eq!(parts["z"], "-0");
+    assert_eq!(record_fields(line, 2), Err(JsonError::ResourceLimit));
+    for invalid in [
+        r#"{"b":[],"a":1}"#,
+        r#"{"a":1,"a":2}"#,
+        r#"{"a": 1}"#,
+        r#"{"a":[]}x"#,
+    ] {
+        assert!(record_fields(invalid, 3).is_err());
+    }
 }
 
 #[test]

@@ -75,6 +75,102 @@ impl Study {
             .collect()
     }
 
+    fn segments<'a>(
+        &self,
+        source: &Value,
+        observations: &'a [stats::Observation],
+        approved_study: &str,
+    ) -> Result<[(stats::Plan, &'a [stats::Observation]); 2], Error> {
+        let binding = |key: &str| {
+            source[key]
+                .as_str()
+                .ok_or_else(|| error("RESEARCH_STATISTICS_BINDING"))
+        };
+        let dataset = binding("snapshot")?;
+        let feature_result = binding("feature_result")?;
+        let target_result = binding("target_result")?;
+        let revision = binding("factor_revision")?;
+        Ok(self.intervals().map(|(start_ns, end_ns)| {
+            let start = observations.partition_point(|row| row.timestamp_ns < start_ns);
+            let end = observations.partition_point(|row| row.timestamp_ns < end_ns);
+            let plan = stats::Plan {
+                dataset: dataset.into(),
+                feature_result: feature_result.into(),
+                target_result: target_result.into(),
+                factor_revision: revision.into(),
+                approved_study: approved_study.into(),
+                start_ns,
+                end_ns,
+                bar_ns: self.bar,
+                horizon_bars: self.horizon,
+                expected_block_length: self.sampling.expected_block_length,
+                replicates: self.sampling.replicates,
+                confidence_bps: self.sampling.confidence_bps,
+                seed: self.sampling.seed,
+                family: self.family(),
+            };
+            (plan, &observations[start..end])
+        }))
+    }
+
+    /// 从已核对来源的计算序列重建两段输入，核对统计记录，不执行因子或自助抽样。
+    pub fn verify_statistics(
+        &self,
+        source: &Value,
+        rows: &[Value],
+        statistics: &[Value],
+    ) -> Result<(), Error> {
+        let invalid = || error("RESEARCH_COMPLETION_MISMATCH");
+        let window = ((self.end - self.start) / self.bar) as usize;
+        let warmup = rows.len().checked_sub(window).ok_or_else(invalid)?;
+        if source["study"] != self.to_record()
+            || source["warmup"] != warmup
+            || statistics.len() != 2
+        {
+            return Err(invalid());
+        }
+        let cell = |value: &Value| {
+            if value.is_null() {
+                return Ok(None);
+            }
+            let text = value
+                .as_str()
+                .filter(|s| {
+                    s.len() <= 40
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+                })
+                .ok_or_else(invalid)?;
+            let canonical = stats::calculation_value(&text.parse().map_err(|_| invalid())?)?;
+            if canonical != text {
+                return Err(invalid());
+            }
+            Ok(Some(canonical))
+        };
+        let mut observations = Vec::with_capacity(window);
+        for (i, row) in rows.iter().enumerate() {
+            let timestamp_ns = row["timestamp_ns"].as_i64().ok_or_else(invalid)?;
+            let offset = i as i128 - warmup as i128;
+            if i128::from(timestamp_ns) != i128::from(self.start) + offset * i128::from(self.bar) {
+                return Err(invalid());
+            }
+            let feature = cell(row.get("feature").ok_or_else(invalid)?)?;
+            let target = cell(row.get("target").ok_or_else(invalid)?)?;
+            if i >= warmup {
+                observations.push(stats::Observation {
+                    timestamp_ns,
+                    feature,
+                    target,
+                });
+            }
+        }
+        let segments = self.segments(source, &observations, &fingerprint(&source["study"])?)?;
+        for ((plan, sample), record) in segments.into_iter().zip(statistics) {
+            plan.verify_segment(sample, record)?;
+        }
+        Ok(())
+    }
+
     pub fn target(&self) -> Result<TargetExpr, Error> {
         TargetExpr::compile(&format!("Lead($close, {}) / $close - 1", self.horizon))
             .map_err(|e| error(&e.to_string()))
@@ -232,32 +328,17 @@ impl crate::OnlyAlphaRuntime {
         };
         let feature_result = series_id("feature", factor.fingerprint())?;
         let target_result = series_id("target", label.fingerprint())?;
-        let approved_study = fingerprint(&study.to_record())?;
-        let evaluate = |(start_ns, end_ns)| {
-            let start = observations.partition_point(|row| row.timestamp_ns < start_ns);
-            let end = observations.partition_point(|row| row.timestamp_ns < end_ns);
-            stats::evaluate(
-                &stats::Plan {
-                    dataset: panel.snapshot().into(),
-                    feature_result: feature_result.clone(),
-                    target_result: target_result.clone(),
-                    factor_revision: revision.into(),
-                    approved_study: approved_study.clone(),
-                    start_ns,
-                    end_ns,
-                    bar_ns: study.bar,
-                    horizon_bars: study.horizon,
-                    expected_block_length: study.sampling.expected_block_length,
-                    replicates: study.sampling.replicates,
-                    confidence_bps: study.sampling.confidence_bps,
-                    seed: study.sampling.seed,
-                    family: study.family(),
-                },
-                &observations[start..end],
-            )
-        };
-        let [dev, oos] = study.intervals();
-        let samples = [evaluate(dev)?, evaluate(oos)?];
+        let source = json!({
+            "snapshot":panel.snapshot(),"panel":panel.content_digest(),"warmup":panel.warmup(),
+            "instrument":panel.instrument_ids()[0].to_string(),
+            "factor_revision":revision,"feature_expression":factor.fingerprint(),
+            "target_expression":label.fingerprint(),"feature_result":feature_result,
+            "target_result":target_result,"study":study.to_record(),
+        });
+        let approved_study = fingerprint(&source["study"])?;
+        let [(dev, first), (oos, last)] =
+            study.segments(&source, &observations, &approved_study)?;
+        let samples = [stats::evaluate(&dev, first)?, stats::evaluate(&oos, last)?];
         let statistics = json!([samples[0].to_record(), samples[1].to_record()]);
         let calculation = Value::Array(calculation);
         let members = json!({
@@ -265,13 +346,7 @@ impl crate::OnlyAlphaRuntime {
                 "contract":"TIME_SERIES_FACTOR_RESEARCH_REPORT_V1","study":approved_study,
                 "calculation":fingerprint(&calculation)?,"statistics":fingerprint(&statistics)?,
             },
-            "CAUSAL_EVIDENCE":{
-                "snapshot":panel.snapshot(),"panel":panel.content_digest(),"warmup":panel.warmup(),
-                "instrument":panel.instrument_ids()[0].to_string(),
-                "factor_revision":revision,"feature_expression":factor.fingerprint(),
-                "target_expression":label.fingerprint(),"feature_result":feature_result,
-                "target_result":target_result,"study":study.to_record(),
-            },
+            "CAUSAL_EVIDENCE":source,
             "CALCULATION_VALUES":calculation,"STATISTICS":statistics,
         });
         Ok(Completion { members, samples })

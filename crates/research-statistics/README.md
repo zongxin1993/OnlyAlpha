@@ -14,6 +14,7 @@
 
 - [单标的时序关联](src/time_series.rs)按 [ADR 0147 的独立统计契约](../../docs/research-time-series-statistics.md)计算。每个样本段调用一次 `time_series::evaluate(&Plan, &[Observation])`，返回一份含 Pearson 和 Spearman 的 `Report`。观测已排除预热行，时间戳严格递增且落在本段的 UTC 纳秒网格上。因子和标签可以缺失。十进制字符串最多 20 位整数和 18 位小数，`calculation_value` 将已求值的 Decimal 无损转为此格式，超精度拒绝。结果引用和授权由 Research 核对，统计库只验证指纹格式和本次实际输入。
 - `time_series::Plan` 需要明确指定区间、预测跨度、预期块长、重复次数、置信水平、32 字节种子和比较族。`validate()` 检查这些参数与输入引用。比较族必须含本段两项指标，按区间、跨度和指标排序后参与 `digest()` 和 `to_record()`。每个区间的网格最多 4096 个观测，当前段网格行数乘重复次数最多 8,388,608，比较族最多 32 项。绑定、网格、数值格式或计划无效时返回错误。用同一已核验来源重算后，`Report::verify_record` 对照 `to_record()` 核对完整记录，包括计划和全部规范化观测的摘要。
+- 独立读回时，`Plan::verify_segment` 接收原段观测和统计记录，核对计划、比较族、输入摘要和诊断，重算点估计及抽样资格。该方法不重复抽样，对已抽样区间只检查状态、退化计数、端点顺序、值域和 Q12 规范格式。校验失败返回错误，成功不签发完成证明。
 - `EvaluationAxis` 指定快照、冻结面板内容摘要、标的顺序、完整时间轴和预热行数。每个 `SeriesRef` 借用一份 `[标的][时间]` 矩阵，并携带该轴、名称及表达式指纹。通过 `FactorSeriesRef`、`TargetSeriesRef` 指明序列的角色。直接传入的值矩阵只绑定表达式指纹，无法据此推导标签前视步数。`column_digest` 对列内的缺值及规范化 Decimal 编码计算 SHA-256。[输入绑定](src/input.rs)
 - `StatisticsPlan::new(slices, pairs)` 接收升序且互不重叠的 `TimeSlice` 半开区间及指定因子名称对。分期允许使用 `i64::MAX + 1` 作为排他右界。`with_research(ResearchOptions)` 声明扩展诊断，`digest()` 标识规范化计划。无标签的计划可请求因子对、单因子排名和换手或冗余聚类，分期仍要求标签。Runtime 与统计库在计算前校验维度和工作量。[统计计划](src/plan.rs) · [扩展选项](src/research.rs)
 - `evaluate(input, plan)` 接收 `EvaluationInput` 与统计计划，最小配对数至少为 2。它核对序列的来源、轴、形状、名称、指纹及数值，返回 `Result<FactorReport, Error>`。不同来源或形状、非法分期、无效因子对、超预算分别返回对应错误；样本不足与零方差则体现在报告的统计状态中。[计算入口与结果类型](src/lib.rs)

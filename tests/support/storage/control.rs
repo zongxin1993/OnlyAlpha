@@ -94,6 +94,7 @@ pub(super) struct Worker {
     timings: EventTimes,
     spot: Option<SpotClock>,
     launch: Option<LaunchClock>,
+    publication_cut: bool,
 }
 
 #[derive(Default)]
@@ -289,6 +290,7 @@ impl Worker {
             },
             spot: None,
             launch: (fault == Fault::FirstDispatch).then(LaunchClock::default),
+            publication_cut: fault.interrupts_publication(),
         };
         let ready = worker.event("worker_ready").await;
         assert_eq!(
@@ -930,6 +932,15 @@ impl Worker {
         while self.next(None).await.is_some() {}
         self.status(success).await;
         crate::worker::diagnostics::worker_exit(&self.events, success).unwrap();
+        if self.publication_cut {
+            assert!(!success);
+            let Barrier::PublicationInterrupted(identity) =
+                self.barriers.try_recv().expect("缺少发布中断证据")
+            else {
+                panic!("发布中断窗口与预期不符");
+            };
+            identity.assert_candidate(&self.events);
+        }
         self.disconnect().await;
         assert!(self.barriers.try_recv().is_err(), "宿主发起了额外事务");
         std::mem::take(&mut self.events)

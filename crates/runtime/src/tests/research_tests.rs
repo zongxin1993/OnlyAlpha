@@ -2,28 +2,71 @@ use super::*;
 
 #[test]
 fn time_series_excludes_warmup_and_each_split_exit_and_binds_verified_members() {
-    use super::time_series::{Study, Sampling};
-    let study = Study::new(3, 13, 1, 1, Sampling {
-        expected_block_length: 5, replicates: 4096, confidence_bps: 9500, seed: [13; 32],
-    }).unwrap();
+    use super::time_series::{Sampling, Study};
+    let study = Study::new(
+        3,
+        13,
+        1,
+        1,
+        Sampling {
+            expected_block_length: 5,
+            replicates: 4096,
+            confidence_bps: 9500,
+            seed: [13; 32],
+        },
+    )
+    .unwrap();
     let runtime = crate::OnlyAlphaRuntime::new().unwrap();
     let factor = FactorExpr::compile("Mean($close, 3)").unwrap();
-    let make = |next| ResearchPanel::new(
-        SNAPSHOT,
-        vec![instrument("S.TEST", &(1..=12).collect::<Vec<_>>(), cohort(&[(
-            "close", &["8","8","8","16","32","16","8",next,"16","8","4","8"],
-        )]))],
-        2,
-    ).unwrap();
-    let first = runtime.run_time_series(&make("32"), &factor, SNAPSHOT, &study).unwrap();
-    let second = runtime.run_time_series(&make("64"), &factor, SNAPSHOT, &study).unwrap();
+    let make = |next| {
+        ResearchPanel::new(
+            SNAPSHOT,
+            vec![instrument(
+                "S.TEST",
+                &(1..=12).collect::<Vec<_>>(),
+                cohort(&[(
+                    "close",
+                    &[
+                        "8", "8", "8", "16", "32", "16", "8", next, "16", "8", "4", "8",
+                    ],
+                )]),
+            )],
+            2,
+        )
+        .unwrap()
+    };
+    let first = runtime
+        .run_time_series(&make("32"), &factor, SNAPSHOT, &study)
+        .unwrap();
+    let second = runtime
+        .run_time_series(&make("64"), &factor, SNAPSHOT, &study)
+        .unwrap();
     use onlyalpha_research_statistics::time_series::Point;
     // 去掉各段最后一根后，开发段均价秩 [1,2,3,4]，收益秩 [3.5,3.5,1.5,1.5]。
     // 中心化内积为 -4，平方和为 5 和 4，故 ρ = -2/√5。
     // 样本外均价秩 [3,3,3,1]，收益秩 [2,2,2,4]，故 ρ = -1。
     let mut members = first.members();
+    let verify = |members: &Value| {
+        study.verify_statistics(
+            &members["CAUSAL_EVIDENCE"],
+            members["CALCULATION_VALUES"].as_array().unwrap(),
+            members["STATISTICS"].as_array().unwrap(),
+        )
+    };
+    verify(&members).unwrap();
+    let mut forged = members.clone();
+    forged["CAUSAL_EVIDENCE"]["study"]["family"][0]["metric"] = "SPEARMAN".into();
+    assert!(verify(&forged).is_err());
+    let mut forged = members.clone();
+    forged["CALCULATION_VALUES"][0]["feature"] = "9e0".into();
+    assert!(verify(&forged).is_err());
+    let mut forged = members.clone();
+    forged["CALCULATION_VALUES"][2]["timestamp_ns"] = 2.into();
+    assert!(verify(&forged).is_err());
     let statistics = members["STATISTICS"].as_array().unwrap();
-    let intervals = members["CAUSAL_EVIDENCE"]["study"]["samples"].as_array().unwrap();
+    let intervals = members["CAUSAL_EVIDENCE"]["study"]["samples"]
+        .as_array()
+        .unwrap();
     assert_eq!(statistics.len(), 2);
     assert_eq!(intervals.len(), 2);
     for (index, role, start, end, q12, decimal) in [
@@ -46,17 +89,33 @@ fn time_series_excludes_warmup_and_each_split_exit_and_binds_verified_members() 
         assert_eq!(intervals[index]["end_ns"], end);
     }
     members["STATISTICS"].as_array_mut().unwrap().swap(0, 1);
+    assert!(verify(&members).is_err());
     assert!(first.verify_members(&members).is_err());
     assert_eq!(first.samples()[0].pearson(), second.samples()[0].pearson());
-    assert_eq!(first.samples()[0].spearman(), second.samples()[0].spearman());
+    assert_eq!(
+        first.samples()[0].spearman(),
+        second.samples()[0].spearman()
+    );
     let mut forged = first.members();
     first.verify_members(&forged).unwrap();
     forged["CALCULATION_VALUES"][2]["feature"] = "9".into();
     assert!(first.verify_members(&forged).is_err());
     assert!(second.verify_members(&first.members()).is_err());
-    assert!(Study::new(3,13,1,1,Sampling{
-        expected_block_length:1, replicates:4096, confidence_bps:9500, seed:[13;32]
-    }).is_err());
+    assert!(
+        Study::new(
+            3,
+            13,
+            1,
+            1,
+            Sampling {
+                expected_block_length: 1,
+                replicates: 4096,
+                confidence_bps: 9500,
+                seed: [13; 32]
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]

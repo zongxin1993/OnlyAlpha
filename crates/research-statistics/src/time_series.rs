@@ -187,6 +187,72 @@ impl Estimate {
     }
 }
 
+impl Plan {
+    /// 从原观测核对单段记录。重算点估计及抽样资格，区间只核对状态和规范格式。
+    /// 不重新抽样，不生成可发布的完成证明。
+    pub fn verify_segment(
+        &self,
+        observations: &[Observation],
+        record: &Value,
+    ) -> Result<(), Error> {
+        let (plan, expected) = self.canonical()?;
+        let data = binding::Sample::read(&plan, expected, observations)?;
+        let (_, [p, s], blocked) = bootstrap::original(&plan, &data)?;
+        let estimate = |metric: &str, point| -> Result<Estimate, Error> {
+            let interval = match blocked {
+                Some(reason) => reason,
+                None => read_interval(&record[metric]["interval"], plan.replicates)?,
+            };
+            Ok(Estimate { point, interval })
+        };
+        let pearson = estimate("pearson", p)?;
+        let spearman = estimate("spearman", s)?;
+        Report {
+            plan_digest: plan.canonical_digest(),
+            plan,
+            input_digest: data.input_digest,
+            diagnostics: data.diagnostics,
+            pearson,
+            spearman,
+        }
+        .verify_record(record)
+    }
+}
+
+// 只有满足抽样前提的原样本才允许以下三个结果。外层按规范记录逐字段比对。
+fn read_interval(value: &Value, replicates: usize) -> Result<Interval, Error> {
+    let invalid = || error("RESEARCH_TIME_SERIES_RESULT_MISMATCH");
+    let bound = |v: &Value| {
+        let raw = binding::scaled(v.as_str().ok_or_else(invalid)?)?;
+        if raw.abs() > 1_000_000_000_000_000_000 || raw % 1_000_000 != 0 {
+            return Err(invalid());
+        }
+        Ok((raw / 1_000_000) as i64)
+    };
+    match value["status"].as_str() {
+        Some("AVAILABLE") => {
+            let lower_q12 = bound(&value["lower"])?;
+            let upper_q12 = bound(&value["upper"])?;
+            if lower_q12 > upper_q12 {
+                return Err(invalid());
+            }
+            Ok(Interval::Bounds {
+                lower_q12,
+                upper_q12,
+            })
+        }
+        Some("DEGENERATE_REPLICATES") => {
+            let count = value["undefined_replicates"]
+                .as_u64()
+                .filter(|n| (1..=replicates as u64).contains(n))
+                .ok_or_else(invalid)?;
+            Ok(Interval::DegenerateReplicates(count as usize))
+        }
+        Some("DEGENERATE_DISTRIBUTION") => Ok(Interval::DegenerateDistribution),
+        _ => Err(invalid()),
+    }
+}
+
 /// 仅评估给定区间，预热输入在上游求值，未观测时点保持为缺口。
 pub fn evaluate(plan: &Plan, observations: &[Observation]) -> Result<Report, Error> {
     let (plan, expected) = plan.canonical()?;

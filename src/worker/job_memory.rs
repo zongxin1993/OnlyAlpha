@@ -34,7 +34,13 @@ fn budget(kind: RunCommandKind) -> MemoryBudget {
         }
     };
     let preparation = MAX_PHYSICAL_BYTES + MAX_CATALOG_BYTES + 2 * original;
-    let retained_bytes = 2 * input;
+    // 父端额外保留绑定和五列研究轴。现货轴只需 null，按冻结区间复原。
+    let frozen = crate::storage::attempt::BINDING_LIMIT
+        + match kind {
+            RunCommandKind::Research => research_dataset::LIMIT,
+            RunCommandKind::Backtest => 4,
+        };
+    let retained_bytes = 2 * input + frozen;
     let transfer_bytes = transfer(frame);
     let execution = retained_bytes + transfer_bytes + candidate;
     MemoryBudget {
@@ -84,6 +90,7 @@ impl JobMemory {
         &mut self,
         input: &Value,
         objects: Option<&[Vec<u8>; 4]>,
+        frozen_bytes: usize,
     ) -> Result<(), MemoryError> {
         let invalid = MemoryError::JobBudgetExceeded;
         let (key, document, originals, frame, candidate) = match (self.kind, objects) {
@@ -117,7 +124,9 @@ impl JobMemory {
         let rows = input[key].as_array().ok_or(invalid)?.len();
         // 每个分量已按固定协议上界检查，父端保留输入用于独立复算。
         let charge = MemoryCharge {
-            workspace: 2 * (document + originals),
+            workspace: (2 * (document + originals))
+                .checked_add(frozen_bytes)
+                .ok_or(MemoryError::Overflow)?,
             transfer: transfer(frame),
             candidate,
         };
@@ -148,6 +157,23 @@ pub(super) struct AttemptMemory {
 }
 
 impl AttemptMemory {
+    /// 在回收、复核汇合后按实际仍持有的对象换账。失败时保留原额度。
+    pub(super) fn publication(
+        &self,
+        candidate: usize,
+        transfer: usize,
+        workspace: usize,
+    ) -> Result<(), MemoryError> {
+        self.reservation
+            .lock()
+            .expect("原尝试仍持有预留")
+            .resize(MemoryCharge {
+                candidate,
+                transfer,
+                workspace,
+            })
+    }
+
     pub(super) fn matches(&self, claim: &Claim) -> bool {
         &self.run == claim.run_id()
             && self.kind == claim.kind()
@@ -185,8 +211,20 @@ mod tests {
             Err(MemoryError::CapacityUnavailable)
         ));
         let record = json!({"rows":[[1,"10.00"]]});
-        job.loaded(&record, None).unwrap();
+        assert_eq!(
+            job.loaded(&record, None, usize::MAX),
+            Err(MemoryError::Overflow)
+        );
+        assert_eq!(
+            job.loaded(&record, None, budget(kind).retained_bytes),
+            Err(MemoryError::JobBudgetExceeded)
+        );
+        job.loaded(&record, None, 57).unwrap();
         let held = pool.usage().reserved;
+        assert_eq!(
+            held.workspace,
+            2 * onlyalpha_json::compact_len(&record) + 57
+        );
         assert!(held.workspace > 0 && held.transfer > 0);
         assert!(held.total().unwrap() < limit);
         assert!(matches!(
@@ -203,7 +241,7 @@ mod tests {
         let pool = manager();
         let mut job = JobMemory::prepare(&pool, &run(), RunCommandKind::Backtest).unwrap();
         let objects = std::array::from_fn(|_| vec![1]);
-        assert!(job.loaded(&json!({"bars":[]}), Some(&objects)).is_err());
+        assert!(job.loaded(&json!({"bars":[]}), Some(&objects), 19).is_err());
         drop(job);
         assert_eq!(pool.usage().reserved, MemoryCharge::default());
     }
@@ -214,7 +252,7 @@ mod tests {
         let kind = RunCommandKind::Backtest;
         let mut job = JobMemory::prepare(&pool, &run(), kind).unwrap();
         let parts = std::array::from_fn(|_| vec![1, 2, 3]);
-        job.loaded(&json!({"bars":[1]}), Some(&parts)).unwrap();
+        job.loaded(&json!({"bars":[1]}), Some(&parts), 19).unwrap();
         let supervisor = Arc::new(AttemptMemory {
             run: job.run,
             kind,
@@ -236,6 +274,22 @@ mod tests {
         );
         drop(supervisor);
         assert_eq!(pool.usage(), held);
+        // 进程与复核均已结束，输入不再占用额度。仍持有全部候选和写库工作区。
+        candidate.publication(103, 97, 17).unwrap();
+        assert_eq!(
+            pool.usage().reserved,
+            MemoryCharge {
+                workspace: 17,
+                candidate: 103,
+                transfer: 97,
+            }
+        );
+        let previous = pool.usage();
+        assert_eq!(
+            candidate.publication(103, usize::MAX, 17),
+            Err(MemoryError::Overflow)
+        );
+        assert_eq!(pool.usage(), previous);
         drop(candidate);
         assert_eq!(pool.usage().reserved, MemoryCharge::default());
     }

@@ -130,6 +130,36 @@ fn fingerprint(value: &Value) -> String {
     super::sha256(&encode_record(value, 8 * 1024 * 1024).unwrap())
 }
 
+/// 从后续决定的原切点独立核对成功记录，避免错误地把空投影当作防重成功。
+pub(super) fn completed_record(receipt: &Value, previous_run: &str) -> Value {
+    let root = PathBuf::from(required("ONLYALPHA_SEMANTIC_STORE_ROOT")).join("research");
+    let group = record(
+        &root
+            .join("novelty-decision-groups")
+            .join(receipt["command_id"].as_str().unwrap())
+            .join("group.json"),
+    );
+    let witness = &group["members"][0]["witness"];
+    let revision = witness["projection_revision_fingerprint"].as_str().unwrap();
+    let projection = record(
+        &root
+            .join("experiment-memory/revisions/sha256")
+            .join(&revision[..2])
+            .join(revision)
+            .join("projection.json"),
+    );
+    assert_eq!(projection["revision_fingerprint"], revision);
+    assert_eq!(projection["source_manifest"], witness["source_manifest"]);
+    let mut matches = projection["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["run_id"] == previous_run);
+    let result = matches.next().expect("缺少原 Run 的已完成研究引用");
+    assert!(matches.next().is_none());
+    result.clone()
+}
+
 async fn qualification_cut(
     client: &tokio_postgres::Client,
     root: &Path,

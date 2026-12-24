@@ -6,12 +6,13 @@ use onlyalpha_json::Value;
 
 mod channel;
 pub(crate) use channel::Shutdown;
+pub(crate) use process::Joined;
 pub(crate) use process::{UnconfirmedValidation, validate_preparation};
 mod control;
 mod job_memory;
 mod pipe;
 mod process;
-mod research;
+pub(crate) mod research;
 pub mod schedule;
 pub(crate) mod spot;
 const SLOTS: usize = 2;

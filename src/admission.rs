@@ -15,6 +15,7 @@ mod backtest;
 pub use backtest::BacktestPreparationObservation;
 pub(crate) use backtest::validate_input as validate_backtest_input;
 pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_manual_decision};
+pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_plan};
 mod strategy;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
@@ -24,6 +25,15 @@ use crate::storage::{
     AuthoritySession, ControlWriter, PostgresSettings, PreflightError, StorageError,
     observe_original_command, uuid4,
 };
+
+/// 发布端和读取端均按冻结时的角色、轴、行数和数值约定核对描述符。
+pub(crate) fn member_schema(role: &str) -> Result<String, AdmissionError> {
+    let description = onlyalpha_json::json!({
+        "contract":"FINITE_JOB_MEMBER","schema_version":1,"role":role,
+        "sequence_fields":["axis","rows"],"root_fields":["body"],"numeric":"OWNING_TYPED_VALUES",
+    });
+    Ok(crate::storage::canonical(&description)?.1)
+}
 
 /// An identity provided by the authenticated host context.
 ///

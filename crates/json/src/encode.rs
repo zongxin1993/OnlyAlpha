@@ -227,6 +227,24 @@ pub fn compact_len(record: &Value) -> usize {
     measure(record, usize::MAX).expect("Value serialization into a byte counter")
 }
 
+/// 逐段比对已校验值的紧凑编码和原始字节，不分配整份输出。
+pub fn compact_matches(record: &Value, raw: &[u8]) -> bool {
+    struct Expected<'a>(&'a [u8]);
+    impl Write for Expected<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .strip_prefix(bytes)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    write(record, Expected(raw), raw.len()).is_ok_and(|out| out.writer.0.is_empty())
+}
+
 /// Measure a serializable value, stopping when the caller's byte budget is exhausted.
 pub fn measure(value: &impl Serialize, max_bytes: usize) -> Result<usize, JsonError> {
     write(value, io::sink(), max_bytes).map(|output| output.count)

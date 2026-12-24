@@ -224,12 +224,13 @@ SIGNALS = "control::storage_takeover_drains_on_signals"
 CANCEL_ACTIVE = "control::storage_takeover_cancels_active_run"
 LATE_WORKER = "supervision::storage_takeover_fences_late_worker"
 RECOVER = "storage_takeover_recovers_original_run"
+PUBLICATION_REPLY_LOSS = "attempt::storage_takeover_publication_reply_loss"
 CANCEL_QUEUED = "attempt::storage_takeover_research_cancel_without_attempt"
 EXHAUSTED = "attempt::storage_takeover_rejects_a_fourth_attempt_after_reply_loss"
 TAKEOVER_GROUPS = {
     "control": {SIGNALS, CANCEL_ACTIVE, PRESSURE},
     "supervision": {PRESSURE, EXIT, LATE_WORKER},
-    "queue": {HISTORY, RECOVER, QUEUE, CANCEL_QUEUED, EXHAUSTED},
+    "queue": {HISTORY, RECOVER, PUBLICATION_REPLY_LOSS, QUEUE, CANCEL_QUEUED, EXHAUSTED},
     "spot": {CAPABILITIES, SPOT},
 }
 TAKEOVER_GROUPS["process"] = TAKEOVER_GROUPS["control"] | TAKEOVER_GROUPS["supervision"]
@@ -245,7 +246,7 @@ SCENARIOS = {
                  stages=("renewed", "cancelled")),
     ),
     PRESSURE: (
-        Scenario("supervision::pressure_renews_both_slots", RESEARCH * 2, 1, 2, 2, 1,
+        Scenario("supervision::pressure_renews_both_slots", RESEARCH * 2, 0, 2, 2, 1,
                  ("renewed", "cancelled")),
         Scenario("supervision::pressure_never_reads_output", RESEARCH, 0, 1, 1),
     ),
@@ -268,6 +269,7 @@ SINGLE_CASE_RECEIPTS = {
     CANCEL_ACTIVE: RESEARCH * 2,
     LATE_WORKER: RESEARCH,
     RECOVER: RESEARCH,
+    PUBLICATION_REPLY_LOSS: RESEARCH,
     CANCEL_QUEUED: RESEARCH,
     EXHAUSTED: RESEARCH,
 }
@@ -418,8 +420,8 @@ FAULT_SCENARIOS = (
     Scenario(DETERMINISTIC, ("BACKTEST",), 0, 1, 2,
              counts=(("admit", 2), ("dispatched", 1), ("spot_response", 1), ("failure_readback", 2),
                      ("verify", 0), ("cancel", 0), ("cancelled", 0))),
-    Scenario(LAUNCH, RESEARCH * 4, 3, 3, 2, 3, ("renewed",), claims=4,
-             counts=(("admit", 4), ("issue", 4), ("cancel", 4), ("cancel_session", 4),
+    Scenario(LAUNCH, RESEARCH * 4, 0, 3, 2, 3, ("renewed",), claims=4,
+             counts=(("admit", 4), ("issue", 4), ("cancel", 1), ("cancel_session", 1),
                      ("cancelled", 0), ("not_created", 1), ("dispatched", 3), ("prepare", 4))),
     Scenario(CONTROL, ("BACKTEST",), 1, 1, 2, 1,
              counts=(("admit", 2), ("cancel", 1), ("cancelled", 0), ("dispatched", 1),
@@ -1846,7 +1848,7 @@ def check_takeover_receipts():
                 or set(kinds) - {"RESEARCH", "BACKTEST"}):
             raise ValueError("接管用例的作业类型或无作业归属错误")
     batch = Counter(kind for name in TAKEOVER_CASES for kind in expected_receipts(name))
-    if (batch != {"RESEARCH": 25, "BACKTEST": 2}
+    if (batch != {"RESEARCH": 26, "BACKTEST": 2}
             or tuple(len(expected_receipts(name)) for name in (HISTORY, PRESSURE, EXIT)) != (2, 3, 3)):
         raise ValueError("正式接管批次或延长验证的工作量不符")
 
@@ -1878,7 +1880,7 @@ def diagnostic_sequence(name, observations):
                   "claimed", "not_created", *start, *REAP)
         # C 回收后恢复 D。此后 D 的进程退出与 C 的候选交接可先后到达。
         tails = (("verified", *REAP, "verified"), (*REAP, "verified", "verified"))
-        end = ("worker_exit", *("cancel", "cancel_session") * 4, *("lease",) * 3, *restart)
+        end = ("worker_exit", "cancel", "cancel_session", *restart)
     elif name in SPOT_SCENARIOS:
         # 两份因子、策略描述与草稿正反例、发布和两个主体的查回。验柱另计一次。
         prefix = ("lock", "ready", "ready", *("operator",) * 8, "publish", "operator", "operator",
@@ -2407,7 +2409,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
         PRESSURE: {"pressure", "renewed", "worker_exit"}, EXIT: {"child_exit", "worker_exit"},
         "supervision::storage_takeover_fences_late_worker": {"late_worker"},
         SPOT: {"replay", "child_lifetime", "verified"},
-        SOURCE_EXECUTION: {"verify", "lock", "lease", "child_lifetime", "claimed", "verified", "reaped"},
+        SOURCE_EXECUTION: {"verify", "lock", "child_lifetime", "claimed", "verified", "reaped"},
     }.get(case.name, set())
     if case.batch == "paired":
         required.add("issuance")

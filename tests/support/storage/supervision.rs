@@ -178,7 +178,7 @@ async fn renew_both_slots() {
     let mut queue = timeout(WAIT, Queue::open()).await.unwrap();
     let (_first, a) = queue.admit().await;
     let a_id = a["run_id"].as_str().unwrap();
-    let (second, b) = queue.admit_next(&[(JOB, a_id, "QUEUED")]).await;
+    let (_second, b) = queue.admit_next(&[(JOB, a_id, "QUEUED")]).await;
     let b_id = b["run_id"].as_str().unwrap();
     let mut worker = Worker::start(
         &queue,
@@ -250,7 +250,8 @@ async fn renew_both_slots() {
     let release = Instant::now();
     locked.send(()).unwrap();
     worker.confirm_control(Some(began), release).await;
-    assert!(heartbeat(&queue, &other.attempt).await > previous[1]);
+    let renewed = heartbeat(&queue, &other.attempt).await;
+    assert!(renewed > previous[1] && renewed > original_deadline);
     other.signal(Signal::CONT);
     let mut padding = vec![0; size];
     timeout(WAIT, worker.output.read_exact(&mut padding))
@@ -266,7 +267,6 @@ async fn renew_both_slots() {
         }
     }
     let events = worker.finish(true).await;
-    assert!(heartbeat(&queue, &other.attempt).await > original_deadline);
     assert_eq!(
         events
             .iter()
@@ -302,18 +302,18 @@ async fn renew_both_slots() {
         2
     );
     queue.writer(0).await;
-    queue
-        .verify_all(&[(JOB, a_id, "CANCELLED"), (JOB, b_id, "RUNNING")])
-        .await;
+    let committed = [(JOB, a_id, "CANCELLED"), (JOB, b_id, "COMPLETED")];
+    queue.verify_all(&committed).await;
     assert_eq!(
         queue.attempts(a_id, &["CANCELLED"]).await[0].0,
         first.attempt
     );
-    assert_eq!(queue.attempts(b_id, &["ACTIVE"]).await[0].0, other.attempt);
-    cancel(&second, &b).await;
-    queue.wait_for_expiry(&other.attempt).await;
-    let recovering = [(JOB, a_id, "CANCELLED"), (JOB, b_id, "CANCEL_REQUESTED")];
-    let recovery = Worker::start(&queue, &recovering, Fault::None).await;
+    let winner = queue.attempts(b_id, &["SUCCEEDED"]).await;
+    assert_eq!(winner[0].0, other.attempt);
+    queue
+        .research_heartbeats(b_id, &winner, &[("SUCCEEDED", 4)])
+        .await;
+    let recovery = Worker::start(&queue, &committed, Fault::None).await;
     assert!(
         !recovery
             .finish(true)
@@ -321,11 +321,10 @@ async fn renew_both_slots() {
             .iter()
             .any(|e| e["event"] == "claimed")
     );
-    queue
-        .verify_all(&[(JOB, a_id, "CANCELLED"), (JOB, b_id, "CANCELLED")])
-        .await;
+    queue.verify_all(&committed).await;
     queue.unpublished(&a).await;
-    queue.unpublished(&b).await;
+    let published = events.iter().find(|e| e["event"] == "published").unwrap();
+    super::attempt::assert_published(JOB, &b, &other.attempt, published).await;
     queue.close().await;
 }
 

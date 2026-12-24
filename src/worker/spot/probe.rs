@@ -129,6 +129,13 @@ fn verify_probe(bytes: &[u8], image_sha: &str, check_transport: bool) -> Result<
             checked(crate::worker::pipe::check_probe_frames(
                 bytes, &payload, &local,
             ))?;
+            checked(crate::publication::check_probe(
+                &payload,
+                super::simulation::START,
+                hashes["economic_trace_v1_sha256"]
+                    .as_str()
+                    .ok_or(Error::Corrupt)?,
+            ))?;
         }
         (payload, hashes)
     };

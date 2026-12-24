@@ -2,7 +2,7 @@
 
 本契约落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。[Runtime](../crates/runtime/README.md) 负责内存执行。构建准入、任务认领、冻结输入与[原子发布](postgresql-job-publication.md)归产品宿主。
 
-当前 Rust Backend 已有[准入](../src/admission/)、[认领与租约](../src/storage/postgres/attempt.rs)、[输入读取与执行](../src/worker/)等接线。Worker 提供内存候选。完整结果的正式发布和对外查询仍待接入，不能以候选或创建回执代替发布。下文接口名说明契约职责，当前对外能力见[产品传输契约](architecture/product-transport-contracts.md)。
+当前 Rust Backend 已接入[准入](../src/admission/)、[认领与租约](../src/storage/postgres/attempt.rs)、[输入读取与执行](../src/worker/)和[有限作业发布与读回](../src/publication.rs)。Worker 在原控制会话提交完整结果。候选和创建回执都不证明已发布。对外查询仍待接入，当前对外能力见[产品传输契约](architecture/product-transport-contracts.md)。
 
 ## 事实归属和权限
 
@@ -67,6 +67,18 @@ Research 不再发布 `SIGNAL_VALUES`；该角色随策略纯信号图退役，�
 
 最终成员的内容摘要、唯一发布身份和终态由正式发布事务负责，计划不是完成证据。`check_inventory` 只能检查描述符全集，不证明正文、数值、因果或真实完成。Freeze／Qualification／Promotion 只能消费 owning reader 已验证的正式发布，不能消费构建证书、Command回执、内存候选或诊断日志。
 
+### 当前四成员的身份与校验
+
+本期按逻辑键的 UTF-8 字节序固定四件。记 `H(x)` 为对既有紧凑规范 JSON 的 UTF-8 字节取 SHA-256，正文摘要直接取已核对的规范原字节。描述符中的 `schema` 为[成员格式身份](../src/admission.rs)，内部内容由所属 Rust 类型校验。因果成员保存 `axis`、原绑定摘要 `binding`、Runtime 原件 `body`、汇合身份 `join` 和另外三件的正文摘要映射 `members`。汇合身份包含 Run、Attempt、Worker、序号、围栏和 Generation。完整发布清单由仓储另行构造，避免循环引用。
+
+**[纯因子研究](../src/publication/research.rs)** 留存含预热的逐点因子值与标签、开发段和样本外段的 Pearson 与 Spearman 报告、研究报告和因果原件。行情轴逐点使用 `[instrument_id,bar_start_ns,bar_end_ns,ts_event_ns,revision]`。计算轴为其有序数组摘要，统计轴为已登记的两段 `study.samples` 摘要。空值保留为 null。
+
+- 科学计划为 `H(["ONLYALPHA_FACTOR_RESEARCH_SCIENTIFIC_PLAN_V1",dataset_snapshot,axis,rows,warmup_rows,sample_rows,expression,expression_fingerprint,parameters,numeric_policy,target_canonical,target_fingerprint,horizon_bars,execution_configuration])`。因子图指纹含算子语义版本，参数使用精确参数指纹，执行配置为原统计计划摘要。
+- 按原段顺序构造 `projections`，每段为 `[sample,pearson,spearman,diagnostics]`。科学内容为 `H([["calculation_values",calculation_schema,axis,H(values)],["statistics",statistics_schema,statistics_axis,projections]])`。读者按原观测复核统计计划、输入、诊断和点估计，核对置信区间状态、端点和精度，不重新抽样。
+- `research_result_fingerprint` 为 `H(["ONLYALPHA_FACTOR_RESEARCH_SCIENTIFIC_RESULT_V1",科学计划摘要,科学内容摘要])`。报告精确引用统计计划、两类原件和科学计划。Run、Attempt、执行进程、部署和回执不进入科学投影。`artifact_content_fingerprint` 为本 Run 的发布摘要，计算完成引用为因果成员正文摘要全集。历史防重只核对原切点、发布关联和赢家，不能据此签发完整读回证明。
+
+**[现货回测](../src/publication/spot.rs)** 的收盘轴为样本内逐柱十进制纳秒字符串对 `[bar_start_ns,bar_end_ns]` 的有序数组摘要。执行事实轴按单标的、从 1 连续编号的 `[sequence,family,H(body)]` 数组取摘要，保留冻结规则。逐柱核对开盘与收盘、执行事件、唯一 END、场所协议链和经济结果。允许全程无成交，禁止以空表表示行情未耗尽。Run 的 `result_fingerprint` 为发布摘要，`evidence_fingerprint` 为因果成员正文摘要，`determinism_fingerprint` 为 `H(["ONLYALPHA_SPOT_DETERMINISM_V1",经济轨迹摘要])`。轨迹复用[原经济核算口径](../src/worker/spot/economic_trace.rs)，冷读不运行策略、撮合和交易主循环。
+
 ## 生命周期和失败分类
 
 沿用所属模块的 Run、Attempt、租约时钟、领域生命周期时钟和执行权校验。研究和回测各自核对终态与完整发布的一致性，不另建状态机，不混用持久化状态。
@@ -95,6 +107,8 @@ Worker 的 `JobMemory` 在重开研究或回测原件前按原 Run 准备。仅�
 
 现货子端对同一份完成证明先取长度和摘要，再以单帧缓冲发送，策略只执行一次。父端按自己复算出的块申请剩余额度，逐字节核对原协议，不设单独的累计正文长度门槛。进程回收与复核汇合前保留预留，成功交接时由候选继续持有。资源不足导致无法独立复核时保留未知状态，沿原身份查证，不能记为交易拒绝或发布成功。取消请求、超时通知、移除缓存索引都不能单独证明内存已释放。
 
+冻结绑定和研究五列轴由父端保存，连同原输入一起核算。原监督任务、槽内保留的输入和候选共享该 Attempt 的预留。回收和复核汇合后在控制事务外准备正式成员，按原文、连续缓冲、解析工作区和绑定换算逻辑额度。分拆后计入正式正文总量、最大单件传输缓冲和清单空间。不能通过提前归还额度、拆开事务、裁掉经济历史或溢写磁盘处理资源不足。准备失败保持原尝试可查，已发送提交但无法确认时按原 Run 观察。正式结果仍受[仓储预算](postgresql-job-publication.md#预算与错误)约束。
+
 可重建缓存由所属模块用确切来源、版本、窗口及授权范围管理。复用前仍须满足原件、权限及独立读回要求。研究工作区按作业隔离，运行中的算子、订单、仓位和资金状态由对应业务模块管理，不能按缓存过期策略清退。首版不引入通用数据缓存、独立服务、磁盘溢写或新的对外接口。
 
 ### 内部接口职责
@@ -107,10 +121,10 @@ Worker 的 `JobMemory` 在重开研究或回测原件前按原 Run 准备。仅�
 | 输入 owner：JobInputLoader::load | FrozenJobBinding＋MemoryBudget → PreparedJobInput | CH切片正文、引用、轴／行数／摘要及权限，内存分配预算 |
 | 交易 owner：Session::new／apply | 纯RunBinding＋RunConfiguration／TradingInput → 当前typed会话／AppliedEvent | 不依赖Backend或DB；信号后执行完整经济规则 |
 | 结束 owner：Runtime 有限回测／Research 收尾 | 输入耗尽、事件排空、完整经济状态和只读核验 → 已完成的内存结果 | 客户端不能构造完成证明；宿主另证真实子进程回收与发布资格 |
-| 仓储：PublicationRepository::publish | 既有AttemptClaim＋私有CompletedJobCandidate → Committed／AlreadyPublished／明确错误或未知 | 当前Run锁、修订、有效lease/fence、全成员与冻结绑定、唯一发布、终态同事务 |
-| 仓储：PublicationRepository::observe | 原Run → Published／ConfirmedUnpublished／Unresolved | 原事务已解决的锁和合法状态；普通SELECT查空不等于ConfirmedUnpublished |
+| 仓储 `publish` | 原 Claim、执行证明和私有 Prepared → Published／AlreadyPublished／取消／失权／明确错误或未知 | 原 Run 锁、修订、有效租约和围栏、全成员与冻结绑定、唯一发布、终态同事务 |
+| 恢复 `publication::observe` | 可信主体、种类和原 Run → Published／Unpublished／Unresolved | 持单写锁和原行锁查证。低权限 `observe_readonly` 不能返回 Unpublished |
 | 恢复：JobRecovery::resolve | 原Run观察 → 已发布复用／新Claim重算／完成取消／等待／拒绝 | 保留Run、遵循现有重试规则；缺工件／数据不能换最新 |
-| 查询：ResultReader::read | 原Run＋主体 → 验证后正式结果 | 权限、完整类型、正文摘要、成员关联；不得整段重跑回测 |
+| 查询 `publication::read` | 可信主体、种类和原 Run → 验证后的 Published | 独立登录、权限、完整类型、正文摘要和成员关联，不重跑回测 |
 | 持续交易：DurableFactPort | 原PreparedTradingFacts／TradingBinding → durable receipt／恢复事实 | PG正式事实、committed-unready投影、外部未知对账；receipt不是LIVE权限 |
 
 AttemptClaim 继续由现有认领模块私有构造，不新增可由客户端反序列化的 claim。CompletedJobCandidate 只由真实 owner 和 joined 证明构造。Backend 派单还要求正式仓储确认提交及既有准入后产生的私有 DispatchPermit；内存结果、任意port实现及外部布尔值不可转换。第一阶段不新增这些权限对象的伪构造器。
