@@ -11,7 +11,7 @@ This is the target architecture derived from the Constitution, [ADR 0142](adr/01
 2. **后端发布 Rust 编译的原生可执行文件，插件发布编译好的 WebAssembly 二进制。** 按目标操作系统和架构构建 `OnlyAlpha`。独立插件以 `.wasm` 交付，由 `wasm-host` 按版本化 WIT 契约核验并加载。使用方无需现场编译源码。内置算子和声明式资产保留各自的归属。工件版本、摘要和来源见[发行规则](release-versioning.md)。
 3. **所有资源监控均为工程内部功能。所有监控和系统接口必须跨平台。** 工程统一定义指标含义、单位、作用范围、可用性和错误语义。进程生命周期、信号、时钟、文件和资源采集等平台差异封装在适配层。业务代码通过统一接口使用这些能力，不依赖 Docker 命令、特定系统工具或内核文件路径。容器上限和宿主余量须分别标识。
 4. **优先复用成熟实现。** 可以引入跨平台第三方依赖，按[工程选型规则](../AGENTS.md#31-复用简化和选型)核对支持平台、许可、安全、维护和接入成本。各支持平台须验证同一接口的正常、缺失和失败行为。无法采集或能力不足时明确返回不可用及原因，禁止以零值或成功代替。必要的安全条件无法确认时停止受影响的操作，保留观察、对账和恢复能力。
-5. **按职责组织验证。** 每轮独立调用 `unit_tests.py`、`api_tests.py` 和 `mcp_tests.py`，全库测试只运行一次，覆盖 `crates/` 各库的单元测试和功能测试。HTTP/OpenAPI 和 MCP 只经各自正式入口验收，尚未接入时明确报告未就绪。各插件主包的单元测试和离线功能测试按需选 [plug_tests.py](plugin_testing.md)，已知问题和故障恢复选 `issue_tests.py`，发版与兼容性显式选 `release_tests.py`。 普通编译、库单测和[本地无凭据快测](testing.md#日常开发)直接运行，不要求全机内存采样、固定编译并发或数据库锁。只在实际共享可变状态时隔离或互斥。受控任务按用途落实资源、权限和真实环境要求，局部结果不能抵扣正式验收。
+5. **按职责组织验证。** 每轮分别运行 `unit_tests.py`、[backend_tests.py](testing.md#backend-常规测试)、[plug_tests.py](plugin_testing.md) 和 `issue_tests.py --area offline`。全库只运行一次，包含 Rust 文档测试。HTTP/OpenAPI 和 MCP 分别由 `api_tests.py`、`mcp_tests.py` 从正式入口验收，尚未接入时明确报告未就绪。故障恢复选 `issue_tests.py` 的对应专项，发版与兼容性显式选 `release_tests.py`。普通编译、库单测和[本地无凭据快测](testing.md#日常开发)直接运行，不要求全机内存采样、固定编译并发或数据库锁。只在实际共享可变状态时隔离或互斥。受控任务按用途落实资源、权限和真实环境要求，局部结果不能抵扣正式验收。
 6. **开发阶段只保留当前契约。** API、认证、配置或工件变更时，全部调用方同批切换，删除退役入口、兼容解析、别名、回退路径和失效示例。保留拒绝反例与审计记录。当前契约下的不同用途、原工作绑定和恢复证据仍须独立校验。[清退规则](../AGENTS.md#5-兼容发行与质量规则)
 7. **以业务正确性决定验收条件。** 每条门槛明确事实、边界和正反例。把上游缺陷转为最小回归。合法交易历史按段保存、按帧交接、按原件独立复演。样本大小、诊断预算和性能目标不限制累计交易。按[工程指南](../AGENTS.md#4-测试与验收)复用不可变输入和同条件证据，局部修复先验证受影响范围。
 
@@ -53,7 +53,7 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 
 产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
 
-根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `scripts/issue_tests.py --area cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
+根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `scripts/backend_tests.py --test cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
 
 ### Web 工程与宿主边界
 

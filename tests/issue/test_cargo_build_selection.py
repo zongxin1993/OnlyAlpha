@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from .offline import reject
+from .offline import reject, run_backtest_example
 from support import _backend_checks as checks
 
 from support._backend_checks import (
@@ -16,6 +17,33 @@ from support._backend_checks import (
 
 
 def check_cargo_build_selection():
+    from .offline import replay_artifacts, replay_cases
+
+    replay = "archive_and_current_market_component_replay_through_the_cli"
+    replay_cases({replay}, set())
+    reject("缺少", replay_cases, {"other"}, set())
+    reject("忽略", replay_cases, {replay}, {replay})
+    package = Path("/source/examples/backtest")
+    debug = Path("/out/debug")
+    test = dict(package_id="example", manifest_path=str(package / "Cargo.toml"), profile=dict(test=True),
+                target=dict(kind=["test"], name="wasm_replay", src_path=str(package / "tests/wasm_replay.rs")),
+                executable=str(debug / "deps/wasm_replay-abcd"))
+    binary = dict(test, profile=dict(test=False), executable=str(debug / "onlyalpha-backtest-example"),
+                  target=dict(kind=["bin"], name="onlyalpha-backtest-example", src_path=str(package / "src/main.rs")))
+    replay_artifacts([test, binary], package, debug)
+    for records in ([test], [binary], [test, dict(binary, package_id="other")],
+                    [test, dict(binary, executable="/tmp/other")], [test, binary, binary]):
+        reject("回测示例", replay_artifacts, records, package, debug)
+    with TemporaryDirectory() as empty, patch.dict(os.environ, {}, clear=True):
+        reject("ONLYALPHA_BACKTEST_INPUT_DIR", run_backtest_example)
+        os.environ.update(ONLYALPHA_BACKTEST_INPUT_DIR=empty, ONLYALPHA_WASM_CORE_DIR=empty,
+                          ONLYALPHA_BACKTEST_RULES_SHA256="0" * 64, ONLYALPHA_BACKTEST_MARKET_SHA256="bad")
+        reject("ONLYALPHA_BACKTEST_MARKET_SHA256", run_backtest_example)
+        os.environ["ONLYALPHA_BACKTEST_MARKET_SHA256"] = "1" * 64
+        reject("回测示例缺少", run_backtest_example)
+        os.environ["ONLYALPHA_POSTGRES_DSN"] = "forbidden"
+        reject("未登记输入", run_backtest_example)
+
     expected = {
         "build": ("cargo", "build", "--locked", "-p", "onlyalpha", "--bin", "OnlyAlpha"),
         "metadata": ("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"),

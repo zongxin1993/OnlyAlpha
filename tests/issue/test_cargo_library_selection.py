@@ -74,7 +74,31 @@ def check_cargo_library_selection():
                    dict(src_path="/other/src/lib.rs")):
         reject("登记不符", check_component, dict(package, targets=[dict(target, **change)]), root)
     check_library_targets()
+    check_doctests()
     check_linux_library_schedule()
+
+
+def check_doctests():
+    """多个库的 rustdoc 汇总可含空库，但必须逐项兑现发现结果。"""
+    case = "crates/a/src/lib.rs - Example (line 3)"
+    summary = "passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+    empty = f"\nrunning 0 tests\n\ntest result: ok. 0 {summary}\n\n"
+    success = f"\nrunning 1 test\ntest {case} - compile fail ... ok\n\ntest result: ok. 1 {summary}\n\n"
+    libraries.check_doctest_results(empty + success, {case})
+    libraries.check_doctest_results(success.replace(" - compile fail", ""), {case})
+    for output in (empty, success + success, success.replace("... ok", "... ignored"),
+                   success.replace("1 passed", "2 passed"), success.replace("0 ignored", "1 ignored"),
+                   success.replace("line 3", "line 4"), success.split("test result")[0]):
+        reject("文档测试", libraries.check_doctest_results, output, {case})
+    target = dict(kind=["lib"], test=True, doctest=True)
+    args = ({"a": {"targets": [target]}}, {"a"}, {}, libraries.UnitTimings())
+    with patch.object(libraries, "libtest_inventory", return_value=(set(), set())), redirect_stdout(io.StringIO()):
+        libraries.run_doctests(*args, require_cases=False)
+        reject("没有文档测试", libraries.run_doctests, *args, require_cases=True)
+    with patch.object(libraries, "libtest_inventory", return_value=({case}, {case})):
+        reject("被忽略", libraries.run_doctests, *args, require_cases=False)
+    target["doctest"] = False
+    reject("未启用", libraries.run_doctests, *args, require_cases=False)
 
 
 def check_library_targets():

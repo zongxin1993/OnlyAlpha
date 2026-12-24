@@ -7,12 +7,19 @@ from support._backend_checks import (
     WORKER_SCHEDULE_CASES, WORKER_STORAGE_CASES, check_fault_scenarios, diagnostic_scope,
 )
 
+MEMORY_STOP = "control::memory_stop_prevents_restart"
+MEMORY_STOP_GROUP = "memory-stop"
+
 
 def selected_cases(area, case, group):
     if case is None and group is None:
         return None
-    if area == "worker-local" and case == "control::memory_stop_prevents_restart":
-        raise ValueError("独立停验监督尚未接入，禁止作为普通 Worker 用例执行")
+    if case is not None and group is not None:
+        raise ValueError("只能选择一个用例或组")
+    if area == "worker-local" and case == MEMORY_STOP:
+        raise ValueError("必须通过独立停验监督组执行，禁止作为普通 Worker 用例执行")
+    if area == "worker-local" and group == MEMORY_STOP_GROUP:
+        return {MEMORY_STOP}
     selectors = {
         "worker-local": (LOCAL_GROUPS, TARGET_WORKER_CASES
                          | (CLAIM_SCHEDULE if group == "claim-schedule" else set())
@@ -23,8 +30,6 @@ def selected_cases(area, case, group):
     }
     if area not in selectors:
         raise ValueError("定向验证只适用于本地 Worker、受理或接管")
-    if case is not None and group is not None:
-        raise ValueError("只能选择一个用例或组")
     groups, baseline = selectors[area]
     selected = {case} if case is not None else groups.get(group)
     if not selected or not selected <= baseline:

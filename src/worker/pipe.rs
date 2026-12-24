@@ -212,3 +212,27 @@ pub(super) fn child() -> io::Result<()> {
         super::research::compute(&frame["input"]).map(|result| result.into_members()),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_meter_rejects_empty_or_overflowing_payloads() {
+        let request = sha256_hex(b"request");
+        for (initial, tail) in [(0, &b""[..]), (usize::MAX - 1, b"ab")] {
+            assert_eq!(
+                Members::check_meter(&request, initial, tail)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let header = Members::check_meter(&request, 0, b"abc").unwrap();
+        assert_eq!(header["parts"][0]["length"], json!(3));
+        assert_eq!(
+            header["parts"][0]["sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

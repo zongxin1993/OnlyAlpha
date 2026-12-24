@@ -16,8 +16,38 @@ jobs:
         timeout-minutes: 20
         steps:
             - uses: actions/checkout@v6
-            - name: Run Rust library unit and functional tests
+            - name: 准备锁定的依赖
+              run: cargo fetch --locked
+            - name: 库单元测试、功能测试与文档测试
               run: python3 scripts/unit_tests.py
+              env:
+                  CARGO_NET_OFFLINE: "true"
+            - name: Runtime 完成记录的诊断分支
+              run: python3 scripts/unit_tests.py --completion-diagnostic
+
+    offline-tests:
+        name: ${{ matrix.suite }} 离线测试
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                suite: [backend, plug]
+        steps:
+            - uses: actions/checkout@v6
+            - name: 准备锁定的依赖
+              run: cargo fetch --locked
+            - name: 单元测试与常规功能测试
+              env:
+                  ENTRY: scripts/${{ matrix.suite }}_tests.py
+                  CARGO_NET_OFFLINE: "true"
+              run: python3 "$ENTRY"
+
+    offline-regressions:
+        name: 测试调度与隔离回归
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v6
+            - run: python3 scripts/issue_tests.py --area offline
 
     interface-readiness:
         name: 核对 ${{ matrix.protocol }} 未就绪报告
