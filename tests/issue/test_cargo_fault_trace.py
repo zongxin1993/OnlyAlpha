@@ -336,7 +336,7 @@ def check_cargo_fault_trace():
     # 两份独立声明只描述合成输入。原件摘要、库摘要和归档校验和分开。
     import tomllib
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
-    versions = {"rustix": "1.1.5", "bitflags": "2.13.2", "linux-raw-sys": "0.12.1"}
+    versions = {"rustix": "1.1.6", "bitflags": "2.13.2", "linux-raw-sys": "0.12.1"}
     packages = {p["name"]: p for p in lock["package"] if versions.get(p["name"]) == p["version"]}
     if (packages.keys() != versions.keys() or sorted(packages["rustix"]["dependencies"]) !=
             ["bitflags 2.13.2", "errno", "libc", "linux-raw-sys", "windows-sys 0.61.2"]

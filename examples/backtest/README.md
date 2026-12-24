@@ -30,7 +30,7 @@ cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.
 
 ## 离线回放专项
 
-在仓库根目录运行 `python3 scripts/issue_tests.py --area backtest-example`。[回放用例](tests/wasm_replay.rs)先核对错误的组件摘要会被拒绝，再用相同原件调用两次示例可执行文件，核对成交、费用、现金、权益与重复输出。
+在仓库根目录运行 `python3 scripts/issue_tests.py --area backtest-example`。入口核对原件与组件后，为 `wasm_replay` 启用 `wasm-test`。[回放用例](tests/wasm_replay.rs)先核对错误的组件摘要会被拒绝，再用相同原件调用两次示例可执行文件，核对成交、费用、现金、权益与重复输出。
 
 | 环境变量 | 用途 |
 | --- | --- |

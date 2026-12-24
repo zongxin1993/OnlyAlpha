@@ -6,6 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+wasm-test = []
+
+[[test]]
+name = "wasm_replay"
+required-features = ["wasm-test"]
+
 [lints]
 workspace = true
 

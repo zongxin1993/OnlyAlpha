@@ -106,7 +106,7 @@ def build_targets(package, keys, env):
                "--message-format=json-render-diagnostics"]
     # 工件目标反复编译和装载真实 WASM，单独优化宿主，不改变其他目标的构建方式。
     if keys == {"wasm_artifacts"}:
-        command.append("--release")
+        command.extend(["--release", "--features", "wasm-test"])
     for key in sorted(keys):
         command.extend(["--test", key] if key else ["--lib"])
     output = subprocess.check_output(command, cwd=ROOT, env=env, text=True)

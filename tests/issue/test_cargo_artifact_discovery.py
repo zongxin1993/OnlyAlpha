@@ -16,6 +16,16 @@ from support.libraries import (
 def check_cargo_artifact_discovery():
     from support import _backend_checks as checks
 
+    # 普通 Cargo 构建不启动实库目标。两个受控入口都必须能显式构建完整目标。
+    for name in ("cli", "lib", "bin", "preflight", "storage"):
+        args = checks.build_settings(name, local=True)[0]
+        expected = ["backend-test"] if name in ("preflight", "storage") else []
+        if [args[i + 1] for i, flag in enumerate(args) if flag == "--features"] != expected:
+            raise ValueError(f"{name} 的专项特性选择错误")
+    paired = checks.test_command("storage", "preflight")
+    if paired.count("backend-test") != 1:
+        raise ValueError("配对专项未启用 Backend 集成目标")
+
     # 只有受控签发子进程可以忽略。登记以外、漏挂、误忽略、漏标忽略都必须拒绝。
     helpers = {checks.ROLE_INPUTS, checks.ISSUER_SNAPSHOTS, checks.COMMIT_RELAY}
     known = checks.storage_inventory()

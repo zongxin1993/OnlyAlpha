@@ -7,6 +7,13 @@ publish.workspace = true
 build = false
 [lib]
 path = "src/lib.rs"
+[features]
+wasm-test = []
+
+[[test]]
+name = "wasm_artifacts"
+required-features = ["wasm-test"]
+
 [lints]
 workspace = true
 [dependencies]
@@ -35,5 +42,5 @@ onlyalpha-broker = { path = "../../crates/broker" }
 onlyalpha-broker-virtual = { path = "../../crates/broker-virtual" }
 onlyalpha-strategy = { path = "../../crates/strategy" }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
-wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
+wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
 wit-component = { version = "=0.263.0", default-features = false }
