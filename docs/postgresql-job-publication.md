@@ -1,6 +1,6 @@
 # PostgreSQL 构建内容与有限作业发布
 
-本说明落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与[有限作业契约](job-execution-contract.md)，约束产品存储边界。当前 Rust Backend 已有[构建存储](../src/storage/postgres/factor_build.rs)、[准入登记](../src/admission/)与[执行尝试](../src/storage/postgres/attempt.rs)。正式结果发布与读取仍待接入。以下接口名说明目标职责，不能据此推断对外服务已开放。因子编译、行情加载、交易执行和内存核验各归所属组件。
+本说明落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与[有限作业契约](job-execution-contract.md)。Rust Backend 从[准入登记](../src/admission/)和[执行尝试](../src/storage/postgres/attempt.rs)接入[发布事务](../src/storage/postgres/publication.rs)与[独立读者](../src/publication/reader.rs)。本次范围为单标的纯因子研究和单日现货回测。宿主内部接口不对外开放，实库取证按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)执行。
 
 ## 表与事实归属
 
@@ -12,7 +12,7 @@
 
 ## 权限和连接
 
-有限作业按 [ADR 0158](adr/0158-worker-heartbeat-and-control-session.md) 在原控制会话中独立调度续租短事务。单写锁、角色恢复和提交确认均纳入同一操作时限。接入发布时必须验证与其他作业续租及控制请求的并发预算。
+有限作业按 [ADR 0158](adr/0158-worker-heartbeat-and-control-session.md) 在原控制会话中独立调度续租短事务。单写锁、角色恢复和提交确认均纳入同一操作时限。交接资格检查和正式发布共用一个收尾窗口，须实测与其他作业续租及控制请求并发时的预算。
 
 构建、读取、发布和 Node 控制分别使用 `onlyalpha_factor_builder`、`onlyalpha_job_reader`、`onlyalpha_job_publisher`、`onlyalpha_node_control`，均为 NOLOGIN、NOINHERIT、无管理权限的组。构建组追加程序和证书，并推进构建请求；读取组只读；发布组插入结果及更新原 Run／Attempt 的必要终态列，没有认领、心跳或任意 Source 历史写权限。Node 控制组的确切表与列由 [0081](../database/postgres/migrations/0081_node_control_permissions.sql) 定义，不直接获得构建／发布内容权限，不更新结果指纹。PUBLIC 无新表和封闭辅助函数权限。
 
@@ -29,13 +29,13 @@
 ## 接口与原子性
 
 - `FactorBuildRepository::put` 接收私有 `BuildPublication`，原子保存程序与精确参数证书；重复写入核对完整内容，冲突拒绝。`read_program`／`read_certificate` 按确切身份读取并核对正文、关联与摘要。
-- `PublicationRepository::register` 接收私有 `FrozenBindingRegistration`，锁定原 Run，核对 namespace、owner、原 specification／admission 和合法状态，冻结完整绑定。重复注册必须内容完全相同。
-- `AttemptClaim::from_research`／`from_backtest` 借用原不可伪造 Claim，保留本地所有权确定性；Research 沿用 attempt_number，Backtest 沿用 fencing_token，不自建租约协议。
-- `publish` 接收私有 `CompletedJobCandidate`，核对完整候选、原 Run 锁与修订、真实 Attempt／worker／number／fence／Generation、有效租约，再写全部正文和清单、完成原 Attempt 和 Run。结束更新重新检查租约，提交前立即执行约束与完整读回。已发布时，先核对 Claim 的 Attempt、Worker、序号和 fence 与原获胜记录一致，其他 Claim 返回 OwnershipLost。原获胜 Claim 重放相同结果返回 AlreadyPublished，正文不同则返回 Conflict。
-- `read` 在只读 Repeatable Read 事务中核对全体成员正文和清单、绑定、原 Run 完成状态与结果引用、原成功 Attempt。缺失与损坏分别报错，不缺省空结果，也不重跑交易引擎。
-- `observe` 必须持有写角色，以原 Run 的 FOR UPDATE NOWAIT 区分原事务尚未解决与已解决。锁忙返回 Unresolved；已完整发布返回 Published；确认无发布时返回含绑定、Run 修订和状态的私有 ConfirmedUnpublished。普通 SELECT 查空不能证明事务未提交。该观察不授予新认领或重算许可，后续恢复仍必须按原状态／修订／fence 重新 CAS。
+- 研究受理与回测确认在原事务中登记冻结绑定。迁移 [0099](../database/postgres/migrations/0099_job_result_plan.sql) 检查当前结果计划、四项角色与描述符，拒绝缺字段导致的 SQL 未知值。同一作业不得按新输入重建旧绑定。
+- Worker 先在事务外用原监督任务的退出、回收与独立复核证明构造 [Prepared](../src/publication.rs)。只有确认交接资格后才报告 `candidate_verified`，该事件不证明已提交。研究围栏沿用 attempt_number，回测沿用 fencing_token。
+- `publish` 在原会话内锁定原 Run，核对绑定、修订、取消、执行者、当前 Attempt、围栏、Generation 和有效租约。切换到发布角色，逐项保存正文与清单，在同一事务更新原 Attempt 和 Run，立即执行约束并逐件读回比对。Attempt 依据数据库租约时钟收尾，Run 按业务时钟收尾，分别检查各自时序。相同赢家重放须核对所有引用和原文，相同返回 `AlreadyPublished`，不同返回 `Conflict`。其他尝试返回 `OwnershipLost`。
+- `publication::read` 接收可信主体、作业种类和原 Run ID。用独立 reader 登录开启只读 Repeatable Read 快照，查证授权、唯一赢家、终态、原绑定与引用，先核总字节再逐件查回和复验。调用方须消费完一件的查询结果再发下一条 SQL。当前隔离测试环境只需 `ONLYALPHA_POSTGRES_READER_DSN`、`ONLYALPHA_POSTGRES_TEST_DATABASE` 和 `ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID`。不要求写端凭据、Worker 或策略复跑。
+- `publication::observe_readonly` 只在原作业存在且快照内无正式结果时返回 `Unresolved`，部分发布或孤立成功按损坏拒绝。控制端 `observe` 持单写锁并在原行上执行 `FOR UPDATE NOWAIT`，原连接失效后必须重新取得单写锁。锁忙保持未决。获锁且核对成功后才可返回完整发布，或带绑定、修订和状态的未发布观察。未发布观察不授予新认领或重算许可。
 
-提交链路丢失响应时返回 OutcomeUnknown，继续查询原 Run。不能将网络失败转成 FAILED 或直接重发。真实数据库回归包含拦截实际 COMMIT 前后的网络代理，分别证明未提交回滚、提交结果未传达、未决事务锁和唯一发布。
+发送 COMMIT 前取得当前事务的 xid，驱动返回后查验该 xid 的提交状态并检查原角色和会话。仅在确认提交后报告 `published` 和发布摘要。提交应答丢失、提交期间超时或提交后无法确认时返回 `OutcomeUnknown`，Worker 报告 `publication_unknown` 并停止派发，按原 Run 查证。禁止将未知写成 FAILED、清理原件或直接重发。实库代理分别核对未转发即回滚、持锁未决、已提交但应答被截断三个窗口。
 
 注册、构建保存和正式发布在事务内要求 fsync、full_page_writes 开启，并将 synchronous_commit 至少设置为 on，保留更强的 remote_apply；调用方 off 不会使正式结果异步确认。设置只在当前事务有效。依据 PostgreSQL [WAL 配置](https://www.postgresql.org/docs/18/runtime-config-wal.html)、[行锁](https://www.postgresql.org/docs/18/explicit-locking.html)和[权限](https://www.postgresql.org/docs/18/sql-grant.html)语义；这些设置不能替代部署的实际磁盘可靠性。
 

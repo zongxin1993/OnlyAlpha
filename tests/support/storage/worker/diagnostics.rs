@@ -65,6 +65,7 @@ fn exit_order(events: &[Value], success: bool) -> Result<(), &'static str> {
         dispatched: bool,
         stopped: Option<&'a Value>,
         pending: bool,
+        verified: bool,
     }
     let mut claimed = std::collections::BTreeSet::new();
     let mut active = std::collections::BTreeMap::<&str, Attempt<'_>>::new();
@@ -79,7 +80,9 @@ fn exit_order(events: &[Value], success: bool) -> Result<(), &'static str> {
             | "reap_unconfirmed"
             | "attempt_failed"
             | "cancelled"
-            | "candidate_verified"),
+            | "candidate_verified"
+            | "publication_unknown"
+            | "published"),
         ) = event["event"].as_str()
         else {
             continue;
@@ -107,6 +110,7 @@ fn exit_order(events: &[Value], success: bool) -> Result<(), &'static str> {
                 dispatched: false,
                 stopped: None,
                 pending: false,
+                verified: false,
             };
             active.insert(id, attempt);
             continue;
@@ -123,6 +127,8 @@ fn exit_order(events: &[Value], success: bool) -> Result<(), &'static str> {
         let trace = active.get_mut(id).ok_or("缺少原认领或已收尾")?;
         // 未决后仍可能收到迟到的原句柄和实际 wait，不能续租、派发或交接。
         if (trace.pending && !matches!(name, "child_started" | "stopped"))
+            || (trace.verified
+                && !matches!(name, "published" | "publication_unknown" | "cancelled"))
             || event.get("slot") != trace.claim.get("slot")
             || [
                 "run_id",
@@ -196,7 +202,31 @@ fn exit_order(events: &[Value], success: bool) -> Result<(), &'static str> {
                 {
                     return Err("未派发或异常退出仍交接候选");
                 }
-                active.remove(id);
+                if name == "published"
+                    && (!trace.verified
+                        || !event["publication_fingerprint"]
+                            .as_str()
+                            .is_some_and(|pin| {
+                                pin.len() == 64
+                                    && pin
+                                        .bytes()
+                                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                            }))
+                {
+                    return Err("未复核的候选或发布指纹无效");
+                }
+                if name == "publication_unknown"
+                    && (!trace.verified
+                        || success
+                        || event.get("publication_fingerprint").is_some())
+                {
+                    return Err("未决发布的候选或退出状态不符");
+                }
+                if name == "candidate_verified" {
+                    trace.verified = true;
+                } else {
+                    active.remove(id);
+                }
             }
         }
     }
@@ -213,6 +243,7 @@ pub(super) fn check_exit_order() {
         "dispatched",
         "stopped",
         "candidate_verified",
+        "published",
     ]
     .map(|event| {
         json!({"event":event,"attempt_id":"a","run_id":"r","worker_id":"w",
@@ -226,7 +257,31 @@ pub(super) fn check_exit_order() {
         event["signal"] = Value::Null;
         event["elapsed_ms"] = json!(83);
     }
+    events[5]["publication_fingerprint"] = json!("a".repeat(64));
     exit_order(&events, true).unwrap();
+    exit_order(&events[..5], false).unwrap();
+    assert!(
+        exit_order(&events[..5], true).is_err(),
+        "候选复核不能代替发布"
+    );
+    let mut early = events.to_vec();
+    early.remove(4);
+    assert!(exit_order(&early, false).is_err(), "未复核就发布");
+    let mut twice = events.to_vec();
+    twice.push(events[5].clone());
+    assert!(exit_order(&twice, false).is_err(), "同一次认领重复发布");
+    let mut unknown = events.clone();
+    unknown[5]["event"] = json!("publication_unknown");
+    assert!(
+        exit_order(&unknown, false).is_err(),
+        "提交未知仍签发正式指纹"
+    );
+    unknown[5]
+        .as_object_mut()
+        .unwrap()
+        .remove("publication_fingerprint");
+    exit_order(&unknown, false).unwrap();
+    assert!(exit_order(&unknown, true).is_err(), "提交未知却成功退出");
     assert!(
         exit_order(&events[..4], true).is_err(),
         "正常退出时缺失候选交接"
@@ -294,6 +349,8 @@ pub(super) fn check_exit_order() {
         (4, "elapsed_ms", json!(84)),
         (4, "attempt_number", json!(2)),
         (4, "run_id", json!("other")),
+        (5, "attempt_id", json!("other")),
+        (5, "publication_fingerprint", json!("bad")),
     ] {
         let mut changed = events.clone();
         changed[index][key] = value;
@@ -374,6 +431,8 @@ pub(crate) fn only_idle(events: &[Value], generation: &str) -> bool {
 }
 
 pub(super) async fn check_interrupted_claim() {
+    #[cfg(target_os = "linux")]
+    crate::wire::check_member_stream().await;
     let worker = "22222222-2222-4222-8222-222222222222";
     let generation = "a".repeat(64);
     let ready = json!({"event":"worker_ready","worker_id":worker,"generation":generation});
@@ -419,6 +478,8 @@ pub(super) async fn check_interrupted_claim() {
         "attempt_failed",
         "cancelled",
         "candidate_verified",
+        "publication_unknown",
+        "published",
         "idle",
     ] {
         let mut extra = ready.clone();

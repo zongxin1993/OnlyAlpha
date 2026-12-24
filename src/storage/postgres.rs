@@ -15,6 +15,7 @@ use super::{
 pub(super) mod admission;
 pub(crate) mod attempt;
 pub(super) mod factor_build;
+pub(crate) mod publication;
 mod session;
 pub(crate) use session::{AuthoritySession, AuthorityTransaction, ControlWriter, StorageError};
 
@@ -29,12 +30,30 @@ const SESSION: &str = "SELECT current_database()::text, session_user::text, curr
 // Select the last defining migration for each guard. Compare its raw dollar-
 // quoted body with pg_proc.prosrc, independently of the recorded ledger hash.
 const GUARD_MIGRATIONS: &[(&str, &str)] = &[
-    ("manual_backtest_content_guard", "0098_manual_backtest_evidence"),
-    ("manual_qualification_source_capture", "0098_manual_backtest_evidence"),
-    ("strategy_validation_publication_relation_guard", "0097_backtest_recorded_preparation"),
-    ("backtest_source_scope_guard", "0096_market_acquisition_source"),
-    ("backtest_deployment_registration_guard", "0094_backtest_deployment_authority"),
-    ("backtest_deployment_issuance_guard", "0094_backtest_deployment_authority"),
+    (
+        "manual_backtest_content_guard",
+        "0098_manual_backtest_evidence",
+    ),
+    (
+        "manual_qualification_source_capture",
+        "0098_manual_backtest_evidence",
+    ),
+    (
+        "strategy_validation_publication_relation_guard",
+        "0097_backtest_recorded_preparation",
+    ),
+    (
+        "backtest_source_scope_guard",
+        "0096_market_acquisition_source",
+    ),
+    (
+        "backtest_deployment_registration_guard",
+        "0094_backtest_deployment_authority",
+    ),
+    (
+        "backtest_deployment_issuance_guard",
+        "0094_backtest_deployment_authority",
+    ),
     (
         "native_factor_research_relation_guard",
         "0073_native_factor_authoring_generation",
@@ -46,7 +65,7 @@ const GUARD_MIGRATIONS: &[(&str, &str)] = &[
     ),
     ("factor_build_request_guard", "0079_factor_build_requests"),
     ("factor_enqueue_default_build", "0079_factor_build_requests"),
-    ("job_publication_closure_guard", "0078_job_publication"),
+    ("job_publication_closure_guard", "0099_job_result_plan"),
     (
         "research_publication_causal_reference_guard",
         "0084_research_result_scientific_identity",
@@ -305,12 +324,21 @@ async fn verify_transaction(
 }
 
 async fn verify_deployment_grants(
-    tx: &Transaction<'_>, user: &str, namespace: &str,
+    tx: &Transaction<'_>,
+    user: &str,
+    namespace: &str,
 ) -> Result<(), PreflightError> {
-    let valid: bool = tx.query_one(include_str!("postgres/deployment_login.sql"), &[&user, &namespace])
-        .await.map_err(|_| PreflightError::PostgresPermissions)?
+    let valid: bool = tx
+        .query_one(
+            include_str!("postgres/deployment_login.sql"),
+            &[&user, &namespace],
+        )
+        .await
+        .map_err(|_| PreflightError::PostgresPermissions)?
         .get(0);
-    valid.then_some(()).ok_or(PreflightError::PostgresPermissions)
+    valid
+        .then_some(())
+        .ok_or(PreflightError::PostgresPermissions)
 }
 
 async fn verify_schema(tx: &Transaction<'_>) -> Result<(), PreflightError> {
@@ -330,12 +358,16 @@ async fn verify_schema(tx: &Transaction<'_>) -> Result<(), PreflightError> {
         )
         .ok_or(PreflightError::PostgresSchema)?,
     );
-    let manual = POSTGRES.iter()
+    let manual = POSTGRES
+        .iter()
         .find(|(id, _)| *id == "0098_manual_backtest_evidence")
         .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
         .ok_or(PreflightError::PostgresSchema)?;
     let schema = tx
-        .query_one(include_str!("postgres/schema.sql"), &[&names, &sources, &manual])
+        .query_one(
+            include_str!("postgres/schema.sql"),
+            &[&names, &sources, &manual],
+        )
         .await
         .map_err(|_| PreflightError::PostgresSchema)?;
     if !schema.get::<_, bool>(0) {

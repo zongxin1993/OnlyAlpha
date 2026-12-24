@@ -187,7 +187,38 @@ impl<'a> Run<'a> {
                 });
                 "finished_at"
             }
-            (_, "COMPLETED") => return Err(Error::Unavailable),
+            ("RUNNING", "COMPLETED") => {
+                let last = self.last.ok_or(Error::Missing)?;
+                // Run 用业务时钟。Attempt 已在自身的数据库租约窗口内核验。
+                check(
+                    last["state"] == "SUCCEEDED"
+                        && timestamp(row, "finished_at")? >= timestamp(row, "started_at")?,
+                )?;
+                super::pin(&row["research_result_fingerprint"])?;
+                super::pin(&row["artifact_content_fingerprint"])?;
+                let [causal] = row["calculation_execution_evidence_fingerprints"]
+                    .as_array()
+                    .ok_or(Error::Invalid)?
+                    .as_slice()
+                else {
+                    return Err(Error::Invalid);
+                };
+                super::pin(causal)?;
+                unchanged(
+                    previous,
+                    row,
+                    &[
+                        "revision",
+                        "state",
+                        "finished_at",
+                        "research_result_fingerprint",
+                        "artifact_content_fingerprint",
+                        "calculation_execution_evidence_fingerprints",
+                    ],
+                )?;
+                self.current = row;
+                return Ok(());
+            }
             _ => return Err(Error::Invalid),
         };
         unchanged(
@@ -266,24 +297,23 @@ impl<'a> Run<'a> {
                 )?;
             }
         }
-        let cause = match state {
-            "ACTIVE" => {
+        let cause = match (run, state) {
+            (_, "ACTIVE") => {
                 check(row["finished_at"].is_null())?;
                 None
             }
-            "EXPIRED" => {
+            (_, "EXPIRED") => {
                 check(timestamp(row, "finished_at")? >= expires)?;
                 Some(("OPERATIONAL", "LEASE_EXPIRED", "租约已过期"))
             }
-            "CANCELLED" if run == "CANCEL_REQUESTED" => {
+            ("CANCEL_REQUESTED", "CANCELLED") | ("RUNNING", "SUCCEEDED") => {
                 check((beat..expires).contains(&timestamp(row, "finished_at")?))?;
                 None
             }
-            "FAILED" if run == "RUNNING" => {
+            ("RUNNING", "FAILED") => {
                 check((beat..expires).contains(&timestamp(row, "finished_at")?))?;
                 Some(failure_reason(row)?)
             }
-            "SUCCEEDED" => return Err(Error::Unavailable),
             _ => return Err(Error::Invalid),
         };
         failure(row, cause)?;
@@ -297,6 +327,7 @@ impl<'a> Run<'a> {
                 .last
                 .is_some_and(|a| a["state"] == "ACTIVE" || retry_pending(a, self.count)),
             "CANCELLED" | "FAILED" | "QUEUED" => self.last.is_none_or(|a| a["state"] != "ACTIVE"),
+            "COMPLETED" => self.last.is_some_and(|a| a["state"] == "SUCCEEDED"),
             _ => false,
         })
     }

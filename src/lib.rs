@@ -18,6 +18,7 @@ pub mod factor_confirmation;
 mod integration;
 pub mod market_source;
 mod memory;
+pub mod publication;
 pub mod research_dataset;
 pub(crate) mod research_novelty;
 pub mod runtime_generation;

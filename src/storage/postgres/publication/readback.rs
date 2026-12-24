@@ -1,0 +1,542 @@
+//! 写者逐件对比已核验的候选，独立读者从同一快照重新构造和校验全部正式内容。
+use super::*;
+use crate::admission::{CommandId, backtest_result_plan};
+use tokio_postgres::Row;
+
+pub(super) struct Scope<'a> {
+    namespace: &'a str,
+    owner: &'a str,
+    kind: RunCommandKind,
+    run: &'a CommandId,
+}
+
+struct Header {
+    binding: Value,
+    binding_id: String,
+    winner: Winner,
+    manifest: String,
+    fingerprint: String,
+    ids: References,
+    causal: Option<Vec<String>>,
+}
+
+pub(super) fn joined(
+    join: &Value,
+    run: &CommandId,
+    generation: &str,
+    attempt: &CommandId,
+    worker: &str,
+    number: i32,
+    fence: i64,
+) -> bool {
+    join == &json!({"run_id":run.as_str(),"generation":generation,
+        "attempt_id":attempt.as_str(),"worker_id":worker,"attempt_number":number,"fence":fence})
+}
+
+fn valid(condition: bool) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Integrity)
+    }
+}
+
+fn verify_copy(member: &Member, digest: &str, stored: (&str, &str, &str)) -> Result<()> {
+    if stored == (member.descriptor.as_str(), member.content.as_str(), digest) {
+        Ok(())
+    } else {
+        Err(Error::Conflict)
+    }
+}
+
+fn check_closure(
+    completed: bool,
+    published: bool,
+    members: i64,
+    winners: i64,
+    empty_references: bool,
+) -> Result<()> {
+    if completed {
+        valid(published && members == 4 && winners == 1)
+    } else {
+        valid(!published && members == 0 && winners == 0 && empty_references)?;
+        Err(Error::NotPublished)
+    }
+}
+
+fn checked(raw: &str, digest: &str, limit: usize) -> Result<Value> {
+    let value = parse_record(raw.as_bytes(), limit).map_err(|_| Error::Integrity)?;
+    valid(canonical(&value).map_err(|_| Error::Integrity)?.1 == digest)?;
+    Ok(value)
+}
+
+impl Header {
+    // 已由同一事务核对原 Claim 与获胜 Attempt。清单一致后仍须逐件逐字节对比。
+    fn verify_replay(&self, prepared: &Prepared) -> Result<()> {
+        if self.binding_id != prepared.binding_fingerprint
+            || !self.matches(&prepared.inventory, &prepared.references)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn verify_members(
+        &self,
+        run: &CommandId,
+        members: &[Member],
+        digests: &[String],
+    ) -> Result<()> {
+        let index = inventory(&self.binding_id, members)?;
+        valid(index.digests == digests)?;
+        let ids = publication::verify(&self.binding, members).map_err(|_| Error::Integrity)?;
+        let join = publication::join(members).map_err(|_| Error::Integrity)?;
+        let winner = &self.winner;
+        valid(
+            self.matches(&index, &ids)
+                && joined(
+                    &join,
+                    run,
+                    self.binding["runtime_generation"]
+                        .as_str()
+                        .ok_or(Error::Integrity)?,
+                    &winner.attempt,
+                    &winner.worker,
+                    winner.number,
+                    winner.fence,
+                ),
+        )
+    }
+
+    fn matches(&self, index: &Inventory, ids: &References) -> bool {
+        self.manifest == index.manifest
+            && self.fingerprint == index.fingerprint
+            && self.ids == *ids
+            && match ids {
+                References::Research { .. } => {
+                    self.causal.as_deref() == Some(std::slice::from_ref(&index.causal))
+                }
+                References::Backtest { .. } => self.causal.is_none(),
+            }
+    }
+}
+
+impl<'a> Scope<'a> {
+    pub(super) fn new(
+        namespace: &'a str,
+        owner: &'a str,
+        kind: RunCommandKind,
+        run: &'a CommandId,
+    ) -> Self {
+        Self {
+            namespace,
+            owner,
+            kind,
+            run,
+        }
+    }
+
+    async fn header(&self, tx: &Transaction<'_>) -> Result<Header> {
+        let (table, job) = attempt::tables(self.kind);
+        let fields = match self.kind {
+            RunCommandKind::Research =>
+                "r.origin_kind='GENERAL' AND r.specification_schema_version=6 AND r.revision=2
+                    AND r.artifact_content_fingerprint=p.publication_fingerprint AS consistent,
+                 r.research_result_fingerprint IS NULL AND r.artifact_content_fingerprint IS NULL
+                    AND cardinality(r.calculation_execution_evidence_fingerprints)=0 AS empty_references,
+                 r.research_result_fingerprint AS scientific, r.calculation_execution_evidence_fingerprints AS causal",
+            RunCommandKind::Backtest =>
+                "r.specification_schema_version=4 AND r.admission_resolution_schema_version=3
+                    AND r.last_attempt_number=p.attempt_number AND r.revision=p.attempt_number::bigint+1
+                    AND r.result_fingerprint=p.publication_fingerprint AS consistent,
+                 r.result_fingerprint IS NULL AND r.evidence_fingerprint IS NULL
+                    AND r.determinism_fingerprint IS NULL AS empty_references,
+                 r.evidence_fingerprint AS evidence, r.determinism_fingerprint AS determinism,
+                 CASE WHEN octet_length(r.admission_resolution_payload::text)<=8388608
+                    THEN r.admission_resolution_payload::text END AS admission",
+        };
+        let row = tx
+            .query_opt(
+                &format!(
+                    "SELECT b.binding_fingerprint,b.payload,b.specification_fingerprint,b.admission_fingerprint,
+            r.state,(SELECT count(*) FROM public.{table}_attempt a
+                WHERE a.run_id=r.run_id AND a.state='SUCCEEDED') AS winners,
+            r.specification_fingerprint=b.specification_fingerprint
+              AND r.admission_resolution_fingerprint=b.admission_fingerprint
+              AND r.cancel_requested_at IS NULL AND r.failure_phase IS NULL
+              AND r.failure_code IS NULL AND r.failure_detail IS NULL
+              AND isfinite(r.queued_at) AND isfinite(r.started_at) AND isfinite(r.finished_at)
+              AND r.queued_at<=r.started_at AND r.started_at<=r.finished_at
+              AND p.binding_fingerprint=b.binding_fingerprint AS linked,
+            CASE WHEN octet_length(r.specification_payload::text)<=8388608
+                THEN r.specification_payload::text END AS spec,
+            p.attempt_id::text,p.worker_id::text,p.attempt_number,p.fence,p.manifest_payload,
+            p.publication_fingerprint,{fields}
+            FROM public.job_frozen_binding b
+            JOIN public.{table} r ON r.run_id=b.run_id
+            LEFT JOIN public.job_publication p ON p.job_kind=b.job_kind AND p.run_id=b.run_id
+            WHERE b.job_kind=$1 AND b.run_id=$2::text::uuid
+              AND b.owner_id=$3 AND b.namespace_id=$4::text::uuid"
+                ),
+                &[&job, &self.run.as_str(), &self.owner, &self.namespace],
+            )
+            .await?;
+        let Some(row) = row else {
+            let exists = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM public.job_frozen_binding
+                WHERE job_kind=$1 AND run_id=$2::text::uuid)",
+                    &[&job, &self.run.as_str()],
+                )
+                .await?;
+            return Err(if exists.try_get(0)? {
+                Error::Denied
+            } else {
+                Error::MissingEvidence
+            });
+        };
+        let count = tx
+            .query_one(
+                "SELECT count(*),COALESCE(sum(octet_length(content)),0)::bigint
+            FROM public.job_result_member WHERE job_kind=$1 AND run_id=$2::text::uuid",
+                &[&job, &self.run.as_str()],
+            )
+            .await?;
+        let n: i64 = count.try_get(0)?;
+        let bytes: i64 = count.try_get(1)?;
+        if n > 1024 || bytes > MAX_BODY as i64 {
+            return Err(Error::BudgetExceeded);
+        }
+        check_closure(
+            row.try_get::<_, &str>("state")? == "COMPLETED",
+            row.try_get::<_, Option<&str>>("attempt_id")?.is_some(),
+            n,
+            row.try_get("winners")?,
+            row.try_get::<_, Option<bool>>("empty_references")? == Some(true),
+        )?;
+        valid(
+            row.try_get::<_, Option<bool>>("consistent")? == Some(true)
+                && row.try_get::<_, Option<bool>>("linked")? == Some(true),
+        )?;
+        let binding_id: String = row.try_get("binding_fingerprint")?;
+        let binding = self.binding(&row, &binding_id)?;
+        let winner = Winner {
+            attempt: CommandId::parse(row.try_get("attempt_id")?).map_err(|_| Error::Integrity)?,
+            worker: row.try_get("worker_id")?,
+            number: row.try_get("attempt_number")?,
+            fence: row.try_get("fence")?,
+        };
+        winner.verify(tx, self.kind, self.run).await?;
+        let (ids, causal) = match self.kind {
+            RunCommandKind::Research => (
+                References::Research {
+                    scientific: row.try_get("scientific")?,
+                },
+                Some(row.try_get("causal")?),
+            ),
+            RunCommandKind::Backtest => (
+                References::Backtest {
+                    evidence: row.try_get("evidence")?,
+                    determinism: row.try_get("determinism")?,
+                },
+                None,
+            ),
+        };
+        Ok(Header {
+            binding,
+            binding_id,
+            winner,
+            ids,
+            causal,
+            manifest: row.try_get("manifest_payload")?,
+            fingerprint: row.try_get("publication_fingerprint")?,
+        })
+    }
+
+    fn binding(&self, row: &Row, id: &str) -> Result<Value> {
+        let body: &str = row.try_get("payload")?;
+        let binding = checked(body, id, attempt::BINDING_LIMIT)?;
+        let spec_id: &str = row.try_get("specification_fingerprint")?;
+        let raw = row
+            .try_get::<_, Option<&str>>("spec")?
+            .ok_or(Error::BudgetExceeded)?;
+        let spec = checked(raw, spec_id, 8 << 20)?;
+        let work = &binding["runtime_work_binding"];
+        valid(
+            sha256_hex(body.as_bytes()) == id
+                && binding["schema_version"] == 1
+                && binding["scope"]
+                    == json!({"namespace":self.namespace,"owner":self.owner,"run_id":self.run.as_str()})
+                && binding["kind"] == attempt::tables(self.kind).1
+                && binding["specification_fingerprint"] == spec_id
+                && binding["runtime_generation"] == spec["runtime_generation_fingerprint"]
+                && work["generation_fingerprint"] == binding["runtime_generation"]
+                && work["actor"] == self.owner
+                && work["work_id"] == self.run.as_str(),
+        )?;
+        match self.kind {
+            RunCommandKind::Research => {
+                valid(
+                    sha256_hex(raw.as_bytes()) == spec_id
+                        && spec["schema_version"] == 6
+                        && spec["kind"] == "TIME_SERIES_FACTOR_RESEARCH"
+                        && work["reason"] == "research"
+                        && binding["market"]["dataset_snapshot"]
+                            == spec["dataset_snapshot_fingerprint"]
+                        && binding["target_expressions"] == json!([spec["target_expression"]])
+                        && binding["execution_configuration"]
+                            == canonical(&spec["study"]).map_err(|_| Error::Integrity)?.1
+                        && binding["kernel_artifact"] == spec["algorithm_artifact_fingerprint"]
+                        && binding["factor_bindings"][0]["revision"]
+                            == spec["revision"]["revision_fingerprint"]
+                        && binding["factor_bindings"][0]["expression"]
+                            == spec["candidate"]["expression"]
+                        && binding["factor_bindings"][0]["expression_fingerprint"]
+                            == spec["candidate"]["graph_fingerprint"],
+                )?;
+            }
+            RunCommandKind::Backtest => {
+                let admission_id: &str = row.try_get("admission_fingerprint")?;
+                let auth = checked(
+                    row.try_get::<_, Option<&str>>("admission")?
+                        .ok_or(Error::BudgetExceeded)?,
+                    admission_id,
+                    8 << 20,
+                )?;
+                valid(
+                    spec["schema_version"] == 4
+                        && spec["contract"] == "ONLYALPHA_BACKTEST_SPECIFICATION_V4"
+                        && binding["contract"] == "ONLYALPHA_FROZEN_BACKTEST_V1"
+                        && binding["admission_fingerprint"] == admission_id
+                        && auth["contract"] == "ONLYALPHA_BACKTEST_ADMISSION_V3"
+                        && auth["schema_version"] == 3
+                        && auth["specification_fingerprint"] == spec_id
+                        && auth["owner"] == self.owner
+                        && auth["namespace"] == self.namespace
+                        && auth["run_id"] == self.run.as_str()
+                        && auth["command_id"] == binding["command_id"]
+                        && auth["runtime_work_binding"] == *work
+                        && auth["preparation_command_id"] == binding["preparation_command_id"]
+                        && auth["preparation_fingerprint"] == binding["preparation_fingerprint"]
+                        && spec["preparation_fingerprint"] == binding["preparation_fingerprint"]
+                        && binding["input_fingerprint"] == spec["input_fingerprint"]
+                        && work["reason"] == "backtest"
+                        && binding["result_plan"]
+                            == backtest_result_plan(&spec["source"])
+                                .map_err(|_| Error::Integrity)?,
+                )?;
+            }
+        }
+        Ok(binding)
+    }
+
+    // query_opt 在返回单行前读到流尾并检查末尾错误，每次只传送一个成员。
+    async fn member(&self, tx: &Transaction<'_>, key: &str) -> Result<Row> {
+        tx.query_opt(
+            "SELECT descriptor,content,content_fingerprint FROM public.job_result_member
+            WHERE job_kind=$1 AND run_id=$2::text::uuid AND member_key=$3",
+            &[&attempt::tables(self.kind).1, &self.run.as_str(), &key],
+        )
+        .await?
+        .ok_or(Error::Integrity)
+    }
+
+    pub(super) async fn verify_candidate(
+        &self,
+        tx: &Transaction<'_>,
+        claim: &Claim,
+        prepared: &Prepared,
+    ) -> Result<()> {
+        let head = self.header(tx).await?;
+        if !head.winner.matches(claim) {
+            return Err(Error::OwnershipLost);
+        }
+        head.verify_replay(prepared)?;
+        for (member, digest) in prepared.members.iter().zip(&prepared.inventory.digests) {
+            let row = self.member(tx, &member.key).await?;
+            verify_copy(
+                member,
+                digest,
+                (
+                    row.try_get("descriptor")?,
+                    row.try_get("content")?,
+                    row.try_get("content_fingerprint")?,
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn read(&self, tx: &Transaction<'_>) -> Result<Published> {
+        let head = self.header(tx).await?;
+        let plan = head.binding["result_plan"]["members"]
+            .as_array()
+            .ok_or(Error::Integrity)?;
+        valid(plan.len() == 4)?;
+        let mut members = Vec::with_capacity(4);
+        let mut digests = Vec::with_capacity(4);
+        for descriptor in plan {
+            let key = descriptor["key"].as_str().ok_or(Error::Integrity)?;
+            valid(members.iter().all(|member: &Member| member.key != key))?;
+            let row = self.member(tx, key).await?;
+            members.push(Member {
+                key: key.to_owned(),
+                descriptor: row.try_get("descriptor")?,
+                content: row.try_get("content")?,
+            });
+            digests.push(row.try_get::<_, String>("content_fingerprint")?);
+        }
+        head.verify_members(self.run, &members, &digests)?;
+        Ok(Published {
+            binding: head.binding,
+            members,
+            fingerprint: head.fingerprint,
+            attempt: head.winner.attempt,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::publication::research_candidate;
+
+    fn research_row(binding: Value, prepared: &Prepared) -> Header {
+        let References::Research { scientific } = &prepared.references else {
+            panic!("expected research");
+        };
+        Header {
+            binding,
+            binding_id: prepared.binding_fingerprint.clone(),
+            winner: Winner {
+                attempt: CommandId::parse(&prepared.attempt).unwrap(),
+                worker: prepared.join["worker_id"].as_str().unwrap().to_owned(),
+                fence: 1,
+                number: 1,
+            },
+            manifest: prepared.inventory.manifest.clone(),
+            fingerprint: prepared.inventory.fingerprint.clone(),
+            ids: References::Research {
+                scientific: scientific.clone(),
+            },
+            causal: Some(vec![prepared.inventory.causal.clone()]),
+        }
+    }
+
+    #[test]
+    fn cold_read_binds_all_four_research_members_to_the_original_winner_and_run() {
+        let (binding, mut original) = research_candidate(&"a".repeat(64));
+        let run = CommandId::parse(binding["scope"]["run_id"].as_str().unwrap()).unwrap();
+        let mut row = research_row(binding, &original);
+        let members = &mut original.members;
+        let digests = &original.inventory.digests;
+        row.verify_members(&run, members, digests).unwrap();
+        assert!(
+            row.verify_members(&run, &members[..3], &digests[..3])
+                .is_err()
+        );
+        assert!(
+            row.verify_members(&row.winner.attempt, members, digests)
+                .is_err()
+        );
+        row.winner.fence += 1;
+        assert!(row.verify_members(&run, members, digests).is_err());
+        row.winner.fence -= 1;
+        let (_, other) = research_candidate(&"b".repeat(64));
+        assert_ne!(row.ids, other.references);
+        let expected = std::mem::replace(&mut row.ids, other.references);
+        assert!(row.verify_members(&run, members, digests).is_err());
+        row.ids = expected;
+        // 连同成员摘要、清单和总摘要一起替换，仍要校验正文与原因果链。
+        members[0].content = members[3].content.clone();
+        let replaced = inventory(&row.binding_id, members).unwrap();
+        row.manifest = replaced.manifest;
+        row.fingerprint = replaced.fingerprint;
+        assert!(
+            row.verify_members(&run, members, &replaced.digests)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn same_winner_replay_requires_the_original_manifest_and_run_references() {
+        let (binding, original) = research_candidate(&"a".repeat(64));
+        let (_, other) = research_candidate(&"b".repeat(64));
+        assert_eq!(other.join, original.join);
+        let mut row = research_row(binding, &original);
+        row.verify_replay(&original).unwrap();
+        for (member, digest) in original.members.iter().zip(&original.inventory.digests) {
+            verify_copy(
+                member,
+                digest,
+                (&member.descriptor, &member.content, digest),
+            )
+            .unwrap();
+            let changed = format!("{} ", member.content);
+            assert!(matches!(
+                verify_copy(member, digest, (&member.descriptor, &changed, digest)),
+                Err(Error::Conflict)
+            ));
+        }
+        assert!(matches!(row.verify_replay(&other), Err(Error::Conflict)));
+        let expected = std::mem::replace(&mut row.ids, other.references);
+        assert!(matches!(row.verify_replay(&original), Err(Error::Conflict)));
+        row.ids = expected;
+        row.fingerprint = other.inventory.fingerprint;
+        assert!(matches!(row.verify_replay(&original), Err(Error::Conflict)));
+    }
+
+    #[test]
+    fn incomplete_or_duplicate_success_is_not_an_absent_publication() {
+        let check = check_closure;
+        assert!(matches!(
+            check(false, false, 0, 0, true),
+            Err(Error::NotPublished)
+        ));
+        assert!(check(true, true, 4, 1, false).is_ok());
+        for result in [
+            check(false, false, 0, 1, true),
+            check(false, false, 0, 0, false),
+            check(false, false, 1, 0, true),
+            check(false, true, 0, 0, true),
+            check(true, false, 4, 1, false),
+            check(true, true, 3, 1, false),
+            check(true, true, 4, 2, false),
+        ] {
+            assert!(matches!(result, Err(Error::Integrity)));
+        }
+    }
+
+    #[test]
+    fn published_references_must_match_verified_content_even_when_well_formed() {
+        let (binding, original) = research_candidate(&"a".repeat(64));
+        let mut row = research_row(binding, &original);
+        let index = original.inventory;
+        let scientific = original.references;
+        assert!(row.matches(&index, &scientific));
+        assert!(!row.matches(
+            &index,
+            &References::Research {
+                scientific: "d".repeat(64)
+            }
+        ));
+        row.causal = Some(vec![index.causal.clone(), "f".repeat(64)]);
+        assert!(!row.matches(&index, &scientific));
+        row.causal = None;
+        assert!(!row.matches(&index, &scientific));
+        row.ids = References::Backtest {
+            evidence: "a".repeat(64),
+            determinism: "b".repeat(64),
+        };
+        assert!(row.matches(&index, &row.ids));
+        assert!(!row.matches(
+            &index,
+            &References::Backtest {
+                evidence: "b".repeat(64),
+                determinism: "a".repeat(64)
+            }
+        ));
+        row.fingerprint = "f".repeat(64);
+        assert!(!row.matches(&index, &row.ids));
+    }
+}

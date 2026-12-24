@@ -25,6 +25,7 @@ pub(crate) const PROBE_SHA256: &str =
 
 use calculation::{Computation, Result, Run, checked, text};
 pub(super) use economic_trace::digest as economic_trace_digest;
+pub(crate) use economic_trace::from_records as verify_economic_trace;
 pub(super) use failure::ComputationFailure;
 pub(super) use probe::probe;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

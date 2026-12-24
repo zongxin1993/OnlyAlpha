@@ -1,4 +1,4 @@
-//! 黑盒接管。业务行只经产品入口创建和取消，观察端只能读和持锁。
+//! 黑盒接管。业务行只经产品入口创建和取消。发布约束反例仅在原作业的回滚事务内执行。
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use onlyalpha::publication::{self, Observation};
 use onlyalpha_json::{Value, json, parse_record};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -21,7 +22,7 @@ use tokio_postgres::{Client, Config, NoTls, config::Host, error::SqlState};
 
 use super::{
     NODE_DSN, RunCommandKind, WAIT,
-    admission_recovery::{read_frame, write_frame},
+    admission_recovery::write_frame,
     claim_sql::tables,
     confirmation_commit_reply::relay_dsn,
     derived_run, isolated_config, required,
@@ -374,7 +375,9 @@ impl Queue {
                     CASE WHEN state='ACTIVE' THEN finished_at IS NULL
                          WHEN state='EXPIRED' THEN finished_at>=lease_expires_at AND failure_code='LEASE_EXPIRED'
                              AND failure_phase='OPERATIONAL' AND failure_detail='租约已过期'
-                         WHEN state='CANCELLED' THEN finished_at>=last_heartbeat_at AND finished_at<lease_expires_at AND failure_code IS NULL
+                         WHEN state IN ('CANCELLED','SUCCEEDED') THEN finished_at>=last_heartbeat_at
+                              AND finished_at<lease_expires_at AND failure_code IS NULL
+                              AND failure_phase IS NULL AND failure_detail IS NULL
                          WHEN state='FAILED' THEN finished_at>=last_heartbeat_at AND finished_at<lease_expires_at AND failure_code IS NOT NULL
                          ELSE false END
              FROM public.research_run_attempt WHERE run_id=$1::text::uuid ORDER BY attempt_number",
@@ -423,7 +426,7 @@ impl Queue {
             let mut heartbeat = None;
             assert!(matches!(
                 state,
-                "ACTIVE" | "EXPIRED" | "FAILED" | "CANCELLED"
+                "ACTIVE" | "EXPIRED" | "FAILED" | "CANCELLED" | "SUCCEEDED"
             ));
             let last = renewals + usize::from(state != "ACTIVE");
             for index in 0..=last {
@@ -460,6 +463,103 @@ impl Queue {
 
     pub(super) async fn unpublished(&mut self, receipt: &Value) {
         self.unpublished_job("RESEARCH", receipt).await;
+    }
+
+    // 只使用当前隔离空间及原命令创建的行，先取单写锁，再锁原 Run。
+    // 所有拒绝检查都显式回滚，断言失败时由 Transaction 的 Drop 兜底。
+    async fn publication_probe(
+        &mut self,
+        kind: &str,
+        run: &str,
+    ) -> tokio_postgres::Transaction<'_> {
+        self.writer(0).await;
+        let tx = self.client.transaction().await.unwrap();
+        limits::apply(&tx).await.unwrap();
+        assert!(
+            tx.query_one("SELECT pg_try_advisory_xact_lock(1329199301,5)", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        let table = table_for(kind);
+        tx.query_one(
+            &format!(
+                "SELECT run_id FROM public.{table} WHERE run_id=$1::text::uuid FOR UPDATE NOWAIT"
+            ),
+            &[&run],
+        )
+        .await
+        .unwrap();
+        tx.batch_execute("SET LOCAL ROLE onlyalpha_job_publisher")
+            .await
+            .unwrap();
+        tx
+    }
+
+    async fn reject_orphan_success(&mut self, kind: &str, run: &str, attempt: &str) {
+        let expected = [(kind, run, "RUNNING")];
+        let before = self.controls(&expected).await;
+        let tx = self.publication_probe(kind, run).await;
+        let table = table_for(kind);
+        let sql = format!(
+            "UPDATE public.{table}_attempt SET state='SUCCEEDED',finished_at=clock_timestamp()
+             WHERE run_id=$1::text::uuid AND attempt_id=$2::text::uuid AND state='ACTIVE'
+               AND lease_expires_at>clock_timestamp()"
+        );
+        let changed = tx.execute(&sql, &[&run, &attempt]).await.unwrap();
+        assert_eq!(
+            changed, 1,
+            "必须真实命中原 ACTIVE，不能把零更新当作约束拒绝"
+        );
+        let check = tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await;
+        tx.rollback().await.unwrap();
+        let error = check.expect_err("无正式发布的成功 Attempt 未被拒绝");
+        let error = error.as_db_error().unwrap();
+        assert_eq!(error.code(), &SqlState::RAISE_EXCEPTION);
+        assert_eq!(
+            error.message(),
+            "JOB_SUCCESSFUL_ATTEMPT_PUBLICATION_MISMATCH"
+        );
+        assert_eq!(self.controls(&expected).await, before);
+    }
+
+    async fn reject_result_mutation(&mut self, kind: &str, run: &str) {
+        for (table, column) in [
+            ("job_frozen_binding", "payload"),
+            ("job_result_member", "content"),
+            ("job_publication", "manifest_payload"),
+        ] {
+            for op in [
+                format!("UPDATE public.{table} SET {column}={column}"),
+                format!("DELETE FROM public.{table}"),
+            ] {
+                let tx = self.publication_probe(kind, run).await;
+                let result = tx
+                    .execute(
+                        &format!("{op} WHERE job_kind=$1 AND run_id=$2::text::uuid"),
+                        &[&kind, &run],
+                    )
+                    .await;
+                tx.rollback().await.unwrap();
+                let error = result.expect_err("发布角色不应允许修改或删除已发布原件");
+                assert_eq!(error.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+            }
+        }
+        // 发布角色有权更新 Attempt 收尾列。用合法列验证不可变约束本身也能拒绝。
+        let tx = self.publication_probe(kind, run).await;
+        let table = table_for(kind);
+        let sql = format!(
+            "UPDATE public.{table}_attempt SET finished_at=finished_at+interval '1 microsecond'
+             WHERE run_id=$1::text::uuid AND state='SUCCEEDED'"
+        );
+        let changed = tx.execute(&sql, &[&run]).await.unwrap();
+        assert_eq!(changed, 1);
+        let check = tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await;
+        tx.rollback().await.unwrap();
+        let error = check.expect_err("已完成的 Attempt 不得改写");
+        let error = error.as_db_error().unwrap();
+        assert_eq!(error.code(), &SqlState::RAISE_EXCEPTION);
+        assert_eq!(error.message(), "JOB_TERMINAL_IMMUTABLE");
     }
 
     pub(super) async fn unpublished_job(&mut self, kind: &str, receipt: &Value) {
@@ -690,6 +790,84 @@ async fn assert_dispatch(queue: &Queue, events: &[Value], run: &str) -> String {
     attempt.clone()
 }
 
+pub(super) async fn assert_published(kind: &str, receipt: &Value, attempt: &str, event: &Value) {
+    let run = receipt["run_id"].as_str().unwrap();
+    assert_eq!(event["event"], "published");
+    assert_eq!(event["kind"], kind);
+    assert_eq!(event["run_id"], run);
+    assert_eq!(event["attempt_id"], attempt);
+    let kind = match kind {
+        "RESEARCH" => RunCommandKind::Research,
+        "BACKTEST" => RunCommandKind::Backtest,
+        _ => panic!("未知作业类型"),
+    };
+    assert_readback(
+        kind,
+        run,
+        attempt,
+        event["publication_fingerprint"].as_str().unwrap(),
+        receipt["binding_fingerprint"].as_str().unwrap(),
+    )
+    .await;
+}
+
+// 原 Worker 已退出。分别经独立低权限读者和错误主体读取，不复用写端的候选。
+async fn assert_readback(
+    kind: RunCommandKind,
+    run: &str,
+    attempt: &str,
+    fingerprint: &str,
+    binding: &str,
+) {
+    let id = crate::CommandId::parse(run).unwrap();
+    let other =
+        crate::AuthenticatedSubject::from_authenticated_identity("unrelated-operator").unwrap();
+    assert!(matches!(
+        publication::read(&other, kind, &id).await,
+        Err(publication::Error::Denied)
+    ));
+    let published = publication::read(&crate::subject(), kind, &id)
+        .await
+        .unwrap();
+    assert_eq!(published.attempt().as_str(), attempt);
+    assert_eq!(published.fingerprint(), fingerprint);
+    assert_eq!(
+        crate::sha256(&onlyalpha_json::compact_bytes(published.binding())),
+        binding
+    );
+    let keys = match kind {
+        RunCommandKind::Research => [
+            "calculation_values",
+            "causal_evidence",
+            "research_report",
+            "statistics",
+        ],
+        RunCommandKind::Backtest => [
+            "causal_evidence",
+            "close_curve",
+            "economic_result",
+            "execution_facts",
+        ],
+    };
+    let members = keys.map(|key| {
+        let body = published.member(key).unwrap();
+        assert!(!body.is_empty());
+        let raw = published.descriptor(key).unwrap();
+        let descriptor = parse_record(raw.as_bytes(), 8192).unwrap();
+        assert_eq!(descriptor["key"], key);
+        assert_eq!(descriptor["kind"], key.to_ascii_uppercase());
+        json!({"key":key, "descriptor_fingerprint":crate::sha256(raw.as_bytes()),
+            "content_fingerprint":crate::sha256(body.as_bytes())})
+    });
+    let manifest =
+        json!({"contract":"PG_JOB_RESULT_V1","binding_fingerprint":binding,"members":members});
+    assert_eq!(
+        crate::sha256(&onlyalpha_json::compact_bytes(&manifest)),
+        fingerprint
+    );
+    assert!(published.member("missing").is_none());
+}
+
 include!("../../issue/test_storage_takeover_isolates_queue_failures.rs");
 
 async fn isolate_jobs_in_batch() {
@@ -716,7 +894,7 @@ async fn isolate_jobs_in_batch() {
         &queue,
         &queued,
         "A",
-        Fault::None,
+        Fault::BeforePublish,
         Some(&copy.0),
         Some((b_id, "MISSING_EVIDENCE")),
     )
@@ -746,7 +924,7 @@ async fn isolate_jobs_in_batch() {
         &queue,
         &pending,
         "A",
-        Fault::None,
+        Fault::BeforePublish,
         None,
         Some((a_id, "UNRESOLVED")),
     )
@@ -779,7 +957,7 @@ async fn isolate_jobs_in_batch() {
         "B 已到恢复时点，不能用来证明 A 和 C 同批"
     );
     let pending = [cancelling[0], cancelling[1], (R, c_id, "QUEUED")];
-    let events = worker_all(&queue, &pending, "A", Fault::None, None, None).await;
+    let events = worker_all(&queue, &pending, "A", Fault::BeforePublish, None, None).await;
     let c_attempt = assert_dispatch(&queue, &events, c_id).await;
     assert_eq!(queue.attempts(a_id, &["EXPIRED"]).await[0].0, a_attempt);
     cancel(&third, &c).await;
@@ -838,7 +1016,7 @@ async fn blocked_page_keeps_next_run_visible() {
         held.iter().map(|r| r.get::<_, &str>(0)).collect::<Vec<_>>(),
         [a_id, b_id]
     );
-    let worker = Worker::start(&queue, &before, Fault::None).await;
+    let worker = Worker::start(&queue, &before, Fault::BeforePublish).await;
     let events = worker.finish(false).await;
     lock.rollback().await.unwrap();
     drop(client);
@@ -886,6 +1064,10 @@ pub(super) enum Fault {
     None,
     BeforeCommit,
     AfterCommit,
+    BeforePublish,
+    DispatchBeforePublish,
+    HoldPublish,
+    AfterPublish,
     BeforeBegin,
     SignalAndSetting,
     InFlight,
@@ -900,7 +1082,20 @@ pub(super) enum Fault {
     Mixed(mixed::Pages),
 }
 
+impl Fault {
+    pub(super) fn interrupts_publication(self) -> bool {
+        matches!(
+            self,
+            Self::BeforePublish
+                | Self::DispatchBeforePublish
+                | Self::HoldPublish
+                | Self::AfterPublish
+        )
+    }
+}
+
 include!("../../issue/test_attempt_retry_limit.rs");
+include!("../../issue/test_attempt_publication_reply_loss.rs");
 
 pub(super) enum Barrier {
     Scheduling(oneshot::Sender<()>),
@@ -914,6 +1109,8 @@ pub(super) enum Barrier {
     },
     ClaimPending(wire::Claim, oneshot::Sender<()>),
     LostReply(wire::Claim),
+    PublicationPending(wire::Publication, oneshot::Sender<()>),
+    PublicationInterrupted(wire::Publication),
     SpotClaim(Instant),
     LaunchDispatch(LaunchAction, oneshot::Sender<()>),
     LaunchCommit(LaunchAction, Instant),
@@ -1064,6 +1261,9 @@ pub(super) async fn relay(
     request.write_all(&start).await?;
     let claim = matches!(fault, Fault::BeforeCommit | Fault::AfterCommit)
         .then(|| std::sync::Mutex::new(wire::ClaimTrace::default()));
+    let publication = fault
+        .interrupts_publication()
+        .then(|| std::sync::Mutex::new(wire::PublicationTrace::default()));
     let awaiting_setting = AtomicBool::new(false);
     // One outstanding transaction on this connection. Observe the server's
     // acknowledgement before forwarding it, without holding up a control slot.
@@ -1089,7 +1289,29 @@ pub(super) async fn relay(
         let mut rejected_statement: Option<Vec<u8>> = None;
         let mut rejected_identity = None;
         loop {
-            let (tag, data) = read_frame(&mut input).await?;
+            let (tag, data) =
+                wire::control_frame(&mut input, &mut request, watch_spot.then_some(b'B')).await?;
+            if ready && let Some(trace) = &publication {
+                let submitted = trace.lock().unwrap().request(tag, &data).unwrap();
+                if let Some(identity) = submitted
+                    && fault != Fault::AfterPublish
+                {
+                    if fault == Fault::HoldPublish {
+                        let (gate, wait) = oneshot::channel();
+                        events
+                            .send(Barrier::PublicationPending(identity.clone(), gate))
+                            .await
+                            .unwrap();
+                        wait.await.unwrap();
+                    }
+                    events
+                        .send(Barrier::PublicationInterrupted(identity))
+                        .await
+                        .unwrap();
+                    // 发布事务已在原库完成约束核对，COMMIT 尚未转发。
+                    return Ok(());
+                }
+            }
             if ready && let Some(trace) = &claim {
                 let submitted = trace.lock().unwrap().request(tag, &data).unwrap();
                 if fault == Fault::BeforeCommit
@@ -1206,6 +1428,7 @@ pub(super) async fn relay(
                     dispatch_pending = matches!(
                         fault,
                         Fault::Dispatch
+                            | Fault::DispatchBeforePublish
                             | Fault::DispatchAndSpotFailure
                             | Fault::HoldSpotFailure
                             | Fault::DispatchAndHeartbeats
@@ -1302,7 +1525,20 @@ pub(super) async fn relay(
         let mut released_setting = false;
         let mut lock_failed = false;
         loop {
-            let (tag, mut data) = read_frame(&mut reply).await?;
+            let (tag, mut data) =
+                wire::control_frame(&mut reply, &mut output, watch_spot.then_some(b'D')).await?;
+            if let Some(trace) = &publication {
+                let committed = trace.lock().unwrap().response(tag, &data).unwrap();
+                if let Some(identity) = committed {
+                    assert_eq!(fault, Fault::AfterPublish);
+                    events
+                        .send(Barrier::PublicationInterrupted(identity))
+                        .await
+                        .unwrap();
+                    // 服务端已确认 COMMIT，原 Worker 收不到此回执。
+                    return Ok(());
+                }
+            }
             if let Some(trace) = &claim {
                 let committed = trace.lock().unwrap().response(tag, &data).unwrap();
                 if let Some(identity) = committed {
@@ -1513,7 +1749,7 @@ async fn worker_all(
     };
     assert_eq!(before, queue.controls(expected).await);
     release.send(()).unwrap();
-    let interrupted = if fault != Fault::None {
+    let interrupted = if matches!(fault, Fault::BeforeCommit | Fault::AfterCommit) {
         assert_eq!(image, "A");
         assert_eq!(expected.len(), 1);
         assert!(missing.is_none() && skipped.is_none());
@@ -1533,6 +1769,27 @@ async fn worker_all(
     } else {
         None
     };
+    if fault == Fault::HoldPublish {
+        let Some(Barrier::PublicationPending(identity, release)) =
+            timeout(WAIT, barriers.recv()).await.unwrap()
+        else {
+            panic!("未抵达发布提交窗口");
+        };
+        assert_eq!(identity.kind, "RESEARCH");
+        assert_eq!(identity.run, expected[0].1);
+        let run = crate::CommandId::parse(&identity.run).unwrap();
+        let error=queue.client.query_one(
+            "SELECT run_id FROM public.research_run WHERE run_id=$1::text::uuid FOR UPDATE NOWAIT",
+            &[&identity.run]).await.unwrap_err();
+        assert_eq!(error.code(), Some(&SqlState::LOCK_NOT_AVAILABLE));
+        let actor = crate::subject();
+        assert!(matches!(
+            publication::observe_readonly(&actor, RunCommandKind::Research, &run).await,
+            Ok(Observation::Unresolved)
+        ));
+        assert_eq!(queue.writer_sessions().await, [writer]);
+        release.send(()).unwrap();
+    }
     // Keep the per-event limit while the second slot advances independently
     // across schedule rounds. All diagnostics still share one byte budget.
     let mut diagnostics = Vec::new();
@@ -1545,7 +1802,7 @@ async fn worker_all(
     }
     let status = child.wait_for_exit(WAIT).await.expect("Worker 未按时退出");
     timings.report();
-    if interrupted.is_some() {
+    if interrupted.is_some() || fault.interrupts_publication() {
         // 先确认原写会话退出，不能把测试端终止转发造成的断连计作撤销。
         renewal::revoked(queue, writer).await;
     }
@@ -1575,6 +1832,65 @@ async fn worker_all(
         assert!(timeout(WAIT, barriers.recv()).await.unwrap().is_none());
         verify_claim_window(queue, expected, &before, fault, claim, &diagnostics).await;
     }
+    if fault.interrupts_publication() {
+        let Some(Barrier::PublicationInterrupted(identity)) =
+            timeout(WAIT, barriers.recv()).await.unwrap()
+        else {
+            panic!("未观察到预期的正式发布中断");
+        };
+        assert!(timeout(WAIT, barriers.recv()).await.unwrap().is_none());
+        identity.assert_candidate(&diagnostics);
+        assert_eq!(identity.kind, "RESEARCH");
+        assert!(expected.iter().any(|(_, run, _)| *run == identity.run));
+        let id = crate::CommandId::parse(&identity.run).unwrap();
+        if fault == Fault::HoldPublish {
+            // 原写者已完全退出。让另一隔离会话只持有 Run 行锁，检查 NOWAIT 本身。
+            let (mut lock, connection) = isolated_config().connect(NoTls).await.unwrap();
+            let driver = tokio::spawn(connection);
+            let tx = lock.transaction().await.unwrap();
+            tx.query_one(
+                "SELECT run_id FROM public.research_run WHERE run_id=$1::text::uuid FOR UPDATE NOWAIT",
+                &[&identity.run],
+            ).await.unwrap();
+            assert!(matches!(
+                publication::observe(&crate::subject(), RunCommandKind::Research, &id).await,
+                Ok(Observation::Unresolved)
+            ));
+            tx.rollback().await.unwrap();
+            drop(lock);
+            driver.await.unwrap().unwrap();
+        }
+        let observed = publication::observe(&crate::subject(), RunCommandKind::Research, &id)
+            .await
+            .unwrap();
+        match (fault, observed) {
+            (Fault::AfterPublish, Observation::Published(record)) => {
+                assert_eq!(record.attempt().as_str(), identity.attempt);
+                assert_eq!(record.fingerprint(), identity.fingerprint);
+                drop(record);
+                assert_readback(
+                    RunCommandKind::Research,
+                    &identity.run,
+                    &identity.attempt,
+                    &identity.fingerprint,
+                    &identity.binding,
+                )
+                .await;
+            }
+            (
+                Fault::HoldPublish | Fault::BeforePublish,
+                Observation::Unpublished {
+                    binding_fingerprint,
+                    revision: 1,
+                    state,
+                },
+            ) => {
+                assert_eq!(binding_fingerprint, identity.binding);
+                assert_eq!(state, "RUNNING");
+            }
+            _ => panic!("原写会话撤销后的发布结论不符"),
+        }
+    }
     diagnostics
 }
 
@@ -1595,6 +1911,9 @@ pub(super) async fn recovers_original_run() {
     worker(&queue, run, "QUEUED", "A", Fault::AfterCommit).await;
     queue.verify(run, "RUNNING").await;
     let mut previous = queue.attempts(run, &["ACTIVE"]).await;
+    queue
+        .reject_orphan_success("RESEARCH", run, &previous[0].0)
+        .await;
     queue.unpublished(&receipt).await;
     let idle = worker(&queue, run, "RUNNING", "A", Fault::None).await;
     assert!(only_idle(&idle, &generation));
@@ -1612,7 +1931,12 @@ pub(super) async fn recovers_original_run() {
             assert!(only_idle(&wrong, &other));
             assert_eq!(previous, queue.attempts(run, &["ACTIVE"]).await);
         }
-        let events = worker(&queue, run, "RUNNING", "A", Fault::None).await;
+        let fault = if count == 2 {
+            Fault::HoldPublish
+        } else {
+            Fault::BeforePublish
+        };
+        let events = worker(&queue, run, "RUNNING", "A", fault).await;
         let mut expected = vec!["EXPIRED"; count - 1];
         expected.push("ACTIVE");
         let actual = queue.attempts(run, &expected).await;

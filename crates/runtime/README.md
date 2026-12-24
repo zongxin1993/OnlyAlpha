@@ -69,6 +69,8 @@ impl OnlyAlphaRuntime {
 
 单标的研究由 [`Study::new` 和 `OnlyAlphaRuntime::run_time_series`](src/time_series.rs) 绑定观测窗、预测跨度、抽样参数和固定种子。受理方保存 `Study::to_record()` 中的完整四项比较族。Runtime 先核对预热行、时间轴和因子输入，再对开发段及样本外段分别排除跨界标签。返回的 `Completion` 包含计算序列、两条统计记录、报告与因果证据。宿主按原冻结输入独立重算后使用 `verify_members` 比对全部内容。超预算、错轴和正文不一致均返回错误。此接口不授予认领、发布或进程回收证明。
 
+读回时，`Study::verify_statistics` 接收因果证据、计算序列和两条统计记录，按原计划核对预热、时间轴、规范数值和样本边界，再逐段调用统计库复核记录。缺项、错序、计划或统计记录不一致均返回错误。该接口不执行因子或自助抽样，调用方仍须核对来源授权和计算结果引用。
+
 参数化独立因子在 Calculation 绑定后，把同一份 `BoundFactorAsset::expr()` 交给 `ResearchPlan::new`，交易用 `NamedFactorExpr::from_bound_asset` 保留来源和参数身份。运行、报告和恢复均使用绑定后的表达式指纹。冻结策略回调摘要同时绑定该独立因子的精确身份。布林带三轨通过既有的组入口和检查点装配。[Rust 交易装配](src/trading.rs)
 
 1. `ResearchPanel::new(snapshot, instruments, warmup)` 接受读取方提供的冻结快照引用，以及逐标的的 `(OnlyInstrumentId, Vec<OnlyTimestamp>, Cohort)`。`Cohort` 按字段存放 `Option<Decimal>` 列。构造器排序标的，拒绝重复标的，核对各标的严格递增的 i64 纳秒时间轴、字段集合和列长，并在计算摘要前限制输入总格数和字段名字节长度。字段名上限沿用表达式解析器的 `MAX_IDENT_LEN`。预热行参与因子求值；从 `warmup` 下标开始计入统计。需要历史成员时调用 `with_universe`，传入冻结池及逐时点的可见截止、日历与可见性规则摘要。缺证或成员不在标的轴内时拒绝；成员绑定参与面板摘要，报告可读取 `membership_digest()`。重放时，用 `verify_content` 将实际面板摘要与原先留存的预期值核对。快照授权与原始行情封印由读取方负责。[面板实现](src/research_panel.rs)

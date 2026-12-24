@@ -28,7 +28,7 @@ async fn storage_takeover_rechecks_research_attempt_history() {
     let prior = queue.attempts(run, &["FAILED"]).await;
     assert_eq!(prior[0].0, child.attempt);
     let events = worker(&queue, run, "RUNNING", "A", Fault::None).await;
-    let attempts = queue.attempts(run, &["FAILED", "ACTIVE"]).await;
+    let attempts = queue.attempts(run, &["FAILED", "SUCCEEDED"]).await;
     assert_eq!(prior, attempts[..1]);
     assert_ne!(attempts[0].1, attempts[1].1);
     assert_eq!(
@@ -41,13 +41,11 @@ async fn storage_takeover_rechecks_research_attempt_history() {
     assert!(events.iter().any(
         |event| event["event"] == "candidate_verified" && event["attempt_id"] == attempts[1].0
     ));
-    cancel(&original, &receipt).await;
-    queue.wait_for_expiry(&attempts[1].0).await;
-    let recovery = worker(&queue, run, "CANCEL_REQUESTED", "A", Fault::None).await;
-    assert_eq!(recovery.last().unwrap()["event"], "idle");
-    assert_eq!(attempts, queue.attempts(run, &["FAILED", "EXPIRED"]).await);
-    queue.verify(run, "CANCELLED").await;
-    queue.unpublished(&receipt).await;
+    let mut published = events.iter().filter(|event| event["event"] == "published");
+    let event = published.next().expect("缺少正式发布结果");
+    assert!(published.next().is_none());
+    queue.verify(run, "COMPLETED").await;
+    assert_published("RESEARCH", &receipt, &attempts[1].0, event).await;
     let transitions = queue
         .client
         .query(
@@ -82,17 +80,22 @@ async fn storage_takeover_rechecks_research_attempt_history() {
             (ATT, "UPDATE", "ACTIVE", None, Some("1")),
             (ATT, "UPDATE", "FAILED", None, Some("1")),
             (ATT, "INSERT", "ACTIVE", None, Some("2")),
-            (RUN, "UPDATE", "CANCEL_REQUESTED", Some("2"), None),
-            (ATT, "UPDATE", "EXPIRED", None, Some("2")),
-            (RUN, "UPDATE", "CANCELLED", Some("3"), None),
+            (ATT, "UPDATE", "SUCCEEDED", None, Some("2")),
+            (RUN, "UPDATE", "COMPLETED", Some("2"), None),
         ]
     );
     queue
-        .research_heartbeats(run, &attempts, &[("FAILED", 1), ("EXPIRED", 0)])
+        .research_heartbeats(run, &attempts, &[("FAILED", 1), ("SUCCEEDED", 0)])
         .await;
     // New cuts must admit unrelated work, still reject the original intent,
     // and leave the original pre-claim proof exactly observable.
-    let (other, second) = queue.admit_next(&[("RESEARCH", run, "CANCELLED")]).await;
+    let (other, second) = queue.admit_next(&[("RESEARCH", run, "COMPLETED")]).await;
+    let projected = super::research_novelty::completed_record(&second, run);
+    assert_eq!(projected["attempt_id"], attempts[1].0);
+    assert_eq!(
+        projected["publication_fingerprint"],
+        event["publication_fingerprint"]
+    );
     let mut operator = original.operator();
     let same = original.prepare(&mut operator).await;
     assert_eq!(
@@ -117,11 +120,14 @@ async fn storage_takeover_rechecks_research_attempt_history() {
     cancel(&other, &second).await;
     queue
         .verify_all(&[
-            ("RESEARCH", run, "CANCELLED"),
+            ("RESEARCH", run, "COMPLETED"),
             ("RESEARCH", second["run_id"].as_str().unwrap(), "CANCELLED"),
         ])
         .await;
-    assert_eq!(attempts, queue.attempts(run, &["FAILED", "EXPIRED"]).await);
+    assert_eq!(
+        attempts,
+        queue.attempts(run, &["FAILED", "SUCCEEDED"]).await
+    );
     queue.unpublished(&second).await;
     queue.close().await;
 }

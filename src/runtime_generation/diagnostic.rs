@@ -293,13 +293,54 @@ pub(crate) enum QueueCheck<'a> {
     Execute { run: &'a CommandId },
 }
 
+/// 仅在启动诊断认领时保留 A 的发布证据，不能把完成项放回调度候选。
+pub(crate) fn launch_witness(check: &QueueCheck<'_>) -> Result<Option<String>> {
+    if cfg!(feature = "worker-launch-diagnostic") && matches!(check, QueueCheck::Execute { .. }) {
+        // parse 已核对预分配角色顺序 D、A、B、C。
+        return Ok(Some(parse()?.jobs[1].run.clone()));
+    }
+    Ok(None)
+}
+
 /// 准备逐笔入队，取消逐笔收尾。启动诊断新执行要求四笔齐全，
 /// 完成诊断允许单独选例。两者均只能认领实际队列中第一笔待执行工作。
 pub(crate) fn pending(
     rows: &[(RunCommandKind, CommandId, &str)],
     check: QueueCheck<'_>,
 ) -> Result<()> {
-    let scope = parse()?;
+    verify_queue(&parse()?, rows, check)
+}
+
+fn verify_queue(
+    scope: &Scope,
+    rows: &[(RunCommandKind, CommandId, &str)],
+    check: QueueCheck<'_>,
+) -> Result<()> {
+    let launch = scope.kind == RunCommandKind::Research;
+    if launch && let QueueCheck::Execute { run } = &check {
+        let next = scope
+            .jobs
+            .iter()
+            .position(|job| job.run == run.as_str())
+            .ok_or(Error::WorkBindingConflict)?;
+        // D 持续占槽。A 成功原子发布后才可认领 B，B 启动失败后由原槽认领 C。
+        if rows.len() != scope.jobs.len() {
+            return Err(Error::WorkBindingConflict);
+        }
+        for (i, ((kind, id, state), job)) in rows.iter().zip(&scope.jobs).enumerate() {
+            let expected = if i >= next {
+                "QUEUED"
+            } else if i == 1 {
+                "COMPLETED"
+            } else {
+                "RUNNING"
+            };
+            if *kind != scope.kind || id.as_str() != job.run || *state != expected {
+                return Err(Error::WorkBindingConflict);
+            }
+        }
+        return Ok(());
+    }
     let mut jobs = scope.jobs.iter();
     for (kind, run, state) in rows {
         if *kind != scope.kind
@@ -309,7 +350,6 @@ pub(crate) fn pending(
             return Err(Error::WorkBindingConflict);
         }
     }
-    let launch = scope.kind == RunCommandKind::Research;
     match check {
         QueueCheck::Observe => {}
         QueueCheck::Enqueue { command } => {
@@ -328,10 +368,9 @@ pub(crate) fn pending(
         }
         QueueCheck::Execute { run } => {
             let mut waiting = rows.iter().skip_while(|(_, _, state)| *state == "RUNNING");
-            if (launch && rows.len() != scope.jobs.len())
-                || waiting
-                    .next()
-                    .is_none_or(|(_, id, state)| id != run || *state != "QUEUED")
+            if waiting
+                .next()
+                .is_none_or(|(_, id, state)| id != run || *state != "QUEUED")
                 || waiting.any(|(_, _, state)| *state != "QUEUED")
             {
                 return Err(Error::WorkBindingConflict);
@@ -339,6 +378,65 @@ pub(crate) fn pending(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_requires_the_original_queue_in_order_after_a_is_published() {
+        let kind = RunCommandKind::Research;
+        let jobs = ["D", "A", "B", "C"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, _role)| {
+                let command =
+                    CommandId::parse(&format!("00000000-0000-4000-8000-{i:012}")).unwrap();
+                Job {
+                    preparation: String::new(),
+                    run: research_run_id(&command),
+                    command,
+                    #[cfg(feature = "worker-launch-diagnostic")]
+                    role: _role.into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let scope = Scope {
+            namespace: String::new(),
+            actor: String::new(),
+            kind,
+            jobs,
+        };
+        let mut rows: Vec<_> = scope
+            .jobs
+            .iter()
+            .map(|job| (kind, CommandId::parse(&job.run).unwrap(), "QUEUED"))
+            .collect();
+        let check = |rows: &[(RunCommandKind, CommandId, &str)], index: usize| {
+            let run = CommandId::parse(&scope.jobs[index].run).unwrap();
+            verify_queue(&scope, rows, QueueCheck::Execute { run: &run })
+        };
+        check(&rows, 0).unwrap();
+        rows[0].2 = "RUNNING";
+        check(&rows, 1).unwrap();
+        rows[1].2 = "COMPLETED";
+        check(&rows, 2).unwrap();
+        rows[2].2 = "RUNNING";
+        check(&rows, 3).unwrap();
+        assert!(verify_queue(&scope, &rows, QueueCheck::Observe).is_err());
+        let mut missing = rows.clone();
+        missing.remove(1);
+        assert!(check(&missing, 3).is_err());
+        let mut reordered = rows.clone();
+        reordered.swap(0, 2);
+        assert!(check(&reordered, 3).is_err());
+        let mut foreign = rows.clone();
+        foreign[1].1 = scope.jobs[0].command.clone();
+        assert!(check(&foreign, 3).is_err());
+        rows[1].2 = "RUNNING";
+        assert!(check(&rows, 3).is_err());
+    }
 }
 
 pub(crate) fn child(scope: &Value, research: bool, validation: bool) -> Result<()> {

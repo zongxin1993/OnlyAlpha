@@ -15,9 +15,9 @@ pub(crate) use postgres::admission::{
     preparation_identity_taken, prepare_original, read_backtest_preparation_by_id,
     read_preparation, read_preparation_record, research_run_id, stamp,
 };
-pub(crate) use postgres::attempt;
 pub(crate) use postgres::factor_build::{build_factor, read_ready_factor, read_ready_factors};
 pub(crate) use postgres::{AuthoritySession, AuthorityTransaction, StorageError};
+pub(crate) use postgres::{attempt, publication};
 
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -53,6 +53,21 @@ impl PostgresSettings {
         let required = required_setting(lookup);
         let dsn = required("ONLYALPHA_POSTGRES_DSN")?;
         let builder_dsn = required("ONLYALPHA_POSTGRES_BUILDER_DSN")?;
+        let (reader_dsn, database, semantic_store) = Self::reader(lookup)?;
+        Ok(Self {
+            dsn,
+            builder_dsn,
+            reader_dsn,
+            database,
+            semantic_store,
+        })
+    }
+
+    /// 独立结果读取进程只接收读者登录与目标数据库、命名空间。
+    fn reader(
+        lookup: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(String, String, String), PreflightError> {
+        let required = required_setting(lookup);
         let reader_dsn = required("ONLYALPHA_POSTGRES_READER_DSN")?;
         let database = required("ONLYALPHA_POSTGRES_TEST_DATABASE")?;
         if database.trim() != database || database == "_test" || !database.ends_with("_test") {
@@ -66,13 +81,7 @@ impl PostgresSettings {
                 "ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID",
             ));
         }
-        Ok(Self {
-            dsn,
-            builder_dsn,
-            reader_dsn,
-            database,
-            semantic_store,
-        })
+        Ok((reader_dsn, database, semantic_store))
     }
 }
 

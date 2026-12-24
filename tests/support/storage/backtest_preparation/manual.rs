@@ -577,7 +577,9 @@ pub(crate) async fn queued_once(req: &Value, accepted: &Value, receipt: &Value) 
     let driver = tokio::spawn(driver);
     let tx = client.transaction().await.unwrap();
     let row=tx.query_one(
-        "SELECT r.specification_fingerprint,r.admission_resolution_fingerprint
+        "SELECT r.specification_fingerprint,r.admission_resolution_fingerprint,
+                (r.specification_payload#>>'{source,start_ns}')::bigint,
+                (r.specification_payload#>>'{source,end_ns}')::bigint
            FROM public.backtest_run r
            JOIN public.product_command_receipt p ON p.outcome_id=r.run_id::text
            JOIN public.product_command_admission a USING(command_id,command_kind,command_fingerprint)
@@ -602,6 +604,35 @@ pub(crate) async fn queued_once(req: &Value, accepted: &Value, receipt: &Value) 
     let payload = binding.get::<_, &str>(3).as_bytes();
     assert_eq!(sha256(payload), binding.get::<_, &str>(2));
     let frozen = parse_record(payload, 262144).unwrap();
+    let plan = &frozen["result_plan"];
+    assert_eq!(plan["kind"], "BACKTEST");
+    let members = plan["members"].as_array().unwrap();
+    assert_eq!(members.len(), 4);
+    let start = row.get::<_, i64>(2);
+    let end = row.get::<_, i64>(3);
+    let minute = 60_000_000_000_i64;
+    let count = (end - start) / minute;
+    assert!((1..=1440).contains(&count));
+    assert_eq!(start + count * minute, end);
+    let points = (0..count)
+        .map(|n| {
+            json!([
+                (start + n * minute).to_string(),
+                (start + (n + 1) * minute).to_string()
+            ])
+        })
+        .collect();
+    let axis = sha256(&encode_record(&Value::Array(points), 262144).unwrap());
+    let find = |role| members.iter().find(|m| m["kind"] == role).unwrap();
+    let curve = find("CLOSE_CURVE");
+    assert_eq!(curve["rows"], count);
+    assert_eq!(curve["axis"], axis);
+    let facts = find("EXECUTION_FACTS");
+    assert_eq!(facts.get("rows"), Some(&Value::Null));
+    assert_eq!(facts.get("axis"), Some(&Value::Null));
+    assert_eq!(facts["axis_rule"].as_str().unwrap().len(), 64);
+    assert_eq!(find("ECONOMIC_RESULT")["rows"], 1);
+    assert_eq!(find("CAUSAL_EVIDENCE")["rows"], 1);
     assert_eq!(frozen["scope"]["owner"], ACTOR);
     assert_eq!(frozen["scope"]["run_id"], run);
     assert_eq!(

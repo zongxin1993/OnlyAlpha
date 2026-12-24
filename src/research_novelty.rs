@@ -248,13 +248,12 @@ impl NoveltyAuthority {
                 self.ensure_no_single_decision(command)?;
                 if let Some(existing) = self.load_group(command)? {
                     let cuts = self.source_barriers()?;
-                    self.verify_original(tx, command, subject, &existing, &cuts)
+                    self.verify_original(authority, command, subject, &existing, &cuts)
                         .await?;
                     return Ok::<_, Error>((existing, cuts));
                 }
                 let cuts = self.source_barriers()?;
-                let capture = self.capture(tx, &cuts, subject, None).await?;
-                let projection = identity::project(capture)?;
+                let projection = self.capture(authority, &cuts, subject, None).await?;
                 self.write_projection(&projection)?;
                 verify_barriers(&cuts)?;
                 let group =
@@ -286,7 +285,7 @@ impl NoveltyAuthority {
         session
             .control_snapshot(async |authority| {
                 postgres::verify_namespace(authority.sql(), &self.namespace).await?;
-                self.verify_original(authority.sql(), command, subject, &group, &cuts)
+                self.verify_original(authority, command, subject, &group, &cuts)
                     .await
                     .map(|_| ())
             })
@@ -308,10 +307,9 @@ impl NoveltyAuthority {
         lock_subject(tx, &guard).await?;
         let cuts = self.source_barriers()?;
         let group = self.load_group(command)?.ok_or(Error::Missing)?;
-        let capture = self
-            .capture(tx, &cuts, subject, Some((command, &group)))
+        let projection = self
+            .capture(authority, &cuts, subject, Some((command, &group)))
             .await?;
-        let projection = identity::project(capture)?;
         self.write_projection(&projection)?;
         let (_, fresh) = identity::absence_queries(subject, &projection)?;
         let original = &group["members"][0]["witness"]["proofs"][0]["proof"];
@@ -359,25 +357,26 @@ impl NoveltyAuthority {
 
     async fn capture(
         &self,
-        tx: &Transaction<'_>,
+        authority: &AuthorityTransaction<'_, '_>,
         barriers: &BTreeMap<String, Barrier>,
         subject: &NoveltySubject,
         original: Option<(&CommandId, &Value)>,
     ) -> Result<Value> {
+        let tx = authority.sql();
         let frontier = postgres::frontier(tx, true).await?;
         // Both cuts are now protected by the same source barriers and frontier
         // lock. Reopen the original first, including its own lifecycle and cuts.
         let verified = match original {
             Some((command, group)) => Some(
-                self.verify_original(tx, command, subject, group, barriers)
+                self.verify_original(authority, command, subject, group, barriers)
                     .await?,
             ),
             None => None,
         };
         let history = postgres::history(tx, frontier, true).await?;
         self.recheck_manual(tx, &history, verified.as_ref()).await?;
-        history
-            .verify_admissions(tx, &subject.fingerprint()?, &self.namespace)
+        let records = history
+            .verify_admissions(authority, &subject.fingerprint()?, &self.namespace)
             .await?;
         let mut refs = Vec::new();
         for family in ALL_FAMILIES {
@@ -395,21 +394,23 @@ impl NoveltyAuthority {
             };
             refs.push(cut_reference(&cut));
         }
-        signed(
+        let manifest = signed(
             json!({"schema_version":1, "mandatory_family_set_version":1, "cuts":refs}),
             "manifest_fingerprint",
             None,
-        )
+        )?;
+        identity::project(manifest, records)
     }
 
     async fn verify_original(
         &self,
-        tx: &Transaction<'_>,
+        authority: &AuthorityTransaction<'_, '_>,
         command: &CommandId,
         subject: &NoveltySubject,
         group: &Value,
         barriers: &BTreeMap<String, Barrier>,
     ) -> Result<postgres::History> {
+        let tx = authority.sql();
         let witness = &group["members"][0]["witness"];
         let manifest = &witness["source_manifest"];
         verify_signed(manifest, "manifest_fingerprint", None)?;
@@ -423,11 +424,11 @@ impl NoveltyAuthority {
         }
         let history = postgres::history(tx, frontier, false).await?;
         self.recheck_manual(tx, &history, None).await?;
-        history
-            .verify_admissions(tx, &subject.fingerprint()?, &self.namespace)
+        let records = history
+            .verify_admissions(authority, &subject.fingerprint()?, &self.namespace)
             .await?;
         verify_retained_cuts(tx, &history, frontier, refs, barriers).await?;
-        let projection = identity::project(manifest.clone())?;
+        let projection = identity::project(manifest.clone(), records)?;
         if projection["revision_fingerprint"] != witness["projection_revision_fingerprint"] {
             return Err(Error::Invalid);
         }

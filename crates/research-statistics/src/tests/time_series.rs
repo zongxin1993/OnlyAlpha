@@ -375,6 +375,33 @@ fn plan_denies_bad_bindings_scopes_and_unbounded_work_before_any_sampling() {
 }
 
 #[test]
+fn stored_segment_rechecks_bindings_input_and_estimates_without_resampling() {
+    let p = plan(5);
+    let rows = observations(5);
+    let valid = evaluate(&p, &rows).unwrap().to_record();
+    p.verify_segment(&rows, &valid).unwrap();
+    let changes: &[fn(&mut Value)] = &[
+        |v| v["plan"]["family"][0]["metric"] = json!("SPEARMAN"),
+        |v| v["plan_digest"] = json!("a".repeat(64)),
+        |v| v["input_digest"] = json!("a".repeat(64)),
+        |v| v["diagnostics"]["complete_pairs"] = json!(5),
+        |v| v["correction"] = json!("NONE"),
+        |v| v["pearson"]["point"]["status"] = json!("UNKNOWN"),
+        |v| v["spearman"]["point"]["decimal_value"] = json!("0"),
+        |v| v["pearson"]["interval"]["status"] = json!("TAIL_RESOLUTION"),
+        |v| v["pearson"]["interval"]["lower"] = json!("0"),
+    ];
+    for change in changes {
+        let mut corrupted = valid.clone();
+        change(&mut corrupted);
+        assert!(p.verify_segment(&rows, &corrupted).is_err(), "{corrupted}");
+    }
+    let mut changed = rows;
+    changed[4].target = None;
+    assert!(p.verify_segment(&changed, &valid).is_err());
+}
+
+#[test]
 fn replay_binds_every_predeclared_choice_and_full_record() {
     let p = plan(41);
     let rows = observations(41);
@@ -384,6 +411,20 @@ fn replay_binds_every_predeclared_choice_and_full_record() {
     assert_eq!(evaluate(&reversed, &rows).unwrap(), report);
     assert_eq!(report.plan_digest(), p.digest().unwrap());
     let record = report.to_record();
+    p.verify_segment(&rows, &record).unwrap();
+    for interval in [
+        json!({"status":"AVAILABLE","lower":"0.3","upper":"0.2"}),
+        json!({"status":"AVAILABLE","lower":"-1.1","upper":"0.2"}),
+        json!({"status":"AVAILABLE","lower":"-0.0000000000001","upper":"1"}),
+        json!({"status":"AVAILABLE","lower":"-0.1","upper":"1e0"}),
+        json!({"status":"DEGENERATE_REPLICATES","undefined_replicates":0}),
+        json!({"status":"DEGENERATE_REPLICATES","undefined_replicates":401}),
+        json!({"status":"UNKNOWN"}),
+    ] {
+        let mut corrupted = record.clone();
+        corrupted["pearson"]["interval"] = interval;
+        assert!(p.verify_segment(&rows, &corrupted).is_err());
+    }
     assert_eq!(record["plan"], p.to_record().unwrap());
     assert_eq!(
         record["plan"]["method"],

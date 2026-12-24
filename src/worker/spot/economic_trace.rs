@@ -77,11 +77,10 @@ fn point(record: &Value, index: usize, prefix: usize) -> Result<Value, Error> {
 }
 
 // 即使空仓没有估值事件，源日志仍按顺序绑定每根原柱和原开盘价。
-fn market(proof: &CompletedCallbackBacktest) -> Result<(Vec<Value>, String), Error> {
+fn market(steps: impl Iterator<Item = Value>, count: usize) -> Result<(Vec<Value>, String), Error> {
     let mut opens = Vec::new();
     let mut references = Vec::new();
-    for (i, source) in proof.venue().source_trace().iter().enumerate() {
-        let step = source.record();
+    for (i, step) in steps.enumerate() {
         if step["sequence"] != i + 1 {
             return Err(Error::Corrupt);
         }
@@ -103,24 +102,21 @@ fn market(proof: &CompletedCallbackBacktest) -> Result<(Vec<Value>, String), Err
             _ => return Err(Error::Corrupt),
         }
     }
-    if opens.is_empty()
-        || opens.len() != references.len()
-        || opens.len() != proof.close_curve().len()
-    {
+    if opens.is_empty() || opens.len() != references.len() || opens.len() != count {
         return Err(Error::Corrupt);
     }
     Ok((opens, sha256_hex(&compact_bytes(&json!(references)))))
 }
 
 fn parameters(
-    proof: &CompletedCallbackBacktest,
+    binding: &Value,
+    result: &Value,
     bars: &str,
     minima: [Option<usize>; 2],
 ) -> Result<String, Error> {
-    let binding = proof.execution_binding().record();
     let settings = &binding["policy_settings"];
     let policy = &settings["policy"];
-    let scope = &proof.session().economic_result()["scope"];
+    let scope = &result["scope"];
     let [instrument] = rows(&scope["instruments"])? else {
         return Err(Error::Corrupt);
     };
@@ -633,12 +629,34 @@ impl<'a> Trace<'a> {
 }
 
 pub(in crate::worker) fn digest(proof: &CompletedCallbackBacktest) -> Result<String, Error> {
-    let result = proof.session().economic_result();
-    let (opens, bars) = market(proof)?;
+    from_records(
+        proof.execution_binding().record(),
+        proof.session().economic_result(),
+        proof.execution_facts(),
+        proof.session().equity_points(),
+        proof.close_curve(),
+        proof
+            .venue()
+            .source_trace()
+            .iter()
+            .map(|step| step.record()),
+    )
+}
+
+/// 逐项核对完成记录之间的经济关系，不启动策略或推进交易引擎。
+pub(crate) fn from_records(
+    binding: &Value,
+    result: &Value,
+    facts: &[Value],
+    points: &[Value],
+    curve: &[Value],
+    steps: impl Iterator<Item = Value>,
+) -> Result<String, Error> {
+    let (opens, bars) = market(steps, curve.len())?;
     let mut trace = Trace {
-        facts: proof.execution_facts(),
+        facts,
         result,
-        points: proof.session().equity_points(),
+        points,
         accounts: rows(&result["account_equity_timeline"])?,
         cursor: 0,
         prefix: 0,
@@ -656,7 +674,7 @@ pub(in crate::worker) fn digest(proof: &CompletedCallbackBacktest) -> Result<Str
         .as_i64()
         .ok_or(Error::Corrupt)?;
     trace.account_event("ACCOUNT_CREATED", at)?;
-    for (i, (source, curve)) in opens.iter().zip(proof.close_curve()).enumerate() {
+    for (i, (source, curve)) in opens.iter().zip(curve).enumerate() {
         let end = time(&curve["bar_end_ns"])?;
         if time(&curve["bar_start_ns"])? != at || at.checked_add(60_000_000_000) != Some(end) {
             return Err(Error::Corrupt);
@@ -668,6 +686,6 @@ pub(in crate::worker) fn digest(proof: &CompletedCallbackBacktest) -> Result<Str
     if result["run"]["final_time"]["unix_nanos"] != at {
         return Err(Error::Corrupt);
     }
-    let input = parameters(proof, &bars, trace.minima)?;
+    let input = parameters(binding, result, &bars, trace.minima)?;
     trace.finish(opens.len(), input)
 }

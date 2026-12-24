@@ -205,7 +205,13 @@ impl AdmissionService {
         subject: &AuthenticatedSubject,
         request: &ResearchRequest,
     ) -> Result<Value> {
-        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Research,request.preparation.as_str(),&request.command)?;
+        crate::runtime_generation::diagnostic::request(
+            self.settings.semantic_store(),
+            subject.id(),
+            RunCommandKind::Research,
+            request.preparation.as_str(),
+            &request.command,
+        )?;
         let root = semantic_root()?;
         let runtime = RuntimeGenerations::open(&root, self.settings.semantic_store())?;
         let dataset = DatasetStore::open(&root)?;
@@ -304,7 +310,13 @@ impl AdmissionService {
         request: &ResearchRequest,
         loaded: bool,
     ) -> Result<NoveltySubject> {
-        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Research,request.preparation.as_str(),&request.command)?;
+        crate::runtime_generation::diagnostic::request(
+            self.settings.semantic_store(),
+            subject.id(),
+            RunCommandKind::Research,
+            request.preparation.as_str(),
+            &request.command,
+        )?;
         let root = semantic_root()?;
         let mut session = AuthoritySession::connect(&self.settings).await?;
         session
@@ -330,7 +342,13 @@ impl AdmissionService {
         subject: &AuthenticatedSubject,
         request: &ResearchRequest,
     ) -> Result<Value> {
-        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Research,request.preparation.as_str(),&request.command)?;
+        crate::runtime_generation::diagnostic::request(
+            self.settings.semantic_store(),
+            subject.id(),
+            RunCommandKind::Research,
+            request.preparation.as_str(),
+            &request.command,
+        )?;
         let root = semantic_root()?;
         let fingerprint = request.fingerprint(subject)?;
         self.with_writer(async |session| {
@@ -590,7 +608,19 @@ fn prepared(
     if factor.factor_id() != specification["revision"]["factor_id"] {
         return Err(Error::Corrupt);
     }
-    let axis = dataset
+    let axis = market_axis(dataset)?;
+    Ok(json!({
+        "schema_version":2, "contract":"ONLYALPHA_RESEARCH_PREPARED_INPUTS_V2",
+        "authoring":record,"authoring_generation_fingerprint":authoring.fingerprint(),
+        "runtime_work_binding":work_binding,"specification":specification,
+        "dataset_manifest":dataset.manifest(),"dataset_lineage":dataset.lineage(),
+        "materialization_id":dataset.materialization_id(),"warmup_rows":window.warmup_rows,
+        "eligible_labels":dataset.eligible_labels(), "dataset_axis_fingerprint":digest(&axis)?,
+    }))
+}
+
+fn market_axis(dataset: &MaterializedDataset) -> Result<Value> {
+    dataset
         .bars()
         .iter()
         .map(|bar| {
@@ -605,15 +635,8 @@ fn prepared(
                 bar.to_record()["revision"]
             ]))
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(json!({
-        "schema_version":2, "contract":"ONLYALPHA_RESEARCH_PREPARED_INPUTS_V2",
-        "authoring":record,"authoring_generation_fingerprint":authoring.fingerprint(),
-        "runtime_work_binding":work_binding,"specification":specification,
-        "dataset_manifest":dataset.manifest(),"dataset_lineage":dataset.lineage(),
-        "materialization_id":dataset.materialization_id(),"warmup_rows":window.warmup_rows,
-        "eligible_labels":dataset.eligible_labels(), "dataset_axis_fingerprint":digest(&json!(axis))?,
-    }))
+        .collect::<Result<Vec<_>>>()
+        .map(Value::Array)
 }
 
 pub(crate) fn novelty_subject_for_run_spec(specification: &Value) -> Result<NoveltySubject> {
@@ -682,12 +705,9 @@ fn frozen_binding(
         ("CALCULATION_VALUES", frozen["dataset_axis_fingerprint"].clone(), rows),
         ("CAUSAL_EVIDENCE", Value::Null, 1),
         ("RESEARCH_REPORT", Value::Null, 1),
-        ("STATISTICS", Value::Null, spec["study"]["samples"].as_array().ok_or(Error::Corrupt)?.len() as u64),
+        ("STATISTICS", json!(digest(&spec["study"]["samples"])?), spec["study"]["samples"].as_array().ok_or(Error::Corrupt)?.len() as u64),
     ].into_iter().map(|(role, axis, count)| {
-        let schema = digest(&json!({
-            "contract":"FINITE_JOB_MEMBER","schema_version":1,"role":role,
-            "sequence_fields":["axis","rows"],"root_fields":["body"],"numeric":"OWNING_TYPED_VALUES",
-        }))?;
+        let schema = super::member_schema(role)?;
         Ok(json!({"key":role.to_ascii_lowercase(),"kind":role,"schema":schema,"axis":axis,"rows":count}))
     }).collect::<Result<Vec<_>>>()?;
     Ok(json!({
@@ -696,6 +716,7 @@ fn frozen_binding(
         "runtime_generation":spec["runtime_generation_fingerprint"],"runtime_work_binding":frozen["runtime_work_binding"],
         "factor_bindings":[{
             "revision":spec["revision"]["revision_fingerprint"],"expression":spec["candidate"]["expression"],
+            "expression_fingerprint":spec["candidate"]["graph_fingerprint"],
             "program":ready["program_fingerprint"],"parameters":ready["parameters_fingerprint"],
             "certificate":ready["certificate_fingerprint"],"numeric_policy":onlyalpha_operators::registry::NUMERIC_POLICY,
         }],

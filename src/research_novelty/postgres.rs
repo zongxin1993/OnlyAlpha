@@ -12,6 +12,9 @@ use super::{
 };
 
 mod lifecycle;
+mod publication;
+#[cfg(test)]
+mod tests;
 
 pub(super) async fn verify_namespace(tx: &Transaction<'_>, expected: &str) -> Result<()> {
     let binding = tx.query_opt(
@@ -284,13 +287,16 @@ impl History {
 
     pub(super) async fn verify_admissions(
         &self,
-        tx: &Transaction<'_>,
+        authority: &crate::storage::AuthorityTransaction<'_, '_>,
         subject: &str,
         namespace: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<Value>> {
+        let tx = authority.sql();
         let mut admissions = BTreeMap::new();
         let mut receipts = BTreeMap::new();
         let mut runs = BTreeMap::new();
+        let mut winners = BTreeMap::new();
+        let mut completed = BTreeMap::new();
         for event in &self.0 {
             match event.family.as_str() {
                 "PRODUCT_COMMAND_ADMISSION" => {
@@ -322,6 +328,15 @@ impl History {
                     {
                         return Err(Error::Invalid);
                     }
+                }
+                "RESEARCH_ATTEMPT" if event.source_row["state"] == "SUCCEEDED" => {
+                    let run = event.source_row["run_id"].as_str().ok_or(Error::Invalid)?;
+                    if winners.insert(run, &event.source_row).is_some() {
+                        return Err(Error::Invalid);
+                    }
+                }
+                "RESEARCH_RUN" if event.source_row["state"] == "COMPLETED" => {
+                    completed.insert(event.locator.as_str(), &event.source_row);
                 }
                 "RESEARCH_RUN" | "RESEARCH_ATTEMPT" | MANUAL_FAMILY => {}
                 _ => return Err(Error::Unavailable),
@@ -355,6 +370,7 @@ impl History {
         }
         const COMMANDS_PER_BATCH: usize = 16;
         let mut seen_subject = false;
+        let mut results = Vec::with_capacity(completed.len());
         let ordered_runs: Vec<_> = runs.into_iter().collect();
         for batch in ordered_runs.chunks(COMMANDS_PER_BATCH) {
             let commands: Vec<_> = batch
@@ -389,7 +405,14 @@ impl History {
                 } else {
                     exact_admission(tx, original).await?
                 };
-                seen_subject |= identity == subject;
+                seen_subject |= identity.subject == subject;
+                if let Some(run) = completed.get(run_id) {
+                    results.push(publication::Success {
+                        run,
+                        winner: winners.get(run_id).ok_or(Error::Missing)?,
+                        admission: identity,
+                    });
+                }
             }
         }
         // Admit-only commands (for example an unrelated grant) may be present,
@@ -399,18 +422,23 @@ impl History {
                 return Err(Error::Unavailable);
             }
         }
+        let records = publication::verify(authority, &results).await?;
         if seen_subject {
-            Err(Error::Stale)
-        } else {
-            Ok(())
+            return Err(Error::Stale);
         }
+        Ok(records)
     }
+}
+
+pub(super) struct AdmissionIdentity {
+    subject: String,
+    binding: String,
 }
 
 pub(super) async fn exact_admission(
     tx: &Transaction<'_>,
     original: OriginalAdmission<'_>,
-) -> Result<String> {
+) -> Result<AdmissionIdentity> {
     let rows = admission_rows(tx, &[original.command_id], LIMIT).await?;
     verify_admission_row(one_admission(&rows, original.command_id)?, original)
 }
@@ -452,7 +480,7 @@ fn one_admission<'a>(rows: &'a BTreeMap<String, Vec<Row>>, command: &str) -> Res
     }
 }
 
-fn verify_admission_row(row: &Row, original: OriginalAdmission<'_>) -> Result<String> {
+fn verify_admission_row(row: &Row, original: OriginalAdmission<'_>) -> Result<AdmissionIdentity> {
     let OriginalAdmission {
         command_id,
         run_id,
@@ -578,7 +606,10 @@ fn verify_admission_row(row: &Row, original: OriginalAdmission<'_>) -> Result<St
     if admission["admission_fingerprint"] != admission_fingerprint {
         return Err(Error::Invalid);
     }
-    Ok(subject)
+    Ok(AdmissionIdentity {
+        subject,
+        binding: digest(binding)?,
+    })
 }
 
 pub(super) fn parent_record(command: &str, parent: &Value, members: &[Value]) -> Result<Value> {

@@ -34,6 +34,56 @@ const KIND: RunCommandKind = RunCommandKind::Backtest;
 fn digest(value: &Value) -> Result<String> {
     Ok(canonical(value)?.1)
 }
+
+pub(crate) fn execution_axis_rule() -> Result<String> {
+    digest(&json!({
+        "contract":"ONLYALPHA_EXECUTION_FACT_AXIS_V1","partition":"SINGLE_INSTRUMENT",
+        "order":"CONTIGUOUS_FROM_ONE","identity":["sequence","family","body_sha256"],
+    }))
+}
+
+/// 当前现货回放区间全部属于样本。因子算子预热期间仍有真实的收盘净值点。
+/// 收盘轴与 Runtime 的十进制纳秒字符串逐点对应，成交及拒绝数量必须等执行后核对。
+pub(crate) fn result_plan(source: &Value) -> Result<Value> {
+    let (start, end) = preparation::sample_window(source)?;
+    let mut axis = Vec::new();
+    let mut open = start;
+    while open < end {
+        let close = open
+            .checked_add(preparation::MINUTE_NS)
+            .ok_or(Error::Invalid)?;
+        axis.push(json!([open.to_string(), close.to_string()]));
+        open = close;
+    }
+    let rows = axis.len();
+    let fingerprint = digest(&Value::Array(axis))?;
+    let mut members = Vec::with_capacity(4);
+    for role in [
+        "CAUSAL_EVIDENCE",
+        "CLOSE_CURVE",
+        "ECONOMIC_RESULT",
+        "EXECUTION_FACTS",
+    ] {
+        let mut member = json!({
+            "key":role.to_ascii_lowercase(),"kind":role,"schema":super::member_schema(role)?,
+            "rows":1,"axis":null,
+        });
+        match role {
+            "CLOSE_CURVE" => {
+                member["rows"] = rows.into();
+                member["axis"] = json!(fingerprint);
+            }
+            "EXECUTION_FACTS" => {
+                member["rows"] = Value::Null;
+                member["axis_rule"] = execution_axis_rule()?.into();
+            }
+            _ => {}
+        }
+        members.push(member);
+    }
+    Ok(json!({"kind":"BACKTEST","members":members}))
+}
+
 fn command(value: &Value) -> Result<CommandId> {
     CommandId::parse(text(value)?)
 }
@@ -73,7 +123,13 @@ impl AdmissionService {
         input: &Value,
     ) -> Result<Value> {
         let future = validate_input(input, &preparation)?;
-        crate::runtime_generation::diagnostic::request(self.settings.semantic_store(),subject.id(),RunCommandKind::Backtest,preparation.as_str(),&future)?;
+        crate::runtime_generation::diagnostic::request(
+            self.settings.semantic_store(),
+            subject.id(),
+            RunCommandKind::Backtest,
+            preparation.as_str(),
+            &future,
+        )?;
         let namespace = self.settings.semantic_store();
         self.with_writer(async |session| {
             session.durable(async |authority| {

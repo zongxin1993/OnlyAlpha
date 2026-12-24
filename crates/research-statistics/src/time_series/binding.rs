@@ -162,7 +162,7 @@ fn invalid_number() -> Error {
 }
 
 /// 限定输入格式后按 10^-18 统一编码，38 位系数小于 i128::MAX。
-fn scaled(text: &str) -> Result<i128, Error> {
+pub(super) fn scaled(text: &str) -> Result<i128, Error> {
     if text.len() > 40 {
         return Err(invalid_number());
     }

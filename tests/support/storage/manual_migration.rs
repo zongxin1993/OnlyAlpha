@@ -28,11 +28,17 @@ pub(super) async fn check_fixtures() {
     ];
     verify_logins(&configs);
     let mut reference = snapshot(&configs[0], Case::Reference).await;
-    assert_eq!(reference.ledger.len(), 98);
-    assert_eq!(reference.ledger.last().unwrap().0, MIGRATION);
+    let manual = reference
+        .ledger
+        .iter()
+        .position(|(id, _)| id == MIGRATION)
+        .expect("当前账本必须包含手工回测证据迁移");
+    assert_eq!(manual, 97);
+    assert_eq!(reference.ledger[manual + 1].0, "0099_job_result_plan");
     assert!(!reference.objects.is_empty());
     assert_eq!(snapshot(&configs[1], Case::Fresh).await, reference);
-    reference.ledger.pop();
+    // 新建库与当前受理库都应用完整账本。失败夹具仍在执行手工回测迁移时回滚。
+    reference.ledger.truncate(manual);
     reference.objects.clear();
     assert_eq!(snapshot(&configs[2], Case::Rollback).await, reference);
 }

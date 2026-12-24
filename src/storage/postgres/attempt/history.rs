@@ -119,7 +119,9 @@ impl Lease {
         match (state, finished) {
             ("ACTIVE", None) => true,
             ("EXPIRED", Some(at)) => at >= self.expires,
-            ("FAILED" | "CANCELLED", Some(at)) => (self.heartbeat..self.expires).contains(&at),
+            ("FAILED" | "CANCELLED" | "SUCCEEDED", Some(at)) => {
+                (self.heartbeat..self.expires).contains(&at)
+            }
             _ => false,
         }
     }
@@ -158,7 +160,7 @@ pub(super) struct Record<'a> {
 }
 
 impl Record<'_> {
-    /// 只用于未发布的 Run。完整拒绝已经终结作业，不能作为重试前缀。
+    /// 成功只能是已发布序列的末项，不能作为重新认领的前缀。
     pub(super) fn valid(
         &self,
         kind: RunCommandKind,
@@ -178,10 +180,30 @@ impl Record<'_> {
             return false;
         }
         let last = self.number == total;
+        if last && run_state == "FAILED" && self.state == "EXPIRED" && total != MAX_ATTEMPTS {
+            return false;
+        }
         let reason = match (self.state, self.code) {
             ("ACTIVE", None) if last && matches!(run_state, "RUNNING" | "CANCEL_REQUESTED") => None,
             ("CANCELLED", None) if last && run_state == "CANCELLED" => None,
+            ("SUCCEEDED", None) if last && run_state == "COMPLETED" => None,
             ("EXPIRED", Some(code)) if code == EXPIRED.1 => Some(EXPIRED),
+            ("FAILED", Some(code)) if last && run_state == "FAILED" => {
+                let reason = [
+                    Failure::Start,
+                    Failure::Process,
+                    Failure::Handshake,
+                    Failure::Protocol,
+                    Failure::Execution,
+                ]
+                .into_iter()
+                .map(|f| f.for_job(kind))
+                .find(|r| r.1 == code);
+                if reason.is_none() || (total < MAX_ATTEMPTS && retryable(code)) {
+                    return false;
+                }
+                reason
+            }
             ("FAILED", Some(code)) => match retry_reason(code) {
                 Some(reason) => Some(reason),
                 None => return false,

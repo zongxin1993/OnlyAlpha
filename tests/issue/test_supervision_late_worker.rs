@@ -3,7 +3,7 @@
 async fn storage_takeover_fences_late_worker() {
     let _stage = super::Stage::start("late_worker");
     let mut queue = timeout(WAIT, Queue::open()).await.unwrap();
-    let (fixture, receipt) = queue.admit().await;
+    let (_fixture, receipt) = queue.admit().await;
     let run = receipt["run_id"].as_str().unwrap();
     let mut old = Worker::start(&queue, &[(JOB, run, "QUEUED")], Fault::Dispatch).await;
     let original = old.dispatch_frozen(&queue, run).await;
@@ -46,10 +46,9 @@ async fn storage_takeover_fences_late_worker() {
     let candidate = replacement.event("candidate_verified").await;
     owner.assert_reaped(&candidate);
     assert_eq!(candidate["exit_code"], 0);
+    let published = replacement.event("published").await;
     let events = replacement.finish(true).await;
-    cancel(&fixture, &receipt).await;
-    queue.wait_for_expiry(&owner.attempt).await;
-    let recovery = Worker::start(&queue, &[(JOB, run, "CANCEL_REQUESTED")], Fault::None).await;
+    let recovery = Worker::start(&queue, &[(JOB, run, "COMPLETED")], Fault::None).await;
     assert!(
         !recovery
             .finish(true)
@@ -57,8 +56,11 @@ async fn storage_takeover_fences_late_worker() {
             .iter()
             .any(|e| e["event"] == "claimed")
     );
-    queue.verify(run, "CANCELLED").await;
-    assert_eq!(queue.attempts(run, &["EXPIRED", "EXPIRED"]).await, expected);
+    queue.verify(run, "COMPLETED").await;
+    assert_eq!(
+        queue.attempts(run, &["EXPIRED", "SUCCEEDED"]).await,
+        expected
+    );
     // 允许新 Worker 在旧进程退出期间正常续租，只接受各自控制帧对应的写入。
     let mut counts = [0; 2];
     for (i, (child, frames)) in [(&original, &late), (&owner, &events)]
@@ -74,9 +76,9 @@ async fn storage_takeover_fences_late_worker() {
         .research_heartbeats(
             run,
             &expected,
-            &[("EXPIRED", counts[0]), ("EXPIRED", counts[1])],
+            &[("EXPIRED", counts[0]), ("SUCCEEDED", counts[1])],
         )
         .await;
-    queue.unpublished(&receipt).await;
+    super::attempt::assert_published(JOB, &receipt, &owner.attempt, &published).await;
     queue.close().await;
 }

@@ -5,8 +5,16 @@ use std::time::SystemTime;
 use tokio_postgres::{Error, Row, Transaction, types::ToSql};
 
 pub(super) fn attempt_lock_sql(kind: RunCommandKind, wait: bool) -> String {
+    let suffix = if wait {
+        " FOR UPDATE"
+    } else {
+        " FOR UPDATE NOWAIT"
+    };
+    format!("{}{suffix}", attempt_select(kind))
+}
+
+pub(super) fn attempt_select(kind: RunCommandKind) -> String {
     let (table, _) = tables(kind);
-    let suffix = if wait { "" } else { " NOWAIT" };
     let (fence, phase) = match kind {
         RunCommandKind::Research => ("attempt_number::bigint", "failure_phase"),
         RunCommandKind::Backtest => ("fencing_token", "NULL::text"),
@@ -17,7 +25,7 @@ pub(super) fn attempt_lock_sql(kind: RunCommandKind, wait: bool) -> String {
              AND (finished_at IS NULL OR isfinite(finished_at)),{fence} AS fence,
              {phase} AS failure_phase,failure_detail,claimed_at,finished_at,last_heartbeat_at,lease_expires_at
          FROM public.{table}_attempt WHERE run_id=$1::text::uuid
-         ORDER BY attempt_number LIMIT 4 FOR UPDATE{suffix}"
+         ORDER BY attempt_number LIMIT 4"
     )
 }
 

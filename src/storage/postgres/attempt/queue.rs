@@ -81,17 +81,19 @@ async fn verify_pending(
     generation: &str,
     check: QueueCheck<'_>,
 ) -> Result<()> {
+    let witness = diagnostic::launch_witness(&check)?;
     let rows = authority
         .sql()
         .query(
             "SELECT q.kind,q.run_id::text,q.state FROM (
             SELECT 'RESEARCH' AS kind,run_id,state,queued_at FROM public.research_run
                 WHERE state IN ('QUEUED','RUNNING','CANCEL_REQUESTED')
+                    OR (run_id=$1::text::uuid AND state='COMPLETED' AND revision=2)
             UNION ALL
             SELECT 'BACKTEST',run_id,state,queued_at FROM public.backtest_run
                 WHERE state IN ('QUEUED','RUNNING','CANCEL_REQUESTED')
          ) q ORDER BY q.queued_at,q.run_id LIMIT 5",
-            &[],
+            &[&witness],
         )
         .await?;
     let mut pending = Vec::with_capacity(rows.len());
@@ -112,7 +114,24 @@ async fn verify_pending(
     let bindings = authority
         .job_read(async |tx| {
             let mut bindings = Vec::with_capacity(pending.len());
-            for (kind, id, _) in &pending {
+            for (kind, id, state) in &pending {
+                if *state == "COMPLETED" {
+                    // 仅检查原 A 的首次执行和已落库的发布关联。正式读回另验四份正文。
+                    tx.query_opt(
+                        "SELECT 1 FROM public.job_publication p
+                         JOIN public.research_run r USING (run_id)
+                         JOIN public.research_run_attempt a USING (run_id,attempt_id)
+                         WHERE p.run_id=$1::text::uuid AND p.job_kind='RESEARCH'
+                           AND r.artifact_content_fingerprint=p.publication_fingerprint
+                           AND p.attempt_number=1 AND p.fence=1 AND a.attempt_number=1
+                           AND p.worker_id=a.worker_instance_id AND a.state='SUCCEEDED'
+                           AND r.finished_at>=r.started_at AND r.started_at>=r.queued_at
+                           AND a.finished_at>=a.last_heartbeat_at AND a.finished_at<a.lease_expires_at",
+                        &[&id.as_str()],
+                    )
+                    .await?
+                    .ok_or(Error::Missing)?;
+                }
                 bindings.push(read_binding(tx, *kind, id).await?);
             }
             Ok::<_, Error>(bindings)

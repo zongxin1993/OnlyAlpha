@@ -39,7 +39,84 @@ pub(super) struct Completed {
     _reservation: SemaphorePermit<'static>,
 }
 
+/// 只有完成实际回收、复核和原尝试归属核对后才可交给发布层。
+pub(crate) struct Joined(Value);
+impl Joined {
+    pub(crate) fn into_record(self) -> Value {
+        self.0
+    }
+}
+
+pub(super) struct Ready {
+    pub(super) prepared: crate::publication::Prepared,
+    pub(super) event: Value,
+    memory: Arc<AttemptMemory>,
+    _reservation: SemaphorePermit<'static>,
+}
+
+impl Ready {
+    pub(super) fn belongs_to(&self, claim: &Claim) -> bool {
+        self.memory.matches(claim)
+    }
+}
+
 impl Completed {
+    pub(super) fn join_record(&self, claim: &Claim) -> Result<Joined, &'static str> {
+        if !self.belongs_to(claim) {
+            return Err("候选资源不属于原尝试。");
+        }
+        Ok(Joined(
+            json!({"run_id":claim.run_id().as_str(),"attempt_id":claim.attempt_id().as_str(),
+            "worker_id":claim.worker(),"attempt_number":claim.number(),"fence":claim.fence(),
+            "generation":claim.generation()}),
+        ))
+    }
+
+    pub(super) fn prepare(
+        self,
+        inputs: crate::publication::Inputs,
+        joined: Joined,
+        mut event: Value,
+    ) -> Result<Ready, crate::publication::Error> {
+        use crate::publication::{Error, Prepared};
+        self.record_content(&mut event);
+        let memory = self.response.memory.ok_or(Error::MissingEvidence)?;
+        let size = self.response.members.len();
+        // 分块合并和分拆阶段保留原件及目的缓冲。另计一份逻辑正文用于按件解析、
+        // 经济轨迹与摘要核算。实际堆开销另测，不能把逻辑容量当作 RSS。
+        let extra = inputs
+            .bytes()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1 << 20))
+            .and_then(|n| n.checked_add(size))
+            .ok_or(Error::BudgetExceeded)?;
+        memory
+            .publication(size, size, extra)
+            .map_err(|_| Error::BudgetExceeded)?;
+        let payload = self
+            .response
+            .members
+            .into_text()
+            .map_err(|_| Error::Integrity)?;
+        let prepared = Prepared::seal(inputs, payload, joined)?;
+        let total = prepared.members.iter().map(|m| m.content.len()).sum();
+        let largest = prepared
+            .members
+            .iter()
+            .map(|m| m.content.len())
+            .max()
+            .ok_or(Error::Integrity)?;
+        // 一个 SQL 请求完整返回后才处理下一件，另留清单、描述符及冻结绑定空间。
+        memory
+            .publication(total, largest, 1 << 20)
+            .map_err(|_| Error::BudgetExceeded)?;
+        Ok(Ready {
+            prepared,
+            event,
+            memory,
+            _reservation: self._reservation,
+        })
+    }
     pub(super) fn belongs_to(&self, claim: &Claim) -> bool {
         self.response
             .memory

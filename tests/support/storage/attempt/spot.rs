@@ -65,6 +65,7 @@ fn assert_failure_events(events: &[Value], committed: bool) {
     }
     assert!(events.iter().all(|event| {
         event["event"] != "candidate_verified"
+            && event["event"] != "published"
             && event["event"] != "cancelled"
             && event.get("economic_trace_v1_sha256").is_none()
             && event.get("content_sha256").is_none()
@@ -216,6 +217,8 @@ pub(crate) async fn attempts(queue: &Queue, run: &str, expected: &[(&Value, &str
                           AND a.failure_detail='租约已过期'
                      WHEN a.state IN ('FAILED','CANCELLED') THEN a.finished_at>=a.last_heartbeat_at
                           AND a.finished_at<a.lease_expires_at
+                     WHEN a.state='SUCCEEDED' THEN a.finished_at>=a.last_heartbeat_at
+                          AND a.finished_at<a.lease_expires_at AND a.failure_code IS NULL AND a.failure_detail IS NULL
                      ELSE false END
          FROM public.backtest_run_attempt a JOIN public.backtest_run r USING(run_id)
          WHERE a.run_id=$1::text::uuid ORDER BY a.attempt_number",
@@ -283,19 +286,30 @@ fn candidate<'a>(events: &'a [Value], trace: &str) -> &'a Value {
     result
 }
 
-async fn first_candidate(queue: &mut Queue, receipt: &Value, trace: &str) -> Value {
+async fn first_candidate(queue: &mut Queue, receipt: &Value, trace: &str, fault: Fault) -> Value {
     let run = receipt["run_id"].as_str().unwrap();
-    let mut first = Worker::start(queue, &[(JOB, run, "QUEUED")], Fault::None).await;
+    assert!(matches!(fault, Fault::None | Fault::BeforePublish));
+    let mut first = Worker::start(queue, &[(JOB, run, "QUEUED")], fault).await;
     let claim = first.event("claimed").await;
     let started = first.event("child_started").await;
     let original_child = first.identify(queue, run, &claim, &started).await;
     first.spot_dispatched(&original_child).await;
     assert!(first.spot_handoff(&original_child).await.is_none());
-    let first = first.finish(true).await;
+    let first = first.finish(fault == Fault::None).await;
     let original = candidate(&first, trace);
     original_child.assert_reaped(original);
-    attempts(queue, run, &[(original, "ACTIVE")]).await;
-    queue.unpublished_job(JOB, receipt).await;
+    if fault == Fault::None {
+        queue.writer(0).await;
+        queue.verify_all(&[(JOB, run, "COMPLETED")]).await;
+        attempts(queue, run, &[(original, "SUCCEEDED")]).await;
+        let mut published = first.iter().filter(|e| e["event"] == "published");
+        let event = published.next().expect("缺少正式回测发布回执");
+        assert!(published.next().is_none());
+        super::assert_published(JOB, receipt, &original_child.attempt, event).await;
+    } else {
+        attempts(queue, run, &[(original, "ACTIVE")]).await;
+        queue.unpublished_job(JOB, receipt).await;
+    }
     original.clone()
 }
 
@@ -305,7 +319,7 @@ pub(super) async fn budget_control() {
     let (req, ready) = ready_completion(None).await;
     let receipt = confirm(&queue, &req, &ready).await;
     let run = receipt["run_id"].as_str().unwrap();
-    let original = first_candidate(&mut queue, &receipt, WINDOW_TRACE).await;
+    let original = first_candidate(&mut queue, &receipt, WINDOW_TRACE, Fault::BeforePublish).await;
     assert_eq!(original["attempt_number"], 1);
     assert_eq!(original["fencing_token"], 1);
     let bytes = original["body_bytes"].as_u64().unwrap();
@@ -361,7 +375,7 @@ async fn cancel_candidate(queue: &mut Queue, receipt: &Value, original: &Value) 
     queue.unpublished_job(JOB, receipt).await;
 }
 
-/// 仅处理本轮原预约，等待原租约到期后只收敛取消，禁止二次认领。
+/// 每条来源只处理一次原预约，原写进程退出后，重新读取正式发布及全部成员。
 pub(crate) async fn execute_original(queue: &mut Queue, receipt: &Value) -> Value {
     let run = receipt["run_id"].as_str().unwrap();
     assert_eq!(
@@ -369,10 +383,9 @@ pub(crate) async fn execute_original(queue: &mut Queue, receipt: &Value) -> Valu
         super::derived_run(JOB, receipt["command_id"].as_str().unwrap())
     );
     queue.verify_all(&[(JOB, run, "QUEUED")]).await;
-    let candidate = first_candidate(queue, receipt, DAY_TRACE).await;
+    let candidate = first_candidate(queue, receipt, DAY_TRACE, Fault::None).await;
     assert_eq!(candidate["attempt_number"], 1);
     assert_eq!(candidate["fencing_token"], 1);
-    cancel_candidate(queue, receipt, &candidate).await;
     queue.writer(0).await;
 
     // 在同一独占会话下只追加刚核过的终态，前几笔的回执和 Attempt 历史必须原样保留。
@@ -380,7 +393,7 @@ pub(crate) async fn execute_original(queue: &mut Queue, receipt: &Value) -> Valu
     let id = (JOB.to_owned(), run.to_owned());
     let row = history.remove(&id).unwrap();
     assert_eq!(history, queue.baseline);
-    assert_eq!(row.0, "CANCELLED");
+    assert_eq!(row.0, "COMPLETED");
     assert_eq!(row.3, receipt["command_id"].as_str().unwrap());
     assert!(queue.baseline.insert(id, row).is_none());
     candidate
@@ -392,7 +405,10 @@ pub(super) async fn replay() {
     let receipt = admit(&queue).await;
     let run = receipt["run_id"].as_str().unwrap();
     let running = [(JOB, run, "RUNNING")];
-    let original = &first_candidate(&mut queue, &receipt, DAY_TRACE).await;
+    let original = &first_candidate(&mut queue, &receipt, DAY_TRACE, Fault::BeforePublish).await;
+    queue
+        .reject_orphan_success(JOB, run, original["attempt_id"].as_str().unwrap())
+        .await;
     super::renewal::spot_ownership(&mut queue, original).await;
     queue
         .expiry(JOB, original["attempt_id"].as_str().unwrap())
@@ -418,7 +434,7 @@ pub(super) async fn replay() {
     attempts(&queue, run, &[(original, "EXPIRED"), (&stopped, "ACTIVE")]).await;
     queue.expiry(JOB, &stale.attempt).await;
 
-    let mut fresh = Worker::start(&queue, &running, Fault::Dispatch).await;
+    let mut fresh = Worker::start(&queue, &running, Fault::DispatchBeforePublish).await;
     let child = fresh.dispatch_frozen(&queue, run).await;
     assert!(child.fence > stale.fence);
     let owned = queue.controls(&running).await;
@@ -430,14 +446,14 @@ pub(super) async fn replay() {
     );
     assert!(!late.iter().any(|e| matches!(
         e["event"].as_str(),
-        Some("candidate_verified" | "attempt_failed" | "cancelled")
+        Some("candidate_verified" | "published" | "attempt_failed" | "cancelled")
     )));
     assert_eq!(owned, queue.controls(&running).await);
     queue.writer(1).await;
     queue.unpublished_job(JOB, &receipt).await;
     child.signal(Signal::CONT);
     assert!(fresh.spot_handoff(&child).await.is_none());
-    let events = fresh.finish(true).await;
+    let events = fresh.finish(false).await;
     let recomputed = candidate(&events, DAY_TRACE);
     child.assert_reaped(recomputed);
     attempts(

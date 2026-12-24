@@ -163,7 +163,7 @@ async fn candidate(queue: &Queue, mut request: Value, receipt: &Value) -> (Strin
     (sha256(&members), members.len())
 }
 
-async fn lease(queue: &Queue, claim: &Value) -> (i64, i64, i64) {
+async fn lease(queue: &Queue, claim: &Value, published: bool) -> (i64, i64, i64) {
     let row = queue
         .client
         .query_one(
@@ -173,13 +173,17 @@ async fn lease(queue: &Queue, claim: &Value) -> (i64, i64, i64) {
          FROM public.research_run_attempt a JOIN public.research_run r USING(run_id)
          WHERE a.run_id=$1::text::uuid AND a.attempt_id=$2::text::uuid
            AND a.worker_instance_id=$3::text::uuid AND a.attempt_number::bigint=$4
-           AND r.state='RUNNING' AND r.revision=1 AND r.finished_at IS NULL
-           AND a.state='ACTIVE' AND a.finished_at IS NULL AND a.lease_expires_at>clock_timestamp()",
+           AND (CASE WHEN $5 THEN r.state='COMPLETED' AND r.revision=2
+                AND r.finished_at>=r.started_at AND r.started_at>=r.queued_at
+                AND a.state='SUCCEEDED' AND a.finished_at>=a.last_heartbeat_at AND a.finished_at<a.lease_expires_at
+            ELSE r.state='RUNNING' AND r.revision=1 AND r.finished_at IS NULL
+                AND a.state='ACTIVE' AND a.finished_at IS NULL AND a.lease_expires_at>clock_timestamp() END)",
             &[
                 &claim["run_id"].as_str().unwrap(),
                 &claim["attempt_id"].as_str().unwrap(),
                 &claim["worker_id"].as_str().unwrap(),
                 &claim["fencing_token"].as_i64().unwrap(),
+                &published,
             ],
         )
         .await
@@ -230,7 +234,7 @@ async fn execute(
     mut worker: Worker,
     runs: [&str; 4],
     candidates: &BTreeMap<&str, (String, usize)>,
-) -> (Value, String) {
+) -> (Value, String, Vec<Value>) {
     let host = worker.events[0].clone();
     assert_eq!(host, host_event(&host, "worker_ready"));
     let first = worker.frame().await;
@@ -238,7 +242,7 @@ async fn execute(
     assert_eq!(first["run_id"], runs[0]);
     let deadline = Instant::from_std(worker.launch_resume_by());
     // 认领后立即取基线。每笔握手期续租在下一次屏障前查回，保留原帧供下方按时隙核对。
-    let mut last = timeout_at(deadline, lease(queue, &first))
+    let mut last = timeout_at(deadline, lease(queue, &first, false))
         .await
         .expect("未在 D 暂停保护期内查回认领");
     assert_eq!(last.0, last.1);
@@ -252,7 +256,7 @@ async fn execute(
             if let Some(gate) = worker.launch_gate(&child).await {
                 return worker.freeze_at_dispatch(queue, child, gate).await;
             }
-            handshake.push_back(lease(queue, &first).await);
+            handshake.push_back(lease(queue, &first, false).await);
         }
     })
     .await
@@ -272,7 +276,7 @@ async fn execute(
     let mut paused_renewals = 0;
     let mut before_failure = false;
     let mut after_failure = false;
-    while steps != [5, 5, 2, 5] {
+    while steps != [6, 6, 2, 6] {
         // 释放 D 后，原监督者仍独立约束 120 秒，候选交接可落在后续控制时隙。
         let until = if paused_ms.is_some() {
             Instant::now() + WAIT
@@ -325,6 +329,10 @@ async fn execute(
             for key in ["content_sha256", "body_bytes"] {
                 assert_eq!(event.get(key).is_some(), name == "candidate_verified");
             }
+            assert_eq!(
+                event.get("publication_fingerprint").is_some(),
+                name == "published"
+            );
             for key in ["spawn_error", "stage"] {
                 assert_eq!(event.get(key).is_some(), name == "attempt_failed");
             }
@@ -337,7 +345,7 @@ async fn execute(
                         handshake.pop_front().expect("握手期续租缺少原查回记录")
                     } else {
                         assert!(steps[0] >= 3 && handshake.is_empty());
-                        lease(queue, &first).await
+                        lease(queue, &first, false).await
                     };
                     // 首笔 claim 最多占用 5 秒。后续是相对原时钟的固定位置，
                     // 允许 1 秒唤醒和原有的 5 秒动作预算，不累加漂移。
@@ -382,7 +390,7 @@ async fn execute(
                     );
                     failure = Some(failed_start(queue, &event).await);
                     assert!(before_failure);
-                    assert_eq!(lease(queue, &first).await, last);
+                    assert_eq!(lease(queue, &first, false).await, last);
                     cursor = 3;
                 }
             } else {
@@ -393,7 +401,8 @@ async fn execute(
                         "child_started",
                         "dispatched",
                         "stopped",
-                        "candidate_verified"
+                        "candidate_verified",
+                        "published"
                     ][steps[i]]
                 );
                 if name == "child_started" && i != 0 {
@@ -430,9 +439,9 @@ async fn execute(
                         assert_eq!(event["content_sha256"], digest.as_str());
                         assert_eq!(event["body_bytes"], *bytes);
                         eprintln!("Run {} Attempt {} 候选 {digest}", runs[i], child.attempt);
-                        if i == 1 {
-                            cursor = 2;
-                        }
+                    }
+                    if i == 1 && name == "published" {
+                        cursor = 2;
                     }
                 }
             }
@@ -443,18 +452,19 @@ async fn execute(
     }
     assert!(before_failure && after_failure && paused_ms.is_some());
     let original_failure = failure.unwrap();
-    assert_eq!(worker.finish(false).await.len(), index);
-    assert_eq!(lease(queue, &first).await, last);
+    let events = worker.finish(false).await;
+    assert_eq!(events.len(), index);
+    assert_eq!(lease(queue, &first, true).await, last);
     for (i, id) in runs.iter().enumerate() {
         if i == 2 {
             assert_eq!(failed_start(queue, &claims[i]).await, original_failure);
         } else {
-            let attempt = queue.attempts(id, &["ACTIVE"]).await;
+            let attempt = queue.attempts(id, &["SUCCEEDED"]).await;
             assert_eq!(claims[i]["attempt_id"], attempt[0].0);
             assert_eq!(claims[i]["worker_id"], attempt[0].1);
         }
     }
-    (host, original_failure)
+    (host, original_failure, events)
 }
 
 pub(super) async fn run() {
@@ -484,27 +494,33 @@ pub(super) async fn run() {
     }
     let expected = |state: &'static str| runs.map(|id| (KIND, id, state));
     let worker = Worker::start(&queue, &expected("QUEUED"), Fault::FirstDispatch).await;
-    let (host, original_failure) = execute(&queue, worker, runs, &candidates).await;
+    let (host, original_failure, events) = execute(&queue, worker, runs, &candidates).await;
     queue.writer(0).await;
-    queue.verify_all(&expected("RUNNING")).await;
+    let mut states = expected("COMPLETED");
+    states[2].2 = "RUNNING";
+    queue.verify_all(&states).await;
     let mut attempts = Vec::new();
     for (i, (fixture, receipt)) in fixtures.iter().enumerate() {
-        queue.unpublished(receipt).await;
-        attempts.push(
-            queue
-                .attempts(runs[i], &[if i == 2 { "FAILED" } else { "ACTIVE" }])
-                .await,
-        );
-        cancel(fixture, receipt).await;
+        let attempt = queue
+            .attempts(runs[i], &[if i == 2 { "FAILED" } else { "SUCCEEDED" }])
+            .await;
+        if i == 2 {
+            queue.unpublished(receipt).await;
+            cancel(fixture, receipt).await;
+        } else {
+            let event = events
+                .iter()
+                .find(|e| e["event"] == "published" && e["run_id"] == runs[i])
+                .unwrap();
+            crate::attempt::assert_published(KIND, receipt, &attempt[0].0, event).await;
+        }
+        attempts.push(attempt);
     }
-    let cancelling = expected("CANCEL_REQUESTED");
-    let cancelled = queue.controls(&cancelling).await;
+    states[2].2 = "CANCEL_REQUESTED";
+    let cancelled = queue.controls(&states).await;
     assert!(cancelled.iter().all(|(revision, _)| *revision == 2));
     assert_eq!(cancelled[2].1, original_failure);
-    for i in [0, 1, 3] {
-        queue.wait_for_expiry(&attempts[i][0].0).await;
-    }
-    let recovery = Worker::start(&queue, &cancelling, Fault::None)
+    let recovery = Worker::start(&queue, &states, Fault::None)
         .await
         .finish(true)
         .await;
@@ -514,17 +530,14 @@ pub(super) async fn run() {
     assert_eq!(recovery[0]["generation"], host["generation"]);
     assert_ne!(recovery[0]["worker_id"], host["worker_id"]);
     queue.writer(0).await;
-    let recovered = queue.controls(&expected("CANCELLED")).await;
-    assert!(recovered.iter().all(|(revision, _)| *revision == 3));
+    states[2].2 = "CANCELLED";
+    let recovered = queue.controls(&states).await;
+    assert_eq!(recovered[2].0, 3);
     assert_eq!(recovered[2].1, original_failure);
-    for (i, (_, receipt)) in fixtures.iter().enumerate() {
-        assert_eq!(
-            queue
-                .attempts(runs[i], &[if i == 2 { "FAILED" } else { "EXPIRED" }])
-                .await,
-            attempts[i]
-        );
-        queue.unpublished(receipt).await;
+    for i in [0, 1, 3] {
+        assert_eq!(recovered[i], cancelled[i]);
+        assert_eq!(queue.attempts(runs[i], &["SUCCEEDED"]).await, attempts[i]);
     }
+    queue.unpublished(&fixtures[2].1).await;
     queue.close().await;
 }

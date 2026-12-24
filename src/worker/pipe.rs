@@ -17,6 +17,29 @@ pub(super) const SPOT_CHUNK: usize = spot_frames::CHUNK;
 pub(super) use spot::{check_probe_frames, check_probe_rejection};
 pub(super) use spot_frames::Members;
 
+impl Members {
+    /// 单帧直接移交所有权，现货只在预留连续工作区后合并原分块。
+    pub(super) fn into_text(self) -> io::Result<String> {
+        let bytes = match self {
+            Self::Single(bytes) => bytes,
+            Self::Spot(_) => {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(self.len())
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                for block in self.chunks() {
+                    bytes.extend_from_slice(block);
+                }
+                if bytes.len() != self.len() {
+                    return Err(invalid());
+                }
+                bytes
+            }
+        };
+        String::from_utf8(bytes).map_err(|_| invalid())
+    }
+}
+
 pub(super) const NAME: &str = "onlyalpha-research-compute";
 pub(super) const VALIDATION_NAME: &str = "onlyalpha-backtest-validation";
 const SPOT_NAME: &str = "onlyalpha-backtest-compute";

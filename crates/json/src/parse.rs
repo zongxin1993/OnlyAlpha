@@ -84,6 +84,68 @@ pub fn raw_object_fields(input: &RawValue) -> Result<BTreeMap<String, &RawValue>
     read_fields(input.get())
 }
 
+/// 仅校验紧凑对象的外层编码，按原文借用各值。调用方仍须验证子项和总字节预算。
+pub fn record_fields(input: &str, limit: usize) -> Result<BTreeMap<String, &str>, JsonError> {
+    struct Record<'a> {
+        limit: usize,
+        exceeded: &'a mut bool,
+    }
+    impl<'de> Visitor<'de> for Record<'_> {
+        type Value = BTreeMap<String, &'de str>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("compact JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if fields.len() == self.limit {
+                    *self.exceeded = true;
+                    return Err(serde::de::Error::custom("too many keys"));
+                }
+                if fields
+                    .last_key_value()
+                    .is_some_and(|(last, _)| last >= &key)
+                {
+                    return Err(serde::de::Error::custom("unordered keys"));
+                }
+                fields.insert(key, map.next_value::<&RawValue>()?.get());
+            }
+            Ok(fields)
+        }
+    }
+    let mut exceeded = false;
+    let fields = serde_json::Deserializer::from_str(input)
+        .deserialize_map(Record {
+            limit,
+            exceeded: &mut exceeded,
+        })
+        .map_err(|_| {
+            if exceeded {
+                JsonError::ResourceLimit
+            } else {
+                JsonError::Syntax
+            }
+        })?;
+    let mut rest = input.strip_prefix('{').ok_or(JsonError::Syntax)?;
+    for (i, (key, value)) in fields.iter().enumerate() {
+        if i != 0 {
+            rest = rest.strip_prefix(',').ok_or(JsonError::Syntax)?;
+        } else {
+            crate::record::check_first_key(key)?;
+        }
+        let encoded = serde_json::to_string(key).map_err(|_| JsonError::Syntax)?;
+        rest = rest
+            .strip_prefix(&encoded)
+            .and_then(|s| s.strip_prefix(':'))
+            .and_then(|s| s.strip_prefix(*value))
+            .ok_or(JsonError::Syntax)?;
+    }
+    if rest != "}" {
+        return Err(JsonError::Syntax);
+    }
+    Ok(fields)
+}
+
 pub(crate) fn number_limit(text: &str, limits: &JsonLimits) -> Result<(), JsonError> {
     if text.len() > limits.max_number_bytes {
         return Err(JsonError::ResourceLimit);

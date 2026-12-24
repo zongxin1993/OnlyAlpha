@@ -7,7 +7,7 @@ use onlyalpha_runtime::research::time_series::Completion;
 mod panel;
 
 /// 只接收已认证的单标的 close 面板。任何执行身份均在面板之外传递。
-pub(super) fn compute(input: &Value) -> Result<Completion, Error> {
+pub(crate) fn compute(input: &Value) -> Result<Completion, Error> {
     crate::admission::exact_fields(
         input,
         &[
@@ -30,8 +30,9 @@ pub(super) fn compute(input: &Value) -> Result<Completion, Error> {
     panel::compute(input, &study)
 }
 
-pub(super) fn probe() -> Result<Value, Error> {
-    const LIMIT: usize = 256 * 1024;
+const LIMIT: usize = 256 * 1024;
+
+pub(crate) fn probe_input() -> Result<Value, Error> {
     const BAR: i64 = 60_000_000_000;
     let prices = [
         "8", "8", "8", "16", "32", "16", "8", "32", "16", "8", "4", "8",
@@ -56,6 +57,12 @@ pub(super) fn probe() -> Result<Value, Error> {
     input["study"] = crate::admission::study_for(&input)
         .map_err(|_| Error::Invalid)?
         .to_record();
+    Ok(input)
+}
+
+pub(super) fn probe() -> Result<Value, Error> {
+    let input = probe_input()?;
+    let snapshot = &input["snapshot"];
     let result = compute(&input)?;
     let payload = encode_record(&result.members(), LIMIT).map_err(|_| Error::Corrupt)?;
     let mut received = parse_record(&payload, LIMIT).map_err(|_| Error::Corrupt)?;

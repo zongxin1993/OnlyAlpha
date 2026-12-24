@@ -72,11 +72,10 @@ pub(super) fn subject_guard(subject: &str) -> Result<String> {
     }))
 }
 
-pub(super) fn project(source_manifest: Value) -> Result<Value> {
-    // Queued Runs have no completed evaluation projection. Nonempty semantic
-    // evidence needs its owning reader, and is refused before this point.
+pub(super) fn project(source_manifest: Value, records: Vec<Value>) -> Result<Value> {
+    // 原 cut 的投影只保留已核对的结果引用。未发布作业由原受理主题锁防重。
     let logical = digest(&json!({
-        "projection_schema_version":7, "projector_algorithm_version":7, "records": [],
+        "projection_schema_version":7, "projector_algorithm_version":7, "records": records,
     }))?;
     let revision = digest(&json!({
         "source_cut_manifest_fingerprint": source_manifest["manifest_fingerprint"],
@@ -84,7 +83,7 @@ pub(super) fn project(source_manifest: Value) -> Result<Value> {
         "logical_digest":logical,
     }))?;
     Ok(json!({
-        "projection_schema_version":7, "projector_algorithm_version":7, "records": [],
+        "projection_schema_version":7, "projector_algorithm_version":7, "records": records,
         "source_manifest":source_manifest, "logical_digest":logical, "revision_fingerprint":revision,
     }))
 }
@@ -93,6 +92,12 @@ pub(super) fn absence_queries(
     subject: &NoveltySubject,
     projection: &Value,
 ) -> Result<(Value, Value)> {
+    let expected = subject.fingerprint()?;
+    for record in projection["records"].as_array().ok_or(Error::Invalid)? {
+        if pin(&record["evaluation_subject_fingerprint"])? == expected {
+            return Err(Error::Stale);
+        }
+    }
     let query = signed(
         json!({
             "query_schema_version":3, "projection_revision_fingerprint":projection["revision_fingerprint"],
@@ -189,4 +194,25 @@ pub(super) fn decision_group(
         "group_fingerprint",
         Some("onlyalpha.research.novelty-decision-group-v1"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absence_requires_a_distinct_subject_in_the_verified_cut() {
+        let a = NoveltySubject(json!({"test_input":"A"}));
+        let b = NoveltySubject(json!({"test_input":"B"}));
+        let projection = json!({"records":[{
+            "evaluation_subject_fingerprint":a.fingerprint().unwrap()
+        }]});
+        assert_eq!(absence_queries(&a, &projection), Err(Error::Stale));
+        let (_, proof) = absence_queries(&b, &projection).unwrap();
+        assert_eq!(proof["proof_status"], "CERTIFIED_NO_MATCH");
+        assert_eq!(
+            absence_queries(&b, &json!({"records":[{}]})),
+            Err(Error::Invalid)
+        );
+    }
 }

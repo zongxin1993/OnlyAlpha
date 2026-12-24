@@ -1,4 +1,81 @@
 //! 只读解析测试转发端收到的 PostgreSQL 二进制参数。未知编码一律中止本例。
+
+// 整日回测的单个结果正文可超过通用代理的 16 MiB 控制帧上限。
+// 仅对该方向的 Bind 或 DataRow 流式透传。128 MiB 正文之外只容纳描述符和帧头。
+#[cfg(target_os = "linux")]
+pub(super) async fn control_frame(
+    src: &mut (impl tokio::io::AsyncRead + Unpin),
+    dst: &mut (impl tokio::io::AsyncWrite + Unpin),
+    payload: Option<u8>,
+) -> std::io::Result<(u8, Vec<u8>)> {
+    use std::io::ErrorKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(payload) = payload else {
+        return crate::admission_recovery::read_frame(src).await;
+    };
+    loop {
+        let mut header = [0; 5];
+        src.read_exact(&mut header).await?;
+        let bytes = u32::from_be_bytes(header[1..].try_into().unwrap())
+            .checked_sub(4)
+            .ok_or(ErrorKind::InvalidData)?;
+        if bytes <= 16 * 1024 * 1024 {
+            return crate::admission_recovery::read_frame(&mut header.as_slice().chain(src)).await;
+        }
+        if header[0] != payload || bytes > (128 << 20) + (16 << 10) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        dst.write_all(&header).await?;
+        let n = u64::from(bytes);
+        if tokio::io::copy(&mut (&mut *src).take(n), dst).await? != n {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn check_member_stream() {
+    use std::io::ErrorKind;
+    use tokio::io::{AsyncReadExt, repeat, sink};
+    const SIZE: u32 = (16 << 20) + 1;
+    let frame = |tag, size: u32| [vec![tag], (size + 4).to_be_bytes().to_vec()].concat();
+    for tag in [b'B', b'D'] {
+        let header = frame(tag, SIZE);
+        let mut src = header
+            .as_slice()
+            .chain(repeat(42).take(u64::from(SIZE)))
+            .chain(b"C\0\0\0\x0bCOMMIT\0".as_slice());
+        let (mut tx, mut rx) = tokio::io::duplex(64 << 10);
+        let (control, ()) = tokio::join!(control_frame(&mut src, &mut tx, Some(tag)), async {
+            let mut actual = [0; 5];
+            rx.read_exact(&mut actual).await.unwrap();
+            assert_eq!(&actual, header.as_slice());
+            let mut left = SIZE as usize;
+            let mut chunk = [0; 8192];
+            while left != 0 {
+                let len = left.min(chunk.len());
+                rx.read_exact(&mut chunk[..len]).await.unwrap();
+                assert!(chunk[..len].iter().all(|&b| b == 42));
+                left -= len;
+            }
+        });
+        assert_eq!(control.unwrap(), (b'C', b"COMMIT\0".to_vec()));
+        for (message, error) in [
+            (frame(tag, SIZE), ErrorKind::UnexpectedEof),
+            (frame(b'Q', SIZE), ErrorKind::InvalidData),
+            (frame(tag, 129 << 20), ErrorKind::InvalidData),
+        ] {
+            assert_eq!(
+                control_frame(&mut message.as_slice(), &mut sink(), Some(tag))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                error
+            );
+        }
+    }
+}
+
 fn take<'a>(data: &mut &'a [u8], n: usize) -> &'a [u8] {
     let (value, rest) = data.split_at(n);
     *data = rest;
@@ -95,17 +172,54 @@ impl Claim {
     }
 }
 
+pub(super) type ClaimTrace = WriteTrace<Claim>;
+pub(super) type PublicationTrace = WriteTrace<Publication>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Publication {
+    pub kind: String,
+    pub run: String,
+    pub attempt: String,
+    pub worker: String,
+    pub number: i32,
+    pub fence: i64,
+    pub binding: String,
+    pub fingerprint: String,
+}
+
+impl Publication {
+    pub(super) fn assert_candidate(&self, events: &[onlyalpha_json::Value]) {
+        let mut matches = events.iter().filter(|e| e["event"] == "candidate_verified");
+        let event = matches.next().expect("发布前没有复核候选");
+        assert!(matches.next().is_none());
+        assert_eq!(event["kind"], self.kind);
+        assert_eq!(event["run_id"], self.run);
+        assert_eq!(event["attempt_id"], self.attempt);
+        assert_eq!(event["worker_id"], self.worker);
+        assert_eq!(event["attempt_number"], self.number);
+        assert_eq!(event["fencing_token"], self.fence);
+        let mut unknown = events
+            .iter()
+            .filter(|e| e["event"] == "publication_unknown");
+        let result = unknown.next().expect("未向调用端报告提交未知");
+        assert!(unknown.next().is_none());
+        assert_eq!(result["attempt_id"], self.attempt);
+        assert_eq!(result["run_id"], self.run);
+        assert!(!events.iter().any(|e| e["event"] == "published"));
+    }
+}
+
 // 每条转发连接独占一份。只有已执行并由服务器确认插入一行的原事务可命中屏障。
 #[derive(Default)]
-pub(super) enum ClaimTrace {
+pub(super) enum WriteTrace<T> {
     #[default]
     Idle,
     Writing,
     Parsed(Vec<u8>),
-    Bound(Vec<u8>, Claim),
-    Executing(Claim),
-    Inserted(Claim),
-    Committing(Claim),
+    Bound(Vec<u8>, T),
+    Executing(T),
+    Inserted(T),
+    Committing(T),
 }
 
 const BEGIN: &[u8] = b"START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE\0";
@@ -114,12 +228,66 @@ const BEGIN: &[u8] = b"START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WR
 const RESEARCH_INSERT_SHA256: &str =
     "3b5f0e9787b51b1bb20117140d3bd24595bb56d19ea45bf995d59ed338571582";
 
-impl ClaimTrace {
-    pub(super) fn request(
-        &mut self,
-        tag: u8,
-        mut data: &[u8],
-    ) -> Result<Option<Claim>, &'static str> {
+pub(super) trait Insert: Clone {
+    const RESTORE_ROLE: bool = false;
+    fn matches(sql: &[u8]) -> bool;
+    fn identity(data: &[u8]) -> Self;
+}
+
+impl Insert for Claim {
+    fn matches(sql: &[u8]) -> bool {
+        crate::sha256(sql) == RESEARCH_INSERT_SHA256
+    }
+
+    fn identity(data: &[u8]) -> Self {
+        let args = parameters(data, 6);
+        let id = |index: usize| {
+            let value = std::str::from_utf8(args[index].unwrap()).unwrap();
+            crate::CommandId::parse(value).expect("认领身份不是规范 UUID4");
+            value.to_owned()
+        };
+        Claim {
+            attempt: id(0),
+            run: id(1),
+            number: i32::from_be_bytes(args[2].unwrap().try_into().unwrap()),
+            worker: id(3),
+            revision: i64::from_be_bytes(args[4].unwrap().try_into().unwrap()),
+            fence: i64::from_be_bytes(args[5].unwrap().try_into().unwrap()),
+        }
+    }
+}
+
+impl Insert for Publication {
+    const RESTORE_ROLE: bool = true;
+
+    fn matches(sql: &[u8]) -> bool {
+        let Some(rest) = sql.strip_prefix(b"INSERT INTO public.job_publication") else {
+            return false;
+        };
+        rest.iter().copied().filter(|b| !b.is_ascii_whitespace()).eq(
+            b"(job_kind,run_id,attempt_id,worker_id,attempt_number,fence,binding_fingerprint,publication_fingerprint,manifest_payload)VALUES($1,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5,$6,$7,$8,$9)".iter().copied())
+    }
+
+    fn identity(data: &[u8]) -> Self {
+        let args = parameters(data, 9);
+        let text = |i: usize| std::str::from_utf8(args[i].unwrap()).unwrap().to_owned();
+        let fingerprint = text(7);
+        assert_eq!(fingerprint, crate::sha256(args[8].unwrap()));
+        Self {
+            kind: text(0),
+            run: text(1),
+            attempt: text(2),
+            worker: text(3),
+            number: i32::from_be_bytes(args[4].unwrap().try_into().unwrap()),
+            fence: i64::from_be_bytes(args[5].unwrap().try_into().unwrap()),
+            binding: text(6),
+            fingerprint,
+        }
+    }
+}
+
+impl<T: Insert> WriteTrace<T> {
+    pub(super) fn request(&mut self, tag: u8, mut data: &[u8]) -> Result<Option<T>, &'static str> {
         match (tag, &*self) {
             (b'Q', Self::Inserted(claim)) if data == b"COMMIT\0" => {
                 let claim = claim.clone();
@@ -137,12 +305,12 @@ impl ClaimTrace {
                 if matches!(
                     data,
                     b"SET CONSTRAINTS ALL IMMEDIATE\0" | b"SET LOCAL synchronous_commit = 'on'\0"
-                ) => {}
+                ) || (T::RESTORE_ROLE && data == b"SET LOCAL ROLE NONE\0") => {}
             (b'Q', _) => return Err("认领事务提前结束或被替换"),
             (b'P', _) => {
                 let statement = name(&mut data);
                 let sql = name(&mut data);
-                if crate::sha256(sql) == RESEARCH_INSERT_SHA256 {
+                if T::matches(sql) {
                     if !matches!(self, Self::Writing) || data != [0, 0] || statement.is_empty() {
                         return Err("认领语句没有唯一的写事务");
                     }
@@ -156,21 +324,7 @@ impl ClaimTrace {
                 if name(&mut data) != statement {
                     return Err("认领 Bind 不属于原语句");
                 }
-                let args = parameters(data, 6);
-                let id = |index: usize| {
-                    let value = std::str::from_utf8(args[index].unwrap()).unwrap();
-                    crate::CommandId::parse(value).expect("认领身份不是规范 UUID4");
-                    value.to_owned()
-                };
-                let claim = Claim {
-                    attempt: id(0),
-                    run: id(1),
-                    number: i32::from_be_bytes(args[2].unwrap().try_into().unwrap()),
-                    worker: id(3),
-                    revision: i64::from_be_bytes(args[4].unwrap().try_into().unwrap()),
-                    fence: i64::from_be_bytes(args[5].unwrap().try_into().unwrap()),
-                };
-                *self = Self::Bound(portal.to_vec(), claim);
+                *self = Self::Bound(portal.to_vec(), T::identity(data));
             }
             (b'E', Self::Bound(portal, claim)) => {
                 if name(&mut data) != portal || data != [0; 4] {
@@ -186,7 +340,7 @@ impl ClaimTrace {
         Ok(None)
     }
 
-    pub(super) fn response(&mut self, tag: u8, data: &[u8]) -> Result<Option<Claim>, &'static str> {
+    pub(super) fn response(&mut self, tag: u8, data: &[u8]) -> Result<Option<T>, &'static str> {
         match (tag, &*self) {
             (b'C', Self::Executing(claim)) if data == b"INSERT 0 1\0" => {
                 *self = Self::Inserted(claim.clone());
@@ -353,4 +507,74 @@ pub(super) fn check_claim_trace() {
     let mut aborted = inserted();
     assert!(aborted.request(b'Q', commit).unwrap().is_some());
     assert!(aborted.response(b'C', b"ROLLBACK\0").is_err());
+    check_publication_trace();
+}
+
+fn check_publication_trace() {
+    let sql = b"s2\0INSERT INTO public.job_publication
+        (job_kind,run_id,attempt_id,worker_id,attempt_number,fence,binding_fingerprint,
+            publication_fingerprint,manifest_payload)
+        VALUES ($1,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5,$6,$7,$8,$9)\0\0\0";
+    let proof = Publication {
+        kind: "BACKTEST".into(),
+        run: "22222222-2222-4222-8222-222222222222".into(),
+        attempt: "11111111-1111-4111-8111-111111111111".into(),
+        worker: "33333333-3333-4333-8333-333333333333".into(),
+        number: 2,
+        fence: 7,
+        binding: "a".repeat(64),
+        fingerprint: crate::sha256(b"{}"),
+    };
+    let mut bind = b"\0s2\0\0\x09".to_vec();
+    bind.extend([0, 1].repeat(9));
+    bind.extend(9_u16.to_be_bytes());
+    for arg in [
+        proof.kind.as_bytes(),
+        proof.run.as_bytes(),
+        proof.attempt.as_bytes(),
+        proof.worker.as_bytes(),
+        &proof.number.to_be_bytes(),
+        &proof.fence.to_be_bytes(),
+        proof.binding.as_bytes(),
+        proof.fingerprint.as_bytes(),
+        b"{}",
+    ] {
+        bind.extend((arg.len() as u32).to_be_bytes());
+        bind.extend(arg);
+    }
+    bind.extend([0, 1, 0, 1]);
+    let execute = |sql: &[u8]| {
+        let mut trace = PublicationTrace::default();
+        assert_eq!(trace.request(b'Q', BEGIN), Ok(None));
+        assert_eq!(trace.request(b'P', sql), Ok(None));
+        assert_eq!(trace.request(b'B', &bind), Ok(None));
+        assert_eq!(trace.request(b'E', &[0; 5]), Ok(None));
+        trace
+    };
+    let commit = b"COMMIT\0";
+    let mut trace = execute(sql);
+    assert_eq!(trace.response(b'C', b"INSERT 0 1\0"), Ok(None));
+    assert_eq!(trace.response(b'C', b"UPDATE 1\0"), Ok(None));
+    assert_eq!(trace.request(b'Q', b"SET LOCAL ROLE NONE\0"), Ok(None));
+    assert_eq!(trace.request(b'Q', commit), Ok(Some(proof.clone())));
+    assert_eq!(trace.response(b'C', commit), Ok(Some(proof.clone())));
+    proof.assert_candidate(&[
+        onlyalpha_json::json!({
+            "event":"candidate_verified", "kind":proof.kind, "run_id":proof.run,
+            "attempt_id":proof.attempt, "worker_id":proof.worker,
+            "attempt_number":proof.number, "fencing_token":proof.fence,
+        }),
+        onlyalpha_json::json!({
+            "event":"publication_unknown", "run_id":proof.run, "attempt_id":proof.attempt,
+        }),
+    ]);
+    assert!(execute(sql).request(b'Q', commit).is_err());
+    assert!(execute(sql).response(b'C', b"INSERT 0 0\0").is_err());
+    let mut changed = sql.to_vec();
+    let index = changed.windows(2).position(|part| part == b"$7").unwrap();
+    changed[index + 1] = b'8';
+    let mut unrelated = execute(&changed);
+    assert_eq!(unrelated.response(b'C', b"INSERT 0 1\0"), Ok(None));
+    assert_eq!(unrelated.request(b'Q', commit), Ok(None));
+    assert_eq!(unrelated.response(b'C', commit), Ok(None));
 }

@@ -6,7 +6,7 @@ use std::{
 
 use tokio::sync::Mutex;
 use tokio::{task::JoinHandle, time::timeout};
-use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction};
+use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction, error::SqlState};
 
 use super::{
     CONNECT_TIMEOUT, ConnectionPurpose, INSPECTION_TIMEOUT, Login, PostgresSettings,
@@ -53,11 +53,33 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
+// 强制检查仍在 COMMIT 之前，锁等待、语句取消等操作性错误不能算作约束拒绝。
+fn constraint_error(code: Option<&SqlState>) -> StorageError {
+    match code {
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE) => StorageError::Denied,
+        Some(state) if *state == SqlState::RAISE_EXCEPTION || state.code().starts_with("23") => {
+            StorageError::CommitRejected
+        }
+        _ => StorageError::Unavailable,
+    }
+}
+
+// Once COMMIT may have gone to the server, a driver error alone cannot
+// distinguish a refusal from a late error after CommandComplete("COMMIT").
+fn commit_outcome(status: Option<&str>) -> Result<(), StorageError> {
+    match status {
+        Some("committed") => Ok(()),
+        Some("aborted") => Err(StorageError::CommitRejected),
+        _ => Err(StorageError::OutcomeUnknown),
+    }
+}
+
 pub(crate) struct AuthoritySession {
     client: Client,
     connection: ConnectionState,
     identity: SessionIdentity,
     login: AuthorityLogin,
+    commit_pending: bool,
 }
 
 enum WriterState {
@@ -347,6 +369,15 @@ impl AuthorityTransaction<'_, '_> {
 }
 
 impl AuthoritySession {
+    /// Remains set if an outer control deadline dropped an in-flight commit.
+    pub(crate) fn commit_pending(&self) -> bool {
+        self.commit_pending
+    }
+
+    pub(super) fn is_reader(&self) -> bool {
+        self.login == AuthorityLogin::Reader
+    }
+
     /// Discard the physical session when cancellation leaves ownership of a session lock uncertain.
     pub(crate) fn revoke(&self) {
         self.connection.revoke();
@@ -409,6 +440,21 @@ impl AuthoritySession {
 
     pub(crate) async fn connect_reader(settings: &PostgresSettings) -> Result<Self, StorageError> {
         Self::connect_as(settings, AuthorityLogin::Reader).await
+    }
+
+    pub(crate) async fn connect_publication_reader() -> Result<Self, StorageError> {
+        crate::runtime_generation::require_business_view().map_err(|_| StorageError::Denied)?;
+        let (dsn, database, namespace) = PostgresSettings::reader(&|name| std::env::var(name).ok())
+            .map_err(StorageError::Startup)?;
+        let config = isolated_config(&dsn, &database).map_err(StorageError::Startup)?;
+        Self::connect_verified(
+            config,
+            &database,
+            &namespace,
+            AuthorityLogin::Reader,
+            Login::Reader,
+        )
+        .await
     }
 
     pub(crate) async fn connect_deployment(
@@ -525,6 +571,7 @@ impl AuthoritySession {
             connection,
             identity,
             login,
+            commit_pending: false,
         })
     }
 
@@ -678,13 +725,7 @@ impl AuthoritySession {
                 // also catches a callback that attempted to continue an aborted SQL transaction.
                 tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE")
                     .await
-                    .map_err(|error| {
-                        if error.as_db_error().is_some() {
-                            StorageError::CommitRejected
-                        } else {
-                            StorageError::Unavailable
-                        }
-                    })?;
+                    .map_err(|error| constraint_error(error.code()))?;
                 require_durability(&tx).await?;
             }
             if role != EffectiveRole::Control {
@@ -708,16 +749,11 @@ impl AuthoritySession {
             .map_err(|_| StorageError::Unavailable)?
             .try_get::<_, String>(0)
             .map_err(|_| StorageError::Unavailable)?;
+            self.commit_pending = true;
             timeout(CONNECT_TIMEOUT, tx.commit())
                 .await
                 .map_err(|_| StorageError::OutcomeUnknown)?
-                .map_err(|error| {
-                    if error.as_db_error().is_some() {
-                        StorageError::CommitRejected
-                    } else {
-                        StorageError::OutcomeUnknown
-                    }
-                })?;
+                .map_err(|_| StorageError::OutcomeUnknown)?;
             // tokio-postgres returns no command tag from Transaction::commit.
             // Verify the outcome of the exact transaction before returning a receipt.
             let status = timeout(
@@ -730,10 +766,9 @@ impl AuthoritySession {
             .map_err(|_| StorageError::OutcomeUnknown)?
             .try_get::<_, Option<String>>(0)
             .map_err(|_| StorageError::OutcomeUnknown)?;
-            match status.as_deref() {
-                Some("committed") => {}
-                Some("aborted") => return Err(StorageError::CommitRejected.into()),
-                _ => return Err(StorageError::OutcomeUnknown.into()),
+            if let Err(error) = commit_outcome(status.as_deref()) {
+                self.commit_pending = error == StorageError::OutcomeUnknown;
+                return Err(error.into());
             }
         } else {
             if self.connection.ensure_active().is_err() {
@@ -763,6 +798,7 @@ impl AuthoritySession {
             }
             .into());
         }
+        self.commit_pending = false;
         guard.restored();
         result
     }
@@ -828,4 +864,37 @@ async fn read_synchronous_commit(client: &Client) -> Result<String, StorageError
         .map_err(|_| StorageError::Unavailable)?
         .try_get(0)
         .map_err(|_| StorageError::Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precommit_lock_errors_are_not_a_conflict_or_an_ambiguous_commit() {
+        for code in [
+            SqlState::QUERY_CANCELED,
+            SqlState::LOCK_NOT_AVAILABLE,
+            SqlState::T_R_DEADLOCK_DETECTED,
+        ] {
+            assert_eq!(constraint_error(Some(&code)), StorageError::Unavailable);
+        }
+        for code in [SqlState::CHECK_VIOLATION, SqlState::RAISE_EXCEPTION] {
+            assert_eq!(constraint_error(Some(&code)), StorageError::CommitRejected);
+        }
+    }
+
+    // https://github.com/rust-postgres/rust-postgres/issues/1417
+    // https://github.com/rust-postgres/rust-postgres/issues/1334
+    #[test]
+    fn missing_confirmation_and_aborted_transaction_never_produce_a_receipt() {
+        assert_eq!(commit_outcome(Some("committed")), Ok(()));
+        assert_eq!(
+            commit_outcome(Some("aborted")),
+            Err(StorageError::CommitRejected)
+        );
+        for status in [None, Some("in progress"), Some("unknown")] {
+            assert_eq!(commit_outcome(status), Err(StorageError::OutcomeUnknown));
+        }
+    }
 }
