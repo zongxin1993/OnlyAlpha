@@ -222,6 +222,26 @@ mod tests {
 
     #[test]
     fn streamed_completion_matches_the_original_protocol_across_chunk_boundaries() {
+        // 固定一条独立的 V2 报文，避免发送和对照路径共用头部或块前缀时一起出错。
+        let digest = "0".repeat(64);
+        let header = concat!(
+            r#"{"end":true,"parts":[{"length":3,"name":"completion","sha256":""#,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            r#""}],"protocol":"ONLYALPHA_SPOT_PIPE_V2","purpose":"BACKTEST_EXECUTION","#,
+            r#""request_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        );
+        let mut expected = (header.len() as u32).to_be_bytes().to_vec();
+        expected.extend_from_slice(header.as_bytes());
+        expected.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(b"abc");
+        let mut actual = Vec::new();
+        spot::stream_completion(&mut actual, &digest, |out| {
+            out.write_all(b"abc").unwrap();
+            Ok(3)
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+
         let request = sha256_hex(b"frozen");
         for len in [
             1,
@@ -248,6 +268,22 @@ mod tests {
             })
             .unwrap();
             assert!(received == expected, "分块结果不一致，长度 {len}");
+
+            let mut blocks = spot_frames::Blocks::default();
+            let mut reserved = 0;
+            spot_frames::BlockWriter {
+                blocks: &mut blocks,
+                reserve: |size| {
+                    reserved += size;
+                    Ok(())
+                },
+            }
+            .write_all(&data)
+            .unwrap();
+            let body = Members::Spot(blocks);
+            assert_eq!(reserved, len.div_ceil(SPOT_CHUNK) * SPOT_CHUNK);
+            assert_eq!(body.len(), len);
+            assert!(body.chunks().eq(data.chunks(SPOT_CHUNK)));
         }
     }
 
@@ -263,8 +299,12 @@ mod tests {
                 Ok(())
             },
         };
-        writer.write_all(&[1]).unwrap();
         writer.write_all(&vec![2; SPOT_CHUNK - 1]).unwrap();
+        // 本块只剩一个字节。下一块申请失败时，已写入的前缀仍要与计数一致。
+        assert_eq!(
+            writer.write_all(&[1, 3]).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
         assert_eq!(
             writer.write_all(&[3]).unwrap_err().kind(),
             io::ErrorKind::OutOfMemory
@@ -272,6 +312,9 @@ mod tests {
         let body = Members::Spot(blocks);
         assert_eq!(body.len(), SPOT_CHUNK);
         assert_eq!(body.chunks().count(), 1);
+        let chunk = body.chunks().next().unwrap();
+        assert_eq!(chunk.len(), body.len());
+        assert_eq!(chunk.last(), Some(&1));
         assert_eq!(remaining, 0);
     }
 

@@ -184,13 +184,19 @@ CACHE_CASES = (
         "resources", "onlyalpha", "",
         "worker::pipe::tests::streamed_completion_matches_the_original_protocol_across_chunk_boundaries",
         ("https://github.com/polakowo/vectorbt/issues/170",),
-        "分块输出在临界长度及跨块时仍保持协议逐字节一致，不以样本规模或耗时判断。",
+        "独立报文验证头部和块前缀，临界长度与跨块时核对传输字节、父端分块和实际预留量。",
+    ),
+    (
+        "resources", "onlyalpha", "",
+        "worker::pipe::tests::parent_reserves_each_block_before_extending_the_candidate",
+        ("https://github.com/polakowo/vectorbt/issues/170",),
+        "上游报告整批模拟耗尽内存。这里只验证父端跨块时先申请额度，申请失败后已写前缀和长度一致。",
     ),
     (
         "resources", "onlyalpha", "",
         "worker::job_memory::tests::candidate_and_supervision_hold_one_charge_until_both_release",
         ("https://github.com/ricequant/rqalpha/issues/232",),
-        "同一作业候选和监督者共享预留，超额不增加计数，交接结束后额度可复用。未测进程常驻内存。",
+        "模拟候选和监督者共享预留，超额不增加计数，最后一份引用释放后额度可复用。未测真实进程回收和常驻内存。",
     ),
 )
 CACHE_GAPS = (
