@@ -679,7 +679,40 @@ pub(crate) fn novelty_subject_for_run_spec(specification: &Value) -> Result<Nove
     }))?)
 }
 
-fn frozen_binding(
+// Dataset 保留的是市场目录核验后的 Revision 投影，Seal 和血缘保留原字段名。
+pub(crate) fn research_source_revision<'a>(
+    manifest: &'a Value,
+    lineage: &Value,
+) -> Result<&'a str> {
+    let [source] = manifest["provenance"]
+        .as_array()
+        .ok_or(Error::Corrupt)?
+        .as_slice()
+    else {
+        return Err(Error::Corrupt);
+    };
+    let [binding] = lineage["market_data_revision_bindings"]
+        .as_array()
+        .ok_or(Error::Corrupt)?
+        .as_slice()
+    else {
+        return Err(Error::Corrupt);
+    };
+    let evidence = &source["source_metadata"]["sealed_input"]["evidence"];
+    let revision = &evidence["revision"];
+    let fingerprint = pin(&revision["fingerprint"]).map_err(|_| Error::Corrupt)?;
+    let id = &revision["revision_id"];
+    if *id != format!("market-data-revision:{fingerprint}")
+        || [&evidence["seal"], binding].iter().any(|record| {
+            record["revision_id"] != *id || record["revision_fingerprint"] != fingerprint
+        })
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(fingerprint)
+}
+
+pub(crate) fn frozen_binding(
     subject: &AuthenticatedSubject,
     namespace: &str,
     run: &str,
@@ -688,6 +721,7 @@ fn frozen_binding(
     let spec = &frozen["specification"];
     let ready = &frozen["authoring"]["ready"];
     let manifest = &frozen["dataset_manifest"];
+    let source_revision = research_source_revision(manifest, &frozen["dataset_lineage"])?;
     let sealed = &manifest["provenance"][0]["source_metadata"]["sealed_input"];
     let scope = &sealed["scope"];
     let seal = text(&sealed["evidence"]["seal"]["seal_id"])?
@@ -724,7 +758,7 @@ fn frozen_binding(
         "kernel_artifact":spec["algorithm_artifact_fingerprint"],
         "execution_configuration":digest(&spec["study"])?,
         "market":{"dataset_snapshot":spec["dataset_snapshot_fingerprint"],
-            "source_revision":sealed["evidence"]["revision"]["revision_fingerprint"],
+            "source_revision":source_revision,
             "bar_semantic":digest(&manifest["definition"]["bar_semantic"])?,
             "instruments":manifest["definition"]["instruments"],
             "start_ns":scope["start_ns"],"end_ns":scope["end_ns"],

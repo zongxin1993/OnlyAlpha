@@ -8,7 +8,7 @@ pub(crate) fn check_probe(payload: &[u8], start: i64, trace: &str) -> Result<()>
         std::str::from_utf8(payload).map_err(|_| Error::Integrity)?,
         5,
     )?;
-    let members = BACKTEST
+    let mut members = BACKTEST
         .into_iter()
         .map(|key| {
             Ok(Member {
@@ -78,6 +78,28 @@ pub(crate) fn check_probe(payload: &[u8], start: i64, trace: &str) -> Result<()>
         ensure(inspect(&binding, &members, &compact_text(&altered)).is_err())?;
         *altered.pointer_mut(path).ok_or(Error::Integrity)? = original;
     }
+    // 六柱向量在第 4 根买入、第 6 根卖出。每次只替换一项，复核其余原件。
+    let mut facts = parse(content(&members, "execution_facts")?)?;
+    for (path, replacement) in [
+        ("/0/schema_version", json!(2)),
+        ("/0/body", json!({"status":"NO_PENDING","extra":true})),
+        ("/10/body/admission/accepted", json!(false)),
+        ("/10/body/venue_facts", json!([])),
+        ("/20/body/execution_price/value", json!("99.990000")),
+        (
+            "/20/body/economic_evidence/gross_notional/amount",
+            json!("1.00"),
+        ),
+    ] {
+        let original = std::mem::replace(
+            facts.pointer_mut(path).ok_or(Error::Integrity)?,
+            replacement,
+        );
+        members[3].content = compact_text(&facts);
+        ensure(inspect(&binding, &members, body).is_err())?;
+        *facts.pointer_mut(path).ok_or(Error::Integrity)? = original;
+    }
+    members[3].content = compact_text(&facts);
     binding["scope"]["run_id"] = json!("another-run");
     ensure(inspect(&binding, &members, body).is_err())
 }
@@ -154,7 +176,13 @@ pub(super) fn fact_axis(value: &Value, bars: usize) -> Result<(usize, String)> {
     let mut axis = Vec::with_capacity(rows.len());
     let (mut opened, mut closed, mut finished) = (0, 0, false);
     for (index, row) in rows.iter().enumerate() {
-        ensure(!finished && row["sequence"] == index + 1 && row["body"].is_object())?;
+        ensure(
+            !finished
+                && row.as_object().is_some_and(|fields| fields.len() == 4)
+                && row["schema_version"] == 1
+                && row["sequence"] == index + 1
+                && row["body"].is_object(),
+        )?;
         match text(&row["family"])? {
             "EXECUTION" => {}
             "OPEN" if opened == closed && opened < bars => opened += 1,
@@ -176,8 +204,9 @@ pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result
     let execution = parse(required(&proof, "execution_binding")?)?;
     ownership(binding, &execution["configuration"])?;
     let run = parse(required(&proof, "run")?)?;
+    let strategy_definition = text(&run["strategy_definition"])?;
     let callback = onlyalpha_strategy::callback::NativeInstrumentRegistry::execution_fingerprint(
-        text(&run["strategy_definition"])?,
+        strategy_definition,
     )
     .map_err(|_| Error::Integrity)?;
     let result = parse(content(members, "economic_result")?)?;
@@ -263,6 +292,7 @@ pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result
         ids: References::Backtest {
             evidence,
             determinism,
+            strategy_definition: strategy_definition.to_owned(),
         },
         facts: Some(desc),
     })

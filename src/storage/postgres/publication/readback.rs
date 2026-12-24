@@ -70,6 +70,42 @@ fn checked(raw: &str, digest: &str, limit: usize) -> Result<Value> {
     Ok(value)
 }
 
+fn backtest_references(spec: &Value, evidence: String, determinism: String) -> Result<References> {
+    // Runtime 的 strategy_definition 对应已冻结的定义摘要，区别于策略发布修订。
+    let strategy_definition = spec["strategy_fingerprint"]
+        .as_str()
+        .filter(|value| onlyalpha_wasm_host::is_valid_sha256_hex(value))
+        .ok_or(Error::Integrity)?;
+    Ok(References::Backtest {
+        evidence,
+        determinism,
+        strategy_definition: strategy_definition.to_owned(),
+    })
+}
+
+fn verify_research_snapshot(market: &Value, spec: &Value) -> Result<()> {
+    let expected = &spec["dataset_snapshot_fingerprint"];
+    let manifest = &market["manifest"];
+    let lineage = &market["lineage"];
+    let revision = crate::admission::research_source_revision(manifest, lineage)
+        .map_err(|_| Error::Integrity)?;
+    let seal = &manifest["provenance"][0]["source_metadata"]["sealed_input"]["evidence"]["seal"];
+    let seal_hash = seal["seal_id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("seal:"))
+        .filter(|value| onlyalpha_wasm_host::is_valid_sha256_hex(value))
+        .ok_or(Error::Integrity)?;
+    valid(
+        market["dataset_snapshot"] == *expected
+            && lineage["dataset_snapshot_fingerprint"] == *expected
+            && market["source_revision"] == revision
+            && market["seals"] == json!([seal_hash])
+            && market["rows"] == manifest["row_count"]
+            && market["content"] == manifest["content_fingerprint"],
+    )?;
+    crate::research_dataset::verify_snapshot(manifest, expected).map_err(|_| Error::Integrity)
+}
+
 fn verify_research_factor(binding: &Value, spec: &Value) -> Result<()> {
     let [factor] = binding["factor_bindings"]
         .as_array()
@@ -263,7 +299,7 @@ impl<'a> Scope<'a> {
                 && row.try_get::<_, Option<bool>>("linked")? == Some(true),
         )?;
         let binding_id: String = row.try_get("binding_fingerprint")?;
-        let binding = self.binding(&row, &binding_id)?;
+        let (binding, ids) = self.binding(&row, &binding_id)?;
         let winner = Winner {
             attempt: CommandId::parse(row.try_get("attempt_id")?).map_err(|_| Error::Integrity)?,
             worker: row.try_get("worker_id")?,
@@ -271,20 +307,9 @@ impl<'a> Scope<'a> {
             fence: row.try_get("fence")?,
         };
         winner.verify(tx, self.kind, self.run).await?;
-        let (ids, causal) = match self.kind {
-            RunCommandKind::Research => (
-                References::Research {
-                    scientific: row.try_get("scientific")?,
-                },
-                Some(row.try_get("causal")?),
-            ),
-            RunCommandKind::Backtest => (
-                References::Backtest {
-                    evidence: row.try_get("evidence")?,
-                    determinism: row.try_get("determinism")?,
-                },
-                None,
-            ),
+        let causal = match self.kind {
+            RunCommandKind::Research => Some(row.try_get("causal")?),
+            RunCommandKind::Backtest => None,
         };
         Ok(Header {
             binding,
@@ -297,7 +322,7 @@ impl<'a> Scope<'a> {
         })
     }
 
-    fn binding(&self, row: &Row, id: &str) -> Result<Value> {
+    fn binding(&self, row: &Row, id: &str) -> Result<(Value, References)> {
         let body: &str = row.try_get("payload")?;
         let binding = checked(body, id, attempt::BINDING_LIMIT)?;
         let spec_id: &str = row.try_get("specification_fingerprint")?;
@@ -318,21 +343,23 @@ impl<'a> Scope<'a> {
                 && work["actor"] == self.owner
                 && work["work_id"] == self.run.as_str(),
         )?;
-        match self.kind {
+        let ids = match self.kind {
             RunCommandKind::Research => {
                 valid(
                     sha256_hex(raw.as_bytes()) == spec_id
                         && spec["schema_version"] == 6
                         && spec["kind"] == "TIME_SERIES_FACTOR_RESEARCH"
                         && work["reason"] == "research"
-                        && binding["market"]["dataset_snapshot"]
-                            == spec["dataset_snapshot_fingerprint"]
                         && binding["target_expressions"] == json!([spec["target_expression"]])
                         && binding["execution_configuration"]
                             == canonical(&spec["study"]).map_err(|_| Error::Integrity)?.1
                         && binding["kernel_artifact"] == spec["algorithm_artifact_fingerprint"],
                 )?;
+                verify_research_snapshot(&binding["market"], &spec)?;
                 verify_research_factor(&binding, &spec)?;
+                References::Research {
+                    scientific: row.try_get("scientific")?,
+                }
             }
             RunCommandKind::Backtest => {
                 let admission_id: &str = row.try_get("admission_fingerprint")?;
@@ -364,9 +391,10 @@ impl<'a> Scope<'a> {
                             == backtest_result_plan(&spec["source"])
                                 .map_err(|_| Error::Integrity)?,
                 )?;
+                backtest_references(&spec, row.try_get("evidence")?, row.try_get("determinism")?)?
             }
-        }
-        Ok(binding)
+        };
+        Ok((binding, ids))
     }
 
     // query_opt 在返回单行前读到流尾并检查末尾错误，每次只传送一个成员。
@@ -459,6 +487,65 @@ mod tests {
                 scientific: scientific.clone(),
             },
             causal: Some(vec![prepared.inventory.causal.clone()]),
+        }
+    }
+
+    #[test]
+    fn research_snapshot_rejects_a_consistently_replaced_source_revision() {
+        let (binding, _) = research_candidate(&"a".repeat(64));
+        let mut market = binding["market"].clone();
+        let digest = |v: &Value| canonical(v).unwrap().1;
+        let source = &mut market["manifest"]["provenance"][0];
+        source["instrument_id"] = json!("PROBE.ONLYALPHA");
+        source["source_metadata"]["bar_construction_fingerprint"] = json!("1".repeat(64));
+        let construction = |revision: &str, seal: &str| {
+            digest(&json!([[
+                "PROBE.ONLYALPHA",
+                "1".repeat(64),
+                revision,
+                format!("seal:{seal}")
+            ]]))
+        };
+        let original = construction(&"e".repeat(64), &"c".repeat(64));
+        let manifest = &mut market["manifest"];
+        manifest["definition_fingerprint"] = json!(digest(&manifest["definition"]));
+        manifest["dataset_schema_fingerprint"] = json!("2".repeat(64));
+        manifest["content_fingerprint"] = json!("3".repeat(64));
+        manifest["construction_fingerprint"] = json!(original);
+        let snapshot = digest(&json!({
+            "schema_version":2,"definition_fingerprint":manifest["definition_fingerprint"],
+            "dataset_schema_fingerprint":manifest["dataset_schema_fingerprint"],
+            "content_fingerprint":manifest["content_fingerprint"],"row_count":12,
+            "construction_fingerprint":original
+        }));
+        manifest["snapshot_fingerprint"] = json!(snapshot);
+        market["content"] = json!("3".repeat(64));
+        market["dataset_snapshot"] = json!(snapshot);
+        market["lineage"]["dataset_snapshot_fingerprint"] = json!(snapshot);
+        let spec = json!({"dataset_snapshot_fingerprint":snapshot});
+        verify_research_snapshot(&market, &spec).unwrap();
+
+        for (revision, seal) in [
+            ("f".repeat(64), "c".repeat(64)),
+            ("e".repeat(64), "b".repeat(64)),
+        ] {
+            let mut changed = market.clone();
+            let id = format!("market-data-revision:{revision}");
+            let evidence = &mut changed["manifest"]["provenance"][0]["source_metadata"]["sealed_input"]
+                ["evidence"];
+            evidence["revision"] = json!({"revision_id":id,"fingerprint":revision});
+            evidence["seal"] = json!({"revision_id":id,"revision_fingerprint":revision,"seal_id":format!("seal:{seal}")});
+            changed["source_revision"] = json!(revision);
+            changed["seals"] = json!([seal]);
+            changed["lineage"]["market_data_revision_bindings"][0] =
+                json!({"revision_id":id,"revision_fingerprint":revision});
+            changed["manifest"]["construction_fingerprint"] = json!(construction(&revision, &seal));
+            crate::admission::research_source_revision(&changed["manifest"], &changed["lineage"])
+                .unwrap();
+            assert!(matches!(
+                verify_research_snapshot(&changed, &spec),
+                Err(Error::Integrity)
+            ));
         }
     }
 
@@ -636,6 +723,26 @@ mod tests {
     }
 
     #[test]
+    fn backtest_references_reject_another_definition_even_with_the_same_result_digests() {
+        let actual = References::Backtest {
+            evidence: "a".repeat(64),
+            determinism: "b".repeat(64),
+            strategy_definition: "c".repeat(64),
+        };
+        let expected = |spec: &Value| backtest_references(spec, "a".repeat(64), "b".repeat(64));
+        let mut spec =
+            json!({"strategy_fingerprint":"c".repeat(64),"strategy_revision":"d".repeat(64)});
+        assert_eq!(expected(&spec).unwrap(), actual);
+        spec["strategy_fingerprint"] = json!("e".repeat(64));
+        assert_ne!(expected(&spec).unwrap(), actual);
+        for bad in [Value::Null, json!("xx"), json!("A".repeat(64))] {
+            spec["strategy_fingerprint"] = bad;
+            assert!(matches!(expected(&spec), Err(Error::Integrity)));
+        }
+        assert!(matches!(expected(&json!({})), Err(Error::Integrity)));
+    }
+
+    #[test]
     fn published_references_must_match_verified_content_even_when_well_formed() {
         let (binding, original) = research_candidate(&"a".repeat(64));
         let mut row = research_row(binding, &original);
@@ -655,13 +762,22 @@ mod tests {
         row.ids = References::Backtest {
             evidence: "a".repeat(64),
             determinism: "b".repeat(64),
+            strategy_definition: "c".repeat(64),
         };
         assert!(row.matches(&index, &row.ids));
+        let changed = backtest_references(
+            &json!({"strategy_fingerprint":"d".repeat(64)}),
+            "a".repeat(64),
+            "b".repeat(64),
+        )
+        .unwrap();
+        assert!(!row.matches(&index, &changed));
         assert!(!row.matches(
             &index,
             &References::Backtest {
                 evidence: "b".repeat(64),
-                determinism: "a".repeat(64)
+                determinism: "a".repeat(64),
+                strategy_definition: "c".repeat(64),
             }
         ));
         row.fingerprint = "f".repeat(64);

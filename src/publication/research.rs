@@ -46,6 +46,11 @@ pub(super) fn inspect(
 ) -> Result<String> {
     let scientific_plan = plan(binding)?;
     let market = &binding["market"];
+    let revision = admission::research_source_revision(&market["manifest"], &market["lineage"])
+        .map_err(|_| Error::Integrity)?;
+    if market["source_revision"] != revision {
+        return Err(Error::Integrity);
+    }
     let desc = &binding["result_plan"]["members"];
     let factor = &binding["factor_bindings"][0];
     let target = &binding["target_expressions"][0];

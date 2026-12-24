@@ -232,17 +232,72 @@ struct Candidate {
     grid: Grid,
 }
 
+fn source_construction(
+    instrument: &str,
+    bar_construction: &str,
+    revision: &str,
+    seal_id: &str,
+) -> Result<String> {
+    fingerprint(&json!([[instrument, bar_construction, revision, seal_id]]))
+}
+
+fn snapshot_fingerprint(
+    definition: &str,
+    dataset_schema: &str,
+    content: &str,
+    rows: usize,
+    construction: &str,
+) -> Result<String> {
+    fingerprint(&json!({
+        "schema_version": 2,
+        "definition_fingerprint": definition,
+        "dataset_schema_fingerprint": dataset_schema,
+        "content_fingerprint": content,
+        "row_count": rows,
+        "construction_fingerprint": construction,
+    }))
+}
+
+/// 从留存的来源和清单重算 Dataset V2 身份，必须与原研究规格的快照相同。
+pub(crate) fn verify_snapshot(manifest: &Value, expected: &Value) -> Result<()> {
+    let source = &manifest["provenance"][0];
+    let metadata = &source["source_metadata"];
+    let evidence = &metadata["sealed_input"]["evidence"];
+    let construction = source_construction(
+        text(&source["instrument_id"])?,
+        digest_text(&metadata["bar_construction_fingerprint"])?,
+        digest_text(&evidence["revision"]["fingerprint"])?,
+        text(&evidence["seal"]["seal_id"])?,
+    )?;
+    let rows = usize::try_from(integer(&manifest["row_count"])?).map_err(|_| Error::Corrupt)?;
+    let snapshot = snapshot_fingerprint(
+        digest_text(&manifest["definition_fingerprint"])?,
+        digest_text(&manifest["dataset_schema_fingerprint"])?,
+        digest_text(&manifest["content_fingerprint"])?,
+        rows,
+        &construction,
+    )?;
+    if manifest["construction_fingerprint"] != construction
+        || manifest["snapshot_fingerprint"] != snapshot
+        || *expected != snapshot
+    {
+        return Err(Error::SourceMismatch);
+    }
+    Ok(())
+}
+
 impl Candidate {
     fn from_source(window: DatasetWindow, source: &VerifiedDatasetSource) -> Result<Self> {
         let scope = source.scope();
         let revision = source.revision();
         let seal = source.seal();
+        let seal_id = text(&seal["seal_id"])?;
         let revision_fingerprint = digest_text(&revision["fingerprint"])?;
         if revision["revision_id"] != format!("market-data-revision:{revision_fingerprint}")
             || revision["scope"] != *scope
             || source.evidence()["revision"] != *revision
             || source.evidence()["seal"] != *seal
-            || text(&seal["seal_id"])?.is_empty()
+            || seal_id.is_empty()
         {
             return Err(Error::SourceMismatch);
         }
@@ -262,20 +317,19 @@ impl Candidate {
         let definition = definition(&instrument, &semantic, grid.start, grid.end)?;
         let content = content_fingerprint(&rows)?;
         let construction_fingerprint = construction_model.fingerprint();
-        let construction = fingerprint(&json!([[
+        let construction = source_construction(
             instrument_id,
-            construction_fingerprint,
+            &construction_fingerprint,
             revision_fingerprint,
-            seal["seal_id"],
-        ]]))?;
-        let snapshot = fingerprint(&json!({
-            "schema_version": 2,
-            "definition_fingerprint": fingerprint(&definition)?,
-            "dataset_schema_fingerprint": fingerprint(&schema())?,
-            "content_fingerprint": content,
-            "row_count": rows.len(),
-            "construction_fingerprint": construction,
-        }))?;
+            seal_id,
+        )?;
+        let snapshot = snapshot_fingerprint(
+            &fingerprint(&definition)?,
+            &fingerprint(&schema())?,
+            &content,
+            rows.len(),
+            &construction,
+        )?;
         let mut request_definition = definition.clone();
         request_definition["bar_semantic"] = without_versions(&definition["bar_semantic"]);
         request_definition["instruments"] = json!([without_versions(&instrument.to_record())]);

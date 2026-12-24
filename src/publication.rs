@@ -73,6 +73,7 @@ pub(crate) enum References {
     Backtest {
         evidence: String,
         determinism: String,
+        strategy_definition: String,
     },
 }
 

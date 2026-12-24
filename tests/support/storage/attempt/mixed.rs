@@ -161,6 +161,10 @@ impl Job {
             }
             let original = &auth["prepared_inputs"];
             assert_eq!(original["specification"], spec);
+            assert_eq!(
+                original["frozen_binding"]["market"]["source_revision"],
+                request["source_revision_fingerprint"]
+            );
             expected_input(original, request).await
         };
         Self { receipt, input }

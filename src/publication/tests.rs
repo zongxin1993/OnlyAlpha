@@ -38,17 +38,19 @@ fn budget_is_for_all_members_and_overflow_fails_closed() {
 fn empty_or_partial_execution_is_not_a_valid_no_trade_run() {
     // NautilusTrader #5457 与 LEAN #10418，策略能结束不能证明完整处理了每个行情时点。
     let rows = json!([
-        {"sequence":1,"family":"OPEN","body":{"status":"NO_PENDING"}},
-        {"sequence":2,"family":"BAR","body":{"source_sequence":1}},
-        {"sequence":3,"family":"END","body":{"schema_version":1}}
+        {"schema_version":1,"sequence":1,"family":"OPEN","body":{"status":"NO_PENDING"}},
+        {"schema_version":1,"sequence":2,"family":"BAR","body":{"source_sequence":1}},
+        {"schema_version":1,"sequence":3,"family":"END","body":{"schema_version":1}}
     ]);
     let axis = spot::fact_axis(&rows, 1).unwrap();
     assert_eq!(axis.0, 3);
     assert!(spot::fact_axis(&rows, 2).is_err());
     assert!(spot::fact_axis(&json!([]), 1).is_err());
-    let mut broken = rows;
-    broken[1]["sequence"] = json!(3);
-    assert!(spot::fact_axis(&broken, 1).is_err());
+    for key in ["sequence", "schema_version", "extra"] {
+        let mut broken = rows.clone();
+        broken[1][key] = json!(3);
+        assert!(spot::fact_axis(&broken, 1).is_err(), "{key}");
+    }
 }
 
 fn identity(id: &str) -> Value {
@@ -76,28 +78,95 @@ fn research_fixture() -> (Value, Value, Value) {
     );
     let expr = FactorExpr::compile("Mean($close, 3)").unwrap();
     let target = study.target().unwrap();
-    let samples = &input["study"]["samples"];
-    let mut plan = Vec::new();
-    for key in RESEARCH {
-        let role = key.to_ascii_uppercase();
-        let (n, ax) = match key {
-            "calculation_values" => (12, json!(hash(&axis))),
-            "statistics" => (2, json!(hash(samples))),
-            _ => (1, Value::Null),
-        };
-        plan.push(json!({"key":key,"kind":role,"schema":admission::member_schema(&role).unwrap(),"axis":ax,"rows":n}));
-    }
-    let frozen = json!({
-        "kind":"RESEARCH","scope":{"run_id":"0458000f-9248-4bfd-8bfb-96e2c7e9dc36"},
-        "runtime_generation":"d".repeat(64),"execution_configuration":hash(&input["study"]),
-        "market":{"rows":12,"sample_rows":10,"warmup_rows":2,"dataset_snapshot":input["snapshot"],"axis":hash(&axis),
-            "instruments":[input["instrument"]]},
-        "factor_bindings":[{"expression":expr.canonical(),"expression_fingerprint":expr.fingerprint(),
-            "parameters":"a".repeat(64),"numeric_policy":onlyalpha_operators::registry::NUMERIC_POLICY,"revision":input["revision"]}],
-        "target_expressions":[{"fingerprint":target.fingerprint(),"canonical":target.canonical(),"horizon_bars":1}],
-        "result_plan":{"kind":"RESEARCH","members":plan}
+    let revision = "e".repeat(64);
+    let id = format!("market-data-revision:{revision}");
+    let source = json!({"revision_id":id, "revision_fingerprint":revision});
+    let prepared = json!({
+        "specification":{"study":input["study"],"runtime_generation_fingerprint":"d".repeat(64),
+            "dataset_snapshot_fingerprint":input["snapshot"],"revision":{"revision_fingerprint":input["revision"]},
+            "candidate":{"expression":expr.canonical(),"graph_fingerprint":expr.fingerprint()},
+            "target_expression":{"fingerprint":target.fingerprint(),"canonical":target.canonical(),"horizon_bars":1}},
+        "authoring":{"ready":{"parameters_fingerprint":"a".repeat(64)}},
+        "dataset_axis_fingerprint":hash(&axis),"warmup_rows":2,
+        "dataset_lineage":{"market_data_revision_bindings":[source]},
+        "dataset_manifest":{"row_count":12,"definition":{"instruments":[input["instrument"]]},
+            "provenance":[{"source_metadata":{"sealed_input":{"segments":[],"evidence":{
+                "revision":{"revision_id":id,"fingerprint":revision},
+                "seal":{"revision_id":id,"revision_fingerprint":revision,"seal_id":format!("seal:{}", "c".repeat(64))}
+            }}}}]}
     });
+    let frozen = admission::frozen_binding(
+        &admission::AuthenticatedSubject::from_authenticated_identity("probe").unwrap(),
+        "test",
+        "0458000f-9248-4bfd-8bfb-96e2c7e9dc36",
+        &prepared,
+    )
+    .unwrap();
     (frozen, axis, result)
+}
+
+#[test]
+fn research_source_revision_uses_the_projected_market_revision() {
+    let (binding, _, _) = research_fixture();
+    assert_eq!(binding["market"]["source_revision"], "e".repeat(64));
+}
+
+#[test]
+fn research_source_revision_is_checked_even_after_resealing() {
+    let (binding, axis, result) = research_fixture();
+    let prepare = |binding: &Value| {
+        assemble(
+            Inputs {
+                binding: binding.clone(),
+                axis: axis.clone(),
+            },
+            compact_text(&result),
+            identity(text(&binding["scope"]["run_id"]).unwrap()),
+        )
+    };
+    let mut original = prepare(&binding).unwrap();
+    let mut cause = parse(&original.members[1].content).unwrap();
+    for (path, replacement) in [
+        ("/source_revision", Value::Null),
+        ("/source_revision", json!("f".repeat(64))),
+        ("/manifest/provenance", json!([])),
+        ("/lineage/market_data_revision_bindings", json!([])),
+        (
+            "/manifest/provenance/0/source_metadata/sealed_input/evidence/revision/fingerprint",
+            Value::Null,
+        ),
+        (
+            "/manifest/provenance/0/source_metadata/sealed_input/evidence/revision/revision_id",
+            json!("wrong"),
+        ),
+        (
+            "/manifest/provenance/0/source_metadata/sealed_input/evidence/seal/revision_fingerprint",
+            json!("f".repeat(64)),
+        ),
+        (
+            "/manifest/provenance/0/source_metadata/sealed_input/evidence/seal/revision_id",
+            json!("wrong"),
+        ),
+        (
+            "/lineage/market_data_revision_bindings/0/revision_id",
+            json!("wrong"),
+        ),
+        (
+            "/lineage/market_data_revision_bindings/0/revision_fingerprint",
+            json!("f".repeat(64)),
+        ),
+    ] {
+        let mut changed = binding.clone();
+        *changed["market"].pointer_mut(path).unwrap() = replacement;
+        cause["binding"] = json!(hash(&changed));
+        original.members[1].content = compact_text(&cause);
+        assert_eq!(
+            verify(&changed, &original.members),
+            Err(Error::Integrity),
+            "{path}"
+        );
+        assert!(matches!(prepare(&changed), Err(Error::Integrity)), "{path}");
+    }
 }
 
 pub(crate) fn research_candidate(parameters: &str) -> (Value, Prepared) {
