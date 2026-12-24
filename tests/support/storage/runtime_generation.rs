@@ -139,9 +139,15 @@ pub(super) fn descriptor(binary: &Path) -> Value {
         .collect();
     assert_eq!(descriptor["loaded_image"]["artifact_sha256"], sha);
     assert_eq!(descriptor["loaded_image"]["artifact_size"], bytes.len());
+    let (target, machine) = match std::env::consts::ARCH {
+        "aarch64" => ("aarch64-unknown-linux-musl", 183),
+        "x86_64" => ("x86_64-unknown-linux-musl", 62),
+        arch => panic!("没有对应的 Worker 工件核验适配 {arch}"),
+    };
+    assert_eq!(descriptor["loaded_image"]["target"], target);
     assert_eq!(
-        descriptor["loaded_image"]["target"],
-        "aarch64-unknown-linux-musl"
+        u16::from_le_bytes(bytes[18..20].try_into().unwrap()),
+        machine
     );
     assert_eq!(
         descriptor["loaded_image"]["execution_capabilities"][0],

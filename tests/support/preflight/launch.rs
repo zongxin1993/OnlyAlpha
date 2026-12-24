@@ -159,7 +159,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    if !settings.contains_key("ONLYALPHA_POSTGRES_TEST_DATABASE")
+    let isolated = |name: &&str| name.len() > 5 && name.ends_with("_test");
+    if !settings
+        .get("ONLYALPHA_POSTGRES_DATABASE")
+        .is_some_and(isolated)
+        || settings
+            .get("ONLYALPHA_CLICKHOUSE_DATABASE")
+            .is_some_and(|name| !isolated(name))
+        || settings.contains_key("ONLYALPHA_ENV_FILE")
         || !settings.contains_key("ONLYALPHA_POSTGRES_DSN")
     {
         return ExitCode::FAILURE;

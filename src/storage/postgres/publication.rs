@@ -18,6 +18,8 @@ use std::fmt;
 use tokio_postgres::{Transaction, error::SqlState};
 
 mod readback;
+mod sql;
+use attempt::tables;
 use readback::Scope;
 #[cfg(test)]
 mod tests;
@@ -328,14 +330,12 @@ pub(crate) async fn publish(
 }
 
 async fn insert(tx: &Transaction<'_>, claim: &Claim, prepared: &Prepared) -> Result<()> {
-    let (table, job) = attempt::tables(claim.kind());
+    let (_, job) = attempt::tables(claim.kind());
     let run = claim.run_id().as_str();
     let inventory = &prepared.inventory;
     for (member, digest) in prepared.members.iter().zip(&inventory.digests) {
         tx.execute(
-            "INSERT INTO public.job_result_member
-            (job_kind,run_id,member_key,descriptor,content,content_fingerprint)
-            VALUES ($1,$2::text::uuid,$3,$4,$5,$6)",
+            sql::INSERT_MEMBER,
             &[
                 &job,
                 &run,
@@ -348,10 +348,7 @@ async fn insert(tx: &Transaction<'_>, claim: &Claim, prepared: &Prepared) -> Res
         .await?;
     }
     tx.execute(
-        "INSERT INTO public.job_publication
-        (job_kind,run_id,attempt_id,worker_id,attempt_number,fence,binding_fingerprint,
-            publication_fingerprint,manifest_payload)
-        VALUES ($1,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5,$6,$7,$8,$9)",
+        sql::INSERT_PUBLICATION,
         &[
             &job,
             &run,
@@ -368,33 +365,34 @@ async fn insert(tx: &Transaction<'_>, claim: &Claim, prepared: &Prepared) -> Res
     let (attempt_finished, revision) = success::finish(tx, claim).await?;
     // Run 使用业务时钟，Attempt 使用锁后的数据库租约时钟。两者只按原身份关联。
     let finished = std::time::SystemTime::now();
-    let (columns, first, second) = match (claim.kind(), &prepared.references) {
-        (RunCommandKind::Research, References::Research { scientific }) => (
-            "artifact_content_fingerprint=$4,research_result_fingerprint=$5,
-              calculation_execution_evidence_fingerprints=ARRAY[$6::text]",
-            scientific,
-            &inventory.causal,
-        ),
+    let (first, second) = match (claim.kind(), &prepared.references) {
+        (RunCommandKind::Research, References::Research { scientific }) => {
+            (scientific, &inventory.causal)
+        }
         (
             RunCommandKind::Backtest,
             References::Backtest {
                 evidence,
                 determinism,
             },
-        ) => (
-            "result_fingerprint=$4,evidence_fingerprint=$5,determinism_fingerprint=$6",
-            evidence,
-            determinism,
-        ),
+        ) => (evidence, determinism),
         _ => return Err(Error::Mismatch),
     };
-    let changed = tx.execute(&format!("UPDATE public.{table} r
-        SET state='COMPLETED',revision=revision+1,finished_at=$3,{columns}
-        WHERE r.run_id=$1::text::uuid AND r.revision=$2 AND r.state='RUNNING'
-        AND r.started_at <= $3 AND r.cancel_requested_at IS NULL AND EXISTS (
-            SELECT FROM public.{table}_attempt a WHERE a.run_id=r.run_id AND a.attempt_id=$7::text::uuid
-            AND a.state='SUCCEEDED' AND a.finished_at=$8 AND a.lease_expires_at>clock_timestamp())"),
-        &[&run,&revision,&finished,&inventory.fingerprint,first,second,&claim.attempt_id().as_str(),&attempt_finished]).await?;
+    let changed = tx
+        .execute(
+            &sql::finish_run(claim.kind()),
+            &[
+                &run,
+                &revision,
+                &finished,
+                &inventory.fingerprint,
+                first,
+                second,
+                &claim.attempt_id().as_str(),
+                &attempt_finished,
+            ],
+        )
+        .await?;
     if changed != 1 {
         return Err(Error::OwnershipLost);
     }

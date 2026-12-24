@@ -488,6 +488,190 @@ impl FundingSourceTrace {
     }
 }
 
+/// 复核下一开盘整笔成交的 V3 来源链。收盘只存原柱摘要，故只核对该步的
+/// 引用和前后链接；有原柱时仍须用 FundingSourceTrace::read 核对完整输入。
+pub fn verify_next_open_source(
+    source: &Value,
+    expected_binding: &str,
+    summary: &Value,
+    protocol: &[Value],
+) -> Result<(), Error> {
+    use crate::source::source_step_digest;
+    let invalid = || err("BROKER_NEXT_OPEN_TRACE");
+    row(
+        source,
+        &[
+            "schema_version",
+            "binding",
+            "steps",
+            "application_order",
+            "head",
+            "protocol_head",
+        ],
+    )?;
+    let binding = &source["binding"];
+    if source["schema_version"] != 3
+        || !source["application_order"].is_null()
+        || !crate::finite::next_open_binding(binding)
+        || crate::digest(binding) != expected_binding
+        || source["protocol_head"] != summary["head"]
+    {
+        return Err(invalid());
+    }
+    let scope = Scope::decode(&binding["scope"])?;
+    crate::protocol::verify_next_open_journal(&scope, protocol, summary)?;
+    let steps = source["steps"].as_array().ok_or_else(invalid)?;
+    let head = fp(&source["head"])?;
+    let mut previous = expected_binding;
+    let mut now = 0.into();
+    let mut journal = protocol.chunks_exact(7);
+    let mut pending = std::collections::VecDeque::new();
+    let mut opening = None;
+    let mut dispatched = false;
+    let mut bars = 0;
+    for (index, step) in steps.iter().enumerate() {
+        row(
+            step,
+            &[
+                "schema_version",
+                "sequence",
+                "previous",
+                "hash",
+                "action",
+                "born",
+                "protocol",
+                "dispatch",
+            ],
+        )?;
+        let action = &step["action"];
+        let kind = text(&action["kind"])?;
+        let born = step["born"].as_array().ok_or_else(invalid)?;
+        let digest = fp(&step["hash"])?;
+        if step["schema_version"] != 1
+            || step["sequence"] != index + 1
+            || step["previous"] != previous
+            || (kind != "COMMAND" && (!born.is_empty() || !step["dispatch"].is_null()))
+            || (kind != "PUBLISHED" && !pending.is_empty())
+            || (kind == "CLOCK") != (index + 1 == steps.len())
+        {
+            return Err(invalid());
+        }
+        let mut outputs = String::new();
+        let witness = match kind {
+            "OPEN" if opening.is_none() && action["sequence"] == bars + 1 => {
+                opening = Some(&action["bar_start"]);
+                dispatched = false;
+                None
+            }
+            "COMMAND" if !dispatched && born.len() == 2 && action["ready"] == true => {
+                let at = opening.ok_or_else(invalid)?;
+                dispatched = true;
+                let rows = journal.next().ok_or_else(invalid)?;
+                let (links, witness) = next_open_dispatch(step, at, rows, born, &mut pending)?;
+                outputs = links;
+                Some(witness)
+            }
+            "PUBLISHED" => {
+                let (fact, witness) = pending.pop_front().ok_or_else(invalid)?;
+                if action["identity"] != fact.identity() || action["content"] != fact.fingerprint()
+                {
+                    return Err(invalid());
+                }
+                Some(witness)
+            }
+            "BAR_REFERENCE" if opening.is_some() => {
+                row(action, &["kind", "sequence", "content"])?;
+                fp(&action["content"])?;
+                bars += 1;
+                if action["sequence"] != bars || !step["protocol"].is_null() {
+                    return Err(invalid());
+                }
+                opening = None;
+                previous = digest;
+                continue;
+            }
+            "CLOCK" if bars > 0 && opening.is_none() => None,
+            _ => return Err(invalid()),
+        };
+        let input = source_input(action, |_| None)?;
+        now = crate::source::source_input_time(&now, &scope, &input)?;
+        if step["protocol"] != json!(witness)
+            || digest
+                != source_step_digest(
+                    previous,
+                    (index + 1) as u64,
+                    &input,
+                    born.len() as u64,
+                    &outputs,
+                    witness.as_deref(),
+                )
+        {
+            return Err(invalid());
+        }
+        previous = digest;
+    }
+    if steps.is_empty()
+        || previous != head
+        || journal.next().is_some()
+        || !journal.remainder().is_empty()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn next_open_dispatch(
+    step: &Value,
+    at: &Value,
+    rows: &[Value],
+    born: &[Value],
+    pending: &mut std::collections::VecDeque<(Fact, String)>,
+) -> Result<(String, String), Error> {
+    let invalid = || err("BROKER_NEXT_OPEN_DISPATCH");
+    let action = &step["action"];
+    let mut outputs = String::new();
+    let dispatch = &step["dispatch"];
+    row(dispatch, &["record", "admitted_at", "outcome"])?;
+    if !rows
+        .iter()
+        .zip([
+            "INTENT",
+            "DISPATCHED",
+            "RESULT",
+            "INGRESS",
+            "INGRESS",
+            "ACK",
+            "ACK",
+        ])
+        .all(|(row, kind)| row["event"]["kind"] == kind)
+        || dispatch["record"] != rows[1]
+        || dispatch["admitted_at"] != *at
+        || dispatch["outcome"] != "RECEIVED"
+        || rows[2]["event"]["result"] != dispatch["outcome"]
+        || rows[0]["event"]["intent"]["command"] != action["command"]
+        || rows[0]["event"]["admitted_at"] != *at
+    {
+        return Err(invalid());
+    }
+    for (i, item) in born.iter().enumerate() {
+        row(item, &["fact", "stream_at"])?;
+        let fact = Fact::decode(&item["fact"])?;
+        let ingress = &rows[3 + i];
+        if item["stream_at"] != *at
+            || item["fact"]["ts_event"] != *at
+            || rows[5 + i]["event"]["receipt"]["identity"] != fact.identity()
+            || item["fact"]["kind"] != ["ACCEPTED", "TRADE"][i]
+            || !matches!(ingress["event"]["facts"].as_array().map(Vec::as_slice),Some([f]) if f == &item["fact"])
+        {
+            return Err(invalid());
+        }
+        outputs = crate::source::source_fact_link(&outputs, &fact, at);
+        pending.push_back((fact, crate::digest(&json!([ingress["hash"], null]))));
+    }
+    let sent = crate::digest(&json!([rows[1]["hash"], at]));
+    Ok((outputs, crate::digest(&json!([sent, dispatch["outcome"]]))))
+}
+
 fn source_input<'a>(
     action: &Value,
     mut bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,

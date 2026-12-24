@@ -652,7 +652,6 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
     let artifact = parse_line(&directory.read("manifest.json", Access::Record, LIMIT)?)?;
     let artifact_id = checked_digest(&artifact, "manifest_fingerprint")?;
     let bytes = directory.read("artifact.elf", Access::Executable, native::MAX_ELF_BYTES)?;
-    native::verify_arm64_static_elf(&bytes)?;
     let core = digest(&manifest["core_execution"])?;
     if artifact["schema_version"] != 2
         || artifact["role"] != "BACKEND_RUNTIME"
@@ -680,6 +679,8 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
     let catalog = &proof["catalog"];
     let tested = &proof["tested_core"];
     let handoff = &proof["build_handoff"];
+    let target = text(catalog, "target")?;
+    native::verify_static_elf(&bytes, target)?;
     let capabilities = native::verified_declarations(&proof)?;
     let validation = root.open_path(&["runtime-generation-validation"], false)?;
     let validation =
@@ -709,6 +710,7 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
                 | (Some(2), Some(build_evidence::ELF_HANDOFF))
         )
         || handoff["source"] != catalog["native_build"]
+        || (target == "x86_64-unknown-linux-musl" && handoff["schema_version"] != 2)
         || (tested["probe"]["executions"].is_array() && handoff["schema_version"] != 2)
         || handoff["image"]
             != json!({

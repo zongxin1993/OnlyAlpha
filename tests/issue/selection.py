@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from support._backend_checks import (
-    ADMISSION_GROUPS, CLAIM_SCHEDULE, CONTROL_CASES, CURRENT_ADMISSION, FAULT_GROUPS, LINUX_INPUTS,
+    ADMISSION_GROUPS, CLAIM_SCHEDULE, CONFIGURED_PREFLIGHT, CONTROL_CASES, CURRENT_ADMISSION, FAULT_GROUPS, LINUX_INPUTS,
     LINUX_INPUT_DIGESTS, TARGET_WORKER_CASES, LOCAL_GROUPS, PRIVATE_PROBES, PROBE, READINESS,
     READINESS_CASE, SOURCE_EXECUTION, STOP_CHANNEL, TAKEOVER_DISCOVERY, TAKEOVER_GROUPS, TREE, TREE_CASE,
-    WORKER_SCHEDULE_CASES, WORKER_STORAGE_CASES, check_fault_scenarios, diagnostic_scope,
+    PUBLICATION_OBSERVATION, WORKER_SCHEDULE_CASES, WORKER_STORAGE_CASES, check_fault_scenarios, diagnostic_scope,
 )
 
 MEMORY_STOP = "control::memory_stop_prevents_restart"
@@ -233,6 +233,8 @@ def selected_cases(area, case, group):
     if area == "worker-local" and group == MEMORY_STOP_GROUP:
         return {MEMORY_STOP}
     selectors = {
+        "preflight": ({}, {CONFIGURED_PREFLIGHT}),
+        "storage-publication": ({}, {PUBLICATION_OBSERVATION}),
         "worker-local": (LOCAL_GROUPS, TARGET_WORKER_CASES
                          | (CLAIM_SCHEDULE if group == "claim-schedule" else set())
                          | (STOP_CHANNEL if group == "stop-channel" else set())
@@ -241,7 +243,7 @@ def selected_cases(area, case, group):
         "storage-takeover": (TAKEOVER_GROUPS, TAKEOVER_DISCOVERY),
     }
     if area not in selectors:
-        raise ValueError("定向验证只适用于缓存回归、本地 Worker、受理或接管")
+        raise ValueError("该区域不支持定向验证")
     groups, baseline = selectors[area]
     selected = {case} if case is not None else groups.get(group)
     if not selected or not selected <= baseline:

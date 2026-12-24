@@ -122,7 +122,7 @@ separate release units or external control APIs.
 
 ## Processes and lifecycle
 
-一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 以 Linux ARM64 二进制部署和验收，直接运行或由现有 Docker 提供环境。Mac 用于快测和外层编排。原开发 Compose 只托管两项数据库服务。构建和发现无凭据，部署签发、业务、计算和独立观察按用途隔离。容器重启与副本不能改变原 Run 的归属或单写会话。
+一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 依据实际能力部署和验收，通用入口不预设操作系统或 CPU 架构。需要核对实际映像、权限隔离、信号或进程回收的操作，由相应平台适配实现并提供实测证据。缺少适配时只停止依赖它的操作。开发复用本机已有的 PostgreSQL 和 ClickHouse，开发 Compose 只托管这两项服务。构建和发现无凭据，部署签发、业务、计算和独立观察按用途隔离。容器重启与副本不能改变原 Run 的归属或单写会话。
 
 当前根包提供 CLI 和执行 Worker，服务入口待接入。Worker 按批认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。完整候选经原控制会话[原子发布](postgresql-job-publication.md)，后台可按原 Run 独立读回。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。阶段验收仍按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)单独取证。
 

@@ -3,6 +3,7 @@ use super::{
     DATABASE, NODE_DSN, WAIT, isolated_config, required, research_operator::Operator,
     unique_command,
 };
+use crate::postgres_fixture::{fixture_config, fixture_dsn};
 use onlyalpha_json::{Value, encode_record, json, parse_record};
 use std::{
     fs,
@@ -126,10 +127,7 @@ pub(super) async fn verify(namespace: &str, context: &Value) {
             "SET",
         ),
     ] {
-        let role = required(key)
-            .parse::<Config>()
-            .ok()
-            .expect("测试角色连接配置无效");
+        let role = fixture_config(&fixture.database, key);
         assert!(application_logins.insert(role.get_user().unwrap().to_owned()));
         verify_application_login(&role, &fixture.database, login, capability, access).await;
         let operation = unique_command();
@@ -265,18 +263,9 @@ pub(super) fn verify_role_inputs() {
             let digest = crate::sha256(field(&record, "dsn").as_bytes());
             assert!(digest == field(&input["bindings"], name));
         }
-        let config = field(&record, "dsn")
-            .parse::<Config>()
-            .ok()
-            .expect("部署连接配置无效");
-        assert!(config.get_dbname() == Some(field(&input, "database")));
+        let config = fixture_dsn(field(&input, "database"), field(&record, "dsn"));
         assert!(config.get_user() == Some(field(&input["logins"], name)));
         assert_eq!(config.get_hosts(), &[Host::Tcp("127.0.0.1".into())]);
-        assert!(config.get_hostaddrs().is_empty() && config.get_options().is_none());
-        assert_eq!(
-            config.get_ssl_mode(),
-            tokio_postgres::config::SslMode::Disable
-        );
         let password = config
             .get_password()
             .filter(|p| !p.is_empty())
@@ -309,12 +298,8 @@ pub(super) async fn revoked_snapshots() {
     let record = parse_record(&credential, CONFIG_LIMIT).unwrap();
     assert_eq!(record["semantic_store_id"], namespace);
     assert_eq!(record["database"], database);
-    let config = field(&record, "dsn")
-        .parse::<Config>()
-        .ok()
-        .expect("隔离签发连接配置无效");
-    assert_eq!(config.get_dbname(), Some(database));
-    assert_eq!(config.get_user(), Some(field(&input, "login")));
+    let config = fixture_dsn(database, field(&record, "dsn"));
+    assert!(config.get_user() == Some(field(&input, "login")));
     assert_eq!(config.get_hosts(), &[Host::Tcp("127.0.0.1".into())]);
     assert_eq!(config.get_ports(), &[25433]);
     let (mut repeatable, repeatable_driver) = config.connect(NoTls).await.unwrap();

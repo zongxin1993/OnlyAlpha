@@ -70,6 +70,50 @@ fn checked(raw: &str, digest: &str, limit: usize) -> Result<Value> {
     Ok(value)
 }
 
+fn verify_research_factor(binding: &Value, spec: &Value) -> Result<()> {
+    let [factor] = binding["factor_bindings"]
+        .as_array()
+        .ok_or(Error::Integrity)?
+        .as_slice()
+    else {
+        return Err(Error::Integrity);
+    };
+    let authoring = &binding["authoring_generation"];
+    let pin = "authoring_generation_fingerprint";
+    let unsigned = onlyalpha_json::compact_without_root_member(authoring, pin)
+        .map_err(|_| Error::Integrity)?;
+    let ready = &authoring["ready"];
+    let execution = &authoring["execution_binding"];
+    valid(
+        authoring["schema_version"] == 2
+            && authoring["contract"] == "ONLYALPHA_NATIVE_AUTHORING_GENERATION_V2"
+            && authoring[pin] == sha256_hex(&unsigned)
+            && authoring[pin] == spec[pin]
+            && authoring["factor"] == spec["revision"]
+            && authoring["catalog_generation_fingerprint"]
+                == spec["catalog_generation_fingerprint"]
+            && execution == &spec["execution_binding"]
+            && execution["runtime_generation_fingerprint"]
+                == spec["runtime_generation_fingerprint"]
+            && execution["artifact_sha256"] == spec["algorithm_artifact_fingerprint"]
+            && factor["revision"] == spec["revision"]["revision_fingerprint"]
+            && factor["expression"] == spec["candidate"]["expression"]
+            && factor["expression_fingerprint"] == spec["candidate"]["graph_fingerprint"]
+            && [
+                ("program", "program_fingerprint"),
+                ("parameters", "parameters_fingerprint"),
+                ("certificate", "certificate_fingerprint"),
+            ]
+            .into_iter()
+            .all(|(key, reference)| {
+                factor[key]
+                    .as_str()
+                    .is_some_and(onlyalpha_wasm_host::is_valid_sha256_hex)
+                    && factor[key] == ready[reference]
+            }),
+    )
+}
+
 impl Header {
     // 已由同一事务核对原 Claim 与获胜 Attempt。清单一致后仍须逐件逐字节对比。
     fn verify_replay(&self, prepared: &Prepared) -> Result<()> {
@@ -286,14 +330,9 @@ impl<'a> Scope<'a> {
                         && binding["target_expressions"] == json!([spec["target_expression"]])
                         && binding["execution_configuration"]
                             == canonical(&spec["study"]).map_err(|_| Error::Integrity)?.1
-                        && binding["kernel_artifact"] == spec["algorithm_artifact_fingerprint"]
-                        && binding["factor_bindings"][0]["revision"]
-                            == spec["revision"]["revision_fingerprint"]
-                        && binding["factor_bindings"][0]["expression"]
-                            == spec["candidate"]["expression"]
-                        && binding["factor_bindings"][0]["expression_fingerprint"]
-                            == spec["candidate"]["graph_fingerprint"],
+                        && binding["kernel_artifact"] == spec["algorithm_artifact_fingerprint"],
                 )?;
+                verify_research_factor(&binding, &spec)?;
             }
             RunCommandKind::Backtest => {
                 let admission_id: &str = row.try_get("admission_fingerprint")?;
@@ -421,6 +460,95 @@ mod tests {
             },
             causal: Some(vec![prepared.inventory.causal.clone()]),
         }
+    }
+
+    #[test]
+    fn resealed_research_must_match_the_original_authoring_generation() {
+        let (mut binding, mut prepared) = research_candidate(&"a".repeat(64));
+        let run = CommandId::parse(binding["scope"]["run_id"].as_str().unwrap()).unwrap();
+        let factor = &mut binding["factor_bindings"][0];
+        factor["program"] = json!("b".repeat(64));
+        factor["certificate"] = json!("c".repeat(64));
+        let mut authoring = json!({
+            "schema_version":2, "contract":"ONLYALPHA_NATIVE_AUTHORING_GENERATION_V2",
+            "factor":{"factor_id":"mean","revision_fingerprint":factor["revision"]},
+            "ready":{"program_fingerprint":factor["program"],"parameters_fingerprint":factor["parameters"],
+                "certificate_fingerprint":factor["certificate"],"proof_fingerprint":"e".repeat(64),
+                "interface_fingerprint":"f".repeat(64)},
+            "catalog_generation_fingerprint":"1".repeat(64),
+            "execution_binding":{"runtime_generation_fingerprint":"d".repeat(64),"artifact_sha256":"2".repeat(64)}
+        });
+        let pin = "authoring_generation_fingerprint";
+        authoring[pin] = json!(canonical(&authoring).unwrap().1);
+        let spec = json!({
+            "revision":authoring["factor"],"authoring_generation_fingerprint":authoring[pin],
+            "catalog_generation_fingerprint":authoring["catalog_generation_fingerprint"],
+            "execution_binding":authoring["execution_binding"],"algorithm_artifact_fingerprint":"2".repeat(64),
+            "runtime_generation_fingerprint":"d".repeat(64),
+            "candidate":{"expression":factor["expression"],"graph_fingerprint":factor["expression_fingerprint"]}
+        });
+        binding["authoring_generation"] = authoring;
+        binding["specification_fingerprint"] = json!(canonical(&spec).unwrap().1);
+
+        // 重新计算绑定、因果正文、清单及 Run 引用，确保拒绝来自原规格与 READY 的关联。
+        let check = |binding: Value, prepared: &mut Prepared| {
+            let id = canonical(&binding).unwrap().1;
+            let member = &mut prepared.members[1];
+            let mut cause = parse_record(member.content.as_bytes(), MAX_BODY).unwrap();
+            cause["binding"] = json!(id);
+            member.content = canonical(&cause).unwrap().0;
+            prepared.binding_fingerprint = id;
+            prepared.inventory =
+                inventory(&prepared.binding_fingerprint, &prepared.members).unwrap();
+            let row = research_row(binding, prepared);
+            row.verify_members(&run, &prepared.members, &prepared.inventory.digests)
+                .unwrap();
+            verify_research_factor(&row.binding, &spec)
+        };
+        check(binding.clone(), &mut prepared).unwrap();
+        for key in ["program", "certificate"] {
+            let mut changed = binding.clone();
+            changed["factor_bindings"][0][key] = json!("9".repeat(64));
+            assert!(
+                matches!(check(changed, &mut prepared), Err(Error::Integrity)),
+                "{key}"
+            );
+        }
+        // 参数属于科学计划，连同报告和科学结果一并换成另一套内部自洽的原件。
+        let mut changed = binding.clone();
+        changed["factor_bindings"][0]["parameters"] = json!("9".repeat(64));
+        let (_, mut other) = research_candidate(&"9".repeat(64));
+        assert!(matches!(check(changed, &mut other), Err(Error::Integrity)));
+        let mut missing = binding.clone();
+        missing["factor_bindings"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("certificate");
+        assert!(matches!(
+            check(missing, &mut prepared),
+            Err(Error::Integrity)
+        ));
+        let mut changed = binding.clone();
+        changed["authoring_generation"]["ready"]["proof_fingerprint"] = json!("9".repeat(64));
+        assert!(matches!(
+            check(changed.clone(), &mut prepared),
+            Err(Error::Integrity)
+        ));
+        let authoring = &mut changed["authoring_generation"];
+        authoring.as_object_mut().unwrap().remove(pin);
+        authoring[pin] = json!(canonical(authoring).unwrap().1);
+        assert!(matches!(
+            check(changed, &mut prepared),
+            Err(Error::Integrity)
+        ));
+        binding
+            .as_object_mut()
+            .unwrap()
+            .remove("authoring_generation");
+        assert!(matches!(
+            check(binding, &mut prepared),
+            Err(Error::Integrity)
+        ));
     }
 
     #[test]

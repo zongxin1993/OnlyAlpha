@@ -67,12 +67,11 @@ use tokio_postgres::{Config, NoTls, config::Host};
 
 mod factor_build;
 
-const DATABASE: &str = "ONLYALPHA_POSTGRES_TEST_DATABASE";
+const DATABASE: &str = "ONLYALPHA_POSTGRES_DATABASE";
 const NODE_DSN: &str = "ONLYALPHA_POSTGRES_DSN";
 const DENIED_CASE: &str = "storage_admission_denies_unprepared_original_command";
 const WAIT: Duration = Duration::from_secs(30);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
@@ -162,6 +161,7 @@ struct Stage(&'static str, std::time::Instant);
 
 impl Stage {
     fn start(name: &'static str) -> Self {
+        postgres_fixture::check_test_databases().expect("测试登录未隔离");
         Self(name, std::time::Instant::now())
     }
 
@@ -187,15 +187,20 @@ mod backtest_release_generation;
 mod claim_schedule;
 #[path = "../../../src/storage/postgres/attempt/claim_sql.rs"]
 mod claim_sql;
+use claim_sql::tables;
 mod confirmation_commit_reply;
 #[cfg(target_os = "linux")]
 mod deployment_issuance;
 #[cfg(target_os = "linux")]
 mod deployment_pg_fault;
 mod generation_capabilities;
+#[path = "../../../src/storage/postgres/attempt/renewal.rs"]
+mod lease;
 mod manual_migration;
 #[cfg(target_os = "linux")]
 mod market_rule_fixture;
+#[path = "../../../src/storage/postgres/publication/sql.rs"]
+mod publication_sql;
 #[cfg(target_os = "linux")]
 mod source_interleavings;
 #[cfg(target_os = "linux")]
@@ -248,6 +253,8 @@ include!("../../issue/test_storage_observation_grant.rs");
 
 include!("../../issue/test_storage_observation_connection.rs");
 
+include!("../../issue/test_publication_observation.rs");
+
 fn isolated_config() -> Config {
     postgres_fixture::fixture_config(&required(DATABASE), NODE_DSN)
 }
@@ -264,11 +271,13 @@ fn spot_probe_path() -> std::path::PathBuf {
 }
 
 fn service() -> AdmissionService {
+    postgres_fixture::check_test_databases().expect("测试登录未隔离");
     AdmissionService::from_env()
         .unwrap_or_else(|error| panic!("Backend 受理入口加载失败 {error:?}"))
 }
 
 fn subject() -> AuthenticatedSubject {
+    postgres_fixture::check_test_databases().expect("测试登录未隔离");
     AuthenticatedSubject::from_authenticated_identity("onlyalpha-storage-operator")
         .expect("受信测试主体无效")
 }

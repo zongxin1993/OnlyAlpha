@@ -16,13 +16,13 @@
 
 一期范围为同一完整 UTC 日的 Binance BTCUSDT 现货及 USD-M 线性永续从因子研究到回测。独立前端、SIM、LIVE 和自动寻优另行授权。服务、契约和业务闭环的完成状态以实际验证证据为准。
 
-Backend 功能测试放在根 `tests/`，按入口职责划分子目录，正式对外 HTTP/OpenAPI 与 MCP 分别由 `scripts/api_tests.py` 和 `scripts/mcp_tests.py` 验证。已知问题、断线恢复、接管及必要对照由 `scripts/issue_tests.py` 按需执行，升级与兼容性由 `scripts/release_tests.py` 显式选择。Backend 专用夹具放在 `tests-data/`，共享参考数据复用 `test-data/`。在目标平台上执行验收构建和测试，数据库场景复用现有 Mac Docker 数据库服务的隔离测试库。`crates/` 库单元测试由 `scripts/unit_tests.py` 运行。验证约束见 [工程指南](../../AGENTS.md#4-测试与验收)。
+Backend 功能测试放在根 `tests/`，按入口职责划分子目录，正式对外 HTTP/OpenAPI 与 MCP 分别由 `scripts/api_tests.py` 和 `scripts/mcp_tests.py` 验证。已知问题、断线恢复、接管及必要对照由 `scripts/issue_tests.py` 按需执行，升级与兼容性由 `scripts/release_tests.py` 显式选择。Backend 专用夹具放在 `tests-data/`，共享参考数据复用 `test-data/`。按验收场景核对目标环境的实际能力，数据库场景复用本机已有 PostgreSQL 和 ClickHouse 中获准的隔离测试空间。`crates/` 库单元测试由 `scripts/unit_tests.py` 运行。验证约束见 [工程指南](../../AGENTS.md#4-测试与验收)。
 
-一期部署与验收按 [ADR 0159](0159-linux-container-deployment-and-verification.md) 执行。Mac 仅作无凭据快速反馈与外层监督。开发 Compose 只提供 PostgreSQL 和 ClickHouse。构建使用冻结只读源码、固定 Linux 工具和原锁文件。新工作须满足 [ADR 0117](0117-immutable-distribution-runtime-generation-and-new-work-activation.md#本机构建与实际加载证明) 的静态 ELF、批准基线、原安装和实际加载证明。
+一期部署与验收按 [ADR 0159](0159-linux-container-deployment-and-verification.md) 执行，通用入口不预设操作系统或 CPU 架构。开发 Compose 只提供 PostgreSQL 和 ClickHouse。验收构建使用冻结只读源码、目标对应的固定工具链和原锁文件。新工作须满足 [ADR 0117](0117-immutable-distribution-runtime-generation-and-new-work-activation.md#本机构建与实际加载证明) 对原生工件、批准基线、原安装和实际加载证明的要求。
 
 本机按操作准备权限。[局部无凭据检查](../testing.md#本机无凭据预检)直接使用当前工作树，核对源码和实际目标，隔离输入。不要求双锁、资源监督、数据库、签发或部署准备。独立数据库预检只要求本次受控角色链、测试目标、两库和授权夹具。受限预检父子及观察方仍须逐进程核对。构建、发现离线进行，权限证明缺失时在投递登录前拒绝。预检结果不授予其他用途的权限。
 
-3.3 在同一 linux/arm64 平台验证实际 Worker、同一正式二进制启动的计算子进程和两份原生映像。Worker 实库接管由 [issue 入口](../../scripts/issue_tests.py)按需执行，未选择时不影响 3.3 验收，不计为通过。保持只读源码和工件、原服务和签发凭据隔离。接管队列单独使用已授权的配对测试空间，不能复用受理回归留下的队列。不要求交叉编译或异平台复验，单个平台的通过仅证明该平台。见 [ADR 0158](0158-worker-heartbeat-and-control-session.md)。
+3.3 在同一受验环境验证实际 Worker、同一正式二进制启动的计算子进程和两份原生映像。Worker 实库接管由 [issue 入口](../../scripts/issue_tests.py)按需执行，未选择时不影响 3.3 验收，不计为通过。保持只读源码和工件、原服务和签发凭据隔离。接管队列单独使用已授权的配对测试空间，不能复用受理回归留下的队列。不要求交叉编译或异平台复验，单个平台的通过仅证明该平台。见 [ADR 0158](0158-worker-heartbeat-and-control-session.md)。
 
 ## 决策关系
 

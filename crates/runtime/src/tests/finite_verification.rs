@@ -593,6 +593,64 @@ fn close_curve_and_equity_points_must_match_the_replayed_account() {
 }
 
 #[test]
+fn next_open_retained_economics_checks_commands_baseline_and_protocol() {
+    for (prices, trades) in [(["1.00", "1.00", "1.00"], 0), (["1.00", "5.00", "8.00"], 1)] {
+        let (f, _) = next_open_fixture(&prices, None);
+        let run = f.run().unwrap();
+        let mut body: Value = serde_json::from_slice(&run.completion_bytes().unwrap()).unwrap();
+        assert_eq!(body["economic_result"]["execution"]["trade_count"], trades);
+        let verify = |record: &Value| {
+            let proof = &record["causal_evidence"];
+            let frozen = &proof["execution_binding"];
+            let first = &proof["source"]["steps"][2]["action"];
+            assert_eq!(
+                first["bar_start"].as_i64().unwrap().to_string(),
+                frozen["policy_settings"]["policy"]["start_ns"]
+            );
+            OnlyAlphaRuntime::verify_retained_next_open(
+                &proof["run"],
+                frozen,
+                &record["economic_result"],
+                &proof["account_checkpoint"],
+                proof["equity_points"].as_array().unwrap(),
+                &proof["baseline"],
+                &first["open"],
+                proof["protocol_records"].as_array().unwrap(),
+            )
+        };
+        verify(&body).unwrap();
+        let proof = &body["causal_evidence"];
+        let check_source = |source: &Value| {
+            onlyalpha_broker::source_recovery::verify_next_open_source(
+                source,
+                proof["execution_binding"]["venue"]["source"]
+                    .as_str()
+                    .unwrap(),
+                &proof["protocol"],
+                proof["protocol_records"].as_array().unwrap(),
+            )
+        };
+        check_source(&proof["source"]).unwrap();
+        let mut source = proof["source"].clone();
+        source["steps"][0]["action"]["open"]["value"] = json!("2.00");
+        assert!(check_source(&source).is_err());
+        if trades == 1 {
+            let mut other_run = body.clone();
+            other_run["causal_evidence"]["run"]["callback_execution"] = json!("0".repeat(64));
+            assert!(verify(&other_run).is_err());
+            let mut changed = body.clone();
+            changed["causal_evidence"]["baseline"]["final_equity"] = json!("500.00");
+            assert!(verify(&changed).is_err());
+        }
+        body["causal_evidence"]["account_checkpoint"]["state"]["snapshot"]["cash"] =
+            json!("500.00");
+        body["economic_result"]["runtime_performance"]["account_checkpoint"] =
+            json!(hash(&body["causal_evidence"]["account_checkpoint"]));
+        assert!(verify(&body).is_err());
+    }
+}
+
+#[test]
 fn next_open_completion_rejects_one_changed_fill_close_or_equity_point_with_unchanged_totals() {
     let prices = ["1.00", "5.00", "8.00", "1.00", "1.00", "4.00"];
     let bytes = {

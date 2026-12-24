@@ -207,6 +207,14 @@ impl Plan {
         };
         let pearson = estimate("pearson", p)?;
         let spearman = estimate("spearman", s)?;
+        // 两项共用配对样本，原值与中秩在同一次抽样中同时零方差。分布退化则各自判定。
+        let undefined_replicates = |interval| match interval {
+            Interval::DegenerateReplicates(count) => count,
+            _ => 0,
+        };
+        if undefined_replicates(pearson.interval) != undefined_replicates(spearman.interval) {
+            return Err(error("RESEARCH_TIME_SERIES_RESULT_MISMATCH"));
+        }
         Report {
             plan_digest: plan.canonical_digest(),
             plan,

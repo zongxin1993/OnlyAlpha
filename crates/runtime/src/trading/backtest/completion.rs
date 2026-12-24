@@ -8,6 +8,48 @@ use onlyalpha_broker_virtual::CompletedMemoryVenue;
 use serde_json::Value;
 use std::io::Write;
 
+impl OnlyAlphaRuntime {
+    /// 只复验下一开盘回测留存的经济结果，不调用策略、行情源或撮合。
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_retained_next_open(
+        run: &Value,
+        frozen: &Value,
+        result: &Value,
+        checkpoint: &Value,
+        points: &[Value],
+        baseline: &Value,
+        first_open: &Value,
+        protocol: &[Value],
+    ) -> Result<(), Error> {
+        let initial: i64 = boundary(super::text(&frozen["initial_ns"])?.parse())?;
+        let model = super::NextOpenModel::new(
+            &frozen["policy_settings"],
+            frozen["resolver"].clone(),
+            initial.into(),
+            super::text(&frozen["cluster"])?,
+        )?;
+        let end = boundary(i64::try_from(&model.end))?;
+        model.check_retained_baseline(
+            baseline,
+            first_open,
+            rows(&result["facts"])?.last().map(|fact| &fact["input"]),
+        )?;
+        let checked = onlyalpha_execution::Components::verify_next_open_result(
+            result,
+            checkpoint,
+            run,
+            frozen,
+            &model.binding(),
+            initial..=end,
+            protocol,
+        )?;
+        if checked.equity_points() != points {
+            return Err(err("FINITE_EQUITY_POINTS"));
+        }
+        Ok(())
+    }
+}
+
 /// A proved budget crossing. The failing encoder can stop at the first excess
 /// unit. It never has to allocate the over-budget value to prove its size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

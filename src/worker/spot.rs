@@ -19,9 +19,9 @@ mod simulation;
 mod validation;
 
 pub(super) const MAX_ROWS: usize = 1_440;
-pub(crate) const PROBE_SIZE: usize = 2_281_870;
+pub(crate) const PROBE_SIZE: usize = 2_283_029;
 pub(crate) const PROBE_SHA256: &str =
-    "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058";
+    "067bf772fd22afeb76aecdbcb74eb608c42ec2c023410a52fcc0d4bfa57df959";
 
 use calculation::{Computation, Result, Run, checked, text};
 pub(super) use economic_trace::digest as economic_trace_digest;

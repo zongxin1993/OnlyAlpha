@@ -69,16 +69,15 @@ fn apply_record(
     capacity: usize,
     sequence: u64,
     previous: &str,
-    record: &Record,
+    value: &Value,
 ) -> Result<(), Error> {
-    let value = &record.0;
     Record::validate(value)?;
-    let mut body = value.clone();
-    body.as_object_mut().expect("validated").remove("hash");
+    let body = onlyalpha_json::compact_without_root_member(value, "hash")
+        .map_err(|_| err("BROKER_JOURNAL_CHAIN"))?;
     if value["sequence"] != sequence
         || value["scope"] != scope.record()
         || value["previous"] != previous
-        || value["hash"] != digest(&body)
+        || value["hash"] != sha(&body)
     {
         return Err(err("BROKER_JOURNAL_CHAIN"));
     }
@@ -86,6 +85,39 @@ fn apply_record(
     state.install_command(command);
     Ok(())
 }
+
+// 逐条借用已解析的有限日志，沿用恢复入口的协议状态机和原件校验。
+pub(crate) fn verify_next_open_journal(
+    scope: &Scope,
+    records: &[Value],
+    summary: &Value,
+) -> Result<(), Error> {
+    let mut state = State::default();
+    let mut previous = GENESIS_HEAD;
+    let mut bytes = 0usize;
+    for (index, record) in records.iter().enumerate() {
+        apply_record(
+            &mut state,
+            scope,
+            65536,
+            (index + 1) as u64,
+            previous,
+            record,
+        )?;
+        previous = fp(&record["hash"])?;
+        bytes = bytes
+            .checked_add(onlyalpha_json::compact_len(record))
+            .ok_or_else(|| err("BROKER_MEMORY_BUDGET"))?;
+    }
+    if !state.pending.is_empty()
+        || summary
+            != &json!({"scope":scope.record(),"events":records.len(),"head":previous,"bytes":bytes})
+    {
+        return Err(err("BROKER_NEXT_OPEN_SUMMARY"));
+    }
+    Ok(())
+}
+
 /// A serialized, scoped owning journal. Append is atomic, contiguous, immutable and queryable.
 /// Drivers must retain the exact record and reject changed payloads/sequence aliases. Err may
 /// mean committed: callers reload; they never mint another command identity to bypass uncertainty.
@@ -924,7 +956,7 @@ impl Broker {
                 self.capacity,
                 (n + 1) as u64,
                 previous,
-                record,
+                &record.0,
             )?;
             previous = record.fingerprint();
         }
@@ -2277,7 +2309,7 @@ impl Broker {
             self.capacity,
             self.history.len() as u64 + 1,
             previous,
-            &record,
+            &record.0,
         )?;
         self.history.push(record);
         self.retained_bytes = next_bytes;

@@ -168,13 +168,10 @@ fn install_native_registry<T>(
     Ok(registry.get().expect("registry was installed"))
 }
 
-fn native_execution_fingerprint(
-    kind: &str,
-    definition: &crate::definition::StrategyDefinition,
-) -> String {
+fn native_execution_fingerprint(kind: &str, definition: &str) -> String {
     crate::record_fingerprint(&serde_json::json!({
         "kind": kind,
-        "definition": definition.fingerprint(),
+        "definition": definition,
     }))
 }
 
@@ -196,6 +193,19 @@ impl NativeInstrumentRegistry {
             .artifact_manifest(name, "NATIVE_INSTRUMENT_ARTIFACT_V1")
     }
 
+    /// 从冻结定义摘要推导单标的原生回调身份。此操作不装载策略或授予执行资格。
+    pub fn execution_fingerprint(definition: &str) -> StrategyResult<String> {
+        if !crate::definition::is_digest(definition) {
+            return Err(StrategyError::InvalidDefinition(
+                "expected lowercase SHA-256",
+            ));
+        }
+        Ok(native_execution_fingerprint(
+            "NATIVE_INSTRUMENT_CALLBACK_V1",
+            definition,
+        ))
+    }
+
     pub fn load(
         &self,
         name: &str,
@@ -205,7 +215,7 @@ impl NativeInstrumentRegistry {
         definition.verify_artifact(&self.artifact_manifest(name)?)?;
         definition
             .verify_declaration(StrategySchedule::InstrumentBarClose, entry.factors.to_vec())?;
-        let execution = native_execution_fingerprint("NATIVE_INSTRUMENT_CALLBACK_V1", &definition);
+        let execution = Self::execution_fingerprint(definition.fingerprint())?;
         Ok(NativeInstrumentStrategy {
             definition,
             execution,
@@ -299,7 +309,8 @@ impl NativePortfolioRegistry {
             StrategySchedule::PortfolioWeeklyClose,
             entry.factors.to_vec(),
         )?;
-        let execution = native_execution_fingerprint("NATIVE_PORTFOLIO_CALLBACK_V1", &definition);
+        let execution =
+            native_execution_fingerprint("NATIVE_PORTFOLIO_CALLBACK_V1", definition.fingerprint());
         Ok(NativePortfolioStrategy {
             definition,
             execution,

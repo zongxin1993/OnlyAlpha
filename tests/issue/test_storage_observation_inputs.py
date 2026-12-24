@@ -1,28 +1,39 @@
 from __future__ import annotations
 
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import UUID
 
 from .offline import reject
 from support._backend_checks import (
     DATABASE_FIELDS, MANUAL_FIXTURES, MIGRATION, OBSERVATION_DENIALS, PREFIX, STORAGE_FIELDS,
-    BUSINESS_FIELDS, INGEST_FIELDS, SOURCE_EXECUTION, case_fields, case_inputs,
+    BUSINESS_FIELDS, INGEST_FIELDS, SOURCE_EXECUTION, PUBLICATION_REPLY_LOSS, CHECK_EXTENSION, case_fields, case_inputs,
     derived_run, verify_source_executions, verify_source_start,
 )
 from support.libraries import checked_discovery
 
 
 def check_storage_observation_inputs():
+    check_source_delivery()
     config = {name: name for name in STORAGE_FIELDS}
     for name in OBSERVATION_DENIALS | {MIGRATION}:
         values = case_fields(config, name)
         expected = DATABASE_FIELDS | MANUAL_FIXTURES if name == MIGRATION else {
             "POSTGRES_DSN", "POSTGRES_READER_DSN", "POSTGRES_BUILDER_DSN",
-            "POSTGRES_TEST_DATABASE", "POSTGRES_SEMANTIC_STORE_ID",
+            "POSTGRES_DATABASE", "POSTGRES_SEMANTIC_STORE_ID",
         }
         if values != {PREFIX + key: PREFIX + key for key in expected} or case_inputs(None, config, values, name, ()):
             raise ValueError("受理观察或迁移用例收到了其他用途的输入")
     if case_fields(config, SOURCE_EXECUTION).keys() != {PREFIX + k for k in BUSINESS_FIELDS | INGEST_FIELDS}:
         raise ValueError("来源执行的业务输入与应有权限不符")
+    for name in (SOURCE_EXECUTION, PUBLICATION_REPLY_LOSS):
+        if PREFIX + "BACKTEST_DAY_EVIDENCE_DIR" in case_fields(config, name):
+            raise ValueError("业务进程不应获得整套外部行情输入目录")
+    for name in (PUBLICATION_REPLY_LOSS, CHECK_EXTENSION):
+        if PREFIX + "BACKTEST_PREPARATION_FIXTURE" in case_fields(config, name):
+            raise ValueError("研究发布或扩展版本检查不应依赖回测来源选择")
     listing = SOURCE_EXECUTION + ": test\n"
     reject("缺少", checked_discovery, MIGRATION + ": test\n", "", {SOURCE_EXECUTION})
     reject("忽略", checked_discovery, listing, listing, {SOURCE_EXECUTION})
@@ -33,11 +44,41 @@ def check_storage_observation_inputs():
     check_source_receipts()
 
 
+def check_source_delivery():
+    from support._backend_checks import check_source_directory
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        plugin = root / "local.market_data"
+        inputs = plugin / "input"
+        inputs.mkdir(parents=True)
+        digest = hashlib.sha256(b"original").hexdigest()
+        (plugin / "installation.json").write_text(json.dumps({
+            "type_id": plugin.name, "descriptor": {"artifacts": {"execution": digest}},
+            "configurations": [{"objects": {"file": digest}}],
+        }))
+        (plugin / "component.wasm").write_bytes(b"original")
+        original = inputs / "csv-file"
+        original.write_bytes(b"original")
+        check_source_directory(root)
+        for extra in [root / ".env", plugin / "issuer.json", inputs / ".env", inputs / "unexpected"]:
+            extra.write_bytes(b"undeclared")
+            reject("来源", check_source_directory, root)
+            extra.unlink()
+        for link in (inputs / "link", plugin / "other"):
+            link.symlink_to(original)
+            reject("来源", check_source_directory, root)
+            link.unlink()
+        original.unlink()
+        original.symlink_to(plugin / "component.wasm")
+        reject("来源", check_source_directory, root)
+
+
 def check_source_receipts():
     def uid(i):
         return str(UUID(int=i, version=4))
 
-    day = "00371fb9648aad483baf497ebcbaaaed111688f765ec133df1b7086f450edb85"
+    day = "5afc9e97115b5b62fc7aed0c2f725f0086393da0617da8debf00d54f3650d5f1"
     records = []
     history = {}
     for i, name in enumerate(("query", "csv", "jsonl", "parquet", "recorded_a"), 1):
@@ -54,6 +95,6 @@ def check_source_receipts():
     reject("错绑", verify_source_executions, {}, history,
            [records[0].replace(uid(1), uid(31)), *records[1:]])
     for wrong in (records[0].replace("query", "csv"),
-                  records[0].replace(day, "78826b87bba22de2edee1568ebe8a25c3845dfc18fb4896182b9418460642d1c"),
-                  records[0].replace(day, "2bdfa14459a7acd7a99cb41e2ce9a174cb231f22bef8a4bf7f2402960104f605")):
+                  records[0].replace(day, "631111c6c4f2146b53e2d9c90c30e213c22e4f088e95e6000434790de3edf954"),
+                  records[0].replace(day, "15ee461d35c548ae92c39cd0f689a08c5778322fb8c71a5612d0e7ec6a8f14a4")):
         reject("来源", verify_source_executions, {}, history, [wrong, *records[1:]])

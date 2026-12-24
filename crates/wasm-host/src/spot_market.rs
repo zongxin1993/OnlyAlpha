@@ -156,9 +156,10 @@ impl SpotMarket {
             return Err(err("SPOT_COMPONENT_BINDING"));
         }
         let fees = fee::Fees::new(
-            &binding.catalog,
-            &config,
-            spec.instrument_id().venue().value(),
+            fee::catalog_from_wit(&binding.catalog)?,
+            execution,
+            cluster,
+            Some(fee_rate),
         )?;
         let mut terms = settlement(&binding.settlement);
         terms
@@ -197,6 +198,35 @@ pub struct SpotPolicy {
     config: wit::SpotModelConfig,
     fees: fee::Fees,
     binding: Value,
+}
+
+impl SpotPolicy {
+    /// 按冻结执行配置、费表和已核对的基准价量复算整份分析报价，不启动组件。
+    pub fn verify_retained_entry_fee(execution: &Value, quote: &Value) -> Result<()> {
+        let config = &execution["configuration"];
+        let catalog = &execution["resolver"]["fee_catalog"];
+        let fees = fee::Fees::new(
+            checked(onlyalpha_fee::Catalog::new(catalog.clone()))?,
+            config,
+            text(&execution["cluster"])?,
+            None,
+        )?;
+        let price = checked(OnlyPrice::from_record(&quote["execution_price"]))?;
+        let quantity = checked(OnlyQuantity::from_record(&quote["quantity"]))?;
+        let (_, basis) = fee::basis_for(
+            &price_value(&price),
+            &quantity_value(&quantity),
+            text(&config["currency"]["code"])?,
+        )?;
+        let expected = fees.quote(&context(&quote["context"], false)?, basis)?;
+        if expected["catalog"] != *catalog
+            || quote["fee_quote"] != expected
+            || quote["fee_quote_fingerprint"] != digest(&expected)
+        {
+            return Err(err("SPOT_COMPONENT_QUOTE"));
+        }
+        Ok(())
+    }
 }
 
 fn baseline_quote_error(error: wit::MarketError) -> BacktestFinishError {

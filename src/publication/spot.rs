@@ -34,6 +34,50 @@ pub(crate) fn check_probe(payload: &[u8], start: i64, trace: &str) -> Result<()>
         return Err(Error::Mismatch);
     };
     ensure(determinism == hash(&json!(["ONLYALPHA_SPOT_DETERMINISM_V1", trace])))?;
+    // 直接篡改内层原件，逐项重编码，不能仅凭外层摘要一致通过冷读。
+    let mut altered = parse(body)?;
+    if array(&altered["protocol_records"])?.is_empty() {
+        altered["run"]["callback_execution"] = json!("0".repeat(64));
+        return ensure(inspect(&binding, &members, &compact_text(&altered)).is_err());
+    }
+    for (path, replacement) in [
+        ("/subject/runtime", json!("another-run")),
+        ("/basis/notional", json!("2")),
+        ("/components", json!([])),
+    ] {
+        let mut changed = altered.clone();
+        let quote = &mut changed["baseline"]["entry_fee_quote"];
+        let fee = &mut quote["fee_quote"];
+        *fee.pointer_mut(path).ok_or(Error::Integrity)? = replacement;
+        quote["fee_quote_fingerprint"] = json!(hash(fee));
+        ensure(inspect(&binding, &members, &compact_text(&changed)).is_err())?;
+    }
+    for (path, replacement) in [
+        ("/source/application_order", json!("999.00")),
+        ("/source/steps/0/previous", Value::Null),
+        ("/source/steps/0/born", Value::Null),
+        ("/source/steps/7/dispatch/outcome", json!("REJECTED")),
+        ("/source/steps/7/born/0/stream_at", json!(0)),
+        ("/source/steps/8/protocol", json!("0".repeat(64))),
+        ("/account_checkpoint", json!({"schema_version":6})),
+        ("/baseline/final_equity", json!(true)),
+        (
+            "/baseline/entry_fee_quote/fee_quote/charges",
+            json!("100.00"),
+        ),
+        ("/baseline/entry_price/value", json!("1.00")),
+        ("/run/input_pin", json!("0".repeat(64))),
+        ("/run/kernel_artifact", json!("0".repeat(64))),
+        ("/run/callback_execution", json!("0".repeat(64))),
+        ("/protocol/bytes", json!(0)),
+    ] {
+        let original = std::mem::replace(
+            altered.pointer_mut(path).ok_or(Error::Integrity)?,
+            replacement,
+        );
+        ensure(inspect(&binding, &members, &compact_text(&altered)).is_err())?;
+        *altered.pointer_mut(path).ok_or(Error::Integrity)? = original;
+    }
     binding["scope"]["run_id"] = json!("another-run");
     ensure(inspect(&binding, &members, body).is_err())
 }
@@ -47,40 +91,61 @@ pub(super) fn ownership(binding: &Value, configuration: &Value) -> Result<()> {
 }
 
 fn protocol(execution: &Value, source: &Value, summary: &Value, records: &Value) -> Result<()> {
+    use onlyalpha_domain::{base::OnlyDomainModel, value::OnlyMoney};
     let rows = array(records)?;
-    let scope = &source["binding"]["scope"];
-    onlyalpha_broker::Scope::decode(scope).map_err(|_| Error::Integrity)?;
+    let binding = &source["binding"];
+    let scope = &binding["scope"];
+    let config = &execution["configuration"];
+    let venue = &execution["venue"];
+    let cash = &binding["initial_cash"];
+    let matching = &venue["settings"]["matching"];
+    decimal(&cash["amount"])?;
+    let broker = onlyalpha_broker_virtual::NextOpenBroker::new(
+        onlyalpha_broker::Scope::decode(scope).map_err(|_| Error::Integrity)?,
+        text(&venue["artifact"])?,
+        OnlyMoney::from_record(cash).map_err(|_| Error::Integrity)?,
+        decimal(&matching["buy_multiplier"])?,
+        decimal(&matching["sell_multiplier"])?,
+    )
+    .map_err(|_| Error::Integrity)?;
     ensure(
-        execution["venue"]["source"] == hash(&source["binding"])
-            && [
-                "engine",
-                "runtime",
-                "gateway",
-                "account",
-                "generation",
-                "runtime_kind",
-            ]
-            .iter()
-            .all(|key| scope[*key] == execution["configuration"][*key])
-            && summary["scope"] == *scope
-            && summary["events"] == rows.len()
-            && summary["bytes"].is_u64()
-            && source["protocol_head"] == summary["head"],
+        broker.source_fingerprint() == text(&venue["source"])?
+            && cash["amount"] == config["initial_cash"]
+            && cash["currency"] == config["currency"]
+            && scope
+                .as_object()
+                .is_some_and(|s| s.iter().all(|(key, value)| &config[key] == value)),
     )?;
-    let mut previous = "0".repeat(64);
-    for (i, row) in rows.iter().enumerate() {
-        onlyalpha_broker::Record::decode(row).map_err(|_| Error::Integrity)?;
-        let bytes = onlyalpha_json::compact_without_root_member(row, "hash")
-            .map_err(|_| Error::Integrity)?;
-        ensure(
-            row["sequence"] == i + 1
-                && row["previous"] == previous
-                && row["scope"] == *scope
-                && row["hash"] == sha256_hex(&bytes),
-        )?;
-        previous = text(&row["hash"])?.to_owned();
-    }
-    ensure(summary["head"] == previous)
+    onlyalpha_broker::source_recovery::verify_next_open_source(
+        source,
+        broker.source_fingerprint(),
+        summary,
+        rows,
+    )
+    .map_err(|_| Error::Integrity)
+}
+
+fn decimal(value: &Value) -> Result<onlyalpha_domain::numeric::OnlyDecimal> {
+    let text = text(value)?;
+    ensure(text.len() <= 128)?;
+    text.parse::<onlyalpha_domain::numeric::OnlyDecimal>()
+        .ok()
+        .filter(|n| n.to_bounded_plain_string(128, 36).is_some())
+        .ok_or(Error::Integrity)
+}
+
+fn baseline_quote(execution: &Value, baseline: &Value) -> Result<()> {
+    let resolver = &execution["resolver"];
+    let quote = &baseline["entry_fee_quote"];
+    let fee = &quote["fee_quote"];
+    onlyalpha_wasm_host::spot_market::SpotPolicy::verify_retained_entry_fee(execution, quote)
+        .map_err(|_| Error::Integrity)?;
+    ensure(
+        quote.as_object().is_some_and(|o| o.len() == 14)
+            && quote["rules_fingerprint"] == resolver["rules_fingerprint"]
+            && decimal(&fee["charges"])? == decimal(&quote["charges"]["amount"])?
+            && decimal(&fee["rebates"])? == decimal(&quote["rebates"]["amount"])?,
+    )
 }
 
 pub(super) fn fact_axis(value: &Value, bars: usize) -> Result<(usize, String)> {
@@ -106,55 +171,69 @@ pub(super) fn fact_axis(value: &Value, bars: usize) -> Result<(usize, String)> {
 }
 
 pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result<Checked> {
+    use onlyalpha_domain::{base::OnlyDomainModel, identifiers::OnlyInstrumentId};
     let proof = fields(body, 8)?;
     let execution = parse(required(&proof, "execution_binding")?)?;
     ownership(binding, &execution["configuration"])?;
     let run = parse(required(&proof, "run")?)?;
+    let callback = onlyalpha_strategy::callback::NativeInstrumentRegistry::execution_fingerprint(
+        text(&run["strategy_definition"])?,
+    )
+    .map_err(|_| Error::Integrity)?;
+    let result = parse(content(members, "economic_result")?)?;
+    let checkpoint = required(&proof, "account_checkpoint")?;
     ensure(
-        run["execution"] == hash(&execution)
-            && run["configuration"] == hash(&execution["configuration"])
-            && execution["kind"] == "FINITE_BACKTEST",
+        run["callback_execution"] == callback
+            && run["kernel_artifact"] == execution["venue"]["artifact"]
+            && run["input_pin"] == result["manifest"]["input_pin"]
+            && result["runtime_performance"]["account_checkpoint"]
+                == sha256_hex(checkpoint.as_bytes()),
     )?;
-    ensure(parse(required(&proof, "account_checkpoint")?)?["schema_version"] == 6)?;
     let baseline = parse(required(&proof, "baseline")?)?;
-    ensure(
-        baseline.as_object().is_some_and(|o| o.len() == 8)
-            && [
-                "kind",
-                "entry_at_ns",
-                "valuation_at_ns",
-                "entry_price",
-                "quantity",
-                "entry_fee_quote",
-                "initial_equity",
-                "final_equity",
-            ]
-            .iter()
-            .all(|k| !baseline[*k].is_null()),
-    )?;
     let mut source = parse(required(&proof, "source")?)?;
-    ensure(
-        source["schema_version"] == 3
-            && source.as_object().is_some_and(|s| s.len() == 6)
-            && pin(text(&source["head"])?)
-            && source.get("application_order").is_some(),
-    )?;
+    let records = parse(required(&proof, "protocol_records")?)?;
     protocol(
         &execution,
         &source,
         &parse(required(&proof, "protocol")?)?,
-        &parse(required(&proof, "protocol_records")?)?,
+        &records,
     )?;
     let Value::Array(steps) = source["steps"].take() else {
         return Err(Error::Integrity);
     };
-    ensure(
-        steps
-            .last()
-            .is_some_and(|last| last["hash"] == source["head"]),
-    )?;
     drop(source);
     let points = parse(required(&proof, "equity_points")?)?;
+    let first = &steps.first().ok_or(Error::Integrity)?["action"];
+    let instrument = &execution["configuration"]["instruments"][0];
+    let id = OnlyInstrumentId::from_record(&first["instrument"]).map_err(|_| Error::Integrity)?;
+    ensure(
+        instrument["id"] == id.to_string()
+            && steps
+                .iter()
+                .map(|step| &step["action"])
+                .filter(|action| action["kind"] == "OPEN")
+                .all(|action| {
+                    action["instrument"] == first["instrument"]
+                        && action["open"]["precision"] == instrument["price_precision"]
+                })
+            && first["bar_start"] == result["run"]["initial_time"]["unix_nanos"]
+            && steps.last().ok_or(Error::Integrity)?["action"]["at"]
+                == result["run"]["final_time"]["unix_nanos"]
+            && execution["initial_ns"] == execution["policy_settings"]["policy"]["start_ns"],
+    )?;
+    onlyalpha_runtime::OnlyAlphaRuntime::verify_retained_next_open(
+        &run,
+        &execution,
+        &result,
+        &parse(checkpoint)?,
+        array(&points)?,
+        &baseline,
+        &first["open"],
+        array(&records)?,
+    )
+    .map_err(|_| Error::Mismatch)?;
+    baseline_quote(&execution, &baseline)?;
+    drop(records);
     let curve = parse(content(members, "close_curve")?)?;
     let close = array(&curve)?;
     let plan = &binding["result_plan"]["members"];
@@ -169,10 +248,6 @@ pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result
     let mut desc = plan[3].clone();
     desc["rows"] = json!(rows);
     desc["axis"] = json!(axis);
-    let result = parse(content(members, "economic_result")?)?;
-    ensure(
-        result["run"]["status"] == "COMPLETED" && result["reconciliation"]["status"] == "MATCHED",
-    )?;
     let trace = crate::worker::spot::verify_economic_trace(
         &execution,
         &result,

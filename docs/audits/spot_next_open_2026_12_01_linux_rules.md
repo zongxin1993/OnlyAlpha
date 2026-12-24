@@ -4,6 +4,62 @@
 
 ## 来源和切换
 
+本批于 2026-12-24 更换现货执行、验柱组件和官方单标的响应。旧构建身份无法证明本次从锁定源码构建的实际组件，旧快照也无法证明这次取得的规则。两件组件和规则原件一起切换，六柱探针只更换执行件，继续使用原模拟时钟和模拟规则。原 Run 仍按自己的证据查证。本页后半部保留 2026-12-19 的实测、旧指纹和容量分析，不能用旧身份签发新工作。
+
+### 构建与交付
+
+本批实测主机为 Linux x86_64，Rust 和 Cargo 均为 1.99.1，[Cargo.lock](../../Cargo.lock) 的 SHA-256 为 `1436418465fefdd4f9820db2f52fc8704a452a14ff9c82c40d025a2aaade0b0a`。前一轮候选含本机绝对路径，未纳入基准。最终两轮分别使用独立输出目录，构建参数为 `cargo build --target-dir <本轮目录> --release --locked --offline --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component`。验柱另加 `--features historical-bars`。两次构建均设置 `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS` 为 `--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=$PWD=/source`，三个源路径均在构建前展开。
+
+封装使用 wit-component 0.263.0，关闭 debug names，启用验证。两轮的同类 core 和组件逐字节一致。对照 [WIT](../../contracts/wasm/v3/market.wit) 检查目标 world，执行、验柱件均无导入，分别只导出 market、market-history 1.0.0。构建类型、端点核验和平台覆盖各自记录。
+
+| 对象 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| 执行 core | 2,254,004 | `c16ad3cd0550a0e78fdfb7065aba7fd8a3c9b073284cd136d02dc9dc567c4e99` |
+| 执行组件 | 2,283,029 | `067bf772fd22afeb76aecdbcb74eb608c42ec2c023410a52fcc0d4bfa57df959` |
+| 验柱 core | 1,193,587 | `6bf60d0ec9ab54809d1c92b3325c0c5a6c10aec5b1153e94c17e0596a6d43a23` |
+| 验柱组件 | 1,191,238 | `888d6790c8a86820876ec6f9fa066076c20225d181ba696fe06978f9c300027f` |
+
+[本机探针](../../tests/support/storage/supervision/spot_vector.rs)通过 `ONLYALPHA_BACKTEST_MARKET_WASM` 取得独立只读目录中的 `spot-probe.wasm`。文件须为规范路径的单链接普通文件，文件和目录均无写位。[签发准备](../../tests/support/_backend_checks.py)另按语义库核对 `rule-choice-A/backtest-market-rule.json`。同级 `market-rule-inputs/` 按内容 SHA-256 命名两件 `.wasm` 和一份 `.json` 原件，权限均为 `0400`。更换组件或原件后须重新安装和签发，不能套用先前的清单、探针或 Generation。
+
+### 官方原件与规则
+
+[Binance 单标的响应](https://data-api.binance.vision/api/v3/exchangeInfo?symbols=%5B%22BTCUSDT%22%5D)为 HTTP 200，响应头 Date 为 2026-12-24 04:21:45 UTC。响应中的 `serverTime=1798086105888` 毫秒给出采集时标 `1798086105888000000` 纳秒。此快照用于冻结模拟，不推断 12 月 1 日的实际场所规则。原请求记录和响应头的 SHA-256 分别为 `3d44a77f6035807ebf7d287e5ccb9b537879906a6db93b4f326472c438f06412`、`a35d4deceea5398d5e5b3caa2c7fab66f877c8321318da2db4126468fc468fe0`。
+
+| 核对对象 | SHA-256 |
+| --- | --- |
+| 响应原件，5,428 字节 | `b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918` |
+| 规范 BTCUSDT 对象 | `da7316ce4d5aaa3d318bba4df04421c294c5a08551906ee4d222f3656f4a833f` |
+| [规则快照](spot_next_open_2026_12_01_recertification.md#字节与输入指纹) | `52ea030a911bdf1e4cdbeb81e2e6f62e350e984a32ab9a97d65fb0a6e7905cfc` |
+
+BTCUSDT 允许现货市价单。报价步长 0.01，数量步长 0.00001，市价最小名义额 5 USDT。市价数量上限从 238.86278204 增至 261.18198650 BTC，市价过滤器自身步长为零。与 LOT_SIZE 联合核对后，[边界断言](../../plugs/onlyalpha-market-crypto/src/tests/spot_quantity.rs)接受 261.18198，拒绝 261.18199，精确上限本身也不满足 LOT_SIZE。十组整日样本最高目标仅 0.16844 BTC，均未跨越变化区间。
+
+## 跨运行经济轨迹 v1
+
+重开[日源清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)所指的现货 ZIP、官方校验文件和唯一 CSV。三个摘要与[原件表](spot_next_open_2026_12_01_recertification.md#原件绑定和时钟)一致。逐行核对 1,440 根的开闭时刻，按标的精度重建规范柱，核对整日、前两根、12 根窗口和六根模拟柱的数组摘要，以及下表各窗口中逐柱摘要序列的指纹。
+
+按[独立核算方法](spot_next_open_2026_12_01_recertification.md#独立推导方法)以整数分比较均线，下一开盘处理前一根的意图，本金和手续费各自半偶取整。逐次重算预留、成交、收盘估值、权益高点及回撤，按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)构造轨迹。先精确复原上一批六条轨迹和两个单点反例，再用本批参数计算下表。独立预期未读取 Runtime 完成正文或 Worker 输出。
+
+| 根数 | 成交 | 轨迹字节 | 参数指纹 | economic_trace_v1_sha256 |
+| ---: | ---: | ---: | --- | --- |
+| 6 | 2 | 5130 | `e7a6c134012107a56d4f93ed229da72f4fc7a65d41dd2dddfee5533fd6fe16a3` | `50c1cb76cec98cac01e50415852d27e4db65921c413f7ba12175a63099d9dd27` |
+| 136 | 49 | 115897 | `8d580e165e5dd629c5bb673336702e51ee8ccac64079c0bb91104798f680ac6c` | `5312b9769170b8bff048790fd0153bf18f1e673ffc6caea6225f45d03a4aad51` |
+| 360 | 125 | 310101 | `2f1807c9ca362427c31ab6db8a452a43ed7cb51b1576cb383638ba423ba152e9` | `621185326c3e7214e8350f8e8d0ecf43c52d66eabd9169b326a650f32074de3a` |
+| 720 | 270 | 647659 | `fc29b77538230d39b54271c9ad93942b0fd86276ae3f1a344b1ea4af7b29fb07` | `115fa21b1bd595f73f1ab05ccb799416e58a0aa78bad629a79f6b49af1a9b1f1` |
+| 1440 | 523 | 1276390 | `30fc6f2a4cb788f0789180512bfeb23153a98698eae1ddff6584bec1f30aeaad` | `5afc9e97115b5b62fc7aed0c2f725f0086393da0617da8debf00d54f3650d5f1` |
+| 12 | 3 | 9931 | `b988635b1354ce24238b3f0e4e46daa08b826979d016699a985bbc3ebc392b9e` | `4cefe6db1a47f623c1ed8c0ebb2363928e1671acb8259450d4efa36731c0b5b3` |
+
+六柱在第 4、6 根成交，手续费 0.00200000 USDT，期末空仓，余额 9999.99760000 USDT。整日 523 笔，累计费用 316.77644797 USDT，期末现金 9022.17268635 USDT，持有 0.01 BTC，期末权益 9619.13588635 USDT。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)复算结果为 89,878 字节，SHA-256 仍为 `d77c01ec365a0be3e0c37ce879e13d68cbaa847b015ec4c376fda5b2981b4f3e`。按[数量公式](spot_next_open_2026_12_01_recertification.md#样本数量与执行事实)另核十组整日样本，成交、资金不足次数、现金、费用和权益均符合[基准](../../examples/backtest/benches/spot_day.rs)原断言。
+
+两个[单点反例](spot_next_open_2026_12_01_recertification.md#独立摘要与单点反例)分别从未改动的整日轨迹开始。第 262 笔成交费用末位加一得到 `631111c6c4f2146b53e2d9c90c30e213c22e4f088e95e6000434790de3edf954`。仅将账户点 1006 的估值权益末位加一得到 `15ee461d35c548ae92c39cd0f689a08c5778322fb8c71a5612d0e7ec6a8f14a4`，同值收盘点保持原样。
+
+### 完成预算诊断窗口
+
+官方 UTC 15:53 至 16:05 的 12 根独立预热，结束时刻不含在内。第 4、7、10 根成交，累计费用 1.83227293 USDT，期末权益 9997.55379693 USDT。上表是独立推导的轨迹字节和摘要，不能代替本批真实 Worker 的完成正文、原预约、提交与复演证据。
+
+## 2026-12-19 历史批次
+
+以下各节中“本批”均指当时批次，保留当时的构建、规则、计量和运行结果。
+
 原始命令、标准输出、诊断和退出码位于会话 `01a268a2-56a1-7e42-96fa-5884ebc2312c` 的 `w33-binary-2411/`。以下用该目录内的相对路径标识证据。[上一批审计](spot_next_open_2026_12_01_recertification.md)保留为历史对照。运行时只接受当前现货声明和探针。
 
 | 对象 | 退役身份 | 本批身份 |
@@ -47,7 +103,7 @@
 
 整日交易推进 7.410 秒，收尾 10.529 秒，独立复演 10.446 秒。以上是单次基准观测。正文对应基准自己的输入绑定，不能据此认定正式 Worker 的完成字节、带身份的原运行轨迹或 G16 超限样本已获证。
 
-## 跨运行经济轨迹 v1
+## 2026-12-19 跨运行经济轨迹 v1
 
 沿用[事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)和同一组逐柱摘要序列。`r12-trace-values` 从原始开收盘价、模拟六根价格和精确分数独立重算开盘、执行前缀、预留、估值、权益点及终态。先复原全部六项旧轨迹及两处单点反例，再针对同一事件序列替换参数数组的工件摘要。官方输入另换规则指纹，六根探针仍用独立模拟规则。参数指纹和轨迹分别重算，未从 Runtime 输出生成期望。
 
@@ -62,7 +118,7 @@
 
 整日第 262 笔成交手续费末位加一时，摘要为 `78826b87bba22de2edee1568ebe8a25c3845dfc18fb4896182b9418460642d1c`。仅改账户点 1006 的估值权益末位时，摘要为 `2bdfa14459a7acd7a99cb41e2ce9a174cb231f22bef8a4bf7f2402960104f605`。同值收盘点独立保留。初次核算 `r12-trace-independent` 因两个位置共用可变数组导致第二个反例未通过，已保留该次失败。
 
-### 完成预算诊断窗口
+### 2026-12-19 完成预算诊断窗口
 
 按[原窗口](spot_next_open_2026_12_01_recertification.md#完成预算诊断窗口)从 UTC 15:53 取 12 根，单独预热，第 4、7、10 根成交。累计费用 1.83227293，期末权益 9997.55379693。上表轨迹长度不代表完成正文长度。只有真实 Worker 的原身份、窗口、完整候选与独立复演全部匹配才能核销。
 

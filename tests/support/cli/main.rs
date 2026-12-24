@@ -94,7 +94,7 @@ include!("../../issue/test_cli_unknown_option.rs");
 fn expected_unbound_image_error() -> &'static str {
     if cfg!(all(
         target_os = "linux",
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         target_env = "musl"
     )) {
         "RESEARCH_RUNTIME_BUILD_PROOF_UNAVAILABLE"

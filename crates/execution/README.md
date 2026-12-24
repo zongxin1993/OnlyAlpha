@@ -76,7 +76,7 @@ BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT �
 
 [`verify_finite_backtest_result`](src/finite_result.rs) 接收 `WorkingState::finish` 留存的经济正文与 Account checkpoint，以及受信的冻结配置、Kernel 工件指纹、输入指纹和起止纳秒。它校验有序执行输入和原事实关联，核对永续 Broker、MARK、FUNDING 正文与冻结来源绑定。永续订单核对准入时可见的 MARK 和 Margin 前缀，再用生产 Order 命令重建各输入前缀并比对完整终态快照。永续或配置风控规则的作业复用生产操作处理程序检查截至最后一次准入的执行前缀，核对当时的维护状态、资金与风控限制。实际原件凭据在 `WorkingState::check_original_input` 中校验。校验复用 Position、Margin、Settlement 和 StrategyLedger 的所属计算，核对 Account 命令、逐点权益、各 cluster 时间线和对账。`VerifiedFiniteBacktestResult` 通过 `equity_points()` 提供逐 Account 点的执行前缀、账户序号、NAV、高水位和回撤，通过 `closed_cycles()` 提供各 cluster 的平仓周期数。缺失字段、非规范金额或关联不符时返回 `Error`。调用方负责验证行情耗尽、Runtime 和 Strategy 的完成证据与正式发布。
 
-配置 5 的完整验证由 [Runtime 回调复演](../runtime/src/trading/backtest/completion.rs) 按冻结请求和原政策执行。上述 `verify_finite_backtest_result` 无法仅凭经济正文和检查点完成该验证。配置 5 也不支持下述归因和逐笔仓位周期扩展。
+配置 5 通过 [`Components::verify_next_open_result`](src/finite_result.rs) 复核留存的经济正文和检查点。调用方须提供 Run、冻结执行绑定、经济政策、时间窗口和 Broker 已核对的协议日志。准入和应用回执必须与有序执行输入、原事务及 Run 下的载荷摘要相符。完整验证由 [Runtime 回调复演](../runtime/src/trading/backtest/completion.rs) 按冻结请求和原政策执行。配置 5 不支持下述归因和逐笔仓位周期扩展。
 
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 

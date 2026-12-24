@@ -63,7 +63,7 @@ pub fn verify_finite_backtest_result(
     verify_finite_result(
         result,
         account_checkpoint,
-        configuration,
+        Components::new(configuration.clone())?,
         kernel_artifact,
         input_pin,
         initial_ns..=final_ns,
@@ -98,7 +98,7 @@ pub fn verify_finite_backtest_result_with_funding_source<'a>(
     verify_finite_result(
         result,
         account_checkpoint,
-        configuration,
+        Components::new(configuration.clone())?,
         kernel_artifact,
         input_pin,
         window,
@@ -106,10 +106,107 @@ pub fn verify_finite_backtest_result_with_funding_source<'a>(
     )
 }
 
+impl Components {
+    /// 核对配置 5 留存的经济正文与账户检查点。调用方仍须复验场所、行情与策略来源。
+    pub fn verify_next_open_result(
+        result: &Value,
+        account_checkpoint: &Value,
+        run: &Value,
+        frozen: &Value,
+        policy: &Value,
+        window: RangeInclusive<i64>,
+        protocol: &[Value],
+    ) -> Result<VerifiedFiniteBacktestResult, Error> {
+        let input_pin = text(&result["manifest"]["input_pin"])?;
+        let genesis = Self::for_next_open(
+            frozen["configuration"].clone(),
+            run,
+            frozen,
+            input_pin,
+            policy,
+        )?;
+        let checked = verify_finite_result(
+            result,
+            account_checkpoint,
+            genesis,
+            text(&run["kernel_artifact"])?,
+            input_pin,
+            window,
+            None,
+        )?;
+        verify_next_open_protocol(result, run, protocol)?;
+        Ok(checked)
+    }
+}
+
+// Broker 核对了每个整单的原协议顺序。这里把准入、受理和成交的回执
+// 逐条关联到已复核的交易输入，重新计算 Run 绑定下的原始载荷摘要。
+fn verify_next_open_protocol(result: &Value, run: &Value, protocol: &[Value]) -> Result<(), Error> {
+    let invalid = || err("RESULT_NEXT_OPEN_PROTOCOL");
+    let binding = hash(run);
+    let configuration = text(&run["configuration"])?;
+    let mut applied = array(&result["facts"])?.iter().filter(|fact| {
+        matches!(
+            fact["input"]["op"].as_str(),
+            Some("ADMIT" | "ACCEPT" | "FILL")
+        )
+    });
+    let groups = protocol.chunks_exact(7);
+    let orders = array(&result["orders"])?;
+    if groups.len() != orders.len() || !groups.remainder().is_empty() {
+        return Err(invalid());
+    }
+    for (records, order) in groups.zip(orders) {
+        let intent = &records[0]["event"]["intent"];
+        let mut check = |op: &str, receipt: &Value| {
+            let fact = applied.next().ok_or_else(invalid)?;
+            let input = &fact["input"];
+            let digest = text(&fact["transaction"])?
+                .strip_prefix("ETX-")
+                .ok_or_else(invalid)?;
+            let payload = crate::working::finite_input_fingerprint(
+                Some(&binding),
+                configuration,
+                uint(&fact["sequence"])?,
+                digest,
+            );
+            if input["op"] != op
+                || receipt["transaction"] != fact["transaction"]
+                || receipt["payload_hash"] != payload
+            {
+                return Err(invalid());
+            }
+            Ok(input)
+        };
+        let admission = check("ADMIT", intent)?;
+        let command = &intent["command"];
+        if command["order"] != admission["payload"]["order"]
+            || command["request"] != admission["payload"]["request"]
+            || command["client"] != order["snapshot"]["client_order_id"]["value"]
+            || records[0]["event"]["admitted_at"] != admission["time"]
+        {
+            return Err(invalid());
+        }
+        for (i, op) in ["ACCEPT", "FILL"].into_iter().enumerate() {
+            let receipt = &records[5 + i]["event"]["receipt"];
+            let input = check(op, receipt)?;
+            if receipt["status"] != "APPLIED"
+                || records[3 + i]["event"]["facts"][0] != input["broker_record"]
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    if applied.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn verify_finite_result(
     result: &Value,
     account_checkpoint: &Value,
-    configuration: &Value,
+    mut genesis: Components,
     kernel_artifact: &str,
     input_pin: &str,
     window: RangeInclusive<i64>,
@@ -142,9 +239,9 @@ fn verify_finite_result(
             "diagnostics",
         ],
     )?;
-    let mut genesis = Components::new(configuration.clone())?;
-    if configuration["runtime_kind"] != "BACKTEST"
-        || result["scope"] != *configuration
+    let configuration = &result["scope"];
+    if configuration != genesis.configuration()
+        || configuration["runtime_kind"] != "BACKTEST"
         || result["semantic_version"] != "BACKTEST_RESULT@1"
         || result["completion_scope"] != "EXECUTION_TRANSCRIPT"
         || result["diagnostics"] != json!([])
@@ -534,7 +631,7 @@ fn verify_finite_result(
     if replay_admissions
         && let Some(last_admit) = inputs.iter().rposition(|input| input["op"] == "ADMIT")
     {
-        let mut prefix = Components::new(configuration.clone())?;
+        let mut prefix = genesis.transcript_genesis()?;
         for input in &inputs[..=last_admit] {
             prefix.apply_operation(input)?;
         }

@@ -29,7 +29,9 @@ async fn register_type(api: &AdmissionOperator, type_id: &str) -> String {
 
 async fn publish(api: &AdmissionOperator, id: &str, previous: &Value, timeout: u64) -> Value {
     let reference = parse_record(
-        include_bytes!("../../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json"),
+        include_bytes!(
+            "../../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json"
+        ),
         16_384,
     )
     .unwrap();
@@ -37,7 +39,7 @@ async fn publish(api: &AdmissionOperator, id: &str, previous: &Value, timeout: u
     let request = json!({"command_id":super::unique_command().as_str(),"integration_id":id,"expected_revision":previous,
         "configuration":{"schema_version":1,"environment":"GLOBAL","timeout_ns":timeout,"day_start_ms":DAY,
             "member_sha256":pins["csv_sha256"],"objects":{"archive":pins["zip_sha256"],
-            "checksum":pins["checksum_sha256"],"exchange_info":"1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b"}}});
+            "checksum":pins["checksum_sha256"],"exchange_info":"b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918"}}});
     let publication = api.dispatch("publish_data_source", &request).await.unwrap();
     assert_eq!(
         api.dispatch("publish_data_source", &request).await.unwrap(),
@@ -58,6 +60,7 @@ pub(super) async fn import_research_sample() -> Value {
 }
 
 async fn import_window(start_ms: i64, end_ms: i64, wrong: Option<&str>) -> Result<Value, Value> {
+    crate::postgres_fixture::check_test_databases().expect("测试登录未隔离");
     let api = AdmissionOperator::from_env().unwrap();
     let id = register_type(&api, "binance.spot.market_data").await;
     let published = publish(&api, &id, &Value::Null, 1_000_000_000).await;
@@ -89,6 +92,7 @@ fn sample_input(source: &Value) -> DatasetInput<'_> {
 }
 
 async fn queries_and_observes_original_http_history() -> Value {
+    crate::postgres_fixture::check_test_databases().expect("测试登录未隔离");
     let api = AdmissionOperator::from_env().unwrap();
     let id = register_type(&api, "binance.spot.history").await;
     let published = publish(&api, &id, &Value::Null, 2_000_000_000).await;
@@ -210,6 +214,7 @@ pub(super) async fn seals_and_recovers_official_input() {
 }
 
 pub(super) async fn rejects_inexact_source_or_content() {
+    crate::postgres_fixture::check_test_databases().expect("测试登录未隔离");
     if fault::observe_child().await {
         return;
     }

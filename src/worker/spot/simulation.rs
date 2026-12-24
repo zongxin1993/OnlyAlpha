@@ -82,6 +82,24 @@ pub(super) fn simulated_run(
     target: &str,
     notional: Value,
 ) -> Result<(Run, SpotPolicy)> {
+    simulated_prices(
+        bytes,
+        image_sha,
+        work_id,
+        target,
+        notional,
+        ["100.00", "100.00", "103.00", "100.00", "100.00", "100.00"],
+    )
+}
+
+pub(super) fn simulated_prices(
+    bytes: &[u8],
+    image_sha: &str,
+    work_id: &str,
+    target: &str,
+    notional: Value,
+    prices: [&str; 6],
+) -> Result<(Run, SpotPolicy)> {
     let market = market(bytes, notional)?;
     let bar_type = checked(OnlyBarType::new(OnlyBarTypeInput {
         instrument_id: market.instrument().specification().instrument_id().clone(),
@@ -89,7 +107,7 @@ pub(super) fn simulated_run(
     }))?;
     let clock = |i: i64| OnlyTimestamp::from_unix_nanos((START + i * BAR).into());
     let mut bars = Vec::new();
-    for (i, price) in (0..).zip(["100.00", "100.00", "103.00", "100.00", "100.00", "100.00"]) {
+    for (i, price) in (0..).zip(prices) {
         let price = checked(OnlyPrice::new(checked(price.parse())?, 2))?;
         let bar_start = checked(clock(i).to_datetime_exact())?;
         let bar_end = checked(clock(i + 1).to_datetime_exact())?;

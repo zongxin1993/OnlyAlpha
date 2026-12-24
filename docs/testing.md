@@ -162,7 +162,7 @@ CI 调度和各项结果的适用范围见[集成与阶段验收](#集成与阶�
 资源监控与故障注入专项当前仅做离线核对。就绪、38 项停派和 7 项短编译各需独立的单次实测授权。计划批准、历史授权、离线对照和其他批次结果均不能代替。预检即计次，不能串联、补跑、重启或自动调额。短任务预算不适用于正式构建、Worker、整日回测或故障接管。
 
 - 元数据检查使用固定的 Cargo 命令。工作区归属、依赖方向、组件和冻结源码核对通过后，标准输出保留 JSON 原文，诊断写入标准错误。
-- `python3.12 scripts/issue_tests.py --area spot-dependencies --linux` 要求宿主 Python 3.11 以上的 `tomllib`。按锁文件核对本地包、索引和归档，只读挂载本次筛选的缓存，不带入 Cargo 登录或配置。在固定 Linux ARM64 工具链上用 `cargo tree --locked --offline` 解析回测示例，逐项查验来源和版本，并比对完整输出摘要。工具链或依赖变化后须复核原文差异。依赖解析不证明编译、WASM 工具齐备或回测通过。
+- `python3.12 scripts/issue_tests.py --area spot-dependencies --linux` 要求宿主 Python 3.11 以上的 `tomllib`。按锁文件核对本地包、索引和归档，只读挂载本次筛选的缓存，不带入 Cargo 登录或配置。在已核验的目标工具链上用 `cargo tree --locked --offline` 解析回测示例，逐项查验来源和版本，并比对完整输出摘要。工具链或依赖变化后须复核原文差异。依赖解析不证明编译、WASM 工具齐备或回测通过。
 - `claim-schedule` 只用标准库和实际调度模块构建[调度专项](../tests/support/storage/claim_schedule.rs)，按全名核对发现清单，串行执行两例。检查首次认领后两个槽的续租顺序、普通控制位置和超期停派。独立调度结果不能抵扣真实认领或退出验收。
 
 #### Worker 专项登记
@@ -324,7 +324,7 @@ python3 scripts/unit_tests.py --trading-golden all
 
 Rust 库的 Cargo 集成目标属于功能测试，由[库测试入口](#库测试)统一调度。性能基准归所属库的 `benches/`。各插件自身的测试按[插件验证](plugin_testing.md)运行。Backend 一期第 2 步的回测输入综合验收只调用 Binance 数据插件的 `backtest-input-evidence` 集成目标。
 
-一期 Backend 功能测试放在根 `tests/`。按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 选择目标。正式功能命令均须加 `--linux`，以下其余场景仅列选择参数时同样适用。局部快测只核对显式选择的可移植用例，不抵扣正式工件、身份和进程监督检查。运行成品无需工具链或 Docker。若入口、工件或角色缺失，停在该步骤，不回退或计作通过。
+一期 Backend 功能测试放在根 `tests/`。按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 选择目标。依据用例需要的数据库、进程和工件能力选择目标。下文带 `--linux` 的命令使用现有 Linux 适配器。支持直接在本机执行的场景见各节。局部快测只核对显式选择的可移植用例，不抵扣正式工件、身份和进程监督检查。运行成品无需工具链或 Docker。若入口、工件或角色缺失，停在该步骤，不回退或计作通过。
 
 ```bash
 python3 scripts/issue_tests.py --area cli --linux
@@ -336,7 +336,7 @@ python3 scripts/issue_tests.py --area cli --linux
 
 冻结月度现货样本、市场规则和实际 WASM 组件的重复回放使用 `python3 scripts/issue_tests.py --area backtest-example`。按[示例回放说明](../examples/backtest/README.md#离线回放专项)提供原件与独立摘要。缺输入、目标不符或结果不一致均失败。月度示例不能代替目标日综合验收。
 
-将 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指向 `2026-12-01 UTC` 币安 BTCUSDT 取证目录。在 `spot/`、`contract/`、`mark/`、`index/` 中分别准备 `official-zip.body`、`official-checksum.body`、`original.csv`，并保留两份响应的 `.capture.json` 与 `.headers`。在 `funding/` 准备 `www-funding-rate`、`funding-paged-1` 至 `funding-paged-3`、`funding-after-right` 和 `funding-exact-slot` 的 `.body` 与 `.json` 原件。合计 40 件。由宿主用标准库独立核对 ZIP 成员和 CSV。Linux 测试程序直接校验唯一成员、长度、CRC 与原件摘要，现货不带扩展，三类 USD-M 归档再核对 Unix 时间和属主扩展。每次重新采集须独立复核来源、响应头、正文和回执。HTTP 回执变化不授权变更行情、资金费或经济预期。
+将 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指向 `2026-12-01 UTC` 币安 BTCUSDT 取证目录。在 `spot/`、`contract/`、`mark/`、`index/` 中分别准备 `official-zip.body`、`official-checksum.body`、`original.csv`，并保留两份响应的 `.capture.json` 与 `.headers`。在 `funding/` 准备 `www-funding-rate`、`funding-paged-1` 至 `funding-paged-3`、`funding-after-right` 和 `funding-exact-slot` 的 `.body` 与 `.json` 原件。合计 40 件。这是回测输入综合验收的要求。Worker 调度的官方序列测试仅挂载已核对的现货 CSV，存储业务组通过原数据源安装与正式采集链取得输入，不接收整套取证目录。由宿主用标准库独立核对 ZIP 成员和 CSV。Linux 测试程序直接校验唯一成员、长度、CRC 与原件摘要，现货不带扩展，三类 USD-M 归档再核对 Unix 时间和属主扩展。每次重新采集须独立复核来源、响应头、正文和回执。HTTP 回执变化不授权变更行情、资金费或经济预期。
 
 整日正例通过 Runtime 的生产入口执行币安 BTCUSDT 现货和 USD-M 两市场，每类官方归档消费 1,440 个连续分钟槽。普通闭合数据在模型收盘时点可见，最后一根在次日零点交付并归入当天。按原始毫秒及同记录 MARK 核对资金费，报告匹配冻结模拟参数和独立数值预期。08:00 和 16:00 的原金样、同刻顺序、晚到修订和冷读恢复另用受控样本验证。缺必需用例、忽略、零执行、缺原件或断言失败均以非零退出。
 
@@ -350,13 +350,22 @@ python3 scripts/issue_tests.py --area cli --linux
 
 无库验证离线运行，限定本例只读输入，不接开发库或配对。
 
+### 本机隔离库配置和发布观察
+
+[通用配置模板](../.env.example)展示可设置的数据库字段。测试入口按[部署说明](deployment.md#本机角色与工件交接)读取环境变量和私有 `.env`。本节两条命令未指定 `ONLYALPHA_ENV_FILE` 时可使用仓库根目录的 `.env`。只提供环境变量时无需创建文件。两种来源按字段合并，环境变量优先，空值不回退。测试只投递下表 13 项，管理和签发登录不得进入通用配置。涉及摄取、反例或签发的专项使用独立授权。
+
+测试要求 PostgreSQL 与 ClickHouse 的库名都以 `_test` 结尾。请在已授权的隔离环境中同时指定库名、对应 DSN、语义库标识和登录。普通业务库配置会在连接前被拒绝。不要把业务库改名后用作测试库。
+
+- `python3 scripts/issue_tests.py --preflight --case configured_isolated_databases_pass_backend_preflight` 在本机核实两库回环端点、迁移、命名空间和角色。此命令只执行一个正例。
+- `python3 scripts/issue_tests.py --area storage-publication` 先执行同一正例，再只向发布观察用例交付上述 PostgreSQL 的五项配置。用独立读者和控制连接核对研究、回测的缺证与锁忙，验证越权、孤立正文、孤立清单以及无原尝试时的收尾均不能成功。所有写探针均在回滚事务内执行。此项不能证明真实 Worker 成功发布、提交回执丢失后的收敛或已发布结果的冷读。
+
 ### 完整数据库预检
 
 两个不可达反例分别绑定 `127.0.0.1:0`，持有系统分配的非零端口直至各自的子进程退出，排除 25433 和 28133。子进程从空环境装配，故障侧只使用固定占位配置，另一侧保留原登录和并发核验。临时监听不响应、不读取认证正文。受控环境下由独立观察者核实本例子进程确实连入、无额外连接、驱动按原时限失败及监听关闭。必须同时核对预期连接错误和故障来源。沙箱拒绝、立即拒连和配置错误不能替代不可达证据。任一侧失败可能提前结束另一侧核验，两库均成功须另看完整预检中的正例。
 
 独立开发库预检只在获准的[本机环境](deployment.md#本机角色与工件交接)使用既有的两库回环端点，执行完整的具名预检清单。配置目录权限为 `0700`，原件权限为 `0400`。先核对服务、监听范围和测试程序，再读取本批配置。局部结果不抵扣正式验收。
 
-`python3 scripts/issue_tests.py --preflight --linux` 通过 Backend 存储入口只读核验隔离 PostgreSQL 和 ClickHouse。独立预检及业务组各自在投递凭据前核实本用途的启动绑定。只有独立预检角色链核准时可单独运行 19 项，不能沿用其结果放行其他组。在独立输出目录或互斥保护下，CLI、预检和 Linux  存储目标各按当前源码和构建配置执行一次锁定构建，从 Cargo 消息核对唯一目标，再直接用同一文件发现用例、检查忽略列表并执行。目标路径、设备号、文件号、变更时间、摘要、构建参数或源码变化即停止。预检必须恰好发现 19 项，任何漏项、额外项或忽略均失败。仅发现或运行无凭据反例不能证明数据库通过预检。
+`python3 scripts/issue_tests.py --preflight` 在本机读取受保护的 `~/.config/onlyalpha/dev-33/current/preflight.env`，使用下表全部字段和下文反例夹具。指定 `--linux` 时通过对应目标适配器执行。两种方式均通过 Backend 存储入口只读核验隔离 PostgreSQL 和 ClickHouse，不从根目录 `.env` 补齐缺失配置。独立预检及业务组各自在投递凭据前核实本用途的启动绑定。只有独立预检角色链核准时可单独运行 19 项，不能沿用其结果放行其他组。在独立输出目录或互斥保护下，CLI、预检和 存储目标各按当前源码和构建配置执行一次锁定构建，从 Cargo 消息核对唯一目标，再直接用同一文件发现用例、检查忽略列表并执行。目标路径、设备号、文件号、变更时间、摘要、构建参数或源码变化即停止。预检必须恰好发现 19 项，任何漏项、额外项或忽略均失败。仅发现或运行无凭据反例不能证明数据库通过预检。
 
 Guard、构建与发现进程不接收任何库登录。只允许已独立核准的受限预检角色在发现完成后取得当批以下配置与本节列出的拒绝夹具。预检不需要摄取用户、摄取密码、迁移或签发配置。每个反例以空环境启动，只传下表中本例所需配置，按原测试覆盖个别字段。故意缺配置的用例仍使用空环境，受控单线程通过显式参数保持。若[角色隔离](deployment.md#本机角色与工件交接)尚未核准，预检在数据库登录前返回非零，业务组在读取配对前停止。不得把多组登录导入父进程后启动验证。
 
@@ -364,8 +373,8 @@ Guard、构建与发现进程不接收任何库登录。只允许已独立核准
 | --- | --- |
 | `ONLYALPHA_POSTGRES_DSN` | Node 的普通登录连接 |
 | `ONLYALPHA_POSTGRES_BUILDER_DSN`、`ONLYALPHA_POSTGRES_READER_DSN` | 独立构建与结果读取的普通登录连接 |
-| `ONLYALPHA_POSTGRES_TEST_DATABASE`、`ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID` | 独立固定的期望测试库名和语义命名空间。库名必须以 `_test` 结尾 |
-| `ONLYALPHA_CLICKHOUSE_URL`、`ONLYALPHA_CLICKHOUSE_TEST_DATABASE` | 实际连接地址及独立固定的隔离数据库名 |
+| `ONLYALPHA_POSTGRES_DATABASE`、`ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID` | 独立固定的期望测试库名和语义命名空间。库名必须以 `_test` 结尾 |
+| `ONLYALPHA_CLICKHOUSE_URL`、`ONLYALPHA_CLICKHOUSE_DATABASE` | 实际连接地址及独立固定的隔离数据库名 |
 | `ONLYALPHA_CLICKHOUSE_USER`、`ONLYALPHA_CLICKHOUSE_PASSWORD` | 获准的行情只读登录 |
 | `ONLYALPHA_CLICKHOUSE_ROLES`、`ONLYALPHA_CLICKHOUSE_STORAGE_POLICY` | 预期启用角色及存储策略。角色名以逗号分隔，空字符串用于无启用角色 |
 | `ONLYALPHA_CLICKHOUSE_POLICY_READER_USER`、`ONLYALPHA_CLICKHOUSE_POLICY_READER_PASSWORD` | 独立的预检身份，仅直接授予本测试库 `SHOW ROW POLICIES ON <测试库>.*` |
@@ -646,7 +655,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 接管组须预先经原部署入口启用 V2，使用独立的原件、签发身份和已封存行情。每轮接管先核对原队列与单写锁，原命令经 `research operator` 受理，关闭该控制会话后启动 `OnlyAlpha worker`。场景覆盖排队取消、认领和发布提交前后断线、原映像排空、过期接管、三次上限和独立冷读。需要等待租约的用例按 PostgreSQL 返回的截止时间等待，再查数据库确认。两轮使用不同命令与 Run，任一组缺证或用例失败均以非零退出。仅在已授权的隔离环境运行，不能用常规开发库补齐。
 
-3.2 的数据源部署配置由 `ONLYALPHA_SOURCE_INSTALLATIONS` 指定。Binance 数据源的冻结配置钉住官方日档 ZIP、checksum、归档成员及验收用 exchangeInfo。样本为 2026-12-01 UTC 的 BTCUSDT 现货 1 分钟数据，exchangeInfo 原件 SHA-256 为 `1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b`。本地文件插件另有独立的安装目录、文件清单和配置修订。两路取数均通过正式 API 接收请求，由插件校验格式并返回标准 Bar。Backend 通过原 Intent、Attempt、WAL、ClickHouse 及 PostgreSQL 目录封存。宿主使用配对的 `ONLYALPHA_SEMANTIC_STORE_ROOT`、`ONLYALPHA_OPERATOR_SUBJECT_ID` 及获准的 ClickHouse 导入身份。查询入口与文件入口见 `OnlyAlpha market-source --help`。
+3.2 的数据源部署配置由 `ONLYALPHA_SOURCE_INSTALLATIONS` 指定。Binance 数据源的冻结配置钉住官方日档 ZIP、checksum、归档成员及验收用 exchangeInfo。样本为 2026-12-01 UTC 的 BTCUSDT 现货 1 分钟数据，exchangeInfo 原件 SHA-256 为 `b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918`。本地文件插件另有独立的安装目录、文件清单和配置修订。两路取数均通过正式 API 接收请求，由插件校验格式并返回标准 Bar。Backend 通过原 Intent、Attempt、WAL、ClickHouse 及 PostgreSQL 目录封存。宿主使用配对的 `ONLYALPHA_SEMANTIC_STORE_ROOT`、`ONLYALPHA_OPERATOR_SUBJECT_ID` 及获准的 ClickHouse 导入身份。查询入口与文件入口见 `OnlyAlpha market-source --help`。
 
 录制行情通过 Backend 的来源目录选择具体修订，按原 Segment 及物理证明从 ClickHouse 实读。独立观察在供应商或原导入文件离线时仍可查原准备。本机 `storage_admission_observes_exact_backtest_v2_preparation` 场景使用 `ONLYALPHA_BACKTEST_PREPARATION_FIXTURE` 指定的只读样本，包含经正式部署签发的 A/B 发布清单和已封存的来源选择。场景经正式入口创建策略和准备、重开原命令并校验样本，R1 的物理故障仅作用于其精确 Segment。整日取 1,440 根闭合 Bar，按收盘时点可见。3.2 的验收记录原预约与规则校验，3.3 验证原预约确认、实际执行和经济结果重算。3.4 再对照正式发布和低权限冷读。候选未发布时不能计作正式 Run 统计。实库接管按需另行验证，单独记录结果。
 

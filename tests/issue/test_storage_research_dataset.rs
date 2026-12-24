@@ -1,5 +1,6 @@
 #[tokio::test]
 async fn spot_configuration_revisions_preserve_official_minutes() {
+    crate::postgres_fixture::check_test_databases().expect("测试登录未隔离");
     let mut api = AdmissionOperator::from_env().unwrap();
     let id = register_type(&api, "binance.spot.market_data").await;
     let mut previous = Value::Null;

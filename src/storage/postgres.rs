@@ -171,7 +171,7 @@ fn isolated_config(dsn: &str, database: &str) -> Result<Config, PreflightError> 
     let mut config: Config = dsn
         .parse()
         .map_err(|_| PreflightError::PostgresConnection)?;
-    if !database.ends_with("_test")
+    if !super::postgres_database(database)
         || config.get_dbname() != Some(database)
         || config.get_user().is_none_or(str::is_empty)
     {

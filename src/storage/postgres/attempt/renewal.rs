@@ -113,6 +113,15 @@ impl Identity<'_> {
         )
     }
 
+    pub(super) fn finish_sql(&self) -> String {
+        let (table, _) = tables(self.kind);
+        let ownership = self.ownership();
+        format!(
+            "{CLOCK} UPDATE public.{table}_attempt a SET state='SUCCEEDED',finished_at=t.at
+            FROM t WHERE {ownership} RETURNING a.finished_at"
+        )
+    }
+
     // 单独取时，避免把锁前求值的时间传入锁后的判断。实际 UPDATE 还会重新取时。
     pub(super) async fn eligibility(
         &self,

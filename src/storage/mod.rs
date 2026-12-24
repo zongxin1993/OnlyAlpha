@@ -1,6 +1,7 @@
 //! Backend storage connections and read-only environment checks.
 
 mod clickhouse;
+mod config;
 mod migrations;
 mod postgres;
 pub(crate) mod protected_files;
@@ -44,12 +45,10 @@ impl PostgresSettings {
     }
 
     pub(crate) fn from_env() -> Result<Self, PreflightError> {
-        Self::read(&|name| std::env::var(name).ok())
+        Self::read(&config::from_env()?)
     }
 
     fn read(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self, PreflightError> {
-        crate::runtime_generation::require_business_view()
-            .map_err(|_| PreflightError::PostgresPermissions)?;
         let required = required_setting(lookup);
         let dsn = required("ONLYALPHA_POSTGRES_DSN")?;
         let builder_dsn = required("ONLYALPHA_POSTGRES_BUILDER_DSN")?;
@@ -69,10 +68,10 @@ impl PostgresSettings {
     ) -> Result<(String, String, String), PreflightError> {
         let required = required_setting(lookup);
         let reader_dsn = required("ONLYALPHA_POSTGRES_READER_DSN")?;
-        let database = required("ONLYALPHA_POSTGRES_TEST_DATABASE")?;
-        if database.trim() != database || database == "_test" || !database.ends_with("_test") {
+        let database = required("ONLYALPHA_POSTGRES_DATABASE")?;
+        if !postgres_database(&database) {
             return Err(PreflightError::InvalidSetting(
-                "ONLYALPHA_POSTGRES_TEST_DATABASE",
+                "ONLYALPHA_POSTGRES_DATABASE",
             ));
         }
         let semantic_store = required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID")?;
@@ -94,6 +93,7 @@ pub(crate) struct ClickHouseSettings {
     storage_policy: String,
     policy_reader_user: String,
     policy_reader_password: String,
+    ingest: Option<(String, String)>,
 }
 
 struct Settings {
@@ -125,13 +125,13 @@ impl fmt::Display for PreflightError {
             Self::InvalidSetting(key) => write!(f, "预检配置无效 {key}"),
             Self::PostgresConnection => f.write_str("PostgreSQL 连接不可用或传输方式不受支持"),
             Self::PostgresIdentity => {
-                f.write_str("PostgreSQL 测试库、登录身份或语义命名空间不匹配")
+                f.write_str("PostgreSQL 数据库、登录身份或语义命名空间不匹配")
             }
             Self::PostgresPermissions => f.write_str("PostgreSQL 登录角色或有效权限不匹配"),
             Self::PostgresSchema => f.write_str("PostgreSQL 现行存储结构未通过核验"),
             Self::PostgresMigrations => f.write_str("PostgreSQL 迁移账本缺失、无法读取或不匹配"),
             Self::ClickHouseConnection => f.write_str("ClickHouse 连接不可用或请求超时"),
-            Self::ClickHouseIdentity => f.write_str("ClickHouse 测试命名空间、用户或角色不匹配"),
+            Self::ClickHouseIdentity => f.write_str("ClickHouse 命名空间、用户或角色不匹配"),
             Self::ClickHousePermissions => f.write_str("ClickHouse 有效权限不匹配"),
             Self::ClickHouseRowPolicy => f.write_str("ClickHouse 正式存储范围存在行策略"),
             Self::ClickHouseSchema => f.write_str("ClickHouse 行情表结构未通过核验"),
@@ -144,7 +144,7 @@ impl std::error::Error for PreflightError {}
 
 /// Check the configured isolation, authority and migration state over read-only connections.
 pub async fn preflight() -> Result<(), PreflightError> {
-    let settings = Settings::read(|name| std::env::var(name).ok())?;
+    let settings = Settings::read(config::from_env()?)?;
     let limit = Duration::from_secs(30);
     let postgres = async {
         tokio::time::timeout(limit, postgres::verify(&settings.postgres))
@@ -171,21 +171,21 @@ impl Settings {
 
 impl ClickHouseSettings {
     pub(crate) fn from_env() -> Result<Self, PreflightError> {
-        Self::read(&|name| std::env::var(name).ok())
+        Self::read(&config::from_env()?)
     }
 
     fn read(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self, PreflightError> {
         let required = required_setting(lookup);
 
         let url = clickhouse_url(&required("ONLYALPHA_CLICKHOUSE_URL")?)?;
-        let database = required("ONLYALPHA_CLICKHOUSE_TEST_DATABASE")?;
+        let database = required("ONLYALPHA_CLICKHOUSE_DATABASE")?;
         if !identifier(&database)
             || ["default", "system", "information_schema"]
                 .iter()
                 .any(|name| database.eq_ignore_ascii_case(name))
         {
             return Err(PreflightError::InvalidSetting(
-                "ONLYALPHA_CLICKHOUSE_TEST_DATABASE",
+                "ONLYALPHA_CLICKHOUSE_DATABASE",
             ));
         }
         let user = required("ONLYALPHA_CLICKHOUSE_USER")?;
@@ -215,6 +215,9 @@ impl ClickHouseSettings {
             storage_policy,
             policy_reader_user,
             policy_reader_password,
+            // 与已验证的端点共用同一次读取，发布时不能改用另一份文件中的登录。
+            ingest: lookup("ONLYALPHA_CLICKHOUSE_INGEST_USER")
+                .zip(lookup("ONLYALPHA_CLICKHOUSE_INGEST_PASSWORD")),
         })
     }
 }
@@ -253,6 +256,14 @@ fn clickhouse_url(value: &str) -> Result<Url, PreflightError> {
         }
         _ => Err(invalid),
     }
+}
+
+fn postgres_database(value: &str) -> bool {
+    identifier(value)
+        && value.len() <= 63
+        && !["postgres", "template0", "template1", "_test"]
+            .iter()
+            .any(|name| value.eq_ignore_ascii_case(name))
 }
 
 fn identifier(value: &str) -> bool {

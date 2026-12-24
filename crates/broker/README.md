@@ -26,6 +26,8 @@
 
 有限现货的完成轨迹同时绑定原 Broker 协议日志头与应用顺序。`protocol_head()` 和 `market_bar_count()` 可供 Runtime 核对恢复后的协议日志与冻结 Bar 全数，`drain_at_ns()` 提供原场所终止时点。 [原轨迹读取](src/source_recovery.rs)
 
+下一开盘整笔成交的 [`verify_next_open_source`](src/source_recovery.rs) 接收 V3 轨迹、冻结的场所绑定摘要、协议汇总和原日志。它核对步骤前驱、开盘、派发、回报的产生和发布、终止时钟与协议链，拒绝多余的应用顺序或不匹配的原件。收盘步只留存原柱摘要，可核对引用与前后链接。完整复算该步仍需提供冻结 Bar。
+
 economic_through_ns 是有符号经济时间的封闭前缀，与本次已观察的最大事件时间分开。查询可以同时携带较新的已知事实，不能因此声称同刻不会再有事实；旧缺字段 Discovery 编码保持。RuntimeReader::order_view 的 CANCEL 读回仍返回原 SUBMIT 的 OrderView；ready_intent 对取消命令的完整 pending 请求、reason、metadata 和派发资格校验不因只读查询而放宽。
 
 [`Broker::observed`](src/protocol.rs) 按事实身份查回 Journal 中首次观察的原文、序号、哈希和同一订单先前派发的 `SUBMIT` 命令。首次观察早于派发时，事后派发或重复回报都不能补成有效关联。原观察缺失返回 `BROKER_ORIGINAL_OBSERVATION_MISSING`，缺少先行派发返回 `BROKER_ORIGINAL_DISPATCH_MISSING`，事实冲突返回 `BROKER_FACT_CONFLICT`。同一订单出现第二次 `SUBMIT` 派发时拒绝建立歧义关联。恢复时从原 Journal 重建索引，单独解码 `Fact` 无法证明派发和观察顺序。

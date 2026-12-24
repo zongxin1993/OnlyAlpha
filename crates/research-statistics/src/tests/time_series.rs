@@ -272,12 +272,13 @@ fn short_constant_and_underblocked_samples_do_not_manufacture_uncertainty() {
 
 #[test]
 fn no_replacement_for_degenerate_draws_and_no_zero_width_for_constant_ranks() {
+    let p = plan(41);
     let mut rows = observations(41);
     for (i, row) in rows.iter_mut().enumerate() {
         row.feature = Some(if i == 39 { "1" } else { "0" }.to_owned());
         row.target = Some((i * i).to_string());
     }
-    let report = evaluate(&plan(41), &rows).unwrap();
+    let report = evaluate(&p, &rows).unwrap();
     assert_eq!(
         report.pearson().interval,
         Interval::DegenerateReplicates(151)
@@ -286,12 +287,31 @@ fn no_replacement_for_degenerate_draws_and_no_zero_width_for_constant_ranks() {
         report.spearman().interval,
         Interval::DegenerateReplicates(151)
     );
+    let record = report.to_record();
+    p.verify_segment(&rows, &record).unwrap();
+    for metric in ["pearson", "spearman"] {
+        for interval in [
+            json!({"status":"DEGENERATE_REPLICATES","undefined_replicates":150}),
+            json!({"status":"DEGENERATE_DISTRIBUTION"}),
+            json!({"status":"AVAILABLE","lower":"0","upper":"1"}),
+        ] {
+            let mut corrupted = record.clone();
+            corrupted[metric]["interval"] = interval;
+            assert_eq!(
+                p.verify_segment(&rows, &corrupted),
+                Err(error("RESEARCH_TIME_SERIES_RESULT_MISMATCH")),
+                "{metric} {:?}",
+                corrupted[metric]["interval"]
+            );
+        }
+    }
     for (i, row) in rows.iter_mut().enumerate() {
         row.feature = Some(i.to_string());
     }
-    let report = evaluate(&plan(41), &rows).unwrap();
+    let report = evaluate(&p, &rows).unwrap();
     assert!(matches!(report.pearson().interval, Interval::Bounds { .. }));
     assert_eq!(report.spearman().interval, Interval::DegenerateDistribution);
+    p.verify_segment(&rows, &report.to_record()).unwrap();
 }
 
 #[test]

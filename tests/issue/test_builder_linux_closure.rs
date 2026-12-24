@@ -1,11 +1,11 @@
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_builder_requires_independent_closure_and_compiler_originals() {
-    use manifest::{LINUX_IMAGE, LINUX_TARGET, current_elf};
-    let original = linux_fields();
+    use manifest::{ARM64, current_elf};
+    let original = linux_fields(ARM64, ARM64_RUSTC);
     let approved = hash(original.as_bytes());
     let check = |bytes: &[u8], compiler: &[u8], approval: Option<&str>| {
-        current_elf(LINUX_TARGET, LINUX_IMAGE, compiler, bytes, approval)
+        current_elf(ARM64.target, ARM64.image, compiler, bytes, approval)
     };
     let raw = original.as_bytes();
     let invalid = Err(Error::UnprovenBuild);
@@ -66,17 +66,17 @@ fn linux_builder_requires_independent_closure_and_compiler_originals() {
             invalid
         );
     }
-    assert_eq!(check(raw, LINUX_RUSTC, None), invalid);
-    assert_eq!(check(raw, LINUX_RUSTC, Some(&approved)), Ok(()));
+    assert_eq!(check(raw, ARM64_RUSTC, None), invalid);
+    assert_eq!(check(raw, ARM64_RUSTC, Some(&approved)), Ok(()));
     let changed = format!("{original}diagnostic_scope=other\n");
     assert_eq!(
-        check(changed.as_bytes(), LINUX_RUSTC, Some(&approved)),
+        check(changed.as_bytes(), ARM64_RUSTC, Some(&approved)),
         invalid
     );
-    let mut compiler = LINUX_RUSTC.to_vec();
+    let mut compiler = ARM64_RUSTC.to_vec();
     compiler.pop();
     for other in [COMPILER.as_bytes(), compiler.as_slice(), b""] {
-        let altered = original.replace(&hash(LINUX_RUSTC), &hash(other));
+        let altered = original.replace(&hash(ARM64_RUSTC), &hash(other));
         assert_eq!(
             check(altered.as_bytes(), other, Some(&hash(altered.as_bytes()))),
             invalid

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 from .offline import reject
+from support import _backend_checks as checks
 
 from support._backend_checks import (
     new_connection, parse_pair_fields, preflight_payload, require_isolated_role,
@@ -9,6 +12,15 @@ from support._backend_checks import (
 
 
 def check_preflight_pair_isolation():
+    for platform, listener in (("linux", "LISTEN 0 4096 127.0.0.1:25433 0.0.0.0:*\n"),
+                               ("darwin", "p123\nf20\nn127.0.0.1:25433\n")):
+        with patch("sys.platform", platform), patch.object(checks, "inspect_output") as inspect:
+            inspect.return_value = listener
+            checks.verify_database_listener(25433)
+            for rows in ("", listener * 2, listener.replace("127.0.0.1", "0.0.0.0"),
+                         listener.replace("127.0.0.1", "[::]"), listener.replace("25433", "25434")):
+                inspect.return_value = rows
+                reject("回环", checks.verify_database_listener, 25433)
     reject("重复", parse_pair_fields, "ONLYALPHA_X=1\nONLYALPHA_X=2\n")
     reject("重复", parse_pair_fields, "PATH=/tmp\n")
     reject("越权", preflight_payload, {"ONLYALPHA_DEPLOYMENT_ISSUER_FILE": "wrong"})

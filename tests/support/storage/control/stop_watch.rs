@@ -453,7 +453,10 @@ mod tree {
     }
 
     const SOURCE: &str = "/source/stop_watch.rs";
+    #[cfg(target_arch = "aarch64")]
     const RUSTC: &str = "/usr/local/rustup/toolchains/1.99.1-aarch64-unknown-linux-musl/bin/rustc";
+    #[cfg(target_arch = "x86_64")]
+    const RUSTC: &str = "/usr/local/rustup/toolchains/1.99.1-x86_64-unknown-linux-musl/bin/rustc";
     const LD: &str = "/usr/bin/ld";
     const TARGET: &str = "/out/tree-probe";
     const SHORT: Duration = Duration::from_secs(12);
@@ -485,7 +488,10 @@ mod tree {
             "--forbid",
             "unsafe_code",
             "--target",
+            #[cfg(target_arch = "aarch64")]
             "aarch64-unknown-linux-musl",
+            #[cfg(target_arch = "x86_64")]
+            "x86_64-unknown-linux-musl",
             "-C",
             "codegen-units=1",
             "-C",
@@ -667,7 +673,7 @@ mod tree {
         }
     }
 
-    const CLOEXEC: u32 = 0o2000000; // Linux ARM64
+    const CLOEXEC: u32 = 0o2000000; // Linux O_CLOEXEC
     fn flags(pid: u32, fd: u32, inode: Option<u64>) -> io::Result<u32> {
         let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))?;
         let field = |key: &str| -> io::Result<&str> {
