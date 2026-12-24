@@ -75,8 +75,8 @@ pub async fn read(
     kind: RunCommandKind,
     run: &CommandId,
 ) -> Result<Published> {
-    let mut session = AuthoritySession::connect_publication_reader().await?;
-    Ok(Published(pg::read(&mut session, subject, kind, run).await?))
+    let session = AuthoritySession::connect_publication_reader().await?;
+    Ok(Published(pg::read(session, subject, kind, run).await?))
 }
 
 /// 原控制会话失效时按原 Run 查证。单写锁或原行忙时保留未决。
@@ -103,8 +103,8 @@ pub async fn observe_readonly(
     kind: RunCommandKind,
     run: &CommandId,
 ) -> Result<Observation> {
-    let mut session = AuthoritySession::connect_publication_reader().await?;
-    match pg::read(&mut session, subject, kind, run).await {
+    let session = AuthoritySession::connect_publication_reader().await?;
+    match pg::read(session, subject, kind, run).await {
         Ok(record) => Ok(Observation::Published(Published(record))),
         Err(pg::Error::NotPublished) => Ok(Observation::Unresolved),
         Err(error) => Err(error.into()),
