@@ -9,7 +9,7 @@
 
 ## 运行和筛选
 
-在仓库根目录运行。以下命令依次列出目标、运行默认范围、选择一个插件、只跑单测、选择[现货模拟功能目标](../plugs/onlyalpha-market-crypto/tests/spot_simulation.rs)和精确运行单个用例。
+[日常开发](testing.md#日常开发)按改动选择插件和目标。共享契约变化时覆盖受影响的插件和宿主。完整离线回归使用默认范围。以下命令在仓库根目录运行，依次列出目标、运行默认范围、选择一个插件、只跑单测、选择[现货模拟功能目标](../plugs/onlyalpha-market-crypto/tests/spot_simulation.rs)和精确运行单个用例。
 
 ```text
 python3 scripts/plug_tests.py --list
