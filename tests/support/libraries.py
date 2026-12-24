@@ -15,6 +15,9 @@ from time import monotonic
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
+COMPLETION_DIAGNOSTIC_CASE = (
+    "trading::backtest::finite::verification_tests::callback_completion_charges_the_exact_encoded_length"
+)
 # 批量链接测试程序时省去调试段，第三方依赖做一级优化。保留测试断言和溢出检查。
 TEST_PROFILE = ("--config", "profile.test.debug=0", "--config", 'profile.test.package."*".opt-level=1')
 LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
@@ -231,7 +234,7 @@ TRADING_GOLDEN = {
             "trading::backtest::finite::verification_tests::callback_completion_enforces_exact_quote_container_depth",
             "trading::backtest::finite::verification_tests::callback_completion_enforces_exact_parser_work_budget",
             "trading::backtest::finite::verification_tests::callback_completion_requires_exact_bytes_and_eof",
-            "trading::backtest::finite::verification_tests::callback_completion_charges_the_exact_encoded_length",
+            COMPLETION_DIAGNOSTIC_CASE,
             "trading::backtest::finite::verification_tests::callback_completion_counts_streamed_bytes_and_refuses_overflow",
         },
     },
@@ -754,6 +757,60 @@ def under_directory(directory: Path, root: Path) -> bool:
     return any(root.samefile(parent) for parent in (directory, *directory.parents))
 
 
+def check_doctest_results(output, discovered):
+    """rustdoc 会分别汇总每个库，执行时会在编译失败反例的名称后加上标记。"""
+    pending = discovered.copy()
+    count = None
+    summaries = 0
+    for line in output.splitlines():
+        if not line:
+            continue
+        if count is None and (start := re.fullmatch(r"running (\d+) tests?", line)):
+            count = int(start[1])
+            remaining = count
+        elif count is not None and line.startswith("test ") and line.endswith(" ... ok"):
+            name = line.removeprefix("test ").removesuffix(" ... ok").removesuffix(" - compile fail")
+            if name not in pending:
+                raise ValueError(f"文档测试重复或未发现：{name}")
+            pending.remove(name)
+            remaining -= 1
+        elif count is not None and not remaining and re.fullmatch(
+            rf"test result: ok\. {count} passed; 0 failed; 0 ignored; 0 measured; "
+            r"0 filtered out; finished in \d+(?:\.\d+)?s", line,
+        ):
+            summaries += 1
+            count = None
+        else:
+            raise ValueError(f"文档测试结果或汇总异常：{line}")
+    if pending or count is not None or not summaries or not output.endswith("\n"):
+        raise ValueError("文档测试漏跑或结果不完整")
+
+
+def run_doctests(workspace, packages, env, timing, *, require_cases):
+    for name in packages:
+        if test_library(workspace[name]).get("doctest") is not True:
+            raise ValueError(f"{name} 未启用文档测试")
+    total = 0
+    for group in library_batches(packages):
+        command = ["cargo", "test", "--locked", "--offline", "--doc", *TEST_PROFILE,
+                   *(arg for name in sorted(group) for arg in ("-p", name))]
+        timing.enter("文档发现（含 Cargo）")
+        found, ignored = libtest_inventory(command, ("--",), env=env)
+        if ignored:
+            raise ValueError(f"文档测试被忽略：{sorted(ignored)}")
+        if not found:
+            continue
+        timing.enter("文档执行（含 Cargo）")
+        result = run_libtest([*command, "--"], [], ROOT, env)
+        print(result.stdout, end="", flush=True)
+        result.check_returncode()
+        check_doctest_results(result.stdout, found)
+        total += len(found)
+    if not total and require_cases:
+        raise ValueError("所选范围没有文档测试")
+    print(f"库文档测试执行 {total} 项", flush=True)
+
+
 def workspace_libraries(metadata, root: Path, *, linux=False, linux_target="/tmp/target"):
     """从原 Cargo 记录核对包与依赖。Linux 的 /source 唯一对应当前只读冻结树。"""
     def source_path(raw):
@@ -859,10 +916,16 @@ def run_unit_tests(parser, args, env, timing: UnitTimings) -> int:
         timing.enter("准备")
         workspace, kernel_libraries, test_packages = workspace_libraries(metadata, ROOT)
         crates = ROOT / "crates"
-        if args.backtest_input:
+        if args.backtest_input or args.completion_diagnostic:
             runtime = kernel_libraries.get("onlyalpha-runtime")
             if runtime != crates / "runtime":
                 parser.error("缺少 crates/runtime 的 onlyalpha-runtime 库")
+            if args.completion_diagnostic:
+                return run_named_cargo_tests(
+                    ["cargo", "test", "--locked", "--offline", "-p", "onlyalpha-runtime", "--lib", *TEST_PROFILE,
+                     "--features", "completion-diagnostic"],
+                    {COMPLETION_DIAGNOSTIC_CASE}, "--exact", COMPLETION_DIAGNOSTIC_CASE, env=env, timing=timing,
+                )
             return run_named_cargo_tests(
                 ["cargo", "test", "--locked", "-p", "onlyalpha-runtime", "--lib"],
                 BACKTEST_RUNTIME_CASES,
@@ -871,14 +934,20 @@ def run_unit_tests(parser, args, env, timing: UnitTimings) -> int:
         selected = trading_cases(args.trading_golden) if args.trading_golden else None
         required = library_requirements(kernel_libraries, ROOT, test_packages,
                                         full=args.package is None and selected is None)
+        packages = set(selected) if selected is not None else test_packages
         if args.package is not None:
             if args.package not in test_packages:
                 parser.error("--package 必须是 crates/ 下可测库的完整包名")
             test_library(workspace[args.package])
-            return run_library_tests(workspace, {args.package}, required, None, env, timing,
-                                     focused=True, lib_only=args.lib, test=args.test, case=args.case)
-        packages = set(selected) if selected is not None else test_packages
-        print(f"交易黄金单测组 {args.trading_golden}" if selected else "全库单元测试和功能测试", flush=True)
-        return run_library_tests(workspace, packages, required, selected, env, timing)
+            packages = {args.package}
+        if not args.doc:
+            if not args.package:
+                print(f"交易黄金单测组 {args.trading_golden}" if selected else "全库单元测试和功能测试", flush=True)
+            status = run_library_tests(workspace, packages, required, selected, env, timing,
+                                       focused=bool(args.package), lib_only=args.lib, test=args.test, case=args.case)
+            if status or selected or args.lib or args.test or args.case:
+                return status
+        run_doctests(workspace, packages, env, timing, require_cases=args.doc or not args.package)
+        return 0
     finally:
         timing.enter("收尾")

@@ -1,4 +1,4 @@
-"""统一运行 crates/ 下 Rust 库的单元测试和 tests/ 功能测试。"""
+"""统一运行 crates/ 下 Rust 库的单元测试、功能测试和文档测试。"""
 
 import argparse
 import subprocess
@@ -21,8 +21,11 @@ def main() -> int:
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--lib", action="store_true", help="在指定包中只运行库单元测试")
     target.add_argument("--test", help="在指定包中只运行一个 tests/ 功能测试目标")
+    target.add_argument("--doc", action="store_true", help="只运行全库或指定包的 Rust 文档测试")
     parser.add_argument("--case", help="精确运行指定包内的一个用例，重名时用 --lib 或 --test 限定目标")
     selection.add_argument("--backtest-input", action="store_true", help="只运行回测输入具名 Runtime 单测")
+    selection.add_argument("--completion-diagnostic", action="store_true",
+                           help="启用 Runtime 完成诊断特性，验证完成记录的精确编码长度")
     selection.add_argument("--trading-golden", choices=(*TRADING_GOLDEN, "all"),
                            help="只运行指定组的交易黄金单测，all 合并全部组")
     flags = [arg.partition("=")[0] for arg in sys.argv[1:] if arg.startswith("--")]
@@ -33,6 +36,11 @@ def main() -> int:
         parser.error("--package 仅接受非空包名，不能与 --linux 同用")
     if (args.lib or args.test is not None or args.case is not None) and not args.package:
         parser.error("--lib、--test 和 --case 需要 --package")
+    if args.doc and (args.case is not None or args.linux or args.backtest_input
+                     or args.trading_golden or args.completion_diagnostic):
+        parser.error("--doc 只能单独使用或与 --package 同用")
+    if args.completion_diagnostic and args.linux:
+        parser.error("--completion-diagnostic 仅限本地独立验证")
     if args.test == "" or args.case == "":
         parser.error("测试目标和用例全名不能为空")
     env = clean_environment()

@@ -209,3 +209,24 @@ fn queue_response(permit: mpsc::OwnedPermit<Vec<u8>>, response: &Value) -> Resul
     permit.send(frame);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_limit_counts_encoded_bytes_before_the_line_separator() {
+        let (tx, mut rx) = mpsc::channel(1);
+        // 双引号占两字节，字符串中的换行编码为两个字节，分隔符另计。
+        let payload = "a".repeat(FRAME_LIMIT - 4);
+        let slot = tx.clone().try_reserve_owned().unwrap();
+        queue_response(slot, &json!(format!("{payload}\n"))).unwrap();
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(frame.len(), FRAME_LIMIT + 1);
+        assert!(frame.ends_with(b"\\n\"\n"));
+
+        let slot = tx.clone().try_reserve_owned().unwrap();
+        assert!(queue_response(slot, &json!(format!("{payload}\nx"))).is_err());
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+}

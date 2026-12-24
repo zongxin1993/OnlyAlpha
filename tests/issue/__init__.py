@@ -5,15 +5,17 @@ import subprocess
 import sys
 
 from support import _backend_checks as f
-from .selection import selected_cases
+from .selection import MEMORY_STOP_GROUP, selected_cases
 
 
 def list_cases():
-    print("""--area cli  参数错误、权限拒绝及帮助和版本对照，使用当前二进制
---area preflight-local  无配置或错库时连接前拒绝，本机无库
+    print("""--area offline  离线回归，核对测试调度、工件、隔离和故障处理
+--area backtest-example  双均线 CLI 回放，需要冻结行情、规则和已核验的市场组件
+--area cli --linux  正式目标上的 CLI 验收，日常快测使用 backend_tests.py
 --preflight  核对隔离库、权限和连接故障，需要独立预检配置
 --area backtest-input  官方行情缺失、错源或内容不符时拒绝，需要 Linux 和冻结原件
 --area worker-local  无库调度、子进程回收及末帧核验，按组提供输入
+  --group memory-stop  独立监督停验后的进程回收和禁止重启
   退出后取消曾被误隔离，正常汇合后只允许取消收尾
   --case supervision::exit_waits_for_verifier
   --case attempt::lease_expiry_requires_the_same_attempt_and_database_deadline  无库核对原尝试与租约期限
@@ -40,8 +42,8 @@ def main() -> int:
     selection.add_argument("--list", action="store_true", help="只列出回归范围和选择方式")
     selection.add_argument(
         "--area",
-        choices=("cli", "storage-admission", "storage-takeover",
-                 "backtest-input", "worker-local", "preflight-local", "spot-dependencies"),
+        choices=("offline", "cli", "storage-admission", "storage-takeover",
+                 "backtest-input", "backtest-example", "worker-local", "spot-dependencies"),
         help="明确选择回归或对照范围",
     )
     selection.add_argument("--preflight", action="store_true", help="只核验隔离测试环境")
@@ -60,8 +62,10 @@ def main() -> int:
             parser.error("--list 必须单独使用")
         list_cases()
         return 0
-    if args.area == "preflight-local" and args.linux:
-        parser.error("局部预检仅限本机")
+    if args.area in ("offline", "backtest-example") and args.linux:
+        parser.error("该专项不接受额外的目标环境参数")
+    if args.group == MEMORY_STOP_GROUP and sys.argv[1:] != ["--area", "worker-local", "--group", MEMORY_STOP_GROUP]:
+        parser.error("停验进程监督只接受独立组选择")
     if args.group == f.TREE and sys.argv[1:] != f.TREE_ARGS:
         parser.error("编译进程树只接受完整固定选择")
     if args.group == f.READINESS and sys.argv[1:] != f.READINESS_ARGS:
@@ -83,8 +87,12 @@ def main() -> int:
         if args.linux_check or args.linux:
             area = args.linux_check or ("preflight" if args.preflight else args.area)
             return f.linux_test(area, selected, extend=args.extend_history)
-        if args.area == "preflight-local":
-            return f.run_local_preflight()
+        if args.area == "offline":
+            from .offline import run_offline
+            return run_offline()
+        if args.area == "backtest-example":
+            from .offline import run_backtest_example
+            return run_backtest_example()
         if args.preflight:
             return f.mac_preflight()
         if args.area == "spot-dependencies":
@@ -92,12 +100,11 @@ def main() -> int:
         if args.area == "backtest-input":
             parser.error("完整回测输入验收需要 --linux，局部快测可选 unit_tests.py --backtest-input")
         if args.area == "worker-local":
+            if args.group == MEMORY_STOP_GROUP:
+                return f.run_memory_stop()
             return f.run_worker_local(selected)
         if args.area == "cli":
-            f.check_local_inputs(required=True)
-            with f.backend_output():
-                return f.HostTarget("cli", f.PORTABLE_CLI_CASES, local=True).run(
-                    f.test_environment(), selected=f.PORTABLE_CLI_CASES)
+            parser.error("本机 CLI 快测请使用 backend_tests.py --test cli")
         parser.error("数据库回归仅允许使用 --linux")
     except subprocess.CalledProcessError as error:
         return error.returncode

@@ -4,16 +4,19 @@
 
 ## 日常开发
 
-`scripts/*_tests.py` 只负责参数、调度与退出状态，禁止在入口编写用例。`unit_tests.py` 负责 `crates/` 各库，`plug_tests.py` 负责 `plugs/` 各插件主包。两个入口分别运行所属包的单元测试和 `tests/` 下适用的功能测试，分项统计结果，不另设单测入口。Backend 的四个入口分别调用 `tests/api/`、`tests/mcp/`、`tests/issue/` 和 `tests/release/`。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
+`scripts/*_tests.py` 只负责参数、调度和退出状态，不在入口编写用例。`unit_tests.py`、`plug_tests.py`、`backend_tests.py` 分别负责 `crates/` 各库、`plugs/` 各插件主包和根包 `onlyalpha`，分开统计单元测试和常规功能测试。正式 HTTP、MCP、故障回归和发行验证分别由 `api_tests.py`、`mcp_tests.py`、`issue_tests.py`、`release_tests.py` 调度。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
 
-仓库测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。每轮开发验证和 CI 独立调用前三项，分别报告结果，全库只执行一次。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
+仓库测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。每轮开发验证和 CI 分开报告各项结果，全库只执行一次。首次构建或锁文件更新后，可先用 `cargo fetch --locked` 准备依赖。测试构建和发现使用本机缓存。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
 
 | 命令 | 检查内容 | 运行时机 |
 | --- | --- | --- |
-| `python3 scripts/unit_tests.py` | `crates/` 下的[库单测和功能测试](#库测试)，含回测、Research 和行情计算 | 每轮 |
+| `python3 scripts/unit_tests.py` | [库单测、功能测试与 Rust 文档测试](#库测试) | 每轮 |
+| `python3 scripts/backend_tests.py` | [根包单测和常规功能测试](#backend-常规测试) | 每轮 |
+| `python3 scripts/issue_tests.py --area offline` | 测试选择、工件、隔离和故障处理的离线回归 | 每轮 |
+| `python3 scripts/unit_tests.py --completion-diagnostic` | Runtime 完成记录的诊断分支 | CI 和相关改动 |
 | `python3 scripts/api_tests.py` | 正式 HTTP 路由、请求、状态码、权限、响应体与实际导出的 OpenAPI | 每轮 |
 | `python3 scripts/mcp_tests.py` | 正式 MCP 传输、会话、发现、授权、工具调用、返回与拒绝 | 每轮 |
-| `python3 scripts/plug_tests.py` | 各插件主包的[单元测试和离线功能测试](plugin_testing.md)，可按包、目标或用例筛选 | 按需 |
+| `python3 scripts/plug_tests.py` | 各插件主包的[单元测试和离线功能测试](plugin_testing.md)，可按包、目标或用例筛选 | 每轮默认范围，工件按需 |
 | `python3 scripts/issue_tests.py --list` | 只列出已知问题、故障恢复、必要对照和诊断选择 | 按问题显式选用 |
 | `python3 scripts/release_tests.py --list` | 只列出升级、迁移和兼容性关键点 | 发版前按[发行规则](release-versioning.md#发版检查)逐项指定 |
 
@@ -48,7 +51,7 @@ python3 scripts/unit_tests.py --package onlyalpha-json
 python3 scripts/unit_tests.py --package onlyalpha-json --case strict_json_tests::rejects_decoded_duplicate_keys_at_every_depth
 python3 scripts/plug_tests.py --package onlyalpha-data-source-local --lib
 python3 scripts/plug_tests.py --package onlyalpha-market-crypto --test spot_simulation
-python3 scripts/issue_tests.py --area cli
+python3 scripts/backend_tests.py --test cli
 python3 scripts/issue_tests.py --area worker-local --group control
 ```
 
@@ -58,10 +61,28 @@ python3 scripts/issue_tests.py --area worker-local --group control
 
 ```bash
 env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/issue_tests.py --area worker-local --group lifecycle
-env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/issue_tests.py --area preflight-local
+env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/backend_tests.py --test preflight
 ```
 
-上述 Backend 快测每次只构建一个目标，列出完整用例和忽略列表各一次。构建前后和整组收尾核对源码内容，每次发现和执行前后核对构建参数、环境、测试程序和对应 Backend 实物。末次核对失败使本批失效。只复用 Cargo 构建缓存，同一调用内复用已核实的目标和发现列表。各组使用独立初态，不复用业务结果。同一 Cargo 输出目录的 Backend 快测共用 `debug/OnlyAlpha`，入口仅在该目录内串行构建和验证，退出即释放。不同输出目录可并行。直接运行的 Cargo 命令不参与排队，若替换了工件，本批快测失败。
+Backend 快测逐目标构建，列出完整用例和忽略列表各一次。构建前后和整组收尾核对源码内容，每次发现和执行前后核对构建参数、环境、测试程序和对应 Backend 实物。末次核对失败使本批失效。只复用 Cargo 构建缓存，同一调用内复用已核实的目标和发现列表。各组使用独立初态，不复用业务结果。同一 Cargo 输出目录的 Backend 快测共用 `debug/OnlyAlpha`，入口仅在该目录内串行构建和验证，退出即释放。不同输出目录可并行。直接运行的 Cargo 命令不参与排队，若替换了工件，本批快测失败。
+
+## Backend 常规测试
+
+[Backend 入口](../scripts/backend_tests.py)核对根包的 Cargo 目标、源码和工件，分别汇总单元测试和常规功能测试。直接运行即可完成默认范围，入口自行隔离预检环境。它不接收数据库、业务凭据、账户或部署输入。
+
+| 选择 | 执行范围 |
+| --- | --- |
+| `--lib`、`--bin OnlyAlpha` | 分别运行根库和可执行程序中挂载的全部单元测试 |
+| `--test cli` | 当前构建可用的 CLI 用例，包括参数冲突、权限拒绝及进程管道 |
+| `--test preflight` | 在最小环境中精确运行连接前的两个配置反例 |
+| `--test storage` | 执行能力、调度时限、首次认领及续租顺序，无需数据库 |
+| `--list` | 只列选择方式与边界，不编译、不运行 |
+
+选定一个目标后，可加 `--case <完整用例名>`。例如 `python3 scripts/backend_tests.py --test cli --case version_reports_the_workspace_release`。每个目标分别读取完整清单和忽略清单，空单测目标、未登记目标、漏跑、重复或忽略常规用例均失败。根包关闭了集成测试自动发现。新增功能用例要挂载到 [Cargo 目标](../Cargo.toml) 并登记调度范围，新增模块单测须从相应源码入口可达。
+
+Storage 目标包含常规、实库、故障与发行用例。完整目标的发现清单须与所有登记分组的并集相等，条件编译的子集也不得出现未知用例。只有指定的签发辅助用例可标记忽略，由所属专项精确调度。常规选择不能经单例参数进入专项。首次认领的常规测试与独立调度专项共用测试源码，分别核对各自的实际目标。常规结果不抵扣部署、真实接管和正式 CLI 验收。
+
+`python3 scripts/issue_tests.py --area offline` 运行[离线回归](../tests/issue/offline.py)。新增 Python 回归须登记到对应组，需专门监督的用例保持独立。未归类的用例文件、重复登记或任一组失败均阻塞该入口。
 
 ## 库测试
 
@@ -71,7 +92,11 @@ env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/i
 python3 scripts/unit_tests.py
 ```
 
-脚本读取 Cargo 工作区元数据，只选择 `crates/` 下的 Rust 库。每个库的 `--lib` 目标运行源码内联单测和 `src/tests/` 挂载的单测。每个库根目录 `tests/` 中由 Cargo 识别的集成目标分别运行，按功能测试统计。没有集成目标的库仍运行单测。共享辅助模块和夹具随目标加载。库测试无需启动应用、连接数据库或访问外部服务。插件、Backend、示例、文档测试和基准不在此入口的执行范围内。
+脚本读取 Cargo 工作区元数据，只选择 `crates/` 下的 Rust 库。每个库的 `--lib` 目标运行源码内联单测和 `src/tests/` 挂载的单测。每个库根目录 `tests/` 中由 Cargo 识别的集成目标分别运行，按功能测试统计。没有集成目标的库仍运行单测。共享辅助模块和夹具随目标加载。库测试无需启动应用、连接数据库或访问外部服务。插件、Backend、示例和基准不在此入口的执行范围内。
+
+本机全库和不带目标筛选的单包测试同时执行 Rust 文档测试，单列统计。它们验证公开接口的使用边界，包括应被编译器拒绝的 `compile_fail` 反例。仅验证文档时用 `python3 scripts/unit_tests.py --doc`，可加 `--package <完整包名>`。明确选择文档测试却没有用例、发现忽略项、逐例结果与汇总不符或命令失败均返回非零。其他定向或受控批次保持各自范围。
+
+`python3 scripts/unit_tests.py --completion-diagnostic` 只为 Runtime 单测启用对应诊断特性，精确核对完成记录编码长度和上限分支。该结果不代替默认特性的库测试。
 
 以 [Account](../crates/account/README.md) 为例，下面的命令依次选择整库、单元测试、估值功能测试和其中一个用例。
 
@@ -82,9 +107,9 @@ python3 scripts/unit_tests.py --package onlyalpha-account --test valuation
 python3 scripts/unit_tests.py --package onlyalpha-account --test valuation --case same_scope_unfunded_position_history_cannot_create_account_equity
 ```
 
-`--package` 使用完整 Cargo 包名。单独指定包时运行两类测试的所有未忽略用例，并报告忽略数。`--lib` 与 `--test <目标名>` 互斥。`--case` 按完整用例名精确匹配，未限定目标时先查找该包的所有目标。名称重复时必须指定目标。指定的目标或用例不存在、选中忽略项、没有可执行用例或必需项缺失时，命令以非零状态退出。按包选择不能与交易黄金组、回测输入专项或受控全库模式混用。
+`--package` 使用完整 Cargo 包名。单独指定包时运行两类测试的所有未忽略用例，并报告忽略数。`--lib`、`--test <目标名>` 和 `--doc` 互斥。`--case` 按完整用例名精确匹配，未限定目标时先查找该包的单测和集成目标。名称重复时必须指定目标。指定的目标或用例不存在、选中忽略项、没有可执行用例或必需项缺失时，命令以非零状态退出。按包选择不能与交易黄金组、完成诊断、回测输入专项或受控全库模式混用。
 
-[持续 CI](../.github/workflows/quality.yml) 单独运行全库，两个协议分别报告，不触发故障回归或发版检查。
+[持续集成](../.github/workflows/quality.yml)分别验证库、Runtime 完成诊断、Backend、插件和离线回归。HTTP/OpenAPI 与 MCP 单独报告。CI 不启动需要受控环境的故障专项或发版检查。
 原 Gateway v1 协议及其验证入口已按 [ADR 0153](adr/0153-retire-gateway-v1.md)清退。现行插件契约以版本化 WIT 为准。
 日常快测按影响选择库与具名黄金项。正式验证按[部署与验证决策](adr/0159-linux-container-deployment-and-verification.md)选择对应入口，保留依赖方向检查和 Cargo 的库目标。
 
@@ -186,12 +211,12 @@ python3 scripts/unit_tests.py --package onlyalpha-account --test valuation --cas
 
 #### Cargo 长编译的离线核算
 
-长编译的资源预算、定向中断、独立观察和回收判定仅核对静态输入与合成事件。[离线场景调度](../tests/issue/offline.py)的 `check_cargo_examples` 核对实际构建命令及用途、Worker 输入、工件、场景和回执，拒绝混用目标或把小目标专用的第七例用于完整根包。小目标没有命令行入口。
+长编译的资源预算、定向中断、独立观察和回收判定仅核对静态输入与合成事件。[离线场景调度](../tests/issue/offline.py) 核对实际构建命令及用途、Worker 输入、工件、场景和回执，拒绝混用目标或把小目标专用的第七例用于完整根包。小目标没有命令行入口。
 
-在仓库根目录用 Python 3.11 及以上版本调用现有函数，可核对两种用途的输入、预算、请求竞争、回收和观察记录。
+通过离线回归核对两种用途的输入、预算、请求竞争、回收和观察记录。
 
 ```console
-python3 -IB -c 'import sys; sys.path.insert(0, "tests"); from issue.offline import check_cargo_examples; check_cargo_examples()'
+python3 scripts/issue_tests.py --area offline
 ```
 
 离线核对不产生实测授权、现场观察或工具来源证明。正式验证另核对实际使用的解释器、工具和输入。
@@ -240,9 +265,9 @@ python3 -IB -c 'import sys; sys.path.insert(0, "tests"); from issue.offline impo
 7. `原组中断无保证，单进程 pidfd 的引导、权限与回收待证`：缺首次 Cargo 之前的可信引导、原句柄独占、中断权限、失权窗口、映像连续性和安全回收证明，第七例仍受阻。
 8. `独立无损观察与末点交接`：缺独立生产方、权限隔离、连续无损区间、容器末点和交接成本证明。
 
-`check_cargo_examples` 中的长编译正例和反例使用内存合成记录，只证明给定记录会按这些判定接受或拒绝，不能证明真实 Linux 内核、容器、进程、数据库、系统信号或独立观察具备相应能力。本轮离线核对不提供真实长编译、实机容器、数据库验收、独立观察或实机 7A、7B 原件证据，也不代替当前源码的 Guard 检查和独立代码审查。上述事项仍须分别取证。
+`issue_tests.py --area offline` 中的长编译正例和反例使用内存合成记录，只证明给定记录会按这些判定接受或拒绝，不能证明真实 Linux 内核、容器、进程、数据库、系统信号或独立观察具备相应能力。本轮离线核对不提供真实长编译、实机容器、数据库验收、独立观察或实机 7A、7B 原件证据，也不代替当前源码的 Guard 检查和独立代码审查。上述事项仍须分别取证。
 
-**fee 小目标第七例须同时满足 7A 和 7B。** `check_cargo_examples` 只对照合成记录。完整根包不得使用第七例，第三、四例的真实编译与链接在场条件和第九例在整树回收与双路 EOF 后、E 前的切点均保留。
+**fee 小目标第七例须同时满足 7A 和 7B。** `issue_tests.py --area offline` 只对照合成记录。完整根包不得使用第七例，第三、四例的真实编译与链接在场条件和第九例在整树回收与双路 EOF 后、E 前的切点均保留。
 
 - **7A 在回收前撤销。** 须先证明 B 已完成且编译后代在场。原进程退出后，零标志 pidfd 首次可读且无挂断或错误。看护在同次仲裁中封闭请求并锁停，通知排空和宿主后才取得唯一原 wait，退出码必须为 0。两端只比对真实前缀。B 后允许零个或多个完整心跳 T。分别验证以下两种完整对照，两者均须判为预期故障命中。
   - **零个未答 T。** 不得出现额外的送达记录或归档字节，即使这些记录与退出通知一致也要拒绝。
@@ -289,6 +314,8 @@ python3 scripts/issue_tests.py --area cli --linux
 
 回测输入验收独立执行，无需数据库。`python3 scripts/issue_tests.py --area backtest-input --linux` 先经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 的前缀、现货权益和资金费具名单测，再运行 Binance 数据插件的 `backtest-input-evidence`。Runtime 单测使用仓内受控样本。
 
+冻结月度现货样本、市场规则和实际 WASM 组件的重复回放使用 `python3 scripts/issue_tests.py --area backtest-example`。按[示例回放说明](../examples/backtest/README.md#离线回放专项)提供原件与独立摘要。缺输入、目标不符或结果不一致均失败。月度示例不能代替目标日综合验收。
+
 将 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指向 `2026-12-01 UTC` 币安 BTCUSDT 取证目录。在 `spot/`、`contract/`、`mark/`、`index/` 中分别准备 `official-zip.body`、`official-checksum.body`、`original.csv`，并保留两份响应的 `.capture.json` 与 `.headers`。在 `funding/` 准备 `www-funding-rate`、`funding-paged-1` 至 `funding-paged-3`、`funding-after-right` 和 `funding-exact-slot` 的 `.body` 与 `.json` 原件。合计 40 件。由宿主用标准库独立核对 ZIP 成员和 CSV。Linux 测试程序直接校验唯一成员、长度、CRC 与原件摘要，现货不带扩展，三类 USD-M 归档再核对 Unix 时间和属主扩展。每次重新采集须独立复核来源、响应头、正文和回执。HTTP 回执变化不授权变更行情、资金费或经济预期。
 
 整日正例通过 Runtime 的生产入口执行币安 BTCUSDT 现货和 USD-M 两市场，每类官方归档消费 1,440 个连续分钟槽。普通闭合数据在模型收盘时点可见，最后一根在次日零点交付并归入当天。按原始毫秒及同记录 MARK 核对资金费，报告匹配冻结模拟参数和独立数值预期。08:00 和 16:00 的原金样、同刻顺序、晚到修订和冷读恢复另用受控样本验证。缺必需用例、忽略、零执行、缺原件或断言失败均以非零退出。
@@ -297,7 +324,7 @@ python3 scripts/issue_tests.py --area cli --linux
 
 ### 本机无凭据预检
 
-`python3 scripts/issue_tests.py --area preflight-local` 不接收登录、配对、业务输入或额外选择参数。入口锁定构建一个预检目标，核对完整的具名清单及忽略列表，再单线程精确执行缺少 PostgreSQL 配置和拒绝非测试库两个反例。内层必须在连接前返回预期错误，外层按实际发现与执行结果报告未执行项。完整预检失败时不会自动改跑局部检查。
+`python3 scripts/backend_tests.py --test preflight` 不接收登录、配对或业务输入。入口锁定构建一个预检目标，核对完整的具名清单及忽略列表，默认单线程精确执行缺少 PostgreSQL 配置和拒绝非测试库两个反例。内层必须在连接前返回预期错误，外层按实际发现与执行结果报告未执行项。完整预检失败时不会自动改跑局部检查。
 
 这两个用例还检查 [PostgreSQL 与 ClickHouse 不可达时的命令装配](../tests/support/preflight/unreachable.rs)。用模拟回环地址和合成标记逐项核对字段、角色、参数和端口。访问故障侧配置、错端、漏项、额外输入或标记残留均失败。局部装配不监听端口、不执行合成命令。两次配置错误检查仍调用真实子进程，核对退出码 101 和精确错误。局部结果不证明系统隔离、真实连接或驱动超时。
 
@@ -406,7 +433,7 @@ T8 只改变读取分批，按[回测输入契约](../crates/runtime/src/trading
 
 原租约仍有效、映像代次不符、三次丢回执后耗尽尝试或原取消恢复时，单作业无交互对照只接受同一 Worker 和预期代次的 `worker_ready`、`idle` 两帧。耗尽时还须从数据库逐条核实三次认领和三次过期。每个接管用例正常结束前确认写会话已退出、显式释放观察锁并等待观察连接任务结束。下一例仍独立核实服务端状态。
 
-本机 `python3 scripts/issue_tests.py --area cli` 还会直接调用 `OnlyAlpha worker`，核对未绑定的二进制在打开业务连接前拒绝执行。该用例不验证带授权的认领。
+本机 `python3 scripts/backend_tests.py --test cli` 还会直接调用 `OnlyAlpha worker`，核对未绑定的二进制在打开业务连接前拒绝执行。该用例不验证带授权的认领。
 
 #### Worker 目标环境验证
 
@@ -418,7 +445,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 双槽复用验收要求执行槽先用真实 OnlyAlpha 子进程完成短窗计算，以错误工作目录 `/dev/null` 触发启动失败，再用原槽完成新短窗。两份结果均由父端重新计算并核对请求摘要、完整末帧和 EOF。Linux 当前的管道回显只能检查槽位和生命周期，无法证明同一映像的父子进程完成了计算。准备验证用途保留独立管道对照。该检查不写业务记录，正式接管仍须独立核对原 Run、Attempt 和权限。
 
-`python3 scripts/issue_tests.py --area worker-local --linux` 默认选择控制三项、官方序列一项和现货探针一项。生命周期五项和末帧两项须显式选择。各组独立检查实际所需的输入，控制组和生命周期组无需行情或 WASM。首次认领调度两项由 `--group claim-schedule` 选择独立目标，不混入 `storage`。
+`python3 scripts/issue_tests.py --area worker-local --linux` 默认选择控制三项、官方序列一项和现货探针一项。生命周期五项和末帧两项须显式选择。各组独立检查实际所需的输入，控制组和生命周期组无需行情或 WASM。首次认领调度两项由 `--group claim-schedule` 选择独立目标，该专项不借用 `storage` 的执行结果。
 
 用例 `attempt::lease_expiry_requires_the_same_attempt_and_database_deadline` 可用 `--case` 单选，无需数据库。它验证租约到期判定必须绑定原尝试与数据库期限，不加入默认组。
 
@@ -440,7 +467,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 也可用 `--case worker::expired_slots_and_late_receipts_stop_the_writer` 这样的[完整名称](../tests/support/_backend_checks.py)单跑一项。每项仅收到所需输入，无选择器时需要两种原件。整日实际计算耗时另用[现货性能目标](../examples/backtest/README.md#整日现货性能测量)测量。
 
-`control::memory_stop_prevents_restart` 仍缺少独立停验监督入口，普通 Worker 选择会明确拒绝。该项须单独核对原进程、批次、工件、一次性派发许可、退出通知、原句柄回收和精确结果。错绑、许可撤销、提前退出、断管、失联、暂停、迟退、重放、重连、迟到许可和日志失败均须覆盖。停派通道的故障注入不能替代该项，也不能证明真实 Worker 的在途事务、排空或接管。
+`python3 scripts/issue_tests.py --area worker-local --group memory-stop` 在最小环境下独立运行 `control::memory_stop_prevents_restart`，拒绝普通单例选择。监督进程核对原进程、批次、场景、工件、一次性派发许可、原句柄回收和逐例结果。正常对照和错绑、许可撤销、前端提前退出、断管、失联、暂停、迟退、重放、重连、迟到许可和日志失败均须符合预期。不能核验对端身份或观察原进程退出时明确拒绝。该项不触发真实内存压力，不能证明实库事务排空或接管。
 
 #### 存储用例的定向验证
 
@@ -544,7 +571,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 #### 配对隔离与完整验证
 
-开发者在本机显式调用 [内部执行模块](../tests/support/_backend_checks.py) 的 `prepare_native_candidates` 准备离线候选。外层在备齐未启用测试空间的配置、登录、签发登记和规则后，调用 `prepare_development_handoff(lane, batch, purpose, scope=...)`。默认件省略 scope，两个诊断用途必须由受控分配提供编译前固定的原范围。该步骤使用原生命周期锁和空间互斥，重核构建和实际端点、配对归属、启用的签发登记，独占写入四份只读交接并重开核对。首次公布前按明确的批号准备。向已分配批次增加用途时，先在同级 `.<用途>.preparing` 目录准备，配置中的路径指向最终用途。完成全部核对后再由管理方在原互斥下移入不存在的目标目录。出现中断、冲突或已有目标时保留现场。构建、发现和运行用例不补写交接。准备反例在 `check_cargo_examples()` 中单独验证，不抵扣实库结果。
+开发者在本机显式调用 [内部执行模块](../tests/support/_backend_checks.py) 的 `prepare_native_candidates` 准备离线候选。外层在备齐未启用测试空间的配置、登录、签发登记和规则后，调用 `prepare_development_handoff(lane, batch, purpose, scope=...)`。默认件省略 scope，两个诊断用途必须由受控分配提供编译前固定的原范围。该步骤使用原生命周期锁和空间互斥，重核构建和实际端点、配对归属、启用的签发登记，独占写入四份只读交接并重开核对。首次公布前按明确的批号准备。向已分配批次增加用途时，先在同级 `.<用途>.preparing` 目录准备，配置中的路径指向最终用途。完成全部核对后再由管理方在原互斥下移入不存在的目标目录。出现中断、冲突或已有目标时保留现场。构建、发现和运行用例不补写交接。准备反例在 `issue_tests.py --area offline` 中单独验证，不抵扣实库结果。
 
 同次执行中，每个配对的每个映像只需运行一次离线加载描述和双探针。只在该配对内存中保留完整核验成功的结果，换配对、换用途或重新执行时重新核验。每次仍核对源码、提交、工具镜像、锁文件、构建闭包、四件实物摘要、只读交接、作用域和 Generation。交接原文须与 Rust 的规范单行编码逐字节相同。读取描述期间换件、同名替换、同字节换文件或绑定改变时停止使用该配对。实际进程加载、角色授权、数据库状态、心跳、队列历史和独立复演都按原用例执行。
 

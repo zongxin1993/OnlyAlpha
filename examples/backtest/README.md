@@ -28,9 +28,18 @@ cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.
 
 示例宿主为本地可执行文件安装一个静态双均线入口，以冻结定义的内容指纹作为本地策略修订。[示例装配](src/market.rs)提供安装声明、16 个句柄、每次调用 50,000,000 fuel、规则原件与来源、日历和场所标识。[SpotMarket](../../crates/wasm-host/src/spot_market.rs) 核对安装与快照，使用本次回测配置和模拟费率生成策略执行所需的市场政策，并复核费用。回测执行绑定保留现货规则快照、实际组件摘要及组件燃料上限。示例输出首笔成交、成交笔数、期末现金、策略资金簇权益和累计费用。使用同一可执行文件、实际组件、两个原件和采集时间可离线重跑，并比较绑定和结果。
 
-[离线回放专项](tests/wasm_replay.rs)调用本例的实际可执行文件，并比较重复运行的成交、费用和资金结果。
+## 离线回放专项
 
-专项通过 `ONLYALPHA_BACKTEST_MARKET_SHA256` 读取已确认的 Crypto 组件摘要，另通过 `ONLYALPHA_BACKTEST_RULES_SHA256` 读取规则原件摘要。两个值均由装配方从本次冻结的输入清单提供。
+在仓库根目录运行 `python3 scripts/issue_tests.py --area backtest-example`。[回放用例](tests/wasm_replay.rs)先核对错误的组件摘要会被拒绝，再用相同原件调用两次示例可执行文件，核对成交、费用、现金、权益与重复输出。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `ONLYALPHA_BACKTEST_INPUT_DIR` | 存放原始 `BTCUSDT-1m-2024-01.csv`、`exchangeInfo.json` 和以 UTC 时间文本记录采集时刻的 `exchangeInfo.at` |
+| `ONLYALPHA_WASM_CORE_DIR` | 存放上述构建生成的 `onlyalpha_market_crypto_component.wasm` |
+| `ONLYALPHA_BACKTEST_RULES_SHA256` | 规则响应原件的 SHA-256 |
+| `ONLYALPHA_BACKTEST_MARKET_SHA256` | 封装后的 Crypto 组件的 SHA-256，与 core Wasm 的摘要不同 |
+
+两个摘要均由装配方从本次冻结的输入清单独立提供，使用 64 位小写十六进制。入口在临时副本中完成回放，原件目录可以只读。缺少输入、摘要不符、用例为空或被忽略均以非零状态退出。此专项不需要数据库或网络。
 
 ## 整日现货性能测量
 

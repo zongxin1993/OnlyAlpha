@@ -30,9 +30,9 @@ from uuid import UUID, uuid4
 
 from support.libraries import (
     BACKTEST_RUNTIME_CASES, TEST_PROFILE, TRADING_GOLDEN, cargo_executables, check_local_inputs,
-    clean_environment, discover_named_tests, file_sha256, library_targets, libtest_inventory,
+    clean_environment, file_sha256, library_targets, libtest_inventory,
     library_requirements, library_selection, libtest_command, libtest_threads, named_result, run_libtest,
-    UnitTimings, report_library_counts, target_digest, trading_cases, workspace_libraries,
+    UnitTimings, report_library_counts, require_tests, target_digest, trading_cases, workspace_libraries,
 )
 
 
@@ -2551,9 +2551,53 @@ def executable_identity(path):
     return after.st_dev, after.st_ino, after.st_ctime_ns, after.st_mtime_ns, digest
 
 
-def build_settings(name):
-    return ([*test_command(name), "--no-run", "--message-format=json-render-diagnostics"],
-            clean_environment())
+BACKEND_UNITS = {"lib": ("onlyalpha", "src/lib.rs"), "bin": ("OnlyAlpha", "src/main.rs")}
+BACKEND_TESTS = ("cli", "preflight", "storage")
+
+
+def storage_inventory():
+    from issue.selection import MEMORY_STOP
+    return (REQUIRED_STORAGE_ADMISSION_CASES | TARGET_WORKER_CASES | TAKEOVER_DISCOVERY
+            | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, MEMORY_STOP, ROLE_INPUTS, ISSUER_SNAPSHOTS, COMMIT_RELAY}
+            | {f"claim_schedule::{name}" for name in CLAIM_SCHEDULE})
+
+
+def verify_storage_inventory(found, ignored, *, complete):
+    known = storage_inventory()
+    helpers = {ROLE_INPUTS, ISSUER_SNAPSHOTS, COMMIT_RELAY}
+    # 部分宿主不编译所有专项。已编入的用例始终要归类，签发辅助只能由外层单独派发。
+    if found - known:
+        raise ValueError(f"Storage 出现未归类用例 {sorted(found - known)}")
+    if complete and known - found:
+        raise ValueError(f"Storage 缺少登记用例 {sorted(known - found)}")
+    if ignored != helpers & found:
+        raise ValueError(f"Storage 忽略清单不符 {sorted(ignored ^ (helpers & found))}")
+
+
+def local_storage_cases():
+    return CONTROL_CASES | {f"claim_schedule::{name}" for name in CLAIM_SCHEDULE}
+
+
+def local_backend_selection(name, found, case):
+    if not found:
+        raise ValueError(f"Backend {name} 测试目标为空")
+    if name == "storage":
+        selected = local_storage_cases()
+    elif name == "preflight":
+        selected = LOCAL_PREFLIGHT_CASES
+    else:
+        selected = found
+    if not selected <= found or (case is not None and case not in selected):
+        raise ValueError(f"{name} 缺少常规用例或选择了专项用例")
+    return {case} if case is not None else selected
+
+
+def build_settings(name, *, local=False):
+    selectors = {"lib": ["--lib"], "bin": ["--bin", "OnlyAlpha"]}
+    command = [*test_command(), *selectors.get(name, ["--test", name])]
+    if local:
+        command.extend(("--offline", *TEST_PROFILE))
+    return ([*command, "--no-run", "--message-format=json-render-diagnostics"], clean_environment())
 
 
 @contextmanager
@@ -2577,16 +2621,18 @@ def backend_output(directory=None):
 
 def backend_artifacts(records, name, root, directory):
     """从本次锁定构建中绑定测试程序及其同包的实际 Backend，不接受仅按文件名查找。"""
-    tests = [r for r in records if r["target"]["kind"] == ["test"]]
+    kind = name if name in BACKEND_UNITS else "test"
+    target, source = BACKEND_UNITS.get(name, (name, f"tests/support/{name}/main.rs"))
+    tests = [r for r in records if r["target"]["kind"] == [kind] and r["profile"].get("test") is True]
     if len(tests) != 1:
         raise ValueError("测试目标不唯一")
     record = tests[0]
     path = Path(record["executable"])
-    if (record["target"].get("name") != name or record["profile"].get("test") is not True
+    if (record["target"].get("name") != target or not record.get("package_id")
             or record.get("manifest_path") != str(root / "Cargo.toml")
-            or record["target"].get("src_path") != str(root / "tests/support" / name / "main.rs")
+            or record["target"].get("src_path") != str(root / source)
             or path.parent != directory / "debug/deps" or str(path) != record["executable"]
-            or not re.fullmatch(rf"{re.escape(name)}-[a-f0-9]+", path.name)):
+            or not re.fullmatch(rf"{re.escape(target)}-[a-f0-9]+", path.name)):
         raise ValueError("测试工件与当前源码或目标不符")
     binary = None
     if name in ("storage", "cli"):
@@ -2610,7 +2656,7 @@ class HostTarget:
         self.local = local
         self.source_checks = 0
         self.source = self.read_source()
-        self.settings = build_settings(name)
+        self.settings = build_settings(name, local=local)
         command, settings = self.settings
         start = time.monotonic()
         output = subprocess.check_output(command, cwd=ROOT, env=settings, text=True)
@@ -2623,8 +2669,16 @@ class HostTarget:
         self.identity = executable_identity(self.path)
         if self.binary:
             self.binary_identity = executable_identity(self.binary)
-        self.found = discover_named_tests([str(self.path)], required, (), env=test_environment(),
-                                          verify_target=self.verify)
+        self.found, ignored = libtest_inventory([str(self.path)], (), env=test_environment(), verify_target=self.verify)
+        if name in BACKEND_UNITS:
+            if ignored:
+                raise ValueError(f"Backend 单元测试不得忽略 {sorted(ignored)}")
+        else:
+            require_tests(self.found, ignored, required)
+        if name == "storage":
+            verify_storage_inventory(self.found, ignored, complete=sys.platform == "linux")
+        if name == "cli" and (self.found - LINUX_CLI_CASES or ignored):
+            raise ValueError(f"CLI 出现未登记或忽略的用例 {sorted((self.found - LINUX_CLI_CASES) | ignored)}")
         if name == "preflight" and self.found != required:
             raise ValueError("独立预检出现未登记用例")
         print(f"{name} 源码 {self.source}，工件 {self.path}，SHA-256 {self.identity[-1]}，"
@@ -2652,7 +2706,7 @@ class HostTarget:
         # 快测在构建前后和整组结束核对源码。受控目标仍逐次重读。
         if not self.local or final:
             self.verify_source(final=final)
-        if build_settings(self.name) != self.settings:
+        if build_settings(self.name, local=self.local) != self.settings:
             raise ValueError("宿主测试构建配置已改变")
         self.verify_file()
 
@@ -3160,7 +3214,60 @@ def run_preflight(command, found, fields, unchanged, *, container=False):
     return status or 1
 
 
-def run_local_preflight():
+def verify_backend_targets(metadata):
+    roots = [p for p in metadata["packages"] if p["manifest_path"] == str(ROOT / "Cargo.toml")]
+    if (len(roots) != 1 or roots[0]["name"] != "onlyalpha"
+            or roots[0]["id"] not in metadata["workspace_members"]):
+        raise ValueError("未找到唯一的 Backend 根包")
+    expected = {(kind, name, str(ROOT / source)) for kind, (name, source) in BACKEND_UNITS.items()}
+    expected.update(("test", name, str(ROOT / "tests/support" / name / "main.rs")) for name in BACKEND_TESTS)
+    found = {(kind, target["name"], target["src_path"]) for target in roots[0]["targets"]
+             if target["test"] for kind in target["kind"]}
+    if found != expected:
+        raise ValueError(f"Backend 测试目标缺失或未归类 {sorted(found ^ expected)}")
+
+
+def run_backend_tests(target, case):
+    if target == "preflight":
+        return run_local_preflight(case)
+    check_local_inputs(required=True)
+    source = verification_source_sha256(ROOT)
+    env = clean_environment()
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"], cwd=ROOT, env=env,
+    )
+    verify_backend_targets(json.loads(metadata))
+    cli = LINUX_CLI_CASES if sys.platform == "linux" else PORTABLE_CLI_CASES
+    required = {"cli": cli, "storage": local_storage_cases()}
+    units = functions = 0
+    for name in (target,) if target else (*BACKEND_UNITS, *BACKEND_TESTS):
+        if name == "preflight":
+            # 局部预检的父进程也只允许最小环境。子进程自行获取输出目录锁。
+            status = subprocess.run(
+                [sys.executable, "-IB", str(ROOT / "scripts/backend_tests.py"), "--test", "preflight"],
+                cwd=ROOT, env=env,
+            ).returncode
+            if status:
+                return status
+            functions += len(LOCAL_PREFLIGHT_CASES)
+            continue
+        with backend_output():
+            host = HostTarget(name, required.get(name), local=True)
+            selected = local_backend_selection(name, host.found, case)
+            status = host.run({"RUST_TEST_THREADS": "1"}, selected=selected)
+            if status:
+                return status
+            if name in BACKEND_UNITS:
+                units += len(selected)
+            else:
+                functions += len(selected)
+    if verification_source_sha256(ROOT) != source:
+        raise ValueError("Backend 测试期间源码已变化")
+    print(f"Backend 单元测试通过 {units} 项，常规功能测试通过 {functions} 项")
+    return 0
+
+
+def run_local_preflight(case=None):
     """始终只运行配置解析反例。缺少正式授权时不从其他入口降级到此处。"""
     started = time.monotonic()
     check_local_inputs(strict=True)
@@ -3171,9 +3278,10 @@ def run_local_preflight():
     with backend_output():
         host = HostTarget("preflight", REQUIRED_PREFLIGHT_CASES, local=True)
         # 内层反例也据此把单线程约束传给隔离的预检进程。
-        status = host.run({"RUST_TEST_THREADS": "1"}, selected=LOCAL_PREFLIGHT_CASES)
-    print(f"局部预检 {len(LOCAL_PREFLIGHT_CASES)} 项，退出码 {status}，"
-          f"其余 {len(host.found - LOCAL_PREFLIGHT_CASES)} 项未执行", flush=True)
+        selected = local_backend_selection("preflight", host.found, case)
+        status = host.run({"RUST_TEST_THREADS": "1"}, selected=selected)
+    print(f"局部预检 {len(selected)} 项，退出码 {status}，"
+          f"其余 {len(host.found - selected)} 项未执行", flush=True)
     return status
 
 
@@ -4172,12 +4280,12 @@ def discover_storage(build, progress):
         progress.write("built", name=name, cached=cached, digest=programs[name].identities[executable][-1])
     storage, checks = programs["storage"], programs["preflight"]
     found = storage.discover(REQUIRED_STORAGE_ADMISSION_CASES | WORKER_STORAGE_CASES
-                             | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION})
+                             | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION}, storage=True)
     preflight_cases = checks.discover(REQUIRED_PREFLIGHT_CASES)
     if preflight_cases != REQUIRED_PREFLIGHT_CASES:
         raise ValueError("完整预检目标与本批清单不符")
     fixtures = build.storage_fixtures(storage)
-    if fixtures[1].discover(REQUIRED_STORAGE_ADMISSION_CASES | {SOURCE_EXECUTION}) != found:
+    if fixtures[1].discover(REQUIRED_STORAGE_ADMISSION_CASES | {SOURCE_EXECUTION}, storage=True) != found:
         raise ValueError("第二份因子构建测试程序与本批清单不符")
     launcher = build.preflight_launcher()
     build.verify()
@@ -9670,9 +9778,12 @@ class LinuxProgram:
                     env[LOCAL_INPUTS[key]] = day if key == SERIES else target
         return command, env
 
-    def discover(self, required):
+    def discover(self, required, *, storage=False):
         start = time.monotonic()
-        found = discover_named_tests(self.command(), required, (), env=clean_environment(), verify_target=self.verify)
+        found, ignored = libtest_inventory(self.command(), (), env=clean_environment(), verify_target=self.verify)
+        require_tests(found, ignored, required)
+        if storage:
+            verify_storage_inventory(found, ignored, complete=True)
         print(f"Linux 发现 {len(found)} 项，用时 {time.monotonic()-start:.3f}s", flush=True)
         return found
 
@@ -9858,7 +9969,8 @@ def linux_worker(selected):
     try:
         with linux_build(dependencies=name != "claim_schedule") as build:
             program = build.backend(name)
-            discovered = program.discover(CLAIM_SCHEDULE if name == "claim_schedule" else TARGET_WORKER_CASES)
+            discovered = program.discover(CLAIM_SCHEDULE if name == "claim_schedule" else TARGET_WORKER_CASES,
+                                          storage=name == "storage")
             if name == "claim_schedule" and discovered != CLAIM_SCHEDULE:
                 raise ValueError("首次认领调度专项发现额外用例")
             for test in ordered:
@@ -9944,3 +10056,220 @@ def linux_test(area, selected=None, *, extend=False, timing=None):
                 return linux_probe("bootstrap", locks)
         return linux_worker(selected)
     raise ValueError(f"尚未接入的 Linux 验证用途 {area}")
+
+
+def memory_stop_pid(frame, kind, sequence, child):
+    """只允许首次绑定登记子进程，其余请求须来自同一轮、同一子进程。"""
+    pid = int.from_bytes(frame[5:9], "big")
+    bound = child == 0 and 1 < pid < 2**31 if kind == b"B" else pid == child
+    if len(frame) != 25 or frame[:5] != kind + sequence.to_bytes(4, "big") or not bound:
+        raise ValueError("停验控制帧的操作、序号或子进程不符")
+    return pid
+
+
+def forward_stop_frames(channel):
+    with channel:
+        while frame := channel.recv_bytes():
+            channel.send_bytes(frame)
+
+
+@contextmanager
+def memory_stop_outputs():
+    """从派发许可到停验，始终使用同一个转发进程和同一条日志管道。"""
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    control, remote = ctx.Pipe()
+    reader, writer = os.pipe()
+    with (control, remote, os.fdopen(reader, "rb", buffering=0) as log, os.fdopen(writer, "wb", buffering=0) as sink,
+          closing(ctx.Process(target=forward_stop_frames, args=(remote,))) as front):
+        front.start()
+        remote.close()
+        try:
+            yield front, log, sink, control
+        finally:
+            if front.is_alive():
+                front.kill()
+            front.join()
+
+
+def check_stop_delivery(outputs, frame, end, *, expected=None):
+    front, log, sink, control = outputs
+    failure = None
+    if not front.is_alive():
+        failure = "front_exit"
+    else:
+        control.send_bytes(frame)
+        if not control.poll(time_left(end)) or control.recv_bytes() != frame:
+            raise ValueError("停验前端未转发原帧")
+        try:
+            if sink.write(frame) != len(frame) or log.read(len(frame)) != frame:
+                raise ValueError("停验日志未收到原帧")
+        except BrokenPipeError:
+            failure = "log_failure"
+    if failure != expected:
+        raise ValueError(f"停验故障与预期不符，实际 {failure}，预期 {expected}")
+    return failure
+
+
+def memory_stop_scenario(channel, owner, identity, scenario, end):
+    """单独看护一次许可。原 Rust 进程持有 Child，并负责发信号、等待和验证不可重启。"""
+    def read(size):
+        data = bytearray()
+        while len(data) < size:
+            channel.settimeout(time_left(end))
+            part = channel.recv(size - len(data))
+            if not part:
+                raise ValueError("停验控制流提前关闭")
+            data.extend(part)
+        return bytes(data)
+
+    def late(frame):
+        # 等原持有者报告过期，再交付原应答。不能用定时等待猜测许可是否过期。
+        if read(1) != b"!":
+            raise ValueError("未确认停验许可过期")
+        channel.sendall(frame)
+
+    def supervise(stack):
+        if read(32) != identity:
+            raise ValueError("停验监督对象与批次、工件或场景不符")
+        hello = read(25)
+        memory_stop_pid(hello, b"H", 0, 0)
+        token = hashlib.sha256(identity + hello).digest()[:16]
+        if scenario == "wrong_binding":
+            channel.sendall(hello[:9] + bytes([token[0] ^ 1]) + token[1:])
+            return 0, None
+        channel.sendall(hello[:9] + token)
+        permit = read(25)
+        memory_stop_pid(permit, b"P", 1, 0)
+        if scenario == "late_grant":
+            late(permit)
+            return 0, None
+        outputs = None
+        if scenario in ("normal", "front_exit", "log_failure"):
+            outputs = stack.enter_context(memory_stop_outputs())
+            check_stop_delivery(outputs, permit, end)
+        channel.sendall(permit)
+        child, fd, sequence = 0, None, 2
+        if scenario != "queued":
+            binding = read(25)
+            # 创建尚未完成时原监督线程仍会发心跳，允许确认但不再派发。
+            while binding[:1] == b"T":
+                memory_stop_pid(binding, b"T", sequence, 0)
+                if outputs:
+                    check_stop_delivery(outputs, binding, end)
+                channel.sendall(binding)
+                sequence += 1
+                binding = read(25)
+            child = memory_stop_pid(binding, b"B", sequence, 0)
+            fd = os.pidfd_open(child)
+            stack.callback(os.close, fd)
+            if child == owner or os.getpgid(child) != owner or select.select([fd], [], [], 0)[0]:
+                raise ValueError("停验子进程不属于原进程组或已退出")
+            channel.sendall(binding)
+            sequence += 1
+        beat = read(25)
+        memory_stop_pid(beat, b"T", sequence, child)
+        if scenario == "missed":
+            late(beat)
+        elif scenario == "broken":
+            channel.shutdown(socket.SHUT_WR)
+        elif scenario == "replay":
+            channel.sendall(permit)
+        else:
+            if outputs:
+                front, log, _, _ = outputs
+                if scenario == "front_exit":
+                    front.terminate()
+                    front.join(time_left(end))
+                    if front.exitcode != -signal.SIGTERM:
+                        raise ValueError("原停验前端未按预期提前退出")
+                elif scenario == "log_failure":
+                    log.close()
+                expected = None if scenario == "normal" else scenario
+                failure = check_stop_delivery(outputs, beat, end, expected=expected)
+                if failure:
+                    print(f"原通道发生 {failure}，撤销派发许可", flush=True)
+                else:
+                    # 正常对照必须先完成一次真实心跳，再由下一帧主动停派。
+                    channel.sendall(beat)
+                    beat = read(25)
+                    memory_stop_pid(beat, b"T", sequence + 1, child)
+                    check_stop_delivery(outputs, beat, end)
+            channel.sendall(b"X" + beat[1:])
+        return child, fd
+
+    with ExitStack() as stack:
+        child, fd = supervise(stack)
+        if read(5) != b"R" + child.to_bytes(4, "big") or channel.recv(1):
+            raise ValueError("停验回收记录、原进程或控制流结束位置不符")
+        if child and not select.select([fd], [], [], 0)[0]:
+            raise ValueError("未观察到停验子进程退出")
+    return child
+
+
+def supervise_memory_stop(host, name):
+    cases = ("wrong_binding", "late_grant", "queued", "normal", "front_exit", "broken",
+             "missed", "paused", "refuse", "replay", "reconnect", "log_failure")
+    parent, batch, nonce, digest = os.getpid(), str(uuid4()), uuid4().hex, host.identity[-1]
+    with tempfile.TemporaryDirectory(dir="/tmp") as root, ExitStack() as stack:
+        listeners = {}
+        for scenario in cases:
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            listener.bind(os.path.join(root, scenario))
+            listener.listen(1)
+            listeners[scenario] = listener
+        env = dict(test_environment(), OA_STOP_PARENT=str(parent), OA_STOP_DIR=root, OA_STOP_BATCH=batch,
+                   OA_STOP_NONCE=nonce, OA_STOP_TARGET=digest)
+        command = [str(host.path), "--exact", name, "--test-threads=1", "--color", "never"]
+        host.verify()
+        expected = []
+        with subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as task:
+            try:
+                # 首次连接前 Rust 须完整重算测试程序摘要。核验与故障场景分别限时。
+                end = monitor_ns() + 30 * SECOND
+                owner = os.pidfd_open(task.pid)
+                stack.callback(os.close, owner)
+                for scenario, listener in listeners.items():
+                    print(f"独立停验 {scenario}", flush=True)
+                    if select.select([listener, owner], [], [], time_left(end))[0] != [listener]:
+                        raise ValueError(f"停验用例在 {scenario} 握手前退出或超期")
+                    listener.settimeout(time_left(end))
+                    with listener.accept()[0] as channel:
+                        listener.close()  # 每个场景只有一次连接，重连必须失败。
+                        credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                        pid, uid, _ = struct.unpack("iII", credentials)
+                        if (pid, uid) != (task.pid, os.geteuid()) or os.getpgid(pid) != pid:
+                            raise ValueError("停验监督连接与原测试进程不符")
+                        if not expected:
+                            end = monitor_ns() + 30 * SECOND
+                        binding = f"{name} {batch} {nonce} {parent} {pid} {digest} {scenario}"
+                        identity = hashlib.sha256(binding.encode()).digest()
+                        child = memory_stop_scenario(channel, pid, identity, scenario, end)
+                        expected.append(f"ONLYALPHA_TEST stopped {scenario} {child}\n")
+                output, error = task.communicate(timeout=time_left(end))
+            finally:
+                if task.returncode is None:
+                    # 未回收的组长仍持有原身份。异常时也须收回暂停或拒绝退出的子进程。
+                    os.killpg(task.pid, signal.SIGKILL)
+                    task.wait()
+                require_group_exit(task)
+        if error != "".join(expected) or named_result(output, task.returncode, {name}, host.found):
+            raise ValueError("停验监督缺少逐场景回收证据或精确用例结果")
+        print(f"{name} 通过，独立监督 {len(expected)} 个无库场景")
+
+
+def run_memory_stop():
+    from issue.selection import MEMORY_STOP
+
+    if not hasattr(os, "pidfd_open") or not hasattr(socket, "SO_PEERCRED"):
+        raise ValueError("当前环境无法核验停验连接身份与原进程退出")
+    check_local_inputs(strict=True)
+    with backend_output():
+        host = HostTarget("storage", {MEMORY_STOP}, local=True)
+        try:
+            supervise_memory_stop(host, MEMORY_STOP)
+        finally:
+            host.verify(final=True)
+    return 0

@@ -14,6 +14,46 @@ from support.libraries import (
 
 
 def check_cargo_artifact_discovery():
+    from support import _backend_checks as checks
+
+    # 只有受控签发子进程可以忽略。登记以外、漏挂、误忽略、漏标忽略都必须拒绝。
+    helpers = {checks.ROLE_INPUTS, checks.ISSUER_SNAPSHOTS, checks.COMMIT_RELAY}
+    known = checks.storage_inventory()
+    if not {"control::memory_stop_prevents_restart", *helpers, *CONTROL_CASES} <= known:
+        raise ValueError("正式 Storage 清单遗漏停验、签发或控制用例")
+    checks.verify_storage_inventory(known, helpers, complete=True)
+    for found, ignored in (
+        (known | {"unclassified"}, helpers),
+        (known - {checks.LEASE_DEADLINE}, helpers),
+        (known, helpers | CONTROL_CASES),
+        (known, helpers - {checks.ROLE_INPUTS}),
+    ):
+        reject("Storage", checks.verify_storage_inventory, found, ignored, complete=True)
+    ordinary = checks.local_storage_cases()
+    if not CONTROL_CASES <= ordinary or ordinary - known or ordinary & (
+        helpers | checks.REQUIRED_STORAGE_ADMISSION_CASES | checks.TAKEOVER_DISCOVERY
+        | {"control::memory_stop_prevents_restart", checks.PROBE, checks.SERIES}
+    ):
+        raise ValueError("常规功能测试遗漏控制用例或引入受控专项")
+    reject("常规", checks.local_backend_selection, "storage", known, checks.PROBE)
+    reject("常规", checks.local_backend_selection, "preflight", checks.REQUIRED_PREFLIGHT_CASES,
+           "configured_isolated_databases_pass_backend_preflight")
+    if checks.local_backend_selection("lib", {"a", "b"}, "a") != {"a"}:
+        raise ValueError("根包单测未按全名选择")
+    for kind in ("lib", "bin"):
+        reject("为空", checks.local_backend_selection, kind, set(), None)
+    targets = [dict(kind=[kind], name=name, test=True, src_path=str(checks.ROOT / src))
+               for kind, name, src in (("lib", "onlyalpha", "src/lib.rs"), ("bin", "OnlyAlpha", "src/main.rs"))]
+    targets.extend(dict(kind=["test"], name=name, test=True, src_path=str(checks.ROOT / "tests/support" / name / "main.rs"))
+                   for name in ("cli", "preflight", "storage"))
+    package = dict(name="onlyalpha", id="root", manifest_path=str(checks.ROOT / "Cargo.toml"))
+    for items in (targets, targets[:-1], targets + [dict(targets[-1], name="unassigned")]):
+        metadata = dict(packages=[dict(package, targets=items)], workspace_members=["root"])
+        if items is targets:
+            checks.verify_backend_targets(metadata)
+        else:
+            reject("未归类", checks.verify_backend_targets, metadata)
+
     with TemporaryDirectory() as directory:
         debug = Path(directory).resolve() / "debug"
         deps = debug / "deps"

@@ -41,7 +41,30 @@ def check_worker_group_selection():
             or linux_worker_inputs([lease]) or lease in WORKER_SCHEDULE_CASES):
         raise ValueError("租约期限反例只能在正式目标上独立无库运行")
     reject("不支持", worker_selection, {lease}, linux=False)
-    reject("未接入", selected_cases, "worker-local", "control::memory_stop_prevents_restart", None)
+    stop = "control::memory_stop_prevents_restart"
+    if selected_cases("worker-local", None, "memory-stop") != {stop}:
+        raise ValueError("停验监督未独立选择原用例")
+    reject("独立停验", selected_cases, "worker-local", stop, None)
+    reject("只能选择", selected_cases, "worker-local", lease, "memory-stop")
+    reject("不支持", worker_selection, {stop}, linux=False)
+    reject("不支持", worker_selection, {stop}, linux=True)
+    # 只有原子进程的首个绑定帧能登记 PID。重放、错序和换绑均不能继续派发。
+    frame = b"B" + (2).to_bytes(4, "big") + (42).to_bytes(4, "big") + bytes(range(16))
+    if checks.memory_stop_pid(frame, b"B", 2, 0) != 42:
+        raise ValueError("停验子进程登记错误")
+    reject("停验控制帧", checks.memory_stop_pid, frame, b"B", 3, 0)
+    reject("停验控制帧", checks.memory_stop_pid, frame, b"P", 2, 0)
+    reject("停验控制帧", checks.memory_stop_pid, frame, b"B", 2, 42)
+    reject("停验控制帧", checks.memory_stop_pid, b"T" + frame[1:], b"T", 2, 43)
+    # 监督必须先通过原通道交付许可。健康通道不得被记作退出或日志故障。
+    end = checks.monitor_ns() + 5 * checks.SECOND
+    with checks.memory_stop_outputs() as outputs:
+        checks.check_stop_delivery(outputs, frame, end)
+        for failure in ("front_exit", "log_failure"):
+            reject("故障", checks.check_stop_delivery, outputs, frame, end, expected=failure)
+        outputs[1].close()
+        checks.check_stop_delivery(outputs, frame, end, expected="log_failure")
+        reject("故障", checks.check_stop_delivery, outputs, frame, end, expected="front_exit")
     for group, expected in ((None, WORKER_SCHEDULE_CASES), ("control", CONTROL_CASES),
                             ("series", {SERIES}), ("probe", {PROBE}),
                             ("lifecycle", PROCESS_PROBES.keys()), ("terminal", TERMINAL_OBSERVATIONS.keys()),
