@@ -1,6 +1,6 @@
 //! Explicit historical Bar acquisition through an installed data-source component.
 use super::{
-    SourceProofError::{InvalidRequest, Mismatch, MissingEvidence, Unavailable},
+    SourceProofError::{BudgetExceeded, InvalidRequest, Mismatch, MissingEvidence, Unavailable},
     catalog::Scope,
     fingerprint, is_digest, physical,
     publication::{self, PublicationError, PublishedRevision},
@@ -481,10 +481,29 @@ impl From<PublicationError> for AdmissionError {
     fn from(error: PublicationError) -> Self {
         match error {
             PublicationError::Integration(error) => error,
-            PublicationError::Source(error) => error.into(),
+            // 采集按已发布来源的能力拒绝冲突。研究输入预算只属于 Dataset 绑定。
+            PublicationError::Source(Unavailable) => Self::Unavailable,
+            PublicationError::Source(MissingEvidence) => Self::MissingEvidence,
+            PublicationError::Source(InvalidRequest | Mismatch | BudgetExceeded) => Self::Conflict,
             PublicationError::Storage(error) => error.into(),
             PublicationError::AcquisitionInProgress => Self::Conflict,
             PublicationError::OutcomeUnknown { .. } => Self::OutcomeUnknown,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquisition_keeps_source_conflicts_separate_from_research_input_errors() {
+        for error in [InvalidRequest, Mismatch, BudgetExceeded] {
+            let failure = AdmissionError::from(PublicationError::Source(error));
+            assert_eq!(
+                crate::admission::admission_error(failure)["code"],
+                "CONFLICT"
+            );
         }
     }
 }

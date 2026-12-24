@@ -207,6 +207,7 @@ impl NoveltyAuthority {
                     AdmissionError::MissingEvidence => Error::Missing,
                     AdmissionError::NoveltyExtensionMissing => Error::MissingExtension,
                     AdmissionError::Unavailable
+                    | AdmissionError::InputBudgetExceeded
                     | AdmissionError::Configuration(_)
                     | AdmissionError::Denied => Error::Unavailable,
                     AdmissionError::OutcomeUnknown => Error::OutcomeUnknown,

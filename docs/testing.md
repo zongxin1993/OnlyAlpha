@@ -571,7 +571,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 | `supervision::interrupt_after_handshake` | 派发已获许可，原派发锁、管道和派发事件一致，在首个结果输出前中断 |
 | `supervision::abnormal_exit_after_success` | 原协议完整成功尾帧及 EOF 后核实异常退出，拒绝候选 |
 | `supervision::wrong_exit_after_rejection` | 合法拒绝经过复算，但原进程退出码不匹配，不能认定业务拒绝 |
-| `supervision::slot_reused_after_confirmed_launch_failure` | 同一 Worker 中 D 持续受监督并续租。另一槽 A 完成发布后认领 B，保留 B 创建失败的原始错误，收尾后 C 在该槽启动并完成发布 |
+| `supervision::slot_reused_after_confirmed_launch_failure` | 同一 Worker 中 D 持续受监督并续租。另一槽 A 完成发布后认领 B，保留 B 创建失败的原始错误，收尾后 C 在该槽启动并完成发布。D 首次发布确认后，原会话复用原许可和候选，在第二笔事务中取得同摘要的 `AlreadyPublished`。核对唯一获胜 Attempt、修订、四成员及独立读回 |
 | `attempt::renewal_loses_after_lock_expiry` | 原租约有效时受阻，在锁上限内跨期放行。共用资格判定返回 `Lost`，事务零更新并回滚 |
 | `attempt::renewal_lock_timeout` | 实际续租先收到 PostgreSQL 锁超时，核对回滚、原会话撤销和独立重开 |
 | `attempt::mixed_queue_same_timestamp` | 仅控制受理取时，按三份 RESEARCH、两份 BACKTEST 原回执重开。核对现货优先、同类 ID、跨页上界、前两项忙、异代排除和两份真实派发输入 |

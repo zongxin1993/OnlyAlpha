@@ -128,6 +128,10 @@ separate release units or external control APIs.
 
 [内存管理](../src/memory.rs)在 Worker 控制宿主内协调逻辑字节额度。[作业资源](../src/worker/job_memory.rs)从重开原件前开始预留，随排队输入、监督任务和未发布候选移交。双槽并发许可、数据库执行权和内存预留分别核验。可重建缓存按领域管理，计算工作区按任务隔离，交易运行状态继续由 Runtime 及各业务组件维护。详见[作业内存管理](job-execution-contract.md#作业内存管理)。
 
+研究受理与 Worker 重开原件时都保留[输入失败原因](job-execution-contract.md#生命周期和失败分类)。单项超限不得裁剪样本，宿主临时容量不足时延后准备。已确认的发布可在原获胜许可下复核幂等性。提交结果未知时撤销不确定的会话，按原 Run 查证，禁止重发。任务进度、子进程正常退出和缓存命中均不能证明发布成功。
+
+第三阶段允许受理宿主释放单写锁后由 Worker 接管。第四阶段接入常驻服务时，按[控制调度约束](adr/0158-worker-heartbeat-and-control-session.md)保留唯一写会话、续租和收尾时隙，限制等待的普通请求。耗时的行情读取和输入装配在写事务外完成，短事务内重新确认授权、修订、冻结绑定及执行代际。按[产品传输契约](architecture/product-transport-contracts.md)分别查询原提交、Run 与当前 Attempt、指定发布的内容。每次按主体和资源授权，状态查询不读取完整报告，不另建任务状态表。
+
 The target control API must remain responsive under bounded execution load. Execution workers may claim only work admitted to their exact implementation/Generation. Agent clients use the formal versioned API.
 External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host
 through versioned WIT. The composition supplies actual I/O, credentials and durable-owner ports; pure computation

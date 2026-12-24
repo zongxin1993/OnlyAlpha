@@ -435,6 +435,7 @@ pub(crate) fn admission_error(error: AdmissionError) -> Value {
         AdmissionError::Configuration(_) => "CONFIGURATION",
         AdmissionError::Denied => "DENIED",
         AdmissionError::MissingEvidence => "MISSING_EVIDENCE",
+        AdmissionError::InputBudgetExceeded => "RESEARCH_INPUT_BINDING_BUDGET_EXCEEDED",
         AdmissionError::NoveltyExtensionMissing => "NOVELTY_EXTENSION_MISSING",
         AdmissionError::Corrupt => "CORRUPT",
         AdmissionError::Unavailable => "UNAVAILABLE",

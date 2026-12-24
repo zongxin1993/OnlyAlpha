@@ -2421,6 +2421,10 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
     progress.write("exit", case, code=code, us=(time.monotonic_ns() - started) // 1000,
                    stages=sorted(stages), timing="observed" if stages else "no_completed_stage")
     status = named_result(stdout, code, {case.name}, discovered)
+    if deployment is not None and not deployment.settled:
+        if not status:
+            raise ValueError("签发操作或撤权尚未收尾")
+        print("签发操作或撤权尚未收尾，保留原用例退出码和失败位置", file=sys.stderr)
     if status:
         if sensitive:
             # 不输出请求、断言值和登录。只记录已知测试源码中的失败位置。
@@ -4063,6 +4067,7 @@ class DeploymentCases:
             raise ValueError("缺少独立部署辅助目标")
         self.pending = self.relay = self.scratch = None
         self.started = False
+        self.settled = False
 
     def role_identities(self):
         result = {}
@@ -4253,9 +4258,9 @@ class DeploymentCases:
                 reply = self.dispatch(json.loads(line[len(marker):]))
                 child.stdin.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
                 child.stdin.flush()
-            if (self.pending is not None or self.admin.connection is not None or self.admin.disabled
-                    or self.role_identities() != self.identities):
-                raise ValueError("签发操作或撤权尚未收尾")
+            # 先记录原状态。外层取得 libtest 结果后再判定，清理不能覆盖原失败位置。
+            self.settled = (self.pending is None and self.relay is None and self.admin.connection is None
+                            and not self.admin.disabled and self.role_identities() == self.identities)
         finally:
             child.stdin.close()
             try:
@@ -4290,7 +4295,7 @@ def case_fields(env, name, *, deployment=None):
         fields.update(INGEST_FIELDS)
     if name == CHECK_EXTENSION:
         fields = DATABASE_FIELDS | {"LINUX_RESEARCH_BIN_A", "SEMANTIC_STORE_ROOT"}
-    elif DIAGNOSTICS.get(name, name) in TAKEOVER_GROUPS["queue"]:
+    elif name == LAUNCH or DIAGNOSTICS.get(name, name) in TAKEOVER_GROUPS["queue"]:
         fields.difference_update({"BACKTEST_PREPARATION_FIXTURE", "BINANCE_SPOT_EXCHANGE_INFO_PATH"})
     if name == OBSERVER:
         # Queue::open 同样执行双库只读预检。诊断队列还要从 A 的实际能力重建作用域。
@@ -4761,7 +4766,7 @@ def day_originals(root):
     if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
         raise ValueError("缺少规范的 ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR")
     catalog = ROOT / "test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json"
-    target_digest(catalog, "8804440f249ede9c75fcdb7bad992f031b23351b281b94c2c12f26a7da2b4da1")
+    target_digest(catalog, "2c31817587a5f68da8f59ac98b2ab8d440dc19526b1688fcb37e6bb4f4dced79")
     pins = json.loads(catalog.read_bytes())
     files = {}
 
