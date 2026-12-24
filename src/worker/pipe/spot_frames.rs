@@ -160,24 +160,28 @@ impl Write for Blocks {
     }
 }
 impl<F: FnMut(usize) -> io::Result<()>> Write for BlockWriter<'_, F> {
-    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
-        let blocks = &mut *self.blocks;
-        let written = bytes.len();
-        let next = blocks.len.checked_add(written).ok_or_else(invalid)?;
-        while !bytes.is_empty() {
-            if blocks.parts.last().is_none_or(|p| p.len() == CHUNK) {
-                u32::try_from(blocks.parts.len()).map_err(|_| invalid())?;
-                (self.reserve)(CHUNK)?;
-                blocks.parts.try_reserve(1).map_err(io::Error::other)?;
-                let mut part = Vec::new();
-                part.try_reserve_exact(CHUNK).map_err(io::Error::other)?;
-                blocks.parts.push(part);
-            }
-            let part = blocks.parts.last_mut().ok_or_else(invalid)?;
-            let (head, tail) = bytes.split_at(bytes.len().min(CHUNK - part.len()));
-            part.extend_from_slice(head);
-            bytes = tail;
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
         }
+        let blocks = &mut *self.blocks;
+        // 一次只写当前块。write_all 在下一次调用申请新块，失败不会掩盖已写前缀。
+        let used = blocks.parts.last().map_or(0, Vec::len);
+        let new_block = used == 0 || used == CHUNK;
+        let written = bytes
+            .len()
+            .min(if new_block { CHUNK } else { CHUNK - used });
+        let next = blocks.len.checked_add(written).ok_or_else(invalid)?;
+        if new_block {
+            u32::try_from(blocks.parts.len()).map_err(|_| invalid())?;
+            (self.reserve)(CHUNK)?;
+            blocks.parts.try_reserve(1).map_err(io::Error::other)?;
+            let mut part = Vec::new();
+            part.try_reserve_exact(CHUNK).map_err(io::Error::other)?;
+            blocks.parts.push(part);
+        }
+        let part = blocks.parts.last_mut().ok_or_else(invalid)?;
+        part.extend_from_slice(&bytes[..written]);
         blocks.len = next;
         Ok(written)
     }
