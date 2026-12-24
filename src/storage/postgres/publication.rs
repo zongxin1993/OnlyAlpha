@@ -315,7 +315,7 @@ pub(crate) async fn publish(
                         insert(tx, claim, prepared).await?;
                         tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
                     }
-                    scope.verify_candidate(tx, claim, prepared).await?;
+                    scope.verify_candidate(tx, prepared).await?;
                     let digest = prepared.inventory.fingerprint.clone();
                     Ok::<_, Error>(if hold.is_some() {
                         Outcome::Published(digest)

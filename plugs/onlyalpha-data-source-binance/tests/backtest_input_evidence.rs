@@ -40,7 +40,7 @@ const OFFICIAL_FUNDING_SHA: &str =
     "480fb0679d7953eba1593cc3368e7e4d945072ed5ef03eaef431f2b42db7eed5";
 const ARCHIVE_SOURCE_PINS: &[u8] =
     include_bytes!("../../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json");
-const ARCHIVE_PINS_SHA: &str = "8804440f249ede9c75fcdb7bad992f031b23351b281b94c2c12f26a7da2b4da1";
+const ARCHIVE_PINS_SHA: &str = "2c31817587a5f68da8f59ac98b2ab8d440dc19526b1688fcb37e6bb4f4dced79";
 const DAY_START_MS: i64 = 1_796_083_200_000;
 const DAY_END_MS: i64 = 1_796_169_600_000;
 
@@ -154,7 +154,7 @@ fn retained_official_funding() -> Vec<u8> {
         1_796_054_340_000,
         1_796_169_660_000,
         1000,
-        "f277ffa8c71d7d3ddeb4ac2826d9ca4b7a1b14cf1aed133bde68205a65e9ce33",
+        "51bcf1bf0caf99c59aa6a50253f65c43c723edf0dc7cdc57d0f19ee1fe1cf1c3",
     );
     assert_eq!(body, OFFICIAL_FUNDING);
     body
@@ -168,25 +168,25 @@ fn verify_official_funding_pagination() {
             "funding-paged-1",
             1_796_054_340_000,
             2,
-            "a5253bde30a56923b6397258bd940583634a5c932686da8bfb81e6a49b53512d",
+            "f794b406fc86ecec15d25f78cb1ca13a675a94e19caa48c252c1c015ce1156e8",
         ),
         (
             "funding-paged-2",
             1_796_083_200_001,
             2,
-            "2ac0db83b3b07f05913cbdc05980a0872204bbce8499f066a777ca514abe0c33",
+            "8480e491b6fe20d614137d351c1b2eb508bda2942b6327b87995166f9c6e7d40",
         ),
         (
             "funding-paged-3",
             1_796_140_800_008,
             1,
-            "d9365f1d7ab43d658a6dc85f04ba0a2745054ff825417812d60150e0df6b62c2",
+            "1325393a56afaff9922b8815f9f04ebf1610e48c916127026c660e490e97cd90",
         ),
         (
             "funding-after-right",
             1_796_169_600_001,
             0,
-            "6d8efe2a30b1d534173632708fe08d434f6a4fa777d4c889bec4ff416b8f87c7",
+            "efe7d2edea4a3a9a0a45d8d473653f80275bf813b9c253a1d1a746aa8e49d7f1",
         ),
     ] {
         if let Some(last) = observed.last() {
@@ -205,7 +205,7 @@ fn verify_official_funding_pagination() {
         1_796_140_800_007,
         1_796_140_800_007,
         2,
-        "5a5c44918568c067946a31c84079590a81097c5ab56b68b50ab2bd7fe8e53e7f",
+        "0ff5a4cbe851303e115e00f3ea81706f4a43082bd8ae13fb1081fa59a6cc9997",
     );
     assert_eq!(read_json(&exact).unwrap(), json!([range[3]]));
 }

@@ -15,12 +15,15 @@ pub(in crate::storage::postgres) async fn lock(
     claim: &Claim,
     proof: &VerifiedExecution,
 ) -> Result<Locked> {
+    // 已发布分支也只能由持原 Claim 的同一会话进入。重连后的观察走 reader。
+    if authority.backend() != &claim.backend {
+        return Err(Error::Lost);
+    }
     let locked = match unpublished(authority, claim.kind(), claim.run_id(), true).await {
         Err(Error::PublicationUnverified) => return Ok(Locked::Replay),
         other => other?,
     };
-    if authority.backend() != &claim.backend || !claim.active.matches_locked(locked.active.as_ref())
-    {
+    if !claim.active.matches_locked(locked.active.as_ref()) {
         return Err(Error::Lost);
     }
     let cancelling = locked.state == "CANCEL_REQUESTED";
@@ -76,13 +79,6 @@ pub(in crate::storage::postgres) struct Winner {
 }
 
 impl Winner {
-    pub(in crate::storage::postgres) fn matches(&self, claim: &Claim) -> bool {
-        self.attempt == *claim.attempt_id()
-            && self.worker == claim.worker()
-            && self.number == claim.number()
-            && self.fence == claim.fence()
-    }
-
     pub(in crate::storage::postgres) async fn verify(
         &self,
         tx: &Transaction<'_>,

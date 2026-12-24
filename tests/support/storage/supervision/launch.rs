@@ -333,6 +333,17 @@ async fn execute(
                 event.get("publication_fingerprint").is_some(),
                 name == "published"
             );
+            if i == 0 && name == "published" {
+                // D 的原许可仍在受限宿主内。第二个事务必须只读回同一组结果。
+                assert_eq!(
+                    event["replay_fingerprint"],
+                    event["publication_fingerprint"]
+                );
+                assert_eq!(event["replay_outcome"], "AlreadyPublished");
+            } else {
+                assert!(event.get("replay_fingerprint").is_none());
+                assert!(event.get("replay_outcome").is_none());
+            }
             for key in ["spawn_error", "stage"] {
                 assert_eq!(event.get(key).is_some(), name == "attempt_failed");
             }

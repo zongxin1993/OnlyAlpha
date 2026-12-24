@@ -44,11 +44,15 @@
 
 复用原 PostgreSQL statement_timeout／lock_timeout 预算，保留调用方更小值，系统设置查询限定 pg_catalog，避免临时同名表扩大预算。冻结绑定至多 256 KiB、成员至多 1024 项、单描述符至多 8 KiB、发布清单至多 1 MiB、所有正文合计至多 128 MiB。构建程序／证书各至多 8 MiB，解析后参数至多 256 KiB。读取结果前先检查 SQL 聚合大小，超限不先传输完整正文。这些是明确拒绝预算，不是吞吐验收门槛。
 
-PublicationError 区分 Denied、MissingEvidence、Unavailable、Integrity、Mismatch、Conflict、OwnershipLost、OutcomeUnknown、BudgetExceeded。服务不可用、锁或语句超时、操作性数据库错误不能被解释成内容不匹配。Research 受理将缺证、权限拒绝和预算超限分别映射为 `RESEARCH_INPUT_BINDING_MISSING`、`RESEARCH_INPUT_BINDING_ACCESS_DENIED` 和 `RESEARCH_INPUT_BINDING_BUDGET_EXCEEDED`；存储不可用与 owner 失效保留不可用语义，未知保留原 Command 的未知语义，完整读取后确定不匹配才报告损坏。这些诊断不能绕过正式 API 授权。
+PublicationError 区分 Denied、MissingEvidence、Unavailable、Integrity、Mismatch、Conflict、OwnershipLost、OutcomeUnknown、BudgetExceeded。服务不可用、锁或语句超时、操作性数据库错误不能被解释成内容不匹配。
+
+Research 受理和 Worker 重开输入时，来源核验先经过 Dataset 的错误分类。内部 Operator 对缺证和权限拒绝沿用 `MISSING_EVIDENCE` 和 `DENIED`，对研究输入超限返回 `RESEARCH_INPUT_BINDING_BUDGET_EXCEEDED`。存储不可用与 owner 失效保留不可用语义，未知保留原 Command 的未知语义，完整读取后确定原件损坏才报告损坏。行情采集独立按已发布来源的能力检查请求，周期与该来源冲突时返回 `CONFLICT`，不得创建采集意图。以上均属内部诊断，对外接口应按[作业契约](job-execution-contract.md#生命周期和失败分类)单独定义错误并核验授权。
 
 ## 验证与阶段边界
 
 恢复验证须使用隔离测试数据库、真实低权限 LOGIN 和实际事务。分别验证准备、锁、终态与成员、COMMIT、独立读取和不确定结果，不得用 Rust 内存完成或存储夹具替代正式发布证据。
+
+在[受限启动诊断](testing.md#存储用例的定向验证)中，仅对编译期分配的研究作业 D，在首次提交已确认后保留原许可至重放结束。此时只允许命中原赢家并比较完整内容。诊断不接收外部许可，不要求回测签发或行情规则快照。常规 Worker 不附加这笔事务。异正文与过期执行身份分别在仓储比较逻辑做反例，真实接管另验旧进程不能改写新赢家。提交结果未知、命令重投和重启只读查询均不得当作已确认的发布重放证据。
 
 构建、受理和执行结束分别由负责该事实的模块核验。外部 JSON、布尔值或任意摘要均不能授予许可。[研究受理](../src/admission/research.rs)核对纯因子修订、参数与认证、研究标签、数据集及封闭行情元数据，绑定来源、运行环境、输入轴和执行证据，在原 Run、授权与回执的同一事务内登记。重复受理只读取原登记。缺证或不匹配时不得从当前输入补写。冻结登记不证明物理行情已加载、执行已结束或结果已发布。
 

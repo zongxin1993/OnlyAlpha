@@ -553,13 +553,24 @@ async fn revoke_race(
     let mut child = host.issuer_ready(source, &operation, ACTOR, false);
     let node = isolated_config().get_user().unwrap().to_owned();
     let issuer = field(grant, "issuer_login");
+    let (mut commands, driver) = isolated_config().connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(driver);
+    let command = commands.transaction().await.unwrap();
     let sent = if prepare_first {
+        // 启动器就绪时签发映像尚未加载。在本次操作锁上确认签发事务已到达，
+        // 再让准备方等待 Integration，避免用真实的行锁时限等待进程启动。
+        command.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.backtest-source-operation:' || $1::text,0))",
+            &[&operation],
+        ).await.unwrap();
+        child.start();
+        let revoking = waiter(&command, issuer, None).await;
         let row = hold_integration(client, source).await;
         let sent = op.send("prepare_backtest", &req).await;
         // The preparation has taken its shared source lock and reached the Integration row.
         let preparing = waiter(&row, &node, None).await;
-        child.start();
-        waiter(&row, issuer, Some(preparing)).await;
+        command.rollback().await.unwrap();
+        assert_eq!(waiter(&row, issuer, Some(preparing)).await, revoking);
         row.rollback().await.unwrap();
         sent
     } else {
@@ -568,9 +579,6 @@ async fn revoke_race(
             'BACKTEST_PREPARATION')::text,0)",&[&host.namespace,&ACTOR,&field(source,"integration_id"),
             &field(source,"integration_revision_fingerprint"),&field(source,"source_id"),&field(source,"environment"),
             &field(source,"instrument_id")]).await.unwrap().get(0);
-        let (mut commands, driver) = isolated_config().connect(NoTls).await.unwrap();
-        let driver = tokio::spawn(driver);
-        let command = commands.transaction().await.unwrap();
         command.query_one("SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.product-command:' || $1::text,0))",
             &[&field(&req,"preparation_command_id")]).await.unwrap();
         let scope = client.transaction().await.unwrap();
@@ -595,10 +603,10 @@ async fn revoke_race(
         // original source scope. The issuer's committed decision is checked below.
         waiter(&after_decision, &node, None).await;
         after_decision.rollback().await.unwrap();
-        drop(commands);
-        driver.await.unwrap().unwrap();
         sent
     };
+    drop(commands);
+    driver.await.unwrap().unwrap();
     let (received, result) = op.receive().await;
     assert_eq!(sent, received);
     let revoked = host.decision(child, &operation, source, ACTOR, false);

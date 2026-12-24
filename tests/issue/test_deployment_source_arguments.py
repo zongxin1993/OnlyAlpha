@@ -1,15 +1,30 @@
 from __future__ import annotations
 
+from io import BytesIO
+from types import SimpleNamespace
 from .offline import reject
 from uuid import uuid4
 import json
 
 from support._backend_checks import (
-    INVALID_INSTALLATIONS, deployment_choice, fixture_integer, source_arguments,
+    DeploymentCases, INVALID_INSTALLATIONS, deployment_choice, fixture_integer, source_arguments,
 )
 
 
 def check_deployment_source_arguments():
+    # 子进程先退出时仍须回收签发操作，且不能让清理覆盖主用例的错误位置。
+    for pending in (False, True):
+        cleaned = []
+        child = SimpleNamespace(stdin=BytesIO(), stderr=BytesIO())
+        deployment = SimpleNamespace(
+            pending=SimpleNamespace(communicate=lambda **_: cleaned.append(True)) if pending else None,
+            admin=SimpleNamespace(connection=None, disabled=False, close=lambda: None),
+            relay=None, scratch=None, identities=(), role_identities=lambda: (),
+        )
+        if (list(DeploymentCases.observations(deployment, child)) or not child.stdin.closed
+                or deployment.settled != (not pending) or cleaned != ([True] if pending else [])):
+            raise ValueError("签发收尾状态与实际回收不一致")
+
     actor = "onlyalpha-storage-operator"
     peer = "onlyalpha-storage-observer-" + str(uuid4())
     grant = ["grant-backtest-source", str(uuid4()), actor, str(uuid4()), "a" * 64,

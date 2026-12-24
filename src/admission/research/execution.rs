@@ -46,7 +46,10 @@ impl AdmissionService {
             let binding = frozen_binding(&owner, namespace, run, &frozen)?;
             let (body, binding_fp) = canonical(&binding)?;
             let specification = digest(&frozen["specification"])?;
-            if body.len() > BINDING_LIMIT || receipt["binding_fingerprint"] != binding_fp
+            if body.len() > BINDING_LIMIT {
+                return Err(Error::InputBudgetExceeded);
+            }
+            if receipt["binding_fingerprint"] != binding_fp
                 || receipt["run_id"] != run || receipt["specification_fingerprint"] != specification
                 || specification != locator.specification_fingerprint {
                 return Err(Error::Corrupt);

@@ -8,7 +8,7 @@ from uuid import UUID
 
 from .offline import reject
 from support._backend_checks import (
-    DATABASE_FIELDS, MANUAL_FIXTURES, MIGRATION, OBSERVATION_DENIALS, PREFIX, STORAGE_FIELDS,
+    DATABASE_FIELDS, LAUNCH, MANUAL_FIXTURES, MIGRATION, OBSERVATION_DENIALS, PREFIX, STORAGE_FIELDS,
     BUSINESS_FIELDS, INGEST_FIELDS, SOURCE_EXECUTION, PUBLICATION_REPLY_LOSS, CHECK_EXTENSION, case_fields, case_inputs,
     derived_run, verify_source_executions, verify_source_start,
 )
@@ -34,6 +34,10 @@ def check_storage_observation_inputs():
     for name in (PUBLICATION_REPLY_LOSS, CHECK_EXTENSION):
         if PREFIX + "BACKTEST_PREPARATION_FIXTURE" in case_fields(config, name):
             raise ValueError("研究发布或扩展版本检查不应依赖回测来源选择")
+    launch = case_fields(config, LAUNCH)
+    if (PREFIX + "SOURCE_INSTALLATIONS" not in launch
+            or any(PREFIX + key in launch for key in ("BACKTEST_PREPARATION_FIXTURE", "BINANCE_SPOT_EXCHANGE_INFO_PATH"))):
+        raise ValueError("启动诊断须保留研究来源，且不得要求纯研究映像签发现货回测")
     listing = SOURCE_EXECUTION + ": test\n"
     reject("缺少", checked_discovery, MIGRATION + ": test\n", "", {SOURCE_EXECUTION})
     reject("忽略", checked_discovery, listing, listing, {SOURCE_EXECUTION})

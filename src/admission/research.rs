@@ -19,7 +19,7 @@ use crate::{
         FactorConfirmationError, FactorConfirmationService, PublishedFactor,
         load_confirmed_publication,
     },
-    market_source::{SourceProofError, verify_source_revision},
+    market_source::verify_source_revision,
     research_dataset::{DatasetError, DatasetStore, DatasetWindow, MaterializedDataset},
     research_novelty::{Error as NoveltyError, NoveltyAuthority, NoveltySubject},
     runtime_generation::{
@@ -266,7 +266,7 @@ impl AdmissionService {
             let source = verify_source_revision(
                 authority, &clickhouse, pin(&request.input["source_revision_fingerprint"])?,
                 &request.input["source_scope"],
-            ).await?;
+            ).await.map_err(DatasetError::from)?;
             let materialized = dataset.materialize(window, &source, &now)?;
             let bind = runtime.bind_work(
                 RunCommandKind::Research, subject, &run, request.generation()?,
@@ -406,7 +406,9 @@ impl AdmissionService {
                 }
                 let binding = frozen_binding(subject, self.settings.semantic_store(), run, &frozen)?;
                 let (binding_body, binding_fp) = canonical(&binding)?;
-                if binding_body.len() > crate::storage::attempt::BINDING_LIMIT { return Err(Error::Invalid); }
+                if binding_body.len() > crate::storage::attempt::BINDING_LIMIT {
+                    return Err(Error::InputBudgetExceeded);
+                }
                 let mut prepared = frozen.clone();
                 prepared["frozen_binding"] = binding;
                 let auth = json!({
@@ -490,7 +492,8 @@ impl AdmissionService {
             pin(&request.input["source_revision_fingerprint"])?,
             &request.input["source_scope"],
         )
-        .await?;
+        .await
+        .map_err(DatasetError::from)?;
         let rebuilt = DatasetStore::open(root)?.load_exact(materialization, window, &source)?;
         if rebuilt.manifest() != &frozen["dataset_manifest"]
             || rebuilt.lineage() != &frozen["dataset_lineage"]
@@ -844,23 +847,16 @@ impl From<BuildError> for Error {
     }
 }
 
-impl From<SourceProofError> for Error {
-    fn from(error: SourceProofError) -> Self {
-        match error {
-            SourceProofError::Unavailable => Self::Unavailable,
-            SourceProofError::MissingEvidence => Self::MissingEvidence,
-            _ => Self::Conflict,
-        }
-    }
-}
-
 impl From<DatasetError> for Error {
     fn from(error: DatasetError) -> Self {
         match error {
             DatasetError::Missing => Self::MissingEvidence,
             DatasetError::Busy | DatasetError::Unavailable => Self::Unavailable,
             DatasetError::OutcomeUnknown { .. } => Self::OutcomeUnknown,
-            _ => Self::Conflict,
+            DatasetError::BudgetExceeded => Self::InputBudgetExceeded,
+            DatasetError::Corrupt => Self::Corrupt,
+            DatasetError::Invalid | DatasetError::UnsupportedConstruction => Self::Invalid,
+            DatasetError::SourceMismatch => Self::Conflict,
         }
     }
 }
@@ -897,5 +893,39 @@ impl From<NoveltyError> for Error {
             NoveltyError::Conflict | NoveltyError::Stale => Self::Conflict,
             NoveltyError::OutcomeUnknown => Self::OutcomeUnknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market_source::SourceProofError;
+
+    #[test]
+    fn input_failures_keep_their_cause_at_admission() {
+        // LEAN #10418：读取超限不能退化为空样本，也不能让调用方按身份冲突处置。
+        let code = |error| crate::admission::admission_error(error)["code"].clone();
+        for error in [
+            DatasetError::from(SourceProofError::BudgetExceeded).into(),
+            DatasetError::BudgetExceeded.into(),
+        ] {
+            assert_eq!(code(error), "RESEARCH_INPUT_BINDING_BUDGET_EXCEEDED");
+        }
+        assert_eq!(code(DatasetError::Corrupt.into()), "CORRUPT");
+        assert_eq!(code(DatasetError::Missing.into()), "MISSING_EVIDENCE");
+        assert_eq!(code(DatasetError::Busy.into()), "UNAVAILABLE");
+        let research = |error: SourceProofError| code(DatasetError::from(error).into());
+        assert_eq!(research(SourceProofError::Unavailable), "UNAVAILABLE");
+        assert_eq!(research(SourceProofError::InvalidRequest), "INVALID");
+        assert_eq!(code(DatasetError::SourceMismatch.into()), "CONFLICT");
+        assert_eq!(
+            code(
+                DatasetError::OutcomeUnknown {
+                    materialization_id: "original".into(),
+                }
+                .into()
+            ),
+            "OUTCOME_UNKNOWN"
+        );
     }
 }

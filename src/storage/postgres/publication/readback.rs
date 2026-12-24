@@ -177,8 +177,26 @@ fn verify_research_factor(binding: &Value, spec: &Value) -> Result<()> {
 }
 
 impl Header {
-    // 已由同一事务核对原 Claim 与获胜 Attempt。清单一致后仍须逐件逐字节对比。
-    fn verify_replay(&self, prepared: &Prepared) -> Result<()> {
+    fn matches_execution(&self, run: &CommandId, join: &Value) -> Result<bool> {
+        let winner = &self.winner;
+        Ok(joined(
+            join,
+            run,
+            self.binding["runtime_generation"]
+                .as_str()
+                .ok_or(Error::Integrity)?,
+            &winner.attempt,
+            &winner.worker,
+            winner.number,
+            winner.fence,
+        ))
+    }
+
+    // publish 已核对候选与原 Claim。先核对持久赢家，再逐件核对清单和原文。
+    fn verify_replay(&self, run: &CommandId, prepared: &Prepared) -> Result<()> {
+        if !self.matches_execution(run, &prepared.join)? {
+            return Err(Error::OwnershipLost);
+        }
         if self.binding_id != prepared.binding_fingerprint
             || !self.matches(&prepared.inventory, &prepared.references)
         {
@@ -197,21 +215,7 @@ impl Header {
         valid(index.digests == digests)?;
         let ids = publication::verify(&self.binding, members).map_err(|_| Error::Integrity)?;
         let join = publication::join(members).map_err(|_| Error::Integrity)?;
-        let winner = &self.winner;
-        valid(
-            self.matches(&index, &ids)
-                && joined(
-                    &join,
-                    run,
-                    self.binding["runtime_generation"]
-                        .as_str()
-                        .ok_or(Error::Integrity)?,
-                    &winner.attempt,
-                    &winner.worker,
-                    winner.number,
-                    winner.fence,
-                ),
-        )
+        valid(self.matches(&index, &ids) && self.matches_execution(run, &join)?)
     }
 
     fn matches(&self, index: &Inventory, ids: &References) -> bool {
@@ -437,14 +441,10 @@ impl<'a> Scope<'a> {
     pub(super) async fn verify_candidate(
         &self,
         tx: &Transaction<'_>,
-        claim: &Claim,
         prepared: &Prepared,
     ) -> Result<()> {
         let head = self.header(tx).await?;
-        if !head.winner.matches(claim) {
-            return Err(Error::OwnershipLost);
-        }
-        head.verify_replay(prepared)?;
+        head.verify_replay(self.run, prepared)?;
         for (member, digest) in prepared.members.iter().zip(&prepared.inventory.digests) {
             let row = self.member(tx, &member.key).await?;
             verify_copy(
@@ -733,12 +733,32 @@ mod tests {
     }
 
     #[test]
+    fn late_attempt_cannot_replay_another_winners_publication() {
+        // River #1599：同一个 Run 再次运行时，原结果不能获得新 Attempt 的执行权。
+        let (binding, original) = research_candidate(&"a".repeat(64));
+        let run = CommandId::parse(binding["scope"]["run_id"].as_str().unwrap()).unwrap();
+        let mut row = research_row(binding, &original);
+        row.winner.number += 1;
+        assert!(matches!(
+            row.verify_replay(&run, &original),
+            Err(Error::OwnershipLost)
+        ));
+        row.winner.number -= 1;
+        row.winner.fence += 1;
+        assert!(matches!(
+            row.verify_replay(&run, &original),
+            Err(Error::OwnershipLost)
+        ));
+    }
+
+    #[test]
     fn same_winner_replay_requires_the_original_manifest_and_run_references() {
         let (binding, original) = research_candidate(&"a".repeat(64));
         let (_, other) = research_candidate(&"b".repeat(64));
         assert_eq!(other.join, original.join);
+        let run = CommandId::parse(binding["scope"]["run_id"].as_str().unwrap()).unwrap();
         let mut row = research_row(binding, &original);
-        row.verify_replay(&original).unwrap();
+        row.verify_replay(&run, &original).unwrap();
         for (member, digest) in original.members.iter().zip(&original.inventory.digests) {
             verify_copy(
                 member,
@@ -752,12 +772,21 @@ mod tests {
                 Err(Error::Conflict)
             ));
         }
-        assert!(matches!(row.verify_replay(&other), Err(Error::Conflict)));
+        assert!(matches!(
+            row.verify_replay(&run, &other),
+            Err(Error::Conflict)
+        ));
         let expected = std::mem::replace(&mut row.ids, other.references);
-        assert!(matches!(row.verify_replay(&original), Err(Error::Conflict)));
+        assert!(matches!(
+            row.verify_replay(&run, &original),
+            Err(Error::Conflict)
+        ));
         row.ids = expected;
         row.fingerprint = other.inventory.fingerprint;
-        assert!(matches!(row.verify_replay(&original), Err(Error::Conflict)));
+        assert!(matches!(
+            row.verify_replay(&run, &original),
+            Err(Error::Conflict)
+        ));
     }
 
     #[test]

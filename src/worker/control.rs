@@ -130,6 +130,32 @@ impl From<AdmissionError> for PreparationError {
     }
 }
 
+impl PreparationError {
+    fn skip_reason(self) -> Result<&'static str> {
+        match self {
+            Self::Memory(error) if crate::runtime_generation::diagnostic::ENABLED => {
+                Err(format!("输入资源检查未通过 {error:?}"))
+            }
+            Self::Memory(_) => Ok("INPUT_BUDGET"),
+            Self::Admission(error) if crate::runtime_generation::diagnostic::ENABLED => {
+                Err(message(error))
+            }
+            Self::Admission(error) => match error {
+                AdmissionError::Unavailable
+                | AdmissionError::Configuration(_)
+                | AdmissionError::OutcomeUnknown => Err(message(error)),
+                AdmissionError::MissingEvidence => Ok("MISSING_EVIDENCE"),
+                AdmissionError::Denied => Ok("DENIED"),
+                AdmissionError::InputBudgetExceeded => Ok("INPUT_BUDGET"),
+                AdmissionError::Corrupt => Ok("CORRUPT"),
+                AdmissionError::Invalid => Ok("INVALID"),
+                AdmissionError::NoveltyExtensionMissing => Ok("NOVELTY_EXTENSION_MISSING"),
+                AdmissionError::Conflict => Ok("MISMATCH"),
+            },
+        }
+    }
+}
+
 type PreparedRows = Vec<(CommandId, std::result::Result<Pending, PreparationError>)>;
 
 struct Deferred {
@@ -617,12 +643,34 @@ impl Batch {
                                 }
                                 message(error)
                             })?;
+                        #[cfg(feature = "worker-launch-diagnostic")]
+                        let rechecked =
+                            if slot.slot == 0 && matches!(&outcome, Outcome::Published(_)) {
+                                // 隔离范围内只有 D 使用槽 0。首次事务已确认，仍持有原许可和候选。
+                                // 复验失败不能反过来把已确认的首次发布报告为提交未知。
+                                *publication_identity = None;
+                                let repeated =
+                                    publish(session, &slot.claim, &slot.proof, &done.prepared)
+                                        .await
+                                        .map_err(message)?;
+                                let Outcome::AlreadyPublished(fingerprint) = repeated else {
+                                    return Err("原赢家复验未命中已确认的发布。".into());
+                                };
+                                Some(fingerprint)
+                            } else {
+                                None
+                            };
                         match outcome {
                             Outcome::Published(digest) | Outcome::AlreadyPublished(digest) => {
                                 if replay {
                                     self.output.report(done.event);
                                 }
                                 let mut event = slot.event(&self.generation, "published");
+                                #[cfg(feature = "worker-launch-diagnostic")]
+                                if let Some(fingerprint) = rechecked {
+                                    event["replay_outcome"] = json!("AlreadyPublished");
+                                    event["replay_fingerprint"] = json!(fingerprint);
+                                }
                                 event["publication_fingerprint"] = json!(digest);
                                 self.output.report(event);
                             }
@@ -736,30 +784,7 @@ impl Batch {
         for (id, pending) in rows {
             match pending {
                 Ok(job) => self.queue.push_back(job),
-                Err(PreparationError::Memory(error)) => {
-                    if crate::runtime_generation::diagnostic::ENABLED {
-                        return Err(format!("输入资源检查未通过 {error:?}"));
-                    }
-                    self.skip(&id, "INPUT_BUDGET");
-                }
-                Err(PreparationError::Admission(
-                    error @ (AdmissionError::Unavailable
-                    | AdmissionError::Configuration(_)
-                    | AdmissionError::OutcomeUnknown),
-                )) => return Err(message(error)),
-                Err(PreparationError::Admission(error))
-                    if crate::runtime_generation::diagnostic::ENABLED =>
-                {
-                    return Err(message(error));
-                }
-                Err(PreparationError::Admission(error)) => self.skip(
-                    &id,
-                    match error {
-                        AdmissionError::MissingEvidence => "MISSING_EVIDENCE",
-                        AdmissionError::Denied => "DENIED",
-                        _ => "MISMATCH",
-                    },
-                ),
+                Err(error) => self.skip(&id, error.skip_reason()?),
             }
         }
         Ok(())
@@ -1044,6 +1069,34 @@ pub(super) async fn run(generation: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_inputs_preserves_budget_corruption_and_unknown_outcomes() {
+        use crate::research_dataset::DatasetError;
+        let reopen =
+            |error: DatasetError| PreparationError::from(AdmissionError::from(error)).skip_reason();
+        for (error, reason) in [
+            (DatasetError::BudgetExceeded, "INPUT_BUDGET"),
+            (DatasetError::Corrupt, "CORRUPT"),
+            (DatasetError::Missing, "MISSING_EVIDENCE"),
+            (DatasetError::SourceMismatch, "MISMATCH"),
+        ] {
+            let failure = AdmissionError::from(error);
+            let expected = if crate::runtime_generation::diagnostic::ENABLED {
+                Err(failure.to_string())
+            } else {
+                Ok(reason)
+            };
+            assert_eq!(PreparationError::from(failure).skip_reason(), expected);
+        }
+        assert!(reopen(DatasetError::Unavailable).is_err());
+        assert!(
+            reopen(DatasetError::OutcomeUnknown {
+                materialization_id: "original".into()
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn confirmed_cancel_of_deferred_run_needs_no_input_or_memory() {
