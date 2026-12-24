@@ -4,6 +4,7 @@ use tokio::time::timeout;
 use tokio_postgres::{
     Client, Config, Connection, IsolationLevel, Socket, Transaction,
     config::{Host, SslMode},
+    error::SqlState,
     tls::{NoTls, NoTlsStream},
 };
 
@@ -250,10 +251,7 @@ async fn verify_transaction(
     )
     .await
     .map_err(|_| PreflightError::PostgresConnection)?;
-    let identity = tx
-        .query_one(SESSION, &[])
-        .await
-        .map_err(|_| PreflightError::PostgresIdentity)?;
+    let identity = tx.query_one(SESSION, &[]).await.map_err(access_failure)?;
     if identity.get::<_, &str>(0) != database
         || identity.get::<_, &str>(1) != user
         || identity.get::<_, &str>(2) != user
@@ -278,7 +276,7 @@ async fn verify_transaction(
             &[&user, &login.profile()],
         )
         .await
-        .map_err(|_| PreflightError::PostgresPermissions)?;
+        .map_err(access_failure)?;
     if !valid_login.get::<_, bool>(0) {
         return Err(PreflightError::PostgresPermissions);
     }
@@ -288,7 +286,7 @@ async fn verify_transaction(
         let grants = tx
             .query_one(include_str!("postgres/grants.sql"), &[])
             .await
-            .map_err(|_| PreflightError::PostgresPermissions)?;
+            .map_err(access_failure)?;
         if !grants.get::<_, bool>(0) {
             return Err(PreflightError::PostgresPermissions);
         }
@@ -301,7 +299,7 @@ async fn verify_transaction(
                 &[&semantic_store],
             )
             .await
-            .map_err(|_| PreflightError::PostgresPermissions)?;
+            .map_err(access_failure)?;
         if let Some(issuer) = issuer {
             verify_deployment_grants(tx, issuer.get(0), semantic_store).await?;
         } else if purpose == ConnectionPurpose::Preflight {
@@ -310,14 +308,12 @@ async fn verify_transaction(
     }
 
     for (statement, role) in login.role_switches() {
-        tx.batch_execute(statement)
-            .await
-            .map_err(|_| PreflightError::PostgresPermissions)?;
+        tx.batch_execute(statement).await.map_err(access_failure)?;
         verify_role(tx, user, role).await?;
         verify_semantic_store(tx, semantic_store).await?;
         tx.batch_execute("SET LOCAL ROLE NONE")
             .await
-            .map_err(|_| PreflightError::PostgresPermissions)?;
+            .map_err(access_failure)?;
         verify_role(tx, user, user).await?;
     }
     Ok(())
@@ -334,7 +330,7 @@ async fn verify_deployment_grants(
             &[&user, &namespace],
         )
         .await
-        .map_err(|_| PreflightError::PostgresPermissions)?
+        .map_err(access_failure)?
         .get(0);
     valid
         .then_some(())
@@ -403,7 +399,7 @@ async fn verify_role(tx: &Transaction<'_>, user: &str, role: &str) -> Result<(),
             &[],
         )
         .await
-        .map_err(|_| PreflightError::PostgresPermissions)?;
+        .map_err(access_failure)?;
     if row.get::<_, &str>(0) != user
         || row.get::<_, &str>(1) != role
         || !row.get::<_, bool>(2)
@@ -414,11 +410,26 @@ async fn verify_role(tx: &Transaction<'_>, user: &str, role: &str) -> Result<(),
     Ok(())
 }
 
+// 只有成功查回的身份或权限事实才能证明不匹配。锁超时、取消和断线均保持不可用。
+fn identity_query_error(code: Option<&SqlState>) -> PreflightError {
+    match code {
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE) => PreflightError::PostgresPermissions,
+        _ => PreflightError::PostgresConnection,
+    }
+}
+
+fn access_failure(error: tokio_postgres::Error) -> PreflightError {
+    identity_query_error(error.code())
+}
+
 async fn verify_semantic_store(tx: &Transaction<'_>, expected: &str) -> Result<(), PreflightError> {
-    let row = tx.query_one(
+    let rows = tx.query(
         "SELECT singleton, semantic_store_id::text FROM public.research_deployment_semantic_store_binding LIMIT 2",
         &[],
-    ).await.map_err(|_| PreflightError::PostgresIdentity)?;
+    ).await.map_err(access_failure)?;
+    let [row] = rows.as_slice() else {
+        return Err(PreflightError::PostgresIdentity);
+    };
     if row.try_get::<_, bool>(0).ok() != Some(true)
         || row.try_get::<_, &str>(1).ok() != Some(expected)
     {
@@ -447,4 +458,29 @@ async fn verify_migrations(tx: &Transaction<'_>) -> Result<(), PreflightError> {
         return Err(PreflightError::PostgresMigrations);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::publication::Error;
+
+    #[test]
+    fn identity_query_failure_cannot_prove_an_identity_mismatch() {
+        let reported = |error| Error::from(StorageError::Startup(error));
+        for code in [
+            Some(&SqlState::LOCK_NOT_AVAILABLE),
+            Some(&SqlState::QUERY_CANCELED),
+            Some(&SqlState::T_R_DEADLOCK_DETECTED),
+            None,
+        ] {
+            let error = identity_query_error(code);
+            assert_eq!(error, PreflightError::PostgresConnection);
+            assert_eq!(reported(error), Error::Unavailable);
+        }
+        let denied = identity_query_error(Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+        assert_eq!(denied, PreflightError::PostgresPermissions);
+        assert_eq!(reported(denied), Error::Denied);
+        assert_eq!(reported(PreflightError::PostgresIdentity), Error::Mismatch);
+    }
 }

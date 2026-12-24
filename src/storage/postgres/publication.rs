@@ -374,6 +374,7 @@ async fn insert(tx: &Transaction<'_>, claim: &Claim, prepared: &Prepared) -> Res
             References::Backtest {
                 evidence,
                 determinism,
+                ..
             },
         ) => (evidence, determinism),
         _ => return Err(Error::Mismatch),

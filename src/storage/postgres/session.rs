@@ -53,6 +53,13 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
+fn role_error(error: tokio_postgres::Error) -> StorageError {
+    match super::access_failure(error) {
+        PreflightError::PostgresPermissions => StorageError::Denied,
+        _ => StorageError::Unavailable,
+    }
+}
+
 // 强制检查仍在 COMMIT 之前，锁等待、语句取消等操作性错误不能算作约束拒绝。
 fn constraint_error(code: Option<&SqlState>) -> StorageError {
     match code {
@@ -200,7 +207,7 @@ impl SessionIdentity {
         let row = client
             .query_one(BACKEND_IDENTITY, &[])
             .await
-            .map_err(|_| StorageError::Unavailable)?;
+            .map_err(role_error)?;
         if row.get::<_, i32>(0) != self.backend.0
             || (role == self.user || row.get::<_, Option<&str>>(1).is_some())
                 && row.get::<_, Option<&str>>(1) != Some(self.backend.1.as_str())
@@ -238,9 +245,7 @@ impl EffectiveRole {
             Self::Builder => "SET LOCAL ROLE onlyalpha_factor_builder",
             Self::Reader => "SET LOCAL ROLE onlyalpha_job_reader",
         };
-        tx.batch_execute(sql)
-            .await
-            .map_err(|_| StorageError::Denied)
+        tx.batch_execute(sql).await.map_err(role_error)
     }
 }
 
@@ -317,7 +322,7 @@ impl AuthorityTransaction<'_, '_> {
         self.tx
             .batch_execute("SET LOCAL ROLE onlyalpha_job_publisher")
             .await
-            .map_err(|_| StorageError::Denied)?;
+            .map_err(role_error)?;
         self.identity
             .verify(self.tx, "onlyalpha_job_publisher")
             .await?;
@@ -325,7 +330,7 @@ impl AuthorityTransaction<'_, '_> {
         self.tx
             .batch_execute("SET LOCAL ROLE NONE")
             .await
-            .map_err(|_| StorageError::Denied)?;
+            .map_err(role_error)?;
         self.verify().await?;
         guard.restored();
         Ok(result)
@@ -541,7 +546,7 @@ impl AuthoritySession {
                 let grants = tx
                     .query_one(include_str!("grants.sql"), &[])
                     .await
-                    .map_err(|_| StorageError::Denied)?;
+                    .map_err(role_error)?;
                 if !grants.get::<_, bool>(0) {
                     return Err(StorageError::Denied);
                 }
@@ -549,7 +554,7 @@ impl AuthoritySession {
             let original = tx
                 .query_one(BACKEND_IDENTITY, &[])
                 .await
-                .map_err(|_| StorageError::Unavailable)?;
+                .map_err(role_error)?;
             let identity = SessionIdentity {
                 database: database.to_owned(),
                 namespace: namespace.to_owned(),

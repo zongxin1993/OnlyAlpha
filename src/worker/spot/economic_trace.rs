@@ -37,6 +37,53 @@ fn rows(field: &Value) -> Result<&[Value], Error> {
     field.as_array().map(Vec::as_slice).ok_or(Error::Corrupt)
 }
 
+fn version_one(row: &Value, fields: usize) -> bool {
+    row["schema_version"] == 1 && row.as_object().is_some_and(|o| o.len() == fields)
+}
+
+// OPEN 重复留存的准入、场所回执和经济证据必须对应刚核对过的同一笔整单。
+fn filled_open(open: &Value, execution: &[Value]) -> Result<(), Error> {
+    let [admit, _, accept, fill] = execution else {
+        return Err(Error::Corrupt);
+    };
+    let [accepted, traded] = rows(&open["venue_facts"])? else {
+        return Err(Error::Corrupt);
+    };
+    let admitted = &admit["input"]["payload"];
+    let filled = &fill["input"]["payload"];
+    let admission = &open["admission"];
+    let estimate = &admission["native_fee_estimate"];
+    let evidence = &open["economic_evidence"];
+    let assessment = &evidence["native_fee_assessment"];
+    if !version_one(open, 10)
+        || accepted != &accept["input"]["broker_record"]
+        || traded != &fill["input"]["broker_record"]
+        || open["execution_price"] != admitted["market"]["reference_price"]
+        || open["execution_price"]["value"] != filled["price"]
+        || open["execution_price"]["precision"] != filled["price_precision"]
+        || admission["accepted"] != true
+        || admission["contract"] != admitted["fee_contract"]
+        || admission["fee_budget"] != admitted["fee_budget"]
+        || admission["notional"] != admitted["market"]["notional"]
+        || admission["settlement_policy"] != filled["settlement"]["policy"]
+        || estimate["assumptions"]
+            != admitted["fee_contract"]["estimate"]["assumptions_fingerprint"]
+        || estimate["reservation_charge"] != admitted["fee_budget"]
+        || !version_one(evidence, 6)
+        || evidence["settlement_policy"] != filled["settlement"]["policy"]
+        || evidence["gross_notional"] != filled["settlement"]["gross_notional"]
+        || evidence["charge_target"] != filled["fees"]["charge_target"]
+        || evidence["rebate_target"] != filled["fees"]["rebate_target"]
+        || assessment["binding"] != admission["native_fee_binding"]
+        || assessment["binding"]["subject"]["order"] != filled["order"]
+        || assessment["trade"] != filled["trade"]
+        || assessment["time"] != fill["input"]["time"]
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
 fn time(field: &Value) -> Result<i64, Error> {
     text(field)?.parse().map_err(|_| Error::Corrupt)
 }
@@ -201,7 +248,8 @@ impl<'a> Trace<'a> {
         let original = &self.result["facts"][self.prefix];
         self.prefix += 1;
         let input = &event["input"];
-        if event["sequence"] != self.prefix
+        if !version_one(event, 4)
+            || event["sequence"] != self.prefix
             || original["sequence"] != self.prefix
             || event["input"] != original["input"]
             || event["transaction"] != original["transaction"]
@@ -361,6 +409,7 @@ impl<'a> Trace<'a> {
             return Err(Error::Corrupt);
         }
         let pending = self.pending.take();
+        let start = self.prefix;
         let filled = if self
             .facts
             .get(self.cursor)
@@ -373,8 +422,10 @@ impl<'a> Trace<'a> {
         let open = self.next("OPEN")?;
         let status = text(&open["status"])?;
         let (reason, price) = match (status, pending, filled) {
-            ("NO_PENDING", None, None) => (None, None),
-            ("REJECTED", Some(_), None) => {
+            ("NO_PENDING", None, None) if open.as_object().is_some_and(|o| o.len() == 1) => {
+                (None, None)
+            }
+            ("REJECTED", Some(_), None) if version_one(open, 7) => {
                 self.rejected += 1;
                 (
                     Some(text(&open["reason"])?),
@@ -384,13 +435,35 @@ impl<'a> Trace<'a> {
             ("FILLED", Some(_), Some((order, trade)))
                 if open["order"] == order && open["trade"] == trade =>
             {
+                filled_open(
+                    open,
+                    rows(&self.result["facts"])?
+                        .get(start..self.prefix)
+                        .ok_or(Error::Corrupt)?,
+                )?;
                 (None, Some(fixed(&open["execution_price"]["value"], 6)?))
             }
             _ => return Err(Error::Corrupt),
         };
         if let Some(signal) = pending {
             let opening = &open["opening"];
-            if open["signal"] != *signal
+            let admission = &open["admission"];
+            let market = &admission["market_provenance"];
+            let accepted = admission["accepted"].as_bool().ok_or(Error::Corrupt)?;
+            if !version_one(admission, if accepted { 9 } else { 4 })
+                || !version_one(market, 11)
+                || market["verdict"]
+                    != if accepted {
+                        "MODEL_ACCEPT"
+                    } else {
+                        "MODEL_REJECT"
+                    }
+                || market["reference_price"] != open["execution_price"]
+                || market["time"] != at
+                || market["reason"] != admission["reason"]
+                || (!accepted && admission["reason"] != open["reason"])
+                || !version_one(opening, 9)
+                || open["signal"] != *signal
                 || opening["sequence"] != bar
                 || opening["time"]["unix_nanos"] != at
                 || opening["open"] != source["open"]

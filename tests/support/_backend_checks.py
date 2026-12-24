@@ -2373,19 +2373,21 @@ def read_observations(stream, progress, case, generation=None, *, owner=None, pr
     return facts, stages, invalid or completed != len(plan) or (outer is not None and outer not in stages)
 
 
+def check_probe_command(command, case, private_init):
+    # 使用独立 PID 空间时，测试程序本身必须是 PID 1，不能使用宿主客户端的 PID。
+    container = case.platform == "linux" and case.name in PRIVATE_PROBES and use_build_container()
+    if private_init != container or (container and (
+            len(command) < 6 or command[:2] != ["docker", "run"] or "--init=false" not in command
+            or command[-3] != "--entrypoint" or command[-1] != linux_builder().image)):
+        raise ValueError("Linux 私有测试的原进程绑定错误")
+
+
 def exact(command, env, discovered, case, progress, *, generation=None, private_init=False,
           payload=None, sensitive=False, deployment=None):
     """stderr 实时接收阶段数据，stdout 单独保留给 libtest 逐项核销。"""
     if case.name not in discovered:
         raise ValueError("实际目标未发现所选用例")
-    if private_init:
-        # 测试程序本身是独立 PID 空间的入口。不得把 Docker 客户端或 init 的 PID 当作测试身份。
-        if (sys.platform != "darwin" or case.platform != "linux" or case.name not in PRIVATE_PROBES
-                or command[:2] != ["docker", "run"] or "--init=false" not in command
-                or command[-3] != "--entrypoint" or command[-1] != linux_builder().image):
-            raise ValueError("Linux 私有测试的原进程绑定错误")
-    elif case.platform != "host" and case.name in PRIVATE_PROBES and sys.platform != "linux":
-        raise ValueError("跨虚拟机监督禁止使用宿主客户端 PID")
+    check_probe_command(command, case, private_init)
     progress.write("start", case)
     progress.require()
     print(f"开始 {case.platform} {case.batch} {case.name}", flush=True)
