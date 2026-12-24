@@ -21,6 +21,7 @@
 | `python3 scripts/backend_tests.py` | [根包单测和常规功能测试](#backend-常规测试) | Backend 或其接线变化时按目标选择 |
 | `python3 scripts/plug_tests.py` | 各插件主包的[单元测试和离线功能测试](plugin_testing.md) | 按受影响的插件和目标选择，工件按需 |
 | `python3 scripts/issue_tests.py --area offline` | 测试选择、工件、隔离和故障处理的离线回归 | 相关测试工具、构建或隔离流程变化时 |
+| `python3 scripts/issue_tests.py --area cache` | 缓存、运行状态、任务预算和分块传输的具名回归 | 改动资源生命周期或相应业务行为时按需选用 |
 | `python3 scripts/unit_tests.py --completion-diagnostic` | Runtime 完成记录的诊断分支 | 相关编码和限额变化时 |
 | `python3 scripts/api_tests.py` | 正式 HTTP 路由、请求、状态码、权限、响应体与实际导出的 OpenAPI | 入口或就绪状态变化时，接入后按接口影响选择 |
 | `python3 scripts/mcp_tests.py` | 正式 MCP 传输、会话、发现、授权、工具调用、返回与拒绝 | 入口或就绪状态变化时，接入后按协议影响选择 |
@@ -54,6 +55,8 @@
 - Web 功能测试从正式界面进入，经实际服务核对用户可见结果。例如手工准备就绪后不自动启动，用户确认后能在重开页面时查回原任务，取消与受理竞争时不误报。不得以直接请求、数据库操作、模拟响应或注入状态替代应由用户完成的步骤。没有正式入口时说明缺口。
 
 ### 局部调试与问题回归
+
+缓存专项通过 [用例登记](../tests/issue/selection.py) 复用各库和 Backend 的 Rust 测试。可用 `--group execution`、`--group market`、`--group research` 或 `--group resources` 选择一组，也可用 `--case` 指定完整用例名。`--list` 单独列出上游链接、实际断言和未覆盖场景。链接只供追溯，执行时不访问上游，也不读取文档作为预期值。专项不重复加入主线 CI。恢复测试只证明实际经过的检查点或重放路径，额度测试不替代进程内存实测。
 
 `issue_tests.py` 和 `release_tests.py` 无参均拒绝执行。两者复用[内部执行模块](../tests/support/_backend_checks.py)。引用[上游案例](engineering/reference_registry.md#worker-执行与故障恢复)时说明触发条件、旧行为、正确预期、回归名称和依赖。仅把适用于本工程的风险转为可复现用例。例如 [LEAN #10091](https://github.com/QuantConnect/Lean/issues/10091) 报告启动失败后剩余作业丢失，使用 `storage-takeover` 的 `process-faults` 组核对原队列和后续作业。
 

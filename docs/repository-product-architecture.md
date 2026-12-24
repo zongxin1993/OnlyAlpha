@@ -126,6 +126,8 @@ separate release units or external control APIs.
 
 当前根包提供 CLI 和执行 Worker，服务入口待接入。Worker 按批认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。3.3 的候选留在内存，3.4 负责正式发布。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。
 
+[内存管理](../src/memory.rs)在 Worker 控制宿主内协调逻辑字节额度。[作业资源](../src/worker/job_memory.rs)从重开原件前开始预留，随排队输入、监督任务和未发布候选移交。双槽并发许可、数据库执行权和内存预留分别核验。可重建缓存按领域管理，计算工作区按任务隔离，交易运行状态继续由 Runtime 及各业务组件维护。详见[作业内存管理](job-execution-contract.md#作业内存管理)。
+
 The target control API must remain responsive under bounded execution load. Execution workers may claim only work admitted to their exact implementation/Generation. Agent clients use the formal versioned API.
 External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host
 through versioned WIT. The composition supplies actual I/O, credentials and durable-owner ports; pure computation

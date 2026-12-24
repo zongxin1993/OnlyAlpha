@@ -50,6 +50,49 @@ fn missing_policies_and_bad_init_are_atomic() {
     }
     assert_eq!(skip.process(&fact(6), &stamp(6)).unwrap().len(), 1);
 }
+
+#[test]
+fn restored_warmup_contributes_only_to_its_own_window() {
+    let mut warmup = bar(A, 1, 1).to_record();
+    warmup["open"]["value"] = json!("9.95");
+    warmup["volume"]["value"] = json!("7");
+    let warmup = OnlyConstructionFact::Bar(
+        onlyalpha_domain::market::OnlyBar::from_record(&warmup)
+            .unwrap()
+            .into(),
+    );
+    for policy in [OnlyMissingPolicy::Reject, OnlyMissingPolicy::SkipWindow] {
+        let mut history = time_executor(policy, OnlyIncompletePolicy::Drop);
+        assert!(history.process(&warmup, &stamp(1)).unwrap().is_empty());
+        let pending = history.capture_checkpoint().unwrap();
+        let mut resumed = time_executor(policy, OnlyIncompletePolicy::Drop);
+        resumed.restore_checkpoint(&pending).unwrap();
+        if policy == OnlyMissingPolicy::Reject {
+            assert!(matches!(
+                resumed.process(&fact(4), &stamp(4)),
+                Err(OnlyConstructionError::Validation(_))
+            ));
+            assert_eq!(resumed.capture_checkpoint().unwrap(), pending);
+        } else {
+            for end in [4, 5] {
+                assert!(resumed.process(&fact(end), &stamp(end)).unwrap().is_empty());
+            }
+            let out = resumed.process(&fact(6), &stamp(6)).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].bar_start().to_string(), "2026-01-05T01:33:00Z");
+            assert_eq!(out[0].open().value().to_string(), "10.00");
+            assert_eq!(out[0].volume().value().to_string(), "300");
+            resumed.restore_checkpoint(&pending).unwrap();
+        }
+        assert!(resumed.process(&fact(2), &stamp(2)).unwrap().is_empty());
+        let out = resumed.process(&fact(3), &stamp(3)).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].bar_start().to_string(), "2026-01-05T01:30:00Z");
+        assert_eq!(out[0].open().value().to_string(), "9.95");
+        assert_eq!(out[0].volume().value().to_string(), "207");
+    }
+}
+
 #[test]
 fn historical_acquisition_is_not_logical_init() {
     let mut e = time_executor(OnlyMissingPolicy::Reject, OnlyIncompletePolicy::Drop);

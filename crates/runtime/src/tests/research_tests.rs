@@ -815,6 +815,83 @@ fn each_factor_target_pair_uses_its_frozen_definitions_axes_and_sample() {
 }
 
 #[test]
+fn successive_runs_bind_same_named_series_to_each_frozen_input() {
+    let runtime = crate::OnlyAlphaRuntime::new().unwrap();
+    let prices = |middle| {
+        panel(vec![
+            cohort(&[("close", &["1", middle, "6"])]),
+            cohort(&[("close", &["3", "2", "5"])]),
+        ])
+    };
+    let definitions =
+        |factor, target| plan(&[("signal", factor)], &[("label", target)], 2).unwrap();
+    let frozen = prices("4");
+    let original = definitions("$close", "Lead($close, 1)");
+    let run = |plan: &ResearchPlan| runtime.run_research(&frozen, plan).unwrap();
+    let check_ic = |report: &ResearchReport, index: usize, value: &str| {
+        let row = &report.comparisons()[0].rows[index];
+        assert_row(row, 2, Valid, Some(value), Some(value));
+    };
+    let first = run(&original);
+    // 模拟纳秒 1、2、3 的两只标的按收盘价排序，先反转一次，随后保持不变。
+    check_ic(&first, 0, "-1");
+    check_ic(&first, 1, "1");
+    assert_eq!(first.factors()[0].values[0], values(&["1", "4", "6"]));
+    assert_eq!(first.targets()[0].values[0], values(&["4", "6", "null"]));
+    assert_eq!(first.target_lookahead_steps(), &[1]);
+    assert!(first.comparisons()[0].stability.is_none());
+
+    let lagged = definitions("Ref($close, 1)", "Lead($close, 1)");
+    let signal = run(&lagged);
+    assert_eq!(
+        signal.factors()[0].fingerprint,
+        lagged.factors[0].1.fingerprint()
+    );
+    assert_eq!(signal.factors()[0].values[0], values(&["null", "1", "4"]));
+    assert_eq!(signal.targets(), first.targets());
+    check_ic(&signal, 1, "-1");
+
+    let current = definitions("$close", "$close");
+    let label = run(&current);
+    assert_eq!(label.factors(), first.factors());
+    assert_eq!(
+        label.targets()[0].fingerprint,
+        current.targets[0].1.fingerprint()
+    );
+    assert_eq!(label.targets()[0].values[0], values(&["1", "4", "6"]));
+    assert_eq!(label.target_lookahead_steps(), &[0]);
+    check_ic(&label, 0, "1");
+
+    let interval = TimeSlice {
+        start_ns: 1,
+        end_ns: 2,
+    };
+    let statistics = StatisticsPlan::new(vec![interval], vec![]).unwrap();
+    let sliced_plan = original.clone().with_statistics(statistics).unwrap();
+    let sliced = run(&sliced_plan);
+    assert_eq!(
+        sliced.factor_report().research().statistics_plan_digest,
+        sliced_plan.statistics.digest()
+    );
+    assert_eq!(sliced.comparisons()[0].rows, first.comparisons()[0].rows);
+    let slices = &sliced.comparisons()[0].stability.as_ref().unwrap().slices;
+    assert_eq!(slices.len(), 1);
+    assert_eq!(slices[0].interval, interval);
+    assert_eq!(slices[0].ic.mean, Some(d("-1")));
+
+    // 快照标识、时间轴和名称不变，只替换第一只标的的中间一格。
+    let revised = prices("1");
+    let changed = runtime.run_research(&revised, &original).unwrap();
+    assert_ne!(changed.content_digest(), first.content_digest());
+    assert_eq!(changed.content_digest(), revised.content_digest());
+    assert_eq!(changed.factors()[0].values[0], values(&["1", "1", "6"]));
+    assert_eq!(changed.targets()[0].values[0], values(&["1", "6", "null"]));
+    check_ic(&changed, 0, "1");
+    check_ic(&changed, 1, "-1");
+    assert_eq!(run(&original), first);
+}
+
+#[test]
 fn frozen_content_digest_binds_the_sample_axes_fields_and_values() {
     let make = |id, times: &[i64], field, first, last, warmup| {
         let columns = cohort(&[(field, &[first, last])]);

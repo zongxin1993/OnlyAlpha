@@ -8,11 +8,13 @@ mod channel;
 pub(crate) use channel::Shutdown;
 pub(crate) use process::{UnconfirmedValidation, validate_preparation};
 mod control;
+mod job_memory;
 mod pipe;
 mod process;
 mod research;
 pub mod schedule;
 pub(crate) mod spot;
+const SLOTS: usize = 2;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use spot::verify_spot_probe;

@@ -2,7 +2,7 @@
 mod lifecycle;
 mod terminal;
 
-use super::pipe;
+use super::{job_memory::AttemptMemory, pipe};
 use crate::{
     admission::{Execution, RunCommandKind},
     runtime_generation::VerifiedExecution,
@@ -31,6 +31,7 @@ pub(super) struct Response {
     members: pipe::Members,
     digest: String,
     economics: Option<pipe::EconomicDigests>,
+    memory: Option<Arc<AttemptMemory>>,
 }
 
 pub(super) struct Completed {
@@ -39,6 +40,13 @@ pub(super) struct Completed {
 }
 
 impl Completed {
+    pub(super) fn belongs_to(&self, claim: &Claim) -> bool {
+        self.response
+            .memory
+            .as_ref()
+            .is_some_and(|memory| memory.matches(claim))
+    }
+
     pub fn record_content(&self, event: &mut Value) {
         event["content_sha256"] = json!(self.response.digest);
         event["body_bytes"] = json!(self.response.members.len());
@@ -122,13 +130,14 @@ impl Release {
 pub(super) fn launch(
     slot: usize,
     claim: &Claim,
-    job: Execution,
+    input: (Execution, Arc<AttemptMemory>),
     generation: &str,
     proof: Arc<VerifiedExecution>,
     events: Sender<Event>,
     stop: oneshot::Receiver<()>,
     deadline: Instant,
 ) -> task::JoinHandle<()> {
+    let (job, memory) = input;
     let started = Instant::now();
     let scope = json!({"run":claim.run_id().as_str(),"attempt":claim.attempt_id().as_str(),
         "worker":claim.worker(),"number":claim.number(),"generation":generation,"binding":job.binding});
@@ -143,7 +152,7 @@ pub(super) fn launch(
     let kind = claim.kind();
     #[cfg(feature = "worker-launch-diagnostic")]
     let inject = crate::runtime_generation::diagnostic::launch_failure(claim, slot);
-    supervise(dispatch, proof, deadline, move || {
+    supervise(dispatch, proof, Some(memory), deadline, move || {
         #[cfg(feature = "worker-launch-diagnostic")]
         let directory = if inject.map_err(|_| Failure::Protocol)? {
             use std::os::unix::fs::FileTypeExt;
@@ -171,16 +180,19 @@ pub(super) const REAP_WINDOW: Duration = lifecycle::REAP_WINDOW;
 
 // Reserve a complete execution, including retained response, before encoding
 // or opening pipes. A late join and an unpublished candidate both keep a permit.
-static RESERVATIONS: Semaphore = Semaphore::const_new(2);
+static RESERVATIONS: Semaphore = Semaphore::const_new(super::SLOTS);
 
 fn supervise(
     supervisor: Supervisor<Option<Response>, TransferError>,
     proof: Arc<VerifiedExecution>,
+    memory: Option<Arc<AttemptMemory>>,
     deadline: Instant,
     prepare: impl FnOnce() -> Result<(pipe::Transfer, &'static str), Failure> + Send + 'static,
 ) -> task::JoinHandle<()> {
     let purpose = supervisor.purpose;
-    tokio::spawn(supervisor.start(
+    // 收发可能早于回收结束。监督者与候选共同持有一份预留，独立准备验证没有 Run。
+    let supervision = memory.clone();
+    let task = supervisor.start(
         deadline,
         move |launch| {
             let (transfer, directory) = prepare()?;
@@ -236,15 +248,20 @@ fn supervise(
             }
             let finish_dispatch = gate.begin().ok_or(Failure::Process)?;
             Ok(transfer
-                .exchange(input, output, image, finish_dispatch)?
+                .exchange(input, output, image, finish_dispatch, memory.as_deref())?
                 .map(|(members, economics)| Response {
                     digest: members.digest(),
                     members,
                     economics,
+                    memory,
                 }))
         },
         Child::try_wait,
-    ))
+    );
+    tokio::spawn(async move {
+        task.await;
+        drop(supervision);
+    })
 }
 
 /// A late supervisor still belongs to this host. Its outcome cannot be
@@ -273,7 +290,7 @@ pub(crate) async fn validate_preparation(
         reservations: &RESERVATIONS,
         purpose: Purpose::Validation,
     };
-    let handle = supervise(supervisor, proof, started + LIMIT, move || {
+    let handle = supervise(supervisor, proof, None, started + LIMIT, move || {
         pipe::Transfer::new(scope, input, Some(objects), true)
             .map(|t| (t, "/"))
             .map_err(|_| Failure::Protocol)

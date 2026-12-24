@@ -6,6 +6,7 @@ use super::*;
 use crate::{
     storage::attempt::Failure,
     worker::{
+        job_memory::AttemptMemory,
         research,
         spot::{self, ComputationFailure},
     },
@@ -14,7 +15,7 @@ use onlyalpha_wasm_host::is_valid_sha256_hex;
 pub(in crate::worker) use transfer_error::TransferError;
 use transfer_error::transport;
 
-const DOCUMENT: usize = 8 * INPUT;
+pub(in crate::worker) const DOCUMENT: usize = 8 * INPUT;
 const INPUT_LIMITS: onlyalpha_json::JsonLimits = onlyalpha_json::JsonLimits {
     max_input_bytes: DOCUMENT,
     max_output_bytes: DOCUMENT,
@@ -25,7 +26,7 @@ const INPUT_LIMITS: onlyalpha_json::JsonLimits = onlyalpha_json::JsonLimits {
     max_number_bytes: DOCUMENT,
     max_abs_exponent: None,
 };
-const PARTS: [(&str, usize); 5] = [
+pub(in crate::worker) const PARTS: [(&str, usize); 5] = [
     ("history", 16 * INPUT),
     ("configuration", 4096),
     ("snapshot", 128 * 1024),
@@ -75,7 +76,7 @@ fn verify_input(scope: &Value, input: &Value, digest: &str, validation: bool) ->
         || validation && scope["input_fingerprint"] != digest
         || input["bars"]
             .as_array()
-            .is_none_or(|v| v.is_empty() || v.len() > 1440)
+            .is_none_or(|v| v.is_empty() || v.len() > spot::MAX_ROWS)
         || !input["binding"].is_object()
     {
         return Err(invalid());
@@ -84,36 +85,129 @@ fn verify_input(scope: &Value, input: &Value, digest: &str, validation: bool) ->
     Ok(())
 }
 
-fn compute(
+fn encode_completion(
+    proof: &onlyalpha_runtime::trading::backtest::CompletedCallbackBacktest,
+    writer: &mut dyn Write,
+) -> Result<usize, ComputationFailure> {
+    #[cfg(feature = "worker-completion-diagnostic")]
+    let result = proof.write_diagnostic_completion(writer);
+    #[cfg(not(feature = "worker-completion-diagnostic"))]
+    let result = proof.write_completion(writer);
+    result.map_err(ComputationFailure::encode)
+}
+
+fn validation_body(
     input: &Value,
     objects: [Vec<u8>; 4],
     image: &str,
-    validation: bool,
-    parent: bool,
+) -> Result<Members, ComputationFailure> {
+    let record = spot::validate(input, objects, image)?;
+    let bytes = encode_record(&record, BINDING).map_err(ComputationFailure::ValidationEncoding)?;
+    Ok(Members::Single(bytes))
+}
+
+fn recompute(
+    input: &Value,
+    objects: [Vec<u8>; 4],
+    image: &str,
+    memory: Option<&AttemptMemory>,
 ) -> Result<(Members, Option<EconomicDigests>), ComputationFailure> {
-    if validation {
-        let record = spot::validate(input, objects, image)?;
-        let bytes =
-            encode_record(&record, BINDING).map_err(ComputationFailure::ValidationEncoding)?;
-        return Ok((Members::Single(bytes), None));
-    }
+    let Some(memory) = memory else {
+        return Ok((validation_body(input, objects, image)?, None));
+    };
     let proof = spot::compute(input, objects, image)?;
     let mut blocks = Blocks::default();
-    #[cfg(feature = "worker-completion-diagnostic")]
-    let result = proof.write_diagnostic_completion(&mut blocks);
-    #[cfg(not(feature = "worker-completion-diagnostic"))]
-    let result = proof.write_completion(&mut blocks);
-    let length = result.map_err(ComputationFailure::encode)?;
+    let mut writer = BlockWriter {
+        blocks: &mut blocks,
+        reserve: |bytes| memory.charge_block(bytes),
+    };
+    let length = encode_completion(&proof, &mut writer)?;
     let body = Members::Spot(blocks);
     if length != body.len() {
         return Err(crate::runtime_generation::Error::Corrupt.into());
     }
-    let economics = if parent {
-        Some(EconomicDigests::from_proof(&proof)?)
-    } else {
-        None
+    Ok((body, Some(EconomicDigests::from_proof(&proof)?)))
+}
+
+// 同一份不可变完成证明编码两遍，首遍仅取摘要和长度。子端始终至多缓存一帧，
+// 不重跑策略。父端仍须独立复算并比对全部正文和 EOF。
+struct ChunkSender<'a, W> {
+    out: &'a mut W,
+    buffer: Vec<u8>,
+    index: usize,
+}
+
+impl<W: Write> Write for ChunkSender<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let count = data.len().min(CHUNK - self.buffer.len());
+        self.buffer.extend_from_slice(&data[..count]);
+        if self.buffer.len() == CHUNK {
+            send_chunk(self.out, 0, self.index, &self.buffer)?;
+            self.buffer.clear();
+            self.index = self.index.checked_add(1).ok_or_else(invalid)?;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn reject_computation(
+    out: &mut impl Write,
+    digest: &str,
+    error: ComputationFailure,
+) -> io::Result<()> {
+    write_rejection(out, digest, error.rejection().ok_or_else(invalid)?)?;
+    Err(invalid())
+}
+
+pub(super) fn stream_completion(
+    out: &mut impl Write,
+    digest: &str,
+    emit: impl Fn(&mut dyn Write) -> Result<usize, ComputationFailure>,
+) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.update(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hash = HashWriter(Sha256::new());
+    let length = match emit(&mut hash) {
+        Ok(size) => size,
+        Err(error) => return reject_computation(out, digest, error),
     };
-    Ok((body, economics))
+    let sha = hash
+        .0
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let header = success_header(digest, false, length, sha)?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(CHUNK)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    write_frame(out, &encode(&header, META)?)?;
+    let mut chunks = ChunkSender {
+        out,
+        buffer,
+        index: 0,
+    };
+    if emit(&mut chunks).map_err(|_| invalid())? != length {
+        return Err(invalid());
+    }
+    if !chunks.buffer.is_empty() {
+        send_chunk(chunks.out, 0, chunks.index, &chunks.buffer)?;
+    }
+    chunks.flush()
 }
 
 pub(super) fn child(
@@ -142,21 +236,14 @@ pub(super) fn child(
     }
     verify_input(scope, &record, &sha256_hex(&document), validation)?;
     drop(document);
-    match compute(
-        &record,
-        [history, config, snapshot, execution],
-        image,
-        validation,
-        false,
-    ) {
-        Ok((body, _)) => write_success(out, &digest, validation, &body),
-        Err(error) => {
-            // 准备验证没有 Attempt 终结权，只有执行端能返回确定性拒绝。
-            if !validation {
-                write_rejection(out, &digest, error.rejection().ok_or_else(invalid)?)?;
-            }
-            Err(invalid())
-        }
+    let objects = [history, config, snapshot, execution];
+    if validation {
+        let body = validation_body(&record, objects, image).map_err(|_| invalid())?;
+        return write_success(out, &digest, true, &body);
+    }
+    match spot::compute(&record, objects, image) {
+        Ok(proof) => stream_completion(out, &digest, |writer| encode_completion(&proof, writer)),
+        Err(error) => reject_computation(out, &digest, error),
     }
 }
 
@@ -248,7 +335,11 @@ impl Transfer {
         mut output: impl Read,
         image: &str,
         finish_dispatch: impl FnOnce() -> bool,
+        memory: Option<&AttemptMemory>,
     ) -> Reply {
+        if self.validation == memory.is_some() {
+            return Err(TransferError::Unverified("MISSING_JOB_BUDGET".into()));
+        }
         write_frame(&mut input, &self.header).map_err(|_| Failure::Process)?;
         if let Some(objects) = &self.objects {
             for (index, data) in objects.iter().chain([&self.document]).enumerate() {
@@ -270,7 +361,7 @@ impl Transfer {
         drop(self.document);
         if let Some(objects) = self.objects {
             verify_response(&mut output, &self.header, self.validation, || {
-                compute(&self.input, objects, image, self.validation, true)
+                recompute(&self.input, objects, image, memory)
             })
         } else {
             let digest = sha256_hex(&self.header);

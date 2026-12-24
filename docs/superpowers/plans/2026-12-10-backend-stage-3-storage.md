@@ -192,6 +192,14 @@ Backend 接收标的、查询起止时间、K 线周期和所选数据源。插�
 - CH 的已封闭行情从 owning reader 按确切原版本、Seal 和 segment 读取并核对完整正文、标的、轴、范围、行数和内容摘要。PG 证书、定义、策略工件及参数按原身份精确读取，遵守取数与内存预算。Research 用向量 Runtime 和统计库，Backtest 用公开回放及完成验证入口。只用受控冻结数据证明归属、执行和恢复，二者各自产生规定成员。Worker 退出后由新 Attempt 重算原冻结输入，临时结果留内存。缺工件、版本或输入时显式失败或等待，不读最新替补。Research 按现行纯因子契约冻结绑定，移除实际接线路径已退役的 Research 策略字段和信号图。尚缺正式 owner 时在所属层补足并核对契约，禁止夹具签发 READY 或完成。
 - 按需专项 `STORAGE-TAKEOVER`。同一合法宿主下用两个计算执行端竞争一份认领。另在真实宿主或执行端已持久化 Claim、尚未发布的窗口结束原进程，观察原连接消失、租约与单写锁，控制宿主故障时由新宿主先取得原写锁，再以另一 Attempt 保持同 Run、原冻结输入及 Generation 完成，验证发布前候选已正常 join。单列仍存活但丢失所有权时的迟到结果，旧 fence 续租、终态和发布全部拒绝。验证健康续租不被接管、第二写宿主被拒绝、丢失单写锁关停写入、续租锁等待跨过过期时点、Claim 提交结果未知不派发、取消与完成竞态、有限 Attempt 耗尽及无替换数据。应用用例和内存 Runtime 的测试不代替真实进程退出与接管。
 
+### 有限作业内存管理与缓存回归
+
+这一项随 Worker 演进，沿用 [ADR 0151](../../adr/0151-postgresql-business-publication-and-memory-work.md) 和 [ADR 0158](../../adr/0158-worker-heartbeat-and-control-session.md)。不增加阶段关口，不调整 3.4 的发布顺序。Constitution Impact 为 NO。
+
+1. **划清资源和业务边界。** 在[有限作业契约](../../job-execution-contract.md#作业内存管理)明确宿主预算、准备输入、原尝试、未发布结果的生命周期。领域模块保留自己的状态和校验。实测进程内存和具体业务缓存按实际需求另接。
+2. **补齐缓存与状态回归。** 在现有库测试中覆盖研究定义切换、行情窗口与订阅、重复成交、仓位恢复和资源释放。通过 `issue_tests.py --area cache` 按需选择，逐项说明上游问题与实际断言的关系。尚无实现的场景不计通过，不增加重复的 CI 作业。
+3. **接入 Worker。** 先验证并发预留、累计计费、溢出、最后引用归还和压力下的调度，再把额度接入重开输入、待认领队列、派发、复核和候选交接。复核取消、异常退出、迟到回收与资源不足，确认原有续租、执行许可和终态规则不变。按实际影响运行 Backend、对应库和离线回归并独立审查。
+
 ### 3.4 原子发布与独立读回
 
 - 在原 AuthoritySession 物理连接的合法 publisher 角色作用域内，使用 0078/0085 及相关角色、Research 因果关联迁移。只接收原 Claim 和实际执行结束签发的不透明候选。锁定原 Run，重新核对配置、当前 Attempt、租约和 fence。Research 保存 CALCULATION_VALUES、STATISTICS、RESEARCH_REPORT、CAUSAL_EVIDENCE。Backtest 保存 EXECUTION_FACTS、ECONOMIC_RESULT、CLOSE_CURVE、CAUSAL_EVIDENCE。冻结版本、成员描述符、正文、摘要及现行 `PG_JOB_RESULT_V1`、唯一发布、获胜 Attempt、Run 终态一起提交。运行内未齐备、取消及失败无正式部分结果。WAL 保留现行 `fsync`、`full_page_writes`、事务内至少 `synchronous_commit=on` 的要求。

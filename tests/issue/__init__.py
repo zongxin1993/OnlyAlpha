@@ -9,6 +9,8 @@ from .selection import MEMORY_STOP_GROUP, selected_cases
 
 
 def list_cases():
+    from .selection import CACHE_CASES, CACHE_GAPS
+
     print("""--area offline  离线回归，核对测试调度、工件、隔离和故障处理
 --area backtest-example  双均线 CLI 回放，需要冻结行情、规则和已核验的市场组件
 --area cli --linux  正式目标上的 CLI 验收，日常快测使用 backend_tests.py
@@ -34,6 +36,12 @@ Linux 用例末尾加 --linux。单例用 --case 完整名称，组用 --group�
                          ("storage-takeover", f.TAKEOVER_GROUPS)):
         print(area, "可选组", ", ".join(groups))
     print("storage-takeover 独立诊断用例", *sorted(f.DIAGNOSTICS), sep="\n  ")
+    print("--area cache  缓存与状态离线回归，可按组或用例全名选择")
+    for group, package, target, name, sources, scope in CACHE_CASES:
+        print(f"  --group {group}  {package} {('--test ' + target) if target else '--lib'}")
+        print(f"    --case {name}\n    {scope}", *sources, sep="\n    ")
+    for source, gap in CACHE_GAPS:
+        print(f"  未覆盖  {gap}\n    {source}")
 
 
 def main() -> int:
@@ -42,7 +50,7 @@ def main() -> int:
     selection.add_argument("--list", action="store_true", help="只列出回归范围和选择方式")
     selection.add_argument(
         "--area",
-        choices=("offline", "cli", "storage-admission", "storage-takeover",
+        choices=("offline", "cache", "cli", "storage-admission", "storage-takeover",
                  "backtest-input", "backtest-example", "worker-local", "spot-dependencies"),
         help="明确选择回归或对照范围",
     )
@@ -62,7 +70,7 @@ def main() -> int:
             parser.error("--list 必须单独使用")
         list_cases()
         return 0
-    if args.area in ("offline", "backtest-example") and args.linux:
+    if args.area in ("offline", "cache", "backtest-example") and args.linux:
         parser.error("该专项不接受额外的目标环境参数")
     if args.group == MEMORY_STOP_GROUP and sys.argv[1:] != ["--area", "worker-local", "--group", MEMORY_STOP_GROUP]:
         parser.error("停验进程监督只接受独立组选择")
@@ -90,6 +98,9 @@ def main() -> int:
         if args.area == "offline":
             from .offline import run_offline
             return run_offline()
+        if args.area == "cache":
+            from .offline import run_cache
+            return run_cache(selected)
         if args.area == "backtest-example":
             from .offline import run_backtest_example
             return run_backtest_example()

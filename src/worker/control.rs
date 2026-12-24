@@ -3,7 +3,8 @@ mod cancellation;
 mod finish;
 use super::{
     channel::{Commands, Reporter},
-    pipe::{self, TransferError},
+    job_memory::{self, JobMemory},
+    pipe::TransferError,
     process::{self, Completed, Event},
     schedule::{Control, Operation, Schedule},
 };
@@ -12,6 +13,7 @@ use crate::{
         AdmissionError, AdmissionService, CommandId, Execution, OperatorRequest, RunCommandKind,
         admission_error, cancellation_command, semantic_root,
     },
+    memory::{MemoryError, MemoryManager},
     runtime_generation::{RuntimeGenerations, VerifiedExecution},
     storage::{
         self, AuthoritySession,
@@ -39,7 +41,7 @@ fn message(e: impl std::fmt::Display) -> String {
 
 struct Pending {
     candidate: Candidate,
-    input: Option<Execution>,
+    input: Option<(Execution, JobMemory)>,
     proof: Arc<VerifiedExecution>,
 }
 
@@ -116,7 +118,41 @@ impl Active {
     }
 }
 
-type PreparedRows = Vec<(CommandId, std::result::Result<Pending, AdmissionError>)>;
+enum PreparationError {
+    Admission(AdmissionError),
+    Memory(MemoryError),
+}
+
+impl From<AdmissionError> for PreparationError {
+    fn from(error: AdmissionError) -> Self {
+        Self::Admission(error)
+    }
+}
+
+type PreparedRows = Vec<(CommandId, std::result::Result<Pending, PreparationError>)>;
+
+struct Deferred {
+    locator: Candidate,
+    finish_only: bool,
+}
+
+impl Deferred {
+    fn cancelled(&mut self, command: &CommandId) {
+        if &self.locator.command_id == command {
+            self.finish_only = true;
+        }
+    }
+
+    fn reserve(
+        &self,
+        manager: &MemoryManager,
+    ) -> std::result::Result<Option<JobMemory>, MemoryError> {
+        if self.finish_only {
+            return Ok(None);
+        }
+        JobMemory::prepare(manager, &self.locator.run_id, self.locator.kind).map(Some)
+    }
+}
 
 struct Assembly {
     deadline: Instant,
@@ -141,11 +177,13 @@ async fn next_page(pending: &mut Option<Assembly>) -> Result<PreparedRows> {
 struct Batch {
     shutdown: super::Shutdown,
     scan: attempt::Scan,
+    memory: MemoryManager,
+    deferred: VecDeque<Deferred>,
     assembling: Option<Assembly>,
     worker: String,
     generation: String,
     queue: VecDeque<Pending>,
-    slots: [Option<Active>; 2],
+    slots: [Option<Active>; super::SLOTS],
     events: mpsc::Sender<Event>,
     ready: Option<(usize, Arc<process::Dispatch>)>,
     failed: bool,
@@ -155,6 +193,10 @@ struct Batch {
 }
 
 impl Batch {
+    fn has_more(&self) -> bool {
+        !self.deferred.is_empty() || !self.scan.exhausted()
+    }
+
     fn skip(&mut self, id: &CommandId, reason: &str) {
         self.failed = true;
         self.output
@@ -215,6 +257,9 @@ impl Batch {
         match result {
             Ok(()) => {
                 self.output.report(json!({"request_id":id,"result":{"command_id":command.as_str(),"cancellation_recorded":true}}));
+                for queued in &mut self.deferred {
+                    queued.cancelled(&command);
+                }
                 for slot in self.slots.iter_mut().flatten() {
                     if slot.claim.command_id() == &command {
                         slot.update(Ownership::CancelRequested)?;
@@ -257,7 +302,7 @@ impl Batch {
             index,
             next.input
                 .as_ref()
-                .map(|input| (input.specification.as_str(), input.admission.as_str())),
+                .map(|(input, _)| (input.specification.as_str(), input.admission.as_str())),
             &mut self.shutdown,
         )
         .await
@@ -287,7 +332,8 @@ impl Batch {
         if Instant::now() >= deadline || claim.valid_until() <= deadline {
             return Err(TIMEOUT.into());
         }
-        let input = next.input.ok_or("收尾作业没有计算输入。")?;
+        let (input, memory) = next.input.ok_or("收尾作业没有计算输入。")?;
+        let memory = memory.bind(&claim)?;
         let (send, stop) = oneshot::channel();
         let slot = self.slots[index].insert(Active {
             #[cfg(feature = "worker-launch-diagnostic")]
@@ -308,7 +354,7 @@ impl Batch {
         slot.supervisor = Some(process::launch(
             index,
             &slot.claim,
-            input,
+            (input, memory),
             &self.generation,
             slot.proof.clone(),
             self.events.clone(),
@@ -442,8 +488,7 @@ impl Batch {
                     && self.slots.iter().flatten().all(|s| s.dispatched)
                     && let Some(index) = self.slots.iter().position(Option::is_none)
                 {
-                    if self.queue.is_empty() && !self.scan.exhausted() && self.assembling.is_none()
-                    {
+                    if self.queue.is_empty() && self.has_more() && self.assembling.is_none() {
                         self.page(session).await?;
                     } else {
                         self.claim(session, index, deadline).await?;
@@ -505,6 +550,9 @@ impl Batch {
                     _ if slot.cancelled => Stopped::Cancelled,
                     Err(stopped) => stopped,
                     Ok(done) => {
+                        if !done.belongs_to(&slot.claim) {
+                            return Err("候选资源不属于原尝试。".into());
+                        }
                         if !slot.dispatched {
                             return Err("未派发的尝试不得交接候选。".into());
                         }
@@ -554,9 +602,49 @@ impl Batch {
 
     async fn page(&mut self, session: &mut AuthoritySession) -> Result<()> {
         let free = self.slots.iter().filter(|s| s.is_none()).count();
-        let rows = attempt::candidates(session, &mut self.scan, free)
-            .await
-            .map_err(message)?;
+        let rows = if self.deferred.is_empty() {
+            attempt::candidates(session, &mut self.scan, free)
+                .await
+                .map_err(message)?
+        } else {
+            self.deferred
+                .drain(..)
+                .map(|c| (c.locator.run_id.clone(), Ok((c.locator, c.finish_only))))
+                .collect()
+        };
+        // Scan 已前移。预算暂满时保留原定位，不重新扫描、不占用 Attempt。
+        let mut admitted = Vec::with_capacity(rows.len());
+        for (id, row) in rows {
+            let next = match row {
+                Ok((locator, finish_only)) => {
+                    let queued = Deferred {
+                        locator,
+                        finish_only,
+                    };
+                    match queued.reserve(&self.memory) {
+                        Ok(memory) => Ok((queued.locator, memory)),
+                        Err(MemoryError::CapacityUnavailable) => {
+                            self.deferred.push_back(queued);
+                            continue;
+                        }
+                        Err(_) => return Err("无法计算作业的准备额度。".into()),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            admitted.push((id, next));
+        }
+        if admitted.is_empty() {
+            if !self.deferred.is_empty() && self.slots.iter().all(Option::is_none) {
+                let usage = self.memory.usage();
+                return Err(format!(
+                    "单项准备超过宿主可用预算。可用 {} 字节，预留峰值 {} 字节。",
+                    usage.available_bytes(),
+                    usage.peak_bytes
+                ));
+            }
+            return Ok(());
+        }
         // No writer, control slot or scheduler thread during dataset and image checks.
         let deadline = Instant::now() + process::LIMIT;
         let task = tokio::task::spawn_blocking(move || {
@@ -566,15 +654,15 @@ impl Batch {
                 let registry = RuntimeGenerations::open(&root, service.settings.semantic_store())
                     .map_err(message)?;
                 let mut prepared = Vec::new();
-                for (id, row) in rows {
+                for (id, row) in admitted {
                     if Instant::now() >= deadline {
                         return Err(TIMEOUT.into());
                     }
                     let candidate = match row {
-                        Ok((locator, finish_only)) => {
-                            prepare(&service, &registry, locator, finish_only).await
+                        Ok((locator, memory)) => {
+                            prepare(&service, &registry, locator, memory).await
                         }
-                        Err(e) => Err(e.into()),
+                        Err(e) => Err(AdmissionError::from(e).into()),
                     };
                     prepared.push((id, candidate));
                 }
@@ -589,15 +677,23 @@ impl Batch {
         for (id, pending) in rows {
             match pending {
                 Ok(job) => self.queue.push_back(job),
-                Err(
+                Err(PreparationError::Memory(error)) => {
+                    if crate::runtime_generation::diagnostic::ENABLED {
+                        return Err(format!("输入资源检查未通过 {error:?}"));
+                    }
+                    self.skip(&id, "INPUT_BUDGET");
+                }
+                Err(PreparationError::Admission(
                     error @ (AdmissionError::Unavailable
                     | AdmissionError::Configuration(_)
                     | AdmissionError::OutcomeUnknown),
-                ) => return Err(message(error)),
-                Err(error) if crate::runtime_generation::diagnostic::ENABLED => {
+                )) => return Err(message(error)),
+                Err(PreparationError::Admission(error))
+                    if crate::runtime_generation::diagnostic::ENABLED =>
+                {
                     return Err(message(error));
                 }
-                Err(error) => self.skip(
+                Err(PreparationError::Admission(error)) => self.skip(
                     &id,
                     match error {
                         AdmissionError::MissingEvidence => "MISSING_EVIDENCE",
@@ -647,7 +743,7 @@ impl Batch {
                 }
                 continue;
             }
-            if self.queue.is_empty() && !self.scan.exhausted() && !self.output.is_draining() {
+            if self.queue.is_empty() && self.has_more() && !self.output.is_draining() {
                 tokio::time::timeout(BUDGET, self.page(session))
                     .await
                     .map_err(|_| TIMEOUT)??;
@@ -672,7 +768,7 @@ impl Batch {
         while self.slots.iter().flatten().any(|s| !s.pending)
             || self.cancel.is_some()
             || (!self.output.is_draining()
-                && (!self.queue.is_empty() || !self.scan.exhausted() || self.assembling.is_some()))
+                && (!self.queue.is_empty() || self.has_more() || self.assembling.is_some()))
         {
             tokio::select! {
                 biased;
@@ -749,25 +845,29 @@ async fn prepare(
     service: &AdmissionService,
     registry: &RuntimeGenerations,
     candidate: Candidate,
-    finish_only: bool,
-) -> std::result::Result<Pending, AdmissionError> {
-    let input = match (finish_only, candidate.kind) {
-        (true, _) => None,
-        (false, RunCommandKind::Research) => Some(service.reopen_research(&candidate).await?),
-        (false, RunCommandKind::Backtest) => Some(service.reopen_backtest(&candidate).await?),
+    memory: Option<JobMemory>,
+) -> std::result::Result<Pending, PreparationError> {
+    let input = if let Some(mut memory) = memory {
+        let input = match candidate.kind {
+            RunCommandKind::Research => service.reopen_research(&candidate).await?,
+            RunCommandKind::Backtest => service.reopen_backtest(&candidate).await?,
+        };
+        memory
+            .loaded(&input.input, input.objects.as_ref())
+            .map_err(PreparationError::Memory)?;
+        Some((input, memory))
+    } else {
+        None
     };
-    let proof = registry.verify_execution(
-        candidate.kind,
-        &candidate.run_id,
-        &candidate.owner,
-        &candidate.generation,
-        &candidate.original_binding,
-    )?;
-    if let Some(input) = &input
-        && input.objects.is_none()
-    {
-        pipe::encode(&input.input, pipe::INPUT - 1024).map_err(|_| AdmissionError::Invalid)?;
-    }
+    let proof = registry
+        .verify_execution(
+            candidate.kind,
+            &candidate.run_id,
+            &candidate.owner,
+            &candidate.generation,
+            &candidate.original_binding,
+        )
+        .map_err(AdmissionError::from)?;
     Ok(Pending {
         candidate,
         input,
@@ -787,6 +887,8 @@ async fn run_batch(generation: String, output: Reporter, shutdown: super::Shutdo
     let (events, mut rx) = mpsc::channel(10);
     let mut batch = Batch {
         scan: attempt::Scan::new(&generation),
+        memory: job_memory::manager(),
+        deferred: VecDeque::new(),
         shutdown,
         assembling: None,
         generation,
@@ -839,4 +941,51 @@ pub(super) async fn run(generation: String) -> Result<()> {
     }
     let flushed = output.flush(receipt).await;
     outcome.and(flushed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_cancel_of_deferred_run_needs_no_input_or_memory() {
+        let run_id = CommandId::parse("f2c410fb-8174-4ad2-8a63-b76e2c1a363d").unwrap();
+        let command_id = CommandId::parse("7a0178eb-ebfa-4fc1-93f0-09af2d0d1200").unwrap();
+        let mut queued = Deferred {
+            locator: Candidate {
+                run_id: run_id.clone(),
+                command_id: command_id.clone(),
+                kind: RunCommandKind::Research,
+                owner: "subject".into(),
+                generation: "1".repeat(64),
+                original_binding: json!({}),
+                specification_fingerprint: "2".repeat(64),
+                admission_fingerprint: "3".repeat(64),
+                binding_fingerprint: "4".repeat(64),
+                authorization_fingerprint: "5".repeat(64),
+                revision: 0,
+            },
+            finish_only: false,
+        };
+        let pool = job_memory::manager();
+        let occupied = pool
+            .try_reserve(crate::memory::MemoryCharge::workspace(
+                pool.usage().limit_bytes,
+            ))
+            .unwrap();
+        assert!(matches!(
+            queued.reserve(&pool),
+            Err(MemoryError::CapacityUnavailable)
+        ));
+        queued.cancelled(&run_id);
+        assert!(matches!(
+            queued.reserve(&pool),
+            Err(MemoryError::CapacityUnavailable)
+        ));
+        queued.cancelled(&command_id);
+        assert!(queued.reserve(&pool).unwrap().is_none());
+        drop(occupied);
+        assert!(queued.reserve(&pool).unwrap().is_none());
+        assert_eq!(queued.locator.run_id, run_id);
+    }
 }

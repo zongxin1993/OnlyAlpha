@@ -18,6 +18,7 @@ mod probe;
 mod simulation;
 mod validation;
 
+pub(super) const MAX_ROWS: usize = 1_440;
 pub(crate) const PROBE_SIZE: usize = 2_281_870;
 pub(crate) const PROBE_SHA256: &str =
     "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058";
@@ -93,7 +94,7 @@ fn restore(
     let end = input["end_ns"].as_i64().ok_or(Error::Invalid)?;
     let rows = input["bars"]
         .as_array()
-        .filter(|rows| !rows.is_empty() && rows.len() <= 1440)
+        .filter(|rows| !rows.is_empty() && rows.len() <= MAX_ROWS)
         .ok_or(Error::Limit)?;
     if end.checked_sub(start) != Some(rows.len() as i64 * 60_000_000_000)
         || input["validation"]["start_ns"] != start

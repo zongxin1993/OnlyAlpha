@@ -3227,7 +3227,9 @@ def verify_backend_targets(metadata):
         raise ValueError(f"Backend 测试目标缺失或未归类 {sorted(found ^ expected)}")
 
 
-def run_backend_tests(target, case):
+def run_backend_tests(target, case, *, lib_cases=None):
+    if lib_cases is not None and (target != "lib" or case is not None or not lib_cases):
+        raise ValueError("具名 Backend 库单测集合仅用于非空的独立选择")
     if target == "preflight":
         return run_local_preflight(case)
     check_local_inputs(required=True)
@@ -3254,6 +3256,10 @@ def run_backend_tests(target, case):
         with backend_output():
             host = HostTarget(name, required.get(name), local=True)
             selected = local_backend_selection(name, host.found, case)
+            if lib_cases is not None:
+                if not lib_cases <= selected:
+                    raise ValueError("Backend 缺少登记的库单测")
+                selected = lib_cases
             status = host.run({"RUST_TEST_THREADS": "1"}, selected=selected)
             if status:
                 return status

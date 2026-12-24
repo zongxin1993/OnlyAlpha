@@ -60,11 +60,62 @@ fn funding_replay_requires_contiguous_effective_rules_and_unique_half_open_slots
     assert!(FundingReplay::from_record(&record).is_err());
 }
 
-fn source_row() -> Value {
-    let sample: Value = serde_json::from_str(include_str!(
+fn perpetual_sample() -> Value {
+    serde_json::from_str(include_str!(
         "../../../../test-data/execution/linear-perpetual.json"
     ))
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn funding_observations_never_carry_an_old_rate_into_a_later_slot() {
+    const AT: u64 = 1_788_249_600_000_000_000; // 模拟时钟 2026-09-01 08:00 UTC
+    const HOUR: u64 = 3_600_000_000_000;
+    let sample = perpetual_sample();
+    let raw = r#"{"at":"2026-09-01T08:00:00Z","price":"31.00","rate":"0.001"}"#;
+    let rows = json!([{
+        "raw":raw, "raw_sha256":sha(raw.as_bytes()),
+        "facts":[sample["inputs"][5]["payload"]["fact"],sample["inputs"][6]["payload"]["fact"]],
+        "funding_timing":{
+            "version":1,"kind":"CONTROLLED_REPLAY","slot_ns":AT,"exact_ns":AT,
+            "cutoff_ns":AT,"observed_ns":AT,"rule_version":"offline-v1","before":[],"after":[],
+        },
+    }]);
+    let cut =
+        OnlyMarketSourceCut::read_record(&rows, &sha(&serde_json::to_vec(&rows).unwrap())).unwrap();
+    // 08:00 有原件，09:00 仍计划结算但缺原件，10:00 起规则暂停。
+    let report = |from| {
+        FundingReplay::from_record(&json!({
+            "sample_start_ns":from,"sample_end_ns":AT + 3 * HOUR,
+            "rule_segments":[
+                {"start_ns":AT,"end_ns":AT + 2 * HOUR,"schedule":sample["config"]["perpetual"]["funding_schedule"]},
+                {"start_ns":AT + 2 * HOUR,"end_ns":AT + 3 * HOUR,"schedule":null},
+            ],
+        }))
+        .unwrap()
+    };
+    let all = report(AT);
+    assert_eq!(all.slot_count(), 2);
+    assert!(cut.funding_observations(&all, AT - 1).unwrap().is_empty());
+    for through in [AT, AT + 2 * HOUR] {
+        let observations = cut.funding_observations(&all, through).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].timing.slot_ns(), AT);
+        assert_eq!(observations[0].rate["fact_id"], "funding-50");
+        assert_eq!(observations[0].rate["rate"], "0.001");
+    }
+    let later = report(AT + HOUR);
+    assert_eq!(later.next_slot(AT), Some(AT + HOUR));
+    assert_eq!(later.next_slot(AT + 2 * HOUR), None);
+    assert!(
+        cut.funding_observations(&later, AT + 2 * HOUR)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn source_row() -> Value {
+    let sample = perpetual_sample();
     let fact = &sample["inputs"][0]["payload"]["fact"];
     let raw = r#"{"at":"2026-09-01T07:59:00Z","price":30,"provider":{"$serde_json::private::Number":1},"price":30.00}"#;
     json!({"raw": raw, "raw_sha256": sha(raw.as_bytes()), "facts": [fact]})

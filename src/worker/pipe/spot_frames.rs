@@ -77,7 +77,12 @@ fn read_prefix(input: &mut impl Read, part: u8, index: usize, len: usize) -> io:
     Ok(())
 }
 
-fn send_chunk(out: &mut impl Write, part: u8, index: usize, chunk: &[u8]) -> io::Result<()> {
+pub(super) fn send_chunk(
+    out: &mut impl Write,
+    part: u8,
+    index: usize,
+    chunk: &[u8],
+) -> io::Result<()> {
     out.write_all(&chunk_prefix(part, index, chunk.len())?)?;
     out.write_all(chunk)
 }
@@ -138,24 +143,42 @@ pub(crate) struct Blocks {
     parts: Vec<Vec<u8>>,
     len: usize,
 }
+pub(super) struct BlockWriter<'a, F> {
+    pub(super) blocks: &'a mut Blocks,
+    pub(super) reserve: F,
+}
 impl Write for Blocks {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        BlockWriter {
+            blocks: self,
+            reserve: |_| Ok(()),
+        }
+        .write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl<F: FnMut(usize) -> io::Result<()>> Write for BlockWriter<'_, F> {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+        let blocks = &mut *self.blocks;
         let written = bytes.len();
-        let next = self.len.checked_add(written).ok_or_else(invalid)?;
+        let next = blocks.len.checked_add(written).ok_or_else(invalid)?;
         while !bytes.is_empty() {
-            if self.parts.last().is_none_or(|p| p.len() == CHUNK) {
-                u32::try_from(self.parts.len()).map_err(|_| invalid())?;
-                self.parts.try_reserve(1).map_err(io::Error::other)?;
+            if blocks.parts.last().is_none_or(|p| p.len() == CHUNK) {
+                u32::try_from(blocks.parts.len()).map_err(|_| invalid())?;
+                (self.reserve)(CHUNK)?;
+                blocks.parts.try_reserve(1).map_err(io::Error::other)?;
                 let mut part = Vec::new();
                 part.try_reserve_exact(CHUNK).map_err(io::Error::other)?;
-                self.parts.push(part);
+                blocks.parts.push(part);
             }
-            let part = self.parts.last_mut().ok_or_else(invalid)?;
+            let part = blocks.parts.last_mut().ok_or_else(invalid)?;
             let (head, tail) = bytes.split_at(bytes.len().min(CHUNK - part.len()));
             part.extend_from_slice(head);
             bytes = tail;
         }
-        self.len = next;
+        blocks.len = next;
         Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -200,21 +223,29 @@ impl Members {
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
     fn header(&self, digest: &str, validation: bool) -> io::Result<Value> {
-        let length = self.len();
-        if length == 0 || validation && length > BINDING {
-            return Err(invalid());
-        }
-        let name = if validation {
-            "validation"
-        } else {
-            "completion"
-        };
-        Ok(response_header(
-            digest,
-            validation,
-            json!([{"name":name,"length":length,"sha256":self.digest()}]),
-        ))
+        success_header(digest, validation, self.len(), self.digest())
     }
+}
+
+pub(super) fn success_header(
+    digest: &str,
+    validation: bool,
+    length: usize,
+    sha256: String,
+) -> io::Result<Value> {
+    if length == 0 || validation && length > BINDING {
+        return Err(invalid());
+    }
+    let name = if validation {
+        "validation"
+    } else {
+        "completion"
+    };
+    Ok(response_header(
+        digest,
+        validation,
+        json!([{"name":name,"length":length,"sha256":sha256}]),
+    ))
 }
 
 pub(super) fn success_body(

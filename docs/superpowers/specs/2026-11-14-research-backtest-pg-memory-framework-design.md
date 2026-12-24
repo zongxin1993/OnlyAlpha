@@ -64,7 +64,7 @@ PG客户端和事务接线留在Backend；纯Kernel不根据RESEARCH/BACKTEST/SI
 1. 正式API提交时，PG持久记录Command幂等身份、Run和冻结意图；提交成功后才返回受理。
 2. 冻结绑定包含策略/因子版本、精确程序和认证参数、Kernel/实现工件、初始资金及执行配置、日历/费用/规则、明确的CH输入切片。
 3. CH绑定不能只是时间范围：包含来源、商品/Bar语义、精确版本/Seal/segment、行数、轴和规范化内容摘要。每次Attempt重新取得并验证相同输入，不能用最新K线替换。
-4. Worker以短PG事务取得Attempt、Worker、lease和fence；加载已冻结输入与程序进入内存。计算期间不持有长PG事务。
+4. Worker 在控制会话外按原 Run 预留资源并重开冻结输入，排队期间继续持有额度。短 PG 事务核对原绑定并取得 Attempt、Worker、lease 和 fence 后才能派发。计算期间不持有长 PG 事务。见[作业内存管理](../../job-execution-contract.md#作业内存管理)。
 5. Research批量计算；Backtest经共同信号和完整交易Kernel进行事件计算。内存保存当前typed state、紧凑必要观测及ResultPlan输出，不保存每Bar整套账户/组件历史副本。
 6. 去掉每步从持久源重读全历史、恢复全部组件、重复构造完整JSONcheckpoint再比对的流程；不能把旧SQLite记录原样搬成Vec<Value>。
 7. 发布前，真实执行owner检查输入耗尽/适用结束原因、事件与broker drain、经济不变量、精确代码与输入绑定、结果成员及实际子进程回收，产生私有完成候选。客户端JSON/boolean/hash不能产生此资格。

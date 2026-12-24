@@ -4,6 +4,7 @@ import io
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import redirect_stderr, redirect_stdout
@@ -74,8 +75,98 @@ def check_cargo_library_selection():
                    dict(src_path="/other/src/lib.rs")):
         reject("登记不符", check_component, dict(package, targets=[dict(target, **change)]), root)
     check_library_targets()
+    check_cache_selection()
     check_doctests()
     check_linux_library_schedule()
+
+
+def check_cache_selection():
+    """隔离宿主输入和 Cargo 进程，保留参数解析、目标分组、发现及逐例核对。"""
+    from . import main, selection
+
+    def invoke(*args):
+        with (patch.object(sys, "argv", ["issue_tests.py", *args]),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO())):
+            try:
+                return main(), out.getvalue()
+            except SystemExit as error:
+                return error.code, out.getvalue()
+
+    status, listing = invoke("--list")
+    if status or "--area cache" not in listing or not selection.CACHE_CASES:
+        raise ValueError("专项清单缺少缓存回归")
+    for group, package, target, name, sources, scope in selection.CACHE_CASES:
+        fields = (group, package, target or "--lib", name, *sources, scope)
+        if not sources or any(not text or text not in listing for text in fields):
+            raise ValueError(f"缓存回归清单未说明用例来源和证明范围 {name}")
+    for source, gap in selection.CACHE_GAPS:
+        if source not in listing or not gap or gap not in listing:
+            raise ValueError("缓存回归清单未说明覆盖缺口")
+
+    evidence = selection.CACHE_CASES[0][4:]
+    cases = (
+        ("execution", "onlyalpha-order", "", "fill::repeat", *evidence),
+        ("execution", "onlyalpha-order", "", "fill::repeat_after_restore", *evidence),
+        ("execution", "onlyalpha-order", "history", "restore", *evidence),
+        ("resources", "onlyalpha", "", "worker::release", *evidence),
+    )
+    unit = ("onlyalpha-order", "--lib")
+    history = ("onlyalpha-order", "--test", "history")
+    worker = ("onlyalpha", "--lib")
+    inventory = {unit: ("fill::repeat", "fill::repeat_after_restore"), history: ("restore",),
+                 worker: ("worker::release",)}
+    executed = []
+
+    def cargo(argv, **kwargs):
+        if "--offline" not in argv or "--locked" not in argv:
+            raise ValueError("缓存回归缺少离线锁定构建")
+        package = argv[argv.index("-p") + 1]
+        key = (package, "--lib") if "--lib" in argv else (package, "--test", argv[argv.index("--test") + 1])
+        found = inventory[key]
+        if "--list" in argv:
+            output = "" if "--ignored" in argv else "".join(f"{name}: test\n" for name in found)
+        else:
+            selected = tuple(argv[argv.index("--exact") + 1:])
+            executed.append((key, selected))
+            count = len(selected)
+            output = (f"running {count} test{'s' if count != 1 else ''}\n"
+                      + "".join(f"test {name} ... ok\n" for name in selected)
+                      + f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; "
+                        f"{len(found) - count} filtered out; finished in 0.01s\n")
+        return subprocess.CompletedProcess(argv, 0, output)
+
+    def root_tests(target, case, *, lib_cases):
+        if target != "lib" or case is not None or not lib_cases:
+            raise ValueError("根包未使用现有库单测入口")
+        executed.append((worker, tuple(sorted(lib_cases))))
+        return 0
+
+    with (patch.object(selection, "CACHE_CASES", cases), patch.object(subprocess, "run", cargo),
+          patch.object(backend, "run_backend_tests", root_tests),
+          patch.object(libraries, "check_local_inputs")):
+        for flags, expected in (
+            ((), inventory),
+            (("--group", "execution"), {unit: inventory[unit], history: inventory[history]}),
+            (("--case", "fill::repeat"), {unit: ("fill::repeat",)}),
+        ):
+            executed.clear()
+            if invoke("--area", "cache", *flags)[0] or sorted(executed) != sorted(expected.items()):
+                raise ValueError(f"缓存回归扩大、遗漏或重复执行 {flags}")
+        executed.clear()
+        for flags in (("--case", "fill::rep"), ("--case", ""), ("--group", "unknown"),
+                      ("--group", "execution", "--case", "restore"), ("--linux",), ("--extend-history",)):
+            if invoke("--area", "cache", *flags)[0] != 2 or executed:
+                raise ValueError(f"缓存回归错误接受选择 {flags}")
+        with patch.object(selection, "CACHE_CASES", (*cases, ("resources", "onlyalpha", "", "restore", *evidence))):
+            if invoke("--area", "cache", "--case", "restore")[0] != 2 or executed:
+                raise ValueError("缓存回归错误接受跨目标重名用例")
+        for invalid in ((), (*cases, cases[0])):
+            with patch.object(selection, "CACHE_CASES", invalid):
+                if invoke("--area", "cache")[0] != 2 or executed:
+                    raise ValueError("缓存回归错误接受空清单或重复登记")
+        with patch.dict(inventory, {unit: ("fill::repeat_after_restore",)}):
+            if invoke("--area", "cache", "--case", "fill::repeat")[0] == 0 or executed:
+                raise ValueError("缺少选定用例时继续执行缓存回归")
 
 
 def check_doctests():

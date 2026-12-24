@@ -29,10 +29,10 @@ use crate::storage::{
     AuthorityTransaction, ClickHouseConnection, ClickHouseSettings, physical_fields,
 };
 
-const MAX_CATALOG_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_CATALOG_BYTES: usize = 512 * 1024;
 const MAX_SEGMENTS: usize = 1_440;
 const MAX_PHYSICAL_ROWS: usize = 50_000;
-const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceProofError {
