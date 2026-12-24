@@ -42,7 +42,8 @@ jobs:
         needs: scope
         if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
-        timeout-minutes: 20
+        # 整个作业包含冷构建、长历史交易回归、文档测试和单独编译的完成诊断。
+        timeout-minutes: 30
         steps:
             - uses: actions/checkout@v6
             - name: 准备锁定的依赖
