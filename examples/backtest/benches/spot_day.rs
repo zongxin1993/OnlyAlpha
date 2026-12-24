@@ -52,10 +52,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const START_MS: i64 = 1_796_083_200_000;
-const RULES: &str = "1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b";
-const CAPTURE_NS: i64 = 1_797_675_174_874_000_000;
-const FINGERPRINT: &str = "c61dc50b1f93cfe2327544f892904905fa99ab1a8d9fb17bf27300fb88d04e2f";
-const COMPONENT: &str = "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058";
+const RULES: &str = "b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918";
+const CAPTURE_NS: i64 = 1_798_086_105_888_000_000;
+const FINGERPRINT: &str = "52ea030a911bdf1e4cdbeb81e2e6f62e350e984a32ab9a97d65fb0a6e7905cfc";
+const COMPONENT: &str = "067bf772fd22afeb76aecdbcb74eb608c42ec2c023410a52fcc0d4bfa57df959";
 const PRODUCT: &str = "BINANCE_SPOT_EXPERIMENTAL_NEXT_OPEN";
 
 // 默认 2/3、0.01 BTC 始终走逐根核算表。另选 G16 时仅接受完整官方日和下列精确组合。
@@ -195,7 +195,7 @@ impl Inputs {
         )?;
         let wasm = read(
             Path::new(&env::var("ONLYALPHA_BACKTEST_MARKET_WASM")?),
-            2_281_870,
+            2_283_029,
             COMPONENT,
         )?;
         let executable = sha256_hex(&fs::read(env::current_exe()?)?);

@@ -185,6 +185,8 @@ let slice = report.slice_view(0, 0)?;
 
 [跨进程交接](src/trading/backtest/completion.rs)时，子进程用 `CompletedCallbackBacktest::write_completion` 按规范顺序写出原件。父端以自己的冻结请求与政策独立运行、复演并逐块比对长度、内容、摘要和 EOF。正式管道不按声明分配整件，不解析对端的完整 JSON 树。`completion_bytes` 和 `OnlyAlphaRuntime::verify_callback_completion` 用于库内导出和独立重开已持有的规范原件。宿主仍须核实认领、子进程退出、回收和发布资格。
 
+[`OnlyAlphaRuntime::verify_retained_next_open`](src/trading/backtest/completion.rs) 在冷读时复核配置 5 的 Run、冻结执行绑定、经济正文、账户检查点、权益点、基准和 Broker 已核对的协议日志。调用方提供样本首柱开盘价。末柱有估值输入时核对基准终值，空仓无末价时只核对可由原件证明的金额格式和现金下界。任何不一致返回错误。该检查不执行回调、撮合或交易主循环，也不授予发布许可。
+
 仅[隔离诊断映像](../../docs/adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#隔离诊断映像)的完成预算专项启用 `completion-diagnostic`。`CompletedCallbackBacktest::write_diagnostic_completion` 与普通入口共用编码实现，固定 `DIAGNOSTIC_BYTES` 为 65,536 字节。默认计算和安装探针使用普通编码，准备验证仍核对单件绑定。
 
 [`Session::execution_preflight_peak`](src/session.rs) 返回已通过容量预检的候选前缀中事实条数与输入字节数的独立峰值，含随后被业务规则拒绝的候选，排除幂等重复和未通过容量预检的输入。`Session::recorded_order_commands` 只借用已提交的 Order 命令，按原序迭代。会话失效后拒绝读取命令。候选峰值、留存事实和订单命令分开计量。

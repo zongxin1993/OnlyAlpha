@@ -1,5 +1,6 @@
 #[tokio::test]
 async fn storage_factor_confirmation_recovers_after_lost_commit_reply() {
+    let config = isolated_config();
     if let Ok(original) = env::var(CHILD_COMMAND) {
         let original = CommandId::parse(&original).expect("确认命令身份无效");
         let confirmation = FactorConfirmationService::from_env().expect("确认入口不可用");
@@ -14,7 +15,6 @@ async fn storage_factor_confirmation_recovers_after_lost_commit_reply() {
         return;
     }
 
-    let config = isolated_config();
     let [Host::Tcp(host)] = config.get_hosts() else {
         panic!("需要 PostgreSQL 回环连接");
     };

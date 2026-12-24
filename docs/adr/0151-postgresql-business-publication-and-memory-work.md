@@ -15,7 +15,7 @@
 5. Sim/Live的订单、成交、资金等正式业务事实仍须PG逐步持久化。回测与持续交易共用经济Kernel，持久化能力在Driver/基础设施组合，不在经济规则内按运行模式分叉。
 6. 首版取消终态只留状态与原因，不发布部分结果；已正式完成的结果不因迟到取消撤销。取消意图/完成竞争沿正式领域状态机和受控事务裁定。
 7. 退役全部业务SQLite依赖、文件型业务journal及相应读写/恢复路径；不以旧格式reader、fallback或别名提供兼容。既有原经济事实语义、权限和UNKNOWN安全路径保留。
-8. 不建设独立封闭文件事实库、追加文件发布账本或 fs-verity 能力要求，不新增数据库、存储服务或独立 Linux 主机。按 [ADR 0159](0159-linux-container-deployment-and-verification.md) 复用开发机现有 Docker 的 Linux 虚拟机、`onlyalpha-dev` 中的 PostgreSQL、ClickHouse 和已核实的工具缓存。
+8. 不建设独立封闭文件事实库、追加文件发布账本或 fs-verity 能力要求，不新增数据库、存储服务或独立主机。按 [ADR 0159](0159-linux-container-deployment-and-verification.md) 复用本机已有的 `onlyalpha-dev` PostgreSQL、ClickHouse 和已核实的工具缓存。需要容器环境时可复用现有 Docker。
 
 9. 研究与交易共用冻结因子定义及已认证算子。按 [ADR 0152](0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)，Research 使用因子向量和评估标签，不要求策略修订。交易使用事件内核与策略回调。构建认证和每次作业的实际输入校验分别进行。
 

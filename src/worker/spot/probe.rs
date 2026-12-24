@@ -29,6 +29,26 @@ pub fn verify_spot_probe(bytes: &[u8]) -> Result<Value> {
         .map_err(|_| Error::Unavailable)?;
     let image_sha = sha256_hex(&image);
     let proof = verify_probe(bytes, &image_sha, true)?;
+    // 横盘时没有协议回执，冷读仍须核对原生回调身份。
+    let (run, policy) = super::simulation::simulated_prices(
+        bytes,
+        &image_sha,
+        "spot-execution-probe",
+        "0.01",
+        minimum_notional(),
+        ["100.00"; 6],
+    )?;
+    let idle = run.complete(policy)?;
+    if idle.session().economic_result()["execution"]["trade_count"] != 0 {
+        return Err(Error::Corrupt);
+    }
+    checked(crate::publication::check_probe(
+        &idle
+            .completion_bytes()
+            .map_err(ComputationFailure::encode)?,
+        super::simulation::START,
+        &super::economic_trace::digest(&idle)?,
+    ))?;
     verify_baseline_failures(bytes, &image_sha)?;
     Ok(proof)
 }
@@ -145,7 +165,7 @@ fn verify_probe(bytes: &[u8], image_sha: &str, check_transport: bool) -> Result<
     let result = proof.economic_result();
     if hashes["economic_sha256"] != sha256_hex(&onlyalpha_json::compact_bytes(result))
         || hashes["economic_trace_v1_sha256"]
-            != "2d88c136c52b32a31036af16c6f17af1c0639004746bfe8fd507be6b38c2c1fc"
+            != "50c1cb76cec98cac01e50415852d27e4db65921c413f7ba12175a63099d9dd27"
     {
         return Err(Error::Corrupt);
     }

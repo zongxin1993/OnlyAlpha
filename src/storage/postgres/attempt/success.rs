@@ -1,8 +1,7 @@
 //! 持原 Run 与 Attempt 锁判定发布资格。已完成的记录必须交给完整读者复核。
 use super::{
-    AuthorityTransaction, CLOCK, Claim, CommandId, Error, ExecutionHold, Result, RunCommandKind,
-    SystemTime, Transaction, VerifiedExecution, attempt_record, queue, renewal, tables,
-    unpublished,
+    AuthorityTransaction, Claim, CommandId, Error, ExecutionHold, Result, RunCommandKind,
+    SystemTime, Transaction, VerifiedExecution, attempt_record, queue, renewal, unpublished,
 };
 
 pub(in crate::storage::postgres) enum Locked {
@@ -61,17 +60,9 @@ pub(in crate::storage::postgres) async fn finish(
     tx: &Transaction<'_>,
     claim: &Claim,
 ) -> Result<(SystemTime, i64)> {
-    let (table, _) = tables(claim.kind());
     let identity = identity(claim);
-    let ownership = identity.ownership();
     let row = tx
-        .query_opt(
-            &format!(
-                "{CLOCK} UPDATE public.{table}_attempt a SET state='SUCCEEDED',finished_at=t.at
-            FROM t WHERE {ownership} RETURNING a.finished_at"
-            ),
-            &identity.args(),
-        )
+        .query_opt(&identity.finish_sql(), &identity.args())
         .await?
         .ok_or(Error::Lost)?;
     Ok((row.try_get(0)?, identity.revision))

@@ -26,13 +26,17 @@ def check_source_freeze():
         code = root / "lib.rs"
         code.write_bytes(b"fn main() {}")
         code.chmod(0o664)
-        for cache in (".mypy_cache", ".VSCodeCounter"):
+        (root / ".env").write_text("PRIVATE=host only\n")
+        (root / ".env.example").write_text("# public template\n")
+        (root / ".env.example").chmod(0o644)
+        for cache in (".mypy_cache", ".ruff_cache", ".VSCodeCounter"):
             (root / cache).mkdir()
             (root / cache / "cache").write_bytes(b"host only")
         frozen = root.parent / "frozen"
-        with patch.object(backend, "ROOT", root), patch.object(backend, "inspect_output", return_value=b"lib.rs\0"):
+        with (patch.object(backend, "ROOT", root),
+              patch.object(backend, "inspect_output", return_value=b"lib.rs\0.env.example\0")):
             manifest = backend.freeze_linux_source(frozen)
-            if (set(manifest) != {"lib.rs"} or source_files(frozen) != manifest
+            if (set(manifest) != {"lib.rs", ".env.example"} or source_files(frozen) != manifest
                     or (frozen / "lib.rs").stat().st_mode & 0o777 != 0o644
                     or code.stat().st_mode & 0o777 != 0o664):
                 raise ValueError("冻结结果混入本机缓存或改动工作树权限")
@@ -51,6 +55,18 @@ def check_source_freeze():
 
 def check_runtime_native_artifacts():
     check_source_freeze()
+    for arch, target, platform, machine in (("x86_64", "x86_64-unknown-linux-musl", "linux/amd64", 62),
+                                            ("arm64", "aarch64-unknown-linux-musl", "linux/arm64", 183)):
+        with patch.object(os, "uname", return_value=SimpleNamespace(machine=arch)):
+            builder = backend.linux_builder()
+            graph = backend.graph_command(None)
+            command = backend.linux_container()
+            if ((builder.target, builder.platform, builder.machine) != (target, platform, machine)
+                    or graph[graph.index("--target") + 1] != target
+                    or command[command.index("--platform") + 1] != platform):
+                raise ValueError("目标、依赖图、镜像平台与 ELF 架构不一致")
+    with patch.object(os, "uname", return_value=SimpleNamespace(machine="unknown")):
+        reject("缺少对应架构", backend.linux_builder)
     fields = dict(repository="OnlyAlpha", source_revision="a" * 40, source_snapshot="b" * 64,
                   cargo_lock="c" * 64, toolchain="rustc-1.99.1-58cf8f9c3-musl")
     for purpose in (None, "launch", "completion"):

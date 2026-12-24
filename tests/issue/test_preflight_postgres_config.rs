@@ -26,4 +26,10 @@ fn preflight_rejects_non_test_database_configuration() {
         );
     }
     assert_preflight_rejection(command, PreflightError::InvalidSetting(POSTGRES_DATABASE));
+    let mut clickhouse = empty_preflight_command();
+    clickhouse.env(CLICKHOUSE_DATABASE, "onlyalpha");
+    assert_preflight_rejection(
+        clickhouse,
+        PreflightError::InvalidSetting(CLICKHOUSE_DATABASE),
+    );
 }

@@ -21,7 +21,7 @@ python3 scripts/issue_tests.py --area offline
 
 本地验证受影响的行为和调用方。主线代码推送由 [CI](.github/workflows/quality.yml) 异步执行[完整离线回归](docs/testing.md#集成与阶段验收)。HTTP/OpenAPI 和 MCP 尚未接入，各自只报告未就绪，执行 0 项。插件工件和 Backend 的范围见[插件验证](docs/plugin_testing.md)与[Backend 常规测试](docs/testing.md#backend-常规测试)。故障、恢复和发版验证分别通过 `python3 scripts/issue_tests.py --list`、`python3 scripts/release_tests.py --list` 查看。
 
-一期 Worker 在 [Linux ARM64](docs/adr/0159-linux-container-deployment-and-verification.md) 直接运行 `OnlyAlpha` 和 WASM 插件。Mac 可用现有 Docker 提供 Linux 环境。开发 Compose 仅提供数据库。实际可用范围见[部署](docs/deployment.md)和[测试规范](docs/testing.md)。
+开发和验收按[实际环境能力](docs/adr/0159-linux-container-deployment-and-verification.md)选择目标，分别记录操作系统、CPU 架构和已验证的功能。实库测试复用本机现有的 PostgreSQL 和 ClickHouse 隔离空间。[数据库配置模板](.env.example)列出通用设置。业务进程可直接读取环境变量，或用 `ONLYALPHA_ENV_FILE` 指定私有 `.env`。环境变量优先。测试只连接独立测试库，详见[隔离库配置](docs/testing.md#本机隔离库配置和发布观察)。Worker 的工件核验与进程管理另有平台适配要求，详见[部署说明](docs/deployment.md)和[测试规范](docs/testing.md)。
 
 - [工作区结构](docs/workspace_structure.md)
 - [仓库与产品架构](docs/repository-product-architecture.md)

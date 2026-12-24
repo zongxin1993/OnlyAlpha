@@ -444,8 +444,10 @@ impl AuthoritySession {
 
     pub(crate) async fn connect_publication_reader() -> Result<Self, StorageError> {
         crate::runtime_generation::require_business_view().map_err(|_| StorageError::Denied)?;
-        let (dsn, database, namespace) = PostgresSettings::reader(&|name| std::env::var(name).ok())
-            .map_err(StorageError::Startup)?;
+        // 独立读者只接受显式交付的三个环境变量，不打开可能包含写入登录的配置文件。
+        let (dsn, database, namespace) =
+            PostgresSettings::reader(&crate::storage::config::environment_only)
+                .map_err(StorageError::Startup)?;
         let config = isolated_config(&dsn, &database).map_err(StorageError::Startup)?;
         Self::connect_verified(
             config,

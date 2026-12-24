@@ -9,10 +9,44 @@ pub(super) const MAC_HANDOFF: &str = "ONLYALPHA_NATIVE_RUST_BUILD_HANDOFF_V3";
 pub(super) const MAC_VERSION: u64 = 3;
 pub(super) const ELF_HANDOFF: &str = "ONLYALPHA_NATIVE_RUST_BUILD_HANDOFF_V2";
 const RUST_RELEASE: &str = "1.99.1";
-pub(super) const LINUX_TARGET: &str = "aarch64-unknown-linux-musl";
-pub(super) const LINUX_IMAGE: &str = "docker.io/library/rust@sha256:0a555e8b51945db91fd7b8411b4272bb5b8bfa04261d31eaeb2ada564bc02632";
-pub(super) const LINUX_COMPILER: &str =
-    "400bbffa76b9d6319991c5e4b0732abe292a45eaea24b5b9dbb9476bb9c54595";
+
+/// 同一批 Rust 1.99.1 Alpine 的平台清单及对应 rustc -vV 原件摘要。
+/// 镜像按平台 manifest 固定，不能用多平台索引或本地配置 ID 代替。
+#[derive(Clone, Copy)]
+pub(super) struct LinuxBuilder {
+    pub target: &'static str,
+    pub image: &'static str,
+    pub compiler: &'static str,
+    pub machine: u16,
+}
+
+pub(super) const ARM64: LinuxBuilder = LinuxBuilder {
+    target: "aarch64-unknown-linux-musl",
+    image: "docker.io/library/rust@sha256:0a555e8b51945db91fd7b8411b4272bb5b8bfa04261d31eaeb2ada564bc02632",
+    compiler: "400bbffa76b9d6319991c5e4b0732abe292a45eaea24b5b9dbb9476bb9c54595",
+    machine: 183,
+};
+pub(super) const AMD64: LinuxBuilder = LinuxBuilder {
+    target: "x86_64-unknown-linux-musl",
+    image: "public.ecr.aws/docker/library/rust@sha256:2c83bf1a38975801abfd05e92387242ab4d5f96fe05131e2a279f3009ad16393",
+    compiler: "a512e0154ee1c879dfc28090610dc2f3f9de566e7907b5a6f7adb898cf1a5860",
+    machine: 62,
+};
+
+pub(super) fn linux_builder(target: &str) -> Result<LinuxBuilder> {
+    [ARM64, AMD64]
+        .into_iter()
+        .find(|builder| builder.target == target)
+        .ok_or(Error::UnprovenBuild)
+}
+
+/// 历史 ARM GNU 记录沿用原镜像和机器类型，只能按原身份观察。
+pub(super) fn archived_builder(target: &str) -> Result<LinuxBuilder> {
+    match target {
+        "aarch64-unknown-linux-gnu" => Ok(ARM64),
+        _ => linux_builder(target),
+    }
+}
 
 /// 两项都是从外部核准原件取得的值。清单中的 rustc_sha256 是程序文件摘要，
 /// 不等于另行留存的 rustc -vV 输出摘要。
@@ -50,10 +84,7 @@ impl Format {
             Self::Elf => {
                 version == Some(2)
                     && contract == Some(ELF_HANDOFF)
-                    && matches!(
-                        target,
-                        "aarch64-unknown-linux-musl" | "aarch64-unknown-linux-gnu"
-                    )
+                    && archived_builder(target).is_ok()
             }
         }
     }
@@ -210,14 +241,14 @@ pub(super) fn current_elf(
     closure: &[u8],
     approval: Option<&str>,
 ) -> Result<()> {
+    let builder = linux_builder(target)?;
     let fields = parse_fields(closure, "=")?;
     if fields.get("image") != Some(&image)
         || fields.get("target") != Some(&target)
-        || fields.get("rustc_metadata").copied() != Some(LINUX_COMPILER)
-        || target != LINUX_TARGET
-        || image != LINUX_IMAGE
+        || fields.get("rustc_metadata").copied() != Some(builder.compiler)
+        || image != builder.image
         || compiler.len() > LIMIT
-        || hash(compiler) != LINUX_COMPILER
+        || hash(compiler) != builder.compiler
         || closure.contains(&b'\r')
         || hash(closure) != approval.ok_or(Error::UnprovenBuild)?
     {

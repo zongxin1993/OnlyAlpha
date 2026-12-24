@@ -16,10 +16,10 @@ fn spot_probe_rejects_altered_economics() {
     assert_eq!(proof["altered_body_rejected"], true);
     assert_eq!(proof["altered_binding_rejected"], true);
     assert_eq!(proof["content_sha256"].as_str().unwrap().len(), 64);
-    assert_eq!(proof["artifact_size"], 2_281_870);
+    assert_eq!(proof["artifact_size"], 2_283_029);
     assert_eq!(
         proof["artifact_sha256"],
-        "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058"
+        "067bf772fd22afeb76aecdbcb74eb608c42ec2c023410a52fcc0d4bfa57df959"
     );
     bytes[0] ^= 1;
     assert!(matches!(

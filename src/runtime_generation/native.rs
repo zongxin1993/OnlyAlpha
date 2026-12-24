@@ -67,7 +67,7 @@ pub(super) struct LoadedRuntime {
 
 impl LoadedRuntime {
     pub(super) fn capture() -> Result<Self> {
-        let target = target()?;
+        let target = super::build_evidence::native_target()?;
         let provenance = provenance()?;
         let (bytes, image_stat) = loaded_bytes(Path::new("/proc/self/exe")).map_err(|err| {
             if err == Error::Missing {
@@ -76,7 +76,7 @@ impl LoadedRuntime {
                 err
             }
         })?;
-        verify_arm64_static_elf(&bytes)?;
+        verify_static_elf(&bytes, target)?;
         verify_post_link(&bytes, text(&provenance, "build_profile")?)?;
         let image_sha = hash(&bytes);
         let logical_name = format!("onlyalpha_backend-{VERSION}-{target}.elf");
@@ -468,18 +468,6 @@ fn probe() -> Result<Value> {
     )
 }
 
-fn target() -> Result<&'static str> {
-    if cfg!(all(
-        target_os = "linux",
-        target_arch = "aarch64",
-        target_env = "musl"
-    )) {
-        Ok("aarch64-unknown-linux-musl")
-    } else {
-        Err(Error::WrongImage)
-    }
-}
-
 pub(super) fn verify_process(pid: u32, descriptor: &Value) -> Result<()> {
     let (bytes, _) = loaded_bytes(Path::new(&format!("/proc/{pid}/exe")))?;
     let expected = &descriptor["loaded_image"];
@@ -547,10 +535,10 @@ fn usize_at(bytes: &[u8], at: usize) -> Result<usize> {
         .map_err(|_| Error::WrongImage)
 }
 
-pub(super) fn verify_arm64_static_elf(bytes: &[u8]) -> Result<()> {
+pub(super) fn verify_static_elf(bytes: &[u8], target: &str) -> Result<()> {
     if bytes.get(..7) != Some(b"\x7fELF\x02\x01\x01")
         || !matches!(u16_at(bytes, 16)?, 2 | 3)
-        || u16_at(bytes, 18)? != 183
+        || u16_at(bytes, 18)? != super::build_evidence::elf_machine(target)?
         || u32_at(bytes, 20)? != 1
         || u16_at(bytes, 52)? != 64
         || u16_at(bytes, 54)? != 56
@@ -598,6 +586,37 @@ pub(super) fn verify_arm64_static_elf(bytes: &[u8]) -> Result<()> {
         return Err(Error::WrongImage);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn static_elf_binds_target_machine_and_rejects_external_loaders() {
+    let arm = "aarch64-unknown-linux-musl";
+    let x86 = "x86_64-unknown-linux-musl";
+    for (target, other, machine) in [(arm, x86, 183_u16), (x86, arm, 62_u16)] {
+        let mut elf = [0_u8; 208];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16] = 3; // ET_DYN，静态 PIE
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
+        elf[20] = 1;
+        elf[32] = 64;
+        elf[52] = 64;
+        elf[54] = 56;
+        elf[56] = 2;
+        elf[64] = 1; // PT_LOAD
+        elf[120] = 2; // PT_DYNAMIC，只有 DT_NULL
+        elf[128] = 176;
+        elf[152] = 32;
+        assert_eq!(verify_static_elf(&elf, target), Ok(()));
+        for wrong in [other, "x86_64-unknown-linux-gnu", "unknown"] {
+            assert_eq!(verify_static_elf(&elf, wrong), Err(Error::WrongImage));
+        }
+        elf[176] = 1; // DT_NEEDED
+        assert_eq!(verify_static_elf(&elf, target), Err(Error::WrongImage));
+        elf[176] = 0;
+        elf[120] = 3; // PT_INTERP
+        assert_eq!(verify_static_elf(&elf, target), Err(Error::WrongImage));
+    }
 }
 
 /// Check the V2 post-link claim against the actual ELF64 section table. A

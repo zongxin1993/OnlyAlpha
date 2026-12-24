@@ -32,7 +32,7 @@
 - 研究受理与回测确认在原事务中登记冻结绑定。迁移 [0099](../database/postgres/migrations/0099_job_result_plan.sql) 检查当前结果计划、四项角色与描述符，拒绝缺字段导致的 SQL 未知值。同一作业不得按新输入重建旧绑定。
 - Worker 先在事务外用原监督任务的退出、回收与独立复核证明构造 [Prepared](../src/publication.rs)。只有确认交接资格后才报告 `candidate_verified`，该事件不证明已提交。研究围栏沿用 attempt_number，回测沿用 fencing_token。
 - `publish` 在原会话内锁定原 Run，核对绑定、修订、取消、执行者、当前 Attempt、围栏、Generation 和有效租约。切换到发布角色，逐项保存正文与清单，在同一事务更新原 Attempt 和 Run，立即执行约束并逐件读回比对。Attempt 依据数据库租约时钟收尾，Run 按业务时钟收尾，分别检查各自时序。相同赢家重放须核对所有引用和原文，相同返回 `AlreadyPublished`，不同返回 `Conflict`。其他尝试返回 `OwnershipLost`。
-- `publication::read` 接收可信主体、作业种类和原 Run ID。用独立 reader 登录开启只读 Repeatable Read 快照，查证授权、唯一赢家、终态、原绑定与引用，先核总字节再逐件查回和复验。调用方须消费完一件的查询结果再发下一条 SQL。当前隔离测试环境只需 `ONLYALPHA_POSTGRES_READER_DSN`、`ONLYALPHA_POSTGRES_TEST_DATABASE` 和 `ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID`。不要求写端凭据、Worker 或策略复跑。
+- `publication::read` 接收可信主体、作业种类和原 Run ID。用独立 reader 登录开启只读 Repeatable Read 快照，查证授权、唯一赢家、终态、原绑定与引用，先核总字节再逐件查回和复验。调用方须消费完一件的查询结果再发下一条 SQL。当前隔离测试环境只需 `ONLYALPHA_POSTGRES_READER_DSN`、`ONLYALPHA_POSTGRES_DATABASE` 和 `ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID`。不要求写端凭据、Worker 或策略复跑。
 - `publication::observe_readonly` 只在原作业存在且快照内无正式结果时返回 `Unresolved`，部分发布或孤立成功按损坏拒绝。控制端 `observe` 持单写锁并在原行上执行 `FOR UPDATE NOWAIT`，原连接失效后必须重新取得单写锁。锁忙保持未决。获锁且核对成功后才可返回完整发布，或带绑定、修订和状态的未发布观察。未发布观察不授予新认领或重算许可。
 
 发送 COMMIT 前取得当前事务的 xid，驱动返回后查验该 xid 的提交状态并检查原角色和会话。仅在确认提交后报告 `published` 和发布摘要。提交应答丢失、提交期间超时或提交后无法确认时返回 `OutcomeUnknown`，Worker 报告 `publication_unknown` 并停止派发，按原 Run 查证。禁止将未知写成 FAILED、清理原件或直接重发。实库代理分别核对未转发即回滚、持锁未决、已提交但应答被截断三个窗口。

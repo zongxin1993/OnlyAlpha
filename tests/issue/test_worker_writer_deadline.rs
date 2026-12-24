@@ -3,6 +3,30 @@ async fn expired_slots_and_late_receipts_stop_the_writer() {
     check_interrupted_cancellation().await;
     diagnostics::check_interrupted_claim().await;
     crate::wire::check_claim_trace();
+    #[cfg(target_os = "linux")]
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+        // 模拟跨轮续租后抵达发布屏障。单字节管道要求观察端在屏障前读帧，
+        // 末尾换行仍在管道中，屏障就绪时不能丢掉已读的半帧。
+        let (mut writer, reader) = duplex(1);
+        let mut output = BufReader::new(reader.take(64 * 1024));
+        let mut timings = crate::control::EventTimes::default();
+        let hold = async move {
+            writer
+                .write_all(b"{\"event\":\"renewed\"}\n{\"event\":\"candidate_verified\"}\n")
+                .await
+                .unwrap();
+        };
+        let frames = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::attempt::observe_output(&mut output, &mut timings, hold),
+        )
+        .await
+        .expect("等待发布屏障时未消费 Worker 控制帧");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["event"], "renewed");
+        assert_eq!(frames[1]["event"], "candidate_verified");
+    }
     check_lease_receipts();
     check_takeover_history();
     // 控制组不装载市场组件。两组真实末帧及现货探针仍须各自执行。

@@ -11,9 +11,9 @@ use unreachable::Fault;
 const NODE_DSN: &str = "ONLYALPHA_POSTGRES_DSN";
 const BUILDER_DSN: &str = "ONLYALPHA_POSTGRES_BUILDER_DSN";
 const READER_DSN: &str = "ONLYALPHA_POSTGRES_READER_DSN";
-const POSTGRES_DATABASE: &str = "ONLYALPHA_POSTGRES_TEST_DATABASE";
+const POSTGRES_DATABASE: &str = "ONLYALPHA_POSTGRES_DATABASE";
 const POSTGRES_STORE: &str = "ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID";
-const CLICKHOUSE_DATABASE: &str = "ONLYALPHA_CLICKHOUSE_TEST_DATABASE";
+const CLICKHOUSE_DATABASE: &str = "ONLYALPHA_CLICKHOUSE_DATABASE";
 const PREFLIGHT_CASE: &str = "configured_isolated_databases_pass_backend_preflight";
 // 只允许存储预检实际读取的字段。反例使用同名覆盖，不传递夹具目录或其他登录。
 const SETTINGS: [&str; 13] = [

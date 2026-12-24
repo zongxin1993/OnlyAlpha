@@ -6,6 +6,7 @@ use onlyalpha_domain::{
         OnlyFeeAssessment, OnlyOrderFeeEstimate, OnlyOrderFeePolicyBinding, OnlyOrderFundingPlan,
     },
     identifiers::OnlyInstrumentId,
+    numeric::OnlyDecimal,
     time::OnlyTimestamp,
     value::OnlyCurrency,
 };
@@ -22,11 +23,14 @@ pub(super) struct Fees {
 
 impl Fees {
     pub fn new(
-        catalog: &wit::FeeCatalog,
-        config: &wit::SpotModelConfig,
-        venue: &str,
+        catalog: Catalog,
+        config: &Value,
+        cluster: &str,
+        expected_rate: Option<&OnlyDecimal>,
     ) -> Result<Self> {
-        let catalog = catalog_from_wit(catalog)?;
+        let instrument = text(&config["instruments"][0]["id"])?;
+        let id: OnlyInstrumentId = checked(instrument.parse())?;
+        let venue = id.venue().value();
         let record = catalog.record();
         let schedules = record["schedules"]
             .as_array()
@@ -41,18 +45,18 @@ impl Fees {
         let market = schedule("MARKET")?;
         let broker = schedule("BROKER")?;
         let scope = &market["scope"];
-        let rate = checked(
-            config
-                .fee_rate
-                .parse::<onlyalpha_domain::numeric::OnlyDecimal>(),
-        )?
+        // 安装时对照显式费率，冷读时从冻结费表恢复，均不采信报价中的费率。
+        let rate = match expected_rate {
+            Some(rate) => rate.clone(),
+            None => checked(text(&market["rules"][0]["terms"][0]["amount"])?.parse())?,
+        }
         .to_bounded_plain_string(19, 18)
         .ok_or_else(|| err("SPOT_FEE_RATE"))?;
         if schedules.len() != 2
             || scope["venue"] != venue
             || scope["instrument_class"] != "CASH"
-            || scope["currency"] != config.currency.code
-            || record["broker_contract"]["account"] != config.account
+            || scope["currency"] != config["currency"]["code"]
+            || record["broker_contract"]["account"] != config["account"]
             || market["rules"][0]["terms"]
                 != json!([{"kind":"RATE","basis":"NOTIONAL","amount":rate}])
             || broker["rules"][0]["terms"] != json!([{"kind":"FIXED","amount":"0"}])
@@ -60,11 +64,11 @@ impl Fees {
             return Err(err("SPOT_FEE_SCHEDULE"));
         }
         let subject = json!({
-            "engine":config.engine,"runtime":config.runtime,"account":config.account,
-            "broker":record["broker_contract"]["broker"],"gateway":config.gateway,
-            "generation":config.generation,"runtime_kind":"BACKTEST","cluster":config.cluster,
-            "revision":config.revision,"instrument":config.instrument,"market":scope["market"],
-            "venue":venue,"instrument_class":"CASH","currency":config_currency(&config.currency)?,
+            "engine":config["engine"],"runtime":config["runtime"],"account":config["account"],
+            "broker":record["broker_contract"]["broker"],"gateway":config["gateway"],
+            "generation":config["generation"],"runtime_kind":"BACKTEST","cluster":cluster,
+            "revision":config["profiles"][cluster]["revision"],"instrument":instrument,"market":scope["market"],
+            "venue":venue,"instrument_class":"CASH","currency":config["currency"],
             "side":"BUY","offset":"OPEN",
         });
         Ok(Self { catalog, subject })
@@ -140,7 +144,7 @@ pub(super) fn verify_totals(fill: &wit::SimulationFill, currency: &wit::Currency
     verify_money(&fill.rebates, &json!(rebates.to_string()), currency)
 }
 
-fn catalog_from_wit(value: &wit::FeeCatalog) -> Result<Catalog> {
+pub(super) fn catalog_from_wit(value: &wit::FeeCatalog) -> Result<Catalog> {
     let market = &value.market_pack;
     let broker = &value.broker_contract;
     let schedules: Vec<_> = value.schedules.iter().map(schedule_record).collect();

@@ -1,7 +1,7 @@
 #[tokio::test]
 async fn storage_factor_confirmation_binds_original_command_and_revision() {
-    let service = FactorConfirmationService::from_env().expect("无法加载因子确认配置");
     let owner = subject();
+    let service = FactorConfirmationService::from_env().expect("无法加载因子确认配置");
     let other = AuthenticatedSubject::from_authenticated_identity("storage-unrelated-factor-owner")
         .unwrap();
     let staged = stage_factor(&service, &owner).await;
@@ -123,8 +123,8 @@ async fn storage_factor_confirmation_binds_original_command_and_revision() {
 
 #[tokio::test]
 async fn storage_factor_confirmation_rejects_superseded_input_and_revoked_agent() {
-    let service = FactorConfirmationService::from_env().expect("无法加载因子确认配置");
     let owner = subject();
+    let service = FactorConfirmationService::from_env().expect("无法加载因子确认配置");
     let credential = grant(&service, &owner, 3).await;
     let first = proposal("price_close", SOURCE);
     let session_id = first.origin.session_id.clone();

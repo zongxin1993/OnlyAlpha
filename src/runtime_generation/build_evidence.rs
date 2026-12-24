@@ -24,6 +24,28 @@ pub(super) const VERSION: u64 = if cfg!(target_os = "macos") {
 } else {
     2
 };
+
+/// 新工作必须匹配当前程序的编译目标。历史原件另按原目标复核。
+fn native_builder() -> Result<manifest::LinuxBuilder> {
+    match (
+        cfg!(all(target_os = "linux", target_env = "musl")),
+        std::env::consts::ARCH,
+    ) {
+        (true, "aarch64") => Ok(manifest::ARM64),
+        (true, "x86_64") => Ok(manifest::AMD64),
+        _ => Err(Error::WrongImage),
+    }
+}
+
+pub(super) fn native_target() -> Result<&'static str> {
+    Ok(native_builder()?.target)
+}
+
+pub(super) fn elf_machine(target: &str) -> Result<u16> {
+    manifest::archived_builder(target)
+        .map(|builder| builder.machine)
+        .map_err(|_| Error::WrongImage)
+}
 // 只能由独立核实并经负责人另批的工具基线提供。缺证时不接纳任何候选。
 const APPROVED_BUILDER: Option<manifest::ApprovedBuilder<'static>> = None;
 const APPROVED: &str = "/run/onlyalpha-approved";
@@ -106,7 +128,8 @@ impl BuildEvidence {
         handoff: &Value,
         candidate: Option<&[u8]>,
     ) -> Result<(Vec<PinnedFile>, Vec<u8>)> {
-        if Format::HOST != Format::Elf || handoff["image"]["target"] != manifest::LINUX_TARGET {
+        let builder = native_builder()?;
+        if handoff["image"]["target"] != builder.target {
             return Err(Error::UnprovenBuild);
         }
         let directory = Directory::open(Path::new(APPROVED))?;
@@ -126,15 +149,15 @@ impl BuildEvidence {
             super::diagnostic::verify_scope(fields.get("diagnostic_scope").copied())?;
             if record["contract"] != ELF_HANDOFF
                 || record["schema_version"] != 2
-                || record["image"]["target"] != manifest::LINUX_TARGET
+                || record["image"]["target"] != builder.target
                 || record["image"]["version"] != handoff["image"]["version"]
                 || !is_digest(text(&record["image"], "artifact_sha256")?)
                 || record["image"]["artifact_size"].as_u64().unwrap_or(0) == 0
                 || fields.len() != FIELDS.len() + 1 + usize::from(super::diagnostic::ENABLED)
                 || !FIELDS.iter().all(|key| fields.contains_key(key))
-                || fields.get("image") != Some(&manifest::LINUX_IMAGE)
-                || fields["rustc_metadata"] != manifest::LINUX_COMPILER
-                || fields["target"] != manifest::LINUX_TARGET
+                || fields.get("image") != Some(&builder.image)
+                || fields["rustc_metadata"] != builder.compiler
+                || fields["target"] != builder.target
                 || fields["repository"] != source["repository"]
                 || fields["source_snapshot"] != source["source_sha256"]
                 || fields["source_revision"] != source["revision"]
@@ -237,8 +260,10 @@ impl BuildEvidence {
                 APPROVED_BUILDER,
             )?
         } else {
-            if closure.get("image") != Some(&manifest::LINUX_IMAGE)
-                || (super::diagnostic::ENABLED && compiler_sha != manifest::LINUX_COMPILER)
+            let builder = manifest::archived_builder(target)?;
+            if closure.get("image") != Some(&builder.image)
+                || ((super::diagnostic::ENABLED || target == manifest::AMD64.target)
+                    && compiler_sha != builder.compiler)
             {
                 return Err(Error::UnprovenBuild);
             }

@@ -44,8 +44,7 @@ fn admitted(kind: &str, receipt: &Value) {
 
 include!("../../issue/test_attempt_queue_boundary.rs");
 
-#[path = "../../../src/storage/postgres/attempt/renewal.rs"]
-mod lease;
+use super::lease;
 #[path = "../../../src/storage/postgres/session/limits.rs"]
 mod limits;
 mod mixed;
@@ -1716,6 +1715,32 @@ async fn verify_claim_window(
     queue.research_heartbeats(run, &attempts, &history).await;
 }
 
+pub(super) async fn observe_output<R: tokio::io::AsyncRead + Unpin>(
+    output: &mut BufReader<tokio::io::Take<R>>,
+    timings: &mut super::control::EventTimes,
+    hold: impl Future<Output = ()>,
+) -> Vec<Value> {
+    // 认领、计算和复核可以跨调度轮次。全程沿用逐帧期限和同一份输出预算。
+    let read = async {
+        let mut diagnostics = Vec::new();
+        while let Some(event) = super::worker::diagnostics::next_frame(output)
+            .await
+            .unwrap()
+        {
+            timings.observe(&event);
+            diagnostics.push(event);
+        }
+        diagnostics
+    };
+    // 屏障和控制帧来自不同管道。屏障先到时继续原读取，保留尚未读完的帧。
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        () = hold => read.await,
+        _ = &mut read => panic!("发布屏障放行前 Worker 输出已关闭"),
+    }
+}
+
 async fn worker_all(
     queue: &Queue,
     expected: &[(&str, &str, &str)],
@@ -1769,10 +1794,11 @@ async fn worker_all(
     } else {
         None
     };
-    if fault == Fault::HoldPublish {
-        let Some(Barrier::PublicationPending(identity, release)) =
-            timeout(WAIT, barriers.recv()).await.unwrap()
-        else {
+    let hold = async {
+        if fault != Fault::HoldPublish {
+            return;
+        }
+        let Some(Barrier::PublicationPending(identity, release)) = barriers.recv().await else {
             panic!("未抵达发布提交窗口");
         };
         assert_eq!(identity.kind, "RESEARCH");
@@ -1789,17 +1815,8 @@ async fn worker_all(
         ));
         assert_eq!(queue.writer_sessions().await, [writer]);
         release.send(()).unwrap();
-    }
-    // Keep the per-event limit while the second slot advances independently
-    // across schedule rounds. All diagnostics still share one byte budget.
-    let mut diagnostics = Vec::new();
-    while let Some(event) = super::worker::diagnostics::next_frame(&mut output)
-        .await
-        .unwrap()
-    {
-        timings.observe(&event);
-        diagnostics.push(event);
-    }
+    };
+    let diagnostics = observe_output(&mut output, &mut timings, hold).await;
     let status = child.wait_for_exit(WAIT).await.expect("Worker 未按时退出");
     timings.report();
     if interrupted.is_some() || fault.interrupts_publication() {

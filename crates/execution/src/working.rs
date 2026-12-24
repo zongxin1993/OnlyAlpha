@@ -10,6 +10,18 @@ use std::{
 
 const PERPETUAL_RECONCILING: &str = "EXECUTION_PERPETUAL_RECONCILING";
 
+pub(crate) fn finite_input_fingerprint(
+    binding: Option<&str>,
+    configuration: &str,
+    sequence: u64,
+    input: &str,
+) -> String {
+    hash(
+        &json!({"schema_version":1,"kind":"FINITE_MEMORY_INPUT","binding":binding,
+        "configuration":configuration,"sequence":sequence,"input":input}),
+    )
+}
+
 /// Bind the original finite matching source and the frozen model conversion prices.
 pub fn spot_execution_fingerprint(
     venue_source: &str,
@@ -650,8 +662,11 @@ impl WorkingState {
         self.current_book.take();
         self.healthy = true;
         let input = Arc::new(input.clone());
-        let payload_fingerprint = hash(
-            &json!({"schema_version":1,"kind":"FINITE_MEMORY_INPUT","binding":self.evidence_binding,"configuration":self.configuration_fingerprint,"sequence":sequence,"input":fingerprint}),
+        let payload_fingerprint = finite_input_fingerprint(
+            self.evidence_binding.as_deref(),
+            &self.configuration_fingerprint,
+            sequence,
+            &fingerprint,
         );
         if input["op"] == "ADMIT" && self.evidence_binding.is_some() {
             let transaction = format!("ETX-{fingerprint}");

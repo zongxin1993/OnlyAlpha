@@ -258,14 +258,15 @@ impl Connection<'_> {
             digest: super::sha256_hex(b""),
         });
         self.verify_market_segment(segment, &empty, budget).await?;
-        let user = std::env::var("ONLYALPHA_CLICKHOUSE_INGEST_USER")
-            .map_err(|_| SourceProofError::Unavailable)?;
-        let secret = std::env::var("ONLYALPHA_CLICKHOUSE_INGEST_PASSWORD")
-            .map_err(|_| SourceProofError::Unavailable)?;
-        if !super::identifier(&user)
+        let (user, secret) = self
+            .settings
+            .ingest
+            .as_ref()
+            .ok_or(SourceProofError::Unavailable)?;
+        if !super::identifier(user)
             || secret.is_empty()
-            || user == self.settings.user
-            || user == self.settings.policy_reader_user
+            || user == &self.settings.user
+            || user == &self.settings.policy_reader_user
         {
             return Err(SourceProofError::Unavailable);
         }
@@ -274,8 +275,7 @@ impl Connection<'_> {
             .read_rows_as(login, IDENTITY_QUERY, ClickHouseIdentity)
             .await
             .map_err(|_| SourceProofError::Unavailable)?;
-        if verify_identity_rows(&identity, &self.settings.database, &user).ok()
-            != Some(&self.server)
+        if verify_identity_rows(&identity, &self.settings.database, user).ok() != Some(&self.server)
         {
             return Err(SourceProofError::Mismatch);
         }
@@ -308,7 +308,7 @@ impl Connection<'_> {
                 .find(|name| identifier_matches(table, name))
                 .ok_or(SourceProofError::Mismatch)?;
             if !identifier_matches(db, &self.settings.database)
-                || !identifier_matches(grantee, &user)
+                || !identifier_matches(grantee, user)
             {
                 return Err(SourceProofError::Mismatch);
             }

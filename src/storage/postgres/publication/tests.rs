@@ -86,7 +86,7 @@ fn cold_reader_configuration_has_no_writer_or_builder_dependency() {
                 "ONLYALPHA_POSTGRES_READER_DSN" => {
                     "host=127.0.0.1 dbname=store_test user=independent_reader sslmode=disable"
                 }
-                "ONLYALPHA_POSTGRES_TEST_DATABASE" => "store_test",
+                "ONLYALPHA_POSTGRES_DATABASE" => "store_test",
                 "ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID" => "00000000-0000-4000-8000-000000000001",
                 _ => panic!("独立读取不应索取 {key}"),
             }
@@ -95,12 +95,28 @@ fn cold_reader_configuration_has_no_writer_or_builder_dependency() {
     };
     let (dsn, db, _) = PostgresSettings::reader(&input).unwrap();
     assert!(super::super::isolated_config(&dsn, &db).is_ok());
-    assert!(
-        PostgresSettings::reader(&|key| if key == "ONLYALPHA_POSTGRES_TEST_DATABASE" {
-            Some("production".into())
-        } else {
-            input(key)
-        })
-        .is_err()
-    );
+    let (reader, database, _) = PostgresSettings::reader(&|key| {
+        input(key).map(|value| value.replace("store_test", "onlyalpha"))
+    })
+    .unwrap();
+    assert!(super::super::isolated_config(&reader, &database).is_ok());
+    assert!(super::super::isolated_config(&dsn, &database).is_err());
+    for rejected in [
+        "",
+        " onlyalpha",
+        "onlyalpha ",
+        "postgres",
+        "template0",
+        "template1",
+        "_test",
+    ] {
+        assert!(
+            PostgresSettings::reader(&|key| if key == "ONLYALPHA_POSTGRES_DATABASE" {
+                Some(rejected.into())
+            } else {
+                input(key)
+            })
+            .is_err()
+        );
+    }
 }

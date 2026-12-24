@@ -6,7 +6,7 @@ use onlyalpha_domain::{
     execution::OnlyOrderRequest,
     numeric::{OnlyDecimal, only_add, only_multiply},
     time::OnlyTradingDay,
-    value::{OnlyPrice, OnlyQuantity},
+    value::{OnlyCurrency, OnlyMoney, OnlyPrice, OnlyQuantity},
 };
 use serde_json::{Value, json};
 
@@ -282,10 +282,7 @@ impl NextOpenModel {
     }
 
     fn verify_notional(&self, exact: &OnlyDecimal, value: &Value) -> Result<(), Error> {
-        use onlyalpha_domain::{
-            numeric::only_quantize,
-            value::{OnlyCurrency, OnlyMoney},
-        };
+        use onlyalpha_domain::numeric::only_quantize;
         let currency = boundary(OnlyCurrency::from_record(&self.configuration["currency"]))?;
         let quantum = boundary(format!("1e-{}", currency.precision()).parse())?;
         let expected = boundary(OnlyMoney::new(
@@ -327,10 +324,20 @@ impl NextOpenModel {
         context: &Value,
         quote: &Value,
     ) -> Result<Value, Error> {
-        use onlyalpha_domain::{
-            numeric::{only_quantize, only_subtract},
-            value::{OnlyCurrency, OnlyMoney},
-        };
+        let cash = self.baseline_cash(price, context, quote)?;
+        let equity = self.baseline_equity(&cash, last.bar().close().value())?;
+        Ok(
+            json!({"kind":"ANALYTICAL_ESTIMATE","entry_at_ns":first.opening().event_ns().to_string(),"valuation_at_ns":last.event_ns().to_string(),"entry_price":price.to_record(),"quantity":self.quantity.to_record(),"entry_fee_quote":quote,"initial_equity":self.configuration["initial_cash"],"final_equity":equity}),
+        )
+    }
+
+    fn baseline_cash(
+        &self,
+        price: &OnlyPrice,
+        context: &Value,
+        quote: &Value,
+    ) -> Result<OnlyMoney, Error> {
+        use onlyalpha_domain::numeric::{only_quantize, only_subtract};
         if quote["schema_version"] != 1
             || quote["kind"] != "ANALYTICAL_ESTIMATE"
             || quote["reference_policy"] != "MODEL_NEXT_OPEN"
@@ -369,26 +376,82 @@ impl NextOpenModel {
             ))?,
             &rebates,
         ))?;
-        let marked = boundary(only_multiply(
-            last.bar().close().value(),
-            self.quantity.value(),
-        ))?;
+        boundary(OnlyMoney::new(cash, currency))
+    }
+
+    fn baseline_equity(&self, cash: &OnlyMoney, close: &OnlyDecimal) -> Result<Value, Error> {
+        use onlyalpha_domain::numeric::only_quantize;
+        let currency = cash.currency();
+        let quantum = boundary(format!("1e-{}", currency.precision()).parse())?;
+        let marked = boundary(only_multiply(close, self.quantity.value()))?;
         let equity = boundary(only_add(
-            &cash,
+            cash.amount(),
             &boundary(only_quantize(&marked, &quantum))?,
         ))?;
-        let equity = boundary(OnlyMoney::new(equity, currency))?.to_record()["amount"].clone();
-        Ok(
-            json!({"kind":"ANALYTICAL_ESTIMATE","entry_at_ns":first.opening().event_ns().to_string(),"valuation_at_ns":last.event_ns().to_string(),"entry_price":price.to_record(),"quantity":self.quantity.to_record(),"entry_fee_quote":quote,"initial_equity":self.configuration["initial_cash"],"final_equity":equity}),
-        )
+        Ok(boundary(OnlyMoney::new(equity, currency.clone()))?.to_record()["amount"].clone())
     }
+
+    pub(super) fn check_retained_baseline(
+        &self,
+        baseline: &Value,
+        first_open: &Value,
+        last_input: Option<&Value>,
+    ) -> Result<(), Error> {
+        let quote = &baseline["entry_fee_quote"];
+        let ctx = &quote["context"];
+        let cause = text(&ctx["cause"])?;
+        super::sha(cause)?;
+        let expected = context(cause, self.start.clone(), &ctx["trading_day"])?;
+        // 和其他留存金额一样，在十进制运算前检查编码与指数。
+        amount(&first_open["value"])?;
+        amount(&quote["quantity"]["value"])?;
+        for key in ["gross_notional", "charges", "rebates"] {
+            amount(&quote[key]["amount"])?;
+        }
+        let opening = boundary(OnlyPrice::from_record(first_open))?;
+        let price = self.adjusted_price(&opening, "BUY")?;
+        let cash = self.baseline_cash(&price, &expected, quote)?;
+        let quantum = boundary(format!("1e-{}", cash.currency().precision()).parse())?;
+        let equity = boundary(onlyalpha_domain::numeric::only_quantize(
+            &amount(&baseline["final_equity"])?,
+            &quantum,
+        ))?;
+        if opening.to_record() != *first_open
+            || opening.value().is_zero()
+            || opening.value().is_negative()
+            || baseline.as_object().is_none_or(|fields| fields.len() != 8)
+            || baseline["kind"] != "ANALYTICAL_ESTIMATE"
+            || baseline["entry_at_ns"] != self.start.to_string()
+            || baseline["valuation_at_ns"] != self.end.to_string()
+            || baseline["entry_price"] != price.to_record()
+            || baseline["quantity"] != self.quantity.to_record()
+            || baseline["initial_equity"] != self.configuration["initial_cash"]
+            || baseline["final_equity"] != equity.to_string()
+            || &equity < cash.amount()
+        {
+            return Err(err("BASELINE_RETAINED"));
+        }
+        // 末柱空仓时没有估值输入，留存原件不能证明该柱的收盘价。
+        if let Some(input) = last_input.filter(|v| v["op"] == "VALUATION") {
+            let close = amount(&input["payload"]["marks"][0]["mark"])?;
+            if baseline["final_equity"] != self.baseline_equity(&cash, &close)? {
+                return Err(err("BASELINE_RETAINED"));
+            }
+        }
+        Ok(())
+    }
+
     fn execution_price(&self, input: &OpeningInput, side: &str) -> Result<OnlyPrice, Error> {
+        self.adjusted_price(input.price(), side)
+    }
+
+    fn adjusted_price(&self, price: &OnlyPrice, side: &str) -> Result<OnlyPrice, Error> {
         let multiplier = match side {
             "BUY" => &self.buy_multiplier,
             "SELL" => &self.sell_multiplier,
             _ => return Err(err("SIGNAL_SIDE")),
         };
-        let exact = boundary(only_multiply(input.price().value(), multiplier))?;
+        let exact = boundary(only_multiply(price.value(), multiplier))?;
         let precision =
             u8::try_from(exact.fractional_precision().max(0)).map_err(|_| err("FILL_PRECISION"))?;
         boundary(OnlyPrice::new(exact, precision))

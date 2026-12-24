@@ -15,6 +15,8 @@ def list_cases():
 --area backtest-example  双均线 CLI 回放，需要冻结行情、规则和已核验的市场组件
 --area cli --linux  正式目标上的 CLI 验收，日常快测使用 backend_tests.py
 --preflight  核对隔离库、权限和连接故障，需要独立预检配置
+  --case configured_isolated_databases_pass_backend_preflight  从环境变量或 .env 读取数据库配置，仅运行隔离库正例
+--area storage-publication  本机先运行隔离库正例，再核对发布原件缺失和持锁时的查询结果
 --area backtest-input  官方行情缺失、错源或内容不符时拒绝，需要 Linux 和冻结原件
 --area worker-local  无库调度、子进程回收及末帧核验，按组提供输入
   --group memory-stop  独立监督停验后的进程回收和禁止重启
@@ -50,7 +52,7 @@ def main() -> int:
     selection.add_argument("--list", action="store_true", help="只列出回归范围和选择方式")
     selection.add_argument(
         "--area",
-        choices=("offline", "cache", "cli", "storage-admission", "storage-takeover",
+        choices=("offline", "cache", "cli", "storage-admission", "storage-takeover", "storage-publication",
                  "backtest-input", "backtest-example", "worker-local", "spot-dependencies"),
         help="明确选择回归或对照范围",
     )
@@ -70,7 +72,7 @@ def main() -> int:
             parser.error("--list 必须单独使用")
         list_cases()
         return 0
-    if args.area in ("offline", "cache", "backtest-example") and args.linux:
+    if args.area in ("offline", "cache", "backtest-example", "storage-publication") and args.linux:
         parser.error("该专项不接受额外的目标环境参数")
     if args.group == MEMORY_STOP_GROUP and sys.argv[1:] != ["--area", "worker-local", "--group", MEMORY_STOP_GROUP]:
         parser.error("停验进程监督只接受独立组选择")
@@ -85,7 +87,9 @@ def main() -> int:
     if args.linux and sys.argv[-1] != "--linux":
         parser.error("--linux 必须是最后一项")
     try:
-        selected = selected_cases(args.area, args.case, args.group)
+        selected = selected_cases("preflight" if args.preflight else args.area, args.case, args.group)
+        if args.preflight and args.linux and selected:
+            parser.error("预检单例仅限本机隔离数据库正例，完整预检不得附加 --case")
         if args.extend_history and args.area != "storage-takeover":
             parser.error("延长验证仅限完整接管区域")
     except ValueError as error:
@@ -105,7 +109,9 @@ def main() -> int:
             from .offline import run_backtest_example
             return run_backtest_example()
         if args.preflight:
-            return f.mac_preflight()
+            return f.host_preflight(args.case)
+        if args.area == "storage-publication":
+            return f.host_preflight(f.CONFIGURED_PREFLIGHT, publication=True)
         if args.area == "spot-dependencies":
             parser.error("回测依赖图核验需要 --linux")
         if args.area == "backtest-input":

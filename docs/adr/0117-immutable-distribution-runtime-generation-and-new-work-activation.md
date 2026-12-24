@@ -98,13 +98,15 @@ Artifact2、原 RuntimeGeneration1 及原验证记录。构建来源从冻结快
 
 ### 本机构建与实际加载证明
 
-按 [ADR 0159](0159-linux-container-deployment-and-verification.md)，一期 Linux 新工作只接受当前批次重新核实的 `ONLYALPHA_NATIVE_RUST_BUILD_HANDOFF_V2`（版本 2）和 `aarch64-unknown-linux-musl` 静态 ELF。原 Mac V3 工具清单与代码签名不用于 Linux 新工作。保留原工作、回执、失败与未决原件，限按原身份、原平台和原授权查证。禁止通过更换交接、重新签发或复用同格式旧件取得新权限。
+按 [ADR 0159](0159-linux-container-deployment-and-verification.md)，新工作须绑定本批核实的原生可执行文件、目标平台、构建交接和批准记录。每个目标分别核实工具链、工件格式、实际加载及权限隔离。缺少对应适配或证据时，不得对该目标签发新工作。原工作、回执、失败与未决原件按原身份、原平台和原授权查证。禁止通过更换交接、重新签发或复用同格式旧件取得新权限。
+
+当前 [Worker 实现](../../src/runtime_generation/native.rs)核对 `aarch64-unknown-linux-musl` 和 `x86_64-unknown-linux-musl` 的静态 ELF 与 `ONLYALPHA_NATIVE_RUST_BUILD_HANDOFF_V2`（版本 2）。新工作按当前程序的编译目标绑定 [ELF 机器类型、构建镜像和编译器原文摘要](../../src/runtime_generation/build_evidence/manifest.rs)。两个目标分别使用 [Rust 1.99.1 Alpine 官方同批发布记录](https://github.com/docker-library/repo-info/blob/6cc236812dacc247bbf9ce1bc1a583179e183dbe/repos/rust/remote/1.99.1-alpine.md)中的平台清单，x86_64 通过 ECR Public 获取同摘要原件。平台清单摘要与镜像配置 ID 分别核对。其他目标的工件、工具清单或签名不能代替本次交接。
 
 [构建闭包](../../src/runtime_generation/build_evidence.rs)保留 `repository`、`source_snapshot`、`source_revision`、`cargo_lock`、`cargo_target_graph`、`rustc_metadata`、`target`、`toolchain`、`cargo_arguments`、`post_link` 和固定构建镜像 `image`。诊断时仅另加下述 `diagnostic_scope`。交接内目标工件的 `image`、构建镜像和运行镜像各自独立核对。现货发布清单仍为 V3。
 
 正式部署由核准方从可信来源独立复算平台清单、配置与层、实际工具及版本原文、sysroot、依赖图、链接、剥离、WASM 工具、包装器、配置及外部输入。构建和部署各自对照批准值与实际执行路径，证明使用期间不可替换。业务只读重开原件，核对批准绑定、安装和实际加载。若任何外部输入无法唯一关联到受保护的批准记录，禁止取得新工作。仅有镜像摘要、同机重复计算或自报清单不够。
 
-按 [ADR 0159 决策 2](0159-linux-container-deployment-and-verification.md#决策)，本机隔离测试使用受信开发准备流程自动核对来源、实际 A/B、两件 WASM 与冻结规则，固定当批每个用途的 `handoff-A.json`、`handoff-A.closure` 和 B 对应原件。两种环境都只读装配到 `/run/onlyalpha-approved`，实际业务与用例均不得写入、追加或自行生成原件。当前开发者可以准备测试原件，不能以此证明独立的发行来源或取得签发权。
+按 [ADR 0159 决策 2](0159-linux-container-deployment-and-verification.md#决策)，本机隔离测试使用受信开发准备流程自动核对来源、实际 A/B、两件 WASM 与冻结规则，固定当批每个用途的 `handoff-A.json`、`handoff-A.closure` 和 B 对应原件。现有 Linux 适配将核准原件只读装配到 `/run/onlyalpha-approved`，实际业务与用例均不得写入、追加或自行生成原件。当前开发者可以准备测试原件，不能以此证明独立的发行来源或取得签发权。
 
 默认和诊断 A 均保留符号，B 使用 `strip--strip-all`。复核 [ELF 实物](../../src/runtime_generation/native.rs)、后处理、进程原句柄、实际加载对象、父子关系和原管道。逐次绑定到实际进程、二进制、双探针与原工作，按[角色约束](../deployment.md#本机角色与工件交接)独立复核。各执行环境分别核对设备号、文件号及进程身份，跨边界用已核实的批次和实物摘要关联。缺工具基线、实际身份或隔离证明即禁止新工作。
 
@@ -163,16 +165,16 @@ Generation、Artifact2、Catalog、Tested Core、安装与构建记录、留存 
 
 ### 隔离诊断映像
 
-Linux Worker 的[故障专项](../testing.md#本机故障专项)在原构建和授权链上进一步限定可处理的工作。
-根包仅在经验证的 Linux 目标上允许以下两个互斥特性，默认均关闭。正式构建和 `storage` 均不启用。
+Worker 的[故障专项](../testing.md#本机故障专项)在原构建和授权链上进一步限定可处理的工作。
+当前两个互斥特性依赖 Linux 的进程与文件系统适配，须在具备并核实这些能力的目标上执行。两个特性默认关闭，正式构建和 `storage` 均不启用。
 
 | 用途 | 唯一根特性 | 预分配工作和故障 |
 | --- | --- | --- |
 | `launch` | `worker-launch-diagnostic` | RESEARCH 按 D、A、B、C 排列。只有作业 B 为 `ENOTDIR_FIRST_SLOT_1`，其余为 `NORMAL` |
 | `completion` | `worker-completion-diagnostic` | BACKTEST 按 `limit`、`mismatch` 排列，均为 `COMPLETION_BYTES_65536`。仅此特性启用 Runtime 的 `completion-diagnostic` |
 
-沿用冻结源码、锁文件和固定 Linux 工具基线。每个用途分别执行 `cargo rustc --locked --offline --target aarch64-unknown-linux-musl --release -p onlyalpha --features <单一根特性> --bin OnlyAlpha -- -C strip=none`。
-在只读冻结源码根目录以 `cargo tree --locked --offline --target aarch64-unknown-linux-musl -p onlyalpha --features <单一根特性> --prefix none --edges normal,build --format '{p}|{f}'` 保存依赖和特性原文。
+以下命令适用于现有 Linux 静态 ELF 构建，沿用冻结源码、锁文件和批准的工具基线。`<目标>` 取本次核实的完整编译目标，依赖图与构建必须一致。每个用途分别执行 `cargo rustc --locked --offline --target <目标> --release -p onlyalpha --features <单一根特性> --bin OnlyAlpha -- -C strip=none`。
+在只读冻结源码根目录以 `cargo tree --locked --offline --target <目标> -p onlyalpha --features <单一根特性> --prefix none --edges normal,build --format '{p}|{f}'` 保存依赖和特性原文。
 以批准的 Rust 1.99.1 Linux 工具基线逐字节核对 `rustc -vV`。禁止采用构建方自报数值替代该基线。
 
 [作用域](../../src/runtime_generation/diagnostic.rs)在编译时由 `ONLYALPHA_NATIVE_BUILD_DIAGNOSTIC_SCOPE` 固化。仅诊断闭包在原 11 个字段之外增加 `diagnostic_scope`，首个 `=` 后是同一份单行、键有序的紧凑 JSON 原文。字段仅为 `version`（1）、`feature`、`allocation`（批号）、`purpose`、`semantic_store_id`、`actor`、`kind`、`jobs`。每项工作只含 `role`、`preparation_command_id`、`command_id`、`action`。使用已核实空间和主体，逐笔预分配互异的新 UUID，按原算法从命令派生 Run。缺项、额外字段、重复、错序和不规范编码均拒绝。

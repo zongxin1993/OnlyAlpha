@@ -37,12 +37,14 @@ from support.libraries import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
+CONFIGURED_PREFLIGHT = "configured_isolated_databases_pass_backend_preflight"
+PUBLICATION_OBSERVATION = "storage_publication_observes_missing_and_busy_original"
 LOCAL_PREFLIGHT_CASES = {
     "preflight_rejects_missing_postgres_configuration",
     "preflight_rejects_non_test_database_configuration",
 }
 REQUIRED_PREFLIGHT_CASES = {
-    "configured_isolated_databases_pass_backend_preflight",
+    CONFIGURED_PREFLIGHT,
     "preflight_rejects_clickhouse_row_policy",
     "preflight_rejects_closed_cut_without_identity_key",
     "preflight_rejects_disabled_research_history_trigger",
@@ -121,11 +123,11 @@ LOCAL_INPUTS = {SERIES: "ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR", PROBE: MARKET_WAS
 DAY_INPUT = "/inputs/day"
 LINUX_INPUTS = {SERIES: f"{DAY_INPUT}/spot/original.csv", PROBE: "/artifacts/spot-probe.wasm"}
 LINUX_INPUT_DIGESTS = {
-    PROBE: "0b3e233af00417c7268e75ad13fb484a2de19a4d583907084aba51d867530058",
+    PROBE: "067bf772fd22afeb76aecdbcb74eb608c42ec2c023410a52fcc0d4bfa57df959",
     SERIES: "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
 }
-SPOT_HISTORY_SHA256 = "9bde1be423b8caef4f38987112d57533d93a421f652bef03ecbea143f0c858d4"
-SPOT_SNAPSHOT_SHA256 = "1f7d5842984eaeb09125f95bde3f1d4c367f6187a9d600b45823e9c58116ba4b"
+SPOT_HISTORY_SHA256 = "888d6790c8a86820876ec6f9fa066076c20225d181ba696fe06978f9c300027f"
+SPOT_SNAPSHOT_SHA256 = "b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918"
 WORKER_SCHEDULE_CASES = CONTROL_CASES | set(LINUX_INPUTS)
 LEASE_DEADLINE = "attempt::lease_expiry_requires_the_same_attempt_and_database_deadline"
 PREPARATION = "storage_admission_observes_exact_backtest_v2_preparation"
@@ -641,11 +643,12 @@ def inspect_output(command, *, timeout=15, text=False):
     return subprocess.check_output(command, cwd=ROOT, env=clean_environment(), timeout=timeout, text=text)
 
 
-def role_record(path, limit=1 << 20):
+def role_record(path, limit=1 << 20, *, local_env=False):
     """只打开本轮明确指定的原件，拒绝别名和读取期间的替换。"""
     before = path.lstat()
+    modes = (0o400, 0o600) if local_env and path.name == ".env" else (0o400,)
     if (path.resolve(strict=True) != path or not stat.S_ISREG(before.st_mode)
-            or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) != 0o400
+            or before.st_uid != os.geteuid() or stat.S_IMODE(before.st_mode) not in modes
             or before.st_nlink != 1 or not 0 < before.st_size <= limit):
         raise ValueError("本批配置原件的身份、权限或长度不符")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -760,8 +763,8 @@ def check_pair_inventory(active, scope, *, inventory=None, staging=None):
                     or any(path.is_relative_to(p) or p.is_relative_to(path) or path.samefile(p) for p in roots)):
                 raise ValueError("文件根或签发目录不独立")
             roots.append(path)
-        db = host["ONLYALPHA_POSTGRES_TEST_DATABASE"]
-        ch = host["ONLYALPHA_CLICKHOUSE_TEST_DATABASE"]
+        db = host["ONLYALPHA_POSTGRES_DATABASE"]
+        ch = host["ONLYALPHA_CLICKHOUSE_DATABASE"]
         if (store != host["ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID"]
                 or role_record(pair.parent / "namespace", 37).decode("ascii").removesuffix("\n") != store):
             raise ValueError("配对空间与登记的语义库不符")
@@ -800,7 +803,7 @@ def source_files(root: Path) -> dict[str, str]:
     # 工作树排除宿主缓存，冻结副本逐件核对，不再套用排除规则。
     working = root == ROOT
     ignored = {".git", "__pycache__", ".venv", "node_modules", "target", ".pytest_cache",
-               ".mypy_cache", ".VSCodeCounter"} if working else set()
+               ".mypy_cache", ".ruff_cache", ".VSCodeCounter"} if working else set()
     files = {}
     total = 0
     for directory, dirs, names in os.walk(root, followlinks=False):
@@ -811,7 +814,8 @@ def source_files(root: Path) -> dict[str, str]:
         for name in names:
             path = parent / name
             relative = path.relative_to(root).as_posix()
-            if working and (relative == ".git" or name == ".DS_Store" or name.startswith(".env")
+            if working and (relative == ".git" or name == ".DS_Store"
+                            or name.startswith(".env") and relative != ".env.example"
                             or name.endswith((".log", ".pyc"))):
                 continue
             if not path.is_file():
@@ -887,7 +891,7 @@ def verify_storage_candidates(program, source_digest, purpose, env, expected_sco
         raise ValueError("缺少本批构建证据")
     record = json.loads(receipt.read_bytes())
     lock_digest = file_sha256(program.build.source / "Cargo.lock")
-    if (record["source_sha256"] != source_digest or record["builder_image"] != LINUX_IMAGE
+    if (record["source_sha256"] != source_digest or record["builder_image"] != linux_builder().image
             or record["cargo_lock_sha256"] != lock_digest or set(record["artifacts"]) != set(ARTIFACTS)):
         raise ValueError("交接的源码、工具、锁文件或工件清单不符")
     actual = {name: target_digest(artifacts / name) for name in ARTIFACTS}
@@ -895,7 +899,7 @@ def verify_storage_candidates(program, source_digest, purpose, env, expected_sco
             or actual["storage"] != program.identities[program.executable][-1]
             or actual["spot-probe.wasm"] != LINUX_INPUT_DIGESTS[PROBE]):
         raise ValueError("同批可执行程序或认证探针不符")
-    if not verify_native_build_evidence(program.build, artifacts, LINUX_IMAGE, source_digest, lock_digest,
+    if not verify_native_build_evidence(program.build, artifacts, linux_builder().image, source_digest, lock_digest,
                                         record, purpose, env, expected_scope, descriptions=descriptions,
                                         originals=originals):
         raise ValueError("不能证明实际 ELF 与该用途的原生构建一致")
@@ -942,8 +946,37 @@ def diagnostic_jobs(raw, purpose, env):
     return scope["jobs"]
 
 
+@dataclass(frozen=True)
+class LinuxBuilder:
+    target: str
+    platform: str
+    machine: int
+    image: str
+    compiler: str
+
+
+def linux_builder():
+    """按实际目标选择整套交接依据。专用资源诊断另有独立工具基线。"""
+    machine = os.uname().machine
+    if machine in ("aarch64", "arm64"):
+        return LinuxBuilder("aarch64-unknown-linux-musl", "linux/arm64", 183, LINUX_IMAGE,
+                            "400bbffa76b9d6319991c5e4b0732abe292a45eaea24b5b9dbb9476bb9c54595")
+    if machine == "x86_64":
+        return LinuxBuilder("x86_64-unknown-linux-musl", "linux/amd64", 62,
+                            "public.ecr.aws/docker/library/rust@sha256:"
+                            "2c83bf1a38975801abfd05e92387242ab4d5f96fe05131e2a279f3009ad16393",
+                            "a512e0154ee1c879dfc28090610dc2f3f9de566e7907b5a6f7adb898cf1a5860")
+    raise ValueError("缺少对应架构的 Linux 工具和映像核验依据")
+
+
+def use_build_container():
+    if sys.platform not in ("linux", "darwin"):
+        raise ValueError("缺少本机 Linux 构建适配")
+    return linux_builder().machine == 62 or sys.platform == "darwin"
+
+
 def graph_command(feature):
-    args = ["cargo", "tree", "--locked", "--offline", "--target", "aarch64-unknown-linux-musl", "-p", "onlyalpha"]
+    args = ["cargo", "tree", "--locked", "--offline", "--target", linux_builder().target, "-p", "onlyalpha"]
     if feature:
         if feature not in ("worker-launch-diagnostic", "worker-completion-diagnostic"):
             raise ValueError("未登记的诊断构建特性")
@@ -981,7 +1014,7 @@ def check_post_link(path, label):
         header = read(0, 64)
         offset, = struct.unpack_from("<Q", header, 40)
         entry, count, names = struct.unpack_from("<HHH", header, 58)
-        if (header[:7] != b"\x7fELF\x02\x01\x01" or header[18:20] != b"\xb7\x00"
+        if (header[:7] != b"\x7fELF\x02\x01\x01" or int.from_bytes(header[18:20], "little") != linux_builder().machine
                 or size > 256 * 1024 * 1024 or entry != 64 or offset < 64 or not 0 < names < count):
             return False
         sections = list(struct.iter_unpack("<IIQQQQIIQQ", read(offset, count * entry)))
@@ -1036,7 +1069,7 @@ def describe_native(build, artifacts, slot):
     name = "OnlyAlpha-" + slot
     if build.container:
         command = [*linux_container(), *runtime_mounts(artifacts, slot),
-                   "--entrypoint", "/artifacts/" + name, LINUX_IMAGE]
+                   "--entrypoint", "/artifacts/" + name, linux_builder().image]
     else:
         command = [str(artifacts / name)]
     descriptor = json.loads(inspect_output([*command, "--describe-native-runtime"], timeout=60))
@@ -1104,11 +1137,10 @@ def verify_native_build_evidence(
     feature = f"worker-{purpose}-diagnostic" if purpose in ("completion", "launch") else None
     # 固定镜像内 rustc -vV 的完整原件，不能只核对闭包里自报的编译器版本。
     if (bool(feature) != (expected_scope is not None) or not compiler
-            or hashlib.sha256(compiler).hexdigest() !=
-                "400bbffa76b9d6319991c5e4b0732abe292a45eaea24b5b9dbb9476bb9c54595"
+            or hashlib.sha256(compiler).hexdigest() != linux_builder().compiler
             or graph != expected_graph(source_digest, feature)):
         return False
-    target = "aarch64-unknown-linux-musl"
+    target = linux_builder().target
     first, metadata = compiler.decode().split("\n", 1)
     parts = [line.split(": ", 1) for line in metadata.splitlines()]
     compiler_fields = dict(parts)
@@ -1265,12 +1297,12 @@ def prepare_native_candidates(destination, *, purpose=None, scope=None, allocati
         copy(probe, "spot-probe.wasm", 0o400)
         program = build.backend("storage")
         copy(program.files[program.executable], "storage", 0o500)
-        target = "aarch64-unknown-linux-musl"
+        target = linux_builder().target
         args = ["rustc", "--locked", "--offline", "--target", target, "--release", "-p", "onlyalpha"]
         if feature:
             args += ["--features", feature]
         args += ["--bin", "OnlyAlpha", "--", "-C", "strip=none"]
-        fields = dict(image=LINUX_IMAGE, repository="OnlyAlpha", source_snapshot=source,
+        fields = dict(image=linux_builder().image, repository="OnlyAlpha", source_snapshot=source,
                       source_revision=revision, cargo_lock=hashlib.sha256(lock).hexdigest(),
                       cargo_target_graph=hashlib.sha256(graph).hexdigest(),
                       rustc_metadata=hashlib.sha256(compiler).hexdigest(), target=target,
@@ -1300,12 +1332,12 @@ def prepare_native_candidates(destination, *, purpose=None, scope=None, allocati
             descriptor = describe_native(build, artifacts, slot)
             record(f"handoff-{slot}.json", compact_json(descriptor["build_handoff"]) + b"\n")
             print(slot, descriptor["build_handoff"], descriptor["runtime_generation_fingerprint"], flush=True)
-        receipt = {"source_sha256": source, "builder_image": LINUX_IMAGE, "cargo_lock_sha256": fields["cargo_lock"],
+        receipt = {"source_sha256": source, "builder_image": linux_builder().image, "cargo_lock_sha256": fields["cargo_lock"],
                    "artifacts": {name: target_digest(artifacts / name) for name in ARTIFACTS}}
         program.verify()
         build.verify()
         if (receipt["artifacts"]["OnlyAlpha-A"] == receipt["artifacts"]["OnlyAlpha-B"]
-                or not verify_native_build_evidence(build, artifacts, LINUX_IMAGE, source, fields["cargo_lock"],
+                or not verify_native_build_evidence(build, artifacts, linux_builder().image, source, fields["cargo_lock"],
                                                     receipt, purpose, expected_scope=scope, allocation=allocation)):
             raise ValueError("两个原生候选未通过独立读回")
         record("build-evidence.json", compact_json(receipt) + b"\n")
@@ -1973,7 +2005,7 @@ def probe_step(flow, index, stage, verified):
     return index + 1
 
 
-WINDOW_TRACE = "45360fe49b5d01ee06b98defe295ba36ac1881d2afa081a33e68658e23ff3241"
+WINDOW_TRACE = "4cefe6db1a47f623c1ed8c0ebb2363928e1671acb8259450d4efa36731c0b5b3"
 COMPLETION_FIELDS = {
     "SPOT_COMPLETION_CONTROL": (
         "run attempt child worker generation number fence exit_code signal reaped child_lifetime "
@@ -2350,7 +2382,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
         # 测试程序本身是独立 PID 空间的入口。不得把 Docker 客户端或 init 的 PID 当作测试身份。
         if (sys.platform != "darwin" or case.platform != "linux" or case.name not in PRIVATE_PROBES
                 or command[:2] != ["docker", "run"] or "--init=false" not in command
-                or command[-3] != "--entrypoint" or command[-1] != LINUX_IMAGE):
+                or command[-3] != "--entrypoint" or command[-1] != linux_builder().image):
             raise ValueError("Linux 私有测试的原进程绑定错误")
     elif case.platform != "host" and case.name in PRIVATE_PROBES and sys.platform != "linux":
         raise ValueError("跨虚拟机监督禁止使用宿主客户端 PID")
@@ -2488,7 +2520,7 @@ def verify_source_start(elapsed_ns):
 
 def verify_source_executions(before, after, facts):
     """每一条经济轨迹都与独立整日答案比较，按原命令核对实际新增历史。"""
-    trace = "00371fb9648aad483baf497ebcbaaaed111688f765ec133df1b7086f450edb85"
+    trace = "5afc9e97115b5b62fc7aed0c2f725f0086393da0617da8debf00d54f3650d5f1"
     digest = r"[0-9a-f]{64}"
     seen = set()
     added = set()
@@ -2560,7 +2592,8 @@ BACKEND_TESTS = ("cli", "preflight", "storage")
 def storage_inventory():
     from issue.selection import MEMORY_STOP
     return (REQUIRED_STORAGE_ADMISSION_CASES | TARGET_WORKER_CASES | TAKEOVER_DISCOVERY
-            | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, MEMORY_STOP, ROLE_INPUTS, ISSUER_SNAPSHOTS, COMMIT_RELAY}
+            | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, MEMORY_STOP, ROLE_INPUTS, ISSUER_SNAPSHOTS,
+               COMMIT_RELAY, PUBLICATION_OBSERVATION}
             | {f"claim_schedule::{name}" for name in CLAIM_SCHEDULE})
 
 
@@ -2658,7 +2691,7 @@ class HostTarget:
         self.local = local
         self.source_checks = 0
         self.source = self.read_source()
-        self.settings = build_settings(name, local=local)
+        self.settings = build_settings(name, local=True)
         command, settings = self.settings
         start = time.monotonic()
         output = subprocess.check_output(command, cwd=ROOT, env=settings, text=True)
@@ -2708,7 +2741,7 @@ class HostTarget:
         # 快测在构建前后和整组结束核对源码。受控目标仍逐次重读。
         if not self.local or final:
             self.verify_source(final=final)
-        if build_settings(self.name, local=self.local) != self.settings:
+        if build_settings(self.name, local=True) != self.settings:
             raise ValueError("宿主测试构建配置已改变")
         self.verify_file()
 
@@ -2748,7 +2781,7 @@ def terminal_component():
         raise ValueError("末帧专项需要规范的只读 spot-probe.wasm")
     parent = tool_identity(path.parent.lstat())
     before = path.lstat()
-    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_281_870
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_283_029
             or (before.st_mode | path.parent.stat().st_mode) & 0o222):
         raise ValueError("末帧专项组件或目录不符合只读要求")
     digest = target_digest(path, LINUX_INPUT_DIGESTS[PROBE])
@@ -2838,6 +2871,13 @@ DEV_DATABASES = {
 }
 
 
+def published_ports(active):
+    # Docker 可列出镜像声明但未发布的端口。只有 null 明确表示没有宿主绑定。
+    if not isinstance(active, dict):
+        raise ValueError("缺少开发库的实际端口映射")
+    return {port: targets for port, targets in active.items() if targets is not None}
+
+
 def verify_database_topology(bridges, services):
     """交叉核对两库与各自网络端点。原内部网络可有留存端点，新桥仅允许两库。"""
     if len(bridges) != 2 or len(services) != 2:
@@ -2868,7 +2908,7 @@ def verify_database_topology(bridges, services):
         if (not re.fullmatch("[0-9a-f]{64}", cid) or configured != image or health != "healthy"
                 or labels["com.docker.compose.project"] != "onlyalpha-dev"
                 or labels["com.docker.compose.service"] != name or set(attached) != set(networks)
-                or requested != bindings or active != bindings):
+                or requested != bindings or published_ports(active) != bindings):
             raise ValueError("开发库身份、健康、网络或实际回环端口不符")
         if (len(mounts) != 1 or mounts[0]["Type"] != "volume" or mounts[0]["Destination"] != target
                 or mounts[0]["Name"] != f"onlyalpha-dev-{name}-data" or mounts[0]["RW"] is not True):
@@ -2898,10 +2938,23 @@ def database_endpoints():
                            *(f"onlyalpha-dev-{name}-1" for name in DEV_DATABASES)], text=True)
     identity = verify_database_topology(bridges, [json.loads(line) for line in rows.splitlines()])
     for _, port, _, _ in DEV_DATABASES.values():
-        listeners = inspect_output(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fn"], text=True)
-        if [s for s in listeners.splitlines() if s.startswith("n")] != [f"n127.0.0.1:{port}"]:
-            raise ValueError("开发库监听地址未限定为唯一 IPv4 回环")
+        verify_database_listener(port)
     return identity
+
+
+def verify_database_listener(port):
+    # Linux 普通用户的 lsof 看不到其他用户的进程。ss 按端口列出所有监听套接字。
+    if sys.platform == "linux":
+        rows = inspect_output(["ss", "-H", "-lnt", f"sport = :{port}"], text=True).splitlines()
+        entries = [row.split() for row in rows]
+        if any(len(row) < 5 or row[0] != "LISTEN" for row in entries):
+            raise ValueError("开发库监听记录不完整")
+        addresses = [row[3] for row in entries]
+    else:
+        rows = inspect_output(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fn"], text=True)
+        addresses = [row[1:] for row in rows.splitlines() if row.startswith("n")]
+    if addresses != [f"127.0.0.1:{port}"]:
+        raise ValueError("开发库监听地址未限定为唯一 IPv4 回环")
 
 
 def require_direct_database(env, *, paired=True):
@@ -2909,7 +2962,7 @@ def require_direct_database(env, *, paired=True):
         raise ValueError("ClickHouse 未连接已验开发库")
     keys = ("USER", "POLICY_READER_USER") + (("INGEST_USER",) if paired else ())
     require_clickhouse_logins([env.get("ONLYALPHA_CLICKHOUSE_" + key, "") for key in keys])
-    database = env.get("ONLYALPHA_POSTGRES_TEST_DATABASE", "")
+    database = env.get("ONLYALPHA_POSTGRES_DATABASE", "")
     if not re.fullmatch("[a-z][a-z0-9_]*_test", database):
         raise ValueError("缺少独立 PostgreSQL 测试库")
     roles = set()
@@ -2942,8 +2995,8 @@ PREFLIGHT_PG_DATABASES = (
 )
 PREFLIGHT_FIELDS = {
     "POSTGRES_DSN", "POSTGRES_BUILDER_DSN", "POSTGRES_READER_DSN",
-    "POSTGRES_TEST_DATABASE", "POSTGRES_SEMANTIC_STORE_ID",
-    "CLICKHOUSE_URL", "CLICKHOUSE_TEST_DATABASE", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD",
+    "POSTGRES_DATABASE", "POSTGRES_SEMANTIC_STORE_ID",
+    "CLICKHOUSE_URL", "CLICKHOUSE_DATABASE", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD",
     "CLICKHOUSE_ROLES", "CLICKHOUSE_STORAGE_POLICY",
     "CLICKHOUSE_POLICY_READER_USER", "CLICKHOUSE_POLICY_READER_PASSWORD",
     "PREFLIGHT_PG_UNDERPRIVILEGED_DSN", "PREFLIGHT_PG_OVERPRIVILEGED_DSN",
@@ -2959,17 +3012,57 @@ BUSINESS_FIELDS = DATABASE_FIELDS | {
     "STORAGE_TEST_RUNTIME_GENERATION", "STORAGE_TEST_RUNTIME_GENERATION_B",
     "LINUX_RESEARCH_BIN_A", "LINUX_RESEARCH_BIN_B", "NATIVE_BUILD_PROOF_A", "NATIVE_BUILD_PROOF_B",
     "BACKTEST_PREPARATION_FIXTURE", "SOURCE_INSTALLATIONS", "BINANCE_SPOT_EXCHANGE_INFO_PATH",
-    "BACKTEST_DAY_EVIDENCE_DIR", "SEMANTIC_STORE_ROOT", "OPERATOR_SUBJECT_ID",
+    "SEMANTIC_STORE_ROOT", "OPERATOR_SUBJECT_ID",
 }
 INGEST_FIELDS = {"CLICKHOUSE_INGEST_USER", "CLICKHOUSE_INGEST_PASSWORD"}
 STORAGE_FIELDS = {PREFIX + key for key in BUSINESS_FIELDS | INGEST_FIELDS | MANUAL_FIXTURES
-                  | PREFLIGHT_FIELDS | {"STORAGE_TEST_ISSUER_DIRECTORY", "BACKTEST_MARKET_WASM"}}
+                  | PREFLIGHT_FIELDS | {"STORAGE_TEST_ISSUER_DIRECTORY", "BACKTEST_MARKET_WASM", "BACKTEST_DAY_EVIDENCE_DIR"}}
 
 
-def preflight_environment(config):
+def host_database_path():
+    value = os.environ.get("ONLYALPHA_ENV_FILE")
+    if value is None:
+        return ROOT / ".env"
+    if not value or Path(value).name != ".env" or ".." in Path(value).parts:
+        raise ValueError("ONLYALPHA_ENV_FILE 必须指向明确的 .env 原件")
+    return Path(value).absolute()
+
+
+def host_database_fields(path):
+    """文件仅作默认值。环境变量逐项覆盖，空值仍交给原有字段校验。"""
+    if path != host_database_path():
+        raise ValueError("本机预检配置位置已改变")
+    allowed = {PREFIX + key for key in DATABASE_FIELDS}
+    overrides = {k: os.environ[k] for k in allowed if k in os.environ}
+    if any(any(c in v for c in "\r\n\0") for v in overrides.values()):
+        raise ValueError("本机数据库环境变量含非法字符")
+    if not os.path.lexists(path) and "ONLYALPHA_ENV_FILE" not in os.environ:
+        return overrides
+    try:
+        content = role_record(path, local_env=True).decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("本机预检配置不是 UTF-8") from None
+    if any(c in content for c in "\r\0"):
+        raise ValueError("本机预检配置含非法字符")
+    fields = {}
+    for line in content.split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        name, separator, value = line.partition("=")
+        if not separator or not re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError("本机预检配置须逐行使用 KEY=原值")
+        if name not in allowed and name not in {PREFIX + key for key in INGEST_FIELDS}:
+            continue
+        if name in fields:
+            raise ValueError("本机预检配置重复")
+        fields[name] = value
+    return {key: value for key, value in fields.items() if key in allowed} | overrides
+
+
+def preflight_environment(config, *, positive_only=False):
     """从当次只读配置投影出预检的精确字段，不继承整组环境。"""
     env = test_environment()
-    for field in sorted(PREFLIGHT_FIELDS):
+    for field in sorted(DATABASE_FIELDS if positive_only else PREFLIGHT_FIELDS):
         key = PREFIX + field
         if key not in config or (field != "CLICKHOUSE_ROLES" and not config[key].strip()):
             raise ValueError(f"缺少预检配置 {key}")
@@ -2977,7 +3070,11 @@ def preflight_environment(config):
     require_direct_database(env, paired=False)
     if not re.fullmatch(UUID4_TEXT, env["ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID"]):
         raise ValueError("预检语义库标识不符")
-    base = env["ONLYALPHA_POSTGRES_TEST_DATABASE"]
+    if positive_only:
+        if not re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*_test", env["ONLYALPHA_CLICKHOUSE_DATABASE"]):
+            raise ValueError("缺少独立 ClickHouse 测试库")
+        return env
+    base = env["ONLYALPHA_POSTGRES_DATABASE"]
     databases = {base}
     logins = [login(env[PREFIX + field], base) for field in (
         "POSTGRES_DSN", "POSTGRES_BUILDER_DSN", "POSTGRES_READER_DSN",
@@ -2990,7 +3087,7 @@ def preflight_environment(config):
         logins.extend(login(env[prefix + role + "_DSN"], database) for role in ("NODE", "BUILDER", "READER"))
     if len(databases) != len(PREFLIGHT_PG_DATABASES) + 1 or len(set(logins)) != len(logins):
         raise ValueError("PostgreSQL 预检夹具库或登录重复")
-    ch = {env[PREFIX + key] for key in ("CLICKHOUSE_TEST_DATABASE", "PREFLIGHT_CH_ROW_POLICY_DATABASE")}
+    ch = {env[PREFIX + key] for key in ("CLICKHOUSE_DATABASE", "PREFLIGHT_CH_ROW_POLICY_DATABASE")}
     require_clickhouse_logins([env[PREFIX + key] for key in (
         "CLICKHOUSE_USER", "CLICKHOUSE_POLICY_READER_USER",
         "PREFLIGHT_CH_ROW_POLICY_USER", "PREFLIGHT_CH_ROW_POLICY_AUDIT_USER",
@@ -3017,7 +3114,7 @@ def require_development_loopback():
         path = Path.home() / "Library/Group Containers/group.com.docker/settings-store.json"
         platform = inspect_output(["docker", "version", "--format",
                                    "{{.Server.Platform.Name}} {{.Server.Os}}/{{.Server.Arch}}"], text=True)
-        match = re.fullmatch(r"Docker Desktop (\d+\.\d+\.\d+) \(\d+\) linux/arm64\n", platform)
+        match = re.fullmatch(r"Docker Desktop (\d+\.\d+\.\d+) \(\d+\) " + linux_builder().platform + r"\n", platform)
         verify_desktop_loopback(match[1] if match else "", json.loads(path.read_bytes()))
     elif sys.platform != "linux":
         raise ValueError("不能核实本机开发库的回环端点")
@@ -3053,28 +3150,44 @@ def verify_linux_endpoints(launcher, verify):
     launcher.verify()
     command = ([*linux_container(loopback=True), "-i",
                 *linux_mount(launcher.files[launcher.executable], "/tests/launch"),
-                "--entrypoint", "/tests/launch", LINUX_IMAGE] if launcher.build.container else launcher.command())
+                "--entrypoint", "/tests/launch", linux_builder().image] if launcher.build.container else launcher.command())
+    verify_service_connections(command, verify)
+    launcher.verify()
+
+
+def verify_host_endpoints(verify):
+    """本机与正式目标共用无凭据协议请求，在已核对的服务端观察本次连接。"""
+    with tempfile.TemporaryDirectory() as directory:
+        launcher = Path(directory).resolve() / "preflight-input"
+        subprocess.run(["rustc", "--edition=2024", "tests/support/preflight/launch.rs", "-o", str(launcher)],
+                       cwd=ROOT, env=clean_environment(), stdin=subprocess.DEVNULL, check=True)
+        identity = executable_identity(launcher)
+        verify_service_connections([str(launcher)], verify)
+        if executable_identity(launcher) != identity:
+            raise ValueError("本机端点核验程序已更换")
+
+
+def verify_service_connections(command, verify):
     endpoints = verify()
     before = service_connections(endpoints)
     with subprocess.Popen([*command, "check-endpoints"], env=clean_environment(), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as process:
         try:
             if fixture_line(process.stdout) != b"CONNECTED":
-                raise ValueError("Linux 两库回环连接未就绪")
+                raise ValueError("两库回环连接未就绪")
             active = service_connections(endpoints)
             observed = [new_connection(old, current) for old, current in zip(before, active, strict=True)]
             output, errors = process.communicate(b"CHECK\n", timeout=15)
             if process.returncode or output or errors:
-                raise ValueError("Linux PostgreSQL 协议或 ClickHouse 健康响应不符")
+                raise ValueError("PostgreSQL 协议或 ClickHouse 健康响应不符")
         finally:
             if process.poll() is None:
                 process.stdin.close()
                 process.wait(timeout=15)
     if any(item in remaining for item, remaining in zip(observed, service_connections(endpoints), strict=True)):
         raise ValueError("本次核对的服务端连接未关闭")
-    launcher.verify()
     verify()
-    print("Linux 两库回环协议、服务端连接及关闭已核实", flush=True)
+    print("两库回环协议、服务端连接及关闭已核实", flush=True)
 
 
 def require_isolated_role(purpose):
@@ -3097,11 +3210,11 @@ def require_isolated_role(purpose):
     return path
 
 
-def preflight_payload(config):
-    expected = {PREFIX + key for key in PREFLIGHT_FIELDS}
+def preflight_payload(config, *, positive_only=False):
+    expected = {PREFIX + key for key in (DATABASE_FIELDS if positive_only else PREFLIGHT_FIELDS)}
     if config.keys() != expected or any(any(c in v for c in "\r\n\0") for v in config.values()):
         raise ValueError("预检输入字段缺失、越权或格式不符")
-    projected = preflight_environment(config)
+    projected = preflight_environment(config, positive_only=positive_only)
     return case_payload({key: projected[key] for key in expected})
 
 
@@ -3116,23 +3229,35 @@ def case_payload(settings):
 
 
 @contextmanager
-def selected_space(purpose, *, mac_preflight=False):
+def selected_space(purpose, *, direct=False, positive_only=False):
     """仅对本批可变测试空间互斥，无库检查与普通构建不依赖此锁。"""
     import fcntl
-    if mac_preflight and (purpose != "preflight" or sys.platform != "darwin" or os.uname().machine != "arm64"):
-        raise ValueError("本机实库快测仅允许 Mac arm64 独立预检")
-    check_local_inputs(required=True)
-    endpoints = database_endpoints if mac_preflight else require_development_loopback
-    path = require_isolated_role(purpose)
-    parent = path.parent
+    if (direct and purpose != "preflight") or (positive_only and not direct):
+        raise ValueError("本机配置仅适用于直接预检")
+    allowed = {PREFIX + key for key in DATABASE_FIELDS | {"ENV_FILE"}} if positive_only else set()
+    check_local_inputs(allowed, required=True)
+    endpoints = database_endpoints if direct else require_development_loopback
+
+    def current_path():
+        return host_database_path() if positive_only else require_isolated_role(purpose)
+
+    def configuration_identity():
+        if positive_only and not os.path.lexists(path):
+            if "ONLYALPHA_ENV_FILE" in os.environ:
+                raise ValueError("指定的 .env 原件不存在")
+            return None
+        return tool_identity(path.lstat())
+
+    path = current_path()
+    parent = ROOT if positive_only else path.parent
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         endpoint = endpoints()
-        identity = tool_identity(path.lstat())
+        identity = configuration_identity()
 
         def verify():
-            if (require_isolated_role(purpose) != path or tool_identity(path.lstat()) != identity
+            if (current_path() != path or configuration_identity() != identity
                     or not os.path.samestat(parent.lstat(), os.fstat(fd))
                     or endpoints() != endpoint):
                 raise ValueError("本批配置或开发库端点已经更换")
@@ -3145,18 +3270,30 @@ def selected_space(purpose, *, mac_preflight=False):
         os.close(fd)
 
 
-def mac_preflight():
-    """开发机直接访问已发布的两库回环端口。结果只归属 Mac。"""
-    print("Mac 原生开发预检，独立于 Linux 正式验收", flush=True)
-    with selected_space("preflight", mac_preflight=True) as (path, verify), backend_output():
+def host_preflight(case=None, *, publication=False):
+    """本机正例与完整预检使用独立配置，所有目标构建和发现结束后才读取登录。"""
+    if case not in (None, CONFIGURED_PREFLIGHT) or (publication and case is None):
+        raise ValueError("本机预检用例选择错误")
+    single = case is not None
+    print("本机隔离数据库预检，仅选 1 项正例" if single else "本机完整数据库预检", flush=True)
+    with selected_space("preflight", direct=True, positive_only=single) as (path, verify), backend_output():
         host = HostTarget("preflight", REQUIRED_PREFLIGHT_CASES)
+        storage = HostTarget("storage", {PUBLICATION_OBSERVATION}) if publication else None
 
         def unchanged():
             verify()
             host.verify()
+            if storage:
+                storage.verify()
 
+        verify_host_endpoints(verify)
         unchanged()
-        return run_preflight([str(host.path)], host.found, pair_variables(path), unchanged)
+        fields = host_database_fields(path) if single else pair_variables(path)
+        status = run_preflight([str(host.path)], host.found, fields, unchanged, case=case)
+        if status or not storage:
+            return status
+        pg = {key: value for key, value in fields.items() if key.startswith("ONLYALPHA_POSTGRES_")}
+        return run_database_tests([str(storage.path)], storage.found, {PUBLICATION_OBSERVATION}, pg, unchanged)
 
 
 def linux_preflight():
@@ -3175,7 +3312,7 @@ def preflight(program, launcher, found, fields, verify):
         command = [*linux_container(loopback=True), "-i",
                    *linux_mount(program.files[program.executable], "/tests/preflight"),
                    *linux_mount(launcher.files[launcher.executable], "/tests/launch"),
-                   "--entrypoint", "/tests/launch", LINUX_IMAGE]
+                   "--entrypoint", "/tests/launch", linux_builder().image]
     else:
         command = program.command()
 
@@ -3188,31 +3325,42 @@ def preflight(program, launcher, found, fields, verify):
     return run_preflight(command, found, fields, unchanged, container=program.build.container)
 
 
-def run_preflight(command, found, fields, unchanged, *, container=False):
+def run_preflight(command, found, fields, unchanged, *, container=False, case=None):
     if not found or found != REQUIRED_PREFLIGHT_CASES:
         raise ValueError("完整预检目标与登记的用例名称不符")
-    data = preflight_payload(fields)
-    if container:
+    if case is not None and (case != CONFIGURED_PREFLIGHT or container):
+        raise ValueError("预检单例仅限本机隔离数据库正例")
+    data = preflight_payload(fields, positive_only=case is not None)
+    return run_database_tests(command, found, {case} if case else found, fields, unchanged,
+                              payload=data if container else None)
+
+
+def run_database_tests(command, found, selected, fields, unchanged, *, payload=None):
+    if not selected or not selected <= found:
+        raise ValueError("数据库用例不属于发现清单")
+    if payload is not None:
         env = clean_environment()
     else:
         command = [*command, "--format", "pretty", "--color", "never", "--test-threads=1"]
+        if selected != found:
+            command.extend(("--exact", *sorted(selected)))
         env = {**fields, "RUST_TEST_THREADS": "1"}
     unchanged()
     try:
-        result = subprocess.run(command, env=env, input=data if container else None,
-                                stdin=None if container else subprocess.DEVNULL,
+        result = subprocess.run(command, env=env, input=payload,
+                                stdin=None if payload is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, check=False)
     finally:
         unchanged()
     # 失败时 libtest 可能包含驱动错误和输入，不能直接转发。
     output = result.stdout.decode()
-    status = named_result(output, result.returncode, found, found)
+    status = named_result(output, result.returncode, selected, found)
     if status == 0 and not result.stderr:
         print(output, end="", flush=True)
         return 0
-    for name in sorted(found):
+    for name in sorted(selected):
         if f"test {name} ... FAILED" in output.splitlines():
-            print("预检失败", name, file=sys.stderr)
+            print("数据库用例失败", name, file=sys.stderr)
     return status or 1
 
 
@@ -3736,8 +3884,8 @@ def source_arguments(context, generation, variant, args):
 def market_rule_inputs(directory):
     """只按已认证的两件 WASM 与同一份官方快照取原件，无需读取任何登录或签发配置。"""
     inputs = {}
-    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_189_672),
-                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_281_870),
+    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_191_238),
+                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_283_029),
                               (SPOT_SNAPSHOT_SHA256, "json", 5_428)):
         name = f"{digest}.{ext}"
         data = role_record(directory / name, size)
@@ -3764,7 +3912,7 @@ def development_rule(namespace):
         configuration=dict(schema_version=1, rule_version="spot-2026-12-01", market="CRYPTO_SPOT",
                            instrument="BTCUSDT.BINANCE", calendar="UTC_CONTINUOUS", basis="FROZEN_SIMULATION",
                            period_minutes=1, from_ns=1796083200000000000, until_ns=1796169600000000000,
-                           captured_at_ns=1797675174874000000, snapshot_sha256=SPOT_SNAPSHOT_SHA256),
+                           captured_at_ns=1798086105888000000, snapshot_sha256=SPOT_SNAPSHOT_SHA256),
         execution_market=dict(**plugin, implementation="rust-component", host_runtime_version="onlyalpha-wasm-host/3.0.0",
                               products=["CRYPTO_SPOT", "CRYPTO_USDM", product], selected_product=product,
                               world="onlyalpha:provider/market-provider@1.0.0", component_handles=16,
@@ -3864,7 +4012,7 @@ def prepare_development_handoff(lane, batch, purpose, *, scope=None):
         actual = verify_storage_candidates(program, source, purpose, config, scope, originals=originals)
         selected_market_inputs(staging / "rule-choice-A", namespace)
         public = pair_variables(staging / "issuer.env")
-        issuer = IssuerRegistration(config[PREFIX + "POSTGRES_TEST_DATABASE"], namespace,
+        issuer = IssuerRegistration(config[PREFIX + "POSTGRES_DATABASE"], namespace,
                                     public[PREFIX + "ISSUER_LOGIN"], public[PREFIX + "ISSUER_SUBJECT"])
         program.verify()
         build.verify()
@@ -3891,7 +4039,7 @@ class DeploymentCases:
         self.config = config
         require_direct_database(config)
         self.namespace = config[PREFIX + "POSTGRES_SEMANTIC_STORE_ID"]
-        self.database = config[PREFIX + "POSTGRES_TEST_DATABASE"]
+        self.database = config[PREFIX + "POSTGRES_DATABASE"]
         self.generation = config[PREFIX + "STORAGE_TEST_RUNTIME_GENERATION"]
         self.owners = Path(config[PREFIX + "SEMANTIC_STORE_ROOT"])
         self.artifacts = storage_artifacts(config)
@@ -3967,7 +4115,7 @@ class DeploymentCases:
         return subprocess.Popen([
             *linux_container(loopback=name != ROLE_INPUTS), "-i", *mounts,
             *linux_mount(program.files[program.executable], "/tests/storage"),
-            "--entrypoint", "/tests/storage", LINUX_IMAGE,
+            "--entrypoint", "/tests/storage", linux_builder().image,
             "--ignored", "--exact", name, "--format", "pretty", "--color", "never", "--test-threads=1",
         ], env=clean_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, bufsize=0)
@@ -4037,7 +4185,7 @@ class DeploymentCases:
             *linux_mount(self.owners, "/owners", writable=True),
             *runtime,
             *linux_mount(launcher.files[launcher.executable], "/tests/launch"),
-            "--entrypoint", "/tests/launch", LINUX_IMAGE, "deployment", *args,
+            "--entrypoint", "/tests/launch", linux_builder().image, "deployment", *args,
         ], env=clean_environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, bufsize=0)
         if fixture_line(self.pending.stdout) != b"READY":
@@ -4138,12 +4286,54 @@ def case_fields(env, name, *, deployment=None):
     if ((name in TAKEOVER_DISCOVERY and name != CAPABILITIES)
             or name in V2_ADMISSION | {RECHECK, SOURCE_EXECUTION} or name.startswith(("storage_dataset_v2_", "research_dataset::"))):
         fields.update(INGEST_FIELDS)
+    if name == CHECK_EXTENSION:
+        fields = DATABASE_FIELDS | {"LINUX_RESEARCH_BIN_A", "SEMANTIC_STORE_ROOT"}
+    elif DIAGNOSTICS.get(name, name) in TAKEOVER_GROUPS["queue"]:
+        fields.difference_update({"BACKTEST_PREPARATION_FIXTURE", "BINANCE_SPOT_EXCHANGE_INFO_PATH"})
     if name == OBSERVER:
         # Queue::open 同样执行双库只读预检。诊断队列还要从 A 的实际能力重建作用域。
         fields = DATABASE_FIELDS | {"LINUX_RESEARCH_BIN_A", "STORAGE_TEST_RUNTIME_GENERATION"}
     if name in PREPARATION_PAIR:
         fields.add("STORAGE_TEST_PREPARATION_CONTEXT")
     return {PREFIX + field: env[PREFIX + field] for field in fields}
+
+
+def check_source_directory(root):
+    """整目录只读交付前，只允许安装清单、声明的组件和对应原件。"""
+    def entries(directory):
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise ValueError("来源目录不能是链接或特殊文件")
+        return list(directory.iterdir())
+
+    def regular(path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.name.startswith("."):
+            raise ValueError("来源目录含链接、隐藏文件或特殊文件")
+
+    for plugin in entries(root):
+        if not re.fullmatch(r"[a-z][a-z0-9_.]+", plugin.name):
+            raise ValueError("来源安装目录名无效")
+        files = entries(plugin)
+        manifest = plugin / "installation.json"
+        regular(manifest)
+        policy = json.loads(manifest.read_bytes())
+        if policy["type_id"] != plugin.name:
+            raise ValueError("来源类型与目录不符")
+        components = {("component" if key == "execution" else key) + ".wasm": digest
+                      for key, digest in policy["descriptor"]["artifacts"].items()}
+        allowed = {digest for config in policy["configurations"] for digest in config["objects"].values()}
+        for path in files:
+            if path == manifest:
+                continue
+            if path.name == "input":
+                for raw in entries(path):
+                    regular(raw)
+                    if file_sha256(raw) not in allowed:
+                        raise ValueError("来源原件未在安装配置中声明")
+            else:
+                regular(path)
+                if path.name not in components or file_sha256(path) != components[path.name]:
+                    raise ValueError("来源目录含未登记组件或其他文件")
 
 
 def case_inputs(build, config, values, name, fixtures):
@@ -4183,7 +4373,6 @@ def case_inputs(build, config, values, name, fixtures):
         ("BACKTEST_PREPARATION_FIXTURE", "/selection/fixture.json"),
         ("SOURCE_INSTALLATIONS", "/sources"),
         ("BINANCE_SPOT_EXCHANGE_INFO_PATH", "/rules/exchange.json"),
-        ("BACKTEST_DAY_EVIDENCE_DIR", DAY_INPUT),
         ("STORAGE_TEST_PREPARATION_CONTEXT", None),
     ):
         key = PREFIX + suffix
@@ -4196,12 +4385,9 @@ def case_inputs(build, config, values, name, fixtures):
             raise ValueError("配对原件与受保护输入交叠或路径不规范")
         if suffix == "BINANCE_SPOT_EXCHANGE_INFO_PATH":
             target_digest(path, SPOT_SNAPSHOT_SHA256)
-        if suffix == "BACKTEST_DAY_EVIDENCE_DIR":
-            files = day_originals(path)
-            if build.container:
-                for member in files:
-                    mounts += linux_mount(path / member, Path(destination) / member)
-        elif build.container:
+        if suffix == "SOURCE_INSTALLATIONS":
+            check_source_directory(path)
+        if build.container:
             if key == PreparationContext.variable:
                 directory = path.parent if name == RECHECK else path
                 destination = "/context/" + directory.name
@@ -4264,7 +4450,7 @@ class StoragePrograms:
                 for target, path in program.files.items():
                     if target != program.executable:
                         command += linux_mount(path, target)
-                command += ["--entrypoint", "/tests/launch", LINUX_IMAGE]
+                command += ["--entrypoint", "/tests/launch", linux_builder().image]
                 env = clean_environment()
             else:
                 command, env, payload = program.command(), {**values, "RUST_TEST_THREADS": "1"}, None
@@ -9533,8 +9719,8 @@ def linux_mount(path, target, *, writable=False):
 
 
 def linux_container(*, isolated_pid=False, loopback=False):
-    # 只由 Mac 外层调用。无凭据目标不发布端口，也不挂宿主的 HOME 或 Docker 接口。
-    return ["docker", "run", "--rm", "--pull=never", "--platform", "linux/arm64", "--network",
+    # 由外层调用。无凭据目标不发布端口，也不挂宿主的 HOME 或 Docker 接口。
+    return ["docker", "run", "--rm", "--pull=never", "--platform", linux_builder().platform, "--network",
             "host" if loopback else "none",
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
@@ -9545,9 +9731,7 @@ class LinuxBuild:
     """只将构建命令和文件路径投影到目标平台。运行阶段不调用 Cargo。"""
 
     def __init__(self, batch, output):
-        self.container = sys.platform == "darwin"
-        if (not self.container and sys.platform != "linux") or os.uname().machine not in ("aarch64", "arm64"):
-            raise ValueError("需要 Linux ARM64 目标或本机 ARM64 开发环境")
+        self.container = use_build_container()
         self.output = output
         self.source = batch / "source"
         self.manifest = freeze_linux_source(self.source)
@@ -9559,7 +9743,7 @@ class LinuxBuild:
         self.env = clean_environment()
         self.prefix = []
         settings = dict(CARGO_NET_OFFLINE="true", CARGO_TARGET_DIR=str(self.target),
-                        CARGO_TERM_COLOR="never", RUSTUP_TOOLCHAIN=LINUX_TOOLCHAIN)
+                        CARGO_TERM_COLOR="never", RUSTUP_TOOLCHAIN="1.99.1-" + linux_builder().target)
         if self.container:
             settings.update(HOME="/tmp", CARGO_HOME="/tmp/cargo")
             if "CARGO_BUILD_JOBS" in self.env:
@@ -9582,9 +9766,9 @@ class LinuxBuild:
                 preserve_registry_times(self.source, registry)
                 self.prefix += linux_mount(registry, "/tmp/cargo/registry")
         if self.container:
-            self.prefix.append(LINUX_IMAGE)
+            self.prefix.append(linux_builder().image)
         compiler = self.capture(["rustc", "-vV"])
-        if (hashlib.sha256(compiler).hexdigest() != "400bbffa76b9d6319991c5e4b0732abe292a45eaea24b5b9dbb9476bb9c54595"
+        if (hashlib.sha256(compiler).hexdigest() != linux_builder().compiler
                 or self.capture(["cargo", "--version"]) != b"cargo 1.99.1 (5f94df478 2026-08-27)\n"):
             raise ValueError("Linux 构建工具与已核实目标不符")
 
@@ -9633,8 +9817,8 @@ class LinuxBuild:
             raise ValueError("Linux 可执行文件缺失或不属于本次构建")
         with actual.open("rb") as stream:
             header = stream.read(20)
-        if header[:7] != b"\x7fELF\x02\x01\x01" or header[18:20] != b"\xb7\x00":
-            raise ValueError("测试工件不是 Linux ARM64 ELF")
+        if header[:7] != b"\x7fELF\x02\x01\x01" or int.from_bytes(header[18:20], "little") != linux_builder().machine:
+            raise ValueError("测试工件的 ELF 格式或目标架构不符")
         return actual
 
     def backend(self, name):
@@ -9771,7 +9955,7 @@ class LinuxProgram:
             args += ["-e", f"ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR={day}"]
         if cwd:
             args += ["--workdir", str(cwd)]
-        return [*args, "--entrypoint", str(self.executable), LINUX_IMAGE]
+        return [*args, "--entrypoint", str(self.executable), linux_builder().image]
 
     def worker_command(self, *, private, inputs):
         targets = {target for _, target in inputs}
@@ -9946,7 +10130,7 @@ def run_linux_units(units, timing, logs):
 
 @contextmanager
 def linux_build(*, dependencies=True):
-    base = ROOT / "target/phase33-linux"
+    base = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "phase33-linux"
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     if base.resolve(strict=True) != base or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077:
         raise ValueError("Linux 构建输出需要当前用户独占的规范目录")
@@ -9967,7 +10151,7 @@ def linux_worker(selected):
     inputs = {}
     for key in needed:
         path = Path(LINUX_INPUTS[key])
-        if sys.platform == "darwin":
+        if use_build_container():
             path = Path.home() / ".config/onlyalpha/dev-33" / path.relative_to("/")
         target_digest(path, LINUX_INPUT_DIGESTS[key])
         inputs[key] = (path, LINUX_INPUTS[key])

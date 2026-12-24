@@ -8,9 +8,15 @@ compile_error!("Worker diagnostics are mutually exclusive");
         feature = "worker-launch-diagnostic",
         feature = "worker-completion-diagnostic"
     ),
-    not(all(target_arch = "aarch64", target_os = "linux", target_env = "musl"))
+    not(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        target_os = "linux",
+        target_env = "musl"
+    ))
 ))]
-compile_error!("Worker diagnostics require aarch64-unknown-linux-musl");
+compile_error!(
+    "Worker diagnostics require aarch64-unknown-linux-musl or x86_64-unknown-linux-musl"
+);
 
 pub mod admission;
 pub mod factor_build;

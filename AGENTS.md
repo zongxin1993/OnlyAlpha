@@ -17,8 +17,8 @@
 ### 1.1 当前开发约束
 
 1. **开发基线。** 本次开发先获取远端 `master` 的最新提交，以该提交为开发基线。 同一任务沿用已核实的工作树基线，局部修改和复验不重复同步。
-2. **开发环境。** 按目标平台运行 Rust 二进制和 WASM 插件。当前 3.2 工件和 3.3 Worker 正式目标为 Linux ARM64，直接运行或由开发机现有 Docker 提供 Linux。Mac 可做无凭据快测与编排，不要求 Mac 签名、SDK 或父约束专项。
-3. **数据库。** 开发需要数据库时，连接现有 Mac Docker 环境中的数据库服务；切换开发主机不迁移或重建该服务。Rust 库单元测试不连接数据库。
+2. **开发环境。** 开发和验收不预设操作系统或 CPU 架构。按任务所需能力选择已有环境，运行与实际目标匹配的 Rust 二进制和 WASM 插件。记录所用系统、架构、工具链及实际覆盖。缺少平台适配或无法核实必要能力时，明确报告受影响的范围。
+3. **数据库。** 需要数据库时，复用本机已有的 `onlyalpha-dev` PostgreSQL 和 ClickHouse 服务。切换开发主机不得擅自迁移数据、重建服务或改变端点。Rust 库单元测试不连接数据库。
 4. **测试范围。** 当前以实现主要功能为先。日常按第 4 节验证改动及受影响的调用方，主线 CI 异步执行完整离线回归，集成和阶段验收按交付范围集中验证。Backend 一期保留第 4.1 节列出的功能测试及 Cargo 构建、workspace 元数据和差异检查。需要外部服务的专项、Web 整体验证和跨平台复跑仍须负责人明确授权。
 5. **新增脚本。** 只有负责人明确要求时，才可在工程中新增 Python、Shell 或其他脚本。开发、验证和临时辅助工作均遵守此约束，优先使用已有入口和现成工具。
 6. **产品工程状态。** 本仓库面向后端研发。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI 和执行 Worker。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。新 Web 工程、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
@@ -135,15 +135,15 @@ Rust 库功能测试随所属库组织。Backend 功能测试按上述职责放�
 
 ### 4.1 本地环境与验证入口
 
-开发数据库由 `deploy/docker-compose.dev.yml` 的 `onlyalpha-dev` 项目管理。Backend 一期用目标平台固定工具链构建和验证，数据库用例复用既有 Mac Docker 数据库服务中的隔离测试库和命名空间。验证绑定当前工作树的冻结只读源码与有效配置。凭据和宿主依赖不得进入冻结源码视图。存在共享可变测试状态时，串行执行或使用确定性隔离。PostgreSQL 复用测试服务，使用 `ONLYALPHA_POSTGRES_DSN` 和 `_test` 后缀校验。ClickHouse 和文件存储使用独立测试命名空间，隔离开发业务库和数据。
+开发数据库由 `deploy/docker-compose.dev.yml` 的 `onlyalpha-dev` 项目管理。Backend 一期用目标平台固定工具链构建和验证，数据库用例复用本机现有两库内已授权的隔离测试库和命名空间。验证绑定当前工作树的冻结只读源码与有效配置。凭据和宿主依赖不得进入冻结源码视图。存在共享可变测试状态时，串行执行或使用确定性隔离。使用通用的 `ONLYALPHA_POSTGRES_DATABASE`、`ONLYALPHA_CLICKHOUSE_DATABASE` 指定预期库名。测试入口强制两个库名以 `_test` 结尾，文件存储使用独立测试命名空间。普通业务连接核对配置、授权和实际身份，不依赖测试后缀。
 
-开发 Compose 只提供 PostgreSQL 和 ClickHouse，端口仅绑定 `127.0.0.1`。构建与发现离线、无凭据。真实连接核对回环端点和授权角色。按 [ADR 0159](docs/adr/0159-linux-container-deployment-and-verification.md)，本机隔离测试由受信准备流程自动核验并只读交付 V2 构建原件和已认证的 WASM，无需逐件人工核准。正式部署仍需独立核准。程序不控制 Docker。资源监控、双锁、编译树和环境专项仅约束相应专项，业务验证只对实际共享可变状态互斥。
+开发 Compose 只提供 PostgreSQL 和 ClickHouse，端口仅绑定 `127.0.0.1`。构建与发现离线、无凭据。真实连接核对回环端点和授权角色。按 [ADR 0159](docs/adr/0159-linux-container-deployment-and-verification.md)，涉及 Runtime Generation 的本机隔离测试由受信准备流程自动核验并只读交付对应目标的构建原件和已认证的 WASM，无需逐件人工核准。正式部署仍需独立核准。程序不控制 Docker。资源监控、双锁、编译树和环境专项仅约束相应专项，业务验证只对实际共享可变状态互斥。
 
-Linux 实库验收先按[本机角色与工件交接](docs/deployment.md#本机角色与工件交接)核对实际网络状态、服务端和无凭据协议响应。切换 Desktop 本机网络、停机及回退须另获具体窗口授权。缺少配对时由获权管理方在原服务内按[配对规范](docs/testing.md#配对隔离与完整验证)准备独立测试空间与最小权限登录。不得扩权既有业务身份或从历史目录取登录。预检不依赖发行核准，构建和测试程序均不得自行核准工件。
+实库验收先按[本机角色与工件交接](docs/deployment.md#本机角色与工件交接)核对实际网络状态、服务端和无凭据协议响应。切换宿主或容器网络、停机及回退须另获具体窗口授权。缺少配对时由获权管理方在原服务内按[配对规范](docs/testing.md#配对隔离与完整验证)准备独立测试空间与最小权限登录。不得扩权既有业务身份或从历史目录取登录。预检不依赖发行核准，构建和测试程序均不得自行核准工件。
 
-Backend 3.3 在同一 Linux 目标上验证实际 Worker、双映像和计算子进程。Worker 实库接管归入按需执行的 issue 功能测试。未选择该专项时，缺少接管结果不阻塞 3.3 验收，也不计为通过。接管与受理分别使用已授权的配对隔离测试空间，核对原队列和每轮作业归属。不得另建服务或通过清空未知作业制造测试条件。控制会话与调度要求见 [ADR 0158](docs/adr/0158-worker-heartbeat-and-control-session.md)。
+Backend 3.3 在同一受验环境中验证实际 Worker、双映像和计算子进程。Worker 实库接管归入按需执行的 issue 功能测试。未选择该专项时，缺少接管结果不阻塞 3.3 验收，也不计为通过。接管与受理分别使用已授权的配对隔离测试空间，核对原队列和每轮作业归属。不得另建服务或通过清空未知作业制造测试条件。控制会话与调度要求见 [ADR 0158](docs/adr/0158-worker-heartbeat-and-control-session.md)。
 
-Backend 二进制正式验收使用 `--linux`，受测程序、发现与执行均在指定 Linux 目标上。`--linux-check` 限 `build`、`metadata`、`example` 三个固定检查。选择支持情况与实际验证均须另核，缺实现或缺证即停，禁止回退。局部调试按影响选择，Mac 快测不抵扣正式覆盖。
+Backend 验收须核对构建、发现和实际执行所用的目标。按[部署说明](docs/deployment.md)区分通用检查和需要专用适配的场景。下列 `--linux` 命令使用现有 Linux 验证入口，`--linux-check` 限 `build`、`metadata`、`example` 三个固定检查。仅当所选场景依赖该入口时才核对其前置条件。缺实现或缺证时停止受影响的验收，禁止以其他平台或局部快测的结果抵扣。
 
 - `python3 scripts/unit_tests.py` 从 Cargo 元数据发现各库的 `--lib` 和 `tests/` 目标，并核对 Rust 文档测试。`--doc` 单独验证文档测试。`--completion-diagnostic` 精确验证 Runtime 的完成诊断分支。插件、Backend、示例和基准不在全库范围内。
 - `python3 scripts/backend_tests.py` 核对根包目标与实际发现的测试，支持 `--lib`、`--bin OnlyAlpha` 或 `--test <目标名>`，可在所选目标内加 `--case <完整用例名>`。新增用例须挂载并归入常规测试或相应专项。禁止通过常规入口选择实库、签发、受控故障或发版用例。
@@ -154,13 +154,14 @@ Backend 二进制正式验收使用 `--linux`，受测程序、发现与执行�
 - `python3 scripts/issue_tests.py --area cli --linux` 运行本期 CLI 功能测试，检查实际二进制的帮助、版本和参数错误退出。
 - `python3 scripts/issue_tests.py --area worker-local --linux` 默认运行五项 Linux 调度与能力检查。显式加 `--group lifecycle` 或 `--group terminal` 分别运行五项生命周期或两项末帧，详见[本机故障专项](docs/testing.md#本机故障专项)。无库结果不能代替真实 Worker 与配对接管证据。
 - 无凭据快测可直接选择 `--area worker-local` 的 control、lifecycle、terminal、probe 组或其单例。按[测试规范](docs/testing.md#日常开发)提供最小环境和所需组件。
-- `python3 scripts/backend_tests.py --test preflight` 在最小环境中核对完整清单，仅执行缺配置和非测试库两个反例，无需 Docker、端口试连或部署准备。`python3 scripts/issue_tests.py --preflight` 在 Mac ARM64 直接执行本批独立开发库预检。独立预检与各组数据库验证仍要求全部 19 项、实机隔离和端点核对。
+- `python3 scripts/backend_tests.py --test preflight` 在最小环境中核对完整清单，仅执行缺配置和非测试库两个反例，无需 Docker、端口试连或部署准备。`python3 scripts/issue_tests.py --preflight` 在本机直接执行完整预检，使用本批独立配置。完整预检和配对专项仍须核对全部 19 项、实机隔离及端点。
+- 只验证已配置的隔离库正例时，使用 `python3 scripts/issue_tests.py --preflight --case configured_isolated_databases_pass_backend_preflight`。`python3 scripts/issue_tests.py --area storage-publication` 先验证该正例，再核对发布原件缺失和持锁时的查询。两者按用途读取环境变量或私有 `.env`，同名环境变量优先，格式见[模板](.env.example)。禁止用 Shell 加载或提交登录信息。上述局部验证不覆盖完整预检、Worker 发布和冷读验收。
 - `python3 scripts/issue_tests.py --area storage-admission --linux` 运行已启用 V2 的 25 项受理回归，不自动升级。按需显式选择 `python3 scripts/issue_tests.py --area storage-takeover --linux`，运行宿主调度、长窗统计和独立接管队列上的连续两批验证。两组环境及原件要求见[测试规范](docs/testing.md#功能测试与专项验证)。
 - `python3 scripts/issue_tests.py --area backtest-input --linux` 运行无数据库的第 2 步离线验收。它经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 具名单测，再运行 Binance 数据插件获准的唯一集成目标 `backtest-input-evidence`。通过 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 提供目标日的冻结原件，准备要求见[测试规范](docs/testing.md#功能测试与专项验证)。缺原件、缺必需用例、忽略或失败均以非零退出。
 - 独立 Web 整体验证继续暂停。
 - 选择具体场景前核对当前测试源码、构建配置和入口。若现有入口无法承载要求的整体测试，报告缺口及未取得的证据。不得启动第二套本地拓扑替代。
 
-`python3 scripts/issue_tests.py --preflight --linux` 经实际 Backend 连接栈核对已授权的 PostgreSQL 测试库、ClickHouse 隔离命名空间和角色权限。`python3 scripts/issue_tests.py --list` 只读列出专项。发版前用 `python3 scripts/release_tests.py --list` 查看关键点，逐项按[发行规则](docs/release-versioning.md#发版检查)执行。缺少样本、必需用例或前置条件时以非零退出。
+`python3 scripts/issue_tests.py --preflight` 运行完整预检，可按目标选择 `--linux`。本机单项正例和 `--area storage-publication` 的配置见[本机隔离库配置和发布观察](docs/testing.md#本机隔离库配置和发布观察)。预检经实际 Backend 连接栈核对已授权的 PostgreSQL 测试库、ClickHouse 隔离命名空间和角色权限。`python3 scripts/issue_tests.py --list` 只读列出专项。发版前用 `python3 scripts/release_tests.py --list` 查看关键点，逐项按[发行规则](docs/release-versioning.md#发版检查)执行。缺少样本、必需用例或前置条件时以非零退出。
 
 日常开发遇到系统危急、真实内存耗尽、明显卡顿、磁盘不足、进程失控或用户叫停时，停止受影响操作并保留日志。全机 Swap 波动本身不触发停验或逐次审批。正式验证和受控专项仍按各自的资源、超时、失联与收尾规则停止，禁止自动循环重试。专项环境和 CI 的结果不能冒充本地正式环境证据。
 
