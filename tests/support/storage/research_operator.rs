@@ -53,6 +53,18 @@ impl Operator {
         .expect("响应背压阻塞了验证监督或关闭");
         self.finished = true;
         assert_eq!(status.code(), Some(1));
+        if self.resident {
+            let stderr = Receiver::from_owned_fd(self.child.stderr.take().unwrap().into()).unwrap();
+            let mut reason = Vec::new();
+            timeout(WAIT, stderr.take(1024).read_to_end(&mut reason))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                reason == "Worker 诊断或控制答复交付未确认，请按原身份查证。\n".as_bytes(),
+                "宿主未报告预期的交付失败"
+            );
+        }
         assert!(self.output.buffer().is_empty());
         assert_eq!(
             rustix::io::ioctl_fionread(self.output.get_ref()).unwrap(),
@@ -71,12 +83,20 @@ impl Operator {
 
     #[cfg(target_os = "linux")]
     pub(super) async fn serve(binary: &Path, subject: &str, writable: bool) -> Self {
-        let mut process = Command::new(binary);
+        Self::serve_command(&mut Command::new(binary), subject, writable).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn serve_command(
+        process: &mut Command,
+        subject: &str,
+        writable: bool,
+    ) -> Self {
         process.arg("serve").env(
             "ONLYALPHA_SERVE_ACCESS",
             if writable { "operate" } else { "observe" },
         );
-        let mut host = Self::start(&mut process, subject, true);
+        let mut host = Self::start(process, subject, true);
         let ready = host.read_frame().await;
         assert_eq!(ready["event"], "serve_ready", "{ready:?}");
         assert_eq!(
@@ -97,7 +117,8 @@ impl Operator {
 
     /// 与 Worker 接管用例相同，只持有原管道的空写端。释放文件即可恢复，包括断言失败时。
     #[cfg(target_os = "linux")]
-    pub(super) async fn hold_research_eof(&mut self) -> std::fs::File {
+    pub(super) async fn hold_research_eof(&mut self) -> (std::fs::File, std::os::fd::OwnedFd) {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
         use std::{
             fs,
             io::ErrorKind,
@@ -130,7 +151,16 @@ impl Operator {
             }
         })
         .await
-        .expect("未发现 A 的原计算进程");
+        .expect("未发现原宿主的研究计算进程");
+        let child = pidfd_open(
+            Pid::from_raw(pid.try_into().unwrap()).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(format!("/proc/{pid}/cmdline")).unwrap(),
+            b"onlyalpha-research-compute\0"
+        );
         let executable = |pid| {
             let file = fs::metadata(format!("/proc/{pid}/exe")).unwrap();
             (file.dev(), file.ino())
@@ -173,7 +203,7 @@ impl Operator {
         .await
         .expect("原宿主未在控制时隙内派发研究输入");
         assert_eq!(fs::read_link(&stdin).unwrap(), pipe);
-        eof
+        (eof, child)
     }
 
     fn start(process: &mut Command, subject: &str, resident: bool) -> Self {
@@ -261,8 +291,12 @@ impl Operator {
         result
     }
 
-    pub(super) async fn close(mut self) {
+    pub(super) fn finish_input(&mut self) {
         self.input.take();
+    }
+
+    pub(super) async fn close(mut self) {
+        self.finish_input();
         let extra = timeout(WAIT, self.output.read_u8())
             .await
             .expect("关闭正式 Backend operator 超时");

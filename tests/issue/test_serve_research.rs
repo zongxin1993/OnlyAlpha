@@ -1,4 +1,4 @@
-// A 在管期间完成 B 的准备，空闲后才受理 B，再从新宿主和低权读者重开两份原发布。
+// A 在管期间完成 B 的准备，空闲后受理 B。B 的进程异常退出后由同一宿主重新认领。
 #[tokio::test]
 async fn storage_takeover_serves_research() {
     let queue = timeout(WAIT, Queue::open()).await.unwrap();
@@ -30,16 +30,20 @@ async fn storage_takeover_serves_research() {
         let receipt = host.call("admit_research", request).await.unwrap();
         admitted("RESEARCH", &receipt);
         let run = receipt["run_id"].as_str().unwrap();
-        if let Some(next) = next {
+        let identity = json!({"kind":"RESEARCH","run_id":run});
+        let expected: &[&str] = if let Some(next) = next {
             let binding = &ready["outputs"]["runtime_work_binding"];
             assert_eq!(binding["work_id"], run);
             prepare_during_research(&queue, &mut host, run, binding, next, &owner).await;
-        }
+            &["SUCCEEDED"]
+        } else {
+            retry_in_same_host(&queue, &mut host, run, &identity, &owner).await;
+            &["FAILED", "SUCCEEDED"]
+        };
         let lookup = json!({"kind":"RESEARCH","command_id":request["command_id"]});
         let accepted = host.call("observe_run", &lookup).await.unwrap();
         assert_eq!(accepted["state"], "ACCEPTED");
         assert_eq!(accepted["receipt"], receipt);
-        let identity = json!({"kind":"RESEARCH","run_id":run});
         let current = host.call("read_run", &identity).await.unwrap();
         assert!(matches!(
             current["state"].as_str(),
@@ -47,11 +51,11 @@ async fn storage_takeover_serves_research() {
         ));
         host.wait_idle().await;
         let status = host.call("read_run", &identity).await.unwrap();
-        let attempts = queue.attempts(run, &["SUCCEEDED"]).await;
+        let attempts = queue.attempts(run, expected).await;
         assert_eq!(status["state"], "COMPLETED");
         assert_eq!(status["terminal"], true);
-        assert_eq!(status["attempt_number"], 1);
-        assert_eq!(status["attempt_id"], attempts[0].0);
+        assert_eq!(status["attempt_number"], expected.len());
+        assert_eq!(status["attempt_id"], attempts.last().unwrap().0);
         assert_eq!(status["attempt_state"], "SUCCEEDED");
         let mut member = json!({"kind":"RESEARCH","run_id":run,
             "key":"statistics","publication_fingerprint":"0".repeat(64)});
@@ -68,12 +72,12 @@ async fn storage_takeover_serves_research() {
         );
         assert_eq!(host.call("admit_research", request).await.unwrap(), receipt);
         assert_eq!(queue.writer_sessions().await, owner);
-        published.push((identity, status, member, body, request));
+        published.push((identity, status, member, body, request, expected, attempts));
     }
     host.close().await;
     assert!(queue.writer_sessions().await.is_empty());
     let mut reader = Operator::serve(&bin, actor, false).await;
-    for (identity, status, member, body, request) in &published {
+    for (identity, status, member, body, request, expected, attempts) in &published {
         let id = crate::CommandId::parse(identity["run_id"].as_str().unwrap()).unwrap();
         let cold = publication::read(&crate::subject(), RunCommandKind::Research, &id)
             .await
@@ -86,11 +90,11 @@ async fn storage_takeover_serves_research() {
             reader.call("admit_research", request).await.unwrap_err()["code"],
             "DENIED"
         );
-        assert_eq!(queue.attempts(id.as_str(), &["SUCCEEDED"]).await.len(), 1);
+        assert_eq!(queue.attempts(id.as_str(), expected).await, *attempts);
     }
     reader.close().await;
     let mut other = Operator::serve(&bin, "unrelated-operator", false).await;
-    for (identity, _, member, _, _) in &published {
+    for (identity, _, member, ..) in &published {
         assert_eq!(
             other.call("read_run", identity).await.unwrap_err()["code"],
             "DENIED"
@@ -113,6 +117,65 @@ async fn storage_takeover_serves_research() {
         .collect::<Vec<_>>();
     queue.verify_all(&terminal).await;
     queue.close().await;
+}
+
+// B 的第一次派发已完成。只中断核实过的本例计算进程，宿主不得丢弃控制会话或重发创建命令。
+async fn retry_in_same_host(
+    queue: &Queue,
+    host: &mut Operator,
+    run: &str,
+    identity: &Value,
+    owner: &[i32],
+) {
+    use rustix::process::{Signal, pidfd_send_signal};
+
+    let (eof, child) = host.hold_research_eof().await;
+    let first = queue.attempts(run, &["ACTIVE"]).await;
+    let original = host.call("read_run", identity).await.unwrap();
+    assert_eq!(original["state"], "RUNNING");
+    assert_eq!(original["attempt_id"], first[0].0);
+    assert_eq!(original["attempt_number"], 1);
+    pidfd_send_signal(&child, Signal::KILL).unwrap();
+    drop(eof);
+
+    // 等原失败提交及新尝试落库，再取第二个管道。不能把旧进程尚未退出当成重领。
+    timeout(Duration::from_secs(30 + 1 + 5), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            poll.tick().await;
+            if let Some(row) = queue
+                .client
+                .query_opt(
+                    "SELECT previous.failure_code FROM public.research_run_attempt AS previous
+                 JOIN public.research_run_attempt AS next USING (run_id)
+                 WHERE previous.run_id=$1::text::uuid AND previous.attempt_number=1
+                   AND previous.state='FAILED' AND next.attempt_number=2 AND next.state='ACTIVE'",
+                    &[&run],
+                )
+                .await
+                .unwrap()
+            {
+                assert_eq!(row.get::<_, &str>(0), "WORKER_PROCESS_LOST");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("已确认的进程失败后未重新认领原作业");
+    let held = host.hold_research_eof().await;
+    let attempts = queue.attempts(run, &["FAILED", "ACTIVE"]).await;
+    assert_eq!(attempts[0], first[0]);
+    assert_ne!(attempts[0].0, attempts[1].0);
+    assert_eq!(attempts[0].1, attempts[1].1);
+    assert_eq!(queue.writer_sessions().await, owner);
+    let current = host.call("read_run", identity).await.unwrap();
+    assert_eq!(current["state"], "RUNNING");
+    assert_eq!(current["revision"], original["revision"]);
+    assert_eq!(current["attempt_id"], attempts[1].0);
+    assert_eq!(current["attempt_number"], 2);
+    assert_eq!(current["attempt_state"], "ACTIVE");
+    assert_eq!(current["publication_fingerprint"], Value::Null);
+    drop(held);
 }
 
 async fn prepare_during_research(

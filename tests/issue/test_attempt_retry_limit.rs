@@ -44,5 +44,41 @@ async fn storage_takeover_rejects_a_fourth_attempt_after_reply_loss() {
         .await
         .unwrap();
     assert!(terminal.get::<_, bool>(0));
+
+    // 只有三次租约均已到期、失败收尾已确认后才启动新的宿主。让调用方放弃接收
+    // 这次查询的答复，再从另一进程按原命令查证，禁止因交付失败再次派发。
+    let bin = binary("A");
+    let actor = "onlyalpha-storage-operator";
+    let lookup = json!({"kind":"RESEARCH", "command_id":receipt["command_id"]});
+    queue.writer(0).await;
+    let before = queue.ledger().await;
+    let mut process = Command::new(&bin);
+    process.stderr(Stdio::piped());
+    let mut reader = Operator::serve_command(&mut process, actor, false).await;
+    let padding = reader.saturate_output();
+    reader.send("observe_run", &lookup).await;
+    reader.finish_input();
+    reader.expect_delivery_failure(padding).await;
+    queue.writer(0).await;
+    assert_eq!(queue.ledger().await, before);
+
+    let mut recovered = Operator::serve(&bin, actor, false).await;
+    let observed = recovered.call("observe_run", &lookup).await.unwrap();
+    assert_eq!(observed["state"], "ACCEPTED");
+    assert_eq!(observed["receipt"], receipt);
+    let identity = json!({"kind":"RESEARCH", "run_id":run});
+    assert_eq!(
+        recovered.call("read_run", &identity).await.unwrap(),
+        json!({
+            "kind":"RESEARCH", "run_id":run, "revision":2, "state":"FAILED",
+            "cancel_requested":false, "terminal":true, "attempt_id":previous[2].0,
+            "attempt_number":3, "attempt_state":"EXPIRED", "publication_fingerprint":null,
+        })
+    );
+    recovered.close().await;
+    queue.writer(0).await;
+    assert_eq!(queue.ledger().await, before);
+    assert_eq!(previous, queue.attempts(run, &["EXPIRED"; 3]).await);
+    queue.unpublished(&receipt).await;
     queue.close().await;
 }

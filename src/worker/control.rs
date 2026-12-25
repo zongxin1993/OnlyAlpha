@@ -202,6 +202,23 @@ async fn next_page(pending: &mut Option<Assembly>) -> Result<PreparedRows> {
     result.map_err(message)?
 }
 
+#[derive(Default)]
+struct BatchStatus {
+    failed: bool,
+    rescan: bool,
+}
+
+impl BatchStatus {
+    // 仅在原尝试的失败已经提交后调用。常驻宿主继续服务，重试仍须走队列和锁内认领。
+    fn attempt_failed(&mut self, resident: bool, failure: attempt::Failure, number: i32) {
+        if resident {
+            self.rescan |= !Stopped::Failed(failure).finishes_run(number);
+        } else {
+            self.failed = true;
+        }
+    }
+}
+
 struct Batch {
     shutdown: super::Shutdown,
     scan: attempt::Scan,
@@ -216,14 +233,13 @@ struct Batch {
     slots: [Option<Active>; super::SLOTS],
     events: mpsc::Sender<Event>,
     ready: Option<(usize, Arc<process::Dispatch>)>,
-    failed: bool,
+    status: BatchStatus,
     output: Reporter,
     commands: Option<Commands>,
     cancel: Option<Cancellation>,
     server: Option<Server>,
     writing: Option<WriteTurn>,
     finishing: Option<WriteTurn>,
-    rescan: bool,
 }
 
 impl Batch {
@@ -232,7 +248,7 @@ impl Batch {
     }
 
     fn skip(&mut self, id: &CommandId, reason: &str) {
-        self.failed = true;
+        self.status.failed = true;
         self.output
             .report(json!({"event":"candidate_skipped","run_id":id.as_str(),"reason":reason}));
     }
@@ -296,7 +312,7 @@ impl Batch {
             }
             Err(_) => {
                 self.output.report(json!({"event":"control_rejected","error":admission_error(AdmissionError::Invalid)}));
-                self.failed = true;
+                self.status.failed = true;
                 if self.server.is_some() {
                     self.output.drain();
                 }
@@ -545,7 +561,7 @@ impl Batch {
         self.output
             .draining
             .store(true, std::sync::atomic::Ordering::Release);
-        self.failed = true;
+        self.status.failed = true;
         Ok(())
     }
 
@@ -564,12 +580,12 @@ impl Batch {
                     && self.slots.iter().flatten().all(|s| s.dispatched)
                     && let Some(index) = self.slots.iter().position(Option::is_none)
                 {
-                    if self.rescan
+                    if self.status.rescan
                         && self.queue.is_empty()
                         && !self.has_more()
                         && self.assembling.is_none()
                     {
-                        self.rescan = false;
+                        self.status.rescan = false;
                         self.scan = attempt::Scan::new(&self.generation);
                     }
                     if self.queue.is_empty() && self.has_more() && self.assembling.is_none() {
@@ -730,7 +746,11 @@ impl Batch {
                         .output
                         .report(slot.event(&self.generation, "cancelled")),
                     Stopped::Failed(failure) => {
-                        self.failed = true;
+                        self.status.attempt_failed(
+                            self.server.is_some(),
+                            failure,
+                            slot.claim.number(),
+                        );
                         let mut event = slot.event(&self.generation, "attempt_failed");
                         event["stage"] = json!(format!("{failure:?}"));
                         if let Some(error) = slot.spawn_error {
@@ -832,7 +852,7 @@ impl Batch {
 
     fn application_event(&mut self, event: server::Event, schedule: Option<&mut Schedule>) {
         match event {
-            server::Event::Recheck => self.rescan = true,
+            server::Event::Recheck => self.status.rescan = true,
             server::Event::Completed => {}
             server::Event::Write(turn) => {
                 if self.cancel.is_none()
@@ -907,11 +927,11 @@ impl Batch {
                 continue;
             }
             if self.queue.is_empty() || self.output.is_draining() {
-                if self.failed && !self.output.is_draining() {
+                if self.status.failed && !self.output.is_draining() {
                     self.output.drain();
                 }
                 if self.server.is_none() {
-                    if !self.failed {
+                    if !self.status.failed {
                         self.output.report(json!({"event":"idle","worker_id":self.worker,"generation":self.generation}));
                     }
                     return Ok(());
@@ -919,8 +939,8 @@ impl Batch {
                 if self.output.is_draining() && !self.server.as_ref().unwrap().pending() {
                     return Ok(());
                 }
-                if self.rescan && !self.output.is_draining() {
-                    self.rescan = false;
+                if self.status.rescan && !self.output.is_draining() {
+                    self.status.rescan = false;
                     self.scan = attempt::Scan::new(&self.generation);
                     wake_at = tokio::time::Instant::now() + Duration::from_secs(30);
                     continue;
@@ -933,7 +953,7 @@ impl Batch {
                 tokio::select! {
                     biased;
                     _ = self.output.wake.notified() => {},
-                    _ = tokio::time::sleep_until(wake_at), if !self.output.is_draining() => self.rescan = true,
+                    _ = tokio::time::sleep_until(wake_at), if !self.output.is_draining() => self.status.rescan = true,
                     event = async { self.server.as_mut().unwrap().next(&self.output).await } =>
                         self.application_event(event?, None),
                     request = async {self.commands.as_mut().unwrap().next().await},
@@ -1162,9 +1182,8 @@ async fn run_batch(
         server,
         writing: None,
         finishing: None,
-        rescan: false,
         output,
-        failed: false,
+        status: BatchStatus::default(),
     };
     let session = AuthoritySession::connect_writer(&service.settings)
         .await
@@ -1180,7 +1199,7 @@ async fn run_batch(
         .report(json!({"event":ready,"worker_id":batch.worker,"generation":batch.generation}));
     let outcome = loop {
         let result = batch.execute(&mut owner, &mut rx).await;
-        if batch.failed && resident {
+        if batch.status.failed && resident {
             batch.output.drain();
         }
         if !resident
@@ -1190,7 +1209,7 @@ async fn run_batch(
             break result;
         }
         batch.scan = attempt::Scan::new(&batch.generation);
-        batch.rescan = false;
+        batch.status.rescan = false;
     };
     batch.writing.take();
     batch.finishing.take();
@@ -1216,7 +1235,7 @@ async fn run_batch(
     outcome?;
     release?;
     closed?;
-    if batch.failed {
+    if batch.status.failed {
         return Err("部分作业未能执行，请核对原作业和尝试记录。".into());
     }
     Ok(())
@@ -1240,6 +1259,38 @@ pub(super) async fn run(generation: String, resident: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_attempt_failure_keeps_the_resident_host_available() {
+        use attempt::Failure::{Execution, Handshake, Process, Protocol, Start};
+
+        for (failure, number, retry) in [
+            (Start, 1, true),
+            (Process, 2, true),
+            (Process, 3, false),
+            (Handshake, 1, false),
+            (Protocol, 1, false),
+            (Execution, 1, false),
+        ] {
+            let mut resident = BatchStatus::default();
+            resident.attempt_failed(true, failure, number);
+            assert!(!resident.failed, "{failure:?} #{number}");
+            assert_eq!(resident.rescan, retry, "{failure:?} #{number}");
+
+            let mut batch = BatchStatus::default();
+            batch.attempt_failed(false, failure, number);
+            assert!(batch.failed);
+            assert!(!batch.rescan);
+        }
+
+        // 一次业务失败不能清除其他请求已触发的扫描或监督故障。
+        let mut draining = BatchStatus {
+            failed: true,
+            rescan: true,
+        };
+        draining.attempt_failed(true, Execution, 1);
+        assert!(draining.failed && draining.rescan);
+    }
 
     #[test]
     fn reopening_inputs_preserves_budget_corruption_and_unknown_outcomes() {

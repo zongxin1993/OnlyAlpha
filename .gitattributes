@@ -17,6 +17,9 @@
 *.parquet   binary
 *.hdf5      binary
 
+# 官方日包、校验文件、CSV 及接口响应按原始字节核验。
+test-data/crypto-backtest/binance-2026-12-01/spot/* -text
+
 # 打包发布时忽略git内部文件
 .gitignore      export-ignore
 .gitattributes  export-ignore
