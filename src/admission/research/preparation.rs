@@ -360,7 +360,9 @@ impl AdmissionService {
         }
         let at = text(&accepted["accepted_at"])?;
         let frozen = {
-            let materialized = DatasetStore::open(&root)?.materialize(window, &source, at)?;
+            let materialized = DatasetStore::open(&root)?
+                .materialize(window, &source, at)
+                .await?;
             let bind = runtime.bind_work(
                 image.as_ref().ok_or(Error::Corrupt)?,
                 KIND,
