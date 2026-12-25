@@ -30,7 +30,15 @@ name = "storage"
 path = "tests/support/storage/main.rs"
 required-features = ["backend-test"]
 
+[[test]]
+name = "api"
+path = "tests/support/api/main.rs"
+
 [dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
+utoipa = { version = "=6.0.0", default-features = false, features = ["macros"] }
+utoipa-axum = { version = "=0.3.0", default-features = false }
 arrow-array = { version = "=59.3.3", default-features = false }
 arrow-schema = { version = "=59.3.3", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }

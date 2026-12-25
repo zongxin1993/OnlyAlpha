@@ -59,9 +59,25 @@ impl ResearchRequest {
         tx: &AuthorityTransaction<'_, '_>,
         subject: &AuthenticatedSubject,
     ) -> Result<OriginalPreparation> {
-        let row =
-            read_preparation_record(tx.sql(), subject, tx.semantic_store(), &self.command, KIND)
-                .await?;
+        self.find_original(tx, subject).await?.ok_or(Error::Denied)
+    }
+
+    async fn find_original(
+        &self,
+        tx: &AuthorityTransaction<'_, '_>,
+        subject: &AuthenticatedSubject,
+    ) -> Result<Option<OriginalPreparation>> {
+        let row = match read_preparation_record(
+            tx.sql(), subject, tx.semantic_store(), &self.command, KIND,
+        ).await {
+            Ok(row) => row,
+            Err(Error::Denied) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // 比较意图前先核对持久化的原修订，防止用另一份有权的修订探测原命令。
+        if !subject.allows_research(row.accepted["input"]["source_revision_fingerprint"].as_str()) {
+            return Err(Error::Denied);
+        }
         request_matches(self, &row.id, &row.accepted)?;
         self.check_stage(subject, &row)?;
         if row.cancellation.is_some() {
@@ -82,7 +98,7 @@ impl ResearchRequest {
         {
             return Err(Error::Corrupt);
         }
-        Ok(row)
+        Ok(Some(row))
     }
 
     fn check_stage(&self, subject: &AuthenticatedSubject, row: &OriginalPreparation) -> Result<()> {
@@ -230,6 +246,9 @@ impl AdmissionService {
             let row = crate::storage::read_research_preparation_by_id(
                 tx.sql(), subject, namespace, preparation,
             ).await?;
+            if !subject.allows_research(row.accepted["input"]["source_revision_fingerprint"].as_str()) {
+                return Err(Error::Denied);
+            }
             let request = ResearchRequest::from_accepted(&row.id, &row.accepted)?;
             diagnostic::request(namespace, subject.id(), KIND, &row.id, &request.command)?;
             request.check_stage(subject, &row)?;
@@ -292,13 +311,9 @@ impl AdmissionService {
                     &request.publication,
                 )
                 .await?;
-                let needs_binding = match request.original(tx, subject).await {
-                    // 无原记录与无权观察使用同一路径。全局唯一性只在校验完整输入并取得命令锁后检查。
-                    Err(Error::Denied) => true,
-                    Err(error) => return Err(error),
-                    Ok(row) => row.outputs.is_null(),
-                };
-                Ok((published, needs_binding))
+                let needs_binding = request.find_original(tx, subject).await?
+                    .is_none_or(|row| row.outputs.is_null());
+                Ok::<_, Error>((published, needs_binding))
             })
             .await?;
         let (ready, expression) = FactorBuildService::from_env()?
@@ -322,8 +337,8 @@ impl AdmissionService {
             session.durable(async |tx| {
                 request.lock(tx, subject).await?;
                 request.recheck(tx, subject, &published, source.evidence(), source.segments()).await?;
-                match request.original(tx, subject).await {
-                    Ok(row) => {
+                match request.find_original(tx, subject).await? {
+                    Some(row) => {
                         if row.accepted["factor_confirmation"] != factor {
                             return Err(Error::Corrupt);
                         }
@@ -338,7 +353,7 @@ impl AdmissionService {
                         request.check_pending(tx).await?;
                         Ok((row.accepted, None))
                     }
-                    Err(Error::Denied) => {
+                    None => {
                         request.check_pending(tx).await?;
                         if preparation_identity_taken(tx.sql(), KIND, &request.preparation, &request.command).await? {
                             return Err(Error::Conflict);
@@ -351,7 +366,6 @@ impl AdmissionService {
                         prepare_original(tx.sql(), subject, &request.preparation, KIND, &accepted).await?;
                         Ok((accepted, None))
                     }
-                    Err(error) => Err(error),
                 }
             }).await
         }).await?;

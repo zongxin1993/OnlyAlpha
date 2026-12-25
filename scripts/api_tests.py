@@ -9,8 +9,9 @@ from api import run
 
 
 def main() -> int:
-    argparse.ArgumentParser(description=__doc__, allow_abbrev=False).parse_args()
-    return run()
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--linux", action="store_true", help="在独立配对中验收研究和现货确认、丢失回执与正式统计")
+    return run(linux=parser.parse_args().linux)
 
 
 if __name__ == "__main__":

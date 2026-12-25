@@ -13,7 +13,7 @@ mod spot;
 pub(crate) use spot::check_probe;
 mod query;
 mod reader;
-pub(crate) use query::{REPORT_FRAME, read_member, report_manager, snapshot};
+pub(crate) use query::{REPORT_FRAME, read_member, read_statistics, report_manager, snapshot};
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]
 mod tests;
@@ -280,8 +280,18 @@ fn assemble(inputs: Inputs, payload: String, joined: Value) -> Result<Prepared> 
 struct Checked {
     ids: References,
     facts: Option<Value>,
+    statistics: Option<Value>,
 }
 
+pub(crate) fn verify_with_statistics(
+    binding: &Value,
+    members: &[Member],
+) -> Result<(References, Option<Value>)> {
+    let checked = inspect(binding, members, false)?;
+    Ok((checked.ids, checked.statistics))
+}
+
+#[cfg(test)]
 pub(crate) fn verify(binding: &Value, members: &[Member]) -> Result<References> {
     Ok(inspect(binding, members, false)?.ids)
 }
@@ -321,6 +331,7 @@ fn inspect(binding: &Value, members: &[Member], preparing: bool) -> Result<Check
         Ok(Checked {
             ids: References::Research { scientific },
             facts: None,
+            statistics: None,
         })
     } else {
         ensure(axis == "null")?;

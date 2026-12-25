@@ -308,5 +308,30 @@ pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result
             strategy_definition: strategy_definition.to_owned(),
         },
         facts: Some(desc),
+        statistics: Some(statistics(&result, close.len())?),
     })
+}
+
+// 复用本次完整复核中的账户结果。避免为统计查询另读一份经济正文。
+fn statistics(result: &Value, bars: usize) -> Result<Value> {
+    let account = &result["runtime_performance"]["summary"];
+    let currency = text(&result["scope"]["currency"]["code"])?;
+    let amount = |value: &Value| -> Result<String> {
+        let plain = decimal(value)?
+            .to_bounded_plain_string(1024, 512)
+            .ok_or(Error::Integrity)?;
+        let (whole, fraction) = plain.split_once('.').unwrap_or((&plain, ""));
+        Ok(format!("{whole}.{fraction:0<8}"))
+    };
+    Ok(json!({
+        "bar_count":bars.to_string(),"currency":currency,
+        "trade_count":result["execution"]["trade_count"].as_u64().ok_or(Error::Integrity)?.to_string(),
+        "initial_cash":amount(&result["account_equity_timeline"][0]["snapshot"]["cash"])?,
+        "final_cash":amount(&result["final_account"]["cash"])?,
+        "initial_equity":amount(&account["initial_equity"])?,
+        "final_equity":amount(&account["final_equity"])?,
+        "net_pnl":amount(&account["net_pnl"])?,
+        "maximum_drawdown":amount(&account["maximum_drawdown"])?,
+        "fees":{(currency):amount(&account["fees"])?},
+    }))
 }

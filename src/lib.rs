@@ -21,6 +21,7 @@ compile_error!(
 pub mod admission;
 pub mod factor_build;
 pub mod factor_confirmation;
+pub mod http;
 mod integration;
 pub mod market_source;
 mod memory;

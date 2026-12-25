@@ -55,9 +55,9 @@ def check_cargo_artifact_discovery():
     targets = [dict(kind=[kind], name=name, test=True, src_path=str(checks.ROOT / src))
                for kind, name, src in (("lib", "onlyalpha", "src/lib.rs"), ("bin", "OnlyAlpha", "src/main.rs"))]
     targets.extend(dict(kind=["test"], name=name, test=True, src_path=str(checks.ROOT / "tests/support" / name / "main.rs"))
-                   for name in ("cli", "preflight", "storage"))
+                   for name in ("cli", "preflight", "storage", "api"))
     package = dict(name="onlyalpha", id="root", manifest_path=str(checks.ROOT / "Cargo.toml"))
-    for items in (targets, targets[:-1], targets + [dict(targets[-1], name="unassigned")]):
+    for items in (targets, targets[:-1], targets[:-2] + targets[-1:], targets + [dict(targets[-1], name="unassigned")]):
         metadata = dict(packages=[dict(package, targets=items)], workspace_members=["root"])
         if items is targets:
             checks.verify_backend_targets(metadata)

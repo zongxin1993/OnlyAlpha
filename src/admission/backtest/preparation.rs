@@ -459,7 +459,7 @@ impl AdmissionService {
             "read_backtest_preparation" => {
                 exact_fields(body, &["preparation_command_id", "input"])?;
                 let mut session = AuthoritySession::connect(&self.settings).await?;
-                session
+                let result = session
                     .control_snapshot(async |a| {
                         let row = read_backtest_preparation_by_id(
                             a.sql(),
@@ -492,9 +492,17 @@ impl AdmissionService {
                             .await?
                             .ok_or(Error::MissingEvidence)?;
                         }
-                        Ok(response(&row))
+                        Ok::<_, Error>(response(&row))
                     })
-                    .await
+                    .await?;
+                if subject.requires_source_check() {
+                    session
+                        .observe(async |a| {
+                            check_backtest_source_access(a, subject, &input["source"]).await
+                        })
+                        .await?;
+                }
+                Ok(result)
             }
             "admit_backtest" => {
                 exact_fields(

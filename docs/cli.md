@@ -10,9 +10,25 @@
 - `OnlyAlpha backtest --run-id <ID>`
 - `OnlyAlpha backtest --lookup-submission-id <ID>`
 
-目前可验证参数与退出行为。正式服务接入前，合法调用报告服务尚未接入，并返回退出码 1。参数错误返回退出码 2。
+启动客户端前设置 `ONLYALPHA_API_URL` 为就绪事件返回地址对应的回环 HTTP 源，例如 `http://127.0.0.1:49152`，不含路径。通过受保护的进程环境设置 `ONLYALPHA_API_TOKEN` 为部署方单独分发的 Bearer 凭据。客户端不使用代理，不跟随重定向，不自动重发。ID 使用小写规范 UUID v4。
+
+1. 通过 `POST /v1/backtests/preparations` 提交手工策略修订、已记录行情、发行清单和预留的 `command_id`。以同一完整意图调用 `/v1/backtests/preparations/advance`，用 `/v1/backtests/preparations/lookup` 只读查回。准备到达 `READY` 后仍须显式确认。
+2. 确认文件是单个 UTF-8 JSON 对象，只含 `market`、`preparation_command_id` 和 `preparation_fingerprint`。前者固定为 `BINANCE_SPOT`，其余取自准备结果。`--submission-id` 使用准备时预留的创建命令 ID。收到回执后最多等待五分钟查询同一 Run 的正式统计。
+3. 回执丢失时用原 `--lookup-submission-id` 查询。原命令锁被占用时返回 `UNRESOLVED`，可确证未受理时返回带观察时刻的 `NOT_ACCEPTED`。已受理时只读查询原 Run。有 Run ID 也可直接用 `--run-id`。这两条查询都不会提交、确认或取消任务。
+
+仅在正式发布通过复核时返回 0 并向标准输出写入单行统计 JSON。未发布、超时、认证失败或结果不确定时返回 1，标准错误保留查询线索。参数或请求文件格式错误返回 2。用户放弃等待不会取消已提交的工作。
 
 当前仓库保留 Rust [Runtime 库接口](../crates/runtime/README.md)与用于离线开发的 [BTCUSDT 回测示例](../examples/backtest/README.md)。产品服务和接口状态见[产品传输契约](architecture/product-transport-contracts.md)，开发和验证入口见[工程指南](../AGENTS.md)。
+
+## 本机 HTTP 与契约导出
+
+`OnlyAlpha serve --http` 在与管道模式相同的存储、控制写权和已授权 Runtime Generation 下启动。两种入口互斥。HTTP 模式只使用部署方的以下设置进行认证。须读取并持续消费部署管道中的就绪与运行事件。发送停机信号后宿主停止接受新任务并排空在途工作。
+
+- `ONLYALPHA_HTTP_LISTEN` 是规范回环 IP 和端口，默认 `127.0.0.1:0`。宿主直接绑定一次，从 `serve_ready.http_address` 取得实际地址。不得向其他网络转发该明文服务。
+- `ONLYALPHA_HTTP_GRANTS` 是 1 至 32 项、不超过 64 KiB 的 JSON 数组。每项包含 `subject`、`access` 和唯一的 `token_sha256`。使用独立高熵随机令牌，建议 32 个随机字节的无填充 Base64URL，服务端只配置原令牌文本的 SHA-256 小写十六进制摘要。禁止提交令牌或运行配置。
+- `observe` 允许只读查证，`operate` 额外允许正式写操作。每项可给出 `research_sources` 数组，逐个列出允许的研究行情修订指纹，缺省为空。同一主体的多份凭据分别核对。原业务仍须核对资源归属、策略和现货行情授权。轮换和撤销部署凭据需替换配置并重启宿主。
+
+`OnlyAlpha openapi` 不需数据库或凭据，向标准输出导出 [HTTP v1 契约](../contracts/http/openapi.json)。按 [ADR 0103](adr/0103-public-api-contract-governance.md) 在文件外计算指纹。
 
 ## 常驻宿主与批处理
 
@@ -34,4 +50,4 @@
 | 查证与取消 | `observe_run` 使用 `kind` 和原创建命令 `command_id`。相应的 `cancel_research` 或 `cancel_backtest` 只接受原 `command_id`。取消意图须继续查证到终态 |
 | 状态与正文 | `read_run` 使用 `kind` 和 `run_id`，按修订及当前 Attempt 共同识别变化。`read_member` 还必须指定 `publication_fingerprint` 和 `key`，成功返回原描述符与正文字符串。两种任务的成员见[发布契约](postgresql-job-publication.md) |
 
-常驻入口同时处理最多 8 个普通应用请求，另为[回测准备取消](manual-backtest-strategy-validation.md)保留 1 个请求位置。准备取消与其他普通写请求共用一个写调度位置。已受理 Run 的取消由监督循环处理。研究输入最多同时准备两份，正式报告仅一份在途，额度覆盖编码和交付。容量不足时不截断结果。网络服务及浏览器接入按[第四阶段计划](superpowers/plans/2026-12-25-backend-stage-4-service.md)另行实施。
+常驻入口同时处理最多 8 个普通应用请求，另为[回测准备取消](manual-backtest-strategy-validation.md)保留 1 个请求位置。准备取消与其他普通写请求共用一个写调度位置。已受理 Run 的取消由监督循环处理。研究输入最多同时准备两份，正式报告仅一份在途，额度覆盖编码和交付。容量不足时不截断结果。浏览器接入按[第四阶段计划](superpowers/plans/2026-12-25-backend-stage-4-service.md)另行实施。

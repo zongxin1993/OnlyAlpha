@@ -60,7 +60,7 @@ pub struct AdmissionOperator {
     settings: PostgresSettings,
     root: PathBuf,
     write_ready: Result<(), AdmissionError>,
-    service: AdmissionService,
+    service: Arc<AdmissionService>,
     factors: FactorConfirmationService,
 }
 
@@ -78,6 +78,14 @@ impl AdmissionOperator {
         subject: AuthenticatedSubject,
         writer: Arc<ControlWriter>,
     ) -> Result<Self, AdmissionError> {
+        Self::with_service(subject, Arc::new(AdmissionService::from_env_with_writer(writer)?))
+    }
+
+    pub(super) fn with_service(
+        subject: AuthenticatedSubject,
+        service: Arc<AdmissionService>,
+    ) -> Result<Self, AdmissionError> {
+        let writer = service.writer.clone();
         let root = env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT")
             .map(PathBuf::from)
             .filter(|root| root.is_absolute())
@@ -91,7 +99,7 @@ impl AdmissionOperator {
             settings,
             root,
             write_ready,
-            service: AdmissionService::from_env_with_writer(writer.clone())?,
+            service,
             factors: FactorConfirmationService::from_env_with_writer(writer)
                 .map_err(|_| AdmissionError::Unavailable)?,
         })
