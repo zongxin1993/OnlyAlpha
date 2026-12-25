@@ -11,7 +11,7 @@
 | `BTCUSDT-1m-2024-01.zip` | `40b78258091a468f8756843f207f5913eafc1d6e756c40a78711320d93fa5e75` |
 | `BTCUSDT-1m-2024-01.csv` | `acdcd5dee054732c93d60094c4be319447661dd5cc341fd206a6d9f87eb48c21` |
 
-将 Binance [BTCUSDT exchangeInfo 响应](https://data-api.binance.vision/api/v3/exchangeInfo?symbols=%5B%22BTCUSDT%22%5D) 原样保存到仓库外，记录成功收到响应的 UTC 时刻。规则快照按这个采集时刻绑定，作为 `MODEL_NEXT_OPEN` 历史模拟的假设。历史时点的规则与场所是否会接受订单需要独立证据。
+整日样本使用[工程内冻结的单标的响应](../../test-data/crypto-backtest/binance-2026-12-01/spot/exchangeInfo.json)及其[采集时标](../../docs/audits/spot_next_open_2026_12_01_linux_rules.md#官方样本)。另行采集时，将 Binance [BTCUSDT exchangeInfo 响应](https://data-api.binance.vision/api/v3/exchangeInfo?symbols=%5B%22BTCUSDT%22%5D) 原样单独保存，记录成功收到响应的 UTC 时刻。规则快照按采集时刻绑定，作为 `MODEL_NEXT_OPEN` 历史模拟的假设。历史时点的规则与场所是否会接受订单需要独立证据。
 
 ## 执行
 
@@ -45,7 +45,12 @@ cargo run --locked -p onlyalpha-backtest-example -- /path/to/BTCUSDT-1m-2024-01.
 
 [spot_day](benches/spot_day.rs) 使用 2026-12-01 UTC 的 BTCUSDT 官方现货日包。按[测试规范](../../docs/testing.md#功能测试与专项验证)准备 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR`，其 `spot/` 下须有 `official-zip.body`、`official-checksum.body` 和 `original.csv`。三个原件均须匹配[当日清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)。将 `ONLYALPHA_BACKTEST_RULES` 和 `ONLYALPHA_BACKTEST_MARKET_WASM` 分别指向与已核实 V3 清单一致的只读 `exchangeInfo` 原件和现货组件。基准独立核对原件摘要、固定采集时刻对应的规则指纹、安装声明和资源预算。只提供这三项输入，不传数据库配置、签发目录或密钥。
 
+在仓库根目录按[组件复现](../../docs/audits/spot_next_open_2026_12_01_linux_rules.md#组件复现)准备执行件。Cargo 从示例包目录运行基准，启动前按仓库位置解析输入路径。
+
 ```bash
+ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR="$PWD/test-data/crypto-backtest/binance-2026-12-01" \
+ONLYALPHA_BACKTEST_RULES="$PWD/test-data/crypto-backtest/binance-2026-12-01/spot/exchangeInfo.json" \
+ONLYALPHA_BACKTEST_MARKET_WASM="$PWD/target/spot/spot-probe.wasm" \
 cargo bench --locked --offline -p onlyalpha-backtest-example --bench spot_day
 ```
 

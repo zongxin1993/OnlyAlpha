@@ -321,6 +321,8 @@ fn supervise(
                 .as_str()
                 .ok_or(Failure::Handshake)?;
             if purpose == Purpose::Validation {
+                // 该握手在阻塞线程中，等待短暂的本宿主工作绑定，不能把正常追加判成错误映像。
+                let _binding = crate::runtime_generation::WORK_BINDING.blocking_read();
                 drop(proof.hold().map_err(|_| Failure::Handshake)?);
             }
             let finish_dispatch = gate.begin().ok_or(Failure::Process)?;

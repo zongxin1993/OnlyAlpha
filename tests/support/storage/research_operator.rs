@@ -22,6 +22,8 @@ pub(super) struct Operator {
     output: BufReader<Receiver>,
     next: u64,
     finished: bool,
+    idle: bool,
+    resident: bool,
 }
 
 impl Operator {
@@ -51,6 +53,18 @@ impl Operator {
         .expect("响应背压阻塞了验证监督或关闭");
         self.finished = true;
         assert_eq!(status.code(), Some(1));
+        if self.resident {
+            let stderr = Receiver::from_owned_fd(self.child.stderr.take().unwrap().into()).unwrap();
+            let mut reason = Vec::new();
+            timeout(WAIT, stderr.take(1024).read_to_end(&mut reason))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                reason == "Worker 诊断或控制答复交付未确认，请按原身份查证。\n".as_bytes(),
+                "宿主未报告预期的交付失败"
+            );
+        }
         assert!(self.output.buffer().is_empty());
         assert_eq!(
             rustix::io::ioctl_fionread(self.output.get_ref()).unwrap(),
@@ -64,8 +78,136 @@ impl Operator {
     }
 
     pub(super) fn spawn(process: &mut Command, subject: &str) -> Self {
+        Self::start(process.args(["research", "operator"]), subject, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn serve(binary: &Path, subject: &str, writable: bool) -> Self {
+        Self::serve_command(&mut Command::new(binary), subject, writable).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn serve_command(
+        process: &mut Command,
+        subject: &str,
+        writable: bool,
+    ) -> Self {
+        process.arg("serve").env(
+            "ONLYALPHA_SERVE_ACCESS",
+            if writable { "operate" } else { "observe" },
+        );
+        let mut host = Self::start(process, subject, true);
+        let ready = host.read_frame().await;
+        assert_eq!(ready["event"], "serve_ready", "{ready:?}");
+        assert_eq!(
+            ready["generation"],
+            super::required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION")
+        );
+        host.wait_idle().await;
+        host
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn wait_idle(&mut self) {
+        if !std::mem::take(&mut self.idle) {
+            let status = self.read_frame().await;
+            assert_eq!(status["event"], "idle", "{status:?}");
+        }
+    }
+
+    /// 与 Worker 接管用例相同，只持有原管道的空写端。释放文件即可恢复，包括断言失败时。
+    #[cfg(target_os = "linux")]
+    pub(super) async fn hold_research_eof(&mut self) -> (std::fs::File, std::os::fd::OwnedFd) {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        use std::{
+            fs,
+            io::ErrorKind,
+            os::unix::fs::{MetadataExt, OpenOptionsExt},
+            time::Duration,
+        };
+        let parent = self.pid();
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        let pid = timeout(WAIT, async {
+            loop {
+                poll.tick().await;
+                assert!(self.child.try_wait().unwrap().is_none(), "常驻宿主提前退出");
+                // 计算进程由阻塞线程创建，须查每个线程的直接子进程。
+                let mut children = Vec::new();
+                for task in fs::read_dir(format!("/proc/{parent}/task")).unwrap() {
+                    match fs::read_to_string(task.unwrap().path().join("children")) {
+                        Ok(ids) => children
+                            .extend(ids.split_whitespace().map(|s| s.parse::<u32>().unwrap())),
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => panic!("无法读取宿主的子进程 {e}"),
+                    }
+                }
+                if let [pid] = children.as_slice()
+                    && fs::read(format!("/proc/{pid}/cmdline")).unwrap()
+                        == b"onlyalpha-research-compute\0"
+                {
+                    break *pid;
+                }
+                assert!(children.len() <= 1, "原作业应当独占计算进程");
+            }
+        })
+        .await
+        .expect("未发现原宿主的研究计算进程");
+        let child = pidfd_open(
+            Pid::from_raw(pid.try_into().unwrap()).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(format!("/proc/{pid}/cmdline")).unwrap(),
+            b"onlyalpha-research-compute\0"
+        );
+        let executable = |pid| {
+            let file = fs::metadata(format!("/proc/{pid}/exe")).unwrap();
+            (file.dev(), file.ino())
+        };
+        assert_eq!(executable(pid), executable(parent));
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(
+            status
+                .lines()
+                .any(|line| line == format!("PPid:\t{parent}"))
+        );
+        let stdin = format!("/proc/{pid}/fd/0");
+        let pipe = fs::read_link(&stdin).unwrap();
+        for fd in [0, 1] {
+            assert_ne!(
+                pipe,
+                fs::read_link(format!("/proc/{parent}/fd/{fd}")).unwrap()
+            );
+        }
+        let parent_holds = || {
+            fs::read_dir(format!("/proc/{parent}/fd"))
+                .unwrap()
+                .any(|entry| match fs::read_link(entry.unwrap().path()) {
+                    Ok(target) => target == pipe,
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(e) => panic!("无法核对原派发管道 {e}"),
+                })
+        };
+        let eof = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&stdin)
+            .unwrap();
+        assert!(parent_holds(), "原派发写端已关闭");
+        timeout(Duration::from_secs(30 + 1 + 5), async {
+            while parent_holds() || rustix::io::ioctl_fionread(&eof).unwrap() != 0 {
+                poll.tick().await;
+            }
+        })
+        .await
+        .expect("原宿主未在控制时隙内派发研究输入");
+        assert_eq!(fs::read_link(&stdin).unwrap(), pipe);
+        (eof, child)
+    }
+
+    fn start(process: &mut Command, subject: &str, resident: bool) -> Self {
         let mut child = process
-            .args(["research", "operator"])
             .env("ONLYALPHA_OPERATOR_SUBJECT_ID", subject)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -81,6 +223,8 @@ impl Operator {
             output: BufReader::new(output),
             next: 0,
             finished: false,
+            idle: false,
+            resident,
         }
     }
 
@@ -100,15 +244,24 @@ impl Operator {
         id
     }
 
-    pub(super) async fn receive(&mut self) -> (String, Result<Value, Value>) {
+    async fn read_frame(&mut self) -> Value {
         let mut frame = Vec::new();
         let mut bounded = (&mut self.output).take(FRAME_LIMIT as u64 + 1);
-        timeout(WAIT, bounded.read_until(b'\n', &mut frame))
+        let limit = if self.resident { WAIT * 3 } else { WAIT };
+        timeout(limit, bounded.read_until(b'\n', &mut frame))
             .await
             .expect("等待正式 Backend 响应超时")
             .expect("无法读取正式 Backend 响应");
         assert_eq!(frame.pop(), Some(b'\n'), "正式 Backend 响应帧不完整");
-        let response = parse_record(&frame, FRAME_LIMIT).expect("正式 Backend 响应格式无效");
+        parse_record(&frame, FRAME_LIMIT).expect("正式 Backend 响应格式无效")
+    }
+
+    pub(super) async fn receive(&mut self) -> (String, Result<Value, Value>) {
+        let mut response = self.read_frame().await;
+        if self.resident && response["event"] == "idle" {
+            self.idle = true;
+            response = self.read_frame().await;
+        }
         let id = response["request_id"].as_str().expect("正式响应缺请求标识");
         let result = match (response.get("result"), response.get("error")) {
             (Some(result), None) => Ok(result.clone()),
@@ -138,8 +291,12 @@ impl Operator {
         result
     }
 
-    pub(super) async fn close(mut self) {
+    pub(super) fn finish_input(&mut self) {
         self.input.take();
+    }
+
+    pub(super) async fn close(mut self) {
+        self.finish_input();
         let extra = timeout(WAIT, self.output.read_u8())
             .await
             .expect("关闭正式 Backend operator 超时");

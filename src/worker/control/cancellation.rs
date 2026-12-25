@@ -9,6 +9,10 @@ pub(super) struct Cancellation {
 }
 
 impl Cancellation {
+    pub(super) fn request_id(&self) -> &str {
+        &self.request
+    }
+
     pub(super) fn new(request: String, command: CommandId, kind: RunCommandKind) -> Self {
         Self {
             request,

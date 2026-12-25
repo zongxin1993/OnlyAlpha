@@ -124,18 +124,33 @@ impl From<crate::storage::StorageError> for SourceProofError {
     }
 }
 
-/// Rebuilds exact bar membership and coverage after verifying all physical tables.
-pub(crate) async fn verify_source_revision(
+/// 短事务只复核封存目录。物理行已由独立读者按同一份分段证明逐行核验。
+pub(crate) async fn recheck_sealed_source(
     tx: &AuthorityTransaction<'_, '_>,
-    clickhouse: &ClickHouseSettings,
     revision_fingerprint: &str,
     expected_scope: &Value,
-) -> Result<VerifiedDatasetSource, SourceProofError> {
-    read_catalog(
-        load_catalog(tx, revision_fingerprint, expected_scope).await?,
-        clickhouse,
-    )
-    .await
+    evidence: &Value,
+    segments: &Value,
+) -> Result<(), SourceProofError> {
+    let cut = load_catalog(tx, revision_fingerprint, expected_scope).await?;
+    let catalog = cut.catalog;
+    if catalog.revision != evidence["revision"]
+        || catalog.manifest != evidence["manifest"]
+        || catalog.seal != evidence["seal"]
+        || !catalog
+            .segments
+            .iter()
+            .map(|s| &s.record)
+            .eq(array(segments)?)
+        || !catalog
+            .segments
+            .iter()
+            .map(|s| &s.proof)
+            .eq(array(&evidence["physical_proofs"])?)
+    {
+        return Err(SourceProofError::Mismatch);
+    }
+    Ok(())
 }
 
 async fn read_catalog(

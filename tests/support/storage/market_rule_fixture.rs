@@ -6,7 +6,7 @@ const DAY_NS: i64 = 1_796_083_200_000_000_000;
 const MINUTE_NS: i64 = 60_000_000_000;
 const SUBWINDOW_START: i64 = DAY_NS + (15 * 60 + 53) * MINUTE_NS;
 const SUBWINDOW_END: i64 = DAY_NS + (16 * 60 + 5) * MINUTE_NS;
-const SNAPSHOT: &str = "b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918";
+const SNAPSHOT: &str = "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8";
 
 // Start with the ZIP/member pins in test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json.
 // Read the verified CSV in order. Spot normalizes each decimal before constructing OnlyPrice
@@ -103,15 +103,15 @@ pub(super) fn assert_execution_market(release: &Value) {
     );
     assert_eq!(installation["plugin_id"], "onlyalpha-market-crypto");
     assert_eq!(installation["plugin_version"], "0.11.1");
-    assert_eq!(market["artifact_size"], 2_283_029);
+    assert_eq!(market["artifact_size"], 2_282_960);
     assert_eq!(
         installation["artifact_sha256"],
-        "067bf772fd22afeb76aecdbcb74eb608c42ec2c023410a52fcc0d4bfa57df959"
+        "1305fe41c9aa95247ed89537ab8720729787c8e0a013dc96c42dcd3e49a6d395"
     );
-    assert_eq!(history["artifact_size"], 1_191_238);
+    assert_eq!(history["artifact_size"], 1_191_289);
     assert_eq!(
         history["artifact_sha256"],
-        "888d6790c8a86820876ec6f9fa066076c20225d181ba696fe06978f9c300027f"
+        "1e3644bd105669bf8c7d2f8fa25182eec04258ab75990c37d5bdc9610bd37acb"
     );
     assert_eq!(installation["plugin_id"], history["plugin_id"]);
     assert_eq!(installation["plugin_version"], history["plugin_version"]);
@@ -169,15 +169,15 @@ pub(super) fn assert_execution_market(release: &Value) {
     assert_eq!(sha, sha256(&bytes));
     let document = parse_record(&bytes, 128 * 1024).unwrap();
     assert_eq!(document["symbols"].as_array().unwrap().len(), 1);
-    assert_eq!(document["serverTime"], 1_798_086_105_888_i64);
-    assert_eq!(market["captured_at_ns"], 1_798_086_105_888_000_000_i64);
+    assert_eq!(document["serverTime"], 1_798_166_718_887_i64);
+    assert_eq!(market["captured_at_ns"], 1_798_166_718_887_000_000_i64);
     assert_eq!(
         market["symbol_sha256"],
-        "da7316ce4d5aaa3d318bba4df04421c294c5a08551906ee4d222f3656f4a833f"
+        "f0c29a4e317fe5ad719f8d445bd6df37966f7a63a456ae7d096543a9e1f619db"
     );
     assert_eq!(
         market["rules_fingerprint"],
-        "52ea030a911bdf1e4cdbeb81e2e6f62e350e984a32ab9a97d65fb0a6e7905cfc"
+        "1a0b9e917b0f71d46a9f385a8d551a9b785561c2ddb612deec2d8b7b8d4512d0"
     );
     let symbol = &document["symbols"][0];
     assert_eq!(market["symbol_sha256"], digest(symbol));

@@ -4,6 +4,7 @@ use std::{fs::File, io::Write, path::Path};
 
 use onlyalpha_domain::time::OnlyUtcDateTime;
 use onlyalpha_json::Value;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{
     Candidate, DatasetError as Error, DatasetWindow, LIMIT, MaterializedDataset, Result, columnar,
@@ -25,7 +26,32 @@ pub(crate) struct DatasetStore {
     root: ProtectedDirectory,
 }
 
+// 同一宿主的准备和重开共享一个 Dataset 根目录。只协调本地文件访问，
+// 跨进程锁仍为非阻塞。字段按声明顺序释放，先关闭文件再唤醒本地等待者。
+static DATASET_ACCESS: RwLock<()> = RwLock::const_new(());
+
+struct DatasetLock<G> {
+    file: File,
+    _access: G,
+}
+
 impl DatasetStore {
+    async fn write_lock(&self) -> Result<DatasetLock<RwLockWriteGuard<'static, ()>>> {
+        let access = DATASET_ACCESS.write().await;
+        Ok(DatasetLock {
+            file: self.root.lock_file(LOCK, true, true)?,
+            _access: access,
+        })
+    }
+
+    async fn read_lock(&self) -> Result<DatasetLock<RwLockReadGuard<'static, ()>>> {
+        let access = DATASET_ACCESS.read().await;
+        Ok(DatasetLock {
+            file: self.root.lock_file(LOCK, false, false)?,
+            _access: access,
+        })
+    }
+
     /// The deployment owner provisions the Dataset directory once. Opening a
     /// root never initializes missing semantic storage.
     pub(crate) fn open(root: &Path) -> Result<Self> {
@@ -42,7 +68,7 @@ impl DatasetStore {
         Ok(Self { root })
     }
 
-    pub(crate) fn materialize(
+    pub(crate) async fn materialize(
         &self,
         window: DatasetWindow,
         source: &VerifiedDatasetSource,
@@ -53,7 +79,7 @@ impl DatasetStore {
             .map_err(|_| Error::Invalid)?;
         let candidate = Candidate::from_source(window, source)?;
         let id = candidate.materialization_id()?;
-        let lock = self.root.lock_file(LOCK, true, true)?;
+        let lock = self.write_lock().await?;
         let snapshot_prefix = prefix(&self.root, &candidate.snapshot, true)?;
         if !snapshot_prefix.exists(&candidate.snapshot)? {
             write_snapshot(&snapshot_prefix, &candidate, created_at, &id)?;
@@ -75,7 +101,7 @@ impl DatasetStore {
             publish(&lineage_prefix, &stage, &name, &id)?;
         }
         let lineage = read_lineage(&lineage_prefix, &name, &candidate, &id)?;
-        self.root.verify_file(LOCK, &lock)?;
+        self.root.verify_file(LOCK, &lock.file)?;
         Ok(MaterializedDataset {
             manifest,
             lineage,
@@ -89,7 +115,7 @@ impl DatasetStore {
 
     /// Open the original lineage only. The Source owner re-proves the exact
     /// retained Revision independently before passing it to Dataset storage.
-    pub(crate) fn load_exact(
+    pub(crate) async fn load_exact(
         &self,
         id: &str,
         window: DatasetWindow,
@@ -100,7 +126,7 @@ impl DatasetStore {
         if candidate.materialization_id()? != id {
             return Err(Error::SourceMismatch);
         }
-        let lock = self.root.lock_file(LOCK, false, false)?;
+        let lock = self.read_lock().await?;
         let materializations = self.root.open_dir("materializations")?;
         let lineage_prefix = prefix(&materializations, requested, false)?;
         let lineage = read_lineage(
@@ -113,7 +139,7 @@ impl DatasetStore {
             prefix(&self.root, &candidate.snapshot, false).map_err(missing_link)?;
         let (manifest, bars) =
             read_snapshot(&snapshot_prefix, &candidate, id).map_err(missing_link)?;
-        self.root.verify_file(LOCK, &lock)?;
+        self.root.verify_file(LOCK, &lock.file)?;
         Ok(MaterializedDataset {
             manifest,
             lineage,
@@ -308,4 +334,45 @@ fn check_file(
     }
     parent.verify_file(name, file)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::DirBuilderExt,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    #[tokio::test]
+    async fn local_reopen_waits_for_publication_but_foreign_file_lock_stays_busy() {
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(stage_name().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let open = || DatasetStore {
+            root: ProtectedDirectory::open_root(&path).unwrap(),
+        };
+        let publisher = open();
+        let worker = open();
+        let writing = publisher.write_lock().await.unwrap();
+        let mut reading = pin!(worker.read_lock());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(reading.as_mut().poll(&mut context).is_pending());
+        drop(writing);
+        let first = reading.await.unwrap();
+        let second = worker.read_lock().await.unwrap();
+        let mut next = pin!(publisher.write_lock());
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        drop((first, second));
+        drop(next.await.unwrap());
+        let foreign = publisher.root.lock_file(LOCK, true, false).unwrap();
+        assert!(matches!(worker.read_lock().await, Err(Error::Busy)));
+        drop(foreign);
+        fs::remove_file(path.join(LOCK)).unwrap();
+        fs::remove_dir(path).unwrap();
+    }
 }

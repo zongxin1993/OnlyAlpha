@@ -43,6 +43,10 @@ const NAMESPACE_RECORD: &str = ".semantic-store.json";
 const LEDGER: &str = "generation-events.jsonl";
 const LIFECYCLE_LOCK: &str = ".generation-authority.lock";
 
+// 研究绑定在数据库事务外追加台账。仅协调本宿主的追加和执行权复核，
+// 不替代跨进程文件锁、数据库锁、身份复核和单个控制位置的截止时间。
+pub(crate) static WORK_BINDING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// 仅 Worker 启动需要在建立控制会话前核准本次程序。描述命令仍可供部署方独立核对。
 pub(crate) fn approved_worker() -> Result<Value> {
     require_business_view()?;
@@ -184,14 +188,7 @@ impl RuntimeInputHold {
             json!({
                 "schema_version": 2,
                 "contract": "ONLYALPHA_NATIVE_AUTHORING_GENERATION_V2",
-                "factor": {
-                    "factor_id": factor.factor_id(),
-                    "proposal_fingerprint": factor.proposal_fingerprint(),
-                    "confirmation_command_id": factor.confirmation_command_id().as_str(),
-                    "publication_command_id": factor.publication_command_id().as_str(),
-                    "revision_fingerprint": factor.revision_fingerprint(),
-                    "source_sha256": factor.source_sha256()
-                },
+                "factor": research_factor_record(factor),
                 "ready": {
                     "program_fingerprint": ready.program_fingerprint(),
                     "parameters_fingerprint": ready.parameters_fingerprint(),
@@ -216,6 +213,18 @@ impl RuntimeInputHold {
             record: proof,
         })
     }
+}
+
+/// 准备预约与最终 Authoring Generation 必须引用同一份已确认发布。
+pub(crate) fn research_factor_record(factor: &PublishedFactor) -> Value {
+    json!({
+        "factor_id": factor.factor_id(),
+        "proposal_fingerprint": factor.proposal_fingerprint(),
+        "confirmation_command_id": factor.confirmation_command_id().as_str(),
+        "publication_command_id": factor.publication_command_id().as_str(),
+        "revision_fingerprint": factor.revision_fingerprint(),
+        "source_sha256": factor.source_sha256()
+    })
 }
 
 pub(crate) struct AuthoringGeneration {
@@ -393,36 +402,58 @@ impl RuntimeGenerations {
         Ok(original.clone())
     }
 
-    /// Bind a reserved Run once. On reentry the original assignment wins even
-    /// after cutover, but a new root binding must use the active Generation.
+    fn check_assignment(
+        journal: &Journal,
+        kind: RunCommandKind,
+        owner: &AuthenticatedSubject,
+        id: &CommandId,
+        generation: &str,
+    ) -> Result<()> {
+        require_digest(generation)?;
+        diagnostic::work(owner.id(), kind, id.as_str())?;
+        if journal.history().binding(id.as_str()).is_some() {
+            journal
+                .history()
+                .verify_work_binding(kind, id.as_str(), owner.id(), generation)
+        } else if journal.history().active() == Some(generation) {
+            Ok(())
+        } else {
+            Err(Error::WorkBindingConflict)
+        }
+    }
+
+    pub(crate) fn prepare_binding(
+        &self,
+        kind: RunCommandKind,
+        owner: &AuthenticatedSubject,
+        id: &CommandId,
+        generation: &str,
+    ) -> Result<work::VerifiedImage> {
+        let loaded = LoadedRuntime::capture()?;
+        let journal = self.journal(false)?;
+        Self::check_assignment(&journal, kind, owner, id, generation)?;
+        if loaded.manifest["runtime_generation_fingerprint"] != generation {
+            return Err(Error::WrongImage);
+        }
+        loaded.require_execution(kind)?;
+        work::VerifiedImage::capture(&journal, loaded)
+    }
+
+    /// 每次在排它锁下重新核对当前代际和原工作。已绑定的任务可以沿用排空中的代际。
     pub(crate) fn bind_work(
         &self,
+        image: &work::VerifiedImage,
         kind: RunCommandKind,
         owner: &AuthenticatedSubject,
         work: &CommandId,
         generation: &str,
         at: OnlyUtcDateTime,
     ) -> Result<Value> {
-        require_digest(generation)?;
-        diagnostic::work(owner.id(),kind,work.as_str())?;
+        let _binding = WORK_BINDING.try_write().map_err(|_| Error::Busy)?;
         let mut journal = self.journal(true)?;
-        let binding = journal.history().binding(work.as_str());
-        if binding.is_some() {
-            journal
-                .history()
-                .verify_work_binding(kind, work.as_str(), owner.id(), generation)?;
-        } else if journal.history().active() != Some(generation) {
-            return Err(Error::WorkBindingConflict);
-        }
-        let loaded = LoadedRuntime::capture()?;
-        if loaded.manifest["runtime_generation_fingerprint"] != generation {
-            return Err(Error::WrongImage);
-        }
-        verify_installed(&journal, &loaded)?;
-        if kind == RunCommandKind::Backtest {
-            loaded.require_execution(kind)?;
-        }
-        if let Some(original) = binding {
+        Self::check_assignment(&journal, kind, owner, work, generation)?;
+        image.check_binding(journal.directory(), kind, generation)?;
+        if let Some(original) = journal.history().binding(work.as_str()) {
             journal.verify()?;
             return Ok(original.clone());
         }
@@ -442,6 +473,7 @@ impl RuntimeGenerations {
         at: OnlyUtcDateTime,
     ) -> Result<Value> {
         require_digest(generation)?;
+        let _binding = WORK_BINDING.try_write().map_err(|_| Error::Busy)?;
         let mut journal = self.journal(true)?;
         if let Some(prior) =
             journal

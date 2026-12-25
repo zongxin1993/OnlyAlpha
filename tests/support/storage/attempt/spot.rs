@@ -16,8 +16,8 @@ use std::{fs::OpenOptions, io::Write};
 use tokio::{io::AsyncWriteExt, time::timeout};
 
 const JOB: &str = "BACKTEST";
-const DAY_TRACE: &str = "5afc9e97115b5b62fc7aed0c2f725f0086393da0617da8debf00d54f3650d5f1";
-const WINDOW_TRACE: &str = "4cefe6db1a47f623c1ed8c0ebb2363928e1671acb8259450d4efa36731c0b5b3";
+const DAY_TRACE: &str = "bf004332aef2a63cf9086acc1a4c581c6e88d703ba4e008030abc160cba9b6a7";
+const WINDOW_TRACE: &str = "afbe1b6d5611f0549f3ef8017b7cdc3ac5530be9fd297160494f6558b54be107";
 const DIAGNOSTIC: u64 = 65_536;
 
 fn completion_error(maximum: u64) -> Value {
@@ -494,7 +494,52 @@ pub(super) async fn replay() {
     )
     .await;
     queue.unpublished_job(JOB, &receipt).await;
+    observe_cancelled(&mut queue, &receipt, &child.attempt).await;
     queue.close().await;
+}
+
+async fn observe_cancelled(queue: &mut Queue, receipt: &Value, attempt: &str) {
+    let run = receipt["run_id"].as_str().unwrap();
+    let status = json!({"kind":JOB, "run_id":run});
+    let member = json!({
+        "kind":JOB, "run_id":run, "publication_fingerprint":"0".repeat(64), "key":"close_curve",
+    });
+    // 只有队列全部终结且原写会话退出后，才可启动下一宿主。核对本例及历史作业的回执和尝试。
+    queue.writer(0).await;
+    let before = Queue::history(&queue.client, &[]).await;
+    let row = &before[&(JOB.to_owned(), run.to_owned())];
+    assert_eq!(row.0, "CANCELLED");
+    assert_eq!(row.1, 5);
+    assert_eq!(row.3, receipt["command_id"].as_str().unwrap());
+    let binary = super::binary("A");
+    let mut owner = super::Operator::serve(&binary, "onlyalpha-storage-operator", false).await;
+    assert_eq!(
+        owner.call("read_run", &status).await.unwrap(),
+        json!({
+            "kind":JOB, "run_id":run, "revision":5, "state":"CANCELLED",
+            "cancel_requested":true, "terminal":true, "attempt_id":attempt,
+            "attempt_number":3, "attempt_state":"EXPIRED", "publication_fingerprint":null,
+        })
+    );
+    assert_eq!(
+        owner.call("read_member", &member).await.unwrap_err(),
+        json!({"code":"MISSING_EVIDENCE"})
+    );
+    owner.close().await;
+    queue.writer(0).await;
+    assert_eq!(Queue::history(&queue.client, &[]).await, before);
+
+    let mut other = super::Operator::serve(&binary, "unrelated-operator", false).await;
+    for (op, body) in [("read_run", &status), ("read_member", &member)] {
+        assert_eq!(
+            other.call(op, body).await.unwrap_err(),
+            json!({"code":"DENIED"})
+        );
+    }
+    other.close().await;
+    queue.writer(0).await;
+    assert_eq!(Queue::history(&queue.client, &[]).await, before);
+    queue.unpublished_job(JOB, receipt).await;
 }
 
 pub(super) async fn cancel_active() {

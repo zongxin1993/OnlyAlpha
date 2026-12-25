@@ -71,44 +71,61 @@ pub(in crate::storage::postgres) async fn finish(
     Ok((row.try_get(0)?, identity.revision))
 }
 
-pub(in crate::storage::postgres) struct Winner {
+#[derive(PartialEq, Eq)]
+pub(in crate::storage::postgres) struct AttemptIdentity {
     pub attempt: CommandId,
     pub worker: String,
     pub number: i32,
     pub fence: i64,
 }
 
-impl Winner {
-    pub(in crate::storage::postgres) async fn verify(
+impl AttemptIdentity {
+    pub(in crate::storage::postgres) async fn verify_winner(
         &self,
         tx: &Transaction<'_>,
         kind: RunCommandKind,
         run: &CommandId,
     ) -> Result<()> {
-        let rows = tx
-            .query(&renewal::attempt_select(kind), &[&run.as_str()])
-            .await?;
-        if rows.len() as i32 != self.number || rows.is_empty() {
+        let Some((latest, state)) = latest_attempt(tx, kind, run, "COMPLETED").await? else {
             return Err(Error::Mismatch);
-        }
-        let mut previous = None;
-        for row in &rows {
-            let record = attempt_record(row)?;
-            if !record.valid(kind, "COMPLETED", self.number, previous.as_ref()) {
-                return Err(Error::Mismatch);
-            }
-            if record.number == self.number
-                && (record.state != "SUCCEEDED"
-                    || record.fence != self.fence
-                    || row.try_get::<_, &str>(0)? != self.attempt.as_str()
-                    || row.try_get::<_, &str>(1)? != self.worker)
-            {
-                return Err(Error::Mismatch);
-            }
-            previous = Some(record);
+        };
+        if state != "SUCCEEDED" || &latest != self {
+            return Err(Error::Mismatch);
         }
         Ok(())
     }
+}
+
+/// 最多三次合法尝试，多取一行以发现超额历史。查到最近一次尝试不代表它已获胜。
+pub(in crate::storage::postgres) async fn latest_attempt(
+    tx: &Transaction<'_>,
+    kind: RunCommandKind,
+    run: &CommandId,
+    state: &str,
+) -> Result<Option<(AttemptIdentity, String)>> {
+    let rows = tx
+        .query(&renewal::attempt_select(kind), &[&run.as_str()])
+        .await?;
+    let mut previous = None;
+    for row in &rows {
+        let record = attempt_record(row)?;
+        if !record.valid(kind, state, rows.len() as i32, previous.as_ref()) {
+            return Err(Error::Mismatch);
+        }
+        previous = Some(record);
+    }
+    let (Some(row), Some(record)) = (rows.last(), previous) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        AttemptIdentity {
+            attempt: CommandId::parse(row.try_get(0)?).map_err(|_| Error::Mismatch)?,
+            worker: row.try_get(1)?,
+            number: record.number,
+            fence: record.fence,
+        },
+        record.state.to_owned(),
+    )))
 }
 
 pub(in crate::storage::postgres) async fn inspect(

@@ -9,11 +9,30 @@ use std::process::ExitCode;
 pub(crate) fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref() == Some(OsStr::new("serve")) {
+        return match (args.next().as_deref(), args.next()) {
+            (Some(arg), None) if arg == OsStr::new("--help") => {
+                println!("用法: OnlyAlpha serve\n常驻宿主管理研究和现货回测。仅接受部署端认证的专用管道。关闭输入后停止受理和认领，等待已接管作业收尾。");
+                ExitCode::SUCCESS
+            }
+            (None, None) => match onlyalpha::worker::serve() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            },
+            _ => {
+                eprintln!("服务参数无效。使用 serve --help 查看用法。");
+                ExitCode::from(2)
+            }
+        };
+    }
     if first.as_deref() == Some(OsStr::new("worker")) {
         return match (args.next().as_deref(), args.next()) {
             (Some(arg), None) if arg == OsStr::new("--help") => {
                 println!(
-                    "用法: OnlyAlpha worker\n单写宿主按批认领已冻结的研究和现货回测作业。候选通过核验后尚未发布。SIGTERM 或 SIGINT 停止新认领，等待已认领作业收尾。\n仅部署方认证的专用输入输出管道可提交 cancel_research 或 cancel_backtest，正文只接受原 command_id。"
+                    "用法: OnlyAlpha worker\n单写宿主按批认领已冻结的研究和现货回测作业。仅核验候选时尚未发布，正式结果须经原子提交。SIGTERM 或 SIGINT 停止新认领，等待已认领作业收尾。\n仅部署方认证的专用输入输出管道可提交 cancel_research 或 cancel_backtest，正文只接受原 command_id。"
                 );
                 ExitCode::SUCCESS
             }
@@ -74,6 +93,7 @@ fn print_help() {
            market-source --help  显示数据源配置、历史查询与录制读取用法\n\
            runtime-generation --help  显示本机部署操作用法\n\
            backtest --help  显示回测命令用法\n\
+           serve --help  显示常驻宿主用法\n\
            worker --help  显示有限作业执行命令用法"
     );
 }

@@ -81,11 +81,17 @@ pub(super) struct Queue {
     baseline: History,
 }
 
+const LEASE_TERM: Duration = Duration::from_secs(120);
+// 宿主单调时钟与 PostgreSQL 的 clock_timestamp() 可有偏差。整轮只给一次
+// 复查预算，任何一次查询仍受 WAIT 和本轮固定截止双重限制。
+const LEASE_OBSERVATION_LIMIT: Duration = LEASE_TERM.saturating_add(WAIT);
+
 // 数据库返回的剩余时间只用于安排下一次观察。等待期间原 Attempt 必须保持不变。
 fn lease_wait(
     previous: Option<(&str, i64)>,
     attempt: &str,
     remaining_us: i64,
+    elapsed: Duration,
 ) -> Result<Option<Duration>, &'static str> {
     if let Some((original, last_us)) = previous {
         if attempt != original {
@@ -95,8 +101,11 @@ fn lease_wait(
             return Err("数据库租约时钟未向前推进");
         }
     }
-    if remaining_us > 120_000_000 {
+    if remaining_us > LEASE_TERM.as_micros() as i64 {
         return Err("剩余时间超过原租期");
+    }
+    if elapsed >= LEASE_OBSERVATION_LIMIT {
+        return Err("原租约观察超时");
     }
     Ok((remaining_us > 0).then(|| Duration::from_micros(remaining_us as u64)))
 }
@@ -612,16 +621,19 @@ impl Queue {
             table_for(kind)
         );
         let mut previous: Option<(String, i64)> = None;
-        let limit = tokio::time::Instant::now() + Duration::from_secs(120);
+        let start = tokio::time::Instant::now();
+        let limit = start + LEASE_OBSERVATION_LIMIT;
         loop {
-            let row = timeout(WAIT, self.client.query_one(&sql, &[&id]))
+            let query_limit = (tokio::time::Instant::now() + WAIT).min(limit);
+            let row = tokio::time::timeout_at(query_limit, self.client.query_one(&sql, &[&id]))
                 .await
                 .expect("读取原租约超时")
                 .expect("无法确认唯一的 ACTIVE 租约");
             let attempt = row.get::<_, String>(0);
             let micros = row.get::<_, i64>(1);
             let prior = previous.as_ref().map(|(body, time)| (body.as_str(), *time));
-            let Some(delay) = lease_wait(prior, &attempt, micros)
+            let now = tokio::time::Instant::now();
+            let Some(delay) = lease_wait(prior, &attempt, micros, now - start)
                 .unwrap_or_else(|reason| panic!("{reason}，剩余 {micros} 微秒"))
             else {
                 return;
@@ -630,8 +642,6 @@ impl Queue {
                 return;
             }
             let delay = delay - lead;
-            let now = tokio::time::Instant::now();
-            assert!(now < limit, "原租期内未观察到到期，剩余 {micros} 微秒");
             previous = Some((attempt, micros));
             tokio::time::sleep_until((now + delay).min(limit)).await;
         }
@@ -711,6 +721,7 @@ pub(super) async fn cancel(fixture: &ResearchFixture, receipt: &Value) {
 }
 
 include!("../../issue/test_attempt_research_history.rs");
+include!("../../issue/test_serve_research.rs");
 
 include!("../../issue/test_attempt_research_cancel.rs");
 

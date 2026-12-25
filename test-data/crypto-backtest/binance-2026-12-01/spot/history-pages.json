@@ -1,0 +1,22 @@
+[
+  {
+    "host": "data-api.binance.vision",
+    "path": "/api/v3/exchangeInfo",
+    "port": 443,
+    "query": "showPermissionSets=false&symbols=%5B%22BTCUSDT%22%5D",
+    "received_at_ns": 1798167822529784000,
+    "role": "exchange_info",
+    "route": "exchange-info",
+    "status": 200
+  },
+  {
+    "host": "data-api.binance.vision",
+    "path": "/api/v3/klines",
+    "port": 443,
+    "query": "symbol=BTCUSDT&startTime=1796083200000&endTime=1796083319999&limit=20&interval=1m",
+    "received_at_ns": 1798167823015592000,
+    "role": "klines",
+    "route": "klines",
+    "status": 200
+  }
+]
