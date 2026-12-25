@@ -120,7 +120,7 @@ fn assert_backtest_unavailable(args: &[&str], identity: &str) {
     assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
     assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
     let error = String::from_utf8(output.stderr).expect("回测状态诊断使用 UTF-8");
-    assert!(error.contains("回测服务尚未接入"), "{args:?}: {error:?}");
+    assert!(error.contains("UNCONFIGURED"), "{args:?}: {error:?}");
     assert!(error.contains(identity), "{args:?}: {error:?}");
 }
 

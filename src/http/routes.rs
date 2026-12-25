@@ -1,0 +1,419 @@
+use super::{
+    dto::*,
+    service::{Access, Transport},
+    *,
+};
+use axum::{
+    Extension, Router,
+    extract::{Path, Request, State, rejection::PathRejection},
+    http::Method,
+    middleware::Next,
+};
+use std::{collections::BTreeMap, time::Duration};
+use utoipa::openapi::{
+    OpenApi,
+    security::{Http, HttpAuthScheme, SecurityScheme},
+};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+type Reply = Result<Payload, Fault>;
+type Params = Result<Path<BTreeMap<String, String>>, PathRejection>;
+
+// 认证在读取正文之前完成。拒绝重复凭据、URL 参数、编码层和隐式 HEAD。
+pub(super) async fn authenticate(
+    State(transport): State<Transport>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, Fault> {
+    let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
+    let raw = headers
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| token(s))
+        .ok_or(Fault::UNAUTHORIZED)?;
+    if headers.next().is_some() {
+        return Err(Fault::UNAUTHORIZED);
+    }
+    let grant = transport.authorize(raw)?;
+    if req.uri().query().is_some() {
+        return Err(Fault::INVALID);
+    }
+    if req.headers().contains_key(header::CONTENT_ENCODING) {
+        return Err(Fault::MEDIA);
+    }
+    if req.method() != Method::GET && req.method() != Method::POST {
+        return Err(Fault(405, "METHOD_NOT_ALLOWED"));
+    }
+    req.extensions_mut().insert(grant);
+    Ok(next.run(req).await)
+}
+
+async fn raw(request: Request, limit: usize) -> Result<Bytes, Fault> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        axum::body::to_bytes(request.into_body(), limit),
+    )
+    .await
+    .map_err(|_| Fault(408, "REQUEST_TIMEOUT"))?
+    .map_err(|_| {
+        if limit == 0 {
+            Fault::INVALID
+        } else {
+            Fault::LARGE
+        }
+    })
+}
+async fn command<T: Input>(
+    transport: Transport,
+    grant: Access,
+    req: Request,
+    op: &'static str,
+) -> Reply {
+    grant.check(op)?;
+    let mut types = req.headers().get_all(header::CONTENT_TYPE).iter();
+    let media = types
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .ok_or(Fault::MEDIA)?;
+    if types.next().is_some()
+        || ![
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/json;charset=utf-8",
+        ]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(media))
+    {
+        return Err(Fault::MEDIA);
+    }
+    let _permit = transport.read_slot()?;
+    let bytes = raw(req, MAX_INPUT).await?;
+    let record = tokio::task::spawn_blocking(move || {
+        let _permit = _permit;
+        let v = parse_record(&bytes, MAX_INPUT).map_err(|_| Fault::INVALID)?;
+        if v.get("market")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v != "BINANCE_SPOT")
+        {
+            return Err(Fault::UNSUPPORTED);
+        }
+        decode::<T>(&v)?.record()
+    })
+    .await
+    .map_err(|_| Fault::UNAVAILABLE)??;
+    transport.invoke(grant, op, record).await
+}
+async fn query(
+    transport: Transport,
+    grant: Access,
+    req: Request,
+    params: Params,
+    kind: &str,
+    op: &'static str,
+) -> Reply {
+    let _permit = transport.read_slot()?;
+    raw(req, 0).await?;
+    drop(_permit);
+    let Path(fields) = params.map_err(|_| Fault::INVALID)?;
+    let mut body = if kind.is_empty() {
+        json!({})
+    } else {
+        json!({"kind":kind})
+    };
+    for (name, raw) in fields {
+        let key = match name.as_str() {
+            "command_id" | "run_id" | "preparation_command_id" => {
+                validate_id(&raw)?;
+                name.as_str()
+            }
+            "fingerprint" => {
+                validate_pin(&raw)?;
+                "publication_fingerprint"
+            }
+            "key"
+                if [
+                    "research_report",
+                    "statistics",
+                    "calculation_values",
+                    "causal_evidence",
+                ]
+                .contains(&raw.as_str()) =>
+            {
+                "key"
+            }
+            _ => return Err(Fault::INVALID),
+        };
+        body[key] = Value::String(raw);
+    }
+    transport.invoke(grant, op, body).await
+}
+
+// 由 Utoipa 读取，运行时由 Fault 映射同一组错误。
+#[allow(dead_code)]
+#[derive(utoipa::IntoResponses)]
+enum Errors {
+    #[response(status = 400, description = "Invalid request or non-empty GET body")]
+    Invalid(Failure),
+    #[response(status = 401, description = "Missing or invalid Bearer credential")]
+    Unauthorized(Failure),
+    #[response(
+        status = 403,
+        description = "Access denied or ownership not established"
+    )]
+    Denied(Failure),
+    #[response(status = 408, description = "Body read timed out")]
+    Timeout(Failure),
+    #[response(
+        status = 409,
+        description = "Command conflict, damaged record or mismatched publication"
+    )]
+    Conflict(Failure),
+    #[response(status = 413, description = "Body exceeds 1 MiB")]
+    Large(Failure),
+    #[response(
+        status = 415,
+        description = "Expected uncompressed UTF-8 application/json"
+    )]
+    Media(Failure),
+    #[response(status = 422, description = "Capability unavailable for this request")]
+    Unsupported(Failure),
+    #[response(
+        status = 503,
+        description = "Unavailable or outcome unknown. Observe the original command."
+    )]
+    Unavailable(Failure),
+}
+
+macro_rules! post {
+    ($name:ident,$path:literal,$input:ident,$output:ident,$op:literal) => {
+        #[utoipa::path(post,path=$path,request_body=$input,
+                            responses((status=200,body=$output),Errors),security(("bearer"=[])))]
+        async fn $name(
+            State(t): State<Transport>,
+            Extension(a): Extension<Access>,
+            r: Request,
+        ) -> Reply {
+            command::<$input>(t, a, r, $op).await
+        }
+    };
+}
+macro_rules! get {
+    ($name:ident,$path:literal,$output:ident,$op:literal,$kind:literal,$($param:literal),+)=>{
+        #[utoipa::path(get,path=$path, params($(($param=String,Path)),+),
+            responses((status=200,body=$output),Errors),security(("bearer"=[])))]
+        async fn $name(State(t):State<Transport>,Extension(a):Extension<Access>,p:Params,r:Request)->Reply{
+            query(t,a,r,p,$kind,$op).await
+        }
+    }
+}
+
+post!(
+    validate_factor,
+    "/v1/factors/validate",
+    Factor,
+    Certificate,
+    "observe_factor_ready"
+);
+post!(
+    prepare_research,
+    "/v1/research/preparations",
+    Research,
+    ResearchPrepared,
+    "prepare_research"
+);
+get!(
+    research_preparation,
+    "/v1/research/preparations/{preparation_command_id}",
+    ResearchPreparation,
+    "observe_research_preparation",
+    "",
+    "preparation_command_id"
+);
+post!(
+    issue_novelty,
+    "/v1/research/novelty",
+    Research,
+    Novelty,
+    "issue_research_novelty"
+);
+post!(
+    observe_novelty,
+    "/v1/research/novelty/lookup",
+    Research,
+    Novelty,
+    "observe_research_novelty"
+);
+post!(
+    admit_research,
+    "/v1/research",
+    Research,
+    Receipt,
+    "admit_research"
+);
+post!(
+    cancel_research,
+    "/v1/research/cancellations",
+    Cancel,
+    Cancelled,
+    "cancel_research"
+);
+get!(
+    research_receipt,
+    "/v1/research/submissions/{command_id}",
+    Observation,
+    "observe_run",
+    "RESEARCH",
+    "command_id"
+);
+get!(
+    research_run,
+    "/v1/research/{run_id}",
+    Run,
+    "read_run",
+    "RESEARCH",
+    "run_id"
+);
+get!(
+    research_member,
+    "/v1/research/{run_id}/publications/{fingerprint}/{key}",
+    Report,
+    "read_member",
+    "RESEARCH",
+    "run_id",
+    "fingerprint",
+    "key"
+);
+post!(
+    prepare_backtest,
+    "/v1/backtests/preparations",
+    Manual,
+    Preparation,
+    "prepare_backtest"
+);
+post!(
+    advance_backtest,
+    "/v1/backtests/preparations/advance",
+    Manual,
+    Preparation,
+    "advance_backtest_preparation"
+);
+post!(
+    read_preparation,
+    "/v1/backtests/preparations/lookup",
+    Manual,
+    Preparation,
+    "read_backtest_preparation"
+);
+post!(
+    cancel_preparation,
+    "/v1/backtests/preparations/cancellations",
+    CancelPreparation,
+    Preparation,
+    "cancel_backtest_preparation"
+);
+post!(
+    admit_backtest,
+    "/v1/backtests",
+    Confirmation,
+    Receipt,
+    "admit_backtest"
+);
+post!(
+    cancel_backtest,
+    "/v1/backtests/cancellations",
+    Cancel,
+    Cancelled,
+    "cancel_backtest"
+);
+get!(
+    backtest_receipt,
+    "/v1/backtests/submissions/{command_id}",
+    Observation,
+    "observe_run",
+    "BACKTEST",
+    "command_id"
+);
+get!(
+    backtest_run,
+    "/v1/backtests/{run_id}",
+    Run,
+    "read_run",
+    "BACKTEST",
+    "run_id"
+);
+get!(
+    statistics,
+    "/v1/backtests/{run_id}/publications/{fingerprint}/statistics",
+    Statistics,
+    "read_statistics",
+    "BACKTEST",
+    "run_id",
+    "fingerprint"
+);
+
+pub(super) fn router() -> (Router<Transport>, OpenApi) {
+    let (router, mut spec) = OpenApiRouter::new()
+        .routes(routes!(validate_factor))
+        .routes(routes!(prepare_research))
+        .routes(routes!(research_preparation))
+        .routes(routes!(issue_novelty))
+        .routes(routes!(observe_novelty))
+        .routes(routes!(admit_research))
+        .routes(routes!(cancel_research))
+        .routes(routes!(research_receipt))
+        .routes(routes!(research_run))
+        .routes(routes!(research_member))
+        .routes(routes!(prepare_backtest))
+        .routes(routes!(advance_backtest))
+        .routes(routes!(read_preparation))
+        .routes(routes!(cancel_preparation))
+        .routes(routes!(admit_backtest))
+        .routes(routes!(cancel_backtest))
+        .routes(routes!(backtest_receipt))
+        .routes(routes!(backtest_run))
+        .routes(routes!(statistics))
+        .split_for_parts();
+    // IntoResponses 引用错误体，显式注册共享 DTO 使每个引用均能在文档内解析。
+    spec.components
+        .get_or_insert_with(Default::default)
+        .schemas
+        .insert(
+            "Failure".into(),
+            <Failure as utoipa::PartialSchema>::schema(),
+        );
+    spec.info = utoipa::openapi::Info::new("OnlyAlpha", "1.0.0");
+    // 对外记录总是给出完整字段，Option 表示显式 null。枚举每个分支同样拒绝多余字段。
+    use utoipa::openapi::{
+        RefOr::T,
+        schema::{AdditionalProperties, Schema},
+    };
+    for schema in spec.components.as_mut().unwrap().schemas.values_mut() {
+        match schema {
+            T(Schema::Object(object)) if !object.properties.is_empty() => {
+                object.required = object.properties.keys().cloned().collect();
+            }
+            T(Schema::OneOf(choice)) => {
+                for variant in &mut choice.items {
+                    if let T(Schema::Object(object)) = variant {
+                        object.additional_properties =
+                            Some(Box::new(AdditionalProperties::FreeForm(false)));
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    spec.components
+        .get_or_insert_with(Default::default)
+        .add_security_scheme(
+            "bearer",
+            SecurityScheme::Http(Http::new(HttpAuthScheme::Bearer)),
+        );
+    (
+        router
+            .fallback(|| async { Fault(404, "NOT_FOUND") })
+            .method_not_allowed_fallback(|| async { Fault(405, "METHOD_NOT_ALLOWED") }),
+        spec,
+    )
+}

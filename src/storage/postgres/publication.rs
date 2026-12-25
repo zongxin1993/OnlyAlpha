@@ -27,6 +27,7 @@ use readback::Scope;
 mod tests;
 
 pub(crate) struct Published {
+    pub(crate) statistics: Option<Value>,
     pub(crate) members: Vec<Member>,
     pub(crate) fingerprint: String,
     pub(crate) binding: Value,

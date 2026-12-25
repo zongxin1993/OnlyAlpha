@@ -1,0 +1,387 @@
+//! 回测客户端。写入只发送一次。得到原 Run 后只读轮询固定身份。
+use super::{dto::*, *};
+use reqwest::{Client, header::CONTENT_TYPE};
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{env, fs::File, io::Read, path::Path, time::Duration};
+use tokio::time::Instant;
+
+pub enum Request<'a> {
+    Confirm(&'a Path, &'a str),
+    Lookup(&'a str),
+    Run(&'a str),
+}
+
+pub struct Diagnostic {
+    pub status: String,
+    pub run_id: Option<String>,
+    pub usage: bool,
+}
+impl Diagnostic {
+    fn error(status: &str) -> Self {
+        Self {
+            status: status.into(),
+            run_id: None,
+            usage: false,
+        }
+    }
+    fn usage() -> Self {
+        Self {
+            usage: true,
+            ..Self::error("INVALID")
+        }
+    }
+}
+
+struct Session {
+    client: Client,
+    base: String,
+    bearer: String,
+}
+
+impl Session {
+    fn open() -> Result<Self, Diagnostic> {
+        let config = || Diagnostic::error("UNCONFIGURED");
+        let base = env::var("ONLYALPHA_API_URL").map_err(|_| config())?;
+        let address = base
+            .strip_prefix("http://")
+            .and_then(local)
+            .filter(|v| v.port() != 0)
+            .ok_or_else(config)?;
+        let bearer = env::var("ONLYALPHA_API_TOKEN")
+            .ok()
+            .filter(|s| token(s))
+            .ok_or_else(config)?;
+        let client = Self::transport(Duration::from_secs(120)).map_err(|_| config())?;
+        Ok(Self {
+            client,
+            base: format!("http://{address}/v1/backtests"),
+            bearer,
+        })
+    }
+
+    fn transport(timeout: Duration) -> Result<Client, reqwest::Error> {
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(timeout)
+            .build()
+    }
+
+    async fn exchange<T: DeserializeOwned + serde::Serialize>(
+        &self,
+        path: &str,
+        input: Option<Vec<u8>>,
+    ) -> Result<T, Diagnostic> {
+        let uncertain = if input.is_some() {
+            "OUTCOME_UNKNOWN"
+        } else {
+            "UNAVAILABLE"
+        };
+        let failed = || Diagnostic::error(uncertain);
+        let url = format!("{}{path}", self.base);
+        let req = match input {
+            Some(raw) => self
+                .client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .body(raw),
+            None => self.client.get(url),
+        };
+        let mut response = req
+            .bearer_auth(&self.bearer)
+            .send()
+            .await
+            .map_err(|_| failed())?;
+        let status = response.status();
+        if response.headers().get_all(CONTENT_TYPE).iter().count() != 1
+            || response
+                .headers()
+                .get(CONTENT_TYPE)
+                .is_none_or(|v| v != "application/json")
+            || response
+                .content_length()
+                .is_some_and(|n| n > MAX_INPUT as u64)
+        {
+            return Err(failed());
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
+            if chunk.len() > MAX_INPUT - raw.len() {
+                return Err(failed());
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let v = parse_record(&raw, MAX_INPUT).map_err(|_| failed())?;
+        if status != StatusCode::OK {
+            let e = decode::<Failure>(&v).map_err(|_| failed())?;
+            // 不回显服务器的任意文本、URL 或认证信息。
+            return Err(match (status.as_u16(), e.code.as_str()) {
+                (400, "INVALID")
+                | (401, "UNAUTHENTICATED")
+                | (403, "DENIED")
+                | (409, "CONFLICT" | "MISMATCH" | "INTEGRITY" | "MISSING_EVIDENCE")
+                | (413, "INPUT_TOO_LARGE")
+                | (415, "UNSUPPORTED_MEDIA_TYPE")
+                | (422, "CAPABILITY_NOT_READY")
+                | (503, "UNAVAILABLE" | "OUTCOME_UNKNOWN" | "BUDGET_EXCEEDED") => {
+                    Diagnostic::error(&e.code)
+                }
+                _ => failed(),
+            });
+        }
+        decode(&v).map_err(|_| failed())
+    }
+
+    async fn resolve(
+        &self,
+        call: Request<'_>,
+    ) -> Result<(String, Option<String>, bool), Diagnostic> {
+        let (receipt, id, wait) = match call {
+            Request::Run(run) => return Ok((run.to_owned(), None, false)),
+            Request::Lookup(id) => {
+                let observation: Observation =
+                    self.exchange(&format!("/submissions/{id}"), None).await?;
+                match observation {
+                    Observation::Accepted { receipt } => (receipt, id, false),
+                    Observation::NotAccepted {
+                        observed_at_unix_ms: at,
+                    } => {
+                        let ms = at
+                            .parse::<u64>()
+                            .map_err(|_| Diagnostic::error("UNAVAILABLE"))?;
+                        return Err(Diagnostic::error(&format!(
+                            "NOT_ACCEPTED observed_at_unix_ms={ms}"
+                        )));
+                    }
+                    Observation::Unresolved => return Err(Diagnostic::error("UNRESOLVED")),
+                }
+            }
+            Request::Confirm(file, id) => {
+                let raw = confirmation(file, id)?;
+                (self.exchange("", Some(raw)).await?, id, true)
+            }
+        };
+        if receipt.command_id != id
+            || CommandId::parse(id)
+                .ok()
+                .as_ref()
+                .map(crate::storage::backtest_run_id)
+                .as_deref()
+                != Some(&receipt.run_id)
+            || validate_pin(&receipt.specification_fingerprint).is_err()
+        {
+            return Err(Diagnostic::error(if wait {
+                "OUTCOME_UNKNOWN"
+            } else {
+                "MISMATCH"
+            }));
+        }
+        Ok((
+            receipt.run_id,
+            Some(receipt.specification_fingerprint),
+            wait,
+        ))
+    }
+    async fn result(
+        &self,
+        id: &str,
+        spec: Option<&str>,
+        wait: bool,
+    ) -> Result<Vec<u8>, Diagnostic> {
+        let mismatch = || Diagnostic::error("MISMATCH");
+        loop {
+            let status: Run = self.exchange(&format!("/{id}"), None).await?;
+            if status.run_id != id
+                || status.kind != "BACKTEST"
+                || status.revision.parse::<u64>().is_err()
+            {
+                return Err(mismatch());
+            }
+            match status.state.as_str() {
+                "COMPLETED"
+                    if status.terminal
+                        && !status.cancel_requested
+                        && status.attempt_state.as_deref() == Some("SUCCEEDED")
+                        && status
+                            .attempt_number
+                            .as_deref()
+                            .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0)) =>
+                {
+                    let pin = status
+                        .publication_fingerprint
+                        .ok_or_else(|| Diagnostic::error("MISSING_EVIDENCE"))?;
+                    validate_pin(&pin).map_err(|_| mismatch())?;
+                    let result: Statistics = self
+                        .exchange(&format!("/{id}/publications/{pin}/statistics"), None)
+                        .await?;
+                    if result.run_id != id
+                        || result.publication_fingerprint != pin
+                        || Some(&result.attempt_id) != status.attempt_id.as_ref()
+                        || spec.is_some_and(|s| s != result.specification_fingerprint)
+                        || !valid(&result)
+                    {
+                        return Err(mismatch());
+                    }
+                    return encode_record(&json!(result), MAX_INPUT).map_err(|_| mismatch());
+                }
+                "FAILED" | "CANCELLED" if status.terminal => {
+                    return Err(Diagnostic::error(&status.state));
+                }
+                "QUEUED" | "RUNNING" | "CANCEL_REQUESTED"
+                    if status.cancel_requested == (status.state == "CANCEL_REQUESTED")
+                        && !status.terminal
+                        && status.publication_fingerprint.is_none() =>
+                {
+                    if !wait {
+                        return Err(Diagnostic::error(&status.state));
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                _ => return Err(mismatch()),
+            }
+        }
+    }
+}
+
+fn valid(s: &Statistics) -> bool {
+    let fixed = |s: &str| {
+        let Some((whole, fraction)) = s.strip_prefix('-').unwrap_or(s).split_once('.') else {
+            return false;
+        };
+        !whole.is_empty()
+            && (whole == "0" || !whole.starts_with('0'))
+            && fraction.len() == 8
+            && whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+    };
+    let window = match (
+        s.start_ns.parse::<i64>(),
+        s.end_ns.parse::<i64>(),
+        s.bar_count.parse::<i64>(),
+    ) {
+        (Ok(start), Ok(end), Ok(count)) if count > 0 && end > start => end
+            .checked_sub(start)
+            .is_some_and(|width| Some(width) == count.checked_mul(60_000_000_000)),
+        _ => false,
+    };
+    s.schema_version == 1
+        && s.currency == "USDT"
+        && s.instrument_id == "BTCUSDT.BINANCE"
+        && validate_id(&s.attempt_id).is_ok()
+        && window
+        && s.trade_count.parse::<u64>().is_ok()
+        && s.funding == "NOT_APPLICABLE"
+        && s.margin == "NOT_APPLICABLE"
+        && [
+            &s.specification_fingerprint,
+            &s.strategy_revision_fingerprint,
+            &s.market_data_revision_fingerprint,
+            &s.release_manifest_fingerprint,
+        ]
+        .into_iter()
+        .all(|k| validate_pin(k).is_ok())
+        && s.fees.len() == 1
+        && s.fees.get(&s.currency).is_some_and(|v| fixed(v))
+        && [
+            &s.initial_cash,
+            &s.final_cash,
+            &s.initial_equity,
+            &s.final_equity,
+            &s.net_pnl,
+            &s.maximum_drawdown,
+        ]
+        .into_iter()
+        .all(|v| fixed(v))
+}
+
+fn confirmation(path: &Path, id: &str) -> Result<Vec<u8>, Diagnostic> {
+    let file = File::open(path).map_err(|_| Diagnostic::usage())?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_INPUT as u64)
+    {
+        return Err(Diagnostic::usage());
+    }
+    let mut raw = Vec::new();
+    file.take((MAX_INPUT + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| Diagnostic::usage())?;
+    let mut body = parse_record(&raw, MAX_INPUT).map_err(|_| Diagnostic::usage())?;
+    if !body.is_object() || body.get("command_id").is_some() {
+        return Err(Diagnostic::usage());
+    }
+    if body
+        .get("market")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "BINANCE_SPOT")
+    {
+        return Err(Diagnostic::error("CAPABILITY_NOT_READY"));
+    }
+    body["command_id"] = id.into();
+    Confirmation::deserialize(&body)
+        .map_err(|_| Diagnostic::usage())?
+        .record()
+        .map_err(|_| Diagnostic::usage())?;
+    encode_record(&body, MAX_INPUT).map_err(|_| Diagnostic::usage())
+}
+
+/// 只返回正式发布。提交超时只能凭原身份重查。
+pub async fn backtest(call: Request<'_>) -> Result<Vec<u8>, Diagnostic> {
+    let id = match &call {
+        Request::Confirm(_, id) | Request::Lookup(id) | Request::Run(id) => id,
+    };
+    validate_id(id).map_err(|_| Diagnostic::usage())?;
+    let session = Session::open()?;
+    let (run_id, spec, wait) = session.resolve(call).await?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    tokio::time::timeout_at(deadline, session.result(&run_id, spec.as_deref(), wait))
+        .await
+        .unwrap_or_else(|_| Err(Diagnostic::error("TIMEOUT")))
+        .map_err(|e| Diagnostic {
+            run_id: Some(run_id),
+            ..e
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+    #[tokio::test]
+    async fn submission_timeout_keeps_the_original_outcome_unknown() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Session {
+            base: format!("http://{}/v1/backtests", socket.local_addr().unwrap()),
+            client: Session::transport(Duration::from_secs(1)).unwrap(),
+            bearer: "protocol-submission-timeout-credential".into(),
+        };
+        let body=br#"{"market":"BINANCE_SPOT","preparation_command_id":"ba486383-cf32-4c33-9829-37c78a03317a","command_id":"039535b5-110e-4d23-ad3c-7593c202f21c","preparation_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        let waiting = async {
+            let (mut peer, _) = socket.accept().await.unwrap();
+            let mut raw = Vec::new();
+            while !raw.ends_with(body) {
+                assert!(raw.len() < 8192);
+                raw.push(peer.read_u8().await.unwrap());
+            }
+            assert!(raw.starts_with(b"POST /v1/backtests HTTP/1.1\r\n"));
+            // 对端保持首个请求不答复，直到客户端自行超时关闭。
+            let mut extra = [0];
+            assert_eq!(peer.read(&mut extra).await.unwrap(), 0);
+        };
+        let (result, ()) = timeout(Duration::from_secs(6), async {
+            tokio::join!(client.exchange::<Receipt>("", Some(body.to_vec())), waiting)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result,Err(Diagnostic{status,..}) if status=="OUTCOME_UNKNOWN"));
+        assert!(
+            timeout(Duration::from_millis(100), socket.accept())
+                .await
+                .is_err()
+        );
+    }
+}

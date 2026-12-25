@@ -44,7 +44,7 @@ pub(crate) fn member_schema(role: &str) -> Result<String, AdmissionError> {
 /// The Rust host is responsible for authenticating the caller before creating
 /// this value. Request bodies must not be used to construct it.
 #[derive(Clone)]
-pub struct AuthenticatedSubject(String);
+pub struct AuthenticatedSubject(String, Option<Arc<std::collections::BTreeSet<String>>>);
 
 impl AuthenticatedSubject {
     pub fn from_authenticated_identity(identity: &str) -> Result<Self, AdmissionError> {
@@ -55,7 +55,26 @@ impl AuthenticatedSubject {
         {
             return Err(AdmissionError::Invalid);
         }
-        Ok(Self(identity.to_owned()))
+        Ok(Self(identity.to_owned(), None))
+    }
+
+    // 管道延用既有业务授权。HTTP 凭据另有限定的研究行情修订集合，空集拒绝全部。
+    pub(crate) fn with_research_sources(
+        mut self,
+        pins: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.1 = Some(Arc::new(pins));
+        self
+    }
+
+    pub(crate) fn allows_research(&self, revision: Option<&str>) -> bool {
+        self.1
+            .as_ref()
+            .is_none_or(|set| revision.is_some_and(|pin| set.contains(pin)))
+    }
+
+    pub(crate) fn requires_source_check(&self) -> bool {
+        self.1.is_some()
     }
 
     pub(crate) fn id(&self) -> &str {

@@ -11,6 +11,7 @@ pub(super) struct Scope<'a> {
 }
 
 struct Header {
+    sample: Option<Value>,
     binding: Value,
     binding_id: String,
     winner: AttemptIdentity,
@@ -39,10 +40,12 @@ impl Captured {
         retained: T,
     ) -> Result<(Published, T)> {
         tokio::task::spawn_blocking(move || {
-            self.head
+            let statistics = self
+                .head
                 .verify_members(&self.run, &self.members, &self.digests)?;
             Ok((
                 Published {
+                    statistics,
                     binding: self.head.binding,
                     members: self.members,
                     fingerprint: self.head.fingerprint,
@@ -220,12 +223,21 @@ impl Header {
         run: &CommandId,
         members: &[Member],
         digests: &[String],
-    ) -> Result<()> {
+    ) -> Result<Option<Value>> {
         let index = inventory(&self.binding_id, members)?;
         valid(index.digests == digests)?;
-        let ids = publication::verify(&self.binding, members).map_err(|_| Error::Integrity)?;
+        let (ids, mut statistics) = publication::verify_with_statistics(&self.binding, members)
+            .map_err(|_| Error::Integrity)?;
         let join = publication::join(members).map_err(|_| Error::Integrity)?;
-        valid(self.matches(&index, &ids) && self.matches_execution(run, &join)?)
+        valid(self.matches(&index, &ids) && self.matches_execution(run, &join)?)?;
+        match (&mut statistics, &self.sample) {
+            (Some(Value::Object(stats)), Some(Value::Object(sample))) => {
+                stats.extend(sample.clone())
+            }
+            (None, None) => {}
+            _ => return Err(Error::Integrity),
+        }
+        Ok(statistics)
     }
 
     fn matches(&self, index: &Inventory, ids: &References) -> bool {
@@ -339,7 +351,7 @@ impl<'a> Scope<'a> {
                 && row.try_get::<_, Option<bool>>("linked")? == Some(true),
         )?;
         let binding_id: String = row.try_get("binding_fingerprint")?;
-        let (binding, ids) = self.binding(&row, &binding_id)?;
+        let (binding, ids, sample) = self.binding(&row, &binding_id)?;
         let winner = AttemptIdentity {
             attempt: CommandId::parse(row.try_get("attempt_id")?).map_err(|_| Error::Integrity)?,
             worker: row.try_get("worker_id")?,
@@ -352,6 +364,7 @@ impl<'a> Scope<'a> {
             RunCommandKind::Backtest => None,
         };
         Ok(Header {
+            sample,
             binding,
             binding_id,
             winner,
@@ -362,7 +375,7 @@ impl<'a> Scope<'a> {
         })
     }
 
-    fn binding(&self, row: &Row, id: &str) -> Result<(Value, References)> {
+    fn binding(&self, row: &Row, id: &str) -> Result<(Value, References, Option<Value>)> {
         let body: &str = row.try_get("payload")?;
         let binding = checked(body, id, attempt::BINDING_LIMIT)?;
         let spec_id: &str = row.try_get("specification_fingerprint")?;
@@ -434,7 +447,21 @@ impl<'a> Scope<'a> {
                 backtest_references(&spec, row.try_get("evidence")?, row.try_get("determinism")?)?
             }
         };
-        Ok((binding, ids))
+        let sample = if self.kind == RunCommandKind::Backtest {
+            let source = &spec["source"];
+            Some(json!({
+                "specification_fingerprint":spec_id,
+                "strategy_revision_fingerprint":spec["strategy_revision"],
+                "market_data_revision_fingerprint":source["market_data_revision_fingerprint"],
+                "release_manifest_fingerprint":spec["release_manifest_fingerprint"],
+                "instrument_id":source["instrument_id"],
+                "start_ns":source["start_ns"].as_i64().ok_or(Error::Integrity)?.to_string(),
+                "end_ns":source["end_ns"].as_i64().ok_or(Error::Integrity)?.to_string()
+            }))
+        } else {
+            None
+        };
+        Ok((binding, ids, sample))
     }
 
     // query_opt 在返回单行前读到流尾并检查末尾错误，每次只传送一个成员。
@@ -508,6 +535,7 @@ mod tests {
             panic!("expected research");
         };
         Header {
+            sample: None,
             binding,
             binding_id: prepared.binding_fingerprint.clone(),
             winner: AttemptIdentity {

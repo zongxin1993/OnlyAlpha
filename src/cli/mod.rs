@@ -9,19 +9,52 @@ use std::process::ExitCode;
 pub(crate) fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref() == Some(OsStr::new("openapi")) {
+        if args.next().is_some() {
+            eprintln!("用法 OnlyAlpha openapi");
+            return ExitCode::from(2);
+        }
+        return match onlyalpha::http::openapi() {
+            Ok(spec) => {
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                if out
+                    .write_all(spec.as_bytes())
+                    .and_then(|_| out.flush())
+                    .is_ok()
+                {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if first.as_deref() == Some(OsStr::new("serve")) {
         return match (args.next().as_deref(), args.next()) {
             (Some(arg), None) if arg == OsStr::new("--help") => {
-                println!("用法: OnlyAlpha serve\n常驻宿主管理研究和现货回测。仅接受部署端认证的专用管道。关闭输入后停止受理和认领，等待已接管作业收尾。");
+                println!(
+                    "用法: OnlyAlpha serve [--http]\n默认使用部署方的专用管道。--http 启用本机回环和独立 Bearer 授权，监听地址随 serve_ready 返回。"
+                );
                 ExitCode::SUCCESS
             }
-            (None, None) => match onlyalpha::worker::serve() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(message) => {
-                    eprintln!("{message}");
-                    ExitCode::FAILURE
+            (arg, None) if arg.is_none() || arg == Some(OsStr::new("--http")) => {
+                match if arg.is_some() {
+                    onlyalpha::worker::serve_http()
+                } else {
+                    onlyalpha::worker::serve()
+                } {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(message) => {
+                        eprintln!("{message}");
+                        ExitCode::FAILURE
+                    }
                 }
-            },
+            }
             _ => {
                 eprintln!("服务参数无效。使用 serve --help 查看用法。");
                 ExitCode::from(2)
@@ -93,6 +126,7 @@ fn print_help() {
            market-source --help  显示数据源配置、历史查询与录制读取用法\n\
            runtime-generation --help  显示本机部署操作用法\n\
            backtest --help  显示回测命令用法\n\
+           openapi  导出 HTTP v1 OpenAPI 3.1 规范\n\
            serve --help  显示常驻宿主用法\n\
            worker --help  显示有限作业执行命令用法"
     );

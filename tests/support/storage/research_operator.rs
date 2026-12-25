@@ -82,6 +82,41 @@ impl Operator {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) async fn http(binary: &Path, grants: &Value) -> (Self, std::net::SocketAddr) {
+        let mut process = Command::new(binary);
+        process
+            .args(["serve", "--http"])
+            .env("ONLYALPHA_HTTP_GRANTS", grants.to_string())
+            .env("ONLYALPHA_HTTP_LISTEN", "127.0.0.1:0");
+        let mut host = Self::start(&mut process, "unused-pipe-actor", true);
+        let ready = host.read_frame().await;
+        assert_eq!(ready["event"], "serve_ready");
+        assert_eq!(
+            ready["generation"],
+            super::required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION")
+        );
+        let addr = ready["http_address"].as_str().unwrap().parse().unwrap();
+        host.wait_idle().await;
+        (host, addr)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn shutdown_http(mut self) {
+        use rustix::process::{Pid, Signal, kill_process};
+        kill_process(Pid::from_raw(self.child.id() as i32).unwrap(), Signal::TERM).unwrap();
+        timeout(WAIT, async {
+            while self.child.try_wait().unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let status = self.child.wait().unwrap();
+        self.finished = true;
+        assert!(status.success(), "HTTP 宿主排空失败 {status}");
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) async fn serve(binary: &Path, subject: &str, writable: bool) -> Self {
         Self::serve_command(&mut Command::new(binary), subject, writable).await
     }

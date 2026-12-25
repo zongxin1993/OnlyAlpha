@@ -197,6 +197,7 @@ EXIT = "supervision::storage_takeover_verifies_child_exit"
 BASE_ADMISSION = REQUIRED_STORAGE_ADMISSION_CASES - V2_ADMISSION - {RECHECK}
 UPGRADE_CASES = {MIGRATION, INSTALL}
 CURRENT_ADMISSION = REQUIRED_STORAGE_ADMISSION_CASES - UPGRADE_CASES
+HTTP_PUBLICATION = "attempt::http::storage_http_research_and_backtest"
 SOURCE_EXECUTION = "storage_backtest_executes_original_sources_consistently"
 ORIGINAL_SOURCES = ("query", "csv", "jsonl", "parquet", "recorded_a")
 ADMISSION_GROUPS = {
@@ -244,7 +245,7 @@ TAKEOVER_GROUPS = {
 TAKEOVER_GROUPS["process"] = TAKEOVER_GROUPS["control"] | TAKEOVER_GROUPS["supervision"]
 TAKEOVER_CASES = set.union(*TAKEOVER_GROUPS.values())
 STORAGE_CASES = REQUIRED_STORAGE_ADMISSION_CASES | WORKER_SCHEDULE_CASES | TAKEOVER_CASES | {
-    SOURCE_EXECUTION, LEASE_DEADLINE,
+    HTTP_PUBLICATION, SOURCE_EXECUTION, LEASE_DEADLINE,
 }
 RESEARCH = ("RESEARCH",)
 SCENARIOS = {
@@ -481,6 +482,8 @@ def admission_plan(selected, fresh):
         if not fresh:
             raise ValueError("首次安装必须使用全新 V1 配对空间")
         return [Case("linux", "admission", MIGRATION), Case("linux", "install", INSTALL)]
+    if names == {HTTP_PUBLICATION} and not fresh:
+        return [Case("linux", "admission", HTTP_PUBLICATION)]
     if names == {SOURCE_EXECUTION} and not fresh:
         return [Case("linux", "admission", SOURCE_EXECUTION)]
     if not names or not names <= CURRENT_ADMISSION:
@@ -1867,6 +1870,8 @@ def scenario_plan(name):
 
 
 def expected_receipts(name):
+    if name == HTTP_PUBLICATION:
+        return ("RESEARCH", "BACKTEST")
     if name in SINGLE_CASE_RECEIPTS:
         return SINGLE_CASE_RECEIPTS[name]
     scenarios = scenario_plan(name)
@@ -2448,7 +2453,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
             for filename, line, column in re.findall(
                     r"panicked at (tests/(?:support/storage/[a-zA-Z0-9_/]+|"
                     r"(?:support/storage/(?:control/\.\./)?\.\./\.\./)?"
-                    r"(?:issue|release)/test_[a-z0-9_]+)\.rs):([0-9]+):([0-9]+):", stdout):
+                    r"(?:issue|release|api)/test_[a-z0-9_]+)\.rs):([0-9]+):([0-9]+):", stdout):
                 # include! 可保留挂载文件到用例的相对路径，只披露已核实的源码位置。
                 path = ROOT / os.path.normpath(filename)
                 if path.is_file() and path.resolve() == path and (ROOT / filename).resolve() == path:
@@ -2464,6 +2469,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
         PRESSURE: {"pressure", "renewed", "worker_exit"}, EXIT: {"child_exit", "worker_exit"},
         "supervision::storage_takeover_fences_late_worker": {"late_worker"},
         SPOT: {"replay", "child_lifetime", "verified"},
+        HTTP_PUBLICATION: {"verify", "lock"},
         SOURCE_EXECUTION: {"verify", "lock", "child_lifetime", "claimed", "verified", "reaped"},
     }.get(case.name, set())
     if case.batch == "paired":
@@ -2615,7 +2621,7 @@ BACKEND_TESTS = ("cli", "preflight", "storage")
 def storage_inventory():
     from issue.selection import MEMORY_STOP
     return (REQUIRED_STORAGE_ADMISSION_CASES | TARGET_WORKER_CASES | TAKEOVER_DISCOVERY
-            | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, MEMORY_STOP, ROLE_INPUTS, ISSUER_SNAPSHOTS,
+            | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, HTTP_PUBLICATION, MEMORY_STOP, ROLE_INPUTS, ISSUER_SNAPSHOTS,
                COMMIT_RELAY, PUBLICATION_OBSERVATION}
             | {f"claim_schedule::{name}" for name in CLAIM_SCHEDULE})
 
@@ -2693,7 +2699,7 @@ def backend_artifacts(records, name, root, directory):
             or not re.fullmatch(rf"{re.escape(target)}-[a-f0-9]+", path.name)):
         raise ValueError("测试工件与当前源码或目标不符")
     binary = None
-    if name in ("storage", "cli"):
+    if name in ("storage", "cli", "api"):
         binaries = [r for r in records if r["target"]["kind"] == ["bin"] and r["target"].get("name") == "OnlyAlpha"]
         if (len(binaries) != 1 or not record.get("package_id")
                 or binaries[0].get("package_id") != record["package_id"]
@@ -3393,7 +3399,7 @@ def verify_backend_targets(metadata):
             or roots[0]["id"] not in metadata["workspace_members"]):
         raise ValueError("未找到唯一的 Backend 根包")
     expected = {(kind, name, str(ROOT / source)) for kind, (name, source) in BACKEND_UNITS.items()}
-    expected.update(("test", name, str(ROOT / "tests/support" / name / "main.rs")) for name in BACKEND_TESTS)
+    expected.update(("test", name, str(ROOT / "tests/support" / name / "main.rs")) for name in (*BACKEND_TESTS,"api"))
     found = {(kind, target["name"], target["src_path"]) for target in roots[0]["targets"]
              if target["test"] for kind in target["kind"]}
     if found != expected:
@@ -3413,7 +3419,10 @@ def run_backend_tests(target, case, *, lib_cases=None):
     )
     verify_backend_targets(json.loads(metadata))
     cli = LINUX_CLI_CASES if sys.platform == "linux" else PORTABLE_CLI_CASES
-    required = {"cli": cli, "storage": local_storage_cases()}
+    required = {"cli": cli, "storage": local_storage_cases(),
+                "api": {"exported_contract_is_canonical_and_contains_only_public_operations",
+                        "client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots",
+                        "client_does_not_redirect_or_replay_an_uncertain_confirmation"}}
     units = functions = 0
     for name in (target,) if target else (*BACKEND_UNITS, *BACKEND_TESTS):
         if name == "preflight":
@@ -4293,7 +4302,7 @@ class DeploymentCases:
 
 
 def case_fields(env, name, *, deployment=None):
-    if name not in REQUIRED_STORAGE_ADMISSION_CASES | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION}:
+    if name not in REQUIRED_STORAGE_ADMISSION_CASES | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, HTTP_PUBLICATION}:
         raise ValueError("未登记的配对验证用途")
     if name in PRIVATE_PROBES | WORKER_SCHEDULE_CASES:
         raise ValueError("无库用例禁止接收业务配置")
@@ -4308,7 +4317,7 @@ def case_fields(env, name, *, deployment=None):
         return {PREFIX + key: env[PREFIX + key] for key in DATABASE_FIELDS | MANUAL_FIXTURES}
     fields = set(BUSINESS_FIELDS)
     if ((name in TAKEOVER_DISCOVERY and name != CAPABILITIES)
-            or name in V2_ADMISSION | {RECHECK, SOURCE_EXECUTION} or name.startswith(("storage_dataset_v2_", "research_dataset::"))):
+            or name in V2_ADMISSION | {RECHECK, SOURCE_EXECUTION, HTTP_PUBLICATION} or name.startswith(("storage_dataset_v2_", "research_dataset::"))):
         fields.update(INGEST_FIELDS)
     if name == CHECK_EXTENSION:
         fields = DATABASE_FIELDS | {"LINUX_RESEARCH_BIN_A", "SEMANTIC_STORE_ROOT"}
@@ -4498,12 +4507,12 @@ def discover_storage(build, progress):
         progress.write("built", name=name, cached=cached, digest=programs[name].identities[executable][-1])
     storage, checks = programs["storage"], programs["preflight"]
     found = storage.discover(REQUIRED_STORAGE_ADMISSION_CASES | WORKER_STORAGE_CASES
-                             | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION}, storage=True)
+                             | TAKEOVER_DISCOVERY | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, HTTP_PUBLICATION}, storage=True)
     preflight_cases = checks.discover(REQUIRED_PREFLIGHT_CASES)
     if preflight_cases != REQUIRED_PREFLIGHT_CASES:
         raise ValueError("完整预检目标与本批清单不符")
     fixtures = build.storage_fixtures(storage)
-    if fixtures[1].discover(REQUIRED_STORAGE_ADMISSION_CASES | {SOURCE_EXECUTION}, storage=True) != found:
+    if fixtures[1].discover(REQUIRED_STORAGE_ADMISSION_CASES | {SOURCE_EXECUTION, HTTP_PUBLICATION}, storage=True) != found:
         raise ValueError("第二份因子构建测试程序与本批清单不符")
     launcher = build.preflight_launcher()
     build.verify()
@@ -4663,14 +4672,15 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
                 commands = {job["command_id"] for job in jobs}
                 if tuple(job["role"] for job in jobs) != DIAGNOSTIC_ROLES.get(item.name, ()) or commands & before[1]:
                     raise ValueError("当前用例的预分配命令缺失、错序或已消费")
-            if item.name == SOURCE_EXECUTION:
+            if item.name in (SOURCE_EXECUTION, HTTP_PUBLICATION):
                 if pair.purpose != "admission" or role != "diagnostic" or pair.jobs:
                     raise ValueError("首次执行仅限独立受理诊断空间")
                 reason = "queue"
                 history, used = pair.observe("before", progress)
                 if history or used:
                     raise ValueError("首次执行要求全新空队列")
-                verify_source_start(time.monotonic_ns() - started_ns)
+                if item.name == SOURCE_EXECUTION:
+                    verify_source_start(time.monotonic_ns() - started_ns)
             child_env = env
             if item.name in PREPARATION_PAIR:
                 if item.name == PREPARATION and context is None:
@@ -4695,6 +4705,12 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
                 previous[runner] = after
                 progress.write("verified", item, prior=len(before[0]), added=len(facts), total=len(after[0]),
                                purpose=pair.purpose, consumed=sorted(commands))
+            elif item.name == HTTP_PUBLICATION:
+                final, used = pair.observe("after", progress)
+                if used:
+                    raise ValueError("HTTP 验收不能消费其他诊断作业")
+                verify_change(history, final, facts, HTTP_PUBLICATION)
+                progress.write("verified", item, prior=len(history), total=len(final), added=len(facts))
             elif item.name == SOURCE_EXECUTION:
                 final, used = pair.observe("after", progress)
                 if used:

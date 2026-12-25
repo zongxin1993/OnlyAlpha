@@ -42,15 +42,20 @@ pub(crate) fn execution_probe(kind: RunCommandKind, image_sha: &str) -> Result<V
 
 /// 单批接管，队列耗尽后释放写权。
 pub fn run() -> Result<(), String> {
-    start(false)
+    start(false, false)
 }
 
-/// 部署方托管的本机常驻宿主。网络接入由后续传输层提供。
+/// 部署方托管的本机常驻管道宿主。
 pub fn serve() -> Result<(), String> {
-    start(true)
+    start(true, false)
 }
 
-fn start(resident: bool) -> Result<(), String> {
+/// 仅监听本机回环地址的 HTTP 宿主，与管道入口互斥。
+pub fn serve_http() -> Result<(), String> {
+    start(true, true)
+}
+
+fn start(resident: bool, http: bool) -> Result<(), String> {
     let image = runtime_generation::approved_worker().map_err(|e| e.to_string())?;
     if !runtime_generation::execution_advertised(RunCommandKind::Research, &image)
         .map_err(|e| e.to_string())?
@@ -67,5 +72,5 @@ fn start(resident: bool) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(control::run(generation.to_owned(), resident))
+        .block_on(control::run(generation.to_owned(), resident, http))
 }

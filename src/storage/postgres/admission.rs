@@ -105,7 +105,7 @@ pub(crate) async fn observe_original_command(
     let mut session = AuthoritySession::connect(settings).await?;
     session
         .observe(async |authority| {
-            let _ = read_preparation_record(
+            let first = read_preparation_record(
                 authority.sql(),
                 subject,
                 &settings.semantic_store,
@@ -113,6 +113,27 @@ pub(crate) async fn observe_original_command(
                 kind,
             )
             .await?;
+            let input = &first.accepted["input"];
+            if subject.requires_source_check() {
+                match kind {
+                    RunCommandKind::Research
+                        if !subject
+                            .allows_research(input["source_revision_fingerprint"].as_str()) =>
+                    {
+                        return Err(AdmissionError::Denied);
+                    }
+                    RunCommandKind::Backtest => {
+                        crate::market_source::check_backtest_source_access(
+                            authority,
+                            subject,
+                            &input["source"],
+                        )
+                        .await?
+                    }
+                    _ => (),
+                }
+            }
+            drop(first);
             if !authority.try_lock_command(&command).await? {
                 return Ok(AdmissionObservation::Unresolved);
             }
