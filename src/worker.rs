@@ -14,6 +14,7 @@ mod pipe;
 mod process;
 pub(crate) mod research;
 pub mod schedule;
+mod server;
 pub(crate) mod spot;
 const SLOTS: usize = 2;
 
@@ -39,8 +40,17 @@ pub(crate) fn execution_probe(kind: RunCommandKind, image_sha: &str) -> Result<V
     }
 }
 
-/// 只允许已证明当前执行能力的 Linux 映像进入控制会话。
+/// 单批接管，队列耗尽后释放写权。
 pub fn run() -> Result<(), String> {
+    start(false)
+}
+
+/// 部署方托管的本机常驻宿主。网络接入由后续传输层提供。
+pub fn serve() -> Result<(), String> {
+    start(true)
+}
+
+fn start(resident: bool) -> Result<(), String> {
     let image = runtime_generation::approved_worker().map_err(|e| e.to_string())?;
     if !runtime_generation::execution_advertised(RunCommandKind::Research, &image)
         .map_err(|e| e.to_string())?
@@ -57,5 +67,5 @@ pub fn run() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?
-        .block_on(control::run(generation.to_owned()))
+        .block_on(control::run(generation.to_owned(), resident))
 }

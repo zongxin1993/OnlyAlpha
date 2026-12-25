@@ -74,6 +74,7 @@ PORTABLE_CLI_CASES = {
     "help_identifies_the_program_and_version_option",
     "unknown_option_fails_with_a_help_hint",
     "version_reports_the_workspace_release",
+    "serve_requires_the_deployment_channel_and_accepts_no_job_or_identity_flags",
     "worker_help_and_untrusted_arguments_cannot_claim_jobs",
     "worker_denies_unsupported_image_before_opening_business_connections",
 }
@@ -186,6 +187,7 @@ OBSERVATION_DENIALS = {
 }
 CAPABILITIES = "runtime_generation::storage_generation_verifies_worker_capabilities"
 HISTORY = "attempt::storage_takeover_rechecks_research_attempt_history"
+RESIDENT = "attempt::storage_takeover_serves_research"
 PRESSURE = "supervision::storage_takeover_survives_control_pressure"
 EXIT = "supervision::storage_takeover_verifies_child_exit"
 BASE_ADMISSION = REQUIRED_STORAGE_ADMISSION_CASES - V2_ADMISSION - {RECHECK}
@@ -232,7 +234,7 @@ EXHAUSTED = "attempt::storage_takeover_rejects_a_fourth_attempt_after_reply_loss
 TAKEOVER_GROUPS = {
     "control": {SIGNALS, CANCEL_ACTIVE, PRESSURE},
     "supervision": {PRESSURE, EXIT, LATE_WORKER},
-    "queue": {HISTORY, RECOVER, PUBLICATION_REPLY_LOSS, QUEUE, CANCEL_QUEUED, EXHAUSTED},
+    "queue": {HISTORY, RESIDENT, RECOVER, PUBLICATION_REPLY_LOSS, QUEUE, CANCEL_QUEUED, EXHAUSTED},
     "spot": {CAPABILITIES, SPOT},
 }
 TAKEOVER_GROUPS["process"] = TAKEOVER_GROUPS["control"] | TAKEOVER_GROUPS["supervision"]
@@ -267,6 +269,7 @@ DIAGNOSTICS = {item.name: suite for suite, items in SCENARIOS.items() for item i
 SINGLE_CASE_RECEIPTS = {
     CAPABILITIES: (),
     HISTORY: RESEARCH * 2,
+    RESIDENT: RESEARCH * 2,
     SIGNALS: RESEARCH * 4,  # TERM、INT 各独立受理两笔
     CANCEL_ACTIVE: RESEARCH * 2,
     LATE_WORKER: RESEARCH,
@@ -1882,7 +1885,7 @@ def check_takeover_receipts():
                 or set(kinds) - {"RESEARCH", "BACKTEST"}):
             raise ValueError("接管用例的作业类型或无作业归属错误")
     batch = Counter(kind for name in TAKEOVER_CASES for kind in expected_receipts(name))
-    if (batch != {"RESEARCH": 26, "BACKTEST": 2}
+    if (batch != {"RESEARCH": 28, "BACKTEST": 2}
             or tuple(len(expected_receipts(name)) for name in (HISTORY, PRESSURE, EXIT)) != (2, 3, 3)):
         raise ValueError("正式接管批次或延长验证的工作量不符")
 
@@ -2248,6 +2251,16 @@ def read_observations(stream, progress, case, generation=None, *, owner=None, pr
     seen_pids = set()
     for line in stream:
         if not line.startswith(prefix):
+            if sensitive:
+                # 仅匹配 Rust 运行时的完整固定行。线程名、分配大小和其他原文都不外传。
+                fault = None
+                if line == b"fatal runtime error: stack overflow, aborting\n":
+                    fault = "stack_overflow"
+                elif re.fullmatch(rb"memory allocation of [0-9]{1,20} bytes failed\n", line):
+                    fault = "allocation_failed"
+                if fault:
+                    progress.write("runtime_failure", case, fault=fault)
+                    print(f"Rust 运行时异常 {fault}", file=sys.stderr, flush=True)
             if line and (prefix.startswith(line) or private and (prefix in line or not line.endswith(b"\n"))):
                 invalid = True
             if b"SPOT_COMPLETION_" in line or b"SPOT_REJECTION_FRAMES" in line:

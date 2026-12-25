@@ -4,7 +4,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::time::{Instant, timeout_at};
 use tokio::{task::JoinHandle, time::timeout};
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Transaction, error::SqlState};
 
@@ -96,15 +97,62 @@ enum WriterState {
 }
 
 /// Single control connection shared by operations in the same Backend host.
-pub(crate) struct ControlWriter(Mutex<WriterState>);
+pub(crate) struct ControlWriter {
+    state: Mutex<WriterState>,
+    scheduler: Option<mpsc::Sender<WriteTurn>>,
+}
+
+// 常驻模式的应用请求不持有数据库登录。调度器只在普通控制位转交原连接，
+// 到期或交还失败时终止同一连接，绝不允许下一请求隐式重连。
+pub(crate) struct WriteTurn {
+    pub(crate) finishing: bool,
+    grant: oneshot::Sender<(Box<AuthoritySession>, Instant)>,
+    returned: oneshot::Receiver<Box<AuthoritySession>>,
+}
+
+impl WriteTurn {
+    pub(crate) async fn serve(
+        self,
+        owner: &mut Option<Box<AuthoritySession>>,
+        deadline: Instant,
+    ) -> Result<(), StorageError> {
+        let session = owner.take().ok_or(StorageError::WriterClosed)?;
+        let driver = session.connection.driver.abort_handle();
+        if let Err((session, _)) = self.grant.send((session, deadline)) {
+            *owner = Some(session);
+            return Ok(());
+        }
+        let Ok(Ok(session)) = timeout_at(deadline, self.returned).await else {
+            driver.abort();
+            return Err(StorageError::OutcomeUnknown);
+        };
+        session.connection.ensure_active()?;
+        *owner = Some(session);
+        Ok(())
+    }
+}
 
 impl Default for ControlWriter {
     fn default() -> Self {
-        Self(Mutex::new(WriterState::Dormant))
+        Self {
+            state: Mutex::new(WriterState::Dormant),
+            scheduler: None,
+        }
     }
 }
 
 impl ControlWriter {
+    pub(crate) fn scheduled() -> (Self, mpsc::Receiver<WriteTurn>) {
+        let (tx, rx) = mpsc::channel(1);
+        (
+            Self {
+                state: Mutex::new(WriterState::Dormant),
+                scheduler: Some(tx),
+            },
+            rx,
+        )
+    }
+
     pub(crate) async fn run<T, E>(
         &self,
         settings: &PostgresSettings,
@@ -113,7 +161,69 @@ impl ControlWriter {
     where
         E: From<StorageError>,
     {
-        let mut writer = self.0.lock().await;
+        self.run_turn(settings, operation, false).await
+    }
+
+    // 只供已登记且收到确切退出证据的验证任务收尾。验证监督者上限为两份，
+    // 证据留在原 Future 中等待普通位置，不能让其他请求抢占后丢失唯一证据。
+    pub(crate) async fn finish_validation<T, E>(
+        &self,
+        settings: &PostgresSettings,
+        operation: impl AsyncFnOnce(&mut AuthoritySession) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StorageError>,
+    {
+        self.run_turn(settings, operation, true).await
+    }
+
+    async fn run_turn<T, E>(
+        &self,
+        settings: &PostgresSettings,
+        operation: impl AsyncFnOnce(&mut AuthoritySession) -> Result<T, E>,
+        finishing: bool,
+    ) -> Result<T, E>
+    where
+        E: From<StorageError>,
+    {
+        if let Some(scheduler) = &self.scheduler {
+            let open = if finishing {
+                self.state.lock().await
+            } else {
+                self.state
+                    .try_lock()
+                    .map_err(|_| StorageError::Unavailable)?
+            };
+            if matches!(*open, WriterState::Closed) {
+                return Err(StorageError::WriterClosed.into());
+            }
+            let (grant, begin) = oneshot::channel();
+            let (done, returned) = oneshot::channel();
+            scheduler
+                .try_send(WriteTurn {
+                    finishing,
+                    grant,
+                    returned,
+                })
+                .map_err(|_| StorageError::Unavailable)?;
+            let (mut session, deadline) = begin.await.map_err(|_| StorageError::Unavailable)?;
+            if Instant::now() >= deadline {
+                session.revoke();
+                return Err(StorageError::Unavailable.into());
+            }
+            let result = match timeout_at(deadline, operation(&mut session)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    session.revoke();
+                    return Err(StorageError::OutcomeUnknown.into());
+                }
+            };
+            if done.send(session).is_err() {
+                return Err(StorageError::OutcomeUnknown.into());
+            }
+            return result;
+        }
+        let mut writer = self.state.lock().await;
         if matches!(*writer, WriterState::Dormant) {
             *writer =
                 WriterState::Active(Box::new(AuthoritySession::connect_writer(settings).await?));
@@ -129,7 +239,7 @@ impl ControlWriter {
     }
 
     pub(crate) async fn close(&self) -> Result<(), StorageError> {
-        let mut writer = self.0.lock().await;
+        let mut writer = self.state.lock().await;
         if let WriterState::Active(session) = std::mem::replace(&mut *writer, WriterState::Closed) {
             session.release_writer().await?;
         }
@@ -876,6 +986,53 @@ async fn read_synchronous_commit(client: &Client) -> Result<String, StorageError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scheduled_writes_never_queue_behind_a_grant_or_reopen_the_writer() {
+        let (writer, mut turns) = ControlWriter::scheduled();
+        // 没有有效登录，测试只能走调度，不得回退到自行打开连接。
+        let settings = PostgresSettings {
+            dsn: String::new(),
+            builder_dsn: String::new(),
+            reader_dsn: String::new(),
+            database: String::new(),
+            semantic_store: String::new(),
+        };
+        let request = || {
+            writer.run(&settings, async |_| -> Result<(), StorageError> {
+                panic!("尚未取得控制位置");
+            })
+        };
+        let first = request();
+        tokio::pin!(first);
+        let turn = tokio::select! {
+            _ = &mut first => panic!("未获许可却返回"),
+            turn = turns.recv() => turn.unwrap(),
+        };
+        assert_eq!(request().await, Err(StorageError::Unavailable));
+        assert!(turns.is_empty());
+        let finish = writer.finish_validation(&settings, async |_| -> Result<(), StorageError> {
+            panic!("未发放收尾许可");
+        });
+        tokio::pin!(finish);
+        tokio::select! {
+            biased;
+            _ = &mut finish => panic!("原验证的收尾被挤掉"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!turn.finishing);
+        drop(turn);
+        assert_eq!(first.await, Err(StorageError::Unavailable));
+        tokio::select! {
+            _ = &mut finish => panic!("收尾尚未获得写会话"),
+            turn = turns.recv() => assert!(turn.unwrap().finishing),
+        }
+        assert_eq!(finish.await, Err(StorageError::Unavailable));
+        drop(turns);
+        assert_eq!(request().await, Err(StorageError::Unavailable));
+        writer.close().await.unwrap();
+        assert_eq!(request().await, Err(StorageError::WriterClosed));
+    }
 
     #[test]
     fn precommit_lock_errors_are_not_a_conflict_or_an_ambiguous_commit() {

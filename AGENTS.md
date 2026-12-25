@@ -21,7 +21,7 @@
 3. **数据库。** 需要数据库时，复用本机已有的 `onlyalpha-dev` PostgreSQL 和 ClickHouse 服务。切换开发主机不得擅自迁移数据、重建服务或改变端点。Rust 库单元测试不连接数据库。
 4. **测试范围。** 当前以实现主要功能为先。日常按第 4 节验证改动及受影响的调用方，主线 CI 异步执行完整离线回归，集成和阶段验收按交付范围集中验证。Backend 一期保留第 4.1 节列出的功能测试及 Cargo 构建、workspace 元数据和差异检查。需要外部服务的专项、Web 整体验证和跨平台复跑仍须负责人明确授权。
 5. **新增脚本。** 只有负责人明确要求时，才可在工程中新增 Python、Shell 或其他脚本。开发、验证和临时辅助工作均遵守此约束，优先使用已有入口和现成工具。
-6. **产品工程状态。** 本仓库面向后端研发。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI 和执行 Worker。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。新 Web 工程、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
+6. **产品工程状态。** 本仓库面向后端研发。当前 Rust Backend 提供根目录的 `OnlyAlpha` CLI、[常驻宿主与单批 Worker](docs/cli.md#常驻宿主与批处理)。Backend 一期目标为单日加密货币现货和永续合约的因子研究与回测闭环，按阶段接入持久化、执行 Worker、带 OpenAPI 契约的 HTTP 接口和供 Agent 研究使用的 MCP。新 Web 工程、SIM、LIVE 和自动寻优需另行授权。入口可用性以实际构建和验收证据为准。
 7. **基础组件开发范围。** 除非负责人另有明确指示，本阶段只实现和完善 `crates/` 中职责稳定的基础组件，按各组件的公开契约补齐功能，验证正常输入、边界条件和错误处理的正确性。因子研究统计模块负责按给定输入和统计计划输出客观、可核对的报告。参数搜索、调优实验编排和因子优选等研究决策由外层模块负责，本阶段暂缓开发。
 8. **历史直接清退。** 开发阶段只保留当前契约。API、认证方式、配置或工件发生不兼容变更时，按[第 5 节](#5-兼容发行与质量规则)同批切换调用方并删除旧入口、旧实现、兼容别名、回退路径和失效示例。保留能证明旧输入被拒绝的反例和审计记录。
 9. **币安回测数据来源。** 币安回测及其历史验收使用 Binance 官方接口原件、官方归档或 OnlyAlpha 直连 Binance 留存的原始报文。导入、接线、夹具、测试和正式验收禁止引入第三方历史行情服务。用于时序和经济语义回归的受控夹具须显式标识模拟时钟与规则。整日验收按实际历史证据核定。
@@ -42,7 +42,7 @@
 - `plugs/` 存放市场交易规则、券商接口实现和数据源接口实现。命名分别采用 `onlyalpha-market-<市场>`、`onlyalpha-broker-<服务商>`、`onlyalpha-data-source-<服务商>`。优先用 Rust，Python 为第二选择。
 - 扩展与插件按四层承载：L1 内置算子静态编译、L2 类型化算子 DAG、L3 纯计算 WASM 沙箱、L4 券商与数据源 I/O WASM；L3/L4 均由 wasm-host 承载。纯计算 world 保持零外部导入，I/O world 仅使用经授权的显式宿主能力。禁止以原生 `.so`／`.dylib` 动态库热卸载；不授予任意非确定 WASI，资源越界按 Fail-Closed 处理。目标与迁移边界见 [ADR 0155](docs/adr/0155-unified-json-schema-and-wasm-plugin-host.md)。
 - 根目录的 Cargo workspace 组织 Rust 组件。现行外部 JSON Schema 与插件 WIT 位于 `contracts/`。后端重建由 Rust 实现产品业务、权限、持久化和恢复，负责进程、数据库和外部协议接线。量化计算与交易执行语义由 `crates/` 的 `OnlyAlphaRuntime` 门面拥有；后端负责装配端口、托管生命周期和提供正式 API，不得自持第二套研究、回测或交易主循环。
-- 根目录 `src/` 存放 Rust Backend。`src/cli/` 处理进程命令，`src/storage/` 负责持久化接线，`src/worker/` 托管执行工作。根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，可执行目标名为 `OnlyAlpha`。不得通过退役的后端、SDK 或协议回退或转发。目录决定见 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md)。
+- 根目录 `src/` 存放 Rust Backend。`src/cli/` 处理进程命令，`src/storage/` 负责持久化接线，`src/admission/` 统一处理有限作业的业务用例，`src/worker/` 托管单写调度、常驻管道与执行工作。根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，可执行目标名为 `OnlyAlpha`。不得通过退役的后端、SDK 或协议回退或转发。目录决定见 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md)。
 
 以上是工程规则。实际迁移、部署和验收状态以当前工作树和可执行证据为准。具体架构见 [仓库与产品架构](docs/repository-product-architecture.md)、[ADR 0150](docs/adr/0150-product-layout-and-programmable-quant-assets.md) 和 [ADR 0152](docs/adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。
 

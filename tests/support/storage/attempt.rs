@@ -711,6 +711,7 @@ pub(super) async fn cancel(fixture: &ResearchFixture, receipt: &Value) {
 }
 
 include!("../../issue/test_attempt_research_history.rs");
+include!("../../issue/test_serve_research.rs");
 
 include!("../../issue/test_attempt_research_cancel.rs");
 

@@ -35,6 +35,28 @@ pub(super) async fn observes_absent() {
             .unwrap_err()["code"],
         "MISSING_EVIDENCE"
     );
+    let mut wrong_image = fixture.request();
+    wrong_image["runtime_generation_fingerprint"] = json!("00".repeat(32));
+    assert_eq!(
+        operator
+            .call("prepare_research", &wrong_image)
+            .await
+            .unwrap_err()["code"],
+        "CONFLICT"
+    );
+    assert_eq!(
+        operator
+            .call(
+                "observe_research_preparation",
+                &json!({
+                    "preparation_command_id":wrong_image["preparation_command_id"]
+                })
+            )
+            .await
+            .unwrap_err()["code"],
+        "DENIED",
+        "已知代际不匹配不得留下无法接续的预约"
+    );
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let config = isolated_config();
@@ -57,6 +79,152 @@ pub(super) async fn observes_absent() {
     assert!(observed["observed_at_unix_ms"].as_i64().is_some());
     operator.close().await;
     publication_recheck::rejects_unreadable_original_publication(&fixture).await;
+    resumes_original_research_preparation(&fixture).await;
+}
+
+async fn resumes_original_research_preparation(fixture: &ResearchFixture) {
+    let request = fixture.request();
+    let (controller, driver) = isolated_config().connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(driver);
+    let (endpoint, reading, relay) = super::research_dataset::fault::hold_physical_read().await;
+    let (mut writer, reached, proxy) = through_database_for(
+        |settings| {
+            let mut process = Command::new(required("ONLYALPHA_LINUX_RESEARCH_BIN_A"));
+            process
+                .envs(settings)
+                .env("ONLYALPHA_CLICKHOUSE_URL", endpoint);
+            Operator::spawn(&mut process, "onlyalpha-storage-operator")
+        },
+        Scenario::BeforeStatement,
+        "off",
+        b"UPDATE public.research_preparation SET revision=1,state='RUNNING',phase='FREEZING_INPUT'",
+    )
+    .await;
+    let sent = writer.send("prepare_research", &request).await;
+    let resume = timeout(WAIT, reading).await.unwrap().unwrap();
+    // 全新 operator 的首个请求尚未进入预约写事务。这里只检查首次取得写权的时机，
+    // 不要求已持有写权的常驻宿主放弃会话锁。探测锁随这一条查询结束自动释放。
+    let available: bool = controller
+        .query_one(
+            "SELECT pg_catalog.pg_try_advisory_xact_lock(1329199301, 5)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(available, "等待 ClickHouse 分段时不应占用单写会话");
+    resume.send(()).unwrap();
+    let (received, result) = writer.receive().await;
+    assert_eq!(received, sent);
+    assert_eq!(result.unwrap_err()["code"], "UNAVAILABLE");
+    assert_eq!(
+        timeout(WAIT, reached).await.unwrap().unwrap(),
+        Trace::Interrupted { raised: true },
+    );
+    writer.close().await;
+    proxy.await.unwrap();
+    relay.abort();
+    assert!(relay.await.unwrap_err().is_cancelled());
+    drop(controller);
+    driver.await.unwrap().unwrap();
+
+    let mut reader = fixture.operator();
+    let lookup = json!({"preparation_command_id":request["preparation_command_id"]});
+    let original = reader
+        .call("observe_research_preparation", &lookup)
+        .await
+        .unwrap();
+    assert_eq!(original["state"], "ACCEPTED");
+    assert_eq!(original["revision"], 0);
+    assert_eq!(original["command_id"], request["command_id"]);
+    assert!(original["outputs"].is_null());
+    let mut foreign = Operator::open(
+        &std::path::PathBuf::from(required("ONLYALPHA_LINUX_RESEARCH_BIN_A")),
+        "onlyalpha-storage-unrelated-observer",
+    );
+    for id in [
+        lookup.clone(),
+        json!({"preparation_command_id":unique_command().as_str()}),
+    ] {
+        assert_eq!(
+            foreign
+                .call("observe_research_preparation", &id)
+                .await
+                .unwrap_err()["code"],
+            "DENIED"
+        );
+    }
+    // 未获因子授权时，单独替换任一命令 ID 都不能探知其他主体的预约。
+    let fresh = fixture.request();
+    let mut missing = fresh.clone();
+    missing["factor_confirmation_command_id"] = json!(unique_command().as_str());
+    for (probe, code) in [(&fresh, "DENIED"), (&missing, "MISSING_EVIDENCE")] {
+        let refused = foreign.call("prepare_research", probe).await.unwrap_err();
+        assert_eq!(refused["code"], code);
+        for field in ["preparation_command_id", "command_id"] {
+            let mut occupied = probe.clone();
+            occupied[field] = request[field].clone();
+            assert_eq!(
+                foreign
+                    .call("prepare_research", &occupied)
+                    .await
+                    .unwrap_err(),
+                refused
+            );
+        }
+    }
+    foreign.close().await;
+    for field in ["preparation_command_id", "command_id"] {
+        let mut occupied = fresh.clone();
+        occupied[field] = request[field].clone();
+        assert_eq!(
+            reader
+                .call("prepare_research", &occupied)
+                .await
+                .unwrap_err()["code"],
+            "CONFLICT"
+        );
+    }
+    assert_eq!(
+        observe(&mut reader, &request).await["state"],
+        "NOT_ACCEPTED"
+    );
+    assert_eq!(
+        reader.call("admit_research", &request).await.unwrap_err()["code"],
+        "MISSING_EVIDENCE"
+    );
+    let mut changed = request.clone();
+    changed["forecast_bars"] = json!(2);
+    assert_eq!(
+        reader.call("prepare_research", &changed).await.unwrap_err()["code"],
+        "CONFLICT"
+    );
+    let recovered = reader.call("prepare_research", &request).await.unwrap();
+    assert_eq!(
+        recovered["runtime_work_binding"]["actor"],
+        "onlyalpha-storage-operator"
+    );
+    let ready = reader
+        .call("observe_research_preparation", &lookup)
+        .await
+        .unwrap();
+    assert_eq!(ready["state"], "READY");
+    assert_eq!(ready["revision"], 2);
+    assert_eq!(
+        ready["accepted_fingerprint"],
+        original["accepted_fingerprint"]
+    );
+    assert_eq!(ready["accepted_at"], original["accepted_at"]);
+    assert_eq!(ready["outputs"], recovered);
+    assert_eq!(
+        reader.call("prepare_research", &request).await.unwrap(),
+        recovered
+    );
+    assert_eq!(
+        observe(&mut reader, &request).await["state"],
+        "NOT_ACCEPTED"
+    );
+    reader.close().await;
 }
 
 pub(super) async fn observes_held() {
