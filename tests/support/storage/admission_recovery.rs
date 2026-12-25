@@ -128,6 +128,12 @@ async fn resumes_original_research_preparation(fixture: &ResearchFixture) {
     drop(controller);
     driver.await.unwrap().unwrap();
 
+    let manual = super::backtest_preparation::accepted_manual().await;
+    let mut cancel = json!({
+        "preparation_command_id":manual["preparation_command_id"],
+        "command_id":manual["input"]["backtest_command_id"],
+        "cancellation_command_id":request["command_id"]
+    });
     let mut reader = fixture.operator();
     let lookup = json!({"preparation_command_id":request["preparation_command_id"]});
     let original = reader
@@ -138,6 +144,21 @@ async fn resumes_original_research_preparation(fixture: &ResearchFixture) {
     assert_eq!(original["revision"], 0);
     assert_eq!(original["command_id"], request["command_id"]);
     assert!(original["outputs"].is_null());
+    // 研究命令从 ACCEPTED 起已预约，其他准备的取消不得抢占。
+    assert_eq!(
+        reader
+            .call("cancel_backtest_preparation", &cancel)
+            .await
+            .unwrap_err()["code"],
+        "CONFLICT"
+    );
+    assert_eq!(
+        reader
+            .call("observe_research_preparation", &lookup)
+            .await
+            .unwrap(),
+        original
+    );
     let mut foreign = Operator::open(
         &std::path::PathBuf::from(required("ONLYALPHA_LINUX_RESEARCH_BIN_A")),
         "onlyalpha-storage-unrelated-observer",
@@ -216,6 +237,21 @@ async fn resumes_original_research_preparation(fixture: &ResearchFixture) {
     );
     assert_eq!(ready["accepted_at"], original["accepted_at"]);
     assert_eq!(ready["outputs"], recovered);
+    assert_eq!(
+        reader
+            .call("cancel_backtest_preparation", &cancel)
+            .await
+            .unwrap_err()["code"],
+        "CONFLICT"
+    );
+    cancel["cancellation_command_id"] = json!(unique_command().as_str());
+    assert_eq!(
+        reader
+            .call("cancel_backtest_preparation", &cancel)
+            .await
+            .unwrap()["state"],
+        "CANCELLED"
+    );
     assert_eq!(
         reader.call("prepare_research", &request).await.unwrap(),
         recovered

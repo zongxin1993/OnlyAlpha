@@ -14,6 +14,52 @@ use tokio::{sync::mpsc, task::JoinSet};
 
 const ACTIVE_LIMIT: usize = 8;
 
+#[derive(Default)]
+struct ActiveRequests {
+    ordinary: BTreeSet<String>,
+    preparation_cancel: Option<String>,
+}
+
+impl ActiveRequests {
+    fn begin(
+        &mut self,
+        id: &str,
+        operation: Operation,
+        cancelling: Option<&str>,
+    ) -> Result<(), AdmissionError> {
+        if self.ordinary.contains(id)
+            || self.preparation_cancel.as_deref() == Some(id)
+            || cancelling == Some(id)
+        {
+            return Err(AdmissionError::Conflict);
+        }
+        if operation == Operation::Cancel {
+            return Ok(());
+        }
+        // 准备取消保留一个在途位置，实际写事务仍共用原来的普通写位。
+        if operation == Operation::CancelPreparation {
+            if self.preparation_cancel.is_some() {
+                return Err(AdmissionError::Unavailable);
+            }
+            self.preparation_cancel = Some(id.to_owned());
+            return Ok(());
+        }
+        if self.ordinary.len() >= ACTIVE_LIMIT {
+            return Err(AdmissionError::Unavailable);
+        }
+        self.ordinary.insert(id.to_owned());
+        Ok(())
+    }
+
+    fn finish(&mut self, id: &str) {
+        if self.preparation_cancel.as_deref() == Some(id) {
+            self.preparation_cancel = None;
+        } else {
+            self.ordinary.remove(id);
+        }
+    }
+}
+
 type Reply = (String, Frame, bool);
 
 pub(super) enum Event {
@@ -25,7 +71,7 @@ pub(super) enum Event {
 pub(super) struct Server {
     application: Arc<Application>,
     writable: bool,
-    active: BTreeSet<String>,
+    active: ActiveRequests,
     requests: JoinSet<Reply>,
     turns: mpsc::Receiver<WriteTurn>,
 }
@@ -42,7 +88,7 @@ impl Server {
         Ok(Self {
             writable,
             application: Arc::new(application),
-            active: BTreeSet::new(),
+            active: ActiveRequests::default(),
             requests: JoinSet::new(),
             turns,
         })
@@ -71,14 +117,11 @@ impl Server {
                 return None;
             }
         };
-        if self.active.contains(&request.id) || cancelling == Some(request.id.as_str()) {
-            reject(AdmissionError::Conflict);
+        if let Err(error) = self.active.begin(&request.id, operation, cancelling) {
+            reject(error);
         } else if operation == Operation::Cancel {
             return Some(request);
-        } else if self.active.len() >= ACTIVE_LIMIT {
-            reject(AdmissionError::Unavailable);
         } else {
-            self.active.insert(request.id.clone());
             let app = self.application.clone();
             let writable = self.writable;
             // 只把短写事务交回调度器。文件读取、CPU 校验和编码不在心跳线程执行。
@@ -95,7 +138,7 @@ impl Server {
             Some(turn) = self.turns.recv() => Ok(Event::Write(turn)),
             Some(result) = self.requests.join_next() => {
                 let (id, frame, recheck) = result.map_err(|_| "应用调用异常结束，请按原身份查证。")?;
-                self.active.remove(&id);
+                self.active.finish(&id);
                 output.reply(frame);
                 Ok(if recheck { Event::Recheck } else { Event::Completed })
             }
@@ -144,7 +187,7 @@ async fn handle(
         OperatorRequest::FRAME_LIMIT
     };
     let mut bytes = encode_record(&envelope, limit).unwrap_or_else(|_| {
-        let error = if operation == Operation::Update {
+        let error = if matches!(operation, Operation::Update | Operation::CancelPreparation) {
             AdmissionError::OutcomeUnknown
         } else {
             AdmissionError::Unavailable
@@ -157,4 +200,50 @@ async fn handle(
     });
     bytes.push(b'\n');
     (request.id, Frame(bytes, hold), recheck)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_cancel_keeps_its_own_slot_without_bypassing_request_identity() {
+        let cancel = Operation::parse("cancel_backtest_preparation", true).unwrap();
+        let mut active = ActiveRequests::default();
+        for index in 0..8 {
+            active
+                .begin(&index.to_string(), Operation::Snapshot, None)
+                .unwrap();
+        }
+        assert_eq!(
+            active.begin("9", Operation::Update, None),
+            Err(AdmissionError::Unavailable)
+        );
+        assert_eq!(
+            active.begin("0", cancel, None),
+            Err(AdmissionError::Conflict)
+        );
+        active.begin("cancel", cancel, None).unwrap();
+        assert_eq!(
+            active.begin("cancel", Operation::Cancel, None),
+            Err(AdmissionError::Conflict)
+        );
+        assert_eq!(
+            active.begin("next", cancel, None),
+            Err(AdmissionError::Unavailable)
+        );
+        active.finish("0");
+        assert_eq!(
+            active.begin("next", cancel, None),
+            Err(AdmissionError::Unavailable)
+        );
+        active.begin("9", Operation::Update, None).unwrap();
+        active.begin("run", Operation::Cancel, None).unwrap();
+        active.finish("cancel");
+        assert_eq!(
+            active.begin("run", cancel, Some("run")),
+            Err(AdmissionError::Conflict)
+        );
+        active.begin("next", cancel, Some("run")).unwrap();
+    }
 }

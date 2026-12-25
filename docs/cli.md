@@ -34,4 +34,4 @@
 | 查证与取消 | `observe_run` 使用 `kind` 和原创建命令 `command_id`。相应的 `cancel_research` 或 `cancel_backtest` 只接受原 `command_id`。取消意图须继续查证到终态 |
 | 状态与正文 | `read_run` 使用 `kind` 和 `run_id`，按修订及当前 Attempt 共同识别变化。`read_member` 还必须指定 `publication_fingerprint` 和 `key`，成功返回原描述符与正文字符串。两种任务的成员见[发布契约](postgresql-job-publication.md) |
 
-常驻入口同时处理最多 8 个应用请求，取消单独走监督循环。所有普通写请求共用一个调度位置。研究输入最多同时准备两份，正式报告仅一份在途，额度覆盖编码和交付。容量不足时不截断结果。网络服务及浏览器接入按[第四阶段计划](superpowers/plans/2026-12-25-backend-stage-4-service.md)另行实施。
+常驻入口同时处理最多 8 个普通应用请求，另为[回测准备取消](manual-backtest-strategy-validation.md)保留 1 个请求位置。准备取消与其他普通写请求共用一个写调度位置。已受理 Run 的取消由监督循环处理。研究输入最多同时准备两份，正式报告仅一份在途，额度覆盖编码和交付。容量不足时不截断结果。网络服务及浏览器接入按[第四阶段计划](superpowers/plans/2026-12-25-backend-stage-4-service.md)另行实施。

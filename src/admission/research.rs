@@ -24,9 +24,9 @@ use crate::{
     },
     storage::{
         AuthoritySession, AuthorityTransaction, ClickHouseSettings, OriginalPreparation,
-        admission_receipt, canonical, finish_research_preparation, insert_command, insert_receipt,
-        preparation_identity_taken, prepare_original, read_preparation, read_preparation_record,
-        read_ready_factor, research_run_id, stamp,
+        admission_receipt, canonical, consume_research_reservation, finish_research_preparation,
+        insert_receipt, preparation_identity_taken, prepare_original, read_preparation,
+        read_preparation_record, read_ready_factor, research_run_id, stamp,
     },
 };
 
@@ -381,7 +381,9 @@ impl AdmissionService {
                     "request":request.input,"prepared_inputs":prepared, "accepted_at":at,
                 });
                 let (auth_body, auth_fp) = canonical(&auth)?;
-                insert_command(tx, &request.command, CREATE, &fingerprint).await?;
+                consume_research_reservation(
+                    tx, subject, &request.preparation, &request.command, &fingerprint,
+                ).await?;
                 tx.execute(
                     "INSERT INTO public.research_run(run_id,revision,state,specification_schema_version,
                         specification_fingerprint,specification_payload,admission_resolution_fingerprint,
@@ -434,7 +436,9 @@ impl AdmissionService {
         )?;
         window.validate_scope(&request.input["source_scope"])?;
         let source = request.source(reader).await?;
-        let rebuilt = DatasetStore::open(root)?.load_exact(materialization, window, &source)?;
+        let rebuilt = DatasetStore::open(root)?
+            .load_exact(materialization, window, &source)
+            .await?;
         drop(source);
         if rebuilt.manifest() != &frozen["dataset_manifest"]
             || rebuilt.lineage() != &frozen["dataset_lineage"]

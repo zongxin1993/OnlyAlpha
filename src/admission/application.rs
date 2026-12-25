@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub(crate) enum Operation {
     Observe,
     Update,
+    CancelPreparation,
     Cancel,
     Snapshot,
     Member,
@@ -30,13 +31,13 @@ impl Operation {
             "read_run" => Ok(Self::Snapshot),
             "read_member" => Ok(Self::Member),
             "cancel_research" | "cancel_backtest" if writable => Ok(Self::Cancel),
+            "cancel_backtest_preparation" if writable => Ok(Self::CancelPreparation),
             "prepare_research"
             | "issue_research_novelty"
             | "admit_research"
             | "prepare_backtest"
             | "advance_backtest_preparation"
             | "admit_backtest"
-            | "cancel_backtest_preparation"
                 if writable =>
             {
                 Ok(Self::Update)
@@ -101,7 +102,7 @@ impl Application {
         let operation = Operation::parse(op, writable).map_err(admission_error)?;
         match operation {
             Operation::Snapshot | Operation::Member => self.query(body, operation).await,
-            Operation::Observe | Operation::Update => self
+            Operation::Observe | Operation::Update | Operation::CancelPreparation => self
                 .operator
                 .dispatch(op, body)
                 .await
@@ -163,6 +164,7 @@ mod tests {
         for op in [
             "admit_backtest",
             "cancel_research",
+            "cancel_backtest_preparation",
             "advance_backtest_preparation",
             "issue_research_novelty",
         ] {

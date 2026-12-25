@@ -529,8 +529,8 @@ pub(crate) async fn insert_command(
     if tx
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM public.research_preparation
-                WHERE preparation_kind = 'BACKTEST_PREPARATION'
-                  AND (accepted_payload::jsonb->'input'->>'backtest_command_id')::uuid = $1::text::uuid)",
+                WHERE COALESCE(accepted_payload::jsonb->'input'->>'research_command_id',
+                               accepted_payload::jsonb->'input'->>'backtest_command_id')::uuid = $1::text::uuid)",
             &[&command.as_str()],
         )
         .await
@@ -545,6 +545,30 @@ pub(crate) async fn insert_command(
     )
     .await
     .map_err(write_error)?;
+    Ok(())
+}
+
+/// Only the original owner can consume the locked research reservation once
+/// the exact preparation and its frozen inputs have been rechecked.
+pub(crate) async fn consume_research_reservation(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    preparation: &CommandId,
+    command: &CommandId,
+    fingerprint: &str,
+) -> Result<(), AdmissionError> {
+    lock_product_command(tx, command).await?;
+    let inserted = tx.execute(
+        "INSERT INTO public.product_command_admission(command_id,command_kind,command_fingerprint,schema_version)
+         SELECT $1::text::uuid,'CREATE_RESEARCH_RUN',$2,1 FROM public.research_preparation p
+          WHERE p.command_id=$3::text::uuid AND p.owner=$4 AND p.preparation_kind='FACTOR_RESEARCH'
+            AND p.state='READY' AND p.phase='INPUT_READY' AND p.revision=2
+            AND p.accepted_payload::jsonb->'input'->>'research_command_id'=$1",
+        &[&command.as_str(), &fingerprint, &preparation.as_str(), &subject.id()],
+    ).await.map_err(write_error)?;
+    if inserted != 1 {
+        return Err(AdmissionError::Conflict);
+    }
     Ok(())
 }
 
