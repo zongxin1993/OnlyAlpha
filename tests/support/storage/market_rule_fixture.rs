@@ -103,15 +103,15 @@ pub(super) fn assert_execution_market(release: &Value) {
     );
     assert_eq!(installation["plugin_id"], "onlyalpha-market-crypto");
     assert_eq!(installation["plugin_version"], "0.11.1");
-    assert_eq!(market["artifact_size"], 2_282_960);
+    assert_eq!(market["artifact_size"], 2_282_725);
     assert_eq!(
         installation["artifact_sha256"],
-        "1305fe41c9aa95247ed89537ab8720729787c8e0a013dc96c42dcd3e49a6d395"
+        "50684bc0082fefea49b3b8af49e0652ad35769d5f9c415b888e995203db97aa5"
     );
-    assert_eq!(history["artifact_size"], 1_191_289);
+    assert_eq!(history["artifact_size"], 1_190_345);
     assert_eq!(
         history["artifact_sha256"],
-        "1e3644bd105669bf8c7d2f8fa25182eec04258ab75990c37d5bdc9610bd37acb"
+        "1a04a117b293a116777c148643fc9ee0d0e40377b155ededda02c56faf58118c"
     );
     assert_eq!(installation["plugin_id"], history["plugin_id"]);
     assert_eq!(installation["plugin_version"], history["plugin_version"]);

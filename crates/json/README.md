@@ -6,7 +6,7 @@
 
 ## 边界与依赖
 
-没有仓内业务依赖。使用固定版 Serde/serde_json 和 `jsonschema =0.63.2`（关闭默认 features，仅 arbitrary-precision）。`schema` 为宿主默认 feature；WASM 客体必须指定 `default-features = false`，仅复用解析、编码和 JSON 值，不在客体内编译标准校验器。
+没有仓内业务依赖。使用固定版 Serde/serde_json 和 `jsonschema =0.65.0`（关闭默认 features，仅 arbitrary-precision）。`schema` 为宿主默认 feature；WASM 客体必须指定 `default-features = false`，仅复用解析、编码和 JSON 值，不在客体内编译标准校验器。
 
 不提供 Python 数字拼写、浮点转字符串、秘密存储、网络检索或通用业务 fingerprint。金融十进制表示与每种身份的规范由所属模块负责。依赖和 feature 见 [Cargo.toml](Cargo.toml)。
 
@@ -14,7 +14,7 @@
 
 `record_fields` 按直接键数量限制拆读紧凑对象，校验外层规范编码和键顺序，返回借用的子项原文。调用方先限制总字节，再按子项各自的契约验证内容。外层拆读成功不能证明嵌套数据有效。`compact_matches` 将已校验值的紧凑编码逐段与给定字节比较，包含前缀和长度检查，不分配完整输出副本。
 
-`parse_value` 复用严格解析，直接返回有界 JSON 值，适合调用方已保留原始响应的入口。`Document::raw_object_fields` 提供直接对象成员的 Serde 原始值借用，用于接入仍使用 `RawValue` 的已类型化接口。只保留数字字面量的读取入口可以仅用数值文本字节限额约束指数，Schema 目录编译和实例校验须指定指数绝对值上限，以约束后续算术。
+`parse_value` 复用严格解析，直接返回有界 JSON 值，适合调用方已保留原始响应的入口。`Document::raw_object_fields` 提供直接对象成员的 Serde 原始值借用，用于接入仍使用 `RawValue` 的已类型化接口。成员使用 Serde 禁止的原始值标记时，该借用返回 `Syntax`。普通文档可用 `Document::object_fields` 读取保留同名键的原始文本。只保留数字字面量的读取入口可以仅用数值文本字节限额约束指数，Schema 目录编译和实例校验须指定指数绝对值上限，以约束后续算术。
 
 `parse_with_work_limit` 和 `parse_value_with_work_limit` 另设累计扫描预算，计入整份输入以及每个被访问节点的原字节数。长数组按原顺序逐个解码子项，保留完整返回值，避免同时保留所有元素的原文引用表。`raw_object_fields` 也可直接读取已有 `RawValue` 的对象成员，保留字面量并拒绝重复的直接键。整个输入的结构和重复键由严格解析入口校验。
 

@@ -1,5 +1,6 @@
 //! Current exposure reuses the original owner and omits only unrequested history.
 use super::*;
+use serde_json::__private157::NumberTestingExt as _;
 fn config() -> Value {
     json!({"schema_version":1,"engine":"engine","runtime":"runtime","account":"account","gateway":"gateway","generation":"generation","currency":{"schema_version":1,"code":"USD","precision":2,"currency_type":"FIAT"},"clusters":["a","b"],"instruments":[{"schema_version":1,"id":"BTCUSDT.BINANCE","price_precision":2,"quantity_precision":0,"multiplier":"1"}]})
 }
