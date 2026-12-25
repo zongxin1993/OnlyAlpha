@@ -68,8 +68,8 @@ async fn resolve(input: DatasetInput<'_>, id: Option<&str>) -> Result<Materializ
     RuntimeGenerations::open(&root, postgres.semantic_store()).map_err(|_| Error::Unavailable)?;
     let store = DatasetStore::open(&root)?;
     match (id, observed_at.as_deref()) {
-        (Some(id), None) => store.load_exact(id, window, &source),
-        (None, Some(at)) => store.materialize(window, &source, at),
+        (Some(id), None) => store.load_exact(id, window, &source).await,
+        (None, Some(at)) => store.materialize(window, &source, at).await,
         _ => Err(Error::Corrupt),
     }
 }

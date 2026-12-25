@@ -82,7 +82,7 @@ def check_source_receipts():
     def uid(i):
         return str(UUID(int=i, version=4))
 
-    day = "5afc9e97115b5b62fc7aed0c2f725f0086393da0617da8debf00d54f3650d5f1"
+    day = "bf004332aef2a63cf9086acc1a4c581c6e88d703ba4e008030abc160cba9b6a7"
     records = []
     history = {}
     for i, name in enumerate(("query", "csv", "jsonl", "parquet", "recorded_a"), 1):
@@ -99,6 +99,6 @@ def check_source_receipts():
     reject("错绑", verify_source_executions, {}, history,
            [records[0].replace(uid(1), uid(31)), *records[1:]])
     for wrong in (records[0].replace("query", "csv"),
-                  records[0].replace(day, "631111c6c4f2146b53e2d9c90c30e213c22e4f088e95e6000434790de3edf954"),
-                  records[0].replace(day, "15ee461d35c548ae92c39cd0f689a08c5778322fb8c71a5612d0e7ec6a8f14a4")):
+                  records[0].replace(day, "3bd340ceeeb8948defb884a075e564f3f49ed7747158e758707f184b417c4591"),
+                  records[0].replace(day, "d3f5d6dc09425018464538b56d8e75572bb460cf1a7a86dddf1716103d28ccbc")):
         reject("来源", verify_source_executions, {}, history, [wrong, *records[1:]])

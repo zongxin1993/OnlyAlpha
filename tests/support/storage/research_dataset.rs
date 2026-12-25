@@ -39,7 +39,7 @@ async fn publish(api: &AdmissionOperator, id: &str, previous: &Value, timeout: u
     let request = json!({"command_id":super::unique_command().as_str(),"integration_id":id,"expected_revision":previous,
         "configuration":{"schema_version":1,"environment":"GLOBAL","timeout_ns":timeout,"day_start_ms":DAY,
             "member_sha256":pins["csv_sha256"],"objects":{"archive":pins["zip_sha256"],
-            "checksum":pins["checksum_sha256"],"exchange_info":"b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918"}}});
+            "checksum":pins["checksum_sha256"],"exchange_info":"d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8"}}});
     let publication = api.dispatch("publish_data_source", &request).await.unwrap();
     assert_eq!(
         api.dispatch("publish_data_source", &request).await.unwrap(),

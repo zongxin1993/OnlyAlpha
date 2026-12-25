@@ -137,6 +137,7 @@ async fn check_interrupted_cancellation() {
         let original = CommandId::parse("22222222-2222-4222-8222-222222222222").unwrap();
         let queued = || Some(Cancellation::new("cancel-a".into(), original.clone(), kind));
         let mut waiting = queued();
+        assert_eq!(waiting.as_ref().unwrap().request_id(), "cancel-a");
         // 只构造 Future，没有轮询，排空时仍能确定取消未开始。
         drop(Cancellation::submit(
             &mut waiting,

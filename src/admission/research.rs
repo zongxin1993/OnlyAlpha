@@ -15,33 +15,35 @@ use crate::{
         BuildError, FactorBuildService, FactorParameter, PreparedBuild, ReadyFactorBinding,
         executable_fingerprint,
     },
-    factor_confirmation::{
-        FactorConfirmationError, FactorConfirmationService, PublishedFactor,
-        load_confirmed_publication,
-    },
-    market_source::verify_source_revision,
+    factor_confirmation::{FactorConfirmationError, PublishedFactor, load_confirmed_publication},
+    market_source::{recheck_sealed_source, verify_sealed_source},
     research_dataset::{DatasetError, DatasetStore, DatasetWindow, MaterializedDataset},
     research_novelty::{Error as NoveltyError, NoveltyAuthority, NoveltySubject},
     runtime_generation::{
         AuthoringGeneration, Error as GenerationError, RuntimeGenerations, RuntimeInputHold,
     },
     storage::{
-        AuthoritySession, AuthorityTransaction, ClickHouseSettings, admission_receipt, canonical,
-        insert_command, insert_receipt, preparation_identity_taken, prepare_original,
-        read_preparation, read_ready_factor, research_run_id, stamp,
+        AuthoritySession, AuthorityTransaction, ClickHouseSettings, OriginalPreparation,
+        admission_receipt, canonical, consume_research_reservation, finish_research_preparation,
+        insert_receipt, preparation_identity_taken, prepare_original, read_preparation,
+        read_preparation_record, read_ready_factor, research_run_id, stamp,
     },
 };
 
 type Result<T> = std::result::Result<T, Error>;
 mod execution;
+mod preparation;
 pub(crate) use execution::Execution;
+use preparation::reserve_inputs;
 
 struct Reopened {
     hold: RuntimeInputHold,
+    published: PublishedFactor,
     dataset: MaterializedDataset,
     expression: FactorExpr,
 }
 const CREATE: &str = "CREATE_RESEARCH_RUN";
+const KIND: RunCommandKind = RunCommandKind::Research;
 const BAR_NS: i64 = 60_000_000_000;
 
 /// Decode only the parameters chosen before authorization. Intervals, metrics and
@@ -200,94 +202,6 @@ impl ResearchRequest {
 }
 
 impl AdmissionService {
-    pub(crate) async fn prepare_research(
-        &self,
-        subject: &AuthenticatedSubject,
-        request: &ResearchRequest,
-    ) -> Result<Value> {
-        crate::runtime_generation::diagnostic::request(
-            self.settings.semantic_store(),
-            subject.id(),
-            RunCommandKind::Research,
-            request.preparation.as_str(),
-            &request.command,
-        )?;
-        let root = semantic_root()?;
-        let runtime = RuntimeGenerations::open(&root, self.settings.semantic_store())?;
-        let dataset = DatasetStore::open(&root)?;
-        let clickhouse = ClickHouseSettings::from_env().map_err(Error::Configuration)?;
-        let factor_owner = FactorConfirmationService::from_env()?;
-        let confirmed = factor_owner
-            .observe_confirmation(subject, &request.confirmation)
-            .await?;
-        let published = factor_owner
-            .observe_publication(subject, &request.publication, &confirmed)
-            .await?;
-        let (ready, expression) = FactorBuildService::from_env()?
-            .ready_with_expression(subject, &published, &request.parameters)
-            .await?;
-        let window = request.window(expression.minimum_observations().saturating_sub(1))?;
-        window.validate_scope(&request.input["source_scope"])?;
-        let run = CommandId::parse(&research_run_id(&request.command))?;
-        self.with_writer(async |session| session.durable(async |authority| {
-            // The future command is the shared exclusion point for prep and admission.
-            authority.lock_commands([&request.command, &request.preparation]).await?;
-            match read_preparation(authority.sql(), subject, self.settings.semantic_store(),
-                &request.command, RunCommandKind::Research).await
-            {
-                Ok((id, document, outputs)) => {
-                    if crate::runtime_generation::diagnostic::ENABLED {
-                        crate::storage::attempt::check_scope(authority, request.generation()?).await?;
-                    }
-                    request_matches(request, &id, &document)?;
-                    return Ok::<_, Error>((outputs, None));
-                }
-                Err(Error::Denied) => {
-                    if crate::runtime_generation::diagnostic::ENABLED {
-                        crate::storage::attempt::check_pending(
-                            authority,
-                            request.generation()?,
-                            crate::runtime_generation::diagnostic::QueueCheck::Enqueue {
-                                command: &request.command,
-                            },
-                        )
-                        .await?;
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-            if preparation_identity_taken(
-                authority.sql(), RunCommandKind::Research, &request.preparation, &request.command,
-            ).await? {
-                return Err(Error::Conflict);
-            }
-            published.verify_original(&self.settings, subject).await?;
-            let (now, _) = stamp(authority.sql()).await?;
-            let source = verify_source_revision(
-                authority, &clickhouse, pin(&request.input["source_revision_fingerprint"])?,
-                &request.input["source_scope"],
-            ).await.map_err(DatasetError::from)?;
-            let materialized = dataset.materialize(window, &source, &now)?;
-            let bind = runtime.bind_work(
-                RunCommandKind::Research, subject, &run, request.generation()?,
-                now.parse().map_err(|_| Error::Corrupt)?,
-            )?;
-            let hold = runtime.hold_work(RunCommandKind::Research, subject, &run, request.generation()?)?;
-            let authoring = hold.authoring_generation(subject, &published, &ready)?;
-            let frozen = prepared(&published, &ready, &authoring, &expression, &materialized, window, &bind, &study_for(&request.input)?)?;
-            let accepted = json!({
-                "schema_version":1, "contract":"ONLYALPHA_ACCEPTED_RESEARCH_PREPARATION_V1",
-                "command_id":request.preparation.as_str(), "owner":subject.id(), "input":request.input,
-                "study":frozen["specification"]["study"], "factor_confirmation":authoring.record()["factor"],
-                "accepted_at":now,
-            });
-            prepare_original(authority.sql(), subject, &request.preparation,
-                RunCommandKind::Research, &accepted, Some(&frozen)).await?;
-            hold.verify()?;
-            Ok((frozen, Some(hold)))
-        }).await.map(|(record, _hold)| record)).await
-    }
-
     pub(crate) async fn resolve_novelty(
         &self,
         subject: &AuthenticatedSubject,
@@ -317,21 +231,21 @@ impl AdmissionService {
             request.preparation.as_str(),
             &request.command,
         )?;
+        let _memory = reserve_inputs()?;
         let root = semantic_root()?;
-        let mut session = AuthoritySession::connect(&self.settings).await?;
-        session
-            .control_snapshot(async |authority| {
-                let (id, document, frozen) = read_preparation(
-                    authority.sql(),
-                    subject,
-                    self.settings.semantic_store(),
-                    &request.command,
-                    RunCommandKind::Research,
-                )
-                .await?;
-                request_matches(request, &id, &document)?;
-                self.verify_frozen(authority, subject, request, &root, &frozen, loaded)
-                    .await?;
+        let mut reader = AuthoritySession::connect(&self.settings).await?;
+        let original = reader
+            .control_snapshot(async |tx| request.original(tx, subject).await)
+            .await?;
+        let frozen = &original.outputs;
+        self.verify_frozen(&mut reader, subject, request, &root, frozen, loaded)
+            .await?;
+        reader
+            .control_snapshot(async |tx| {
+                let current = request.original(tx, subject).await?;
+                if current.accepted != original.accepted || current.outputs != *frozen {
+                    return Err(Error::Conflict);
+                }
                 novelty_subject_for_run_spec(&frozen["specification"])
             })
             .await
@@ -351,41 +265,92 @@ impl AdmissionService {
         )?;
         let root = semantic_root()?;
         let fingerprint = request.fingerprint(subject)?;
+        let _memory = reserve_inputs()?;
+        // 重复受理仍属于写命令。只在原写会话内切换 job_reader 复核回执，
+        // 子角色失败必须撤销该会话。已受理时不要求旧映像重新执行。
+        let (original, receipt) = self
+            .with_writer(async |session| {
+                session
+                    .observe(async |tx| {
+                        tx.lock_commands([&request.command, &request.preparation])
+                            .await?;
+                        let original = request.original(tx, subject).await?;
+                        if original.outputs.is_null() {
+                            return Err(Error::MissingEvidence);
+                        }
+                        let receipt = admission_receipt(
+                            tx,
+                            subject,
+                            &request.command,
+                            KIND,
+                            &original.accepted,
+                            &original.outputs,
+                            Some(&fingerprint),
+                        )
+                        .await?;
+                        Ok((original, receipt))
+                    })
+                    .await
+            })
+            .await?;
+        if let Some(receipt) = receipt {
+            return Ok(receipt);
+        }
+        let frozen = &original.outputs;
+        let image = pin(&frozen["specification"]["execution_binding"]["artifact_sha256"])?;
+        if executable_fingerprint()? != image {
+            return Err(Error::Conflict);
+        }
+        let mut reader = AuthoritySession::connect(&self.settings).await?;
+        let reopened = self
+            .verify_frozen(&mut reader, subject, request, &root, frozen, true)
+            .await?
+            .ok_or(Error::MissingEvidence)?;
+        let run_id = reopened.hold.work_id().clone();
+        let published = reopened.published;
+        drop((reopened.hold, reopened.dataset, reopened.expression));
+        let generation = request.generation()?;
+        let proof = RuntimeGenerations::open(&root, self.settings.semantic_store())?
+            .verify_execution(
+                KIND,
+                &run_id,
+                subject.id(),
+                generation,
+                &frozen["runtime_work_binding"],
+            )?;
+        let run = run_id.as_str();
+        let evaluation = novelty_subject_for_run_spec(&frozen["specification"])?;
+        let (specification, spec_fp) = canonical(&frozen["specification"])?;
+        let binding = frozen_binding(subject, self.settings.semantic_store(), run, frozen)?;
+        let (binding_body, binding_fp) = canonical(&binding)?;
+        if binding_body.len() > crate::storage::attempt::BINDING_LIMIT {
+            return Err(Error::InputBudgetExceeded);
+        }
+        let mut prepared = frozen.clone();
+        prepared["frozen_binding"] = binding;
         self.with_writer(async |session| {
             let (receipt, _held) = session.durable(async |authority| {
-                authority.lock_command(&request.command).await?;
+                request.lock(authority, subject).await?;
                 let tx = authority.sql();
-                let (id, document, frozen) = read_preparation(tx, subject,
-                    self.settings.semantic_store(), &request.command, RunCommandKind::Research).await?;
-                request_matches(request, &id, &document)?;
-                if let Some(receipt) = admission_receipt(authority, subject, &request.command,
-                    RunCommandKind::Research, &document, &frozen, Some(&fingerprint)).await?
-                {
-                    return Ok::<_, Error>((receipt, None));
-                }
-                if crate::runtime_generation::diagnostic::ENABLED {
-                    crate::storage::attempt::check_pending(
-                        authority, request.generation()?,
-                        crate::runtime_generation::diagnostic::QueueCheck::Enqueue { command: &request.command },
-                    ).await?;
-                }
-                // Reject a known wrong image even if no Novelty decision exists yet.
-                // Only hold_work below can establish the original execution authority.
-                let image = pin(&frozen["specification"]["execution_binding"]["artifact_sha256"])?;
-                if executable_fingerprint()? != image {
+                let current = request.original(authority, subject).await?;
+                if current.accepted != original.accepted || current.outputs != *frozen {
                     return Err(Error::Conflict);
                 }
+                let document = &current.accepted;
+                if let Some(receipt) = admission_receipt(authority, subject, &request.command,
+                    KIND, document, frozen, Some(&fingerprint)).await? {
+                    return Ok((receipt, None));
+                }
+                request.check_pending(authority).await?;
+                let sealed = &frozen["dataset_manifest"]["provenance"][0]["source_metadata"]["sealed_input"];
+                request.recheck(authority, subject, &published, &sealed["evidence"], &sealed["segments"]).await?;
                 let novelty = NoveltyAuthority::open(&root, self.settings.semantic_store())?;
-                let evaluation = novelty_subject_for_run_spec(&frozen["specification"])?;
                 let action = novelty.authorize_action(authority, &request.command, &evaluation).await?;
-                // Take the subject/frontier locks before retaining the Generation lock.
-                let runtime = self.verify_frozen(authority, subject, request, &root, &frozen, true)
-                    .await?.ok_or(Error::MissingEvidence)?.hold;
-                runtime.require_execution()?;
-                let run = runtime.work_id().as_str();
+                // 原主题与来源前沿先加锁，最后只核实代际原件未变化并持锁至提交。
+                proof.verify_identity(KIND, &run_id, subject.id(), generation, &current.outputs["runtime_work_binding"])?;
+                let runtime = proof.hold()?;
                 let parent = action.parent_record(&fingerprint, run)?;
                 let admission = pin(&parent["admission_fingerprint"])?;
-                let (specification, spec_fp) = canonical(&frozen["specification"])?;
                 let (at, _) = stamp(tx).await?;
                 if crate::runtime_generation::diagnostic::ENABLED {
                     let ordered: bool = tx
@@ -404,13 +369,6 @@ impl AdmissionService {
                         return Err(Error::Conflict);
                     }
                 }
-                let binding = frozen_binding(subject, self.settings.semantic_store(), run, &frozen)?;
-                let (binding_body, binding_fp) = canonical(&binding)?;
-                if binding_body.len() > crate::storage::attempt::BINDING_LIMIT {
-                    return Err(Error::InputBudgetExceeded);
-                }
-                let mut prepared = frozen.clone();
-                prepared["frozen_binding"] = binding;
                 let auth = json!({
                     "schema_version":1,"contract":"ONLYALPHA_FACTOR_RESEARCH_AUTHORIZATION_V1",
                     "actor_id":subject.id(),"command_id":request.command.as_str(),"command_fingerprint":fingerprint,
@@ -423,7 +381,9 @@ impl AdmissionService {
                     "request":request.input,"prepared_inputs":prepared, "accepted_at":at,
                 });
                 let (auth_body, auth_fp) = canonical(&auth)?;
-                insert_command(tx, &request.command, CREATE, &fingerprint).await?;
+                consume_research_reservation(
+                    tx, subject, &request.preparation, &request.command, &fingerprint,
+                ).await?;
                 tx.execute(
                     "INSERT INTO public.research_run(run_id,revision,state,specification_schema_version,
                         specification_fingerprint,specification_payload,admission_resolution_fingerprint,
@@ -447,9 +407,8 @@ impl AdmissionService {
                     Ok::<_, Error>(())
                 }).await?;
                 insert_receipt(tx, &request.command, CREATE, &fingerprint, "RESEARCH_RUN", run, &at).await?;
-                let receipt = admission_receipt(authority, subject, &request.command, RunCommandKind::Research,
-                    &document, &frozen, Some(&fingerprint)).await?.ok_or(Error::MissingEvidence)?;
-                runtime.verify()?;
+                let receipt = admission_receipt(authority, subject, &request.command, KIND,
+                    document, frozen, Some(&fingerprint)).await?.ok_or(Error::MissingEvidence)?;
                 // Returning guards through durable() retains the source and work
                 // barriers through the COMMIT result, including unknown outcomes.
                 Ok((receipt, Some((runtime, action))))
@@ -460,41 +419,27 @@ impl AdmissionService {
 
     async fn verify_frozen(
         &self,
-        authority: &AuthorityTransaction<'_, '_>,
+        reader: &mut AuthoritySession,
         subject: &AuthenticatedSubject,
         request: &ResearchRequest,
         root: &std::path::Path,
         frozen: &Value,
         loaded: bool,
     ) -> Result<Option<Reopened>> {
-        let materialization = text(&frozen["materialization_id"])?;
-        let mut authoring = frozen["authoring"].clone();
-        let authoring_pin = pin(&frozen["authoring_generation_fingerprint"])?;
-        authoring
-            .as_object_mut()
-            .ok_or(Error::Corrupt)?
-            .remove("authoring_generation_fingerprint");
-        if digest(&authoring)? != authoring_pin
-            || frozen["specification"]["authoring_generation_fingerprint"] != authoring_pin
-            || frozen["specification"]["runtime_generation_fingerprint"] != request.generation()?
-        {
-            return Err(Error::Corrupt);
+        if frozen.is_null() {
+            return Err(Error::MissingEvidence);
         }
+        let materialization = text(&frozen["materialization_id"])?;
         let window = request.window(
             usize::try_from(frozen["warmup_rows"].as_u64().ok_or(Error::Corrupt)?)
                 .map_err(|_| Error::Corrupt)?,
         )?;
         window.validate_scope(&request.input["source_scope"])?;
-        let clickhouse = ClickHouseSettings::from_env().map_err(Error::Configuration)?;
-        let source = verify_source_revision(
-            authority,
-            &clickhouse,
-            pin(&request.input["source_revision_fingerprint"])?,
-            &request.input["source_scope"],
-        )
-        .await
-        .map_err(DatasetError::from)?;
-        let rebuilt = DatasetStore::open(root)?.load_exact(materialization, window, &source)?;
+        let source = request.source(reader).await?;
+        let rebuilt = DatasetStore::open(root)?
+            .load_exact(materialization, window, &source)
+            .await?;
+        drop(source);
         if rebuilt.manifest() != &frozen["dataset_manifest"]
             || rebuilt.lineage() != &frozen["dataset_lineage"]
             || rebuilt.snapshot_fingerprint()
@@ -518,15 +463,17 @@ impl AdmissionService {
         if !loaded {
             return Ok(None);
         }
-        // Reopen both immutable authoring commands in the caller's transaction.
-        // The READY proof still requires a separate reader and snapshot.
-        let published = load_confirmed_publication(
-            authority.sql(),
-            subject,
-            &request.confirmation,
-            &request.publication,
-        )
-        .await?;
+        let published = reader
+            .control_snapshot(async |tx| {
+                load_confirmed_publication(
+                    tx.sql(),
+                    subject,
+                    &request.confirmation,
+                    &request.publication,
+                )
+                .await
+            })
+            .await?;
         let build = PreparedBuild::new(
             executable_fingerprint()?,
             &published,
@@ -560,6 +507,7 @@ impl AdmissionService {
         }
         Ok(Some(Reopened {
             hold,
+            published,
             dataset: rebuilt,
             expression: expr.clone(),
         }))
@@ -569,6 +517,13 @@ impl AdmissionService {
 pub(super) fn request_matches(request: &ResearchRequest, id: &str, document: &Value) -> Result<()> {
     if id != request.preparation.as_str() || document["input"] != request.input {
         Err(Error::Conflict)
+    } else if document["command_id"] != id
+        || document["factor_confirmation"]["confirmation_command_id"]
+            != request.confirmation.as_str()
+        || document["factor_confirmation"]["publication_command_id"] != request.publication.as_str()
+        || document["study"] != study_for(&request.input)?.to_record()
+    {
+        Err(Error::Corrupt)
     } else {
         Ok(())
     }
@@ -900,6 +855,50 @@ impl From<NoveltyError> for Error {
 mod tests {
     use super::*;
     use crate::market_source::SourceProofError;
+
+    pub(super) fn example_request() -> ResearchRequest {
+        ResearchRequest::from_record(&json!({
+            "command_id":"38053ae0-d858-44a1-9ea5-724247d5d94f",
+            "preparation_command_id":"bacdc6af-2409-42e3-84ea-413cd69ffbf6",
+            "factor_confirmation_command_id":"9da4a88d-28d3-4ffd-a754-22305c34e183",
+            "factor_publication_command_id":"b6ab3d16-62de-4599-a2e3-41ab7c6a2b98",
+            "source_revision_fingerprint":"ab".repeat(32), "source_scope":{},
+            "observations_start_ns":1_796_140_560_000_000_000_i64,
+            "observations_end_ns":1_796_141_160_000_000_000_i64,
+            "forecast_bars":1, "parameters":{},
+            "sampling":{"expected_block_length":5,"replicates":4096,
+                        "confidence_bps":9500,"seed":"a4".repeat(32)},
+            "runtime_generation_fingerprint":"cd".repeat(32),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn preparation_rejects_a_replaced_confirmation_even_with_the_same_input() {
+        let request = example_request();
+        let id = request.preparation.as_str();
+        let mut accepted = json!({
+            "command_id":id, "input":request.input, "study":study_for(&request.input).unwrap().to_record(),
+            "factor_confirmation":{
+                "confirmation_command_id":request.confirmation.as_str(),
+                "publication_command_id":request.publication.as_str(),
+            }
+        });
+        assert_eq!(request_matches(&request, id, &accepted), Ok(()));
+        accepted["factor_confirmation"]["confirmation_command_id"] =
+            json!(request.command.as_str());
+        assert_eq!(
+            request_matches(&request, id, &accepted),
+            Err(Error::Corrupt)
+        );
+        accepted["factor_confirmation"]["confirmation_command_id"] =
+            json!(request.confirmation.as_str());
+        accepted["study"] = Value::Null;
+        assert_eq!(
+            request_matches(&request, id, &accepted),
+            Err(Error::Corrupt)
+        );
+    }
 
     #[test]
     fn input_failures_keep_their_cause_at_admission() {

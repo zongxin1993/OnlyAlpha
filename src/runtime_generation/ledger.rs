@@ -112,10 +112,25 @@ impl Journal {
         }
         let history = History::replay(&self.directory, &next)?;
         self.verify()?;
+        let watches = if matches!(event.kind, EventKind::Bound | EventKind::Released) {
+            super::work::LedgerWatch::unaffected(&self.directory, text(&stamped, "work_id")?)?
+        } else {
+            Vec::new()
+        };
         self.directory.replace_ledger(&next)?;
         self.bytes = next;
         self.history = history;
+        // 先钉住新文件，随后复核原目录、完整字节及锁，失败不允许旧作业续用。
+        let pin = std::sync::Arc::new(
+            self.directory
+                .pin(LEDGER, Access::Ledger)
+                .map_err(|_| Error::OutcomeUnknown)?,
+        );
         self.verify().map_err(|_| Error::OutcomeUnknown)?;
+        pin.verify().map_err(|_| Error::OutcomeUnknown)?;
+        for watch in watches {
+            watch.advance(&pin).map_err(|_| Error::OutcomeUnknown)?;
+        }
         Ok(stamped)
     }
 }

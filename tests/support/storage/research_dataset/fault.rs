@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     time::timeout,
 };
 
@@ -217,31 +218,30 @@ pub(crate) fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 
-async fn serve(
-    listener: TcpListener,
-    origin: Url,
-    client: Client,
-    segment: String,
-    expected_rows: usize,
-    removed: Arc<AtomicUsize>,
-) {
+enum PhysicalRead {
+    HideRow {
+        segment: String,
+        expected_rows: usize,
+        removed: Arc<AtomicUsize>,
+    },
+    HoldFirst(Option<oneshot::Sender<oneshot::Sender<()>>>),
+}
+
+async fn serve(listener: TcpListener, origin: Url, client: Client, mut read: PhysicalRead) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
-        forward(stream, &origin, &client, &segment, expected_rows, &removed)
+        forward(stream, &origin, &client, &mut read)
             .await
             .expect("ClickHouse 只读夹具转发失败");
     }
 }
 
-/// Relay ordinary GETs to the original loopback service; elide a single row
-/// of the specific physical observation in this test's returned bytes.
+/// 仅控制本机原服务返回的物理分段。身份、权限和目录查询全部照常转发。
 async fn forward(
     stream: TcpStream,
     origin: &Url,
     client: &Client,
-    segment: &str,
-    expected_rows: usize,
-    removed: &AtomicUsize,
+    read: &mut PhysicalRead,
 ) -> io::Result<()> {
     let mut stream = BufReader::new(stream);
     let mut header = Vec::new();
@@ -272,12 +272,15 @@ async fn forward(
 
     let mut url = origin.clone();
     url.set_query(Some(query));
-    let target = url
+    let target = url.query_pairs().any(|(key, value)| {
+        key == "param_segment"
+            && match read {
+                PhysicalRead::HideRow { segment, .. } => value == segment.as_str(),
+                PhysicalRead::HoldFirst(_) => true,
+            }
+    }) && url
         .query_pairs()
-        .any(|(key, value)| key == "param_segment" && value == segment)
-        && url.query_pairs().any(|(key, value)| {
-            key == "query" && value.contains(" FROM market_bar WHERE segment_id=")
-        });
+        .any(|(key, value)| key == "query" && value.contains(" FROM market_bar WHERE segment_id="));
     let mut response = client
         .get(url)
         .header(reqwest::header::AUTHORIZATION, auth)
@@ -295,7 +298,21 @@ async fn forward(
         assert!(chunk.len() <= LIMIT - body.len());
         body.extend_from_slice(&chunk);
     }
-    if target {
+    if target
+        && let PhysicalRead::HoldFirst(hold) = read
+        && let Some(started) = hold.take()
+    {
+        let (resume, paused) = oneshot::channel();
+        started.send(resume).unwrap();
+        paused.await.unwrap();
+    }
+    if target
+        && let PhysicalRead::HideRow {
+            expected_rows,
+            removed,
+            ..
+        } = read
+    {
         let mut result = parse_record(&body, LIMIT).unwrap();
         let clock = result["meta"]
             .as_array()
@@ -303,9 +320,9 @@ async fn forward(
             .iter()
             .position(|field| field["name"] == "ts_event_ns")
             .unwrap();
-        assert_eq!(result["rows"].as_u64(), Some(expected_rows as u64));
+        assert_eq!(result["rows"].as_u64(), Some(*expected_rows as u64));
         let rows = result["data"].as_array_mut().unwrap();
-        assert_eq!(rows.len(), expected_rows);
+        assert_eq!(rows.len(), *expected_rows);
         let sample_close = rows
             .iter()
             .position(|row| row[clock] == "1796140440000000000")
@@ -333,6 +350,27 @@ pub(crate) async fn hide_physical_row(
     segment: String,
     expected_rows: usize,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let removed = Arc::new(AtomicUsize::new(0));
+    let (endpoint, serve) = relay(PhysicalRead::HideRow {
+        segment,
+        expected_rows,
+        removed: removed.clone(),
+    })
+    .await;
+    (endpoint, removed, serve)
+}
+
+pub(crate) async fn hold_physical_read() -> (
+    String,
+    oneshot::Receiver<oneshot::Sender<()>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (started, reached) = oneshot::channel();
+    let (endpoint, serve) = relay(PhysicalRead::HoldFirst(Some(started))).await;
+    (endpoint, reached, serve)
+}
+
+async fn relay(read: PhysicalRead) -> (String, tokio::task::JoinHandle<()>) {
     let origin = Url::parse(&env::var("ONLYALPHA_CLICKHOUSE_URL").unwrap()).unwrap();
     assert_eq!(origin.scheme(), "http");
     assert!(
@@ -343,20 +381,14 @@ pub(crate) async fn hide_physical_row(
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let endpoint = format!("http://{}/", listener.local_addr().unwrap());
-    let removed = Arc::new(AtomicUsize::new(0));
     let client = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(WAIT)
         .build()
         .unwrap();
-    let serve = tokio::spawn(serve(
-        listener,
-        origin,
-        client,
-        segment,
-        expected_rows,
-        removed.clone(),
-    ));
-    (endpoint, removed, serve)
+    (
+        endpoint,
+        tokio::spawn(serve(listener, origin, client, read)),
+    )
 }

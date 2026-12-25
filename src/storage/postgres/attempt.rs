@@ -477,23 +477,11 @@ async fn inspect_unpublished(
     let run = original(authority, kind, id, binding.ok_or(Error::Missing)?).await?;
     let state: String = row.get(0);
     let revision: i64 = row.get(1);
-    if run.revision != revision {
+    if run.revision != revision || state == "COMPLETED" {
         return Err(Error::Mismatch);
     }
     let tries = attempts.len() as i32;
-    let version = match kind {
-        RunCommandKind::Research => revision,
-        RunCommandKind::Backtest if row.get::<_, Option<i32>>(3) == Some(tries) => revision
-            .checked_sub(i64::from((tries - 1).max(0)))
-            .ok_or(Error::Mismatch)?,
-        _ => return Err(Error::Mismatch),
-    };
-    match (state.as_str(), version, tries) {
-        ("QUEUED", 0, 0) | ("RUNNING", 1, 1..) | ("CANCEL_REQUESTED", 2, 1..) => {}
-        ("CANCELLED", 1, 0) | ("CANCELLED", 3, 1..) => {}
-        ("FAILED", 2, 1..) => {}
-        _ => return Err(Error::Mismatch),
-    }
+    check_revision(kind, &state, revision, row.try_get(3)?, tries)?;
     let mut active = None;
     let mut previous = None;
     for a in &attempts {
@@ -519,6 +507,35 @@ async fn inspect_unpublished(
         last_fence: previous.map_or(0, |a| a.fence),
         active,
     })
+}
+
+/// 研究接管只增加尝试号。回测还会推进 Run 修订并登记最后一次尝试。
+pub(super) fn check_revision(
+    kind: RunCommandKind,
+    state: &str,
+    revision: i64,
+    last: Option<i32>,
+    tries: i32,
+) -> Result<()> {
+    if !(0..=MAX_ATTEMPTS).contains(&tries) {
+        return Err(Error::Mismatch);
+    }
+    let version = match kind {
+        RunCommandKind::Research => revision,
+        RunCommandKind::Backtest if last == Some(tries) => revision
+            .checked_sub(i64::from((tries - 1).max(0)))
+            .ok_or(Error::Mismatch)?,
+        _ => return Err(Error::Mismatch),
+    };
+    match (state, version, tries) {
+        ("QUEUED", 0, 0)
+        | ("RUNNING", 1, 1..)
+        | ("CANCEL_REQUESTED", 2, 1..)
+        | ("CANCELLED", 1, 0)
+        | ("CANCELLED", 3, 1..)
+        | ("FAILED" | "COMPLETED", 2, 1..) => Ok(()),
+        _ => Err(Error::Mismatch),
+    }
 }
 
 impl ConfirmedUnpublished {

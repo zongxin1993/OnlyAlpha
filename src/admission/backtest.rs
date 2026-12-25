@@ -170,7 +170,7 @@ impl AdmissionService {
                     "accepted_at":stamp(authority.sql()).await?.0,
                 });
                 prepare_original(authority.sql(), subject, &preparation, RunCommandKind::Backtest,
-                    &accepted, None).await?;
+                    &accepted).await?;
                 let receipt = Self::original_backtest_receipt(authority, subject, &preparation, input).await?;
                 hold.verify()?;
                 Ok((receipt, Some(hold)))

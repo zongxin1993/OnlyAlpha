@@ -1,4 +1,4 @@
-//! One bounded batch. Only this task owns the original writer connection.
+//! 单批接管与常驻服务共用控制调度器。写连接只在普通控制位独占移交。
 mod cancellation;
 mod finish;
 use super::{
@@ -7,6 +7,7 @@ use super::{
     pipe::TransferError,
     process::{self, Event, Ready},
     schedule::{Control, Operation, Schedule},
+    server::{self, Server},
 };
 use crate::{
     admission::{
@@ -14,9 +15,9 @@ use crate::{
         admission_error, cancellation_command, semantic_root,
     },
     memory::{MemoryError, MemoryManager},
-    runtime_generation::{RuntimeGenerations, VerifiedExecution},
+    runtime_generation::{RuntimeGenerations, VerifiedExecution, WORK_BINDING},
     storage::{
-        self, AuthoritySession,
+        self, AuthoritySession, WriteTurn,
         attempt::{self, Candidate, Claim, Ownership, Stopped},
     },
 };
@@ -201,6 +202,23 @@ async fn next_page(pending: &mut Option<Assembly>) -> Result<PreparedRows> {
     result.map_err(message)?
 }
 
+#[derive(Default)]
+struct BatchStatus {
+    failed: bool,
+    rescan: bool,
+}
+
+impl BatchStatus {
+    // 仅在原尝试的失败已经提交后调用。常驻宿主继续服务，重试仍须走队列和锁内认领。
+    fn attempt_failed(&mut self, resident: bool, failure: attempt::Failure, number: i32) {
+        if resident {
+            self.rescan |= !Stopped::Failed(failure).finishes_run(number);
+        } else {
+            self.failed = true;
+        }
+    }
+}
+
 struct Batch {
     shutdown: super::Shutdown,
     scan: attempt::Scan,
@@ -215,10 +233,13 @@ struct Batch {
     slots: [Option<Active>; super::SLOTS],
     events: mpsc::Sender<Event>,
     ready: Option<(usize, Arc<process::Dispatch>)>,
-    failed: bool,
+    status: BatchStatus,
     output: Reporter,
     commands: Option<Commands>,
     cancel: Option<Cancellation>,
+    server: Option<Server>,
+    writing: Option<WriteTurn>,
+    finishing: Option<WriteTurn>,
 }
 
 impl Batch {
@@ -227,12 +248,28 @@ impl Batch {
     }
 
     fn skip(&mut self, id: &CommandId, reason: &str) {
-        self.failed = true;
+        self.status.failed = true;
         self.output
             .report(json!({"event":"candidate_skipped","run_id":id.as_str(),"reason":reason}));
     }
 
     fn request(&mut self, request: OperatorRequest, schedule: Option<&mut Schedule>) {
+        if self.output.is_draining() {
+            self.output.report(json!({"request_id":request.id,"error":admission_error(AdmissionError::Unavailable)}));
+            return;
+        }
+        let request = if let Some(server) = self.server.as_mut() {
+            let Some(cancel) = server.dispatch(
+                request,
+                &self.output,
+                self.cancel.as_ref().map(Cancellation::request_id),
+            ) else {
+                return;
+            };
+            cancel
+        } else {
+            request
+        };
         let id = request.id;
         let (original, kind) = match (cancellation_command(&request.body), request.op.as_str()) {
             (Ok(original), "cancel_research") => (original, RunCommandKind::Research),
@@ -244,8 +281,8 @@ impl Batch {
                 return;
             }
         };
-        if self.output.is_draining()
-            || self.cancel.is_some()
+        if self.cancel.is_some()
+            || self.writing.is_some()
             || self.ready.is_some()
             || schedule.is_some_and(|s| s.enqueue(Control::Command).is_err())
         {
@@ -267,10 +304,18 @@ impl Batch {
                 self.request(request, schedule);
                 true
             }
-            Ok(None) => false,
+            Ok(None) => {
+                if self.server.is_some() {
+                    self.output.drain();
+                }
+                false
+            }
             Err(_) => {
                 self.output.report(json!({"event":"control_rejected","error":admission_error(AdmissionError::Invalid)}));
-                self.failed = true;
+                self.status.failed = true;
+                if self.server.is_some() {
+                    self.output.drain();
+                }
                 false
             }
         }
@@ -411,7 +456,7 @@ impl Batch {
                     return Err("派发位置已占用。".into());
                 }
                 self.ready = Some((index, release));
-                if self.cancel.is_none() {
+                if self.cancel.is_none() && self.writing.is_none() {
                     schedule.enqueue(Control::Command).map_err(|_| TIMEOUT)?;
                 }
             }
@@ -516,7 +561,7 @@ impl Batch {
         self.output
             .draining
             .store(true, std::sync::atomic::Ordering::Release);
-        self.failed = true;
+        self.status.failed = true;
         Ok(())
     }
 
@@ -535,6 +580,14 @@ impl Batch {
                     && self.slots.iter().flatten().all(|s| s.dispatched)
                     && let Some(index) = self.slots.iter().position(Option::is_none)
                 {
+                    if self.status.rescan
+                        && self.queue.is_empty()
+                        && !self.has_more()
+                        && self.assembling.is_none()
+                    {
+                        self.status.rescan = false;
+                        self.scan = attempt::Scan::new(&self.generation);
+                    }
                     if self.queue.is_empty() && self.has_more() && self.assembling.is_none() {
                         self.page(session).await?;
                     } else {
@@ -693,7 +746,11 @@ impl Batch {
                         .output
                         .report(slot.event(&self.generation, "cancelled")),
                     Stopped::Failed(failure) => {
-                        self.failed = true;
+                        self.status.attempt_failed(
+                            self.server.is_some(),
+                            failure,
+                            slot.claim.number(),
+                        );
                         let mut event = slot.event(&self.generation, "attempt_failed");
                         event["stage"] = json!(format!("{failure:?}"));
                         if let Some(error) = slot.spawn_error {
@@ -758,8 +815,11 @@ impl Batch {
             tokio::runtime::Handle::current().block_on(async move {
                 let service = AdmissionService::from_env().map_err(message)?;
                 let root = semantic_root().map_err(message)?;
-                let registry = RuntimeGenerations::open(&root, service.settings.semantic_store())
-                    .map_err(message)?;
+                let registry = {
+                    let _binding = WORK_BINDING.read().await;
+                    RuntimeGenerations::open(&root, service.settings.semantic_store())
+                        .map_err(message)?
+                };
                 let mut prepared = Vec::new();
                 for (id, row) in admitted {
                     if Instant::now() >= deadline {
@@ -790,15 +850,37 @@ impl Batch {
         Ok(())
     }
 
+    fn application_event(&mut self, event: server::Event, schedule: Option<&mut Schedule>) {
+        match event {
+            server::Event::Recheck => self.status.rescan = true,
+            server::Event::Completed => {}
+            server::Event::Write(turn) => {
+                if self.cancel.is_none()
+                    && self.writing.is_none()
+                    && self.ready.is_none()
+                    && schedule.is_none_or(|s| s.enqueue(Control::Command).is_ok())
+                {
+                    self.writing = Some(turn);
+                } else if turn.finishing {
+                    self.finishing = Some(turn);
+                }
+                // 普通调用未取得位置即返回不可用。已登记的验证保留原证据，
+                // 等待已排入的取消或派发完成后再占普通位置。
+            }
+        }
+    }
+
     async fn execute(
         &mut self,
-        session: &mut AuthoritySession,
+        owner: &mut Option<Box<AuthoritySession>>,
         rx: &mut mpsc::Receiver<Event>,
     ) -> Result<()> {
         let mut read = self.commands.is_some();
+        let mut idle = false;
+        let mut wake_at = tokio::time::Instant::now() + Duration::from_secs(30);
         // 首次认领前没有续租时钟。等待原件时也响应控制管道，仍只允许一个普通请求。
         let first = loop {
-            while read && self.output.accepts_input() {
+            while read && self.output.accepts_input() && !self.output.is_draining() {
                 let frame = match self
                     .commands
                     .as_mut()
@@ -810,7 +892,16 @@ impl Batch {
                     Err(error) => Err(error),
                 };
                 read = self.receive_command(frame, None);
+                if self.server.is_some() {
+                    break;
+                }
             }
+            if let Some(turn) = self.writing.take() {
+                let deadline = tokio::time::Instant::now() + BUDGET;
+                turn.serve(owner, deadline).await.map_err(message)?;
+                continue;
+            }
+            let session = owner.as_deref_mut().ok_or(TIMEOUT)?;
             if self.cancel.is_some() {
                 tokio::time::timeout(BUDGET, self.cancel(session))
                     .await
@@ -820,8 +911,10 @@ impl Batch {
             if self.assembling.is_some() {
                 tokio::select! {
                     prepared = next_page(&mut self.assembling) => self.accept_page(prepared?)?,
+                    event = async { self.server.as_mut().unwrap().next(&self.output).await },
+                        if self.server.is_some() => self.application_event(event?, None),
                     request = async { self.commands.as_mut().expect("active command pipe").next().await },
-                        if read && self.output.accepts_input() => {
+                        if read && self.output.accepts_input() && !self.output.is_draining() => {
                             read = self.receive_command(request, None);
                         }
                 }
@@ -834,13 +927,47 @@ impl Batch {
                 continue;
             }
             if self.queue.is_empty() || self.output.is_draining() {
-                if !self.failed {
-                    self.output.report(json!({"event":"idle","worker_id":self.worker,"generation":self.generation}));
+                if self.status.failed && !self.output.is_draining() {
+                    self.output.drain();
                 }
-                return Ok(());
+                if self.server.is_none() {
+                    if !self.status.failed {
+                        self.output.report(json!({"event":"idle","worker_id":self.worker,"generation":self.generation}));
+                    }
+                    return Ok(());
+                }
+                if self.output.is_draining() && !self.server.as_ref().unwrap().pending() {
+                    return Ok(());
+                }
+                if self.status.rescan && !self.output.is_draining() {
+                    self.status.rescan = false;
+                    self.scan = attempt::Scan::new(&self.generation);
+                    wake_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                    continue;
+                }
+                if !idle && !self.output.is_draining() {
+                    self.output.report(json!({"event":"idle","worker_id":self.worker,"generation":self.generation}));
+                    idle = true;
+                }
+                // 受理成功立即重新开一轮有界扫描。无流量时也要发现过期的原租约。
+                tokio::select! {
+                    biased;
+                    _ = self.output.wake.notified() => {},
+                    _ = tokio::time::sleep_until(wake_at), if !self.output.is_draining() => self.status.rescan = true,
+                    event = async { self.server.as_mut().unwrap().next(&self.output).await } =>
+                        self.application_event(event?, None),
+                    request = async {self.commands.as_mut().unwrap().next().await},
+                        if read && self.output.accepts_input() && !self.output.is_draining() => {
+                            read = self.receive_command(request, None);
+                        }
+                }
+                continue;
             }
             let start = Instant::now();
             let limit = start + BUDGET;
+            let _binding = timeout_at(limit.into(), WORK_BINDING.read())
+                .await
+                .map_err(|_| TIMEOUT)?;
             timeout_at(limit.into(), self.claim(session, 0, limit))
                 .await
                 .map_err(|_| TIMEOUT)??;
@@ -851,6 +978,8 @@ impl Batch {
         let mut schedule = Schedule::after_first_claim(first);
         while self.slots.iter().flatten().any(|s| !s.pending)
             || self.cancel.is_some()
+            || self.writing.is_some()
+            || self.finishing.is_some()
             || (!self.output.is_draining()
                 && (!self.queue.is_empty() || self.has_more() || self.assembling.is_some()))
         {
@@ -867,17 +996,27 @@ impl Batch {
                     }
                     let op=window.operation();
                     let mut publication_identity=None;
-                    timeout_at(deadline.into(),self.step(session,op,deadline,&mut publication_identity)).await.map_err(|_|{
-                        if session.commit_pending() {
-                            if let Some(event)=publication_identity { self.output.report(event); }
-                            "事务提交结果未知，停止派发并按原身份查证。"
-                        } else {TIMEOUT}
-                    })??;
+                    if op == Operation::Control(Control::Command) && let Some(turn) = self.writing.take() {
+                        turn.serve(owner, deadline.into()).await.map_err(message)?;
+                    } else {
+                        let _binding = timeout_at(deadline.into(), WORK_BINDING.read()).await.map_err(|_|TIMEOUT)?;
+                        let session = owner.as_deref_mut().ok_or(TIMEOUT)?;
+                        timeout_at(deadline.into(),self.step(session,op,deadline,&mut publication_identity)).await.map_err(|_|{
+                            if session.commit_pending() {
+                                if let Some(event)=publication_identity { self.output.report(event); }
+                                "事务提交结果未知，停止派发并按原身份查证。"
+                            } else {TIMEOUT}
+                        })??;
+                    }
                     schedule.complete(window,Instant::now()).map_err(|_|TIMEOUT)?;
                     if op == Operation::Control(Control::Command) {
                         process::Dispatch::requeue_after_command(&mut self.ready, &mut schedule, |index| {
                             self.slots[index].as_ref().is_some_and(Active::awaiting_dispatch)
                         }).map_err(|_| TIMEOUT)?;
+                        if self.ready.is_none() && let Some(finish) = self.finishing.take() {
+                            schedule.enqueue(Control::Command).map_err(|_| TIMEOUT)?;
+                            self.writing = Some(finish);
+                        }
                     }
                     if let Operation::Control(Control::Finish(index))=op
                         && self.slots[index].as_ref().is_some_and(|slot|slot.cancelled && slot.result.is_some()){
@@ -902,7 +1041,10 @@ impl Batch {
                 prepared=next_page(&mut self.assembling), if self.assembling.is_some()=>{
                     self.accept_page(prepared?)?;
                 }
-                request=async {self.commands.as_mut().expect("active command pipe").next().await},if read && self.output.accepts_input()=>{
+                event=async {self.server.as_mut().unwrap().next(&self.output).await},if self.server.is_some()=>{
+                    self.application_event(event?,Some(&mut schedule));
+                }
+                request=async {self.commands.as_mut().expect("active command pipe").next().await},if read && self.output.accepts_input() && !self.output.is_draining()=>{
                     read = self.receive_command(request, Some(&mut schedule));
                 }
             }
@@ -961,6 +1103,8 @@ async fn prepare(
     candidate: Candidate,
     memory: Option<JobMemory>,
 ) -> std::result::Result<Pending, PreparationError> {
+    // 重开过程中会多次取得生命周期文件共享锁，禁止本宿主在两次读取之间切换台账。
+    let _binding = WORK_BINDING.read().await;
     let input = if let Some(mut memory) = memory {
         let input = match candidate.kind {
             RunCommandKind::Research => service.reopen_research(&candidate).await?,
@@ -997,7 +1141,21 @@ async fn prepare(
     })
 }
 
-async fn run_batch(generation: String, output: Reporter, shutdown: super::Shutdown) -> Result<()> {
+async fn run_batch(
+    generation: String,
+    output: Reporter,
+    shutdown: super::Shutdown,
+    resident: bool,
+) -> Result<()> {
+    let commands = Commands::open(resident)?;
+    let server = if resident {
+        let operator = commands
+            .as_ref()
+            .ok_or("常驻宿主需要受信主体和专用输入输出管道。")?;
+        Some(Server::open(&operator.subject)?)
+    } else {
+        None
+    };
     storage::preflight().await.map_err(message)?;
     let service = AdmissionService::from_env().map_err(message)?;
     let root = semantic_root().map_err(message)?;
@@ -1005,7 +1163,6 @@ async fn run_batch(generation: String, output: Reporter, shutdown: super::Shutdo
         RuntimeGenerations::open(&root, service.settings.semantic_store()).map_err(message)?;
     registry.verify_current_image().map_err(message)?;
     let worker = attempt::new_worker().map_err(message)?;
-    let commands = Commands::open()?;
     let (events, mut rx) = mpsc::channel(10);
     let mut batch = Batch {
         scan: attempt::Scan::new(&generation),
@@ -1022,40 +1179,73 @@ async fn run_batch(generation: String, output: Reporter, shutdown: super::Shutdo
         ready: None,
         commands,
         cancel: None,
+        server,
+        writing: None,
+        finishing: None,
         output,
-        failed: false,
+        status: BatchStatus::default(),
     };
-    let mut session = AuthoritySession::connect_writer(&service.settings)
+    let session = AuthoritySession::connect_writer(&service.settings)
         .await
         .map_err(message)?;
-    batch.output.report(
-        json!({"event":"worker_ready","worker_id":batch.worker,"generation":batch.generation}),
-    );
-    match batch.execute(&mut session, &mut rx).await {
-        Ok(()) => {
-            // A quarantined supervisor can still be waiting for a late
-            // OS exit. It cannot issue a command or keep the writer alive.
-            let release = session.release_writer().await.map_err(message);
-            batch.stop(&mut rx).await?;
-            release?;
-            if batch.failed {
-                return Err("部分作业未能执行，请核对原作业和尝试记录。".into());
-            }
+    let mut owner = Some(Box::new(session));
+    let ready = if resident {
+        "serve_ready"
+    } else {
+        "worker_ready"
+    };
+    batch
+        .output
+        .report(json!({"event":ready,"worker_id":batch.worker,"generation":batch.generation}));
+    let outcome = loop {
+        let result = batch.execute(&mut owner, &mut rx).await;
+        if batch.status.failed && resident {
+            batch.output.drain();
+        }
+        if !resident
+            || result.is_err()
+            || (batch.output.is_draining() && !batch.server.as_ref().is_some_and(Server::pending))
+        {
+            break result;
+        }
+        batch.scan = attempt::Scan::new(&batch.generation);
+        batch.status.rescan = false;
+    };
+    batch.writing.take();
+    batch.finishing.take();
+    // 失权先停派、撤销许可和回收进程，不能等慢查询结束才通知监督端。
+    let release = match owner {
+        Some(session) if outcome.is_ok() => session.release_writer().await.map_err(message),
+        Some(session) => {
+            session.revoke();
             Ok(())
         }
-        Err(error) => {
-            session.revoke();
-            batch.stop(&mut rx).await?;
-            Err(error)
+        None => Err(TIMEOUT.into()),
+    };
+    let server = batch.server.take();
+    let output = batch.output.clone();
+    let (stopped, closed) = tokio::join!(batch.stop(&mut rx), async {
+        if let Some(server) = server {
+            server.close(&output).await
+        } else {
+            Ok(())
         }
+    });
+    stopped?;
+    outcome?;
+    release?;
+    closed?;
+    if batch.status.failed {
+        return Err("部分作业未能执行，请核对原作业和尝试记录。".into());
     }
+    Ok(())
 }
 
-pub(super) async fn run(generation: String) -> Result<()> {
-    let (output, receipt) = Reporter::open()?;
+pub(super) async fn run(generation: String, resident: bool) -> Result<()> {
+    let (output, receipt) = Reporter::open(resident)?;
     let shutdown = super::Shutdown::open(output.clone())?;
     let watcher = output.watch_shutdown()?;
-    let outcome = run_batch(generation, output.clone(), shutdown).await;
+    let outcome = run_batch(generation, output.clone(), shutdown, resident).await;
     watcher.abort();
     if let Err(error) = watcher.await
         && !error.is_cancelled()
@@ -1069,6 +1259,38 @@ pub(super) async fn run(generation: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_attempt_failure_keeps_the_resident_host_available() {
+        use attempt::Failure::{Execution, Handshake, Process, Protocol, Start};
+
+        for (failure, number, retry) in [
+            (Start, 1, true),
+            (Process, 2, true),
+            (Process, 3, false),
+            (Handshake, 1, false),
+            (Protocol, 1, false),
+            (Execution, 1, false),
+        ] {
+            let mut resident = BatchStatus::default();
+            resident.attempt_failed(true, failure, number);
+            assert!(!resident.failed, "{failure:?} #{number}");
+            assert_eq!(resident.rescan, retry, "{failure:?} #{number}");
+
+            let mut batch = BatchStatus::default();
+            batch.attempt_failed(false, failure, number);
+            assert!(batch.failed);
+            assert!(!batch.rescan);
+        }
+
+        // 一次业务失败不能清除其他请求已触发的扫描或监督故障。
+        let mut draining = BatchStatus {
+            failed: true,
+            rescan: true,
+        };
+        draining.attempt_failed(true, Execution, 1);
+        assert!(draining.failed && draining.rescan);
+    }
 
     #[test]
     fn reopening_inputs_preserves_budget_corruption_and_unknown_outcomes() {

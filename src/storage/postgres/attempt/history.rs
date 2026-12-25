@@ -80,7 +80,7 @@ impl Stopped {
         }
     }
 
-    pub(super) fn finishes_run(self, tries: i32) -> bool {
+    pub(crate) fn finishes_run(self, tries: i32) -> bool {
         match self {
             Self::Cancelled => true,
             Self::Failed(failure) => tries >= MAX_ATTEMPTS || !retryable(failure.reason().1),

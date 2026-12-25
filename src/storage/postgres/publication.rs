@@ -4,7 +4,7 @@ use super::{
     admission::canonical,
     attempt::{
         self, Claim,
-        success::{self, Locked, Winner},
+        success::{self, AttemptIdentity, Locked},
     },
 };
 use crate::{
@@ -18,6 +18,8 @@ use std::fmt;
 use tokio_postgres::{Transaction, error::SqlState};
 
 mod readback;
+mod status;
+pub(crate) use status::snapshot;
 mod sql;
 use attempt::tables;
 use readback::Scope;
@@ -136,11 +138,14 @@ pub(crate) fn inventory(binding: &str, members: &[Member]) -> Result<Inventory> 
         total = total
             .checked_add(member.content.len())
             .ok_or(Error::BudgetExceeded)?;
-        if total > MAX_BODY || member.descriptor.len() > 8192 || member.key.len() > 512 {
+        if total > MAX_BODY
+            || member.descriptor.len() > publication::DESCRIPTOR_LIMIT
+            || member.key.len() > 512
+        {
             return Err(Error::BudgetExceeded);
         }
-        let descriptor =
-            parse_record(member.descriptor.as_bytes(), 8192).map_err(|_| Error::Integrity)?;
+        let descriptor = parse_record(member.descriptor.as_bytes(), publication::DESCRIPTOR_LIMIT)
+            .map_err(|_| Error::Integrity)?;
         let (body, descriptor_digest) = canonical(&descriptor).map_err(|_| Error::Integrity)?;
         if member.content.is_empty()
             || body != member.descriptor
@@ -202,11 +207,22 @@ pub(crate) fn manifest(
 }
 
 pub(crate) async fn read(
-    mut session: AuthoritySession,
+    session: AuthoritySession,
     subject: &AuthenticatedSubject,
     kind: RunCommandKind,
     run: &CommandId,
 ) -> Result<Published> {
+    Ok(read_retaining(session, subject, kind, run, ()).await?.0)
+}
+
+/// 读取额度随原件一起移入阻塞验算，等待者退出也不会提前释放。
+pub(crate) async fn read_retaining<T: Send + 'static>(
+    mut session: AuthoritySession,
+    subject: &AuthenticatedSubject,
+    kind: RunCommandKind,
+    run: &CommandId,
+    retained: T,
+) -> Result<(Published, T)> {
     if !session.is_reader() {
         return Err(Error::Denied);
     }
@@ -218,7 +234,7 @@ pub(crate) async fn read(
         })
         .await?;
     drop(session);
-    captured.verify().await
+    captured.verify_retaining(retained).await
 }
 
 /// 仅原写者可作未发布判断。先锁原行，发现发布则在同一事务完整重读。

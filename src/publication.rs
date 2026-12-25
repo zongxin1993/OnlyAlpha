@@ -11,7 +11,9 @@ mod research;
 mod spot;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use spot::check_probe;
+mod query;
 mod reader;
+pub(crate) use query::{REPORT_FRAME, read_member, report_manager, snapshot};
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]
 mod tests;
@@ -19,6 +21,7 @@ mod tests;
 pub(crate) use tests::research_candidate;
 
 pub(crate) const LIMIT: usize = 128 << 20;
+pub(crate) const DESCRIPTOR_LIMIT: usize = 8 << 10;
 const RESEARCH: [&str; 4] = [
     "calculation_values",
     "causal_evidence",
