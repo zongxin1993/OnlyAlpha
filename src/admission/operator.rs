@@ -68,17 +68,26 @@ impl AdmissionOperator {
     pub fn from_env() -> Result<Self, AdmissionError> {
         let identity =
             env::var("ONLYALPHA_OPERATOR_SUBJECT_ID").map_err(|_| AdmissionError::Denied)?;
+        Self::with_writer(
+            AuthenticatedSubject::from_authenticated_identity(&identity)?,
+            Arc::new(ControlWriter::default()),
+        )
+    }
+
+    pub(crate) fn with_writer(
+        subject: AuthenticatedSubject,
+        writer: Arc<ControlWriter>,
+    ) -> Result<Self, AdmissionError> {
         let root = env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT")
             .map(PathBuf::from)
             .filter(|root| root.is_absolute())
             .ok_or(AdmissionError::Invalid)?;
-        let writer = Arc::new(ControlWriter::default());
         let settings = PostgresSettings::from_env().map_err(AdmissionError::Configuration)?;
         let write_ready = RuntimeGenerations::open(&root, settings.semantic_store())
             .and_then(|runtime| runtime.verify_current_image())
             .map_err(AdmissionError::from);
         Ok(Self {
-            subject: AuthenticatedSubject::from_authenticated_identity(&identity)?,
+            subject,
             settings,
             root,
             write_ready,
@@ -93,6 +102,12 @@ impl AdmissionOperator {
     }
 
     pub async fn dispatch(&self, operation: &str, body: &Value) -> Result<Value, Value> {
+        // 分支包含采集、受理和回测验证。把最大的分支状态留在一次分配中，
+        // 避免每层调用方的 Future 都内嵌整份状态，轮询和取消仍在原任务中。
+        Box::pin(self.dispatch_inner(operation, body)).await
+    }
+
+    async fn dispatch_inner(&self, operation: &str, body: &Value) -> Result<Value, Value> {
         if matches!(
             operation,
             "issue_research_novelty"
@@ -172,6 +187,12 @@ impl AdmissionOperator {
                     crate::storage::attempt::request_cancel(session,&self.subject,&original,kind).await?;
                     Ok(json!({"command_id":original.as_str(),"cancellation_recorded":true}))
                 }).await.map_err(admission_error)
+            }
+            "observe_research_preparation" => {
+                exact_fields(body, &["preparation_command_id"]).map_err(admission_error)?;
+                let preparation = command(&body["preparation_command_id"]).map_err(admission_error)?;
+                self.service.observe_research_preparation(&self.subject, &preparation)
+                    .await.map_err(admission_error)
             }
             "observe_run" => self.observe_run(body).await.map_err(admission_error),
             "describe_private_strategy_callback" => {

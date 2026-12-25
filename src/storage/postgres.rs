@@ -18,7 +18,7 @@ pub(crate) mod attempt;
 pub(super) mod factor_build;
 pub(crate) mod publication;
 mod session;
-pub(crate) use session::{AuthoritySession, AuthorityTransaction, ControlWriter, StorageError};
+pub(crate) use session::{AuthoritySession, AuthorityTransaction, ControlWriter, StorageError, WriteTurn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const INSPECTION_TIMEOUT: Duration = Duration::from_secs(15);

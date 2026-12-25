@@ -1,5 +1,6 @@
 //! Rust application boundary for binding and observing original finite-job commands.
 
+pub(crate) mod application;
 mod release;
 mod research;
 pub use operator::AdmissionOperator;
@@ -42,6 +43,7 @@ pub(crate) fn member_schema(role: &str) -> Result<String, AdmissionError> {
 ///
 /// The Rust host is responsible for authenticating the caller before creating
 /// this value. Request bodies must not be used to construct it.
+#[derive(Clone)]
 pub struct AuthenticatedSubject(String);
 
 impl AuthenticatedSubject {

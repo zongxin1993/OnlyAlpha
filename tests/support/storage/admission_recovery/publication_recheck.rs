@@ -163,7 +163,7 @@ pub(crate) async fn rejects_partial_backtest_preparation(
     original.close().await;
 }
 
-/// One controlled read fault on the deployment operator's single connection.
+/// 只在目标 SQL 上注入一次故障。只读预检与最终写事务可以使用不同的连接。
 pub(crate) async fn missing_read(
     sql: &'static [u8],
 ) -> (
@@ -202,24 +202,15 @@ async fn relay_connections(
     report: oneshot::Sender<()>,
 ) {
     let mut sessions = JoinSet::new();
-    let mut report = Some(report);
+    let report = Arc::new(Mutex::new(Some(report)));
     loop {
         tokio::select! {
             incoming = listener.accept() => {
-                let (mut client, _) = incoming.unwrap();
-                if armed.swap(false, Ordering::AcqRel) {
-                    let report = report.take().expect("每条用例只控制一次复核");
-                    if matches!(fault, ReadFault::Unavailable) {
-                        drop(client);
-                        report.send(()).unwrap();
-                    } else {
-                        let server = TcpStream::connect((&*target.0, target.1)).await.unwrap();
-                        sessions.spawn(async move { alter_record_read(client, server, fault, intercepted_query, report).await });
-                    }
-                } else {
-                    let mut server = TcpStream::connect((&*target.0, target.1)).await.unwrap();
-                    sessions.spawn(async move { tokio::io::copy_bidirectional(&mut client, &mut server).await.map(|_| ()) });
-                }
+                let (client, _) = incoming.unwrap();
+                let server = TcpStream::connect((&*target.0, target.1)).await.unwrap();
+                sessions.spawn(alter_record_read(
+                    client, server, fault, intercepted_query, armed.clone(), report.clone(),
+                ));
             }
             Some(result) = sessions.join_next() => {
                 if let Err(error) = result.unwrap() {
@@ -235,7 +226,8 @@ async fn alter_record_read(
     server: TcpStream,
     fault: ReadFault,
     intercepted_query: &'static [u8],
-    report: oneshot::Sender<()>,
+    armed: Arc<AtomicBool>,
+    report: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 ) -> io::Result<()> {
     // Forward each protocol frame immediately, as in the commit fault relay.
     // This connection may carry every transition of a single preparation.
@@ -260,6 +252,7 @@ async fn alter_record_read(
                 && body
                     .windows(intercepted_query.len())
                     .any(|bytes| bytes == intercepted_query)
+                && armed.swap(false, Ordering::AcqRel)
             {
                 awaiting_row.store(true, Ordering::Release);
             }
@@ -267,16 +260,22 @@ async fn alter_record_read(
         }
     };
     let read = async {
-        let mut report = Some(report);
         loop {
             let (tag, mut body) = read_frame(&mut reply).await?;
             if tag == b'D' && awaiting_row.swap(false, Ordering::AcqRel) {
-                let report = report.take().ok_or(io::ErrorKind::InvalidData)?;
+                let report = report
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or(io::ErrorKind::InvalidData)?;
                 match fault {
                     ReadFault::Missing => {}
                     ReadFault::Corrupt => corrupt_schema_version(&mut body)?,
                     ReadFault::Denied => return_other_owner(&mut body)?,
-                    ReadFault::Unavailable => unreachable!(),
+                    ReadFault::Unavailable => {
+                        report.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                        return Ok(());
+                    }
                 }
                 report.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
                 if matches!(fault, ReadFault::Missing) {

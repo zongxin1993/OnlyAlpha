@@ -21,10 +21,14 @@ macro_rules! takeover_cases {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn scenario(name: &'static str, work: impl Future<Output = ()>) {
-    report(format_args!("scenario start {name}"));
-    work.await;
-    report(format_args!("scenario end {name}"));
+fn scenario(name: &'static str, work: impl Future<Output = ()>) -> impl Future<Output = ()> {
+    // 在构造组合用例的 Future 前固定场景，避免外层轮询帧继续携带整个场景。
+    let work = Box::pin(work);
+    async move {
+        report(format_args!("scenario start {name}"));
+        work.await;
+        report(format_args!("scenario end {name}"));
+    }
 }
 
 #[cfg(target_os = "linux")]

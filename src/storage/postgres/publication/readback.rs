@@ -13,7 +13,7 @@ pub(super) struct Scope<'a> {
 struct Header {
     binding: Value,
     binding_id: String,
-    winner: Winner,
+    winner: AttemptIdentity,
     manifest: String,
     fingerprint: String,
     ids: References,
@@ -31,15 +31,25 @@ pub(super) struct Captured {
 impl Captured {
     /// 验算只使用快照内的原件，不再访问数据库，也不占用控制会话或异步执行线程。
     pub(super) async fn verify(self) -> Result<Published> {
+        Ok(self.verify_retaining(()).await?.0)
+    }
+
+    pub(super) async fn verify_retaining<T: Send + 'static>(
+        self,
+        retained: T,
+    ) -> Result<(Published, T)> {
         tokio::task::spawn_blocking(move || {
             self.head
                 .verify_members(&self.run, &self.members, &self.digests)?;
-            Ok(Published {
-                binding: self.head.binding,
-                members: self.members,
-                fingerprint: self.head.fingerprint,
-                attempt: self.head.winner.attempt,
-            })
+            Ok((
+                Published {
+                    binding: self.head.binding,
+                    members: self.members,
+                    fingerprint: self.head.fingerprint,
+                    attempt: self.head.winner.attempt,
+                },
+                retained,
+            ))
         })
         .await
         .map_err(|_| Error::Storage(StorageError::Unavailable))?
@@ -330,13 +340,13 @@ impl<'a> Scope<'a> {
         )?;
         let binding_id: String = row.try_get("binding_fingerprint")?;
         let (binding, ids) = self.binding(&row, &binding_id)?;
-        let winner = Winner {
+        let winner = AttemptIdentity {
             attempt: CommandId::parse(row.try_get("attempt_id")?).map_err(|_| Error::Integrity)?,
             worker: row.try_get("worker_id")?,
             number: row.try_get("attempt_number")?,
             fence: row.try_get("fence")?,
         };
-        winner.verify(tx, self.kind, self.run).await?;
+        winner.verify_winner(tx, self.kind, self.run).await?;
         let causal = match self.kind {
             RunCommandKind::Research => Some(row.try_get("causal")?),
             RunCommandKind::Backtest => None,
@@ -500,7 +510,7 @@ mod tests {
         Header {
             binding,
             binding_id: prepared.binding_fingerprint.clone(),
-            winner: Winner {
+            winner: AttemptIdentity {
                 attempt: CommandId::parse(&prepared.attempt).unwrap(),
                 worker: prepared.join["worker_id"].as_str().unwrap().to_owned(),
                 fence: 1,
@@ -695,6 +705,49 @@ mod tests {
         let mut bad = original();
         bad.members[0].content.push(' ');
         assert!(matches!(bad.verify().await, Err(Error::Integrity)));
+    }
+
+    #[test]
+    fn abandoned_reader_keeps_its_reservation_until_the_verifier_exits() {
+        use crate::memory::{MemoryCharge, MemoryManager};
+        use tokio::sync::oneshot;
+
+        // 占住唯一的验算线程，确保读者放弃等待时原件仍在工作队列里。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (binding, prepared) = research_candidate(&"a".repeat(64));
+        let captured = Captured {
+            run: CommandId::parse(binding["scope"]["run_id"].as_str().unwrap()).unwrap(),
+            head: research_row(binding, &prepared),
+            members: prepared.members,
+            digests: prepared.inventory.digests,
+        };
+        let manager = MemoryManager::new(1).unwrap();
+        let held = manager.try_reserve(MemoryCharge::workspace(1)).unwrap();
+        runtime.block_on(async {
+            let (entered, ready) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = wait.blocking_recv();
+            });
+            ready.await.unwrap();
+            let (done, returned) = oneshot::channel::<()>();
+            let mut read = Box::pin(captured.verify_retaining((held, done)));
+            tokio::select! {
+                biased;
+                _ = &mut read => panic!("验算线程尚不可用"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(read);
+            assert_eq!(manager.usage().available_bytes(), 0);
+            release.send(()).unwrap();
+            occupied.await.unwrap();
+            assert!(returned.await.is_err());
+            assert_eq!(manager.usage().available_bytes(), 1);
+        });
     }
 
     #[test]

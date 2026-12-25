@@ -570,6 +570,9 @@ impl AdmissionService {
         {
             return Ok(response(&selected));
         }
+        let image = (selected.phase == "INPUT_SELECTED")
+            .then(|| runtime.prepare_binding(KIND, id.subject, &work, generation))
+            .transpose()?;
         let bound = self
             .with_writer(async |session| {
                 session
@@ -581,8 +584,14 @@ impl AdmissionService {
                             let at = text(&row.accepted["accepted_at"])?
                                 .parse()
                                 .map_err(|_| Error::Corrupt)?;
-                            let binding =
-                                runtime.bind_work(KIND, id.subject, &work, generation, at)?;
+                            let binding = runtime.bind_work(
+                                image.as_ref().ok_or(Error::Corrupt)?,
+                                KIND,
+                                id.subject,
+                                &work,
+                                generation,
+                                at,
+                            )?;
                             let mut out = row.outputs.clone();
                             out["runtime_work_binding"] = binding;
                             transition(a.sql(), &mut row, "RUNNING", "WORK_BOUND", out).await?;
@@ -669,6 +678,8 @@ impl AdmissionService {
         let out = &registered.outputs;
         // A different work item may have appended to the journal during validation.
         // Reopen outside the writer and defer errors until after cancellation/drain.
+        // 保留验证退出证据直到原收尾事务完成。并发追加只能在此期间明确返回繁忙。
+        let binding = crate::runtime_generation::WORK_BINDING.read().await;
         let verified = result.as_ref().ok().map(|_| {
             runtime.verify_execution(
                 KIND,
@@ -681,8 +692,8 @@ impl AdmissionService {
         let freeze = command(&out["operations"]["freeze_command_id"])?;
         let qualify = command(&out["operations"]["qualification_command_id"])?;
         let promote = command(&out["operations"]["promotion_command_id"])?;
-        let finished = self
-            .with_writer(async |session| {
+        let finished = self.writer
+            .finish_validation(&self.settings, async |session| {
                 session
                     .durable(async |a| {
                         a.lock_commands([&id.preparation, &id.future, &freeze, &qualify, &promote])
@@ -764,6 +775,7 @@ impl AdmissionService {
                     .map(|(row, _hold)| row)
             })
             .await?;
+        drop(binding);
         if finished.state == "CANCELLED" {
             self.release_cancelled(id).await?;
         }

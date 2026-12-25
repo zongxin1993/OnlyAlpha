@@ -179,6 +179,23 @@ pub(crate) async fn read_preparation_record(
     read_preparation_record_by(tx, subject, namespace, command, kind, false).await
 }
 
+pub(crate) async fn read_research_preparation_by_id(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    namespace: &str,
+    preparation: &CommandId,
+) -> Result<OriginalPreparation, AdmissionError> {
+    read_preparation_record_by(
+        tx,
+        subject,
+        namespace,
+        preparation,
+        RunCommandKind::Research,
+        true,
+    )
+    .await
+}
+
 pub(crate) async fn read_backtest_preparation_by_id(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
@@ -436,7 +453,6 @@ pub(crate) async fn prepare_original(
     command: &CommandId,
     kind: RunCommandKind,
     document: &Value,
-    ready: Option<&Value>,
 ) -> Result<Value, AdmissionError> {
     let contract = PreparationContract::for_input(kind, &document["input"])?;
     let command_fp = contract.intent_fingerprint(subject, &document["input"])?;
@@ -460,22 +476,6 @@ pub(crate) async fn prepare_original(
     )
     .await
     .map_err(write_error)?;
-    if let Some(ready) = ready {
-        let (outputs, _) = canonical(ready)?;
-        tx.execute(
-            "UPDATE public.research_preparation SET revision=1,state='RUNNING',phase='FREEZING_INPUT'
-             WHERE command_id=$1::text::uuid AND revision=0",
-            &[&command.as_str()],
-        ).await.map_err(write_error)?;
-        let updated = tx.execute(
-            "UPDATE public.research_preparation SET revision=2,state='READY',phase='INPUT_READY',outputs_payload=$2
-             WHERE command_id=$1::text::uuid AND revision=1",
-            &[&command.as_str(), &outputs],
-        ).await.map_err(write_error)?;
-        if updated != 1 {
-            return Err(AdmissionError::Corrupt);
-        }
-    }
     insert_receipt(
         tx,
         command,
@@ -489,6 +489,34 @@ pub(crate) async fn prepare_original(
     Ok(
         json!({"command_id": command.as_str(), "accepted_fingerprint":fingerprint, "accepted_at":at}),
     )
+}
+
+/// 调用方已锁定原命令、核实原预约和实际输入。两个后继状态在同一事务内生效。
+pub(crate) async fn finish_research_preparation(
+    tx: &Transaction<'_>,
+    subject: &AuthenticatedSubject,
+    command: &CommandId,
+    outputs: &str,
+) -> Result<(), AdmissionError> {
+    let started = tx.execute(
+        "UPDATE public.research_preparation SET revision=1,state='RUNNING',phase='FREEZING_INPUT'
+         WHERE command_id=$1::text::uuid AND owner=$2 AND preparation_kind='FACTOR_RESEARCH'
+           AND revision=0 AND state='ACCEPTED' AND phase='ACCEPTED' AND outputs_payload='{}'",
+        &[&command.as_str(), &subject.id()],
+    ).await.map_err(write_error)?;
+    if started != 1 {
+        return Err(AdmissionError::Conflict);
+    }
+    let updated = tx.execute(
+        "UPDATE public.research_preparation SET revision=2,state='READY',phase='INPUT_READY',outputs_payload=$2
+         WHERE command_id=$1::text::uuid AND owner=$3 AND preparation_kind='FACTOR_RESEARCH'
+           AND revision=1 AND state='RUNNING' AND phase='FREEZING_INPUT'",
+        &[&command.as_str(), &outputs, &subject.id()],
+    ).await.map_err(write_error)?;
+    if updated != 1 {
+        return Err(AdmissionError::Conflict);
+    }
+    Ok(())
 }
 
 pub(crate) async fn insert_command(

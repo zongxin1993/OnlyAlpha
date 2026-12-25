@@ -2,7 +2,7 @@
 
 ## 当前入口与目标边界
 
-当前 Rust Backend 提供 [OnlyAlpha CLI](../cli.md)。正式 HTTP、OpenAPI 导出、MCP 和 WebSocket 服务待接入。仓库现有 [contracts](../../contracts/) 中的资产 Schema 和插件 WIT 各自服务原有边界，不能用于推断产品路由。
+当前 Rust Backend 提供 [OnlyAlpha CLI](../cli.md)。[常驻宿主](../cli.md#常驻宿主与批处理)通过部署管道调用共享应用层。管道帧只用于可信本机进程间通信，不是 Web 或 Agent 的产品接口。正式 HTTP、OpenAPI 导出、MCP 和 WebSocket 服务待接入。仓库现有 [contracts](../../contracts/) 中的资产 Schema 和插件 WIT 各自服务原有边界，不能用于推断产品路由。
 
 按 [ADR 0157](../adr/0157-rust-backend-root-layout.md) 和[工作台设计](web-workbench.md)，以下是各入口的职责。具体路径、操作名、字段、状态码、限额和版本随真实服务发布。文档示例、内部操作名和历史测试输入均不能作为可调用接口。
 

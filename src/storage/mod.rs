@@ -9,12 +9,12 @@ pub(crate) mod protected_files;
 pub(crate) use clickhouse::{
     Connection as ClickHouseConnection, expected_partition, physical_fields,
 };
-pub(crate) use postgres::ControlWriter;
+pub(crate) use postgres::{ControlWriter, WriteTurn};
 pub(crate) use postgres::admission::{
     OriginalPreparation, admission_receipt, backtest_run_id, canonical,
-    consume_backtest_reservation, insert_command, insert_receipt, observe_original_command,
-    preparation_identity_taken, prepare_original, read_backtest_preparation_by_id,
-    read_preparation, read_preparation_record, research_run_id, stamp,
+    consume_backtest_reservation, finish_research_preparation, insert_command, insert_receipt,
+    observe_original_command, preparation_identity_taken, prepare_original, read_backtest_preparation_by_id,
+    read_preparation, read_preparation_record, read_research_preparation_by_id, research_run_id, stamp,
 };
 pub(crate) use postgres::factor_build::{build_factor, read_ready_factor, read_ready_factors};
 pub(crate) use postgres::{AuthoritySession, AuthorityTransaction, StorageError};

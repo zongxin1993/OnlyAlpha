@@ -53,7 +53,7 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 
 产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
 
-根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本和参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `scripts/backend_tests.py --test cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
+根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本、常驻和单批执行入口及参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `scripts/backend_tests.py --test cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
 
 ### Web 工程与宿主边界
 
@@ -124,13 +124,13 @@ separate release units or external control APIs.
 
 一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 依据实际能力部署和验收，通用入口不预设操作系统或 CPU 架构。需要核对实际映像、权限隔离、信号或进程回收的操作，由相应平台适配实现并提供实测证据。缺少适配时只停止依赖它的操作。开发复用本机已有的 PostgreSQL 和 ClickHouse，开发 Compose 只托管这两项服务。构建和发现无凭据，部署签发、业务、计算和独立观察按用途隔离。容器重启与副本不能改变原 Run 的归属或单写会话。
 
-当前根包提供 CLI 和执行 Worker，服务入口待接入。Worker 按批认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。完整候选经原控制会话[原子发布](postgresql-job-publication.md)，后台可按原 Run 独立读回。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。阶段验收仍按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)单独取证。
+根包同时提供[常驻宿主和单批 Worker](cli.md#常驻宿主与批处理)。两者使用同一调度器认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。完整候选经原控制会话[原子发布](postgresql-job-publication.md)，后台可按原 Run 独立读回。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。阶段验收仍按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)单独取证。
 
 [内存管理](../src/memory.rs)在 Worker 控制宿主内协调逻辑字节额度。[作业资源](../src/worker/job_memory.rs)从重开原件前开始预留，随排队输入、监督任务和未发布候选移交。双槽并发许可、数据库执行权和内存预留分别核验。可重建缓存按领域管理，计算工作区按任务隔离，交易运行状态继续由 Runtime 及各业务组件维护。详见[作业内存管理](job-execution-contract.md#作业内存管理)。
 
 研究受理与 Worker 重开原件时都保留[输入失败原因](job-execution-contract.md#生命周期和失败分类)。单项超限不得裁剪样本，宿主临时容量不足时延后准备。已确认的发布可在原获胜许可下复核幂等性。提交结果未知时撤销不确定的会话，按原 Run 查证，禁止重发。任务进度、子进程正常退出和缓存命中均不能证明发布成功。
 
-第三阶段允许受理宿主释放单写锁后由 Worker 接管。第四阶段接入常驻服务时，按[控制调度约束](adr/0158-worker-heartbeat-and-control-session.md)保留唯一写会话、续租和收尾时隙，限制等待的普通请求。耗时的行情读取和输入装配在写事务外完成，短事务内重新确认授权、修订、冻结绑定及执行代际。按[产品传输契约](architecture/product-transport-contracts.md)分别查询原提交、Run 与当前 Attempt、指定发布的内容。每次按主体和资源授权，状态查询不读取完整报告，不另建任务状态表。
+按批接管时，受理宿主释放单写锁后由 Worker 接管。[4.1 常驻服务](superpowers/plans/2026-12-25-backend-stage-4-service.md)由同一控制宿主托管[应用用例](../src/admission/application.rs)和作业，复用现有计算子进程。网络传输和浏览器不持有写会话，放弃等待不取消已受理任务。按[控制调度约束](adr/0158-worker-heartbeat-and-control-session.md)保留唯一写会话、续租和收尾时隙，限制等待的普通请求。耗时的行情读取和输入装配在写事务外完成，短事务内重新确认授权、修订、冻结绑定及执行代际。按[产品传输契约](architecture/product-transport-contracts.md)分别查询原提交、Run 与当前 Attempt、指定发布的内容。每次按主体和资源授权，状态查询不读取完整报告，不另建任务状态表。由[工作绑定](../src/runtime_generation/work.rs)在本机追加前后核实原件与完整台账。只有同宿主对其他工作的合法绑定和释放可以更新在途作业的台账文件引用。外部替换、激活变化或本工作被释放仍令原证明失效。已登记的现货验证持有退出证据直至取得普通位置收尾。普通请求、输入准备和报告读取各有上限，资源不足不得裁剪样本或占用续租与收尾位置。正式服务只暴露已核验的执行能力，双市场整日模型在第五阶段接通。
 
 The target control API must remain responsive under bounded execution load. Execution workers may claim only work admitted to their exact implementation/Generation. Agent clients use the formal versioned API.
 External IO plugins (broker and data source) target the controlled I/O WASM profile in ADR 0155, loaded by wasm-host
