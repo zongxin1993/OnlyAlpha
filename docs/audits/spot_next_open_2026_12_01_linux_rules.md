@@ -4,6 +4,65 @@
 
 ## 来源和切换
 
+2026-12-25 同批切换执行件、验柱件和 BTCUSDT 规则。新工作按本节核验并重新安装、签发和激活。六柱探针保留模拟规则和时钟。已发布的 Run 仍按各自的原件查证。
+
+### 官方样本
+
+[现货日包与规则](../../test-data/crypto-backtest/binance-2026-12-01/spot/)保存四份原始字节。重新获取[官方日包](https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-01.zip)和同名 `.CHECKSUM`，核对[清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)的 ZIP、校验文件、唯一成员及其 1,440 根的时间网格。目录中的 `original.csv` 与唯一成员逐字节相同。
+
+向 [Binance 官方接口](https://data-api.binance.vision/api/v3/exchangeInfo?symbols=%5B%22BTCUSDT%22%5D) 发送 GET 请求，接受 JSON。HTTP 200，Date 为 2026-12-25 02:45:18 UTC，响应头记录的 SHA-256 为 `894ae5d56bac365c2b844e04fa45e3b7474e0775c80f7a3556dda629351adbe3`。原文 `serverTime=1798166718887` 对应 `1798166718887000000` 纳秒。本次规则只用于冻结模拟，不能据此推断交易所在 12 月 1 日的实际规则。
+
+| 对象 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| [单标的响应原文](../../test-data/crypto-backtest/binance-2026-12-01/spot/exchangeInfo.json) | 5,428 | `d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8` |
+| 规范 BTCUSDT 对象 | 5,015 | `f0c29a4e317fe5ad719f8d445bd6df37966f7a63a456ae7d096543a9e1f619db` |
+| [去掉自身指纹的规则快照](../../tests/support/storage/market_rule_fixture.rs) | 5,329 | `1a0b9e917b0f71d46a9f385a8d551a9b785561c2ddb612deec2d8b7b8d4512d0` |
+
+报价步长 0.01，数量步长 0.00001，市价最小名义额 5 USDT。市价上限 196.13607615 BTC，自身步长为零。[数量边界](../../plugs/onlyalpha-market-crypto/src/tests/spot_quantity.rs)允许 196.13607，拒绝 196.13608。精确上限本身不满足 LOT_SIZE。十组整日样本的最大目标 0.16844 BTC 仍低于该上限。
+
+历史查询另行保存[请求参数与收件时间](../../test-data/crypto-backtest/binance-2026-12-01/spot/history-pages.json)、[标的查询原文](../../test-data/crypto-backtest/binance-2026-12-01/spot/capture-lookup.json)和[两根分钟线原文](../../test-data/crypto-backtest/binance-2026-12-01/spot/capture-klines.json)。标的查询关闭权限集展示，不能替代规则快照。离线验证逐项对照日包前两行，将归档开闭时间从微秒换算到毫秒。
+
+### 组件复现
+
+本批使用 Rust 和 Cargo 1.99.1，锁文件 SHA-256 为 `fe7ffa2c2d2a57e209effbc737d520c91a3c2355aff801990b81af495d9a9df5`。在工程根目录按下列参数构建。每轮使用独立输出目录。将 Cargo 主目录、工具链和项目路径映射到稳定名称。用锁定的 wit-component 0.263.0 封装，关闭 debug names 并启用验证。以下命令中的 wasm-tools 对应 1.263.0。
+
+```sh
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=$PWD=/source"
+cargo build --target-dir target/execution --release --locked --offline --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component
+cargo build --target-dir target/history --release --locked --offline --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component --features historical-bars
+mkdir -p target/spot
+wasm-tools component new --debug-names=false target/execution/wasm32-unknown-unknown/release/onlyalpha_market_crypto_component.wasm -o target/spot/spot-probe.wasm
+wasm-tools component new --debug-names=false target/history/wasm32-unknown-unknown/release/onlyalpha_market_crypto_component.wasm -o target/spot/spot-history.wasm
+wasm-tools validate target/spot/spot-probe.wasm
+wasm-tools validate target/spot/spot-history.wasm
+```
+
+实际两轮同类 core 和组件逐字节相同。按 [WIT](../../contracts/wasm/v3/market.wit) 重开，最终组件无外部导入，分别只导出 market 和 market-history 1.0.0。交付前核对下表并将探针及父目录设为只读。构建差异须重新核实，禁止按候选自行覆盖预期值。
+
+| 对象 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| 执行 core | 2,253,935 | `2396d45c6b446fe3bc9b26ad44cb6f57dbc4ac19ce6b507204e13bf9ce83b069` |
+| 执行组件 | 2,282,960 | `1305fe41c9aa95247ed89537ab8720729787c8e0a013dc96c42dcd3e49a6d395` |
+| 验柱 core | 1,193,638 | `8219c34a4dc4730a22dc33cb2e33fc04dd4bad0e4db8730ae7ba061cbfc3649f` |
+| 验柱组件 | 1,191,289 | `1e3644bd105669bf8c7d2f8fa25182eec04258ab75990c37d5bdc9610bd37acb` |
+
+### 跨运行经济轨迹 v1
+
+按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)独立重建整数分信号、下一根开盘成交、半偶取整的本金与费用、账户变动及回撤。先复原 12 月 24 日的轨迹与反例，再切换参数。同日 262 买、261 卖，累计费用 316.77644797 USDT。期末现金 9022.17268635 USDT，持有 0.01 BTC，权益 9619.13588635 USDT，最大回撤 −0.03811135。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)逐字节一致。
+
+| 根数 | 成交 | 轨迹字节 | 参数指纹 | economic_trace_v1_sha256 |
+| ---: | ---: | ---: | --- | --- |
+| 6 | 2 | 5130 | `d0a4191e13126dbe21f5d801e825ac6510449e5b80f14091b71b1e27f75b1ffc` | `12d30aba47fea2347080329b1054a5163247f306c8017c1c672cb70d9c98dcba` |
+| 136 | 49 | 115897 | `ae0d159a5350598ada33263ebf8e14519ff8db27150a24178968d30e0e3d4000` | `267e610219b155f5fe655506a5ac472add1ec753f5eef01a505ae28d38c3f986` |
+| 360 | 125 | 310101 | `c2f871006c7c610388d1041c5bef85f3cf6e5004aec03e683e35ef2ed7d5f69e` | `437422a8a8da6e6276bffeae2b980c813c1fb822b76ee3b78c6525e66da85c97` |
+| 720 | 270 | 647659 | `58c080222a74b95d00b695e6a09a1ac90d502b51ccb60cac67dfab680f4f4ada` | `f39ab7924f729b1300fa8c44f16cd19646b69a59877ba8c0adc5e562f562eb86` |
+| 1440 | 523 | 1276390 | `690f780cf3c718a4f36604a6ba3b6453d82114181af7d1aafe9079d26105c718` | `bf004332aef2a63cf9086acc1a4c581c6e88d703ba4e008030abc160cba9b6a7` |
+| 12 | 3 | 9931 | `e6650368b0a68c0efe628645afeb0ef62ab987739055305ac1f4bfd8c63d6d49` | `afbe1b6d5611f0549f3ef8017b7cdc3ac5530be9fd297160494f6558b54be107` |
+
+分别从未改动的整日轨迹开始。第 262 笔成交费用末位加一得到 `3bd340ceeeb8948defb884a075e564f3f49ed7747158e758707f184b417c4591`。仅将账户点 1006 的估值权益末位加一得到 `d3f5d6dc09425018464538b56d8e75572bb460cf1a7a86dddf1716103d28ccbc`。
+
+## 2026-12-24 历史批次
+
 本批于 2026-12-24 更换现货执行、验柱组件和官方单标的响应。旧构建身份无法证明本次从锁定源码构建的实际组件，旧快照也无法证明这次取得的规则。两件组件和规则原件一起切换，六柱探针只更换执行件，继续使用原模拟时钟和模拟规则。原 Run 仍按自己的证据查证。本页后半部保留 2026-12-19 的实测、旧指纹和容量分析，不能用旧身份签发新工作。
 
 ### 构建与交付
@@ -33,7 +92,7 @@
 
 BTCUSDT 允许现货市价单。报价步长 0.01，数量步长 0.00001，市价最小名义额 5 USDT。市价数量上限从 238.86278204 增至 261.18198650 BTC，市价过滤器自身步长为零。与 LOT_SIZE 联合核对后，[边界断言](../../plugs/onlyalpha-market-crypto/src/tests/spot_quantity.rs)接受 261.18198，拒绝 261.18199，精确上限本身也不满足 LOT_SIZE。十组整日样本最高目标仅 0.16844 BTC，均未跨越变化区间。
 
-## 跨运行经济轨迹 v1
+### 2026-12-24 跨运行经济轨迹 v1
 
 重开[日源清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)所指的现货 ZIP、官方校验文件和唯一 CSV。三个摘要与[原件表](spot_next_open_2026_12_01_recertification.md#原件绑定和时钟)一致。逐行核对 1,440 根的开闭时刻，按标的精度重建规范柱，核对整日、前两根、12 根窗口和六根模拟柱的数组摘要，以及下表各窗口中逐柱摘要序列的指纹。
 

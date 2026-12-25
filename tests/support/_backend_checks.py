@@ -123,12 +123,16 @@ MARKET_WASM = "ONLYALPHA_BACKTEST_MARKET_WASM"
 LOCAL_INPUTS = {SERIES: "ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR", PROBE: MARKET_WASM}
 DAY_INPUT = "/inputs/day"
 LINUX_INPUTS = {SERIES: f"{DAY_INPUT}/spot/original.csv", PROBE: "/artifacts/spot-probe.wasm"}
+WORKER_FIXTURES = {
+    SERIES: ROOT / "test-data/crypto-backtest/binance-2026-12-01/spot/original.csv",
+    PROBE: ROOT / "target/spot/spot-probe.wasm",
+}
 LINUX_INPUT_DIGESTS = {
-    PROBE: "067bf772fd22afeb76aecdbcb74eb608c42ec2c023410a52fcc0d4bfa57df959",
+    PROBE: "1305fe41c9aa95247ed89537ab8720729787c8e0a013dc96c42dcd3e49a6d395",
     SERIES: "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
 }
-SPOT_HISTORY_SHA256 = "888d6790c8a86820876ec6f9fa066076c20225d181ba696fe06978f9c300027f"
-SPOT_SNAPSHOT_SHA256 = "b514f6abb3644700c13e7a7799a59ddc3e26f36a6b885359101db1310fcb2918"
+SPOT_HISTORY_SHA256 = "1e3644bd105669bf8c7d2f8fa25182eec04258ab75990c37d5bdc9610bd37acb"
+SPOT_SNAPSHOT_SHA256 = "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8"
 WORKER_SCHEDULE_CASES = CONTROL_CASES | set(LINUX_INPUTS)
 LEASE_DEADLINE = "attempt::lease_expiry_requires_the_same_attempt_and_database_deadline"
 PREPARATION = "storage_admission_observes_exact_backtest_v2_preparation"
@@ -1295,9 +1299,7 @@ def prepare_native_candidates(destination, *, purpose=None, scope=None, allocati
         record("cargo-lock.txt", lock)
         record("cargo-closure.txt", graph)
         record("rustc-version.txt", compiler)
-        probe = Path(LINUX_INPUTS[PROBE])
-        if build.container:
-            probe = Path.home() / ".config/onlyalpha/dev-33" / probe.relative_to("/")
+        probe = WORKER_FIXTURES[PROBE]
         target_digest(probe, LINUX_INPUT_DIGESTS[PROBE])
         copy(probe, "spot-probe.wasm", 0o400)
         program = build.backend("storage")
@@ -2010,7 +2012,7 @@ def probe_step(flow, index, stage, verified):
     return index + 1
 
 
-WINDOW_TRACE = "4cefe6db1a47f623c1ed8c0ebb2363928e1671acb8259450d4efa36731c0b5b3"
+WINDOW_TRACE = "afbe1b6d5611f0549f3ef8017b7cdc3ac5530be9fd297160494f6558b54be107"
 COMPLETION_FIELDS = {
     "SPOT_COMPLETION_CONTROL": (
         "run attempt child worker generation number fence exit_code signal reaped child_lifetime "
@@ -2541,7 +2543,7 @@ def verify_source_start(elapsed_ns):
 
 def verify_source_executions(before, after, facts):
     """每一条经济轨迹都与独立整日答案比较，按原命令核对实际新增历史。"""
-    trace = "5afc9e97115b5b62fc7aed0c2f725f0086393da0617da8debf00d54f3650d5f1"
+    trace = "bf004332aef2a63cf9086acc1a4c581c6e88d703ba4e008030abc160cba9b6a7"
     digest = r"[0-9a-f]{64}"
     seen = set()
     added = set()
@@ -2802,7 +2804,7 @@ def terminal_component():
         raise ValueError("末帧专项需要规范的只读 spot-probe.wasm")
     parent = tool_identity(path.parent.lstat())
     before = path.lstat()
-    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_283_029
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_282_960
             or (before.st_mode | path.parent.stat().st_mode) & 0o222):
         raise ValueError("末帧专项组件或目录不符合只读要求")
     digest = target_digest(path, LINUX_INPUT_DIGESTS[PROBE])
@@ -3905,8 +3907,8 @@ def source_arguments(context, generation, variant, args):
 def market_rule_inputs(directory):
     """只按已认证的两件 WASM 与同一份官方快照取原件，无需读取任何登录或签发配置。"""
     inputs = {}
-    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_191_238),
-                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_283_029),
+    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_191_289),
+                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_282_960),
                               (SPOT_SNAPSHOT_SHA256, "json", 5_428)):
         name = f"{digest}.{ext}"
         data = role_record(directory / name, size)
@@ -3933,7 +3935,7 @@ def development_rule(namespace):
         configuration=dict(schema_version=1, rule_version="spot-2026-12-01", market="CRYPTO_SPOT",
                            instrument="BTCUSDT.BINANCE", calendar="UTC_CONTINUOUS", basis="FROZEN_SIMULATION",
                            period_minutes=1, from_ns=1796083200000000000, until_ns=1796169600000000000,
-                           captured_at_ns=1798086105888000000, snapshot_sha256=SPOT_SNAPSHOT_SHA256),
+                           captured_at_ns=1798166718887000000, snapshot_sha256=SPOT_SNAPSHOT_SHA256),
         execution_market=dict(**plugin, implementation="rust-component", host_runtime_version="onlyalpha-wasm-host/3.0.0",
                               products=["CRYPTO_SPOT", "CRYPTO_USDM", product], selected_product=product,
                               world="onlyalpha:provider/market-provider@1.0.0", component_handles=16,
@@ -10173,9 +10175,7 @@ def linux_worker(selected):
     needed = linux_worker_inputs(ordered)
     inputs = {}
     for key in needed:
-        path = Path(LINUX_INPUTS[key])
-        if use_build_container():
-            path = Path.home() / ".config/onlyalpha/dev-33" / path.relative_to("/")
+        path = WORKER_FIXTURES[key] if use_build_container() else Path(LINUX_INPUTS[key])
         target_digest(path, LINUX_INPUT_DIGESTS[key])
         inputs[key] = (path, LINUX_INPUTS[key])
     progress = Progress("worker-local")

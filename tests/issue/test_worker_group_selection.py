@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import csv
+import json
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,7 +17,47 @@ from support._backend_checks import (
 )
 
 
+def check_spot_history_capture(day_root: Path):
+    for file, digest in (
+        ("history-pages.json", "56393c29675f9e571513e2009329b9ced925751fdb4d777a666a47969267e2b5"),
+        ("capture-lookup.json", "09f1ac22c0eadb87f148df8ff40e92842ecc2339c76c34a1cb22784c5679c2bc"),
+        ("capture-klines.json", "e2d5ea8d1f764559585c70cb49c34e13e203e0c28e7dc49c011e0002b91f485f"),
+    ):
+        checks.target_digest(day_root / file, digest)
+    lookup = json.loads((day_root / "capture-lookup.json").read_bytes())
+    if [item["symbol"] for item in lookup["symbols"]] != ["BTCUSDT"]:
+        raise ValueError("历史查询只允许冻结 BTCUSDT")
+    with (day_root / "original.csv").open(encoding="ascii", newline="") as stream:
+        rows = csv.reader(stream)
+        expected = [next(rows), next(rows)]
+    for row in expected:
+        # 归档按微秒记录开闭时间，REST 接口返回毫秒和整数成交笔数。
+        row[0], row[6], row[8] = int(row[0]) // 1000, int(row[6]) // 1000, int(row[8])
+    if json.loads((day_root / "capture-klines.json").read_bytes()) != expected:
+        raise ValueError("历史查询与官方日包前两根分钟线不符")
+
+
 def check_worker_group_selection():
+    # 本机无库验证只依赖工程中的官方原件和当次构建，不要求交付部署配对。
+    day_root = checks.ROOT / "test-data/crypto-backtest/binance-2026-12-01/spot"
+    rules = day_root / "exchangeInfo.json"
+    checks.target_digest(rules, checks.SPOT_SNAPSHOT_SHA256)
+    capture = json.loads(rules.read_bytes())["serverTime"] * 1_000_000
+    choice = checks.development_rule("b89e0472-d25d-4d93-8719-f01258c08041")
+    if choice["configuration"]["captured_at_ns"] != capture:
+        raise ValueError("规则时标与官方响应不符")
+    pins = json.loads((day_root.parent.parent / "usdm-official-day-sources-2026-12-01.json").read_bytes())
+    spot = pins["archives"]["spot"]
+    for file, key in (("official-zip.body", "zip"), ("official-checksum.body", "checksum"), ("original.csv", "csv")):
+        checks.target_digest(day_root / file, spot[key + "_sha256"])
+    with zipfile.ZipFile(day_root / "official-zip.body") as archive:
+        if (archive.namelist() != [pins["csv_member"]]
+                or archive.read(pins["csv_member"]) != (day_root / "original.csv").read_bytes()):
+            raise ValueError("仓库中的现货序列不是官方归档的唯一原件")
+    check_spot_history_capture(day_root)
+    if (checks.WORKER_FIXTURES != {SERIES: day_root / "original.csv", PROBE: checks.ROOT / "target/spot/spot-probe.wasm"}
+            or checks.LINUX_INPUT_DIGESTS[SERIES] != spot["csv_sha256"]):
+        raise ValueError("Worker 现货输入未绑定工程样本或当次构建")
     probe_path = checks.LINUX_INPUTS[PROBE]
     series_path = checks.LINUX_INPUTS[SERIES]
     day = checks.LOCAL_INPUTS[SERIES]
