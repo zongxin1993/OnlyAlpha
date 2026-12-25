@@ -21,7 +21,7 @@ onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-market-cn-ashare = { path = "../onlyalpha-market-cn-ashare" }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
 sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
 jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

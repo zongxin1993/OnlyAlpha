@@ -55,7 +55,7 @@ const START_MS: i64 = 1_796_083_200_000;
 const RULES: &str = "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8";
 const CAPTURE_NS: i64 = 1_798_166_718_887_000_000;
 const FINGERPRINT: &str = "1a0b9e917b0f71d46a9f385a8d551a9b785561c2ddb612deec2d8b7b8d4512d0";
-const COMPONENT: &str = "1305fe41c9aa95247ed89537ab8720729787c8e0a013dc96c42dcd3e49a6d395";
+const COMPONENT: &str = "50684bc0082fefea49b3b8af49e0652ad35769d5f9c415b888e995203db97aa5";
 const PRODUCT: &str = "BINANCE_SPOT_EXPERIMENTAL_NEXT_OPEN";
 
 // 默认 2/3、0.01 BTC 始终走逐根核算表。另选 G16 时仅接受完整官方日和下列精确组合。
@@ -195,7 +195,7 @@ impl Inputs {
         )?;
         let wasm = read(
             Path::new(&env::var("ONLYALPHA_BACKTEST_MARKET_WASM")?),
-            2_282_960,
+            2_282_725,
             COMPONENT,
         )?;
         let executable = sha256_hex(&fs::read(env::current_exe()?)?);

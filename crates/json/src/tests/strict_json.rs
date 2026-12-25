@@ -44,6 +44,10 @@ fn nested_object_member_budget_applies_to_raw_and_constructed_values() {
         ..limits()
     };
     assert!(parse(br#"{"a":{"b":1}}"#, &cap).is_ok());
+    // 第二个不同的键已超预算，不应收集整个尾部才报告后面的重复键。
+    for raw in [br#"{"a":1,"b":2,"a":3}"#, br#"{"b":1,"a":2,"b":3}"#] {
+        assert_eq!(parse_value(raw, &cap), Err(JsonError::ResourceLimit));
+    }
     assert!(matches!(
         parse(br#"{"a":{"b":1,"c":2}}"#, &cap),
         Err(JsonError::ResourceLimit)
@@ -70,6 +74,32 @@ fn marker_objects_remain_objects_and_numbers_remain_exact() {
         document.value()["decimal"].to_string(),
         "1.0000000000000001"
     );
+}
+
+#[test]
+fn document_members_preserve_raw_tokens_without_reinterpreting_reserved_objects() {
+    let raw = r#" { "values" : [ 1e+3 , {"$serde_json::private::RawValue":"[1]"} ] , "z" : -0 } "#;
+    let document = parse(raw.as_bytes(), &limits()).unwrap();
+    let fields = document.object_fields().unwrap();
+    assert_eq!(fields["z"], "-0");
+    assert_eq!(
+        fields["values"],
+        r#"[ 1e+3 , {"$serde_json::private::RawValue":"[1]"} ]"#
+    );
+    assert_eq!(
+        document.value()["values"][1]["$serde_json::private::RawValue"],
+        "[1]"
+    );
+    assert_eq!(
+        parse_record(raw.as_bytes(), raw.len()),
+        Err(JsonError::Syntax)
+    );
+    for malformed in [r#"{"x":1 "y":2}"#, "[0,]", "[0 1]", r#"{"x":1} []"#] {
+        assert_eq!(
+            parse_value(malformed.as_bytes(), &limits()),
+            Err(JsonError::Syntax)
+        );
+    }
 }
 
 #[test]

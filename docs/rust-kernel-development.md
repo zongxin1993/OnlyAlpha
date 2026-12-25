@@ -60,8 +60,8 @@ The Domain library uses the following pinned community-maintained dependencies f
   applies ADR 0140 precision and rounding explicitly. The unconditional `libm` dependency remains even without calling math APIs.
 - `num-integer = 0.1.46` (rust-num, MIT/Apache-2.0): directly used gcd and div/rem for reduced rational division. Terminating ratios
   become exact decimals; non-terminating ratios round the integer quotient once to 28 digits/HALF_EVEN, without a rounded inverse.
-- `serde_json = 1.0.154` (serde-rs, MIT/Apache-2.0): only `std` and `arbitrary_precision`. Financial fields remain strings;
-  machine-width integer probes and floating-point conversion are not validators for arbitrary integer facts. Map keys use the
+- `serde_json = 1.0.157` (serde-rs, MIT/Apache-2.0) uses `std` and `arbitrary_precision`. Financial fields remain strings.
+  Machine-width integer probes and floating-point conversion are not validators for arbitrary integer facts. Map keys use the
   default sorted representation. `preserve_order`, `unbounded_depth` and derive features are not admitted.
 
 - `jiff = 0.2.38` (Andrew Gallant, MIT/Unlicense): only `std`; civil Gregorian dates, wall times and checked date arithmetic.

@@ -1,4 +1,5 @@
 use crate::{Prepared, Record, digest, support};
+use serde_json::__private157::NumberTestingExt as _;
 use serde_json::{Number, Value, json};
 
 fn prepared() -> Prepared {

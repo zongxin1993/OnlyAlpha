@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::__private157::NumberTestingExt as _;
 
 const BOUNDARY: u64 = 1_796_140_800_007_000_000;
 const ONE_MS: u64 = 1_000_000;
