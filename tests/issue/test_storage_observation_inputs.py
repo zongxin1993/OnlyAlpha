@@ -18,16 +18,22 @@ from support.libraries import checked_discovery
 def check_http_receipts():
     facts = []
     history = {}
-    # A 发布双市场研究、旧回测和双市场分钟回测，B 发布一对，最后再取消一对。
-    kinds = ("RESEARCH", "RESEARCH", "BACKTEST", "BACKTEST", "BACKTEST",
+    # A 发布两份研究、下一开盘回测和两个市场各两次独立分钟回测。B 发布一对，再取消一对。
+    kinds = ("RESEARCH", "RESEARCH", "BACKTEST",
+             "BACKTEST", "BACKTEST", "BACKTEST", "BACKTEST",
              "RESEARCH", "BACKTEST", "RESEARCH", "BACKTEST")
     for index, kind in enumerate(kinds, 1):
         command = str(UUID(int=index, version=4))
         run = derived_run(kind, command)
         facts.append(f"receipt {kind} {run} {command}")
         history[kind, run, command] = str(index)
-    for n in (2, 4, 6, 8):
+    for n in (2, 4, 6, 8, 10):
         reject("预期工作集", verify_change, {}, dict(list(history.items())[:n]), facts[:n], HTTP_PUBLICATION)
+    # 旧批次只为每个市场保留首个 Run，缺少两份复跑，不能抵扣本轮验收。
+    prior = [i for i in range(len(facts)) if i not in (4, 6)]
+    keys = list(history)
+    reject("预期工作集", verify_change, {}, {keys[i]: history[keys[i]] for i in prior},
+           [facts[i] for i in prior], HTTP_PUBLICATION)
     reject("重复", verify_change, {}, history, facts[:-1] + [facts[1]], HTTP_PUBLICATION)
     reject("新增作业", verify_change, {}, {}, facts, HTTP_PUBLICATION)
     verify_change({}, history, facts, HTTP_PUBLICATION)
