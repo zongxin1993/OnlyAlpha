@@ -63,7 +63,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                suite: [backend, plug, api]
+                suite: [backend, plug, api, mcp]
         steps:
             - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 准备锁定的依赖
@@ -98,32 +98,3 @@ jobs:
                   command = [sys.executable, "scripts/issue_tests.py", "--area", "offline"]
                   status = subprocess.call(command, close_fds=True)
                   sys.exit(status if status >= 0 else 128 - status)
-
-    interface-readiness:
-        name: 核对 ${{ matrix.protocol }} 未就绪报告
-        runs-on: ubuntu-latest
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - protocol: MCP
-                      entry: scripts/mcp_tests.py
-        steps:
-            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-            - name: 核对退出码及零用例报告
-              env:
-                  ENTRY: ${{ matrix.entry }}
-                  PROTOCOL: ${{ matrix.protocol }}
-              shell: python
-              run: |
-                  import os
-                  import subprocess
-                  import sys
-
-                  expected = f"{os.environ['PROTOCOL']} 未就绪，执行 0 项\n"
-                  result = subprocess.run([sys.executable, os.environ["ENTRY"]], capture_output=True)
-                  if result.returncode != 3 or result.stdout or result.stderr != expected.encode():
-                      sys.stdout.buffer.write(result.stdout)
-                      sys.stderr.buffer.write(result.stderr)
-                      raise SystemExit(f"未就绪报告不符，退出码 {result.returncode}")
-                  print(f"::warning::{expected.rstrip()}")

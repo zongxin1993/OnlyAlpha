@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
+#[path = "../mcp/test_mcp_publication.rs"]
+mod mcp;
+
 const OWNER: &str = "onlyalpha-storage-operator";
 const LIMIT: usize = 1 << 20;
 struct Api {
@@ -29,6 +32,7 @@ struct Api {
     reader: String,
     other: String,
     restricted: String,
+    agents: mcp::Agents,
 }
 fn string(v: &Value) -> &str {
     v.as_str().expect("精确文本缺失")
@@ -38,7 +42,7 @@ impl Api {
     async fn serve(slot: &'static str, generation: &str, source: &Value) -> (Self, Operator) {
         let fresh = || unique_command().as_str().to_owned();
         let (writer, reader, other, restricted) = (fresh(), fresh(), fresh(), fresh());
-        let grant = |token: &str, subject: &str, access: &str| json!({"token_sha256":sha256(token.as_bytes()),"subject":subject,"access":access});
+        let grant = |token: &str, subject: &str, access: &str| json!({"token_sha256":sha256(token.as_bytes()),"subject":subject,"access":access,"mcp":true});
         let mut grants = json!([
             grant(&writer, OWNER, "operate"),
             grant(&reader, OWNER, "observe"),
@@ -59,6 +63,7 @@ impl Api {
             .timeout(WAIT * 6)
             .build()
             .unwrap();
+        let agents = mcp::Agents::connect(address, &writer, &reader, &other, &restricted).await;
         (
             Self {
                 slot,
@@ -70,6 +75,7 @@ impl Api {
                 other,
                 restricted,
                 client,
+                agents,
             },
             host,
         )
@@ -207,11 +213,14 @@ impl Api {
         );
         self.call(&self.reader, "research", Some(&record), 403)
             .await;
+        self.agents
+            .research_preparation(&factor, &cert, &record, &prepared, &recovered, &decision)
+            .await;
         record
     }
     async fn research(&self, record: Value, queue: &mut Queue) -> String {
         let record = self.prepare_research(record).await;
-        let receipt = self.post("research", &record).await;
+        let receipt = self.admit_research_across_transports(&record).await;
         assert_eq!(receipt["command_id"], record["command_id"]);
         admitted("RESEARCH", &receipt);
         let run = string(&receipt["run_id"]);
@@ -246,6 +255,7 @@ impl Api {
             receipt
         );
         let pin = string(&status["publication_fingerprint"]);
+        let reader = self.reopen_publication(&receipt, &status).await;
         for key in [
             "calculation_values",
             "statistics",
@@ -256,11 +266,15 @@ impl Api {
             self.call(&self.other, &url, None, 403).await;
             self.call(&self.restricted, &url, None, 403).await;
             let member = self.get(&url).await;
+            self.agents
+                .research_member(&reader, run, pin, key, &member)
+                .await;
             assert_eq!(member["attempt_id"], status["attempt_id"]);
             assert_eq!(member["publication_fingerprint"], pin);
             let raw = string(&member["content"]);
             assert!(parse_record(raw.as_bytes(), 16 << 20).is_ok());
         }
+        reader.close().await;
         run.into()
     }
 
@@ -340,8 +354,18 @@ impl Api {
             RunCommandKind::Research => ("RESEARCH", "research"),
             RunCommandKind::Backtest => ("BACKTEST", "backtests"),
         };
+        let submit = async {
+            match job {
+                RunCommandKind::Research => (self.post(base, body).await, None),
+                RunCommandKind::Backtest => {
+                    let pending = self.submit_mcp("admit_backtest", body).await;
+                    let receipt = self.recover_mcp_backtest(&body["command_id"]).await;
+                    (receipt, Some(pending))
+                }
+            }
+        };
         // 在提交前开始观察计算子进程。只延迟其输入 EOF，不改写派发帧、不干预终态。
-        let (held, receipt) = tokio::join!(biased; host.hold_compute_eof(job),self.post(base,body));
+        let (held, (receipt, pending)) = tokio::join!(biased; host.hold_compute_eof(job), submit);
         admitted(kind, &receipt);
         assert_eq!(receipt["command_id"], body["command_id"]);
         let run = string(&receipt["run_id"]);
@@ -359,6 +383,18 @@ impl Api {
                 .await;
             assert_eq!(self.get(&path).await, active);
         }
+        self.verify_attempt(queue, kind, &receipt, &active, "ACTIVE")
+            .await;
+        let pending = match pending {
+            Some(initial) => initial,
+            None => self.submit_mcp("admit_research", body).await,
+        };
+        self.abandon_mcp_reply(pending, job, &receipt, &active)
+            .await;
+        if job == RunCommandKind::Backtest {
+            assert_eq!(self.post(base, body).await, receipt);
+        }
+        assert_eq!(self.get(&path).await, active);
         self.verify_attempt(queue, kind, &receipt, &active, "ACTIVE")
             .await;
 
@@ -386,6 +422,7 @@ impl Api {
         .expect("已接收的在途取消未收敛");
         assert_eq!(self.post(&route, &cancel).await, reply);
         assert_eq!(self.get(&path).await, final_status);
+        self.agents.cancelled(job, &final_status).await;
         let lookup = format!("{base}/submissions/{}", string(&receipt["command_id"]));
         assert_eq!(self.get(&lookup).await["receipt"], receipt);
         let member = format!("{path}/publications/{}/statistics", "0".repeat(64));
@@ -465,14 +502,20 @@ impl Api {
         );
         failed(&out, id, "OUTCOME_UNKNOWN");
         assert!(!String::from_utf8_lossy(&out.stderr).contains(string(&receipt["run_id"])));
+        assert_eq!(
+            out.stderr,
+            format!("OUTCOME_UNKNOWN 提交 ID {id:?}\n").as_bytes()
+        );
         receipt
     }
 
     async fn ready_backtest(&self, prep: &Value) -> Value {
         let start = self.post("backtests/preparations", prep).await;
         assert_eq!(start["state"], "ACCEPTED");
+        self.agents.prepare_backtest(prep, &start).await;
         let ready = self.post("backtests/preparations/advance", prep).await;
         assert_eq!(ready["state"], "READY");
+        self.agents.ready_backtest(prep, &ready).await;
         assert_eq!(
             self.post("backtests/preparations/advance", prep).await,
             ready
@@ -525,10 +568,12 @@ impl Api {
         let tx = client.transaction().await.unwrap();
         tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.product-command:' || $1::text, 0))",&[&id]).await.unwrap();
         failed(&lookup().await, id, "UNRESOLVED");
+        self.agents.submission_state(id, "UNRESOLVED").await;
         tx.rollback().await.unwrap();
         drop(client);
         driver.await.unwrap().unwrap();
         failed(&lookup().await, id, "NOT_ACCEPTED");
+        self.agents.submission_state(id, "NOT_ACCEPTED").await;
         failed(
             &self.cli(self.address, &self.other, &args).await,
             id,
@@ -538,6 +583,7 @@ impl Api {
         data.as_object_mut().unwrap().remove("command_id").unwrap();
         self.call(&self.reader, "backtests", Some(&body), 403).await;
         self.call(&self.other, "backtests", Some(&body), 403).await;
+        self.agents.reject_confirmation(&body).await;
         let receipt = self.lost_reply(&data, id).await;
         admitted("BACKTEST", &receipt);
         let run = string(&receipt["run_id"]);
@@ -555,6 +601,13 @@ impl Api {
             );
         }
         assert_eq!(self.get(&original).await["receipt"], receipt);
+        self.agents.recover_reply(id, &receipt).await;
+        let outsider = self.cli(self.address, &self.other, &args).await;
+        failed(&outsider, id, "DENIED");
+        assert_eq!(
+            outsider.stderr,
+            format!("DENIED 提交 ID {id:?}\n").as_bytes()
+        );
         let confirmed = self
             .call(
                 &self.reader,
@@ -581,8 +634,10 @@ impl Api {
         std::fs::remove_file(file).unwrap();
         assert_eq!(confirmed.status.code(), Some(0));
         assert_eq!(self.post("backtests", &body).await, receipt);
+        self.agents.confirm(&body, &receipt).await;
         body["preparation_fingerprint"] = "e".repeat(64).into();
         self.call(&self.writer, "backtests", Some(&body), 409).await;
+        self.agents.reject_conflict(&body).await;
         let state = self.published(&url).await;
         self.verify_attempt(queue, "BACKTEST", &receipt, &state, "SUCCEEDED")
             .await;
@@ -595,6 +650,9 @@ impl Api {
         self.call(&self.reader, &path.replace(pin, &"0".repeat(64)), None, 409)
             .await;
         let result = self.get(&path).await;
+        let reader = self.reopen_publication(&receipt, &state).await;
+        self.agents.statistics(&reader, run, pin, &result).await;
+        reader.close().await;
         assert_eq!(
             result["strategy_revision_fingerprint"],
             prep["strategy_revision_fingerprint"]
@@ -704,6 +762,7 @@ async fn run_pair(slot: &'static str, generation: &str, release: &Value, cancel:
         let run = api.research(research, &mut queue).await;
         api.backtest(&request, &mut queue, &run).await;
     }
+    api.agents.close().await;
     host.shutdown_http().await;
     queue.close().await;
 }

@@ -1,0 +1,285 @@
+use super::*;
+#[path = "../support/mcp.rs"]
+mod client;
+use client::Agent;
+
+const OBSERVE: &str = "mcp-onlyalpha-read-only-test-bearer";
+const OPERATE: &str = "mcp-onlyalpha-operator-test-bearer";
+const HTTP: &str = "mcp-onlyalpha-http-only-test-bearer";
+
+async fn endpoint() -> Endpoint {
+    let config = json!([
+        {"subject":"reader","access":"observe","token_sha256":sha256_hex(OBSERVE.as_bytes()),"mcp":true},
+        {"subject":"writer","access":"operate","token_sha256":sha256_hex(OPERATE.as_bytes()),"mcp":true},
+        {"subject":"writer","access":"operate","token_sha256":sha256_hex(HTTP.as_bytes())},
+    ]);
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = Endpoint::listen(
+        socket,
+        grants(&config.to_string()).unwrap(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(TcpListener::bind(host.address).await.is_err());
+    host
+}
+
+#[tokio::test]
+async fn negotiates_and_filters_the_actual_catalog() {
+    let mut host = endpoint().await;
+    let read = Agent::connect(host.address, OBSERVE).await;
+    let mut names = vec![
+        "validate_factor",
+        "research_preparation",
+        "observe_novelty",
+        "research_receipt",
+        "research_run",
+        "research_member",
+        "read_preparation",
+        "backtest_receipt",
+        "backtest_run",
+        "statistics",
+    ];
+    let catalog = read.0.list_all_tools().await.unwrap();
+    let keys = |tools: &[rmcp::model::Tool]| {
+        let mut keys: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+        keys.sort();
+        keys
+    };
+    names.sort();
+    assert_eq!(keys(&catalog), names);
+    assert_eq!(
+        read.result("admit_research", &json!({}), true).await["code"],
+        "DENIED"
+    );
+    read.close().await;
+    let write = Agent::connect(host.address, OPERATE).await;
+    names.extend([
+        "prepare_research",
+        "issue_novelty",
+        "admit_research",
+        "prepare_backtest",
+        "advance_backtest",
+        "admit_backtest",
+    ]);
+    names.sort();
+    let catalog = write.0.list_all_tools().await.unwrap();
+    assert_eq!(keys(&catalog), names);
+    for tool in &catalog {
+        assert_eq!(tool.input_schema["type"], "object");
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+        assert!(
+            !json!(tool.input_schema.as_ref())
+                .to_string()
+                .contains("$ref")
+        );
+    }
+    for (name, body, code) in [
+        (
+            "admit_backtest",
+            json!({"market":"USD_M"}),
+            "CAPABILITY_NOT_READY",
+        ),
+        ("admit_research", json!({"subject":"other"}), "INVALID"),
+        (
+            "statistics",
+            json!({"run_id":"x","fingerprint":"invalid"}),
+            "INVALID",
+        ),
+    ] {
+        assert_eq!(write.result(name, &body, true).await["code"], code);
+    }
+    assert!(
+        write
+            .0
+            .call_tool(rmcp::model::CallToolRequestParams::new("deploy"))
+            .await
+            .is_err()
+    );
+    assert!(host.calls.try_recv().is_err());
+    write.close().await;
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_invalid_envelopes_before_dispatch() {
+    let mut host = endpoint().await;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let url = format!("http://{}/mcp", host.address);
+    let request = || {
+        http.post(&url)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .header("MCP-Protocol-Version", "2025-06-18")
+    };
+    let raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let post = || request().bearer_auth(OPERATE);
+    let base = || {
+        http.post(&url)
+            .bearer_auth(OPERATE)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+    };
+    assert_eq!(
+        http.get(&url)
+            .bearer_auth(OBSERVE)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    let response = post().body(raw).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.headers().get("Mcp-Session-Id").is_none());
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    for (req, status) in [
+        (request(), 401),
+        (base(), 400),
+        (base().header("MCP-Protocol-Version", "2025-11-25"), 400),
+        (
+            post()
+                .header("Mcp-Session-Id", "x")
+                .header("Mcp-Session-Id", "x"),
+            400,
+        ),
+        (request().bearer_auth(HTTP), 403),
+        (post().bearer_auth(OBSERVE), 401),
+        (post().header("Host", "not-local.invalid"), 403),
+        (post().header("Origin", "https://example.invalid"), 403),
+        (post().header("MCP-Protocol-Version", "2025-06-18"), 400),
+        (post().header("Mcp-Session-Id", "stale"), 404),
+        (post().header("content-type", "application/json"), 415),
+    ] {
+        assert_eq!(
+            req.body(raw).send().await.unwrap().status().as_u16(),
+            status
+        );
+    }
+    for body in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"research_run","arguments":{"run_id":"1","run\u005fid":"2"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"admit_research","arguments":{},"subject":"other"}}"#,
+        r#"{"jsonrpc":"2.0","id":1.5,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","subject":"writer","params":{"name":"research_run","arguments":{"run_id":"874f935a-008c-46a5-a5e7-de45fbd2b8c4"}}}"#,
+        "[]",
+        "null",
+        "{}{}",
+    ] {
+        assert_eq!(
+            post().body(body).send().await.unwrap().status().as_u16(),
+            400
+        );
+    }
+    assert_eq!(
+        post()
+            .body(vec![b' '; MAX_INPUT + 1])
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        413
+    );
+    assert!(host.calls.try_recv().is_err());
+    let client = Agent::connect(host.address, OBSERVE).await;
+    assert_eq!(client.0.list_all_tools().await.unwrap().len(), 10);
+    client.close().await;
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_reply_keeps_original_command_without_resubmission() {
+    let mut host = endpoint().await;
+    let client = Agent::connect(host.address, OPERATE).await;
+    let command = "874f935a-008c-46a5-a5e7-de45fbd2b8c4";
+    let input = json!({"market":"BINANCE_SPOT","command_id":command,
+        "preparation_command_id":"c1848405-eb76-4773-af5f-1dfed2a6047d","preparation_fingerprint":"a".repeat(64)});
+    let lost = async {
+        let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.op, "admit_backtest");
+        assert_eq!(call.body["command_id"], command);
+        drop(call);
+    };
+    let (answer, ()) = tokio::join!(client.result("admit_backtest", &input, true), lost);
+    assert_eq!(
+        answer,
+        json!({"code":"OUTCOME_UNKNOWN","command_id":command})
+    );
+    assert!(host.calls.try_recv().is_err());
+    client.close().await;
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_during_rpc_abandons_only_the_reply() {
+    use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
+    let mut host = endpoint().await;
+    let address = host.address;
+    let command = "0d4aedc9-1181-48fc-b81c-c38f1b0effa0";
+    let frame=json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+        "name":"admit_backtest","arguments":{"market":"BINANCE_SPOT","command_id":command,
+        "preparation_command_id":"c1848405-eb76-4773-af5f-1dfed2a6047d","preparation_fingerprint":"b".repeat(64)}}}).to_string();
+    let mut wire = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {OPERATE}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nMCP-Protocol-Version: 2025-06-18\r\nAccept: application/json, text/event-stream\r\n\r\n{frame}",
+        frame.len()
+    );
+    wire.write_all(request.as_bytes()).await.unwrap();
+    // 以收到应用调用为屏障，在宿主给出任何响应之前取消 RPC 并关闭客户端。
+    let wait = Duration::from_secs(5);
+    let mut call = timeout(wait, host.calls.recv()).await.unwrap().unwrap();
+    let notification =
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}"#;
+    let result = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(wait)
+        .build()
+        .unwrap()
+        .post(format!("http://{address}/mcp"))
+        .bearer_auth(OPERATE)
+        .header("Content-Type", "application/json")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .header("Accept", "application/json, text/event-stream")
+        .body(notification)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 202);
+    drop(wire);
+    timeout(wait, call.reply.closed()).await.unwrap();
+    assert_eq!(call.op, "admit_backtest");
+    assert_eq!(call.body["command_id"], command);
+    assert!(host.calls.try_recv().is_err());
+    drop(call);
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bounded_response_accounts_for_escaped_text() {
+    let mut host = endpoint().await;
+    let client = Agent::connect(host.address, OBSERVE).await;
+    let arguments = json!({"run_id":"874f935a-008c-46a5-a5e7-de45fbd2b8c4","fingerprint":"b".repeat(64),"key":"research_report"});
+    let reply = async {
+        let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.op, "read_member");
+        let bytes = encode_record(&json!({"content":"\"".repeat(4<<20)}), 16 << 20).unwrap();
+        assert!(bytes.len() < 16 << 20);
+        assert!(call.reply.send(Ok(Payload(bytes, None))).is_ok());
+    };
+    let (answer, ()) = tokio::join!(client.result("research_member", &arguments, true), reply);
+    assert_eq!(answer, json!({"code":"BUDGET_EXCEEDED"}));
+    client.close().await;
+    host.close().await.unwrap();
+}

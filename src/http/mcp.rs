@@ -1,0 +1,418 @@
+//! 复用 v1 的凭据、参数和调度。每次请求独立鉴权，RPC 的生存期不拥有 Run。
+use super::{
+    service::{Access, Transport},
+    *,
+};
+use crate::admission::application::Operation;
+use axum::{
+    Extension, Router,
+    extract::{Request, State},
+    http::{Method, request::Parts},
+    middleware::Next,
+};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+        Tool, ToolAnnotations,
+    },
+    service::RequestContext,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
+
+type Name = &'static str;
+enum Input {
+    Body(Name, fn(&Value) -> Result<Value, Fault>),
+    Path(Name, &'static [Name]),
+}
+pub(super) struct Contract {
+    name: Name,
+    pub(super) op: Name,
+    input: Input,
+}
+impl Contract {
+    pub(super) const fn post(
+        name: Name,
+        op: Name,
+        schema: Name,
+        decode: fn(&Value) -> Result<Value, Fault>,
+    ) -> Self {
+        Self {
+            name,
+            op,
+            input: Input::Body(schema, decode),
+        }
+    }
+    pub(super) const fn get(name: Name, op: Name, kind: Name, keys: &'static [Name]) -> Self {
+        Self {
+            name,
+            op,
+            input: Input::Path(kind, keys),
+        }
+    }
+    fn record(&self, args: &Value) -> Result<Value, Fault> {
+        match self.input {
+            Input::Body(_, decode) => decode(args),
+            Input::Path(kind, keys) => {
+                let fields = super::decode::<BTreeMap<String, String>>(args)?;
+                if fields.len() != keys.len() || !keys.iter().all(|k| fields.contains_key(*k)) {
+                    return Err(Fault::INVALID);
+                }
+                routes::query_record(kind, fields)
+            }
+        }
+    }
+    fn tool(&self, description: Name, schemas: &Value) -> Option<Tool> {
+        let mut schema = match self.input {
+            Input::Body(key, _) => schemas.get(key)?.clone(),
+            Input::Path(_, keys) => {
+                let properties: BTreeMap<_, _> = keys
+                    .iter()
+                    .map(|k| (*k, json!({"type":"string"})))
+                    .collect();
+                json!({"type":"object","properties":properties,"required":keys,"additionalProperties":false})
+            }
+        };
+        inline(&mut schema, schemas, 12)?;
+        let Value::Object(schema) = schema else {
+            return None;
+        };
+        Some(
+            Tool::new(self.name, description, schema).with_annotations(
+                ToolAnnotations::new()
+                    .read_only(Operation::parse(self.op, false).is_ok())
+                    .open_world(false),
+            ),
+        )
+    }
+}
+
+// MCP 的输入 schema 必须能脱离 OpenAPI 文档独立解析。只展开工程内的非递归类型。
+fn inline(schema: &mut Value, schemas: &Value, depth: u8) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    if let Some(reference) = schema.get("$ref") {
+        let key = reference.as_str()?.strip_prefix("#/components/schemas/")?;
+        *schema = schemas.get(key)?.clone();
+        return inline(schema, schemas, depth);
+    }
+    match schema {
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                inline(v, schemas, depth)?
+            }
+        }
+        Value::Array(array) => {
+            for v in array {
+                inline(v, schemas, depth)?
+            }
+        }
+        _ => (),
+    }
+    Some(())
+}
+
+// 必须显式登记。增加 HTTP 路由不会自动向 Agent 开放。
+fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
+    use routes::*;
+    [
+        (validate_factor::CONTRACT, "校验已确认因子的参数及证书。"),
+        (
+            prepare_research::CONTRACT,
+            "按冻结的行情来源和观察窗准备研究数据集。",
+        ),
+        (research_preparation::CONTRACT, "按原准备命令查询研究准备。"),
+        (issue_novelty::CONTRACT, "为同一次研究意图记录新颖性判定。"),
+        (observe_novelty::CONTRACT, "查询原研究意图的新颖性判定。"),
+        (
+            admit_research::CONTRACT,
+            "提交已准备的研究。失联后先用 research_receipt 查原命令。",
+        ),
+        (
+            research_receipt::CONTRACT,
+            "查询原研究提交回执。未决时保留原命令身份。",
+        ),
+        (research_run::CONTRACT, "按 Run 查询研究状态与发布指纹。"),
+        (
+            research_member::CONTRACT,
+            "按固定发布读取 research_report、statistics、calculation_values 或 causal_evidence。",
+        ),
+        (prepare_backtest::CONTRACT, "为 Binance 现货回测创建准备。"),
+        (advance_backtest::CONTRACT, "推进已有现货回测准备。"),
+        (read_preparation::CONTRACT, "按原意图读取现货回测准备。"),
+        (
+            admit_backtest::CONTRACT,
+            "确认固定准备并提交现货回测。失联后先用 backtest_receipt 查原命令。",
+        ),
+        (
+            backtest_receipt::CONTRACT,
+            "查询原回测提交回执。未决时保留原命令身份。",
+        ),
+        (backtest_run::CONTRACT, "按 Run 查询回测状态与发布指纹。"),
+        (statistics::CONTRACT, "按固定发布读取现货回测统计。"),
+    ]
+    .into_iter()
+    .map(|(contract, description)| {
+        let tool = contract.tool(description, schemas)?;
+        Some((contract, tool))
+    })
+    .collect()
+}
+
+#[derive(Clone)]
+struct Handler {
+    transport: Transport,
+    tools: Arc<Vec<(Contract, Tool)>>,
+}
+type Delivery = Arc<OnceLock<MemoryReservation>>;
+fn extension<T: Send + Sync + 'static>(ctx: &RequestContext<RoleServer>) -> Result<&T, ErrorData> {
+    ctx.extensions
+        .get::<Parts>()
+        .and_then(|p| p.extensions.get::<T>())
+        .ok_or_else(|| ErrorData::internal_error("Missing request context", None))
+}
+impl ServerHandler for Handler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(ProtocolVersion::V_2025_06_18)
+            .with_server_info(Implementation::new("OnlyAlpha", env!("CARGO_PKG_VERSION")))
+    }
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Owned(vec![ProtocolVersion::V_2025_06_18])
+    }
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        if request.is_some_and(|r| r.cursor.is_some()) {
+            return Err(ErrorData::invalid_params("Unknown cursor", None));
+        }
+        let access = extension::<Access>(&context)?;
+        Ok(ListToolsResult::with_all_items(
+            self.tools
+                .iter()
+                .filter(|(c, _)| access.check(c.op).is_ok())
+                .map(|(_, tool)| tool.clone())
+                .collect(),
+        ))
+    }
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let access = extension::<Access>(&context)?;
+        let delivery = extension::<Delivery>(&context)?;
+        let (c, _) = self
+            .tools
+            .iter()
+            .find(|(c, _)| c.name == request.name)
+            .ok_or_else(|| ErrorData::invalid_params("Unknown tool", None))?;
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        let result = async {
+            access.check(c.op)?;
+            let record = c.record(&args)?;
+            self.transport.invoke(access.clone(), c.op, record).await
+        }
+        .await;
+        Ok(match result {
+            Ok(Payload(bytes, _)) if !fits_text(&bytes) => {
+                CallToolResult::error(vec![ContentBlock::text(
+                    json!({"code":"BUDGET_EXCEEDED"}).to_string(),
+                )])
+            }
+            Ok(Payload(bytes, hold)) => {
+                if let Some(hold) = hold {
+                    delivery
+                        .set(hold)
+                        .map_err(|_| ErrorData::internal_error("Duplicate reply", None))?;
+                }
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| ErrorData::internal_error("Invalid reply", None))?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Err(error) => {
+                let mut body = json!({"code":error.1});
+                if error.1 == Fault::UNKNOWN.1 && args.get("command_id").is_some() {
+                    body["command_id"] = args["command_id"].clone();
+                }
+                CallToolResult::error(vec![ContentBlock::text(body.to_string())])
+            }
+        }
+        .into())
+    }
+}
+
+// 与 rmcp 客户端的缺省 JSON 接收上限一致。请求 ID 最多占一份输入，另留协议字段空间。
+const MAX_RESPONSE: usize = 16 << 20;
+const TEXT_BUDGET: usize = MAX_RESPONSE - MAX_INPUT - 4096;
+
+fn fits_text(bytes: &[u8]) -> bool {
+    // 已编码的单行 JSON 只需再次转义引号和反斜线。
+    bytes.len() <= TEXT_BUDGET
+        && bytes.len() + bytes.iter().filter(|&&b| matches!(b, b'"' | b'\\')).count() <= TEXT_BUDGET
+}
+
+const VERSION: &str = "mcp-protocol-version";
+const SESSION: &str = "mcp-session-id";
+
+fn envelope(v: &Value, version: Option<&header::HeaderValue>) -> Result<(), Fault> {
+    let method = v["method"].as_str().ok_or(Fault::INVALID)?;
+    if v.as_object()
+        .ok_or(Fault::INVALID)?
+        .keys()
+        .any(|k| !matches!(k.as_str(), "jsonrpc" | "id" | "method" | "params"))
+        || v["jsonrpc"] != "2.0"
+        || v.get("id")
+            .is_some_and(|id| !id.is_string() && !id.is_i64())
+        || v["params"]["_meta"]
+            .get("io.modelcontextprotocol/protocolVersion")
+            .is_some()
+        || method == "server/discover"
+        || (method != "initialize" && version.is_none())
+        || version.is_some_and(|h| h != ProtocolVersion::V_2025_06_18.as_str())
+    {
+        return Err(Fault::INVALID);
+    }
+    if method == "tools/call" {
+        let params = v["params"].as_object().ok_or(Fault::INVALID)?;
+        if v.get("id").is_none()
+            || params
+                .keys()
+                .any(|k| !matches!(k.as_str(), "name" | "arguments" | "_meta"))
+            || params
+                .get("arguments")
+                .is_some_and(|args| !args.is_object())
+        {
+            return Err(Fault::INVALID);
+        }
+    }
+    Ok(())
+}
+
+// 报告预算保留到协议编码完毕且传输层释放最后一个字节引用。
+struct Frame {
+    bytes: Bytes,
+    _delivery: Delivery,
+}
+impl AsRef<[u8]> for Frame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+async fn guard(
+    State((transport, slots)): State<(Transport, Arc<tokio::sync::Semaphore>)>,
+    Extension(grant): Extension<Access>,
+    req: Request,
+    next: Next,
+) -> Result<Response, Fault> {
+    if !grant.mcp {
+        return Err(Fault::DENIED);
+    }
+    if req.method() != Method::POST {
+        return Err(Fault(405, "METHOD_NOT_ALLOWED"));
+    }
+    let headers = req.headers();
+    if [VERSION, SESSION, "host"]
+        .iter()
+        .any(|h| headers.get_all(*h).iter().count() > 1)
+    {
+        return Err(Fault::INVALID);
+    }
+    if headers.contains_key(SESSION) {
+        return Err(Fault(404, "SESSION_EXPIRED"));
+    }
+    routes::media(&req)?;
+    let slot = slots.try_acquire_owned().map_err(|_| Fault::UNAVAILABLE)?;
+    let permit = transport.read_slot()?;
+    let (mut parts, body) = req.into_parts();
+    parts.headers.remove(header::AUTHORIZATION);
+    let bytes = routes::raw(Request::new(body), MAX_INPUT).await?;
+    // rmcp 内部也会 spawn 任务并同步编解码。隔离整条调用，避免大报文占用控制心跳线程。
+    // 断开只结束本次协议等待。调用已入宿主队列后，写入与恢复均由宿主负责。
+    let (_connected, closed) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _permits = (slot, permit);
+        let record = parse_record(&bytes, MAX_INPUT).map_err(|_| Fault::INVALID)?;
+        envelope(&record, parts.headers.get(VERSION))?;
+        drop(record);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|_| Fault::UNAVAILABLE)?;
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _=closed=>Err(Fault::UNAVAILABLE),
+                result=respond(parts,bytes,next)=>result,
+            }
+        })
+    })
+    .await
+    .map_err(|_| Fault::UNKNOWN)?
+}
+
+async fn respond(mut parts: Parts, bytes: Bytes, next: Next) -> Result<Response, Fault> {
+    let delivery = Delivery::default();
+    parts.extensions.insert(delivery.clone());
+    let response = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    let (mut head, body) = response.into_parts();
+    head.headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    let bytes = axum::body::to_bytes(body, MAX_RESPONSE)
+        .await
+        .map_err(|_| Fault::INTEGRITY)?;
+    Ok(Response::from_parts(
+        head,
+        Body::from(Bytes::from_owner(Frame {
+            bytes,
+            _delivery: delivery,
+        })),
+    ))
+}
+
+pub(super) fn mount(
+    router: Router<Transport>,
+    transport: Transport,
+    address: SocketAddr,
+    spec: &utoipa::openapi::OpenApi,
+) -> std::io::Result<Router<Transport>> {
+    let tools = spec
+        .to_json()
+        .ok()
+        .and_then(|s| parse_record(s.as_bytes(), 2 << 20).ok())
+        .and_then(|v| catalog(&v["components"]["schemas"]))
+        .ok_or_else(|| std::io::Error::other("MCP 工具契约无效。"))?;
+    let handler = Handler {
+        transport: transport.clone(),
+        tools: Arc::new(tools),
+    };
+    let service = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .enforce_origin_validation()
+            .with_allowed_hosts([address.to_string()])
+            .with_max_request_body_bytes(MAX_INPUT),
+    );
+    // MCP 最多占用八个共用输入槽中的四个，保留 HTTP 查询和业务取消的入口。
+    let gate = (transport, Arc::new(tokio::sync::Semaphore::new(4)));
+    let mcp = Router::<Transport>::new()
+        .route_service("/mcp", service)
+        .route_layer(axum::middleware::from_fn_with_state(gate, guard));
+    Ok(router.merge(mcp))
+}
