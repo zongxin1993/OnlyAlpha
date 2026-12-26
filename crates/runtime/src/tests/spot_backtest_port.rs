@@ -536,6 +536,34 @@ fn observe_spot_case(
             if case.admitted == 2 { "0.850" } else { "0.500" }
         );
         assert_first_buy(result, case.budgets[0]);
+        if case.budgets == ["60.00"] {
+            assert_eq!(result["final_account"]["fees_by_asset"], json!({}));
+            let fills: Vec<_> = completed
+                .facts()
+                .iter()
+                .map(|fact| fact.input())
+                .filter(|input| input["op"] == "FILL")
+                .map(|input| {
+                    let payload = &input["broker_record"]["payload"];
+                    assert_eq!(payload["spot_fees"], json!([]));
+                    let value = |field: &str| {
+                        payload["fill"][field]["value"]
+                            .as_str()
+                            .unwrap()
+                            .parse::<OnlyDecimal>()
+                            .unwrap()
+                    };
+                    (value("quantity"), value("price"))
+                })
+                .collect();
+            let expected = [("0.2", "100"), ("0.3", "120")].map(|(q, p)| {
+                (
+                    q.parse::<OnlyDecimal>().unwrap(),
+                    p.parse::<OnlyDecimal>().unwrap(),
+                )
+            });
+            assert_eq!(fills, expected);
+        }
         return;
     }
     let arrivals = venue
@@ -818,6 +846,7 @@ fn public_backtest_ports_reject_matching_settings_that_change_a_frozen_run() {
 #[test]
 fn same_callback_quote_buys_reserve_principal_and_fee_before_venue_acceptance() {
     for (budgets, admitted, available, frozen) in [
+        (&["60.00"][..], 1, "39.00", "61.00"),
         (&["60.00", "38.00"][..], 2, "0.00", "100.00"),
         (&["60.00", "38.01"][..], 1, "39.00", "61.00"),
         (&["60.00", "60.00"][..], 1, "39.00", "61.00"),

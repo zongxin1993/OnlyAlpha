@@ -113,16 +113,85 @@ impl Operator {
     pub(super) async fn shutdown_http(mut self) {
         use rustix::process::{Pid, Signal, kill_process};
         kill_process(Pid::from_raw(self.child.id() as i32).unwrap(), Signal::TERM).unwrap();
+        let status = self.wait_http().await;
+        assert!(status.success(), "HTTP 宿主排空失败 {status}");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_http(&mut self) -> std::process::ExitStatus {
+        let mut poll = tokio::time::interval(std::time::Duration::from_millis(50));
         timeout(WAIT, async {
             while self.child.try_wait().unwrap().is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                poll.tick().await;
             }
         })
         .await
-        .unwrap();
+        .expect("HTTP 宿主未按时退出");
         let status = self.child.wait().unwrap();
         self.finished = true;
-        assert!(status.success(), "HTTP 宿主排空失败 {status}");
+        status
+    }
+
+    #[cfg(target_os = "linux")]
+    fn children(&self) -> Vec<u32> {
+        use std::{fs, io::ErrorKind};
+        // 计算进程由阻塞线程创建，须查每个线程的直接子进程。
+        let mut children = Vec::new();
+        for task in fs::read_dir(format!("/proc/{}/task", self.pid())).unwrap() {
+            match fs::read_to_string(task.unwrap().path().join("children")) {
+                Ok(ids) => {
+                    children.extend(ids.split_whitespace().map(|s| s.parse::<u32>().unwrap()))
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => panic!("无法读取宿主的子进程 {e}"),
+            }
+        }
+        children
+    }
+
+    /// 配合原 Run、Attempt 和写会话观察，核对正在运行及两次观察之间已回收的子进程。
+    #[cfg(target_os = "linux")]
+    pub(super) fn compute_snapshot(&self) -> [u64; 4] {
+        assert!(self.children().is_empty(), "查询宿主仍有子进程");
+        let row = std::fs::read_to_string(format!("/proc/{}/stat", self.pid())).unwrap();
+        // comm 可含空格和括号。从第三列 state 开始数，取 cminflt、cmajflt、cutime、cstime。
+        let fields: Vec<_> = row.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        assert_ne!(fields[0], "Z");
+        [8_usize, 10, 13, 14].map(|i| fields[i].parse::<u64>().unwrap())
+    }
+
+    /// 故障注入只终止本例直接启动的宿主。保持输入的 EOF 屏障直至已绑定的计算子进程被回收。
+    #[cfg(target_os = "linux")]
+    pub(super) async fn interrupt_http(
+        mut self,
+        (eof, child): (std::fs::File, std::os::fd::OwnedFd),
+    ) {
+        use std::os::{fd::AsRawFd, unix::process::ExitStatusExt};
+        let pid = || {
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", child.as_raw_fd()))
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("Pid:\t"))
+                .expect("缺少计算进程身份")
+                .parse::<i32>()
+                .unwrap()
+        };
+        assert_eq!(self.children(), [u32::try_from(pid()).unwrap()]);
+        self.child.kill().unwrap();
+        let status = self.wait_http().await;
+        assert_eq!(
+            status.signal(),
+            Some(rustix::process::Signal::KILL.as_raw())
+        );
+        let mut poll = tokio::time::interval(std::time::Duration::from_millis(10));
+        timeout(WAIT, async {
+            while pid() != -1 {
+                poll.tick().await;
+            }
+        })
+        .await
+        .expect("宿主退出后未确认原计算进程回收");
+        drop(eof);
     }
 
     #[cfg(target_os = "linux")]
@@ -182,16 +251,7 @@ impl Operator {
             loop {
                 poll.tick().await;
                 assert!(self.child.try_wait().unwrap().is_none(), "常驻宿主提前退出");
-                // 计算进程由阻塞线程创建，须查每个线程的直接子进程。
-                let mut children = Vec::new();
-                for task in fs::read_dir(format!("/proc/{parent}/task")).unwrap() {
-                    match fs::read_to_string(task.unwrap().path().join("children")) {
-                        Ok(ids) => children
-                            .extend(ids.split_whitespace().map(|s| s.parse::<u32>().unwrap())),
-                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                        Err(e) => panic!("无法读取宿主的子进程 {e}"),
-                    }
-                }
+                let children = self.children();
                 if let [pid] = children.as_slice()
                     && fs::read(format!("/proc/{pid}/cmdline")).unwrap() == expected
                 {

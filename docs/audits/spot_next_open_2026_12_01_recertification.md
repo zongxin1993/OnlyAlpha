@@ -12,7 +12,7 @@
 
 ## 原件、绑定和时钟
 
-G02、G03 取自[Binance 官方日包清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)的 `archives.spot`。先核对 ZIP、官方校验文件、唯一成员与独立保存的 CSV，再逐行检查时间网格。[V3 规则核对](../../tests/support/storage/market_rule_fixture.rs)和[基准装配](../../examples/backtest/benches/spot_day.rs)使用同一组冻结规则及模拟参数。
+G02、G03 取自[Binance 官方日包清单](../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)的 `archives.spot`。先核对 ZIP、官方校验文件、唯一成员与独立保存的 CSV，再逐行检查时间网格。[V3 规则核对](../../tests/support/storage/market_rule_fixture.rs)和[基准装配](../../plugs/onlyalpha-data-source-binance/benches/spot_day.rs)使用同一组冻结规则及模拟参数。
 
 | 原件或派生物 | SHA-256 |
 | --- | --- |
@@ -169,7 +169,7 @@ G01 的六次处理依次为 `HOLD`、`HOLD`、`PENDING`、`AT_TARGET`、`PENDIN
 
 ### 样本数量与执行事实
 
-对[计量样本](../../examples/backtest/benches/spot_day.rs)，令 `q` 为目标 BTC 数量乘 100,000，`p` 为开盘价的整数分，买入和卖出的 `v` 分别为 `p × q × 10002` 和 `p × q × 9998`。以 10⁻⁸ USDT 为单位，本金取 `v / 1000`，手续费取 `v / 1000000`，各自直接半偶取整。第 131 根的 2/3 均线买入 0.00009 BTC 时，`v = 536558500242`，手续费为 536559。若先舍入本金再计算手续费会误得 536558。全天该样本期末现金为 9991.19955398，费用为 2.85098824。
+对[计量样本](../../plugs/onlyalpha-data-source-binance/benches/spot_day.rs)，令 `q` 为目标 BTC 数量乘 100,000，`p` 为开盘价的整数分，买入和卖出的 `v` 分别为 `p × q × 10002` 和 `p × q × 9998`。以 10⁻⁸ USDT 为单位，本金取 `v / 1000`，手续费取 `v / 1000000`，各自直接半偶取整。第 131 根的 2/3 均线买入 0.00009 BTC 时，`v = 536558500242`，手续费为 536559。若先舍入本金再计算手续费会误得 536558。全天该样本期末现金为 9991.19955398，费用为 2.85098824。
 
 全天开盘价为 59298.45 至 61490.81。0.00008 BTC 即使按最高开盘价买入，名义额也只有 4.92024865296。0.00009 BTC 即使按最低开盘价卖出，名义额仍有 5.3357931279。两者分处冻结规则下限 5 的两侧。只对可在下一开盘执行的收盘信号计数，排除预热及最后一根。三组均线均无平局。按最初空仓及固定目标整笔成交，同向信号连续出现时，首次成功调至目标后不能再次成交。资金不足时继续按后续收盘的真实仓位重算。任一独立预热的当日连续子窗口只保留上述信号的连续片段。
 
@@ -248,6 +248,6 @@ G01 的六次处理依次为 `HOLD`、`HOLD`、`PENDING`、`AT_TARGET`、`PENDIN
 
 从三个官方原件、冻结快照、策略定义和上述整数算法重新推导每行，逐行比较十列并核对完整字节摘要。独立核算表与先行复算的全表 SHA-256 一致。第 136 根资金和数量都足以成交。原 645 次误拒不能逐条改写为成交，逐根推导得出全天共 523 笔。任何输入、规则、工件、预期或身份变化都须查明来源并重新核实。禁止用实际输出自动更新此表。
 
-[运行方法](../../examples/backtest/README.md#整日现货性能测量)分别覆盖 136、360、720 和 1,440 根。按原时间顺序对照[执行事实](../../examples/backtest/benches/spot_day/events.rs)及[账户与收盘曲线](../../examples/backtest/benches/spot_day/account.rs)。保持终态不变，单独将中间一笔的费用或中间一个权益点增加 10⁻⁸ USDT，两者均须被拒绝。相同完整绑定比较原始规范正文及摘要，跨构建另验可执行文件、策略与运行绑定的来源。
+[运行方法](../../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#整日现货性能测量)分别覆盖 136、360、720 和 1,440 根。按原时间顺序对照[执行事实](../../plugs/onlyalpha-data-source-binance/benches/spot_day/events.rs)及[账户与收盘曲线](../../plugs/onlyalpha-data-source-binance/benches/spot_day/account.rs)。保持终态不变，单独将中间一笔的费用或中间一个权益点增加 10⁻⁸ USDT，两者均须被拒绝。相同完整绑定比较原始规范正文及摘要，跨构建另验可执行文件、策略与运行绑定的来源。
 
 上述结论限定于输入和独立经济预期。表摘要、完成正文摘要和跨身份经济轨迹摘要各自有不同的输入。真实 Worker 的进程回收、认领资格、失权与重算，以及实现者以外的代码和证据审查，均须单独取证。

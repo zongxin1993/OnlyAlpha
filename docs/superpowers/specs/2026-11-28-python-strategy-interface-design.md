@@ -80,7 +80,7 @@
 
 有未完结订单或有效候选不足十只时，策略整批维持。启用 Dropout 后，任一正数量持仓缺席候选或缺分时也整批维持，即使其余有评分的候选足够。投影包含已核实属于投资域且交易资格得到确认的标的，当前回调无法从缺席判断持仓是否已经退域。缺失持仓的自动退出需要另行提供成员证据。参数类型或取值非法时，回调拒绝本次决策。
 
-Rust 作者文件委托给 Strategy 库的[周动量实现](../../../crates/strategy/src/weekly_momentum_top10.rs)。该实现将选取规则和等权分配交给 `onlyalpha-portfolio`，按现有组合回调契约返回目标。回测示例的[库装配入口](../../../examples/backtest/src/lib.rs)导出作者文件的静态条目，受信任宿主核验可执行工件并用 `NativePortfolioRegistry` 加载后交给 `PortfolioCallback`。Python 作者示例通过拟议的候选、持仓和冻结参数接口表达相同决策。
+Rust 作者文件委托给 Strategy 库的[周动量实现](../../../crates/strategy/src/weekly_momentum_top10.rs)。该实现将选取规则和等权分配交给 `onlyalpha-portfolio`，按现有组合回调契约返回目标。[归档回放测试宿主](../../../plugs/onlyalpha-data-source-binance/tests/archive_replay.rs)编译实际作者文件，按宿主可执行工件摘要通过 `NativePortfolioRegistry` 登记静态条目，核对冻结定义和重复装载的执行指纹。实际回调由宿主通过 `PortfolioCallback` 驱动。Python 作者示例通过拟议的候选、持仓和冻结参数接口表达相同决策。
 
 ## 4. 输入、时间与返回值
 

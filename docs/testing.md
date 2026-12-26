@@ -6,7 +6,7 @@
 
 `cargo test --locked --workspace` 默认只运行不需要额外工件、行情原件或实库配置的测试。它不会执行根包的 `storage`、`preflight` 混合目标。这两个目标还包含常规功能用例，日常请通过 `scripts/backend_tests.py` 验证。该入口与实库专项均显式启用 `backend-test`，按各自的用例清单执行，测试特性不授予数据库权限。
 
-插件工件和回测示例使用 `wasm-test`，币安整日原件使用 `day-evidence-test`。各入口仅为选中的目标启用对应特性。明确选择专项后，缺少必要输入、测试未挂载或用例未执行都须报错。真实外部服务仍需独立授权。不要用 `--all-features` 替代各专项的准备和验证。
+插件工件测试使用 `wasm-test`，币安整日输入验收使用 `day-evidence-test`，归档回放使用 `archive-replay-test`。各入口仅为选中的目标启用对应特性。明确选择专项后，缺少必要输入、测试未挂载或用例未执行都须报错。真实外部服务仍需独立授权。不要用 `--all-features` 替代各专项的准备和验证。
 
 主要功能开发期，本地验证随业务影响扩大。先选最小可复现场景，再覆盖本次修改涉及的正常行为、关键边界和错误处理。修复缺陷时保留能复现原问题的最小回归。受影响范围明确、相关验证通过并满足适用的[独立审查要求](../AGENTS.md#43-高风险验证和独立审查)后，可以完成日常任务。
 
@@ -34,9 +34,14 @@
 
 `python3 scripts/api_tests.py` 启动真实回环监听，验证原始 HTTP、认证、OpenAPI 原件和正式 CLI。另用 `python3 scripts/api_tests.py --linux` 或 `python3 scripts/mcp_tests.py --linux` 在已授权的空受理队列上执行同一联合组。实库用例使用与受验源码配对的已签发二进制，客户端不继承数据库授权。
 
-A 映像先发布现货、永续两份整日研究和下一开盘现货回测，保留丢失回执及原身份查回验证。每个市场另由真实 CLI 确认分钟回测并等待正式统计。原身份重放只命中原 Run，更换准备和提交身份后各独立复跑一次。逐点对账研究与回测的因子绑定、可见行情、成交、账户和资金费，核对正式发布成员及跨 Run 的经济事实。新宿主和新 MCP 会话冷读原发布，前后核对作业与尝试未变。
+[联合用例](../tests/api/test_http_publication.rs)依次核验两套映像。恢复 A 后独立核对原有历史和本批新增的 12 个 Run，其中 9 个成功发布、3 个取消。每个 Run 只有一次 Attempt。取消的 Run 均不得有发布或结果成员。
 
-随后激活 B，按其发行清单发布研究和下一开盘现货回测。另分别等待研究和回测的计算进程接收原输入，核实唯一尝试仍在执行，用 HTTP 取消并查回原回执。取消终态不得产生发布、结果成员或第二次尝试。测试恢复 A，独立核对历史和新增的 9 个成功及 2 个取消的 Run。
+1. A 映像先发布现货、永续两份整日研究和一份下一开盘现货回测，保留丢失回执及原身份查回验证。每个市场另由真实 CLI 确认分钟回测并等待正式统计。原身份重放只命中原 Run，更换准备和提交身份后各独立复跑一次。逐点核对[因子绑定与可见行情](../tests/support/storage/research_binding.rs)、[成交、账户和资金费](../tests/support/storage/minute_economics.rs)。至此共 7 个成功 Run。
+2. 原宿主退出后，新宿主以只读凭据经 HTTP 和新 MCP 会话查回两份研究的原回执、状态及四成员正文。交错查询两市场共四份分钟回测，核对原 Run、获胜 Attempt、发布指纹、统计和成员摘要。交换同市场两次发布的指纹须返回 `MISMATCH`。CLI 用原提交 ID 或 Run ID 查回，均须输出同一份统计。
+3. A 映像另发一笔[分钟现货回测](../tests/support/storage/restart.rs)。在已派发且原 Attempt 为 `ACTIVE` 时中断宿主，确认计算子进程已回收、控制会话已释放。新宿主在原租约内只读查回 `RUNNING`。再经 HTTP 请求业务取消并观察 `CANCEL_REQUESTED`，关闭该宿主。按 PostgreSQL 时钟确认租约到期后，再启动宿主收尾。原 Attempt 归属原 Worker，状态为 `EXPIRED`，原因为 `LEASE_EXPIRED`，Run 终态为 `CANCELLED`。另启新宿主只读查回终态。
+4. 切换至 B，按其发行清单发布一份研究和一份下一开盘现货回测。另分别等待研究和回测的计算进程接收原输入，核实唯一尝试仍在执行，用 HTTP 取消并查回原回执。这两笔的 Run 和 Attempt 均须为 `CANCELLED`。
+
+中断场景的运行中和已取消两种状态均经 CLI、HTTP 与新 MCP 会话查回。查询统计时，HTTP 和 MCP 返回 `MISSING_EVIDENCE`，CLI 退出 1，标准输出为空，标准错误保留状态和查询身份。各只读窗口前后核对原作业、尝试、单写会话及[计算子进程记录](../tests/support/storage/research_operator.rs)，证明查询未触发策略重跑。业务取消和租约到期收尾各自独立取证。
 
 MCP 默认使用实际回环监听器和 rmcp 客户端。用原始 POST 验证重复键、版本、来源和大小限制。丢弃调度答复验证原命令查询线索。
 
@@ -174,7 +179,8 @@ CI 调度和各项结果的适用范围见[集成与阶段验收](#集成与阶�
 资源监控与故障注入专项当前仅做离线核对。就绪、38 项停派和 7 项短编译各需独立的单次实测授权。计划批准、历史授权、离线对照和其他批次结果均不能代替。预检即计次，不能串联、补跑、重启或自动调额。短任务预算不适用于正式构建、Worker、整日回测或故障接管。
 
 - 元数据检查使用固定的 Cargo 命令。工作区归属、依赖方向、组件和冻结源码核对通过后，标准输出保留 JSON 原文，诊断写入标准错误。
-- `python3.12 scripts/issue_tests.py --area spot-dependencies --linux` 要求宿主 Python 3.11 以上的 `tomllib`。按锁文件核对本地包、索引和归档，只读挂载本次筛选的缓存，不带入 Cargo 登录或配置。在已核验的目标工具链上用 `cargo tree --locked --offline` 解析回测示例，逐项查验来源和版本，并比对完整输出摘要。工具链或依赖变化后须复核原文差异。依赖解析不证明编译、WASM 工具齐备或回测通过。
+- `python3.12 scripts/issue_tests.py --area spot-dependencies --linux` 要求宿主 Python 3.11 以上的 `tomllib`。按锁文件核对本地包、索引和归档，只读挂载本次筛选的缓存，不带入 Cargo 登录或配置。在已核验的目标工具链上用 `cargo tree --locked --offline` 解析 `onlyalpha-data-source-binance` 的依赖，逐项查验来源和版本，并比对完整输出摘要。工具链或依赖变化后须复核原文差异，见[现货基准依赖图复核](audits/spot_day_dependency_graph.md)。依赖解析不证明编译、WASM 工具齐备或回测通过。
+- `python3 scripts/issue_tests.py --linux-check bench` 检查 `onlyalpha-data-source-binance` 的 `spot_day` 基准目标。实际回放和计量另按[整日现货性能测量](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#整日现货性能测量)执行。
 - `claim-schedule` 只用标准库和实际调度模块构建[调度专项](../tests/support/storage/claim_schedule.rs)，按全名核对发现清单，串行执行两例。检查首次认领后两个槽的续租顺序、普通控制位置和超期停派。独立调度结果不能抵扣真实认领或退出验收。
 
 #### Worker 专项登记
@@ -344,9 +350,9 @@ python3 scripts/issue_tests.py --area cli --linux
 
 该入口调用实际构建的 `OnlyAlpha`，检查帮助、版本、回测的三种调用方式，以及缺少必填项或参数冲突时的诊断和退出码。正式验收另验未核准签发时三个变更命令拒绝、两个观察命令仍要求普通身份，以及[工具清单](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#本机构建与实际加载证明)与 ELF 的格式、边界、实际加载和独立摘要绑定。合成清单不产生任何实机授权。
 
-回测输入验收独立执行，无需数据库。`python3 scripts/issue_tests.py --area backtest-input --linux` 先经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 的前缀、现货权益和资金费具名单测，再运行 Binance 数据插件的 `backtest-input-evidence`。Runtime 单测使用仓内受控样本。
+`python3 scripts/issue_tests.py --area archive-replay` 独立执行[归档回放专项](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#离线回放专项)。仅通过 `ONLYALPHA_WASM_CORE_DIR` 提供已认证的市场执行 core。入口核对仓内归档与校验文件，临时展开 CSV，运行现货月档、USD-M 官方日档、受控 TLS 原页回放和周动量策略作者文件装配四例。缺件、缺例、忽略或结果不一致均失败。受控 TLS 采集另验。归档专项不能代替目标日输入验收或正式 Backend 闭环。
 
-冻结月度现货样本、市场规则和实际 WASM 组件的重复回放使用 `python3 scripts/issue_tests.py --area backtest-example`。按[示例回放说明](../examples/backtest/README.md#离线回放专项)提供原件与独立摘要。缺输入、目标不符或结果不一致均失败。月度示例不能代替目标日综合验收。
+回测输入验收独立执行，无需数据库。`python3 scripts/issue_tests.py --area backtest-input --linux` 先经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 的前缀、现货权益和资金费具名单测，再运行 Binance 数据插件的 `backtest-input-evidence`。Runtime 单测使用仓内受控样本。
 
 默认读取[工程内 2026-12-01 UTC 币安 BTCUSDT 样本](../test-data/crypto-backtest/binance-2026-12-01/)。可用 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指定另一份已认证的完整副本，显式指定的目录无效时直接失败。在 `spot/`、`contract/`、`mark/`、`index/` 中分别准备 `official-zip.body`、`official-checksum.body`、`original.csv`，并保留两份响应的 `.capture.json` 与 `.headers`。在 `funding/` 准备 `www-funding-rate`、`funding-paged-1` 至 `funding-paged-3`、`funding-after-right` 和 `funding-exact-slot` 的 `.body`、`.headers` 与 `.json` 原件。四组各七件，六份资金费响应各三件，合计 46 件。[日档清单](../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)固定 ZIP、校验文件、CSV 和回执摘要。[资金费用例](../plugs/onlyalpha-data-source-binance/tests/backtest_input_evidence.rs)固定每页请求和回执摘要，逐项核对 TLS 校验结果、响应头和正文。这是回测输入综合验收的要求。Worker 调度的官方序列测试仅挂载已核对的现货 CSV，存储业务组通过原数据源安装与正式采集链取得输入，不接收整套取证目录。由宿主用标准库独立核对 ZIP 成员和 CSV。Linux 测试程序直接校验唯一成员、长度、CRC 与原件摘要，现货不带扩展，三类 USD-M 归档再核对 Unix 时间和属主扩展。每次重新采集须独立复核来源、响应头、正文和回执。HTTP 回执变化不授权变更行情、资金费或经济预期。
 
@@ -506,7 +512,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 后两组仅显式选择，亦可逐个指定对应的完整 `--case`。按单测试线程运行，使用共享构建输出时互斥。不得混选或传入其他变量、额外继承描述符。每条阶段记录绑定本次原生进程与全名。创建、回收、汇合逐项核对子进程与槽位。原进程已退出而管道另有写端、或复核尚未结束时，仍不得释放槽位。缺项、重复、错序、非零退出和任何业务回执均失败。无库通过后仍须在配对环境核验队列零增量。
 
-也可用 `--case worker::expired_slots_and_late_receipts_stop_the_writer` 这样的[完整名称](../tests/support/_backend_checks.py)单跑一项。每项仅收到所需输入，无选择器时需要两种原件。整日实际计算耗时另用[现货性能目标](../examples/backtest/README.md#整日现货性能测量)测量。
+也可用 `--case worker::expired_slots_and_late_receipts_stop_the_writer` 这样的[完整名称](../tests/support/_backend_checks.py)单跑一项。每项仅收到所需输入，无选择器时需要两种原件。整日实际计算耗时另用[现货性能目标](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#整日现货性能测量)测量。
 
 `python3 scripts/issue_tests.py --area worker-local --group memory-stop` 在最小环境下独立运行 `control::memory_stop_prevents_restart`，拒绝普通单例选择。监督进程核对原进程、批次、场景、工件、一次性派发许可、原句柄回收和逐例结果。正常对照和错绑、许可撤销、前端提前退出、断管、失联、暂停、迟退、重放、重连、迟到许可和日志失败均须符合预期。不能核验对端身份或观察原进程退出时明确拒绝。该项不触发真实内存压力，不能证明实库事务排空或接管。
 
