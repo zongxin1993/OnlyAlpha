@@ -10,12 +10,29 @@ from .offline import reject
 from support._backend_checks import (
     DATABASE_FIELDS, LAUNCH, MANUAL_FIXTURES, MIGRATION, OBSERVATION_DENIALS, PREFIX, STORAGE_FIELDS,
     BUSINESS_FIELDS, INGEST_FIELDS, SOURCE_EXECUTION, PUBLICATION_REPLY_LOSS, CHECK_EXTENSION, case_fields, case_inputs,
-    derived_run, verify_source_executions, verify_source_start,
+    HTTP_PUBLICATION, derived_run, verify_change, verify_source_executions, verify_source_start,
 )
 from support.libraries import checked_discovery
 
 
+def check_http_receipts():
+    facts = []
+    history = {}
+    # A、B 各一对正式发布，再加一对在途取消。每次都应有独立、可反查的原回执。
+    for index, kind in enumerate(("RESEARCH", "BACKTEST") * 3, 1):
+        command = str(UUID(int=index, version=4))
+        run = derived_run(kind, command)
+        facts.append(f"receipt {kind} {run} {command}")
+        history[kind, run, command] = str(index)
+    for n in (2, 4):
+        reject("预期工作集", verify_change, {}, dict(list(history.items())[:n]), facts[:n], HTTP_PUBLICATION)
+    reject("重复", verify_change, {}, history, facts[:-1] + [facts[1]], HTTP_PUBLICATION)
+    reject("新增作业", verify_change, {}, {}, facts, HTTP_PUBLICATION)
+    verify_change({}, history, facts, HTTP_PUBLICATION)
+
+
 def check_storage_observation_inputs():
+    check_http_receipts()
     check_source_delivery()
     config = {name: name for name in STORAGE_FIELDS}
     for name in OBSERVATION_DENIALS | {MIGRATION}:

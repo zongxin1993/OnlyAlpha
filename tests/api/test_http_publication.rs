@@ -1,6 +1,12 @@
 // Linux 隔离配对使用实际签发的产品二进制。CLI 客户端不继承数据库、管道或服务端授权。
-use super::{Operator, Queue, ResearchFixture, WAIT, admitted, binary, unique_command};
-use crate::{Stage, backtest_preparation, preparation_fixture, required, sha256};
+use super::{
+    GenerationRestore, Operator, Queue, ResearchFixture, RunCommandKind, WAIT, admitted, binary,
+    table_for, unique_command,
+};
+use crate::{
+    Stage, backtest_preparation, preparation_fixture, required, runtime_generation::descriptor,
+    sha256,
+};
 use onlyalpha_json::{Value, compact_text, encode_record, json, parse_record};
 use reqwest::Client;
 use std::{
@@ -14,6 +20,9 @@ use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 const OWNER: &str = "onlyalpha-storage-operator";
 const LIMIT: usize = 1 << 20;
 struct Api {
+    slot: &'static str,
+    generation: String,
+    worker: String,
     address: SocketAddr,
     client: Client,
     writer: String,
@@ -26,7 +35,7 @@ fn string(v: &Value) -> &str {
 }
 
 impl Api {
-    async fn serve(source: &Value) -> (Self, Operator) {
+    async fn serve(slot: &'static str, generation: &str, source: &Value) -> (Self, Operator) {
         let fresh = || unique_command().as_str().to_owned();
         let (writer, reader, other, restricted) = (fresh(), fresh(), fresh(), fresh());
         let grant = |token: &str, subject: &str, access: &str| json!({"token_sha256":sha256(token.as_bytes()),"subject":subject,"access":access});
@@ -40,7 +49,7 @@ impl Api {
             grants[i]["research_sources"] = json!([source]);
         }
         grants[3]["research_sources"] = json!(["b".repeat(64)]);
-        let (host, address) = Operator::http(&binary("A"), &grants).await;
+        let (host, address, worker) = Operator::http(&binary(slot), &grants, generation).await;
         assert!(address.ip().is_loopback() && address.port() != 0);
         assert!(TcpListener::bind(address).await.is_err());
         let client = Client::builder()
@@ -52,6 +61,9 @@ impl Api {
             .unwrap();
         (
             Self {
+                slot,
+                generation: generation.into(),
+                worker,
                 address,
                 writer,
                 reader,
@@ -106,8 +118,8 @@ impl Api {
         .await
         .expect("等待正式发布超时")
     }
-    async fn cli(address: SocketAddr, token: &str, args: &[&str]) -> Output {
-        let mut command = Command::new(binary("A"));
+    async fn cli(&self, address: SocketAddr, token: &str, args: &[&str]) -> Output {
+        let mut command = Command::new(binary(self.slot));
         command
             .env_clear()
             .env("ONLYALPHA_API_URL", format!("http://{address}"))
@@ -125,7 +137,7 @@ impl Api {
         let reply = self.call(&self.writer, path, Some(&body), 409).await;
         assert_eq!(reply["code"], "CONFLICT");
     }
-    async fn research(&self, mut record: Value) -> String {
+    async fn prepare_research(&self, mut record: Value) -> Value {
         let factor = json!({"parameters":record["parameters"],
             "factor_confirmation_command_id":record["factor_confirmation_command_id"],
             "factor_publication_command_id":record["factor_publication_command_id"]});
@@ -195,11 +207,18 @@ impl Api {
         );
         self.call(&self.reader, "research", Some(&record), 403)
             .await;
+        record
+    }
+    async fn research(&self, record: Value, queue: &mut Queue) -> String {
+        let record = self.prepare_research(record).await;
         let receipt = self.post("research", &record).await;
+        assert_eq!(receipt["command_id"], record["command_id"]);
         admitted("RESEARCH", &receipt);
         let run = string(&receipt["run_id"]);
         let path = format!("research/{run}");
         let status = self.published(&path).await;
+        self.verify_attempt(queue, "RESEARCH", &receipt, &status, "SUCCEEDED")
+            .await;
         self.reject_late_cancel("research/cancellations", &record["command_id"])
             .await;
         self.call(&self.restricted, &path, None, 403).await;
@@ -236,6 +255,144 @@ impl Api {
             assert!(parse_record(raw.as_bytes(), 16 << 20).is_ok());
         }
         run.into()
+    }
+
+    // 与 HTTP 独立地核对宿主、冻结绑定、唯一尝试和实际发布，防止把准备或排队取消计为在途取消。
+    async fn verify_attempt(
+        &self,
+        queue: &mut Queue,
+        kind: &str,
+        receipt: &Value,
+        status: &Value,
+        expected: &str,
+    ) {
+        let run = string(&receipt["run_id"]);
+        assert_eq!(status["run_id"], run);
+        assert_eq!(status["kind"], kind);
+        assert_eq!(status["attempt_state"], expected);
+        assert_eq!(status["attempt_number"], "1");
+        let table = table_for(kind);
+        let tx = queue.client.transaction().await.unwrap();
+        tx.batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .unwrap();
+        let attempt = tx
+            .query_one(
+                &format!(
+                    "SELECT a.attempt_id::text,a.worker_instance_id::text,a.attempt_number,a.state,
+                a.finished_at IS NOT NULL,r.state,r.cancel_requested_at IS NOT NULL
+             FROM public.{table} r JOIN public.{table}_attempt a USING(run_id)
+             WHERE r.run_id=$1::text::uuid"
+                ),
+                &[&run],
+            )
+            .await
+            .unwrap();
+        assert_eq!(status["attempt_id"], attempt.get::<_, &str>(0));
+        assert_eq!(self.worker, attempt.get::<_, &str>(1));
+        assert_eq!(attempt.get::<_, i32>(2), 1);
+        assert_eq!(attempt.get::<_, &str>(3), expected);
+        assert_eq!(attempt.get::<_, bool>(4), expected != "ACTIVE");
+        assert_eq!(status["state"], attempt.get::<_, &str>(5));
+        assert_eq!(attempt.get::<_, bool>(6), expected == "CANCELLED");
+        tx.batch_execute("SET LOCAL ROLE onlyalpha_job_reader")
+            .await
+            .unwrap();
+        let binding=tx.query_one(
+            "SELECT b.payload::jsonb->>'runtime_generation',b.specification_fingerprint,
+                    p.publication_fingerprint,p.attempt_id::text,p.worker_id::text,
+                    (SELECT count(*) FROM public.job_result_member m WHERE m.job_kind=b.job_kind AND m.run_id=b.run_id)
+             FROM public.job_frozen_binding b LEFT JOIN public.job_publication p USING(job_kind,run_id)
+             WHERE b.job_kind=$1 AND b.run_id=$2::text::uuid",&[&kind,&run]).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(self.generation, binding.get::<_, &str>(0));
+        assert_eq!(
+            receipt["specification_fingerprint"],
+            binding.get::<_, &str>(1)
+        );
+        if expected == "SUCCEEDED" {
+            assert_eq!(status["publication_fingerprint"], binding.get::<_, &str>(2));
+            assert_eq!(status["attempt_id"], binding.get::<_, &str>(3));
+            assert_eq!(self.worker, binding.get::<_, &str>(4));
+            assert!(binding.get::<_, i64>(5) > 0);
+        } else {
+            assert!(status["publication_fingerprint"].is_null());
+            assert!(binding.get::<_, Option<&str>>(2).is_none());
+            assert_eq!(binding.get::<_, i64>(5), 0);
+        }
+    }
+
+    async fn cancel_run(
+        &self,
+        host: &mut Operator,
+        queue: &mut Queue,
+        job: RunCommandKind,
+        body: &Value,
+    ) -> String {
+        let (kind, base) = match job {
+            RunCommandKind::Research => ("RESEARCH", "research"),
+            RunCommandKind::Backtest => ("BACKTEST", "backtests"),
+        };
+        // 在提交前开始观察计算子进程。只延迟其输入 EOF，不改写派发帧、不干预终态。
+        let (held, receipt) = tokio::join!(biased; host.hold_compute_eof(job),self.post(base,body));
+        admitted(kind, &receipt);
+        assert_eq!(receipt["command_id"], body["command_id"]);
+        let run = string(&receipt["run_id"]);
+        let path = format!("{base}/{run}");
+        let active = self.get(&path).await;
+        assert_eq!(active["state"], "RUNNING");
+        assert_eq!(active["terminal"], false);
+        assert_eq!(active["cancel_requested"], false);
+        let route = format!("{base}/cancellations");
+        let cancel = json!({"command_id":receipt["command_id"]});
+        self.call(&self.reader, &route, Some(&cancel), 403).await;
+        self.call(&self.other, &route, Some(&cancel), 403).await;
+        self.verify_attempt(queue, kind, &receipt, &active, "ACTIVE")
+            .await;
+
+        let reply = self.post(&route, &cancel).await;
+        assert_eq!(
+            reply,
+            json!({"command_id":receipt["command_id"],"cancellation_recorded":true})
+        );
+        drop(held);
+        let final_status = timeout(WAIT, async {
+            loop {
+                let status = self.get(&path).await;
+                assert_eq!(status["attempt_id"], active["attempt_id"]);
+                assert_eq!(status["cancel_requested"], true);
+                assert!(status["publication_fingerprint"].is_null());
+                if status["terminal"] == true {
+                    assert_eq!(status["state"], "CANCELLED");
+                    break status;
+                }
+                assert_eq!(status["state"], "CANCEL_REQUESTED");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("已接收的在途取消未收敛");
+        assert_eq!(self.post(&route, &cancel).await, reply);
+        assert_eq!(self.get(&path).await, final_status);
+        let lookup = format!("{base}/submissions/{}", string(&receipt["command_id"]));
+        assert_eq!(self.get(&lookup).await["receipt"], receipt);
+        let member = format!("{path}/publications/{}/statistics", "0".repeat(64));
+        assert_eq!(
+            self.call(&self.reader, &member, None, 409).await["code"],
+            "MISSING_EVIDENCE"
+        );
+        if job == RunCommandKind::Backtest {
+            failed(
+                &self
+                    .cli(self.address, &self.reader, &["--run-id", run])
+                    .await,
+                run,
+                "CANCELLED",
+            );
+        }
+        self.verify_attempt(queue, kind, &receipt, &final_status, "CANCELLED")
+            .await;
+        run.to_owned()
     }
 
     async fn lost_reply(&self, data: &Value, id: &str) -> Value {
@@ -283,7 +440,7 @@ impl Api {
             receipt
         };
         let (out, receipt) = timeout(WAIT * 5, async {
-            tokio::join!(Self::cli(addr, &self.writer, &args), proxy)
+            tokio::join!(self.cli(addr, &self.writer, &args), proxy)
         })
         .await
         .unwrap();
@@ -299,7 +456,30 @@ impl Api {
         receipt
     }
 
-    async fn backtest(&self, prep: &Value, queue: &Queue, research: &str) {
+    async fn ready_backtest(&self, prep: &Value) -> Value {
+        let start = self.post("backtests/preparations", prep).await;
+        assert_eq!(start["state"], "ACCEPTED");
+        let ready = self.post("backtests/preparations/advance", prep).await;
+        assert_eq!(ready["state"], "READY");
+        assert_eq!(
+            self.post("backtests/preparations/advance", prep).await,
+            ready
+        );
+        assert_eq!(
+            self.call(
+                &self.reader,
+                "backtests/preparations/lookup",
+                Some(prep),
+                200
+            )
+            .await,
+            ready
+        );
+        assert_eq!(self.post("backtests/preparations", prep).await, ready);
+        json!({"market":"BINANCE_SPOT","command_id":prep["command_id"],"preparation_command_id":prep["preparation_command_id"],"preparation_fingerprint":ready["preparation_fingerprint"]})
+    }
+
+    async fn backtest(&self, prep: &Value, queue: &mut Queue, research: &str) {
         let id = string(&prep["command_id"]);
         let original = format!("backtests/submissions/{id}");
         // 单独取消未推进的准备，核对重放并确认不会产生 Run。
@@ -319,30 +499,12 @@ impl Api {
         assert_eq!(cancelled["state"], "CANCELLED");
         assert!(cancelled["run_id"].is_null());
         assert_eq!(self.post(route, &cancel).await, cancelled);
-        let start = self.post("backtests/preparations", prep).await;
-        assert_eq!(start["state"], "ACCEPTED");
-        let ready = self.post("backtests/preparations/advance", prep).await;
-        assert_eq!(ready["state"], "READY");
-        assert_eq!(
-            self.post("backtests/preparations/advance", prep).await,
-            ready
-        );
-        assert_eq!(
-            self.call(
-                &self.reader,
-                "backtests/preparations/lookup",
-                Some(prep),
-                200
-            )
-            .await,
-            ready
-        );
+        let mut body = self.ready_backtest(prep).await;
         queue
             .verify_all(&[("RESEARCH", research, "COMPLETED")])
             .await;
         let args = ["--lookup-submission-id", id];
-        let lookup = || Self::cli(self.address, &self.reader, &args);
-        assert_eq!(self.post("backtests/preparations", prep).await, ready);
+        let lookup = || self.cli(self.address, &self.reader, &args);
         let (mut client, driver) = crate::isolated_config()
             .connect(tokio_postgres::NoTls)
             .await
@@ -356,13 +518,12 @@ impl Api {
         driver.await.unwrap().unwrap();
         failed(&lookup().await, id, "NOT_ACCEPTED");
         failed(
-            &Self::cli(self.address, &self.other, &args).await,
+            &self.cli(self.address, &self.other, &args).await,
             id,
             "DENIED",
         );
-        let data = json!({"market":"BINANCE_SPOT","preparation_command_id":prep["preparation_command_id"],"preparation_fingerprint":ready["preparation_fingerprint"]});
-        let mut body = data.clone();
-        body["command_id"] = id.into();
+        let mut data = body.clone();
+        data.as_object_mut().unwrap().remove("command_id").unwrap();
         self.call(&self.reader, "backtests", Some(&body), 403).await;
         self.call(&self.other, "backtests", Some(&body), 403).await;
         let receipt = self.lost_reply(&data, id).await;
@@ -398,18 +559,21 @@ impl Api {
             .unwrap()
             .write_all(&encode_record(&data, LIMIT).unwrap())
             .unwrap();
-        let confirmed = Self::cli(
-            self.address,
-            &self.writer,
-            &["--request", file.to_str().unwrap(), "--submission-id", id],
-        )
-        .await;
+        let confirmed = self
+            .cli(
+                self.address,
+                &self.writer,
+                &["--request", file.to_str().unwrap(), "--submission-id", id],
+            )
+            .await;
         std::fs::remove_file(file).unwrap();
         assert_eq!(confirmed.status.code(), Some(0));
         assert_eq!(self.post("backtests", &body).await, receipt);
         body["preparation_fingerprint"] = "e".repeat(64).into();
         self.call(&self.writer, "backtests", Some(&body), 409).await;
         let state = self.published(&url).await;
+        self.verify_attempt(queue, "BACKTEST", &receipt, &state, "SUCCEEDED")
+            .await;
         self.reject_late_cancel("backtests/cancellations", &prep["command_id"])
             .await;
         let pin = string(&state["publication_fingerprint"]);
@@ -457,7 +621,8 @@ impl Api {
         for out in [
             confirmed,
             lookup().await,
-            Self::cli(self.address, &self.reader, &["--run-id", run]).await,
+            self.cli(self.address, &self.reader, &["--run-id", run])
+                .await,
         ] {
             assert_eq!(
                 out.status.code(),
@@ -489,11 +654,12 @@ fn failed(out: &Output, id: &str, code: &str) {
     );
 }
 
-#[tokio::test]
-async fn storage_http_research_and_backtest() {
-    let queue = Queue::open().await;
-    let research = ResearchFixture::new().await.request();
-    let origin = backtest_preparation::private_strategy(&binary("A"), OWNER).await;
+async fn run_pair(slot: &'static str, generation: &str, release: &Value, cancel: bool) {
+    let mut queue = Queue::open().await;
+    let research = ResearchFixture::for_artifact(binary(slot), generation.to_owned())
+        .await
+        .request();
+    let origin = backtest_preparation::private_strategy(&binary(slot), OWNER).await;
     let fixture = preparation_fixture();
     let mut source = fixture["sources"]["recorded_a"].clone();
     for key in ["kind", "bar_semantic"] {
@@ -504,12 +670,54 @@ async fn storage_http_research_and_backtest() {
     }
     let request = json!({"preparation_command_id":unique_command().as_str(),"command_id":unique_command().as_str(),
         "market":"BINANCE_SPOT","strategy_id":origin["strategy_id"],"strategy_revision_fingerprint":origin["strategy_revision_fingerprint"],
-        "source":source,"release_manifest_fingerprint":fixture["release_a"],
-        "expected_active_generation":required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION")});
-    let (api, host) = Api::serve(&research["source_revision_fingerprint"]).await;
-    let _stage = Stage::start("verify");
-    let run = api.research(research).await;
-    api.backtest(&request, &queue, &run).await;
+        "source":source,"release_manifest_fingerprint":release,
+        "expected_active_generation":generation});
+    let (api, mut host) =
+        Api::serve(slot, generation, &research["source_revision_fingerprint"]).await;
+    if cancel {
+        let _stage = Stage::start("cancel");
+        let prepared = api.prepare_research(research).await;
+        let r = api
+            .cancel_run(&mut host, &mut queue, RunCommandKind::Research, &prepared)
+            .await;
+        let body = api.ready_backtest(&request).await;
+        let b = api
+            .cancel_run(&mut host, &mut queue, RunCommandKind::Backtest, &body)
+            .await;
+        queue
+            .verify_all(&[("RESEARCH", &r, "CANCELLED"), ("BACKTEST", &b, "CANCELLED")])
+            .await;
+    } else {
+        let _stage = Stage::start("verify");
+        let run = api.research(research, &mut queue).await;
+        api.backtest(&request, &mut queue, &run).await;
+    }
     host.shutdown_http().await;
     queue.close().await;
+}
+
+#[tokio::test]
+async fn storage_http_research_and_backtest() {
+    let a = binary("A");
+    let b = binary("B");
+    let ga = required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION");
+    let gb = required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION_B");
+    let installed_a = descriptor(&a);
+    let installed_b = descriptor(&b);
+    assert_eq!(installed_a["runtime_generation_fingerprint"], ga);
+    assert_eq!(installed_b["runtime_generation_fingerprint"], gb);
+    assert_ne!(ga, gb);
+    assert_ne!(
+        installed_a["loaded_image"]["artifact_sha256"],
+        installed_b["loaded_image"]["artifact_sha256"]
+    );
+    let fixture = preparation_fixture();
+    let release_b = &fixture["release_generation_b"];
+    assert_ne!(&fixture["release_a"], release_b);
+    Box::pin(run_pair("A", &ga, &fixture["release_a"], false)).await;
+    let mut selection = GenerationRestore::new(&a, &ga, &gb, unique_command().as_str());
+    selection.switch_to(&b);
+    Box::pin(run_pair("B", &gb, release_b, false)).await;
+    Box::pin(run_pair("B", &gb, release_b, true)).await;
+    assert_eq!(selection.restore().unwrap()["generation_fingerprint"], ga);
 }

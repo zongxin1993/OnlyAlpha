@@ -1871,7 +1871,7 @@ def scenario_plan(name):
 
 def expected_receipts(name):
     if name == HTTP_PUBLICATION:
-        return ("RESEARCH", "BACKTEST")
+        return ("RESEARCH", "BACKTEST") * 3
     if name in SINGLE_CASE_RECEIPTS:
         return SINGLE_CASE_RECEIPTS[name]
     scenarios = scenario_plan(name)
@@ -2469,7 +2469,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
         PRESSURE: {"pressure", "renewed", "worker_exit"}, EXIT: {"child_exit", "worker_exit"},
         "supervision::storage_takeover_fences_late_worker": {"late_worker"},
         SPOT: {"replay", "child_lifetime", "verified"},
-        HTTP_PUBLICATION: {"verify", "lock"},
+        HTTP_PUBLICATION: {"verify", "lock", "cancel"},
         SOURCE_EXECUTION: {"verify", "lock", "child_lifetime", "claimed", "verified", "reaped"},
     }.get(case.name, set())
     if case.batch == "paired":
