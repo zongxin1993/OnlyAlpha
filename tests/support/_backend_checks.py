@@ -2453,7 +2453,8 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
             for filename, line, column in re.findall(
                     r"panicked at (tests/(?:support/storage/[a-zA-Z0-9_/]+|"
                     r"(?:support/storage/(?:control/\.\./)?\.\./\.\./)?"
-                    r"(?:issue|release|api)/test_[a-z0-9_]+)\.rs):([0-9]+):([0-9]+):", stdout):
+                    r"(?:api/\.\./)?(?:(?:issue|release|api|mcp)/test_[a-z0-9_]+|"
+                    r"(?:mcp/\.\./)?support/mcp))\.rs):([0-9]+):([0-9]+):", stdout):
                 # include! 可保留挂载文件到用例的相对路径，只披露已核实的源码位置。
                 path = ROOT / os.path.normpath(filename)
                 if path.is_file() and path.resolve() == path and (ROOT / filename).resolve() == path:
