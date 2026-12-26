@@ -6,12 +6,13 @@ import subprocess
 from pathlib import Path
 
 from .libraries import (
-    ROOT, LibraryTarget, clean_environment, library_plan, library_records,
+    ROOT, TEST_PROFILE, LibraryTarget, clean_environment, library_plan, library_records,
     libtest_inventory, named_result, report_library_counts, run_libtest, target_digest,
 )
 
 WASM_DIR = "ONLYALPHA_WASM_CORE_DIR"
 SPECIAL = {
+    ("onlyalpha-data-source-binance", "archive-replay"): "官方归档及市场工件回放专项",
     ("onlyalpha-data-source-binance", "backtest-input-evidence"): "回测输入综合专项",
     ("onlyalpha-data-source-binance", "public_contract"): "真实行情授权专项",
 }
@@ -107,6 +108,8 @@ def build_targets(package, keys, env):
     # 工件目标反复编译和装载真实 WASM，单独优化宿主，不改变其他目标的构建方式。
     if keys == {"wasm_artifacts"}:
         command.extend(["--release", "--features", "wasm-test"])
+    elif keys == {"archive-replay"}:
+        command.extend(["--features", "archive-replay-test", *TEST_PROFILE])
     for key in sorted(keys):
         command.extend(["--test", key] if key else ["--lib"])
     output = subprocess.check_output(command, cwd=ROOT, env=env, text=True)

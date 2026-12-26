@@ -15,7 +15,7 @@
 
 - 两市场各执行一次独立研究。实际 HTTP 与 MCP 以相同身份和意图在各市场核对唯一 Run 和四成员正文。每市场 1,440 个值，一步标签有 1,439 个非空值，两段各 719 对。分段边界按[统计实现](../../../crates/research-statistics/src/time_series/binding.rs)排除跨界标签。
 - CLI 提交、等待、按原身份查询和新身份复跑，核对[一期经济金样](2026-12-09-backend-phase-one.md#资金费与分钟模型配置)。最大回撤现货为 `-0.00016218`，永续为 `-0.00018600`。在途、已发布和失败或取消的任务，均以新进程和新 MCP 会话查回，核对作业与进程记录。保留 A/B 映像、取消及失联回归。
-- 先承接旧示例全部要求，核对工作区目标、锁文件与有效引用后清退。禁止提前移除[示例](../../../examples/backtest/README.md)或用其代替产品验收。
+- 按 BACKTEST-RETIRE 验证[归档回放、周动量装配与现货基准](../../../plugs/onlyalpha-data-source-binance/tests/archive_replay.md)、[报价币预算和退冻](../../../crates/runtime/src/tests/spot_backtest_port.rs)及[单次资金费](../../../plugs/onlyalpha-data-source-binance/tests/support/backtest_funding_goldens.rs)。承接用例通过后再清退独立回测示例包，核对工作区目标、锁文件与有效引用。禁止提前移除旧示例或用专项代替产品验收。
 
 ## 回归依据
 
@@ -25,10 +25,14 @@
 - [LEAN #2762](https://github.com/QuantConnect/Lean/issues/2762) 和 [NautilusTrader 的同刻排序](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/backtesting/apis-and-runs.md#equal-timestamp-replay-ordering) 提示需明确成交资格。验证下一合格交易柱、晚 1 ns、仅有参考价或时钟及跨日尾柱。
 - [NautilusTrader 的资金费设计](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/backtesting/accounts-and-margin.md#funding) 和 [Freqtrade #7978](https://github.com/freqtrade/freqtrade/issues/7978) 提示费率事件和结算应区分。重播保留同一行 MARK 与原截点，缺槽、乱序、重复、整点替代和普通 MARK 替代均拒绝。
 - [Freqtrade #13508](https://github.com/freqtrade/freqtrade/issues/13508) 和 [NautilusTrader #3046](https://github.com/nautechsystems/nautilus_trader/issues/3046) 提示旧结果误用和恢复时重复记账。改变工件、参数、行情或规则后不能沿原身份受理新意图。纯查询前后原发布、成交和资金流水均不增加。
+- [Temporal Go SDK 的查询](https://pkg.go.dev/go.temporal.io/sdk@v1.35.0/workflow#SetQueryHandler)可由 Worker 重放历史后答复。[#5460](https://github.com/temporalio/temporal/issues/5460) 中，应用读取系统时钟导致已完成任务的时间随查询改变，改用工作流时钟后解决。OnlyAlpha 重启后只核验原发布，按原时点复核统计，不执行因子、策略或撮合。
+- [Argo Workflows #16294](https://github.com/argoproj/argo-workflows/issues/16294) 记录了旧运行状态在终态写保护生效前触发重复创建 Pod 的案例。[修复 #16357](https://github.com/argoproj/argo-workflows/pull/16357) 在调度前丢弃已完成任务的旧版本。分别查回运行中、已发布和已取消的 Run，核对查询前后的 Attempt、Worker 派单与计算子进程启动记录，排除查询触发重跑。运行中与已取消均无成功统计，取消请求须另查终态。
+- [Prefect #22259](https://github.com/PrefectHQ/prefect/issues/22259) 记录了并发调用顺序改变后重试误取另一子任务结果的问题，[修复 #22286](https://github.com/PrefectHQ/prefect/pull/22286) 消除了该场景的身份冲突。重启后交错查询同一市场、同一输入的两次独立发布，逐一核对原 Run、获胜 Attempt、发布指纹与成员正文。交换两次发布的指纹须拒绝，即使经济统计相同。
+- [MCP 会话管理](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management)和 [Python SDK #1004](https://github.com/modelcontextprotocol/python-sdk/issues/1004) 涉及有状态会话失效后的重新握手。本仓[本机 MCP](../../cli.md#本机-mcp) 不签发会话 ID，重启后用新客户端按 `2025-06-18` 重新握手，逐请求鉴权，按原业务身份只读查回。
 
 ## 验证入口
 
-先执行改动所在库和入口的单例及关联回归。以下清单在同一冻结源码上按[现行测试规范](../../testing.md)和已授权隔离配对分组执行。实库联合组由 API 和 MCP 共用，执行一次。未接入以上业务断言时，入口成功仅证明既有用例。清退前另执行 `python3 scripts/issue_tests.py --area backtest-example`。
+先执行改动所在库和入口的单例及关联回归。以下清单在同一冻结源码上按[现行测试规范](../../testing.md)和已授权隔离配对分组执行。实库联合组由 API 和 MCP 共用，执行一次。未接入以上业务断言时，入口成功仅证明既有用例。清退前按[市场工件复现说明](../../../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#复现市场工件)为 `python3 scripts/issue_tests.py --area archive-replay` 单独提供 `ONLYALPHA_WASM_CORE_DIR`，用 `python3 scripts/issue_tests.py --linux-check bench` 检查迁移后的基准目标。
 
 ```sh
 git diff --check HEAD

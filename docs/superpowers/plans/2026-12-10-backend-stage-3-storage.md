@@ -89,7 +89,7 @@ Dataset 的独立数值用例使用 `Mean($close,3)`、观察区间 `[15:56,16:0
 
 验收复用本机已有的 `onlyalpha-dev` 两库和获准的隔离语义库，使用同一冻结源码为受验目标实际构建的二进制。以现有正式本地 operator 和拥有者 API 完成策略发布、来源发布与授权、原准备首次受理、并发重放和独立观察。正式数据链仅用此前冻结的币安官方原件。测试代码限夹具准备、故障控制和断言，经真实连接验证提交前中断与提交回执丢失。具名 `storage_admission_observes_exact_backtest_v2_preparation` 纳入上述正反例，保留 Research、Dataset、Generation、Novelty 和临时角色撤销已有回归。按本节受理回归和独立复审核对结果。
 
-Constitution Impact 为 NO。产品与存储接线位于 Backend，`crates/` 继续提供通用回调、工件核验和交易语义，插件继续拥有 Binance 来源身份。补充范围限于原预约前的正式归属和 `ACCEPTED`。回测行情封存与 READY、创建 Run、Worker 认领和执行按 3.3 的原阶段安排。阶段 4 继续负责 HTTP、OpenAPI 和 MCP 接线，阶段 5 继续负责正式入口整体闭环和 `examples/backtest` 清退。出现无法表达精确策略、来源或发布身份的契约冲突时，记录 `PLAN_CONFLICT` 并停止受影响实现。
+Constitution Impact 为 NO。产品与存储接线位于 Backend，`crates/` 继续提供通用回调、工件核验和交易语义，插件继续拥有 Binance 来源身份。补充范围限于原预约前的正式归属和 `ACCEPTED`。回测行情封存与 READY、创建 Run、Worker 认领和执行按 3.3 的原阶段安排。阶段 4 继续负责 HTTP、OpenAPI 和 MCP 接线，阶段 5 继续负责正式入口整体闭环和独立回测示例包清退。出现无法表达精确策略、来源或发布身份的契约冲突时，记录 `PLAN_CONFLICT` 并停止受影响实现。
 
 ##### 3.2 三种回测行情输入、市场规则校验与 Runtime 交接
 

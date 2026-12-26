@@ -1,4 +1,4 @@
-//! A fixed research replay of the Binance USD-M public archive.
+//! 以 2026-09-01 官方日档按模拟时钟回放，参考价格在收盘一秒后可见。
 use super::{
     ReplayRunner, ReplaySample, SIMULATION_CONFIGURATION, flat_at_end, instrument, replay,
     run_sample,
@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::{error::Error, fs::File, path::Path};
 
 const ARCHIVE_MANIFEST: &[u8] =
-    include_bytes!("../../../test-data/crypto-backtest/usdm-official-archive.json");
+    include_bytes!("../../../../test-data/crypto-backtest/usdm-official-archive.json");
 const DATA_VERSION: &str = "binance-usdm-archive-replay-v1";
 const WINDOW_START_MS: i64 = 1_788_249_240_000;
 const WINDOW_END_MS: i64 = 1_788_249_540_000;
@@ -37,7 +37,7 @@ const TERMINAL_AT_NS: i64 = 1_788_249_542_000_000_000;
 const QUANTITY: &str = "0.002";
 const PRICE_TICK: &str = "0.10";
 
-pub(super) struct ArchiveRoundTrip;
+pub(crate) struct ArchiveRoundTrip;
 
 impl InstrumentStrategy for ArchiveRoundTrip {
     const ENTRY_POINT: &'static str = "binance_usdm_archive_round_trip";
@@ -87,26 +87,19 @@ impl InstrumentStrategy for ArchiveRoundTrip {
     }
 }
 
-pub(super) fn run_repeatable(
-    directory: &Path,
-    runner: &ReplayRunner,
-) -> Result<Value, Box<dyn Error>> {
-    let (mut report, first) = run_once(directory, runner)?;
-    let (repeated, second) = run_once(directory, runner)?;
-    if report != repeated
-        || first.economic_result() != second.economic_result()
-        || first.account_checkpoint() != second.account_checkpoint()
-    {
-        return Err("USD-M archive inputs, Run or trading results changed on repeat".into());
-    }
-    report["repeated_runs_match"] = json!(true);
-    Ok(report)
+pub(crate) fn check(directory: &Path, runner: &ReplayRunner) -> Result<(), Box<dyn Error>> {
+    let first = run_once(directory, runner)?;
+    let second = run_once(directory, runner)?;
+    assert_eq!(
+        first.binding().fingerprint(),
+        second.binding().fingerprint()
+    );
+    assert_eq!(first.economic_result(), second.economic_result());
+    assert_eq!(first.account_checkpoint(), second.account_checkpoint());
+    Ok(())
 }
 
-fn run_once(
-    directory: &Path,
-    runner: &ReplayRunner,
-) -> Result<(Value, CompletedSession), Box<dyn Error>> {
+fn run_once(directory: &Path, runner: &ReplayRunner) -> Result<CompletedSession, Box<dyn Error>> {
     let archive: Value = serde_json::from_slice(ARCHIVE_MANIFEST)?;
     let instrument = instrument()?;
     if archive["version"] != 1
@@ -189,15 +182,11 @@ fn run_once(
         },
         runner,
     )?;
-    let report = checked_report(&session, dataset_binding, simulation)?;
-    Ok((report, session))
+    check_ledger(&session)?;
+    Ok(session)
 }
 
-fn checked_report(
-    session: &CompletedSession,
-    dataset_binding: String,
-    simulation: Value,
-) -> Result<Value, Box<dyn Error>> {
+fn check_ledger(session: &CompletedSession) -> Result<(), Box<dyn Error>> {
     let facts = session.facts();
     let fills = facts
         .iter()
@@ -263,15 +252,5 @@ fn checked_report(
             format!("unexpected archive mark {mark_value} or valuation {marked_account}").into(),
         );
     }
-    Ok(json!({
-        "instrument": "BTCUSDT-PERP.BINANCE",
-        "dataset_binding": dataset_binding,
-        "run_digest": session.binding().fingerprint(),
-        "simulation": simulation,
-        "fills": fills,
-        "funding_count": funding_count,
-        "mark_valuation": {"time_ns": mark_at, "mark": mark_value, "unrealized_pnl": marked_account["unrealized_pnl"]},
-        "final_account": account,
-        "final_positions": result["final_positions"],
-    }))
+    Ok(())
 }

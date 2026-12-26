@@ -143,11 +143,11 @@ Rust 库功能测试随所属库组织。Backend 功能测试按上述职责放�
 
 Backend 3.3 在同一受验环境中验证实际 Worker、双映像和计算子进程。Worker 实库接管归入按需执行的 issue 功能测试。未选择该专项时，缺少接管结果不阻塞 3.3 验收，也不计为通过。接管与受理分别使用已授权的配对隔离测试空间，核对原队列和每轮作业归属。不得另建服务或通过清空未知作业制造测试条件。控制会话与调度要求见 [ADR 0158](docs/adr/0158-worker-heartbeat-and-control-session.md)。
 
-Backend 验收须核对构建、发现和实际执行所用的目标。按[部署说明](docs/deployment.md)区分通用检查和需要专用适配的场景。下列 `--linux` 命令使用现有 Linux 验证入口，`--linux-check` 限 `build`、`metadata`、`example` 三个固定检查。仅当所选场景依赖该入口时才核对其前置条件。缺实现或缺证时停止受影响的验收，禁止以其他平台或局部快测的结果抵扣。
+Backend 验收须核对构建、发现和实际执行所用的目标。按[部署说明](docs/deployment.md)区分通用检查和需要专用适配的场景。下列 `--linux` 命令使用现有 Linux 验证入口，`--linux-check` 限 `build`、`metadata`、`bench` 三个固定检查。仅当所选场景依赖该入口时才核对其前置条件。缺实现或缺证时停止受影响的验收，禁止以其他平台或局部快测的结果抵扣。
 
 - `python3 scripts/unit_tests.py` 从 Cargo 元数据发现各库的 `--lib` 和 `tests/` 目标，并核对 Rust 文档测试。`--doc` 单独验证文档测试。`--completion-diagnostic` 精确验证 Runtime 的完成诊断分支。插件、Backend、示例和基准不在全库范围内。
 - `python3 scripts/backend_tests.py` 核对根包目标与实际发现的测试，支持 `--lib`、`--bin OnlyAlpha` 或 `--test <目标名>`，可在所选目标内加 `--case <完整用例名>`。新增用例须挂载并归入常规测试或相应专项。禁止通过常规入口选择实库、签发、受控故障或发版用例。
-- `python3 scripts/issue_tests.py --area offline` 运行离线回归。`--area backtest-example` 按[回测示例](examples/backtest/README.md#离线回放专项)核验冻结输入和组件。`--area worker-local --group memory-stop` 由独立进程监督停验和回收，不代替真实接管验证。
+- `python3 scripts/issue_tests.py --area offline` 运行离线回归。`--area archive-replay` 按[归档回放说明](plugs/onlyalpha-data-source-binance/tests/archive_replay.md#离线回放专项)核验冻结输入、市场组件和策略装配。`--area worker-local --group memory-stop` 由独立进程监督停验和回收，不代替真实接管验证。
 - `python3 scripts/plug_tests.py` 默认运行各插件主包的 `--lib` 单测和常规离线功能测试。没有功能目标的插件仍运行单测。提供 `ONLYALPHA_WASM_CORE_DIR` 后一并验证实际工件。加 `--list` 只列出目标和条件。插件入口不运行回测输入综合验收或真实服务专项。
 - [库测试](docs/testing.md#库测试)和[插件测试](docs/plugin_testing.md)均可用 `--package <完整包名>` 选择一个包。可加 `--lib` 只运行单测，或加 `--test <目标名>` 只运行一个功能目标。`--case <完整用例名>` 在选定范围内精确匹配一项。
 - `cargo build --locked -p onlyalpha --bin OnlyAlpha` 构建本期实际执行目标。Cargo workspace 元数据检查根包归属及依赖方向。

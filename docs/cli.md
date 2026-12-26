@@ -18,7 +18,7 @@
 
 仅在正式发布通过复核时返回 0 并向标准输出写入单行统计 JSON。未发布、超时、认证失败或结果不确定时返回 1，标准错误保留查询线索。参数或请求文件格式错误返回 2。用户放弃等待不会取消已提交的工作。
 
-当前仓库保留 Rust [Runtime 库接口](../crates/runtime/README.md)与用于离线开发的 [BTCUSDT 回测示例](../examples/backtest/README.md)。产品服务和接口状态见[产品传输契约](architecture/product-transport-contracts.md)，开发和验证入口见[工程指南](../AGENTS.md)。
+离线开发可通过[Binance 归档回放专项](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#离线回放专项)验证 [Runtime 库接口](../crates/runtime/README.md)和市场组件。产品服务和接口状态见[产品传输契约](architecture/product-transport-contracts.md)，开发和验证入口见[工程指南](../AGENTS.md)。
 
 ## 本机 HTTP 与契约导出
 
@@ -44,12 +44,12 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 
 每个 POST 都要携带唯一的 Bearer 凭据，使用 JSON 正文并接受 JSON 和事件流。完成 `initialize` 握手后发送 `MCP-Protocol-Version: 2025-06-18`。宿主仅返回单次 JSON 答复或空通知确认，不签发会话 ID，不提供 GET 事件流。单个请求连同 JSON-RPC 外层最多 1 MiB。客户端以 `tools/list` 的实际结果为准。
 
-| 权限 | 研究工具 | Binance 现货回测工具 |
+| 权限 | 研究工具 | Binance 现货与线性永续回测工具 |
 | --- | --- | --- |
 | `observe` | `validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member` | `read_preparation`、`backtest_receipt`、`backtest_run`、`statistics` |
 | `operate` 另有 | `prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
 
-工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。会话过期的 404 只发生在分派前。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。
+工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。携带旧会话 ID 的请求在分派前返回 404。宿主重启后按新就绪地址重建客户端，重新握手并逐请求鉴权。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。
 
 ## 常驻宿主与批处理
 

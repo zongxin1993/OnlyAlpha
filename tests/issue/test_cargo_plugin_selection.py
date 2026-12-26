@@ -5,8 +5,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from support.libraries import TEST_PROFILE
 from support.plugins import build_targets, plugin_targets, select_cases, select_targets
-from .offline import reject
+from .offline import archive_identity, archive_verifier, reject
 
 
 def check_cargo_plugin_selection():
@@ -23,7 +24,7 @@ def check_cargo_plugin_selection():
         # 库和集成目标允许同名，构建时须按目标类型区分。
         library = dict(kind=["lib"], name="quotes", src_path=str(source), test=True, crate_types=["lib"])
         targets = []
-        for target in ("quotes", "wasm_artifacts", "public_contract", "backtest-input-evidence"):
+        for target in ("quotes", "wasm_artifacts", "public_contract", "backtest-input-evidence", "archive-replay"):
             path = base / "tests" / f"{target.replace('-', '_')}.rs"
             path.touch()
             targets.append(dict(kind=["test"], name=target, src_path=str(path), test=True, crate_types=["bin"]))
@@ -53,10 +54,11 @@ def check_cargo_plugin_selection():
         reject("src/", plugin_targets, metadata, root)
         library["src_path"] = str(source)
         check_plugin_build(catalog[name], root / "quotes")
+        check_archive_artifacts(root)
         reject("插件", plugin_targets, metadata, root, "other")
         reject("目标", select_targets, catalog, "unknown", True)
         reject("ONLYALPHA_WASM_CORE_DIR", select_targets, catalog, "wasm_artifacts", False)
-        for target in ("public_contract", "backtest-input-evidence"):
+        for target in ("public_contract", "backtest-input-evidence", "archive-replay"):
             reject("专项", select_targets, catalog, target, True)
         for target in targets[1:]:
             alias = dict(target, name="alias")
@@ -105,8 +107,15 @@ def check_plugin_build(package, program):
             result = build_targets(package, set(keys), {})
             command = cargo.call_args.args[0]
             features = [command[i + 1] for i, arg in enumerate(command) if arg == "--features"]
-            if features != (["wasm-test"] if keys == ("wasm_artifacts",) else []):
-                raise ValueError("只有显式选择工件目标时才能启用 WASM 测试特性")
+            expected = {("wasm_artifacts",): ["wasm-test"], ("archive-replay",): ["archive-replay-test"]}
+            if features != expected.get(keys, []):
+                raise ValueError("插件测试特性与选定的专项不符")
+            if keys == ("archive-replay",) and command != [
+                "cargo", "test", "--locked", "--offline", "-p", package["name"], "--no-run",
+                "--message-format=json-render-diagnostics", "--features", "archive-replay-test",
+                *TEST_PROFILE, "--test", "archive-replay",
+            ]:
+                raise ValueError("归档回放须离线单独构建指定测试目标")
             if ("--release" in command) != (keys == ("wasm_artifacts",)):
                 raise ValueError("常规目标与 WASM 工件目标的构建方式不符")
             tests = [command[i + 1] for i, flag in enumerate(command) if flag == "--test"]
@@ -120,6 +129,7 @@ def check_plugin_build(package, program):
         raise ValueError("同名库和功能测试工件未分开")
     build(unit, keys=("",))
     build(dict(artifact, target=package["targets"]["wasm_artifacts"]), keys=("wasm_artifacts",))
+    build(dict(artifact, target=package["targets"]["archive-replay"]), keys=("archive-replay",))
     reject("缺少", build, artifact, keys=("", "quotes"))
     reject("不符", build, dict(unit, target=dict(unit["target"], name="other")), keys=("",))
     reject("缺少", build)
@@ -127,3 +137,34 @@ def check_plugin_build(package, program):
     reject("包", build, dict(artifact, package_id="other"))
     reject("不符", build, dict(artifact, target=dict(target, kind=["lib"])))
     reject("不符", build, dict(artifact, target=dict(target, src_path=package["targets"]["public_contract"]["src_path"])))
+
+
+def check_archive_artifacts(root):
+    # 使用自定义 Cargo 输出目录。即使同名文件有相同内容，也不能改用别的构建。
+    target = root / "custom-target"
+    metadata = dict(target_directory=str(target))
+    program = target / "debug/deps/archive_replay-0aef"
+    program.parent.mkdir(parents=True)
+    program.write_bytes(b"program")
+    core = root / "onlyalpha_market_crypto_component.wasm"
+    core.write_bytes(b"core")
+    original = archive_identity(core)
+    verify = archive_verifier(metadata, program, core, original)
+    verify()
+    for wrong in (root / "target/debug/deps" / program.name, target / "release/deps" / program.name,
+                  target / "debug" / program.name, program.with_name("archive-replay-abc"),
+                  program.with_name("archive_replay-xyz"), program.with_name("archive_replay-")):
+        reject("路径", archive_verifier, metadata, wrong, core, original)
+    reject("路径", archive_verifier, {}, program, core, original)
+    reject("摘要", archive_identity, core, "0" * 64)
+    for path in (core, program):
+        verify = archive_verifier(metadata, program, core, archive_identity(core))
+        replacement = root / "replacement"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+        reject("已被替换", verify)
+        # 单独验证摘要比较，避免仅依赖文件系统的元数据变化。
+        with patch("support._backend_checks.tool_identity", return_value=()):
+            verify = archive_verifier(metadata, program, core, archive_identity(core))
+            path.write_bytes(b"changed")
+            reject("已被替换", verify)

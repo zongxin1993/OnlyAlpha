@@ -26,5 +26,5 @@ python3 scripts/issue_tests.py --area offline
 - [工作区结构](docs/workspace_structure.md)
 - [仓库与产品架构](docs/repository-product-architecture.md)
 - [开发与验证](AGENTS.md)
-- [BTCUSDT 回测示例](examples/backtest/README.md)
+- [正式回测客户端](docs/cli.md#回测客户端)与[Binance 归档回放和现货基准](plugs/onlyalpha-data-source-binance/tests/archive_replay.md)
 

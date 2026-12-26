@@ -144,7 +144,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             research_member::CONTRACT,
             "按固定发布读取 research_report、statistics、calculation_values 或 causal_evidence。",
         ),
-        (prepare_backtest::CONTRACT, "为 Binance 现货或线性永续回测创建准备。"),
+        (
+            prepare_backtest::CONTRACT,
+            "为 Binance 现货或线性永续回测创建准备。",
+        ),
         (advance_backtest::CONTRACT, "推进已有回测准备。"),
         (read_preparation::CONTRACT, "按原意图读取回测准备。"),
         (
@@ -156,7 +159,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             "查询原回测提交回执。未决时保留原命令身份。",
         ),
         (backtest_run::CONTRACT, "按 Run 查询回测状态与发布指纹。"),
-        (statistics::CONTRACT, "按固定发布读取现货回测统计。"),
+        (
+            statistics::CONTRACT,
+            "按固定发布读取现货或线性永续回测统计。",
+        ),
     ]
     .into_iter()
     .map(|(contract, description)| {

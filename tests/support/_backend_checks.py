@@ -1873,7 +1873,7 @@ def scenario_plan(name):
 
 def expected_receipts(name):
     if name == HTTP_PUBLICATION:
-        return ("RESEARCH",) * 2 + ("BACKTEST",) * 5 + ("RESEARCH", "BACKTEST") * 2
+        return ("RESEARCH",) * 2 + ("BACKTEST",) * 6 + ("RESEARCH", "BACKTEST") * 2
     if name in SINGLE_CASE_RECEIPTS:
         return SINGLE_CASE_RECEIPTS[name]
     scenarios = scenario_plan(name)
@@ -2456,7 +2456,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
                     r"panicked at (tests/(?:support/storage/[a-zA-Z0-9_/]+|"
                     r"(?:support/storage/(?:control/\.\./)?\.\./\.\./)?"
                     r"(?:api/\.\./)?(?:(?:issue|release|api|mcp)/test_[a-z0-9_]+|"
-                    r"api/(?:minute_economics|research_binding)|(?:mcp/\.\./)?support/mcp))\.rs):([0-9]+):([0-9]+):", stdout):
+                    r"support/storage/(?:minute_economics|research_binding|restart)|(?:mcp/\.\./)?support/mcp))\.rs):([0-9]+):([0-9]+):", stdout):
                 # include! 可保留挂载文件到用例的相对路径，只披露已核实的源码位置。
                 path = ROOT / os.path.normpath(filename)
                 if path.is_file() and path.resolve() == path and (ROOT / filename).resolve() == path:
@@ -2472,7 +2472,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
         PRESSURE: {"pressure", "renewed", "worker_exit"}, EXIT: {"child_exit", "worker_exit"},
         "supervision::storage_takeover_fences_late_worker": {"late_worker"},
         SPOT: {"replay", "child_lifetime", "verified"},
-        HTTP_PUBLICATION: {"verify", "lock", "cancel"},
+        HTTP_PUBLICATION: {"verify", "lock", "cancel", "reopen", "lease"},
         SOURCE_EXECUTION: {"verify", "lock", "child_lifetime", "claimed", "verified", "reaped"},
     }.get(case.name, set())
     if case.batch == "paired":
@@ -4797,7 +4797,7 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
 LINUX_CHECKS = {
     "build": ("cargo", "build", "--locked", "-p", "onlyalpha", "--bin", "OnlyAlpha"),
     "metadata": ("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"),
-    "example": ("cargo", "check", "--locked", "-p", "onlyalpha-backtest-example", "--bins"),
+    "bench": ("cargo", "check", "--locked", "-p", "onlyalpha-data-source-binance", "--bench", "spot_day"),
 }
 
 def linux_build_request(area):
@@ -5093,10 +5093,10 @@ def verify_registry(directory, hashes):
 
 def verify_spot_graph(raw, packages):
     """核实原命令选择到的包均有本次锁定原件。目标解析不代替构建。"""
-    root = "onlyalpha-backtest-example"
+    root = "onlyalpha-data-source-binance"
     lines = raw.decode().splitlines()
     if not lines or not lines[0].startswith(root + " v") or not raw.endswith(b"\n"):
-        raise ValueError("未取得完整的回测示例依赖树")
+        raise ValueError("未取得完整的现货基准依赖树")
     seen = set()
     for line in lines:
         if line in ("[build-dependencies]", "[dev-dependencies]"):
@@ -5110,11 +5110,12 @@ def verify_spot_graph(raw, packages):
             raise ValueError("所需包未锁定、原件不可用或来源不符")
         seen.add(key)
     if (("wit-component", "0.263.0") not in seen or not {
-            root, "onlyalpha-runtime", "onlyalpha-data-source-binance", "onlyalpha-wasm-host", "wasmtime", "serde_json"
+            root, "onlyalpha-runtime", "onlyalpha-market-crypto", "onlyalpha-broker-virtual",
+            "onlyalpha-wasm-host", "wasmtime", "serde_json"
     } <= {n for n, _ in seen}):
         raise ValueError("未覆盖 spot_day 必需依赖")
     # 固定工具链、目标和路径的 tree 原文。包集合相同也可能漏报某条边或截断末行。
-    if hashlib.sha256(raw).hexdigest() != "99517288f7169344256a9f48fb8531c114ac20c9b5da5ea3bdca0a83f025a1c9":
+    if hashlib.sha256(raw).hexdigest() != "8caf8b4dca59d922711a47e892e52847d8f78e43876d137013c52abccddc579a":
         raise ValueError("回测依赖树与已核对的 Linux 离线原文不一致")
     print("回测依赖图", len(seen), "个包，外部包", sum(not packages[k].startswith("/") for k in seen),
           "个，未命中本地归档的锁定版本", sum(v is False for v in packages.values()), file=sys.stderr, flush=True)
@@ -8078,7 +8079,7 @@ class OfflineProbe:
                 base_dir = self.verify_inputs(files)
                 if self.purpose == "graph":
                     graph = self.run("exec", self.cid, base_dir + "cargo", "tree", "--locked", "--offline",
-                                     "--target", "aarch64-unknown-linux-musl", "-p", "onlyalpha-backtest-example",
+                                     "--target", "aarch64-unknown-linux-musl", "-p", "onlyalpha-data-source-binance",
                                      "--prefix", "none", "--format", "{p}")
                     self.memory()
                     verify_spot_graph(graph, packages)

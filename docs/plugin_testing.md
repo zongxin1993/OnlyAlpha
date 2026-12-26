@@ -40,4 +40,7 @@ python3 scripts/plug_tests.py --package onlyalpha-broker-binance --test wasm_art
 
 协议单测和工件测试可使用受控本地对端。真实行情、外部账户和 Testnet 用例均需独立授权。插件入口不传入业务凭据，显式选择 Binance 数据插件的 `public_contract` 或工件目标中已忽略的真实服务用例也会被拒绝。
 
-币安回测输入综合验收由 [issue_tests.py](../scripts/issue_tests.py) 调度，先运行指定的 Runtime 单测，再用官方原件运行数据插件的 `backtest-input-evidence`。执行条件见[功能测试与专项验证](testing.md#功能测试与专项验证)。跨市场能力的证明要求见[市场规则一致性验证](market_conformance_suite.md)。
+币安数据插件的两个回测专项由 [issue_tests.py](../scripts/issue_tests.py) 单独调度，不能通过 `plug_tests.py --test` 选择。
+
+- `python3 scripts/issue_tests.py --area archive-replay` 使用已认证的市场执行 core 和仓内冻结归档。此处 `ONLYALPHA_WASM_CORE_DIR` 指向市场工件目录。[受控 TLS 采集](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#受控-tls-采集)另用当前数据源工件运行 `wasm_artifacts`。
+- `python3 scripts/issue_tests.py --area backtest-input --linux` 先运行指定的 Runtime 单测，再用官方原件运行数据插件的 `backtest-input-evidence`。执行条件见[功能测试与专项验证](testing.md#功能测试与专项验证)。跨市场能力的证明要求见[市场规则一致性验证](market_conformance_suite.md)。
