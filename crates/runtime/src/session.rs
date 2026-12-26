@@ -240,6 +240,71 @@ impl RunBinding {
         self.fingerprint = fingerprint(&self.value);
         Ok(self)
     }
+
+    /// 冻结逐币现货原生回调、双向限价和静态规则。估值仍按原场所来源核验。
+    pub fn for_spot_limits(
+        configuration: &RunConfiguration,
+        kernel_artifact: &str,
+        input_pin: &str,
+        strategy: &onlyalpha_strategy::callback::NativeInstrumentStrategy,
+        policy: &crate::trading::backtest::SpotLimitPolicy,
+        venue_source: &str,
+    ) -> Result<Self, Error> {
+        use onlyalpha_strategy::callback::CallbackStrategy;
+        let binding = Self::for_frozen_spot_limits(
+            configuration,
+            kernel_artifact,
+            input_pin,
+            strategy.definition(),
+            policy,
+            venue_source,
+        )?;
+        if binding.record()["callback_execution"] != strategy.execution_fingerprint() {
+            return Err(error("MEMORY_SPOT_LIMIT_BINDING"));
+        }
+        Ok(binding)
+    }
+
+    /// 冷读只按原定义复核限价绑定，不装载回调。正式执行仍独立验证策略和场所。
+    pub fn for_frozen_spot_limits(
+        configuration: &RunConfiguration,
+        kernel_artifact: &str,
+        input_pin: &str,
+        strategy: &onlyalpha_strategy::definition::StrategyDefinition,
+        policy: &crate::trading::backtest::SpotLimitPolicy,
+        venue_source: &str,
+    ) -> Result<Self, Error> {
+        let definition = strategy.fingerprint();
+        let callback =
+            onlyalpha_strategy::callback::NativeInstrumentRegistry::execution_fingerprint(
+                definition,
+            )
+            .map_err(|_| error("MEMORY_SPOT_LIMIT_BINDING"))?;
+        let config = configuration.record();
+        let profile = config["profiles"]
+            .as_object()
+            .filter(|profiles| profiles.len() == 1)
+            .and_then(|profiles| profiles.values().next())
+            .ok_or_else(|| error("MEMORY_SPOT_LIMIT_BINDING"))?;
+        if config["schema_version"] != 4 || profile["revision"] != definition || !sha(venue_source)
+        {
+            return Err(error("MEMORY_SPOT_LIMIT_BINDING"));
+        }
+        let mut binding = Self::for_callback(
+            configuration,
+            kernel_artifact,
+            input_pin,
+            definition,
+            definition,
+            &callback,
+        )?;
+        binding.value["schema_version"] = json!(3);
+        binding.value["spot_limit_policy"] = policy.record();
+        binding.with_execution_fingerprint(&crate::trading::spot_owner::spot_execution_fingerprint(
+            venue_source,
+            &BTreeMap::new(),
+        ))
+    }
     pub fn record(&self) -> &Value {
         &self.value
     }
@@ -445,6 +510,20 @@ impl Session {
     }
     pub fn apply(&mut self, input: &TradingInput) -> Result<Arc<AppliedEvent>, Error> {
         self.check_venue_reconciliation(input)?;
+        if input.record()["op"] == "ADMIT"
+            && let Some(policy) = self.binding.record().get("spot_limit_policy")
+        {
+            let at = input.record()["time"]
+                .as_u64()
+                .map(|time| OnlyTimestamp::from_unix_nanos(time.into()))
+                .filter(|at| self.has_frozen_spot_valuation_at(at))
+                .ok_or_else(|| error("MEMORY_SPOT_LIMIT_TIME"))?;
+            crate::trading::backtest::SpotLimitPolicy::check_admission(
+                policy,
+                &input.record()["payload"]["request"],
+                &at,
+            )?;
+        }
         if input.record().get("broker_record").is_some() {
             return Err(error("MEMORY_ORIGINAL_VENUE_REQUIRED"));
         }

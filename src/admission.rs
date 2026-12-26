@@ -23,7 +23,10 @@ pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_pl
 mod strategy;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
-pub(crate) use strategy::{MOVING_AVERAGE_ENTRY, registry_for_executable};
+pub(crate) use strategy::{
+    MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY, minute_callback,
+    registry_for_executable,
+};
 
 use crate::storage::{
     AuthoritySession, ControlWriter, PostgresSettings, PreflightError, StorageError,

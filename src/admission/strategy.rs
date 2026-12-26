@@ -28,12 +28,18 @@ use crate::{
 };
 
 mod manual;
+mod minute;
+#[path = "../../examples/strategy/minute_round_trip.rs"]
+mod minute_round_trip;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
 pub(crate) use manual::{ManualStrategy, historical_strategy, manual_strategy};
+pub(crate) use minute::minute_callback;
 
 use moving_average_strategy::MovingAverageStrategy;
 pub(crate) const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
+pub(crate) const SPOT_MINUTE_ENTRY: &str = minute_round_trip::SpotRoundTrip::ENTRY_POINT;
+pub(crate) const USDM_MINUTE_ENTRY: &str = minute_round_trip::UsdmDayLong::ENTRY_POINT;
 const SAVE: &str = "SAVE_PRIVATE_STRATEGY_DRAFT";
 const PUBLISH: &str = "PUBLISH_PRIVATE_STRATEGY_REVISION";
 const OUTCOME: &str = "PRIVATE_STRATEGY_AUTHORING";
@@ -42,7 +48,16 @@ type Result<T> = std::result::Result<T, Error>;
 
 struct NativeCallback {
     registry: &'static NativeInstrumentRegistry,
-    descriptor: Value,
+    installed: Value,
+}
+
+fn callback_factors(entry: &str) -> Result<&'static [&'static str]> {
+    match entry {
+        MOVING_AVERAGE_ENTRY => Ok(MovingAverageStrategy::FACTORS),
+        SPOT_MINUTE_ENTRY => Ok(minute_round_trip::SpotRoundTrip::FACTORS),
+        USDM_MINUTE_ENTRY => Ok(minute_round_trip::UsdmDayLong::FACTORS),
+        _ => Err(Error::Invalid),
+    }
 }
 
 // The capability probe runs while describing the loaded image. Only the
@@ -52,8 +67,12 @@ pub(crate) fn registry_for_executable(
 ) -> Result<&'static NativeInstrumentRegistry> {
     static REGISTRY: OnceLock<Result<(String, &'static NativeInstrumentRegistry)>> =
         OnceLock::new();
-    static ENTRIES: [NativeInstrumentEntry; 1] =
-        [NativeInstrumentEntry::of::<MovingAverageStrategy>()];
+    // 安装只绑定映像和作者入口。执行能力、准备和签发仍须逐项通过对应契约。
+    static ENTRIES: [NativeInstrumentEntry; 3] = [
+        NativeInstrumentEntry::of::<MovingAverageStrategy>(),
+        NativeInstrumentEntry::of::<minute_round_trip::SpotRoundTrip>(),
+        NativeInstrumentEntry::of::<minute_round_trip::UsdmDayLong>(),
+    ];
     let (pinned, registry) = REGISTRY
         .get_or_init(|| {
             let registry = NativeInstrumentRegistry::install(executable, &ENTRIES)
@@ -68,10 +87,10 @@ pub(crate) fn registry_for_executable(
     Ok(*registry)
 }
 
-fn callback_descriptor(installed: &Value, manifest: &[u8]) -> Result<Value> {
+fn callback_descriptor(installed: &Value, entry: &str, manifest: &[u8]) -> Result<Value> {
     Ok(json!({
         "schema_version":2,"interface_version":CALLBACK_WIT_VERSION,
-        "entry_point":MOVING_AVERAGE_ENTRY,
+        "entry_point":entry,
         "executable_sha256":pin(&installed["loaded_image"]["artifact_sha256"])?,
         "catalog_generation_fingerprint":pin(&installed["catalog"]["catalog_generation_fingerprint"])?,
         "artifact_sha256":sha256_hex(manifest),
@@ -84,16 +103,13 @@ fn native_callback() -> Result<&'static NativeCallback> {
         return captured.as_ref().map_err(|error| *error);
     }
     let installed = describe_native_runtime()?;
-    let executable = pin(&installed["loaded_image"]["artifact_sha256"])?;
     NATIVE
         .get_or_init(|| {
+            let executable = pin(&installed["loaded_image"]["artifact_sha256"])?;
             let registry = registry_for_executable(executable)?;
-            let manifest = registry
-                .artifact_manifest(MovingAverageStrategy::ENTRY_POINT)
-                .map_err(|_| Error::Corrupt)?;
             Ok(NativeCallback {
                 registry,
-                descriptor: callback_descriptor(&installed, &manifest)?,
+                installed,
             })
         })
         .as_ref()
@@ -101,7 +117,17 @@ fn native_callback() -> Result<&'static NativeCallback> {
 }
 
 pub(super) fn describe_callback() -> Result<Value> {
-    Ok(native_callback()?.descriptor.clone())
+    describe_entry(MOVING_AVERAGE_ENTRY)
+}
+
+pub(super) fn describe_entry(entry: &str) -> Result<Value> {
+    callback_factors(entry)?;
+    let native = native_callback()?;
+    let manifest = native
+        .registry
+        .artifact_manifest(entry)
+        .map_err(|_| Error::Corrupt)?;
+    callback_descriptor(&native.installed, entry, &manifest)
 }
 
 fn factor_error(error: FactorConfirmationError) -> Error {
@@ -133,13 +159,13 @@ async fn verify_callback(
     subject: &AuthenticatedSubject,
     callback: &Value,
 ) -> Result<()> {
-    let native = native_callback()?;
+    let descriptor = describe_entry(text(&callback["entry_point"])?)?;
     verify_published_factors(
         tx,
         subject,
         callback,
-        &native.descriptor,
-        Some(native.registry),
+        &descriptor,
+        Some(native_callback()?.registry),
     )
     .await?;
     Ok(())
@@ -175,23 +201,29 @@ async fn verify_published_factors(
             return Err(Error::Conflict);
         }
     }
+    let entry = text(&callback["entry_point"])?;
+    let aliases = callback_factors(entry)?;
     let definition =
         StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
     let factors = definition.factors().clone();
     let params = definition.params();
-    if params.len() != 1
-        || !matches!(params.get("target_quantity"), Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())
-    {
-        return Err(Error::Invalid);
+    if entry == MOVING_AVERAGE_ENTRY {
+        if params.len() != 1
+            || !matches!(params.get("target_quantity"), Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())
+        {
+            return Err(Error::Invalid);
+        }
+    } else {
+        minute::signals(entry, &definition)?;
     }
     if let Some(registry) = loaded {
         registry
-            .load(MovingAverageStrategy::ENTRY_POINT, definition)
+            .load(entry, definition)
             .map_err(|_| Error::Conflict)?;
     }
     let image = pin(&descriptor["executable_sha256"])?;
     let publications = &callback["factor_publications"];
-    exact_fields(publications, MovingAverageStrategy::FACTORS)?;
+    exact_fields(publications, aliases)?;
     if loaded.is_some() && executable_fingerprint().map_err(build_error)? != image {
         return Err(Error::Conflict);
     }
@@ -210,6 +242,9 @@ async fn verify_published_factors(
                 "parameters",
             ],
         )?;
+        if entry != MOVING_AVERAGE_ENTRY {
+            exact_fields(&source["parameters"], &[])?;
+        }
         let published = load_confirmed_publication(
             tx,
             subject,
@@ -233,6 +268,9 @@ async fn verify_published_factors(
         if binding.expression_sha256 != sha256_hex(plan.expression().canonical().as_bytes()) {
             return Err(Error::Conflict);
         }
+        if entry != MOVING_AVERAGE_ENTRY {
+            minute::validate_close(&plan)?;
+        }
         plans.insert(alias, plan);
     }
     read_ready_factors(&settings, plans)
@@ -240,7 +278,7 @@ async fn verify_published_factors(
         .map_err(build_error)?
         .into_iter()
         .map(|(alias, (ready, plan))| {
-            if ready.builder_artifact() != image {
+            if ready.builder_artifact() != image || ready.primitive_artifact() != image {
                 return Err(Error::Conflict);
             }
             Ok((alias, VerifiedFactor { ready, plan }))
@@ -466,8 +504,8 @@ pub(super) async fn verify_strategy_origin(
     subject: &AuthenticatedSubject,
     origin: &Value,
     verify_native: bool,
-) -> Result<()> {
-    let revision = original_revision(
+) -> Result<Value> {
+    let mut revision = original_revision(
         authority.sql(),
         subject,
         strategy_id(&origin["strategy_id"])?,
@@ -477,7 +515,7 @@ pub(super) async fn verify_strategy_origin(
     if verify_native {
         verify_callback(authority.sql(), subject, &revision["callback"]).await?;
     }
-    Ok(())
+    Ok(revision["callback"].take())
 }
 
 impl AdmissionService {

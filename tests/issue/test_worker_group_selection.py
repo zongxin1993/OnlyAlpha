@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import csv
 import json
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,9 +39,29 @@ def check_spot_history_capture(day_root: Path):
         raise ValueError("历史查询与官方日包前两根分钟线不符")
 
 
+def check_day_originals(root: Path):
+    files = checks.day_originals(root)
+    if len(files) != 46:
+        raise ValueError("四类日档及六份资金费响应未完整交付")
+    with tempfile.TemporaryDirectory() as staging:
+        copy = Path(staging).resolve() / "day"
+        for name in files:
+            (copy / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, copy / name)
+        for name in ("index/official-checksum.headers", "funding/funding-exact-slot.body",
+                     "funding/funding-after-right.headers", "contract/original.csv"):
+            path = copy / name
+            path.write_bytes(path.read_bytes() + b" ")
+            reject("摘要已改变", checks.day_originals, copy)
+            shutil.copyfile(root / name, path)
+        (copy / "mark/official-zip.body").unlink()
+        reject("缺少原件", checks.day_originals, copy)
+
+
 def check_worker_group_selection():
     # 本机无库验证只依赖工程中的官方原件和当次构建，不要求交付部署配对。
     day_root = checks.ROOT / "test-data/crypto-backtest/binance-2026-12-01/spot"
+    check_day_originals(day_root.parent)
     rules = day_root / "exchangeInfo.json"
     checks.target_digest(rules, checks.SPOT_SNAPSHOT_SHA256)
     capture = json.loads(rules.read_bytes())["serverTime"] * 1_000_000

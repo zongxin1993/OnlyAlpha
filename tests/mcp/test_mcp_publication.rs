@@ -18,7 +18,7 @@ pub(super) struct Pending {
 }
 
 impl Agent {
-    async fn reject(&self, tool: &'static str, args: &Value, code: &str) {
+    pub(super) async fn reject(&self, tool: &'static str, args: &Value, code: &str) {
         // 拒绝时不得附带其他主体的命令、Run 或发布内容。
         assert_eq!(
             self.result(tool, args, true).await,
@@ -27,7 +27,7 @@ impl Agent {
         );
     }
 
-    async fn check(&self, tool: &'static str, args: &Value, expected: &Value) {
+    pub(super) async fn check(&self, tool: &'static str, args: &Value, expected: &Value) {
         assert!(
             self.result(tool, args, false).await == *expected,
             "{tool} 与原结果不一致"
@@ -61,6 +61,23 @@ impl Agents {
         self.reader.close().await;
         self.other.close().await;
         self.restricted.close().await;
+    }
+
+    pub(super) async fn reject_factor_parameters(&self, factor: &Value) {
+        self.reader
+            .reject("validate_factor", factor, "INVALID")
+            .await;
+    }
+
+    pub(super) async fn reject_research_conflict(&self, request: &Value) {
+        self.writer
+            .reject("admit_research", request, "CONFLICT")
+            .await;
+    }
+
+    pub(super) async fn reject_research_pin(&self, reader: &Agent, run: &str, pin: &str) {
+        let args = json!({"run_id":run,"fingerprint":pin,"key":"statistics"});
+        reader.reject("research_member", &args, "MISMATCH").await;
     }
 
     pub(super) async fn research_preparation(

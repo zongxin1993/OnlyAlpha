@@ -164,13 +164,15 @@ pub(super) fn descriptor(binary: &Path) -> Value {
     descriptor
 }
 
-/// Input admission and the two independent execution adapters must belong to
+/// Input admission and the four independent execution adapters must belong to
 /// this same retained image. Merely accepting a Research input is insufficient.
 fn assert_worker_capabilities(descriptor: &Value) {
     let expected = json!([
         {"kind":"RESEARCH","contract":"onlyalpha.research.input-admission/1"},
         {"kind":"RESEARCH","contract":"onlyalpha.research.time-series-execution/1"},
-        {"kind":"BACKTEST","contract":"onlyalpha.backtest.spot-next-open-execution/2"}
+        {"kind":"BACKTEST","contract":"onlyalpha.backtest.spot-next-open-execution/2"},
+        {"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-spot-execution/1"},
+        {"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/1"}
     ]);
     assert_eq!(
         descriptor["loaded_image"]["execution_capabilities"],
@@ -182,7 +184,7 @@ fn assert_worker_capabilities(descriptor: &Value) {
     let probe = &descriptor["catalog"]["installed_probe"];
     assert_eq!(probe["contract"], "ONLYALPHA_NATIVE_RUST_WORKER_PROBE_V1");
     let executions = probe["executions"].as_array().expect("缺少原工件执行探针");
-    assert_eq!(executions.len(), 2);
+    assert_eq!(executions.len(), 4);
     for (index, run) in executions.iter().enumerate() {
         assert_eq!(run["capability"], expected[index + 1]);
         let evidence = &run["evidence"];
@@ -207,6 +209,56 @@ fn assert_worker_capabilities(descriptor: &Value) {
     assert_eq!(spot["fees"], "0.00200000");
     assert_eq!(spot["final_cash"], "9999.99760000");
     assert_eq!(spot["final_quantity"], "0");
+    for (index, profile, market, config, fees, funding, cash) in [
+        (
+            2,
+            "BTC_SPOT_MINUTE_BACKTEST_V1",
+            "BINANCE_SPOT",
+            4,
+            "0.00000000",
+            "NOT_APPLICABLE",
+            "1000.02000000",
+        ),
+        (
+            3,
+            "BTC_USDM_MINUTE_BACKTEST_V1",
+            "BINANCE_USDM",
+            3,
+            "0.12211000",
+            "-0.01090040",
+            "999.88698960",
+        ),
+    ] {
+        assert_eq!(
+            onlyalpha::runtime_generation::backtest_execution_advertised(profile, descriptor),
+            Ok(true)
+        );
+        let e = &executions[index]["evidence"];
+        assert_eq!(e["profile"], profile);
+        assert_eq!(e["market"], market);
+        assert_eq!(e["execution_config_version"], config);
+        assert_eq!(e["account_checkpoint_version"], 5);
+        assert_eq!(e["bars"], 12);
+        assert_eq!(e["trades"], 2);
+        assert_eq!(e["fill_sequences"], json!([2, 12]));
+        assert_eq!(e["fees"], fees);
+        assert_eq!(e["funding"], funding);
+        assert_eq!(e["final_cash"], cash);
+        assert_eq!(e["artifact_sha256"], spot["artifact_sha256"]);
+        assert_eq!(e["artifact_size"], spot["artifact_size"]);
+        for field in [
+            "rule_binding_sha256",
+            "model_sha256",
+            "execution_market_sha256",
+            "content_sha256",
+        ] {
+            assert_eq!(e[field].as_str().unwrap().len(), 64);
+            assert_ne!(
+                executions[2]["evidence"][field],
+                executions[3]["evidence"][field]
+            );
+        }
+    }
 }
 
 include!("../../issue/test_storage_runtime_generation.rs");

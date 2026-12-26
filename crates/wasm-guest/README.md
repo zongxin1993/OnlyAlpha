@@ -23,3 +23,5 @@
 `market_history` 对应市场规则的零导入历史 Bar world。插件从配置和快照创建实例内规则资源，按请求窗口与全局行号校验有界的规范 Bar 页。见 [市场规则 WIT](../../contracts/wasm/v3/market.wit)。
 
 `frozen::FrozenReader` 实现配置解释、打开有限原件及逐页规范化。`export_frozen_component!` 和 `export_frozen_verifier!` 分别导出零导入 world，客体会话核对冻结对象、请求绑定、行限额和结束状态，使用领域 Bar、严格 JSON 和 SHA-256。[冻结行情客体接口](src/frozen.rs)
+
+[`FrozenPages`](src/frozen.rs) 供现有成交柱和参考行共用会话与连续页校验。参考行实现声明确切总数，受原请求轴及每页 8 行约束。以 `export_frozen_reference!` 与 `export_frozen_reference_verifier!` 导出各自的零导入 [WIT](../../contracts/wasm/v3/frozen-source.wit)，返回原文、事实及适用的结算时点。

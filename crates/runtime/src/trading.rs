@@ -424,6 +424,12 @@ pub trait TradingEventPort {
     }
 }
 
+/// 阻断本拍的委托后，原在途回报和下一拍因子仍按序推进。
+pub enum InstrumentProposal {
+    Intents(Vec<OrderIntent>),
+    Blocked(&'static str),
+}
+
 /// 策略端口：只读取已绑定因子与只读账户快照，产出规范化下单意图。
 /// 实现不得自行发单或改动持久化状态；风控、准入与派单由执行端口负责。
 pub trait StrategyPort {
@@ -449,6 +455,18 @@ pub trait StrategyPort {
         _: &dyn Fn() -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>>,
     ) -> Result<Vec<OrderIntent>> {
         self.decide(instrument, factors, account)
+    }
+
+    /// 只有可以继续观察的业务阻断返回 Blocked。回调和执行故障仍然向上传递。
+    fn propose(
+        &self,
+        instrument: &OnlyInstrumentId,
+        factors: &[NamedFactor],
+        account: &ReadonlyAccountState,
+        orders: &dyn Fn() -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>>,
+    ) -> Result<InstrumentProposal> {
+        self.decide_with_orders(instrument, factors, account, orders)
+            .map(InstrumentProposal::Intents)
     }
 }
 
@@ -1015,9 +1033,15 @@ impl TradingEngine {
                 for (index, instrument) in self.instruments.iter().enumerate() {
                     let bindings = self.named_values(&values[index])?;
                     let orders = || execution.instrument_open_orders(bar.timestamp(), instrument);
-                    for intent in
-                        strategy.decide_with_orders(instrument, &bindings, &account, &orders)?
-                    {
+                    let decisions =
+                        match strategy.propose(instrument, &bindings, &account, &orders)? {
+                            InstrumentProposal::Intents(decisions) => decisions,
+                            InstrumentProposal::Blocked(reason) => {
+                                decision_block = Some(reason);
+                                continue;
+                            }
+                        };
+                    for intent in decisions {
                         if intent.instrument() != instrument {
                             return Err(error("TRADING_INTENT_INSTRUMENT_MISMATCH"));
                         }

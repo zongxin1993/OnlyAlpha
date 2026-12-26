@@ -1,7 +1,10 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn spot_probe_rejects_altered_economics() {
-    use onlyalpha::{runtime_generation::Error, worker::verify_spot_probe};
+    use onlyalpha::{
+        runtime_generation::{Error, verify_minute_probes},
+        worker::verify_spot_probe,
+    };
     let mut bytes = std::fs::read(crate::spot_probe_path()).unwrap();
     let proof = verify_spot_probe(&bytes).unwrap();
     assert_eq!(proof["contract"], "ONLYALPHA_SPOT_EXECUTION_PROBE_V2");
@@ -21,7 +24,39 @@ fn spot_probe_rejects_altered_economics() {
         proof["artifact_sha256"],
         "50684bc0082fefea49b3b8af49e0652ad35769d5f9c415b888e995203db97aa5"
     );
+    let [cash, linear] = verify_minute_probes(&bytes).unwrap();
+    assert_eq!(cash["profile"], "BTC_SPOT_MINUTE_BACKTEST_V1");
+    assert_eq!(cash["fees"], "0.00000000");
+    assert_eq!(cash["funding"], "NOT_APPLICABLE");
+    assert_eq!(cash["final_cash"], "1000.02000000");
+    assert_eq!(linear["profile"], "BTC_USDM_MINUTE_BACKTEST_V1");
+    // 两次限价各成交 0.002，价差 10。永续各扣 0.05% 和一次持仓资金费。
+    assert_eq!(linear["fees"], "0.12211000");
+    assert_eq!(linear["funding"], "-0.01090040");
+    assert_eq!(linear["final_cash"], "999.88698960");
+    for evidence in [&cash, &linear] {
+        assert_eq!(evidence["bars"], 12);
+        assert_eq!(evidence["trades"], 2);
+        assert_eq!(evidence["fill_sequences"], onlyalpha_json::json!([2, 12]));
+        assert_eq!(evidence["artifact_sha256"], proof["artifact_sha256"]);
+        assert_eq!(evidence["altered_body_rejected"], true);
+        assert_eq!(evidence["altered_binding_rejected"], true);
+    }
+    for key in [
+        "content_sha256",
+        "execution_market_sha256",
+        "rule_binding_sha256",
+        "model_sha256",
+    ] {
+        assert_eq!(cash[key].as_str().unwrap().len(), 64);
+        assert_eq!(linear[key].as_str().unwrap().len(), 64);
+        assert_ne!(cash[key], linear[key]);
+    }
     bytes[0] ^= 1;
+    assert!(matches!(
+        verify_minute_probes(&bytes),
+        Err(Error::RuleInstallation)
+    ));
     assert!(matches!(
         verify_spot_probe(&bytes),
         Err(Error::RuleInstallation)

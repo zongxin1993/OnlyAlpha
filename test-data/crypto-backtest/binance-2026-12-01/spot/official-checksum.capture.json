@@ -1,0 +1,10 @@
+{
+  "uri": "https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-01.zip.CHECKSUM",
+  "http_status": "200",
+  "curl_exit_code": 0,
+  "ssl_verify_result": 0,
+  "body_file": "official-checksum.body",
+  "received_body_bytes": 91,
+  "received_body_sha256": "4f574e635a64213b1b29a8bfcb7a6336ca9033aff86e7f168ceaa3e904709ff2",
+  "headers_sha256": "9fcc0ae23e2e6b85238642f7bcbd2890e78ace192d214e2368d854971dd74bac"
+}

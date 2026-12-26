@@ -14,6 +14,8 @@ database_row AS (
     SELECT oid, datacl FROM pg_database WHERE datname = current_database()
 ),
 relation_policy(role_positions, privilege, relations, columns) AS (VALUES
+        ('1', 'SELECT', 'market_reference_seal', ''),
+        ('1', 'INSERT', 'market_reference_seal', ''),
         ('1', 'SELECT', 'market_acquisition_source_origin', ''),
         ('1', 'INSERT', 'market_acquisition_source_origin', ''),
         ('1', 'SELECT', 'backtest_release_issuance,backtest_source_authorization,backtest_deployment_issuer', ''),

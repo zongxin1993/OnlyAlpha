@@ -1,6 +1,7 @@
 //! Offline BTCUSDT Spot one-minute archive. The caller supplies the trusted
 //! content digest and full-file range from the archive manifest.
 use crate::{
+    official_day::{self, MAX_BYTES},
     spot_normalize,
     wire::{Error, MINUTE_MS, Result},
 };
@@ -9,7 +10,6 @@ use onlyalpha_market_crypto::reference::raw_sha256;
 use serde_json::{Value, json};
 use std::io::Read;
 
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 31 * 24 * 60;
 const SOURCE: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_PUBLIC_ARCHIVE";
 const DATA_VERSION: &str = "BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@1";
@@ -45,38 +45,15 @@ impl SpotMinuteArchive {
         pins: &OfficialSpotDayPins<'_>,
         start_ms: i64,
     ) -> Result<Self> {
-        const DAY_MS: i64 = 24 * 60 * MINUTE_MS;
         const ROWS: usize = 24 * 60;
-        if start_ms < 0 || start_ms % DAY_MS != 0 {
-            return Err(Error::Range);
-        }
-        if archive.len() as u64 > MAX_BYTES || checksum.len() > 4096 {
-            return Err(Error::TooLarge);
-        }
-        if raw_sha256(archive) != pins.archive_sha256
-            || raw_sha256(checksum) != pins.checksum_sha256
-        {
-            return Err(Error::Evidence);
-        }
-        let day = OnlyTimestamp::from_unix_millis(start_ms.into())
-            .to_datetime_exact()
-            .map_err(|_| Error::Range)?
-            .to_string();
-        let (date, _) = day.split_once('T').ok_or(Error::Range)?;
-        let name = format!("BTCUSDT-1m-{date}");
-        let zip = format!("{name}.zip");
-        let mut fields = std::str::from_utf8(checksum)
-            .map_err(|_| Error::Evidence)?
-            .split_ascii_whitespace();
-        if fields.next() != Some(pins.archive_sha256)
-            || fields.next() != Some(zip.as_str())
-            || fields.next().is_some()
-        {
-            return Err(Error::Evidence);
-        }
-        let member = format!("{name}.csv");
-        let csv =
-            crate::official_zip::csv_member(archive, member.as_bytes(), MAX_BYTES as usize, false)?;
+        let csv = official_day::verified_csv(
+            &official_day::basename(start_ms)?,
+            archive,
+            checksum,
+            pins.archive_sha256,
+            pins.checksum_sha256,
+            false,
+        )?;
         Self::open_microseconds(csv.as_slice(), pins.member_sha256, start_ms, ROWS)
     }
 

@@ -35,6 +35,18 @@ def check_deployment_source_arguments():
     release = ["issue-backtest-release", "c" * 64]
     for args in (grant, ["revoke-backtest-source", grant[1], peer, *local], release):
         source_arguments(context, release[1], "issuer", args)
+    for profile in ("BTC_SPOT_MINUTE_BACKTEST_V1", "BTC_USDM_MINUTE_BACKTEST_V1"):
+        source_arguments(context, release[1], "issuer", release + [profile])
+        reject("签发", source_arguments, context, release[1], "issuer", release + [profile, profile])
+        reject("签发", source_arguments, context, release[1], "issuer", release + [profile + "_other"])
+    contract = [str(uuid4()), "f" * 64]
+    context["recorded_usdm"] = dict(integration_id=contract[0], integration_revision_fingerprint=contract[1])
+    for role in ("contract", "mark", "index", "funding"):
+        args = [*grant[:3], *contract, f"binance.usdm.{role}.archive", "GLOBAL", "BTCUSDT-PERP.BINANCE"]
+        source_arguments(context, release[1], "issuer", args)
+        reject("签发", source_arguments, context, release[1], "issuer", args[:4] + ["e" * 64] + args[5:])
+        reject("签发", source_arguments, context, release[1], "issuer", args[:-1] + ["BTCUSDT.BINANCE"])
+    reject("签发", source_arguments, context, release[1], "issuer", args[:5] + ["binance.usdm.other.archive"] + args[6:])
     for index, value in enumerate(("psql", "not-a-command", "admin", "../", "z" * 64, "other", "SPOT", "*")):
         altered = list(grant)
         altered[index] = value

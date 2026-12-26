@@ -9,7 +9,7 @@ use onlyalpha_calculation::factor_expr::TargetExpr;
 use onlyalpha_data_source_binance::{
     reference_capture::{original_sha256, read_json},
     spot_archive::{OfficialSpotDayPins, SpotMinuteArchive},
-    usdm_archive::{UsdmArchiveKind, UsdmMinuteArchive},
+    usdm_archive::{OfficialUsdmDayPins, UsdmArchiveKind, UsdmMinuteArchive},
     usdm_facts::{Context, funding_boundary},
     usdm_funding_replay::{OfficialFundingHistory, SOURCE},
     wire::{self, Error},
@@ -28,6 +28,8 @@ mod official_zip;
 
 #[path = "support/backtest_funding_goldens.rs"]
 mod goldens;
+#[path = "../../../examples/strategy/minute_round_trip.rs"]
+mod minute_round_trip;
 #[path = "support/backtest_minute_spot.rs"]
 mod minute_spot;
 #[path = "support/backtest_minute_usdm.rs"]
@@ -40,7 +42,7 @@ const OFFICIAL_FUNDING_SHA: &str =
     "480fb0679d7953eba1593cc3368e7e4d945072ed5ef03eaef431f2b42db7eed5";
 const ARCHIVE_SOURCE_PINS: &[u8] =
     include_bytes!("../../../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json");
-const ARCHIVE_PINS_SHA: &str = "2c31817587a5f68da8f59ac98b2ab8d440dc19526b1688fcb37e6bb4f4dced79";
+const ARCHIVE_PINS_SHA: &str = "9573ac6768bd7b737a3023bb5d424348544a7431b72a5c6bc13f55519df2f7ce";
 const DAY_START_MS: i64 = 1_796_083_200_000;
 const DAY_END_MS: i64 = 1_796_169_600_000;
 
@@ -96,7 +98,8 @@ fn retained_path(directory: &str, name: &str) -> PathBuf {
     let root = env::var_os(DAY_EVIDENCE_DIR)
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            panic!("未设置 {DAY_EVIDENCE_DIR}，需要已留存的 2026-12-01 Binance 官方原件目录")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-data/crypto-backtest/binance-2026-12-01")
         });
     root.join(directory).join(name)
 }
@@ -125,6 +128,7 @@ fn verify_archive_receipt(directory: &str, file: &str, uri: &str, pin: &str, bod
     assert_eq!(receipt["uri"], uri);
     assert_eq!(receipt["http_status"], "200");
     assert_eq!(receipt["curl_exit_code"], 0);
+    assert_eq!(receipt["ssl_verify_result"], 0);
     assert_eq!(receipt["body_file"], format!("{file}.body"));
     assert_eq!(receipt["received_body_bytes"], body.len());
     assert_eq!(receipt["received_body_sha256"], original_sha256(body));
@@ -143,7 +147,10 @@ fn funding_page(name: &str, start: i64, end: i64, limit: i32, receipt_pin: &str)
     assert_eq!(receipt["url"], uri);
     assert_eq!(receipt["method"], "GET");
     assert_eq!(receipt["curl_exit"], 0);
-    assert!(receipt["status"].as_str().unwrap().starts_with("200 "));
+    assert_eq!(receipt["ssl_verify_result"], 0);
+    assert_eq!(receipt["status"], format!("200 {}", body.len()));
+    let headers = retained_input("funding", &format!("{name}.headers"));
+    assert_eq!(receipt["headers_sha256"], original_sha256(&headers));
     assert_eq!(receipt["body_sha256"], original_sha256(&body));
     body
 }
@@ -154,7 +161,7 @@ fn retained_official_funding() -> Vec<u8> {
         1_796_054_340_000,
         1_796_169_660_000,
         1000,
-        "51bcf1bf0caf99c59aa6a50253f65c43c723edf0dc7cdc57d0f19ee1fe1cf1c3",
+        "b228c8166c438713b740768ebb4e0dafd92e6deb3eab978c25710429363aea4d",
     );
     assert_eq!(body, OFFICIAL_FUNDING);
     body
@@ -168,25 +175,25 @@ fn verify_official_funding_pagination() {
             "funding-paged-1",
             1_796_054_340_000,
             2,
-            "f794b406fc86ecec15d25f78cb1ca13a675a94e19caa48c252c1c015ce1156e8",
+            "19b78529865a9578917a49f2ab0b893edbefb593bf8054a9b0447ae2ad07ef5c",
         ),
         (
             "funding-paged-2",
             1_796_083_200_001,
             2,
-            "8480e491b6fe20d614137d351c1b2eb508bda2942b6327b87995166f9c6e7d40",
+            "24a9a712939d8d13d077e78438732f05b0c30920b743ef76f87db843e45f2163",
         ),
         (
             "funding-paged-3",
             1_796_140_800_008,
             1,
-            "1325393a56afaff9922b8815f9f04ebf1610e48c916127026c660e490e97cd90",
+            "ef678a13ce3f37220c614525d2f343088d82b20db7c4ecf9c6a326e8cf08ae6c",
         ),
         (
             "funding-after-right",
             1_796_169_600_001,
             0,
-            "efe7d2edea4a3a9a0a45d8d473653f80275bf813b9c253a1d1a746aa8e49d7f1",
+            "65b97b7ea43e194de8d96c7ca770b815cdcd432ae30599bf203fbe0cb3e4f60a",
         ),
     ] {
         if let Some(last) = observed.last() {
@@ -205,7 +212,7 @@ fn verify_official_funding_pagination() {
         1_796_140_800_007,
         1_796_140_800_007,
         2,
-        "0ff5a4cbe851303e115e00f3ea81706f4a43082bd8ae13fb1081fa59a6cc9997",
+        "305aa9c6048c9b464c15abd3476d195b8cd4e90cf6859db81cef759038c0122d",
     );
     assert_eq!(read_json(&exact).unwrap(), json!([range[3]]));
 }
@@ -350,6 +357,28 @@ fn retained_archive_bytes_cover_the_four_official_minute_series() {
         ),
     ] {
         let original = retained_input(directory, "original.csv");
+        let p = &pins["archives"][directory];
+        let archive = retained_input(directory, "official-zip.body");
+        let checksum = retained_input(directory, "official-checksum.body");
+        let proof = OfficialUsdmDayPins {
+            zip_uri: p["zip_uri"].as_str().unwrap(),
+            archive_sha256: p["zip_sha256"].as_str().unwrap(),
+            checksum_sha256: p["checksum_sha256"].as_str().unwrap(),
+            member_sha256: digest,
+        };
+        let open = |role| {
+            UsdmMinuteArchive::open_official_day(&archive, &checksum, &proof, DAY_START_MS, role)
+        };
+        open(kind).unwrap();
+        for other in [
+            UsdmArchiveKind::Contract,
+            UsdmArchiveKind::Mark,
+            UsdmArchiveKind::Index,
+        ] {
+            if other != kind {
+                assert!(matches!(open(other), Err(Error::Evidence)));
+            }
+        }
         UsdmMinuteArchive::open(original.as_slice(), digest, DAY_START_MS, kind).unwrap_or_else(
             |error| panic!("验证 {directory} 原件及完整 UTC 日分钟槽失败。{error:?}"),
         );
@@ -410,11 +439,6 @@ fn input_funding_original_1600() {
 
 #[test]
 fn input_official_minute_day_replay() -> Result<(), String> {
-    if env::var_os(DAY_EVIDENCE_DIR).is_none() {
-        return Err(format!(
-            "需要设置 {DAY_EVIDENCE_DIR} 指向 2026-12-01 Binance 官方离线原件"
-        ));
-    }
     verify_official_funding_pagination();
     retained_archive_bytes_cover_the_four_official_minute_series();
 

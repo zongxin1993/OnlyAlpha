@@ -887,7 +887,7 @@ pub(super) async fn exact_preparation() {
         "peer_subject":peer_subject,"peer_origin":peer,"release":fixture["release_a"],
         "query":fixture["sources"]["query"],"local":fixture["sources"]["csv"],
         "accepted_a":accepted[0].1,"receipt_a":accepted[0].2,"a":fixture["sources"]["recorded_a"],
-        "b":fixture["sources"]["recorded_b"]
+        "b":fixture["sources"]["recorded_b"],"recorded_usdm":fixture["sources"]["recorded_usdm"]
     });
     let bytes = onlyalpha_json::encode_record(&context, 131_072).unwrap();
     let digest = crate::sha256(&bytes);

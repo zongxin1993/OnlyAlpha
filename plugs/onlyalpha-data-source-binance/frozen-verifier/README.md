@@ -2,7 +2,7 @@
 
 ## 目的与职责
 
-本包将 官方 Spot 日档、exchangeInfo 和 HTTP K 线响应的核验入口编译为独立的 WASM Component。在独立实例中按相同请求直接读取原件，返回供宿主逐字段比对的来源、Bar 和规范事实 ID。
+本包将官方 Spot 日档、exchangeInfo、HTTP K 线响应及 [USD-M 合约整日归档](../README.md#usd-m-合约日档)的核验入口编译为独立的 WASM Component。在独立实例中按相同请求直接读取原件，返回供宿主逐字段比对的来源、Bar 和规范事实 ID。
 
 ## 边界与依赖
 
@@ -11,6 +11,8 @@
 ## 公开接口
 
 [frozen-source-verifier-v1](../../../contracts/wasm/v3/frozen-source.wit) 导出 frozen-verification。组件报告实际身份和版本，创建实例时验证配置，以原件角色、SHA-256 和确切的时间窗建立请求。ABI 由[组件入口](src/lib.rs)导出。
+
+另在独立目标目录启用 `--features references` 构建 `frozen-reference-verifier-v1`。按[参考行配置](../README.md#usd-m-冻结参考行)交付独立原行与事实，安装使用 [FrozenReferences](../../../crates/wasm-host/src/frozen_source/references.rs)。
 
 ## 状态与生命周期
 

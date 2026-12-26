@@ -4,12 +4,13 @@ use super::{
     table_for, unique_command,
 };
 use crate::{
-    Stage, backtest_preparation, preparation_fixture, required, runtime_generation::descriptor,
-    sha256,
+    Stage, backtest_preparation, preparation_fixture, required, research_day,
+    runtime_generation::descriptor, sha256,
 };
 use onlyalpha_json::{Value, compact_text, encode_record, json, parse_record};
 use reqwest::Client;
 use std::{
+    collections::BTreeMap,
     io::Write,
     net::SocketAddr,
     process::{Command, Output},
@@ -22,6 +23,21 @@ mod mcp;
 
 const OWNER: &str = "onlyalpha-storage-operator";
 const LIMIT: usize = 1 << 20;
+
+struct Study {
+    record: Value,
+    prepared: Value,
+    receipt: Value,
+    status: Value,
+    members: BTreeMap<&'static str, Value>,
+}
+
+impl Study {
+    fn run(&self) -> &str {
+        string(&self.receipt["run_id"])
+    }
+}
+
 struct Api {
     slot: &'static str,
     generation: String,
@@ -39,7 +55,11 @@ fn string(v: &Value) -> &str {
 }
 
 impl Api {
-    async fn serve(slot: &'static str, generation: &str, source: &Value) -> (Self, Operator) {
+    async fn serve(
+        slot: &'static str,
+        generation: &str,
+        research: &[ResearchFixture],
+    ) -> (Self, Operator) {
         let fresh = || unique_command().as_str().to_owned();
         let (writer, reader, other, restricted) = (fresh(), fresh(), fresh(), fresh());
         let grant = |token: &str, subject: &str, access: &str| json!({"token_sha256":sha256(token.as_bytes()),"subject":subject,"access":access,"mcp":true});
@@ -49,8 +69,12 @@ impl Api {
             grant(&other, "another-operator", "operate"),
             grant(&restricted, OWNER, "operate")
         ]);
+        let sources = research
+            .iter()
+            .map(ResearchFixture::source_revision)
+            .collect::<Vec<_>>();
         for i in 0..3 {
-            grants[i]["research_sources"] = json!([source]);
+            grants[i]["research_sources"] = json!(sources);
         }
         grants[3]["research_sources"] = json!(["b".repeat(64)]);
         let (host, address, worker) = Operator::http(&binary(slot), &grants, generation).await;
@@ -81,14 +105,23 @@ impl Api {
         )
     }
     async fn call(&self, token: &str, path: &str, body: Option<&Value>, status: u16) -> Value {
-        let url = format!("http://{}/v1/{path}", self.address);
+        Self::request(&self.client, self.address, token, path, body, status).await
+    }
+    async fn request(
+        client: &Client,
+        address: SocketAddr,
+        token: &str,
+        path: &str,
+        body: Option<&Value>,
+        status: u16,
+    ) -> Value {
+        let url = format!("http://{address}/v1/{path}");
         let request = match body {
-            Some(body) => self
-                .client
+            Some(body) => client
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .body(encode_record(body, LIMIT).unwrap()),
-            None => self.client.get(&url),
+            None => client.get(&url),
         };
         let response = request.bearer_auth(token).send().await.unwrap();
         let actual = response.status().as_u16();
@@ -143,7 +176,8 @@ impl Api {
         let reply = self.call(&self.writer, path, Some(&body), 409).await;
         assert_eq!(reply["code"], "CONFLICT");
     }
-    async fn prepare_research(&self, mut record: Value) -> Value {
+    async fn prepare_research(&self, fixture: &ResearchFixture) -> (Value, Value) {
+        let mut record = fixture.request();
         let factor = json!({"parameters":record["parameters"],
             "factor_confirmation_command_id":record["factor_confirmation_command_id"],
             "factor_publication_command_id":record["factor_publication_command_id"]});
@@ -151,8 +185,18 @@ impl Api {
             .call(&self.reader, "factors/validate", Some(&factor), 200)
             .await;
         assert_eq!(string(&cert["factor_revision_fingerprint"]).len(), 64);
+        assert_eq!(record["parameters"], json!({}));
+        assert_eq!(cert, fixture.ready);
         self.call(&self.other, "factors/validate", Some(&factor), 403)
             .await;
+        let mut unbound = factor.clone();
+        unbound["parameters"] = json!({"window":{"integer":"3"}});
+        assert_eq!(
+            self.call(&self.reader, "factors/validate", Some(&unbound), 400)
+                .await,
+            json!({"code":"INVALID"})
+        );
+        self.agents.reject_factor_parameters(&unbound).await;
         for key in ["observations_start_ns", "observations_end_ns"] {
             record[key] = record[key].to_string().into();
         }
@@ -216,10 +260,15 @@ impl Api {
         self.agents
             .research_preparation(&factor, &cert, &record, &prepared, &recovered, &decision)
             .await;
-        record
+        (record, prepared)
     }
-    async fn research(&self, record: Value, queue: &mut Queue) -> String {
-        let record = self.prepare_research(record).await;
+    async fn research(
+        &self,
+        fixture: &ResearchFixture,
+        installed: &Value,
+        queue: &mut Queue,
+    ) -> Study {
+        let (record, prepared) = self.prepare_research(fixture).await;
         let receipt = self.admit_research_across_transports(&record).await;
         assert_eq!(receipt["command_id"], record["command_id"]);
         admitted("RESEARCH", &receipt);
@@ -256,6 +305,16 @@ impl Api {
         );
         let pin = string(&status["publication_fingerprint"]);
         let reader = self.reopen_publication(&receipt, &status).await;
+        let wrong = "0".repeat(64);
+        assert_ne!(pin, wrong);
+        let wrong_url = format!("{path}/publications/{wrong}/statistics");
+        assert_eq!(
+            self.call(&self.reader, &wrong_url, None, 409).await,
+            json!({"code":"MISMATCH"})
+        );
+        self.agents.reject_research_pin(&reader, run, &wrong).await;
+        let mut members = json!({});
+        let mut originals = BTreeMap::new();
         for key in [
             "calculation_values",
             "statistics",
@@ -269,13 +328,96 @@ impl Api {
             self.agents
                 .research_member(&reader, run, pin, key, &member)
                 .await;
+            assert_eq!(member["run_id"], run);
+            assert_eq!(member["kind"], "RESEARCH");
+            assert_eq!(member["key"], key);
             assert_eq!(member["attempt_id"], status["attempt_id"]);
             assert_eq!(member["publication_fingerprint"], pin);
             let raw = string(&member["content"]);
-            assert!(parse_record(raw.as_bytes(), 16 << 20).is_ok());
+            members[key] = parse_record(raw.as_bytes(), 16 << 20).unwrap();
+            assert!(onlyalpha_json::compact_matches(
+                &members[key],
+                raw.as_bytes()
+            ));
+            originals.insert(key, member);
         }
         reader.close().await;
-        run.into()
+        if self.slot == "A" {
+            // HTTP 和 MCP 已逐件核对原文。另以独立读者查回对外报告未展开的冻结绑定。
+            let id = crate::CommandId::parse(run).unwrap();
+            let publication =
+                onlyalpha::publication::read(&crate::subject(), RunCommandKind::Research, &id)
+                    .await
+                    .unwrap();
+            assert_eq!(publication.fingerprint(), pin);
+            assert_eq!(
+                publication.attempt().as_str(),
+                string(&status["attempt_id"])
+            );
+            research_day::assert_day(
+                fixture.day.as_ref().expect("缺少原市场的整日封存"),
+                &publication,
+                &members,
+                &record,
+                &prepared,
+                &fixture.ready,
+                installed,
+            );
+        }
+        Study {
+            record,
+            prepared,
+            receipt,
+            status,
+            members: originals,
+        }
+    }
+
+    async fn verify_markets(&self, studies: &[Study]) {
+        let [spot, usdm] = studies else {
+            panic!("整日研究应分别发布现货和永续")
+        };
+        assert_eq!(spot.record["source_scope"]["market"], "SPOT");
+        assert_eq!(usdm.record["source_scope"]["market"], "USDM");
+        for key in [
+            "factor_confirmation_command_id",
+            "factor_publication_command_id",
+            "parameters",
+            "runtime_generation_fingerprint",
+            "forecast_bars",
+            "sampling",
+            "observations_start_ns",
+            "observations_end_ns",
+        ] {
+            assert_eq!(spot.record[key], usdm.record[key], "{key}");
+        }
+        for key in [
+            "command_id",
+            "preparation_command_id",
+            "source_revision_fingerprint",
+        ] {
+            assert_ne!(spot.record[key], usdm.record[key], "{key}");
+        }
+        for key in ["dataset_snapshot_fingerprint", "dataset_axis_fingerprint"] {
+            assert_ne!(spot.prepared[key], usdm.prepared[key], "{key}");
+        }
+        assert_ne!(spot.run(), usdm.run());
+        for key in ["attempt_id", "publication_fingerprint"] {
+            assert_ne!(spot.status[key], usdm.status[key], "{key}");
+        }
+        // 两个来源都已获权，仍不能在原准备与创建命令上交换市场。
+        for (original, replacement) in [(spot, usdm), (usdm, spot)] {
+            let mut swapped = original.record.clone();
+            for key in ["source_scope", "source_revision_fingerprint"] {
+                swapped[key] = replacement.record[key].clone();
+            }
+            assert_eq!(
+                self.call(&self.writer, "research", Some(&swapped), 409)
+                    .await,
+                json!({"code":"CONFLICT"})
+            );
+            self.agents.reject_research_conflict(&swapped).await;
+        }
     }
 
     // 与 HTTP 独立地核对宿主、冻结绑定、唯一尝试和实际发布，防止把准备或排队取消计为在途取消。
@@ -531,10 +673,14 @@ impl Api {
             ready
         );
         assert_eq!(self.post("backtests/preparations", prep).await, ready);
-        json!({"market":"BINANCE_SPOT","command_id":prep["command_id"],"preparation_command_id":prep["preparation_command_id"],"preparation_fingerprint":ready["preparation_fingerprint"]})
+        let mut body = json!({"market":prep["market"],"command_id":prep["command_id"],"preparation_command_id":prep["preparation_command_id"],"preparation_fingerprint":ready["preparation_fingerprint"]});
+        if let Some(profile) = prep.get("profile") {
+            body["profile"] = profile.clone();
+        }
+        body
     }
 
-    async fn backtest(&self, prep: &Value, queue: &mut Queue, research: &str) {
+    async fn backtest(&self, prep: &Value, queue: &mut Queue, research: &[Study]) -> String {
         let id = string(&prep["command_id"]);
         let original = format!("backtests/submissions/{id}");
         // 单独取消未推进的准备，核对重放并确认不会产生 Run。
@@ -555,9 +701,11 @@ impl Api {
         assert!(cancelled["run_id"].is_null());
         assert_eq!(self.post(route, &cancel).await, cancelled);
         let mut body = self.ready_backtest(prep).await;
-        queue
-            .verify_all(&[("RESEARCH", research, "COMPLETED")])
-            .await;
+        let mut expected = research
+            .iter()
+            .map(|study| ("RESEARCH", study.run(), "COMPLETED"))
+            .collect::<Vec<_>>();
+        queue.verify_all(&expected).await;
         let args = ["--lookup-submission-id", id];
         let lookup = || self.cli(self.address, &self.reader, &args);
         let (mut client, driver) = crate::isolated_config()
@@ -706,12 +854,262 @@ impl Api {
                 format!("{}\n", compact_text(&result)).as_bytes()
             );
         }
-        queue
-            .verify_all(&[
-                ("RESEARCH", research, "COMPLETED"),
-                ("BACKTEST", run, "COMPLETED"),
-            ])
+        expected.push(("BACKTEST", run, "COMPLETED"));
+        queue.verify_all(&expected).await;
+        run.into()
+    }
+}
+
+struct MinuteRun {
+    receipt: Value,
+    status: Value,
+    statistics: Value,
+    members: BTreeMap<&'static str, String>,
+}
+
+impl MinuteRun {
+    fn run(&self) -> &str {
+        string(&self.receipt["run_id"])
+    }
+
+    async fn inspect(&self, study: &Study, revision: &Value) -> BTreeMap<&'static str, String> {
+        let id = crate::CommandId::parse(self.run()).unwrap();
+        let publication =
+            onlyalpha::publication::read(&crate::subject(), RunCommandKind::Backtest, &id)
+                .await
+                .unwrap();
+        assert_eq!(
+            publication.fingerprint(),
+            string(&self.status["publication_fingerprint"])
+        );
+        assert_eq!(
+            publication.attempt().as_str(),
+            string(&self.status["attempt_id"])
+        );
+        let cause = publication.member("causal_evidence").unwrap();
+        let record = parse_record(cause.as_bytes(), 128 << 20).unwrap();
+        assert_eq!(
+            record["body"]["input"]["factors"]["close"]["revision"],
+            *revision
+        );
+        let observations = record["body"]["evidence"]["observations"]
+            .as_array()
+            .unwrap();
+        let raw = string(&study.members["calculation_values"]["content"]);
+        let research = parse_record(raw.as_bytes(), 16 << 20).unwrap();
+        assert_eq!(observations.len(), 1440);
+        assert_eq!(research.as_array().unwrap().len(), 1440);
+        for (i, observation) in observations.iter().enumerate() {
+            assert_eq!(
+                observation["timestamp_ns"].to_string().trim_matches('"'),
+                research[i]["timestamp_ns"].to_string()
+            );
+            let close = string(&observation["close"])
+                .parse::<bigdecimal::BigDecimal>()
+                .unwrap();
+            assert_eq!(close.normalized().to_plain_string(), research[i]["feature"]);
+        }
+        [
+            "causal_evidence",
+            "close_curve",
+            "economic_result",
+            "execution_facts",
+        ]
+        .into_iter()
+        .map(|key| (key, sha256(publication.member(key).unwrap().as_bytes())))
+        .collect()
+    }
+}
+
+impl Api {
+    async fn minute(
+        &self,
+        origin: &Value,
+        other_market: &Value,
+        fixture: &ResearchFixture,
+        study: &Study,
+        queue: &mut Queue,
+        perpetual: bool,
+    ) -> MinuteRun {
+        let active = preparation_fixture();
+        let mut source = active["sources"][if perpetual {
+            "recorded_usdm"
+        } else {
+            "recorded_a"
+        }]
+        .clone();
+        for key in ["kind", "bar_semantic"] {
+            source.as_object_mut().unwrap().remove(key).unwrap();
+        }
+        for key in ["start_ns", "end_ns"] {
+            source[key] = source[key].to_string().into();
+        }
+        let (market, profile, release) = if perpetual {
+            (
+                "BINANCE_USDM",
+                "BTC_USDM_MINUTE_BACKTEST_V1",
+                "release_minute_usdm",
+            )
+        } else {
+            (
+                "BINANCE_SPOT",
+                "BTC_SPOT_MINUTE_BACKTEST_V1",
+                "release_minute_spot",
+            )
+        };
+        let prep = json!({"preparation_command_id":unique_command().as_str(),"command_id":unique_command().as_str(),
+            "market":market,"profile":profile,"strategy_id":origin["strategy_id"],
+            "strategy_revision_fingerprint":origin["strategy_revision_fingerprint"],"source":source,
+            "release_manifest_fingerprint":active[release],"expected_active_generation":self.generation});
+        // 两份修订都已正式发布。错市场不得消耗准备与创建命令，原命令仍能成功。
+        let mut wrong = prep.clone();
+        for key in ["strategy_id", "strategy_revision_fingerprint"] {
+            wrong[key] = other_market[key].clone();
+        }
+        self.call(&self.writer, "backtests/preparations", Some(&wrong), 409)
             .await;
+        let body = self.ready_backtest(&prep).await;
+        self.call(&self.reader, "backtests", Some(&body), 403).await;
+        self.call(&self.other, "backtests", Some(&body), 403).await;
+        let mut swapped = body.clone();
+        swapped["market"] = json!(if perpetual {
+            "BINANCE_SPOT"
+        } else {
+            "BINANCE_USDM"
+        });
+        swapped["profile"] = json!(if perpetual {
+            "BTC_SPOT_MINUTE_BACKTEST_V1"
+        } else {
+            "BTC_USDM_MINUTE_BACKTEST_V1"
+        });
+        self.call(&self.writer, "backtests", Some(&swapped), 409)
+            .await;
+        let receipt = self.post("backtests", &body).await;
+        admitted("BACKTEST", &receipt);
+        let run = string(&receipt["run_id"]);
+        let path = format!("backtests/{run}");
+        self.agents.confirm(&body, &receipt).await;
+        self.agents.reject_conflict(&swapped).await;
+        let status = self.published(&path).await;
+        self.verify_attempt(queue, "BACKTEST", &receipt, &status, "SUCCEEDED")
+            .await;
+        let pin = string(&status["publication_fingerprint"]);
+        let url = format!("{path}/publications/{pin}/statistics");
+        self.call(&self.other, &url, None, 403).await;
+        let result = self.get(&url).await;
+        let reader = self.reopen_publication(&receipt, &status).await;
+        self.agents.statistics(&reader, run, pin, &result).await;
+        reader.close().await;
+        let cli = self
+            .cli(
+                self.address,
+                &self.reader,
+                &["--lookup-submission-id", string(&prep["command_id"])],
+            )
+            .await;
+        assert!(
+            cli.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        assert_eq!(
+            cli.stdout,
+            format!("{}\n", compact_text(&result)).as_bytes()
+        );
+        assert_eq!(result["profile"], profile);
+        assert_eq!(result["market"], market);
+        assert_eq!(result["trade_count"], "2");
+        assert_eq!(result["closed_cycles"], "1");
+        assert_eq!(result["bar_count"], "1440");
+        assert_eq!(
+            result["strategy_revision_fingerprint"],
+            origin["strategy_revision_fingerprint"]
+        );
+        assert_eq!(
+            result["market_data_revision_fingerprint"],
+            source["market_data_revision_fingerprint"]
+        );
+        assert_eq!(result["release_manifest_fingerprint"], active[release]);
+        assert_eq!(result["initial_cash"], "1000.00000000");
+        assert_eq!(result["initial_equity"], "1000.00000000");
+        assert_eq!(
+            result["final_cash"],
+            if perpetual {
+                "999.88698960"
+            } else {
+                "1000.02000000"
+            }
+        );
+        assert_eq!(result["final_equity"], result["final_cash"]);
+        assert_eq!(
+            result["fees"]["USDT"],
+            if perpetual {
+                "0.12211000"
+            } else {
+                "0.00000000"
+            }
+        );
+        assert_eq!(
+            result["net_pnl"],
+            if perpetual {
+                "-0.11301040"
+            } else {
+                "0.02000000"
+            }
+        );
+        assert_eq!(
+            result["maximum_drawdown"],
+            if perpetual {
+                "-0.00018600"
+            } else {
+                "-0.00016218"
+            }
+        );
+        assert_eq!(
+            result["funding"],
+            if perpetual {
+                "-0.01090040"
+            } else {
+                "NOT_APPLICABLE"
+            }
+        );
+        assert_eq!(
+            result["margin"],
+            if perpetual {
+                "0.00000000"
+            } else {
+                "NOT_APPLICABLE"
+            }
+        );
+        if perpetual {
+            assert_eq!(result["peak_margin"], "12.21000000");
+            assert_eq!(result["maintenance_required"], "0.00000000");
+        }
+        assert_eq!(result["benchmark"]["kind"], "ANALYTICAL_ESTIMATE");
+        assert_eq!(
+            result["benchmark"]["quantity"],
+            if perpetual { "0.002" } else { "0.00200" }
+        );
+        let benchmark = &result["benchmark"];
+        if perpetual {
+            assert_eq!(benchmark["opening_fee"], "0.05958680");
+            assert_eq!(benchmark["funding"], "-0.02240341");
+            assert_eq!(benchmark["final_cash"], "999.91800979");
+            assert_eq!(benchmark["final_equity"], "1000.09020979");
+        } else {
+            assert_eq!(benchmark["final_cash"], "880.77446000");
+            assert_eq!(benchmark["final_equity"], "1000.16710000");
+        }
+        let mut run = MinuteRun {
+            receipt,
+            status,
+            statistics: result,
+            members: BTreeMap::new(),
+        };
+        run.members = run
+            .inspect(study, &fixture.ready["factor_revision_fingerprint"])
+            .await;
+        run
     }
 }
 
@@ -724,14 +1122,128 @@ fn failed(out: &Output, id: &str, code: &str) {
     );
 }
 
-async fn run_pair(slot: &'static str, generation: &str, release: &Value, cancel: bool) {
+// 上一宿主已退出。新宿主只签入同一主体的两份只读凭据，各自只覆盖一个原行情修订。
+async fn cold_read_days(
+    client: &Client,
+    generation: &str,
+    studies: &[Study],
+    backtest: &str,
+    minutes: &[MinuteRun],
+    revision: &Value,
+    queue: &Queue,
+) {
+    let [spot, usdm] = studies else {
+        panic!("缺少两市场的发布原件")
+    };
+    let expected = [
+        ("RESEARCH", spot.run(), "COMPLETED"),
+        ("RESEARCH", usdm.run(), "COMPLETED"),
+        ("BACKTEST", backtest, "COMPLETED"),
+        ("BACKTEST", minutes[0].run(), "COMPLETED"),
+        ("BACKTEST", minutes[1].run(), "COMPLETED"),
+    ];
+    let before = queue.controls(&expected).await;
+    let tokens = [unique_command(), unique_command()];
+    let grants = tokens.iter().zip(studies).map(|(token, study)| {
+        json!({"token_sha256":sha256(token.as_str().as_bytes()),"subject":OWNER,"access":"observe",
+            "research_sources":[study.record["source_revision_fingerprint"]],"mcp":true})
+    }).collect::<Vec<_>>();
+    let (host, address, _) = Operator::http(&binary("A"), &json!(grants), generation).await;
+    let readers = [
+        mcp::Agent::connect(address, tokens[0].as_str()).await,
+        mcp::Agent::connect(address, tokens[1].as_str()).await,
+    ];
+    for (i, study) in studies.iter().enumerate() {
+        let command = string(&study.receipt["command_id"]);
+        let run = study.run();
+        let pin = string(&study.status["publication_fingerprint"]);
+        let submission = json!({"state":"ACCEPTED","receipt":study.receipt});
+        let mut reads = vec![
+            (
+                format!("research/submissions/{command}"),
+                "research_receipt",
+                json!({"command_id":command}),
+                &submission,
+            ),
+            (
+                format!("research/{run}"),
+                "research_run",
+                json!({"run_id":run}),
+                &study.status,
+            ),
+        ];
+        assert_eq!(study.members.len(), 4);
+        for (key, member) in &study.members {
+            reads.push((
+                format!("research/{run}/publications/{pin}/{key}"),
+                "research_member",
+                json!({"run_id":run,"fingerprint":pin,"key":key}),
+                member,
+            ));
+        }
+        for (path, tool, args, original) in reads {
+            let read = Api::request(client, address, tokens[i].as_str(), &path, None, 200).await;
+            assert!(&read == original, "冷读原件不一致 {path}");
+            readers[i].check(tool, &args, original).await;
+            assert_eq!(
+                Api::request(client, address, tokens[1 - i].as_str(), &path, None, 403).await,
+                json!({"code":"DENIED"})
+            );
+            readers[1 - i].reject(tool, &args, "DENIED").await;
+        }
+    }
+    for (i, original) in minutes.iter().enumerate() {
+        let run = original.run();
+        let pin = string(&original.status["publication_fingerprint"]);
+        let path = format!("backtests/{run}/publications/{pin}/statistics");
+        assert_eq!(
+            Api::request(client, address, tokens[i].as_str(), &path, None, 200).await,
+            original.statistics
+        );
+        readers[i]
+            .check(
+                "statistics",
+                &json!({"run_id":run,"fingerprint":pin}),
+                &original.statistics,
+            )
+            .await;
+        assert_eq!(
+            original.inspect(&studies[i], revision).await,
+            original.members
+        );
+    }
+    for reader in readers {
+        reader.close().await;
+    }
+    host.shutdown_http().await;
+    assert_eq!(
+        queue.controls(&expected).await,
+        before,
+        "冷读改变了原作业或尝试"
+    );
+}
+
+async fn run_pair(slot: &'static str, installed: &Value, release: &Value, cancel: bool) {
+    let generation = string(&installed["runtime_generation_fingerprint"]);
     let mut queue = Queue::open().await;
-    let research = ResearchFixture::for_artifact(binary(slot), generation.to_owned())
-        .await
-        .request();
-    let origin = backtest_preparation::private_strategy(&binary(slot), OWNER).await;
     let fixture = preparation_fixture();
     let mut source = fixture["sources"]["recorded_a"].clone();
+    let research = if slot == "A" {
+        Vec::from(
+            ResearchFixture::for_days(binary(slot), generation.to_owned(), &fixture["sources"])
+                .await,
+        )
+    } else {
+        vec![ResearchFixture::for_artifact(binary(slot), generation.to_owned()).await]
+    };
+    let origin = backtest_preparation::private_strategy(&binary(slot), OWNER).await;
+    // 发布必须在常驻 HTTP 写宿主获得控制权前完成。
+    let mut minute_origins = Vec::new();
+    if slot == "A" {
+        for fixture in &research {
+            minute_origins.push(Box::pin(crate::minute_strategy::publish(fixture)).await);
+        }
+    }
     for key in ["kind", "bar_semantic"] {
         source.as_object_mut().unwrap().remove(key).unwrap();
     }
@@ -742,11 +1254,10 @@ async fn run_pair(slot: &'static str, generation: &str, release: &Value, cancel:
         "market":"BINANCE_SPOT","strategy_id":origin["strategy_id"],"strategy_revision_fingerprint":origin["strategy_revision_fingerprint"],
         "source":source,"release_manifest_fingerprint":release,
         "expected_active_generation":generation});
-    let (api, mut host) =
-        Api::serve(slot, generation, &research["source_revision_fingerprint"]).await;
-    if cancel {
-        let _stage = Stage::start("cancel");
-        let prepared = api.prepare_research(research).await;
+    let (api, mut host) = Api::serve(slot, generation, &research).await;
+    let _stage = Stage::start(if cancel { "cancel" } else { "verify" });
+    let cold = if cancel {
+        let (prepared, _) = api.prepare_research(&research[0]).await;
         let r = api
             .cancel_run(&mut host, &mut queue, RunCommandKind::Research, &prepared)
             .await;
@@ -757,13 +1268,56 @@ async fn run_pair(slot: &'static str, generation: &str, release: &Value, cancel:
         queue
             .verify_all(&[("RESEARCH", &r, "CANCELLED"), ("BACKTEST", &b, "CANCELLED")])
             .await;
+        None
     } else {
-        let _stage = Stage::start("verify");
-        let run = api.research(research, &mut queue).await;
-        api.backtest(&request, &mut queue, &run).await;
-    }
+        let mut studies = Vec::with_capacity(research.len());
+        for fixture in &research {
+            studies.push(api.research(fixture, installed, &mut queue).await);
+        }
+        if slot == "A" {
+            api.verify_markets(&studies).await;
+        }
+        for minute_origin in &minute_origins {
+            let mut wrong = request.clone();
+            for key in ["strategy_id", "strategy_revision_fingerprint"] {
+                wrong[key] = minute_origin[key].clone();
+            }
+            api.call(&api.writer, "backtests/preparations", Some(&wrong), 409)
+                .await;
+        }
+        let backtest = api.backtest(&request, &mut queue, &studies).await;
+        let mut minutes = vec![];
+        if slot == "A" {
+            for (i, fixture) in research.iter().enumerate() {
+                minutes.push(
+                    Box::pin(api.minute(
+                        &minute_origins[i],
+                        &minute_origins[1 - i],
+                        fixture,
+                        &studies[i],
+                        &mut queue,
+                        i == 1,
+                    ))
+                    .await,
+                );
+            }
+        }
+        (slot == "A").then_some((studies, backtest, minutes))
+    };
     api.agents.close().await;
     host.shutdown_http().await;
+    if let Some((studies, backtest, minutes)) = cold {
+        Box::pin(cold_read_days(
+            &api.client,
+            generation,
+            &studies,
+            &backtest,
+            &minutes,
+            &research[0].ready["factor_revision_fingerprint"],
+            &queue,
+        ))
+        .await;
+    }
     queue.close().await;
 }
 
@@ -785,10 +1339,10 @@ async fn storage_http_research_and_backtest() {
     let fixture = preparation_fixture();
     let release_b = &fixture["release_generation_b"];
     assert_ne!(&fixture["release_a"], release_b);
-    Box::pin(run_pair("A", &ga, &fixture["release_a"], false)).await;
+    Box::pin(run_pair("A", &installed_a, &fixture["release_a"], false)).await;
     let mut selection = GenerationRestore::new(&a, &ga, &gb, unique_command().as_str());
     selection.switch_to(&b);
-    Box::pin(run_pair("B", &gb, release_b, false)).await;
-    Box::pin(run_pair("B", &gb, release_b, true)).await;
+    Box::pin(run_pair("B", &installed_b, release_b, false)).await;
+    Box::pin(run_pair("B", &installed_b, release_b, true)).await;
     assert_eq!(selection.restore().unwrap()["generation_fingerprint"], ga);
 }

@@ -103,6 +103,27 @@ fn strict_grants_and_exact_protocol_values() {
         "string"
     );
     assert_eq!(schemas["Confirmation"]["additionalProperties"], false);
+    for (name, field, ty) in [
+        ("Confirmation", "profile", "string"),
+        ("Manual", "profile", "string"),
+        ("Statistics", "profile", "string"),
+        ("Statistics", "closed_cycles", "string"),
+        ("Statistics", "peak_margin", "string"),
+        ("Statistics", "maintenance_required", "string"),
+        ("Statistics", "benchmark", "object"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["type"], ty,
+            "{name}.{field}"
+        );
+        assert!(
+            !schemas[name]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == field)
+        );
+    }
 }
 
 #[tokio::test]
@@ -192,6 +213,7 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         format!(r#"["BINANCE_SPOT","{PREP}","{ID}","{}"]"#, "b".repeat(64)),
         format!("{{\"subject\":\"other\",{}", &prefix[1..]),
         format!(r#"{{"\u0063ommand_id":"{ID}",{}"#, &prefix[1..]),
+        format!(r#"{{"profile":null,{}"#, &prefix[1..]),
         format!("{body}null"),
     ] {
         reject(post().body(raw), 400, "INVALID").await;
@@ -233,7 +255,9 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         assert_eq!(call.op, "admit_backtest");
         assert_eq!(call.body["command_id"], ID);
         assert_eq!(call.body["preparation_command_id"], PREP);
-        assert_eq!(call.body.as_object().unwrap().len(), 3);
+        assert_eq!(call.body.as_object().unwrap().len(), 5);
+        assert_eq!(call.body["market"], "BINANCE_SPOT");
+        assert_eq!(call.body["profile"], "BTC_SPOT_NEXT_OPEN_BACKTEST_V1");
         let _ = call.reply.send(Err(Fault::UNAVAILABLE));
     });
     assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);

@@ -157,7 +157,7 @@ Backend 验收须核对构建、发现和实际执行所用的目标。按[部�
 - `python3 scripts/backend_tests.py --test preflight` 在最小环境中核对完整清单，仅执行缺配置和非测试库两个反例，无需 Docker、端口试连或部署准备。`python3 scripts/issue_tests.py --preflight` 在本机直接执行完整预检，使用本批独立配置。完整预检和配对专项仍须核对全部 19 项、实机隔离及端点。
 - 只验证已配置的隔离库正例时，使用 `python3 scripts/issue_tests.py --preflight --case configured_isolated_databases_pass_backend_preflight`。`python3 scripts/issue_tests.py --area storage-publication` 先验证该正例，再核对发布原件缺失和持锁时的查询。两者按用途读取环境变量或私有 `.env`，同名环境变量优先，格式见[模板](.env.example)。禁止用 Shell 加载或提交登录信息。上述局部验证不覆盖完整预检、Worker 发布和冷读验收。
 - `python3 scripts/issue_tests.py --area storage-admission --linux` 运行已启用 V2 的 25 项受理回归，不自动升级。按需显式选择 `python3 scripts/issue_tests.py --area storage-takeover --linux`，运行宿主调度、长窗统计和独立接管队列上的连续两批验证。两组环境及原件要求见[测试规范](docs/testing.md#功能测试与专项验证)。
-- `python3 scripts/issue_tests.py --area backtest-input --linux` 运行无数据库的第 2 步离线验收。它经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 具名单测，再运行 Binance 数据插件获准的唯一集成目标 `backtest-input-evidence`。通过 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 提供目标日的冻结原件，准备要求见[测试规范](docs/testing.md#功能测试与专项验证)。缺原件、缺必需用例、忽略或失败均以非零退出。
+- `python3 scripts/issue_tests.py --area backtest-input --linux` 运行无数据库的第 2 步离线验收。它经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 具名单测，再运行 Binance 数据插件获准的唯一集成目标 `backtest-input-evidence`。默认使用工程内目标日的冻结原件，也可通过 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指定受验副本，准备要求见[测试规范](docs/testing.md#功能测试与专项验证)。缺原件、缺必需用例、忽略或失败均以非零退出。
 - 独立 Web 整体验证继续暂停。
 - 选择具体场景前核对当前测试源码、构建配置和入口。若现有入口无法承载要求的整体测试，报告缺口及未取得的证据。不得启动第二套本地拓扑替代。
 

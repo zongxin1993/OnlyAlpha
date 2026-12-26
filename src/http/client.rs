@@ -1,7 +1,7 @@
 //! 回测客户端。写入只发送一次。得到原 Run 后只读轮询固定身份。
 use super::{dto::*, *};
 use reqwest::{Client, header::CONTENT_TYPE};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{env, fs::File, io::Read, path::Path, time::Duration};
 use tokio::time::Instant;
 
@@ -270,12 +270,39 @@ fn valid(s: &Statistics) -> bool {
     };
     s.schema_version == 1
         && s.currency == "USDT"
-        && s.instrument_id == "BTCUSDT.BINANCE"
+        && match (&s.market, s.profile.as_deref()) {
+            (Market::BinanceSpot, None | Some("BTC_SPOT_MINUTE_BACKTEST_V1")) => {
+                s.instrument_id == "BTCUSDT.BINANCE"
+                    && s.funding == "NOT_APPLICABLE"
+                    && s.margin == "NOT_APPLICABLE"
+                    && s.peak_margin.is_none()
+                    && s.maintenance_required.is_none()
+            }
+            (Market::BinanceUsdm, Some("BTC_USDM_MINUTE_BACKTEST_V1")) => {
+                s.instrument_id == "BTCUSDT-PERP.BINANCE"
+                    && fixed(&s.funding)
+                    && fixed(&s.margin)
+                    && s.peak_margin.as_deref().is_some_and(fixed)
+                    && s.maintenance_required.as_deref().is_some_and(fixed)
+            }
+            _ => false,
+        }
+        && match (&s.profile, &s.benchmark) {
+            (None, None) => s.closed_cycles.is_none(),
+            (Some(_), Some(v)) => {
+                s.closed_cycles
+                    .as_deref()
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+                    && v.get("kind").is_some_and(|k| k == "ANALYTICAL_ESTIMATE")
+                    && ["final_cash", "final_equity", "opening_fee"]
+                        .into_iter()
+                        .all(|k| v.get(k).is_some_and(|x| fixed(x)))
+            }
+            _ => false,
+        }
         && validate_id(&s.attempt_id).is_ok()
         && window
         && s.trade_count.parse::<u64>().is_ok()
-        && s.funding == "NOT_APPLICABLE"
-        && s.margin == "NOT_APPLICABLE"
         && [
             &s.specification_fingerprint,
             &s.strategy_revision_fingerprint,
@@ -317,12 +344,12 @@ fn confirmation(path: &Path, id: &str) -> Result<Vec<u8>, Diagnostic> {
     if body
         .get("market")
         .and_then(Value::as_str)
-        .is_some_and(|s| s != "BINANCE_SPOT")
+        .is_some_and(|s| !matches!(s, "BINANCE_SPOT" | "BINANCE_USDM"))
     {
         return Err(Diagnostic::error("CAPABILITY_NOT_READY"));
     }
     body["command_id"] = id.into();
-    Confirmation::deserialize(&body)
+    decode::<Confirmation>(&body)
         .map_err(|_| Diagnostic::usage())?
         .record()
         .map_err(|_| Diagnostic::usage())?;

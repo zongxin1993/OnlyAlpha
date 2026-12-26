@@ -1,0 +1,48 @@
+# Backend 第五阶段实施计划
+
+本阶段落实[一期计划第 5 步](2026-12-09-backend-phase-one.md#第-5-步正式整日闭环重启读回和-demo-清退)。宪章影响为 NO。沿用现有进程架构、授权、持久化和 Runtime，不增加外部服务或交易模式。
+
+## 5.1 接通正式执行
+
+1. 在 [Binance 插件](../../../plugs/onlyalpha-data-source-binance/)验证[已认证日档](../../../test-data/crypto-backtest/binance-2026-12-01/)和资金费原行。由安装过的读取器和独立验证器核实归档、标的、角色、日界与可见轴。通过原正式采集和封存路径取得来源修订。替换任一角色、毫秒或归档即拒绝。留存的 HTTP 时间只证明本次采集。
+2. [研究](../../research-factor-input-preparation.md)与[策略冻结](../../manual-backtest-strategy-validation.md)使用同一已发布的 `$close` 修订、空参数、算子注册表和认证。分市场核对可见输入。两份策略分别冻结实际标的、工件、时间、数量、价格及规则。现金目标由 Runtime 在准入前换成方向限价，向回调交付真实挂单状态。永续显式开多、只减仓。缺少价格、因子、可用挂单视图或状态不明时不得增险。
+3. 用追加迁移扩展 [0094](../../../database/postgres/migrations/0094_backtest_deployment_authority.sql) 的签发约束，保留原凭证和最小权限。按各自版本核对准备原件、资格、Run 规格与受理解析。逐一验证所有来源角色的清单、授权、修订与唯一封存。实际低权限连接须拒绝错市场、错角色、缺签发、部分授权和撤权。
+4. [执行能力](../../adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力)逐项核对实际安装和探针。按[传输契约](../../architecture/product-transport-contracts.md)联查准备、确认和重放的主体、市场、profile、来源、命令及原作业。拒绝混装、缺签发、错映像或经重新计算摘要的跨市场替换。已有下一开盘现货仍按原授权运行。
+5. [Worker](../../../src/worker/)依冻结契约调度已有回放与券商端口，复核请求、完整正文、退出、回收和实际预算。通过[有限作业发布](../../job-execution-contract.md)保留原始事实、经济结果、收盘曲线和因果关联。按[结果契约](../../backtest_result.md)独立核验同数量基准、全部资金费槽、实际账户与保证金。成交、账户与基准分开核对。
+6. 依[原子发布规则](../../postgresql-job-publication.md)从独立读取器验证正式成员、获胜 Attempt 和终态。错主体、撤权、缺证、暂不可读、确定不匹配、提交未决、取消和执行失败各自可辨。禁止查询时调用策略或创建新 Run。
+
+## 5.2 和 5.3 验收
+
+- 两市场各执行一次独立研究。实际 HTTP 与 MCP 以相同身份和意图在各市场核对唯一 Run 和四成员正文。每市场 1,440 个值，一步标签有 1,439 个非空值，两段各 719 对。分段边界按[统计实现](../../../crates/research-statistics/src/time_series/binding.rs)排除跨界标签。
+- CLI 提交、等待、按原身份查询和新身份复跑，核对[一期经济金样](2026-12-09-backend-phase-one.md#资金费与分钟模型配置)。最大回撤现货为 `-0.00016218`，永续为 `-0.00018600`。在途、已发布和失败或取消的任务，均以新进程和新 MCP 会话查回，核对作业与进程记录。保留 A/B 映像、取消及失联回归。
+- 先承接旧示例全部要求，核对工作区目标、锁文件与有效引用后清退。禁止提前移除[示例](../../../examples/backtest/README.md)或用其代替产品验收。
+
+## 回归依据
+
+- [LEAN #2762](https://github.com/QuantConnect/Lean/issues/2762) 和 [NautilusTrader 的同刻排序](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/backtesting/apis-and-runs.md#equal-timestamp-replay-ordering) 提示需明确成交资格。验证下一合格交易柱、晚 1 ns、仅有参考价或时钟及跨日尾柱。
+- [NautilusTrader 的资金费设计](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/backtesting/accounts-and-margin.md#funding) 和 [Freqtrade #7978](https://github.com/freqtrade/freqtrade/issues/7978) 提示费率事件和结算应区分。重播保留同一行 MARK 与原截点，缺槽、乱序、重复、整点替代和普通 MARK 替代均拒绝。
+- [Freqtrade #13508](https://github.com/freqtrade/freqtrade/issues/13508) 和 [NautilusTrader #3046](https://github.com/nautechsystems/nautilus_trader/issues/3046) 提示旧结果误用和恢复时重复记账。改变工件、参数、行情或规则后不能沿原身份受理新意图。纯查询前后原发布、成交和资金流水均不增加。
+
+## 验证入口
+
+先执行改动所在库和入口的单例及关联回归。以下清单在同一冻结源码上按[现行测试规范](../../testing.md)和已授权隔离配对分组执行。实库联合组由 API 和 MCP 共用，执行一次。未接入以上业务断言时，入口成功仅证明既有用例。清退前另执行 `python3 scripts/issue_tests.py --area backtest-example`。
+
+```sh
+git diff --check HEAD
+cargo metadata --locked --no-deps --format-version 1
+cargo build --locked -p onlyalpha --bin OnlyAlpha
+python3 scripts/unit_tests.py
+python3 scripts/unit_tests.py --completion-diagnostic
+python3 scripts/plug_tests.py
+python3 scripts/backend_tests.py
+python3 scripts/api_tests.py
+python3 scripts/mcp_tests.py
+python3 scripts/issue_tests.py --area offline
+python3 scripts/issue_tests.py --area cli --linux
+python3 scripts/issue_tests.py --area backtest-input --linux
+python3 scripts/issue_tests.py --preflight
+python3 scripts/issue_tests.py --area storage-publication
+python3 scripts/issue_tests.py --area storage-admission --linux
+python3 scripts/issue_tests.py --area storage-takeover --linux
+python3 scripts/mcp_tests.py --linux
+```

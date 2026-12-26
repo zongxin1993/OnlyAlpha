@@ -18,6 +18,17 @@ fn deployment_mutations_require_isolation_but_observation_uses_the_operator() {
     };
     let denied = "BACKTEST_DEPLOYMENT_ISSUER_DENIED";
     check(&["issue-backtest-release", &generation], denied);
+    for profile in ["BTC_SPOT_MINUTE_BACKTEST_V1", "BTC_USDM_MINUTE_BACKTEST_V1"] {
+        check(&["issue-backtest-release", &generation, profile], denied);
+    }
+    check(
+        &[
+            "issue-backtest-release",
+            &generation,
+            "BTC_USDM_MINUTE_BACKTEST_V2",
+        ],
+        "RESEARCH_RUNTIME_PROOF_INVALID",
+    );
     for verb in ["grant-backtest-source", "revoke-backtest-source"] {
         check(
             &[

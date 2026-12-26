@@ -124,10 +124,11 @@ pub(super) fn model_instrument() -> OnlyInstrument {
 }
 
 pub(super) fn native_registry() -> (&'static str, &'static NativeInstrumentRegistry) {
-    static ENTRIES: [NativeInstrumentEntry; 3] = [
+    static ENTRIES: [NativeInstrumentEntry; 4] = [
         NativeInstrumentEntry::of::<FixedLong<true>>(),
         NativeInstrumentEntry::of::<FixedLong<false>>(),
-        NativeInstrumentEntry::of::<super::minute_usdm::DayLong>(),
+        NativeInstrumentEntry::of::<super::minute_round_trip::UsdmDayLong>(),
+        NativeInstrumentEntry::of::<super::minute_round_trip::SpotRoundTrip>(),
     ];
     static ARTIFACT: OnceLock<(String, &'static NativeInstrumentRegistry)> = OnceLock::new();
     let (kernel, registry) = ARTIFACT.get_or_init(|| {
