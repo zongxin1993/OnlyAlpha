@@ -41,11 +41,11 @@ const GUARD_MIGRATIONS: &[(&str, &str)] = &[
     ),
     (
         "strategy_validation_publication_relation_guard",
-        "0097_backtest_recorded_preparation",
+        "0102_minute_preparation",
     ),
     (
         "backtest_source_scope_guard",
-        "0096_market_acquisition_source",
+        "0100_minute_bar_authority",
     ),
     (
         "backtest_deployment_registration_guard",

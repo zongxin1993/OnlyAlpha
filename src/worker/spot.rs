@@ -17,6 +17,7 @@ mod failure;
 mod probe;
 mod simulation;
 mod validation;
+pub(crate) use validation::validate_minute;
 
 pub(super) const MAX_ROWS: usize = 1_440;
 pub(crate) const PROBE_SIZE: usize = 2_282_725;
@@ -28,6 +29,7 @@ pub(super) use economic_trace::digest as economic_trace_digest;
 pub(crate) use economic_trace::from_records as verify_economic_trace;
 pub(super) use failure::ComputationFailure;
 pub(super) use probe::probe;
+pub(crate) use probe::market_probe_bytes;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use probe::verify_spot_probe;
 
@@ -142,12 +144,18 @@ fn restore(
 
 /// The original preparation pins this binding beside the admitted input.
 pub(crate) fn prepare(input: &Value, objects: [Vec<u8>; 4], image_sha: &str) -> Result<Value> {
+    if super::minute::selected(input) {
+        return super::minute::prepare(input,objects,image_sha);
+    }
     let (run, policy) = restore(input, objects, image_sha, false)?;
     run.binding(input, &policy)
 }
 
 /// 验证和交易重开同一份回调、行情、市场组件及运行绑定。
 pub(crate) fn validate(input: &Value, objects: [Vec<u8>; 4], image_sha: &str) -> Result<Value> {
+    if super::minute::selected(input) {
+        return super::minute::validate(input,objects,image_sha);
+    }
     let (run, policy) = restore(input, objects, image_sha, true)?;
     run.validate(&policy)
 }

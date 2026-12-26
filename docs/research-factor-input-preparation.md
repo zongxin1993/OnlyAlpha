@@ -8,6 +8,42 @@
 2. 由 [Calculation](../crates/calculation/README.md) 编译声明式因子。因子只读取在对应时点已可见的数据。预测区间的未来信息只用于独立的研究标签。
 3. 明确展示研究假设、样本、预热、标签、来源、预算及权限。按[对话研究契约](conversational-factor-research.md)单独确认研究。准备时复核授权和输入，不能从此前确认因子推断已同意执行研究。
 
+## 两市场的整日研究（已批准，待验收）
+
+当前 [HTTP 和 MCP](architecture/product-transport-contracts.md) 已提供因子校验、单标的研究准备、查重、受理、状态及正式成员查询。因子校验只查已发布修订和精确参数对应的 READY 证书。当前 [Binance 冻结来源](../plugs/onlyalpha-data-source-binance/src/frozen.rs)接入现货。以下为[一期第 5 步](superpowers/plans/2026-12-09-backend-phase-one.md)的整日设计，USD-M 正式来源和两市场回测对账仍待接入。
+
+### 同一因子和两份输入
+
+只发布一份 `$close` 修订，参数为 `{}`，无需预热。两次研究和[两种分钟回测](manual-backtest-strategy-validation.md#双市场分钟模型)共同核对原确认与发布命令、修订指纹、规范表达式、精确参数、算子注册表、数值规范、程序及对应工件的构建证书。执行映像或构建身份变化时复核相应证书。相同的表达式文本不足以证明同一修订。
+
+| 研究对象 | 唯一因子输入 | 对账对象 |
+| --- | --- | --- |
+| `BINANCE_SPOT` | `BTCUSDT.BINANCE` 现货成交柱的收盘价 | `BTC_SPOT_MINUTE_BACKTEST_V1` |
+| `BINANCE_USDM` | `BTCUSDT-PERP.BINANCE` 合约成交柱的收盘价 | `BTC_USDM_MINUTE_BACKTEST_V1` |
+
+每个市场分别授权、准备、查重、提交和发布，分别持有原准备命令、创建命令、行情修订、Dataset Snapshot 和 Run。通过 `source_revision_fingerprint` 和 `source_scope` 核对封存来源。范围内的市场、标的、构造身份和数据版本取自该修订。不得将回测市场枚举直接写入原来源以改变其含义。永续的普通 MARK、INDEX 和结算记录用于回测估值或结算，不进入 `$close` 或研究标签。
+
+### 可见时间和有效配对
+
+两份样本均按 UTC 开盘时刻选择 `[2026-12-01T00:00Z, 2026-12-02T00:00Z)` 的 1,440 根连续一分钟柱。每根在开盘后 60 秒闭合并可见，研究观察窗为 `[2026-12-01T00:01Z, 2026-12-02T00:01Z)`。最后一根在次日零点可见，不能为补标签读取次日开盘的柱。
+
+冻结 `forecast_bars=1`，研究标签为 `Lead($close, 1) / $close - 1`。完整日样本的 1,440 个因子观察对应 1,439 个非空标签，最后一行标签为 null。按[现行统计方法](adr/0147-time-series-association-and-dependent-uncertainty.md)，先在完整时间轴计算标签，再分别统计开发段和样本外段。
+
+| 样本段 | UTC 观察窗，左闭右开 | 观察数 | 排除的末行 | 完整配对数 |
+| --- | --- | ---: | --- | ---: |
+| 开发段 | 12 月 1 日 00:01 至 12:01 | 720 | 12:00 的标签依赖样本外首行 | 719 |
+| 样本外段 | 12 月 1 日 12:01 至 12 月 2 日 00:01 | 720 | 次日 00:00 缺后继柱 | 719 |
+
+两段合计 1,438 对。开发段末行保留原标签，统计时排除。样本外首行的价格变化可以改变这条跨界标签，不能改变此前可见的因子值、交易决策或开发段入样的配对。每段按预先冻结的抽样参数和比较族分别给出 Pearson、Spearman、区间及诊断。上述数量只说明本次完整样本，不能用来补齐缺行或作为交易准入门槛。
+
+### 正式受理和读回
+
+同一主体在 HTTP 与获准 MCP 上重放同一市场的完整意图和原命令时，只能查到同一回执和 Run。更换来源、样本或因子绑定后复用命令须拒绝。沿用[原权限边界](cli.md#本机-http-与契约导出)，逐次核对凭据的主体和读写权限，MCP 另查启用授权。因子校验核对私有修订归属，研究准备、提交、查询和取消按相应的原行情修订核对来源范围。跨主体校验、无权读取原行情修订或只读凭据提交时，均不得泄露受保护的内容或创建作业。
+
+按原 Run、获胜 Attempt 和发布指纹核对四个正式成员。`CALCULATION_VALUES` 逐点核对时间、收盘价和标签。`STATISTICS` 核对两段计划、有效配对、排除项和统计值。`RESEARCH_REPORT` 核对计划与成员摘要。`CAUSAL_EVIDENCE` 核对快照、标的、预热、因子修订、表达式、计算结果和研究计划。重开原冻结绑定时一并核对来源、认证和输入轴。缺件、指纹错配或未发布时不返回成功报告。
+
+每个市场将研究向量结果与对应回测事件结果按相同来源修订、标的、柱区间和可见时点逐点核对。研究标签不进入交易链。重启后只读查证原发布，禁止重新计算因子或产生另一份结果。
+
 ## Explicit input window
 
 The first window planner uses nonnegative UTC event nanoseconds and a fixed bar duration, consistent
@@ -38,6 +74,7 @@ equal endpoint numbers alone never prove that relation. No DataFrame/query/chart
 for the owning immutable Dataset, full source lineage and physical proof.
 
 UTC 时间用整数运算转换，保留原始精度，禁止经浮点秒往返。
+
 ## Native immutable Dataset boundary
 
 The [Backend materializer](../src/research_dataset.rs) consumes an exact sealed Source Revision through the existing market-data

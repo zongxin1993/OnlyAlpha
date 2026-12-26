@@ -246,7 +246,8 @@ pub(super) fn sample_window(source: &Value) -> Result<(i64, i64)> {
         .map_err(|_| Error::Invalid)?;
     pin(&source["market_data_revision_fingerprint"])?;
     if source["kind"] != "RECORDED_REVISION"
-        || source["instrument_id"] != "BTCUSDT.BINANCE"
+        || (source["instrument_id"] != "BTCUSDT.BINANCE"
+            && source["instrument_id"] != crate::integration::USDM_INSTRUMENT)
         || source["bar_semantic"] != semantic.to_record()
         || start.rem_euclid(MINUTE_NS) != 0
         || end.rem_euclid(MINUTE_NS) != 0
@@ -279,6 +280,28 @@ pub(super) async fn authorize_selection(
 }
 
 impl Material {
+    pub(super) async fn authorize(
+        &self,
+        tx: &AuthorityTransaction<'_, '_>,
+        subject: &AuthenticatedSubject,
+        input: &Value,
+        source: &Value,
+    ) -> Result<()> {
+        authorize_selection(tx, subject, input, source).await?;
+        if input["market"] == "BINANCE_USDM" {
+            crate::market_source::references::recheck(
+                tx,
+                subject,
+                source,
+                &self.evidence["dataset"]["reference_seals"],
+                true,
+            )
+            .await?;
+        }
+        require_issued(tx, &self.input["release"]).await?;
+        Ok(())
+    }
+
     /// No signed facts are inferred from the market query. Retain a digest of
     /// every fact and the complete sealed catalog as part of the validation.
     pub(super) async fn reopen(
@@ -305,11 +328,18 @@ impl Material {
         let fingerprint = pin(&input["release_manifest_fingerprint"])?;
         let strategy_evidence = strategy.evidence();
         let callback = &strategy_evidence["native"];
-        let (release, objects) = runtime.spot_originals(
+        let originals = if input["schema_version"] == 4 {
+            RuntimeGenerations::minute_originals
+        } else {
+            RuntimeGenerations::spot_originals
+        };
+        let (release, objects) = originals(
+            &runtime,
             fingerprint,
             pin(&input["expected_active_generation"])?,
             callback,
         )?;
+        ensure(release["profile"] == input["profile"])?;
         session
             .observe(async |authority| {
                 check_backtest_source_access(authority, subject, source).await?;
@@ -342,10 +372,29 @@ impl Material {
             .iter()
             .map(OnlyDomainModel::to_record)
             .collect::<Vec<_>>();
-        let dataset = json!({"contract":"ONLYALPHA_MANUAL_DATASET_V1","schema_version":1,
+        let mut dataset = json!({"contract":"ONLYALPHA_MANUAL_DATASET_V1","schema_version":1,
             "selection":source,"acquisition_id":recorded.evidence["acquisition_id"],
             "catalog_fingerprint":digest(&recorded.evidence)?,"axis_fingerprint":digest(&json!(recorded.fact_ids))?,
             "bar_count":bars.len(),"bars_fingerprint":digest(&json!(bars))?});
+        let references = if input["market"] == "BINANCE_USDM" {
+            let data = crate::market_source::references::load(
+                subject,
+                &service.settings,
+                &service.writer,
+                source,
+                None,
+            )
+            .await?;
+            dataset["reference_seals"] = data.seals;
+            json!(data.series)
+        } else {
+            json!({})
+        };
+        if input["schema_version"] == 4 {
+            dataset["contract"] = json!("ONLYALPHA_MANUAL_MINUTE_DATASET_V1");
+            dataset["market"] = input["market"].clone();
+            dataset["profile"] = input["profile"].clone();
+        }
         let replay = Source::new(
             &digest(source)?,
             pin(&dataset["bars_fingerprint"])?,
@@ -359,6 +408,10 @@ impl Material {
             "generation":input["expected_active_generation"],"strategy_revision":input["origin"]["strategy_revision_fingerprint"],
             "definition":strategy.definition(),"factors":strategy.factors(),"source":replay.record(),
             "start_ns":start,"end_ns":end,"bars":bars,"validation":validation});
+        if input["schema_version"] == 4 {
+            request["minute"] = json!({"dataset":dataset,"references":references,
+                "data_version":recorded.evidence["catalog"]["revision"]["scope"]["data_version"]});
+        }
         let image = pin(&callback["executable_sha256"])?.to_owned();
         let (request, objects) = tokio::task::spawn_blocking(move || {
             request["binding"] = spot::prepare(&request, objects.clone(), &image)?;
@@ -505,15 +558,19 @@ impl AdmissionService {
                 Ok(result)
             }
             "admit_backtest" => {
-                exact_fields(
-                    body,
-                    &[
-                        "preparation_command_id",
-                        "command_id",
-                        "preparation_fingerprint",
-                    ],
-                )?;
-                self.confirm_manual(&id, pin(&body["preparation_fingerprint"])?)
+                let mut fields = vec![
+                    "preparation_command_id",
+                    "command_id",
+                    "preparation_fingerprint",
+                ];
+                let choice = if body.get("market").is_some() {
+                    fields.extend(["market", "profile"]);
+                    (text(&body["market"])?, text(&body["profile"])?)
+                } else {
+                    ("BINANCE_SPOT", "BTC_SPOT_NEXT_OPEN_BACKTEST_V1")
+                };
+                exact_fields(body, &fields)?;
+                self.confirm_manual(&id, pin(&body["preparation_fingerprint"])?, choice)
                     .await
             }
             "cancel_backtest_preparation" => {
@@ -546,11 +603,30 @@ impl AdmissionService {
                             return Err(Error::Conflict);
                         }
                         if row.state == "ACCEPTED" {
-                            let (release, _) = runtime.spot_originals(
-                                pin(&input["release_manifest_fingerprint"])?,
-                                generation,
-                                &strategy::describe_callback()?,
-                            )?;
+                            let release = if input["schema_version"] == 4 {
+                                let strategy = strategy::manual_strategy(
+                                    a.sql(),
+                                    id.subject,
+                                    &input["origin"],
+                                )
+                                .await?;
+                                runtime
+                                    .minute_originals(
+                                        pin(&input["release_manifest_fingerprint"])?,
+                                        generation,
+                                        &strategy.evidence()["native"],
+                                    )?
+                                    .0
+                            } else {
+                                runtime
+                                    .spot_originals(
+                                        pin(&input["release_manifest_fingerprint"])?,
+                                        generation,
+                                        &strategy::describe_callback()?,
+                                    )?
+                                    .0
+                            };
+                            ensure(release["profile"] == input["profile"])?;
                             require_issued(a, &release).await?;
                             authorize_backtest_source(a, id.subject, &input["source"]).await?;
                             check_backtest_source_access(a, id.subject, &source).await?;
@@ -627,6 +703,7 @@ impl AdmissionService {
             generation,
             &bound.outputs["runtime_work_binding"],
         )?);
+        proof.require_backtest_execution(text(&input["profile"])?)?;
         let (registered, stop) = self
             .with_writer(async |session| {
                 session
@@ -639,8 +716,7 @@ impl AdmissionService {
                             return Ok((row, None));
                         }
                         ensure(row.revision == 2 && row.outputs == bound.outputs)?;
-                        authorize_selection(a, id.subject, input, &source).await?;
-                        require_issued(a, &material.input["release"]).await?;
+                        material.authorize(a, id.subject, input, &source).await?;
                         let mut out = row.outputs.clone();
                         out["producer"] = owner.clone();
                         out["operations"] = json!({});
@@ -751,8 +827,13 @@ impl AdmissionService {
                             let release = runtime.observe_backtest_release(pin(
                                 &input["release_manifest_fingerprint"],
                             )?)?;
-                            require_issued(a, &release).await?;
-                            authorize_selection(a, id.subject, input, &source).await?;
+                            ensure(release["profile"]==input["profile"])?;
+                            require_issued(a,&release).await?;
+                            authorize_selection(a,id.subject,input,&source).await?;
+                            if input["market"]=="BINANCE_USDM" {
+                                crate::market_source::references::recheck(a,id.subject,&source,
+                                    &material.evidence["dataset"]["reference_seals"],true).await?;
+                            }
                             let proof = verified.ok_or(Error::MissingEvidence)??;
                             let hold = proof.hold()?;
                             manual::publish(

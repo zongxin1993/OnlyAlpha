@@ -190,6 +190,16 @@ impl RuntimeGenerations {
 }
 
 impl VerifiedExecution {
+    /// 控制器从已核对的原准备取得 profile，不能仅凭 BACKTEST 工作类别分配执行权。
+    pub(crate) fn require_backtest_execution(&self, profile: &str) -> Result<()> {
+        if self.binding["reason"] != work_reason(RunCommandKind::Backtest)
+            || !native::backtest_execution_advertised(profile, &self.image.installed)?
+        {
+            return Err(Error::WrongImage);
+        }
+        Ok(())
+    }
+
     /// Compare the actual, locked business identity to the preflight selection.
     pub(crate) fn verify_identity(
         &self,

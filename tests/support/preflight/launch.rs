@@ -56,6 +56,15 @@ fn check_endpoints() -> io::Result<()> {
 fn deployment(arguments: &[String]) -> ExitCode {
     match arguments {
         [action, _] if action == "issue-backtest-release" => (),
+        [action, _, profile]
+            if action == "issue-backtest-release"
+                && matches!(
+                    profile.as_str(),
+                    "BTC_SPOT_MINUTE_BACKTEST_V1" | "BTC_USDM_MINUTE_BACKTEST_V1"
+                ) =>
+        {
+            ()
+        }
         [action, _, _, _, _, _, _, _]
             if matches!(
                 action.as_str(),

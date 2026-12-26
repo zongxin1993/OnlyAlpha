@@ -1,0 +1,16 @@
+HTTP/1.1 200 Connection established
+
+HTTP/2 200 
+content-type: binary/octet-stream
+content-length: 35596
+accept-ranges: bytes
+date: Sat, 26 Dec 2026 04:25:59 GMT
+server: AmazonS3
+last-modified: Wed, 02 Dec 2026 10:21:28 GMT
+etag: "ed804932304b1f3da45d8a669e86b8c4"
+x-amz-server-side-encryption: AES256
+x-cache: Miss from cloudfront
+via: 1.1 7d48ee31cb5070a4217791c0bd4eb32c.cloudfront.net (CloudFront)
+x-amz-cf-pop: SFO53-P12
+x-amz-cf-id: UprzVhmLZGRCsWd_Dy72aOco1mFqXWcO8xjBmvloGXZdKDbSD2NYlQ==
+

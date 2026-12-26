@@ -47,6 +47,10 @@ include!("../../issue/test_storage_run_recovery.rs");
 #[cfg(target_os = "linux")]
 mod receipt_observation;
 #[cfg(target_os = "linux")]
+mod research_day;
+#[cfg(target_os = "linux")]
+mod minute_strategy;
+#[cfg(target_os = "linux")]
 mod research_novelty;
 #[cfg(target_os = "linux")]
 mod research_operator;

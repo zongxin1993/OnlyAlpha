@@ -4,9 +4,35 @@ This contract implements [ADR 0148](adr/0148-manual-strategy-admission-for-exper
 
 ## Rust Backend 一期范围
 
-一期只接入认证的本地 operator 和有限作业 Worker。实际样本使用已封存的 BTCUSDT 一分钟现货，单次至多 1,440 根。手工策略为双均线，快慢周期分别取构建证书覆盖的 2 至 4，快线周期严格小于慢线。Callback 仅在可见事件上作出决策，交易按下一开盘处理。准备不产生订单和收益。下述 Web 与其他策略场景保留其原产品范围。
+当前已接入认证的本地 operator、常驻宿主、有限作业 Worker、[HTTP 和获准的 MCP 工具](architecture/product-transport-contracts.md)。`OnlyAlpha backtest` 通过 HTTP 确认启动和查询。原有回测 profile 为 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1`，使用已封存的 BTCUSDT 一分钟现货，单次至多 1,440 根。手工策略为双均线，快慢周期分别取构建证书覆盖的 2 至 4，快线周期严格小于慢线。回调只读取可见事件，交易按下一开盘处理。准备不产生订单和收益。
+
+### 双市场分钟模型
+
+V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile` 限定为对应的分钟模型。提交和确认均交付这对字段。原受理、手工资格、Run 规格、受理解析和四成员发布继续承载各自原有职责。分钟窗口必须是完整 UTC 自然日，并落在所选模型的签发范围内。旧版请求缺省 profile 只指向现货下一开盘。
+
+部署方使用 `runtime-generation issue-backtest-release <Generation> <profile>` 分别签发。对于永续，先导入并授权合约成交柱。配置操作者在 `market-source seal-references` 提交同一 `source` 及按 `MARK`、`INDEX`、`FUNDING` 分组的 `files`。文件名在对应安装的输入目录内解析。每个角色使用独立来源 ID、获批原件清单和封存摘要。分别授权后，通过 `market-source read-references` 传入 `source` 复核。部署或查询均不会向交易所发请求。
+
+[一期第 5 步](superpowers/plans/2026-12-09-backend-phase-one.md)沿用 [ADR 0148](adr/0148-manual-strategy-admission-for-experimental-backtest.md) 的手工策略准入。现货 `BINANCE_SPOT` 使用 `BTC_SPOT_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_CASH_SPOT`，线性永续 `BINANCE_USDM` 使用 `BTC_USDM_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_LINEAR_PERPETUAL`。两者分别准备、授权、确认及发布。按 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力) 核对各自的执行能力、探针和签发清单。原下一开盘 profile 保留自身的策略、发布清单、执行能力和经济口径，三者不得互相替代。
+
+#### 策略与因子
+
+两市场的正式策略修订分别绑定对应标的、已核验的回调工件、收盘调度及数量和限价规则。两者与[两次 Research](research-factor-input-preparation.md#两市场的整日研究已批准待验收)共同引用同一已发布的 `$close` 因子修订，精确参数为 `{}`。按原确认、发布和构建记录核对规范表达式、程序、算子注册表、数值规范及实际工件对应的认证。禁止按名称重建因子、改用最新修订或借用双均线证书。手工准备只消费自身的验证、冻结、资格和晋升证据。研究结果用于整日逐点对账，不作为手工准入的前置条件，也不自动授予回测权限。
+
+#### 准备原件
+
+原准备同时绑定主体、语义库、准备命令、预约的创建命令、市场、profile、策略修订、执行配置、发布清单、原工作和 Generation。按来源角色逐项核验获准的 Integration 及修订、标的、原件、封存证明、时间窗和可见时点。现货使用 `BTCUSDT.BINANCE` 的成交柱。永续使用 `BTCUSDT-PERP.BINANCE` 的合约成交柱，另核对 MARK、INDEX 和资金费官方原行。结算 MARK 来自同一资金费记录，不能由普通 MARK 或 INDEX 替代。整日样本按 UTC 开盘归属，规则及资金费模型见[冻结分钟配置](superpowers/plans/2026-12-09-backend-phase-one.md#资金费与分钟模型配置)。模拟规则不证明交易所当时的真实可成交性。
+
+#### 验证与执行
+
+原准备在真实输入轴核对向量与事件因子的逐点等价、可见前缀和必要的恢复证据。验证期间关闭下单。[分钟回测策略](strategy.md#分钟回测策略)只读取已闭合的本市场成交柱因子和获准的交易状态。现货回调返回维持或目标总量，Runtime 核对持仓与在途委托后，只对尚未覆盖的差额按冻结的买卖限价政策生成意图。永续由受信原生回调明确给出合约限价意图，单向净仓平仓须带 `ReduceOnly`。两者均经统一 `OnlyAlphaRuntime` 核验、风控和执行。模拟券商只在开盘时已具备资格的后续柱撮合限价单，按该柱触价与委托限价处理，在该柱闭合时交付成交回报。禁止用当前柱的未来值提前成交，或由 Backend 根据预期成交直接生成账务。
+
+#### 确认与恢复
+
+原验证进程完成回收，实际输入、策略冻结、资格、晋升和工件证据齐全后，才能签发最终准备指纹。首次确认和重放均核对认证主体、显式市场、原准备命令、原预约创建命令与最终指纹，按原件查证 profile、授权和执行绑定。首次确认须在原事务中核对 READY 并消费唯一预约。错市场、错 profile、错修订或缺证均不得创建 Run，也不得返回其他意图的成功回执。结果未知时只查原操作。重启后按[固定发布的回测统计](architecture/product-transport-contracts.md#固定发布的回测统计)精确冷读。
 
 ## User path and scope
+
+本节保留 Web 产品场景的范围。下述策略、日期和模拟参数只属于该场景。Backend 一期的实际入口及分钟模型见上文。
 
 The formal Shipping Web path is: select a published exact Factor Revision, save the Strategy Definition, choose a data source, confirm the Strategy and prepare Backtest, wait for READY, separately confirm start, then inspect progress and results. The source selector uses the existing Product source query; Factor selection uses the existing Private Assets registry and exact-revision reader. No Study, Research Run, Agent connection or model call is required. Existing strategy and preparation history remains discoverable after reload, including tasks that have not created a Run.
 
@@ -15,6 +41,8 @@ The initial profile is Binance Spot `BTCUSDT.BINANCE`, one-minute finalized bars
 The Backtest samples bar opens from 2025-01-03 00:00 UTC inclusive to 12:00 UTC exclusive. Its exact graph determines the separate warmup. The protected 2025-01-05 to 2025-01-06 interval is not read. Final open positions are valued at the last available close; no fictitious liquidation, fee or fill is added. Results retain net profit, realized/unrealized profit, return, drawdown, fees, trades, positions and the same-quantity buy-and-hold comparison. Short samples do not acquire annualized performance claims.
 
 ## Preparation and original identity
+
+下述 Rust 作者正文、准备输入和 V3 发布清单描述现有现货下一开盘 profile。双市场分钟模型的接入须另行核验相应的策略、来源、规则和执行能力，不能复用该 profile 的固定声明。
 
 Rust Backend 的单标的原生回调使用版本 2 的私有策略作者正文。正式 operator 的 `save_private_strategy_draft` 接收 `command_id`、`strategy_id`、`expected_revision_fingerprint`、`expected_draft_fingerprint` 及 `callback`。两个前任均按确切值比较，首次创建使用 JSON null。`publish_private_strategy_revision` 使用独立 `command_id`、`strategy_id`、`save_command_id` 和 `draft_fingerprint` 发布该次保存。`observe_private_strategy_revision` 用相同发布请求读回原修订。已认证主体拥有其创建的私有策略，读取修订须同时核对原保存及发布记录的主体。
 
@@ -74,6 +102,10 @@ The original preparation owns data acquisition/materialization, executable valid
 
 Derived Strategy/Freeze/Qualification/Promotion references may be absent before READY and must never be filled with placeholder hashes. Stable operation checks compare original origin, source, Command and reserved work. READY requires complete re-opened owning proofs and a final preparation fingerprint. Confirmation pins that fingerprint and creates only the original reserved Run. UNKNOWN observes the original operation. After an accepted preparation, only an explicitly proven Start/service refusal with verified non-submission may permit another explicit Start attempt with that same future Command and intent.
 
+### Web 场景的显式拒绝
+
+本节描述 Web 操作的产品要求。当前回环 HTTP 的准备响应和回执查询分别以[传输契约](architecture/product-transport-contracts.md)与 [OpenAPI](../contracts/http/openapi.json) 为准。
+
 The prepare POST has one scoped reply union: the complete accepted preparation view, or `NOT_ACCEPTED` with the original Command, complete typed input and `CONDITIONS_CHANGED` / `SOURCE_UNAVAILABLE`. Only the exact pre-accept release mismatch or Source permission refusal branches construct that reply, after re-reading the original Command binding. An already-accepted original returns its actual view; an admitted/uncertain binding remains UNKNOWN. No post-accept error, generic error code, 404 or absence query can manufacture this reply.
 
 The reply reports that this original HTTP invocation did not start preparation; it does not revoke the Command or create a terminal ledger fact. Web verifies both original Command and every input field before retaining that explicit refusal. A retained refusal never overrides a subsequently accepted original preparation. Fresh context and original-Command observations give that positive authority priority. The user's “return to conditions and confirm again” action queries the original Command first: an actual preparation or Run is restored through the normal successful exact-intent validation and consumption path, with identity retained in its canonical URL and database history; an unavailable or uncertain query retains the auxiliary marker. Only the already-correlated explicit refusal together with the Backtest Command query's successful strict `{schema_version:2,command_id,state:"NOT_ACCEPTED"}` observation matching that exact Command permits that explicit action to discard the still-matching auxiliary intent and refresh conditions. This successful read-only observation is emitted only after verifying the expected semantic namespace, taking the original Command barrier and proving canonical Binding None with no operation row. Admitted, foreign, missing-downstream, driver and integrity failures never use it; generic Research/resource NOT_FOUND behavior remains unchanged. Ordinary `loadPreparation` still requires a complete actual view. No HTTP status, error code, detail or message can manufacture this observation or establish refusal; the private explicit-refusal review path alone parses the strict GET union. A missing/failed query without the previously correlated prepare refusal remains UNKNOWN. A subsequent confirmation is a new logical request. A lost reply or transport uncertainty keeps the original intent/identity and observation path. A stale release is therefore not offered as a retry of permanently stale conditions, and no tombstone, fake cancellation or parallel rejection ledger is introduced.
@@ -92,7 +124,7 @@ The reply reports that this original HTTP invocation did not start preparation; 
 
 ### 原准备的推进、确认和取消
 
-所有操作使用同一认证管道和部署主体。外层信封为 `request_id`、`op` 和 `body`。下表列出正文中允许的字段。
+下表仅列出现有下一开盘 profile 在认证管道上的操作。外层信封为 `request_id`、`op` 和 `body`。公开请求按[传输契约](architecture/product-transport-contracts.md)转换，接入分钟模型时须将市场一并交给应用层核对。
 
 | 操作 | 请求 | 可观察结果 |
 | --- | --- | --- |
@@ -126,4 +158,4 @@ Promotion records identify manual origin explicitly and target BACKTEST only. A 
 
 Correctness checks cover missing or changed graph nodes, mismatched exact revisions/implementations, missing exact build certification/required restore certification, unjoined children, stale source or namespace, publication interruption, original Command recovery, tampered artifacts and DB references, Qualification reevaluation, Promotion origin/target, and cancellation before/after atomic PostgreSQL publication. Immutable Kernel history, UNKNOWN, projection recovery and exact economic results retain their existing tests.
 
-Business acceptance uses only normal Shipping Web navigation, selection, commands and visible feedback against the canonical application. Technical fixture/API tests do not replace the real path. Final deployment verification must preserve and load the existing model configuration and both original Factor reports. The research-first product flow remains separately scoped; manual validation is not presented as Research or evidence of profitability.
+Backend 一期按[一期计划](superpowers/plans/2026-12-09-backend-phase-one.md)验证真实 CLI、HTTP、MCP、Worker、正式发布和恢复。Web 产品场景另按普通用户导航、选择、命令和可见反馈验收，保留并读取原模型配置及两份因子报告。手工策略验证不产生 Research 结果或盈利证明。

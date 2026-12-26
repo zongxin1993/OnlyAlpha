@@ -93,6 +93,42 @@ pub trait FrozenReader: Sized {
     fn rows(&mut self, offset: usize, count: usize) -> Result<Vec<(String, OnlyBar)>>;
 }
 
+/// 冻结组件公用的有界分页。参考行须由独立的 reference world 导出。
+pub trait FrozenPages: Sized {
+    const PLUGIN: &'static str;
+    const VERSION: &'static str;
+    fn profile(config: &Value) -> Result<Value>;
+    fn open_pages(
+        config: &Value,
+        request: &Request,
+        objects: BTreeMap<String, Vec<u8>>,
+    ) -> Result<(Self, Value, usize)>;
+    fn read_rows(&mut self, offset: usize, count: usize) -> Result<Vec<(String, String)>>;
+}
+
+impl<R: FrozenReader> FrozenPages for R {
+    const PLUGIN: &'static str = R::PLUGIN;
+    const VERSION: &'static str = R::VERSION;
+    fn profile(config: &Value) -> Result<Value> {
+        R::profile(config)
+    }
+    fn open_pages(
+        config: &Value,
+        request: &Request,
+        objects: BTreeMap<String, Vec<u8>>,
+    ) -> Result<(Self, Value, usize)> {
+        let (reader, provenance) = R::open(config, request, objects)?;
+        Ok((reader, provenance, request.count()?))
+    }
+    fn read_rows(&mut self, offset: usize, count: usize) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .rows(offset, count)?
+            .into_iter()
+            .map(|(id, bar)| (id, bar.to_record().to_string()))
+            .collect())
+    }
+}
+
 pub struct Session<R> {
     pub config: Value,
     reader: Option<R>,
@@ -101,7 +137,7 @@ pub struct Session<R> {
     offset: usize,
     total: usize,
 }
-impl<R: FrozenReader> Session<R> {
+impl<R: FrozenPages> Session<R> {
     pub fn create(body: &str) -> Result<(Self, String)> {
         let config = parse_record(body.as_bytes(), 32_768).map_err(|_| "invalid configuration")?;
         pins(&config)?;
@@ -146,8 +182,12 @@ impl<R: FrozenReader> Session<R> {
                 return Err("original identity mismatch".into());
             }
         }
-        self.total = request.count()?;
-        let (reader, provenance) = R::open(&self.config, &request, objects)?;
+        let maximum = request.count()?;
+        let (reader, provenance, total) = R::open_pages(&self.config, &request, objects)?;
+        if total == 0 || total > maximum {
+            return Err("invalid frozen row count".into());
+        }
+        self.total = total;
         self.binding = binding;
         self.reader = Some(reader);
         Ok(provenance.to_string())
@@ -171,14 +211,10 @@ impl<R: FrozenReader> Session<R> {
             .reader
             .as_mut()
             .ok_or("reader unavailable")?
-            .rows(self.offset, count)?;
+            .read_rows(self.offset, count)?;
         if rows.len() != count {
             return Err("incomplete frozen page".into());
         }
-        let rows = rows
-            .into_iter()
-            .map(|(id, bar)| (id, bar.to_record().to_string()))
-            .collect();
         self.offset += count;
         self.ordinal += 1;
         Ok((rows, self.offset == self.total))
@@ -188,8 +224,11 @@ impl<R: FrozenReader> Session<R> {
 #[macro_export]
 macro_rules! implement_frozen_history {
     ($reader:ty) => {
+        $crate::implement_frozen_history!($reader, bar);
+    };
+    ($reader:ty, $field:ident) => {
         struct Guest;
-        use $crate::frozen::{FrozenReader, Request, Session};
+        use $crate::frozen::{FrozenPages, Request, Session};
         std::thread_local! {
             static SESSION: std::cell::RefCell<Option<Session<$reader>>> = const { std::cell::RefCell::new(None) };
         }
@@ -210,7 +249,7 @@ macro_rules! implement_frozen_history {
             }
             fn read_page(binding:String,ordinal:u32,limit:u16)->Result<history::Page,String>{
                 let (rows,complete)=SESSION.with(|s|s.borrow_mut().as_mut().ok_or("session missing")?.page(&binding,ordinal,limit))?;
-                Ok(history::Page{binding,ordinal,complete,observations:rows.into_iter().map(|(fact_id,bar)|history::Observation{fact_id,bar}).collect()})
+                Ok(history::Page{binding,ordinal,complete,observations:rows.into_iter().map(|(fact_id,body)|history::Observation{fact_id,$field:body}).collect()})
             }
         }
     }
@@ -230,5 +269,23 @@ macro_rules! export_frozen_verifier {
         use $crate::frozen_verification::exports::onlyalpha::provider::frozen_verification as history;
         $crate::implement_frozen_history!($reader);
         $crate::frozen_verification::export!(Guest with_types_in $crate::frozen_verification);
+    }
+}
+
+#[macro_export]
+macro_rules! export_frozen_reference {
+    ($reader:ty) => {
+        use $crate::frozen_reference::exports::onlyalpha::provider::frozen_reference_history as history;
+        $crate::implement_frozen_history!($reader, source_row);
+        $crate::frozen_reference::export!(Guest with_types_in $crate::frozen_reference);
+    }
+}
+
+#[macro_export]
+macro_rules! export_frozen_reference_verifier {
+    ($reader:ty) => {
+        use $crate::frozen_reference_verification::exports::onlyalpha::provider::frozen_reference_verification as history;
+        $crate::implement_frozen_history!($reader, source_row);
+        $crate::frozen_reference_verification::export!(Guest with_types_in $crate::frozen_reference_verification);
     }
 }

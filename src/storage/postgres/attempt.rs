@@ -44,7 +44,7 @@ impl fmt::Display for Error {
             Self::Mismatch => f.write_str("原作业、授权或执行记录不一致"),
             Self::PublicationUnverified => f.write_str("已有发布记录，尚未完成正式结果复核"),
             Self::Lost => f.write_str("原尝试已失去执行权"),
-            Self::Denied => f.write_str("无权取消该作业"),
+            Self::Denied => f.write_str("没有该作业的操作权限"),
             Self::OutsideScope => f.write_str("待办队列与诊断映像授权不符，停止写入"),
         }
     }
@@ -119,6 +119,8 @@ pub(crate) fn new_worker() -> Result<String> {
 /// A locator for reopening the original grant and inputs. Confers no ownership.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Candidate {
+    pub(crate) backtest_profile: Option<String>,
+    pub(crate) minute_source: Option<Value>,
     pub(crate) kind: RunCommandKind,
     pub(crate) owner: String,
     pub(crate) command_id: CommandId,
@@ -369,6 +371,8 @@ async fn original(
         return Err(Error::Mismatch);
     }
     let candidate = Candidate {
+        backtest_profile: None,
+        minute_source: None,
         kind,
         owner: owner.into(),
         command_id,
@@ -539,6 +543,25 @@ pub(super) fn check_revision(
 }
 
 impl ConfirmedUnpublished {
+    // 在 Run 锁内从 CONFIRMED 原件重新取得来源。按签发顺序取得共享授权锁，
+    // 防止装配期间的撤权被旧候选覆盖。失败和取消收尾不再使用计算授权。
+    async fn require_execution_grants(
+        &self,
+        authority: &AuthorityTransaction<'_, '_>,
+    ) -> Result<()> {
+        let Some(source) = &self.run.minute_source else {
+            return Ok(());
+        };
+        let owner = AuthenticatedSubject::from_authenticated_identity(&self.run.owner)
+            .map_err(original_error)?;
+        crate::market_source::references::check_run_source_access(authority, &owner, source)
+            .await
+            .map_err(|error| match error {
+                AdmissionError::Denied => Error::Denied,
+                other => original_error(other),
+            })
+    }
+
     async fn hold(&self, tx: &Transaction<'_>, proof: &VerifiedExecution) -> Result<ExecutionHold> {
         proof.verify_identity(
             self.run.kind,
@@ -721,6 +744,9 @@ pub(crate) async fn claim(
                 locked.run.kind, &locked.run.run_id, &locked.run.command_id, locked.tries + 1, slot,
             )?;
         }
+        if executing && locked.tries < MAX_ATTEMPTS {
+            locked.require_execution_grants(authority).await?;
+        }
         let hold = locked.hold(tx,proof).await?;
         locked.expire(tx).await?;
         if locked.active.is_some() {return Ok(Some((None,hold)))}
@@ -798,6 +824,10 @@ async fn own(
         if cancelling {expected.revision+=1;}
         if locked.run != expected || !claim.active.matches_locked(locked.active.as_ref()) {
             return Err(Error::Lost)
+        }
+        // 派发和交接都要取当前授权。续租、取消和失败收尾沿用原持权检查。
+        if !cancelling && matches!(operation, Operation::Check) {
+            locked.require_execution_grants(authority).await?;
         }
         let hold = locked.hold(tx,proof).await?;
         let identity = renewal::Identity {

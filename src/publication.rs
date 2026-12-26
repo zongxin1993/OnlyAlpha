@@ -7,6 +7,7 @@ use onlyalpha_json::{Value, compact_bytes, compact_text, json, record_fields};
 use onlyalpha_wasm_host::is_valid_sha256_hex as pin;
 use std::collections::BTreeMap;
 
+mod minute;
 mod research;
 mod spot;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -335,7 +336,9 @@ fn inspect(binding: &Value, members: &[Member], preparing: bool) -> Result<Check
         })
     } else {
         ensure(axis == "null")?;
-        let checked = spot::inspect(binding, members, body)?;
+        let checked = if binding.get("profile").is_some() {
+            minute::inspect(binding,members,body)?
+        } else {spot::inspect(binding, members, body)?};
         if !preparing {
             ensure(
                 compact_text(checked.facts.as_ref().ok_or(Error::Integrity)?)

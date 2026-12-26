@@ -133,30 +133,44 @@ impl Reservation {
             "namespace":ns,"owner":owner,"command_id":future.as_str(),"run_id":run,
             "preparation_command_id":preparation.as_str(),"preparation_fingerprint":ready}),
         )?;
-        let specification = json!({"schema_version":4,"contract":"ONLYALPHA_BACKTEST_SPECIFICATION_V4",
+        let mut specification = json!({"schema_version":4,"contract":"ONLYALPHA_BACKTEST_SPECIFICATION_V4",
             "profile":a["input"]["profile"],"preparation_fingerprint":ready,
             "runtime_generation_fingerprint":generation,"release_manifest_fingerprint":a["input"]["release_manifest_fingerprint"],
             "strategy_revision":a["input"]["origin"]["strategy_revision_fingerprint"],
             "strategy_fingerprint":pin(&o["strategy_fingerprint"])?,"validation_fingerprint":pin(&o["validation_fingerprint"])?,
             "freeze_record_fingerprint":pin(&o["freeze_record_fingerprint"])?,"source":o["source"],
             "input_fingerprint":pin(&o["producer"]["input_fingerprint"])?});
+        if a["input"]["schema_version"] == 4 {
+            specification["market"] = a["input"]["market"].clone();
+        }
         let spec = digest(&specification)?;
-        let admission = json!({"schema_version":3,"contract":"ONLYALPHA_BACKTEST_ADMISSION_V3","namespace":ns,
+        let mut admission = json!({"schema_version":3,"contract":"ONLYALPHA_BACKTEST_ADMISSION_V3","namespace":ns,
             "owner":owner,"run_id":run,"command_id":future.as_str(),"preparation_command_id":preparation.as_str(),
             "preparation_fingerprint":ready,"specification_fingerprint":spec,"runtime_work_binding":binding,
             "grant_preparation_command_id":command(&o["grant_preparation_command_id"])?.as_str(),
             "qualification_command_id":command(&o["qualification_command_id"])?.as_str(),
             "qualification_decision_fingerprint":pin(&o["qualification_decision_fingerprint"])?,
             "promotion_fingerprint":pin(&o["promotion_fingerprint"])?});
+        if a["input"]["schema_version"] == 4 {
+            admission["market"] = specification["market"].clone();
+            admission["profile"] = specification["profile"].clone();
+        }
         let resolution = digest(&admission)?;
         preparation::check_selection(&a["input"], &o["source"])?;
         let plan = crate::admission::backtest_result_plan(&o["source"])?;
-        let binding = json!({"schema_version":1,"contract":"ONLYALPHA_FROZEN_BACKTEST_V1","kind":"BACKTEST",
+        let mut binding = json!({"schema_version":1,"contract":"ONLYALPHA_FROZEN_BACKTEST_V1","kind":"BACKTEST",
             "scope":{"namespace":ns,"owner":owner,"run_id":run},"command_id":future.as_str(),
             "preparation_command_id":preparation.as_str(),"preparation_fingerprint":ready,
             "specification_fingerprint":spec,"admission_fingerprint":resolution,
             "runtime_generation":generation,"runtime_work_binding":binding,
             "input_fingerprint":specification["input_fingerprint"],"result_plan":plan});
+        if a["input"]["schema_version"] == 4 {
+            binding["market"] = specification["market"].clone();
+            binding["profile"] = specification["profile"].clone();
+            binding["strategy_fingerprint"] = specification["strategy_fingerprint"].clone();
+            binding["release_manifest_fingerprint"] =
+                specification["release_manifest_fingerprint"].clone();
+        }
         let (bytes, binding_fp) = canonical(&binding)?;
         if bytes.len() > BINDING_LIMIT {
             return Err(Error::Invalid);
@@ -288,6 +302,9 @@ pub(crate) async fn verify_backtest_candidate(
           &row.id,&ns,&digest(&row.accepted)?,&subject.id()]).await.map_err(db)?.ok_or(Error::MissingEvidence)?;
     let admission = digest(&expected.admission)?;
     Ok(Candidate {
+        backtest_profile: Some(text(&row.accepted["input"]["profile"])?.to_owned()),
+        minute_source: (row.accepted["input"]["schema_version"] == 4)
+            .then(|| row.accepted["input"]["source"].clone()),
         kind: KIND,
         owner: subject.id().into(),
         command_id: future,
@@ -333,14 +350,22 @@ pub(crate) async fn backtest_receipt(
 }
 
 impl AdmissionService {
-    pub(super) async fn confirm_manual(&self, id: &Identity<'_>, ready: &str) -> Result<Value> {
+    pub(super) async fn confirm_manual(
+        &self,
+        id: &Identity<'_>,
+        ready: &str,
+        choice: (&str, &str),
+    ) -> Result<Value> {
         let ns = self.settings.semantic_store();
         let mut session = AuthoritySession::connect(&self.settings).await?;
         let (original, prior) = session
             .control_snapshot(async |a| {
                 let row =
                     read_preparation_record(a.sql(), id.subject, ns, &id.future, KIND).await?;
-                if row.id != id.preparation.as_str()
+                let input = &row.accepted["input"];
+                if input["profile"] != choice.1
+                    || input["market"].as_str().unwrap_or("BINANCE_SPOT") != choice.0
+                    || row.id != id.preparation.as_str()
                     || row.state != "READY"
                     || row.outputs["preparation_fingerprint"] != ready
                 {
@@ -359,6 +384,16 @@ impl AdmissionService {
                 Ok((row, old))
             })
             .await?;
+        // 回执与原准备取自同一快照。授权锁可能等待撤权提交，随后须以新的
+        // READ COMMITTED 语句读取最新决定，不能继续使用等待前的快照。
+        let input = &original.accepted["input"];
+        if input["schema_version"] == 4 {
+            session
+                .observe(async |a| {
+                    check_backtest_source_access(a, id.subject, &input["source"]).await
+                })
+                .await?;
+        }
         if let Some(receipt) = prior {
             return Ok(receipt);
         }
@@ -384,6 +419,10 @@ impl AdmissionService {
                     )
                     .await?
                     {
+                        let input = &row.accepted["input"];
+                        if input["schema_version"] == 4 {
+                            check_backtest_source_access(a, id.subject, &input["source"]).await?;
+                        }
                         return Ok((prior, None));
                     }
                     ensure(row.accepted == original.accepted && row.outputs == original.outputs)?;
@@ -399,16 +438,16 @@ impl AdmissionService {
                     }
                     let validation = manual::verify_ready(a.sql(), &row, &policy(ns)?).await?;
                     ensure(validation["material"] == material.evidence)?;
-                    preparation::authorize_selection(
-                        a,
-                        id.subject,
-                        &row.accepted["input"],
-                        &row.outputs["source"],
-                    )
-                    .await?;
-                    require_issued(a, &material.input["release"]).await?;
+                    material
+                        .authorize(
+                            a,
+                            id.subject,
+                            &row.accepted["input"],
+                            &row.outputs["source"],
+                        )
+                        .await?;
                     let hold = runtime.hold_work(KIND, id.subject, &work, generation)?;
-                    hold.require_execution()?;
+                    hold.require_backtest_execution(text(&row.accepted["input"]["profile"])?)?;
                     let exact = runtime.observe_work(KIND, id.subject, &work, generation)?;
                     ensure(
                         exact["binding"] == row.outputs["runtime_work_binding"]

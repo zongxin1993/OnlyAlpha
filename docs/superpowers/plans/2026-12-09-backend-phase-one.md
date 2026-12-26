@@ -75,7 +75,7 @@
 | `input_funding`、原 08:00 和 16:00 金样 | 保留准确毫秒、重复和冲突、同毫秒已证先后与未证顺序、原 Broker 接受／成交／终态及发布顺序的冷读正负例。保留应用锚、前沿和范围绑定、防伪及恢复的拒绝用例。保留 08:00 `−0.01150301 USDT` 与 16:00 `−0.01090040 USDT` 原受控预期。 |
 | 官方来源及故障检查 | 保留四类原件的 ZIP 成员、CSV 字节、独立原始摘要和原结算同源配对检查。错来源、重封或漏交再生结果须拒绝。保持已经清退的第三方接线与旧 Demo 参数无有效调用。历史专项缺证以独立报告或拒绝用例留下，禁止用分钟输入签认历史证据。 |
 
-- 第 2 阶段使用 `python3 scripts/issue_tests.py --area backtest-input --linux`。复用 `scripts/unit_tests.py --backtest-input` 的三个 Runtime 具名单测和既有 Binance 插件集成目标 `backtest-input-evidence`。现有 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指向已冻结官方原件目录，离线读取。核对用例发现、执行数及原始退出码，缺用例、被忽略、零执行、原件缺失和行为失败均返回非零。全库测试使用 `python3 scripts/unit_tests.py`。
+- 第 2 阶段使用 `python3 scripts/issue_tests.py --area backtest-input --linux`。复用 `scripts/unit_tests.py --backtest-input` 的三个 Runtime 具名单测和既有 Binance 插件集成目标 `backtest-input-evidence`。默认离线读取[仓内认证样本](../../../test-data/crypto-backtest/binance-2026-12-01/)。显式配置 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 时只认指定副本。核对用例发现、执行数及原始退出码，缺用例、被忽略、零执行、原件缺失和行为失败均返回非零。全库测试使用 `python3 scripts/unit_tests.py`。
 - 在同一当前源码快照上验收分钟整日正例、受控用例、全库测试和独立复审。复审核对 `crates/` 的通用语义、插件来源归属、`tests/` 的实际入口、现货估值权威、行情原证绑定和 Broker 冷读。历史专项缺证只影响历史高保真结论。
 
 - **INPUT-PREFIX**。同一可见前缀分别截断并接两组不同后缀，比较截点前的观察、因子值、意图和正常成交。独立小样本中，前一根收盘 100 时触发，下一根开盘 107、收盘 91。没有下一根时只有意图，按本场景的模拟规则，有下一根时只成交一笔，成交价格为下一开盘价 107。另按整日所用 NEXT_BAR 入口断言回报生于合格柱的闭合。比较排除截断运行引入的终止事件和运行身份。另对缺分钟、重复槽、错误标的或角色、来源错配和独立原件摘要失败逐项拒绝。用同槽不同版本证明晚到的普通 MARK/INDEX 和 K 线修订不能改变可见前缀，该测试验证可见时点和修订的通用语义。整日分钟模型固定一个官方归档版本。 [Freqtrade #11346](https://github.com/freqtrade/freqtrade/issues/11346) · [收盘可见测试](https://github.com/freqtrade/freqtrade/blob/develop/tests/strategy/test_strategy_helpers.py#L16-L60) · [LEAN #9518](https://github.com/QuantConnect/Lean/issues/9518) · [订单回归](https://github.com/QuantConnect/Lean/pull/9534/files)
@@ -101,7 +101,7 @@
 
 ### 第 5 步｜正式整日闭环、重启读回和 Demo 清退
 
-5.1 先接通同一冻结 `$close`、正式策略与第 2 步两种模拟券商的受理、授权、工件、Worker、发布和冷读。当前手工双均线现货不能代替该场景。5.2 执行下列研究和整日回测。5.3 完成重启查回、示例承接及一期结算。
+按[第五阶段实施计划](2026-12-26-backend-stage-5-minute-closure.md)执行。5.1 先接通同一冻结 `$close`、正式策略与第 2 步两种模拟券商的受理、授权、工件、Worker、发布和冷读。当前手工双均线现货不能代替该场景。5.2 执行下列研究和整日回测。5.3 完成重启查回、示例承接及一期结算。
 
 - **RESEARCH-CLOSURE**。用第 2 步验收通过的同一 Binance 官方离线日期与分钟模型用实际版本化 HTTP 和获准 MCP 执行因子校验、Research 提交、状态及报告读取。两端使用同一提交身份时核对唯一 Research Run，读回 `CALCULATION_VALUES`、`STATISTICS`、`RESEARCH_REPORT`、`CAUSAL_EVIDENCE` 的正文、关联和发布状态。按冻结定义、精确参数、算子注册表与认证对应关系核对它和两种 Backtest 的因子绑定，在共同可见输入轴逐点对账。核对 Research 因子校验和读取权限的负例。正式读回和同源绑定未证时，一期闭环失败。
 - **BACKTEST-CLI**。每个市场从实际 `OnlyAlpha backtest` 提交、等待并拿到完整统计，按第 2 步冻结的官方离线分钟模型和独立预期核对两市场经济字段与正式结果成员。以同一受理身份重放查同一个 Run。另发新身份复跑，比较冻结输入语义、规范经济事实和统计。新 Run 身份与操作时间可不同。
@@ -113,4 +113,4 @@
 - 日常开发按[改动范围](../../testing.md#日常开发)验证。阶段结算按本阶段清单检查差异、根二进制、Cargo workspace 元数据、CLI、离线输入和全库测试。正式二进制验收使用指定目标，无凭据快测单独记录。数据库用例复用既有开发服务的隔离测试空间。
 - 根 `tests/` 按职责组织 Backend 功能测试，专用夹具在 `tests-data/`，共享参考数据在 `test-data/`。HTTP/OpenAPI 和 MCP 分开核验，缺少正式实现时分别报告未就绪。
 - 数据和统计预期来自冻结原件、独立手算或保留的原金样。同步、故障和进程退出以有界屏障、协议事件或可观察持久化状态定位。保留源码摘要、工具链、脱敏后的环境和 Run 身份、输入和输出摘要、具名用例、原始输出与退出码。验证前仅将任务涉及的新文件纳入索引，使 `git diff --check HEAD` 覆盖它们。
-- 按当次授权和工程指南核对交付范围、提交树与远端基线。凭据、原始采集目录和临时产物均不得提交。
+- 按当次授权和工程指南核对交付范围、提交树与远端基线。凭据、原始采集工作目录和临时产物均不得提交。经独立核验并获准固化的币安公开测试原件按[测试规范](../../testing.md#功能测试与专项验证)纳入共享样本。

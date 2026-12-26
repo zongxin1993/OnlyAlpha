@@ -7,11 +7,12 @@ mod catalog;
 mod physical;
 mod publication;
 mod recorded;
+pub(crate) mod references;
 mod wal;
 
 pub(crate) use recorded::{
     authorize_backtest_source, check_backtest_source_access, list_recorded_revisions,
-    select_recorded_bars,
+    require_subject_source_grant, select_recorded_bars,
 };
 
 pub(crate) use acquisition::{import as import_frozen_bars, query_history};

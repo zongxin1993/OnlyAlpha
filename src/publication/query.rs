@@ -66,9 +66,11 @@ pub(crate) async fn read_statistics(
     result["attempt_id"] = published.attempt.as_str().into();
     result["publication_fingerprint"] = published.fingerprint.into();
     result["schema_version"] = 1.into();
-    result["market"] = "BINANCE_SPOT".into();
-    result["funding"] = "NOT_APPLICABLE".into();
-    result["margin"] = "NOT_APPLICABLE".into();
+    if result.get("market").is_none() {
+        result["market"] = "BINANCE_SPOT".into();
+        result["funding"] = "NOT_APPLICABLE".into();
+        result["margin"] = "NOT_APPLICABLE".into();
+    }
     Ok((result, reservation))
 }
 

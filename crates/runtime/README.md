@@ -153,7 +153,17 @@ let slice = report.slice_view(0, 0)?;
 
 现金现货逐币结算可用 [`RunConfiguration::spot_cash_backtest`](src/session.rs) 绑定单标的、基础币和初始逐币余额。`Session::apply_spot_venue` 从原 Broker 日志复核成交、费用和终态，同一观察重复提交保持幂等；证据齐备后重提交待对账观察，读取已应用事件及逐币余额。线性永续通过 `Session::apply_original` 绑定冻结市场截点和 Broker 来源，经济会话处理净仓多空开平、只减仓、资金费与保证金释放。
 
+逐币现货限价回测用 [`SpotLimitPolicy`](src/trading/backtest/spot.rs) 固定买价、卖价和市场插件提供的静态规则。[`RunBinding::for_spot_limits`](src/session.rs) 绑定原生策略、输入、限价政策和场所。`OnlyAlphaRuntime::backtest_spot_limits` 接收 `SpotLimitBacktestRequest` 及市场准入回调，先核对策略执行摘要、日历、因子和实际场所，再装配统一事件循环。准入回调须原样保留规范委托。现场和检查点复演都按原估值时点核对方向、限价和规则。`SpotLimitBacktestTask` 负责推进、导出前缀和交付完成的会话与场所原件。
+
+策略读取同一估值时点的账户、持仓、在途委托与因子，返回维持或目标总数量。维持不发单。目标只扣除持仓及已接受或部分成交的同向剩余量，按差额方向发出 GTC 限价单。未知、待撤或剩余量缺失时阻断本拍，反向或超量也不补单。因子集为空、尚在预热或任一因子缺值时，`CALLBACK_FACTOR_UNAVAILABLE` 阻断增仓，减仓仍须通过正常准入。[`StrategyPort::propose`](src/trading.rs) 通过 `InstrumentProposal::Blocked` 将原因留在 `BarOutcome::decision_block`，继续处理后续回报，待下一次目标重新核量。原市价与永续端口沿用既有回调。
+
+在有效的静态规则下，差额的数量、步长或名义金额不合规时按 `SPOT_LIMIT_RULES` 阻断本拍。规则过期、绑定冲突或原件异常仍返回错误。[`SpotLimitBacktestTask::decisions`](src/trading/backtest/spot.rs) 在任务完成交接前按序提供 `SpotLimitDecision` 切片。每条记录保留实际回调的可见时间、输入身份、因子、账户、在途委托、原决定与理由、阻断原因和可选意图。已有持仓或在途量覆盖目标时仍保留目标。产生意图时可按 `decision_identity` 核对意图理由码。准入、成交与入账仍须核对会话及原场所。
+
 [`backtest_perpetual`](src/trading/backtest/perpetual.rs) 接受单标的、单资金簇、单结算币的有限线性净仓配置。调用方先从 Strategy 的可信原生注册表加载入口，用 `SingleInstrumentReplay` 冻结闭合 BAR，并用 `PerpetualBacktestRequest::input_fingerprint` 把 BAR 和纯时钟绑定到 Run。该入口在首个回调前核对策略修订、入口执行摘要、日历及因子，再调用 `backtest_with_ports` 装配统一交易循环和 [永续经济端口](src/trading/perpetual_owner.rs)。永续配置只经该核验入口装配。策略读取真实多空仓位和在途单，返回显式限价合约意图。只有闭合 BAR 推进撮合。资金费在同边界原价及相关成交完成经济应用后结算，再交付该拍策略；缺证期间拒绝新增风险并继续处理可证成交和撤单。任务使用相同冻结输入从头重放。
+
+[`backtest_perpetual_observed`](src/trading/backtest/perpetual.rs) 在同一执行路径中向观察者交付每次实际回调的因子、只读账户、在途委托和原始决定。观察者可以核对维持或下单的理由，不能修改意图。核对失败时任务停止。无回调的时钟或参考价格事件不产生策略决定。
+
+冷读现货限价结果时，[`RunBinding::for_frozen_spot_limits`](src/session.rs) 用冻结策略定义、原映像摘要、场所和限价政策恢复绑定，交由 `Session::restore_spot_prefix` 复核原检查点。永续作业使用 [`PerpetualBacktestRequest::verify_retained`](src/trading/backtest/perpetual.rs)，按冻结窗口、原始 BAR、执行配置、账户检查点和 Broker 原件核对留存的经济结果，返回权益点。该入口只适用于无额外纯时钟输入的窗口。绑定或经济事实不一致时返回错误。两种冷读都不加载策略回调，也不重新撮合。
 
 现金现货和有限永续按原闭合 BAR 的首次可见时间 `ts_init` 推进因子、策略和估值，样本及预热仍归属各自的经济区间。单标的输入要求首次可见时间严格递增，同刻或倒序交付拒绝。以闭合 OHLC 驱动的撮合只使用订单在该 BAR 开盘时已具备资格的区间，同一边界按既有收盘决策和下一开盘顺序处理。成交最早在该 BAR 首次可见时形成并交付。资金费资格读取原模拟 Broker 事实及其经济前缀，BAR 的经济结束时间和明确的经济时钟推进共同约束截点证明。终止释放回报只推进可见时钟。
 

@@ -1,0 +1,25 @@
+HTTP/1.1 200 Connection established
+
+HTTP/2 200 
+content-type: application/json;charset=UTF-8
+content-length: 253
+date: Sat, 26 Dec 2026 04:26:04 GMT
+x-xss-protection: 1; mode=block
+server: nginx
+vary: Accept-Encoding
+access-control-allow-origin: *
+access-control-allow-methods: GET, POST, PUT, DELETE, OPTIONS
+access-control-allow-credentials: true
+access-control-allow-headers: *,clienttype,Content-Type,lang,x-ui-request-trace,bnc-uuid
+content-security-policy: default-src 'self'
+cache-control: no-cache, no-store, must-revalidate
+expires: 0
+pragma: no-cache
+strict-transport-security: max-age=31536000; includeSubdomains
+x-content-type-options: nosniff
+x-frame-options: SAMEORIGIN
+x-cache: Miss from cloudfront
+via: 1.1 c12dc5a7470811b7785c781e3f388796.cloudfront.net (CloudFront)
+x-amz-cf-pop: SFO53-P6
+x-amz-cf-id: 2y-1_jq5nlE2SL4CiwTX6370n1WNZPHBlJFpS-5be-JF4zyrKHRrGg==
+

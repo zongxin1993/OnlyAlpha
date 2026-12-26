@@ -8,6 +8,16 @@
 
 最终持仓、Allocation、完整订单生命周期和交易／费用、Account和各Ledger时间线（含实际genesis）、诊断以及因果事实必须留存。不是只保存PnL。原close_curve的NAV／高水位／回撤／账户序号、已观察sample和同数量buy-and-hold比较由ResultPlan明确绑定；短样本不凭空年化，无成交时仍保留完整合法空集合和轴。
 
+### 分钟回测结果与持有基准
+
+[第五阶段分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)的 `statistics` 携带 `profile` 和独立 `benchmark` 摘要。永续按 USDT 金额给出净资金费 `funding`、期末占用 `margin`、峰值占用 `peak_margin` 与期末维持需求 `maintenance_required`。统计取自已核验的正式成员，按成交事实报告成交笔数，按最终分配簿扣除未平仓轮次后报告闭仓周期 `closed_cycles`、现金与权益、按币种费用。现货资金费和保证金不适用。永续的零资金费须有完整结算槽和截点仓位等证据，缺失估值、费用或保证金证据不得填零。
+
+`CLOSE_CURVE` 保留同数量持有基准，标为 `ANALYTICAL_ESTIMATE`。按首根样本柱开盘价假设买入冻结数量，按冻结费率计一次开仓费。现货扣除买入本金，以末柱收盘价估值。永续假设开多，期末权益为期初现金减开仓费、加已计资金费净额和按末根普通 MARK 计算的未实现损益。初始占用和逐次标记的维持保证金按冻结分段规则单列，不从现金扣除。基准不生成订单、成交或账本流水，期末不假设平仓。
+
+永续基准在 UTC 零点先截仓，再假设建仓，首槽保留零仓和零资金费。持有期间每槽只计一次，精确结算毫秒、费率和结算 MARK 须来自同一官方原行。以负净张数乘合约乘数、结算 MARK 和费率，逐槽按结算币精度 HALF_EVEN 舍入。保留截点、可见及模型入账时刻。此顺序只适用于分析基准，策略在截点同毫秒的成交仍须由[原 Broker 顺序](../crates/domain/src/funding.rs)证明。
+
+冷读按冻结窗口、首开、末次估值、费用政策和逐槽原件独立核对基准。末柱在次日零点闭合仍属本日，次日零点结算槽不计入本日。
+
 ## 完成候选和Authority
 
 经济内部transcript只能证明自身范围，不证明Dataset耗尽、信号／Broker／Event drain、子进程回收、权限或Product发布。只有真实执行owner完成实际输入、经济不变量、drain和ResultPlan成员后才能产生私有CompletedBacktest。Backend监督者正向回收原子进程后，才能组合私有CompletedJobCandidate。manifest、客户端hash／boolean／DTO均不可构造此权限。

@@ -61,6 +61,76 @@ fn execution_capabilities_require_matching_probes() {
             assert_eq!(execution_advertised(kind, &invalid), Err(Error::Corrupt));
         }
     };
+    use onlyalpha::runtime_generation::backtest_execution_advertised;
+    let cash_profile = "BTC_SPOT_MINUTE_BACKTEST_V1";
+    let linear_profile = "BTC_USDM_MINUTE_BACKTEST_V1";
+    let cash = json!({"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-spot-execution/1"});
+    let linear = json!({"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/1"});
+    let minute = |spot: bool| {
+        json!({
+            "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1"},
+            "profile":if spot {cash_profile}else{linear_profile},
+            "market":if spot {"BINANCE_SPOT"}else{"BINANCE_USDM"},
+            "execution_config_version":if spot {4}else{3},"account_checkpoint_version":5,
+            "bars":12,"trades":2,"fill_sequences":[2,12],
+            "fees":if spot {"0.00000000"}else{"0.12211000"},
+            "funding":if spot {"NOT_APPLICABLE"}else{"-0.01090040"},
+            "final_cash":if spot {"1000.02000000"}else{"999.88698960"},
+            "artifact_size":current["artifact_size"],"artifact_sha256":current["artifact_sha256"],
+            "altered_body_rejected":true,"altered_binding_rejected":true,
+            "content_sha256":"a".repeat(64),"rule_binding_sha256":"b".repeat(64),
+            "model_sha256":"c".repeat(64),"execution_market_sha256":"d".repeat(64),
+        })
+    };
+    let a = minute(true);
+    let b = minute(false);
+    let just_cash = descriptor(&[(&cash, &a)]);
+    assert_eq!(
+        backtest_execution_advertised(cash_profile, &both),
+        Ok(false)
+    );
+    assert_eq!(
+        backtest_execution_advertised(linear_profile, &both),
+        Ok(false)
+    );
+    assert_eq!(
+        backtest_execution_advertised(cash_profile, &just_cash),
+        Ok(true)
+    );
+    assert_eq!(
+        backtest_execution_advertised(linear_profile, &just_cash),
+        Ok(false)
+    );
+    assert_eq!(execution_advertised(Backtest, &just_cash), Ok(false));
+    let complete = descriptor(&[
+        (&research, &series),
+        (&backtest, &current),
+        (&cash, &a),
+        (&linear, &b),
+    ]);
+    assert_eq!(
+        backtest_execution_advertised(cash_profile, &complete),
+        Ok(true)
+    );
+    assert_eq!(
+        backtest_execution_advertised(linear_profile, &complete),
+        Ok(true)
+    );
+    reject(descriptor(&[(&cash, &b)]));
+    reject(descriptor(&[(&linear, &a)]));
+    reject(descriptor(&[(&linear, &b), (&cash, &a)]));
+    reject(descriptor(&[(&cash, &a), (&cash, &a)]));
+    for (key, value) in [
+        ("funding", json!("0.00000000")),
+        ("execution_market_sha256", json!("x")),
+        ("model_sha256", Value::Null),
+        ("rule_binding_sha256", json!("")),
+        ("artifact_sha256", old["artifact_sha256"].clone()),
+    ] {
+        let mut altered = b.clone();
+        altered[key] = value;
+        reject(descriptor(&[(&linear, &altered)]));
+    }
     reject(descriptor(&[(&historical, &old)]));
     reject(descriptor(&[(&research, &series), (&historical, &old)]));
     reject(descriptor(&[(&historical, &current)]));

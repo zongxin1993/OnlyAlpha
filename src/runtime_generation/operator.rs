@@ -27,12 +27,24 @@ pub enum GenerationOperatorCommand<'a> {
     ExtendStrategyResearch,
     ExtendManualBacktest,
     Install,
-    IssueBacktestRelease { generation: &'a str },
-    SetBacktestSource {
-        operation: &'a str, subject: &'a str, integration: &'a str, revision: &'a str, selection: [&'a str; 3], authorized: bool,
+    IssueBacktestRelease {
+        generation: &'a str,
+        profile: Option<&'a str>,
     },
-    ObserveBacktestSource { operation: &'a str },
-    ObserveBacktestRelease { fingerprint: &'a str },
+    SetBacktestSource {
+        operation: &'a str,
+        subject: &'a str,
+        integration: &'a str,
+        revision: &'a str,
+        selection: [&'a str; 3],
+        authorized: bool,
+    },
+    ObserveBacktestSource {
+        operation: &'a str,
+    },
+    ObserveBacktestRelease {
+        fingerprint: &'a str,
+    },
     Activate {
         command: &'a str,
         generation: &'a str,
@@ -84,8 +96,8 @@ pub fn run_generation_operator(command: GenerationOperatorCommand<'_>) -> Result
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        if let GenerationOperatorCommand::IssueBacktestRelease { generation } = command {
-            return super::deployment::issue(&root, generation).await;
+        if let GenerationOperatorCommand::IssueBacktestRelease { generation, profile } = command {
+            return super::deployment::issue(&root, generation, profile).await;
         }
         if let GenerationOperatorCommand::SetBacktestSource { operation, subject, integration, revision, selection, authorized } = command {
             return super::deployment::set_source(operation, subject, integration, revision, selection, authorized).await;

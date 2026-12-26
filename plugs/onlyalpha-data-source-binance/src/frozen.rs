@@ -2,6 +2,7 @@
 use crate::{
     spot_archive::{OfficialSpotDayPins, SpotMinuteArchive},
     spot_normalize,
+    usdm_archive::{ContractPages, OfficialUsdmDayPins, UsdmArchiveKind, UsdmMinuteArchive},
 };
 use onlyalpha_domain::{
     base::OnlyDomainModel, instrument::OnlyInstrument, market::OnlyBar, time::OnlyTimestamp,
@@ -12,6 +13,10 @@ use onlyalpha_wasm_guest::frozen::{
 };
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+#[path = "tests/frozen_usdm_tests.rs"]
+mod usdm_tests;
+
 pub enum Reader {
     Archive {
         archive: SpotMinuteArchive,
@@ -19,12 +24,104 @@ pub enum Reader {
         start_ms: i64,
     },
     Http(Vec<OnlyBar>),
+    Contract {
+        archive: ContractPages,
+        instrument: OnlyInstrument,
+    },
 }
+const CONTRACT_VERSION: &str = "BINANCE_USDM_BTCUSDT_KLINE_1M_CSV@1";
+const CONTRACT_SOURCE: &str = "BINANCE_USDM_BTCUSDT_KLINE_1M_PUBLIC_ARCHIVE";
+const CONTRACT_NORMALIZER: &str = "binance.usdm.contract.minute.archive";
+
+fn contract_source() -> String {
+    crate::reference_capture::original_sha256(CONTRACT_SOURCE.as_bytes())
+}
+
+impl Reader {
+    fn contract_day(
+        c: &Value,
+        request: &Request,
+        objects: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(Self, Value)> {
+        let profile = Self::profile(c)?;
+        let day = c["day_start_ms"].as_i64().ok_or("UTC day missing")?;
+        if request.instrument != "BTCUSDT-PERP.BINANCE"
+            || request.minutes != 1
+            || request.start_ms != day
+            || Some(request.end_ms) != day.checked_add(crate::official_day::DAY_MS)
+        {
+            return Err("expected a full UTC day of BTCUSDT perpetual trade bars".into());
+        }
+        let get = |role: &str| objects.get(role).ok_or("missing USD-M original");
+        let record =
+            parse_record(get("instrument")?, 64 * 1024).map_err(|_| "invalid instrument")?;
+        let instrument = OnlyInstrument::from_record(&record).map_err(|_| "invalid instrument")?;
+        UsdmMinuteArchive::validate_instrument(&instrument).map_err(|e| e.to_string())?;
+        let pins = OfficialUsdmDayPins {
+            zip_uri: field(c, "zip_uri")?,
+            archive_sha256: field(&c["objects"], "archive")?,
+            checksum_sha256: field(&c["objects"], "checksum")?,
+            member_sha256: field(c, "member_sha256")?,
+        };
+        let archive = ContractPages::open(get("archive")?, get("checksum")?, &pins, day)
+            .map_err(|e| e.to_string())?;
+        let mut provenance = profile["frozen_scope"].clone();
+        provenance.as_object_mut().ok_or("invalid USD-M scope")?.extend(
+            json!({"provider":"BINANCE","venue":"BINANCE","normalizer_id":CONTRACT_NORMALIZER,
+                "normalizer_version":"1","codec":"BINANCE_OFFICIAL_DAILY_ZIP",
+                "provider_schema":CONTRACT_VERSION,"provider_event_type":"OFFICIAL_DAILY_KLINE_ARCHIVE",
+                "stream":format!("{}:1m:archive",request.instrument),
+                "clock":"UTC_MILLISECOND_INCLUSIVE_CLOSE_TO_EXCLUSIVE_MINUTE_END",
+                "objects":c["objects"],"member_sha256":pins.member_sha256,"zip_uri":pins.zip_uri})
+                .as_object().ok_or("invalid USD-M provenance")?.clone()
+        );
+        Ok((
+            Self::Contract {
+                archive,
+                instrument,
+            },
+            provenance,
+        ))
+    }
+}
+
 impl FrozenReader for Reader {
     const PLUGIN: &'static str = "onlyalpha-data-source-binance";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     fn profile(c: &Value) -> Result<Value> {
         let manifest = pins(c)?;
+        if c["schema_version"] == 3 {
+            if !exact(
+                c,
+                &[
+                    "schema_version",
+                    "objects",
+                    "environment",
+                    "timeout_ns",
+                    "day_start_ms",
+                    "member_sha256",
+                    "zip_uri",
+                ],
+            ) || c["environment"] != "GLOBAL"
+                || c["timeout_ns"].as_u64().is_none_or(|v| v == 0)
+                || !valid_sha(field(c, "member_sha256")?)
+                || !exact(&c["objects"], &["archive", "checksum", "instrument"])
+            {
+                return Err("invalid USD-M contract archive configuration".into());
+            }
+            let day = c["day_start_ms"].as_i64().ok_or("UTC day missing")?;
+            UsdmArchiveKind::Contract
+                .validate_uri(day, field(c, "zip_uri")?)
+                .map_err(|e| e.to_string())?;
+            return Ok(
+                json!({"plugin_id":Self::PLUGIN,"version":Self::VERSION,"provider":"binance","venue":"BINANCE",
+                "market":"USDM","environment":"GLOBAL","source_id":"binance.usdm.contract.archive",
+                "normalizer":CONTRACT_NORMALIZER,"historical_trade_minutes":[1],
+                "frozen_scope":{"source_id":contract_source(),"data_version":CONTRACT_VERSION,
+                    "market":"USDM","source_definition":"BINANCE_USDM_1M_LAST_RAW","primary_object_role":"archive",
+                    "calendar_fingerprint":digest(&json!(["UTC_24X7_UNINTERRUPTED_MINUTE_GRID",1]))?}}),
+            );
+        }
         if c["schema_version"] == 2 {
             if !exact(
                 c,
@@ -83,6 +180,9 @@ impl FrozenReader for Reader {
         q: &Request,
         mut originals: BTreeMap<String, Vec<u8>>,
     ) -> Result<(Self, Value)> {
+        if c["schema_version"] == 3 {
+            return Self::contract_day(c, q, &originals);
+        }
         let exchange = originals
             .remove("exchange_info")
             .ok_or("exchangeInfo missing")?;
@@ -175,6 +275,20 @@ impl FrozenReader for Reader {
                 "BINANCE_SPOT_REST_KLINES_MS@1",
                 "BINANCE_CLOSED_REST_BAR_V1",
             ),
+            Self::Contract {
+                archive,
+                instrument,
+            } => {
+                let bars = archive
+                    .bars(instrument, offset, count)
+                    .map_err(|e| e.to_string())?;
+                (
+                    bars,
+                    contract_source(),
+                    CONTRACT_VERSION,
+                    "BINANCE_USDM_OFFICIAL_CLOSED_MINUTE_BAR_V1",
+                )
+            }
             Self::Archive {
                 start_ms,
                 archive,
