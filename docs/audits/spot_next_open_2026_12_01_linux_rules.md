@@ -135,7 +135,7 @@ BTCUSDT 允许现货市价单。报价步长 0.01，数量步长 0.00001，市�
 | 1440 | 523 | 1276390 | `30fc6f2a4cb788f0789180512bfeb23153a98698eae1ddff6584bec1f30aeaad` | `5afc9e97115b5b62fc7aed0c2f725f0086393da0617da8debf00d54f3650d5f1` |
 | 12 | 3 | 9931 | `b988635b1354ce24238b3f0e4e46daa08b826979d016699a985bbc3ebc392b9e` | `4cefe6db1a47f623c1ed8c0ebb2363928e1671acb8259450d4efa36731c0b5b3` |
 
-六柱在第 4、6 根成交，手续费 0.00200000 USDT，期末空仓，余额 9999.99760000 USDT。整日 523 笔，累计费用 316.77644797 USDT，期末现金 9022.17268635 USDT，持有 0.01 BTC，期末权益 9619.13588635 USDT。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)复算结果为 89,878 字节，SHA-256 仍为 `d77c01ec365a0be3e0c37ce879e13d68cbaa847b015ec4c376fda5b2981b4f3e`。按[数量公式](spot_next_open_2026_12_01_recertification.md#样本数量与执行事实)另核十组整日样本，成交、资金不足次数、现金、费用和权益均符合[基准](../../examples/backtest/benches/spot_day.rs)原断言。
+六柱在第 4、6 根成交，手续费 0.00200000 USDT，期末空仓，余额 9999.99760000 USDT。整日 523 笔，累计费用 316.77644797 USDT，期末现金 9022.17268635 USDT，持有 0.01 BTC，期末权益 9619.13588635 USDT。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)复算结果为 89,878 字节，SHA-256 仍为 `d77c01ec365a0be3e0c37ce879e13d68cbaa847b015ec4c376fda5b2981b4f3e`。按[数量公式](spot_next_open_2026_12_01_recertification.md#样本数量与执行事实)另核十组整日样本，成交、资金不足次数、现金、费用和权益均符合[基准](../../plugs/onlyalpha-data-source-binance/benches/spot_day.rs)原断言。
 
 两个[单点反例](spot_next_open_2026_12_01_recertification.md#独立摘要与单点反例)分别从未改动的整日轨迹开始。第 262 笔成交费用末位加一得到 `631111c6c4f2146b53e2d9c90c30e213c22e4f088e95e6000434790de3edf954`。仅将账户点 1006 的估值权益末位加一得到 `15ee461d35c548ae92c39cd0f689a08c5778322fb8c71a5612d0e7ec6a8f14a4`，同值收盘点保持原样。
 
@@ -179,7 +179,7 @@ BTCUSDT 允许现货市价单。报价步长 0.01，数量步长 0.00001，市�
 
 ## Linux 实际回放
 
-`r12-linux-golden` 保存了只读源码、输入和可执行文件的核对命令、输出与退出码。冻结源码摘要为 `c5f765817979aa5b48233574b9de10b36226661c1fb3344a0ce0f72c961b9b61`，`spot_day` 可执行文件摘要为 `40623d7232148733878c902cedc35f06d792683dc19d597b1f613fb2231200ec`。构建耗时约 496 秒，按 Cargo 输出定位同一程序后分窗执行。各窗均由 [Runtime 重新装配并独立复演](../../examples/backtest/benches/spot_day.rs)，按[逐根核对入口](../../examples/backtest/benches/spot_day/mod.rs)核实交易、账户和权益，对账为 MATCHED，拒绝集合为空，现金、手续费与期末权益逐项符合上表。第一窗第 135 根收盘时共 48 笔，第 136 根开盘买入构成第 49 笔。
+`r12-linux-golden` 保存了只读源码、输入和可执行文件的核对命令、输出与退出码。冻结源码摘要为 `c5f765817979aa5b48233574b9de10b36226661c1fb3344a0ce0f72c961b9b61`，`spot_day` 可执行文件摘要为 `40623d7232148733878c902cedc35f06d792683dc19d597b1f613fb2231200ec`。构建耗时约 496 秒，按 Cargo 输出定位同一程序后分窗执行。各窗均由 [Runtime 重新装配并独立复演](../../plugs/onlyalpha-data-source-binance/benches/spot_day.rs)，按[逐根核对入口](../../plugs/onlyalpha-data-source-binance/benches/spot_day/mod.rs)核实交易、账户和权益，对账为 MATCHED，拒绝集合为空，现金、手续费与期末权益逐项符合上表。第一窗第 135 根收盘时共 48 笔，第 136 根开盘买入构成第 49 笔。
 
 | 根数 | 成交笔数 | 完成正文（字节） | 运行总耗时（秒） |
 | ---: | ---: | ---: | ---: |
@@ -257,14 +257,14 @@ BTCUSDT 允许现货市价单。报价步长 0.01，数量步长 0.00001，市�
 以下字节数按紧凑 UTF-8 JSON 计，值的引号和对象内标点均已包括。`r12-g16-identity-widths` 复算固定规则指纹、全部开盘价范围、对象键和各值的最大宽度。只覆盖这批官方日、同一规则和手工双均线策略。
 
 - [手工准备](../../src/admission/backtest/preparation.rs)把行情修订摘要作为 `data_version`。经[准入校验](../../src/admission/backtest.rs)后该值为 64 个小写十六进制字符。[基准使用的归档版本](../../plugs/onlyalpha-data-source-binance/src/spot_archive.rs)为 35 字节的 `BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@2`。同一行数和序号下，每次直接写入该字段增加 29 字节。行数、序号均至多四位时，[Source 和开盘投影](../../crates/runtime/src/trading/backtest/inputs.rs)在正式路径分别至多 366 和 559 字节，基准路径分别至多 337 和 530 字节。
-- [Worker 重开](../../src/worker/spot.rs)核对 36 字节 UUID，[装配](../../src/worker/spot/calculation.rs)将其传入 [Scope](../../crates/broker/src/model.rs)。[基准](../../examples/backtest/benches/spot_day.rs)使用 14 字节的 `spot-day-bench`。两个 Scope 的长度分别为 228、206 字节。只计直接出现的值，二者经过哈希后同为 64 字节。不能把 22 和 29 各加一次就当作整份正文的差额。
+- [Worker 重开](../../src/worker/spot.rs)核对 36 字节 UUID，[装配](../../src/worker/spot/calculation.rs)将其传入 [Scope](../../crates/broker/src/model.rs)。[基准](../../plugs/onlyalpha-data-source-binance/benches/spot_day.rs)使用 14 字节的 `spot-day-bench`。两个 Scope 的长度分别为 228、206 字节。只计直接出现的值，二者经过哈希后同为 64 字节。不能把 22 和 29 各加一次就当作整份正文的差额。
 - [策略定义](../../crates/strategy/src/definition.rs)按[规范十进制](../../crates/strategy/src/callback.rs)限制有效数字和整数展开位数，规范化后最多 28 位有效数字、12 位小数。[标的步长](../../plugs/onlyalpha-market-crypto/src/instrument.rs)及[数量构造](../../crates/domain/src/value.rs)进一步要求目标不超过五位小数，超精度直接失败。正目标小于 10²⁸，按五位小数表示最多 34 字节。原始开盘价为五位整数、至多两位小数，乘冻结系数后小于 10⁵，至多六位小数。由[价量乘积](../../crates/wasm-host/src/spot_market/fee.rs)得到的普通十进制原文最多 33 位整数、一个小数点、11 位小数。该上界允许各项同时取最大宽度，不要求这种组合可以成交。
 - [收盘信号](../../crates/runtime/src/trading/backtest/callback.rs)按较长的 SELL、四位序号、19 位时标和上述数量计，最多 429 字节。包含未执行末信号的 END 正文最多 576 字节。单独的 `NO_PENDING` 正文为 23 字节。
 - [规则快照](../../crates/wasm-host/src/spot_market.rs)为 5,410 字节。[市场规则拒绝](../../plugs/onlyalpha-market-crypto/src/spot.rs)按最长原因 `MARKET_LOT_SIZE` 逐处计入，规则判定最多 5,841 字节，含该判定的 admission 最多 5,926 字节。再计信号、开盘投影、执行价、状态、原因和对象标点，单条此类 OPEN 正文最多 7,091 字节。若每次意图都被市场规则拒绝，初始空仓始终不变，只有看多时有意图。三组最多分别为 702、707、703 次，按 `7091 × 次数 + 23 × (1440 − 次数)` 得全部 OPEN 正文分别至多 4,994,856、5,030,196、5,001,924 字节。资金不足及其他风控拒绝发生在市场规则接受后，保留完整费用和预留依据，不能套用这个长度。
 
 ### 完成正文中重复身份的实测开销
 
-`r13-g16-raw` 和 `r13-g16-flat` 使用同一份 Linux [spot_day](../../examples/backtest/benches/spot_day.rs) 基准程序，SHA-256 为 `40623d7232148733878c902cedc35f06d792683dc19d597b1f613fb2231200ec`。四份正文均经独立复演。前三份再按 `r13-g16-copy-counts` 解析、逐字节重新编码并核对原始长度，统计直接写入的两个身份。最后一列仅按相同行数、排列和内容，将每次 Scope 内身份加 22 字节、每次行情版本加 29 字节。
+`r13-g16-raw` 和 `r13-g16-flat` 使用同一份 Linux [spot_day](../../plugs/onlyalpha-data-source-binance/benches/spot_day.rs) 基准程序，SHA-256 为 `40623d7232148733878c902cedc35f06d792683dc19d597b1f613fb2231200ec`。四份正文均经独立复演。前三份再按 `r13-g16-copy-counts` 解析、逐字节重新编码并核对原始长度，统计直接写入的两个身份。最后一列仅按相同行数、排列和内容，将每次 Scope 内身份加 22 字节、每次行情版本加 29 字节。
 
 | 分钟数 | 目标 BTC | 成交 | 资金不足 | 实测字节 | 运行身份次数 | 行情版本次数 | 仅调整身份宽度的估算字节 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

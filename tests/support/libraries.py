@@ -846,14 +846,14 @@ def workspace_libraries(metadata, root: Path, *, linux=False, linux_target="/tmp
                 code = source_path(target["src_path"])
                 if not code.is_file() or not code.is_relative_to(manifest.parent):
                     raise ValueError("容器内构建目标不属于对应包")
-            if manifest.parent == root / "examples/backtest" or manifest.parent == root:
+            if manifest.parent == root:
                 continue
             library = test_library(package)
             if (library["name"] != name.replace("-", "_")
                     or source_path(library["src_path"]) != manifest.parent / "src/lib.rs"):
                 raise ValueError("库测试目标名或源码入口不属于登记的工程库")
         # 从只读源码独立反查，防止 packages 和 workspace_members 同时漏掉一个库。
-        for base in (root / "crates", root / "plugs", root / "examples/backtest"):
+        for base in (root / "crates", root / "plugs", root / "examples"):
             for manifest in base.rglob("Cargo.toml"):
                 if manifest.parent not in directories:
                     raise ValueError(f"容器工作区遗漏了源码清单 {manifest.relative_to(root)}")

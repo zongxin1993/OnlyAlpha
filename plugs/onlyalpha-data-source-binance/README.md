@@ -58,11 +58,11 @@ Spot 正式 Bar 流在单一操作中串行读取行情、确认原件并交付 
 
 ## 使用与验证
 
-离线回测可使用 2024 年 1 月官方 BTCUSDT Spot 1m 归档。将 ZIP 保存在仓库外，用 `shasum -a 256` 对照清单校验 ZIP，解压后以清单的 `content_sha256`、`minimum_timestamp_ms` 和 `record_count` 调用 `SpotMinuteArchive::open`。以毫秒传入 `bars` 的窗口边界，窗口范围应包含策略所需的预热记录。[官方 ZIP](https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2024-01.zip)、[归档清单](../../test-data/binance/public_archive_certification/source-manifest.json)
+离线回测可使用 2024 年 1 月官方 BTCUSDT Spot 1m 归档。从[仓内冻结原件](../../test-data/crypto-backtest/replay/spot/)读取 ZIP 和校验文件，核对 ZIP 摘要与唯一 CSV 成员。解压后以清单的 `content_sha256`、`minimum_timestamp_ms` 和 `record_count` 调用 `SpotMinuteArchive::open`。以毫秒传入 `bars` 的窗口边界，窗口范围应包含策略所需的预热记录。[官方 ZIP](https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1m/BTCUSDT-1m-2024-01.zip)、[归档清单](../../test-data/binance/public_archive_certification/source-manifest.json)
 
-回测装配需要单标的 exchangeInfo 原始响应、实际采集 UTC 时刻和预期的 Crypto 组件摘要。它先验证归档和组件，再将原始规则交给市场组件。[回测示例](../../examples/backtest/README.md)
+[现货月档回放](tests/support/archive_spot.rs)核对官方归档、单标的 exchangeInfo 原始响应和 Crypto 组件摘要，按冻结的采集时标将规则交给市场组件。用 `python3 scripts/issue_tests.py --area archive-replay` 验证月档、永续日档、受控 TLS 原页及周动量作者文件装配。原件与工件准备见[归档回放与现货基准](tests/archive_replay.md)。
 
-币安官方原件驱动的资金费受控回放与整日历史资格均通过 `python3 scripts/issue_tests.py --area backtest-input --linux` 验证，各自报告证据与结果。归档准备方式及失败条件见[测试规范](../../docs/testing.md#功能测试与专项验证)。
+币安官方原件驱动的资金费受控回放与整日离线分钟模型通过 `python3 scripts/issue_tests.py --area backtest-input --linux` 验证。交易所历史规则和行情首次可见性另行取证。归档准备方式及失败条件见[测试规范](../../docs/testing.md#功能测试与专项验证)。
 
 [USD-M 组装测试](tests/usdm_assembled_runtime.rs) 使用原生 Crypto 规则、Virtual Broker 场所调度与内存 Runtime 会话。测试的开发依赖包括 onlyalpha-broker、onlyalpha-broker-virtual、onlyalpha-runtime。Virtual Broker 按自身报价资金容量决定接单与排程；资金 100000 时原订单条件成立，资金 20 时场所会因 120 名义拒单。Runtime 独立验证初始保证金 12，依据真实终态释放原预留。永续权益与 Funding 由 Runtime 会话按真实经济输入解算。
 

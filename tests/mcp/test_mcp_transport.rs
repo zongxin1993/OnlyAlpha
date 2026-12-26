@@ -48,6 +48,9 @@ async fn negotiates_and_filters_the_actual_catalog() {
     };
     names.sort();
     assert_eq!(keys(&catalog), names);
+    let statistics = catalog.iter().find(|t| t.name == "statistics").unwrap();
+    let description = statistics.description.as_deref().unwrap();
+    assert!(description.contains("现货") && description.contains("线性永续"));
     assert_eq!(
         read.result("admit_research", &json!({}), true).await["code"],
         "DENIED"

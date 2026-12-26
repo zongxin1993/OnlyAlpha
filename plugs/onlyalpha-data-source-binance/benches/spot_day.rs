@@ -1,7 +1,7 @@
 //! 冻结的 BTCUSDT 分钟线。只装配公开入口，不接入队列或授予执行权。
 #[path = "spot_day/mod.rs"]
 mod golden;
-#[path = "../../strategy/moving_average_strategy.rs"]
+#[path = "../../../examples/strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
 #[path = "spot_day/timing.rs"]
 mod timing;

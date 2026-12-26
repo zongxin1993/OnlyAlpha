@@ -18,6 +18,7 @@
 *.hdf5      binary
 
 # 官方日包、校验文件、CSV 及接口响应按原始字节核验。
+test-data/crypto-backtest/replay/** -text
 test-data/crypto-backtest/binance-2026-12-01/** -text
 test-data/crypto-backtest/binance-2026-12-01/**/*.headers binary
 test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json -text

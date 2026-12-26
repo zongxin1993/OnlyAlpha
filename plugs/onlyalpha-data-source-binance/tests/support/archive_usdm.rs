@@ -1,4 +1,5 @@
 //! 通过公开原生策略入口回放冻结的 USD-M 离线样本。
+use super::ReplayRunner;
 use onlyalpha_broker::Scope;
 use onlyalpha_broker_virtual::VirtualBroker;
 use onlyalpha_data_source_binance::{
@@ -31,8 +32,8 @@ use onlyalpha_runtime::{
 };
 use onlyalpha_strategy::{
     callback::{
-        InstrumentContext, InstrumentDecision, InstrumentStrategy, NativeInstrumentEntry,
-        NativeInstrumentRegistry, StrategyParameter, StrategyResult, StrategySchedule,
+        InstrumentContext, InstrumentDecision, InstrumentStrategy, StrategyParameter,
+        StrategyResult, StrategySchedule,
     },
     definition::{FactorBinding, StrategyDefinition},
 };
@@ -50,8 +51,8 @@ use onlyalpha_wasm_host::{
 use serde_json::{Value, json};
 use std::{error::Error, fs, path::Path};
 
-#[path = "../usdm_archive_replay.rs"]
-mod archive;
+#[path = "archive_usdm_day.rs"]
+pub(super) mod archive;
 
 const DATA_VERSION: &str = "fixture-v2";
 const FUNDING_BOUNDARY: u64 = 1_788_249_600_000_000_000;
@@ -71,17 +72,12 @@ struct ReplaySample<'a> {
     strategy_entry: &'static str,
 }
 
-struct ReplayRunner {
-    kernel: String,
-    registry: &'static NativeInstrumentRegistry,
-}
-
 fn replay(source: Source, bars: Vec<OnlyBar>) -> Result<SingleInstrumentReplay, Box<dyn Error>> {
     let start = OnlyTimestamp::from_datetime(*bars.first().ok_or("empty capture")?.bar_start());
     Ok(SingleInstrumentReplay::new(source, bars, &start)?)
 }
 
-struct LongRoundTrip;
+pub(super) struct LongRoundTrip;
 
 impl InstrumentStrategy for LongRoundTrip {
     const ENTRY_POINT: &'static str = "binance_usdm_round_trip";
@@ -127,7 +123,7 @@ impl InstrumentStrategy for LongRoundTrip {
             "0.002".parse()?,
             limit.parse()?,
             OnlyTimeInForce::Gtc,
-            "finite USD-M example",
+            "有限永续归档回放",
         )?)
     }
 }
@@ -272,27 +268,10 @@ fn read_reference_rows(
     Ok(rows)
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    static STRATEGIES: [NativeInstrumentEntry; 2] = [
-        NativeInstrumentEntry::of::<LongRoundTrip>(),
-        NativeInstrumentEntry::of::<archive::ArchiveRoundTrip>(),
-    ];
-    let kernel = sha256_hex(&fs::read(std::env::current_exe()?)?);
-    let registry = NativeInstrumentRegistry::install(&kernel, &STRATEGIES)?;
-    let runner = ReplayRunner { kernel, registry };
-    let mut arguments = std::env::args_os().skip(1);
-    match (arguments.next(), arguments.next(), arguments.next()) {
-        (None, None, None) => {}
-        (Some(option), Some(directory), None) if option == "--archive-dir" => {
-            let result = archive::run_repeatable(Path::new(&directory), &runner)?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
-            return Ok(());
-        }
-        _ => {
-            return Err("usage: usdm_perpetual [--archive-dir <directory>]".into());
-        }
-    }
-    let session = run_sample(controlled_sample(&instrument()?)?, &runner)?;
+pub(super) fn check_history(runner: &ReplayRunner) -> Result<(), Box<dyn Error>> {
+    let instrument = instrument()?;
+    let replay = || run_sample(controlled_sample(&instrument)?, runner);
+    let session = replay()?;
     let result = session.economic_result();
     let account = &result["final_account"];
     let count = |op| {
@@ -302,16 +281,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             .filter(|fact| fact.input()["op"] == op)
             .count()
     };
-    if count("FILL") != 2
-        || count("FUNDING") != 1
-        || account["cash"] != "101.86700000"
-        || account["fees"] != "0.12100000"
-        || account["released_margin"] != "12.00000000"
-        || !flat_at_end(result)
-    {
-        return Err("USD-M sample did not match the expected trade and account result".into());
-    }
-    println!("{}", serde_json::to_string_pretty(account)?);
+    assert_eq!(count("FILL"), 2);
+    assert_eq!(count("FUNDING"), 1);
+    assert_eq!(account["cash"], "101.86700000");
+    assert_eq!(account["fees"], "0.12100000");
+    assert_eq!(account["released_margin"], "12.00000000");
+    assert!(flat_at_end(result));
+    let repeated = replay()?;
+    assert_eq!(
+        session.binding().fingerprint(),
+        repeated.binding().fingerprint()
+    );
+    assert_eq!(result, repeated.economic_result());
+    assert_eq!(session.account_checkpoint(), repeated.account_checkpoint());
     Ok(())
 }
 
@@ -374,7 +356,7 @@ fn controlled_sample(instrument: &OnlyInstrument) -> Result<ReplaySample<'static
         bars.len() as u64,
     )?;
     let directory =
-        std::env::temp_dir().join(format!("onlyalpha-usdm-example-{}", std::process::id()));
+        std::env::temp_dir().join(format!("onlyalpha-usdm-tls-replay-{}", std::process::id()));
     fs::create_dir(&directory)?;
     let references = read_reference_rows(&directory, instrument);
     let cleanup = fs::remove_dir_all(&directory);
@@ -529,6 +511,7 @@ fn flat_at_end(result: &Value) -> bool {
     let positions = &result["final_positions"];
     account["occupied_margin"] == "0.00000000"
         && account["reserved_margin"] == "0.00000000"
+        && account["maintenance_required"] == "0.00000000"
         && positions.as_array().map(Vec::len) == Some(1)
         && positions[0]["instrument"] == "BTCUSDT-PERP.BINANCE"
         && positions[0]["snapshot"]["quantity"] == "0"

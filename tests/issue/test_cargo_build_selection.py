@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from .offline import reject, run_backtest_example
+from .offline import archive_cases, archive_inputs, reject, run_archive_replay
 from support import _backend_checks as checks
 
 from support._backend_checks import (
@@ -17,47 +17,38 @@ from support._backend_checks import (
 
 
 def check_cargo_build_selection():
-    from .offline import replay_artifacts, replay_cases
-
-    replay = "archive_and_current_market_component_replay_through_the_cli"
-    replay_cases({replay}, set())
-    reject("缺少", replay_cases, {"other"}, set())
-    reject("忽略", replay_cases, {replay}, {replay})
-    package = Path("/source/examples/backtest")
-    debug = Path("/out/debug")
-    test = dict(package_id="example", manifest_path=str(package / "Cargo.toml"), profile=dict(test=True),
-                target=dict(kind=["test"], name="wasm_replay", src_path=str(package / "tests/wasm_replay.rs")),
-                executable=str(debug / "deps/wasm_replay-abcd"))
-    binary = dict(test, profile=dict(test=False), executable=str(debug / "onlyalpha-backtest-example"),
-                  target=dict(kind=["bin"], name="onlyalpha-backtest-example", src_path=str(package / "src/main.rs")))
-    replay_artifacts([test, binary], package, debug)
-    for records in ([test], [binary], [test, dict(binary, package_id="other")],
-                    [test, dict(binary, executable="/tmp/other")], [test, binary, binary]):
-        reject("回测示例", replay_artifacts, records, package, debug)
+    cases = {"spot_monthly_archive_and_market_component_replay", "usdm_recorded_tls_history_replay",
+             "usdm_official_archive_replay", "weekly_momentum_author_loads_through_registry"}
+    archive_cases(cases, set())
+    reject("缺少", archive_cases, cases - {"usdm_official_archive_replay"}, set())
+    reject("忽略", archive_cases, cases, {"usdm_recorded_tls_history_replay"})
+    reject("未归类", archive_cases, cases | {"extra"}, set())
     with TemporaryDirectory() as empty, patch.dict(os.environ, {}, clear=True):
-        # 即使环境变量为空，直接继承额外的文件描述符也必须在读取配置前拒绝。
         with open(os.devnull, "rb") as extra:
             os.set_inheritable(extra.fileno(), True)
-            reject("额外继承描述符", run_backtest_example)
-        reject("ONLYALPHA_BACKTEST_INPUT_DIR", run_backtest_example)
-        os.environ.update(ONLYALPHA_BACKTEST_INPUT_DIR=empty, ONLYALPHA_WASM_CORE_DIR=empty,
-                          ONLYALPHA_BACKTEST_RULES_SHA256="0" * 64, ONLYALPHA_BACKTEST_MARKET_SHA256="bad")
-        reject("ONLYALPHA_BACKTEST_MARKET_SHA256", run_backtest_example)
-        os.environ["ONLYALPHA_BACKTEST_MARKET_SHA256"] = "1" * 64
-        reject("回测示例缺少", run_backtest_example)
-        os.environ["ONLYALPHA_POSTGRES_DSN"] = "forbidden"
-        reject("未登记输入", run_backtest_example)
+            reject("额外继承描述符", run_archive_replay)
+        reject("ONLYALPHA_WASM_CORE_DIR", run_archive_replay)
+        stage = Path(empty).resolve()
+        os.environ["ONLYALPHA_WASM_CORE_DIR"] = str(stage)
+        reject("测试目标缺失", run_archive_replay)
+        (stage / "onlyalpha_market_crypto_component.wasm").write_bytes(b"wrong")
+        reject("摘要已改变", run_archive_replay)
+        for key in ("ONLYALPHA_POSTGRES_DSN", "ONLYALPHA_BACKTEST_INPUT_DIR"):
+            with patch.dict(os.environ, {key: "forbidden"}):
+                reject("未登记输入", run_archive_replay)
+        check_archive_rejection(stage)
 
     expected = {
         "build": ("cargo", "build", "--locked", "-p", "onlyalpha", "--bin", "OnlyAlpha"),
         "metadata": ("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"),
-        "example": ("cargo", "check", "--locked", "-p", "onlyalpha-backtest-example", "--bins"),
+        "bench": ("cargo", "check", "--locked", "-p", "onlyalpha-data-source-binance", "--bench", "spot_day"),
     }
     if set(LINUX_CHECKS) != set(expected) or any(linux_build_request(k) != v for k, v in expected.items()):
         raise ValueError("构建选择与实际用途不符")
     reject("例号", check_cargo_case, expected["build"], 7)
     reject("用途", check_cargo_case, expected["metadata"], 1)
-    reject("用途", check_cargo_case, expected["example"], 2)
+    reject("用途", check_cargo_case, expected["bench"], 2)
+    reject("用途", linux_build_request, "example")
     check_cargo_case(CARGO_REFERENCE, 7)
     reject("用途", linux_build_request, "unknown")
     reject("输入", linux_worker_inputs, {"unknown"})
@@ -86,3 +77,27 @@ def check_cargo_build_selection():
         reject("元数据不符", checks.LinuxBuild.libraries, build, report=True)
         if output.buffer.getvalue() != raw:
             raise ValueError("复核失败仍报告了元数据")
+
+
+def check_archive_rejection(stage):
+    import json
+    import shutil
+
+    data = Path("test-data")
+    month = data / "binance/public_archive_certification/source-manifest.json"
+    base = data / "crypto-backtest"
+    spot = base / "replay/spot"
+    for path in (month, base / "usdm-official-archive.json", spot / "official-zip.body",
+                 spot / "official-checksum.body"):
+        (stage / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(checks.ROOT / path, stage / path)
+    # 保留官方归档，仅替换独立期望，必须在处理下一个市场前识别 CSV 不一致。
+    manifest = json.loads((stage / month).read_bytes())
+    source, = [row for row in manifest["sources"] if row["source_id"] == "BINANCE_SPOT_BTCUSDT_KLINE_1M_2024_01"]
+    source["content_sha256"] = "0" * 64
+    (stage / month).write_text(json.dumps(manifest))
+    reject("原始 CSV 摘要不符", archive_inputs, stage, stage)
+    for name in ("official-zip.body", "official-checksum.body"):
+        (stage / spot / name).write_bytes(b"wrong")
+        reject("摘要已改变", archive_inputs, stage, stage)
+        shutil.copyfile(checks.ROOT / spot / name, stage / spot / name)
