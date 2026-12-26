@@ -150,6 +150,7 @@ async fn rejects_invalid_envelopes_before_dispatch() {
         (request().bearer_auth(HTTP), 403),
         (post().bearer_auth(OBSERVE), 401),
         (post().header("Host", "not-local.invalid"), 403),
+        (post().header("Host", "127.0.0.1"), 403),
         (post().header("Origin", "https://example.invalid"), 403),
         (post().header("MCP-Protocol-Version", "2025-06-18"), 400),
         (post().header("Mcp-Session-Id", "stale"), 404),
@@ -282,4 +283,64 @@ async fn bounded_response_accounts_for_escaped_text() {
     assert_eq!(answer, json!({"code":"BUDGET_EXCEEDED"}));
     client.close().await;
     host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn default_http_port_accepts_only_the_bound_authority() {
+    let config = json!([{"subject":"reader","access":"observe","token_sha256":sha256_hex(OBSERVE.as_bytes()),"mcp":true}]);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (address, bare, other) in [
+        ("127.0.0.1:80", "127.0.0.1", "127.0.0.2"),
+        ("[::1]:80", "[::1]", "[::2]"),
+    ] {
+        // 真实回环连接使用系统分配的端口。给生产路由传入目标 authority，避免占用系统的 80 端口。
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", socket.local_addr().unwrap());
+        let (calls, mut received) = mpsc::channel(1);
+        let transport = Transport {
+            grants: Arc::new(grants(&config.to_string()).unwrap()),
+            input: Arc::new(Semaphore::new(8)),
+            calls,
+        };
+        let (router, spec) = routes::router();
+        let router = mcp::mount(router, transport.clone(), address.parse().unwrap(), &spec)
+            .unwrap()
+            .layer(axum::middleware::from_fn_with_state(
+                transport.clone(),
+                routes::authenticate,
+            ))
+            .with_state(transport);
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let wrong = format!("{bare}:8080");
+        for (host, status) in [
+            (address, 200),
+            (other, 403),
+            (wrong.as_str(), 403),
+            (bare, 200),
+        ] {
+            let reply = client
+                .post(&url)
+                .bearer_auth(OBSERVE)
+                .header("Host", host)
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .header("MCP-Protocol-Version", "2025-06-18")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status().as_u16(), status, "{address} Host={host}");
+            if status == 200 {
+                let v = parse_record(&reply.bytes().await.unwrap(), MAX_INPUT).unwrap();
+                assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 10);
+            }
+        }
+        assert!(received.try_recv().is_err());
+        server.abort();
+        let _ = server.await;
+    }
 }

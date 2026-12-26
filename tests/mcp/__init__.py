@@ -14,6 +14,7 @@ def run(*, linux=False) -> int:
     return backend.run_backend_tests("lib", None, lib_cases={
         "http::service::mcp_tests::negotiates_and_filters_the_actual_catalog",
         "http::service::mcp_tests::rejects_invalid_envelopes_before_dispatch",
+        "http::service::mcp_tests::default_http_port_accepts_only_the_bound_authority",
         "http::service::mcp_tests::lost_reply_keeps_original_command_without_resubmission",
         "http::service::mcp_tests::disconnect_during_rpc_abandons_only_the_reply",
         "http::service::mcp_tests::bounded_response_accounts_for_escaped_text",
