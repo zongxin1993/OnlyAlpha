@@ -7,7 +7,7 @@ use crate::{
     storage::attempt::Failure,
     worker::{
         job_memory::AttemptMemory,
-        research,
+        minute, research,
         spot::{self, ComputationFailure},
     },
 };
@@ -106,6 +106,15 @@ fn validation_body(
     Ok(Members::Single(bytes))
 }
 
+// 不预先生成完整正文。父端直接写入按块预留的候选，子端复用同一份不可变证明。
+pub(super) fn emit_minute(
+    writer: &mut dyn Write,
+    proof: &Value,
+) -> Result<usize, ComputationFailure> {
+    onlyalpha_json::write_record(proof, writer, crate::publication::LIMIT)
+        .map_err(ComputationFailure::ValidationEncoding)
+}
+
 fn recompute(
     input: &Value,
     objects: [Vec<u8>; 4],
@@ -115,18 +124,32 @@ fn recompute(
     let Some(memory) = memory else {
         return Ok((validation_body(input, objects, image)?, None));
     };
-    let proof = spot::compute(input, objects, image)?;
     let mut blocks = Blocks::default();
     let mut writer = BlockWriter {
         blocks: &mut blocks,
         reserve: |bytes| memory.charge_block(bytes),
     };
-    let length = encode_completion(&proof, &mut writer)?;
+    let (length, digests) = if minute::selected(input) {
+        use onlyalpha_domain::execution_history::record_digest;
+        let proof = minute::compute(input, objects, image)?;
+        let length = emit_minute(&mut writer, &proof)?;
+        let digests = EconomicDigests {
+            result: record_digest(&proof["economic_result"]),
+            trace: record_digest(&proof["execution_facts"]),
+        };
+        (length, digests)
+    } else {
+        let proof = spot::compute(input, objects, image)?;
+        (
+            encode_completion(&proof, &mut writer)?,
+            EconomicDigests::from_proof(&proof)?,
+        )
+    };
     let body = Members::Spot(blocks);
     if length != body.len() {
         return Err(crate::runtime_generation::Error::Corrupt.into());
     }
-    Ok((body, Some(EconomicDigests::from_proof(&proof)?)))
+    Ok((body, Some(digests)))
 }
 
 // 同一份不可变完成证明编码两遍，首遍仅取摘要和长度。子端始终至多缓存一帧，
@@ -240,6 +263,12 @@ pub(super) fn child(
     if validation {
         let body = validation_body(&record, objects, image).map_err(|_| invalid())?;
         return write_success(out, &digest, true, &body);
+    }
+    if minute::selected(&record) {
+        return match minute::compute(&record, objects, image).map_err(ComputationFailure::from) {
+            Ok(proof) => stream_completion(out, &digest, |writer| emit_minute(writer, &proof)),
+            Err(error) => reject_computation(out, &digest, error),
+        };
     }
     match spot::compute(&record, objects, image) {
         Ok(proof) => stream_completion(out, &digest, |writer| encode_completion(&proof, writer)),

@@ -216,25 +216,43 @@ fn client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots() {
 
 #[test]
 fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
-    for redirect in [false, true] {
+    use onlyalpha_json::{compact_bytes, json};
+    for (market, profile, redirect) in [
+        ("BINANCE_SPOT", None, false),
+        ("BINANCE_SPOT", None, true),
+        (
+            "BINANCE_SPOT",
+            Some(json!("BTC_SPOT_MINUTE_BACKTEST_V1")),
+            false,
+        ),
+        (
+            "BINANCE_USDM",
+            Some(json!("BTC_USDM_MINUTE_BACKTEST_V1")),
+            false,
+        ),
+        ("BINANCE_SPOT", Some(Value::Null), false),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let path = std::env::temp_dir().join(format!(
             "onlyalpha-confirm-{}-{redirect}.json",
             std::process::id()
         ));
-        let data = format!(
-            r#"{{"market":"BINANCE_SPOT","preparation_command_id":"{PREP}","preparation_fingerprint":"{}"}}"#,
-            "a".repeat(64)
-        );
+        let mut data = json!({"market":market,"preparation_command_id":PREP,
+            "preparation_fingerprint":"a".repeat(64)});
+        let invalid = profile == Some(Value::Null);
+        if let Some(value) = profile {
+            data["profile"] = value;
+        }
         std::fs::File::create_new(&path)
             .unwrap()
-            .write_all(data.as_bytes())
+            .write_all(&compact_bytes(&data))
             .unwrap();
         let mut cmd = process(
             &listener,
             &["--request", path.to_str().unwrap(), "--submission-id", ID],
         );
-        let out = std::thread::scope(|s| {
+        data["command_id"] = ID.into();
+        let (out, attempts) = std::thread::scope(|s| {
             let handle = s.spawn(move || cmd.output().unwrap());
             listener.set_nonblocking(true).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -249,8 +267,7 @@ fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
                     stream.set_nonblocking(false).unwrap();
                     let (request, body) = read_request(&mut stream);
                     assert_eq!(request, "POST /v1/backtests HTTP/1.1");
-                    assert_eq!(body["command_id"], ID);
-                    assert_eq!(body["preparation_command_id"], PREP);
+                    assert_eq!(body, data);
                     if redirect {
                         write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/backtests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     }
@@ -258,11 +275,20 @@ fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-            let out = handle.join().unwrap();
-            assert_eq!(attempts, 1, "{out:?}");
-            out
+            (handle.join().unwrap(), attempts)
         });
         std::fs::remove_file(path).unwrap();
-        unsuccessful(out, "OUTCOME_UNKNOWN");
+        if invalid {
+            assert_eq!(attempts, 0, "{out:?}");
+            assert_eq!(out.status.code(), Some(2));
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        } else {
+            assert_eq!(attempts, 1, "{out:?}");
+            unsuccessful(out, "OUTCOME_UNKNOWN");
+        }
     }
 }

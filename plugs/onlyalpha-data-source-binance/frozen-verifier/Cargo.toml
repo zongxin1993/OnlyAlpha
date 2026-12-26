@@ -8,6 +8,9 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+references = []
+
 [lints]
 workspace = true
 

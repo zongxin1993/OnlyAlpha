@@ -1089,8 +1089,10 @@ def describe_native(build, artifacts, slot):
     if (probe != descriptor["catalog"]["installed_probe"]
             or [entry["capability"] for entry in probe["executions"]] != [
                 {"kind": "RESEARCH", "contract": "onlyalpha.research.time-series-execution/1"},
-                {"kind": "BACKTEST", "contract": "onlyalpha.backtest.spot-next-open-execution/2"}]):
-        raise ValueError("实际加载的双探针与当前交易契约不符")
+                {"kind": "BACKTEST", "contract": "onlyalpha.backtest.spot-next-open-execution/2"},
+                {"kind": "BACKTEST", "contract": "onlyalpha.backtest.minute-spot-execution/1"},
+                {"kind": "BACKTEST", "contract": "onlyalpha.backtest.minute-usdm-execution/1"}]):
+        raise ValueError("实际加载的四个执行探针与当前交易契约不符")
     return descriptor
 
 
@@ -1871,7 +1873,7 @@ def scenario_plan(name):
 
 def expected_receipts(name):
     if name == HTTP_PUBLICATION:
-        return ("RESEARCH", "BACKTEST") * 3
+        return ("RESEARCH",) * 2 + ("BACKTEST",) * 3 + ("RESEARCH", "BACKTEST") * 2
     if name in SINGLE_CASE_RECEIPTS:
         return SINGLE_CASE_RECEIPTS[name]
     scenarios = scenario_plan(name)
@@ -3898,7 +3900,9 @@ def deployment_mounts(directory, issuer):
 def source_arguments(context, generation, variant, args):
     if not isinstance(args, list) or not all(isinstance(s, str) and 0 < len(s) <= 256 for s in args):
         raise ValueError("签发操作参数不完整")
-    if args == ["issue-backtest-release", generation]:
+    if (args == ["issue-backtest-release", generation] or
+            (variant == "issuer" and len(args) == 3 and args[:2] == ["issue-backtest-release", generation]
+             and args[2] in {"BTC_SPOT_MINUTE_BACKTEST_V1", "BTC_USDM_MINUTE_BACKTEST_V1"})):
         return
     if (variant not in NEGATIVE_LOGINS | {"issuer"} or len(args) != 8
             or args[0] not in ("grant-backtest-source", "revoke-backtest-source")
@@ -3910,8 +3914,14 @@ def source_arguments(context, generation, variant, args):
     if args[3:] == [local[k] for k in ("integration_id", "integration_revision_fingerprint",
                                        "source_id", "environment", "instrument_id")]:
         return
-    if args[5:] != ["binance.spot.market_data.live", "GLOBAL", "BTCUSDT.BINANCE"]:
-        raise ValueError("签发来源与本次现货用例不符")
+    if args[5:] == ["binance.spot.market_data.live", "GLOBAL", "BTCUSDT.BINANCE"]:
+        return
+    usdm = context.get("recorded_usdm")
+    if usdm and args[3:5] == [usdm["integration_id"], usdm["integration_revision_fingerprint"]] and (
+            args[5] in {f"binance.usdm.{kind}.archive" for kind in ("contract", "mark", "index", "funding")}
+            and args[6:] == ["GLOBAL", "BTCUSDT-PERP.BINANCE"]):
+        return
+    raise ValueError("签发来源与本次批准的来源不符")
 
 
 def market_rule_inputs(directory):
@@ -4356,6 +4366,17 @@ def check_source_directory(root):
         components = {("component" if key == "execution" else key) + ".wasm": digest
                       for key, digest in policy["descriptor"]["artifacts"].items()}
         allowed = {digest for config in policy["configurations"] for digest in config["objects"].values()}
+        reference = policy["descriptor"].get("references")
+        if reference is not None:
+            if (plugin.name != "binance.usdm.contract.archive"
+                    or set(reference["configurations"]) != {"MARK", "INDEX", "FUNDING"}
+                    or reference["world"] != "onlyalpha:provider/frozen-reference-v1@1.0.0"
+                    or reference["verifier_world"] != "onlyalpha:provider/frozen-reference-verifier-v1@1.0.0"):
+                raise ValueError("永续参考数据安装声明不匹配")
+            for role, configuration in reference["configurations"].items():
+                if configuration["schema_version"] != 4 or configuration["kind"] != role:
+                    raise ValueError("参考序列角色不匹配")
+                allowed.update(configuration["objects"].values())
         for path in files:
             if path == manifest:
                 continue
@@ -4794,13 +4815,52 @@ def linux_worker_inputs(names):
     return inputs
 
 
+def usdm_day_inputs():
+    """从工程内日档逐件重验并打包。保留资金费回执、HTTP 头及响应的原始字节。"""
+    base = ROOT / "test-data/crypto-backtest"
+    source = base / "binance-2026-12-01"
+    day_originals(source)
+    pins = json.loads((base / "usdm-official-day-sources-2026-12-01.json").read_bytes())
+    instrument = base / "usdm-instrument-v1.json"
+    target_digest(instrument, "635595644baf34b88c85972eae5be1b8839dd56adaa39b8520e5c026db615e0e")
+    files, references = {}, {}
+    for key in ("contract", "mark", "index", "funding"):
+        directory = source / key
+        parts = {"instrument": instrument.read_bytes()}
+        config = dict(schema_version=3, environment="GLOBAL", day_start_ms=1796083200000, timeout_ns=10**9)
+        if key == "funding":
+            receipts = {}
+            for page in ("www-funding-rate", "funding-paged-1", "funding-paged-2", "funding-paged-3",
+                         "funding-after-right", "funding-exact-slot"):
+                parts[page] = (directory / (page + ".body")).read_bytes()
+                receipts[page] = {field: (directory / (page + suffix)).read_bytes().decode("utf-8")
+                                  for field, suffix in (("receipt", ".json"), ("headers", ".headers"))}
+            parts["receipts"] = compact_json(receipts)
+            config.update(rule_version="ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
+                          exact_ms=[1796083200000, 1796112000000, 1796140800007])
+        else:
+            archive = pins["archives"][key]
+            config.update(member_sha256=archive["csv_sha256"], zip_uri=archive["zip_uri"])
+            parts.update(archive=(directory / "official-zip.body").read_bytes(),
+                         checksum=(directory / "official-checksum.body").read_bytes())
+        config["objects"] = {role: hashlib.sha256(raw).hexdigest() for role, raw in parts.items()}
+        if key == "contract":
+            contract = config
+            files.update(parts)
+        else:
+            config.update(schema_version=4, kind=key.upper(), data_version="official-minute-usdm-2026-12-01-v1")
+            references[key.upper()] = config
+            files.update({key + "-" + role: raw for role, raw in parts.items()})
+    return contract, references, files
+
+
 def day_originals(root):
     """只交付登记的行情原件。宿主独立解包，Linux 测试仍逐份核对归档和回放输入。"""
     import zipfile
     if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
         raise ValueError("缺少规范的 ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR")
     catalog = ROOT / "test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json"
-    target_digest(catalog, "2c31817587a5f68da8f59ac98b2ab8d440dc19526b1688fcb37e6bb4f4dced79")
+    target_digest(catalog, "9573ac6768bd7b737a3023bb5d424348544a7431b72a5c6bc13f55519df2f7ce")
     pins = json.loads(catalog.read_bytes())
     files = {}
 
@@ -4812,12 +4872,21 @@ def day_originals(root):
         files[name] = target_digest(path, expected)
         return path
 
+    def receipt(series, filename, pin=None):
+        record = json.loads(original(series, filename, pin).read_bytes())
+        fields = ("headers_sha256", "body_sha256") if series == "funding" else ("headers_sha256",)
+        if (not isinstance(record, dict) or any(
+                not isinstance(record.get(key), str) or not re.fullmatch("[0-9a-f]{64}", record[key])
+                for key in fields)):
+            raise ValueError(f"官方采集回执缺少有效摘要 {series}/{filename}")
+        return record
+
     for series in ("spot", "contract", "mark", "index"):
         pinned = pins["archives"][series]
         csv = original(series, "original.csv", pinned["csv_sha256"])
         for kind in ("zip", "checksum"):
-            original(series, f"official-{kind}.capture.json", pinned[f"{kind}_receipt_sha256"])
-            original(series, f"official-{kind}.headers")
+            capture = receipt(series, f"official-{kind}.capture.json", pinned[f"{kind}_receipt_sha256"])
+            original(series, f"official-{kind}.headers", capture["headers_sha256"])
         original(series, "official-checksum.body", pinned["checksum_sha256"])
         archive = original(series, "official-zip.body", pinned["zip_sha256"])
         try:
@@ -4830,8 +4899,9 @@ def day_originals(root):
             raise ValueError("官方分钟归档损坏") from error
     for page in ("www-funding-rate", "funding-paged-1", "funding-paged-2", "funding-paged-3",
                  "funding-after-right", "funding-exact-slot"):
-        for suffix in ("body", "json"):
-            original("funding", f"{page}.{suffix}")
+        capture = receipt("funding", f"{page}.json")
+        original("funding", f"{page}.body", capture["body_sha256"])
+        original("funding", f"{page}.headers", capture["headers_sha256"])
     return files
 
 
@@ -10258,7 +10328,8 @@ def linux_test(area, selected=None, *, extend=False, timing=None):
         raise ValueError("回测输入的 Runtime 具名集合不符")
     if area in ("unit", "runtime-input", "backtest-input"):
         if area == "backtest-input":
-            root = Path(os.environ.get("ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR", ""))
+            root = Path(os.environ.get("ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR",
+                                       ROOT / "test-data/crypto-backtest/binance-2026-12-01"))
             day_originals(root)
         with linux_build() as build:
             status = build.units(selected, runtime_input=area != "unit", timing=timing)

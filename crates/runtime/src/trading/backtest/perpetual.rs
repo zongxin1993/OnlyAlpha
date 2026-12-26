@@ -22,7 +22,8 @@ use onlyalpha_domain::{
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
 };
 use onlyalpha_strategy::callback::{
-    CallbackStrategy, DecisionTime, NativeInstrumentStrategy, OpenOrder,
+    CallbackStrategy, DecisionTime, InstrumentDecision, NativeInstrumentStrategy, OpenOrder,
+    StrategyFactors,
 };
 use serde_json::{Value, json};
 
@@ -41,6 +42,47 @@ pub struct PerpetualBacktestRequest<'a> {
 }
 
 impl PerpetualBacktestRequest<'_> {
+    /// 冷读时用原始 BAR、原 Broker 时序及账户检查点核对经济结果和权益点。
+    /// 此检查不执行策略、因子或撮合。
+    pub fn verify_retained(
+        replay: &SingleInstrumentReplay,
+        terminal_at: i64,
+        configuration: &RunConfiguration,
+        binding: &RunBinding,
+        result: &Value,
+        account_checkpoint: &Value,
+        source: (&[u8], &str),
+    ) -> Result<Vec<Value>, Error> {
+        let input = Self::input_fingerprint(replay, terminal_at, &[]);
+        let record = binding.record();
+        if record["configuration"] != configuration.fingerprint()
+            || record["input_pin"] != input
+            || replay.report_window.is_none()
+        {
+            return Err(err("PERPETUAL_RUN_BINDING"));
+        }
+        let verified = onlyalpha_execution::verify_finite_backtest_result_with_funding_source(
+            result,
+            account_checkpoint,
+            configuration.record(),
+            super::text(&record["kernel_artifact"])?,
+            &input,
+            replay.start_ns..=terminal_at,
+            onlyalpha_execution::FiniteFundingSource {
+                bytes: source.0,
+                expected_digest: source.1,
+                frozen_bar: |seq: u64| {
+                    replay
+                        .inputs()
+                        .records()
+                        .get(usize::try_from(seq.checked_sub(1)?).ok()?)
+                        .map(|row| row.bar())
+                },
+            },
+        )?;
+        Ok(verified.equity_points().to_vec())
+    }
+
     /// Bind the bar/venue-input reference and the explicit non-matching clocks.
     /// The configuration in the Run binding separately pins market reference facts.
     pub fn input_fingerprint(
@@ -118,7 +160,17 @@ pub(super) struct VerifiedPerpetualStrategy(());
 struct PerpetualStrategy<'a> {
     callback: InstrumentCallback<'a>,
     panel: &'a ResearchPanel,
+    observe: &'a DecisionObserver<'a>,
 }
+
+type DecisionObserver<'a> = dyn Fn(
+        &StrategyFactors,
+        &ReadonlyAccountState,
+        &[OpenOrder],
+        &InstrumentDecision,
+    ) -> Result<(), Error>
+    + Sync
+    + 'a;
 
 impl StrategyPort for PerpetualStrategy<'_> {
     fn decide(
@@ -157,6 +209,7 @@ impl StrategyPort for PerpetualStrategy<'_> {
         if decision.quantity().is_some() {
             return Err(err("PERPETUAL_EXPLICIT_INTENT_REQUIRED"));
         }
+        (self.observe)(&factors, account, &orders, &decision)?;
         Ok(decision.order_intent().cloned().into_iter().collect())
     }
 }
@@ -167,6 +220,24 @@ impl OnlyAlphaRuntime {
     pub fn backtest_perpetual<'a>(
         &self,
         request: PerpetualBacktestRequest<'a>,
+    ) -> Result<PerpetualBacktestTask<'a>, Error> {
+        self.backtest_perpetual_observed(request, &|_, _, _, _| Ok(()))
+    }
+
+    /// 在原回调交付后、委托准入前同步核对真实可见输入和原决定，含维持决定。
+    /// 观察者不替代策略，也不能改写意图。核对失败中止该次回放。
+    pub fn backtest_perpetual_observed<'a>(
+        &self,
+        request: PerpetualBacktestRequest<'a>,
+        observe: &'a (
+                impl Fn(
+            &StrategyFactors,
+            &ReadonlyAccountState,
+            &[OpenOrder],
+            &InstrumentDecision,
+        ) -> Result<(), Error>
+                + Sync
+            ),
     ) -> Result<PerpetualBacktestTask<'a>, Error> {
         let config = request.configuration.record();
         let run = request.binding.record();
@@ -238,7 +309,11 @@ impl OnlyAlphaRuntime {
             replay,
             request.configuration,
             factors,
-            PerpetualStrategy { callback, panel },
+            PerpetualStrategy {
+                callback,
+                panel,
+                observe,
+            },
             execution,
         )?;
         Ok(PerpetualBacktestTask {

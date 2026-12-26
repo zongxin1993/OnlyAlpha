@@ -119,6 +119,7 @@ impl AdmissionOperator {
         if matches!(
             operation,
             "issue_research_novelty"
+                | "seal_references"
                 | "prepare_research"
                 | "admit_research"
                 | "cancel_research" | "cancel_backtest" | "advance_backtest_preparation" | "cancel_backtest_preparation" | "admit_backtest"
@@ -162,6 +163,13 @@ impl AdmissionOperator {
                 crate::market_source::import_frozen_bars(&self.subject,&self.settings,&self.service.writer,&body["request"],Some(id))
                     .await.map_err(|error|admission_error(error.into()))
             }
+            "seal_references" | "read_references" => {
+                let seal = operation == "seal_references";
+                exact_fields(body,if seal { &["source","files"] } else { &["source"] }).map_err(admission_error)?;
+                Box::pin(crate::market_source::references::acquire(
+                    &self.subject,&self.settings,&self.service.writer,&body["source"],body.get("files"),
+                )).await.map_err(admission_error)
+            }
             "list_recorded_revisions" => {
                 let mut observer=AuthoritySession::connect(&self.settings).await.map_err(|e|admission_error(e.into()))?;
                 observer.observe(async |tx|crate::market_source::list_recorded_revisions(tx,&self.subject,body).await)
@@ -204,8 +212,14 @@ impl AdmissionOperator {
             }
             "observe_run" => self.observe_run(body).await.map_err(admission_error),
             "describe_private_strategy_callback" => {
-                exact_fields(body, &[]).map_err(admission_error)?;
-                super::strategy::describe_callback().map_err(admission_error)
+                if body.get("entry_point").is_some() {
+                    exact_fields(body, &["entry_point"]).map_err(admission_error)?;
+                    let entry = super::backtest::text(&body["entry_point"]).map_err(admission_error)?;
+                    super::strategy::describe_entry(entry).map_err(admission_error)
+                } else {
+                    exact_fields(body, &[]).map_err(admission_error)?;
+                    super::strategy::describe_callback().map_err(admission_error)
+                }
             }
             "save_private_strategy_draft" | "publish_private_strategy_revision"
             | "observe_private_strategy_revision" => self.service

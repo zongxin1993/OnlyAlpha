@@ -15,6 +15,7 @@ use onlyalpha_operators::{
 };
 use onlyalpha_runtime::{OnlyAlphaRuntime, ResearchPanel, ResearchPlan};
 
+use super::minute::{self, Profile};
 use super::{Error, Result, digest, exact_fields, hash, identity, signed, text};
 use crate::admission::RunCommandKind;
 use crate::worker::spot::{PROBE_SHA256, PROBE_SIZE};
@@ -24,7 +25,12 @@ const INPUT: &str = "onlyalpha.research.input-admission/1";
 const EXECUTION_PROBE: &str = "ONLYALPHA_NATIVE_RUST_WORKER_PROBE_V1";
 const TIME_SERIES: &str = "onlyalpha.research.time-series-execution/1";
 const FINITE_SPOT: &str = "onlyalpha.backtest.spot-next-open-execution/2";
-const JOBS: [RunCommandKind; 2] = [RunCommandKind::Research, RunCommandKind::Backtest];
+const JOBS: [&str; 4] = [
+    TIME_SERIES,
+    FINITE_SPOT,
+    minute::SPOT_CONTRACT,
+    minute::USDM_CONTRACT,
+];
 const DISTRIBUTION: &str = "onlyalpha-backend";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -37,11 +43,26 @@ pub fn describe_native_runtime() -> Result<Value> {
 /// This does not authenticate the image or grant admission, claim or dispatch.
 /// Only a verified installation and the exact, live work binding can do so.
 pub fn execution_advertised(kind: RunCommandKind, descriptor: &Value) -> Result<bool> {
-    let declared = verified_declarations(descriptor)?;
-    let wanted = execution_capability(kind);
-    Ok(declared
+    let contract = match kind {
+        RunCommandKind::Research => TIME_SERIES,
+        RunCommandKind::Backtest => FINITE_SPOT,
+    };
+    advertises(descriptor, &execution_capability(contract))
+}
+
+/// 只检查声明和原探针是否逐项匹配。正式执行还必须验证原映像、签发清单和作业绑定。
+pub fn backtest_execution_advertised(profile: &str, descriptor: &Value) -> Result<bool> {
+    let contract = match profile {
+        super::BACKTEST_PROFILE => FINITE_SPOT,
+        _ => Profile::parse(profile)?.contract(),
+    };
+    advertises(descriptor, &execution_capability(contract))
+}
+
+fn advertises(descriptor: &Value, wanted: &Value) -> Result<bool> {
+    Ok(verified_declarations(descriptor)?
         .as_array()
-        .is_some_and(|entries| entries.contains(&wanted)))
+        .is_some_and(|entries| entries.contains(wanted)))
 }
 
 pub(super) fn verified_declarations(descriptor: &Value) -> Result<Value> {
@@ -222,6 +243,22 @@ impl LoadedRuntime {
     /// A native Generation has exactly one BACKEND_RUNTIME. Calculation
     /// registrations and a preparation release cannot satisfy an execution pair.
     pub(super) fn require_execution(&self, kind: RunCommandKind) -> Result<()> {
+        self.require_artifact()?;
+        if !execution_advertised(kind, &self.installed)? {
+            return Err(Error::Missing);
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_backtest_execution(&self, profile: &str) -> Result<()> {
+        self.require_artifact()?;
+        if !backtest_execution_advertised(profile, &self.installed)? {
+            return Err(Error::Missing);
+        }
+        Ok(())
+    }
+
+    fn require_artifact(&self) -> Result<()> {
         if self.manifest["artifact_sha256s"] != json!([self.artifact["artifact_sha256"]])
             || self.manifest["artifact_manifest_fingerprints"]
                 != json!([self.artifact["manifest_fingerprint"]])
@@ -232,30 +269,29 @@ impl LoadedRuntime {
         {
             return Err(Error::Corrupt);
         }
-        if !execution_advertised(kind, &self.installed)? {
-            return Err(Error::Missing);
-        }
         Ok(())
     }
 }
 
-fn execution_capability(kind: RunCommandKind) -> Value {
-    match kind {
-        RunCommandKind::Research => json!({
-            "kind": "RESEARCH", "contract": TIME_SERIES
-        }),
-        RunCommandKind::Backtest => json!({
-            "kind": "BACKTEST", "contract": FINITE_SPOT
-        }),
-    }
+fn execution_capability(contract: &str) -> Value {
+    let kind = if contract == TIME_SERIES {
+        "RESEARCH"
+    } else {
+        "BACKTEST"
+    };
+    json!({"kind":kind,"contract":contract})
 }
 
 fn installed_probe(image_sha: &str) -> Result<Value> {
     let input = probe()?;
     let mut executions = Vec::new();
-    for kind in JOBS {
-        let evidence = crate::worker::execution_probe(kind, image_sha)?;
-        executions.push(json!({"capability":execution_capability(kind), "evidence":evidence}));
+    for contract in JOBS {
+        let evidence = match contract {
+            TIME_SERIES => crate::worker::execution_probe(RunCommandKind::Research, image_sha)?,
+            FINITE_SPOT => crate::worker::execution_probe(RunCommandKind::Backtest, image_sha)?,
+            _ => minute::probe::run(Profile::from_contract(contract)?, image_sha)?,
+        };
+        executions.push(json!({"capability":execution_capability(contract), "evidence":evidence}));
     }
     Ok(json!({
         "contract": EXECUTION_PROBE, "input_admission": input, "executions": executions
@@ -283,51 +319,49 @@ fn capabilities_for_probe(probe: &Value) -> Result<Value> {
     {
         return Err(Error::Corrupt);
     }
-    // Each job may occur once, in the same order as the native probes.
+    // 同一 kind 可有多个独立契约。重复、错序以及借用另一契约的探针均拒绝。
     let mut allowed = JOBS.into_iter();
     for execution in executions {
         exact_fields(execution, &["capability", "evidence"])?;
         let pair = &execution["capability"];
-        let kind = verify_execution_probe(pair, &execution["evidence"])?;
-        if !allowed.any(|next| next == kind) {
+        let contract = text(pair, "contract")?;
+        if !allowed.any(|next| next == contract) || *pair != execution_capability(contract) {
             return Err(Error::Corrupt);
         }
+        verify_execution_probe(pair, &execution["evidence"])?;
         capabilities.push(pair.clone());
     }
     Ok(Value::Array(capabilities))
 }
 
-fn verify_execution_probe(pair: &Value, evidence: &Value) -> Result<RunCommandKind> {
+fn verify_execution_probe(pair: &Value, evidence: &Value) -> Result<()> {
     exact_fields(pair, &["kind", "contract"])?;
     let contract = text(pair, "contract")?;
     let content = text(evidence, "content_sha256")?;
-    let (kind, expected) = match (text(pair, "kind")?, contract) {
-        ("RESEARCH", TIME_SERIES) => (
-            RunCommandKind::Research,
-            json!({
-                "contract":"ONLYALPHA_TIME_SERIES_EXECUTION_PROBE_V1",
-                "complete_pairs":[4,4], "altered_body_rejected":true,
-                "altered_binding_rejected":true, "content_sha256":content,
-            }),
-        ),
-        ("BACKTEST", FINITE_SPOT) => (
-            RunCommandKind::Backtest,
-            json!({
-                "contract":"ONLYALPHA_SPOT_EXECUTION_PROBE_V2",
-                "execution_config_version":5, "account_checkpoint_version":6, "final_quantity":"0",
-                "bars":6, "trades":2, "fill_sequences":[4,6],
-                "fees":"0.00200000", "final_cash":"9999.99760000",
-                "artifact_size":PROBE_SIZE, "artifact_sha256":PROBE_SHA256,
-                "altered_body_rejected":true, "altered_binding_rejected":true,
-                "content_sha256":content,
-            }),
-        ),
+    let expected = match (text(pair, "kind")?, contract) {
+        ("RESEARCH", TIME_SERIES) => json!({
+            "contract":"ONLYALPHA_TIME_SERIES_EXECUTION_PROBE_V1",
+            "complete_pairs":[4,4], "altered_body_rejected":true,
+            "altered_binding_rejected":true, "content_sha256":content,
+        }),
+        ("BACKTEST", FINITE_SPOT) => json!({
+            "contract":"ONLYALPHA_SPOT_EXECUTION_PROBE_V2",
+            "execution_config_version":5, "account_checkpoint_version":6, "final_quantity":"0",
+            "bars":6, "trades":2, "fill_sequences":[4,6],
+            "fees":"0.00200000", "final_cash":"9999.99760000",
+            "artifact_size":PROBE_SIZE, "artifact_sha256":PROBE_SHA256,
+            "altered_body_rejected":true, "altered_binding_rejected":true,
+            "content_sha256":content,
+        }),
+        ("BACKTEST", minute::SPOT_CONTRACT | minute::USDM_CONTRACT) => {
+            return minute::probe::verify(Profile::from_contract(contract)?, evidence);
+        }
         _ => return Err(Error::Corrupt),
     };
     if !super::is_digest(content) || *evidence != expected {
         return Err(Error::Corrupt);
     }
-    Ok(kind)
+    Ok(())
 }
 
 fn implementation_summaries(implementations: &[Value]) -> Result<Vec<Value>> {

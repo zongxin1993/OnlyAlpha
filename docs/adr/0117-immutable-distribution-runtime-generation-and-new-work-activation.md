@@ -116,7 +116,7 @@ Artifact2、原 RuntimeGeneration1 及原验证记录。构建来源从冻结快
 
 ### 有限作业执行能力与原工作绑定
 
-一个原生 Generation 只选择一份 `BACKEND_RUNTIME` Artifact2。下列三项按表中顺序登记。
+一个原生 Generation 只选择一份 `BACKEND_RUNTIME` Artifact2。当前实现按下表顺序登记三项能力。
 执行入口缺失时省略相应能力。已提供的探针失败时拒绝安装，禁止换用其他映像的证据。
 
 | kind | contract | 适用范围 |
@@ -145,7 +145,7 @@ Artifact2、原 RuntimeGeneration1 及原验证记录。构建来源从冻结快
 查证当前契约的原凭证须从原
 Generation、Artifact2、Catalog、Tested Core、安装与构建记录、留存 ELF 和原授权重建关系。
 当前映像不得代旧工作计算或补签。新映像必须重新取得自身的安装证明和签发记录。
-新进程仅使用 `ONLYALPHA_SPOT_PIPE_V2`，分别核验准备验证和回测执行的用途、
+现货下一开盘执行契约 `/2` 的新进程仅使用 `ONLYALPHA_SPOT_PIPE_V2`，分别核验准备验证和回测执行的用途、
 原请求及绑定、验证代次或 Attempt，拒绝协议降级。
 
 同一生命周期账本按 Run ID 标识工作，以 `research` 或 `backtest` 记录类别。
@@ -162,6 +162,19 @@ Generation、Artifact2、Catalog、Tested Core、安装与构建记录、留存 
 也须在事务外重新查验。旧观察不能用于认领或消耗尝试次数。监督端按自己持有的子进程句柄
 核对实际加载的映像 和握手描述，交接候选时须重新核实原工作及执行资格。
 子进程消息和描述中的能力声明本身均不授予派发或发布权限。
+
+### 双市场分钟回测执行能力
+
+以下为[一期计划第五阶段](../superpowers/plans/2026-12-09-backend-phase-one.md)的分钟执行契约。两项能力在现有能力之后按表序分别登记、探测和签发。
+
+| kind | contract | 市场与签发 profile | 模拟券商与配置 |
+| --- | --- | --- | --- |
+| BACKTEST | `onlyalpha.backtest.minute-spot-execution/1` | `BINANCE_SPOT` · `BTC_SPOT_MINUTE_BACKTEST_V1` | `NEXT_BAR_CASH_SPOT`，配置 4、账户检查点 5 |
+| BACKTEST | `onlyalpha.backtest.minute-usdm-execution/1` | `BINANCE_USDM` · `BTC_USDM_MINUTE_BACKTEST_V1` | `NEXT_BAR_LINEAR_PERPETUAL`，配置 3、账户检查点 5 |
+
+以 `(kind, contract)` 为唯一键逐项授权。同一映像可提供多项 BACKTEST 能力，每项须由本映像独立探针证明实际装配、成交与资金核算，并拒绝篡改正文和错配绑定。现货下一开盘的探针、签发清单和市场插件的产品声明均不能授予分钟执行权。
+
+每份分钟回测清单只签发一个 profile，绑定对应市场、能力、原 Generation、映像、探针、规则工件及模拟参数。准备、确认、认领和交接逐项核对[原作业绑定](../job-execution-contract.md#双市场分钟回测的冻结与交接)。缺少相应能力、重复声明、乱序或跨市场替换均拒绝。原工作仍按原契约和原授权执行与查证。
 
 ### 隔离诊断映像
 
@@ -184,6 +197,8 @@ A 采用 `post_link=none`，`build_profile` 为 `diag-<用途>-v1-<作用域原�
 仅 A 映像办理本组业务。B 映像用于安装核验和错配对照。准备和受理前逐笔核对配对、主体、工作类别、命令、预约和 READY。认领前、持锁后、派发与交接复核原工作及 Generation，按原 Attempt、编号和 fence 约束执行。发现陌生待办即停止写入。只有作业 B 首次在槽 1 创建执行进程时以 `/dev/null` 作为工作目录，保留真实 `spawn` 结果。完成预算仅约束指定执行正文的收发和复核。安装探针、准备验证、来源核验、取消与恢复保持原行为，运行时消息不能启用诊断或改变预算。
 
 ### 本地 Backtest 准备发布清单
+
+以下 V3 清单仅适用于当前现货下一开盘回测。
 
 部署签发者通过 `OnlyAlpha runtime-generation issue-backtest-release <Generation>` 为
 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1` 签发 `ONLYALPHA_LOCAL_BACKTEST_RELEASE_V3`（`schema_version=3`）。

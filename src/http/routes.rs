@@ -86,7 +86,7 @@ pub(super) fn media(req: &Request) -> Result<(), Fault> {
 pub(super) fn input<T: Input>(v: &Value) -> Result<Value, Fault> {
     if v.get("market")
         .and_then(Value::as_str)
-        .is_some_and(|v| v != "BINANCE_SPOT")
+        .is_some_and(|v| !matches!(v, "BINANCE_SPOT" | "BINANCE_USDM"))
     {
         return Err(Fault::UNSUPPORTED);
     }
@@ -405,15 +405,31 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
             <Failure as utoipa::PartialSchema>::schema(),
         );
     spec.info = utoipa::openapi::Info::new("OnlyAlpha", "1.0.0");
-    // 对外记录总是给出完整字段，Option 表示显式 null。枚举每个分支同样拒绝多余字段。
+    // 原字段保持显式 null。分钟扩展按模型提供，旧下一开盘请求和报告无需补字段。
     use utoipa::openapi::{
         RefOr::T,
         schema::{AdditionalProperties, Schema},
     };
-    for schema in spec.components.as_mut().unwrap().schemas.values_mut() {
+    for (name, schema) in &mut spec.components.as_mut().unwrap().schemas {
         match schema {
             T(Schema::Object(object)) if !object.properties.is_empty() => {
-                object.required = object.properties.keys().cloned().collect();
+                let optional: &[&str] = match name.as_str() {
+                    "Manual" | "Confirmation" => &["profile"],
+                    "Statistics" => &[
+                        "profile",
+                        "closed_cycles",
+                        "benchmark",
+                        "maintenance_required",
+                        "peak_margin",
+                    ],
+                    _ => &[],
+                };
+                object.required = object
+                    .properties
+                    .keys()
+                    .filter(|key| !optional.contains(&key.as_str()))
+                    .cloned()
+                    .collect();
             }
             T(Schema::OneOf(choice)) => {
                 for variant in &mut choice.items {

@@ -18,6 +18,11 @@ use wasmtime::{
 
 pub const EXECUTION_WORLD: &str = "onlyalpha:provider/frozen-source-v1@1.0.0";
 pub const VERIFIER_WORLD: &str = "onlyalpha:provider/frozen-source-verifier-v1@1.0.0";
+pub const REFERENCE_EXECUTION_WORLD: &str = "onlyalpha:provider/frozen-reference-v1@1.0.0";
+pub const REFERENCE_VERIFIER_WORLD: &str = "onlyalpha:provider/frozen-reference-verifier-v1@1.0.0";
+
+mod references;
+pub use references::{FrozenReferenceOutput, FrozenReferences};
 const PAGE: u16 = 8;
 const MAX_ROWS: usize = 1440;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -90,11 +95,28 @@ pub struct FrozenOutput {
     pub provenance: Value,
 }
 
-struct Endpoint {
+trait FrozenPage: Lift + PartialEq + 'static {
+    const EXECUTE: (&'static str, &'static str);
+    const VERIFY: (&'static str, &'static str);
+    const BINDING: &'static str;
+}
+impl FrozenPage for Page {
+    const EXECUTE: (&'static str, &'static str) = (
+        "frozen-source-v1",
+        "onlyalpha:provider/frozen-history@1.0.0",
+    );
+    const VERIFY: (&'static str, &'static str) = (
+        "frozen-source-verifier-v1",
+        "onlyalpha:provider/frozen-verification@1.0.0",
+    );
+    const BINDING: &'static str = "FROZEN_HISTORY_V1";
+}
+
+struct Endpoint<P: FrozenPage> {
     store: Store<SandboxState>,
     metrics: Arc<HostMetrics>,
     begin: TypedFunc<(FrozenRequest, String, Vec<FrozenObject>), (GuestResult<String>,)>,
-    page: TypedFunc<(String, u32, u16), (GuestResult<Page>,)>,
+    page: TypedFunc<(String, u32, u16), (GuestResult<P>,)>,
 }
 fn function<P, R>(
     store: &mut Store<SandboxState>,
@@ -137,7 +159,11 @@ impl InstalledWorld {
             budget,
         })
     }
-    fn create(&self, plugin: &str, configuration: &str) -> Result<(Endpoint, Value)> {
+    fn create<P: FrozenPage>(
+        &self,
+        plugin: &str,
+        configuration: &str,
+    ) -> Result<(Endpoint<P>, Value)> {
         let engine = self.compiled.engine();
         let metrics = engine.metrics_handle();
         let mut store = Store::new(
@@ -191,7 +217,7 @@ impl InstalledWorld {
         ))
     }
 }
-impl Endpoint {
+impl<P: FrozenPage> Endpoint<P> {
     fn begin(
         &mut self,
         request: &FrozenRequest,
@@ -205,7 +231,7 @@ impl Endpoint {
         parse_record(result.map_err(|e| invalid(&e))?.as_bytes(), 32_768)
             .map_err(|_| invalid("provenance record"))
     }
-    fn page(&mut self, binding: &str, ordinal: u32) -> Result<Page> {
+    fn page(&mut self, binding: &str, ordinal: u32) -> Result<P> {
         let (result,) = with_metered_store(&mut self.store, &self.metrics, |s| {
             self.page.call(s, (binding.into(), ordinal, PAGE))
         })?;
@@ -221,6 +247,14 @@ pub struct FrozenSource {
 }
 impl FrozenSource {
     pub fn install(
+        execution: FrozenArtifact<'_>,
+        verifier: FrozenArtifact<'_>,
+        expected_plugin: &str,
+        configuration: &Value,
+    ) -> Result<Self> {
+        Self::install_pages::<Page>(execution, verifier, expected_plugin, configuration)
+    }
+    fn install_pages<P: FrozenPage>(
         execution: FrozenArtifact<'_>,
         verifier: FrozenArtifact<'_>,
         expected_plugin: &str,
@@ -245,19 +279,13 @@ impl FrozenSource {
         let execution = InstalledWorld::compile(
             engine.clone(),
             execution,
-            "frozen-source-v1",
-            "onlyalpha:provider/frozen-history@1.0.0",
+            P::EXECUTE.0,
+            P::EXECUTE.1,
             budget,
         )?;
-        let verifier = InstalledWorld::compile(
-            engine,
-            verifier,
-            "frozen-source-verifier-v1",
-            "onlyalpha:provider/frozen-verification@1.0.0",
-            budget,
-        )?;
-        let (_, profile) = execution.create(expected_plugin, &config)?;
-        if verifier.create(expected_plugin, &config)?.1 != profile {
+        let verifier = InstalledWorld::compile(engine, verifier, P::VERIFY.0, P::VERIFY.1, budget)?;
+        let (_, profile) = execution.create::<P>(expected_plugin, &config)?;
+        if verifier.create::<P>(expected_plugin, &config)?.1 != profile {
             return Err(invalid("independent profile mismatch"));
         }
         Ok(Self {
@@ -271,8 +299,11 @@ impl FrozenSource {
     pub fn profile(&self) -> &Value {
         &self.profile
     }
-    pub fn read(&self, request: &FrozenRequest, objects: &[FrozenObject]) -> Result<FrozenOutput> {
-        let count = request.count()?;
+    fn open<P: FrozenPage>(
+        &self,
+        request: &FrozenRequest,
+        objects: &[FrozenObject],
+    ) -> Result<(Endpoint<P>, Endpoint<P>, String, Value)> {
         let mut roles = BTreeSet::new();
         let mut size = 0usize;
         if objects.is_empty() || objects.len() > 8 {
@@ -300,7 +331,7 @@ impl FrozenSource {
         let binding = sha256_hex(
             &encode_record(
                 &json!([
-                    "FROZEN_HISTORY_V1",
+                    P::BINDING,
                     self.execution.compiled.artifact_sha256(),
                     self.verifier.compiled.artifact_sha256(),
                     self.config,
@@ -314,8 +345,9 @@ impl FrozenSource {
             )
             .map_err(|_| invalid("request identity"))?,
         );
-        let (mut reader, profile) = self.execution.create(&self.plugin, &self.config)?;
-        let (mut verifier, verified_profile) = self.verifier.create(&self.plugin, &self.config)?;
+        let (mut reader, profile) = self.execution.create::<P>(&self.plugin, &self.config)?;
+        let (mut verifier, verified_profile) =
+            self.verifier.create::<P>(&self.plugin, &self.config)?;
         if profile != self.profile || verified_profile != self.profile {
             return Err(invalid("changed profile"));
         }
@@ -323,6 +355,12 @@ impl FrozenSource {
         if provenance != verifier.begin(request, &binding, objects)? {
             return Err(invalid("independent provenance mismatch"));
         }
+        Ok((reader, verifier, binding, provenance))
+    }
+    pub fn read(&self, request: &FrozenRequest, objects: &[FrozenObject]) -> Result<FrozenOutput> {
+        let count = request.count()?;
+        let (mut reader, mut verifier, binding, provenance) =
+            self.open::<Page>(request, objects)?;
         let mut bars = Vec::with_capacity(count);
         let mut fact_ids = Vec::with_capacity(count);
         let mut unique = BTreeSet::new();

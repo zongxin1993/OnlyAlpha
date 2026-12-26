@@ -1,6 +1,6 @@
 use super::{NamedFactorExpr, Result, TradingEngine, boundary, error};
 use onlyalpha_domain::{
-    enums::{OnlyOrderSide, OnlyOrderType, OnlyTimeInForce},
+    enums::{OnlyOrderSide, OnlyOrderStatus, OnlyOrderType, OnlyTimeInForce},
     identifiers::OnlyInstrumentId,
     numeric::{OnlyDecimal, only_subtract},
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState, ReadonlyPosition},
@@ -10,7 +10,7 @@ use onlyalpha_domain::{
 use onlyalpha_strategy::{
     callback::{
         CallbackStrategy, DecisionTime, InstrumentContext, InstrumentDecision, MissingFactor,
-        OpenOrder, StrategyFactor, StrategyFactors, StrategySchedule,
+        OpenOrder, OpenOrderStatus, StrategyFactor, StrategyFactors, StrategySchedule,
     },
     definition::StrategyDefinition,
 };
@@ -185,33 +185,12 @@ pub fn long_target_intent(
     quantity_precision: u8,
     decision_identity: &str,
 ) -> Result<Option<OrderIntent>> {
-    if decision.order_intent().is_some() {
-        return Err(error("CALLBACK_CONTRACT_ORDER_UNSUPPORTED"));
-    }
-    let Some(target) = decision.quantity() else {
-        return Ok(None);
-    };
-    OnlyQuantity::new(target.clone(), quantity_precision).map_err(boundary)?;
-    let zero = "0".parse::<OnlyDecimal>().map_err(boundary)?;
-    let held = match position {
-        None => &zero,
-        Some(position)
-            if position.instrument() == instrument
-                && position.side() != OnlyPositionSide::Short =>
-        {
-            position.quantity()
-        }
-        Some(_) => return Err(error("CALLBACK_POSITION")),
-    };
-    let (side, delta) = if target == held {
-        return Ok(None);
-    } else if target > held {
-        (OnlyOrderSide::Buy, only_subtract(target, held))
-    } else {
-        (OnlyOrderSide::Sell, only_subtract(held, target))
-    };
-    let quantity =
-        OnlyQuantity::new(delta.map_err(boundary)?, quantity_precision).map_err(boundary)?;
+    let (side, quantity) =
+        match long_target_gap(decision, instrument, position, quantity_precision, &[])? {
+            CashTarget::Unchanged => return Ok(None),
+            CashTarget::Blocked(reason) => return Err(error(reason)),
+            CashTarget::Change(side, quantity) => (side, quantity),
+        };
     OrderIntent::new(
         instrument.clone(),
         side,
@@ -225,6 +204,74 @@ pub fn long_target_intent(
     .map_err(boundary)
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum CashTarget {
+    Unchanged,
+    Blocked(&'static str),
+    Change(OnlyOrderSide, OnlyQuantity),
+}
+
+/// 已成交的部分已计入持仓。只扣除同向、仍能确认的未成交量。
+pub(super) fn long_target_gap(
+    decision: &InstrumentDecision,
+    instrument: &OnlyInstrumentId,
+    position: Option<&ReadonlyPosition>,
+    quantity_precision: u8,
+    open_orders: &[OpenOrder],
+) -> Result<CashTarget> {
+    if decision.order_intent().is_some() {
+        return Err(error("CALLBACK_CONTRACT_ORDER_UNSUPPORTED"));
+    }
+    let Some(target) = decision.quantity() else {
+        return Ok(CashTarget::Unchanged);
+    };
+    OnlyQuantity::new(target.clone(), quantity_precision).map_err(boundary)?;
+    let zero = "0".parse::<OnlyDecimal>().map_err(boundary)?;
+    let held = match position {
+        None => &zero,
+        Some(position)
+            if position.instrument() == instrument
+                && position.side() != OnlyPositionSide::Short =>
+        {
+            position.quantity()
+        }
+        Some(_) => return Err(error("CALLBACK_POSITION")),
+    };
+    let (side, delta) = if target == held && open_orders.is_empty() {
+        return Ok(CashTarget::Unchanged);
+    } else if target > held {
+        (OnlyOrderSide::Buy, only_subtract(target, held))
+    } else {
+        (OnlyOrderSide::Sell, only_subtract(held, target))
+    };
+    let mut quantity =
+        OnlyQuantity::new(delta.map_err(boundary)?, quantity_precision).map_err(boundary)?;
+    for order in open_orders {
+        let (
+            OpenOrderStatus::Known(OnlyOrderStatus::Accepted | OnlyOrderStatus::PartiallyFilled),
+            Some(remaining),
+        ) = (order.status, order.remaining_quantity.as_ref())
+        else {
+            return Ok(CashTarget::Blocked("CALLBACK_OPEN_ORDER_UNRESOLVED"));
+        };
+        if order.instrument != *instrument
+            || order.side != side
+            || remaining.is_zero()
+            || remaining.is_negative()
+            || remaining > quantity.value()
+        {
+            return Ok(CashTarget::Blocked("CALLBACK_OPEN_ORDER_CONFLICT"));
+        }
+        let pending = OnlyQuantity::new(remaining.clone(), quantity_precision).map_err(boundary)?;
+        quantity = quantity.checked_subtract(&pending).map_err(boundary)?;
+    }
+    Ok(if quantity.value().is_zero() {
+        CashTarget::Unchanged
+    } else {
+        CashTarget::Change(side, quantity)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +279,115 @@ mod tests {
         OnlyCloseScope, OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionEffect,
         OnlyPositionMode,
     };
+
+    fn order(side: OnlyOrderSide, remaining: &str) -> OpenOrder {
+        OpenOrder {
+            request_id: "target-order".parse().unwrap(),
+            instrument: "BTCUSDT.X".parse().unwrap(),
+            side,
+            status: OpenOrderStatus::Known(OnlyOrderStatus::Accepted),
+            filled_quantity: "0".parse().unwrap(),
+            remaining_quantity: Some(remaining.parse().unwrap()),
+        }
+    }
+
+    fn gap(target: &str, orders: &[OpenOrder]) -> Result<CashTarget> {
+        let instrument: OnlyInstrumentId = "BTCUSDT.X".parse().unwrap();
+        let position =
+            ReadonlyPosition::new(instrument.clone(), "6".parse().unwrap(), None).unwrap();
+        let decision =
+            InstrumentDecision::target_quantity(target.parse().unwrap(), "resize").unwrap();
+        long_target_gap(&decision, &instrument, Some(&position), 2, orders)
+    }
+
+    #[test]
+    fn cash_targets_deduct_only_unfilled_same_side_quantity() {
+        use OnlyOrderSide::{Buy, Sell};
+        let qty = |s: &str| OnlyQuantity::new(s.parse().unwrap(), 2).unwrap();
+        assert_eq!(
+            gap("10", &[order(Buy, "4")]).unwrap(),
+            CashTarget::Unchanged
+        );
+        let partial = OpenOrder {
+            status: OpenOrderStatus::Known(OnlyOrderStatus::PartiallyFilled),
+            filled_quantity: "2".parse().unwrap(),
+            ..order(Buy, "2")
+        };
+        assert_eq!(
+            gap("10", &[partial]).unwrap(),
+            CashTarget::Change(Buy, qty("2"))
+        );
+        assert_eq!(
+            gap("2", &[order(Sell, "1")]).unwrap(),
+            CashTarget::Change(Sell, qty("3"))
+        );
+        assert_eq!(gap("0", &[]).unwrap(), CashTarget::Change(Sell, qty("6")));
+        assert!(gap("6.001", &[]).is_err());
+    }
+
+    #[test]
+    fn conflicting_or_unconfirmed_orders_block_the_target_until_reconciled() {
+        use OnlyOrderSide::{Buy, Sell};
+        for order in [
+            OpenOrder {
+                status: OpenOrderStatus::Unknown,
+                ..order(Buy, "1")
+            },
+            OpenOrder {
+                status: OpenOrderStatus::Known(OnlyOrderStatus::PendingCancel),
+                ..order(Buy, "1")
+            },
+            OpenOrder {
+                remaining_quantity: None,
+                ..order(Buy, "1")
+            },
+        ] {
+            assert_eq!(
+                gap("8", &[order]).unwrap(),
+                CashTarget::Blocked("CALLBACK_OPEN_ORDER_UNRESOLVED")
+            );
+        }
+        for (target, order) in [
+            ("6", order(Buy, "1")),
+            ("7", order(Sell, "1")),
+            ("7", order(Buy, "2")),
+            ("7", order(Buy, "0")),
+            (
+                "7",
+                OpenOrder {
+                    instrument: "OTHER.X".parse().unwrap(),
+                    ..order(Buy, "1")
+                },
+            ),
+        ] {
+            assert_eq!(
+                gap(target, &[order]).unwrap(),
+                CashTarget::Blocked("CALLBACK_OPEN_ORDER_CONFLICT")
+            );
+        }
+        let hold = InstrumentDecision::hold("pending").unwrap();
+        let unknown = OpenOrder {
+            status: OpenOrderStatus::Unknown,
+            ..order(Buy, "1")
+        };
+        let instrument = unknown.instrument.clone();
+        assert_eq!(
+            long_target_gap(&hold, &instrument, None, 2, &[unknown]).unwrap(),
+            CashTarget::Unchanged
+        );
+    }
+
+    #[test]
+    fn cash_target_without_frozen_limit_remains_a_market_order() {
+        let decision = InstrumentDecision::target_quantity("2".parse().unwrap(), "buy").unwrap();
+        let intent = long_target_intent(&decision, &"BTCUSDT.X".parse().unwrap(), None, 2, "test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(intent.side(), OnlyOrderSide::Buy);
+        assert_eq!(intent.order_type(), OnlyOrderType::Market);
+        assert_eq!(intent.limit_price(), None);
+        assert_eq!(intent.quantity(), Some(&"2".parse().unwrap()));
+    }
 
     #[test]
     fn cash_callback_rejects_an_explicit_contract_order() {

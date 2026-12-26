@@ -149,7 +149,7 @@ fn generation_operator(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCo
                  OnlyAlpha runtime-generation extend-strategy-research\n\
                  OnlyAlpha runtime-generation extend-manual-backtest\n\
                  OnlyAlpha runtime-generation install\n\
-                 OnlyAlpha runtime-generation issue-backtest-release <Generation>\n\
+                 OnlyAlpha runtime-generation issue-backtest-release <Generation> [分钟 profile]\n\
                  OnlyAlpha runtime-generation grant-backtest-source <操作 UUID> <主体> <Integration UUID> <修订摘要> <来源 ID> <环境> <标的>\n\
                  OnlyAlpha runtime-generation revoke-backtest-source <操作 UUID> <主体> <Integration UUID> <修订摘要> <来源 ID> <环境> <标的>\n\
                  OnlyAlpha runtime-generation observe-backtest-source <操作 UUID>\n\
@@ -164,9 +164,14 @@ fn generation_operator(args: impl Iterator<Item = std::ffi::OsString>) -> ExitCo
         Some(["extend-strategy-research"]) => Command::ExtendStrategyResearch,
         Some(["extend-manual-backtest"]) => Command::ExtendManualBacktest,
         Some(["install"]) => Command::Install,
-        Some(["issue-backtest-release", generation]) => {
-            Command::IssueBacktestRelease { generation }
-        }
+        Some(["issue-backtest-release", generation]) => Command::IssueBacktestRelease {
+            generation,
+            profile: None,
+        },
+        Some(["issue-backtest-release", generation, profile]) => Command::IssueBacktestRelease {
+            generation,
+            profile: Some(profile),
+        },
         Some(
             [
                 verb @ ("grant-backtest-source" | "revoke-backtest-source"),

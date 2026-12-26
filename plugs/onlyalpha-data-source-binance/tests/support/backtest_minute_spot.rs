@@ -1,5 +1,6 @@
 //! 官方现货分钟柱、冻结的模拟限价和单一 Runtime 交易链的整日对账。
 
+use super::goldens::native_registry;
 use bigdecimal::BigDecimal;
 use onlyalpha_broker::{Scope, digest};
 use onlyalpha_broker_virtual::VirtualBroker;
@@ -8,28 +9,30 @@ use onlyalpha_data_source_binance::{
 };
 use onlyalpha_domain::{
     base::OnlyDomainModel,
-    enums::{OnlyOffset, OnlyOrderSide, OnlyOrderType, OnlyTimeInForce},
-    execution::{OnlyOrderRequest, OnlyOrderRequestInput},
-    identifiers::OnlyInstrumentId,
+    enums::{OnlyOrderSide, OnlyOrderType},
+    execution::OnlyOrderRequest,
     market_rules::{OnlyStaticLimitRules, OnlyStaticLimitRulesInput},
     numeric::OnlyDecimal,
-    strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
     time::OnlyTimestamp,
-    value::{OnlyMoney, OnlyPrice, OnlyQuantity},
+    value::{OnlyMoney, OnlyPrice},
 };
-use onlyalpha_market_crypto::spot::{SpotRuleSnapshot, zero_fee_limit_replay_admission};
+use onlyalpha_market_crypto::spot::{
+    SpotRuleSnapshot, continuous_calendar, zero_fee_limit_replay_admission,
+};
 use onlyalpha_market_data::{finite_input::Axis, observations::FrozenMarketObservations};
 use onlyalpha_runtime::{
     CompletedSession, Error, EventOutcome, OnlyAlphaRuntime, RunBinding, RunConfiguration, Session,
-    StrategyPort, TradingRunState,
-    trading::{
-        backtest::{FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, Source},
-        execution::VirtualExecution,
-        spot_owner::{SpotSessionOwner, spot_execution_fingerprint},
+    TradingRunState,
+    trading::backtest::{
+        MemoryBacktestVenue, SingleInstrumentReplay, Source, SpotLimitBacktestRequest,
+        SpotLimitPolicy,
     },
 };
+use onlyalpha_strategy::{
+    callback::{CallbackStrategy, InstrumentStrategy, StrategyParameter, StrategySchedule},
+    definition::{FactorBinding, StrategyDefinition},
+};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, env, fs};
 
 const SPOT_SHA: &str = "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c";
 const MODEL: &str = "binance-spot-offline-minute-replay-v1";
@@ -37,61 +40,7 @@ const QUANTITY: &str = "0.00200";
 const INITIAL_CASH: &str = "1000.00000000";
 const SLOTS: usize = 1_440;
 
-struct RoundTrip {
-    orders: [(OnlyTimestamp, OnlyOrderSide, &'static str, &'static str); 2],
-}
-
-impl RoundTrip {
-    fn new() -> Self {
-        Self {
-            orders: [
-                (
-                    timestamp("2026-12-01T15:55:00Z"),
-                    OnlyOrderSide::Buy,
-                    "61050.00",
-                    "open-spot",
-                ),
-                (
-                    timestamp("2026-12-01T16:05:00Z"),
-                    OnlyOrderSide::Sell,
-                    "61060.00",
-                    "close-spot",
-                ),
-            ],
-        }
-    }
-}
-
-impl StrategyPort for RoundTrip {
-    fn decide(
-        &self,
-        instrument: &OnlyInstrumentId,
-        factors: &[NamedFactor],
-        account: &ReadonlyAccountState,
-    ) -> Result<Vec<OrderIntent>, Error> {
-        let Some((_, side, limit, reason)) = self
-            .orders
-            .iter()
-            .find(|order| &order.0 == account.timestamp())
-        else {
-            return Ok(Vec::new());
-        };
-        if !matches!(factors, [close] if close.name() == "close" && close.value().is_some()) {
-            return Err(Error("SPOT_MINUTE_REPLAY_CLOSE_FACTOR_MISSING".into()));
-        }
-        OrderIntent::new(
-            instrument.clone(),
-            *side,
-            OnlyOrderType::Limit,
-            QUANTITY.parse().unwrap(),
-            Some(limit.parse().unwrap()),
-            OnlyTimeInForce::Gtc,
-            reason,
-        )
-        .map(|intent| vec![intent])
-        .map_err(|error| Error(error.to_string()))
-    }
-}
+use super::minute_round_trip::SpotRoundTrip;
 
 pub(super) fn verify(spot_csv: &[u8]) {
     use super::{DAY_END_MS, DAY_START_MS, assert_research_close, close_factor};
@@ -114,11 +63,9 @@ pub(super) fn verify(spot_csv: &[u8]) {
     let snapshot = SpotRuleSnapshot::capture(model.clone(), start.clone(), MODEL).unwrap();
     let instrument = snapshot.model_instrument().unwrap();
     let spec = instrument.specification();
-    let id = spec.instrument_id().to_string();
     let quote = spec.quote_currency();
     let base = spec.base_currency().as_ref().unwrap();
     let price_precision = *spec.price_precision();
-    let quantity_precision = *spec.quantity_precision();
     let model_parameter = |index: usize, name: &str| {
         Some(
             model["filters"][index][name]
@@ -208,129 +155,133 @@ pub(super) fn verify(spot_csv: &[u8]) {
     }
     let panel = replay.panel();
     let input_pin = MemoryBacktestVenue::input_fingerprint(panel, inputs, terminal);
-    let factor = close_factor();
-    let strategy = RoundTrip::new();
-    let strategy_pin = digest(&json!([
-        MODEL,
-        factor.revision,
-        factor.expression_sha256(),
-        rules.content_fingerprint(),
-        QUANTITY,
-        strategy
-            .orders
-            .iter()
-            .map(|(at, side, price, reason)| json!([at.to_record(), side.as_str(), price, reason]))
-            .collect::<Vec<_>>(),
-    ]));
-    let artifact = original_sha256(&fs::read(env::current_exe().unwrap()).unwrap());
+    let factors = [close_factor()];
+    let (artifact, registry) = native_registry();
+    let calendar = continuous_calendar(MODEL, "BINANCE").unwrap();
+    let definition = StrategyDefinition::new(
+        StrategySchedule::InstrumentBarClose,
+        original_sha256(
+            &registry
+                .artifact_manifest(SpotRoundTrip::ENTRY_POINT)
+                .unwrap(),
+        ),
+        [(
+            "close".into(),
+            FactorBinding {
+                revision: factors[0].revision.clone(),
+                expression_sha256: factors[0].expression_sha256(),
+            },
+        )]
+        .into(),
+        [
+            (
+                "open_at_ns".into(),
+                StrategyParameter::Integer(DAY_START_MS * 1_000_000 + (15 * 60 + 55) * stride),
+            ),
+            (
+                "close_at_ns".into(),
+                StrategyParameter::Integer(DAY_START_MS * 1_000_000 + (16 * 60 + 5) * stride),
+            ),
+            (
+                "target_quantity".into(),
+                StrategyParameter::Decimal(QUANTITY.parse().unwrap()),
+            ),
+        ]
+        .into(),
+        replay.strategy_input(&calendar).unwrap(),
+    )
+    .unwrap();
+    let strategy = registry
+        .load(SpotRoundTrip::ENTRY_POINT, definition)
+        .unwrap();
+    let price = |value: &str| OnlyPrice::new(value.parse().unwrap(), price_precision).unwrap();
+    let policy = SpotLimitPolicy::new(rules.clone(), price("61050.00"), price("61060.00")).unwrap();
     let account = "spot-minute-day".parse().unwrap();
     let scope = Scope::backtest(
         &"backtest-input".parse().unwrap(),
         &"spot-minute-day".parse().unwrap(),
         &"virtual".parse().unwrap(),
         &account,
-        &artifact,
+        artifact,
     )
     .unwrap();
     let cash = OnlyMoney::new(INITIAL_CASH.parse().unwrap(), quote.clone()).unwrap();
-    let mut config = scope.record();
-    config["schema_version"] = json!(4);
-    config["account_checkpoint_version"] = json!(5);
-    config["currency"] = quote.to_record();
-    config["initial_cash"] = json!(INITIAL_CASH);
-    config["capitals"] = json!({"spot":INITIAL_CASH});
-    config["profiles"] =
-        json!({"spot":{"schema_version":1,"revision":strategy_pin,"instruments":[id],"rules":[]}});
-    config["instruments"] = json!([{
-        "schema_version":1,"id":id,"price_precision":price_precision,
-        "quantity_precision":quantity_precision,"multiplier":"1",
-    }]);
-    config["spot_balances"] = json!([
-        cash.to_record(),
-        OnlyMoney::new("0".parse().unwrap(), base.clone())
-            .unwrap()
-            .to_record()
-    ]);
-    config["spot_base_currencies"] = json!({(id):base.to_record()});
-    let configuration = RunConfiguration::from_record(config).unwrap();
+    let balances = [
+        cash.clone(),
+        OnlyMoney::new("0".parse().unwrap(), base.clone()).unwrap(),
+    ];
+    let configuration = RunConfiguration::spot_cash_backtest(
+        &scope,
+        &instrument,
+        &cash,
+        &balances,
+        &"spot".parse().unwrap(),
+        &cash,
+        strategy.definition(),
+    )
+    .unwrap();
     let matching = json!({
         "matching":{"type":"NEXT_BAR_CASH_SPOT"},
         "latency":{"submit_ns":0,"acceptance_ns":0,"fill_ns":0},
     });
-    let broker = VirtualBroker::new(scope.clone(), &artifact, cash, &matching).unwrap();
+    let broker = VirtualBroker::new(scope, artifact, cash, &matching).unwrap();
     let broker_binding = broker.source_binding().clone();
     let broker_source = digest(&broker_binding);
-    let rates = BTreeMap::new();
-    let binding = RunBinding::for_callback(
-        &configuration,
-        &artifact,
-        &input_pin,
-        &strategy_pin,
-        &strategy_pin,
-        &artifact,
-    )
-    .unwrap()
-    .with_execution_fingerprint(&spot_execution_fingerprint(&broker_source, &rates))
-    .unwrap();
-
-    let run = || {
-        let venue = MemoryBacktestVenue::new(
+    let bind = |policy: &SpotLimitPolicy| {
+        RunBinding::for_spot_limits(
             &configuration,
-            panel,
-            &artifact,
-            &matching,
-            &broker_source,
-            inputs,
-            terminal,
+            artifact,
             &input_pin,
-        )
-        .unwrap();
-        let owner = SpotSessionOwner::new(
-            Session::new(&configuration, &binding).unwrap(),
-            scope.clone(),
+            &strategy,
+            policy,
             &broker_source,
-            rates.clone(),
-            |intent: &OrderIntent, at: &OnlyTimestamp, _: &OnlyDecimal| {
-                let request = OnlyOrderRequest::new(OnlyOrderRequestInput {
-                    request_id: intent.reason_code().parse().unwrap(),
-                    instrument_id: intent.instrument().clone(),
-                    side: intent.side(),
-                    order_type: intent.order_type(),
-                    quantity: Some(
-                        OnlyQuantity::new(intent.quantity().unwrap().clone(), quantity_precision)
-                            .unwrap(),
-                    ),
-                    quote_budget: None,
-                    base_quantity_precision: None,
-                    time_in_force: intent.time_in_force(),
-                    account_id: Some(account.clone()),
-                    offset: OnlyOffset::None,
-                    price: Some(
-                        OnlyPrice::new(intent.limit_price().unwrap().clone(), price_precision)
-                            .unwrap(),
-                    ),
-                    stop_price: None,
-                    expire_time: None,
-                    tags: Vec::new(),
-                    metadata: BTreeMap::new(),
-                    execution_intent: None,
-                })
-                .unwrap();
-                zero_fee_limit_replay_admission(&rules, &instrument, &request, at)
+        )
+        .unwrap()
+    };
+    let binding = bind(&policy);
+    assert_eq!(
+        binding.record()["callback_execution"],
+        strategy.execution_fingerprint()
+    );
+    assert_eq!(
+        binding.record()["spot_limit_policy"]["rules"],
+        rules.to_record()
+    );
+    let runtime = OnlyAlphaRuntime::new().unwrap();
+    let start_task = |chosen| {
+        runtime.backtest_spot_limits(
+            SpotLimitBacktestRequest {
+                replay: &replay,
+                calendar: &calendar,
+                configuration: &configuration,
+                binding: &binding,
+                strategy: &strategy,
+                factors: &factors,
+                policy: chosen,
+                venue_config: &matching,
+                venue_source: &broker_source,
+                terminal_at: terminal,
+            },
+            |rules, request, at| {
+                zero_fee_limit_replay_admission(rules, &instrument, request, at)
                     .map_err(|error| Error(error.to_string()))
             },
         )
-        .unwrap();
-        let mut task = OnlyAlphaRuntime::new()
-            .unwrap()
-            .backtest_with_ports(
-                FrozenReplay::new(panel, panel.snapshot(), panel.content_digest()).unwrap(),
-                &configuration,
-                vec![close_factor().expression],
-                RoundTrip::new(),
-                VirtualExecution::new(owner, venue).unwrap(),
-            )
-            .unwrap();
+    };
+    let altered =
+        SpotLimitPolicy::new(rules.clone(), price("61049.99"), price("61060.00")).unwrap();
+    assert_ne!(binding.fingerprint(), bind(&altered).fingerprint());
+    assert!(
+        matches!(start_task(&altered), Err(Error(code)) if code == "BACKTEST_REPLAY_SPOT_LIMIT_BINDING")
+    );
+    let altered_sell =
+        SpotLimitPolicy::new(rules.clone(), price("61050.00"), price("61060.01")).unwrap();
+    assert_ne!(binding.fingerprint(), bind(&altered_sell).fingerprint());
+    assert!(
+        matches!(start_task(&altered_sell), Err(Error(code)) if code == "BACKTEST_REPLAY_SPOT_LIMIT_BINDING")
+    );
+    let run = || {
+        let mut task = start_task(&policy).unwrap();
         let mut observed = Vec::with_capacity(SLOTS);
         let mut decisions = Vec::new();
         let status = task
@@ -340,7 +291,14 @@ pub(super) fn verify(spot_csv: &[u8]) {
                     observed.push((bar.timestamp().clone(), value.to_string().parse().unwrap()));
                     if !bar.intents().is_empty() {
                         assert_eq!(bar.intents().len(), 1);
-                        decisions.push(bar.timestamp().clone());
+                        let intent = bar.intents()[0].intent();
+                        assert_eq!(intent.order_type(), OnlyOrderType::Limit);
+                        assert_eq!(intent.quantity(), Some(&QUANTITY.parse().unwrap()));
+                        decisions.push((
+                            bar.timestamp().clone(),
+                            intent.side(),
+                            intent.limit_price().unwrap().clone(),
+                        ));
                     }
                 }
                 Ok(())
@@ -349,14 +307,58 @@ pub(super) fn verify(spot_csv: &[u8]) {
         assert!(matches!(status, TradingRunState::Drained));
         assert_eq!(
             decisions,
-            strategy.orders.each_ref().map(|(at, _, _, _)| at.clone())
+            [
+                (
+                    timestamp("2026-12-01T15:55:00Z"),
+                    OnlyOrderSide::Buy,
+                    "61050.00".parse().unwrap()
+                ),
+                (
+                    timestamp("2026-12-01T16:05:00Z"),
+                    OnlyOrderSide::Sell,
+                    "61060.00".parse().unwrap()
+                ),
+            ]
         );
-        let (_, _, _, execution) = task.into_parts();
-        let (owner, venue) = execution.into_parts();
-        let checkpoint = venue.spot_replay_checkpoint(owner.session()).unwrap();
-        let completed_venue = venue.finish().unwrap();
+        let rows = task.decisions();
+        assert_eq!(rows.len(), SLOTS);
+        let mut unique = std::collections::BTreeSet::new();
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.input_identity, inputs.records()[i].identity());
+            assert!(unique.insert(&row.decision_identity));
+            assert_eq!(row.at, observed[i].0);
+            assert_eq!(row.account.timestamp(), &row.at);
+            assert_eq!(row.factors.get("close").unwrap(), Some(&observed[i].1));
+            assert!(row.open_orders.is_empty());
+            assert_eq!(row.decision_block, None);
+            let minute = i + 1;
+            let (target, reason, side) = match minute {
+                955 => (Some(QUANTITY), "open-spot", Some(OnlyOrderSide::Buy)),
+                965 => (Some("0"), "close-spot", Some(OnlyOrderSide::Sell)),
+                _ => (None, "hold-spot", None),
+            };
+            assert_eq!(row.decision.reason(), reason);
+            assert_eq!(
+                row.decision.quantity(),
+                target.map(|value| value.parse().unwrap()).as_ref()
+            );
+            assert_eq!(row.intent.as_ref().map(|intent| intent.side()), side);
+            if let Some(intent) = &row.intent {
+                assert_eq!(intent.reason_code(), row.decision_identity);
+            }
+            if (956..=965).contains(&minute) {
+                assert_eq!(row.account.positions().len(), 1);
+                assert_eq!(
+                    row.account.positions()[0].quantity(),
+                    &QUANTITY.parse().unwrap()
+                );
+            } else {
+                assert!(row.account.positions().is_empty());
+            }
+        }
+        let checkpoint = task.spot_replay_checkpoint().unwrap();
+        let (completed, completed_venue) = task.finish().unwrap();
         let source_trace = completed_venue.spot_source_trace().unwrap();
-        let completed = owner.finish_with_venue(&completed_venue).unwrap();
         (completed, checkpoint, source_trace, observed)
     };
     let (completed, (checkpoint, checkpoint_digest), (source_bytes, source_digest), observed) =
@@ -375,6 +377,18 @@ pub(super) fn verify(spot_csv: &[u8]) {
     assert_eq!(binding.record()["input_pin"], input_pin);
     verify_economics(&completed, &observed, spot_csv);
 
+    assert!(
+        Session::restore_spot_prefix(
+            &configuration,
+            &bind(&altered),
+            &broker_binding,
+            &broker_source,
+            65_536,
+            &checkpoint,
+            &checkpoint_digest,
+        )
+        .is_err()
+    );
     let restore = |record: &Value, digest: &str| {
         Session::restore_spot_prefix(
             &configuration,
@@ -386,6 +400,38 @@ pub(super) fn verify(spot_csv: &[u8]) {
             digest,
         )
     };
+    // 使用冻结交易规则和标的独立重算两次准入原件，包含本金、规则来源和请求摘要。
+    let admissions = checkpoint["applied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["op"] == "ADMIT")
+        .collect::<Vec<_>>();
+    assert_eq!(admissions.len(), 2);
+    for row in admissions {
+        let payload = &row["payload"];
+        let order = OnlyOrderRequest::from_record(&payload["request"]).unwrap();
+        let at = OnlyTimestamp::from_unix_nanos(row["time"].as_u64().unwrap().into());
+        let expected = zero_fee_limit_replay_admission(&rules, &instrument, &order, &at).unwrap();
+        let mut market_input = payload.clone();
+        let order_id = market_input
+            .as_object_mut()
+            .unwrap()
+            .remove("order")
+            .unwrap();
+        assert!(order_id.as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(market_input, expected);
+    }
+    let mut repriced = checkpoint.clone();
+    let first_order = repriced["applied"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|input| input["op"] == "ADMIT")
+        .unwrap();
+    first_order["payload"]["request"]["price"] = price("61049.99").to_record();
+    assert!(matches!(restore(&repriced, &digest(&repriced)),
+        Err(error) if error.0 == "BACKTEST_REPLAY_SPOT_LIMIT_ADMISSION"));
     let (mut restored, restored_broker) = restore(&checkpoint, &checkpoint_digest).unwrap();
     for sequence in 1..=restored.sequence() {
         restored.acknowledge(sequence).unwrap();

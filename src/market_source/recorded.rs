@@ -31,16 +31,17 @@ fn proof(error: SourceProofError) -> Error {
     }
 }
 
-/// A completed source grant is scoped to the original Integration. A market
-/// revision and its physical presence grant no rights on their own.
-async fn require_source_grant(
+/// 核对这一主体在准确来源角色上的最新授权。调用方另验原 Integration、角色与封存原件。
+pub(crate) async fn require_subject_source_grant(
     tx: &AuthorityTransaction<'_, '_>,
     subject: &AuthenticatedSubject,
     source: &Value,
-    active: bool,
 ) -> Result<()> {
     let id = CommandId::parse(field(source, "integration_id")?)?;
     let revision = field(source, "integration_revision_fingerprint")?;
+    if !super::is_digest(revision) {
+        return Err(Error::Invalid);
+    }
     let source_id = field(source, "source_id")?;
     let environment = field(source, "environment")?;
     let instrument = field(source, "instrument_id")?;
@@ -75,6 +76,18 @@ async fn require_source_grant(
     if !allowed.is_some_and(|row| row.get::<_, bool>(0)) {
         return Err(Error::Denied);
     }
+    Ok(())
+}
+
+async fn require_source_grant(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    source: &Value,
+    active: bool,
+) -> Result<Value> {
+    require_subject_source_grant(tx, subject, source).await?;
+    let id = CommandId::parse(field(source, "integration_id")?)?;
+    let revision = field(source, "integration_revision_fingerprint")?;
     let publication = if !active {
         integration::verify_revision(tx.sql(), tx.semantic_store(), &id, revision).await?
     } else {
@@ -83,15 +96,17 @@ async fn require_source_grant(
     let original = &publication["publication"];
     let profile = &original["installation"]["profile"];
     if original["type_id"] != field(source, "expected_type_id")?
-        || profile["source_id"] != source_id
-        || profile["environment"] != environment
+        || profile["source_id"] != source["source_id"]
+        || profile["environment"] != source["environment"]
+        || (original["type_id"] == integration::USDM_CONTRACT_TYPE
+            && source["instrument_id"] != integration::USDM_INSTRUMENT)
     {
         return Err(Error::Denied);
     }
     if active {
         integration::verify_installed(tx.semantic_store(), &publication)?;
     }
-    Ok(())
+    Ok(publication)
 }
 
 struct SelectedRevision {
@@ -104,6 +119,7 @@ struct SelectedRevision {
 async fn recorded_selection(
     tx: &AuthorityTransaction<'_, '_>,
     source: &Value,
+    publication: &Value,
 ) -> Result<SelectedRevision> {
     let revision = field(source, "market_data_revision_fingerprint")?;
     if !super::is_digest(revision) {
@@ -172,6 +188,16 @@ async fn recorded_selection(
         || scope["instrument_id"] != source["instrument_id"]
     {
         return Err(Error::Denied);
+    }
+    if source["expected_type_id"] == integration::USDM_CONTRACT_TYPE {
+        let installation = &publication["publication"]["installation"];
+        if capability != onlyalpha_wasm_host::frozen_source::EXECUTION_WORLD
+            || manifest != installation["configuration"]["objects"]
+            || scope != super::acquisition::contract_scope(installation, &binding)
+                .map_err(|_| Error::Corrupt)?
+        {
+            return Err(Error::Corrupt);
+        }
     }
     let confirmed = publication::original_archive_revision(tx, &scope, &binding, &acquisition)
         .await
@@ -301,9 +327,9 @@ pub(crate) async fn authorize_backtest_source(
     subject: &AuthenticatedSubject,
     source: &Value,
 ) -> Result<()> {
-    require_source_grant(tx, subject, source, source.get("kind").is_none()).await?;
+    let original = require_source_grant(tx, subject, source, source.get("kind").is_none()).await?;
     if source.get("kind").is_some() {
-        let selected = recorded_selection(tx, source).await?;
+        let selected = recorded_selection(tx, source, &original).await?;
         let scope = catalog::Scope::parse(&selected.scope).map_err(proof)?;
         catalog::Catalog::new(tx)
             .load(field(source, "market_data_revision_fingerprint")?, &scope)
@@ -318,9 +344,9 @@ pub(crate) async fn check_backtest_source_access(
     subject: &AuthenticatedSubject,
     source: &Value,
 ) -> Result<()> {
-    require_source_grant(tx, subject, source, false).await?;
+    let original = require_source_grant(tx, subject, source, false).await?;
     if source.get("kind").is_some() {
-        recorded_selection(tx, source).await?;
+        recorded_selection(tx, source, &original).await?;
     }
     Ok(())
 }
@@ -340,8 +366,8 @@ pub(crate) async fn select_recorded_bars(
     if source["kind"] != "RECORDED_REVISION" {
         return Err(Error::Invalid);
     }
-    require_source_grant(tx, subject, source, false).await?;
-    let selected = recorded_selection(tx, source).await?;
+    let original = require_source_grant(tx, subject, source, false).await?;
+    let selected = recorded_selection(tx, source, &original).await?;
     let cut = super::load_catalog(
         tx,
         field(source, "market_data_revision_fingerprint")?,

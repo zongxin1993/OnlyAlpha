@@ -111,6 +111,9 @@
           },
           "preparation_fingerprint": {
             "type": "string"
+          },
+          "profile": {
+            "type": "string"
           }
         },
         "required": [
@@ -174,6 +177,9 @@
           "preparation_command_id": {
             "type": "string"
           },
+          "profile": {
+            "type": "string"
+          },
           "release_manifest_fingerprint": {
             "type": "string"
           },
@@ -201,7 +207,8 @@
       },
       "Market": {
         "enum": [
-          "BINANCE_SPOT"
+          "BINANCE_SPOT",
+          "BINANCE_USDM"
         ],
         "type": "string"
       },
@@ -710,6 +717,18 @@
           "bar_count": {
             "type": "string"
           },
+          "benchmark": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "closed_cycles": {
+            "type": "string"
+          },
           "currency": {
             "type": "string"
           },
@@ -743,6 +762,9 @@
           "instrument_id": {
             "type": "string"
           },
+          "maintenance_required": {
+            "type": "string"
+          },
           "margin": {
             "type": "string"
           },
@@ -756,6 +778,12 @@
             "type": "string"
           },
           "net_pnl": {
+            "type": "string"
+          },
+          "peak_margin": {
+            "type": "string"
+          },
+          "profile": {
             "type": "string"
           },
           "publication_fingerprint": {

@@ -109,6 +109,16 @@ pub struct WasmMarketSession {
 }
 
 impl WasmMarketSession {
+    /// 按冻结原件新开一个零导入市场会话。逐次核对摘要、声明、world 和预算。
+    /// 相同工件只复用编译码，每个会话各自拥有 Store 和资源句柄，随会话释放。
+    pub fn open_frozen(
+        bytes: &[u8],
+        installation: MarketInstallation,
+        budget: ResourceBudget,
+    ) -> Result<Self> {
+        MarketDefinition::open_frozen(bytes, installation, budget)
+    }
+
     pub fn artifact_sha256(&self) -> &str {
         self.definition.artifact()
     }

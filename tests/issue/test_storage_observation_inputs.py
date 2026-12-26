@@ -18,13 +18,15 @@ from support.libraries import checked_discovery
 def check_http_receipts():
     facts = []
     history = {}
-    # A、B 各一对正式发布，再加一对在途取消。每次都应有独立、可反查的原回执。
-    for index, kind in enumerate(("RESEARCH", "BACKTEST") * 3, 1):
+    # A 发布双市场研究、旧回测和双市场分钟回测，B 发布一对，最后再取消一对。
+    kinds = ("RESEARCH", "RESEARCH", "BACKTEST", "BACKTEST", "BACKTEST",
+             "RESEARCH", "BACKTEST", "RESEARCH", "BACKTEST")
+    for index, kind in enumerate(kinds, 1):
         command = str(UUID(int=index, version=4))
         run = derived_run(kind, command)
         facts.append(f"receipt {kind} {run} {command}")
         history[kind, run, command] = str(index)
-    for n in (2, 4):
+    for n in (2, 4, 6, 8):
         reject("预期工作集", verify_change, {}, dict(list(history.items())[:n]), facts[:n], HTTP_PUBLICATION)
     reject("重复", verify_change, {}, history, facts[:-1] + [facts[1]], HTTP_PUBLICATION)
     reject("新增作业", verify_change, {}, {}, facts, HTTP_PUBLICATION)

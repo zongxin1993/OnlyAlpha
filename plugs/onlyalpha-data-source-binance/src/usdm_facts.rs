@@ -147,7 +147,6 @@ pub fn funding_boundary(
     )
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn controlled_funding_boundary(
     raw: &Value,
     c: &Context<'_>,

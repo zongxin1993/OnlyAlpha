@@ -428,6 +428,17 @@ impl<'a> Scope<'a> {
                         && binding["contract"] == "ONLYALPHA_FROZEN_BACKTEST_V1"
                         && binding["admission_fingerprint"] == admission_id
                         && auth["contract"] == "ONLYALPHA_BACKTEST_ADMISSION_V3"
+                        && (if spec["profile"]=="BTC_SPOT_NEXT_OPEN_BACKTEST_V1" {
+                            binding.get("profile").is_none() && spec.get("market").is_none() && auth.get("profile").is_none()
+                        } else {
+                            matches!((spec["profile"].as_str(),spec["market"].as_str(),spec["source"]["instrument_id"].as_str()),
+                                (Some("BTC_SPOT_MINUTE_BACKTEST_V1"),Some("BINANCE_SPOT"),Some("BTCUSDT.BINANCE"))|
+                                (Some("BTC_USDM_MINUTE_BACKTEST_V1"),Some("BINANCE_USDM"),Some("BTCUSDT-PERP.BINANCE")))
+                                && binding["profile"]==spec["profile"] && binding["market"]==spec["market"]
+                                && auth["profile"]==spec["profile"] && auth["market"]==spec["market"]
+                                && binding["strategy_fingerprint"]==spec["strategy_fingerprint"]
+                                && binding["release_manifest_fingerprint"]==spec["release_manifest_fingerprint"]
+                        })
                         && auth["schema_version"] == 3
                         && auth["specification_fingerprint"] == spec_id
                         && auth["owner"] == self.owner

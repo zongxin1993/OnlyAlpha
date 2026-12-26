@@ -10,17 +10,12 @@ use onlyalpha_data_source_binance::{
 };
 use onlyalpha_domain::{
     base::OnlyDomainModel,
-    enums::{OnlyOrderSide, OnlyTimeInForce},
+    enums::OnlyOrderSide,
     funding::{FundingReplay, FundingTiming},
     market::OnlyBar,
     market_source::OnlyMarketSourceCut,
     numeric::OnlyDecimal,
-    strategy::OrderIntent,
     time::OnlyTimestamp,
-    trading::{
-        OnlyCloseScope, OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionEffect,
-        OnlyPositionMode, OnlyPositionSide,
-    },
     value::OnlyMoney,
 };
 use onlyalpha_execution::{FiniteFundingSource, verify_finite_backtest_result_with_funding_source};
@@ -31,10 +26,7 @@ use onlyalpha_runtime::{
     trading::backtest::{PerpetualBacktestRequest, SingleInstrumentReplay, Source},
 };
 use onlyalpha_strategy::{
-    callback::{
-        CallbackStrategy, InstrumentContext, InstrumentDecision, InstrumentStrategy,
-        StrategyResult, StrategySchedule,
-    },
+    callback::{CallbackStrategy, InstrumentStrategy, StrategyParameter, StrategySchedule},
     definition::{FactorBinding, StrategyDefinition},
 };
 use serde_json::{Value, json};
@@ -89,53 +81,7 @@ const FUNDING: [(i64, i64, &str, &str, &str); 3] = [
 ];
 const FUNDING_APPLICATION: i64 = FUNDING[2].0 + MINUTE_NS;
 
-pub(super) struct DayLong;
-
-impl InstrumentStrategy for DayLong {
-    const ENTRY_POINT: &'static str = "official_minute_usdm_day_long";
-    const INSTANCE: Self = Self;
-    const FACTORS: &'static [&'static str] = &["close"];
-
-    fn on_bar(&self, context: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
-        let (side, effect, constraint, price, reason) =
-            if context.time.as_of == &timestamp(BUY_SIGNAL) {
-                (
-                    OnlyOrderSide::Buy,
-                    OnlyPositionEffect::Open,
-                    OnlyExposureConstraint::None,
-                    BUY_LIMIT,
-                    "open on day signal",
-                )
-            } else if context.time.as_of == &timestamp(SELL_SIGNAL) {
-                (
-                    OnlyOrderSide::Sell,
-                    OnlyPositionEffect::Close,
-                    OnlyExposureConstraint::ReduceOnly,
-                    SELL_LIMIT,
-                    "reduce on day signal",
-                )
-            } else {
-                return InstrumentDecision::hold("outside the two frozen signals");
-            };
-        assert!(context.factors.get("close")?.is_some());
-        let execution = OnlyExecutionIntent::new(
-            side,
-            OnlyPositionSide::Long,
-            effect,
-            OnlyCloseScope::Any,
-            constraint,
-            OnlyPositionMode::Netting,
-        )?;
-        InstrumentDecision::contract_order(OrderIntent::contract_limit(
-            context.instrument.clone(),
-            execution,
-            QUANTITY.parse()?,
-            price.parse()?,
-            OnlyTimeInForce::Gtc,
-            reason,
-        )?)
-    }
-}
+use super::minute_round_trip::UsdmDayLong;
 
 pub(super) fn verify(
     contract_csv: &[u8],
@@ -232,7 +178,11 @@ pub(super) fn verify(
     let factors = [close_factor()];
     let definition = StrategyDefinition::new(
         StrategySchedule::InstrumentBarClose,
-        original_sha256(&registry.artifact_manifest(DayLong::ENTRY_POINT).unwrap()),
+        original_sha256(
+            &registry
+                .artifact_manifest(UsdmDayLong::ENTRY_POINT)
+                .unwrap(),
+        ),
         [(
             "close".into(),
             FactorBinding {
@@ -241,11 +191,30 @@ pub(super) fn verify(
             },
         )]
         .into(),
-        Default::default(),
+        [
+            ("open_at_ns".into(), StrategyParameter::Integer(BUY_SIGNAL)),
+            (
+                "close_at_ns".into(),
+                StrategyParameter::Integer(SELL_SIGNAL),
+            ),
+            (
+                "quantity".into(),
+                StrategyParameter::Decimal(QUANTITY.parse().unwrap()),
+            ),
+            (
+                "buy_limit".into(),
+                StrategyParameter::Decimal(BUY_LIMIT.parse().unwrap()),
+            ),
+            (
+                "sell_limit".into(),
+                StrategyParameter::Decimal(SELL_LIMIT.parse().unwrap()),
+            ),
+        ]
+        .into(),
         replay.strategy_input(&calendar).unwrap(),
     )
     .unwrap();
-    let strategy = registry.load(DayLong::ENTRY_POINT, definition).unwrap();
+    let strategy = registry.load(UsdmDayLong::ENTRY_POINT, definition).unwrap();
     let revision = strategy.definition().fingerprint();
 
     let mut config = model_configuration();

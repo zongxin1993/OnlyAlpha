@@ -144,6 +144,25 @@ fn requested_scope(request: &FrozenRequest, declaration: &Value, binding: &str) 
     Ok(scope)
 }
 
+/// USD-M 成交柱以插件声明的原来源身份和完整 UTC 日封存。读取窗口可在封存后缩小。
+pub(super) fn contract_scope(installation: &Value, binding: &str) -> Result<Value> {
+    const DAY_MS: i64 = 86_400_000;
+    let start_ms = installation["configuration"]["day_start_ms"]
+        .as_i64()
+        .filter(|start| *start >= 0 && *start % DAY_MS == 0)
+        .ok_or(Mismatch)?;
+    requested_scope(
+        &FrozenRequest {
+            instrument: integration::USDM_INSTRUMENT.to_owned(),
+            minutes: 1,
+            start_ms,
+            end_ms: start_ms.checked_add(DAY_MS).ok_or(Mismatch)?,
+        },
+        &installation["profile"]["frozen_scope"],
+        binding,
+    )
+}
+
 pub(crate) async fn import(
     subject: &AuthenticatedSubject,
     settings: &PostgresSettings,
@@ -250,6 +269,11 @@ async fn acquire(
     };
     let binding = source.binding(namespace)?;
     let scope = requested_scope(&request, declaration, &binding)?;
+    if record["type_id"] == integration::USDM_CONTRACT_TYPE
+        && (history || scope != contract_scope(&record["installation"], &binding)?)
+    {
+        return Err(InvalidRequest.into());
+    }
     let capture_id = fingerprint(&json!([binding, scope]))?;
     let read_source = async |retained: bool| -> Result<(FrozenOutput, FrozenObject)> {
         if history {

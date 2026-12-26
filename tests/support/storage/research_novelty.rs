@@ -12,7 +12,7 @@ use tokio_postgres::NoTls;
 
 use super::{
     WAIT, factor_confirmation::publish_test_factor, isolated_config, required,
-    research_dataset::import_research_sample, research_operator::Operator,
+    research_dataset::import_research_sample, research_day, research_operator::Operator,
     runtime_generation::deployment, subject, unique_command,
 };
 
@@ -28,6 +28,8 @@ const MANUAL_EXTENSION: &[&str] = &["runtime-generation", "extend-manual-backtes
 pub(super) struct ResearchFixture {
     binary: PathBuf,
     request: Value,
+    pub(super) ready: Value,
+    pub(super) day: Option<research_day::SealedDay>,
 }
 
 impl ResearchFixture {
@@ -45,12 +47,62 @@ impl ResearchFixture {
         drop(stage);
         assert_eq!(source["scope"]["start_ns"], SOURCE_START);
         assert_eq!(source["scope"]["end_ns"], SOURCE_END);
+        Self::for_source(
+            binary,
+            generation,
+            "Mean($close, 3)",
+            &source["scope"],
+            &source["revision_fingerprint"],
+            OBSERVATION_START..OBSERVATION_END,
+        )
+        .await
+    }
+
+    pub(super) async fn for_days(
+        binary: PathBuf,
+        generation: String,
+        sources: &Value,
+    ) -> [Self; 2] {
+        let mut operator = Operator::open(&binary, OPERATOR);
+        let [spot, usdm] = research_day::recorded_days(&mut operator, sources).await;
+        operator.close().await;
+        // 只发布并构建一次。两个市场各自分配研究准备和创建命令，不能换成同名的另一修订。
+        let mut first = Self::for_source(
+            binary,
+            generation,
+            "$close",
+            spot.scope(),
+            spot.revision(),
+            research_day::OBSERVATIONS,
+        )
+        .await;
+        first.day = Some(spot);
+        let mut request = first.request.clone();
+        request["source_scope"] = usdm.scope().clone();
+        request["source_revision_fingerprint"] = usdm.revision().clone();
+        let second = Self {
+            binary: first.binary.clone(),
+            request,
+            ready: first.ready.clone(),
+            day: Some(usdm),
+        };
+        [first, second]
+    }
+
+    async fn for_source(
+        binary: PathBuf,
+        generation: String,
+        expression: &str,
+        scope: &Value,
+        revision: &Value,
+        observations: std::ops::Range<i64>,
+    ) -> Self {
         let asset_name = format!("novelty_{}", unique_command().as_str().replace('-', ""));
         let asset = json!({
             "factor_set":"onlyalpha.private",
             "factor_set_version":"1",
             "name":asset_name,
-            "expression":"Mean($close, 3)",
+            "expression":expression,
         });
         let stage = super::Stage::start("publish");
         let factor = publish_test_factor(&subject(), &asset_name, &asset.to_string()).await;
@@ -69,6 +121,11 @@ impl ResearchFixture {
             ready["factor_revision_fingerprint"],
             factor.revision_fingerprint()
         );
+        assert_eq!(ready["factor_id"], factor.factor_id());
+        assert_eq!(ready["source_sha256"], factor.source_sha256());
+        for key in ["parameters_fingerprint", "requested_parameters_fingerprint"] {
+            assert_eq!(ready[key], super::sha256(b"{}"));
+        }
         assert_eq!(
             operator
                 .call("observe_factor_ready", &factor_request)
@@ -78,17 +135,26 @@ impl ResearchFixture {
         );
         operator.close().await;
         let mut request = factor_request;
-        request["observations_start_ns"] = json!(OBSERVATION_START);
-        request["observations_end_ns"] = json!(OBSERVATION_END);
+        request["observations_start_ns"] = json!(observations.start);
+        request["observations_end_ns"] = json!(observations.end);
         request["forecast_bars"] = json!(1);
         request["sampling"] = json!({
             "expected_block_length":5, "replicates":4096, "confidence_bps":9500,
             "seed":"a4".repeat(32)
         });
-        request["source_revision_fingerprint"] = source["revision_fingerprint"].clone();
-        request["source_scope"] = source["scope"].clone();
+        request["source_revision_fingerprint"] = revision.clone();
+        request["source_scope"] = scope.clone();
         request["runtime_generation_fingerprint"] = json!(generation);
-        Self { binary, request }
+        Self {
+            binary,
+            request,
+            ready,
+            day: None,
+        }
+    }
+
+    pub(super) fn source_revision(&self) -> &Value {
+        &self.request["source_revision_fingerprint"]
     }
 
     pub(super) fn operator(&self) -> Operator {

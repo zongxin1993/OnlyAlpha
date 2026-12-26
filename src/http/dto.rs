@@ -18,6 +18,7 @@ macro_rules! record {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum Market {
     BinanceSpot,
+    BinanceUsdm,
 }
 
 record!(Failure { code: String });
@@ -103,6 +104,9 @@ record!(Manual {
     preparation_command_id: String,
     command_id: String,
     market: Market,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    profile: Option<String>,
     strategy_id: String,
     strategy_revision_fingerprint: String,
     source: RecordedSource,
@@ -115,6 +119,9 @@ record!(Preparation {
 });
 record!(Confirmation {
     market: Market,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    profile: Option<String>,
     preparation_command_id: String,
     command_id: String,
     preparation_fingerprint: String,
@@ -168,6 +175,21 @@ record!(Statistics {
     currency:String,trade_count:String,initial_cash:String,final_cash:String,
     initial_equity:String,final_equity:String,net_pnl:String,maximum_drawdown:String,
     fees:BTreeMap<String,String>,funding:String,margin:String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    profile:Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    closed_cycles:Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    peak_margin:Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    maintenance_required:Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    benchmark:Option<BTreeMap<String,String>>,
 });
 
 fn ns(raw: &str) -> Result<i64, Fault> {
@@ -230,12 +252,35 @@ impl Input for Research {
         Ok(body)
     }
 }
+impl Market {
+    fn select(
+        &self,
+        profile: Option<&str>,
+    ) -> Result<(&'static str, &'static str, &'static str), Fault> {
+        use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+        match (self, profile) {
+            (Self::BinanceSpot, None | Some("BTC_SPOT_NEXT_OPEN_BACKTEST_V1")) => Ok((
+                "BINANCE_SPOT",
+                "BTC_SPOT_NEXT_OPEN_BACKTEST_V1",
+                "BTCUSDT.BINANCE",
+            )),
+            (Self::BinanceSpot, Some(MINUTE_SPOT_PROFILE)) => {
+                Ok(("BINANCE_SPOT", MINUTE_SPOT_PROFILE, "BTCUSDT.BINANCE"))
+            }
+            (Self::BinanceUsdm, Some(MINUTE_USDM_PROFILE)) => {
+                Ok(("BINANCE_USDM", MINUTE_USDM_PROFILE, "BTCUSDT-PERP.BINANCE"))
+            }
+            _ => Err(Fault::UNSUPPORTED),
+        }
+    }
+}
 impl Input for Manual {
     fn record(self) -> Result<Value, Fault> {
         use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBarSemantic};
         validate_id(&self.command_id)?;
         validate_id(&self.preparation_command_id)?;
-        if self.source.instrument_id != "BTCUSDT.BINANCE" {
+        let (market, profile, instrument) = self.market.select(self.profile.as_deref())?;
+        if self.source.instrument_id != instrument {
             return Err(Fault::UNSUPPORTED);
         }
         let mut source = json!(self.source);
@@ -245,13 +290,18 @@ impl Input for Manual {
             .to_record();
         source["start_ns"] = ns(&self.source.start_ns)?.into();
         source["end_ns"] = ns(&self.source.end_ns)?.into();
-        Ok(json!({"preparation_command_id":self.preparation_command_id,
-            "input":{"schema_version":3,"profile":"BTC_SPOT_NEXT_OPEN_BACKTEST_V1",
+        let mut body = json!({"preparation_command_id":self.preparation_command_id,
+            "input":{"schema_version":3,"profile":profile,
             "origin":{"kind":"MANUAL_STRATEGY","strategy_id":self.strategy_id,
                 "strategy_revision_fingerprint":self.strategy_revision_fingerprint},
             "source":source,"release_manifest_fingerprint":self.release_manifest_fingerprint,
             "expected_active_generation":self.expected_active_generation,"initialize_fresh_runtime":false,
-            "backtest_command_id":self.command_id}}))
+            "backtest_command_id":self.command_id}});
+        if profile != "BTC_SPOT_NEXT_OPEN_BACKTEST_V1" {
+            body["input"]["schema_version"] = 4.into();
+            body["input"]["market"] = market.into();
+        }
+        Ok(body)
     }
 }
 impl Input for Confirmation {
@@ -259,8 +309,9 @@ impl Input for Confirmation {
         validate_id(&self.command_id)?;
         validate_id(&self.preparation_command_id)?;
         validate_pin(&self.preparation_fingerprint)?;
+        let (market, profile, _) = self.market.select(self.profile.as_deref())?;
         Ok(
-            json!({"command_id":self.command_id,"preparation_command_id":self.preparation_command_id,
+            json!({"market":market,"profile":profile,"command_id":self.command_id,"preparation_command_id":self.preparation_command_id,
             "preparation_fingerprint":self.preparation_fingerprint}),
         )
     }

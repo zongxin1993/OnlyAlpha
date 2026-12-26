@@ -102,6 +102,24 @@ where
         valuation_rates: BTreeMap<String, OnlyDecimal>,
         admission: P,
     ) -> Result<Self> {
+        if session
+            .binding()
+            .record()
+            .get("spot_limit_policy")
+            .is_some()
+        {
+            return Err(error("MEMORY_SPOT_LIMIT_CALLBACK_REQUIRED"));
+        }
+        Self::assemble(session, scope, venue_source, valuation_rates, admission)
+    }
+
+    pub(super) fn assemble(
+        session: Session,
+        scope: Scope,
+        venue_source: &str,
+        valuation_rates: BTreeMap<String, OnlyDecimal>,
+        admission: P,
+    ) -> Result<Self> {
         check_scope(session.configuration(), "BACKTEST", &scope)?;
         let config = session.configuration().record();
         let invalid = || error("MEMORY_SPOT_OWNER_CONFIGURATION");
@@ -222,6 +240,18 @@ where
     fn account(&self, at: &OnlyTimestamp) -> Result<ReadonlyAccountState> {
         self.strategy_account(at)?
             .ok_or_else(|| error("MEMORY_SPOT_EQUITY_UNAVAILABLE"))
+    }
+
+    fn instrument_open_orders(
+        &self,
+        at: &OnlyTimestamp,
+        instrument: &OnlyInstrumentId,
+    ) -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>> {
+        if instrument != &self.instrument || !self.session.has_frozen_spot_valuation_at(at) {
+            return Err(error("MEMORY_SPOT_ORDER_VIEW"));
+        }
+        let book = self.session.portfolio_book(at, vec![instrument.clone()])?;
+        Ok(book.open_orders().to_vec())
     }
 
     fn strategy_account(&self, at: &OnlyTimestamp) -> Result<Option<ReadonlyAccountState>> {

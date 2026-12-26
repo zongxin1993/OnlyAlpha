@@ -73,6 +73,11 @@ impl PreparationContract {
         if kind == RunCommandKind::Backtest {
             match input["schema_version"].as_u64() {
                 Some(2) => {}
+                Some(4) => {
+                    contract.schema_version = 4;
+                    contract.intent = "ONLYALPHA_BACKTEST_PREPARATION_V4";
+                    contract.accepted = "ONLYALPHA_ACCEPTED_BACKTEST_PREPARATION_V4";
+                }
                 Some(3) => {
                     contract.schema_version = 3;
                     contract.intent = "ONLYALPHA_BACKTEST_PREPARATION_V3";
@@ -123,7 +128,7 @@ pub(crate) async fn observe_original_command(
                         return Err(AdmissionError::Denied);
                     }
                     RunCommandKind::Backtest => {
-                        crate::market_source::check_backtest_source_access(
+                        crate::market_source::references::check_run_source_access(
                             authority,
                             subject,
                             &input["source"],

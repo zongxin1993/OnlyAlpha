@@ -3,10 +3,11 @@ use onlyalpha_domain::market::OnlyBar;
 use onlyalpha_json::{Value, json};
 use onlyalpha_wasm_host::{market_history::Window, spot_market::SpotMarket};
 
+use super::minute::{self, MinuteRules, Profile};
 use super::{
-    Access, Directory, Error, Journal, LIMIT, LoadedRuntime, Result, RuntimeGenerations, canonical_line,
-    checked_digest, digest, exact_fields, execution_advertised, market_rules::RuleOriginals,
-    parse_line, require_digest, signed, text, verify_installed, verify_retained_native,
+    Access, Directory, Error, Journal, LIMIT, LoadedRuntime, Result, RuntimeGenerations,
+    canonical_line, checked_digest, digest, exact_fields, market_rules::RuleOriginals, parse_line,
+    require_digest, signed, text, verify_installed, verify_retained_native,
 };
 use crate::admission::RunCommandKind;
 
@@ -15,6 +16,59 @@ const FINGERPRINT: &str = "release_manifest_fingerprint";
 const DIRECTORY: &[&str] = &["backtest-release-manifests"];
 
 pub(super) const CONTRACT: &str = "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V3";
+
+pub(super) fn release_profile(release: &Value) -> Result<&str> {
+    let profile = text(release, "profile")?;
+    match (
+        release["schema_version"].as_u64(),
+        text(release, "contract")?,
+    ) {
+        (Some(3), CONTRACT) if profile == BACKTEST_PROFILE => Ok(profile),
+        (Some(4), minute::CONTRACT) => {
+            let selected = Profile::parse(profile).map_err(|_| Error::Corrupt)?;
+            if release["execution_contract"] != selected.contract()
+                || release["market"] != selected.market()
+            {
+                return Err(Error::Corrupt);
+            }
+            Ok(profile)
+        }
+        _ => Err(Error::Corrupt),
+    }
+}
+
+enum Rules {
+    NextOpen(Box<RuleOriginals>),
+    Minute(Box<MinuteRules>),
+}
+
+impl Rules {
+    fn reopen(journal: &Journal, release: &Value) -> Result<Self> {
+        if release_profile(release)? == BACKTEST_PROFILE {
+            Ok(Self::NextOpen(Box::new(RuleOriginals::reopen(
+                journal, release,
+            )?)))
+        } else {
+            Ok(Self::Minute(Box::new(MinuteRules::reopen(
+                journal, release,
+            )?)))
+        }
+    }
+
+    fn manifest(&self, namespace: &str, installed: &Value) -> Result<Value> {
+        match self {
+            Self::NextOpen(rules) => manifest(namespace, installed, rules),
+            Self::Minute(rules) => rules.manifest(namespace, installed),
+        }
+    }
+
+    fn verify(&self, journal: &Journal) -> Result<()> {
+        match self {
+            Self::NextOpen(rules) => rules.verify(journal),
+            Self::Minute(rules) => rules.verify(journal),
+        }
+    }
+}
 
 /// Recreate V3 after the caller has verified the installation for its purpose.
 /// The release format itself cannot select an execution adapter.
@@ -49,9 +103,8 @@ fn read_release(journal: &Journal, fingerprint: &str) -> Result<Value> {
     let directory = journal.directory().open_path(DIRECTORY, false)?;
     let bytes = directory.read(&format!("{fingerprint}.json"), Access::Record, LIMIT)?;
     let release = parse_line(&bytes)?;
-    if release["schema_version"] != 3
-        || release["contract"] != CONTRACT
-        || !release["market_rule"].is_object()
+    release_profile(&release)?;
+    if !release["market_rule"].is_object()
         || !release["execution_market"]["installation"].is_object()
         || !release["simulation"].is_object()
         || release["execution_market_sha256"] != digest(&release["execution_market"])?
@@ -70,6 +123,7 @@ impl RuntimeGenerations {
         &self,
         generation: &str,
         deployment: &Directory,
+        minute: Option<Profile>,
     ) -> Result<ReleaseSelection> {
         super::diagnostic::backtest_issuer()?;
         require_digest(generation)?;
@@ -77,9 +131,19 @@ impl RuntimeGenerations {
         if loaded.manifest["runtime_generation_fingerprint"] != generation {
             return Err(Error::WrongImage);
         }
-        loaded.require_execution(RunCommandKind::Backtest)?;
-        let rules = RuleOriginals::selected(&self.namespace, deployment)?;
-        let release = manifest(&self.namespace, &loaded.installed, &rules)?;
+        let profile = minute.map_or(BACKTEST_PROFILE, Profile::name);
+        loaded.require_backtest_execution(profile)?;
+        let rules = match minute {
+            None => Rules::NextOpen(Box::new(RuleOriginals::selected(
+                &self.namespace,
+                deployment,
+            )?)),
+            Some(profile) => {
+                deployment.require_private()?;
+                Rules::Minute(Box::new(MinuteRules::selected(profile)?))
+            }
+        };
+        let release = rules.manifest(&self.namespace, &loaded.installed)?;
         Ok(ReleaseSelection {
             loaded,
             release,
@@ -112,7 +176,7 @@ impl RuntimeGenerations {
         &self,
         journal: &Journal,
         fingerprint: &str,
-    ) -> Result<(Value, Value, RuleOriginals)> {
+    ) -> Result<(Value, Value, Rules)> {
         let release = read_release(journal, fingerprint)?;
         let generation = text(&release, "runtime_generation_fingerprint")?;
         require_digest(generation)?;
@@ -120,16 +184,11 @@ impl RuntimeGenerations {
             return Err(Error::Missing);
         }
         let original = verify_retained_native(journal, generation)?;
-        // The retained Artifact2 and both original probes already agree on
-        // these exact, versioned pairs. Input-only images never issued V3.
-        if !original["loaded_image"]["execution_capabilities"]
-            .as_array()
-            .is_some_and(|pairs| pairs.iter().any(|pair| pair["kind"] == "BACKTEST"))
-        {
+        if !super::backtest_execution_advertised(release_profile(&release)?, &original)? {
             return Err(Error::RuleInstallation);
         }
-        let rules = RuleOriginals::reopen(journal, &release)?;
-        if release != manifest(&self.namespace, &original, &rules)? {
+        let rules = Rules::reopen(journal, &release)?;
+        if release != rules.manifest(&self.namespace, &original)? {
             return Err(Error::Corrupt);
         }
         journal.verify()?;
@@ -158,6 +217,7 @@ impl RuntimeGenerations {
             self.historical_release(&journal, text(input, FINGERPRINT)?)?;
         if journal.history().binding(work) != Some(binding)
             || release["runtime_generation_fingerprint"] != generation
+            || release["profile"] != input["profile"]
             || accepted["semantic_store_id"] != self.namespace
         {
             return Err(Error::WorkBindingConflict);
@@ -177,19 +237,44 @@ impl RuntimeGenerations {
         generation: &str,
         callback: &Value,
     ) -> Result<(Value, [Vec<u8>; 4])> {
+        self.rule_originals(fingerprint, generation, callback, false)
+    }
+
+    pub(crate) fn minute_originals(
+        &self,
+        fingerprint: &str,
+        generation: &str,
+        callback: &Value,
+    ) -> Result<(Value, [Vec<u8>; 4])> {
+        self.rule_originals(fingerprint, generation, callback, true)
+    }
+
+    fn rule_originals(
+        &self,
+        fingerprint: &str,
+        generation: &str,
+        callback: &Value,
+        minute: bool,
+    ) -> Result<(Value, [Vec<u8>; 4])> {
         let journal = self.journal(false)?;
         let (release, installed, rules) = self.historical_release(&journal, fingerprint)?;
         if release["runtime_generation_fingerprint"] != generation
             || release["artifact_sha256"] != callback["executable_sha256"]
+            || (minute && release["model"]["entry_point"] != callback["entry_point"])
             || installed["catalog"]["catalog_generation_fingerprint"]
                 != callback["catalog_generation_fingerprint"]
-            || !execution_advertised(RunCommandKind::Backtest, &installed)?
+            || !super::backtest_execution_advertised(release_profile(&release)?, &installed)?
         {
             return Err(Error::WrongImage);
         }
         rules.verify(&journal)?;
         journal.verify()?;
-        Ok((release, rules.into_objects()))
+        let objects = match rules {
+            Rules::NextOpen(rules) if !minute => rules.into_objects(),
+            Rules::Minute(rules) if minute => rules.into_objects(),
+            _ => return Err(Error::CommandConflict),
+        };
+        Ok((release, objects))
     }
 
     pub(crate) fn observe_backtest_release(&self, fingerprint: &str) -> Result<Value> {
@@ -209,16 +294,16 @@ impl RuntimeGenerations {
     ) -> Result<(Value, Value)> {
         let journal = self.journal(false)?;
         let (release, _, mut rules) = self.historical_release(&journal, fingerprint)?;
-        let result = rules.validate(
-            fingerprint,
-            Window {
-                instrument: instrument.into(),
-                minutes: period_minutes,
-                start_ns,
-                end_ns,
-            },
-            bars,
-        )?;
+        let window = Window {
+            instrument: instrument.into(),
+            minutes: period_minutes,
+            start_ns,
+            end_ns,
+        };
+        let result = match &mut rules {
+            Rules::NextOpen(rules) => rules.validate(fingerprint, window, bars)?,
+            Rules::Minute(rules) => rules.validate(fingerprint, window, bars)?,
+        };
         rules.verify(&journal)?;
         journal.verify()?;
         Ok((release, result))
@@ -283,10 +368,11 @@ impl RuntimeGenerations {
     }
 
     /// The caller retains the shared lifecycle lock through the database commit.
-    pub(crate) fn hold_backtest_release(
+    pub(crate) fn hold_backtest_release_for_profile(
         &self,
         fingerprint: &str,
         expected: &str,
+        profile: &str,
     ) -> Result<BacktestReleaseHold> {
         require_digest(expected)?;
         let journal = self.journal(false)?;
@@ -299,9 +385,12 @@ impl RuntimeGenerations {
         }
         verify_installed(&journal, &loaded)?;
         let release = read_release(&journal, fingerprint)?;
-        loaded.require_execution(RunCommandKind::Backtest)?;
-        let rules = RuleOriginals::reopen(&journal, &release)?;
-        if release != manifest(&self.namespace, &loaded.installed, &rules)? {
+        if release_profile(&release)? != profile {
+            return Err(Error::CommandConflict);
+        }
+        loaded.require_backtest_execution(profile)?;
+        let rules = Rules::reopen(&journal, &release)?;
+        if release != rules.manifest(&self.namespace, &loaded.installed)? {
             return Err(Error::CommandConflict);
         }
         let hold = BacktestReleaseHold {
@@ -317,7 +406,7 @@ impl RuntimeGenerations {
 pub(super) struct ReleaseSelection {
     loaded: LoadedRuntime,
     release: Value,
-    rules: RuleOriginals,
+    rules: Rules,
 }
 
 impl ReleaseSelection {
@@ -329,12 +418,15 @@ impl ReleaseSelection {
 pub(crate) struct BacktestReleaseHold {
     journal: Journal,
     release: Value,
-    rules: RuleOriginals,
+    rules: Rules,
 }
 
 impl BacktestReleaseHold {
     pub(super) fn publish(&self) -> Result<()> {
-        self.rules.publish(&self.journal)?;
+        match &self.rules {
+            Rules::NextOpen(rules) => rules.publish(&self.journal)?,
+            Rules::Minute(rules) => rules.publish(&self.journal)?,
+        }
         let name = format!("{}.json", text(&self.release, FINGERPRINT)?);
         let directory = self.journal.directory().open_path(DIRECTORY, true)?;
         directory.put(
