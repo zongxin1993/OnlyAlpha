@@ -219,6 +219,13 @@ impl Api {
         let status = self.published(&path).await;
         self.verify_attempt(queue, "RESEARCH", &receipt, &status, "SUCCEEDED")
             .await;
+        self.call(
+            &self.restricted,
+            "research/cancellations",
+            Some(&json!({"command_id":record["command_id"]})),
+            403,
+        )
+        .await;
         self.reject_late_cancel("research/cancellations", &record["command_id"])
             .await;
         self.call(&self.restricted, &path, None, 403).await;
@@ -347,6 +354,11 @@ impl Api {
         let cancel = json!({"command_id":receipt["command_id"]});
         self.call(&self.reader, &route, Some(&cancel), 403).await;
         self.call(&self.other, &route, Some(&cancel), 403).await;
+        if job == RunCommandKind::Research {
+            self.call(&self.restricted, &route, Some(&cancel), 403)
+                .await;
+            assert_eq!(self.get(&path).await, active);
+        }
         self.verify_attempt(queue, kind, &receipt, &active, "ACTIVE")
             .await;
 
