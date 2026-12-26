@@ -308,8 +308,16 @@ impl AsRef<[u8]> for Frame {
         &self.bytes
     }
 }
+
+#[derive(Clone)]
+struct Gate {
+    transport: Transport,
+    slots: Arc<tokio::sync::Semaphore>,
+    default_port: Option<(header::HeaderValue, header::HeaderValue)>,
+}
+
 async fn guard(
-    State((transport, slots)): State<(Transport, Arc<tokio::sync::Semaphore>)>,
+    State(gate): State<Gate>,
     Extension(grant): Extension<Access>,
     req: Request,
     next: Next,
@@ -331,10 +339,20 @@ async fn guard(
         return Err(Fault(404, "SESSION_EXPIRED"));
     }
     routes::media(&req)?;
-    let slot = slots.try_acquire_owned().map_err(|_| Fault::UNAVAILABLE)?;
-    let permit = transport.read_slot()?;
+    let slot = gate
+        .slots
+        .try_acquire_owned()
+        .map_err(|_| Fault::UNAVAILABLE)?;
+    let permit = gate.transport.read_slot()?;
     let (mut parts, body) = req.into_parts();
     parts.headers.remove(header::AUTHORIZATION);
+    // HTTP 客户端可省略默认端口。仅补全当前监听地址，避免 rmcp 的无端口规则放行任意端口。
+    if let Some((bare, full)) = gate.default_port
+        && let Some(host) = parts.headers.get_mut(header::HOST)
+        && *host == bare
+    {
+        *host = full;
+    }
     let bytes = routes::raw(Request::new(body), MAX_INPUT).await?;
     // rmcp 内部也会 spawn 任务并同步编解码。隔离整条调用，避免大报文占用控制心跳线程。
     // 断开只结束本次协议等待。调用已入宿主队列后，写入与恢复均由宿主负责。
@@ -399,6 +417,15 @@ pub(super) fn mount(
         transport: transport.clone(),
         tools: Arc::new(tools),
     };
+    let authority = address.to_string();
+    let default_port = if let Some(bare) = authority.strip_suffix(":80") {
+        Some((
+            header::HeaderValue::from_str(bare).map_err(std::io::Error::other)?,
+            header::HeaderValue::from_str(&authority).map_err(std::io::Error::other)?,
+        ))
+    } else {
+        None
+    };
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -406,11 +433,15 @@ pub(super) fn mount(
             .with_legacy_session_mode(false)
             .with_json_response(true)
             .enforce_origin_validation()
-            .with_allowed_hosts([address.to_string()])
+            .with_allowed_hosts([authority])
             .with_max_request_body_bytes(MAX_INPUT),
     );
     // MCP 最多占用八个共用输入槽中的四个，保留 HTTP 查询和业务取消的入口。
-    let gate = (transport, Arc::new(tokio::sync::Semaphore::new(4)));
+    let gate = Gate {
+        transport,
+        slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        default_port,
+    };
     let mcp = Router::<Transport>::new()
         .route_service("/mcp", service)
         .route_layer(axum::middleware::from_fn_with_state(gate, guard));
