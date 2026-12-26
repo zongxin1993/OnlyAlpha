@@ -19,6 +19,9 @@
 
 ## 回归依据
 
+- [Temporal 启动冲突处理](https://github.com/temporalio/temporal/blob/v1.28.0/service/history/api/startworkflow/api.go#L269-L306)会按请求身份返回原 Run。[Argo Workflows #2320](https://github.com/argoproj/argo-workflows/issues/2320)区分重试与重新提交。本期按完整原意图和原命令重放确认，保留原尝试与发布。独立复跑另取准备和提交身份，核实新 Run 各自执行和发布。
+- [Qlib 的多预测期切分](https://github.com/microsoft/qlib/blob/8a165037314818e6d6b93dc165841e5582063a74/qlib/workflow/task/gen.py#L307-L352)考虑标签所需的未来跨度，[Freqtrade 的前视检查](https://www.freqtrade.io/en/stable/lookahead-analysis/)比较整段和分段结果。整日逐点核对可见的收盘价与标签。中午跨段标签在全天有值，在段内统计时排除，末行无次日标签。
+- [NautilusTrader #4203](https://github.com/nautechsystems/nautilus_trader/issues/4203)报告无序遍历改变同刻交付顺序，[修复 #4208](https://github.com/nautechsystems/nautilus_trader/pull/4208)稳定目录注册顺序。双市场复跑按经济事件顺序比较输入、决策、成交、资金费和账户曲线，保留业务时刻精度。各自核对运行身份派生的关联与摘要。
 - [LEAN #2762](https://github.com/QuantConnect/Lean/issues/2762) 和 [NautilusTrader 的同刻排序](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/backtesting/apis-and-runs.md#equal-timestamp-replay-ordering) 提示需明确成交资格。验证下一合格交易柱、晚 1 ns、仅有参考价或时钟及跨日尾柱。
 - [NautilusTrader 的资金费设计](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/backtesting/accounts-and-margin.md#funding) 和 [Freqtrade #7978](https://github.com/freqtrade/freqtrade/issues/7978) 提示费率事件和结算应区分。重播保留同一行 MARK 与原截点，缺槽、乱序、重复、整点替代和普通 MARK 替代均拒绝。
 - [Freqtrade #13508](https://github.com/freqtrade/freqtrade/issues/13508) 和 [NautilusTrader #3046](https://github.com/nautechsystems/nautilus_trader/issues/3046) 提示旧结果误用和恢复时重复记账。改变工件、参数、行情或规则后不能沿原身份受理新意图。纯查询前后原发布、成交和资金流水均不增加。

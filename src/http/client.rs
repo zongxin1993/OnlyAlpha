@@ -38,6 +38,13 @@ struct Session {
     bearer: String,
 }
 
+struct Resolved {
+    run_id: String,
+    specification: Option<String>,
+    // 只有显式确认会等待发布，且必须核对确认时选择的撮合模型。
+    confirmed_profile: Option<String>,
+}
+
 impl Session {
     fn open() -> Result<Self, Diagnostic> {
         let config = || Diagnostic::error("UNCONFIGURED");
@@ -134,17 +141,20 @@ impl Session {
         decode(&v).map_err(|_| failed())
     }
 
-    async fn resolve(
-        &self,
-        call: Request<'_>,
-    ) -> Result<(String, Option<String>, bool), Diagnostic> {
-        let (receipt, id, wait) = match call {
-            Request::Run(run) => return Ok((run.to_owned(), None, false)),
+    async fn resolve(&self, call: Request<'_>) -> Result<Resolved, Diagnostic> {
+        let (receipt, id, confirmed_profile) = match call {
+            Request::Run(run) => {
+                return Ok(Resolved {
+                    run_id: run.to_owned(),
+                    specification: None,
+                    confirmed_profile: None,
+                });
+            }
             Request::Lookup(id) => {
                 let observation: Observation =
                     self.exchange(&format!("/submissions/{id}"), None).await?;
                 match observation {
-                    Observation::Accepted { receipt } => (receipt, id, false),
+                    Observation::Accepted { receipt } => (receipt, id, None),
                     Observation::NotAccepted {
                         observed_at_unix_ms: at,
                     } => {
@@ -159,8 +169,8 @@ impl Session {
                 }
             }
             Request::Confirm(file, id) => {
-                let raw = confirmation(file, id)?;
-                (self.exchange("", Some(raw)).await?, id, true)
+                let (raw, profile) = confirmation(file, id)?;
+                (self.exchange("", Some(raw)).await?, id, Some(profile))
             }
         };
         if receipt.command_id != id
@@ -172,24 +182,20 @@ impl Session {
                 != Some(&receipt.run_id)
             || validate_pin(&receipt.specification_fingerprint).is_err()
         {
-            return Err(Diagnostic::error(if wait {
+            return Err(Diagnostic::error(if confirmed_profile.is_some() {
                 "OUTCOME_UNKNOWN"
             } else {
                 "MISMATCH"
             }));
         }
-        Ok((
-            receipt.run_id,
-            Some(receipt.specification_fingerprint),
-            wait,
-        ))
+        Ok(Resolved {
+            run_id: receipt.run_id,
+            specification: Some(receipt.specification_fingerprint),
+            confirmed_profile,
+        })
     }
-    async fn result(
-        &self,
-        id: &str,
-        spec: Option<&str>,
-        wait: bool,
-    ) -> Result<Vec<u8>, Diagnostic> {
+    async fn result(&self, target: &Resolved) -> Result<Vec<u8>, Diagnostic> {
+        let id = target.run_id.as_str();
         let mismatch = || Diagnostic::error("MISMATCH");
         loop {
             let status: Run = self.exchange(&format!("/{id}"), None).await?;
@@ -219,7 +225,17 @@ impl Session {
                     if result.run_id != id
                         || result.publication_fingerprint != pin
                         || Some(&result.attempt_id) != status.attempt_id.as_ref()
-                        || spec.is_some_and(|s| s != result.specification_fingerprint)
+                        || target
+                            .specification
+                            .as_deref()
+                            .is_some_and(|s| s != result.specification_fingerprint)
+                        || target.confirmed_profile.as_deref().is_some_and(|profile| {
+                            profile
+                                != result
+                                    .profile
+                                    .as_deref()
+                                    .unwrap_or("BTC_SPOT_NEXT_OPEN_BACKTEST_V1")
+                        })
                         || !valid(&result)
                     {
                         return Err(mismatch());
@@ -234,7 +250,7 @@ impl Session {
                         && !status.terminal
                         && status.publication_fingerprint.is_none() =>
                 {
-                    if !wait {
+                    if target.confirmed_profile.is_none() {
                         return Err(Diagnostic::error(&status.state));
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -325,7 +341,7 @@ fn valid(s: &Statistics) -> bool {
         .all(|v| fixed(v))
 }
 
-fn confirmation(path: &Path, id: &str) -> Result<Vec<u8>, Diagnostic> {
+fn confirmation(path: &Path, id: &str) -> Result<(Vec<u8>, String), Diagnostic> {
     let file = File::open(path).map_err(|_| Diagnostic::usage())?;
     if !file
         .metadata()
@@ -349,11 +365,13 @@ fn confirmation(path: &Path, id: &str) -> Result<Vec<u8>, Diagnostic> {
         return Err(Diagnostic::error("CAPABILITY_NOT_READY"));
     }
     body["command_id"] = id.into();
-    decode::<Confirmation>(&body)
+    let input = decode::<Confirmation>(&body)
         .map_err(|_| Diagnostic::usage())?
         .record()
         .map_err(|_| Diagnostic::usage())?;
-    encode_record(&body, MAX_INPUT).map_err(|_| Diagnostic::usage())
+    let profile = input["profile"].as_str().ok_or_else(Diagnostic::usage)?;
+    let raw = encode_record(&body, MAX_INPUT).map_err(|_| Diagnostic::usage())?;
+    Ok((raw, profile.to_owned()))
 }
 
 /// 只返回正式发布。提交超时只能凭原身份重查。
@@ -363,13 +381,13 @@ pub async fn backtest(call: Request<'_>) -> Result<Vec<u8>, Diagnostic> {
     };
     validate_id(id).map_err(|_| Diagnostic::usage())?;
     let session = Session::open()?;
-    let (run_id, spec, wait) = session.resolve(call).await?;
+    let target = session.resolve(call).await?;
     let deadline = Instant::now() + Duration::from_secs(300);
-    tokio::time::timeout_at(deadline, session.result(&run_id, spec.as_deref(), wait))
+    tokio::time::timeout_at(deadline, session.result(&target))
         .await
         .unwrap_or_else(|_| Err(Diagnostic::error("TIMEOUT")))
         .map_err(|e| Diagnostic {
-            run_id: Some(run_id),
+            run_id: Some(target.run_id),
             ..e
         })
 }

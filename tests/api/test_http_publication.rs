@@ -20,6 +20,10 @@ use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
 #[path = "../mcp/test_mcp_publication.rs"]
 mod mcp;
+#[path = "minute_economics.rs"]
+mod minute_economics;
+#[path = "research_binding.rs"]
+mod research_binding;
 
 const OWNER: &str = "onlyalpha-storage-operator";
 const LIMIT: usize = 1 << 20;
@@ -417,6 +421,25 @@ impl Api {
                 json!({"code":"CONFLICT"})
             );
             self.agents.reject_research_conflict(&swapped).await;
+            let mut window = original.record.clone();
+            let start = string(&window["observations_start_ns"])
+                .parse::<i64>()
+                .unwrap();
+            window["observations_start_ns"] = (start + 120_000_000_000).to_string().into();
+            let mut factor = original.record.clone();
+            factor["factor_publication_command_id"] = unique_command().as_str().into();
+            for changed in [window, factor] {
+                assert_eq!(
+                    self.call(&self.writer, "research", Some(&changed), 409)
+                        .await,
+                    json!({"code":"CONFLICT"})
+                );
+                self.agents.reject_research_conflict(&changed).await;
+            }
+            assert_eq!(
+                self.post("research", &original.record).await,
+                original.receipt
+            );
         }
     }
 
@@ -477,7 +500,7 @@ impl Api {
             assert_eq!(status["publication_fingerprint"], binding.get::<_, &str>(2));
             assert_eq!(status["attempt_id"], binding.get::<_, &str>(3));
             assert_eq!(self.worker, binding.get::<_, &str>(4));
-            assert!(binding.get::<_, i64>(5) > 0);
+            assert_eq!(binding.get::<_, i64>(5), 4);
         } else {
             assert!(status["publication_fingerprint"].is_null());
             assert!(binding.get::<_, Option<&str>>(2).is_none());
@@ -584,6 +607,26 @@ impl Api {
         self.verify_attempt(queue, kind, &receipt, &final_status, "CANCELLED")
             .await;
         run.to_owned()
+    }
+
+    async fn submit_cli(&self, body: &Value) -> Output {
+        let id = string(&body["command_id"]);
+        let mut data = body.clone();
+        data.as_object_mut().unwrap().remove("command_id").unwrap();
+        let file = std::env::temp_dir().join(format!("onlyalpha-confirm-{id}.json"));
+        std::fs::File::create_new(&file)
+            .unwrap()
+            .write_all(&encode_record(&data, LIMIT).unwrap())
+            .unwrap();
+        let out = self
+            .cli(
+                self.address,
+                &self.writer,
+                &["--request", file.to_str().unwrap(), "--submission-id", id],
+            )
+            .await;
+        std::fs::remove_file(file).unwrap();
+        out
     }
 
     async fn lost_reply(&self, data: &Value, id: &str) -> Value {
@@ -766,20 +809,7 @@ impl Api {
             .await;
         assert_eq!(confirmed["state"], "RUN_ACCEPTED");
         assert_eq!(confirmed["run_id"], run);
-        // 用户明确用同一提交身份及意图再次确认。完整客户端应等到原 Run 发布。
-        let file = std::env::temp_dir().join(format!("onlyalpha-confirm-{id}.json"));
-        std::fs::File::create_new(&file)
-            .unwrap()
-            .write_all(&encode_record(&data, LIMIT).unwrap())
-            .unwrap();
-        let confirmed = self
-            .cli(
-                self.address,
-                &self.writer,
-                &["--request", file.to_str().unwrap(), "--submission-id", id],
-            )
-            .await;
-        std::fs::remove_file(file).unwrap();
+        let confirmed = self.submit_cli(&body).await;
         assert_eq!(confirmed.status.code(), Some(0));
         assert_eq!(self.post("backtests", &body).await, receipt);
         self.agents.confirm(&body, &receipt).await;
@@ -872,7 +902,7 @@ impl MinuteRun {
         string(&self.receipt["run_id"])
     }
 
-    async fn inspect(&self, study: &Study, revision: &Value) -> BTreeMap<&'static str, String> {
+    async fn publication(&self) -> onlyalpha::publication::Published {
         let id = crate::CommandId::parse(self.run()).unwrap();
         let publication =
             onlyalpha::publication::read(&crate::subject(), RunCommandKind::Backtest, &id)
@@ -886,29 +916,15 @@ impl MinuteRun {
             publication.attempt().as_str(),
             string(&self.status["attempt_id"])
         );
-        let cause = publication.member("causal_evidence").unwrap();
-        let record = parse_record(cause.as_bytes(), 128 << 20).unwrap();
+        assert_eq!(publication.binding()["scope"]["run_id"], self.run());
         assert_eq!(
-            record["body"]["input"]["factors"]["close"]["revision"],
-            *revision
+            publication.binding()["command_id"],
+            self.receipt["command_id"]
         );
-        let observations = record["body"]["evidence"]["observations"]
-            .as_array()
-            .unwrap();
-        let raw = string(&study.members["calculation_values"]["content"]);
-        let research = parse_record(raw.as_bytes(), 16 << 20).unwrap();
-        assert_eq!(observations.len(), 1440);
-        assert_eq!(research.as_array().unwrap().len(), 1440);
-        for (i, observation) in observations.iter().enumerate() {
-            assert_eq!(
-                observation["timestamp_ns"].to_string().trim_matches('"'),
-                research[i]["timestamp_ns"].to_string()
-            );
-            let close = string(&observation["close"])
-                .parse::<bigdecimal::BigDecimal>()
-                .unwrap();
-            assert_eq!(close.normalized().to_plain_string(), research[i]["feature"]);
-        }
+        publication
+    }
+
+    fn digests(publication: &onlyalpha::publication::Published) -> BTreeMap<&'static str, String> {
         [
             "causal_evidence",
             "close_curve",
@@ -930,7 +946,7 @@ impl Api {
         study: &Study,
         queue: &mut Queue,
         perpetual: bool,
-    ) -> MinuteRun {
+    ) -> [MinuteRun; 2] {
         let active = preparation_fixture();
         let mut source = active["sources"][if perpetual {
             "recorded_usdm"
@@ -968,7 +984,50 @@ impl Api {
         }
         self.call(&self.writer, "backtests/preparations", Some(&wrong), 409)
             .await;
-        let body = self.ready_backtest(&prep).await;
+        let (first, original) = Box::pin(self.minute_run(&prep, fixture, study, queue, true)).await;
+        let mut next = prep.clone();
+        next["preparation_command_id"] = unique_command().as_str().into();
+        next["command_id"] = unique_command().as_str().into();
+        let (second, repeated) =
+            Box::pin(self.minute_run(&next, fixture, study, queue, false)).await;
+        assert_ne!(first.run(), second.run());
+        assert_ne!(first.status["attempt_id"], second.status["attempt_id"]);
+        assert_ne!(
+            first.status["publication_fingerprint"],
+            second.status["publication_fingerprint"]
+        );
+        assert_eq!(original, repeated, "新身份复跑改变了冻结输入或经济事实");
+        let compare = |run: &MinuteRun| {
+            let mut stats = run.statistics.clone();
+            for key in [
+                "run_id",
+                "attempt_id",
+                "publication_fingerprint",
+                "specification_fingerprint",
+            ] {
+                stats.as_object_mut().unwrap().remove(key).unwrap();
+            }
+            stats
+        };
+        assert_eq!(compare(&first), compare(&second));
+        [first, second]
+    }
+
+    async fn minute_run(
+        &self,
+        prep: &Value,
+        fixture: &ResearchFixture,
+        study: &Study,
+        queue: &mut Queue,
+        replay: bool,
+    ) -> (MinuteRun, minute_economics::Economics) {
+        let source = &prep["source"];
+        let market = string(&prep["market"]);
+        let profile = string(&prep["profile"]);
+        let perpetual = market == "BINANCE_USDM";
+        let id = string(&prep["command_id"]);
+        let original = format!("backtests/submissions/{id}");
+        let body = self.ready_backtest(prep).await;
         self.call(&self.reader, "backtests", Some(&body), 403).await;
         self.call(&self.other, "backtests", Some(&body), 403).await;
         let mut swapped = body.clone();
@@ -984,12 +1043,23 @@ impl Api {
         });
         self.call(&self.writer, "backtests", Some(&swapped), 409)
             .await;
-        let receipt = self.post("backtests", &body).await;
+        // 首次受理只能来自真实 CLI。查回成功之前不发任何有效的 HTTP/MCP 确认。
+        assert_eq!(self.get(&original).await["state"], "NOT_ACCEPTED");
+        let confirmed = self.submit_cli(&body).await;
+        assert_eq!(
+            confirmed.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&confirmed.stderr)
+        );
+        assert!(confirmed.stderr.is_empty());
+        let found = self.get(&original).await;
+        assert_eq!(found["state"], "ACCEPTED");
+        let receipt = found["receipt"].clone();
+        assert_eq!(receipt["command_id"], id);
         admitted("BACKTEST", &receipt);
         let run = string(&receipt["run_id"]);
         let path = format!("backtests/{run}");
-        self.agents.confirm(&body, &receipt).await;
-        self.agents.reject_conflict(&swapped).await;
         let status = self.published(&path).await;
         self.verify_attempt(queue, "BACKTEST", &receipt, &status, "SUCCEEDED")
             .await;
@@ -997,25 +1067,52 @@ impl Api {
         let url = format!("{path}/publications/{pin}/statistics");
         self.call(&self.other, &url, None, 403).await;
         let result = self.get(&url).await;
-        let reader = self.reopen_publication(&receipt, &status).await;
-        self.agents.statistics(&reader, run, pin, &result).await;
-        reader.close().await;
-        let cli = self
-            .cli(
-                self.address,
-                &self.reader,
-                &["--lookup-submission-id", string(&prep["command_id"])],
-            )
-            .await;
-        assert!(
-            cli.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&cli.stderr)
-        );
+        let bytes = format!("{}\n", compact_text(&result));
+        assert_eq!(confirmed.stdout, bytes.as_bytes());
+        assert_eq!(result["run_id"], run);
+        assert_eq!(result["attempt_id"], status["attempt_id"]);
+        assert_eq!(result["publication_fingerprint"], pin);
         assert_eq!(
-            cli.stdout,
-            format!("{}\n", compact_text(&result)).as_bytes()
+            result["specification_fingerprint"],
+            receipt["specification_fingerprint"]
         );
+        if replay {
+            self.agents.recover_reply(id, &receipt).await;
+            assert_eq!(self.post("backtests", &body).await, receipt);
+            self.agents.confirm(&body, &receipt).await;
+            self.agents.reject_conflict(&swapped).await;
+            let reader = self.reopen_publication(&receipt, &status).await;
+            self.agents.statistics(&reader, run, pin, &result).await;
+            reader.close().await;
+            let mut changed = body.clone();
+            changed["preparation_fingerprint"] = "e".repeat(64).into();
+            let conflict = self.submit_cli(&changed).await;
+            failed(&conflict, id, "CONFLICT");
+            for output in [
+                self.submit_cli(&body).await,
+                self.cli(self.address, &self.reader, &["--lookup-submission-id", id])
+                    .await,
+                self.cli(self.address, &self.reader, &["--run-id", run])
+                    .await,
+            ] {
+                assert_eq!(
+                    output.status.code(),
+                    Some(0),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.stderr.is_empty());
+                assert_eq!(output.stdout, bytes.as_bytes());
+            }
+            assert_eq!(self.get(&original).await, found);
+            assert_eq!(self.get(&path).await, status);
+            self.verify_attempt(queue, "BACKTEST", &receipt, &status, "SUCCEEDED")
+                .await;
+        }
+        for key in ["instrument_id", "start_ns", "end_ns"] {
+            assert_eq!(result[key], source[key]);
+        }
+        assert_eq!(result["currency"], "USDT");
         assert_eq!(result["profile"], profile);
         assert_eq!(result["market"], market);
         assert_eq!(result["trade_count"], "2");
@@ -1023,13 +1120,16 @@ impl Api {
         assert_eq!(result["bar_count"], "1440");
         assert_eq!(
             result["strategy_revision_fingerprint"],
-            origin["strategy_revision_fingerprint"]
+            prep["strategy_revision_fingerprint"]
         );
         assert_eq!(
             result["market_data_revision_fingerprint"],
             source["market_data_revision_fingerprint"]
         );
-        assert_eq!(result["release_manifest_fingerprint"], active[release]);
+        assert_eq!(
+            result["release_manifest_fingerprint"],
+            prep["release_manifest_fingerprint"]
+        );
         assert_eq!(result["initial_cash"], "1000.00000000");
         assert_eq!(result["initial_equity"], "1000.00000000");
         assert_eq!(
@@ -1085,31 +1185,36 @@ impl Api {
             assert_eq!(result["peak_margin"], "12.21000000");
             assert_eq!(result["maintenance_required"], "0.00000000");
         }
-        assert_eq!(result["benchmark"]["kind"], "ANALYTICAL_ESTIMATE");
-        assert_eq!(
-            result["benchmark"]["quantity"],
-            if perpetual { "0.002" } else { "0.00200" }
-        );
-        let benchmark = &result["benchmark"];
-        if perpetual {
-            assert_eq!(benchmark["opening_fee"], "0.05958680");
-            assert_eq!(benchmark["funding"], "-0.02240341");
-            assert_eq!(benchmark["final_cash"], "999.91800979");
-            assert_eq!(benchmark["final_equity"], "1000.09020979");
+        // 首根成交柱开盘价和末根现货收盘价或永续 MARK 来自仓内已认证原列。
+        let benchmark = if perpetual {
+            json!({"kind":"ANALYTICAL_ESTIMATE","quantity":"0.002","entry_price":"59586.8",
+                "initial_cash":"1000.00000000","opening_fee":"0.05958680","funding":"-0.02240341",
+                "valuation_kind":"MARK","valuation_price":"59672.90000000",
+                "final_cash":"999.91800979","final_equity":"1000.09020979"})
         } else {
-            assert_eq!(benchmark["final_cash"], "880.77446000");
-            assert_eq!(benchmark["final_equity"], "1000.16710000");
-        }
+            json!({"kind":"ANALYTICAL_ESTIMATE","quantity":"0.00200","entry_price":"59612.77",
+                "initial_cash":"1000.00000000","opening_fee":"0.00000000","funding":"NOT_APPLICABLE",
+                "valuation_kind":"CLOSE","valuation_price":"59696.32",
+                "final_cash":"880.77446000","final_equity":"1000.16710000"})
+        };
+        assert_eq!(result["benchmark"], benchmark);
         let mut run = MinuteRun {
             receipt,
             status,
             statistics: result,
             members: BTreeMap::new(),
         };
-        run.members = run
-            .inspect(study, &fixture.ready["factor_revision_fingerprint"])
-            .await;
-        run
+        let publication = run.publication().await;
+        assert_eq!(
+            publication.binding()["preparation_command_id"],
+            prep["preparation_command_id"]
+        );
+        let cause = publication.member("causal_evidence").unwrap();
+        let record = parse_record(cause.as_bytes(), 128 << 20).unwrap();
+        research_binding::check(queue, study, fixture, &publication, &record).await;
+        let economics = minute_economics::check(&publication, &record, &run.statistics);
+        run.members = MinuteRun::digests(&publication);
+        (run, economics)
     }
 }
 
@@ -1128,20 +1233,24 @@ async fn cold_read_days(
     generation: &str,
     studies: &[Study],
     backtest: &str,
-    minutes: &[MinuteRun],
-    revision: &Value,
+    minutes: &[[MinuteRun; 2]],
     queue: &Queue,
 ) {
     let [spot, usdm] = studies else {
         panic!("缺少两市场的发布原件")
     };
-    let expected = [
+    assert_eq!(minutes.len(), studies.len());
+    let mut expected = vec![
         ("RESEARCH", spot.run(), "COMPLETED"),
         ("RESEARCH", usdm.run(), "COMPLETED"),
         ("BACKTEST", backtest, "COMPLETED"),
-        ("BACKTEST", minutes[0].run(), "COMPLETED"),
-        ("BACKTEST", minutes[1].run(), "COMPLETED"),
     ];
+    expected.extend(
+        minutes
+            .iter()
+            .flatten()
+            .map(|v| ("BACKTEST", v.run(), "COMPLETED")),
+    );
     let before = queue.controls(&expected).await;
     let tokens = [unique_command(), unique_command()];
     let grants = tokens.iter().zip(studies).map(|(token, study)| {
@@ -1192,7 +1301,7 @@ async fn cold_read_days(
             readers[1 - i].reject(tool, &args, "DENIED").await;
         }
     }
-    for (i, original) in minutes.iter().enumerate() {
+    for (i, [original, _]) in minutes.iter().enumerate() {
         let run = original.run();
         let pin = string(&original.status["publication_fingerprint"]);
         let path = format!("backtests/{run}/publications/{pin}/statistics");
@@ -1208,7 +1317,7 @@ async fn cold_read_days(
             )
             .await;
         assert_eq!(
-            original.inspect(&studies[i], revision).await,
+            MinuteRun::digests(&original.publication().await),
             original.members
         );
     }
@@ -1313,7 +1422,6 @@ async fn run_pair(slot: &'static str, installed: &Value, release: &Value, cancel
             &studies,
             &backtest,
             &minutes,
-            &research[0].ready["factor_revision_fingerprint"],
             &queue,
         ))
         .await;
