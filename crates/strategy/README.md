@@ -52,7 +52,7 @@ pub use record::record_fingerprint;
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。
 
-两份 Rust 作者示例通过库的公开接口表达[双均线目标数量](../../examples/strategy/moving_average_strategy.rs)和[每周动量前十目标权重](../../examples/strategy/weekly_momentum_top10.rs)。周动量作者文件由[示例装配目标](../../examples/backtest/src/lib.rs)编译并导出静态条目。由宿主提供上下文。
+两份 Rust 作者示例通过库的公开接口表达[双均线目标数量](../../examples/strategy/moving_average_strategy.rs)和[每周动量前十目标权重](../../examples/strategy/weekly_momentum_top10.rs)。[归档回放测试宿主](../../plugs/onlyalpha-data-source-binance/tests/archive_replay.rs)编译周动量作者文件，通过 `NativePortfolioRegistry` 登记并按冻结定义装载。回调上下文由宿主提供。
 
 库单元测试覆盖回调、冻结定义和证据校验，独立测试文件位于 [`src/tests/`](src/tests/)。在仓库根目录运行 `python3 scripts/unit_tests.py`。
 

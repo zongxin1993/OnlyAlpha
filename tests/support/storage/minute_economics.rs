@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 const START: i64 = 1_796_083_200_000_000_000;
 const MINUTE: i64 = 60_000_000_000;
 const MARK: &str =
-    include_str!("../../test-data/crypto-backtest/binance-2026-12-01/mark/original.csv");
+    include_str!("../../../test-data/crypto-backtest/binance-2026-12-01/mark/original.csv");
 const INDEX: &str =
-    include_str!("../../test-data/crypto-backtest/binance-2026-12-01/index/original.csv");
+    include_str!("../../../test-data/crypto-backtest/binance-2026-12-01/index/original.csv");
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Economics {

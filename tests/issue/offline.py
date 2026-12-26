@@ -89,97 +89,126 @@ def run_cache(targets) -> int:
     return 0
 
 
-def replay_artifacts(records, package, debug):
-    import re
+def archive_inputs(root, inputs):
+    """按独立清单验证官方 ZIP 和校验原文，只展开指定的唯一 CSV。"""
+    import hashlib
+    import json
+    import zipfile
     from pathlib import Path
 
-    name = "onlyalpha-backtest-example"
-    tests = [r for r in records if r["target"]["kind"] == ["test"]]
-    bins = [r for r in records if r["target"]["kind"] == ["bin"] and r["target"].get("name") == name]
-    if len(tests) != 1 or len(bins) != 1:
-        raise ValueError("回测示例测试目标或程序不唯一")
-    test, binary = tests[0], bins[0]
-    program = Path(test["executable"])
-    if (not test.get("package_id") or binary.get("package_id") != test["package_id"]
-            or any(r.get("manifest_path") != str(package / "Cargo.toml") for r in (test, binary))
-            or test["profile"].get("test") is not True or binary["profile"].get("test") is not False
-            or test["target"].get("name") != "wasm_replay"
-            or test["target"].get("src_path") != str(package / "tests/wasm_replay.rs")
-            or program.parent != debug / "deps" or not re.fullmatch("wasm_replay-[a-f0-9]+", program.name)
-            or binary["target"].get("src_path") != str(package / "src/main.rs")
-            or binary["executable"] != str(debug / name)):
-        raise ValueError("回测示例的测试程序与被测 CLI 不属于同一构建")
-    return program, debug / name
+    from support.libraries import target_digest
+
+    data = root / "test-data"
+    base = data / "crypto-backtest"
+    spot = json.loads((data / "binance/public_archive_certification/source-manifest.json").read_bytes())
+    month, = [entry for entry in spot["sources"] if entry["source_id"] == "BINANCE_SPOT_BTCUSDT_KLINE_1M_2024_01"]
+    day = json.loads((base / "usdm-official-archive.json").read_bytes())
+    for role in ("spot", "contract", "mark", "index"):
+        source = base / "replay" / role
+        if role == "spot":
+            name = Path(month["url"]).name
+            expected, content = month["archive_sha256"], month["content_sha256"]
+            checksum = "58937db8d3f1d6aa0f5d8e7b8d091bb3db240b8198416f7527ba7590510bf760"
+        else:
+            name = Path(day[role]["uri"]).name
+            expected, content = day[role]["zip_sha256"], day[role]["csv_sha256"]
+            checksum = day[role]["checksum_sha256"]
+        digest = source / "official-checksum.body"
+        target_digest(digest, checksum)
+        if digest.read_text("ascii").split() != [expected, name]:
+            raise ValueError(f"{role} 官方校验文件与归档不符")
+        path = source / "official-zip.body"
+        target_digest(path, expected)
+        member = Path(name).with_suffix(".csv").name
+        with zipfile.ZipFile(path) as archive:
+            if archive.namelist() != [member] or archive.getinfo(member).file_size > 8 << 20:
+                raise ValueError(f"{role} 归档成员不符")
+            raw = archive.read(member)
+        if hashlib.sha256(raw).hexdigest() != content:
+            raise ValueError(f"{role} 原始 CSV 摘要不符")
+        (inputs / (member if role == "spot" else f"{role}.csv")).write_bytes(raw)
 
 
-def replay_cases(found, ignored):
+def archive_cases(found, ignored):
     from support.libraries import require_tests
 
-    expected = {"archive_and_current_market_component_replay_through_the_cli"}
+    expected = {"spot_monthly_archive_and_market_component_replay", "usdm_recorded_tls_history_replay",
+                "usdm_official_archive_replay", "weekly_momentum_author_loads_through_registry"}
     require_tests(found, ignored, expected)
     if found != expected:
-        raise ValueError("回测示例存在未归类用例")
+        raise ValueError("归档回放存在未归类用例")
     return expected
 
 
-def run_backtest_example() -> int:
-    """隔离构建和发现，只向实际回放交付原件副本、工件目录和独立摘要。"""
-    import os
+def archive_identity(path, expected=None):
+    from support._backend_checks import tool_identity
+    from support.libraries import target_digest
+
+    try:
+        before = tool_identity(path.lstat())
+        digest = target_digest(path, expected)
+        if tool_identity(path.lstat()) != before:
+            raise ValueError(f"归档回放工件在读取时已改变 {path.name}")
+    except FileNotFoundError as error:
+        raise ValueError(f"测试目标缺失 {path.name}") from error
+    return before, digest
+
+
+def archive_verifier(metadata, program, core, core_identity):
     import re
-    import shutil
+    from pathlib import Path
+
+    target = metadata.get("target_directory")
+    if (not isinstance(target, str) or not Path(target).is_absolute()
+            or program.parent != Path(target) / "debug/deps"
+            or not re.fullmatch("archive_replay-[0-9a-f]+", program.name)):
+        raise ValueError("归档回放程序路径与当前 Cargo 构建不符")
+    original = archive_identity(program)
+
+    def verify():
+        for path, identity in ((program, original), (core, core_identity)):
+            if archive_identity(path) != identity:
+                raise ValueError(f"归档回放工件已被替换 {path.name}")
+
+    return verify
+
+
+def run_archive_replay():
+    import json
+    import os
     import subprocess
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
     from support.libraries import (
-        ROOT, TEST_PROFILE, cargo_executables, check_local_inputs, clean_environment,
-        libtest_inventory, named_result, run_libtest, target_digest,
+        ROOT, check_local_inputs, clean_environment, libtest_inventory, named_result, run_libtest,
     )
+    from support.plugins import WASM_DIR, build_targets, plugin_targets
 
-    source = "ONLYALPHA_BACKTEST_INPUT_DIR"
-    wasm = "ONLYALPHA_WASM_CORE_DIR"
-    digests = ("ONLYALPHA_BACKTEST_RULES_SHA256", "ONLYALPHA_BACKTEST_MARKET_SHA256")
-    check_local_inputs((source, wasm, *digests), required=True)
-    for key in (source, wasm, *digests):
-        if not os.environ.get(key):
-            raise ValueError(f"回测示例缺少 {key}")
-    for key in digests:
-        if not re.fullmatch("[0-9a-f]{64}", os.environ[key]):
-            raise ValueError(f"{key} 需要小写 SHA-256 摘要")
-    inputs = Path(os.environ[source])
-    core = Path(os.environ[wasm]).resolve()
-    originals = ("BTCUSDT-1m-2024-01.csv", "exchangeInfo.json", "exchangeInfo.at")
-    for path in [*(inputs / name for name in originals), core / "onlyalpha_market_crypto_component.wasm"]:
-        if not path.is_file():
-            raise ValueError(f"回测示例缺少 {path.name}")
-
+    check_local_inputs((WASM_DIR,), required=True)
+    if not os.environ.get(WASM_DIR):
+        raise ValueError(f"缺少 {WASM_DIR}")
+    core = Path(os.environ[WASM_DIR]).resolve(strict=True) / "onlyalpha_market_crypto_component.wasm"
+    core_identity = archive_identity(core, "2463adb686ef3c16eacb12bf1699f83278a15652f5ff5bb5ac4f4330808d6408")
     env = clean_environment()
-    package = ROOT / "examples/backtest"
-    command = ["cargo", "test", "--locked", "--offline", "-p", "onlyalpha-backtest-example",
-               "--test", "wasm_replay", "--features", "wasm-test", *TEST_PROFILE,
-               "--no-run", "--message-format=json-render-diagnostics"]
-    records = cargo_executables(subprocess.check_output(command, cwd=ROOT, env=env, text=True))
-    debug = ROOT / env.get("CARGO_TARGET_DIR", "target") / "debug"
-    program, binary = replay_artifacts(records, package, debug)
-
-    def identity(path):
-        info = path.stat()
-        return info.st_dev, info.st_ino, info.st_ctime_ns, target_digest(path)
-
-    original = identity(program), identity(binary)
-
-    def verify():
-        if original != (identity(program), identity(binary)):
-            raise ValueError("回测示例或被测程序已被替换")
-
-    cases = replay_cases(*libtest_inventory([str(program)], (), env=env, cwd=package, verify_target=verify))
+    name, key = "onlyalpha-data-source-binance", "archive-replay"
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"], cwd=ROOT, env=env,
+    ))
+    package = plugin_targets(metadata, ROOT, name)[name]
+    cwd = Path(package["manifest_path"]).parent
     with TemporaryDirectory() as staging:
-        # Rust 用例会在输入目录内生成组件，始终使用副本以免改动原件目录。
-        for name in originals:
-            shutil.copyfile(inputs / name, Path(staging) / name)
-        run_env = {**env, source: staging, wasm: str(core), **{k: os.environ[k] for k in digests}}
+        archive_inputs(ROOT, Path(staging))
+        path = build_targets(package, {key}, env)[key]
+        verify = archive_verifier(metadata, path, core, core_identity)
+        cases = archive_cases(*libtest_inventory(
+            [str(path)], (), cwd=cwd, env=env, verify_target=verify,
+        ))
+        run_env = {**env, "ONLYALPHA_BACKTEST_INPUT_DIR": staging, WASM_DIR: str(core.parent)}
         verify()
-        result = run_libtest([str(program)], ["--exact", *sorted(cases)], package, run_env, default_threads=1)
+        try:
+            result = run_libtest([str(path)], ["--exact", *sorted(cases)], cwd, run_env, default_threads=1)
+        finally:
+            verify()
         print(result.stdout, end="", flush=True)
-        verify()
         return named_result(result.stdout, result.returncode, cases, cases)

@@ -246,9 +246,9 @@ let slice = report.slice_view(0, 0)?;
 
 在调用方 `Cargo.toml` 声明本库路径依赖，从上述入口选择类型或端口；配置、输入记录与身份必须按对应正式契约构建。研究、回测与实盘使用同一份因子定义：研究与回测结果的逐点一致性由 `trading` 的单元测试直接断言。
 
-[单标的双均线回测](../../examples/backtest/) 从外层使用 `RunConfiguration::cash_backtest`、`SingleInstrumentReplay` 和 `BoundCallbackBacktest` 装配资金、冻结行情、策略与券商。运行结束后，`CompletedCallbackBacktest::summary` 从已复核的 Account 和 Strategy Ledger 结果读取现金、权益和费用。币安数据源及 Crypto 市场政策由示例注入。
+[现货月档回放](../../plugs/onlyalpha-data-source-binance/tests/support/archive_spot.rs) 从外层使用 `RunConfiguration::cash_backtest`、`SingleInstrumentReplay` 和 `BoundCallbackBacktest` 装配资金、冻结行情、策略与券商。运行结束后，`CompletedCallbackBacktest::summary` 从已复核的 Account 和 Strategy Ledger 结果读取现金、权益和费用。币安数据源及 Crypto 市场政策由插件测试宿主注入。
 
-[整日基准](../../examples/backtest/benches/spot_day.rs) 通过 `next_open_cash_backtest` 独立装配所选行情前缀，分别计量主循环、收尾复演、编码和独立复核。原件与计时范围见[回测执行与恢复契约](../../docs/rust-backtest-replay.md#验证和计量)。定向单元测试包含[同会话连续交易与闭合周期](src/tests/finite_cash_cycles.rs)，执行仓库全量单元测试时无需再运行定向组。
+[整日基准](../../plugs/onlyalpha-data-source-binance/benches/spot_day.rs) 通过 `next_open_cash_backtest` 独立装配所选行情前缀，分别计量主循环、收尾复演、编码和独立复核。原件与计时范围见[回测执行与恢复契约](../../docs/rust-backtest-replay.md#验证和计量)。定向单元测试包含[同会话连续交易与闭合周期](src/tests/finite_cash_cycles.rs)，执行仓库全量单元测试时无需再运行定向组。
 
 在仓库根目录可按验证范围选择以下入口。`--package onlyalpha-runtime` 覆盖本库单测和全部功能测试。只验证一个目标时，可用 `--test` 指定 `memory_session`、`memory_perpetual` 或 `perpetual_economics` 等目标。
 

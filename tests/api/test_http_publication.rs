@@ -20,10 +20,12 @@ use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
 #[path = "../mcp/test_mcp_publication.rs"]
 mod mcp;
-#[path = "minute_economics.rs"]
+#[path = "../support/storage/minute_economics.rs"]
 mod minute_economics;
-#[path = "research_binding.rs"]
+#[path = "../support/storage/research_binding.rs"]
 mod research_binding;
+#[path = "../support/storage/restart.rs"]
+mod restart;
 
 const OWNER: &str = "onlyalpha-storage-operator";
 const LIMIT: usize = 1 << 20;
@@ -162,7 +164,10 @@ impl Api {
         .expect("等待正式发布超时")
     }
     async fn cli(&self, address: SocketAddr, token: &str, args: &[&str]) -> Output {
-        let mut command = Command::new(binary(self.slot));
+        Self::cli_for(self.slot, address, token, args).await
+    }
+    async fn cli_for(slot: &str, address: SocketAddr, token: &str, args: &[&str]) -> Output {
+        let mut command = Command::new(binary(slot));
         command
             .env_clear()
             .env("ONLYALPHA_API_URL", format!("http://{address}"))
@@ -452,6 +457,19 @@ impl Api {
         status: &Value,
         expected: &str,
     ) {
+        self.verify_attempt_for(&self.worker, queue, kind, receipt, status, expected)
+            .await;
+    }
+
+    async fn verify_attempt_for(
+        &self,
+        worker: &str,
+        queue: &mut Queue,
+        kind: &str,
+        receipt: &Value,
+        status: &Value,
+        expected: &str,
+    ) {
         let run = string(&receipt["run_id"]);
         assert_eq!(status["run_id"], run);
         assert_eq!(status["kind"], kind);
@@ -475,12 +493,18 @@ impl Api {
             .await
             .unwrap();
         assert_eq!(status["attempt_id"], attempt.get::<_, &str>(0));
-        assert_eq!(self.worker, attempt.get::<_, &str>(1));
+        assert_eq!(worker, attempt.get::<_, &str>(1));
         assert_eq!(attempt.get::<_, i32>(2), 1);
         assert_eq!(attempt.get::<_, &str>(3), expected);
         assert_eq!(attempt.get::<_, bool>(4), expected != "ACTIVE");
         assert_eq!(status["state"], attempt.get::<_, &str>(5));
-        assert_eq!(attempt.get::<_, bool>(6), expected == "CANCELLED");
+        assert_eq!(
+            attempt.get::<_, bool>(6),
+            matches!(expected, "CANCELLED" | "EXPIRED")
+        );
+        if expected == "EXPIRED" {
+            assert_eq!(status["state"], "CANCELLED");
+        }
         tx.batch_execute("SET LOCAL ROLE onlyalpha_job_reader")
             .await
             .unwrap();
@@ -499,7 +523,7 @@ impl Api {
         if expected == "SUCCEEDED" {
             assert_eq!(status["publication_fingerprint"], binding.get::<_, &str>(2));
             assert_eq!(status["attempt_id"], binding.get::<_, &str>(3));
-            assert_eq!(self.worker, binding.get::<_, &str>(4));
+            assert_eq!(worker, binding.get::<_, &str>(4));
             assert_eq!(binding.get::<_, i64>(5), 4);
         } else {
             assert!(status["publication_fingerprint"].is_null());
@@ -938,15 +962,7 @@ impl MinuteRun {
 }
 
 impl Api {
-    async fn minute(
-        &self,
-        origin: &Value,
-        other_market: &Value,
-        fixture: &ResearchFixture,
-        study: &Study,
-        queue: &mut Queue,
-        perpetual: bool,
-    ) -> [MinuteRun; 2] {
+    fn minute_request(&self, origin: &Value, perpetual: bool) -> Value {
         let active = preparation_fixture();
         let mut source = active["sources"][if perpetual {
             "recorded_usdm"
@@ -973,10 +989,21 @@ impl Api {
                 "release_minute_spot",
             )
         };
-        let prep = json!({"preparation_command_id":unique_command().as_str(),"command_id":unique_command().as_str(),
+        json!({"preparation_command_id":unique_command().as_str(),"command_id":unique_command().as_str(),
             "market":market,"profile":profile,"strategy_id":origin["strategy_id"],
             "strategy_revision_fingerprint":origin["strategy_revision_fingerprint"],"source":source,
-            "release_manifest_fingerprint":active[release],"expected_active_generation":self.generation});
+            "release_manifest_fingerprint":active[release],"expected_active_generation":self.generation})
+    }
+    async fn minute(
+        &self,
+        origin: &Value,
+        other_market: &Value,
+        fixture: &ResearchFixture,
+        study: &Study,
+        queue: &mut Queue,
+        perpetual: bool,
+    ) -> [MinuteRun; 2] {
+        let prep = self.minute_request(origin, perpetual);
         // 两份修订都已正式发布。错市场不得消耗准备与创建命令，原命令仍能成功。
         let mut wrong = prep.clone();
         for key in ["strategy_id", "strategy_revision_fingerprint"] {
@@ -1230,6 +1257,7 @@ fn failed(out: &Output, id: &str, code: &str) {
 // 上一宿主已退出。新宿主只签入同一主体的两份只读凭据，各自只覆盖一个原行情修订。
 async fn cold_read_days(
     client: &Client,
+    previous_worker: &str,
     generation: &str,
     studies: &[Study],
     backtest: &str,
@@ -1257,7 +1285,13 @@ async fn cold_read_days(
         json!({"token_sha256":sha256(token.as_str().as_bytes()),"subject":OWNER,"access":"observe",
             "research_sources":[study.record["source_revision_fingerprint"]],"mcp":true})
     }).collect::<Vec<_>>();
-    let (host, address, _) = Operator::http(&binary("A"), &json!(grants), generation).await;
+    queue.writer(0).await;
+    let (host, address, worker) = Operator::http(&binary("A"), &json!(grants), generation).await;
+    assert_ne!(worker, previous_worker);
+    let writer = queue.writer_sessions().await;
+    assert_eq!(writer.len(), 1);
+    let children = host.compute_snapshot();
+    assert_eq!(children, [0; 4], "冷读宿主启动时执行了计算");
     let readers = [
         mcp::Agent::connect(address, tokens[0].as_str()).await,
         mcp::Agent::connect(address, tokens[1].as_str()).await,
@@ -1301,21 +1335,60 @@ async fn cold_read_days(
             readers[1 - i].reject(tool, &args, "DENIED").await;
         }
     }
-    for (i, [original, _]) in minutes.iter().enumerate() {
+    // 故意交错市场和复跑次序，防止按位置、相同输入或最新结果误取兄弟 Run。
+    for (i, j) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
+        let original = &minutes[i][j];
+        let other = &minutes[i][1 - j];
+        let token = tokens[i].as_str();
         let run = original.run();
+        let command = string(&original.receipt["command_id"]);
         let pin = string(&original.status["publication_fingerprint"]);
-        let path = format!("backtests/{run}/publications/{pin}/statistics");
+        let wrong = string(&other.status["publication_fingerprint"]);
+        let accepted = json!({"state":"ACCEPTED","receipt":original.receipt});
+        for (path, tool, args, expected) in [
+            (
+                format!("backtests/submissions/{command}"),
+                "backtest_receipt",
+                json!({"command_id":command}),
+                &accepted,
+            ),
+            (
+                format!("backtests/{run}"),
+                "backtest_run",
+                json!({"run_id":run}),
+                &original.status,
+            ),
+            (
+                format!("backtests/{run}/publications/{pin}/statistics"),
+                "statistics",
+                json!({"run_id":run,"fingerprint":pin}),
+                &original.statistics,
+            ),
+        ] {
+            let read = Api::request(client, address, token, &path, None, 200).await;
+            assert_eq!(&read, expected);
+            readers[i].check(tool, &args, expected).await;
+        }
+        let path = format!("backtests/{run}/publications/{wrong}/statistics");
         assert_eq!(
-            Api::request(client, address, tokens[i].as_str(), &path, None, 200).await,
-            original.statistics
+            Api::request(client, address, token, &path, None, 409).await,
+            json!({"code":"MISMATCH"})
         );
         readers[i]
-            .check(
+            .reject(
                 "statistics",
-                &json!({"run_id":run,"fingerprint":pin}),
-                &original.statistics,
+                &json!({"run_id":run,"fingerprint":wrong}),
+                "MISMATCH",
             )
             .await;
+        for args in [["--lookup-submission-id", command], ["--run-id", run]] {
+            let out = Api::cli_for("A", address, token, &args).await;
+            assert!(out.status.success() && out.stderr.is_empty());
+            assert_eq!(
+                out.stdout,
+                format!("{}\n", compact_text(&original.statistics)).as_bytes()
+            );
+        }
         assert_eq!(
             MinuteRun::digests(&original.publication().await),
             original.members
@@ -1324,7 +1397,10 @@ async fn cold_read_days(
     for reader in readers {
         reader.close().await;
     }
+    assert_eq!(host.compute_snapshot(), children, "冷读期间有计算进程活动");
+    assert_eq!(queue.writer_sessions().await, writer);
     host.shutdown_http().await;
+    queue.writer(0).await;
     assert_eq!(
         queue.controls(&expected).await,
         before,
@@ -1418,6 +1494,7 @@ async fn run_pair(slot: &'static str, installed: &Value, release: &Value, cancel
     if let Some((studies, backtest, minutes)) = cold {
         Box::pin(cold_read_days(
             &api.client,
+            &api.worker,
             generation,
             &studies,
             &backtest,
@@ -1427,6 +1504,14 @@ async fn run_pair(slot: &'static str, installed: &Value, release: &Value, cancel
         .await;
     }
     queue.close().await;
+    if slot == "A" {
+        // 已核对的七个终态作业成为新观察窗口的基线。只准新增这一笔在途回测。
+        let mut queue = Queue::open().await;
+        let (api, host) = Api::serve(slot, generation, &research).await;
+        let prep = api.minute_request(&minute_origins[0], false);
+        Box::pin(restart::interrupt(api, host, &mut queue, &prep, &research)).await;
+        queue.close().await;
+    }
 }
 
 #[tokio::test]

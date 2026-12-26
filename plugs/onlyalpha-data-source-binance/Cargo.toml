@@ -11,9 +11,19 @@ path = "src/lib.rs"
 name = "backtest-input-evidence"
 path = "tests/backtest_input_evidence.rs"
 required-features = ["day-evidence-test"]
+[[test]]
+name = "archive-replay"
+path = "tests/archive_replay.rs"
+required-features = ["archive-replay-test"]
+
+[[bench]]
+name = "spot_day"
+harness = false
+
 [features]
 wasm-test = []
 day-evidence-test = []
+archive-replay-test = []
 
 [[test]]
 name = "wasm_artifacts"
