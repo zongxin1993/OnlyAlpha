@@ -82,6 +82,50 @@ impl Operator {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) async fn http(
+        binary: &Path,
+        grants: &Value,
+        generation: &str,
+    ) -> (Self, std::net::SocketAddr, String) {
+        use std::os::unix::fs::MetadataExt;
+        let mut process = Command::new(binary);
+        process
+            .args(["serve", "--http"])
+            .env("ONLYALPHA_HTTP_GRANTS", grants.to_string())
+            .env("ONLYALPHA_HTTP_LISTEN", "127.0.0.1:0");
+        let mut host = Self::start(&mut process, "unused-pipe-actor", true);
+        let ready = host.read_frame().await;
+        assert_eq!(ready["event"], "serve_ready");
+        assert_eq!(ready["generation"], generation);
+        let loaded = std::fs::metadata(format!("/proc/{}/exe", host.pid())).unwrap();
+        let expected = std::fs::metadata(binary).unwrap();
+        assert_eq!(
+            (loaded.dev(), loaded.ino()),
+            (expected.dev(), expected.ino())
+        );
+        let worker = ready["worker_id"].as_str().unwrap().to_owned();
+        let addr = ready["http_address"].as_str().unwrap().parse().unwrap();
+        host.wait_idle().await;
+        (host, addr, worker)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn shutdown_http(mut self) {
+        use rustix::process::{Pid, Signal, kill_process};
+        kill_process(Pid::from_raw(self.child.id() as i32).unwrap(), Signal::TERM).unwrap();
+        timeout(WAIT, async {
+            while self.child.try_wait().unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let status = self.child.wait().unwrap();
+        self.finished = true;
+        assert!(status.success(), "HTTP 宿主排空失败 {status}");
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) async fn serve(binary: &Path, subject: &str, writable: bool) -> Self {
         Self::serve_command(&mut Command::new(binary), subject, writable).await
     }
@@ -117,13 +161,20 @@ impl Operator {
 
     /// 与 Worker 接管用例相同，只持有原管道的空写端。释放文件即可恢复，包括断言失败时。
     #[cfg(target_os = "linux")]
-    pub(super) async fn hold_research_eof(&mut self) -> (std::fs::File, std::os::fd::OwnedFd) {
+    pub(super) async fn hold_compute_eof(
+        &mut self,
+        kind: crate::RunCommandKind,
+    ) -> (std::fs::File, std::os::fd::OwnedFd) {
         use rustix::process::{Pid, PidfdFlags, pidfd_open};
         use std::{
             fs,
             io::ErrorKind,
             os::unix::fs::{MetadataExt, OpenOptionsExt},
             time::Duration,
+        };
+        let expected: &[u8] = match kind {
+            crate::RunCommandKind::Research => b"onlyalpha-research-compute\0",
+            crate::RunCommandKind::Backtest => b"onlyalpha-backtest-compute\0",
         };
         let parent = self.pid();
         let mut poll = tokio::time::interval(Duration::from_millis(10));
@@ -142,8 +193,7 @@ impl Operator {
                     }
                 }
                 if let [pid] = children.as_slice()
-                    && fs::read(format!("/proc/{pid}/cmdline")).unwrap()
-                        == b"onlyalpha-research-compute\0"
+                    && fs::read(format!("/proc/{pid}/cmdline")).unwrap() == expected
                 {
                     break *pid;
                 }
@@ -151,16 +201,13 @@ impl Operator {
             }
         })
         .await
-        .expect("未发现原宿主的研究计算进程");
+        .expect("未发现原宿主对应的计算进程");
         let child = pidfd_open(
             Pid::from_raw(pid.try_into().unwrap()).unwrap(),
             PidfdFlags::empty(),
         )
         .unwrap();
-        assert_eq!(
-            fs::read(format!("/proc/{pid}/cmdline")).unwrap(),
-            b"onlyalpha-research-compute\0"
-        );
+        assert_eq!(fs::read(format!("/proc/{pid}/cmdline")).unwrap(), expected);
         let executable = |pid| {
             let file = fs::metadata(format!("/proc/{pid}/exe")).unwrap();
             (file.dev(), file.ino())
@@ -201,7 +248,7 @@ impl Operator {
             }
         })
         .await
-        .expect("原宿主未在控制时隙内派发研究输入");
+        .expect("原宿主未在控制时隙内派发计算输入");
         assert_eq!(fs::read_link(&stdin).unwrap(), pipe);
         (eof, child)
     }

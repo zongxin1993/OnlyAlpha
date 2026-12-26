@@ -24,7 +24,7 @@ onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-fee = { path = "../../crates/fee" }
 onlyalpha-settlement = { path = "../../crates/settlement" }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
 
 [dev-dependencies]
 onlyalpha-wasm-host = { path = "../../crates/wasm-host" }

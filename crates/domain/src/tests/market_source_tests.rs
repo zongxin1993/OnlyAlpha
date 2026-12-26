@@ -1,5 +1,6 @@
 use super::{FundingReplay, FundingTiming, OnlyMarketSourceCut, ReferenceObservationError, sha};
 use crate::trading::OnlyReferencePriceKind;
+use serde_json::__private157::NumberTestingExt as _;
 use serde_json::{Number, Value, json};
 
 #[test]

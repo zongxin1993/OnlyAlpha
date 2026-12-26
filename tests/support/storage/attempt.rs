@@ -723,6 +723,9 @@ pub(super) async fn cancel(fixture: &ResearchFixture, receipt: &Value) {
 include!("../../issue/test_attempt_research_history.rs");
 include!("../../issue/test_serve_research.rs");
 
+#[path = "../../api/test_http_publication.rs"]
+mod http;
+
 include!("../../issue/test_attempt_research_cancel.rs");
 
 /// Only the copy used by one Worker lacks B's original Dataset lineage.

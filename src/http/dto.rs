@@ -1,0 +1,281 @@
+//! HTTP v1 只接受公开字段。时间、序号和精确数值在传输层使用十进制文本。
+use super::{Fault, MAX_INPUT, validate_id, validate_pin};
+use onlyalpha_json::{Value, json, parse_record};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use utoipa::ToSchema;
+
+macro_rules! record {
+    ($(#[$meta:meta])* $name:ident { $($(#[$field:meta])* $key:ident:$ty:ty),* $(,)? })=>{
+        $(#[$meta])*
+        #[derive(Serialize, Deserialize, ToSchema)]
+        #[serde(deny_unknown_fields)]
+        pub(super) struct $name { $($(#[$field])* pub $key:$ty,)* }
+    };
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum Market {
+    BinanceSpot,
+}
+
+record!(Failure { code: String });
+record!(Factor {
+    factor_confirmation_command_id:String, factor_publication_command_id:String,
+    parameters:BTreeMap<String, Parameter>,
+});
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Parameter {
+    Integer(String),
+    Decimal(String),
+}
+record!(Certificate {
+    factor_id: String,
+    factor_revision_fingerprint: String,
+    source_sha256: String,
+    program_fingerprint: String,
+    parameters_fingerprint: String,
+    certificate_fingerprint: String,
+    proof_fingerprint: String,
+    requested_parameters_fingerprint: String,
+    builder_artifact_fingerprint: String,
+    interface_fingerprint: String,
+});
+record!(Sampling {
+    expected_block_length: u32,
+    replicates: u32,
+    confidence_bps: u32,
+    seed: String,
+});
+record!(SourceScope {
+    source_id: String,
+    market: String,
+    instrument_id: String,
+    data_version: String,
+    bar_type: String,
+    /// UTC 纳秒。Bar 开盘时间包含起点，事件时间不含起点。
+    start_ns: String,
+    /// UTC 纳秒。Bar 开盘时间不含终点，事件时间包含终点。
+    end_ns: String,
+    /// 冻结的原始构造身份，取自该行情修订的规范 JSON 文本。
+    bar_construction_json: String,
+});
+record!(Research {
+    command_id:String,preparation_command_id:String,
+    factor_confirmation_command_id:String,factor_publication_command_id:String,
+    parameters:BTreeMap<String,Parameter>,source_revision_fingerprint:String,source_scope:SourceScope,
+    /// 观察窗 UTC 纳秒，包含起点。
+    observations_start_ns:String,
+    /// 观察窗 UTC 纳秒，不含终点。
+    observations_end_ns:String,
+    forecast_bars:u32,sampling:Sampling,runtime_generation_fingerprint:String,
+});
+record!(ResearchPrepared {
+    dataset_snapshot_fingerprint: String,
+    dataset_axis_fingerprint: String,
+});
+record!(ResearchPreparation {
+    preparation_command_id:String,command_id:String,state:String,phase:String,
+    revision:String,accepted_at:String,accepted_fingerprint:String,
+    dataset_snapshot_fingerprint:Option<String>,
+});
+record!(Novelty {
+    decision_group_fingerprint: String,
+    decision_fingerprint: String,
+    outcome: String,
+});
+record!(RecordedSource {
+    integration_id: String,
+    integration_revision_fingerprint: String,
+    expected_type_id: String,
+    source_id: String,
+    environment: String,
+    instrument_id: String,
+    market_data_revision_fingerprint: String,
+    /// UTC 纳秒，包含起点。
+    start_ns: String,
+    /// UTC 纳秒，不含终点。
+    end_ns: String,
+});
+record!(Manual {
+    preparation_command_id: String,
+    command_id: String,
+    market: Market,
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    source: RecordedSource,
+    release_manifest_fingerprint: String,
+    expected_active_generation: String,
+});
+record!(Preparation {
+    preparation_command_id:String,state:String,preparation_fingerprint:Option<String>,
+    run_id:Option<String>,
+});
+record!(Confirmation {
+    market: Market,
+    preparation_command_id: String,
+    command_id: String,
+    preparation_fingerprint: String,
+});
+record!(CancelPreparation {
+    preparation_command_id: String,
+    command_id: String,
+    cancellation_command_id: String,
+});
+record!(Cancel { command_id: String });
+record!(Cancelled {
+    command_id: String,
+    cancellation_recorded: bool
+});
+record!(Receipt {
+    command_id: String,
+    run_id: String,
+    specification_fingerprint: String,
+    accepted_at: String,
+});
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(
+    tag = "state",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub(super) enum Observation {
+    Accepted { receipt: Receipt },
+    NotAccepted { observed_at_unix_ms: String },
+    Unresolved,
+}
+record!(Run {
+    kind:String,run_id:String,revision:String,state:String,terminal:bool,cancel_requested:bool,
+    attempt_id:Option<String>,attempt_number:Option<String>,attempt_state:Option<String>,
+    publication_fingerprint:Option<String>,
+});
+record!(Report {
+    run_id: String,
+    kind: String,
+    publication_fingerprint: String,
+    attempt_id: String,
+    key: String,
+    /// 该固定发布的已核验 JSON 原文字节，按 UTF-8 字符串交付。
+    content: String,
+});
+record!(Statistics {
+    schema_version:u32,run_id:String,attempt_id:String,publication_fingerprint:String,
+    specification_fingerprint:String,strategy_revision_fingerprint:String,
+    market_data_revision_fingerprint:String,release_manifest_fingerprint:String,
+    market:Market,instrument_id:String,start_ns:String,end_ns:String,bar_count:String,
+    currency:String,trade_count:String,initial_cash:String,final_cash:String,
+    initial_equity:String,final_equity:String,net_pnl:String,maximum_drawdown:String,
+    fees:BTreeMap<String,String>,funding:String,margin:String,
+});
+
+fn ns(raw: &str) -> Result<i64, Fault> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|n| n.to_string() == raw)
+        .ok_or(Fault::INVALID)
+}
+
+fn parameters(p: BTreeMap<String, Parameter>) -> Result<Value, Fault> {
+    let mut out = json!({});
+    for (name, value) in p {
+        out[&name] = match value {
+            Parameter::Integer(text) => json!(
+                text.parse::<u64>()
+                    .ok()
+                    .filter(|n| n.to_string() == text)
+                    .ok_or(Fault::INVALID)?
+            ),
+            Parameter::Decimal(text) => Value::String(text),
+        };
+    }
+    Ok(out)
+}
+
+pub(super) trait Input: serde::de::DeserializeOwned + Serialize {
+    fn record(self) -> Result<Value, Fault>;
+}
+impl Input for Factor {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.factor_confirmation_command_id)?;
+        validate_id(&self.factor_publication_command_id)?;
+        Ok(
+            json!({"factor_confirmation_command_id":self.factor_confirmation_command_id,
+            "factor_publication_command_id":self.factor_publication_command_id,
+            "parameters":parameters(self.parameters)?}),
+        )
+    }
+}
+impl Input for Research {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.preparation_command_id)?;
+        validate_pin(&self.source_revision_fingerprint)?;
+        validate_pin(&self.runtime_generation_fingerprint)?;
+        let scope = &self.source_scope;
+        let raw = scope.bar_construction_json.as_bytes();
+        let construction = parse_record(raw, MAX_INPUT).map_err(|_| Fault::INVALID)?;
+        if !construction.is_object() || !onlyalpha_json::compact_matches(&construction, raw) {
+            return Err(Fault::INVALID);
+        }
+        let mut body = json!(self);
+        body["observations_start_ns"] = ns(&self.observations_start_ns)?.into();
+        body["observations_end_ns"] = ns(&self.observations_end_ns)?.into();
+        body["source_scope"] = json!({"source_id":scope.source_id,"market":scope.market,
+            "instrument_id":scope.instrument_id,"data_version":scope.data_version,"data_kind":"BAR",
+            "start_ns":ns(&scope.start_ns)?,"end_ns":ns(&scope.end_ns)?,"first_sequence":null,
+            "last_sequence":null,"bar_type":scope.bar_type,"bar_construction":construction});
+        body["parameters"] = parameters(self.parameters)?;
+        Ok(body)
+    }
+}
+impl Input for Manual {
+    fn record(self) -> Result<Value, Fault> {
+        use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBarSemantic};
+        validate_id(&self.command_id)?;
+        validate_id(&self.preparation_command_id)?;
+        if self.source.instrument_id != "BTCUSDT.BINANCE" {
+            return Err(Fault::UNSUPPORTED);
+        }
+        let mut source = json!(self.source);
+        source["kind"] = "RECORDED_REVISION".into();
+        source["bar_semantic"] = OnlyBarSemantic::fixed_duration(1.into(), None)
+            .map_err(|_| Fault::INTEGRITY)?
+            .to_record();
+        source["start_ns"] = ns(&self.source.start_ns)?.into();
+        source["end_ns"] = ns(&self.source.end_ns)?.into();
+        Ok(json!({"preparation_command_id":self.preparation_command_id,
+            "input":{"schema_version":3,"profile":"BTC_SPOT_NEXT_OPEN_BACKTEST_V1",
+            "origin":{"kind":"MANUAL_STRATEGY","strategy_id":self.strategy_id,
+                "strategy_revision_fingerprint":self.strategy_revision_fingerprint},
+            "source":source,"release_manifest_fingerprint":self.release_manifest_fingerprint,
+            "expected_active_generation":self.expected_active_generation,"initialize_fresh_runtime":false,
+            "backtest_command_id":self.command_id}}))
+    }
+}
+impl Input for Confirmation {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.preparation_command_id)?;
+        validate_pin(&self.preparation_fingerprint)?;
+        Ok(
+            json!({"command_id":self.command_id,"preparation_command_id":self.preparation_command_id,
+            "preparation_fingerprint":self.preparation_fingerprint}),
+        )
+    }
+}
+impl Input for CancelPreparation {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.preparation_command_id)?;
+        validate_id(&self.cancellation_command_id)?;
+        Ok(json!(self))
+    }
+}
+impl Input for Cancel {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        Ok(json!(self))
+    }
+}

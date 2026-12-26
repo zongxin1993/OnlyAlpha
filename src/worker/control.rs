@@ -237,6 +237,7 @@ struct Batch {
     output: Reporter,
     commands: Option<Commands>,
     cancel: Option<Cancellation>,
+    http_cancel: Option<crate::http::CancelCall>,
     server: Option<Server>,
     writing: Option<WriteTurn>,
     finishing: Option<WriteTurn>,
@@ -322,7 +323,12 @@ impl Batch {
     }
 
     async fn cancel(&mut self, session: &mut AuthoritySession) -> Result<()> {
-        let subject = &self.commands.as_ref().ok_or("认证主体缺失。")?.subject;
+        let subject = self
+            .http_cancel
+            .as_ref()
+            .map(|c| &c.subject)
+            .or_else(|| self.commands.as_ref().map(|c| &c.subject))
+            .ok_or("认证主体缺失。")?;
         let (id, command, result) =
             Cancellation::submit(&mut self.cancel, async |command, kind| {
                 attempt::request_cancel(session, subject, command, kind).await
@@ -330,7 +336,11 @@ impl Batch {
             .await?;
         match result {
             Ok(()) => {
-                self.output.report(json!({"request_id":id,"result":{"command_id":command.as_str(),"cancellation_recorded":true}}));
+                if let Some(call) = self.http_cancel.take() {
+                    call.answer(Ok(()));
+                } else {
+                    self.output.report(json!({"request_id":id,"result":{"command_id":command.as_str(),"cancellation_recorded":true}}));
+                }
                 for queued in &mut self.deferred {
                     queued.cancelled(&command);
                 }
@@ -348,8 +358,12 @@ impl Batch {
                     attempt::Error::OutsideScope => Some(message(&e)),
                     _ => None,
                 };
-                self.output
-                    .report(json!({"request_id":id,"error":admission_error(e.into())}));
+                if let Some(call) = self.http_cancel.take() {
+                    call.answer(Err(e.into()));
+                } else {
+                    self.output
+                        .report(json!({"request_id":id,"error":admission_error(e.into())}));
+                }
                 if let Some(reason) = fatal {
                     return Err(reason);
                 }
@@ -854,6 +868,23 @@ impl Batch {
         match event {
             server::Event::Recheck => self.status.rescan = true,
             server::Event::Completed => {}
+            server::Event::Cancel(call) => {
+                if self.output.is_draining()
+                    || self.cancel.is_some()
+                    || self.writing.is_some()
+                    || self.ready.is_some()
+                    || schedule.is_some_and(|s| s.enqueue(Control::Command).is_err())
+                {
+                    call.answer(Err(AdmissionError::Unavailable));
+                } else {
+                    self.cancel = Some(Cancellation::new(
+                        call.command.as_str().to_owned(),
+                        call.command.clone(),
+                        call.kind,
+                    ));
+                    self.http_cancel = Some(call);
+                }
+            }
             server::Event::Write(turn) => {
                 if self.cancel.is_none()
                     && self.writing.is_none()
@@ -1058,8 +1089,12 @@ impl Batch {
         }
         if let Some(cancel) = self.cancel.take() {
             let (id, error) = cancel.interrupted();
-            self.output
-                .report(json!({"request_id":id,"error":admission_error(error)}));
+            if let Some(call) = self.http_cancel.take() {
+                call.answer(Err(error));
+            } else {
+                self.output
+                    .report(json!({"request_id":id,"error":admission_error(error)}));
+            }
         }
         let mut pending = self.slots.each_mut().map(|slot| {
             slot.as_mut().is_some_and(|s| {
@@ -1146,9 +1181,14 @@ async fn run_batch(
     output: Reporter,
     shutdown: super::Shutdown,
     resident: bool,
+    http: bool,
 ) -> Result<()> {
-    let commands = Commands::open(resident)?;
-    let server = if resident {
+    let commands = if http {
+        None
+    } else {
+        Commands::open(resident)?
+    };
+    let server = if resident && !http {
         let operator = commands
             .as_ref()
             .ok_or("常驻宿主需要受信主体和专用输入输出管道。")?;
@@ -1179,6 +1219,7 @@ async fn run_batch(
         ready: None,
         commands,
         cancel: None,
+        http_cancel: None,
         server,
         writing: None,
         finishing: None,
@@ -1194,9 +1235,13 @@ async fn run_batch(
     } else {
         "worker_ready"
     };
-    batch
-        .output
-        .report(json!({"event":ready,"worker_id":batch.worker,"generation":batch.generation}));
+    let mut notice = json!({"event":ready,"worker_id":batch.worker,"generation":batch.generation});
+    if http {
+        let (server, address) = Server::http().await?;
+        batch.server = Some(server);
+        notice["http_address"] = address.to_string().into();
+    }
+    batch.output.report(notice);
     let outcome = loop {
         let result = batch.execute(&mut owner, &mut rx).await;
         if batch.status.failed && resident {
@@ -1241,11 +1286,11 @@ async fn run_batch(
     Ok(())
 }
 
-pub(super) async fn run(generation: String, resident: bool) -> Result<()> {
+pub(super) async fn run(generation: String, resident: bool, http: bool) -> Result<()> {
     let (output, receipt) = Reporter::open(resident)?;
     let shutdown = super::Shutdown::open(output.clone())?;
     let watcher = output.watch_shutdown()?;
-    let outcome = run_batch(generation, output.clone(), shutdown, resident).await;
+    let outcome = run_batch(generation, output.clone(), shutdown, resident, http).await;
     watcher.abort();
     if let Err(error) = watcher.await
         && !error.is_cancelled()

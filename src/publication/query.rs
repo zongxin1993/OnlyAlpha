@@ -41,6 +41,45 @@ pub(crate) async fn read_member(
     key: &str,
     manager: &MemoryManager,
 ) -> Result<(Value, MemoryReservation)> {
+    let (published, index, reservation) =
+        pinned(subject, kind, run, fingerprint, key, manager).await?;
+    Ok((member_response(published, index), reservation))
+}
+
+pub(crate) async fn read_statistics(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+) -> Result<(Value, MemoryReservation)> {
+    let (published, _, reservation) = pinned(
+        subject,
+        RunCommandKind::Backtest,
+        run,
+        fingerprint,
+        "economic_result",
+        manager,
+    )
+    .await?;
+    let mut result = published.statistics.ok_or(Error::Integrity)?;
+    result["run_id"] = run.as_str().into();
+    result["attempt_id"] = published.attempt.as_str().into();
+    result["publication_fingerprint"] = published.fingerprint.into();
+    result["schema_version"] = 1.into();
+    result["market"] = "BINANCE_SPOT".into();
+    result["funding"] = "NOT_APPLICABLE".into();
+    result["margin"] = "NOT_APPLICABLE".into();
+    Ok((result, reservation))
+}
+
+async fn pinned(
+    subject: &AuthenticatedSubject,
+    kind: RunCommandKind,
+    run: &CommandId,
+    fingerprint: &str,
+    key: &str,
+    manager: &MemoryManager,
+) -> Result<(pg::Published, usize, MemoryReservation)> {
     let roles = match kind {
         RunCommandKind::Research => RESEARCH,
         RunCommandKind::Backtest => BACKTEST,
@@ -59,7 +98,7 @@ pub(crate) async fn read_member(
         pg::snapshot(&settings, subject, kind, run).await?;
     }
     let index = check_member(&published, kind, run, fingerprint, key)?;
-    Ok((member_response(published, index), reservation))
+    Ok((published, index, reservation))
 }
 
 fn check_member(
@@ -161,6 +200,7 @@ mod tests {
         let raw = expected.content.clone();
         let descriptor = expected.descriptor.clone();
         let published = pg::Published {
+            statistics: None,
             binding,
             members: prepared.members,
             fingerprint: "b".repeat(64),

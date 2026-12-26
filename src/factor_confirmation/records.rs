@@ -297,9 +297,6 @@ pub(super) async fn read_operation(
     else {
         return Ok(None);
     };
-    if row.get::<_, &str>(0) != kind {
-        return Err(Error::Conflict);
-    }
     let intent: &str = row.get(1);
     let raw = row
         .get::<_, Option<&str>>(10)
@@ -307,6 +304,9 @@ pub(super) async fn read_operation(
     let record = decode(raw)?;
     if text(&record, "owner")? != owner {
         return Err(Error::Denied);
+    }
+    if row.get::<_, &str>(0) != kind {
+        return Err(Error::Conflict);
     }
     let accepted_at = text(&record, "accepted_at")?;
     let actual = authority.outcome(&record)?;

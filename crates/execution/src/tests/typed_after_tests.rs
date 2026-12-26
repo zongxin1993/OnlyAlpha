@@ -2,6 +2,7 @@
 use crate::components::PROJECTION_RESTORES;
 use crate::support;
 use crate::{Components, Prepared, Record, coordinate, recover};
+use serde_json::__private157::NumberTestingExt as _;
 use serde_json::{Value, json};
 use support::{Harness, MemoryStore, config, fill, open, stage, terminal};
 fn reset() {

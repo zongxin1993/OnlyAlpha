@@ -10,12 +10,29 @@ from .offline import reject
 from support._backend_checks import (
     DATABASE_FIELDS, LAUNCH, MANUAL_FIXTURES, MIGRATION, OBSERVATION_DENIALS, PREFIX, STORAGE_FIELDS,
     BUSINESS_FIELDS, INGEST_FIELDS, SOURCE_EXECUTION, PUBLICATION_REPLY_LOSS, CHECK_EXTENSION, case_fields, case_inputs,
-    derived_run, verify_source_executions, verify_source_start,
+    HTTP_PUBLICATION, derived_run, verify_change, verify_source_executions, verify_source_start,
 )
 from support.libraries import checked_discovery
 
 
+def check_http_receipts():
+    facts = []
+    history = {}
+    # A、B 各一对正式发布，再加一对在途取消。每次都应有独立、可反查的原回执。
+    for index, kind in enumerate(("RESEARCH", "BACKTEST") * 3, 1):
+        command = str(UUID(int=index, version=4))
+        run = derived_run(kind, command)
+        facts.append(f"receipt {kind} {run} {command}")
+        history[kind, run, command] = str(index)
+    for n in (2, 4):
+        reject("预期工作集", verify_change, {}, dict(list(history.items())[:n]), facts[:n], HTTP_PUBLICATION)
+    reject("重复", verify_change, {}, history, facts[:-1] + [facts[1]], HTTP_PUBLICATION)
+    reject("新增作业", verify_change, {}, {}, facts, HTTP_PUBLICATION)
+    verify_change({}, history, facts, HTTP_PUBLICATION)
+
+
 def check_storage_observation_inputs():
+    check_http_receipts()
     check_source_delivery()
     config = {name: name for name in STORAGE_FIELDS}
     for name in OBSERVATION_DENIALS | {MIGRATION}:
@@ -82,7 +99,7 @@ def check_source_receipts():
     def uid(i):
         return str(UUID(int=i, version=4))
 
-    day = "bf004332aef2a63cf9086acc1a4c581c6e88d703ba4e008030abc160cba9b6a7"
+    day = "2a7503601837d4e89d1b8918ddde09356dccf79b70d1958503e2e6827f092518"
     records = []
     history = {}
     for i, name in enumerate(("query", "csv", "jsonl", "parquet", "recorded_a"), 1):
@@ -99,6 +116,6 @@ def check_source_receipts():
     reject("错绑", verify_source_executions, {}, history,
            [records[0].replace(uid(1), uid(31)), *records[1:]])
     for wrong in (records[0].replace("query", "csv"),
-                  records[0].replace(day, "3bd340ceeeb8948defb884a075e564f3f49ed7747158e758707f184b417c4591"),
-                  records[0].replace(day, "d3f5d6dc09425018464538b56d8e75572bb460cf1a7a86dddf1716103d28ccbc")):
+                  records[0].replace(day, "656aa052a45a803107190a642041253af9a009b580ea62ee671fe87fe08c7236"),
+                  records[0].replace(day, "8370dca904c5c34f5e9003bbea17dab314b82369a06783f5911af457b58defeb")):
         reject("来源", verify_source_executions, {}, history, [wrong, *records[1:]])

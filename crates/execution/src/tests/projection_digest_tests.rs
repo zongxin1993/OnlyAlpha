@@ -1,6 +1,7 @@
 //! Exact bytes/digests at original planner and every partial projection cut.
 use crate::support;
 use crate::{Components, Prepared, digest};
+use serde_json::__private157::NumberTestingExt as _;
 use serde_json::{Value, json};
 use support::{Harness, config, fill, open, stage, terminal};
 fn assert_owner_digests(components: &Components) {

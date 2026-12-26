@@ -129,7 +129,7 @@ async fn retry_in_same_host(
 ) {
     use rustix::process::{Signal, pidfd_send_signal};
 
-    let (eof, child) = host.hold_research_eof().await;
+    let (eof, child) = host.hold_compute_eof(RunCommandKind::Research).await;
     let first = queue.attempts(run, &["ACTIVE"]).await;
     let original = host.call("read_run", identity).await.unwrap();
     assert_eq!(original["state"], "RUNNING");
@@ -162,7 +162,7 @@ async fn retry_in_same_host(
     })
     .await
     .expect("已确认的进程失败后未重新认领原作业");
-    let held = host.hold_research_eof().await;
+    let held = host.hold_compute_eof(RunCommandKind::Research).await;
     let attempts = queue.attempts(run, &["FAILED", "ACTIVE"]).await;
     assert_eq!(attempts[0], first[0]);
     assert_ne!(attempts[0].0, attempts[1].0);
@@ -187,7 +187,7 @@ async fn prepare_during_research(
     owner: &[i32],
 ) {
     // 首个派发已经写完，唯一普通位置已释放。只延迟输入 EOF，不改写原请求。
-    let eof = host.hold_research_eof().await;
+    let eof = host.hold_compute_eof(RunCommandKind::Research).await;
     queue.verify(run, "RUNNING").await;
     let active = queue.attempts(run, &["ACTIVE"]).await;
     let status = json!({"kind":"RESEARCH","run_id":run});

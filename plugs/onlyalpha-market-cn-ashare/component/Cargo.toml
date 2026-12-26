@@ -15,4 +15,4 @@ workspace = true
 onlyalpha-market-cn-ashare = { path = ".." }
 onlyalpha-domain = { path = "../../../crates/domain" }
 onlyalpha-wasm-guest = { path = "../../../crates/wasm-guest" }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
