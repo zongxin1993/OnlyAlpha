@@ -26,7 +26,7 @@
 
 - `ONLYALPHA_HTTP_LISTEN` 是规范回环 IP 和端口，默认 `127.0.0.1:0`。宿主直接绑定一次，从 `serve_ready.http_address` 取得实际地址。不得向其他网络转发该明文服务。
 - `ONLYALPHA_HTTP_GRANTS` 是 1 至 32 项、不超过 64 KiB 的 JSON 数组。每项包含 `subject`、`access` 和唯一的 `token_sha256`。使用独立高熵随机令牌，建议 32 个随机字节的无填充 Base64URL，服务端只配置原令牌文本的 SHA-256 小写十六进制摘要。禁止提交令牌或运行配置。
-- `observe` 允许只读查证，`operate` 额外允许正式写操作。每项可给出 `research_sources` 数组，逐个列出允许的研究行情修订指纹，缺省为空。同一主体的多份凭据分别核对。原业务仍须核对资源归属、策略和现货行情授权。轮换和撤销部署凭据需替换配置并重启宿主。
+- `observe` 允许只读查证，`operate` 额外允许正式写操作。每项可给出 `research_sources` 数组，逐个列出允许的研究行情修订指纹，缺省为空。同一主体的多份凭据分别核对。取消研究 Run 时也按原受理记录核对该凭据的行情修订范围。原业务仍须核对资源归属、策略和现货行情授权。轮换和撤销部署凭据需替换配置并重启宿主。
 
 `OnlyAlpha openapi` 不需数据库或凭据，向标准输出导出 [HTTP v1 契约](../contracts/http/openapi.json)。按 [ADR 0103](adr/0103-public-api-contract-governance.md) 在文件外计算指纹。
 
