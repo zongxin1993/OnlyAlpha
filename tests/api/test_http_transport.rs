@@ -212,6 +212,76 @@ fn client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots() {
         ]),
         "UNAVAILABLE",
     );
+    mismatched_confirmation_statistics();
+}
+
+// 即使 Run、Attempt、发布和规格都对得上，返回另一种撮合模型的统计也不能报成功。
+fn mismatched_confirmation_statistics() {
+    use onlyalpha_json::{compact_bytes, json};
+    let run = "da7855d6-40e4-4562-9d23-bf169c621801";
+    let pin = "a".repeat(64);
+    let spec = "b".repeat(64);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let path = std::env::temp_dir().join(format!("onlyalpha-model-{}.json", std::process::id()));
+    let mut request = json!({"market":"BINANCE_SPOT","profile":"BTC_SPOT_MINUTE_BACKTEST_V1",
+        "preparation_command_id":PREP,"preparation_fingerprint":"c".repeat(64)});
+    std::fs::File::create_new(&path)
+        .unwrap()
+        .write_all(&compact_bytes(&request))
+        .unwrap();
+    let mut cmd = process(
+        &listener,
+        &["--request", path.to_str().unwrap(), "--submission-id", ID],
+    );
+    request["command_id"] = ID.into();
+    let replies = [
+        (
+            "POST /v1/backtests HTTP/1.1".to_owned(),
+            request,
+            json!({"command_id":ID,"run_id":run,"specification_fingerprint":spec,"accepted_at":"2026-12-25T00:00:00.000000Z"}),
+        ),
+        (
+            format!("GET /v1/backtests/{run} HTTP/1.1"),
+            Value::Null,
+            json!({"state":"COMPLETED","run_id":run,"kind":"BACKTEST","revision":"2","terminal":true,"cancel_requested":false,
+                "attempt_number":"1","attempt_id":PREP,"attempt_state":"SUCCEEDED","publication_fingerprint":pin}),
+        ),
+        (
+            format!("GET /v1/backtests/{run}/publications/{pin}/statistics HTTP/1.1"),
+            Value::Null,
+            json!({"schema_version":1,"run_id":run,"attempt_id":PREP,"publication_fingerprint":pin,"specification_fingerprint":spec,
+                "strategy_revision_fingerprint":"d".repeat(64),"market_data_revision_fingerprint":"e".repeat(64),
+                "release_manifest_fingerprint":"f".repeat(64),"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE",
+                "start_ns":"1796083200000000000","end_ns":"1796169600000000000","bar_count":"1440","currency":"USDT",
+                "trade_count":"0","initial_cash":"1000.00000000","initial_equity":"1000.00000000",
+                "final_cash":"1000.00000000","final_equity":"1000.00000000","net_pnl":"0.00000000",
+                "maximum_drawdown":"0.00000000","fees":{"USDT":"0.00000000"},"funding":"NOT_APPLICABLE","margin":"NOT_APPLICABLE"}),
+        ),
+    ];
+    let out = std::thread::scope(|s| {
+        let child = s.spawn(move || cmd.output().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut responses = replies.into_iter();
+        while !child.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let (line, body, reply) = responses.next().expect("客户端多发了请求");
+                    stream.set_nonblocking(false).unwrap();
+                    assert_eq!(read_request(&mut stream), (line, body));
+                    let text = reply.to_string();
+                    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(responses.len(), 0);
+        child.join().unwrap()
+    });
+    std::fs::remove_file(path).unwrap();
+    unsuccessful(out, "MISMATCH");
 }
 
 #[test]

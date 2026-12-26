@@ -54,11 +54,19 @@ const USDM: Day = Day {
 pub(super) struct SealedDay {
     day: &'static Day,
     evidence: Value,
+    selection: Value,
 }
 
 impl SealedDay {
     pub(super) fn scope(&self) -> &Value {
         &self.evidence["catalog"]["revision"]["scope"]
+    }
+
+    pub(super) fn assert_dataset(&self, dataset: &Value) {
+        // selection 属于集成入口，scope 属于归档。两端共同指向同一次完整封存。
+        assert_eq!(dataset["selection"], self.selection);
+        assert_eq!(dataset["acquisition_id"], self.evidence["acquisition_id"]);
+        assert_eq!(dataset["catalog_fingerprint"], digest(&self.evidence));
     }
 
     pub(super) fn revision(&self) -> &Value {
@@ -85,6 +93,7 @@ impl Day {
         assert_eq!(observed["bars"][0]["close"]["value"], self.first_close);
         let sealed = SealedDay {
             day: self,
+            selection: source.clone(),
             evidence: observed["evidence"].clone(),
         };
         let revision = &source["market_data_revision_fingerprint"];

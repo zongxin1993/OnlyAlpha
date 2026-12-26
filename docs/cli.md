@@ -13,7 +13,7 @@
 启动客户端前设置 `ONLYALPHA_API_URL` 为就绪事件返回地址对应的回环 HTTP 源，例如 `http://127.0.0.1:49152`，不含路径。通过受保护的进程环境设置 `ONLYALPHA_API_TOKEN` 为部署方单独分发的 Bearer 凭据。客户端不使用代理，不跟随重定向，不自动重发。ID 使用小写规范 UUID v4。
 
 1. 通过 `POST /v1/backtests/preparations` 提交手工策略修订、已记录行情、发行清单和预留的 `command_id`。以同一完整意图调用 `/v1/backtests/preparations/advance`，用 `/v1/backtests/preparations/lookup` 只读查回。准备到达 `READY` 后仍须显式确认。
-2. 确认文件是单个 UTF-8 JSON 对象，包含本次准备的 `market`、`preparation_command_id` 和 `preparation_fingerprint`。分钟回测还须带上对应的 `profile`。现货使用 `BINANCE_SPOT` 和 `BTC_SPOT_MINUTE_BACKTEST_V1`，永续使用 `BINANCE_USDM` 和 `BTC_USDM_MINUTE_BACKTEST_V1`。下一开盘现货可省略 `profile` 或填写 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1`。显式 `null` 和额外字段均无效。`--submission-id` 使用准备时预留的创建命令 ID。收到回执后最多等待五分钟查询同一 Run 的正式统计。
+2. 确认文件是单个 UTF-8 JSON 对象，包含本次准备的 `market`、`preparation_command_id` 和 `preparation_fingerprint`。分钟回测还须带上对应的 `profile`。现货使用 `BINANCE_SPOT` 和 `BTC_SPOT_MINUTE_BACKTEST_V1`，永续使用 `BINANCE_USDM` 和 `BTC_USDM_MINUTE_BACKTEST_V1`。下一开盘现货可省略 `profile` 或填写 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1`。显式 `null` 和额外字段均无效。`--submission-id` 使用准备时预留的创建命令 ID。收到回执后最多等待五分钟查询同一 Run 的正式统计。统计与确认的撮合模型不一致时返回 `MISMATCH`，不输出成功统计。以原提交 ID 和原确认内容再次确认只会命中同一 Run。要独立复跑，请从新的准备命令和新的预约提交 ID 开始。
 3. 回执丢失时用原 `--lookup-submission-id` 查询。原命令锁被占用时返回 `UNRESOLVED`，可确证未受理时返回带观察时刻的 `NOT_ACCEPTED`。已受理时只读查询原 Run。有 Run ID 也可直接用 `--run-id`。这两条查询都不会提交、确认或取消任务。
 
 仅在正式发布通过复核时返回 0 并向标准输出写入单行统计 JSON。未发布、超时、认证失败或结果不确定时返回 1，标准错误保留查询线索。参数或请求文件格式错误返回 2。用户放弃等待不会取消已提交的工作。
