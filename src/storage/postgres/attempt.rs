@@ -936,10 +936,23 @@ pub(crate) async fn request_cancel(
     let outcome = session.durable(async |authority| {
         let tx = authority.sql();
         let (table,_)=tables(kind);
-        let guard=match kind {
-            RunCommandKind::Research=>"SELECT EXISTS (SELECT FROM public.research_factor_study_authorization
-               WHERE command_id=$1::text::uuid AND run_id=$2::text::uuid AND payload::jsonb->>'actor_id'=$3)",
-            RunCommandKind::Backtest=>"SELECT EXISTS (SELECT FROM public.backtest_run r
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
+            &[&command.as_str(), &id.as_str(), &subject.id()];
+        let authorized = match kind {
+            RunCommandKind::Research => {
+                // 同一主体的不同 HTTP 凭据可有不同来源范围。只使用原受理授权，
+                // 在判断能否取消前核对修订，避免向无权调用方透露发布状态。
+                let row = tx.query_opt(
+                    "SELECT payload::jsonb->'request'->>'source_revision_fingerprint'
+                     FROM public.research_factor_study_authorization
+                     WHERE command_id=$1::text::uuid AND run_id=$2::text::uuid
+                       AND payload::jsonb->>'actor_id'=$3",
+                    params,
+                ).await?.ok_or(Error::Denied)?;
+                subject.allows_research(row.try_get(0)?)
+            }
+            RunCommandKind::Backtest => tx.query_one(
+                "SELECT EXISTS (SELECT FROM public.backtest_run r
               JOIN public.product_command_receipt c ON c.outcome_id=r.run_id::text AND c.accepted_at=r.queued_at
               JOIN public.research_preparation p ON p.command_id::text=r.admission_resolution_payload->>'preparation_command_id'
               WHERE c.command_id=$1::text::uuid AND c.command_kind='CREATE_BACKTEST_RUN' AND c.outcome_kind='BACKTEST_RUN'
@@ -947,10 +960,12 @@ pub(crate) async fn request_cancel(
                 AND r.admission_resolution_payload->>'owner'=$3 AND r.admission_resolution_payload->>'command_id'=$1
                 AND p.owner=$3 AND p.preparation_kind='BACKTEST_PREPARATION' AND p.state='READY'
                 AND p.accepted_payload::jsonb->'input'->>'backtest_command_id'=$1)",
+                params,
+            ).await?.try_get(0)?,
         };
-        let authorized:bool = tx.query_one(guard,
-            &[&command.as_str(),&id.as_str(),&subject.id()]).await?.get(0);
-        if !authorized {return Err(Error::Denied)}
+        if !authorized {
+            return Err(Error::Denied);
+        }
         // 已授权的原命令在持锁后见到发布记录，即失去取消资格。这里仅拒绝修改，
         // 不向调用方证明发布成功，完整结果仍由独立 reader 查证。
         let locked = match unpublished(authority,kind,&id,false).await {

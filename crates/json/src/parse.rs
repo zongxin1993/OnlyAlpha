@@ -1,82 +1,88 @@
 use crate::{Document, JsonError, JsonLimits, Map, Number, Value};
 use serde::{
     Deserialize, Deserializer,
-    de::{MapAccess, SeqAccess, Visitor},
+    de::{IgnoredAny, MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
-const DUPLICATE: &str = "duplicate JSON object key";
+// 外层先由 Serde 完整验证一个 JSON 值。只用流式读取器的字节偏移借用
+// 原文字面量。普通文档允许同名保留键，不能把任意对象先解析成 RawValue。
+fn take<'a, T: Deserialize<'a>>(rest: &mut &'a str) -> Result<(T, &'a str), JsonError> {
+    let start = rest.trim_start();
+    let mut stream = serde_json::Deserializer::from_str(start).into_iter::<T>();
+    let value = stream
+        .next()
+        .ok_or(JsonError::Syntax)?
+        .map_err(|_| JsonError::Syntax)?;
+    let (raw, tail) = start.split_at(stream.byte_offset());
+    *rest = tail.trim_start();
+    Ok((value, raw))
+}
 
-// 规范正文的键已经有序。直接收集连续成员，首次逆序才需要树索引。
-// 仍然在读取重复成员的值之前报错，子项始终按解码后的键顺序处理。
-struct Fields<'a>(Vec<(String, &'a RawValue)>);
-impl<'de> Deserialize<'de> for Fields<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Object;
-        impl<'de> Visitor<'de> for Object {
-            type Value = Fields<'de>;
-            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                out.write_str("JSON object")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut fields: Vec<(String, &'de RawValue)> = Vec::new();
-                while let Some(key) = access.next_key::<String>()? {
-                    if let Some((last, _)) = fields.last()
-                        && key <= *last
-                    {
-                        let mut sorted = BTreeMap::from_iter(fields);
-                        let mut next = Some(key);
-                        while let Some(key) = next {
-                            let std::collections::btree_map::Entry::Vacant(entry) =
-                                sorted.entry(key)
-                            else {
-                                return Err(serde::de::Error::custom(DUPLICATE));
-                            };
-                            entry.insert(access.next_value::<&RawValue>()?);
-                            next = access.next_key::<String>()?;
-                        }
-                        return Ok(Fields(sorted.into_iter().collect()));
-                    }
-                    fields.push((key, access.next_value::<&RawValue>()?));
-                }
-                Ok(Fields(fields))
-            }
+// 仅用于已经完整验证的容器，分隔符与键、值各自的边界来自原文。
+fn children(text: &str, open: char, close: char) -> Result<&str, JsonError> {
+    text.trim()
+        .strip_prefix(open)
+        .and_then(|s| s.strip_suffix(close))
+        .map(str::trim)
+        .ok_or(JsonError::Syntax)
+}
+
+fn read_members<'a>(input: &'a str, limit: usize) -> Result<Vec<(String, &'a str)>, JsonError> {
+    let mut rest = children(input, '{', '}')?;
+    let mut fields: Vec<(String, &str)> = Vec::new();
+    let mut sorted = None;
+    let mut count = 0;
+    while !rest.is_empty() {
+        if count != 0 {
+            rest = rest.strip_prefix(',').ok_or(JsonError::Syntax)?;
         }
-        deserializer.deserialize_map(Object)
+        let (key, _) = take::<String>(&mut rest)?;
+        rest = rest.strip_prefix(':').ok_or(JsonError::Syntax)?;
+        // 规范记录的键已按序排列。首次逆序才建索引，遇到重复键立即拒绝。
+        if fields.last().is_some_and(|(last, _)| key <= *last) {
+            sorted = Some(BTreeMap::from_iter(std::mem::take(&mut fields)));
+        }
+        let read_value = |rest: &mut &'a str| {
+            if count >= limit {
+                return Err(JsonError::ResourceLimit);
+            }
+            take::<IgnoredAny>(rest).map(|(_, raw)| raw)
+        };
+        if let Some(map) = &mut sorted {
+            let std::collections::btree_map::Entry::Vacant(entry) = map.entry(key) else {
+                return Err(JsonError::DuplicateKey);
+            };
+            entry.insert(read_value(&mut rest)?);
+        } else {
+            fields.push((key, read_value(&mut rest)?));
+        }
+        count += 1;
     }
+    Ok(sorted.map_or(fields, |map| map.into_iter().collect()))
 }
 
 impl Document {
     /// 返回对象直接成员的原始字面量，字段名按 JSON 转义解码。文档已通过严格解析。
     pub fn object_fields(&self) -> Result<BTreeMap<String, &str>, JsonError> {
-        Ok(self
-            .raw_object_fields()?
-            .into_iter()
-            .map(|(key, value)| (key, value.get()))
-            .collect())
+        Ok(read_members(self.raw(), usize::MAX)?.into_iter().collect())
     }
 
-    /// 为使用 Serde 原始字面量的已类型化接口提供直接对象成员。
+    /// 显式请求 RawValue 时，成员还必须符合 Serde 的原始值约束。
     pub fn raw_object_fields(&self) -> Result<BTreeMap<String, &RawValue>, JsonError> {
         read_fields(self.raw())
     }
 }
 
 fn read_fields(input: &str) -> Result<BTreeMap<String, &RawValue>, JsonError> {
-    read_members(input).map(|fields| fields.into_iter().collect())
-}
-
-fn read_members(input: &str) -> Result<Vec<(String, &RawValue)>, JsonError> {
-    serde_json::from_str::<Fields<'_>>(input)
-        .map(|fields| fields.0)
-        .map_err(|error| {
-            if error.to_string().starts_with(DUPLICATE) {
-                JsonError::DuplicateKey
-            } else {
-                JsonError::Syntax
-            }
+    read_members(input, usize::MAX)?
+        .into_iter()
+        .map(|(key, raw)| {
+            let value = serde_json::from_str::<&RawValue>(raw).map_err(|_| JsonError::Syntax)?;
+            Ok((key, value))
         })
+        .collect()
 }
 
 /// 读取 RawValue 的直接对象成员，拒绝解码后的重复键。全树校验使用 parse。
@@ -174,65 +180,14 @@ pub(crate) fn count_node(
     }
 }
 
-// 外层 RawValue 已核实语法。长数组按原顺序逐项读取，避免在完整结果之外
-// 再分配与数组同长的原文引用表。短数组仍一次按实际元素数分配。
-struct ArrayReader<'a> {
-    failure: &'a mut Option<JsonError>,
-    depth: usize,
-    nodes: &'a mut usize,
-    limits: &'a JsonLimits,
-    work_left: &'a mut Option<usize>,
-}
-
-impl<'de> Visitor<'de> for ArrayReader<'_> {
-    type Value = Value;
-
-    fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("JSON array")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
-        let mut values = Vec::new();
-        while let Some(item) = input.next_element::<&RawValue>()? {
-            let value = match read(
-                item,
-                self.depth + 1,
-                self.nodes,
-                self.limits,
-                self.work_left,
-            ) {
-                Ok(value) => value,
-                Err(error) => {
-                    *self.failure = Some(error);
-                    return Err(serde::de::Error::custom("invalid array member"));
-                }
-            };
-            if values.len() == values.capacity() {
-                let remaining = self.limits.max_nodes - *self.nodes + 1;
-                if values
-                    .try_reserve_exact(remaining.min(values.len().max(8)))
-                    .is_err()
-                {
-                    *self.failure = Some(JsonError::ResourceLimit);
-                    return Err(serde::de::Error::custom("array allocation failed"));
-                }
-            }
-            values.push(value);
-        }
-        values.shrink_to_fit();
-        Ok(Value::Array(values))
-    }
-}
-
 fn read(
-    raw: &RawValue,
+    text: &str,
     depth: usize,
     nodes: &mut usize,
     limits: &JsonLimits,
     work_left: &mut Option<usize>,
 ) -> Result<Value, JsonError> {
     count_node(depth, nodes, limits)?;
-    let text = raw.get();
     if let Some(left) = work_left {
         *left = left
             .checked_sub(text.len())
@@ -240,8 +195,10 @@ fn read(
     }
     match text.as_bytes().first() {
         Some(b'{') => {
-            let fields = read_members(text)?;
-            check_object_members(fields.len(), limits)?;
+            let fields = read_members(
+                text,
+                limits.max_object_members.min(limits.max_nodes - *nodes),
+            )?;
             // 大对象由有序成员一次构建，避免按升序逐键插入引起反复分裂。
             if fields.len() >= 12 {
                 let mut entries = Vec::with_capacity(fields.len().min(limits.max_nodes - *nodes));
@@ -256,27 +213,24 @@ fn read(
             }
             Ok(Value::Object(values))
         }
-        // 只在浅层保留活动的 Serde 访问器，深层沿用原读取路径，避免递归叠加解析栈。
-        Some(b'[') if depth <= 4 && text.len() >= 64 * 1024 => {
-            let mut input = serde_json::Deserializer::from_str(text);
-            let mut failure = None;
-            (&mut input)
-                .deserialize_seq(ArrayReader {
-                    failure: &mut failure,
-                    depth,
-                    nodes,
-                    limits,
-                    work_left,
-                })
-                .map_err(|_| failure.unwrap_or(JsonError::Syntax))
-        }
         Some(b'[') => {
-            let items: Vec<&RawValue> =
-                serde_json::from_str(text).map_err(|_| JsonError::Syntax)?;
-            let mut values = Vec::with_capacity(items.len().min(limits.max_nodes - *nodes));
-            for item in items {
-                values.push(read(item, depth + 1, nodes, limits, work_left)?);
+            let mut rest = children(text, '[', ']')?;
+            let mut values = Vec::new();
+            while !rest.is_empty() {
+                if !values.is_empty() {
+                    rest = rest.strip_prefix(',').ok_or(JsonError::Syntax)?;
+                }
+                let (_, raw) = take::<IgnoredAny>(&mut rest)?;
+                let value = read(raw, depth + 1, nodes, limits, work_left)?;
+                if values.len() == values.capacity() {
+                    let remaining = limits.max_nodes - *nodes + 1;
+                    values
+                        .try_reserve_exact(remaining.min(values.len().max(8)))
+                        .map_err(|_| JsonError::ResourceLimit)?;
+                }
+                values.push(value);
             }
+            values.shrink_to_fit();
             Ok(Value::Array(values))
         }
         Some(b'"') => serde_json::from_str(text)
@@ -308,9 +262,9 @@ fn decode<'a>(
                 .ok_or(JsonError::ResourceLimit)
         })
         .transpose()?;
-    let raw: &RawValue = serde_json::from_slice(input).map_err(|_| JsonError::Syntax)?;
-    let value = read(raw, 0, &mut 0, limits, &mut work_left)?;
     let text = std::str::from_utf8(input).map_err(|_| JsonError::Syntax)?;
+    serde_json::from_str::<IgnoredAny>(text).map_err(|_| JsonError::Syntax)?;
+    let value = read(text.trim(), 0, &mut 0, limits, &mut work_left)?;
     Ok((text, value))
 }
 

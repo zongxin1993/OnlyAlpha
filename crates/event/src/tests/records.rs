@@ -1,5 +1,6 @@
 use super::*;
 use onlyalpha_json::Number;
+use serde_json::__private157::NumberTestingExt as _;
 
 const FIXTURES: &str = include_str!("../../../../test-data/event/records-v2.jsonl");
 fn fixture(name: &str) -> Value {

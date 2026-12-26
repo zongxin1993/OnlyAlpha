@@ -6,7 +6,7 @@ OnlyAlpha 是个人量化交易系统。本仓库当前面向后端研发，根 
 
 开发期只保留当前接口与认证方式。替换时同步更新调用方、样例、测试和文档，移除旧入口及兼容路径。现货执行所需的声明、工件与原工作绑定见 [ADR 0117](docs/adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md)。
 
-Rust Backend 一期使用根 `src/`，可执行目标为 `OnlyAlpha`。当前有 [CLI](docs/cli.md) 和执行 Worker。按 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md) 接入面向 UI 的版本化 HTTP/OpenAPI 及供 Agent 研究使用的 MCP。实际入口见[产品传输契约](docs/architecture/product-transport-contracts.md)。
+Rust Backend 一期使用根 `src/`，可执行目标为 `OnlyAlpha`。当前提供 [CLI、回环 HTTP v1、OpenAPI](docs/cli.md) 和执行 Worker。按 [ADR 0157](docs/adr/0157-rust-backend-root-layout.md) 后续接入供 Agent 研究使用的 MCP。实际入口见[产品传输契约](docs/architecture/product-transport-contracts.md)。
 
 [Web 工作台设计](docs/architecture/web-workbench.md)面向未来同仓库的独立 `web/` 工程。首版优先通过 HTTP 完成因子研究、回测和历史复盘，按需接入连续行情。当前尚未启用 Web 开发和整体验证。日常 Rust 构建无需 Node.js。
 
@@ -19,7 +19,7 @@ python3 scripts/backend_tests.py --test cli
 python3 scripts/issue_tests.py --area offline
 ```
 
-本地验证受影响的行为和调用方。主线代码推送由 [CI](.github/workflows/quality.yml) 异步执行[完整离线回归](docs/testing.md#集成与阶段验收)。HTTP/OpenAPI 和 MCP 尚未接入，各自只报告未就绪，执行 0 项。插件工件和 Backend 的范围见[插件验证](docs/plugin_testing.md)与[Backend 常规测试](docs/testing.md#backend-常规测试)。故障、恢复和发版验证分别通过 `python3 scripts/issue_tests.py --list`、`python3 scripts/release_tests.py --list` 查看。
+本地验证受影响的行为和调用方。主线代码推送由 [CI](.github/workflows/quality.yml) 异步执行[完整离线回归](docs/testing.md#集成与阶段验收)。HTTP/OpenAPI 经 `python3 scripts/api_tests.py` 验证。MCP 尚未接入，报告未就绪并执行 0 项。插件工件和 Backend 的范围见[插件验证](docs/plugin_testing.md)与[Backend 常规测试](docs/testing.md#backend-常规测试)。故障、恢复和发版验证分别通过 `python3 scripts/issue_tests.py --list`、`python3 scripts/release_tests.py --list` 查看。
 
 开发和验收按[实际环境能力](docs/adr/0159-linux-container-deployment-and-verification.md)选择目标，分别记录操作系统、CPU 架构和已验证的功能。实库测试复用本机现有的 PostgreSQL 和 ClickHouse 隔离空间。[数据库配置模板](.env.example)列出通用设置。业务进程可直接读取环境变量，或用 `ONLYALPHA_ENV_FILE` 指定私有 `.env`。环境变量优先。测试只连接独立测试库，详见[隔离库配置](docs/testing.md#本机隔离库配置和发布观察)。Worker 的工件核验与进程管理另有平台适配要求，详见[部署说明](docs/deployment.md)和[测试规范](docs/testing.md)。
 

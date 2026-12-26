@@ -36,6 +36,12 @@ python3 scripts/issue_tests.py --area storage-takeover --linux
 - [ ] 按真实客户端核对认证和传输版本，独立处置[外部 JSON 依赖风险](https://github.com/zongxin1993/OnlyAlpha/issues/157)。从 Axum 实际路由及公开 DTO 生成 Utoipa OpenAPI 3.1，覆盖原始字节、重复键、媒体类型、精度、空体和错误。先接因子校验和研究，再接正式准入的现货与 CLI 三种调用。能力未就绪明确拒绝，不能切换市场。
 - [ ] 接入时同步替换对应 CI 未就绪断言。通过 `scripts/api_tests.py` 和真实 CLI 验证不同主体、冻结引用、报告与原命令找回。覆盖 [MLflow #27300](https://github.com/mlflow/mlflow/issues/27300) 的超时重复投递。手工准备不自动确认，禁止重定向及自动重发写请求。
 
+### 传输与验证范围
+
+1. 使用显式启动的回环监听器。部署方独立分配 Bearer 凭据、主体与 observe 或 operate 权限。每次操作复用原始业务授权，拒绝从正文指定主体。管道、部署和发行操作不开放。
+2. 用 `scripts/api_tests.py` 验证 OpenAPI 可重复导出、实际绑定、拒绝重复监听、客户端原始报文、只读权限、输入限额、精确值、重定向和超时。用正式 CLI 验证三种互斥调用与退出码。
+3. 在隔离实库以授权 Generation 重验因子、研究、现货手工准备与显式确认。截断已提交的完整确认答复，核对查回只读、单 Run、原发布和账户指标。未有真实证据的部分保留为待验。
+
 ## 4.3 MCP 与跨入口验收
 
 - [ ] 官方 rmcp 只登记明确获准的研究和回测工具，优先核对 Streamable HTTP 与实际 Codex 兼容性。按[所选版本](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)验证握手或逐请求版本与能力发现。客户端重建、断开、RPC 取消不改变已受理 Run，覆盖 [rmcp #733](https://github.com/modelcontextprotocol/rust-sdk/issues/733) 所涉会话恢复。

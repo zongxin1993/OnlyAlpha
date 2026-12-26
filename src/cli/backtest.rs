@@ -1,4 +1,5 @@
-use std::ffi::{OsStr, OsString};
+use onlyalpha::http::client::{self, Request};
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 pub(super) fn run(args: Vec<OsString>) -> ExitCode {
@@ -37,21 +38,57 @@ pub(super) fn run(args: Vec<OsString>) -> ExitCode {
         }
     }
 
-    match (request, submission_id, run_id, lookup_submission_id) {
-        (Some(_), Some(id), None, None) | (None, None, None, Some(id)) => {
-            unavailable("提交 ID", id)
+    let (id, identity, request) = match (request, submission_id, run_id, lookup_submission_id) {
+        (Some(file), Some(id), None, None) => (id, "提交 ID", Some(file)),
+        (None, None, None, Some(id)) => (id, "提交 ID", None),
+        (None, None, Some(id), None) => (id, "Run ID", None),
+        _ => return usage_error(),
+    };
+    let Some(raw) = id.to_str() else {
+        return usage_error();
+    };
+    let call = match request {
+        Some(file) => Request::Confirm(std::path::Path::new(file), raw),
+        None if run_id.is_some() => Request::Run(raw),
+        None => Request::Lookup(raw),
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("UNAVAILABLE {identity} {id:?}");
+        return ExitCode::FAILURE;
+    };
+    match runtime.block_on(client::backtest(call)) {
+        Ok(bytes) => {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            if out
+                .write_all(&bytes)
+                .and_then(|_| out.write_all(b"\n"))
+                .and_then(|_| out.flush())
+                .is_ok()
+            {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("OUTPUT_ERROR {identity} {id:?}");
+                ExitCode::FAILURE
+            }
         }
-        (None, None, Some(id), None) => unavailable("Run ID", id),
-        _ => usage_error(),
+        Err(e) if e.usage => usage_error(),
+        Err(e) => {
+            let run = e
+                .run_id
+                .filter(|r| r != raw)
+                .map(|r| format!(" Run ID {r}"))
+                .unwrap_or_default();
+            eprintln!("{} {identity} {id:?}{run}", e.status);
+            ExitCode::FAILURE
+        }
     }
 }
 
 fn usage_error() -> ExitCode {
     eprintln!("回测参数无效。使用 OnlyAlpha backtest --help 查看用法。");
     ExitCode::from(2)
-}
-
-fn unavailable(identity: &str, id: &OsStr) -> ExitCode {
-    eprintln!("回测服务尚未接入。{identity} {id:?}");
-    ExitCode::FAILURE
 }

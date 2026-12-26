@@ -64,12 +64,18 @@ type Reply = (String, Frame, bool);
 
 pub(super) enum Event {
     Write(WriteTurn),
+    Cancel(crate::http::CancelCall),
     Recheck,
     Completed,
 }
 
+enum Service {
+    Pipe(Arc<Application>),
+    Http(crate::http::Endpoint),
+}
+
 pub(super) struct Server {
-    application: Arc<Application>,
+    service: Service,
     writable: bool,
     active: ActiveRequests,
     requests: JoinSet<Reply>,
@@ -87,15 +93,31 @@ impl Server {
         let application = Application::open(subject, writer).map_err(|e| e.to_string())?;
         Ok(Self {
             writable,
-            application: Arc::new(application),
+            service: Service::Pipe(Arc::new(application)),
             active: ActiveRequests::default(),
             requests: JoinSet::new(),
             turns,
         })
     }
 
+    pub async fn http() -> Result<(Self, std::net::SocketAddr), String> {
+        let (writer, turns) = ControlWriter::scheduled();
+        let http = crate::http::Endpoint::open(Arc::new(writer)).await?;
+        let address = http.address;
+        Ok((
+            Self {
+                writable: false,
+                service: Service::Http(http),
+                active: ActiveRequests::default(),
+                requests: JoinSet::new(),
+                turns,
+            },
+            address,
+        ))
+    }
+
     pub fn pending(&self) -> bool {
-        !self.requests.is_empty()
+        !self.requests.is_empty() || matches!(&self.service,Service::Http(e) if e.pending())
     }
 
     /// 取消已受理的作业必须通知同一个监督循环，不能只写数据库。
@@ -122,7 +144,11 @@ impl Server {
         } else if operation == Operation::Cancel {
             return Some(request);
         } else {
-            let app = self.application.clone();
+            let Service::Pipe(app) = &self.service else {
+                reject(AdmissionError::Denied);
+                return None;
+            };
+            let app = app.clone();
             let writable = self.writable;
             // 只把短写事务交回调度器。文件读取、CPU 校验和编码不在心跳线程执行。
             self.requests.spawn_blocking(move || {
@@ -134,6 +160,17 @@ impl Server {
     }
 
     pub async fn next(&mut self, output: &Reporter) -> Result<Event, String> {
+        if let Service::Http(endpoint) = &mut self.service {
+            use crate::http::Progress;
+            return tokio::select! {
+                Some(turn)=self.turns.recv()=>Ok(Event::Write(turn)),
+                update=endpoint.next(output.is_draining())=>Ok(match update?{
+                    Progress::Done=>Event::Completed,
+                    Progress::Rescan=>Event::Recheck,
+                    Progress::Cancel(call)=>Event::Cancel(call),
+                })
+            };
+        }
         tokio::select! {
             Some(turn) = self.turns.recv() => Ok(Event::Write(turn)),
             Some(result) = self.requests.join_next() => {
@@ -155,7 +192,10 @@ impl Server {
                 Err(_) => ok = false,
             }
         }
-        self.application.close().await.map_err(|e| e.to_string())?;
+        match self.service {
+            Service::Pipe(app) => app.close().await.map_err(|e| e.to_string())?,
+            Service::Http(endpoint) => endpoint.close().await?,
+        }
         if !ok {
             return Err("应用调用异常结束，请按原身份查证。".into());
         }

@@ -18,17 +18,20 @@ pub(crate) enum Operation {
     CancelPreparation,
     Cancel,
     Snapshot,
+    Statistics,
     Member,
 }
 impl Operation {
     pub(crate) fn parse(op: &str, writable: bool) -> Result<Self, AdmissionError> {
         match op {
             "observe_run"
+            | "observe_factor_ready"
             | "observe_research_preparation"
             | "observe_backtest_preparation"
             | "read_backtest_preparation"
             | "observe_research_novelty" => Ok(Self::Observe),
             "read_run" => Ok(Self::Snapshot),
+            "read_statistics" => Ok(Self::Statistics),
             "read_member" => Ok(Self::Member),
             "cancel_research" | "cancel_backtest" if writable => Ok(Self::Cancel),
             "cancel_backtest_preparation" if writable => Ok(Self::CancelPreparation),
@@ -63,6 +66,17 @@ impl Application {
                 .await
                 .map(|result| (result, None))
                 .map_err(read_error)
+        } else if operation == Operation::Statistics {
+            if kind != RunCommandKind::Backtest {
+                return Err(admission_error(AdmissionError::Invalid));
+            }
+            let fingerprint = body["publication_fingerprint"]
+                .as_str()
+                .ok_or_else(|| admission_error(AdmissionError::Invalid))?;
+            publication::read_statistics(&self.subject, &run, fingerprint, &self.reports)
+                .await
+                .map(|(value, hold)| (value, Some(hold)))
+                .map_err(read_error)
         } else {
             let field = |name: &str| {
                 body[name]
@@ -87,10 +101,19 @@ impl Application {
         subject: &AuthenticatedSubject,
         writer: ControlWriter,
     ) -> Result<Self, AdmissionError> {
+        let service = super::AdmissionService::from_env_with_writer(Arc::new(writer))?;
+        Self::shared(subject, Arc::new(service), publication::report_manager())
+    }
+
+    pub(crate) fn shared(
+        subject: &AuthenticatedSubject,
+        service: Arc<super::AdmissionService>,
+        reports: MemoryManager,
+    ) -> Result<Self, AdmissionError> {
         Ok(Self {
-            operator: AdmissionOperator::with_writer(subject.clone(), Arc::new(writer))?,
+            operator: AdmissionOperator::with_service(subject.clone(), service)?,
             subject: subject.clone(),
-            reports: publication::report_manager(),
+            reports,
         })
     }
 
@@ -100,8 +123,22 @@ impl Application {
 
     pub(crate) async fn execute(&self, op: &str, body: &Value, writable: bool) -> ResultBody {
         let operation = Operation::parse(op, writable).map_err(admission_error)?;
+        if matches!(
+            op,
+            "prepare_research"
+                | "admit_research"
+                | "issue_research_novelty"
+                | "observe_research_novelty"
+        ) && !self
+            .subject
+            .allows_research(body["source_revision_fingerprint"].as_str())
+        {
+            return Err(admission_error(AdmissionError::Denied));
+        }
         match operation {
-            Operation::Snapshot | Operation::Member => self.query(body, operation).await,
+            Operation::Snapshot | Operation::Member | Operation::Statistics => {
+                self.query(body, operation).await
+            }
             Operation::Observe | Operation::Update | Operation::CancelPreparation => self
                 .operator
                 .dispatch(op, body)
@@ -119,6 +156,8 @@ fn query_identity(
 ) -> Result<(RunCommandKind, CommandId), AdmissionError> {
     let fields: &[&str] = if operation == Operation::Snapshot {
         &["kind", "run_id"]
+    } else if operation == Operation::Statistics {
+        &["kind", "run_id", "publication_fingerprint"]
     } else {
         &["kind", "run_id", "publication_fingerprint", "key"]
     };

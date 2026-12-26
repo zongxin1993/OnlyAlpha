@@ -63,7 +63,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                suite: [backend, plug]
+                suite: [backend, plug, api]
         steps:
             - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 准备锁定的依赖
@@ -106,8 +106,6 @@ jobs:
             fail-fast: false
             matrix:
                 include:
-                    - protocol: HTTP/OpenAPI
-                      entry: scripts/api_tests.py
                     - protocol: MCP
                       entry: scripts/mcp_tests.py
         steps:

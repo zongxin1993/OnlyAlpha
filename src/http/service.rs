@@ -1,0 +1,463 @@
+//! 与控制调度器共享写权。连接断开仅丢弃答复，不撤销或重放已分派的操作。
+use super::{dto::*, *};
+use crate::{
+    admission::{
+        AdmissionError, AuthenticatedSubject, admission_error,
+        application::{Application, Operation},
+    },
+    publication,
+    storage::{ControlWriter, sha256_hex},
+};
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+};
+
+type ResultBody = Result<Payload, Fault>;
+type Reply = oneshot::Sender<ResultBody>;
+
+#[derive(Clone)]
+pub(super) struct Access {
+    index: usize,
+    subject: AuthenticatedSubject,
+    writable: bool,
+}
+impl Access {
+    pub(super) fn check(&self, op: &str) -> Result<Operation, Fault> {
+        Operation::parse(op, self.writable).map_err(|_| Fault::DENIED)
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    Observe,
+    Operate,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credential {
+    subject: String,
+    access: Scope,
+    token_sha256: String,
+    #[serde(default)]
+    research_sources: Vec<String>,
+}
+
+fn grants(raw: &str) -> Result<BTreeMap<String, Access>, Fault> {
+    let v = parse_record(raw.as_bytes(), 64 << 10).map_err(|_| Fault::INVALID)?;
+    if !v
+        .as_array()
+        .is_some_and(|rows| rows.iter().all(Value::is_object))
+    {
+        return Err(Fault::INVALID);
+    }
+    let credentials = Vec::<Credential>::deserialize(&v).map_err(|_| Fault::INVALID)?;
+    if !(1..=32).contains(&credentials.len()) {
+        return Err(Fault::INVALID);
+    }
+    let mut grants = BTreeMap::new();
+    for (index, c) in credentials.into_iter().enumerate() {
+        let mut pins = std::collections::BTreeSet::new();
+        for pin in c.research_sources {
+            validate_pin(&pin)?;
+            if !pins.insert(pin) {
+                return Err(Fault::INVALID);
+            }
+        }
+        validate_pin(&c.token_sha256)?;
+        let subject = AuthenticatedSubject::from_authenticated_identity(&c.subject)
+            .map_err(|_| Fault::INVALID)?;
+        if grants
+            .insert(
+                c.token_sha256,
+                Access {
+                    index,
+                    subject: subject.with_research_sources(pins),
+                    writable: matches!(c.access, Scope::Operate),
+                },
+            )
+            .is_some()
+        {
+            return Err(Fault::INVALID);
+        }
+    }
+    Ok(grants)
+}
+
+#[derive(Clone)]
+pub(super) struct Transport {
+    grants: Arc<BTreeMap<String, Access>>,
+    input: Arc<Semaphore>,
+    calls: mpsc::Sender<Call>,
+}
+struct Call {
+    access: Access,
+    op: &'static str,
+    body: Value,
+    reply: Reply,
+}
+
+impl Transport {
+    pub(super) fn authorize(&self, raw: &str) -> Result<Access, Fault> {
+        self.grants
+            .get(&sha256_hex(raw.as_bytes()))
+            .cloned()
+            .ok_or(Fault::UNAUTHORIZED)
+    }
+    pub(super) fn read_slot(&self) -> Result<OwnedSemaphorePermit, Fault> {
+        self.input
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Fault::UNAVAILABLE)
+    }
+    pub(super) async fn invoke(&self, access: Access, op: &'static str, body: Value) -> ResultBody {
+        let (reply, result) = oneshot::channel();
+        self.calls
+            .try_send(Call {
+                access,
+                op,
+                body,
+                reply,
+            })
+            .map_err(|_| Fault::UNAVAILABLE)?;
+        result.await.map_err(|_| Fault::UNKNOWN)?
+    }
+}
+
+pub(crate) struct CancelCall {
+    pub(crate) subject: AuthenticatedSubject,
+    pub(crate) command: CommandId,
+    pub(crate) kind: crate::admission::RunCommandKind,
+    reply: Reply,
+}
+impl CancelCall {
+    pub(crate) fn answer(self, answer: Result<(), AdmissionError>) {
+        let _ = self.reply.send(match answer {
+            Ok(()) => payload(
+                json!(Cancelled {
+                    command_id: self.command.as_str().into(),
+                    cancellation_recorded: true
+                }),
+                None,
+            ),
+            Err(e) => Err(Fault::from_error(admission_error(e))),
+        });
+    }
+}
+
+pub(crate) enum Progress {
+    Cancel(CancelCall),
+    Rescan,
+    Done,
+}
+pub(crate) struct Endpoint {
+    pub(crate) address: SocketAddr,
+    applications: BTreeMap<usize, Arc<Application>>,
+    calls: mpsc::Receiver<Call>,
+    requests: JoinSet<(bool, bool)>,
+    cancelling: bool,
+    listener: JoinHandle<std::io::Result<()>>,
+    stop: oneshot::Sender<()>,
+}
+
+impl Endpoint {
+    pub(crate) async fn open(writer: Arc<ControlWriter>) -> Result<Self, String> {
+        let address =
+            std::env::var("ONLYALPHA_HTTP_LISTEN").unwrap_or_else(|_| "127.0.0.1:0".into());
+        let address = local(&address).ok_or("HTTP 只允许回环 IP 和端口。")?;
+        let raw = std::env::var("ONLYALPHA_HTTP_GRANTS").map_err(|_| "缺少 HTTP 主体授权。")?;
+        let grants = grants(&raw).map_err(|_| "HTTP 主体授权无效。")?;
+        let mut applications = BTreeMap::new();
+        let reports = publication::report_manager();
+        // 写权、策略验证监督器和报告预算均属于宿主，不能按主体或令牌放大。
+        let service = Arc::new(
+            crate::admission::AdmissionService::from_env_with_writer(writer)
+                .map_err(|e| e.to_string())?,
+        );
+        for grant in grants.values() {
+            let app = Application::shared(&grant.subject, service.clone(), reports.clone())
+                .map_err(|e| e.to_string())?;
+            applications.insert(grant.index, Arc::new(app));
+        }
+        let socket = TcpListener::bind(address)
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::listen(socket, grants, applications).map_err(|e| e.to_string())
+    }
+
+    fn listen(
+        socket: TcpListener,
+        grants: BTreeMap<String, Access>,
+        applications: BTreeMap<usize, Arc<Application>>,
+    ) -> std::io::Result<Self> {
+        let address = socket.local_addr()?;
+        let (tx, calls) = mpsc::channel(10);
+        let transport = Transport {
+            grants: Arc::new(grants),
+            calls: tx,
+            input: Arc::new(Semaphore::new(8)),
+        };
+        let router = routes::router()
+            .0
+            .layer(axum::middleware::from_fn_with_state(
+                transport.clone(),
+                routes::authenticate,
+            ))
+            .with_state(transport);
+        let (stop, shutdown) = oneshot::channel();
+        let listener = tokio::spawn(async move {
+            axum::serve(socket, router)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown.await;
+                })
+                .await
+        });
+        Ok(Self {
+            address,
+            applications,
+            calls,
+            requests: JoinSet::new(),
+            cancelling: false,
+            listener,
+            stop,
+        })
+    }
+    pub(crate) fn pending(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
+    pub(crate) async fn next(&mut self, draining: bool) -> Result<Progress, String> {
+        tokio::select! {
+            biased;
+            Some(r)=self.requests.join_next()=>{
+                let (rescan,cancel)=r.map_err(|_|"HTTP 业务调用异常结束，须查询原命令。")?;
+                if cancel{self.cancelling=false;}
+                Ok(if rescan{Progress::Rescan}else{Progress::Done})
+            }
+            call=self.calls.recv()=>{
+                let call=call.ok_or("HTTP 监听器已关闭。")?;
+                if draining{
+                    let _=call.reply.send(Err(Fault::UNAVAILABLE));
+                    return Ok(Progress::Done);
+                }
+                Ok(self.dispatch(call))
+            }
+        }
+    }
+
+    fn dispatch(&mut self, call: Call) -> Progress {
+        let failure = match call.access.check(call.op) {
+            Err(e) => e,
+            Ok(Operation::Cancel) => {
+                if let Ok(command) = crate::admission::cancellation_command(&call.body) {
+                    use crate::admission::RunCommandKind::*;
+                    let kind = if call.op == "cancel_research" {
+                        Research
+                    } else {
+                        Backtest
+                    };
+                    return Progress::Cancel(CancelCall {
+                        subject: call.access.subject,
+                        command,
+                        kind,
+                        reply: call.reply,
+                    });
+                }
+                Fault::INVALID
+            }
+            Ok(operation) => {
+                let cancel = operation == Operation::CancelPreparation;
+                let ordinary = self.requests.len() - usize::from(self.cancelling);
+                if (cancel && !self.cancelling) || (!cancel && ordinary < 8) {
+                    if let Some(app) = self.applications.get(&call.access.index).cloned() {
+                        self.cancelling |= cancel;
+                        self.requests.spawn_blocking(move || {
+                            let result =
+                                tokio::runtime::Handle::current().block_on(execute(&app, &call));
+                            let rescan = matches!(call.op, "admit_research" | "admit_backtest");
+                            let _ = call.reply.send(result);
+                            (rescan, cancel)
+                        });
+                        return Progress::Done;
+                    }
+                }
+                Fault::UNAVAILABLE
+            }
+        };
+        let _ = call.reply.send(Err(failure));
+        Progress::Done
+    }
+    pub(crate) async fn close(mut self) -> Result<(), String> {
+        self.calls.close();
+        let _ = self.stop.send(());
+        while let Ok(call) = self.calls.try_recv() {
+            let _ = call.reply.send(Err(Fault::UNAVAILABLE));
+        }
+        let mut ok = true;
+        while let Some(result) = self.requests.join_next().await {
+            ok &= result.is_ok();
+        }
+        if let Some(app) = self.applications.values().next() {
+            ok &= app.close().await.is_ok();
+        }
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), &mut self.listener).await,
+            Ok(Ok(Ok(())))
+        ) {
+            self.listener.abort();
+            ok = false;
+        }
+        ok.then_some(())
+            .ok_or_else(|| "HTTP 服务未完整排空，须按原命令查询。".into())
+    }
+}
+
+fn payload(v: Value, hold: Option<MemoryReservation>) -> ResultBody {
+    let limit = if hold.is_some() {
+        publication::REPORT_FRAME
+    } else {
+        MAX_INPUT
+    };
+    Ok(Payload(
+        encode_record(&v, limit).map_err(|_| Fault::INTEGRITY)?,
+        hold,
+    ))
+}
+fn field(v: &Value, key: &str) -> Result<String, Fault> {
+    v[key].as_str().map(String::from).ok_or(Fault::INTEGRITY)
+}
+fn receipt(v: &Value) -> Result<Receipt, Fault> {
+    Ok(Receipt {
+        command_id: field(v, "command_id")?,
+        run_id: field(v, "run_id")?,
+        accepted_at: field(v, "accepted_at")?,
+        specification_fingerprint: field(v, "specification_fingerprint")?,
+    })
+}
+
+async fn execute(app: &Application, call: &Call) -> ResultBody {
+    let (mut v, hold) = app
+        .execute(call.op, &call.body, call.access.writable)
+        .await
+        .map_err(|e| {
+            if matches!(call.op, "read_run" | "read_member" | "read_statistics")
+                && e["code"] == "MISSING_EVIDENCE"
+            {
+                Fault(409, "MISSING_EVIDENCE")
+            } else {
+                Fault::from_error(e)
+            }
+        })?;
+    if matches!(call.op, "prepare_backtest" | "advance_backtest_preparation") {
+        // 重放相同准备时返回当前受权状态，不能退回首次受理状态。
+        (v, _) = app
+            .execute("read_backtest_preparation", &call.body, false)
+            .await
+            .map_err(Fault::from_error)?;
+    }
+    let accepted = match call.op {
+        "admit_backtest" | "admit_research" => Some(&v),
+        "observe_run" if v["state"] == "ACCEPTED" => Some(&v["receipt"]),
+        "cancel_backtest_preparation" if v.get("run_id").is_some() => Some(&v),
+        "prepare_backtest"
+        | "read_backtest_preparation"
+        | "advance_backtest_preparation"
+        | "cancel_backtest_preparation" => v["outputs"].get("confirmation"),
+        _ => None,
+    };
+    if let Some(original) = accepted {
+        let kind = if call.op == "admit_research" || call.body["kind"] == "RESEARCH" {
+            "RESEARCH"
+        } else {
+            "BACKTEST"
+        };
+        // 原回执只证明曾经受理。交付前按原 Run 再查主体及当前 Source 权限。
+        let query = json!({"kind":kind,"run_id":original["run_id"]});
+        app.execute("read_run", &query, false)
+            .await
+            .map_err(Fault::from_error)?;
+    }
+    let result = match call.op {
+        "observe_factor_ready" => json!(Certificate::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
+        "issue_research_novelty" | "observe_research_novelty" => {
+            json!(Novelty::deserialize(v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "prepare_research" => json!(ResearchPrepared {
+            dataset_snapshot_fingerprint: field(
+                &v["specification"],
+                "dataset_snapshot_fingerprint"
+            )?,
+            dataset_axis_fingerprint: field(&v, "dataset_axis_fingerprint")?
+        }),
+        "observe_research_preparation" => json!(ResearchPreparation {
+            preparation_command_id: field(&v, "preparation_command_id")?,
+            command_id: field(&v, "command_id")?,
+            state: field(&v, "state")?,
+            phase: field(&v, "phase")?,
+            revision: v["revision"].as_i64().ok_or(Fault::INTEGRITY)?.to_string(),
+            accepted_at: field(&v, "accepted_at")?,
+            accepted_fingerprint: field(&v, "accepted_fingerprint")?,
+            dataset_snapshot_fingerprint:
+                v["outputs"]["specification"]["dataset_snapshot_fingerprint"]
+                    .as_str()
+                    .map(String::from),
+        }),
+        "prepare_backtest"
+        | "advance_backtest_preparation"
+        | "read_backtest_preparation"
+        | "cancel_backtest_preparation" => {
+            let run_id = accepted
+                .map(|original| field(original, "run_id"))
+                .transpose()?;
+            json!(Preparation {
+                preparation_command_id: field(&v, "preparation_command_id")?,
+                state: if run_id.is_some() {
+                    "RUN_ACCEPTED".into()
+                } else {
+                    field(&v, "state")?
+                },
+                run_id,
+                preparation_fingerprint: v["preparation_fingerprint"].as_str().map(String::from)
+            })
+        }
+        "admit_research" | "admit_backtest" => json!(receipt(&v)?),
+        "observe_run" => json!(match v["state"].as_str() {
+            Some("ACCEPTED") => Observation::Accepted {
+                receipt: receipt(&v["receipt"])?
+            },
+            Some("NOT_ACCEPTED") => Observation::NotAccepted {
+                observed_at_unix_ms: v["observed_at_unix_ms"]
+                    .as_i64()
+                    .ok_or(Fault::INTEGRITY)?
+                    .to_string()
+            },
+            Some("UNRESOLVED") => Observation::Unresolved,
+            _ => return Err(Fault::INTEGRITY),
+        }),
+        "read_run" => {
+            for key in ["revision", "attempt_number"] {
+                if !v[key].is_null() {
+                    v[key] = v[key].as_i64().ok_or(Fault::INTEGRITY)?.to_string().into();
+                }
+            }
+            json!(Run::deserialize(v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "read_member" => {
+            // 移动已复核的正文，避免复制整份报告。
+            v.as_object_mut()
+                .ok_or(Fault::INTEGRITY)?
+                .remove("descriptor");
+            v
+        }
+        "read_statistics" => json!(Statistics::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
+        _ => return Err(Fault::DENIED),
+    };
+    payload(result, hold)
+}
+
+#[cfg(test)]
+mod tests;

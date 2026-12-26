@@ -17,7 +17,7 @@ bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"]
 num-integer = { version = "=0.1.46", default-features = false, features = ["std"] }
 onlyalpha-json = { path = "../json", default-features = false }
 # Financial decimals stay strings; arbitrary_precision preserves unbounded integer facts.
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
 
 # Explicit TZif rules and canonical SHA-256; no system timezone discovery.
 jiff = { version = "=0.2.38", default-features = false, features = ["std"] }

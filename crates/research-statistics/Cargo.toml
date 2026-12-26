@@ -20,4 +20,4 @@ onlyalpha-execution = { path = "../execution" }
 onlyalpha-operators = { path = "../operators" }
 bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
 libm = { version = "=0.2.16", default-features = false }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
