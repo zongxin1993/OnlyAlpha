@@ -160,7 +160,7 @@ fn protocol(execution: &Value, source: &Value, summary: &Value, records: &Value)
     .map_err(|_| Error::Integrity)
 }
 
-fn decimal(value: &Value) -> Result<onlyalpha_domain::numeric::OnlyDecimal> {
+pub(super) fn decimal(value: &Value) -> Result<onlyalpha_domain::numeric::OnlyDecimal> {
     let text = text(value)?;
     ensure(text.len() <= 128)?;
     text.parse::<onlyalpha_domain::numeric::OnlyDecimal>()
@@ -313,7 +313,7 @@ pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result
 }
 
 // 复用本次完整复核中的账户结果。避免为统计查询另读一份经济正文。
-fn statistics(result: &Value, bars: usize) -> Result<Value> {
+pub(super) fn statistics(result: &Value, bars: usize) -> Result<Value> {
     let account = &result["runtime_performance"]["summary"];
     let currency = text(&result["scope"]["currency"]["code"])?;
     let amount = |value: &Value| -> Result<String> {

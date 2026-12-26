@@ -213,8 +213,19 @@ pub fn compact_array(records: &[&Value]) -> Vec<u8> {
 
 /// Validate a persistence record and encode it within the owner's byte limit.
 pub fn encode_record(record: &Value, max_bytes: usize) -> Result<Vec<u8>, JsonError> {
+    let mut bytes = Vec::new();
+    write_record(record, &mut bytes, max_bytes)?;
+    Ok(bytes)
+}
+
+/// 按持久化记录的原编码写入有界流。失败时调用方须丢弃已经交付的前缀。
+pub fn write_record<W: Write>(
+    record: &Value,
+    writer: W,
+    max_bytes: usize,
+) -> Result<usize, JsonError> {
     crate::validate_record(record)?;
-    write(record, Vec::new(), max_bytes).map(|output| output.writer)
+    write(record, writer, max_bytes).map(|output| output.count)
 }
 
 /// Compact text for an owner-validated record, using the same bytes as `compact_bytes`.

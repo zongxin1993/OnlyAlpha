@@ -311,6 +311,44 @@ mod tests {
     }
 
     #[test]
+    fn minute_encoding_streams_the_same_bytes_and_stops_at_the_reserved_prefix() {
+        let proof =
+            json!({"economic_result":{"price":"61050.00"},"history":"值".repeat(SPOT_CHUNK)});
+        let bytes = encode_record(&proof, crate::publication::LIMIT).unwrap();
+        let digest = sha256_hex(b"minute");
+        let mut expected = Vec::new();
+        spot_frames::write_success(
+            &mut expected,
+            &digest,
+            false,
+            &Members::Single(bytes.clone()),
+        )
+        .unwrap();
+        let mut actual = Vec::new();
+        spot::stream_completion(&mut actual, &digest, |out| spot::emit_minute(out, &proof))
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            onlyalpha_json::write_record(&proof, io::sink(), bytes.len() - 1),
+            Err(onlyalpha_json::JsonError::ResourceLimit)
+        );
+        let mut blocks = spot_frames::Blocks::default();
+        let mut remaining = SPOT_CHUNK;
+        let mut writer = spot_frames::BlockWriter {
+            blocks: &mut blocks,
+            reserve: |n| {
+                remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::OutOfMemory)?;
+                Ok(())
+            },
+        };
+        let failure = spot::emit_minute(&mut writer, &proof).unwrap_err();
+        assert!(failure.rejection().is_none());
+        let body = Members::Spot(blocks);
+        assert_eq!(body.len(), SPOT_CHUNK);
+        assert_eq!(body.chunks().next().unwrap(), &bytes[..SPOT_CHUNK]);
+    }
+
+    #[test]
     fn parent_reserves_each_block_before_extending_the_candidate() {
         use spot_frames::{BlockWriter, Blocks};
         let mut blocks = Blocks::default();

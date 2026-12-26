@@ -1,0 +1,388 @@
+//! 只接受冻结的分钟回测装配。事件、因子、回调到意图及经济状态推进均归 Runtime。
+use crate::{
+    admission::registry_for_executable,
+    factor_build::executable_fingerprint,
+    runtime_generation::{MINUTE_SPOT_PROFILE as SPOT, MINUTE_USDM_PROFILE as USDM},
+    storage::sha256_hex,
+};
+use onlyalpha_broker::{Scope, digest};
+use onlyalpha_broker_virtual::VirtualBroker;
+use onlyalpha_domain::{
+    base::OnlyDomainModel,
+    calendar::OnlyTradingCalendar,
+    instrument::OnlyInstrument,
+    market::OnlyBar,
+    market_rules::OnlyStaticLimitRules,
+    numeric::OnlyDecimal,
+    time::OnlyTimestamp,
+    value::{OnlyMoney, OnlyPrice},
+};
+use onlyalpha_json::{Value, compact_text, json};
+use onlyalpha_runtime::{
+    RunBinding, RunConfiguration,
+    trading::{
+        NamedFactorExpr,
+        backtest::{
+            MemoryBacktestVenue, PerpetualBacktestRequest, SingleInstrumentReplay, Source,
+            SpotLimitPolicy,
+        },
+        callback::FrozenFactor,
+    },
+};
+use onlyalpha_strategy::{
+    callback::{NativeInstrumentRegistry, StrategyParameter, StrategySchedule},
+    definition::{FactorBinding, StrategyDefinition},
+};
+
+mod curve;
+mod execution;
+mod model;
+mod retained;
+pub(crate) use model::calendar;
+pub(crate) use retained::{validate_probe_result, validate_result};
+
+type Result<T> = std::result::Result<T, String>;
+const TIMING: &str = "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1";
+const SOURCE: &str = "BINANCE_USDM_OFFICIAL_FUNDING_CONTROLLED_REPLAY";
+const MINUTE: i64 = 60_000_000_000;
+
+fn timestamp(ns: i64) -> OnlyTimestamp {
+    OnlyTimestamp::from_unix_nanos(ns.into())
+}
+fn checked<T, E: std::fmt::Debug>(result: std::result::Result<T, E>) -> Result<T> {
+    result.map_err(|e| format!("MINUTE_BOUNDARY {e:?}"))
+}
+fn require(ok: bool, message: &str) -> Result<()> {
+    if ok { Ok(()) } else { Err(message.to_owned()) }
+}
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("MINUTE_TEXT {key}"))
+}
+fn number(v: &Value, key: &str) -> Result<i64> {
+    v[key]
+        .as_i64()
+        .ok_or_else(|| format!("MINUTE_NUMBER {key}"))
+}
+fn array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
+    v[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| format!("MINUTE_ARRAY {key}"))
+}
+
+pub(crate) fn model(
+    profile: &str,
+    instrument: &Value,
+    start_ns: i64,
+    end_ns: i64,
+) -> Result<Value> {
+    model::assemble(profile, instrument, start_ns, end_ns, false)
+}
+
+pub(crate) fn probe_model(
+    profile: &str,
+    instrument: &Value,
+    start_ns: i64,
+    end_ns: i64,
+) -> Result<Value> {
+    model::assemble(profile, instrument, start_ns, end_ns, true)
+}
+
+pub(crate) fn compute(input: &Value) -> Result<Value> {
+    execute(input, false)
+}
+pub(crate) fn probe_compute(input: &Value) -> Result<Value> {
+    execute(input, true)
+}
+
+fn execute(input: &Value, probe: bool) -> Result<Value> {
+    let artifact = checked(executable_fingerprint())?;
+    require(text(input, "artifact")? == artifact, "MINUTE_ARTIFACT")?;
+    let registry = checked(registry_for_executable(artifact))?;
+    let entry = text(&input["model"], "entry_point")?;
+    let manifest = checked(registry.artifact_manifest(entry))?;
+    let run = Run::assemble(input, probe, &sha256_hex(&manifest))?;
+    let factors = json!({"close":{"revision":input["factor_revision"],"expression":"$close"}});
+    let (strategy, _) = checked(crate::admission::minute_callback(
+        entry,
+        artifact,
+        &run.definition.to_record(),
+        &factors,
+        &run.replay,
+        &run.calendar,
+    ))?;
+    execution::run(&run, &strategy)
+}
+
+struct Run<'a> {
+    input: &'a Value,
+    model: &'a Value,
+    instrument: OnlyInstrument,
+    replay: SingleInstrumentReplay,
+    factors: [FrozenFactor; 1],
+    calendar: OnlyTradingCalendar,
+    definition: StrategyDefinition,
+    configuration: RunConfiguration,
+    binding: RunBinding,
+    venue_source: Value,
+    policy: Option<SpotLimitPolicy>,
+    terminal_at: i64,
+}
+
+pub(super) fn strategy(
+    replay: &SingleInstrumentReplay,
+    calendar: &OnlyTradingCalendar,
+    model: &Value,
+    manifest: &str,
+    factor: &FrozenFactor,
+) -> Result<StrategyDefinition> {
+    let mut params = std::collections::BTreeMap::new();
+    for key in ["open_at_ns", "close_at_ns"] {
+        params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
+    }
+    let value = |key: &str| -> Result<StrategyParameter> {
+        Ok(StrategyParameter::Decimal(checked(
+            text(model, key)?.parse(),
+        )?))
+    };
+    if model["profile"] == SPOT {
+        params.insert("target_quantity".into(), value("quantity")?);
+    } else {
+        for key in ["quantity", "buy_limit", "sell_limit"] {
+            params.insert(key.into(), value(key)?);
+        }
+    }
+    checked(StrategyDefinition::new(
+        StrategySchedule::InstrumentBarClose,
+        manifest.into(),
+        [(
+            "close".into(),
+            FactorBinding {
+                revision: factor.revision.clone(),
+                expression_sha256: factor.expression_sha256(),
+            },
+        )]
+        .into(),
+        params,
+        checked(replay.strategy_input(calendar))?,
+    ))
+}
+
+impl<'a> Run<'a> {
+    fn assemble(input: &'a Value, probe: bool, manifest: &str) -> Result<Self> {
+        let profile = text(input, "profile")?;
+        let spot = profile == SPOT;
+        let m = &input["model"];
+        let start = number(input, "start_ns")?;
+        let end = number(input, "end_ns")?;
+        let original = if spot { &Value::Null } else { &m["instrument"] };
+        require(
+            *m == model::assemble(profile, original, start, end, probe)?,
+            "MINUTE_MODEL",
+        )?;
+        let count = checked(usize::try_from((end - start) / MINUTE))?;
+        let closes = array(input, "close")?;
+        let raw = array(input, "bars")?;
+        require(closes.len() == count && raw.len() == count, "MINUTE_GRID")?;
+        let instrument = checked(OnlyInstrument::from_record(&m["instrument"]))?;
+        let spec = instrument.specification();
+        let mut bars = Vec::with_capacity(count);
+        for (i, (record, close)) in raw.iter().zip(closes).enumerate() {
+            let bar = checked(OnlyBar::from_record(record))?;
+            let value = checked(close.as_str().ok_or("MINUTE_CLOSE")?.parse::<OnlyDecimal>())?;
+            let at = start + (i as i64 + 1) * MINUTE;
+            require(
+                bar.to_record() == *record
+                    && bar.instrument_id() == spec.instrument_id()
+                    && bar.close().value() == &value
+                    && bar.ts_init() == bar.ts_event()
+                    && OnlyTimestamp::from_datetime(*bar.ts_event()) == timestamp(at),
+                "MINUTE_BAR",
+            )?;
+            bars.push(bar);
+        }
+        let revision = text(input, "bar_revision")?;
+        let source = if probe {
+            checked(Source::new(
+                revision,
+                revision,
+                &digest(&input["bars"]),
+                text(input, "data_version")?,
+                1,
+                count as u64,
+            ))?
+        } else {
+            let raw = &input["source"];
+            let source = checked(Source::new(
+                text(raw, "source")?,
+                &digest(&input["bars"]),
+                text(raw, "dataset_binding")?,
+                revision,
+                0,
+                count as u64,
+            ))?;
+            require(
+                source.record() == *raw && !text(input, "data_version")?.trim().is_empty(),
+                "MINUTE_SOURCE",
+            )?;
+            source
+        };
+        let replay = checked(SingleInstrumentReplay::new_for_window(
+            source,
+            bars,
+            &timestamp(start),
+            &timestamp(end),
+        ))?;
+        let calendar = calendar(profile)?;
+        let factors = [FrozenFactor {
+            revision: text(input, "factor_revision")?.into(),
+            expression: checked(NamedFactorExpr::compile("close", "$close"))?,
+        }];
+        let definition = strategy(&replay, &calendar, m, manifest, &factors[0])?;
+        let artifact = text(input, "artifact")?;
+        let (runtime, generation) = if probe {
+            ("minute-execution-probe", artifact)
+        } else {
+            require(
+                definition.to_record() == input["definition"],
+                "MINUTE_DEFINITION",
+            )?;
+            let id = text(input, "run_id")?;
+            checked(crate::admission::CommandId::parse(id))?;
+            (id, text(input, "generation")?)
+        };
+        let scope = checked(Scope::backtest(
+            &checked("minute".parse())?,
+            &checked(runtime.parse())?,
+            &checked("virtual".parse())?,
+            &checked(model::ACCOUNT.parse())?,
+            generation,
+        ))?;
+        let cash = checked(OnlyMoney::new(
+            checked(text(m, "initial_cash")?.parse())?,
+            spec.quote_currency().clone(),
+        ))?;
+        let venue = checked(VirtualBroker::new(
+            scope.clone(),
+            artifact,
+            cash.clone(),
+            &m["venue_config"],
+        ))?;
+        let venue_source = venue.source_binding().clone();
+        let venue_pin = digest(&venue_source);
+        let terminal_at = end + if spot { 1 } else { 1_000 };
+        let rules = checked(OnlyStaticLimitRules::from_record(&m["limit_rules"]))?;
+        let (configuration, binding, policy) = if spot {
+            require(input["references"] == json!({}), "MINUTE_SPOT_REFERENCES")?;
+            let base = spec.base_currency().as_ref().ok_or("MINUTE_SPOT_BASE")?;
+            let balances = [
+                cash.clone(),
+                checked(OnlyMoney::new(checked("0".parse())?, base.clone()))?,
+            ];
+            let configuration = checked(RunConfiguration::spot_cash_backtest(
+                &scope,
+                &instrument,
+                &cash,
+                &balances,
+                &checked("spot".parse())?,
+                &cash,
+                &definition,
+            ))?;
+            let price = |key| {
+                checked(OnlyPrice::new(
+                    checked(text(m, key)?.parse())?,
+                    *spec.price_precision(),
+                ))
+            };
+            let policy = checked(SpotLimitPolicy::new(
+                rules,
+                price("buy_limit")?,
+                price("sell_limit")?,
+            ))?;
+            let pin = MemoryBacktestVenue::input_fingerprint(
+                replay.panel(),
+                replay.inputs(),
+                terminal_at,
+            );
+            let binding = checked(RunBinding::for_frozen_spot_limits(
+                &configuration,
+                artifact,
+                &pin,
+                &definition,
+                &policy,
+                &venue_pin,
+            ))?;
+            (configuration, binding, Some(policy))
+        } else {
+            let rev = definition.fingerprint();
+            let configuration = usdm_configuration(input, scope.record(), rev, &venue_pin, &rules)?;
+            let pin = PerpetualBacktestRequest::input_fingerprint(&replay, terminal_at, &[]);
+            let callback = checked(NativeInstrumentRegistry::execution_fingerprint(rev))?;
+            let binding = checked(RunBinding::for_callback(
+                &configuration,
+                artifact,
+                &pin,
+                rev,
+                rev,
+                &callback,
+            ))?;
+            (configuration, binding, None)
+        };
+        Ok(Self {
+            input,
+            model: m,
+            instrument,
+            replay,
+            factors,
+            calendar,
+            definition,
+            configuration,
+            binding,
+            venue_source,
+            policy,
+            terminal_at,
+        })
+    }
+}
+
+fn usdm_configuration(
+    input: &Value,
+    mut config: Value,
+    revision: &str,
+    venue: &str,
+    rules: &OnlyStaticLimitRules,
+) -> Result<RunConfiguration> {
+    let model = &input["model"];
+    let policy = &model["policy"];
+    let start = number(input, "start_ns")?;
+    let end = number(input, "end_ns")?;
+    let references = &input["references"];
+    let version = text(&references["MARK"][0]["facts"][0], "data_version")?;
+    let cut = curve::reference_rows(references, start, end, version)?;
+    let instrument = &policy["instrument_id"];
+    let currency = &model["instrument"]["settlement_currency"];
+    config["schema_version"] = json!(3);
+    config["account_checkpoint_version"] = json!(5);
+    config["currency"] = currency.clone();
+    config["initial_cash"] = model["initial_cash"].clone();
+    config["capitals"] = json!({"cluster":model["initial_cash"]});
+    config["profiles"] = json!({"cluster":{"schema_version":1,"instruments":[instrument],"rules":[],"revision":revision}});
+    config["instruments"] = json!([{"schema_version":1,"id":instrument,"price_precision":model["instrument"]["price_precision"],
+        "quantity_precision":model["instrument"]["quantity_precision"],"multiplier":policy["contract_multiplier"]}]);
+    config["perpetual"] = json!({
+        "schema_version":1,"instrument":instrument,"account":model::ACCOUNT,"cluster":"cluster",
+        "market_binding":rules.binding(),"market_product":policy["market_product"],
+        "compiled_policy_json":compact_text(policy),"policy_fingerprint":rules.policy(),
+        "position_mode":policy["position_mode"],"margin_mode":policy["margin_mode"],"contract_type":policy["contract_type"],
+        "multiplier":policy["contract_multiplier"],"currency":currency,"margin_segments":policy["margin_segments"],
+        "funding_schedule":policy["funding_schedule"],"fee_catalog":model["fee_catalog"],
+        "funding_replay":{"sample_start_ns":start,"sample_end_ns":end,"rule_segments":[{"start_ns":start,"end_ns":end,"schedule":policy["funding_schedule"]}]},
+        "limit_rules":rules.to_record(),"limit_rules_fingerprint":rules.content_fingerprint(),
+        "source":SOURCE,"data_version":version,"execution_source_binding":venue,"source_cut_sha256":digest(&cut)
+    });
+    config["perpetual"]["source_rows"] = cut;
+    checked(RunConfiguration::from_record(config))
+}

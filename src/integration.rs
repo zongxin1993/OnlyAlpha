@@ -17,6 +17,40 @@ use crate::{
 };
 
 pub(crate) const SPOT_TYPE: &str = "binance.spot.market_data";
+pub(crate) const USDM_CONTRACT_TYPE: &str = "binance.usdm.contract.archive";
+pub(crate) const USDM_INSTRUMENT: &str = "BTCUSDT-PERP.BINANCE";
+
+pub(crate) fn is_usdm_archive(id: &str) -> bool {
+    id.starts_with("binance.usdm.")
+}
+
+// 成交柱使用独立的 Integration。MARK、INDEX 和资金费属于其下的独立参考角色。
+// 其他安装继续使用各自的插件配置与来源身份。
+fn verify_bar_installation(type_id: &str, installation: &Value) -> Result<()> {
+    let profile = &installation["profile"];
+    let source = profile["source_id"].as_str();
+    if !is_usdm_archive(type_id) && !source.is_some_and(is_usdm_archive) {
+        return Ok(());
+    }
+    let declaration = &profile["frozen_scope"];
+    let config = &installation["configuration"];
+    if type_id != USDM_CONTRACT_TYPE
+        || source != Some(USDM_CONTRACT_TYPE)
+        || installation["descriptor"]["plugin_id"] != "onlyalpha-data-source-binance"
+        || config["schema_version"] != 3
+        || config["environment"] != "GLOBAL"
+        || profile["market"] != "USDM"
+        || profile["environment"] != "GLOBAL"
+        || profile["historical_trade_minutes"] != json!([1])
+        || declaration["market"] != "USDM"
+        || declaration["source_definition"] != "BINANCE_USDM_1M_LAST_RAW"
+        || declaration["primary_object_role"] != "archive"
+    {
+        return Err(Error::Conflict);
+    }
+    crate::admission::exact_fields(&config["objects"], &["archive", "checksum", "instrument"])
+}
+
 type Result<T> = std::result::Result<T, Error>;
 const CREATE: &str = "CREATE_INTEGRATION";
 const PUBLISH: &str = "PUBLISH_INTEGRATION_REVISION";
@@ -179,7 +213,9 @@ impl AdmissionService {
             {
                 return Ok(prior);
             }
-            Some(installation.verify(&body["configuration"])?)
+            let checked = installation.verify(&body["configuration"])?;
+            verify_bar_installation(&type_id, &checked)?;
+            Some(checked)
         } else {
             None
         };
@@ -295,6 +331,7 @@ pub(crate) async fn verify_revision(
             command_hash(&author, namespace, PUBLISH, body)?
         }
         (Some(2), Some("ONLYALPHA_DATA_SOURCE_PUBLICATION_V2")) => {
+            verify_bar_installation(row.get(8), checked).map_err(|_| Error::Corrupt)?;
             frozen::command_hash(&author, namespace, PUBLISH, body)?
         }
         _ => return Err(Error::Corrupt),
@@ -361,4 +398,37 @@ pub(crate) fn verify_installed(namespace: &str, original: &Value) -> Result<()> 
         return installed.verify_original(published);
     }
     Err(Error::MissingEvidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usdm_bar_installation_excludes_reference_roles_and_wrong_markets() {
+        let valid = json!({
+            "descriptor":{"plugin_id":"onlyalpha-data-source-binance"},
+            "configuration":{"schema_version":3,"environment":"GLOBAL",
+                "objects":{"archive":"a".repeat(64),"checksum":"b".repeat(64),"instrument":"c".repeat(64)}},
+            "profile":{"source_id":"binance.usdm.contract.archive","environment":"GLOBAL",
+                "market":"USDM","historical_trade_minutes":[1],
+                "frozen_scope":{"market":"USDM","primary_object_role":"archive",
+                "source_definition":"BINANCE_USDM_1M_LAST_RAW"}}
+        });
+        verify_bar_installation(USDM_CONTRACT_TYPE, &valid).unwrap();
+        for id in ["binance.usdm.mark.archive", SPOT_TYPE, "local.market_data"] {
+            assert!(verify_bar_installation(id, &valid).is_err());
+        }
+        for (field, value) in [
+            ("/profile/source_id", json!("binance.usdm.index.archive")),
+            ("/profile/frozen_scope/market", json!("SPOT")),
+            ("/configuration/schema_version", json!(1)),
+            ("/configuration/environment", json!("TESTNET")),
+            ("/configuration/objects", json!({"funding":"f".repeat(64)})),
+        ] {
+            let mut wrong = valid.clone();
+            *wrong.pointer_mut(field).unwrap() = value;
+            assert!(verify_bar_installation(USDM_CONTRACT_TYPE, &wrong).is_err());
+        }
+    }
 }

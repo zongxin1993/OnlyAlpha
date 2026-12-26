@@ -1,6 +1,6 @@
 //! Original Backtest preparation and independent observation.
 
-use onlyalpha_domain::{base::OnlyDomainModel, identifiers::OnlyInstrumentId};
+use onlyalpha_domain::base::OnlyDomainModel;
 use onlyalpha_json::{Value, json};
 
 use super::{
@@ -9,7 +9,10 @@ use super::{
 };
 use super::{research::semantic_root, strategy};
 use crate::{
-    market_source::{authorize_backtest_source, check_backtest_source_access},
+    market_source::{
+        authorize_backtest_source,
+        references::check_run_source_access as check_backtest_source_access,
+    },
     runtime_generation::{RuntimeGenerations, require_issued},
     storage::{
         AuthoritySession, AuthorityTransaction, backtest_run_id, canonical,
@@ -149,16 +152,31 @@ impl AdmissionService {
                 if input["origin"]["kind"] != "MANUAL_STRATEGY" {
                     return Err(Error::MissingEvidence);
                 }
-                strategy::verify_strategy_origin(authority, subject, &input["origin"], true).await?;
+                let callback = strategy::verify_strategy_origin(authority, subject, &input["origin"], true).await?;
                 authorize_backtest_source(authority, subject, &input["source"]).await?;
+                let version = input["schema_version"].as_u64().ok_or(Error::Invalid)?;
+                if version == 4 {
+                    check_backtest_source_access(authority, subject, &input["source"]).await?;
+                }
                 if preparation_identity_taken(authority.sql(), RunCommandKind::Backtest, &preparation, &future).await? {
                     return Err(Error::Denied);
                 }
                 let runtime = RuntimeGenerations::open(&semantic_root()?, namespace)?;
-                let hold = runtime.hold_backtest_release(pin(&input["release_manifest_fingerprint"])?,
-                    input["expected_active_generation"].as_str().ok_or(Error::Conflict)?)?;
+                let hold = runtime.hold_backtest_release_for_profile(pin(&input["release_manifest_fingerprint"])?,
+                    input["expected_active_generation"].as_str().ok_or(Error::Conflict)?, text(&input["profile"])?)?;
                 require_issued(authority, hold.manifest()).await?;
-                let version = input["schema_version"].as_u64().ok_or(Error::Invalid)?;
+                if version == 4 {
+                    let release = hold.manifest();
+                    if release["market"] != input["market"]
+                        || release["model"]["entry_point"] != callback["entry_point"]
+                        || release["artifact_sha256"] != callback["executable_sha256"]
+                    {
+                        return Err(Error::Conflict);
+                    }
+                }
+                if version != 4 && callback["entry_point"] != strategy::MOVING_AVERAGE_ENTRY {
+                    return Err(Error::Conflict);
+                }
                 if version == 3 && hold.manifest()["market_rule"]["instrument"] != input["source"]["instrument_id"] {
                     return Err(Error::Conflict);
                 }
@@ -314,23 +332,24 @@ fn preparation_receipt(preparation: &CommandId, accepted: &Value) -> Result<Valu
 }
 
 pub(crate) fn validate_input(input: &Value, preparation: &CommandId) -> Result<CommandId> {
-    exact_fields(
-        input,
-        &[
-            "schema_version",
-            "profile",
-            "origin",
-            "source",
-            "release_manifest_fingerprint",
-            "expected_active_generation",
-            "initialize_fresh_runtime",
-            "backtest_command_id",
-        ],
-    )?;
+    let mut fields = vec![
+        "schema_version",
+        "profile",
+        "origin",
+        "source",
+        "release_manifest_fingerprint",
+        "expected_active_generation",
+        "initialize_fresh_runtime",
+        "backtest_command_id",
+    ];
+    if input["schema_version"] == 4 {
+        fields.push("market");
+    }
+    exact_fields(input, &fields)?;
     let command = CommandId::parse(text(&input["backtest_command_id"])?)?;
     let version = input["schema_version"].as_u64().ok_or(Error::Invalid)?;
-    if !matches!(version, 2 | 3)
-        || input["profile"] != "BTC_SPOT_NEXT_OPEN_BACKTEST_V1"
+    if !matches!(version, 2 | 3 | 4)
+        || (version != 4 && input["profile"] != "BTC_SPOT_NEXT_OPEN_BACKTEST_V1")
         || input["initialize_fresh_runtime"] != false
         || &command == preparation
     {
@@ -377,7 +396,7 @@ pub(crate) fn validate_input(input: &Value, preparation: &CommandId) -> Result<C
         "environment",
         "instrument_id",
     ];
-    if version == 3 {
+    if version >= 3 {
         fields.extend([
             "kind",
             "market_data_revision_fingerprint",
@@ -400,20 +419,44 @@ pub(crate) fn validate_input(input: &Value, preparation: &CommandId) -> Result<C
         pin(&source["market_data_revision_fingerprint"])?;
     }
     exact_fields(source, &fields)?;
-    let instrument = text(&source["instrument_id"])?;
-    if (version == 2 && instrument != "BTCUSDT.BINANCE")
-        || instrument
-            .parse::<OnlyInstrumentId>()
-            .map_err(|_| Error::Invalid)?
-            .to_string()
-            != instrument
+    if version == 4 {
+        use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+        let (instrument, kind, source_id) =
+            match (input["market"].as_str(), input["profile"].as_str()) {
+                (Some("BINANCE_SPOT"), Some(MINUTE_SPOT_PROFILE)) => (
+                    "BTCUSDT.BINANCE",
+                    crate::integration::SPOT_TYPE,
+                    "binance.spot.market_data.live",
+                ),
+                (Some("BINANCE_USDM"), Some(MINUTE_USDM_PROFILE)) => (
+                    crate::integration::USDM_INSTRUMENT,
+                    crate::integration::USDM_CONTRACT_TYPE,
+                    crate::integration::USDM_CONTRACT_TYPE,
+                ),
+                _ => return Err(Error::Invalid),
+            };
+        let (start, end) = preparation::sample_window(source)?;
+        let day = 1440 * preparation::MINUTE_NS;
+        if source["instrument_id"] != instrument
+            || source["expected_type_id"] != kind
+            || source["source_id"] != source_id
+            || source["environment"] != "GLOBAL"
+            || start < 0
+            || start % day != 0
+            || end - start != day
+            || origin["kind"] != "MANUAL_STRATEGY"
+        {
+            return Err(Error::Invalid);
+        }
+        pin(&input["expected_active_generation"])?;
+    } else if source["instrument_id"] != "BTCUSDT.BINANCE"
+        || crate::integration::is_usdm_archive(text(&source["expected_type_id"])?)
+        || crate::integration::is_usdm_archive(text(&source["source_id"])?)
     {
         return Err(Error::Invalid);
     }
-    text(&source["expected_type_id"])?;
     CommandId::parse(text(&source["integration_id"])?)?;
     pin(&source["integration_revision_fingerprint"])?;
-    text(&source["source_id"])?;
     text(&source["environment"])?;
     Ok(command)
 }
@@ -435,4 +478,78 @@ pub(super) fn pin(value: &Value) -> Result<&str> {
         return Err(Error::Invalid);
     }
     Ok(pin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_open_cannot_borrow_a_perpetual_revision() {
+        let preparation = CommandId::parse("c14cc270-d1a5-4b87-8c42-3bc0c44437ac").unwrap();
+        let mut input = json!({
+            "schema_version":2, "profile":"BTC_SPOT_NEXT_OPEN_BACKTEST_V1",
+            "backtest_command_id":"36b89a0d-7d17-4255-8b20-a314b41a3db4",
+            "origin":{"kind":"MANUAL_STRATEGY","strategy_id":"private.strategy.round_trip",
+                "strategy_revision_fingerprint":"a".repeat(64)},
+            "initialize_fresh_runtime":false, "expected_active_generation":null,
+            "release_manifest_fingerprint":"b".repeat(64),
+            "source":{"integration_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
+                "integration_revision_fingerprint":"c".repeat(64),
+                "expected_type_id":"binance.spot.market_data","source_id":"binance.spot.market_data.live",
+                "instrument_id":"BTCUSDT.BINANCE","environment":"GLOBAL"}
+        });
+        for version in [2, 3] {
+            if version == 3 {
+                input["schema_version"] = json!(3);
+                input["source"]["kind"] = json!("RECORDED_REVISION");
+                input["source"]["market_data_revision_fingerprint"] = json!("d".repeat(64));
+                input["source"]["start_ns"] = json!(1_796_083_200_000_000_000_i64);
+                input["source"]["end_ns"] = json!(1_796_169_600_000_000_000_i64);
+                input["source"]["bar_semantic"] =
+                    onlyalpha_domain::market::OnlyBarSemantic::fixed_duration(1.into(), None)
+                        .unwrap()
+                        .to_record();
+            }
+            validate_input(&input, &preparation).unwrap();
+            for (key, value) in [
+                ("instrument_id", "BTCUSDT-PERP.BINANCE"),
+                ("source_id", "binance.usdm.contract.archive"),
+                ("expected_type_id", "binance.usdm.contract.archive"),
+            ] {
+                let mut mixed = input.clone();
+                mixed["source"][key] = json!(value);
+                assert!(matches!(
+                    validate_input(&mixed, &preparation),
+                    Err(Error::Invalid)
+                ));
+            }
+        }
+
+        input["schema_version"] = 4.into();
+        input["market"] = json!("BINANCE_SPOT");
+        input["profile"] = json!("BTC_SPOT_MINUTE_BACKTEST_V1");
+        input["expected_active_generation"] = json!("e".repeat(64));
+        validate_input(&input, &preparation).unwrap();
+        let mut mixed = input.clone();
+        mixed["market"] = json!("BINANCE_USDM");
+        mixed["profile"] = json!("BTC_USDM_MINUTE_BACKTEST_V1");
+        assert!(validate_input(&mixed, &preparation).is_err());
+        for key in ["source_id", "expected_type_id"] {
+            mixed["source"][key] = json!("binance.usdm.contract.archive");
+        }
+        mixed["source"]["instrument_id"] = json!("BTCUSDT-PERP.BINANCE");
+        validate_input(&mixed, &preparation).unwrap();
+        for (key, value) in [
+            ("market", json!("BINANCE_SPOT")),
+            ("profile", input["profile"].clone()),
+            ("schema_version", json!(3)),
+        ] {
+            let mut altered = mixed.clone();
+            altered[key] = value;
+            assert!(validate_input(&altered, &preparation).is_err());
+        }
+        mixed["source"]["source_id"] = json!("binance.usdm.mark.archive");
+        assert!(validate_input(&mixed, &preparation).is_err());
+    }
 }

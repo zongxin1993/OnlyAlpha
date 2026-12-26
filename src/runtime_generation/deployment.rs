@@ -4,11 +4,12 @@ use std::path::Path;
 use onlyalpha_json::{Value, json};
 
 use super::{
-    BACKTEST_PROFILE, BuildEvidence, Directory, Error, LoadedRuntime, Result, RuntimeGenerations,
-    require_digest, storage::PinnedFile, text,
+    BuildEvidence, Directory, Error, LoadedRuntime, Result, RuntimeGenerations, require_digest,
+    storage::PinnedFile, text,
 };
 use crate::{
     admission::AuthenticatedSubject,
+    integration::{USDM_CONTRACT_TYPE, USDM_INSTRUMENT, is_usdm_archive},
     storage::{AuthoritySession, AuthorityTransaction, uuid4},
 };
 
@@ -41,8 +42,8 @@ fn verify_originals(originals: &[PinnedFile]) -> Result<()> {
 impl Issuer {
     async fn connect() -> Result<Self> {
         super::diagnostic::backtest_issuer()?;
-        let directory = Directory::open(Path::new(DIRECTORY))
-            .map_err(|_| Error::UnauthorizedIssuer)?;
+        let directory =
+            Directory::open(Path::new(DIRECTORY)).map_err(|_| Error::UnauthorizedIssuer)?;
         // 只有两个签发操作使用此入口。先核准当前进程，再读取专用登录。
         let loaded = LoadedRuntime::capture().map_err(|_| Error::UnauthorizedIssuer)?;
         let (mut originals, _) = BuildEvidence::approval(&loaded.build_handoff, None)
@@ -124,12 +125,8 @@ pub(super) async fn verify_recorded_issuance(
     release: &Value,
     current_issuer: Option<&str>,
 ) -> Result<()> {
-    if release["semantic_store_id"] != namespace
-        || release["purpose"] != PURPOSE
-        || release["profile"] != BACKTEST_PROFILE
-        || release["schema_version"] != 3
-        || release["contract"] != super::release::CONTRACT
-    {
+    let profile = super::release::release_profile(release)?;
+    if release["semantic_store_id"] != namespace || release["purpose"] != PURPOSE {
         return Err(Error::Corrupt);
     }
     let fingerprint = super::checked_digest(release, "release_manifest_fingerprint")?;
@@ -141,13 +138,14 @@ pub(super) async fn verify_recorded_issuance(
             WHERE a.semantic_store_id=$1::text::uuid AND a.purpose=$2 AND a.profile=$3
               AND a.release_fingerprint=$4 AND a.generation_fingerprint=$5
               AND ($6::text IS NULL OR (a.issuer_subject=$6 AND i.enabled AND a.issuer_login=session_user)))",
-        &[&namespace,&PURPOSE,&BACKTEST_PROFILE,&fingerprint,
+        &[&namespace,&PURPOSE,&profile,&fingerprint,
           &text(release,"runtime_generation_fingerprint")?, &current_issuer],
     ).await.map_err(|_| Error::Unavailable)?.get(0);
     valid.then_some(()).ok_or(Error::Missing)
 }
 
-pub(super) async fn issue(root: &Path, generation: &str) -> Result<Value> {
+pub(super) async fn issue(root: &Path, generation: &str, profile: Option<&str>) -> Result<Value> {
+    let minute = profile.map(super::minute::Profile::parse).transpose()?;
     let Issuer {
         directory,
         mut session,
@@ -160,10 +158,11 @@ pub(super) async fn issue(root: &Path, generation: &str) -> Result<Value> {
         .durable(async |tx| {
             require_issuer(tx, &subject).await?;
             verify_originals(&originals)?;
-            let selected = owner.select_backtest_release(generation, &directory)?;
+            let selected = owner.select_backtest_release(generation, &directory, minute)?;
             lock_release(tx, selected.fingerprint()?).await?;
             let hold = owner.hold_for_issue(selected)?;
             let fingerprint = text(hold.manifest(), "release_manifest_fingerprint")?;
+            let profile = super::release::release_profile(hold.manifest())?;
             hold.publish()?;
             tx.sql()
                 .execute(
@@ -171,13 +170,7 @@ pub(super) async fn issue(root: &Path, generation: &str) -> Result<Value> {
                 (semantic_store_id,purpose,profile,release_fingerprint,generation_fingerprint)
              VALUES ($1::text::uuid,$2,$3,$4,$5)
              ON CONFLICT (semantic_store_id,purpose,release_fingerprint) DO NOTHING",
-                    &[
-                        &namespace,
-                        &PURPOSE,
-                        &BACKTEST_PROFILE,
-                        &fingerprint,
-                        &generation,
-                    ],
+                    &[&namespace, &PURPOSE, &profile, &fingerprint, &generation],
                 )
                 .await
                 .map_err(|_| Error::Unavailable)?;
@@ -251,6 +244,28 @@ pub(super) async fn observe_source(
         .ok_or(Error::Missing)
 }
 
+/// 四种 USD-M 角色共享原 Integration，各有自己的授权范围与签发候选。
+/// 非 USD-M 来源继续由已部署的原政策决定。
+fn check_source_role(type_id: &str, [source, environment, instrument]: [&str; 3]) -> Result<()> {
+    if !is_usdm_archive(type_id) && !is_usdm_archive(source) {
+        return Ok(());
+    }
+    if type_id != USDM_CONTRACT_TYPE
+        || environment != "GLOBAL"
+        || instrument != USDM_INSTRUMENT
+        || !matches!(
+            source,
+            USDM_CONTRACT_TYPE
+                | "binance.usdm.mark.archive"
+                | "binance.usdm.index.archive"
+                | "binance.usdm.funding.archive"
+        )
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 pub(super) async fn set_source(
     operation: &str,
     beneficiary: &str,
@@ -294,6 +309,15 @@ pub(super) async fn set_source(
             verify_originals(&originals)?;
             return Ok(original);
         }
+        if authorized {
+            // 只读原有列权限。角色原件与唯一封存由同一事务内的签发触发器核对。
+            let row = tx.sql().query_opt(
+                "SELECT type_id FROM public.integration_revision
+                 WHERE integration_id=$1::text::uuid AND revision_fingerprint=$2",
+                &[&integration, &revision],
+            ).await.map_err(|_| Error::Unavailable)?.ok_or(Error::Missing)?;
+            check_source_role(row.get(0), selection)?;
+        }
         tx.sql().execute(
             "INSERT INTO public.backtest_source_authorization
                 (semantic_store_id,operation_id,subject_id,integration_id,integration_revision,source_id,
@@ -305,4 +329,49 @@ pub(super) async fn set_source(
         verify_originals(&originals)?;
         Ok(receipt)
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usdm_source_roles_require_the_same_contract_integration_and_instrument() {
+        for source in [
+            "binance.usdm.contract.archive",
+            "binance.usdm.mark.archive",
+            "binance.usdm.index.archive",
+            "binance.usdm.funding.archive",
+        ] {
+            let scope = [source, "GLOBAL", "BTCUSDT-PERP.BINANCE"];
+            check_source_role(USDM_CONTRACT_TYPE, scope).unwrap();
+            assert!(check_source_role("binance.spot.market_data", scope).is_err());
+            for wrong in [
+                [source, "GLOBAL", "BTCUSDT.BINANCE"],
+                [source, "TESTNET", "BTCUSDT-PERP.BINANCE"],
+            ] {
+                assert!(check_source_role(USDM_CONTRACT_TYPE, wrong).is_err());
+            }
+        }
+        for source in [
+            "binance.usdm.unknown.archive",
+            "binance.spot.market_data.live",
+        ] {
+            assert!(
+                check_source_role(USDM_CONTRACT_TYPE, [source, "GLOBAL", USDM_INSTRUMENT]).is_err()
+            );
+        }
+        // 旧政策仍由候选视图核对，命令解析不增加供应商白名单。
+        for id in [
+            "binance.spot.market_data",
+            "binance.spot.history",
+            "local.market_data",
+        ] {
+            check_source_role(
+                id,
+                ["binance.spot.market_data.live", "GLOBAL", "BTCUSDT.BINANCE"],
+            )
+            .unwrap();
+        }
+    }
 }

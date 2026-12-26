@@ -35,6 +35,7 @@ pub(super) async fn check_fixtures() {
         .expect("当前账本必须包含手工回测证据迁移");
     assert_eq!(manual, 97);
     assert_eq!(reference.ledger[manual + 1].0, "0099_job_result_plan");
+    assert_eq!(reference.ledger[manual + 2].0, "0100_minute_bar_authority");
     assert!(!reference.objects.is_empty());
     assert_eq!(snapshot(&configs[1], Case::Fresh).await, reference);
     // 新建库与当前受理库都应用完整账本。失败夹具仍在执行手工回测迁移时回滚。
@@ -199,14 +200,20 @@ WITH objects(description) AS (
     FROM pg_constraint WHERE connamespace='public'::regnamespace AND
         (starts_with(conname::text,'manual_') OR (NOT $1::boolean AND conname IN (
             'backtest_run_specification_schema_version_check','backtest_run_admission_resolution_schema_version_check',
-            'research_source_history_source_family_check','research_source_closed_cut_source_family_check')))
+            'research_source_history_source_family_check','research_source_closed_cut_source_family_check',
+            'backtest_release_issuance_profile_check')))
+    UNION ALL
+    SELECT format('%s %s %s',relname,reloptions,pg_get_viewdef(oid))
+    FROM pg_class WHERE NOT $1::boolean AND relnamespace='public'::regnamespace AND relkind='v'
+        AND relname IN ('backtest_source_grant_candidate','backtest_bar_grant_candidate')
     UNION ALL
     SELECT format('%s %s',pg_get_triggerdef(oid), tgenabled) FROM pg_trigger
     WHERE tgrelid IN ('public.qualification_command_admission'::regclass,'public.strategy_catalog'::regclass,
                       'public.strategy_validation_publication'::regclass) AND starts_with(tgname::text,'manual_')
     UNION ALL
     SELECT pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace='public'::regnamespace
-        AND proname IN ('manual_backtest_content_guard','manual_qualification_source_capture')
+        AND (proname IN ('manual_backtest_content_guard','manual_qualification_source_capture')
+             OR (NOT $1::boolean AND proname='backtest_source_scope_guard'))
     UNION ALL
     SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indexrelid=to_regclass('public.manual_qualification_once')
 ) SELECT description FROM objects ORDER BY description COLLATE "C"

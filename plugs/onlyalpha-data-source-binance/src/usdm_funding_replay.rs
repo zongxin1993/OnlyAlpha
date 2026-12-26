@@ -36,6 +36,19 @@ pub struct OfficialFundingHistory<'a> {
 }
 
 impl<'a> OfficialFundingHistory<'a> {
+    pub(crate) fn times(&self) -> impl Iterator<Item = i64> + '_ {
+        self.settlements.iter().map(|row| row.millis)
+    }
+
+    pub(crate) fn matches_page(&self, page: &Self, range: std::ops::Range<usize>) -> bool {
+        self.settlements.get(range).is_some_and(|expected| {
+            expected
+                .iter()
+                .map(|row| row.raw)
+                .eq(page.settlements.iter().map(|row| row.raw))
+        })
+    }
+
     /// 只接受同一标的、严格按原始毫秒递增的常规结算。
     pub fn open(bytes: &'a [u8], expected_sha256: &str, expected_symbol: &str) -> Result<Self> {
         if !symbol(expected_symbol) {

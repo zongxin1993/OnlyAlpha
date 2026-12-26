@@ -10,6 +10,7 @@ pub(crate) use process::Joined;
 pub(crate) use process::{UnconfirmedValidation, validate_preparation};
 mod control;
 mod job_memory;
+pub(crate) mod minute;
 mod pipe;
 mod process;
 pub(crate) mod research;

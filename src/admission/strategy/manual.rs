@@ -18,29 +18,36 @@ pub(crate) struct ManualStrategy {
 }
 
 impl VerifiedFactor {
-    fn evidence(&self, publication: &Value) -> Result<Value> {
+    fn evidence(&self, entry: &str, publication: &Value) -> Result<Value> {
         let ready = &self.ready;
         let plan = &self.plan;
         let expr = plan.expression();
-        let [
-            Instruction::Input(field),
-            Instruction::Op { kernel, inputs, .. },
-        ] = expr.instructions()
-        else {
-            return Err(Error::MissingEvidence);
+        // 分钟入口的原始输入在核对发布时已经校验，不得伪造额外的算子节点。
+        let nodes = if entry == MOVING_AVERAGE_ENTRY {
+            let [
+                Instruction::Input(field),
+                Instruction::Op { kernel, inputs, .. },
+            ] = expr.instructions()
+            else {
+                return Err(Error::MissingEvidence);
+            };
+            let replay = FactorExpr::compile(expr.canonical()).map_err(|_| Error::Conflict)?;
+            if field != "close"
+                || inputs.as_slice() != [0]
+                || replay.fingerprint() != expr.fingerprint()
+                || !matches!(expr.minimum_observations(), 2..=4)
+            {
+                return Err(Error::MissingEvidence);
+            }
+            json!([{"index":0,"field":field},
+                {"index":1,"type_id":kernel.operator().type_id(),"inputs":inputs,
+                    "window":expr.minimum_observations()}])
+        } else {
+            json!([{"index":0,"field":"close"}])
         };
-        // The original certificate covers this exact two-node DAG. The worker
-        // compiles its canonical expression, so a different bound asset identity
-        // cannot be substituted even if its printed formula looks the same.
-        let replay = FactorExpr::compile(expr.canonical()).map_err(|_| Error::Conflict)?;
-        if field != "close"
-            || inputs.as_slice() != [0]
-            || replay.fingerprint() != expr.fingerprint()
-            || !matches!(expr.minimum_observations(), 2..=4)
-        {
-            return Err(Error::MissingEvidence);
-        }
         if plan.parameters.fingerprint != ready.parameters_fingerprint()
+            || plan.request.fingerprint != ready.requested_parameters_fingerprint()
+            || plan.program.fingerprint != ready.program_fingerprint()
             || plan.proof.fingerprint != ready.proof_fingerprint()
             || plan.certificate.fingerprint != ready.certificate_fingerprint()
         {
@@ -60,9 +67,7 @@ impl VerifiedFactor {
             "proof_fingerprint":ready.proof_fingerprint(),
             "case_suite_fingerprint":certificate["case_suite_fingerprint"],
             "bound_program":certificate["bound_program"],
-            "nodes":[{"index":0,"field":field},
-                {"index":1,"type_id":kernel.operator().type_id(),"inputs":inputs,
-                    "window":expr.minimum_observations()}],
+            "nodes":nodes,
         }))
     }
 }
@@ -104,6 +109,8 @@ async fn assemble(
     let record =
         original_revision(tx, subject, strategy_id(&origin["strategy_id"])?, revision).await?;
     let callback = &record["callback"];
+    let entry = text(&callback["entry_point"])?;
+    let aliases = callback_factors(entry)?;
     let definition =
         StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Corrupt)?;
     let (artifact, descriptor, loaded) = match history {
@@ -114,7 +121,7 @@ async fn assemble(
                 != json!({
                     "kind":"NATIVE_INSTRUMENT_ARTIFACT_V1",
                     "executable_sha256":installed["loaded_image"]["artifact_sha256"],
-                    "entry_point":MOVING_AVERAGE_ENTRY,
+                    "entry_point":entry,
                 })
             {
                 return Err(Error::Conflict);
@@ -125,19 +132,20 @@ async fn assemble(
             definition
                 .verify_declaration(
                     onlyalpha_strategy::callback::StrategySchedule::InstrumentBarClose,
-                    MovingAverageStrategy::FACTORS.to_vec(),
+                    aliases.to_vec(),
                 )
                 .map_err(|_| Error::Conflict)?;
-            let descriptor = callback_descriptor(installed, &artifact)?;
+            let descriptor = callback_descriptor(installed, entry, &artifact)?;
             (artifact, descriptor, None)
         }
         None => {
             let native = native_callback()?;
             let artifact = native
                 .registry
-                .artifact_manifest(MOVING_AVERAGE_ENTRY)
+                .artifact_manifest(entry)
                 .map_err(|_| Error::Corrupt)?;
-            (artifact, native.descriptor.clone(), Some(native.registry))
+            let descriptor = callback_descriptor(&native.installed, entry, &artifact)?;
+            (artifact, descriptor, Some(native.registry))
         }
     };
     let verified = verify_published_factors(tx, subject, callback, &descriptor, loaded).await?;
@@ -146,7 +154,7 @@ async fn assemble(
     for (alias, factor) in &verified {
         factors[alias] = json!({"revision":factor.ready.revision_fingerprint(),
             "expression":factor.plan.expression().canonical()});
-        proofs[alias] = factor.evidence(&callback["factor_publications"][alias])?;
+        proofs[alias] = factor.evidence(entry, &callback["factor_publications"][alias])?;
     }
     let window = |alias: &str| {
         verified
@@ -154,7 +162,7 @@ async fn assemble(
             .map(|factor| factor.plan.expression().minimum_observations())
             .ok_or(Error::Corrupt)
     };
-    if window("fast")? >= window("slow")? || definition.to_record() != callback["definition"] {
+    if entry == MOVING_AVERAGE_ENTRY && window("fast")? >= window("slow")? {
         return Err(Error::Conflict);
     }
     let (source, source_sha256) = canonical(&record)?;

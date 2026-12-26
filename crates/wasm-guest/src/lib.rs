@@ -10,6 +10,14 @@ pub mod frozen_verification {
     wit_bindgen::generate!({ path: "../../contracts/wasm/v3", world: "frozen-source-verifier-v1", pub_export_macro: true });
 }
 #[cfg(target_arch = "wasm32")]
+pub mod frozen_reference {
+    wit_bindgen::generate!({ path: "../../contracts/wasm/v3", world: "frozen-reference-v1", pub_export_macro: true });
+}
+#[cfg(target_arch = "wasm32")]
+pub mod frozen_reference_verification {
+    wit_bindgen::generate!({ path: "../../contracts/wasm/v3", world: "frozen-reference-verifier-v1", pub_export_macro: true });
+}
+#[cfg(target_arch = "wasm32")]
 pub mod market {
     wit_bindgen::generate!({
         path: "../../contracts/wasm/v3",

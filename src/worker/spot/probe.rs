@@ -7,6 +7,10 @@ use onlyalpha_json::{encode_record, parse_record};
 use std::fs;
 
 pub(in crate::worker) fn probe(image_sha: &str) -> Result<Value> {
+    verify_probe(&market_probe_bytes()?, image_sha, false)
+}
+
+pub(crate) fn market_probe_bytes() -> Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags, open};
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd =
@@ -18,7 +22,10 @@ pub(in crate::worker) fn probe(image_sha: &str) -> Result<Value> {
     }
     let bytes = crate::storage::protected_files::read_bounded(&mut file, PROBE_SIZE)
         .map_err(|_| Error::Unavailable)?;
-    verify_probe(&bytes, image_sha, false)
+    if bytes.len() != PROBE_SIZE || sha256_hex(&bytes) != PROBE_SHA256 {
+        return Err(Error::RuleInstallation);
+    }
+    Ok(bytes)
 }
 
 /// 独立功能验证复用同一模拟向量，不授予安装或执行资格。

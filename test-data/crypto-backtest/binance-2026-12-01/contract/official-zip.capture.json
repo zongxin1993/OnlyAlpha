@@ -1,0 +1,10 @@
+{
+  "uri": "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-01.zip",
+  "http_status": "200",
+  "curl_exit_code": 0,
+  "ssl_verify_result": 0,
+  "body_file": "official-zip.body",
+  "received_body_bytes": 62964,
+  "received_body_sha256": "6ba8499ddaae539e72e75a21d1b9598d5aff5f6cea5f3ceda640ba7c000e23d4",
+  "headers_sha256": "5056693bc801910a35205ef10c929bc75e909ad0ee9afb0a3852277115147aaf"
+}

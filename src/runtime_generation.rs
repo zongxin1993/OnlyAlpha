@@ -4,6 +4,7 @@ mod build_evidence;
 pub(crate) mod diagnostic;
 mod ledger;
 mod market_rules;
+mod minute;
 mod native;
 mod operator;
 mod release;
@@ -32,7 +33,10 @@ use storage::{Access, Directory};
 use work::work_reason;
 pub(crate) use work::{ExecutionHold, VerifiedExecution};
 
-pub use native::{describe_native_runtime, execution_advertised};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use minute::verify_minute_probes;
+pub(crate) use minute::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+pub use native::{backtest_execution_advertised, describe_native_runtime, execution_advertised};
 pub use operator::{GenerationOperatorCommand, run_generation_operator};
 mod deployment;
 pub(crate) use deployment::{require_business_view, require_issued};
@@ -150,6 +154,13 @@ pub(crate) struct RuntimeInputHold {
 }
 
 impl RuntimeInputHold {
+    pub(crate) fn require_backtest_execution(&self, profile: &str) -> Result<()> {
+        if self.kind != RunCommandKind::Backtest {
+            return Err(Error::WorkBindingConflict);
+        }
+        self.loaded.require_backtest_execution(profile)
+    }
+
     pub(crate) fn require_execution(&self) -> Result<()> {
         self.loaded.require_execution(self.kind)
     }

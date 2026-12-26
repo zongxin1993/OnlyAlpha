@@ -31,6 +31,7 @@ mod perpetual;
 mod perpetual_reference;
 mod playback;
 mod position_cycles;
+mod spot;
 pub(crate) mod trading;
 pub use inputs::{Inputs, MarketInput, OpeningInput, SingleInstrumentReplay, Source};
 pub use memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
@@ -48,6 +49,9 @@ pub use position_cycles::{
     VerifiedBacktestCycleClose, VerifiedBacktestCycleFill, VerifiedBacktestPositionCycles,
 };
 use serde_json::Value;
+pub use spot::{
+    SpotLimitBacktestRequest, SpotLimitBacktestTask, SpotLimitDecision, SpotLimitPolicy,
+};
 
 /// A finite venue's frozen minimum executable quantity. The simulated model must
 /// guarantee that every fill is an integer number of these units.

@@ -2,7 +2,7 @@
 
 本契约落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与 [ADR 0152](adr/0152-unified-runtime-dual-kernel-operators-qlib-dag-and-wasm-plugins.md)。[Runtime](../crates/runtime/README.md) 负责内存执行。构建准入、任务认领、冻结输入与[原子发布](postgresql-job-publication.md)归产品宿主。
 
-当前 Rust Backend 已接入[准入](../src/admission/)、[认领与租约](../src/storage/postgres/attempt.rs)、[输入读取与执行](../src/worker/)和[有限作业发布与读回](../src/publication.rs)。Worker 在原控制会话提交完整结果。候选和创建回执都不证明已发布。对外查询仍待接入，当前对外能力见[产品传输契约](architecture/product-transport-contracts.md)。
+当前 Rust Backend 已接入[准入](../src/admission/)、[认领与租约](../src/storage/postgres/attempt.rs)、[输入读取与执行](../src/worker/)和[有限作业发布与读回](../src/publication.rs)。Worker 在原控制会话提交完整结果。候选和创建回执都不证明已发布。当前 CLI、HTTP 和 MCP 的查询范围见[产品传输契约](architecture/product-transport-contracts.md)。
 
 ## 事实归属和权限
 
@@ -12,7 +12,7 @@ PostgreSQL 拥有资产版本、构建程序／认证、Command／Run／Attempt�
 
 ## 冻结身份
 
-单标的现货执行仅接受 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md) 的执行契约 `onlyalpha.backtest.spot-next-open-execution/2`、探针 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 与核准的当前组件。退役或混合声明整组拒绝，不能产生新认领或 Attempt。当前契约下原工作仍绑定原 Generation、冻结输入和授权。提交结果未知时查证原操作，不得另建 Run 重发。
+当前正式回测仅接入单标的现货下一开盘模型，要求 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md) 的执行契约 `onlyalpha.backtest.spot-next-open-execution/2`、探针 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 与核准的当前组件。退役或混合声明整组拒绝，不能产生新认领或 Attempt。当前契约下原工作仍绑定原 Generation、冻结输入和授权。提交结果未知时查证原操作，不得另建 Run 重发。
 
 冻结作业的身份按所属版本的规范编码校验。下表按语义列出需要直接保存或经不可变引用核实的内容。不同作业的实际记录结构由各自的准入契约定义。
 
@@ -36,6 +36,16 @@ PostgreSQL 拥有资产版本、构建程序／认证、Command／Run／Attempt�
 每份绑定最多256 KiB；成员／引用列表各至多1024项，超限明确拒绝。版本、Seal、segment、商品以及成员集合按规范顺序编码，重复键拒绝；行情内容的时间顺序由 axis／content 精确绑定，不用集合排序重新排列事件。时间为 i64 纳秒，start < end；row_count = warmup_rows + sample_rows，使用检查加法，首版 sample_rows > 0。
 
 Run 属业务 scope，不能随重试替换。Attempt、lease、fence、PID、主机、耗时和审计时间属于控制／观察；它们不进入该经济绑定。新 Attempt 必须加载原绑定引用的确切工件及输入，不能升级版本或替换 K 线。未知字段拒绝，不能借扩展 JSON 偷带隐藏输入。
+
+### 双市场分钟回测的冻结与交接
+
+[第五阶段执行能力](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力)由映像分别声明并验证。两市场回测分别受理。原准备、确认、命令重放和 Run 绑定须核对同一市场、签发 profile、精确执行契约、策略修订和[冻结执行政策](strategy.md#分钟回测策略)。同一提交身份改换市场或政策按冲突处理。
+
+现货核验现货成交柱，永续分别核验合约成交柱、MARK、INDEX 和资金费原件。逐路验证授权，冻结 Binance 官方来源、原件摘要、解析版本、时间轴和可见规则。报告窗口由冻结配置给出，独立核对各路完整覆盖和永续应结算槽。Research 和两个市场共用同一冻结 `$close` 修订，在各自相同的可见输入上逐点核对。
+
+成交柱继续通过 BAR 目录封存。常规 MARK 和 INDEX 在各自价格角色下核实。资金费由行情采集所属模块独立封存，绑定已授权的请求范围、分页与相邻记录、原始响应和逐行摘要、精确毫秒及同一行结算 MARK。不得按分钟补齐、冒充 BAR、以测试文件路径代替来源修订或从成交柱授权推断其他角色授权。
+
+Worker 重开原件，按原执行契约装配 Runtime。父端以同一冻结输入独立复演，核对策略决策、券商原始轨迹、账户检查点、[经济结果与基准](backtest_result.md#分钟回测结果与持有基准)。确认子进程已退出并回收、Attempt 仍持权后，沿用下文四成员原子发布。`CAUSAL_EVIDENCE` 与 `EXECUTION_FACTS` 须能关联原可见轴上的逐点因子值、回调决策、订单意图、原券商顺序、应结算槽、截点仓位、入账及账户序号。冷读只按原契约核实留存事实，不执行因子、策略或撮合。
 
 ## 构建身份和参数认证
 
@@ -77,7 +87,7 @@ Research 不再发布 `SIGNAL_VALUES`；该角色随策略纯信号图退役，�
 - 按原段顺序构造 `projections`，每段为 `[sample,pearson,spearman,diagnostics]`。科学内容为 `H([["calculation_values",calculation_schema,axis,H(values)],["statistics",statistics_schema,statistics_axis,projections]])`。读者按原观测复核统计计划、输入、诊断和点估计，核对置信区间状态、端点和精度，不重新抽样。
 - `research_result_fingerprint` 为 `H(["ONLYALPHA_FACTOR_RESEARCH_SCIENTIFIC_RESULT_V1",科学计划摘要,科学内容摘要])`。报告精确引用统计计划、两类原件和科学计划。Run、Attempt、执行进程、部署和回执不进入科学投影。`artifact_content_fingerprint` 为本 Run 的发布摘要，计算完成引用为因果成员正文摘要全集。历史防重只核对原切点、发布关联和赢家，不能据此签发完整读回证明。
 
-**[现货回测](../src/publication/spot.rs)** 的收盘轴为样本内逐柱十进制纳秒字符串对 `[bar_start_ns,bar_end_ns]` 的有序数组摘要。执行事实轴按单标的、从 1 连续编号的 `[sequence,family,H(body)]` 数组取摘要，保留冻结规则。逐柱核对开盘与收盘、执行事件、唯一 END、场所协议链和经济结果。允许全程无成交，禁止以空表表示行情未耗尽。Run 的 `result_fingerprint` 为发布摘要，`evidence_fingerprint` 为因果成员正文摘要，`determinism_fingerprint` 为 `H(["ONLYALPHA_SPOT_DETERMINISM_V1",经济轨迹摘要])`。轨迹复用[原经济核算口径](../src/worker/spot/economic_trace.rs)，冷读不运行策略、撮合和交易主循环。
+**[现货下一开盘回测](../src/publication/spot.rs)** 的收盘轴为样本内逐柱十进制纳秒字符串对 `[bar_start_ns,bar_end_ns]` 的有序数组摘要。执行事实轴按单标的、从 1 连续编号的 `[sequence,family,H(body)]` 数组取摘要，保留冻结规则。逐柱核对开盘与收盘、执行事件、唯一 END、场所协议链和经济结果。允许全程无成交，禁止以空表表示行情未耗尽。Run 的 `result_fingerprint` 为发布摘要，`evidence_fingerprint` 为因果成员正文摘要，`determinism_fingerprint` 为 `H(["ONLYALPHA_SPOT_DETERMINISM_V1",经济轨迹摘要])`。轨迹复用[原经济核算口径](../src/worker/spot/economic_trace.rs)，冷读不运行策略、撮合和交易主循环。
 
 ## 生命周期和失败分类
 

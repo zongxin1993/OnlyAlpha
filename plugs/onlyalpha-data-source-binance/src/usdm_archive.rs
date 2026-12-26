@@ -1,6 +1,7 @@
 //! Binance USD-M 日归档的离线回测输入。
 
 use crate::{
+    official_day::{self, DAY_MS, MAX_BYTES},
     reference_capture::original_sha256,
     spot_normalize::raw_decimal,
     usdm_facts::contract_bar,
@@ -20,9 +21,6 @@ use serde_json::{Value, json};
 use std::io::Read;
 
 const MINUTE_MS: i64 = 60_000;
-const DAY_MINUTES: i64 = 1440;
-const DAY_MS: i64 = DAY_MINUTES * MINUTE_MS;
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const HEADER: &str = "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore";
 
 /// 使用归档及模拟可见时间派生的参考价来源。
@@ -36,6 +34,119 @@ pub enum UsdmArchiveKind {
     Index,
 }
 
+/// 来源授权方固定的日档原件。三个价种文件同名，必须同时核对下载地址。
+pub struct OfficialUsdmDayPins<'a> {
+    pub zip_uri: &'a str,
+    pub archive_sha256: &'a str,
+    pub checksum_sha256: &'a str,
+    pub member_sha256: &'a str,
+}
+
+impl UsdmArchiveKind {
+    fn uri(self, name: &str) -> String {
+        let series = match self {
+            Self::Contract => "klines",
+            Self::Mark => "markPriceKlines",
+            Self::Index => "indexPriceKlines",
+        };
+        format!("https://data.binance.vision/data/futures/um/daily/{series}/BTCUSDT/1m/{name}.zip")
+    }
+
+    pub(crate) fn validate_uri(self, start_ms: i64, uri: &str) -> Result<String> {
+        let name = official_day::basename(start_ms)?;
+        if uri != self.uri(&name) {
+            return Err(Error::Evidence);
+        }
+        Ok(name)
+    }
+}
+
+impl OfficialUsdmDayPins<'_> {
+    fn verified_csv(
+        &self,
+        archive: &[u8],
+        checksum: &[u8],
+        day_start_ms: i64,
+        kind: UsdmArchiveKind,
+    ) -> Result<Vec<u8>> {
+        let name = kind.validate_uri(day_start_ms, self.zip_uri)?;
+        official_day::verified_csv(
+            &name,
+            archive,
+            checksum,
+            self.archive_sha256,
+            self.checksum_sha256,
+            true,
+        )
+    }
+
+    /// 每次 begin 只验证原件和行数，页内逐行验证所有字段，避免单次调用越过燃料预算。
+    fn page_text(
+        &self,
+        archive: &[u8],
+        checksum: &[u8],
+        day: i64,
+        kind: UsdmArchiveKind,
+    ) -> Result<String> {
+        let bytes = self.verified_csv(archive, checksum, day, kind)?;
+        if original_sha256(&bytes) != self.member_sha256 {
+            return Err(Error::Evidence);
+        }
+        let csv = String::from_utf8(bytes).map_err(|_| Error::Shape)?;
+        let mut lines = csv.lines();
+        if lines.next() != Some(HEADER) {
+            return Err(Error::Shape);
+        }
+        if lines.take(1441).count() != 1440 {
+            return Err(Error::Range);
+        }
+        day.checked_add(DAY_MS).ok_or(Error::Range)?;
+        Ok(csv)
+    }
+}
+
+/// 冻结组件只接受整日请求。先绑定原件，按页核实每行的时间与十进制字段，
+/// 由宿主在两个独立实例完成全部页面后才交付数据。
+pub struct ContractPages {
+    day: i64,
+    rows: Vec<String>,
+}
+
+impl ContractPages {
+    pub(crate) fn open(
+        archive: &[u8],
+        checksum: &[u8],
+        pins: &OfficialUsdmDayPins<'_>,
+        day: i64,
+    ) -> Result<Self> {
+        let csv = pins.page_text(archive, checksum, day, UsdmArchiveKind::Contract)?;
+        let rows = csv.lines().skip(1).map(str::to_owned).collect();
+        Ok(Self { day, rows })
+    }
+
+    pub(crate) fn bars(
+        &self,
+        instrument: &OnlyInstrument,
+        offset: usize,
+        count: usize,
+    ) -> Result<Vec<OnlyBar>> {
+        let end = offset.checked_add(count).ok_or(Error::Range)?;
+        let page = self
+            .rows
+            .get(offset..end)
+            .filter(|p| !p.is_empty())
+            .ok_or(Error::Range)?;
+        page.iter()
+            .enumerate()
+            .map(|(index, raw)| {
+                let row = Minute::parse(raw)?;
+                row.verify(self.day + (offset + index) as i64 * MINUTE_MS)?;
+                row.into_bar(instrument)
+            })
+            .collect()
+    }
+}
+
 /// 已核验的 BTCUSDT USD-M 1m CSV 单日归档。
 pub struct UsdmMinuteArchive {
     csv: String,
@@ -45,6 +156,36 @@ pub struct UsdmMinuteArchive {
 }
 
 impl UsdmMinuteArchive {
+    pub(crate) fn open_reference_pages(
+        archive: &[u8],
+        checksum: &[u8],
+        pins: &OfficialUsdmDayPins<'_>,
+        day_start_ms: i64,
+        kind: UsdmArchiveKind,
+    ) -> Result<Self> {
+        if kind == UsdmArchiveKind::Contract {
+            return Err(Error::Evidence);
+        }
+        Ok(Self {
+            csv: pins.page_text(archive, checksum, day_start_ms, kind)?,
+            sha256: pins.member_sha256.to_owned(),
+            day_start_ms,
+            kind,
+        })
+    }
+
+    /// 在授权的角色和原件摘要下核验官方 ZIP、校验文件和唯一 CSV 成员。
+    pub fn open_official_day(
+        archive: &[u8],
+        checksum: &[u8],
+        pins: &OfficialUsdmDayPins<'_>,
+        day_start_ms: i64,
+        kind: UsdmArchiveKind,
+    ) -> Result<Self> {
+        let csv = pins.verified_csv(archive, checksum, day_start_ms, kind)?;
+        Self::open(csv.as_slice(), pins.member_sha256, day_start_ms, kind)
+    }
+
     /// 读取已解压原 CSV。宿主须独立固定价种、UTC 日期与原字节 SHA-256。
     /// 三种归档使用相同表头，文件内容无法证明宿主提供的价种标签。
     pub fn open(
@@ -82,15 +223,8 @@ impl UsdmMinuteArchive {
             if expected_open == day_end_ms {
                 return Err(Error::Range);
             }
-            let row = Minute::parse(raw)?;
-            if row.open_ms != expected_open {
-                return Err(Error::Order);
-            }
+            Minute::parse(raw)?.verify(expected_open)?;
             expected_open += MINUTE_MS;
-            if row.close_ms != expected_open - 1 {
-                return Err(Error::Range);
-            }
-            row.verify_values()?;
         }
         if expected_open != day_end_ms {
             return Err(Error::Range);
@@ -116,24 +250,7 @@ impl UsdmMinuteArchive {
         self.window(instrument, from_ms, to_ms)?
             .map(|raw| {
                 let row = Minute::parse(raw)?;
-                let fields = row.fields;
-                contract_bar(
-                    &json!([
-                        row.open_ms,
-                        fields[1],
-                        fields[2],
-                        fields[3],
-                        fields[4],
-                        fields[5],
-                        row.close_ms,
-                        fields[7],
-                        row.count,
-                        fields[9],
-                        fields[10],
-                        fields[11]
-                    ]),
-                    instrument,
-                )
+                row.into_bar(instrument)
             })
             .collect()
     }
@@ -217,8 +334,10 @@ impl UsdmMinuteArchive {
             "BINANCE_USDM_OFFICIAL_FUNDING_CONTROLLED_REPLAY_REFERENCE_V1"
         };
         self.window(instrument, from_ms, to_ms)?
-            .map(|raw| {
+            .enumerate()
+            .map(|(index, raw)| {
                 let row = Minute::parse(raw)?;
+                row.verify(from_ms + index as i64 * MINUTE_MS)?;
                 let close = decimal(row.fields[4])?;
                 let precision =
                     u8::try_from(close.fractional_precision()).map_err(|_| Error::Shape)?;
@@ -271,21 +390,34 @@ impl UsdmMinuteArchive {
             .collect()
     }
 
-    fn window<'a>(
-        &'a self,
-        instrument: &OnlyInstrument,
-        from_ms: i64,
-        to_ms: i64,
-    ) -> Result<impl Iterator<Item = &'a str> + use<'a>> {
+    pub(crate) fn validate_instrument(instrument: &OnlyInstrument) -> Result<()> {
         let spec = instrument.specification();
         if !matches!(
             instrument.kind(),
             OnlyInstrumentKind::CryptoPerpetual(OnlyContractType::Linear)
         ) || spec.instrument_id().to_string() != "BTCUSDT-PERP.BINANCE"
             || spec.raw_symbol().value() != "BTCUSDT"
+            || spec
+                .base_currency()
+                .as_ref()
+                .is_none_or(|v| v.code() != "BTC")
+            || spec.quote_currency().code() != "USDT"
+            || spec.settlement_currency().code() != "USDT"
+            || spec.margin_currency().as_ref() != Some(spec.quote_currency())
+            || spec.contract_multiplier().value() != &decimal("1")?
         {
             return Err(Error::Evidence);
         }
+        Ok(())
+    }
+
+    fn window<'a>(
+        &'a self,
+        instrument: &OnlyInstrument,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<impl Iterator<Item = &'a str> + use<'a>> {
+        Self::validate_instrument(instrument)?;
         if from_ms < self.day_start_ms
             || to_ms > self.day_start_ms + DAY_MS
             || from_ms >= to_ms
@@ -332,7 +464,34 @@ impl<'a> Minute<'a> {
         })
     }
 
-    fn verify_values(&self) -> Result<()> {
+    fn into_bar(self, instrument: &OnlyInstrument) -> Result<OnlyBar> {
+        let fields = self.fields;
+        contract_bar(
+            &json!([
+                self.open_ms,
+                fields[1],
+                fields[2],
+                fields[3],
+                fields[4],
+                fields[5],
+                self.close_ms,
+                fields[7],
+                self.count,
+                fields[9],
+                fields[10],
+                fields[11]
+            ]),
+            instrument,
+        )
+    }
+
+    fn verify(&self, expected_open: i64) -> Result<()> {
+        if self.open_ms != expected_open {
+            return Err(Error::Order);
+        }
+        if self.close_ms != expected_open + MINUTE_MS - 1 {
+            return Err(Error::Range);
+        }
         let [open, high, low, close] = [1, 2, 3, 4].map(|index| decimal(self.fields[index]));
         let (open, high, low, close) = (open?, high?, low?, close?);
         if low.is_zero() || low > open || low > close || high < open || high < close {

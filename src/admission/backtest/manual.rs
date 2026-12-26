@@ -59,23 +59,36 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
     let n = result["observations"].as_u64().ok_or(Error::Corrupt)?;
     let minima = &result["minimum_observations"];
     let fast = minima[0].as_u64().ok_or(Error::Corrupt)?;
-    let slow = minima[1].as_u64().ok_or(Error::Corrupt)?;
+    let minute = input["schema_version"] == 4;
+    let slow = minima[usize::from(!minute)]
+        .as_u64()
+        .ok_or(Error::Corrupt)?;
     let dataset = &material["dataset"];
     let source = &o["source"];
     let build = &material["strategy"];
-    exact_fields(
-        dataset,
-        &[
-            "contract",
-            "schema_version",
-            "selection",
-            "acquisition_id",
-            "catalog_fingerprint",
-            "axis_fingerprint",
-            "bar_count",
-            "bars_fingerprint",
-        ],
-    )?;
+    let mut keys = vec![
+        "contract",
+        "schema_version",
+        "selection",
+        "acquisition_id",
+        "catalog_fingerprint",
+        "axis_fingerprint",
+        "bar_count",
+        "bars_fingerprint",
+    ];
+    if minute {
+        keys.extend(["market", "profile"]);
+        ensure(dataset["market"] == input["market"] && dataset["profile"] == input["profile"])?;
+        if input["market"] == "BINANCE_USDM" {
+            keys.push("reference_seals");
+            crate::market_source::references::check_commitments(
+                source,
+                &dataset["reference_seals"],
+                None,
+            )?;
+        }
+    }
+    exact_fields(dataset, &keys)?;
     text(&dataset["acquisition_id"])?;
     for field in [
         "catalog_fingerprint",
@@ -91,29 +104,47 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
         "period_minutes":1,"start_ns":source["start_ns"],"end_ns":source["end_ns"],
         "bar_count":n,"bars_sha256":dataset["bars_fingerprint"],"status":"PASSED","violation":null,
     });
+    if minute {
+        expected["market"] = input["market"].clone();
+        expected["profile"] = input["profile"].clone();
+        expected["model_sha256"] = json!(pin(&rule["model_sha256"])?);
+    }
     expected["validation_fingerprint"] = digest(&expected)?.into();
     ensure(
         material["schema_version"] == 1
             && material["contract"] == "ONLYALPHA_MANUAL_INPUT_V1"
             && dataset["schema_version"] == 1
-            && dataset["contract"] == "ONLYALPHA_MANUAL_DATASET_V1"
+            && dataset["contract"]
+                == if minute {
+                    "ONLYALPHA_MANUAL_MINUTE_DATASET_V1"
+                } else {
+                    "ONLYALPHA_MANUAL_DATASET_V1"
+                }
             && rule == &expected,
     )?;
     ensure(
         result["schema_version"] == 1
-            && result["contract"] == "ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1"
-            && minima == &json!([fast, slow])
-            && fast >= 2
-            && fast < slow
-            && slow <= 4
+            && (if minute {
+                result["contract"] == "ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1"
+                    && minima == &json!([1])
+                    && n == 1440
+                    && build["factors"]["close"].is_object()
+                    && build["factors"].as_object().is_some_and(|m| m.len() == 1)
+            } else {
+                result["contract"] == "ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1"
+                    && minima == &json!([fast, slow])
+                    && fast >= 2
+                    && fast < slow
+                    && slow <= 4
+                    && build["factors"]["fast"]["nodes"][1]["window"] == fast
+                    && build["factors"]["slow"]["nodes"][1]["window"] == slow
+            })
             && n >= slow
             && n <= 1440
             && result["complete_rows"] == n + 1 - slow
             && result["callback_count"] == n
             && result["checkpoint_split"] == n / 2
             && result["strategy_fingerprint"] == build["strategy_fingerprint"]
-            && build["factors"]["fast"]["nodes"][1]["window"] == fast
-            && build["factors"]["slow"]["nodes"][1]["window"] == slow
             && dataset["selection"] == *source
             && dataset["bar_count"] == n
             && source["end_ns"]
@@ -479,7 +510,11 @@ async fn read_frozen(
     ensure(
         material["simulation_fingerprint"] == release["simulation_sha256"]
             && material["market_fingerprint"] == release["execution_market_sha256"]
-            && material["rule_validation"]["rule_binding"] == release["market_rule"],
+            && material["rule_validation"]["rule_binding"] == release["market_rule"]
+            && release["profile"] == a["input"]["profile"]
+            && (a["input"]["schema_version"] != 4
+                || (release["market"] == a["input"]["market"]
+                    && material["rule_validation"]["model_sha256"] == release["model_sha256"])),
     )?;
     let strategy =
         strategy::historical_strategy(tx, &subject, origin, &installed, &material["strategy"])

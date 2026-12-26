@@ -32,6 +32,7 @@
 - 策略冻结工件验证（[src/manager.rs](src/manager.rs)）：`WasmPluginManager` 实现策略库的 `ArtifactVerifier`。首次验证使用管理器默认预算，复核使用原绑定中的完整预算并核对宿主执行契约版本。两者走同一回调装载校验，返回实际通过校验的 `CallbackExecutionBinding`。
 - 热插拔生命周期管理（[src/manager.rs](src/manager.rs)）：`WasmPluginManager`、`LoadedPluginSummary`、`UnloadReceipt`。
 - `WasmPluginManager::load_market_provider` 核对实际组件的 SHA-256、精确零导入 world 和冻结声明。返回的会话提供 A 股 Reference、政策与费用，以及 Crypto Reference、政策、保证金和 Spot 仿真入口。资源句柄限于当前 Store，卸载时撤销调用资格。[市场组件会话](src/market_provider.rs)
+- [`WasmMarketSession::open_frozen`](src/market_provider.rs) 供已冻结的市场规则独立复演。调用方提交原件、安装声明和资源预算。每次调用核验摘要、零导入 world、声明及预算，失败即拒绝。相同工件可复用编译码，Store、调用额度和资源句柄随新会话独立创建和释放。
 - [ResourceBudget::to_record 和 from_record](src/config.rs) 保存并恢复全部 11 个资源上限。恢复时按本机整数范围及宿主硬上限校验，拒绝缺项、额外字段和无效值。
 - [spot_market::SpotMarket::load](src/spot_market.rs) 接收组件字节、安装声明、预算、选定产品、单标的规则原件、日历与场所标识。宿主核对原件 SHA、带原件摘要的来源、UTC 采集时间、规范 symbol 内容和规则指纹。`instrument()`、`calendar()` 和 `snapshot()` 返回对应的标的、日历及快照只读引用。原始文件与发行身份由装配方留存。
 - `SpotMarket::bind` 消费当前规则句柄，接收单簇现金回测的 `RunConfiguration` 和模拟费率，返回实现 Runtime `NextOpenPolicy` 的 `SpotPolicy`。它在同一组件实例上执行分析报价、规则准入和整笔成交，用 [Fee Catalog](src/spot_market/fee.rs) 独立核对报价、绑定、估算及评估。部分成交、费用绑定与原时刻不一致、作用域或组件输出不符均返回 Runtime 回测错误。策略、撮合、入账及事实核验仍由 Runtime 和模拟券商负责。
@@ -82,5 +83,7 @@ python3 scripts/unit_tests.py --package onlyalpha-wasm-host --test portable_mark
 [历史 Bar 规则宿主](src/market_history.rs)按实际组件摘要和零导入 world 加载插件，核对插件身份与版本，将已选配置和快照绑定到该实例的规则资源。每次 `check_page` 携带原请求、页首在完整序列中的行号及规范 Bar 正文。调用方核对整段覆盖并保存完整输入摘要。规则拒绝携带违规位置和原因，宿主调用失败则无法提供判定。
 
 `FrozenSource::install` 按分别钉住的 SHA-256、实际 WIT 和插件身份装载冻结行情执行、核验工件，检查配置及创建后的 profile。`read` 在两个新 Store 中对相同原件和查询分页执行，核对来源、规范 Bar、事实 ID、请求轴及完整状态，返回 `FrozenOutput`。宿主拒绝超出对象、行、页、fuel 或内存限额的读取。[冻结行情宿主](src/frozen_source.rs)
+
+[`FrozenReferences::install`](src/frozen_source/references.rs) 使用独立的零导入参考行 world。每个安装固定一个角色、数据版本和原件摘要。`read` 用同一 `FrozenRequest` 和 `FrozenObject` 逐页核对执行与核验结果，验证可见时间、原始行、事实身份及同源结算配对。完整通过后交付 `FrozenReferenceOutput`，包含可并入 `OnlyMarketSourceCut` 的原始行、逐行主事实 ID 和来源声明。错误、缺件或错序均不返回部分结果。
 
 `source_plugin::HistoryDeployment::install` 从受保护的 WIT 声明、配置、profile、核验工件和路由创建在线会话。`WasmSourceSession::read_history` 经实际 History 接口及调用方的持久 `SourceRecorder` 返回规范 Bar。离线重放可使用 `RecordedHttpTransport` 按原路由、主机、端口、路径与编码后的完整查询，逐页交付已核 SHA-256 的只读 HTTP 原始响应，并在结束后核对输入已耗尽。[历史查询入口](src/source_history.rs)

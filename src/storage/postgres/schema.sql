@@ -7,6 +7,9 @@ tables AS (
     WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relpersistence = 'p'
 ),
 columns(table_name, column_name, type_name) AS (VALUES
+    ('market_reference_seal', 'role', 'text'),
+    ('market_reference_seal', 'revision_fingerprint', 'text'),
+    ('market_reference_seal', 'evidence', 'jsonb'),
     ('market_acquisition_source_origin', 'capability', 'text'),
     ('market_acquisition_source_origin', 'object_manifest', 'jsonb'),
     ('onlyalpha_schema_migration', 'migration_id', 'text'),
@@ -58,6 +61,8 @@ keys(table_name, kind, column_names) AS (VALUES
     ('strategy_validation_publication', 'p', ARRAY['preparation_command_id']),
     ('strategy_freeze_record', 'u', ARRAY['freeze_record_fingerprint','preparation_command_id','strategy_fingerprint']),
     ('qualification_command_admission', 'p', ARRAY['command_id']),
+    ('market_reference_seal', 'p', ARRAY['semantic_store_id','integration_id','integration_revision','role']),
+    ('market_reference_seal', 'u', ARRAY['revision_fingerprint']),
     ('market_acquisition_source_origin', 'p', ARRAY['acquisition_id']),
     ('backtest_source_policy', 'p', ARRAY['semantic_store_id','type_id','descriptor_fingerprint','configuration_fingerprint','instrument_id']),
     ('backtest_deployment_issuer', 'p', ARRAY['semantic_store_id','login_oid']),
@@ -87,6 +92,8 @@ keys(table_name, kind, column_names) AS (VALUES
 ),
 foreign_keys(table_name, local_columns, target_name, target_columns, deferred) AS (VALUES
     ('qualification_command_admission', ARRAY['freeze_record_fingerprint','preparation_command_id','subject_strategy_fingerprint'], 'strategy_freeze_record', ARRAY['freeze_record_fingerprint','preparation_command_id','strategy_fingerprint'], false),
+    ('market_reference_seal', ARRAY['semantic_store_id'], 'research_deployment_semantic_store_binding', ARRAY['semantic_store_id'], false),
+    ('market_reference_seal', ARRAY['integration_id','integration_revision'], 'integration_revision', ARRAY['integration_id','revision_fingerprint'], false),
     ('market_acquisition_source_origin', ARRAY['acquisition_id'], 'market_acquisition_intent', ARRAY['acquisition_id'], false),
     ('market_acquisition_source_origin', ARRAY['integration_id','integration_revision'], 'integration_revision', ARRAY['integration_id','revision_fingerprint'], false),
     ('backtest_deployment_issuer', ARRAY['semantic_store_id'], 'research_deployment_semantic_store_binding', ARRAY['semantic_store_id'], false),
@@ -169,6 +176,7 @@ triggers(table_name, trigger_name, function_name, trigger_type, deferred, define
     ('qualification_command_admission', 'manual_decision_required', 'manual_backtest_content_guard', 23, false, false, ''),
     ('qualification_command_admission', 'manual_decision_retain', 'private_asset_revision_immutable', 42, false, false, ''),
     ('qualification_command_admission', 'manual_qualification_source_history', 'manual_qualification_source_capture', 5, false, false, ''),
+    ('market_reference_seal', 'market_reference_seal_immutable', 'private_asset_revision_immutable', 58, false, false, ''),
     ('market_acquisition_source_origin', 'market_acquisition_source_origin_immutable', 'private_asset_revision_immutable', 58, false, false, ''),
     ('backtest_deployment_issuer', 'backtest_deployment_registration_guard', 'backtest_deployment_registration_guard', 23, false, false, ''),
     ('backtest_deployment_issuer', 'backtest_deployment_registration_retain', 'private_asset_revision_immutable', 42, false, false, ''),
@@ -290,6 +298,25 @@ AND NOT EXISTS (
                 SELECT 1 FROM pg_trigger f WHERE f.tgconstraint = c.oid AND f.tgenabled NOT IN ('O','A')
             )
     )
+)
+AND EXISTS (
+    SELECT 1 FROM tables t JOIN pg_constraint c ON c.conrelid=t.oid
+    WHERE t.name='backtest_release_issuance' AND c.conname='backtest_release_issuance_profile_check'
+        AND c.contype='c' AND c.convalidated AND c.conenforced AND c.conislocal
+        AND replace(replace(pg_get_expr(c.conbin,t.oid,true),'::text',''),' ','') COLLATE "C"
+            = 'profile=ANY(ARRAY[''BTC_SPOT_NEXT_OPEN_BACKTEST_V1'',''BTC_SPOT_MINUTE_BACKTEST_V1'',''BTC_USDM_MINUTE_BACKTEST_V1''])'
+)
+AND EXISTS (
+    -- 签发者只能通过原安全屏障读取候选，底层成交柱证据保持独立。
+    SELECT 1 FROM pg_class outer_view JOIN pg_rewrite rewrite ON rewrite.ev_class=outer_view.oid
+    JOIN pg_depend d ON d.classid='pg_rewrite'::regclass AND d.objid=rewrite.oid AND d.refclassid='pg_class'::regclass
+    JOIN pg_class bar_view ON bar_view.oid=d.refobjid
+    WHERE outer_view.oid=to_regclass('public.backtest_source_grant_candidate')
+        AND bar_view.oid=to_regclass('public.backtest_bar_grant_candidate')
+        AND outer_view.relkind='v' AND bar_view.relkind='v'
+        AND outer_view.reloptions @> ARRAY['security_barrier=true']
+        AND bar_view.reloptions @> ARRAY['security_barrier=true']
+        AND rewrite.rulename='_RETURN' AND rewrite.ev_enabled IN ('O','A')
 )
 AND NOT EXISTS (
     -- The non-manual branch of manual_backtest_binding excludes (4,3).

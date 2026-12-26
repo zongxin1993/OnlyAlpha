@@ -412,6 +412,45 @@ fn observe_spot_case(
                     .account_snapshot()
                     .unwrap(),
             );
+            // 该夹具中 ACK 晚于首柱估值，不得把已收到的 ACK 回填到原决策。
+            let previous = OnlyTimestamp::from_datetime(*bars[0].ts_init());
+            let next = OnlyTimestamp::from_datetime(*bars[1].ts_init());
+            let symbol = bars[0].instrument_id();
+            assert!(
+                matches!(task.execution().owner().instrument_open_orders(&previous, symbol),
+                Err(err) if err.0 == "TRADING_PORTFOLIO_BOOK_FUTURE_FACT")
+            );
+            assert!(
+                task.execution()
+                    .owner()
+                    .instrument_open_orders(&next, symbol)
+                    .is_err()
+            );
+            assert!(matches!(
+                task.run(|_, outcome| {
+                    if let EventOutcome::Market(bar) = outcome {
+                        assert_eq!(bar.timestamp(), &next);
+                        return Err(error("observe next spot valuation"));
+                    }
+                    Ok(())
+                }),
+                Err(TradingRunError::Consumption {error, ..}) if error.0 == "observe next spot valuation"
+            ));
+            let open = task
+                .execution()
+                .owner()
+                .instrument_open_orders(&next, symbol)
+                .unwrap();
+            assert_eq!(open.len(), case.admitted);
+            for order in open {
+                assert_eq!(&order.instrument, symbol);
+                assert_eq!(
+                    order.status,
+                    onlyalpha_strategy::callback::OpenOrderStatus::Known(
+                        onlyalpha_domain::enums::OnlyOrderStatus::Accepted
+                    )
+                );
+            }
         }
     }
     let run = task.run(observe);

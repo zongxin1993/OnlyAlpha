@@ -144,12 +144,12 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             research_member::CONTRACT,
             "按固定发布读取 research_report、statistics、calculation_values 或 causal_evidence。",
         ),
-        (prepare_backtest::CONTRACT, "为 Binance 现货回测创建准备。"),
-        (advance_backtest::CONTRACT, "推进已有现货回测准备。"),
-        (read_preparation::CONTRACT, "按原意图读取现货回测准备。"),
+        (prepare_backtest::CONTRACT, "为 Binance 现货或线性永续回测创建准备。"),
+        (advance_backtest::CONTRACT, "推进已有回测准备。"),
+        (read_preparation::CONTRACT, "按原意图读取回测准备。"),
         (
             admit_backtest::CONTRACT,
-            "确认固定准备并提交现货回测。失联后先用 backtest_receipt 查原命令。",
+            "确认固定准备并提交回测。失联后先用 backtest_receipt 查原命令。",
         ),
         (
             backtest_receipt::CONTRACT,

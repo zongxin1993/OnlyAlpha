@@ -38,6 +38,7 @@ pub(in crate::storage::postgres) async fn lock(
     if cancelling {
         return Ok(Locked::CancelRequested);
     }
+    locked.require_execution_grants(authority).await?;
     let tx = authority.sql();
     let hold = locked.hold(tx, proof).await?;
     if identity(claim).eligibility(tx).await?.1 == renewal::Eligibility::Lost {

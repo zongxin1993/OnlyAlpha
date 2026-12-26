@@ -399,6 +399,7 @@ impl Batch {
             Err(
                 error @ (attempt::Error::Unresolved
                 | attempt::Error::Missing
+                | attempt::Error::Denied
                 | attempt::Error::Mismatch),
             ) => {
                 if crate::runtime_generation::diagnostic::ENABLED {
@@ -409,6 +410,7 @@ impl Batch {
                     match error {
                         attempt::Error::Unresolved => "UNRESOLVED",
                         attempt::Error::Missing => "MISSING_EVIDENCE",
+                        attempt::Error::Denied => "DENIED",
                         _ => "MISMATCH",
                     },
                 );
@@ -1169,6 +1171,20 @@ async fn prepare(
             &candidate.original_binding,
         )
         .map_err(AdmissionError::from)?;
+    if candidate.kind == RunCommandKind::Backtest {
+        let profile = candidate
+            .backtest_profile
+            .as_deref()
+            .ok_or(AdmissionError::Corrupt)?;
+        proof
+            .require_backtest_execution(profile)
+            .map_err(AdmissionError::from)?;
+        if let Some((job, _)) = &input
+            && job.input["release"]["profile"] != profile
+        {
+            return Err(AdmissionError::Corrupt.into());
+        }
+    }
     Ok(Pending {
         candidate,
         input,
@@ -1371,6 +1387,8 @@ mod tests {
         let command_id = CommandId::parse("7a0178eb-ebfa-4fc1-93f0-09af2d0d1200").unwrap();
         let mut queued = Deferred {
             locator: Candidate {
+                backtest_profile: None,
+                minute_source: None,
                 run_id: run_id.clone(),
                 command_id: command_id.clone(),
                 kind: RunCommandKind::Research,

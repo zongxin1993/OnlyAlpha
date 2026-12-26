@@ -72,4 +72,18 @@ Spot 正式 Bar 流在单一操作中串行读取行情、确认原件并交付 
 
 GLOBAL Spot 安装可以另选 [冻结执行组件](frozen-component/README.md)和[独立核验组件](frozen-verifier/README.md)，分别实现 `frozen-source-v1` 与 `frozen-source-verifier-v1`。两个独立组件按受保护配置中的 `day_start_ms`、`member_sha256` 和 `objects`（archive、checksum、exchange_info 三个物理 SHA-256）重开官方日档，按分钟窗口返回原归档身份、时间、规范 Bar 与事实 ID。`environment` 为 GLOBAL，`schema_version` 为 1，`timeout_ns` 为正整数。执行、核验分别由 frozen-component、frozen-verifier 包构建。[归档输入](src/frozen.rs) · [WIT](../../contracts/wasm/v3/frozen-source.wit)
 
+### USD-M 合约日档
+
+同一对组件可独立安装为 GLOBAL 的 `binance.usdm.contract.archive`。配置固定 `schema_version=3`、`environment=GLOBAL`、正整数 `timeout_ns`、UTC 零点 `day_start_ms`、[官方合约归档](src/usdm_archive.rs)的 `zip_uri`、`member_sha256` 及 `objects` 中的 `archive`、`checksum`、`instrument` 三份原件摘要。标的原件是受权的线性永续模型，采集请求限定为 BTCUSDT-PERP.BINANCE 的一个完整 UTC 日。独立核验器复核 1,440 根成交柱，毫秒闭区间结束时间转为下一分钟边界。MARK、INDEX 和资金费各有独立角色，均不得用作成交柱。受保护安装须独立绑定角色和原件摘要，不能凭相同文件名授权。[整日双组件测试](tests/wasm_artifacts.rs)
+
+### USD-M 冻结参考行
+
+为上述两个组件包单独启用 `--features references`，在独立目标目录生成零导入的参考行执行和核验工件。组件专项将这两个 core 文件放在 `ONLYALPHA_WASM_CORE_DIR` 下的 `references/`，默认成交柱工件仍在原目录。[实装双组件测试](tests/support/wasm_frozen_references.rs)
+
+[`frozen_reference::Reader`](src/frozen_reference.rs) 按 `schema_version=4` 的独立配置读取同一标的整日原件。共同字段为 `environment=GLOBAL`、正整数 `timeout_ns`、`day_start_ms`、`kind`、`data_version` 和原件 SHA-256 表 `objects`。MARK、INDEX 各绑定对应官方 `zip_uri`、`member_sha256` 及 archive、checksum、instrument 三件摘要。按闭合时刻交付原 CSV 行、摘要及可见事实。授权方须独立核实价种与三个摘要的对应关系。
+
+FUNDING 另绑定 `rule_version` 和按零点、8 点、16 点顺序显式给出的 `exact_ms`。原件为 instrument、www-funding-rate、funding-paged-1 至 3、funding-after-right、funding-exact-slot 和 receipts。后者按六个响应角色分别存放未经改写的 `receipt`、`headers` UTF-8 字符串。验证原查询、回执、两侧相邻记录、连续分页、空尾段和最后一槽精确查询后，按受控时钟仅交付日内三行，每行从同一原始响应对象生成结算 MARK 与资金费。归档采集时间不参与模拟时钟。
+
+### Spot 在线与归档装配
+
 受保护安装可通过 `descriptor.history` 绑定同一修订的在线 History 和官方日档。装配方用 `global_spot_history_deployment` 生成类型化的声明、配置、调用预算、精确路由与 profile。安装分别记录在线执行、lookup 核验和 reference 核验工件的摘要。History 通过在线组件先查询标的，再查询指定分钟窗口。重放原件保留原编码查询、主机、路径、响应状态、接收时间和响应正文。HTTP 原件核验使用 `schema_version=2`、`GLOBAL`、正的 `timeout_ns` 以及 `objects.exchange_info`、`objects.klines` 两个摘要，核对 `BINANCE_SPOT_REST_KLINES_MS@1` 毫秒时间网格与逐根事实身份。日档继续使用原微秒版本。该配置支持一页已捕获的 BTCUSDT 分钟响应。[配置与路由](src/component_installation/public_history.rs) · [原件核验](src/frozen.rs)

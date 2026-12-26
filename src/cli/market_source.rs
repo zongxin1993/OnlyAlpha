@@ -10,7 +10,7 @@ pub(super) fn run(args: Vec<OsString>) -> ExitCode {
     let op = match args.as_slice() {
         [arg] if arg == "--help" => {
             println!(
-                "OnlyAlpha market-source <register | publish | observe | disable | query-history | observe-history | import | observe-import | list | read>（标准输入为 JSON 请求）"
+                "OnlyAlpha market-source <register | publish | observe | disable | query-history | observe-history | import | observe-import | seal-references | read-references | list | read>（标准输入为 JSON 请求）"
             );
             return ExitCode::SUCCESS;
         }
@@ -23,6 +23,8 @@ pub(super) fn run(args: Vec<OsString>) -> ExitCode {
             Some("disable") => "disable_data_source",
             Some("import") => "import_frozen_bars",
             Some("observe-import") => "observe_frozen_acquisition",
+            Some("seal-references") => "seal_references",
+            Some("read-references") => "read_references",
             Some("list") => "list_recorded_revisions",
             Some("read") => "read_recorded_bars",
             _ => return ExitCode::from(2),

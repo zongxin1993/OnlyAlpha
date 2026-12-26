@@ -73,7 +73,7 @@ impl FrozenInstallation {
         Ok(())
     }
 
-    pub(super) fn artifact(&self, role: &str, filename: &str) -> Result<(Vec<u8>, &str)> {
+    pub(crate) fn artifact(&self, role: &str, filename: &str) -> Result<(Vec<u8>, &str)> {
         let pin = self.policy["descriptor"]["artifacts"][role]
             .as_str()
             .ok_or(Error::Corrupt)?;
@@ -174,6 +174,10 @@ impl FrozenInstallation {
 
     pub(crate) fn original_objects(&self, config: &Value) -> Result<Vec<FrozenObject>> {
         self.allowed(config)?;
+        self.reopen(config)
+    }
+
+    fn reopen(&self, config: &Value) -> Result<Vec<FrozenObject>> {
         let retained = self.capture_directory("originals", false)?;
         let mut remaining = 8 * 1024 * 1024;
         let manifest = config["objects"]
@@ -200,6 +204,27 @@ impl FrozenInstallation {
 
     pub(crate) fn objects(&self, config: &Value, paths: &Value) -> Result<Vec<FrozenObject>> {
         self.allowed(config)?;
+        self.capture(config, paths)
+    }
+
+    /// Reference roles are separate from the BAR configuration allow-list.
+    /// Resolve the role under the original descriptor before touching any files.
+    pub(crate) fn reference_objects(
+        &self,
+        role: &str,
+        paths: Option<&Value>,
+    ) -> Result<Vec<FrozenObject>> {
+        let config = &self.policy["descriptor"]["references"]["configurations"][role];
+        if !matches!(role, "MARK" | "INDEX" | "FUNDING") || config["kind"] != role {
+            return Err(Error::Denied);
+        }
+        match paths {
+            Some(paths) => self.capture(config, paths),
+            None => self.reopen(config),
+        }
+    }
+
+    fn capture(&self, config: &Value, paths: &Value) -> Result<Vec<FrozenObject>> {
         let manifest = config["objects"]
             .as_object()
             .filter(|m| !m.is_empty() && m.len() <= 8)
