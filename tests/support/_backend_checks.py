@@ -1873,7 +1873,7 @@ def scenario_plan(name):
 
 def expected_receipts(name):
     if name == HTTP_PUBLICATION:
-        return ("RESEARCH",) * 2 + ("BACKTEST",) * 3 + ("RESEARCH", "BACKTEST") * 2
+        return ("RESEARCH",) * 2 + ("BACKTEST",) * 5 + ("RESEARCH", "BACKTEST") * 2
     if name in SINGLE_CASE_RECEIPTS:
         return SINGLE_CASE_RECEIPTS[name]
     scenarios = scenario_plan(name)
@@ -2456,7 +2456,7 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
                     r"panicked at (tests/(?:support/storage/[a-zA-Z0-9_/]+|"
                     r"(?:support/storage/(?:control/\.\./)?\.\./\.\./)?"
                     r"(?:api/\.\./)?(?:(?:issue|release|api|mcp)/test_[a-z0-9_]+|"
-                    r"(?:mcp/\.\./)?support/mcp))\.rs):([0-9]+):([0-9]+):", stdout):
+                    r"api/(?:minute_economics|research_binding)|(?:mcp/\.\./)?support/mcp))\.rs):([0-9]+):([0-9]+):", stdout):
                 # include! 可保留挂载文件到用例的相对路径，只披露已核实的源码位置。
                 path = ROOT / os.path.normpath(filename)
                 if path.is_file() and path.resolve() == path and (ROOT / filename).resolve() == path:
