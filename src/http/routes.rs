@@ -49,7 +49,7 @@ pub(super) async fn authenticate(
     Ok(next.run(req).await)
 }
 
-async fn raw(request: Request, limit: usize) -> Result<Bytes, Fault> {
+pub(super) async fn raw(request: Request, limit: usize) -> Result<Bytes, Fault> {
     tokio::time::timeout(
         Duration::from_secs(5),
         axum::body::to_bytes(request.into_body(), limit),
@@ -64,13 +64,7 @@ async fn raw(request: Request, limit: usize) -> Result<Bytes, Fault> {
         }
     })
 }
-async fn command<T: Input>(
-    transport: Transport,
-    grant: Access,
-    req: Request,
-    op: &'static str,
-) -> Reply {
-    grant.check(op)?;
+pub(super) fn media(req: &Request) -> Result<(), Fault> {
     let mut types = req.headers().get_all(header::CONTENT_TYPE).iter();
     let media = types
         .next()
@@ -87,18 +81,31 @@ async fn command<T: Input>(
     {
         return Err(Fault::MEDIA);
     }
+    Ok(())
+}
+pub(super) fn input<T: Input>(v: &Value) -> Result<Value, Fault> {
+    if v.get("market")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v != "BINANCE_SPOT")
+    {
+        return Err(Fault::UNSUPPORTED);
+    }
+    decode::<T>(v)?.record()
+}
+async fn command<T: Input>(
+    transport: Transport,
+    grant: Access,
+    req: Request,
+    op: &'static str,
+) -> Reply {
+    grant.check(op)?;
+    media(&req)?;
     let _permit = transport.read_slot()?;
     let bytes = raw(req, MAX_INPUT).await?;
     let record = tokio::task::spawn_blocking(move || {
         let _permit = _permit;
         let v = parse_record(&bytes, MAX_INPUT).map_err(|_| Fault::INVALID)?;
-        if v.get("market")
-            .and_then(Value::as_str)
-            .is_some_and(|v| v != "BINANCE_SPOT")
-        {
-            return Err(Fault::UNSUPPORTED);
-        }
-        decode::<T>(&v)?.record()
+        input::<T>(&v)
     })
     .await
     .map_err(|_| Fault::UNAVAILABLE)??;
@@ -116,6 +123,11 @@ async fn query(
     raw(req, 0).await?;
     drop(_permit);
     let Path(fields) = params.map_err(|_| Fault::INVALID)?;
+    transport
+        .invoke(grant, op, query_record(kind, fields)?)
+        .await
+}
+pub(super) fn query_record(kind: &str, fields: BTreeMap<String, String>) -> Result<Value, Fault> {
     let mut body = if kind.is_empty() {
         json!({})
     } else {
@@ -146,7 +158,7 @@ async fn query(
         };
         body[key] = Value::String(raw);
     }
-    transport.invoke(grant, op, body).await
+    Ok(body)
 }
 
 // 由 Utoipa 读取，运行时由 Fault 映射同一组错误。
@@ -187,6 +199,11 @@ enum Errors {
 
 macro_rules! post {
     ($name:ident,$path:literal,$input:ident,$output:ident,$op:literal) => {
+        pub(super) mod $name {
+            use super::*;
+            pub(in crate::http) const CONTRACT: mcp::Contract =
+                mcp::Contract::post(stringify!($name), $op, stringify!($input), input::<$input>);
+        }
         #[utoipa::path(post,path=$path,request_body=$input,
                             responses((status=200,body=$output),Errors),security(("bearer"=[])))]
         async fn $name(
@@ -194,16 +211,21 @@ macro_rules! post {
             Extension(a): Extension<Access>,
             r: Request,
         ) -> Reply {
-            command::<$input>(t, a, r, $op).await
+            command::<$input>(t, a, r, $name::CONTRACT.op).await
         }
     };
 }
 macro_rules! get {
     ($name:ident,$path:literal,$output:ident,$op:literal,$kind:literal,$($param:literal),+)=>{
+        pub(super) mod $name {
+            use super::*;
+            pub(in crate::http) const CONTRACT: mcp::Contract =
+                mcp::Contract::get(stringify!($name), $op, $kind, &[$($param),+]);
+        }
         #[utoipa::path(get,path=$path, params($(($param=String,Path)),+),
             responses((status=200,body=$output),Errors),security(("bearer"=[])))]
         async fn $name(State(t):State<Transport>,Extension(a):Extension<Access>,p:Params,r:Request)->Reply{
-            query(t,a,r,p,$kind,$op).await
+            query(t,a,r,p,$kind,$name::CONTRACT.op).await
         }
     }
 }

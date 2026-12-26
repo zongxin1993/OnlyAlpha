@@ -30,6 +30,27 @@
 
 `OnlyAlpha openapi` 不需数据库或凭据，向标准输出导出 [HTTP v1 契约](../contracts/http/openapi.json)。按 [ADR 0103](adr/0103-public-api-contract-governance.md) 在文件外计算指纹。
 
+## 本机 MCP
+
+在 `OnlyAlpha serve --http` 的授权数组中，仅为允许使用 MCP 的项增加 `"mcp": true`。缺省关闭。所有项均关闭时不挂载 `/mcp`。凭据继续拥有原有 HTTP 权限，MCP 的工具清单仅限下表。建议为 Agent 独立签发最小权限凭据，切勿把操作令牌交给只读客户端。
+
+使用就绪事件中的实际回环地址，按 [Streamable HTTP 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 连接。Codex 可在本机配置中指定以下内容，示例端口须替换。通过进程环境设置令牌，勿写入配置文件。
+
+```toml
+[mcp_servers.onlyalpha]
+url = "http://127.0.0.1:49152/mcp"
+bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
+```
+
+每个 POST 都要携带唯一的 Bearer 凭据，使用 JSON 正文并接受 JSON 和事件流。完成 `initialize` 握手后发送 `MCP-Protocol-Version: 2025-06-18`。宿主仅返回单次 JSON 答复或空通知确认，不签发会话 ID，不提供 GET 事件流。单个请求连同 JSON-RPC 外层最多 1 MiB。客户端以 `tools/list` 的实际结果为准。
+
+| 权限 | 研究工具 | Binance 现货回测工具 |
+| --- | --- | --- |
+| `observe` | `validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member` | `read_preparation`、`backtest_receipt`、`backtest_run`、`statistics` |
+| `operate` 另有 | `prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
+
+工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。会话过期的 404 只发生在分派前。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。
+
 ## 常驻宿主与批处理
 
 `OnlyAlpha serve` 是部署方使用的常驻入口，不接收命令行参数。部署方先准备获准的 Runtime Generation、匹配的实际映像、语义库根目录和[数据库配置](deployment.md)。通过进程环境提供已验证的 `ONLYALPHA_OPERATOR_SUBJECT_ID`，独占标准输入和标准输出两条管道。授权值只从受信进程环境读取，不能从请求正文或数据库配置文件指定。

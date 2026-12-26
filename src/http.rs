@@ -1,6 +1,7 @@
 //! 本机 HTTP v1。凭据只在部署边界解析，业务主体不能由报文指定。
 pub mod client;
 mod dto;
+mod mcp;
 mod routes;
 mod service;
 use crate::{admission::CommandId, memory::MemoryReservation};
