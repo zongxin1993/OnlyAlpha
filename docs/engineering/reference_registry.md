@@ -697,6 +697,16 @@ Not Authority for:
 | Freqtrade [#13508 维护者回复](https://github.com/freqtrade/freqtrade/issues/13508#issuecomment-5441819610)、[缓存说明](https://www.freqtrade.io/en/stable/backtesting/)和[前视检查](https://www.freqtrade.io/en/stable/lookahead-analysis/) | 入口文件不变时，导入模块变化可能沿用旧缓存。该 issue 按不计划修改关闭。文档另提示补齐行情后仍可能命中旧结果，并采用切片重跑检查前视。 | 保持入口名和标的不变，单独改变工件、参数、行情修订或规则。验证旧 Run 永远按原绑定重开。追加后缀检验因子和交易前缀，另设确实能触发决策的样本。T1、T8 |
 | Qlib [多预测期切分](https://github.com/microsoft/qlib/blob/8a165037314818e6d6b93dc165841e5582063a74/qlib/workflow/task/gen.py#L307-L352)及 arch [两类区块抽样](https://github.com/bashtage/arch/blob/81d53389966a161aecbd20082a061a70fd1b220a/arch/bootstrap/base.py#L2339-L2466) | Qlib 把标签依赖的未来跨度显式计入切分。arch 将随机块长的平稳自助法与固定块长的移动区块法分开实现。 | 按每个研究区间排除跨界标签。复用现有统计库的精度和诊断能力，逐项核对 ADR 0147 的算法，禁止替换方法、默认种子或默许越界。T7 |
 
+## MCP 传输与客户端恢复
+
+适用领域为 Agent 工具、调用授权和失联恢复。用于选取协议与故障用例。业务授权、命令身份和正式发布以[产品传输契约](../architecture/product-transport-contracts.md)为准。
+
+| 来源 | 设计与已知问题 | 工程约束与验证 |
+| --- | --- | --- |
+| [Codex 0.177.4 协议选择](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/rmcp-client/src/protocol_mode.rs#L26-L43)、[握手版传输](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)和[新版版本机制](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) | 默认客户端仍使用握手。新版逐请求能力发现改变了初始化方式。 | 锁定握手版本，核对实际协商、授权后工具清单和调用结果。拒绝混用逐请求版本和握手版。 |
+| rmcp [#733](https://github.com/modelcontextprotocol/rust-sdk/issues/733)、[恢复修复 #743](https://github.com/modelcontextprotocol/rust-sdk/pull/743)、[断开传播 #967](https://github.com/modelcontextprotocol/rust-sdk/pull/967) | 失效会话可能触发重新初始化与重发。断流可中止 SDK 等待。 | 使用无会话的单次 JSON 答复。业务拒绝用工具错误表达。核对断开前后原命令回执、同一尝试和固定发布。 |
+| [重复单值头 #1668](https://github.com/modelcontextprotocol/rust-sdk/pull/1668)、RustSec [Host 校验](https://rustsec.org/advisories/RUSTSEC-2026-0189.html)、[未知工具缓存](https://rustsec.org/advisories/RUSTSEC-2026-0461.html)和[客户端响应上限](https://rustsec.org/advisories/RUSTSEC-2026-0462.html) | 回环服务仍需验证来源。输入和输出都可能导致资源耗尽。 | 使用锁定的官方 SDK，按真实地址校验 Host。回归重复头、未知工具、超限与嵌套重复键。报告复用宿主预算，客户端保留有界读取。 |
+
 ## How to extend this registry
 
 Add a reference only when at least one concrete domain question is identified.

@@ -24,6 +24,7 @@ pub(super) struct Access {
     index: usize,
     subject: AuthenticatedSubject,
     writable: bool,
+    pub(super) mcp: bool,
 }
 impl Access {
     pub(super) fn check(&self, op: &str) -> Result<Operation, Fault> {
@@ -45,6 +46,8 @@ struct Credential {
     token_sha256: String,
     #[serde(default)]
     research_sources: Vec<String>,
+    #[serde(default)]
+    mcp: bool,
 }
 
 fn grants(raw: &str) -> Result<BTreeMap<String, Access>, Fault> {
@@ -76,6 +79,7 @@ fn grants(raw: &str) -> Result<BTreeMap<String, Access>, Fault> {
                 c.token_sha256,
                 Access {
                     index,
+                    mcp: c.mcp,
                     subject: subject.with_research_sources(pins),
                     writable: matches!(c.access, Scope::Operate),
                 },
@@ -201,8 +205,11 @@ impl Endpoint {
             calls: tx,
             input: Arc::new(Semaphore::new(8)),
         };
-        let router = routes::router()
-            .0
+        let (mut router, spec) = routes::router();
+        if transport.grants.values().any(|g| g.mcp) {
+            router = mcp::mount(router, transport.clone(), address, &spec)?;
+        }
+        let router = router
             .layer(axum::middleware::from_fn_with_state(
                 transport.clone(),
                 routes::authenticate,
@@ -459,5 +466,8 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
     payload(result, hold)
 }
 
+#[cfg(test)]
+#[path = "../../tests/mcp/test_mcp_transport.rs"]
+mod mcp_tests;
 #[cfg(test)]
 mod tests;
