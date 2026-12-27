@@ -159,6 +159,21 @@ impl PreparationError {
 
 type PreparedRows = Vec<(CommandId, std::result::Result<Pending, PreparationError>)>;
 
+// 只有已完成准备的候选能进入下一步认领。可隔离的错误按 Run 报告，
+// 存储暂不可用或结果未知则中止这一批。
+fn enqueue_prepared(
+    queue: &mut VecDeque<Pending>,
+    row: std::result::Result<Pending, PreparationError>,
+) -> Result<Option<&'static str>> {
+    match row {
+        Ok(job) => {
+            queue.push_back(job);
+            Ok(None)
+        }
+        Err(error) => error.skip_reason().map(Some),
+    }
+}
+
 struct Deferred {
     locator: Candidate,
     finish_only: bool,
@@ -858,9 +873,8 @@ impl Batch {
 
     fn accept_page(&mut self, rows: PreparedRows) -> Result<()> {
         for (id, pending) in rows {
-            match pending {
-                Ok(job) => self.queue.push_back(job),
-                Err(error) => self.skip(&id, error.skip_reason()?),
+            if let Some(reason) = enqueue_prepared(&mut self.queue, pending)? {
+                self.skip(&id, reason);
             }
         }
         Ok(())
@@ -1356,28 +1370,35 @@ mod tests {
     #[test]
     fn reopening_inputs_preserves_budget_corruption_and_unknown_outcomes() {
         use crate::research_dataset::DatasetError;
-        let reopen =
-            |error: DatasetError| PreparationError::from(AdmissionError::from(error)).skip_reason();
+        let mut queue = VecDeque::new();
+        let mut reopen = |error: DatasetError| {
+            let failure = PreparationError::from(AdmissionError::from(error));
+            let outcome = enqueue_prepared(&mut queue, Err(failure));
+            assert!(queue.is_empty(), "准备失败不得进入认领队列");
+            outcome
+        };
         for (error, reason) in [
             (DatasetError::BudgetExceeded, "INPUT_BUDGET"),
             (DatasetError::Corrupt, "CORRUPT"),
             (DatasetError::Missing, "MISSING_EVIDENCE"),
             (DatasetError::SourceMismatch, "MISMATCH"),
         ] {
-            let failure = AdmissionError::from(error);
             let expected = if crate::runtime_generation::diagnostic::ENABLED {
-                Err(failure.to_string())
+                Err(AdmissionError::from(error.clone()).to_string())
             } else {
-                Ok(reason)
+                Ok(Some(reason))
             };
-            assert_eq!(PreparationError::from(failure).skip_reason(), expected);
+            assert_eq!(reopen(error), expected);
         }
-        assert!(reopen(DatasetError::Unavailable).is_err());
-        assert!(
+        assert_eq!(
+            reopen(DatasetError::Unavailable),
+            Err(AdmissionError::Unavailable.to_string())
+        );
+        assert_eq!(
             reopen(DatasetError::OutcomeUnknown {
                 materialization_id: "original".into()
-            })
-            .is_err()
+            }),
+            Err(AdmissionError::OutcomeUnknown.to_string())
         );
     }
 

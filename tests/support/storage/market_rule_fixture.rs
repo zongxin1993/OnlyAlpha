@@ -395,12 +395,12 @@ pub(super) async fn assert_original_rule_recovery(
     );
     substituted.close().await;
     fs::rename(retained_snapshot, &primary).unwrap();
-    let (client, connection) = super::isolated_config()
+    let (mut client, connection) = super::isolated_config()
         .connect(tokio_postgres::NoTls)
         .await
         .unwrap();
     let driver = tokio::spawn(connection);
-    let before = authority_counts(&client).await;
+    let before = authority_counts(&mut client).await;
     let mut unissued = super::runtime_generation::deployment(
         binary,
         &[
@@ -425,7 +425,7 @@ pub(super) async fn assert_original_rule_recovery(
         unissued[key] = b_release[key].clone();
     }
     assert_resealed_foreign_release_denied(binary, actor, &copy.0, a_release, unissued);
-    assert_eq!(authority_counts(&client).await, before);
+    assert_eq!(authority_counts(&mut client).await, before);
     drop(client);
     driver.await.unwrap().unwrap();
     let config = |release: &Value| {
@@ -519,8 +519,15 @@ pub(super) async fn assert_original_rule_recovery(
     independent.close().await;
 }
 
-async fn authority_counts(client: &tokio_postgres::Client) -> Vec<i64> {
-    client
+async fn authority_counts(client: &mut tokio_postgres::Client) -> Vec<i64> {
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .unwrap();
+    let mut counts: Vec<i64> = tx
         .query_one(
             "SELECT ARRAY[(SELECT count(*) FROM public.backtest_release_issuance),
                       (SELECT count(*) FROM public.research_preparation),
@@ -532,7 +539,24 @@ async fn authority_counts(client: &tokio_postgres::Client) -> Vec<i64> {
         )
         .await
         .unwrap()
-        .get(0)
+        .get(0);
+    // 节点登录不继承发布读取权。在同一只读快照中按原授权切换角色。
+    tx.batch_execute("SET LOCAL ROLE onlyalpha_job_reader")
+        .await
+        .unwrap();
+    let published: Vec<i64> = tx
+        .query_one(
+            "SELECT ARRAY[(SELECT count(*) FROM public.job_frozen_binding),
+                      (SELECT count(*) FROM public.job_result_member),
+                      (SELECT count(*) FROM public.job_publication)]",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    tx.rollback().await.unwrap();
+    counts.extend(published);
+    counts
 }
 
 fn observe_release(binary: &Path, actor: &str, root: &Path, fingerprint: &str) -> Output {
@@ -580,10 +604,37 @@ fn assert_resealed_denied(
     assert_eq!(output.stderr.trim_ascii_end(), expected.as_bytes());
 }
 
-/// B 已安装且签发下一开盘清单。两份分钟清单使用 B 自己的探针及安装凭证，
-/// 只写入隔离副本，必须在核验实际 PostgreSQL 签发记录时被拒绝。
-pub(super) async fn assert_unissued_minute_releases(
-    client: &tokio_postgres::Client,
+/// 保留原市场声明、执行契约和映像身份，换入另一市场成套的规则、模型及模拟参数。
+/// 连同清单内的探针摘要一起重算，真实安装记录中的探针仍由原 Generation 持有。
+fn crossed_minute_release(original: &Value, other: &Value) -> Value {
+    let mut candidate = original.clone();
+    for (field, pin) in [
+        ("market_rule", "rule_binding_sha256"),
+        ("execution_market", "execution_market_sha256"),
+        ("model", "model_sha256"),
+        ("simulation", "simulation_sha256"),
+    ] {
+        candidate[field] = other[field].clone();
+        let hash = digest(&candidate[field]);
+        if field != "market_rule" {
+            assert_eq!(other[pin], hash);
+            candidate[pin] = json!(hash);
+        }
+        if field != "simulation" {
+            assert_eq!(other["probe"][pin], hash);
+            candidate["probe"][pin] = json!(hash);
+        }
+    }
+    assert_ne!(candidate["model"]["market"], candidate["market"]);
+    assert_ne!(candidate["market_rule"]["market"], candidate["market"]);
+    candidate
+}
+
+/// A 已签发两个市场，跨市场替换必须在查签发记录前被拒绝。B 只签发了下一开盘，
+/// 用 B 的真实安装凭证和同市场探针重封后应在核对 PostgreSQL 签发记录时被拒绝。
+pub(super) async fn assert_minute_release_boundaries(
+    client: &mut tokio_postgres::Client,
+    slot: &str,
     binary: &Path,
     actor: &str,
     installed: &Value,
@@ -592,47 +643,88 @@ pub(super) async fn assert_unissued_minute_releases(
     let original = PathBuf::from(env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT").unwrap());
     let copy = copy_runtime(&original);
     let before = authority_counts(client).await;
+    let privileges = client
+        .query_one(
+            "SELECT has_table_privilege('public.backtest_release_issuance','INSERT')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!privileges.get::<_, bool>(0), "需要低权限业务连接");
     let issued = |key: &str| {
         let pin = fixture[key].as_str().unwrap();
         let output = observe_release(binary, actor, &copy.0, pin);
         assert!(output.status.success(), "{key} 的已签发清单不可读");
         let record = parse_record(output.stdout.trim_ascii_end(), 1 << 20).unwrap();
         assert_eq!(record["release_manifest_fingerprint"], pin);
+        check_self_digest(&record, "release_manifest_fingerprint");
         record
     };
-    let b = issued("release_generation_b");
-    assert_eq!(b["profile"], "BTC_SPOT_NEXT_OPEN_BACKTEST_V1");
     let generation = installed["runtime_generation_fingerprint"]
         .as_str()
         .unwrap();
+    let probe = |release: &Value| {
+        let row = installed["tested_core"]["probe"]["executions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["capability"]["contract"] == release["execution_contract"])
+            .unwrap();
+        assert_eq!(row["evidence"]["profile"], release["profile"]);
+        assert_eq!(row["evidence"]["market"], release["market"]);
+        &row["evidence"]
+    };
+    let spot = issued("release_minute_spot");
+    let usdm = issued("release_minute_usdm");
+    assert_eq!(spot["profile"], "BTC_SPOT_MINUTE_BACKTEST_V1");
+    assert_eq!(spot["market"], "BINANCE_SPOT");
+    assert_eq!(usdm["profile"], "BTC_USDM_MINUTE_BACKTEST_V1");
+    assert_eq!(usdm["market"], "BINANCE_USDM");
+    if slot == "A" {
+        for release in [&spot, &usdm] {
+            assert_eq!(release["schema_version"], 4);
+            assert_eq!(release["contract"], "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V4");
+            assert_eq!(release["runtime_generation_fingerprint"], generation);
+            assert_eq!(
+                release["artifact_sha256"],
+                installed["loaded_image"]["artifact_sha256"]
+            );
+            assert_eq!(&release["probe"], probe(release));
+            assert_eq!(release["model"]["market"], release["market"]);
+            assert_eq!(release["market_rule"]["market"], release["market"]);
+        }
+        for (original, other) in [(&spot, &usdm), (&usdm, &spot)] {
+            assert_resealed_denied(
+                binary,
+                actor,
+                &copy.0,
+                crossed_minute_release(original, other),
+                "BACKTEST_MARKET_RULE_INSTALLATION_INVALID",
+            );
+            assert_eq!(authority_counts(client).await, before);
+        }
+        return;
+    }
+    assert_eq!(slot, "B");
+    let b = issued("release_generation_b");
+    assert_eq!(b["profile"], "BTC_SPOT_NEXT_OPEN_BACKTEST_V1");
     assert_eq!(b["runtime_generation_fingerprint"], generation);
     assert_eq!(
         b["artifact_sha256"],
         installed["loaded_image"]["artifact_sha256"]
     );
-    let probes = installed["tested_core"]["probe"]["executions"]
-        .as_array()
-        .unwrap();
-    for (key, profile) in [
-        ("release_minute_spot", "BTC_SPOT_MINUTE_BACKTEST_V1"),
-        ("release_minute_usdm", "BTC_USDM_MINUTE_BACKTEST_V1"),
-    ] {
-        let mut candidate = issued(key);
-        assert_eq!(candidate["profile"], profile);
+    for mut candidate in [spot, usdm] {
+        let profile = candidate["profile"].as_str().unwrap();
         assert_ne!(candidate["runtime_generation_fingerprint"], generation);
         let row = client
             .query_one(
-                "SELECT NOT has_table_privilege('public.backtest_release_issuance','INSERT')
-                AND NOT EXISTS (SELECT FROM public.backtest_release_issuance
+                "SELECT NOT EXISTS (SELECT FROM public.backtest_release_issuance
                                 WHERE generation_fingerprint=$1 AND profile=$2)",
                 &[&generation, &profile],
             )
             .await
             .unwrap();
-        assert!(
-            row.get::<_, bool>(0),
-            "需要低权限业务连接和未签发的 B 分钟清单"
-        );
+        assert!(row.get::<_, bool>(0), "需要未签发的 B 分钟清单");
         for field in [
             "artifact_manifest_fingerprint",
             "artifact_sha256",
@@ -645,12 +737,7 @@ pub(super) async fn assert_unissued_minute_releases(
         ] {
             candidate[field] = b[field].clone();
         }
-        let probe = probes
-            .iter()
-            .find(|p| p["capability"]["contract"] == candidate["execution_contract"])
-            .unwrap();
-        assert_eq!(probe["evidence"]["profile"], profile);
-        candidate["probe"] = probe["evidence"].clone();
+        candidate["probe"] = probe(&candidate).clone();
         assert_resealed_denied(
             binary,
             actor,

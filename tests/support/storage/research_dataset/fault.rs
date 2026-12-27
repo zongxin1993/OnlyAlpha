@@ -195,6 +195,118 @@ impl Drop for CopyRoot {
     }
 }
 
+// 与现有 Research operator 和 Worker 实库用例一起编译。
+#[cfg(target_os = "linux")]
+pub(crate) mod frozen {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum InputFault {
+        Budget,
+        Missing,
+        Corrupt,
+        Conflict,
+        Busy,
+    }
+
+    // 故障、受理错误码、Worker 跳过原因。存储忙导致该批停止，不得报单项跳过。
+    pub(crate) const INPUT_FAILURES: [(InputFault, &str, Option<&str>); 5] = [
+        (
+            InputFault::Budget,
+            "RESEARCH_INPUT_BINDING_BUDGET_EXCEEDED",
+            Some("INPUT_BUDGET"),
+        ),
+        (
+            InputFault::Missing,
+            "MISSING_EVIDENCE",
+            Some("MISSING_EVIDENCE"),
+        ),
+        (InputFault::Corrupt, "CORRUPT", Some("CORRUPT")),
+        (InputFault::Conflict, "CONFLICT", Some("MISMATCH")),
+        (InputFault::Busy, "UNAVAILABLE", None),
+    ];
+
+    /// 受理和 Worker 都用同一份已冻结的输入。只改变副本中的指定原件或锁，
+    /// 不改来源、准备、授权和数据库内的原始作业。
+    pub(crate) struct InputCopy {
+        pub(crate) root: PathBuf,
+        lineage: PathBuf,
+        original: PathBuf,
+        lock: Option<fs::File>,
+    }
+
+    impl InputCopy {
+        pub(crate) fn new(materialization: &str) -> Self {
+            let digest = materialization
+                .strip_prefix("dataset-materialization:")
+                .unwrap();
+            assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+            let source = PathBuf::from(env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT").unwrap());
+            let root = env::temp_dir().canonicalize().unwrap().join(format!(
+                "onlyalpha-inputs-{}",
+                crate::unique_command().as_str()
+            ));
+            let path = Path::new("research/datasets/materializations/sha256")
+                .join(&digest[..2])
+                .join(format!("{digest}.json"));
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let copy = Self {
+                lineage: root.join(&path),
+                original: source.join(path),
+                root,
+                lock: None,
+            };
+            for path in ["runtime", "research/datasets"] {
+                copy_tree(&source.join(path), &copy.root.join(path));
+            }
+            assert!(copy.lineage.is_file());
+            copy
+        }
+
+        pub(crate) fn inject(&mut self, fault: InputFault) {
+            self.lock = None;
+            fs::copy(&self.original, &self.lineage).unwrap();
+            match fault {
+                InputFault::Budget => {
+                    // Dataset 读取上限为 128 MiB。只改变文件长度，读取前必须拒绝。
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&self.lineage)
+                        .unwrap()
+                        .set_len(128 * 1024 * 1024 + 1)
+                        .unwrap();
+                }
+                InputFault::Missing => fs::remove_file(&self.lineage).unwrap(),
+                InputFault::Corrupt => fs::write(&self.lineage, b"{").unwrap(),
+                InputFault::Conflict => {
+                    let mut record =
+                        parse_record(&fs::read(&self.lineage).unwrap(), LIMIT).unwrap();
+                    let wrong = format!("dataset-materialization:{}", "0".repeat(64));
+                    assert_ne!(record["materialization_id"], wrong);
+                    record["materialization_id"] = wrong.into();
+                    fs::write(&self.lineage, encode_record(&record, LIMIT).unwrap()).unwrap();
+                }
+                InputFault::Busy => {
+                    let lock = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(self.root.join("research/datasets/.dataset.lock"))
+                        .unwrap();
+                    lock.try_lock().unwrap();
+                    self.lock = Some(lock);
+                }
+            }
+        }
+    }
+
+    impl Drop for InputCopy {
+        fn drop(&mut self) {
+            self.lock = None;
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
 pub(crate) fn copy_tree(source: &Path, destination: &Path) {
     let kind = source.symlink_metadata().unwrap().file_type();
     if kind.is_dir() {

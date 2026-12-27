@@ -5124,7 +5124,7 @@ def verify_spot_graph(raw, packages):
     } <= {n for n, _ in seen}):
         raise ValueError("未覆盖 spot_day 必需依赖")
     # 固定工具链、目标和路径的 tree 原文。包集合相同也可能漏报某条边或截断末行。
-    if hashlib.sha256(raw).hexdigest() != "8caf8b4dca59d922711a47e892e52847d8f78e43876d137013c52abccddc579a":
+    if hashlib.sha256(raw).hexdigest() != "aa530519ef55ed5c685c0c58643f94c934eec7f5e8ed63502e42628515f4c9e8":
         raise ValueError("回测依赖树与已核对的 Linux 离线原文不一致")
     print("回测依赖图", len(seen), "个包，外部包", sum(not packages[k].startswith("/") for k in seen),
           "个，未命中本地归档的锁定版本", sum(v is False for v in packages.values()), file=sys.stderr, flush=True)
