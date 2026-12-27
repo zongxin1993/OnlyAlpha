@@ -14,7 +14,7 @@ default = ["schema"]
 schema = ["dep:jsonschema"]
 
 [dependencies]
-serde = { version = "=1.0.229", default-features = false, features = ["std"] }
+serde = { version = "=1.0.230", default-features = false, features = ["std"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

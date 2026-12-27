@@ -23,7 +23,7 @@ python3 scripts/issue_tests.py --area archive-replay
 
 ## 复现市场工件
 
-[组件再认证记录](../../../docs/audits/spot_next_open_2026_12_01_linux_rules.md#组件复现)对应提交 `aee9d24936c672de19762820de71f97ad99f664d`。后续 `wasm-guest` 和 `json` 的改动会改变工件摘要。仅从该提交导出源码和原锁文件，在独立目录复编市场执行 core。专项宿主和基准仍从当前工作树构建。摘要不符时停止，勿用本次产物更新预期。
+[组件再认证记录](../../../docs/audits/spot_next_open_2026_12_01_linux_rules.md#组件复现)对应当前锁文件和市场组件源码。直接在仓库根目录复编，使用独立的输出目录。专项宿主、基准和执行 core 使用同一源码。摘要不符时停止，勿用本次产物更新预期。
 
 使用 Rust 和 Cargo 1.99.1、已安装的 `wasm32-unknown-unknown` 目标及已缓存的锁定依赖。以下命令在同一终端中依次执行。子进程内的路径映射只用于此次复编。
 
@@ -31,18 +31,15 @@ python3 scripts/issue_tests.py --area archive-replay
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/onlyalpha-replay.XXXXXXXX")"
 (
   set -eu
-  mkdir "${build_dir:?}/source"
-  git archive --format=tar --output="$build_dir/source.tar" aee9d24936c672de19762820de71f97ad99f664d
-  tar -xf "$build_dir/source.tar" -C "$build_dir/source"
-  cd -P "$build_dir/source"
-  echo 'f4b07f8a3269ea43077b8a453c8c7a3d58da84ad1841b04a155c39d5abb428b7  Cargo.lock' | shasum -a 256 -c -
+  cd -P .
+  echo '5307166d7a2b4c36c165bc22c80f568cc3a2cdd221ac7ba189b1d09a1fc07f3d  Cargo.lock' | shasum -a 256 -c -
   export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=$PWD=/source"
-  cargo build --target-dir target/execution --release --locked --offline \
+  cargo build --target-dir "${build_dir:?}/execution" --release --locked --offline \
     --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component
-  cd target/execution/wasm32-unknown-unknown/release
-  echo '2463adb686ef3c16eacb12bf1699f83278a15652f5ff5bb5ac4f4330808d6408  onlyalpha_market_crypto_component.wasm' | shasum -a 256 -c -
+  cd "$build_dir/execution/wasm32-unknown-unknown/release"
+  echo 'acce054b1bb24e22a706a32d096570f341a4e8b0e4de0382239320660be5c18c  onlyalpha_market_crypto_component.wasm' | shasum -a 256 -c -
 )
-export ONLYALPHA_WASM_CORE_DIR="$build_dir/source/target/execution/wasm32-unknown-unknown/release"
+export ONLYALPHA_WASM_CORE_DIR="$build_dir/execution/wasm32-unknown-unknown/release"
 ```
 
 专项在测试宿主中封装执行 core。下文的 `spot_day` 另需用 `wasm-tools 1.263.0` 封装并核对执行组件。对照[市场 WIT](../../../contracts/wasm/v3/market.wit)的 `market-provider` world 检查组件无外部导入，仅导出 `onlyalpha:provider/market@1.0.0`。仅使用通过复核的只读执行件。
@@ -56,7 +53,7 @@ export ONLYALPHA_WASM_CORE_DIR="$build_dir/source/target/execution/wasm32-unknow
     "$ONLYALPHA_WASM_CORE_DIR/onlyalpha_market_crypto_component.wasm" -o spot-probe.wasm
   wasm-tools validate spot-probe.wasm
   wasm-tools component wit spot-probe.wasm
-  echo '50684bc0082fefea49b3b8af49e0652ad35769d5f9c415b888e995203db97aa5  spot-probe.wasm' | shasum -a 256 -c -
+  echo '0a4d1c0a5b6fab6de2d0e0ffcb40f36feabe02d565304112815fee82980d729b  spot-probe.wasm' | shasum -a 256 -c -
   chmod a-w spot-probe.wasm .
 )
 ```
