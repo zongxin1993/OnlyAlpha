@@ -525,12 +525,16 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 #### 原子发布与独立读回
 
+[受理](../tests/support/storage/research_novelty.rs)和[单批 Worker](../tests/issue/test_attempt_research_cancel.rs)分别在隔离副本上验证研究输入超预算、缺证、损坏、身份冲突和锁忙。前者保留原准备且不创建 Run，后者保留排队状态和原冻结绑定，不得认领、发布或写入失败终态。目录同步结果未知由[真实目录替换反例](../src/research_dataset/store.rs)核对原物化身份，再由受理和 Worker 的内部反例分别核对拒绝交付与拒绝入队。该项单独记录，不计入实库故障注入。
+
+[研究科学身份](../src/publication/tests.rs)用两组独立核算的合法收盘价重算样本外 Pearson 和 Spearman，核对两者从 −1 变为 +1。保留第二组的其余内容并代入旧点估计，单独核对摘要差异，区分统计值变化与输入变化。
+
 用 `python3 scripts/issue_tests.py --area storage-takeover --group queue --linux` 核对研究作业的[提交窗口](../tests/support/storage/attempt.rs)和[丢回执后的重启](../tests/issue/test_attempt_publication_reply_loss.rs)。[测试代理](../tests/support/storage/attempt/wire.rs)只拦截当前连接上实际执行并确认插入一行的发布事务，按原 Run、Attempt、Worker、围栏和清单指纹核对提交。认领及续租事务单独识别。
 
 | 观察时点 | 核对事实 |
 | --- | --- |
 | 发布 COMMIT 转发前断开 | Worker 报告 `publication_unknown` 并退出 1。原写会话撤销后，重新取得单写锁并锁定原 Run，确认 `Unpublished`、冻结绑定和修订不变，无正式成员、发布或成功 Attempt。 |
-| 原事务持有 Run 行锁和单写锁 | [低权限观察](../src/publication/reader.rs)返回 `Unresolved`。原写端退出后另用隔离连接只持有 Run 行锁，权威观察的 `NOWAIT` 仍须返回 `Unresolved`。释放行锁后按原身份再查。 |
+| 原事务持有 Run 行锁和单写锁 | 回滚和提交成功两例均先由[低权限观察](../src/publication/reader.rs)确认 `Unresolved`，再分别截断或放行原 COMMIT。按同一 Run、Attempt、围栏、冻结绑定和发布指纹核对持锁与中断时的原件。回滚例另用隔离连接只持有 Run 行锁，权威观察的 `NOWAIT` 仍须返回 `Unresolved`，释放行锁后确认未发布。成功例按下行核对原发布。 |
 | 服务端已发出 COMMIT 成功回执，代理截留后断开 | 原 Worker 同样只报告提交未知，退出 1。新控制会话必须查到唯一完整发布，独立读者核对原获胜 Attempt 和原清单。按原研究命令取消须返回 `CONFLICT`，取消前后与重启后的获胜者、发布摘要和终态一致，无重领、无改写。 |
 
 [研究历史](../tests/issue/test_attempt_research_history.rs)核对首次失败、第二次发布及后续研究引用。现货正常发布由下文的五路单例验证。两类作业都在 Worker 和写端退出后，用另一低权限登录在只读快照中核对冻结绑定、四项成员的描述符和正文，独立重算清单指纹，并验证错主体拒绝。按用例分别记录结果，离线控制帧测试不能作为实库提交或冷读通过的依据。
@@ -697,6 +701,8 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 | `negative_rule_releases` | `coverage`、`price_tick` 使用 V3 清单指纹。三分钟配置须在签发时拒绝。另以同一录制修订 15:53 至 16:05 UTC 的 12 根一分钟柱，核验物理身份和正文摘要后，通过实际历史组件验证三分钟配置拒绝周期错配且无错误行号。 |
 
 本机签发测试从各用途的 `approved/` 同级 `rule-choice-A/` 读取版本 2 部署选择和两个实际 WASM 组件。选择文件绑定本空间语义库，不随共享二进制跨库复用。隔离副本用于验证 world 互换、错产品、错预算和采集精度丢失均不能签发。另一独立副本区分退役版本、缺组件、重算摘要后的错误绑定与完整但未获签发的组合。拒绝后复核签发、预约、Attempt 和来源授权计数。原件缺失时保留缺证状态，禁止补签或改写数据库行。
+
+[双市场分钟清单](../tests/support/storage/market_rule_fixture.rs)在联合场景中先核对 A 映像两份已签发的 V4 原件及安装探针，再保留各自市场、执行契约与 profile，双向互换规则和模型材料并重算摘要。低权限读取须明确拒绝错误的市场规则安装。B 映像单独验证同市场缺签发。每次拒绝后复核授权、预约、作业和发布均未变化。
 
 受理场景的准备进程在本次 UUID 目录写入唯一公开上下文，复核进程将原目录只读挂载，核对同名摘要、原件和预约。业务进程直接启动 `OnlyAlpha-A`，不能访问签发目录、管理员会话或 Docker。外层按用途启动独立角色，原命令就绪后只接收一次 `START`。业务端按原操作重新观察签发、撤权及回执丢失后的结果。管理员仅在本次测试库、语义库和登录登记均一致时持锁撤权、恢复，或中断确认阻塞在本次发布锁上的唯一签发会话。
 

@@ -189,6 +189,13 @@ fn unknown(id: &str) -> Error {
     }
 }
 
+// 只有目录链确认持久化后才能交付已核对的原件。确认失败时保留原身份，
+// 不能向上层交付样本，也不能将确认失败解释为原件不存在。
+fn confirm_durable<T>(directory: &ProtectedDirectory, id: &str, value: T) -> Result<T> {
+    directory.sync_chain().map_err(|_| unknown(id))?;
+    Ok(value)
+}
+
 fn missing_link(error: Error) -> Error {
     if error == Error::Missing {
         Error::Corrupt
@@ -205,8 +212,7 @@ fn publish(prefix: &ProtectedDirectory, stage: &str, target: &str, id: &str) -> 
             error.into()
         }
     })?;
-    prefix.sync_chain().map_err(|_| unknown(id))?;
-    Ok(result)
+    confirm_durable(prefix, id, result)
 }
 
 fn write_document(
@@ -297,8 +303,7 @@ fn read_snapshot(
     // The data and manifest were synced before rename. Re-sync exact opened
     // directories so a reader can converge after loss of the final metadata
     // fsync acknowledgement and still return an affirmative durable result.
-    data.sync_chain().map_err(|_| unknown(materialization_id))?;
-    Ok((manifest, bars))
+    confirm_durable(&data, materialization_id, (manifest, bars))
 }
 
 fn read_lineage(
@@ -317,8 +322,7 @@ fn read_lineage(
         return Err(Error::SourceMismatch);
     }
     check_file(prefix, name, &mut file, &bytes, LIMIT)?;
-    prefix.sync_chain().map_err(|_| unknown(id))?;
-    Ok(lineage)
+    confirm_durable(prefix, id, lineage)
 }
 
 fn check_file(
@@ -345,6 +349,29 @@ mod tests {
         pin::pin,
         task::{Context, Waker},
     };
+
+    #[test]
+    fn unconfirmed_reopen_keeps_the_original_materialization() {
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(stage_name().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let root = ProtectedDirectory::open_root(&path).unwrap();
+        let original = root.create_dir("data").unwrap();
+        let id = format!("dataset-materialization:{}", "a".repeat(64));
+        assert_eq!(confirm_durable(&original, &id, 1), Ok(1));
+        // 模拟原件核对完成之后，目录链确认前发生的替换。原句柄仍然打开。
+        fs::rename(path.join("data"), path.join("held")).unwrap();
+        root.create_dir("data").unwrap();
+        assert_eq!(
+            confirm_durable(&original, &id, 1),
+            Err(Error::OutcomeUnknown {
+                materialization_id: id
+            })
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
 
     #[tokio::test]
     async fn local_reopen_waits_for_publication_but_foreign_file_lock_stays_busy() {
