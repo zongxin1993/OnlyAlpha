@@ -288,6 +288,7 @@ CHECK_EXTENSION = "research_novelty::storage_checks_manual_extension"
 
 # 专项必须完整发现，只能显式选择。不得追加到正式批次。
 LAUNCH = "supervision::slot_reused_after_confirmed_launch_failure"
+SPOT_RECOVERY = "attempt::spot_recovery_publishes_original_run"
 PREVIOUS_ATTEMPT = "attempt::spot_rejects_previous_attempt"
 INCONSISTENT = "attempt::spot_rejects_inconsistent_failure"
 DETERMINISTIC = "attempt::spot_deterministic_failure_is_final"
@@ -321,7 +322,8 @@ ORDERED_SCENARIOS = {LAUNCH, *SPOT_SCENARIOS}
 
 
 def fault_scopes():
-    scopes = {}
+    # 现货接管成功单独选择，不计入拒绝帧组或正式两批的工作量。
+    scopes = {SPOT_RECOVERY: "spot"}
     if set(FAULT_GROUPS) != {"process-faults", "queue-faults", "spot-faults", "completion-faults"}:
         raise ValueError("Linux 故障专项组别不完整")
     for group, names in FAULT_GROUPS.items():
@@ -421,6 +423,8 @@ FAULT_SCENARIOS = (
     Scenario("attempt::mixed_queue_same_timestamp", RESEARCH * 3 + ("BACKTEST",) * 2, 0, 2, 2,
              counts=(("admit", 5), ("verify", 5), ("observe", 2), ("issue", 3),
                      ("cancel", 3), ("cancel_session", 1), ("cancelled", 2))),
+    Scenario(SPOT_RECOVERY, ("BACKTEST",), 1, 2, 3, 2,
+             counts=(("admit", 2), ("dispatched", 2), ("cancel", 0), ("cancelled", 0))),
     Scenario(PREVIOUS_ATTEMPT, ("BACKTEST",), 1, 2, 3,
              counts=(("admit", 2), ("dispatched", 2), ("spot_response", 2), ("spot_mismatch", 1),
                      ("failure_readback", 2), ("cancelled", 0))),
@@ -3409,7 +3413,12 @@ def verify_backend_targets(metadata):
         raise ValueError(f"Backend 测试目标缺失或未归类 {sorted(found ^ expected)}")
 
 
-def run_backend_tests(target, case, *, lib_cases=None):
+def run_backend_tests(target, case, *, functional=False, lib_cases=None):
+    targets = BACKEND_TESTS if functional else BACKEND_UNITS
+    if target is not None and target not in targets and not (functional and target == "api"):
+        raise ValueError("目标不属于所选 Backend 测试类别")
+    if case is not None and not target:
+        raise ValueError("选择 Backend 单例需要指定测试目标")
     if lib_cases is not None and (target != "lib" or case is not None or not lib_cases):
         raise ValueError("具名 Backend 库单测集合仅用于非空的独立选择")
     if target == "preflight":
@@ -3426,17 +3435,18 @@ def run_backend_tests(target, case, *, lib_cases=None):
                 "api": {"exported_contract_is_canonical_and_contains_only_public_operations",
                         "client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots",
                         "client_does_not_redirect_or_replay_an_uncertain_confirmation"}}
-    units = functions = 0
-    for name in (target,) if target else (*BACKEND_UNITS, *BACKEND_TESTS):
+    passed = 0
+    for name in (target,) if target else targets:
         if name == "preflight":
             # 局部预检的父进程也只允许最小环境。子进程自行获取输出目录锁。
             status = subprocess.run(
-                [sys.executable, "-IB", str(ROOT / "scripts/backend_tests.py"), "--test", "preflight"],
+                [sys.executable, "-IB", str(ROOT / "scripts/func_tests.py"), "--package", "onlyalpha",
+                 "--test", "preflight"],
                 cwd=ROOT, env=env,
             ).returncode
             if status:
                 return status
-            functions += len(LOCAL_PREFLIGHT_CASES)
+            passed += len(LOCAL_PREFLIGHT_CASES)
             continue
         with backend_output():
             host = HostTarget(name, required.get(name), local=True)
@@ -3448,13 +3458,10 @@ def run_backend_tests(target, case, *, lib_cases=None):
             status = host.run({"RUST_TEST_THREADS": "1"}, selected=selected)
             if status:
                 return status
-            if name in BACKEND_UNITS:
-                units += len(selected)
-            else:
-                functions += len(selected)
+            passed += len(selected)
     if verification_source_sha256(ROOT) != source:
         raise ValueError("Backend 测试期间源码已变化")
-    print(f"Backend 单元测试通过 {units} 项，常规功能测试通过 {functions} 项")
+    print(f"Backend {'常规功能测试' if functional else '单元测试'}通过 {passed} 项")
     return 0
 
 
@@ -3483,8 +3490,10 @@ def diagnostic_scope(area, selected):
         return "admission"
     if area == "storage-takeover":
         if selected & FAULT_SCOPES.keys():
+            if len(selected) == 1:
+                return FAULT_SCOPES[next(iter(selected))]
             for group, names in FAULT_GROUPS.items():
-                if selected == set(names) or (len(selected) == 1 and selected <= set(names)):
+                if selected == set(names):
                     return group.removesuffix("-faults")
             raise ValueError("故障专项只接受登记全组或单项")
         suites = {DIAGNOSTICS.get(name, name) for name in selected}
@@ -9949,12 +9958,16 @@ class LinuxBuild:
         self.verify()
         return LinuxProgram(self, path, binary)
 
-    def units(self, selected, *, runtime_input=False, timing=None):
+    def units(self, selected, *, functional=False, runtime_input=False, timing=None):
+        if functional and (selected is not None or runtime_input):
+            raise ValueError("Linux 库功能测试不能选择单测组")
         timing = timing if timing is not None else UnitTimings()
         timing.enter("元数据")
         workspace, kernel, available = self.libraries()
         timing.enter("准备")
-        if runtime_input:
+        if functional:
+            required = {}
+        elif runtime_input:
             if kernel.get("onlyalpha-runtime") != self.source / "crates/runtime":
                 raise ValueError("缺少登记的 Runtime 单测库")
             required = selected = {"onlyalpha-runtime": BACKTEST_RUNTIME_CASES}
@@ -9964,7 +9977,9 @@ class LinuxBuild:
         if not packages <= available:
             raise ValueError("测试选择超出可测库")
         targets = library_targets(workspace, packages, lambda command: self.capture(command).decode(),
-                                  linux_target=self.target, timing=timing, lib_only=selected is not None)
+                                  linux_target=self.target, timing=timing, functional=functional)
+        if not targets or any(bool(key.test) != functional for key in targets):
+            raise ValueError("Linux 库测试目标为空或与所选测试类别不符")
         self.verify()
         # 全部清单核实后才开放执行。Runtime 先占一席，其他库按包名依次补位。
         units = deque()
@@ -10327,13 +10342,16 @@ def linux_test(area, selected=None, *, extend=False, timing=None):
             raise ValueError("交易黄金组超出登记范围")
     if area == "runtime-input" and selected != BACKTEST_RUNTIME_CASES:
         raise ValueError("回测输入的 Runtime 具名集合不符")
-    if area in ("unit", "runtime-input", "backtest-input"):
+    if area == "func" and selected is not None:
+        raise ValueError("Linux 库功能测试不能选择单测组")
+    if area in ("unit", "func", "runtime-input", "backtest-input"):
         if area == "backtest-input":
             root = Path(os.environ.get("ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR",
                                        ROOT / "test-data/crypto-backtest/binance-2026-12-01"))
             day_originals(root)
         with linux_build() as build:
-            status = build.units(selected, runtime_input=area != "unit", timing=timing)
+            status = build.units(selected, functional=area == "func",
+                                 runtime_input=area in ("runtime-input", "backtest-input"), timing=timing)
             if status or area != "backtest-input":
                 return status
             return build.binance_input(root)

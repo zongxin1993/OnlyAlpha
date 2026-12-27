@@ -1,6 +1,12 @@
 //! Independent expectations for the official BTCUSDT sample and the frozen simulation rules.
 use onlyalpha_json::{Value, compact_bytes, json, parse_record};
 use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
 
 const DAY_NS: i64 = 1_796_083_200_000_000_000;
 const MINUTE_NS: i64 = 60_000_000_000;
@@ -259,6 +265,25 @@ fn assert_bar_validation(validation: &Value, release: &Value) {
     assert_eq!(validation["bars_sha256"], expected.1);
 }
 
+struct IsolatedRoot(PathBuf);
+
+impl Drop for IsolatedRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_runtime(original: &Path) -> IsolatedRoot {
+    let root = env::temp_dir().canonicalize().unwrap().join(format!(
+        "onlyalpha-backtest-rule-{}",
+        super::unique_command().as_str()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let copy = IsolatedRoot(root);
+    super::research_dataset::fault::copy_tree(&original.join("runtime"), &copy.0.join("runtime"));
+    copy
+}
+
 /// The original files stay in the paired test store. Only the independently
 /// opened test view loses or swaps rule originals. PostgreSQL and ClickHouse
 /// still serve the same receipts and sealed rows.
@@ -275,22 +300,8 @@ pub(super) async fn assert_original_rule_recovery(
     collection_eligible_segment: &Value,
 ) {
     use super::{research_dataset::fault::copy_tree, research_operator::Operator, unique_command};
-    use std::{env, fs, os::unix::fs::DirBuilderExt, path::PathBuf, process::Command};
-
-    struct IsolatedRoot(PathBuf);
-    impl Drop for IsolatedRoot {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     let original = PathBuf::from(env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT").unwrap());
-    let root = env::temp_dir().canonicalize().unwrap().join(format!(
-        "onlyalpha-backtest-rule-{}",
-        unique_command().as_str()
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-    let copy = IsolatedRoot(root);
-    copy_tree(&original.join("runtime"), &copy.0.join("runtime"));
+    let copy = copy_runtime(&original);
     let wal = copy.0.join("market-data/wal");
     copy_tree(&original.join("market-data/wal"), &wal);
     let installations = copy.0.join("offline-installations");
@@ -513,13 +524,142 @@ async fn authority_counts(client: &tokio_postgres::Client) -> Vec<i64> {
         .query_one(
             "SELECT ARRAY[(SELECT count(*) FROM public.backtest_release_issuance),
                       (SELECT count(*) FROM public.research_preparation),
+                      (SELECT count(*) FROM public.backtest_run),
                       (SELECT count(*) FROM public.backtest_run_attempt),
+                      (SELECT count(*) FROM public.market_reference_seal),
                       (SELECT count(*) FROM public.backtest_source_authorization)]",
             &[],
         )
         .await
         .unwrap()
         .get(0)
+}
+
+fn observe_release(binary: &Path, actor: &str, root: &Path, fingerprint: &str) -> Output {
+    Command::new(binary)
+        .env("ONLYALPHA_SEMANTIC_STORE_ROOT", root)
+        .env("ONLYALPHA_OPERATOR_SUBJECT_ID", actor)
+        .args([
+            "runtime-generation",
+            "observe-backtest-release",
+            fingerprint,
+        ])
+        .output()
+        .unwrap()
+}
+
+fn assert_resealed_denied(
+    binary: &Path,
+    actor: &str,
+    root: &Path,
+    mut candidate: Value,
+    expected: &str,
+) {
+    use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
+    let key = "release_manifest_fingerprint";
+    candidate.as_object_mut().unwrap().remove(key).unwrap();
+    let fingerprint = digest(&candidate);
+    candidate[key] = json!(fingerprint);
+    check_self_digest(&candidate, key);
+    let path = root
+        .join("runtime/backtest-release-manifests")
+        .join(format!("{fingerprint}.json"));
+    let mut bytes = compact_bytes(&candidate);
+    bytes.push(b'\n');
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o400)
+        .open(path)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    let output = observe_release(binary, actor, root, &fingerprint);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr.trim_ascii_end(), expected.as_bytes());
+}
+
+/// B 已安装且签发下一开盘清单。两份分钟清单使用 B 自己的探针及安装凭证，
+/// 只写入隔离副本，必须在核验实际 PostgreSQL 签发记录时被拒绝。
+pub(super) async fn assert_unissued_minute_releases(
+    client: &tokio_postgres::Client,
+    binary: &Path,
+    actor: &str,
+    installed: &Value,
+    fixture: &Value,
+) {
+    let original = PathBuf::from(env::var_os("ONLYALPHA_SEMANTIC_STORE_ROOT").unwrap());
+    let copy = copy_runtime(&original);
+    let before = authority_counts(client).await;
+    let issued = |key: &str| {
+        let pin = fixture[key].as_str().unwrap();
+        let output = observe_release(binary, actor, &copy.0, pin);
+        assert!(output.status.success(), "{key} 的已签发清单不可读");
+        let record = parse_record(output.stdout.trim_ascii_end(), 1 << 20).unwrap();
+        assert_eq!(record["release_manifest_fingerprint"], pin);
+        record
+    };
+    let b = issued("release_generation_b");
+    assert_eq!(b["profile"], "BTC_SPOT_NEXT_OPEN_BACKTEST_V1");
+    let generation = installed["runtime_generation_fingerprint"]
+        .as_str()
+        .unwrap();
+    assert_eq!(b["runtime_generation_fingerprint"], generation);
+    assert_eq!(
+        b["artifact_sha256"],
+        installed["loaded_image"]["artifact_sha256"]
+    );
+    let probes = installed["tested_core"]["probe"]["executions"]
+        .as_array()
+        .unwrap();
+    for (key, profile) in [
+        ("release_minute_spot", "BTC_SPOT_MINUTE_BACKTEST_V1"),
+        ("release_minute_usdm", "BTC_USDM_MINUTE_BACKTEST_V1"),
+    ] {
+        let mut candidate = issued(key);
+        assert_eq!(candidate["profile"], profile);
+        assert_ne!(candidate["runtime_generation_fingerprint"], generation);
+        let row = client
+            .query_one(
+                "SELECT NOT has_table_privilege('public.backtest_release_issuance','INSERT')
+                AND NOT EXISTS (SELECT FROM public.backtest_release_issuance
+                                WHERE generation_fingerprint=$1 AND profile=$2)",
+                &[&generation, &profile],
+            )
+            .await
+            .unwrap();
+        assert!(
+            row.get::<_, bool>(0),
+            "需要低权限业务连接和未签发的 B 分钟清单"
+        );
+        for field in [
+            "artifact_manifest_fingerprint",
+            "artifact_sha256",
+            "artifact_size",
+            "target",
+            "version",
+            "runtime_generation_fingerprint",
+            "installed_proof_fingerprint",
+            "validation_evidence_fingerprint",
+        ] {
+            candidate[field] = b[field].clone();
+        }
+        let probe = probes
+            .iter()
+            .find(|p| p["capability"]["contract"] == candidate["execution_contract"])
+            .unwrap();
+        assert_eq!(probe["evidence"]["profile"], profile);
+        candidate["probe"] = probe["evidence"].clone();
+        assert_resealed_denied(
+            binary,
+            actor,
+            &copy.0,
+            candidate,
+            "RESEARCH_RUNTIME_ORIGINAL_MISSING",
+        );
+        assert_eq!(authority_counts(client).await, before);
+    }
 }
 
 fn assert_resealed_foreign_release_denied(
@@ -529,7 +669,6 @@ fn assert_resealed_foreign_release_denied(
     original: &Value,
     unissued: Value,
 ) {
-    use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, process::Command};
     let mut changed = original.clone();
     changed["execution_market"]["captured_at_ns"] = json!(
         original["execution_market"]["captured_at_ns"]
@@ -583,38 +722,7 @@ fn assert_resealed_foreign_release_denied(
     let corrupt = candidates
         .into_iter()
         .map(|value| (value, "RESEARCH_RUNTIME_HISTORY_CORRUPT"));
-    for (mut candidate, expected) in
-        corrupt.chain([(unissued, "RESEARCH_RUNTIME_ORIGINAL_MISSING")])
-    {
-        let key = "release_manifest_fingerprint";
-        candidate.as_object_mut().unwrap().remove(key).unwrap();
-        let fingerprint = digest(&candidate);
-        candidate[key] = json!(fingerprint);
-        check_self_digest(&candidate, key);
-        let path = root
-            .join("runtime/backtest-release-manifests")
-            .join(format!("{fingerprint}.json"));
-        let mut bytes = compact_bytes(&candidate);
-        bytes.push(b'\n');
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o400)
-            .open(path)
-            .unwrap()
-            .write_all(&bytes)
-            .unwrap();
-        let output = Command::new(binary)
-            .env("ONLYALPHA_SEMANTIC_STORE_ROOT", root)
-            .env("ONLYALPHA_OPERATOR_SUBJECT_ID", actor)
-            .args([
-                "runtime-generation",
-                "observe-backtest-release",
-                &fingerprint,
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(output.stderr.trim_ascii_end(), expected.as_bytes());
+    for (candidate, expected) in corrupt.chain([(unissued, "RESEARCH_RUNTIME_ORIGINAL_MISSING")]) {
+        assert_resealed_denied(binary, actor, root, candidate, expected);
     }
 }

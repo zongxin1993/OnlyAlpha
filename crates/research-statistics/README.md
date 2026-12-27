@@ -49,8 +49,9 @@ Newey–West 和移动区块 Bootstrap 使用预期交易期坐标，内部缺�
 
 通过 `OnlyAlphaRuntime::run_research` 调用时，`ResearchReport::factor_report()` 可取回统计报告。可以先读比较摘要，再以同一 `ComparisonRef` 读取日期明细，核对某个时点的零值或缺测原因。若已有依照相同约定冻结、求值的矩阵，也可直接构造 `EvaluationInput` 调用 `evaluate`。[Runtime 调用示例](../runtime/README.md#公开接口)
 
-在仓库根目录通过库测试入口运行全库测试，覆盖本库及 Runtime 门面用例。
+在仓库根目录分别运行本库和 Runtime 门面的单测。完整回归另按[测试规范](../../docs/testing.md#库测试)运行全库单元测试和功能测试。
 
 ```bash
-python3 scripts/unit_tests.py
+python3 scripts/unit_tests.py --package onlyalpha-research-statistics
+python3 scripts/unit_tests.py --package onlyalpha-runtime
 ```

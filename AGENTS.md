@@ -36,7 +36,7 @@
 - **JSON Schema 只用于正式对外 JSON 接口的输入和输出。** 定义或维护 Schema 前，确认接口的归属、交换的数据和实际消费者。适用场景包括对外 API、插件边界实际交换的 JSON、明确的服务商协议和用户可独立导入导出的 JSON 文件。已有 OpenAPI 或 WIT 契约按原归属维护。工程内部的函数调用、跨模块或跨 crate 流转、状态机、内部检查点和身份编码禁止使用 JSON Schema，一律使用相应类型和所属模块的校验。内部恢复仍须校验版本、完整性和领域关系。已有 JSON 表示、落盘行为或 Rust 的 `pub` 都不足以将内部记录认定为对外契约。见 [ADR 0155](docs/adr/0155-unified-json-schema-and-wasm-plugin-host.md)。
 - `crates/` 存放 Rust 交易内核及相关库，均以库形式提供，按功能测试。内置算子放在 `crates/operators`，采用纯 Rust，每个原子算子一个实现源码文件，按 `VectorKernel`／`EventKernel` 双内核实现并维护逐点等价认证。指标与其他因子共用声明式资产、编译和执行入口，只能组合已认证算子，滚动状态由算子内核维护。TA-Lib 公式目录及清退决定见 [ADR 0154](docs/adr/0154-declarative-indicator-factors.md)。
 - **`crates/` 的工程内依赖只允许指向 `crates/` 内其他 workspace 库的公开接口。** 插件、示例和产品宿主可以装配基础库，基础库禁止反向依赖它们的实现。此规则覆盖普通、构建、开发、可选及目标平台依赖，也覆盖测试、示例和基准。禁止通过依赖改名、源码包含、跨目录读取、执行外部工程程序或写死产品／插件的工件路径和发行身份引入同一依赖。宿主特有的配置、资源和工件身份由装配方经公开接口传入。
-- 上述方向约束适用于 OnlyAlpha 自有组件。Rust 标准库及按第 3.1 节选用的第三方依赖按原规则使用。第三方库通过 Cargo `path` 直接引入时，在根 `Cargo.toml` 的 `[workspace.metadata.approved-third-party-paths]` 中记录已批准的实际包名和真实目录（相对仓库根目录，例如 `foo = "vendor/foo"`）。包名和目录必须同时匹配，登记不得覆盖自有组件或冒用其他 workspace 成员的包名。正式契约、共享测试参考数据和通过公开接口验证的声明式示例按各自归属维护；不得借这些资源加载外层实现。`scripts/unit_tests.py` 在运行库测试前核对 Cargo 声明中的本地路径和 workspace 包身份；跨目录源码、运行时装配和工件绑定在审查时核对。
+- 上述方向约束适用于 OnlyAlpha 自有组件。Rust 标准库及按第 3.1 节选用的第三方依赖按原规则使用。第三方库通过 Cargo `path` 直接引入时，在根 `Cargo.toml` 的 `[workspace.metadata.approved-third-party-paths]` 中记录已批准的实际包名和真实目录（相对仓库根目录，例如 `foo = "vendor/foo"`）。包名和目录必须同时匹配，登记不得覆盖自有组件或冒用其他 workspace 成员的包名。正式契约、共享测试参考数据和通过公开接口验证的声明式示例按各自归属维护，不得借这些资源加载外层实现。`scripts/unit_tests.py` 和 `scripts/func_tests.py` 在运行库测试前核对 Cargo 声明中的本地路径和 workspace 包身份。跨目录源码、运行时装配和工件绑定在审查时核对。
 - `crates/<lib>/` 的一级目录仅允许 Cargo 默认的 `src/`、`tests/`、`examples/`、`benches/`，按需创建，不补空目录。`src/` 存放库实现和编译所需资源；`tests/` 存放集成测试及专用数据、辅助代码；`examples/` 存放通过公开接口运行的示例；`benches/` 存放性能基准及专用数据。单元测试的内联模块可保留在源码中；每个库的独立单元测试文件统一集中放入本库 `src/tests/`，按被测职责命名；不再逐业务模块创建测试目录。保持原测试模块及 `#[cfg(test)]` 挂载，通过精确 `#[path]` 引用保留私有访问，不扩大公开接口。单元测试专用辅助文件放在 `src/tests/support/`，既有集成测试共享辅助文件保留原归属，但不得将私有单元测试用例作为共享辅助文件留在库根 `tests/`。多处共享的参考数据仍放根目录 `test-data/`。`Cargo.toml`、`README.md` 等必要文件保留在库根目录。
 - 每个 lib 必须维护中文 `README.md`，包含“目的与职责”“边界与依赖”“公开接口”“状态与生命周期”“使用与验证”五个非空章节。逐库说明负责与不负责的范围、事实归属、直接依赖，以及对外模块、主要类型、trait 和函数的用途、输入输出、错误和适用约束，并链接实际公开入口。README 与接口变更同步；详细签名以源码及 Rust 文档为准，README 不新增事实或验收 Authority。目录结构和 README 要求在审查时核对。
 - `plugs/` 存放市场交易规则、券商接口实现和数据源接口实现。命名分别采用 `onlyalpha-market-<市场>`、`onlyalpha-broker-<服务商>`、`onlyalpha-data-source-<服务商>`。优先用 Rust，Python 为第二选择。
@@ -110,7 +110,7 @@ Web 获准开发后，Codex 按以下分工执行。
 - **单元测试**指根包 `onlyalpha`、`crates/` 下 Rust 库和 `plugs/` 下 Rust 插件主包的模块自测。Cargo 的 `--lib` 目标运行源码内联单测和通过 `#[cfg(test)]` 挂载的 `src/tests/` 单测。根包还运行 `--bin OnlyAlpha` 的源码单测。单元测试不依赖正式 Web、API、外部网络或数据库。插件协议单测可使用隔离的本地回环对端和受控输入。
 - **功能测试**验证通过被测对象公开边界可观察的行为，包括根包、Rust 库和插件的 Cargo 集成测试、公开接口的 Rust 文档测试以及产品整体测试。回归、恢复、场景等描述验证目的，不是第三种测试。静态、构建和性能检查各自提供专项证据，不另立测试类别。
 
-`scripts/*_tests.py` 只负责参数、调度和退出状态，不在入口编写用例。`unit_tests.py`、`plug_tests.py`、`backend_tests.py` 分别负责 `crates/` 各库、`plugs/` 各插件主包和根包 `onlyalpha`，分开统计单元测试和常规功能测试。正式 HTTP、MCP、故障回归和发行验证分别由 `api_tests.py`、`mcp_tests.py`、`issue_tests.py`、`release_tests.py` 调度。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
+`scripts/*_tests.py` 只负责参数、调度和退出状态，不在入口编写用例。`crates/` 各库和根包 `onlyalpha` 按测试类型选择入口。单元测试由 `unit_tests.py` 调度，常规功能测试由 `func_tests.py` 调度。`plugs/` 各插件主包通过 `plug_tests.py` 单独运行，分开统计两类测试。正式 HTTP、MCP、故障回归和发行验证分别由 `api_tests.py`、`mcp_tests.py`、`issue_tests.py`、`release_tests.py` 调度。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
 
 仓库测试入口统一使用小写 `<职责>_tests.py`，按业务职责和调用边界选择，耗时不决定归属。具体命令见[日常开发](docs/testing.md#日常开发)。
 
@@ -145,16 +145,17 @@ Backend 3.3 在同一受验环境中验证实际 Worker、双映像和计算子�
 
 Backend 验收须核对构建、发现和实际执行所用的目标。按[部署说明](docs/deployment.md)区分通用检查和需要专用适配的场景。下列 `--linux` 命令使用现有 Linux 验证入口，`--linux-check` 限 `build`、`metadata`、`bench` 三个固定检查。仅当所选场景依赖该入口时才核对其前置条件。缺实现或缺证时停止受影响的验收，禁止以其他平台或局部快测的结果抵扣。
 
-- `python3 scripts/unit_tests.py` 从 Cargo 元数据发现各库的 `--lib` 和 `tests/` 目标，并核对 Rust 文档测试。`--doc` 单独验证文档测试。`--completion-diagnostic` 精确验证 Runtime 的完成诊断分支。插件、Backend、示例和基准不在全库范围内。
-- `python3 scripts/backend_tests.py` 核对根包目标与实际发现的测试，支持 `--lib`、`--bin OnlyAlpha` 或 `--test <目标名>`，可在所选目标内加 `--case <完整用例名>`。新增用例须挂载并归入常规测试或相应专项。禁止通过常规入口选择实库、签发、受控故障或发版用例。
+- `python3 scripts/unit_tests.py` 默认运行 `crates/` 各库的单元测试和根包 `onlyalpha` 的库、二进制单元测试。指定包后可用 `--lib` 选择库目标，根包还可用 `--bin OnlyAlpha` 选择二进制目标。`--completion-diagnostic` 单独验证 Runtime 的完成诊断分支。
+- `python3 scripts/func_tests.py` 默认运行 `crates/` 各库的 Cargo 集成测试、Rust 文档测试和根包常规功能测试。指定包后可用 `--test <目标名>` 选择集成目标。`--doc` 单独验证库文档测试。新增用例须挂载并归入常规测试或相应专项。禁止通过常规入口选择实库、签发、受控故障或发版用例。
+- 两个入口均可用 `--list` 查看范围，用 `--package onlyalpha` 只选[根包](docs/testing.md#backend-常规测试)，或用 `--package <完整库包名>` 只选[一个库](docs/testing.md#库测试)。选定目标后可加 `--case <完整用例名>`。`--linux` 仅覆盖 `crates/` 中对应的单元测试或集成测试，文档测试在宿主机运行。插件、示例和基准各按其入口验证。
 - `python3 scripts/issue_tests.py --area offline` 运行离线回归。`--area archive-replay` 按[归档回放说明](plugs/onlyalpha-data-source-binance/tests/archive_replay.md#离线回放专项)核验冻结输入、市场组件和策略装配。`--area worker-local --group memory-stop` 由独立进程监督停验和回收，不代替真实接管验证。
 - `python3 scripts/plug_tests.py` 默认运行各插件主包的 `--lib` 单测和常规离线功能测试。没有功能目标的插件仍运行单测。提供 `ONLYALPHA_WASM_CORE_DIR` 后一并验证实际工件。加 `--list` 只列出目标和条件。插件入口不运行回测输入综合验收或真实服务专项。
-- [库测试](docs/testing.md#库测试)和[插件测试](docs/plugin_testing.md)均可用 `--package <完整包名>` 选择一个包。可加 `--lib` 只运行单测，或加 `--test <目标名>` 只运行一个功能目标。`--case <完整用例名>` 在选定范围内精确匹配一项。
+- [插件测试](docs/plugin_testing.md)可用 `--package <完整包名>` 选择一个插件主包。可加 `--lib` 只运行单测，或加 `--test <目标名>` 只运行一个功能目标。`--case <完整用例名>` 在选定范围内精确匹配一项。
 - `cargo build --locked -p onlyalpha --bin OnlyAlpha` 构建本期实际执行目标。Cargo workspace 元数据检查根包归属及依赖方向。
 - `python3 scripts/issue_tests.py --area cli --linux` 运行本期 CLI 功能测试，检查实际二进制的帮助、版本和参数错误退出。
 - `python3 scripts/issue_tests.py --area worker-local --linux` 默认运行五项 Linux 调度与能力检查。显式加 `--group lifecycle` 或 `--group terminal` 分别运行五项生命周期或两项末帧，详见[本机故障专项](docs/testing.md#本机故障专项)。无库结果不能代替真实 Worker 与配对接管证据。
 - 无凭据快测可直接选择 `--area worker-local` 的 control、lifecycle、terminal、probe 组或其单例。按[测试规范](docs/testing.md#日常开发)提供最小环境和所需组件。
-- `python3 scripts/backend_tests.py --test preflight` 在最小环境中核对完整清单，仅执行缺配置和非测试库两个反例，无需 Docker、端口试连或部署准备。`python3 scripts/issue_tests.py --preflight` 在本机直接执行完整预检，使用本批独立配置。完整预检和配对专项仍须核对全部 19 项、实机隔离及端点。
+- `python3 scripts/func_tests.py --package onlyalpha --test preflight` 在最小环境中核对完整清单，仅执行缺配置和非测试库两个反例，无需 Docker、端口试连或部署准备。`python3 scripts/issue_tests.py --preflight` 在本机直接执行完整预检，使用本批独立配置。完整预检和配对专项仍须核对全部 19 项、实机隔离及端点。
 - 只验证已配置的隔离库正例时，使用 `python3 scripts/issue_tests.py --preflight --case configured_isolated_databases_pass_backend_preflight`。`python3 scripts/issue_tests.py --area storage-publication` 先验证该正例，再核对发布原件缺失和持锁时的查询。两者按用途读取环境变量或私有 `.env`，同名环境变量优先，格式见[模板](.env.example)。禁止用 Shell 加载或提交登录信息。上述局部验证不覆盖完整预检、Worker 发布和冷读验收。
 - `python3 scripts/issue_tests.py --area storage-admission --linux` 运行已启用 V2 的 25 项受理回归，不自动升级。按需显式选择 `python3 scripts/issue_tests.py --area storage-takeover --linux`，运行宿主调度、长窗统计和独立接管队列上的连续两批验证。两组环境及原件要求见[测试规范](docs/testing.md#功能测试与专项验证)。
 - `python3 scripts/issue_tests.py --area backtest-input --linux` 运行无数据库的第 2 步离线验收。它经 `scripts/unit_tests.py --backtest-input` 运行 Runtime 具名单测，再运行 Binance 数据插件获准的唯一集成目标 `backtest-input-evidence`。默认使用工程内目标日的冻结原件，也可通过 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 指定受验副本，准备要求见[测试规范](docs/testing.md#功能测试与专项验证)。缺原件、缺必需用例、忽略或失败均以非零退出。

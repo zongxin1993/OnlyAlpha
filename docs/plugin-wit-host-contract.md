@@ -158,7 +158,7 @@ WIT `preflight` 只做稳定的命令语义和协议可表达性检查。取消�
 
 声明、配置和 Probe 报告按 WIT 类型交换。Tushare native HTTP 驱动从服务商收到成功包络后，按 `urn:onlyalpha:json:tushare-table:1` 校验 `data`。通过校验的原页按收到的字节进入 WASM，客体继续核对行宽、身份和实际业务字段。成功包络的表格校验失败归为运输拒绝，Probe 报告 `TUSHARE_REQUEST_FAILED`。服务商错误包络由客体按实际响应核验。成功原页随操作确认保存，用于日线、证券和日历重放。[外部表格 Schema](../contracts/json/plugin/tushare-table.schema.json) · [Tushare HTTP 驱动](../plugs/onlyalpha-data-source-tushare/src/http.rs) · [Tushare 协议](../plugs/onlyalpha-data-source-tushare/src/protocol.rs)
 
-`python3 scripts/unit_tests.py` 执行现有 `wit-parser` 契约单测，核对包、world 依赖、函数、资源借用和关键记录/判别项。实际组件检查还须覆盖以下行为，以独立的原件和预期为依据。
+`python3 scripts/unit_tests.py --package onlyalpha-wasm-host` 执行现有 `wit-parser` 契约单测，核对包、world 依赖、函数、资源借用和关键记录/判别项。实际组件检查还须覆盖以下行为，以独立的原件和预期为依据。
 
 - 同世界同版本但错误摘要、类型/能力声明错配、新增导入或错误资源持有时拒绝。实例化、start、metadata、validate-config 即使遇到恶意返回也无 I/O 或签名效果。通过配置核验的会话只执行当前单次操作的权能。
 - Source 原文已收到但 Recorder 尚未落盘时不交付正式输出；缺页、重复、不连续、错误光标、错误请求/响应及临时流伪回执都拒绝。Tushare 缺原采集时间或冻结复权基准不能回放。Probe 真实 I/O 执行及超时受同一边界控制。

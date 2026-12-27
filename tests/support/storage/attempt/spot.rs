@@ -302,15 +302,32 @@ async fn first_candidate(queue: &mut Queue, receipt: &Value, trace: &str, fault:
         queue.writer(0).await;
         queue.verify_all(&[(JOB, run, "COMPLETED")]).await;
         attempts(queue, run, &[(original, "SUCCEEDED")]).await;
-        let mut published = first.iter().filter(|e| e["event"] == "published");
-        let event = published.next().expect("缺少正式回测发布回执");
-        assert!(published.next().is_none());
+        let event = publication(&first);
+        original_child.check(event);
         super::assert_published(JOB, receipt, &original_child.attempt, event).await;
     } else {
         attempts(queue, run, &[(original, "ACTIVE")]).await;
         queue.unpublished_job(JOB, receipt).await;
     }
     original.clone()
+}
+
+fn publication(events: &[Value]) -> &Value {
+    let mut published = events.iter().filter(|e| e["event"] == "published");
+    let event = published.next().expect("缺少正式回测发布回执");
+    assert!(published.next().is_none());
+    event
+}
+
+fn assert_same_computation(original: &Value, recomputed: &Value) {
+    for key in [
+        "economic_sha256",
+        "economic_trace_v1_sha256",
+        "content_sha256",
+        "body_bytes",
+    ] {
+        assert_eq!(original[key], recomputed[key]);
+    }
 }
 
 pub(super) async fn budget_control() {
@@ -399,6 +416,90 @@ pub(crate) async fn execute_original(queue: &mut Queue, receipt: &Value) -> Valu
     candidate
 }
 
+pub(super) async fn recover_and_publish() {
+    let mut queue = timeout(WAIT, Queue::open()).await.unwrap();
+    let receipt = admit(&queue).await;
+    let run = receipt["run_id"].as_str().unwrap();
+    // 代理已见真实 INSERT，发布 COMMIT 尚未转发。原宿主报告未知并退出。
+    let original = first_candidate(&mut queue, &receipt, DAY_TRACE, Fault::BeforePublish).await;
+    queue.writer(0).await;
+    super::renewal::spot_ownership(&mut queue, &original).await;
+    queue
+        .expiry(JOB, original["attempt_id"].as_str().unwrap())
+        .await;
+    super::renewal::reject_expired_spot(&mut queue, &original).await;
+
+    let mut fresh = Worker::start(&queue, &[(JOB, run, "RUNNING")], Fault::Dispatch).await;
+    let child = fresh.dispatch_frozen(&queue, run).await;
+    let claimed = fresh
+        .events
+        .iter()
+        .find(|e| e["event"] == "claimed")
+        .unwrap();
+    child.check(claimed);
+    attempts(&queue, run, &[(&original, "EXPIRED"), (claimed, "ACTIVE")]).await;
+    super::renewal::check_spot_takeover(&mut queue, &original, claimed).await;
+    queue.unpublished_job(JOB, &receipt).await;
+    child.signal(Signal::CONT);
+    assert!(fresh.spot_handoff(&child).await.is_none());
+    let events = fresh.finish(true).await;
+    let recomputed = candidate(&events, DAY_TRACE);
+    child.assert_reaped(recomputed);
+    assert_same_computation(&original, recomputed);
+    let published = publication(&events);
+    child.check(published);
+
+    let terminal = [(JOB, run, "COMPLETED")];
+    queue.writer(0).await;
+    attempts(
+        &queue,
+        run,
+        &[(&original, "EXPIRED"), (recomputed, "SUCCEEDED")],
+    )
+    .await;
+    let before = queue.controls(&terminal).await;
+    assert_eq!(before[0].0, 3);
+    // 按原 Run 查全部发布，不能过滤掉旧 Attempt 的异常记录。
+    let tx = queue.client.transaction().await.unwrap();
+    tx.batch_execute("SET LOCAL ROLE onlyalpha_job_reader")
+        .await
+        .unwrap();
+    let winner = tx
+        .query_one(
+            "SELECT p.attempt_id::text, p.worker_id::text, p.attempt_number, p.fence,
+                p.binding_fingerprint, p.publication_fingerprint,
+                (SELECT count(*) FROM public.job_result_member m
+                 WHERE m.job_kind=p.job_kind AND m.run_id=p.run_id)
+         FROM public.job_publication p WHERE p.job_kind=$1 AND p.run_id=$2::text::uuid",
+            &[&JOB, &run],
+        )
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(child.attempt, winner.get::<_, &str>(0));
+    assert_eq!(published["worker_id"], winner.get::<_, &str>(1));
+    assert_eq!(winner.get::<_, i32>(2), 2);
+    assert_eq!(winner.get::<_, i64>(3), child.fence);
+    assert_eq!(receipt["binding_fingerprint"], winner.get::<_, &str>(4));
+    assert_eq!(
+        published["publication_fingerprint"],
+        winner.get::<_, &str>(5)
+    );
+    assert_eq!(winner.get::<_, i64>(6), 4);
+    let restarted = Worker::start(&queue, &terminal, Fault::None)
+        .await
+        .finish(true)
+        .await;
+    assert!(super::only_idle(
+        &restarted,
+        published["generation"].as_str().unwrap()
+    ));
+    queue.writer(0).await;
+    assert_eq!(queue.controls(&terminal).await, before);
+    super::assert_published(JOB, &receipt, &child.attempt, published).await;
+    queue.close().await;
+}
+
 pub(super) async fn replay() {
     let _stage = super::super::Stage::start("replay");
     let mut queue = timeout(WAIT, Queue::open()).await.unwrap();
@@ -466,14 +567,7 @@ pub(super) async fn replay() {
         ],
     )
     .await;
-    for key in [
-        "economic_sha256",
-        "economic_trace_v1_sha256",
-        "content_sha256",
-        "body_bytes",
-    ] {
-        assert_eq!(original[key], recomputed[key]);
-    }
+    assert_same_computation(original, recomputed);
     queue.unpublished_job(JOB, &receipt).await;
     cancel_manual(&receipt).await;
     queue.expiry(JOB, &child.attempt).await;

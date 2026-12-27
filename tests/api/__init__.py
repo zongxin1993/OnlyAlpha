@@ -16,4 +16,4 @@ def run(*, linux=False) -> int:
         "http::service::tests::strict_grants_and_exact_protocol_values",
     }
     return (backend.run_backend_tests("lib", None, lib_cases=tests)
-            or backend.run_backend_tests("api", None))
+            or backend.run_backend_tests("api", None, functional=True))

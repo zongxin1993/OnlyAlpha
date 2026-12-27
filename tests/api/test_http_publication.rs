@@ -1004,6 +1004,25 @@ impl Api {
         perpetual: bool,
     ) -> [MinuteRun; 2] {
         let prep = self.minute_request(origin, perpetual);
+        if perpetual {
+            // 三个参考角色都已授权，且与成交柱共用同一 Integration。
+            // 只替换来源身份，保留所有其他字段及本轮随后要成功使用的命令对。
+            assert_eq!(prep["source"]["source_id"], "binance.usdm.contract.archive");
+            assert!(!queue.consumed(&prep).await);
+            let before = queue.ledger().await;
+            for role in ["mark", "index", "funding"] {
+                let mut wrong = prep.clone();
+                wrong["source"]["source_id"] = format!("binance.usdm.{role}.archive").into();
+                assert_eq!(
+                    self.call(&self.writer, "backtests/preparations", Some(&wrong), 400)
+                        .await,
+                    json!({"code":"INVALID"}),
+                    "{role} 不能代替成交柱"
+                );
+                assert!(!queue.consumed(&prep).await);
+            }
+            assert_eq!(queue.ledger().await, before, "错角色请求改变了账本");
+        }
         // 两份修订都已正式发布。错市场不得消耗准备与创建命令，原命令仍能成功。
         let mut wrong = prep.clone();
         for key in ["strategy_id", "strategy_revision_fingerprint"] {
@@ -1412,6 +1431,18 @@ async fn run_pair(slot: &'static str, installed: &Value, release: &Value, cancel
     let generation = string(&installed["runtime_generation_fingerprint"]);
     let mut queue = Queue::open().await;
     let fixture = preparation_fixture();
+    if slot == "B" && !cancel {
+        let before = queue.ledger().await;
+        crate::market_rule_fixture::assert_unissued_minute_releases(
+            &queue.client,
+            &binary(slot),
+            OWNER,
+            installed,
+            &fixture,
+        )
+        .await;
+        assert_eq!(queue.ledger().await, before, "查验未签发清单改变了账本");
+    }
     let mut source = fixture["sources"]["recorded_a"].clone();
     let research = if slot == "A" {
         Vec::from(

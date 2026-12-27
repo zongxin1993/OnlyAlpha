@@ -53,7 +53,7 @@ BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/
 
 产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
 
-根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本、常驻和单批执行入口及参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `scripts/backend_tests.py --test cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
+根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本、常驻和单批执行入口及参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `python3 scripts/func_tests.py --package onlyalpha --test cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
 
 ### Web 工程与宿主边界
 

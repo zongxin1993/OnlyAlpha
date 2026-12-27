@@ -81,6 +81,7 @@ pub use implementation_artifact::ImplementationArtifact;
 
 ```sh
 python3 scripts/unit_tests.py --package onlyalpha-calculation
+python3 scripts/func_tests.py --package onlyalpha-calculation
 cargo doc -p onlyalpha-calculation --no-deps
 ```
 

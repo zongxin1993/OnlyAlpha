@@ -456,7 +456,7 @@ pub(super) async fn exact_preparation() {
         &fixture["release_a"],
     );
     for (field, value, error) in [
-        ("instrument_id", json!("ETHUSDT.BINANCE"), "DENIED"),
+        ("instrument_id", json!("ETHUSDT.BINANCE"), "INVALID"),
         ("instrument_id", json!(" BTCUSDT.BINANCE"), "INVALID"),
         (
             "market_data_revision_fingerprint",

@@ -4,7 +4,7 @@
 
 ## 日常开发
 
-`cargo test --locked --workspace` 默认只运行不需要额外工件、行情原件或实库配置的测试。它不会执行根包的 `storage`、`preflight` 混合目标。这两个目标还包含常规功能用例，日常请通过 `scripts/backend_tests.py` 验证。该入口与实库专项均显式启用 `backend-test`，按各自的用例清单执行，测试特性不授予数据库权限。
+`cargo test --locked --workspace` 默认只运行不需要额外工件、行情原件或实库配置的测试。它不会执行根包的 `storage`、`preflight` 混合目标。这两个目标还包含常规功能用例，日常请通过 `python3 scripts/func_tests.py --package onlyalpha` 验证。该入口与实库专项均显式启用 `backend-test`，按各自的用例清单执行，测试特性不授予数据库权限。
 
 插件工件测试使用 `wasm-test`，币安整日输入验收使用 `day-evidence-test`，归档回放使用 `archive-replay-test`。各入口仅为选中的目标启用对应特性。明确选择专项后，缺少必要输入、测试未挂载或用例未执行都须报错。真实外部服务仍需独立授权。不要用 `--all-features` 替代各专项的准备和验证。
 
@@ -15,14 +15,14 @@
 - 修改 Worker 调度、取消或进程管理，按影响选择调度、控制或生命周期组。涉及真实接管、外部服务等受控条件时，按授权取证。缺少必要条件时明确未验收的部分，可继续处理独立工作。
 - 纯文档修改检查引用、规则和示例命令的一致性。仅当文档同时参与构建或作为测试输入时，补验其消费者。
 
-`scripts/*_tests.py` 只负责参数、调度和退出状态，不在入口编写用例。`unit_tests.py`、`plug_tests.py`、`backend_tests.py` 分别负责 `crates/` 各库、`plugs/` 各插件主包和根包 `onlyalpha`，分开统计单元测试和常规功能测试。正式 HTTP、MCP、故障回归和发行验证分别由 `api_tests.py`、`mcp_tests.py`、`issue_tests.py`、`release_tests.py` 调度。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
+`scripts/*_tests.py` 只负责参数、调度和退出状态，不在入口编写用例。`crates/` 各库和根包 `onlyalpha` 按测试类型选择入口。单元测试由 `unit_tests.py` 调度，常规功能测试由 `func_tests.py` 调度。`plugs/` 各插件主包通过 `plug_tests.py` 单独运行，分开统计两类测试。正式 HTTP、MCP、故障回归和发行验证分别由 `api_tests.py`、`mcp_tests.py`、`issue_tests.py`、`release_tests.py` 调度。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
 
 仓库测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。下表列出各入口的默认范围，日常按需选择。首次构建或锁文件更新后，可先用 `cargo fetch --locked` 准备依赖。测试构建和发现使用本机缓存。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
 
 | 命令 | 检查内容 | 运行时机 |
 | --- | --- | --- |
-| `python3 scripts/unit_tests.py` | [库单测、功能测试与 Rust 文档测试](#库测试) | 库或调用契约变化时按包、目标选择 |
-| `python3 scripts/backend_tests.py` | [根包单测和常规功能测试](#backend-常规测试) | Backend 或其接线变化时按目标选择 |
+| `python3 scripts/unit_tests.py` | [各库](#库测试)的单元测试和[根包](#backend-常规测试)的库、二进制单元测试 | 修改模块内部逻辑时按包或目标选择 |
+| `python3 scripts/func_tests.py` | [各库](#库测试)的集成测试和 Rust 文档测试，以及[根包常规功能测试](#backend-常规测试) | 修改公开接口或 Backend 接线时按包或目标选择 |
 | `python3 scripts/plug_tests.py` | 各插件主包的[单元测试和离线功能测试](plugin_testing.md) | 按受影响的插件和目标选择，工件按需 |
 | `python3 scripts/issue_tests.py --area offline` | 测试选择、工件、隔离和故障处理的离线回归 | 相关测试工具、构建或隔离流程变化时 |
 | `python3 scripts/issue_tests.py --area cache` | 缓存、运行状态、任务预算和分块传输的具名回归 | 改动资源生命周期或相应业务行为时按需选用 |
@@ -51,9 +51,9 @@ MCP 默认使用实际回环监听器和 rmcp 客户端。用原始 POST 验证�
 
 ### 集成与阶段验收
 
-**完整离线回归。** 运行上表的全库测试（含文档测试）、Runtime 完成诊断、Backend 常规测试、插件默认范围和 `issue_tests.py --area offline`。全库只跑一次。离线回归不执行实库、签发、接管、发行等专项，也不代表正式接口通过。
+**完整离线回归。** 分别运行 `python3 scripts/unit_tests.py` 和 `python3 scripts/func_tests.py`，再验证 Runtime 完成诊断、插件默认范围和 `issue_tests.py --area offline`。两个默认入口已覆盖 Backend 的单元测试和常规功能测试。离线回归不执行实库、签发、接管、发行等专项，也不代表正式接口通过。
 
-**持续集成。** [工作流](../.github/workflows/quality.yml)对推送到 `master` 的代码和面向 `master` 的 PR 异步执行完整离线回归。核对整次推送或 PR 合并结果，只有变更全部属于普通、不可执行的文档文件时才跳过上述回归。范围包括 `docs/` 中的 Markdown、各级 `README.md`、各库的 `BENCHMARK.md` 和根目录的 `AGENTS.md`、`CONTEXT.md`。代码与文档混改、无法确定差异或手动触发时执行完整范围。HTTP/OpenAPI 与 MCP 分别执行非空的实际接口用例。CI 启动 Backend、插件和离线回归入口时只继承标准输入、输出和错误流，保留入口原有的输入检查。
+**持续集成。** [工作流](../.github/workflows/quality.yml)对推送到 `master` 的代码和面向 `master` 的 PR 异步执行完整离线回归。核对整次推送或 PR 合并结果，只有变更全部属于普通、不可执行的文档文件时才跳过上述回归。范围包括 `docs/` 中的 Markdown、各级 `README.md`、各库的 `BENCHMARK.md` 和根目录的 `AGENTS.md`、`CONTEXT.md`。代码与文档混改、无法确定差异或手动触发时执行完整范围。单元测试作业运行 `scripts/unit_tests.py`，离线矩阵的 `func` 作业独立运行 `scripts/func_tests.py`，Backend 用例随对应任务运行。HTTP/OpenAPI 与 MCP 分别执行非空的实际接口用例。CI 启动默认单元测试、功能测试、插件、HTTP、MCP 和离线回归入口时只继承标准输入、输出和错误流，保留入口原有的输入检查。
 
 **集中验证。** 重要模块集成时执行完整离线回归和相关跨模块场景。主要功能成型后，在阶段验收中集中验证整日回放、持久化、真实接口、故障恢复和资源边界，发行前按发行规则验证。负责人明确要求全量测试时按约定范围执行。外部服务、Web 整体和跨平台复跑仍需明确授权，专项要求以相应契约和阶段清单为准。
 
@@ -85,10 +85,10 @@ MCP 默认使用实际回环监听器和 rmcp 客户端。用原始 POST 验证�
 
 ```bash
 python3 scripts/unit_tests.py --package onlyalpha-json
-python3 scripts/unit_tests.py --package onlyalpha-json --case strict_json_tests::rejects_decoded_duplicate_keys_at_every_depth
+python3 scripts/unit_tests.py --package onlyalpha-json --lib --case strict_json_tests::rejects_decoded_duplicate_keys_at_every_depth
 python3 scripts/plug_tests.py --package onlyalpha-data-source-local --lib
 python3 scripts/plug_tests.py --package onlyalpha-market-crypto --test spot_simulation
-python3 scripts/backend_tests.py --test cli
+python3 scripts/func_tests.py --package onlyalpha --test cli
 python3 scripts/issue_tests.py --area worker-local --group control
 ```
 
@@ -98,24 +98,28 @@ python3 scripts/issue_tests.py --area worker-local --group control
 
 ```bash
 env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/issue_tests.py --area worker-local --group lifecycle
-env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/backend_tests.py --test preflight
+env -i HOME="$HOME" USER="$USER" PATH="$PATH" TMPDIR="$TMPDIR" python3 scripts/func_tests.py --package onlyalpha --test preflight
 ```
 
 Backend 快测逐目标构建，列出完整用例和忽略列表各一次。构建前后和整组收尾核对源码内容，每次发现和执行前后核对构建参数、环境、测试程序和对应 Backend 实物。末次核对失败使本批失效。只复用 Cargo 构建缓存，同一调用内复用已核实的目标和发现列表。各组使用独立初态，不复用业务结果。同一 Cargo 输出目录的 Backend 快测共用 `debug/OnlyAlpha`，入口仅在该目录内串行构建和验证，退出即释放。不同输出目录可并行。直接运行的 Cargo 命令不参与排队，若替换了工件，本批快测失败。
 
 ## Backend 常规测试
 
-[Backend 入口](../scripts/backend_tests.py)核对根包的 Cargo 目标、源码和工件，分别汇总单元测试和常规功能测试。直接运行即可完成默认范围，入口自行隔离预检环境。它不接收数据库、业务凭据、账户或部署输入。
+只验证 Backend 时，用 `--package onlyalpha` 指定根包。下列两条命令分别运行全部根包单测和常规功能测试。两个入口都核对根包的 Cargo 目标、源码和工件，不接收数据库、业务凭据、账户或部署输入。常规功能测试自行隔离预检环境。
 
-| 选择 | 执行范围 |
-| --- | --- |
-| `--lib`、`--bin OnlyAlpha` | 分别运行根库和可执行程序中挂载的全部单元测试 |
-| `--test cli` | 当前构建可用的 CLI 用例，包括参数冲突、权限拒绝及进程管道 |
-| `--test preflight` | 在最小环境中精确运行连接前的两个配置反例 |
-| `--test storage` | 执行能力、调度时限、首次认领及续租顺序，无需数据库 |
-| `--list` | 只列选择方式与边界，不编译、不运行 |
+```bash
+python3 scripts/unit_tests.py --package onlyalpha
+python3 scripts/func_tests.py --package onlyalpha
+```
 
-选定一个目标后，可加 `--case <完整用例名>`。例如 `python3 scripts/backend_tests.py --test cli --case version_reports_the_workspace_release`。每个目标分别读取完整清单和忽略清单，空单测目标、未登记目标、漏跑、重复或忽略常规用例均失败。根包关闭了集成测试自动发现。新增功能用例要挂载到 [Cargo 目标](../Cargo.toml) 并登记调度范围，新增模块单测须从相应源码入口可达。
+| 入口 | 指定根包后可选的目标 | 执行范围 |
+| --- | --- | --- |
+| [unit_tests.py](../scripts/unit_tests.py) | `--lib` 或 `--bin OnlyAlpha` | 分别运行根库和可执行程序中挂载的全部单元测试 |
+| [func_tests.py](../scripts/func_tests.py) | `--test cli` | 当前构建可用的 CLI 用例，包括参数冲突、权限拒绝及进程管道 |
+| `func_tests.py` | `--test preflight` | 在最小环境中精确运行连接前的两个配置反例 |
+| `func_tests.py` | `--test storage` | 执行能力、调度时限、首次认领及续租顺序，无需数据库 |
+
+根包使用 `--case <完整用例名>` 时必须同时指定目标。例如 `python3 scripts/func_tests.py --package onlyalpha --test cli --case version_reports_the_workspace_release`。每个目标分别读取完整清单和忽略清单，空单测目标、未登记目标、漏跑、重复或忽略常规用例均失败。根包关闭了集成测试自动发现。新增功能用例要挂载到 [Cargo 目标](../Cargo.toml) 并登记调度范围，新增模块单测须从相应源码入口可达。
 
 Storage 目标包含常规、实库、故障与发行用例。完整目标的发现清单须与所有登记分组的并集相等，条件编译的子集也不得出现未知用例。只有指定的签发辅助用例可标记忽略，由所属专项精确调度。常规选择不能经单例参数进入专项。首次认领的常规测试与独立调度专项共用测试源码，分别核对各自的实际目标。常规结果不抵扣部署、真实接管和正式 CLI 验收。
 
@@ -123,34 +127,37 @@ Storage 目标包含常规、实库、故障与发行用例。完整目标的发
 
 ## 库测试
 
-在仓库根目录运行全库测试。无参数与 CI 的执行范围一致。
+在仓库根目录运行以下两条命令，可覆盖全部基础库和 Backend 的常规测试。两者都支持单独使用 `--list` 查看范围。
 
 ```bash
 python3 scripts/unit_tests.py
+python3 scripts/func_tests.py
 ```
 
-脚本读取 Cargo 工作区元数据，只选择 `crates/` 下的 Rust 库。每个库的 `--lib` 目标运行源码内联单测和 `src/tests/` 挂载的单测。每个库根目录 `tests/` 中由 Cargo 识别的集成目标分别运行，按功能测试统计。没有集成目标的库仍运行单测。共享辅助模块和夹具随目标加载。库测试无需启动应用、连接数据库或访问外部服务。插件、Backend、示例和基准不在此入口的执行范围内。
+两个入口从 Cargo 工作区元数据发现 `crates/` 下的 Rust 库，按测试类型选择目标。`unit_tests.py` 运行各库 `--lib` 中的内联单测和 `src/tests/` 挂载的单测。`func_tests.py` 分别运行各库 `tests/` 下由 Cargo 识别的集成目标和公开接口的 Rust 文档测试。共享辅助模块和夹具随目标加载。库测试无需启动应用、连接数据库或访问外部服务。根包范围见 [Backend 常规测试](#backend-常规测试)。插件、示例和基准单独验证。
 
-本机全库和不带目标筛选的单包测试同时执行 Rust 文档测试，单列统计。它们验证公开接口的使用边界，包括应被编译器拒绝的 `compile_fail` 反例。仅验证文档时用 `python3 scripts/unit_tests.py --doc`，可加 `--package <完整包名>`。明确选择文档测试却没有用例、发现忽略项、逐例结果与汇总不符或命令失败均返回非零。其他定向或受控批次保持各自范围。
+Rust 文档测试在宿主机运行，单列统计。它们验证公开接口的使用边界，包括应被编译器拒绝的 `compile_fail` 反例。仅验证文档时用 `python3 scripts/func_tests.py --doc`，可加 `--package <完整库包名>`。明确选择文档测试却没有用例、发现忽略项、逐例结果与汇总不符或命令失败均返回非零。
+
+`--linux` 必须放在最后，不能与 `--package`、`--doc` 或 `--completion-diagnostic` 同用。`python3 scripts/unit_tests.py --linux` 运行 `crates/` 各库单测，`python3 scripts/func_tests.py --linux` 运行 `crates/` 各库集成测试。根包和库文档测试仍通过宿主机入口验证。
 
 `python3 scripts/unit_tests.py --completion-diagnostic` 只为 Runtime 单测启用对应诊断特性，精确核对完成记录编码长度和上限分支。该结果不代替默认特性的库测试。
 
-以 [Account](../crates/account/README.md) 为例，下面的命令依次选择整库、单元测试、估值功能测试和其中一个用例。
+以 [Account](../crates/account/README.md) 为例，下面的命令依次选择本库单元测试、本库功能测试、估值集成目标和其中一个用例。
 
 ```bash
 python3 scripts/unit_tests.py --package onlyalpha-account
-python3 scripts/unit_tests.py --package onlyalpha-account --lib
-python3 scripts/unit_tests.py --package onlyalpha-account --test valuation
-python3 scripts/unit_tests.py --package onlyalpha-account --test valuation --case same_scope_unfunded_position_history_cannot_create_account_equity
+python3 scripts/func_tests.py --package onlyalpha-account
+python3 scripts/func_tests.py --package onlyalpha-account --test valuation
+python3 scripts/func_tests.py --package onlyalpha-account --test valuation --case same_scope_unfunded_position_history_cannot_create_account_equity
 ```
 
-`--package` 使用完整 Cargo 包名。单独指定包时运行两类测试的所有未忽略用例，并报告忽略数。`--lib`、`--test <目标名>` 和 `--doc` 互斥。`--case` 按完整用例名精确匹配，未限定目标时先查找该包的单测和集成目标。名称重复时必须指定目标。指定的目标或用例不存在、选中忽略项、没有可执行用例或必需项缺失时，命令以非零状态退出。按包选择不能与交易黄金组、完成诊断、回测输入专项或受控全库模式混用。
+`--package` 使用完整 Cargo 包名，只运行所选入口下该包的测试。单元测试可加 `--lib` 指定库目标，功能测试可加 `--test <目标名>` 指定一个集成目标。`--case <完整用例名>` 在当前入口选中的单包范围内精确匹配，集成用例重名时须用 `--test` 指定目标。选定集成目标或单例后不再运行文档测试。没有集成目标的库仍可验证文档用例。指定的目标或用例不存在、选中忽略项、没有可执行用例或必需项缺失时，命令以非零状态退出。按包选择不能与交易黄金组、完成诊断、回测输入专项或受控全库模式混用。
 
 CI 调度和各项结果的适用范围见[集成与阶段验收](#集成与阶段验收)。
 原 Gateway v1 协议及其验证入口已按 [ADR 0153](adr/0153-retire-gateway-v1.md)清退。现行插件契约以版本化 WIT 为准。
 日常快测按影响选择库与具名黄金项。正式验证按[部署与验证决策](adr/0159-linux-container-deployment-and-verification.md)选择对应入口，保留依赖方向检查和 Cargo 的库目标。
 
-按包名和目标区分不同库的同名测试，逐个核对所属包、源码路径、目标类型、工件身份、完整清单和忽略清单。全库模式下任一目标为空、用例被忽略、漏跑、重复、汇总与逐例记录不符或退出异常均失败。每个目标只输出一份测试汇总。用例需要启动子测试进程时，自行捕获并验证子进程的输出与退出状态。全部成功后分别报告单元测试和功能测试的用例数。
+按包名和目标区分不同库的同名测试，逐个核对所属包、源码路径、目标类型、工件身份、完整清单和忽略清单。全库模式下任一目标为空、用例被忽略、漏跑、重复、汇总与逐例记录不符或退出异常均失败。每个目标只输出一份测试汇总。用例需要启动子测试进程时，自行捕获并验证子进程的输出与退出状态。全部成功后，各入口报告所选类型的用例数。
 
 全库、按包和交易黄金组构建关闭调试信息，对第三方依赖做一级优化，保留调试断言和溢出检查。`--backtest-input` 局部快测沿用 Cargo 默认测试配置。按 Cargo 元数据找出插件的 `cdylib` 目标，与[组件登记表](../tests/support/libraries.py)逐项核对包名、目录和目标。新增未登记组件、遗漏或错绑均失败。组件不参与库测试构建与执行。
 
@@ -330,7 +337,7 @@ python3 scripts/unit_tests.py --trading-golden all
 
 每次指定一个完整组名，可选 `order`、`position`、`settlement`、`account`、`risk`、`execution`、`runtime`、`runtime-long` 或 `all`。`settlement` 同时检查结算和费用，`execution` 包含执行、交易历史分段、策略账本、券商协议和模拟券商。`runtime-long` 包含 500 和 513 个闭合周期的回调与同会话 1,000、2,000、4,000 笔内核交易。历史增长、跨段恢复或长负载改动须运行相关长例。日常 `runtime` 不重复这两项。`all` 含长组，按 Cargo 包和测试全名合并去重。[库测试调度模块](../tests/support/libraries.py)中的 `TRADING_GOLDEN` 列出实际范围。重复参数、空值、缩写、未知组名和与 `--backtest-input` 混用均会失败。
 
-库测试入口先核对工作区、包路径和依赖方向，每个选中的测试目标只构建一次。交易黄金组和回测输入专项仅选择需要的 `--lib` 目标。全库和 `all` 将 `runtime` 快组的两个包单独放在同一次 Cargo 调用中，避免其他根包合并依赖特性后改变待核对的 Runtime 测试程序。各次构建单独核对 Cargo 消息，再核对全批的包与目标组合唯一、工件路径互不重复。单包和快组不扩大选择。每个交易库按完整必需集合核对 `--list` 与 `--list --ignored`，再用 `--exact` 执行本次选中的用例。无参数时仍执行所有库，各交易库只跑一次完整集合。逐项结果、过滤数、汇总与退出码必须一致。必需用例缺失、重名、被忽略、少跑或多跑，输出截断或测试目标变化，均以非零退出。比较耗时时分别记录构建缓存命中情况、准备、发现、执行、核对及入口总用时。
+单元测试入口先核对工作区、包路径和依赖方向，每个选中的测试目标只构建一次。交易黄金组和回测输入专项仅选择需要的 `--lib` 目标。全库和 `all` 将 `runtime` 快组的两个包单独放在同一次 Cargo 调用中，避免其他根包合并依赖特性后改变待核对的 Runtime 测试程序。各次构建单独核对 Cargo 消息，再核对全批的包与目标组合唯一、工件路径互不重复。单包和快组不扩大选择。每个交易库按完整必需集合核对 `--list` 与 `--list --ignored`，再用 `--exact` 执行本次选中的用例。无参数时运行所有库及根包的单元测试，各交易库只跑一次完整集合。逐项结果、过滤数、汇总与退出码必须一致。必需用例缺失、重名、被忽略、少跑或多跑，输出截断或测试目标变化，均以非零退出。比较耗时时分别记录构建缓存命中情况、准备、发现、执行、核对及入口总用时。
 
 受控库测试的准备时间包括冻结源码、校验并展开依赖。元数据、目标构建、工件摘要、发现、执行、核对和收尾分别计时。执行时间包含启动目标进程和读取完整结果，单个测试程序自己的用时以 libtest 汇总为准。整批入口总用时不能计作准备或回测用时。
 
@@ -340,7 +347,7 @@ python3 scripts/unit_tests.py --trading-golden all
 
 ## 功能测试与专项验证
 
-Rust 库的 Cargo 集成目标属于功能测试，由[库测试入口](#库测试)统一调度。性能基准归所属库的 `benches/`。各插件自身的测试按[插件验证](plugin_testing.md)运行。Backend 一期第 2 步的回测输入综合验收只调用 Binance 数据插件的 `backtest-input-evidence` 集成目标。
+Rust 库的 Cargo 集成目标属于功能测试，由 [func_tests.py](../scripts/func_tests.py) 调度，选择方式见[库测试](#库测试)。性能基准归所属库的 `benches/`。各插件自身的测试按[插件验证](plugin_testing.md)运行。Backend 一期第 2 步的回测输入综合验收只调用 Binance 数据插件的 `backtest-input-evidence` 集成目标。
 
 一期 Backend 功能测试放在根 `tests/`。按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 选择目标。依据用例需要的数据库、进程和工件能力选择目标。下文带 `--linux` 的命令使用现有 Linux 适配器。支持直接在本机执行的场景见各节。局部快测只核对显式选择的可移植用例，不抵扣正式工件、身份和进程监督检查。运行成品无需工具链或 Docker。若入口、工件或角色缺失，停在该步骤，不回退或计作通过。
 
@@ -362,7 +369,7 @@ python3 scripts/issue_tests.py --area cli --linux
 
 ### 本机无凭据预检
 
-`python3 scripts/backend_tests.py --test preflight` 不接收登录、配对或业务输入。入口锁定构建一个预检目标，核对完整的具名清单及忽略列表，默认单线程精确执行缺少 PostgreSQL 配置和拒绝非测试库两个反例。内层必须在连接前返回预期错误，外层按实际发现与执行结果报告未执行项。完整预检失败时不会自动改跑局部检查。
+`python3 scripts/func_tests.py --package onlyalpha --test preflight` 不接收登录、配对或业务输入。入口锁定构建一个预检目标，核对完整的具名清单及忽略列表，默认单线程精确执行缺少 PostgreSQL 配置和拒绝非测试库两个反例。内层必须在连接前返回预期错误，外层按实际发现与执行结果报告未执行项。完整预检失败时不会自动改跑局部检查。
 
 这两个用例还检查 [PostgreSQL 与 ClickHouse 不可达时的命令装配](../tests/support/preflight/unreachable.rs)。用模拟回环地址和合成标记逐项核对字段、角色、参数和端口。访问故障侧配置、错端、漏项、额外输入或标记残留均失败。局部装配不监听端口、不执行合成命令。两次配置错误检查仍调用真实子进程，核对退出码 101 和精确错误。局部结果不证明系统隔离、真实连接或驱动超时。
 
@@ -480,7 +487,7 @@ T8 只改变读取分批，按[回测输入契约](../crates/runtime/src/trading
 
 原租约仍有效、映像代次不符、三次丢回执后耗尽尝试或原取消恢复时，单作业无交互对照只接受同一 Worker 和预期代次的 `worker_ready`、`idle` 两帧。耗尽时还须从数据库逐条核实三次认领和三次过期。每个接管用例正常结束前确认写会话已退出、显式释放观察锁并等待观察连接任务结束。下一例仍独立核实服务端状态。
 
-本机 `python3 scripts/backend_tests.py --test cli` 还会直接调用 `OnlyAlpha worker`，核对未绑定的二进制在打开业务连接前拒绝执行。该用例不验证带授权的认领。
+本机 `python3 scripts/func_tests.py --package onlyalpha --test cli` 还会直接调用 `OnlyAlpha worker`，核对未绑定的二进制在打开业务连接前拒绝执行。该用例不验证带授权的认领。
 
 #### Worker 目标环境验证
 
@@ -593,6 +600,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 | `attempt::renewal_loses_after_lock_expiry` | 原租约有效时受阻，在锁上限内跨期放行。共用资格判定返回 `Lost`，事务零更新并回滚 |
 | `attempt::renewal_lock_timeout` | 实际续租先收到 PostgreSQL 锁超时，核对回滚、原会话撤销和独立重开 |
 | `attempt::mixed_queue_same_timestamp` | 仅控制受理取时，按三份 RESEARCH、两份 BACKTEST 原回执重开。核对现货优先、同类 ID、跨页上界、前两项忙、异代排除和两份真实派发输入 |
+| `attempt::spot_recovery_publishes_original_run` | 仅用 `python3 scripts/issue_tests.py --area storage-takeover --case attempt::spot_recovery_publishes_original_run --linux` 在 `spot` 诊断空间执行。整日回测在发布 COMMIT 前断连，原宿主退出、租约到期后旧 Attempt 的成功收尾影响零行。新 Attempt 持权期间单独替换为旧围栏必须失权。原 Run 两次重算结果一致，仅新 Attempt 发布四成员。重启空闲后独立冷读并核对错误主体拒绝。只新增一笔回测，不计入正式两批或拒绝帧组 |
 | `attempt::spot_rejects_previous_attempt` | 同一 Run 的原响应通过对照，再对新 Attempt 的请求拒绝旧响应 |
 | `attempt::spot_rejects_inconsistent_failure` | 原请求和拒绝与父端复算矛盾，拒绝候选并核对故障归属 |
 | `attempt::spot_deterministic_failure_is_final` | 确定性拒绝首次即终态，重启后仍无额外认领 |

@@ -50,6 +50,8 @@ Authority 管理作用域内序列和结算投影，通过 checkpoint / restore 
 在仓库根目录执行：
 
 ```sh
+python3 scripts/unit_tests.py --package onlyalpha-settlement
+python3 scripts/func_tests.py --package onlyalpha-settlement
 python3 scripts/unit_tests.py --trading-golden settlement
 cargo doc -p onlyalpha-settlement --no-deps
 ```
