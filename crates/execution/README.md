@@ -120,6 +120,8 @@ pub use backtest_result::{BacktestResult, TranscriptDraft};
 在仓库根目录执行：
 
 ```sh
+python3 scripts/unit_tests.py --package onlyalpha-execution
+python3 scripts/func_tests.py --package onlyalpha-execution
 python3 scripts/unit_tests.py --trading-golden execution
 cargo doc -p onlyalpha-execution --no-deps
 ```

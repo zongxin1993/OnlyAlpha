@@ -266,21 +266,24 @@ async fn check_ownership(control: &Transaction<'_>, owner: lease::Identity<'_>) 
     );
 }
 
-pub(super) async fn spot_ownership(queue: &mut Queue, event: &Value) {
-    let owner = lease::Identity {
+// 该场景没有取消请求。回测每次认领使 Run 和 Attempt 的序号同步递增。
+fn spot_identity(event: &Value) -> lease::Identity<'_> {
+    let number = event["attempt_number"].as_i64().unwrap();
+    lease::Identity {
         kind: RunCommandKind::Backtest,
         run: event["run_id"].as_str().unwrap(),
         attempt: event["attempt_id"].as_str().unwrap(),
         worker: event["worker_id"].as_str().unwrap(),
-        number: event["attempt_number"]
-            .as_i64()
-            .unwrap()
-            .try_into()
-            .unwrap(),
-        revision: 1,
+        number: number.try_into().unwrap(),
+        revision: number,
         state: "RUNNING",
         fence: event["fencing_token"].as_i64().unwrap(),
-    };
+    }
+}
+
+pub(super) async fn spot_ownership(queue: &mut Queue, event: &Value) {
+    let owner = spot_identity(event);
+    assert_eq!(owner.number, 1);
     let control = queue.client.transaction().await.unwrap();
     limits::apply(&control).await.unwrap();
     let (run, attempts) = lease::lock(&control, owner.kind, owner.run, false)
@@ -291,6 +294,44 @@ pub(super) async fn spot_ownership(queue: &mut Queue, event: &Value) {
     assert_eq!(attempts.len(), 1);
     check_ownership(&control, owner).await;
     control.rollback().await.unwrap();
+}
+
+pub(super) async fn reject_expired_spot(queue: &mut Queue, original: &Value) {
+    let owner = spot_identity(original);
+    // 原写者已退出，尚未发起接管。持单写锁和原 Run 锁执行发布路径的成功收尾 SQL。
+    let tx = queue.publication_probe("BACKTEST", owner.run).await;
+    assert!(
+        tx.query_opt(&owner.finish_sql(), &owner.args())
+            .await
+            .unwrap()
+            .is_none(),
+        "已过期的原 Attempt 仍可写入成功终态"
+    );
+    tx.rollback().await.unwrap();
+}
+
+pub(super) async fn check_spot_takeover(queue: &mut Queue, original: &Value, claimed: &Value) {
+    use lease::Eligibility::{Active, Lost};
+    let old = spot_identity(original);
+    let current = spot_identity(claimed);
+    let tx = queue.client.transaction().await.unwrap();
+    limits::apply(&tx).await.unwrap();
+    let (run, attempts) = lease::lock(&tx, current.kind, current.run, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.get::<_, i64>(1), 2);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(current.eligibility(&tx).await.unwrap().1, Active);
+    assert_eq!(old.eligibility(&tx).await.unwrap().1, Lost);
+    // 只替换围栏，排除租约自然过期、修订和作业身份变化造成的假阳性。
+    let stale = lease::Identity {
+        fence: old.fence,
+        ..current
+    };
+    assert_eq!(stale.eligibility(&tx).await.unwrap().1, Lost);
+    assert_eq!(current.eligibility(&tx).await.unwrap().1, Active);
+    tx.rollback().await.unwrap();
 }
 
 async fn crosses_deadline(queue: &Queue, original: &Original, holder: &mut Client) {

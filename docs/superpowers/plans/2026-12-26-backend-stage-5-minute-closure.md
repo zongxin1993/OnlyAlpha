@@ -39,9 +39,9 @@ git diff --check HEAD
 cargo metadata --locked --no-deps --format-version 1
 cargo build --locked -p onlyalpha --bin OnlyAlpha
 python3 scripts/unit_tests.py
+python3 scripts/func_tests.py
 python3 scripts/unit_tests.py --completion-diagnostic
 python3 scripts/plug_tests.py
-python3 scripts/backend_tests.py
 python3 scripts/api_tests.py
 python3 scripts/mcp_tests.py
 python3 scripts/issue_tests.py --area offline

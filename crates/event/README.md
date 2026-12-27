@@ -43,7 +43,8 @@ pub use ports::*;
 在仓库根目录执行：
 
 ```sh
-python3 scripts/unit_tests.py
+python3 scripts/unit_tests.py --package onlyalpha-event
+python3 scripts/func_tests.py --package onlyalpha-event
 cargo doc -p onlyalpha-event --no-deps
 ```
 

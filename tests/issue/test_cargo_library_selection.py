@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import redirect_stderr, redirect_stdout
+from collections import Counter
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -193,7 +194,7 @@ def check_doctests():
 
 
 def check_library_targets():
-    """同名目标跨库隔离，默认批次必须同时核销单测和功能测试。"""
+    """同名目标跨库隔离，构建时即按类别选择，混入另一类工件必须拒绝。"""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         workspace, records = {}, []
@@ -208,45 +209,146 @@ def check_library_targets():
                 path.parent.mkdir(parents=True)
                 path.touch()
                 target = dict(kind=[kind], name=key, test=True, src_path=str(path),
-                              crate_types=["lib" if kind == "lib" else "bin"])
+                              crate_types=["lib" if kind == "lib" else "bin"], doctest=kind == "lib")
                 targets.append(target)
                 output = root / f"{name}-{key}"
                 output.touch()
                 records.append(dict(reason="compiler-artifact", package_id=name, manifest_path=str(manifest),
                                     target=target, executable=str(output), profile=dict(test=True), fresh=True))
 
-        def build(rows, **options):
+        def build(rows, *, functional=False):
             def capture(command):
-                if not options and "--tests" not in command:
-                    raise ValueError("默认构建遗漏库功能测试")
+                selected = [flag for flag in command if flag in ("--lib", "--tests", "--test")]
+                if selected != (["--test"] if functional else ["--lib"]):
+                    raise ValueError("构建选择跨越单元与功能测试边界")
+                if functional and command[command.index("--test") + 1] != "lifecycle":
+                    raise ValueError("构建了未登记的功能测试目标")
                 return "".join(json.dumps(row) + "\n" for row in (*rows, dict(reason="build-finished", success=True)))
             return libraries.library_targets(workspace, set(workspace), capture,
-                                             timing=libraries.UnitTimings(), **options)
+                                             timing=libraries.UnitTimings(), functional=functional)
 
-        targets = build(records)
-        if {(k.package, k.test) for k in targets} != {(p, t) for p in workspace for t in ("", "lifecycle")}:
-            raise ValueError("不同包的同名目标被合并")
-        if len(build(records[::2], lib_only=True)) != 2:
-            raise ValueError("定向单测扩大了构建范围")
-        # 包内重名时不能先执行第一个匹配项，再报告歧义。
-        one = {k: v for k, v in targets.items() if k.package == "onlyalpha-a"}
+        units, functions = records[::2], records[1::2]
+        for functional, rows, name in ((False, units, ""), (True, functions, "lifecycle")):
+            targets = build(rows, functional=functional)
+            if {(k.package, k.test) for k in targets} != {(p, name) for p in workspace}:
+                raise ValueError("目标类别混入或跨包合并")
+            reject("不符", build, records, functional=functional)
+            reject("缺少", build, rows[:-1], functional=functional)
+            reject("重复", build, rows + rows[-1:], functional=functional)
+            reject("不符", build, [rows[0], dict(rows[1], target=rows[0]["target"])], functional=functional)
+            reject("重复", build, [rows[0], dict(rows[1], executable=rows[0]["executable"])],
+                   functional=functional)
+        # 同包两个功能目标重名时，不能先执行第一个匹配项再报告歧义。
+        one = {libraries.LibraryTarget("onlyalpha-a", name): (Path(row["executable"]), True)
+               for name, row in zip(("lifecycle", "history"), functions)}
         with (patch.object(libraries, "library_targets", return_value=one),
               patch.object(libraries, "libtest_inventory", return_value=({"same"}, set())),
               patch.object(libraries, "run_libtest") as execute, redirect_stdout(io.StringIO())):
             for case, reason in (("same", "重复"), ("sam", "不存在")):
                 reject(reason, libraries.run_library_tests, workspace, {"onlyalpha-a"}, {}, None, {},
-                       libraries.UnitTimings(), focused=True, case=case)
+                       libraries.UnitTimings(), focused=True, case=case, functional=True)
             execute.assert_not_called()
-        reject("缺少", build, records[:-1])
-        reject("重复", build, records + records[-1:])
-        reject("不符", build, [*records[:-1], dict(records[-1], target=records[1]["target"])])
-        reject("重复", build, [*records[:-1], dict(records[-1], executable=records[0]["executable"])])
-        reject("不符", build, records, lib_only=True)
         alias = root / "linked"
         alias.symlink_to(records[-1]["executable"])
-        reject("路径", build, [*records[:-1], dict(records[-1], executable=str(alias))])
+        reject("路径", build, [functions[0], dict(functions[1], executable=str(alias))], functional=True)
+        check_rust_entries(workspace, records)
         workspace["onlyalpha-a"]["targets"][1]["src_path"] = records[3]["target"]["src_path"]
-        reject("tests/", build, records)
+        reject("tests/", build, functions, functional=True)
+        build(units)
+
+
+def check_rust_entries(workspace, records):
+    """同名用例同时存在于库单测与集成目标。通过实际参数解析核对发现和执行边界。"""
+    with patch.object(sys, "path", [str(libraries.ROOT / "scripts"), *sys.path]):
+        from unit_tests import main as unit
+        from func_tests import main as func
+
+    seen = []
+    root = ("--package", "onlyalpha")
+    package = ("--package", "onlyalpha-a")
+    programs = {r["executable"]: r["package_id"] + (".lifecycle" if r["target"]["kind"] == ["test"] else "")
+                for r in records}
+
+    def cargo(command, **kwargs):
+        if command[:2] == ["cargo", "metadata"]:
+            return b"{}"
+        rows = [r for r in records if r["package_id"] in command and
+                (("--lib" in command and r["target"]["kind"] == ["lib"]) or
+                 ("--test" in command and r["target"]["name"] in command))]
+        return "".join(json.dumps(row) + "\n" for row in (*rows, dict(reason="build-finished", success=True)))
+
+    def run(command, **kwargs):
+        if command[0] == sys.executable:
+            if Path(command[2]).name != "func_tests.py" or command[3:] != [*root, "--test", "preflight"]:
+                raise ValueError("根包局部预检未走功能测试入口")
+            seen.append("preflight")
+            return subprocess.CompletedProcess(command, 0)
+        name = "doc" if "--doc" in command else programs[command[0]]
+        if "--list" in command:
+            seen.append((name, "--ignored" in command))
+            text = "" if "--ignored" in command else "same: test\n"
+        else:
+            seen.append(name)
+            text = ("running 1 test\ntest same ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
+                    "0 measured; 0 filtered out; finished in 0.01s\n")
+        return subprocess.CompletedProcess(command, 0, text)
+
+    def host(name, required, *, local):
+        seen.append(name)
+        return SimpleNamespace(found=required or {"same"}, run=lambda *a, **kw: 0)
+
+    def linux(area, cases, *, timing):
+        seen.append(("linux", area))
+        return 0
+
+    def invoke(entry, args, status=0, *, crates=(), backend_targets=()):
+        seen.clear()
+        with (patch.object(sys, "argv", ["tests", *args]),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            try:
+                actual = entry()
+            except SystemExit as error:
+                actual = error.code
+        expected = Counter((*backend_targets, *crates))
+        expected.update((k, ignored) for k in crates for ignored in (False, True))
+        if actual != status or Counter(seen) != expected:
+            raise ValueError(f"{entry.__module__} {args} 返回 {actual}，目标 {seen}，{err.getvalue()}")
+        return out.getvalue()
+
+    with (patch.object(subprocess, "check_output", side_effect=cargo) as build, patch.object(subprocess, "run", run),
+          patch.object(libraries, "check_local_inputs"), patch.object(libraries, "library_requirements", return_value={}),
+          patch.object(libraries, "workspace_libraries", return_value=(workspace, {}, set(workspace))),
+          patch.object(backend, "check_local_inputs"), patch.object(backend, "verification_source_sha256"),
+          patch.object(backend, "verify_backend_targets"), patch.object(backend, "backend_output", nullcontext),
+          patch.object(backend, "HostTarget", host), patch.object(backend, "linux_test", linux)):
+        for entry in (unit, func):
+            if not invoke(entry, ("--list",)).strip():
+                raise ValueError("只读清单为空")
+            for args in (("--case", "same"), (*root, "--case", "same"), (*root, "--linux"), ("--list", "--linux")):
+                invoke(entry, args, 2)
+        for args in (("--doc",), ("--lib",), (*root, "--test", "cli"), (*package, "--test", "lifecycle"),
+                     (*package, "--bin", "OnlyAlpha")):
+            invoke(unit, args, 2)
+        for args in (("--doc", "--linux"), ("--test", "cli"), (*root, "--doc"), (*root, "--test", "api"),
+                     (*package, "--lib"), (*root, "--bin", "OnlyAlpha"), ("--backtest-input",),
+                     ("--completion-diagnostic",), ("--trading-golden", "runtime")):
+            invoke(func, args, 2)
+        build.assert_not_called()
+        invoke(unit, ("--linux",), backend_targets=(("linux", "unit"),))
+        invoke(func, ("--linux",), backend_targets=(("linux", "func"),))
+        roots, ordinary = ("lib", "bin"), ("cli", "preflight", "storage")
+        invoke(unit, (), crates=tuple(workspace), backend_targets=roots)
+        invoke(func, (), crates=("onlyalpha-a.lifecycle", "onlyalpha-b.lifecycle", "doc"), backend_targets=ordinary)
+        invoke(unit, root, backend_targets=roots)
+        invoke(func, root, backend_targets=ordinary)
+        invoke(unit, (*root, "--lib"), backend_targets=("lib",))
+        invoke(unit, (*root, "--bin", "OnlyAlpha", "--case", "same"), backend_targets=("bin",))
+        invoke(func, (*root, "--test", "cli"), backend_targets=("cli",))
+        invoke(unit, (*package, "--case", "same"), crates=("onlyalpha-a",))
+        invoke(func, (*package, "--case", "same"), crates=("onlyalpha-a.lifecycle",))
+        invoke(func, package, crates=("onlyalpha-a.lifecycle", "doc"))
+        invoke(func, (*package, "--doc"), crates=("doc",))
+        invoke(func, (*package, "--test", "lifecycle"), crates=("onlyalpha-a.lifecycle",))
 
 
 def check_linux_library_schedule():
@@ -283,6 +385,16 @@ def check_linux_library_schedule():
             mixed = {libraries.LibraryTarget(k): v for k, v in targets.items()}
             mixed[sibling] = (program, False)
             with patch.object(backend, "library_targets", return_value=mixed):
+                for functional in (False, True):
+                    reject("类别", backend.LinuxBuild.units, build, None, functional=functional)
+            integrations = {sibling: (program, False)}
+            for name in workspace:
+                key = libraries.LibraryTarget(name, "execution")
+                path = root / str(key)
+                path.write_bytes(str(key).encode())
+                path.chmod(0o700)
+                integrations[key] = (path, False)
+            with patch.object(backend, "library_targets", return_value=integrations):
                 _exercise_linux_units(build, None, runtime, other, last, sibling=str(sibling))
             _exercise_linux_units(build, {runtime: {"a"}, host: {"b"}}, runtime, host, None)
             _exercise_linux_units(build, {runtime: {"a"}}, runtime, None, None)
@@ -422,6 +534,10 @@ def _stop_linux_units(build, stage):
 
 
 def _exercise_linux_units(build, selected, runtime, other, last, fault=None, *, sibling=None):
+    planned = set(selected or build.libraries()[2])
+    if sibling:
+        planned = {name + ".execution" for name in planned} | {sibling}
+        runtime, other, last = (name + ".execution" for name in (runtime, other, last))
     pair = threading.Barrier(2, timeout=5)
     release = threading.Event()
     guard = threading.Lock()
@@ -449,7 +565,7 @@ def _exercise_linux_units(build, selected, runtime, other, last, fault=None, *, 
         with guard:
             started.append(name)
             if name == sibling and runtime not in finished:
-                raise AssertionError("同一库的单元测试和功能测试并发占用工作目录")
+                raise AssertionError("同一库的两个集成目标并发占用工作目录")
             if len(started) - len(finished) > 2 or (name == last and not finished):
                 raise AssertionError("第三库未等待空位")
         if other and name in (runtime, other):
@@ -470,10 +586,11 @@ def _exercise_linux_units(build, selected, runtime, other, last, fault=None, *, 
         if flags != ["--test-threads=1", *(["--exact", *cases] if selected else [])]:
             raise AssertionError(f"执行范围或单线程参数错误 {flags}")
         cwd = argv[argv.index("--workdir") + 1] if build.container else str(kwargs["cwd"])
-        if cwd != f"/source/crates/{runtime if name == sibling else name}":
+        package = name.partition(".")[0]
+        if cwd != f"/source/crates/{package}":
             raise AssertionError("测试工作目录串库")
         mount = f"type=bind,src={build.source}/contracts/wasm,dst=/source/contracts/wasm,readonly"
-        if (mount in argv) != (name == "onlyalpha-wasm-host"):
+        if (mount in argv) != (package == "onlyalpha-wasm-host"):
             raise AssertionError("WASM 输入未按库只读交付")
         with guard:
             if not build.container:
@@ -532,7 +649,7 @@ def _exercise_linux_units(build, selected, runtime, other, last, fault=None, *, 
                 raise ValueError("末库忽略必需项时提前执行")
             return
         try:
-            status = backend.LinuxBuild.units(build, selected)
+            status = backend.LinuxBuild.units(build, selected, functional=bool(sibling))
         except RuntimeError as exc:
             if fault != "unexpected" or str(exc) != "运行意外中断":
                 raise
@@ -540,11 +657,8 @@ def _exercise_linux_units(build, selected, runtime, other, last, fault=None, *, 
         else:
             if fault == "unexpected":
                 raise ValueError("意外异常被吞掉")
-    planned = set(selected or build.libraries()[2])
-    if sibling:
-        planned.add(sibling)
-        if "单元测试 8 项，功能测试 2 项" not in out.getvalue():
-            raise ValueError("同包测试统计混淆或缺失")
+    if sibling and "单元测试 0 项，功能测试 10 项" not in out.getvalue():
+        raise ValueError("同包功能测试统计混淆或缺失")
     expected = {runtime, other} if fault and fault != "invalid-stderr" else planned
     if sorted(lists) != sorted((name, ignored) for name in planned for ignored in (False, True)):
         raise ValueError("完整与忽略发现必须每库各一次")

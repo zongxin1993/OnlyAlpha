@@ -53,6 +53,7 @@ Risk 管理器按规范命令的实际编码长度累计完整 journal 数组大
 
 ```sh
 python3 scripts/unit_tests.py --package onlyalpha-risk
+python3 scripts/func_tests.py --package onlyalpha-risk
 cargo doc -p onlyalpha-risk --no-deps
 ```
 

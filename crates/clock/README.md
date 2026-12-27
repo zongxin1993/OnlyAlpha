@@ -43,6 +43,7 @@ pub use virtual_clock::{OnlyVirtualClock, VirtualCallback, VirtualClockContext};
 
 ```sh
 python3 scripts/unit_tests.py --package onlyalpha-clock
+python3 scripts/func_tests.py --package onlyalpha-clock
 cargo doc -p onlyalpha-clock --no-deps
 ```
 

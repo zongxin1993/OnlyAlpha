@@ -59,6 +59,8 @@ pub use model::{Error, Outcome, Status, digest, equity_return};
 执行组包含[有限现金账本延伸用例](src/tests/recovery_extension_tests.rs)。在仓库根目录可运行以下命令。
 
 ```sh
+python3 scripts/unit_tests.py --package onlyalpha-strategy-ledger
+python3 scripts/func_tests.py --package onlyalpha-strategy-ledger
 python3 scripts/unit_tests.py --trading-golden execution
 cargo doc -p onlyalpha-strategy-ledger --no-deps
 ```

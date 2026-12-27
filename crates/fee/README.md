@@ -49,6 +49,8 @@ Manager 保存内存费用决策、调整与 blockers，通过 checkpoint / rest
 在仓库根目录执行：
 
 ```sh
+python3 scripts/unit_tests.py --package onlyalpha-fee
+python3 scripts/func_tests.py --package onlyalpha-fee
 python3 scripts/unit_tests.py --trading-golden settlement
 cargo doc -p onlyalpha-fee --no-deps
 ```

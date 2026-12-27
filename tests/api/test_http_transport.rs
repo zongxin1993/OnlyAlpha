@@ -72,7 +72,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             assert!(matches!(method.as_str(), "get" | "post"));
             assert!(operation["security"][0]["bearer"].is_array());
             for status in [
-                "200", "400", "401", "403", "409", "413", "415", "422", "503",
+                "200", "400", "401", "403", "408", "409", "413", "415", "422", "503",
             ] {
                 assert!(
                     operation["responses"][status]["content"]["application/json"]["schema"]
@@ -287,29 +287,53 @@ fn mismatched_confirmation_statistics() {
 #[test]
 fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
     use onlyalpha_json::{compact_bytes, json};
-    for (market, profile, redirect) in [
-        ("BINANCE_SPOT", None, false),
-        ("BINANCE_SPOT", None, true),
+    let error = |status: &str, code: &str| {
+        let body = json!({"code":code}).to_string();
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let redirect = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/backtests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let timeout = error("408 Request Timeout", "REQUEST_TIMEOUT");
+    let unknown = "OUTCOME_UNKNOWN";
+    for (market, profile, reply, expected) in [
+        ("BINANCE_SPOT", None, "", unknown),
+        ("BINANCE_SPOT", None, redirect, unknown),
+        (
+            "BINANCE_SPOT",
+            None,
+            &error("408 Request Timeout", "INVALID"),
+            unknown,
+        ),
+        (
+            "BINANCE_SPOT",
+            None,
+            &error("503 Service Unavailable", "REQUEST_TIMEOUT"),
+            unknown,
+        ),
+        // 只有完整且与协议错误码匹配的 408，才能确定本次请求在分派前被拒绝。
+        ("BINANCE_SPOT", None, &timeout[..timeout.len() - 1], unknown),
+        ("BINANCE_SPOT", None, &timeout, "REQUEST_TIMEOUT"),
         (
             "BINANCE_SPOT",
             Some(json!("BTC_SPOT_MINUTE_BACKTEST_V1")),
-            false,
+            "",
+            unknown,
         ),
         (
             "BINANCE_USDM",
             Some(json!("BTC_USDM_MINUTE_BACKTEST_V1")),
-            false,
+            "",
+            unknown,
         ),
-        ("BINANCE_SPOT", Some(Value::Null), false),
+        ("BINANCE_SPOT", Some(Value::Null), "", "INVALID"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "onlyalpha-confirm-{}-{redirect}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("onlyalpha-confirm-{}.json", std::process::id()));
         let mut data = json!({"market":market,"preparation_command_id":PREP,
             "preparation_fingerprint":"a".repeat(64)});
-        let invalid = profile == Some(Value::Null);
         if let Some(value) = profile {
             data["profile"] = value;
         }
@@ -338,9 +362,7 @@ fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
                     let (request, body) = read_request(&mut stream);
                     assert_eq!(request, "POST /v1/backtests HTTP/1.1");
                     assert_eq!(body, data);
-                    if redirect {
-                        write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: /v1/backtests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                    }
+                    stream.write_all(reply.as_bytes()).unwrap();
                 } else {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -348,7 +370,7 @@ fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
             (handle.join().unwrap(), attempts)
         });
         std::fs::remove_file(path).unwrap();
-        if invalid {
+        if expected == "INVALID" {
             assert_eq!(attempts, 0, "{out:?}");
             assert_eq!(out.status.code(), Some(2));
             assert!(out.stdout.is_empty());
@@ -358,7 +380,7 @@ fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
             );
         } else {
             assert_eq!(attempts, 1, "{out:?}");
-            unsuccessful(out, "OUTCOME_UNKNOWN");
+            unsuccessful(out, expected);
         }
     }
 }

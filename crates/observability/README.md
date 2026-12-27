@@ -34,6 +34,6 @@ Writer 故障不改变业务返回值。调用方提供的 Write 不应 panic；
 
 ## 使用与验证
 
-在仓库根目录运行 `python3 scripts/unit_tests.py`。[JSONL 模块单测](src/tests/jsonl.rs) 覆盖精确字节、编码丢失和业务结果。另有[上下文功能测试](tests/context.rs)覆盖并发、阻塞交接、独立根和重启关联，[输出功能测试](tests/output.rs)覆盖队列丢失、存储错误、有界关闭和隐私。
+在仓库根目录运行 `python3 scripts/unit_tests.py --package onlyalpha-observability`，通过 [JSONL 模块单测](src/tests/jsonl.rs) 核对精确字节、编码丢失和业务结果。运行 `python3 scripts/func_tests.py --package onlyalpha-observability` 验证公开行为。[上下文功能测试](tests/context.rs)覆盖并发、阻塞交接、独立根和重启关联，[输出功能测试](tests/output.rs)覆盖队列丢失、存储错误、有界关闭和隐私。
 
 观测自身成本见 [BENCHMARK.md](BENCHMARK.md)。

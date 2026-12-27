@@ -42,16 +42,22 @@ jobs:
         needs: scope
         if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
-        # 整个作业包含冷构建、长历史交易回归、文档测试和单独编译的完成诊断。
+        # 包含冷构建、长历史交易回归和单独编译的完成诊断。
         timeout-minutes: 30
         steps:
             - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 准备锁定的依赖
               run: cargo fetch --locked
-            - name: 库单元测试、功能测试与文档测试
-              run: python3 scripts/unit_tests.py
+            - name: Rust 库和 Backend 单元测试
               env:
                   CARGO_NET_OFFLINE: "true"
+              shell: python
+              run: |
+                  import subprocess
+                  import sys
+
+                  status = subprocess.call([sys.executable, "scripts/unit_tests.py"], close_fds=True)
+                  sys.exit(status if status >= 0 else 128 - status)
             - name: Runtime 完成记录的诊断分支
               run: python3 scripts/unit_tests.py --completion-diagnostic
 
@@ -63,12 +69,12 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                suite: [backend, plug, api, mcp]
+                suite: [func, plug, api, mcp]
         steps:
             - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: 准备锁定的依赖
               run: cargo fetch --locked
-            - name: 单元测试与常规功能测试
+            - name: 执行所选离线测试入口
               env:
                   ENTRY: scripts/${{ matrix.suite }}_tests.py
                   CARGO_NET_OFFLINE: "true"

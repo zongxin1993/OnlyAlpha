@@ -285,6 +285,10 @@ pub(super) struct Publish<'a> {
 
 impl<'a> Publish<'a> {
     pub(super) fn new(command: &'a CommandId, factor: &'a ConfirmedFactor) -> Result<Self> {
+        // 调用方已按主体核实原确认。确认和发布分属两张结果表，不能把复用命令误判为缺证。
+        if command == &factor.command_id {
+            return Err(Error::Conflict);
+        }
         let intent = Intent::authoring(
             command,
             PUBLISH,

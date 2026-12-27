@@ -8,7 +8,7 @@
 - [ ] 在 `src/worker/control.rs` 复用单写会话、双槽调度、子进程监督和作业预算。启动预检、校验 Generation 和实际映像，取得单写权后才就绪。空队列保持等待，原队列和新受理均可唤醒，排空时停收、停领并保护已接管工作。普通请求只有一个等待位置，收尾和续租保留原时隙。区分未开始的繁忙、在途未知和已确认的回执。失权停止写入，重新启动查原身份，不补发。
 - [ ] 在 `src/admission/research.rs` 分开受权读取、行情核验与装配、短事务内锁后复核。准备和受理均核验原授权、来源修订、冻结内容、执行代际和命令身份。先登记必要的跨归属操作，不提前发布。慢读取不得阻塞调度。内存按实际生命周期预留，超限不裁剪。
 - [ ] 在应用层提供原命令、原准备、轻量 Run 快照与精确发布查询。按获权主体、命令种类和原 ID 查证。快照包含 Run 修订和当前尝试，接管时不能沿用原尝试进度。发布按种类、Run、发布指纹和指定成员核实。状态查询不装载报告，读取错误不能改写终态。报告与准备有界，禁止新建任务状态表。
-- [ ] 先运行 `python3 scripts/backend_tests.py --test cli` 及受影响用例，再运行下列验收。实际进程和实库覆盖空闲再工作、重复命令、越权、双槽调度与取消、关停后重启查回、正式结果完整性和不可用路径。通过同步点验证，不凭等待时长猜测完成。特别检查准备期间撤权、失锁、同修订新尝试、错误发布和调用方放弃等待。
+- [ ] 先运行 `python3 scripts/func_tests.py --package onlyalpha --test cli` 及受影响用例，再运行下列验收。实际进程和实库覆盖空闲再工作、重复命令、越权、双槽调度与取消、关停后重启查回、正式结果完整性和不可用路径。通过同步点验证，不凭等待时长猜测完成。特别检查准备期间撤权、失锁、同修订新尝试、错误发布和调用方放弃等待。
 
 ### 4.1 验收入口
 
@@ -18,8 +18,8 @@
 git diff --check HEAD
 cargo metadata --locked --no-deps --format-version 1
 cargo build --locked -p onlyalpha --bin OnlyAlpha
-python3 scripts/backend_tests.py
 python3 scripts/unit_tests.py
+python3 scripts/func_tests.py
 python3 scripts/unit_tests.py --completion-diagnostic
 python3 scripts/plug_tests.py
 python3 scripts/issue_tests.py --area offline

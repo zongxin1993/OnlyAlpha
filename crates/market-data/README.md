@@ -51,7 +51,8 @@ pub mod state;
 在仓库根目录执行：
 
 ```sh
-python3 scripts/unit_tests.py
+python3 scripts/unit_tests.py --package onlyalpha-market-data
+python3 scripts/func_tests.py --package onlyalpha-market-data
 cargo doc -p onlyalpha-market-data --no-deps
 ```
 

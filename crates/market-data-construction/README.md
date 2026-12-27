@@ -47,6 +47,7 @@ pub use manager::*;
 
 ```sh
 python3 scripts/unit_tests.py --package onlyalpha-market-data-construction
+python3 scripts/func_tests.py --package onlyalpha-market-data-construction
 cargo doc -p onlyalpha-market-data-construction --no-deps
 ```
 
