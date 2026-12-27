@@ -5,7 +5,7 @@
 - **单元测试**通过 Cargo 的 `--lib` 目标运行，覆盖[源码内联单测](../plugs/onlyalpha-data-source-binance/src/spot_rest.rs)和由测试模块挂载的 [`src/tests/` 单测](../plugs/onlyalpha-data-source-local/src/tests/frozen.rs)。插件没有独立功能测试目标时仍执行单测。单独放入目录但未挂载的文件不会被 Cargo 编译。
 - **功能测试**按主包 `tests/` 下的 Cargo 集成目标运行，通过公开接口验证能力声明、生命周期、错误处理、事件转换和市场规则。辅助模块和夹具随所属目标加载。需要 WASM 工件或外部服务的目标按下方条件处理。
 
-嵌套的组件和核验器包用于构建 WASM 工件，不作为独立插件主包调度。基础库由[库测试入口](../scripts/unit_tests.py)单独验证。
+嵌套的组件和核验器包用于构建 WASM 工件，不作为独立插件主包调度。基础库的[单元测试](../scripts/unit_tests.py)和[功能测试](../scripts/func_tests.py)分别运行，选择方式见[库测试](testing.md#库测试)。
 
 ## 运行和筛选
 

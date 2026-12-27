@@ -83,6 +83,8 @@ CommandState 表达命令状态；日志端口是可信持久化边界。未知�
 执行组包含[原观察归属、冲突和待处理回报的重放用例](src/tests/finite_replay.rs)。在仓库根目录可运行以下命令。
 
 ```sh
+python3 scripts/unit_tests.py --package onlyalpha-broker
+python3 scripts/func_tests.py --package onlyalpha-broker
 python3 scripts/unit_tests.py --trading-golden execution
 cargo doc -p onlyalpha-broker --no-deps
 ```

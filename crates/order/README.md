@@ -53,6 +53,7 @@ pub use model::{ApplyResult, Error, Outcome, digest};
 
 ```sh
 python3 scripts/unit_tests.py --package onlyalpha-order
+python3 scripts/func_tests.py --package onlyalpha-order
 cargo doc -p onlyalpha-order --no-deps
 ```
 

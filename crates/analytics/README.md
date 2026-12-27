@@ -43,6 +43,6 @@ Account 和 Strategy Ledger 分别拥有账户和策略权益。Execution 核对
 
 ## 使用与验证
 
-已经按期取得简单收益时，先准备冻结的周期边界和每期收益，再调用 `analyze_returns`。增加同一轴上的可比基准序列后可以调用 `analyze_benchmark`。用完整策略序列及显式置信度调用 `analyze_tail_risk`。仅有账户权益观测时调用 `analyze_equity`。对完整的闭合周期集合调用 `analyze_closed_trades`，对具有毛盈亏轨迹的单周期调用 `analyze_excursions`。以宿主机运行 `python3 scripts/unit_tests.py`，通过本库手算样本和 Account、Execution 的模块单测核对当前结果及正式来源。
+已经按期取得简单收益时，先准备冻结的周期边界和每期收益，再调用 `analyze_returns`。增加同一轴上的可比基准序列后可以调用 `analyze_benchmark`。用完整策略序列及显式置信度调用 `analyze_tail_risk`。仅有账户权益观测时调用 `analyze_equity`。对完整的闭合周期集合调用 `analyze_closed_trades`，对具有毛盈亏轨迹的单周期调用 `analyze_excursions`。用 `python3 scripts/unit_tests.py --package onlyalpha-analytics` 验证本库手算样本。核对正式来源时，用同一入口分别选择 `onlyalpha-account` 和 `onlyalpha-execution`。
 
 归因入口共用 `AttributionPeriod` 的精确期初、期末事件键和币种。分类和暴露需要在期初切点已生效且可知，费用和资金流在期初切点之后、期末切点及之前计入。单侧持仓、资产回报、分类、策略簇及暴露矩阵各设 100,000 上限，因子最多 512。封窗后可按独立手算核对三组归因报表，资产、行业、策略与因子各自解释收益。

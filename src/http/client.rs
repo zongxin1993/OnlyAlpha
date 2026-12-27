@@ -128,6 +128,7 @@ impl Session {
                 (400, "INVALID")
                 | (401, "UNAUTHENTICATED")
                 | (403, "DENIED")
+                | (408, "REQUEST_TIMEOUT")
                 | (409, "CONFLICT" | "MISMATCH" | "INTEGRITY" | "MISSING_EVIDENCE")
                 | (413, "INPUT_TOO_LARGE")
                 | (415, "UNSUPPORTED_MEDIA_TYPE")

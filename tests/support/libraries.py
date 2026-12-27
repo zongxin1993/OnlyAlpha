@@ -610,25 +610,31 @@ def library_batches(packages):
     return (packages,)
 
 
-def library_targets(workspace, packages, capture, *, linux_target=None, timing, lib_only=False, test=None):
+def library_targets(workspace, packages, capture, *, linux_target=None, timing, functional=False, test=None):
     """每个目标只构建一次。各次 Cargo 输出独立核销，再核对整批的唯一性。"""
-    if not packages or (test and (lib_only or len(packages) != 1)):
+    if not packages or (test is not None and (not functional or not test or len(packages) != 1)):
         raise ValueError("库或目标选择无效")
-    flags = ["--lib"] if lib_only else ["--lib", "--tests"]
-    if test:
-        flags = ["--test", test]
     targets = {}
     for group in library_batches(packages):
-        plan = library_plan(workspace, group, lib_only=lib_only, test=test, linux_target=linux_target)
+        plan = library_plan(workspace, group, lib_only=not functional, test=test, linux_target=linux_target)
+        flags = ["--lib"]
+        if functional:
+            # Cargo 的 --tests 还会构建库单测。按元数据逐个指定集成目标，文档测试单独执行。
+            plan = {key: target for key, target in plan.items() if key.test}
+            if not plan:
+                continue
+            flags = [arg for name in sorted({key.test for key in plan}) for arg in ("--test", name)]
+        roots = sorted({key.package for key in plan})
         timing.enter("目标构建")
         result = capture(["cargo", "test", "--locked", *flags, "--no-run", "--message-format=json-render-diagnostics",
-                          *(arg for name in sorted(group) for arg in ("-p", name))])
+                          *(arg for name in roots for arg in ("-p", name))])
         timing.enter("核对")
         built = library_records(workspace, plan, result, linux_target=linux_target)
         if targets.keys() & built.keys():
             raise ValueError("不同构建批次重复返回同一测试目标")
         targets.update(built)
-    if {k.package for k in targets} != packages or len({path for path, _ in targets.values()}) != len(targets):
+    if ((not functional and {k.package for k in targets} != packages)
+            or len({path for path, _ in targets.values()}) != len(targets)):
         raise ValueError("全批库测试目标缺失或路径重复")
     return targets
 
@@ -681,17 +687,21 @@ def target_digest(path: Path, expected: str | None = None) -> str:
 
 
 def run_library_tests(workspace, packages, required, selected, env, timing: UnitTimings, *,
-                      focused=False, lib_only=False, test=None, case=None):
-    """全库、黄金组和单包选择共用构建、发现与逐例结果核对。"""
-    if selected is not None and not (packages == selected.keys() <= required.keys()):
+                      focused=False, functional=False, test=None, case=None) -> int | None:
+    """逐例核对选定类别。没有集成目标时返回 None，由入口继续核实文档测试。"""
+    if selected is not None and (functional or not packages == selected.keys() <= required.keys()):
         raise ValueError("所选包与交易黄金单测清单不符")
 
     def capture(command):
         return subprocess.check_output([*command, *TEST_PROFILE], cwd=ROOT, env=env, text=True)
 
     targets = library_targets(workspace, packages, capture, timing=timing,
-                              lib_only=lib_only or selected is not None, test=test)
+                              functional=functional, test=test)
     timing.enter("准备")
+    if not targets and functional and test is None and case is None:
+        return None
+    if any(bool(key.test) != functional for key in targets):
+        raise ValueError("库测试目标与所选测试类别不符")
     print(f"构建 {len(targets)} 个库测试目标，用时 {timing.seconds['目标构建']:.6f}s", flush=True)
     # 先发现后执行。跨目标查找单例时，必须在启动任何用例前排除重名。
     plan = {}
@@ -715,7 +725,7 @@ def run_library_tests(workspace, packages, required, selected, env, timing: Unit
         if not expected:
             continue
         if case is not None and plan:
-            raise ValueError(f"用例名重复，请用 --lib 或 --test 指定目标：{case}")
+            raise ValueError(f"用例名重复，请用 --test 指定目标：{case}")
         if focused:
             print(f"{key} 清单中忽略 {len(ignored)} 项", flush=True)
         plan[key] = (path, digest, cwd, found, expected, timing.seconds - before)
@@ -906,8 +916,12 @@ def workspace_libraries(metadata, root: Path, *, linux=False, linux_target="/tmp
     return workspace, kernel_libraries, set(kernel_libraries)
 
 
-def run_unit_tests(parser, args, env, timing: UnitTimings) -> int:
+def run_library_suite(parser, args, env, timing: UnitTimings, *, functional: bool) -> int:
     try:
+        if functional and (args.lib or args.backtest_input or args.completion_diagnostic or args.trading_golden):
+            parser.error("库功能测试不能选择库单测参数")
+        if not functional and (args.doc or args.test is not None):
+            parser.error("库单元测试不能选择 --test 或 --doc")
         timing.enter("元数据")
         metadata = json.loads(
             subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
@@ -932,22 +946,27 @@ def run_unit_tests(parser, args, env, timing: UnitTimings) -> int:
                 "--exact", *sorted(BACKTEST_RUNTIME_CASES), env=env, timing=timing,
             )
         selected = trading_cases(args.trading_golden) if args.trading_golden else None
-        required = library_requirements(kernel_libraries, ROOT, test_packages,
-                                        full=args.package is None and selected is None)
+        required = {} if functional else library_requirements(
+            kernel_libraries, ROOT, test_packages, full=args.package is None and selected is None,
+        )
         packages = set(selected) if selected is not None else test_packages
         if args.package is not None:
             if args.package not in test_packages:
                 parser.error("--package 必须是 crates/ 下可测库的完整包名")
             test_library(workspace[args.package])
             packages = {args.package}
+        require_docs = args.doc or not args.package
         if not args.doc:
             if not args.package:
-                print(f"交易黄金单测组 {args.trading_golden}" if selected else "全库单元测试和功能测试", flush=True)
+                label = "全库功能测试" if functional else "全库单元测试"
+                print(f"交易黄金单测组 {args.trading_golden}" if selected else label, flush=True)
             status = run_library_tests(workspace, packages, required, selected, env, timing,
-                                       focused=bool(args.package), lib_only=args.lib, test=args.test, case=args.case)
-            if status or selected or args.lib or args.test or args.case:
+                                       focused=bool(args.package), functional=functional, test=args.test, case=args.case)
+            if status is None:
+                require_docs = True
+            elif status or not functional or args.test or args.case:
                 return status
-        run_doctests(workspace, packages, env, timing, require_cases=args.doc or not args.package)
+        run_doctests(workspace, packages, env, timing, require_cases=require_docs)
         return 0
     finally:
         timing.enter("收尾")

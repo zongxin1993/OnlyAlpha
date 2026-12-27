@@ -55,6 +55,12 @@ async fn storage_factor_confirmation_binds_original_command_and_revision() {
             .await,
         Err(Error::Denied)
     );
+    assert_eq!(
+        service
+            .publish_confirmed(&owner, confirmation.clone(), &confirmed)
+            .await,
+        Err(Error::Conflict)
+    );
     let published = service
         .publish_confirmed(&owner, publication.clone(), &confirmed)
         .await
@@ -93,6 +99,12 @@ async fn storage_factor_confirmation_binds_original_command_and_revision() {
             .observe_publication(&owner, &unique_command(), &confirmed)
             .await,
         Err(Error::MissingEvidence)
+    );
+    assert_eq!(
+        independent
+            .observe_publication(&other, &confirmation, &confirmed)
+            .await,
+        Err(Error::Denied)
     );
     assert_eq!(
         independent

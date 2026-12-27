@@ -14,7 +14,12 @@ use onlyalpha_data_source_binance::{
     usdm_funding_replay::{OfficialFundingHistory, SOURCE},
     wire::{self, Error},
 };
-use onlyalpha_domain::{funding::FundingTiming, numeric::OnlyDecimal, time::OnlyTimestamp};
+use onlyalpha_domain::{
+    funding::{FundingReplay, FundingTiming},
+    market_source::OnlyMarketSourceCut,
+    numeric::OnlyDecimal,
+    time::OnlyTimestamp,
+};
 use onlyalpha_runtime::{
     NamedFactorExpr, OnlyAlphaRuntime,
     research::{ResearchPanel, ResearchPlan},
@@ -499,6 +504,30 @@ fn controlled_millisecond_funding_pair_revalidates_the_independent_original_row(
     assert_eq!(row["facts"][0]["value"]["value"], "60998.32397826");
     assert_eq!(row["facts"][1]["rate"], "0.00008935");
     assert_eq!(row["facts"][1]["ts_init"], "2026-12-01T16:05:00.035577Z");
+    // 重新打开同一原行，按纳秒观察时钟核对可见性，不能用微秒投影提前交付。
+    let rows = json!([row]);
+    let digest = original_sha256(&onlyalpha_json::compact_bytes(&rows));
+    let cut = OnlyMarketSourceCut::read_record(&rows, &digest).unwrap();
+    let start = 1_796_140_800_000_000_000_u64;
+    let end = 1_796_169_600_000_000_000_u64;
+    let report = FundingReplay::from_record(&json!({
+        "sample_start_ns":start,"sample_end_ns":end,
+        "rule_segments":[{"start_ns":start,"end_ns":end,"schedule":{
+            "interval_seconds":28800,"boundary_offset_seconds":0,
+            "provider_semantic_version":"backtest-input-fixture","valuation_price_kind":"MARK"
+        }}]
+    }))
+    .unwrap();
+    let visible = 1_796_141_100_035_576_001_u64;
+    assert!(
+        cut.funding_observations(&report, visible - 1)
+            .unwrap()
+            .is_empty()
+    );
+    let observed = cut.funding_observations(&report, visible).unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].mark, &row["facts"][0]);
+    assert_eq!(observed[0].rate, &row["facts"][1]);
     assert_eq!(
         row["facts"][0]["source_record_hash"],
         row["facts"][1]["source_record_hash"]

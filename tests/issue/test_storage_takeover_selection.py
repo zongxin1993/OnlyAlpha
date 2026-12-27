@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from collections import Counter
 from contextlib import redirect_stderr
 
 from .offline import reject
@@ -10,7 +11,7 @@ from support._backend_checks import (
     CANCEL_ACTIVE, CANCEL_QUEUED, CAPABILITIES, DETERMINISTIC, DIAGNOSTICS, EXHAUSTED,
     EXIT, HISTORY, INCONSISTENT, LATE_WORKER, PRESSURE, PREVIOUS_ATTEMPT, QUEUE, RECOVER,
     PUBLICATION_REPLY_LOSS, RESIDENT, SIGNALS, SPOT, TAKEOVER_CASES, Case, check_takeover_receipts,
-    read_observations,
+    diagnostic_scope, read_observations, scenario_complete, scenario_plan, takeover_plan,
 )
 
 
@@ -68,3 +69,19 @@ def check_storage_takeover_selection():
     reject("未知", selected_cases, "storage-takeover", "attempt::spot_resource_limit_is_final", None)
     if selected_cases("storage-takeover", None, "spot-faults") != {PREVIOUS_ATTEMPT, INCONSISTENT, DETERMINISTIC}:
         raise ValueError("现货故障组与预期不符")
+    recovery = "attempt::spot_recovery_publishes_original_run"
+    selected = selected_cases("storage-takeover", recovery, None)
+    if (diagnostic_scope("storage-takeover", selected) != "spot"
+            or takeover_plan(selected, False) != [Case("linux", "diagnostic", recovery)]
+            or any(item.name == recovery for item in takeover_plan(None, False))):
+        raise ValueError("现货接管成功单例只能在现货诊断空间运行一次")
+    scenario, = scenario_plan(recovery)
+    counts = Counter(lock=1, admit=2, lease=1, claimed=2, dispatched=2, child_started=2,
+                     child_lifetime=2, reaped=2, verified=2, worker_ready=3, worker_exit=3)
+    if not scenario_complete(scenario, counts, ["BACKTEST"], []):
+        raise ValueError("一个原 Run 两次执行、发布后空闲重启的证据未通过核销")
+    for key in ("lease", "claimed", "reaped", "verified", "worker_exit"):
+        if scenario_complete(scenario, counts - Counter({key: 1}), ["BACKTEST"], []):
+            raise ValueError(f"现货接管缺少 {key} 仍然通过")
+    if scenario_complete(scenario, counts, ["BACKTEST", "BACKTEST"], []):
+        raise ValueError("现货接管将两次受理计作同一作业")

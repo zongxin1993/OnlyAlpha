@@ -28,7 +28,7 @@
 | 1 工程与 CLI 契约 | 以远端 `master` 为基础，交付根包、实际二进制、目录和 CLI 契约 | 差异检查、锁定构建、workspace 元数据、实际 CLI 参数与退出码，以及治理独立复审 | 根包或参数契约不一致时停在本阶段。业务提交及成功统计分别在第 4、5 阶段取证。 |
 | 2 官方离线分钟回测 | 接续第 1 阶段的根包与 CLI 契约，交付两市场单日模型、所属库能力及离线验收 | 本阶段六条检查全部通过，核对四类各 1,440 个分钟槽、两市场正式 Runtime 回放、受控回归、全库测试与独立复审 | 有缺证、行为失败、源码或远端基线变化时暂停发布。本阶段受理发布请求后，在主线核实所发提交即停止。 |
 | 3 存储与恢复 | 以上一阶段验收提交为基线，复用获准的隔离测试服务，交付连接预检、持久化、Worker 与恢复 | 按[存储阶段结算](2026-12-10-backend-stage-3-storage.md#阶段结算)分别验证预检、受理、接管、三种提交结果和独立冷读。3.3 单独验收按需选择实库接管，第 3 阶段总验收须补齐 | 缺隔离环境、错库、提交结果或恢复缺证时停在本阶段。通过后交付可供传输层复用的应用用例。 |
-| 4 HTTP、MCP 与 CLI | 按[第四阶段计划](2026-12-25-backend-stage-4-service.md)依次交付常驻宿主、HTTP 与 CLI、MCP 及跨入口权限契约 | 通过 `backend_tests.py --test cli` 验证常规 CLI，按[测试规范](../../testing.md#功能测试与专项验证)执行正式 CLI 验收。HTTP 和 MCP 分别由 `api_tests.py`、`mcp_tests.py` 验证。用受控输入通过真实进程与连接核对生成的 OpenAPI、权限、同一身份及响应丢失恢复 | 协议、权限或原回执无法证明时停在本阶段。通过后交付正式入口。 |
+| 4 HTTP、MCP 与 CLI | 按[第四阶段计划](2026-12-25-backend-stage-4-service.md)依次交付常驻宿主、HTTP 与 CLI、MCP 及跨入口权限契约 | 通过 `python3 scripts/func_tests.py --package onlyalpha --test cli` 验证常规 CLI，按[测试规范](../../testing.md#功能测试与专项验证)执行正式 CLI 验收。HTTP 和 MCP 分别由 `api_tests.py`、`mcp_tests.py` 验证。用受控输入通过真实进程与连接核对生成的 OpenAPI、权限、同一身份及响应丢失恢复 | 协议、权限或原回执无法证明时停在本阶段。通过后交付正式入口。 |
 | 5 正式整日闭环与示例清退 | 将同一冻结因子及整日模型装配到两市场正式执行链，复用第 2 阶段官方样本和第 3、4 阶段的持久化与传输 | 按第 5 步执行一期完整 Backend 功能测试，取得实际 CLI 双市场统计、Research 原发布、重启读回与示例承接证据。回测输入或归档回放专项不能代替正式闭环 | 缺少正式入口、任一市场整日失败、重启读回缺证或示例场景尚未承接时，保留示例并停在本阶段。 |
 
 各阶段在开工前登记机器可运行清单，覆盖构建、库测试及本阶段产品用例。实库按实际目标预检。
@@ -75,7 +75,7 @@
 | `input_funding`、原 08:00 和 16:00 金样 | 保留准确毫秒、重复和冲突、同毫秒已证先后与未证顺序、原 Broker 接受／成交／终态及发布顺序的冷读正负例。保留应用锚、前沿和范围绑定、防伪及恢复的拒绝用例。保留 08:00 `−0.01150301 USDT` 与 16:00 `−0.01090040 USDT` 原受控预期。 |
 | 官方来源及故障检查 | 保留四类原件的 ZIP 成员、CSV 字节、独立原始摘要和原结算同源配对检查。错来源、重封或漏交再生结果须拒绝。保持已经清退的第三方接线与旧 Demo 参数无有效调用。历史专项缺证以独立报告或拒绝用例留下，禁止用分钟输入签认历史证据。 |
 
-- 第 2 阶段使用 `python3 scripts/issue_tests.py --area backtest-input --linux`。复用 `scripts/unit_tests.py --backtest-input` 的三个 Runtime 具名单测和既有 Binance 插件集成目标 `backtest-input-evidence`。默认离线读取[仓内认证样本](../../../test-data/crypto-backtest/binance-2026-12-01/)。显式配置 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 时只认指定副本。核对用例发现、执行数及原始退出码，缺用例、被忽略、零执行、原件缺失和行为失败均返回非零。全库测试使用 `python3 scripts/unit_tests.py`。
+- 第 2 阶段使用 `python3 scripts/issue_tests.py --area backtest-input --linux`。复用 `scripts/unit_tests.py --backtest-input` 的三个 Runtime 具名单测和既有 Binance 插件集成目标 `backtest-input-evidence`。默认离线读取[仓内认证样本](../../../test-data/crypto-backtest/binance-2026-12-01/)。显式配置 `ONLYALPHA_BACKTEST_DAY_EVIDENCE_DIR` 时只认指定副本。核对用例发现、执行数及原始退出码，缺用例、被忽略、零执行、原件缺失和行为失败均返回非零。全库单元测试和功能测试分别运行 `python3 scripts/unit_tests.py` 和 `python3 scripts/func_tests.py`，两条命令也覆盖根包相应测试。
 - 在同一当前源码快照上验收分钟整日正例、受控用例、全库测试和独立复审。复审核对 `crates/` 的通用语义、插件来源归属、`tests/` 的实际入口、现货估值权威、行情原证绑定和 Broker 冷读。历史专项缺证只影响历史高保真结论。
 
 - **INPUT-PREFIX**。同一可见前缀分别截断并接两组不同后缀，比较截点前的观察、因子值、意图和正常成交。独立小样本中，前一根收盘 100 时触发，下一根开盘 107、收盘 91。没有下一根时只有意图，按本场景的模拟规则，有下一根时只成交一笔，成交价格为下一开盘价 107。另按整日所用 NEXT_BAR 入口断言回报生于合格柱的闭合。比较排除截断运行引入的终止事件和运行身份。另对缺分钟、重复槽、错误标的或角色、来源错配和独立原件摘要失败逐项拒绝。用同槽不同版本证明晚到的普通 MARK/INDEX 和 K 线修订不能改变可见前缀，该测试验证可见时点和修订的通用语义。整日分钟模型固定一个官方归档版本。 [Freqtrade #11346](https://github.com/freqtrade/freqtrade/issues/11346) · [收盘可见测试](https://github.com/freqtrade/freqtrade/blob/develop/tests/strategy/test_strategy_helpers.py#L16-L60) · [LEAN #9518](https://github.com/QuantConnect/Lean/issues/9518) · [订单回归](https://github.com/QuantConnect/Lean/pull/9534/files)
