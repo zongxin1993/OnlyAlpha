@@ -128,10 +128,10 @@ WORKER_FIXTURES = {
     PROBE: ROOT / "target/spot/spot-probe.wasm",
 }
 LINUX_INPUT_DIGESTS = {
-    PROBE: "50684bc0082fefea49b3b8af49e0652ad35769d5f9c415b888e995203db97aa5",
+    PROBE: "0a4d1c0a5b6fab6de2d0e0ffcb40f36feabe02d565304112815fee82980d729b",
     SERIES: "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
 }
-SPOT_HISTORY_SHA256 = "1a04a117b293a116777c148643fc9ee0d0e40377b155ededda02c56faf58118c"
+SPOT_HISTORY_SHA256 = "e598710b7a0d557fe742013d0a07bb136bb333caa047636f6f092fc5f873782c"
 SPOT_SNAPSHOT_SHA256 = "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8"
 WORKER_SCHEDULE_CASES = CONTROL_CASES | set(LINUX_INPUTS)
 LEASE_DEADLINE = "attempt::lease_expiry_requires_the_same_attempt_and_database_deadline"
@@ -2023,7 +2023,7 @@ def probe_step(flow, index, stage, verified):
     return index + 1
 
 
-WINDOW_TRACE = "9cd487967cbae6f02a6a4d9a6292f41b7ad33b724111655675e9c99c42d9b5af"
+WINDOW_TRACE = "deafff538cb6e994745c31dcd65c09e11750aa8994c237b4b595aea3c4aa0211"
 COMPLETION_FIELDS = {
     "SPOT_COMPLETION_CONTROL": (
         "run attempt child worker generation number fence exit_code signal reaped child_lifetime "
@@ -2556,7 +2556,7 @@ def verify_source_start(elapsed_ns):
 
 def verify_source_executions(before, after, facts):
     """每一条经济轨迹都与独立整日答案比较，按原命令核对实际新增历史。"""
-    trace = "2a7503601837d4e89d1b8918ddde09356dccf79b70d1958503e2e6827f092518"
+    trace = "daf3c81a8e457f4046d8789abddd00d450424ae188981e707709e9231d156d47"
     digest = r"[0-9a-f]{64}"
     seen = set()
     added = set()
@@ -2817,7 +2817,7 @@ def terminal_component():
         raise ValueError("末帧专项需要规范的只读 spot-probe.wasm")
     parent = tool_identity(path.parent.lstat())
     before = path.lstat()
-    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_282_725
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_281_445
             or (before.st_mode | path.parent.stat().st_mode) & 0o222):
         raise ValueError("末帧专项组件或目录不符合只读要求")
     digest = target_digest(path, LINUX_INPUT_DIGESTS[PROBE])
@@ -3936,8 +3936,8 @@ def source_arguments(context, generation, variant, args):
 def market_rule_inputs(directory):
     """只按已认证的两件 WASM 与同一份官方快照取原件，无需读取任何登录或签发配置。"""
     inputs = {}
-    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_190_345),
-                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_282_725),
+    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_194_455),
+                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_281_445),
                               (SPOT_SNAPSHOT_SHA256, "json", 5_428)):
         name = f"{digest}.{ext}"
         data = role_record(directory / name, size)

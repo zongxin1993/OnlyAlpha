@@ -4,7 +4,7 @@
 
 ## 来源和切换
 
-2026-12-25 同批切换执行件、验柱件和 BTCUSDT 规则。新工作按本节核验并重新安装、签发和激活。六柱探针保留模拟规则和时钟。已发布的 Run 仍按各自的原件查证。
+2026-12-27 按当前源码重新认证执行件和验柱件，沿用 2026-12-25 冻结的 BTCUSDT 规则。新工作按本节核验并重新安装、签发和激活。六柱探针保留模拟规则和时钟。已发布的 Run 仍按各自的原件查证。
 
 ### 官方样本
 
@@ -24,9 +24,9 @@
 
 ### 组件复现
 
-[依赖修复 #157](https://github.com/zongxin1993/OnlyAlpha/issues/157) 升级 serde_json 至 1.0.157。执行组件身份参与参数指纹，按同一份原始分钟线独立重建六组轨迹与两项单点反例。现货规则及经济数值不变。
+[依赖修复 #173](https://github.com/zongxin1993/OnlyAlpha/issues/173) 将 serde、serde_core、serde_derive 更新至 1.0.230，将 pin-project-lite 更新至 0.2.19。以合并提交 `a2fe5698` 的市场、JSON 和 WASM 源码及本次依赖为准。执行组件身份参与参数指纹。使用相同原始分钟线和模拟探针，先独立还原[上一批认证](https://github.com/zongxin1993/OnlyAlpha/blob/aee9d24936c672de19762820de71f97ad99f664d/docs/audits/spot_next_open_2026_12_01_linux_rules.md#组件复现)的六组轨迹和两项单点反例，随后仅切换参数中的执行组件摘要。现货规则及经济数值不变。
 
-本批使用 Rust 和 Cargo 1.99.1，锁文件 SHA-256 为 `f4b07f8a3269ea43077b8a453c8c7a3d58da84ad1841b04a155c39d5abb428b7`。在工程根目录按下列参数构建。每轮使用独立输出目录。将 Cargo 主目录、工具链和项目路径映射到稳定名称。用锁定的 wit-component 0.263.0 封装，关闭 debug names 并启用验证。以下命令中的 wasm-tools 对应 1.263.0。
+本批在 macOS arm64 使用 Rust 和 Cargo 1.99.1，锁文件 SHA-256 为 `5307166d7a2b4c36c165bc22c80f568cc3a2cdd221ac7ba189b1d09a1fc07f3d`。在工程根目录按下列参数构建。每轮使用独立输出目录。将 Cargo 主目录、工具链和项目路径映射到稳定名称。用锁定的 wit-component 0.263.0 封装，关闭 debug names 并启用验证。以下命令中的 wasm-tools 对应 1.263.0。
 
 ```sh
 export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=$PWD=/source"
@@ -43,25 +43,25 @@ wasm-tools validate target/spot/spot-history.wasm
 
 | 对象 | 字节 | SHA-256 |
 | --- | ---: | --- |
-| 执行 core | 2,253,700 | `2463adb686ef3c16eacb12bf1699f83278a15652f5ff5bb5ac4f4330808d6408` |
-| 执行组件 | 2,282,725 | `50684bc0082fefea49b3b8af49e0652ad35769d5f9c415b888e995203db97aa5` |
-| 验柱 core | 1,192,694 | `9a33a5544a92cb3c5c434d58599731e8235edbeffde709b956c5cdd0bc2d9340` |
-| 验柱组件 | 1,190,345 | `1a04a117b293a116777c148643fc9ee0d0e40377b155ededda02c56faf58118c` |
+| 执行 core | 2,253,216 | `acce054b1bb24e22a706a32d096570f341a4e8b0e4de0382239320660be5c18c` |
+| 执行组件 | 2,281,445 | `0a4d1c0a5b6fab6de2d0e0ffcb40f36feabe02d565304112815fee82980d729b` |
+| 验柱 core | 1,197,600 | `91ef3982071f2732d5b159a97211969f231e6bd79834c7f3a99f5d52a4ec7c7f` |
+| 验柱组件 | 1,194,455 | `e598710b7a0d557fe742013d0a07bb136bb333caa047636f6f092fc5f873782c` |
 
 ### 跨运行经济轨迹 v1
 
-按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)独立重建整数分信号、下一根开盘成交、半偶取整的本金与费用、账户变动及回撤。先复原 12 月 24 日的轨迹与反例，再切换参数。同日 262 买、261 卖，累计费用 316.77644797 USDT。期末现金 9022.17268635 USDT，持有 0.01 BTC，权益 9619.13588635 USDT，最大回撤 −0.03811135。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)逐字节一致。
+按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)独立重建整数分信号、下一根开盘成交、半偶取整的本金与费用、账户变动及回撤。同日 262 买、261 卖，累计费用 316.77644797 USDT。期末现金 9022.17268635 USDT，持有 0.01 BTC，权益 9619.13588635 USDT，最大回撤 −0.03811135。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)逐字节一致。
 
 | 根数 | 成交 | 轨迹字节 | 参数指纹 | economic_trace_v1_sha256 |
 | ---: | ---: | ---: | --- | --- |
-| 6 | 2 | 5130 | `f2dd04f4f69831241ae61a657e212a9586093ee863269644dd0523533a3a1919` | `df56956ee1b81a54c4f6ad851683c92cd258cc004eab3ba3d9a74a0ba4442c4f` |
-| 136 | 49 | 115897 | `43a477f8d6c6a55e1b76d41e7742b378072772b92cb5ae29f0b4ddf5659d8908` | `9fe06dfa7df58adbd93b4208b0feaa82856bbf03fb7b8bbca8b828fb9fafb99d` |
-| 360 | 125 | 310101 | `be9cb10b546e2e5ff97fc3b3835fd1ec8520054d0acc32c09b4b24925d39e8c4` | `eb7021fe156cfdc8f8b5562dfe85741fe33256f75b3d77d9b4f483856650282e` |
-| 720 | 270 | 647659 | `f2257e4c8f2cf5502454463456f54826f6f761ff5b55852c80e83da396fe2b62` | `44b5f963e5245f1e3cf961d1762ca0f05e78009a05c1e1c290013bc8cd29664e` |
-| 1440 | 523 | 1276390 | `4d00900b37b56d796c71cc9deae1ceb1b76bed5181042659108180d8b3fe5812` | `2a7503601837d4e89d1b8918ddde09356dccf79b70d1958503e2e6827f092518` |
-| 12 | 3 | 9931 | `9cae7a1f2be7a436e6003424073f7507a81e0697afa268209867a9193adc4d92` | `9cd487967cbae6f02a6a4d9a6292f41b7ad33b724111655675e9c99c42d9b5af` |
+| 6 | 2 | 5130 | `0d41b6097c3afaea9c028bea0e3d7f44337dba0896037675ca26dea1631ef134` | `8ea6de486e877006c0f5552f5e598093fdf22adc6c9b943a61b5a17ab00b6873` |
+| 136 | 49 | 115897 | `713b35587cbde58b0e72dfbbc1b3f551174db3bd8681a4658c26645bf67064c2` | `0a599468e2cb7da19d0a65992677739c3e217a05f090e49cb2226e6c883d6fef` |
+| 360 | 125 | 310101 | `f67af2d28c243f21779b945c8c89dc8ed2f53de72d1785c08bc828ec99f00efd` | `63b61f1b83ffc7727f77a0af6279579a06ffa8f295282f32e83e3a4aa83a0fe1` |
+| 720 | 270 | 647659 | `f04e3ffe357818a34f0af2770ac6fc02fcf79e46983f9e25aed278b8b506412f` | `2df33e7f26bcaf011d2a9a395a0fa1be17b564477b3665279fe9d52bc4fe6984` |
+| 1440 | 523 | 1276390 | `eb51a825b4a32dcce9595ac8b0d39656e42984eeeb3e360cc991b56cfa960c91` | `daf3c81a8e457f4046d8789abddd00d450424ae188981e707709e9231d156d47` |
+| 12 | 3 | 9931 | `24963828caa0aaa0df2b5ac7a87d34e73825901aa95e98fd61a52c3bce9d8a64` | `deafff538cb6e994745c31dcd65c09e11750aa8994c237b4b595aea3c4aa0211` |
 
-分别从未改动的整日轨迹开始。第 262 笔成交费用末位加一得到 `656aa052a45a803107190a642041253af9a009b580ea62ee671fe87fe08c7236`。仅将账户点 1006 的估值权益末位加一得到 `8370dca904c5c34f5e9003bbea17dab314b82369a06783f5911af457b58defeb`。
+分别从未改动的整日轨迹开始。第 262 笔成交费用末位加一得到 `ce4b2e989d9ea4204f115907d62d12583ce0b444b54d25daeabb8cbe9d6e5328`。仅将账户点 1006 的估值权益末位加一得到 `cabd0cf31444803fdcd54d610c7fbd1d230116a2a4f80202b3a839228c350b83`。
 
 ## 2026-12-25 JSON 升级前的组件与轨迹
 
