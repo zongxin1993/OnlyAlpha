@@ -25,6 +25,22 @@
 
 保留直接依赖的精确版本和既有能力范围，同批更新必要的清单与锁文件。核对新增节点、来源和校验和、许可、工具链、功能开关及受影响的调用方。按[工程指南](../AGENTS.md#31-复用简化和选型)处理新增依赖和权限变更。补丁影响数值、原件、插件或恢复时，复验对应的固定预期、拒绝路径和实际工件。
 
+### 安全补丁与依赖门禁
+
+已获准范围内的修复可单独提交，记录公告或撤回原因、受影响的目标和 feature、锁文件差异及直接调用方的复验结果。若旧版本已撤回且被精确锁定，先改根包及各成员的直接声明，再用 `cargo update -p <包名>` 定向更新。一并核对受约束的传递依赖。补丁引入新的依赖、权限或超出已批准范围时，按工程指南另行确认。升级后重新构建并认证受影响的 WASM，按原始输入独立核对经济预期。
+
+[CI](../.github/workflows/quality.yml) 在独立任务中校验固定版本工具的发布摘要，使用仓内 [deny.toml](../deny.toml) 检查工作区依赖图，包含插件、构建和开发依赖。检查不按平台过滤。公告库和注册表索引需要联网刷新，离线业务回归继续使用自己的入口。已安装 cargo-deny 0.22.3 时可在仓库根目录复核。
+
+```sh
+cargo fetch --locked
+cargo deny --config deny.toml --workspace --all-features --locked \
+  check --warn unmaintained --deny index-failure --deny index-cache-load-failure \
+  advisories licenses sources
+```
+
+- RustSec 漏洞与 `unsound` 公告、已撤回版本、索引读取失败、未知注册表和未批准的 Git 来源均阻断。停止维护的公告保留警告与依赖链，跟踪上游替换进度。审计工具检查解析出的依赖图，按前文四种证据判断产品影响。
+- 外部依赖按 SPDX 表达式检查。双许可按可选条款核对，组合许可须满足全部必需条款。`MIT-0` 和 `Apache-2.0 WITH LLVM-exception` 分别显式列入允许范围。仅跳过不发布的工作区成员自身，仍检查它们引入的外部包。新增许可须先确认分发义务。发布时仍需按实际交付物核对许可证文本、版权声明及适用的 NOTICE。
+
 ## Engineering references and derived protections
 
 - [Official Rust 1.99.1 release](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/): upstream fixes include an x86-64 FFI Boolean

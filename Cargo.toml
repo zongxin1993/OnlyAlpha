@@ -37,7 +37,7 @@ path = "tests/support/api/main.rs"
 [dependencies]
 rmcp = { version = "=3.17.0", default-features = false, features = ["transport-streamable-http-server"] }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
-serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
 utoipa = { version = "=6.0.0", default-features = false, features = ["macros"] }
 utoipa-axum = { version = "=0.3.0", default-features = false }
 arrow-array = { version = "=59.3.3", default-features = false }
