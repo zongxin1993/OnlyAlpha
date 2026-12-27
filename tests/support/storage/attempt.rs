@@ -728,14 +728,10 @@ mod http;
 
 include!("../../issue/test_attempt_research_cancel.rs");
 
-/// Only the copy used by one Worker lacks B's original Dataset lineage.
-/// Keep every original file and both authorizations available for recovery.
-struct MissingLineage(std::path::PathBuf);
+use super::research_dataset::fault::frozen::{INPUT_FAILURES, InputCopy, InputFault};
 
-impl MissingLineage {
+impl InputCopy {
     async fn for_run(queue: &Queue, run: &str) -> Self {
-        use super::research_dataset::fault::copy_tree;
-        use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
         let row = queue
             .client
             .query_one(
@@ -745,35 +741,42 @@ impl MissingLineage {
             )
             .await
             .unwrap();
-        let digest = row
-            .get::<_, &str>(0)
-            .strip_prefix("dataset-materialization:")
-            .unwrap();
-        assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
-        let source = PathBuf::from(required("ONLYALPHA_SEMANTIC_STORE_ROOT"));
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("onlyalpha-queue-{}", unique_command().as_str()));
-        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-        let copy = Self(root);
-        for path in ["runtime", "research/datasets"] {
-            copy_tree(&source.join(path), &copy.0.join(path));
-        }
-        let path = copy
-            .0
-            .join("research/datasets/materializations/sha256")
-            .join(&digest[..2])
-            .join(format!("{digest}.json"));
-        assert!(path.is_file());
-        fs::rename(path, copy.0.join("withheld.json")).unwrap();
-        copy
+        Self::new(row.get(0))
     }
 }
 
-impl Drop for MissingLineage {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+async fn rejects_unprepared_run(queue: &mut Queue, receipt: &Value) {
+    let run = receipt["run_id"].as_str().unwrap();
+    let generation = required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION");
+    let expected = [("RESEARCH", run, "QUEUED")];
+    let mut copy = InputCopy::for_run(queue, run).await;
+    let original = queue.controls(&expected).await;
+    assert_eq!(original, [(0, "[]".to_owned())]);
+    for (fault, _, reason) in INPUT_FAILURES {
+        copy.inject(fault);
+        let rejection = match reason {
+            Some(reason) => Rejection::Skipped(run, reason),
+            None => Rejection::Unavailable,
+        };
+        let events = worker_all(
+            queue,
+            &expected,
+            "A",
+            Fault::None,
+            Some(&copy.root),
+            Some(rejection),
+        )
+        .await;
+        // 除就绪和预期的跳过帧外，不能有认领、派发或发布等事件。
+        assert_eq!(events[0]["generation"], generation);
+        assert_eq!(
+            events.len(),
+            if reason.is_some() { 2 } else { 1 },
+            "{fault:?}"
+        );
+        assert_eq!(queue.controls(&expected).await, original, "{fault:?}");
+        queue.attempts(run, &[]).await;
+        queue.unpublished(receipt).await;
     }
 }
 
@@ -901,15 +904,16 @@ async fn isolate_jobs_in_batch() {
         [a_id, b_id]
     );
 
-    let copy = MissingLineage::for_run(&queue, b_id).await;
+    let mut copy = InputCopy::for_run(&queue, b_id).await;
+    copy.inject(InputFault::Missing);
     let queued = [(R, a_id, "QUEUED"), (R, b_id, "QUEUED")];
     let events = worker_all(
         &queue,
         &queued,
         "A",
         Fault::BeforePublish,
-        Some(&copy.0),
-        Some((b_id, "MISSING_EVIDENCE")),
+        Some(&copy.root),
+        Some(Rejection::Skipped(b_id, "MISSING_EVIDENCE")),
     )
     .await;
     drop(copy);
@@ -939,7 +943,7 @@ async fn isolate_jobs_in_batch() {
         "A",
         Fault::BeforePublish,
         None,
-        Some((a_id, "UNRESOLVED")),
+        Some(Rejection::Skipped(a_id, "UNRESOLVED")),
     )
     .await;
     lock.rollback().await.unwrap();
@@ -983,8 +987,9 @@ async fn isolate_jobs_in_batch() {
     ];
     // A confirmed cancellation needs the original binding and expired
     // Attempt, but does not need to reload B's numeric inputs.
-    let copy = MissingLineage::for_run(&queue, b_id).await;
-    let events = worker_all(&queue, &retiring, "A", Fault::None, Some(&copy.0), None).await;
+    let mut copy = InputCopy::for_run(&queue, b_id).await;
+    copy.inject(InputFault::Missing);
+    let events = worker_all(&queue, &retiring, "A", Fault::None, Some(&copy.root), None).await;
     drop(copy);
     assert!(!events.iter().any(|event| event["event"] == "claimed"));
     queue
@@ -1096,14 +1101,13 @@ pub(super) enum Fault {
 }
 
 impl Fault {
+    fn holds_publication(self) -> bool {
+        matches!(self, Self::HoldPublish | Self::AfterPublish)
+    }
+
     pub(super) fn interrupts_publication(self) -> bool {
-        matches!(
-            self,
-            Self::BeforePublish
-                | Self::DispatchBeforePublish
-                | Self::HoldPublish
-                | Self::AfterPublish
-        )
+        self.holds_publication()
+            || matches!(self, Self::BeforePublish | Self::DispatchBeforePublish)
     }
 }
 
@@ -1306,10 +1310,8 @@ pub(super) async fn relay(
                 wire::control_frame(&mut input, &mut request, watch_spot.then_some(b'B')).await?;
             if ready && let Some(trace) = &publication {
                 let submitted = trace.lock().unwrap().request(tag, &data).unwrap();
-                if let Some(identity) = submitted
-                    && fault != Fault::AfterPublish
-                {
-                    if fault == Fault::HoldPublish {
+                if let Some(identity) = submitted {
+                    if fault.holds_publication() {
                         let (gate, wait) = oneshot::channel();
                         events
                             .send(Barrier::PublicationPending(identity.clone(), gate))
@@ -1317,12 +1319,14 @@ pub(super) async fn relay(
                             .unwrap();
                         wait.await.unwrap();
                     }
-                    events
-                        .send(Barrier::PublicationInterrupted(identity))
-                        .await
-                        .unwrap();
-                    // 发布事务已在原库完成约束核对，COMMIT 尚未转发。
-                    return Ok(());
+                    // 只有丢回执场景放行原 COMMIT，待服务端确认后再断开。
+                    if fault != Fault::AfterPublish {
+                        events
+                            .send(Barrier::PublicationInterrupted(identity))
+                            .await
+                            .unwrap();
+                        return Ok(());
+                    }
                 }
             }
             if ready && let Some(trace) = &claim {
@@ -1755,20 +1759,29 @@ pub(super) async fn observe_output<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+enum Rejection<'a> {
+    Skipped(&'a str, &'a str),
+    Unavailable,
+}
+
 async fn worker_all(
     queue: &Queue,
     expected: &[(&str, &str, &str)],
     image: &str,
     fault: Fault,
-    missing: Option<&std::path::Path>,
-    skipped: Option<(&str, &str)>,
+    input_root: Option<&std::path::Path>,
+    rejection: Option<Rejection<'_>>,
 ) -> Vec<Value> {
     let _stage = super::Stage::start("worker");
     queue.writer(0).await;
     let before = queue.controls(expected).await;
     let (mut worker, mut barriers, proxy) = proxied(image, fault, false).await;
-    if let Some(path) = missing {
+    if let Some(path) = input_root {
         worker.env("ONLYALPHA_SEMANTIC_STORE_ROOT", path);
+    }
+    let unavailable = matches!(rejection, Some(Rejection::Unavailable));
+    if unavailable {
+        worker.stderr(Stdio::piped());
     }
     let mut timings = super::control::EventTimes::default();
     let mut child = Supervisor(
@@ -1791,7 +1804,7 @@ async fn worker_all(
     let interrupted = if matches!(fault, Fault::BeforeCommit | Fault::AfterCommit) {
         assert_eq!(image, "A");
         assert_eq!(expected.len(), 1);
-        assert!(missing.is_none() && skipped.is_none());
+        assert!(input_root.is_none() && rejection.is_none());
         match (fault, timeout(WAIT, barriers.recv()).await.unwrap()) {
             (Fault::BeforeCommit, Some(Barrier::ClaimPending(claim, release))) => {
                 let run = expected[0].1;
@@ -1808,8 +1821,9 @@ async fn worker_all(
     } else {
         None
     };
+    let mut pending = None;
     let hold = async {
-        if fault != Fault::HoldPublish {
+        if !fault.holds_publication() {
             return;
         }
         let Some(Barrier::PublicationPending(identity, release)) = barriers.recv().await else {
@@ -1828,12 +1842,13 @@ async fn worker_all(
             Ok(Observation::Unresolved)
         ));
         assert_eq!(queue.writer_sessions().await, [writer]);
+        pending = Some(identity);
         release.send(()).unwrap();
     };
     let diagnostics = observe_output(&mut output, &mut timings, hold).await;
     let status = child.wait_for_exit(WAIT).await.expect("Worker 未按时退出");
     timings.report();
-    if interrupted.is_some() || fault.interrupts_publication() {
+    if interrupted.is_some() || fault.interrupts_publication() || unavailable {
         // 先确认原写会话退出，不能把测试端终止转发造成的断连计作撤销。
         renewal::revoked(queue, writer).await;
     }
@@ -1841,14 +1856,26 @@ async fn worker_all(
     assert!(proxy.await.unwrap_err().is_cancelled());
     assert_eq!(
         status.code(),
-        Some(if fault == Fault::None && skipped.is_none() {
+        Some(if fault == Fault::None && rejection.is_none() {
             0
         } else {
             1
         })
     );
     super::worker::diagnostics::worker_exit(&diagnostics, status.success()).unwrap();
-    if let Some((id, reason)) = skipped {
+    if unavailable {
+        let stderr = Receiver::from_owned_fd(child.0.stderr.take().unwrap().into()).unwrap();
+        let mut reason = Vec::new();
+        timeout(WAIT, stderr.take(1024).read_to_end(&mut reason))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            reason == "暂时无法核验原命令\n".as_bytes(),
+            "未报告输入暂不可用"
+        );
+    }
+    if let Some(Rejection::Skipped(id, reason)) = rejection {
         let errors = diagnostics
             .iter()
             .filter(|event| event["event"] == "candidate_skipped")
@@ -1870,6 +1897,13 @@ async fn worker_all(
             panic!("未观察到预期的正式发布中断");
         };
         assert!(timeout(WAIT, barriers.recv()).await.unwrap().is_none());
+        if fault.holds_publication() {
+            assert_eq!(
+                pending.as_ref(),
+                Some(&identity),
+                "持锁与中断必须是同一笔发布"
+            );
+        }
         identity.assert_candidate(&diagnostics);
         assert_eq!(identity.kind, "RESEARCH");
         assert!(expected.iter().any(|(_, run, _)| *run == identity.run));
