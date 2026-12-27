@@ -10,12 +10,13 @@ Rust Backend 一期使用根 `src/`，可执行目标为 `OnlyAlpha`。当前提
 
 [Web 工作台设计](docs/architecture/web-workbench.md)面向未来同仓库的独立 `web/` 工程。首版优先通过 HTTP 完成因子研究、回测和历史复盘，按需接入连续行情。当前尚未启用 Web 开发和整体验证。日常 Rust 构建无需 Node.js。
 
-当前以实现主要功能为先。在仓库根目录按[改动范围](docs/testing.md#日常开发)选择验证。首次使用或依赖更新后先用 `cargo fetch --locked` 准备锁定依赖。下面分别是账户估值、单个市场插件、Backend CLI 和测试调度的独立示例。
+当前以实现主要功能为先。在仓库根目录按[改动范围](docs/testing.md#日常开发)选择验证。首次使用或依赖更新后先用 `cargo fetch --locked` 准备锁定依赖。运行 `python3 scripts/unit_tests.py` 验证全部 Rust 基础库和 Backend 的单元测试，运行 `python3 scripts/func_tests.py` 验证库集成测试、文档测试和 Backend 常规功能测试。按包或目标验证时可参考以下示例。
 
 ```bash
-python3 scripts/unit_tests.py --package onlyalpha-account --test valuation
+python3 scripts/unit_tests.py --package onlyalpha-account
+python3 scripts/func_tests.py --package onlyalpha-account --test valuation
 python3 scripts/plug_tests.py --package onlyalpha-market-crypto
-python3 scripts/backend_tests.py --test cli
+python3 scripts/func_tests.py --package onlyalpha --test cli
 python3 scripts/issue_tests.py --area offline
 ```
 

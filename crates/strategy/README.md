@@ -54,6 +54,6 @@ pub use record::record_fingerprint;
 
 两份 Rust 作者示例通过库的公开接口表达[双均线目标数量](../../examples/strategy/moving_average_strategy.rs)和[每周动量前十目标权重](../../examples/strategy/weekly_momentum_top10.rs)。[归档回放测试宿主](../../plugs/onlyalpha-data-source-binance/tests/archive_replay.rs)编译周动量作者文件，通过 `NativePortfolioRegistry` 登记并按冻结定义装载。回调上下文由宿主提供。
 
-库单元测试覆盖回调、冻结定义和证据校验，独立测试文件位于 [`src/tests/`](src/tests/)。在仓库根目录运行 `python3 scripts/unit_tests.py`。
+库单元测试覆盖回调、冻结定义和证据校验，独立测试文件位于 [`src/tests/`](src/tests/)。在仓库根目录运行 `python3 scripts/unit_tests.py --package onlyalpha-strategy`。
 
 一级目录仅允许 `src/`、`tests/`、`examples/`、`benches/`，按需创建。编译资源归入 `src/`，专用测试数据随测试组织，共享参考数据使用根目录 `test-data/`。

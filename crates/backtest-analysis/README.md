@@ -33,7 +33,7 @@
 
 ## 使用与验证
 
-通过 Runtime 的 [`BacktestAttributionSelection`](../runtime/src/trading/backtest/attribution.rs) 选择两个样本内收盘，完成原回测后将验证窗口提交给本库。通过已有入口 `python3 scripts/unit_tests.py` 验证手算金样、来源切点、错配及缺证。受控读取器用于验证装配行为，真实供应商、产品冷读和发布需要各自的正式入口及证据。
+通过 Runtime 的 [`BacktestAttributionSelection`](../runtime/src/trading/backtest/attribution.rs) 选择两个样本内收盘，完成原回测后将验证窗口提交给本库。运行 `python3 scripts/unit_tests.py --package onlyalpha-backtest-analysis` 验证手算金样、来源切点、错配及缺证。受控读取器用于验证装配行为，真实供应商、产品冷读和发布需要各自的正式入口及证据。
 
 F2 官方点位单测使用合成原件和独立模拟回执。真实来源验收需要获授权留存的正式发布文件、覆盖两端的原回执、精确日终与日历关联及完整取得凭证。
 

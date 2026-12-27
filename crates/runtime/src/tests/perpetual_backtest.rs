@@ -643,7 +643,7 @@ fn perpetual_delayed_bar_decision_cannot_match_an_earlier_ohlc_interval() {
         record["ts_init"] = json!(utc(visible));
         OnlyBar::from_record(&record).unwrap()
     };
-    for (receive_offset, submit_delay) in [(1_000_000, 0), (0, 1_000_000)] {
+    for (receive_offset, submit_delay) in [(1_000_000, 0), (0, 1_000_000), (0, 1)] {
         let first_visible = first_end + receive_offset;
         let mut settings = venue_config();
         settings["latency"] = json!({"submit_ns":submit_delay});
@@ -1040,6 +1040,7 @@ pub(crate) fn run_funding_candidate_regressions() {
     explicit_funding_orders_by_original_nanoseconds_then_frozen_row();
     explicit_funding_candidate_visibility_includes_terminal_nanosecond();
     funding_sample_excludes_warmup_and_next_day_slots();
+    controlled_funding_day_restores_only_the_three_report_slots();
     funding_application_requires_its_original_clock_and_publications();
 }
 
@@ -1372,19 +1373,7 @@ fn funding_sample_excludes_warmup_and_next_day_slots() {
         )
         .unwrap();
 
-    let mut shifted = completed.economic_result().clone();
-    let report = &mut shifted["scope"]["perpetual"]["funding_replay"];
-    report["sample_start_ns"] = json!(SWITCH);
-    report["rule_segments"].as_array_mut().unwrap().remove(0);
-    let changed_scope = json!(fingerprint(&shifted["scope"]));
-    shifted["manifest"]["configuration"] = changed_scope.clone();
-    shifted["source"]["configuration"] = changed_scope;
-    shifted["reconciliation"]["source"] = shifted["source"].clone();
-    let error = fixture
-        .read_funded_result(&shifted, completed.account_checkpoint(), &venue)
-        .err()
-        .unwrap();
-    assert_eq!(error.0, "RESULT_FINITE_SCOPE");
+    assert_shifted_funding_window_rejected(&fixture, &completed, &venue, SWITCH);
 
     let runtime = OnlyAlphaRuntime::new().unwrap();
     for (wrong, reason) in wrong_mappings {
@@ -1399,6 +1388,39 @@ fn funding_sample_excludes_warmup_and_next_day_slots() {
             .unwrap();
         assert!(error.0.contains(reason), "{}", error.0);
     }
+    assert_missing_midnight_pair(&missing_midnight, &completed, &venue);
+}
+
+fn assert_shifted_funding_window_rejected(
+    fixture: &BacktestFixture,
+    completed: &CompletedSession,
+    venue: &CompletedMemoryVenue,
+    start: u64,
+) {
+    let mut shifted = completed.economic_result().clone();
+    let report = &mut shifted["scope"]["perpetual"]["funding_replay"];
+    report["sample_start_ns"] = json!(start);
+    report["rule_segments"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|segment| segment["end_ns"].as_u64().unwrap() > start);
+    let changed_scope = json!(fingerprint(&shifted["scope"]));
+    shifted["manifest"]["configuration"] = changed_scope.clone();
+    shifted["source"]["configuration"] = changed_scope;
+    shifted["reconciliation"]["source"] = shifted["source"].clone();
+    let error = fixture
+        .read_funded_result(&shifted, completed.account_checkpoint(), venue)
+        .err()
+        .unwrap();
+    assert_eq!(error.0, "RESULT_FINITE_SCOPE");
+}
+
+fn assert_missing_midnight_pair(
+    missing_midnight: &BacktestFixture,
+    completed: &CompletedSession,
+    venue: &CompletedMemoryVenue,
+) {
+    let runtime = OnlyAlphaRuntime::new().unwrap();
     let mut task = runtime
         .backtest_perpetual(missing_midnight.request())
         .unwrap();
@@ -1416,10 +1438,128 @@ fn funding_sample_excludes_warmup_and_next_day_slots() {
     let mut claimed = completed.economic_result().clone();
     claimed["scope"] = missing_midnight.configuration.record().clone();
     let error = missing_midnight
-        .read_funded_result(&claimed, completed.account_checkpoint(), &venue)
+        .read_funded_result(&claimed, completed.account_checkpoint(), venue)
         .err()
         .unwrap();
     assert_eq!(error.0, "RESULT_FINITE_FUNDING_SLOT_MISSING");
+}
+
+fn controlled_funding_day_restores_only_the_three_report_slots() {
+    const STEP: u64 = 4 * 60 * MINUTE;
+    const START: u64 = BOUNDARY + 4 * STEP;
+    const END: u64 = START + 6 * STEP;
+    const VISIBLE: u64 = END + 50_000_000;
+    const DRAIN: u64 = VISIBLE + MICROSECOND;
+    // 模拟 UTC 四小时柱。前三根只预热，从前日 12 点开始，末柱在次日零点后可见。
+    let bars = (0..9)
+        .map(|index| {
+            let close = START - 2 * STEP + index * STEP;
+            let mut record = bar(close, "100.00").to_record();
+            let formation = &mut record["bar_type"]["semantic"]["formation"];
+            formation["window_minutes"] = json!(STEP / MINUTE);
+            formation["stride_minutes"] = json!(STEP / MINUTE);
+            record["bar_start"] = json!(utc(close - STEP));
+            if close > START {
+                record["trading_day"] = json!("2026-09-02");
+            }
+            if close == END {
+                record["ts_init"] = json!(utc(VISIBLE));
+            }
+            OnlyBar::from_record(&record).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut rows = json!([reference_rows("0.004", BOUNDARY)[0]]);
+    for index in 0..5 {
+        let slot = START - 2 * STEP + index * 2 * STEP;
+        rows.as_array_mut().unwrap().push(controlled_funding_row(
+            slot,
+            slot + 7_000_000,
+            slot + 30_000_000,
+            50 + index,
+        ));
+    }
+    let fixture = |rows| {
+        BacktestFixture::with_economics(
+            bars.clone(),
+            &[OrderStep {
+                at: START + STEP,
+                side: OnlyPositionSide::Long,
+                effect: OnlyPositionEffect::Open,
+                quantity: "2",
+                limit: "100",
+            }],
+            rows,
+            venue_config(),
+            vec![
+                START + 30_000_000,
+                START + 2 * STEP + 30_000_000,
+                START + 4 * STEP + 30_000_000,
+            ],
+            FixtureEconomics {
+                multiplier: "1",
+                sample_start: Some(START),
+                terminal_at: Some(DRAIN as i64),
+                funding_rule_segments: Some(json!([{
+                    "start_ns":START - 3 * STEP,"end_ns":END + STEP,"schedule":{
+                        "interval_seconds":28800,"boundary_offset_seconds":0,
+                        "provider_semantic_version":"offline-v1","valuation_price_kind":"MARK"
+                    }
+                }])),
+                ..FixtureEconomics::default()
+            },
+        )
+    };
+    let full = fixture(rows.clone());
+    let (completed, venue) = full.run_with_venue(|_, _| Ok(()));
+    let state = &completed.state()["execution"]["perpetual"];
+    assert_eq!(
+        state["boundaries"],
+        json!({utc(START):"funding-51",utc(START + 2 * STEP):"funding-52",utc(START + 4 * STEP):"funding-53"})
+    );
+    // 零点空仓仍须处理。04 点下单，08 点成交后两个截点各扣 2 × 125 × 0.004。
+    assert_eq!(
+        trade_facts(&completed)[0]["ts_event"]["unix_nanos"],
+        START + 2 * STEP
+    );
+    for (id, amount) in [
+        ("funding-51", "0.00000000"),
+        ("funding-52", "-1.00000000"),
+        ("funding-53", "-1.00000000"),
+    ] {
+        assert_eq!(state["funding"][id]["cashflow"]["amount"], amount);
+    }
+    assert_eq!(
+        completed.economic_result()["final_account"]["cash"],
+        "97.90000000"
+    );
+    rows.as_array_mut().unwrap().remove(2);
+    assert_missing_midnight_pair(&fixture(rows), &completed, &venue);
+    assert_shifted_funding_window_rejected(&full, &completed, &venue, START + 2 * STEP);
+
+    let (bytes, pin) = venue.funding_source_trace().unwrap();
+    let retained =
+        serde_json::to_vec(&(completed.economic_result(), completed.account_checkpoint())).unwrap();
+    let equity = completed.equity_points().to_vec();
+    drop((completed, venue));
+    let trace = onlyalpha_broker::source_recovery::FundingSourceTrace::read(
+        &bytes,
+        &pin,
+        full.configuration.record()["perpetual"]["execution_source_binding"]
+            .as_str()
+            .unwrap(),
+        |seq| bars.get(seq.checked_sub(1)? as usize),
+    )
+    .unwrap();
+    assert_eq!(trace.economic_market_window(), START - 3 * STEP..END);
+    assert_eq!(trace.market_bar_count(), 9);
+    assert!(trace.bar_step_at(END).is_none());
+    assert!(trace.bar_step_at(VISIBLE).is_some());
+    assert_eq!(trace.drain_at_ns(), Some(DRAIN));
+    let (result, checkpoint): (Value, Value) = serde_json::from_slice(&retained).unwrap();
+    let recovered = full
+        .read_funded_trace(&result, &checkpoint, full.terminal_at, &bytes, &pin)
+        .unwrap();
+    assert_eq!(recovered.equity_points(), equity);
 }
 
 #[test]

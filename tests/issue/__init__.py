@@ -13,7 +13,7 @@ def list_cases():
 
     print("""--area offline  离线回归，核对测试调度、工件、隔离和故障处理
 --area archive-replay  币安官方归档、市场组件和原生策略装配
---area cli --linux  正式目标上的 CLI 验收，日常快测使用 backend_tests.py
+--area cli --linux  正式目标上的 CLI 验收，日常快测使用 func_tests.py --package onlyalpha --test cli
 --preflight  核对隔离库、权限和连接故障，需要独立预检配置
   --case configured_isolated_databases_pass_backend_preflight  从环境变量或 .env 读取数据库配置，仅运行隔离库正例
 --area storage-publication  本机先运行隔离库正例，再核对发布原件缺失和持锁时的查询结果
@@ -28,6 +28,7 @@ def list_cases():
   --case storage_backtest_executes_original_sources_consistently  独立 V2 诊断空间，五种来源分别首次执行
 --area storage-takeover  失权、取消和异常退出后核对原尝试及队列，需要 V2
   --case control::storage_takeover_cancels_active_run
+  --case attempt::spot_recovery_publishes_original_run  现货发布前断连，原 Run 接管成功后独立冷读
   仅整组可加 --extend-history。实库单例和具名组使用独立诊断空间。
   LEAN #10091 启动失败不能丢失后续作业，见 --group process-faults
   https://github.com/QuantConnect/Lean/issues/10091
@@ -121,7 +122,7 @@ def main() -> int:
                 return f.run_memory_stop()
             return f.run_worker_local(selected)
         if args.area == "cli":
-            parser.error("本机 CLI 快测请使用 backend_tests.py --test cli")
+            parser.error("本机 CLI 快测请使用 func_tests.py --package onlyalpha --test cli")
         parser.error("数据库回归仅允许使用 --linux")
     except subprocess.CalledProcessError as error:
         return error.returncode

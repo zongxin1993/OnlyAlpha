@@ -513,6 +513,7 @@ mod tests {
             }
             validate_input(&input, &preparation).unwrap();
             for (key, value) in [
+                ("instrument_id", "ETHUSDT.BINANCE"),
                 ("instrument_id", "BTCUSDT-PERP.BINANCE"),
                 ("source_id", "binance.usdm.contract.archive"),
                 ("expected_type_id", "binance.usdm.contract.archive"),
