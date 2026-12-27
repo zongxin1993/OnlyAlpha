@@ -787,6 +787,66 @@ fn verify_extension_reentry(root: &Path, binary: &Path) {
     assert_eq!([MANUAL_MARKER, MANUAL_POLICY].map(snapshot), manual);
 }
 
+async fn rejects_unreadable_research_inputs(fixture: &ResearchFixture, request: &Value) {
+    use super::research_dataset::fault::frozen::{INPUT_FAILURES, InputCopy};
+
+    let command = request["command_id"].as_str().unwrap();
+    let run = super::derived_run("RESEARCH", command);
+    let lookup = json!({"kind":"RESEARCH", "command_id":command});
+    let preparation = json!({"preparation_command_id":request["preparation_command_id"]});
+    let mut reader = fixture.operator();
+    let ready = reader
+        .call("observe_research_preparation", &preparation)
+        .await
+        .unwrap();
+    assert_eq!(ready["state"], "READY");
+    let mut copy = InputCopy::new(ready["outputs"]["materialization_id"].as_str().unwrap());
+    let mut writer = Operator::spawn(
+        std::process::Command::new(&fixture.binary)
+            .env("ONLYALPHA_SEMANTIC_STORE_ROOT", &copy.root),
+        OPERATOR,
+    );
+    let (mut client, connection) = timeout(WAIT, isolated_config().connect(NoTls))
+        .await
+        .unwrap()
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    for (fault, code, _) in INPUT_FAILURES {
+        copy.inject(fault);
+        let error = writer.call("admit_research", request).await.unwrap_err();
+        assert_eq!(error["code"], code, "{fault:?}");
+        assert_eq!(
+            reader.call("observe_run", &lookup).await.unwrap()["state"],
+            "NOT_ACCEPTED"
+        );
+        assert_eq!(
+            reader
+                .call("observe_research_preparation", &preparation)
+                .await
+                .unwrap(),
+            ready
+        );
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute("SET LOCAL ROLE onlyalpha_job_reader")
+            .await
+            .unwrap();
+        let absent = tx.query_one(
+            "SELECT NOT EXISTS(SELECT FROM public.research_run WHERE run_id=$1::text::uuid)
+                AND NOT EXISTS(SELECT FROM public.research_run_attempt WHERE run_id=$1::text::uuid)
+                AND NOT EXISTS(SELECT FROM public.job_frozen_binding WHERE job_kind='RESEARCH' AND run_id=$1::text::uuid)
+                AND NOT EXISTS(SELECT FROM public.job_publication WHERE job_kind='RESEARCH' AND run_id=$1::text::uuid)
+                AND NOT EXISTS(SELECT FROM public.job_result_member WHERE job_kind='RESEARCH' AND run_id=$1::text::uuid)",
+            &[&run],
+        ).await.unwrap();
+        assert!(absent.get::<_, bool>(0), "{fault:?}");
+        tx.rollback().await.unwrap();
+    }
+    drop(client);
+    timeout(WAIT, driver).await.unwrap().unwrap().unwrap();
+    writer.close().await;
+    reader.close().await;
+}
+
 pub(super) async fn rechecks_original_decision() {
     let fixture = ResearchFixture::new().await;
     let mut writer = fixture.operator();
@@ -814,6 +874,9 @@ pub(super) async fn rechecks_original_decision() {
             .expect("查回原签发失败"),
         original,
     );
+    writer.close().await;
+    rejects_unreadable_research_inputs(&fixture, &request).await;
+    let mut writer = fixture.operator();
     writer
         .call("admit_research", &request)
         .await

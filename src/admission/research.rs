@@ -436,17 +436,11 @@ impl AdmissionService {
         )?;
         window.validate_scope(&request.input["source_scope"])?;
         let source = request.source(reader).await?;
-        let rebuilt = DatasetStore::open(root)?
+        let dataset = DatasetStore::open(root)?
             .load_exact(materialization, window, &source)
-            .await?;
+            .await;
         drop(source);
-        if rebuilt.manifest() != &frozen["dataset_manifest"]
-            || rebuilt.lineage() != &frozen["dataset_lineage"]
-            || rebuilt.snapshot_fingerprint()
-                != frozen["specification"]["dataset_snapshot_fingerprint"]
-        {
-            return Err(Error::Corrupt);
-        }
+        let rebuilt = verified_dataset(dataset, frozen)?;
         let run = CommandId::parse(&research_run_id(&request.command))?;
         let runtime = RuntimeGenerations::open(root, self.settings.semantic_store())?;
         let observed = runtime.observe_work(
@@ -512,6 +506,21 @@ impl AdmissionService {
             expression: expr.clone(),
         }))
     }
+}
+
+// 受理和 Worker 都必须先取得已确认且匹配原冻结记录的 Dataset。
+fn verified_dataset(
+    reopened: std::result::Result<MaterializedDataset, DatasetError>,
+    frozen: &Value,
+) -> Result<MaterializedDataset> {
+    let dataset = reopened?;
+    if dataset.manifest() != &frozen["dataset_manifest"]
+        || dataset.lineage() != &frozen["dataset_lineage"]
+        || dataset.snapshot_fingerprint() != frozen["specification"]["dataset_snapshot_fingerprint"]
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(dataset)
 }
 
 pub(super) fn request_matches(request: &ResearchRequest, id: &str, document: &Value) -> Result<()> {
@@ -903,27 +912,30 @@ mod tests {
     #[test]
     fn input_failures_keep_their_cause_at_admission() {
         // LEAN #10418：读取超限不能退化为空样本，也不能让调用方按身份冲突处置。
-        let code = |error| crate::admission::admission_error(error)["code"].clone();
+        let frozen = json!({"materialization_id":"original"});
+        let code = |error| {
+            let Err(failure) = verified_dataset(Err(error), &frozen) else {
+                panic!("未确认的原件不得进入受理绑定");
+            };
+            crate::admission::admission_error(failure)["code"].clone()
+        };
         for error in [
-            DatasetError::from(SourceProofError::BudgetExceeded).into(),
-            DatasetError::BudgetExceeded.into(),
+            DatasetError::from(SourceProofError::BudgetExceeded),
+            DatasetError::BudgetExceeded,
         ] {
             assert_eq!(code(error), "RESEARCH_INPUT_BINDING_BUDGET_EXCEEDED");
         }
-        assert_eq!(code(DatasetError::Corrupt.into()), "CORRUPT");
-        assert_eq!(code(DatasetError::Missing.into()), "MISSING_EVIDENCE");
-        assert_eq!(code(DatasetError::Busy.into()), "UNAVAILABLE");
-        let research = |error: SourceProofError| code(DatasetError::from(error).into());
+        assert_eq!(code(DatasetError::Corrupt), "CORRUPT");
+        assert_eq!(code(DatasetError::Missing), "MISSING_EVIDENCE");
+        assert_eq!(code(DatasetError::Busy), "UNAVAILABLE");
+        let research = |error: SourceProofError| code(DatasetError::from(error));
         assert_eq!(research(SourceProofError::Unavailable), "UNAVAILABLE");
         assert_eq!(research(SourceProofError::InvalidRequest), "INVALID");
-        assert_eq!(code(DatasetError::SourceMismatch.into()), "CONFLICT");
+        assert_eq!(code(DatasetError::SourceMismatch), "CONFLICT");
         assert_eq!(
-            code(
-                DatasetError::OutcomeUnknown {
-                    materialization_id: "original".into(),
-                }
-                .into()
-            ),
+            code(DatasetError::OutcomeUnknown {
+                materialization_id: "original".into(),
+            }),
             "OUTCOME_UNKNOWN"
         );
     }

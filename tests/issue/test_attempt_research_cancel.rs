@@ -3,6 +3,7 @@ async fn storage_takeover_research_cancel_without_attempt() {
     let mut queue = timeout(WAIT, Queue::open()).await.unwrap();
     let (fixture, receipt) = queue.admit().await;
     let run = receipt["run_id"].as_str().unwrap();
+    rejects_unprepared_run(&mut queue, &receipt).await;
     for _ in 0..2 {
         cancel(&fixture, &receipt).await;
         queue.verify(run, "CANCELLED").await;

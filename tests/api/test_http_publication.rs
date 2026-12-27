@@ -1431,17 +1431,18 @@ async fn run_pair(slot: &'static str, installed: &Value, release: &Value, cancel
     let generation = string(&installed["runtime_generation_fingerprint"]);
     let mut queue = Queue::open().await;
     let fixture = preparation_fixture();
-    if slot == "B" && !cancel {
+    if !cancel {
         let before = queue.ledger().await;
-        crate::market_rule_fixture::assert_unissued_minute_releases(
-            &queue.client,
+        crate::market_rule_fixture::assert_minute_release_boundaries(
+            &mut queue.client,
+            slot,
             &binary(slot),
             OWNER,
             installed,
             &fixture,
         )
         .await;
-        assert_eq!(queue.ledger().await, before, "查验未签发清单改变了账本");
+        assert_eq!(queue.ledger().await, before, "查验分钟清单改变了账本");
     }
     let mut source = fixture["sources"]["recorded_a"].clone();
     let research = if slot == "A" {

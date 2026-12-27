@@ -60,10 +60,13 @@ fn identity(id: &str) -> Value {
 }
 
 fn research_fixture() -> (Value, Value, Value) {
+    research_fixture_for(&crate::worker::research::probe_input().unwrap())
+}
+
+fn research_fixture_for(input: &Value) -> (Value, Value, Value) {
     use onlyalpha_calculation::factor_expr::FactorExpr;
-    let input = crate::worker::research::probe_input().unwrap();
-    let study = admission::study_for(&input).unwrap();
-    let result = crate::worker::research::compute(&input)
+    let study = admission::study_for(input).unwrap();
+    let result = crate::worker::research::compute(input)
         .unwrap()
         .into_members();
     let axis = Value::Array(
@@ -236,6 +239,66 @@ fn research_retains_original_axis_and_independent_scientific_identity() {
     assert_ne!(
         first.references,
         prepare(&frozen, &axis).unwrap().references
+    );
+}
+
+#[test]
+fn scientific_identity_tracks_recomputed_out_of_sample_correlations() {
+    let prepare = |input: &Value, expected: &str| {
+        let (binding, axis, result) = research_fixture_for(input);
+        let sample = &result["STATISTICS"][1];
+        assert_eq!(sample["diagnostics"]["complete_pairs"], 4);
+        for metric in ["pearson", "spearman"] {
+            assert_eq!(sample[metric]["point"]["status"], "VALID");
+            assert_eq!(sample[metric]["point"]["decimal_value"], expected);
+        }
+        let candidate = assemble(
+            Inputs {
+                binding: binding.clone(),
+                axis,
+            },
+            compact_text(&result),
+            identity(text(&binding["scope"]["run_id"]).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            verify(&binding, &candidate.members).unwrap(),
+            candidate.references
+        );
+        candidate
+    };
+    let mut input = crate::worker::research::probe_input().unwrap();
+    let original = prepare(&input, "-1");
+    // 样本外四个均值为 [56,56,56,28] / 3，前三个收益均为 -1/2。
+    // 末价从 8 改为 1，第四个收益从 1 变为 -3/4，两种相关系数都反号。
+    input["rows"][11][1] = json!("1");
+    let prices: Vec<_> = array(&input["rows"])
+        .unwrap()
+        .iter()
+        .map(|r| &r[1])
+        .collect();
+    let snapshot = hash(&json!([input["instrument"], 60_000_000_000i64, prices]));
+    input["snapshot"] = json!(snapshot);
+    let changed = prepare(&input, "1");
+    assert_ne!(original.references, changed.references);
+
+    // 按契约独立展开新序列的 12 个 Q12 值、两段统计及诊断。固定新计划和新计算值，
+    // 两个科学内容摘要只差样本外点估计，防止仅凭行情快照或计算值变化通过。
+    let report = parse(&changed.members[2].content).unwrap();
+    let expected = |content: &str| References::Research {
+        scientific: hash(&json!([
+            "ONLYALPHA_FACTOR_RESEARCH_SCIENTIFIC_RESULT_V1",
+            report["scientific_plan"],
+            content
+        ])),
+    };
+    assert_eq!(
+        changed.references,
+        expected("42094c737b40fc924e8d0efd4b033e1a47674db811adbf9fff937d598d7c89a7")
+    );
+    assert_ne!(
+        changed.references,
+        expected("4d75856b760c2b3634d3b45725c9a35cee4d05e6cc1a6ca69b063853e845159d")
     );
 }
 
