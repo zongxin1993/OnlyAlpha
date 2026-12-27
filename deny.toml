@@ -1,0 +1,30 @@
+# 按整个工作区的锁定依赖图检查。漏洞和 unsound 公告均阻断。
+# CI 仅将停止维护的公告降为警告，仍保留完整的依赖链。
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+# 仅跳过 publish = false 的本工作区成员，保留其外部依赖。
+[licenses.private]
+ignore = true
