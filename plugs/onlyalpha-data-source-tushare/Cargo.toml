@@ -19,10 +19,10 @@ workspace = true
 [dependencies]
 onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-market-cn-ashare = { path = "../onlyalpha-market-cn-ashare" }
-bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
-sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
-jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
+bigdecimal = { workspace = true, features = ["std"] }
+sha2 = { workspace = true, features = ["zeroize"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision", "raw_value"] }
+jiff = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 onlyalpha-json = { path = "../../crates/json", default-features = false }
@@ -33,14 +33,14 @@ onlyalpha-backtest-analysis = { path = "../../crates/backtest-analysis" }
 onlyalpha-runtime = { path = "../../crates/runtime" }
 onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
 onlyalpha-json = { path = "../../crates/json" }
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
-zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+reqwest = { workspace = true, features = ["rustls"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 onlyalpha-broker = { path = "../../crates/broker" }
 onlyalpha-broker-virtual = { path = "../../crates/broker-virtual" }
 onlyalpha-strategy = { path = "../../crates/strategy" }
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
-wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "runtime", "std", "component-model"] }
-wit-component = { version = "=0.263.0", default-features = false }
+rustls = { workspace = true, features = ["std", "tls12", "aws_lc_rs"] }
+wasmtime = { workspace = true, features = ["cranelift", "runtime", "std", "component-model"] }
+wit-component = { workspace = true }

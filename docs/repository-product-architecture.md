@@ -49,6 +49,8 @@ deployable unit requires a distinct lifecycle, resource, fault or upgrade bounda
 
 仓内依赖从产品和插件指向基础库。`crates/` 中的库只依赖 `crates/` 成员提供的仓内实现。宿主和具体插件通过公开端口参与装配；涉及工件身份时，由装配方提供可核验的资源描述。各类 Cargo 目标和非 Cargo 引用的约束见[工程指南第 2 节](../AGENTS.md#2-架构边界与工程目录)。
 
+第三方注册表依赖的精确版本和默认特性开关集中在[根清单](../Cargo.toml)的 `[workspace.dependencies]`。根包、库和插件通过 `workspace = true` 继承。各包在实际使用处指定额外特性、可选性、依赖类别和目标条件，避免把宿主能力带入 WASM。仓内依赖仍在调用方声明相对路径。
+
 BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/broker-virtual/README.md) 提供，真实券商协议适配器由 `plugs/` 中的插件实现。插件职责、实际装配限制及发行单元对应关系见[插件能力与历史边界](plugin-capabilities.md)。
 
 产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。版本化 HTTP API 供 CLI 和 UI 调用，OpenAPI 契约从实际路由生成。MCP 只登记获准的研究和回测工具。两种入口共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。

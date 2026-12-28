@@ -35,16 +35,16 @@ name = "api"
 path = "tests/support/api/main.rs"
 
 [dependencies]
-rmcp = { version = "=3.17.0", default-features = false, features = ["transport-streamable-http-server"] }
-axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
-serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
-utoipa = { version = "=6.0.0", default-features = false, features = ["macros"] }
-utoipa-axum = { version = "=0.3.0", default-features = false }
-arrow-array = { version = "=59.3.3", default-features = false }
-arrow-schema = { version = "=59.3.3", default-features = false }
-base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
-bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
-getrandom = { version = "=0.4.3", default-features = false, features = ["std"] }
+rmcp = { workspace = true, features = ["transport-streamable-http-server"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
+serde = { workspace = true, features = ["std", "derive"] }
+utoipa = { workspace = true, features = ["macros"] }
+utoipa-axum = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+base64 = { workspace = true, features = ["std"] }
+bigdecimal = { workspace = true, features = ["std"] }
+getrandom = { workspace = true, features = ["std"] }
 onlyalpha-broker = { path = "crates/broker" }
 onlyalpha-broker-virtual = { path = "crates/broker-virtual" }
 onlyalpha-calculation = { path = "crates/calculation" }
@@ -55,19 +55,19 @@ onlyalpha-operators = { path = "crates/operators" }
 onlyalpha-runtime = { path = "crates/runtime" }
 onlyalpha-strategy = { path = "crates/strategy" }
 onlyalpha-wasm-host = { path = "crates/wasm-host" }
-parquet = { version = "=59.3.3", default-features = false, features = ["arrow", "zstd", "crc"] }
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
-rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
-sha2 = { version = "=0.11.1", default-features = false }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "macros", "sync", "signal"] }
-tokio-postgres = { version = "=0.7.19", default-features = false, features = ["runtime"] }
+parquet = { workspace = true, features = ["arrow", "zstd", "crc"] }
+reqwest = { workspace = true, features = ["rustls"] }
+rustix = { workspace = true, features = ["fs", "process", "std"] }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time", "macros", "sync", "signal"] }
+tokio-postgres = { workspace = true, features = ["runtime"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-rmcp = { version = "=3.17.0", default-features = false, features = ["transport-streamable-http-client-reqwest"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util"] }
+rmcp = { workspace = true, features = ["transport-streamable-http-client-reqwest"] }
+tokio = { workspace = true, features = ["io-util"] }
 
 [workspace]
 members = ["crates/json", "crates/observability", "plugs/onlyalpha-broker-binance", "crates/broker-virtual", "plugs/onlyalpha-market-cn-ashare", "plugs/onlyalpha-market-crypto", "plugs/onlyalpha-data-source-binance", "plugs/onlyalpha-data-source-tushare", "crates/runtime", "crates/research-statistics", "crates/margin","crates/settlement","crates/broker",
@@ -100,4 +100,45 @@ overflow-checks = true
 panic = "unwind"
 
 [workspace.dependencies]
+arrow-array = { version = "=59.3.3", default-features = false }
+arrow-schema = { version = "=59.3.3", default-features = false }
+axum = { version = "=0.8.9", default-features = false }
+base64 = { version = "=0.23.1", default-features = false }
+bigdecimal = { version = "=0.4.11", default-features = false }
+bytes = { version = "=1.12.1", default-features = false }
 criterion = { version = "=0.7.0", default-features = false, features = ["cargo_bench_support"] }
+flate2 = { version = "=1.1.10", default-features = false }
+futures-util = { version = "=0.3.34", default-features = false }
+getrandom = { version = "=0.4.3", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+http = { version = "=1.5.0", default-features = false }
+httparse = "=1.10.1"
+jiff = { version = "=0.2.38", default-features = false }
+jsonschema = { version = "=0.65.0", default-features = false }
+libm = { version = "=0.2.16", default-features = false }
+num-bigint = { version = "=0.4.8", default-features = false }
+num-integer = { version = "=0.1.46", default-features = false }
+parquet = { version = "=59.3.3", default-features = false }
+reqwest = { version = "=0.13.5", default-features = false }
+rmcp = { version = "=3.17.0", default-features = false }
+rustix = { version = "=1.1.6", default-features = false }
+rustls = { version = "=0.23.46", default-features = false }
+serde = { version = "=1.0.230", default-features = false }
+serde_json = { version = "=1.0.157", default-features = false }
+sha2 = { version = "=0.11.1", default-features = false }
+tokio = { version = "=1.54.1", default-features = false }
+tokio-postgres = { version = "=0.7.19", default-features = false }
+tokio-rustls = { version = "=0.26.6", default-features = false }
+tokio-tungstenite = { version = "=0.30.0", default-features = false }
+tracing = { version = "=0.1.45", default-features = false }
+tracing-appender = { version = "=0.2.5", default-features = false }
+tracing-subscriber = { version = "=0.3.23", default-features = false }
+tz-rs = { version = "=0.7.3", default-features = false }
+utoipa = { version = "=6.0.0", default-features = false }
+utoipa-axum = { version = "=0.3.0", default-features = false }
+wasmtime = { version = "=51.0.2", default-features = false }
+wat = { version = "=1.263.0", default-features = false }
+wit-bindgen = { version = "=0.57.1", default-features = false }
+wit-component = { version = "=0.263.0", default-features = false }
+wit-parser = { version = "=0.263.0", default-features = false }
+zeroize = { version = "=1.9.1", default-features = false }

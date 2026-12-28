@@ -16,5 +16,5 @@ workspace = true
 onlyalpha-json = { path = "../json", default-features = false }
 onlyalpha-broker = { path = "../broker" }
 onlyalpha-domain = { path = "../domain" }
-bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
+bigdecimal = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision"] }

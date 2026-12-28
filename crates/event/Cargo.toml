@@ -8,8 +8,8 @@ publish.workspace = true
 workspace = true
 [dependencies]
 onlyalpha-domain = { path = "../domain" }
-num-bigint = { version = "=0.4.8", default-features = false, features = ["std"] }
+num-bigint = { workspace = true, features = ["std"] }
 onlyalpha-json = { path = "../json", default-features = false }
 
 [dev-dependencies]
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision"] }
