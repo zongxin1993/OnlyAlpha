@@ -32,7 +32,7 @@
 | `python3 scripts/issue_tests.py --list` | 只列出已知问题、故障恢复、必要对照和诊断选择 | 按问题显式选用 |
 | `python3 scripts/release_tests.py --list` | 只列出升级、迁移和兼容性关键点 | 发版前按[发行规则](release-versioning.md#发版检查)逐项指定 |
 
-`python3 scripts/api_tests.py` 启动真实回环监听，验证原始 HTTP、认证、OpenAPI 原件和正式 CLI。另用 `python3 scripts/api_tests.py --linux` 或 `python3 scripts/mcp_tests.py --linux` 在已授权的空受理队列上执行同一联合组。实库用例使用与受验源码配对的已签发二进制，客户端不继承数据库授权。
+`python3 scripts/api_tests.py` 启动真实回环监听，验证原始 HTTP、认证、OpenAPI 原件和正式 CLI。[客户端功能测试](../tests/api/test_http_transport.rs)用实际二进制向受控回环服务确认一次，分别验证业务失败和完整的 300 秒发布等待超时。两例都只查询原 Run，退出 1，标准输出为空，标准错误包含对应状态、提交 ID 和 Run ID。超时用例保留最后一条在途查询，默认入口需至少五分钟。另用 `python3 scripts/api_tests.py --linux` 或 `python3 scripts/mcp_tests.py --linux` 在已授权的空受理队列上执行同一联合组。实库用例使用与受验源码配对的已签发二进制，客户端不继承数据库授权。
 
 [联合用例](../tests/api/test_http_publication.rs)依次核验两套映像。恢复 A 后独立核对原有历史和本批新增的 12 个 Run，其中 9 个成功发布、3 个取消。每个 Run 只有一次 Attempt。取消的 Run 均不得有发布或结果成员。
 
@@ -577,7 +577,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 用 `python3 scripts/issue_tests.py --area storage-admission --case storage_backtest_executes_original_sources_consistently --linux` 在全新独立 V2 受理诊断空间验证五路原预约。核对本批双映像、19 项预检与空队列后，依次从查询插件、CSV、JSONL、Parquet、已录制 R1 执行同一官方整日样本。逐一核实原 Integration 修订和文件格式、READY、重放、首次 Attempt 及[逐事件经济轨迹](audits/spot_next_open_2026_12_01_linux_rules.md#跨运行经济轨迹-v1)。每路只启动一次 Worker，核对唯一 Attempt 为 `SUCCEEDED`，原 Run 为 `COMPLETED`。写端退出后独立读回四个成员，重放原确认命令仍返回同一回执。[五路单例](../tests/issue/test_storage_backtest_reservation.rs)应新增五个不同的回测 Run，保留五份来源记录和前后队列快照。单例不随常规受理、升级、接管或具名组运行。
 
-五路共用 1,080 秒的派发预算。进入存储验证后，[宿主准备](../tests/support/_backend_checks.py)耗时达到 70 秒即停止派发。测试进程启动后，剩余预算须超过 300 秒才能准备下一路，取得 READY 后须超过 270 秒才能首次确认入队。两处均为计算、发布和独立读回预留时间，不再等待租约过期。外层另预留 30 秒给启动与最终查回，合计按 1,180 秒规划。任一来源未执行均不能判定通过。
+五路共用 1,080 秒的派发预算。进入存储验证后，[宿主准备](../tests/support/_backend_checks.py)耗时达到 70 秒即停止派发。从实库入口开始累计，冻结、发现、预检和队列核验均计时，装配输入后在启动业务进程前再次检查。测试进程启动后，剩余预算须超过 300 秒才能准备下一路，取得 READY 后须超过 270 秒才能首次确认入队。两处均为计算、发布和独立读回预留时间，不再等待租约过期。外层另预留 30 秒给启动与最终查回，合计按 1,180 秒规划。任一来源未执行均不能判定通过。
 
 用 `python3 scripts/issue_tests.py --area worker-local --group series --linux` 独立核对研究长窗，无需配对。前 202 根按 2 加 200 读取，核对连续输入、跨界标签、两段各 99 对及四项相关。按[时序统计契约](research-time-series-statistics.md)从收盘价以整数分计算三点均值和下一期收益，取 Q12 后对完整对做中心化内积计算。两段按同一随机流各抽样 4096 次，每次重排平均秩后取第 25 与 4072 个有序估计。32 字节全为 `33` 和全为 `34` 的十六进制种子分别核算。按抽样次序和段内次序把各轮 99 个零基下标按单字节连接，独立核算得到的 SHA-256 分别为 `4a6aa2642f859c3c40b77a35dd8b1abaf23441152513485d8e4a388a1c7abfdb` 和 `2a8e9676b9604bf89c4023a9973b44185c2dbb0757fd1caaffc9225be749b5e4`。两组均无退化。400 次尾部精度不足的对照保持不变。
 
@@ -604,7 +604,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 | `attempt::renewal_loses_after_lock_expiry` | 原租约有效时受阻，在锁上限内跨期放行。共用资格判定返回 `Lost`，事务零更新并回滚 |
 | `attempt::renewal_lock_timeout` | 实际续租先收到 PostgreSQL 锁超时，核对回滚、原会话撤销和独立重开 |
 | `attempt::mixed_queue_same_timestamp` | 仅控制受理取时，按三份 RESEARCH、两份 BACKTEST 原回执重开。核对现货优先、同类 ID、跨页上界、前两项忙、异代排除和两份真实派发输入 |
-| `attempt::spot_recovery_publishes_original_run` | 仅用 `python3 scripts/issue_tests.py --area storage-takeover --case attempt::spot_recovery_publishes_original_run --linux` 在 `spot` 诊断空间执行。整日回测在发布 COMMIT 前断连，原宿主退出、租约到期后旧 Attempt 的成功收尾影响零行。新 Attempt 持权期间单独替换为旧围栏必须失权。原 Run 两次重算结果一致，仅新 Attempt 发布四成员。重启空闲后独立冷读并核对错误主体拒绝。只新增一笔回测，不计入正式两批或拒绝帧组 |
+| `attempt::spot_recovery_publishes_original_run` | 仅用 `python3 scripts/issue_tests.py --area storage-takeover --case attempt::spot_recovery_publishes_original_run --linux` 在 `spot` 诊断空间执行。整日回测在发布 COMMIT 前断连。按调度屏障记录的 PostgreSQL 写会话 PID 确认原会话退出、单写锁释放，再以 `NOWAIT` 锁定原 Run 核对未发布状态。原宿主退出、租约到期后旧 Attempt 的成功收尾影响零行。新 Attempt 持权期间单独替换为旧围栏必须失权。原 Run 两次重算结果一致，仅新 Attempt 发布四成员。重启空闲后独立冷读并核对错误主体拒绝。只新增一笔回测，不计入正式两批或拒绝帧组 |
 | `attempt::spot_rejects_previous_attempt` | 同一 Run 的原响应通过对照，再对新 Attempt 的请求拒绝旧响应 |
 | `attempt::spot_rejects_inconsistent_failure` | 原请求和拒绝与父端复算矛盾，拒绝候选并核对故障归属 |
 | `attempt::spot_deterministic_failure_is_final` | 确定性拒绝首次即终态，重启后仍无额外认领 |
@@ -681,7 +681,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 批间沿用上一例的完整观测，确认无活动作业、残留会话和单写锁。发现失联、未决、历史变化或收尾不明时立即停止本空间后续写入，保留原进程现场、卷、文件、原件与租约。先核对实际进程、连接、锁和持久事实，再经原命令查证。不得清队列、改租约或盲目重启。
 
-存储入口打印本次源码外的 `onlyalpha-func-*/progress.jsonl` 路径。日志按单调时钟记录发现、平台、批次、逐例开始、阶段与退出，时间单位为微秒。`duration` 是阶段历时，`offset` 是相对相应 Worker 启动的事件到达时间，控制与故障屏障内只在内存计时，重叠区间不能相加。`PASS` 表示执行与收尾均通过，`FAILED` 表示已开始的验证失败，`BLOCKED` 表示环境、前置或未决工作阻塞，`NOT_RUN` 表示因前序停止而未执行。缺 `suite_end` 的记录未完成。缺输出、关键计时或退出证据均不能判定通过。受保护进程的标准错误只对 Rust 明确报告的栈溢出和分配失败记录固定类别 `stack_overflow` 或 `allocation_failed`，不输出线程名、分配大小或原文。单凭退出码 134 无法判断故障类别。进度只用于定位，正式验收核对原始输出、退出码和实际持久事实。
+存储入口打印本次源码外的 `onlyalpha-func-*/progress.jsonl` 路径。日志按单调时钟记录发现、平台、批次、逐例开始、阶段与退出，时间单位为微秒。`duration` 是阶段历时，`offset` 是相对相应 Worker 启动的事件到达时间，控制与故障屏障内只在内存计时，重叠区间不能相加。`PASS` 表示执行与收尾均通过，`FAILED` 表示已开始的验证失败，`BLOCKED` 表示环境、前置或未决工作阻塞，`NOT_RUN` 表示因前序停止而未执行。实库进度从进入验证时开始计时。`recheck` 分别记录环境、程序、源码和配对复核耗时。宿主 I/O 异常只记录阶段、工程代码位置和错误号。用例退出和外层收尾分别记账，收尾失败阻塞验收。最终复核、临时目录回收和释放配对锁后才写入 `suite_end`，缺少该记录时验收未完成。缺输出、关键计时或退出证据均不能判定通过。受保护进程的标准错误只对 Rust 明确报告的栈溢出和分配失败记录固定类别 `stack_overflow` 或 `allocation_failed`，不输出线程名、分配大小或原文。单凭退出码 134 无法判断故障类别。进度只用于定位，正式验收核对原始输出、退出码和实际持久事实。
 
 验证在线取消时，认证宿主向 Worker 提供 `ONLYALPHA_OPERATOR_SUBJECT_ID` 及专用输入输出管道。每行一个请求，字段为 `request_id`、`op` 和 `body`。研究取消使用 `cancel_research`，现货回测使用 `cancel_backtest`，正文只含原创建命令的 `command_id`。按请求标识核对答复，随后从原 Run 查证取消与回收。在首批查询屏障内一次送达两个完整取消请求，核对一个占位、超额请求明确返回不可用。分别验证研究和回测在首次认领前取消，无 Attempt、无派发，空闲退出前已答复。分别在认领前、事务在途和派发后向已核实的宿主发送 SIGINT、SIGTERM，确认停机不引入新认领或取消。在途认领与已派发的作业须按原认领完成发布，重启后无重领。取消作业则须证明没有发布或残留成员。
 

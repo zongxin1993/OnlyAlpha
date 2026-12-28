@@ -1,14 +1,15 @@
 // 用产品客户端核对协议边界，不在这里模拟正式受理与发布。
-use onlyalpha_json::{Value, parse_record};
+use onlyalpha_json::{Value, compact_bytes, json, parse_record};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Command, Output},
-    time::Duration,
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 const ID: &str = "34686ecf-57df-4735-9c63-78c061831fc5";
 const PREP: &str = "b39246b7-c6cd-4d66-a987-ae8484a6c8a4";
+const RUN: &str = "da7855d6-40e4-4562-9d23-bf169c621801";
 const TOKEN: &str = "a-valid-local-only-test-token-for-protocol";
 
 fn binary() -> Command {
@@ -139,19 +140,24 @@ fn process(listener: &TcpListener, args: &[&str]) -> Command {
     cmd
 }
 
-fn unsuccessful(out: Output, code: &str) {
+fn unsuccessful(out: Output, code: &str) -> String {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     let diagnostic = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        diagnostic.contains(ID) && diagnostic.contains(code) && !diagnostic.contains(TOKEN),
+    assert_eq!(
+        diagnostic.split_whitespace().next(),
+        Some(code),
         "{diagnostic}"
     );
+    assert!(
+        diagnostic.contains(ID) && !diagnostic.contains(TOKEN),
+        "{diagnostic}"
+    );
+    diagnostic
 }
 
-#[test]
-fn client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots() {
-    use onlyalpha_json::json;
+#[tokio::test]
+async fn client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots() {
     let one_reply = |flag: &str, target: &str, body: Value, code: &str| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut cmd = process(&listener, &[flag, ID]);
@@ -212,44 +218,157 @@ fn client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots() {
         ]),
         "UNAVAILABLE",
     );
-    mismatched_confirmation_statistics();
+    mismatched_confirmation_statistics().await;
+}
+
+struct Confirmation {
+    path: std::path::PathBuf,
+    child: Option<Child>,
+}
+
+impl Drop for Confirmation {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            child.wait().expect("回收回测 CLI");
+        }
+        std::fs::remove_file(&self.path).expect("移除本例回测请求");
+    }
+}
+
+// 只允许一次确认，回执之后的每次只读请求由用例逐一核对。None 保留最后一次在途查询。
+async fn confirmed_client(
+    wait: Duration,
+    mut query: impl FnMut(&str, Duration) -> Option<Value>,
+) -> (Output, Duration) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "onlyalpha-model-{}-{}.json",
+        std::process::id(),
+        listener.local_addr().unwrap().port()
+    ));
+    let mut request = json!({"market":"BINANCE_SPOT","profile":"BTC_SPOT_MINUTE_BACKTEST_V1",
+        "preparation_command_id":PREP,"preparation_fingerprint":"c".repeat(64)});
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    let mut guard = Confirmation { path, child: None };
+    file.write_all(&compact_bytes(&request)).unwrap();
+    drop(file);
+    guard.child = Some(
+        process(&listener, &["--request"])
+            .arg(&guard.path)
+            .args(["--submission-id", ID])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    request["command_id"] = ID.into();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let mut check_exit = tokio::time::interval(Duration::from_millis(50));
+    let mut receipt_at: Option<Instant> = None;
+    let mut pending = None;
+    let start = Instant::now();
+    loop {
+        tokio::select! {
+            _ = check_exit.tick() => {
+                // 保留原有十秒的启动和收尾预算，五分钟只计在回执后的等待中。
+                let budget = if receipt_at.is_some() { wait } else { Duration::ZERO };
+                assert!(start.elapsed() < budget + Duration::from_secs(10), "CLI 未按时退出");
+                if guard.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+                    break;
+                }
+            }
+            next = listener.accept() => {
+                assert!(pending.is_none(), "在途查询期间客户端另发了请求");
+                let mut stream = next.unwrap().0.into_std().unwrap();
+                stream.set_nonblocking(false).unwrap();
+                let (line, body) = read_request(&mut stream);
+                let reply = if let Some(sent) = receipt_at {
+                    assert_eq!(body, Value::Null);
+                    let Some(reply) = query(&line, sent.elapsed()) else {
+                        pending = Some(stream);
+                        continue;
+                    };
+                    reply
+                } else {
+                    assert_eq!(line, "POST /v1/backtests HTTP/1.1");
+                    assert_eq!(body, request);
+                    receipt_at = Some(Instant::now());
+                    json!({"command_id":ID,"run_id":RUN,"specification_fingerprint":"b".repeat(64),
+                        "accepted_at":"2026-12-25T00:00:00.000000Z"})
+                };
+                let text = reply.to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
+            }
+        }
+    }
+    let elapsed = receipt_at.expect("未发送确认请求").elapsed();
+    let out = guard.child.take().unwrap().wait_with_output().unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    (out, elapsed)
+}
+
+#[tokio::test]
+async fn client_reports_failed_run_without_resubmission() {
+    let mut queried = false;
+    let (out, _) = confirmed_client(Duration::ZERO, |line, _| {
+        assert_eq!(line, format!("GET /v1/backtests/{RUN} HTTP/1.1"));
+        assert!(!queried, "失败终态后不应继续查询");
+        queried = true;
+        Some(
+            json!({"state":"FAILED","run_id":RUN,"kind":"BACKTEST","revision":"3",
+            "terminal":true,"cancel_requested":false,"attempt_number":"1","attempt_id":PREP,
+            "attempt_state":"FAILED","publication_fingerprint":null}),
+        )
+    })
+    .await;
+    assert!(queried);
+    assert!(unsuccessful(out, "FAILED").contains(RUN));
+}
+
+#[tokio::test]
+async fn client_waits_for_publication_until_timeout_without_resubmission() {
+    let wait = Duration::from_secs(300);
+    let mut polls = 0;
+    let mut held = false;
+    let (out, elapsed) = confirmed_client(wait, |line, elapsed| {
+        assert_eq!(line, format!("GET /v1/backtests/{RUN} HTTP/1.1"));
+        // 最后一分钟保留在途 GET，避免在截止瞬间写入已关闭的连接。
+        // 剩余时间小于单次 HTTP 的 120 秒，只有整次等待的截止时刻会先到达。
+        if elapsed >= wait - Duration::from_secs(60) {
+            held = true;
+            return None;
+        }
+        polls += 1;
+        Some(
+            json!({"state":"RUNNING","run_id":RUN,"kind":"BACKTEST","revision":"2",
+            "terminal":false,"cancel_requested":false,"attempt_number":"1","attempt_id":PREP,
+            "attempt_state":"ACTIVE","publication_fingerprint":null}),
+        )
+    })
+    .await;
+    assert!(polls >= 2 && held, "未持续轮询原 Run");
+    assert!(elapsed >= wait, "CLI 提前结束等待 {elapsed:?}");
+    assert!(unsuccessful(out, "TIMEOUT").contains(RUN));
 }
 
 // 即使 Run、Attempt、发布和规格都对得上，返回另一种撮合模型的统计也不能报成功。
-fn mismatched_confirmation_statistics() {
-    use onlyalpha_json::{compact_bytes, json};
-    let run = "da7855d6-40e4-4562-9d23-bf169c621801";
+async fn mismatched_confirmation_statistics() {
     let pin = "a".repeat(64);
-    let spec = "b".repeat(64);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let path = std::env::temp_dir().join(format!("onlyalpha-model-{}.json", std::process::id()));
-    let mut request = json!({"market":"BINANCE_SPOT","profile":"BTC_SPOT_MINUTE_BACKTEST_V1",
-        "preparation_command_id":PREP,"preparation_fingerprint":"c".repeat(64)});
-    std::fs::File::create_new(&path)
-        .unwrap()
-        .write_all(&compact_bytes(&request))
-        .unwrap();
-    let mut cmd = process(
-        &listener,
-        &["--request", path.to_str().unwrap(), "--submission-id", ID],
-    );
-    request["command_id"] = ID.into();
-    let replies = [
+    let mut replies = [
         (
-            "POST /v1/backtests HTTP/1.1".to_owned(),
-            request,
-            json!({"command_id":ID,"run_id":run,"specification_fingerprint":spec,"accepted_at":"2026-12-25T00:00:00.000000Z"}),
-        ),
-        (
-            format!("GET /v1/backtests/{run} HTTP/1.1"),
-            Value::Null,
-            json!({"state":"COMPLETED","run_id":run,"kind":"BACKTEST","revision":"2","terminal":true,"cancel_requested":false,
+            format!("GET /v1/backtests/{RUN} HTTP/1.1"),
+            json!({"state":"COMPLETED","run_id":RUN,"kind":"BACKTEST","revision":"2","terminal":true,"cancel_requested":false,
                 "attempt_number":"1","attempt_id":PREP,"attempt_state":"SUCCEEDED","publication_fingerprint":pin}),
         ),
         (
-            format!("GET /v1/backtests/{run}/publications/{pin}/statistics HTTP/1.1"),
-            Value::Null,
-            json!({"schema_version":1,"run_id":run,"attempt_id":PREP,"publication_fingerprint":pin,"specification_fingerprint":spec,
+            format!("GET /v1/backtests/{RUN}/publications/{pin}/statistics HTTP/1.1"),
+            json!({"schema_version":1,"run_id":RUN,"attempt_id":PREP,"publication_fingerprint":pin,"specification_fingerprint":"b".repeat(64),
                 "strategy_revision_fingerprint":"d".repeat(64),"market_data_revision_fingerprint":"e".repeat(64),
                 "release_manifest_fingerprint":"f".repeat(64),"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE",
                 "start_ns":"1796083200000000000","end_ns":"1796169600000000000","bar_count":"1440","currency":"USDT",
@@ -257,36 +376,19 @@ fn mismatched_confirmation_statistics() {
                 "final_cash":"1000.00000000","final_equity":"1000.00000000","net_pnl":"0.00000000",
                 "maximum_drawdown":"0.00000000","fees":{"USDT":"0.00000000"},"funding":"NOT_APPLICABLE","margin":"NOT_APPLICABLE"}),
         ),
-    ];
-    let out = std::thread::scope(|s| {
-        let child = s.spawn(move || cmd.output().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut responses = replies.into_iter();
-        while !child.is_finished() {
-            assert!(std::time::Instant::now() < deadline);
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let (line, body, reply) = responses.next().expect("客户端多发了请求");
-                    stream.set_nonblocking(false).unwrap();
-                    assert_eq!(read_request(&mut stream), (line, body));
-                    let text = reply.to_string();
-                    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len()).unwrap();
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::yield_now(),
-                Err(e) => panic!("{e}"),
-            }
-        }
-        assert_eq!(responses.len(), 0);
-        child.join().unwrap()
-    });
-    std::fs::remove_file(path).unwrap();
+    ].into_iter();
+    let (out, _) = confirmed_client(Duration::ZERO, |line, _| {
+        let (expected, reply) = replies.next().expect("客户端多发了请求");
+        assert_eq!(line, expected);
+        Some(reply)
+    })
+    .await;
+    assert_eq!(replies.len(), 0);
     unsuccessful(out, "MISMATCH");
 }
 
 #[test]
 fn client_does_not_redirect_or_replay_an_uncertain_confirmation() {
-    use onlyalpha_json::{compact_bytes, json};
     let error = |status: &str, code: &str| {
         let body = json!({"code":code}).to_string();
         format!(

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import errno
 import io
 from collections import Counter
-from contextlib import redirect_stderr
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 from .offline import reject
 from .selection import selected_cases
 
+from support import _backend_checks as backend
 from support._backend_checks import (
     CANCEL_ACTIVE, CANCEL_QUEUED, CAPABILITIES, DETERMINISTIC, DIAGNOSTICS, EXHAUSTED,
     EXIT, HISTORY, INCONSISTENT, LATE_WORKER, PRESSURE, PREVIOUS_ATTEMPT, QUEUE, RECOVER,
@@ -39,9 +42,35 @@ def check_redacted_runtime_failure():
             raise ValueError("受保护用例未准确识别运行时故障或泄露了原始输出")
 
 
+def check_host_io_failure():
+    @contextmanager
+    def space(fail_before):
+        if fail_before:
+            raise OSError(errno.EIO, "private error", "/private/config")
+        yield None, None
+        raise OSError(errno.EIO, "private cleanup", "/private/config")
+
+    for before, reason in ((True, "environment"), (False, "final_cleanup")):
+        with (patch.object(backend, "Progress") as progress,
+              patch.object(backend, "selected_space", return_value=space(before)),
+              patch.object(backend, "linux_build", return_value=nullcontext()),
+              patch.object(backend, "run_paired_cases", return_value=(0, 3, 3)) as cases,
+              redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out):
+            status = backend.run_storage("storage-takeover", None)
+        events = progress.return_value.write.call_args_list
+        errors = [call.kwargs for call in events if call.args[0] == "host_error"]
+        if (status != 1 or cases.called == before or len(errors) != 1 or errors[0].get("errno") != errno.EIO
+                or errors[0].get("reason") != reason or not errors[0].get("location")
+                or "private" in err.getvalue() + out.getvalue() + str(errors)):
+            raise ValueError("宿主 I/O 失败应记录阶段、工程位置和错误号，禁止输出私有字段")
+        count = 0 if before else 3
+        progress.return_value.finish.assert_called_once_with(1, count, count)
+
+
 def check_storage_takeover_selection():
     check_takeover_receipts()
     check_redacted_runtime_failure()
+    check_host_io_failure()
     expected = {
         "control": {SIGNALS, CANCEL_ACTIVE, PRESSURE},
         "supervision": {PRESSURE, EXIT, LATE_WORKER},

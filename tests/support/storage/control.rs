@@ -88,6 +88,7 @@ pub(super) struct Worker {
     pub(super) input: Sender,
     pub(super) output: BufReader<Take<Receiver>>,
     host: OwnedFd,
+    writer_pid: Option<i32>,
     barriers: mpsc::Receiver<Barrier>,
     proxy: Option<JoinHandle<()>>,
     started: Instant,
@@ -278,6 +279,7 @@ impl Worker {
         let mut worker = Self {
             process,
             host,
+            writer_pid: None,
             input,
             output: BufReader::new(output.take(512 * 1024)),
             events: Vec::new(),
@@ -302,7 +304,10 @@ impl Worker {
         else {
             panic!("未截获原宿主排队检查");
         };
-        queue.writer(1).await;
+        let [writer] = queue.writer_sessions().await[..] else {
+            panic!("未找到唯一的原写会话");
+        };
+        worker.writer_pid = Some(writer);
         assert_eq!(queue.controls(expected).await, before);
         if fault == Fault::FirstDispatch {
             assert!(
@@ -359,6 +364,10 @@ impl Worker {
             worker.note("认领写事务开始");
         }
         worker
+    }
+
+    pub(super) fn writer_pid(&self) -> i32 {
+        self.writer_pid.expect("尚未核实原写会话")
     }
 
     fn note(&self, event: &str) {

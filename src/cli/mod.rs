@@ -65,7 +65,7 @@ pub(crate) fn run() -> ExitCode {
         return match (args.next().as_deref(), args.next()) {
             (Some(arg), None) if arg == OsStr::new("--help") => {
                 println!(
-                    "用法: OnlyAlpha worker\n单写宿主按批认领已冻结的研究和现货回测作业。仅核验候选时尚未发布，正式结果须经原子提交。SIGTERM 或 SIGINT 停止新认领，等待已认领作业收尾。\n仅部署方认证的专用输入输出管道可提交 cancel_research 或 cancel_backtest，正文只接受原 command_id。"
+                    "用法: OnlyAlpha worker\n单写宿主按批认领已冻结的研究、现货回测和 USD-M 线性永续分钟回测作业。现货支持下一开盘和分钟模型。仅核验候选时尚未发布，正式结果须经原子提交。SIGTERM 或 SIGINT 停止新认领，等待已认领作业收尾。\n仅部署方认证的专用输入输出管道可提交 cancel_research 或 cancel_backtest，正文只接受原 command_id。"
                 );
                 ExitCode::SUCCESS
             }

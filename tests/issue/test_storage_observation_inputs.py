@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 from .offline import reject
+from support import _backend_checks as backend
 from support._backend_checks import (
     DATABASE_FIELDS, LAUNCH, MANUAL_FIXTURES, MIGRATION, OBSERVATION_DENIALS, PREFIX, STORAGE_FIELDS,
     BUSINESS_FIELDS, INGEST_FIELDS, SOURCE_EXECUTION, PUBLICATION_REPLY_LOSS, CHECK_EXTENSION, case_fields, case_inputs,
@@ -71,6 +75,13 @@ def check_storage_observation_inputs():
     verify_source_start(69_999_999_999)
     for elapsed_ns in (-1, 70_000_000_000, 70_000_000_001):
         reject("准备时间", verify_source_start, elapsed_ns)
+    # 队列观察通过后，最后一轮工件校验和输入装配仍会耗时，超限时不能派发。
+    progress = Mock(start=0)
+    item = backend.Case("linux", "admission", SOURCE_EXECUTION)
+    with (redirect_stdout(io.StringIO()),
+          patch.object(backend.time, "monotonic_ns", return_value=70_000_000_000),
+          patch.object(backend.subprocess, "Popen", side_effect=AssertionError("准备超时后仍派发"))):
+        reject("准备时间", backend.exact, ["storage"], {}, {SOURCE_EXECUTION}, item, progress)
     check_source_receipts()
 
 

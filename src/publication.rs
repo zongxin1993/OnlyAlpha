@@ -1,4 +1,4 @@
-//! 单日因子研究和现货回测的正式成员。只有 Worker 能提供回收后的完成证明。
+//! 单日因子研究、现货及 USD-M 线性永续回测的正式成员。只有 Worker 能提供回收后的完成证明。
 use crate::{
     admission,
     storage::{self, sha256_hex},
@@ -337,8 +337,10 @@ fn inspect(binding: &Value, members: &[Member], preparing: bool) -> Result<Check
     } else {
         ensure(axis == "null")?;
         let checked = if binding.get("profile").is_some() {
-            minute::inspect(binding,members,body)?
-        } else {spot::inspect(binding, members, body)?};
+            minute::inspect(binding, members, body)?
+        } else {
+            spot::inspect(binding, members, body)?
+        };
         if !preparing {
             ensure(
                 compact_text(checked.facts.as_ref().ok_or(Error::Integrity)?)
