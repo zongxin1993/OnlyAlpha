@@ -94,6 +94,18 @@ pub(super) struct Supervisor<T, E> {
     pub reservations: &'static Semaphore,
 }
 
+/// 进程和收发任务共用一个槽位，必须一同交给监督循环，直到两者都已汇合。
+struct Running<T, E> {
+    child: Child,
+    operation: task::JoinHandle<Option<Result<T, E>>>,
+    dispatch: Arc<Dispatch>,
+    cancelled: Arc<AtomicBool>,
+    window: watch::Receiver<Option<Instant>>,
+    abort: bool,
+    pending: bool,
+    reservation: SemaphorePermit<'static>,
+}
+
 /// 仅限启动线程使用一次。监督者在提交阻塞工作之前就拥有交接位置。
 pub(super) struct Launch<'a> {
     child: &'a Mutex<Option<(Child, Option<io::PipeWriter>)>>,
@@ -112,7 +124,8 @@ impl Launch<'_> {
         self.create(|| command.spawn(), Some(writer))
     }
 
-    #[cfg(any(not(target_os = "macos"), test))]
+    // macOS 只有启用 backend-test 的 storage 集成测试可注入受控的创建操作。
+    #[cfg(any(not(target_os = "macos"), all(test, feature = "backend-test")))]
     pub fn spawn(self, create: impl FnOnce() -> io::Result<Child>) -> io::Result<u32> {
         self.create(create, None)
     }
@@ -313,7 +326,7 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
                 },
             ))
         });
-        self.monitor(
+        let running = Running {
             child,
             operation,
             dispatch,
@@ -322,9 +335,8 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
             abort,
             pending,
             reservation,
-            wait,
-        )
-        .await;
+        };
+        self.monitor(running, wait).await;
     }
 
     fn stopped(&mut self) -> bool {
@@ -340,16 +352,19 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
 
     async fn monitor(
         mut self,
-        mut child: Child,
-        mut operation: task::JoinHandle<Option<Result<T, E>>>,
-        dispatch: Arc<Dispatch>,
-        cancelled: Arc<AtomicBool>,
-        mut window: watch::Receiver<Option<Instant>>,
-        mut abort: bool,
-        mut pending: bool,
-        reservation: SemaphorePermit<'static>,
+        running: Running<T, E>,
         mut wait: impl FnMut(&mut Child) -> io::Result<Option<ExitStatus>>,
     ) {
+        let Running {
+            mut child,
+            mut operation,
+            dispatch,
+            cancelled,
+            mut window,
+            mut abort,
+            mut pending,
+            reservation,
+        } = running;
         let end = self.started + LIMIT;
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

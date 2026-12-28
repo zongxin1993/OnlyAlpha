@@ -4,6 +4,35 @@
 
 ## 日常开发
 
+### 本机提交检查
+
+使用仓库固定的 Rust 工具链和 Python 3.12。普通单工作树克隆在根目录执行以下命令，首次准备需要联网。已安装对应工具且依赖已缓存时，直接从配置核验开始。
+
+```sh
+uv tool install --python 3.12 pre-commit==4.7.0
+cargo fetch --locked
+pre-commit validate-config
+pre-commit install --install-hooks
+pre-commit run --all-files
+```
+
+同一克隆下的 Git 工作树默认共享钩子。若其他分支仍使用旧的自动改写配置，先检查现有钩子及 `core.hooksPath`。在没有自定义钩子、没有 `core.worktree` 的普通非裸主工作树，可用下面的方式替换上方的 `pre-commit install --install-hooks`，仅为当前工作树启用。
+
+```sh
+pre-commit install-hooks
+pre-commit init-templatedir --no-allow-missing-config .git/pre-commit-local
+git config --local extensions.worktreeConfig true
+git config --worktree core.hooksPath .git/pre-commit-local/hooks
+git hook run pre-commit
+```
+
+[`pre-commit` 配置](../.pre-commit-config.yaml)只检查，不自动改写文件。提交时按暂存内容运行，`--all-files` 会扩大按文件执行的检查范围。以下两类检查始终执行，包括只删除文件的提交。
+
+- `git diff --cached` 比较暂存区与当前提交，拒绝宪章、固定指纹、配置中列出的认证原件和来源清单的增删、改名或修改。[公开回环 TLS 测试私钥](../test-data/private-protocol-tls/README.md)由独立钩子禁止一切改动，仅该路径不重复做私钥内容扫描。空白检查使用 `git diff --cached --check`，检查新增行的行尾空白和多余的文件末尾空行，不要求每份原件有末尾换行。全量扫描也不会改变这些检查的暂存区范围。仍须按[宪章核验](governance/README.md#提交前核验)对照开发基线，并遵守[固定测试数据](#固定测试数据)的再认证要求。
+- `cargo fmt --all --check` 检查工作区格式，`cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 检查默认特性下的全部目标。更新锁文件后先准备依赖。格式差异可用 `cargo fmt --all` 修正，核对改动后重新暂存。按需开启的专项特性和业务测试仍按下文分别执行。
+
+### 日常测试范围
+
 `cargo test --locked --workspace` 默认只运行不需要额外工件、行情原件或实库配置的测试。它不会执行根包的 `storage`、`preflight` 混合目标。这两个目标还包含常规功能用例，日常请通过 `python3 scripts/func_tests.py --package onlyalpha` 验证。该入口与实库专项均显式启用 `backend-test`，按各自的用例清单执行，测试特性不授予数据库权限。
 
 插件工件测试使用 `wasm-test`，币安整日输入验收使用 `day-evidence-test`，归档回放使用 `archive-replay-test`。各入口仅为选中的目标启用对应特性。明确选择专项后，缺少必要输入、测试未挂载或用例未执行都须报错。真实外部服务仍需独立授权。不要用 `--all-features` 替代各专项的准备和验证。

@@ -583,7 +583,13 @@ impl<'a, D: TransportDriver, C: IoClock> OperationIo<'a, D, C> {
             .checked_add(budget.timeout_ns)
             .ok_or_else(|| Error::InvalidBudget("provider deadline overflow".into()))?;
         Self::open_ending(
-            driver, clock, routes, queue, lease, purpose, budget, deadline,
+            driver,
+            clock,
+            routes,
+            queue,
+            lease,
+            purpose,
+            (budget, deadline),
         )
     }
 
@@ -594,8 +600,7 @@ impl<'a, D: TransportDriver, C: IoClock> OperationIo<'a, D, C> {
         queue: &'a TransportQueue,
         lease: Lease,
         purpose: RouteUse,
-        budget: IoBudget,
-        deadline: u64,
+        (budget, deadline): (IoBudget, u64),
     ) -> Result<Self> {
         budget.validate()?;
         check_deadline(clock, deadline)?;

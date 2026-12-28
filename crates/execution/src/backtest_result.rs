@@ -38,7 +38,7 @@ impl BacktestResult {
     }
 }
 fn timestamp(v: &Value) -> Result<OnlyTimestamp, Error> {
-    if onlyalpha_json::compact_len(&v) > 100 {
+    if onlyalpha_json::compact_len(v) > 100 {
         return Err(err("RESULT_TIME_BOUND"));
     }
     let t = OnlyTimestamp::from_record(v)?;

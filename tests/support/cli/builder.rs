@@ -46,17 +46,15 @@ fn candidate() -> String {
 
 include!("../../issue/test_builder_handoff.rs");
 
-#[cfg(target_os = "linux")]
+// 只验证交接记录的原始字节，无需在目标系统启动进程。
 const ARM64_RUSTC: &[u8] = b"rustc 1.99.1 (58cf8f9c3 2026-10-13)\n\
     binary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\n\
     commit-date: 2026-10-13\nhost: aarch64-unknown-linux-musl\nrelease: 1.99.1\nLLVM version: 23.1.1\n";
 
-#[cfg(target_os = "linux")]
 const AMD64_RUSTC: &[u8] = b"rustc 1.99.1 (58cf8f9c3 2026-10-13)\n\
     binary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\n\
     commit-date: 2026-10-13\nhost: x86_64-unknown-linux-musl\nrelease: 1.99.1\nLLVM version: 23.1.1\n";
 
-#[cfg(target_os = "linux")]
 fn linux_fields(builder: manifest::LinuxBuilder, compiler: &[u8]) -> String {
     format!(
         "image={}\ntarget={}\nrustc_metadata={}\n",

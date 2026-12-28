@@ -1,8 +1,8 @@
 use super::*;
 use crate::trading::backtest::{
     CompletedCallbackBacktest, CompletionError, FillQuantum, PlaybackLimit,
-    finite_playback::fixture,
 };
+use crate::trading::memory_run as fixture;
 use crate::{OnlyAlphaRuntime, RunConfiguration};
 use onlyalpha_broker_virtual::CompletedMemoryVenue;
 use onlyalpha_domain::{
@@ -280,7 +280,7 @@ fn execution_binding_charges_exact_compact_bytes_before_hashing() {
         parameter.truncate(size - overhead);
         let result = bind(&resolver);
         if size > maximum {
-            let error = result.err().expect("oversize execution binding");
+            let error = result.expect_err("oversize execution binding");
             assert_eq!(error.0, "BACKTEST_REPLAY_BINDING_BYTES_EXCEEDED");
             assert_eq!(PlaybackLimit::from_execution(&error), Some(limit));
         } else {

@@ -150,7 +150,7 @@ pub(crate) fn scalars(v: &Value) -> Result<Value> {
 pub(crate) fn hash(v: &Value) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(64);
-    for b in Sha256::digest(&onlyalpha_json::compact_bytes(v)) {
+    for b in Sha256::digest(onlyalpha_json::compact_bytes(v)) {
         write!(&mut s, "{b:02x}").expect("string write");
     }
     s

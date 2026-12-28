@@ -193,8 +193,9 @@ async fn recorded_selection(
         let installation = &publication["publication"]["installation"];
         if capability != onlyalpha_wasm_host::frozen_source::EXECUTION_WORLD
             || manifest != installation["configuration"]["objects"]
-            || scope != super::acquisition::contract_scope(installation, &binding)
-                .map_err(|_| Error::Corrupt)?
+            || scope
+                != super::acquisition::contract_scope(installation, &binding)
+                    .map_err(|_| Error::Corrupt)?
         {
             return Err(Error::Corrupt);
         }

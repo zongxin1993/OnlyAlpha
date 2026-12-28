@@ -356,9 +356,12 @@ fn stream_bars_bind_closed_facts_and_raw_only_previews_to_the_subscribed_kline()
     for closed in [true, false] {
         let mut capture = Capture::default();
         let result = stream_bar(closed, "12", "kline-stream", &mut capture).unwrap();
-        let delivered = match result {
-            SourceOutput::Bar(wit::StreamEvent::Closed(bar)) if closed => bar,
-            SourceOutput::Bar(wit::StreamEvent::Preview(bar)) if !closed => bar,
+        let SourceOutput::Bar(event) = result else {
+            panic!("expected a Bar stream event")
+        };
+        let delivered = match *event {
+            wit::StreamEvent::Closed(bar) if closed => bar,
+            wit::StreamEvent::Preview(bar) if !closed => bar,
             _ => panic!("expected a Bar derived from the kline frame"),
         };
         assert_eq!(delivered.bar.high, ("12".into(), 2));
@@ -433,7 +436,7 @@ fn damaged_bar_frames_emit_the_provider_loss_only_after_the_original_is_read_bac
         let output =
             drive_bar_socket(&steps, vec![frame(kind, body.clone())], true, &mut capture).unwrap();
         assert!(
-            matches!(output, SourceOutput::Bar(wit::StreamEvent::Lost(ref reason))
+            matches!(output.bar_event(), Some(wit::StreamEvent::Lost(reason))
             if reason.kind == error_kind && reason.code == code),
             "{output:?}"
         );
@@ -471,7 +474,7 @@ fn lost_bar_stream_reports_evidence_failure_when_a_malformed_frame_cannot_be_con
         )
         .unwrap();
         assert!(
-            matches!(output, SourceOutput::Bar(wit::StreamEvent::Lost(ref reason))
+            matches!(output.bar_event(), Some(wit::StreamEvent::Lost(reason))
             if reason.kind == wit::ErrorKind::Evidence && reason.code == "MARKET_DATA_DURABILITY_UNAVAILABLE"),
             "{output:?}"
         );
@@ -510,7 +513,7 @@ fn websocket_acknowledgement_fields_cannot_hide_a_real_closed_kline() {
     )
     .unwrap();
     assert!(
-        matches!(output,SourceOutput::Bar(wit::StreamEvent::Closed(ref closed)) if closed.bar.high == ("12".into(),2)),
+        matches!(output.bar_event(), Some(wit::StreamEvent::Closed(closed)) if closed.bar.high == ("12".into(),2)),
         "{output:?}"
     );
     let [acknowledged, closed] = capture.rows.as_slice() else {
@@ -614,7 +617,7 @@ fn bar_stream_recovery_checks_and_records_failed_http_responses_before_lost() {
             assert!(capture.rows.is_empty());
         } else {
             assert!(
-                matches!(result.unwrap(), SourceOutput::Bar(wit::StreamEvent::Lost(e))
+                matches!(result.unwrap().bar_event(), Some(wit::StreamEvent::Lost(e))
                 if e.kind == wit::ErrorKind::Unavailable && e.code == "MARKET_DATA_SOURCE_UNAVAILABLE")
             );
             assert_eq!(capture.reads, 1);
@@ -694,23 +697,23 @@ fn reconnected_bar_stream_delivers_the_missing_minutes_before_ready() {
                 );
             } else {
                 assert!(
-                    matches!(next().unwrap(),SourceOutput::Bar(wit::StreamEvent::Closed(v)) if v.bar.start=="1970-01-01T00:01:00Z")
+                    matches!(next().unwrap().bar_event(), Some(wit::StreamEvent::Closed(v)) if v.bar.start=="1970-01-01T00:01:00Z")
                 );
                 assert!(matches!(
-                    next().unwrap(),
-                    SourceOutput::Bar(wit::StreamEvent::Ready)
+                    next().unwrap().bar_event(),
+                    Some(wit::StreamEvent::Ready)
                 ));
                 clock.0.set(180_000_000_000);
                 assert!(matches!(
-                    next().unwrap(),
-                    SourceOutput::Bar(wit::StreamEvent::Recovering)
+                    next().unwrap().bar_event(),
+                    Some(wit::StreamEvent::Recovering)
                 ));
                 assert!(
-                    matches!(next().unwrap(),SourceOutput::Bar(wit::StreamEvent::Closed(v)) if v.bar.start=="1970-01-01T00:02:00Z")
+                    matches!(next().unwrap().bar_event(), Some(wit::StreamEvent::Closed(v)) if v.bar.start=="1970-01-01T00:02:00Z")
                 );
                 assert!(matches!(
-                    next().unwrap(),
-                    SourceOutput::Bar(wit::StreamEvent::Ready)
+                    next().unwrap().bar_event(),
+                    Some(wit::StreamEvent::Ready)
                 ));
             }
         }

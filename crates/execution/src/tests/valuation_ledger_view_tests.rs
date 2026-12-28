@@ -937,7 +937,7 @@ fn same_configuration_empty_position_cannot_fund_the_populated_account_and_ledge
     );
 
     let (original_terminal, terminal_fact) = terminal("REJECTED", 3, venue);
-    broker.ingest(&[terminal_fact.clone()]).unwrap();
+    broker.ingest(std::slice::from_ref(&terminal_fact)).unwrap();
     let mut unresolved = crate::WorkingState::for_run(config.clone(), &pin).unwrap();
     for input in &inputs[..4] {
         apply_finite_input(&mut unresolved, input, &broker);
@@ -974,9 +974,13 @@ fn same_configuration_empty_position_cannot_fund_the_populated_account_and_ledge
         for input in &terminal_inputs {
             if matches!(input["op"].as_str(), Some("MARK" | "ACCEPT" | "TERMINAL")) {
                 if input["op"] == "ACCEPT" {
-                    terminal_broker.ingest(&[original_ack.clone()]).unwrap();
+                    terminal_broker
+                        .ingest(std::slice::from_ref(&original_ack))
+                        .unwrap();
                 } else if input["op"] == "TERMINAL" {
-                    terminal_broker.ingest(&[terminal_fact.clone()]).unwrap();
+                    terminal_broker
+                        .ingest(std::slice::from_ref(&terminal_fact))
+                        .unwrap();
                 }
                 let evidence = terminal_run
                     .check_original_input(input, &cut, &terminal_broker, None)

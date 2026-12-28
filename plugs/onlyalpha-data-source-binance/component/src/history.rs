@@ -258,8 +258,7 @@ impl History {
                         reference.family,
                         &self.id,
                         &reference.data_version,
-                        self.cursor,
-                        right,
+                        self.cursor..right,
                         self.limit,
                         r.received_at_ns,
                     )

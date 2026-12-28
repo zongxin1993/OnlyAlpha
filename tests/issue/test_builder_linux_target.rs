@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 #[test]
 fn linux_builder_refuses_wrong_image_target_and_noncanonical_fields() {
     use manifest::{AMD64, ARM64, current_elf};

@@ -14,7 +14,8 @@
 
 | 入口 | 输入与结果 |
 |---|---|
-| [component::install](src/component.rs) | 接受两个工件的实际字节和期望摘要、冻结配置以及宿主预算，返回经校验的 Broker 会话。调用方用会话创建 Gateway，提供 Journal、观察存储和当前授权。 |
+| [component::SpotBinding](src/component.rs) | `install` 与 `SpotTransport::new` 共用的接入配置，包含冻结配置、访问权限和凭据版本。凭据正文由宿主解析。 |
+| [component::install](src/component.rs) | 接受两个工件的实际字节和期望摘要、`SpotBinding` 以及宿主预算，返回经校验的 Broker 会话。调用方用会话创建 Gateway，提供 Journal、观察存储和当前授权。 |
 | [SpotTransport](src/component_transport.rs) | 从宿主提供的 `ExplicitTlsRoots`、时钟、版本化凭证解析器和安装路由建立 HTTPS/WSS 运输。信任根无证书或含无效证书时拒绝构造。下单与撤单在最终授权内签名并对已经握手的 TLS 连接完成首次写入。 |
 | [storage::open](src/storage.rs) | 独占打开指定目录，以给定条数和单条字节预算维护文件 Journal 与观察日志。重开时核对原始记录、连续位置、哈希、Scope 与 Journal 关联。 |
 | [Broker Gateway](../../crates/wasm-host/src/broker_plugin.rs) | 通过会话执行读取、订阅、同步、派发与原单对账。现货资产按币种报告，多资产账户不能据此推导单币权益。现货持仓查询不返回衍生品仓位。成交查询按原订单与标的关联。 |

@@ -1168,10 +1168,7 @@ fn begin_durable_input<O: DurableEconomicOwner + ?Sized>(
             if seal.start.binding == owner.binding().fingerprint()
                 && seal.position == *previous
                 && seal.start.source.stream() == source.stream()
-                && seal.start.source.sequence() < source.sequence() =>
-        {
-            ()
-        }
+                && seal.start.source.sequence() < source.sequence() => {}
         _ => return Err(error("TRADING_INPUT_START_RELATION")),
     }
     let start = LiveInputStart {

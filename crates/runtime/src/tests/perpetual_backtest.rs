@@ -626,10 +626,8 @@ fn trade_facts(result: &CompletedSession) -> Vec<&Value> {
     result
         .facts()
         .iter()
-        .filter_map(|fact| {
-            (fact.input()["op"] == "FILL")
-                .then(|| &fact.input()["payload"]["broker"]["record"]["payload"]["fill"])
-        })
+        .filter(|fact| fact.input()["op"] == "FILL")
+        .map(|fact| &fact.input()["payload"]["broker"]["record"]["payload"]["fill"])
         .collect()
 }
 

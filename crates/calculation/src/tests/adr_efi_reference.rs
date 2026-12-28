@@ -345,7 +345,7 @@ fn assert_reference(
                 assert_eq!(golden, [Some(0.into())]);
                 let value = aligned[0].as_ref().unwrap();
                 assert_eq!(*value, decimal("0.333333333333"));
-                assert!(value * Decimal::from(3) <= Decimal::from(1));
+                assert!(value * Decimal::from(3) <= 1);
                 continue;
             }
             "adr_large_range_valid_average" | "efi_large_force_valid_ema" => {

@@ -1,5 +1,6 @@
 use super::backtest::{
-    MarketInput, NextOpenModel, NextOpenPolicy, OpeningInput, next_open::context,
+    MarketInput, NextOpenModel, NextOpenPolicy, OpeningInput,
+    next_open::{FillOperation, context},
     trading::valuation_input,
 };
 use super::execution::{Admission, EconomicOwner, FiniteEconomicOwner};
@@ -250,15 +251,15 @@ impl FiniteSessionOwner {
                     .policy
                     .fill(&snapshot, &current.price, &quantity, &ctx)?;
                 let n = self.session.sequence() + 1;
-                let payload = self.model.fill_payload(
-                    &current.opening,
-                    &current.price,
-                    &ctx,
-                    &current.payload,
-                    &evidence,
-                    n,
+                let payload = self.model.fill_payload(FillOperation {
+                    input: &current.opening,
+                    price: &current.price,
+                    context: &ctx,
+                    admitted: &current.payload,
+                    evidence: &evidence,
+                    sequence: n,
                     fill,
-                )?;
+                })?;
                 let mut input = self
                     .model
                     .request(n, &identity, &current.context, "FILL", payload);

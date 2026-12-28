@@ -86,10 +86,11 @@ fn assert_posterior(input: JointInputs<'_>, oracle: JointOracle<'_>) {
             only_multiply(&decimal(oracle.posterior_mean[i]), &mean_scale).unwrap(),
             "标的 {i} 的后验均值"
         );
-        for j in 0..axis.len() {
+        assert_eq!(predictive[i].len(), axis.len());
+        for (j, value) in predictive[i].iter().enumerate() {
             // 交叉相乘核对预测协方差，不对非终止小数做近似。
             assert_eq!(
-                only_multiply(&predictive[i][j], &oracle_denominator).unwrap(),
+                only_multiply(value, &oracle_denominator).unwrap(),
                 only_multiply(&decimal(oracle.predictive_numerators[i][j]), &denominator).unwrap(),
                 "预测协方差 ({i},{j})"
             );

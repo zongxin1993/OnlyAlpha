@@ -630,7 +630,11 @@ impl IndustryMoment {
         Ok(())
     }
 
-    pub(crate) fn proved_after(&self, other: &Self, relation: Option<&ReportCutRelation<'_>>) -> bool {
+    pub(crate) fn proved_after(
+        &self,
+        other: &Self,
+        relation: Option<&ReportCutRelation<'_>>,
+    ) -> bool {
         match self.unix_nanos.cmp(&other.unix_nanos) {
             Ordering::Greater => true,
             Ordering::Less => false,

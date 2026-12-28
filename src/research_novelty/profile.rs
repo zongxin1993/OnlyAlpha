@@ -30,7 +30,8 @@ const QUAL_SIM_ROOT: &[&str] = &[
 ];
 const LEGACY_QUALIFICATION: &str = "qualification-decisions";
 const ACTIVE_QUALIFICATION: &[&str] = &["strategy", "qualification-decisions"];
-pub(super) const QUALIFICATION_PATHS: [&[&str]; 2] = [&[LEGACY_QUALIFICATION], ACTIVE_QUALIFICATION];
+pub(super) const QUALIFICATION_PATHS: [&[&str]; 2] =
+    [&[LEGACY_QUALIFICATION], ACTIVE_QUALIFICATION];
 const EVIDENCE_AUXILIARY: [&str; 2] = ["calculation-results", "calculation-execution-evidence"];
 const TS_ARTIFACTS: &[&str] = &["artifacts", "research-time-series-v1", "sha256"];
 const STRATEGY_ARTIFACTS: &[&str] = &["artifacts", "research-strategy-v1", "runs"];

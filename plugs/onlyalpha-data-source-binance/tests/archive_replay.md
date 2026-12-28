@@ -37,7 +37,7 @@ build_dir="$(mktemp -d "${TMPDIR:-/tmp}/onlyalpha-replay.XXXXXXXX")"
   cargo build --target-dir "${build_dir:?}/execution" --release --locked --offline \
     --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component
   cd "$build_dir/execution/wasm32-unknown-unknown/release"
-  echo 'acce054b1bb24e22a706a32d096570f341a4e8b0e4de0382239320660be5c18c  onlyalpha_market_crypto_component.wasm' | shasum -a 256 -c -
+  echo '277dfada80af900b07e88d492e687326b489e34c50cd237e4bb70d4deb60ac8a  onlyalpha_market_crypto_component.wasm' | shasum -a 256 -c -
 )
 export ONLYALPHA_WASM_CORE_DIR="$build_dir/execution/wasm32-unknown-unknown/release"
 ```
@@ -53,7 +53,7 @@ export ONLYALPHA_WASM_CORE_DIR="$build_dir/execution/wasm32-unknown-unknown/rele
     "$ONLYALPHA_WASM_CORE_DIR/onlyalpha_market_crypto_component.wasm" -o spot-probe.wasm
   wasm-tools validate spot-probe.wasm
   wasm-tools component wit spot-probe.wasm
-  echo '0a4d1c0a5b6fab6de2d0e0ffcb40f36feabe02d565304112815fee82980d729b  spot-probe.wasm' | shasum -a 256 -c -
+  echo 'cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b  spot-probe.wasm' | shasum -a 256 -c -
   chmod a-w spot-probe.wasm .
 )
 ```

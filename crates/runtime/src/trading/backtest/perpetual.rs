@@ -1,7 +1,7 @@
 //! 已核验的原生策略与有限线性净仓的回测装配。
 use super::{
-    Error, FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, boundary, err, hash,
-    perpetual_reference::PerpetualReferences,
+    Error, FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, VenueFingerprints, boundary,
+    err, hash, perpetual_reference::PerpetualReferences,
 };
 use crate::{
     CompletedSession, EventOutcome, OnlyAlphaRuntime, ResearchPanel, RunBinding, RunConfiguration,
@@ -285,12 +285,14 @@ impl OnlyAlphaRuntime {
                 .as_str()
                 .ok_or_else(|| err("PERPETUAL_KERNEL"))?,
             request.venue_config,
-            terms["execution_source_binding"]
-                .as_str()
-                .ok_or_else(|| err("PERPETUAL_VENUE"))?,
             inputs,
             request.terminal_at,
-            &venue_pin,
+            VenueFingerprints {
+                source: terms["execution_source_binding"]
+                    .as_str()
+                    .ok_or_else(|| err("PERPETUAL_VENUE"))?,
+                inputs: &venue_pin,
+            },
         )?;
         venue.bind_perpetual_references(PerpetualReferences::new(
             request.configuration,

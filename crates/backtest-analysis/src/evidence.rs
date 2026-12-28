@@ -159,7 +159,7 @@ pub(super) fn account_cash_return(
     let SourceFacts::CashReturn(row) = snapshot.facts else {
         return Err(SourceIssue::Invalid);
     };
-    cash_return(&snapshot.binding, &snapshot.binding.context.portfolio, row)
+    cash_return(&snapshot.binding, &snapshot.binding.context.portfolio, *row)
 }
 
 fn cash_return(

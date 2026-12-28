@@ -9,13 +9,13 @@
 //!   admission certification before any extended operator enters READY state.
 //! - Exact `.wasm` SHA-256, WIT contract version, and parameter binding verification for replay.
 
-pub mod frozen_source;
 pub mod broker_plugin;
 mod broker_verifier;
 mod callback_plugin;
 pub mod certification;
 pub mod config;
 pub mod contract;
+pub mod frozen_source;
 pub mod io;
 pub mod manager;
 pub mod market_history;

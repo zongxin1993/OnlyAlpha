@@ -552,9 +552,13 @@ impl TradePages {
     }
 }
 
-fn page_input(
-    input: &wit::OperationRequest,
-) -> Result<(&wit::Instrument, Option<std::ops::Range<i64>>, Option<i64>)> {
+type PageInput<'a> = (
+    &'a wit::Instrument,
+    Option<std::ops::Range<i64>>,
+    Option<i64>,
+);
+
+fn page_input(input: &wit::OperationRequest) -> Result<PageInput<'_>> {
     match input {
         wit::OperationRequest::SpotTradeHistory(history) => Ok((
             &history.instrument,

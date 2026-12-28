@@ -348,7 +348,7 @@ pub(crate) fn validate_input(input: &Value, preparation: &CommandId) -> Result<C
     exact_fields(input, &fields)?;
     let command = CommandId::parse(text(&input["backtest_command_id"])?)?;
     let version = input["schema_version"].as_u64().ok_or(Error::Invalid)?;
-    if !matches!(version, 2 | 3 | 4)
+    if !matches!(version, 2..=4)
         || (version != 4 && input["profile"] != "BTC_SPOT_NEXT_OPEN_BACKTEST_V1")
         || input["initialize_fresh_runtime"] != false
         || &command == preparation

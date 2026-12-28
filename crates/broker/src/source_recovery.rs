@@ -524,7 +524,8 @@ pub fn verify_next_open_source(
     let head = fp(&source["head"])?;
     let mut previous = expected_binding;
     let mut now = 0.into();
-    let mut journal = protocol.chunks_exact(7);
+    let (records, remainder) = protocol.as_chunks::<7>();
+    let mut journal = records.iter();
     let mut pending = std::collections::VecDeque::new();
     let mut opening = None;
     let mut dispatched = false;
@@ -610,11 +611,7 @@ pub fn verify_next_open_source(
         }
         previous = digest;
     }
-    if steps.is_empty()
-        || previous != head
-        || journal.next().is_some()
-        || !journal.remainder().is_empty()
-    {
+    if steps.is_empty() || previous != head || journal.next().is_some() || !remainder.is_empty() {
         return Err(invalid());
     }
     Ok(())

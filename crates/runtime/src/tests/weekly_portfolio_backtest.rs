@@ -648,7 +648,7 @@ fn verified_artifact() -> &'static str {
 fn native_registry() -> &'static NativePortfolioRegistry {
     static ENTRIES: [NativePortfolioEntry; 1] = [NativePortfolioEntry::of::<WeeklyMomentumTop10>()];
     static REGISTRY: OnceLock<&'static NativePortfolioRegistry> = OnceLock::new();
-    *REGISTRY
+    REGISTRY
         .get_or_init(|| NativePortfolioRegistry::install(verified_artifact(), &ENTRIES).unwrap())
 }
 

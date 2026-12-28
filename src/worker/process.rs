@@ -210,8 +210,7 @@ pub(super) fn launch(
     input: (Execution, Arc<AttemptMemory>),
     generation: &str,
     proof: Arc<VerifiedExecution>,
-    events: Sender<Event>,
-    stop: oneshot::Receiver<()>,
+    (events, stop): (Sender<Event>, oneshot::Receiver<()>),
     deadline: Instant,
 ) -> task::JoinHandle<()> {
     let (job, memory) = input;

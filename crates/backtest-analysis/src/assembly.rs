@@ -591,11 +591,13 @@ fn strategy_report(
         (
             StrategyReconciliationRequirement::Formal(None),
             StrategyReconciliationRequirement::Formal(owner.end_reconciliation_source.map(
-                |source| StrategyReconciliationProof {
-                    evidence: portfolio_evidence(context, source),
-                    cut: context.period.end.clone(),
-                    clusters: bindings,
-                    status: StrategyReconciliationStatus::Matched,
+                |source| {
+                    Box::new(StrategyReconciliationProof {
+                        evidence: portfolio_evidence(context, source),
+                        cut: context.period.end.clone(),
+                        clusters: bindings,
+                        status: StrategyReconciliationStatus::Matched,
+                    })
                 },
             )),
         )

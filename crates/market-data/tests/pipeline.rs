@@ -419,7 +419,11 @@ fn checkpoint_program_reference_preserves_full_state_and_rejects_legacy_two() {
     let legacy_digest = digest(&legacy);
     let mut recovered = pipeline();
     let initial = recovered.capture_checkpoint().unwrap();
-    assert!(recovered.restore_checkpoint(legacy_bytes.as_bytes(), &legacy_digest).is_err());
+    assert!(
+        recovered
+            .restore_checkpoint(legacy_bytes.as_bytes(), &legacy_digest)
+            .is_err()
+    );
     assert_eq!(recovered.capture_checkpoint().unwrap(), initial);
     restore(&mut recovered, &current).unwrap();
     assert_eq!(recovered.capture_checkpoint().unwrap(), current);
@@ -430,7 +434,10 @@ fn checkpoint_program_reference_preserves_full_state_and_rejects_legacy_two() {
     assert!(current.to_string().len() < legacy_bytes.len());
     let mut foreign = recovered.capture_checkpoint().unwrap();
     foreign["program_fingerprint"] = json!("d".repeat(64));
-    assert_ne!(foreign["program_fingerprint"], source.program().fingerprint());
+    assert_ne!(
+        foreign["program_fingerprint"],
+        source.program().fingerprint()
+    );
     foreign["component_bindings"]["components"]["program_fingerprint"] =
         json!(digest(&foreign["program_fingerprint"]));
     let before = recovered.capture_checkpoint().unwrap();

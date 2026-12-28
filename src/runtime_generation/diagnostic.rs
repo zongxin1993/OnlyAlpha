@@ -380,6 +380,60 @@ fn verify_queue(
     Ok(())
 }
 
+pub(crate) fn child(scope: &Value, research: bool, validation: bool) -> Result<()> {
+    if !ENABLED {
+        return Ok(());
+    }
+    primary()?;
+    let allowed = parse()?;
+    let job = allowed
+        .jobs
+        .iter()
+        .find(|j| scope["run"] == j.run)
+        .ok_or(Error::WorkBindingConflict)?;
+    if research != (allowed.kind == RunCommandKind::Research)
+        || validation
+            && (scope["namespace"] != allowed.namespace
+                || scope["preparation_command_id"] != job.preparation)
+        || !validation && scope["number"] != 1
+    {
+        return Err(Error::WorkBindingConflict);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "worker-launch-diagnostic")]
+pub(crate) fn launch_failure(claim: &crate::storage::attempt::Claim, slot: usize) -> Result<bool> {
+    launch_action(
+        claim.kind(),
+        claim.run_id(),
+        claim.command_id(),
+        claim.number(),
+        slot,
+    )
+}
+
+#[cfg(feature = "worker-launch-diagnostic")]
+pub(crate) fn launch_action(
+    kind: RunCommandKind,
+    run: &CommandId,
+    command: &CommandId,
+    number: i32,
+    slot: usize,
+) -> Result<bool> {
+    primary()?;
+    let scope = parse()?;
+    let job = scope
+        .jobs
+        .iter()
+        .find(|j| j.run == run.as_str() && &j.command == command)
+        .ok_or(Error::WorkBindingConflict)?;
+    if kind != scope.kind || number != 1 || slot != usize::from(job.role != "D") {
+        return Err(Error::WorkBindingConflict);
+    }
+    Ok(job.role == "B")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,58 +491,4 @@ mod tests {
         rows[1].2 = "RUNNING";
         assert!(check(&rows, 3).is_err());
     }
-}
-
-pub(crate) fn child(scope: &Value, research: bool, validation: bool) -> Result<()> {
-    if !ENABLED {
-        return Ok(());
-    }
-    primary()?;
-    let allowed = parse()?;
-    let job = allowed
-        .jobs
-        .iter()
-        .find(|j| scope["run"] == j.run)
-        .ok_or(Error::WorkBindingConflict)?;
-    if research != (allowed.kind == RunCommandKind::Research)
-        || validation
-            && (scope["namespace"] != allowed.namespace
-                || scope["preparation_command_id"] != job.preparation)
-        || !validation && scope["number"] != 1
-    {
-        return Err(Error::WorkBindingConflict);
-    }
-    Ok(())
-}
-
-#[cfg(feature = "worker-launch-diagnostic")]
-pub(crate) fn launch_failure(claim: &crate::storage::attempt::Claim, slot: usize) -> Result<bool> {
-    launch_action(
-        claim.kind(),
-        claim.run_id(),
-        claim.command_id(),
-        claim.number(),
-        slot,
-    )
-}
-
-#[cfg(feature = "worker-launch-diagnostic")]
-pub(crate) fn launch_action(
-    kind: RunCommandKind,
-    run: &CommandId,
-    command: &CommandId,
-    number: i32,
-    slot: usize,
-) -> Result<bool> {
-    primary()?;
-    let scope = parse()?;
-    let job = scope
-        .jobs
-        .iter()
-        .find(|j| j.run == run.as_str() && &j.command == command)
-        .ok_or(Error::WorkBindingConflict)?;
-    if kind != scope.kind || number != 1 || slot != usize::from(job.role != "D") {
-        return Err(Error::WorkBindingConflict);
-    }
-    Ok(job.role == "B")
 }

@@ -38,8 +38,7 @@ fn reference_history_uses_exact_close_and_hash_of_original_row() {
             family,
             &instrument,
             "fixture-v1",
-            START,
-            EVENT,
+            START..EVENT,
             1,
             ARRIVAL,
         )
@@ -78,8 +77,7 @@ fn reference_history_ids_distinguish_economic_revision_without_binding_wire_spel
             Family::Mark,
             &instrument,
             "fixture-v1",
-            START,
-            EVENT,
+            START..EVENT,
             1,
             received,
         )
@@ -164,8 +162,7 @@ fn reference_history_pagination_continues_short_pages_and_ends_at_exclusive_boun
                     family,
                     &instrument,
                     "fixture-v1",
-                    cursor,
-                    window_end(cursor, END, 2).unwrap(),
+                    cursor..window_end(cursor, END, 2).unwrap(),
                     2,
                     receive_time,
                 )
@@ -218,8 +215,7 @@ fn reference_history_rejects_empty_gapped_overlapping_and_reordered_pages() {
                     family,
                     &instrument,
                     "fixture-v1",
-                    START,
-                    EVENT + 120_000,
+                    START..EVENT + 120_000,
                     4,
                     arrival,
                 )
@@ -239,8 +235,7 @@ fn reference_history_checks_price_shape_time_grid_and_closed_receipt() {
             Family::Index,
             &instrument,
             "fixture-v1",
-            START,
-            EVENT,
+            START..EVENT,
             1,
             received,
         )
@@ -276,8 +271,7 @@ fn reference_history_checks_price_shape_time_grid_and_closed_receipt() {
             Family::Index,
             &broken_instrument,
             "fixture-v1",
-            START,
-            EVENT,
+            START..EVENT,
             1,
             ARRIVAL,
         )

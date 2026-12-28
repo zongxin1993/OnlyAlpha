@@ -26,7 +26,7 @@ type Objects = BTreeMap<String, Vec<u8>>;
 pub enum Reader {
     Archive {
         archive: UsdmMinuteArchive,
-        instrument: OnlyInstrument,
+        instrument: Box<OnlyInstrument>,
         day: i64,
         version: String,
     },
@@ -230,7 +230,7 @@ impl FrozenPages for Reader {
             Ok((
                 Self::Archive {
                     archive,
-                    instrument,
+                    instrument: Box::new(instrument),
                     day,
                     version: field(c, "data_version")?.into(),
                 },

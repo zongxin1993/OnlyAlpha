@@ -586,7 +586,7 @@ pub(super) fn verify_static_elf(bytes: &[u8], target: &str) -> Result<()> {
         return Err(Error::WrongImage);
     }
     let mut loadable = false;
-    for row in bytes[start..end].chunks_exact(56) {
+    for row in bytes[start..end].as_chunks::<56>().0 {
         match u32_at(row, 0)? {
             1 => loadable = true,
             3 => return Err(Error::WrongImage), // PT_INTERP needs an external loader.
@@ -599,7 +599,7 @@ pub(super) fn verify_static_elf(bytes: &[u8], target: &str) -> Result<()> {
                     return Err(Error::WrongImage);
                 }
                 let mut terminated = false;
-                for entry in section.chunks_exact(16) {
+                for entry in section.as_chunks::<16>().0 {
                     match u64::from_le_bytes(number(entry, 0)?) {
                         0 => {
                             terminated = true;
@@ -671,16 +671,12 @@ pub(super) fn verify_post_link(bytes: &[u8], profile: &str) -> Result<()> {
     {
         return Err(Error::WrongImage);
     }
-    let table = bytes
+    let (table, _) = bytes
         .get(offset..)
         .and_then(|b| b.get(..count * SECTION_SIZE))
-        .ok_or(Error::WrongImage)?;
-    let section = |index: usize| {
-        table
-            .chunks_exact(SECTION_SIZE)
-            .nth(index)
-            .ok_or(Error::WrongImage)
-    };
+        .ok_or(Error::WrongImage)?
+        .as_chunks::<SECTION_SIZE>();
+    let section = |index: usize| table.get(index).ok_or(Error::WrongImage);
     let contents = |header: &[u8]| {
         let start = usize_at(header, 24)?;
         let size = usize_at(header, 32)?;
@@ -699,7 +695,7 @@ pub(super) fn verify_post_link(bytes: &[u8], profile: &str) -> Result<()> {
     };
     let names_table = strings(names)?;
     let mut present = false;
-    for header in table.chunks_exact(SECTION_SIZE) {
+    for header in table {
         let name = names_table
             .get(u32_at(header, 0)? as usize..)
             .ok_or(Error::WrongImage)?;
@@ -723,7 +719,7 @@ pub(super) fn verify_post_link(bytes: &[u8], profile: &str) -> Result<()> {
         }
         let strings = strings(linked)?;
         let mut named = false;
-        for symbol in symbols.chunks_exact(SYMBOL_SIZE) {
+        for symbol in symbols.as_chunks::<SYMBOL_SIZE>().0 {
             let name = *strings
                 .get(u32_at(symbol, 0)? as usize)
                 .ok_or(Error::WrongImage)?;

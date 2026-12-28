@@ -279,18 +279,18 @@ impl Endpoint {
             Ok(operation) => {
                 let cancel = operation == Operation::CancelPreparation;
                 let ordinary = self.requests.len() - usize::from(self.cancelling);
-                if (cancel && !self.cancelling) || (!cancel && ordinary < 8) {
-                    if let Some(app) = self.applications.get(&call.access.index).cloned() {
-                        self.cancelling |= cancel;
-                        self.requests.spawn_blocking(move || {
-                            let result =
-                                tokio::runtime::Handle::current().block_on(execute(&app, &call));
-                            let rescan = matches!(call.op, "admit_research" | "admit_backtest");
-                            let _ = call.reply.send(result);
-                            (rescan, cancel)
-                        });
-                        return Progress::Done;
-                    }
+                if ((cancel && !self.cancelling) || (!cancel && ordinary < 8))
+                    && let Some(app) = self.applications.get(&call.access.index).cloned()
+                {
+                    self.cancelling |= cancel;
+                    self.requests.spawn_blocking(move || {
+                        let result =
+                            tokio::runtime::Handle::current().block_on(execute(&app, &call));
+                        let rescan = matches!(call.op, "admit_research" | "admit_backtest");
+                        let _ = call.reply.send(result);
+                        (rescan, cancel)
+                    });
+                    return Progress::Done;
                 }
                 Fault::UNAVAILABLE
             }

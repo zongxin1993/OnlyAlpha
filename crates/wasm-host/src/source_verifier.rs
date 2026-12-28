@@ -52,7 +52,7 @@ enum LookupRequest {
     #[component(name = "historical-securities")]
     Securities(wit::SecurityScope),
     #[component(name = "historical-calendar")]
-    Calendar(wit::HistoricalCalendarRequest),
+    Calendar(Box<wit::HistoricalCalendarRequest>),
 }
 
 impl TryFrom<&wit::OperationRequest> for LookupRequest {
@@ -64,9 +64,47 @@ impl TryFrom<&wit::OperationRequest> for LookupRequest {
             wit::OperationRequest::Quotes(symbols) => Ok(Self::Quotes(symbols.clone())),
             wit::OperationRequest::HistoricalSecurities(scope) => Ok(Self::Securities(*scope)),
             wit::OperationRequest::HistoricalCalendar(request) => {
-                Ok(Self::Calendar(request.clone()))
+                Ok(Self::Calendar(Box::new(request.clone())))
             }
             _ => Err(invalid()),
+        }
+    }
+}
+
+// Wasmtime 能直接将 WIT 字符串和列表读入定长堆存储，但不支持 Lift<Box<Calendar>>。
+// 核验器只读这些字段，转回公开类型时复用同一份数据。
+#[derive(ComponentType, Lift)]
+#[component(record)]
+struct LookupCalendar {
+    id: Box<str>,
+    venue: Box<str>,
+    timezone: Box<str>,
+    profile: Option<Box<str>>,
+    sessions: Box<[wit::Session]>,
+    holidays: Box<[String]>,
+    weekend: Box<[u8]>,
+    special: Box<[wit::Schedule]>,
+    version: Box<str>,
+    #[component(name = "effective-from")]
+    effective_from: Option<Box<str>>,
+    #[component(name = "effective-to")]
+    effective_to: Option<Box<str>>,
+}
+
+impl From<LookupCalendar> for wit::Calendar {
+    fn from(calendar: LookupCalendar) -> Self {
+        Self {
+            id: calendar.id.into(),
+            venue: calendar.venue.into(),
+            timezone: calendar.timezone.into(),
+            profile: calendar.profile.map(Into::into),
+            sessions: calendar.sessions.into(),
+            holidays: calendar.holidays.into(),
+            weekend: calendar.weekend.into(),
+            special: calendar.special.into(),
+            version: calendar.version.into(),
+            effective_from: calendar.effective_from.map(Into::into),
+            effective_to: calendar.effective_to.map(Into::into),
         }
     }
 }
@@ -81,7 +119,7 @@ enum LookupOutput {
     #[component(name = "historical-securities")]
     Securities(wit::HistoricalSecuritiesResult),
     #[component(name = "historical-calendar")]
-    Calendar(wit::Calendar),
+    Calendar(LookupCalendar),
 }
 
 impl From<LookupOutput> for wit::OperationResult {
@@ -90,7 +128,7 @@ impl From<LookupOutput> for wit::OperationResult {
             LookupOutput::Instruments(rows) => Self::Instruments(rows),
             LookupOutput::Quotes(rows) => Self::Quotes(rows),
             LookupOutput::Securities(rows) => Self::HistoricalSecurities(rows),
-            LookupOutput::Calendar(calendar) => Self::HistoricalCalendar(calendar),
+            LookupOutput::Calendar(calendar) => Self::HistoricalCalendar(calendar.into()),
         }
     }
 }
@@ -219,7 +257,7 @@ impl SourceVerifierArtifact {
                 .get_export_index(&mut *store, Some(&group), name)
                 .ok_or_else(|| Error::InvalidArtifact("missing Source verifier function".into()))?;
             instance
-                .get_typed_func(store, &function)
+                .get_typed_func(store, function)
                 .map(Some)
                 .map_err(crate::provider::init_error)
         }

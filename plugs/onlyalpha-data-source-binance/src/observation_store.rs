@@ -79,8 +79,7 @@ impl FileHistoryRecorder {
         identity: Identity,
         operation: OperationRequest,
         routes: Routes,
-        byte_limit: usize,
-        page_limit: u32,
+        (byte_limit, page_limit): (usize, u32),
     ) -> Result<Self> {
         if capture.is_empty()
             || !capture
@@ -302,8 +301,7 @@ impl FileHistoryRecorder {
                 family,
                 &instrument,
                 &history.data_version,
-                cursor,
-                page_end,
+                cursor..page_end,
                 limit,
                 response.received_at_ns,
             )

@@ -19,15 +19,64 @@ exclude: |
   )
 
 repos:
-  - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.6.0
+  - repo: local
     hooks:
-      - id: trailing-whitespace
-        name: Remove trailing whitespace
+      # 直接比较索引与 HEAD，包含删除、改名及正文和指纹一起变动的情况。
+      - id: protect-constitution
+        name: 保护工程宪章和固定指纹
+        language: system
+        entry: >-
+          git diff --cached --exit-code --name-status --no-renames --no-ext-diff --
+          PROJECT_CONSTITUTION.md docs/governance/PROJECT_CONSTITUTION.sha256
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
 
-      - id: end-of-file-fixer
-        name: Ensure files end with newline
+      - id: protect-certified-inputs
+        name: 保护已留存的认证原件及来源清单
+        language: system
+        entry: >-
+          git diff --cached --exit-code --name-status --no-renames --no-ext-diff --
+          test-data/binance/public_archive_certification/
+          test-data/crypto-backtest/binance-2026-12-01/
+          test-data/crypto-backtest/replay/
+          test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv
+          test-data/crypto-backtest/usdm-contract-capture-v1.json
+          test-data/crypto-backtest/usdm-contract-klines-v1.json
+          test-data/crypto-backtest/usdm-official-archive.json
+          test-data/crypto-backtest/usdm-reference-history/
+          test-data/crypto-backtest/usdm-reference-*.json
+          test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json
+          test-data/crypto-backtest/usdm-official-funding-controlled-v1.json
+          test-data/crypto-backtest/usdm-instrument-v1.json
+          test-data/miniqmt/cn_a_share_v1/
+          test-data/results/
+          plugs/onlyalpha-data-source-binance/tests/fixtures/*.json
+          crates/wasm-host/tests/fixtures/settled_quantity.wasm
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
 
+      - id: protect-loopback-key
+        name: 拒绝改动公开回环 TLS 测试私钥
+        language: system
+        entry: >-
+          git diff --cached --exit-code --name-status --no-renames --no-ext-diff --
+          test-data/private-protocol-tls/server-key.pem
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
+
+      - id: check-staged-whitespace
+        name: 检查暂存改动的空白符和冲突标记
+        language: system
+        entry: git diff --cached --check --no-ext-diff
+        always_run: true
+        pass_filenames: false
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # v6.0.0
+    hooks:
       - id: check-yaml
         name: Validate YAML files
 
@@ -59,3 +108,22 @@ repos:
 
       - id: detect-private-key
         name: Detect private keys
+        # 此公开测试向量由 protect-loopback-key 禁止任何暂存改动。
+        exclude: \Atest-data/private-protocol-tls/server-key\.pem\Z
+
+  - repo: local
+    hooks:
+      # 仅删除源文件时也要验证整个 workspace，不把暂存文件名传给 Cargo。
+      - id: rustfmt
+        name: Rustfmt 全工作区格式检查
+        language: system
+        entry: cargo fmt --all --check
+        always_run: true
+        pass_filenames: false
+
+      - id: clippy
+        name: Clippy 全工作区默认特性全部目标
+        language: system
+        entry: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+        always_run: true
+        pass_filenames: false

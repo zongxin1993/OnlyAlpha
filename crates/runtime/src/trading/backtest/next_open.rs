@@ -76,6 +76,17 @@ pub(crate) trait NativeExecution {
     fn position_checkpoint_fingerprint(&self) -> Result<String, Error>;
     fn sequence(&self) -> usize;
 }
+
+pub(crate) struct FillOperation<'a> {
+    pub(crate) input: &'a OpeningInput,
+    pub(crate) price: &'a OnlyPrice,
+    pub(crate) context: &'a Value,
+    pub(crate) admitted: &'a Value,
+    pub(crate) evidence: &'a Value,
+    pub(crate) sequence: u64,
+    pub(crate) fill: &'a Value,
+}
+
 pub(crate) struct NextOpenModel {
     configuration: Value,
     calendar: Value,
@@ -566,16 +577,16 @@ impl NextOpenModel {
         }
     }
 
-    pub(crate) fn fill_payload(
-        &self,
-        input: &OpeningInput,
-        price: &OnlyPrice,
-        fill_context: &Value,
-        admitted: &Value,
-        evidence: &Value,
-        n: u64,
-        fill: &Value,
-    ) -> Result<Value, Error> {
+    pub(crate) fn fill_payload(&self, operation: FillOperation<'_>) -> Result<Value, Error> {
+        let FillOperation {
+            input,
+            price,
+            context: fill_context,
+            admitted,
+            evidence,
+            sequence: n,
+            fill,
+        } = operation;
         if evidence["schema_version"] != 1
             || amount(&evidence["charge_target"])?.is_negative()
             || amount(&evidence["rebate_target"])?.is_negative()

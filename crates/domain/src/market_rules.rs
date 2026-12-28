@@ -372,7 +372,7 @@ impl OnlyStaticLimitRules {
     pub fn content_fingerprint(&self) -> String {
         use crate::base::OnlyDomainModel;
         use sha2::{Digest, Sha256};
-        Sha256::digest(&onlyalpha_json::compact_bytes(&self.to_record()))
+        Sha256::digest(onlyalpha_json::compact_bytes(&self.to_record()))
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()

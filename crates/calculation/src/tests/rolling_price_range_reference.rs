@@ -240,11 +240,7 @@ fn price_ranges_match_official_rust_outputs_and_keep_decimal_boundaries() {
         let [id, function, period, start, prices] = <[&str; 5]>::try_from(case).unwrap();
         let period = (period != "-").then(|| period.parse::<u64>().unwrap());
         let start = start.parse::<usize>().unwrap();
-        let result = bind(
-            function,
-            period.map(|period| Integer(period as u64)),
-            fields(function),
-        );
+        let result = bind(function, period.map(Integer), fields(function));
         let expected = reference.next().unwrap();
         assert_eq!(expected[0], id);
         counts.0 += 1;

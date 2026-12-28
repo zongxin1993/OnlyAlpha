@@ -1,5 +1,5 @@
 //! 核算表给出每笔资金流及收盘结果。先还原账户事件，再逐根核对收盘所引用的最后一点。
-use super::{INITIAL, Result, Row, START, amounts, array, decimal, rounded};
+use super::{INITIAL, Result, Row, START, amounts, array, decimal, matches_ns, rounded};
 use onlyalpha_runtime::trading::backtest::VerifiedCallbackCompletion;
 use serde_json::{Value, json};
 
@@ -156,8 +156,8 @@ impl<'a> Timeline<'a> {
             self.event("VALUATION", row.end(), 0)?;
         }
         if row.equity != self.nav()
-            || close["bar_start_ns"] != row.start().to_string()
-            || close["bar_end_ns"] != row.end().to_string()
+            || !matches_ns(&close["bar_start_ns"], row.start())
+            || !matches_ns(&close["bar_end_ns"], row.end())
         {
             return Err("收盘权益或时间窗不符".into());
         }

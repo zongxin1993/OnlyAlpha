@@ -111,10 +111,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                                 TransportRequest::Open { .. } if request_repr.is_none() => (),
                                 TransportRequest::Receive { .. }
                                 | TransportRequest::Send { .. }
-                                    if request_repr.is_some() =>
-                                {
-                                    ()
-                                }
+                                    if request_repr.is_some() => {}
                                 _ => return Err(failure("WASM_BROKER_SUBSCRIPTION_ROUTE")),
                             }
                             self.authority.with_read_transport(

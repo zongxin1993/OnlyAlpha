@@ -17,7 +17,7 @@ pub(in crate::algebra) fn evaluate(
         .iter()
         .min()
         .expect("fractional position has a successor");
-    let offset = mul(&sub(upper, *lower), &fraction);
-    Ok(add(*lower, &offset))
+    let offset = mul(&sub(upper, lower), &fraction);
+    Ok(add(lower, &offset))
 }
 use bigdecimal::Zero;

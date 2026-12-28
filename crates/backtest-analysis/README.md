@@ -12,6 +12,8 @@
 
 ## 公开接口
 
+[`SourceFacts`](src/sources.rs) 的 `CashReturn`、`Benchmark` 和 `FactorModel` 变体用 `Box::new` 传入完整事实。[`PositionCyclePriceEvidenceIssue::UnprovedCoverage`](src/position_cycles.rs) 用 `Box` 保留已验证原件的回执。装箱不影响证据内容、归属与身份计算。
+
 - [`analyze_backtest_attribution`](src/assembly.rs) 接收已验证的运行窗口、冻结取证请求和来源读取器，返回拥有型归因报告。当前窗口为单标的、单簇、单币种现金现货。缺基准时保留绝对结果，缺因子收益时保留已证暴露。正式策略对账要求端点具有原对账证据，报告按实际覆盖披露结果。
 - [`AttributionSourceReader`、`SourcePin` 和 `SourceSnapshot`](src/sources.rs) 定义按来源、修订、快照、摘要和统一报告截止的只读查询。读取器负责核验所属方原始内容及同刻相位证明，本库复核关联和实际内容摘要。请求中的引用是查询条件，事实凭证由所属读取器返回。模型暴露和实现收益使用同一模型生产方、模型和版本。标的收益为同币种简单总收益，现金收益由相应来源单独取证。
 - 装配方可用 [`SourceCutoff::validate_for`](src/sources.rs) 检查报告截止及独立核验过的同刻相位见证与所选区间的关联。

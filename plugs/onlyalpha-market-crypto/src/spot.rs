@@ -471,7 +471,7 @@ impl SpotSimulationPolicy {
             .to_bounded_plain_string(19, 18)
             .filter(|_| !fee_rate.is_negative())
             .ok_or_else(|| bad("FEE_RATE"))?;
-        if number(&json!(rate))? > BigDecimal::from(1) {
+        if number(&json!(rate))? > 1 {
             return Err(bad("FEE_RATE"));
         }
         let quantum = format!("1E-{}", currency.precision());

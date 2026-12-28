@@ -1,12 +1,9 @@
 use crate::factor_expr::FactorParameter::{Decimal as ExactDecimal, Integer};
 use crate::factor_expr::{DagState, FactorExpr};
+use crate::talib_assets::{bind_bbands, bind_standalone};
 use crate::talib_case_support::bind_macd;
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use std::{collections::BTreeMap, ops::Range};
-
-#[path = "support/talib_assets.rs"]
-mod assets;
-use assets::{bind_bbands, bind_standalone};
 
 const FIRST_CASES: &str = include_str!("../../../../test-data/ta-lib-0.8.3/batch-one/cases.tsv");
 const FIRST_OUTPUTS: &str =

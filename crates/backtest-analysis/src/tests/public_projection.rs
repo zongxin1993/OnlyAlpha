@@ -530,12 +530,12 @@ fn reconcile_paid_window(replay: PublicReplay<'_>) {
     let cash_return = snapshot(
         SourceKind::CashReturn,
         "cash-source",
-        SourceFacts::CashReturn(CashReturnFact {
+        SourceFacts::CashReturn(Box::new(CashReturnFact {
             source_ref: "cash-interest-proof".into(),
             value: "0".parse().unwrap(),
             known_at: moment(1),
             acquired_at: Some(moment(2)),
-        }),
+        })),
     );
     let asset_return = snapshot(
         SourceKind::AssetReturns,

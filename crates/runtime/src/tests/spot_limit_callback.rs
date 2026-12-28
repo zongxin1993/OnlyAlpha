@@ -1,4 +1,5 @@
 use super::*;
+use crate::trading::bar_support as bars;
 use crate::{
     ExecutionPort, NamedFactorExpr, Submission, TradingEventPort, trading::backtest::Source,
 };
@@ -10,8 +11,6 @@ use onlyalpha_strategy::{
     },
     definition::{FactorBinding, StrategyDefinition, StrategyInputBinding},
 };
-#[path = "../../tests/support/bar.rs"]
-mod bars;
 
 fn rules() -> OnlyStaticLimitRules {
     OnlyStaticLimitRules::new(OnlyStaticLimitRulesInput {

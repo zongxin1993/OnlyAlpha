@@ -320,8 +320,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
                 .load(
                     &mut session,
                     &request,
-                    "daily-v1",
-                    "missing",
+                    ("daily-v1", "missing"),
                     None,
                     &mut driver,
                     &clock
@@ -351,8 +350,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
         let mut capture = Box::pin(archive.load(
             &mut session,
             &request,
-            "daily-v1",
-            "interrupted",
+            ("daily-v1", "interrupted"),
             None,
             &mut driver,
             &clock,
@@ -628,8 +626,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
                 .load(
                     &mut origin,
                     &raw,
-                    "raw-v1",
-                    "january",
+                    ("raw-v1", "january"),
                     None,
                     &mut driver,
                     &clock,
@@ -668,8 +665,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
             .load(
                 &mut session,
                 &request,
-                "daily-v1",
-                "january",
+                ("daily-v1", "january"),
                 None,
                 &mut driver,
                 &clock,
@@ -682,8 +678,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
                 .load(
                     &mut session,
                     &request,
-                    "daily-v1",
-                    "january",
+                    ("daily-v1", "january"),
                     None,
                     &mut driver,
                     &clock
@@ -712,8 +707,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
             .load(
                 &mut reader,
                 &request,
-                "daily-v1",
-                "january",
+                ("daily-v1", "january"),
                 Some(&binding),
                 &mut driver,
                 &clock,
@@ -728,8 +722,7 @@ async fn released_components_capture_reopen_and_replay_adjusted_days() {
                 .load(
                     &mut reader,
                     &request,
-                    "daily-v1",
-                    "january",
+                    ("daily-v1", "january"),
                     Some(&wrong),
                     &mut driver,
                     &clock
@@ -1251,8 +1244,7 @@ async fn native_schema_rejection_reaches_verified_probe_without_publishing_daily
             .load(
                 &mut session,
                 &request,
-                "schema-case",
-                "bad-table",
+                ("schema-case", "bad-table"),
                 None,
                 &mut driver,
                 &clock
@@ -1358,8 +1350,7 @@ async fn authorized_real_daily_archive_roundtrip() {
             .load(
                 &mut session,
                 &request,
-                "authorized-day-v1",
-                "january",
+                ("authorized-day-v1", "january"),
                 None,
                 &mut driver,
                 &clock,

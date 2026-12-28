@@ -743,7 +743,7 @@ impl Components {
         at: u64,
     ) -> Result<onlyalpha_domain::execution::OnlyOrderSnapshot, Error> {
         Self::require_store_profile(configuration)?;
-        if onlyalpha_json::compact_len(&request) > 65536 {
+        if onlyalpha_json::compact_len(request) > 65536 {
             return Err(err("EXECUTION_INPUT_BOUND"));
         }
         bound_decimal_leaves(request)?;

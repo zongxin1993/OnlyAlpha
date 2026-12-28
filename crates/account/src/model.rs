@@ -405,7 +405,7 @@ impl State {
     }
 }
 pub(crate) fn validate_config(v: &Value) -> Result<u8, Error> {
-    if !matches!(v["schema_version"].as_u64(), Some(2 | 3 | 4)) {
+    if !matches!(v["schema_version"].as_u64(), Some(2..=4)) {
         return Err(err("ACCOUNT_CONFIG_SCHEMA"));
     }
     let mut shape = v.clone();

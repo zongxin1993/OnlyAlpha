@@ -16,6 +16,8 @@ Account 和 Strategy Ledger 分别拥有账户和策略权益。Execution 核对
 
 ## 公开接口
 
+策略归因的 [`StrategyReconciliationRequirement`](src/attribution/strategy.rs) 用 `Formal(Some(Box::new(proof)))` 提供正式对账证明。`Formal(None)` 表示缺少所需证明，`Analytical` 表示仅做分析。
+
 - [`analyze_equity`](src/drawdown.rs) 接收按时间及事件序号排序的 `EquityPoint`，返回原始权益的最大回撤和对应区间。原始权益包括出入金影响。若期末未恢复，持续时间截至期末观测，恢复时点和恢复时间为空。正权益路径没有实际回撤时返回零和空区间。
 - [`analyze_returns`](src/returns.rs) 接收 `PeriodAxis`、`PeriodReturn` 和 `ReturnSettings`。固定步长按每个区间校验，交易日历周期由调用方验证。收益期须覆盖冻结窗口中每个周期。结果含计算版本、币种、周期频率、预期和实际样本数以及投资收益曲线的回撤。CAGR 按 ACT/365F，Sharpe 用样本标准差，Sortino 用全样本下行均方根。Calmar 采用同窗口的 CAGR 和最大回撤，在输出时才舍入。Omega 使用每期目标收益计算。
 - [`equity_change_rate`](src/numeric.rs) 计算期末权益相对基准权益的简单收益，或以高水位作基准计算单点回撤，最终只进行一次八位小数 half-even 舍入。基准非正时返回不可用。

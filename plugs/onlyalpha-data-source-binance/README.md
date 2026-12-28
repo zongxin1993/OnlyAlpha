@@ -48,7 +48,7 @@ Funding mark 和 rate 的事实 ID 都将 `onlyalpha.binance.funding-fact.v2` �
 
 USD-M 类型化配置提供历史行情和 Reference。公开运输使用 HTTPS 根地址。主机采用 ASCII DNS 字面名称或规范 IPv4。IDNA 编码由安装校验拒绝。驱动依据主机名和端口核对冻结路由。公开 Reference 请求获取 exchangeInfo 和 fundingInfo，两份账户原件由获准的调用方提供。正式应用的交易准入和发布由装配方负责。[Source 配置与运输](src/component_installation.rs)
 
-MARK／INDEX 的原页回执绑定目录摘要、请求发起和接收时间、原始响应与规范事实。重开后先用原目录绑定装配 `FileHistoryRecorder`，再将调用方持有的原有序回执传给 `read_usdm_reference_history`。该入口复核完整窗口，返回逐行原文、规范事实和页的发起与接收时间。`VerifiedUsdmReferenceRow::source_cut_row` 将其转换为现有 `OnlyMarketSourceCut` 接受的原行记录。修订捕获有自己的冻结回执，收盘价变化产生新的事实 ID。一个数据版本标签可以对应多次捕获。[原页持久化](src/observation_store.rs)
+MARK／INDEX 的原页回执绑定目录摘要、请求发起和接收时间、原始响应与规范事实。[`normalize_page`](src/usdm_reference_history.rs) 按毫秒半开区间 `cursor_ms..page_end_ms` 校验单页。`FileHistoryRecorder::open` 以 `(字节上限, 页数上限)` 接收存储预算。重开后先用原目录绑定装配 `FileHistoryRecorder`，再将调用方持有的原有序回执传给 `read_usdm_reference_history`。该入口复核完整窗口，返回逐行原文、规范事实和页的发起与接收时间。`VerifiedUsdmReferenceRow::source_cut_row` 将其转换为现有 `OnlyMarketSourceCut` 接受的原行记录。修订捕获有自己的冻结回执，收盘价变化产生新的事实 ID。一个数据版本标签可以对应多次捕获。[原页持久化](src/observation_store.rs)
 
 ## 状态与生命周期
 
@@ -80,7 +80,7 @@ GLOBAL Spot 安装可以另选 [冻结执行组件](frozen-component/README.md)�
 
 为上述两个组件包单独启用 `--features references`，在独立目标目录生成零导入的参考行执行和核验工件。组件专项将这两个 core 文件放在 `ONLYALPHA_WASM_CORE_DIR` 下的 `references/`，默认成交柱工件仍在原目录。[实装双组件测试](tests/support/wasm_frozen_references.rs)
 
-[`frozen_reference::Reader`](src/frozen_reference.rs) 按 `schema_version=4` 的独立配置读取同一标的整日原件。共同字段为 `environment=GLOBAL`、正整数 `timeout_ns`、`day_start_ms`、`kind`、`data_version` 和原件 SHA-256 表 `objects`。MARK、INDEX 各绑定对应官方 `zip_uri`、`member_sha256` 及 archive、checksum、instrument 三件摘要。按闭合时刻交付原 CSV 行、摘要及可见事实。授权方须独立核实价种与三个摘要的对应关系。
+[`frozen_reference::Reader`](src/frozen_reference.rs) 按 `schema_version=4` 的独立配置读取同一标的整日原件。共同字段为 `environment=GLOBAL`、正整数 `timeout_ns`、`day_start_ms`、`kind`、`data_version` 和原件 SHA-256 表 `objects`。MARK、INDEX 各绑定对应官方 `zip_uri`、`member_sha256` 及 archive、checksum、instrument 三件摘要。`Reader::Archive` 通过 `Box<OnlyInstrument>` 持有已核验的标的。按闭合时刻交付原 CSV 行、摘要及可见事实。授权方须独立核实价种与三个摘要的对应关系。
 
 FUNDING 另绑定 `rule_version` 和按零点、8 点、16 点顺序显式给出的 `exact_ms`。原件为 instrument、www-funding-rate、funding-paged-1 至 3、funding-after-right、funding-exact-slot 和 receipts。后者按六个响应角色分别存放未经改写的 `receipt`、`headers` UTF-8 字符串。验证原查询、回执、两侧相邻记录、连续分页、空尾段和最后一槽精确查询后，按受控时钟仅交付日内三行，每行从同一原始响应对象生成结算 MARK 与资金费。归档采集时间不参与模拟时钟。
 

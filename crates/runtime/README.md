@@ -135,7 +135,7 @@ let slice = report.slice_view(0, 0)?;
 
 异步 LIVE 通过 `TradingTask::run` 核对来源位置后开启行情。开始、准入与封存的执行端口接收 Runtime 私有构造的证明。`TradingRunState::DispatchPending` 返回原派发，等待期间停止读取后续有序输入。宿主通过 `verified_gateway_parts` 取得 Runtime 读取端，从原拥有者的已确认事实核对准入归属，再在最终交付前比较当前事实头和输入标记。完整消费原行情后持久封存。恢复时同时核对 Broker 前缀、冻结输入定位及因子检查点。存在未封存行情或缺少定位证据时，`run` 返回 `RecoveryRequired`，允许同一任务按原 Broker 顺序接收安全回报。[执行端口](src/trading/execution.rs) · [统一事件循环](src/trading.rs)
 
-`MemoryBacktestVenue` 核对 `Inputs` 中的原始行情、冻结面板、场所配置和来源指纹。它在同一内存虚拟券商实例上推进时钟、模拟撮合并发布原始回报。普通回放在冻结结束时点释放到期回报，`finish()` 核对行情耗尽和场所排空。[冻结输入](src/trading/backtest/inputs.rs) · [内存虚拟场所](src/trading/backtest/memory_venue.rs)
+`MemoryBacktestVenue::new` 接收 `VenueFingerprints` 中的模拟券商来源指纹和冻结行情输入指纹，分别核对场所配置和原始 `Inputs`、冻结面板及终止时点。场所在同一内存虚拟券商实例上推进时钟、模拟撮合并发布原始回报。普通回放在冻结结束时点释放到期回报，`finish()` 核对行情耗尽和场所排空。[冻结输入](src/trading/backtest/inputs.rs) · [内存虚拟场所](src/trading/backtest/memory_venue.rs)
 
 [`backtest_callback`](src/trading/backtest/callback.rs) 接收 `BacktestRequest` 和下一开盘经济政策。请求包含冻结回放面板、原始 `Inputs`、运行及场所绑定、已核验的 `CallbackStrategy` 和一组 `FrozenFactor`。调用方须按原归属核对正式策略修订与定义、实际工件和执行绑定的关联。`RunBinding::for_callback` 将这些核验后提供的身份与输入、内核工件和配置固定到回放。每个因子按别名核对提供的不可变修订和 `FrozenFactor::expression_sha256()`。独立因子以编译后的规范表达式 UTF-8 文本重算 SHA-256，组成员的摘要同时绑定组和表达式 DAG 的指纹。
 

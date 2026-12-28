@@ -211,7 +211,7 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
         assert_eq!(uncached, orders["state"]["orders"]);
         assert_eq!(order_digest, expected_digest);
         let rows = orders["state"]["orders"].as_array().unwrap();
-        let old_buffer = (!rows.is_empty()).then(|| rows.as_ptr());
+        let old_buffer = (!rows.is_empty()).then_some(rows.as_ptr());
         drop(orders);
         let input_bytes = onlyalpha_json::compact_array(&inputs.iter().collect::<Vec<_>>());
         let completed = owner.finish(&inputs, &binding, 0, 9).unwrap();
@@ -234,9 +234,11 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
                     &binding,
                     0,
                     9,
-                    expected,
-                    points,
-                    Some(checkpoint),
+                    ReplayCheck {
+                        result: expected,
+                        points,
+                        checkpoint: Some(checkpoint),
+                    },
                 )
                 .unwrap()
         };

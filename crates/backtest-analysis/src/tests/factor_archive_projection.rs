@@ -140,7 +140,7 @@ impl<'a> ProjectionCase<'a> {
         };
         let second_security = "000001.XSHE".parse().unwrap();
         let holdings = [
-            SourceFacts::Benchmark(BenchmarkSnapshot {
+            SourceFacts::Benchmark(Box::new(BenchmarkSnapshot {
                 benchmark_id: "synthetic-two-security-benchmark".into(),
                 version: "v1".into(),
                 total_value: "1000".parse().unwrap(),
@@ -156,7 +156,7 @@ impl<'a> ProjectionCase<'a> {
                 timing: exposure_time(t0),
                 coverage_ref: Some("complete-two-security-benchmark".into()),
                 reference_returns: Vec::new(),
-            }),
+            })),
             SourceFacts::AssetReturns(
                 [
                     (run.start().instrument(), "0.10"),
@@ -173,12 +173,12 @@ impl<'a> ProjectionCase<'a> {
                 })
                 .collect(),
             ),
-            SourceFacts::CashReturn(CashReturnFact {
+            SourceFacts::CashReturn(Box::new(CashReturnFact {
                 source_ref: "synthetic-zero-cash-return".into(),
                 value: "0".parse().unwrap(),
                 known_at: moment(t1 + 1),
                 acquired_at: Some(moment(t1 + 2)),
-            }),
+            })),
         ]
         .map(|facts| SourceSnapshot {
             binding: SourceBinding {
@@ -206,7 +206,7 @@ impl<'a> ProjectionCase<'a> {
             SourceKind::FactorModel,
             FIRST_REVISION,
             MODEL_ORIGINAL,
-            SourceFacts::FactorModel(FactorModelFact {
+            SourceFacts::FactorModel(Box::new(FactorModelFact {
                 model_id: case.model.model_id.clone(),
                 version: case.model.version.clone(),
                 currency: case.model.currency.clone(),
@@ -218,7 +218,7 @@ impl<'a> ProjectionCase<'a> {
                         exposure_unit: "beta".into(),
                     })
                     .collect(),
-            }),
+            })),
         );
         let exposures = [
             (run.start().instrument(), ["2", "-0.5", "0"]),

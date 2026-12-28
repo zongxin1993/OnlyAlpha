@@ -123,8 +123,7 @@ fn another_symbols_reference_or_history_cannot_complete_the_selected_probe() {
             json!([minute(60_000), minute(120_000)]),
             expected_driver_calls,
         )
-        .err()
-        .expect("foreign symbol acquired Ready");
+        .expect_err("foreign symbol acquired Ready");
         assert!(
             error
                 .to_string()
@@ -140,9 +139,8 @@ fn a_short_page_or_still_forming_minute_cannot_complete_the_probe_window() {
         json!([minute(60_000)]),
         json!([minute(120_000), minute(180_000)]),
     ] {
-        let error = probe(TARGET, TARGET, TARGET, rows, 4)
-            .err()
-            .expect("incomplete window acquired Ready");
+        let error =
+            probe(TARGET, TARGET, TARGET, rows, 4).expect_err("incomplete window acquired Ready");
         assert!(
             error.to_string().contains("WASM_SOURCE_PROBE_RELATION"),
             "{error}"

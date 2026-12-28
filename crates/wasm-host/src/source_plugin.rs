@@ -545,7 +545,7 @@ pub trait SourceRecorder {
 
 #[derive(Debug)]
 pub enum SourceOutput {
-    Bar(StreamEvent),
+    Bar(Box<StreamEvent>),
     Facts(Vec<Fact>),
     Trades(TradeStreamEvent),
     Finished(OperationResult),
@@ -554,6 +554,16 @@ pub enum SourceOutput {
         receipt: Receipt,
     },
     Stopped,
+}
+
+impl SourceOutput {
+    /// 借用本次输出中的 K 线流事件，其他输出返回 None。
+    pub fn bar_event(&self) -> Option<&StreamEvent> {
+        match self {
+            Self::Bar(event) => Some(event),
+            _ => None,
+        }
+    }
 }
 
 pub struct SourceOperation<'a, D: TransportDriver, C> {
@@ -607,7 +617,7 @@ struct RecordedSource {
     facts: Vec<Fact>,
     received_at_ns: i64,
     event_ns: Option<i64>,
-    preview: Option<Bar>,
+    preview: Option<Box<Bar>>,
     emitted_bars: usize,
 }
 
@@ -740,7 +750,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                 | SourceOutput::HistoricalLookup { .. }
                 | SourceOutput::Stopped
         ) || (matches!(self.kind, SourceKind::Bars | SourceKind::TemporaryStream)
-            && matches!(output, SourceOutput::Bar(StreamEvent::Lost(_))));
+            && matches!(output.bar_event(), Some(StreamEvent::Lost(_))));
         Ok(output)
     }
 
@@ -786,12 +796,10 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
             }
             match progress {
                 wit::Progress::Transport(request) => {
-                    if self.trade_cursor.is_some()
-                        && self.latest.is_some()
+                    if let Some(cursor) = &self.trade_cursor
+                        && let Some((_, effect, raw)) = &self.latest
                         && self.deferred_trade.is_none()
                     {
-                        let cursor = self.trade_cursor.as_ref().expect("trade operation");
-                        let (_, effect, raw) = self.latest.as_ref().expect("checked observation");
                         let last_missing = cursor.deferred_frame_end(effect, raw)?;
                         let original = self.latest.take().expect("verified trade frame");
                         self.deferred_trade = Some(DeferredTrade {
@@ -910,7 +918,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                             handle,
                             self.io.monotonic_ns(),
                         )? {
-                            return Ok(SourceOutput::Bar(StreamEvent::Lost(error)));
+                            return Ok(SourceOutput::Bar(Box::new(StreamEvent::Lost(error))));
                         }
                     }
                     if let (Some(stream), Some(actual)) =
@@ -989,7 +997,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                         .clone()
                         .with_current(|| self.record(observation))?
                     {
-                        return Ok(SourceOutput::Bar(StreamEvent::Lost(error)));
+                        return Ok(SourceOutput::Bar(Box::new(StreamEvent::Lost(error))));
                     }
                 }
                 wit::Progress::FinishRecording => {
@@ -1057,7 +1065,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                                 .verify_event(&mut event.event, self.io.monotonic_ns())
                         })?;
                     }
-                    return Ok(SourceOutput::Bar(event.event));
+                    return Ok(SourceOutput::Bar(Box::new(event.event)));
                 }
                 wit::Progress::Facts(observed) => {
                     if !matches!(self.kind, SourceKind::Facts | SourceKind::ReferenceTicks) {
@@ -1336,7 +1344,7 @@ impl<D: TransportDriver, C: IoClock> SourceOperation<'_, D, C> {
                 return Err(source_failure("WASM_SOURCE_FACT_RELATION"));
             }
             row.emitted_bars += 1;
-        } else if row.preview.as_ref() != Some(&delivered.bar) {
+        } else if row.preview.as_deref() != Some(&delivered.bar) {
             return Err(source_failure("WASM_SOURCE_FACT_RELATION"));
         }
         if row.emitted_bars == row.facts.len() {

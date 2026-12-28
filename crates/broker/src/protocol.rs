@@ -135,7 +135,7 @@ pub trait Journal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalPrefix {
     sequence: u64,
-    fingerprint: String,
+    fingerprint: Box<str>,
 }
 
 pub struct CheckedExternalDispatch {
@@ -153,7 +153,7 @@ impl JournalPrefix {
 
     pub fn matches_last_record(&self, last: Option<&Record>) -> bool {
         last.map_or(self.sequence == 0, |record| {
-            record.sequence() == self.sequence && record.fingerprint() == self.fingerprint
+            record.sequence() == self.sequence && record.fingerprint() == self.fingerprint()
         })
     }
 }
@@ -448,10 +448,10 @@ enum ObservationConflict<'a> {
 }
 
 fn observation_conflict<'a>(state: &'a State, fact: &'a Fact) -> Option<ObservationConflict<'a>> {
-    if let Some(previous) = state.seen.get(fact.identity()) {
-        if previous.first.fingerprint() != fact.fingerprint() {
-            return Some(ObservationConflict::Identity(previous.first.order()));
-        }
+    if let Some(previous) = state.seen.get(fact.identity())
+        && previous.first.fingerprint() != fact.fingerprint()
+    {
+        return Some(ObservationConflict::Identity(previous.first.order()));
     }
     let order = fact.order()?;
     if let Some(venue) = order_binding_venue(fact) {
@@ -1249,7 +1249,7 @@ impl Broker {
                 .ok_or_else(|| err("BROKER_DISPATCH_MISSING"))?
                 .clone(),
             admitted_at: intent.admitted_at().cloned(),
-            binding: binding.cloned(),
+            binding: binding.cloned().map(Box::new),
         };
         Ok(ExternalDispatchStart::Started(FreshExternalDispatch(
             observed,
@@ -1321,7 +1321,7 @@ impl Broker {
         let index = usize::try_from(original.record.sequence() - 1)
             .map_err(|_| err("BROKER_DISPATCH_MISSING"))?;
         if entry.intent.command != original.command
-            || entry.binding != original.binding
+            || entry.binding.as_ref() != original.binding()
             || self.history.get(index) != Some(&original.record)
             || entry.result_recorded
             || entry.discovery.is_some()
@@ -1376,8 +1376,7 @@ impl Broker {
         original: &DispatchObservation,
     ) -> Result<ExternalResultEvidence, Error> {
         let binding = original
-            .binding
-            .as_ref()
+            .binding()
             .ok_or_else(|| err("BROKER_EXTERNAL_BINDING_MISMATCH"))?;
         let (observed, state) = self.recover_external_dispatch(j, &original.command, binding)?;
         if observed.record != original.record || state != CommandState::Known {
@@ -1417,7 +1416,7 @@ impl Broker {
             command: command.clone(),
             record: record.clone(),
             admitted_at: None,
-            binding: Some(binding.clone()),
+            binding: Some(Box::new(binding.clone())),
         };
         Ok((original, entry.state))
     }
@@ -1441,17 +1440,17 @@ impl Broker {
         };
         Ok(JournalPrefix {
             sequence,
-            fingerprint,
+            fingerprint: fingerprint.into_boxed_str(),
         })
     }
 
     fn current_prefix(&self) -> JournalPrefix {
         JournalPrefix {
             sequence: self.history.len() as u64,
-            fingerprint: self
-                .history
-                .last()
-                .map_or_else(|| "0".repeat(64), |record| record.fingerprint().to_owned()),
+            fingerprint: self.history.last().map_or_else(
+                || "0".repeat(64).into_boxed_str(),
+                |record| record.fingerprint().into(),
+            ),
         }
     }
 
@@ -1463,7 +1462,7 @@ impl Broker {
                 .and_then(|index| self.history.get(index))
                 .is_some_and(|record| prefix.matches_last_record(Some(record)))
         } else {
-            prefix.fingerprint == "0".repeat(64)
+            prefix.fingerprint() == "0".repeat(64)
         }
     }
 

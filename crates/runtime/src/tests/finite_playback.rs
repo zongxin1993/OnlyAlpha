@@ -1,9 +1,5 @@
-#[path = "../../tests/support/bar.rs"]
-pub(super) mod bar_support;
-#[path = "../../tests/support/memory_run.rs"]
-pub(super) mod fixture;
-
 use super::{CompletedCallbackBacktest, OnlyAlphaRuntime, next_open};
+use crate::trading::memory_run as fixture;
 use crate::{EventOutcome, TradingRunError};
 use serde_json::{Value, json};
 

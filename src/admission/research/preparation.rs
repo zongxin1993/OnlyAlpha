@@ -68,8 +68,14 @@ impl ResearchRequest {
         subject: &AuthenticatedSubject,
     ) -> Result<Option<OriginalPreparation>> {
         let row = match read_preparation_record(
-            tx.sql(), subject, tx.semantic_store(), &self.command, KIND,
-        ).await {
+            tx.sql(),
+            subject,
+            tx.semantic_store(),
+            &self.command,
+            KIND,
+        )
+        .await
+        {
             Ok(row) => row,
             Err(Error::Denied) => return Ok(None),
             Err(error) => return Err(error),
@@ -311,7 +317,9 @@ impl AdmissionService {
                     &request.publication,
                 )
                 .await?;
-                let needs_binding = request.find_original(tx, subject).await?
+                let needs_binding = request
+                    .find_original(tx, subject)
+                    .await?
                     .is_none_or(|row| row.outputs.is_null());
                 Ok::<_, Error>((published, needs_binding))
             })
@@ -392,8 +400,7 @@ impl AdmissionService {
                 &ready,
                 &authoring,
                 &expression,
-                &materialized,
-                window,
+                (&materialized, window),
                 &bind,
                 &study,
             )?

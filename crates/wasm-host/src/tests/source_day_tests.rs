@@ -30,9 +30,7 @@ fn query() -> wit::DailyQuery {
 }
 
 fn assert_failure(outcome: Result<SourceOutput>, code: &str) {
-    let error = outcome
-        .err()
-        .expect("a raw daily observation was published");
+    let error = outcome.expect_err("a raw daily observation was published");
     assert!(error.to_string().contains(code), "{error}");
 }
 

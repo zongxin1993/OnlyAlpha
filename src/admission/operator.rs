@@ -78,7 +78,10 @@ impl AdmissionOperator {
         subject: AuthenticatedSubject,
         writer: Arc<ControlWriter>,
     ) -> Result<Self, AdmissionError> {
-        Self::with_service(subject, Arc::new(AdmissionService::from_env_with_writer(writer)?))
+        Self::with_service(
+            subject,
+            Arc::new(AdmissionService::from_env_with_writer(writer)?),
+        )
     }
 
     pub(super) fn with_service(
@@ -122,20 +125,30 @@ impl AdmissionOperator {
                 | "seal_references"
                 | "prepare_research"
                 | "admit_research"
-                | "cancel_research" | "cancel_backtest" | "advance_backtest_preparation" | "cancel_backtest_preparation" | "admit_backtest"
+                | "cancel_research"
+                | "cancel_backtest"
+                | "advance_backtest_preparation"
+                | "cancel_backtest_preparation"
+                | "admit_backtest"
                 | "release_research"
                 | "save_private_strategy_draft"
                 | "publish_private_strategy_revision"
                 | "describe_private_strategy_callback"
                 | "build_factor"
-        ) || diagnostic::ENABLED && matches!(
-            operation,
-            "prepare_backtest" | "register_data_source" | "publish_data_source"
-                | "disable_data_source" | "import_frozen_bars" | "query_history"
-        ) {
+        ) || diagnostic::ENABLED
+            && matches!(
+                operation,
+                "prepare_backtest"
+                    | "register_data_source"
+                    | "publish_data_source"
+                    | "disable_data_source"
+                    | "import_frozen_bars"
+                    | "query_history"
+            )
+        {
             self.write_ready.map_err(admission_error)?;
-            diagnostic::business(self.settings.semantic_store(),self.subject.id())
-                .map_err(|error|admission_error(error.into()))?;
+            diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                .map_err(|error| admission_error(error.into()))?;
         }
         match operation {
             "register_data_source" | "publish_data_source" | "disable_data_source" => {
@@ -144,40 +157,100 @@ impl AdmissionOperator {
                     "publish_data_source" => "PUBLISH_INTEGRATION_REVISION",
                     _ => "SET_INTEGRATION_LIFECYCLE",
                 };
-                self.service.configure_source(&self.subject,kind,body).await.map_err(admission_error)
+                self.service
+                    .configure_source(&self.subject, kind, body)
+                    .await
+                    .map_err(admission_error)
             }
-            "observe_data_source" => self.service.observe_source_publication(&self.subject,body).await.map_err(admission_error),
-            "import_frozen_bars" => crate::market_source::import_frozen_bars(&self.subject,&self.settings,&self.service.writer,body,None)
-                .await.map_err(|error|admission_error(error.into())),
-            "query_history" => crate::market_source::query_history(&self.subject,&self.settings,&self.service.writer,body,None)
-                .await.map_err(|error|admission_error(error.into())),
+            "observe_data_source" => self
+                .service
+                .observe_source_publication(&self.subject, body)
+                .await
+                .map_err(admission_error),
+            "import_frozen_bars" => crate::market_source::import_frozen_bars(
+                &self.subject,
+                &self.settings,
+                &self.service.writer,
+                body,
+                None,
+            )
+            .await
+            .map_err(|error| admission_error(error.into())),
+            "query_history" => crate::market_source::query_history(
+                &self.subject,
+                &self.settings,
+                &self.service.writer,
+                body,
+                None,
+            )
+            .await
+            .map_err(|error| admission_error(error.into())),
             "observe_history_acquisition" => {
-                exact_fields(body,&["request","acquisition_id"]).map_err(admission_error)?;
-                let id=body["acquisition_id"].as_str().ok_or_else(||admission_error(AdmissionError::Invalid))?;
-                crate::market_source::query_history(&self.subject,&self.settings,&self.service.writer,&body["request"],Some(id))
-                    .await.map_err(|error|admission_error(error.into()))
+                exact_fields(body, &["request", "acquisition_id"]).map_err(admission_error)?;
+                let id = body["acquisition_id"]
+                    .as_str()
+                    .ok_or_else(|| admission_error(AdmissionError::Invalid))?;
+                crate::market_source::query_history(
+                    &self.subject,
+                    &self.settings,
+                    &self.service.writer,
+                    &body["request"],
+                    Some(id),
+                )
+                .await
+                .map_err(|error| admission_error(error.into()))
             }
             "observe_frozen_acquisition" => {
-                exact_fields(body,&["request","acquisition_id"]).map_err(admission_error)?;
-                let id=body["acquisition_id"].as_str().ok_or_else(||admission_error(AdmissionError::Invalid))?;
-                crate::market_source::import_frozen_bars(&self.subject,&self.settings,&self.service.writer,&body["request"],Some(id))
-                    .await.map_err(|error|admission_error(error.into()))
+                exact_fields(body, &["request", "acquisition_id"]).map_err(admission_error)?;
+                let id = body["acquisition_id"]
+                    .as_str()
+                    .ok_or_else(|| admission_error(AdmissionError::Invalid))?;
+                crate::market_source::import_frozen_bars(
+                    &self.subject,
+                    &self.settings,
+                    &self.service.writer,
+                    &body["request"],
+                    Some(id),
+                )
+                .await
+                .map_err(|error| admission_error(error.into()))
             }
             "seal_references" | "read_references" => {
                 let seal = operation == "seal_references";
-                exact_fields(body,if seal { &["source","files"] } else { &["source"] }).map_err(admission_error)?;
+                exact_fields(
+                    body,
+                    if seal {
+                        &["source", "files"]
+                    } else {
+                        &["source"]
+                    },
+                )
+                .map_err(admission_error)?;
                 Box::pin(crate::market_source::references::acquire(
-                    &self.subject,&self.settings,&self.service.writer,&body["source"],body.get("files"),
-                )).await.map_err(admission_error)
+                    &self.subject,
+                    &self.settings,
+                    &self.service.writer,
+                    &body["source"],
+                    body.get("files"),
+                ))
+                .await
+                .map_err(admission_error)
             }
             "list_recorded_revisions" => {
-                let mut observer=AuthoritySession::connect(&self.settings).await.map_err(|e|admission_error(e.into()))?;
-                observer.observe(async |tx|crate::market_source::list_recorded_revisions(tx,&self.subject,body).await)
-                    .await.map_err(admission_error)
+                let mut observer = AuthoritySession::connect(&self.settings)
+                    .await
+                    .map_err(|e| admission_error(e.into()))?;
+                observer
+                    .observe(async |tx| {
+                        crate::market_source::list_recorded_revisions(tx, &self.subject, body).await
+                    })
+                    .await
+                    .map_err(admission_error)
             }
-            "read_recorded_bars" | "validate_backtest_input" => {
-                self.market_input(operation, body).await.map_err(admission_error)
-            }
+            "read_recorded_bars" | "validate_backtest_input" => self
+                .market_input(operation, body)
+                .await
+                .map_err(admission_error),
             "issue_research_novelty" | "observe_research_novelty" => {
                 let request = ResearchRequest::from_record(body).map_err(admission_error)?;
                 self.novelty(&request, operation == "issue_research_novelty")
@@ -197,34 +270,62 @@ impl AdmissionOperator {
                 .map_err(admission_error)
             }
             "cancel_research" | "cancel_backtest" => {
-                let kind=if operation=="cancel_backtest" {RunCommandKind::Backtest} else {RunCommandKind::Research};
+                let kind = if operation == "cancel_backtest" {
+                    RunCommandKind::Backtest
+                } else {
+                    RunCommandKind::Research
+                };
                 let original = cancellation_command(body).map_err(admission_error)?;
-                self.service.with_writer(async |session| {
-                    crate::storage::attempt::request_cancel(session,&self.subject,&original,kind).await?;
-                    Ok(json!({"command_id":original.as_str(),"cancellation_recorded":true}))
-                }).await.map_err(admission_error)
+                self.service
+                    .with_writer(async |session| {
+                        crate::storage::attempt::request_cancel(
+                            session,
+                            &self.subject,
+                            &original,
+                            kind,
+                        )
+                        .await?;
+                        Ok(json!({"command_id":original.as_str(),"cancellation_recorded":true}))
+                    })
+                    .await
+                    .map_err(admission_error)
             }
             "observe_research_preparation" => {
                 exact_fields(body, &["preparation_command_id"]).map_err(admission_error)?;
-                let preparation = command(&body["preparation_command_id"]).map_err(admission_error)?;
-                self.service.observe_research_preparation(&self.subject, &preparation)
-                    .await.map_err(admission_error)
+                let preparation =
+                    command(&body["preparation_command_id"]).map_err(admission_error)?;
+                self.service
+                    .observe_research_preparation(&self.subject, &preparation)
+                    .await
+                    .map_err(admission_error)
             }
             "observe_run" => self.observe_run(body).await.map_err(admission_error),
             "describe_private_strategy_callback" => {
                 if body.get("entry_point").is_some() {
                     exact_fields(body, &["entry_point"]).map_err(admission_error)?;
-                    let entry = super::backtest::text(&body["entry_point"]).map_err(admission_error)?;
+                    let entry =
+                        super::backtest::text(&body["entry_point"]).map_err(admission_error)?;
                     super::strategy::describe_entry(entry).map_err(admission_error)
                 } else {
                     exact_fields(body, &[]).map_err(admission_error)?;
                     super::strategy::describe_callback().map_err(admission_error)
                 }
             }
-            "save_private_strategy_draft" | "publish_private_strategy_revision"
-            | "observe_private_strategy_revision" => self.service
-                .strategy_operation(&self.subject, operation, body).await.map_err(admission_error),
-            "advance_backtest_preparation" | "read_backtest_preparation" | "admit_backtest" | "cancel_backtest_preparation" => self.service.backtest_operation(&self.subject,operation,body).await.map_err(admission_error),
+            "save_private_strategy_draft"
+            | "publish_private_strategy_revision"
+            | "observe_private_strategy_revision" => self
+                .service
+                .strategy_operation(&self.subject, operation, body)
+                .await
+                .map_err(admission_error),
+            "advance_backtest_preparation"
+            | "read_backtest_preparation"
+            | "admit_backtest"
+            | "cancel_backtest_preparation" => self
+                .service
+                .backtest_operation(&self.subject, operation, body)
+                .await
+                .map_err(admission_error),
             "prepare_backtest" | "observe_backtest_preparation" => {
                 exact_fields(body, &["preparation_command_id", "input"])
                     .map_err(admission_error)?;
@@ -252,58 +353,124 @@ impl AdmissionOperator {
 
     async fn market_input(&self, operation: &str, body: &Value) -> Result<Value, AdmissionError> {
         let validate = operation == "validate_backtest_input";
-        let input=&body["input"];
-        let mut source = if validate {input["source"].clone()} else {body["source"].clone()};
+        let input = &body["input"];
+        let mut source = if validate {
+            input["source"].clone()
+        } else {
+            body["source"].clone()
+        };
         let original = if validate {
-            let original=command(&body["preparation_command_id"])?;
-            super::backtest::validate_input(input,&original)?;
+            let original = command(&body["preparation_command_id"])?;
+            super::backtest::validate_input(input, &original)?;
             if input["schema_version"] == 2 {
-                exact_fields(body,&["preparation_command_id","input","market_data_revision_fingerprint","bar_semantic","start_ns","end_ns"])?;
-                source["kind"]="RECORDED_REVISION".into();
-                for field in ["market_data_revision_fingerprint","bar_semantic","start_ns","end_ns"] {
-                    source[field]=body[field].clone();
+                exact_fields(
+                    body,
+                    &[
+                        "preparation_command_id",
+                        "input",
+                        "market_data_revision_fingerprint",
+                        "bar_semantic",
+                        "start_ns",
+                        "end_ns",
+                    ],
+                )?;
+                source["kind"] = "RECORDED_REVISION".into();
+                for field in [
+                    "market_data_revision_fingerprint",
+                    "bar_semantic",
+                    "start_ns",
+                    "end_ns",
+                ] {
+                    source[field] = body[field].clone();
                 }
             } else {
-                exact_fields(body,&["preparation_command_id","input"])?;
+                exact_fields(body, &["preparation_command_id", "input"])?;
             }
             Some(original)
         } else {
-            exact_fields(body,&["source"])?;
-            exact_fields(&source,&["kind","integration_id","integration_revision_fingerprint","expected_type_id",
-                "source_id","environment","instrument_id","market_data_revision_fingerprint","bar_semantic","start_ns","end_ns"])?;
+            exact_fields(body, &["source"])?;
+            exact_fields(
+                &source,
+                &[
+                    "kind",
+                    "integration_id",
+                    "integration_revision_fingerprint",
+                    "expected_type_id",
+                    "source_id",
+                    "environment",
+                    "instrument_id",
+                    "market_data_revision_fingerprint",
+                    "bar_semantic",
+                    "start_ns",
+                    "end_ns",
+                ],
+            )?;
             None
         };
-        let mut observer=AuthoritySession::connect(&self.settings).await?;
-        let selection = observer.observe(async |tx| {
-            if let Some(command)=&original {
-                AdmissionService::read_accepted_backtest_input(tx,&self.subject,command,input).await?;
-            }
-            crate::market_source::select_recorded_bars(tx,&self.subject,&source).await
-        }).await?;
-        let recorded=selection.read().await?;
-        observer.observe(async |tx|crate::market_source::check_backtest_source_access(tx,&self.subject,&source).await).await?;
+        let mut observer = AuthoritySession::connect(&self.settings).await?;
+        let selection = observer
+            .observe(async |tx| {
+                if let Some(command) = &original {
+                    AdmissionService::read_accepted_backtest_input(
+                        tx,
+                        &self.subject,
+                        command,
+                        input,
+                    )
+                    .await?;
+                }
+                crate::market_source::select_recorded_bars(tx, &self.subject, &source).await
+            })
+            .await?;
+        let recorded = selection.read().await?;
+        observer
+            .observe(async |tx| {
+                crate::market_source::check_backtest_source_access(tx, &self.subject, &source).await
+            })
+            .await?;
         use onlyalpha_domain::base::OnlyDomainModel;
         if !validate {
-            return Ok(json!({"source":source,"evidence":recorded.evidence,"bar_fact_ids":recorded.fact_ids,
-                "bars":recorded.bars.iter().map(OnlyDomainModel::to_record).collect::<Vec<_>>()}));
+            return Ok(
+                json!({"source":source,"evidence":recorded.evidence,"bar_fact_ids":recorded.fact_ids,
+                "bars":recorded.bars.iter().map(OnlyDomainModel::to_record).collect::<Vec<_>>()}),
+            );
         }
-        let first=recorded.bars.first().ok_or(AdmissionError::MissingEvidence)?;
-        let minutes=first.bar_type().semantic().stride_minutes().map_err(|_|AdmissionError::Invalid)?;
-        let runtime=RuntimeGenerations::open(&self.root,self.settings.semantic_store())?;
-        let (release, result)=runtime.validate_backtest_bars(
-            input["release_manifest_fingerprint"].as_str().ok_or(AdmissionError::Invalid)?,
-            source["instrument_id"].as_str().ok_or(AdmissionError::Invalid)?,
-            u16::try_from(minutes).map_err(|_|AdmissionError::Invalid)?,
+        let first = recorded
+            .bars
+            .first()
+            .ok_or(AdmissionError::MissingEvidence)?;
+        let minutes = first
+            .bar_type()
+            .semantic()
+            .stride_minutes()
+            .map_err(|_| AdmissionError::Invalid)?;
+        let runtime = RuntimeGenerations::open(&self.root, self.settings.semantic_store())?;
+        let (release, result) = runtime.validate_backtest_bars(
+            input["release_manifest_fingerprint"]
+                .as_str()
+                .ok_or(AdmissionError::Invalid)?,
+            source["instrument_id"]
+                .as_str()
+                .ok_or(AdmissionError::Invalid)?,
+            u16::try_from(minutes).map_err(|_| AdmissionError::Invalid)?,
             source["start_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
-            source["end_ns"].as_i64().ok_or(AdmissionError::Invalid)?, &recorded.bars)?;
-        observer.observe(async |tx| {
-            crate::runtime_generation::require_issued(tx,&release).await.map_err(AdmissionError::from)
-        }).await?;
-        Ok(json!({"release_manifest_fingerprint":input["release_manifest_fingerprint"],
+            source["end_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
+            &recorded.bars,
+        )?;
+        observer
+            .observe(async |tx| {
+                crate::runtime_generation::require_issued(tx, &release)
+                    .await
+                    .map_err(AdmissionError::from)
+            })
+            .await?;
+        Ok(
+            json!({"release_manifest_fingerprint":input["release_manifest_fingerprint"],
             "market_data_revision_fingerprint":source["market_data_revision_fingerprint"],
             "acquisition_id":recorded.evidence["acquisition_id"],"seal_id":recorded.evidence["catalog"]["seal"]["seal_id"],
             "segment_ids":recorded.evidence["segments"].as_array().ok_or(AdmissionError::Corrupt)?.iter().map(|s|s["segment_id"].clone()).collect::<Vec<_>>(),
-            "bar_count":recorded.bars.len(),"bar_fact_ids":recorded.fact_ids,"rule_validation":result}))
+            "bar_count":recorded.bars.len(),"bar_fact_ids":recorded.fact_ids,"rule_validation":result}),
+        )
     }
 
     async fn novelty(
@@ -320,9 +487,11 @@ impl AdmissionOperator {
                 .with_writer(async |session| {
                     if diagnostic::ENABLED {
                         let generation = request.generation()?;
-                        session.observe(async |authority| {
-                            crate::storage::attempt::check_scope(authority, generation).await
-                        }).await?;
+                        session
+                            .observe(async |authority| {
+                                crate::storage::attempt::check_scope(authority, generation).await
+                            })
+                            .await?;
                     }
                     Ok(owner.issue(session, command, &subject).await?)
                 })
@@ -418,7 +587,9 @@ fn backtest_preparation_observation_response(result: BacktestPreparationObservat
         BacktestPreparationObservation::Accepted { receipt } => {
             json!({"state":"ACCEPTED","receipt":receipt})
         }
-        BacktestPreparationObservation::NoPreparationForSubject { observed_at_unix_ms } => {
+        BacktestPreparationObservation::NoPreparationForSubject {
+            observed_at_unix_ms,
+        } => {
             json!({"state":"NO_PREPARATION_FOR_SUBJECT","observed_at_unix_ms":observed_at_unix_ms})
         }
         BacktestPreparationObservation::Unresolved => json!({"state":"UNRESOLVED"}),

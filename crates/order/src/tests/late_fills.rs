@@ -82,7 +82,7 @@ fn late_fill_across_segments_preserves_all_three_receipt_keys_after_restore() {
     resumed.restore(&bytes, &digest).unwrap();
     for manager in [&mut owner, &mut resumed] {
         let original = manager.get("cluster", ORDER).unwrap();
-        assert_eq!(manager.open("cluster"), [original.clone()]);
+        assert_eq!(manager.open("cluster"), std::slice::from_ref(&original));
         assert_eq!(original.to_record()["filled_quantity"]["value"], "3");
         assert_eq!(original.to_record()["remaining_quantity"]["value"], "7");
         assert_eq!(original.cumulative_price_quantity(), &"12".parse().unwrap());

@@ -70,7 +70,7 @@ pub struct StrategyReconciliationProof<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StrategyReconciliationRequirement<'a> {
     Analytical,
-    Formal(Option<StrategyReconciliationProof<'a>>),
+    Formal(Option<Box<StrategyReconciliationProof<'a>>>),
 }
 
 pub struct StrategyAttributionRequest<'a> {

@@ -24,7 +24,7 @@ pub(crate) fn external<T, E: fmt::Display>(v: Result<T, E>) -> Result<T, Error> 
     v.map_err(|e| Error(e.to_string()))
 }
 pub fn digest(v: &Value) -> String {
-    Sha256::digest(&onlyalpha_json::compact_bytes(v))
+    Sha256::digest(onlyalpha_json::compact_bytes(v))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -96,7 +96,7 @@ pub(crate) fn day(v: &Value) -> Result<OnlyTradingDay, Error> {
     Ok(d)
 }
 pub(crate) fn time(v: &Value) -> Result<OnlyTimestamp, Error> {
-    if onlyalpha_json::compact_len(&v) > 256 {
+    if onlyalpha_json::compact_len(v) > 256 {
         return Err(err("SETTLEMENT_TIME_BOUND"));
     }
     external(OnlyTimestamp::from_record(
@@ -398,7 +398,7 @@ pub(crate) fn measure(v: &Value, bytes: usize, depth: u8) -> Result<(usize, usiz
             _ => {}
         }
     }
-    let size = onlyalpha_json::compact_len(&v);
+    let size = onlyalpha_json::compact_len(v);
     if size > bytes {
         return Err(err("SETTLEMENT_SIZE_BOUND"));
     }

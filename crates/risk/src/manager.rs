@@ -133,7 +133,7 @@ impl Manager {
         state
     }
     pub fn apply(&mut self, input: &Value) -> Result<Outcome, Error> {
-        if onlyalpha_json::compact_len(&input) > 65536 {
+        if onlyalpha_json::compact_len(input) > 65536 {
             return Err(err("RISK_COMMAND_BOUND"));
         }
         let mut command = input.clone();

@@ -13,8 +13,8 @@ pub use planning::AdmissionPreview;
 pub use working::{
     AttributionOwnerCut, AttributionOwnerFee, AttributionOwnerLedger, AttributionOwnerPosition,
     AttributionOwnerWindow, CashAllocationBook, CashFillBefore, CashFillObservation,
-    CompletedWorkingState, MemoryAdmission, OriginalEvidence, VerifiedCashPositionFill,
-    WorkingState, WorkingStep, spot_execution_fingerprint,
+    CompletedWorkingState, MemoryAdmission, OriginalEvidence, ReplayCheck,
+    VerifiedCashPositionFill, WorkingState, WorkingStep, spot_execution_fingerprint,
 };
 mod coordinator;
 pub use coordinator::{CommitIntent, Record, Store, coordinate, pending_events, recover};

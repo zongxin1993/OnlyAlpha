@@ -34,7 +34,7 @@ const PARAMS: [&str; 9] = [
 const DEFAULTS: [usize; 9] = [10, 15, 20, 30, 10, 10, 10, 15, 9];
 
 fn bind(parameters: [Option<usize>; 9]) -> crate::Result<BoundFactorGroup> {
-    let params: _ = PARAMS
+    let params = PARAMS
         .into_iter()
         .zip(parameters)
         .filter_map(|(name, v)| Some((name.to_owned(), Integer(v? as u64))))

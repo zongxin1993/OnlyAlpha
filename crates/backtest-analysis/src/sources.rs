@@ -400,11 +400,11 @@ impl SourceMoment {
         {
             return Err(SourceIssue::Mismatch);
         }
-        let closing = closing.or_else(|| match limit {
+        let closing = closing.or(match limit {
             Some(Ordering::Equal | Ordering::Greater) if strictly_later => Some(Ordering::Greater),
             _ => None,
         });
-        let limit = limit.or_else(|| match closing {
+        let limit = limit.or(match closing {
             Some(Ordering::Equal | Ordering::Less) if strictly_later => Some(Ordering::Less),
             _ => None,
         });
@@ -699,11 +699,11 @@ impl<T> FactorDelivery<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceFacts {
     AssetReturns(Vec<AssetReturnFact>),
-    CashReturn(CashReturnFact),
+    CashReturn(Box<CashReturnFact>),
     Industry(IndustrySnapshot),
-    Benchmark(BenchmarkSnapshot),
+    Benchmark(Box<BenchmarkSnapshot>),
     Strategy(Vec<StrategyIdentityFact>),
-    FactorModel(FactorModelFact),
+    FactorModel(Box<FactorModelFact>),
     FactorExposures(FactorDelivery<FactorExposureFact>),
     FactorReturns(FactorDelivery<FactorReturnFact>),
 }

@@ -174,7 +174,7 @@ pub(super) struct Window {
 
 pub(super) enum Observation {
     Page { next: Option<Window>, gap: bool },
-    Frame { preview: Option<Bar> },
+    Frame { preview: Option<Box<Bar>> },
     Failed(wit::SourceError),
 }
 
@@ -589,7 +589,9 @@ impl SpotBars {
                             (true, [Fact::Bar(claim)]) if *claim == bar => {
                                 Ok(Observation::Frame { preview: None })
                             }
-                            (false, []) => Ok(Observation::Frame { preview: Some(bar) }),
+                            (false, []) => Ok(Observation::Frame {
+                                preview: Some(Box::new(bar)),
+                            }),
                             _ => Err(bad_fact()),
                         }
                     }
@@ -603,7 +605,7 @@ impl SpotBars {
         }
     }
 
-    pub(super) fn confirm(&mut self, observation: Observation) -> Decoded<Option<Bar>> {
+    pub(super) fn confirm(&mut self, observation: Observation) -> Decoded<Option<Box<Bar>>> {
         match observation {
             Observation::Page { next, gap } => {
                 self.window = next;

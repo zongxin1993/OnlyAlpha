@@ -187,7 +187,8 @@ fn cold_read_requires_all_ordinary_marks_in_first_visibility_order() {
     let pin = "b".repeat(64);
     let initial_ns = initial as i64;
     let terminal_ns = terminal as i64;
-    let cases: &[(&[(&str, u64)], Option<&str>)] = &[
+    type ReferenceCase<'a> = (&'a [(&'a str, u64)], Option<&'a str>);
+    let cases: &[ReferenceCase<'_>] = &[
         (&[("earlier-mark", visible), ("later-mark", visible)], None),
         (
             &[("earlier-mark", visible)],
@@ -404,7 +405,7 @@ fn short_fill_above_reserved_margin_keeps_original_observation_and_allows_cancel
         1,
         now + 3,
     );
-    broker.ingest(&[ack.clone()]).unwrap();
+    broker.ingest(std::slice::from_ref(&ack)).unwrap();
     let accept = event(
         &inputs[1],
         "ACCEPT",
@@ -428,7 +429,7 @@ fn short_fill_above_reserved_margin_keeps_original_observation_and_allows_cancel
         2,
         now + 4,
     );
-    broker.ingest(&[trade.clone()]).unwrap();
+    broker.ingest(std::slice::from_ref(&trade)).unwrap();
     let input = event(
         &inputs[1],
         "FILL",
@@ -698,7 +699,7 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
                 broker_sequence,
                 base_time + start + 2,
             );
-            broker.ingest(&[ack.clone()]).unwrap();
+            broker.ingest(std::slice::from_ref(&ack)).unwrap();
             let accepted = event(
                 &inputs[1],
                 "ACCEPT",
@@ -728,7 +729,7 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
                 broker_sequence + 1,
                 fill_at,
             );
-            broker.ingest(&[trade.clone()]).unwrap();
+            broker.ingest(std::slice::from_ref(&trade)).unwrap();
             let trade_input = event(
                 &inputs[1],
                 "FILL",
@@ -870,7 +871,7 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
                 5,
                 terminal_at,
             );
-            broker.ingest(&[terminal.clone()]).unwrap();
+            broker.ingest(std::slice::from_ref(&terminal)).unwrap();
             let terminal_input = event(
                 &inputs[1],
                 "TERMINAL",

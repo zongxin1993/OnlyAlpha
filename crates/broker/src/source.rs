@@ -141,41 +141,6 @@ pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Res
     Ok(at)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_clock_accepts_only_backtest_opening_evidence() {
-        let scope = |kind: &str| {
-            Scope::decode(&json!({"engine":"engine","runtime":"runtime","gateway":"gateway","account":"account","generation":"a".repeat(64),"runtime_kind":kind})).unwrap()
-        };
-        let instrument = json!({"schema_version":1,"symbol":{"schema_version":1,"value":"A"},"venue":{"schema_version":1,"value":"X"}});
-        let price = json!({"schema_version":1,"value":"10.00","precision":2});
-        let open = json!(["OPEN", 1, 17, instrument, price]);
-        let backtest = scope("BACKTEST");
-        assert_eq!(
-            source_input_time(&17.into(), &backtest, &open).unwrap(),
-            17.into()
-        );
-        assert!(source_input_time(&18.into(), &backtest, &open).is_err());
-        for kind in ["SIM", "LIVE"] {
-            assert!(source_input_time(&0.into(), &scope(kind), &open).is_err());
-        }
-        for (index, invalid) in [
-            (1, json!(0)),
-            (2, json!(-1)),
-            (3, Value::Null),
-            (4, json!({"schema_version":1,"value":"0.00","precision":2})),
-            (4, json!({"schema_version":1,"value":"-1.00","precision":2})),
-        ] {
-            let mut changed = open.clone();
-            changed[index] = invalid;
-            assert!(source_input_time(&0.into(), &backtest, &changed).is_err());
-        }
-    }
-}
-
 pub fn check_admission_clock(
     scope: &Scope,
     latest_clock_input: &Value,
@@ -542,5 +507,40 @@ impl SourceTimeline {
             first_observations: observations,
             observation_after_visibility: late,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_clock_accepts_only_backtest_opening_evidence() {
+        let scope = |kind: &str| {
+            Scope::decode(&json!({"engine":"engine","runtime":"runtime","gateway":"gateway","account":"account","generation":"a".repeat(64),"runtime_kind":kind})).unwrap()
+        };
+        let instrument = json!({"schema_version":1,"symbol":{"schema_version":1,"value":"A"},"venue":{"schema_version":1,"value":"X"}});
+        let price = json!({"schema_version":1,"value":"10.00","precision":2});
+        let open = json!(["OPEN", 1, 17, instrument, price]);
+        let backtest = scope("BACKTEST");
+        assert_eq!(
+            source_input_time(&17.into(), &backtest, &open).unwrap(),
+            17.into()
+        );
+        assert!(source_input_time(&18.into(), &backtest, &open).is_err());
+        for kind in ["SIM", "LIVE"] {
+            assert!(source_input_time(&0.into(), &scope(kind), &open).is_err());
+        }
+        for (index, invalid) in [
+            (1, json!(0)),
+            (2, json!(-1)),
+            (3, Value::Null),
+            (4, json!({"schema_version":1,"value":"0.00","precision":2})),
+            (4, json!({"schema_version":1,"value":"-1.00","precision":2})),
+        ] {
+            let mut changed = open.clone();
+            changed[index] = invalid;
+            assert!(source_input_time(&0.into(), &backtest, &changed).is_err());
+        }
     }
 }

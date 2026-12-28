@@ -178,7 +178,7 @@ fn same_instrument_frequencies_keep_independent_history_and_freshness() {
     );
     assert_eq!(latest.version(&slow).unwrap(), 2u32.into());
     assert_eq!(latest.version(&fast).unwrap(), 3u32.into());
-    assert_eq!(latest.updated_bar_types(), [slow.clone()]);
+    assert_eq!(latest.updated_bar_types(), std::slice::from_ref(&slow));
     assert_eq!(
         first.require_same_event_time(&slow).unwrap(),
         bar(A, 3, 3).as_ref()

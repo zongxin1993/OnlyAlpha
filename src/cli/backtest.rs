@@ -16,16 +16,15 @@ pub(super) fn run(args: Vec<OsString>) -> ExitCode {
     let mut submission_id = None;
     let mut run_id = None;
     let mut lookup_submission_id = None;
-    let pairs = args.chunks_exact(2);
-    if !pairs.remainder().is_empty() {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
         return usage_error();
     }
-    for pair in pairs {
-        let value = pair[1].as_os_str();
+    for [option, value] in pairs {
+        let value = value.as_os_str();
         if value.is_empty() || value.as_encoded_bytes().starts_with(b"-") {
             return usage_error();
         }
-        let option = pair[0].as_os_str();
         let slot = match option.to_str() {
             Some("--request") => &mut request,
             Some("--submission-id") => &mut submission_id,

@@ -39,7 +39,7 @@ struct Tranche {
 
 pub(super) enum PreparedTrade {
     Fixed(Vec<OnlyDecimal>),
-    Variable(TradeWeights),
+    Variable(Box<TradeWeights>),
 }
 
 pub(super) struct TradeWeights {
@@ -242,7 +242,7 @@ impl TradeLimits {
             .as_ref()
             .map(|limit| only_subtract(limit, &totals.turnover))
             .transpose()?;
-        Ok(PreparedTrade::Variable(weights))
+        Ok(PreparedTrade::Variable(Box::new(weights)))
     }
 
     pub(super) fn allows_single_unit(

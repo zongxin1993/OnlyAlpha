@@ -78,12 +78,12 @@ fn snapshot() -> SourceSnapshot {
                 },
             },
         },
-        facts: SourceFacts::CashReturn(CashReturnFact {
+        facts: SourceFacts::CashReturn(Box::new(CashReturnFact {
             source_ref: "rate-window-1".into(),
             value: "0".parse().unwrap(),
             known_at: moment(31),
             acquired_at: Some(moment(32)),
-        }),
+        })),
     }
 }
 
@@ -429,7 +429,7 @@ fn the_pin_commits_acquisition_and_cutoff_witnesses() {
 fn optional_benchmark_children_are_bound_and_validated_independently() {
     let mut baseline = snapshot();
     baseline.binding.kind = SourceKind::Benchmark;
-    baseline.facts = SourceFacts::Benchmark(BenchmarkSnapshot {
+    baseline.facts = SourceFacts::Benchmark(Box::new(BenchmarkSnapshot {
         benchmark_id: "official-index".into(),
         version: "constituents-v1".into(),
         total_value: "100".parse().unwrap(),
@@ -470,7 +470,7 @@ fn optional_benchmark_children_are_bound_and_validated_independently() {
                 acquired_at: Some(moment(32)),
             },
         ],
-    });
+    }));
     let selected = pin(&baseline);
     let read = |record| {
         read_source(

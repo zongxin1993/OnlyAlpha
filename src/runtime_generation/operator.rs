@@ -167,17 +167,17 @@ pub fn run_generation_operator(command: GenerationOperatorCommand<'_>) -> Result
                 let namespace = settings.semantic_store();
                 let result = match command {
                     GenerationOperatorCommand::InitializeDeployment => {
-                        initialize_deployment(&ctx, &root, namespace).await?;
+                        initialize_deployment(ctx, &root, namespace).await?;
                         Ok(json!({"semantic_store_id":namespace,"owner_profile":"ONLYALPHA_FACTOR_RESEARCH_OWNER_PROFILE_V1"}))
                     }
                     GenerationOperatorCommand::ExtendStrategyResearch => {
                         verify_deployment(&root, namespace)?;
-                        NoveltyAuthority::extend_strategy(&ctx, &root, namespace).await?;
+                        NoveltyAuthority::extend_strategy(ctx, &root, namespace).await?;
                         Ok(json!({"semantic_store_id":namespace,"owner_extension":"ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V1"}))
                     }
                     GenerationOperatorCommand::ExtendManualBacktest => {
                         verify_deployment(&root, namespace)?;
-                        extension_hold = Some(NoveltyAuthority::extend_manual(&ctx, &root, namespace).await?);
+                        extension_hold = Some(NoveltyAuthority::extend_manual(ctx, &root, namespace).await?);
                         Ok(json!({"semantic_store_id":namespace,"owner_extension":"ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V2"}))
                     }
                     GenerationOperatorCommand::Install => {

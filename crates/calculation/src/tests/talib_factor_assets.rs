@@ -5,9 +5,7 @@ use bigdecimal::BigDecimal as Decimal;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[path = "support/talib_assets.rs"]
-mod assets;
-use assets::{
+use crate::talib_assets::{
     asset, asset_request, bbands, bbands_dependencies, bbands_request, bind_bbands,
     bind_standalone, ma_dependencies,
 };

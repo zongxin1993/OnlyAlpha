@@ -134,7 +134,7 @@ where
     let id = instance
         .get_export_index(&mut *store, Some(&group), name)
         .ok_or_else(|| invalid("missing function"))?;
-    instance.get_typed_func(store, &id).map_err(init_error)
+    instance.get_typed_func(store, id).map_err(init_error)
 }
 
 struct InstalledWorld {

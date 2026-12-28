@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 #[test]
 fn linux_builder_requires_independent_closure_and_compiler_originals() {
     use manifest::{ARM64, current_elf};

@@ -42,7 +42,7 @@ schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/tr
 
 [`WorkingStep::input_fingerprint`](src/working.rs) 返回这次成功应用的不可变输入的规范摘要，供同一事件的事务标识和回报引用使用。收尾和独立复演仍按原始输入重新计算。普通内存回放在完成组件核验后释放不再需要的检查点和缓存，再独立重放账户并组装事实与成交明细。归因和仓位周期核对保留所需原件。
 
-[`WorkingState::matches_replay`](src/working.rs) 消费独立复演的工作状态，执行相同的输入、费用、结算、组件和账户收尾检查。普通现金复演逐行核对事实和成交，比较完整经济结果、权益序列及传入的账户检查点。结果不一致返回 `false`，复演失败返回原错误。此方法只供比较，不返回可发布的完成对象。Runtime 负责重建策略和模拟场所，跨进程核验必须传入原账户检查点。
+[`WorkingState::matches_replay`](src/working.rs) 消费独立复演的工作状态，执行相同的输入、费用、结算、组件和账户收尾检查。`ReplayCheck` 借用待核验的经济结果、权益序列和可选的账户检查点。普通现金复演逐行核对事实和成交，并比对这些原件。结果不一致返回 `false`，复演失败返回原错误。此方法只供比较，不返回可发布的完成对象。Runtime 负责重建策略和模拟场所，跨进程核验必须传入原账户检查点。
 
 `finish` 核对实际输入前缀、费用重放及 Account／Ledger 对账。[`finish_with_input_refs`](src/working.rs) 借用会话保留的原始输入，可同时提交券商来源末端摘要。它执行相同的顺序、事务、来源与经济核对，拒绝缺失、重排或替换的输入。配置 5 在收尾时汇集本会话的费用和结算记录，核对全量订单，用 [`Authority::restore_with_orders`](../settlement/src/authority.rs) 对照原订单重建待履约责任，并通过 [`Manager::checkpoint_fee_commands`](../account/README.md) 核对费用流水。完成对象不证明市场输入耗尽、子进程回收或正式结果已发布。
 

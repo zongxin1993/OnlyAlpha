@@ -409,12 +409,12 @@ fn other_sources(window: &Csi300Window, roster: &[OnlyInstrumentId]) -> Controll
     ControlledReader([
         snapshot(
             SourceKind::CashReturn,
-            SourceFacts::CashReturn(CashReturnFact {
+            SourceFacts::CashReturn(Box::new(CashReturnFact {
                 source_ref: "controlled-cash-zero-return-over-the-window".into(),
                 value: "0".parse().unwrap(),
                 known_at: moment(t1 + 1),
                 acquired_at: Some(moment(t1 + 2)),
-            }),
+            })),
         ),
         snapshot(
             SourceKind::Industry,

@@ -312,9 +312,11 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
             m,
             (provider, &sha),
             (verifier, &vsha),
-            conf.clone(),
-            BrokerAccess::Trading,
-            VERSION,
+            SpotBinding {
+                config: conf.clone(),
+                access: BrokerAccess::Trading,
+                credential_version: VERSION,
+            },
             budget,
             TransportQueue::new(1, 1).unwrap(),
             ResourceBudget::default(),
@@ -405,10 +407,12 @@ fn run(outcome: Outcome, provider: &[u8], verifier: &[u8]) {
         let valid = valid.clone();
         let invalid = invalid.clone();
         SpotTransport::new(
-            conf.clone(),
+            SpotBinding {
+                config: conf.clone(),
+                access: BrokerAccess::Trading,
+                credential_version: VERSION,
+            },
             &sha,
-            BrokerAccess::Trading,
-            VERSION,
             &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
             clock.clone(),
             move |cred| {
