@@ -65,7 +65,7 @@ MCP 默认使用实际回环监听器和 rmcp 客户端。用原始 POST 验证�
 
 Dependency Review 只在 PR 上检查依赖差异，覆盖运行时、开发和未分类依赖。新增依赖命中检查的阻断条件时作业失败，依赖图不可用或权限不足时不能计为通过。主线推送、定时和手动运行没有 PR 差异，该作业按设计跳过。
 
-GitHub 的依赖图和 Dependabot 告警需要在仓库设置中启用。[定期版本更新](../.github/dependabot.yml)每周检查 Cargo 工作区和 GitHub Actions，常规更新分别最多保留两个和一个待处理 PR。安全更新单独管理。审查更新时保留 Actions 的完整提交 SHA，按[依赖门禁](rust-kernel-development.md#安全补丁与依赖门禁)核对清单、锁文件、许可和受影响工件。报告安全问题请参阅[安全策略](../SECURITY.md)。
+GitHub 的依赖图和 Dependabot 告警需要在仓库设置中启用。[定期版本更新](../.github/dependabot.yml)每周检查 Cargo 工作区和 GitHub Actions，常规更新分别最多保留两个和一个待处理 PR。为降低刚发布版本带来的风险，常规更新只考虑发布已满 7 天的版本。安全更新不受该冷却期限制。审查更新时保留 Actions 的完整提交 SHA，按[依赖门禁](rust-kernel-development.md#安全补丁与依赖门禁)核对清单、锁文件、许可和受影响工件。报告安全问题请参阅[安全策略](../SECURITY.md)。
 
 ### 第三方工具的证据范围
 
