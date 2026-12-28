@@ -11,10 +11,12 @@
 
 不依赖 Runtime、数据库、网络或具体服务商，不拥有运行权限或外部交易事实。市场规则在这里表达通用值，具体政策由插件提供。
 
-直接依赖 [onlyalpha-json](../json/README.md)。复用严格读取、规范记录编码和字节计量。
+直接依赖 [onlyalpha-json](../json/README.md)。复用严格读取、规范记录编码和字节计量。分页正文使用 `flate2` 的纯 Rust 后端和 `base64`，摘要始终基于未压缩原文。
 完整依赖、特性及编译配置见 [Cargo.toml](Cargo.toml)。调用方只能通过公开接口集成，不直接访问私有模块或修改所属状态。
 
 ## 公开接口
+
+[`EconomicPages`](src/execution_history/pages.rs) 按输入顺序封装 128 行一页的规范记录。`economic_page_rows` 要求调用方给出预期总行数并消费到末行，逐页核对起点、行数、编码和原文摘要。`page_reference` 从已验证的行重建引用。[`decode_page_body`](src/execution_history/codec.rs) 按调用方给定的单页上限解码，长度不符、流不完整或附带尾随数据均报错。
 
 [交易日历](src/calendar.rs)用市场的 [IANA 时区](src/resources/tzdata/README.md)、交易时段锚点、交易日偏移和有效日历确定交易日。跨午夜时段的交易日不能直接取 UTC 日期或本地自然日。日线按所属市场的交易时段划分，不默认在 UTC 零点切分。
 
@@ -26,11 +28,13 @@
 
 [`TradeRelationMatch::verify`](src/execution_history.rs) 核对两份字符串键和完整 JSON 成交关系。只在两边仍为上次逐项匹配的同一对不可变页时复用比较结果。页边界不一致时按键序完整比较，缺项、多项或值不同均返回 `false`。此对象只随候选保留，不能作为恢复凭据。
 
-[`execution_history::ExecutionHistory`](src/execution_history.rs) 保存有限执行中单个组件经核验的有序记录。`new` 绑定所属组件及含作用域的原配置，`try_push` 先检查序号、版本、编码和累计字节。`get` 与 `iter` 查回原件，`segments` 导出按原顺序连接的段供所有者重放核对。第 1 版在 64 条或 1 MiB 原件处切段，超出段目标的合法单件独占一段。`record_digest` 按原紧凑编码增量计算摘要，`checkpoint_limits` 只接收实际已持有的原件长度。封存段只读共享，切段不释放业务责任。`HistoryError` 区分顺序或计量溢出、记录错误和分配失败。组件仍负责核对单件、外部因果、最终封套及恢复时的累计解码预算。
+[`execution_history::ExecutionHistory`](src/execution_history.rs) 保存有限执行中单个组件经核验的有序记录。`new` 绑定所属组件及含作用域的原配置，`try_push` 先检查序号、版本、编码和累计字节。`get` 与 `iter` 查回原件，`segments` 导出按原顺序连接的段供所有者重放核对。第 1 版在 64 条或 1 MiB 原件处切段，超出段目标的合法单件独占一段。`record_digest` 按原紧凑编码增量计算摘要，`digest_hex` 将已有摘要的每个字节展开成两位小写十六进制并保留前导零，`checkpoint_limits` 只接收实际已持有的原件长度。封存段只读共享，切段不释放业务责任。`HistoryError` 区分顺序或计量溢出、记录错误和分配失败。组件仍负责核对单件、外部因果、最终封套及恢复时的累计解码预算。
 
 `OnlyStaticLimitRules::read_compiled_policy` 从同一市场编译正文提取限价规则、经济参数、编译时点和 UTC 日历属性。正文采用紧凑 UTF-8、包含整数 `compiled_policy_version: 2`，并通过原字节 SHA-256 校验。共用入口限制正文为 1 MiB，规则编译者可复用 `market_rules` 的版本和编解码预算常量。`normalize_economics` 对实际配置的同一投影做规范化比较。投影覆盖标的、产品身份、合约类型、账户模式、结算币、乘数、完整保证金曲线和 Funding schedule，保留原 schedule 语义版本。
 
 [`market_rules::OnlyStaticLimitRules`](src/market_rules.rs) 从市场编译生产者的原正文及原策略指纹推导完整静态约束，保留公共与账户覆盖交集、编译时点和完整内容身份，针对实际价格、数量与经济时点验证。[`market_source::OnlyMarketSourceCut`](src/market_source.rs) 读取运行配置绑定摘要的冻结原始切片，校验有界原文、规范事实和唯一身份。`read_record` 由已经持有记录的调用方使用，仍须提供实际来源绑定的摘要。`contains_same_row` 核对两条不同事实的完整内容及其在冻结切片中的原行归属。编译规则的 `read_compiled_policy` 从同一份原始正文提取限价规则、经济条款和日历属性。
+
+[`OnlyMarketSourceCut::read_replay_record`](src/market_source.rs) 接收已解码的回测来源数组和独立固定的全量摘要。每 1,440 行检查 32 MiB 字节预算，按整份规范编码核对原始摘要，跨页核对事实身份和资金费配对。原始字节和单件读者继续使用 `read` 与 `read_record`。
 
 [`funding::FundingTiming`](src/funding.rs) 表达受控回放的名义结算槽、精确毫秒、仓位截点、原始纳秒观察时刻和规则版本。切片核对同一原行中的 MARK、费率及向未来投影的微秒时刻。`nominal_funding_slot` 核对冻结日程及版本，`FundingCutoff` 用完整原成交摘要判定截点同毫秒的先后。正式历史使用仍需要相应的交易所证据。
 

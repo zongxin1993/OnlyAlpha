@@ -323,10 +323,22 @@ pub(super) fn statistics(result: &Value, bars: usize) -> Result<Value> {
         let (whole, fraction) = plain.split_once('.').unwrap_or((&plain, ""));
         Ok(format!("{whole}.{fraction:0<8}"))
     };
+    let timeline = &result["account_equity_timeline"];
+    let initial = if result["runtime_performance"]["schema_version"] == 2 {
+        let count = bars.checked_add(1).ok_or(Error::Integrity)?;
+        let genesis = onlyalpha_domain::execution_history::economic_page_rows(timeline, count)
+            .map_err(|_| Error::Integrity)?
+            .next()
+            .ok_or(Error::MissingEvidence)?
+            .map_err(|_| Error::Integrity)?;
+        amount(&genesis["snapshot"]["cash"])?
+    } else {
+        amount(&timeline[0]["snapshot"]["cash"])?
+    };
     Ok(json!({
         "bar_count":bars.to_string(),"currency":currency,
         "trade_count":result["execution"]["trade_count"].as_u64().ok_or(Error::Integrity)?.to_string(),
-        "initial_cash":amount(&result["account_equity_timeline"][0]["snapshot"]["cash"])?,
+        "initial_cash":initial,
         "final_cash":amount(&result["final_account"]["cash"])?,
         "initial_equity":amount(&account["initial_equity"])?,
         "final_equity":amount(&account["final_equity"])?,

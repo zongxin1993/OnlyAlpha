@@ -1,7 +1,8 @@
 //! 独立模拟时钟下实际执行两次限价成交。探针只能声明所测的能力，不能作为作业数据。
+use super::super::native::MarketProbe;
 use super::{
     DAY, Error, MINUTE, MinuteRules, Profile, Result, Value, calculation, digest, hash, json,
-    market, require_digest, spot, text,
+    market, require_digest, text,
 };
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -180,7 +181,7 @@ fn input(profile: Profile, image_sha: &str) -> Result<Value> {
     )
 }
 
-fn expected(profile: Profile) -> Value {
+fn expected(profile: Profile, component: MarketProbe<'_>) -> Value {
     let spot = profile == Profile::Spot;
     json!({
         "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1"},
@@ -190,12 +191,12 @@ fn expected(profile: Profile) -> Value {
         "funding":if spot {"NOT_APPLICABLE"}else{FUNDING},
         "final_cash":if spot {"1000.02000000"}else{"999.88698960"},
         "altered_body_rejected":true,"altered_binding_rejected":true,
-        "artifact_size":spot::PROBE_SIZE,"artifact_sha256":spot::PROBE_SHA256,
+        "artifact_size":component.size,"artifact_sha256":component.sha256,
     })
 }
 
 fn check_result(profile: Profile, payload: &Value) -> Result<()> {
-    let expected = expected(profile);
+    let expected = expected(profile, MarketProbe::CURRENT);
     let report = &payload["economic_result"];
     let account = &report["final_account"];
     let facts = &payload["execution_facts"];
@@ -282,7 +283,7 @@ pub(in crate::runtime_generation) fn run(profile: Profile, image_sha: &str) -> R
 
 pub(super) fn evidence(rules: &MinuteRules, image_sha: &str) -> Result<Value> {
     let profile = rules.profile;
-    let mut proof = expected(profile);
+    let mut proof = expected(profile, MarketProbe::CURRENT);
     proof["content_sha256"] = json!(execute(profile, image_sha)?);
     proof["execution_market_sha256"] = json!(digest(&rules.market)?);
     proof["model_sha256"] = json!(digest(&rules.model)?);
@@ -290,8 +291,16 @@ pub(super) fn evidence(rules: &MinuteRules, image_sha: &str) -> Result<Value> {
     Ok(proof)
 }
 
-pub(in crate::runtime_generation) fn verify(profile: Profile, evidence: &Value) -> Result<()> {
-    let mut proof = expected(profile);
+pub(super) fn verify(profile: Profile, evidence: &Value) -> Result<()> {
+    verify_bound(profile, evidence, MarketProbe::CURRENT)
+}
+
+pub(in crate::runtime_generation) fn verify_bound(
+    profile: Profile,
+    evidence: &Value,
+    component: MarketProbe<'_>,
+) -> Result<()> {
+    let mut proof = expected(profile, component);
     for key in [
         "content_sha256",
         "execution_market_sha256",
@@ -325,6 +334,7 @@ mod tests {
                 )
             });
             assert_eq!(execute(profile, image).unwrap(), digest(&result).unwrap());
+            assert_eq!(calculation::test_probe_segments(&data, 1).unwrap(), result);
             let mut input = data;
             input["definition"] = result["causal_evidence"]["definition"].clone();
             let rows = result["causal_evidence"]["observations"]

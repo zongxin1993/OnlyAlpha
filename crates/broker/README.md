@@ -16,11 +16,15 @@
 
 ## 公开接口
 
+[`FundingSourceTrace::read_minute`](src/source_recovery.rs) 按步骤读取冻结的分钟回测轨迹，向调用方索取对应行情原件。先校验完整轨迹摘要和券商绑定，再核对每条记录、来源顺序和时间。缺失或错位的原件不能用于恢复。
+
 [`SourceHistory`](src/source.rs) 按绑定代际逐步校验模拟来源的原 CLOCK、闭合 BAR、命令和发布记录。BACKTEST 还可记录 OPEN，绑定原行情序号、非负开盘纳秒、规范标的和正开盘价，经济钟允许与上一根收盘相等。每个子事实的出生时刻须等于该步经济钟。Funding 的最早闭合引用取第一步满足 `B < clock <= input.time` 的原记录，且该步及因果前缀实际已可见（BAR 同时核对 ts_init）。原观察与成交的 Ready 应用须在 Funding 的处理时刻可用。来源保留原时刻不晚于 B 的成交身份与完整原文摘要。`TradingPort::check_dispatch` 在记入 DISPATCHED 前检查原 Ready 准入时刻。
 
 [`SourceTimeline::funding_history_at`](src/source.rs) 可用已绑定的受控毫秒截点读取原成交前缀。经济钟须闭合整个毫秒，同毫秒的声明须覆盖该桶的全部原成交摘要，截点前的声明须符合原步与步内的出生顺序。返回参与结算的原成交身份及摘要，Runtime 继续核对实际观察及应用。
 
 [`FundingSourceTrace::read`](src/source_recovery.rs) 接收外部固定的原轨迹字节摘要、场所绑定和原闭合 Bar，逐步校验后重建同一来源索引。`economic_market_window` 返回首柱开盘至末柱闭合的经济区间，`has_market_opening` 检查指定纳秒是否为轨迹中原柱的开盘时点。结果读侧从该对象复算结算截点的完整成员、首次可见时点与原成交证明，并通过 `completed_venue_facts` 读取原受理、成交、取消、拒绝及到期事实的身份、正文和首次发布时间。发布早于原定可见时点或缺少原发布证据时拒绝。
+
+[原始轨迹](src/source_recovery.rs)按原版本字段次序逐步写入。现金现货和线性永续的 BACKTEST 来源超过 128 MiB 时，先核对整件摘要及原场所绑定，再借用原始数组逐步解码。单步继续受原字节预算约束。缺项、非规范编码、顺序或摘要不符都会拒绝复演。
 
 有限永续回放在同一原轨迹中保存 [`FiniteApplicationOrder`](src/source_recovery.rs)。它以冻结配置和输入摘要绑定原 Run，记录应用输入的身份、正文摘要和当时的 Broker 来源序步。Broker 校验轨迹与锚点格式，提供原 CLOCK、BAR、命令和首次发布的序步供 Execution 核对。原回报发布后可能继续等待对账，发布序步本身无法证明实际经济应用顺序。
 

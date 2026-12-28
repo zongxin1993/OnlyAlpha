@@ -27,6 +27,33 @@ fn parse(raw: &str) -> Value {
     parse_record(raw.as_bytes(), raw.len()).unwrap()
 }
 
+// 整日验收按独立的 1,440 个时槽重建原始行，生产端和读取端均不能跳页。
+pub(super) fn unpack_day(pages: &Value) -> Vec<Value> {
+    unpack(pages, 1440)
+}
+
+fn unpack(pages: &Value, expected: usize) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for page in pages.as_array().unwrap() {
+        assert_eq!(page.as_object().unwrap().len(), 4);
+        assert_eq!(page["first"], rows.len());
+        let bytes =
+            onlyalpha_domain::execution_history::decode_page_body(&page["body"], 9 << 20).unwrap();
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(page["sha256"], sha256(raw.as_bytes()));
+        let decoded = parse(raw);
+        assert!(onlyalpha_json::compact_matches(&decoded, raw.as_bytes()));
+        let Value::Array(batch) = decoded else {
+            panic!("expected minute array")
+        };
+        assert_eq!(page["count"], batch.len());
+        assert_eq!(batch.len(), (expected - rows.len()).min(128));
+        rows.extend(batch);
+    }
+    assert_eq!(rows.len(), expected);
+    rows
+}
+
 fn number(text: &str) -> BigDecimal {
     text.parse().unwrap()
 }
@@ -91,7 +118,8 @@ fn decisions(rows: &[Value], perpetual: bool) -> [u8; 32] {
 fn execution(
     inputs: &[Value],
     trades: &Value,
-    body: &Value,
+    bars: &[Value],
+    rows: &[Value],
     stats: &Value,
     perpetual: bool,
 ) -> [u8; 32] {
@@ -124,14 +152,13 @@ fn execution(
             ],
         );
     }
-    let rows = &body["evidence"]["observations"];
     let mut admits = inputs.iter().filter(|e| e["op"] == "ADMIT");
     let mut fills = inputs.iter().filter(|e| e["op"] == "FILL");
     assert_eq!(trades.as_array().unwrap().len(), 2);
     for (i, minute, side, price) in [(0, 955, "BUY", "61050.00"), (1, 965, "SELL", "61060.00")] {
         let row = &rows[minute - 1];
         // 第 minute 个闭合回调发单，下一根柱才有成交资格。
-        let bar = &body["input"]["bars"][minute];
+        let bar = &bars[minute];
         if side == "BUY" {
             assert!(number(string(&bar["low"]["value"])) <= number(price));
         } else {
@@ -170,7 +197,18 @@ fn execution(
             assert_eq!(request["request_id"]["value"], intent["reason"]);
         }
         let event = fills.next().unwrap();
-        assert_eq!(trades[i]["input"], *event);
+        if perpetual {
+            assert_eq!(trades[i]["input"], *event);
+        } else {
+            let index = trades[i]["sequence"].as_u64().unwrap() as usize - 1;
+            assert_eq!(&inputs[index], event);
+            let hash = sha256(&onlyalpha_json::compact_bytes(event));
+            assert_eq!(
+                trades[i]["input"],
+                json!({"page":index/128,"row":index,"sha256":hash})
+            );
+            assert_eq!(trades[i]["transaction"], format!("ETX-{hash}"));
+        }
         let order = string(&admission["payload"]["order"]);
         assert_eq!(event["payload"]["order"], order);
         let broker = if perpetual {
@@ -434,7 +472,13 @@ pub(super) fn check(publication: &Published, record: &Value, stats: &Value) -> E
     let perpetual = stats["market"] == "BINANCE_USDM";
     let input = &record["body"]["input"];
     let proof = &record["body"]["evidence"];
-    let observations = proof["observations"].as_array().unwrap();
+    assert_eq!(record["body"]["contract"], "ONLYALPHA_MINUTE_CAUSAL_V2");
+    let observations = &unpack_day(&proof["observations"]);
+    let bars = Value::Array(unpack_day(&input["bars"]));
+    assert_eq!(
+        input["minute"]["dataset"]["bars_fingerprint"],
+        sha256(&onlyalpha_json::compact_bytes(&bars))
+    );
     assert_eq!(input["runtime_work_id"], stats["run_id"]);
     assert_eq!(proof["configuration"]["runtime"], stats["run_id"]);
     assert_eq!(input["definition"], proof["definition"]);
@@ -469,7 +513,17 @@ pub(super) fn check(publication: &Published, record: &Value, stats: &Value) -> E
     // 独立读者已复核原件。按需解析成员子项，避免再复制 Broker 轨迹、检查点和全部账本。
     let facts = record_fields(publication.member("execution_facts").unwrap(), 6).unwrap();
     let result = record_fields(publication.member("economic_result").unwrap(), 32).unwrap();
-    let events = parse(facts["inputs"]);
+    let mut events = parse(facts["inputs"]);
+    let mut timeline = parse(result["account_equity_timeline"]);
+    if !perpetual {
+        let execution = parse(result["execution"]);
+        let expected = execution["transaction_count"].as_u64().unwrap() as usize;
+        for (record, count) in [(&mut events, expected), (&mut timeline, 1441)] {
+            assert_eq!(record["schema_version"], 2);
+            assert_eq!(record["count"], count);
+            *record = Value::Array(unpack(&record["pages"], count));
+        }
+    }
     let inputs = events.as_array().unwrap();
     let flows = parse(facts["funding"]);
     let curve = publication.member("close_curve").unwrap();
@@ -508,7 +562,8 @@ pub(super) fn check(publication: &Published, record: &Value, stats: &Value) -> E
     let events_digest = execution(
         inputs,
         &parse(result["trades"]),
-        &record["body"],
+        bars.as_array().unwrap(),
+        observations,
         stats,
         perpetual,
     );
@@ -517,13 +572,7 @@ pub(super) fn check(publication: &Published, record: &Value, stats: &Value) -> E
         frozen,
         decisions: decisions(observations, perpetual),
         execution: events_digest,
-        accounts: accounts(
-            &mut parse(result["account_equity_timeline"]),
-            &parsed_curve,
-            observations,
-            stats,
-            perpetual,
-        ),
+        accounts: accounts(&mut timeline, &parsed_curve, observations, stats, perpetual),
         curve: sha256(curve.as_bytes()),
     }
 }

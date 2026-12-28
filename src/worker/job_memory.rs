@@ -1,6 +1,6 @@
 //! 额度随待认领输入、监督任务和结果交接，不能用于认领或派发。
 
-use super::{pipe, spot};
+use super::pipe;
 use crate::{
     admission::{CommandId, RunCommandKind},
     market_source::{MAX_CATALOG_BYTES, MAX_PHYSICAL_BYTES},
@@ -25,7 +25,7 @@ fn budget(kind: RunCommandKind) -> MemoryBudget {
         RunCommandKind::Backtest => {
             let parts = pipe::PARTS.iter().map(|(_, limit)| *limit).sum::<usize>();
             (
-                spot::MAX_ROWS,
+                super::minute::MAX_ROWS,
                 parts,
                 parts,
                 pipe::DOCUMENT + pipe::SPOT_HEADER,
@@ -58,16 +58,22 @@ fn transfer(frame: usize) -> usize {
 }
 
 pub(super) fn manager() -> MemoryManager {
-    let largest = budget(RunCommandKind::Research)
-        .allocation_bytes
-        .max(budget(RunCommandKind::Backtest).allocation_bytes);
-    MemoryManager::new(super::SLOTS * largest).expect("固定的双槽逻辑预算")
+    MemoryManager::new(crate::memory::logical_limit()).expect("宿主额度非零")
+}
+
+pub(crate) fn history_memory() -> Result<MemoryReservation, crate::admission::AdmissionError> {
+    static READERS: std::sync::LazyLock<MemoryManager> = std::sync::LazyLock::new(manager);
+    READERS
+        .try_reserve(MemoryCharge::workspace(
+            MAX_PHYSICAL_BYTES + MAX_CATALOG_BYTES,
+        ))
+        .map_err(|_| crate::admission::AdmissionError::InputBudgetExceeded)
 }
 
 pub(super) struct JobMemory {
     run: CommandId,
     kind: RunCommandKind,
-    reservation: MemoryReservation,
+    pub(super) reservation: MemoryReservation,
 }
 
 impl JobMemory {
@@ -76,6 +82,7 @@ impl JobMemory {
         run: &CommandId,
         kind: RunCommandKind,
     ) -> Result<Self, MemoryError> {
+        crate::memory::configured_bytes()?;
         let reservation =
             pool.try_reserve(MemoryCharge::workspace(budget(kind).allocation_bytes))?;
         Ok(Self {
@@ -93,6 +100,7 @@ impl JobMemory {
         frozen_bytes: usize,
     ) -> Result<(), MemoryError> {
         let invalid = MemoryError::JobBudgetExceeded;
+        let minute = self.kind == RunCommandKind::Backtest && super::minute::selected(input);
         let (key, document, originals, frame, candidate) = match (self.kind, objects) {
             (RunCommandKind::Research, None) => {
                 onlyalpha_json::validate_record(input).map_err(|_| invalid)?;
@@ -101,7 +109,11 @@ impl JobMemory {
                 ("rows", size, 0, pipe::INPUT, 3 * pipe::RESEARCH_OUTPUT)
             }
             (RunCommandKind::Backtest, Some(parts)) => {
-                let size = onlyalpha_json::measure(input, pipe::DOCUMENT).map_err(|_| invalid)?;
+                let size = if minute {
+                    onlyalpha_json::compact_len(input)
+                } else {
+                    onlyalpha_json::measure(input, pipe::DOCUMENT).map_err(|_| invalid)?
+                };
                 let mut originals = 0usize;
                 for (part, (_, limit)) in parts.iter().zip(pipe::PARTS) {
                     if part.is_empty() || part.len() > limit {
@@ -115,22 +127,35 @@ impl JobMemory {
                     "bars",
                     size,
                     originals,
-                    size + pipe::SPOT_HEADER,
+                    size.min(pipe::DOCUMENT) + pipe::SPOT_HEADER,
                     pipe::SPOT_CHUNK,
                 )
             }
             _ => return Err(invalid),
         };
-        let rows = input[key].as_array().ok_or(invalid)?.len();
+        let rows = if minute {
+            super::minute::bar_count(input).ok_or(invalid)?
+        } else {
+            input[key].as_array().ok_or(invalid)?.len()
+        };
         // 每个分量已按固定协议上界检查，父端保留输入用于独立复算。
         let charge = MemoryCharge {
-            workspace: (2 * (document + originals))
-                .checked_add(frozen_bytes)
+            workspace: document
+                .checked_add(originals)
+                .and_then(|v| v.checked_mul(2))
+                .and_then(|v| v.checked_add(frozen_bytes))
                 .ok_or(MemoryError::Overflow)?,
             transfer: transfer(frame),
             candidate,
         };
-        budget(self.kind).check_input(rows, charge)?;
+        let mut bound = budget(self.kind);
+        if minute {
+            // 固定帧与行的有效域仍由传输契约核对，按实际正文共享宿主额度。
+            let capacity = self.reservation.capacity();
+            bound.retained_bytes = capacity;
+            bound.allocation_bytes = capacity;
+        }
+        bound.check_input(rows, charge)?;
         self.reservation.resize(charge)
     }
 
@@ -248,7 +273,7 @@ mod tests {
 
     #[test]
     fn candidate_and_supervision_hold_one_charge_until_both_release() {
-        let pool = manager();
+        let pool = MemoryManager::new(crate::memory::DEFAULT_BYTES).unwrap();
         let kind = RunCommandKind::Backtest;
         let mut job = JobMemory::prepare(&pool, &run(), kind).unwrap();
         let parts = std::array::from_fn(|_| vec![1, 2, 3]);
@@ -275,6 +300,15 @@ mod tests {
         drop(supervisor);
         assert_eq!(pool.usage(), held);
         // 进程与复核均已结束，输入不再占用额度。仍持有全部候选和写库工作区。
+        #[cfg(target_pointer_width = "64")]
+        {
+            let actual = 1_682_173_136;
+            candidate
+                .publication(actual, pipe::SPOT_CHUNK, actual + (384 << 20))
+                .unwrap();
+            candidate.publication(actual, 4 << 20, 2 << 20).unwrap();
+            assert_eq!(pool.usage().reserved.candidate, actual);
+        }
         candidate.publication(103, 97, 17).unwrap();
         assert_eq!(
             pool.usage().reserved,

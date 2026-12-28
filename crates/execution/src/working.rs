@@ -1,5 +1,8 @@
 //! Exclusive, unpublished economic work. It has no Store or dispatch receipt.
 use crate::{Components, Error, model::*};
+use onlyalpha_domain::execution_history::{
+    ECONOMIC_PAGE_ROWS, page_reference, record_array_digest,
+};
 use onlyalpha_domain::{base::OnlyDomainModel, numeric::OnlyDecimal, time::OnlyTimestamp};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -7,6 +10,15 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
 };
+
+/// 分钟因果原件 V2 的规范页宽。与执行切段位置无关。
+pub const MINUTE_EVIDENCE_PAGE_ROWS: usize = 128;
+
+/// 行号从冻结窗口首行起算，按独立解出的规范行情核对摘要。
+pub fn minute_bar_reference(row: usize, bar: &onlyalpha_domain::market::OnlyBar) -> Value {
+    json!({"schema_version":2,"page":row/MINUTE_EVIDENCE_PAGE_ROWS,"row":row,
+        "bar_sha256":onlyalpha_domain::execution_history::record_digest(&bar.to_record())})
+}
 
 const PERPETUAL_RECONCILING: &str = "EXECUTION_PERPETUAL_RECONCILING";
 
@@ -58,6 +70,10 @@ pub struct WorkingStep {
     payload_fingerprint: String,
 }
 impl WorkingStep {
+    /// 取回已成功应用的原始输入。仍有其他持有者时才复制。
+    pub fn into_input(self) -> Value {
+        Arc::unwrap_or_clone(self.input)
+    }
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
@@ -81,6 +97,7 @@ pub struct WorkingState {
     admissions: BTreeMap<String, Arc<MemoryAdmission>>,
     admission_orders: BTreeMap<String, String>,
     owners: Components,
+    valuation_snapshot: Option<Value>,
     position_order_book: OnceLock<Result<Value, Error>>,
     current_book: OnceLock<Result<Value, Error>>,
     healthy: bool,
@@ -161,6 +178,15 @@ impl ReplayCheck<'_> {
     }
 }
 impl CompletedWorkingState {
+    /// 消费已复核的完成态，移交经济结果、账户检查点和完整权益序列。
+    pub fn into_result_parts(self) -> (Value, Value, Vec<Value>) {
+        drop(self.state);
+        (
+            self.result,
+            Arc::unwrap_or_clone(self.account_checkpoint),
+            self.equity_points,
+        )
+    }
     pub fn state(&self) -> &Value {
         &self.state
     }
@@ -245,6 +271,7 @@ impl WorkingState {
             admissions: BTreeMap::new(),
             admission_orders: BTreeMap::new(),
             owners,
+            valuation_snapshot: None,
             position_order_book: OnceLock::new(),
             current_book: OnceLock::new(),
             healthy: true,
@@ -300,7 +327,15 @@ impl WorkingState {
             || input["op"] != "SPOT_VALUATION"
             || !bar.is_closed()
             || OnlyTimestamp::from_datetime(*bar.ts_init()) != at
-            || p["market_input"]["bar"] != bar.to_record()
+            || if self.owners.config.get("minute_input_pin").is_some() {
+                let reference = &p["market_input"];
+                reference["row"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .is_none_or(|n| *reference != minute_bar_reference(n, bar))
+            } else {
+                p["market_input"]["bar"] != bar.to_record()
+            }
         {
             return Err(err("EXECUTION_SPOT_VALUATION_SOURCE"));
         }
@@ -601,7 +636,13 @@ impl WorkingState {
         let perpetual_funding =
             self.owners.config["schema_version"] == 3 && input["op"] == "FUNDING";
         let finite = self.owners.next_open_model.is_some();
-        let applied = if spot || perpetual_observation || perpetual_funding || finite {
+        let mut snapshot = None;
+        let applied = if spot && input["op"] == "SPOT_VALUATION" {
+            // 单条估值只调用 Account 的原子提交。多所有者的成交等仍先在副本上全部成功。
+            self.owners
+                .spot_valuation(input, &origin)
+                .map(|value| snapshot = value)
+        } else if spot || perpetual_observation || perpetual_funding || finite {
             // An observed venue event can conflict with the current economic proof after
             // several owners have computed entries. Install those entries only together.
             let mut candidate = if finite {
@@ -665,7 +706,14 @@ impl WorkingState {
         meta["last_runtime_sequence"] = json!(n);
         meta["transactions"][sequence.to_string()] = json!(format!("ETX-{fingerprint}"));
         self.owners.invalidate_payloads();
-        self.position_order_book.take();
+        // 估值没有写入持仓、委托及其身份关系，只需同步本拍的实际账户版本。
+        // 其他任何已提交事件均丢弃旧视图。拒绝和未决事件不能安装新快照。
+        if let (Some(account), Some(Ok(book))) = (&snapshot, self.position_order_book.get_mut()) {
+            book["economic_version"] = account["economic_version"].clone();
+        } else {
+            self.position_order_book.take();
+        }
+        self.valuation_snapshot = snapshot;
         self.current_book.take();
         self.healthy = true;
         let input = Arc::new(input.clone());
@@ -708,7 +756,10 @@ impl WorkingState {
     }
     pub fn account_snapshot(&self) -> Result<Value, Error> {
         self.ready()?;
-        Ok(self.owners.account.snapshot())
+        Ok(self
+            .valuation_snapshot
+            .clone()
+            .unwrap_or_else(|| self.owners.account.snapshot()))
     }
     pub fn position_order_view(&self) -> Result<Value, Error> {
         self.position_order_book().cloned()
@@ -885,13 +936,17 @@ impl WorkingState {
         initial_ns: i64,
         final_ns: i64,
         check: ReplayCheck<'_>,
+        broker_head: Option<&str>,
     ) -> Result<bool, Error> {
         match self.finish_economic(
             inputs,
             binding,
             initial_ns,
             final_ns,
-            FinishEvidence::default(),
+            FinishEvidence {
+                broker_head,
+                ..FinishEvidence::default()
+            },
             Some(check),
         )? {
             FinishOutput::Compared(matches) => Ok(matches),
@@ -946,19 +1001,7 @@ impl WorkingState {
             if cuts.is_some() || observations.is_some() {
                 return Err(err("EXECUTION_SPOT_ATTRIBUTION_UNAVAILABLE"));
             }
-            let finished = self.finish_spot(inputs, binding, initial_ns, final_ns, broker_head)?;
-            return Ok(if let Some(check) = check {
-                let completed = finished.completed;
-                FinishOutput::Compared(
-                    completed.result() == check.result
-                        && completed.equity_points() == check.points
-                        && check
-                            .checkpoint
-                            .is_none_or(|c| c == completed.account_checkpoint()),
-                )
-            } else {
-                FinishOutput::Complete(Box::new(finished))
-            });
+            return self.finish_spot(inputs, binding, initial_ns, final_ns, broker_head, check);
         }
         if self.owners.next_open_model.is_some() && (cuts.is_some() || observations.is_some()) {
             return Err(err("EXECUTION_NEXT_OPEN_ATTRIBUTION_UNSUPPORTED"));
@@ -1200,23 +1243,35 @@ impl WorkingState {
         initial_ns: i64,
         final_ns: i64,
         broker_head: Option<&str>,
-    ) -> Result<FinishedWorkingReplay, Error> {
-        let mut facts = Vec::with_capacity(inputs.len());
+        check: Option<ReplayCheck<'_>>,
+    ) -> Result<FinishOutput, Error> {
+        let minute = self.owners.config.get("minute_input_pin").is_some();
+        let mut facts = Vec::with_capacity(if minute { 0 } else { inputs.len() });
+        let mut hashes = Vec::with_capacity(inputs.len());
         let mut trades = Vec::new();
         for (index, &input) in inputs.iter().enumerate() {
             let sequence = index as u64 + 1;
             let time = input["time"]
                 .as_i64()
                 .ok_or_else(|| err("RESULT_INPUT_TIME"))?;
-            let transaction = format!("ETX-{}", hash(input));
+            let input_hash = hash(input);
+            let transaction = format!("ETX-{input_hash}");
             if time < initial_ns
                 || time > final_ns
                 || self.owners.meta["transactions"][sequence.to_string()] != transaction
-                || self.owners.meta["inputs"][text(&input["input_id"])?] != hash(input)
+                || self.owners.meta["inputs"][text(&input["input_id"])?] != input_hash
             {
                 return Err(err("MEMORY_COMPLETION_PREFIX"));
             }
-            let fact = json!({"sequence":sequence,"transaction":transaction,"input":input});
+            let fact = if !minute {
+                json!({"sequence":sequence,"transaction":transaction,"input":input})
+            } else if input["op"] == "FILL" {
+                json!({"sequence":sequence,"transaction":transaction,
+                "input":{"row":index,"page":index/ECONOMIC_PAGE_ROWS,"sha256":input_hash}})
+            } else {
+                Value::Null
+            };
+            hashes.push(input_hash);
             if input["op"] == "FILL" {
                 let source = boundary(onlyalpha_broker::Fact::decode(&input["broker_record"]))?;
                 let applied = &self.owners.meta["spot"]["fills"][source.identity()];
@@ -1225,11 +1280,13 @@ impl WorkingState {
                 }
                 trades.push(fact.clone());
             }
-            facts.push(fact);
+            if !minute {
+                facts.push(fact);
+            }
         }
         let totals = self.owners.reconcile_spot()?;
         let mut source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION",
-            "configuration":hash(&self.owners.config),"inputs":hash(&json!(inputs)),"rows":inputs.len()});
+            "configuration":hash(&self.owners.config),"inputs":record_array_digest(inputs.iter().copied()),"rows":inputs.len()});
         if let Some(head) = broker_head {
             fp(&json!(head))?;
             source["broker_source_head"] = json!(head);
@@ -1239,25 +1296,59 @@ impl WorkingState {
             "kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],
             "initial_time":OnlyTimestamp::from_unix_nanos(initial_ns.into()).to_record(),
             "final_time":OnlyTimestamp::from_unix_nanos(final_ns.into()).to_record(),
-            "inputs":inputs.iter().copied().map(hash).collect::<Vec<_>>()});
+            "inputs":hashes});
         let mut performance = json!({"schema_version":1,"status":"UNAVAILABLE",
             "reason":"SPOT_PORTFOLIO_VALUATION_UNAVAILABLE","summary":null,"timeline":[]});
         let mut equity = Vec::new();
+        let mut timeline = Value::Null;
         if inputs.iter().any(|input| input["op"] == "SPOT_VALUATION") {
-            match self
-                .owners
-                .account
-                .performance(&OnlyTimestamp::from_unix_nanos(initial_ns.into()))
-            {
-                Ok(result) => {
-                    performance = result.into_record();
-                    equity = equity_points(inputs.iter().copied(), &performance)?;
+            let initial = OnlyTimestamp::from_unix_nanos(initial_ns.into());
+            let mut projection = EquityProjection::new(hashes);
+            let computed = if minute {
+                // 从账户独立复演的同一行生成曲线和结果页，避免刚压缩完就解压整页。
+                self.owners
+                    .account
+                    .minute_spot_performance_with(&initial, |row| {
+                        projection
+                            .push(row)
+                            .map_err(|error| onlyalpha_account::Error(error.0))
+                    })
+            } else {
+                self.owners
+                    .account
+                    .performance(&initial)
+                    .map(|value| (value, Value::Null))
+            };
+            match computed {
+                Ok((value, pages)) => {
+                    performance = value.into_record();
+                    timeline = pages;
+                    equity = if minute {
+                        let count = performance["summary"]["valuation_count"]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| err("RESULT_ACCOUNT_TIMELINE"))?;
+                        if projection.points.len() != count
+                            || timeline["count"] != count
+                            || count == 0
+                        {
+                            return Err(err("RESULT_ACCOUNT_TIMELINE"));
+                        }
+                        if equity_number(&projection.points[0]["nav"])?
+                            != equity_number(&performance["summary"]["initial_equity"])?
+                        {
+                            return Err(err("RESULT_ACCOUNT_SUMMARY"));
+                        }
+                        projection.finish(&performance)?
+                    } else {
+                        projection.project_flat(&performance)?
+                    };
                 }
                 Err(error) if error.to_string() == "ACCOUNT_SPOT_EQUITY_UNAVAILABLE" => (),
                 Err(error) => return Err(Error(error.to_string())),
             }
         }
-        let result = self
+        let header = self
             .owners
             .transcript_parts(
                 &manifest,
@@ -1269,22 +1360,44 @@ impl WorkingState {
                 source,
                 reconciliation,
             )?
-            .into_header()
-            .assemble(performance, facts, trades)
-            .into_record();
+            .into_header();
+        drop(manifest);
+        let result = if minute {
+            let mut value = header.with_counts(performance, inputs.len(), trades.len());
+            value["account_equity_timeline"] = timeline;
+            value["facts"] = page_reference("execution_facts.inputs", inputs);
+            value["trades"] = Value::Array(trades);
+            value
+        } else {
+            header.assemble(performance, facts, trades).into_record()
+        };
         if result["run"]["status"] != "COMPLETED" {
             return Err(err("MEMORY_ECONOMIC_COMPLETION_REFUSED"));
         }
-        Ok(FinishedWorkingReplay {
+        let account_checkpoint = if minute {
+            Arc::new(boundary(self.owners.account.minute_spot_checkpoint())?)
+        } else {
+            boundary(self.owners.account.checkpoint_record())?.0
+        };
+        if let Some(check) = check {
+            return Ok(FinishOutput::Compared(
+                result == *check.result
+                    && equity == check.points
+                    && check
+                        .checkpoint
+                        .is_none_or(|original| original == account_checkpoint.as_ref()),
+            ));
+        }
+        Ok(FinishOutput::Complete(Box::new(FinishedWorkingReplay {
             completed: CompletedWorkingState {
                 result,
-                account_checkpoint: boundary(self.owners.account.checkpoint_record())?.0,
+                account_checkpoint,
                 equity_points: equity,
                 state: self.owners.into_state_data(),
             },
             attribution: None,
             cash_position_fills: Vec::new(),
-        })
+        })))
     }
 }
 // Project the Account owner's actual complete timeline once. This is the same
@@ -1301,37 +1414,62 @@ fn equity_points_for_hashes(
     hashes: impl IntoIterator<Item = String>,
     performance: &Value,
 ) -> Result<Vec<Value>, Error> {
-    use onlyalpha_domain::numeric::OnlyDecimal;
-    let number = |v: &Value| -> Result<OnlyDecimal, Error> {
-        boundary(
-            v.as_str()
-                .ok_or_else(|| err("RESULT_ACCOUNT_DECIMAL"))?
-                .parse(),
-        )
-    };
-    let causes = hashes
-        .into_iter()
-        .enumerate()
-        .map(|(i, hash)| (hash, i as u64 + 1))
-        .collect::<BTreeMap<_, _>>();
-    let mut peak = number(&performance["summary"]["initial_equity"])?;
-    let mut maximum: Option<OnlyDecimal> = None;
-    let mut previous = 0;
-    let mut points = Vec::new();
-    for (index, point) in performance["timeline"]
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| err("RESULT_ACCOUNT_TIMELINE"))?
-        .iter()
-        .enumerate()
-    {
-        let prefix = if index == 0 {
+    EquityProjection::new(hashes).project_flat(performance)
+}
+
+fn equity_number(v: &Value) -> Result<OnlyDecimal, Error> {
+    boundary(
+        v.as_str()
+            .ok_or_else(|| err("RESULT_ACCOUNT_DECIMAL"))?
+            .parse(),
+    )
+}
+
+// 只保留交付所需的曲线和当前归因前缀。完整账户快照由账户所有者分页持有。
+struct EquityProjection {
+    causes: BTreeMap<String, u64>,
+    peak: Option<OnlyDecimal>,
+    maximum: Option<OnlyDecimal>,
+    previous: u64,
+    points: Vec<Value>,
+}
+
+impl EquityProjection {
+    fn new(hashes: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            causes: hashes
+                .into_iter()
+                .enumerate()
+                .map(|(i, hash)| (hash, i as u64 + 1))
+                .collect(),
+            peak: None,
+            maximum: None,
+            previous: 0,
+            points: Vec::new(),
+        }
+    }
+
+    fn project_flat(mut self, performance: &Value) -> Result<Vec<Value>, Error> {
+        let rows = performance["timeline"]
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| err("RESULT_ACCOUNT_TIMELINE"))?;
+        self.peak = Some(equity_number(&performance["summary"]["initial_equity"])?);
+        for point in rows {
+            self.push(point)?;
+        }
+        self.finish(performance)
+    }
+
+    fn push(&mut self, point: &Value) -> Result<(), Error> {
+        let prefix = if self.points.is_empty() {
             if point["source"] != "ACCOUNT_CREATED" {
                 return Err(err("RESULT_ACCOUNT_GENESIS"));
             }
             0
         } else {
-            *causes
+            *self
+                .causes
                 .get(
                     point["provenance"]["upstream_cause"]
                         .as_str()
@@ -1339,37 +1477,43 @@ fn equity_points_for_hashes(
                 )
                 .ok_or_else(|| err("RESULT_ACCOUNT_CAUSE"))?
         };
-        if prefix < previous {
+        if prefix < self.previous {
             return Err(err("RESULT_ACCOUNT_PREFIX"));
         }
-        previous = prefix;
-        let nav = number(&point["snapshot"]["equity"])?;
-        if nav > peak {
-            peak = nav.clone();
+        self.previous = prefix;
+        let nav = equity_number(&point["snapshot"]["equity"])?;
+        let peak = self.peak.get_or_insert_with(|| nav.clone());
+        if nav > *peak {
+            *peak = nav.clone();
         }
-        let drawdown = boundary(onlyalpha_account::equity_drawdown(&nav, &peak))?;
+        let drawdown = boundary(onlyalpha_account::equity_drawdown(&nav, peak))?;
         if let Some(d) = &drawdown
-            && maximum.as_ref().is_none_or(|m| d < m)
+            && self.maximum.as_ref().is_none_or(|m| d < m)
         {
-            maximum = Some(d.clone());
+            self.maximum = Some(d.clone());
         }
-        points.push(json!({"execution_prefix":prefix,"account_sequence":point["account_sequence"],"nav":nav.to_string(),"high_water_mark":peak.to_string(),"drawdown":drawdown.map(|d|d.to_string())}));
+        self.points.push(json!({"execution_prefix":prefix,"account_sequence":point["account_sequence"],"nav":nav.to_string(),"high_water_mark":peak.to_string(),"drawdown":drawdown.map(|d|d.to_string())}));
+        Ok(())
     }
-    let expected = if performance["summary"]["maximum_drawdown"].is_null() {
-        None
-    } else {
-        Some(number(&performance["summary"]["maximum_drawdown"])?)
-    };
-    if maximum != expected
-        || number(
-            &points
-                .last()
-                .ok_or_else(|| err("RESULT_ACCOUNT_TIMELINE"))?["nav"],
-        )? != number(&performance["summary"]["final_equity"])?
-    {
-        return Err(err("RESULT_ACCOUNT_SUMMARY"));
+
+    fn finish(self, performance: &Value) -> Result<Vec<Value>, Error> {
+        let summary = &performance["summary"];
+        let expected = if summary["maximum_drawdown"].is_null() {
+            None
+        } else {
+            Some(equity_number(&summary["maximum_drawdown"])?)
+        };
+        let last = self
+            .points
+            .last()
+            .ok_or_else(|| err("RESULT_ACCOUNT_TIMELINE"))?;
+        if self.maximum != expected
+            || equity_number(&last["nav"])? != equity_number(&summary["final_equity"])?
+        {
+            return Err(err("RESULT_ACCOUNT_SUMMARY"));
+        }
+        Ok(self.points)
     }
-    Ok(points)
 }
 
 #[cfg(test)]

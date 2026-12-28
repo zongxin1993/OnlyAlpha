@@ -4,22 +4,36 @@
 
 mod acquisition;
 mod catalog;
+mod history;
 mod physical;
 mod publication;
+mod range;
 mod recorded;
+pub(crate) use range::{recorded_parts, replay_revision};
 pub(crate) mod references;
 mod wal;
 
 pub(crate) use recorded::{
-    authorize_backtest_source, check_backtest_source_access, list_recorded_revisions,
-    require_subject_source_grant, select_recorded_bars,
+    RecordedInput, authorize_backtest_source, check_backtest_source_access,
+    list_recorded_revisions, require_subject_source_grant, select_recorded_bars,
 };
 
 pub(crate) use acquisition::{import as import_frozen_bars, query_history};
 
 use physical::VerifiedMarketSegment;
 
-use std::collections::{BTreeMap, BTreeSet};
+pub(crate) fn spot_pair(instrument: &str) -> bool {
+    instrument.strip_suffix("USDT.BINANCE").is_some_and(|base| {
+        !base.is_empty()
+            && base != "USDT"
+            && base.len() <= 60
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    })
+}
+
+use std::collections::BTreeSet;
 
 use onlyalpha_domain::{
     base::OnlyDomainModel, enums::OnlyAdjustmentType, market::OnlyBar, time::OnlyUtcDateTime,
@@ -31,7 +45,6 @@ use crate::storage::{
 };
 
 pub(crate) const MAX_CATALOG_BYTES: usize = 512 * 1024;
-const MAX_SEGMENTS: usize = 1_440;
 const MAX_PHYSICAL_ROWS: usize = 50_000;
 pub(crate) const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
 
@@ -116,7 +129,14 @@ pub(crate) async fn verify_sealed_source(
     let cut = reader
         .control_snapshot(async |tx| load_catalog(tx, revision, expected_scope).await)
         .await?;
-    read_catalog(cut, clickhouse).await
+    let rows = read_catalog(cut, clickhouse, None).await?;
+    Ok(VerifiedDatasetSource {
+        scope: expected_scope.clone(),
+        evidence: rows.evidence,
+        segments: rows.segments,
+        bars: rows.bars,
+        fact_ids: rows.fact_ids,
+    })
 }
 
 impl From<crate::storage::StorageError> for SourceProofError {
@@ -154,11 +174,21 @@ pub(crate) async fn recheck_sealed_source(
     Ok(())
 }
 
+// 选区可以小于封存范围。只有读取完整范围的入口才签发 VerifiedDatasetSource。
+struct CatalogRows {
+    evidence: Value,
+    segments: Value,
+    bars: Vec<OnlyBar>,
+    fact_ids: Vec<String>,
+}
+
 async fn read_catalog(
     cut: FrozenCatalog,
     clickhouse: &ClickHouseSettings,
-) -> Result<VerifiedDatasetSource, SourceProofError> {
-    use SourceProofError::{BudgetExceeded, Mismatch, Unavailable};
+    selection: Option<std::ops::Range<usize>>,
+) -> Result<CatalogRows, SourceProofError> {
+    use SourceProofError::{Mismatch, Unavailable};
+    let mut history = history::HistoryWindow::new(cut.grid, selection)?;
     let FrozenCatalog {
         catalog,
         scope: expected_scope,
@@ -167,28 +197,16 @@ async fn read_catalog(
     let clickhouse = ClickHouseConnection::verified(clickhouse)
         .await
         .map_err(|_| Unavailable)?;
-    let count = usize::try_from((i128::from(end) - i128::from(start)) / i128::from(stride))
-        .map_err(|_| BudgetExceeded)?;
+    let count = history.count();
     let fields = physical_fields("market_bar").ok_or(Mismatch)?;
-    let mut bars = BTreeMap::new();
     let mut normalizers = BTreeSet::new();
     let mut segment_records = Vec::new();
     let mut proofs = Vec::new();
-    let mut remaining_rows = MAX_PHYSICAL_ROWS;
-    let mut remaining_bytes = MAX_PHYSICAL_BYTES;
     for segment in catalog.segments {
-        let rows = segment
-            .partitions
-            .iter()
-            .map(|part| part.rows)
-            .sum::<usize>();
-        remaining_rows = remaining_rows.checked_sub(rows).ok_or(BudgetExceeded)?;
-        let (used_bytes, physical_bars) = clickhouse
-            .verify_market_segment(&segment.id, &segment.partitions, remaining_bytes)
+        history::check_segment(&segment.partitions)?;
+        let physical_bars = clickhouse
+            .verify_market_segment(&segment.id, &segment.partitions, MAX_PHYSICAL_BYTES)
             .await?;
-        remaining_bytes = remaining_bytes
-            .checked_sub(used_bytes)
-            .ok_or(BudgetExceeded)?;
         for row in physical_bars {
             let bar = |name| {
                 let index = fields
@@ -247,19 +265,14 @@ async fn read_catalog(
                     bar("normalizer_version")?.to_owned(),
                 );
                 normalizers.insert(normalizer);
-                if bars.insert(event, (fact.to_owned(), value)).is_some() {
-                    return Err(Mismatch);
-                }
+                history.record(event, fact, value)?;
             }
         }
         segment_records.push(segment.record);
         proofs.push(segment.proof);
     }
-    if bars.len() != count
-        || bars.keys().zip(1_i64..).any(|(event, offset)| {
-            i128::from(*event) != i128::from(start) + i128::from(offset) * i128::from(stride)
-        })
-        || catalog.revision["normalizers"] != json!(normalizers)
+    let (fact_ids, bars) = history.finish()?;
+    if catalog.revision["normalizers"] != json!(normalizers)
         || catalog.manifest["proof"]
             != json!([
                 format!("canonical_fact_count={count}"),
@@ -269,12 +282,7 @@ async fn read_catalog(
     {
         return Err(Mismatch);
     }
-    let (fact_ids, bars): (Vec<_>, Vec<_>) = bars.into_values().unzip();
-    if fact_ids.iter().collect::<BTreeSet<_>>().len() != count {
-        return Err(Mismatch);
-    }
-    Ok(VerifiedDatasetSource {
-        scope: expected_scope,
+    Ok(CatalogRows {
         evidence: json!({
             "revision":catalog.revision,"manifest":catalog.manifest,"seal":catalog.seal,
             "physical_proofs":proofs,

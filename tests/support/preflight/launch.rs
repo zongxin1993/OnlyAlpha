@@ -128,7 +128,8 @@ fn main() -> ExitCode {
         }
         _ => return ExitCode::FAILURE,
     };
-    let paired = case.is_some_and(|name| name == RECHECK);
+    let paired = case
+        .is_some_and(|name| name == RECHECK || name == "attempt::http::storage_http_minute_mean");
     if paired {
         // 只读到配置帧结束。首次指令由 exec 后的复核进程发起。
         let mut stream = io::stdin().lock().take(LIMIT + 2);

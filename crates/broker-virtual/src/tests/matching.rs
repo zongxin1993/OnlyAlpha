@@ -51,6 +51,20 @@ fn bar(minute: u8, open: &str) -> OnlyBar {
     OnlyBar::from_record(&record).unwrap()
 }
 
+#[test]
+fn typed_bar_keeps_venue_decimal_bounds_without_consuming_sequence() {
+    let mut simulated = venue(&json!({}));
+    let mut raw = bar(30, "10.00").to_record();
+    for price in ["9".repeat(129), "1E+128".to_owned()] {
+        for field in ["open", "high", "low", "close"] {
+            raw[field]["value"] = json!(price);
+        }
+        let large = OnlyBar::from_record(&raw).unwrap();
+        assert_eq!(simulated.on_bar(1, &large), Err(err("VIRTUAL_DECIMAL")));
+    }
+    simulated.on_bar(1, &bar(30, "10.00")).unwrap();
+}
+
 fn start(bar: &OnlyBar) -> i64 {
     OnlyTimestamp::from_datetime(*bar.bar_start())
         .to_unix_nanos()
@@ -565,6 +579,38 @@ fn next_open_requires_a_backtest_and_an_exclusive_execution_price_and_fill_polic
             Some(Error::new("VIRTUAL_OPEN_MULTIPLIER"))
         );
     }
+}
+
+#[test]
+fn frozen_cash_expiry_is_bound_to_drain_and_never_fills_an_order() {
+    let first = bar(30, "10.00");
+    let at =
+        i64::try_from(OnlyTimestamp::from_datetime(*first.ts_event()).to_unix_nanos()).unwrap() + 1;
+    let expiry = json!({"matching":{"type":"NEXT_BAR_CASH_SPOT","expire_at_ns":at}});
+    for kind in ["NEXT_BAR", "NEXT_BAR_LINEAR_PERPETUAL"] {
+        let mut wrong = expiry.clone();
+        wrong["matching"]["type"] = json!(kind);
+        assert!(VirtualBroker::new(scope("BACKTEST"), &"b".repeat(64), cash(), &wrong).is_err());
+    }
+    let mut command = limit_open("unfilled", "LONG", &first, "1").record();
+    command["request"]["time_in_force"] = json!("GTC");
+    let command = BrokerCommand::decode(&command).unwrap();
+    let mut v = venue(&expiry);
+    assert_ne!(
+        v.source_binding(),
+        venue(&json!({"matching":{"type":"NEXT_BAR_CASH_SPOT"}})).source_binding()
+    );
+    v.on_bar(1, &first).unwrap();
+    assert_eq!(v.dispatch(&command).unwrap(), DispatchResult::Received);
+    v.advance(at - 1).unwrap();
+    assert_eq!(v.state.facts.len(), 1);
+    assert!(v.apply_bound_input(&json!(["DRAIN", at - 1])).is_err());
+    v.apply_bound_input(&json!(["DRAIN", at])).unwrap();
+    let expired = v.state.facts[1].record();
+    assert_eq!(expired["kind"], "EXPIRED");
+    assert_eq!(expired["ts_event"], at);
+    assert_eq!(expired["payload"]["filled"], "0");
+    assert_eq!(v.state.trade_count, 0);
 }
 
 #[test]

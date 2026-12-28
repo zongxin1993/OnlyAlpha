@@ -312,6 +312,251 @@ fn series(outcomes: &[BarOutcome], instrument: usize, factor: usize) -> Vec<Cell
         .collect()
 }
 
+// 受控分钟时钟，切分正好落在滚动均线上穿阈值之前。
+#[test]
+fn minute_segments_keep_rolling_window_and_strategy_at_midnight() {
+    let bars = (1..=1442_i64)
+        .map(|i| {
+            let price = i.to_string();
+            bar(
+                i * 60_000_000_000,
+                &[("600000.XSHG", &[("close", price.as_str())])],
+            )
+        })
+        .collect::<Vec<_>>();
+    let build = || {
+        TradingTask::new(
+            TradingEngine::new(
+                vec![instrument("600000.XSHG")],
+                vec![NamedFactorExpr::compile("momentum", "Mean($close, 3)").unwrap()],
+            )
+            .unwrap(),
+            FrozenSlice {
+                bars: bars.clone().into_iter(),
+            },
+            Momentum {
+                threshold: dom("1439"),
+            },
+            RecordingBook::new("memory", true),
+            0,
+            task::FactorCheckpointRecovery::FiniteReplay,
+            |source, _, _, _| source.next_event().map_err(TradingRunError::Source),
+        )
+    };
+    let mut control = build();
+    let mut expected = Vec::new();
+    let capture = |rows: &mut Vec<_>, outcome: EventOutcome| {
+        let EventOutcome::Market(row) = outcome else {
+            return Err(error("TEST_EXPECTED_MARKET"));
+        };
+        rows.push((row.values()[0][0].clone(), row.intents().len()));
+        Ok(())
+    };
+    assert!(matches!(
+        control.run(|_, out| capture(&mut expected, out)).unwrap(),
+        TradingRunState::Drained
+    ));
+    assert_eq!(expected[1439], (Some(d("1439")), 0));
+    assert_eq!(expected[1440], (Some(d("1440")), 1));
+    for width in [1, 1440, 1442] {
+        let mut segment = build();
+        let mut rows = Vec::new();
+        let mut pauses = 0;
+        let state = loop {
+            if let Some(state) = segment
+                .market_segment(std::num::NonZeroUsize::new(width).unwrap(), |_, out| {
+                    capture(&mut rows, out)
+                })
+                .unwrap()
+            {
+                break state;
+            }
+            pauses += 1;
+            assert_eq!(rows.len(), pauses * width);
+            assert_eq!(segment.engine().events(), rows.len() as u64);
+        };
+        assert!(matches!(state, TradingRunState::Drained));
+        assert_eq!(pauses, 1442 / width);
+        assert_eq!(rows, expected);
+        assert_eq!(
+            segment.execution().submissions,
+            control.execution().submissions
+        );
+    }
+}
+
+// 币安官方现货分钟 CSV。仅验证因子窗口和有状态回调；撮合与账户由 Backend 同源用例验证。
+#[test]
+fn official_csv_keeps_rolling_mean_and_strategy_edge_across_segments() {
+    const CSV: &str =
+        include_str!("../../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv");
+    assert_eq!(
+        onlyalpha_execution::digest(CSV.as_bytes()),
+        "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c"
+    );
+    struct CrossUp(std::cell::Cell<bool>);
+    impl StrategyPort for CrossUp {
+        fn decide(
+            &self,
+            id: &OnlyInstrumentId,
+            factors: &[NamedFactor],
+            _: &ReadonlyAccountState,
+        ) -> Result<Vec<OrderIntent>> {
+            let Some(value) = factors[0].value() else {
+                return Ok(Vec::new());
+            };
+            let above = value > &dom("59570");
+            let previous = self.0.replace(above);
+            if !above || previous {
+                return Ok(Vec::new());
+            }
+            Ok(vec![
+                OrderIntent::new(
+                    id.clone(),
+                    OnlyOrderSide::Buy,
+                    OnlyOrderType::Limit,
+                    dom("0.003"),
+                    Some(dom("59570")),
+                    OnlyTimeInForce::Gtc,
+                    "MEAN_CROSS",
+                )
+                .unwrap(),
+            ])
+        }
+    }
+    let bars = CSV
+        .lines()
+        .take(132)
+        .map(|line| {
+            let columns: Vec<_> = line.split(',').collect();
+            let close_ns = (columns[6].parse::<i64>().unwrap() + 1) * 1000;
+            bar(close_ns, &[("BTCUSDT.BINANCE", &[("close", columns[4])])])
+        })
+        .collect::<Vec<_>>();
+    let run = |width: usize| {
+        let mut task = TradingTask::new(
+            TradingEngine::new(
+                vec![instrument("BTCUSDT.BINANCE")],
+                vec![NamedFactorExpr::compile("mean", "Mean($close, 2)").unwrap()],
+            )
+            .unwrap(),
+            FrozenSlice {
+                bars: bars.clone().into_iter(),
+            },
+            CrossUp(std::cell::Cell::new(false)),
+            RecordingBook::new("memory", true),
+            0,
+            task::FactorCheckpointRecovery::FiniteReplay,
+            |source, _, _, _| source.next_event().map_err(TradingRunError::Source),
+        );
+        let mut values = Vec::new();
+        let mut capture = |_: &TradingEvent, out: EventOutcome| {
+            let EventOutcome::Market(row) = out else {
+                return Err(error("TEST_EXPECTED_MARKET"));
+            };
+            values.push((row.values()[0][0].clone(), row.intents().len()));
+            Ok(())
+        };
+        let state = if let Some(width) = std::num::NonZeroUsize::new(width) {
+            loop {
+                if let Some(state) = task.market_segment(width, &mut capture).unwrap() {
+                    break state;
+                }
+            }
+        } else {
+            task.run(&mut capture).unwrap()
+        };
+        assert!(matches!(state, TradingRunState::Drained));
+        (values, task.execution().submissions.clone())
+    };
+    let expected = run(0);
+    assert_eq!(expected.0.len(), 132);
+    // 第 128、129 根均线分别在阈值上、下，130 根上穿，131 根保持在上方且不重复发单。
+    assert_eq!(expected.0[127].0, Some(d("59599.74")));
+    assert_eq!(expected.0[128], (Some(d("59566.39")), 0));
+    assert_eq!(expected.0[129], (Some(d("59581.395")), 1));
+    assert_eq!(expected.0[130], (Some(d("59638.855")), 0));
+    for width in [1, 64, 128, 129, 130] {
+        assert_eq!(run(width), expected, "cut {width}");
+    }
+}
+
+// 两年模拟分钟时钟。每次只生成当前柱，策略按累计回调序号核对每一天的首个信号。
+#[test]
+fn two_year_minute_engine_retains_every_strategy_callback() {
+    const DAYS: u64 = 731;
+    const TOTAL: u64 = DAYS * 1440;
+    struct Daily(std::cell::Cell<u64>);
+    impl StrategyPort for Daily {
+        fn decide(
+            &self,
+            instrument: &OnlyInstrumentId,
+            factors: &[NamedFactor],
+            account: &ReadonlyAccountState,
+        ) -> Result<Vec<OrderIntent>> {
+            let row = self.0.get() + 1;
+            self.0.set(row);
+            assert_eq!(
+                account.timestamp().unix_nanos(),
+                &(row * 60_000_000_000).into()
+            );
+            if row > 1440 && row % 1440 == 1 {
+                // 上一日最后两根收盘 1439、1440，加上本日第一根 1。
+                assert_eq!(factors[0].value(), Some(&dom("960")));
+            }
+            Momentum {
+                threshold: dom("1438"),
+            }
+            .decide(instrument, factors, account)
+        }
+    }
+    let mut run = TradingTask::new(
+        TradingEngine::new(
+            vec![instrument("ETHUSDT.BINANCE")],
+            vec![NamedFactorExpr::compile("mean", "Mean($close, 3)").unwrap()],
+        )
+        .unwrap(),
+        0u64,
+        Daily(std::cell::Cell::new(0)),
+        RecordingBook::new("memory", true),
+        0,
+        task::FactorCheckpointRecovery::FiniteReplay,
+        |count, _, _, _| {
+            if *count == TOTAL {
+                return Ok(None);
+            }
+            let price = (*count % 1440 + 1).to_string();
+            *count += 1;
+            Ok(Some(TradingEvent::Market(bar(
+                *count as i64 * 60_000_000_000,
+                &[(
+                    "ETHUSDT.BINANCE",
+                    &[
+                        ("open", &price),
+                        ("high", &price),
+                        ("low", &price),
+                        ("close", &price),
+                        ("volume", "1"),
+                    ],
+                )],
+            ))))
+        },
+    );
+    let page = std::num::NonZeroUsize::new(1440).unwrap();
+    for day in 1..=DAYS {
+        assert!(run.market_segment(page, |_, _| Ok(())).unwrap().is_none());
+        assert_eq!(run.engine().events(), day * 1440);
+        assert_eq!(run.execution().submissions.len(), day as usize);
+    }
+    assert!(matches!(
+        run.market_segment(page, |_, _| Ok(())).unwrap(),
+        Some(TradingRunState::Drained)
+    ));
+    let (_, count, strategy, _) = run.into_parts();
+    assert_eq!(count, TOTAL);
+    assert_eq!(strategy.0.get(), TOTAL);
+}
+
 #[test]
 fn factor_values_match_the_vectorized_panel_pointwise() {
     let mut bars = two_instrument_bars();

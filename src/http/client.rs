@@ -289,8 +289,11 @@ fn valid(s: &Statistics) -> bool {
         && s.currency == "USDT"
         && match (&s.market, s.profile.as_deref()) {
             (Market::BinanceSpot, None | Some("BTC_SPOT_MINUTE_BACKTEST_V1")) => {
-                s.instrument_id == "BTCUSDT.BINANCE"
-                    && s.funding == "NOT_APPLICABLE"
+                (if s.profile.is_some() {
+                    crate::market_source::spot_pair(&s.instrument_id)
+                } else {
+                    s.instrument_id == "BTCUSDT.BINANCE"
+                }) && s.funding == "NOT_APPLICABLE"
                     && s.margin == "NOT_APPLICABLE"
                     && s.peak_margin.is_none()
                     && s.maintenance_required.is_none()

@@ -1,3 +1,4 @@
+// 发行前用 A、B 各自的安装原件核对能力，不能以同一映像重复执行。
 #[test]
 fn storage_generation_verifies_worker_capabilities() {
     let root = PathBuf::from(required("ONLYALPHA_SEMANTIC_STORE_ROOT")).join("runtime");

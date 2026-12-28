@@ -53,6 +53,155 @@ fn request(id: &str, revision: &Value, start_ms: i64, end_ms: i64) -> Value {
         "start_ms":start_ms,"end_ms":end_ms,"files":{"archive":"archive","checksum":"checksum","exchange_info":"exchange_info"}})
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value, Value) {
+    use std::{
+        io::Write,
+        path::Path,
+        process::{Command, Stdio},
+    };
+    let binary = super::runtime_generation::binary("A");
+    let id = super::unique_command().as_str().to_owned();
+    let (kind, instrument) = if perpetual {
+        ("binance.usdm.contract.archive", "BTCUSDT-PERP.BINANCE")
+    } else {
+        ("binance.spot.market_data", "BTCUSDT.BINANCE")
+    };
+    let mut prior = Value::Null;
+    let mut first = Value::Null;
+    let mut full = Value::Null;
+    for (i, day) in [DAY, NEXT_DAY].into_iter().enumerate() {
+        let root = if perpetual && i == 0 {
+            "/previous"
+        } else {
+            "/sources"
+        };
+        let installation =
+            std::fs::read(Path::new(root).join(kind).join("installation.json")).unwrap();
+        let policy = parse_record(&installation, 65536).unwrap();
+        let cli = |op: &str, body: &Value| {
+            let mut child = Command::new(&binary)
+                .args(["market-source", op])
+                .env("ONLYALPHA_SOURCE_INSTALLATIONS", root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&onlyalpha_json::compact_bytes(body))
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            if !output.status.success() || !output.stderr.is_empty() {
+                let code = parse_record(&output.stderr, 65536).unwrap_or(Value::Null);
+                panic!("market-source {op} {}", code["code"]);
+            }
+            parse_record(&output.stdout, 1024 * 1024).unwrap()
+        };
+        let files = |config: &Value| {
+            let mut paths = config["objects"].clone();
+            if paths.get("exchange_info").is_some() {
+                paths["exchange_info"] = json!("exchange_info");
+            }
+            paths
+        };
+        let config = &policy["configurations"][if perpetual { 0 } else { i }];
+        assert_eq!(config["day_start_ms"], day);
+        if i == 0 {
+            cli(
+                "register",
+                &json!({"command_id":super::unique_command().as_str(),
+                "integration_id":id,"type_id":kind}),
+            );
+        }
+        let publication = cli(
+            "publish",
+            &json!({"command_id":super::unique_command().as_str(),
+            "integration_id":id,"expected_revision":prior,"configuration":config}),
+        );
+        let revision = &publication["integration_revision_fingerprint"];
+        assert_ne!(&prior, revision);
+        if perpetual && i == 0 {
+            let next =
+                std::fs::read(Path::new("/sources").join(kind).join("installation.json")).unwrap();
+            let next = parse_record(&next, 65536).unwrap();
+            let pin = super::sha256(&onlyalpha_json::compact_bytes(
+                &publication["publication"]["installation"],
+            ));
+            assert_eq!(next["recorded_usdm_installations"], json!([pin]));
+        }
+        let item = json!({"integration_id":id,"integration_revision_fingerprint":revision,
+            "instrument_id":instrument,"minutes":1,"start_ms":day,"end_ms":day+86_400_000,
+            "files":files(config)});
+        let mut batch = json!({"segments":[item]});
+        if i != 0 {
+            batch["base"] = first.clone();
+        }
+        let imported = cli("import", &batch);
+        let receipt = &imported["receipts"][0];
+        assert_eq!(imported["receipts"].as_array().unwrap().len(), 1);
+        assert_eq!(receipt["scope"]["start_ns"], day * 1_000_000);
+        assert_eq!(receipt["scope"]["end_ns"], (day + 86_400_000) * 1_000_000);
+        full = imported["source"].clone();
+        assert_eq!(full["start_ns"], DAY * 1_000_000);
+        assert_eq!(full["end_ns"], (day + 86_400_000) * 1_000_000);
+        let mut one = full.clone();
+        if i == 0 {
+            assert_eq!(full["kind"], "RECORDED_REVISION");
+            first = full.clone();
+        } else {
+            assert_eq!(full["kind"], "RECORDED_RANGE");
+            let parts = one.as_object_mut().unwrap().remove("parts").unwrap();
+            assert_eq!(parts.as_array().unwrap().len(), 2);
+            assert_eq!(
+                parts[0]["market_data_revision_fingerprint"],
+                first["market_data_revision_fingerprint"]
+            );
+            assert_eq!(parts[0]["end_ns"], parts[1]["start_ns"]);
+            assert_ne!(
+                parts[0]["market_data_revision_fingerprint"],
+                parts[1]["market_data_revision_fingerprint"]
+            );
+            one["kind"] = json!("RECORDED_REVISION");
+            one.as_object_mut()
+                .unwrap()
+                .extend(parts[1].as_object().unwrap().clone());
+        }
+        assert_eq!(one["integration_revision_fingerprint"], *revision);
+        assert_eq!(
+            one["market_data_revision_fingerprint"],
+            receipt["revision_fingerprint"]
+        );
+        grant(&one);
+        if perpetual {
+            let mut paths = json!({});
+            for role in ["MARK", "INDEX", "FUNDING"] {
+                paths[role] = files(&policy["descriptor"]["references"]["configurations"][role]);
+            }
+            let sealed = cli("seal-references", &json!({"source":one,"files":paths}));
+            assert_eq!(sealed["source"], one);
+            for role in ["MARK", "INDEX", "FUNDING"] {
+                assert_eq!(sealed["seals"][role]["evidence"]["role"], role);
+                let mut reference = one.clone();
+                reference["source_id"] = json!(format!(
+                    "binance.usdm.{}.archive",
+                    role.to_ascii_lowercase()
+                ));
+                grant(&reference);
+            }
+        }
+        prior = revision.clone();
+        super::report(format_args!(
+            "minute_source {kind} day={day} revision={}",
+            receipt["revision_fingerprint"]
+        ));
+    }
+    (first, full)
+}
+
 pub(super) async fn import_research_sample() -> Value {
     import_window(SOURCE_START, SOURCE_END, None)
         .await

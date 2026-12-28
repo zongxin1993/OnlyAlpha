@@ -107,6 +107,53 @@ impl ResearchPanel {
         })
     }
 
+    // 单标的分钟回放按固定的原件页复用面板核验。研究向量预算仍只对一页生效。
+    // 摘要不随执行步长改变，跨页时间与来源由 Inputs 在同一次装配中独立核对。
+    pub(crate) fn minute_replay(
+        snapshot: &str,
+        id: OnlyInstrumentId,
+        axis: Vec<OnlyTimestamp>,
+        columns: Cohort,
+    ) -> Result<Self, Error> {
+        if !sha256_text(snapshot)
+            || axis.is_empty()
+            || axis.windows(2).any(|p| p[0] >= p[1])
+            || columns.values().any(|column| column.len() != axis.len())
+        {
+            return Err(error("RESEARCH_PANEL_TIME_AXIS"));
+        }
+        let mut pins = Vec::new();
+        let mut offset = 0;
+        for times in axis.chunks(1440) {
+            let end = offset + times.len();
+            let page = columns
+                .iter()
+                .map(|(name, column)| (name.clone(), column[offset..end].to_vec()))
+                .collect();
+            pins.push(panel_content_digest(
+                std::slice::from_ref(&id),
+                times,
+                &[page],
+                0,
+                None,
+            )?);
+            offset = end;
+        }
+        let content_digest = digest(&onlyalpha_json::compact_bytes(&serde_json::json!([
+            "ONLYALPHA_MINUTE_PANEL_V1",
+            pins
+        ])));
+        Ok(Self {
+            snapshot: snapshot.to_owned(),
+            content_digest,
+            instrument_ids: vec![id],
+            timestamps: axis,
+            instruments: vec![columns],
+            warmup: 0,
+            membership: None,
+        })
+    }
+
     /// 根据已冻结的历史和每行可见截止解析成员，并绑定消费的成员证据。
     /// `known_at` 对应已排序的面板时点，必须单调且不晚于对应时点。
     /// 日历及可见性规则摘要由装配方核验，成员资格和行情缺测分别表达。

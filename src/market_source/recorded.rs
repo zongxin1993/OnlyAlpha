@@ -114,6 +114,8 @@ struct SelectedRevision {
     scope: Value,
     start_index: usize,
     count: usize,
+    installation: Value,
+    history: bool,
 }
 
 async fn recorded_selection(
@@ -235,6 +237,8 @@ async fn recorded_selection(
     }
     Ok(SelectedRevision {
         acquisition,
+        installation: publication["publication"]["installation"].clone(),
+        history: capability == integration::HISTORY_WORLD,
         scope,
         start_index: usize::try_from(offset / step).map_err(|_| Error::Invalid)?,
         count: usize::try_from(width / step).map_err(|_| Error::Invalid)?,
@@ -328,16 +332,11 @@ pub(crate) async fn authorize_backtest_source(
     subject: &AuthenticatedSubject,
     source: &Value,
 ) -> Result<()> {
-    let original = require_source_grant(tx, subject, source, source.get("kind").is_none()).await?;
-    if source.get("kind").is_some() {
-        let selected = recorded_selection(tx, source, &original).await?;
-        let scope = catalog::Scope::parse(&selected.scope).map_err(proof)?;
-        catalog::Catalog::new(tx)
-            .load(field(source, "market_data_revision_fingerprint")?, &scope)
-            .await
-            .map_err(proof)?;
+    if source.get("kind").is_none() {
+        require_source_grant(tx, subject, source, true).await?;
+        return Ok(());
     }
-    Ok(())
+    select_recorded_bars(tx, subject, source).await.map(drop)
 }
 
 pub(crate) async fn check_backtest_source_access(
@@ -345,63 +344,196 @@ pub(crate) async fn check_backtest_source_access(
     subject: &AuthenticatedSubject,
     source: &Value,
 ) -> Result<()> {
-    let original = require_source_grant(tx, subject, source, false).await?;
-    if source.get("kind").is_some() {
-        recorded_selection(tx, source, &original).await?;
+    if source.get("kind").is_none() {
+        require_source_grant(tx, subject, source, false).await?;
+        return Ok(());
+    }
+    for part in super::recorded_parts(source)? {
+        let original = require_source_grant(tx, subject, &part, false).await?;
+        recorded_selection(tx, &part, &original).await?;
     }
     Ok(())
 }
 
-pub(crate) struct RecordedBars {
-    pub(crate) bars: Vec<OnlyBar>,
-    pub(crate) fact_ids: Vec<String>,
-    pub(crate) evidence: Value,
+pub(crate) enum RecordedInput {
+    Flat(Vec<OnlyBar>),
+    Minute { pages: Value, count: usize },
 }
 
-/// Reopen the complete sealed scope and verify its actual segments before slicing the requested grid.
+impl RecordedInput {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Flat(rows) => rows.len(),
+            Self::Minute { count, .. } => *count,
+        }
+    }
+}
+
+pub(crate) struct RecordedBars {
+    pub(crate) bars: RecordedInput,
+    pub(crate) fact_ids: Vec<String>,
+    pub(crate) evidence: Value,
+    pub(crate) simulation: Value,
+}
+
 pub(crate) async fn select_recorded_bars(
     tx: &AuthorityTransaction<'_, '_>,
     subject: &AuthenticatedSubject,
     source: &Value,
 ) -> Result<RecordedSelection> {
-    if source["kind"] != "RECORDED_REVISION" {
-        return Err(Error::Invalid);
+    let mut cuts = Vec::new();
+    let mut identity = None;
+    for part in super::recorded_parts(source)? {
+        let original = require_source_grant(tx, subject, &part, false).await?;
+        let selected = recorded_selection(tx, &part, &original).await?;
+        let scope = &selected.scope;
+        let construction = &scope["bar_construction"];
+        let key = json!([
+            scope["market"],
+            scope["bar_type"],
+            construction["provider_semantic"],
+            construction["plan"]["calendar_fingerprint"],
+            construction["plan"]["grid_origin_ns"]
+        ]);
+        if identity.replace(key.clone()).is_some_and(|v| v != key) {
+            return Err(Error::Conflict);
+        }
+        let cut = super::load_catalog(tx, field(&part, "market_data_revision_fingerprint")?, scope)
+            .await
+            .map_err(proof)?;
+        cuts.push((selected, cut));
     }
-    let original = require_source_grant(tx, subject, source, false).await?;
-    let selected = recorded_selection(tx, source, &original).await?;
-    let cut = super::load_catalog(
-        tx,
-        field(source, "market_data_revision_fingerprint")?,
-        &selected.scope,
-    )
-    .await
-    .map_err(proof)?;
-    Ok(RecordedSelection { selected, cut })
+    Ok(RecordedSelection(cuts))
 }
 
-pub(crate) struct RecordedSelection {
-    selected: SelectedRevision,
-    cut: super::FrozenCatalog,
-}
+pub(crate) struct RecordedSelection(Vec<(SelectedRevision, super::FrozenCatalog)>);
 
 impl RecordedSelection {
-    pub(crate) async fn read(self) -> Result<RecordedBars> {
-        let Self { selected, cut } = self;
+    pub(crate) async fn read_for_market(
+        self,
+        memory: &mut crate::memory::MemoryReservation,
+        spot_namespace: Option<&str>,
+        minute: bool,
+    ) -> Result<RecordedBars> {
+        let mut pages = minute.then(crate::worker::minute::pages::Builder::default);
+        let mut simulation = Value::Null;
         let clickhouse = ClickHouseSettings::from_env().map_err(Error::Configuration)?;
-        let frozen = super::read_catalog(cut, &clickhouse).await.map_err(proof)?;
-        let end = selected
-            .start_index
-            .checked_add(selected.count)
-            .ok_or(Error::Corrupt)?;
-        let range = selected.start_index..end;
+        let mut bars = Vec::new();
+        let mut fact_ids = Vec::new();
+        let mut evidence = Vec::new();
+        for (selected, cut) in self.0 {
+            if let Some(namespace) = spot_namespace {
+                let rules = selected.spot_rules(namespace)?;
+                if !simulation.is_null() && simulation != rules {
+                    return Err(Error::Conflict);
+                }
+                simulation = rules;
+            }
+            let end = selected
+                .start_index
+                .checked_add(selected.count)
+                .ok_or(Error::Corrupt)?;
+            let frozen = super::read_catalog(cut, &clickhouse, Some(selected.start_index..end))
+                .await
+                .map_err(proof)?;
+            if frozen.bars.len() != selected.count || frozen.fact_ids.len() != selected.count {
+                return Err(Error::Corrupt);
+            }
+            let retained = frozen.bars.iter().zip(&frozen.fact_ids).try_fold(
+                onlyalpha_json::compact_len(&frozen.evidence),
+                |n, (bar, id)| {
+                    n.checked_add(onlyalpha_json::compact_len(&bar.to_record()))
+                        .and_then(|v| v.checked_add(id.len()))
+                        .ok_or(Error::InputBudgetExceeded)
+                },
+            )?;
+            memory.retain_history(retained)?;
+
+            fact_ids
+                .try_reserve(selected.count)
+                .map_err(|_| Error::InputBudgetExceeded)?;
+            if let Some(pages) = &mut pages {
+                // 跨修订共用同一个分页器。旧修订的类型化柱随消费释放。
+                for bar in frozen.bars {
+                    pages.push(bar.to_record());
+                }
+            } else {
+                bars.try_reserve(selected.count)
+                    .map_err(|_| Error::InputBudgetExceeded)?;
+                bars.extend(frozen.bars);
+            }
+            fact_ids.extend(frozen.fact_ids);
+            evidence.push(json!({"acquisition_id":selected.acquisition,"catalog":frozen.evidence,"segments":frozen.segments}));
+        }
+        let evidence = if evidence.len() == 1 {
+            evidence.remove(0)
+        } else {
+            if fact_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != fact_ids.len()
+            {
+                return Err(Error::Corrupt);
+            }
+            json!({"parts":evidence})
+        };
+        let bars = match pages {
+            Some(builder) => RecordedInput::Minute {
+                pages: builder.finish(),
+                count: fact_ids.len(),
+            },
+            None => RecordedInput::Flat(bars),
+        };
         Ok(RecordedBars {
-            bars: frozen
-                .bars
-                .get(range.clone())
-                .ok_or(Error::Corrupt)?
-                .to_vec(),
-            fact_ids: frozen.fact_ids.get(range).ok_or(Error::Corrupt)?.to_vec(),
-            evidence: json!({"acquisition_id":selected.acquisition,"catalog":frozen.evidence(),"segments":frozen.segments()}),
+            bars,
+            fact_ids,
+            evidence,
+            simulation,
         })
+    }
+}
+
+impl SelectedRevision {
+    // 历史规则与原发布绑定。只读取已留存原件，不能回源取当前 exchangeInfo。
+    fn spot_rules(&self, namespace: &str) -> Result<Value> {
+        let deployment = integration::FrozenInstallation::open(namespace, integration::SPOT_TYPE)?;
+        let installation = &self.installation;
+        deployment.verify_original(&json!({"installation":installation}))?;
+        let (config, profile) = if self.history {
+            (
+                &installation["descriptor"]["history"]["capture"]["configuration"],
+                &installation["history_profile"],
+            )
+        } else {
+            (&installation["configuration"], &installation["profile"])
+        };
+        let source = deployment.session(config)?;
+        if source.profile() != profile {
+            return Err(Error::Conflict);
+        }
+        let objects = deployment.original_objects(config)?;
+        let ms = |key: &str| {
+            self.scope[key]
+                .as_i64()
+                .filter(|n| n % 1_000_000 == 0)
+                .map(|n| n / 1_000_000)
+                .ok_or(Error::Corrupt)
+        };
+        let request = onlyalpha_wasm_host::frozen_source::FrozenRequest {
+            instrument: field(&self.scope, "instrument_id")?.to_owned(),
+            minutes: 1,
+            start_ms: ms("start_ns")?,
+            end_ms: ms("end_ns")?,
+        };
+        let proof = source
+            .read(&request, &objects)
+            .map_err(|_| Error::Corrupt)?;
+        if proof.provenance["objects"] != config["objects"]
+            || !proof.provenance["simulation"].is_object()
+        {
+            return Err(Error::MissingEvidence);
+        }
+        Ok(proof.provenance["simulation"].clone())
     }
 }

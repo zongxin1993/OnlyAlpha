@@ -45,12 +45,26 @@ pub struct Manager {
 }
 impl Manager {
     pub fn new_finite_cash(config: Value) -> Result<Self, Error> {
-        let mut owner = Self::new(config)?;
-        if owner.config["runtime_kind"] != "BACKTEST"
-            || owner.config["schema_version"] != 1
-            || owner.ledgers.len() != 1
-        {
+        if config["schema_version"] != 1 {
             return Err(err("LEDGER_FINITE_CASH_CONTEXT"));
+        }
+        Self::segmented(config, "LEDGER_FINITE_CASH_CONTEXT")
+    }
+
+    /// 仅由已绑定冻结分钟输入的单簇现货或永续回放装配方选择。
+    pub fn new_minute_replay(config: Value) -> Result<Self, Error> {
+        if (config["schema_version"] != 2 && config["schema_version"] != 3)
+            || config.get("position_configuration").is_none()
+        {
+            return Err(err("LEDGER_MINUTE_CONTEXT"));
+        }
+        Self::segmented(config, "LEDGER_MINUTE_CONTEXT")
+    }
+
+    fn segmented(config: Value, context: &'static str) -> Result<Self, Error> {
+        let mut owner = Self::new(config)?;
+        if owner.config["runtime_kind"] != "BACKTEST" || owner.ledgers.len() != 1 {
+            return Err(err(context));
         }
         owner.journal =
             CommandJournal::Segmented(ExecutionHistory::new("STRATEGY_LEDGER", &owner.config));

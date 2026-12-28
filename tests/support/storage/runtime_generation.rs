@@ -261,7 +261,7 @@ fn assert_worker_capabilities(descriptor: &Value) {
     }
 }
 
-include!("../../issue/test_storage_runtime_generation.rs");
+include!("../../release/test_storage_runtime_generation.rs");
 
 fn retained(path: &Path, signature: &str) -> Value {
     let bytes = fs::read(path).expect("缺少已安装的 Generation 原件");

@@ -1,4 +1,4 @@
-"""显式选择发版前的升级和兼容性检查。"""
+"""显式选择发版前的升级、兼容性和 Linux 双映像检查。"""
 
 import sys
 from pathlib import Path

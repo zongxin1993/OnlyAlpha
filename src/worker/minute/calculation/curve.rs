@@ -180,18 +180,19 @@ fn benchmark(run: &Run<'_>, facts: &Value) -> Result<Value> {
     let m = run.model;
     let policy = &m["policy"];
     let reference = &run.input["references"];
-    let bars = array(run.input, "bars")?;
-    let first = decimal(&bars[0]["open"], "value")?;
+    let bars = run.replay.inputs().records();
+    let open = bars.first().ok_or("MINUTE_GRID")?.bar().open().to_record();
+    let first = decimal(&open, "value")?;
     let qty = decimal(m, "quantity")?;
     let units = &qty * decimal(policy, "contract_multiplier")?;
     let principal = &first * &units;
     let fee = quantize(&principal * decimal(m, "fee_rate")?);
     let cash = decimal(m, "initial_cash")? - &fee;
     let start = number(run.input, "start_ns")?;
-    let mut result = json!({"kind":"ANALYTICAL_ESTIMATE","quantity":m["quantity"],"entry_price":bars[0]["open"]["value"],
+    let mut result = json!({"kind":"ANALYTICAL_ESTIMATE","quantity":m["quantity"],"entry_price":open["value"],
         "entry_ns":start,"opening_fee":amount(fee),"initial_cash":m["initial_cash"],"currency":"USDT"});
     if run.policy.is_some() {
-        let close = &bars[bars.len() - 1]["close"];
+        let close = &bars[bars.len() - 1].bar().close().to_record();
         let cash = cash - principal;
         result["final_cash"] = json!(amount(cash.clone()));
         result["final_equity"] = json!(amount(cash + decimal(close, "value")? * &units));
@@ -260,33 +261,74 @@ fn benchmark(run: &Run<'_>, facts: &Value) -> Result<Value> {
     Ok(result)
 }
 
-pub(super) fn close_curve(run: &Run<'_>, facts: &Value, points: &[Value]) -> Result<Value> {
-    let inputs = array(facts, "inputs")?;
+pub(super) fn close_curve(run: &Run<'_>, facts: &Value, points: Vec<Value>) -> Result<Value> {
+    let mut rows = Vec::with_capacity(run.replay.inputs().records().len());
+    let inputs = array(facts, "inputs")?.iter().collect::<Vec<_>>();
+    visit_curve(run, &inputs, &points, |_, row| {
+        rows.push(row);
+        Ok(())
+    })?;
+    let mut curve = json!({});
+    curve["benchmark"] = benchmark(run, facts)?;
+    curve["equity_points"] = Value::Array(points);
+    curve["rows"] = Value::Array(rows);
+    Ok(curve)
+}
+
+pub(super) fn check_curve(
+    run: &Run<'_>,
+    facts: &Value,
+    points: &[Value],
+    curve: &Value,
+    inputs: &[&Value],
+) -> Result<()> {
+    let rows = array(curve, "rows")?;
+    require(
+        curve.as_object().map(|o| o.len()) == Some(3)
+            && rows.len() == run.replay.inputs().records().len()
+            && array(curve, "equity_points")? == points
+            && curve["benchmark"] == benchmark(run, facts)?,
+        "MINUTE_RETAINED_CURVE",
+    )?;
+    visit_curve(run, inputs, points, |i, row| {
+        require(rows[i] == row, "MINUTE_RETAINED_CURVE")
+    })
+}
+
+fn visit_curve(
+    run: &Run<'_>,
+    inputs: &[&Value],
+    points: &[Value],
+    mut visit: impl FnMut(usize, Value) -> Result<()>,
+) -> Result<()> {
     let start = number(run.input, "start_ns")?;
-    let mut times = Vec::with_capacity(inputs.len() + 1);
-    times.push(start);
+    let mut last = start;
     for input in inputs {
         let at = number(input, "time")?;
-        require(
-            at >= *times.last().ok_or("MINUTE_GENESIS")? && at <= run.terminal_at,
-            "MINUTE_ORDER",
-        )?;
-        times.push(at);
+        require(at >= last && at <= run.terminal_at, "MINUTE_ORDER")?;
+        last = at;
     }
     let mut cursor = 0;
-    let mut rows = Vec::new();
     for i in 1..=run.replay.inputs().records().len() {
         let at = start + i as i64 * MINUTE;
         while let Some(next) = points.get(cursor + 1) {
             let prefix = checked(usize::try_from(number(next, "execution_prefix")?))?;
-            if *times.get(prefix).ok_or("MINUTE_EQUITY_PREFIX")? > at {
+            let time = if prefix == 0 {
+                start
+            } else {
+                number(
+                    inputs.get(prefix - 1).ok_or("MINUTE_EQUITY_PREFIX")?,
+                    "time",
+                )?
+            };
+            if time > at {
                 break;
             }
             cursor += 1;
         }
         let mut row = points.get(cursor).ok_or("MINUTE_EQUITY")?.clone();
         row["timestamp_ns"] = json!(at);
-        rows.push(row);
+        visit(i - 1, row)?;
     }
-    Ok(json!({"equity_points":points,"rows":rows,"benchmark":benchmark(run,facts)?}))
+    Ok(())
 }

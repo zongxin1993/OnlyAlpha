@@ -15,12 +15,14 @@ This document explains release policy, not implementation status or a second ver
 
 ## 发版检查
 
-用 `python3 scripts/release_tests.py --list` 只读查看关键点。只在发版前显式执行选定的检查，日常开发和故障回归不触发升级。
+用 `python3 scripts/release_tests.py --list` 只读查看关键点。保留升级、安装和 Linux A/B 双映像检查。只有负责人明确指示发行验证并指定范围后才执行。日常开发、章节验收、issue 回归及常规 CI 均不触发这些检查。
 
 | 选择命令 | 前置条件 | 核对结果 |
 | --- | --- | --- |
 | `python3 scripts/release_tests.py --check admission-upgrade --linux` | 正式受理空间为全新 V1 | 核实 0098 权限、新建与回滚账本，首次启用 V2 后重开原决定 |
 | `python3 scripts/release_tests.py --check storage-installation --linux` | 受理参考空间已启用 V2，另备全新 V1 安装空间 | 独立核对相同迁移原件、权限和升级结果，拒绝重复安装或错用受理空间 |
+| `python3 scripts/release_tests.py --check runtime-ab --linux` | 已授权的现货诊断空间及同批 A/B 安装原件 | 核对两份不同的可执行文件、能力、清单、Generation 和安装证明，队列零增量 |
+| `python3 scripts/release_tests.py --check runtime-ab-business --linux` | 独立的 V2 受理诊断空间及空队列 | 在 A/B 上联合核对 HTTP、CLI 和 MCP 的受理、取消、发布及冷读，每批一次 |
 
 [配对与迁移夹具](testing.md#配对隔离与完整验证)只能证明实际核对的版本组合。预置迁移的检查与真实部署升级分别取证。未执行的组合明确列为未验证。验证通过不授予发行权限。
 

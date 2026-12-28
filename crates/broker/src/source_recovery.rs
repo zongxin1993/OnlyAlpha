@@ -15,6 +15,83 @@ use std::{
 
 const TRACE_BYTES: usize = 128 * 1024 * 1024;
 
+fn minute_binding(binding: &Value) -> bool {
+    binding["scope"]["runtime_kind"] == "BACKTEST"
+        && matches!(
+            binding["configuration"]["matching"]["type"].as_str(),
+            Some("NEXT_BAR_CASH_SPOT" | "NEXT_BAR_LINEAR_PERPETUAL")
+        )
+}
+
+// 超过单件上限的轨迹只允许来自摘要已核对的分钟场所。借用原始数组逐项解码，
+// 不把整条来源链再次展开为 Value。其余字段继续逐件执行原契约。
+fn trace_envelope<'a>(
+    bytes: &'a [u8],
+    expected_binding: &str,
+    flat_limit: usize,
+) -> Result<(Value, Option<&'a str>), Error> {
+    let bad = || err("BROKER_FUNDING_TRACE_ENCODING");
+    if bytes.len() <= flat_limit {
+        return Ok((
+            onlyalpha_json::parse_record(bytes, TRACE_BYTES).map_err(|_| bad())?,
+            None,
+        ));
+    }
+    let mut fields =
+        onlyalpha_json::record_fields(std::str::from_utf8(bytes).map_err(|_| bad())?, 6)
+            .map_err(|_| bad())?;
+    let rows = fields
+        .remove("steps")
+        .and_then(|s| s.strip_prefix('[')?.strip_suffix(']'))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(bad)?;
+    let mut body = json!({"steps":[]});
+    for (key, raw) in fields {
+        let record =
+            onlyalpha_json::parse_record(raw.as_bytes(), TRACE_BYTES).map_err(|_| bad())?;
+        if !onlyalpha_json::compact_matches(&record, raw.as_bytes()) {
+            return Err(bad());
+        }
+        body[key] = record;
+    }
+    let binding = &body["binding"];
+    if !minute_binding(binding) || crate::digest(binding) != expected_binding {
+        return Err(err("BROKER_FUNDING_TRACE_DIGEST"));
+    }
+    Ok((body, Some(rows)))
+}
+
+fn trace_rows(mut rows: &str) -> impl Iterator<Item = Result<Value, Error>> + '_ {
+    std::iter::from_fn(move || {
+        if rows.is_empty() {
+            return None;
+        }
+        let raw = std::mem::take(&mut rows);
+        let bad = || err("BROKER_FUNDING_TRACE_ENCODING");
+        Some((|| {
+            let mut iter =
+                serde_json::Deserializer::from_str(raw).into_iter::<&serde_json::value::RawValue>();
+            let item = iter.next().ok_or_else(bad)?.map_err(|_| bad())?.get();
+            let tail = &raw[iter.byte_offset()..];
+            if !raw.starts_with(item) {
+                return Err(bad());
+            }
+            if !tail.is_empty() {
+                rows = tail
+                    .strip_prefix(',')
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(bad)?;
+            }
+            let value =
+                onlyalpha_json::parse_record(item.as_bytes(), TRACE_BYTES).map_err(|_| bad())?;
+            if !onlyalpha_json::compact_matches(&value, item.as_bytes()) {
+                return Err(bad());
+            }
+            Ok(value)
+        })())
+    })
+}
+
 /// Encode and hash the original trace, including its Runtime application anchors when present.
 /// The sink binds the returned digest to the same frozen Run.
 pub fn encode_funding_trace_with_application_order(
@@ -36,48 +113,73 @@ pub fn encode_spot_source_trace(
     protocol_head: &str,
 ) -> Result<(Vec<u8>, String), Error> {
     fp(&json!(protocol_head))?;
-    if crate::finite::next_open_binding(binding) {
+    if crate::finite::next_open_binding(binding) || minute_binding(binding) {
         let mut out = Vec::new();
         write_spot_source_trace(&mut out, binding, head, steps, order, protocol_head)
             .map_err(|_| err("BROKER_FUNDING_TRACE_ENCODING"))?;
         let digest = sha(&out);
         return Ok((out, digest));
     }
-    // 分币种现货与资金费仍沿用原恢复契约。
     encode_source_trace(binding, head, steps, order, Some(protocol_head))
 }
 
 /// 按版本 3 的规范字段顺序输出，不把所有来源步骤聚合成一个 JSON 值。
 pub fn write_spot_source_trace(
-    mut out: impl std::io::Write,
+    out: impl std::io::Write,
     binding: &Value,
     head: &str,
     steps: impl Iterator<Item = Value>,
     order: Option<&FiniteApplicationOrder>,
     protocol_head: &str,
 ) -> std::io::Result<()> {
+    write_source_trace(out, binding, head, steps, order, Some(protocol_head))
+}
+
+fn write_source_trace(
+    mut out: impl std::io::Write,
+    binding: &Value,
+    head: &str,
+    steps: impl Iterator<Item = Value>,
+    order: Option<&FiniteApplicationOrder>,
+    protocol_head: Option<&str>,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let invalid = || Error::from(ErrorKind::InvalidData);
     let mut steps = steps.peekable();
-    if steps.peek().is_none() || fp(&json!(protocol_head)).is_err() {
+    if steps.peek().is_none() || protocol_head.is_some_and(|v| fp(&json!(v)).is_err()) {
         return Err(invalid());
     }
-    out.write_all(b"{\"application_order\":")?;
-    match order {
-        Some(order) => order.write_record(&mut out)?,
-        None => out.write_all(b"null")?,
+    out.write_all(b"{")?;
+    if order.is_some() || protocol_head.is_some() {
+        out.write_all(b"\"application_order\":")?;
+        match order {
+            Some(order) => order.write_record(&mut out)?,
+            None => out.write_all(b"null")?,
+        }
+        out.write_all(b",")?;
     }
-    out.write_all(b",\"binding\":")?;
+    out.write_all(b"\"binding\":")?;
     onlyalpha_json::validate_record(binding).map_err(|_| invalid())?;
     serde_json::to_writer(&mut out, binding)?;
     out.write_all(b",\"head\":")?;
     serde_json::to_writer(&mut out, head)?;
-    out.write_all(b",\"protocol_head\":")?;
-    serde_json::to_writer(&mut out, protocol_head)?;
-    out.write_all(b",\"schema_version\":3,\"steps\":[")?;
+    let version = if let Some(protocol_head) = protocol_head {
+        out.write_all(b",\"protocol_head\":")?;
+        serde_json::to_writer(&mut out, protocol_head)?;
+        3
+    } else if order.is_some() {
+        2
+    } else {
+        1
+    };
+    write!(out, ",\"schema_version\":{version},\"steps\":[")?;
+    let paged = minute_binding(binding);
     for (i, value) in steps.enumerate() {
         if i > 0 {
             out.write_all(b",")?;
+        }
+        if paged {
+            onlyalpha_json::measure(&value, TRACE_BYTES).map_err(|_| invalid())?;
         }
         onlyalpha_json::validate_record(&value).map_err(|_| invalid())?;
         serde_json::to_writer(&mut out, &value)?;
@@ -92,6 +194,13 @@ fn encode_source_trace(
     order: Option<&FiniteApplicationOrder>,
     protocol_head: Option<&str>,
 ) -> Result<(Vec<u8>, String), Error> {
+    if minute_binding(binding) {
+        let mut out = Vec::new();
+        write_source_trace(&mut out, binding, head, steps, order, protocol_head)
+            .map_err(|_| err("BROKER_FUNDING_TRACE_ENCODING"))?;
+        let digest = sha(&out);
+        return Ok((out, digest));
+    }
     // 逐步执行原有的 JSON 值转换，避免组装封套时同时保留两份完整轨迹。
     let steps = steps.map(|step| json!(step)).collect::<Vec<_>>();
     if steps.is_empty() {
@@ -216,16 +325,41 @@ impl FundingSourceTrace {
         bytes: &[u8],
         expected_digest: &str,
         expected_binding: &str,
+        bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,
+    ) -> Result<Self, Error> {
+        Self::read_bound(
+            bytes,
+            expected_digest,
+            expected_binding,
+            bar_at,
+            TRACE_BYTES,
+        )
+    }
+
+    /// 冻结分钟场所直接按原始步骤逐条解码。即使小于单件上限，也不额外物化整条轨迹。
+    pub fn read_minute<'a>(
+        bytes: &[u8],
+        expected_digest: &str,
+        expected_binding: &str,
+        bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,
+    ) -> Result<Self, Error> {
+        Self::read_bound(bytes, expected_digest, expected_binding, bar_at, 0)
+    }
+
+    fn read_bound<'a>(
+        bytes: &[u8],
+        expected_digest: &str,
+        expected_binding: &str,
         mut bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,
+        flat_limit: usize,
     ) -> Result<Self, Error> {
         if bytes.is_empty() {
             return Err(err("BROKER_FUNDING_TRACE_MISSING"));
         }
-        if bytes.len() > TRACE_BYTES || sha(bytes) != expected_digest {
+        if sha(bytes) != expected_digest {
             return Err(err("BROKER_FUNDING_TRACE_DIGEST"));
         }
-        let body = onlyalpha_json::parse_record(bytes, TRACE_BYTES)
-            .map_err(|_| err("BROKER_FUNDING_TRACE_ENCODING"))?;
+        let (mut body, raw_steps) = trace_envelope(bytes, expected_binding, flat_limit)?;
         let version = body["schema_version"].as_u64();
         match version {
             Some(1) => row(&body, &["schema_version", "binding", "head", "steps"])?,
@@ -252,15 +386,17 @@ impl FundingSourceTrace {
             )?,
             _ => return Err(err("BROKER_FUNDING_TRACE_VERSION")),
         }
+        let Value::Array(steps) = body["steps"].take() else {
+            return Err(err("BROKER_FUNDING_TRACE_MISSING"));
+        };
+        if steps.is_empty() && raw_steps.is_none() {
+            return Err(err("BROKER_FUNDING_TRACE_MISSING"));
+        }
         let expected_head = fp(&body["head"])?;
         let protocol_head = body.get("protocol_head").map(fp).transpose()?;
         let binding = &body["binding"];
         let scope = Scope::decode(&binding["scope"])?;
         let mut timeline = SourceTimeline::new(scope, binding, expected_binding)?;
-        let steps = body["steps"]
-            .as_array()
-            .filter(|steps| !steps.is_empty())
-            .ok_or_else(|| err("BROKER_FUNDING_TRACE_MISSING"))?;
         let mut originals = BTreeMap::<String, OriginalVenueFact>::new();
         let mut next_bar = 1;
         let mut market_window: Option<Range<u64>> = None;
@@ -269,7 +405,12 @@ impl FundingSourceTrace {
         let mut clock_steps = BTreeMap::new();
         let mut command_steps = BTreeMap::new();
         let mut drain_at = None;
-        for step in steps {
+        for item in steps
+            .into_iter()
+            .map(Ok)
+            .chain(trace_rows(raw_steps.unwrap_or_default()))
+        {
+            let step = &item?;
             row(
                 step,
                 &[
@@ -717,5 +858,54 @@ fn source_input<'a>(
             Ok(json!([kind, action["identity"], action["content"]]))
         }
         _ => Err(err("BROKER_FUNDING_TRACE_ACTION")),
+    }
+}
+
+#[cfg(test)]
+mod minute_traces {
+    use super::*;
+
+    #[test]
+    fn paged_trace_checks_bound_source_order_and_exact_encoding() {
+        for kind in ["NEXT_BAR_CASH_SPOT", "NEXT_BAR_LINEAR_PERPETUAL"] {
+            let binding = json!({"scope":{"runtime_kind":"BACKTEST"},"configuration":{"matching":{"type":kind}}});
+            let head = "f".repeat(64);
+            let rows = [
+                json!({"sequence":1,"test":"a,b"}),
+                json!({"sequence":2,"test":[1,2]}),
+            ];
+            let order = FiniteApplicationOrder::new(&head, &head).unwrap();
+            for (v, o, p) in [
+                (1, None, None),
+                (2, Some(&order), None),
+                (3, None, Some(head.as_str())),
+            ] {
+                let (bytes, pin) =
+                    encode_source_trace(&binding, &head, rows.iter().cloned(), o, p).unwrap();
+                let mut expected =
+                    json!({"schema_version":v,"binding":binding,"head":head,"steps":rows});
+                if v == 2 {
+                    expected["application_order"] = order.record();
+                }
+                if v == 3 {
+                    expected["application_order"] = Value::Null;
+                    expected["protocol_head"] = json!(head);
+                }
+                assert_eq!(bytes, onlyalpha_json::compact_bytes(&expected));
+                assert_eq!(pin, sha(&bytes));
+                let (body, raw) = trace_envelope(&bytes, &crate::digest(&binding), 1).unwrap();
+                assert_eq!(body["schema_version"], v);
+                assert_eq!(
+                    trace_rows(raw.unwrap())
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap(),
+                    rows
+                );
+                assert!(trace_envelope(&bytes, &"0".repeat(64), 1).is_err());
+            }
+        }
+        for bad in ["{},", "{}, {}", "{}{}", "{\"x\":0,\"x\":1}"] {
+            assert!(trace_rows(bad).collect::<Result<Vec<_>, _>>().is_err());
+        }
     }
 }

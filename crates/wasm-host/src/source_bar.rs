@@ -125,6 +125,20 @@ fn decode_kline(
         .map_err(|_| unavailable())?;
         Ok((value.to_string(), precision))
     };
+    // 聚合成交量是行情事实。下单精度只作为规范表示的下界，不能截断原件。
+    let volume = |field: &Value, floor: u8| -> Decoded<(String, u8)> {
+        use onlyalpha_domain::value::ONLY_MAX_PRECISION;
+        if floor > ONLY_MAX_PRECISION {
+            return Err(unavailable());
+        }
+        let value = market_facts::canonical_spot_decimal(
+            field.as_str().ok_or_else(unavailable)?,
+            ONLY_MAX_PRECISION,
+        )
+        .map_err(|_| unavailable())?;
+        let digits = u8::try_from(value.fractional_precision()).map_err(|_| unavailable())?;
+        Ok((value.to_string(), floor.max(digits)))
+    };
     let bar = Bar {
         instrument: instrument_id.into(),
         semantic: wit::BarSemantic {
@@ -136,8 +150,8 @@ fn decode_kline(
         high: amount(&row[2], price_precision)?,
         low: amount(&row[3], price_precision)?,
         close: amount(&row[4], price_precision)?,
-        volume: amount(&row[5], quantity_precision)?,
-        quote_volume: Some(amount(
+        volume: volume(&row[5], quantity_precision)?,
+        quote_volume: Some(volume(
             &row[7],
             price_precision
                 .checked_add(quantity_precision)

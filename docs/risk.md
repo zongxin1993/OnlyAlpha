@@ -25,6 +25,6 @@ The public `Manager` provides `new`, `apply`, immutable `state`/Cluster `snapsho
 
 `admission_limits` 是不可变配置。通用构造要求 `commands`、`journal_bytes`、`checkpoint_bytes`、`reservations` 四项均为正值，最大分别为 4096、8 MiB、32 MiB、1024。每次新 OPEN 决策和预留按完整候选检查，超额原子拒绝。已受理敞口、重复确认、控制、观察、成交、终态和有凭据的 CLOSE 保留全部历史，可越过上述准入阈值继续处理及恢复。持久化、轮转与资源压力管理仍归 Execution。
 
-仅有限现金下一开盘配置 5 可经 `new_finite_cash` 选择 `{"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"}`。分段延续同一纪元、决定、回执和预留。活动委托按唯一未终结订单计数，继续执行显式风险限制和 Kill Switch。原配置与新配置不能互换重放。技术资源不足会使计算失败。
+有限现金下一开盘配置 5 和已绑定冻结输入的单簇、单标的[分钟回测](execution.md#冻结分钟回测的账本选择)可经 `new_finite_cash` 选择 `{"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"}`。分段延续同一纪元、决定、回执和预留。活动委托按唯一未终结订单计数，继续执行显式风险限制和 Kill Switch。原配置与新配置不能互换重放。技术资源不足会使计算失败。
 
 Financial admission bounds apply to the stored plain-normalized coefficient, including zeros expanded from scientific notation. Normalizing an admitted config/command must never make it unreadable by a fresh component reader.

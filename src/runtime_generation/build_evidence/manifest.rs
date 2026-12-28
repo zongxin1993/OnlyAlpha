@@ -180,16 +180,15 @@ pub(super) fn verify_builder(
     compiler_identity(compiler, target, Format::Mac)
 }
 
-/// 每个用途都必须交付两份映像的原件。不能只保留当前槽位的交接。
+/// 仅编译时绑定隔离测试库的开发映像使用单槽。普通及诊断构建仍须同时交付两槽。
 pub(super) fn approval_inventory(names: &[String]) -> Result<()> {
-    let expected = [
-        "handoff-A.json",
-        "handoff-A.closure",
-        "handoff-B.json",
-        "handoff-B.closure",
-    ];
-    if names.len() != expected.len()
-        || !expected.iter().all(|&name| names.iter().any(|n| n == name))
+    let slots = super::SLOTS;
+    if names.len() != slots.len() * 2
+        || slots.iter().any(|slot| {
+            ["json", "closure"]
+                .iter()
+                .any(|ext| !names.contains(&format!("handoff-{slot}.{ext}")))
+        })
     {
         return Err(Error::UnprovenBuild);
     }

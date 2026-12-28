@@ -281,6 +281,7 @@ pub(super) fn verify_playback(
                 points: equity_points,
                 checkpoint,
             },
+            None,
         )?
     };
     if !consistent {

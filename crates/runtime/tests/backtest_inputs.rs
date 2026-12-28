@@ -40,7 +40,13 @@ fn simultaneous_sources_have_stable_priority_and_exact_duplicate_identity() {
     assert_eq!(inputs.records()[0], y);
     assert_eq!(inputs.records().len(), 2);
     let record = inputs.record();
-    assert_eq!(Inputs::from_record(&record).unwrap().record(), record);
+    let expected = onlyalpha_broker::digest(&record);
+    let shared = inputs.clone();
+    assert_eq!(inputs.fingerprint(), expected);
+    assert_eq!(shared.fingerprint(), expected);
+    let reopened = Inputs::from_record(&record).unwrap();
+    assert_eq!(reopened.record(), record);
+    assert_eq!(reopened.fingerprint(), expected);
 }
 
 #[test]

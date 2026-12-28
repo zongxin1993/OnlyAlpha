@@ -295,6 +295,18 @@ impl Components {
             "profiles",
             "instruments",
         ];
+        // 装配方固定完整分钟回放输入。检查点和恢复请求不能自行选择分段账本。
+        let minute = config.get("minute_input_pin").is_some();
+        if minute {
+            fp(&config["minute_input_pin"])?;
+            if config["runtime_kind"] != "BACKTEST"
+                || !(config["schema_version"] == 4
+                    || (config["schema_version"] == 3
+                        && config["perpetual"]["funding_replay"].is_object()))
+            {
+                return Err(err("EXECUTION_MINUTE_BINDING"));
+            }
+        }
         let account_version = match config["schema_version"].as_u64() {
             Some(5) if next_open_model.is_some() => {
                 let mut shape = config.clone();
@@ -320,6 +332,12 @@ impl Components {
             }
             Some(4) => {
                 let mut shape = config.clone();
+                if minute {
+                    shape
+                        .as_object_mut()
+                        .ok_or_else(|| err("EXECUTION_RECORD"))?
+                        .remove("minute_input_pin");
+                }
                 shape["schema_version"] = json!(1);
                 let fields = fields
                     .into_iter()
@@ -348,7 +366,11 @@ impl Components {
                     return Err(err("EXECUTION_MARGIN_OBSERVATION_CAPACITY"));
                 }
                 if r.len()
-                    != fields.len() + 2 + usize::from(perpetual) + usize::from(observation_budget)
+                    != fields.len()
+                        + 2
+                        + usize::from(perpetual)
+                        + usize::from(observation_budget)
+                        + usize::from(minute)
                     || (perpetual && !r.contains_key("perpetual"))
                     || fields.iter().any(|field| !r.contains_key(*field))
                     || !r.contains_key("account_checkpoint_version")
@@ -390,6 +412,8 @@ impl Components {
             .filter(|a| !a.is_empty())
             .ok_or_else(|| err("EXECUTION_INSTRUMENTS"))?;
         let finite = next_open_model.is_some();
+        // 仅冻结分钟回放和有限现金回放分段保留历史，撮合和经济规则仍由各自的模型决定。
+        let segmented = finite || minute;
         if finite
             && (profiles.len() != 1
                 || instruments.len() != 1
@@ -488,6 +512,8 @@ impl Components {
         rc["clusters"] = config["profiles"].clone();
         rc["admission_limits"] = if finite {
             config["admission_limits"].clone()
+        } else if minute {
+            json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"})
         } else {
             json!({"schema_version":1,"commands":4096,"journal_bytes":8388608,"checkpoint_bytes":33554432,"reservations":1024})
         };
@@ -505,27 +531,32 @@ impl Components {
             projection_data: false,
             precision: currency.precision(),
             perpetual_market,
-            order: Arc::new(boundary(if finite {
+            order: Arc::new(boundary(if segmented {
                 onlyalpha_order::Manager::new_finite_cash(oc)
             } else {
                 onlyalpha_order::Manager::new(oc)
             })?),
             position: Arc::new(boundary(if finite {
                 onlyalpha_position::Manager::new_finite_cash(pc)
+            } else if minute {
+                onlyalpha_position::Manager::new_minute_replay(pc)
             } else {
                 onlyalpha_position::Manager::new(pc)
             })?),
             account: Arc::new(boundary(match account_version {
                 6 => onlyalpha_account::Manager::new_checkpoint6(ac),
+                5 if minute => onlyalpha_account::Manager::new_minute_replay(ac),
                 5 => onlyalpha_account::Manager::new_checkpoint5(ac),
                 _ => onlyalpha_account::Manager::new(ac),
             })?),
             ledger: Arc::new(boundary(if finite {
                 onlyalpha_strategy_ledger::Manager::new_finite_cash(lc)
+            } else if minute {
+                onlyalpha_strategy_ledger::Manager::new_minute_replay(lc)
             } else {
                 onlyalpha_strategy_ledger::Manager::new(lc)
             })?),
-            risk: Arc::new(boundary(if finite {
+            risk: Arc::new(boundary(if segmented {
                 onlyalpha_risk::Manager::new_finite_cash(rc)
             } else {
                 onlyalpha_risk::Manager::new(rc)

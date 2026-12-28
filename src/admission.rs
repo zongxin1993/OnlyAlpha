@@ -24,7 +24,7 @@ mod strategy;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
 pub(crate) use strategy::{
-    MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY, minute_callback,
+    MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY, minute_callback, minute_factors,
     registry_for_executable,
 };
 

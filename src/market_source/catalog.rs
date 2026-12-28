@@ -8,7 +8,7 @@ use onlyalpha_json::{Value, json, parse_record};
 use onlyalpha_market_data_construction::OnlyConstructionIdentity;
 
 use super::{
-    MAX_CATALOG_BYTES, MAX_PHYSICAL_ROWS, MAX_SEGMENTS, PARTITION_NAMES, PhysicalPartition,
+    MAX_CATALOG_BYTES, MAX_PHYSICAL_ROWS, PARTITION_NAMES, PhysicalPartition,
     SourceProofError::{self, BudgetExceeded, Mismatch, MissingEvidence, Unavailable},
     array, construction_projection, exact_fields, fingerprint, integer, is_digest, normalize_utc,
     text, utc,
@@ -96,9 +96,6 @@ impl<'a> Scope<'a> {
         {
             return Err(Mismatch);
         }
-        if width / i128::from(stride) > MAX_PHYSICAL_ROWS as i128 {
-            return Err(BudgetExceeded);
-        }
         Ok(Self {
             record,
             start,
@@ -149,6 +146,24 @@ pub(super) struct Segment {
 }
 
 type SegmentRefs = Vec<(String, String)>;
+
+// 同一事务中按 (owner, ordinal) 主键翻页，跨页仍须校验目录顺序和原件身份。
+const REF_PAGE: usize = 128;
+
+fn append_reference(refs: &mut SegmentRefs, value: &Value) -> Result<(), SourceProofError> {
+    let segment = text(&value["segment_id"])?;
+    let hash = text(&value["segment_content_hash"])?;
+    if value["ordinal"].as_u64() != Some(refs.len() as u64)
+        || !is_digest(hash)
+        || refs
+            .last()
+            .is_some_and(|(prior, _)| prior.as_str() >= segment)
+    {
+        return Err(Mismatch);
+    }
+    refs.push((segment.into(), hash.into()));
+    Ok(())
+}
 
 pub(super) struct SealedCatalog {
     pub(super) revision: Value,
@@ -233,39 +248,34 @@ impl<'tx, 'client, 'scope> Catalog<'tx, 'client, 'scope> {
         statement: &str,
         id: &str,
     ) -> Result<SegmentRefs, SourceProofError> {
-        let rows = self
-            .authority
-            .sql()
-            .query(
-                statement,
-                &[
-                    &id,
-                    &((MAX_SEGMENTS + 1) as i64),
-                    &(self.remaining_bytes.min(1024) as i32),
-                ],
-            )
-            .await
-            .map_err(|_| Unavailable)?;
-        if rows.len() > MAX_SEGMENTS {
-            return Err(BudgetExceeded);
-        }
-        if rows.is_empty() {
-            return Err(MissingEvidence);
-        }
-        let mut refs = Vec::with_capacity(rows.len());
-        for (index, row) in rows.iter().enumerate() {
-            let value = self.parse_row(row.try_get(0).map_err(|_| Unavailable)?)?;
-            let segment = text(&value["segment_id"])?;
-            let hash = text(&value["segment_content_hash"])?;
-            if value["ordinal"].as_u64() != Some(index as u64)
-                || !is_digest(hash)
-                || refs
-                    .last()
-                    .is_some_and(|(prior, _): &(String, String)| prior.as_str() >= segment)
-            {
-                return Err(Mismatch);
+        let mut refs = Vec::new();
+        loop {
+            let from = i32::try_from(refs.len()).map_err(|_| BudgetExceeded)?;
+            let rows = self
+                .authority
+                .sql()
+                .query(
+                    statement,
+                    &[
+                        &id,
+                        &(REF_PAGE as i64),
+                        &(self.remaining_bytes.min(1024) as i32),
+                        &from,
+                    ],
+                )
+                .await
+                .map_err(|_| Unavailable)?;
+            let last = rows.len() < REF_PAGE;
+            for row in rows {
+                let value = self.parse_row(row.try_get(0).map_err(|_| Unavailable)?)?;
+                append_reference(&mut refs, &value)?;
             }
-            refs.push((segment.into(), hash.into()));
+            if last {
+                break;
+            }
+        }
+        if refs.is_empty() {
+            return Err(MissingEvidence);
         }
         Ok(refs)
     }
@@ -314,7 +324,7 @@ impl<'tx, 'client, 'scope> Catalog<'tx, 'client, 'scope> {
             .read_refs(
                 "SELECT CASE WHEN octet_length(d) <= $3 THEN d END FROM (
                  SELECT to_jsonb(rs)::text AS d FROM public.market_revision_segment AS rs
-                 WHERE rs.revision_id = $1 ORDER BY rs.ordinal LIMIT $2
+                 WHERE rs.revision_id = $1 AND rs.ordinal >= $4 ORDER BY rs.ordinal LIMIT $2
              ) AS retained",
                 id,
             )
@@ -323,7 +333,7 @@ impl<'tx, 'client, 'scope> Catalog<'tx, 'client, 'scope> {
             .read_refs(
                 "SELECT CASE WHEN octet_length(d) <= $3 THEN d END FROM (
                  SELECT to_jsonb(ms)::text AS d FROM public.market_coverage_manifest_segment AS ms
-                 WHERE ms.manifest_id = $1 ORDER BY ms.ordinal LIMIT $2
+                 WHERE ms.manifest_id = $1 AND ms.ordinal >= $4 ORDER BY ms.ordinal LIMIT $2
              ) AS retained",
                 manifest_id,
             )
@@ -584,4 +594,35 @@ pub(super) fn physical_partitions(
         return Err(Mismatch);
     }
     checked.try_into().map_err(|_| Mismatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_pages_preserve_a_single_ordinal_and_identity_order() {
+        let mut refs = Vec::new();
+        let reference = |ordinal: usize, id: usize| {
+            json!({"ordinal":ordinal,"segment_id":format!("segment:{id:08}"),
+                   "segment_content_hash":"a".repeat(64)})
+        };
+        for i in 0..=1440 {
+            if i > 0 && i % REF_PAGE == 0 {
+                for bad in [
+                    reference(i - 1, i),
+                    reference(i + 1, i),
+                    reference(i, i - 1),
+                ] {
+                    assert_eq!(append_reference(&mut refs, &bad), Err(Mismatch));
+                    assert_eq!(refs.len(), i);
+                }
+            }
+            append_reference(&mut refs, &reference(i, i)).unwrap();
+        }
+        assert_eq!(refs.len(), 1441);
+        let mut bad = reference(1441, 1441);
+        bad["segment_content_hash"] = "wrong".into();
+        assert_eq!(append_reference(&mut refs, &bad), Err(Mismatch));
+    }
 }

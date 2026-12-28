@@ -2,14 +2,14 @@
 use crate::wire::{Error, Result};
 use bigdecimal::BigDecimal;
 use onlyalpha_domain::{
-    base::OnlyDomainModel,
+    enums::{OnlyAdjustmentType, OnlySessionType},
     instrument::OnlyInstrument,
-    market::OnlyBar,
+    market::{OnlyBar, OnlyBarInput, OnlyBarSemantic, OnlyBarType, OnlyBarTypeInput},
     numeric::OnlyDecimal,
     time::OnlyTimestamp,
     value::{OnlyPrice, OnlyQuantity},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::str::FromStr;
 fn text(v: &Value) -> Result<&str> {
     v.as_str()
@@ -117,26 +117,46 @@ pub fn normalized_kline(
         .to_datetime_exact()
         .map_err(|_| Error::Range)?;
     let price = |v: &Value| {
-        OnlyPrice::new(raw_decimal(v, true)?, price_precision)
-            .map(|p| p.to_record())
-            .map_err(|_| Error::Shape)
+        OnlyPrice::new(raw_decimal(v, true)?, price_precision).map_err(|_| Error::Shape)
     };
-    let quantity = |v: &Value, p: u8| {
-        OnlyQuantity::new(raw_decimal(v, true)?, p)
-            .map(|q| q.to_record())
-            .map_err(|_| Error::Shape)
+    // K 线记录已发生成交的汇总量。下单步长不限制历史原件的有效位数。
+    let quantity = |v: &Value, floor: u8| {
+        let amount = raw_decimal(v, true)?;
+        let digits = u8::try_from(amount.fractional_precision()).map_err(|_| Error::Shape)?;
+        OnlyQuantity::new(amount, floor.max(digits)).map_err(|_| Error::Shape)
     };
     let quote_precision = price_precision
         .checked_add(quantity_precision)
         .ok_or(Error::Shape)?;
     let count = row[8].as_i64().filter(|n| *n >= 0).ok_or(Error::Shape)?;
-    let record = json!({"schema_version":1,
-        "bar_type":{"schema_version":2,"instrument_id":instrument.to_record(),"semantic":{"schema_version":3,"formation":{"schema_version":1,"kind":"FIXED_DURATION","window_minutes":minutes,"stride_minutes":minutes,"alignment":"SESSION_START"},"price_type":"LAST","adjustment_policy":"RAW"}},
-        "open":price(&row[1])?,"high":price(&row[2])?,"low":price(&row[3])?,"close":price(&row[4])?,
-        "volume":quantity(&row[5],quantity_precision)?,"quote_volume":quantity(&row[7],quote_precision)?,"turnover":null,"trade_count":count,"open_interest":null,
-        "bar_start":start.to_string(),"bar_end":end.to_string(),"ts_event":end.to_string(),"ts_init":end.to_string(),"is_closed":true,"revision":0,
-        "adjustment_type":"RAW","trading_day":start.date().to_string(),"session_type":"CONTINUOUS"});
-    OnlyBar::from_record(&record).map_err(|_| Error::Shape)
+    let bar_type = OnlyBarType::new(OnlyBarTypeInput {
+        instrument_id: instrument.clone(),
+        semantic: OnlyBarSemantic::fixed_duration(minutes.into(), None)
+            .map_err(|_| Error::Shape)?,
+    })
+    .map_err(|_| Error::Shape)?;
+    OnlyBar::new(OnlyBarInput {
+        bar_type,
+        open: price(&row[1])?,
+        high: price(&row[2])?,
+        low: price(&row[3])?,
+        close: price(&row[4])?,
+        volume: quantity(&row[5], quantity_precision)?,
+        quote_volume: Some(quantity(&row[7], quote_precision)?),
+        trade_count: Some(count.into()),
+        turnover: None,
+        open_interest: None,
+        bar_start: start,
+        bar_end: end,
+        ts_event: end,
+        ts_init: end,
+        is_closed: true,
+        revision: 0.into(),
+        adjustment_type: OnlyAdjustmentType::Raw,
+        trading_day: start.date(),
+        session_type: OnlySessionType::Continuous,
+    })
+    .map_err(|_| Error::Shape)
 }
 pub struct Quote {
     pub instrument_id: String,
@@ -258,6 +278,38 @@ mod tests {
         assert_eq!(b["is_closed"], true);
         assert_eq!(b["bar_type"]["semantic"]["formation"]["window_minutes"], 1);
     }
+    // Binance 官方 BTCUSDT-1m-2024-03-08.zip，成交汇总精度超过下单步长。
+    #[test]
+    fn historical_volume_keeps_source_digits_without_changing_lot_or_price() {
+        let instrument = instrument(&symbol()).unwrap();
+        let mut original = json!([
+            1709911680000_i64,
+            "69049.99000000",
+            "69484.00000000",
+            "69044.05000000",
+            "69484.00000000",
+            "936.21215700",
+            1709911739999_i64,
+            "64889982.36850963",
+            39149,
+            "612.89677700",
+            "42477381.47486333",
+            "0"
+        ]);
+        let bar = rest_bar(&original, &instrument).unwrap();
+        assert_eq!(bar.volume().value().to_string(), "936.212157");
+        assert_eq!(bar.volume().precision(), 6);
+        let quote = bar.quote_volume().as_ref().unwrap();
+        assert_eq!(quote.value().to_string(), "64889982.36850963");
+        assert_eq!(quote.precision(), 8);
+        assert_eq!(*instrument.specification().quantity_precision(), 5);
+        for (i, invalid) in [(5, "0.0000000000000000001"), (7, "-1"), (1, "69049.991")] {
+            let saved = std::mem::replace(&mut original[i], json!(invalid));
+            assert!(rest_bar(&original, &instrument).is_err());
+            original[i] = saved;
+        }
+    }
+
     #[test]
     fn invalid_market_payloads_never_become_canonical_bars() {
         let i = instrument(&symbol()).unwrap();

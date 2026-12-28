@@ -511,10 +511,21 @@ impl Api {
         let binding=tx.query_one(
             "SELECT b.payload::jsonb->>'runtime_generation',b.specification_fingerprint,
                     p.publication_fingerprint,p.attempt_id::text,p.worker_id::text,
-                    (SELECT count(*) FROM public.job_result_member m WHERE m.job_kind=b.job_kind AND m.run_id=b.run_id)
+                    (SELECT count(*) FROM public.job_result_member m
+                     WHERE m.job_kind=b.job_kind AND m.run_id=b.run_id AND m.block_index=0),
+                    NOT EXISTS (
+                        SELECT 1 FROM public.job_result_member m
+                        WHERE m.job_kind=b.job_kind AND m.run_id=b.run_id
+                        GROUP BY m.member_key
+                        HAVING min(m.block_index)<>0 OR min(m.block_count)<>max(m.block_count)
+                           OR max(m.block_index)<>max(m.block_count)
+                           OR count(*)<>1::bigint+max(m.block_count)
+                    )
              FROM public.job_frozen_binding b LEFT JOIN public.job_publication p USING(job_kind,run_id)
              WHERE b.job_kind=$1 AND b.run_id=$2::text::uuid",&[&kind,&run]).await.unwrap();
         tx.rollback().await.unwrap();
+        // 0103 每个成员有且仅有一条 0 号记录。主键保证块序号唯一，还需逐件检查区间完整。
+        assert!(binding.get::<_, bool>(6), "结果成员的分块目录或序号不完整");
         assert_eq!(self.generation, binding.get::<_, &str>(0));
         assert_eq!(
             receipt["specification_fingerprint"],
@@ -1544,6 +1555,286 @@ async fn run_pair(slot: &'static str, installed: &Value, release: &Value, cancel
         Box::pin(restart::interrupt(api, host, &mut queue, &prep, &research)).await;
         queue.close().await;
     }
+}
+
+/// 只在独立开发配对运行。签发密钥和登录由外层单独交付给签发进程。
+#[tokio::test]
+async fn storage_http_minute_mean() {
+    use crate::{deployment_issuance::Pending, runtime_generation::deployment};
+    let a = binary("A");
+    let id = required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID");
+    let scope = descriptor(&a);
+    let generation = string(&scope["runtime_generation_fingerprint"]);
+    assert_eq!(
+        scope["build_handoff"]["source"]["build_profile"],
+        format!("dev-single-{id}-strip-none")
+    );
+    assert_eq!(
+        generation,
+        required("ONLYALPHA_STORAGE_TEST_RUNTIME_GENERATION")
+    );
+    // 复验必须由外层指定原命令，只用正式查证回执提供前序。激活仍检查实际当前代际。
+    let previous = match std::env::var("ONLYALPHA_TEST_PREVIOUS_ACTIVATION") {
+        Ok(command) => {
+            let observed =
+                deployment(&a, &["runtime-generation", "observe-activation", &command]).unwrap();
+            assert_eq!(observed["actor"], OWNER);
+            assert_eq!(observed["kind"], "GenerationActivated");
+            // 已有扩展的重复命令按原记录重新核对全部手工资格，包括更早的代际。
+            // 此处在安装新映像前执行，不能以新签发或新策略代替旧证据。
+            let verified = deployment(&a, &["runtime-generation", "extend-manual-backtest"])
+                .unwrap_or_else(|e| panic!("recheck-manual {e}"));
+            assert_eq!(verified["semantic_store_id"], id);
+            assert_eq!(
+                verified["owner_extension"],
+                "ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V2"
+            );
+            crate::report(format_args!("minute_previous_qualifications_verified"));
+            string(&observed["generation_fingerprint"]).to_owned()
+        }
+        Err(std::env::VarError::NotPresent) => {
+            for action in [
+                "initialize-deployment",
+                "extend-strategy-research",
+                "extend-manual-backtest",
+            ] {
+                let reply = deployment(&a, &["runtime-generation", action])
+                    .unwrap_or_else(|e| panic!("{action} {e}"));
+                assert_eq!(reply["semantic_store_id"], id);
+            }
+            "none".to_string()
+        }
+        Err(e) => panic!("无效的激活命令 {e}"),
+    };
+    let installed = deployment(&a, &["runtime-generation", "install"])
+        .unwrap_or_else(|e| panic!("install {e}"));
+    assert_eq!(installed["runtime_generation_fingerprint"], generation);
+    if previous != generation {
+        let activate = unique_command();
+        let reply = deployment(
+            &a,
+            &[
+                "runtime-generation",
+                "activate",
+                activate.as_str(),
+                generation,
+                &previous,
+            ],
+        )
+        .unwrap();
+        assert_eq!(reply["generation_fingerprint"], generation);
+        crate::report(format_args!("minute_activation {}", activate.as_str()));
+    }
+    let issue = |args: &[&str]| {
+        let mut pending = Pending::ready("issuer", args);
+        pending.start();
+        pending.success()
+    };
+    let authorize = |source: &Value| {
+        let grant = issue(&[
+            "grant-backtest-source",
+            unique_command().as_str(),
+            OWNER,
+            string(&source["integration_id"]),
+            string(&source["integration_revision_fingerprint"]),
+            string(&source["source_id"]),
+            string(&source["environment"]),
+            string(&source["instrument_id"]),
+        ]);
+        assert_eq!(grant["authorized"], true);
+        for field in [
+            "integration_id",
+            "integration_revision_fingerprint",
+            "source_id",
+            "environment",
+            "instrument_id",
+        ] {
+            assert_eq!(grant[field], source[field]);
+        }
+    };
+    crate::postgres_fixture::check_test_databases().unwrap();
+    let (mut first, mut range) = crate::research_dataset::minute_sources(false, authorize);
+    const MINUTE: i64 = 60_000_000_000;
+    first["end_ns"] = json!(first["start_ns"].as_i64().unwrap() + 132 * MINUTE);
+    let boundary = range["parts"][0]["end_ns"].as_i64().unwrap();
+    range["start_ns"] = json!(boundary - 66 * MINUTE);
+    range["end_ns"] = json!(boundary + 66 * MINUTE);
+    range["parts"][0]["start_ns"] = range["start_ns"].clone();
+    range["parts"][1]["end_ns"] = range["end_ns"].clone();
+    let release = issue(&[
+        "issue-backtest-release",
+        generation,
+        "BTC_SPOT_MINUTE_BACKTEST_V1",
+    ]);
+    let (strategy, checks) = Box::pin(crate::minute_strategy::publish_mean(&first)).await;
+    Box::pin(verify_minute_http(
+        "spot", generation, first, &strategy, &release, checks,
+    ))
+    .await;
+    Box::pin(verify_minute_http(
+        "spot_range",
+        generation,
+        range,
+        &strategy,
+        &release,
+        vec![],
+    ))
+    .await;
+    let (first, range) = crate::research_dataset::minute_sources(true, authorize);
+    let release = issue(&[
+        "issue-backtest-release",
+        generation,
+        "BTC_USDM_MINUTE_BACKTEST_V1",
+    ]);
+    let strategy = Box::pin(crate::minute_strategy::publish_perpetual(&first)).await;
+    Box::pin(verify_minute_http(
+        "usdm",
+        generation,
+        range,
+        &strategy,
+        &release,
+        vec![],
+    ))
+    .await;
+}
+
+async fn verify_minute_http(
+    label: &str,
+    generation: &str,
+    mut source: Value,
+    strategy: &Value,
+    release: &Value,
+    checks: Vec<(Value, Value)>,
+) {
+    // 两个现货窗口独立按原始 CSV 以整数比较 MA5 与 MA20。跨修订窗口的第 60 根买入，第 87 根才卖出。
+    // 永续在第一日第 956、966 根成交，第二日空仓，6 个资金费槽仅首日 16 点产生扣款。
+    let (bars, trades, cycles, cash) = match label {
+        "spot" | "spot_range" => ("132", "11", "5", "2307.05000000"),
+        "usdm" => ("2880", "2", "1", "999.88698960"),
+        _ => unreachable!(),
+    };
+    let perpetual = label == "usdm";
+    let (market, profile, initial) = if perpetual {
+        ("BINANCE_USDM", "BTC_USDM_MINUTE_BACKTEST_V1", "1000")
+    } else {
+        ("BINANCE_SPOT", "BTC_SPOT_MINUTE_BACKTEST_V1", "2500.25")
+    };
+    assert_eq!(release["profile"], profile);
+    let revision = if source["kind"] == "RECORDED_RANGE" {
+        sha256(&onlyalpha_json::compact_bytes(&json!([
+            "ONLYALPHA_RECORDED_RANGE_V1",
+            source
+        ])))
+    } else {
+        string(&source["market_data_revision_fingerprint"]).to_owned()
+    };
+    for key in ["kind", "bar_semantic"] {
+        source.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    for key in ["start_ns", "end_ns"] {
+        source[key] = json!(source[key].to_string());
+        if let Some(parts) = source.get_mut("parts").and_then(Value::as_array_mut) {
+            for part in parts {
+                part[key] = json!(part[key].to_string());
+            }
+        }
+    }
+    let prep = json!({"preparation_command_id":unique_command().as_str(),"command_id":unique_command().as_str(),
+        "market":market,"profile":profile,"strategy_id":strategy["strategy_id"],
+        "strategy_revision_fingerprint":strategy["strategy_revision_fingerprint"],"initial_cash":initial,
+        "source":source,"release_manifest_fingerprint":release["release_manifest_fingerprint"],
+        "expected_active_generation":generation});
+    crate::report(format_args!("minute_start {label}"));
+    let mut queue = Queue::open().await;
+    let (api, host) = Api::serve("A", generation, &[]).await;
+    for (request, expected) in checks {
+        let actual = api
+            .call(&api.reader, "factors/validate", Some(&request), 200)
+            .await;
+        assert_eq!(actual, expected);
+    }
+    api.call(&api.reader, "backtests/preparations", Some(&prep), 403)
+        .await;
+    assert!(!queue.consumed(&prep).await);
+    assert_eq!(
+        api.post("backtests/preparations", &prep).await["state"],
+        "ACCEPTED"
+    );
+    let ready = api.post("backtests/preparations/advance", &prep).await;
+    assert_eq!(ready["state"], "READY");
+    let body = json!({"market":prep["market"],"profile":profile,"command_id":prep["command_id"],
+        "preparation_command_id":prep["preparation_command_id"],"preparation_fingerprint":ready["preparation_fingerprint"]});
+    let receipt = api.post("backtests", &body).await;
+    admitted("BACKTEST", &receipt);
+    assert_eq!(api.post("backtests", &body).await, receipt);
+    let path = format!("backtests/{}", string(&receipt["run_id"]));
+    let status = api.published(&path).await;
+    api.verify_attempt(&mut queue, "BACKTEST", &receipt, &status, "SUCCEEDED")
+        .await;
+    let url = format!(
+        "{path}/publications/{}/statistics",
+        string(&status["publication_fingerprint"])
+    );
+    api.call(&api.other, &url, None, 403).await;
+    let stats = api.get(&url).await;
+    assert_eq!(
+        stats["strategy_revision_fingerprint"],
+        strategy["strategy_revision_fingerprint"]
+    );
+    assert_eq!(stats["market_data_revision_fingerprint"], revision);
+    assert_eq!(
+        stats["release_manifest_fingerprint"],
+        release["release_manifest_fingerprint"]
+    );
+    assert_eq!(stats["attempt_id"], status["attempt_id"]);
+    assert_eq!(stats["bar_count"], bars);
+    assert_eq!(stats["trade_count"], trades);
+    assert_eq!(stats["closed_cycles"], cycles);
+    assert_eq!(
+        stats["initial_cash"],
+        if perpetual {
+            "1000.00000000"
+        } else {
+            "2500.25000000"
+        }
+    );
+    assert_eq!(stats["final_cash"], cash);
+    if perpetual {
+        assert_eq!(stats["funding"], "-0.01090040");
+        assert_eq!(stats["final_equity"], cash);
+    }
+    let run = MinuteRun {
+        receipt,
+        status,
+        statistics: stats,
+        members: BTreeMap::new(),
+    };
+    let digests = MinuteRun::digests(&run.publication().await);
+    let worker = api.worker.clone();
+    drop(api);
+    host.shutdown_http().await;
+    let (cold, host) = Api::serve("A", generation, &[]).await;
+    assert_ne!(cold.worker, worker);
+    assert_eq!(cold.get(&url).await, run.statistics);
+    assert_eq!(MinuteRun::digests(&run.publication().await), digests);
+    cold.verify_attempt_for(
+        &worker,
+        &mut queue,
+        "BACKTEST",
+        &run.receipt,
+        &run.status,
+        "SUCCEEDED",
+    )
+    .await;
+    drop(cold);
+    host.shutdown_http().await;
+    queue.close().await;
+    crate::report(format_args!(
+        "minute_mean {label} run={} attempt={} publication={} bars={bars} trades={trades} cycles={cycles} cash={cash} cold_members=4",
+        run.run(),
+        string(&run.status["attempt_id"]),
+        string(&run.status["publication_fingerprint"])
+    ));
 }
 
 #[tokio::test]

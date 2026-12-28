@@ -101,7 +101,7 @@ impl Manager {
         if restore_digest(bytes) != expected {
             return Err(err("POSITION_CHECKPOINT_DIGEST"));
         }
-        let value = if self.finite.is_some() {
+        let value = if self.finite.is_some() || self.minute.is_some() {
             let work = bytes
                 .len()
                 .checked_mul(64)
@@ -152,6 +152,8 @@ impl Manager {
                 return Err(err("POSITION_CHECKPOINT_COMMANDS"));
             }
             Self::new_finite_cash(self.config.clone())?
+        } else if self.minute.is_some() {
+            Self::new_minute_replay(self.config.clone())?
         } else {
             Self::new(self.config.clone())?
         };

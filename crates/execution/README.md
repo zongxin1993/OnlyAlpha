@@ -16,6 +16,10 @@
 
 ## 公开接口
 
+[冻结现货分钟回测](src/working.rs) 的估值输入绑定原始行情的页号、全局行号和单行摘要。完成时用执行输入页核对每笔成交，用账户重放结果核对权益页与业绩引用。任一引用与原件不符即拒绝。其他现货会话继续核验原账户检查点。
+
+[工作态](src/working.rs) 的 `WorkingStep::into_input` 消费已成功应用的步骤并取回原始输入。`CompletedWorkingState::into_result_parts` 仅消费已复核的完成态，依次交出完整经济结果、账户检查点和权益点。两者优先移交所有权，共享原件仍有人持有时才复制。它们不提供未发布候选的持久化或恢复入口。
+
 [有限执行收尾](src/working.rs) 按组件原顺序核对六份证据。订单、策略账本和风险可借用完整日志计算检查点摘要，归因保留账本原件。比较独立复演结果时分别核对两处权益时间线，省去临时状态树和重复的时间线副本。
 
 配置 schema 4 接收显式现金现货初始资产和标的基础币映射。准入冻结本金、费用及市场证据，订单经济输入通过 `WorkingState::check_spot_observation` 绑定原 Broker 观察。持仓、订单、风险、费用、结算和逐币账户变化经同一个候选前缀成功后才一起安装。未知费用、冲突或没有闭合成交前缀的终态进入对账，保留冻结及原观察。完成时对照逐币资金指令、余额和策略账本。
@@ -42,7 +46,7 @@ schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/tr
 
 [`WorkingStep::input_fingerprint`](src/working.rs) 返回这次成功应用的不可变输入的规范摘要，供同一事件的事务标识和回报引用使用。收尾和独立复演仍按原始输入重新计算。普通内存回放在完成组件核验后释放不再需要的检查点和缓存，再独立重放账户并组装事实与成交明细。归因和仓位周期核对保留所需原件。
 
-[`WorkingState::matches_replay`](src/working.rs) 消费独立复演的工作状态，执行相同的输入、费用、结算、组件和账户收尾检查。`ReplayCheck` 借用待核验的经济结果、权益序列和可选的账户检查点。普通现金复演逐行核对事实和成交，并比对这些原件。结果不一致返回 `false`，复演失败返回原错误。此方法只供比较，不返回可发布的完成对象。Runtime 负责重建策略和模拟场所，跨进程核验必须传入原账户检查点。
+[`WorkingState::matches_replay`](src/working.rs) 消费独立复演的工作状态，执行相同的输入、费用、结算、组件和账户收尾检查。`ReplayCheck` 借用待核验的经济结果、权益序列和可选的账户检查点。存在原始券商来源时，调用方传入独立核验过的来源头，未绑定场所的复演传入 `None`。普通现金复演逐行核对事实和成交，并比对这些原件。结果不一致返回 `false`，复演失败返回原错误。此方法只供比较，不返回可发布的完成对象。Runtime 负责重建策略和模拟场所，跨进程核验必须传入原账户检查点。
 
 `finish` 核对实际输入前缀、费用重放及 Account／Ledger 对账。[`finish_with_input_refs`](src/working.rs) 借用会话保留的原始输入，可同时提交券商来源末端摘要。它执行相同的顺序、事务、来源与经济核对，拒绝缺失、重排或替换的输入。配置 5 在收尾时汇集本会话的费用和结算记录，核对全量订单，用 [`Authority::restore_with_orders`](../settlement/src/authority.rs) 对照原订单重建待履约责任，并通过 [`Manager::checkpoint_fee_commands`](../account/README.md) 核对费用流水。完成对象不证明市场输入耗尽、子进程回收或正式结果已发布。
 
@@ -55,6 +59,10 @@ schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/tr
 显式毫秒 Run 从配置的 `funding_replay` 枚举样本应结算槽。样本起点必须是原 Broker 轨迹中的一根柱的开盘时点，终点必须等于轨迹中最后一根柱的闭合时点。允许轨迹在样本起点前包含预热柱。原 `DRAIN` 另与调用方冻结的 Run 终点核对。入账和恢复核对首个等价原对。整段冷读还拒绝后续观察到的经济冲突。原经济时钟须严格越过仓位截点，完整成交前缀仍单独验证。场所保留执行输入的原身份、正文摘要及当时的 Broker 步，冷读用这些原顺序锚验证同刻 MARK、FUNDING、委托及回报的实际应用关系。
 
 资金费应用锚须到达原 Broker 首次跨过经济截点的步骤和所有该截点纳入成交的首次发布步骤。冷读同时校验各步骤的实际可见时点，并核对进入仓位计算的成交已在该笔资金费前应用。
+
+[组件装配](src/components.rs)只在 BACKTEST 配置 4 的现货或配置 3 带资金费回放的永续模型中接受 `minute_input_pin`。该字段绑定冻结输入，选择 Account、Position、Order、Risk 和 Strategy Ledger 的分段历史。普通配置沿用原检查点和资源规则。
+
+配置 3 的 BACKTEST 在冻结资金费回放时通过[来源切片读者](../domain/src/market_source.rs)逐页核验参考行情，复用原有全量摘要、资金费时序及同源配对校验。
 
 配置 3 绑定 compiled_policy_json、原 policy_fingerprint、完整 limit_rules 及 limit_rules_fingerprint。构造和每次 ADMIT 从原编译正文重推规则，验证实际请求与经济时点。prepare_perpetual 对普通永续输入读取冻结 MarketSourceCut 与原 Journal 恢复的 Broker。Funding 草稿另需全局闭合与全部边界前原成交的应用证据。
 

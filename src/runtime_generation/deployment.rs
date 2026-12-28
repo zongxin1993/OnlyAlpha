@@ -57,7 +57,7 @@ impl Issuer {
             return Err(Error::Invalid);
         }
         let namespace = text(&config, "semantic_store_id")?;
-        if !uuid4(namespace) {
+        if !uuid4(namespace) || !super::diagnostic::database_allowed(text(&config, "database")?) {
             return Err(Error::Invalid);
         }
         super::diagnostic::namespace(namespace)?;

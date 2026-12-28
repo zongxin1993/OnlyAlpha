@@ -617,7 +617,7 @@ impl Connection<'_> {
         segment_id: &str,
         expected: &[PhysicalPartition; 4],
         remaining_bytes: usize,
-    ) -> Result<(usize, Vec<Value>), SourceProofError> {
+    ) -> Result<Vec<Value>, SourceProofError> {
         let mut used_bytes = 0;
         let mut bars = Vec::new();
         for part in expected {
@@ -673,7 +673,7 @@ impl Connection<'_> {
                 bars = rows;
             }
         }
-        Ok((used_bytes, bars))
+        Ok(bars)
     }
 }
 

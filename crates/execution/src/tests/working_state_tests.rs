@@ -239,6 +239,7 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
                         points,
                         checkpoint: Some(checkpoint),
                     },
+                    None,
                 )
                 .unwrap()
         };

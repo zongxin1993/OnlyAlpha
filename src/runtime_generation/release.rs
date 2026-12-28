@@ -37,20 +37,27 @@ pub(super) fn release_profile(release: &Value) -> Result<&str> {
     }
 }
 
+enum ReleaseUse {
+    Observe,
+    Execute,
+}
+
 enum Rules {
     NextOpen(Box<RuleOriginals>),
     Minute(Box<MinuteRules>),
 }
 
 impl Rules {
-    fn reopen(journal: &Journal, release: &Value) -> Result<Self> {
-        if release_profile(release)? == BACKTEST_PROFILE {
+    fn reopen(journal: &Journal, release: &Value, installed: &Value) -> Result<Self> {
+        let profile = release_profile(release)?;
+        let evidence = super::native::verified_backtest_probe(profile, installed)?;
+        if profile == BACKTEST_PROFILE {
             Ok(Self::NextOpen(Box::new(RuleOriginals::reopen(
                 journal, release,
             )?)))
         } else {
             Ok(Self::Minute(Box::new(MinuteRules::reopen(
-                journal, release,
+                journal, release, evidence,
             )?)))
         }
     }
@@ -176,6 +183,7 @@ impl RuntimeGenerations {
         &self,
         journal: &Journal,
         fingerprint: &str,
+        purpose: ReleaseUse,
     ) -> Result<(Value, Value, Rules)> {
         let release = read_release(journal, fingerprint)?;
         let generation = text(&release, "runtime_generation_fingerprint")?;
@@ -184,10 +192,14 @@ impl RuntimeGenerations {
             return Err(Error::Missing);
         }
         let original = verify_retained_native(journal, generation)?;
-        if !super::backtest_execution_advertised(release_profile(&release)?, &original)? {
+        // 只有 V4 原件查证不装配市场组件。V3 重开会加载组件，沿用原校验。
+        let profile = release_profile(&release)?;
+        if (matches!(purpose, ReleaseUse::Execute) || profile == BACKTEST_PROFILE)
+            && !super::backtest_execution_advertised(profile, &original)?
+        {
             return Err(Error::RuleInstallation);
         }
-        let rules = Rules::reopen(journal, &release)?;
+        let rules = Rules::reopen(journal, &release, &original)?;
         if release != rules.manifest(&self.namespace, &original)? {
             return Err(Error::Corrupt);
         }
@@ -214,7 +226,7 @@ impl RuntimeGenerations {
             generation,
         )?;
         let (release, installed, rules) =
-            self.historical_release(&journal, text(input, FINGERPRINT)?)?;
+            self.historical_release(&journal, text(input, FINGERPRINT)?, ReleaseUse::Observe)?;
         if journal.history().binding(work) != Some(binding)
             || release["runtime_generation_fingerprint"] != generation
             || release["profile"] != input["profile"]
@@ -257,13 +269,14 @@ impl RuntimeGenerations {
         minute: bool,
     ) -> Result<(Value, [Vec<u8>; 4])> {
         let journal = self.journal(false)?;
-        let (release, installed, rules) = self.historical_release(&journal, fingerprint)?;
+        let (release, installed, rules) =
+            self.historical_release(&journal, fingerprint, ReleaseUse::Execute)?;
         if release["runtime_generation_fingerprint"] != generation
             || release["artifact_sha256"] != callback["executable_sha256"]
-            || (minute && release["model"]["entry_point"] != callback["entry_point"])
+            || (minute
+                && !super::minute::permits_minute_callback(&release, &callback["entry_point"]))
             || installed["catalog"]["catalog_generation_fingerprint"]
                 != callback["catalog_generation_fingerprint"]
-            || !super::backtest_execution_advertised(release_profile(&release)?, &installed)?
         {
             return Err(Error::WrongImage);
         }
@@ -278,7 +291,7 @@ impl RuntimeGenerations {
     }
 
     pub(crate) fn observe_backtest_release(&self, fingerprint: &str) -> Result<Value> {
-        self.historical_release(&self.journal(false)?, fingerprint)
+        self.historical_release(&self.journal(false)?, fingerprint, ReleaseUse::Observe)
             .map(|(release, _, _)| release)
     }
 
@@ -288,21 +301,35 @@ impl RuntimeGenerations {
         fingerprint: &str,
         instrument: &str,
         period_minutes: u16,
-        start_ns: i64,
-        end_ns: i64,
-        bars: &[OnlyBar],
+        interval_ns: std::ops::Range<i64>,
+        bars: &crate::market_source::RecordedInput,
+        model: Option<&Value>,
     ) -> Result<(Value, Value)> {
         let journal = self.journal(false)?;
-        let (release, _, mut rules) = self.historical_release(&journal, fingerprint)?;
+        let (release, _, mut rules) =
+            self.historical_release(&journal, fingerprint, ReleaseUse::Execute)?;
         let window = Window {
             instrument: instrument.into(),
             minutes: period_minutes,
-            start_ns,
-            end_ns,
+            start_ns: interval_ns.start,
+            end_ns: interval_ns.end,
         };
-        let result = match &mut rules {
-            Rules::NextOpen(rules) => rules.validate(fingerprint, window, bars)?,
-            Rules::Minute(rules) => rules.validate(fingerprint, window, bars)?,
+        use crate::market_source::RecordedInput;
+        let result = match (&mut rules, bars) {
+            (Rules::NextOpen(rules), RecordedInput::Flat(bars)) => {
+                rules.validate(fingerprint, window, bars)?
+            }
+            (Rules::Minute(rules), RecordedInput::Minute { pages, count }) => {
+                let bars = crate::worker::minute::decode_bars(pages, *count, None)?;
+                rules.validate(
+                    fingerprint,
+                    window,
+                    *count,
+                    bars,
+                    model.ok_or(Error::Invalid)?,
+                )?
+            }
+            _ => return Err(Error::Invalid),
         };
         rules.verify(&journal)?;
         journal.verify()?;
@@ -389,7 +416,7 @@ impl RuntimeGenerations {
             return Err(Error::CommandConflict);
         }
         loaded.require_backtest_execution(profile)?;
-        let rules = Rules::reopen(&journal, &release)?;
+        let rules = Rules::reopen(&journal, &release, &loaded.installed)?;
         if release != rules.manifest(&self.namespace, &loaded.installed)? {
             return Err(Error::CommandConflict);
         }

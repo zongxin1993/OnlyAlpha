@@ -191,3 +191,27 @@ fn checkpoint_memo_keeps_owner_send_and_sync() {
     fn shared<T: Send + Sync>() {}
     shared::<Manager>();
 }
+
+#[test]
+fn frozen_minute_position_history_is_replayed_before_new_risk() {
+    let mut setup = config();
+    setup["schema_version"] = json!(3);
+    setup["clusters"] = json!(["a"]);
+    let mut book = Manager::new_minute_replay(setup.clone()).unwrap();
+    for i in 1..=4097 {
+        book.apply(&command(
+            &format!("clock-{i}"),
+            "TICK",
+            i,
+            json!({"schema_version":1}),
+        ))
+        .unwrap();
+    }
+    book.admit_new_risk().unwrap();
+    let (raw, pin) = book.checkpoint().unwrap();
+    let mut reopened = Manager::new_minute_replay(setup).unwrap();
+    reopened.restore(&raw, &pin).unwrap();
+    reopened.admit_new_risk().unwrap();
+    assert_eq!(reopened.checkpoint().unwrap(), (raw, pin));
+    assert_eq!(reopened.journal().count(), 4097);
+}

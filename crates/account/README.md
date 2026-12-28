@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+冻结现货分钟回测用 [`Manager::minute_spot_checkpoint`](src/recovery.rs) 分页导出 V5 命令日志和按键排序的回执，保留完整检查点的摘要。[`minute_spot_performance`](src/performance.rs) 从期初逐笔重放并生成权益页及其引用。`minute_spot_performance_with` 允许执行层在封页前按原序借用同一批期初和估值原件，逐点生成权益曲线。回调失败时终止构造，只有复演和检查点核对全部成功才可使用投影。[`spot_reconciliation`](src/manager.rs) 只借用与成交和释放有关的命令，供执行层核对预留和成交。
+
 [`Manager::new_checkpoint6`](src/manager.rs) 接收已核实的单现金账户配置 schema 2。仅 Execution 配置 5 的有限整笔成交回测选用此构造器，并与 [`onlyalpha_position::Manager::new_finite_cash`](../position/src/finite.rs) 配对。`apply_valuation` 只接受配套 Position 签发的估值，核对完整成交关系、原件前缀、配置、时点和经济版本。同一候选只复用双方都未变化的已核对成交页。独立复演和恢复从空索引开始，重新核对每笔成交。原 `new` 选择 checkpoint4，`new_checkpoint5` 选择 checkpoint5。三种读取器都拒绝混用。
 
 现金现货配置 schema 4 使用 `Manager::new_checkpoint5`。初始 `spot_balances` 声明各币种和余额。账户按币种管理可用、冻结和总余额，上市标的或策略仓位由 Position 管理。预留把本金和费用用途分开，即使它们使用同一币种。现货成交在同一 Account 指令内消耗本单预留、增加收到的资产并扣除实际费币，只有交易明确从该笔收入扣费时才使用其净到账。终结释放对应订单的未用预留。checkpoint 按原资金指令逐笔重放，`asset_balances` 和 `fees_by_asset` 保留原币结果。缺少组合价源时账户汇总估值不可用。
@@ -56,7 +58,9 @@ pub use performance::{Performance, equity_drawdown};
 
 Manager 持有内存投影；恢复输入与检查点约束由所属实现校验，持久化及多组件原子提交由 Execution / Runtime 协调。
 
-checkpoint4/5 对新增资金预留、现货预留、保证金预留和 `CASH_CHANGE` 检查历史容量。计入新命令后，展开的规范命令合计最多 4 MiB、4,096 条，字节数扣除命令间的逗号。已受理订单的成交和释放不受这项新增准入检查限制。预检只测量规范化后的新命令，实际提交复用计算命令摘要时取得的长度。检查点和恢复仍核对完整原文，计数不作为恢复凭据。
+普通 checkpoint4/5 对新增资金预留、现货预留、保证金预留和 `CASH_CHANGE` 检查历史容量。计入新命令后，展开的规范命令合计最多 4 MiB、4,096 条，字节数扣除命令间的逗号。已受理订单的成交和释放不受这项新增准入检查限制。预检只测量规范化后的新命令，实际提交复用计算命令摘要时取得的长度。检查点和恢复仍核对完整原文，计数不作为恢复凭据。
+
+[`Manager::new_minute_replay`](src/manager.rs) 接受冻结分钟回测的现货或线性永续账户配置。用分段命令日志保存每次估值和资金变动，保持 checkpoint5 的完整字典、命令顺序和原有金额精度。累计 4,096 条、4 MiB 和展开后 16 MiB 的限制不作为该路径的总量门槛。仍需核对单件、预留、保证金和应收项，逐笔守恒，检查字典引用和命令回执。[恢复](src/recovery.rs)由原配置选择同一模式，拒绝原件替换、扩展前缀不符和重复入账。
 
 [checkpoint6](src/finite.rs) 按段保存原命令，每次估值引用同一份 Position 原件中当时可见的精确前缀。累计历史条数和上述 4 MiB 限制不参与这条路径的经济准入，资金和预留守恒仍逐笔检查。单条命令最多 16 KiB，深度上限为 127。检查点按实际收到的规范字节计量，解析及引用共用原文长度的 64 倍工作量。按重放核对回执、语义和成交关系，活动与终态预留合计须与订单索引一致。技术预算不足、关联错误或重放不一致均返回错误，调用方应停止本次计算，禁止将错误记为普通拒单。
 

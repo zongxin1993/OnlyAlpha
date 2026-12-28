@@ -170,7 +170,7 @@ pub(crate) async fn import(
     body: &Value,
     observed: Option<&str>,
 ) -> Result<Value> {
-    acquire(subject, settings, host_writer, body, observed, false).await
+    dispatch(subject, settings, host_writer, body, observed, false).await
 }
 
 pub(crate) async fn query_history(
@@ -180,17 +180,149 @@ pub(crate) async fn query_history(
     body: &Value,
     observed: Option<&str>,
 ) -> Result<Value> {
-    acquire(subject, settings, host_writer, body, observed, true).await
+    dispatch(subject, settings, host_writer, body, observed, true).await
 }
 
-async fn acquire(
+// 整批先核对时间轴。每段沿用自己的意图、恢复路径和封存事务，失败即停止。
+fn incremental_parts(body: &Value, history: bool) -> Result<&[Value]> {
+    let base = body.get("base");
+    if base.is_some() {
+        exact_fields(body, &["base", "segments"])
+    } else {
+        exact_fields(body, &["segments"])
+    }
+    .map_err(PublicationError::Integration)?;
+    let items = body["segments"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or(InvalidRequest)?;
+    let mut next = if let Some(source) = base {
+        super::recorded_parts(source).map_err(PublicationError::Integration)?;
+        let step = items[0]["minutes"].as_u64().ok_or(InvalidRequest)?;
+        let semantic =
+            OnlyBarSemantic::fixed_duration(step.into(), None).map_err(|_| InvalidRequest)?;
+        let end = source["end_ns"].as_i64().ok_or(InvalidRequest)?;
+        if source["bar_semantic"] != semantic.to_record()
+            || source["instrument_id"] != items[0]["instrument_id"]
+            || end % 1_000_000 != 0
+        {
+            return Err(InvalidRequest.into());
+        }
+        Some(end / 1_000_000)
+    } else {
+        None
+    };
+    for item in items {
+        let (_, _, request) = parse_request(item, history)?;
+        let step = i64::from(request.minutes) * 60_000;
+        let (start, end) = (request.start_ms, request.end_ms);
+        if item["instrument_id"] != items[0]["instrument_id"]
+            || item["minutes"] != items[0]["minutes"]
+            || request
+                .instrument
+                .parse::<onlyalpha_domain::identifiers::OnlyInstrumentId>()
+                .is_err()
+            || step == 0
+            || start < 0
+            || start >= end
+            || end.checked_mul(1_000_000).is_none()
+            || start % step != 0
+            || end % step != 0
+            || next.is_some_and(|n| start != n)
+            || (!history && !item["files"].is_object())
+        {
+            return Err(InvalidRequest.into());
+        }
+        next = Some(end);
+    }
+    Ok(items)
+}
+
+async fn dispatch(
     subject: &AuthenticatedSubject,
     settings: &PostgresSettings,
-    host_writer: &ControlWriter,
+    writer: &ControlWriter,
     body: &Value,
     observed: Option<&str>,
     history: bool,
 ) -> Result<Value> {
+    if observed.is_some() || body.get("segments").is_none() {
+        return acquire(subject, settings, writer, body, observed, history, None).await;
+    }
+    let items = incremental_parts(body, history)?;
+    let mut identity = Value::Null;
+    let mut receipts = Vec::new();
+    let mut parts = Vec::new();
+    if let Some(base) = body.get("base") {
+        check_base(subject, settings, base).await?;
+        identity = json!({"expected_type_id":base["expected_type_id"],"source_id":base["source_id"],
+            "environment":base["environment"]});
+        for part in super::recorded_parts(base).map_err(PublicationError::Integration)? {
+            parts.push(json!({"integration_id":part["integration_id"],
+                "integration_revision_fingerprint":part["integration_revision_fingerprint"],
+                "market_data_revision_fingerprint":part["market_data_revision_fingerprint"],
+                "start_ns":part["start_ns"],"end_ns":part["end_ns"]}));
+        }
+    }
+    for request in items {
+        let receipt = acquire(
+            subject,
+            settings,
+            writer,
+            request,
+            None,
+            history,
+            Some(&mut identity),
+        )
+        .await?;
+        parts.push(json!({"integration_id":request["integration_id"],
+            "integration_revision_fingerprint":request["integration_revision_fingerprint"],
+            "market_data_revision_fingerprint":receipt["revision_fingerprint"],
+            "start_ns":receipt["scope"]["start_ns"],"end_ns":receipt["scope"]["end_ns"]}));
+        receipts.push(receipt);
+    }
+    let minutes = items[0]["minutes"].as_u64().ok_or(InvalidRequest)?;
+    let mut source = identity;
+    source["instrument_id"] = items[0]["instrument_id"].clone();
+    source["bar_semantic"] = OnlyBarSemantic::fixed_duration(minutes.into(), None)
+        .map_err(|_| InvalidRequest)?
+        .to_record();
+    source["start_ns"] = parts[0]["start_ns"].clone();
+    source["end_ns"] = parts.last().ok_or(InvalidRequest)?["end_ns"].clone();
+    if parts.len() == 1 {
+        source["kind"] = json!("RECORDED_REVISION");
+        for k in [
+            "integration_id",
+            "integration_revision_fingerprint",
+            "market_data_revision_fingerprint",
+        ] {
+            source[k] = parts[0][k].clone();
+        }
+    } else {
+        source["kind"] = json!("RECORDED_RANGE");
+        source["parts"] = Value::Array(parts);
+    }
+    super::recorded_parts(&source).map_err(PublicationError::Integration)?;
+    if let Some(base) = body.get("base") {
+        check_base(subject, settings, base).await?;
+    }
+    Ok(json!({"source":source,"receipts":receipts}))
+}
+
+// 已有前缀只查证目录和授权。拼接读与回测仍需对每一段做物理复核。
+async fn check_base(
+    subject: &AuthenticatedSubject,
+    settings: &PostgresSettings,
+    base: &Value,
+) -> Result<()> {
+    let mut reader = AuthoritySession::connect(settings).await?;
+    reader
+        .observe(async |tx| super::authorize_backtest_source(tx, subject, base).await)
+        .await
+        .map_err(PublicationError::Integration)
+}
+
+fn parse_request(body: &Value, history: bool) -> Result<(CommandId, &str, FrozenRequest)> {
     let mut fields = vec![
         "integration_id",
         "integration_revision_fingerprint",
@@ -218,6 +350,19 @@ async fn acquire(
         start_ms: body["start_ms"].as_i64().ok_or(InvalidRequest)?,
         end_ms: body["end_ms"].as_i64().ok_or(InvalidRequest)?,
     };
+    Ok((id, revision, request))
+}
+
+async fn acquire(
+    subject: &AuthenticatedSubject,
+    settings: &PostgresSettings,
+    host_writer: &ControlWriter,
+    body: &Value,
+    observed: Option<&str>,
+    history: bool,
+    mut batch: Option<&mut Value>,
+) -> Result<Value> {
+    let (id, revision, request) = parse_request(body, history)?;
     let namespace = settings.semantic_store();
     let mut reader = AuthoritySession::connect(settings).await?;
     let published = reader
@@ -244,6 +389,14 @@ async fn acquire(
     } else {
         &record["installation"]["profile"]
     };
+    if let Some(common) = batch.as_deref_mut() {
+        let identity = json!({"expected_type_id":record["type_id"],"source_id":profile["source_id"],
+            "environment":profile["environment"]});
+        if !common.is_null() && *common != identity {
+            return Err(InvalidRequest.into());
+        }
+        *common = identity;
+    }
     let declaration = &profile["frozen_scope"];
     if !profile["historical_trade_minutes"]
         .as_array()
@@ -485,7 +638,7 @@ async fn acquire(
             Ok::<_, PublicationError>(receipt(&result?, intent.id(), &scope))
         })
         .await?;
-    if history {
+    if history && batch.is_none() {
         let revision = field(&result, "revision_fingerprint")?;
         let verified =
             super::verify_sealed_source(&mut reader, &clickhouse, revision, &scope).await?;
@@ -512,6 +665,43 @@ impl From<PublicationError> for AdmissionError {
             PublicationError::Storage(error) => error.into(),
             PublicationError::AcquisitionInProgress => Self::Conflict,
             PublicationError::OutcomeUnknown { .. } => Self::OutcomeUnknown,
+        }
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    #[test]
+    fn preflight_checks_all_segments_before_any_acquisition() {
+        let request = |start, end, pin: &str| {
+            json!({"integration_id":"31e4d89f-f714-4c68-9fe7-0c453ee347b9",
+            "integration_revision_fingerprint":pin.repeat(64),"instrument_id":"ETHUSDT.BINANCE",
+            "minutes":1,"start_ms":start,"end_ms":end,"files":{"klines":"example"}})
+        };
+        let batch = json!({"segments":[request(0,60_000,"a"),request(60_000,180_000,"b")]});
+        assert_eq!(incremental_parts(&batch, false).unwrap().len(), 2);
+        assert!(incremental_parts(&batch, true).is_err());
+        let mut append = json!({"base":{"kind":"RECORDED_REVISION","source_id":"binance.spot.market_data.live","environment":"GLOBAL",
+            "expected_type_id":"binance.spot.market_data","instrument_id":"ETHUSDT.BINANCE",
+            "integration_id":batch["segments"][0]["integration_id"],"integration_revision_fingerprint":"a".repeat(64),
+            "bar_semantic":OnlyBarSemantic::fixed_duration(1.into(),None).unwrap().to_record(),
+            "market_data_revision_fingerprint":"e".repeat(64),"start_ns":0,"end_ns":60_000_000_000_i64},
+            "segments":[batch["segments"][1]]});
+        assert_eq!(incremental_parts(&append, false).unwrap().len(), 1);
+        append["segments"][0]["start_ms"] = json!(0);
+        assert!(incremental_parts(&append, false).is_err());
+        for (key, v) in [
+            ("start_ms", json!(0)),
+            ("start_ms", json!(120000)),
+            ("end_ms", json!(60001)),
+            ("minutes", json!(0)),
+            ("instrument_id", json!("BTCUSDT.BINANCE")),
+            ("integration_revision_fingerprint", json!("bad")),
+        ] {
+            let mut bad = batch.clone();
+            bad["segments"][1][key] = v;
+            assert!(incremental_parts(&bad, false).is_err());
         }
     }
 }

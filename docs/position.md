@@ -35,6 +35,10 @@ The Rust `position` Manager implements `Clone` only as an independent in-memory 
 
 `Manager::current_exposure()` returns only the complete current `accounts` and `allocations` book projections. It uses the same private row builder as the corresponding fields of `state()`, including all Cluster and Unallocated books, original `Book::record`, reservation holds, restrictions, Broker caps and reconciliation blocks. It omits retained command, receipt and closed-cycle history from this query; no book, amount, cost or availability is reconstructed by another owner. The complete `state()` value, canonical checkpoint bytes/hash and original restore/admission paths are unchanged. The view is independent read-only data, never a Ready/source proof, new admission, valuation effect or durable write capability.
 
+### 冻结分钟回测持仓
+
+[分钟回放构造入口](../crates/position/src/manager.rs)只接受单标的单簇的现货与永续配置。完整命令在内存中分段保存。检查点按原顺序给出全部命令，恢复时用相同模式重演，核对持仓、预留、成交归属和对账状态。已结束的周期和历史命令数量不计入新增风险的活动容量。待履约预留和当前分配仍受原约束。
+
 ### 有限现金持仓及估值原件
 
 [`Manager::new_finite_cash`](../crates/position/src/finite.rs) 仅由已核实的 Execution 配置 5 选择。持仓配置为 schema 1、单簇、单标的、单位乘数。成交须有簇归属且整笔终结，平仓成交量须等于该订单剩余预留。未释放责任、对账状态、可卖量、成本、盈亏和费用仍走原交易处理。已结束周期与已消费预留保留原身份及其全部事实，累计数量不再限制新增风险。普通构造继续执行原配置的限制。

@@ -52,22 +52,72 @@ pub fn execution_advertised(kind: RunCommandKind, descriptor: &Value) -> Result<
 
 /// 只检查声明和原探针是否逐项匹配。正式执行还必须验证原映像、签发清单和作业绑定。
 pub fn backtest_execution_advertised(profile: &str, descriptor: &Value) -> Result<bool> {
-    let contract = match profile {
+    advertises(descriptor, &backtest_capability(profile)?)
+}
+
+fn backtest_capability(profile: &str) -> Result<Value> {
+    Ok(execution_capability(match profile {
         super::BACKTEST_PROFILE => FINITE_SPOT,
         _ => Profile::parse(profile)?.contract(),
-    };
-    advertises(descriptor, &execution_capability(contract))
+    }))
+}
+
+/// 仅供已通过 verify_retained_native 或实际映像检查的描述使用。读原探针不产生执行权。
+pub(super) fn verified_backtest_probe<'a>(
+    profile: &str,
+    installed: &'a Value,
+) -> Result<&'a Value> {
+    let capability = backtest_capability(profile)?;
+    installed["tested_core"]["probe"]["executions"]
+        .as_array()
+        .ok_or(Error::Corrupt)?
+        .iter()
+        .find(|row| row["capability"] == capability)
+        .map(|row| &row["evidence"])
+        .ok_or(Error::Missing)
 }
 
 fn advertises(descriptor: &Value, wanted: &Value) -> Result<bool> {
-    Ok(verified_declarations(descriptor)?
+    Ok(verified_declarations(descriptor, ProbeSource::Current)?
         .as_array()
         .is_some_and(|entries| entries.contains(wanted)))
 }
 
-pub(super) fn verified_declarations(descriptor: &Value) -> Result<Value> {
+enum ProbeSource {
+    Current,
+    Retained,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MarketProbe<'a> {
+    pub(super) size: u64,
+    pub(super) sha256: &'a str,
+}
+
+impl MarketProbe<'_> {
+    pub(super) const CURRENT: Self = Self {
+        size: PROBE_SIZE as u64,
+        sha256: PROBE_SHA256,
+    };
+}
+
+/// 只有原代际清单绑定的目录和测试闭包可以提供历史探针身份。
+/// 此处只查证回执，不给当前映像安装或执行能力。
+pub(super) fn retained_declarations(descriptor: &Value, catalog_id: &str) -> Result<Value> {
+    let tested = &descriptor["tested_core"];
+    if super::checked_digest(&descriptor["catalog"], "catalog_generation_fingerprint")?
+        != catalog_id
+        || tested["catalog_generation_fingerprint"] != catalog_id
+    {
+        return Err(Error::Corrupt);
+    }
+    super::checked_digest(tested, "closure_fingerprint")?;
+    verified_declarations(descriptor, ProbeSource::Retained)
+}
+
+fn verified_declarations(descriptor: &Value, source: ProbeSource) -> Result<Value> {
     let probe = &descriptor["tested_core"]["probe"];
-    let declared = capabilities_for_probe(probe)?;
+    let declared = capabilities_for_probe(probe, source)?;
     if descriptor["catalog"]["installed_probe"] != *probe
         || descriptor["loaded_image"]["execution_capabilities"] != declared
     {
@@ -119,7 +169,7 @@ impl LoadedRuntime {
         });
         let tested_core = digest(&core)?;
         let installed_probe = installed_probe(&image_sha)?;
-        let capabilities = capabilities_for_probe(&installed_probe)?;
+        let capabilities = capabilities_for_probe(&installed_probe, ProbeSource::Current)?;
         let build_handoff = json!({
             "schema_version": super::build_evidence::VERSION,
             "contract": super::build_evidence::CONTRACT,
@@ -300,7 +350,7 @@ fn installed_probe(image_sha: &str) -> Result<Value> {
 
 /// Historical reads use the original test evidence, never the adapters or test
 /// results of the observing process. The 3.2 input-only record stays unchanged.
-fn capabilities_for_probe(probe: &Value) -> Result<Value> {
+fn capabilities_for_probe(probe: &Value, source: ProbeSource) -> Result<Value> {
     let input = json!({
         "contract":"ONLYALPHA_NATIVE_RUST_RESEARCH_PROBE_V1",
         "expression":"Mean($close, 3)", "input":["2","6","10","14"],
@@ -321,6 +371,10 @@ fn capabilities_for_probe(probe: &Value) -> Result<Value> {
     }
     // 同一 kind 可有多个独立契约。重复、错序以及借用另一契约的探针均拒绝。
     let mut allowed = JOBS.into_iter();
+    let mut market = match source {
+        ProbeSource::Current => Some(MarketProbe::CURRENT),
+        ProbeSource::Retained => None,
+    };
     for execution in executions {
         exact_fields(execution, &["capability", "evidence"])?;
         let pair = &execution["capability"];
@@ -328,33 +382,51 @@ fn capabilities_for_probe(probe: &Value) -> Result<Value> {
         if !allowed.any(|next| next == contract) || *pair != execution_capability(contract) {
             return Err(Error::Corrupt);
         }
-        verify_execution_probe(pair, &execution["evidence"])?;
+        let evidence = &execution["evidence"];
+        // 同代际所有回测探针必须使用同一个组件。研究探针无需市场工件。
+        if market.is_none() && pair["kind"] == "BACKTEST" {
+            let sha256 = text(evidence, "artifact_sha256")?;
+            let size = evidence["artifact_size"].as_u64().ok_or(Error::Corrupt)?;
+            if !super::is_digest(sha256) || size == 0 {
+                return Err(Error::Corrupt);
+            }
+            market = Some(MarketProbe { size, sha256 });
+        }
+        verify_execution_probe(pair, evidence, market)?;
         capabilities.push(pair.clone());
     }
     Ok(Value::Array(capabilities))
 }
 
-fn verify_execution_probe(pair: &Value, evidence: &Value) -> Result<()> {
+fn verify_execution_probe(
+    pair: &Value,
+    evidence: &Value,
+    market: Option<MarketProbe<'_>>,
+) -> Result<()> {
     exact_fields(pair, &["kind", "contract"])?;
     let contract = text(pair, "contract")?;
     let content = text(evidence, "content_sha256")?;
-    let expected = match (text(pair, "kind")?, contract) {
-        ("RESEARCH", TIME_SERIES) => json!({
+    let expected = match (text(pair, "kind")?, contract, market) {
+        ("RESEARCH", TIME_SERIES, _) => json!({
             "contract":"ONLYALPHA_TIME_SERIES_EXECUTION_PROBE_V1",
             "complete_pairs":[4,4], "altered_body_rejected":true,
             "altered_binding_rejected":true, "content_sha256":content,
         }),
-        ("BACKTEST", FINITE_SPOT) => json!({
+        ("BACKTEST", FINITE_SPOT, Some(market)) => json!({
             "contract":"ONLYALPHA_SPOT_EXECUTION_PROBE_V2",
             "execution_config_version":5, "account_checkpoint_version":6, "final_quantity":"0",
             "bars":6, "trades":2, "fill_sequences":[4,6],
             "fees":"0.00200000", "final_cash":"9999.99760000",
-            "artifact_size":PROBE_SIZE, "artifact_sha256":PROBE_SHA256,
+            "artifact_size":market.size, "artifact_sha256":market.sha256,
             "altered_body_rejected":true, "altered_binding_rejected":true,
             "content_sha256":content,
         }),
-        ("BACKTEST", minute::SPOT_CONTRACT | minute::USDM_CONTRACT) => {
-            return minute::probe::verify(Profile::from_contract(contract)?, evidence);
+        ("BACKTEST", minute::SPOT_CONTRACT | minute::USDM_CONTRACT, Some(market)) => {
+            return minute::probe::verify_bound(
+                Profile::from_contract(contract)?,
+                evidence,
+                market,
+            );
         }
         _ => return Err(Error::Corrupt),
     };
@@ -738,4 +810,106 @@ pub(super) fn verify_post_link(bytes: &[u8], profile: &str) -> Result<()> {
         return Err(Error::WrongImage);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    fn probes(size: u64, sha: &str) -> Value {
+        let content = hash(b"controlled economic result");
+        json!({
+            "contract":EXECUTION_PROBE, "input_admission":probe().unwrap(),
+            "executions":[
+                {"capability":execution_capability(FINITE_SPOT), "evidence":{
+                    "contract":"ONLYALPHA_SPOT_EXECUTION_PROBE_V2",
+                    "execution_config_version":5, "account_checkpoint_version":6,
+                    "final_quantity":"0", "bars":6, "trades":2, "fill_sequences":[4,6],
+                    "fees":"0.00200000", "final_cash":"9999.99760000",
+                    "artifact_size":size, "artifact_sha256":sha,
+                    "altered_body_rejected":true, "altered_binding_rejected":true,
+                    "content_sha256":content
+                }},
+                {"capability":execution_capability(minute::SPOT_CONTRACT), "evidence":{
+                    "contract":"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1",
+                    "profile":Profile::Spot.name(), "market":Profile::Spot.market(),
+                    "execution_config_version":4, "account_checkpoint_version":5,
+                    "bars":12, "trades":2, "fill_sequences":[2,12], "fees":"0.00000000",
+                    "funding":"NOT_APPLICABLE", "final_cash":"1000.02000000",
+                    "artifact_size":size, "artifact_sha256":sha,
+                    "altered_body_rejected":true, "altered_binding_rejected":true,
+                    "content_sha256":content, "execution_market_sha256":hash(b"market"),
+                    "model_sha256":hash(b"model"), "rule_binding_sha256":hash(b"binding")
+                }}
+            ]
+        })
+    }
+
+    fn seal(probe: &Value) -> (Value, String) {
+        let catalog = signed(
+            json!({"installed_probe":probe}),
+            "catalog_generation_fingerprint",
+        )
+        .unwrap();
+        let id = text(&catalog, "catalog_generation_fingerprint")
+            .unwrap()
+            .to_owned();
+        let tested = signed(
+            json!({"probe":probe, "catalog_generation_fingerprint":id}),
+            "closure_fingerprint",
+        )
+        .unwrap();
+        let descriptor = json!({
+            "catalog":catalog, "tested_core":tested,
+            "loaded_image":{"execution_capabilities":[
+                {"kind":"RESEARCH","contract":INPUT},execution_capability(FINITE_SPOT),
+                execution_capability(minute::SPOT_CONTRACT)
+            ]}
+        });
+        (descriptor, id)
+    }
+
+    #[test]
+    fn retained_market_identity_never_authorizes_new_work() {
+        let (old, id) = seal(&probes(678, &hash(b"previous market")));
+        assert!(retained_declarations(&old, &id).is_ok());
+        let current = seal(&probes(PROBE_SIZE as u64, PROBE_SHA256)).0;
+        assert_eq!(retained_declarations(&current, &id), Err(Error::Corrupt));
+        assert!(verified_backtest_probe(Profile::Usdm.name(), &old).is_err());
+        for profile in [super::super::BACKTEST_PROFILE, Profile::Spot.name()] {
+            let retained = verified_backtest_probe(profile, &old).unwrap();
+            assert_eq!(retained["artifact_sha256"], hash(b"previous market"));
+            assert_eq!(retained["artifact_size"], 678);
+            assert_eq!(
+                backtest_execution_advertised(profile, &old),
+                Err(Error::Corrupt)
+            );
+            assert_eq!(backtest_execution_advertised(profile, &current), Ok(true));
+        }
+        let mut altered = old.clone();
+        altered["tested_core"]["closure_fingerprint"] = json!(hash(b"wrong closure"));
+        assert_eq!(retained_declarations(&altered, &id), Err(Error::Corrupt));
+        let mut altered = old;
+        altered["catalog"]["installed_probe"]["executions"][0]["evidence"]["artifact_size"] =
+            json!(679);
+        assert_eq!(retained_declarations(&altered, &id), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn retained_market_rejects_mixed_artifacts_and_altered_economics() {
+        let original = probes(678, &hash(b"previous market"));
+        for (index, field, value) in [
+            (0, "artifact_size", json!(0)),
+            (0, "artifact_sha256", json!("invalid")),
+            (1, "artifact_size", json!(679)),
+            (1, "artifact_sha256", json!(PROBE_SHA256)),
+            (1, "final_cash", json!("0")),
+            (0, "altered_binding_rejected", json!(false)),
+        ] {
+            let mut changed = original.clone();
+            changed["executions"][index]["evidence"][field] = value;
+            let (descriptor, id) = seal(&changed);
+            assert_eq!(retained_declarations(&descriptor, &id), Err(Error::Corrupt));
+        }
+    }
 }

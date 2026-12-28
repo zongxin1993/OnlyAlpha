@@ -126,6 +126,15 @@ impl PerpetualBacktestTask<'_> {
         self.task.run(consume)
     }
 
+    /// 只按收盘事件计数。None 表示段边界，保留当前资金费、委托和经济会话。
+    pub fn run_segment(
+        &mut self,
+        rows: std::num::NonZeroUsize,
+        consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<(), Error>,
+    ) -> Result<Option<TradingRunState>, TradingRunError> {
+        self.task.market_segment(rows, consume)
+    }
+
     /// 读取已应用的经济事实和当前账户状态。
     pub fn session(&self) -> &Session {
         self.task.execution().owner().session()

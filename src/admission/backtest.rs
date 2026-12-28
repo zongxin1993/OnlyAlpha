@@ -49,17 +49,30 @@ pub(crate) fn execution_axis_rule() -> Result<String> {
 /// 收盘轴与 Runtime 的十进制纳秒字符串逐点对应，成交及拒绝数量必须等执行后核对。
 pub(crate) fn result_plan(source: &Value) -> Result<Value> {
     let (start, end) = preparation::sample_window(source)?;
-    let mut axis = Vec::new();
+    // 冻结的是有序区间的摘要，逐点填入规范数组，避免把整条轴当成准备报文。
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut pair = String::with_capacity(48);
+    let mut axis = Sha256::new();
+    axis.update(b"[");
+    let mut rows = 0u64;
     let mut open = start;
     while open < end {
         let close = open
             .checked_add(preparation::MINUTE_NS)
             .ok_or(Error::Invalid)?;
-        axis.push(json!([open.to_string(), close.to_string()]));
+        if rows > 0 {
+            axis.update(b",");
+        }
+        // 只包含有符号十进制纳秒的规范字符串，无需逐行构造 JSON 树。
+        pair.clear();
+        write!(pair, r#"["{open}","{close}"]"#).map_err(|_| Error::Corrupt)?;
+        axis.update(pair.as_bytes());
+        rows += 1;
         open = close;
     }
-    let rows = axis.len();
-    let fingerprint = digest(&Value::Array(axis))?;
+    axis.update(b"]");
+    let fingerprint: String = axis.finalize().iter().map(|b| format!("{b:02x}")).collect();
     let mut members = Vec::with_capacity(4);
     for role in [
         "CAUSAL_EVIDENCE",
@@ -168,13 +181,16 @@ impl AdmissionService {
                 if version == 4 {
                     let release = hold.manifest();
                     if release["market"] != input["market"]
-                        || release["model"]["entry_point"] != callback["entry_point"]
+                        || !crate::runtime_generation::permits_minute_callback(release,&callback["entry_point"])
+                        || (callback["entry_point"]==strategy::MOVING_AVERAGE_ENTRY &&
+                            callback["definition"]["params"].as_object().is_none_or(|p|p.len()!=3))
                         || release["artifact_sha256"] != callback["executable_sha256"]
                     {
                         return Err(Error::Conflict);
                     }
                 }
-                if version != 4 && callback["entry_point"] != strategy::MOVING_AVERAGE_ENTRY {
+                if version != 4 && (callback["entry_point"] != strategy::MOVING_AVERAGE_ENTRY ||
+                    callback["definition"]["params"].as_object().is_none_or(|p|p.len()!=1)) {
                     return Err(Error::Conflict);
                 }
                 if version == 3 && hold.manifest()["market_rule"]["instrument"] != input["source"]["instrument_id"] {
@@ -344,6 +360,9 @@ pub(crate) fn validate_input(input: &Value, preparation: &CommandId) -> Result<C
     ];
     if input["schema_version"] == 4 {
         fields.push("market");
+        if input.get("initial_cash").is_some() {
+            fields.push("initial_cash");
+        }
     }
     exact_fields(input, &fields)?;
     let command = CommandId::parse(text(&input["backtest_command_id"])?)?;
@@ -388,62 +407,65 @@ pub(crate) fn validate_input(input: &Value, preparation: &CommandId) -> Result<C
         _ => return Err(Error::Invalid),
     }
     let source = &input["source"];
-    let mut fields = vec![
-        "integration_id",
-        "integration_revision_fingerprint",
-        "expected_type_id",
-        "source_id",
-        "environment",
-        "instrument_id",
-    ];
-    if version >= 3 {
-        fields.extend([
-            "kind",
-            "market_data_revision_fingerprint",
-            "bar_semantic",
-            "start_ns",
-            "end_ns",
-        ]);
-        let start = source["start_ns"].as_i64().ok_or(Error::Invalid)?;
-        let end = source["end_ns"].as_i64().ok_or(Error::Invalid)?;
-        let semantic = onlyalpha_domain::market::OnlyBarSemantic::fixed_duration(1.into(), None)
-            .map_err(|_| Error::Corrupt)?;
-        if source["kind"] != "RECORDED_REVISION"
-            || start >= end
-            || start.rem_euclid(60_000_000_000) != 0
-            || end.rem_euclid(60_000_000_000) != 0
-            || source["bar_semantic"] != semantic.to_record()
+    if version == 2 {
+        exact_fields(
+            source,
+            &[
+                "integration_id",
+                "integration_revision_fingerprint",
+                "expected_type_id",
+                "source_id",
+                "environment",
+                "instrument_id",
+            ],
+        )?;
+        CommandId::parse(text(&source["integration_id"])?)?;
+        pin(&source["integration_revision_fingerprint"])?;
+    } else {
+        crate::market_source::recorded_parts(source)?;
+        let (start, end) = preparation::sample_window(source)?;
+        if version == 3
+            && (source["kind"] != "RECORDED_REVISION"
+                || end - start > 1440 * preparation::MINUTE_NS)
         {
             return Err(Error::Invalid);
         }
-        pin(&source["market_data_revision_fingerprint"])?;
     }
-    exact_fields(source, &fields)?;
     if version == 4 {
         use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
-        let (instrument, kind, source_id) =
-            match (input["market"].as_str(), input["profile"].as_str()) {
-                (Some("BINANCE_SPOT"), Some(MINUTE_SPOT_PROFILE)) => (
-                    "BTCUSDT.BINANCE",
-                    crate::integration::SPOT_TYPE,
-                    "binance.spot.market_data.live",
-                ),
-                (Some("BINANCE_USDM"), Some(MINUTE_USDM_PROFILE)) => (
-                    crate::integration::USDM_INSTRUMENT,
-                    crate::integration::USDM_CONTRACT_TYPE,
-                    crate::integration::USDM_CONTRACT_TYPE,
-                ),
-                _ => return Err(Error::Invalid),
-            };
+        let (kind, source_id) = match (input["market"].as_str(), input["profile"].as_str()) {
+            (Some("BINANCE_SPOT"), Some(MINUTE_SPOT_PROFILE)) => (
+                crate::integration::SPOT_TYPE,
+                "binance.spot.market_data.live",
+            ),
+            (Some("BINANCE_USDM"), Some(MINUTE_USDM_PROFILE)) => (
+                crate::integration::USDM_CONTRACT_TYPE,
+                crate::integration::USDM_CONTRACT_TYPE,
+            ),
+            _ => return Err(Error::Invalid),
+        };
         let (start, end) = preparation::sample_window(source)?;
         let day = 1440 * preparation::MINUTE_NS;
-        if source["instrument_id"] != instrument
+        let spot = input["market"] == "BINANCE_SPOT";
+        if let Some(cash) = input.get("initial_cash") {
+            crate::worker::minute::calculation::cash_text(cash).map_err(|_| Error::Invalid)?;
+        }
+        if (spot && !crate::market_source::spot_pair(text(&source["instrument_id"])?))
+            || (!spot
+                && (source["instrument_id"] != crate::integration::USDM_INSTRUMENT
+                    || crate::market_source::recorded_parts(source)?
+                        .iter()
+                        .any(|p| {
+                            let Some(t) = p["start_ns"].as_i64() else {
+                                return true;
+                            };
+                            t % day != 0 || t.checked_add(day) != p["end_ns"].as_i64()
+                        })))
             || source["expected_type_id"] != kind
             || source["source_id"] != source_id
             || source["environment"] != "GLOBAL"
             || start < 0
-            || start % day != 0
-            || end - start != day
+            || end - start < 3 * preparation::MINUTE_NS
             || origin["kind"] != "MANUAL_STRATEGY"
         {
             return Err(Error::Invalid);
@@ -455,8 +477,6 @@ pub(crate) fn validate_input(input: &Value, preparation: &CommandId) -> Result<C
     {
         return Err(Error::Invalid);
     }
-    CommandId::parse(text(&source["integration_id"])?)?;
-    pin(&source["integration_revision_fingerprint"])?;
     text(&source["environment"])?;
     Ok(command)
 }
@@ -532,6 +552,16 @@ mod tests {
         input["profile"] = json!("BTC_SPOT_MINUTE_BACKTEST_V1");
         input["expected_active_generation"] = json!("e".repeat(64));
         validate_input(&input, &preparation).unwrap();
+        let mut other = input.clone();
+        other["source"]["instrument_id"] = json!("ETHUSDT.BINANCE");
+        other["source"]["start_ns"] = json!(60_000_000_000_i64);
+        other["source"]["end_ns"] = json!(172_800_000_000_000_i64);
+        other["initial_cash"] = json!("2500.25");
+        validate_input(&other, &preparation).unwrap();
+        for v in ["0", "-1", "0.000000001", "1e5"] {
+            other["initial_cash"] = json!(v);
+            assert!(validate_input(&other, &preparation).is_err());
+        }
         let mut mixed = input.clone();
         mixed["market"] = json!("BINANCE_USDM");
         mixed["profile"] = json!("BTC_USDM_MINUTE_BACKTEST_V1");

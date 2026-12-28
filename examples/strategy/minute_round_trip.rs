@@ -1,4 +1,4 @@
-//! 单日两次信号。策略参数来自冻结定义，价格和时间不从未来行情推断。
+//! 窗口内两次信号。策略参数来自冻结定义，价格和时间不从未来行情推断。
 
 use onlyalpha_domain::{
     enums::{OnlyOrderSide, OnlyTimeInForce},
@@ -34,19 +34,23 @@ enum Signal {
     Hold,
 }
 
-fn signal(ctx: &InstrumentContext<'_>, instrument: &str, count: usize) -> StrategyResult<Signal> {
+fn signal(ctx: &InstrumentContext<'_>, spot: bool) -> StrategyResult<Signal> {
     let (Some(StrategyParameter::Integer(open)), Some(StrategyParameter::Integer(close))) =
         (ctx.params.get("open_at_ns"), ctx.params.get("close_at_ns"))
     else {
         return Err(StrategyError::InvalidInput("minute signals required"));
     };
     const MINUTE: i64 = 60_000_000_000;
-    if ctx.params.len() != count
+    if ctx.params.len() != 5
         || *open <= 0
         || open >= close
         || open % MINUTE != 0
         || close % MINUTE != 0
-        || ctx.instrument.to_string() != instrument
+        || (if spot {
+            !ctx.instrument.to_string().ends_with("USDT.BINANCE")
+        } else {
+            ctx.instrument.to_string() != "BTCUSDT-PERP.BINANCE"
+        })
         || ctx.time.as_of != ctx.time.visible_until
         || ctx.account.timestamp != ctx.time.as_of
     {
@@ -77,7 +81,7 @@ impl InstrumentStrategy for SpotRoundTrip {
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
         let target = positive(ctx, "target_quantity")?;
-        match signal(ctx, "BTCUSDT.BINANCE", 3)? {
+        match signal(ctx, true)? {
             Signal::Open => InstrumentDecision::target_quantity(target, "open-spot"),
             Signal::Close => InstrumentDecision::target_quantity("0".parse()?, "close-spot"),
             Signal::Hold => InstrumentDecision::hold("hold-spot"),
@@ -94,24 +98,23 @@ impl InstrumentStrategy for UsdmDayLong {
         let quantity = positive(ctx, "quantity")?;
         let buy = positive(ctx, "buy_limit")?;
         let sell = positive(ctx, "sell_limit")?;
-        let (side, effect, constraint, price, reason) =
-            match signal(ctx, "BTCUSDT-PERP.BINANCE", 5)? {
-                Signal::Open => (
-                    OnlyOrderSide::Buy,
-                    OnlyPositionEffect::Open,
-                    OnlyExposureConstraint::None,
-                    buy,
-                    "open on day signal",
-                ),
-                Signal::Close => (
-                    OnlyOrderSide::Sell,
-                    OnlyPositionEffect::Close,
-                    OnlyExposureConstraint::ReduceOnly,
-                    sell,
-                    "reduce on day signal",
-                ),
-                Signal::Hold => return InstrumentDecision::hold("hold-perpetual"),
-            };
+        let (side, effect, constraint, price, reason) = match signal(ctx, false)? {
+            Signal::Open => (
+                OnlyOrderSide::Buy,
+                OnlyPositionEffect::Open,
+                OnlyExposureConstraint::None,
+                buy,
+                "open on day signal",
+            ),
+            Signal::Close => (
+                OnlyOrderSide::Sell,
+                OnlyPositionEffect::Close,
+                OnlyExposureConstraint::ReduceOnly,
+                sell,
+                "reduce on day signal",
+            ),
+            Signal::Hold => return InstrumentDecision::hold("hold-perpetual"),
+        };
         let execution = OnlyExecutionIntent::new(
             side,
             OnlyPositionSide::Long,

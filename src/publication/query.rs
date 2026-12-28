@@ -1,5 +1,5 @@
 //! 常驻宿主的授权查询。任务状态不触碰报告，只有完整冷读才能交付指定原件。
-use super::{BACKTEST, DESCRIPTOR_LIMIT, Error, LIMIT, RESEARCH, Result, pin};
+use super::{BACKTEST, DESCRIPTOR_LIMIT, Error, RESEARCH, ROW_BYTES, Result, pin};
 use crate::{
     admission::{AuthenticatedSubject, CommandId, RunCommandKind},
     memory::{MemoryCharge, MemoryManager, MemoryReservation},
@@ -7,21 +7,50 @@ use crate::{
 };
 use onlyalpha_json::{Value, json};
 
-// 规范原文不含未转义控制字符，再封装至多为双倍字节。另留出描述符与回执空间。
-pub(crate) const REPORT_FRAME: usize = 2 * (LIMIT + DESCRIPTOR_LIMIT) + (64 << 10);
-// 按原件逻辑字节计费。规格和准入各 8 MiB，清单 1 MiB，另有冻结绑定和四份描述符。
+// 规格和准入各 8 MiB，清单 1 MiB，另有冻结绑定和四份描述符。
 const HEADER_BYTES: usize = (17 << 20) + BINDING_LIMIT + 4 * DESCRIPTOR_LIMIT;
-// 原件与复核副本、一次最大成员接收缓冲和待交付响应均由同一份额度覆盖。
-const REPORT_BYTES: usize = 2 * (HEADER_BYTES + LIMIT) + LIMIT + REPORT_FRAME;
+const ENVELOPE: usize = 2 * DESCRIPTOR_LIMIT + (64 << 10);
 
-pub(crate) fn report_manager() -> MemoryManager {
-    MemoryManager::new(REPORT_BYTES).expect("报告容量为正")
+pub(crate) fn report_frame() -> usize {
+    crate::memory::logical_limit()
 }
 
-fn reserve_report(manager: &MemoryManager) -> Result<MemoryReservation> {
+pub(crate) fn report_manager() -> MemoryManager {
+    MemoryManager::new(report_frame()).expect("报告容量为正")
+}
+
+// 先保护有固定上限的头部。原件长度只取自同一已授权快照内的实际物理行。
+pub(crate) fn reserve_report(manager: &MemoryManager) -> Result<MemoryReservation> {
     manager
-        .try_reserve(MemoryCharge::workspace(REPORT_BYTES))
+        .try_reserve(MemoryCharge::workspace(2 * HEADER_BYTES))
         .map_err(|_| Error::BudgetExceeded)
+}
+
+pub(crate) fn charge_report(
+    held: &mut MemoryReservation,
+    bytes: usize,
+    physical: usize,
+    member: usize,
+) -> Result<()> {
+    if physical > ROW_BYTES || physical > member || member > bytes {
+        return Err(Error::BudgetExceeded);
+    }
+    let workspace = bytes
+        .checked_add(HEADER_BYTES)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(Error::BudgetExceeded)?;
+    // 原文已经过规范 JSON 编码。再次作为字符串交付时至多翻倍，另计描述符和外层回执。
+    let transfer = member
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(ENVELOPE))
+        .and_then(|n| n.checked_add(physical))
+        .ok_or(Error::BudgetExceeded)?;
+    held.resize(MemoryCharge {
+        workspace,
+        transfer,
+        candidate: 0,
+    })
+    .map_err(|_| Error::BudgetExceeded)
 }
 
 pub(crate) async fn snapshot(
@@ -152,7 +181,7 @@ mod tests {
     async fn invalid_member_requests_fail_before_reserving_or_opening_a_session() {
         use RunCommandKind::{Backtest, Research};
 
-        let manager = report_manager();
+        let manager = MemoryManager::new(2 * HEADER_BYTES).unwrap();
         let _held = reserve_report(&manager).unwrap();
         let subject = AuthenticatedSubject::from_authenticated_identity("owner").unwrap();
         let run = CommandId::parse(RUN).unwrap();
@@ -233,8 +262,49 @@ mod tests {
     }
 
     #[test]
+    fn cold_read_accounts_for_physical_rows_replay_and_escaped_response() {
+        let manager = MemoryManager::new(128 << 20).unwrap();
+        let mut held = reserve_report(&manager).unwrap();
+        assert_eq!(manager.usage().reserved.workspace, 2 * HEADER_BYTES);
+        charge_report(&mut held, 8 << 20, 1 << 20, 3 << 20).unwrap();
+        let previous = manager.usage();
+        assert_eq!(previous.reserved.workspace, 2 * (HEADER_BYTES + (8 << 20)));
+        assert_eq!(previous.reserved.transfer, (7 << 20) + ENVELOPE);
+        for (size, physical, largest) in [
+            (64 << 20, 4 << 20, 16 << 20),
+            (usize::MAX, 1, 1),
+            (10, 3, 2),
+            (10, 1, 11),
+        ] {
+            assert!(matches!(
+                charge_report(&mut held, size, physical, largest),
+                Err(Error::BudgetExceeded)
+            ));
+            assert_eq!(manager.usage(), previous);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn multi_segment_result_fits_default_without_allocating_the_bodies() {
+        let manager = MemoryManager::new(crate::memory::DEFAULT_BYTES).unwrap();
+        let mut held = reserve_report(&manager).unwrap();
+        let sizes = [264_821_455usize, 320_818_331, 333_171_279, 763_362_071];
+        let total = sizes.iter().sum::<usize>();
+        let largest = sizes[3];
+        charge_report(&mut held, total, 4 << 20, largest).unwrap();
+        assert_eq!(
+            manager.usage().reserved.total().unwrap(),
+            2 * (HEADER_BYTES + total + largest) + (4 << 20) + ENVELOPE
+        );
+        assert!(charge_report(&mut held, total, ROW_BYTES + 1, largest).is_err());
+        drop(held);
+        assert_eq!(manager.usage().reserved, MemoryCharge::default());
+    }
+
+    #[test]
     fn report_capacity_is_held_until_delivery_or_abandonment() {
-        let manager = report_manager();
+        let manager = MemoryManager::new(2 * HEADER_BYTES).unwrap();
         let held = reserve_report(&manager).unwrap();
         assert!(matches!(
             reserve_report(&manager),

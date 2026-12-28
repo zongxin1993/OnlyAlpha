@@ -75,18 +75,28 @@ pub fn source_step_digest(
     outputs: &str,
     witness: Option<&str>,
 ) -> String {
-    digest(&json!([
-        "SIMULATION_SOURCE_STEP_V1",
-        previous,
-        sequence,
+    // 直接借用完整输入，保持原七项规范数组的编码与顺序。
+    onlyalpha_domain::execution_history::record_array_digest([
+        &json!("SIMULATION_SOURCE_STEP_V1"),
+        &json!(previous),
+        &json!(sequence),
         input,
-        facts,
-        outputs,
-        witness
-    ]))
+        &json!(facts),
+        &json!(outputs),
+        &json!(witness),
+    ])
 }
 
 pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Result<BigInt, Error> {
+    input_clocks(previous, scope, input).map(|(visible, _)| visible)
+}
+
+fn input_clocks(
+    previous: &BigInt,
+    scope: &Scope,
+    input: &Value,
+) -> Result<(BigInt, Option<BigInt>), Error> {
+    let mut event = None;
     let row = input.as_array().ok_or_else(|| err("BROKER_SOURCE_INPUT"))?;
     let at = match (row.first().and_then(Value::as_str), row.len()) {
         (Some("CLOCK" | "DRAIN"), 2) => integer(&row[1], false)?,
@@ -120,6 +130,7 @@ pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Res
             if !bar.is_closed() {
                 return Err(err("BROKER_SOURCE_BAR"));
             }
+            event = Some(OnlyTimestamp::from_datetime(*bar.ts_event()).to_unix_nanos());
             OnlyTimestamp::from_datetime(*bar.ts_init()).to_unix_nanos()
         }
         (Some("COMMAND" | "NOT_READY"), 2) => {
@@ -138,7 +149,7 @@ pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Res
     if &at < previous {
         return Err(err("BROKER_SOURCE_TIME_REGRESSION"));
     }
-    Ok(at)
+    Ok((at, event))
 }
 
 pub fn check_admission_clock(
@@ -233,14 +244,12 @@ impl SourceHistory {
         if self.drained && input[0] != "PUBLISHED" {
             return Err(err("BROKER_SOURCE_AFTER_DRAIN"));
         }
-        let now = source_input_time(&self.now, &self.scope, input)?;
+        let (now, event) = input_clocks(&self.now, &self.scope, input)?;
         let economic_clock = match input[0].as_str() {
-            Some("BAR") => {
-                let bar = OnlyBar::from_record(&input[2]).map_err(|_| err("BROKER_SOURCE_BAR"))?;
-                self.economic_clock
-                    .clone()
-                    .max(OnlyTimestamp::from_datetime(*bar.ts_event()).to_unix_nanos())
-            }
+            Some("BAR") => self
+                .economic_clock
+                .clone()
+                .max(event.ok_or_else(|| err("BROKER_SOURCE_BAR"))?),
             Some("CLOCK" | "OPEN") => now.clone(),
             _ => self.economic_clock.clone(),
         };
@@ -513,6 +522,26 @@ impl SourceTimeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_source_step_matches_original_array_encoding() {
+        let input = json!(["BAR", 73, {"symbol":"现货", "price":"12.00", "raw":"\n\""}]);
+        for witness in [None, Some("origin")] {
+            let old = json!([
+                "SIMULATION_SOURCE_STEP_V1",
+                "prev",
+                73,
+                input,
+                0,
+                "",
+                witness
+            ]);
+            assert_eq!(
+                source_step_digest("prev", 73, &input, 0, "", witness),
+                digest(&old)
+            );
+        }
+    }
 
     #[test]
     fn open_clock_accepts_only_backtest_opening_evidence() {

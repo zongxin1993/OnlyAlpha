@@ -324,6 +324,7 @@ async fn exchange(job: Job, case: Case, code: i32, slots: &'static Semaphore) ->
         events,
         stop,
         purpose: Purpose::Execution,
+        runtime_limit: super::lifecycle::LIMIT,
         reservations: slots,
     };
     let rejected = case == Case::Rejection;

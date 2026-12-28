@@ -58,6 +58,10 @@
           "certificate_fingerprint": {
             "type": "string"
           },
+          "expression_sha256": {
+            "description": "策略定义的输入绑定摘要。参数化资产包含来源和有效参数的身份。",
+            "type": "string"
+          },
           "factor_id": {
             "type": "string"
           },
@@ -86,6 +90,7 @@
         "required": [
           "builder_artifact_fingerprint",
           "certificate_fingerprint",
+          "expression_sha256",
           "factor_id",
           "factor_revision_fingerprint",
           "interface_fingerprint",
@@ -169,6 +174,9 @@
             "type": "string"
           },
           "expected_active_generation": {
+            "type": "string"
+          },
+          "initial_cash": {
             "type": "string"
           },
           "market": {
@@ -372,50 +380,96 @@
         "type": "object"
       },
       "RecordedSource": {
-        "additionalProperties": false,
-        "properties": {
-          "end_ns": {
-            "description": "UTC 纳秒，不含终点。",
-            "type": "string"
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "end_ns": {
+                "description": "UTC 纳秒，不含终点。",
+                "type": "string"
+              },
+              "environment": {
+                "type": "string"
+              },
+              "expected_type_id": {
+                "type": "string"
+              },
+              "instrument_id": {
+                "type": "string"
+              },
+              "integration_id": {
+                "type": "string"
+              },
+              "integration_revision_fingerprint": {
+                "type": "string"
+              },
+              "market_data_revision_fingerprint": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "start_ns": {
+                "description": "UTC 纳秒，包含起点。",
+                "type": "string"
+              }
+            },
+            "required": [
+              "end_ns",
+              "environment",
+              "expected_type_id",
+              "instrument_id",
+              "integration_id",
+              "integration_revision_fingerprint",
+              "market_data_revision_fingerprint",
+              "source_id",
+              "start_ns"
+            ],
+            "type": "object"
           },
-          "environment": {
-            "type": "string"
-          },
-          "expected_type_id": {
-            "type": "string"
-          },
-          "instrument_id": {
-            "type": "string"
-          },
-          "integration_id": {
-            "type": "string"
-          },
-          "integration_revision_fingerprint": {
-            "type": "string"
-          },
-          "market_data_revision_fingerprint": {
-            "type": "string"
-          },
-          "source_id": {
-            "type": "string"
-          },
-          "start_ns": {
-            "description": "UTC 纳秒，包含起点。",
-            "type": "string"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "end_ns": {
+                "description": "UTC 纳秒，不含终点。",
+                "type": "string"
+              },
+              "environment": {
+                "type": "string"
+              },
+              "expected_type_id": {
+                "type": "string"
+              },
+              "instrument_id": {
+                "type": "string"
+              },
+              "parts": {
+                "items": {
+                  "$ref": "#/components/schemas/RevisionCut"
+                },
+                "minItems": 2,
+                "type": "array"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "start_ns": {
+                "description": "UTC 纳秒，包含起点。",
+                "type": "string"
+              }
+            },
+            "required": [
+              "end_ns",
+              "environment",
+              "expected_type_id",
+              "instrument_id",
+              "parts",
+              "source_id",
+              "start_ns"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "end_ns",
-          "environment",
-          "expected_type_id",
-          "instrument_id",
-          "integration_id",
-          "integration_revision_fingerprint",
-          "market_data_revision_fingerprint",
-          "source_id",
-          "start_ns"
-        ],
-        "type": "object"
+        ]
       },
       "Report": {
         "additionalProperties": false,
@@ -572,6 +626,34 @@
         "required": [
           "dataset_axis_fingerprint",
           "dataset_snapshot_fingerprint"
+        ],
+        "type": "object"
+      },
+      "RevisionCut": {
+        "additionalProperties": false,
+        "properties": {
+          "end_ns": {
+            "type": "string"
+          },
+          "integration_id": {
+            "type": "string"
+          },
+          "integration_revision_fingerprint": {
+            "type": "string"
+          },
+          "market_data_revision_fingerprint": {
+            "type": "string"
+          },
+          "start_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "end_ns",
+          "integration_id",
+          "integration_revision_fingerprint",
+          "market_data_revision_fingerprint",
+          "start_ns"
         ],
         "type": "object"
       },

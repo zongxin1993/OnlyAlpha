@@ -22,14 +22,37 @@ pub(crate) const MINUTE_USDM_PROFILE: &str = "BTC_USDM_MINUTE_BACKTEST_V1";
 pub(super) const CONTRACT: &str = "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V4";
 pub(super) const SPOT_CONTRACT: &str = "onlyalpha.backtest.minute-spot-execution/1";
 pub(super) const USDM_CONTRACT: &str = "onlyalpha.backtest.minute-usdm-execution/1";
+fn entries(profile: &str) -> &'static [&'static str] {
+    use crate::admission::{MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY};
+    match profile {
+        MINUTE_SPOT_PROFILE => &[SPOT_MINUTE_ENTRY, MOVING_AVERAGE_ENTRY],
+        MINUTE_USDM_PROFILE => &[USDM_MINUTE_ENTRY],
+        _ => &[],
+    }
+}
+
+/// 签发按市场明示允许的回调，样例仍只用于安装探针。
+pub(crate) fn permits_minute_callback(release: &Value, entry: &Value) -> bool {
+    let Some(profile) = release["profile"].as_str() else {
+        return false;
+    };
+    let allowed = entries(profile);
+    release["simulation"]["strategy_entries"] == json!(allowed)
+        && entry.as_str().is_some_and(|e| allowed.contains(&e))
+}
+
 const FINGERPRINT: &str = "release_manifest_fingerprint";
 const ROOT: &[&str] = &["backtest-rule-originals"];
+pub(crate) fn minute_contract_instrument() -> Result<Value> {
+    market::instrument_input(Profile::Usdm)
+}
+
 const DAY: i64 = 1_796_083_200_000_000_000;
 const MINUTE: i64 = 60_000_000_000;
 const END: i64 = DAY + 1_440 * MINUTE;
 const JSON_LIMIT: usize = 128 * 1024;
 const ORIGINALS: [(&str, &str, usize); 4] = [
-    ("market", "wasm", spot::PROBE_SIZE),
+    ("market", "wasm", super::market_rules::ARTIFACT_LIMIT),
     ("public", "public.json", JSON_LIMIT),
     ("settings", "settings.json", JSON_LIMIT),
     ("instrument", "instrument.json", JSON_LIMIT),
@@ -94,6 +117,57 @@ pub(super) struct MinuteRules {
     market: Value,
 }
 
+/// 清单、原安装和已核验代际的探针必须逐项指向同一组件。
+/// 以原件声明的确切长度读取，只读查证不运行该组件。
+fn bound_component<'a>(
+    original: &'a Value,
+    installation: &Value,
+    evidence: &Value,
+) -> Result<super::native::MarketProbe<'a>> {
+    let sha256 = text(original, "sha256")?;
+    let size = original["size"].as_u64().ok_or(Error::Corrupt)?;
+    if !super::is_digest(sha256)
+        || !(1..=super::market_rules::ARTIFACT_LIMIT as u64).contains(&size)
+        || [installation, evidence]
+            .iter()
+            .any(|record| record["artifact_sha256"] != sha256 || record["artifact_size"] != size)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(super::native::MarketProbe { size, sha256 })
+}
+
+#[cfg(test)]
+#[test]
+fn historical_component_matches_original_installation_and_probe() {
+    let size = spot::PROBE_SIZE + 1;
+    let sha = hash(b"original minute market");
+    let original = json!({"size":size,"sha256":sha});
+    let installation = json!({"artifact_size":size,"artifact_sha256":sha});
+    let probe = installation.clone();
+    let component = bound_component(&original, &installation, &probe).unwrap();
+    assert_eq!(component.size, size as u64);
+    assert_eq!(component.sha256, sha);
+    let current = json!({"artifact_size":spot::PROBE_SIZE,"artifact_sha256":spot::PROBE_SHA256});
+    assert!(bound_component(&original, &current, &probe).is_err());
+    assert!(bound_component(&original, &installation, &current).is_err());
+    assert!(bound_component(&original, &installation, &Value::Null).is_err());
+    for bad in [0, super::market_rules::ARTIFACT_LIMIT + 1] {
+        let object = json!({"size":bad,"sha256":sha});
+        let pin = json!({"artifact_size":bad,"artifact_sha256":sha});
+        assert!(bound_component(&object, &pin, &pin).is_err());
+    }
+    for (key, value) in [
+        ("artifact_size", json!(size + 1)),
+        ("artifact_sha256", json!(hash(b"wrong"))),
+    ] {
+        let mut other = probe.clone();
+        other[key] = value;
+        assert!(bound_component(&original, &installation, &other).is_err());
+        assert!(bound_component(&original, &other, &probe).is_err());
+    }
+}
+
 impl MinuteRules {
     pub(super) fn selected(profile: Profile) -> Result<Self> {
         Self::load(profile, spot::market_probe_bytes()?)
@@ -126,33 +200,32 @@ impl MinuteRules {
             originals[name] = json!({"sha256":hash(data),"size":data.len()});
         }
         Ok(json!({
-            "basis":"FROZEN_SIMULATION","market":self.profile.market(),"instrument":self.profile.instrument(),
-            "period_minutes":1,"from_ns":DAY,"until_ns":END,"rule_version":self.model["policy"]["scenario"],
+            "basis":"RECORDED_MINUTE_SIMULATION_V1","market":self.profile.market(),
+            "instrument_scope":if self.profile==Profile::Spot {"AUTHORIZED_BINANCE_SPOT_USDT"} else {self.profile.instrument()},
+            "installation_sample":{"instrument":self.profile.instrument(),"from_ns":DAY,"until_ns":END},
+            "period_minutes":1,"rule_version":self.model["policy"]["scenario"],
             "originals":originals,"policy_sha256":digest(&self.model["policy"])?,
             "limit_rules_sha256":digest(&self.model["limit_rules"])?,
         }))
     }
 
     fn simulation(&self) -> Value {
-        json!({"basis":"FROZEN_SIMULATION","venue_config":self.model["venue_config"],
-            "initial_cash":self.model["initial_cash"],"currency":"USDT","positions":[],
-            "quantity":self.model["quantity"],"buy_limit":self.model["buy_limit"],
-            "sell_limit":self.model["sell_limit"],"fee_rate":self.model["fee_rate"],
+        json!({"basis":"RECORDED_MINUTE_SIMULATION_V1","venue_config":self.model["venue_config"],
+            "initial_cash_source":"PREPARATION","default_cash":self.model["initial_cash"],"currency":"USDT","positions":[],
+            "strategy_entries":entries(self.profile.name()),"order_parameters":"PUBLISHED_STRATEGY_REVISION","fee_rate":self.model["fee_rate"],
             "fee_catalog":self.model["fee_catalog"]})
     }
 
     pub(super) fn manifest(&self, namespace: &str, installed: &Value) -> Result<Value> {
-        if !super::backtest_execution_advertised(self.profile.name(), installed)? {
-            return Err(Error::Missing);
-        }
-        let evidence = installed["tested_core"]["probe"]["executions"]
-            .as_array()
-            .ok_or(Error::Corrupt)?
-            .iter()
-            .find(|row| row["capability"]["contract"] == self.profile.contract())
-            .map(|row| &row["evidence"])
-            .ok_or(Error::Missing)?;
-        self.verify_probe(evidence)?;
+        let evidence = super::native::verified_backtest_probe(self.profile.name(), installed)?;
+        let binding = self.rule_binding()?;
+        let component = bound_component(
+            &binding["originals"]["market"],
+            &self.market["installation"],
+            evidence,
+        )?;
+        probe::verify_bound(self.profile, evidence, component)?;
+        self.verify_probe_binding(evidence, &binding)?;
         let image = &installed["loaded_image"];
         let simulation = self.simulation();
         signed(
@@ -165,7 +238,7 @@ impl MinuteRules {
                 "runtime_generation_fingerprint":installed["runtime_generation_fingerprint"],
                 "installed_proof_fingerprint":installed["installed_proof_fingerprint"],
                 "validation_evidence_fingerprint":installed["validation_evidence_fingerprint"],
-                "probe":evidence,"market_rule":self.rule_binding()?,
+                "probe":evidence,"market_rule":binding,
                 "execution_market":self.market,"execution_market_sha256":digest(&self.market)?,
                 "simulation":simulation,"simulation_sha256":digest(&simulation)?,
                 "model":self.model,"model_sha256":digest(&self.model)?,
@@ -176,9 +249,13 @@ impl MinuteRules {
 
     fn verify_probe(&self, evidence: &Value) -> Result<()> {
         probe::verify(self.profile, evidence)?;
+        self.verify_probe_binding(evidence, &self.rule_binding()?)
+    }
+
+    fn verify_probe_binding(&self, evidence: &Value, binding: &Value) -> Result<()> {
         if evidence["execution_market_sha256"] != digest(&self.market)?
             || evidence["model_sha256"] != digest(&self.model)?
-            || evidence["rule_binding_sha256"] != digest(&self.rule_binding()?)?
+            || evidence["rule_binding_sha256"] != digest(binding)?
             || self.model["profile"] != self.profile.name()
             || self.model["market"] != self.profile.market()
         {
@@ -188,15 +265,28 @@ impl MinuteRules {
     }
 
     // 历史查询只核对原 Generation 的原始探针及原件，不能用当前策略或新探针代替。
-    pub(super) fn reopen(journal: &Journal, release: &Value) -> Result<Self> {
+    pub(super) fn reopen(journal: &Journal, release: &Value, evidence: &Value) -> Result<Self> {
         let profile = Profile::parse(super::release::release_profile(release)?)?;
+        if release["probe"] != *evidence {
+            return Err(Error::Corrupt);
+        }
+        let component = bound_component(
+            &release["market_rule"]["originals"]["market"],
+            &release["execution_market"]["installation"],
+            evidence,
+        )?;
         let directory = journal.directory().open_path(ROOT, false)?;
         let mut objects = std::array::from_fn(|_| Vec::new());
         for ((key, suffix, limit), object) in ORIGINALS.into_iter().zip(&mut objects) {
             let pin = text(&release["market_rule"]["originals"][key], "sha256")?;
             require_digest(pin)?;
+            let limit = if key == "market" {
+                component.size as usize
+            } else {
+                limit
+            };
             *object = directory.read(&format!("{pin}.{suffix}"), Access::Record, limit)?;
-            if hash(object) != pin {
+            if (key == "market" && object.len() != limit) || hash(object) != pin {
                 return Err(Error::Corrupt);
             }
         }
@@ -229,26 +319,53 @@ impl MinuteRules {
         Ok(())
     }
 
-    pub(super) fn validate(
+    pub(super) fn validate<B: std::borrow::Borrow<OnlyBar>>(
         &self,
         fingerprint: &str,
         request: Window,
-        bars: &[OnlyBar],
+        count: usize,
+        bars: impl Iterator<Item = Result<B>>,
+        model: &Value,
     ) -> Result<Value> {
-        if request.instrument != self.profile.instrument()
-            || request.minutes != 1
-            || request.start_ns != DAY
-            || request.end_ns != END
-            || bars.len() != 1440
+        if request.minutes != 1
+            || request.start_ns < 0
+            || count < 3
+            || request.start_ns % MINUTE != 0
+            || request.end_ns % MINUTE != 0
+            || request.end_ns.checked_sub(request.start_ns)
+                != i64::try_from(count)
+                    .ok()
+                    .and_then(|n| n.checked_mul(MINUTE))
+            || model["profile"] != self.profile.name()
+            || model["market"] != self.profile.market()
+            || !model["entry_point"]
+                .as_str()
+                .is_some_and(|e| entries(self.profile.name()).contains(&e))
+            || model["policy"]["instrument_id"] != request.instrument
+            || (self.profile == Profile::Usdm && model["instrument"] != self.model["instrument"])
         {
             return Err(Error::Invalid);
         }
         let semantic =
             OnlyBarSemantic::fixed_duration(1.into(), None).map_err(|_| Error::Corrupt)?;
-        let rules = OnlyStaticLimitRules::from_record(&self.model["limit_rules"])
-            .map_err(|_| Error::Corrupt)?;
-        for (row, bar) in bars.iter().enumerate() {
-            let start = DAY + row as i64 * MINUTE;
+        let rules =
+            OnlyStaticLimitRules::from_record(&model["limit_rules"]).map_err(|_| Error::Corrupt)?;
+        use sha2::{Digest, Sha256};
+        let mut bars_hash = Sha256::new();
+        bars_hash.update(b"[");
+        let mut seen = 0;
+        for (row, bar) in bars.enumerate() {
+            if row >= count {
+                return Err(Error::Invalid);
+            }
+            let item = bar?;
+            let bar = item.borrow();
+            if row > 0 {
+                bars_hash.update(b",");
+            }
+            bars_hash.update(compact_bytes(&bar.to_record()));
+            seen += 1;
+            let start = request.start_ns + row as i64 * MINUTE;
             if bar.instrument_id() != rules.instrument_id()
                 || bar.bar_type().semantic() != &semantic
                 || !*bar.is_closed()
@@ -275,16 +392,48 @@ impl MinuteRules {
                 }
             }
         }
-        let rows = Value::Array(bars.iter().map(OnlyDomainModel::to_record).collect());
+        let binding = minute_rule_binding(
+            &self.rule_binding()?,
+            model,
+            request.start_ns,
+            request.end_ns,
+        )?;
+        if seen != count {
+            return Err(Error::Invalid);
+        }
+        bars_hash.update(b"]");
+        let bars_sha256: String = bars_hash
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         signed(
             json!({"schema_version":1,"release_manifest_fingerprint":fingerprint,
-            "profile":self.profile.name(),"market":self.profile.market(),"rule_binding":self.rule_binding()?,
-            "instrument":request.instrument,"period_minutes":1,"start_ns":DAY,"end_ns":END,
-            "bar_count":bars.len(),"bars_sha256":hash(&compact_bytes(&rows)),"model_sha256":digest(&self.model)?,
+            "profile":self.profile.name(),"market":self.profile.market(),"rule_binding":binding,
+            "instrument":request.instrument,"period_minutes":1,"start_ns":request.start_ns,"end_ns":request.end_ns,
+            "bar_count":count,"bars_sha256":bars_sha256,"model_sha256":digest(model)?,
             "status":"PASSED","violation":null}),
             "validation_fingerprint",
         )
     }
+}
+
+pub(crate) fn minute_rule_binding(
+    installation: &Value,
+    model: &Value,
+    start: i64,
+    end: i64,
+) -> Result<Value> {
+    if installation["basis"] != "RECORDED_MINUTE_SIMULATION_V1"
+        || installation["market"] != model["market"]
+    {
+        return Err(Error::RuleInstallation);
+    }
+    Ok(
+        json!({"installation":installation,"instrument":model["policy"]["instrument_id"],
+        "from_ns":start,"until_ns":end,"policy_sha256":digest(&model["policy"])?,
+        "limit_rules_sha256":digest(&model["limit_rules"])?}),
+    )
 }
 
 /// 本机独立验证获准的市场组件和当前程序。依次返回现货、永续的模拟执行证据。
@@ -309,8 +458,9 @@ impl RuntimeGenerations {
     pub(crate) fn restore_minute_market(
         release: &Value,
         objects: [Vec<u8>; 4],
-        bars: &[OnlyBar],
+        replay: &onlyalpha_runtime::trading::backtest::SingleInstrumentReplay,
         validation: &Value,
+        simulation: &Value,
     ) -> Result<Value> {
         exact_fields(
             release,
@@ -374,16 +524,22 @@ impl RuntimeGenerations {
             || rules.validate(
                 fingerprint,
                 Window {
-                    instrument: profile.instrument().into(),
+                    instrument: text(validation, "instrument")?.into(),
                     minutes: 1,
-                    start_ns: DAY,
-                    end_ns: END,
+                    start_ns: validation["start_ns"].as_i64().ok_or(Error::Invalid)?,
+                    end_ns: validation["end_ns"].as_i64().ok_or(Error::Invalid)?,
                 },
-                bars,
+                replay.inputs().records().len(),
+                replay
+                    .inputs()
+                    .records()
+                    .iter()
+                    .map(|record| Ok(record.bar())),
+                simulation,
             )? != *validation
         {
             return Err(Error::Corrupt);
         }
-        Ok(rules.model)
+        Ok(simulation.clone())
     }
 }

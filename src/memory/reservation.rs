@@ -26,6 +26,27 @@ impl MemoryReservation {
         Ok(())
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.manager.usage().limit_bytes
+    }
+
+    pub(crate) fn retain_history(
+        &mut self,
+        bytes: usize,
+    ) -> Result<(), crate::admission::AdmissionError> {
+        use crate::admission::AdmissionError::InputBudgetExceeded;
+        // 原件与装配副本同时存在，增长失败时原预留保持不变。
+        let workspace = bytes
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(self.charge.workspace))
+            .ok_or(InputBudgetExceeded)?;
+        self.resize(MemoryCharge {
+            workspace,
+            ..self.charge
+        })
+        .map_err(|_| InputBudgetExceeded)
+    }
+
     pub(crate) fn grow_candidate(&mut self, bytes: usize) -> Result<(), MemoryError> {
         let candidate = self
             .charge

@@ -16,19 +16,35 @@ use onlyalpha_json::{Value, json};
 use onlyalpha_runtime::{Session, trading::backtest::PerpetualBacktestRequest};
 use onlyalpha_strategy::callback::canonical_decimal;
 
+pub(crate) fn validate_verified<T>(
+    input: &Value,
+    payload: &Value,
+    replay: super::SingleInstrumentReplay,
+    review: impl FnOnce(&[&Value]) -> T,
+) -> Result<T> {
+    validate(input, payload, false, Some(replay), review)
+}
+
+#[cfg(test)]
 pub(crate) fn validate_result(input: &Value, payload: &Value) -> Result<()> {
-    validate(input, payload, false)
+    validate(input, payload, false, None, |_| ())
 }
 
 pub(crate) fn validate_probe_result(input: &Value, payload: &Value) -> Result<()> {
-    validate(input, payload, true)
+    validate(input, payload, true, None, |_| ())
 }
 
-fn validate(input: &Value, payload: &Value, probe: bool) -> Result<()> {
+fn validate<T>(
+    input: &Value,
+    payload: &Value,
+    probe: bool,
+    prepared: Option<super::SingleInstrumentReplay>,
+    review: impl FnOnce(&[&Value]) -> T,
+) -> Result<T> {
     let manifest = digest(&json!({"kind":"NATIVE_INSTRUMENT_ARTIFACT_V1",
         "executable_sha256":text(input,"artifact")?,
         "entry_point":text(&input["model"],"entry_point")?}));
-    let run = Run::assemble(input, probe, &manifest)?;
+    let run = Run::assemble(input, probe, &manifest, prepared)?;
     let proof = &payload["causal_evidence"];
     let facts = &payload["execution_facts"];
     let result = &payload["economic_result"];
@@ -39,42 +55,64 @@ fn validate(input: &Value, payload: &Value, probe: bool) -> Result<()> {
             && &proof["configuration"] == run.configuration.record(),
         "MINUTE_RETAINED_BINDING",
     )?;
-    let inputs = array(facts, "inputs")?;
-    require(
-        inputs
-            .iter()
-            .eq(array(result, "facts")?.iter().map(|f| &f["input"])),
-        "MINUTE_RETAINED_FACTS",
-    )?;
+    if run.policy.is_none() {
+        let inputs = array(facts, "inputs")?;
+        require(
+            inputs
+                .iter()
+                .eq(array(result, "facts")?.iter().map(|f| &f["input"])),
+            "MINUTE_RETAINED_FACTS",
+        )?;
+    }
     let trace = text(facts, "broker_trace")?.as_bytes();
     let pin = text(facts, "trace_sha256")?;
     require(sha256_hex(trace) == pin, "MINUTE_RETAINED_TRACE")?;
-    let points = if let Some(policy) = &run.policy {
+    let verify = |inputs: &[&Value], points: &[Value]| -> Result<T> {
+        curve::check_curve(&run, facts, points, &payload["close_curve"], inputs)?;
+        check_observations(
+            &run,
+            array(proof, "observations")?,
+            inputs,
+            points,
+            &result["account_equity_timeline"],
+        )?;
+        Ok(review(inputs))
+    };
+    if let Some(policy) = &run.policy {
         require(facts["funding"].is_null(), "MINUTE_SPOT_FUNDING")?;
         let checkpoint = &facts["spot_checkpoint"];
-        let (mut session, broker) = checked(Session::restore_spot_prefix(
+        let probe_pages;
+        let pages = if probe {
+            probe_pages = onlyalpha_domain::execution_history::EconomicPages::encode(
+                array(facts, "inputs")?.iter().cloned(),
+            );
+            &probe_pages
+        } else {
+            &facts["inputs"]
+        };
+        let (mut session, broker) = checked(Session::restore_minute_spot_prefix(
             &run.configuration,
             &run.binding,
-            &run.venue_source,
-            &digest(&run.venue_source),
-            65_536,
-            &checkpoint["body"],
-            text(checkpoint, "sha256")?,
+            onlyalpha_runtime::SpotRecovery {
+                broker_binding: &run.venue_source,
+                expected_broker_binding: &digest(&run.venue_source),
+                capacity: 65_536,
+                checkpoint: &checkpoint["body"],
+                expected_digest: text(checkpoint, "sha256")?,
+            },
+            &run.replay,
+            run.terminal_at,
+            pages,
         ))?;
         for seq in 1..=session.sequence() {
             checked(session.acknowledge(seq))?
         }
-        let restored = checked(session.finish_spot_replay(broker, trace, pin))?;
-        require(
-            restored.economic_result() == result
-                && restored.account_checkpoint() == &facts["account_checkpoint"]
-                && restored
-                    .facts()
-                    .iter()
-                    .map(|event| event.input())
-                    .eq(inputs.iter()),
-            "MINUTE_SPOT_ACCOUNT",
-        )?;
+        let points = array(&payload["close_curve"], "equity_points")?;
+        let inputs = session
+            .retained_facts()
+            .iter()
+            .map(|event| event.input())
+            .collect::<Vec<_>>();
         for row in inputs.iter().filter(|row| row["op"] == "ADMIT") {
             let mut actual = row["payload"].clone();
             let order = checked(OnlyOrderRequest::from_record(&actual["request"]))?;
@@ -98,7 +136,18 @@ fn validate(input: &Value, payload: &Value, probe: bool) -> Result<()> {
                 "MINUTE_SPOT_ADMISSION",
             )?;
         }
-        restored.equity_points().to_vec()
+        let reviewed = verify(&inputs, points)?;
+        drop(inputs);
+        // 从输入逐项重建原会话。独立复演会核对执行页目录、逐笔成交引用和全部权益原件。
+        checked(session.verify_spot_replay(
+            broker,
+            trace,
+            pin,
+            result,
+            points,
+            &facts["account_checkpoint"],
+        ))?;
+        Ok(reviewed)
     } else {
         require(
             facts["spot_checkpoint"].is_null(),
@@ -114,19 +163,9 @@ fn validate(input: &Value, payload: &Value, probe: bool) -> Result<()> {
             (trace, pin),
         ))?;
         curve::check_funding(&run, facts, result)?;
-        points
-    };
-    require(
-        payload["close_curve"] == curve::close_curve(&run, facts, &points)?,
-        "MINUTE_RETAINED_CURVE",
-    )?;
-    check_observations(
-        &run,
-        array(proof, "observations")?,
-        inputs,
-        &points,
-        array(result, "account_equity_timeline")?,
-    )
+        let inputs = array(facts, "inputs")?.iter().collect::<Vec<_>>();
+        verify(&inputs, &points)
+    }
 }
 
 fn decimal(record: &Value, key: &str) -> Result<OnlyDecimal> {
@@ -202,37 +241,94 @@ impl<'a> CallbackBook<'a> {
     }
 }
 
+// 根据留存的规范数值、预热边界和订单簿核对决策，不重新运行策略或因子。
+fn mean_target(
+    run: &Run<'_>,
+    row: &Value,
+    number: usize,
+) -> Result<(&'static str, Option<String>)> {
+    let values = &row["factors"];
+    checked(exact_fields(values, &["fast", "slow"]))?;
+    let read = |index: usize| -> Result<Option<OnlyDecimal>> {
+        let expr = &run.factors[index].expression;
+        let name = expr.name();
+        if number < expr.expr().minimum_observations() {
+            require(values[name].is_null(), "MINUTE_WARMUP")?;
+            return Ok(None);
+        }
+        let v = decimal(values, name)?;
+        require(
+            canonical_decimal(&v).as_deref() == values[name].as_str(),
+            "MINUTE_MEAN_DECIMAL",
+        )?;
+        Ok(Some(v))
+    };
+    Ok(match (read(0)?, read(1)?) {
+        (Some(fast), Some(slow)) if fast > slow => (
+            "快线高于慢线",
+            Some(
+                canonical_decimal(&decimal(run.model, "quantity")?)
+                    .ok_or("MINUTE_TARGET_QUANTITY")?,
+            ),
+        ),
+        (Some(fast), Some(slow)) if fast < slow => ("快线低于慢线", Some("0".to_owned())),
+        (Some(_), Some(_)) => ("均线持平", None),
+        _ => ("均线缺值", None),
+    })
+}
+
 fn check_observations(
     run: &Run<'_>,
     rows: &[Value],
-    inputs: &[Value],
+    inputs: &[&Value],
     points: &[Value],
-    timeline: &[Value],
+    timeline: &Value,
 ) -> Result<()> {
     let bars = run.replay.inputs().records();
-    require(rows.len() == bars.len(), "MINUTE_RETAINED_COUNT")?;
-    require(
-        !points.is_empty() && points.len() == timeline.len(),
-        "MINUTE_RETAINED_TIMELINE",
-    )?;
+    let mut observed: Box<dyn Iterator<Item = Result<Value>> + '_> = if run.probe {
+        require(rows.len() == bars.len(), "MINUTE_RETAINED_COUNT")?;
+        Box::new(rows.iter().cloned().map(Ok))
+    } else {
+        Box::new(super::super::pages::rows(rows, bars.len(), None)?)
+    };
+    use std::borrow::Cow;
+    let invalid = || "MINUTE_RETAINED_TIMELINE".to_owned();
+    require(!points.is_empty(), "MINUTE_RETAINED_TIMELINE")?;
+    let mut snapshots: Box<dyn Iterator<Item = Result<Cow<'_, Value>>> + '_> =
+        if run.policy.is_some() {
+            let rows =
+                onlyalpha_domain::execution_history::economic_page_rows(timeline, points.len())
+                    .map_err(|_| invalid())?;
+            Box::new(rows.map(|row| row.map(Cow::Owned).map_err(|_| invalid())))
+        } else {
+            let rows = timeline
+                .as_array()
+                .filter(|rows| rows.len() == points.len())
+                .ok_or_else(invalid)?;
+            Box::new(rows.iter().map(|row| Ok(Cow::Borrowed(row))))
+        };
+    let mut snapshot = snapshots.next().ok_or_else(invalid)??;
     let mut book = CallbackBook::default();
     let (mut prefix, mut point) = (0, 0);
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
-    for (row, bar) in rows.iter().zip(bars) {
+    let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
+    for (index, bar) in bars.iter().enumerate() {
+        let row = &observed.next().ok_or("MINUTE_RETAINED_COUNT")??;
         let at = number(row, "timestamp_ns")?;
-        checked(exact_fields(
-            row,
-            &[
-                "timestamp_ns",
-                "close",
-                "account",
-                "open_orders",
-                "decision",
-                "intent",
-                "input_identity",
-            ],
-        ))?;
+        let mut fields = vec![
+            "timestamp_ns",
+            "close",
+            "account",
+            "open_orders",
+            "decision",
+            "intent",
+            "input_identity",
+        ];
+        if mean {
+            fields.push("factors");
+        }
+        checked(exact_fields(row, &fields))?;
         require(
             row["input_identity"] == bar.identity()
                 && row["close"]
@@ -255,34 +351,54 @@ fn check_observations(
                 break;
             }
             point += 1;
+            snapshot = snapshots.next().ok_or_else(invalid)??;
         }
         // 现货时间线仅收估值点，账户序号并不等于时间线下标。
         require(
-            points[point]["account_sequence"] == timeline[point]["account_sequence"],
+            points[point]["account_sequence"] == snapshot["account_sequence"],
             "MINUTE_RETAINED_TIMELINE",
         )?;
-        book.check(row, &timeline[point]["snapshot"], instrument)?;
-        let open = book.pending.is_none() && book.long.is_none() && run.model["open_at_ns"] == at;
-        let close = book.pending.is_none() && book.long.is_some() && run.model["close_at_ns"] == at;
-        let reason = match (spot, open, close) {
-            (true, true, _) => "open-spot",
-            (true, _, true) => "close-spot",
-            (true, _, _) => "hold-spot",
-            (false, true, _) => "open on day signal",
-            (false, _, true) => "reduce on day signal",
-            (false, _, _) => "hold-perpetual",
-        };
-        let target = if spot && open {
-            Some(
-                canonical_decimal(&decimal(run.model, "quantity")?)
-                    .ok_or("MINUTE_TARGET_QUANTITY")?,
+        book.check(row, &snapshot["snapshot"], instrument)?;
+        let (open, close, reason, target, blocked) = if mean {
+            let (reason, target) = mean_target(run, row, index + 1)?;
+            let want_long = target.as_ref().map(|q| q != "0");
+            let blocked = book.pending.is_some() && want_long == Some(book.long.is_some());
+            (
+                book.pending.is_none() && book.long.is_none() && want_long == Some(true),
+                book.pending.is_none() && book.long.is_some() && want_long == Some(false),
+                reason,
+                target,
+                blocked,
             )
-        } else if spot && close {
-            Some("0".to_owned())
         } else {
-            None
+            let open =
+                book.pending.is_none() && book.long.is_none() && run.model["open_at_ns"] == at;
+            let close =
+                book.pending.is_none() && book.long.is_some() && run.model["close_at_ns"] == at;
+            let reason = match (spot, open, close) {
+                (true, true, _) => "open-spot",
+                (true, _, true) => "close-spot",
+                (true, _, _) => "hold-spot",
+                (false, true, _) => "open on day signal",
+                (false, _, true) => "reduce on day signal",
+                (false, _, _) => "hold-perpetual",
+            };
+            let target = if spot && open {
+                Some(
+                    canonical_decimal(&decimal(run.model, "quantity")?)
+                        .ok_or("MINUTE_TARGET_QUANTITY")?,
+                )
+            } else if spot && close {
+                Some("0".to_owned())
+            } else {
+                None
+            };
+            (open, close, reason, target, false)
         };
         let mut decision = json!({"reason":reason,"target_quantity":target});
+        if mean {
+            decision["blocked"] = json!(blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT"));
+        }
         if spot {
             decision["identity"] = json!(digest(&json!([
                 "SPOT_LIMIT_TARGET_V1",
@@ -305,6 +421,22 @@ fn check_observations(
         } else {
             require(row["intent"].is_null(), "MINUTE_HOLD_INTENT")?;
         }
+    }
+    if mean {
+        for input in &inputs[prefix..] {
+            if input["op"] == "TERMINAL" {
+                require(
+                    input["time"] == run.terminal_at
+                        && input["payload"]["outcome"] == "EXPIRED"
+                        && book
+                            .pending
+                            .is_some_and(|p| p["order"] == input["payload"]["order"]),
+                    "MINUTE_EXPIRY",
+                )?;
+            }
+            book.observe(input, spot)?;
+        }
+        require(book.pending.is_none(), "MINUTE_UNSETTLED_ORDER")?;
     }
     require(
         !inputs[prefix..].iter().any(|e| e["op"] == "ADMIT"),

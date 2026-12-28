@@ -16,6 +16,43 @@ pub(crate) enum MemoryError {
     CapacityUnavailable,
 }
 
+// 只从受信宿主读取。计算子进程仍清空环境，不能凭请求或声明长度提高配额。
+fn configured_mib(value: Option<&str>) -> Result<Option<usize>, MemoryError> {
+    value
+        .map(|s| {
+            s.parse::<usize>()
+                .ok()
+                .filter(|v| *v > 0 && v.to_string() == s)
+                .and_then(|v| v.checked_mul(1 << 20))
+                .filter(|v| *v <= isize::MAX as usize)
+                .ok_or(MemoryError::JobBudgetExceeded)
+        })
+        .transpose()
+}
+
+// 每池按需计量，不预分配。默认容量容纳长历史的原件、独立复演与响应。
+pub(crate) const DEFAULT_BYTES: usize = if usize::BITS >= 64 {
+    (6_u64 << 30) as usize
+} else {
+    isize::MAX as usize
+};
+
+pub(crate) fn logical_limit() -> usize {
+    configured_bytes()
+        .map(|bytes| bytes.unwrap_or(DEFAULT_BYTES))
+        .unwrap_or(1)
+}
+
+pub(crate) fn configured_bytes() -> Result<Option<usize>, MemoryError> {
+    static VALUE: std::sync::LazyLock<Result<Option<usize>, MemoryError>> =
+        std::sync::LazyLock::new(|| match std::env::var("ONLYALPHA_JOB_MEMORY_MIB") {
+            Ok(value) => configured_mib(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            _ => Err(MemoryError::JobBudgetExceeded),
+        });
+    *VALUE
+}
+
 #[derive(Clone)]
 pub(crate) struct MemoryManager(Arc<Mutex<MemoryUsage>>);
 
@@ -47,6 +84,35 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
+    #[test]
+    fn deployment_memory_uses_exact_positive_mib_and_checked_arithmetic() {
+        assert_eq!(configured_mib(None), Ok(None));
+        assert_eq!(configured_mib(Some("768")), Ok(Some(768 << 20)));
+        for value in [
+            "0",
+            "-8",
+            "+8",
+            "08",
+            "8.5",
+            "16 GiB",
+            "18446744073709551615",
+        ] {
+            assert!(configured_mib(Some(value)).is_err());
+        }
+    }
+    #[test]
+    fn history_reserves_both_copies_before_each_segment_and_releases_on_failure() {
+        let pool = MemoryManager::new(1024).unwrap();
+        let mut held = pool.try_reserve(MemoryCharge::workspace(24)).unwrap();
+        held.retain_history(250).unwrap();
+        held.retain_history(250).unwrap();
+        assert_eq!(pool.usage().available_bytes(), 0);
+        assert!(held.retain_history(1).is_err());
+        assert!(held.retain_history(usize::MAX).is_err());
+        assert_eq!(pool.usage().reserved.workspace, 1024);
+        drop(held);
+        assert_eq!(pool.usage().available_bytes(), 1024);
+    }
     #[test]
     fn concurrent_reservations_respect_limit_and_last_owner_releases_once() {
         let pool = MemoryManager::new(10).unwrap();

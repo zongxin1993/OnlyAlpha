@@ -31,6 +31,35 @@ fn extend(manager: &mut Manager, bytes: &[u8], fingerprint: &str) -> Result<(), 
     manager.restore_exact_extension(bytes, fingerprint)
 }
 #[test]
+fn minute_replay_reopens_only_the_selected_market_and_context() {
+    assert!(Manager::new_minute_replay(configuration()).is_err());
+    for version in [2, 3] {
+        let mut cfg = configuration();
+        cfg["schema_version"] = json!(version);
+        cfg["position_configuration"] = json!("a".repeat(64));
+        assert!(Manager::new_finite_cash(cfg.clone()).is_err());
+        let mut owner = Manager::new_minute_replay(cfg.clone()).unwrap();
+        for i in 1..=65 {
+            owner.apply(&command(i, false)).unwrap();
+        }
+        let (bytes, hash) = owner.checkpoint().unwrap();
+        let mut cold = Manager::new_minute_replay(cfg.clone()).unwrap();
+        cold.restore(&bytes, &hash).unwrap();
+        assert!(cold.journal.is_segmented());
+        assert_eq!(cold.state(), owner.state());
+        cfg["position_configuration"] = json!("b".repeat(64));
+        assert!(
+            Manager::new_minute_replay(cfg.clone())
+                .unwrap()
+                .restore(&bytes, &hash)
+                .is_err()
+        );
+        cfg["runtime_kind"] = json!("LIVE");
+        assert!(Manager::new_minute_replay(cfg).is_err());
+    }
+}
+
+#[test]
 fn finite_cash_extension_checks_sealed_prefix_and_tail() {
     let mut owner = Manager::new_finite_cash(configuration()).unwrap();
     let mut cold = Manager::new_finite_cash(configuration()).unwrap();

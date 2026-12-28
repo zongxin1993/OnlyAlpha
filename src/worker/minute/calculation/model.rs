@@ -1,4 +1,4 @@
-//! 获批的单日限价模拟。成交柱取自正式来源，交易限制与费率是冻结模型参数。
+//! 已签发的限价模拟。成交柱取自正式来源，交易限制与费率是冻结模型参数。
 use super::{MINUTE, Result, SPOT, TIMING, USDM, checked, require, timestamp};
 use crate::admission::{SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY};
 use onlyalpha_broker::digest;
@@ -77,17 +77,124 @@ pub(super) fn assemble(
     end_ns: i64,
     probe: bool,
 ) -> Result<Value> {
+    build(profile, original, start_ns, end_ns, probe, None)
+}
+
+pub(crate) fn cash_text(raw: &Value) -> Result<&str> {
+    let value = raw.as_str().ok_or("MINUTE_CASH")?;
+    let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
+    require(
+        !whole.is_empty()
+            && whole.len() <= 30
+            && (whole == "0" || !whole.starts_with('0'))
+            && !value.ends_with('.')
+            && frac.len() <= 8
+            && whole
+                .bytes()
+                .chain(frac.bytes())
+                .all(|b| b.is_ascii_digit())
+            && value.bytes().any(|b| matches!(b, b'1'..=b'9')),
+        "MINUTE_CASH",
+    )?;
+    Ok(value)
+}
+
+pub(crate) fn run_model(
+    profile: &str,
+    simulation: &Value,
+    definition: &Value,
+    cash: Option<&Value>,
+    start: i64,
+    end: i64,
+) -> Result<Value> {
+    let instrument = match profile {
+        SPOT => simulation["instrument"].clone(),
+        USDM if simulation.is_null() => {
+            checked(crate::runtime_generation::minute_contract_instrument())?
+        }
+        _ => return Err("MINUTE_PROFILE".into()),
+    };
+    let cash = cash.map(cash_text).transpose()?.unwrap_or(CASH);
+    // RunConfiguration 使用结算币种的定点金额，券商初始绑定必须取相同的十进制表示。
+    let (whole, fraction) = cash.split_once('.').unwrap_or((cash, ""));
+    let cash = format!("{whole}.{fraction:0<8}");
+    let params = &definition["params"];
+    let quantity = if profile == SPOT {
+        "target_quantity"
+    } else {
+        "quantity"
+    };
+    let mean = profile == SPOT && definition["factors"].get("fast").is_some();
+    if mean {
+        require(
+            params.as_object().is_some_and(|p| p.len() == 3)
+                && definition["factors"].get("slow").is_some(),
+            "MINUTE_MEAN_PARAMETERS",
+        )?;
+    }
+    let settings = json!({"mean":mean,"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
+        "quantity":params[quantity]["decimal"],"buy_limit":params["buy_limit"]["decimal"],"sell_limit":params["sell_limit"]["decimal"],
+        "initial_cash":cash,"source_rules":simulation});
+    build(profile, &instrument, start, end, false, Some(&settings))
+}
+
+fn build(
+    profile: &str,
+    original: &Value,
+    start_ns: i64,
+    end_ns: i64,
+    probe: bool,
+    settings: Option<&Value>,
+) -> Result<Value> {
     let expected = if probe {
         (DAY + 954 * MINUTE, DAY + 966 * MINUTE)
     } else {
         (DAY, DAY + 1440 * MINUTE)
     };
-    require((start_ns, end_ns) == expected, "MINUTE_WINDOW")?;
+    let mean = settings.is_some_and(|p| p["mean"] == true);
+    if mean {
+        require(
+            profile == SPOT
+                && start_ns >= 0
+                && end_ns <= i64::MAX - 1000
+                && end_ns > start_ns
+                && end_ns - start_ns >= 3 * MINUTE
+                && start_ns % MINUTE == 0
+                && end_ns % MINUTE == 0,
+            "MINUTE_WINDOW",
+        )?;
+    } else if let Some(params) = settings {
+        let open = super::number(params, "open_at_ns")?;
+        let close = super::number(params, "close_at_ns")?;
+        require(
+            start_ns >= 0
+                && start_ns < open
+                && open < close
+                && close < end_ns
+                && end_ns <= i64::MAX - 1000
+                && [start_ns, open, close, end_ns]
+                    .into_iter()
+                    .all(|t| t % MINUTE == 0)
+                && (profile != USDM
+                    || (start_ns % (1440 * MINUTE) == 0 && end_ns % (1440 * MINUTE) == 0)),
+            "MINUTE_WINDOW",
+        )?;
+    } else {
+        require((start_ns, end_ns) == expected, "MINUTE_WINDOW")?;
+    }
     let (instrument, market, entry, matching, quantity, fee, model_id) = match profile {
-        SPOT if original.is_null() => (
-            spot_instrument(),
+        SPOT if original.is_null() || settings.is_some() => (
+            if settings.is_some() {
+                original.clone()
+            } else {
+                spot_instrument()
+            },
             "BINANCE_SPOT",
-            SPOT_MINUTE_ENTRY,
+            if mean {
+                crate::admission::MOVING_AVERAGE_ENTRY
+            } else {
+                SPOT_MINUTE_ENTRY
+            },
             "NEXT_BAR_CASH_SPOT",
             "0.00200",
             "0",
@@ -105,21 +212,34 @@ pub(super) fn assemble(
         _ => return Err("MINUTE_PROFILE".into()),
     };
     let spot = profile == SPOT;
-    let id = if spot {
-        "BTCUSDT.BINANCE"
-    } else {
-        "BTCUSDT-PERP.BINANCE"
-    };
     let parsed = checked(OnlyInstrument::from_record(&instrument))?;
+    let id = parsed.specification().instrument_id().to_string();
+    if spot {
+        require(
+            crate::market_source::spot_pair(&id)
+                && instrument["instrument_type"] == "CRYPTO_SPOT"
+                && instrument["market_type"] == "CASH"
+                && format!(
+                    "{}USDT.BINANCE",
+                    super::text(&instrument["base_currency"], "code")?
+                ) == id
+                && format!(
+                    "{}.BINANCE",
+                    super::text(&instrument["raw_symbol"], "value")?
+                ) == id,
+            "MINUTE_PAIR",
+        )?;
+    } else {
+        require(id == crate::integration::USDM_INSTRUMENT, "MINUTE_CONTRACT")?;
+    }
     require(
         parsed.to_record() == instrument
-            && parsed.specification().instrument_id().to_string() == id
             && instrument["quote_currency"]["code"] == "USDT"
             && instrument["quote_currency"]["precision"] == 8
             && instrument["settlement_currency"] == instrument["quote_currency"]
             && instrument["status"] == "ACTIVE"
             && instrument["contract_multiplier"]["value"] == "1"
-            && instrument["price_precision"] == 2
+            && (spot || instrument["price_precision"] == 2)
             && (spot
                 || (instrument["instrument_type"] == "CRYPTO_PERPETUAL"
                     && instrument["contract_type"] == "LINEAR"
@@ -130,8 +250,11 @@ pub(super) fn assemble(
     )?;
     let calendar = calendar(profile)?;
     let start = checked(timestamp(start_ns).to_datetime_exact())?.to_string();
-    let end = checked(timestamp(if spot { end_ns } else { end_ns + 1000 }).to_datetime_exact())?
-        .to_string();
+    // 规则终点不含端点，精度为微秒。双均线可在最后一根收盘时发单，
+    // 只覆盖该决策时刻，不改变行情终点和券商按纳秒处理的到期时刻。
+    let end =
+        checked(timestamp(if spot && !mean { end_ns } else { end_ns + 1000 }).to_datetime_exact())?
+            .to_string();
     let mut policy = json!({"compiled_policy_version":2,"market_product":market,
         "instrument_id":id,"provider_status":"TRADING","scenario":model_id,
         "rules_authority":{"author":"OnlyAlpha","source":"ONLYALPHA_OFFLINE_SIMULATION","purpose":"OFFICIAL_MINUTE_MODEL"},
@@ -140,7 +263,24 @@ pub(super) fn assemble(
         "minimum_price":instrument["tick_size"]["value"],"minimum_quantity":instrument["step_size"]["value"],
         "minimum_notional":"5","maximum_price":null,"maximum_quantity":null,"maximum_notional":null,
         "contract_multiplier":"1","settlement_currency":"USDT","continuous_24x7":true,"timezone":"UTC"});
-    if spot {
+    if spot && let Some(params) = settings {
+        let filters = &params["source_rules"];
+        for k in [
+            "minimum_price",
+            "maximum_price",
+            "minimum_quantity",
+            "maximum_quantity",
+            "minimum_notional",
+            "maximum_notional",
+        ] {
+            require(
+                filters[k].is_string()
+                    || (k == "maximum_notional" && filters.get(k) == Some(&Value::Null)),
+                "MINUTE_FILTER",
+            )?;
+            policy[k] = filters[k].clone();
+        }
+    } else if spot {
         policy["maximum_price"] = json!("1000000");
         policy["maximum_quantity"] = json!("9000");
         policy["maximum_notional"] = json!("9000000");
@@ -154,20 +294,72 @@ pub(super) fn assemble(
         policy["margin_segments"] = json!([{"lower_bound":"0","upper_bound":"100000","initial_slope":"0.10",
             "initial_intercept":"0","maintenance_slope":"0.004","maintenance_intercept":"0"}]);
     }
+    let cash = settings
+        .map(|s| super::text(s, "initial_cash"))
+        .transpose()?
+        .unwrap_or(CASH);
     policy["rules_sha256"] = json!(digest(&policy));
     policy["market_reference"] = json!(digest(&instrument));
-    policy["account_reference"] = json!(digest(&json!([ACCOUNT, CASH, fee])));
+    policy["account_reference"] = json!(digest(&json!([ACCOUNT, cash, fee])));
     policy["binding_fingerprint"] = json!(digest(&json!([profile, probe, policy])));
     let rules = checked(OnlyStaticLimitRules::from_compiled_policy_json(
         &compact_text(&policy),
         &digest(&policy),
     ))?;
-    Ok(
-        json!({"profile":profile,"market":market,"instrument":instrument,"entry_point":entry,
+    let mut model = json!({"profile":profile,"market":market,"instrument":instrument,"entry_point":entry,
         "open_at_ns":DAY + 955*MINUTE,"close_at_ns":DAY + 965*MINUTE,
         "quantity":quantity,"buy_limit":"61050.00","sell_limit":"61060.00","initial_cash":CASH,
         "fee_rate":fee,"fee_catalog":if spot {Value::Null} else {fee_catalog(fee)},
         "venue_config":{"matching":{"type":matching},"latency":{"submit_ns":0,"acceptance_ns":0,"fill_ns":0}},
-        "calendar":calendar.to_record(),"limit_rules":rules.to_record(),"policy":policy}),
-    )
+        "calendar":calendar.to_record(),"limit_rules":rules.to_record(),"policy":policy});
+    if let Some(params) = settings {
+        for k in [
+            "open_at_ns",
+            "close_at_ns",
+            "quantity",
+            "buy_limit",
+            "sell_limit",
+            "initial_cash",
+            "source_rules",
+        ] {
+            model[k] = params[k].clone();
+        }
+        if mean {
+            model["venue_config"]["matching"]["expire_at_ns"] = json!(end_ns + 1);
+            let fields = model.as_object_mut().ok_or("MINUTE_MODEL")?;
+            fields.remove("open_at_ns");
+            fields.remove("close_at_ns");
+        }
+        let spec = parsed.specification();
+        let qty = checked(onlyalpha_domain::value::OnlyQuantity::new(
+            checked(super::text(params, "quantity")?.parse())?,
+            *spec.quantity_precision(),
+        ))?;
+        require(checked(spec.validates_quantity(&qty))?, "MINUTE_QUANTITY")?;
+        for (name, at) in [("buy_limit", "open_at_ns"), ("sell_limit", "close_at_ns")] {
+            let price = checked(onlyalpha_domain::value::OnlyPrice::new(
+                checked(super::text(params, name)?.parse())?,
+                *spec.price_precision(),
+            ))?;
+            require(
+                checked(spec.validates_price(&price))?
+                    && checked(
+                        rules.validates_at(
+                            &price,
+                            &qty,
+                            checked(
+                                timestamp(if mean {
+                                    start_ns + MINUTE
+                                } else {
+                                    super::number(params, at)?
+                                })
+                                .to_datetime_exact(),
+                            )?,
+                        ),
+                    )?,
+                "MINUTE_LIMIT",
+            )?;
+        }
+    }
+    Ok(model)
 }

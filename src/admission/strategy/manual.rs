@@ -1,6 +1,6 @@
 //! 从原作者发布和只读构建证明还原手工策略，冻结和重开共用同一份材料。
 use super::*;
-use onlyalpha_calculation::factor_expr::{FactorExpr, Instruction};
+use onlyalpha_calculation::factor_expr::Instruction;
 use onlyalpha_strategy::freeze::{
     ArtifactVerifier, AuthorRevision, BuildEvidence, FreezeInput, FreezeMaterial, FreezeProvenance,
 };
@@ -18,7 +18,7 @@ pub(crate) struct ManualStrategy {
 }
 
 impl VerifiedFactor {
-    fn evidence(&self, entry: &str, publication: &Value) -> Result<Value> {
+    pub(super) fn evidence(&self, entry: &str, publication: &Value) -> Result<Value> {
         let ready = &self.ready;
         let plan = &self.plan;
         let expr = plan.expression();
@@ -31,11 +31,9 @@ impl VerifiedFactor {
             else {
                 return Err(Error::MissingEvidence);
             };
-            let replay = FactorExpr::compile(expr.canonical()).map_err(|_| Error::Conflict)?;
             if field != "close"
                 || inputs.as_slice() != [0]
-                || replay.fingerprint() != expr.fingerprint()
-                || !matches!(expr.minimum_observations(), 2..=4)
+                || !crate::factor_build::is_close_mean(expr)
             {
                 return Err(Error::MissingEvidence);
             }
@@ -152,18 +150,8 @@ async fn assemble(
     let mut factors = json!({});
     let mut proofs = json!({});
     for (alias, factor) in &verified {
-        factors[alias] = json!({"revision":factor.ready.revision_fingerprint(),
-            "expression":factor.plan.expression().canonical()});
+        factors[alias] = factor.record.clone();
         proofs[alias] = factor.evidence(entry, &callback["factor_publications"][alias])?;
-    }
-    let window = |alias: &str| {
-        verified
-            .get(alias)
-            .map(|factor| factor.plan.expression().minimum_observations())
-            .ok_or(Error::Corrupt)
-    };
-    if entry == MOVING_AVERAGE_ENTRY && window("fast")? >= window("slow")? {
-        return Err(Error::Conflict);
     }
     let (source, source_sha256) = canonical(&record)?;
     let author = AuthorRevision {

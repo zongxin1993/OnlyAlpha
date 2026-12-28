@@ -21,6 +21,8 @@
 
 ## 公开接口
 
+[现货 K 线复核](src/source_bar.rs) 对照原始报文检查历史成交量和成交额，保留实际有效小数位。聚合成交量不受当前委托最小数量步长截断。委托数量和报价的校验仍使用原交易规则。
+
 `WasmSourceSession::io_budget` 提供本次安装冻结的 I/O 预算，供整批采集共享同一截止时间。[Source 会话](src/source_plugin.rs)
 
 公开入口位于 [src/lib.rs](src/lib.rs)：

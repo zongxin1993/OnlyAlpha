@@ -347,7 +347,9 @@ impl AdmissionService {
                         .await?;
                     }
                     let validation = manual::verify_ready(a.sql(), &row, &policy(ns)?).await?;
-                    ensure(validation["material"] == material.evidence)?;
+                    ensure(
+                        validation["material"] == manual::retained_material(&material.evidence)?,
+                    )?;
                     material
                         .authorize(
                             a,
@@ -390,7 +392,11 @@ impl AdmissionService {
         .await
     }
 
-    pub(crate) async fn reopen_backtest(&self, candidate: &Candidate) -> Result<Execution> {
+    pub(crate) async fn reopen_backtest(
+        &self,
+        candidate: &Candidate,
+        memory: &mut crate::memory::MemoryReservation,
+    ) -> Result<Execution> {
         let subject = AuthenticatedSubject::from_authenticated_identity(&candidate.owner)?;
         let ns = self.settings.semantic_store();
         let mut session = AuthoritySession::connect(&self.settings).await?;
@@ -421,9 +427,9 @@ impl AdmissionService {
                 Ok::<_, Error>((row, record))
             })
             .await?;
-        let material = Material::reopen(self, &subject, &row).await?;
+        let material = Material::reopen_reserved(self, &subject, &row, memory).await?;
         ensure(
-            material.evidence == record["material"]
+            manual::retained_material(&material.evidence)? == record["material"]
                 && row.outputs["runtime_work_binding"] == candidate.original_binding,
         )?;
         let image = pin(&material.evidence["strategy"]["native"]["executable_sha256"])?;
@@ -475,6 +481,19 @@ mod tests {
             "qualification_decision_fingerprint":"6".repeat(64),"promotion_fingerprint":"7".repeat(64)
         });
         (accepted, outputs)
+    }
+
+    #[test]
+    fn two_year_result_plan_freezes_the_whole_minute_axis() {
+        let (accepted, _) = ready();
+        let mut source = accepted["input"]["source"].clone();
+        const N: i64 = 731 * 1440;
+        source["end_ns"] = json!(N * 60_000_000_000);
+        let plan = result_plan(&source).unwrap();
+        let close = &plan["members"][1];
+        assert_eq!(close["rows"], N);
+        assert!(pin(&close["axis"]).is_ok());
+        assert!(onlyalpha_json::compact_len(&plan) < 4096);
     }
 
     #[test]

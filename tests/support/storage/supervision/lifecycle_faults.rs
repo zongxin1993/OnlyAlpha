@@ -46,6 +46,7 @@ fn setup_probe<E>(
     let started = Instant::now();
     (
         Supervisor {
+            runtime_limit: lifecycle::LIMIT,
             slot,
             started,
             events,

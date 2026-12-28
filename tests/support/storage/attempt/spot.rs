@@ -16,8 +16,8 @@ use std::{fs::OpenOptions, io::Write};
 use tokio::{io::AsyncWriteExt, time::timeout};
 
 const JOB: &str = "BACKTEST";
-const DAY_TRACE: &str = "7ad8eede5aa73fcd7b14064558a3be8f10ed335e85ad9fe9eba053ccc5434478";
-const WINDOW_TRACE: &str = "44e46f8a83e3dd567448fbc7e0194c0664903983bebf9847de728714f61d4c64";
+const DAY_TRACE: &str = "6a36fd3e81e9a308c126d9d19cc4736c1138c983b0a505e934648d44fbe6a565";
+const WINDOW_TRACE: &str = "c5dfa6d8feab9927f4caa04d4cec8db193afa8ea8e3812942eaeccef25eed305";
 const DIAGNOSTIC: u64 = 65_536;
 
 fn completion_error(maximum: u64) -> Value {

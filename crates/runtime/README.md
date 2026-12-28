@@ -31,6 +31,14 @@
 
 ## 公开接口
 
+[`Session::restore_minute_spot_prefix`](src/trading/spot_replay.rs) 通过 `SpotRecovery` 接收原券商绑定及其摘要、容量、V2 现货检查点及其摘要，另接收已冻结的分钟行情、终点和执行输入页。连续估值只在券商日志位置不变时共用步骤描述，恢复时按全局行号逐条消费，核对原始行情、执行顺序和最终状态。丢行、换序或摘要不符时拒绝恢复。
+
+[`SingleInstrumentReplay::try_for_window`](src/trading/backtest/inputs.rs) 接受按原顺序逐根解码的冻结柱。读取错误、缺口、数量不符、时序或窗口不符都会拒绝整个输入。回放保留一份类型化行情和因子面板，来源与版本在同一窗口内共享。
+
+分钟回测可在每次 `run_segment` 成功后调用 [`SpotLimitBacktestTask::take_decisions`](src/trading/backtest/spot.rs)，按序取走尚未提取的实际回调。它只清空观察记录，继续沿用原有事件游标、因子、策略、资金和持仓。`finish` 成功后，[`CompletedSession::into_result_parts`](src/session.rs) 消费完成会话，依次移交经济结果、账户检查点、权益序列和全部原始执行输入。提取不会跳过完成复核，也不会创建新的可恢复会话。
+
+[`Session::verify_spot_replay`](src/trading/spot_replay.rs) 消费从原检查点恢复的会话及券商，以原场所轨迹、可信摘要、经济结果、权益点和账户检查点逐项比对。沿用 `finish_spot_replay` 的场所顺序与排空检查，任一缺失或不一致都会返回错误。成功仅证明本次复核通过，不生成另一份经济明细。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
@@ -71,7 +79,7 @@ impl OnlyAlphaRuntime {
 
 读回时，`Study::verify_statistics` 接收因果证据、计算序列和两条统计记录，按原计划核对预热、时间轴、规范数值和样本边界，再逐段调用统计库复核记录。缺项、错序、计划或统计记录不一致均返回错误。该接口不执行因子或自助抽样，调用方仍须核对来源授权和计算结果引用。
 
-参数化独立因子在 Calculation 绑定后，把同一份 `BoundFactorAsset::expr()` 交给 `ResearchPlan::new`，交易用 `NamedFactorExpr::from_bound_asset` 保留来源和参数身份。运行、报告和恢复均使用绑定后的表达式指纹。冻结策略回调摘要同时绑定该独立因子的精确身份。布林带三轨通过既有的组入口和检查点装配。[Rust 交易装配](src/trading.rs)
+参数化独立因子在 Calculation 绑定后，把同一份 `BoundFactorAsset::expr()` 交给 `ResearchPlan::new`，交易用 `NamedFactorExpr::from_bound_asset` 保留来源和参数身份。策略将同一资产按不同参数绑定到多个输入时，使用 `NamedFactorExpr::from_bound_asset_as` 指定别名。别名仅标识策略输入，每份资产仍按各自的参数核对指纹。运行、报告和恢复均使用绑定后的表达式指纹。冻结策略回调摘要同时绑定该独立因子的精确身份。认证方用 [`FrozenFactor::bound_expression_sha256`](src/trading/callback.rs) 从已绑定的独立因子表达式计算同一摘要。布林带三轨通过既有的组入口和检查点装配。[Rust 交易装配](src/trading.rs)
 
 1. `ResearchPanel::new(snapshot, instruments, warmup)` 接受读取方提供的冻结快照引用，以及逐标的的 `(OnlyInstrumentId, Vec<OnlyTimestamp>, Cohort)`。`Cohort` 按字段存放 `Option<Decimal>` 列。构造器排序标的，拒绝重复标的，核对各标的严格递增的 i64 纳秒时间轴、字段集合和列长，并在计算摘要前限制输入总格数和字段名字节长度。字段名上限沿用表达式解析器的 `MAX_IDENT_LEN`。预热行参与因子求值；从 `warmup` 下标开始计入统计。需要历史成员时调用 `with_universe`，传入冻结池及逐时点的可见截止、日历与可见性规则摘要。缺证或成员不在标的轴内时拒绝；成员绑定参与面板摘要，报告可读取 `membership_digest()`。重放时，用 `verify_content` 将实际面板摘要与原先留存的预期值核对。快照授权与原始行情封印由读取方负责。[面板实现](src/research_panel.rs)
 2. `ResearchPlan::new(factors, targets, minimum_observations)` 按声明顺序接收 `(String, FactorExpr)` 因子和 `(String, TargetExpr)` 标签；同一角色内名字唯一。最小有效配对数至少为 2。窗口等精确参数在编译表达式时固定，报告沿用包含实参、算子语义版本与数值政策的 DAG 指纹。因子执行器拒绝前视。研究计划只接受逐标的时间序列标签，横截面标签返回 `RESEARCH_TARGET_SHAPE`。标签可以向前读取同一标的在冻结切片内的值，尾部不足保留 NULL。[表达式接口](../calculation/src/factor_expr/mod.rs)
@@ -221,7 +229,9 @@ let slice = report.slice_view(0, 0)?;
 
 组合 SIM／LIVE 的恢复同时核对成员证据、行情位置、Broker 前缀和经济事实封存。行情封存之后的场所回报须有原 Broker 确认，经济事务追加须与对应的原应用凭据逐笔吻合。无法核对时进入恢复状态。有限回测的 [FillQuantum](src/trading/backtest.rs) 将冻结成交单位及费用估计绑定到原准入。实际成交与订单总量必须是该单位的整数倍。
 
-只保存紧凑输入、事件和幂等索引，单输入上限 64 KiB。配置 5 允许历史事实增长，其他会话仍限制事实总编码 128 MiB 和一百万条事实。进程内存另行测量。结束时一次性生成 Account／Ledger 时间线、对账和完整经济结果；不把每步的完整 checkpoint 保存为历史。`CompletedSession` 只证明本会话结束，行情耗尽由 Backtest 证明，Backend 另加作业与发布条件。内存丢失后不能宣称可断点续算，由后端在新 Attempt 上按原冻结输入重算。
+[单标的分钟回放](src/trading/backtest/inputs.rs)对超过 65,536 行的单来源输入按每页 1,440 根保存版本 2 原件，核对每根的序号、时间网格、可见时刻和来源。面板和输入摘要按固定页序生成，执行步长不参与身份计算。[现货限价任务](src/trading/backtest/spot.rs)与[永续任务](src/trading/backtest/perpetual.rs)的 `run_segment` 接收非零收盘数及事件消费函数。返回 `None` 时在同一任务上继续，只有 `Some(TradingRunState::Drained)` 才表示真正排空。处理与消费错误按原规则返回。
+
+会话只保存紧凑输入、事件和幂等索引，单输入上限 64 KiB。配置 5 允许历史事实增长。[会话](src/session.rs)要求 `minute_input_pin` 与原 Run 绑定的 `input_pin` 相同。绑定了该摘要的配置 4 分钟现货和配置 3 分钟永续回测每 1,440 条执行事实独立计量，完整前缀和累计字节仍可核对。其余会话沿用 128 MiB 和一百万条事实的累计限制。进程内存另行测量。结束时一次性生成 Account／Ledger 时间线、对账和完整经济结果；不把每步的完整 checkpoint 保存为历史。`CompletedSession` 只证明本会话结束，行情耗尽由 Backtest 证明，Backend 另加作业与发布条件。内存丢失后不能宣称可断点续算，由后端在新 Attempt 上按原冻结输入重算。
 
 **持续交易持久端口（[src/durability.rs](src/durability.rs)）**：`DurableFactPort` 提供提交与恢复。`TradingBinding` 从校验过的 SIM／LIVE 配置、内核工件绑定流身份和版本。`RecoveryFacts::from_records` 需要同一快照内的绑定、水位和原事务，按序验证每条原输入、计划及经济投影，重建六个执行组件并对账；投影状态不是 `MATCHED` 时以 `TRADING_RECONCILIATION_MISMATCH` 拒绝恢复。绑定冲突、缺行、投影前驱未就绪或经济内容不符时同样拒绝。仅末条可处于已提交待投影状态；此时可读取恢复后的投影和原记录，必须由仓储确认原事务 Ready，重新读取后才能继续准备。`prepare` 生成的 `PreparedTradingFacts` 绑定原前驱、计划和事件；PG 适配器应在同一事务核对前驱并提交。`DurableCommitReceipt` 核对绑定与完整提交计划，只提供提交观察。数据库暂不可读和提交结果未知分别返回 `Unavailable`、`UnknownCommit`，由驱动继续核对原交易。
 

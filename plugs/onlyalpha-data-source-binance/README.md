@@ -16,6 +16,8 @@ Spot 规则捕获由公开 REST 与离线归一化消费同一组响应。USD-M 
 
 ## 公开接口
 
+[现货 K 线规范化](src/spot_normalize.rs) 按原始十进制值保留历史成交量和成交额所需的精度，避免按当前委托步长舍入历史汇总值。价格、下单数量和过滤规则仍独立校验。
+
 [组件装配入口](src/component_installation.rs) 接收执行、Lookup 核验、Reference 核验三个组件的字节和各自预期 SHA-256，以及冻结的安装配置与资源预算。执行会话使用安装时批准的路由；Lookup 核验器从请求及原始响应重建结果，Reference 核验器从捕获原件重建资源。
 
 [文件记录器](src/observation_store.rs) 按 capture、执行工件和冻结操作保存正式观察。调用方重新打开同一目录后可凭原回执读取已确认位置；逐笔恢复可用 `with_trade_baseline` 绑定原采集及回执。临时 Chart 操作无需文件记录器。
@@ -74,6 +76,8 @@ GLOBAL Spot 安装可以另选 [冻结执行组件](frozen-component/README.md)�
 
 ### USD-M 合约日档
 
+显式标的的现货日档使用 `schema_version=5`，在上述日档字段上增加 `instrument_id` 和 `time_unit`（`MILLISECOND` 或 `MICROSECOND`）。原始 HTTP 页使用 `schema_version=6`，配置包括 `instrument_id`、`environment`、`timeout_ns` 和 `objects` 下的 `exchange_info`、`klines` 摘要。标的须为 Binance USDT 现货，例如 `ETHUSDT.BINANCE`。安装、请求、交易对、归档校验文件及唯一 CSV 成员名须一致。原始交易规则完整时，执行与核验组件共同输出 `simulation`，供分钟模型冻结。规则缺失时行情可以独立读取，回测不能借用安装探针的样例规则。
+
 同一对组件可独立安装为 GLOBAL 的 `binance.usdm.contract.archive`。配置固定 `schema_version=3`、`environment=GLOBAL`、正整数 `timeout_ns`、UTC 零点 `day_start_ms`、[官方合约归档](src/usdm_archive.rs)的 `zip_uri`、`member_sha256` 及 `objects` 中的 `archive`、`checksum`、`instrument` 三份原件摘要。标的原件是受权的线性永续模型，采集请求限定为 BTCUSDT-PERP.BINANCE 的一个完整 UTC 日。独立核验器复核 1,440 根成交柱，毫秒闭区间结束时间转为下一分钟边界。MARK、INDEX 和资金费各有独立角色，均不得用作成交柱。受保护安装须独立绑定角色和原件摘要，不能凭相同文件名授权。[整日双组件测试](tests/wasm_artifacts.rs)
 
 ### USD-M 冻结参考行
@@ -82,7 +86,7 @@ GLOBAL Spot 安装可以另选 [冻结执行组件](frozen-component/README.md)�
 
 [`frozen_reference::Reader`](src/frozen_reference.rs) 按 `schema_version=4` 的独立配置读取同一标的整日原件。共同字段为 `environment=GLOBAL`、正整数 `timeout_ns`、`day_start_ms`、`kind`、`data_version` 和原件 SHA-256 表 `objects`。MARK、INDEX 各绑定对应官方 `zip_uri`、`member_sha256` 及 archive、checksum、instrument 三件摘要。`Reader::Archive` 通过 `Box<OnlyInstrument>` 持有已核验的标的。按闭合时刻交付原 CSV 行、摘要及可见事实。授权方须独立核实价种与三个摘要的对应关系。
 
-FUNDING 另绑定 `rule_version` 和按零点、8 点、16 点顺序显式给出的 `exact_ms`。原件为 instrument、www-funding-rate、funding-paged-1 至 3、funding-after-right、funding-exact-slot 和 receipts。后者按六个响应角色分别存放未经改写的 `receipt`、`headers` UTF-8 字符串。验证原查询、回执、两侧相邻记录、连续分页、空尾段和最后一槽精确查询后，按受控时钟仅交付日内三行，每行从同一原始响应对象生成结算 MARK 与资金费。归档采集时间不参与模拟时钟。
+FUNDING 另绑定 `rule_version` 和按零点、8 点、16 点顺序显式给出的 `exact_ms`。原件为 instrument、www-funding-rate、funding-paged-1 至 3、funding-after-right、funding-exact-slot 和 receipts。后者按六个响应角色分别存放未经改写的 `receipt`、`headers` UTF-8 字符串。验证原查询、回执、两侧相邻结算在各自槽位首分钟内的真实毫秒时间、连续分页、从右邻实际时间加 1 毫秒起查的空尾段和最后一槽精确查询后，按受控时钟仅交付日内三行，每行从同一原始响应对象生成结算 MARK 与资金费。归档采集时间不参与模拟时钟。
 
 ### Spot 在线与归档装配
 

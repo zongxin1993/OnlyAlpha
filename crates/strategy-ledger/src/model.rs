@@ -362,7 +362,7 @@ impl Ledger {
             .ok_or_else(|| err("LEDGER_RESERVATION_UNKNOWN"))
     }
 
-    // 仅由有限现金账本在本次守恒校验成功后调用，未知或待撤的预留继续参与后续核验。
+    // 仅由分段回放账本在本次守恒校验成功后调用，未知或待撤的预留继续参与后续核验。
     pub fn archive_terminal(&mut self, id: &str) -> Result<(), HistoryError> {
         if let Some(row) = self.reservations.get(id)
             && row.terminal_outcome.is_some()

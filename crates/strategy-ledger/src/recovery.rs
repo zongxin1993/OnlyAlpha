@@ -186,10 +186,12 @@ impl Manager {
         let journal = r["journal"]
             .as_array()
             .ok_or_else(|| err("LEDGER_CHECKPOINT_JOURNAL"))?;
-        let mut candidate = if self.journal.is_segmented() {
+        let mut candidate = if !self.journal.is_segmented() {
+            Self::new(self.config.clone())?
+        } else if self.config["schema_version"] == 1 {
             Self::new_finite_cash(self.config.clone())?
         } else {
-            Self::new(self.config.clone())?
+            Self::new_minute_replay(self.config.clone())?
         };
         for command in journal {
             let before = candidate.journal.len();

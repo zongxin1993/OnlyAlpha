@@ -19,10 +19,10 @@ fn spot_probe_rejects_altered_economics() {
     assert_eq!(proof["altered_body_rejected"], true);
     assert_eq!(proof["altered_binding_rejected"], true);
     assert_eq!(proof["content_sha256"].as_str().unwrap().len(), 64);
-    assert_eq!(proof["artifact_size"], 2_281_310);
+    assert_eq!(proof["artifact_size"], 2_276_067);
     assert_eq!(
         proof["artifact_sha256"],
-        "cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b"
+        "e2ff1841ef3fdfc7196b85ca3cb8a22381e1c10078def5b399876b8ff1bdaaf6"
     );
     let [cash, linear] = verify_minute_probes(&bytes).unwrap();
     assert_eq!(cash["profile"], "BTC_SPOT_MINUTE_BACKTEST_V1");

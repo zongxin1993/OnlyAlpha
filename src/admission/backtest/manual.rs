@@ -1,5 +1,6 @@
 //! 手工冻结、资格评估与晋升仍由原策略记录拥有。重用授予时分别核验两次验证。
 use super::*;
+use onlyalpha_domain::execution_history::record_digest;
 use onlyalpha_json::parse_record;
 use strategy::ManualStrategy;
 
@@ -17,6 +18,129 @@ fn parse(raw: &str) -> Result<Value> {
     let record = parse_record(raw.as_bytes(), LIMIT).map_err(|_| Error::Corrupt)?;
     ensure(body(&record)? == raw)?;
     Ok(record)
+}
+
+// 验证记录只固定有序原件的身份。已受理选择和封存表仍是原件的唯一来源。
+pub(super) fn retained_material(material: &Value) -> Result<Value> {
+    let dataset = &material["dataset"];
+    let source = &dataset["selection"];
+    if source["kind"] != "RECORDED_RANGE" {
+        return Ok(material.clone());
+    }
+    let count = source["parts"].as_array().ok_or(Error::Corrupt)?.len();
+    let mut retained = json!({});
+    for (key, value) in material.as_object().ok_or(Error::Corrupt)? {
+        if key != "dataset" {
+            retained[key] = value.clone();
+        }
+    }
+    let mut summary = json!({});
+    for (key, value) in dataset.as_object().ok_or(Error::Corrupt)? {
+        if !matches!(
+            key.as_str(),
+            "selection" | "acquisition_ids" | "reference_seals"
+        ) {
+            summary[key] = value.clone();
+        }
+    }
+    summary["range"] = json!({"schema_version":1,"count":count,
+        "selection_sha256":record_digest(source), "acquisitions_sha256":record_digest(&dataset["acquisition_ids"]),
+        "seals_sha256":dataset.get("reference_seals").map(record_digest)});
+    retained["dataset"] = summary;
+    Ok(retained)
+}
+
+fn expand_material(
+    stored: &Value,
+    source: &Value,
+    ids: Vec<Value>,
+    seals: Option<Vec<Value>>,
+) -> Result<Value> {
+    let mut full = stored.clone();
+    let dataset = full
+        .get_mut("dataset")
+        .and_then(Value::as_object_mut)
+        .ok_or(Error::Corrupt)?;
+    let reference = dataset.remove("range").ok_or(Error::Corrupt)?;
+    ensure(
+        reference["count"] == ids.len() && reference["selection_sha256"] == record_digest(source),
+    )?;
+    dataset.insert("selection".into(), source.clone());
+    dataset.insert("acquisition_ids".into(), Value::Array(ids));
+    if let Some(days) = seals {
+        dataset.insert("reference_seals".into(), Value::Array(days));
+    }
+    ensure(retained_material(&full)? == *stored)?;
+    Ok(full)
+}
+
+/// 从本次事务内的原封存恢复验证材料，按选择顺序批读。缺失、重名或错序均拒绝。
+async fn reopen_material(
+    tx: &Transaction<'_>,
+    row: &OriginalPreparation,
+    stored: &Value,
+) -> Result<Value> {
+    let source = &row.outputs["source"];
+    if source["kind"] != "RECORDED_RANGE" {
+        return Ok(stored.clone());
+    }
+    let reference = &stored["dataset"]["range"];
+    let parts = source["parts"].as_array().ok_or(Error::Corrupt)?;
+    ensure(
+        reference["count"] == parts.len() && reference["selection_sha256"] == record_digest(source),
+    )?;
+    let namespace = text(&row.accepted["semantic_store_id"])?;
+    let mut ids = Vec::with_capacity(parts.len());
+    let mut seals = (row.accepted["input"]["market"] == "BINANCE_USDM")
+        .then(|| Vec::with_capacity(parts.len()));
+    for batch in parts.chunks(128) {
+        let raw = onlyalpha_json::compact_text(&Value::Array(batch.to_vec()));
+        let rows = tx
+            .query(
+                "SELECT k.ord, p.acquisition_id
+             FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY k(part,ord)
+             JOIN public.market_acquisition_source_origin p
+               ON p.integration_id=(k.part->>'integration_id')::uuid
+              AND p.integration_revision=k.part->>'integration_revision_fingerprint'
+             JOIN public.market_data_acquisition_attempt a USING(acquisition_id)
+             JOIN public.market_data_acquisition_attempt_outcome o USING(attempt_id)
+             JOIN public.market_data_revision r USING(revision_id)
+             WHERE r.revision_fingerprint=k.part->>'market_data_revision_fingerprint'
+               AND o.outcome='COMPLETE' AND o.detail='EXACT_MARKET_DATA_SEALED'
+             ORDER BY k.ord LIMIT 129",
+                &[&raw],
+            )
+            .await
+            .map_err(db)?;
+        ensure(rows.len() == batch.len())?;
+        for (i, item) in rows.iter().enumerate() {
+            ensure(item.get::<_, i64>(0) == (i + 1) as i64)?;
+            ids.push(Value::String(item.get(1)));
+        }
+        if let Some(days) = seals.as_mut() {
+            let rows=tx.query(
+                "SELECT k.ord, s.role, s.revision_fingerprint, s.evidence::text
+                 FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY k(part,ord)
+                 JOIN public.market_reference_seal s
+                   ON s.semantic_store_id=$2::text::uuid AND s.integration_id=(k.part->>'integration_id')::uuid
+                  AND s.integration_revision=k.part->>'integration_revision_fingerprint'
+                 ORDER BY k.ord,s.role LIMIT 385",&[&raw,&namespace]).await.map_err(db)?;
+            ensure(rows.len() == 3 * batch.len())?;
+            for (i, group) in rows.as_chunks::<3>().0.iter().enumerate() {
+                let mut day = json!({});
+                for item in group {
+                    ensure(item.get::<_, i64>(0) == (i + 1) as i64)?;
+                    let role: &str = item.get(1);
+                    let evidence = parse_record(item.get::<_, &str>(3).as_bytes(), 65536)
+                        .map_err(|_| Error::Corrupt)?;
+                    day[role] =
+                        json!({"revision_fingerprint":item.get::<_,&str>(2),"evidence":evidence});
+                }
+                days.push(day);
+            }
+        }
+    }
+    expand_material(stored, source, ids, seals)
 }
 
 fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Result<Value> {
@@ -60,9 +184,8 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
     let minima = &result["minimum_observations"];
     let fast = minima[0].as_u64().ok_or(Error::Corrupt)?;
     let minute = input["schema_version"] == 4;
-    let slow = minima[usize::from(!minute)]
-        .as_u64()
-        .ok_or(Error::Corrupt)?;
+    let mean = material["strategy"]["native"]["entry_point"] == strategy::MOVING_AVERAGE_ENTRY;
+    let slow = minima[usize::from(mean)].as_u64().ok_or(Error::Corrupt)?;
     let dataset = &material["dataset"];
     let source = &o["source"];
     let build = &material["strategy"];
@@ -70,14 +193,18 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
         "contract",
         "schema_version",
         "selection",
-        "acquisition_id",
+        if source["kind"] == "RECORDED_RANGE" {
+            "acquisition_ids"
+        } else {
+            "acquisition_id"
+        },
         "catalog_fingerprint",
         "axis_fingerprint",
         "bar_count",
         "bars_fingerprint",
     ];
     if minute {
-        keys.extend(["market", "profile"]);
+        keys.extend(["market", "profile", "source_rules"]);
         ensure(dataset["market"] == input["market"] && dataset["profile"] == input["profile"])?;
         if input["market"] == "BINANCE_USDM" {
             keys.push("reference_seals");
@@ -89,7 +216,17 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
         }
     }
     exact_fields(dataset, &keys)?;
-    text(&dataset["acquisition_id"])?;
+    if source["kind"] == "RECORDED_RANGE" {
+        let ids = dataset["acquisition_ids"]
+            .as_array()
+            .ok_or(Error::Corrupt)?;
+        ensure(ids.len() == crate::market_source::recorded_parts(source)?.len())?;
+        for id in ids {
+            text(id)?;
+        }
+    } else {
+        text(&dataset["acquisition_id"])?;
+    }
     for field in [
         "catalog_fingerprint",
         "axis_fingerprint",
@@ -125,22 +262,27 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
     ensure(
         result["schema_version"] == 1
             && (if minute {
-                result["contract"] == "ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1"
-                    && minima == &json!([1])
-                    && n == 1440
-                    && build["factors"]["close"].is_object()
-                    && build["factors"].as_object().is_some_and(|m| m.len() == 1)
+                result["contract"] == "ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1" && n >= 3
             } else {
                 result["contract"] == "ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1"
+            })
+            && (if mean {
+                (!minute || input["market"] == "BINANCE_SPOT")
                     && minima == &json!([fast, slow])
                     && fast >= 2
                     && fast < slow
-                    && slow <= 4
+                    && (minute || slow <= 4)
+                    && build["factors"].as_object().is_some_and(|v| v.len() == 2)
                     && build["factors"]["fast"]["nodes"][1]["window"] == fast
                     && build["factors"]["slow"]["nodes"][1]["window"] == slow
+            } else {
+                minute
+                    && minima == &json!([1])
+                    && build["factors"]["close"].is_object()
+                    && build["factors"].as_object().is_some_and(|m| m.len() == 1)
             })
             && n >= slow
-            && n <= 1440
+            && (minute || n <= 1440)
             && result["complete_rows"] == n + 1 - slow
             && result["callback_count"] == n
             && result["checkpoint_split"] == n / 2
@@ -150,7 +292,12 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
             && source["end_ns"]
                 .as_i64()
                 .and_then(|end| end.checked_sub(source["start_ns"].as_i64()?))
-                == Some(n as i64 * 60_000_000_000)
+                == Some(
+                    i64::try_from(n)
+                        .ok()
+                        .and_then(|v| v.checked_mul(60_000_000_000))
+                        .ok_or(Error::Corrupt)?,
+                )
             && material["release_manifest_fingerprint"] == input["release_manifest_fingerprint"]
             && material["input_fingerprint"] == o["producer"]["input_fingerprint"],
     )?;
@@ -174,7 +321,7 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
         "preparation_command_id":row.id,"accepted_fingerprint":digest(a)?,"run_id":a["runtime_work_id"],
         "owner":a["owner"],"strategy_revision":input["origin"]["strategy_revision_fingerprint"],
         "runtime_work_binding":o["runtime_work_binding"],"generation":input["expected_active_generation"],
-        "material":material,"result":result,"result_fingerprint":digest(result)?}),
+        "material":retained_material(material)?,"result":result,"result_fingerprint":digest(result)?}),
     )
 }
 
@@ -197,6 +344,12 @@ fn producer(
         ],
     )?;
     let (encoded, sha) = canonical(result)?;
+    let source = if row.accepted["input"]["schema_version"] == 4 {
+        &row.outputs["source"]
+    } else {
+        &Value::Null
+    };
+    let limit = crate::worker::minute_time_limit(source);
     ensure(
         exit["reaped"] == true
             && exit["exit_code"] == 0
@@ -204,7 +357,9 @@ fn producer(
             && exit["pid"]
                 .as_u64()
                 .is_some_and(|pid| pid > 1 && pid <= u32::MAX as u64)
-            && exit["elapsed_ms"].as_u64().is_some_and(|n| n <= 120000)
+            && exit["elapsed_ms"]
+                .as_u64()
+                .is_some_and(|n| u128::from(n) <= limit.as_millis())
             && exit["content_sha256"] == sha
             && exit["body_bytes"] == encoded.len(),
     )?;
@@ -491,7 +646,8 @@ async fn read_frozen(
     ] {
         exit.as_object_mut().ok_or(Error::Corrupt)?.remove(field);
     }
-    let valid = validation(row, &record["material"], &record["result"])?;
+    let full = reopen_material(tx, row, &record["material"]).await?;
+    let valid = validation(row, &full, &record["result"])?;
     ensure(
         record == valid
             && process
@@ -510,15 +666,37 @@ async fn read_frozen(
     ensure(
         material["simulation_fingerprint"] == release["simulation_sha256"]
             && material["market_fingerprint"] == release["execution_market_sha256"]
-            && material["rule_validation"]["rule_binding"] == release["market_rule"]
-            && release["profile"] == a["input"]["profile"]
-            && (a["input"]["schema_version"] != 4
-                || (release["market"] == a["input"]["market"]
-                    && material["rule_validation"]["model_sha256"] == release["model_sha256"])),
+            && release["profile"] == a["input"]["profile"],
     )?;
     let strategy =
         strategy::historical_strategy(tx, &subject, origin, &installed, &material["strategy"])
             .await?;
+    let rule = &material["rule_validation"];
+    if a["input"]["schema_version"] == 4 {
+        let (start, end) = preparation::sample_window(&o["source"])?;
+        let model = crate::worker::minute::calculation::run_model(
+            text(&release["profile"])?,
+            &material["dataset"]["source_rules"],
+            &strategy.definition(),
+            a["input"].get("initial_cash"),
+            start,
+            end,
+        )
+        .map_err(|_| Error::Corrupt)?;
+        ensure(
+            release["market"] == a["input"]["market"]
+                && rule["model_sha256"] == digest(&model)?
+                && rule["rule_binding"]
+                    == crate::runtime_generation::minute_rule_binding(
+                        &release["market_rule"],
+                        &model,
+                        start,
+                        end,
+                    )?,
+        )?;
+    } else {
+        ensure(rule["rule_binding"] == release["market_rule"])?;
+    }
     let frozen = Frozen::derive(row, &strategy, &valid)?;
     ensure(
         frozen.relation == o["freeze_record_fingerprint"]
@@ -690,4 +868,46 @@ pub(crate) async fn verify_manual_decision(
     ensure(expected == *source)?;
     read_grant(tx, namespace, &grant, policy).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    #[test]
+    fn range_validation_uses_exact_frozen_originals_beyond_256_kib() {
+        let mut parts = Vec::new();
+        let mut ids = Vec::new();
+        let mut days = Vec::new();
+        for i in 0..731i64 {
+            let start = 1_704_067_200_000_000_000 + i * 86_400_000_000_000;
+            parts.push(json!({"integration_id":"09b1ee1d-1658-4f5d-ac7a-480cbed610f6",
+                "integration_revision_fingerprint":"a".repeat(64),"market_data_revision_fingerprint":format!("{i:064x}"),
+                "start_ns":start,"end_ns":start+86_400_000_000_000i64}));
+            ids.push(json!(format!("acquisition:{i:064x}")));
+            days.push(json!({"MARK":i,"INDEX":i,"FUNDING":i}));
+        }
+        let source = json!({"kind":"RECORDED_RANGE","parts":parts});
+        let mut original = json!({"dataset":{"selection":source,"acquisition_ids":ids,"bar_count":1052640},"strategy":{"id":"demo"}});
+        assert!(body(&original).is_err());
+        let retained = retained_material(&original).unwrap();
+        assert!(body(&retained).unwrap().len() < 1024);
+        assert_eq!(
+            expand_material(&retained, &source, ids.clone(), None).unwrap(),
+            original
+        );
+        let mut changed = source.clone();
+        changed["parts"].as_array_mut().unwrap().swap(127, 128);
+        assert!(expand_material(&retained, &changed, ids.clone(), None).is_err());
+        let mut replaced = ids.clone();
+        replaced[730] = ids[0].clone();
+        assert!(expand_material(&retained, &source, replaced, None).is_err());
+        original["dataset"]["reference_seals"] = json!(days);
+        let held = retained_material(&original).unwrap();
+        assert_eq!(
+            expand_material(&held, &source, ids.clone(), Some(days.clone())).unwrap(),
+            original
+        );
+        days[128]["INDEX"] = json!(0);
+        assert!(expand_material(&held, &source, ids, Some(days)).is_err());
+    }
 }

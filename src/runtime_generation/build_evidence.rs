@@ -48,6 +48,16 @@ pub(super) fn elf_machine(target: &str) -> Result<u16> {
 }
 // 只能由独立核实并经负责人另批的工具基线提供。缺证时不接纳任何候选。
 const APPROVED_BUILDER: Option<manifest::ApprovedBuilder<'static>> = None;
+const SLOTS: &[&str] = if super::diagnostic::DEVELOPMENT_STORE.is_some() {
+    &["A"]
+} else {
+    &["A", "B"]
+};
+const FIELD_COUNT: usize = FIELDS.len()
+    + 1
+    + super::diagnostic::ENABLED as usize
+    + super::diagnostic::DEVELOPMENT_STORE.is_some() as usize;
+
 const APPROVED: &str = "/run/onlyalpha-approved";
 const SOURCE: &str = "source-snapshot.json";
 const LOCK: &str = "cargo-lock.txt";
@@ -138,7 +148,7 @@ impl BuildEvidence {
         let mut pins = Vec::new();
         let mut first: Option<Vec<u8>> = None;
         let mut approved = None;
-        for slot in ["A", "B"] {
+        for &slot in SLOTS {
             let name = format!("handoff-{slot}.json");
             let closure = format!("handoff-{slot}.closure");
             let (original, identity) = directory.deployed_record(&name, LIMIT)?;
@@ -153,7 +163,8 @@ impl BuildEvidence {
                 || record["image"]["version"] != handoff["image"]["version"]
                 || !is_digest(text(&record["image"], "artifact_sha256")?)
                 || record["image"]["artifact_size"].as_u64().unwrap_or(0) == 0
-                || fields.len() != FIELDS.len() + 1 + usize::from(super::diagnostic::ENABLED)
+                || fields.len() != FIELD_COUNT
+                || fields.get("development_store").copied() != super::diagnostic::DEVELOPMENT_STORE
                 || !FIELDS.iter().all(|key| fields.contains_key(key))
                 || fields.get("image") != Some(&builder.image)
                 || fields["rustc_metadata"] != builder.compiler
@@ -245,7 +256,8 @@ impl BuildEvidence {
         let lock_sha = hash(&self.lock);
         let source_sha = source_fingerprint(&self.snapshot, &lock_sha)?;
         let closure = parse_fields(&self.closure, "=")?;
-        if closure.len() != FIELDS.len() + 1 + usize::from(super::diagnostic::ENABLED)
+        if closure.len() != FIELD_COUNT
+            || closure.get("development_store").copied() != super::diagnostic::DEVELOPMENT_STORE
             || !FIELDS.iter().all(|key| closure.contains_key(key))
         {
             return Err(Error::UnprovenBuild);

@@ -4,7 +4,7 @@
 
 ## 来源和切换
 
-2026-12-28 重新认证执行件和验柱件，沿用 2026-12-25 冻结的 BTCUSDT 规则。新工作按本节核验并重新安装、签发和激活。六柱探针保留模拟规则和时钟。已发布的 Run 仍按各自的原件查证。
+2026-12-28 按 6.1 分段历史源码复编执行件和验柱件，沿用 2026-12-25 冻结的 BTCUSDT 规则。新工作按本节核验并重新安装、签发和激活。六柱探针保留模拟规则和时钟。已发布的 Run 仍按各自的原件查证。
 
 ### 官方样本
 
@@ -24,11 +24,52 @@
 
 ### 组件复现
 
+6.1 在 `e720a546` 上扩展 [Domain 分段来源复核](../../crates/domain/src/market_source.rs)，该库也在现货组件的编译依赖中。Domain 引用工作区已锁定的 base64 和 flate2。规则、WIT 和逐柱计算不变。先按原始分钟线、模拟探针和[上批认证值](https://github.com/zongxin1993/OnlyAlpha/blob/e720a54691cf19d6a7997103d14a61ca0cedf684/docs/audits/spot_next_open_2026_12_01_linux_rules.md#组件复现)独立还原六组经济轨迹和两项单点反例，随后只替换参数中的执行组件摘要。逐条核对计数、事件和终态相同。
+
+本批在 macOS arm64 使用 Rust 和 Cargo 1.99.1，锁文件 SHA-256 为 `01eb322a17508ad5a08b82bffe042e083f0427a175ef4979cfd82c5f843e8506`。在工程根目录按下列参数构建。每轮使用独立输出目录。将 Cargo 主目录、工具链和项目路径映射到稳定名称。用 wasm-tools 1.263.0 封装，关闭 debug names 并验证两个组件。
+
+```sh
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=$PWD=/source"
+cargo build --target-dir target/execution --release --locked --offline --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component
+cargo build --target-dir target/history --release --locked --offline --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component --features historical-bars
+mkdir -p target/spot
+wasm-tools component new --debug-names=false target/execution/wasm32-unknown-unknown/release/onlyalpha_market_crypto_component.wasm -o target/spot/spot-probe.wasm
+wasm-tools component new --debug-names=false target/history/wasm32-unknown-unknown/release/onlyalpha_market_crypto_component.wasm -o target/spot/spot-history.wasm
+wasm-tools validate target/spot/spot-probe.wasm
+wasm-tools validate target/spot/spot-history.wasm
+```
+
+实际两轮同类 core 和组件逐字节相同。按 [WIT](../../contracts/wasm/v3/market.wit) 重开，最终组件无外部导入，分别只导出 market 和 market-history 1.0.0。交付前核对下表并将探针及父目录设为只读。构建差异须重新核实，禁止按候选自行覆盖预期值。
+
+| 对象 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| 执行 core | 2,247,838 | `50ab86df155bc94de59ae4a288a4d228514cf9c1f3032e46cadbbbf403f79127` |
+| 执行组件 | 2,276,067 | `e2ff1841ef3fdfc7196b85ca3cb8a22381e1c10078def5b399876b8ff1bdaaf6` |
+| 验柱 core | 1,190,744 | `c6ba03fa415f5dd93a6220a864e9655391849d21450887fd8388761708002faf` |
+| 验柱组件 | 1,187,599 | `3d16b6817d362b903add814eee29d4951c3481f6fb1881eb10390770eada48fd` |
+
+### 跨运行经济轨迹 v1
+
+按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)独立重建整数分信号、下一根开盘成交、半偶取整的本金与费用、账户变动及回撤。同日 262 买、261 卖，累计费用 316.77644797 USDT。期末现金 9022.17268635 USDT，持有 0.01 BTC，权益 9619.13588635 USDT，最大回撤 −0.03811135。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)逐字节一致。
+
+| 根数 | 成交 | 轨迹字节 | 参数指纹 | economic_trace_v1_sha256 |
+| ---: | ---: | ---: | --- | --- |
+| 6 | 2 | 5130 | `792856c7166017cc7fad34e34ce26c75177ebe3e74d816963e6b8fc78b902888` | `cbc3f244eee24475001c66539837220fc6e122c11562c446847e08ae864c106a` |
+| 136 | 49 | 115897 | `e72f8864cc72ac23020f89df83aa68bca2a0ff25409a6dc650339c21aa160321` | `bf2b19f7bd254233d15b0bda06b6daac88c7dca6ab388139f1d5829765fd371f` |
+| 360 | 125 | 310101 | `dd32422be9fa1b93011fca6170f7364acb8cb10f620a3a16e9909fe6a165fba7` | `8cf680395da8f71882eb54392307e092c5778cde987fc9c524aae2362ab97a73` |
+| 720 | 270 | 647659 | `e628a51f043c662422ac34c0f04229c04e1e1c285aabe71fd3dc5fb5d8a17a1d` | `b57cabbdfac900ce1cc0b9878bce8ac1ecf94e5ce79809ee7faf471c1c0fab30` |
+| 1440 | 523 | 1276390 | `98a89c5dec299d3812de7c36983d8fa6eab656e83c9c98750fde82995a3e95d0` | `6a36fd3e81e9a308c126d9d19cc4736c1138c983b0a505e934648d44fbe6a565` |
+| 12 | 3 | 9931 | `63101c848adc38ad687e5373ca78a2675bfe5b11347de4bec63eca897ba639a8` | `c5dfa6d8feab9927f4caa04d4cec8db193afa8ea8e3812942eaeccef25eed305` |
+
+分别从未改动的整日轨迹开始。第 262 笔成交费用末位加一得到 `01397416da266d9e2a4e6d118d8c2e59f91c8b9ea65a5a4877c0d1c93162baa3`。仅将账户点 1006 的估值权益末位加一得到 `8ae3d6f4dee7e5b167f8c446c1466609841bfd82c9d6b2cfa051a3aeeee5f997`。
+
+### 主线 #191 组件复现
+
 以 `e78ea74e` 为对照，沿用[上一批构建参数](#2026-12-27-组件复现)。来自 [Domain](../../crates/domain/src/market_rules.rs) 和 [Fee](../../crates/fee/src/model.rs) 的摘要计算改为直接传入规范编码字节。[现货费率校验](../../plugs/onlyalpha-market-crypto/src/spot.rs)把十进制费率与整数 1 精确比较，仍拒绝大于 1 的费率。这些 Clippy 修复改变了生成的指令及布局。使用旧身份将拒绝新组件，因此同时切换执行、历史验柱、归档回放和 Worker 探针绑定。行情原件、规则、算术、舍入和策略保持不变。
 
 macOS arm64，Rust 和 Cargo 1.99.1，目标 `wasm32-unknown-unknown`，初次复编使用的 Cargo.lock SHA-256 为 `5307166d7a2b4c36c165bc22c80f568cc3a2cdd221ac7ba189b1d09a1fc07f3d`。固定路径映射，使用独立输出目录和 wasm-tools 1.263.0。未改动主线复现了上一批执行 core 和执行组件。新源码的两份同类 core 和封装组件逐字节相同。两份组件经验证均无外部导入，分别只导出 `onlyalpha:provider/market@1.0.0` 和 `onlyalpha:provider/market-history@1.0.0`，与原 WIT 一致。
 
-主线 `3d468f4b` 将 tracing 更新到 0.1.45，当前 Cargo.lock SHA-256 为 `cdaf8c8864edf01e5ca6c36eb86050f5fe8f28d69c82421f0b3e0a453198f748`。使用新锁文件按相同参数重新构建两种 core 并封装，按下表逐件核对。组件与首次认证件逐字节相同，WIT 和经济轨迹绑定不变。当前复现请使用该锁文件以及[归档回放命令](../../plugs/onlyalpha-data-source-binance/tests/archive_replay.md)。
+主线 `3d468f4b` 将 tracing 更新到 0.1.45，该批 Cargo.lock SHA-256 为 `cdaf8c8864edf01e5ca6c36eb86050f5fe8f28d69c82421f0b3e0a453198f748`。使用新锁文件按相同参数重新构建两种 core 并封装，按下表逐件核对。组件与首次认证件逐字节相同，WIT 和经济轨迹绑定不变。复现该批使用该锁文件以及[对应的归档回放命令](https://github.com/zongxin1993/OnlyAlpha/blob/e720a54691cf19d6a7997103d14a61ca0cedf684/plugs/onlyalpha-data-source-binance/tests/archive_replay.md)。
 
 | 对象 | 字节 | SHA-256 |
 | --- | ---: | --- |
@@ -37,7 +78,7 @@ macOS arm64，Rust 和 Cargo 1.99.1，目标 `wasm32-unknown-unknown`，初次�
 | 验柱 core | 1,197,596 | `c2be222d7b6877858501d10c89b6ccbec32adc69956a7b31c63b14174371fd74` |
 | 验柱组件 | 1,194,451 | `f09da04f1ee19902c2cc146f48e5a9982c6477d50a9aff5ef88ef2144ee93249` |
 
-### 跨运行经济轨迹 v1
+### 主线 #191 跨运行经济轨迹
 
 按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)，从官方 ZIP 的唯一 CSV 成员独立推导分钟柱、2/3 收盘均线信号、下一开盘成交、现金与估值。以整数和有理数分别对本金和费用做半偶取整。先复现[上一批六组轨迹和两项反例](#2026-12-27-跨运行经济轨迹)，再只替换参数数组下标 18 的执行组件摘要。账户事件、轨迹长度和终态不变。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)仍为 89,878 字节，SHA-256 为 `d77c01ec365a0be3e0c37ce879e13d68cbaa847b015ec4c376fda5b2981b4f3e`。
 

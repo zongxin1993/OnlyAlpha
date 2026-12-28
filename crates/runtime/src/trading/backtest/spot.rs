@@ -271,7 +271,25 @@ impl SpotLimitBacktestTask<'_> {
         &mut self,
         mut consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<(), Error>,
     ) -> Result<TradingRunState, TradingRunError> {
-        self.task.run(|event, outcome| {
+        self.advance(None, &mut consume)?
+            .ok_or_else(|| TradingRunError::Source(err("SPOT_UNEXPECTED_PAUSE")))
+    }
+
+    /// 最多推进指定数量的收盘事件。None 表示段边界，须继续推进至真正排空。
+    pub fn run_segment(
+        &mut self,
+        rows: std::num::NonZeroUsize,
+        consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<(), Error>,
+    ) -> Result<Option<TradingRunState>, TradingRunError> {
+        self.advance(Some(rows), consume)
+    }
+
+    fn advance(
+        &mut self,
+        rows: Option<std::num::NonZeroUsize>,
+        mut consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<(), Error>,
+    ) -> Result<Option<TradingRunState>, TradingRunError> {
+        let observe = |event: &TradingEvent, outcome: EventOutcome| {
             if let EventOutcome::Market(bar) = &outcome
                 && let Some(row) = self.pending.take()
             {
@@ -288,7 +306,11 @@ impl SpotLimitBacktestTask<'_> {
                 self.decisions.push(row);
             }
             consume(event, outcome)
-        })
+        };
+        match rows {
+            Some(limit) => self.task.market_segment(limit, observe),
+            None => self.task.run(observe).map(Some),
+        }
     }
 
     /// 仅保留实际回调。账户不可用或样本前只推进因子的行情不会生成虚构决定。
@@ -296,11 +318,31 @@ impl SpotLimitBacktestTask<'_> {
         &self.decisions
     }
 
+    /// 取出上次提取以来的实际回调。不会重置因子、策略、场所或经济会话。
+    pub fn take_decisions(&mut self) -> Vec<SpotLimitDecision> {
+        std::mem::take(&mut self.decisions)
+    }
+
     pub fn spot_replay_checkpoint(&self) -> Result<(Value, String), Error> {
         let execution = self.task.execution();
         execution
             .venue()
             .spot_replay_checkpoint(execution.owner().session())
+    }
+
+    /// 将同一份经完整核对的来源字节移交发布方。编码结束后先释放场所历史，再复演账户。
+    pub fn finish_with_source(self) -> Result<(CompletedSession, (Vec<u8>, String)), Error> {
+        let (_, _, _, execution) = self.task.into_parts();
+        let (owner, venue) = execution.into_parts();
+        let venue = venue.finish()?;
+        let trace = boundary(venue.spot_source_trace())?;
+        let head = venue.protocol()["head"]
+            .as_str()
+            .ok_or_else(|| err("MEMORY_SPOT_VENUE_COMPLETION_REQUIRED"))?
+            .to_owned();
+        drop(venue);
+        let session = owner.finish_with_trace(&head, &trace.0, &trace.1)?;
+        Ok((session, trace))
     }
 
     pub fn finish(self) -> Result<(CompletedSession, CompletedMemoryVenue), Error> {

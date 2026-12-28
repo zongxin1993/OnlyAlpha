@@ -34,6 +34,42 @@ pub(super) fn command_hash(
     .1)
 }
 
+// 摘要覆盖合约配置、三份参考配置、角色声明与工件摘要。仅逐日原件配置可以不同。
+fn approved_reference_day(policy: &Value, installation: &Value) -> Result<()> {
+    let pin = canonical(installation)?.1;
+    let history = policy["recorded_usdm_installations"]
+        .as_array()
+        .ok_or(Error::Denied)?;
+    if history.iter().filter(|v| **v == pin).count() != 1
+        || !history.iter().all(|v| {
+            v.as_str()
+                .is_some_and(onlyalpha_wasm_host::is_valid_sha256_hex)
+        })
+    {
+        return Err(Error::Denied);
+    }
+    let original = &installation["descriptor"];
+    let mut expected = policy["descriptor"].clone();
+    if !expected["references"]["configurations"].is_object()
+        || !original["references"]["configurations"].is_object()
+    {
+        return Err(Error::Corrupt);
+    }
+    expected["references"]["configurations"] = original["references"]["configurations"].clone();
+    if *original != expected {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+// 币安的安装清单同时保留多日配置或历史安装摘要。单次原件和组件仍按各自的预算读取。
+fn installation_limit(type_id: &str) -> usize {
+    match type_id {
+        super::SPOT_TYPE | super::USDM_CONTRACT_TYPE => 1024 * 1024,
+        _ => 64 * 1024,
+    }
+}
+
 impl FrozenInstallation {
     pub(crate) fn open(namespace: &str, type_id: &str) -> Result<Self> {
         if type_id.is_empty()
@@ -50,11 +86,9 @@ impl FrozenInstallation {
         let directory = ProtectedDirectory::open_root(&path)
             .and_then(|root| root.open_dir(type_id))
             .map_err(file_error)?;
-        let policy = parse_record(
-            &read(&directory, "installation.json", 64 * 1024)?,
-            64 * 1024,
-        )
-        .map_err(|_| Error::Corrupt)?;
+        let limit = installation_limit(type_id);
+        let policy = parse_record(&read(&directory, "installation.json", limit)?, limit)
+            .map_err(|_| Error::Corrupt)?;
         if policy["schema_version"] != 2
             || policy["type_id"] != type_id
             || policy["semantic_store_id"] != namespace
@@ -84,8 +118,8 @@ impl FrozenInstallation {
         Ok((bytes, pin))
     }
 
-    fn allowed(&self, config: &Value) -> Result<()> {
-        if !self.policy["configurations"]
+    fn allowed(policy: &Value, config: &Value) -> Result<()> {
+        if !policy["configurations"]
             .as_array()
             .ok_or(Error::Corrupt)?
             .contains(config)
@@ -96,7 +130,7 @@ impl FrozenInstallation {
     }
 
     pub(crate) fn session(&self, config: &Value) -> Result<FrozenSource> {
-        self.allowed(config)?;
+        Self::allowed(&self.policy, config)?;
         let (execution, exec_pin) = self.artifact("execution", "component.wasm")?;
         let (verifier, verify_pin) = self.artifact("verifier", "verifier.wasm")?;
         let plugin = self.policy["descriptor"]["plugin_id"]
@@ -133,7 +167,7 @@ impl FrozenInstallation {
     // Publication already proved the two WIT worlds, configuration and created profile.
     // Reentry checks the current files against that same immutable publication.
     pub(crate) fn verify_original(&self, original: &Value) -> Result<()> {
-        self.allowed(&original["installation"]["configuration"])?;
+        Self::allowed(&self.policy, &original["installation"]["configuration"])?;
         if self.policy["descriptor"] != original["installation"]["descriptor"] {
             return Err(Error::MissingEvidence);
         }
@@ -173,7 +207,7 @@ impl FrozenInstallation {
     }
 
     pub(crate) fn original_objects(&self, config: &Value) -> Result<Vec<FrozenObject>> {
-        self.allowed(config)?;
+        Self::allowed(&self.policy, config)?;
         self.reopen(config)
     }
 
@@ -203,8 +237,32 @@ impl FrozenInstallation {
     }
 
     pub(crate) fn objects(&self, config: &Value, paths: &Value) -> Result<Vec<FrozenObject>> {
-        self.allowed(config)?;
+        Self::allowed(&self.policy, config)?;
         self.capture(config, paths)
+    }
+
+    pub(crate) fn verify_reference_replay(&self, record: &Value, old_revision: bool) -> Result<()> {
+        let installation = &record["installation"];
+        if record["schema_version"] != 2
+            || record["type_id"] != super::USDM_CONTRACT_TYPE
+            || self.policy["type_id"] != record["type_id"]
+            || self.policy["semantic_store_id"] != record["semantic_store_id"]
+        {
+            return Err(Error::Conflict);
+        }
+        if !old_revision
+            && installation["descriptor"] == self.policy["descriptor"]
+            && Self::allowed(&self.policy, &installation["configuration"]).is_ok()
+        {
+            self.verify_original(record)?;
+        } else {
+            approved_reference_day(&self.policy, installation)?;
+            self.artifact("execution", "component.wasm")?;
+            self.artifact("verifier", "verifier.wasm")?;
+        }
+        self.artifact("reference_execution", "reference_execution.wasm")?;
+        self.artifact("reference_verifier", "reference_verifier.wasm")?;
+        Ok(())
     }
 
     /// Reference roles are separate from the BAR configuration allow-list.
@@ -212,14 +270,18 @@ impl FrozenInstallation {
     pub(crate) fn reference_objects(
         &self,
         role: &str,
+        record: &Value,
         paths: Option<&Value>,
     ) -> Result<Vec<FrozenObject>> {
-        let config = &self.policy["descriptor"]["references"]["configurations"][role];
+        let config = &record["installation"]["descriptor"]["references"]["configurations"][role];
         if !matches!(role, "MARK" | "INDEX" | "FUNDING") || config["kind"] != role {
             return Err(Error::Denied);
         }
         match paths {
-            Some(paths) => self.capture(config, paths),
+            Some(paths) => {
+                self.verify_original(record)?;
+                self.capture(config, paths)
+            }
             None => self.reopen(config),
         }
     }
@@ -286,4 +348,55 @@ pub(super) fn retain(directory: &ProtectedDirectory, pin: &str, bytes: &[u8]) ->
         return Err(Error::Corrupt);
     }
     directory.sync_chain().map_err(file_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn daily_configuration_manifest_keeps_per_day_authorization_and_byte_limits() {
+        let days = (0..730_i64).map(|day| json!({
+            "schema_version":1,"environment":"GLOBAL","timeout_ns":1_000_000_000,
+            "day_start_ms":day*86_400_000, "member_sha256":format!("{day:064x}"),
+            "objects":{"archive":"b".repeat(64),"checksum":"c".repeat(64),"exchange_info":"d".repeat(64)}
+        })).collect::<Vec<_>>();
+        let mut bytes = onlyalpha_json::compact_bytes(&json!({"configurations":days}));
+        assert!(bytes.len() > 64 * 1024);
+        assert!(parse_record(&bytes, installation_limit("other")).is_err());
+        let limit = installation_limit(super::super::SPOT_TYPE);
+        assert_eq!(limit, 1024 * 1024);
+        assert_eq!(limit, installation_limit(super::super::USDM_CONTRACT_TYPE));
+        let policy = parse_record(&bytes, limit).unwrap();
+        let last = &policy["configurations"][729];
+        FrozenInstallation::allowed(&policy, last).unwrap();
+        let mut changed = last.clone();
+        changed["member_sha256"] = json!("f".repeat(64));
+        assert!(matches!(
+            FrozenInstallation::allowed(&policy, &changed),
+            Err(Error::Denied)
+        ));
+        bytes.resize(limit, b' ');
+        assert!(parse_record(&bytes, limit).is_ok());
+        bytes.push(b' ');
+        assert!(parse_record(&bytes, limit).is_err());
+    }
+
+    #[test]
+    fn replay_whitelist_binds_day_roles_and_installed_artifacts() {
+        let descriptor = json!({"plugin_id":"binance","artifacts":{"reference_execution":"a".repeat(64)},
+            "references":{"world":"reference","configurations":{"MARK":"day-1","INDEX":"day-1","FUNDING":"day-1"}}});
+        let installation = json!({"descriptor":descriptor,"configuration":{"day_start_ms":0}});
+        let mut policy = json!({"descriptor":descriptor,"recorded_usdm_installations":[]});
+        policy["descriptor"]["references"]["configurations"]["MARK"] = json!("day-2");
+        assert!(approved_reference_day(&policy, &installation).is_err());
+        policy["recorded_usdm_installations"] = json!([canonical(&installation).unwrap().1]);
+        approved_reference_day(&policy, &installation).unwrap();
+        for role in ["MARK", "INDEX", "FUNDING"] {
+            let mut wrong = installation.clone();
+            wrong["descriptor"]["references"]["configurations"][role] = json!("day-2");
+            assert!(approved_reference_day(&policy, &wrong).is_err());
+        }
+        policy["descriptor"]["artifacts"]["reference_execution"] = json!("b".repeat(64));
+        assert!(approved_reference_day(&policy, &installation).is_err());
+    }
 }

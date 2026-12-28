@@ -49,8 +49,8 @@ const RULES: &[u8] = include_bytes!(
 );
 const RULES_SHA256: &str = "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8";
 const CAPTURE_NS: i64 = 1_798_166_718_887_000_000;
-const CORE_SHA256: &str = "277dfada80af900b07e88d492e687326b489e34c50cd237e4bb70d4deb60ac8a";
-const COMPONENT_SHA256: &str = "cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b";
+const CORE_SHA256: &str = "50ab86df155bc94de59ae4a288a4d228514cf9c1f3032e46cadbbbf403f79127";
+const COMPONENT_SHA256: &str = "e2ff1841ef3fdfc7196b85ca3cb8a22381e1c10078def5b399876b8ff1bdaaf6";
 
 pub(super) fn check(directory: &Path, runner: &ReplayRunner) -> Result<(), Box<dyn error::Error>> {
     let mut csv = fs::read(directory.join("BTCUSDT-1m-2024-01.csv"))?;

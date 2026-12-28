@@ -8,6 +8,15 @@ pub(crate) const ENABLED: bool = cfg!(any(
     feature = "worker-launch-diagnostic",
     feature = "worker-completion-diagnostic"
 ));
+// 单映像仅用于预先分配的本机隔离库。构建后不能通过进程环境切换用途。
+pub(crate) const DEVELOPMENT_STORE: Option<&str> =
+    option_env!("ONLYALPHA_NATIVE_BUILD_DEVELOPMENT_STORE");
+
+pub(crate) fn database_allowed(database: &str) -> bool {
+    DEVELOPMENT_STORE
+        .is_none_or(|id| uuid4(id) && database == format!("oa61m_{}_test", id.replace('-', "")))
+}
+
 const LIMIT: usize = 4096;
 const RAW: Option<&str> = option_env!("ONLYALPHA_NATIVE_BUILD_DIAGNOSTIC_SCOPE");
 const PROFILE: Option<&str> = option_env!("ONLYALPHA_NATIVE_BUILD_PROFILE");
@@ -130,7 +139,12 @@ fn parse() -> Result<Scope> {
 }
 
 pub(super) fn profile(symbols: bool) -> Result<String> {
-    let prefix = if ENABLED {
+    let prefix = if let Some(id) = DEVELOPMENT_STORE {
+        if ENABLED || RAW.is_some() || symbols || !uuid4(id) {
+            return Err(Error::UnprovenBuild);
+        }
+        format!("dev-single-{id}")
+    } else if ENABLED {
         parse()?;
         format!(
             "diag-{}-v1-{}",
@@ -217,14 +231,16 @@ pub(super) fn arguments(raw: Option<&str>, graph: &[u8]) -> Result<String> {
 }
 
 pub(crate) fn namespace(namespace: &str) -> Result<()> {
-    if ENABLED && parse()?.namespace != namespace {
+    if DEVELOPMENT_STORE.is_some_and(|id| id != namespace)
+        || (ENABLED && parse()?.namespace != namespace)
+    {
         return Err(Error::WrongImage);
     }
     Ok(())
 }
 
 pub(crate) fn primary() -> Result<()> {
-    if ENABLED && PROFILE != Some(profile(false)?.as_str()) {
+    if (ENABLED || DEVELOPMENT_STORE.is_some()) && PROFILE != Some(profile(false)?.as_str()) {
         return Err(Error::WrongImage);
     }
     Ok(())
@@ -239,6 +255,10 @@ pub(crate) fn backtest_issuer() -> Result<()> {
 }
 
 pub(crate) fn business(namespace: &str, owner: &str) -> Result<()> {
+    if DEVELOPMENT_STORE.is_some() {
+        self::namespace(namespace)?;
+        primary()?;
+    }
     if !ENABLED {
         return Ok(());
     }

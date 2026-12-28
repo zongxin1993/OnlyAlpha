@@ -25,7 +25,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Original closed bars tied to the finite venue's complete frozen input pin.
 pub struct SpotMarketCut {
-    pub(crate) record: Value,
+    header: Value,
     pub(crate) fingerprint: String,
     pub(crate) inputs: Inputs,
 }
@@ -34,12 +34,23 @@ impl SpotMarketCut {
     pub(crate) fn new(snapshot: &str, content: &str, terminal_at: i64, inputs: &Inputs) -> Self {
         let fingerprint =
             super::backtest::virtual_input_fingerprint(snapshot, content, terminal_at, inputs);
-        let record = json!({"schema_version":1,"snapshot":snapshot,"content":content,"terminal_at":terminal_at,"inputs":inputs.record()});
+        let header = json!({"schema_version":1,"snapshot":snapshot,"content":content,"terminal_at":terminal_at});
         Self {
-            record,
+            header,
             fingerprint,
             inputs: inputs.clone(),
         }
+    }
+
+    pub(crate) fn minute_binding(&self) -> Value {
+        json!({"schema_version":2,"input_pin":self.fingerprint,
+            "terminal_at":self.header["terminal_at"],"rows":self.inputs.records().len()})
+    }
+
+    pub(crate) fn record(&self) -> Value {
+        let mut record = self.header.clone();
+        record["inputs"] = self.inputs.record();
+        record
     }
 
     pub(crate) fn from_record(record: &Value) -> Result<Self> {
@@ -59,7 +70,11 @@ impl SpotMarketCut {
             record["terminal_at"].as_i64().ok_or_else(invalid)?,
             &input,
         );
-        if cut.record != *record || !cut.inputs.matches_snapshot(snapshot) {
+        // Inputs 已逐行验证规范表示与完整性。只比较外层字段，避免再展开整窗。
+        if record.as_object().map(|v| v.len()) != Some(5)
+            || record["schema_version"] != 1
+            || !cut.inputs.matches_snapshot(snapshot)
+        {
             return Err(invalid());
         }
         Ok(cut)
@@ -70,7 +85,7 @@ impl SpotMarketCut {
         let first = self.inputs.records().first().ok_or_else(invalid)?.bar();
         let initial = i64::try_from(OnlyTimestamp::from_datetime(*first.bar_start()).unix_nanos())
             .map_err(boundary)?;
-        let terminal = self.record["terminal_at"].as_i64().ok_or_else(invalid)?;
+        let terminal = self.header["terminal_at"].as_i64().ok_or_else(invalid)?;
         Ok((initial, terminal))
     }
 }
@@ -174,18 +189,27 @@ where
 
     /// Finish a frozen spot run against the completed original virtual venue.
     pub fn finish_with_venue(
-        mut self,
+        self,
         venue: &onlyalpha_broker_virtual::CompletedMemoryVenue,
     ) -> Result<CompletedSession> {
         let (source, digest) = venue.spot_source_trace().map_err(boundary)?;
         let protocol_head = venue.protocol()["head"]
             .as_str()
             .ok_or_else(|| error("MEMORY_SPOT_VENUE_COMPLETION_REQUIRED"))?;
+        self.finish_with_trace(protocol_head, &source, &digest)
+    }
+
+    pub(super) fn finish_with_trace(
+        mut self,
+        protocol_head: &str,
+        source: &[u8],
+        digest: &str,
+    ) -> Result<CompletedSession> {
         for sequence in 1..=self.session.sequence() {
             self.session.acknowledge(sequence)?;
         }
         self.session
-            .finish_spot_source(&self.venue_source, protocol_head, &source, &digest)
+            .finish_spot_source(&self.venue_source, protocol_head, source, digest)
     }
 
     fn input(&self, at: &OnlyTimestamp, op: &str, payload: Value) -> Result<Value> {
@@ -193,12 +217,19 @@ where
         let at_ns = u64::try_from(at.unix_nanos()).map_err(boundary)?;
         let day = at.to_datetime().map_err(boundary)?.date().to_string();
         let mut record = self.scope.record();
-        record.as_object_mut().expect("canonical scope").extend(json!({
+        let Value::Object(fields) = json!({
             "schema_version":1,"cluster":self.cluster,"revision":self.session.configuration().record()["profiles"][&self.cluster]["revision"],
             "input_id":format!("spot-{sequence}"),"source_ref":format!("spot-source-{sequence}"),
             "time":at_ns,"runtime_sequence":sequence,"trading_day":day,"day_index":self.day_index,
-            "op":op,"payload":payload,
-        }).as_object().expect("input fields").clone());
+            "op":op,
+        }) else {
+            unreachable!("input fields")
+        };
+        record
+            .as_object_mut()
+            .expect("canonical scope")
+            .extend(fields);
+        record["payload"] = payload;
         Ok(record)
     }
 }
@@ -250,6 +281,9 @@ where
         if instrument != &self.instrument || !self.session.has_frozen_spot_valuation_at(at) {
             return Err(error("MEMORY_SPOT_ORDER_VIEW"));
         }
+        if self.session.no_active_orders_at(at)? {
+            return Ok(Vec::new());
+        }
         let book = self.session.portfolio_book(at, vec![instrument.clone()])?;
         Ok(book.open_orders().to_vec())
     }
@@ -268,7 +302,7 @@ where
             &self.cluster,
             at,
             &account,
-            &self.session.position_order_view()?,
+            self.session.position_order_book()?,
         )
         .map(Some)
     }
@@ -448,7 +482,19 @@ where
             .iter()
             .map(|(asset, rate)| (asset.clone(), rate.to_string()))
             .collect::<BTreeMap<_, _>>();
-        let payload = json!({"schema_version":1,"market_input":observation.record(),"venue_source":self.venue_source,"strategy_rates":rates});
+        let mut payload =
+            json!({"schema_version":1,"venue_source":self.venue_source,"strategy_rates":rates});
+        payload["market_input"] = if self
+            .session
+            .configuration()
+            .record()
+            .get("minute_input_pin")
+            .is_some()
+        {
+            onlyalpha_execution::minute_bar_reference(index, bar)
+        } else {
+            observation.record()
+        };
         let input = TradingInput::from_record(self.input(
             market.timestamp(),
             "SPOT_VALUATION",

@@ -8,19 +8,29 @@ This contract implements [ADR 0148](adr/0148-manual-strategy-admission-for-exper
 
 ### 双市场分钟模型
 
-V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile` 限定为对应的分钟模型。提交和确认均交付这对字段。原受理、手工资格、Run 规格、受理解析和四成员发布继续承载各自原有职责。分钟窗口必须是完整 UTC 自然日，并落在所选模型的签发范围内。旧版请求缺省 profile 只指向现货下一开盘。
+V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile` 限定为对应的分钟模型。提交和确认均交付这对字段。原受理、手工资格、Run 规格、受理解析和四成员发布继续承载各自原有职责。现货分钟窗口按 UTC 整分钟对齐，允许跨日。永续按完整 UTC 日选择并逐日核对各角色。窗口可引用[有序的已封存修订](market_data_source.md#分段增量导入和跨修订读取)。定时策略的两个信号必须在窗口内部严格递增，末次信号后至少保留一根撮合柱。旧版请求缺省 profile 只指向现货下一开盘。
 
 部署方使用 `runtime-generation issue-backtest-release <Generation> <profile>` 分别签发。对于永续，先导入并授权合约成交柱。配置操作者在 `market-source seal-references` 提交同一 `source` 及按 `MARK`、`INDEX`、`FUNDING` 分组的 `files`。文件名在对应安装的输入目录内解析。每个角色使用独立来源 ID、获批原件清单和封存摘要。分别授权后，通过 `market-source read-references` 传入 `source` 复核。部署或查询均不会向交易所发请求。
 
 [一期第 5 步](superpowers/plans/2026-12-09-backend-phase-one.md)沿用 [ADR 0148](adr/0148-manual-strategy-admission-for-experimental-backtest.md) 的手工策略准入。现货 `BINANCE_SPOT` 使用 `BTC_SPOT_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_CASH_SPOT`，线性永续 `BINANCE_USDM` 使用 `BTC_USDM_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_LINEAR_PERPETUAL`。两者分别准备、授权、确认及发布。按 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力) 核对各自的执行能力、探针和签发清单。原下一开盘 profile 保留自身的策略、发布清单、执行能力和经济口径，三者不得互相替代。
 
+分钟模型的 `initial_cash` 为正十进制字符串，最多八位小数，省略时沿用 1000 USDT。冻结时按结算精度补足八位，不能四舍五入。初始资金、策略修订、来源规则和窗口共同决定本次模拟模型。样例只证明安装能力，历史核验从原策略修订、准备和来源证据重建模型。部署方须用支持当前参数契约的映像、数据源执行组件和核验组件重新签发。分钟回测按[连续的分段输入](job-execution-contract.md)执行。单个回测结果成员可以超过 128 MiB。部署前须核对[发布表迁移和冷读预算](postgresql-job-publication.md#预算与错误)，并根据完整历史和复核副本的用量设置宿主内存预算。
+
 #### 策略与因子
 
-两市场的正式策略修订分别绑定对应标的、已核验的回调工件、收盘调度及数量和限价规则。两者与[两次 Research](research-factor-input-preparation.md#两市场的整日研究)共同引用同一已发布的 `$close` 因子修订，精确参数为 `{}`。按原确认、发布和构建记录核对规范表达式、程序、算子注册表、数值规范及实际工件对应的认证。禁止按名称重建因子、改用最新修订或借用双均线证书。手工准备只消费自身的验证、冻结、资格和晋升证据。研究结果用于整日逐点对账，不作为手工准入的前置条件，也不自动授予回测权限。
+两市场的定时策略修订分别绑定对应标的、已核验的回调工件、收盘调度及数量和限价规则。两者与[两次 Research](research-factor-input-preparation.md#两市场的整日研究已批准待验收)共同引用同一已发布的 `$close` 因子修订，精确参数为 `{}`。按原确认、发布和构建记录核对规范表达式、程序、算子注册表、数值规范及实际工件对应的认证。禁止按名称重建因子、改用最新修订或借用双均线证书。手工准备只消费自身的验证、冻结、资格和晋升证据。研究结果用于整日逐点对账，不作为手工准入的前置条件，也不自动授予回测权限。
+
+#### 现货分钟双均线
+
+现货分钟签发清单的 `simulation.strategy_entries` 同时列出定时策略和 `moving_average_strategy`。后者使用[现有作者入口](../examples/strategy/moving_average_strategy.rs)。签发清单与当前映像、实际回调工件及市场必须匹配，旧清单不能授权新增入口。
+
+1. 确认并发布收盘均线因子，按[因子构建](factor-program.md)分别认证快慢周期。例如将 [SMA](../examples/tb-lib/indicator/sma.json) 的 `period` 分别绑定为整数 5 和 20。即使两者同属一个因子修订，也须核对各自的 READY 证书、规范表达式和参数。
+2. 通过 `describe_private_strategy_callback` 选择 `moving_average_strategy`。在 `save_private_strategy_draft` 的 `callback.factor_publications` 中按 `fast`、`slow` 各填入 `factor_id`、`confirmation_command_id`、`publication_command_id` 和 `parameters`。定义中按别名绑定修订及 `expression_sha256`，两项均取各自参数对应的 `build_factor` 或 `observe_factor_ready` 回执。参数化资产取 [FrozenFactor::expression_sha256](../crates/runtime/src/trading/callback.rs) 的绑定摘要，普通公式取规范文本的 SHA-256。数量 `target_quantity` 与双向限价 `buy_limit`、`sell_limit` 均为正十进制参数，不带开平仓时刻。使用 `publish_private_strategy_revision` 发布策略。
+3. 经 [HTTP 或 MCP](architecture/product-transport-contracts.md) 的 `prepare_backtest` 选择该策略 ID 和修订指纹、现货分钟 profile、授权行情和初始资金。原准备逐项重开因子和策略，要求快线周期严格小于慢线周期，窗口至少覆盖慢线预热。变更周期或限价须重新发布策略。确认后由统一 Runtime 按已闭合柱推进。仅在真实窗口结束后，按[期末处理](strategy.md#分钟回测策略)结清挂单。
 
 #### 准备原件
 
-原准备同时绑定主体、语义库、准备命令、预约的创建命令、市场、profile、策略修订、执行配置、发布清单、原工作和 Generation。按来源角色逐项核验获准的 Integration 及修订、标的、原件、封存证明、时间窗和可见时点。现货使用 `BTCUSDT.BINANCE` 的成交柱。永续使用 `BTCUSDT-PERP.BINANCE` 的合约成交柱，另核对 MARK、INDEX 和资金费官方原行。结算 MARK 来自同一资金费记录，不能由普通 MARK 或 INDEX 替代。整日样本按 UTC 开盘归属，规则及资金费模型见[冻结分钟配置](superpowers/plans/2026-12-09-backend-phase-one.md#资金费与分钟模型配置)。模拟规则不证明交易所当时的真实可成交性。
+原准备同时绑定主体、语义库、准备命令、预约的创建命令、市场、profile、策略修订、执行配置、发布清单、原工作和 Generation。按来源角色逐项核验获准的 Integration 及修订、标的、原件、封存证明、时间窗和可见时点。现货使用获准的 Binance USDT 交易对成交柱，按来源的原始 exchangeInfo 复核标的、报价精度、价格和数量步长、上下限及名义金额范围。跨段规则有变化时拒绝整窗执行。永续使用 `BTCUSDT-PERP.BINANCE` 的合约成交柱，另核对 MARK、INDEX 和资金费官方原行。结算 MARK 来自同一资金费记录，不能由普通 MARK 或 INDEX 替代。整日样本按 UTC 开盘归属，规则及资金费模型见[冻结分钟配置](superpowers/plans/2026-12-09-backend-phase-one.md#资金费与分钟模型配置)。模拟规则不证明交易所当时的真实可成交性。
 
 #### 验证与执行
 

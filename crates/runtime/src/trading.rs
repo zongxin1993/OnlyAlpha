@@ -170,7 +170,12 @@ struct GroupMembership {
 impl NamedFactorExpr {
     /// Carries the compiled expression and its exact asset binding into the trading engine.
     pub fn from_bound_asset(asset: &BoundFactorAsset) -> Result<Self> {
-        let mut named = Self::build(asset.name(), asset.expr().clone())?;
+        Self::from_bound_asset_as(asset.name(), asset)
+    }
+
+    /// 用策略声明的别名装配同一资产的不同参数，保留原资产与精确参数的身份。
+    pub fn from_bound_asset_as(alias: &str, asset: &BoundFactorAsset) -> Result<Self> {
+        let mut named = Self::build(alias, asset.expr().clone())?;
         named.bound_asset = true;
         Ok(named)
     }

@@ -11,6 +11,8 @@ workspace = true
 # Canonical financial domain; no runtime, infrastructure, Python bridge or concrete plugins.
 
 [dependencies]
+base64 = { workspace = true, features = ["std"] }
+flate2 = { workspace = true, features = ["rust_backend"] }
 # Arbitrary integral magnitude; OnlyAlpha owns precision/rounding, never crate defaults.
 bigdecimal = { workspace = true, features = ["std"] }
 # Exact ratio reduction for the canonical terminating/non-terminating division policy.

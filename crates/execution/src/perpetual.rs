@@ -195,8 +195,7 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
     ] {
         fp(&t[key])?;
     }
-    let cut =
-        crate::MarketSourceCut::read_record(&t["source_rows"], text(&t["source_cut_sha256"])?)?;
+    let cut = funding_source_cut(cfg)?;
     let mut market = verified_limit_rules(t)?;
     let references = cut
         .reference_observations(
@@ -486,7 +485,12 @@ pub(crate) fn validate_funding_input(
 
 fn funding_source_cut(cfg: &Value) -> Result<crate::MarketSourceCut, Error> {
     let terms = &cfg["perpetual"];
-    Ok(crate::MarketSourceCut::read_record(
+    let read = if cfg["runtime_kind"] == "BACKTEST" && terms["funding_replay"].is_object() {
+        crate::MarketSourceCut::read_replay_record
+    } else {
+        crate::MarketSourceCut::read_record
+    };
+    Ok(read(
         &terms["source_rows"],
         text(&terms["source_cut_sha256"])?,
     )?)

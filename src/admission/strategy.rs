@@ -34,7 +34,7 @@ mod minute_round_trip;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
 pub(crate) use manual::{ManualStrategy, historical_strategy, manual_strategy};
-pub(crate) use minute::minute_callback;
+pub(crate) use minute::{minute_callback, minute_factors};
 
 use moving_average_strategy::MovingAverageStrategy;
 pub(crate) const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
@@ -141,6 +141,7 @@ fn factor_error(error: FactorConfirmationError) -> Error {
 }
 
 struct VerifiedFactor {
+    record: Value,
     ready: ReadyFactorBinding,
     plan: PreparedBuild,
 }
@@ -207,12 +208,9 @@ async fn verify_published_factors(
         StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
     let factors = definition.factors().clone();
     let params = definition.params();
+    let minute_mean = entry == MOVING_AVERAGE_ENTRY && params.len() == 3;
     if entry == MOVING_AVERAGE_ENTRY {
-        if params.len() != 1
-            || !matches!(params.get("target_quantity"), Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())
-        {
-            return Err(Error::Invalid);
-        }
+        minute::mean_parameters(&definition, params.len() != 1)?;
     } else {
         minute::signals(entry, &definition)?;
     }
@@ -231,6 +229,7 @@ async fn verify_published_factors(
     // READY still requires its own login and read snapshot.
     let settings = PostgresSettings::from_env().map_err(|_| Error::Unavailable)?;
     let mut plans = BTreeMap::new();
+    let mut records = BTreeMap::new();
     for (alias, binding) in factors {
         let source = &publications[&alias];
         exact_fields(
@@ -265,13 +264,39 @@ async fn verify_published_factors(
             &parse_parameters(&source["parameters"])?,
         )
         .map_err(build_error)?;
-        if binding.expression_sha256 != sha256_hex(plan.expression().canonical().as_bytes()) {
+        let record = factor_record(
+            &alias,
+            &published,
+            &plan,
+            &source["parameters"],
+            minute_mean,
+        )?;
+        if binding.expression_sha256 != plan.binding().expression_sha256() {
             return Err(Error::Conflict);
         }
         if entry != MOVING_AVERAGE_ENTRY {
             minute::validate_close(&plan)?;
+        } else if !crate::factor_build::is_close_mean(plan.expression())
+            || (!minute_mean && plan.expression().minimum_observations() > 4)
+        {
+            return Err(Error::Conflict);
         }
+        records.insert(alias.clone(), record);
         plans.insert(alias, plan);
+    }
+    if entry == MOVING_AVERAGE_ENTRY
+        && (plans
+            .get("fast")
+            .ok_or(Error::Invalid)?
+            .expression()
+            .minimum_observations()
+            >= plans
+                .get("slow")
+                .ok_or(Error::Invalid)?
+                .expression()
+                .minimum_observations())
+    {
+        return Err(Error::Conflict);
     }
     read_ready_factors(&settings, plans)
         .await
@@ -281,9 +306,41 @@ async fn verify_published_factors(
             if ready.builder_artifact() != image || ready.primitive_artifact() != image {
                 return Err(Error::Conflict);
             }
-            Ok((alias, VerifiedFactor { ready, plan }))
+            let record = records.remove(&alias).ok_or(Error::Corrupt)?;
+            Ok((
+                alias,
+                VerifiedFactor {
+                    ready,
+                    plan,
+                    record,
+                },
+            ))
         })
         .collect()
+}
+
+/// 由已核对的发布原件生成执行输入，按 Worker 的装载规则核对同一绑定。
+fn factor_record(
+    alias: &str,
+    published: &crate::factor_confirmation::PublishedFactor,
+    plan: &PreparedBuild,
+    parameters: &Value,
+    minute_mean: bool,
+) -> Result<Value> {
+    let mut record = json!({"revision":published.revision_fingerprint(),
+        "expression":plan.expression().canonical()});
+    if minute_mean && plan.bound_asset {
+        record["asset"] = json!({"name":published.asset_name(),"source":published.source_text(),
+            "parameters":parameters});
+    }
+    let frozen = minute::frozen_factor(alias, &record)?;
+    if frozen.revision != plan.binding().revision_fingerprint()
+        || frozen.expression.expr().fingerprint() != plan.expression().fingerprint()
+        || frozen.expression_sha256() != plan.binding().expression_sha256()
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(record)
 }
 
 fn command(value: &Value) -> Result<CommandId> {

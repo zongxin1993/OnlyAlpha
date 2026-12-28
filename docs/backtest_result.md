@@ -10,6 +10,20 @@
 
 ### 分钟回测结果与持有基准
 
+分钟回测仍发布 `causal_evidence`、`close_curve`、`economic_result` 和 `execution_facts` 四件。因果证据的 `body.contract` 为 `ONLYALPHA_MINUTE_CAUSAL_V2`。其中 `body.input.bars` 与 `body.evidence.observations` 都是按原顺序排列的页数组。每页只含从零开始的全局行号 `first`、行数 `count`、压缩正文 `body` 和未压缩规范 JSON 数组的 UTF-8 字节摘要 `sha256`。每页 128 行，尾页按实际行数。页宽不限定执行分段、样本长度或成员总量。
+
+正文只含 `encoding`、`bytes` 和 `data`。编码固定为 `ZLIB_BASE64_V1`，`bytes` 是未压缩长度，`data` 为单个 zlib 流的标准 Base64。每页独立解码，先按所属记录的上限检查长度，再核对解压长度、流终点、原文摘要和规范编码。拒绝多余字段、尾随数据、截断、拼接流和旧的字符串正文。
+
+现货分钟双均线的逐柱观察在 `close` 外另存 `factors.fast`、`factors.slow`，预热缺值为 null。按各自完整窗口检查预热边界。根据留存的快慢值核对决策、目标数量和 `decision.blocked`，按订单与仓位复核实际意图。期末到期回报必须指向原挂单，受同一场所轨迹、账户复演与结果摘要约束。
+
+冻结现货分钟回测的经济原件按以下关系复核。
+
+- `execution_facts.inputs` 保留全部执行输入。原件容器含版本号 `schema_version`（固定为 2）、总行数 `count` 和页数组 `pages`。估值输入通过从零开始的页号、全局行号及 `bar_sha256` 绑定行情。V2 现货检查点按执行次序引用输入，同一券商日志位置的连续估值可合并记录行数，恢复仍逐行执行。
+- `economic_result.facts` 标明 `source` 和总行数，每页仅引用对应原件的起点、行数和摘要。`trades[].input` 通过页号、全局行号和原文摘要指向对应的成交输入。
+- `economic_result.account_equity_timeline` 保存期初及逐步权益原件，`runtime_performance.timeline` 引用这些页。账户检查点分别按命令顺序和回执键序分页，保留完整 V5 检查点摘要。复核从原始执行输入独立重放账户并核对全部输出。
+
+冷读按冻结时间窗核对页数、行号、行数、摘要和规范编码。还原的 K 线数组必须匹配原始 `bars_fingerprint`。逐根关联输入身份、闭合时刻、因子值、回调前账户与订单、决策和实际意图。缺页、换序、替换原件、未分页的旧分钟证据都不能通过。安装探针的少量受控样本保留独立格式。未发布候选仅在内存中保留。
+
 [第五阶段分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)的 `statistics` 携带 `profile` 和独立 `benchmark` 摘要。永续按 USDT 金额给出净资金费 `funding`、期末占用 `margin`、峰值占用 `peak_margin` 与期末维持需求 `maintenance_required`。统计取自已核验的正式成员，按成交事实报告成交笔数，按最终分配簿扣除未平仓轮次后报告闭仓周期 `closed_cycles`、现金与权益、按币种费用。现货资金费和保证金不适用。永续的零资金费须有完整结算槽和截点仓位等证据，缺失估值、费用或保证金证据不得填零。
 
 `CLOSE_CURVE` 保留同数量持有基准，标为 `ANALYTICAL_ESTIMATE`。按首根样本柱开盘价假设买入冻结数量，按冻结费率计一次开仓费。现货扣除买入本金，以末柱收盘价估值。永续假设开多，期末权益为期初现金减开仓费、加已计资金费净额和按末根普通 MARK 计算的未实现损益。初始占用和逐次标记的维持保证金按冻结分段规则单列，不从现金扣除。基准不生成订单、成交或账本流水，期末不假设平仓。

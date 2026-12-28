@@ -47,7 +47,7 @@ fn with_payload(command: &Value, payload: Value) -> Result<Value, Error> {
     encoded.insert("payload".into(), payload);
     Ok(Value::Object(encoded))
 }
-fn validate_dictionary(value: &Value) -> Result<(), Error> {
+fn validate_dictionary(value: &Value, segmented: bool) -> Result<(), Error> {
     let positions = value["positions"]
         .as_object()
         .ok_or_else(|| err("ACCOUNT_CHECKPOINT_DICTIONARY"))?;
@@ -86,6 +86,9 @@ fn validate_dictionary(value: &Value) -> Result<(), Error> {
                 .ok_or_else(|| err("ACCOUNT_CHECKPOINT_BOUND"))?;
             used.insert(reference);
         }
+        if segmented && size > MAX_CHECKPOINT {
+            return Err(err("ACCOUNT_CHECKPOINT_BOUND"));
+        }
         expanded = expanded
             .checked_add(size)
             .and_then(|size| size.checked_add(usize::from(index != 0)))
@@ -93,6 +96,9 @@ fn validate_dictionary(value: &Value) -> Result<(), Error> {
     }
     if used.len() != positions.len() {
         return Err(err("ACCOUNT_CHECKPOINT_UNUSED_POSITION"));
+    }
+    if segmented {
+        return Ok(());
     }
     check_expanded_size(&value["config"], &value["state"], expanded)
 }
@@ -171,10 +177,13 @@ impl Manager {
                 json!({"schema_version":1,"intent":payload["intent"],"position_ref":reference}),
             )?);
         }
-        let value = json!({"schema_version":5,"config":self.config,"journal":journal,"positions":positions,"state":self.state()});
+        let mut value = json!({"schema_version":5,"config":self.config});
+        value["journal"] = Value::Array(journal);
+        value["positions"] = Value::Object(positions);
+        value["state"] = self.state();
         // Independently derive the weighted size and every dictionary digest;
         // the incremental counter never authenticates a serialized checkpoint.
-        validate_dictionary(&value)?;
+        validate_dictionary(&value, self.state.journal.is_segmented())?;
         Ok(value)
     }
     fn cached_checkpoint(&self) -> Result<Arc<CachedCheckpoint>, Error> {
@@ -202,6 +211,24 @@ impl Manager {
         Ok(checkpoint)
     }
     pub(crate) fn matching_checkpoint(&self, other: &Self) -> Result<Option<String>, Error> {
+        // 两次独立现货复演的字典必为空。按顺序核对每条原件，避免再生成整份候选检查点。
+        if self.checkpoint_version == 5
+            && other.checkpoint_version == 5
+            && self.state.spot.is_some()
+            && other.state.spot.is_some()
+            && self.state.journal.is_segmented()
+            && other.state.journal.is_segmented()
+        {
+            let state = self.state();
+            let same = self.config == other.config
+                && state == other.state()
+                && self.state.journal.iter().eq(other.state.journal.iter());
+            return Ok(same.then(|| {
+                self.state
+                    .journal
+                    .spot_checkpoint5_fingerprint(&self.config, &state)
+            }));
+        }
         let left = self.cached_checkpoint()?;
         let right = other.cached_checkpoint()?;
         Ok(
@@ -209,6 +236,39 @@ impl Manager {
                 .then(|| left.fingerprint.clone()),
         )
     }
+    /// 仅供冻结现货分钟结果使用。V5 的每条原命令、恢复状态和原文摘要全量保留。
+    pub fn minute_spot_checkpoint(&self) -> Result<Value, Error> {
+        use onlyalpha_domain::execution_history::EconomicPages;
+        if self.checkpoint_version != 5
+            || !self.state.journal.is_segmented()
+            || self.state.spot.is_none()
+        {
+            return Err(err("ACCOUNT_MINUTE_CONFIGURATION"));
+        }
+        let mut state = self.state();
+        let pin = self
+            .state
+            .journal
+            .spot_checkpoint5_fingerprint(&self.config, &state);
+        let Value::Object(receipts) = state["receipts"].take() else {
+            return Err(err("ACCOUNT_MINUTE_RECEIPTS"));
+        };
+        state["receipts"] = EconomicPages::encode(
+            receipts
+                .into_iter()
+                .map(|(id, pin)| Value::Array(vec![Value::String(id), pin])),
+        );
+        let mut value = json!({"schema_version":2,"account_checkpoint_version":5,"config":self.config,"positions":{},"sha256":pin});
+        value["state"] = state;
+        value["journal"] = EconomicPages::encode(
+            self.state
+                .journal
+                .iter()
+                .map(|entry| entry.as_ref().clone()),
+        );
+        Ok(value)
+    }
+
     pub fn checkpoint(&self) -> Result<(Vec<u8>, String), Error> {
         let checkpoint = self.cached_checkpoint()?;
         Ok((checkpoint.bytes.clone(), checkpoint.fingerprint.clone()))
@@ -325,7 +385,7 @@ impl Manager {
             return Err(err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"));
         }
         if self.checkpoint_version == 5 {
-            validate_dictionary(value)?;
+            validate_dictionary(value, self.state.journal.is_segmented())?;
         }
         Ok(())
     }
@@ -334,7 +394,7 @@ impl Manager {
         if digest(bytes) != expected {
             return Err(err("ACCOUNT_CHECKPOINT_DIGEST"));
         }
-        let value = if self.checkpoint_version == 6 {
+        let value = if self.state.journal.is_segmented() {
             let work = bytes
                 .len()
                 .checked_mul(63)
@@ -362,7 +422,7 @@ impl Manager {
         fingerprint(&json!(expected))?;
         validate_record(value).map_err(|_| err("ACCOUNT_CHECKPOINT_CONTEXT_OR_CANONICAL"))?;
         let bytes = compact_bytes(value);
-        if self.checkpoint_version != 6 && bytes.len() > max_bytes {
+        if !self.state.journal.is_segmented() && bytes.len() > max_bytes {
             return Err(err("ACCOUNT_CHECKPOINT_BOUND"));
         }
         if digest(&bytes) != expected {

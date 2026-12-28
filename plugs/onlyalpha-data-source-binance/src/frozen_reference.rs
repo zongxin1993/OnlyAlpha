@@ -109,14 +109,24 @@ fn funding_rows(
     let last = day + DAY_MS + MINUTE;
     let [a, b, d] = funding_times(c, day)?;
     let range = page(FUNDING[0], first, last, 1000)?;
-    if !range.times().eq([day - INTERVAL, a, b, d, day + DAY_MS]) {
+    // 以官方毫秒为准，两个相邻结算都必须落在各自槽位的首分钟。
+    // 空尾页从右邻实际记录的下一毫秒开始，不能跳过或重复原始行。
+    let mut times = range.times();
+    let left = times.next().ok_or("missing previous funding slot")?;
+    let slots = [times.next(), times.next(), times.next()];
+    let right = times.next().ok_or("missing next funding slot")?;
+    if !(day - INTERVAL..day - INTERVAL + MINUTE).contains(&left)
+        || slots != [Some(a), Some(b), Some(d)]
+        || !(day + DAY_MS..last).contains(&right)
+        || times.next().is_some()
+    {
         return Err("funding neighbors or exact slot mismatch".into());
     }
     for (role, start, indices) in [
         (FUNDING[1], first, 0..2),
         (FUNDING[2], a + 1, 2..4),
         (FUNDING[3], d + 1, 4..5),
-        (FUNDING[4], day + DAY_MS + 1, 5..5),
+        (FUNDING[4], right + 1, 5..5),
     ] {
         if !range.matches_page(&page(role, start, last, 2)?, indices) {
             return Err("funding pagination mismatch".into());
@@ -135,6 +145,47 @@ fn funding_rows(
         range.controlled_source_row(instrument.specification().instrument_id(), field(c,"data_version")?, &timing)
             .map_err(|e| e.to_string())
     }).collect()
+}
+
+#[test]
+fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
+    use std::fs;
+    let data =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/crypto-backtest");
+    let dir = data.join("binance-2026-12-02/funding");
+    let instrument = OnlyInstrument::from_record(
+        &parse_record(
+            &fs::read(data.join("usdm-instrument-v1.json")).unwrap(),
+            65536,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut objects = Objects::new();
+    let mut bundle = json!({});
+    let day = 1_796_169_600_000i64;
+    let mut config = json!({"exact_ms":[day, day + INTERVAL, day + 2 * INTERVAL],
+        "rule_version":"ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
+        "data_version":"official-minute-usdm-2026-12-01-v1","objects":{}});
+    for role in FUNDING {
+        let body = fs::read(dir.join(format!("{role}.body"))).unwrap();
+        config["objects"][role] = json!(sha256(&body));
+        objects.insert(role.to_string(), body);
+        bundle[role] = json!({"receipt":fs::read_to_string(dir.join(format!("{role}.json"))).unwrap(),
+            "headers":fs::read_to_string(dir.join(format!("{role}.headers"))).unwrap()});
+    }
+    objects.insert("receipts".into(), onlyalpha_json::compact_bytes(&bundle));
+    assert_eq!(
+        funding_rows(&config, &objects, &instrument, day)
+            .unwrap()
+            .len(),
+        3
+    );
+    let old = bundle[FUNDING[4]]["receipt"].as_str().unwrap();
+    // 右邻记录延迟 1 ms。从名义零点加 1 ms 起查会再次读到右邻记录。
+    bundle[FUNDING[4]]["receipt"] = json!(old.replace("1796256000002", "1796256000001"));
+    objects.insert("receipts".into(), onlyalpha_json::compact_bytes(&bundle));
+    assert!(funding_rows(&config, &objects, &instrument, day).is_err());
 }
 
 impl FrozenPages for Reader {

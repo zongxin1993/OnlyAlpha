@@ -1,4 +1,4 @@
-//! GLOBAL installation reading the immutable BTCUSDT public daily archive.
+//! GLOBAL installation reading the verified public minutes.
 use crate::{
     spot_archive::{OfficialSpotDayPins, SpotMinuteArchive},
     spot_normalize,
@@ -85,6 +85,77 @@ impl Reader {
     }
 }
 
+fn spot_symbol(c: &Value) -> Result<&str> {
+    if matches!(c["schema_version"].as_u64(), Some(1 | 2)) {
+        return Ok("BTCUSDT");
+    }
+    let symbol = field(c, "instrument_id")?
+        .strip_suffix(".BINANCE")
+        .ok_or("invalid venue")?;
+    let base = symbol.strip_suffix("USDT").ok_or("unsupported quote")?;
+    if base.is_empty()
+        || base == "USDT"
+        || symbol.len() > 64
+        || !base
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err("invalid spot symbol".into());
+    }
+    Ok(symbol)
+}
+
+fn archive_identity(c: &Value) -> Result<(String, &'static str, i64)> {
+    let symbol = spot_symbol(c)?;
+    let units = match c["time_unit"].as_str() {
+        None if c["schema_version"] == 1 => 1000,
+        Some("MICROSECOND") => 1000,
+        Some("MILLISECOND") => 1,
+        _ => return Err("archive time unit required".into()),
+    };
+    let id = onlyalpha_market_crypto::reference::raw_sha256(
+        format!("BINANCE_SPOT_{symbol}_KLINE_1M_PUBLIC_ARCHIVE").as_bytes(),
+    );
+    let version = match (symbol, units) {
+        ("BTCUSDT", 1) => "BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@1",
+        ("BTCUSDT", _) => "BINANCE_SPOT_BTCUSDT_KLINE_1M_CSV@2",
+        (_, 1) => "BINANCE_SPOT_KLINE_1M_CSV@1",
+        _ => "BINANCE_SPOT_KLINE_1M_CSV@2",
+    };
+    Ok((id, version, units))
+}
+
+// 只冻结限价模拟实际使用的字段。缺失过滤规则仍可读行情，回测装配拒绝缺证。
+fn simulation(raw: &Value, instrument: &OnlyInstrument) -> Option<Value> {
+    let filter = |name: &str| {
+        let mut items = raw["filters"]
+            .as_array()?
+            .iter()
+            .filter(|r| r["filterType"] == name);
+        let item = items.next()?;
+        items.next().is_none().then_some(item)
+    };
+    let price = filter("PRICE_FILTER")?;
+    let lot = filter("LOT_SIZE")?;
+    let notional = filter("NOTIONAL").or_else(|| filter("MIN_NOTIONAL"))?;
+    if raw["isSpotTradingAllowed"] != true
+        || !raw["orderTypes"].as_array()?.iter().any(|v| v == "LIMIT")
+    {
+        return None;
+    }
+    let mut model = instrument.to_record();
+    model["base_currency"]["precision"] = raw["baseAssetPrecision"].clone();
+    model["quote_currency"]["precision"] = raw["quoteAssetPrecision"].clone();
+    model["settlement_currency"] = model["quote_currency"].clone();
+    let model = OnlyInstrument::from_record(&model).ok()?;
+    Some(
+        json!({"instrument":model.to_record(),"minimum_price":price["minPrice"].as_str()?,
+        "maximum_price":price["maxPrice"].as_str()?,"minimum_quantity":lot["minQty"].as_str()?,
+        "maximum_quantity":lot["maxQty"].as_str()?,"minimum_notional":notional["minNotional"].as_str()?,
+        "maximum_notional":notional["maxNotional"]}),
+    )
+}
+
 impl FrozenReader for Reader {
     const PLUGIN: &'static str = "onlyalpha-data-source-binance";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -122,11 +193,14 @@ impl FrozenReader for Reader {
                     "calendar_fingerprint":digest(&json!(["UTC_24X7_UNINTERRUPTED_MINUTE_GRID",1]))?}}),
             );
         }
-        if c["schema_version"] == 2 {
-            if !exact(
-                c,
-                &["schema_version", "objects", "environment", "timeout_ns"],
-            ) || c["environment"] != "GLOBAL"
+        if matches!(c["schema_version"].as_u64(), Some(2 | 6)) {
+            spot_symbol(c)?;
+            let mut fields = vec!["schema_version", "objects", "environment", "timeout_ns"];
+            if c["schema_version"] == 6 {
+                fields.push("instrument_id");
+            }
+            if !exact(c, &fields)
+                || c["environment"] != "GLOBAL"
                 || c["timeout_ns"].as_u64().is_none_or(|v| v == 0)
                 || manifest.len() != 2
                 || !manifest.contains_key("exchange_info")
@@ -143,17 +217,19 @@ impl FrozenReader for Reader {
             );
         }
 
-        if !exact(
-            c,
-            &[
-                "schema_version",
-                "objects",
-                "environment",
-                "timeout_ns",
-                "day_start_ms",
-                "member_sha256",
-            ],
-        ) || c["schema_version"] != 1
+        let mut fields = vec![
+            "schema_version",
+            "objects",
+            "environment",
+            "timeout_ns",
+            "day_start_ms",
+            "member_sha256",
+        ];
+        if c["schema_version"] == 5 {
+            fields.extend(["instrument_id", "time_unit"]);
+        }
+        if !exact(c, &fields)
+            || !matches!(c["schema_version"].as_u64(), Some(1 | 5))
             || c["environment"] != "GLOBAL"
             || c["timeout_ns"].as_u64().is_none_or(|v| v == 0)
             || !valid_sha(field(c, "member_sha256")?)
@@ -167,7 +243,7 @@ impl FrozenReader for Reader {
         {
             return Err("unsupported Binance frozen configuration".into());
         }
-        let (canonical_source, version) = SpotMinuteArchive::official_day_source();
+        let (canonical_source, version, _) = archive_identity(c)?;
         Ok(
             json!({"plugin_id":Self::PLUGIN,"version":Self::VERSION,"provider":"binance","venue":"BINANCE","market":"SPOT",
             "environment":"GLOBAL","source_id":"binance.spot.market_data.live","normalizer":"binance.spot.minute.archive","historical_trade_minutes":[1], "frozen_scope":{"source_id":canonical_source,"data_version":version,
@@ -187,17 +263,24 @@ impl FrozenReader for Reader {
             .remove("exchange_info")
             .ok_or("exchangeInfo missing")?;
         let exchange = parse_record(&exchange, 1024 * 1024).map_err(|_| "invalid exchangeInfo")?;
+        let symbol = spot_symbol(c)?;
+        if q.instrument != format!("{symbol}.BINANCE") {
+            return Err("unbound spot symbol".into());
+        }
         let mut symbols = exchange["symbols"]
             .as_array()
             .ok_or("missing symbols")?
             .iter()
-            .filter(|s| s["symbol"] == "BTCUSDT");
-        let instrument = spot_normalize::instrument(symbols.next().ok_or("missing instrument")?)
-            .map_err(|e| e.to_string())?;
+            .filter(|s| s["symbol"] == symbol);
+        let raw = symbols.next().ok_or("missing instrument")?;
+        if raw["quoteAsset"] != "USDT" || format!("{}USDT", field(raw, "baseAsset")?) != symbol {
+            return Err("invalid spot pair".into());
+        }
+        let instrument = spot_normalize::instrument(raw).map_err(|e| e.to_string())?;
         if symbols.next().is_some() {
             return Err("duplicate instrument".into());
         }
-        if c["schema_version"] == 2 {
+        if matches!(c["schema_version"].as_u64(), Some(2 | 6)) {
             let mut provenance = Self::profile(c)?["frozen_scope"].clone();
             if q.instrument != instrument.specification().instrument_id().to_string()
                 || q.minutes != 1
@@ -227,10 +310,11 @@ impl FrozenReader for Reader {
                 "clock":"UTC_MILLISECOND_INCLUSIVE_CLOSE_TO_EXCLUSIVE_MINUTE_END","objects":c["objects"]}).as_object().ok_or("invalid HTTP provenance")? {
                 provenance[key]=value.clone();
             }
+            provenance["simulation"] = json!(simulation(raw, &instrument));
             return Ok((Self::Http(bars), provenance));
         }
         let day = c["day_start_ms"].as_i64().ok_or("UTC day missing")?;
-        if q.instrument != "BTCUSDT.BINANCE"
+        if q.instrument != instrument.specification().instrument_id().to_string()
             || q.minutes != 1
             || q.start_ms % 60_000 != 0
             || q.start_ms < day
@@ -238,7 +322,8 @@ impl FrozenReader for Reader {
         {
             return Err("unsupported archive request".into());
         }
-        let archive = SpotMinuteArchive::open_official_day(
+        let (id, version, units) = archive_identity(c)?;
+        let archive = SpotMinuteArchive::open_symbol_day(
             &originals["archive"],
             &originals["checksum"],
             &OfficialSpotDayPins {
@@ -247,15 +332,17 @@ impl FrozenReader for Reader {
                 member_sha256: field(c, "member_sha256")?,
             },
             day,
+            symbol,
+            units,
         )
         .map_err(|e| e.to_string())?;
-        let (id, version) = SpotMinuteArchive::official_day_source();
         let provenance = json!({"source_id":id,"data_version":version,"provider":"BINANCE","venue":"BINANCE","market":"SPOT",
             "normalizer_id":"binance.spot.minute.archive","normalizer_version":"1","codec":"BINANCE_OFFICIAL_DAILY_ZIP",
             "provider_schema":version,"provider_event_type":"OFFICIAL_DAILY_KLINE_ARCHIVE","stream":format!("{}:1m:archive",q.instrument),
             "calendar_fingerprint":digest(&json!(["UTC_24X7_UNINTERRUPTED_MINUTE_GRID",1]))?,
             "source_definition":"BINANCE_SPOT_1M_LAST_RAW","primary_object_role":"archive",
-            "clock":"UTC_MICROSECOND_INCLUSIVE_CLOSE_TO_EXCLUSIVE_MINUTE_END","objects":c["objects"],"member_sha256":c["member_sha256"]});
+            "clock":if units==1 {"UTC_MILLISECOND_INCLUSIVE_CLOSE_TO_EXCLUSIVE_MINUTE_END"}else{"UTC_MICROSECOND_INCLUSIVE_CLOSE_TO_EXCLUSIVE_MINUTE_END"},
+            "simulation":simulation(raw,&instrument),"objects":c["objects"],"member_sha256":c["member_sha256"]});
         Ok((
             Self::Archive {
                 archive,
@@ -329,5 +416,83 @@ impl FrozenReader for Reader {
                 Ok((id, bar))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod spot_tests {
+    use super::*;
+    #[test]
+    fn retained_official_zip_binds_model_filters_and_rejects_relabeling() {
+        use onlyalpha_wasm_guest::frozen::{Session, sha256};
+        let zip = include_bytes!(
+            "../../../test-data/crypto-backtest/binance-2026-12-01/spot/official-zip.body"
+        )
+        .as_slice();
+        let checksum = include_bytes!(
+            "../../../test-data/crypto-backtest/binance-2026-12-01/spot/official-checksum.body"
+        )
+        .as_slice();
+        let exchange = include_bytes!(
+            "../../../test-data/crypto-backtest/binance-2026-12-01/spot/exchangeInfo.json"
+        )
+        .as_slice();
+        let csv = include_bytes!(
+            "../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv"
+        );
+        let start = 1_796_083_200_000_i64;
+        let config = json!({"schema_version":5,"environment":"GLOBAL","day_start_ms":start,"instrument_id":"BTCUSDT.BINANCE",
+            "time_unit":"MICROSECOND","timeout_ns":1_000_000_000,"member_sha256":sha256(csv),
+            "objects":{"archive":sha256(zip),"checksum":sha256(checksum),"exchange_info":sha256(exchange)}});
+        let begin = |symbol: &str| {
+            let (mut session, _) = Session::<Reader>::create(&config.to_string())?;
+            let objects = [
+                ("archive", zip),
+                ("checksum", checksum),
+                ("exchange_info", exchange),
+            ]
+            .map(|(role, bytes)| (role.to_string(), sha256(bytes), bytes.to_vec()))
+            .to_vec();
+            let evidence = session.begin(
+                Request {
+                    instrument: symbol.into(),
+                    minutes: 1,
+                    start_ms: start + 60_000,
+                    end_ms: start + 180_000,
+                },
+                "a".repeat(64),
+                objects,
+            )?;
+            Ok::<_, String>((session, evidence))
+        };
+        assert!(begin("ETHUSDT.BINANCE").is_err());
+        let (mut session, evidence) = begin("BTCUSDT.BINANCE").unwrap();
+        let rules = &parse_record(evidence.as_bytes(), 16_384).unwrap()["simulation"];
+        assert_eq!(rules["instrument"]["quote_currency"]["precision"], 8);
+        assert_eq!(rules["instrument"]["raw_symbol"]["value"], "BTCUSDT");
+        assert!(rules["minimum_notional"].is_string());
+        let (rows, done) = session.page(&"a".repeat(64), 0, 2).unwrap();
+        assert!(done);
+        assert_eq!(rows.len(), 2);
+    }
+    #[test]
+    fn explicit_symbol_binds_archive_identity_units_and_venue() {
+        let mut c =
+            json!({"schema_version":5,"instrument_id":"ETHUSDT.BINANCE","time_unit":"MILLISECOND"});
+        let (id, ver, units) = archive_identity(&c).unwrap();
+        assert_eq!(units, 1);
+        assert_eq!(ver, "BINANCE_SPOT_KLINE_1M_CSV@1");
+        assert_ne!(id, SpotMinuteArchive::official_day_source().0);
+        c["time_unit"] = json!("SECOND");
+        assert!(archive_identity(&c).is_err());
+        for id in [
+            "ETHUSDT-PERP.BINANCE",
+            "BTCUSDT.OTHER",
+            "../ETHUSDT.BINANCE",
+            "USDT.BINANCE",
+        ] {
+            c["instrument_id"] = json!(id);
+            assert!(spot_symbol(&c).is_err());
+        }
     }
 }

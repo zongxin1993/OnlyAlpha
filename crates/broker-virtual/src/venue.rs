@@ -10,7 +10,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel,
     identifiers::OnlyInstrumentId,
     market::OnlyBar,
-    time::OnlyTimestamp,
+    time::{OnlyTimestamp, OnlyUtcDateTime},
     value::{OnlyMoney, OnlyPrice},
 };
 use serde_json::{Value, json};
@@ -76,7 +76,7 @@ pub(crate) struct State {
     cumulative_terminals: bool,
     pub now: i64,
     pub bar_sequence: u64,
-    last_bar: BTreeMap<String, Value>,
+    last_bar: BTreeMap<String, (OnlyInstrumentId, OnlyUtcDateTime)>,
     pub orders: Vec<Order>,
     pub commands: BTreeMap<String, BrokerCommand>,
     pub rejected: BTreeSet<String>,
@@ -364,6 +364,34 @@ impl State {
         }
         Ok(())
     }
+    // 只有冻结的有限回测明确指定了截止时刻，才在 DRAIN 终结尚未成交的限价单。
+    // 普通 CLOCK、回放分段和已成交持仓都不产生到期事件。
+    pub(crate) fn drain(&mut self, cfg: &Config, now: i64) -> Result<(), Error> {
+        let Some(end) = cfg.expire_at_ns else {
+            return self.advance(cfg, now);
+        };
+        if now != end {
+            return Err(err("VIRTUAL_EXPIRY_CLOCK"));
+        }
+        self.advance(cfg, now)?;
+        for i in 0..self.orders.len() {
+            let order = &self.orders[i];
+            if !order.open() {
+                continue;
+            }
+            let command = order.submit.clone();
+            let body = command.record();
+            let req = &body["request"];
+            if req["time_in_force"] != "GTC"
+                || req["order_type"] != "LIMIT"
+                || !req["quote_budget"].is_null()
+            {
+                return Err(err("VIRTUAL_EXPIRY_POLICY"));
+            }
+            self.terminal(i, &command, "EXPIRED", Value::Null)?;
+        }
+        Ok(())
+    }
     pub fn advance(&mut self, cfg: &Config, now: i64) -> Result<(), Error> {
         if now < self.now {
             return Err(err("VIRTUAL_CLOCK_REGRESSION"));
@@ -408,7 +436,7 @@ impl State {
             || self
                 .last_bar
                 .values()
-                .any(|bar| bar["bar_type"]["instrument_id"] != instrument.to_record())
+                .any(|(previous, _)| previous != instrument)
         {
             return Err(err("VIRTUAL_OPEN_INPUT"));
         }
@@ -426,6 +454,17 @@ impl State {
         Ok(())
     }
     pub fn bar(&mut self, cfg: &Config, seq: u64, bar: &OnlyBar) -> Result<(), Error> {
+        self.bar_record(cfg, seq, bar, &bar.to_record())
+    }
+
+    // record 由同一根已验证的 OnlyBar 生成，模拟场所和来源留证共用。
+    pub(super) fn bar_record(
+        &mut self,
+        cfg: &Config,
+        seq: u64,
+        bar: &OnlyBar,
+        record: &Value,
+    ) -> Result<(), Error> {
         if cfg.next_open.is_some() {
             let opening = self
                 .opening
@@ -438,8 +477,7 @@ impl State {
                 return Err(err("VIRTUAL_OPEN_CLOSE_CONFLICT"));
             }
         }
-        let record = bar.to_record();
-        let instrument = bar.instrument_id().to_record();
+        let instrument = &record["bar_type"]["instrument_id"];
         let key = onlyalpha_json::compact_text(&record["bar_type"]);
         if seq
             != self
@@ -448,14 +486,28 @@ impl State {
                 .ok_or_else(|| err("VIRTUAL_BAR_SEQUENCE"))?
             || !bar.is_closed()
             || record["revision"] != 0
-            || self.last_bar.get(&key).is_some_and(|prev| {
-                OnlyBar::from_record(prev).is_ok_and(|p| bar.bar_end() <= p.bar_end())
-            })
+            || self
+                .last_bar
+                .get(&key)
+                .is_some_and(|(_, end)| bar.bar_end() <= end)
         {
             return Err(err("VIRTUAL_BAR_SEQUENCE"));
         }
-        for k in ["open", "low", "high", "close"] {
-            if number(&record[k]["value"])? <= D::zero() {
+        for (field, price) in [
+            ("open", bar.open()),
+            ("low", bar.low()),
+            ("high", bar.high()),
+            ("close", bar.close()),
+        ] {
+            // OnlyPrice 已验证普通十进制的规范表示。指数或超长原件仍按场所的展开上限检查。
+            let encoded = &record[field]["value"];
+            if encoded
+                .as_str()
+                .is_none_or(|s| s.len() > 128 || s.contains(['E', 'e']))
+            {
+                number(encoded)?;
+            }
+            if price.value().is_negative() || price.value().is_zero() {
                 return Err(err("VIRTUAL_BAR_PRICE"));
             }
         }
@@ -468,9 +520,10 @@ impl State {
             .map_err(|_| err("VIRTUAL_BAR_TIME"))?;
         self.advance(cfg, now)?;
         self.bar_sequence = seq;
-        self.last_bar.insert(key, record.clone());
+        self.last_bar
+            .insert(key, (bar.instrument_id().clone(), *bar.bar_end()));
         self.projection.marks.insert(
-            onlyalpha_json::compact_text(&instrument),
+            onlyalpha_json::compact_text(instrument),
             record["close"].clone(),
         );
         if self.opening.take().is_some() {
@@ -481,7 +534,7 @@ impl State {
                 continue;
             }
             let req = &self.orders[i].submit.record()["request"];
-            if req["instrument_id"] != instrument {
+            if &req["instrument_id"] != instrument {
                 continue;
             }
             let plan = self.orders[i].plan.as_ref().expect("open order has plan");
