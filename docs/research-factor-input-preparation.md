@@ -8,9 +8,9 @@
 2. 由 [Calculation](../crates/calculation/README.md) 编译声明式因子。因子只读取在对应时点已可见的数据。预测区间的未来信息只用于独立的研究标签。
 3. 明确展示研究假设、样本、预热、标签、来源、预算及权限。按[对话研究契约](conversational-factor-research.md)单独确认研究。准备时复核授权和输入，不能从此前确认因子推断已同意执行研究。
 
-## 两市场的整日研究（已批准，待验收）
+## 两市场的整日研究
 
-当前 [HTTP 和 MCP](architecture/product-transport-contracts.md) 已提供因子校验、单标的研究准备、查重、受理、状态及正式成员查询。因子校验只查已发布修订和精确参数对应的 READY 证书。当前 [Binance 冻结来源](../plugs/onlyalpha-data-source-binance/src/frozen.rs)接入现货。以下为[一期第 5 步](superpowers/plans/2026-12-09-backend-phase-one.md)的整日设计，USD-M 正式来源和两市场回测对账仍待接入。
+当前 [HTTP 和 MCP](architecture/product-transport-contracts.md) 已提供因子校验、单标的研究准备、查重、受理、状态及正式成员查询。因子校验只查已发布修订和精确参数对应的 READY 证书。[Binance 冻结来源](../plugs/onlyalpha-data-source-binance/src/frozen.rs)分别提供现货和 USD-M 线性永续成交柱。同一冻结因子在两个市场分别执行整日研究，与[对应的分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)按各自可见的成交柱逐点对账。
 
 ### 同一因子和两份输入
 

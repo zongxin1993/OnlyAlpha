@@ -38,12 +38,16 @@ fn worker_help_and_untrusted_arguments_cannot_claim_jobs() {
         "SIGINT",
         "研究",
         "现货回测",
+        "永续分钟回测",
         "尚未发布",
         "cancel_research",
         "cancel_backtest",
         "command_id",
     ] {
-        assert!(usage.contains(required));
+        assert!(
+            usage.contains(required),
+            "worker 帮助缺少 {required}，实际为 {usage}"
+        );
     }
     assert!(help.status.success(), "{help:?}");
     assert!(

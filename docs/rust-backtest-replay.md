@@ -10,7 +10,7 @@ Research 与交易按同一冻结因子定义和精确参数逐点对齐。预�
 
 每个 Attempt 加载一次原 ClickHouse 精确切片，绑定来源、标的和 Bar 语义、原版本、Seal、segment、时间范围、时间轴、行数和规范化内容摘要。预热和样本分别计数。禁止只按时间范围读取最新值或从 Research 复制隐含的交易初始信号。
 
-新的单标的现货作业由[实际执行映像和原代次](../src/runtime_generation/native.rs)证明 `onlyalpha.backtest.spot-next-open-execution/2` 与 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 的对应关系。准备验证与正式执行通过 [`ONLYALPHA_SPOT_PIPE_V2`](../src/worker/pipe/spot.rs) 区分用途。发布清单 V3 本身不授予执行权。声明中混入退役能力、探针或组件时整组拒绝。当前契约下的预约仍须核对原 Generation、原映像和原授权。
+现货下一开盘作业由[实际执行映像和原代次](../src/runtime_generation/native.rs)证明 `onlyalpha.backtest.spot-next-open-execution/2` 与 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 的对应关系。准备验证与正式执行通过 [`ONLYALPHA_SPOT_PIPE_V2`](../src/worker/pipe/spot.rs) 区分用途。发布清单 V3 本身不授予执行权。现货与 USD-M 线性永续分钟作业按[各自的执行契约和探针](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力)单独核验。声明中混入退役能力、探针或组件时整组拒绝。当前契约下的预约仍须核对原 Generation、原映像和原授权。
 
 ## 经济与事件顺序
 

@@ -16,7 +16,7 @@
 2. 确认文件是单个 UTF-8 JSON 对象，包含本次准备的 `market`、`preparation_command_id` 和 `preparation_fingerprint`。分钟回测还须带上对应的 `profile`。现货使用 `BINANCE_SPOT` 和 `BTC_SPOT_MINUTE_BACKTEST_V1`，永续使用 `BINANCE_USDM` 和 `BTC_USDM_MINUTE_BACKTEST_V1`。下一开盘现货可省略 `profile` 或填写 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1`。显式 `null` 和额外字段均无效。`--submission-id` 使用准备时预留的创建命令 ID。收到回执后最多等待五分钟查询同一 Run 的正式统计。统计与确认的撮合模型不一致时返回 `MISMATCH`，不输出成功统计。以原提交 ID 和原确认内容再次确认只会命中同一 Run。要独立复跑，请从新的准备命令和新的预约提交 ID 开始。
 3. 回执丢失时用原 `--lookup-submission-id` 查询。原命令锁被占用时返回 `UNRESOLVED`，可确证未受理时返回带观察时刻的 `NOT_ACCEPTED`。已受理时只读查询原 Run。有 Run ID 也可直接用 `--run-id`。这两条查询都不会提交、确认或取消任务。
 
-仅在正式发布通过复核时返回 0 并向标准输出写入单行统计 JSON。未发布、超时、认证失败或结果不确定时返回 1，标准错误保留查询线索。参数或请求文件格式错误返回 2。用户放弃等待不会取消已提交的工作。
+仅在正式发布通过复核时返回 0 并向标准输出写入单行统计 JSON。未发布、超时、认证失败或结果不确定时返回 1，标准错误保留查询线索。参数或请求文件格式错误返回 2。取得 Run 身份后最多等待 300 秒。已受理的回测失败时报告 `FAILED`，等待发布超时报告 `TIMEOUT`，均保留原查询身份。用户放弃等待不会取消已提交的工作。
 
 离线开发可通过[Binance 归档回放专项](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#离线回放专项)验证 [Runtime 库接口](../crates/runtime/README.md)和市场组件。产品服务和接口状态见[产品传输契约](architecture/product-transport-contracts.md)，开发和验证入口见[工程指南](../AGENTS.md)。
 
@@ -55,7 +55,7 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 
 `OnlyAlpha serve` 是部署方使用的常驻入口，不接收命令行参数。部署方先准备获准的 Runtime Generation、匹配的实际映像、语义库根目录和[数据库配置](deployment.md)。通过进程环境提供已验证的 `ONLYALPHA_OPERATOR_SUBJECT_ID`，独占标准输入和标准输出两条管道。授权值只从受信进程环境读取，不能从请求正文或数据库配置文件指定。
 
-- `ONLYALPHA_SERVE_ACCESS` 省略或设为 `observe` 时，管道只允许观察。设为 `operate` 时还可提交获准的研究、现货回测和取消命令。其他值导致启动失败。两者均须核实每个资源的授权。该配置约束调用方，宿主仍监督整个获准队列。
+- `ONLYALPHA_SERVE_ACCESS` 省略或设为 `observe` 时，管道只允许观察。设为 `operate` 时还可提交已获授权的研究、回测和取消命令。其他值导致启动失败。两者均须核实每个资源的授权。该配置约束调用方，宿主仍监督整个获准队列。单批 Worker 和常驻宿主都按各自映像的[执行能力](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力)认领研究、现货下一开盘回测，以及现货和 USD-M 线性永续分钟回测。管道写权限不能替代市场、来源和执行能力的授权。
 - 就绪前核对存储、映像和控制会话。收到 `serve_ready` 后即可发送请求。`idle` 表示本轮队列扫描已空，只是宿主状态。关闭输入或收到停机通知后停止接收和新认领，回收已在执行的工作。单批接管仍用 `OnlyAlpha worker`，队列耗尽即退出。
 - 单次尝试的失败已确认落库时，`serve` 继续服务。计算进程启动失败或异常退出且尚未达到三次尝试上限时，宿主重新扫描队列，按原 Run 认领新尝试。无需重发创建命令。单批 `worker` 仍以退出码 1 报告本批尝试失败。
 - 启动参数无效返回 2。配置、执行权、监督或答复交付失败返回 1。交付不明时用原业务身份查证。禁止因丢失答复自动再次提交或取消任务。
@@ -67,7 +67,7 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 | 用途 | 操作与身份 |
 |---|---|
 | 研究 | `prepare_research`、`issue_research_novelty`、`admit_research` 使用同一冻结意图。按准备命令 ID 调用 `observe_research_preparation`，按原请求调用 `observe_research_novelty` |
-| 现货回测 | `prepare_backtest`、`advance_backtest_preparation`、`admit_backtest` 和 `cancel_backtest_preparation` 分开。按原准备调用 `observe_backtest_preparation` 或 `read_backtest_preparation`，手工确认不得自动化 |
+| 回测 | `prepare_backtest`、`advance_backtest_preparation`、`admit_backtest` 和 `cancel_backtest_preparation` 分开。按原准备调用 `observe_backtest_preparation` 或 `read_backtest_preparation`，手工确认不得自动化 |
 | 查证与取消 | `observe_run` 使用 `kind` 和原创建命令 `command_id`。相应的 `cancel_research` 或 `cancel_backtest` 只接受原 `command_id`。取消意图须继续查证到终态 |
 | 状态与正文 | `read_run` 使用 `kind` 和 `run_id`，按修订及当前 Attempt 共同识别变化。`read_member` 还必须指定 `publication_fingerprint` 和 `key`，成功返回原描述符与正文字符串。两种任务的成员见[发布契约](postgresql-job-publication.md) |
 

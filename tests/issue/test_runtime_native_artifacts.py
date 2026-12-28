@@ -53,8 +53,32 @@ def check_source_freeze():
             reject("符号链接", backend.freeze_linux_source, root.parent / "bad")
 
 
+def check_storage_scratch():
+    def build():
+        with backend.linux_build(storage=True):
+            pass
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        output = root / "phase33-linux/out"
+        output.parent.mkdir(mode=0o700)
+        output.mkdir()
+        with (patch.dict(os.environ, CARGO_TARGET_DIR=str(root)),
+              patch.object(backend, "use_build_container", return_value=True),
+              patch.object(backend, "LinuxBuild") as compiler):
+            with patch.object(tempfile, "tempdir", str(output)):
+                reject("可写输出", build)
+            compiler.assert_not_called()
+            with patch.object(tempfile, "tempdir", str(root)):
+                build()
+            scratch, actual = compiler.call_args.args
+            if actual != output or scratch.parent != root or scratch.exists():
+                raise ValueError("实库临时目录与持久输出未隔离或未回收")
+
+
 def check_runtime_native_artifacts():
     check_source_freeze()
+    check_storage_scratch()
     for arch, target, platform, machine in (("x86_64", "x86_64-unknown-linux-musl", "linux/amd64", 62),
                                             ("arm64", "aarch64-unknown-linux-musl", "linux/arm64", 183)):
         with patch.object(os, "uname", return_value=SimpleNamespace(machine=arch)):
@@ -92,6 +116,9 @@ def check_runtime_native_artifacts():
         source.mkdir(parents=True)
         output = root / "out"
         output.mkdir()
+        # 源码临时目录可能与构建卷不同，缓存更新不能借用该目录的同名文件。
+        unrelated = source.parent / "cargo-source-times.json"
+        unrelated.write_bytes(b"unrelated")
 
         def freeze_example(stamp, body):
             for name, content in (("lib.rs", body), ("other.rs", b"unchanged")):
@@ -100,7 +127,7 @@ def check_runtime_native_artifacts():
                 os.utime(path, (stamp, stamp))
             manifest = source_files(source)
             reuse_cargo_source_times(source, manifest, output)
-            if source_files(source) != manifest:
+            if source_files(source) != manifest or unrelated.read_bytes() != b"unrelated":
                 raise ValueError("复用编译输入时间改变了冻结内容")
             return tuple((source / name).stat().st_mtime for name in ("lib.rs", "other.rs"))
 

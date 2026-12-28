@@ -22,7 +22,7 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 ### 分钟回测策略
 
-[第五阶段分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)已批准以下设计，尚未接入正式 Worker。[两份 Rust 回调](../examples/strategy/minute_round_trip.rs)由宿主和整日验收共用，按成交标的分别绑定。两份策略参数均含整分钟的纳秒时点 `open_at_ns`、`close_at_ns`。现货另有 `target_quantity`，永续另有 `quantity`、`buy_limit`、`sell_limit`。这些参数属于策略，因子仍使用空参数。入口登记不授予执行能力。两市场沿用同一 Runtime 事件循环。每根柱闭合后，回调只能读取当时可见的因子、账户、仓位和在途订单。
+正式 Worker 按[双市场分钟回测契约](job-execution-contract.md#双市场分钟回测的冻结与交接)分别执行现货和 USD-M 线性永续回测。[两份 Rust 回调](../examples/strategy/minute_round_trip.rs)由宿主和整日验收共用，按成交标的分别绑定。两份策略参数均含整分钟的纳秒时点 `open_at_ns`、`close_at_ns`。现货另有 `target_quantity`，永续另有 `quantity`、`buy_limit`、`sell_limit`。这些参数属于策略，因子仍使用空参数。入口登记不授予执行能力。两市场沿用同一 Runtime 事件循环。每根柱闭合后，回调只能读取当时可见的因子、账户、仓位和在途订单。
 
 - 现货作者仍返回维持或目标总数量。Runtime 核对持仓与在途委托，只对尚未覆盖的差额生成意图。买、卖限价分别冻结在执行政策中，按方向生成限价单后再进入准入和风控。维持不补单，未知订单先对账，反向在途单须等撤单与途中成交确认后重新核量。
 - 永续沿用受信 Rust 原生回调的显式合约限价意图，按冻结方向和价格核对开平、仓位方向与数量。单向净仓平仓必须带 `ReduceOnly`，不得从现货目标数量推断开平。

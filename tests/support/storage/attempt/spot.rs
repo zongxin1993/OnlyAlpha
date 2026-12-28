@@ -81,6 +81,7 @@ async fn previous(queue: &mut Queue, receipt: &Value) -> (Value, Rejection) {
     let hold = worker.hold_rejection(&child).await;
     worker.disconnect().await;
     drop(hold);
+    super::renewal::revoked(queue, worker.writer_pid()).await;
     let events = worker.finish(false).await;
     assert_failure_events(&events, false);
     let stopped = events
@@ -286,6 +287,14 @@ fn candidate<'a>(events: &'a [Value], trace: &str) -> &'a Value {
     result
 }
 
+// 提交前断连后，Worker 退出不证明 PostgreSQL 已回滚。保留转发端，
+// 等原写会话消失且单写锁释放，随后仍须用 NOWAIT 核实原 Run。
+async fn interrupted_publication(queue: &Queue, mut worker: Worker) -> Vec<Value> {
+    worker.event("publication_unknown").await;
+    super::renewal::revoked(queue, worker.writer_pid()).await;
+    worker.finish(false).await
+}
+
 async fn first_candidate(queue: &mut Queue, receipt: &Value, trace: &str, fault: Fault) -> Value {
     let run = receipt["run_id"].as_str().unwrap();
     assert!(matches!(fault, Fault::None | Fault::BeforePublish));
@@ -295,7 +304,11 @@ async fn first_candidate(queue: &mut Queue, receipt: &Value, trace: &str, fault:
     let original_child = first.identify(queue, run, &claim, &started).await;
     first.spot_dispatched(&original_child).await;
     assert!(first.spot_handoff(&original_child).await.is_none());
-    let first = first.finish(fault == Fault::None).await;
+    let first = if fault == Fault::BeforePublish {
+        interrupted_publication(queue, first).await
+    } else {
+        first.finish(true).await
+    };
     let original = candidate(&first, trace);
     original_child.assert_reaped(original);
     if fault == Fault::None {
@@ -532,6 +545,7 @@ pub(super) async fn replay() {
     old.signal(Signal::STOP);
     old.disconnect().await;
     drop(handoff);
+    super::renewal::revoked(&queue, old.writer_pid()).await;
     attempts(&queue, run, &[(original, "EXPIRED"), (&stopped, "ACTIVE")]).await;
     queue.expiry(JOB, &stale.attempt).await;
 
@@ -550,11 +564,11 @@ pub(super) async fn replay() {
         Some("candidate_verified" | "published" | "attempt_failed" | "cancelled")
     )));
     assert_eq!(owned, queue.controls(&running).await);
-    queue.writer(1).await;
+    assert_eq!(queue.writer_sessions().await, [fresh.writer_pid()]);
     queue.unpublished_job(JOB, &receipt).await;
     child.signal(Signal::CONT);
     assert!(fresh.spot_handoff(&child).await.is_none());
-    let events = fresh.finish(false).await;
+    let events = interrupted_publication(&queue, fresh).await;
     let recomputed = candidate(&events, DAY_TRACE);
     child.assert_reaped(recomputed);
     attempts(

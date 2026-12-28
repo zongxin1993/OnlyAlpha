@@ -12,7 +12,7 @@ PostgreSQL 拥有资产版本、构建程序／认证、Command／Run／Attempt�
 
 ## 冻结身份
 
-当前正式回测仅接入单标的现货下一开盘模型，要求 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md) 的执行契约 `onlyalpha.backtest.spot-next-open-execution/2`、探针 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 与核准的当前组件。退役或混合声明整组拒绝，不能产生新认领或 Attempt。当前契约下原工作仍绑定原 Generation、冻结输入和授权。提交结果未知时查证原操作，不得另建 Run 重发。
+正式回测支持单标的现货下一开盘模型，以及[现货和 USD-M 线性永续分钟模型](#双市场分钟回测的冻结与交接)。各模型独立核对执行契约、映像探针及签发清单。现货下一开盘模型要求 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md) 的执行契约 `onlyalpha.backtest.spot-next-open-execution/2`、探针 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 与核准的当前组件。退役或混合声明整组拒绝，不能产生新认领或 Attempt。当前契约下原工作仍绑定原 Generation、冻结输入和授权。提交结果未知时查证原操作，不得另建 Run 重发。
 
 冻结作业的身份按所属版本的规范编码校验。下表按语义列出需要直接保存或经不可变引用核实的内容。不同作业的实际记录结构由各自的准入契约定义。
 
