@@ -464,8 +464,7 @@ impl Batch {
             (input, memory),
             &self.generation,
             slot.proof.clone(),
-            self.events.clone(),
-            stop,
+            (self.events.clone(), stop),
             deadline,
         ));
         Ok(())

@@ -130,8 +130,7 @@ async fn unicode_reference_stream_retains_null_and_stops_on_lost_evidence_or_can
             installation.profile.identity.clone(),
             request.clone(),
             routes,
-            1048576,
-            8,
+            (1048576, 8),
         )
         .unwrap();
         if case == Case::WriteFailure {

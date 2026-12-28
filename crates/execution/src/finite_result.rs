@@ -151,12 +151,12 @@ fn verify_next_open_protocol(result: &Value, run: &Value, protocol: &[Value]) ->
             Some("ADMIT" | "ACCEPT" | "FILL")
         )
     });
-    let groups = protocol.chunks_exact(7);
+    let (groups, remainder) = protocol.as_chunks::<7>();
     let orders = array(&result["orders"])?;
-    if groups.len() != orders.len() || !groups.remainder().is_empty() {
+    if groups.len() != orders.len() || !remainder.is_empty() {
         return Err(invalid());
     }
-    for (records, order) in groups.zip(orders) {
+    for (records, order) in groups.iter().zip(orders) {
         let intent = &records[0]["event"]["intent"];
         let mut check = |op: &str, receipt: &Value| {
             let fact = applied.next().ok_or_else(invalid)?;

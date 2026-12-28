@@ -37,7 +37,7 @@ const FIELDS: &[&str] = &["high", "low"];
 fn bind(periods: [Option<FactorParameter>; 3]) -> crate::Result<BoundFactorGroup> {
     let group = FactorGroup::from_json("ichimoku.group.json", GROUP, &MEMBERS)?;
     let request = FactorBindingRequest::group("onlyalpha.talib.indicators", "1", "ichimoku");
-    let overrides: _ = PARAMETERS
+    let overrides = PARAMETERS
         .into_iter()
         .zip(periods)
         .filter_map(|(name, value)| Some((name.to_owned(), value?)))

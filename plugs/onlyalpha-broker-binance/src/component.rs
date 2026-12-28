@@ -115,13 +115,23 @@ pub(crate) fn routes(
     });
     Ok(result)
 }
+
+/// 安装和运输共用的现货接入配置。仅携带凭据版本，不持有凭据正文。
+pub struct SpotBinding<'a> {
+    pub config: Configuration,
+    pub access: BrokerAccess,
+    pub credential_version: &'a str,
+}
+
 pub fn install(
     manager: &WasmPluginManager,
     provider: (&[u8], &str),
     verifier: (&[u8], &str),
-    config: Configuration,
-    access: BrokerAccess,
-    credential_version: &str,
+    SpotBinding {
+        config,
+        access,
+        credential_version,
+    }: SpotBinding<'_>,
     limits: IoBudget,
     queue: TransportQueue,
     budget: ResourceBudget,

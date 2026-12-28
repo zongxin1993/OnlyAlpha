@@ -1,4 +1,4 @@
-use super::{Inputs, MarketInput, MemoryBacktestVenue, Source};
+use super::{Inputs, MarketInput, MemoryBacktestVenue, Source, VenueFingerprints};
 #[path = "support/trading_modes.rs"]
 mod execution_test_fixture;
 use crate::{
@@ -347,10 +347,12 @@ fn memory_venue<'a>(
         panel,
         &artifact,
         &settings,
-        &broker::digest(source.source_binding()),
         inputs,
         TERMINAL_AT,
-        expected_inputs,
+        VenueFingerprints {
+            source: &broker::digest(source.source_binding()),
+            inputs: expected_inputs,
+        },
     )
 }
 

@@ -196,6 +196,13 @@ struct CashFixture {
     fill_model: FillQuantum,
 }
 
+#[derive(Clone, Copy)]
+struct FixtureTime<'a> {
+    at: &'a OnlyTimestamp,
+    trading_day: &'a str,
+    day_index: u64,
+}
+
 fn fill_model(configuration: &RunConfiguration) -> FillQuantum {
     FillQuantum::new(
         configuration,
@@ -285,13 +292,13 @@ impl CashFixture {
             let Some(proof) = input["payload"].get_mut(family) else {
                 continue;
             };
-            if let Some(p) = proof.as_object_mut() {
-                if p.get("scope").is_some_and(Value::is_object) {
-                    p.get_mut("scope").expect("validated scope")["revision"] = revision.clone();
-                    p.remove("source_digest");
-                    let witness = digest(proof);
-                    proof["source_digest"] = json!(witness);
-                }
+            if let Some(p) = proof.as_object_mut()
+                && p.get("scope").is_some_and(Value::is_object)
+            {
+                p.get_mut("scope").expect("validated scope")["revision"] = revision.clone();
+                p.remove("source_digest");
+                let witness = digest(proof);
+                proof["source_digest"] = json!(witness);
             }
         }
     }
@@ -308,13 +315,12 @@ impl CashFixture {
         TradingInput::from_record(record).unwrap()
     }
 
-    fn admit(
-        &mut self,
-        ordinal: u64,
-        at: &OnlyTimestamp,
-        trading_day: &str,
-        day_index: u64,
-    ) -> BrokerCommand {
+    fn admit(&mut self, ordinal: u64, time: FixtureTime<'_>) -> BrokerCommand {
+        let FixtureTime {
+            at,
+            trading_day,
+            day_index,
+        } = time;
         let mut input = support::open(self.next(), if ordinal == 1 { "BUY" } else { "SELL" });
         pin_fill_model(&mut input, &self.fill_model);
         let price = if ordinal == 1 { "10.00" } else { "11.00" };
@@ -367,10 +373,13 @@ impl CashFixture {
         kind: &str,
         payload: Value,
         economic: Value,
-        at: &OnlyTimestamp,
-        trading_day: &str,
-        day_index: u64,
+        time: FixtureTime<'_>,
     ) {
+        let FixtureTime {
+            at,
+            trading_day,
+            day_index,
+        } = time;
         let time = u64::try_from(at.unix_nanos().clone()).unwrap();
         let fact = Fact::decode(&json!({
             "scope":self.scope.record(),"session":"controlled-cash","source_sequence":source_sequence,
@@ -403,9 +412,7 @@ impl CashFixture {
         command: &BrokerCommand,
         ordinal: u64,
         source_sequence: u64,
-        at: &OnlyTimestamp,
-        day: &str,
-        day_index: u64,
+        time: FixtureTime<'_>,
     ) {
         let venue = format!("venue-{ordinal}");
         let economic = support::input(
@@ -419,9 +426,7 @@ impl CashFixture {
             "ACCEPTED",
             json!({"order":command.order(),"venue":venue}),
             economic,
-            at,
-            day,
-            day_index,
+            time,
         );
     }
 
@@ -432,9 +437,7 @@ impl CashFixture {
         source_sequence: u64,
         qty: &str,
         price: &str,
-        at: &OnlyTimestamp,
-        day: &str,
-        day_index: u64,
+        time: FixtureTime<'_>,
     ) {
         let mut input = support::fill(self.next(), ordinal, qty, price, "1.00");
         let order = self.session.order("cluster", command.order()).unwrap();
@@ -443,7 +446,7 @@ impl CashFixture {
         fee.as_object_mut().unwrap().remove("source_digest");
         fee["source_digest"] = json!(digest(fee));
         let econ = &input["payload"];
-        let timestamp = at.to_record();
+        let timestamp = time.at.to_record();
         let update = format!("update-{source_sequence}");
         let fill = json!({
             "schema_version":1,
@@ -463,9 +466,7 @@ impl CashFixture {
             "TRADE",
             json!({"order":command.order(),"fill":fill}),
             input,
-            at,
-            day,
-            day_index,
+            time,
         );
     }
 
@@ -1448,15 +1449,25 @@ fn backtest_original_partial_exit(
 
     // Establish the already-settled starting position and original submitted order via
     // their actual owners. This prefix predates the membership transition.
-    let buy = fixture.admit(1, &buy_at, "2026-11-30", 1);
-    fixture.accept(&buy, 1, 1, &buy_at, "2026-11-30", 1);
-    fixture.fill(&buy, 1, 2, "1000", "10.00", &buy_at, "2026-11-30", 1);
+    let buy_time = FixtureTime {
+        at: &buy_at,
+        trading_day: "2026-11-30",
+        day_index: 1,
+    };
+    let buy = fixture.admit(1, buy_time);
+    fixture.accept(&buy, 1, 1, buy_time);
+    fixture.fill(&buy, 1, 2, "1000", "10.00", buy_time);
     assert_eq!(
         fixture.session.account_snapshot().unwrap()["cash"],
         "10000.00"
     );
-    let sell = fixture.admit(2, &sell_at, "2026-12-01", 2);
-    fixture.accept(&sell, 2, 3, &sell_at, "2026-12-01", 2);
+    let sell_time = FixtureTime {
+        at: &sell_at,
+        trading_day: "2026-12-01",
+        day_index: 2,
+    };
+    let sell = fixture.admit(2, sell_time);
+    fixture.accept(&sell, 2, 3, sell_time);
     let mut request = support::input(
         fixture.next(),
         "CANCEL",

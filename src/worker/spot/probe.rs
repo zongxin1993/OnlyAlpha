@@ -172,7 +172,7 @@ fn verify_probe(bytes: &[u8], image_sha: &str, check_transport: bool) -> Result<
     let result = proof.economic_result();
     if hashes["economic_sha256"] != sha256_hex(&onlyalpha_json::compact_bytes(result))
         || hashes["economic_trace_v1_sha256"]
-            != "8ea6de486e877006c0f5552f5e598093fdf22adc6c9b943a61b5a17ab00b6873"
+            != "864a62b1d11089971dba1f3846e48cd0b183721a20ee16146d2613c4fc2058a1"
     {
         return Err(Error::Corrupt);
     }

@@ -116,7 +116,10 @@ fn unknown_membership_keeps_market_windows_and_never_makes_up_a_section() {
         .unwrap();
     pure.step_with_membership(&first, &[true, true, false])
         .unwrap();
-    assert_eq!(event.step_without_cross_section(&gap).unwrap(), vec![None; 3]);
+    assert_eq!(
+        event.step_without_cross_section(&gap).unwrap(),
+        vec![None; 3]
+    );
     assert_eq!(
         pure.step_without_cross_section(&gap).unwrap(),
         [d("1.5"), d("3.5"), d("999.5")]

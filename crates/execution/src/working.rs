@@ -101,15 +101,22 @@ struct FinishedWorkingReplay {
     cash_position_fills: Vec<VerifiedCashPositionFill>,
 }
 
-// 核验只返回比较结果，不能把省去明细副本的中间值当作完成对象。
-struct ReplayCheck<'a> {
-    result: &'a Value,
-    points: &'a [Value],
-    checkpoint: Option<&'a Value>,
+/// 独立复演待比对的原始结果。跨进程核验必须提供原账户检查点。
+pub struct ReplayCheck<'a> {
+    pub result: &'a Value,
+    pub points: &'a [Value],
+    pub checkpoint: Option<&'a Value>,
+}
+
+#[derive(Default)]
+struct FinishEvidence<'a> {
+    cuts: Option<(AttributionOwnerCut, AttributionOwnerCut)>,
+    observations: Option<Vec<CashFillObservation>>,
+    broker_head: Option<&'a str>,
 }
 
 enum FinishOutput {
-    Complete(FinishedWorkingReplay),
+    Complete(Box<FinishedWorkingReplay>),
     Compared(bool),
 }
 
@@ -742,7 +749,7 @@ impl WorkingState {
         at: u64,
     ) -> Result<Value, Error> {
         self.ready()?;
-        if onlyalpha_json::compact_len(&request) > 65536
+        if onlyalpha_json::compact_len(request) > 65536
             || self.owners.config["profiles"].get(cluster).is_none()
         {
             return Err(err("EXECUTION_PREVIEW_SCOPE"));
@@ -810,9 +817,10 @@ impl WorkingState {
             binding,
             initial_ns,
             final_ns,
-            None,
-            None,
-            broker_head,
+            FinishEvidence {
+                broker_head,
+                ..Default::default()
+            },
         )
         .map(|finished| finished.completed)
     }
@@ -834,9 +842,10 @@ impl WorkingState {
             binding,
             initial_ns,
             final_ns,
-            Some((start, end)),
-            None,
-            None,
+            FinishEvidence {
+                cuts: Some((start, end)),
+                ..Default::default()
+            },
         )?;
         let window = finished
             .attribution
@@ -859,9 +868,10 @@ impl WorkingState {
             binding,
             initial_ns,
             final_ns,
-            None,
-            Some(observations),
-            None,
+            FinishEvidence {
+                observations: Some(observations),
+                ..Default::default()
+            },
         )?;
         Ok((finished.completed, finished.cash_position_fills))
     }
@@ -874,23 +884,14 @@ impl WorkingState {
         binding: &Value,
         initial_ns: i64,
         final_ns: i64,
-        result: &Value,
-        points: &[Value],
-        checkpoint: Option<&Value>,
+        check: ReplayCheck<'_>,
     ) -> Result<bool, Error> {
-        let check = ReplayCheck {
-            result,
-            points,
-            checkpoint,
-        };
         match self.finish_economic(
             inputs,
             binding,
             initial_ns,
             final_ns,
-            None,
-            None,
-            None,
+            FinishEvidence::default(),
             Some(check),
         )? {
             FinishOutput::Compared(matches) => Ok(matches),
@@ -904,21 +905,10 @@ impl WorkingState {
         binding: &Value,
         initial_ns: i64,
         final_ns: i64,
-        cuts: Option<(AttributionOwnerCut, AttributionOwnerCut)>,
-        observations: Option<Vec<CashFillObservation>>,
-        broker_head: Option<&str>,
+        evidence: FinishEvidence<'_>,
     ) -> Result<FinishedWorkingReplay, Error> {
-        match self.finish_economic(
-            inputs,
-            binding,
-            initial_ns,
-            final_ns,
-            cuts,
-            observations,
-            broker_head,
-            None,
-        )? {
-            FinishOutput::Complete(finished) => Ok(finished),
+        match self.finish_economic(inputs, binding, initial_ns, final_ns, evidence, None)? {
+            FinishOutput::Complete(finished) => Ok(*finished),
             FinishOutput::Compared(_) => unreachable!("completion requires the full result"),
         }
     }
@@ -929,11 +919,14 @@ impl WorkingState {
         binding: &Value,
         initial_ns: i64,
         final_ns: i64,
-        cuts: Option<(AttributionOwnerCut, AttributionOwnerCut)>,
-        observations: Option<Vec<CashFillObservation>>,
-        broker_head: Option<&str>,
+        evidence: FinishEvidence<'_>,
         check: Option<ReplayCheck<'_>>,
     ) -> Result<FinishOutput, Error> {
+        let FinishEvidence {
+            cuts,
+            observations,
+            broker_head,
+        } = evidence;
         self.ready()?;
         fp(&binding["kernel_artifact"])?;
         fp(&binding["input_pin"])?;
@@ -964,7 +957,7 @@ impl WorkingState {
                             .is_none_or(|c| c == completed.account_checkpoint()),
                 )
             } else {
-                FinishOutput::Complete(finished)
+                FinishOutput::Complete(Box::new(finished))
             });
         }
         if self.owners.next_open_model.is_some() && (cuts.is_some() || observations.is_some()) {
@@ -1193,11 +1186,11 @@ impl WorkingState {
             equity_points,
             state,
         };
-        Ok(FinishOutput::Complete(FinishedWorkingReplay {
+        Ok(FinishOutput::Complete(Box::new(FinishedWorkingReplay {
             completed,
             attribution: window,
             cash_position_fills,
-        }))
+        })))
     }
 
     fn finish_spot(

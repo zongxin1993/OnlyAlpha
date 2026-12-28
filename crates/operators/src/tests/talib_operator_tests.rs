@@ -78,7 +78,10 @@ fn trigonometric_and_root_operators_certify_both_execution_modes() {
     );
     let root = kernel(Operator::SquareRoot, 0);
     let input = values("4 -1");
-    assert_eq!(root.evaluate(&[input.clone()]), Err(Error::NumericFailure));
+    assert_eq!(
+        root.evaluate(std::slice::from_ref(&input)),
+        Err(Error::NumericFailure)
+    );
     let mut event = Stream::new(root).unwrap();
     assert_eq!(
         EventKernel::step(&mut event, &input[..1]).unwrap(),
@@ -294,17 +297,17 @@ fn hilbert_restores_large_magnitude_products_from_an_admitted_input() {
     let zero = Some(Decimal::from(0));
     let prices = vec![Some(large), zero.clone(), zero.clone(), zero.clone()];
     let kernel = kernel(Operator::HilbertPhaseDelta, 0);
-    let expected = VectorKernel::evaluate(&kernel, &[prices.clone()]).unwrap();
+    let expected = VectorKernel::evaluate(&kernel, std::slice::from_ref(&prices)).unwrap();
     assert_eq!(expected[..2], [zero.clone(), zero]);
     let mut live = Stream::new(kernel.clone()).unwrap();
     for (price, result) in prices[..2].iter().zip(&expected) {
-        assert_eq!(&live.push(&[price.clone()]).unwrap(), result);
+        assert_eq!(&live.push(std::slice::from_ref(price)).unwrap(), result);
     }
     let mut restored = Stream::new(kernel).unwrap();
     restored.restore(live.checkpoint()).unwrap();
     for (price, result) in prices[2..].iter().zip(&expected[2..]) {
-        assert_eq!(&live.push(&[price.clone()]).unwrap(), result);
-        assert_eq!(&restored.push(&[price.clone()]).unwrap(), result);
+        assert_eq!(&live.push(std::slice::from_ref(price)).unwrap(), result);
+        assert_eq!(&restored.push(std::slice::from_ref(price)).unwrap(), result);
     }
 }
 

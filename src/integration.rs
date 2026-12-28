@@ -1,8 +1,8 @@
 //! Immutable data-source configuration and its original publication commands.
 mod frozen;
 mod history;
-pub(crate) use history::HISTORY_WORLD;
 pub(crate) use frozen::FrozenInstallation;
+pub(crate) use history::HISTORY_WORLD;
 
 use onlyalpha_json::{Value, json, parse_record};
 use tokio_postgres::Transaction;

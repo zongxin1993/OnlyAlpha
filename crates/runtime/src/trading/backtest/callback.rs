@@ -581,14 +581,10 @@ impl CallbackBacktestTask<'_> {
             facts: playback.events,
             curve: playback.curve,
             baseline: playback.baseline,
-            attribution: None,
-            position_cycles: None,
+            verified: VerifiedPlayback::Plain,
         };
-        match completed.verify_selected(&self.request, &*playback.policy, selection)? {
-            VerifiedPlayback::Plain => (),
-            VerifiedPlayback::Attribution(window) => completed.attribution = Some(window),
-            VerifiedPlayback::PositionCycles(cycles) => completed.position_cycles = Some(cycles),
-        }
+        completed.verified =
+            completed.verify_selected(&self.request, &*playback.policy, selection)?;
         Ok(completed)
     }
 }
@@ -600,8 +596,7 @@ pub struct CompletedCallbackBacktest {
     facts: Vec<Value>,
     curve: Vec<Value>,
     baseline: Value,
-    attribution: Option<VerifiedBacktestAttribution>,
-    position_cycles: Option<VerifiedBacktestPositionCycles>,
+    verified: VerifiedPlayback,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -664,11 +659,17 @@ impl CompletedCallbackBacktest {
     }
 
     pub fn attribution_window(&self) -> Option<&VerifiedBacktestAttribution> {
-        self.attribution.as_ref()
+        match &self.verified {
+            VerifiedPlayback::Attribution(window) => Some(window),
+            _ => None,
+        }
     }
 
     pub fn position_cycles(&self) -> Option<&VerifiedBacktestPositionCycles> {
-        self.position_cycles.as_ref()
+        match &self.verified {
+            VerifiedPlayback::PositionCycles(cycles) => Some(cycles),
+            _ => None,
+        }
     }
 
     pub fn verify(

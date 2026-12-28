@@ -70,7 +70,7 @@ pub enum PositionCyclePriceEvidenceIssue {
     Unselected,
     Missing,
     Unreadable,
-    UnprovedCoverage(PositionCyclePriceEvidence),
+    UnprovedCoverage(Box<PositionCyclePriceEvidence>),
 }
 
 /// Installed by a trusted composition boundary. The reader must verify the
@@ -487,7 +487,9 @@ fn read_price_evidence(
     Ok(if covered {
         Ok(receipt)
     } else {
-        Err(PositionCyclePriceEvidenceIssue::UnprovedCoverage(receipt))
+        Err(PositionCyclePriceEvidenceIssue::UnprovedCoverage(Box::new(
+            receipt,
+        )))
     })
 }
 

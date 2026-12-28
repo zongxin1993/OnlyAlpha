@@ -248,8 +248,7 @@ fn deadline_issued_before_io_and_revocation_during_prepare_block_handoff() {
             &queue,
             lease.clone(),
             RouteUse::SourceRead,
-            budget(30),
-            5
+            (budget(30), 5),
         )
         .is_err()
     );
@@ -260,8 +259,7 @@ fn deadline_issued_before_io_and_revocation_during_prepare_block_handoff() {
         &queue,
         lease.clone(),
         RouteUse::SourceRead,
-        budget(30),
-        7,
+        (budget(30), 7),
     )
     .unwrap();
     let preparation_ready = AtomicBool::new(false);
@@ -314,8 +312,7 @@ fn a_transport_retry_wait_observes_revocation_and_the_original_deadline_without_
             &queue,
             lease.clone(),
             RouteUse::SourceRead,
-            budget(30),
-            5,
+            (budget(30), 5),
         )
         .unwrap();
         {

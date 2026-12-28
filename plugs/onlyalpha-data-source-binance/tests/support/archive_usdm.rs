@@ -233,8 +233,7 @@ fn read_reference_rows(
                 kind,
             }),
             routes,
-            16 * 1024,
-            1,
+            (16 * 1024, 1),
         )?
         .with_usdm_reference_history(binding.clone())?;
         let verified = recorder.read_usdm_reference_history(&receipts)?;

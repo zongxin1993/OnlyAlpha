@@ -856,7 +856,7 @@ fn nonnegative(value: &OnlyDecimal, error: &'static str) -> Result<BigDecimal, A
 
 fn return_value(value: &OnlyDecimal) -> Result<BigDecimal, AnalyticsError> {
     let rate = bounded_amount(value, "invalid attribution return")?;
-    if rate < BigDecimal::from(-1_i8) {
+    if rate < -1_i8 {
         return Err(AnalyticsError::InvalidInput(
             "attribution return is below total loss",
         ));

@@ -394,7 +394,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                 let (action, status, at_ns, bytes) = match row.body {
                     BrokerObservationBody::Http { request, response } => {
                         http_records.push(RecordedHttp {
-                            request: (&request).into(),
+                            request: request.as_ref().into(),
                             response: response.clone(),
                             receipt: row.receipt.clone(),
                         });
@@ -491,7 +491,8 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                     true,
                     None,
                     definition.budget.max_output_items,
-                )?.commands
+                )?
+                .commands
             };
             let request = wit::ReplayBatch {
                 frozen: checkpoint.clone(),

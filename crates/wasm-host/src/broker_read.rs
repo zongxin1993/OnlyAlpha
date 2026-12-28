@@ -224,18 +224,15 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                                             && output.value
                                                 == ReadResult::Connection(
                                                     wit::Connection::Disconnected,
-                                                ) =>
-                                    {
-                                        ()
-                                    }
+                                                ) => {}
                                     _ => return Err(failure("WASM_BROKER_READ_EVIDENCE")),
                                 }
                                 validate_read(&definition.scope, &input, &output.value)?;
                                 Ok(output.value)
                             })
                         })
-                        .map(|result| {
-                            if let ReadResult::Connection(connection) = &result {
+                        .inspect(|result| {
+                            if let ReadResult::Connection(connection) = result {
                                 use onlyalpha_broker::Connection as State;
                                 match connection {
                                     wit::Connection::Disconnected => {
@@ -261,7 +258,6 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WasmBrokerGatewa
                                     }
                                 }
                             }
-                            result
                         });
                 }
                 wit::Progress::Stopped => return Err(failure("WASM_BROKER_READ_STOPPED")),

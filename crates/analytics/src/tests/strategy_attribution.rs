@@ -111,7 +111,7 @@ fn request<'a>(
 fn reconciliation(
     clusters: &[StrategyClusterBinding],
     opening: bool,
-) -> StrategyReconciliationProof<'_> {
+) -> Box<StrategyReconciliationProof<'_>> {
     let mut evidence = evidence();
     evidence.source_ref = "execution-reconciliation".into();
     let cut = if opening {
@@ -119,12 +119,12 @@ fn reconciliation(
     } else {
         evidence.period.end.clone()
     };
-    StrategyReconciliationProof {
+    Box::new(StrategyReconciliationProof {
         evidence,
         cut,
         clusters,
         status: StrategyReconciliationStatus::Matched,
-    }
+    })
 }
 
 #[test]

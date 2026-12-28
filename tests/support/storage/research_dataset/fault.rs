@@ -15,10 +15,11 @@ use onlyalpha::research_dataset::{DatasetError, MaterializedDataset, observe_dat
 use onlyalpha_json::{Value, encode_record, json, parse_record};
 use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use tokio::sync::oneshot;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
     time::timeout,
 };
 
@@ -336,6 +337,7 @@ enum PhysicalRead {
         expected_rows: usize,
         removed: Arc<AtomicUsize>,
     },
+    #[cfg(target_os = "linux")]
     HoldFirst(Option<oneshot::Sender<oneshot::Sender<()>>>),
 }
 
@@ -388,6 +390,7 @@ async fn forward(
         key == "param_segment"
             && match read {
                 PhysicalRead::HideRow { segment, .. } => value == segment.as_str(),
+                #[cfg(target_os = "linux")]
                 PhysicalRead::HoldFirst(_) => true,
             }
     }) && url
@@ -410,39 +413,41 @@ async fn forward(
         assert!(chunk.len() <= LIMIT - body.len());
         body.extend_from_slice(&chunk);
     }
-    if target
-        && let PhysicalRead::HoldFirst(hold) = read
-        && let Some(started) = hold.take()
-    {
-        let (resume, paused) = oneshot::channel();
-        started.send(resume).unwrap();
-        paused.await.unwrap();
-    }
-    if target
-        && let PhysicalRead::HideRow {
-            expected_rows,
-            removed,
-            ..
-        } = read
-    {
-        let mut result = parse_record(&body, LIMIT).unwrap();
-        let clock = result["meta"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|field| field["name"] == "ts_event_ns")
-            .unwrap();
-        assert_eq!(result["rows"].as_u64(), Some(*expected_rows as u64));
-        let rows = result["data"].as_array_mut().unwrap();
-        assert_eq!(rows.len(), *expected_rows);
-        let sample_close = rows
-            .iter()
-            .position(|row| row[clock] == "1796140440000000000")
-            .unwrap();
-        rows.remove(sample_close);
-        result["rows"] = rows.len().into();
-        body = encode_record(&result, LIMIT).unwrap();
-        removed.fetch_add(1, Ordering::Release);
+    if target {
+        match read {
+            #[cfg(target_os = "linux")]
+            PhysicalRead::HoldFirst(hold) => {
+                if let Some(started) = hold.take() {
+                    let (resume, paused) = oneshot::channel();
+                    started.send(resume).unwrap();
+                    paused.await.unwrap();
+                }
+            }
+            PhysicalRead::HideRow {
+                expected_rows,
+                removed,
+                ..
+            } => {
+                let mut result = parse_record(&body, LIMIT).unwrap();
+                let clock = result["meta"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .position(|field| field["name"] == "ts_event_ns")
+                    .unwrap();
+                assert_eq!(result["rows"].as_u64(), Some(*expected_rows as u64));
+                let rows = result["data"].as_array_mut().unwrap();
+                assert_eq!(rows.len(), *expected_rows);
+                let sample_close = rows
+                    .iter()
+                    .position(|row| row[clock] == "1796140440000000000")
+                    .unwrap();
+                rows.remove(sample_close);
+                result["rows"] = rows.len().into();
+                body = encode_record(&result, LIMIT).unwrap();
+                removed.fetch_add(1, Ordering::Release);
+            }
+        }
     }
     let mut stream = stream.into_inner();
     stream
@@ -472,6 +477,7 @@ pub(crate) async fn hide_physical_row(
     (endpoint, removed, serve)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) async fn hold_physical_read() -> (
     String,
     oneshot::Receiver<oneshot::Sender<()>>,

@@ -353,8 +353,8 @@ fn temporary_stream_rejects_wrong_checkpoint_and_ready_without_a_kline() {
             2,
         );
         assert!(matches!(
-            &outputs[0],
-            Ok(SourceOutput::Bar(wit::StreamEvent::Recovering))
+            outputs[0].as_ref().unwrap().bar_event(),
+            Some(wit::StreamEvent::Recovering)
         ));
         assert_eq!(calls, if ack { 2 } else { 1 });
         error_code(&outputs[1], "WASM_SOURCE_TEMPORARY_EVIDENCE");
@@ -391,20 +391,20 @@ fn temporary_stream_uses_the_new_connections_closed_or_preview_frontier() {
         );
         assert_eq!(calls, 3);
         assert!(
-            matches!(&outputs[1], Ok(SourceOutput::Bar(wit::StreamEvent::Closed(actual)))
+            matches!(outputs[1].as_ref().unwrap().bar_event(), Some(wit::StreamEvent::Closed(actual))
             if actual.bar.start == "1970-01-01T00:01:00Z" && actual.received_ns == 120_001_000_123
                 && actual.timing.is_none())
         );
         if preview {
             assert!(
-                matches!(&outputs[2], Ok(SourceOutput::Bar(wit::StreamEvent::Preview(actual)))
+                matches!(outputs[2].as_ref().unwrap().bar_event(), Some(wit::StreamEvent::Preview(actual))
                 if actual.bar.start == "1970-01-01T00:02:00Z" && actual.received_ns == 120_001_000_042
                     && actual.timing.as_ref().unwrap().event_ns == 120_001_000_000)
             );
         }
         assert!(matches!(
-            outputs.last(),
-            Some(Ok(SourceOutput::Bar(wit::StreamEvent::Ready)))
+            outputs.last().unwrap().as_ref().unwrap().bar_event(),
+            Some(wit::StreamEvent::Ready)
         ));
     }
 }
@@ -453,7 +453,7 @@ fn temporary_stream_reports_exact_gap_overlap_or_refresh_failure() {
         );
         assert_eq!(actual_calls, calls);
         assert!(
-            matches!(&outputs[1], Ok(SourceOutput::Bar(wit::StreamEvent::Lost(error))) if error.code == code)
+            matches!(outputs[1].as_ref().unwrap().bar_event(), Some(wit::StreamEvent::Lost(error)) if error.code == code)
         );
         error_code(&outputs[2], "WASM_SOURCE_OPERATION_CLOSED");
     }
@@ -515,16 +515,16 @@ fn temporary_stream_waits_after_ended_or_failed_read_and_requires_new_evidence()
             .start(stream_input(checkpoint()), &mut driver, &clock, None)
             .unwrap();
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Recovering))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Recovering)
         ));
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Closed(_)))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Closed(_))
         ));
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Ready))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Ready)
         ));
 
         {
@@ -535,7 +535,7 @@ fn temporary_stream_waits_after_ended_or_failed_read_and_requires_new_evidence()
             clock.0.set(2);
             assert!(matches!(
                 retry.as_mut().poll(&mut cx),
-                Poll::Ready(Ok(SourceOutput::Bar(wit::StreamEvent::Recovering)))
+                Poll::Ready(Ok(output)) if matches!(output.bar_event(), Some(wit::StreamEvent::Recovering))
             ));
             assert_eq!(calls.get(), 4);
         }
@@ -543,7 +543,10 @@ fn temporary_stream_waits_after_ended_or_failed_read_and_requires_new_evidence()
         let result = immediately(operation.next());
         if valid_recovery {
             assert!(
-                matches!(result, Ok(SourceOutput::Bar(wit::StreamEvent::Ready))),
+                matches!(
+                    result.as_ref().unwrap().bar_event(),
+                    Some(wit::StreamEvent::Ready)
+                ),
                 "{result:?}"
             );
             assert_eq!(calls.get(), 7);
@@ -557,7 +560,7 @@ fn temporary_stream_waits_after_ended_or_failed_read_and_requires_new_evidence()
             clock.0.set(3);
             assert!(matches!(
                 retry.as_mut().poll(&mut cx),
-                Poll::Ready(Ok(SourceOutput::Bar(wit::StreamEvent::Recovering)))
+                Poll::Ready(Ok(output)) if matches!(output.bar_event(), Some(wit::StreamEvent::Recovering))
             ));
             assert_eq!(calls.get(), 8);
         } else {
@@ -586,7 +589,7 @@ fn temporary_stream_read_failure_before_ready_is_terminal() {
     );
     assert_eq!(calls, 2);
     assert!(
-        matches!(&outputs[1], Ok(SourceOutput::Bar(wit::StreamEvent::Lost(error)))
+        matches!(outputs[1].as_ref().unwrap().bar_event(), Some(wit::StreamEvent::Lost(error))
         if error.kind == wit::ErrorKind::Unavailable)
     );
     error_code(&outputs[2], "WASM_SOURCE_OPERATION_CLOSED");
@@ -626,16 +629,16 @@ fn temporary_stream_backoff_preserves_deadline_and_revocation_and_allows_cancell
             .start(stream_input(checkpoint()), &mut driver, &clock, None)
             .unwrap();
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Recovering))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Recovering)
         ));
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Closed(_)))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Closed(_))
         ));
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Ready))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Ready)
         ));
         if stop == "deadline" {
             clock.0.set(100);
@@ -726,12 +729,12 @@ fn temporary_stream_expires_after_pull_starts_but_before_ready_is_published() {
             .start(stream_input(checkpoint()), &mut driver, &clock, None)
             .unwrap();
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Recovering))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Recovering)
         ));
         assert!(matches!(
-            immediately(operation.next()),
-            Ok(SourceOutput::Bar(wit::StreamEvent::Closed(_)))
+            immediately(operation.next()).unwrap().bar_event(),
+            Some(wit::StreamEvent::Closed(_))
         ));
         // The pull's initial deadline check succeeds on both reads. The
         // independent publication check reaches the deadline on the next read.

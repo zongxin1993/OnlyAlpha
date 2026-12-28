@@ -133,10 +133,7 @@ impl Manager {
         if owner.config["schema_version"] != 1
             || owner.clusters.len() != 1
             || owner.instruments.len() != 1
-            || owner
-                .instruments
-                .values()
-                .any(|spec| spec.multiplier != Decimal::from(1))
+            || owner.instruments.values().any(|spec| spec.multiplier != 1)
         {
             return Err(err("POSITION_FINITE_CASH_CONFIG"));
         }

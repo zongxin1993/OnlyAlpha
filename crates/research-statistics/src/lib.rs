@@ -340,9 +340,11 @@ pub fn evaluate_with_evidence<'a>(
         selection,
         observation_selection_digest.as_deref(),
         evidence,
-        &factors,
-        &targets,
-        &pairs,
+        research::ResearchBindings {
+            factors: &factors,
+            targets: &targets,
+            pairs: &pairs,
+        },
     )?;
     Ok(FactorReport {
         snapshot: axis.snapshot.into(),

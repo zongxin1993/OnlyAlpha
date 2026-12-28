@@ -490,7 +490,7 @@ pub struct DispatchObservation {
     pub(crate) command: BrokerCommand,
     pub(crate) record: crate::Record,
     pub(crate) admitted_at: Option<Value>,
-    pub(crate) binding: Option<ExternalDispatchBinding>,
+    pub(crate) binding: Option<Box<ExternalDispatchBinding>>,
 }
 impl DispatchObservation {
     pub fn command(&self) -> &BrokerCommand {
@@ -503,7 +503,7 @@ impl DispatchObservation {
         self.admitted_at.as_ref()
     }
     pub fn binding(&self) -> Option<&ExternalDispatchBinding> {
-        self.binding.as_ref()
+        self.binding.as_deref()
     }
     pub fn sequence(&self) -> u64 {
         self.record.sequence()

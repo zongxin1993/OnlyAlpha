@@ -539,7 +539,7 @@ fn leverage_brackets_accept_exact_protocol_json_numbers_and_reject_wrong_types()
     let row = r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalFloor":0,"notionalCap":10000,"maintMarginRatio":0.0065000000000000001,"cum":0}]}]"#;
     let bytes = row.as_bytes();
     let capture = usdm([USDM[0], USDM[1], bytes, USDM[3]]);
-    assert_eq!(capture.raw_evidence()[2].as_slice(), &bytes[..]);
+    assert_eq!(capture.raw_evidence()[2].as_slice(), bytes);
     let account = capture.authorities()[1]
         .resolve("BTCUSDT-PERP.BINANCE", captured())
         .unwrap();

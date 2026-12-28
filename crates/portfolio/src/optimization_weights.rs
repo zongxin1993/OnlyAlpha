@@ -82,7 +82,7 @@ impl<'a> OptimizationStart<'a> {
 pub(super) enum OptimizationWeights<'a> {
     Unconstrained(StartingWeights),
     Turnover(&'a Turnover, TurnoverWeights),
-    Trade(&'a TradeLimits, TradeWeights),
+    Trade(&'a TradeLimits, Box<TradeWeights>),
     Exposure(&'a ExposureLimits, ExposureWeights),
     Holding(ExposureWeights),
 }

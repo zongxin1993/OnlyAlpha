@@ -147,7 +147,7 @@ impl Verifier {
                     Error::InvalidArtifact(format!("missing Broker verifier function {name}"))
                 })?;
             instance
-                .get_typed_func(store, &function)
+                .get_typed_func(store, function)
                 .map_err(crate::provider::init_error)
         }
         Ok(Self {

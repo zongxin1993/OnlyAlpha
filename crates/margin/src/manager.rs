@@ -218,10 +218,8 @@ impl Manager {
         {
             return Err(err("MARGIN_SCHEMA"));
         }
-        if self.entry_profile() {
-            if input["mode"] != "CROSS" {
-                return Err(err("MARGIN_ENTRY_PROFILE"));
-            }
+        if self.entry_profile() && input["mode"] != "CROSS" {
+            return Err(err("MARGIN_ENTRY_PROFILE"));
         }
         scope(&input["scope"])?;
         bounded(&input["scope"], 2048)?;

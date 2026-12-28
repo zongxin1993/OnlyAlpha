@@ -1,7 +1,7 @@
 use onlyalpha_broker::{BrokerCommand, Scope};
 use onlyalpha_broker_binance::{
     Access, Binding, BoundCredentials,
-    component::install,
+    component::{SpotBinding, install},
     component_transport::{Addresses, SpotTransport},
     storage,
 };
@@ -302,9 +302,11 @@ fn signed_account_reads_bind_uid_currency_and_durable_observation() {
             manager,
             (&provider, &sha),
             (&verifier, expected),
-            conf,
-            BrokerAccess::ReadOnly,
-            VERSION,
+            SpotBinding {
+                config: conf,
+                access: BrokerAccess::ReadOnly,
+                credential_version: VERSION,
+            },
             limits(),
             TransportQueue::new(1, 1).unwrap(),
             ResourceBudget::default(),
@@ -329,10 +331,12 @@ fn signed_account_reads_bind_uid_currency_and_durable_observation() {
         ("/api/v3/account", doc(7, "2.000000001")),
     ]);
     let mut driver = SpotTransport::new(
-        config(8),
+        SpotBinding {
+            config: config(8),
+            access: BrokerAccess::ReadOnly,
+            credential_version: VERSION,
+        },
         &sha,
-        BrokerAccess::ReadOnly,
-        VERSION,
         &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
         clock.clone(),
         move |v| {
@@ -456,9 +460,11 @@ fn subscribed_frame_binds_actual_epoch_and_commits_observed_balances() {
         &manager,
         (&provider, &sha),
         (&verifier, &sha256_hex(&verifier)),
-        config(8),
-        BrokerAccess::ReadOnly,
-        VERSION,
+        SpotBinding {
+            config: config(8),
+            access: BrokerAccess::ReadOnly,
+            credential_version: VERSION,
+        },
         limits(),
         TransportQueue::new(1, 1).unwrap(),
         ResourceBudget::default(),
@@ -481,10 +487,12 @@ fn subscribed_frame_binds_actual_epoch_and_commits_observed_balances() {
     let keys = credentials(&sha);
     let ws = peer::UserStream::new();
     let mut driver = SpotTransport::new(
-        config(8),
+        SpotBinding {
+            config: config(8),
+            access: BrokerAccess::ReadOnly,
+            credential_version: VERSION,
+        },
         &sha,
-        BrokerAccess::ReadOnly,
-        VERSION,
         &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
         clock.clone(),
         move |v| {

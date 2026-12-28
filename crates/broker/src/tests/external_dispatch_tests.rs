@@ -202,7 +202,9 @@ fn closure_waits_for_missing_trade_and_replays_exact_originals() {
     let pending = fresh(&f);
     let error = pending.terminal_closure(terminal.identity()).err().unwrap();
     assert_eq!(error.to_string(), "BROKER_TERMINAL_PREFIX_UNPROVEN");
-    f.broker.ingest(&mut f.journal, &[late.clone()]).unwrap();
+    f.broker
+        .ingest(&mut f.journal, std::slice::from_ref(&late))
+        .unwrap();
     let expected = fresh(&f);
     let closure = expected.terminal_closure(terminal.identity()).unwrap();
     assert_eq!(closure.trades().len(), 2);
@@ -402,7 +404,7 @@ fn spot_fee_acknowledgment_requires_the_applied_original_trade_receipt() {
         "BROKER_RECEIPT_RELATION"
     );
     let mut revived = Broker::recover(f.command.scope().clone(), &f.journal, 1).unwrap();
-    assert_eq!(revived.pending(), &[fee.clone()]);
+    assert_eq!(revived.pending(), std::slice::from_ref(&fee));
     revived
         .acknowledge(&mut f.journal, &correct, fee.identity())
         .unwrap();

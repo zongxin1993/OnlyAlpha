@@ -430,7 +430,7 @@ fn sim_resumes_only_the_verified_portfolio_prefix_and_replays_acknowledged_fact_
     let (_, _, _, exec) = first.into_parts();
     let (owner, mut venue) = exec.into_parts();
     let journal = venue.parts_mut().1.clone();
-    assert_eq!(owner.applied, [original.clone()]);
+    assert_eq!(owner.applied, std::slice::from_ref(&original));
     assert_eq!(owner.sealed.as_ref().unwrap().position.events, 1);
 
     let mut resumed = runtime
@@ -795,7 +795,7 @@ fn live_portfolio_restarts_from_the_original_account_observation_and_sealed_inpu
     let (_, _, _, exec) = first.into_parts();
     let (owner, gateway) = exec.into_parts();
     let journal = gateway.journal;
-    assert_eq!(owner.applied, [original.clone()]);
+    assert_eq!(owner.applied, std::slice::from_ref(&original));
     let seal = owner.sealed.as_ref().unwrap();
     assert_eq!(seal.position.events, 1);
     assert_eq!(seal.broker_prefix.sequence(), 0);

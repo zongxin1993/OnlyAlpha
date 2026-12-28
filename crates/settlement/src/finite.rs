@@ -14,7 +14,7 @@ use std::{
 // 以及两个 64 位指纹。容器括号、字符串或布尔值各至少占两字节。单个数字
 // 可与同一对象内的逗号配对，每个必需对象都至少有一个非数字值。唯一的数字
 // 数组 weekend_days 为首元素多留一字节。按规范化后的输入再检查实际大小。
-const INPUT_NODES: usize = (CASH_INPUT_BYTES - 955 - 128 + 1) / 2;
+const INPUT_NODES: usize = (CASH_INPUT_BYTES - 955 - 128).div_ceil(2);
 // 初始状态含输入以外的 24 个节点。一次成熟记录包括外层对象、请求的 5 个
 // 节点和结果的 36 个节点，另加每条转换 3 个节点。每个轴只转换一次。
 const SLOT_NODES: usize = INPUT_NODES + 24 + AXES.len() * (1 + 5 + 36 + 3);

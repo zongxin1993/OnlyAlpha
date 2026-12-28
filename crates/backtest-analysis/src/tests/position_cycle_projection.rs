@@ -213,7 +213,7 @@ fn replay_days(
 
 enum SyntheticPriceArchive {
     Recorded(Vec<PositionCyclePriceEvidence>),
-    UnprovedCoverage(PositionCyclePriceEvidence),
+    UnprovedCoverage(Box<PositionCyclePriceEvidence>),
     Unreadable,
 }
 
@@ -272,7 +272,7 @@ impl PositionCyclePriceEvidenceReader for SyntheticPriceArchive {
                     PositionCyclePriceEvidenceRead::Verified,
                 )),
             Self::UnprovedCoverage(receipt) => Ok(
-                PositionCyclePriceEvidenceRead::UnprovedCoverage(receipt.clone()),
+                PositionCyclePriceEvidenceRead::UnprovedCoverage(receipt.as_ref().clone()),
             ),
             Self::Unreadable => Err(SourceReadError::Unreadable),
         }
@@ -414,10 +414,12 @@ fn verified_cycles_keep_partial_exits_fees_close_points_and_reopened_books() {
                     PositionCyclePriceEvidenceIssue::Unreadable,
                 ),
                 (
-                    Some(SyntheticPriceArchive::UnprovedCoverage(
+                    Some(SyntheticPriceArchive::UnprovedCoverage(Box::new(
+                        first_receipt.clone(),
+                    ))),
+                    PositionCyclePriceEvidenceIssue::UnprovedCoverage(Box::new(
                         first_receipt.clone(),
                     )),
-                    PositionCyclePriceEvidenceIssue::UnprovedCoverage(first_receipt.clone()),
                 ),
             ] {
                 let evidence = reader
@@ -441,7 +443,7 @@ fn verified_cycles_keep_partial_exits_fees_close_points_and_reopened_books() {
             for wrong in [wrong_source, wrong_scope, wrong_run] {
                 for reader in [
                     SyntheticPriceArchive::Recorded(vec![wrong.clone()]),
-                    SyntheticPriceArchive::UnprovedCoverage(wrong),
+                    SyntheticPriceArchive::UnprovedCoverage(Box::new(wrong)),
                 ] {
                     assert!(matches!(
                         analyze_backtest_position_cycles(

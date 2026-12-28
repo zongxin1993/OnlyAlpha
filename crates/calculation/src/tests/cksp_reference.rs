@@ -32,7 +32,7 @@ fn bind(
     stop: Option<FactorParameter>,
 ) -> crate::Result<BoundFactorGroup> {
     let group = FactorGroup::from_json("cksp.group.json", GROUP, &MEMBERS)?;
-    let parameters: _ = [
+    let parameters = [
         ("period", period),
         ("multiplier", multiplier),
         ("stop_period", stop),

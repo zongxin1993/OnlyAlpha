@@ -174,8 +174,7 @@ async fn authorized_public_spot_reference_and_closed_minutes_on_three_environmen
                 identity,
                 request.clone(),
                 routes,
-                1_048_576,
-                8,
+                (1_048_576, 8),
             )
             .unwrap();
             let result = session
@@ -473,8 +472,7 @@ async fn authorized_public_usdm_mark_and_index_history() {
             identity.clone(),
             scope.clone(),
             routes.clone(),
-            1_048_576,
-            2,
+            (1_048_576, 2),
         )
         .unwrap()
         .with_usdm_reference_history(binding.clone())
@@ -521,7 +519,7 @@ async fn authorized_public_usdm_mark_and_index_history() {
     for (((scope, batch), (_, expected_kind, capture, path, selector)), wire_pages) in finished
         .into_iter()
         .zip(USDM_HISTORY_ROUTES)
-        .zip(reads[2..].chunks_exact(2))
+        .zip(reads[2..].as_chunks::<2>().0)
     {
         let recorder = open(capture, &scope, &binding);
         let replayed = recorder

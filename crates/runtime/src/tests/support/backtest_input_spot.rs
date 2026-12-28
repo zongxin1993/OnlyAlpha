@@ -16,7 +16,9 @@ use onlyalpha_runtime::{
     CompletedSession, Error, EventOutcome, NamedFactorExpr, OnlyAlphaRuntime, RunBinding,
     RunConfiguration, Session, StrategyPort, TradingEvent, TradingRunError, TradingRunState,
     trading::{
-        backtest::{FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, Source},
+        backtest::{
+            FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, Source, VenueFingerprints,
+        },
         execution::VirtualExecution,
         spot_owner::{SpotSessionOwner, spot_execution_fingerprint},
     },
@@ -254,10 +256,12 @@ fn drive_spot_to(
         panel,
         artifact,
         &matching,
-        &broker_source,
         inputs,
         terminal,
-        &input_pin,
+        VenueFingerprints {
+            source: &broker_source,
+            inputs: &input_pin,
+        },
     )
     .unwrap();
     let owner = SpotSessionOwner::new(

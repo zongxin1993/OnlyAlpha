@@ -204,7 +204,7 @@ impl Manager {
         }
     }
     pub fn apply(&mut self, value: &Value) -> Result<Outcome, Error> {
-        let size = onlyalpha_json::compact_len(&value);
+        let size = onlyalpha_json::compact_len(value);
         if size > Self::MAX_COMMAND_BYTES {
             return Err(err("ORDER_COMMAND_BOUND"));
         }

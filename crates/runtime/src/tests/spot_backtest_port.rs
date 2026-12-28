@@ -1,11 +1,10 @@
-#[path = "../../tests/support/bar.rs"]
-mod bars;
-
 use super::*;
 use crate::trading::{
     backtest::{
         FrozenReplay, Inputs, MarketInput, MemoryBacktestVenue, SingleInstrumentReplay, Source,
+        VenueFingerprints,
     },
+    bar_support as bars,
     execution::VirtualExecution,
 };
 use crate::{
@@ -225,10 +224,12 @@ fn observe_spot_case(
         panel,
         &artifact,
         &venue_settings,
-        &actual_source,
         &inputs,
         terminal_at,
-        &input_pin,
+        VenueFingerprints {
+            source: &actual_source,
+            inputs: &input_pin,
+        },
     )
     .unwrap();
     let mut request = crate::support::fixture()["request"].clone();
@@ -821,7 +822,7 @@ fn changed_spot_suffix_keeps_the_first_decision_and_matches_the_next_bar_open_pr
         );
         assert_eq!(
             cut.original_bars_through(&first_at).unwrap(),
-            [first.clone()]
+            std::slice::from_ref(&first)
         );
 
         let (prefix, prices) = replay(cut.original_bars_through(&full_at).unwrap());

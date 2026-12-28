@@ -503,9 +503,11 @@ impl Testnet {
             &manager,
             (&self.execution, &self.execution_sha),
             (&self.verification, &self.verification_sha),
-            config.clone(),
-            BrokerAccess::Trading,
-            &self.version,
+            SpotBinding {
+                config: config.clone(),
+                access: BrokerAccess::Trading,
+                credential_version: &self.version,
+            },
             budget,
             TransportQueue::new(1, 1).unwrap(),
             ResourceBudget::default(),
@@ -545,10 +547,12 @@ impl Testnet {
             .unwrap(),
         );
         let mut driver = SpotTransport::new(
-            config,
+            SpotBinding {
+                config,
+                access: BrokerAccess::Trading,
+                credential_version: &self.version,
+            },
             &self.execution_sha,
-            BrokerAccess::Trading,
-            &self.version,
             &self.trust,
             clock.clone(),
             |version| {

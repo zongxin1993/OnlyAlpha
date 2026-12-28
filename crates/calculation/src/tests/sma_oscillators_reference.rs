@@ -241,14 +241,14 @@ fn literal_formula(name: &str, inputs: &Inputs, periods: &[usize]) -> Vec<Cell> 
             })
         })
         .collect();
-    let (numerators, denominator) = match periods {
-        &[period] => (
+    let (numerators, denominator) = match *periods {
+        [period] => (
             (0..bars.len())
                 .map(|i| rolling_sum(&bars, period, i))
                 .collect(),
             period,
         ),
-        &[fast, slow, ..] => {
+        [fast, slow, ..] => {
             let ao: Vec<_> = (0..bars.len())
                 .map(|i| {
                     Some(
@@ -404,7 +404,7 @@ fn sma_oscillators_match_official_rust_and_independent_decimal_expectations() {
                 assert_eq!(actual[2], Some(0.into()));
             }
             assert_eq!(actual.last().unwrap(), &Some(expected.clone()), "{id}");
-            assert!(expected * Decimal::from(divisor) <= Decimal::from(1));
+            assert!(expected * Decimal::from(divisor) <= 1);
         } else if id.starts_with("ac_unquantized") || id.contains("_maximum") {
             let exact: &[i64] = match id {
                 "ao_maximum" => &[99_998, 299_994],

@@ -45,11 +45,11 @@ mod supervision;
 include!("../../issue/test_storage_run_recovery.rs");
 
 #[cfg(target_os = "linux")]
+mod minute_strategy;
+#[cfg(target_os = "linux")]
 mod receipt_observation;
 #[cfg(target_os = "linux")]
 mod research_day;
-#[cfg(target_os = "linux")]
-mod minute_strategy;
 #[cfg(target_os = "linux")]
 mod research_novelty;
 #[cfg(target_os = "linux")]
@@ -202,13 +202,16 @@ mod deployment_issuance;
 #[cfg(target_os = "linux")]
 mod deployment_pg_fault;
 mod generation_capabilities;
-#[path = "../../../src/storage/postgres/attempt/renewal.rs"]
+#[path = "../../../src/storage/postgres/attempt/lease.rs"]
 mod lease;
 mod manual_migration;
 #[cfg(target_os = "linux")]
 mod market_rule_fixture;
 #[path = "../../../src/storage/postgres/publication/sql.rs"]
 mod publication_sql;
+#[cfg(target_os = "linux")]
+#[path = "../../../src/storage/postgres/attempt/renewal.rs"]
+mod renewal;
 #[cfg(target_os = "linux")]
 mod source_interleavings;
 #[cfg(target_os = "linux")]

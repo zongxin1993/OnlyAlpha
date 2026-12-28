@@ -35,7 +35,7 @@ mod spot;
 pub(crate) mod trading;
 pub use inputs::{Inputs, MarketInput, OpeningInput, SingleInstrumentReplay, Source};
 pub use memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
-pub use memory_venue::MemoryBacktestVenue;
+pub use memory_venue::{MemoryBacktestVenue, VenueFingerprints};
 pub(crate) use next_open::NextOpenModel;
 pub use next_open::{BacktestFinishError, NextOpenPolicy};
 pub use onlyalpha_execution::Error;
@@ -268,10 +268,7 @@ impl OnlyAlphaRuntime {
             Some(callback)
                 if replay
                     .panel
-                    .matches_trading_membership(callback.universe().input()) =>
-            {
-                ()
-            }
+                    .matches_trading_membership(callback.universe().input()) => {}
             None if replay.panel.membership_digest().is_none() => (),
             _ => return Err(error("TRADING_REPLAY_MEMBERSHIP_BINDING")),
         }

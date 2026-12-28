@@ -332,8 +332,8 @@ impl TestFamilyPlan {
         let Some(first) = hypotheses.first() else {
             return Err(error("RESEARCH_HYPOTHESIS_FAMILY"));
         };
-        if alpha <= Decimal::from(0)
-            || alpha >= Decimal::from(1)
+        if alpha <= 0
+            || alpha >= 1
             || alpha.digits() > 38
             || alpha.as_bigint_and_scale().1.unsigned_abs() > 300
             || (primary == MultipleTestingMethod::BenjaminiHochberg

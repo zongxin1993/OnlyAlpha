@@ -71,14 +71,26 @@ impl RuleOriginals {
             &choice["simulation"],
             [
                 original(&dir, &choice, "artifact_sha256", "wasm", ARTIFACT_LIMIT)?,
-                encode_record(&choice["configuration"], CONFIG_BYTES).map_err(|_| Error::Invalid)?,
+                encode_record(&choice["configuration"], CONFIG_BYTES)
+                    .map_err(|_| Error::Invalid)?,
                 original(&dir, &choice, "snapshot_sha256", "json", SNAPSHOT_BYTES)?,
-                original(&dir, installation, "artifact_sha256", "wasm", ARTIFACT_LIMIT)?,
+                original(
+                    &dir,
+                    installation,
+                    "artifact_sha256",
+                    "wasm",
+                    ARTIFACT_LIMIT,
+                )?,
             ],
         )
     }
 
-    fn bind(choice: &Value, installation: &Value, simulation: &Value, objects: [Vec<u8>; 4]) -> Result<Self> {
+    fn bind(
+        choice: &Value,
+        installation: &Value,
+        simulation: &Value,
+        objects: [Vec<u8>; 4],
+    ) -> Result<Self> {
         let [artifact, config, snapshot, market] = objects;
         let artifact_sha256 = text(choice, "artifact_sha256")?;
         let plugin = text(choice, "plugin_id")?;
@@ -113,7 +125,8 @@ impl RuleOriginals {
             "instrument":profile.instrument,"from_ns":profile.from_ns,"until_ns":profile.until_ns,
             "period_minutes":profile.minutes,"basis":profile.basis,"artifact_size":artifact.len(),
         });
-        let execution = ExecutionMarket::load(installation, simulation, market, &binding, &snapshot)?;
+        let execution =
+            ExecutionMarket::load(installation, simulation, market, &binding, &snapshot)?;
         Ok(Self {
             artifact,
             config,
@@ -174,8 +187,13 @@ impl RuleOriginals {
         {
             return Err(Error::Corrupt);
         }
-        let rules = Self::bind(binding, &market["installation"], &release["simulation"], objects)
-            .map_err(|_| Error::Corrupt)?;
+        let rules = Self::bind(
+            binding,
+            &market["installation"],
+            &release["simulation"],
+            objects,
+        )
+        .map_err(|_| Error::Corrupt)?;
         if rules.binding != *binding
             || rules.execution_binding() != (market, &release["simulation"])
         {

@@ -191,7 +191,7 @@ pub fn certify_positive_rational_power<T>(
     let common = exponent_numerator.gcd(&exponent_denominator);
     let numerator = exponent_numerator / common;
     let denominator = exponent_denominator / common;
-    if base == Decimal::from(1) {
+    if base == 1 {
         return certify(&base, &base).ok_or(Error::NumericFailure);
     }
     if let Some(exact) = exact_decimal_power(&base, numerator, denominator) {

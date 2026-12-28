@@ -289,6 +289,131 @@ fn instruments_and_historical_securities_require_actual_responses_even_for_empty
 }
 
 #[test]
+fn historical_calendar_verifies_and_replays_all_fields_and_rejects_a_mismatched_weekend() {
+    let session = wit::Session {
+        name: "morning".into(),
+        opens_at: "09:30:00".into(),
+        closes_at: "11:30:00".into(),
+        kind: "CONTINUOUS".into(),
+        trading_day_offset: 0,
+        orders: true,
+        market_data: true,
+    };
+    let template = wit::Calendar {
+        id: "CN_XSHG".into(),
+        venue: "XSHG".into(),
+        timezone: "Asia/Shanghai".into(),
+        profile: Some("CN_A_SHARE_DAY@2025.1".into()),
+        sessions: vec![session.clone()],
+        holidays: vec![],
+        weekend: vec![5, 6],
+        special: vec![wit::Schedule {
+            day: "2025-01-03".into(),
+            closed: false,
+            sessions: vec![session],
+        }],
+        version: "1".into(),
+        effective_from: None,
+        effective_to: None,
+    };
+    let request = wit::OperationRequest::HistoricalCalendar(wit::HistoricalCalendarRequest {
+        template: template.clone(),
+        start: "2025-01-01".into(),
+        end: "2025-01-03".into(),
+    });
+    let expected = OperationResult::HistoricalCalendar(wit::Calendar {
+        holidays: vec!["2025-01-01".into()],
+        weekend: vec![],
+        effective_from: Some("2025-01-01".into()),
+        effective_to: Some("2025-01-04".into()),
+        ..template
+    });
+    let morning = json!({
+        "name":"morning","opens-at":"09:30:00","closes-at":"11:30:00","kind":"CONTINUOUS",
+        "trading-day-offset":0,"orders":true,"market-data":true
+    });
+    let mut result = json!({"historical-calendar":{
+        "id":"CN_XSHG","venue":"XSHG","timezone":"Asia/Shanghai","profile":"CN_A_SHARE_DAY@2025.1",
+        "sessions":[morning],"holidays":["2025-01-01"],"weekend":[],
+        "special":[{"day":"2025-01-03","closed":false,"sessions":[morning]}],
+        "version":"1","effective-from":"2025-01-01","effective-to":"2025-01-04"
+    }});
+    let body = b"trade_cal";
+    let wire = json!({"method":"post","route":"daily","host":"fixture.invalid","port":443,
+        "path":"/","query":"","body":body});
+    let send = json!({"transport":{"id":1,"effect":{
+        "http":{"route":"daily","method":"post","query":[],"body":body}
+    }}});
+    let raw = json!([["20250101", 0], ["20250102", 1], ["20250103", 1]]);
+    let bytes = serde_json::to_vec(&raw).unwrap();
+    let artifact = verifier(
+        "historical-calendar",
+        &wire,
+        Some((&bytes, &result)),
+        &Value::Null,
+    );
+    let steps = [send, json!({"done":result})];
+    let open =
+        || load_source_fixture_with_verifier(FixtureKind::Day, &steps, None, Some(&artifact));
+    let mut driver = Driver {
+        calls: 0,
+        replies: [http_response(raw.clone())].into(),
+    };
+    let mut recorder = Capture::default();
+    let output = {
+        let mut source = open();
+        let mut operation = source
+            .start(
+                request.clone(),
+                &mut driver,
+                &super::super::super::Clock,
+                Some(&mut recorder),
+            )
+            .unwrap();
+        super::super::super::immediately(operation.next()).unwrap()
+    };
+    let SourceOutput::HistoricalLookup {
+        result: delivered,
+        receipt: confirmed,
+    } = output
+    else {
+        panic!("历史日历缺少确认回执")
+    };
+    assert_eq!(delivered, expected);
+    assert_eq!(confirmed, receipt());
+    assert!(recorder.finished);
+    assert_eq!(driver.calls, 1);
+    assert_eq!(
+        open()
+            .replay_historical_lookup(&request, &confirmed, &mut recorder)
+            .unwrap(),
+        expected
+    );
+
+    // 正例的周末列表按契约为空。只改核验器的返回值，防止读回时丢弃该字段仍能通过。
+    result["historical-calendar"]["weekend"] = json!([5, 6]);
+    let wrong = verifier(
+        "historical-calendar",
+        &wire,
+        Some((&bytes, &result)),
+        &Value::Null,
+    );
+    let error = run(
+        FixtureKind::Day,
+        Some(&wrong),
+        request,
+        &steps,
+        vec![http_response(raw)],
+        1,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("WASM_SOURCE_LOOKUP_EVIDENCE"),
+        "{error}"
+    );
+}
+
+#[test]
 fn historical_fund_lookup_rejects_incomplete_same_venue_candidates_before_recording() {
     let complete = json!({"historical-securities": {
         "scope":"listed-fund-candidates", "rows":[

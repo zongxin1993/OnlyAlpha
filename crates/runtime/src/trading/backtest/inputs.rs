@@ -293,7 +293,7 @@ impl Inputs {
     }
     pub fn from_record(v: &Value) -> Result<Self, Error> {
         fields(v, &["schema_version", "sources", "records"])?;
-        if v["schema_version"] != 1 || onlyalpha_json::compact_len(&v) > 128 * 1024 * 1024 {
+        if v["schema_version"] != 1 || onlyalpha_json::compact_len(v) > 128 * 1024 * 1024 {
             return Err(err("INPUT_FORMAT"));
         }
         let sources = v["sources"]

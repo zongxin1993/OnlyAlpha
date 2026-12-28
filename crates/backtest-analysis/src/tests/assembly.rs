@@ -240,7 +240,7 @@ fn owner_net_return_fees_and_multi_cluster_strategy_share_the_opening_basis() {
         &context,
         &request.cutoff,
         SourceKind::CashReturn,
-        SourceFacts::CashReturn(cash()),
+        SourceFacts::CashReturn(Box::new(cash())),
     ));
     let a: OnlyClusterId = "cluster-a".parse().unwrap();
     let b: OnlyClusterId = "cluster-b".parse().unwrap();
@@ -356,7 +356,7 @@ fn benchmark_industry_effects_are_independent_of_absolute_contributions() {
         &context,
         &request.cutoff,
         SourceKind::CashReturn,
-        SourceFacts::CashReturn(cash()),
+        SourceFacts::CashReturn(Box::new(cash())),
     ));
     request.sources.industry = Some(source(
         &mut reader,
@@ -388,7 +388,7 @@ fn benchmark_industry_effects_are_independent_of_absolute_contributions() {
         &context,
         &request.cutoff,
         SourceKind::Benchmark,
-        SourceFacts::Benchmark(BenchmarkSnapshot {
+        SourceFacts::Benchmark(Box::new(BenchmarkSnapshot {
             benchmark_id: "benchmark".into(),
             version: "v1".into(),
             total_value: decimal("1000"),
@@ -398,7 +398,7 @@ fn benchmark_industry_effects_are_independent_of_absolute_contributions() {
             timing: opening_timing(),
             coverage_ref: Some("complete-constituents".into()),
             reference_returns: vec![],
-        }),
+        })),
     ));
     let fixture = Fixture::new(
         &context,
@@ -537,7 +537,7 @@ fn rejected_off_benchmark_reference_leaves_active_contribution_and_other_effects
         &context,
         &request.cutoff,
         SourceKind::CashReturn,
-        SourceFacts::CashReturn(cash()),
+        SourceFacts::CashReturn(Box::new(cash())),
     ));
     request.sources.industry = Some(source(
         &mut reader,
@@ -579,7 +579,7 @@ fn rejected_off_benchmark_reference_leaves_active_contribution_and_other_effects
         &context,
         &request.cutoff,
         SourceKind::Benchmark,
-        SourceFacts::Benchmark(BenchmarkSnapshot {
+        SourceFacts::Benchmark(Box::new(BenchmarkSnapshot {
             benchmark_id: "benchmark".into(),
             version: "v1".into(),
             total_value: decimal("1000"),
@@ -593,7 +593,7 @@ fn rejected_off_benchmark_reference_leaves_active_contribution_and_other_effects
                 reference("Fourth", "v1"),
                 reference("First", "v1"),
             ],
-        }),
+        })),
     ));
     let fixture = Fixture::new(
         &context,
@@ -772,7 +772,7 @@ fn model_definition_must_be_usable_at_the_opening_cut() {
             &context,
             &request.cutoff,
             SourceKind::FactorModel,
-            SourceFacts::FactorModel(factor_model(&context, timing)),
+            SourceFacts::FactorModel(Box::new(factor_model(&context, timing))),
         );
         request.sources.factor_model = Some(pin.clone());
         let report = assemble(&context, &request, &reader, &owner).unwrap();
@@ -827,7 +827,7 @@ fn missing_model_receipt_preserves_independent_late_row_evidence() {
         &context,
         &request.cutoff,
         SourceKind::FactorModel,
-        SourceFacts::FactorModel(factor_model(&context, opening_timing())),
+        SourceFacts::FactorModel(Box::new(factor_model(&context, opening_timing()))),
     ));
     reader.0.remove(&SourceKind::FactorModel);
     let exposure = |instrument: &str, acquisition| FactorExposureFact {
@@ -1002,7 +1002,7 @@ fn inapplicable_model_keeps_its_verified_identity_for_dependent_sources() {
         &context,
         &request.cutoff,
         SourceKind::FactorModel,
-        SourceFacts::FactorModel(factor_model(&context, timing)),
+        SourceFacts::FactorModel(Box::new(factor_model(&context, timing))),
     ));
     for (version, row_version, unit, publisher, expected) in [
         ("v1", "v1", "beta", "frozen-source", SourceIssue::Missing),
@@ -1104,7 +1104,7 @@ fn empty_factor_deliveries_retain_their_model_identity() {
             &context,
             &request.cutoff,
             SourceKind::FactorModel,
-            SourceFacts::FactorModel(factor_model(&context, timing)),
+            SourceFacts::FactorModel(Box::new(factor_model(&context, timing))),
         ));
         let mut matching_digests = None;
         for (model_id, version, issue) in [
@@ -1182,14 +1182,14 @@ fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
         &context,
         &request.cutoff,
         SourceKind::CashReturn,
-        SourceFacts::CashReturn(cash()),
+        SourceFacts::CashReturn(Box::new(cash())),
     ));
     request.sources.factor_model = Some(source(
         &mut reader,
         &context,
         &request.cutoff,
         SourceKind::FactorModel,
-        SourceFacts::FactorModel(factor_model(&context, opening_timing())),
+        SourceFacts::FactorModel(Box::new(factor_model(&context, opening_timing()))),
     ));
     request.sources.factor_exposures = Some(source(
         &mut reader,
@@ -1267,7 +1267,7 @@ fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
         &context,
         &request.cutoff,
         SourceKind::Benchmark,
-        SourceFacts::Benchmark(BenchmarkSnapshot {
+        SourceFacts::Benchmark(Box::new(BenchmarkSnapshot {
             benchmark_id: "benchmark".into(),
             version: "v1".into(),
             total_value: decimal("1000"),
@@ -1277,7 +1277,7 @@ fn model_return_cutoff_preserves_known_exposure_and_completed_account_return() {
             timing: opening_timing(),
             coverage_ref: Some("benchmark-complete".into()),
             reference_returns: Vec::new(),
-        }),
+        })),
     ));
     let report = assemble(&context, &request, &reader, &owner).unwrap();
     let holdings = available(report.relative_holdings);

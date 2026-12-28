@@ -35,7 +35,7 @@ fn bind(
     multiplier: Option<FactorParameter>,
 ) -> crate::Result<BoundFactorGroup> {
     let group = FactorGroup::from_json("kc.group.json", GROUP, &MEMBERS)?;
-    let parameters: _ = [
+    let parameters = [
         ("ema_period", ema),
         ("atr_period", atr),
         ("multiplier", multiplier),

@@ -135,9 +135,11 @@ fn run_capacity(scenario: Scenario) {
             m,
             (&p, &sha),
             (&v, &vsha),
-            conf.clone(),
-            BrokerAccess::Trading,
-            VERSION,
+            SpotBinding {
+                config: conf.clone(),
+                access: BrokerAccess::Trading,
+                credential_version: VERSION,
+            },
             budget,
             TransportQueue::new(1, 1).unwrap(),
             ResourceBudget::default(),
@@ -200,10 +202,12 @@ fn run_capacity(scenario: Scenario) {
     let connect = |addr| {
         let keys = keys.clone();
         SpotTransport::new(
-            conf.clone(),
+            SpotBinding {
+                config: conf.clone(),
+                access: BrokerAccess::Trading,
+                credential_version: VERSION,
+            },
             &sha,
-            BrokerAccess::Trading,
-            VERSION,
             &ExplicitTlsRoots::new(vec![CA.into()]).unwrap(),
             clock.clone(),
             move |credential| {

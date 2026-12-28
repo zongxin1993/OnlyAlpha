@@ -211,7 +211,7 @@ fn official_macd_columns_match_the_bound_factor_members_pointwise() {
                 for (index, (value, reference)) in actual.iter().zip(reference).enumerate() {
                     match (value, reference) {
                         (None, None) => {}
-                        (Some(value), Some(reference)) if limit == &0 => assert_eq!(
+                        (Some(value), Some(reference)) if limit == 0 => assert_eq!(
                             value,
                             &reference.with_scale_round(12, RoundingMode::HalfEven),
                             "{label} at {index}",

@@ -11,7 +11,7 @@ const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/coppock/o
 
 fn bind(raw: [Option<usize>; 3]) -> crate::Result<BoundFactorAsset> {
     let asset = FactorAsset::from_json("coppock.json", ASSET)?;
-    let params: _ = ["wma_period", "roc1_period", "roc2_period"]
+    let params = ["wma_period", "roc1_period", "roc2_period"]
         .into_iter()
         .zip(raw)
         .filter_map(|(name, p)| Some((name.to_owned(), Integer(p? as u64))))

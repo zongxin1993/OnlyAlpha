@@ -59,7 +59,7 @@ fn numeric() -> Value {
     json!({"representation":"DECIMAL","precision":28,"output_quantum":"0.000000000001","rounding":"ROUND_HALF_EVEN"})
 }
 fn bounded(v: &Value) -> Result<()> {
-    if onlyalpha_json::compact_len(&v) > WORK {
+    if onlyalpha_json::compact_len(v) > WORK {
         Err(INVALID)
     } else {
         Ok(())

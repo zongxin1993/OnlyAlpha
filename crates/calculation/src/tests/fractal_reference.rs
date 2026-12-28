@@ -21,7 +21,7 @@ const OUTPUTS: &str = include_str!("../../../../test-data/ta-lib-0.8.3/fractal/o
 const FIELDS: &[&str] = &["high", "low"];
 
 fn bind(left: Option<usize>, right: Option<usize>) -> crate::Result<BoundFactorGroup> {
-    let parameters: _ = [("left_bars", left), ("right_bars", right)]
+    let parameters = [("left_bars", left), ("right_bars", right)]
         .into_iter()
         .filter_map(|(name, p)| Some((name.to_owned(), Integer(p? as u64))))
         .collect();

@@ -60,8 +60,10 @@ pub(crate) async fn snapshot(
     if let Some(source) = source {
         session
             .observe(async |authority| {
-                crate::market_source::references::check_run_source_access(authority, subject, &source)
-                    .await
+                crate::market_source::references::check_run_source_access(
+                    authority, subject, &source,
+                )
+                .await
             })
             .await
             .map_err(access_error)?;

@@ -1,7 +1,7 @@
 //! 持原 Run 与 Attempt 锁判定发布资格。已完成的记录必须交给完整读者复核。
 use super::{
     AuthorityTransaction, Claim, CommandId, Error, ExecutionHold, Result, RunCommandKind,
-    SystemTime, Transaction, VerifiedExecution, attempt_record, queue, renewal, unpublished,
+    SystemTime, Transaction, VerifiedExecution, attempt_record, lease, queue, renewal, unpublished,
 };
 
 pub(in crate::storage::postgres) enum Locked {
@@ -47,8 +47,8 @@ pub(in crate::storage::postgres) async fn lock(
     Ok(Locked::Publish(hold))
 }
 
-fn identity(claim: &Claim) -> renewal::Identity<'_> {
-    renewal::Identity {
+fn identity(claim: &Claim) -> lease::Identity<'_> {
+    lease::Identity {
         kind: claim.kind(),
         run: claim.run_id().as_str(),
         attempt: claim.attempt_id().as_str(),

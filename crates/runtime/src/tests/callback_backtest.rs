@@ -1,8 +1,9 @@
 use super::{
     BacktestAttributionSelection, BacktestFinishError, BacktestRequest, CompletedCallbackBacktest,
     ExecutionBinding, FrozenReplay, Inputs, MarketInput, NextOpenPolicy, Source,
-    finite_playback::fixture, single_instrument_input_binding,
+    single_instrument_input_binding,
 };
+use crate::trading::{bar_support, memory_run as fixture};
 use crate::{OnlyAlphaRuntime, RunBinding, TradingRunError, trading::callback::FrozenFactor};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -859,7 +860,7 @@ fn only_the_required_initial_baseline_quote_retains_the_policy_code_at_finish() 
 // 受控 UTC 分钟时钟，零延迟整笔成交，每次收取 1.00 模拟费用。
 // 只改变读取边界，进入 Runtime 前依旧组装完整连续窗口。
 fn crossover_completion(batch: usize, final_close: &str) -> super::VerifiedCallbackCompletion {
-    use super::{BoundCallbackBacktest, SingleInstrumentReplay, finite_playback::bar_support};
+    use super::{BoundCallbackBacktest, SingleInstrumentReplay};
     use onlyalpha_broker::Scope;
     use onlyalpha_broker_virtual::NextOpenBroker;
     use onlyalpha_domain::{

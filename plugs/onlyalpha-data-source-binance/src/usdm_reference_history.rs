@@ -129,11 +129,11 @@ pub fn normalize_page<'a>(
     family: Family,
     instrument: &OnlyInstrumentId,
     data_version: &str,
-    cursor_ms: i64,
-    page_end_ms: i64,
+    window_ms: std::ops::Range<i64>,
     limit: usize,
     received_at_ns: i64,
 ) -> Result<ReferencePage<'a>> {
+    let (cursor_ms, page_end_ms) = (window_ms.start, window_ms.end);
     if window_end(cursor_ms, page_end_ms, limit)? != page_end_ms {
         return Err(Error::Range);
     }

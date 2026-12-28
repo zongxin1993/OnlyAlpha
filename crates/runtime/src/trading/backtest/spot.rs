@@ -1,6 +1,7 @@
 //! 冻结原生单标的目标回调和逐币现货限价政策，沿用统一交易与经济链。
 use super::{
-    Error, FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, boundary, err, hash, text,
+    Error, FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, VenueFingerprints, boundary,
+    err, hash, text,
 };
 use crate::{
     CompletedSession, EventOutcome, OnlyAlphaRuntime, RunBinding, RunConfiguration, Session,
@@ -370,10 +371,12 @@ impl OnlyAlphaRuntime {
             panel,
             kernel,
             venue_config,
-            venue_source,
             replay.inputs(),
             terminal_at,
-            &input_pin,
+            VenueFingerprints {
+                source: venue_source,
+                inputs: &input_pin,
+            },
         )?;
         let account: OnlyAccountId = boundary(text(&config["account"])?.parse())?;
         let admission: Admission<'a> = Box::new(move |intent, at, _| {

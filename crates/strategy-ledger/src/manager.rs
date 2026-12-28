@@ -314,7 +314,7 @@ impl Manager {
     fn apply_inner(&mut self, input: &Value) -> Result<Outcome, Error> {
         #[cfg(test)]
         RECOVERY_COMMAND_APPLICATIONS.with(|count| count.set(count.get() + 1));
-        if onlyalpha_json::compact_len(&input) > 65536 {
+        if onlyalpha_json::compact_len(input) > 65536 {
             return Err(err("LEDGER_COMMAND_BOUND"));
         }
         let r = row(

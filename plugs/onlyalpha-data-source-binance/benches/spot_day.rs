@@ -55,7 +55,7 @@ const START_MS: i64 = 1_796_083_200_000;
 const RULES: &str = "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8";
 const CAPTURE_NS: i64 = 1_798_166_718_887_000_000;
 const FINGERPRINT: &str = "1a0b9e917b0f71d46a9f385a8d551a9b785561c2ddb612deec2d8b7b8d4512d0";
-const COMPONENT: &str = "0a4d1c0a5b6fab6de2d0e0ffcb40f36feabe02d565304112815fee82980d729b";
+const COMPONENT: &str = "cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b";
 const PRODUCT: &str = "BINANCE_SPOT_EXPERIMENTAL_NEXT_OPEN";
 
 // 默认 2/3、0.01 BTC 始终走逐根核算表。另选 G16 时仅接受完整官方日和下列精确组合。
@@ -195,7 +195,7 @@ impl Inputs {
         )?;
         let wasm = read(
             Path::new(&env::var("ONLYALPHA_BACKTEST_MARKET_WASM")?),
-            2_281_445,
+            2_281_310,
             COMPONENT,
         )?;
         let executable = sha256_hex(&fs::read(env::current_exe()?)?);
@@ -716,7 +716,7 @@ fn verify_unfunded(
     }
     let close = |i: usize| bars[i].bar().close().value();
     let mut pending: Option<&Value> = None;
-    for (i, pair) in rows.chunks_exact(2).enumerate() {
+    for (i, pair) in rows.as_chunks::<2>().0.iter().enumerate() {
         let open = &pair[0]["body"];
         let bar = &pair[1]["body"];
         let input = &bar["raw_signal"]["input"];

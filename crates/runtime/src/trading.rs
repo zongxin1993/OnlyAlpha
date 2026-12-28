@@ -644,7 +644,7 @@ pub struct BarOutcome {
     intents: Vec<StrategyDecision>,
     facts: Vec<Value>,
     decision_block: Option<&'static str>,
-    portfolio: Option<PortfolioObservation>,
+    portfolio: Option<Box<PortfolioObservation>>,
 }
 
 impl BarOutcome {
@@ -670,7 +670,7 @@ impl BarOutcome {
     }
 
     pub fn portfolio(&self) -> Option<&PortfolioObservation> {
-        self.portfolio.as_ref()
+        self.portfolio.as_deref()
     }
 }
 
@@ -1065,7 +1065,7 @@ impl TradingEngine {
                 intents,
                 facts,
                 decision_block,
-                portfolio,
+                portfolio: portfolio.map(Box::new),
             },
             next_intent: 0,
         })
@@ -1297,6 +1297,13 @@ impl TradingEngine {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/bar.rs"]
+mod bar_support;
+#[cfg(test)]
+#[path = "../tests/support/memory_run.rs"]
+mod memory_run;
 
 #[cfg(test)]
 #[path = "tests/trading_tests.rs"]

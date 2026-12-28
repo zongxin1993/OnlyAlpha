@@ -1,5 +1,5 @@
 //! 按原顺序消费事实，不以过滤出的成交列表替代开盘、估值或终止。
-use super::{FINGERPRINT, Result, Row, amounts, array, decimal, rounded};
+use super::{FINGERPRINT, Result, Row, amounts, array, decimal, matches_ns, rounded};
 use onlyalpha_domain::numeric::OnlyDecimal;
 use onlyalpha_runtime::trading::backtest::{MarketInput, VerifiedCallbackCompletion};
 use serde_json::{Value, json};
@@ -112,7 +112,7 @@ impl<'a> Events<'a> {
         }
         if signal["side"] != side
             || signal["source_sequence"] != row.bar - 1
-            || signal["signal_time"] != row.start().to_string()
+            || !matches_ns(&signal["signal_time"], row.start())
             || open["signal"] != *signal
             || open["status"] != "FILLED"
             || open["opening"] != opening.record()
@@ -310,7 +310,7 @@ impl<'a> Events<'a> {
                 || signal["source"] != market.source()
                 || signal["signal_input"] != identity
                 || signal["source_sequence"] != row.bar
-                || signal["signal_time"] != row.end().to_string()
+                || !matches_ns(&signal["signal_time"], row.end())
                 || signal["decision_identity"] != input["decision_identity"]
                 || signal["quantity"]["precision"] != 5
             {

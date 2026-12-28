@@ -60,40 +60,6 @@ impl Shutdown {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use onlyalpha_json::json;
-
-    #[tokio::test]
-    async fn partial_frames_resume_at_the_last_byte_and_keep_the_next_request() {
-        let (mut writer, input) = tokio::net::unix::pipe::pipe().unwrap();
-        let mut commands = Commands {
-            input,
-            subject: AuthenticatedSubject::from_authenticated_identity("test").unwrap(),
-            bytes: Vec::new(),
-            scanned: 0,
-            limit: OperatorRequest::FRAME_LIMIT + 1,
-        };
-        let first = json!({"request_id":"1","op":"read_run","body":{"value":"a".repeat(8192)}});
-        let frame = onlyalpha_json::compact_bytes(&first);
-        for part in frame.chunks(1024) {
-            writer.write_all(part).await.unwrap();
-            assert!(commands.try_next().unwrap().is_pending());
-            assert_eq!(commands.scanned, commands.bytes.len());
-        }
-        writer
-            .write_all(b"\n{\"request_id\":\"2\",\"op\":\"read_run\",\"body\":{}}\n")
-            .await
-            .unwrap();
-        assert_eq!(commands.next().await.unwrap().unwrap().id, "1");
-        assert_eq!(commands.next().await.unwrap().unwrap().id, "2");
-        writer.write_all(b"{").await.unwrap();
-        drop(writer);
-        assert!(commands.next().await.is_err());
-    }
-}
-
 impl Reporter {
     fn shutdown(&self, name: &str) {
         if !self.draining.swap(true, Ordering::AcqRel) {
@@ -326,5 +292,39 @@ impl Commands {
             }
             self.bytes.extend_from_slice(&buf[..n]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onlyalpha_json::json;
+
+    #[tokio::test]
+    async fn partial_frames_resume_at_the_last_byte_and_keep_the_next_request() {
+        let (mut writer, input) = tokio::net::unix::pipe::pipe().unwrap();
+        let mut commands = Commands {
+            input,
+            subject: AuthenticatedSubject::from_authenticated_identity("test").unwrap(),
+            bytes: Vec::new(),
+            scanned: 0,
+            limit: OperatorRequest::FRAME_LIMIT + 1,
+        };
+        let first = json!({"request_id":"1","op":"read_run","body":{"value":"a".repeat(8192)}});
+        let frame = onlyalpha_json::compact_bytes(&first);
+        for part in frame.chunks(1024) {
+            writer.write_all(part).await.unwrap();
+            assert!(commands.try_next().unwrap().is_pending());
+            assert_eq!(commands.scanned, commands.bytes.len());
+        }
+        writer
+            .write_all(b"\n{\"request_id\":\"2\",\"op\":\"read_run\",\"body\":{}}\n")
+            .await
+            .unwrap();
+        assert_eq!(commands.next().await.unwrap().unwrap().id, "1");
+        assert_eq!(commands.next().await.unwrap().unwrap().id, "2");
+        writer.write_all(b"{").await.unwrap();
+        drop(writer);
+        assert!(commands.next().await.is_err());
     }
 }

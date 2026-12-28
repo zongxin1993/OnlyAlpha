@@ -101,6 +101,13 @@ fn rounded(n: i128, d: i128) -> i64 {
     i64::try_from(if adjust { q + n.signum() } else { q }).expect("固定样本定点范围")
 }
 
+// 纳秒时间按十进制字符串写入事实，不接受同值的 JSON 数字或其他拼写。
+fn matches_ns(value: &Value, expected: i64) -> bool {
+    value
+        .as_str()
+        .is_some_and(|actual| actual == expected.to_string())
+}
+
 fn decimal(label: &str, value: &Value, expected: i64, scale: u8) -> Result<()> {
     let actual = value
         .as_str()

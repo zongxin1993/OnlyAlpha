@@ -126,6 +126,10 @@ mod moving_average_convergence_divergence_reference;
 mod marketfi_reference;
 
 #[cfg(test)]
+#[path = "tests/support/talib_assets.rs"]
+mod talib_assets;
+
+#[cfg(test)]
 #[path = "tests/support/talib_case_support.rs"]
 mod talib_case_support;
 

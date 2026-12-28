@@ -1,7 +1,7 @@
 //! 从已冻结的请求构造真实 HTTPS/WSS 运输，凭证始终留在宿主。
 use crate::{
     Access, BoundCredentials,
-    component::{self, hosts},
+    component::{self, SpotBinding, hosts},
     prepared_transport::PreparedSpotOrder,
     private_http, stream,
 };
@@ -29,13 +29,12 @@ use tokio_tungstenite::{
 
 type Reply = Pin<Box<dyn Future<Output = TransportResponse>>>;
 fn record_cooldown(blocked: &RefCell<Option<Instant>>, status: u16, retry_after_ms: Option<u64>) {
-    if matches!(status, 418 | 429) {
-        if let Some(until) =
+    if matches!(status, 418 | 429)
+        && let Some(until) =
             retry_after_ms.and_then(|n| Instant::now().checked_add(Duration::from_millis(n)))
-        {
-            let mut previous = blocked.borrow_mut();
-            *previous = Some(previous.map_or(until, |old| old.max(until)));
-        }
+    {
+        let mut previous = blocked.borrow_mut();
+        *previous = Some(previous.map_or(until, |old| old.max(until)));
     }
 }
 fn denied() -> Error {
@@ -74,10 +73,12 @@ pub struct SpotTransport<C, F> {
 }
 impl<C: IoClock + 'static, F: Fn(&str) -> Result<Arc<BoundCredentials>>> SpotTransport<C, F> {
     pub fn new(
-        config: Configuration,
+        SpotBinding {
+            config,
+            access,
+            credential_version: credential,
+        }: SpotBinding<'_>,
         artifact: &str,
-        access: BrokerAccess,
-        credential: &str,
         trust: &ExplicitTlsRoots,
         clock: Arc<C>,
         resolve: F,

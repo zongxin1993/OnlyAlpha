@@ -205,8 +205,7 @@ fn open(directory: &Path, capture: &str, operation: &OperationRequest) -> FileHi
         identity(),
         operation.clone(),
         Routes::new([route(operation)]).unwrap(),
-        LIMIT,
-        8,
+        (LIMIT, 8),
     )
     .unwrap()
 }
@@ -258,8 +257,7 @@ fn claim_facts(row: &mut SourceObservation, start_ms: i64) {
         family,
         &history.instrument.id.parse().unwrap(),
         &history.data_version,
-        start_ms,
-        history.end_ms,
+        start_ms..history.end_ms,
         2,
         page.received_at_ns,
     )

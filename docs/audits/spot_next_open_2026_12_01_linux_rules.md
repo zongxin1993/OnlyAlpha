@@ -4,7 +4,7 @@
 
 ## 来源和切换
 
-2026-12-27 按当前源码重新认证执行件和验柱件，沿用 2026-12-25 冻结的 BTCUSDT 规则。新工作按本节核验并重新安装、签发和激活。六柱探针保留模拟规则和时钟。已发布的 Run 仍按各自的原件查证。
+2026-12-28 重新认证执行件和验柱件，沿用 2026-12-25 冻结的 BTCUSDT 规则。新工作按本节核验并重新安装、签发和激活。六柱探针保留模拟规则和时钟。已发布的 Run 仍按各自的原件查证。
 
 ### 官方样本
 
@@ -23,6 +23,38 @@
 历史查询另行保存[请求参数与收件时间](../../test-data/crypto-backtest/binance-2026-12-01/spot/history-pages.json)、[标的查询原文](../../test-data/crypto-backtest/binance-2026-12-01/spot/capture-lookup.json)和[两根分钟线原文](../../test-data/crypto-backtest/binance-2026-12-01/spot/capture-klines.json)。标的查询关闭权限集展示，不能替代规则快照。离线验证逐项对照日包前两行，将归档开闭时间从微秒换算到毫秒。
 
 ### 组件复现
+
+以 `e78ea74e` 为对照，沿用[上一批构建参数](#2026-12-27-组件复现)。来自 [Domain](../../crates/domain/src/market_rules.rs) 和 [Fee](../../crates/fee/src/model.rs) 的摘要计算改为直接传入规范编码字节。[现货费率校验](../../plugs/onlyalpha-market-crypto/src/spot.rs)把十进制费率与整数 1 精确比较，仍拒绝大于 1 的费率。这些 Clippy 修复改变了生成的指令及布局。使用旧身份将拒绝新组件，因此同时切换执行、历史验柱、归档回放和 Worker 探针绑定。行情原件、规则、算术、舍入和策略保持不变。
+
+macOS arm64，Rust 和 Cargo 1.99.1，目标 `wasm32-unknown-unknown`，初次复编使用的 Cargo.lock SHA-256 为 `5307166d7a2b4c36c165bc22c80f568cc3a2cdd221ac7ba189b1d09a1fc07f3d`。固定路径映射，使用独立输出目录和 wasm-tools 1.263.0。未改动主线复现了上一批执行 core 和执行组件。新源码的两份同类 core 和封装组件逐字节相同。两份组件经验证均无外部导入，分别只导出 `onlyalpha:provider/market@1.0.0` 和 `onlyalpha:provider/market-history@1.0.0`，与原 WIT 一致。
+
+主线 `3d468f4b` 将 tracing 更新到 0.1.45，当前 Cargo.lock SHA-256 为 `cdaf8c8864edf01e5ca6c36eb86050f5fe8f28d69c82421f0b3e0a453198f748`。使用新锁文件按相同参数重新构建两种 core 并封装，按下表逐件核对。组件与首次认证件逐字节相同，WIT 和经济轨迹绑定不变。当前复现请使用该锁文件以及[归档回放命令](../../plugs/onlyalpha-data-source-binance/tests/archive_replay.md)。
+
+| 对象 | 字节 | SHA-256 |
+| --- | ---: | --- |
+| 执行 core | 2,253,081 | `277dfada80af900b07e88d492e687326b489e34c50cd237e4bb70d4deb60ac8a` |
+| 执行组件 | 2,281,310 | `cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b` |
+| 验柱 core | 1,197,596 | `c2be222d7b6877858501d10c89b6ccbec32adc69956a7b31c63b14174371fd74` |
+| 验柱组件 | 1,194,451 | `f09da04f1ee19902c2cc146f48e5a9982c6477d50a9aff5ef88ef2144ee93249` |
+
+### 跨运行经济轨迹 v1
+
+按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)，从官方 ZIP 的唯一 CSV 成员独立推导分钟柱、2/3 收盘均线信号、下一开盘成交、现金与估值。以整数和有理数分别对本金和费用做半偶取整。先复现[上一批六组轨迹和两项反例](#2026-12-27-跨运行经济轨迹)，再只替换参数数组下标 18 的执行组件摘要。账户事件、轨迹长度和终态不变。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)仍为 89,878 字节，SHA-256 为 `d77c01ec365a0be3e0c37ce879e13d68cbaa847b015ec4c376fda5b2981b4f3e`。
+
+整日 262 买、261 卖，累计费用 316.77644797 USDT。期末现金 9022.17268635 USDT，持有 0.01 BTC，权益 9619.13588635 USDT，最大回撤 −0.03811135。六柱使用模拟输入。12 根使用[独立预热窗口](#完成预算诊断窗口)。
+
+| 根数 | 成交 | 轨迹字节 | 参数指纹 | economic_trace_v1_sha256 |
+| ---: | ---: | ---: | --- | --- |
+| 6 | 2 | 5130 | `f94994114429037e042e4fbcad256609c7fba9f7df66f25b8d02b5f375825402` | `864a62b1d11089971dba1f3846e48cd0b183721a20ee16146d2613c4fc2058a1` |
+| 136 | 49 | 115897 | `b8a06bae57da149f1110043c1fbd4565f1bc57f990778a4baf487dfbd4fbea8d` | `9d6d133fb532a4e95480bd29d0a91ec0369df8adcb88e21cd2d078601f9cdccf` |
+| 360 | 125 | 310101 | `1afb95deb304ffccc0d69c7ad18faa7c889d223d22391c3030e2b1251a0e62f6` | `8e45b73838d81946ea646dfa52fec2a3c5c947c4e3dbc18695558df303bc3d50` |
+| 720 | 270 | 647659 | `5d0d4f83a6b7d13f93ce0d5e88c557533935262d72766fc54071e02061e84be7` | `9cd7c58e4eebd02ba268a0bfced547074eeced446d1a4504912a75ee52a83f77` |
+| 1440 | 523 | 1276390 | `c7b8a343f20ecb0146e12a60d6b5cbc18b5add812194852536086a9c08fcbc0f` | `7ad8eede5aa73fcd7b14064558a3be8f10ed335e85ad9fe9eba053ccc5434478` |
+| 12 | 3 | 9931 | `23a91a4e7fea849624135fe2aa0696272d4d63d08b8f6daa5661ee0fa250cd6f` | `44e46f8a83e3dd567448fbc7e0194c0664903983bebf9847de728714f61d4c64` |
+
+两项反例各自从未改动的整日轨迹开始。仅将第 262 笔成交费用末位加一得到 `c85a55208b9b32b6279fa93371c5e801a17fe995cf6ff980087ecd77a3cb9d94`。仅将账户点 1006 的估值权益末位加一得到 `4f9f6963a874f0227b0d44f211d8923ccbfd2f0fd6a347c2cd6370b7e7c06336`。本次核算不证明实库签发、激活、发布或恢复。
+
+### 2026-12-27 组件复现
 
 [依赖修复 #173](https://github.com/zongxin1993/OnlyAlpha/issues/173) 将 serde、serde_core、serde_derive 更新至 1.0.230，将 pin-project-lite 更新至 0.2.19。以合并提交 `a2fe5698` 的市场、JSON 和 WASM 源码及本次依赖为准。执行组件身份参与参数指纹。使用相同原始分钟线和模拟探针，先独立还原[上一批认证](https://github.com/zongxin1993/OnlyAlpha/blob/aee9d24936c672de19762820de71f97ad99f664d/docs/audits/spot_next_open_2026_12_01_linux_rules.md#组件复现)的六组轨迹和两项单点反例，随后仅切换参数中的执行组件摘要。现货规则及经济数值不变。
 
@@ -48,7 +80,7 @@ wasm-tools validate target/spot/spot-history.wasm
 | 验柱 core | 1,197,600 | `91ef3982071f2732d5b159a97211969f231e6bd79834c7f3a99f5d52a4ec7c7f` |
 | 验柱组件 | 1,194,455 | `e598710b7a0d557fe742013d0a07bb136bb333caa047636f6f092fc5f873782c` |
 
-### 跨运行经济轨迹 v1
+### 2026-12-27 跨运行经济轨迹
 
 按[逐事件编码](spot_next_open_2026_12_01_recertification.md#逐事件编码)独立重建整数分信号、下一根开盘成交、半偶取整的本金与费用、账户变动及回撤。同日 262 买、261 卖，累计费用 316.77644797 USDT。期末现金 9022.17268635 USDT，持有 0.01 BTC，权益 9619.13588635 USDT，最大回撤 −0.03811135。[逐分钟参考表](../../test-data/crypto-backtest/spot-next-open-2026-12-01-v1.csv)逐字节一致。
 

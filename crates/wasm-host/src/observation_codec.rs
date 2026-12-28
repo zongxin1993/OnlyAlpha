@@ -119,7 +119,7 @@ impl SavedHttp {
 #[derive(Serialize, Deserialize)]
 enum RawMeta {
     Http {
-        request: SavedHttp,
+        request: Box<SavedHttp>,
         status: u16,
         at: i64,
         retry: Option<u64>,
@@ -139,7 +139,7 @@ impl SourceObservation {
         let (transport, raw) = match (&self.request, &self.raw) {
             (TransportRequest::Http(req), SourceRaw::Http(r)) => (
                 RawMeta::Http {
-                    request: req.into(),
+                    request: Box::new(req.into()),
                     status: r.status,
                     at: r.received_at_ns,
                     retry: r.retry_after_ms,
@@ -270,7 +270,7 @@ pub struct BrokerObservationReader {
 
 #[derive(Serialize, Deserialize)]
 enum BrokerBody {
-    Http(SavedHttp, u16, i64, Option<u64>),
+    Http(Box<SavedHttp>, u16, i64, Option<u64>),
     Frame(ActiveSubscription, FrameKind, i64),
     Subscribe(String, String, FrameKind, i64),
 }
@@ -284,7 +284,7 @@ impl BrokerObservation {
         let (body, raw) = match &self.body {
             BrokerObservationBody::Http { request, response } => (
                 BrokerBody::Http(
-                    request.into(),
+                    Box::new(request.as_ref().into()),
                     response.status,
                     response.received_at_ns,
                     response.retry_after_ms,
@@ -391,7 +391,7 @@ impl BrokerObservationReader {
                     return Err(corrupt());
                 }
                 BrokerObservationBody::Http {
-                    request: request.restore(&self.routes, purpose, max_bytes)?,
+                    request: Box::new(request.restore(&self.routes, purpose, max_bytes)?),
                     response: Response {
                         status,
                         received_at_ns: at,

@@ -1,7 +1,7 @@
 use super::memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
 use super::{
     BacktestFinishError, FrozenReplay, Inputs, MemoryBacktestVenue, NextOpenModel, NextOpenPolicy,
-    err, finite::PlaybackSelection,
+    VenueFingerprints, err, finite::PlaybackSelection,
 };
 use crate::trading::{
     execution::{VirtualExecution, VirtualVenue},
@@ -253,10 +253,12 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
             panel,
             &venue.artifact,
             &venue.settings,
-            &venue.source,
             inputs,
             end,
-            &source,
+            VenueFingerprints {
+                source: &venue.source,
+                inputs: &source,
+            },
         )?;
         let next_open = spec.configuration.record()["schema_version"] == 5;
         let session = if next_open {

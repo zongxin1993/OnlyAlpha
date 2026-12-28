@@ -52,7 +52,7 @@ impl InferencePlan {
         validate_decimal(&self.alpha)?;
         if self.minimum_observations < 2
             || self.alpha <= Decimal::zero()
-            || self.alpha >= Decimal::from(1u8)
+            || self.alpha >= 1u8
             || !valid_name(&self.dependence_assumption)
             || matches!(
                 self.method,
@@ -68,7 +68,7 @@ impl InferencePlan {
     }
 
     fn allow_percentile_interval(&self, replicates: usize) -> bool {
-        &self.alpha * decimal_count(replicates) >= Decimal::from(40u8)
+        &self.alpha * decimal_count(replicates) >= 40u8
     }
 
     /// 单个假设最坏计算量。上层可跨假设分配同一预算。
@@ -881,7 +881,7 @@ pub fn deflated_sharpe_ratio(input: &DsrInput<'_>) -> Result<DsrResult, Error> {
         result.status = DsrStatus::EffectiveTrialsUnavailable;
         return Ok(result);
     };
-    if effective_trials.count < Decimal::from(2u8) {
+    if effective_trials.count < 2u8 {
         result.status = DsrStatus::InsufficientIndependentTrials;
         return Ok(result);
     }

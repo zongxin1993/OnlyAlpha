@@ -132,7 +132,7 @@ pub(super) fn check_input_prefix() {
         );
         assert_eq!(
             history.original_bars_through(&first_at).unwrap(),
-            [first.clone()]
+            std::slice::from_ref(&first)
         );
 
         let (before_revision, fills) = run(

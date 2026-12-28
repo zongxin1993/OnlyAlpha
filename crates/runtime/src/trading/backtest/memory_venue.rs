@@ -21,6 +21,12 @@ use onlyalpha_domain::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// 装配内存场所时分别核对模拟券商来源和冻结行情输入。
+pub struct VenueFingerprints<'a> {
+    pub source: &'a str,
+    pub inputs: &'a str,
+}
+
 pub struct MemoryBacktestVenue<'a> {
     scope: Scope,
     actor: MemoryVirtualActor,
@@ -54,17 +60,16 @@ impl<'a> MemoryBacktestVenue<'a> {
         panel: &ResearchPanel,
         artifact: &str,
         venue_config: &Value,
-        expected_source: &str,
         inputs: &'a Inputs,
         terminal_at: i64,
-        expected_inputs: &str,
+        expected: VenueFingerprints<'_>,
     ) -> Result<Self, Error> {
         let config = configuration.record();
         if config["runtime_kind"] != "BACKTEST" {
             return Err(err("VENUE_SCOPE"));
         }
         if !inputs.matches_snapshot(panel.snapshot())
-            || Self::input_fingerprint(panel, inputs, terminal_at) != expected_inputs
+            || Self::input_fingerprint(panel, inputs, terminal_at) != expected.inputs
         {
             return Err(err("VENUE_INPUT_BINDING"));
         }
@@ -88,10 +93,10 @@ impl<'a> MemoryBacktestVenue<'a> {
                     ("close", bar.close().value()),
                     ("volume", bar.volume().value()),
                 ] {
-                    if let Some(value) = fields.get(field).and_then(|column| column[row].as_ref()) {
-                        if &boundary(value.to_string().parse::<OnlyDecimal>())? != raw {
-                            return Err(err("VENUE_BAR_VALUE"));
-                        }
+                    if let Some(value) = fields.get(field).and_then(|column| column[row].as_ref())
+                        && &boundary(value.to_string().parse::<OnlyDecimal>())? != raw
+                    {
+                        return Err(err("VENUE_BAR_VALUE"));
                     }
                 }
             }
@@ -102,7 +107,7 @@ impl<'a> MemoryBacktestVenue<'a> {
         {
             return Err(err("VENUE_TERMINAL_TIME"));
         }
-        let (scope, actor) = open_actor(config, artifact, venue_config, expected_source)?;
+        let (scope, actor) = open_actor(config, artifact, venue_config, expected.source)?;
         Ok(Self {
             scope,
             actor,
@@ -111,7 +116,7 @@ impl<'a> MemoryBacktestVenue<'a> {
             configuration: configuration.fingerprint().into(),
             snapshot: panel.snapshot().into(),
             panel_content: panel.content_digest().into(),
-            input_fingerprint: expected_inputs.into(),
+            input_fingerprint: expected.inputs.into(),
             terminal_at,
             closed: false,
             cash_spot: config["schema_version"] == 4,

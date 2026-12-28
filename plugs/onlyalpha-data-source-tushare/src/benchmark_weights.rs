@@ -268,7 +268,7 @@ impl<'a> BenchmarkWeightReader<'a> {
                 cutoff: self.window.cutoff().clone(),
                 context: self.window.context().clone(),
             },
-            facts: SourceFacts::Benchmark(BenchmarkSnapshot {
+            facts: SourceFacts::Benchmark(Box::new(BenchmarkSnapshot {
                 benchmark_id: "CSI:000300".into(),
                 version: receipt.edition,
                 total_value: "100".parse().expect("valid percentage denominator"),
@@ -278,7 +278,7 @@ impl<'a> BenchmarkWeightReader<'a> {
                 timing,
                 coverage_ref: Some(coverage_ref),
                 reference_returns: Vec::new(),
-            }),
+            })),
         }))
     }
 }

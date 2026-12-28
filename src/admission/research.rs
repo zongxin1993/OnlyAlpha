@@ -74,7 +74,7 @@ pub(crate) fn study_for(input: &Value) -> Result<Study> {
         return Err(Error::Invalid);
     }
     let mut seed = [0; 32];
-    for (byte, pair) in seed.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in seed.iter_mut().zip(encoded.as_bytes().as_chunks::<2>().0) {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| Error::Invalid)?, 16)
             .map_err(|_| Error::Invalid)?;
     }
@@ -491,8 +491,7 @@ impl AdmissionService {
             &ready,
             &exact,
             expr,
-            &rebuilt,
-            window,
+            (&rebuilt, window),
             &observed["binding"],
             &study_for(&request.input)?,
         )? != *frozen
@@ -543,8 +542,7 @@ fn prepared(
     ready: &ReadyFactorBinding,
     authoring: &AuthoringGeneration,
     expression: &FactorExpr,
-    dataset: &MaterializedDataset,
-    window: DatasetWindow,
+    (dataset, window): (&MaterializedDataset, DatasetWindow),
     work_binding: &Value,
     study: &Study,
 ) -> Result<Value> {

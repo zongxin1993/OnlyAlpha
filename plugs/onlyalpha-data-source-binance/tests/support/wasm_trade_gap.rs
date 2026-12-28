@@ -158,8 +158,7 @@ async fn an_ahead_trade_is_confirmed_only_after_all_missing_original_trades() {
                 identity.clone(),
                 op.clone(),
                 routes(),
-                1048576,
-                if case == Case::WriteFailure { 2 } else { 32 },
+                (1048576, if case == Case::WriteFailure { 2 } else { 32 }),
             )
         };
         let mut store = open().unwrap();
@@ -252,8 +251,7 @@ async fn an_ahead_trade_is_confirmed_only_after_all_missing_original_trades() {
                     identity.clone(),
                     operation.clone(),
                     routes(),
-                    1048576,
-                    16,
+                    (1048576, 16),
                 )
                 .unwrap();
                 let mut finite = session

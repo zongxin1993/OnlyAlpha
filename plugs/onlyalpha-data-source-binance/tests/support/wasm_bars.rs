@@ -415,8 +415,7 @@ async fn spot_bars_recover_from_the_checkpoint_and_only_publish_bound_frames() {
                     id.clone(),
                     op.clone(),
                     routes(),
-                    1048576,
-                    32,
+                    (1048576, 32),
                 )
                 .unwrap(),
             ),
@@ -452,46 +451,49 @@ async fn spot_bars_recover_from_the_checkpoint_and_only_publish_bound_frames() {
         id,
         request.clone(),
         routes(),
-        1048576,
-        32,
+        (1048576, 32),
     )
     .unwrap();
     let mut op = session
         .start(request, &mut transport, &clock, Some(&mut store))
         .unwrap();
     assert!(matches!(
-        op.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Recovering)
+        op.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Recovering)
     ));
-    let SourceOutput::Bar(StreamEvent::Closed(first)) = op.next().await.unwrap() else {
+    let SourceOutput::Bar(event) = op.next().await.unwrap() else {
+        panic!("缺少首根 K 线事件")
+    };
+    let StreamEvent::Closed(first) = *event else {
         panic!()
     };
     assert_eq!(first.bar.close.0, "11");
     assert!(matches!(
-        op.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Ready)
+        op.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Ready)
     ));
-    let SourceOutput::Bar(StreamEvent::Closed(next)) = op.next().await.unwrap() else {
+    let next_output = op.next().await.unwrap();
+    let Some(StreamEvent::Closed(next)) = next_output.bar_event() else {
         panic!()
     };
     assert_eq!(next.bar.start, "1970-01-01T00:03:00Z");
     assert!(next.timing.unwrap().ingest_ns > 0);
     assert!(
-        matches!(op.next().await.unwrap(),SourceOutput::Bar(StreamEvent::Closed(d)) if d.bar.start=="1970-01-01T00:04:00Z")
+        matches!(op.next().await.unwrap().bar_event(), Some(StreamEvent::Closed(d)) if d.bar.start=="1970-01-01T00:04:00Z")
     );
     clock
         .1
         .store(360_000_000_000, std::sync::atomic::Ordering::SeqCst);
     assert!(matches!(
-        op.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Recovering)
+        op.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Recovering)
     ));
     assert!(
-        matches!(op.next().await.unwrap(),SourceOutput::Bar(StreamEvent::Closed(d)) if d.bar.start=="1970-01-01T00:05:00Z")
+        matches!(op.next().await.unwrap().bar_event(), Some(StreamEvent::Closed(d)) if d.bar.start=="1970-01-01T00:05:00Z")
     );
     assert!(matches!(
-        op.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Ready)
+        op.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Ready)
     ));
     assert!(op.next().await.is_err());
     drop(op);
@@ -505,34 +507,34 @@ async fn spot_bars_recover_from_the_checkpoint_and_only_publish_bound_frames() {
         )
         .unwrap();
     assert!(matches!(
-        temporary.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Recovering)
+        temporary.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Recovering)
     ));
     assert!(
-        matches!(temporary.next().await.unwrap(),SourceOutput::Bar(StreamEvent::Closed(b)) if b.bar==next.bar)
+        matches!(temporary.next().await.unwrap().bar_event(), Some(StreamEvent::Closed(b)) if b.bar==next.bar)
     );
     assert!(matches!(
-        temporary.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Ready)
+        temporary.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Ready)
     ));
     assert!(
-        matches!(temporary.next().await.unwrap(),SourceOutput::Bar(StreamEvent::Preview(b)) if !b.bar.closed&&b.bar.start=="1970-01-01T00:04:00Z")
+        matches!(temporary.next().await.unwrap().bar_event(), Some(StreamEvent::Preview(b)) if !b.bar.closed&&b.bar.start=="1970-01-01T00:04:00Z")
     );
     assert!(matches!(
-        temporary.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Recovering)
+        temporary.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Recovering)
     ));
     for start in ["1970-01-01T00:04:00Z", "1970-01-01T00:05:00Z"] {
         assert!(
-            matches!(temporary.next().await.unwrap(),SourceOutput::Bar(StreamEvent::Closed(b)) if b.bar.start==start)
+            matches!(temporary.next().await.unwrap().bar_event(), Some(StreamEvent::Closed(b)) if b.bar.start==start)
         );
     }
     assert!(matches!(
-        temporary.next().await.unwrap(),
-        SourceOutput::Bar(StreamEvent::Ready)
+        temporary.next().await.unwrap().bar_event(),
+        Some(StreamEvent::Ready)
     ));
     assert!(
-        matches!(temporary.next().await.unwrap(),SourceOutput::Bar(StreamEvent::Preview(b)) if b.bar.start=="1970-01-01T00:06:00Z")
+        matches!(temporary.next().await.unwrap().bar_event(), Some(StreamEvent::Preview(b)) if b.bar.start=="1970-01-01T00:06:00Z")
     );
     drop(temporary);
     peer.join().unwrap();

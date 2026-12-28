@@ -7,7 +7,7 @@ use super::{
     completion::VenueEvidence,
     err, fields, hash,
     memory_venue::open_actor,
-    next_open::{NextOpenModel, context},
+    next_open::{FillOperation, NextOpenModel, context},
     sha, text,
     trading::{BarOperation, bar_request},
 };
@@ -26,7 +26,7 @@ use onlyalpha_domain::{
     numeric::{only_divide, only_quantize, only_subtract},
     value::{OnlyPrice, OnlyQuantity},
 };
-use onlyalpha_execution::{CashFillObservation, WorkingState, WorkingStep};
+use onlyalpha_execution::{CashFillObservation, ReplayCheck, WorkingState, WorkingStep};
 use serde_json::{Value, json};
 
 pub(super) enum PlaybackSelection<'a> {
@@ -47,8 +47,8 @@ impl PlaybackSelection<'_> {
 
 pub(super) enum VerifiedPlayback {
     Plain,
-    Attribution(VerifiedBacktestAttribution),
-    PositionCycles(VerifiedBacktestPositionCycles),
+    Attribution(Box<VerifiedBacktestAttribution>),
+    PositionCycles(Box<VerifiedBacktestPositionCycles>),
 }
 
 #[derive(Default)]
@@ -103,7 +103,8 @@ pub(super) fn verify_playback(
         .as_i64()
         .filter(|ns| *ns >= 0)
         .ok_or_else(|| err("FINITE_INITIAL_TIME"))?;
-    if frozen["initial_ns"] != initial.to_string() || frozen["cluster"] != cluster.as_str() {
+    let initial_text = initial.to_string();
+    if frozen["initial_ns"] != initial_text.as_str() || frozen["cluster"] != cluster.as_str() {
         return Err(err("FINITE_RUN_BINDING"));
     }
     selection.validate_binding(execution_binding)?;
@@ -275,9 +276,11 @@ pub(super) fn verify_playback(
             run.record(),
             initial,
             final_ns,
-            economic_result,
-            equity_points,
-            checkpoint,
+            ReplayCheck {
+                result: economic_result,
+                points: equity_points,
+                checkpoint,
+            },
         )?
     };
     if !consistent {
@@ -294,6 +297,7 @@ pub(super) fn verify_playback(
             economic_result,
             facts,
         )
+        .map(Box::new)
         .map(VerifiedPlayback::Attribution);
     }
     if let Some((fills, closes)) = selected_cycles {
@@ -306,6 +310,7 @@ pub(super) fn verify_playback(
             fills,
             closes,
         )
+        .map(Box::new)
         .map(VerifiedPlayback::PositionCycles);
     }
     Ok(VerifiedPlayback::Plain)
@@ -699,15 +704,15 @@ fn verify_opening(
             fill_context["trade"] = raw_fill["trade_id"]["value"].clone();
             let evidence = policy.fill(&snapshot, &price, &quantity, &fill_context)?;
             let n = transcript.working.sequence() + 1;
-            let fill_payload = model.fill_payload(
-                opening,
-                &price,
-                &fill_context,
-                &admit["payload"],
-                &evidence,
-                n,
-                raw_fill,
-            )?;
+            let fill_payload = model.fill_payload(FillOperation {
+                input: opening,
+                price: &price,
+                context: &fill_context,
+                admitted: &admit["payload"],
+                evidence: &evidence,
+                sequence: n,
+                fill: raw_fill,
+            })?;
             let mut fill = model.request(n, &identity, &ctx, "FILL", fill_payload);
             fill["broker_record"] = traded;
             let applied = transcript.consume_execution(&fill)?;

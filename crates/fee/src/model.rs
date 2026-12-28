@@ -14,7 +14,7 @@ pub(crate) fn err(s: &str) -> Error {
     Error(s.into())
 }
 pub fn digest(v: &Value) -> String {
-    Sha256::digest(&onlyalpha_json::compact_bytes(v))
+    Sha256::digest(onlyalpha_json::compact_bytes(v))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

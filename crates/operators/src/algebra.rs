@@ -939,7 +939,7 @@ impl Stream {
         validate_input(count)?;
         let step_count = steps.to_u64().ok_or(Error::InvalidInputs)?;
         let window_len = values.len() as u64;
-        if *steps != Decimal::from(step_count) || *count != Decimal::from(window_len) {
+        if *steps != step_count || *count != window_len {
             return Err(Error::InvalidInputs);
         }
         if self.kernel.uses_extrema_window()

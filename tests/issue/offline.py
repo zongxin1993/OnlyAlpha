@@ -189,7 +189,7 @@ def run_archive_replay():
     if not os.environ.get(WASM_DIR):
         raise ValueError(f"缺少 {WASM_DIR}")
     core = Path(os.environ[WASM_DIR]).resolve(strict=True) / "onlyalpha_market_crypto_component.wasm"
-    core_identity = archive_identity(core, "acce054b1bb24e22a706a32d096570f341a4e8b0e4de0382239320660be5c18c")
+    core_identity = archive_identity(core, "277dfada80af900b07e88d492e687326b489e34c50cd237e4bb70d4deb60ac8a")
     env = clean_environment()
     name, key = "onlyalpha-data-source-binance", "archive-replay"
     metadata = json.loads(subprocess.check_output(

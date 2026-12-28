@@ -24,14 +24,20 @@ impl AdmissionService {
         let generation = request.generation()?;
         let namespace = self.settings.semantic_store();
         crate::runtime_generation::diagnostic::request(
-            namespace, subject.id(), RunCommandKind::Research, request.preparation_id().as_str(), command,
+            namespace,
+            subject.id(),
+            RunCommandKind::Research,
+            request.preparation_id().as_str(),
+            command,
         )?;
         let work = CommandId::parse(&research_run_id(command))?;
         let runtime = RuntimeGenerations::open(&semantic_root()?, namespace)?;
         self.with_writer(async |session| {
             let cancellation: Value = session
                 .durable(async |authority| {
-                    authority.lock_commands([command, request.preparation_id()]).await?;
+                    authority
+                        .lock_commands([command, request.preparation_id()])
+                        .await?;
                     crate::storage::attempt::check_scope(authority, generation).await?;
                     let tx = authority.sql();
                     let original = read_preparation_record(
@@ -60,7 +66,12 @@ impl AdmissionService {
                     if original.outputs.is_null() {
                         return Err(Error::MissingEvidence);
                     }
-                    let retained = runtime.observe_work(RunCommandKind::Research, subject, &work, generation)?;
+                    let retained = runtime.observe_work(
+                        RunCommandKind::Research,
+                        subject,
+                        &work,
+                        generation,
+                    )?;
                     if retained["binding"] != original.outputs["runtime_work_binding"]
                         || retained["binding"]["actor"] != subject.id()
                     {

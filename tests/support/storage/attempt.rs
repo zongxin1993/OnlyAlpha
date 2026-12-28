@@ -44,7 +44,6 @@ fn admitted(kind: &str, receipt: &Value) {
 
 include!("../../issue/test_attempt_queue_boundary.rs");
 
-use super::lease;
 #[path = "../../../src/storage/postgres/session/limits.rs"]
 mod limits;
 mod mixed;
@@ -1379,7 +1378,10 @@ pub(super) async fn relay(
                 if next_renewal
                     && tag == b'P'
                     && data.split(|b| *b == 0).nth(1)
-                        == Some(lease::attempt_lock_sql(RunCommandKind::Research, true).as_bytes())
+                        == Some(
+                            super::renewal::attempt_lock_sql(RunCommandKind::Research, true)
+                                .as_bytes(),
+                        )
                 {
                     next_renewal = false;
                     renewal_lock.store(true, Ordering::Release);

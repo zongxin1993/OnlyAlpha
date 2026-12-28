@@ -287,15 +287,23 @@ impl ResearchDiagnostics {
     }
 }
 
+pub(super) struct ResearchBindings<'a> {
+    pub factors: &'a [SeriesBinding],
+    pub targets: &'a [SeriesBinding],
+    pub pairs: &'a [FactorPairComparison],
+}
+
 pub(super) fn evaluate_research(
     input: EvaluationInput<'_>,
     plan: &StatisticsPlan,
     selection: Option<&[Vec<bool>]>,
     selection_digest: Option<&str>,
     evidence: ResearchEvaluationEvidence<'_>,
-    factors: &[SeriesBinding],
-    targets: &[SeriesBinding],
-    pairs: &[FactorPairComparison],
+    ResearchBindings {
+        factors,
+        targets,
+        pairs,
+    }: ResearchBindings<'_>,
 ) -> Result<ResearchDiagnostics, Error> {
     let options = plan.research_options();
     let axis = input.axis;

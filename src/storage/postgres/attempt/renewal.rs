@@ -1,8 +1,12 @@
 //! 续租前的原行锁与资格判断。只读出锁后的数据库时刻和资格，不能签发或延长执行权。
 
-use super::{RunCommandKind, tables};
+use super::{
+    RunCommandKind,
+    lease::{CLOCK, Identity},
+    tables,
+};
 use std::time::SystemTime;
-use tokio_postgres::{Error, Row, Transaction, types::ToSql};
+use tokio_postgres::{Error, Row, Transaction};
 
 pub(super) fn attempt_lock_sql(kind: RunCommandKind, wait: bool) -> String {
     let suffix = if wait {
@@ -64,21 +68,7 @@ pub(super) async fn lock(
     Ok(Some((row, attempts)))
 }
 
-pub(super) const CLOCK: &str = "WITH t AS MATERIALIZED (SELECT clock_timestamp() AS at)";
-// 两条路径均使用锁后取到的数据库时刻。截止点属于过期一侧。
-pub(super) const LIVE_LEASE: &str = "a.last_heartbeat_at<=t.at AND a.lease_expires_at>t.at";
 pub(super) const EXPIRED_LEASE: &str = "a.lease_expires_at<=t.at";
-
-pub(super) struct Identity<'a> {
-    pub(super) kind: RunCommandKind,
-    pub(super) run: &'a str,
-    pub(super) attempt: &'a str,
-    pub(super) worker: &'a str,
-    pub(super) number: i32,
-    pub(super) revision: i64,
-    pub(super) state: &'a str,
-    pub(super) fence: i64,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Eligibility {
@@ -87,41 +77,6 @@ pub(super) enum Eligibility {
 }
 
 impl Identity<'_> {
-    pub(super) fn args(&self) -> [&(dyn ToSql + Sync); 7] {
-        [
-            &self.run,
-            &self.attempt,
-            &self.worker,
-            &self.number,
-            &self.revision,
-            &self.state,
-            &self.fence,
-        ]
-    }
-
-    pub(super) fn ownership(&self) -> String {
-        let (table, _) = tables(self.kind);
-        let fence = match self.kind {
-            RunCommandKind::Research => "a.attempt_number::bigint",
-            RunCommandKind::Backtest => "a.fencing_token",
-        };
-        format!(
-            "a.run_id=$1::text::uuid AND a.attempt_id=$2::text::uuid
-            AND a.worker_instance_id=$3::text::uuid AND a.attempt_number=$4 AND a.state='ACTIVE'
-            AND {fence}=$7 AND {LIVE_LEASE}
-            AND EXISTS (SELECT FROM public.{table} r WHERE r.run_id=a.run_id AND r.revision=$5 AND r.state=$6)"
-        )
-    }
-
-    pub(super) fn finish_sql(&self) -> String {
-        let (table, _) = tables(self.kind);
-        let ownership = self.ownership();
-        format!(
-            "{CLOCK} UPDATE public.{table}_attempt a SET state='SUCCEEDED',finished_at=t.at
-            FROM t WHERE {ownership} RETURNING a.finished_at"
-        )
-    }
-
     // 单独取时，避免把锁前求值的时间传入锁后的判断。实际 UPDATE 还会重新取时。
     pub(super) async fn eligibility(
         &self,

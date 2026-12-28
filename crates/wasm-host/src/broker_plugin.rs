@@ -454,7 +454,7 @@ pub struct BrokerObservation {
 #[derive(Clone)]
 pub enum BrokerObservationBody {
     Http {
-        request: HttpRequest,
+        request: Box<HttpRequest>,
         response: Response,
     },
     Frame {
@@ -794,8 +794,7 @@ impl<J: Journal, S: BrokerObservationStore, A: BrokerAuthority> WriteOperation<'
             &installation.queue,
             self.definition.lease.clone(),
             purpose,
-            installation.io_budget,
-            pending.deadline,
+            (installation.io_budget, pending.deadline),
         )?;
         let mut next = wit::StepInput::Next;
         let mut fresh = Some(pending.fresh);
@@ -1141,7 +1140,10 @@ fn record_observation(
         journal,
         original,
         id,
-        BrokerObservationBody::Http { request, response },
+        BrokerObservationBody::Http {
+            request: Box::new(request),
+            response,
+        },
     )
 }
 

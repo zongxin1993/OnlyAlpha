@@ -539,8 +539,7 @@ async fn confirmed_pages(
             identity.clone(),
             scope.clone(),
             routes.clone(),
-            1048576,
-            16,
+            (1048576, 16),
         )?;
         match &binding {
             Some(binding) => recorder.with_usdm_reference_history(binding.clone()),
