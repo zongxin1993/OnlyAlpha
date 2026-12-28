@@ -98,6 +98,10 @@ MCP 默认使用实际回环监听器和 rmcp 客户端。用原始 POST 验证�
 
 [安全工作流](../.github/workflows/security.yml)独立于业务回归的文档分流。面向 `master` 的 PR、推送到 `master`、每周定时任务和手动运行均执行 CodeQL 与 zizmor。CodeQL 分别分析 Rust、Python、GitHub Actions 和 C/C++（含测试辅助代码）。zizmor 按[仓库规则](../zizmor.yml)检查工作流，无法解析已收集的输入时作业失败。两者均向 GitHub Code scanning 提交结果。按提交号、工具和语言核对分析记录，缺少结果时不能将零告警视为已覆盖。
 
+核对 zizmor 时，按检查来源区分 GitHub Actions 的扫描作业和 GitHub Advanced Security 的同名结果检查。当前 [Action 的高级安全模式](https://github.com/zizmorcore/zizmor-action/blob/v0.9.2/README.md#usage-with-github-advanced-security-recommended)会上传扫描结果，发现告警时作业仍可能成功。核对 `master` 的[代码扫描合并保护](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/set-merge-protection)时，分别检查生效分支、工具名、普通告警和安全告警的阈值，以及旁路权限。
+
+`master` 的[独立规则集](https://github.com/zongxin1993/OnlyAlpha/rules/30695778)要求工具 `zizmor` 提交结果。普通告警和安全告警的阈值均为 `all`，不设旁路。保留原有必需作业。验收时记录 PR 最新提交及其基线。结果齐全且没有新增告警时，确认该规则允许合并。必需结果缺失、仍在分析或新增告警命中阈值时，确认由该规则阻止合并。其他作业失败不能证明此规则生效。仅回读配置或只有历史成功样本时，注明未验证的场景。
+
 Dependency Review 只在 PR 上检查依赖差异，覆盖运行时、开发和未分类依赖。新增依赖命中检查的阻断条件时作业失败，依赖图不可用或权限不足时不能计为通过。主线推送、定时和手动运行没有 PR 差异，该作业按设计跳过。
 
 GitHub 的依赖图和 Dependabot 告警需要在仓库设置中启用。[定期版本更新](../.github/dependabot.yml)每周检查 Cargo 工作区和 GitHub Actions，常规更新分别最多保留两个和一个待处理 PR。为降低刚发布版本带来的风险，常规更新只考虑发布已满 7 天的版本。安全更新不受该冷却期限制。审查更新时保留 Actions 的完整提交 SHA，按[依赖门禁](rust-kernel-development.md#安全补丁与依赖门禁)核对清单、锁文件、许可和受影响工件。报告安全问题请参阅[安全策略](../SECURITY.md)。
