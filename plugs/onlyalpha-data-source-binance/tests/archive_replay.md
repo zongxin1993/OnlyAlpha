@@ -32,7 +32,7 @@ build_dir="$(mktemp -d "${TMPDIR:-/tmp}/onlyalpha-replay.XXXXXXXX")"
 (
   set -eu
   cd -P .
-  echo '5307166d7a2b4c36c165bc22c80f568cc3a2cdd221ac7ba189b1d09a1fc07f3d  Cargo.lock' | shasum -a 256 -c -
+  echo 'cdaf8c8864edf01e5ca6c36eb86050f5fe8f28d69c82421f0b3e0a453198f748  Cargo.lock' | shasum -a 256 -c -
   export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=$PWD=/source"
   cargo build --target-dir "${build_dir:?}/execution" --release --locked --offline \
     --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component

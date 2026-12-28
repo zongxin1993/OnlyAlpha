@@ -1,9 +1,10 @@
 //! 原租约的两个边界。跨期只调用生产取锁和资格读取，超时实际阻塞原 Worker。
 
-use super::{Fault, NoTls, Queue, RunCommandKind, WAIT, isolated_config, lease, limits};
+use super::{Fault, NoTls, Queue, RunCommandKind, WAIT, isolated_config, limits};
 use crate::{
     Stage,
     control::{FrozenChild, Worker},
+    lease, renewal,
 };
 use onlyalpha_json::{Value, encode_record, json};
 use rustix::process::Signal;
@@ -88,8 +89,8 @@ impl Original {
     }
 
     // 只借用原行的身份。此目标不持有 Claim、VerifiedExecution 或可写续租入口。
-    async fn qualify(&self, tx: &Transaction<'_>) -> (SystemTime, lease::Eligibility) {
-        let (row, attempts) = lease::lock(tx, KIND, &self.run, true)
+    async fn qualify(&self, tx: &Transaction<'_>) -> (SystemTime, renewal::Eligibility) {
+        let (row, attempts) = renewal::lock(tx, KIND, &self.run, true)
             .await
             .unwrap()
             .unwrap();
@@ -136,7 +137,7 @@ impl Original {
 
     // 用第三个会话关联实际 SQL、等待者、唯一持锁者和数据库时间。
     async fn blocked(&self, observer: &Client, writer: i32, holder: i32) -> SystemTime {
-        let sql = lease::attempt_lock_sql(KIND, true);
+        let sql = renewal::attempt_lock_sql(KIND, true);
         timeout(LOCK_LIMIT, async {
             loop {
                 if let Some(row) = observer.query_opt(
@@ -190,7 +191,8 @@ pub(super) async fn revoked(queue: &Queue, writer: i32) {
 
 // 只读核对原资格 SQL。两端都必须仍有效，防止把自然到期误判成身份不符。
 async fn check_ownership(control: &Transaction<'_>, owner: lease::Identity<'_>) {
-    use lease::{Eligibility, Identity};
+    use lease::Identity;
+    use renewal::Eligibility;
     assert_eq!(
         owner.eligibility(control).await.unwrap().1,
         Eligibility::Active
@@ -246,7 +248,7 @@ async fn check_ownership(control: &Transaction<'_>, owner: lease::Identity<'_>) 
                AND a.worker_instance_id=$3::text::uuid AND a.state='ACTIVE'
              ORDER BY t.delta",
                 live = lease::LIVE_LEASE,
-                expired = lease::EXPIRED_LEASE,
+                expired = renewal::EXPIRED_LEASE,
                 ownership = owner.ownership(),
             ),
             &owner.args(),
@@ -286,7 +288,7 @@ pub(super) async fn spot_ownership(queue: &mut Queue, event: &Value) {
     assert_eq!(owner.number, 1);
     let control = queue.client.transaction().await.unwrap();
     limits::apply(&control).await.unwrap();
-    let (run, attempts) = lease::lock(&control, owner.kind, owner.run, false)
+    let (run, attempts) = renewal::lock(&control, owner.kind, owner.run, false)
         .await
         .unwrap()
         .unwrap();
@@ -311,12 +313,12 @@ pub(super) async fn reject_expired_spot(queue: &mut Queue, original: &Value) {
 }
 
 pub(super) async fn check_spot_takeover(queue: &mut Queue, original: &Value, claimed: &Value) {
-    use lease::Eligibility::{Active, Lost};
+    use renewal::Eligibility::{Active, Lost};
     let old = spot_identity(original);
     let current = spot_identity(claimed);
     let tx = queue.client.transaction().await.unwrap();
     limits::apply(&tx).await.unwrap();
-    let (run, attempts) = lease::lock(&tx, current.kind, current.run, false)
+    let (run, attempts) = renewal::lock(&tx, current.kind, current.run, false)
         .await
         .unwrap()
         .unwrap();
@@ -341,7 +343,7 @@ async fn crosses_deadline(queue: &Queue, original: &Original, holder: &mut Clien
     limits::apply(&control).await.unwrap();
     let (at, eligibility) = original.qualify(&control).await;
     assert!(original.claimed <= at && at < original.expires);
-    assert_eq!(eligibility, lease::Eligibility::Active);
+    assert_eq!(eligibility, renewal::Eligibility::Active);
     check_ownership(&control, original.identity()).await;
     control.rollback().await.unwrap();
 
@@ -378,7 +380,7 @@ async fn crosses_deadline(queue: &Queue, original: &Original, holder: &mut Clien
     };
     let ((after, decision), (start, release)) = tokio::join!(original.qualify(&probe), observe);
     assert!(release <= after && after < start + LOCK_LIMIT);
-    assert_eq!(decision, lease::Eligibility::Lost);
+    assert_eq!(decision, renewal::Eligibility::Lost);
     assert!(
         probe
             .query_one(
@@ -507,7 +509,8 @@ async fn exercise(fault: Fault) {
 
 // 在同一只读快照中比较接管前后的身份。这里没有 Claim，也不调用更新入口。
 async fn check_takeover(queue: &mut Queue, original: &Original, owner: &(String, String)) {
-    use lease::{Eligibility, Identity};
+    use lease::Identity;
+    use renewal::Eligibility;
     let tx = queue
         .client
         .build_transaction()

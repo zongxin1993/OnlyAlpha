@@ -33,7 +33,7 @@ RUNNING. A retryable failed/expired Attempt leaves the Run RUNNING with no ACTIV
 
 研究和现货回测按 [ADR 0158](0158-worker-heartbeat-and-control-session.md) 使用 120 秒租期、30 秒心跳和最多三次尝试。心跳独立调度，通过唯一控制会话运行短事务。锁住原 Run 和 Attempt 后核对 Run 修订、代际、原 Worker、Attempt 身份及状态、尝试号和适用的 fencing token。租约判定以锁后 PostgreSQL 的 `clock_timestamp()` 为准。
 
-- [续租和持权收尾](../../src/storage/postgres/attempt/renewal.rs)要求原尝试处于 `ACTIVE`，上次心跳时间不晚于判定时刻，且截止时间严格晚于判定时刻。条件不满足时禁止按原执行权继续提交。
+- [续租](../../src/storage/postgres/attempt/renewal.rs)和[持权收尾](../../src/storage/postgres/attempt/lease.rs)要求原尝试处于 `ACTIVE`，上次心跳时间不晚于判定时刻，且截止时间严格晚于判定时刻。条件不满足时禁止按原执行权继续提交。
 - [标记过期](../../src/storage/postgres/attempt.rs)要求原尝试仍为 `ACTIVE` 且截止时间小于或等于判定时刻。过期检查更新零行不代表已失权，也不能作为已过期的证据。已过期的尝试不能续租或转交其他 Worker。
 - 数据库不可用时执行权未确认，禁止提交结果。原 Worker 即使继续计算，也不能凭计算结果恢复执行权。
 

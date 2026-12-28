@@ -195,10 +195,12 @@ pub(super) fn tables(kind: RunCommandKind) -> (&'static str, &'static str) {
 use history::{Active, Lease};
 pub(crate) use history::{Failure, MAX_ATTEMPTS, Stopped, advances_heartbeat, retryable};
 
+mod lease;
 mod queue;
 mod renewal;
+use lease::CLOCK;
 pub(crate) use queue::{Scan, candidates, check_pending, check_scope};
-use renewal::{CLOCK, EXPIRED_LEASE, Eligibility};
+use renewal::{EXPIRED_LEASE, Eligibility};
 
 async fn read_binding(
     tx: &Transaction<'_>,
@@ -830,7 +832,7 @@ async fn own(
             locked.require_execution_grants(authority).await?;
         }
         let hold = locked.hold(tx,proof).await?;
-        let identity = renewal::Identity {
+        let identity = lease::Identity {
             kind: claim.kind(),
             run: claim.run_id().as_str(),
             attempt: claim.attempt_id().as_str(),

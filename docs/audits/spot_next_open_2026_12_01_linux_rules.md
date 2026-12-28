@@ -26,7 +26,9 @@
 
 以 `e78ea74e` 为对照，沿用[上一批构建参数](#2026-12-27-组件复现)。来自 [Domain](../../crates/domain/src/market_rules.rs) 和 [Fee](../../crates/fee/src/model.rs) 的摘要计算改为直接传入规范编码字节。[现货费率校验](../../plugs/onlyalpha-market-crypto/src/spot.rs)把十进制费率与整数 1 精确比较，仍拒绝大于 1 的费率。这些 Clippy 修复改变了生成的指令及布局。使用旧身份将拒绝新组件，因此同时切换执行、历史验柱、归档回放和 Worker 探针绑定。行情原件、规则、算术、舍入和策略保持不变。
 
-macOS arm64，Rust 和 Cargo 1.99.1，目标 `wasm32-unknown-unknown`，Cargo.lock SHA-256 仍为 `5307166d7a2b4c36c165bc22c80f568cc3a2cdd221ac7ba189b1d09a1fc07f3d`。固定路径映射，使用独立输出目录和 wasm-tools 1.263.0。未改动主线复现了上一批执行 core 和执行组件。新源码的两份同类 core 和封装组件逐字节相同。两份组件经验证均无外部导入，分别只导出 `onlyalpha:provider/market@1.0.0` 和 `onlyalpha:provider/market-history@1.0.0`，与原 WIT 一致。
+macOS arm64，Rust 和 Cargo 1.99.1，目标 `wasm32-unknown-unknown`，初次复编使用的 Cargo.lock SHA-256 为 `5307166d7a2b4c36c165bc22c80f568cc3a2cdd221ac7ba189b1d09a1fc07f3d`。固定路径映射，使用独立输出目录和 wasm-tools 1.263.0。未改动主线复现了上一批执行 core 和执行组件。新源码的两份同类 core 和封装组件逐字节相同。两份组件经验证均无外部导入，分别只导出 `onlyalpha:provider/market@1.0.0` 和 `onlyalpha:provider/market-history@1.0.0`，与原 WIT 一致。
+
+主线 `3d468f4b` 将 tracing 更新到 0.1.45，当前 Cargo.lock SHA-256 为 `cdaf8c8864edf01e5ca6c36eb86050f5fe8f28d69c82421f0b3e0a453198f748`。使用新锁文件按相同参数重新构建两种 core 并封装，按下表逐件核对。组件与首次认证件逐字节相同，WIT 和经济轨迹绑定不变。当前复现请使用该锁文件以及[归档回放命令](../../plugs/onlyalpha-data-source-binance/tests/archive_replay.md)。
 
 | 对象 | 字节 | SHA-256 |
 | --- | ---: | --- |
