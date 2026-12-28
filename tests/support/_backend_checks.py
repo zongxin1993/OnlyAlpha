@@ -1808,8 +1808,8 @@ def supervised_local(command, *, category, evidence, env, source, controlled=Non
 class Progress:
     """仅记录固定字段。文件无 suite_end 就是未完成，不能用于恢复执行。"""
 
-    def __init__(self, scope):
-        self.start = time.monotonic_ns()
+    def __init__(self, scope, *, started_ns=None):
+        self.start = time.monotonic_ns() if started_ns is None else started_ns
         parent = Path(tempfile.gettempdir()).resolve(strict=True)
         if parent.is_relative_to(ROOT):
             raise ValueError("进度目录必须在源码外")
@@ -1817,9 +1817,12 @@ class Progress:
         self.stream = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
         print(f"本次进度 {self.path}", flush=True)
         self.failed = False
+        self.exits = {}
         self.write("suite_start", scope=scope, status="INCOMPLETE")
 
     def write(self, event, case=None, **fields):
+        if event == "exit":
+            self.exits[case] = fields["code"]
         record = dict(event=event, elapsed_us=(time.monotonic_ns() - self.start) // 1000, **fields)
         if case:
             record.update(platform=case.platform, batch=case.batch, name=case.name)
@@ -2424,6 +2427,9 @@ def exact(command, env, discovered, case, progress, *, generation=None, private_
     if payload is not None and (not sensitive or command[:2] != ["docker", "run"]
                                 or any(key.startswith(PREFIX) for key in env)):
         raise ValueError("不能向未隔离的进程分发本例输入")
+    if case.name == SOURCE_EXECUTION:
+        # 检查队列后仍要核实工件和装配输入，最后一刻仍受同一派发预算约束。
+        verify_source_start(time.monotonic_ns() - progress.start)
     with subprocess.Popen(args, cwd=ROOT, env=env, stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         stream = child.stderr
@@ -2548,10 +2554,14 @@ def derived_run(kind, command):
     return str(UUID(bytes=digest[:16], version=4))
 
 
+class SourcePreparationTimeout(ValueError):
+    """尚未启动五路业务进程。"""
+
+
 def verify_source_start(elapsed_ns):
     """五路实测留出 1080 秒，另留 30 秒给进程启动和最终查回。"""
     if not 0 <= elapsed_ns < 70 * SECOND:
-        raise ValueError("五路来源准备时间超出预算，停止派发")
+        raise SourcePreparationTimeout("五路来源准备时间超出预算，停止派发")
 
 
 def verify_source_executions(before, after, facts):
@@ -3433,6 +3443,8 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None):
     cli = LINUX_CLI_CASES if sys.platform == "linux" else PORTABLE_CLI_CASES
     required = {"cli": cli, "storage": local_storage_cases(),
                 "api": {"exported_contract_is_canonical_and_contains_only_public_operations",
+                        "client_reports_failed_run_without_resubmission",
+                        "client_waits_for_publication_until_timeout_without_resubmission",
                         "client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots",
                         "client_does_not_redirect_or_replay_an_uncertain_confirmation"}}
     passed = 0
@@ -4565,19 +4577,57 @@ def unstarted_state(item, current, shared_blocked):
 STORAGE_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError)
 
 
+def record_host_error(progress, case, reason, error):
+    # OSError 的正文、文件名或调用参数可能包含私有配置，只记录工程内调用位置。
+    location = None
+    frame = error.__traceback__
+    while frame:
+        code = frame.tb_frame.f_code
+        if code.co_filename == __file__:
+            location = f"{code.co_name}:{frame.tb_lineno}"
+        frame = frame.tb_next
+    number = error.errno if type(error.errno) is int else None
+    progress.write("host_error", case, reason=reason, location=location, errno=number)
+    print(f"宿主 I/O 失败 {reason} {location} errno={number}", file=sys.stderr)
+
+
 def run_storage(area, selected, extend=False):
     started_ns = time.monotonic_ns()
-    with selected_space("storage") as (_, verify_space), linux_build() as build:
-        return run_paired_cases(area, selected, extend, build, verify_space, started_ns)
-
-
-def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
-    takeover = area == "storage-takeover"
     scope = diagnostic_scope(area, selected)
+    role = "diagnostic" if scope else area.removeprefix("storage-").removesuffix("-upgrade")
+    progress = Progress(scope or role, started_ns=started_ns)
+    status = passed = planned = 0
+    reason = "environment"
+    try:
+        progress.require()
+        with selected_space("storage") as (_, verify_space), linux_build(storage=True) as build:
+            reason = "cases"
+            status, passed, planned = run_paired_cases(area, selected, extend, build, verify_space,
+                                                       scope, role, progress)
+            reason = "final_cleanup"
+    except STORAGE_ERRORS as error:
+        if isinstance(error, OSError):
+            record_host_error(progress, None, reason, error)
+        else:
+            print(f"停止执行 {reason} {type(error).__name__}", file=sys.stderr)
+            if type(error) is ValueError:
+                print(error, file=sys.stderr)
+        status = status or (error.returncode if isinstance(error, subprocess.CalledProcessError) else 1)
+    except BaseException:
+        if not progress.stream.closed:
+            progress.write("interrupted", reason=reason, status="INCOMPLETE")
+            progress.stream.close()
+        raise
+    # 构建目录回收、最终源码复核和配对锁退出都成功后才允许签收。
+    progress.finish(status, passed, planned)
+    return status or int(progress.failed)
+
+
+def run_paired_cases(area, selected, extend, build, verify_space, scope, role, progress):
+    takeover = area == "storage-takeover"
     upgrade = area in ("storage-admission-upgrade", "storage-installation")
     if (upgrade and selected is not None) or (extend and not takeover):
         raise ValueError("升级与业务回归不能混选")
-    role = "diagnostic" if scope else area.removeprefix("storage-").removesuffix("-upgrade")
     names = UPGRADE_CASES if upgrade else selected
     plan = takeover_plan(selected, extend) if takeover else admission_plan(names, upgrade)
     groups = storage_groups(scope, plan)
@@ -4587,7 +4637,6 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
         for purpose in groups
     }
     schedule = [item for cases in schedules.values() for item in cases]
-    progress = Progress(scope or role)
     completed = set()
     current = None
     reason = "environment"
@@ -4597,13 +4646,21 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
     shared_blocked = False
     if scope:
         print("局部验证", scope, sorted(selected), flush=True)
+
+    def check_preparation(stage):
+        if selected and SOURCE_EXECUTION in selected:
+            progress.write("preparation", stage=stage)
+            verify_source_start(time.monotonic_ns() - progress.start)
+
     try:
         progress.require()
         verify_space()
         source = verification_source_sha256(build.source)
         progress.write("source", source=source)
+        check_preparation("source")
         reason = "discovery"
         programs = discover_storage(build, progress)
+        check_preparation("discovery")
         verify_linux_endpoints(programs.launcher, verify_space)
         pairs = storage_pairs(groups, role, progress, source, programs)
         pair = next(iter(pairs.values()))
@@ -4611,10 +4668,17 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
         formal_total = 0 if takeover and selected is None else None
 
         def unchanged(*, all_runners=False):
+            started = time.monotonic_ns()
             verify_space()
+            space = time.monotonic_ns()
             programs.verify()
+            binaries = time.monotonic_ns()
             build.verify()
+            checked = time.monotonic_ns()
             pair.verify(source, all_runners=all_runners)
+            progress.write("recheck", current, space_us=(space - started) // 1000,
+                           binaries_us=(binaries - space) // 1000, source_us=(checked - binaries) // 1000,
+                           pair_us=(time.monotonic_ns() - checked) // 1000)
 
         def prepare_pair():
             nonlocal current, reason
@@ -4658,6 +4722,7 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
                 if snapshot[1]:
                     raise ValueError("预分配命令已经消费")
                 previous[candidate.runner] = snapshot
+        check_preparation("preflight")
         fresh = prepare_pair()
         if not takeover:
             plan = admission_plan(names, fresh)
@@ -4711,7 +4776,7 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
                 if history or used:
                     raise ValueError("首次执行要求全新空队列")
                 if item.name == SOURCE_EXECUTION:
-                    verify_source_start(time.monotonic_ns() - started_ns)
+                    check_preparation("queue")
             child_env = env
             if item.name in PREPARATION_PAIR:
                 if item.name == PREPARATION and context is None:
@@ -4765,13 +4830,21 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
             context.finish()
         status = 0
     except STORAGE_ERRORS as error:
+        if isinstance(error, SourcePreparationTimeout):
+            reason = "preparation_timeout"
+            if current is not None:
+                progress.write("not_dispatched", current, reason=reason)
+            current = None
         if isinstance(error, subprocess.CalledProcessError):
             status = error.returncode
         print(f"停止执行 {reason} {type(error).__name__}", file=sys.stderr)
-        if type(error) is ValueError:
+        if isinstance(error, OSError):
+            record_host_error(progress, current, reason, error)
+        if type(error) in (ValueError, SourcePreparationTimeout):
             print(error, file=sys.stderr)
         if current is not None and current in plan and reason in ("execution", "cleanup"):
-            progress.write("failure", current, reason=reason, code=status)
+            # 后置工件检查和队列观察也可能失败。区分原用例、观察进程与整批退出码。
+            progress.write("failure", current, reason=reason, code=status, case_exit=progress.exits.get(current))
             try:
                 # 失联后只观察。仍有执行进程或读端不可用时，保留原现场。
                 verify_space()
@@ -4785,6 +4858,8 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
                         progress.write("after_failure", current, unchanged=not shared_blocked)
             except STORAGE_ERRORS as cleanup:
                 shared_blocked = True
+                if isinstance(cleanup, OSError):
+                    record_host_error(progress, current, "after_failure", cleanup)
                 progress.write("cleanup_failure", current, error=type(cleanup).__name__)
                 print("原失败后收尾无法确认", type(cleanup).__name__, file=sys.stderr)
     except BaseException:
@@ -4799,8 +4874,7 @@ def run_paired_cases(area, selected, extend, build, verify_space, started_ns):
         cause = "unconfirmed_boundary" if shared_blocked and state == "BLOCKED" else reason
         progress.write("result", item, status=state, reason=cause)
         print(state, item, cause, flush=True)
-    progress.finish(status, len(completed), len(schedule + plan))
-    return status or int(progress.failed)
+    return status, len(completed), len(schedule + plan)
 
 
 LINUX_CHECKS = {
@@ -4969,11 +5043,13 @@ def reuse_cargo_source_times(source, manifest, output):
             os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
         current[name] = [digest, stamp]
     # 先记本批再交给 Cargo。即使中途失败，下次回改源码也不会套用更早的时间。
-    pending = source.parent / cache.name
-    with pending.open("x", encoding="ascii") as stream:
-        json.dump(current, stream, separators=(",", ":"))
-    pending.chmod(0o400)
-    pending.replace(cache)
+    # 临时源码与输出可在不同卷，待替换文件必须和缓存同卷。
+    with tempfile.TemporaryDirectory(dir=cache.parent) as directory:
+        pending = Path(directory) / cache.name
+        with pending.open("x", encoding="ascii") as stream:
+            json.dump(current, stream, separators=(",", ":"))
+        pending.chmod(0o400)
+        pending.replace(cache)
 
 
 def preserve_registry_times(source, registry):
@@ -10257,7 +10333,7 @@ def run_linux_units(units, timing, logs):
 
 
 @contextmanager
-def linux_build(*, dependencies=True):
+def linux_build(*, dependencies=True, storage=False):
     base = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "phase33-linux"
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     if base.resolve(strict=True) != base or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o077:
@@ -10265,8 +10341,14 @@ def linux_build(*, dependencies=True):
     output = base / "out"
     if output.is_symlink():
         raise ValueError("Linux 构建输出不得为符号链接")
-    with backend_output(output), tempfile.TemporaryDirectory(dir=base) as work:
-        build = LinuxBuild(Path(work), output)
+    # 容器内的源码和注册表挂载路径固定。实库反复核对的小文件单独暂存，
+    # 避免在同一构建卷反复创建和回收整棵目录。原生构建沿用原路径约束。
+    scratch = None if storage and use_build_container() else base
+    with backend_output(output), tempfile.TemporaryDirectory(dir=scratch) as work:
+        directory = Path(work).resolve(strict=True)
+        if scratch is None and (directory.is_relative_to(ROOT) or directory.is_relative_to(output)):
+            raise ValueError("实库临时目录须位于工作树和可写输出之外")
+        build = LinuxBuild(directory, output)
         build.prepare(dependencies)
         yield build
         build.verify()

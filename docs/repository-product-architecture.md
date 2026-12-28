@@ -51,9 +51,9 @@ deployable unit requires a distinct lifecycle, resource, fault or upgrade bounda
 
 BACKTEST 和 SIM 共用的确定性模拟场所由 [`broker-virtual`](../crates/broker-virtual/README.md) 提供，真实券商协议适配器由 `plugs/` 中的插件实现。插件职责、实际装配限制及发行单元对应关系见[插件能力与历史边界](plugin-capabilities.md)。
 
-产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。按一期设计，版本化 HTTP API 面向 UI 调用方，OpenAPI 契约从实际路由生成。MCP 将显式登记获准的 Agent 研究工具。两种入口将共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
+产品宿主负责权限、正式 API、持久化和生命周期，量化计算与交易执行由 `OnlyAlphaRuntime` 提供。版本化 HTTP API 供 CLI 和 UI 调用，OpenAPI 契约从实际路由生成。MCP 只登记获准的研究和回测工具。两种入口共用应用层的准入、权限和业务操作，JSON 读写采用统一的 `onlyalpha-json` 边界。本期目标限于现货和永续合约的因子研究及回测。
 
-根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本、常驻和单批执行入口及参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `python3 scripts/func_tests.py --package onlyalpha --test cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。正式 HTTP、OpenAPI 导出和 MCP 随相应阶段接入。
+根 `Cargo.toml` 同时声明 workspace 与 Backend 包 `onlyalpha`，二进制名为 `OnlyAlpha`，源码在根 `src/` 按职责划分。当前 `cli` 提供帮助、版本、常驻和单批执行入口及参数错误退出，测试位于 `tests/issue/test_cli_*.rs`，通过 `python3 scripts/func_tests.py --package onlyalpha --test cli` 运行。`storage` 负责 PostgreSQL 和 ClickHouse 接线，Runtime 通过公开端口装配。[HTTP、OpenAPI 和 MCP](architecture/product-transport-contracts.md)复用正式应用入口。
 
 ### Web 工程与宿主边界
 
@@ -124,7 +124,7 @@ separate release units or external control APIs.
 
 一期按 [ADR 0159](adr/0159-linux-container-deployment-and-verification.md) 依据实际能力部署和验收，通用入口不预设操作系统或 CPU 架构。需要核对实际映像、权限隔离、信号或进程回收的操作，由相应平台适配实现并提供实测证据。缺少适配时只停止依赖它的操作。开发复用本机已有的 PostgreSQL 和 ClickHouse，开发 Compose 只托管这两项服务。构建和发现无凭据，部署签发、业务、计算和独立观察按用途隔离。容器重启与副本不能改变原 Run 的归属或单写会话。
 
-根包同时提供[常驻宿主和单批 Worker](cli.md#常驻宿主与批处理)。两者使用同一调度器认领研究和现货回测作业，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。完整候选经原控制会话[原子发布](postgresql-job-publication.md)，后台可按原 Run 独立读回。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。阶段验收仍按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)单独取证。
+根包同时提供[常驻宿主和单批 Worker](cli.md#常驻宿主与批处理)。两者使用同一调度器认领研究、现货下一开盘回测及[现货和 USD-M 线性永续分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)，监督计算进程、续租、处理取消并复核候选。父端无法独立复算时保留原尝试和进程证据，停止派发并等待按原身份查证。完整候选经原控制会话[原子发布](postgresql-job-publication.md)，后台可按原 Run 独立读回。产品宿主须在资源、安全和生命周期边界内监督获准的工作，防止重复认领或重复派单。阶段验收仍按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)单独取证。
 
 [内存管理](../src/memory.rs)在 Worker 控制宿主内协调逻辑字节额度。[作业资源](../src/worker/job_memory.rs)从重开原件前开始预留，随排队输入、监督任务和未发布候选移交。双槽并发许可、数据库执行权和内存预留分别核验。可重建缓存按领域管理，计算工作区按任务隔离，交易运行状态继续由 Runtime 及各业务组件维护。详见[作业内存管理](job-execution-contract.md#作业内存管理)。
 

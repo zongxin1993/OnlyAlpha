@@ -1,6 +1,6 @@
 # PostgreSQL 构建内容与有限作业发布
 
-本说明落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与[有限作业契约](job-execution-contract.md)。Rust Backend 从[准入登记](../src/admission/)和[执行尝试](../src/storage/postgres/attempt.rs)接入[发布事务](../src/storage/postgres/publication.rs)与[独立读者](../src/publication/reader.rs)。本次范围为单标的纯因子研究和单日现货回测。宿主内部接口不对外开放，实库取证按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)执行。
+本说明落实 [ADR 0151](adr/0151-postgresql-business-publication-and-memory-work.md) 与[有限作业契约](job-execution-contract.md)。Rust Backend 从[准入登记](../src/admission/)和[执行尝试](../src/storage/postgres/attempt.rs)接入[发布事务](../src/storage/postgres/publication.rs)与[独立读者](../src/publication/reader.rs)。正式发布覆盖单标的纯因子研究、现货下一开盘回测和[现货与 USD-M 线性永续分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)。宿主内部接口不对外开放，实库取证按[存储计划](superpowers/plans/2026-12-10-backend-stage-3-storage.md#34-原子发布与独立读回)执行。
 
 ## 表与事实归属
 

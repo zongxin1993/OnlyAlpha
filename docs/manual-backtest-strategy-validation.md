@@ -16,7 +16,7 @@ V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile`
 
 #### 策略与因子
 
-两市场的正式策略修订分别绑定对应标的、已核验的回调工件、收盘调度及数量和限价规则。两者与[两次 Research](research-factor-input-preparation.md#两市场的整日研究已批准待验收)共同引用同一已发布的 `$close` 因子修订，精确参数为 `{}`。按原确认、发布和构建记录核对规范表达式、程序、算子注册表、数值规范及实际工件对应的认证。禁止按名称重建因子、改用最新修订或借用双均线证书。手工准备只消费自身的验证、冻结、资格和晋升证据。研究结果用于整日逐点对账，不作为手工准入的前置条件，也不自动授予回测权限。
+两市场的正式策略修订分别绑定对应标的、已核验的回调工件、收盘调度及数量和限价规则。两者与[两次 Research](research-factor-input-preparation.md#两市场的整日研究)共同引用同一已发布的 `$close` 因子修订，精确参数为 `{}`。按原确认、发布和构建记录核对规范表达式、程序、算子注册表、数值规范及实际工件对应的认证。禁止按名称重建因子、改用最新修订或借用双均线证书。手工准备只消费自身的验证、冻结、资格和晋升证据。研究结果用于整日逐点对账，不作为手工准入的前置条件，也不自动授予回测权限。
 
 #### 准备原件
 
@@ -64,7 +64,7 @@ Backtest preparation input version 2 carries a tagged origin. `MANUAL_STRATEGY` 
 签发、受理、重开和验柱只接受完整的 V3 清单。重放已受理命令仍须查证原回执。
 清单缺件时不得补签，不得据此断言原命令未受理。
 
-当前映像只为具备[现货下一开盘执行能力 `/2`](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#有限作业执行能力与原工作绑定)
+现货下一开盘模型的 V3 清单只为具备[现货下一开盘执行能力 `/2`](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#有限作业执行能力与原工作绑定)
 和 `ONLYALPHA_SPOT_EXECUTION_PROBE_V2` 的安装签发、受理和装配。
 准备选择输入及重开装配时，原清单的 Generation、ELF 和算子目录必须与原预约和实际加载的回调一致。
 V2、V3 准备输入和 V3 发布清单各自说明数据格式，均不授予执行权。
