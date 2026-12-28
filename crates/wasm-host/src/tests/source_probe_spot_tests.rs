@@ -45,6 +45,27 @@ fn exchange_symbol_and_two_closed_minutes_use_the_observed_filter_precisions() {
             "0"
         ]);
         assert!(closed_bar(&bar, "BTCUSDT", start, precision).is_some());
+        // 汇总成交量和成交额保留原始有效位，委托步长只给出表示精度的下界。
+        for (text, canonical, digits) in [
+            ("0.000000001", "1E-9", 9),
+            ("0.000000000000000001", "1E-18", 18),
+        ] {
+            let mut precise = bar.clone();
+            precise[5] = json!(text);
+            precise[7] = json!(text);
+            let observed = crate::source_plugin::bar::kline(
+                &precise,
+                "BTCUSDT.BINANCE",
+                1,
+                precision.price,
+                precision.quantity,
+                true,
+            )
+            .unwrap();
+            assert_eq!(observed.volume, (canonical.to_owned(), digits));
+            assert_eq!(observed.quote_volume, Some((canonical.to_owned(), digits)));
+            assert!(closed_bar(&precise, "BTCUSDT", start, precision).is_some());
+        }
         for (column, wrong) in [
             (0, json!(start + 1)),
             (2, json!("9.0")),
@@ -52,7 +73,8 @@ fn exchange_symbol_and_two_closed_minutes_use_the_observed_filter_precisions() {
             (6, json!(start + 60_000)),
             (4, json!("10.501")),
             (5, json!("-1")),
-            (7, json!("0.000000001")),
+            (5, json!("0.0000000000000000001")),
+            (7, json!("0.0000000000000000001")),
             (8, json!(-1)),
         ] {
             let mut bad = bar.clone();

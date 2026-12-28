@@ -52,7 +52,7 @@ const MINUTE: i64 = 60_000_000_000;
 const END: i64 = DAY + 1_440 * MINUTE;
 const JSON_LIMIT: usize = 128 * 1024;
 const ORIGINALS: [(&str, &str, usize); 4] = [
-    ("market", "wasm", spot::PROBE_SIZE),
+    ("market", "wasm", super::market_rules::ARTIFACT_LIMIT),
     ("public", "public.json", JSON_LIMIT),
     ("settings", "settings.json", JSON_LIMIT),
     ("instrument", "instrument.json", JSON_LIMIT),
@@ -117,6 +117,57 @@ pub(super) struct MinuteRules {
     market: Value,
 }
 
+/// 清单、原安装和已核验代际的探针必须逐项指向同一组件。
+/// 以原件声明的确切长度读取，只读查证不运行该组件。
+fn bound_component<'a>(
+    original: &'a Value,
+    installation: &Value,
+    evidence: &Value,
+) -> Result<super::native::MarketProbe<'a>> {
+    let sha256 = text(original, "sha256")?;
+    let size = original["size"].as_u64().ok_or(Error::Corrupt)?;
+    if !super::is_digest(sha256)
+        || !(1..=super::market_rules::ARTIFACT_LIMIT as u64).contains(&size)
+        || [installation, evidence]
+            .iter()
+            .any(|record| record["artifact_sha256"] != sha256 || record["artifact_size"] != size)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(super::native::MarketProbe { size, sha256 })
+}
+
+#[cfg(test)]
+#[test]
+fn historical_component_matches_original_installation_and_probe() {
+    let size = spot::PROBE_SIZE + 1;
+    let sha = hash(b"original minute market");
+    let original = json!({"size":size,"sha256":sha});
+    let installation = json!({"artifact_size":size,"artifact_sha256":sha});
+    let probe = installation.clone();
+    let component = bound_component(&original, &installation, &probe).unwrap();
+    assert_eq!(component.size, size as u64);
+    assert_eq!(component.sha256, sha);
+    let current = json!({"artifact_size":spot::PROBE_SIZE,"artifact_sha256":spot::PROBE_SHA256});
+    assert!(bound_component(&original, &current, &probe).is_err());
+    assert!(bound_component(&original, &installation, &current).is_err());
+    assert!(bound_component(&original, &installation, &Value::Null).is_err());
+    for bad in [0, super::market_rules::ARTIFACT_LIMIT + 1] {
+        let object = json!({"size":bad,"sha256":sha});
+        let pin = json!({"artifact_size":bad,"artifact_sha256":sha});
+        assert!(bound_component(&object, &pin, &pin).is_err());
+    }
+    for (key, value) in [
+        ("artifact_size", json!(size + 1)),
+        ("artifact_sha256", json!(hash(b"wrong"))),
+    ] {
+        let mut other = probe.clone();
+        other[key] = value;
+        assert!(bound_component(&original, &installation, &other).is_err());
+        assert!(bound_component(&original, &other, &probe).is_err());
+    }
+}
+
 impl MinuteRules {
     pub(super) fn selected(profile: Profile) -> Result<Self> {
         Self::load(profile, spot::market_probe_bytes()?)
@@ -166,17 +217,15 @@ impl MinuteRules {
     }
 
     pub(super) fn manifest(&self, namespace: &str, installed: &Value) -> Result<Value> {
-        if !super::backtest_execution_advertised(self.profile.name(), installed)? {
-            return Err(Error::Missing);
-        }
-        let evidence = installed["tested_core"]["probe"]["executions"]
-            .as_array()
-            .ok_or(Error::Corrupt)?
-            .iter()
-            .find(|row| row["capability"]["contract"] == self.profile.contract())
-            .map(|row| &row["evidence"])
-            .ok_or(Error::Missing)?;
-        self.verify_probe(evidence)?;
+        let evidence = super::native::verified_backtest_probe(self.profile.name(), installed)?;
+        let binding = self.rule_binding()?;
+        let component = bound_component(
+            &binding["originals"]["market"],
+            &self.market["installation"],
+            evidence,
+        )?;
+        probe::verify_bound(self.profile, evidence, component)?;
+        self.verify_probe_binding(evidence, &binding)?;
         let image = &installed["loaded_image"];
         let simulation = self.simulation();
         signed(
@@ -189,7 +238,7 @@ impl MinuteRules {
                 "runtime_generation_fingerprint":installed["runtime_generation_fingerprint"],
                 "installed_proof_fingerprint":installed["installed_proof_fingerprint"],
                 "validation_evidence_fingerprint":installed["validation_evidence_fingerprint"],
-                "probe":evidence,"market_rule":self.rule_binding()?,
+                "probe":evidence,"market_rule":binding,
                 "execution_market":self.market,"execution_market_sha256":digest(&self.market)?,
                 "simulation":simulation,"simulation_sha256":digest(&simulation)?,
                 "model":self.model,"model_sha256":digest(&self.model)?,
@@ -200,9 +249,13 @@ impl MinuteRules {
 
     fn verify_probe(&self, evidence: &Value) -> Result<()> {
         probe::verify(self.profile, evidence)?;
+        self.verify_probe_binding(evidence, &self.rule_binding()?)
+    }
+
+    fn verify_probe_binding(&self, evidence: &Value, binding: &Value) -> Result<()> {
         if evidence["execution_market_sha256"] != digest(&self.market)?
             || evidence["model_sha256"] != digest(&self.model)?
-            || evidence["rule_binding_sha256"] != digest(&self.rule_binding()?)?
+            || evidence["rule_binding_sha256"] != digest(binding)?
             || self.model["profile"] != self.profile.name()
             || self.model["market"] != self.profile.market()
         {
@@ -212,15 +265,28 @@ impl MinuteRules {
     }
 
     // 历史查询只核对原 Generation 的原始探针及原件，不能用当前策略或新探针代替。
-    pub(super) fn reopen(journal: &Journal, release: &Value) -> Result<Self> {
+    pub(super) fn reopen(journal: &Journal, release: &Value, evidence: &Value) -> Result<Self> {
         let profile = Profile::parse(super::release::release_profile(release)?)?;
+        if release["probe"] != *evidence {
+            return Err(Error::Corrupt);
+        }
+        let component = bound_component(
+            &release["market_rule"]["originals"]["market"],
+            &release["execution_market"]["installation"],
+            evidence,
+        )?;
         let directory = journal.directory().open_path(ROOT, false)?;
         let mut objects = std::array::from_fn(|_| Vec::new());
         for ((key, suffix, limit), object) in ORIGINALS.into_iter().zip(&mut objects) {
             let pin = text(&release["market_rule"]["originals"][key], "sha256")?;
             require_digest(pin)?;
+            let limit = if key == "market" {
+                component.size as usize
+            } else {
+                limit
+            };
             *object = directory.read(&format!("{pin}.{suffix}"), Access::Record, limit)?;
-            if hash(object) != pin {
+            if (key == "market" && object.len() != limit) || hash(object) != pin {
                 return Err(Error::Corrupt);
             }
         }

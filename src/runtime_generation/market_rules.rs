@@ -12,7 +12,7 @@ use super::{
     require_digest, signed, text,
 };
 
-const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 const ORIGINALS: &[&str] = &["backtest-rule-originals"];
 const MAX_BARS: usize = 1440;
 

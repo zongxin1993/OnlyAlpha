@@ -1580,6 +1580,16 @@ async fn storage_http_minute_mean() {
                 deployment(&a, &["runtime-generation", "observe-activation", &command]).unwrap();
             assert_eq!(observed["actor"], OWNER);
             assert_eq!(observed["kind"], "GenerationActivated");
+            // 已有扩展的重复命令按原记录重新核对全部手工资格，包括更早的代际。
+            // 此处在安装新映像前执行，不能以新签发或新策略代替旧证据。
+            let verified = deployment(&a, &["runtime-generation", "extend-manual-backtest"])
+                .unwrap_or_else(|e| panic!("recheck-manual {e}"));
+            assert_eq!(verified["semantic_store_id"], id);
+            assert_eq!(
+                verified["owner_extension"],
+                "ONLYALPHA_STRATEGY_RESEARCH_OWNER_EXTENSION_V2"
+            );
+            crate::report(format_args!("minute_previous_qualifications_verified"));
             string(&observed["generation_fingerprint"]).to_owned()
         }
         Err(std::env::VarError::NotPresent) => {

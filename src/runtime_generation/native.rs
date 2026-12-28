@@ -52,11 +52,29 @@ pub fn execution_advertised(kind: RunCommandKind, descriptor: &Value) -> Result<
 
 /// 只检查声明和原探针是否逐项匹配。正式执行还必须验证原映像、签发清单和作业绑定。
 pub fn backtest_execution_advertised(profile: &str, descriptor: &Value) -> Result<bool> {
-    let contract = match profile {
+    advertises(descriptor, &backtest_capability(profile)?)
+}
+
+fn backtest_capability(profile: &str) -> Result<Value> {
+    Ok(execution_capability(match profile {
         super::BACKTEST_PROFILE => FINITE_SPOT,
         _ => Profile::parse(profile)?.contract(),
-    };
-    advertises(descriptor, &execution_capability(contract))
+    }))
+}
+
+/// 仅供已通过 verify_retained_native 或实际映像检查的描述使用。读原探针不产生执行权。
+pub(super) fn verified_backtest_probe<'a>(
+    profile: &str,
+    installed: &'a Value,
+) -> Result<&'a Value> {
+    let capability = backtest_capability(profile)?;
+    installed["tested_core"]["probe"]["executions"]
+        .as_array()
+        .ok_or(Error::Corrupt)?
+        .iter()
+        .find(|row| row["capability"] == capability)
+        .map(|row| &row["evidence"])
+        .ok_or(Error::Missing)
 }
 
 fn advertises(descriptor: &Value, wanted: &Value) -> Result<bool> {
@@ -857,7 +875,11 @@ mod receipt_tests {
         assert!(retained_declarations(&old, &id).is_ok());
         let current = seal(&probes(PROBE_SIZE as u64, PROBE_SHA256)).0;
         assert_eq!(retained_declarations(&current, &id), Err(Error::Corrupt));
+        assert!(verified_backtest_probe(Profile::Usdm.name(), &old).is_err());
         for profile in [super::super::BACKTEST_PROFILE, Profile::Spot.name()] {
+            let retained = verified_backtest_probe(profile, &old).unwrap();
+            assert_eq!(retained["artifact_sha256"], hash(b"previous market"));
+            assert_eq!(retained["artifact_size"], 678);
             assert_eq!(
                 backtest_execution_advertised(profile, &old),
                 Err(Error::Corrupt)
