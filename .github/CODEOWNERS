@@ -4,5 +4,9 @@
 /docs/governance/PROJECT_CONSTITUTION.sha256 @zongxin1993
 /docs/governance/README.md @zongxin1993
 /AGENTS.md @zongxin1993
-/scripts/check_constitution.py @zongxin1993
-/.github/workflows/governance.yml @zongxin1993
+/SECURITY.md @zongxin1993
+/.github/CODEOWNERS @zongxin1993
+/.github/workflows/ @zongxin1993
+/.github/dependabot.yml @zongxin1993
+/deny.toml @zongxin1993
+/zizmor.yml @zongxin1993
