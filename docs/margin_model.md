@@ -1,17 +1,14 @@
 # Margin Model
 
-`OnlyMarginModel` 以 `price × quantity × contract_multiplier` 计算 notional，再计算 initial 与 maintenance margin。
-`OnlyMarginState` 独立表达 collateral、used、available、maintenance 和 ratio，保证金不会塞入 CashBalance。
+合约名义金额按 `价格 × 数量 × 合约乘数` 计算。[Margin](../crates/margin/README.md) 管理保证金预留、占用、释放和维持保证金要求。在线性永续回测中，Account 将现金与未实现盈亏相加得到抵押权益，再扣除费用预留、预留保证金和已占用保证金，得到可用抵押。预留转为占用时不会重复扣减。
 
-A 股与 Generic T0/Crypto Spot 是 Cash。Generic Futures 使用 10% initial、8% maintenance，并验证资金不足拒绝。
-平仓释放、逐日盯市和强平尚未接入生产 ExecutionProcessor；Cross/Isolated、Mark Price、Liquidation 与 Funding 仅是 Perpetual
-后续扩展边界。
+A 股、Generic T0 和加密货币现货采用现金模型。以 Generic Futures 为例，若初始保证金率为 10%、维持保证金率为 8%，名义金额为 1,000 时，两项要求分别为 100 和 80。线性永续回测按标的冻结的分段规则计算保证金。
 
-Order planning 的 margin reservation 接受当前 operation 已解析的 optional planning price，优先级为 Order price、explicit planning
-price、legacy non-reference callback。它不读取 realtime market projection；因此 realtime-reference MARKET planning 与 Risk、fee 和
-cash reservation 使用同一价格。Valuation 是独立 logical operation，仍使用既有 closed-Bar mark policy；本合同不引入 Trade-driven
-valuation。
+[BACKTEST 线性永续净仓](execution.md#backtest-线性永续净仓)采用全仓模式（`NETTING/CROSS`），仅受理限价单。开仓按委托价计算入场预留，平仓成交释放对应的保证金占用。标记价（`MARK`）用于持仓估值和重算维持保证金。
 
+资金费（`FUNDING`）按结算截点的净仓位、合约乘数、该截点的标记价和费率计算，由账户和策略账本各记一次。抵押不足时仍结算已确认的资金费，同时阻止新增风险。该回测模型不支持逐仓（`ISOLATED`），不模拟交易所强平或自动减仓（ADL）。
+
+其他委托规划场景中，保证金预留依次取委托价、显式规划价或非实时引用场景的回调价格，不单独读取实时行情。支持实时引用的市价单在风控、[费用估算](fee.md)和现金预留时使用同一规划价。估值独立于委托规划。采用已收盘 K 线估值的场景不会因单笔成交而重新估值。
 
 ## Rust Margin responsibility and consumer boundary
 
@@ -23,7 +20,9 @@ Before submission, reserve two future instruction slots per canonical quantity q
 
 Execution metadata schema5 freezes Margin alongside existing Fee/Settlement state in the same six-group transaction. Required collateral NONE/MARGIN declarations make missing proof explicit. ADMIT reserves before dispatch; FILL occupies or releases from exact Order/Trade and Position/Allocation lifecycle relations; terminal remainder releases never follow UNKNOWN or cancellation request alone. Account checkpoint schema4 retains exact before/version-bound collateral projections, reducing availability without changing cash/equity. Account and Cluster fixed-capital admission both include held collateral; a joint check reads existing Ledger and Margin owners without creating a second balance authority.
 
-The current native cash-security LONG/NETTING consumer requires one active mode/isolation pool per Position scope. Close input explicitly selects RESERVATION_ID_ASCENDING and exact mode/isolation/side; derived instructions avoid an unbounded external allocation frame. The isolated Margin library supports CROSS/ISOLATED and LONG/SHORT independently. Full futures economics, MTM, Funding, liquidation, production storage/Runtime/deployment upgrade, Python retirement, LIVE and Shipping UI product admission remain separate gates. Native monetary behavior is checked against independent expectations in all four mode/side cases, with exact intermediate-checkpoint recovery and final closure; the checker invokes no Python Margin Manager. Quantity allocation, strict recovery and corrected release ownership remain native requirements rather than whole Python parity. Source digests prove integrity, not external producer authority.
+现金证券的 LONG/NETTING 调用方要求每个 Position 范围只有一个活动的保证金模式和隔离池。平仓输入显式指定 `RESERVATION_ID_ASCENDING`、保证金模式、隔离范围和方向，由此派生分配指令。
+
+Margin 库可以独立处理 CROSS、ISOLATED 与 LONG、SHORT 的四种组合。保证金预留、占用和释放必须匹配原模式、隔离范围和仓位方向。恢复时按原指令重建并校验历史。来源摘要只能证明内容完整性，外部生产方的授权需另行核验。线性永续回测实际接入的组合见[线性永续的入场与标记价](#线性永续的入场与标记价)。
 
 Account 的 Margin writer 仅接受 `onlyalpha_margin::Effect`，不接受可写 derived before/after。必要依赖为 Account → Margin → Domain；Margin 仍只依赖 Domain。Account journal 保存 producer config/capacity、完整 producer checkpoint before/after digest 和 canonical input，每次消费及 fresh recovery 都由 Margin 重推导并校验完整历史连续性。
 
