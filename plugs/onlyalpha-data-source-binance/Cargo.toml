@@ -32,26 +32,26 @@ required-features = ["wasm-test"]
 [lints]
 workspace = true
 [dependencies]
-flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+flate2 = { workspace = true, features = ["rust_backend"] }
 onlyalpha-wasm-guest = { path = "../../crates/wasm-guest" }
 onlyalpha-market-crypto = { path = "../onlyalpha-market-crypto" }
 onlyalpha-domain = { path = "../../crates/domain" }
-bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
+bigdecimal = { workspace = true, features = ["std"] }
 onlyalpha-json = { path = "../../crates/json", default-features = false }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision", "raw_value"] }
 
 # Public market REST: maintained TLS/HTTP, no redirects/proxy/retry or defaults.
-sha2 = { version = "=0.11.1", default-features = false, features = ["zeroize"] }
+sha2 = { workspace = true, features = ["zeroize"] }
 
-http = { version = "=1.5.0", default-features = false, features = ["std"] }
+http = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
-futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
-tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
+reqwest = { workspace = true, features = ["rustls"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+futures-util = { workspace = true, features = ["sink", "std"] }
+rustls = { workspace = true, features = ["std", "tls12", "aws_lc_rs"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "__rustls-tls"] }
 
 
 [dev-dependencies]
@@ -65,4 +65,4 @@ onlyalpha-execution = { path = "../../crates/execution" }
 onlyalpha-market-data = { path = "../../crates/market-data" }
 onlyalpha-runtime = { path = "../../crates/runtime" }
 onlyalpha-strategy = { path = "../../crates/strategy" }
-wit-component = { version = "=0.263.0", default-features = false }
+wit-component = { workspace = true }

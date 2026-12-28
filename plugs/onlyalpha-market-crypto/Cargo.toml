@@ -22,11 +22,11 @@ workspace = true
 [dependencies]
 onlyalpha-domain = { path = "../../crates/domain" }
 onlyalpha-fee = { path = "../../crates/fee" }
-bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
+bigdecimal = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision", "raw_value"] }
 onlyalpha-json = { path = "../../crates/json", default-features = false }
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 onlyalpha-wasm-host = { path = "../../crates/wasm-host" }
-wit-component = { version = "=0.263.0", default-features = false }
+wit-component = { workspace = true }

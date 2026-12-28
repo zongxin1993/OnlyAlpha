@@ -31,6 +31,8 @@ git hook run pre-commit
 - `git diff --cached` 比较暂存区与当前提交，拒绝宪章、固定指纹、配置中列出的认证原件和来源清单的增删、改名或修改。[公开回环 TLS 测试私钥](../test-data/private-protocol-tls/README.md)由独立钩子禁止一切改动，仅该路径不重复做私钥内容扫描。空白检查使用 `git diff --cached --check`，检查新增行的行尾空白和多余的文件末尾空行，不要求每份原件有末尾换行。全量扫描也不会改变这些检查的暂存区范围。仍须按[宪章核验](governance/README.md#提交前核验)对照开发基线，并遵守[固定测试数据](#固定测试数据)的再认证要求。
 - `cargo fmt --all --check` 检查工作区格式，`cargo clippy --workspace --all-targets --locked --offline -- -D warnings` 检查默认特性下的全部目标。更新锁文件后先准备依赖。格式差异可用 `cargo fmt --all` 修正，核对改动后重新暂存。按需开启的专项特性和业务测试仍按下文分别执行。
 
+调整[工作区依赖声明](../Cargo.toml)时，先在相同路径和工具链下记录 `cargo metadata --locked --offline --format-version 1` 与 `cargo tree --workspace --locked --offline --target all -e features` 的输出。仅迁移声明时，核对锁文件、解析图和各包的版本、特性、可选性、目标条件及依赖类别均不变。实际升级时逐项审查变动，按受影响的目标复编并核验工件。市场组件的构建与摘要核对见[归档回放](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md)。
+
 ### 日常测试范围
 
 `cargo test --locked --workspace` 默认只运行不需要额外工件、行情原件或实库配置的测试。它不会执行根包的 `storage`、`preflight` 混合目标。这两个目标还包含常规功能用例，日常请通过 `python3 scripts/func_tests.py --package onlyalpha` 验证。该入口与实库专项均显式启用 `backend-test`，按各自的用例清单执行，测试特性不授予数据库权限。

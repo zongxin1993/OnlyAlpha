@@ -15,4 +15,4 @@ workspace = true
 onlyalpha-data-source-tushare = { path = ".." }
 onlyalpha-wasm-guest = { path = "../../../crates/wasm-guest" }
 onlyalpha-domain = { path = "../../../crates/domain" }
-jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
+jiff = { workspace = true, features = ["std"] }

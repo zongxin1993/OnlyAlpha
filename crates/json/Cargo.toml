@@ -14,11 +14,11 @@ default = ["schema"]
 schema = ["dep:jsonschema"]
 
 [dependencies]
-serde = { version = "=1.0.230", default-features = false, features = ["std"] }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision", "raw_value"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision", "raw_value"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-jsonschema = { version = "=0.65.0", default-features = false, features = ["arbitrary-precision"], optional = true }
+jsonschema = { workspace = true, features = ["arbitrary-precision"], optional = true }
 
 [dev-dependencies]
-sha2 = { version = "=0.11.1", default-features = false }
+sha2 = { workspace = true }

@@ -19,7 +19,7 @@ onlyalpha-domain = { path = "../domain" }
 onlyalpha-execution = { path = "../execution" }
 onlyalpha-operators = { path = "../operators" }
 onlyalpha-calculation = { path = "../calculation" }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std", "arbitrary_precision"] }
+serde_json = { workspace = true, features = ["std", "arbitrary_precision"] }
 onlyalpha-research-statistics = { path = "../research-statistics" }
 onlyalpha-universe = { path = "../universe" }
 onlyalpha-broker-virtual = { path = "../broker-virtual" }
@@ -27,8 +27,8 @@ onlyalpha-clock = { path = "../clock" }
 onlyalpha-strategy = { path = "../strategy" }
 onlyalpha-market-data = { path = "../market-data" }
 [dev-dependencies]
-bigdecimal = { version = "=0.4.11", default-features = false, features = ["std"] }
-tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+bigdecimal = { workspace = true, features = ["std"] }
+tracing = { workspace = true, features = ["std"] }
 criterion = { workspace = true }
 onlyalpha-risk = { path = "../risk" }
 
