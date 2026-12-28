@@ -74,6 +74,10 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - name: 准备锁定的依赖
               run: cargo fetch --locked
+            - name: Rustfmt 全工作区格式检查
+              run: cargo fmt --all --check
+            - name: Clippy 全工作区默认特性全部目标
+              run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
             - name: Rust 库和 Backend 单元测试
               env:
                   CARGO_NET_OFFLINE: "true"
