@@ -158,11 +158,19 @@ impl Manager {
     }
 
     pub(crate) fn journal(&self) -> impl DoubleEndedIterator<Item = &Value> {
-        self.state.journal.iter().chain(
-            self.finite
-                .iter()
-                .flat_map(|prefix| prefix.commands.iter().map(Arc::as_ref)),
-        )
+        self.state
+            .journal
+            .iter()
+            .chain(
+                self.minute
+                    .iter()
+                    .flat_map(|history| history.iter().map(Arc::as_ref)),
+            )
+            .chain(
+                self.finite
+                    .iter()
+                    .flat_map(|prefix| prefix.commands.iter().map(Arc::as_ref)),
+            )
     }
 
     pub(crate) fn check_finite_capacity(&self) -> Result<(), Error> {

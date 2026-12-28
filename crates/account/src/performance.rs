@@ -1,7 +1,7 @@
 use crate::{Manager, model::*};
 use bigdecimal::Zero;
 use onlyalpha_analytics::equity_change_rate;
-use onlyalpha_domain::time::OnlyTimestamp;
+use onlyalpha_domain::{execution_history::EconomicPages, time::OnlyTimestamp};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -86,7 +86,14 @@ impl Manager {
                     candidate.state.flags.is_empty(),
                 )
             });
-            let outcome = position.apply(candidate, command)?;
+            let outcome = if self.state.journal.is_segmented()
+                && self.state.spot.is_some()
+                && command["op"] == "SPOT_VALUATION"
+            {
+                candidate.replay_minute_valuation(command)?
+            } else {
+                position.apply(candidate, command)?
+            };
             let journal_sequence = index + 1;
             if candidate.state.journal.len() != journal_sequence {
                 return Err(err("PERFORMANCE_HISTORY_CONFLICT"));
@@ -126,7 +133,42 @@ impl Manager {
 
     /// Rebuild the whole Account path from its owning journal. Genesis time is explicit.
     pub fn performance(&self, initial_time: &OnlyTimestamp) -> Result<Performance, Error> {
+        self.build_performance(initial_time, None, |_| Ok(()))
+            .map(|(performance, _)| performance)
+    }
+
+    /// 仅冻结现货分钟账本可导出逐页复演的完整原件和指向它的绩效目录。
+    pub fn minute_spot_performance(
+        &self,
+        initial_time: &OnlyTimestamp,
+    ) -> Result<(Performance, Value), Error> {
+        self.minute_spot_performance_with(initial_time, |_| Ok(()))
+    }
+
+    /// 按期初、估值顺序借用将要封入权益页的原件。只有整次复演成功时投影才有效。
+    /// 回调失败会中断构造，不会改写账户、日志或交付部分结果。
+    pub fn minute_spot_performance_with(
+        &self,
+        initial_time: &OnlyTimestamp,
+        visit: impl FnMut(&Value) -> Result<(), Error>,
+    ) -> Result<(Performance, Value), Error> {
+        if self.state.spot.is_none()
+            || self.checkpoint_version != 5
+            || !self.state.journal.is_segmented()
+        {
+            return Err(err("ACCOUNT_MINUTE_CONFIGURATION"));
+        }
+        self.build_performance(initial_time, Some(EconomicPages::default()), visit)
+    }
+
+    fn build_performance(
+        &self,
+        initial_time: &OnlyTimestamp,
+        mut pages: Option<EconomicPages>,
+        mut visit: impl FnMut(&Value) -> Result<(), Error>,
+    ) -> Result<(Performance, Value), Error> {
         let mut candidate = self.fresh()?;
+        let mut point_count = 0usize;
         let spot = self.state.spot.is_some();
         let equity_value = |snapshot: &Value| {
             if spot && snapshot["equity"].is_null() {
@@ -190,10 +232,16 @@ impl Manager {
             } else {
                 snapshot["time"].clone()
             };
-            let mut point = json!({"sequence":points.len(),"account_sequence":snapshot["sequence"],"time":time,"source":source["kind"],"source_time":source["source_time"],"cause":source["cause"],"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred});
+            let mut point = json!({"sequence":point_count,"account_sequence":snapshot["sequence"],"time":time,"source":source["kind"],"source_time":source["source_time"],"cause":source["cause"],"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred});
             point["provenance"] = source;
             point["snapshot"] = snapshot;
-            points.push(point);
+            point_count+=1;
+            if let Some(builder) = pages.as_mut() {
+                visit(&point)?;
+                builder.push(point);
+            } else {
+                points.push(point);
+            }
             Ok(())
         })?;
         if needs_spot_valuation {
@@ -211,11 +259,21 @@ impl Manager {
         } else {
             rate(&final_equity, &initial)?
         };
-        let summary = json!({"authority":"ACCOUNT","initial_equity":formatted(&initial,self.precision),"final_equity":formatted(&final_equity,self.precision),"realized_pnl":final_snapshot["realized_pnl"],"unrealized_pnl":final_snapshot["unrealized_pnl"],"fees":final_snapshot["fees"],"net_pnl":formatted(&(&final_equity-&initial-&external),self.precision),"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred,"return_since_start":return_since_start,"high_water_mark":formatted(&peak,self.precision),"current_drawdown":current,"maximum_drawdown":maximum.map(|v|formatted(&v,8)),"drawdown_basis":"ACCOUNT_EQUITY","valuation_count":points.len(),"quality_flags":flags});
+        let summary = json!({"authority":"ACCOUNT","initial_equity":formatted(&initial,self.precision),"final_equity":formatted(&final_equity,self.precision),"realized_pnl":final_snapshot["realized_pnl"],"unrealized_pnl":final_snapshot["unrealized_pnl"],"fees":final_snapshot["fees"],"net_pnl":formatted(&(&final_equity-&initial-&external),self.precision),"external_cash_flow":formatted(&external,self.precision),"external_cash_flow_occurred":occurred,"return_since_start":return_since_start,"high_water_mark":formatted(&peak,self.precision),"current_drawdown":current,"maximum_drawdown":maximum.map(|v|formatted(&v,8)),"drawdown_basis":"ACCOUNT_EQUITY","valuation_count":point_count,"quality_flags":flags});
         let mut value = json!({"schema_version":1,"semantic_version":"ACCOUNT_PERFORMANCE@1","scope":self.config,"initial_time":genesis["time"],"account_checkpoint":checkpoint,"summary":summary});
-        value["timeline"] = Value::Array(points);
+        let original = if let Some(builder) = pages {
+            let (original, reference) =
+                builder.finish_with_reference("economic_result.account_equity_timeline");
+            value["schema_version"] = json!(2);
+            value["semantic_version"] = json!("ACCOUNT_PERFORMANCE@2");
+            value["timeline"] = reference;
+            original
+        } else {
+            value["timeline"] = Value::Array(points);
+            Value::Null
+        };
         value["id"] = json!(format!("AP-{}", hash(&value)));
-        Ok(Performance { value })
+        Ok((Performance { value }, original))
     }
 }
 #[cfg(test)]

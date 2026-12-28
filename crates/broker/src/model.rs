@@ -30,10 +30,7 @@ pub(crate) fn err(code: &str) -> Error {
     Error::new(code)
 }
 pub(crate) fn sha(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    onlyalpha_domain::execution_history::digest_hex(&Sha256::digest(bytes))
 }
 pub fn digest(v: &Value) -> String {
     sha(&onlyalpha_json::compact_bytes(v))

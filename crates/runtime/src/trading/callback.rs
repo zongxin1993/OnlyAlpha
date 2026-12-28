@@ -32,14 +32,21 @@ impl FrozenFactor {
             return onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(&binding));
         }
         if self.expression.bound_asset {
-            let binding = serde_json::json!({
-                "domain": "onlyalpha.runtime.bound_factor_asset",
-                "schema_version": 1,
-                "asset_fingerprint": self.expression.expr().fingerprint(),
-            });
-            return onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(&binding));
+            return Self::bound_expression_sha256(self.expression.expr());
         }
         onlyalpha_execution::digest(self.expression.expr().canonical().as_bytes())
+    }
+
+    /// 为已绑定的独立资产生成策略输入摘要，供认证结果和实际回调共用。
+    pub fn bound_expression_sha256(
+        expr: &onlyalpha_calculation::factor_expr::FactorExpr,
+    ) -> String {
+        let binding = serde_json::json!({
+            "domain": "onlyalpha.runtime.bound_factor_asset",
+            "schema_version": 1,
+            "asset_fingerprint": expr.fingerprint(),
+        });
+        onlyalpha_execution::digest(&onlyalpha_json::compact_bytes(&binding))
     }
 }
 

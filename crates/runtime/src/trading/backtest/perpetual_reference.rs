@@ -79,7 +79,12 @@ impl PerpetualReferences {
     ) -> Result<Self, Error> {
         let terms = &configuration.record()["perpetual"];
         let schedule = boundary(FundingSchedule::from_record(&terms["funding_schedule"]))?;
-        let cut = boundary(OnlyMarketSourceCut::read_record(
+        let read = if terms["funding_replay"].is_object() {
+            OnlyMarketSourceCut::read_replay_record
+        } else {
+            OnlyMarketSourceCut::read_record
+        };
+        let cut = boundary(read(
             &terms["source_rows"],
             terms["source_cut_sha256"]
                 .as_str()

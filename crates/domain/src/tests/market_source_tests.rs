@@ -339,3 +339,35 @@ fn source_cut_rejects_same_fact_identity_with_different_content() {
             .contains("market source duplicate or noncanonical fact")
     );
 }
+
+// 模拟原件只验证来源切片的边界、摘要和跨页身份。
+#[test]
+fn replay_cut_preserves_whole_digest_and_rejects_cross_page_duplicates() {
+    let template = source_row();
+    let padding = "x".repeat(22_000);
+    let mut rows = Value::Array(
+        (0..1441)
+            .map(|i| {
+                let mut row = template.clone();
+                let raw = if i == 1440 {
+                    "z".repeat(3 << 20)
+                } else {
+                    format!("{i}{padding}")
+                };
+                row["raw_sha256"] = json!(sha(raw.as_bytes()));
+                row["raw"] = Value::String(raw);
+                row["facts"][0]["fact_id"] = json!(format!("mark-{i}"));
+                row
+            })
+            .collect(),
+    );
+    let digest = crate::execution_history::record_digest(&rows);
+    assert!(onlyalpha_json::compact_len(&rows) > super::MAX_CUT_BYTES);
+    assert!(OnlyMarketSourceCut::read_record(&rows, &digest).is_err());
+    let cut = OnlyMarketSourceCut::read_replay_record(&rows, &digest).unwrap();
+    assert_eq!(cut.fact("mark-1440"), Some(&rows[1440]["facts"][0]));
+    rows[1440] = rows[0].clone();
+    assert!(OnlyMarketSourceCut::read_replay_record(&rows, &digest).is_err());
+    let forged = crate::execution_history::record_digest(&rows);
+    assert!(OnlyMarketSourceCut::read_replay_record(&rows, &forged).is_err());
+}

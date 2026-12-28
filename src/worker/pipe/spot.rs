@@ -74,9 +74,13 @@ fn verify_input(scope: &Value, input: &Value, digest: &str, validation: bool) ->
     if scope["run"] != input["runtime_work_id"]
         || scope["generation"] != input["generation"]
         || validation && scope["input_fingerprint"] != digest
-        || input["bars"]
-            .as_array()
-            .is_none_or(|v| v.is_empty() || v.len() > spot::MAX_ROWS)
+        || (if minute::selected(input) {
+            minute::bar_count(input).is_none()
+        } else {
+            input["bars"]
+                .as_array()
+                .is_none_or(|v| v.is_empty() || v.len() > spot::MAX_ROWS)
+        })
         || !input["binding"].is_object()
     {
         return Err(invalid());
@@ -111,40 +115,102 @@ pub(super) fn emit_minute(
     writer: &mut dyn Write,
     proof: &Value,
 ) -> Result<usize, ComputationFailure> {
-    onlyalpha_json::write_record(proof, writer, crate::publication::LIMIT)
+    // 证明是四件正文的外层封装。分帧写入时由 BlockWriter 逐块申请实际内存。
+    onlyalpha_json::write_record(proof, writer, usize::MAX)
         .map_err(ComputationFailure::ValidationEncoding)
 }
 
+// 父端只写一次，按原对象顺序逐件移交。前一件写完即可释放其值树，
+// 不让整份结果树与全部已编码分块同时驻留。子端仍按原件独立编码。
+pub(super) fn emit_owned_minute(
+    writer: &mut dyn Write,
+    proof: Value,
+) -> Result<(usize, [usize; 3]), ComputationFailure> {
+    use ComputationFailure::ValidationEncoding;
+    use onlyalpha_json::JsonError;
+    onlyalpha_json::validate_record(&proof).map_err(ValidationEncoding)?;
+    if proof["schema_version"] != 1 {
+        return Err(ValidationEncoding(JsonError::Syntax));
+    }
+    let Value::Object(members) = proof else {
+        return Err(ValidationEncoding(JsonError::Syntax));
+    };
+    let keys = [
+        "causal_evidence",
+        "close_curve",
+        "economic_result",
+        "execution_facts",
+        "schema_version",
+    ];
+    if !members.keys().map(String::as_str).eq(keys) {
+        return Err(ValidationEncoding(JsonError::Syntax));
+    }
+    let mut total = 0usize;
+    let mut tail = [0; 3];
+    for (i, (key, value)) in members.into_iter().enumerate() {
+        let separator = if i == 0 { '{' } else { ',' };
+        let prefix = format!(r#"{separator}"{key}":"#);
+        writer
+            .write_all(prefix.as_bytes())
+            .map_err(|_| ValidationEncoding(JsonError::Unavailable))?;
+        let size = emit_minute(writer, &value)?;
+        if (1..=3).contains(&i) {
+            tail[i - 1] = size;
+        }
+        total = total
+            .checked_add(prefix.len())
+            .and_then(|n| n.checked_add(size))
+            .ok_or(ValidationEncoding(JsonError::ResourceLimit))?;
+    }
+    writer
+        .write_all(b"}")
+        .map_err(|_| ValidationEncoding(JsonError::Unavailable))?;
+    Ok((
+        total
+            .checked_add(1)
+            .ok_or(ValidationEncoding(JsonError::ResourceLimit))?,
+        tail,
+    ))
+}
+
 fn recompute(
-    input: &Value,
+    input: Value,
     objects: [Vec<u8>; 4],
     image: &str,
     memory: Option<&AttemptMemory>,
 ) -> Result<(Members, Option<EconomicDigests>), ComputationFailure> {
     let Some(memory) = memory else {
-        return Ok((validation_body(input, objects, image)?, None));
+        return Ok((validation_body(&input, objects, image)?, None));
     };
     let mut blocks = Blocks::default();
     let mut writer = BlockWriter {
         blocks: &mut blocks,
         reserve: |bytes| memory.charge_block(bytes),
     };
-    let (length, digests) = if minute::selected(input) {
+    let (length, digests, tail) = if minute::selected(&input) {
         use onlyalpha_domain::execution_history::record_digest;
         let proof = minute::compute(input, objects, image)?;
-        let length = emit_minute(&mut writer, &proof)?;
         let digests = EconomicDigests {
             result: record_digest(&proof["economic_result"]),
             trace: record_digest(&proof["execution_facts"]),
         };
-        (length, digests)
+        let (length, tail) = emit_owned_minute(&mut writer, proof)?;
+        (length, digests, tail)
     } else {
-        let proof = spot::compute(input, objects, image)?;
+        let proof = spot::compute(&input, objects, image)?;
         (
             encode_completion(&proof, &mut writer)?,
             EconomicDigests::from_proof(&proof)?,
+            [
+                onlyalpha_json::measure(&proof.close_curve(), usize::MAX)
+                    .map_err(ComputationFailure::ValidationEncoding)?,
+                onlyalpha_json::compact_len(proof.session().economic_result()),
+                onlyalpha_json::measure(&proof.execution_facts(), usize::MAX)
+                    .map_err(ComputationFailure::ValidationEncoding)?,
+            ],
         )
     };
+    blocks.tail = tail;
     let body = Members::Spot(blocks);
     if length != body.len() {
         return Err(crate::runtime_generation::Error::Corrupt.into());
@@ -250,14 +316,28 @@ pub(super) fn child(
     let image = image.ok_or_else(invalid)?;
     let digest = sha256_hex(&encode(&header, META)?);
     let [history, config, snapshot, execution, document] =
-        receive(input, &PARTS, &header["parts"])?;
+        receive_parts(input, &PARTS, &header["parts"])?;
     let work = document.len().checked_mul(64).ok_or_else(invalid)?;
     let record = onlyalpha_json::parse_value_with_work_limit(&document, &INPUT_LIMITS, work)
         .map_err(|_| invalid())?;
     if encode(&record, DOCUMENT)? != document {
         return Err(invalid());
     }
-    verify_input(scope, &record, &sha256_hex(&document), validation)?;
+    let record = if record.get("minutes").is_some() {
+        super::minute_pages::receive(input, record)?
+    } else {
+        eof(input)?;
+        if minute::selected(&record) {
+            return Err(invalid());
+        }
+        record
+    };
+    verify_input(
+        scope,
+        &record,
+        &onlyalpha_domain::execution_history::record_digest(&record),
+        validation,
+    )?;
     drop(document);
     let objects = [history, config, snapshot, execution];
     if validation {
@@ -265,7 +345,7 @@ pub(super) fn child(
         return write_success(out, &digest, true, &body);
     }
     if minute::selected(&record) {
-        return match minute::compute(&record, objects, image).map_err(ComputationFailure::from) {
+        return match minute::compute(record, objects, image).map_err(ComputationFailure::from) {
             Ok(proof) => stream_completion(out, &digest, |writer| emit_minute(writer, &proof)),
             Err(error) => reject_computation(out, &digest, error),
         };
@@ -313,16 +393,30 @@ type Reply = Result<Option<Computed>, TransferError>;
 impl Transfer {
     pub(in crate::worker) fn new(
         scope: Value,
-        input: Value,
+        mut input: Value,
         objects: Option<[Vec<u8>; 4]>,
         validation: bool,
     ) -> io::Result<Self> {
         let mut document = Vec::new();
         let header = if let Some(originals) = &objects {
             verify_scope(&scope, validation)?;
-            onlyalpha_json::check_encoding_limits(&input, &INPUT_LIMITS).map_err(|_| invalid())?;
-            document = encode(&input, DOCUMENT)?;
-            verify_input(&scope, &input, &sha256_hex(&document), validation)?;
+            if minute::selected(&input) {
+                let meta = super::minute_pages::metadata(&mut input)?;
+                onlyalpha_json::check_encoding_limits(&meta, &INPUT_LIMITS)
+                    .map_err(|_| invalid())?;
+                document = encode(&meta, DOCUMENT)?;
+                verify_input(
+                    &scope,
+                    &input,
+                    meta["sha256"].as_str().ok_or_else(invalid)?,
+                    validation,
+                )?;
+            } else {
+                onlyalpha_json::check_encoding_limits(&input, &INPUT_LIMITS)
+                    .map_err(|_| invalid())?;
+                document = encode(&input, DOCUMENT)?;
+                verify_input(&scope, &input, &sha256_hex(&document), validation)?;
+            }
             let parts = PARTS
                 .into_iter()
                 .zip(originals.iter().chain([&document]))
@@ -379,6 +473,9 @@ impl Transfer {
                 )
                 .map_err(|_| Failure::Process)?;
             }
+            if minute::selected(&self.input) {
+                super::minute_pages::send(&mut input, &self.input).map_err(|_| Failure::Process)?;
+            }
         }
         // Both child decoders require EOF. A write which crossed the permit
         // deadline must not be closed as a complete, authorized request.
@@ -390,7 +487,7 @@ impl Transfer {
         drop(self.document);
         if let Some(objects) = self.objects {
             verify_response(&mut output, &self.header, self.validation, || {
-                recompute(&self.input, objects, image, memory)
+                recompute(self.input, objects, image, memory)
             })
         } else {
             let digest = sha256_hex(&self.header);

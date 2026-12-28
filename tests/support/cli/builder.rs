@@ -6,6 +6,8 @@ type Result<T> = std::result::Result<T, Error>;
 #[path = "../../../src/runtime_generation/build_evidence/manifest.rs"]
 mod manifest;
 
+// 此处模拟普通部署，单映像只允许在明确绑定开发库的构建中使用。
+const SLOTS: &[&str] = &["A", "B"];
 const TARGET: &str = "aarch64-apple-darwin";
 const COMPILER: &str = "rustc 1.99.1 (aaaaaaaaa 2026-10-13)\n\
     binary: rustc\ncommit-hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\

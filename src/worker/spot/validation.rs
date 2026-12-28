@@ -46,6 +46,7 @@ impl ExecutionPort for ReadOnly<'_> {
 #[derive(Clone, Copy)]
 enum Window<'a> {
     Average(&'a OnlyDecimal),
+    MinuteAverage(&'a OnlyDecimal),
     Minute,
 }
 
@@ -127,7 +128,7 @@ impl StrategyPort for ValidateCallback<'_> {
             &[],
         )?;
         let action = match self.window {
-            Window::Average(target) => {
+            Window::Average(target) | Window::MinuteAverage(target) => {
                 if decision.order_intent().is_some()
                     || decision.quantity().is_some_and(|q| {
                         (!q.is_zero() && q != target) || values.iter().any(|v| v.value().is_none())
@@ -185,7 +186,7 @@ impl Run {
 pub(crate) fn validate_minute(
     replay: &SingleInstrumentReplay,
     strategy: &NativeInstrumentStrategy,
-    factors: &[FrozenFactor; 1],
+    factors: &[FrozenFactor],
     initial_cash: &OnlyDecimal,
 ) -> Result<Value> {
     let panel = replay.panel();
@@ -200,8 +201,70 @@ pub(crate) fn validate_minute(
         strategy,
         factors,
         initial_cash,
-        Window::Minute,
+        if factors.len() == 2 {
+            let Some(StrategyParameter::Decimal(q)) =
+                strategy.definition().params().get("target_quantity")
+            else {
+                return Err(Error::Invalid);
+            };
+            Window::MinuteAverage(q)
+        } else {
+            Window::Minute
+        },
     )
+}
+
+fn window_values(
+    expr: &onlyalpha_calculation::factor_expr::FactorExpr,
+    columns: &std::collections::BTreeMap<
+        String,
+        Vec<Option<onlyalpha_operators::algebra::Decimal>>,
+    >,
+    window: Window<'_>,
+    through: usize,
+) -> Result<Vec<Option<onlyalpha_operators::algebra::Decimal>>> {
+    // 分页仅用于已验证的 $close 和单层收盘均线。每页只重算其首个输出所需的过去输入。
+    let width = match window {
+        Window::Average(_) => through.max(1),
+        Window::Minute | Window::MinuteAverage(_) => 1440,
+    };
+    let overlap = expr.minimum_observations().saturating_sub(1);
+    let mut values = Vec::with_capacity(through);
+    for begin in (0..through).step_by(width) {
+        let end = through.min(begin + width);
+        let from = begin.saturating_sub(overlap);
+        let page = columns
+            .iter()
+            .map(|(name, cells)| (name.clone(), cells[from..end].to_vec()))
+            .collect();
+        let evaluated = checked(expr.evaluate_vector(&page))?;
+        if evaluated.len() != end - from {
+            return Err(Error::RuleExecution);
+        }
+        values.extend(evaluated.into_iter().skip(begin - from));
+    }
+    Ok(values)
+}
+
+#[test]
+fn minute_capacity_rolling_vector_retains_the_previous_close_prefix() {
+    use onlyalpha_operators::algebra::{Decimal, MAX_CELLS};
+    let mean = onlyalpha_calculation::factor_expr::FactorExpr::compile("Mean($close, 20)").unwrap();
+    let n = MAX_CELLS + 1;
+    // 仅检验向量预算，稀疏列中插入两个独立的完整窗口，不做历史回测。
+    let mut close = vec![None; n];
+    for end in [1441, n] {
+        close[end - 20..end].fill(Some(Decimal::from(1)));
+        close[end - 1] = Some(Decimal::from(21));
+    }
+    let columns = std::collections::BTreeMap::from([("close".into(), close)]);
+    let target = "1".parse().unwrap();
+    let values = window_values(&mean, &columns, Window::MinuteAverage(&target), n).unwrap();
+    assert_eq!(values.len(), n);
+    assert_eq!(values[1439], None);
+    assert_eq!(values[1440], Some(Decimal::from(2)));
+    assert_eq!(values[n - 1], Some(Decimal::from(2)));
+    assert_eq!(values.iter().flatten().count(), 2);
 }
 
 fn validate_window(
@@ -227,8 +290,18 @@ fn validate_window(
         {
             ("ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1", *slow)
         }
+        (Window::MinuteAverage(_), [fast, slow])
+            if n >= 3
+                && fast < slow
+                && n >= *slow
+                && factors
+                    .iter()
+                    .all(|f| crate::factor_build::is_close_mean(f.expression.expr())) =>
+        {
+            ("ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1", *slow)
+        }
         (Window::Minute, [1])
-            if n == 1440
+            if n >= 3
                 && factors[0].expression.name() == "close"
                 && factors[0].expression.expr().canonical() == "$close" =>
         {
@@ -237,21 +310,18 @@ fn validate_window(
         _ => return Err(Error::Invalid),
     };
     let split = n / 2;
-    let prefix = columns
-        .iter()
-        .map(|(name, cells)| (name.clone(), cells[..split].to_vec()))
-        .collect();
     let mut vectors = Vec::new();
     for (factor, &minimum) in factors.iter().zip(&minima) {
         let expr = factor.expression.expr();
-        let values = checked(expr.evaluate_vector(columns))?;
+        let evaluate = |through| window_values(expr, columns, window, through);
+        let values = evaluate(n)?;
         if values.len() != n
             || (matches!(window, Window::Minute) && columns.get("close") != Some(&values))
             || values
                 .iter()
                 .enumerate()
                 .any(|(i, value)| value.is_some() != (i + 1 >= minimum))
-            || checked(expr.evaluate_vector(&prefix))? != values[..split]
+            || evaluate(split)? != values[..split]
         {
             return Err(Error::RuleExecution);
         }
@@ -317,7 +387,7 @@ fn validate_window(
     {
         return Err(Error::RuleExecution);
     }
-    let digest = |record: &Value| sha256_hex(&onlyalpha_json::compact_bytes(record));
+    let digest = onlyalpha_domain::execution_history::record_digest;
     Ok(json!({
         "schema_version":1,"contract":contract,
         "observations":n,"minimum_observations":minima,"complete_rows":n+1-complete_after,

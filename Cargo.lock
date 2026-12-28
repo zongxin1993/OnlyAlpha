@@ -2360,8 +2360,10 @@ dependencies = [
 name = "onlyalpha-domain"
 version = "0.11.1"
 dependencies = [
+ "base64",
  "bigdecimal",
  "criterion",
+ "flate2",
  "jiff 0.2.38",
  "num-integer",
  "onlyalpha-json",

@@ -5,9 +5,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel, identifiers::OnlyClusterId, instrument::OnlyInstrument,
     time::OnlyTimestamp, value::OnlyMoney,
 };
-use onlyalpha_execution::{
-    CompletedWorkingState, Components, Error, WorkingState, WorkingStep, digest,
-};
+use onlyalpha_execution::{CompletedWorkingState, Components, Error, WorkingState, WorkingStep};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,12 +20,13 @@ mod spot_cumulative_tests;
 mod spot_reconciliation_tests;
 #[path = "trading/spot_replay.rs"]
 mod spot_replay;
+pub use spot_replay::SpotRecovery;
 
 fn error(code: &str) -> Error {
     Error(code.into())
 }
 pub(crate) fn fingerprint(v: &Value) -> String {
-    digest(&onlyalpha_json::compact_bytes(v))
+    onlyalpha_domain::execution_history::record_digest(v)
 }
 pub(crate) fn sha(s: &str) -> bool {
     s.len() == 64
@@ -315,10 +314,12 @@ impl RunBinding {
 #[derive(Clone, Debug)]
 pub struct TradingInput {
     value: Value,
+    encoded_bytes: usize,
 }
 impl TradingInput {
     pub fn from_record(value: Value) -> Result<Self, Error> {
-        if onlyalpha_json::compact_len(&value) > 65536
+        let encoded_bytes = onlyalpha_json::compact_len(&value);
+        if encoded_bytes > 65536
             || value["schema_version"] != 1
             || !matches!(
                 value["op"].as_str(),
@@ -340,7 +341,10 @@ impl TradingInput {
         {
             return Err(error("MEMORY_INPUT_INVALID"));
         }
-        Ok(Self { value })
+        Ok(Self {
+            value,
+            encoded_bytes,
+        })
     }
     pub fn record(&self) -> &Value {
         &self.value
@@ -357,6 +361,9 @@ impl AppliedEvent {
     }
     pub fn input(&self) -> &Value {
         self.step.input()
+    }
+    pub(crate) fn input_fingerprint(&self) -> &str {
+        self.step.input_fingerprint()
     }
     pub fn record(&self) -> Value {
         let mut record = json!({"schema_version":1,"sequence":self.sequence(),"transaction":format!("ETX-{}",self.step.input_fingerprint())});
@@ -378,6 +385,7 @@ pub struct Session {
     economic_through: Option<OnlyTimestamp>,
     acknowledged: usize,
     encoded_bytes: usize,
+    execution_page_start: usize,
     preflight_peak: (usize, usize),
     healthy: bool,
 }
@@ -389,7 +397,7 @@ fn charged_execution_bytes(
     next_open: bool,
 ) -> Result<usize, Error> {
     let next = used
-        .checked_add(onlyalpha_json::compact_len(input.record()))
+        .checked_add(input.encoded_bytes)
         .ok_or_else(|| error("MEMORY_EXECUTION_OVERFLOW"))?;
     let count = facts
         .checked_add(1)
@@ -416,6 +424,16 @@ pub struct CompletedSession {
     facts: Vec<Arc<AppliedEvent>>,
 }
 impl CompletedSession {
+    /// 消费已完成会话，依次移交经济结果、账户检查点、权益点和按原顺序应用的输入。
+    pub fn into_result_parts(self) -> (Value, Value, Vec<Value>, Vec<Value>) {
+        let (result, checkpoint, points) = self.state.into_result_parts();
+        let inputs = self
+            .facts
+            .into_iter()
+            .map(|event| Arc::unwrap_or_clone(event).step.into_input())
+            .collect();
+        (result, checkpoint, points, inputs)
+    }
     pub fn binding(&self) -> &RunBinding {
         &self.binding
     }
@@ -437,7 +455,12 @@ impl CompletedSession {
 }
 impl Session {
     pub fn new(configuration: &RunConfiguration, binding: &RunBinding) -> Result<Self, Error> {
-        if binding.record()["configuration"] != configuration.fingerprint() {
+        if binding.record()["configuration"] != configuration.fingerprint()
+            || configuration
+                .record()
+                .get("minute_input_pin")
+                .is_some_and(|pin| *pin != binding.record()["input_pin"])
+        {
             return Err(error("MEMORY_BINDING_MISMATCH"));
         }
         let state = WorkingState::for_run(configuration.record().clone(), binding.fingerprint())?;
@@ -478,6 +501,7 @@ impl Session {
             economic_through: None,
             acknowledged: 0,
             encoded_bytes: 0,
+            execution_page_start: 0,
             preflight_peak: (0, 0),
             healthy: true,
         }
@@ -607,7 +631,8 @@ impl Session {
         let original = broker.original();
         let observed = match original.observed(fact.identity()) {
             Err(err) if err.to_string() == "BROKER_FACT_CONFLICT" => {
-                self.spot_originals.reserve(input.record())?;
+                self.spot_originals
+                    .reserve(input.encoded_bytes, self.spot_market_count)?;
                 self.reconciling_venue_facts.insert(fact.identity().into());
                 self.spot_originals
                     .record(broker, self.sequence(), input, false);
@@ -641,7 +666,8 @@ impl Session {
             }
             return Ok(Arc::clone(prior));
         }
-        self.spot_originals.reserve(input.record())?;
+        self.spot_originals
+            .reserve(input.encoded_bytes, self.spot_market_count)?;
         let before = self.sequence();
         let evidence = match self
             .state
@@ -704,7 +730,8 @@ impl Session {
         });
         let was_pending = self.reconciling_venue_facts.contains(fact.identity());
         if was_pending == resolved {
-            self.spot_originals.reserve(&raw)?;
+            self.spot_originals
+                .reserve(onlyalpha_json::compact_len(&raw), self.spot_market_count)?;
             self.spot_originals.record_fee(broker, self.sequence(), raw);
             if resolved {
                 self.reconciling_venue_facts.remove(fact.identity());
@@ -812,12 +839,27 @@ impl Session {
             self.healthy = true;
             return Ok(Arc::clone(original));
         }
-        let next = charged_execution_bytes(
-            self.encoded_bytes,
-            self.facts.len(),
+        // 交易会话贯穿整个冻结区间。只切换计量窗口，累计字节仍用于预检与复核。
+        let cfg = self.configuration.record();
+        let segmented = cfg.get("minute_input_pin").is_some();
+        let count = if segmented {
+            self.facts.len() % 1440
+        } else {
+            self.facts.len()
+        };
+        let base = if segmented && count == 0 {
+            self.encoded_bytes
+        } else {
+            self.execution_page_start
+        };
+        let overflow = || error("MEMORY_EXECUTION_OVERFLOW");
+        let page = charged_execution_bytes(
+            self.encoded_bytes.checked_sub(base).ok_or_else(overflow)?,
+            count,
             input,
-            self.configuration.record()["schema_version"] == 5,
+            cfg["schema_version"] == 5,
         )?;
+        let next = base.checked_add(page).ok_or_else(overflow)?;
         // 当前输入可能随后被业务拒绝，预检峰值不能由留存历史倒推。
         self.preflight_peak.0 = self.preflight_peak.0.max(self.facts.len() + 1);
         self.preflight_peak.1 = self.preflight_peak.1.max(next);
@@ -861,6 +903,7 @@ impl Session {
         {
             self.economic_through = Some(time);
         }
+        self.execution_page_start = base;
         self.encoded_bytes = next;
         self.healthy = true;
         Ok(event)
@@ -874,8 +917,11 @@ impl Session {
         self.state.account_snapshot()
     }
     pub fn position_order_view(&self) -> Result<Value, Error> {
+        self.position_order_book().cloned()
+    }
+    pub(crate) fn position_order_book(&self) -> Result<&Value, Error> {
         self.ready()?;
-        self.state.position_order_view()
+        self.state.position_order_book()
     }
     pub(crate) fn current_exposure_book(&self) -> Result<&Value, Error> {
         self.ready()?;
@@ -884,6 +930,33 @@ impl Session {
     pub(crate) fn position_checkpoint_fingerprint(&self) -> Result<String, Error> {
         self.ready()?;
         self.state.position_checkpoint_fingerprint()
+    }
+    fn portfolio_context(
+        &self,
+        at: &onlyalpha_domain::time::OnlyTimestamp,
+    ) -> Result<(&str, &Value), Error> {
+        if self.economic_through.as_ref().is_some_and(|last| last > at) {
+            return Err(error("TRADING_PORTFOLIO_BOOK_FUTURE_FACT"));
+        }
+
+        let profiles = self.configuration.record()["profiles"]
+            .as_object()
+            .filter(|profiles| profiles.len() == 1)
+            .ok_or_else(|| error("TRADING_PORTFOLIO_CONFIG"))?;
+        let (cluster, _) = profiles.iter().next().expect("one profile");
+        let book = self.position_order_book()?;
+        Ok((cluster, book))
+    }
+
+    // 策略刚读取了同一时点的账户。空委托集无需再次构造账户和组合。
+    pub(crate) fn no_active_orders_at(
+        &self,
+        at: &onlyalpha_domain::time::OnlyTimestamp,
+    ) -> Result<bool, Error> {
+        let (_, book) = self.portfolio_context(at)?;
+        Ok(book["active_order_ids"]
+            .as_array()
+            .is_some_and(Vec::is_empty))
     }
     /// Read current portfolio positions and all unfinished orders from the economic owners.
     /// `eligible` comes from the caller's reference-data cut for the same event time.
@@ -895,22 +968,9 @@ impl Session {
         use onlyalpha_domain::execution::OnlyOrderSnapshot;
         use onlyalpha_strategy::callback::{OpenOrder, OpenOrderStatus};
 
-        if self.economic_through.as_ref().is_some_and(|last| last > at) {
-            return Err(error("TRADING_PORTFOLIO_BOOK_FUTURE_FACT"));
-        }
-
-        let profiles = self.configuration.record()["profiles"]
-            .as_object()
-            .filter(|profiles| profiles.len() == 1)
-            .ok_or_else(|| error("TRADING_PORTFOLIO_CONFIG"))?;
-        let (cluster, _) = profiles.iter().next().expect("one profile");
-        let book = self.position_order_view()?;
-        let account = crate::trading::finite_owner::account_at(
-            cluster,
-            at,
-            &self.account_snapshot()?,
-            &book,
-        )?;
+        let (cluster, book) = self.portfolio_context(at)?;
+        let account =
+            crate::trading::finite_owner::account_at(cluster, at, &self.account_snapshot()?, book)?;
         let orders = book["active_order_ids"]
             .as_array()
             .ok_or_else(|| error("TRADING_PORTFOLIO_OPEN_ORDER"))?
@@ -1024,6 +1084,27 @@ impl Session {
         final_ns: i64,
         broker_head: Option<&str>,
     ) -> Result<CompletedSession, Error> {
+        let (state, binding, facts) = self.into_completion(initial_ns, final_ns)?;
+        let inputs = facts.iter().map(|f| f.input()).collect::<Vec<_>>();
+        let state = state.finish_with_input_refs(
+            &inputs,
+            binding.record(),
+            initial_ns,
+            final_ns,
+            broker_head,
+        )?;
+        Ok(CompletedSession {
+            binding,
+            state,
+            facts,
+        })
+    }
+
+    fn into_completion(
+        self,
+        initial_ns: i64,
+        final_ns: i64,
+    ) -> Result<(WorkingState, RunBinding, Vec<Arc<AppliedEvent>>), Error> {
         self.ready()?;
         if let Some(cut) = &self.spot_market
             && (cut.performance_window()? != (initial_ns, final_ns)
@@ -1037,24 +1118,8 @@ impl Session {
         if self.acknowledged != self.facts.len() {
             return Err(error("MEMORY_EVENTS_NOT_DRAINED"));
         }
-        // 会话已停止接收输入。收尾从原应用事实逐项复核，无须再保留去重索引和场所回放材料。
-        drop(self.identities);
-        drop(self.broker_facts);
-        drop(self.spot_originals);
-        drop(self.spot_market);
-        let inputs = self.facts.iter().map(|f| f.input()).collect::<Vec<_>>();
-        let state = self.state.finish_with_input_refs(
-            &inputs,
-            self.binding.record(),
-            initial_ns,
-            final_ns,
-            broker_head,
-        )?;
-        Ok(CompletedSession {
-            binding: self.binding,
-            state,
-            facts: self.facts,
-        })
+        // 仅移交收尾所需的所有者和应用事实，先释放索引和场所材料。
+        Ok((self.state, self.binding, self.facts))
     }
 }
 

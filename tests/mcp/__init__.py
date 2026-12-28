@@ -5,12 +5,14 @@ from pathlib import Path
 from support import _backend_checks as backend
 
 
-def run(*, linux=False) -> int:
+def check_inventory() -> None:
     cases = {p.name for p in Path(__file__).parent.glob("test_*") if p.suffix in (".rs", ".py")}
     if cases != {"test_mcp_transport.rs", "test_mcp_publication.rs"}:
         raise ValueError(f"MCP 测试缺失或未登记 {sorted(cases)}")
-    if linux:
-        return backend.linux_test("storage-admission", {backend.HTTP_PUBLICATION})
+
+
+def run() -> int:
+    check_inventory()
     return backend.run_backend_tests("lib", None, lib_cases={
         "http::service::mcp_tests::negotiates_and_filters_the_actual_catalog",
         "http::service::mcp_tests::rejects_invalid_envelopes_before_dispatch",

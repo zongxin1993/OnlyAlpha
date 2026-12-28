@@ -15,7 +15,13 @@ fn fixed(value: BigDecimal) -> String {
 }
 
 fn statistics(result: &Value, facts: &Value, benchmark: &Value, binding: &Value) -> Result<Value> {
-    let mut stats = spot::statistics(result, 1440)?;
+    let rows = usize::try_from(
+        binding["result_plan"]["members"][1]["rows"]
+            .as_u64()
+            .ok_or(Error::Integrity)?,
+    )
+    .map_err(|_| Error::Integrity)?;
+    let mut stats = spot::statistics(result, rows)?;
     let mut cycles = 0_u64;
     for allocation in array(&result["final_allocations"])? {
         // 与 Execution 的已核验净仓簿相同，尚未平仓的末轮不计入闭仓周期。
@@ -33,7 +39,7 @@ fn statistics(result: &Value, facts: &Value, benchmark: &Value, binding: &Value)
     if perpetual {
         let flows = facts["funding"]
             .as_object()
-            .filter(|v| v.len() == 3)
+            .filter(|v| rows % 480 == 0 && v.len() == rows / 480)
             .ok_or(Error::Integrity)?;
         let mut net = BigDecimal::from(0);
         for (id, flow) in flows {
@@ -81,14 +87,44 @@ fn statistics(result: &Value, facts: &Value, benchmark: &Value, binding: &Value)
     Ok(stats)
 }
 
-pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result<Checked> {
+fn axis_digest(rows: impl Iterator<Item = Result<Value>>) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"[");
+    for (i, row) in rows.enumerate() {
+        if i > 0 {
+            hash.update(b",");
+        }
+        hash.update(onlyalpha_json::compact_bytes(&row?));
+    }
+    hash.update(b"]");
+    Ok(hash.finalize().iter().map(|v| format!("{v:02x}")).collect())
+}
+
+// 仅使用本次 inspect 从成员原文重新计算并核对过的摘要。
+// parse 仍逐件确认规范编码，复演仍核对完整经济内容。
+fn determinism(links: &Value) -> Result<String> {
+    Ok(hash(&json!([
+        "ONLYALPHA_MINUTE_DETERMINISM_V1",
+        text(&links["execution_facts"])?,
+        text(&links["close_curve"])?,
+        text(&links["economic_result"])?,
+    ])))
+}
+
+pub(super) fn inspect(
+    binding: &Value,
+    members: &[Member],
+    body: &str,
+    links: &Value,
+) -> Result<Checked> {
     let mut cause = parse(body)?;
     let input = cause["input"].take();
-    let calc = retained(&input).map_err(|_| Error::Integrity)?;
+    ensure(cause["contract"] == "ONLYALPHA_MINUTE_CAUSAL_V2")?;
+    let (calc, replay) = retained(&input).map_err(|_| Error::Integrity)?;
     let strategy_definition = hash(&input["definition"]);
     ensure(
-        cause["contract"] == "ONLYALPHA_MINUTE_CAUSAL_V1"
-            && cause.as_object().is_some_and(|v| v.len() == 3)
+        cause.as_object().is_some_and(|v| v.len() == 3)
             && binding["input_fingerprint"] == hash(&input)
             && input["binding"] == execution_binding(&calc, &input)
             && binding["scope"]["run_id"] == calc["run_id"]
@@ -99,42 +135,46 @@ pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result
             && binding["release_manifest_fingerprint"]
                 == input["release"]["release_manifest_fingerprint"],
     )?;
+    drop(input);
     let mut payload = json!({});
     payload["causal_evidence"] = cause["evidence"].take();
     for key in ["execution_facts", "economic_result", "close_curve"] {
         payload[key] = parse(content(members, key)?)?;
     }
-    calculation::validate_result(&calc, &payload).map_err(|_| Error::Mismatch)?;
+    // 确定性身份绑定实际发布原文。仅展开执行输入一次，权益原件按页消费。
+    let (event_count, event_axis) =
+        calculation::validate_verified(&calc, &payload, replay, |events| {
+            (
+                events.len(),
+                axis_digest(
+                    events
+                        .iter()
+                        .enumerate()
+                        .map(|(i, event)| Ok(json!([i + 1, text(&event["op"])?, hash(event)]))),
+                ),
+            )
+        })
+        .map_err(|_| Error::Mismatch)?;
     let plan = &binding["result_plan"]["members"];
     let curve = &payload["close_curve"];
     let rows = array(&curve["rows"])?;
-    ensure(rows.len() == 1440 && plan[1]["rows"] == rows.len())?;
+    ensure(!rows.is_empty() && plan[1]["rows"] == rows.len())?;
     let mut start = calc["start_ns"].as_i64().ok_or(Error::Integrity)?;
-    let mut axis = Vec::with_capacity(rows.len());
-    for point in rows {
+    let axis = axis_digest(rows.iter().map(|point| {
         let end = start.checked_add(60_000_000_000).ok_or(Error::Integrity)?;
         ensure(point["timestamp_ns"] == end)?;
-        axis.push(json!([start.to_string(), end.to_string()]));
+        let row = json!([start.to_string(), end.to_string()]);
         start = end;
-    }
-    ensure(plan[1]["axis"] == hash(&Value::Array(axis)) && calc["end_ns"] == start)?;
+        Ok(row)
+    }))?;
+    ensure(plan[1]["axis"] == axis && calc["end_ns"] == start)?;
     let facts = &payload["execution_facts"];
-    let events = array(&facts["inputs"])?;
-    ensure(!events.is_empty())?;
-    let mut axis = Vec::with_capacity(events.len());
-    for (i, event) in events.iter().enumerate() {
-        axis.push(json!([i + 1, text(&event["op"])?, hash(event)]));
-    }
+    ensure(event_count > 0)?;
     let mut desc = plan[3].clone();
-    desc["rows"] = json!(events.len());
-    desc["axis"] = json!(hash(&Value::Array(axis)));
+    desc["rows"] = json!(event_count);
+    desc["axis"] = Value::String(event_axis?);
     let evidence = sha256_hex(content(members, "causal_evidence")?.as_bytes());
-    let determinism = hash(&json!([
-        "ONLYALPHA_MINUTE_DETERMINISM_V1",
-        hash(facts),
-        hash(curve),
-        hash(&payload["economic_result"])
-    ]));
+    let determinism = determinism(links)?;
     let statistics = statistics(
         &payload["economic_result"],
         facts,
@@ -150,4 +190,34 @@ pub(super) fn inspect(binding: &Value, members: &[Member], body: &str) -> Result
         facts: Some(desc),
         statistics: Some(statistics),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn member_bytes_preserve_the_original_minute_determinism_digest() {
+    let bodies = [
+        ("execution_facts", json!({"op":"入账","cash":"100.00"})),
+        (
+            "close_curve",
+            json!({"rows":[{"timestamp_ns":60_000_000_000_i64}]}),
+        ),
+        ("economic_result", json!({"events":[true,null,"\\\""]})),
+    ];
+    let members = bodies
+        .iter()
+        .map(|(key, body)| Member {
+            key: key.to_string(),
+            content: compact_text(body),
+            descriptor: String::new(),
+        })
+        .collect::<Vec<_>>();
+    let expected = hash(&json!([
+        "ONLYALPHA_MINUTE_DETERMINISM_V1",
+        hash(&bodies[0].1),
+        hash(&bodies[1].1),
+        hash(&bodies[2].1)
+    ]));
+    assert_eq!(determinism(&member_links(&members)).unwrap(), expected);
+    assert!(determinism(&member_links(&members[1..])).is_err());
+    assert!(parse(&format!(" {}", members[0].content)).is_err());
 }

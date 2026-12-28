@@ -54,6 +54,12 @@ pub(super) fn check_input_spot_equity() {
             expected_digest,
         )
     };
+    let mut extra = run.checkpoint.clone();
+    extra["unexpected"] = json!(true);
+    assert!(restore(&extra, &digest(&extra)).is_err());
+    let mut extra = run.checkpoint.clone();
+    extra["market"]["unexpected"] = json!(true);
+    assert!(restore(&extra, &digest(&extra)).is_err());
     let restore_valued_prefix = || {
         let (mut restored, broker) = restore(&run.checkpoint, &run.checkpoint_digest).unwrap();
         for sequence in 1..=restored.sequence() {
@@ -67,6 +73,27 @@ pub(super) fn check_input_spot_equity() {
         .unwrap();
     assert_eq!(restored.economic_result(), report);
     assert_eq!(restored.equity_points(), points);
+    let check = |result: &Value, curve: &[Value], account: &Value| {
+        let (session, broker) = restore_valued_prefix();
+        session.verify_spot_replay(
+            broker,
+            &run.source_bytes,
+            &run.source_digest,
+            result,
+            curve,
+            account,
+        )
+    };
+    let account = restored.account_checkpoint();
+    check(report, points, account).unwrap();
+    let mut changed = report.clone();
+    changed["facts"][0]["input"]["time"] = json!(-1);
+    assert!(check(&changed, points, account).is_err());
+    assert!(check(report, &points[1..], account).is_err());
+    assert!(check(report, points, &Value::Null).is_err());
+    let mut changed = report.clone();
+    changed["source"]["broker_source_head"] = json!("0".repeat(64));
+    assert!(check(&changed, points, account).is_err());
     assert_eq!(report["source"]["broker_source_head"], {
         let source: Value = serde_json::from_slice(&run.source_bytes).unwrap();
         source["head"].clone()

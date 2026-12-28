@@ -3,7 +3,7 @@ from __future__ import annotations
 from support._backend_checks import (
     ADMISSION_GROUPS, CLAIM_SCHEDULE, CONFIGURED_PREFLIGHT, CONTROL_CASES, CURRENT_ADMISSION, FAULT_GROUPS, LINUX_INPUTS,
     LINUX_INPUT_DIGESTS, TARGET_WORKER_CASES, LOCAL_GROUPS, PRIVATE_PROBES, PROBE, READINESS,
-    READINESS_CASE, SOURCE_EXECUTION, STOP_CHANNEL, TAKEOVER_DISCOVERY, TAKEOVER_GROUPS, TREE, TREE_CASE,
+    READINESS_CASE, SOURCE_EXECUTION, STOP_CHANNEL, TAKEOVER_ISSUE_CASES, TAKEOVER_GROUPS, TREE, TREE_CASE,
     PUBLICATION_OBSERVATION, WORKER_SCHEDULE_CASES, WORKER_STORAGE_CASES, check_fault_scenarios, diagnostic_scope,
 )
 
@@ -240,7 +240,7 @@ def selected_cases(area, case, group):
                          | (STOP_CHANNEL if group == "stop-channel" else set())
                          | (READINESS_CASE if group == READINESS else TREE_CASE if group == TREE else set())),
         "storage-admission": (ADMISSION_GROUPS, CURRENT_ADMISSION | {SOURCE_EXECUTION}),
-        "storage-takeover": (TAKEOVER_GROUPS, TAKEOVER_DISCOVERY),
+        "storage-takeover": (TAKEOVER_GROUPS, TAKEOVER_ISSUE_CASES),
     }
     if area not in selectors:
         raise ValueError("该区域不支持定向验证")

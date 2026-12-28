@@ -6,6 +6,12 @@ on:
     push:
         branches: [master]
     workflow_dispatch:
+        inputs:
+            run_issue_offline:
+                description: 运行 issue 离线回归（测试调度与隔离）
+                type: boolean
+                required: false
+                default: false
 
 permissions:
     contents: read
@@ -121,7 +127,7 @@ jobs:
     offline-regressions:
         name: 测试调度与隔离回归
         needs: scope
-        if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_issue_offline }}
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -2,6 +2,13 @@
 
 mod certification;
 
+pub(crate) fn is_close_mean(expr: &FactorExpr) -> bool {
+    let n = expr.minimum_observations();
+    n >= 2
+        && (expr.canonical() == format!("Mean($close, {n})")
+            || expr.canonical() == format!("exact_rolling_mean($close, {n})"))
+}
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -10,7 +17,9 @@ use std::{
     sync::OnceLock,
 };
 
-use onlyalpha_calculation::factor_expr::{FactorAsset, FactorBindingRequest, FactorExpr};
+use onlyalpha_calculation::factor_expr::{
+    BoundFactorAsset, FactorAsset, FactorBindingRequest, FactorExpr,
+};
 use onlyalpha_json::{Value, encode_record, json, parse_record};
 use onlyalpha_operators::{
     algebra::{MAX_INPUT_DIGITS, MAX_INPUT_SCALE},
@@ -99,6 +108,7 @@ pub struct ReadyFactorBinding {
     factor_id: String,
     revision_fingerprint: String,
     source_sha256: String,
+    expression_sha256: String,
     program_fingerprint: String,
     parameters_fingerprint: String,
     certificate_fingerprint: String,
@@ -120,6 +130,10 @@ impl ReadyFactorBinding {
 
     pub fn source_sha256(&self) -> &str {
         &self.source_sha256
+    }
+
+    pub fn expression_sha256(&self) -> &str {
+        &self.expression_sha256
     }
 
     pub fn program_fingerprint(&self) -> &str {
@@ -302,6 +316,7 @@ pub(crate) struct PreparedBuild {
     pub(crate) certificate: Record,
     pub(crate) proof: Record,
     pub(crate) build_key: String,
+    pub(crate) bound_asset: bool,
     default_expr: FactorExpr,
     expr: FactorExpr,
     suite: CaseSuite,
@@ -415,7 +430,9 @@ impl PreparedBuild {
             }),
             RECORD_LIMIT,
         )?;
+        let bound_asset = declaration.get("precision").is_some();
         let ready = ReadyFactorBinding {
+            expression_sha256: strategy_digest(&expr, bound_asset),
             factor_id: factor.factor_id().to_owned(),
             revision_fingerprint: factor.revision_fingerprint().to_owned(),
             source_sha256: factor.source_sha256().to_owned(),
@@ -438,6 +455,7 @@ impl PreparedBuild {
             certificate,
             proof,
             build_key,
+            bound_asset,
             default_expr,
             expr,
             suite,
@@ -476,6 +494,14 @@ impl PreparedBuild {
     }
 }
 
+fn strategy_digest(expr: &FactorExpr, bound_asset: bool) -> String {
+    if bound_asset {
+        onlyalpha_runtime::trading::callback::FrozenFactor::bound_expression_sha256(expr)
+    } else {
+        sha256_hex(expr.canonical().as_bytes())
+    }
+}
+
 fn bind(
     asset: &FactorAsset,
     declaration: &Value,
@@ -491,10 +517,19 @@ fn bind(
             .map(|expr| (expr, json!({})))
             .map_err(|_| BuildError::UnsupportedCertification);
     }
+    let bound = bind_parameterized(asset, allowed, overrides)?;
+    Ok((bound.expr().clone(), bound.record()["parameters"].clone()))
+}
+
+pub(crate) fn bind_parameterized(
+    asset: &FactorAsset,
+    allowed: &BTreeSet<String>,
+    overrides: &BTreeMap<String, FactorParameter>,
+) -> Result<BoundFactorAsset, BuildError> {
     let request =
         FactorBindingRequest::asset(asset.factor_set(), asset.factor_set_version(), asset.name())
             .with_parameters(overrides.clone());
-    let bound = asset
+    asset
         .bind_with_allowed_fields(&request, &[], allowed)
         .map_err(|_| {
             if overrides.is_empty() {
@@ -502,8 +537,7 @@ fn bind(
             } else {
                 BuildError::InvalidParameters
             }
-        })?;
-    Ok((bound.expr().clone(), bound.record()["parameters"].clone()))
+        })
 }
 
 fn requested_parameters(

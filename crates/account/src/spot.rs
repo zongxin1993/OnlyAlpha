@@ -209,7 +209,9 @@ impl SpotBalances {
             }
         }
         for balance in self.balances.values() {
-            nonnegative(&balance.record()["amount"], balance.currency.precision())?;
+            let precision = balance.currency.precision();
+            let amount = Value::String(formatted(&balance.value, precision));
+            nonnegative(&amount, precision)?;
         }
         Ok(())
     }

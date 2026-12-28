@@ -62,6 +62,7 @@ pub(crate) struct Config {
     pub next_open: Option<NextOpenMatching>,
     pub linear_perpetual: bool,
     pub cash_spot: bool,
+    pub expire_at_ns: Option<i64>,
     pub fill: Value,
     pub offset: Option<BigDecimal>,
     pub submit_ns: i64,
@@ -93,7 +94,15 @@ impl Config {
         let cash_spot = matching_type == "NEXT_BAR_CASH_SPOT";
         let next_open = match matching_type.as_str() {
             "NEXT_BAR" | "NEXT_BAR_LINEAR_PERPETUAL" | "NEXT_BAR_CASH_SPOT" => {
-                fields(matching, &["type", "maximum_fill_quantity", "partial_fill"])?;
+                fields(
+                    matching,
+                    &[
+                        "type",
+                        "maximum_fill_quantity",
+                        "partial_fill",
+                        "expire_at_ns",
+                    ],
+                )?;
                 None
             }
             "NEXT_OPEN_LONG_ONLY_V1" => {
@@ -223,7 +232,27 @@ impl Config {
         if linear_perpetual || cash_spot {
             record["matching"] = json!({"type": matching_type});
         }
+        let expire_at_ns = if let Some(end) = matching.get("expire_at_ns") {
+            if !cash_spot
+                || fill["mode"] != "WHOLE"
+                || submit_ns != 0
+                || fill_ns != 0
+                || cancel_ns != 0
+                || !controls.is_empty()
+            {
+                return Err(err("VIRTUAL_EXPIRY_POLICY"));
+            }
+            let at = end
+                .as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| err("VIRTUAL_EXPIRY_POLICY"))?;
+            record["matching"]["expire_at_ns"] = json!(at);
+            Some(at)
+        } else {
+            None
+        };
         Ok(Self {
+            expire_at_ns,
             next_open,
             linear_perpetual,
             cash_spot,

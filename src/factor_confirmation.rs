@@ -94,6 +94,29 @@ pub struct PublishedFactor {
 }
 
 impl PublishedFactor {
+    /// 离线单测的受控发布前置条件。没有数据库回执，不能以此证明实际发布或授权。
+    #[cfg(test)]
+    pub(crate) fn test_publication(name: &str, source: &str) -> Self {
+        let source_sha256 = crate::storage::sha256_hex(source.as_bytes());
+        Self {
+            confirmed: ConfirmedFactor {
+                owner: "offline".into(),
+                command_id: CommandId::parse("cba193dd-caf1-4132-b358-fe19a36c659a").unwrap(),
+                proposal_fingerprint: "a".repeat(64),
+                factor_id: format!("private.factor.{name}"),
+                draft_fingerprint: "b".repeat(64),
+                display_fingerprint: "c".repeat(64),
+            },
+            publication_command: CommandId::parse("27571d59-290f-41c1-ad0f-f9944b553e21").unwrap(),
+            revision_fingerprint: crate::storage::sha256_hex(
+                format!("fixture:{name}:{source_sha256}").as_bytes(),
+            ),
+            source_sha256,
+            source_text: source.into(),
+            asset_name: name.into(),
+        }
+    }
+
     pub fn factor_id(&self) -> &str {
         self.confirmed.factor_id()
     }

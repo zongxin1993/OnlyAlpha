@@ -113,6 +113,8 @@ pub(super) const POSTGRES: &[(&str, &[u8])] = migration_files!("postgres";
     "0100_minute_bar_authority",
     "0101_usdm_reference_seals",
     "0102_minute_preparation",
+    "0103_job_result_member_budget",
+    "0104_recorded_history_window",
 );
 
 // Hash the original template before the deployment supplies its storage policy.

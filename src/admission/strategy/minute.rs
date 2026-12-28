@@ -1,4 +1,4 @@
-//! 分钟入口只接受单个未参数化的原始收盘信号，工件和输入均按本次冻结身份重开。
+//! 分钟策略只消费已发布修订绑定的因子，按已签发映像核对原生回调和冻结输入。
 use super::*;
 use onlyalpha_calculation::factor_expr::{FactorExpr, Instruction};
 use onlyalpha_domain::{calendar::OnlyTradingCalendar, time::OnlyTimestamp};
@@ -11,7 +11,7 @@ use onlyalpha_strategy::callback::NativeInstrumentStrategy;
 
 pub(super) fn signals(entry: &str, definition: &StrategyDefinition) -> Result<[OnlyTimestamp; 2]> {
     let names: &[&str] = match entry {
-        SPOT_MINUTE_ENTRY => &["target_quantity"],
+        SPOT_MINUTE_ENTRY => &["target_quantity", "buy_limit", "sell_limit"],
         USDM_MINUTE_ENTRY => &["quantity", "buy_limit", "sell_limit"],
         _ => return Err(Error::Invalid),
     };
@@ -55,6 +55,86 @@ pub(super) fn validate_close(plan: &PreparedBuild) -> Result<()> {
     Ok(())
 }
 
+/// 参数化资产的规范表达式只供核对。重开必须以原声明和请求参数重新绑定。
+pub(super) fn frozen_factor(alias: &str, field: &Value) -> Result<FrozenFactor> {
+    let source = text(&field["expression"])?;
+    let expression = if let Some(asset) = field.get("asset") {
+        exact_fields(field, &["revision", "expression", "asset"])?;
+        exact_fields(asset, &["name", "source", "parameters"])?;
+        let raw = asset["source"]
+            .as_str()
+            .filter(|raw| raw.len() <= crate::factor_build::SOURCE_LIMIT)
+            .ok_or(Error::Invalid)?;
+        let declared = onlyalpha_calculation::factor_expr::FactorAsset::from_json(
+            &format!("{}.json", text(&asset["name"])?),
+            raw,
+        )
+        .map_err(|_| Error::Invalid)?;
+        let bound = crate::factor_build::bind_parameterized(
+            &declared,
+            &std::collections::BTreeSet::from(["close".to_owned()]),
+            &parse_parameters(&asset["parameters"])?,
+        )
+        .map_err(|_| Error::Invalid)?;
+        NamedFactorExpr::from_bound_asset_as(alias, &bound)
+    } else {
+        exact_fields(field, &["revision", "expression"])?;
+        NamedFactorExpr::compile(alias, source)
+    }
+    .map_err(|_| Error::Invalid)?;
+    if expression.expr().canonical() != source {
+        return Err(Error::Conflict);
+    }
+    Ok(FrozenFactor {
+        revision: pin(&field["revision"])?.into(),
+        expression,
+    })
+}
+
+pub(crate) fn minute_factors(
+    entry: &str,
+    record: &Value,
+    count: usize,
+) -> Result<Vec<FrozenFactor>> {
+    let aliases = callback_factors(entry)?;
+    exact_fields(record, aliases)?;
+    let mut factors = Vec::with_capacity(aliases.len());
+    for &name in aliases {
+        let field = &record[name];
+        let factor = frozen_factor(name, field)?;
+        let expr = factor.expression.expr();
+        if entry == MOVING_AVERAGE_ENTRY {
+            if !crate::factor_build::is_close_mean(expr) || expr.minimum_observations() > count {
+                return Err(Error::Conflict);
+            }
+        } else if field.get("asset").is_some() || expr.canonical() != "$close" {
+            return Err(Error::Conflict);
+        }
+        factors.push(factor);
+    }
+    if entry == MOVING_AVERAGE_ENTRY
+        && factors[0].expression.expr().minimum_observations()
+            >= factors[1].expression.expr().minimum_observations()
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(factors)
+}
+
+pub(super) fn mean_parameters(definition: &StrategyDefinition, limit: bool) -> Result<()> {
+    let params = definition.params();
+    let names: &[&str] = if limit {
+        &["target_quantity", "buy_limit", "sell_limit"]
+    } else {
+        &["target_quantity"]
+    };
+    if params.len()!=names.len() || !names.iter().all(|name|
+        matches!(params.get(*name),Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 /// 准备与执行共用装载路径。实际映像由装载方核验，不能由策略定义指定。
 pub(crate) fn minute_callback(
     entry: &str,
@@ -63,36 +143,36 @@ pub(crate) fn minute_callback(
     factors: &Value,
     replay: &SingleInstrumentReplay,
     calendar: &OnlyTradingCalendar,
-) -> Result<(NativeInstrumentStrategy, [FrozenFactor; 1])> {
-    let instrument = match entry {
-        SPOT_MINUTE_ENTRY => "BTCUSDT.BINANCE",
-        USDM_MINUTE_ENTRY => "BTCUSDT-PERP.BINANCE",
-        _ => return Err(Error::Invalid),
+) -> Result<(NativeInstrumentStrategy, Vec<FrozenFactor>)> {
+    let valid = |id: &str| match entry {
+        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY => crate::market_source::spot_pair(id),
+        USDM_MINUTE_ENTRY => id == crate::integration::USDM_INSTRUMENT,
+        _ => false,
     };
     let parsed = StrategyDefinition::from_record(definition).map_err(|_| Error::Invalid)?;
-    let times = signals(entry, &parsed)?;
+    let times = if entry == MOVING_AVERAGE_ENTRY {
+        mean_parameters(&parsed, true)?;
+        None
+    } else {
+        Some(signals(entry, &parsed)?)
+    };
+    if parsed.to_record() != *definition {
+        return Err(Error::Conflict);
+    }
     let panel = replay.panel();
     if parsed.input()
         != &replay
             .strategy_input(calendar)
             .map_err(|_| Error::Invalid)?
-        || !matches!(panel.instrument_ids(), [id] if id.to_string() == instrument)
+        || !matches!(panel.instrument_ids(), [id] if valid(&id.to_string()))
         || times
             .iter()
+            .flatten()
             .any(|at| panel.timestamps().binary_search(at).is_err())
     {
         return Err(Error::Conflict);
     }
-    exact_fields(factors, &["close"])?;
-    let close = &factors["close"];
-    exact_fields(close, &["revision", "expression"])?;
-    if close["expression"] != "$close" {
-        return Err(Error::Conflict);
-    }
-    let factors = [FrozenFactor {
-        revision: pin(&close["revision"])?.into(),
-        expression: NamedFactorExpr::compile("close", "$close").map_err(|_| Error::Corrupt)?,
-    }];
+    let factors = minute_factors(entry, factors, panel.periods())?;
     let strategy = registry_for_executable(image)?
         .load(entry, parsed)
         .map_err(|_| Error::Conflict)?;
@@ -108,6 +188,7 @@ mod tests {
         worker::{minute::calculation::calendar, spot::validate_minute},
     };
     use onlyalpha_domain::{
+        base::OnlyDomainModel,
         enums::{OnlyAdjustmentType, OnlySessionType},
         market::{OnlyBar, OnlyBarInput, OnlyBarSemantic, OnlyBarType, OnlyBarTypeInput},
         value::{OnlyPrice, OnlyQuantity},
@@ -119,25 +200,69 @@ mod tests {
     const MINUTE: i64 = 60_000_000_000;
 
     // 受控时钟与逐分钟变化的模拟收盘价，只验证因子、回调和恢复，不作历史行情证据。
-    fn simulated_day(instrument: &str) -> SingleInstrumentReplay {
-        let clock = |i: i64| OnlyTimestamp::from_unix_nanos((START + i * MINUTE).into());
+    fn simulated_window(instrument: &str, origin: i64, count: i64) -> SingleInstrumentReplay {
+        fixture_window(instrument, origin, count, None)
+    }
+
+    fn fixture_window(
+        instrument: &str,
+        origin: i64,
+        count: i64,
+        csv: Option<&str>,
+    ) -> SingleInstrumentReplay {
+        // 官方归档固定写八位小数。只消去小数尾零，超出规则精度的非零位仍由领域类型拒绝。
+        fn decimal(s: &str) -> &str {
+            if s.contains('.') {
+                s.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                s
+            }
+        }
+        let mut lines = csv.map(str::lines);
+        let clock = |i: i64| OnlyTimestamp::from_unix_nanos((origin + i * MINUTE).into());
         let bar_type = OnlyBarType::new(OnlyBarTypeInput {
             instrument_id: instrument.parse().unwrap(),
             semantic: OnlyBarSemantic::fixed_duration(1.into(), None).unwrap(),
         })
         .unwrap();
-        let bars = (0..1440_i64)
+        let bars = (0..count)
             .map(|i| {
-                let price = OnlyPrice::new((60_000 + i).to_string().parse().unwrap(), 2).unwrap();
+                let price = |s: &str| OnlyPrice::new(decimal(s).parse().unwrap(), 2).unwrap();
+                let quantity = |s: &str| OnlyQuantity::new(decimal(s).parse().unwrap(), 5).unwrap();
+                let (open, high, low, close, volume) = if let Some(lines) = &mut lines {
+                    let row = lines.next().unwrap().split(',').collect::<Vec<_>>();
+                    assert_eq!(row.len(), 12);
+                    assert_eq!(row[0].parse::<i64>().unwrap() * 1000, origin + i * MINUTE);
+                    assert_eq!(
+                        (row[6].parse::<i64>().unwrap() + 1) * 1000,
+                        origin + (i + 1) * MINUTE
+                    );
+                    (
+                        price(row[1]),
+                        price(row[2]),
+                        price(row[3]),
+                        price(row[4]),
+                        quantity(row[5]),
+                    )
+                } else {
+                    let value = price(&(60_000 + i).to_string());
+                    (
+                        value.clone(),
+                        value.clone(),
+                        value.clone(),
+                        value,
+                        quantity("1"),
+                    )
+                };
                 let start = clock(i).to_datetime_exact().unwrap();
                 let end = clock(i + 1).to_datetime_exact().unwrap();
                 OnlyBar::new(OnlyBarInput {
                     bar_type: bar_type.clone(),
-                    open: price.clone(),
-                    high: price.clone(),
-                    low: price.clone(),
-                    close: price,
-                    volume: OnlyQuantity::new("1".parse().unwrap(), 5).unwrap(),
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
                     quote_volume: None,
                     turnover: None,
                     trade_count: None,
@@ -157,14 +282,857 @@ mod tests {
             .collect();
         let source = Source::new(
             &sha256_hex(instrument.as_bytes()),
-            &sha256_hex(b"mock-bars"),
+            &sha256_hex(csv.map_or(b"mock-bars".as_slice(), str::as_bytes)),
             &sha256_hex(b"mock-binding"),
             "simulated-day",
             0,
-            1440,
+            count as u64,
         )
         .unwrap();
-        SingleInstrumentReplay::new_for_window(source, bars, &clock(0), &clock(1440)).unwrap()
+        SingleInstrumentReplay::new_for_window(source, bars, &clock(0), &clock(count)).unwrap()
+    }
+
+    #[test]
+    fn typed_minute_window_crosses_flat_input_limit() {
+        let count = 65_537;
+        let replay = simulated_window("ETHUSDT.BINANCE", START, count);
+        let records = replay.inputs().records();
+        assert_eq!(records.len(), count as usize);
+        assert_eq!(replay.panel().periods(), records.len());
+        for i in [1439, 1440, 65_535, 65_536] {
+            assert_eq!(records[i].sequence(), i as u64 + 1);
+            assert_eq!(
+                records[i].visible_ns(),
+                (START + (i as i64 + 1) * MINUTE).into()
+            );
+            assert_eq!(
+                replay.panel().timestamps()[i].unix_nanos(),
+                &records[i].visible_ns()
+            );
+        }
+        let pin = replay.inputs().fingerprint();
+        assert_eq!(pin.len(), 64);
+        assert_ne!(pin, replay.panel().content_digest());
+        use onlyalpha_runtime::trading::backtest::Inputs;
+        let mut document = replay.inputs().record();
+        drop(replay);
+        assert_eq!(document["schema_version"], 2);
+        assert_eq!(document["pages"].as_array().unwrap().len(), 46);
+        let recovered = Inputs::from_record(&document).unwrap();
+        assert_eq!(recovered.fingerprint(), pin);
+        drop(recovered);
+        document["pages"][1][0] = document["pages"][0][1439].clone();
+        assert!(Inputs::from_record(&document).is_err());
+    }
+
+    // 受控 ETH 模拟样本跨 UTC 午夜，实际进入 Runtime、资金账和冷读复核。
+    #[test]
+    fn parameterized_spot_crosses_midnight_and_rechecks_original_economics() {
+        assert_window(12, &[1, 5, 6, 7, 12], "2500.27700000");
+    }
+
+    #[test]
+    fn minute_pages_keep_position_through_boundary_and_reject_rewritten_evidence() {
+        // 第 128 根回调仍持仓，第 130 根回调才平仓。两段执行与整段应逐字节相等。
+        assert_window(132, &[128], "2500.63700000");
+    }
+
+    // 受控的单策略、单标的快测。两笔成交跨过默认的 1,440 根分段边界。
+    // 不重复运行发布、冷读或故障注入，计时不参与经济结果和准入判断。
+    #[test]
+    fn spot_minute_throughput_preserves_cash_across_daily_cut() {
+        use crate::worker::minute::calculation;
+        let mut timer = calculation::Timing::start();
+        let (request, _) = window_request(1443, None);
+        timer.request_ready();
+        let result = calculation::compute_timed(&request, &mut timer).unwrap();
+        let bytes = onlyalpha_json::compact_bytes(&result);
+        let output_end = std::time::Instant::now();
+        assert_eq!(result["economic_result"]["execution"]["trade_count"], 2);
+        // 2,500.25 + (61,441 - 60,001) × 0.003。
+        assert_eq!(
+            result["economic_result"]["final_account"]["cash"],
+            "2504.57000000"
+        );
+        assert_eq!(
+            result["close_curve"]["rows"].as_array().unwrap().len(),
+            1443
+        );
+        calculation::validate_result(&request, &result).unwrap();
+        timer.report(output_end, 1443, 2);
+        eprintln!("simulated_result_bytes={} check=replay", bytes.len());
+    }
+
+    // 官方原件只作行情输入。下单、时钟和零手续费规则受控，预期由后续已闭合柱的最低价、最高价独立核算。
+    #[test]
+    fn official_csv_matches_unique_limit_fills_and_golden_cash() {
+        let (request, result) = csv_golden(12);
+        // 重复分段复算是确定性回归，独立于单次交易和黄金核对计时。
+        assert_eq!(
+            crate::worker::minute::calculation::compute_in_segments(&request, 5).unwrap(),
+            result
+        );
+    }
+
+    #[test]
+    fn official_csv_day_reports_signal_and_quiet_throughput() {
+        csv_golden(1440);
+    }
+
+    // 1、2、128、130 分别覆盖买单刚发出、等待成交、跨页持仓及卖单未成交。
+    #[test]
+    fn official_csv_keeps_cash_positions_orders_and_decisions_across_cuts() {
+        use crate::worker::minute::{calculation, pages};
+        use onlyalpha_domain::numeric::OnlyDecimal;
+        let (request, result) = csv_golden(132);
+        let control = onlyalpha_json::compact_bytes(&result);
+        for width in [1, 2, 128, 130] {
+            let split = calculation::compute_in_segments(&request, width).unwrap();
+            assert!(
+                onlyalpha_json::compact_matches(&split, &control),
+                "cut {width}"
+            );
+        }
+        let observations = result["causal_evidence"]["observations"]
+            .as_array()
+            .unwrap();
+        let rows = pages::rows(observations, 132, None)
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let decimal = |value: &Value| value.as_str().unwrap().parse::<OnlyDecimal>().unwrap();
+        assert_eq!(rows.len(), 132);
+        for (i, row) in rows.iter().enumerate() {
+            let n = i + 1;
+            assert_eq!(row["timestamp_ns"], START + n as i64 * MINUTE);
+            assert_eq!(decimal(&row["close"]), decimal(&request["close"][i]));
+            let expected_side = match n {
+                1 => Some("BUY"),
+                130 => Some("SELL"),
+                _ => None,
+            };
+            assert_eq!(row["intent"]["side"].as_str(), expected_side);
+            assert_eq!(row["intent"].is_null(), expected_side.is_none());
+            let orders = row["open_orders"].as_array().unwrap();
+            assert_eq!(orders.len(), usize::from(n == 2));
+            if n == 2 {
+                assert_eq!(orders[0]["side"], "BUY");
+                assert_eq!(
+                    decimal(&orders[0]["remaining_quantity"]),
+                    "0.003".parse().unwrap()
+                );
+            }
+            let account = &row["account"];
+            let positions = account["positions"].as_array().unwrap();
+            let holding = (3..=130).contains(&n);
+            assert_eq!(positions.len(), usize::from(holding));
+            if holding {
+                assert_eq!(positions[0]["instrument"], "BTCUSDT.BINANCE");
+                assert_eq!(decimal(&positions[0]["quantity"]), "0.003".parse().unwrap());
+            }
+            // 买单预留及实际扣款均为 59490.01 × 0.003，卖出后只保留价差。
+            let cash = match n {
+                1 => "2500.25",
+                2..=130 => "2321.77997",
+                _ => "2500.19",
+            };
+            assert_eq!(
+                decimal(&account["cash_available"]),
+                cash.parse().unwrap(),
+                "bar {n}"
+            );
+        }
+        assert_eq!(
+            decimal(&rows[128]["account"]["total_equity"]),
+            "2500.45124".parse().unwrap()
+        );
+        calculation::validate_result(&request, &result).unwrap();
+    }
+
+    // 受控的已冻结输入，使用真实装配及复核入口，不签发 Generation。
+    fn submitted_window(request: &Value, dataset: &Value) -> Value {
+        use crate::worker::minute::{calculation, pages};
+        use onlyalpha_broker::digest;
+        let bars = &request["bars"];
+        let start = request["start_ns"].as_i64().unwrap();
+        let end = request["end_ns"].as_i64().unwrap();
+        let model = &request["model"];
+        let definition = &request["definition"];
+        let image = &request["artifact"];
+        let pin = &request["bar_revision"];
+
+        let n = dataset["bar_count"].as_u64().unwrap();
+        let sample = calculation::model(
+            MINUTE_SPOT_PROFILE,
+            &Value::Null,
+            START,
+            START + 1440 * MINUTE,
+        )
+        .unwrap();
+        let mut packed = pages::Builder::default();
+        for row in bars.as_array().unwrap() {
+            packed.push(row.clone());
+        }
+        let packed = packed.finish();
+        let installation = json!({"basis":"RECORDED_MINUTE_SIMULATION_V1","market":"BINANCE_SPOT"});
+        let rules =
+            crate::runtime_generation::minute_rule_binding(&installation, model, start, end)
+                .unwrap();
+        let mut submitted = json!({
+            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY]},"model":sample,"model_sha256":digest(&sample),
+                "market_rule":installation,"runtime_generation_fingerprint":request["generation"],"release_manifest_fingerprint":pin,"artifact_sha256":image},
+            "start_ns":start,"end_ns":end,"source":request["source"],"strategy_revision":pin,"definition":definition,
+            "runtime_work_id":request["run_id"],"generation":request["generation"],"factors":request["factors"],
+            "minute":{"dataset":dataset,"references":{},"data_version":request["data_version"],"model":model},
+            "validation":{"bar_count":n,"start_ns":start,"end_ns":end,"rule_binding":rules,"model_sha256":digest(model),
+                "bars_sha256":digest(bars),"status":"PASSED","instrument":dataset["selection"]["instrument_id"],"release_manifest_fingerprint":pin}
+        });
+        submitted["bars"] = packed;
+
+        submitted
+    }
+
+    fn mean_window(count: i64, buy: &str, sell: &str) -> (Value, Value) {
+        use crate::worker::minute::calculation;
+        let csv =
+            include_str!("../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv");
+        assert_eq!(
+            sha256_hex(csv.as_bytes()),
+            "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c"
+        );
+        let (mut request, dataset) = window_request(count, Some(csv));
+        let original = StrategyDefinition::from_record(&request["definition"]).unwrap();
+        let image = executable_fingerprint().unwrap();
+        let artifact = registry_for_executable(image)
+            .unwrap()
+            .artifact_manifest(MOVING_AVERAGE_ENTRY)
+            .unwrap();
+        // 相同的已发布因子可以分别按 fast、slow 两份参数认证，修订相同，绑定表达式不同。
+        let raw = include_str!("../../../examples/tb-lib/indicator/sma.json");
+        let published = crate::factor_confirmation::PublishedFactor::test_publication("sma", raw);
+        let mut factors = json!({});
+        let mut bindings = BTreeMap::new();
+        for (name, period) in [("fast", 5), ("slow", 20)] {
+            let parameters = json!({"period":period});
+            let plan = PreparedBuild::new(
+                image,
+                &published,
+                raw,
+                &parse_parameters(&parameters).unwrap(),
+            )
+            .unwrap();
+            plan.certify().unwrap();
+            let record = factor_record(name, &published, &plan, &parameters, true).unwrap();
+            assert!(
+                factor_record(name, &published, &plan, &json!({"period":period+1}), true).is_err()
+            );
+            let ready = plan.binding().clone();
+            let binding = FactorBinding {
+                revision: ready.revision_fingerprint().into(),
+                expression_sha256: ready.expression_sha256().into(),
+            };
+            let verified = VerifiedFactor {
+                record,
+                ready,
+                plan,
+            };
+            let publication = json!({"factor_id":published.factor_id(),"parameters":parameters,
+                "confirmation_command_id":published.confirmation_command_id().as_str(),
+                "publication_command_id":published.publication_command_id().as_str()});
+            let proof = verified
+                .evidence(MOVING_AVERAGE_ENTRY, &publication)
+                .unwrap();
+            assert_eq!(proof["nodes"][1]["window"], period);
+            assert_eq!(
+                proof["bound_program"]["canonical"],
+                verified.record["expression"]
+            );
+            factors[name] = verified.record;
+            bindings.insert(name.into(), binding);
+        }
+        let params = [
+            ("target_quantity", "0.003"),
+            ("buy_limit", buy),
+            ("sell_limit", sell),
+        ]
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                name.into(),
+                StrategyParameter::Decimal(value.parse().unwrap()),
+            )
+        })
+        .collect();
+        let definition = StrategyDefinition::new(
+            StrategySchedule::InstrumentBarClose,
+            sha256_hex(&artifact),
+            bindings,
+            params,
+            original.input().clone(),
+        )
+        .unwrap();
+        request["definition"] = definition.to_record();
+        request["factors"] = factors;
+        request["model"] = calculation::run_model(
+            MINUTE_SPOT_PROFILE,
+            &dataset["source_rules"],
+            &request["definition"],
+            Some(&json!("2500.25")),
+            START,
+            START + count * MINUTE,
+        )
+        .unwrap();
+        (request, dataset)
+    }
+
+    #[test]
+    fn minute_mean_trades_on_frozen_factors_across_cuts() {
+        use crate::worker::minute::{calculation, pages};
+        let (request, dataset) = mean_window(132, "59900", "59000");
+        let image = executable_fingerprint().unwrap();
+        let replay = fixture_window(
+            "BTCUSDT.BINANCE",
+            START,
+            132,
+            Some(include_str!(
+                "../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv"
+            )),
+        );
+        let calendar = calendar(MINUTE_SPOT_PROFILE).unwrap();
+        let load = |factors: &Value| {
+            minute_callback(
+                MOVING_AVERAGE_ENTRY,
+                image,
+                &request["definition"],
+                factors,
+                &replay,
+                &calendar,
+            )
+        };
+        let (strategy, factors) = load(&request["factors"]).unwrap();
+        let validation =
+            validate_minute(&replay, &strategy, &factors, &"2500.25".parse().unwrap()).unwrap();
+        assert_eq!(validation["minimum_observations"], json!([5, 20]));
+        assert_eq!(validation["complete_rows"], 113);
+        for (key, value) in [
+            ("expression", "Mean($close, 4)".to_owned()),
+            ("revision", sha256_hex(b"different")),
+        ] {
+            let mut other = request["factors"].clone();
+            other["fast"][key] = json!(value);
+            assert!(load(&other).is_err());
+        }
+        let mut mismatched = request["factors"].clone();
+        mismatched["fast"]["asset"]["parameters"]["period"] = json!(6);
+        assert!(load(&mismatched).is_err());
+        mismatched["fast"]["expression"] = json!("exact_rolling_mean($close, 6)");
+        assert!(load(&mismatched).is_err());
+        let result = calculation::compute(&request).unwrap();
+        for width in [1, 19, 20, 47, 128] {
+            let split = calculation::compute_in_segments(&request, width).unwrap();
+            assert!(
+                onlyalpha_json::compact_matches(&split, &onlyalpha_json::compact_bytes(&result)),
+                "cut {width}"
+            );
+        }
+        let rows = pages::rows(
+            result["causal_evidence"]["observations"]
+                .as_array()
+                .unwrap(),
+            132,
+            None,
+        )
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+        // 独立按原始 CSV 收盘价的整数分求和比较 MA5、MA20。限价覆盖下一根行情。
+        let signals = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r["intent"]["side"].as_str().map(|side| (i + 1, side)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            signals,
+            [
+                (20, "BUY"),
+                (21, "SELL"),
+                (35, "BUY"),
+                (47, "SELL"),
+                (55, "BUY"),
+                (63, "SELL"),
+                (72, "BUY"),
+                (80, "SELL"),
+                (95, "BUY"),
+                (109, "SELL"),
+                (119, "BUY")
+            ]
+        );
+        assert!(
+            rows[..19]
+                .iter()
+                .all(|r| r["factors"]["slow"].is_null()
+                    && r["decision"]["target_quantity"].is_null())
+        );
+        assert_eq!(
+            rows[19]["factors"],
+            json!({"fast":"59492.03","slow":"59483.3035"})
+        );
+        assert_eq!(
+            rows[128]["factors"],
+            json!({"fast":"59591.726","slow":"59438.4255"})
+        );
+        assert_eq!(
+            rows[128]["account"]["positions"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(result["economic_result"]["execution"]["trade_count"], 11);
+        // 2500.25 - (59900 - 59000) × 0.003 × 5 - 59900 × 0.003。
+        assert_eq!(
+            result["economic_result"]["final_account"]["cash"],
+            "2307.05000000"
+        );
+        calculation::validate_result(&request, &result).unwrap();
+        let mut altered = result.clone();
+        let mut repacked = pages::Builder::default();
+        for (i, mut row) in rows.into_iter().enumerate() {
+            if i == 19 {
+                row["factors"]["fast"] = json!("59000");
+            }
+            repacked.push(row);
+        }
+        altered["causal_evidence"]["observations"] = repacked.finish();
+        assert!(calculation::validate_result(&request, &altered).is_err());
+        let mut submitted = submitted_window(&request, &dataset);
+        let (metadata, prepared) = crate::worker::minute::retained(&submitted).unwrap();
+        calculation::validate_verified(&metadata, &result, prepared, |_| ()).unwrap();
+        let stats = crate::publication::minute_roundtrip(submitted.clone(), &metadata, result);
+        assert_eq!(stats["closed_cycles"], "5");
+        submitted["release"]["simulation"]["strategy_entries"] = json!([SPOT_MINUTE_ENTRY]);
+        assert!(crate::worker::minute::retained(&submitted).is_err());
+    }
+
+    #[test]
+    fn minute_capacity_mean_full_day_keeps_every_order_across_cuts() {
+        use crate::worker::minute::calculation;
+        // 黄金 CSV 全日最低 59266.66、最高 61500，买卖限价覆盖所有次柱。
+        // 快慢线交替产生 55 次买入、54 次卖出，末轮保留 0.003 BTC。
+        let (request, dataset) = mean_window(1440, "62000", "59000");
+        let result = calculation::compute_in_segments(&request, 128).unwrap();
+        assert_eq!(result["economic_result"]["execution"]["trade_count"], 109);
+        assert_eq!(
+            result["economic_result"]["final_account"]["cash"],
+            "1828.25000000"
+        );
+        let submitted = submitted_window(&request, &dataset);
+        let (metadata, _) = crate::worker::minute::retained(&submitted).unwrap();
+        let stats = crate::publication::minute_roundtrip(submitted, &metadata, result);
+        assert_eq!(stats["closed_cycles"], "54");
+    }
+
+    #[test]
+    fn minute_mean_pending_reversal_does_not_duplicate_or_replace_an_order() {
+        use crate::worker::minute::{calculation, pages};
+        // 最低价始终高于买入限价，首笔一直挂单。反向目标被在途单拦截。
+        let (request, _) = mean_window(132, "58000", "59000");
+        let result = calculation::compute_in_segments(&request, 20).unwrap();
+        calculation::validate_result(&request, &result).unwrap();
+        let rows = pages::rows(
+            result["causal_evidence"]["observations"]
+                .as_array()
+                .unwrap(),
+            132,
+            None,
+        )
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(rows[19]["intent"]["side"], "BUY");
+        assert_eq!(
+            rows[20]["decision"]["blocked"],
+            "CALLBACK_OPEN_ORDER_CONFLICT"
+        );
+        assert!(
+            rows[20..]
+                .iter()
+                .all(|r| r["intent"].is_null() && r["open_orders"].as_array().unwrap().len() == 1)
+        );
+        assert_eq!(result["economic_result"]["execution"]["trade_count"], 0);
+        assert_eq!(
+            result["economic_result"]["final_account"]["cash"],
+            "2500.25000000"
+        );
+        let facts = &result["execution_facts"];
+        let count = facts["spot_checkpoint"]["body"]["applied"]["count"]
+            .as_u64()
+            .unwrap() as usize;
+        let events =
+            onlyalpha_domain::execution_history::economic_page_rows(&facts["inputs"], count)
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+        let terminal = events
+            .iter()
+            .filter(|r| r["op"] == "TERMINAL")
+            .collect::<Vec<_>>();
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0]["payload"]["outcome"], "EXPIRED");
+        assert_eq!(terminal[0]["time"], START + 132 * MINUTE + 1);
+    }
+
+    #[test]
+    fn minute_mean_final_bar_never_borrows_future_prices_or_liquidates_holdings() {
+        use crate::worker::minute::calculation;
+        // 第 20 根才具备两条均线，当根不得成交。第 21 根成交后卖单到期，继续持有。
+        for (count, trades, cash) in [(20, 0, "2500.25000000"), (21, 1, "2320.55000000")] {
+            let (request, _) = mean_window(count, "59900", "61000");
+            let result = calculation::compute_in_segments(&request, 20).unwrap();
+            assert_eq!(
+                result["economic_result"]["execution"]["trade_count"],
+                trades
+            );
+            assert_eq!(result["economic_result"]["final_account"]["cash"], cash);
+            let facts = &result["execution_facts"];
+            let n = facts["spot_checkpoint"]["body"]["applied"]["count"]
+                .as_u64()
+                .unwrap() as usize;
+            let events =
+                onlyalpha_domain::execution_history::economic_page_rows(&facts["inputs"], n)
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap();
+            let last = events.iter().rev().find(|e| e["op"] == "TERMINAL").unwrap();
+            assert_eq!(last["time"], START + count * MINUTE + 1);
+            assert_eq!(last["payload"]["outcome"], "EXPIRED");
+            calculation::validate_result(&request, &result).unwrap();
+        }
+        let (short, _) = mean_window(19, "59900", "59000");
+        assert!(calculation::compute(&short).is_err());
+    }
+
+    fn csv_golden(n: i64) -> (Value, Value) {
+        use crate::worker::minute::calculation;
+        const CSV: &str =
+            include_str!("../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv");
+        let mut timer = calculation::Timing::start();
+        assert_eq!(
+            sha256_hex(CSV.as_bytes()),
+            "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c"
+        );
+        let (request, _) = window_request(n, Some(CSV));
+        timer.request_ready();
+        let result = calculation::compute_timed(&request, &mut timer).unwrap();
+        let bytes = onlyalpha_json::compact_bytes(&result);
+        let output_end = std::time::Instant::now();
+        assert_eq!(
+            result["close_curve"]["rows"].as_array().unwrap().len(),
+            n as usize
+        );
+        let facts = &result["execution_facts"];
+        let count = facts["spot_checkpoint"]["body"]["applied"]["count"]
+            .as_u64()
+            .unwrap();
+        let inputs = onlyalpha_domain::execution_history::economic_page_rows(
+            &facts["inputs"],
+            count as usize,
+        )
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+        let trades = result["economic_result"]["trades"].as_array().unwrap();
+        assert_eq!(trades.len(), 2);
+        assert_eq!(inputs.iter().filter(|row| row["op"] == "FILL").count(), 2);
+        let mut previous = None;
+        let mut identities = std::collections::BTreeSet::new();
+        // 第 2 根最低 59496，买单仍挂起。第 3 根最低 59455.46 才触价。
+        // 倒数第 3 根收盘产生卖单，第 11 / 131 / 1439 根最高 59480.24 / 59712 / 59671.38，按限价成交。
+        for (trade, (price, minute)) in trades.iter().zip([("59490.01", 3), ("59470.01", n - 1)]) {
+            let row = trade["input"]["row"].as_u64().unwrap() as usize;
+            assert!(previous.is_none_or(|i| i < row));
+            previous = Some(row);
+            let input = &inputs[row];
+            assert_eq!(input["op"], "FILL");
+            assert_eq!(
+                trade["input"]["sha256"],
+                onlyalpha_domain::execution_history::record_digest(input)
+            );
+            let fill = &input["broker_record"]["payload"]["fill"];
+            assert!(identities.insert(fill["trade_id"]["value"].as_str().unwrap()));
+            assert_eq!(fill["price"]["value"], price);
+            assert_eq!(fill["ts_event"]["unix_nanos"], START + minute * MINUTE);
+            assert_eq!(fill["quantity"]["value"], "0.00300");
+        }
+        // 2500.25 + (59470.01 - 59490.01) × 0.003。
+        assert_eq!(
+            result["economic_result"]["final_account"]["cash"],
+            "2500.19000000"
+        );
+        timer.report(output_end, n as usize, 2);
+        eprintln!("csv_result_bytes={} check=golden", bytes.len());
+        (request, result)
+    }
+
+    fn window_request(n: i64, csv: Option<&str>) -> (Value, Value) {
+        use crate::worker::minute::calculation;
+        use onlyalpha_broker::digest;
+        let image = executable_fingerprint().unwrap();
+        let registry = registry_for_executable(image).unwrap();
+        let (start, symbol, buy_limit, sell_limit, version) = if csv.is_some() {
+            (
+                START,
+                "BTCUSDT.BINANCE",
+                "59490.01",
+                "59470.01".to_owned(),
+                "btc-csv-controlled",
+            )
+        } else {
+            (
+                START - 6 * MINUTE,
+                "ETHUSDT.BINANCE",
+                "60001",
+                (60000 + n - 2).to_string(),
+                "simulated-eth",
+            )
+        };
+        let end = start + n * MINUTE;
+        let replay = fixture_window(symbol, start, n, csv);
+        let calendar = calendar(MINUTE_SPOT_PROFILE).unwrap();
+        let revision = sha256_hex(format!("{version}-close").as_bytes());
+        let params = BTreeMap::from([
+            (
+                "open_at_ns".into(),
+                StrategyParameter::Integer(start + MINUTE),
+            ),
+            (
+                "close_at_ns".into(),
+                StrategyParameter::Integer(start + (n - 2) * MINUTE),
+            ),
+            (
+                "target_quantity".into(),
+                StrategyParameter::Decimal("0.003".parse().unwrap()),
+            ),
+            (
+                "buy_limit".into(),
+                StrategyParameter::Decimal(buy_limit.parse().unwrap()),
+            ),
+            (
+                "sell_limit".into(),
+                StrategyParameter::Decimal(sell_limit.parse().unwrap()),
+            ),
+        ]);
+        let definition = StrategyDefinition::new(
+            StrategySchedule::InstrumentBarClose,
+            sha256_hex(&registry.artifact_manifest(SPOT_MINUTE_ENTRY).unwrap()),
+            [(
+                "close".into(),
+                FactorBinding {
+                    revision: revision.clone(),
+                    expression_sha256: sha256_hex(b"$close"),
+                },
+            )]
+            .into(),
+            params,
+            replay.strategy_input(&calendar).unwrap(),
+        )
+        .unwrap()
+        .to_record();
+        let sample = calculation::model(
+            MINUTE_SPOT_PROFILE,
+            &Value::Null,
+            START,
+            START + 1440 * MINUTE,
+        )
+        .unwrap();
+        let mut instrument = sample["instrument"].clone();
+        if csv.is_none() {
+            instrument["instrument_id"]["symbol"]["value"] = json!("ETHUSDT");
+            instrument["raw_symbol"]["value"] = json!("ETHUSDT");
+            instrument["base_currency"]["code"] = json!("ETH");
+        }
+        let rules = json!({"instrument":instrument,"minimum_price":"0.01","maximum_price":"100000",
+            "minimum_quantity":"0.00001","maximum_quantity":"10","minimum_notional":"5","maximum_notional":"100000"});
+        let build = |r: &Value| {
+            calculation::run_model(
+                MINUTE_SPOT_PROFILE,
+                r,
+                &definition,
+                Some(&json!("2500.25")),
+                start,
+                end,
+            )
+        };
+        let model = build(&rules).unwrap();
+        assert_eq!(model["initial_cash"], "2500.25000000");
+        assert_eq!(
+            model,
+            calculation::run_model(
+                MINUTE_SPOT_PROFILE,
+                &rules,
+                &definition,
+                Some(&json!("2500.25000000")),
+                start,
+                end
+            )
+            .unwrap()
+        );
+        let mut altered = rules.clone();
+        altered["minimum_notional"] = json!("200");
+        assert!(build(&altered).is_err());
+        let records = replay.inputs().records();
+        let bars = json!(
+            records
+                .iter()
+                .map(|r| r.bar().to_record())
+                .collect::<Vec<_>>()
+        );
+        let close = json!(
+            records
+                .iter()
+                .map(|r| r.bar().close().value().to_string())
+                .collect::<Vec<_>>()
+        );
+        let pin = sha256_hex(csv.map_or(b"mock-range".as_slice(), str::as_bytes));
+        let selection = json!({"kind":"RECORDED_REVISION","instrument_id":symbol,
+            "bar_semantic":OnlyBarSemantic::fixed_duration(1.into(),None).unwrap().to_record(),
+            "start_ns":start,"end_ns":end,"source_id":"binance.spot.market_data.live","market_data_revision_fingerprint":pin});
+        let dataset = json!({"selection":selection,"bars_fingerprint":digest(&bars),"bar_count":n,"profile":MINUTE_SPOT_PROFILE,
+            "market":"BINANCE_SPOT","source_rules":model["source_rules"]});
+        let source = Source::new(
+            &digest(&selection),
+            &digest(&bars),
+            &digest(&dataset),
+            &pin,
+            0,
+            n as u64,
+        )
+        .unwrap();
+        let request = json!({"profile":MINUTE_SPOT_PROFILE,"model":model,"definition":definition,"start_ns":start,
+            "end_ns":end,"artifact":image,"factors":{"close":{"revision":revision,"expression":"$close"}},"bar_revision":pin,"source":source.record(),
+            "run_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68","generation":sha256_hex(b"generation"),
+            "bars":bars,"close":close,"data_version":version,"references":{}});
+        (request, dataset)
+    }
+
+    fn assert_window(n: i64, widths: &[usize], cash: &str) {
+        use crate::worker::minute::calculation;
+        use onlyalpha_broker::digest;
+        let (mut request, dataset) = window_request(n, None);
+        let result = calculation::compute(&request).unwrap();
+        // 边界可恰在下单后、持仓中、平仓前或最后一根之后；比较四份完整原件。
+        for &width in widths {
+            let segmented = calculation::compute_in_segments(&request, width).unwrap();
+            assert_eq!(segmented, result, "segment width {width}");
+        }
+        assert!(calculation::compute_in_segments(&request, 0).is_err());
+        assert_eq!(result["economic_result"]["execution"]["trade_count"], 2);
+        // 固定限价分别为 60,001 和 60,000 + n - 2，数量 0.003，零手续费。
+        assert_eq!(result["economic_result"]["final_account"]["cash"], cash);
+        calculation::validate_result(&request, &result).unwrap();
+        if n > 128 {
+            use crate::worker::minute::retained;
+            let bars = &request["bars"];
+            let facts = &result["execution_facts"];
+            let checkpoint = &facts["spot_checkpoint"]["body"];
+            assert_eq!(checkpoint["schema_version"], 2);
+            assert!(checkpoint["market"].get("inputs").is_none());
+            let rows = onlyalpha_domain::execution_history::economic_page_rows(
+                &facts["inputs"],
+                checkpoint["applied"]["count"].as_u64().unwrap() as usize,
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+            assert_eq!(checkpoint["applied"]["sha256"], digest(&json!(rows)));
+            let valuations = rows
+                .iter()
+                .filter(|row| row["op"] == "SPOT_VALUATION")
+                .collect::<Vec<_>>();
+            assert_eq!(valuations.len(), n as usize);
+            for i in [127, 128] {
+                let reference = &valuations[i]["payload"]["market_input"];
+                assert_eq!(
+                    reference,
+                    &json!({"schema_version":2,"page":i/128,"row":i,"bar_sha256":digest(&bars[i])})
+                );
+            }
+            let mut submitted = submitted_window(&request, &dataset);
+            let (metadata, prepared) = retained(&submitted).unwrap();
+            assert!(metadata.get("bars").is_none() && metadata.get("close").is_none());
+            calculation::validate_verified(&metadata, &result, prepared, |_| ()).unwrap();
+            let stats =
+                crate::publication::minute_roundtrip(submitted.clone(), &metadata, result.clone());
+            assert_eq!(stats["closed_cycles"], "1");
+
+            // 对照一个真实跨页结果，逐项改变引用，避免把缺字段造成的失败当成复核通过。
+            for path in [
+                "/economic_result/facts/pages/1/sha256",
+                "/economic_result/trades/0/input/row",
+                "/economic_result/runtime_performance/timeline/pages/1/first",
+                "/execution_facts/account_checkpoint/journal/pages/1/first",
+                "/execution_facts/account_checkpoint/state/receipts/pages/1/sha256",
+            ] {
+                let mut altered = result.clone();
+                let field = altered
+                    .pointer_mut(path)
+                    .expect("reference must be present");
+                *field = if let Some(row) = field.as_u64() {
+                    json!(row + 1)
+                } else {
+                    json!(sha256_hex(b"other-page"))
+                };
+                assert!(
+                    calculation::validate_result(&request, &altered).is_err(),
+                    "{path}"
+                );
+            }
+            let mut altered = result.clone();
+            let checkpoint = &mut altered["execution_facts"]["spot_checkpoint"];
+            let step = checkpoint["body"]["steps"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|step| step["valuation_rows"].as_u64().is_some_and(|n| n > 1))
+                .unwrap();
+            step["valuation_rows"] = json!(step["valuation_rows"].as_u64().unwrap() - 1);
+            checkpoint["sha256"] = json!(digest(&checkpoint["body"]));
+            assert!(calculation::validate_result(&request, &altered).is_err());
+
+            // 即使替换方重算了所有输入页和检查点摘要，估值也必须绑定原始全局行。
+            let mut altered = result.clone();
+            let mut rows = rows;
+            let changed = rows
+                .iter_mut()
+                .filter(|row| row["op"] == "SPOT_VALUATION")
+                .nth(128)
+                .unwrap();
+            changed["payload"]["market_input"]["row"] = json!(129);
+            let input_hash = digest(&json!(rows));
+            let facts = &mut altered["execution_facts"];
+            facts["inputs"] = onlyalpha_domain::execution_history::EconomicPages::encode(rows);
+            facts["spot_checkpoint"]["body"]["applied"]["sha256"] = json!(input_hash);
+            facts["spot_checkpoint"]["sha256"] = json!(digest(&facts["spot_checkpoint"]["body"]));
+            assert!(calculation::validate_result(&request, &altered).is_err());
+            submitted["bars"] = request["bars"].take();
+            assert!(retained(&submitted).is_err());
+            let mut altered = result;
+            let proof = &mut altered["causal_evidence"]["observations"];
+            assert_eq!(proof[0]["count"], 128);
+            assert_eq!(proof[1]["count"], 4);
+            let mut second = onlyalpha_json::parse_record(
+                &onlyalpha_domain::execution_history::decode_page_body(&proof[1]["body"], 1 << 20)
+                    .unwrap(),
+                1 << 20,
+            )
+            .unwrap();
+            second[0]["account"]["total_equity"] = json!("0");
+            let raw = onlyalpha_json::compact_text(&second);
+            proof[1]["sha256"] = json!(sha256_hex(raw.as_bytes()));
+            proof[1]["body"] =
+                onlyalpha_domain::execution_history::encode_page_body(raw.as_bytes());
+            assert!(calculation::validate_result(&request, &altered).is_err());
+            return;
+        }
+        request["model"]["initial_cash"] = json!("3500");
+        assert!(calculation::validate_result(&request, &result).is_err());
     }
 
     #[test]
@@ -181,7 +1149,7 @@ mod tests {
                 "BTCUSDT-PERP.BINANCE",
             ),
         ] {
-            let replay = simulated_day(instrument);
+            let replay = simulated_window(instrument, START, 1440);
             let calendar = calendar(profile).unwrap();
             let mut params = BTreeMap::from([
                 (
@@ -196,6 +1164,8 @@ mod tests {
             let number = |s: &str| StrategyParameter::Decimal(s.parse().unwrap());
             if entry == SPOT_MINUTE_ENTRY {
                 params.insert("target_quantity".into(), number("0.002"));
+                params.insert("buy_limit".into(), number("61050"));
+                params.insert("sell_limit".into(), number("61060"));
             } else {
                 params.insert("quantity".into(), number("0.002"));
                 params.insert("buy_limit".into(), number("61050"));

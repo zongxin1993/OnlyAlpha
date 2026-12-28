@@ -317,3 +317,147 @@ fn cash_balance_after_a_late_sale_does_not_extend_the_previous_equity_point() {
         "1040.00"
     );
 }
+
+#[test]
+fn minute_valuation_fact_matches_owned_state_and_rejected_rates_leave_it_unchanged() {
+    let setup = config("100.00");
+    let mut minute = Manager::new_minute_replay(setup.clone()).unwrap();
+    let mut regular = Manager::new_checkpoint5(setup).unwrap();
+    let mark = |t, rates: Value| {
+        command(
+            t,
+            "SPOT_VALUATION",
+            json!({"schema_version":1,"rates":rates}),
+        )
+    };
+    for input in [
+        mark(2, json!({"BTC":"110","BNB":"100"})),
+        reserve(3, "pending", amount("USDT", "45.00"), vec![]),
+        mark(4, Value::Null),
+        mark(5, json!({"BTC":"112.25","BNB":"100"})),
+    ] {
+        let fact = minute.apply(&input).unwrap().fact.unwrap();
+        assert_eq!(Some(&fact), regular.apply(&input).unwrap().fact.as_ref());
+        assert_eq!(fact["snapshot"], minute.snapshot());
+        assert_eq!(minute.snapshot(), regular.snapshot());
+    }
+    let original = minute.checkpoint().unwrap();
+    for rejected in [mark(1, Value::Null), mark(6, json!({"ETH":"1"}))] {
+        assert!(minute.apply(&rejected).is_err());
+        assert_eq!(minute.snapshot(), regular.snapshot());
+        assert_eq!(minute.checkpoint().unwrap(), original);
+    }
+}
+
+#[test]
+fn minute_curve_observes_exact_replayed_rows_before_paging_and_aborts_cleanly() {
+    let mut setup = config("100.00");
+    setup["spot_balances"] = json!([amount("BTC", "0.000"), amount("USDT", "100.00")]);
+    let mut account = Manager::new_minute_replay(setup).unwrap();
+    let begin = OnlyTimestamp::from_unix_nanos(0.into());
+    for time in 1..=130 {
+        apply(
+            &mut account,
+            &command(
+                time,
+                "SPOT_VALUATION",
+                json!({"schema_version":1,"rates":{"BTC":"12"}}),
+            ),
+        );
+    }
+    let before = account.checkpoint().unwrap();
+    let mut seen = Vec::new();
+    let observed = account
+        .minute_spot_performance_with(&begin, |row| {
+            seen.push(row.clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(observed, account.minute_spot_performance(&begin).unwrap());
+    let reopened = onlyalpha_domain::execution_history::economic_page_rows(&observed.1, 131)
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(seen, reopened);
+    let result = account.minute_spot_performance_with(&begin, |row| {
+        if row["sequence"] == 128 {
+            return Err(crate::Error("STOP_PROJECTION".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().0, "STOP_PROJECTION");
+    assert_eq!(account.checkpoint().unwrap(), before);
+}
+
+#[test]
+fn minute_replay_reserves_after_long_valuation_history_and_reopens_exactly() {
+    let setup = config("100.00");
+    let mut owner = Manager::new_minute_replay(setup.clone()).unwrap();
+    for i in 1..=4097 {
+        apply(
+            &mut owner,
+            &command(
+                i,
+                "SPOT_VALUATION",
+                json!({"schema_version":1,"rates":{"BTC":"110","BNB":"100"}}),
+            ),
+        );
+    }
+    let order = reserve(4098, "after", amount("USDT", "45.00"), vec![]);
+    apply(&mut owner, &order);
+    assert_balance(&owner, "USDT", "100.00", "55.00", "45.00");
+    let (raw, pin) = owner.checkpoint().unwrap();
+    let paged = owner.minute_spot_checkpoint().unwrap();
+    assert_eq!(paged["sha256"], pin);
+    let journal = onlyalpha_domain::execution_history::economic_page_rows(
+        &paged["journal"],
+        owner.state.journal.len(),
+    )
+    .unwrap()
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .unwrap();
+    assert_eq!(
+        Value::Array(journal),
+        serde_json::from_slice::<Value>(&raw).unwrap()["journal"]
+    );
+    let mut restored = Manager::new_minute_replay(setup.clone()).unwrap();
+    restored.restore(&raw, &pin).unwrap();
+    assert_eq!(restored.checkpoint().unwrap(), (raw.clone(), pin.clone()));
+    assert_eq!(restored.apply(&order).unwrap().status, Status::Duplicate);
+    let mut changed: Value = serde_json::from_slice(&raw).unwrap();
+    changed["journal"][1440]["payload"]["rates"]["BTC"] = json!("111");
+    let forged = onlyalpha_domain::execution_history::record_digest(&changed);
+    assert!(restored.restore_record(&changed, &forged).is_err());
+    assert_balance(&restored, "USDT", "100.00", "55.00", "45.00");
+    apply(&mut restored, &release(4099, "after"));
+    assert_balance(&restored, "USDT", "100.00", "100.00", "0.00");
+}
+
+#[test]
+fn minute_replay_checkpoint_exceeds_legacy_expanded_capacity() {
+    // 同一个受控账户每分钟独立估值，跨过旧版展开后的 16 MiB 限额。
+    let mut owner = Manager::new_minute_replay(config("100.00")).unwrap();
+    let mut seq = 0;
+    while owner.journal_bytes <= 16 << 20 {
+        seq += 1;
+        apply(
+            &mut owner,
+            &command(
+                seq,
+                "SPOT_VALUATION",
+                json!({"schema_version":1,"rates":{"BTC":"100","BNB":"10"}}),
+            ),
+        );
+    }
+    apply(
+        &mut owner,
+        &reserve(seq + 1, "large", amount("USDT", "10.00"), vec![]),
+    );
+    let (record, pin) = owner.checkpoint_record().unwrap();
+    assert!(onlyalpha_json::compact_len(record.as_ref()) > 16 << 20);
+    drop(owner);
+    let mut restored = Manager::new_minute_replay(config("100.00")).unwrap();
+    restored.restore_record(&record, &pin).unwrap();
+    assert_eq!(restored.checkpoint_record().unwrap().1, pin);
+    assert_balance(&restored, "USDT", "100.00", "90.00", "10.00");
+}

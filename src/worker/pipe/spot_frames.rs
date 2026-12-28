@@ -99,6 +99,16 @@ pub(super) fn receive<const N: usize>(
     spec: &[(&str, usize); N],
     parts: &Value,
 ) -> io::Result<[Vec<u8>; N]> {
+    let objects = receive_parts(input, spec, parts)?;
+    eof(input)?;
+    Ok(objects)
+}
+
+pub(super) fn receive_parts<const N: usize>(
+    input: &mut impl Read,
+    spec: &[(&str, usize); N],
+    parts: &Value,
+) -> io::Result<[Vec<u8>; N]> {
     let sizes = lengths(spec, parts)?;
     let mut objects: [Vec<u8>; N] = std::array::from_fn(|_| Vec::new());
     for (object, size) in objects.iter_mut().zip(sizes) {
@@ -121,11 +131,10 @@ pub(super) fn receive<const N: usize>(
             return Err(invalid());
         }
     }
-    eof(input)?;
     Ok(objects)
 }
 
-fn eof(input: &mut impl Read) -> io::Result<()> {
+pub(super) fn eof(input: &mut impl Read) -> io::Result<()> {
     if input.read(&mut [0])? != 0 {
         return Err(invalid());
     }
@@ -140,8 +149,10 @@ pub(super) fn response_header(digest: &str, validation: bool, parts: Value) -> V
 // 只有本进程从已核验原件写出的块可以成为候选。传输帧的声明不能触发扩容。
 #[derive(Default)]
 pub(crate) struct Blocks {
-    parts: Vec<Vec<u8>>,
-    len: usize,
+    pub(super) parts: Vec<Vec<u8>>,
+    pub(super) len: usize,
+    // 仅父端复算记录，不进入传输协议。
+    pub(super) tail: [usize; 3],
 }
 pub(super) struct BlockWriter<'a, F> {
     pub(super) blocks: &'a mut Blocks,

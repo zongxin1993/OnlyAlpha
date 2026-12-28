@@ -260,7 +260,8 @@ impl RuntimeGenerations {
         let (release, installed, rules) = self.historical_release(&journal, fingerprint)?;
         if release["runtime_generation_fingerprint"] != generation
             || release["artifact_sha256"] != callback["executable_sha256"]
-            || (minute && release["model"]["entry_point"] != callback["entry_point"])
+            || (minute
+                && !super::minute::permits_minute_callback(&release, &callback["entry_point"]))
             || installed["catalog"]["catalog_generation_fingerprint"]
                 != callback["catalog_generation_fingerprint"]
             || !super::backtest_execution_advertised(release_profile(&release)?, &installed)?
@@ -288,21 +289,34 @@ impl RuntimeGenerations {
         fingerprint: &str,
         instrument: &str,
         period_minutes: u16,
-        start_ns: i64,
-        end_ns: i64,
-        bars: &[OnlyBar],
+        interval_ns: std::ops::Range<i64>,
+        bars: &crate::market_source::RecordedInput,
+        model: Option<&Value>,
     ) -> Result<(Value, Value)> {
         let journal = self.journal(false)?;
         let (release, _, mut rules) = self.historical_release(&journal, fingerprint)?;
         let window = Window {
             instrument: instrument.into(),
             minutes: period_minutes,
-            start_ns,
-            end_ns,
+            start_ns: interval_ns.start,
+            end_ns: interval_ns.end,
         };
-        let result = match &mut rules {
-            Rules::NextOpen(rules) => rules.validate(fingerprint, window, bars)?,
-            Rules::Minute(rules) => rules.validate(fingerprint, window, bars)?,
+        use crate::market_source::RecordedInput;
+        let result = match (&mut rules, bars) {
+            (Rules::NextOpen(rules), RecordedInput::Flat(bars)) => {
+                rules.validate(fingerprint, window, bars)?
+            }
+            (Rules::Minute(rules), RecordedInput::Minute { pages, count }) => {
+                let bars = crate::worker::minute::decode_bars(pages, *count, None)?;
+                rules.validate(
+                    fingerprint,
+                    window,
+                    *count,
+                    bars,
+                    model.ok_or(Error::Invalid)?,
+                )?
+            }
+            _ => return Err(Error::Invalid),
         };
         rules.verify(&journal)?;
         journal.verify()?;

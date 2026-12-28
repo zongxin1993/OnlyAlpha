@@ -199,9 +199,8 @@ pub fn encode_string_map_at<'a>(
 /// Compact bytes of an owner-validated record. The workspace Value map
 /// supplies its established sorted order. Use `encode` at bounded interfaces.
 pub fn compact_bytes(record: &Value) -> Vec<u8> {
-    write(record, Vec::new(), usize::MAX)
-        .expect("Value serialization into a byte buffer")
-        .writer
+    // 已验证的内部记录无需在每个写入片段上重复计量 usize::MAX。
+    serde_json::to_vec(record).expect("Value serialization into a byte buffer")
 }
 
 /// Encode an ordered array of borrowed, owner-validated records without cloning them.

@@ -71,7 +71,7 @@ impl Manager {
         self.journal.iter().map(Arc::as_ref)
     }
 
-    /// 由有限现金回放装配方显式选择。原始 Order 记录不决定准入方式。
+    /// 由有限现金或冻结分钟回放装配方显式选择。原始 Order 记录不决定准入方式。
     pub fn new_finite_cash(config: Value) -> Result<Self, Error> {
         let mut owner = Self::new(config)?;
         owner.journal = CommandJournal::Segmented(ExecutionHistory::new("ORDER", &owner.config));

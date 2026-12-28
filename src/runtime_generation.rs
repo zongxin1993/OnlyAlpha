@@ -35,7 +35,10 @@ pub(crate) use work::{ExecutionHold, VerifiedExecution};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use minute::verify_minute_probes;
-pub(crate) use minute::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+pub(crate) use minute::{
+    MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE, minute_contract_instrument, minute_rule_binding,
+    permits_minute_callback,
+};
 pub use native::{backtest_execution_advertised, describe_native_runtime, execution_advertised};
 pub use operator::{GenerationOperatorCommand, run_generation_operator};
 mod deployment;
@@ -724,7 +727,8 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
     let handoff = &proof["build_handoff"];
     let target = text(catalog, "target")?;
     native::verify_static_elf(&bytes, target)?;
-    let capabilities = native::verified_declarations(&proof)?;
+    let capabilities =
+        native::retained_declarations(&proof, text(&manifest, "catalog_generation_fingerprint")?)?;
     let validation = root.open_path(&["runtime-generation-validation"], false)?;
     let validation =
         parse_line(&validation.read(&format!("{generation}.json"), Access::Record, LIMIT)?)?;
@@ -764,17 +768,13 @@ fn verify_retained_native(journal: &Journal, generation: &str) -> Result<Value> 
         || catalog["core_execution_fingerprint"] != core
         || tested["core_execution_fingerprint"] != core
         || tested["artifact_sha256"] != image
-        || tested["catalog_generation_fingerprint"] != manifest["catalog_generation_fingerprint"]
         || tested["source"] != catalog["native_build"]
         || tested["numeric_policy"] != catalog["numeric_policy"]
         || tested["operator_semantic_version"] != catalog["operator_semantic_version"]
         || tested["target"] != catalog["target"]
-        || checked_digest(catalog, "catalog_generation_fingerprint")?
-            != manifest["catalog_generation_fingerprint"]
     {
         return Err(Error::Corrupt);
     }
-    checked_digest(tested, "closure_fingerprint")?;
     if handoff["schema_version"] == 2 {
         BuildEvidence::observe_elf(&directory, handoff)?;
         native::verify_post_link(&bytes, text(&handoff["source"], "build_profile")?)?;

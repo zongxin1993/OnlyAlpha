@@ -4,6 +4,10 @@
 
 ## 日常开发
 
+按[工程指南第 4 节](../AGENTS.md#4-测试与验收)，开发、修复、章节验收和常规全量回归默认排除 issue、release 专项。两套用例均保留，只有负责人明确指定本次专项或具体用例后，才按指定范围准备环境、执行和处理专项问题。未选择的专项不阻塞开发，不计为通过。下文所有专项命令均受此约束。
+
+Linux A/B 双映像部署核验及业务联验归入[发版检查](release-versioning.md#发版检查)。开发期可在宿主原生 Runtime 上核验回测、分块交接、发布组装和序列化结果冷读。验收记录分别标明是否实际执行了数据库提交、独立进程读取及正式 Worker 运行，未执行的部分保留为待验。
+
 ### 本机提交检查
 
 使用仓库固定的 Rust 工具链和 Python 3.12。普通单工作树克隆在根目录执行以下命令，首次准备需要联网。已安装对应工具且依赖已缓存时，直接从配置核验开始。
@@ -43,27 +47,27 @@ git hook run pre-commit
 
 - 修改库、插件或 Backend 内部实现，优先指定包和目标，必要时用 `--case` 定位单例。完成后运行相关单测和公开边界功能测试。新增用例须确认实际挂载、发现并执行。
 - 修改公开契约、共享类型或跨模块行为，同时检查直接调用方和受影响的示例。范围不清时扩大到相关包或完整离线回归。变更算子要核对双内核逐点等价，变更因子要核对预热与无前视，变更撮合、入账要核对成交时点、唯一性、费用、资金和仓位。用独立预期验证，不能从被测结果自动更新答案。
-- 修改 Worker 调度、取消或进程管理，按影响选择调度、控制或生命周期组。涉及真实接管、外部服务等受控条件时，按授权取证。缺少必要条件时明确未验收的部分，可继续处理独立工作。
+- 修改 Worker 调度、取消或进程管理，先验证受影响的常规用例。只有明确指定 issue 专项后才选择对应的调度、控制或生命周期组。涉及真实接管、外部服务等受控条件时，按授权取证。缺少必要条件时明确未验收的部分，可继续处理独立工作。
 - 纯文档修改检查引用、规则和示例命令的一致性。仅当文档同时参与构建或作为测试输入时，补验其消费者。
 
 `scripts/*_tests.py` 只负责参数、调度和退出状态，不在入口编写用例。`crates/` 各库和根包 `onlyalpha` 按测试类型选择入口。单元测试由 `unit_tests.py` 调度，常规功能测试由 `func_tests.py` 调度。`plugs/` 各插件主包通过 `plug_tests.py` 单独运行，分开统计两类测试。正式 HTTP、MCP、故障回归和发行验证分别由 `api_tests.py`、`mcp_tests.py`、`issue_tests.py`、`release_tests.py` 调度。根目录 `tests/` 下的用例文件按 `test_<项目>_<子功能>.py` 或 `test_<项目>_<子功能>.rs` 命名，只覆盖一个子功能，可包含该子功能的多个正常、边界和异常用例。例如 `tests/api/test_backtest_ashare.py` 只验证 A 股回测。共享夹具、辅助代码和 Cargo 挂载放在 `tests/support/`，不在其中定义独立业务用例。
 
-仓库测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。下表列出各入口的默认范围，日常按需选择。首次构建或锁文件更新后，可先用 `cargo fetch --locked` 准备依赖。测试构建和发现使用本机缓存。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
+仓库测试入口统一命名为小写 `<职责>_tests.py`。按行为与调用边界归类，执行耗时不改变归属。下表列出常规入口和需明确指令的专项入口。首次构建或锁文件更新后，可先用 `cargo fetch --locked` 准备依赖。测试构建和发现使用本机缓存。示例中的 `python3` 使用 Python 3.11 或更新版本，开发版本见 [Python 版本文件](../.python-version)。
 
 | 命令 | 检查内容 | 运行时机 |
 | --- | --- | --- |
 | `python3 scripts/unit_tests.py` | [各库](#库测试)的单元测试和[根包](#backend-常规测试)的库、二进制单元测试 | 修改模块内部逻辑时按包或目标选择 |
 | `python3 scripts/func_tests.py` | [各库](#库测试)的集成测试和 Rust 文档测试，以及[根包常规功能测试](#backend-常规测试) | 修改公开接口或 Backend 接线时按包或目标选择 |
 | `python3 scripts/plug_tests.py` | 各插件主包的[单元测试和离线功能测试](plugin_testing.md) | 按受影响的插件和目标选择，工件按需 |
-| `python3 scripts/issue_tests.py --area offline` | 测试选择、工件、隔离和故障处理的离线回归 | 相关测试工具、构建或隔离流程变化时 |
-| `python3 scripts/issue_tests.py --area cache` | 缓存、运行状态、任务预算和分块传输的具名回归 | 改动资源生命周期或相应业务行为时按需选用 |
+| `python3 scripts/issue_tests.py --area offline` | 测试选择、工件、隔离和故障处理的离线回归 | 明确指定 issue 离线回归时 |
+| `python3 scripts/issue_tests.py --area cache` | 缓存、运行状态、任务预算和分块传输的具名回归 | 明确指定 issue 缓存回归时 |
 | `python3 scripts/unit_tests.py --completion-diagnostic` | Runtime 完成记录的诊断分支 | 相关编码和限额变化时 |
 | `python3 scripts/api_tests.py` | 正式 HTTP 路由、请求、状态码、权限、响应体与实际导出的 OpenAPI | 入口或就绪状态变化时，接入后按接口影响选择 |
 | `python3 scripts/mcp_tests.py` | 正式 MCP 握手、发现、授权、工具调用、拒绝与答复失联 | 变更 MCP 或共用路由、凭据、参数、调度时 |
 | `python3 scripts/issue_tests.py --list` | 只列出已知问题、故障恢复、必要对照和诊断选择 | 按问题显式选用 |
-| `python3 scripts/release_tests.py --list` | 只列出升级、迁移和兼容性关键点 | 发版前按[发行规则](release-versioning.md#发版检查)逐项指定 |
+| `python3 scripts/release_tests.py --list` | 只列出升级、迁移和 Linux 双映像检查 | 发版前按[发行规则](release-versioning.md#发版检查)逐项指定 |
 
-`python3 scripts/api_tests.py` 启动真实回环监听，验证原始 HTTP、认证、OpenAPI 原件和正式 CLI。[客户端功能测试](../tests/api/test_http_transport.rs)用实际二进制向受控回环服务确认一次，分别验证业务失败和完整的 300 秒发布等待超时。两例都只查询原 Run，退出 1，标准输出为空，标准错误包含对应状态、提交 ID 和 Run ID。超时用例保留最后一条在途查询，默认入口需至少五分钟。另用 `python3 scripts/api_tests.py --linux` 或 `python3 scripts/mcp_tests.py --linux` 在已授权的空受理队列上执行同一联合组。实库用例使用与受验源码配对的已签发二进制，客户端不继承数据库授权。
+`python3 scripts/api_tests.py` 启动真实回环监听，验证原始 HTTP、认证、OpenAPI 原件和正式 CLI。[客户端功能测试](../tests/api/test_http_transport.rs)用实际二进制向受控回环服务确认一次，分别验证业务失败和完整的 300 秒发布等待超时。两例都只查询原 Run，退出 1，标准输出为空，标准错误包含对应状态、提交 ID 和 Run ID。超时用例保留最后一条在途查询，默认入口需至少五分钟。获准的 release 专项用 `python3 scripts/release_tests.py --check runtime-ab-business --linux` 在已授权的空受理队列上执行双映像联合组。实库用例使用与受验源码配对的已签发二进制，客户端不继承数据库授权。
 
 [联合用例](../tests/api/test_http_publication.rs)依次核验两套映像。恢复 A 后独立核对原有历史和本批新增的 12 个 Run，其中 9 个成功发布、3 个取消。每个 Run 只有一次 Attempt。取消的 Run 均不得有发布或结果成员。
 
@@ -76,21 +80,25 @@ git hook run pre-commit
 
 MCP 默认使用实际回环监听器和 rmcp 客户端。用原始 POST 验证重复键、版本、来源和大小限制。丢弃调度答复验证原命令查询线索。
 
-`python3 scripts/mcp_tests.py --linux` 与 `api_tests.py --linux` 选择同一个[独立配对](#配对隔离与完整验证)联合场景，每批只执行一次。A/B 映像都要验证同主体跨入口受理、丢答复只读找回、重新认证、固定发布和跨主体拒绝。B 在途任务还要区分 RPC 取消、断开和显式业务取消。必须使用真实服务、客户端和 CLI 二进制，缺配置、漏测、忽略或失败均阻塞。
+发版检查 `runtime-ab-business` 使用[独立配对](#配对隔离与完整验证)联合场景，每批只执行一次。A/B 映像都要验证同主体跨入口受理、丢答复只读找回、重新认证、固定发布和跨主体拒绝。B 在途任务还要区分 RPC 取消、断开和显式业务取消。必须使用真实服务、客户端和 CLI 二进制，缺配置、漏测、忽略或失败均阻塞。
 
 回测使用已准备的行情、策略与规则，检查信号时点、下一开盘、成交唯一性、费用、资金、仓位、权益及收尾。Research 检查预热、样本划分、逐点值、样本外边界、统计和报告归属。内部节点在所属库核对，协议场景只断言调用者可见的输入、过程、结果和错误。读取行情单独核对标的、范围、精度与数据。插件加载、WASM 能力和交易规则由组件验证，回测无需每轮搭建行情接入、安装插件或准备实库。
 
 ### 集成与阶段验收
 
-**完整离线回归。** 分别运行 `python3 scripts/unit_tests.py` 和 `python3 scripts/func_tests.py`，再验证 Runtime 完成诊断、插件默认范围和 `issue_tests.py --area offline`。两个默认入口已覆盖 Backend 的单元测试和常规功能测试。离线回归不执行实库、签发、接管、发行等专项，也不代表正式接口通过。
+**常规离线回归。** 分别运行 `python3 scripts/unit_tests.py` 和 `python3 scripts/func_tests.py`，再验证 Runtime 完成诊断、插件默认范围。两个默认入口已覆盖 Backend 的单元测试和常规功能测试。离线回归不执行实库、签发、接管、发行等专项，也不代表正式接口通过。
 
-**持续集成。** [工作流](../.github/workflows/quality.yml)对推送到 `master` 的代码和面向 `master` 的 PR 执行 Rust 静态检查和完整离线回归。仅当整次推送或 PR 合并结果只改动普通、不可执行的文档文件时，才跳过这些检查和回归。范围包括 `docs/` 中的 Markdown、各级 `README.md`、各库的 `BENCHMARK.md` 和根目录的 `AGENTS.md`、`CONTEXT.md`。代码与文档混改、无法确定差异或手动触发时执行完整范围。
+**持续集成。** [工作流](../.github/workflows/quality.yml)对推送到 `master` 的代码和面向 `master` 的 PR 异步执行常规离线回归。核对整次推送或 PR 合并结果，只有变更全部属于普通、不可执行的文档文件时才跳过上述回归。范围包括 `docs/` 中的 Markdown、各级 `README.md`、各库的 `BENCHMARK.md` 和根目录的 `AGENTS.md`、`CONTEXT.md`。代码与文档混改、无法确定差异或手动触发时执行常规范围。单元测试作业运行 `scripts/unit_tests.py`，离线矩阵的 `func` 作业独立运行 `scripts/func_tests.py`，Backend 用例随对应任务运行。HTTP/OpenAPI 与 MCP 分别执行非空的实际接口用例。CI 启动默认单元测试、功能测试、插件、HTTP、MCP 和已选的 issue 离线回归入口时只继承标准输入、输出和错误流，保留入口原有的输入检查。
+
+**持续集成。** [工作流](../.github/workflows/quality.yml)对推送到 `master` 的代码和面向 `master` 的 PR 执行 Rust 静态检查和常规离线回归。仅当整次推送或 PR 合并结果只改动普通、不可执行的文档文件时，才跳过这些检查和回归。范围包括 `docs/` 中的 Markdown、各级 `README.md`、各库的 `BENCHMARK.md` 和根目录的 `AGENTS.md`、`CONTEXT.md`。代码与文档混改、无法确定差异或手动触发时执行完整范围。
 
 必需作业 `unit-tests` 准备锁定依赖后，先按[本地提交检查](../.pre-commit-config.yaml)的命令运行 Rustfmt 和 Clippy。Rustfmt 检查整个工作区，Clippy 检查工作区默认特性下的全部目标。格式差异或 Clippy 警告会使该作业失败并阻止合并。两项通过后再运行 `scripts/unit_tests.py` 和 Runtime 完成诊断。
 
 离线矩阵的 `func` 作业独立运行 `scripts/func_tests.py`，Backend 用例随对应任务运行。HTTP/OpenAPI 与 MCP 分别执行非空的实际接口用例。CI 启动默认单元测试、功能测试、插件、HTTP、MCP 和离线回归入口时只继承标准输入、输出和错误流，保留入口原有的输入检查。
 
-**集中验证。** 重要模块集成时执行完整离线回归和相关跨模块场景。主要功能成型后，在阶段验收中集中验证整日回放、持久化、真实接口、故障恢复和资源边界，发行前按发行规则验证。负责人明确要求全量测试时按约定范围执行。外部服务、Web 整体和跨平台复跑仍需明确授权，专项要求以相应契约和阶段清单为准。
+**CI 专项选择。** 普通 PR、推送和未勾选专项的手动工作流均跳过 issue 和 release。只有在 GitHub Actions 手动运行 `Layered Quality` 并勾选 `run_issue_offline` 时，才额外运行 `python3 scripts/issue_tests.py --area offline`。该选择不触发其他 issue 组或发行验证。
+
+**集中验证。** 重要模块集成或章节结束时执行常规离线回归和相关跨模块场景。主要功能成型后，在阶段验收中集中验证整日回放、持久化、真实接口、故障恢复和资源边界，专项仍按本节的明确指令执行。发行前按发行规则核对所需证据。外部服务、Web 整体和跨平台复跑仍需明确授权，专项要求以相应契约和阶段清单为准。
 
 本地与 CI 分别说明验证范围、结果和未覆盖的相关风险。CI 运行期间可以继续独立开发，发现回归及时处理。缺少必需证据、失败或未执行均不得计为通过。质量门禁变更及其他高风险改动须在提交前取得直接相关的验证和独立审查，遵守[收尾与仓库维护](../AGENTS.md#6-收尾与仓库维护)。
 
@@ -516,7 +524,7 @@ T8 只改变读取分批，按[回测输入契约](../crates/runtime/src/trading
 
 #### Worker 无库快测
 
-按[日常开发](#日常开发)直接使用 `python3 scripts/issue_tests.py --area worker-local`，显式选择 `--group control`、`--group lifecycle`、`--group terminal`、`--group probe` 或其中一个用例的完整名称（`--case`）。生命周期和末帧组沿用[本机故障专项](#本机故障专项)的单测试线程、进程与阶段核验。末帧和现货探针组使用经 `ONLYALPHA_BACKTEST_MARKET_WASM` 指定的只读 `spot-probe.wasm`。快测不连接数据库，不计入正式验收，也不能证明租约接管或结果发布。
+明确指定 Worker 故障回归后使用 `python3 scripts/issue_tests.py --area worker-local`，显式选择 `--group control`、`--group lifecycle`、`--group terminal`、`--group probe` 或其中一个用例的完整名称（`--case`）。生命周期和末帧组沿用[本机故障专项](#本机故障专项)的单测试线程、进程与阶段核验。末帧和现货探针组使用经 `ONLYALPHA_BACKTEST_MARKET_WASM` 指定的只读 `spot-probe.wasm`。快测不连接数据库，不计入正式验收，也不能证明租约接管或结果发布。
 
 控制组以原接管逻辑核对研究和回测的尝试顺序、时刻、围栏值及失败原因。锁内已有取消意图时，已回收的进程按取消收尾，只有确认提交后才报告取消。双槽对照用同一 Run 和相同冻结输入，分别由两个 Worker 身份发起无凭据短窗计算。父端逐次独立复算，要求结果成员相同，两次请求的响应不得互换。中间的启动失败只验证槽位复用，不产生业务 Attempt。
 
@@ -593,7 +601,7 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 | `storage-admission` | `research` | 原决定、来源切面、并发重复受理 | `admission` |
 | `storage-admission` | `manual-backtest` | 手工准备重开、原预约消费、本机生成与独立复核 | `admission` |
 | `storage-takeover` | `queue` | 原 Run 恢复、发布回执丢失、队列隔离、排队取消、第四次拒绝、Attempt 历史、常驻宿主连续受理 | `queue` |
-| `storage-takeover` | `spot` | 双映像能力、现货重放、接管和取消 | `spot` |
+| `storage-takeover` | `spot` | 现货重放、接管和取消 | `spot` |
 | `storage-takeover` | `control` | 信号、在线取消、双槽压力 | `process` |
 | `storage-takeover` | `supervision` | 双槽压力、子进程退出、迟到 Worker | `process` |
 | `storage-takeover` | `process` | 先执行 `control`，再执行 `supervision` 剩余项，共五项，双槽压力只运行一次 | `process` |
@@ -681,9 +689,21 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 合法记录跨段、跨帧后，原顺序、完整内容、摘要、重开及独立复演须一致。用小块、分段计量起值和独立预期验证跨界。错序、截断、重复、篡改后重封、绑定不符、整数溢出或分配失败时拒绝交接。
 
-现货请求分别检查五项输入并受检求和。管道按段传送，正式发布另核对四份成员正文合计不超过 128 MiB。父端从原请求独立计算后逐块核对帧、字节、摘要和 EOF，禁止按对端声明分配。进程、队列、现货和完成四组依次覆盖 10、3、3、3 项，按具名用例与回执核销，与数据库预检分开记录。
+现货请求分别检查五项输入并受检求和。管道按段传送，正式发布对每条成员记录分别核对 128 MiB 上限。四件原文合计超过 128 MiB 时仍须完整核验，累计值用于资源计量。父端从原请求独立计算后逐块核对帧、字节、摘要和 EOF，禁止按对端声明分配。进程、队列、现货和完成四组依次覆盖 10、3、3、3 项，按具名用例与回执核销，与数据库预检分开记录。
 
 日常验证不自动执行上述专项。取消故障分别核对 `worker-local --group lifecycle` 的 `supervision::exit_waits_for_verifier` 和 `storage-takeover --case control::storage_takeover_cancels_active_run`。无库同步屏障证明退出后正常汇合的竞态，实库另核原 Attempt 的取消终态与退出后查回。两者均不算服务重启证明。官方原件目录仅传给实际依赖它的入口。不得在共享环境中放入配对、WASM 或角色凭据。
+
+#### 分钟双均线单映像开发验收
+
+仅对已授权的本机隔离空间执行。管理方在现有两库分别创建同名 `oa61m_<去连字符的语义库 UUID>_test`，应用现行迁移，核对每条原文摘要。按[本机交接要求](deployment.md#本机角色与工件交接)分配 node、reader、builder、issuer 和 ClickHouse 行情读取、策略检查、采集登录。业务配置是现行数据库环境变量名到字符串的映射，另含采集登录，不得混入签发、管理或其他凭据。
+
+在工作树和配置目录外选择无凭据的独占目录。按插件的 `frozen-component`、`frozen-verifier` 默认特性与 `references` 特性分开编译，用项目锁定的 `wit-component` 封装，分别核对官方整日用例。行情组件放入 `verified-source/component.wasm`、`verified-source/verifier.wasm`，参考组件放入 `verified-references/reference_execution.wasm`、`verified-references/reference_verifier.wasm`，均为 0400。入口从仓内 2026-12-01 和 [次日清单](../test-data/crypto-backtest/binance-2026-12-02/archives.json) 核验原件，现货共用已认证的标的快照。
+
+管理方按迁移 0096、0100、0101 在 `backtest_source_policy` 中按日登记 GLOBAL 的 BTCUSDT.BINANCE 现货和 BTCUSDT-PERP.BINANCE 永续。独立核对 [minute_inputs](../tests/api/__init__.py) 的描述与配置摘要、原件清单、接口和标的。永续每日分别登记成交柱、MARK、INDEX 和 FUNDING。前一日只能在原安装中采集、封存和签发，切换后的安装仅按核准摘要重开旧日。业务程序无权修改策略表。
+
+通过 `scripts/api_tests.py` 分三次显式调用，每次选一个选项并依次传入本轮 UUID 与无凭据目录下同一个绝对候选路径。先用 `--build-minute-mean` 离线编译，再由受信准备方用 `--handoff-minute-mean` 单独核对和交付，最后用 `--minute-mean` 仅运行这一例。后两步核对已冻结源码。源码变化须另行准备，不覆盖既有批准原件。测试程序不能自行核准或读取签发登录。已激活的同一开发空间复验时，另传 `--previous-minute-activation <原激活命令 UUID>`，通过正式命令查回原代际。新映像激活仍须匹配当前代际，不覆盖其他工作。
+
+验收由正式 CLI 依次导入首日、以首日作为 `base` 追加次日，实测独立签发、因子确认和策略发布。正式 HTTP 依次提交首日及跨午夜各 132 分钟的 MA5/MA20 回测。两次均为 11 笔成交、5 个闭合周期、期末现金 2307.05000000 USDT，跨日窗口在第 60 根发出买入目标、第 87 根才发出卖出目标。永续使用两日 2880 根成交柱与逐日参考序列，预期两笔成交、资金费 -0.01090040、期末现金 999.88698960 USDT。每次核对只读拒绝、原命令重放、来源身份、Worker 与唯一成功 Attempt，排空宿主并在新进程中重读统计和四份成员。issue、发行和 A/B 各自按明确授权执行。
 
 #### 配对隔离与完整验证
 
@@ -714,9 +734,9 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 接管每例前后核对两类 Run、原命令、修订、状态和所有 Attempt 的身份、Worker、状态与围栏值。历史和新增回执中的命令、Run 均须为规范 UUIDv4。按作业类型和原命令重算 Run，拒绝跨类型重复的命令或 Run。预分配的准备命令不能出现在作业命令中，已消费的作业命令必须精确匹配本类型的派生 Run。
 
-先按用例登记核对创建回执的作业类型、顺序和数量，再比对旧历史不变、新增工作与本例回执完全相符。一个 Run 的多次 Attempt 只计一张回执。信号排空的 TERM 和 INT 各有两笔研究作业，在线取消和研究历史各有两笔。双映像能力检查和无作业的私有进程专项均须零增量。
+先按用例登记核对创建回执的作业类型、顺序和数量，再比对旧历史不变、新增工作与本例回执完全相符。一个 Run 的多次 Attempt 只计一张回执。信号排空的 TERM 和 INT 各有两笔研究作业，在线取消和研究历史各有两笔。无作业的私有进程专项须零增量。双映像能力检查仅由 `release_tests.py --check runtime-ab --linux` 在现货诊断空间单独执行，同样要求零增量。
 
-正式接管从全新隔离空间的空队列开始。按[接管调度](../tests/support/_backend_checks.py)每批 14 项，新增 28 笔研究和 2 笔回测。两批结束后依次应有 30、60 个终态 Run。延长验证依次核对研究历史后 62 个、压力组后 65 个、退出组后 68 个。单独诊断保留当前空间已有的全部终态历史，不套用正式批次总数。
+正式接管从全新隔离空间的空队列开始。按[接管调度](../tests/support/_backend_checks.py)每批 13 项，新增 28 笔研究和 2 笔回测。两批结束后依次应有 30、60 个终态 Run。延长验证依次核对研究历史后 62 个、压力组后 65 个、退出组后 68 个。单独诊断保留当前空间已有的全部终态历史，不套用正式批次总数。
 
 [常驻进程用例](../tests/issue/test_serve_research.rs)在同一写连接上从空队列连续受理两笔研究。第一笔派发后暂缓输入结束，完成第二笔准备并核对台账追加后的原尝试续租，待宿主空闲再受理第二笔。中断第二笔首次派发的计算进程，核对首次失败已落库、同一宿主在原 Run 修订上认领新尝试，且仅新尝试发布。核对原预约、重复提交、当前尝试、错误发布指纹和逐字读回。关停后以观察权限重启，核对同一结果和尝试历史，拒绝变更与跨主体查询。现货回测另核对取消后的状态、未发布和越权。研究准备在实际行情读取处设置屏障，检查慢读取不占用写事务，随后中断完成事务并按原预约接续。
 

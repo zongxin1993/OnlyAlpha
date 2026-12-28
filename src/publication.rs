@@ -3,25 +3,31 @@ use crate::{
     admission,
     storage::{self, sha256_hex},
 };
-use onlyalpha_json::{Value, compact_bytes, compact_text, json, record_fields};
+use onlyalpha_json::{Value, compact_text, json, record_fields};
 use onlyalpha_wasm_host::is_valid_sha256_hex as pin;
 use std::collections::BTreeMap;
 
 mod minute;
+mod payload;
+pub(crate) use payload::Payload;
 mod research;
 mod spot;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use spot::check_probe;
 mod query;
 mod reader;
-pub(crate) use query::{REPORT_FRAME, read_member, read_statistics, report_manager, snapshot};
+pub(crate) use query::{
+    charge_report, read_member, read_statistics, report_frame, report_manager, reserve_report,
+    snapshot,
+};
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::research_candidate;
+pub(crate) use tests::{minute_roundtrip, research_candidate};
 
-pub(crate) const LIMIT: usize = 128 << 20;
+// 0078 的单条物理记录限制。大回测成员分块，逻辑长度按实际内存核算。
+pub(crate) const ROW_BYTES: usize = 128 << 20;
 pub(crate) const DESCRIPTOR_LIMIT: usize = 8 << 10;
 const RESEARCH: [&str; 4] = [
     "calculation_values",
@@ -95,18 +101,16 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub(crate) fn seal(
         inputs: Inputs,
-        payload: String,
+        payload: Payload,
         host: crate::worker::Joined,
     ) -> Result<Self> {
         assemble(inputs, payload, host.into_record())
     }
 }
 
-fn total_bytes(lengths: impl IntoIterator<Item = usize>) -> Result<usize> {
+pub(crate) fn member_bytes(lengths: impl IntoIterator<Item = usize>) -> Result<usize> {
     lengths.into_iter().try_fold(0usize, |n, len| {
-        n.checked_add(len)
-            .filter(|v| *v <= LIMIT)
-            .ok_or(Error::BudgetExceeded)
+        n.checked_add(len).ok_or(Error::BudgetExceeded)
     })
 }
 
@@ -115,7 +119,7 @@ fn ensure(ok: bool) -> Result<()> {
 }
 
 fn hash(v: &Value) -> String {
-    sha256_hex(&compact_bytes(v))
+    onlyalpha_domain::execution_history::record_digest(v)
 }
 fn text(v: &Value) -> Result<&str> {
     v.as_str().filter(|s| !s.is_empty()).ok_or(Error::Integrity)
@@ -124,9 +128,6 @@ fn array(v: &Value) -> Result<&[Value]> {
     v.as_array().map(Vec::as_slice).ok_or(Error::Integrity)
 }
 fn parse(s: &str) -> Result<Value> {
-    if s.len() > LIMIT {
-        return Err(Error::BudgetExceeded);
-    }
     let limits = onlyalpha_domain::execution_history::checkpoint_limits(s.len());
     let work = s.len().checked_mul(64).ok_or(Error::BudgetExceeded)?;
     let v = onlyalpha_json::parse_value_with_work_limit(s.as_bytes(), &limits, work)
@@ -195,72 +196,53 @@ fn member_links(members: &[Member]) -> Value {
     links
 }
 
-// 只对已独立复算的规范正文做拆分，借用子项原文，避免构造整份回测的 JSON 树。
-fn assemble(inputs: Inputs, payload: String, joined: Value) -> Result<Prepared> {
+// 分段在交接过程中依次释放，正文直接移入正式成员。
+fn assemble(inputs: Inputs, payload: Payload, joined: Value) -> Result<Prepared> {
     let Inputs { binding, axis } = inputs;
     let binding_fingerprint = hash(&binding);
     let attempt = text(&joined["attempt_id"])?.to_owned();
     let roles = roles(&binding)?;
     let research = roles == RESEARCH;
-    let raw = fields(&payload, if research { 4 } else { 5 })?;
-    if !research {
-        ensure(required(&raw, "schema_version")? == "1")?;
-    }
-    // 四件正文的保守下界。最终封套和研究计划加入后再按实际字节复核。
-    total_bytes(
-        raw.iter()
-            .filter(|(k, _)| k.as_str() != "schema_version")
-            .map(|(_, v)| v.len()),
-    )?;
-    let mut members = Vec::with_capacity(4);
-    for (key, plan) in roles
+    let bodies = payload.into_bodies(research)?;
+    let mut members = Vec::with_capacity(roles.len());
+    for ((key, plan), mut content) in roles
         .into_iter()
         .zip(array(&binding["result_plan"]["members"])?)
+        .zip(bodies)
     {
-        let name = if research {
-            key.to_ascii_uppercase()
-        } else {
-            key.to_owned()
-        };
-        let value = required(&raw, &name)?;
-        let content = match key {
-            "causal_evidence" => String::new(),
-            "research_report" => {
-                let mut report = parse(value)?;
-                ensure(report.is_object())?;
-                report["scientific_plan"] = json!(research::plan(&binding)?);
-                compact_text(&report)
-            }
-            _ => value.to_owned(),
-        };
+        if key == "research_report" {
+            let mut report = parse(&content)?;
+            ensure(report.is_object())?;
+            report["scientific_plan"] = json!(research::plan(&binding)?);
+            content = compact_text(&report);
+        }
         members.push(Member {
             key: key.to_owned(),
             descriptor: compact_text(plan),
             content,
         });
     }
-    let cause = required(
-        &raw,
-        if research {
-            "CAUSAL_EVIDENCE"
-        } else {
-            "causal_evidence"
-        },
-    )?;
     let links = member_links(&members);
-    let envelope = format!(
-        r#"{{"axis":{},"binding":"{}","body":{},"join":{},"members":{}}}"#,
+    let prefix = format!(
+        r#"{{"axis":{},"binding":"{}","body":"#,
         compact_text(&axis),
         binding_fingerprint,
-        cause,
+    );
+    let suffix = format!(
+        r#","join":{},"members":{}}}"#,
         compact_text(&joined),
         compact_text(&links)
     );
-    let i = if research { 1 } else { 0 };
-    members[i].content = envelope;
-    drop(raw);
-    drop(payload);
-    total_bytes(members.iter().map(|m| m.content.len()))?;
+    let cause = &mut members[if research { 1 } else { 0 }].content;
+    let extra = prefix
+        .len()
+        .checked_add(suffix.len())
+        .ok_or(Error::BudgetExceeded)?;
+    cause
+        .try_reserve_exact(extra)
+        .map_err(|_| Error::BudgetExceeded)?;
+    cause.insert_str(0, &prefix);
+    cause.push_str(&suffix);
     let references = inspect(&binding, &members, true)?;
     if let Some(descriptor) = references.facts {
         members[3].descriptor = compact_text(&descriptor);
@@ -298,7 +280,7 @@ pub(crate) fn verify(binding: &Value, members: &[Member]) -> Result<References> 
 }
 
 fn inspect(binding: &Value, members: &[Member], preparing: bool) -> Result<Checked> {
-    total_bytes(members.iter().map(|m| m.content.len()))?;
+    member_bytes(members.iter().map(|m| m.content.len()))?;
     let roles = roles(binding)?;
     ensure(members.len() == 4)?;
     for ((key, m), desc) in roles
@@ -321,9 +303,10 @@ fn inspect(binding: &Value, members: &[Member], preparing: bool) -> Result<Check
     for key in ["run_id", "worker_id", "attempt_id"] {
         ensure(storage::uuid4(text(&joined[key])?))?;
     }
+    let links = member_links(members);
     ensure(
         parse(required(&evidence, "binding")?)? == hash(binding)
-            && parse(required(&evidence, "members")?)? == member_links(members),
+            && parse(required(&evidence, "members")?)? == links,
     )?;
     let body = required(&evidence, "body")?;
     let axis = required(&evidence, "axis")?;
@@ -337,7 +320,7 @@ fn inspect(binding: &Value, members: &[Member], preparing: bool) -> Result<Check
     } else {
         ensure(axis == "null")?;
         let checked = if binding.get("profile").is_some() {
-            minute::inspect(binding, members, body)?
+            minute::inspect(binding, members, body, &links)?
         } else {
             spot::inspect(binding, members, body)?
         };

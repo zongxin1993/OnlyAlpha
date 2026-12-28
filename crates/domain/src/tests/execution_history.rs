@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn digest_text_preserves_leading_zeros_and_every_nibble() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    let expected: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(digest_hex(&bytes), expected);
+    assert_eq!(digest_hex(&[]), "");
+}
+
+#[test]
 fn receipt_index_preserves_exact_order_and_isolates_forks_without_copying_keys() {
     use std::collections::BTreeMap;
     let mut index = ReceiptIndex::<String>::default();
@@ -189,4 +197,57 @@ fn history_grows_across_segment_and_former_byte_boundaries() {
         assert_eq!((overflow.len(), overflow.bytes), (length, bytes));
         assert!(overflow.iter().next().is_none());
     }
+}
+
+#[test]
+fn failed_journal_append_never_installs_a_receipt_or_splits_a_page() {
+    let mut index = ReceiptIndex::<usize, usize>::default();
+    for n in 0..RECEIPTS_PER_PAGE {
+        index.bind(n, n).unwrap();
+    }
+    let n = RECEIPTS_PER_PAGE;
+    assert_eq!(
+        index.bind_after(n, n, || Err(HistoryError::Sequence)),
+        Err(HistoryError::Sequence)
+    );
+    assert_eq!(index.len(), n);
+    assert_eq!(index.get(&n), None);
+    assert_eq!(index.page_views().count(), 1);
+    index.bind_after(n, n, || Ok(())).unwrap();
+    index
+        .bind_after(n, n, || panic!("duplicate append"))
+        .unwrap();
+    assert_eq!(index.get(&n), Some(&n));
+    let rows = [json!({"金额":"0.12345678"}), json!([true, null, 4])];
+    assert_eq!(record_array_digest(&rows), record_digest(&json!(rows)));
+    assert_eq!(record_array_digest([]), record_digest(&json!([])));
+}
+
+#[test]
+fn economic_pages_verify_original_rows_and_reject_reordered_or_resealed_pages() {
+    let rows = (0..257)
+        .map(|i| json!({"sequence":i,"cash":"42.00000000","op":"估值"}))
+        .collect::<Vec<_>>();
+    let original = EconomicPages::encode(rows.clone());
+    let decode =
+        |record: &Value| economic_page_rows(record, 257)?.collect::<Result<Vec<_>, HistoryError>>();
+    assert_eq!(decode(&original).unwrap(), rows);
+    let reference = page_reference("execution_facts.inputs", &rows.iter().collect::<Vec<_>>());
+    for (i, page) in original["pages"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(reference["pages"][i]["sha256"], page["sha256"]);
+    }
+    assert!(economic_page_rows(&original, 256).is_err());
+    let mut bad = original.clone();
+    bad["pages"].as_array_mut().unwrap().swap(0, 1);
+    assert!(decode(&bad).is_err());
+    bad = original.clone();
+    bad["pages"][2]["body"] = encode_page_body(b"[]");
+    bad["pages"][2]["sha256"] = json!(record_digest(&json!([])));
+    assert!(decode(&bad).is_err());
+    bad = original.clone();
+    bad["pages"][0]["extra"] = json!(true);
+    assert!(decode(&bad).is_err());
+    bad = original;
+    bad["pages"][0]["body"] = json!("[]");
+    assert!(decode(&bad).is_err());
 }

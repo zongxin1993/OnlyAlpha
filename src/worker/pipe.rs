@@ -4,6 +4,7 @@ use onlyalpha_json::{Value, encode_record, json};
 use std::io::{self, Read, Write};
 
 mod frame;
+mod minute_pages;
 mod research_result;
 mod spot;
 mod spot_frames;
@@ -17,26 +18,35 @@ pub(super) const SPOT_CHUNK: usize = spot_frames::CHUNK;
 pub(super) use spot::{check_probe_frames, check_probe_rejection};
 pub(super) use spot_frames::Members;
 
+#[cfg(test)]
+pub(crate) fn minute_payload(proof: Value) -> crate::publication::Payload {
+    let mut blocks = spot_frames::Blocks::default();
+    let (len, tail) = spot::emit_owned_minute(&mut blocks, proof).unwrap();
+    assert_eq!(blocks.len, len);
+    blocks.tail = tail;
+    Members::Spot(blocks).into_payload().unwrap()
+}
+
 impl Members {
-    /// 单帧直接移交所有权，现货只在预留连续工作区后合并原分块。
-    pub(super) fn into_text(self) -> io::Result<String> {
-        let bytes = match self {
-            Self::Single(bytes) => bytes,
-            Self::Spot(_) => {
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(self.len())
-                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
-                for block in self.chunks() {
-                    bytes.extend_from_slice(block);
-                }
-                if bytes.len() != self.len() {
+    pub(super) fn into_payload(self) -> io::Result<crate::publication::Payload> {
+        use crate::publication::Payload;
+        match self {
+            Self::Single(bytes) => Ok(Payload::Research(
+                String::from_utf8(bytes).map_err(|_| invalid())?,
+            )),
+            Self::Spot(blocks) => {
+                let len = blocks.parts.iter().try_fold(0usize, |total, part| {
+                    total.checked_add(part.len()).ok_or_else(invalid)
+                })?;
+                if len != blocks.len {
                     return Err(invalid());
                 }
-                bytes
+                Ok(Payload::Backtest {
+                    parts: blocks.parts,
+                    tail: blocks.tail,
+                })
             }
-        };
-        String::from_utf8(bytes).map_err(|_| invalid())
+        }
     }
 }
 
@@ -311,10 +321,43 @@ mod tests {
     }
 
     #[test]
+    fn owned_minute_members_match_independent_wire_and_publication_sizes() {
+        let proof = json!({"schema_version":1,"causal_evidence":{"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","note":"分段".repeat(SPOT_CHUNK)},
+            "close_curve":{"rows":[{"timestamp_ns":129}]},"economic_result":{"price":"61050.00"},"execution_facts":{"inputs":[]}});
+        let expected = onlyalpha_json::compact_bytes(&proof);
+        let sizes = ["close_curve", "economic_result", "execution_facts"]
+            .map(|key| onlyalpha_json::compact_len(&proof[key]));
+        let mut out = Vec::new();
+        let (len, tail) = spot::emit_owned_minute(&mut out, proof.clone()).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(len, expected.len());
+        assert_eq!(tail, sizes);
+        let mut limited = spot_frames::Blocks::default();
+        let mut remaining = SPOT_CHUNK;
+        let mut writer = spot_frames::BlockWriter {
+            blocks: &mut limited,
+            reserve: |n| {
+                remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::OutOfMemory)?;
+                Ok(())
+            },
+        };
+        assert!(
+            spot::emit_owned_minute(&mut writer, proof)
+                .unwrap_err()
+                .rejection()
+                .is_none()
+        );
+        let limited = Members::Spot(limited);
+        assert_eq!(limited.len(), SPOT_CHUNK);
+        assert_eq!(limited.chunks().next().unwrap(), &expected[..SPOT_CHUNK]);
+        assert!(spot::emit_owned_minute(&mut io::sink(), json!({"schema_version":1})).is_err());
+    }
+
+    #[test]
     fn minute_encoding_streams_the_same_bytes_and_stops_at_the_reserved_prefix() {
         let proof =
             json!({"economic_result":{"price":"61050.00"},"history":"值".repeat(SPOT_CHUNK)});
-        let bytes = encode_record(&proof, crate::publication::LIMIT).unwrap();
+        let bytes = encode_record(&proof, onlyalpha_json::compact_len(&proof)).unwrap();
         let digest = sha256_hex(b"minute");
         let mut expected = Vec::new();
         spot_frames::write_success(

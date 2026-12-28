@@ -28,10 +28,12 @@ fn spot_ownership_must_extend_to_the_runtime_not_only_the_envelope() {
 }
 
 #[test]
-fn budget_is_for_all_members_and_overflow_fails_closed() {
-    assert_eq!(total_bytes([32 << 20; 4]), Ok(128 << 20));
-    assert_eq!(total_bytes([40 << 20; 4]), Err(Error::BudgetExceeded));
-    assert_eq!(total_bytes([1, usize::MAX]), Err(Error::BudgetExceeded));
+fn member_limit_does_not_reject_large_publications() {
+    assert_eq!(member_bytes([32 << 20; 4]), Ok(128 << 20));
+    assert_eq!(member_bytes([40 << 20; 4]), Ok(160 << 20));
+    assert_eq!(member_bytes([ROW_BYTES, 1]), Ok(ROW_BYTES + 1));
+    assert_eq!(member_bytes([ROW_BYTES + 1]), Ok(ROW_BYTES + 1));
+    assert_eq!(member_bytes([1, usize::MAX]), Err(Error::BudgetExceeded));
 }
 
 #[test]
@@ -123,7 +125,7 @@ fn research_source_revision_is_checked_even_after_resealing() {
                 binding: binding.clone(),
                 axis: axis.clone(),
             },
-            compact_text(&result),
+            Payload::Research(compact_text(&result)),
             identity(text(&binding["scope"]["run_id"]).unwrap()),
         )
     };
@@ -181,7 +183,7 @@ pub(crate) fn research_candidate(parameters: &str) -> (Value, Prepared) {
             binding: binding.clone(),
             axis,
         },
-        compact_text(&result),
+        Payload::Research(compact_text(&result)),
         joined,
     )
     .unwrap();
@@ -197,7 +199,7 @@ fn research_retains_original_axis_and_independent_scientific_identity() {
                 binding: f.clone(),
                 axis: axis.clone(),
             },
-            compact_text(&result),
+            Payload::Research(compact_text(&result)),
             identity(f["scope"]["run_id"].as_str().unwrap()),
         )
     };
@@ -257,7 +259,7 @@ fn scientific_identity_tracks_recomputed_out_of_sample_correlations() {
                 binding: binding.clone(),
                 axis,
             },
-            compact_text(&result),
+            Payload::Research(compact_text(&result)),
             identity(text(&binding["scope"]["run_id"]).unwrap()),
         )
         .unwrap();
@@ -321,11 +323,53 @@ fn forged_statistics_are_rejected_even_with_new_report_and_causal_links() {
                     binding: binding.clone(),
                     axis: axis.clone()
                 },
-                compact_text(&altered),
+                Payload::Research(compact_text(&altered)),
                 joined
             )
             .is_err(),
             "{path}"
         );
     }
+}
+
+// 在受控绑定下独立核对四个成员和冷读。仅使用本地成员原文，不签发 Worker 完成证明。
+pub(crate) fn minute_roundtrip(mut input: Value, metadata: &Value, result: Value) -> Value {
+    let source = &input["minute"]["dataset"]["selection"];
+    let plan = admission::backtest_result_plan(source).unwrap();
+    input["binding"] = crate::worker::minute::binding(metadata, &input);
+    let release = &input["release"];
+    let binding = json!({"kind":"BACKTEST","result_plan":plan,"scope":{"run_id":metadata["run_id"]},
+        "runtime_generation":metadata["generation"],"profile":metadata["profile"],"market":release["market"],
+        "input_fingerprint":hash(&input),"strategy_fingerprint":hash(&input["definition"]),
+        "release_manifest_fingerprint":release["release_manifest_fingerprint"]});
+    let mut joined = identity(metadata["run_id"].as_str().unwrap());
+    joined["generation"] = metadata["generation"].clone();
+    let serial = std::time::Instant::now();
+    let out = crate::worker::minute::envelope(input, result).unwrap();
+    let body = crate::worker::minute_payload(out);
+    let encoded = serial.elapsed();
+    let prepare = std::time::Instant::now();
+    let prepared = assemble(
+        Inputs {
+            binding: binding.clone(),
+            axis: Value::Null,
+        },
+        body,
+        joined,
+    )
+    .unwrap();
+    let verified = prepare.elapsed();
+    let cold = std::time::Instant::now();
+    let (references, stats) = verify_with_statistics(&binding, &prepared.members).unwrap();
+    assert_eq!(references, prepared.references);
+    eprintln!(
+        "encoded={encoded:?} publish_check={verified:?} cold={:?} member_bytes={:?}",
+        cold.elapsed(),
+        prepared
+            .members
+            .iter()
+            .map(|m| (&m.key, m.content.len()))
+            .collect::<Vec<_>>()
+    );
+    stats.unwrap()
 }

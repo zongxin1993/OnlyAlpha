@@ -389,22 +389,7 @@ impl AdmissionOperator {
             Some(original)
         } else {
             exact_fields(body, &["source"])?;
-            exact_fields(
-                &source,
-                &[
-                    "kind",
-                    "integration_id",
-                    "integration_revision_fingerprint",
-                    "expected_type_id",
-                    "source_id",
-                    "environment",
-                    "instrument_id",
-                    "market_data_revision_fingerprint",
-                    "bar_semantic",
-                    "start_ns",
-                    "end_ns",
-                ],
-            )?;
+            crate::market_source::recorded_parts(&source)?;
             None
         };
         let mut observer = AuthoritySession::connect(&self.settings).await?;
@@ -422,29 +407,65 @@ impl AdmissionOperator {
                 crate::market_source::select_recorded_bars(tx, &self.subject, &source).await
             })
             .await?;
-        let recorded = selection.read().await?;
+        let mut memory = crate::worker::history_memory()?;
+        let recorded = selection
+            .read_for_market(
+                &mut memory,
+                (validate && input["market"] == "BINANCE_SPOT")
+                    .then_some(self.settings.semantic_store()),
+                validate && input["schema_version"] == 4,
+            )
+            .await?;
         observer
             .observe(async |tx| {
                 crate::market_source::check_backtest_source_access(tx, &self.subject, &source).await
             })
             .await?;
+        use crate::market_source::RecordedInput;
         use onlyalpha_domain::base::OnlyDomainModel;
         if !validate {
+            let RecordedInput::Flat(bars) = recorded.bars else {
+                return Err(AdmissionError::Corrupt);
+            };
             return Ok(
                 json!({"source":source,"evidence":recorded.evidence,"bar_fact_ids":recorded.fact_ids,
-                "bars":recorded.bars.iter().map(OnlyDomainModel::to_record).collect::<Vec<_>>()}),
+                "bars":bars.iter().map(OnlyDomainModel::to_record).collect::<Vec<_>>()}),
             );
         }
-        let first = recorded
-            .bars
-            .first()
-            .ok_or(AdmissionError::MissingEvidence)?;
-        let minutes = first
-            .bar_type()
-            .semantic()
-            .stride_minutes()
-            .map_err(|_| AdmissionError::Invalid)?;
+        let minutes = match &recorded.bars {
+            RecordedInput::Minute { .. } => 1,
+            RecordedInput::Flat(bars) => u16::try_from(
+                bars.first()
+                    .ok_or(AdmissionError::MissingEvidence)?
+                    .bar_type()
+                    .semantic()
+                    .stride_minutes()
+                    .map_err(|_| AdmissionError::Invalid)?,
+            )
+            .map_err(|_| AdmissionError::Invalid)?,
+        };
         let runtime = RuntimeGenerations::open(&self.root, self.settings.semantic_store())?;
+        let dynamic = if input["schema_version"] == 4 {
+            let strategy = observer
+                .observe(async |tx| {
+                    super::strategy::manual_strategy(tx.sql(), &self.subject, &input["origin"])
+                        .await
+                })
+                .await?;
+            Some(
+                crate::worker::minute::calculation::run_model(
+                    input["profile"].as_str().ok_or(AdmissionError::Invalid)?,
+                    &recorded.simulation,
+                    &strategy.definition(),
+                    input.get("initial_cash"),
+                    source["start_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
+                    source["end_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
+                )
+                .map_err(|_| AdmissionError::Invalid)?,
+            )
+        } else {
+            None
+        };
         let (release, result) = runtime.validate_backtest_bars(
             input["release_manifest_fingerprint"]
                 .as_str()
@@ -452,10 +473,11 @@ impl AdmissionOperator {
             source["instrument_id"]
                 .as_str()
                 .ok_or(AdmissionError::Invalid)?,
-            u16::try_from(minutes).map_err(|_| AdmissionError::Invalid)?,
-            source["start_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
-            source["end_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
+            minutes,
+            source["start_ns"].as_i64().ok_or(AdmissionError::Invalid)?
+                ..source["end_ns"].as_i64().ok_or(AdmissionError::Invalid)?,
             &recorded.bars,
+            dynamic.as_ref(),
         )?;
         observer
             .observe(async |tx| {
@@ -464,6 +486,13 @@ impl AdmissionOperator {
                     .map_err(AdmissionError::from)
             })
             .await?;
+        if source["kind"] == "RECORDED_RANGE" {
+            return Ok(
+                json!({"release_manifest_fingerprint":input["release_manifest_fingerprint"],
+                "source":source,"evidence":recorded.evidence,"bar_count":recorded.bars.len(),
+                "bar_fact_ids":recorded.fact_ids,"rule_validation":result}),
+            );
+        }
         Ok(
             json!({"release_manifest_fingerprint":input["release_manifest_fingerprint"],
             "market_data_revision_fingerprint":source["market_data_revision_fingerprint"],
@@ -557,6 +586,7 @@ impl AdmissionOperator {
             "factor_id": ready.factor_id(),
             "factor_revision_fingerprint": ready.revision_fingerprint(),
             "source_sha256": ready.source_sha256(),
+            "expression_sha256": ready.expression_sha256(),
             "program_fingerprint": ready.program_fingerprint(),
             "parameters_fingerprint": ready.parameters_fingerprint(),
             "certificate_fingerprint": ready.certificate_fingerprint(),

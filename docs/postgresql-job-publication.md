@@ -32,7 +32,7 @@
 - 研究受理与回测确认在原事务中登记冻结绑定。迁移 [0099](../database/postgres/migrations/0099_job_result_plan.sql) 检查当前结果计划、四项角色与描述符，拒绝缺字段导致的 SQL 未知值。同一作业不得按新输入重建旧绑定。
 - Worker 先在事务外用原监督任务的退出、回收与独立复核证明构造 [Prepared](../src/publication.rs)。只有确认交接资格后才报告 `candidate_verified`，该事件不证明已提交。研究围栏沿用 attempt_number，回测沿用 fencing_token。
 - `publish` 在原会话内锁定原 Run，核对绑定、修订、取消、执行者、当前 Attempt、围栏、Generation 和有效租约。切换到发布角色，逐项保存正文与清单，在同一事务更新原 Attempt 和 Run，立即执行约束并逐件读回比对。Attempt 依据数据库租约时钟收尾，Run 按业务时钟收尾，分别检查各自时序。相同赢家重放须核对所有引用和原文，相同返回 `AlreadyPublished`，不同返回 `Conflict`。其他尝试返回 `OwnershipLost`。
-- `publication::read` 接收可信主体、作业种类和原 Run ID。用独立 reader 登录开启只读 Repeatable Read 快照，查证授权、唯一赢家、终态、原绑定与引用，先核总字节，再逐件取齐描述符、正文和摘要。调用方须消费完一件的查询结果再发下一条 SQL。当前隔离测试环境只需 `ONLYALPHA_POSTGRES_READER_DSN`、`ONLYALPHA_POSTGRES_DATABASE` 和 `ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID`。不要求写端凭据、Worker 或策略复跑。
+- `publication::read` 接收可信主体、作业种类和原 Run ID。用独立 reader 登录开启只读 Repeatable Read 快照，查证授权、唯一赢家、终态、原绑定与引用，先核逻辑成员数、块数、最大物理行和合计字节，再按成员和块序号取齐描述符、正文和摘要。调用方须消费完一件的查询结果再发下一条 SQL。当前隔离测试环境只需 `ONLYALPHA_POSTGRES_READER_DSN`、`ONLYALPHA_POSTGRES_DATABASE` 和 `ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID`。不要求写端凭据、Worker 或策略复跑。
 - 对已发布的结果，独立读者和恢复观察者结束原事务并释放会话后，只用本次快照取齐的原件复算清单、内容摘要及业务关系。验算成功前不得交付结果。验算失败不能证明未发布。写者提交前的逐件比对仍在发布事务内完成。
 - `publication::observe_readonly` 只在原作业存在且快照内无正式结果时返回 `Unresolved`，部分发布或孤立成功按损坏拒绝。控制端 `observe` 持单写锁并在原行上执行 `FOR UPDATE NOWAIT`，原连接失效后必须重新取得单写锁。锁忙保持未决。获锁且核对成功后才可返回完整发布，或带绑定、修订和状态的未发布观察。未发布观察不授予新认领或重算许可。
 
@@ -42,7 +42,11 @@
 
 ## 预算与错误
 
-复用原 PostgreSQL statement_timeout／lock_timeout 预算，保留调用方更小值，系统设置查询限定 pg_catalog，避免临时同名表扩大预算。冻结绑定至多 256 KiB、成员至多 1024 项、单描述符至多 8 KiB、发布清单至多 1 MiB、所有正文合计至多 128 MiB。构建程序／证书各至多 8 MiB，解析后参数至多 256 KiB。读取结果前先检查 SQL 聚合大小，超限不先传输完整正文。这些是明确拒绝预算，不是吞吐验收门槛。
+复用原 PostgreSQL statement_timeout／lock_timeout 预算，保留调用方更小值，系统设置查询限定 pg_catalog，避免临时同名表扩大预算。冻结绑定至多 256 KiB，研究和回测按冻结计划各有四项成员，单描述符至多 8 KiB，发布清单至多 1 MiB。构建程序和证书各至多 8 MiB，解析后参数至多 256 KiB。
+
+[0103](../database/postgres/migrations/0103_job_result_member_budget.sql) 将 128 MiB 限制留在单条 PostgreSQL 记录上。四个回测成员各自按原始 UTF-8 字节规划[分块](../src/storage/postgres/publication/blocks.rs)。至多 4 MiB 的成员由第 0 行直接保存。更大的成员逐块取不超过 4 MiB 的最长完整字符前缀，从 1 开始编号。第 0 行以 `OA1:` 开头，后面依次写入各块的 64 位十六进制 SHA-256。清单固定第 0 行摘要，经济证据和成员之间的引用继续固定整件原文摘要。研究原件沿用单行。
+
+所有目录、正文块、清单和终态只在同一获胜事务中落库。未发布的候选只留在内存。数据库核对同一成员的总块数、描述符、序号和各块摘要。读者在同一授权快照中逐块检查顺序、内容、边界和完整性，再核对整件及正式业务关系。缺块、错序或摘要不符均拒绝交付。写者按已预留的候选、目录及物理行缓冲逐块核对，不再套用独立查询的响应额度。独立读者按快照中的实测长度追加预留。冷读和响应同时受[宿主逻辑预算](job-execution-contract.md)约束，额度不足不能裁剪事实或交付部分结果。
 
 PublicationError 区分 Denied、MissingEvidence、Unavailable、Integrity、Mismatch、Conflict、OwnershipLost、OutcomeUnknown、BudgetExceeded。服务不可用、锁或语句超时、操作性数据库错误不能被解释成内容不匹配。
 
@@ -66,7 +70,7 @@ Research Run 的 `calculation_execution_evidence_fingerprints` 引用当前 PG �
 
 ## 手工现货准备与授权
 
-[0098](../database/postgres/migrations/0098_manual_backtest_evidence.sql) 在原验证、策略目录和资格记录保存规范正文。单条上限为 256 KiB。验证的身份不含进程号和耗时，另存的生产者记录同时绑定验证指纹、代次、结果摘要与回收凭据。策略身份仍由 StrategyDefinition 确定，目录保留首份来源，手工 Freeze V5 关联各次原验证。资格决定正文不含自身摘要，政策原件包含经核验的政策指纹。首条晋升 V3 只从 FROZEN 到 BACKTEST。重开手工准备时缺少任一必需正文即拒绝，不得补签。
+[0098](../database/postgres/migrations/0098_manual_backtest_evidence.sql) 在原验证、策略目录和资格记录保存规范正文。单条上限为 256 KiB。跨修订分钟回测的验证记录只保存区间段数、有序选择摘要、采集身份数组摘要和适用的逐日参考封存摘要。重开时按原受理的修订顺序，在同一事务中逐批取回确切的采集身份与永续参考封存，再逐项检查完整原件及摘要。禁止截断、换用最新修订或把缺失封存当作空值。验证的身份不含进程号和耗时，另存的生产者记录同时绑定验证指纹、代次、结果摘要与回收凭据。策略身份仍由 StrategyDefinition 确定，目录保留首份来源，手工 Freeze V5 关联各次原验证。资格决定正文不含自身摘要，政策原件包含经核验的政策指纹。首条晋升 V3 只从 FROZEN 到 BACKTEST。重开手工准备时缺少任一必需正文即拒绝，不得补签。
 
 控制角色沿用原表 INSERT 和限定列 UPDATE。资格记录完成时由触发器在同一事务追加 `QUALIFICATION_DECISION`，保留原命令定位和决定、政策、冻结、准备的关系。读者从原行重开。新枚举要求显式启用[手工资格来源](research-factor-input-preparation.md#explicit-strategy-research-owner-extension)。数据库迁移不会安装政策。
 

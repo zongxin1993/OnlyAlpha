@@ -11,10 +11,7 @@ use onlyalpha_strategy::{
 };
 use std::collections::BTreeMap;
 
-fn definition(scope: &Value, calendar: &str, artifact: &str, revision: &str) -> StrategyDefinition {
-    const MINUTE: i64 = 60_000_000_000;
-    let start = scope["start_ns"].as_i64().unwrap();
-    assert_eq!(scope["end_ns"], start + 1440 * MINUTE);
+fn input(scope: &Value, calendar: &str) -> onlyalpha_strategy::definition::StrategyInputBinding {
     let calendar = OnlyTradingCalendar::from_record(&json!({
         "schema_version":1,"calendar_id":{"schema_version":1,"value":calendar},
         "venue_id":{"schema_version":1,"value":"BINANCE"},"timezone":{"schema_version":1,"name":"UTC"},
@@ -23,12 +20,19 @@ fn definition(scope: &Value, calendar: &str, artifact: &str, revision: &str) -> 
         "holidays":[],"weekend_days":[],"session_profile_id":null,"special_schedules":[],
         "calendar_version":1,"effective_from":null,"effective_to":null
     })).unwrap();
-    let binding = single_instrument_input_binding(
+    single_instrument_input_binding(
         &scope["instrument_id"].as_str().unwrap().parse().unwrap(),
         &OnlyBarSemantic::fixed_duration(1.into(), None).unwrap(),
         &calendar,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn definition(scope: &Value, calendar: &str, artifact: &str, revision: &str) -> StrategyDefinition {
+    const MINUTE: i64 = 60_000_000_000;
+    let start = scope["start_ns"].as_i64().unwrap();
+    assert_eq!(scope["end_ns"], start + 1440 * MINUTE);
+    let binding = input(scope, calendar);
     let mut params = BTreeMap::from([
         (
             "open_at_ns".into(),
@@ -42,6 +46,8 @@ fn definition(scope: &Value, calendar: &str, artifact: &str, revision: &str) -> 
     let decimal = |text: &str| StrategyParameter::Decimal(text.parse().unwrap());
     if scope["market"] == "SPOT" {
         params.insert("target_quantity".into(), decimal("0.00200"));
+        params.insert("buy_limit".into(), decimal("61050.00"));
+        params.insert("sell_limit".into(), decimal("61060.00"));
     } else {
         params.insert("quantity".into(), decimal("0.002"));
         params.insert("buy_limit".into(), decimal("61050.00"));
@@ -62,6 +68,169 @@ fn definition(scope: &Value, calendar: &str, artifact: &str, revision: &str) -> 
         binding,
     )
     .unwrap()
+}
+
+/// 同一条发布记录分别以 5、20 构建，交易宿主只接收已发布策略。
+pub(super) async fn publish_mean(source: &Value) -> (Value, Vec<(Value, Value)>) {
+    use super::{
+        factor_confirmation::publish_test_factor, research_operator::Operator,
+        runtime_generation::binary,
+    };
+    let published = publish_test_factor(
+        &crate::subject(),
+        "sma",
+        include_str!("../../../examples/tb-lib/indicator/sma.json"),
+    )
+    .await;
+    let executable = binary("A");
+    let mut operator = Operator::open(&executable, "onlyalpha-storage-operator");
+    let mut factors = BTreeMap::new();
+    let mut publications = json!({});
+    let mut checks = Vec::new();
+    for (alias, period) in [("fast", 5), ("slow", 20)] {
+        let mut request = json!({"factor_confirmation_command_id":published.confirmation_command_id().as_str(),
+            "factor_publication_command_id":published.publication_command_id().as_str(),"parameters":{"period":period}});
+        let ready = operator.call("build_factor", &request).await.unwrap();
+        assert_eq!(
+            ready,
+            operator
+                .call("observe_factor_ready", &request)
+                .await
+                .unwrap()
+        );
+        assert_eq!(ready["factor_id"], published.factor_id());
+        assert_eq!(
+            ready["factor_revision_fingerprint"],
+            published.revision_fingerprint()
+        );
+        factors.insert(
+            alias.into(),
+            FactorBinding {
+                revision: published.revision_fingerprint().into(),
+                expression_sha256: ready["expression_sha256"].as_str().unwrap().into(),
+            },
+        );
+        publications[alias] = json!({"factor_id":published.factor_id(),"parameters":request["parameters"],
+            "confirmation_command_id":request["factor_confirmation_command_id"],
+            "publication_command_id":request["factor_publication_command_id"]});
+        request["parameters"] = json!({"period":{"integer":period.to_string()}});
+        checks.push((request, ready));
+    }
+    assert_ne!(
+        checks[0].1["expression_sha256"],
+        checks[1].1["expression_sha256"]
+    );
+    let mut callback = operator
+        .call(
+            "describe_private_strategy_callback",
+            &json!({"entry_point":"moving_average_strategy"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(callback["interface_version"], CALLBACK_WIT_VERSION);
+    let artifact = callback
+        .as_object_mut()
+        .unwrap()
+        .remove("artifact_sha256")
+        .unwrap();
+    let parameters = [
+        ("target_quantity", "0.003"),
+        ("buy_limit", "59900"),
+        ("sell_limit", "59000"),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        (
+            key.into(),
+            StrategyParameter::Decimal(value.parse().unwrap()),
+        )
+    })
+    .collect();
+    callback["definition"] = StrategyDefinition::new(
+        StrategySchedule::InstrumentBarClose,
+        artifact.as_str().unwrap().into(),
+        factors,
+        parameters,
+        input(source, "binance-spot-offline-minute-replay-v1"),
+    )
+    .unwrap()
+    .to_record();
+    callback["factor_publications"] = publications;
+    (save_minute(operator, callback).await, checks)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn publish_perpetual(source: &Value) -> Value {
+    use super::{
+        factor_confirmation::publish_test_factor, research_operator::Operator,
+        runtime_generation::binary,
+    };
+    let name = format!("close_{}", unique_command().as_str().replace('-', ""));
+    let asset = json!({"factor_set":"onlyalpha.private","factor_set_version":"1","name":name,"expression":"$close"});
+    let factor = publish_test_factor(&crate::subject(), &name, &asset.to_string()).await;
+    let mut operator = Operator::open(&binary("A"), "onlyalpha-storage-operator");
+    let request = json!({"factor_confirmation_command_id":factor.confirmation_command_id().as_str(),
+            "factor_publication_command_id":factor.publication_command_id().as_str(),"parameters":{}});
+    let ready = operator.call("build_factor", &request).await.unwrap();
+    assert_eq!(ready["expression_sha256"], sha256(b"$close"));
+    let mut callback = operator
+        .call(
+            "describe_private_strategy_callback",
+            &json!({"entry_point":"official_minute_usdm_day_long"}),
+        )
+        .await
+        .unwrap();
+    let artifact = callback
+        .as_object_mut()
+        .unwrap()
+        .remove("artifact_sha256")
+        .unwrap();
+    let mut scope = source.clone();
+    scope["market"] = json!("USDM");
+    callback["definition"] = definition(
+        &scope,
+        "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
+        artifact.as_str().unwrap(),
+        factor.revision_fingerprint(),
+    )
+    .to_record();
+    callback["factor_publications"] = json!({"close":{"factor_id":factor.factor_id(),"parameters":{},
+        "confirmation_command_id":request["factor_confirmation_command_id"],
+        "publication_command_id":request["factor_publication_command_id"]}});
+    save_minute(operator, callback).await
+}
+
+async fn save_minute(mut operator: super::research_operator::Operator, callback: Value) -> Value {
+    let executable = super::runtime_generation::binary("A");
+    let id = format!(
+        "private.strategy.mean-{}",
+        unique_command().as_str().replace('-', "")
+    );
+    let save = json!({"command_id":unique_command().as_str(),"strategy_id":id,
+        "expected_revision_fingerprint":null,"expected_draft_fingerprint":null,"callback":callback});
+    let draft = operator
+        .call("save_private_strategy_draft", &save)
+        .await
+        .unwrap();
+    let publish = json!({"command_id":unique_command().as_str(),"strategy_id":id,
+        "save_command_id":save["command_id"],"draft_fingerprint":draft["draft_fingerprint"]});
+    let revision = operator
+        .call("publish_private_strategy_revision", &publish)
+        .await
+        .unwrap();
+    assert_eq!(revision["revision"]["callback"], callback);
+    operator.close().await;
+    let mut reader =
+        super::research_operator::Operator::open(&executable, "onlyalpha-storage-operator");
+    assert_eq!(
+        reader
+            .call("observe_private_strategy_revision", &publish)
+            .await
+            .unwrap(),
+        revision
+    );
+    reader.close().await;
+    json!({"strategy_id":id,"strategy_revision_fingerprint":revision["revision_fingerprint"]})
 }
 
 pub(super) async fn publish(fixture: &ResearchFixture) -> Value {

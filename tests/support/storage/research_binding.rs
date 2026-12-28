@@ -152,8 +152,9 @@ fn check_axis(request: &Value, axis: &Value, values: &Value, body: &Value) {
     for key in ["start_ns", "end_ns"] {
         assert_eq!(source[key].as_i64().unwrap().to_string(), scope[key]);
     }
-    let bars = input["bars"].as_array().unwrap();
-    let events = body["evidence"]["observations"].as_array().unwrap();
+    assert_eq!(body["contract"], "ONLYALPHA_MINUTE_CAUSAL_V2");
+    let bars = &super::minute_economics::unpack_day(&input["bars"]);
+    let events = &super::minute_economics::unpack_day(&body["evidence"]["observations"]);
     for series in [
         bars,
         events,

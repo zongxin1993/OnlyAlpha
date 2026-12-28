@@ -128,11 +128,27 @@ impl Manager {
         crate::finite::check_item(&config)?;
         Self::configured(config, 6)
     }
+    /// 仅由持有冻结分钟输入绑定的回测装配。V5 保留原有命令和字典的完整可复核表示。
+    pub fn new_minute_replay(config: Value) -> Result<Self, Error> {
+        if !matches!(config["schema_version"].as_u64(), Some(3 | 4)) {
+            return Err(err("ACCOUNT_MINUTE_CONFIGURATION"));
+        }
+        let mut owner = Self::new_checkpoint5(config)?;
+        owner.state.journal =
+            CommandJournal::Segmented(ExecutionHistory::new("ACCOUNT", &owner.config));
+        Ok(owner)
+    }
     pub(crate) fn fresh(&self) -> Result<Self, Error> {
+        if self.checkpoint_version == 5 && self.state.journal.is_segmented() {
+            return Self::new_minute_replay(self.config.clone());
+        }
         Self::configured(self.config.clone(), self.checkpoint_version)
     }
     pub fn snapshot(&self) -> Value {
-        let mut snapshot = self.state.snapshot(self.precision);
+        self.snapshot_for(&self.state)
+    }
+    fn snapshot_for(&self, state: &State) -> Value {
+        let mut snapshot = state.snapshot(self.precision);
         for field in [
             "engine",
             "runtime",
@@ -144,16 +160,13 @@ impl Manager {
         ] {
             snapshot[field] = self.config[field].clone();
         }
-        if let Some(balances) = &self.state.spot {
-            balances.project(&mut snapshot);
-        }
-        if self.state.perpetual {
-            let collateral = &self.state.cash + &self.state.market_value;
-            let maintenance = self.state.margin_total("maintenance");
+        if state.perpetual {
+            let collateral = &state.cash + &state.market_value;
+            let maintenance = state.margin_total("maintenance");
             snapshot["collateral"] = json!(formatted(&collateral, self.precision));
-            let current = !self.state.flags.contains("MAINTENANCE_UNAVAILABLE");
+            let current = !state.flags.contains("MAINTENANCE_UNAVAILABLE");
             snapshot["maintenance_status"] = json!(if current { "CURRENT" } else { "UNAVAILABLE" });
-            snapshot["last_confirmed_maintenance"] = self.state.last_confirmed_maintenance.clone();
+            snapshot["last_confirmed_maintenance"] = state.last_confirmed_maintenance.clone();
             if !current {
                 snapshot["maintenance_required"] = Value::Null;
             }
@@ -190,6 +203,23 @@ impl Manager {
     fn trade_lineage(&self) -> BTreeMap<&str, &Value> {
         self.position_trades().collect()
     }
+    /// 经济核对只借用已确认的现货成交和释放命令。估值命令由账户逐笔独立复演。
+    pub fn spot_reconciliation(&self) -> Result<(Value, Vec<&Value>), Error> {
+        let balances = self
+            .state
+            .spot
+            .as_ref()
+            .ok_or_else(|| err("ACCOUNT_SPOT_CONFIGURATION"))?;
+        let commands = self
+            .state
+            .journal
+            .iter()
+            .map(|entry| entry.as_ref())
+            .filter(|row| matches!(row["op"].as_str(), Some("SPOT_RELEASE" | "SPOT_TRADE")))
+            .collect();
+        Ok((balances.reservations_record(), commands))
+    }
+
     pub fn state(&self) -> Value {
         let mut state = json!({
             "schema_version":1, "snapshot":self.snapshot(),
@@ -393,7 +423,7 @@ impl Manager {
     }
     fn require_admission_capacity(&self, command_bytes: usize) -> Result<(), Error> {
         let count = self.state.journal.len();
-        if self.checkpoint_version == 6 {
+        if self.state.journal.is_segmented() {
             return self.check_finite_append(command_bytes);
         }
         if count >= MAX_COMMANDS {
@@ -425,6 +455,20 @@ impl Manager {
         &mut self,
         input: &Value,
         valuation: Option<&onlyalpha_position::ValuationEffect>,
+    ) -> Result<Outcome, Error> {
+        self.apply_original(input, valuation, None)
+    }
+    pub(crate) fn replay_minute_valuation(
+        &mut self,
+        original: &std::sync::Arc<Value>,
+    ) -> Result<Outcome, Error> {
+        self.apply_original(original, None, Some(original))
+    }
+    fn apply_original(
+        &mut self,
+        input: &Value,
+        valuation: Option<&onlyalpha_position::ValuationEffect>,
+        original: Option<&std::sync::Arc<Value>>,
     ) -> Result<Outcome, Error> {
         #[cfg(test)]
         crate::recovery::ACCOUNT_COMMAND_REPLAYS.with(|count| count.set(count.get() + 1));
@@ -460,11 +504,66 @@ impl Manager {
         }
         let admission = matches!(op, "RESERVE" | "CASH_CHANGE" | "SPOT_RESERVE")
             || (op == "MARGIN" && command["payload"]["command"]["action"] == "RESERVE");
-        if admission || self.checkpoint_version == 6 {
+        if self.state.journal.is_segmented() && encoded.len() > MAX_CHECKPOINT {
+            return Err(err("ACCOUNT_COMMAND_BOUND"));
+        }
+        if admission || self.state.journal.is_segmented() {
             self.require_admission_capacity(encoded.len())?;
         }
         let p = &command["payload"];
         let aliases = command_aliases(&command)?;
+        // 现货估值只更新汇率和版本。校验期间不复制随历史增长的日志和回执页表。
+        if op == "SPOT_VALUATION"
+            && self.checkpoint_version == 5
+            && self.state.journal.is_segmented()
+            && self.state.spot.is_some()
+            && aliases.is_empty()
+        {
+            let bytes = self
+                .journal_bytes
+                .checked_add(encoded.len())
+                .and_then(|n| n.checked_add(usize::from(!self.state.journal.is_empty())))
+                .ok_or_else(|| err("ACCOUNT_CHECKPOINT_BOUND"))?;
+            let journal = std::mem::replace(
+                &mut self.state.journal,
+                CommandJournal::Continuous(Vec::new()),
+            );
+            let receipts = std::mem::take(&mut self.state.receipts);
+            let mut candidate = self.state.clone();
+            self.state.journal = journal;
+            self.state.receipts = receipts;
+            let status = Self::transition_spot(&mut candidate, op, p, &t)?;
+            let sequence = self
+                .state
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| err("ACCOUNT_SEQUENCE_OVERFLOW"))?;
+            candidate.now = Some(t);
+            candidate.sequence = sequence;
+            candidate.validate(false)?;
+            let mut fact =
+                json!({"schema_version":1,"sequence":sequence,"cause":input["cause"],"op":op});
+            fact["snapshot"] = self.snapshot_for(&candidate);
+            // 独立执行归一化和账户转换，只有原文完全相等才复用原不可变命令。
+            let record = match original {
+                Some(raw) if **raw == command => std::sync::Arc::clone(raw),
+                Some(_) => return Err(err("PERFORMANCE_HISTORY_CONFLICT")),
+                None => std::sync::Arc::new(command),
+            };
+            self.state.receipts.bind_after(cid, h, || {
+                self.state.journal.try_push(record, None, sequence)
+            })?;
+            self.state.spot = candidate.spot;
+            self.state.economic_version = candidate.economic_version;
+            self.state.sequence = sequence;
+            self.state.now = candidate.now;
+            self.journal_bytes = bytes;
+            self.checkpoint_cache = std::sync::OnceLock::new();
+            return Ok(Outcome {
+                status,
+                fact: Some(fact),
+            });
+        }
         let sh = command_semantic(&command)?;
         let known: Vec<_> = aliases
             .iter()
@@ -549,7 +648,7 @@ impl Manager {
             }
         }
         candidate.state.validate(perpetual)?;
-        if candidate.checkpoint_version == 5 {
+        if candidate.checkpoint_version == 5 && !candidate.state.journal.is_segmented() {
             crate::recovery::check_expanded_size(
                 &candidate.config,
                 &candidate.state(),
@@ -567,7 +666,9 @@ impl Manager {
             candidate.check_finite_indexes()?;
         } else if admission {
             candidate.state.validate_admission()?;
-            if candidate.checkpoint()?.0.len() > MAX_CHECKPOINT {
+            if !candidate.state.journal.is_segmented()
+                && candidate.checkpoint()?.0.len() > MAX_CHECKPOINT
+            {
                 return Err(err("ACCOUNT_CHECKPOINT_BOUND"));
             }
         }
@@ -582,6 +683,24 @@ impl Manager {
         *self = candidate;
         Ok(Outcome { status, fact })
     }
+    fn transition_spot(
+        state: &mut State,
+        op: &str,
+        p: &Value,
+        t: &num_bigint::BigInt,
+    ) -> Result<Status, Error> {
+        if state.now.as_ref().is_some_and(|old| t < old) {
+            return Err(err("ACCOUNT_TIME_REGRESSION"));
+        }
+        let spot = state
+            .spot
+            .as_mut()
+            .ok_or_else(|| err("ACCOUNT_SPOT_PROFILE"))?;
+        spot.apply(op, p)?;
+        state.economic_version = next_economic_version(state.economic_version)?;
+        Ok(Status::Applied)
+    }
+
     fn transition(
         &mut self,
         op: &str,
@@ -589,13 +708,11 @@ impl Manager {
         t: &num_bigint::BigInt,
         valuation: Option<&onlyalpha_position::ValuationEffect>,
     ) -> Result<Status, Error> {
+        if self.state.spot.is_some() {
+            return Self::transition_spot(&mut self.state, op, p, t);
+        }
         if op != "TRADE" && op != "BROKER" && self.state.now.as_ref().is_some_and(|old| t < old) {
             return Err(err("ACCOUNT_TIME_REGRESSION"));
-        }
-        if let Some(spot) = &mut self.state.spot {
-            spot.apply(op, p)?;
-            self.state.economic_version = next_economic_version(self.state.economic_version)?;
-            return Ok(Status::Applied);
         }
         match op {
             "MARGIN" => self.margin_effect(p)?,

@@ -81,7 +81,8 @@ impl Contract {
                 json!({"type":"object","properties":properties,"required":keys,"additionalProperties":false})
             }
         };
-        inline(&mut schema, schemas, 12)?;
+        // 分段来源的 oneOf 分支还要展开 parts 中的 RevisionCut。
+        inline(&mut schema, schemas, 16)?;
         let Value::Object(schema) = schema else {
             return None;
         };

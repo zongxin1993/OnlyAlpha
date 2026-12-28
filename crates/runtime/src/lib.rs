@@ -23,7 +23,8 @@ pub use research::{
     StatisticsPlan, TimeSlice,
 };
 pub use session::{
-    AppliedEvent, CompletedSession, RunBinding, RunConfiguration, Session, TradingInput,
+    AppliedEvent, CompletedSession, RunBinding, RunConfiguration, Session, SpotRecovery,
+    TradingInput,
 };
 pub use trading::{
     BarOutcome, EventOutcome, ExecutionPort, MarketBar, MarketSourcePosition, NamedFactorExpr,

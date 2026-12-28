@@ -65,7 +65,10 @@ const GUARD_MIGRATIONS: &[(&str, &str)] = &[
     ),
     ("factor_build_request_guard", "0079_factor_build_requests"),
     ("factor_enqueue_default_build", "0079_factor_build_requests"),
-    ("job_publication_closure_guard", "0099_job_result_plan"),
+    (
+        "job_publication_closure_guard",
+        "0103_job_result_member_budget",
+    ),
     (
         "research_publication_causal_reference_guard",
         "0084_research_result_scientific_identity",

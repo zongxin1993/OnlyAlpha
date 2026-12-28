@@ -114,12 +114,13 @@ impl SourceTrace {
 }
 impl Source {
     fn step(&mut self, input: Value, witness: Option<String>) -> Result<(), Error> {
-        self.apply(input, None, |_| witness)
+        self.apply(input, None, None, |_| witness)
     }
     fn apply(
         &mut self,
         input: Value,
         dispatch: Option<Value>,
+        bar: Option<(&OnlyBar, &str)>,
         witness: impl FnOnce(&VirtualBroker) -> Option<String>,
     ) -> Result<(), Error> {
         if !self.healthy {
@@ -127,7 +128,14 @@ impl Source {
         }
         self.healthy = false;
         let next_open = self.venue.config.next_open.is_some();
-        let bytes = charged_source_bytes(self.bytes, &input, next_open)?;
+        // 每页单独计量，来源序号、摘要、未结订单和撮合状态不重置。
+        let paged = self.venue.config.cash_spot || self.venue.config.linear_perpetual;
+        let used = if paged && self.trace.len().is_multiple_of(1440) {
+            0
+        } else {
+            self.bytes
+        };
+        let bytes = charged_source_bytes(used, &input, next_open)?;
         self.trace
             .try_reserve(1)
             .map_err(|_| err("VIRTUAL_SOURCE_ALLOCATION"))?;
@@ -138,7 +146,16 @@ impl Source {
             .checked_add(1)
             .ok_or_else(|| err("VIRTUAL_SOURCE_SEQUENCE"))?;
         let start = self.venue.state.facts.len();
-        self.venue.apply_bound_input(&input)?;
+        if let Some((typed, _)) = bar {
+            let sequence = input[1]
+                .as_u64()
+                .ok_or_else(|| err("VIRTUAL_BAR_SEQUENCE"))?;
+            self.venue
+                .state
+                .bar_record(&self.venue.config, sequence, typed, &input[2])?;
+        } else {
+            self.venue.apply_bound_input(&input)?;
+        }
         let witness = witness(&self.venue);
         let born = self.venue.state.facts[start..]
             .iter()
@@ -173,7 +190,10 @@ impl Source {
                 sequence: input[1]
                     .as_u64()
                     .ok_or_else(|| err("VIRTUAL_SOURCE_SEQUENCE"))?,
-                fingerprint: digest(&input[2]),
+                fingerprint: bar.map_or_else(
+                    || digest(&input[2]),
+                    |(_, fingerprint)| fingerprint.to_owned(),
+                ),
             },
             Some("COMMAND" | "NOT_READY") => SourceAction::Dispatch {
                 ready: input[0] == "COMMAND",
@@ -277,6 +297,7 @@ impl TradingPort for Source {
         self.apply(
             input,
             Some(json!({"record":record,"admitted_at":admission})),
+            None,
             |venue| {
                 let outcome = if venue.state.rejected.contains(command.id()) {
                     "REJECTED"
@@ -473,7 +494,8 @@ impl MemoryVirtualActor {
         if !self.source.healthy {
             return Err(err("VIRTUAL_MEMORY_FAILED"));
         }
-        let fingerprint = digest(&bar.to_record());
+        let record = bar.to_record();
+        let fingerprint = digest(&record);
         if let Some(original) = self.source.bars.get(&sequence) {
             if original == &fingerprint {
                 return Ok(());
@@ -481,8 +503,9 @@ impl MemoryVirtualActor {
             self.source.healthy = false;
             return Err(err("VIRTUAL_BAR_CONFLICT"));
         }
+        let input = Value::Array(vec![json!("BAR"), json!(sequence), record]);
         self.source
-            .step(json!(["BAR", sequence, bar.to_record()]), None)?;
+            .apply(input, None, Some((bar, &fingerprint)), |_| None)?;
         self.source.bars.insert(sequence, fingerprint);
         Ok(())
     }

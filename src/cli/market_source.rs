@@ -31,19 +31,47 @@ pub(super) fn run(args: Vec<OsString>) -> ExitCode {
         },
         _ => return ExitCode::from(2),
     };
-    let limit = 128 * 1024;
+    let Some(input) = read_input(io::stdin()) else {
+        return ExitCode::from(2);
+    };
+    execute(op, input)
+}
+
+fn read_input(reader: impl Read) -> Option<onlyalpha_json::Value> {
+    let limit = onlyalpha::admission::OperatorRequest::FRAME_LIMIT;
     let mut bytes = Vec::new();
-    if io::stdin()
+    if reader
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .is_err()
         || bytes.len() > limit
     {
-        return ExitCode::from(2);
+        return None;
     }
-    let Ok(input) = onlyalpha_json::parse_record(&bytes, limit) else {
-        return ExitCode::from(2);
-    };
+    onlyalpha_json::parse_record(&bytes, limit).ok()
+}
+
+#[test]
+fn minute_capacity_accepts_a_daily_revision_list_and_bounds_the_input() {
+    use onlyalpha_json::json;
+    let parts = (0..731i64)
+        .map(|day| {
+            let start = 1_704_067_200_000_000_000 + day * 86_400_000_000_000;
+            json!({"integration_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
+            "integration_revision_fingerprint":"a".repeat(64),
+            "market_data_revision_fingerprint":format!("{day:064x}"),
+            "start_ns":start,"end_ns":start + 86_400_000_000_000})
+        })
+        .collect::<Vec<_>>();
+    let record = json!({"source":{"kind":"RECORDED_RANGE","parts":parts}});
+    let mut raw = onlyalpha_json::compact_bytes(&record);
+    assert!(raw.len() > 128 * 1024);
+    assert!(read_input(&raw[..]) == Some(record));
+    raw.resize(onlyalpha::admission::OperatorRequest::FRAME_LIMIT + 1, b' ');
+    assert!(read_input(&raw[..]).is_none());
+}
+
+fn execute(op: &str, input: onlyalpha_json::Value) -> ExitCode {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -20,9 +20,9 @@ mod validation;
 pub(crate) use validation::validate_minute;
 
 pub(super) const MAX_ROWS: usize = 1_440;
-pub(crate) const PROBE_SIZE: usize = 2_281_310;
+pub(crate) const PROBE_SIZE: usize = 2_276_067;
 pub(crate) const PROBE_SHA256: &str =
-    "cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b";
+    "e2ff1841ef3fdfc7196b85ca3cb8a22381e1c10078def5b399876b8ff1bdaaf6";
 
 use calculation::{Computation, Result, Run, checked, text};
 pub(super) use economic_trace::digest as economic_trace_digest;

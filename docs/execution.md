@@ -103,6 +103,10 @@ Prepared retains one immutable complete canonical byte body with headers derived
 
 `Prepared::order_snapshot_data` retains only the exact Order rows derived from the same fully canonical Prepared body. It is data, not a Domain/source validator or activity proof. The original-journal reader still checks complete `OnlyOrderSnapshot::from_record` and exact roundtrip, unique Order ID/cluster, Runtime/Account scope, and the full bidirectional metadata relation before producing its schema2 query. Point lookups no longer expand unrelated Account, Position, Ledger or Risk history. The complete body, canonical bytes, hashes, coordinator, readiness and historical artifact obligations remain unchanged.
 
+## 冻结分钟回测的账本选择
+
+受信装配在配置 4 的现货和带 `funding_replay` 的配置 3 永续 BACKTEST 中固定 `minute_input_pin`。该摘要由原回放面板、行情、终点及相应的时钟绑定生成。[Runtime](../crates/runtime/src/session.rs)在启动前核对它与 Run 的 `input_pin` 一致。[Execution](../crates/execution/src/components.rs)按配置同时选择分段[资金账](account.md)、[持仓账](position.md)、[订单](order.md)、[风控](risk.md)和[策略账本](../crates/strategy-ledger/README.md)，跨段延续原始订单与经济前缀。账户检查点仍采用完整 V5 字典。普通配置和其他运行模式保持原约束。
+
 ## BACKTEST 线性永续净仓
 
 配置 schema 3 使用 Account checkpoint 5、Execution metadata 6。调用方显式绑定一个账户、策略分配、标的、结算币种、乘数、市场资源、策略指纹、来源、保证金分段、资金费时刻与 Fee Catalog。线性 NETTING/CROSS 有限回测接收限价多空开平。平仓只消耗原订单减仓预留。还可能成交的相反方向开仓会阻止新开仓。配置与输入走同一经济事务。

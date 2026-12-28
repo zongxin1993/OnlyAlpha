@@ -2,8 +2,8 @@
 use super::{RunCommandKind, tables};
 
 pub(super) const INSERT_MEMBER: &str = "INSERT INTO public.job_result_member
-            (job_kind,run_id,member_key,descriptor,content,content_fingerprint)
-            VALUES ($1,$2::text::uuid,$3,$4,$5,$6)";
+            (job_kind,run_id,member_key,descriptor,content,content_fingerprint,block_index,block_count)
+            VALUES ($1,$2::text::uuid,$3,$4,$5,$6,$7,$8)";
 
 pub(super) const INSERT_PUBLICATION: &str = "INSERT INTO public.job_publication
         (job_kind,run_id,attempt_id,worker_id,attempt_number,fence,binding_fingerprint,

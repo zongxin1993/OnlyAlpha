@@ -325,7 +325,7 @@ impl Endpoint {
 
 fn payload(v: Value, hold: Option<MemoryReservation>) -> ResultBody {
     let limit = if hold.is_some() {
-        publication::REPORT_FRAME
+        publication::report_frame()
     } else {
         MAX_INPUT
     };

@@ -36,6 +36,8 @@ record!(Certificate {
     factor_id: String,
     factor_revision_fingerprint: String,
     source_sha256: String,
+    /// 策略定义的输入绑定摘要。参数化资产包含来源和有效参数的身份。
+    expression_sha256: String,
     program_fingerprint: String,
     parameters_fingerprint: String,
     certificate_fingerprint: String,
@@ -87,14 +89,30 @@ record!(Novelty {
     decision_fingerprint: String,
     outcome: String,
 });
-record!(RecordedSource {
+record!(RevisionCut {
     integration_id: String,
     integration_revision_fingerprint: String,
+    market_data_revision_fingerprint: String,
+    start_ns: String,
+    end_ns: String,
+});
+record!(RecordedSource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    integration_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    integration_revision_fingerprint: Option<String>,
     expected_type_id: String,
     source_id: String,
     environment: String,
     instrument_id: String,
-    market_data_revision_fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    market_data_revision_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    parts:Option<Vec<RevisionCut>>,
     /// UTC 纳秒，包含起点。
     start_ns: String,
     /// UTC 纳秒，不含终点。
@@ -110,6 +128,9 @@ record!(Manual {
     strategy_id: String,
     strategy_revision_fingerprint: String,
     source: RecordedSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    initial_cash:Option<String>,
     release_manifest_fingerprint: String,
     expected_active_generation: String,
 });
@@ -280,16 +301,31 @@ impl Input for Manual {
         validate_id(&self.command_id)?;
         validate_id(&self.preparation_command_id)?;
         let (market, profile, instrument) = self.market.select(self.profile.as_deref())?;
-        if self.source.instrument_id != instrument {
+        let minute = profile != "BTC_SPOT_NEXT_OPEN_BACKTEST_V1";
+        if (if minute && market == "BINANCE_SPOT" {
+            !crate::market_source::spot_pair(&self.source.instrument_id)
+        } else {
+            self.source.instrument_id != instrument
+        }) || (!minute && (self.initial_cash.is_some() || self.source.parts.is_some()))
+        {
             return Err(Fault::UNSUPPORTED);
         }
         let mut source = json!(self.source);
-        source["kind"] = "RECORDED_REVISION".into();
+        if let Some(parts) = self.source.parts {
+            source["kind"] = json!("RECORDED_RANGE");
+            for (i, part) in parts.iter().enumerate() {
+                source["parts"][i]["start_ns"] = json!(ns(&part.start_ns)?);
+                source["parts"][i]["end_ns"] = json!(ns(&part.end_ns)?);
+            }
+        } else {
+            source["kind"] = "RECORDED_REVISION".into();
+        }
         source["bar_semantic"] = OnlyBarSemantic::fixed_duration(1.into(), None)
             .map_err(|_| Fault::INTEGRITY)?
             .to_record();
         source["start_ns"] = ns(&self.source.start_ns)?.into();
         source["end_ns"] = ns(&self.source.end_ns)?.into();
+        crate::market_source::recorded_parts(&source).map_err(|_| Fault::INVALID)?;
         let mut body = json!({"preparation_command_id":self.preparation_command_id,
             "input":{"schema_version":3,"profile":profile,
             "origin":{"kind":"MANUAL_STRATEGY","strategy_id":self.strategy_id,
@@ -300,6 +336,9 @@ impl Input for Manual {
         if profile != "BTC_SPOT_NEXT_OPEN_BACKTEST_V1" {
             body["input"]["schema_version"] = 4.into();
             body["input"]["market"] = market.into();
+            if let Some(cash) = self.initial_cash {
+                body["input"]["initial_cash"] = json!(cash);
+            }
         }
         Ok(body)
     }
@@ -324,9 +363,50 @@ impl Input for CancelPreparation {
         Ok(json!(self))
     }
 }
+
 impl Input for Cancel {
     fn record(self) -> Result<Value, Fault> {
         validate_id(&self.command_id)?;
         Ok(json!(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manual_history_request_keeps_exact_cuts_and_rejects_mixed_pins() {
+        let id = "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68";
+        let part = |revision: &str, start: &str, end: &str| {
+            json!({"integration_id":id,"integration_revision_fingerprint":"a".repeat(64),
+            "market_data_revision_fingerprint":revision.repeat(64),"start_ns":start,"end_ns":end})
+        };
+        let mut body = json!({"preparation_command_id":id,"command_id":"36b89a0d-7d17-4255-8b20-a314b41a3db4",
+            "market":"BINANCE_SPOT","profile":crate::runtime_generation::MINUTE_SPOT_PROFILE,"initial_cash":"2048.25",
+            "strategy_id":"private.strategy.moving_average","strategy_revision_fingerprint":"b".repeat(64),
+            "release_manifest_fingerprint":"c".repeat(64),"expected_active_generation":"d".repeat(64),
+            "source":{"instrument_id":"ETHUSDT.BINANCE","source_id":"binance.spot.market_data.live","environment":"GLOBAL",
+                "expected_type_id":"binance.spot.market_data","start_ns":"0","end_ns":"172800000000000",
+                "parts":[part("e","0","86400000000000"),part("f","86400000000000","172800000000000")]}});
+        let convert = |v: &Value| Manual::deserialize(v).unwrap().record();
+        let record = convert(&body).unwrap();
+        assert_eq!(record["input"]["source"]["kind"], "RECORDED_RANGE");
+        assert_eq!(
+            record["input"]["source"]["parts"][1]["start_ns"],
+            86_400_000_000_000_i64
+        );
+        assert_eq!(record["input"]["initial_cash"], "2048.25");
+        let prep = crate::admission::CommandId::parse(id).unwrap();
+        let command = crate::admission::validate_backtest_input(&record["input"], &prep).unwrap();
+        assert_eq!(command.as_str(), body["command_id"].as_str().unwrap());
+        assert_eq!(
+            record["input"]["origin"]["strategy_revision_fingerprint"],
+            body["strategy_revision_fingerprint"]
+        );
+        let mut replaced = body.clone();
+        replaced["parameters"] = json!({"period":9});
+        assert!(Manual::deserialize(&replaced).is_err());
+        body["source"]["integration_id"] = json!(id);
+        assert!(convert(&body).is_err());
     }
 }

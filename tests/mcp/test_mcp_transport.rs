@@ -69,6 +69,14 @@ async fn negotiates_and_filters_the_actual_catalog() {
     let catalog = write.0.list_all_tools().await.unwrap();
     assert_eq!(keys(&catalog), names);
     for tool in &catalog {
+        if tool.name == "prepare_backtest" {
+            let properties = &tool.input_schema["properties"];
+            assert_eq!(properties["initial_cash"]["type"], "string");
+            let sources = properties["source"]["oneOf"].as_array().unwrap();
+            assert!(sources.iter().any(
+                |s| s["properties"]["parts"]["items"]["properties"]["end_ns"]["type"] == "string"
+            ));
+        }
         assert_eq!(tool.input_schema["type"], "object");
         assert_eq!(tool.input_schema["additionalProperties"], false);
         assert!(

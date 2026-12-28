@@ -1,4 +1,4 @@
-//! Offline BTCUSDT Spot one-minute archive. The caller supplies the trusted
+//! Offline Spot one-minute archive. The caller supplies the trusted
 //! content digest and full-file range from the archive manifest.
 use crate::{
     official_day::{self, MAX_BYTES},
@@ -29,6 +29,7 @@ pub struct SpotMinuteArchive {
     start_ms: i64,
     end_ms: i64,
     units_per_ms: i64,
+    symbol: String,
 }
 
 impl SpotMinuteArchive {
@@ -45,16 +46,33 @@ impl SpotMinuteArchive {
         pins: &OfficialSpotDayPins<'_>,
         start_ms: i64,
     ) -> Result<Self> {
+        Self::open_symbol_day(archive, checksum, pins, start_ms, "BTCUSDT", 1000)
+    }
+
+    pub(crate) fn open_symbol_day(
+        archive: &[u8],
+        checksum: &[u8],
+        pins: &OfficialSpotDayPins<'_>,
+        start_ms: i64,
+        symbol: &str,
+        units: i64,
+    ) -> Result<Self> {
+        if !matches!(units, 1 | 1000) {
+            return Err(Error::Range);
+        }
         const ROWS: usize = 24 * 60;
         let csv = official_day::verified_csv(
-            &official_day::basename(start_ms)?,
+            &official_day::symbol_basename(symbol, start_ms)?,
             archive,
             checksum,
             pins.archive_sha256,
             pins.checksum_sha256,
             false,
         )?;
-        Self::open_microseconds(csv.as_slice(), pins.member_sha256, start_ms, ROWS)
+        let mut day =
+            Self::open_with_units(csv.as_slice(), pins.member_sha256, start_ms, ROWS, units)?;
+        day.symbol = symbol.to_owned();
+        Ok(day)
     }
 
     /// Read an already decompressed, headerless millisecond archive. The
@@ -133,11 +151,12 @@ impl SpotMinuteArchive {
             start_ms,
             end_ms,
             units_per_ms,
+            symbol: "BTCUSDT".into(),
         })
     }
 
     /// Normalize the nonempty minute-aligned half-open range of opening times
-    /// with the supplied BTCUSDT Spot instrument specification.
+    /// with the supplied matching Spot instrument specification.
     pub fn bars(
         &self,
         instrument: &OnlyInstrument,
@@ -153,12 +172,12 @@ impl SpotMinuteArchive {
             return Err(Error::Range);
         }
         let spec = instrument.specification();
-        if spec.instrument_id().to_string() != "BTCUSDT.BINANCE"
-            || spec.raw_symbol().value() != "BTCUSDT"
+        if spec.instrument_id().to_string() != format!("{}.BINANCE", self.symbol)
+            || spec.raw_symbol().value() != self.symbol
             || spec
                 .base_currency()
                 .as_ref()
-                .is_none_or(|currency| currency.code() != "BTC")
+                .is_none_or(|currency| format!("{}USDT", currency.code()) != self.symbol)
             || spec.quote_currency().code() != "USDT"
             || spec.settlement_currency().code() != "USDT"
         {
@@ -176,8 +195,14 @@ impl SpotMinuteArchive {
                 spot_normalize::rest_bar(&normalized, instrument)
             })
             .collect::<Result<Vec<_>>>()?;
-        let id = raw_sha256(SOURCE.as_bytes());
-        let data_version = if self.units_per_ms == 1 {
+        let id = raw_sha256(SOURCE.replace("BTCUSDT", &self.symbol).as_bytes());
+        let data_version = if self.symbol != "BTCUSDT" {
+            if self.units_per_ms == 1 {
+                "BINANCE_SPOT_KLINE_1M_CSV@1"
+            } else {
+                "BINANCE_SPOT_KLINE_1M_CSV@2"
+            }
+        } else if self.units_per_ms == 1 {
             DATA_VERSION
         } else {
             MICROSECOND_DATA_VERSION

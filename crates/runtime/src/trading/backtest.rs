@@ -39,6 +39,7 @@ pub use memory_venue::{MemoryBacktestVenue, VenueFingerprints};
 pub(crate) use next_open::NextOpenModel;
 pub use next_open::{BacktestFinishError, NextOpenPolicy};
 pub use onlyalpha_execution::Error;
+pub use onlyalpha_execution::MINUTE_EVIDENCE_PAGE_ROWS;
 pub use perpetual::{PerpetualBacktestRequest, PerpetualBacktestTask};
 #[cfg(test)]
 pub(crate) use perpetual::{

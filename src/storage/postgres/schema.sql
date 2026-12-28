@@ -48,6 +48,8 @@ columns(table_name, column_name, type_name) AS (VALUES
     ('job_frozen_binding', 'namespace_id', 'uuid'),
     ('job_frozen_binding', 'payload', 'text'),
     ('job_frozen_binding', 'binding_fingerprint', 'text'),
+    ('job_result_member', 'block_index', 'int4'),
+    ('job_result_member', 'block_count', 'int4'),
     ('job_result_member', 'content', 'text'),
     ('job_result_member', 'content_fingerprint', 'text'),
     ('job_publication', 'attempt_id', 'uuid'),
@@ -87,7 +89,7 @@ keys(table_name, kind, column_names) AS (VALUES
     ('backtest_run_attempt', 'u', ARRAY['run_id','attempt_number']),
     ('backtest_run_attempt', 'u', ARRAY['run_id','fencing_token']),
     ('job_frozen_binding', 'p', ARRAY['job_kind','run_id']),
-    ('job_result_member', 'p', ARRAY['job_kind','run_id','member_key']),
+    ('job_result_member', 'p', ARRAY['job_kind','run_id','member_key','block_index']),
     ('job_publication', 'p', ARRAY['job_kind','run_id'])
 ),
 foreign_keys(table_name, local_columns, target_name, target_columns, deferred) AS (VALUES

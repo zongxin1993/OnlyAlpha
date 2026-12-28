@@ -388,6 +388,27 @@ pub(crate) async fn observe_active_publication(
     verify_revision(tx.sql(), tx.semantic_store(), id, revision).await
 }
 
+/// 仅用于重开已封存的永续参考原件，不能用这个结果创建采集或封存。
+pub(crate) async fn recorded_contract(
+    tx: &AuthorityTransaction<'_, '_>,
+    id: &CommandId,
+    revision: &str,
+    lock: bool,
+) -> Result<Value> {
+    if lock {
+        lock_integration(tx.sql(), id).await?;
+    }
+    let (state, current) = head(tx.sql(), id).await?;
+    if state != "ACTIVE" || current.is_none() {
+        return Err(Error::Conflict);
+    }
+    let original = verify_revision(tx.sql(), tx.semantic_store(), id, revision).await?;
+    let record = &original["publication"];
+    let installed = FrozenInstallation::open(tx.semantic_store(), USDM_CONTRACT_TYPE)?;
+    installed.verify_reference_replay(record, current.as_deref() != Some(revision))?;
+    Ok(original)
+}
+
 pub(crate) fn verify_installed(namespace: &str, original: &Value) -> Result<()> {
     let published = &original["publication"];
     if published["schema_version"] == 2 {

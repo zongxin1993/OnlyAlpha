@@ -7,11 +7,14 @@ use onlyalpha_json::Value;
 mod channel;
 pub(crate) use channel::Shutdown;
 pub(crate) use process::Joined;
-pub(crate) use process::{UnconfirmedValidation, validate_preparation};
+pub(crate) use process::{UnconfirmedValidation, minute_time_limit, validate_preparation};
 mod control;
 mod job_memory;
+pub(crate) use job_memory::history_memory;
 pub(crate) mod minute;
 mod pipe;
+#[cfg(test)]
+pub(crate) use pipe::minute_payload;
 mod process;
 pub(crate) mod research;
 pub mod schedule;
@@ -68,7 +71,7 @@ fn start(resident: bool, http: bool) -> Result<(), String> {
         .ok_or("缺少 Generation 身份。")?;
     tokio::runtime::Builder::new_current_thread()
         // Linux 的父线程退出会触发子进程的 PDEATHSIG。保留创建线程直至
-        // 120 秒进程墙钟和 5 秒强制回收窗口均结束。
+        // 普通作业的回收窗口结束。长作业由监督者单独持有原创建线程。
         .thread_keep_alive(process::LIMIT + process::REAP_WINDOW)
         .enable_all()
         .build()

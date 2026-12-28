@@ -1,0 +1,29 @@
+{
+  "utc_day": "2026-12-02",
+  "archives": {
+    "spot": {
+      "zip_uri": "https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-02.zip",
+      "zip_sha256": "5a0313902909538c81d4076f4e921d5bba88f49c29ed6b4f3f733c1b172a522f",
+      "checksum_sha256": "c58c4dfd1327a2c966034b7e49e420320f13b608544005d778d1b5e530da3913",
+      "csv_sha256": "ea2749ac82509ed9347f8c5b95ab67ccb0c062125eea34c826e23e9d10fe1a49"
+    },
+    "contract": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-02.zip",
+      "zip_sha256": "2ac6b316d1609b8d0a0c6a0f5737980439bfd661a83129505a18e08ca3086c5f",
+      "checksum_sha256": "8216ab7c858982881c061cd4d847a22525bc1a79c49a410e7e82c214a138dee5",
+      "csv_sha256": "c42cd2c2024ef6e13ecc145367cd4b4d0a093f539f75732bcdea7b462b09832a"
+    },
+    "mark": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/markPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-12-02.zip",
+      "zip_sha256": "0ff993109a9d3332a4fb4cfa8573c4985a8e3be14df0cd190e79599631f194f6",
+      "checksum_sha256": "8215a9b3b06ad0a05f5f41b53b829b30f6c0fd53d0154c75adaad79300efff05",
+      "csv_sha256": "9e788f22803082511e79a031fd01ad2cf316ded67f5550a7ac75c7aa77864696"
+    },
+    "index": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/indexPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-12-02.zip",
+      "zip_sha256": "2261d310488e076fc7163b11cffa959ef540a483680697eae16f827ec07924e3",
+      "checksum_sha256": "fcfaa3485918ac444560803431decae0d36b6590514e410bc87ccf80af932a56",
+      "csv_sha256": "7475421758e6e52daa3e5d5e00d8200de30db78b2cc1b6dbcc254e4af311c045"
+    }
+  }
+}

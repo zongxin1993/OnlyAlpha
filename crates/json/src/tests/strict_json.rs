@@ -4,6 +4,7 @@ use super::*;
 fn compact_comparison_rejects_changed_prefix_and_suffix() {
     let value = json!({"example":["西",true,37]});
     let raw = r#"{"example":["西",true,37]}"#.as_bytes();
+    assert_eq!(compact_bytes(&value), raw);
     assert!(compact_matches(&value, raw));
     assert!(!compact_matches(&value, &raw[..raw.len() - 1]));
     assert!(!compact_matches(&value, br#"{"example": [0]}"#));

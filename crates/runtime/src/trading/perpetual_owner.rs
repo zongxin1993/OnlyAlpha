@@ -79,7 +79,12 @@ impl PerpetualSessionOwner {
             .ok_or_else(invalid)?
             .parse()
             .map_err(boundary)?;
-        let cut = MarketSourceCut::read_record(
+        let read = if terms["funding_replay"].is_object() {
+            MarketSourceCut::read_replay_record
+        } else {
+            MarketSourceCut::read_record
+        };
+        let cut = read(
             &terms["source_rows"],
             terms["source_cut_sha256"].as_str().ok_or_else(invalid)?,
         )

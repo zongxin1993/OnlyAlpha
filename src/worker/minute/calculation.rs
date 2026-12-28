@@ -21,7 +21,6 @@ use onlyalpha_json::{Value, compact_text, json};
 use onlyalpha_runtime::{
     RunBinding, RunConfiguration,
     trading::{
-        NamedFactorExpr,
         backtest::{
             MemoryBacktestVenue, PerpetualBacktestRequest, SingleInstrumentReplay, Source,
             SpotLimitPolicy,
@@ -38,8 +37,14 @@ mod curve;
 mod execution;
 mod model;
 mod retained;
-pub(crate) use model::calendar;
-pub(crate) use retained::{validate_probe_result, validate_result};
+#[cfg(test)]
+mod timing;
+pub(crate) use model::{calendar, cash_text, run_model};
+#[cfg(test)]
+pub(crate) use retained::validate_result;
+pub(crate) use retained::{validate_probe_result, validate_verified};
+#[cfg(test)]
+pub(crate) use timing::Timing;
 
 type Result<T> = std::result::Result<T, String>;
 const TIMING: &str = "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1";
@@ -91,21 +96,62 @@ pub(crate) fn probe_model(
     model::assemble(profile, instrument, start_ns, end_ns, true)
 }
 
-pub(crate) fn compute(input: &Value) -> Result<Value> {
-    execute(input, false)
-}
-pub(crate) fn probe_compute(input: &Value) -> Result<Value> {
-    execute(input, true)
+pub(super) fn compute_verified(input: &Value, replay: SingleInstrumentReplay) -> Result<Value> {
+    execute(
+        input,
+        false,
+        1440,
+        Some(replay),
+        #[cfg(test)]
+        None,
+    )
 }
 
-fn execute(input: &Value, probe: bool) -> Result<Value> {
+#[cfg(test)]
+pub(crate) fn compute(input: &Value) -> Result<Value> {
+    execute(input, false, 1440, None, None)
+}
+#[cfg(test)]
+pub(crate) fn test_probe_segments(input: &Value, rows: usize) -> Result<Value> {
+    execute(input, true, rows, None, None)
+}
+
+pub(crate) fn probe_compute(input: &Value) -> Result<Value> {
+    execute(
+        input,
+        true,
+        1440,
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn compute_in_segments(input: &Value, rows: usize) -> Result<Value> {
+    execute(input, false, rows, None, None)
+}
+
+#[cfg(test)]
+pub(crate) fn compute_timed(input: &Value, timer: &mut Timing) -> Result<Value> {
+    execute(input, false, 1440, None, Some(timer))
+}
+
+fn execute(
+    input: &Value,
+    probe: bool,
+    rows: usize,
+    prepared: Option<SingleInstrumentReplay>,
+    #[cfg(test)] timer: Option<&mut Timing>,
+) -> Result<Value> {
+    let rows = std::num::NonZeroUsize::new(rows).ok_or("MINUTE_SEGMENT_SIZE")?;
     let artifact = checked(executable_fingerprint())?;
     require(text(input, "artifact")? == artifact, "MINUTE_ARTIFACT")?;
     let registry = checked(registry_for_executable(artifact))?;
     let entry = text(&input["model"], "entry_point")?;
     let manifest = checked(registry.artifact_manifest(entry))?;
-    let run = Run::assemble(input, probe, &sha256_hex(&manifest))?;
-    let factors = json!({"close":{"revision":input["factor_revision"],"expression":"$close"}});
+    let run = Run::assemble(input, probe, &sha256_hex(&manifest), prepared)?;
+    let factors = factor_records(input, probe);
     let (strategy, _) = checked(crate::admission::minute_callback(
         entry,
         artifact,
@@ -114,15 +160,30 @@ fn execute(input: &Value, probe: bool) -> Result<Value> {
         &run.replay,
         &run.calendar,
     ))?;
-    execution::run(&run, &strategy)
+    execution::run(
+        &run,
+        &strategy,
+        rows,
+        #[cfg(test)]
+        timer,
+    )
+}
+
+fn factor_records(input: &Value, probe: bool) -> Value {
+    if probe {
+        json!({"close":{"revision":input["factor_revision"],"expression":"$close"}})
+    } else {
+        input["factors"].clone()
+    }
 }
 
 struct Run<'a> {
     input: &'a Value,
+    probe: bool,
     model: &'a Value,
     instrument: OnlyInstrument,
     replay: SingleInstrumentReplay,
-    factors: [FrozenFactor; 1],
+    factors: Vec<FrozenFactor>,
     calendar: OnlyTradingCalendar,
     definition: StrategyDefinition,
     configuration: RunConfiguration,
@@ -137,11 +198,13 @@ pub(super) fn strategy(
     calendar: &OnlyTradingCalendar,
     model: &Value,
     manifest: &str,
-    factor: &FrozenFactor,
+    factors: &[FrozenFactor],
 ) -> Result<StrategyDefinition> {
     let mut params = std::collections::BTreeMap::new();
-    for key in ["open_at_ns", "close_at_ns"] {
-        params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
+    if model["entry_point"] != crate::admission::MOVING_AVERAGE_ENTRY {
+        for key in ["open_at_ns", "close_at_ns"] {
+            params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
+        }
     }
     let value = |key: &str| -> Result<StrategyParameter> {
         Ok(StrategyParameter::Decimal(checked(
@@ -150,6 +213,8 @@ pub(super) fn strategy(
     };
     if model["profile"] == SPOT {
         params.insert("target_quantity".into(), value("quantity")?);
+        params.insert("buy_limit".into(), value("buy_limit")?);
+        params.insert("sell_limit".into(), value("sell_limit")?);
     } else {
         for key in ["quantity", "buy_limit", "sell_limit"] {
             params.insert(key.into(), value(key)?);
@@ -158,21 +223,30 @@ pub(super) fn strategy(
     checked(StrategyDefinition::new(
         StrategySchedule::InstrumentBarClose,
         manifest.into(),
-        [(
-            "close".into(),
-            FactorBinding {
-                revision: factor.revision.clone(),
-                expression_sha256: factor.expression_sha256(),
-            },
-        )]
-        .into(),
+        factors
+            .iter()
+            .map(|factor| {
+                (
+                    factor.expression.name().to_owned(),
+                    FactorBinding {
+                        revision: factor.revision.clone(),
+                        expression_sha256: factor.expression_sha256(),
+                    },
+                )
+            })
+            .collect(),
         params,
         checked(replay.strategy_input(calendar))?,
     ))
 }
 
 impl<'a> Run<'a> {
-    fn assemble(input: &'a Value, probe: bool, manifest: &str) -> Result<Self> {
+    fn assemble(
+        input: &'a Value,
+        probe: bool,
+        manifest: &str,
+        prepared: Option<SingleInstrumentReplay>,
+    ) -> Result<Self> {
         let profile = text(input, "profile")?;
         let spot = profile == SPOT;
         let m = &input["model"];
@@ -180,68 +254,98 @@ impl<'a> Run<'a> {
         let end = number(input, "end_ns")?;
         let original = if spot { &Value::Null } else { &m["instrument"] };
         require(
-            *m == model::assemble(profile, original, start, end, probe)?,
+            *m == if probe {
+                model::assemble(profile, original, start, end, true)?
+            } else {
+                run_model(
+                    profile,
+                    &m["source_rules"],
+                    &input["definition"],
+                    Some(&m["initial_cash"]),
+                    start,
+                    end,
+                )?
+            },
             "MINUTE_MODEL",
         )?;
         let count = checked(usize::try_from((end - start) / MINUTE))?;
-        let closes = array(input, "close")?;
-        let raw = array(input, "bars")?;
-        require(closes.len() == count && raw.len() == count, "MINUTE_GRID")?;
         let instrument = checked(OnlyInstrument::from_record(&m["instrument"]))?;
         let spec = instrument.specification();
-        let mut bars = Vec::with_capacity(count);
-        for (i, (record, close)) in raw.iter().zip(closes).enumerate() {
-            let bar = checked(OnlyBar::from_record(record))?;
-            let value = checked(close.as_str().ok_or("MINUTE_CLOSE")?.parse::<OnlyDecimal>())?;
-            let at = start + (i as i64 + 1) * MINUTE;
+        let replay = if let Some(replay) = prepared {
             require(
-                bar.to_record() == *record
-                    && bar.instrument_id() == spec.instrument_id()
-                    && bar.close().value() == &value
-                    && bar.ts_init() == bar.ts_event()
-                    && OnlyTimestamp::from_datetime(*bar.ts_event()) == timestamp(at),
-                "MINUTE_BAR",
+                !probe && replay.inputs().records().len() == count,
+                "MINUTE_GRID",
             )?;
-            bars.push(bar);
-        }
-        let revision = text(input, "bar_revision")?;
-        let source = if probe {
-            checked(Source::new(
-                revision,
-                revision,
-                &digest(&input["bars"]),
-                text(input, "data_version")?,
-                1,
-                count as u64,
-            ))?
+            for (i, record) in replay.inputs().records().iter().enumerate() {
+                let bar = record.bar();
+                require(
+                    bar.instrument_id() == spec.instrument_id()
+                        && bar.ts_init() == bar.ts_event()
+                        && OnlyTimestamp::from_datetime(*bar.ts_event())
+                            == timestamp(start + (i as i64 + 1) * MINUTE),
+                    "MINUTE_BAR",
+                )?;
+            }
+            replay
         } else {
-            let raw = &input["source"];
-            let source = checked(Source::new(
-                text(raw, "source")?,
-                &digest(&input["bars"]),
-                text(raw, "dataset_binding")?,
-                revision,
-                0,
-                count as u64,
-            ))?;
-            require(
-                source.record() == *raw && !text(input, "data_version")?.trim().is_empty(),
-                "MINUTE_SOURCE",
-            )?;
-            source
+            let closes = array(input, "close")?;
+            let raw = array(input, "bars")?;
+            require(closes.len() == count && raw.len() == count, "MINUTE_GRID")?;
+            let mut bars = Vec::with_capacity(count);
+            for (i, (record, close)) in raw.iter().zip(closes).enumerate() {
+                let bar = checked(OnlyBar::from_record(record))?;
+                let value = checked(close.as_str().ok_or("MINUTE_CLOSE")?.parse::<OnlyDecimal>())?;
+                let at = start + (i as i64 + 1) * MINUTE;
+                require(
+                    bar.to_record() == *record
+                        && bar.instrument_id() == spec.instrument_id()
+                        && bar.close().value() == &value
+                        && bar.ts_init() == bar.ts_event()
+                        && OnlyTimestamp::from_datetime(*bar.ts_event()) == timestamp(at),
+                    "MINUTE_BAR",
+                )?;
+                bars.push(bar);
+            }
+            let revision = text(input, "bar_revision")?;
+            let source = if probe {
+                checked(Source::new(
+                    revision,
+                    revision,
+                    &onlyalpha_domain::execution_history::record_digest(&input["bars"]),
+                    text(input, "data_version")?,
+                    1,
+                    count as u64,
+                ))?
+            } else {
+                let raw = &input["source"];
+                let source = checked(Source::new(
+                    text(raw, "source")?,
+                    &onlyalpha_domain::execution_history::record_digest(&input["bars"]),
+                    text(raw, "dataset_binding")?,
+                    revision,
+                    0,
+                    count as u64,
+                ))?;
+                require(
+                    source.record() == *raw && !text(input, "data_version")?.trim().is_empty(),
+                    "MINUTE_SOURCE",
+                )?;
+                source
+            };
+            checked(SingleInstrumentReplay::new_for_window(
+                source,
+                bars,
+                &timestamp(start),
+                &timestamp(end),
+            ))?
         };
-        let replay = checked(SingleInstrumentReplay::new_for_window(
-            source,
-            bars,
-            &timestamp(start),
-            &timestamp(end),
-        ))?;
         let calendar = calendar(profile)?;
-        let factors = [FrozenFactor {
-            revision: text(input, "factor_revision")?.into(),
-            expression: checked(NamedFactorExpr::compile("close", "$close"))?,
-        }];
-        let definition = strategy(&replay, &calendar, m, manifest, &factors[0])?;
+        let factors = checked(crate::admission::minute_factors(
+            text(m, "entry_point")?,
+            &factor_records(input, probe),
+            count,
+        ))?;
+        let definition = strategy(&replay, &calendar, m, manifest, &factors)?;
         let artifact = text(input, "artifact")?;
         let (runtime, generation) = if probe {
             ("minute-execution-probe", artifact)
@@ -307,6 +411,9 @@ impl<'a> Run<'a> {
                 replay.inputs(),
                 terminal_at,
             );
+            let mut config = configuration.record().clone();
+            config["minute_input_pin"] = json!(pin);
+            let configuration = checked(RunConfiguration::from_record(config))?;
             let binding = checked(RunBinding::for_frozen_spot_limits(
                 &configuration,
                 artifact,
@@ -318,8 +425,9 @@ impl<'a> Run<'a> {
             (configuration, binding, Some(policy))
         } else {
             let rev = definition.fingerprint();
-            let configuration = usdm_configuration(input, scope.record(), rev, &venue_pin, &rules)?;
             let pin = PerpetualBacktestRequest::input_fingerprint(&replay, terminal_at, &[]);
+            let configuration =
+                usdm_configuration(input, scope.record(), rev, &venue_pin, &rules, &pin)?;
             let callback = checked(NativeInstrumentRegistry::execution_fingerprint(rev))?;
             let binding = checked(RunBinding::for_callback(
                 &configuration,
@@ -332,6 +440,7 @@ impl<'a> Run<'a> {
             (configuration, binding, None)
         };
         Ok(Self {
+            probe,
             input,
             model: m,
             instrument,
@@ -354,6 +463,7 @@ fn usdm_configuration(
     revision: &str,
     venue: &str,
     rules: &OnlyStaticLimitRules,
+    input_pin: &str,
 ) -> Result<RunConfiguration> {
     let model = &input["model"];
     let policy = &model["policy"];
@@ -365,6 +475,7 @@ fn usdm_configuration(
     let instrument = &policy["instrument_id"];
     let currency = &model["instrument"]["settlement_currency"];
     config["schema_version"] = json!(3);
+    config["minute_input_pin"] = json!(input_pin);
     config["account_checkpoint_version"] = json!(5);
     config["currency"] = currency.clone();
     config["initial_cash"] = model["initial_cash"].clone();
@@ -381,7 +492,7 @@ fn usdm_configuration(
         "funding_schedule":policy["funding_schedule"],"fee_catalog":model["fee_catalog"],
         "funding_replay":{"sample_start_ns":start,"sample_end_ns":end,"rule_segments":[{"start_ns":start,"end_ns":end,"schedule":policy["funding_schedule"]}]},
         "limit_rules":rules.to_record(),"limit_rules_fingerprint":rules.content_fingerprint(),
-        "source":SOURCE,"data_version":version,"execution_source_binding":venue,"source_cut_sha256":digest(&cut)
+        "source":SOURCE,"data_version":version,"execution_source_binding":venue,"source_cut_sha256":onlyalpha_domain::execution_history::record_digest(&cut)
     });
     config["perpetual"]["source_rows"] = cut;
     checked(RunConfiguration::from_record(config))

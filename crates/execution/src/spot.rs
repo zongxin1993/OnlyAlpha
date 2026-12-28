@@ -126,19 +126,29 @@ fn amount_in(caps: &Value, currency: &Value, field: &str) -> Result<BigDecimal, 
 }
 
 impl Components {
+    // 单条估值只会更新账户。返回实际提交产生的快照，供当前前缀的只读视图复用。
+    pub(crate) fn spot_valuation(
+        &mut self,
+        input: &Value,
+        origin: &Value,
+    ) -> Result<Option<Value>, Error> {
+        if input["op"] != "SPOT_VALUATION" || origin["kind"] != "SPOT_VALUATION" {
+            return Err(err("EXECUTION_SPOT_OPERATION_OR_EVIDENCE"));
+        }
+        let command = self.command(
+            input,
+            "SPOT_VALUATION",
+            json!({"schema_version":1,"rates":origin["rates"]}),
+            0,
+        );
+        let result = boundary(Arc::make_mut(&mut self.account).apply(&command))?;
+        Ok(result
+            .fact
+            .and_then(|mut fact| fact.as_object_mut()?.remove("snapshot")))
+    }
+
     pub(crate) fn spot_operation(&mut self, input: &Value, origin: &Value) -> Result<(), Error> {
         match text(&input["op"])? {
-            "SPOT_VALUATION" if origin["kind"] == "SPOT_VALUATION" => {
-                let rates = &origin["rates"];
-                let command = self.command(
-                    input,
-                    "SPOT_VALUATION",
-                    json!({"schema_version":1,"rates":rates}),
-                    0,
-                );
-                boundary(Arc::make_mut(&mut self.account).apply(&command))?;
-                Ok(())
-            }
             "ADMIT" => self.spot_admit(input),
             "SUBMISSION" => {
                 self.relation(input)?;
@@ -625,7 +635,11 @@ impl Components {
         Ok(())
     }
 
-    fn verify_spot_terminals(&self, account: &Value, commands: &[Value]) -> Result<(), Error> {
+    fn verify_spot_terminals(
+        &self,
+        reservations: &Value,
+        commands: &[&Value],
+    ) -> Result<(), Error> {
         let terminal_error = || err("EXECUTION_SPOT_TERMINAL_STATE");
         let terminals = self.meta["spot"]["terminals"]
             .as_object()
@@ -644,9 +658,7 @@ impl Components {
             })
             .map(|command| Ok((id(&command["payload"]["order"])?, command)))
             .collect::<Result<_, Error>>()?;
-        let reservations = account["state"]["spot_reservations"]
-            .as_object()
-            .ok_or_else(terminal_error)?;
+        let reservations = reservations.as_object().ok_or_else(terminal_error)?;
         let releases: BTreeMap<_, _> = commands
             .iter()
             .filter(|command| command["op"] == "SPOT_RELEASE")
@@ -758,14 +770,14 @@ impl Components {
         let filled = self.meta["spot"]["fills"]
             .as_object()
             .ok_or_else(|| err("EXECUTION_SPOT_HISTORY"))?;
-        let account = boundary(self.account.checkpoint_record())?.0;
-        let commands = account["journal"]
-            .as_array()
-            .ok_or_else(|| err("EXECUTION_SPOT_HISTORY"))?;
-        self.verify_spot_terminals(&account, commands)?;
+        if self.config.get("minute_input_pin").is_none() {
+            boundary(self.account.checkpoint_record())?;
+        }
+        let (reservations, commands) = boundary(self.account.spot_reconciliation())?;
+        self.verify_spot_terminals(&reservations, &commands)?;
         let mut indexed = BTreeMap::new();
         for command in commands
-            .iter()
+            .into_iter()
             .filter(|command| command["op"] == "SPOT_TRADE")
         {
             let payload = &command["payload"];

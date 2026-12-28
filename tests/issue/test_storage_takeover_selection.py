@@ -75,10 +75,16 @@ def check_storage_takeover_selection():
         "control": {SIGNALS, CANCEL_ACTIVE, PRESSURE},
         "supervision": {PRESSURE, EXIT, LATE_WORKER},
         "queue": {HISTORY, RESIDENT, RECOVER, PUBLICATION_REPLY_LOSS, QUEUE, CANCEL_QUEUED, EXHAUSTED},
-        "spot": {CAPABILITIES, SPOT},
+        "spot": {SPOT},
     }
     if set.union(*expected.values()) != TAKEOVER_CASES:
         raise ValueError("接管主例与应验证的场景不符")
+    reject("未知", selected_cases, "storage-takeover", CAPABILITIES, None)
+    if any(case.name == CAPABILITIES for case in takeover_plan(None, True)):
+        raise ValueError("接管或延长验证意外触发了发版双映像核验")
+    if (diagnostic_scope("storage-takeover", {CAPABILITIES}) != "spot"
+            or takeover_plan({CAPABILITIES}, False) != [Case("linux", "diagnostic", CAPABILITIES)]):
+        raise ValueError("发版双映像核验未独立绑定原现货诊断空间")
     for group, cases in expected.items():
         if selected_cases("storage-takeover", None, group) != cases:
             raise ValueError(f"接管分组错绑 {group}")

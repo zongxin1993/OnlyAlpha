@@ -128,10 +128,10 @@ WORKER_FIXTURES = {
     PROBE: ROOT / "target/spot/spot-probe.wasm",
 }
 LINUX_INPUT_DIGESTS = {
-    PROBE: "cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b",
+    PROBE: "e2ff1841ef3fdfc7196b85ca3cb8a22381e1c10078def5b399876b8ff1bdaaf6",
     SERIES: "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c",
 }
-SPOT_HISTORY_SHA256 = "f09da04f1ee19902c2cc146f48e5a9982c6477d50a9aff5ef88ef2144ee93249"
+SPOT_HISTORY_SHA256 = "3d16b6817d362b903add814eee29d4951c3481f6fb1881eb10390770eada48fd"
 SPOT_SNAPSHOT_SHA256 = "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8"
 WORKER_SCHEDULE_CASES = CONTROL_CASES | set(LINUX_INPUTS)
 LEASE_DEADLINE = "attempt::lease_expiry_requires_the_same_attempt_and_database_deadline"
@@ -198,6 +198,7 @@ BASE_ADMISSION = REQUIRED_STORAGE_ADMISSION_CASES - V2_ADMISSION - {RECHECK}
 UPGRADE_CASES = {MIGRATION, INSTALL}
 CURRENT_ADMISSION = REQUIRED_STORAGE_ADMISSION_CASES - UPGRADE_CASES
 HTTP_PUBLICATION = "attempt::http::storage_http_research_and_backtest"
+MINUTE_MEAN = "attempt::http::storage_http_minute_mean"
 SOURCE_EXECUTION = "storage_backtest_executes_original_sources_consistently"
 ORIGINAL_SOURCES = ("query", "csv", "jsonl", "parquet", "recorded_a")
 ADMISSION_GROUPS = {
@@ -240,12 +241,12 @@ TAKEOVER_GROUPS = {
     "control": {SIGNALS, CANCEL_ACTIVE, PRESSURE},
     "supervision": {PRESSURE, EXIT, LATE_WORKER},
     "queue": {HISTORY, RESIDENT, RECOVER, PUBLICATION_REPLY_LOSS, QUEUE, CANCEL_QUEUED, EXHAUSTED},
-    "spot": {CAPABILITIES, SPOT},
+    "spot": {SPOT},
 }
 TAKEOVER_GROUPS["process"] = TAKEOVER_GROUPS["control"] | TAKEOVER_GROUPS["supervision"]
 TAKEOVER_CASES = set.union(*TAKEOVER_GROUPS.values())
 STORAGE_CASES = REQUIRED_STORAGE_ADMISSION_CASES | WORKER_SCHEDULE_CASES | TAKEOVER_CASES | {
-    HTTP_PUBLICATION, SOURCE_EXECUTION, LEASE_DEADLINE,
+    CAPABILITIES, HTTP_PUBLICATION, SOURCE_EXECUTION, LEASE_DEADLINE,
 }
 RESEARCH = ("RESEARCH",)
 SCENARIOS = {
@@ -343,7 +344,9 @@ def fault_scopes():
 
 FAULT_SCOPES = fault_scopes()
 TAKEOVER_GROUPS.update({group: set(names) for group, names in FAULT_GROUPS.items()})
-TAKEOVER_DISCOVERY = TAKEOVER_CASES | DIAGNOSTICS.keys() | FAULT_SCOPES.keys()
+# 发版的双映像核验复用接管的隔离与核销流程，仅共享发现清单，不进入 issue 批次。
+TAKEOVER_ISSUE_CASES = TAKEOVER_CASES | DIAGNOSTICS.keys() | FAULT_SCOPES.keys()
+TAKEOVER_DISCOVERY = TAKEOVER_ISSUE_CASES | {CAPABILITIES}
 
 # 每次独立重算后核对该子进程的末帧和退出码，不能用另一类计算的观测补齐。
 TERMINAL_OBSERVATIONS = {
@@ -1136,6 +1139,7 @@ def native_handoff(raw):
 def verify_native_build_evidence(
     build, artifacts: Path, image: str, source_digest: str, lock_digest: str, receipt: dict,
     purpose=None, env=None, expected_scope=None, *, allocation=None, descriptions=None, originals=None,
+    development_store=None,
 ) -> bool:
     def evidence(name: str) -> bytes:
         path = artifacts / name
@@ -1172,7 +1176,12 @@ def verify_native_build_evidence(
     revision = inspect_output(["git", "rev-parse", "HEAD"], text=True).strip()
     original = None
     checked = {}
-    for label, post_link in (("A", "none"), ("B", "strip--strip-all")):
+    slots = (("A", "none"), ("B", "strip--strip-all"))
+    if development_store is not None:
+        if purpose is not None or not re.fullmatch(UUID4_TEXT, development_store):
+            return False
+        slots = slots[:1]
+    for label, post_link in slots:
         name = f"OnlyAlpha-{label}"
         if not check_post_link(artifacts / name, label):
             return False
@@ -1183,11 +1192,14 @@ def verify_native_build_evidence(
         source = handoff["source"]
         artifact = handoff["image"]
         fields = [line.split("=", 1) for line in closure.decode().splitlines()]
-        if not closure.endswith(b"\n") or b"\r" in closure or len(fields) != 11 + int(bool(feature)):
+        if not closure.endswith(b"\n") or b"\r" in closure or len(fields) != 11 + int(bool(feature) or development_store is not None):
             return False
         profile = "release"
         extra = {}
         arguments = ""
+        if development_store is not None:
+            extra["development_store"] = development_store
+            profile = f"dev-single-{development_store}"
         if feature:
             raw = dict(fields)["diagnostic_scope"]
             if raw != expected_scope:
@@ -1251,6 +1263,12 @@ def native_build_inputs(fields, slot):
         "SOURCE_SHA256": fields["source_snapshot"], "LOCK_SHA256": fields["cargo_lock"],
         "TOOLCHAIN": fields["toolchain"], "CLOSURE_SHA256": hashlib.sha256(raw).hexdigest(),
     }
+    if "development_store" in fields:
+        store = fields["development_store"]
+        if slot != "A" or "diagnostic_scope" in fields or not re.fullmatch(UUID4_TEXT, store):
+            raise ValueError("单映像只允许独立测试库的普通开发程序")
+        bindings["DEVELOPMENT_STORE"] = store
+        profile = f"dev-single-{store}"
     if "diagnostic_scope" in fields:
         scope = fields["diagnostic_scope"]
         purpose = json.loads(scope)["purpose"]
@@ -1260,9 +1278,21 @@ def native_build_inputs(fields, slot):
     return raw, {"ONLYALPHA_NATIVE_BUILD_" + key: value for key, value in bindings.items()}
 
 
-def prepare_native_candidates(destination, *, purpose=None, scope=None, allocation=None):
+def minute_test_program(build):
+    """只编译测试程序。共享产品的优化依赖，仍逐项核对 Cargo 发出的目标。"""
+    command, _ = build_settings("storage")
+    target = linux_builder().target
+    records = cargo_executables(build.capture([*command, "--release", "--target", target]).decode())
+    path, _, _ = backend_artifacts(records, "storage", build.root, build.target / target, profile="release")
+    return LinuxProgram(build, path)
+
+
+def prepare_native_candidates(destination, *, purpose=None, scope=None, allocation=None, development_store=None):
     """只准备无登录候选。隔离测试原件由配对准备步骤单独交付。"""
     check_local_inputs(required=True)
+    single = development_store is not None
+    if single and (purpose is not None or not re.fullmatch(UUID4_TEXT, development_store)):
+        raise ValueError("单映像必须绑定独立 UUID4 测试空间")
     feature = None
     if purpose is not None:
         if (purpose not in ("launch", "completion") or allocation is None
@@ -1311,7 +1341,7 @@ def prepare_native_candidates(destination, *, purpose=None, scope=None, allocati
         probe = WORKER_FIXTURES[PROBE]
         target_digest(probe, LINUX_INPUT_DIGESTS[PROBE])
         copy(probe, "spot-probe.wasm", 0o400)
-        program = build.backend("storage")
+        program = minute_test_program(build) if single else build.backend("storage")
         copy(program.files[program.executable], "storage", 0o500)
         target = linux_builder().target
         args = ["rustc", "--locked", "--offline", "--target", target, "--release", "-p", "onlyalpha"]
@@ -1323,11 +1353,13 @@ def prepare_native_candidates(destination, *, purpose=None, scope=None, allocati
                       cargo_target_graph=hashlib.sha256(graph).hexdigest(),
                       rustc_metadata=hashlib.sha256(compiler).hexdigest(), target=target,
                       toolchain="rustc-1.99.1-58cf8f9c3-musl", cargo_arguments=" ".join(args))
+        if single:
+            fields["development_store"] = development_store
         if feature:
             fields["diagnostic_scope"] = scope
         print("候选来源", source, "用途", purpose or "default", flush=True)
         executable = build.target / target / "release/OnlyAlpha"
-        for slot in "AB":
+        for slot in ("A" if single else "AB"):
             closure, bindings = native_build_inputs(fields, slot)
             record(f"handoff-{slot}.closure", closure)
             build.capture(["env", *(f"{k}={v}" for k, v in bindings.items()), "cargo", *args])
@@ -1348,14 +1380,16 @@ def prepare_native_candidates(destination, *, purpose=None, scope=None, allocati
             descriptor = describe_native(build, artifacts, slot)
             record(f"handoff-{slot}.json", compact_json(descriptor["build_handoff"]) + b"\n")
             print(slot, descriptor["build_handoff"], descriptor["runtime_generation_fingerprint"], flush=True)
+        names = set(ARTIFACTS) - ({"OnlyAlpha-B"} if single else set())
         receipt = {"source_sha256": source, "builder_image": linux_builder().image, "cargo_lock_sha256": fields["cargo_lock"],
-                   "artifacts": {name: target_digest(artifacts / name) for name in ARTIFACTS}}
+                   "artifacts": {name: target_digest(artifacts / name) for name in sorted(names)}}
         program.verify()
         build.verify()
-        if (receipt["artifacts"]["OnlyAlpha-A"] == receipt["artifacts"]["OnlyAlpha-B"]
+        if ((not single and receipt["artifacts"]["OnlyAlpha-A"] == receipt["artifacts"]["OnlyAlpha-B"])
                 or not verify_native_build_evidence(build, artifacts, linux_builder().image, source, fields["cargo_lock"],
-                                                    receipt, purpose, expected_scope=scope, allocation=allocation)):
-            raise ValueError("两个原生候选未通过独立读回")
+                                                    receipt, purpose, expected_scope=scope, allocation=allocation,
+                                                    development_store=development_store)):
+            raise ValueError("原生候选未通过独立读回")
         record("build-evidence.json", compact_json(receipt) + b"\n")
         print("候选已生成，尚未交付测试空间", artifacts, flush=True)
 
@@ -1891,7 +1925,8 @@ def expected_receipts(name):
 
 def check_takeover_receipts():
     if (SINGLE_CASE_RECEIPTS.keys() & SCENARIOS.keys()
-            or (SINGLE_CASE_RECEIPTS.keys() | SCENARIOS.keys()) != TAKEOVER_CASES
+            or CAPABILITIES in TAKEOVER_ISSUE_CASES
+            or (SINGLE_CASE_RECEIPTS.keys() | SCENARIOS.keys()) != TAKEOVER_CASES | {CAPABILITIES}
             or not all(SCENARIOS.values()) or len(DIAGNOSTICS) != sum(map(len, SCENARIOS.values()))
             or DIAGNOSTICS.keys() & TAKEOVER_CASES):
         raise ValueError("接管用例或原场景重名、缺失或分类不符")
@@ -2026,7 +2061,7 @@ def probe_step(flow, index, stage, verified):
     return index + 1
 
 
-WINDOW_TRACE = "44e46f8a83e3dd567448fbc7e0194c0664903983bebf9847de728714f61d4c64"
+WINDOW_TRACE = "c5dfa6d8feab9927f4caa04d4cec8db193afa8ea8e3812942eaeccef25eed305"
 COMPLETION_FIELDS = {
     "SPOT_COMPLETION_CONTROL": (
         "run attempt child worker generation number fence exit_code signal reaped child_lifetime "
@@ -2566,7 +2601,7 @@ def verify_source_start(elapsed_ns):
 
 def verify_source_executions(before, after, facts):
     """每一条经济轨迹都与独立整日答案比较，按原命令核对实际新增历史。"""
-    trace = "7ad8eede5aa73fcd7b14064558a3be8f10ed335e85ad9fe9eba053ccc5434478"
+    trace = "6a36fd3e81e9a308c126d9d19cc4736c1138c983b0a505e934648d44fbe6a565"
     digest = r"[0-9a-f]{64}"
     seen = set()
     added = set()
@@ -2638,7 +2673,7 @@ BACKEND_TESTS = ("cli", "preflight", "storage")
 def storage_inventory():
     from issue.selection import MEMORY_STOP
     return (REQUIRED_STORAGE_ADMISSION_CASES | TARGET_WORKER_CASES | TAKEOVER_DISCOVERY
-            | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, HTTP_PUBLICATION, MEMORY_STOP, ROLE_INPUTS, ISSUER_SNAPSHOTS,
+            | {OBSERVER, CHECK_EXTENSION, SOURCE_EXECUTION, HTTP_PUBLICATION, MINUTE_MEAN, MEMORY_STOP, ROLE_INPUTS, ISSUER_SNAPSHOTS,
                COMMIT_RELAY, PUBLICATION_OBSERVATION}
             | {f"claim_schedule::{name}" for name in CLAIM_SCHEDULE})
 
@@ -2700,7 +2735,7 @@ def backend_output(directory=None):
         os.close(fd)
 
 
-def backend_artifacts(records, name, root, directory):
+def backend_artifacts(records, name, root, directory, *, profile="debug"):
     """从本次锁定构建中绑定测试程序及其同包的实际 Backend，不接受仅按文件名查找。"""
     kind = name if name in BACKEND_UNITS else "test"
     target, source = BACKEND_UNITS.get(name, (name, f"tests/support/{name}/main.rs"))
@@ -2712,7 +2747,7 @@ def backend_artifacts(records, name, root, directory):
     if (record["target"].get("name") != target or not record.get("package_id")
             or record.get("manifest_path") != str(root / "Cargo.toml")
             or record["target"].get("src_path") != str(root / source)
-            or path.parent != directory / "debug/deps" or str(path) != record["executable"]
+            or path.parent != directory / profile / "deps" or str(path) != record["executable"]
             or not re.fullmatch(rf"{re.escape(target)}-[a-f0-9]+", path.name)):
         raise ValueError("测试工件与当前源码或目标不符")
     binary = None
@@ -2723,7 +2758,7 @@ def backend_artifacts(records, name, root, directory):
                 or binaries[0]["profile"].get("test") is not False
                 or binaries[0].get("manifest_path") != str(root / "Cargo.toml")
                 or binaries[0]["target"].get("src_path") != str(root / "src/main.rs")
-                or binaries[0]["executable"] != str(directory / "debug/OnlyAlpha")):
+                or binaries[0]["executable"] != str(directory / profile / "OnlyAlpha")):
             raise ValueError("实际 Backend 工件不唯一或与当前构建不符")
         binary = Path(binaries[0]["executable"])
     return path, record["fresh"], binary
@@ -2827,7 +2862,7 @@ def terminal_component():
         raise ValueError("末帧专项需要规范的只读 spot-probe.wasm")
     parent = tool_identity(path.parent.lstat())
     before = path.lstat()
-    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_281_310
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size != 2_276_067
             or (before.st_mode | path.parent.stat().st_mode) & 0o222):
         raise ValueError("末帧专项组件或目录不符合只读要求")
     digest = target_digest(path, LINUX_INPUT_DIGESTS[PROBE])
@@ -3501,6 +3536,8 @@ def diagnostic_scope(area, selected):
     if area == "storage-admission":
         return "admission"
     if area == "storage-takeover":
+        if selected == {CAPABILITIES}:
+            return "spot"
         if selected & FAULT_SCOPES.keys():
             if len(selected) == 1:
                 return FAULT_SCOPES[next(iter(selected))]
@@ -3948,8 +3985,8 @@ def source_arguments(context, generation, variant, args):
 def market_rule_inputs(directory):
     """只按已认证的两件 WASM 与同一份官方快照取原件，无需读取任何登录或签发配置。"""
     inputs = {}
-    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_194_451),
-                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_281_310),
+    for digest, ext, size in ((SPOT_HISTORY_SHA256, "wasm", 1_187_599),
+                              (LINUX_INPUT_DIGESTS[PROBE], "wasm", 2_276_067),
                               (SPOT_SNAPSHOT_SHA256, "json", 5_428)):
         name = f"{digest}.{ext}"
         data = role_record(directory / name, size)

@@ -40,11 +40,11 @@ pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest, equity_return};
 ```
 
-[恢复入口](src/recovery.rs) 使用接收方的独立配置和预期摘要。有限现金路径对外仍按检查点 2 输出完整有序的命令。`restore` 和 `restore_record` 分别从原文字节和规范记录重放，`restore_record_with_funding` 需要原 Position 与冻结来源证明。`restore_exact_extension` 和 `restore_record_extension` 还要求原命令前缀逐项相同且严格增长，每条新增命令须产生一条新回执。完整状态与摘要核对通过后才替换当前账本。
+[恢复入口](src/recovery.rs) 使用接收方的独立配置和预期摘要。有限现金与冻结分钟回放路径对外仍按检查点 2 输出完整有序的命令。`restore` 和 `restore_record` 分别从原文字节和规范记录重放，`restore_record_with_funding` 需要原 Position 与冻结来源证明。`restore_exact_extension` 和 `restore_record_extension` 还要求原命令前缀逐项相同且严格增长，每条新增命令须产生一条新回执。完整状态与摘要核对通过后才替换当前账本。
 
 ## 状态与生命周期
 
-有限现金模式先对本次变化及所有未决预留执行守恒检查，再归档已确证、剩余为零且无待撤或未知状态的终态。重交与冲突判定仍可按原身份查回完整记录。分录、费用和权益时间线按写入顺序共享整页，分叉后各自追加。页边界不进入检查点，也不影响通用模式的容量限制。
+[`Manager::new_minute_replay`](src/manager.rs) 仅接收配置 2 或 3 的单簇 BACKTEST，必须绑定持仓配置摘要。冷恢复由接收方选择原账本模式并逐条重放。有限现金和冻结分钟回放先对本次变化及所有未决预留执行守恒检查，再归档已确证、剩余为零且无待撤或未知状态的终态。重交与冲突判定仍可按原身份查回完整记录。分录、费用和权益时间线按写入顺序共享整页，分叉后各自追加。页边界不进入检查点，也不影响通用模式的容量限制。
 
 账本由内存状态和经过校验的恢复记录构成；Execution / Runtime 协调持久化和账户、持仓的关联提交。策略归属与执行身份必须保留，不能以汇总值代替原始引用。
 

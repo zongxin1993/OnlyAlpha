@@ -70,13 +70,18 @@ impl PostgresSettings {
         let required = required_setting(lookup);
         let reader_dsn = required("ONLYALPHA_POSTGRES_READER_DSN")?;
         let database = required("ONLYALPHA_POSTGRES_DATABASE")?;
-        if !postgres_database(&database) {
+        if !postgres_database(&database)
+            || !crate::runtime_generation::diagnostic::database_allowed(&database)
+        {
             return Err(PreflightError::InvalidSetting(
                 "ONLYALPHA_POSTGRES_DATABASE",
             ));
         }
         let semantic_store = required("ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID")?;
-        if !uuid4(&semantic_store) {
+        if !uuid4(&semantic_store)
+            || crate::runtime_generation::diagnostic::DEVELOPMENT_STORE
+                .is_some_and(|id| id != semantic_store)
+        {
             return Err(PreflightError::InvalidSetting(
                 "ONLYALPHA_POSTGRES_SEMANTIC_STORE_ID",
             ));
@@ -181,6 +186,7 @@ impl ClickHouseSettings {
         let url = clickhouse_url(&required("ONLYALPHA_CLICKHOUSE_URL")?)?;
         let database = required("ONLYALPHA_CLICKHOUSE_DATABASE")?;
         if !identifier(&database)
+            || !crate::runtime_generation::diagnostic::database_allowed(&database)
             || ["default", "system", "information_schema"]
                 .iter()
                 .any(|name| database.eq_ignore_ascii_case(name))

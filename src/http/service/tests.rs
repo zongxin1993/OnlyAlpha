@@ -102,10 +102,45 @@ fn strict_grants_and_exact_protocol_values() {
         schemas["Statistics"]["properties"]["final_equity"]["type"],
         "string"
     );
+    let choices = schemas["RecordedSource"]["oneOf"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    for single in [true, false] {
+        let choice = choices
+            .iter()
+            .find(|item| item["properties"].get("integration_id").is_some() == single)
+            .unwrap();
+        let required = choice["required"].as_array().unwrap();
+        for field in [
+            "integration_id",
+            "integration_revision_fingerprint",
+            "market_data_revision_fingerprint",
+            "parts",
+        ] {
+            let expected = single != (field == "parts");
+            assert_eq!(choice["properties"].get(field).is_some(), expected);
+            assert_eq!(required.iter().any(|v| v == field), expected);
+        }
+        if !single {
+            assert_eq!(choice["properties"]["parts"]["minItems"], 2);
+        }
+        assert_eq!(choice["additionalProperties"], false);
+    }
     assert_eq!(schemas["Confirmation"]["additionalProperties"], false);
+    assert_eq!(
+        schemas["Certificate"]["properties"]["expression_sha256"]["type"],
+        "string"
+    );
+    assert!(
+        schemas["Certificate"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "expression_sha256")
+    );
     for (name, field, ty) in [
         ("Confirmation", "profile", "string"),
         ("Manual", "profile", "string"),
+        ("Manual", "initial_cash", "string"),
         ("Statistics", "profile", "string"),
         ("Statistics", "closed_cycles", "string"),
         ("Statistics", "peak_margin", "string"),

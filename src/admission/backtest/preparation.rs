@@ -234,7 +234,13 @@ pub(super) fn check_selection(input: &Value, source: &Value) -> Result<()> {
     if *source != expected {
         return Err(Error::Invalid);
     }
-    sample_window(source).map(|_| ())
+    let (start, end) = sample_window(source)?;
+    if input["schema_version"] != 4
+        && (source["kind"] != "RECORDED_REVISION" || end - start > 1440 * MINUTE_NS)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 pub(super) const MINUTE_NS: i64 = 60_000_000_000;
@@ -244,14 +250,19 @@ pub(super) fn sample_window(source: &Value) -> Result<(i64, i64)> {
     let end = source["end_ns"].as_i64().ok_or(Error::Invalid)?;
     let semantic = onlyalpha_domain::market::OnlyBarSemantic::fixed_duration(1.into(), None)
         .map_err(|_| Error::Invalid)?;
-    pin(&source["market_data_revision_fingerprint"])?;
-    if source["kind"] != "RECORDED_REVISION"
-        || (source["instrument_id"] != "BTCUSDT.BINANCE"
-            && source["instrument_id"] != crate::integration::USDM_INSTRUMENT)
+    if source["kind"] == "RECORDED_RANGE" {
+        crate::market_source::recorded_parts(source)?;
+    } else if source["kind"] == "RECORDED_REVISION" {
+        pin(&source["market_data_revision_fingerprint"])?;
+    } else {
+        return Err(Error::Invalid);
+    }
+    if (!crate::market_source::spot_pair(text(&source["instrument_id"])?)
+        && source["instrument_id"] != crate::integration::USDM_INSTRUMENT)
         || source["bar_semantic"] != semantic.to_record()
         || start.rem_euclid(MINUTE_NS) != 0
         || end.rem_euclid(MINUTE_NS) != 0
-        || !matches!(end.checked_sub(start),Some(n) if n>0 && n<=1440*MINUTE_NS)
+        || !matches!(end.checked_sub(start),Some(n) if n>0)
     {
         return Err(Error::Invalid);
     }
@@ -262,6 +273,7 @@ pub(super) struct Material {
     pub input: Value,
     pub objects: [Vec<u8>; 4],
     pub evidence: Value,
+    _history: Option<crate::memory::MemoryReservation>,
 }
 
 /// A V2 selection acquires a recorded axis, but its original request still
@@ -309,6 +321,18 @@ impl Material {
         subject: &AuthenticatedSubject,
         row: &OriginalPreparation,
     ) -> Result<Self> {
+        let mut memory = crate::worker::history_memory()?;
+        let mut material = Self::reopen_reserved(service, subject, row, &mut memory).await?;
+        material._history = Some(memory);
+        Ok(material)
+    }
+
+    pub(super) async fn reopen_reserved(
+        service: &AdmissionService,
+        subject: &AuthenticatedSubject,
+        row: &OriginalPreparation,
+        memory: &mut crate::memory::MemoryReservation,
+    ) -> Result<Self> {
         let input = &row.accepted["input"];
         let source = &row.outputs["source"];
         check_selection(input, source)?;
@@ -322,7 +346,13 @@ impl Material {
                 Ok::<_, Error>((strategy, selected))
             })
             .await?;
-        let recorded = selection.read().await?;
+        let recorded = selection
+            .read_for_market(
+                memory,
+                (input["market"] == "BINANCE_SPOT").then_some(service.settings.semantic_store()),
+                input["schema_version"] == 4,
+            )
+            .await?;
         let runtime =
             RuntimeGenerations::open(&semantic_root()?, service.settings.semantic_store())?;
         let fingerprint = pin(&input["release_manifest_fingerprint"])?;
@@ -358,35 +388,75 @@ impl Material {
             .await?;
         let start = source["start_ns"].as_i64().ok_or(Error::Invalid)?;
         let end = source["end_ns"].as_i64().ok_or(Error::Invalid)?;
+        let dynamic = if input["schema_version"] == 4 {
+            Some(
+                crate::worker::minute::calculation::run_model(
+                    text(&input["profile"])?,
+                    &recorded.simulation,
+                    &strategy.definition(),
+                    input.get("initial_cash"),
+                    start,
+                    end,
+                )
+                .map_err(|_| Error::Invalid)?,
+            )
+        } else {
+            None
+        };
         let (checked, validation) = runtime.validate_backtest_bars(
             fingerprint,
             text(&source["instrument_id"])?,
             1,
-            start,
-            end,
+            start..end,
             &recorded.bars,
+            dynamic.as_ref(),
         )?;
         ensure(checked == release && recorded.fact_ids.len() == recorded.bars.len())?;
-        let bars = recorded
-            .bars
-            .iter()
-            .map(OnlyDomainModel::to_record)
-            .collect::<Vec<_>>();
+        use onlyalpha_domain::execution_history::record_digest;
+        let count = recorded.bars.len();
+        use crate::market_source::RecordedInput;
+        let (bars, bars_fingerprint) = match recorded.bars {
+            RecordedInput::Minute { pages, .. } => {
+                (pages, pin(&validation["bars_sha256"])?.to_owned())
+            }
+            RecordedInput::Flat(raw) => {
+                let bars = Value::Array(raw.into_iter().map(|bar| bar.to_record()).collect());
+                let fingerprint = record_digest(&bars);
+                (bars, fingerprint)
+            }
+        };
         let mut dataset = json!({"contract":"ONLYALPHA_MANUAL_DATASET_V1","schema_version":1,
             "selection":source,"acquisition_id":recorded.evidence["acquisition_id"],
-            "catalog_fingerprint":digest(&recorded.evidence)?,"axis_fingerprint":digest(&json!(recorded.fact_ids))?,
-            "bar_count":bars.len(),"bars_fingerprint":digest(&json!(bars))?});
+            "catalog_fingerprint":record_digest(&recorded.evidence),"axis_fingerprint":record_digest(&Value::Array(recorded.fact_ids.into_iter().map(Value::String).collect())),
+            "bar_count":count,"bars_fingerprint":bars_fingerprint});
+        if let Some(parts) = recorded.evidence["parts"].as_array() {
+            dataset
+                .as_object_mut()
+                .ok_or(Error::Corrupt)?
+                .remove("acquisition_id");
+            dataset["acquisition_ids"] = json!(
+                parts
+                    .iter()
+                    .map(|p| p["acquisition_id"].clone())
+                    .collect::<Vec<_>>()
+            );
+        }
         let references = if input["market"] == "BINANCE_USDM" {
-            let data = crate::market_source::references::load(
+            let data = crate::market_source::references::load_range(
                 subject,
                 &service.settings,
                 &service.writer,
                 source,
-                None,
+                memory,
             )
             .await?;
             dataset["reference_seals"] = data.seals;
-            json!(data.series)
+            Value::Object(
+                data.series
+                    .into_iter()
+                    .map(|(key, rows)| (key.to_owned(), Value::Array(rows)))
+                    .collect(),
+            )
         } else {
             json!({})
         };
@@ -394,23 +464,31 @@ impl Material {
             dataset["contract"] = json!("ONLYALPHA_MANUAL_MINUTE_DATASET_V1");
             dataset["market"] = input["market"].clone();
             dataset["profile"] = input["profile"].clone();
+            dataset["source_rules"] = recorded.simulation;
         }
         let replay = Source::new(
             &digest(source)?,
             pin(&dataset["bars_fingerprint"])?,
             &digest(&dataset)?,
-            pin(&source["market_data_revision_fingerprint"])?,
+            &crate::market_source::replay_revision(source)?,
             0,
-            bars.len() as u64,
+            count as u64,
         )
         .map_err(|_| Error::Corrupt)?;
         let mut request = json!({"release":release,"runtime_work_id":row.accepted["runtime_work_id"],
             "generation":input["expected_active_generation"],"strategy_revision":input["origin"]["strategy_revision_fingerprint"],
             "definition":strategy.definition(),"factors":strategy.factors(),"source":replay.record(),
-            "start_ns":start,"end_ns":end,"bars":bars,"validation":validation});
+            "start_ns":start,"end_ns":end,"validation":validation});
+        request["bars"] = bars;
         if input["schema_version"] == 4 {
-            request["minute"] = json!({"dataset":dataset,"references":references,
-                "data_version":recorded.evidence["catalog"]["revision"]["scope"]["data_version"]});
+            let data_version = if source["kind"] == "RECORDED_RANGE" {
+                json!(crate::market_source::replay_revision(source)?)
+            } else {
+                recorded.evidence["catalog"]["revision"]["scope"]["data_version"].clone()
+            };
+            request["minute"] = json!({"dataset":dataset,
+                "data_version":data_version,"model":dynamic});
+            request["minute"]["references"] = references;
         }
         let image = pin(&callback["executable_sha256"])?.to_owned();
         let (request, objects) = tokio::task::spawn_blocking(move || {
@@ -420,11 +498,12 @@ impl Material {
         .await
         .map_err(|_| Error::Unavailable)??;
         let evidence = json!({"contract":"ONLYALPHA_MANUAL_INPUT_V1","schema_version":1,"dataset":dataset,
-            "input_fingerprint":digest(&request)?,"strategy":strategy_evidence,"release_manifest_fingerprint":fingerprint,
+            "input_fingerprint":record_digest(&request),"strategy":strategy_evidence,"release_manifest_fingerprint":fingerprint,
             "rule_validation":validation,"execution_binding_fingerprint":digest(&request["binding"])?,
             "simulation_fingerprint":release["simulation_sha256"],"market_fingerprint":release["execution_market_sha256"]});
         Ok(Self {
             input: request,
+            _history: None,
             objects,
             evidence,
         })

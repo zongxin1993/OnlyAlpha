@@ -21,6 +21,8 @@
 test-data/crypto-backtest/replay/** -text
 test-data/crypto-backtest/binance-2026-12-01/** -text
 test-data/crypto-backtest/binance-2026-12-01/**/*.headers binary
+test-data/crypto-backtest/binance-2026-12-02/** -text
+test-data/crypto-backtest/binance-2026-12-02/**/*.headers binary
 test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json -text
 test-data/crypto-backtest/usdm-official-funding-controlled-v1.json -text
 test-data/crypto-backtest/usdm-instrument-v1.json -text

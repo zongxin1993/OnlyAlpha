@@ -133,7 +133,7 @@ async fn storage_factor_build_rejects_wrong_scope_and_uncertified_formula() {
     let other = publish_test_factor(
         &owner,
         &uncertified,
-        &source(&uncertified, "Mean($close, 5)"),
+        &source(&uncertified, "Sub(Mean($close, 5), $close)"),
     )
     .await;
     let builder = FactorBuildService::from_env().unwrap();

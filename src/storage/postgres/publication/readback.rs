@@ -31,6 +31,7 @@ pub(super) struct Captured {
 
 impl Captured {
     /// 验算只使用快照内的原件，不再访问数据库，也不占用控制会话或异步执行线程。
+    #[cfg(test)]
     pub(super) async fn verify(self) -> Result<Published> {
         Ok(self.verify_retaining(()).await?.0)
     }
@@ -268,7 +269,11 @@ impl<'a> Scope<'a> {
         }
     }
 
-    async fn header(&self, tx: &Transaction<'_>) -> Result<Header> {
+    async fn header(
+        &self,
+        tx: &Transaction<'_>,
+        reader: Option<&mut MemoryReservation>,
+    ) -> Result<Header> {
         let (table, job) = attempt::tables(self.kind);
         let fields = match self.kind {
             RunCommandKind::Research =>
@@ -329,15 +334,33 @@ impl<'a> Scope<'a> {
         };
         let count = tx
             .query_one(
-                "SELECT count(*),COALESCE(sum(octet_length(content)),0)::bigint
-            FROM public.job_result_member WHERE job_kind=$1 AND run_id=$2::text::uuid",
+                "SELECT COALESCE(sum(headers),0)::bigint,COALESCE(max(physical),0)::bigint,
+                    COALESCE(bool_and(consistent),true),COALESCE(sum(bytes),0)::bigint,
+                    COALESCE(max(bytes),0)::bigint
+                 FROM (
+                     SELECT count(*) FILTER (WHERE block_index=0) AS headers,
+                            max(octet_length(content)) AS physical,
+                            count(*)=COALESCE(sum(1::bigint+block_count) FILTER(WHERE block_index=0),0) AS consistent,
+                            sum(octet_length(content)) AS bytes
+                     FROM public.job_result_member WHERE job_kind=$1 AND run_id=$2::text::uuid
+                     GROUP BY member_key
+                 ) AS sizes",
                 &[&job, &self.run.as_str()],
             )
             .await?;
         let n: i64 = count.try_get(0)?;
-        let bytes: i64 = count.try_get(1)?;
-        if n > 1024 || bytes > MAX_BODY as i64 {
+        let size = |index: usize| {
+            usize::try_from(count.try_get::<_, i64>(index)?).map_err(|_| Error::Integrity)
+        };
+        let largest = size(1)?;
+        valid(count.try_get(2)?)?;
+        if n > 1024 || largest > publication::ROW_BYTES {
             return Err(Error::BudgetExceeded);
+        }
+        // 发布者已持有候选及物理传输额度，仅逐块比对。独立读者才会重建全文。
+        if let Some(held) = reader {
+            publication::charge_report(held, size(3)?, largest, size(4)?)
+                .map_err(|_| Error::BudgetExceeded)?;
         }
         check_closure(
             row.try_get::<_, &str>("state")? == "COMPLETED",
@@ -433,22 +456,21 @@ impl<'a> Scope<'a> {
                                 && spec.get("market").is_none()
                                 && auth.get("profile").is_none()
                         } else {
-                            matches!(
-                                (
-                                    spec["profile"].as_str(),
-                                    spec["market"].as_str(),
-                                    spec["source"]["instrument_id"].as_str()
-                                ),
-                                (
-                                    Some("BTC_SPOT_MINUTE_BACKTEST_V1"),
-                                    Some("BINANCE_SPOT"),
-                                    Some("BTCUSDT.BINANCE")
-                                ) | (
-                                    Some("BTC_USDM_MINUTE_BACKTEST_V1"),
-                                    Some("BINANCE_USDM"),
-                                    Some("BTCUSDT-PERP.BINANCE")
-                                )
-                            ) && binding["profile"] == spec["profile"]
+                            (matches!((spec["profile"].as_str(),spec["market"].as_str(),spec["source"]["instrument_id"].as_str()),
+                                (Some("BTC_SPOT_MINUTE_BACKTEST_V1"),Some("BINANCE_SPOT"),Some(id)) if crate::market_source::spot_pair(id))
+                                || matches!(
+                                    (
+                                        spec["profile"].as_str(),
+                                        spec["market"].as_str(),
+                                        spec["source"]["instrument_id"].as_str()
+                                    ),
+                                    (
+                                        Some("BTC_USDM_MINUTE_BACKTEST_V1"),
+                                        Some("BINANCE_USDM"),
+                                        Some("BTCUSDT-PERP.BINANCE")
+                                    )
+                                ))
+                                && binding["profile"] == spec["profile"]
                                 && binding["market"] == spec["market"]
                                 && auth["profile"] == spec["profile"]
                                 && auth["market"] == spec["market"]
@@ -480,7 +502,7 @@ impl<'a> Scope<'a> {
             Some(json!({
                 "specification_fingerprint":spec_id,
                 "strategy_revision_fingerprint":spec["strategy_revision"],
-                "market_data_revision_fingerprint":source["market_data_revision_fingerprint"],
+                "market_data_revision_fingerprint":crate::market_source::replay_revision(source).map_err(|_|Error::Integrity)?,
                 "release_manifest_fingerprint":spec["release_manifest_fingerprint"],
                 "instrument_id":source["instrument_id"],
                 "start_ns":source["start_ns"].as_i64().ok_or(Error::Integrity)?.to_string(),
@@ -492,12 +514,12 @@ impl<'a> Scope<'a> {
         Ok((binding, ids, sample))
     }
 
-    // query_opt 在返回单行前读到流尾并检查末尾错误，每次只传送一个成员。
-    async fn member(&self, tx: &Transaction<'_>, key: &str) -> Result<Row> {
+    // 同一快照按主键读取，单次只接收一条有界原件。
+    async fn member(&self, tx: &Transaction<'_>, key: &str, index: i32) -> Result<Row> {
         tx.query_opt(
-            "SELECT descriptor,content,content_fingerprint FROM public.job_result_member
-            WHERE job_kind=$1 AND run_id=$2::text::uuid AND member_key=$3",
-            &[&attempt::tables(self.kind).1, &self.run.as_str(), &key],
+            "SELECT descriptor,content,content_fingerprint,block_count FROM public.job_result_member
+            WHERE job_kind=$1 AND run_id=$2::text::uuid AND member_key=$3 AND block_index=$4",
+            &[&attempt::tables(self.kind).1, &self.run.as_str(), &key,&index],
         )
         .await?
         .ok_or(Error::Integrity)
@@ -508,25 +530,40 @@ impl<'a> Scope<'a> {
         tx: &Transaction<'_>,
         prepared: &Prepared,
     ) -> Result<()> {
-        let head = self.header(tx).await?;
+        let head = self.header(tx, None).await?;
         head.verify_replay(self.run, prepared)?;
-        for (member, digest) in prepared.members.iter().zip(&prepared.inventory.digests) {
-            let row = self.member(tx, &member.key).await?;
-            verify_copy(
-                member,
-                digest,
-                (
+        for ((member, digest), layout) in prepared
+            .members
+            .iter()
+            .zip(&prepared.inventory.digests)
+            .zip(&prepared.inventory.layouts)
+        {
+            let header = (0i32, layout.header(&member.content), digest.as_str());
+            for (index, body, pin) in std::iter::once(header).chain(layout.blocks(&member.content))
+            {
+                let row = self.member(tx, &member.key, index).await?;
+                valid(row.try_get::<_, i32>("block_count")? == layout.count())?;
+                let stored = (
                     row.try_get("descriptor")?,
                     row.try_get("content")?,
                     row.try_get("content_fingerprint")?,
-                ),
-            )?;
+                );
+                if layout.count() == 0 {
+                    verify_copy(member, digest, stored)?;
+                } else if stored != (member.descriptor.as_str(), body, pin) {
+                    return Err(Error::Conflict);
+                }
+            }
         }
         Ok(())
     }
 
-    pub(super) async fn capture(&self, tx: &Transaction<'_>) -> Result<Captured> {
-        let head = self.header(tx).await?;
+    pub(super) async fn capture(
+        &self,
+        tx: &Transaction<'_>,
+        held: &mut MemoryReservation,
+    ) -> Result<Captured> {
+        let head = self.header(tx, Some(held)).await?;
         let plan = head.binding["result_plan"]["members"]
             .as_array()
             .ok_or(Error::Integrity)?;
@@ -536,13 +573,39 @@ impl<'a> Scope<'a> {
         for descriptor in plan {
             let key = descriptor["key"].as_str().ok_or(Error::Integrity)?;
             valid(members.iter().all(|member: &Member| member.key != key))?;
-            let row = self.member(tx, key).await?;
+            let row = self.member(tx, key, 0).await?;
+            let count: i32 = row.try_get("block_count")?;
+            let descriptor: String = row.try_get("descriptor")?;
+            let stored: &str = row.try_get("content")?;
+            let digest: String = row.try_get("content_fingerprint")?;
+            let content = if count == 0 {
+                stored.to_owned()
+            } else {
+                valid(
+                    self.kind == RunCommandKind::Backtest
+                        && sha256_hex(stored.as_bytes()) == digest,
+                )?;
+                let mut reader = blocks::Reader::new(stored, count)?;
+                for i in 1..=count {
+                    let part = self.member(tx, key, i).await?;
+                    valid(
+                        part.try_get::<_, i32>("block_count")? == count
+                            && part.try_get::<_, &str>("descriptor")? == descriptor,
+                    )?;
+                    reader.push(
+                        i,
+                        part.try_get("content")?,
+                        part.try_get("content_fingerprint")?,
+                    )?;
+                }
+                reader.finish()?
+            };
             members.push(Member {
                 key: key.to_owned(),
-                descriptor: row.try_get("descriptor")?,
-                content: row.try_get("content")?,
+                descriptor,
+                content,
             });
-            digests.push(row.try_get::<_, String>("content_fingerprint")?);
+            digests.push(digest);
         }
         Ok(Captured {
             run: self.run.clone(),
@@ -687,7 +750,8 @@ mod tests {
         let check = |binding: Value, prepared: &mut Prepared| {
             let id = canonical(&binding).unwrap().1;
             let member = &mut prepared.members[1];
-            let mut cause = parse_record(member.content.as_bytes(), MAX_BODY).unwrap();
+            let mut cause =
+                parse_record(member.content.as_bytes(), publication::ROW_BYTES).unwrap();
             cause["binding"] = json!(id);
             member.content = canonical(&cause).unwrap().0;
             prepared.binding_fingerprint = id;

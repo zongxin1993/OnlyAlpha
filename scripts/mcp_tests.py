@@ -10,8 +10,8 @@ from mcp import run
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--linux", action="store_true", help="在独立配对上联合验证 HTTP、MCP、CLI 和原发布")
-    return run(linux=parser.parse_args().linux)
+    parser.parse_args()
+    return run()
 
 
 if __name__ == "__main__":

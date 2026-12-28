@@ -45,10 +45,7 @@ pub(crate) fn err(s: &str) -> Error {
     Error(s.into())
 }
 pub fn digest(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
+    onlyalpha_domain::execution_history::digest_hex(&Sha256::digest(b))
 }
 pub(crate) fn hash(v: &Value) -> String {
     digest(&onlyalpha_json::compact_bytes(v))
@@ -354,9 +351,13 @@ impl State {
         if self.margin.len() > 512
             || self.reservations.len() > 512
             || self.receivables.len() > 1024
-            || self.semantic.len() > 8192
+            || (!self.journal.is_segmented() && self.semantic.len() > 8192)
         {
             return Err(err("ACCOUNT_RESOURCE_BOUND"));
+        }
+        // 分段回放保留全部已确认语义，未决资金、保证金与应收项仍按上面的活动状态核对。
+        if self.journal.is_segmented() {
+            return Ok(());
         }
         let mut families = BTreeMap::<&str, usize>::new();
         for ([family, _], _) in self.semantic.iter() {
@@ -369,27 +370,15 @@ impl State {
         Ok(())
     }
     pub fn snapshot(&self, p: u8) -> Value {
-        let reserved = self.reserved();
         let reserved_margin = self.margin_total("reserved");
         let occupied_margin = self.margin_total("occupied");
         let unsettled = self.unsettled();
-        let available = self.available_after_holds(&reserved, &reserved_margin, &occupied_margin);
-        let withdrawable = &available - &unsettled;
-        let available = formatted(&available, p);
-        json!({
+        let mut snapshot = json!({
             "reserved_margin": formatted(&reserved_margin, p),
             "occupied_margin": formatted(&occupied_margin, p),
             "released_margin": formatted(&self.margin_total("released"), p),
             "maintenance_required": formatted(&self.margin_total("maintenance"), p),
-            "available_margin": available,
-            "cash": formatted(&self.cash, p),
-            "reserved": formatted(&reserved, p),
             "unsettled": formatted(&unsettled, p),
-            "trade_available": available,
-            "withdrawable": formatted(&withdrawable, p),
-            "market_value": formatted(&self.market_value, p),
-            "equity": formatted(&(&self.cash + &self.market_value), p),
-            "realized_pnl": analytical_record(&self.realized, p),
             "realized_rounding_adjustment": analytical_record(&self.realized_rounding_adjustment, p),
             "unrealized_pnl": analytical_record(&self.unrealized, p),
             "fees": formatted(&self.fees, p),
@@ -401,7 +390,26 @@ impl State {
             "status": if self.flags.is_empty() { "ACTIVE" } else { "RECONCILING" },
             "flags": self.flags,
             "time": self.now.as_ref().map(|t| t.to_string().parse::<onlyalpha_json::Number>().expect("validated integer")),
-        })
+        });
+        // 现货使用逐资产余额和冻结额。通用现金与盈亏字段在此只投影一次。
+        if let Some(spot) = &self.spot {
+            spot.project(&mut snapshot);
+        } else {
+            let reserved = self.reserved();
+            let available =
+                self.available_after_holds(&reserved, &reserved_margin, &occupied_margin);
+            let withdrawable = &available - &unsettled;
+            let available = formatted(&available, p);
+            snapshot["available_margin"] = Value::String(available.clone());
+            snapshot["cash"] = Value::String(formatted(&self.cash, p));
+            snapshot["reserved"] = Value::String(formatted(&reserved, p));
+            snapshot["trade_available"] = Value::String(available);
+            snapshot["withdrawable"] = Value::String(formatted(&withdrawable, p));
+            snapshot["market_value"] = Value::String(formatted(&self.market_value, p));
+            snapshot["equity"] = Value::String(formatted(&(&self.cash + &self.market_value), p));
+            snapshot["realized_pnl"] = Value::String(analytical_record(&self.realized, p));
+        }
+        snapshot
     }
 }
 pub(crate) fn validate_config(v: &Value) -> Result<u8, Error> {

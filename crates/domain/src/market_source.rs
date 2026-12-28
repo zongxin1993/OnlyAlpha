@@ -106,6 +106,21 @@ impl OnlyMarketSourceCut {
         }
         Self::from_verified_record(record, expected)
     }
+    /// 复核已经由回测宿主按页接收的完整来源。保持原全量规范摘要、全局事实身份与顺序，
+    /// 每页独立校验字节预算。原始报文和插件的单件读者仍用 read 或 read_record。
+    pub fn read_replay_record(record: &Value, expected: &str) -> Result<Self, OnlyDomainError> {
+        let invalid_encoding = || invalid("market source cut encoding");
+        let invalid_size = || invalid("market source cut digest or size");
+        let rows = record.as_array().ok_or_else(invalid_encoding)?;
+        onlyalpha_json::validate_record(record).map_err(|_| invalid_encoding())?;
+        for page in rows.chunks(1440) {
+            onlyalpha_json::measure(&page, MAX_CUT_BYTES).map_err(|_| invalid_size())?;
+        }
+        if crate::execution_history::record_digest(record) != expected {
+            return Err(invalid_size());
+        }
+        Self::from_verified_record(record, expected)
+    }
     fn from_verified_record(record: &Value, expected: &str) -> Result<Self, OnlyDomainError> {
         let rows = record
             .as_array()

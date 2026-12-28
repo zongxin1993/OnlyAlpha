@@ -177,6 +177,23 @@ fn observe_spot_case(
     let configuration = RunConfiguration::from_record(config.clone()).unwrap();
     let input_pin = MemoryBacktestVenue::input_fingerprint(panel, &inputs, terminal_at);
     let artifact = "d".repeat(64);
+    if equity_sample {
+        let mut minute = config.clone();
+        minute["minute_input_pin"] = json!(input_pin);
+        let bound = RunConfiguration::from_record(minute).unwrap();
+        let mismatch = RunBinding::for_callback(
+            &bound,
+            &artifact,
+            &"e".repeat(64),
+            &artifact,
+            &artifact,
+            &artifact,
+        )
+        .unwrap();
+        assert!(
+            matches!(crate::Session::new(&bound, &mismatch), Err(error) if error.0 == "MEMORY_BINDING_MISMATCH")
+        );
+    }
     let rates = if capacity.is_some() || equity_sample {
         BTreeMap::new()
     } else {

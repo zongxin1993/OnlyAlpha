@@ -46,14 +46,7 @@ pub(crate) fn boundary<T, E: fmt::Display>(r: Result<T, E>) -> Result<T, Error> 
 pub fn digest(b: &[u8]) -> String {
     digest_hex(&Sha256::digest(b))
 }
-pub(crate) fn digest_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut result = String::with_capacity(64);
-    for byte in bytes {
-        write!(result, "{byte:02x}").expect("write to string");
-    }
-    result
-}
+pub(crate) use onlyalpha_domain::execution_history::digest_hex;
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static HASHED_CANONICAL_WATCH: std::cell::RefCell<Option<(String,u64)>> = const { std::cell::RefCell::new(None) };

@@ -90,7 +90,9 @@ async fn publication(
             super::require_subject_source_grant(tx, subject, &selection).await?;
         }
     }
-    let original = if lock {
+    let original = if !sealing {
+        integration::recorded_contract(tx, &id, revision, lock).await?
+    } else if lock {
         integration::active_publication(tx, &id, revision).await?
     } else {
         integration::observe_active_publication(tx, &id, revision).await?
@@ -106,6 +108,18 @@ pub(crate) struct References {
     pub(crate) series: BTreeMap<&'static str, Vec<Value>>,
 }
 
+impl References {
+    fn bytes(&self) -> Result<usize> {
+        self.series.values().flatten().try_fold(
+            onlyalpha_json::compact_len(&self.seals),
+            |n, row| {
+                n.checked_add(onlyalpha_json::compact_len(row))
+                    .ok_or(Error::InputBudgetExceeded)
+            },
+        )
+    }
+}
+
 fn verify(
     original: &Value,
     source: &Value,
@@ -119,8 +133,10 @@ fn verify(
     if let Some(files) = paths {
         installed.authorize(subject)?;
         exact_fields(files, &ROLES)?;
+        installed.verify_original(record)?;
+    } else {
+        installed.verify_reference_replay(record, false)?;
     }
-    installed.verify_original(record)?;
     let bar = &record["installation"]["configuration"];
     let descriptor = &record["installation"]["descriptor"];
     let declaration = &descriptor["references"];
@@ -153,7 +169,7 @@ fn verify(
         {
             return Err(Error::Corrupt);
         }
-        let objects = installed.reference_objects(role, paths.map(|v| &v[role]))?;
+        let objects = installed.reference_objects(role, record, paths.map(|v| &v[role]))?;
         let session = FrozenReferences::install(
             FrozenArtifact {
                 bytes: &execution,
@@ -243,17 +259,67 @@ pub(crate) async fn recheck(
     seals: &Value,
     consuming: bool,
 ) -> Result<()> {
+    for (part, proof) in daily_seals(source, seals)? {
+        recheck_day(tx, subject, &part, proof, consuming).await?;
+    }
+    Ok(())
+}
+
+async fn recheck_day(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    source: &Value,
+    seals: &Value,
+    consuming: bool,
+) -> Result<()> {
     window(source)?;
     let original = publication(tx, subject, source, false, consuming).await?;
-    integration::verify_installed(tx.semantic_store(), &original)?;
     check_commitments(source, seals, None)?;
-    let installed = FrozenInstallation::open(tx.semantic_store(), CONTRACT)?;
-    installed.artifact("reference_execution", "reference_execution.wasm")?;
-    installed.artifact("reference_verifier", "reference_verifier.wasm")?;
+    let descriptor = &original["publication"]["installation"]["descriptor"];
+    for role in ROLES {
+        let proof = &seals[role]["evidence"];
+        if proof["configuration"] != descriptor["references"]["configurations"][role]
+            || proof["descriptor_fingerprint"] != canonical(descriptor)?.1
+            || proof["semantic_store_id"] != tx.semantic_store()
+        {
+            return Err(Error::Corrupt);
+        }
+    }
     verify_seals(tx, source, seals, false).await
 }
 
-pub(crate) async fn load(
+pub(crate) async fn load_range(
+    subject: &AuthenticatedSubject,
+    settings: &PostgresSettings,
+    writer: &ControlWriter,
+    source: &Value,
+    memory: &mut crate::memory::MemoryReservation,
+) -> Result<References> {
+    if source["kind"] != "RECORDED_RANGE" {
+        let day = load(subject, settings, writer, source, None).await?;
+        memory.retain_history(day.bytes()?)?;
+        return Ok(day);
+    }
+    let mut series: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
+    let mut seals = Vec::new();
+    for part in super::recorded_parts(source)? {
+        let day = load(subject, settings, writer, &part, None).await?;
+        memory.retain_history(day.bytes()?)?;
+        seals.push(day.seals);
+        for (role, rows) in day.series {
+            series.entry(role).or_default().extend(rows);
+        }
+    }
+    // 旧日授权可能在下一日加载期间变化。返回前在同一快照复核完整区间。
+    let seals = Value::Array(seals);
+    let mut reader = AuthoritySession::connect(settings).await?;
+    reader
+        .observe(async |tx| recheck(tx, subject, source, &seals, false).await)
+        .await?;
+    Ok(References { series, seals })
+}
+
+async fn load(
     subject: &AuthenticatedSubject,
     settings: &PostgresSettings,
     writer: &ControlWriter,
@@ -299,7 +365,18 @@ pub(crate) async fn acquire(
     source: &Value,
     paths: Option<&Value>,
 ) -> Result<Value> {
-    let sealed = load(subject, settings, writer, source, paths).await?;
+    let sealed = if paths.is_none() {
+        load_range(
+            subject,
+            settings,
+            writer,
+            source,
+            &mut crate::worker::history_memory()?,
+        )
+        .await?
+    } else {
+        load(subject, settings, writer, source, paths).await?
+    };
     Ok(json!({"source":source,"seals":sealed.seals}))
 }
 
@@ -314,6 +391,17 @@ pub(crate) async fn check_run_source_access(
     if source["expected_type_id"] != CONTRACT {
         return Ok(());
     }
+    for part in super::recorded_parts(source)? {
+        check_day_access(tx, subject, &part).await?;
+    }
+    Ok(())
+}
+
+async fn check_day_access(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    source: &Value,
+) -> Result<()> {
     window(source)?;
     let id = text(source, "integration_id")?;
     let revision = text(source, "integration_revision_fingerprint")?;
@@ -349,6 +437,59 @@ pub(crate) fn check_commitments(
     seals: &Value,
     series: Option<&Value>,
 ) -> Result<()> {
+    if source["kind"] != "RECORDED_RANGE" {
+        return check_day(source, seals, series);
+    }
+    let days = daily_seals(source, seals)?;
+    if let Some(all) = series {
+        exact_fields(all, &ROLES)?;
+        for role in ROLES {
+            let count = if role == "FUNDING" { 3 } else { 1440 };
+            if all[role].as_array().map(Vec::len)
+                != Some(days.len().checked_mul(count).ok_or(Error::Corrupt)?)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+    for (i, (day, proof)) in days.into_iter().enumerate() {
+        let mut slice = json!({});
+        if let Some(all) = series {
+            for role in ROLES {
+                let count = if role == "FUNDING" { 3 } else { 1440 };
+                let rows = all[role].as_array().ok_or(Error::Corrupt)?;
+                slice[role] = Value::Array(rows[i * count..(i + 1) * count].to_vec());
+            }
+        }
+        check_day(&day, proof, series.map(|_| &slice))?;
+    }
+    Ok(())
+}
+
+fn daily_seals<'a>(source: &Value, seals: &'a Value) -> Result<Vec<(Value, &'a Value)>> {
+    let parts = super::recorded_parts(source)?;
+    if parts.len() == 1 {
+        return Ok(vec![(source.clone(), seals)]);
+    }
+    let items = seals
+        .as_array()
+        .filter(|a| a.len() == parts.len())
+        .ok_or(Error::Corrupt)?;
+    // Runtime 的一条参考曲线只允许一个数据版本。不能把不同版本的原件重标为首日版本。
+    let version = text(
+        &items[0]["MARK"]["evidence"]["configuration"],
+        "data_version",
+    )?;
+    if items
+        .iter()
+        .any(|item| item["MARK"]["evidence"]["configuration"]["data_version"] != version)
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(parts.into_iter().zip(items).collect())
+}
+
+fn check_day(source: &Value, seals: &Value, series: Option<&Value>) -> Result<()> {
     window(source)?;
     exact_fields(seals, &ROLES)?;
     if let Some(all) = series {
@@ -411,4 +552,66 @@ pub(crate) fn check_commitments(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBarSemantic};
+
+    #[test]
+    fn two_days_bind_each_role_to_its_own_seal_in_order() {
+        // 受控 UTC 时钟，仅验证封存证据和分段顺序，不代表实际行情。
+        let pin = |start: i64, a: &str, b: &str| {
+            json!({"integration_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
+            "integration_revision_fingerprint":a.repeat(64),"market_data_revision_fingerprint":b.repeat(64),
+            "start_ns":start,"end_ns":start+DAY*NS})
+        };
+        let source = json!({"kind":"RECORDED_RANGE","source_id":CONTRACT,"expected_type_id":CONTRACT,
+            "environment":"GLOBAL","instrument_id":INSTRUMENT,"start_ns":0,"end_ns":2*DAY*NS,
+            "bar_semantic":OnlyBarSemantic::fixed_duration(1.into(),None).unwrap().to_record(),
+            "parts":[pin(0,"a","b"),pin(DAY*NS,"c","d")]});
+        let mut proofs = vec![];
+        let mut all = json!({"MARK":[],"INDEX":[],"FUNDING":[]});
+        for (day, part) in super::super::recorded_parts(&source)
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let mut proof = json!({});
+            for role in ROLES {
+                let count = if role == "FUNDING" { 3 } else { 1440 };
+                let ids: Vec<_> = (0..count).map(|i| format!("{day}-{role}-{i}")).collect();
+                let rows: Vec<_> = ids
+                    .iter()
+                    .map(|id| json!({"facts":[{"fact_id":id}]}))
+                    .collect();
+                let bytes = encode_record(&json!([ids, rows]), MAX_SERIES).unwrap();
+                let evidence = json!({"role":role,"source_id":role_source(role),"count":count,
+                    "configuration":{"kind":role,"data_version":"simulated-v1"},
+                    "instrument_id":INSTRUMENT,"environment":"GLOBAL","integration_id":part["integration_id"],
+                    "integration_revision_fingerprint":part["integration_revision_fingerprint"],
+                    "contract_revision":part["market_data_revision_fingerprint"],
+                    "start_ns":part["start_ns"],"end_ns":part["end_ns"],"world":REFERENCE_EXECUTION_WORLD,
+                    "verifier_world":REFERENCE_VERIFIER_WORLD,"rows_sha256":sha256_hex(&bytes)});
+                let fingerprint = canonical(&json!(["ONLYALPHA_USDM_REFERENCE_SEAL_V1", evidence]))
+                    .unwrap()
+                    .1;
+                proof[role] = json!({"revision_fingerprint":fingerprint,"evidence":evidence});
+                all[role].as_array_mut().unwrap().extend(rows);
+            }
+            proofs.push(proof);
+        }
+        let seals = Value::Array(proofs);
+        check_commitments(&source, &seals, Some(&all)).unwrap();
+        let mut swapped = seals.clone();
+        swapped.as_array_mut().unwrap().swap(0, 1);
+        assert!(check_commitments(&source, &swapped, None).is_err());
+        let mark = all["MARK"].as_array_mut().unwrap();
+        mark.swap(0, 1440);
+        assert!(check_commitments(&source, &seals, Some(&all)).is_err());
+        all["MARK"].as_array_mut().unwrap().swap(0, 1440);
+        all["FUNDING"].as_array_mut().unwrap().pop();
+        assert!(check_commitments(&source, &seals, Some(&all)).is_err());
+    }
 }

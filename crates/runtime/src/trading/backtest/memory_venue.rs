@@ -182,7 +182,7 @@ impl<'a> MemoryBacktestVenue<'a> {
             let identity = input["input_id"]
                 .as_str()
                 .ok_or_else(|| err("VENUE_APPLICATION_ORDER_INPUT"))?;
-            boundary(order.push(position, identity, &onlyalpha_broker::digest(input)))?;
+            boundary(order.push(position, identity, event.input_fingerprint()))?;
         }
         Ok(())
     }

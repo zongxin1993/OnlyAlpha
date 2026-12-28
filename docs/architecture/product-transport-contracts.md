@@ -38,13 +38,19 @@ HTTP 和 WS 的 Web 客户端均由 Orval 从正式输入生成 TypeScript 类�
 
 ## 双市场分钟回测和研究
 
+读取分钟回测的 `causal_evidence` 成员时，按[分钟因果证据 V2](../backtest_result.md#分钟回测结果与持有基准)解码 `body.input.bars` 和 `body.evidence.observations`。页内行的顺序和身份与原始时间轴一一对应。HTTP 和 MCP 的结果成员名称、授权和发布边界保持不变。
+
 [一期第 5 步](../superpowers/plans/2026-12-09-backend-phase-one.md)沿用现有 HTTP、MCP 和回测 CLI。[HTTP 请求转换](../../src/http/dto.rs)在准备、推进、查回和确认时传递市场与 profile。保留旧现货请求的缺省下一开盘口径。新请求的 `market`、`profile` 必须按下表配对。与已接受准备不一致的确认返回冲突。
 
 | 市场 | 标的 | 回测 profile | 状态 |
 | --- | --- | --- | --- |
 | `BINANCE_SPOT` | `BTCUSDT.BINANCE` | `BTC_SPOT_NEXT_OPEN_BACKTEST_V1` | 现有双均线、下一开盘撮合 |
-| `BINANCE_SPOT` | `BTCUSDT.BINANCE` | `BTC_SPOT_MINUTE_BACKTEST_V1` | 已批准的现货分钟模型 |
+| `BINANCE_SPOT` | 已授权的 Binance USDT 现货交易对 | `BTC_SPOT_MINUTE_BACKTEST_V1` | 按来源冻结限价规则 |
 | `BINANCE_USDM` | `BTCUSDT-PERP.BINANCE` | `BTC_USDM_MINUTE_BACKTEST_V1` | 已批准的线性永续分钟模型 |
+
+调用 `POST /v1/factors/validate` 核对精确参数的 READY 证书时，响应中的 `factor_revision_fingerprint` 和 `expression_sha256` 对应策略输入的修订和表达式绑定。对同一 SMA 修订，分别传入 `{"period":{"integer":"5"}}` 和 `{"period":{"integer":"20"}}` 作为 `parameters`，使用各自返回的绑定摘要。只读查询不会构建或发布因子。
+
+分钟准备可指定 `initial_cash` 十进制字符串。通过 `strategy_id` 与 `strategy_revision_fingerprint` 选择已发布的定时策略或[现货分钟双均线](../manual-backtest-strategy-validation.md#现货分钟双均线)。因子、周期和交易参数由所选策略修订冻结，请求不能覆盖。HTTP 的 `source` 使用单修订的三个身份字段，或使用[跨修订选择](../market_data_source.md#分段增量导入和跨修订读取)的 `parts`，两种输入互斥。各层 UTC 纳秒均传十进制字符串。服务端推导 `kind` 和一分钟 `bar_semantic`。跨修订时，统计响应的 `market_data_revision_fingerprint` 返回整份有序选择的回放摘要，原行情修订逐项留在作业规格中。
 
 准备时明确选择市场和 profile，按[原准备](../manual-backtest-strategy-validation.md#双市场分钟模型)核对标的、策略修订、行情、规则、模拟配置、发布清单和 Runtime Generation。现货有两种撮合语义，不能仅凭市场或标的猜测 profile。未接入的能力明确拒绝，禁止退回下一开盘模型。
 

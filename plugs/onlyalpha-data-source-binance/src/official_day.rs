@@ -1,4 +1,4 @@
-//! Binance 同名 BTCUSDT 1m 日档。来源角色由受权清单绑定，不能从 ZIP 文件名推断。
+//! Binance 同名 1m 日档。来源角色由受权清单绑定，不能从 ZIP 文件名推断。
 
 use crate::{
     official_zip::csv_member,
@@ -11,6 +11,18 @@ pub(crate) const DAY_MS: i64 = 86_400_000;
 pub(crate) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn basename(start_ms: i64) -> Result<String> {
+    symbol_basename("BTCUSDT", start_ms)
+}
+
+pub(crate) fn symbol_basename(symbol: &str, start_ms: i64) -> Result<String> {
+    if symbol.is_empty()
+        || symbol.len() > 64
+        || !symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(Error::Shape);
+    }
     if start_ms < 0 || start_ms % DAY_MS != 0 {
         return Err(Error::Range);
     }
@@ -19,7 +31,7 @@ pub(crate) fn basename(start_ms: i64) -> Result<String> {
         .map_err(|_| Error::Range)?
         .to_string();
     let (date, _) = day.split_once('T').ok_or(Error::Range)?;
-    Ok(format!("BTCUSDT-1m-{date}"))
+    Ok(format!("{symbol}-1m-{date}"))
 }
 
 pub(crate) fn verified_csv(

@@ -20,7 +20,7 @@
 
 Manager::new 接收配置；apply 接收规范订单输入并返回 Outcome，ApplyResult 描述应用结果；get / snapshots / open / recent 查询订单投影，恢复方法见 Manager 实现。Error 与 digest 提供失败表示及规范摘要。
 
-[`Manager::new_finite_cash`](src/manager.rs) 由核实有限现金配置的执行方选择。历史分段保存，订单和客户订单编号按成功创建顺序分配。`open` 只读取活动订单，`recent` 最多返回最近 64 笔，`snapshots`、原请求和客户订单号查询保留全部历史。终态释放活动名额，重复请求、冲突和未提交的预览不消耗编号。原 `new` 保留累计准入限制。两种构造均按所选策略重放第 1 版检查点，记录本身不选择策略。
+[`Manager::new_finite_cash`](src/manager.rs) 由核实有限现金配置或冻结分钟回放绑定的执行方选择。历史分段保存，订单和客户订单编号按成功创建顺序分配。`open` 只读取活动订单，`recent` 最多返回最近 64 笔，`snapshots`、原请求和客户订单号查询保留全部历史。终态释放活动名额，重复请求、冲突和未提交的预览不消耗编号。原 `new` 保留累计准入限制。两种构造均按所选策略重放第 1 版检查点，记录本身不选择策略。
 
 [`Manager::apply`](src/manager.rs) 维护报价币市价买的本金预算和实际成交累计量价，拒绝超过本金预算的成交申请。订单尚有报价币预算时没有可确定的基础币剩余量，`executable_remaining` 返回对应错误。对已有成交且未用尽预算的报价币委托，调用方提交 `FILLED` 终态前须核对 Broker 的场所终态及成交前缀已经完成经济应用。
 

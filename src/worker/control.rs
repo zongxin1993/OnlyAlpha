@@ -840,7 +840,17 @@ impl Batch {
             return Ok(());
         }
         // No writer, control slot or scheduler thread during dataset and image checks.
-        let deadline = Instant::now() + process::LIMIT;
+        // 同一页串行装配。只对需要执行的已冻结分钟区间累计额外时间。
+        let mut allowance = process::LIMIT;
+        for (_, item) in &admitted {
+            if let Ok((candidate, Some(_))) = item
+                && let Some(source) = &candidate.minute_source
+            {
+                let extra = process::minute_time_limit(source).saturating_sub(process::LIMIT);
+                allowance = allowance.checked_add(extra).ok_or(TIMEOUT)?;
+            }
+        }
+        let deadline = Instant::now().checked_add(allowance).ok_or(TIMEOUT)?;
         let task = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async move {
                 let service = AdmissionService::from_env().map_err(message)?;
@@ -1158,7 +1168,11 @@ async fn prepare(
     let input = if let Some(mut memory) = memory {
         let input = match candidate.kind {
             RunCommandKind::Research => service.reopen_research(&candidate).await?,
-            RunCommandKind::Backtest => service.reopen_backtest(&candidate).await?,
+            RunCommandKind::Backtest => {
+                service
+                    .reopen_backtest(&candidate, &mut memory.reservation)
+                    .await?
+            }
         };
         memory
             .loaded(

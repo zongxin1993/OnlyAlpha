@@ -48,11 +48,51 @@ const DISTANCE_3: Golden = Golden {
 
 pub(super) struct CaseSuite {
     formula: String,
-    golden: &'static Golden,
+    primary: (String, String),
+    alternate: (String, String),
+    minimum: usize,
+    prefixes: [usize; 3],
+    checkpoints: [usize; 2],
 }
 
 impl CaseSuite {
     pub(super) fn for_expression(expr: &FactorExpr) -> Result<Self, BuildError> {
+        let n = expr.minimum_observations();
+        // 独立构造阶跃与缺口。首项比基线多 n，首个完整均值必为基线 + 1，
+        // 下一步异常值滚出，缺口后的第 n 根才重新得到新基线。
+        if n > 4 && super::is_close_mean(expr) {
+            let rows = 2 * n + 2;
+            if n > onlyalpha_operators::algebra::MAX_WINDOW
+                || expr.vector_work(rows, 1) > onlyalpha_operators::algebra::MAX_WINDOW_WORK
+            {
+                return Err(BuildError::UnsupportedCertification);
+            }
+            let series = |base: usize| {
+                let input = format!(
+                    "{} {}_ {}",
+                    base + n,
+                    format!("{base} ").repeat(n),
+                    format!("{} ", base + 6).repeat(n)
+                );
+                let expected = format!(
+                    "{}{} {} {}{}",
+                    "_ ".repeat(n - 1),
+                    base + 1,
+                    base,
+                    "_ ".repeat(n),
+                    base + 6
+                );
+                (input.trim_end().to_owned(), expected)
+            };
+            return Ok(Self {
+                formula: expr.canonical().to_owned(),
+                primary: series(3),
+                alternate: series(27),
+                minimum: n,
+                prefixes: [n - 1, n + 1, n + 2],
+                checkpoints: [n - 1, n + 2],
+            });
+        }
         let golden = match expr.canonical() {
             "$close" => &IDENTITY,
             "exact_rolling_mean($close, 2)" | "Mean($close, 2)" => &MEAN_2,
@@ -73,7 +113,11 @@ impl CaseSuite {
         }
         Ok(Self {
             formula: expr.canonical().to_owned(),
-            golden,
+            primary: (INPUT.into(), golden.output.into()),
+            alternate: (ALTERNATE_INPUT.into(), golden.alternate_output.into()),
+            minimum: golden.minimum_observations,
+            prefixes: PREFIXES,
+            checkpoints: CHECKPOINTS,
         })
     }
 
@@ -82,20 +126,21 @@ impl CaseSuite {
             "contract": "ONLYALPHA_FACTOR_GOLDEN_CASES_V1",
             "formula": self.formula,
             "field": "close",
-            "primary": { "input": INPUT, "golden": self.golden.output },
-            "independent": { "input": ALTERNATE_INPUT, "golden": self.golden.alternate_output },
-            "minimum_observations": self.golden.minimum_observations,
+            "primary": { "input": self.primary.0, "golden": self.primary.1 },
+            "independent": { "input": self.alternate.0, "golden": self.alternate.1 },
+            "minimum_observations": self.minimum,
             "checks": ["GOLDEN", "VECTOR_EVENT_EQUIVALENCE", "PREFIX", "NULL_AND_WARMUP", "CHECKPOINT", "INDEPENDENT_INSTANCES"],
-            "prefix_forks": PREFIXES,
-            "checkpoint_splits": CHECKPOINTS,
+            "prefix_forks": self.prefixes,
+            "checkpoint_splits": self.checkpoints,
         })
     }
 
     pub(super) fn certify(&self, expr: &FactorExpr) -> Result<(), BuildError> {
-        let input = cells(INPUT)?;
-        let alternate = cells(ALTERNATE_INPUT)?;
-        let golden = cells(self.golden.output)?;
-        let alternate_golden = cells(self.golden.alternate_output)?;
+        require(expr.canonical() == self.formula)?;
+        let input = cells(&self.primary.0)?;
+        let alternate = cells(&self.alternate.0)?;
+        let golden = cells(&self.primary.1)?;
+        let alternate_golden = cells(&self.alternate.1)?;
         let vector = evaluate(expr, &input)?;
         let alternate_vector = evaluate(expr, &alternate)?;
         require(vector == golden && alternate_vector == alternate_golden)?;
@@ -109,7 +154,7 @@ impl CaseSuite {
         require(primary.step_count() == input.len() as u64)?;
         require(independent.step_count() == alternate.len() as u64)?;
 
-        for split in PREFIXES {
+        for split in self.prefixes {
             let fork = [input[..split].to_vec(), alternate[split..].to_vec()].concat();
             require(evaluate(expr, &input[..split])? == golden[..split])?;
             let fork_vector = evaluate(expr, &fork)?;
@@ -120,7 +165,7 @@ impl CaseSuite {
             }
         }
 
-        for split in CHECKPOINTS {
+        for split in self.checkpoints {
             let mut source = calculate(expr.event_executor())?;
             for value in &input[..split] {
                 calculate(source.step(&row(value)))?;
@@ -134,6 +179,67 @@ impl CaseSuite {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn minute_mean_certifies_bound_periods_and_rejects_other_formulas() {
+    for window in [2, 3, 4, 5, 20, 129] {
+        let expr = FactorExpr::compile(&format!("Mean($close, {window})")).unwrap();
+        let suite = CaseSuite::for_expression(&expr).unwrap();
+        suite.certify(&expr).unwrap();
+        assert_eq!(suite.record()["minimum_observations"], window);
+    }
+    let source = include_str!("../../examples/tb-lib/indicator/sma.json");
+    let asset = super::FactorAsset::from_json("sma.json", source).unwrap();
+    let fields = std::collections::BTreeSet::from(["close".to_string()]);
+    let raw = onlyalpha_json::parse_record(source.as_bytes(), 4096).unwrap();
+    let bind = |n| {
+        super::bind(
+            &asset,
+            &raw,
+            &fields,
+            &BTreeMap::from([("period".to_owned(), super::FactorParameter::Integer(n))]),
+        )
+    };
+    for n in [5, 20, 30] {
+        let (expr, _) = bind(n).unwrap();
+        assert_eq!(expr.minimum_observations(), n as usize);
+        let asset_binding = super::bind_parameterized(
+            &asset,
+            &fields,
+            &BTreeMap::from([("period".to_owned(), super::FactorParameter::Integer(n))]),
+        )
+        .unwrap();
+        let frozen = onlyalpha_runtime::trading::callback::FrozenFactor {
+            expression: onlyalpha_runtime::trading::NamedFactorExpr::from_bound_asset_as(
+                "fast",
+                &asset_binding,
+            )
+            .unwrap(),
+            revision: "a".repeat(64),
+        };
+        assert_eq!(
+            super::strategy_digest(&expr, true),
+            frozen.expression_sha256()
+        );
+        assert_ne!(
+            super::strategy_digest(&expr, false),
+            frozen.expression_sha256()
+        );
+        CaseSuite::for_expression(&expr)
+            .unwrap()
+            .certify(&expr)
+            .unwrap();
+    }
+    assert!(matches!(bind(0), Err(BuildError::InvalidParameters)));
+    for expr in ["Mean($open, 5)", "Sub(Mean($close, 5), $close)"] {
+        let factor = FactorExpr::compile(expr).unwrap();
+        assert!(matches!(
+            CaseSuite::for_expression(&factor),
+            Err(BuildError::UnsupportedCertification)
+        ));
     }
 }
 

@@ -82,8 +82,12 @@ impl Completed {
         self.record_content(&mut event);
         let memory = self.response.memory.ok_or(Error::MissingEvidence)?;
         let size = self.response.members.len();
-        // 分块合并和分拆阶段保留原件及目的缓冲。另计一份逻辑正文用于按件解析、
-        // 经济轨迹与摘要核算。实际堆开销另测，不能把逻辑容量当作 RSS。
+        // 回测边拆边释放原块，除一份正文工作区，传输只需覆盖尚未释放的块尾。
+        // 单帧研究保留原计费规则。实际堆开销另测，不能把逻辑容量当作 RSS。
+        let transfer = match &self.response.members {
+            pipe::Members::Spot(_) => pipe::SPOT_CHUNK,
+            pipe::Members::Single(_) => size,
+        };
         let extra = inputs
             .bytes()
             .checked_mul(2)
@@ -91,24 +95,32 @@ impl Completed {
             .and_then(|n| n.checked_add(size))
             .ok_or(Error::BudgetExceeded)?;
         memory
-            .publication(size, size, extra)
+            .publication(size, transfer, extra)
             .map_err(|_| Error::BudgetExceeded)?;
         let payload = self
             .response
             .members
-            .into_text()
+            .into_payload()
             .map_err(|_| Error::Integrity)?;
         let prepared = Prepared::seal(inputs, payload, joined)?;
-        let total = prepared.members.iter().map(|m| m.content.len()).sum();
+        let total =
+            crate::publication::member_bytes(prepared.members.iter().map(|m| m.content.len()))?;
         let largest = prepared
             .members
             .iter()
             .map(|m| m.content.len())
             .max()
             .ok_or(Error::Integrity)?;
-        // 一个 SQL 请求完整返回后才处理下一件，另留清单、描述符及冻结绑定空间。
+        // 发布逐块比对，额外计入有序目录和物理行传输缓冲。
+        let (directories, buffer) = prepared.inventory.storage_bytes(largest)?;
         memory
-            .publication(total, largest, 1 << 20)
+            .publication(
+                total,
+                buffer,
+                directories
+                    .checked_add(1 << 20)
+                    .ok_or(Error::BudgetExceeded)?,
+            )
             .map_err(|_| Error::BudgetExceeded)?;
         Ok(Ready {
             prepared,
@@ -223,6 +235,7 @@ pub(super) fn launch(
         events,
         stop,
         reservations: &RESERVATIONS,
+        runtime_limit: execution_limit(&job.input),
         purpose: Purpose::Execution,
     };
     let kind = claim.kind();
@@ -253,6 +266,61 @@ pub(super) fn launch(
 
 pub(super) const LIMIT: Duration = lifecycle::LIMIT;
 pub(super) const REAP_WINDOW: Duration = lifecycle::REAP_WINDOW;
+
+fn execution_limit(input: &Value) -> Duration {
+    if super::minute::selected(input) {
+        minute_time_limit(&input["minute"]["dataset"]["selection"])
+    } else {
+        LIMIT
+    }
+}
+
+// 只从已冻结的分钟选择推导，外部请求不能直接指定执行秒数。
+// 已有整链路样本约 7.6 秒/日。首日保留启动保护，此后按完整或部分日留出 10 秒。
+pub(crate) fn minute_time_limit(source: &Value) -> Duration {
+    const MINUTE: i64 = 60_000_000_000;
+    let Some((start, end)) = source["start_ns"].as_i64().zip(source["end_ns"].as_i64()) else {
+        return LIMIT;
+    };
+    if !matches!(
+        source["kind"].as_str(),
+        Some("RECORDED_RANGE" | "RECORDED_REVISION")
+    ) || start < 0
+        || end <= start
+        || start % MINUTE != 0
+        || end % MINUTE != 0
+    {
+        return LIMIT;
+    }
+    let days = ((end - start) as u64).div_ceil(1440 * MINUTE as u64);
+    LIMIT + Duration::from_secs(10 * (days - 1))
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_minute_duration_extends_only_the_execution_window() {
+    let minute = 60_000_000_000_i64;
+    let mut source = json!({"kind":"RECORDED_RANGE","start_ns":0,"end_ns":1440*minute});
+    assert_eq!(minute_time_limit(&source), Duration::from_secs(120));
+    source["end_ns"] = (1441 * minute).into();
+    assert_eq!(minute_time_limit(&source), Duration::from_secs(130));
+    source["end_ns"] = (731 * 1440 * minute).into();
+    assert_eq!(minute_time_limit(&source), Duration::from_secs(7420));
+    let mut job = json!({"minute":{"dataset":{"selection":source}}});
+    assert_eq!(execution_limit(&job), LIMIT);
+    job["release"] = json!({"profile":crate::runtime_generation::MINUTE_SPOT_PROFILE});
+    assert_eq!(execution_limit(&job), minute_time_limit(&source));
+    source["kind"] = "RECORDED_REVISION".into();
+    assert_eq!(minute_time_limit(&source), Duration::from_secs(7420));
+    source["kind"] = "OTHER".into();
+    assert_eq!(minute_time_limit(&source), LIMIT);
+    source["kind"] = "RECORDED_RANGE".into();
+    for invalid in [0, -minute, 1440 * minute + 1, i64::MAX] {
+        source["end_ns"] = invalid.into();
+        assert_eq!(minute_time_limit(&source), LIMIT);
+    }
+    assert_eq!(minute_time_limit(&Value::Null), LIMIT);
+}
 
 // Reserve a complete execution, including retained response, before encoding
 // or opening pipes. A late join and an unpublished candidate both keep a permit.
@@ -360,7 +428,9 @@ pub(crate) async fn validate_preparation(
 ) -> Result<(Result<Value, Failure>, Value), UnconfirmedValidation> {
     let started = Instant::now();
     let (events, mut rx) = mpsc::channel(5);
+    let runtime_limit = execution_limit(&input);
     let supervisor = Supervisor {
+        runtime_limit,
         slot: 0,
         started,
         events,
@@ -383,7 +453,9 @@ pub(crate) async fn validate_preparation(
             }
             Event::Released(0, release) => {
                 handle.await.map_err(|_| UnconfirmedValidation::Ended)?;
-                if !release.matches(started_pid, observed.as_ref()) || started.elapsed() >= LIMIT {
+                if !release.matches(started_pid, observed.as_ref())
+                    || started.elapsed() >= runtime_limit
+                {
                     return Err(UnconfirmedValidation::Ended);
                 }
                 let Some(exit) = observed else {

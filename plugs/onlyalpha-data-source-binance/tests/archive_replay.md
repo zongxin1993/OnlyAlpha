@@ -32,12 +32,12 @@ build_dir="$(mktemp -d "${TMPDIR:-/tmp}/onlyalpha-replay.XXXXXXXX")"
 (
   set -eu
   cd -P .
-  echo 'cdaf8c8864edf01e5ca6c36eb86050f5fe8f28d69c82421f0b3e0a453198f748  Cargo.lock' | shasum -a 256 -c -
+  echo '01eb322a17508ad5a08b82bffe042e083f0427a175ef4979cfd82c5f843e8506  Cargo.lock' | shasum -a 256 -c -
   export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=$PWD=/source"
   cargo build --target-dir "${build_dir:?}/execution" --release --locked --offline \
     --target wasm32-unknown-unknown -p onlyalpha-market-crypto-component
   cd "$build_dir/execution/wasm32-unknown-unknown/release"
-  echo '277dfada80af900b07e88d492e687326b489e34c50cd237e4bb70d4deb60ac8a  onlyalpha_market_crypto_component.wasm' | shasum -a 256 -c -
+  echo '50ab86df155bc94de59ae4a288a4d228514cf9c1f3032e46cadbbbf403f79127  onlyalpha_market_crypto_component.wasm' | shasum -a 256 -c -
 )
 export ONLYALPHA_WASM_CORE_DIR="$build_dir/execution/wasm32-unknown-unknown/release"
 ```
@@ -53,7 +53,7 @@ export ONLYALPHA_WASM_CORE_DIR="$build_dir/execution/wasm32-unknown-unknown/rele
     "$ONLYALPHA_WASM_CORE_DIR/onlyalpha_market_crypto_component.wasm" -o spot-probe.wasm
   wasm-tools validate spot-probe.wasm
   wasm-tools component wit spot-probe.wasm
-  echo 'cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b  spot-probe.wasm' | shasum -a 256 -c -
+  echo 'e2ff1841ef3fdfc7196b85ca3cb8a22381e1c10078def5b399876b8ff1bdaaf6  spot-probe.wasm' | shasum -a 256 -c -
   chmod a-w spot-probe.wasm .
 )
 ```

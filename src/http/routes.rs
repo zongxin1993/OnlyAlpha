@@ -408,13 +408,34 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
     // 原字段保持显式 null。分钟扩展按模型提供，旧下一开盘请求和报告无需补字段。
     use utoipa::openapi::{
         RefOr::T,
-        schema::{AdditionalProperties, Schema},
+        schema::{AdditionalProperties, OneOf, Schema},
     };
     for (name, schema) in &mut spec.components.as_mut().unwrap().schemas {
         match schema {
+            T(Schema::Object(object)) if name == "RecordedSource" => {
+                // 从同一 DTO 导出两种互斥的完整来源，与 recorded_parts 的精确字段一致。
+                let mut choice = OneOf::new();
+                for range in [false, true] {
+                    let mut source = object.clone();
+                    source.properties.retain(|key, _| match key.as_str() {
+                        "parts" => range,
+                        "integration_id"
+                        | "integration_revision_fingerprint"
+                        | "market_data_revision_fingerprint" => !range,
+                        _ => true,
+                    });
+                    if let Some(T(Schema::Array(parts))) = source.properties.get_mut("parts") {
+                        parts.min_items = Some(2);
+                    }
+                    source.required = source.properties.keys().cloned().collect();
+                    choice.items.push(T(Schema::Object(source)));
+                }
+                *schema = T(Schema::OneOf(choice));
+            }
             T(Schema::Object(object)) if !object.properties.is_empty() => {
                 let optional: &[&str] = match name.as_str() {
-                    "Manual" | "Confirmation" => &["profile"],
+                    "Manual" => &["profile", "initial_cash"],
+                    "Confirmation" => &["profile"],
                     "Statistics" => &[
                         "profile",
                         "closed_cycles",

@@ -24,8 +24,8 @@ mod moving_average_strategy;
 #[path = "../../../../src/worker/spot/simulation.rs"]
 mod simulation;
 
-const PROBE_SIZE: usize = 2_281_310;
-const PROBE_SHA256: &str = "cfedbbd9c01408d280376dd6710595ffcdb985eb8d9481422d7d51b444fec42b";
+const PROBE_SIZE: usize = 2_276_067;
+const PROBE_SHA256: &str = "e2ff1841ef3fdfc7196b85ca3cb8a22381e1c10078def5b399876b8ff1bdaaf6";
 const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
 
 fn current_image() -> &'static str {

@@ -100,6 +100,35 @@ impl<P, S: StrategyPort, E: ExecutionPort> TradingTask<P, S, E> {
         )
     }
 
+    // 仅由有限回放门面调用。读满一段时不再向原事件源取值，特别不能用 EOF
+    // 通知模拟场所。策略、因子、时钟、未回报订单和账户仍属于同一任务。
+    pub(super) fn market_segment(
+        &mut self,
+        rows: std::num::NonZeroUsize,
+        consume: impl FnMut(&TradingEvent, EventOutcome) -> Result<()>,
+    ) -> std::result::Result<Option<TradingRunState>, TradingRunError> {
+        let mut remaining = rows.get();
+        let mut paused = false;
+        let state = self.engine.drive(
+            |engine, execution| {
+                if remaining == 0 {
+                    paused = true;
+                    return Ok(None);
+                }
+                let event = (self.read)(&mut self.source, engine, &self.strategy, execution)?;
+                if matches!(event, Some(TradingEvent::Market(_))) {
+                    remaining -= 1;
+                }
+                Ok(event)
+            },
+            &self.strategy,
+            &mut self.execution,
+            self.warmup,
+            consume,
+        )?;
+        Ok((!paused).then_some(state))
+    }
+
     /// Give the trusted transport driver access to its original running execution port.
     pub fn execution_mut(&mut self) -> &mut E {
         &mut self.execution

@@ -5,6 +5,10 @@ use std::{borrow::Borrow, sync::Arc};
 
 // 版本 1 的切分点只取决于原件。大于目标的合法单件单独成段。
 const SEGMENT_RECORDS: usize = 64;
+mod codec;
+mod pages;
+pub use codec::{decode_page_body, encode_page_body};
+pub use pages::{ECONOMIC_PAGE_ROWS, EconomicPages, economic_page_rows, page_reference};
 const SEGMENT_BYTES: usize = 1 << 20;
 
 /// 用已收到的原件长度约束检查点解析。每个节点及每个成员至少占一个字节。
@@ -105,6 +109,21 @@ impl<K: Ord, V, C> ReceiptIndex<K, V, C> {
         V: Eq,
         C: Default,
     {
+        self.bind_after(key, value, || Ok(()))
+    }
+
+    /// 所有可失败的页准备先完成。新回执只在命令原件成功追加后生效。
+    /// 重复或冲突的回执不会触发追加。
+    pub fn bind_after(
+        &mut self,
+        key: K,
+        value: V,
+        append: impl FnOnce() -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError>
+    where
+        V: Eq,
+        C: Default,
+    {
         let page = self.page(&key);
         let offset = match self.pages.get(page).map(Arc::as_ref) {
             None => 0,
@@ -137,19 +156,26 @@ impl<K: Ord, V, C> ReceiptIndex<K, V, C> {
                 derived: C::default(),
             })
         };
-        if count == RECEIPTS_PER_PAGE {
+        let right = if count == RECEIPTS_PER_PAGE {
             let split = RECEIPTS_PER_PAGE / 2;
             let mut right = Vec::new();
             right
                 .try_reserve_exact(rows.len() - split)
                 .map_err(|_| HistoryError::Allocation)?;
             right.extend(rows.drain(split..));
-            self.pages.insert(page + 1, new_page(right));
+            Some(new_page(right))
+        } else {
+            None
+        };
+        let left = new_page(rows);
+        append()?;
+        if let Some(right) = right {
+            self.pages.insert(page + 1, right);
         }
         if count == 0 {
-            self.pages.push(new_page(rows));
+            self.pages.push(left);
         } else {
-            self.pages[page] = new_page(rows);
+            self.pages[page] = left;
         }
         self.length = length;
         Ok(())
@@ -247,6 +273,15 @@ impl CommandJournal {
     /// 对四字段组件检查点的完整紧凑原文计算 SHA-256。仅借用日志，不构造第二棵命令树。
     /// 版本、配置、状态均由组件提供，返回值不能用于恢复或代替原件。
     pub fn checkpoint_fingerprint(&self, version: u64, config: &Value, state: &Value) -> String {
+        self.checkpoint_hash(version, config, state, false)
+    }
+
+    /// V5 现货无衍生品估值字典，空对象仍是原始检查点的一部分。
+    pub fn spot_checkpoint5_fingerprint(&self, config: &Value, state: &Value) -> String {
+        self.checkpoint_hash(5, config, state, true)
+    }
+
+    fn checkpoint_hash(&self, version: u64, config: &Value, state: &Value, spot5: bool) -> String {
         let mut hash = HashWriter(Sha256::new());
         let mut out = BufWriter::new(&mut hash);
         out.write_all(br#"{"config":"#).expect("hash");
@@ -258,7 +293,11 @@ impl CommandJournal {
             }
             serde_json::to_writer(&mut out, entry.as_ref()).expect("command");
         }
-        write!(out, r#"],"schema_version":{version},"state":"#).expect("hash");
+        out.write_all(b"]").expect("hash");
+        if spot5 {
+            out.write_all(br#","positions":{}"#).expect("hash");
+        }
+        write!(out, r#","schema_version":{version},"state":"#).expect("hash");
         serde_json::to_writer(&mut out, state).expect("state");
         out.write_all(b"}").expect("hash");
         out.flush().expect("hash");
@@ -343,11 +382,30 @@ pub fn record_digest(value: &Value) -> String {
     digest_hex(&sink.0.finalize())
 }
 
-fn digest_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(64);
-    for byte in bytes {
-        write!(text, "{byte:02x}").expect("String");
+/// 按紧凑 JSON 数组原文绑定一组借用的经济输入，不复制原件。
+pub fn record_array_digest<'a>(values: impl IntoIterator<Item = &'a Value>) -> String {
+    let mut sink = HashWriter(Sha256::new());
+    let mut writer = BufWriter::new(&mut sink);
+    writer.write_all(b"[").expect("hash");
+    for (index, value) in values.into_iter().enumerate() {
+        if index != 0 {
+            writer.write_all(b",").expect("hash");
+        }
+        serde_json::to_writer(&mut writer, value).expect("validated record");
+    }
+    writer.write_all(b"]").expect("hash");
+    writer.flush().expect("hash");
+    drop(writer);
+    digest_hex(&sink.0.finalize())
+}
+
+/// 将已计算的摘要按原字节顺序展开为小写十六进制，保留前导零。
+pub fn digest_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(HEX[usize::from(byte >> 4)] as char);
+        text.push(HEX[usize::from(byte & 15)] as char);
     }
     text
 }

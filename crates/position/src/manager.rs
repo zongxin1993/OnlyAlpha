@@ -26,6 +26,7 @@ pub struct Manager {
     pub(crate) clusters: BTreeSet<String>,
     pub(crate) state: State,
     pub(crate) finite: Option<crate::PositionPrefix>,
+    pub(crate) minute: Option<onlyalpha_domain::execution_history::ExecutionHistory>,
     pub(crate) checkpoint_cache: OnceLock<Arc<CachedCheckpoint>>,
 }
 #[cfg(test)]
@@ -97,6 +98,7 @@ impl Manager {
             clusters,
             state: State::default(),
             finite: None,
+            minute: None,
             checkpoint_cache: OnceLock::new(),
         })
     }
@@ -276,10 +278,34 @@ impl Manager {
         state["commands"] = self.state.commands.record();
         state
     }
+    /// 仅用于已冻结的单标的现货或永续分钟回放，保留原成交及资金费规则。
+    pub fn new_minute_replay(config: Value) -> Result<Self, Error> {
+        let mut owner = Self::new(config)?;
+        if !matches!(owner.config["schema_version"].as_u64(), Some(2 | 3))
+            || owner.instruments.len() != 1
+            || owner.clusters.len() != 1
+        {
+            return Err(err("POSITION_MINUTE_CONFIGURATION"));
+        }
+        owner.minute = Some(onlyalpha_domain::execution_history::ExecutionHistory::new(
+            "POSITION",
+            &owner.config,
+        ));
+        Ok(owner)
+    }
     /// New-risk admission only. Existing accepted observations and close processing must continue.
     pub fn admit_new_risk(&self) -> Result<(), Error> {
         if self.finite.is_some() {
             return self.check_finite_capacity();
+        }
+        if let Some(history) = &self.minute {
+            if self.state.allocations.len() > 256
+                || self.state.reservations.len() > 512
+                || self.state.commands.len() != history.len()
+            {
+                return Err(err("POSITION_CAPACITY"));
+            }
+            return Ok(());
         }
         if self.state.journal.len() >= MAX_JOURNAL
             || onlyalpha_json::measure(&self.state.journal, MAX_JOURNAL_BYTES).is_err()
@@ -352,6 +378,7 @@ impl Manager {
             clusters: self.clusters.clone(),
             state: self.state.clone(),
             finite: self.finite.clone(),
+            minute: self.minute.clone(),
             // Every successful command records a new immutable journal state.
             // Failure leaves the receiver and its existing memo untouched.
             checkpoint_cache: OnceLock::new(),
@@ -393,6 +420,8 @@ impl Manager {
                 candidate.state.sequence,
             )?;
             candidate.check_finite_capacity()?;
+        } else if let Some(history) = &mut candidate.minute {
+            history.try_push(Arc::new(command.clone()), None, candidate.state.sequence)?;
         } else {
             candidate.state.journal.push(command.clone());
         }

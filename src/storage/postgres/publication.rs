@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     admission::{AuthenticatedSubject, CommandId, RunCommandKind},
+    memory::MemoryReservation,
     publication::{self, Member, Prepared, References},
     runtime_generation::VerifiedExecution,
     storage::sha256_hex,
@@ -17,6 +18,7 @@ use onlyalpha_json::{Value, json, parse_record};
 use std::fmt;
 use tokio_postgres::{Transaction, error::SqlState};
 
+mod blocks;
 mod readback;
 mod status;
 pub(crate) use status::snapshot;
@@ -121,28 +123,50 @@ pub(crate) struct Inventory {
     manifest: String,
     fingerprint: String,
     digests: Vec<String>,
+    layouts: Vec<blocks::Layout>,
     causal: String,
 }
 
-const MAX_BODY: usize = publication::LIMIT;
+impl Inventory {
+    pub(crate) fn storage_bytes(
+        &self,
+        largest: usize,
+    ) -> std::result::Result<(usize, usize), publication::Error> {
+        let mut metadata = 0usize;
+        let mut frame = 0usize;
+        for layout in &self.layouts {
+            let index = layout.header("").len();
+            metadata = metadata
+                .checked_add(index)
+                .and_then(|n| n.checked_add(layout.count() as usize * std::mem::size_of::<usize>()))
+                .ok_or(publication::Error::BudgetExceeded)?;
+            frame = frame.max(index);
+        }
+        Ok((
+            metadata,
+            frame.max(if metadata == 0 {
+                largest
+            } else {
+                blocks::BLOCK
+            }),
+        ))
+    }
+}
 
 /// 在进入单写会话前完成大正文摘要。索引按候选顺序对应，清单按键排序。
 pub(crate) fn inventory(binding: &str, members: &[Member]) -> Result<Inventory> {
     if members.len() != 4 {
         return Err(Error::Integrity);
     }
-    let mut total = 0usize;
+    publication::member_bytes(members.iter().map(|m| m.content.len()))
+        .map_err(|_| Error::BudgetExceeded)?;
     let mut digests = Vec::with_capacity(4);
     let mut descriptors = Vec::with_capacity(4);
+    let backtest = members.iter().any(|m| m.key == "execution_facts");
+    let mut layouts = Vec::with_capacity(4);
     let mut causal = None;
     for member in members {
-        total = total
-            .checked_add(member.content.len())
-            .ok_or(Error::BudgetExceeded)?;
-        if total > MAX_BODY
-            || member.descriptor.len() > publication::DESCRIPTOR_LIMIT
-            || member.key.len() > 512
-        {
+        if member.descriptor.len() > publication::DESCRIPTOR_LIMIT || member.key.len() > 512 {
             return Err(Error::BudgetExceeded);
         }
         let descriptor = parse_record(member.descriptor.as_bytes(), publication::DESCRIPTOR_LIMIT)
@@ -155,7 +179,9 @@ pub(crate) fn inventory(binding: &str, members: &[Member]) -> Result<Inventory> 
         {
             return Err(Error::Integrity);
         }
-        let digest = sha256_hex(member.content.as_bytes());
+        let layout = blocks::Layout::plan(&member.content, backtest)?;
+        let digest = sha256_hex(layout.header(&member.content).as_bytes());
+        layouts.push(layout);
         if member.key == "causal_evidence" {
             causal = Some(digest.clone());
         }
@@ -170,6 +196,7 @@ pub(crate) fn inventory(binding: &str, members: &[Member]) -> Result<Inventory> 
         manifest,
         fingerprint,
         digests,
+        layouts,
         causal: causal.ok_or(Error::Integrity)?,
     })
 }
@@ -213,24 +240,35 @@ pub(crate) async fn read(
     kind: RunCommandKind,
     run: &CommandId,
 ) -> Result<Published> {
-    Ok(read_retaining(session, subject, kind, run, ()).await?.0)
+    Ok(
+        read_retaining(session, subject, kind, run, reserve_reader()?)
+            .await?
+            .0,
+    )
+}
+
+// 独立读取和提交确认恢复没有常驻响应队列，二者共享读取额度。
+fn reserve_reader() -> Result<MemoryReservation> {
+    static READERS: std::sync::LazyLock<crate::memory::MemoryManager> =
+        std::sync::LazyLock::new(publication::report_manager);
+    publication::reserve_report(&READERS).map_err(|_| Error::BudgetExceeded)
 }
 
 /// 读取额度随原件一起移入阻塞验算，等待者退出也不会提前释放。
-pub(crate) async fn read_retaining<T: Send + 'static>(
+pub(crate) async fn read_retaining(
     mut session: AuthoritySession,
     subject: &AuthenticatedSubject,
     kind: RunCommandKind,
     run: &CommandId,
-    retained: T,
-) -> Result<(Published, T)> {
+    mut retained: MemoryReservation,
+) -> Result<(Published, MemoryReservation)> {
     if !session.is_reader() {
         return Err(Error::Denied);
     }
     let captured = session
         .snapshot(async |authority| {
             Scope::new(authority.semantic_store(), subject.id(), kind, run)
-                .capture(authority.sql())
+                .capture(authority.sql(), &mut retained)
                 .await
         })
         .await?;
@@ -244,7 +282,7 @@ async fn observe(
     subject: &AuthenticatedSubject,
     kind: RunCommandKind,
     run: &CommandId,
-) -> Result<Observation<readback::Captured>> {
+) -> Result<Observation<(readback::Captured, MemoryReservation)>> {
     let result = session
         .durable(async |authority| {
             match success::inspect(authority, subject.id(), kind, run).await? {
@@ -257,10 +295,11 @@ async fn observe(
                 }
                 None => {
                     let scope = Scope::new(authority.semantic_store(), subject.id(), kind, run);
+                    let mut held = reserve_reader()?;
                     let stored = authority
-                        .job_publisher(async |tx| scope.capture(tx).await)
+                        .job_publisher(async |tx| scope.capture(tx, &mut held).await)
                         .await?;
-                    Ok(Observation::Published(stored))
+                    Ok(Observation::Published((stored, held)))
                 }
             }
         })
@@ -286,7 +325,9 @@ pub(crate) async fn recover(
     let observed = observe(&mut session, subject, kind, run).await?;
     session.release_writer().await?;
     Ok(match observed {
-        Observation::Published(captured) => Observation::Published(captured.verify().await?),
+        Observation::Published((captured, held)) => {
+            Observation::Published(captured.verify_retaining(held).await?.0)
+        }
         Observation::Unpublished(fact) => Observation::Unpublished(fact),
         Observation::Unresolved => Observation::Unresolved,
     })
@@ -356,19 +397,29 @@ async fn insert(tx: &Transaction<'_>, claim: &Claim, prepared: &Prepared) -> Res
     let (_, job) = attempt::tables(claim.kind());
     let run = claim.run_id().as_str();
     let inventory = &prepared.inventory;
-    for (member, digest) in prepared.members.iter().zip(&inventory.digests) {
-        tx.execute(
-            sql::INSERT_MEMBER,
-            &[
-                &job,
-                &run,
-                &member.key,
-                &member.descriptor,
-                &member.content,
-                digest,
-            ],
-        )
-        .await?;
+    for ((member, digest), layout) in prepared
+        .members
+        .iter()
+        .zip(&inventory.digests)
+        .zip(&inventory.layouts)
+    {
+        let header = (0i32, layout.header(&member.content), digest.as_str());
+        for (index, body, pin) in std::iter::once(header).chain(layout.blocks(&member.content)) {
+            tx.execute(
+                sql::INSERT_MEMBER,
+                &[
+                    &job,
+                    &run,
+                    &member.key,
+                    &member.descriptor,
+                    &body,
+                    &pin,
+                    &index,
+                    &layout.count(),
+                ],
+            )
+            .await?;
+        }
     }
     tx.execute(
         sql::INSERT_PUBLICATION,

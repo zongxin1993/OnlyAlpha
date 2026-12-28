@@ -88,6 +88,7 @@ pub(super) enum Purpose {
 pub(super) struct Supervisor<T, E> {
     pub slot: usize,
     pub started: Instant,
+    pub runtime_limit: Duration,
     pub events: Sender<Event<T, E>>,
     pub stop: oneshot::Receiver<()>,
     pub purpose: Purpose,
@@ -233,7 +234,12 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
         let stopped = cancelled.clone();
         let handoff = Arc::new(Mutex::new(None));
         let child = handoff.clone();
-        let mut start = task::spawn_blocking(move || {
+        // Linux 下 PDEATHSIG 绑定创建线程。长作业单独留住该线程到回收，
+        // 避免让整个阻塞线程池都按最长历史区间保活。
+        let retain_parent = cfg!(target_os = "linux") && self.runtime_limit > LIMIT;
+        let (parent, reaped) = oneshot::channel::<()>();
+        let (launched, mut start) = oneshot::channel();
+        let launcher = task::spawn_blocking(move || {
             let mut spawn_error = None;
             let result = launch(Launch {
                 child: &child,
@@ -241,7 +247,9 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
                 stopped: &stopped,
                 deadline,
             });
-            (result, spawn_error)
+            if launched.send((result, spawn_error)).is_ok() && retain_parent {
+                let _ = reaped.blocking_recv();
+            }
         });
         let mut pending = false;
         let joined = tokio::select! {
@@ -265,7 +273,7 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
                 }
             }
         };
-        // 只在启动任务汇合后读取，控制线程不会等待仍在 spawn 内持有的锁。
+        // 只在启动调用交接或异常退出后读取，控制线程不会等待仍在 spawn 内持有的锁。
         // 中毒反映的是线程异常，不能用它丢弃已交回的原句柄。
         let child = handoff.lock().unwrap_or_else(|e| e.into_inner()).take();
         if !pending && (joined.is_err() || Instant::now() >= end) {
@@ -299,7 +307,8 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
             abort = self.stopped();
         }
         let (dispatch, permission) = Dispatch::new(end);
-        let (window_tx, window) = watch::channel(None);
+        // 只有成功发送获准请求后，Gate 才会切换到按历史长度计算的时限。
+        let (window_tx, window) = watch::channel(Some(end));
         let gate = Gate {
             slot: self.slot,
             purpose: self.purpose,
@@ -337,6 +346,8 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
             reservation,
         };
         self.monitor(running, wait).await;
+        drop(parent);
+        let _ = launcher.await;
     }
 
     fn stopped(&mut self) -> bool {
@@ -365,7 +376,7 @@ impl<T: Send + 'static, E: Send + 'static> Supervisor<T, E> {
             mut pending,
             reservation,
         } = running;
-        let end = self.started + LIMIT;
+        let end = self.started + self.runtime_limit;
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut completed = None;
