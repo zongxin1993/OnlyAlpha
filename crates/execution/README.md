@@ -16,6 +16,10 @@
 
 ## 公开接口
 
+带 `minute_input_pin` 的冻结永续回测在配置的 `perpetual.source_rows` 中接收 [EconomicPages](../domain/src/execution_history/pages.rs) 原页。[来源校验](src/perpetual.rs)按报告窗口核对每分钟的普通 MARK 和 INDEX、原文摘要与显式资金费原对。`Components::configuration_fingerprint` 按展开的原始配置计算身份。[经济结果](src/backtest_result.rs)的 `scope.perpetual.source_rows` 仅留页目录。[有限结果复核](src/finite_result.rs)从调用方冻结配置重算目录，逐项核对普通事实的身份、原文、角色、可见时点和不同身份总数，按原资金费对复演账户和准入。目录和旧的展开数组均不能代替分钟配置原页。其他永续配置保留原有来源数组和修订链。
+
+[分钟永续工作态](src/working.rs) 用位图记录已交付的 MARK，资金费和券商回报通过校验后才安装候选状态。`WorkingState::state` 从冻结原页按实际交付记录还原历史。`finish_with_input_pages` 接收完整有序的输入页并核对原交易身份，缺页、错序或绑定冲突均拒绝。`CompletedWorkingState::state` 首次查询时从完成事实页还原历史并缓存。`CompletedWorkingState::funding` 直接借用资金费明细，其他模型返回 null。冷读按账户命令关联的全局行号回查原页，独立复演核对全部估值和保证金义务。
+
 [冻结现货分钟回测](src/working.rs) 的估值输入绑定原始行情的页号、全局行号和单行摘要。完成时用执行输入页核对每笔成交，用账户重放结果核对权益页与业绩引用。任一引用与原件不符即拒绝。其他现货会话继续核验原账户检查点。
 
 [工作态](src/working.rs) 的 `WorkingStep::into_input` 消费已成功应用的步骤并取回原始输入。`CompletedWorkingState::into_result_parts` 仅消费已复核的完成态，依次交出完整经济结果、账户检查点和权益点。两者优先移交所有权，共享原件仍有人持有时才复制。它们不提供未发布候选的持久化或恢复入口。
@@ -39,6 +43,8 @@ schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/tr
 [`WorkingState::recorded_order_commands`](src/working.rs) 借用当前已提交前缀的 Order 命令，按日志原序迭代。未安装的候选不进入序列，工作状态失效后拒绝读取。
 
 [`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs) 提供尚未发布的内存工作状态。准入风险拒绝和新开仓所需保证金数据缺证保留当前经济前缀。schema 3 的 MARK、INDEX、FUNDING、成交和终态使用原凭据。schema 4 的多币种事务在候选前缀成功后才安装。Prepared、Store Ready 和外部派发权限仍由对应宿主管理。
+
+[`Components::new`](src/components.rs) 和 [`WorkingState::for_run`](src/working.rs) 接受配置正文 `Value` 或只读的 `Arc<Value>`。每次装配独立校验原件。`WorkingState::perpetual_source_cut` 返回当前工作态已核验的永续行情切片，非永续配置或失效工作态返回错误。共享切片不授予逐笔应用权限。
 
 [`Error::is_admission_rejection`](src/model.rs) 识别准入写入前的拒单。超过冻结保证金档位或已有委托的预留无法覆盖最坏成交顺序时，保留原拒单原因和经济前缀，继续处理后续可证成交与撤单。
 
@@ -83,6 +89,8 @@ BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT �
 在被动行上调用 `ProjectionData::transcript` 得到 [TranscriptDraft](src/backtest_result.rs)。它提供来源、统计、明细和诊断，可用 `record()` 取得副本或用 `into_record()` 取走数据。封存、结果指纹和最终身份由持有实际 Ready 来源的结果入口生成。
 
 [`verify_finite_backtest_result`](src/finite_result.rs) 接收 `WorkingState::finish` 留存的经济正文与 Account checkpoint，以及受信的冻结配置、Kernel 工件指纹、输入指纹和起止纳秒。它校验有序执行输入和原事实关联，核对永续 Broker、MARK、FUNDING 正文与冻结来源绑定。永续订单核对准入时可见的 MARK 和 Margin 前缀，再用生产 Order 命令重建各输入前缀并比对完整终态快照。永续或配置风控规则的作业复用生产操作处理程序检查截至最后一次准入的执行前缀，核对当时的维护状态、资金与风控限制。实际原件凭据在 `WorkingState::check_original_input` 中校验。校验复用 Position、Margin、Settlement 和 StrategyLedger 的所属计算，核对 Account 命令、逐点权益、各 cluster 时间线和对账。`VerifiedFiniteBacktestResult` 通过 `equity_points()` 提供逐 Account 点的执行前缀、账户序号、NAV、高水位和回撤，通过 `closed_cycles()` 提供各 cluster 的平仓周期数。缺失字段、非规范金额或关联不符时返回 `Error`。调用方负责验证行情耗尽、Runtime 和 Strategy 的完成证据与正式发布。
+
+[`VerifiedFiniteBacktestResult::into_equity_points`](src/finite_result.rs) 消费核验结果并移交完整权益序列。若还需要平仓周期数，须在移交前读取。
 
 配置 5 通过 [`Components::verify_next_open_result`](src/finite_result.rs) 复核留存的经济正文和检查点。调用方须提供 Run、冻结执行绑定、经济政策、时间窗口和 Broker 已核对的协议日志。准入和应用回执必须与有序执行输入、原事务及 Run 下的载荷摘要相符。完整验证由 [Runtime 回调复演](../runtime/src/trading/backtest/completion.rs) 按冻结请求和原政策执行。配置 5 不支持下述归因和逐笔仓位周期扩展。
 

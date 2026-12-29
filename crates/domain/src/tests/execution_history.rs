@@ -233,6 +233,10 @@ fn economic_pages_verify_original_rows_and_reject_reordered_or_resealed_pages() 
         |record: &Value| economic_page_rows(record, 257)?.collect::<Result<Vec<_>, HistoryError>>();
     assert_eq!(decode(&original).unwrap(), rows);
     let reference = page_reference("execution_facts.inputs", &rows.iter().collect::<Vec<_>>());
+    assert_eq!(
+        verified_page_reference("execution_facts.inputs", &original).unwrap(),
+        reference
+    );
     for (i, page) in original["pages"].as_array().unwrap().iter().enumerate() {
         assert_eq!(reference["pages"][i]["sha256"], page["sha256"]);
     }
@@ -240,6 +244,7 @@ fn economic_pages_verify_original_rows_and_reject_reordered_or_resealed_pages() 
     let mut bad = original.clone();
     bad["pages"].as_array_mut().unwrap().swap(0, 1);
     assert!(decode(&bad).is_err());
+    assert!(verified_page_reference("execution_facts.inputs", &bad).is_err());
     bad = original.clone();
     bad["pages"][2]["body"] = encode_page_body(b"[]");
     bad["pages"][2]["sha256"] = json!(record_digest(&json!([])));
@@ -250,4 +255,70 @@ fn economic_pages_verify_original_rows_and_reject_reordered_or_resealed_pages() 
     bad = original;
     bad["pages"][0]["body"] = json!("[]");
     assert!(decode(&bad).is_err());
+}
+
+#[test]
+fn economic_ranges_check_covered_pages_at_global_offsets_and_preserve_errors() {
+    let rows = (0..257)
+        .map(|index| json!({"index":index}))
+        .collect::<Vec<_>>();
+    let mut record = EconomicPages::encode(rows.clone());
+    let read = |record: &Value, range| {
+        economic_page_range(record, rows.len(), range)?.collect::<Result<Vec<_>, HistoryError>>()
+    };
+    for range in [
+        0..0,
+        77..77,
+        128..128,
+        257..257,
+        127..129,
+        128..256,
+        129..257,
+    ] {
+        assert_eq!(read(&record, range.clone()).unwrap(), rows[range]);
+    }
+    assert!(read(&record, 0..258).is_err());
+    assert!(
+        read(
+            &record,
+            std::ops::Range {
+                start: 200,
+                end: 199
+            }
+        )
+        .is_err()
+    );
+    assert!(read(&record, usize::MAX..usize::MAX).is_err());
+    record["pages"][1]["first"] = json!(0);
+    assert!(read(&record, 129..130).is_err());
+    assert!(read(&record, 127..129).is_err());
+    assert_eq!(read(&record, 256..257).unwrap(), rows[256..]);
+    assert!(verified_page_reference("source", &record).is_err());
+}
+
+#[test]
+fn economic_prefix_reads_the_same_row_before_and_after_sealing() {
+    let mut pages = EconomicPages::default();
+    assert_eq!(pages.get(0), Err(HistoryError::Sequence));
+    for index in 0..127 {
+        pages.push(json!({"sequence":index}));
+    }
+    assert!(pages.sealed_pages().is_empty());
+    let mut pending = pages.get(126).unwrap();
+    pending["sequence"] = json!(0);
+    assert_eq!(pages.get(126).unwrap()["sequence"], 126);
+    pages.push(json!({"sequence":127}));
+    pages.push(json!({"sequence":128}));
+    assert_eq!(pages.sealed_pages().len(), 1);
+    assert_eq!(pages.sealed_pages()[0]["count"], 128);
+    for index in [0, 126, 127, 128] {
+        assert_eq!(pages.get(index).unwrap()["sequence"], index);
+    }
+    assert_eq!(pages.get(129), Err(HistoryError::Sequence));
+    let record = pages.finish();
+    let tail = economic_page_range(&record, 129, 127..129)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(tail, [json!({"sequence":127}), json!({"sequence":128})]);
 }

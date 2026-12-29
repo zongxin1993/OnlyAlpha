@@ -2708,11 +2708,17 @@ def local_backend_selection(name, found, case):
     return {case} if case is not None else selected
 
 
-def build_settings(name, *, local=False):
+def build_settings(name, *, local=False, usdm_history=False):
     selectors = {"lib": ["--lib"], "bin": ["--bin", "OnlyAlpha"]}
     command = [*test_command(), *selectors[name]] if name in selectors else test_command(name)
     if local:
         command.extend(("--offline", *TEST_PROFILE))
+    if usdm_history:
+        if not local or name != "lib":
+            raise ValueError("永续扩窗优化仅用于本机根库单测")
+        # 延用 test 的断言、溢出检查和第三方依赖配置，只优化扩窗用到的工作区代码。
+        command.extend(("--config", "profile.test.opt-level=3",
+                        "--config", "profile.test.incremental=false"))
     return ([*command, "--no-run", "--message-format=json-render-diagnostics"], clean_environment())
 
 
@@ -2767,12 +2773,13 @@ def backend_artifacts(records, name, root, directory, *, profile="debug"):
 class HostTarget:
     """只复用本次锁定构建的目标，不缓存运行角色、夹具或测试结果。"""
 
-    def __init__(self, name, required, *, local=False):
+    def __init__(self, name, required, *, local=False, usdm_history=False):
         self.name = name
         self.local = local
+        self.usdm_history = usdm_history
         self.source_checks = 0
         self.source = self.read_source()
-        self.settings = build_settings(name, local=True)
+        self.settings = build_settings(name, local=True, usdm_history=self.usdm_history)
         command, settings = self.settings
         start = time.monotonic()
         output = subprocess.check_output(command, cwd=ROOT, env=settings, text=True)
@@ -2822,7 +2829,7 @@ class HostTarget:
         # 快测在构建前后和整组结束核对源码。受控目标仍逐次重读。
         if not self.local or final:
             self.verify_source(final=final)
-        if build_settings(self.name, local=True) != self.settings:
+        if build_settings(self.name, local=True, usdm_history=self.usdm_history) != self.settings:
             raise ValueError("宿主测试构建配置已改变")
         self.verify_file()
 
@@ -3460,15 +3467,18 @@ def verify_backend_targets(metadata):
 
 USDM_HISTORY_CASE = ("runtime_generation::minute::probe::tests::"
                      "official_usdm_five_days_settle_the_position_at_the_precise_midnight_cutoff")
+USDM_SLICES_CASE = "runtime_generation::minute::probe::tests::official_usdm_sliced_holding_reopens_each_day"
 
 
 def run_usdm_history(directory, window):
     root = Path(directory).resolve(strict=True)
     if not (root / "manifest.json").is_file():
         raise ValueError("缺少币安离线原件清单 manifest.json")
-    if window != "inputs" and not (window.isascii() and window.isdecimal() and 6 <= int(window) <= 730):
-        raise ValueError("扩窗天数应在 6 至 730 之间，核对两年输入请指定 inputs")
-    return run_backend_tests("lib", USDM_HISTORY_CASE, usdm_history=(str(root), window))
+    if window not in {"debug-5", "debug-30", "inputs", "slices-5", "slices-30", "slices-183", "slices-365", "slices-730"} and not (
+            window.isascii() and window.isdecimal() and 5 <= int(window) <= 730):
+        raise ValueError("连续策略回测使用 5 至 730 天，常规构建对照用 debug-5/30，输入核对用 inputs，分片持有基准用 slices-5/30/183/365/730")
+    case = USDM_SLICES_CASE if window.startswith("slices-") else USDM_HISTORY_CASE
+    return run_backend_tests("lib", case, usdm_history=(str(root), window))
 
 
 def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_history=None):
@@ -3509,7 +3519,8 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_hi
             passed += len(LOCAL_PREFLIGHT_CASES)
             continue
         with backend_output():
-            host = HostTarget(name, required.get(name), local=True)
+            optimized = usdm_history is not None and not usdm_history[1].startswith("debug-")
+            host = HostTarget(name, required.get(name), local=True, usdm_history=optimized)
             selected = local_backend_selection(name, host.found, case)
             if lib_cases is not None:
                 if not lib_cases <= selected:
@@ -3517,9 +3528,11 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_hi
                 selected = lib_cases
             test_env = {"RUST_TEST_THREADS": "1"}
             if usdm_history is not None:
-                if name != "lib" or selected != {USDM_HISTORY_CASE}:
+                expected = USDM_SLICES_CASE if usdm_history[1].startswith("slices-") else USDM_HISTORY_CASE
+                if name != "lib" or selected != {expected}:
                     raise ValueError("扩窗原件仅供指定的永续回测单测读取")
-                test_env["ONLYALPHA_TEST_USDM_HISTORY"], test_env["ONLYALPHA_TEST_USDM_WINDOW"] = usdm_history
+                test_env["ONLYALPHA_TEST_USDM_HISTORY"] = usdm_history[0]
+                test_env["ONLYALPHA_TEST_USDM_WINDOW"] = usdm_history[1].removeprefix("debug-")
             status = host.run(test_env, selected=selected)
             if status:
                 return status

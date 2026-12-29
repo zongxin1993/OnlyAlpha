@@ -21,6 +21,8 @@ pub fn minute_bar_reference(row: usize, bar: &onlyalpha_domain::market::OnlyBar)
 }
 
 const PERPETUAL_RECONCILING: &str = "EXECUTION_PERPETUAL_RECONCILING";
+const MINUTE_HISTORY: [&str; 4] = ["inputs", "sources", "transactions", "valuation_sources"];
+const MINUTE_FACTS: [&str; 3] = ["funding", "boundaries", "broker_facts"];
 
 pub(crate) fn finite_input_fingerprint(
     binding: Option<&str>,
@@ -108,6 +110,7 @@ pub struct WorkingState {
 /// ```
 pub struct CompletedWorkingState {
     state: Value,
+    expanded_state: OnceLock<Value>,
     result: Value,
     account_checkpoint: Arc<Value>,
     equity_points: Vec<Value>,
@@ -127,6 +130,7 @@ pub struct ReplayCheck<'a> {
 
 #[derive(Default)]
 struct FinishEvidence<'a> {
+    input_pages: Option<&'a Value>,
     cuts: Option<(AttributionOwnerCut, AttributionOwnerCut)>,
     observations: Option<Vec<CashFillObservation>>,
     broker_head: Option<&'a str>,
@@ -188,7 +192,35 @@ impl CompletedWorkingState {
         )
     }
     pub fn state(&self) -> &Value {
-        &self.state
+        let scope = &self.result["scope"];
+        if scope["schema_version"] != 3 || scope.get("minute_input_pin").is_none() {
+            return &self.state;
+        }
+        self.expanded_state.get_or_init(|| {
+            let mut state = self.state.clone();
+            let count = self.result["manifest"]["inputs"]
+                .as_array()
+                .expect("verified inputs")
+                .len();
+            let rows = onlyalpha_domain::execution_history::economic_page_rows(
+                &self.result["facts"],
+                count,
+            )
+            .expect("verified minute facts");
+            for row in rows {
+                let mut row = row.expect("verified minute fact");
+                if row["input"]["op"] == "MARK" {
+                    let fact = row["input"]["payload"]["fact"].take();
+                    let key = fact["fact_id"].as_str().expect("verified MARK").to_owned();
+                    state["execution"]["perpetual"]["marks"][key] = fact;
+                }
+            }
+            state
+        })
+    }
+    /// 直接借用已完成的永续资金费入账明细。其他配置返回 null，无需展开估值历史。
+    pub fn funding(&self) -> &Value {
+        &self.state["execution"]["perpetual"]["funding"]
     }
     pub fn result(&self) -> &Value {
         &self.result
@@ -252,6 +284,7 @@ impl WorkingState {
         Ok(state)
     }
     fn with_owners(mut owners: Components) -> Result<Self, Error> {
+        owners.enable_minute_marks()?;
         if owners.next_open_model.is_some() {
             owners.cash_owners = Some(crate::components::CashOwners {
                 fee: Arc::new(crate::components::fee_owner(&owners.config)?),
@@ -263,7 +296,7 @@ impl WorkingState {
                 owners.settlement_owner()?,
             ));
         }
-        let configuration_fingerprint = hash(owners.configuration());
+        let configuration_fingerprint = owners.configuration_fingerprint()?;
         Ok(Self {
             configuration_fingerprint,
             seal: Arc::new(()),
@@ -277,11 +310,16 @@ impl WorkingState {
             healthy: true,
         })
     }
-    pub fn for_run(configuration: Value, binding: &str) -> Result<Self, Error> {
+    pub fn for_run(configuration: impl Into<Arc<Value>>, binding: &str) -> Result<Self, Error> {
         fp(&json!(binding))?;
-        let mut owner = Self::new(configuration)?;
+        let mut owner = Self::with_owners(Components::new(configuration)?)?;
         owner.evidence_binding = Some(binding.into());
         Ok(owner)
+    }
+    /// 本工作态已核实的只读永续行情切片。逐笔应用仍须另行核实原件和场所事实。
+    pub fn perpetual_source_cut(&self) -> Result<Arc<crate::MarketSourceCut>, Error> {
+        self.ready()?;
+        self.owners.funding_cut()
     }
     pub fn admission(&self, order: &str) -> Result<Arc<MemoryAdmission>, Error> {
         self.ready()?;
@@ -611,6 +649,71 @@ impl WorkingState {
         self.owners = candidate;
     }
 
+    // 原件关联、序列和别名已在完整前缀核验。资金费与券商回报只读写本次身份，
+    // 其余入账状态仍由原处理程序校验。候选不持有可变的历史记录。
+    fn minute_candidate(&self, input: &Value) -> Result<Components, Error> {
+        fn without(record: &Value, skip: &[&str]) -> Value {
+            Value::Object(
+                record
+                    .as_object()
+                    .expect("execution metadata")
+                    .iter()
+                    .filter(|(name, _)| {
+                        name.as_str() != "perpetual" && !skip.contains(&name.as_str())
+                    })
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect(),
+            )
+        }
+        let prior = &self.owners.meta;
+        let mut view = without(prior, &MINUTE_HISTORY);
+        let previous = &prior["perpetual"];
+        let mut next = without(previous, &MINUTE_FACTS);
+        for family in MINUTE_FACTS {
+            next[family] = json!({});
+        }
+        let mut select = |family: &str, key: &str| {
+            if let Some(entry) = previous[family].get(key) {
+                next[family][key] = entry.clone();
+            }
+        };
+        let payload = &input["payload"];
+        if input["op"] == "FUNDING" {
+            let cut = self.owners.funding_cut()?;
+            select("funding", id(&payload["fact"]["fact_id"])?);
+            select(
+                "boundaries",
+                &crate::perpetual::funding_slot_key(&cut, &payload["fact"])?,
+            );
+        } else {
+            select("broker_facts", text(&payload["broker"]["id"])?);
+        }
+        view["perpetual"] = next;
+        let mut candidate = self.owners.clone_data();
+        candidate.meta = Arc::new(view);
+        Ok(candidate)
+    }
+
+    fn install_minute_candidate(&mut self, mut candidate: Components) {
+        let prior = Arc::make_mut(&mut self.owners.meta);
+        let next = Arc::make_mut(&mut candidate.meta);
+        for family in MINUTE_HISTORY {
+            next[family] = prior[family].take();
+        }
+        for family in MINUTE_FACTS {
+            let Value::Object(changes) = next["perpetual"][family].take() else {
+                unreachable!("minute candidate index")
+            };
+            let mut previous = prior["perpetual"][family].take();
+            previous
+                .as_object_mut()
+                .expect("minute index")
+                .extend(changes);
+            next["perpetual"][family] = previous;
+        }
+        self.owners = candidate;
+    }
+
     fn apply_inner(
         &mut self,
         input: &Value,
@@ -645,8 +748,11 @@ impl WorkingState {
         } else if spot || perpetual_observation || perpetual_funding || finite {
             // An observed venue event can conflict with the current economic proof after
             // several owners have computed entries. Install those entries only together.
+            let minute = self.owners.minute_marks.is_some();
             let mut candidate = if finite {
                 self.cash_candidate(input)
+            } else if minute {
+                self.minute_candidate(input)?
             } else {
                 self.owners.clone_data()
             };
@@ -659,6 +765,8 @@ impl WorkingState {
                 Ok(()) => {
                     if finite {
                         self.install_cash_candidate(candidate);
+                    } else if minute {
+                        self.install_minute_candidate(candidate);
                     } else {
                         self.owners = candidate;
                     }
@@ -749,6 +857,7 @@ impl WorkingState {
     pub fn state(&self) -> Result<Value, Error> {
         self.ready()?;
         let mut data = self.owners.state_data();
+        self.owners.expand_minute_marks(&mut data["execution"])?;
         if let Some(cash) = &self.owners.cash_owners {
             cash.capture(&mut data["execution"]);
         }
@@ -876,6 +985,34 @@ impl WorkingState {
         .map(|finished| finished.completed)
     }
 
+    /// 按全局顺序核对已应用的分钟永续输入页，沿用同一次对账和账户收尾。
+    pub fn finish_with_input_pages(
+        self,
+        inputs: &Value,
+        binding: &Value,
+        initial_ns: i64,
+        final_ns: i64,
+        broker_head: Option<&str>,
+    ) -> Result<CompletedWorkingState, Error> {
+        if self.owners.config["schema_version"] != 3
+            || self.owners.config.get("minute_input_pin").is_none()
+        {
+            return Err(err("MEMORY_BINDING_MISMATCH"));
+        }
+        self.finish_inner(
+            &[],
+            binding,
+            initial_ns,
+            final_ns,
+            FinishEvidence {
+                input_pages: Some(inputs),
+                broker_head,
+                ..Default::default()
+            },
+        )
+        .map(|finished| finished.completed)
+    }
+
     /// Complete the same economic checks and extract the selected owner
     /// observations from this working replay. Runtime verifies the driver,
     /// source pins and bar phases before publishing an in-process read.
@@ -978,6 +1115,7 @@ impl WorkingState {
         check: Option<ReplayCheck<'_>>,
     ) -> Result<FinishOutput, Error> {
         let FinishEvidence {
+            input_pages,
             cuts,
             observations,
             broker_head,
@@ -985,15 +1123,28 @@ impl WorkingState {
         self.ready()?;
         fp(&binding["kernel_artifact"])?;
         fp(&binding["input_pin"])?;
-        if binding["configuration"] != hash(&self.owners.config)
+        if binding["configuration"] != self.configuration_fingerprint
+            || self
+                .owners
+                .config
+                .get("minute_input_pin")
+                .is_some_and(|pin| *pin != binding["input_pin"])
             || self.owners.next_open_model.is_some()
                 && self.evidence_binding.as_ref() != Some(&hash(binding))
         {
             return Err(err("MEMORY_BINDING_MISMATCH"));
         }
+        if self.owners.minute_marks.is_some() && input_pages.is_none() {
+            return Err(err("MEMORY_COMPLETION_INPUT_PAGES_REQUIRED"));
+        }
+        let count = if input_pages.is_some() {
+            boundary(usize::try_from(self.owners.sequence))?
+        } else {
+            inputs.len()
+        };
         if initial_ns > final_ns
-            || inputs.len() as u64 != self.owners.sequence
-            || self.owners.meta["inputs"].as_object().map(|m| m.len()) != Some(inputs.len())
+            || count as u64 != self.owners.sequence
+            || self.owners.meta["inputs"].as_object().map(|m| m.len()) != Some(count)
         {
             return Err(err("MEMORY_COMPLETION_PREFIX"));
         }
@@ -1030,18 +1181,32 @@ impl WorkingState {
         }
         let mut fee = crate::components::fee_owner(&self.owners.config)?;
         let mut expected = BTreeMap::new();
+        use onlyalpha_domain::execution_history::{EconomicPages, economic_page_rows};
+        use std::borrow::Cow;
         let mut transactions = Vec::with_capacity(inputs.len());
-        let mut input_hashes = Vec::with_capacity(inputs.len());
+        let mut paged = input_pages.map(|_| EconomicPages::default());
+        let mut paged_trades = Vec::new();
+        let mut input_hashes = Vec::with_capacity(count);
         let mut input_digest = Sha256::new();
         input_digest.update(b"[");
         let mut funding_prefixes = serde_json::Map::new();
-        let market_cut = inputs
-            .iter()
-            .any(|input| input["op"] == "FUNDING")
-            .then(|| self.owners.funding_cut())
-            .transpose()?;
+        let market_cut = (input_pages.is_some()
+            || inputs.iter().any(|input| input["op"] == "FUNDING"))
+        .then(|| self.owners.funding_cut())
+        .transpose()?;
         let mut seen_native_fills = std::collections::BTreeSet::new();
-        for (i, &input) in inputs.iter().enumerate() {
+        let invalid = |_| err("MEMORY_COMPLETION_PREFIX");
+        let rows: Box<dyn Iterator<Item = Result<Cow<'_, Value>, Error>> + '_> = match input_pages {
+            Some(pages) => Box::new(
+                economic_page_rows(pages, count)
+                    .map_err(invalid)?
+                    .map(move |v| v.map(Cow::Owned).map_err(invalid)),
+            ),
+            None => Box::new(inputs.iter().map(|&v| Ok(Cow::Borrowed(v)))),
+        };
+        for (i, row) in rows.enumerate() {
+            let original = row?;
+            let input = original.as_ref();
             let sequence = i as u64 + 1;
             // 同一份规范字节同时核对交易身份和整个有序输入数组的摘要。
             let canonical = onlyalpha_json::compact_bytes(input);
@@ -1090,7 +1255,17 @@ impl WorkingState {
                     funding_prefixes.insert(identity.into(), original.clone());
                 }
             }
-            transactions.push((transaction, input["op"] == "FILL" && !duplicate));
+            let trade = input["op"] == "FILL" && !duplicate;
+            if let Some(pages) = &mut paged {
+                let mut fact = json!({"sequence":sequence,"transaction":transaction});
+                fact["input"] = original.into_owned();
+                if trade {
+                    paged_trades.push(fact.clone());
+                }
+                pages.push(fact);
+            } else {
+                transactions.push((transaction, trade));
+            }
         }
         drop(seen_native_fills);
         input_digest.update(b"]");
@@ -1119,7 +1294,7 @@ impl WorkingState {
             self.owners.precision,
             boundary(self.owners.account.checkpoint_fee_commands(account))?,
         )?;
-        let mut source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":hash(&self.owners.config),"inputs":input_digest,"rows":inputs.len()});
+        let mut source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":self.configuration_fingerprint,"inputs":input_digest,"rows":count});
         if let Some(head) = broker_head {
             source["broker_source_head"] = json!(head);
         }
@@ -1129,7 +1304,7 @@ impl WorkingState {
         let reconciliation = json!({"schema_version":1,"source":source,"status":if differences.is_empty(){"MATCHED"}else{"MISMATCHED"},"totals":totals,"differences":differences});
         let initial = OnlyTimestamp::from_unix_nanos(initial_ns.into());
         let final_time = OnlyTimestamp::from_unix_nanos(final_ns.into());
-        let mut manifest = json!({"schema_version":1,"configuration":hash(&self.owners.config),"kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],"initial_time":initial.to_record(),"final_time":final_time.to_record()});
+        let mut manifest = json!({"schema_version":1,"configuration":self.configuration_fingerprint,"kernel_artifact":binding["kernel_artifact"],"input_pin":binding["input_pin"],"initial_time":initial.to_record(),"final_time":final_time.to_record()});
         manifest["inputs"] =
             Value::Array(input_hashes.iter().cloned().map(Value::String).collect());
         let make_rows = |transactions: Vec<(String, bool)>| {
@@ -1218,12 +1393,21 @@ impl WorkingState {
         };
         let (performance, equity_points) = replayed;
         let (facts, trades) = rows;
-        let result = header?.assemble(performance, facts, trades).into_record();
+        let result = if let Some(pages) = paged {
+            let mut result = header?.with_counts(performance, count, paged_trades.len());
+            result["account_equity_timeline"] = result["runtime_performance"]["timeline"].clone();
+            result["facts"] = pages.finish();
+            result["trades"] = Value::Array(paged_trades);
+            result
+        } else {
+            header?.assemble(performance, facts, trades).into_record()
+        };
         if result["run"]["status"] != "COMPLETED" {
             return Err(err("MEMORY_ECONOMIC_COMPLETION_REFUSED"));
         }
         let (state, account_checkpoint) = completed_state?;
         let completed = CompletedWorkingState {
+            expanded_state: OnceLock::new(),
             result,
             account_checkpoint,
             equity_points,
@@ -1390,6 +1574,7 @@ impl WorkingState {
         }
         Ok(FinishOutput::Complete(Box::new(FinishedWorkingReplay {
             completed: CompletedWorkingState {
+                expanded_state: OnceLock::new(),
                 result,
                 account_checkpoint,
                 equity_points: equity,
@@ -1403,14 +1588,7 @@ impl WorkingState {
 // Project the Account owner's actual complete timeline once. This is the same
 // prefix/high-water/drawdown relation used by the existing result reader, with
 // Account's own drawdown reducer and final summary as the numerical authority.
-pub(crate) fn equity_points<'a>(
-    inputs: impl IntoIterator<Item = &'a Value>,
-    performance: &Value,
-) -> Result<Vec<Value>, Error> {
-    equity_points_for_hashes(inputs.into_iter().map(hash), performance)
-}
-
-fn equity_points_for_hashes(
+pub(crate) fn equity_points_for_hashes(
     hashes: impl IntoIterator<Item = String>,
     performance: &Value,
 ) -> Result<Vec<Value>, Error> {

@@ -26,7 +26,7 @@ use onlyalpha_domain::{
 use onlyalpha_execution::MarketSourceCut;
 use onlyalpha_strategy::callback::OpenOrder;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 const DAY_NS: u64 = 86_400_000_000_000;
 
@@ -37,7 +37,7 @@ pub struct PerpetualSessionOwner {
     cluster: String,
     instrument: OnlyInstrumentId,
     venue_source: String,
-    cut: MarketSourceCut,
+    cut: Arc<MarketSourceCut>,
     rules: OnlyStaticLimitRules,
     compile_day: u64,
     price_precision: u8,
@@ -79,16 +79,7 @@ impl PerpetualSessionOwner {
             .ok_or_else(invalid)?
             .parse()
             .map_err(boundary)?;
-        let read = if terms["funding_replay"].is_object() {
-            MarketSourceCut::read_replay_record
-        } else {
-            MarketSourceCut::read_record
-        };
-        let cut = read(
-            &terms["source_rows"],
-            terms["source_cut_sha256"].as_str().ok_or_else(invalid)?,
-        )
-        .map_err(boundary)?;
+        let cut = session.perpetual_source_cut()?;
         let compiled = OnlyStaticLimitRules::read_compiled_policy(
             terms["compiled_policy_json"].as_str().ok_or_else(invalid)?,
             terms["policy_fingerprint"].as_str().ok_or_else(invalid)?,
@@ -161,10 +152,11 @@ impl PerpetualSessionOwner {
         if !request.metadata().is_empty() {
             return Err(error("MEMORY_PERPETUAL_CANCEL_METADATA"));
         }
-        let retained = self.session.retained_facts().iter().any(|event| {
-            event.input()["op"] == "CANCEL"
-                && event.input()["payload"]["request_id"] == request.request_id().value()
-        });
+        let retained = self
+            .session
+            .retained_facts()
+            .iter()
+            .any(|event| event.is_cancel(request.request_id().value()));
         if !retained {
             if request.reason().is_empty() || request.reason().len() > 256 {
                 return Err(error("MEMORY_PERPETUAL_CANCEL_REASON"));
@@ -217,15 +209,17 @@ impl PerpetualSessionOwner {
             .date()
             .to_string();
         let scope = self.scope.record();
-        TradingInput::from_record(json!({
+        let mut raw = json!({
             "schema_version":1,"engine":scope["engine"],"runtime":scope["runtime"],
             "gateway":scope["gateway"],"account":scope["account"],"generation":scope["generation"],
             "runtime_kind":scope["runtime_kind"],"cluster":self.cluster,
             "revision":self.session.configuration().record()["profiles"][&self.cluster]["revision"],
             "input_id":format!("perpetual-{seq}"),"source_ref":source_ref,
             "time":now,"runtime_sequence":seq,"trading_day":day,"day_index":day_index,
-            "op":op,"payload":payload,
-        }))
+            "op":op,
+        });
+        raw["payload"] = payload;
+        TradingInput::from_record(raw)
     }
 
     fn check_broker(&self, broker: &MemoryBroker) -> Result<()> {
@@ -247,9 +241,13 @@ impl PerpetualSessionOwner {
         let fact = &payload["fact"];
         let identity = fact["fact_id"]
             .as_str()
-            .filter(|_| self.cut.contains(fact))
             .ok_or_else(|| error("EXECUTION_SOURCE_ORIGINAL"))?;
+        // 新输入在 Session::apply_original 由 Execution 核对同一份冻结原件。
+        // 重复交付不会再次进入该步骤，故此处仍须先核原件再检查一致性。
         if let Some(index) = self.applied_source_facts.get(identity) {
+            if !self.cut.contains(fact) {
+                return Err(error("EXECUTION_SOURCE_ORIGINAL"));
+            }
             let original = self.session.retained_facts()[*index].input();
             if original["op"] == op
                 && original["payload"]["fact"] == *fact

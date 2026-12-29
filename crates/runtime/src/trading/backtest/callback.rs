@@ -213,7 +213,7 @@ impl<'a> BacktestRequest<'a> {
     ) -> Result<(ExecutionBinding, NextOpenModel, InstrumentCallback<'a>), Error> {
         let callback = InstrumentCallback::new(self.strategy, self.factors)?;
         let spec = self.spec;
-        let panel = self.replay.panel;
+        let panel = self.replay.panel.full()?;
         let config = spec.configuration.record();
         let run = spec.binding.record();
         let definition = callback.definition();
@@ -501,7 +501,7 @@ impl OnlyAlphaRuntime {
         policy: Box<dyn NextOpenPolicy>,
     ) -> Result<CallbackBacktestTask<'a>, Error> {
         let (binding, model, callback) = request.prepare(&*policy)?;
-        let replay = request.replay.genesis();
+        let replay = request.replay.genesis()?;
         let engine = callback.engine(replay.panel.instrument_ids().to_vec())?;
         let strategy = FiniteCallback {
             inputs: request.inputs,
@@ -751,7 +751,7 @@ pub(super) fn verify_callback_backtest_selected(
     if execution_binding != binding.record() || run.record() != request.spec.binding.record() {
         return Err(err("CALLBACK_RUN_BINDING"));
     }
-    let mut replay = request.replay.genesis();
+    let mut replay = request.replay.genesis()?;
     let mut engine = callback.engine(replay.panel.instrument_ids().to_vec())?;
     let mut unused = FactorReplay;
     let decide = CallbackDecision {

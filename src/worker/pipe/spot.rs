@@ -463,6 +463,9 @@ impl Transfer {
         if self.validation == memory.is_some() {
             return Err(TransferError::Unverified("MISSING_JOB_BUDGET".into()));
         }
+        // 成功头之后仍要独立复算并读完正文。双份行情预留随交接一直保留至 EOF 或失败。
+        let _market = minute::market_memory::handoff(&self.input)
+            .map_err(|_| TransferError::Unverified("MINUTE_MARKET_BUDGET".into()))?;
         write_frame(&mut input, &self.header).map_err(|_| Failure::Process)?;
         if let Some(objects) = &self.objects {
             for (index, data) in objects.iter().chain([&self.document]).enumerate() {
@@ -474,7 +477,7 @@ impl Transfer {
                 .map_err(|_| Failure::Process)?;
             }
             if minute::selected(&self.input) {
-                super::minute_pages::send(&mut input, &self.input).map_err(|_| Failure::Process)?;
+                super::minute_pages::send(&mut input, &self.input).map_err(transport)?;
             }
         }
         // Both child decoders require EOF. A write which crossed the permit

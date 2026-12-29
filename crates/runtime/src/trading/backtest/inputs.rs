@@ -12,6 +12,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[path = "minute_replay.rs"]
+mod minute_replay;
+pub use minute_replay::{MinuteReplay, MinuteReplayCursor, PagedMinuteReplay};
+pub(super) use minute_replay::{MinuteView, SharedMinuteCursor};
+
 const PAGE: usize = 1440;
 const MINUTE_NS: i64 = 60_000_000_000;
 const FLAT_ROWS: usize = 65_536;
@@ -186,6 +191,72 @@ impl MarketInput {
         Ok(s)
     }
 }
+
+fn ohlcv(bar: &OnlyBar) -> [(&'static str, &onlyalpha_domain::numeric::OnlyDecimal); 5] {
+    [
+        ("open", bar.open().value()),
+        ("high", bar.high().value()),
+        ("low", bar.low().value()),
+        ("close", bar.close().value()),
+        ("volume", bar.volume().value()),
+    ]
+}
+
+fn append_values(cohort: &mut Cohort, bar: &OnlyBar) -> Result<(), Error> {
+    for (field, value) in ohlcv(bar) {
+        cohort
+            .entry(field.into())
+            .or_default()
+            .push(Some(boundary(value.to_string().parse())?));
+    }
+    Ok(())
+}
+
+fn minute_input_pin(source: &Source, pages: &[String]) -> String {
+    hash(&json!([
+        "ONLYALPHA_MINUTE_INPUT_PAGES_V1",
+        source.record(),
+        pages
+    ]))
+}
+
+fn check_minute_rows(
+    source: &Source,
+    rows: &[MarketInput],
+    first_type: &onlyalpha_domain::market::OnlyBarType,
+    mut start: i64,
+    offset: usize,
+) -> Result<(), Error> {
+    if start < 0
+        || start % MINUTE_NS != 0
+        || first_type.semantic()
+            != &boundary(onlyalpha_domain::market::OnlyBarSemantic::fixed_duration(
+                1.into(),
+                None,
+            ))?
+    {
+        return Err(err("CALLBACK_SAMPLE_WINDOW"));
+    }
+    // 按全窗序号核对原序，跨页不重置时钟，也不能通过排序或去重掩盖缺口。
+    for (i, f) in rows.iter().enumerate() {
+        let end = start
+            .checked_add(MINUTE_NS)
+            .ok_or_else(|| err("CALLBACK_INPUT_TIME"))?;
+        if f.source() != source.id()
+            || source.record["data_version"] != f.data_version()
+            || f.sequence() != (offset + i) as u64 + 1
+            || f.bar().bar_type() != first_type
+            || OnlyTimestamp::from_datetime(*f.bar().bar_start()).unix_nanos()
+                != &BigInt::from(start)
+            || f.event_ns() != BigInt::from(end)
+            || f.visible_ns() != f.event_ns()
+        {
+            return Err(err("SOURCE_ORDER_OR_GAP"));
+        }
+        start = end;
+    }
+    Ok(())
+}
 /// Immutable opening projection of an admitted closed occurrence. No closed values are exposed.
 #[derive(Clone, Debug)]
 pub struct OpeningInput {
@@ -247,37 +318,10 @@ impl Inputs {
                 .first()
                 .ok_or_else(|| err("SOURCE_COMPLETENESS"))?
                 .bar();
-            let mut start =
+            let start =
                 i64::try_from(OnlyTimestamp::from_datetime(*first.bar_start()).unix_nanos())
                     .map_err(|_| err("CALLBACK_INPUT_TIME"))?;
-            if start < 0
-                || start % MINUTE_NS != 0
-                || first.bar_type().semantic()
-                    != &boundary(onlyalpha_domain::market::OnlyBarSemantic::fixed_duration(
-                        1.into(),
-                        None,
-                    ))?
-            {
-                return Err(err("CALLBACK_SAMPLE_WINDOW"));
-            }
-            // 按原序验证，不能通过排序或去重掩盖分段交界处的缺口。
-            for (i, f) in facts.iter().enumerate() {
-                let end = start
-                    .checked_add(MINUTE_NS)
-                    .ok_or_else(|| err("CALLBACK_INPUT_TIME"))?;
-                if f.source() != source.id()
-                    || source.record["data_version"] != f.data_version()
-                    || f.sequence() != i as u64 + 1
-                    || f.bar().bar_type() != first.bar_type()
-                    || OnlyTimestamp::from_datetime(*f.bar().bar_start()).unix_nanos()
-                        != &BigInt::from(start)
-                    || f.event_ns() != BigInt::from(end)
-                    || f.visible_ns() != f.event_ns()
-                {
-                    return Err(err("SOURCE_ORDER_OR_GAP"));
-                }
-                start = end;
-            }
+            check_minute_rows(source, &facts, first.bar_type(), start, 0)?;
             return Ok(Self {
                 sources,
                 records: Arc::new(facts),
@@ -397,11 +441,7 @@ impl Inputs {
                     ))
                 })
                 .collect::<Vec<_>>();
-            return hash(&json!([
-                "ONLYALPHA_MINUTE_INPUT_PAGES_V1",
-                self.sources[0].record(),
-                pages
-            ]));
+            return minute_input_pin(&self.sources[0], &pages);
         }
         hash(&self.record())
     }
@@ -593,18 +633,7 @@ impl SingleInstrumentReplay {
                     .map_err(|_| err("SOURCE_BOUND"))?;
             }
             axis.push(OnlyTimestamp::from_datetime(*bar.ts_init()));
-            for (field, value) in [
-                ("open", bar.open().value()),
-                ("high", bar.high().value()),
-                ("low", bar.low().value()),
-                ("close", bar.close().value()),
-                ("volume", bar.volume().value()),
-            ] {
-                cohort
-                    .entry(field.into())
-                    .or_default()
-                    .push(Some(boundary(value.to_string().parse())?));
-            }
+            append_values(&mut cohort, &bar)?;
             facts.push(MarketInput::from_source(
                 id.clone(),
                 row as u64 + 1,

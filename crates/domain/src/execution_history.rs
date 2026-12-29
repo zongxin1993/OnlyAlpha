@@ -8,7 +8,10 @@ const SEGMENT_RECORDS: usize = 64;
 mod codec;
 mod pages;
 pub use codec::{decode_page_body, encode_page_body};
-pub use pages::{ECONOMIC_PAGE_ROWS, EconomicPages, economic_page_rows, page_reference};
+pub use pages::{
+    ECONOMIC_PAGE_ROWS, EconomicPages, economic_page_range, economic_page_rows, page_reference,
+    verified_page_reference,
+};
 const SEGMENT_BYTES: usize = 1 << 20;
 
 /// 用已收到的原件长度约束检查点解析。每个节点及每个成员至少占一个字节。
@@ -24,6 +27,11 @@ pub const fn checkpoint_limits(bytes: usize) -> onlyalpha_json::JsonLimits {
         max_number_bytes: 16 << 10,
         max_abs_exponent: None,
     }
+}
+
+/// 按紧凑对象的原始键序写入已核验的字段。大成员通过借用参与身份计算。
+pub fn record_object_digest(fields: &std::collections::BTreeMap<&str, &Value>) -> String {
+    stream_digest(|writer| serde_json::to_writer(writer, fields)).expect("validated record fields")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,31 +380,34 @@ impl Write for HashWriter {
     }
 }
 
-/// 对已核实的历史或经济结果按原紧凑表示逐段计算摘要，不保留另一份完整编码。
-pub fn record_digest(value: &Value) -> String {
+/// 按调用方写入的原始有序字节计算 SHA-256，写入失败时丢弃全部摘要状态。
+pub fn stream_digest<E>(write: impl FnOnce(&mut dyn Write) -> Result<(), E>) -> Result<String, E> {
     let mut sink = HashWriter(Sha256::new());
     let mut writer = BufWriter::new(&mut sink);
-    serde_json::to_writer(&mut writer, value).expect("validated record");
+    write(&mut writer)?;
     writer.flush().expect("hash");
     drop(writer);
-    digest_hex(&sink.0.finalize())
+    Ok(digest_hex(&sink.0.finalize()))
+}
+
+/// 对已核实的历史或经济结果按原紧凑表示逐段计算摘要，不保留另一份完整编码。
+pub fn record_digest(value: &Value) -> String {
+    stream_digest(|writer| serde_json::to_writer(writer, value)).expect("validated record")
 }
 
 /// 按紧凑 JSON 数组原文绑定一组借用的经济输入，不复制原件。
 pub fn record_array_digest<'a>(values: impl IntoIterator<Item = &'a Value>) -> String {
-    let mut sink = HashWriter(Sha256::new());
-    let mut writer = BufWriter::new(&mut sink);
-    writer.write_all(b"[").expect("hash");
-    for (index, value) in values.into_iter().enumerate() {
-        if index != 0 {
-            writer.write_all(b",").expect("hash");
+    stream_digest(|writer| {
+        writer.write_all(b"[")?;
+        for (index, value) in values.into_iter().enumerate() {
+            if index != 0 {
+                writer.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut *writer, value)?;
         }
-        serde_json::to_writer(&mut writer, value).expect("validated record");
-    }
-    writer.write_all(b"]").expect("hash");
-    writer.flush().expect("hash");
-    drop(writer);
-    digest_hex(&sink.0.finalize())
+        writer.write_all(b"]")
+    })
+    .expect("validated records")
 }
 
 /// 将已计算的摘要按原字节顺序展开为小写十六进制，保留前导零。

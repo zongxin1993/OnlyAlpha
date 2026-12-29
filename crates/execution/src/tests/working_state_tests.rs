@@ -38,6 +38,18 @@ fn reseal_account_command(
 }
 
 #[test]
+fn finite_work_shares_the_frozen_configuration_and_revalidates_replacements() {
+    let mut config = Arc::new(support::config());
+    let binding = "a".repeat(64);
+    let state = WorkingState::for_run(Arc::clone(&config), &binding).unwrap();
+    assert!(Arc::ptr_eq(&config, &state.owners.config));
+    assert!(state.perpetual_source_cut().is_err());
+    Arc::make_mut(&mut config)["schema_version"] = json!(0);
+    assert!(WorkingState::for_run(config, &binding).is_err());
+    assert_eq!(state.owners.configuration(), &support::config());
+}
+
+#[test]
 fn cash_accept_requires_the_observed_record_and_matching_order() {
     let config = support::config();
     let owners = Components::new(config.clone()).unwrap();
@@ -631,6 +643,10 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
             assert!(verify(&changed).is_err());
         }
 
+        let original = verified.equity_points().as_ptr();
+        let points = verified.into_equity_points();
+        assert_eq!(points.as_ptr(), original);
+        assert_eq!(points, completed.equity_points());
         for missing in [
             "final_account",
             "final_ledgers",
@@ -808,6 +824,46 @@ fn cash_work_reuses_only_its_exact_settlement_prefix() {
     Arc::make_mut(&mut work.owners.meta)["settlement_authority"]["orders"] = json!({});
     assert!(work.owners.settlement_owner().is_err());
     assert_eq!(SETTLEMENT_RESTORES.with(|count| count.get()), 2);
+}
+
+#[test]
+fn minute_candidates_keep_the_committed_prefix_until_install() {
+    // 只模拟候选元数据的交接。以未准入的回报触发真实拒绝，不向账户提交交易。
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let mut cfg = sample["config"].clone();
+    cfg["perpetual"]["source_rows"] = json!([]);
+    cfg["perpetual"]["source_cut_sha256"] = json!(hash(&json!([])));
+    let mut work = WorkingState::new(cfg).unwrap();
+    let meta = Arc::make_mut(&mut work.owners.meta);
+    for family in MINUTE_HISTORY {
+        meta[family]["prior"] = json!(family);
+    }
+    for family in MINUTE_FACTS {
+        meta["perpetual"][family]["prior"] = json!(family);
+    }
+    let before = work.state().unwrap();
+    let report = &sample["inputs"][3];
+    let mut rejected = work.minute_candidate(report).unwrap();
+    for family in MINUTE_HISTORY {
+        assert!(rejected.meta.get(family).is_none());
+    }
+    for family in MINUTE_FACTS {
+        assert_eq!(rejected.meta["perpetual"][family], json!({}));
+    }
+    assert!(rejected.apply_operation(report).is_err());
+    assert_eq!(work.state().unwrap(), before);
+    let mut repeated = report.clone();
+    repeated["payload"]["broker"]["id"] = json!("prior");
+    let candidate = work.minute_candidate(&repeated).unwrap();
+    assert_eq!(
+        candidate.meta["perpetual"]["broker_facts"]["prior"],
+        "broker_facts"
+    );
+    work.install_minute_candidate(candidate);
+    assert_eq!(work.state().unwrap(), before);
 }
 
 #[test]

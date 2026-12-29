@@ -22,6 +22,16 @@
 - `economic_result.facts` 标明 `source` 和总行数，每页仅引用对应原件的起点、行数和摘要。`trades[].input` 通过页号、全局行号和原文摘要指向对应的成交输入。
 - `economic_result.account_equity_timeline` 保存期初及逐步权益原件，`runtime_performance.timeline` 引用这些页。账户检查点分别按命令顺序和回执键序分页，保留完整 V5 检查点摘要。复核从原始执行输入独立重放账户并核对全部输出。
 
+冻结永续分钟回测按以下页目录绑定原件。安装探针的执行输入及因果配置仍按原受控格式保留，绑定分钟输入的经济结果与普通任务共用同一项配置校验。
+
+- `execution_facts.inputs` 记录实际应用顺序的目录，`source` 为 `economic_result.facts.input`。`economic_result.facts` 按 128 行一页保存实际应用的经济事实，解码后每行的 `input` 是对应的原件。先核验 Broker 原始轨迹、应用锚点、账户及执行结果，再从核验后的输入逐页重算目录。
+- `causal_evidence.body.evidence.configuration.perpetual.source_rows` 记录冻结参考行情目录，`source` 为 `input.minute.references.MARK+INDEX+FUNDING`。`input.minute.references` 只保存一套分页原件，按 MARK、INDEX、资金费的顺序拼接全部行，跨角色延续行号。完整配置指纹和来源摘要仍从展开的原文计算。复核时从同次读取的冻结输入重建，不信任目录自报的摘要。
+- `economic_result.scope.perpetual.source_rows` 的 `source` 为 `configuration.perpetual.source_rows`。Execution 按完整冻结配置计算该目录。冷读从冻结输入独立装配配置，先核对整个作用域，再以原配置验证交易和账户，禁止把目录当作行情输入。
+
+`close_curve.rows`、`close_curve.equity_points` 和 `close_curve.benchmark.margin.maintenance` 分别保存有序原件页，按各自的实际行数复核。`benchmark.funding.slots` 仍按时间列出全部结算槽。安装探针沿用受控曲线。
+
+三个目录均按 [page_reference](../crates/domain/src/execution_history/pages.rs) 生成，含 `schema_version`（2）、`source`、`count` 和 `pages`。每 128 行记录 `first`、`count` 和紧凑原文数组的 `sha256`，末页按实际行数。旧的重复数组、错源、乱序和缺页均拒绝。成员正文及其派生发布摘要随之变化，执行输入身份和经济语义不变。
+
 冷读按冻结时间窗核对页数、行号、行数、摘要和规范编码。还原的 K 线数组必须匹配原始 `bars_fingerprint`。逐根关联输入身份、闭合时刻、因子值、回调前账户与订单、决策和实际意图。缺页、换序、替换原件、未分页的旧分钟证据都不能通过。安装探针的少量受控样本保留独立格式。未发布候选仅在内存中保留。
 
 [第五阶段分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)的 `statistics` 携带 `profile` 和独立 `benchmark` 摘要。永续按 USDT 金额给出净资金费 `funding`、期末占用 `margin`、峰值占用 `peak_margin` 与期末维持需求 `maintenance_required`。统计取自已核验的正式成员，按成交事实报告成交笔数，按最终分配簿扣除未平仓轮次后报告闭仓周期 `closed_cycles`、现金与权益、按币种费用。现货资金费和保证金不适用。永续的零资金费须有完整结算槽和截点仓位等证据，缺失估值、费用或保证金证据不得填零。

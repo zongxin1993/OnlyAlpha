@@ -4,7 +4,7 @@ use onlyalpha_calculation::factor_expr::{FactorExpr, Instruction};
 use onlyalpha_domain::{calendar::OnlyTradingCalendar, time::OnlyTimestamp};
 use onlyalpha_runtime::trading::{
     NamedFactorExpr,
-    backtest::SingleInstrumentReplay,
+    backtest::MinuteReplay,
     callback::{FrozenFactor, InstrumentCallback},
 };
 use onlyalpha_strategy::callback::NativeInstrumentStrategy;
@@ -141,7 +141,7 @@ pub(crate) fn minute_callback(
     image: &str,
     definition: &Value,
     factors: &Value,
-    replay: &SingleInstrumentReplay,
+    replay: &dyn MinuteReplay,
     calendar: &OnlyTradingCalendar,
 ) -> Result<(NativeInstrumentStrategy, Vec<FrozenFactor>)> {
     let valid = |id: &str| match entry {
@@ -159,20 +159,19 @@ pub(crate) fn minute_callback(
     if parsed.to_record() != *definition {
         return Err(Error::Conflict);
     }
-    let panel = replay.panel();
     if parsed.input()
         != &replay
             .strategy_input(calendar)
             .map_err(|_| Error::Invalid)?
-        || !matches!(panel.instrument_ids(), [id] if valid(&id.to_string()))
+        || !valid(&replay.instrument_id().to_string())
         || times
             .iter()
             .flatten()
-            .any(|at| panel.timestamps().binary_search(at).is_err())
+            .any(|at| replay.index_of(at).is_none())
     {
         return Err(Error::Conflict);
     }
-    let factors = minute_factors(entry, factors, panel.periods())?;
+    let factors = minute_factors(entry, factors, replay.len())?;
     let strategy = registry_for_executable(image)?
         .load(entry, parsed)
         .map_err(|_| Error::Conflict)?;
@@ -193,7 +192,7 @@ mod tests {
         market::{OnlyBar, OnlyBarInput, OnlyBarSemantic, OnlyBarType, OnlyBarTypeInput},
         value::{OnlyPrice, OnlyQuantity},
     };
-    use onlyalpha_runtime::trading::backtest::Source;
+    use onlyalpha_runtime::trading::backtest::{SingleInstrumentReplay, Source};
     use onlyalpha_strategy::{callback::StrategySchedule, definition::FactorBinding};
 
     const START: i64 = 1_796_083_200_000_000_000;
@@ -212,6 +211,18 @@ mod tests {
         fixture_window(instrument, origin, count, SpotSample::Rising)
     }
 
+    fn fixture_source(instrument: &str, raw: &[u8], count: i64) -> Source {
+        Source::new(
+            &sha256_hex(instrument.as_bytes()),
+            &sha256_hex(raw),
+            &sha256_hex(b"mock-binding"),
+            "simulated-day",
+            0,
+            count as u64,
+        )
+        .unwrap()
+    }
+
     fn fixture_window(
         instrument: &str,
         origin: i64,
@@ -228,15 +239,7 @@ mod tests {
         }
         let clock = |i: i64| OnlyTimestamp::from_unix_nanos((origin + i * MINUTE).into());
         let window = |bars, raw: &[u8]| {
-            let source = Source::new(
-                &sha256_hex(instrument.as_bytes()),
-                &sha256_hex(raw),
-                &sha256_hex(b"mock-binding"),
-                "simulated-day",
-                0,
-                count as u64,
-            )
-            .unwrap();
+            let source = fixture_source(instrument, raw, count);
             SingleInstrumentReplay::new_for_window(source, bars, &clock(0), &clock(count)).unwrap()
         };
         let (mut lines, raw): (_, &[u8]) = match sample {
@@ -321,12 +324,38 @@ mod tests {
 
     #[test]
     fn typed_minute_window_crosses_flat_input_limit() {
+        use onlyalpha_runtime::trading::backtest::{
+            Inputs, PagedMinuteReplay, PerpetualBacktestRequest,
+        };
+        use std::sync::Arc;
         let count = 65_537;
-        let replay = simulated_window("ETHUSDT.BINANCE", START, count);
+        let instrument = "ETHUSDT.BINANCE";
+        let replay = Arc::new(simulated_window(instrument, START, count));
         let records = replay.inputs().records();
+        let original = Arc::clone(&replay);
+        let end = START + count * MINUTE;
+        let paged = PagedMinuteReplay::try_for_window(
+            fixture_source(instrument, b"mock-bars", count),
+            move |page| {
+                Ok(original.inputs().records()[page * 1440..]
+                    .iter()
+                    .take(1440)
+                    .map(|input| input.bar().clone())
+                    .collect())
+            },
+            &OnlyTimestamp::from_unix_nanos(START.into()),
+            &OnlyTimestamp::from_unix_nanos(end.into()),
+        )
+        .unwrap();
+        let binding = |input: &dyn MinuteReplay| {
+            PerpetualBacktestRequest::input_fingerprint(input, end + 1_000, &[])
+        };
+        assert_eq!(binding(&paged), binding(replay.as_ref()));
+        let mut cursor = paged.cursor();
         assert_eq!(records.len(), count as usize);
         assert_eq!(replay.panel().periods(), records.len());
         for i in [1439, 1440, 65_535, 65_536] {
+            assert_eq!(cursor.get(i).unwrap(), &records[i]);
             assert_eq!(records[i].sequence(), i as u64 + 1);
             assert_eq!(
                 records[i].visible_ns(),
@@ -340,7 +369,8 @@ mod tests {
         let pin = replay.inputs().fingerprint();
         assert_eq!(pin.len(), 64);
         assert_ne!(pin, replay.panel().content_digest());
-        use onlyalpha_runtime::trading::backtest::Inputs;
+        drop(cursor);
+        drop(paged);
         let mut document = replay.inputs().record();
         drop(replay);
         assert_eq!(document["schema_version"], 2);
@@ -632,7 +662,7 @@ mod tests {
         assert_eq!(account["asset_balances"]["BTC"]["available"], btc);
 
         let (metadata, prepared) = retained(&submitted).unwrap();
-        calculation::validate_verified(&metadata, &result, prepared, |events| {
+        calculation::validate_verified(metadata.clone(), &result, prepared, |events| {
             let buy = events.iter().rfind(|e| e["op"] == "ADMIT").unwrap();
             assert_eq!(buy["time"], START + 119 * MINUTE);
             assert_eq!(buy["payload"]["request"]["side"], "BUY");
@@ -862,8 +892,9 @@ mod tests {
                 _ => assert!(row["intent"].is_null()),
             }
         }
-        let (metadata, replay) = retained(&submitted_window(&request, &dataset)).unwrap();
-        calculation::validate_verified(&metadata, &result, replay, |events| {
+        let submitted = submitted_window(&request, &dataset);
+        let (metadata, replay) = retained(&submitted).unwrap();
+        calculation::validate_verified(metadata, &result, replay, |events| {
             let mut fills = events.iter().filter(|e| e["op"] == "FILL");
             for (n, price) in [(21, "60020.00"), (5761, "60000.00")] {
                 let event = fills.next().unwrap();
@@ -1352,7 +1383,7 @@ mod tests {
             let mut submitted = submitted_window(&request, &dataset);
             let (metadata, prepared) = retained(&submitted).unwrap();
             assert!(metadata.get("bars").is_none() && metadata.get("close").is_none());
-            calculation::validate_verified(&metadata, &result, prepared, |_| ()).unwrap();
+            calculation::validate_verified(metadata.clone(), &result, prepared, |_| ()).unwrap();
             let stats =
                 crate::publication::minute_roundtrip(submitted.clone(), &metadata, result.clone());
             assert_eq!(stats["closed_cycles"], "1");
@@ -1444,7 +1475,13 @@ mod tests {
                 "BTCUSDT-PERP.BINANCE",
             ),
         ] {
-            let replay = simulated_window(instrument, START, 1440);
+            // 永续多一行，覆盖完整页与尾页的交接，检查点落在第一页内。
+            let count = if entry == USDM_MINUTE_ENTRY {
+                1441
+            } else {
+                1440
+            };
+            let replay = simulated_window(instrument, START, count);
             let calendar = calendar(profile).unwrap();
             let mut params = BTreeMap::from([
                 (
@@ -1487,9 +1524,29 @@ mod tests {
                 validate_minute(&replay, &strategy, &factors, &"1000".parse().unwrap()).unwrap();
             assert_eq!(receipt["contract"], "ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1");
             assert_eq!(receipt["minimum_observations"], json!([1]));
-            assert_eq!(receipt["complete_rows"], 1440);
-            assert_eq!(receipt["callback_count"], 1440);
+            assert_eq!(receipt["complete_rows"], count);
+            assert_eq!(receipt["callback_count"], count);
             assert_eq!(receipt["checkpoint_split"], 720);
+            if entry == USDM_MINUTE_ENTRY {
+                use onlyalpha_runtime::trading::backtest::PagedMinuteReplay;
+                let paged = PagedMinuteReplay::try_for_window(
+                    fixture_source(instrument, b"mock-bars", count),
+                    |page| {
+                        Ok(replay.inputs().records()[page * 1440..]
+                            .iter()
+                            .take(1440)
+                            .map(|record| record.bar().clone())
+                            .collect())
+                    },
+                    &OnlyTimestamp::from_unix_nanos(START.into()),
+                    &OnlyTimestamp::from_unix_nanos((START + count * MINUTE).into()),
+                )
+                .unwrap();
+                assert_eq!(
+                    validate_minute(&paged, &strategy, &factors, &"1000".parse().unwrap()).unwrap(),
+                    receipt
+                );
+            }
             let mut other = close.clone();
             other["close"]["revision"] = json!(sha256_hex(b"other-revision"));
             assert!(matches!(load(&definition, &other), Err(Error::Conflict)));

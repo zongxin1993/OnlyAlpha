@@ -630,7 +630,7 @@ fn check_perpetual_replay(check_reference_versions: bool) {
                 verify_finite_backtest_result_with_funding_source(
                     body,
                     completed.account_checkpoint(),
-                    config.record(),
+                    config.shared_record(),
                     kernel,
                     &input_pin,
                     0..=terminal_at,
@@ -774,7 +774,7 @@ fn check_perpetual_replay(check_reference_versions: bool) {
         verify_finite_backtest_result_with_funding_source(
             body,
             account,
-            configuration.record(),
+            configuration.shared_record(),
             kernel,
             &input_pin,
             initial..=final_at,
@@ -822,7 +822,7 @@ fn check_perpetual_replay(check_reference_versions: bool) {
         verify_finite_backtest_result_with_funding_source(
             body,
             tail_run.account_checkpoint(),
-            tail_configuration.record(),
+            tail_configuration.shared_record(),
             kernel,
             &tail_input_pin,
             initial..=final_at,

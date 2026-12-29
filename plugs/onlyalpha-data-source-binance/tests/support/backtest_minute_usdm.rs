@@ -371,7 +371,7 @@ pub(super) fn verify(
     let verified = verify_finite_backtest_result_with_funding_source(
         result,
         completed.account_checkpoint(),
-        configuration.record(),
+        configuration.shared_record(),
         kernel,
         &input_pin,
         START_NS..=TERMINAL_NS,

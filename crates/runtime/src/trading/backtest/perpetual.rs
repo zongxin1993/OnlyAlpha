@@ -1,11 +1,13 @@
 //! 已核验的原生策略与有限线性净仓的回测装配。
 use super::{
-    Error, FrozenReplay, MemoryBacktestVenue, SingleInstrumentReplay, VenueFingerprints, boundary,
-    err, hash, perpetual_reference::PerpetualReferences,
+    Error, FrozenReplay, MemoryBacktestVenue, MinuteReplay, ReplayPanel, VenueFingerprints,
+    boundary, err, hash,
+    inputs::{MinuteView, SharedMinuteCursor},
+    perpetual_reference::PerpetualReferences,
 };
 use crate::{
-    CompletedSession, EventOutcome, OnlyAlphaRuntime, ResearchPanel, RunBinding, RunConfiguration,
-    Session, StrategyPort, TradingEvent, TradingRunError, TradingRunState, TradingTask,
+    CompletedSession, EventOutcome, OnlyAlphaRuntime, RunBinding, RunConfiguration, Session,
+    StrategyPort, TradingEvent, TradingRunError, TradingRunState, TradingTask,
     trading::{
         VirtualEvents,
         callback::{FrozenFactor, InstrumentCallback},
@@ -29,7 +31,7 @@ use serde_json::{Value, json};
 
 /// 原生 Rust 单标的线性永续任务的冻结装配输入。
 pub struct PerpetualBacktestRequest<'a> {
-    pub replay: &'a SingleInstrumentReplay,
+    pub replay: &'a dyn MinuteReplay,
     pub calendar: &'a OnlyTradingCalendar,
     pub configuration: &'a RunConfiguration,
     pub binding: &'a RunBinding,
@@ -45,7 +47,7 @@ impl PerpetualBacktestRequest<'_> {
     /// 冷读时用原始 BAR、原 Broker 时序及账户检查点核对经济结果和权益点。
     /// 此检查不执行策略、因子或撮合。
     pub fn verify_retained(
-        replay: &SingleInstrumentReplay,
+        replay: &dyn MinuteReplay,
         terminal_at: i64,
         configuration: &RunConfiguration,
         binding: &RunBinding,
@@ -55,47 +57,62 @@ impl PerpetualBacktestRequest<'_> {
     ) -> Result<Vec<Value>, Error> {
         let input = Self::input_fingerprint(replay, terminal_at, &[]);
         let record = binding.record();
+        let (_, start, _, report_window) = replay.view().bounds();
         if record["configuration"] != configuration.fingerprint()
             || record["input_pin"] != input
-            || replay.report_window.is_none()
+            || report_window.is_none()
         {
             return Err(err("PERPETUAL_RUN_BINDING"));
         }
+        let mut cursor = replay.cursor();
+        let mut read_error = None;
         let verified = onlyalpha_execution::verify_finite_backtest_result_with_funding_source(
             result,
             account_checkpoint,
-            configuration.record(),
+            configuration.shared_record(),
             super::text(&record["kernel_artifact"])?,
             &input,
-            replay.start_ns..=terminal_at,
+            start..=terminal_at,
             onlyalpha_execution::FiniteFundingSource {
                 bytes: source.0,
                 expected_digest: source.1,
                 frozen_bar: |seq: u64| {
-                    replay
-                        .inputs()
-                        .records()
-                        .get(usize::try_from(seq.checked_sub(1)?).ok()?)
-                        .map(|row| row.bar())
+                    let index = usize::try_from(seq.checked_sub(1)?).ok()?;
+                    if index >= replay.len() {
+                        return None;
+                    }
+                    match replay.view() {
+                        MinuteView::Flat(r) => {
+                            Some(std::borrow::Cow::Borrowed(r.inputs.records()[index].bar()))
+                        }
+                        MinuteView::Paged(_) => match cursor.get(index) {
+                            Ok(row) => Some(std::borrow::Cow::Owned(row.bar().clone())),
+                            Err(error) => {
+                                read_error = Some(error);
+                                None
+                            }
+                        },
+                    }
                 },
             },
-        )?;
-        Ok(verified.equity_points().to_vec())
+        )
+        .map_err(|error| read_error.unwrap_or(error))?;
+        Ok(verified.into_equity_points())
     }
 
     /// Bind the bar/venue-input reference and the explicit non-matching clocks.
     /// The configuration in the Run binding separately pins market reference facts.
     pub fn input_fingerprint(
-        replay: &SingleInstrumentReplay,
+        replay: &dyn MinuteReplay,
         terminal_at: i64,
         clock_steps: &[u64],
     ) -> String {
         let binding = json!([
             "LINEAR_PERPETUAL_REPLAY_V1",
-            MemoryBacktestVenue::input_fingerprint(replay.panel(), &replay.inputs, terminal_at),
+            replay.view().venue_pin(terminal_at),
             clock_steps
         ]);
-        match replay.report_window {
+        match replay.view().bounds().3 {
             Some(window) => hash(&json!([
                 "LINEAR_PERPETUAL_REPORT_WINDOW_V1",
                 binding,
@@ -168,7 +185,7 @@ pub(super) struct VerifiedPerpetualStrategy(());
 /// Strategy instance produced by the finite backtest constructor.
 struct PerpetualStrategy<'a> {
     callback: InstrumentCallback<'a>,
-    panel: &'a ResearchPanel,
+    replay: &'a dyn MinuteReplay,
     observe: &'a DecisionObserver<'a>,
 }
 
@@ -200,10 +217,9 @@ impl StrategyPort for PerpetualStrategy<'_> {
     ) -> Result<Vec<OrderIntent>, Error> {
         let at = account.timestamp();
         let observed = self
-            .panel
-            .timestamps()
-            .binary_search(at)
-            .map_err(|_| err("PERPETUAL_STRATEGY_TIME"))?
+            .replay
+            .index_of(at)
+            .ok_or_else(|| err("PERPETUAL_STRATEGY_TIME"))?
             + 1;
         let factors = self.callback.factor_values(factors, observed)?;
         let time = DecisionTime {
@@ -255,10 +271,9 @@ impl OnlyAlphaRuntime {
             .as_str()
             .ok_or_else(|| err("PERPETUAL_CONFIG"))?;
         let definition = request.strategy.definition();
-        let panel = request.replay.panel();
-        let [instrument] = panel.instrument_ids() else {
-            return Err(err("PERPETUAL_INSTRUMENT"));
-        };
+        let instrument = request.replay.instrument_id();
+        let view = request.replay.view();
+        let (initial, start, end, report_window) = view.bounds();
         if config["schema_version"] != 3
             || config["runtime_kind"] != "BACKTEST"
             || terms["instrument"] != instrument.to_string()
@@ -285,36 +300,68 @@ impl OnlyAlphaRuntime {
         })))?;
         let callback = InstrumentCallback::new(request.strategy, request.factors)?;
         let factors = callback.bound_factors();
-        let inputs = &request.replay.inputs;
-        let venue_pin = MemoryBacktestVenue::input_fingerprint(panel, inputs, request.terminal_at);
-        let mut venue = MemoryBacktestVenue::new(
-            request.configuration,
-            panel,
-            run["kernel_artifact"]
+        let venue_pin = view.venue_pin(request.terminal_at);
+        let kernel = run["kernel_artifact"]
+            .as_str()
+            .ok_or_else(|| err("PERPETUAL_KERNEL"))?;
+        let expected = VenueFingerprints {
+            source: terms["execution_source_binding"]
                 .as_str()
-                .ok_or_else(|| err("PERPETUAL_KERNEL"))?,
-            request.venue_config,
-            inputs,
-            request.terminal_at,
-            VenueFingerprints {
-                source: terms["execution_source_binding"]
-                    .as_str()
-                    .ok_or_else(|| err("PERPETUAL_VENUE"))?,
-                inputs: &venue_pin,
-            },
-        )?;
+                .ok_or_else(|| err("PERPETUAL_VENUE"))?,
+            inputs: &venue_pin,
+        };
+        let (mut replay, mut venue) = match view {
+            MinuteView::Flat(r) => {
+                let panel = r.panel();
+                let venue = MemoryBacktestVenue::new(
+                    request.configuration,
+                    panel,
+                    kernel,
+                    request.venue_config,
+                    r.inputs(),
+                    request.terminal_at,
+                    expected,
+                )?;
+                (
+                    FrozenReplay::new(panel, panel.snapshot(), panel.content_digest())?,
+                    venue,
+                )
+            }
+            MinuteView::Paged(r) => {
+                let bars = SharedMinuteCursor::new(r);
+                let venue = MemoryBacktestVenue::paged(
+                    request.configuration,
+                    kernel,
+                    request.venue_config,
+                    bars.clone(),
+                    request.terminal_at,
+                    expected,
+                )?;
+                (
+                    FrozenReplay {
+                        panel: ReplayPanel::Minute {
+                            bars,
+                            terminal_at: request.terminal_at,
+                            last: None,
+                        },
+                        next_row: 0,
+                        verified_perpetual_strategy: None,
+                    },
+                    venue,
+                )
+            }
+        };
+        let session = Session::new(request.configuration, request.binding)?;
         venue.bind_perpetual_references(PerpetualReferences::new(
-            request.configuration,
+            &session,
             request.clock_steps,
-            boundary(u64::try_from(request.replay.initial_ns))?,
-            boundary(u64::try_from(request.replay.start_ns))?,
-            boundary(u64::try_from(request.replay.end_ns))?,
+            boundary(u64::try_from(initial))?,
+            boundary(u64::try_from(start))?,
+            boundary(u64::try_from(end))?,
             boundary(u64::try_from(request.terminal_at))?,
         )?);
-        let session = Session::new(request.configuration, request.binding)?;
         let owner = PerpetualSessionOwner::new(session, scope)?;
         let execution = VirtualExecution::new(owner, venue)?;
-        let mut replay = FrozenReplay::new(panel, panel.snapshot(), panel.content_digest())?;
         replay.verified_perpetual_strategy = Some(VerifiedPerpetualStrategy(()));
         let task = self.backtest_with_ports(
             replay,
@@ -322,13 +369,13 @@ impl OnlyAlphaRuntime {
             factors,
             PerpetualStrategy {
                 callback,
-                panel,
+                replay: request.replay,
                 observe,
             },
             execution,
         )?;
         Ok(PerpetualBacktestTask {
-            initial_at: request.replay.report_window.map(|[start, _]| start),
+            initial_at: report_window.map(|[start, _]| start),
             task,
             terminal_at: request.terminal_at,
         })

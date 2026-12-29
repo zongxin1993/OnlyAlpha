@@ -382,8 +382,22 @@ mod tests {
     }
 
     fn usdm_window(bars: Vec<Value>, refs: Value, version: &str, buy: &str, sell: &str) -> Value {
+        let close = bars
+            .iter()
+            .map(|bar| bar["close"]["value"].clone())
+            .collect();
+        let bars = Value::Array(bars);
+        let pin = onlyalpha_domain::execution_history::record_digest(&bars);
+        let mut request = usdm_header(bars.as_array().unwrap().len(), version, buy, sell, &pin);
+        request["bars"] = bars;
+        request["close"] = Value::Array(close);
+        request["references"] = refs;
+        request
+    }
+
+    fn usdm_model(count: usize, buy: &str, sell: &str) -> Value {
         use crate::admission::{USDM_MINUTE_ENTRY, registry_for_executable};
-        use onlyalpha_runtime::trading::backtest::{Source, single_instrument_input_binding};
+        use onlyalpha_runtime::trading::backtest::single_instrument_input_binding;
         use onlyalpha_strategy::{
             callback::{StrategyParameter, StrategySchedule},
             definition::{FactorBinding, StrategyDefinition},
@@ -392,7 +406,6 @@ mod tests {
         let image = crate::factor_build::executable_fingerprint().unwrap();
         let profile = Profile::Usdm;
         let id: OnlyInstrumentId = profile.instrument().parse().unwrap();
-        let count = bars.len();
         let end = DAY + 7200 * MINUTE;
         let start = end - count as i64 * MINUTE;
         let revision = hash(b"five-day-close");
@@ -438,39 +451,54 @@ mod tests {
         let model =
             calculation::run_model(profile.name(), &Value::Null, &definition, None, start, end)
                 .unwrap();
-        let close = bars
-            .iter()
-            .map(|bar| bar["close"]["value"].clone())
-            .collect();
-        let bars = Value::Array(bars);
-        let pin = onlyalpha_domain::execution_history::record_digest(&bars);
+        json!({"profile":profile.name(),"model":model,"definition":definition,
+            "start_ns":start,"end_ns":end,"artifact":image,"factors":{"close":{"revision":revision,"expression":"$close"}},
+            "run_id":"65cc59a6-9ba0-4ab2-9370-5d04455e37f3","generation":hash(b"simulated-generation")})
+    }
+    fn usdm_header(count: usize, version: &str, buy: &str, sell: &str, pin: &str) -> Value {
+        use onlyalpha_runtime::trading::backtest::Source;
+        let mut request = usdm_model(count, buy, sell);
         let source = Source::new(
             &hash(version.as_bytes()),
-            &pin,
+            pin,
             &hash(b"simulated-binding"),
-            &pin,
+            pin,
             0,
             count.try_into().unwrap(),
         )
         .unwrap();
-        let mut request = json!({"profile":profile.name(),"model":model,"definition":definition,
-            "start_ns":start,"end_ns":end,"artifact":image,"factors":{"close":{"revision":revision,"expression":"$close"}},
-            "bar_revision":pin,"source":source.record(),"run_id":"65cc59a6-9ba0-4ab2-9370-5d04455e37f3",
-            "generation":hash(b"simulated-generation"),"data_version":version});
-        request["bars"] = bars;
-        request["close"] = Value::Array(close);
-        request["references"] = refs;
+        request["bar_revision"] = json!(pin);
+        request["source"] = source.record();
+        request["data_version"] = json!(version);
         request
+    }
+
+    #[test]
+    fn official_usdm_sliced_holding_reopens_each_day() {
+        let dir = std::env::var_os("ONLYALPHA_TEST_USDM_HISTORY").map(std::path::PathBuf::from);
+        let days = match std::env::var("ONLYALPHA_TEST_USDM_WINDOW") {
+            Ok(mode) => mode
+                .strip_prefix("slices-")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            Err(std::env::VarError::NotPresent) if dir.is_none() => 5,
+            _ => panic!("USDM window"),
+        };
+        assert!(matches!(days, 5 | 30 | 183 | 365 | 730));
+        let header = usdm_model(days * 1440, "45200", "45100");
+        let summary = calculation::slices::verify_holding(dir.as_deref(), days, &header["model"]);
+        check_holding(days, &summary);
     }
 
     #[test]
     fn official_usdm_five_days_settle_the_position_at_the_precise_midnight_cutoff() {
         use calculation::official_history;
 
-        check_usdm_history(None, 5);
         let dir = std::env::var_os("ONLYALPHA_TEST_USDM_HISTORY");
         let window = std::env::var_os("ONLYALPHA_TEST_USDM_WINDOW");
         assert_eq!(dir.is_some(), window.is_some());
+        check_usdm_history(None, 5);
         if let Some(dir) = dir {
             let root = std::path::Path::new(&dir);
             let mode = window.unwrap().into_string().unwrap();
@@ -478,10 +506,140 @@ mod tests {
                 official_history::verify_two_year_inputs(root);
             } else {
                 let days = mode.parse().unwrap();
-                assert!((6..=730).contains(&days));
-                check_usdm_history(Some(root), days);
+                assert!((5..=730).contains(&days));
+                if days > 5 {
+                    check_usdm_history(Some(root), days);
+                }
             }
         }
+    }
+
+    // 独立按原始开盘、末分钟普通 MARK、逐槽定点半偶舍入和开仓费核算。
+    fn check_holding(days: usize, summary: &Value) {
+        let (net, equity) = match days {
+            5 => ("-0.06711290", "966.84450030"),
+            10 => ("-0.17413377", "965.05023623"),
+            15 => ("-0.23897351", "968.01691149"),
+            30 => ("-0.54394923", "933.42480077"),
+            183 => ("-3.92074721", "960.11903079"),
+            365 => ("-5.38538135", "902.09293005"),
+            730 => ("-17.02576462", "875.01883378"),
+            _ => return,
+        };
+        assert_eq!(summary["funding"]["net"], net);
+        assert_eq!(summary["final_equity"], equity);
+    }
+
+    // 对照旧窗口的三路 JSON 摘要。独立按原对象的字典序重放，逐行写入，避免拼整窗。
+    fn original_reference_digest(pages: &Value, count: usize) -> String {
+        use onlyalpha_domain::execution_history::{digest_hex, economic_page_range};
+        use sha2::{Digest, Sha256};
+        let total = usize::try_from(pages["count"].as_u64().unwrap()).unwrap();
+        let mut hash = Sha256::new();
+        hash.update(b"{");
+        for (role, range) in [
+            ("FUNDING", count * 2..total),
+            ("INDEX", count..count * 2),
+            ("MARK", 0..count),
+        ] {
+            if role != "FUNDING" {
+                hash.update(b",");
+            }
+            hash.update(format!("\"{role}\":["));
+            for (i, row) in economic_page_range(pages, total, range)
+                .unwrap()
+                .enumerate()
+            {
+                if i != 0 {
+                    hash.update(b",");
+                }
+                hash.update(onlyalpha_json::compact_bytes(&row.unwrap()));
+            }
+            hash.update(b"]");
+        }
+        hash.update(b"}");
+        digest_hex(&hash.finalize())
+    }
+
+    // 旧金样绑定完整曲线的紧凑 JSON。只把三组分页面按原位置逐行写回摘要。
+    fn original_curve_digest(curve: &Value, count: usize) -> String {
+        use onlyalpha_domain::execution_history::{digest_hex, economic_page_rows};
+        use onlyalpha_json::compact_bytes;
+        use sha2::{Digest, Sha256};
+
+        fn array(hash: &mut Sha256, rows: impl Iterator<Item = Vec<u8>>) {
+            hash.update(b"[");
+            for (i, bytes) in rows.enumerate() {
+                if i != 0 {
+                    hash.update(b",");
+                }
+                hash.update(bytes);
+            }
+            hash.update(b"]");
+        }
+
+        fn object(hash: &mut Sha256, record: &Value, count: usize) {
+            hash.update(b"{");
+            for (i, (key, value)) in record.as_object().unwrap().iter().enumerate() {
+                if i != 0 {
+                    hash.update(b",");
+                }
+                hash.update(compact_bytes(&Value::String(key.clone())));
+                hash.update(b":");
+                if matches!(key.as_str(), "rows" | "maintenance" | "equity_points") {
+                    let expected = if key == "equity_points" {
+                        usize::try_from(value["count"].as_u64().unwrap()).unwrap()
+                    } else {
+                        count
+                    };
+                    let rows = economic_page_rows(value, expected).unwrap();
+                    array(hash, rows.map(|r| compact_bytes(&r.unwrap())));
+                } else if value.is_object() {
+                    object(hash, value, count);
+                } else if let Some(rows) = value.as_array() {
+                    array(hash, rows.iter().map(compact_bytes));
+                } else {
+                    hash.update(compact_bytes(value));
+                }
+            }
+            hash.update(b"}");
+        }
+
+        let mut hash = Sha256::new();
+        object(&mut hash, curve, count);
+        digest_hex(&hash.finalize())
+    }
+
+    #[test]
+    fn paged_curve_preserves_the_expanded_digest_across_a_page_boundary() {
+        use onlyalpha_domain::execution_history::{EconomicPages, record_digest};
+        let mut curve = json!({
+            "rows": (0..129).collect::<Vec<_>>(),
+            "equity_points": [{"nav":"1.00"}, {"nav":"1.20"}],
+            "benchmark": {
+                "margin":{"occupied_margin":"0.01","maintenance":(1..=129).collect::<Vec<_>>()},
+                "funding":{"slots":[{"amount":"0.00"}]}
+            }
+        });
+        let digest = record_digest(&curve);
+        for path in ["/rows", "/equity_points", "/benchmark/margin/maintenance"] {
+            let field = curve.pointer_mut(path).unwrap();
+            let Value::Array(rows) = field.take() else {
+                unreachable!()
+            };
+            *field = EconomicPages::encode(rows);
+        }
+        assert_eq!(original_curve_digest(&curve, 129), digest);
+    }
+
+    fn settlement_inputs(result: &Value) -> Vec<Value> {
+        let original = &result["economic_result"];
+        let n = original["manifest"]["inputs"].as_array().unwrap().len();
+        onlyalpha_domain::execution_history::economic_page_rows(&original["facts"], n)
+            .unwrap()
+            .map(|fact| fact.unwrap()["input"].take())
+            .filter(|e| matches!(e["op"].as_str(), Some("FILL" | "FUNDING")))
+            .collect()
     }
 
     fn check_usdm_history(root: Option<&std::path::Path>, days: usize) {
@@ -491,14 +649,27 @@ mod tests {
         // 官方行情，受控零延迟时钟。限价只用于触发零点前后两次成交。
         let mut timer = calculation::Timing::start();
         let count = days * 1440;
-        let (bars, refs) = official_history::usdm(root, days);
-        assert_eq!(bars.len(), count);
-        let request = usdm_window(bars, refs, official_history::VERSION, "45200", "45100");
+        let frozen = calculation::slices::freeze(root, days);
+        let mut request = usdm_header(
+            count,
+            official_history::VERSION,
+            "45200",
+            "45100",
+            &frozen.pin,
+        );
+        let mut execution = request.clone();
+        execution["references"] = frozen.references().unwrap();
+        let replay = frozen.replay(&request).unwrap();
         timer.request_ready();
-        let result = calculation::compute_timed(&request, &mut timer).unwrap();
-        let size = onlyalpha_json::compact_bytes(&result).len();
+        let result = calculation::slices::execute_timed(execution, replay, &mut timer).unwrap();
+        let size = onlyalpha_json::compact_len(&result);
         let output_end = std::time::Instant::now();
-        calculation::validate_result(&request, &result).unwrap();
+        let replay = frozen.replay(&request).unwrap();
+        request["references"] = frozen.references().unwrap();
+        let start = request["start_ns"].as_i64().unwrap();
+        let refs_digest = matches!(days, 5 | 30)
+            .then(|| original_reference_digest(&request["references"], count));
+        calculation::validate_verified(request, &result, replay, |_| ()).unwrap();
         timer.report_history(output_end, count, 2);
         writeln!(
             std::io::stderr().lock(),
@@ -506,38 +677,43 @@ mod tests {
         )
         .unwrap();
 
-        // 冻结优化前五日原件和经济序列。构建身份及其派生引用由各自的完整复演核对。
-        if days == 5 {
-            for (value, expected) in [
-                (
-                    &request["bars"],
-                    "18f21b1b70f7219c3e35c6a67eb2f3c1c52e038bc6a0d945c37a2206ce7a49e3",
-                ),
-                (
-                    &request["references"],
-                    "28ee5380b6de6ceb7f057d366dec0a5094fde28570b510adcd92a2e06c78d804",
-                ),
-                (
-                    &result["causal_evidence"]["observations"],
-                    "f2829a9ca354c8dddb343832f63859c63575d38d12d6fb913eaefbc2273ec7f9",
-                ),
-                (
-                    &result["close_curve"],
-                    "1093477d7337ca823183d6090166b79de07fa613d75dda91e1cde3f206520183",
-                ),
+        // 1bfa32bc 的整窗原件与经济序列。工件身份及派生引用另由每次完整复演核对。
+        let expected = match days {
+            5 => Some([
+                "18f21b1b70f7219c3e35c6a67eb2f3c1c52e038bc6a0d945c37a2206ce7a49e3",
+                "28ee5380b6de6ceb7f057d366dec0a5094fde28570b510adcd92a2e06c78d804",
+                "f2829a9ca354c8dddb343832f63859c63575d38d12d6fb913eaefbc2273ec7f9",
+                "1093477d7337ca823183d6090166b79de07fa613d75dda91e1cde3f206520183",
+                "43e364b1b926d2d039a055ca78c99e19566f567572722125d1b2f6ecac625c90",
+            ]),
+            30 => Some([
+                "224def686c80b506d5a76a582c3684135d67b8c25ddd8f609d995bad0bf351a7",
+                "8b6017010ac24ac82b329156542ef06c4db4172d3190777d573817b2a1bb651d",
+                "3a5a3724a9d941699d41b8dfef70084fe2d0e1606fea6f9f5968ed502090105e",
+                "5c6b1d0741abf4ada0c4b06eb420dfa290ac91c5b960dc7ad19493b5fe3a1fbd",
+                "88c56ce9b5b63f502d0a60117e4031e18dec41ec1b1acad05d907539a8462cf1",
+            ]),
+            _ => None,
+        };
+        if let Some([bars, references, observations, curve, summary]) = expected {
+            assert_eq!(frozen.pin, bars);
+            assert_eq!(refs_digest.unwrap(), references);
+            assert_eq!(original_curve_digest(&result["close_curve"], count), curve);
+            for (value, digest) in [
+                (&result["causal_evidence"]["observations"], observations),
                 (
                     &result["economic_result"]["runtime_performance"]["summary"],
-                    "43e364b1b926d2d039a055ca78c99e19566f567572722125d1b2f6ecac625c90",
+                    summary,
                 ),
             ] {
                 assert_eq!(
                     onlyalpha_domain::execution_history::record_digest(value),
-                    expected
+                    digest
                 );
             }
         }
 
-        let inputs = result["execution_facts"]["inputs"].as_array().unwrap();
+        let inputs = settlement_inputs(&result);
         let mut fills = inputs.iter().filter(|row| row["op"] == "FILL");
         for (delta, price) in [(-4, "45200.00"), (6, "45100.00")] {
             let row = fills.next().unwrap();
@@ -551,7 +727,6 @@ mod tests {
         let benchmark = &result["close_curve"]["benchmark"]["funding"];
         let slots = benchmark["slots"].as_array().unwrap();
         let flows = result["execution_facts"]["funding"].as_object().unwrap();
-        let start = request["start_ns"].as_i64().unwrap();
         assert_eq!(slots.len(), days * 3);
         assert_eq!(flows.len(), slots.len());
         let held = slots.len() - 3;
@@ -573,14 +748,7 @@ mod tests {
         assert_eq!(slots[held]["rate"], "0.00001304");
         assert_eq!(slots[held + 1]["amount"], "0.00194436");
         // 另按官方整页的定点数逐槽半偶舍入核算。基准在首槽尚未持仓。
-        match days {
-            5 => assert_eq!(benchmark["net"], "-0.06711290"),
-            10 => assert_eq!(benchmark["net"], "-0.17413377"),
-            15 => assert_eq!(benchmark["net"], "-0.23897351"),
-            30 => assert_eq!(benchmark["net"], "-0.54394923"),
-            730 => assert_eq!(benchmark["net"], "-17.02576462"),
-            _ => (),
-        }
+        check_holding(days, &result["close_curve"]["benchmark"]);
         // 1000 + (45100 - 45200) × 0.002 - 双边 0.05% 手续费 - 资金费。
         let account = &result["economic_result"]["final_account"];
         assert_eq!(account["fees"], "0.09030000");
@@ -598,7 +766,7 @@ mod tests {
         assert_eq!(account["cash"], "999.88698960");
         assert_eq!(account["equity"], account["cash"]);
         let facts = &result["execution_facts"];
-        let inputs = facts["inputs"].as_array().unwrap();
+        let inputs = settlement_inputs(&result);
         let fills: Vec<_> = inputs
             .iter()
             .filter(|row| row["op"] == "FILL")
@@ -640,6 +808,43 @@ mod tests {
         // 持有基准跳过首槽，另付 13 × 0.002 × 60000 × 0.00005，不能混入策略账本。
         assert_eq!(benchmark["net"], "-0.08890040");
         calculation::validate_result(&request, &result).unwrap();
+        // 每个目录只能引用各自的原件。页数相同但换页也必须被拒绝。
+        for path in [
+            "/economic_result/facts",
+            "/execution_facts/inputs",
+            "/economic_result/scope/perpetual/source_rows",
+            "/causal_evidence/configuration/perpetual/source_rows",
+        ] {
+            let directory = result.pointer_mut(path).unwrap();
+            let original = directory.take();
+            let pages = original["pages"].as_array().unwrap();
+            assert!(pages.len() > 1);
+            let mut changed = original.clone();
+            changed["pages"][0]["sha256"] = pages[1]["sha256"].clone();
+            *directory = changed;
+            assert!(calculation::validate_result(&request, &result).is_err());
+            *result.pointer_mut(path).unwrap() = original;
+        }
+        // 两个配置目录绑定的原文相同，但来源不同。替换来源或恢复旧的完整数组均须拒绝。
+        let scope = "/economic_result/scope/perpetual/source_rows";
+        let directory = result.pointer_mut(scope).unwrap().take();
+        *result.pointer_mut(scope).unwrap() =
+            result["causal_evidence"]["configuration"]["perpetual"]["source_rows"].clone();
+        assert!(calculation::validate_result(&request, &result).is_err());
+        *result.pointer_mut(scope).unwrap() = Value::Array(
+            ["MARK", "INDEX", "FUNDING"]
+                .into_iter()
+                .flat_map(|role| {
+                    request["references"][role]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .cloned()
+                })
+                .collect(),
+        );
+        assert!(calculation::validate_result(&request, &result).is_err());
+        *result.pointer_mut(scope).unwrap() = directory;
         // 把第五日首笔改成前一槽的零仓入账，数量和身份仍齐全，冷读必须拒绝。
         result["execution_facts"]["funding"][format!("{RATE_ID}-12")]["cashflow"]["amount"] =
             json!("0.00000000");

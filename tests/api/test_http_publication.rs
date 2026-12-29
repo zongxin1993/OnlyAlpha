@@ -1799,9 +1799,12 @@ fn check_five_days(
             );
         }
     }
-    let refs = record_fields(minute["references"], 3).unwrap();
-    let funding = parse(refs["FUNDING"]);
-    let rows = funding.as_array().unwrap();
+    let refs = parse(minute["references"]);
+    let rows =
+        onlyalpha_domain::execution_history::economic_page_range(&refs, 14_415, 14_400..14_415)
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>();
     let facts = record_fields(publication.member("execution_facts").unwrap(), 6).unwrap();
     let flows = parse(facts["funding"]);
     assert_eq!(rows.len(), 15);

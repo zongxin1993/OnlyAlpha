@@ -1,6 +1,8 @@
 //! 冷读只复核留存的事实、账户和独立基准。原件身份来自获胜 Run 的冻结绑定。
 use super::*;
-use crate::worker::minute::{binding as execution_binding, calculation, retained};
+use crate::worker::minute::{
+    binding_with_references as execution_binding, calculation, retained_with_references,
+};
 use bigdecimal::{BigDecimal, RoundingMode};
 
 fn amount(raw: &Value) -> Result<BigDecimal> {
@@ -112,21 +114,91 @@ fn determinism(links: &Value) -> Result<String> {
     ])))
 }
 
+fn market_reservation(
+    binding: &Value,
+    body: &str,
+) -> Result<Option<crate::memory::MemoryReservation>> {
+    // 原报告由查询预算持有，仅为其中的成交柱和三路参考行情预留解码空间。
+    if binding["profile"] == crate::runtime_generation::MINUTE_USDM_PROFILE {
+        let cause = fields(body, 3)?;
+        let input = fields(required(&cause, "input")?, 13)?;
+        // 缺少参考原件时保持与 inspect 的 pointer_mut 检查相同的完整性错误。
+        let minute = record_fields(required(&input, "minute")?, 4).map_err(|_| Error::Integrity)?;
+        let bytes = required(&input, "bars")?
+            .len()
+            .checked_add(minute.get("references").ok_or(Error::Integrity)?.len())
+            .ok_or(Error::BudgetExceeded)?;
+        let count = binding["result_plan"]["members"][1]["rows"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::Integrity)?;
+        Ok(Some(
+            crate::worker::minute::market_memory::before_decode(bytes, count)
+                .map_err(|_| Error::BudgetExceeded)?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_market_reservation_only_counts_the_four_sources() {
+    // 受控原文仅验证拆分和额度转换。完整成员校验仍由 inspect 执行。
+    let mut binding = json!({"profile":crate::runtime_generation::MINUTE_USDM_PROFILE,
+        "result_plan":{"members":[null,{"rows":1440}]}});
+    let mut body = json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","evidence":{"observations":["unrelated"]},
+        "input":{"release":{},"runtime_work_id":null,"generation":null,"strategy_revision":null,
+        "definition":null,"factors":null,"source":null,"start_ns":0,"end_ns":86400000000000_i64,
+        "bars":[],"validation":null,"binding":null,"minute":{"dataset":null,
+        "data_version":null,"model":null,"references":{}}}});
+    let raw = compact_text(&body);
+    let mut held = market_reservation(&binding, &raw).unwrap().unwrap();
+    // 12 个 BAR 页、23 个参考页，另计数组与压缩页字段。两个空容器合计 4 字节。
+    let slots = 36 * 9 * size_of::<(String, Value)>();
+    held.grow_candidate(held.capacity() - slots - 4).unwrap();
+    assert!(held.grow_candidate(1).is_err());
+    body["input"]["minute"]
+        .as_object_mut()
+        .unwrap()
+        .remove("references");
+    assert!(matches!(
+        market_reservation(&binding, &compact_text(&body)),
+        Err(Error::Integrity)
+    ));
+    binding["result_plan"]["members"][1]["rows"] = json!(usize::MAX);
+    assert!(matches!(
+        market_reservation(&binding, &raw),
+        Err(Error::BudgetExceeded)
+    ));
+    binding["profile"] = json!(crate::runtime_generation::MINUTE_SPOT_PROFILE);
+    assert!(market_reservation(&binding, &raw).unwrap().is_none());
+}
+
 pub(super) fn inspect(
     binding: &Value,
     members: &[Member],
     body: &str,
     links: &Value,
 ) -> Result<Checked> {
+    let pending = market_reservation(binding, body)?;
     let mut cause = parse(body)?;
-    let input = cause["input"].take();
+    let mut input = cause["input"].take();
     ensure(cause["contract"] == "ONLYALPHA_MINUTE_CAUSAL_V2")?;
-    let (calc, replay) = retained(&input).map_err(|_| Error::Integrity)?;
+    ensure(binding["input_fingerprint"] == hash(&input))?;
+    let references = input
+        .pointer_mut("/minute/references")
+        .ok_or(Error::Integrity)?
+        .take();
+    let (mut calc, replay) =
+        retained_with_references(&input, &references, pending).map_err(|e| match e {
+            crate::runtime_generation::Error::Limit => Error::BudgetExceeded,
+            _ => Error::Integrity,
+        })?;
     let strategy_definition = hash(&input["definition"]);
     ensure(
         cause.as_object().is_some_and(|v| v.len() == 3)
-            && binding["input_fingerprint"] == hash(&input)
-            && input["binding"] == execution_binding(&calc, &input)
+            && input["binding"] == execution_binding(&calc, &input, &references)
             && binding["scope"]["run_id"] == calc["run_id"]
             && binding["runtime_generation"] == calc["generation"]
             && binding["profile"] == calc["profile"]
@@ -135,15 +207,33 @@ pub(super) fn inspect(
             && binding["release_manifest_fingerprint"]
                 == input["release"]["release_manifest_fingerprint"],
     )?;
-    drop(input);
+    calc["references"] = references;
     let mut payload = json!({});
     payload["causal_evidence"] = cause["evidence"].take();
     for key in ["execution_facts", "economic_result", "close_curve"] {
         payload[key] = parse(content(members, key)?)?;
     }
     // 确定性身份绑定实际发布原文。仅展开执行输入一次，权益原件按页消费。
+    let mut start = calc["start_ns"].as_i64().ok_or(Error::Integrity)?;
+    let end_ns = calc["end_ns"].as_i64().ok_or(Error::Integrity)?;
     let (event_count, event_axis) =
-        calculation::validate_verified(&calc, &payload, replay, |events| {
+        calculation::validate_verified(calc, &payload, replay, |events| {
+            let result = &payload["economic_result"];
+            if result["scope"]["schema_version"] == 3 {
+                let axis = onlyalpha_domain::execution_history::economic_page_rows(
+                    &result["facts"],
+                    events.len(),
+                )
+                .map_err(|_| Error::Integrity)
+                .and_then(|rows| {
+                    axis_digest(rows.enumerate().map(|(i, fact)| {
+                        let row = fact.map_err(|_| Error::Integrity)?;
+                        let event = &row["input"];
+                        Ok(json!([i + 1, text(&event["op"])?, hash(event)]))
+                    }))
+                });
+                return (events.len(), axis);
+            }
             (
                 events.len(),
                 axis_digest(
@@ -155,19 +245,31 @@ pub(super) fn inspect(
             )
         })
         .map_err(|_| Error::Mismatch)?;
+    drop(input);
     let plan = &binding["result_plan"]["members"];
     let curve = &payload["close_curve"];
-    let rows = array(&curve["rows"])?;
-    ensure(!rows.is_empty() && plan[1]["rows"] == rows.len())?;
-    let mut start = calc["start_ns"].as_i64().ok_or(Error::Integrity)?;
-    let axis = axis_digest(rows.iter().map(|point| {
+    let count = plan[1]["rows"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or(Error::Integrity)?;
+    let mut interval = |point: &Value| {
         let end = start.checked_add(60_000_000_000).ok_or(Error::Integrity)?;
         ensure(point["timestamp_ns"] == end)?;
         let row = json!([start.to_string(), end.to_string()]);
         start = end;
         Ok(row)
-    }))?;
-    ensure(plan[1]["axis"] == axis && calc["end_ns"] == start)?;
+    };
+    let axis = if binding["market"] == "BINANCE_USDM" {
+        let rows = onlyalpha_domain::execution_history::economic_page_rows(&curve["rows"], count)
+            .map_err(|_| Error::Integrity)?;
+        axis_digest(rows.map(|point| interval(&point.map_err(|_| Error::Integrity)?)))?
+    } else {
+        let rows = array(&curve["rows"])?;
+        ensure(rows.len() == count)?;
+        axis_digest(rows.iter().map(interval))?
+    };
+    ensure(plan[1]["axis"] == axis && end_ns == start)?;
     let facts = &payload["execution_facts"];
     ensure(event_count > 0)?;
     let mut desc = plan[3].clone();

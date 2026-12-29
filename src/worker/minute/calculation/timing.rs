@@ -158,6 +158,11 @@ impl Timing {
         )
         .expect("输出回测阶段耗时");
         self.trading.print(&mut stderr, "trading");
+        Group {
+            bars: expected,
+            elapsed: total,
+        }
+        .print(&mut stderr, "end_to_end");
         self.signal.print(&mut stderr, "signal");
         self.response.print(&mut stderr, "order_response_only");
         self.quiet.print(&mut stderr, "quiet");

@@ -12,7 +12,7 @@ use crate::{
         checked_admission_request, validate_fill_price,
     },
     reconciliation::{compare_snapshot_totals, fee_application_entry},
-    working::equity_points,
+    working::equity_points_for_hashes,
 };
 use bigdecimal::BigDecimal;
 use onlyalpha_broker::source_recovery::FundingSourceTrace;
@@ -28,6 +28,8 @@ use onlyalpha_domain::{
     time::OnlyTimestamp,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ops::RangeInclusive,
@@ -41,6 +43,11 @@ pub struct VerifiedFiniteBacktestResult {
 impl VerifiedFiniteBacktestResult {
     pub fn equity_points(&self) -> &[Value] {
         &self.equity_points
+    }
+
+    /// 消费复核结果并移交完整权益序列。
+    pub fn into_equity_points(self) -> Vec<Value> {
+        self.equity_points
     }
 
     pub fn closed_cycles(&self) -> &BTreeMap<String, usize> {
@@ -79,26 +86,37 @@ pub struct FiniteFundingSource<'a, F> {
 }
 
 /// Cold-read funded finite results using the Broker source's original birth and publication order.
-pub fn verify_finite_backtest_result_with_funding_source<'a>(
+pub fn verify_finite_backtest_result_with_funding_source<B: std::borrow::Borrow<OnlyBar>>(
     result: &Value,
     account_checkpoint: &Value,
-    configuration: &Value,
+    configuration: std::sync::Arc<Value>,
     kernel_artifact: &str,
     input_pin: &str,
     window: RangeInclusive<i64>,
-    evidence: FiniteFundingSource<'_, impl FnMut(u64) -> Option<&'a OnlyBar>>,
+    evidence: FiniteFundingSource<'_, impl FnMut(u64) -> Option<B>>,
 ) -> Result<VerifiedFiniteBacktestResult, Error> {
     let broker_source = text(&configuration["perpetual"]["execution_source_binding"])?;
-    let original = boundary(FundingSourceTrace::read(
-        evidence.bytes,
-        evidence.expected_digest,
-        broker_source,
-        evidence.frozen_bar,
-    ))?;
+    let original = boundary(
+        if configuration["schema_version"] == 3 && configuration.get("minute_input_pin").is_some() {
+            FundingSourceTrace::read_minute(
+                evidence.bytes,
+                evidence.expected_digest,
+                broker_source,
+                evidence.frozen_bar,
+            )
+        } else {
+            FundingSourceTrace::read(
+                evidence.bytes,
+                evidence.expected_digest,
+                broker_source,
+                evidence.frozen_bar,
+            )
+        },
+    )?;
     verify_finite_result(
         result,
         account_checkpoint,
-        Components::new(configuration.clone())?,
+        Components::new(configuration)?,
         kernel_artifact,
         input_pin,
         window,
@@ -203,6 +221,129 @@ fn verify_next_open_protocol(result: &Value, run: &Value, protocol: &[Value]) ->
     Ok(())
 }
 
+// 对账户命令涉及的分钟报价只保留行号。每轮顺序扫描都从不可变原页重读，
+// 缺失的命令不能让估值或保证金义务消失，持仓复演将核对实际产生的每一项义务。
+struct FactStream<'a> {
+    retained: Cow<'a, [Value]>,
+    pages: Option<&'a Value>,
+    hashes: Cow<'a, [Value]>,
+    lookup: BTreeMap<&'a str, usize>,
+}
+
+type FactRows<'a> = Box<dyn Iterator<Item = Result<Cow<'a, Value>, Error>> + 'a>;
+
+impl<'a> FactStream<'a> {
+    fn open(result: &'a Value, minute: bool) -> Result<Self, Error> {
+        let facts = &result["facts"];
+        if !minute {
+            let retained = array(facts)?;
+            // 平面正文先核交易及事实，再核清单，保持错误归属及原有拒绝次序。
+            let hashes = retained
+                .iter()
+                .map(|fact| {
+                    let cause = text(&fact["transaction"])?
+                        .strip_prefix("ETX-")
+                        .ok_or_else(|| err("RESULT_FINITE_FACT"))?;
+                    Ok(Value::String(cause.to_owned()))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            return Ok(Self {
+                retained: Cow::Borrowed(retained),
+                pages: None,
+                hashes: Cow::Owned(hashes),
+                lookup: BTreeMap::new(),
+            });
+        }
+        let hashes = array(&result["manifest"]["inputs"])?;
+        let commands = array(&result["runtime_performance"]["timeline"])?
+            .iter()
+            .filter_map(|p| p["provenance"]["upstream_cause"].as_str())
+            .collect::<BTreeSet<_>>();
+        let mut retained = Vec::with_capacity(hashes.len());
+        let mut lookup = BTreeMap::new();
+        for (fact, hash) in Self::read(facts, hashes.len())?.zip(hashes) {
+            let fact = fact?;
+            if matches!(fact["input"]["op"].as_str(), Some("MARK" | "INDEX")) {
+                let cause = text(hash)?;
+                if commands.contains(cause) {
+                    lookup.insert(cause, retained.len());
+                }
+                retained.push(Value::Null);
+            } else {
+                retained.push(fact);
+            }
+        }
+        Ok(Self {
+            retained: Cow::Owned(retained),
+            pages: Some(facts),
+            hashes: Cow::Borrowed(hashes),
+            lookup,
+        })
+    }
+
+    fn read(
+        pages: &Value,
+        n: usize,
+    ) -> Result<impl Iterator<Item = Result<Value, Error>> + '_, Error> {
+        let invalid = |_| err("RESULT_FINITE_FACT_PAGE");
+        Ok(
+            onlyalpha_domain::execution_history::economic_page_rows(pages, n)
+                .map_err(invalid)?
+                .map(move |row| row.map_err(invalid)),
+        )
+    }
+
+    fn rows(&self) -> Result<FactRows<'_>, Error> {
+        Ok(match self.pages {
+            Some(pages) => Box::new(Self::read(pages, self.len())?.map(|row| row.map(Cow::Owned))),
+            None => Box::new(self.retained.iter().map(|v| Ok(Cow::Borrowed(v)))),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.hashes.len()
+    }
+}
+
+// 各轮按已核对的输入顺序回查。估值及其保证金指令可以共用同一行。
+#[derive(Default)]
+struct ReferencePage {
+    first: usize,
+    rows: Vec<Value>,
+}
+
+impl ReferencePage {
+    fn input<'a>(
+        &'a mut self,
+        facts: &FactStream<'_>,
+        cause: &str,
+        retained: &'a Value,
+    ) -> Result<&'a Value, Error> {
+        use onlyalpha_domain::execution_history::{ECONOMIC_PAGE_ROWS, economic_page_range};
+        if !retained.is_null() {
+            return Ok(retained);
+        }
+        let missing = || err("RESULT_ACCOUNT_CAUSE");
+        let index = *facts.lookup.get(cause).ok_or_else(missing)?;
+        let first = index / ECONOMIC_PAGE_ROWS * ECONOMIC_PAGE_ROWS;
+        if self.first != first || self.rows.is_empty() {
+            let invalid = |_| err("RESULT_FINITE_FACT_PAGE");
+            let end = first.saturating_add(ECONOMIC_PAGE_ROWS).min(facts.len());
+            self.rows =
+                economic_page_range(facts.pages.ok_or_else(missing)?, facts.len(), first..end)
+                    .map_err(invalid)?
+                    .collect::<Result<_, _>>()
+                    .map_err(invalid)?;
+            self.first = first;
+        }
+        let row = self.rows.get(index - first).ok_or_else(missing)?;
+        if text(&row["transaction"])?.strip_prefix("ETX-") != Some(cause) {
+            return Err(missing());
+        }
+        Ok(&row["input"])
+    }
+}
+
 fn verify_finite_result(
     result: &Value,
     account_checkpoint: &Value,
@@ -213,6 +354,7 @@ fn verify_finite_result(
     original: Option<&FundingSourceTrace>,
 ) -> Result<VerifiedFiniteBacktestResult, Error> {
     let (initial_ns, final_ns) = window.into_inner();
+    genesis.enable_minute_marks()?;
     row(
         result,
         &[
@@ -239,8 +381,13 @@ fn verify_finite_result(
             "diagnostics",
         ],
     )?;
-    let configuration = &result["scope"];
-    if configuration != genesis.configuration()
+    // 目录只用于绑定结果。所有经济校验和摘要都使用由调用方独立提供的冻结原文。
+    let frozen = std::sync::Arc::clone(&genesis.config);
+    let configuration = frozen.as_ref();
+    if configuration
+        .get("minute_input_pin")
+        .is_some_and(|pin| pin != input_pin)
+        || &result["scope"] != genesis.transcript_scope()?.as_ref()
         || configuration["runtime_kind"] != "BACKTEST"
         || result["semantic_version"] != "BACKTEST_RESULT@1"
         || result["completion_scope"] != "EXECUTION_TRANSCRIPT"
@@ -259,7 +406,10 @@ fn verify_finite_result(
     }
     fp(&json!(kernel_artifact))?;
     fp(&json!(input_pin))?;
-    let facts = array(&result["facts"])?;
+    let facts = FactStream::open(
+        result,
+        configuration["schema_version"] == 3 && configuration.get("minute_input_pin").is_some(),
+    )?;
     let orders = array(&result["orders"])?;
     let trades = array(&result["trades"])?;
     let perpetual_epoch = (configuration["schema_version"] == 3)
@@ -298,6 +448,18 @@ fn verify_finite_result(
     let mut broker_facts = BTreeMap::<String, (&Value, u64)>::new();
     let mut broker_fills = BTreeMap::new();
     let mut market_facts = BTreeMap::new();
+    // 规范分钟原件已证明每个角色和可见时刻唯一。位图只计覆盖，不替代逐行来源核验。
+    let reference_count = market_cut
+        .as_deref()
+        .and_then(crate::MarketSourceCut::minute_reference_count);
+    let mut seen = vec![0_u8; reference_count.unwrap_or_default() / 2];
+    let minute_start = if reference_count.is_some() {
+        uint(&configuration["perpetual"]["funding_replay"]["sample_start_ns"])?
+    } else {
+        0
+    };
+    let mut input_digest = Sha256::new();
+    input_digest.update(b"[");
     let mut last_mark: Option<onlyalpha_domain::market::OnlyReferencePriceFact> = None;
     let mut funding_boundaries = BTreeSet::new();
     let mut covered_slots = BTreeSet::new();
@@ -306,16 +468,23 @@ fn verify_finite_result(
     let mut last_reference_order = None;
     let mut expected_trades = Vec::new();
     let mut previous = 0;
-    for (index, fact) in facts.iter().enumerate() {
+    let mut anchor_check = Ok(());
+    for (index, row) in facts.rows()?.enumerate() {
+        let row = row?;
+        let fact = row.as_ref();
+        let retained = &facts.retained[index];
         fields(fact, &["sequence", "transaction", "input"])?;
         let input = &fact["input"];
         let runtime_sequence = genesis.validate_planning_input(input)?;
         let time = input["time"]
             .as_i64()
             .ok_or_else(|| err("RESULT_INPUT_TIME"))?;
-        let cause = text(&fact["transaction"])?
-            .strip_prefix("ETX-")
-            .ok_or_else(|| err("RESULT_FINITE_FACT"))?;
+        let cause = text(&facts.hashes[index])?;
+        let canonical = onlyalpha_json::compact_bytes(input);
+        if index != 0 {
+            input_digest.update(b",");
+        }
+        input_digest.update(&canonical);
         let op = text(&input["op"])?;
         let valid_operation = if perpetual_epoch.is_some() {
             matches!(
@@ -349,16 +518,23 @@ fn verify_finite_result(
             || uint(&input["day_index"])? == 0
             || !(initial_ns..=final_ns).contains(&time)
             || runtime_sequence <= previous
-            || !input_ids.insert(text(&input["input_id"])?)
-            || !source_refs.insert(text(&input["source_ref"])?)
+            || !input_ids.insert(text(&input["input_id"])?.to_owned())
+            || !source_refs.insert(text(&input["source_ref"])?.to_owned())
             || fact["sequence"] != index + 1
-            || cause != hash(input)
+            || text(&fact["transaction"])?.strip_prefix("ETX-") != Some(cause)
+            || cause != hash_canonical(&canonical)
             || !causes.insert(cause)
         {
             return Err(err("RESULT_FINITE_FACT"));
         }
         previous = runtime_sequence;
-        inputs.push(input);
+        // 保留原错误优先级。逐笔用同一条已重新散列的原文核对应用顺序，避免再次展开整套页。
+        if let Some(trace) = original
+            && anchor_check.is_ok()
+        {
+            anchor_check = verify_original_anchor(trace, index, fact);
+        }
+        inputs.push(&retained["input"]);
         if let Some(epoch) = perpetual_epoch {
             genesis.validate_perpetual_input_context(input, epoch)?;
             if op == "ADMIT" {
@@ -369,7 +545,7 @@ fn verify_finite_result(
             }
             if matches!(op, "ACCEPT" | "FILL" | "TERMINAL") {
                 let identity = genesis.validate_perpetual_broker_input(input)?;
-                let broker = &input["payload"]["broker"];
+                let broker = &retained["input"]["payload"]["broker"];
                 let applied_at = uint(&input["time"])?;
                 match broker_facts.entry(identity.identity().to_owned()) {
                     Entry::Occupied(original) => {
@@ -397,10 +573,35 @@ fn verify_finite_result(
                 if !cut.contains(raw) {
                     return Err(err("RESULT_FINITE_MARKET_FACT"));
                 }
-                let duplicate = market_facts.insert((op, identity), payload);
-                if duplicate.is_some_and(|original| original != payload) {
-                    return Err(err("RESULT_FINITE_MARKET_FACT"));
-                }
+                let duplicate = if facts.pages.is_some() && matches!(op, "MARK" | "INDEX") {
+                    // 原件已按身份核验；checked_reference 还会按角色核对整行与可见时刻。
+                    let invalid = || err("RESULT_FINITE_MARKET_FACT");
+                    let at = uint(&input["time"])?
+                        .checked_sub(minute_start)
+                        .ok_or_else(invalid)?;
+                    if !at.is_multiple_of(60_000_000_000) {
+                        return Err(invalid());
+                    }
+                    let slot = boundary(usize::try_from(at / 60_000_000_000))?
+                        .checked_sub(1)
+                        .ok_or_else(invalid)?;
+                    let entry = seen.get_mut(slot).ok_or_else(invalid)?;
+                    let bit = if op == "MARK" { 1 } else { 2 };
+                    let repeat = *entry & bit != 0;
+                    *entry |= bit;
+                    repeat
+                } else {
+                    let original = &retained["input"];
+                    let key = (
+                        text(&original["op"])?,
+                        id(&original["payload"]["fact"]["fact_id"])?,
+                    );
+                    let previous = market_facts.insert(key, &original["payload"]);
+                    if previous.is_some_and(|original| original != payload) {
+                        return Err(err("RESULT_FINITE_MARKET_FACT"));
+                    }
+                    previous.is_some()
+                };
                 if matches!(op, "MARK" | "INDEX") {
                     let reference = genesis.checked_reference(input, op)?;
                     let market = genesis
@@ -415,11 +616,17 @@ fn verify_finite_result(
                     if cut.funding_timing(identity).is_some() {
                         return Err(err("RESULT_FINITE_MARKET_FACT"));
                     }
-                    if duplicate.is_some() {
+                    if duplicate {
                         continue;
                     }
                     let (economic, priority, source_sequence, _) = reference.stable_order();
-                    let order = (time, economic, priority, source_sequence.clone(), identity);
+                    let order = (
+                        time,
+                        economic,
+                        priority,
+                        source_sequence.clone(),
+                        identity.to_owned(),
+                    );
                     if last_reference_order
                         .as_ref()
                         .is_some_and(|last| &order < last)
@@ -438,7 +645,7 @@ fn verify_finite_result(
                         .get(&("MARK", mark_id))
                         .map(|payload| &payload["fact"]);
                     validate_funding_input(configuration, input, cut, mark, last_mark.as_ref())?;
-                    if duplicate.is_some() {
+                    if duplicate {
                         continue;
                     }
                     if !funding_boundaries.insert(funding_slot_key(cut, raw)?) {
@@ -494,9 +701,9 @@ fn verify_finite_result(
                 }
             }
         }
-        applied.push((cause, input));
+        applied.push((cause, &retained["input"]));
         if op == "FILL" {
-            expected_trades.push(fact);
+            expected_trades.push(retained);
         }
     }
     if let Some(candidates) = &funding_candidates
@@ -504,8 +711,10 @@ fn verify_finite_result(
     {
         return Err(err("RESULT_FINITE_FUNDING_SLOT_MISSING"));
     }
-    let config_digest = hash(configuration);
-    let input_digest = digest(&onlyalpha_json::compact_array(&inputs));
+    let config_digest = genesis.configuration_fingerprint()?;
+    input_digest.update(b"]");
+    let input_digest = digest_hex(&input_digest.finalize());
+    drop((input_ids, source_refs, causes));
     let mut source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":config_digest,"inputs":input_digest,"rows":facts.len()});
     let requires_original = explicit_timing || result["source"].get("broker_source_head").is_some();
     if requires_original || original.is_some() {
@@ -516,6 +725,11 @@ fn verify_finite_result(
         }
         verify_completed_broker_relation(trace, &broker_facts)?;
         source["broker_source_head"] = json!(expected_head);
+    }
+    // 每个普通分钟事实均已按身份核对原文、角色和可见时点，且结算 MARK 不得冒充普通行。
+    // 同一角色和分钟对应唯一身份，重复交付不能补足缺失的时槽。
+    if seen.iter().any(|bits| *bits != 3) {
+        return Err(err("RESULT_FINITE_REFERENCE_MISSING"));
     }
     if let Some(market) = &genesis.perpetual_market {
         for (id, visible) in &market.required_references {
@@ -528,7 +742,8 @@ fn verify_finite_result(
         }
     }
     if let Some(trace) = original {
-        verify_original_application_order(trace, &config_digest, input_pin, facts)?;
+        verify_original_application_order(trace, &config_digest, input_pin, &facts)?;
+        anchor_check?;
     } else if let Some(market) = &genesis.perpetual_market {
         // Removing the result's source marker cannot certify a cross-type tie.
         let reference_times = inputs
@@ -555,7 +770,7 @@ fn verify_finite_result(
     if !trades.iter().eq(expected_trades)
         || result["source"] != source
         || result["manifest"]
-            != json!({"schema_version":1,"configuration":config_digest,"kernel_artifact":kernel_artifact,"input_pin":input_pin,"initial_time":initial_time,"final_time":final_time,"inputs":facts.iter().map(|fact| text(&fact["transaction"]).map(|s| &s[4..])).collect::<Result<Vec<_>, _>>()?})
+            != json!({"schema_version":1,"configuration":config_digest,"kernel_artifact":kernel_artifact,"input_pin":input_pin,"initial_time":initial_time,"final_time":final_time,"inputs":facts.hashes})
         || result["closure"]
             != json!({"complete":true,"observed":facts.len(),"expected":facts.len()})
         || result["execution"]
@@ -570,16 +785,22 @@ fn verify_finite_result(
         configuration,
         &inputs,
         &applied,
+        &facts,
         market_cut.as_deref(),
     )?;
-    let occurrences = expected_occurrences(&applied, &verified_trades, perpetual_epoch.is_some())?;
+    let occurrences = expected_occurrences(
+        &applied,
+        &verified_trades,
+        perpetual_epoch.is_some(),
+        &facts,
+    )?;
     let by_cause = applied.into_iter().collect();
     let equity_points = verify_account(
         result,
         &genesis,
         &initial,
         &by_cause,
-        &inputs,
+        &facts,
         &occurrences,
         &verified_trades.fees,
     )?;
@@ -588,6 +809,7 @@ fn verify_finite_result(
         account_checkpoint,
         &genesis,
         &by_cause,
+        &facts,
         &verified_trades,
     )?;
     if let Some(cut) = &market_cut {
@@ -599,7 +821,7 @@ fn verify_finite_result(
             &genesis.position,
             cut,
         ))?;
-        if boundary(account.performance(&initial))?.record() != result["runtime_performance"] {
+        if boundary(account.performance(&initial))?.into_record() != result["runtime_performance"] {
             return Err(err("RESULT_FINITE_ACCOUNT_PERFORMANCE"));
         }
     }
@@ -632,8 +854,9 @@ fn verify_finite_result(
         && let Some(last_admit) = inputs.iter().rposition(|input| input["op"] == "ADMIT")
     {
         let mut prefix = genesis.transcript_genesis()?;
-        for input in &inputs[..=last_admit] {
-            prefix.apply_operation(input)?;
+        prefix.enable_minute_marks()?;
+        for fact in facts.rows()?.take(last_admit + 1) {
+            prefix.apply_operation(&fact?["input"])?;
         }
     }
     Ok(VerifiedFiniteBacktestResult {
@@ -646,7 +869,7 @@ fn verify_original_application_order(
     trace: &FundingSourceTrace,
     config_digest: &str,
     input_pin: &str,
-    facts: &[Value],
+    facts: &FactStream<'_>,
 ) -> Result<(), Error> {
     let original = trace
         .application_order()
@@ -658,52 +881,63 @@ fn verify_original_application_order(
     if original.anchors().len() != facts.len() {
         return Err(invalid());
     }
-    for ((position, identity, digest), fact) in original.anchors().iter().zip(facts) {
-        let input = &fact["input"];
-        // The transcript's initial scan has already rehashed this exact input.
-        if input["input_id"] != *identity
-            || text(&fact["transaction"])?.strip_prefix("ETX-") != Some(digest.as_str())
-        {
-            return Err(invalid());
+    Ok(())
+}
+
+fn verify_original_anchor(
+    trace: &FundingSourceTrace,
+    index: usize,
+    fact: &Value,
+) -> Result<(), Error> {
+    let invalid = || err("RESULT_FINITE_APPLICATION_ORDER");
+    let (position, identity, digest) = trace
+        .application_order()
+        .and_then(|order| order.anchors().get(index))
+        .ok_or_else(invalid)?;
+    let input = &fact["input"];
+    // The transcript's initial scan has already rehashed this exact input.
+    if input["input_id"] != *identity
+        || text(&fact["transaction"])?.strip_prefix("ETX-") != Some(digest.as_str())
+    {
+        return Err(invalid());
+    }
+    let time = uint(&input["time"])?;
+    match text(&input["op"])? {
+        "MARK" | "INDEX" => {
+            // With a tied Bar the reference was delivered immediately before the
+            // Bar advance. With only a tied CLOCK it followed the CLOCK advance.
+            if let Some(bar) = trace.bar_step_at(time) {
+                if position.checked_add(1) != Some(bar) {
+                    return Err(invalid());
+                }
+            } else if trace
+                .clock_step_at(time)
+                .is_some_and(|clock| *position != clock)
+            {
+                return Err(invalid());
+            }
         }
-        let time = uint(&input["time"])?;
-        match text(&input["op"])? {
-            "MARK" | "INDEX" => {
-                // With a tied Bar the reference was delivered immediately before the
-                // Bar advance. With only a tied CLOCK it followed the CLOCK advance.
-                if let Some(bar) = trace.bar_step_at(time) {
-                    if position.checked_add(1) != Some(bar) {
-                        return Err(invalid());
-                    }
-                } else if trace
-                    .clock_step_at(time)
-                    .is_some_and(|clock| *position != clock)
-                {
-                    return Err(invalid());
-                }
+        "ACCEPT" | "FILL" | "TERMINAL" => {
+            let broker_id = id(&input["payload"]["broker"]["id"])?;
+            if trace
+                .publication_step(broker_id)
+                .is_none_or(|published| published > *position)
+            {
+                return Err(invalid());
             }
-            "ACCEPT" | "FILL" | "TERMINAL" => {
-                let broker_id = id(&input["payload"]["broker"]["id"])?;
-                if trace
-                    .publication_step(broker_id)
-                    .is_none_or(|published| published > *position)
-                {
-                    return Err(invalid());
-                }
-            }
-            op @ ("ADMIT" | "CANCEL") => {
-                let verb = if op == "ADMIT" { "SUBMIT" } else { "CANCEL" };
-                let command_id = format!("{verb}-{digest}");
-                if position
-                    .checked_add(1)
-                    .is_none_or(|next| trace.command_step(&command_id) != Some(next))
-                    || (op == "ADMIT" && trace.bar_step_at(time).is_none_or(|bar| *position < bar))
-                {
-                    return Err(invalid());
-                }
-            }
-            _ => {}
         }
+        op @ ("ADMIT" | "CANCEL") => {
+            let verb = if op == "ADMIT" { "SUBMIT" } else { "CANCEL" };
+            let command_id = format!("{verb}-{digest}");
+            if position
+                .checked_add(1)
+                .is_none_or(|next| trace.command_step(&command_id) != Some(next))
+                || (op == "ADMIT" && trace.bar_step_at(time).is_none_or(|bar| *position < bar))
+            {
+                return Err(invalid());
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -855,15 +1089,26 @@ fn expected_occurrences<'a>(
     inputs: &[(&'a str, &'a Value)],
     trades: &VerifiedTrades<'a>,
     perpetual: bool,
+    facts: &FactStream<'_>,
 ) -> Result<ExpectedOccurrences<'a>, Error> {
     let mut expected = ExpectedOccurrences::default();
     let mut funded_orders = BTreeSet::new();
+    let mut page = ReferencePage::default();
     for &(cause, input) in inputs {
+        if input.is_null()
+            && !trades.valuation_positions.contains_key(cause)
+            && !trades.margin_effects.contains_key(cause)
+        {
+            continue;
+        }
+        if input["op"] == "ADMIT"
+            && requires_cash_reservation(&input["payload"]["request"], perpetual)
+        {
+            funded_orders.insert(id(&input["payload"]["order"])?);
+        }
+        let input = page.input(facts, cause, input)?;
         let payload = &input["payload"];
         let op = text(&input["op"])?;
-        if op == "ADMIT" && requires_cash_reservation(&payload["request"], perpetual) {
-            funded_orders.insert(id(&payload["order"])?);
-        }
         let funded = payload["order"]
             .as_str()
             .is_some_and(|order| funded_orders.contains(order));
@@ -930,7 +1175,7 @@ fn verify_account(
     genesis: &Components,
     initial: &OnlyTimestamp,
     inputs_by_cause: &BTreeMap<&str, &Value>,
-    inputs: &[&Value],
+    facts: &FactStream<'_>,
     occurrences: &ExpectedOccurrences<'_>,
     fees: &BTreeMap<&str, Value>,
 ) -> Result<Vec<Value>, Error> {
@@ -981,6 +1226,7 @@ fn verify_account(
     let mut quality = BTreeSet::new();
     let mut commands = BTreeSet::new();
     let mut cumulative_fees = exact(&first["snapshot"]["fees"])?;
+    let mut page = ReferencePage::default();
     for (index, point) in timeline.iter().enumerate().skip(1) {
         same_fields(point, first)?;
         let provenance = &point["provenance"];
@@ -999,6 +1245,7 @@ fn verify_account(
         let input = inputs_by_cause
             .get(cause)
             .ok_or_else(|| err("RESULT_ACCOUNT_CAUSE"))?;
+        let input = page.input(facts, cause, input)?;
         let command = id(&provenance["command"])?;
         let kind = text(&provenance["kind"])?;
         let op = text(&input["op"])?;
@@ -1065,7 +1312,13 @@ fn verify_account(
     if expected.next().is_some() || !required_margin.is_empty() {
         return Err(err("RESULT_FINITE_ACCOUNT_OCCURRENCES"));
     }
-    let equity = equity_points(inputs.iter().copied(), performance)?;
+    let equity = equity_points_for_hashes(
+        facts
+            .hashes
+            .iter()
+            .map(|v| v.as_str().expect("validated input hash").to_owned()),
+        performance,
+    )?;
     let last_equity = equity
         .last()
         .ok_or_else(|| err("RESULT_ACCOUNT_TIMELINE"))?;
@@ -1117,6 +1370,7 @@ fn verify_account_commands(
     checkpoint: &Value,
     genesis: &Components,
     inputs_by_cause: &BTreeMap<&str, &Value>,
+    facts: &FactStream<'_>,
     trades: &VerifiedTrades<'_>,
 ) -> Result<(), Error> {
     let account_payloads = &trades.account_payloads;
@@ -1132,6 +1386,7 @@ fn verify_account_commands(
     }
     let mut margin_owner = genesis.margin_owner()?;
     let mut rounding_adjustment = exact(&timeline[0]["snapshot"]["realized_rounding_adjustment"])?;
+    let mut page = ReferencePage::default();
     for ((command, receipt), points) in commands.iter().zip(timeline.windows(2)) {
         let before = &points[0]["snapshot"];
         let after = &points[1]["snapshot"];
@@ -1145,7 +1400,7 @@ fn verify_account_commands(
         {
             return Err(err("RESULT_FINITE_ACCOUNT_RECEIPT"));
         }
-        let input = inputs_by_cause[cause];
+        let input = page.input(facts, cause, inputs_by_cause[cause])?;
         let payload = &command["payload"];
         let source = &input["payload"];
         let operation = text(&command["op"])?;
@@ -1562,6 +1817,7 @@ fn verify_orders_and_positions<'a>(
     configuration: &Value,
     inputs: &[&Value],
     applied: &[(&'a str, &'a Value)],
+    facts: &FactStream<'_>,
     market_cut: Option<&crate::MarketSourceCut>,
 ) -> Result<VerifiedTrades<'a>, Error> {
     let instruments = array(&configuration["instruments"])?
@@ -1687,9 +1943,18 @@ fn verify_orders_and_positions<'a>(
     let mut margin_effects = BTreeMap::<_, Vec<_>>::new();
     let mut settlement = genesis.settlement_owner()?;
     let mut last_fill_event = BTreeMap::new();
-    for &(cause, input) in applied {
+    let mut applied = applied.iter().copied().peekable();
+    for (fingerprint, row) in facts.hashes.iter().zip(facts.rows()?) {
+        let row = row?;
+        let Some(&(cause, input)) = applied.peek() else {
+            continue;
+        };
+        if fingerprint != cause {
+            continue;
+        }
+        applied.next();
         let payload = &input["payload"];
-        match text(&input["op"])? {
+        match text(&row["input"]["op"])? {
             "ADMIT" => {
                 let order = id(&payload["order"])?;
                 let origin = &origins[order];
@@ -1900,6 +2165,8 @@ fn verify_orders_and_positions<'a>(
             }
             "INDEX" => continue,
             "MARK" | "VALUATION" => {
+                let input = &row["input"];
+                let payload = &input["payload"];
                 let exposure = genesis.position.current_exposure();
                 let accounts = array(&exposure["accounts"])?;
                 let mut marks = BTreeMap::new();
@@ -1915,7 +2182,7 @@ fn verify_orders_and_positions<'a>(
                     let economic_ns = nanos(*fact.ts_event())?;
                     latest_mark_fact = Some(fact);
                     let mark = &raw["value"]["value"];
-                    latest_mark = Some(mark);
+                    latest_mark = Some(mark.clone());
                     if !genesis.mark_can_value_positions(raw, economic_ns, accounts)? {
                         continue;
                     }
@@ -2154,7 +2421,9 @@ fn verify_orders_and_positions<'a>(
             effects.extend(genesis.mark_margin_effects(input, owner)?);
         }
         let mark = if perpetual {
-            latest_mark.ok_or_else(|| err("RESULT_FINITE_ACCOUNT_VALUATION"))?
+            latest_mark
+                .as_ref()
+                .ok_or_else(|| err("RESULT_FINITE_ACCOUNT_VALUATION"))?
         } else {
             &payload["valuation"]["mark"]
         };

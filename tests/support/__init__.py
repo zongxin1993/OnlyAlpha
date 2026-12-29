@@ -25,7 +25,7 @@ def run_rust_tests(description, *, functional):
         selection.add_argument("--backtest-input", action="store_true", help="运行回测输入的 Runtime 具名单测")
         selection.add_argument("--completion-diagnostic", action="store_true", help="验证完成记录的精确编码长度")
         selection.add_argument("--usdm-history", nargs=2, metavar=("DIRECTORY", "DAYS"),
-                               help="五日回归后追加永续连续回测（6 至 730 天）或仅核对两年输入（inputs）")
+                               help="永续五日回归及可选连续回测（5 至 730 天，常规构建对照用 debug-5/30）或核对两年输入（inputs），分片持有基准单独用 slices-5/30/183/365/730")
         selection.add_argument("--trading-golden", choices=(*libraries.TRADING_GOLDEN, "all"),
                                help="只运行指定交易黄金单测，all 合并全部组")
     parser.set_defaults(lib=False, bin=None, test=None, doc=False, backtest_input=False,

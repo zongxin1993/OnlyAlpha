@@ -33,7 +33,10 @@ mod playback;
 mod position_cycles;
 mod spot;
 pub(crate) mod trading;
-pub use inputs::{Inputs, MarketInput, OpeningInput, SingleInstrumentReplay, Source};
+pub use inputs::{
+    Inputs, MarketInput, MinuteReplay, MinuteReplayCursor, OpeningInput, PagedMinuteReplay,
+    SingleInstrumentReplay, Source,
+};
 pub use memory::{ExecutionBinding, FrozenVenue, MemoryRunSpec};
 pub use memory_venue::{MemoryBacktestVenue, VenueFingerprints};
 pub(crate) use next_open::NextOpenModel;
@@ -149,11 +152,15 @@ pub(super) fn virtual_input_fingerprint(
     terminal_at: i64,
     inputs: &Inputs,
 ) -> String {
+    virtual_market_pin(snapshot, content, terminal_at, &inputs.fingerprint())
+}
+
+fn virtual_market_pin(snapshot: &str, content: &str, terminal_at: i64, input_pin: &str) -> String {
     hash(&serde_json::json!([
         "BACKTEST_VIRTUAL_MARKET_V1",
         snapshot,
         content,
-        inputs.fingerprint(),
+        input_pin,
         terminal_at
     ]))
 }
@@ -179,8 +186,40 @@ fn sha(s: &str) -> Result<()> {
     Ok(())
 }
 
+enum ReplayPanel<'a> {
+    Full(&'a ResearchPanel),
+    Minute {
+        bars: inputs::SharedMinuteCursor<'a>,
+        terminal_at: i64,
+        last: Option<OnlyTimestamp>,
+    },
+}
+
+impl<'a> ReplayPanel<'a> {
+    fn full(&self) -> Result<&'a ResearchPanel> {
+        match self {
+            Self::Full(panel) => Ok(*panel),
+            Self::Minute { .. } => Err(err("FLAT_INPUT_REQUIRED")),
+        }
+    }
+
+    fn warmup(&self) -> usize {
+        match self {
+            Self::Full(panel) => panel.warmup(),
+            Self::Minute { .. } => 0,
+        }
+    }
+
+    fn instrument_ids(&self) -> &[onlyalpha_domain::identifiers::OnlyInstrumentId] {
+        match self {
+            Self::Full(panel) => panel.instrument_ids(),
+            Self::Minute { bars, .. } => std::slice::from_ref(bars.replay.instrument_id()),
+        }
+    }
+}
+
 pub struct FrozenReplay<'a> {
-    panel: &'a ResearchPanel,
+    panel: ReplayPanel<'a>,
     next_row: usize,
     verified_perpetual_strategy: Option<perpetual::VerifiedPerpetualStrategy>,
 }
@@ -196,41 +235,56 @@ impl<'a> FrozenReplay<'a> {
         }
         panel.verify_content(expected_content)?;
         Ok(Self {
-            panel,
+            panel: ReplayPanel::Full(panel),
             next_row: 0,
             verified_perpetual_strategy: None,
         })
     }
 
-    fn genesis(&self) -> Self {
-        Self {
-            panel: self.panel,
+    fn genesis(&self) -> Result<Self> {
+        Ok(Self {
+            panel: ReplayPanel::Full(self.panel.full()?),
             next_row: 0,
             verified_perpetual_strategy: None,
-        }
+        })
     }
 
     /// 最近一次交付的冻结行情时间；读取首条行情前尚未设置。
     pub fn virtual_time(&self) -> Option<&OnlyTimestamp> {
-        self.next_row
-            .checked_sub(1)
-            .map(|row| &self.panel.timestamps()[row])
+        match &self.panel {
+            ReplayPanel::Full(panel) => self
+                .next_row
+                .checked_sub(1)
+                .map(|row| &panel.timestamps()[row]),
+            ReplayPanel::Minute { last, .. } => last.as_ref(),
+        }
     }
 }
 
 impl TradingEventPort for FrozenReplay<'_> {
     fn next_event(&mut self) -> Result<Option<TradingEvent>> {
         let row = self.next_row;
-        let Some(timestamp) = self.panel.timestamps().get(row) else {
+        let panel = match &mut self.panel {
+            ReplayPanel::Full(panel) => *panel,
+            ReplayPanel::Minute { bars, last, .. } => {
+                if row == bars.replay.len() {
+                    return Ok(None);
+                }
+                let bar = bars.market(row)?;
+                *last = Some(bar.timestamp.clone());
+                self.next_row += 1;
+                return Ok(Some(TradingEvent::Market(bar)));
+            }
+        };
+        let Some(timestamp) = panel.timestamps().get(row) else {
             return Ok(None);
         };
         // ResearchPanel 已校验标的排序和列长，每次只复制当前截面。
         let bar = MarketBar {
             timestamp: timestamp.clone(),
-            instruments: self.panel.instrument_ids().to_vec(),
+            instruments: panel.instrument_ids().to_vec(),
             source: None,
-            cohort: self
-                .panel
+            cohort: panel
                 .instruments()
                 .iter()
                 .map(|columns| {
@@ -262,15 +316,17 @@ impl OnlyAlphaRuntime {
     {
         // Consume the assembly proof before the caller can recover the replay from the task.
         let verified_perpetual_strategy = replay.verified_perpetual_strategy.take().is_some();
-        if configuration.record()["schema_version"] == 3 && !verified_perpetual_strategy {
+        if (configuration.record()["schema_version"] == 3
+            || matches!(replay.panel, ReplayPanel::Minute { .. }))
+            && !verified_perpetual_strategy
+        {
             return Err(error("PERPETUAL_VERIFIED_STRATEGY_REQUIRED"));
         }
-        match strategy.portfolio_callback() {
-            Some(callback)
-                if replay
-                    .panel
-                    .matches_trading_membership(callback.universe().input()) => {}
-            None if replay.panel.membership_digest().is_none() => (),
+        match (&replay.panel, strategy.portfolio_callback()) {
+            (ReplayPanel::Full(panel), Some(callback))
+                if panel.matches_trading_membership(callback.universe().input()) => {}
+            (ReplayPanel::Full(panel), None) if panel.membership_digest().is_none() => (),
+            (ReplayPanel::Minute { .. }, None) => (),
             _ => return Err(error("TRADING_REPLAY_MEMBERSHIP_BINDING")),
         }
         let engine = self
@@ -316,9 +372,21 @@ fn verify_backtest_ports<O: FiniteEconomicOwner, V: BacktestVenue<O>>(
     if replay.next_row != 0 {
         return Err(error("TRADING_REPLAY_ALREADY_STARTED"));
     }
-    execution
-        .venue()
-        .verify_inputs(configuration, replay.panel)?;
+    match &replay.panel {
+        ReplayPanel::Full(panel) => execution.venue().verify_inputs(configuration, panel)?,
+        ReplayPanel::Minute {
+            bars, terminal_at, ..
+        } => {
+            // 分页仅由核验过的永续入口创建。两端共享游标，还要核对原来源和整窗指纹。
+            let source = text(&configuration.record()["perpetual"]["execution_source_binding"])?;
+            let pin = inputs::MinuteView::Paged(bars.replay).venue_pin(*terminal_at);
+            if configuration.record()["schema_version"] != 3
+                || execution.venue().frozen_venue_binding() != Some((source, pin.as_str()))
+            {
+                return Err(error("TRADING_TASK_VENUE_BINDING_MISMATCH"));
+            }
+        }
+    }
     if let Some(frozen) = execution.owner().frozen_venue_binding()
         && execution.venue().frozen_venue_binding() != Some(frozen)
     {

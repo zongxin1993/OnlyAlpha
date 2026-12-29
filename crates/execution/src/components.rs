@@ -205,6 +205,7 @@ pub struct Components {
     pub(crate) working_settlement: Option<(Value, onlyalpha_settlement::Authority)>,
     // 只在当前投影内复用估值时核实的保证金管理器。候选和恢复各自从原件开始。
     pub(crate) working_margin: Option<(Value, onlyalpha_margin::Manager)>,
+    pub(crate) minute_marks: Option<Arc<crate::perpetual::MinuteMarks>>,
     pub(crate) cash_owners: Option<CashOwners>,
     // Supplied only after checking the original Run, venue, inputs and policy.
     pub(crate) next_open_model: Option<Arc<Value>>,
@@ -218,13 +219,19 @@ pub struct Components {
     genesis_cache: Arc<std::sync::OnceLock<(Arc<Value>, Vec<String>)>>,
 }
 impl Components {
-    pub fn new(config: Value) -> Result<Self, Error> {
-        Self::build(Arc::new(config), None)
+    /// 接受独占或共享的配置原文。每次装配仍独立校验配置并建立组件状态。
+    pub fn new(config: impl Into<Arc<Value>>) -> Result<Self, Error> {
+        Self::build(config.into(), None)
     }
     /// Same immutable, previously verified composition with no event history.
     /// Only used to reconstruct the opening ledger in a completed transcript.
     pub(crate) fn transcript_genesis(&self) -> Result<Self, Error> {
-        Self::build(self.config.clone(), self.next_open_model.clone())
+        // 仅从当前已验组件取同一份不可变配置及索引。经济状态从初值独立重建。
+        Self::build_frozen(
+            Arc::clone(&self.config),
+            self.next_open_model.clone(),
+            Some(self),
+        )
     }
     pub(super) fn for_next_open(
         config: Value,
@@ -284,6 +291,13 @@ impl Components {
         Self::build(Arc::new(config), Some(Arc::new(model)))
     }
     fn build(config: Arc<Value>, next_open_model: Option<Arc<Value>>) -> Result<Self, Error> {
+        Self::build_frozen(config, next_open_model, None)
+    }
+    fn build_frozen(
+        config: Arc<Value>,
+        next_open_model: Option<Arc<Value>>,
+        same_run: Option<&Self>,
+    ) -> Result<Self, Error> {
         let fields = [
             "engine",
             "runtime",
@@ -456,9 +470,14 @@ impl Components {
             }
         }
         let perpetual = config["schema_version"] == 3;
-        let perpetual_market = perpetual
-            .then(|| crate::perpetual::validate_config(&config).map(Arc::new))
-            .transpose()?;
+        let perpetual_market =
+            if let Some(verified) = same_run.filter(|owner| Arc::ptr_eq(&owner.config, &config)) {
+                verified.perpetual_market.clone()
+            } else {
+                perpetual
+                    .then(|| crate::perpetual::validate_config(&config).map(Arc::new))
+                    .transpose()?
+            };
         let base = json!({"schema_version":1,"engine":config["engine"],"runtime":config["runtime"],"account":config["account"],"generation":config["generation"]});
         let mut pc = base.clone();
         pc["gateway"] = config["gateway"].clone();
@@ -568,6 +587,7 @@ impl Components {
             meta: Arc::new(meta),
             working_settlement: None,
             working_margin: None,
+            minute_marks: None,
             cash_owners: None,
             sequence: 0,
             pending: None,
@@ -579,6 +599,59 @@ impl Components {
     /// Borrowed canonical configuration only; this supplies no source or Ready proof.
     pub fn configuration(&self) -> &Value {
         &self.config
+    }
+    /// 冻结分钟参考行情的分页只改变内存布局。配置身份仍按原数组的完整有序字节计算。
+    pub fn configuration_fingerprint(&self) -> Result<String, Error> {
+        use onlyalpha_domain::execution_history::{economic_page_rows, record_digest};
+        use onlyalpha_json::compact_bytes;
+        use sha2::{Digest, Sha256};
+        let config = self.configuration();
+        if config["schema_version"] != 3 || config.get("minute_input_pin").is_none() {
+            return Ok(record_digest(config));
+        }
+        fn object(
+            hash: &mut Sha256,
+            value: &Value,
+            field: &str,
+            mut emit: impl FnMut(&mut Sha256, &Value) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            let entries = value.as_object().ok_or_else(|| err("EXECUTION_RECORD"))?;
+            hash.update(b"{");
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index != 0 {
+                    hash.update(b",");
+                }
+                hash.update(compact_bytes(&json!(key)));
+                hash.update(b":");
+                if key == field {
+                    emit(hash, item)?;
+                } else {
+                    hash.update(compact_bytes(item));
+                }
+            }
+            hash.update(b"}");
+            Ok(())
+        }
+        let mut hash = Sha256::new();
+        object(&mut hash, config, "perpetual", |hash, terms| {
+            object(hash, terms, "source_rows", |hash, pages| {
+                let count = boundary(usize::try_from(uint(&pages["count"])?))?;
+                hash.update(b"[");
+                let invalid = |_| err("EXECUTION_SOURCE_CUT");
+                for (i, row) in economic_page_rows(pages, count)
+                    .map_err(invalid)?
+                    .enumerate()
+                {
+                    if i != 0 {
+                        hash.update(b",");
+                    }
+                    hash.update(compact_bytes(&row.map_err(invalid)?));
+                }
+                hash.update(b"]");
+                Ok(())
+            })
+        })?;
+        Ok(digest_hex(&hash.finalize()))
     }
     pub(crate) fn require_store_profile(config: &Value) -> Result<(), Error> {
         if config["schema_version"] == 5 {
@@ -607,6 +680,7 @@ impl Components {
             next_open_model: self.next_open_model.clone(),
             working_settlement: None,
             working_margin: None,
+            minute_marks: self.minute_marks.clone(),
             cash_owners: self.cash_owners.clone(),
             sequence: self.sequence,
             pending: self.pending.clone(),

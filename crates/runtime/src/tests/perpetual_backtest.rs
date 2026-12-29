@@ -4,7 +4,8 @@ use crate::{
     session::fingerprint,
     trading::{
         backtest::{
-            PerpetualBacktestRequest, PerpetualBacktestTask, SingleInstrumentReplay, Source,
+            MinuteReplay, PagedMinuteReplay, PerpetualBacktestRequest, PerpetualBacktestTask,
+            SingleInstrumentReplay, Source,
         },
         callback::FrozenFactor,
     },
@@ -255,6 +256,18 @@ fn venue_config() -> Value {
     json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL"}})
 }
 
+fn synthetic_source(rows: usize) -> Source {
+    Source::new(
+        &"b".repeat(64),
+        &"c".repeat(64),
+        &"d".repeat(64),
+        "synthetic-v1",
+        1,
+        rows as u64,
+    )
+    .unwrap()
+}
+
 pub(crate) fn perpetual_fixture_registry() -> &'static (String, &'static NativeInstrumentRegistry) {
     static REGISTRY: OnceLock<(String, &'static NativeInstrumentRegistry)> = OnceLock::new();
     static ENTRIES: [NativeInstrumentEntry; 3] = [
@@ -323,15 +336,7 @@ impl BacktestFixture {
         let terminal_at = economics
             .terminal_at
             .unwrap_or_else(|| i64::try_from(end.unix_nanos()).unwrap() + 1_000);
-        let source = Source::new(
-            &"b".repeat(64),
-            &"c".repeat(64),
-            &"d".repeat(64),
-            "synthetic-v1",
-            1,
-            bars.len() as u64,
-        )
-        .unwrap();
+        let source = synthetic_source(bars.len());
         let replay = SingleInstrumentReplay::new(source, bars, &start).unwrap();
         let calendar = calendar();
         let factors = vec![FrozenFactor {
@@ -563,7 +568,7 @@ impl BacktestFixture {
         onlyalpha_execution::verify_finite_backtest_result_with_funding_source(
             result,
             checkpoint,
-            self.configuration.record(),
+            self.configuration.shared_record(),
             self.binding.record()["kernel_artifact"].as_str().unwrap(),
             self.binding.record()["input_pin"].as_str().unwrap(),
             0..=terminal_at,
@@ -629,6 +634,188 @@ fn trade_facts(result: &CompletedSession) -> Vec<&Value> {
         .filter(|fact| fact.input()["op"] == "FILL")
         .map(|fact| &fact.input()["payload"]["broker"]["record"]["payload"]["fill"])
         .collect()
+}
+
+#[test]
+fn paged_minute_replay_shares_original_bars_and_preserves_funded_results() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let fixture = golden_fixture(OnlyPositionSide::Long, vec![BOUNDARY + MICROSECOND]);
+    let bars = fixture
+        .replay
+        .inputs()
+        .records()
+        .iter()
+        .map(|input| input.bar().clone())
+        .collect::<Vec<_>>();
+    let start = stamp(BOUNDARY - 2 * MINUTE);
+    let end = stamp(BOUNDARY + 3 * MINUTE);
+    let source = synthetic_source(bars.len());
+    let flat =
+        SingleInstrumentReplay::new_for_window(source.clone(), bars.clone(), &start, &end).unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&reads);
+    let paged = PagedMinuteReplay::try_for_window(
+        source,
+        move |page| {
+            assert_eq!(page, 0);
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(bars.clone())
+        },
+        &start,
+        &end,
+    )
+    .unwrap();
+    let pin = |input: &dyn MinuteReplay| {
+        PerpetualBacktestRequest::input_fingerprint(
+            input,
+            fixture.terminal_at,
+            &fixture.clock_steps,
+        )
+    };
+    assert_eq!(pin(&flat), pin(&paged));
+    let revision = fixture.strategy.definition().fingerprint();
+    let binding = RunBinding::for_callback(
+        &fixture.configuration,
+        fixture.binding.record()["kernel_artifact"]
+            .as_str()
+            .unwrap(),
+        &pin(&flat),
+        revision,
+        revision,
+        fixture.strategy.execution_fingerprint(),
+    )
+    .unwrap();
+    let run = |replay: &dyn MinuteReplay| {
+        let runtime = OnlyAlphaRuntime::new().unwrap();
+        let mut request = fixture.request();
+        request.replay = replay;
+        request.binding = &binding;
+        let mut task = runtime.backtest_perpetual(request).unwrap();
+        assert!(matches!(
+            task.run(|_, _| Ok(())).unwrap(),
+            TradingRunState::Drained
+        ));
+        task.finish().unwrap()
+    };
+    let (full, original) = run(&flat);
+    let (actual, venue) = run(&paged);
+    // 冻结一次，运行一次。事件端口与券商按同一页推进。
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(trade_facts(&actual).len(), 3);
+    assert_eq!(
+        actual.economic_result()["final_account"]["cash"],
+        "104.69000000"
+    );
+    assert_eq!(actual.economic_result(), full.economic_result());
+    assert_eq!(actual.account_checkpoint(), full.account_checkpoint());
+    assert_eq!(actual.equity_points(), full.equity_points());
+    let (bytes, digest) = venue.funding_source_trace().unwrap();
+    assert_eq!(
+        original.funding_source_trace().unwrap(),
+        (bytes.clone(), digest.clone())
+    );
+    let mut cursor = paged.cursor();
+    onlyalpha_broker::source_recovery::FundingSourceTrace::read(
+        &bytes,
+        &digest,
+        fixture.configuration.record()["perpetual"]["execution_source_binding"]
+            .as_str()
+            .unwrap(),
+        |seq| {
+            Some(
+                cursor
+                    .get(usize::try_from(seq.checked_sub(1)?).ok()?)
+                    .ok()?
+                    .bar()
+                    .clone(),
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn paged_minute_replay_checks_each_reopen_and_global_visibility_across_pages() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let mut template = bar(BOUNDARY, "100.00").to_record();
+    let mut bars = Vec::new();
+    for row in 0..1441 {
+        let opening = BOUNDARY + row * MINUTE;
+        template["bar_start"] = json!(utc(opening));
+        for key in ["bar_end", "ts_event", "ts_init"] {
+            template[key] = json!(utc(opening + MINUTE));
+        }
+        bars.push(OnlyBar::from_record(&template).unwrap());
+    }
+    let source = synthetic_source(bars.len());
+    let start = stamp(BOUNDARY);
+    let end = stamp(BOUNDARY + 1441 * MINUTE);
+    let flat =
+        SingleInstrumentReplay::new_for_window(source.clone(), bars.clone(), &start, &end).unwrap();
+    let changed = Arc::new(AtomicBool::new(false));
+    let altered = Arc::clone(&changed);
+    let paged = PagedMinuteReplay::try_for_window(
+        source.clone(),
+        move |page| match page {
+            0 => Ok(bars[..1440].to_vec()),
+            1 if altered.load(Ordering::Relaxed) => {
+                Ok(vec![bar(BOUNDARY + 1441 * MINUTE, "99.00")])
+            }
+            1 => Ok(bars[1440..].to_vec()),
+            _ => panic!("attempted to read past the last page"),
+        },
+        &start,
+        &end,
+    )
+    .unwrap();
+    let pin = |input: &dyn MinuteReplay| {
+        PerpetualBacktestRequest::input_fingerprint(
+            input,
+            (BOUNDARY + 1441 * MINUTE + MICROSECOND) as i64,
+            &[],
+        )
+    };
+    assert_eq!(pin(&flat), pin(&paged));
+    assert!(paged.flat().is_err());
+    assert_eq!(paged.index_of(&start), None);
+    assert_eq!(paged.index_of(&stamp(BOUNDARY + 1440 * MINUTE + 1)), None);
+    assert_eq!(paged.index_of(&end), Some(1440));
+    let mut first = paged.cursor();
+    for row in [1439, 1440] {
+        assert_eq!(first.get(row).unwrap(), &flat.inputs().records()[row]);
+    }
+    assert!(first.get(1441).is_err());
+    changed.store(true, Ordering::Relaxed);
+    // 已验证页不可被外层改写。独立游标及离页后的重开都要重新核对原件。
+    assert_eq!(first.get(1440).unwrap().sequence(), 1441);
+    assert!(paged.cursor().get(1440).is_err());
+    assert_eq!(first.get(0).unwrap().sequence(), 1);
+    assert_eq!(
+        first.get(1440).unwrap_err().0,
+        "BACKTEST_REPLAY_MINUTE_PAGE_IDENTITY"
+    );
+    let duplicate = move |page| {
+        let rows = flat.inputs().records();
+        if page == 0 {
+            Ok(rows[..1440].iter().map(|row| row.bar().clone()).collect())
+        } else {
+            Ok(vec![rows[1439].bar().clone()])
+        }
+    };
+    assert_eq!(
+        PagedMinuteReplay::try_for_window(source, duplicate, &start, &end)
+            .err()
+            .unwrap()
+            .0,
+        "BACKTEST_REPLAY_SOURCE_ORDER_OR_GAP"
+    );
 }
 
 #[test]

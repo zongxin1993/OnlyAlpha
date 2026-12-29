@@ -9,6 +9,7 @@ use onlyalpha_domain::{
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
@@ -23,42 +24,74 @@ fn minute_binding(binding: &Value) -> bool {
         )
 }
 
-// 超过单件上限的轨迹只允许来自摘要已核对的分钟场所。借用原始数组逐项解码，
-// 不把整条来源链再次展开为 Value。其余字段继续逐件执行原契约。
-fn trace_envelope<'a>(
+struct TraceEnvelope<'a> {
+    body: Value,
+    steps: &'a str,
+    anchors: &'a str,
+}
+
+fn trace_record(raw: &str, limit: usize) -> Result<Value, Error> {
+    let bad = || err("BROKER_FUNDING_TRACE_ENCODING");
+    let value = onlyalpha_json::parse_record(raw.as_bytes(), limit).map_err(|_| bad())?;
+    if !onlyalpha_json::compact_matches(&value, raw.as_bytes()) {
+        return Err(bad());
+    }
+    Ok(value)
+}
+
+// 仅已核对摘要和场所绑定的分钟轨迹可借用步骤和应用锚点数组。
+// 两者都按原序逐项解码，其他字段仍分别受单件限额约束。
+fn minute_envelope<'a>(
     bytes: &'a [u8],
     expected_binding: &str,
-    flat_limit: usize,
-) -> Result<(Value, Option<&'a str>), Error> {
+    field_limit: usize,
+) -> Result<TraceEnvelope<'a>, Error> {
     let bad = || err("BROKER_FUNDING_TRACE_ENCODING");
-    if bytes.len() <= flat_limit {
-        return Ok((
-            onlyalpha_json::parse_record(bytes, TRACE_BYTES).map_err(|_| bad())?,
-            None,
-        ));
-    }
     let mut fields =
         onlyalpha_json::record_fields(std::str::from_utf8(bytes).map_err(|_| bad())?, 6)
             .map_err(|_| bad())?;
-    let rows = fields
+    let steps = fields
         .remove("steps")
         .and_then(|s| s.strip_prefix('[')?.strip_suffix(']'))
         .filter(|s| !s.is_empty())
         .ok_or_else(bad)?;
+    let order = fields.remove("application_order");
     let mut body = json!({"steps":[]});
     for (key, raw) in fields {
-        let record =
-            onlyalpha_json::parse_record(raw.as_bytes(), TRACE_BYTES).map_err(|_| bad())?;
-        if !onlyalpha_json::compact_matches(&record, raw.as_bytes()) {
-            return Err(bad());
-        }
-        body[key] = record;
+        body[key] = trace_record(raw, field_limit)?;
     }
     let binding = &body["binding"];
     if !minute_binding(binding) || crate::digest(binding) != expected_binding {
         return Err(err("BROKER_FUNDING_TRACE_DIGEST"));
     }
-    Ok((body, Some(rows)))
+    let mut anchors = "";
+    if let Some(raw) = order {
+        body["application_order"] = if raw.starts_with('{') {
+            let fields = onlyalpha_json::record_fields(raw, 3).map_err(|error| match error {
+                onlyalpha_json::JsonError::ResourceLimit => err("BROKER_FIELDS"),
+                _ => bad(),
+            })?;
+            let mut header = json!({});
+            for (key, field) in fields {
+                if key == "anchors"
+                    && let Some(rows) = field.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                {
+                    anchors = rows;
+                    header[key] = json!([]);
+                } else {
+                    header[key] = trace_record(field, field_limit)?;
+                }
+            }
+            header
+        } else {
+            trace_record(raw, field_limit)?
+        };
+    }
+    Ok(TraceEnvelope {
+        body,
+        steps,
+        anchors,
+    })
 }
 
 fn trace_rows(mut rows: &str) -> impl Iterator<Item = Result<Value, Error>> + '_ {
@@ -82,12 +115,7 @@ fn trace_rows(mut rows: &str) -> impl Iterator<Item = Result<Value, Error>> + '_
                     .filter(|r| !r.is_empty())
                     .ok_or_else(bad)?;
             }
-            let value =
-                onlyalpha_json::parse_record(item.as_bytes(), TRACE_BYTES).map_err(|_| bad())?;
-            if !onlyalpha_json::compact_matches(&value, item.as_bytes()) {
-                return Err(bad());
-            }
-            Ok(value)
+            trace_record(item, TRACE_BYTES)
         })())
     })
 }
@@ -278,11 +306,15 @@ impl FiniteApplicationOrder {
         json!({"configuration":self.configuration,"input_pin":self.input_pin,"anchors":self.anchors})
     }
 
-    fn read(value: &Value, last_source_step: u64) -> Result<Self, Error> {
-        row(value, &["configuration", "input_pin", "anchors"])?;
+    fn read(mut value: Value, raw_anchors: &str, last_source_step: u64) -> Result<Self, Error> {
+        row(&value, &["configuration", "input_pin", "anchors"])?;
         let mut order = Self::new(fp(&value["configuration"])?, fp(&value["input_pin"])?)?;
         let invalid = || err("BROKER_FUNDING_TRACE_APPLICATION_ORDER");
-        for anchor in value["anchors"].as_array().ok_or_else(invalid)? {
+        let Value::Array(anchors) = value["anchors"].take() else {
+            return Err(invalid());
+        };
+        for anchor in anchors.into_iter().map(Ok).chain(trace_rows(raw_anchors)) {
+            let anchor = anchor?;
             let parts = anchor
                 .as_array()
                 .filter(|v| v.len() == 3)
@@ -321,11 +353,11 @@ struct OriginalVenueFact {
 impl FundingSourceTrace {
     /// Read the retained bytes against the input's independently pinned digest
     /// and original venue binding. The caller supplies only original frozen Bars.
-    pub fn read<'a>(
+    pub fn read<B: Borrow<OnlyBar>>(
         bytes: &[u8],
         expected_digest: &str,
         expected_binding: &str,
-        bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,
+        bar_at: impl FnMut(u64) -> Option<B>,
     ) -> Result<Self, Error> {
         Self::read_bound(
             bytes,
@@ -337,20 +369,20 @@ impl FundingSourceTrace {
     }
 
     /// 冻结分钟场所直接按原始步骤逐条解码。即使小于单件上限，也不额外物化整条轨迹。
-    pub fn read_minute<'a>(
+    pub fn read_minute<B: Borrow<OnlyBar>>(
         bytes: &[u8],
         expected_digest: &str,
         expected_binding: &str,
-        bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,
+        bar_at: impl FnMut(u64) -> Option<B>,
     ) -> Result<Self, Error> {
         Self::read_bound(bytes, expected_digest, expected_binding, bar_at, 0)
     }
 
-    fn read_bound<'a>(
+    fn read_bound<B: Borrow<OnlyBar>>(
         bytes: &[u8],
         expected_digest: &str,
         expected_binding: &str,
-        mut bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,
+        mut bar_at: impl FnMut(u64) -> Option<B>,
         flat_limit: usize,
     ) -> Result<Self, Error> {
         if bytes.is_empty() {
@@ -359,7 +391,20 @@ impl FundingSourceTrace {
         if sha(bytes) != expected_digest {
             return Err(err("BROKER_FUNDING_TRACE_DIGEST"));
         }
-        let (mut body, raw_steps) = trace_envelope(bytes, expected_binding, flat_limit)?;
+        let TraceEnvelope {
+            mut body,
+            steps: raw_steps,
+            anchors: raw_anchors,
+        } = if bytes.len() <= flat_limit {
+            TraceEnvelope {
+                body: onlyalpha_json::parse_record(bytes, TRACE_BYTES)
+                    .map_err(|_| err("BROKER_FUNDING_TRACE_ENCODING"))?,
+                steps: "",
+                anchors: "",
+            }
+        } else {
+            minute_envelope(bytes, expected_binding, TRACE_BYTES)?
+        };
         let version = body["schema_version"].as_u64();
         match version {
             Some(1) => row(&body, &["schema_version", "binding", "head", "steps"])?,
@@ -389,9 +434,10 @@ impl FundingSourceTrace {
         let Value::Array(steps) = body["steps"].take() else {
             return Err(err("BROKER_FUNDING_TRACE_MISSING"));
         };
-        if steps.is_empty() && raw_steps.is_none() {
+        if steps.is_empty() && raw_steps.is_empty() {
             return Err(err("BROKER_FUNDING_TRACE_MISSING"));
         }
+        let order = body.get_mut("application_order").map(Value::take);
         let expected_head = fp(&body["head"])?;
         let protocol_head = body.get("protocol_head").map(fp).transpose()?;
         let binding = &body["binding"];
@@ -405,11 +451,7 @@ impl FundingSourceTrace {
         let mut clock_steps = BTreeMap::new();
         let mut command_steps = BTreeMap::new();
         let mut drain_at = None;
-        for item in steps
-            .into_iter()
-            .map(Ok)
-            .chain(trace_rows(raw_steps.unwrap_or_default()))
-        {
+        for item in steps.into_iter().map(Ok).chain(trace_rows(raw_steps)) {
             let step = &item?;
             row(
                 step,
@@ -432,7 +474,8 @@ impl FundingSourceTrace {
                 .ok_or_else(|| err("BROKER_FUNDING_TRACE_STEP"))?;
             let action = &step["action"];
             let input = source_input(action, |sequence| {
-                let bar = bar_at(sequence)?;
+                let original = bar_at(sequence)?;
+                let bar = original.borrow();
                 let nanoseconds =
                     |time| u64::try_from(OnlyTimestamp::from_datetime(time).unix_nanos()).ok();
                 let (start, end) = (nanoseconds(*bar.bar_start())?, nanoseconds(*bar.bar_end())?);
@@ -449,7 +492,7 @@ impl FundingSourceTrace {
                 }
                 market_openings.insert(start);
                 next_bar += 1;
-                Some(bar)
+                Some(bar.to_record())
             })?;
             let witness = if step["protocol"].is_null() {
                 None
@@ -532,10 +575,9 @@ impl FundingSourceTrace {
         if timeline.head() != expected_head {
             return Err(err("BROKER_FUNDING_TRACE_HEAD"));
         }
-        let application_order = body
-            .get("application_order")
+        let application_order = order
             .filter(|value| version != Some(3) || !value.is_null())
-            .map(|value| FiniteApplicationOrder::read(value, timeline.sequence()))
+            .map(|value| FiniteApplicationOrder::read(value, raw_anchors, timeline.sequence()))
             .transpose()?;
         Ok(Self {
             timeline,
@@ -810,9 +852,9 @@ fn next_open_dispatch(
     Ok((outputs, crate::digest(&json!([sent, dispatch["outcome"]]))))
 }
 
-fn source_input<'a>(
+fn source_input(
     action: &Value,
-    mut bar_at: impl FnMut(u64) -> Option<&'a OnlyBar>,
+    mut bar_at: impl FnMut(u64) -> Option<Value>,
 ) -> Result<Value, Error> {
     let kind = text(&action["kind"])?;
     match kind {
@@ -839,7 +881,6 @@ fn source_input<'a>(
                 .as_u64()
                 .ok_or_else(|| err("BROKER_FUNDING_TRACE_BAR"))?;
             let bar = bar_at(sequence)
-                .map(OnlyDomainModel::to_record)
                 .filter(|bar| action["content"] == crate::digest(bar))
                 .ok_or_else(|| err("BROKER_FUNDING_TRACE_BAR"))?;
             Ok(json!(["BAR", sequence, bar]))
@@ -893,19 +934,117 @@ mod minute_traces {
                 }
                 assert_eq!(bytes, onlyalpha_json::compact_bytes(&expected));
                 assert_eq!(pin, sha(&bytes));
-                let (body, raw) = trace_envelope(&bytes, &crate::digest(&binding), 1).unwrap();
-                assert_eq!(body["schema_version"], v);
+                let envelope =
+                    minute_envelope(&bytes, &crate::digest(&binding), TRACE_BYTES).unwrap();
+                assert_eq!(envelope.body["schema_version"], v);
                 assert_eq!(
-                    trace_rows(raw.unwrap())
+                    envelope.body.get("application_order"),
+                    expected.get("application_order")
+                );
+                assert_eq!(
+                    trace_rows(envelope.steps)
                         .collect::<Result<Vec<_>, _>>()
                         .unwrap(),
                     rows
                 );
-                assert!(trace_envelope(&bytes, &"0".repeat(64), 1).is_err());
+                assert!(minute_envelope(&bytes, &"0".repeat(64), TRACE_BYTES).is_err());
             }
         }
         for bad in ["{},", "{}, {}", "{}{}", "{\"x\":0,\"x\":1}"] {
             assert!(trace_rows(bad).collect::<Result<Vec<_>, _>>().is_err());
         }
+    }
+
+    #[test]
+    fn minute_application_order_reads_anchors_beyond_single_record_limit() {
+        const LIMIT: usize = 192;
+        let configuration = "c".repeat(64);
+        let input = "d".repeat(64);
+        let head = "e".repeat(64);
+        let mut order = FiniteApplicationOrder::new(&configuration, &input).unwrap();
+        for (position, identity) in [(0, "first"), (1, "mark,1"), (1, "指数\"1"), (2, "last")] {
+            order
+                .push(position, identity, &crate::digest(&json!(identity)))
+                .unwrap();
+        }
+        let original = order.record();
+        assert!(onlyalpha_json::compact_len(&original["anchors"]) > LIMIT);
+        assert!(trace_record(&original.to_string(), LIMIT).is_err());
+        for kind in ["NEXT_BAR_CASH_SPOT", "NEXT_BAR_LINEAR_PERPETUAL"] {
+            let binding = json!({"scope":{"runtime_kind":"BACKTEST"},"configuration":{"matching":{"type":kind}}});
+            let protocol = (kind == "NEXT_BAR_CASH_SPOT").then_some(head.as_str());
+            let (bytes, _) = encode_source_trace(
+                &binding,
+                &head,
+                [json!({"sequence":1}), json!({"sequence":2})].into_iter(),
+                Some(&order),
+                protocol,
+            )
+            .unwrap();
+            let mut envelope = minute_envelope(&bytes, &crate::digest(&binding), LIMIT).unwrap();
+            let header = envelope.body["application_order"].take();
+            assert_eq!(header["anchors"], json!([]));
+            let recovered = FiniteApplicationOrder::read(header, envelope.anchors, 2).unwrap();
+            assert_eq!(recovered.record(), original);
+            assert!(recovered.matches_run(&configuration, &input));
+        }
+    }
+
+    #[test]
+    fn minute_application_order_rejects_bad_anchors_and_unverified_scope() {
+        let pin = "e".repeat(64);
+        let binding = json!({"scope":{"runtime_kind":"BACKTEST"},"configuration":{"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL"}}});
+        let read = |bytes: &[u8], binding: &Value| -> Result<FiniteApplicationOrder, Error> {
+            let mut envelope = minute_envelope(bytes, &crate::digest(binding), 192)?;
+            FiniteApplicationOrder::read(
+                envelope.body["application_order"].take(),
+                envelope.anchors,
+                2,
+            )
+        };
+        let trace = json!({"application_order":{"configuration":pin,"input_pin":pin,
+            "anchors":[[1,"a",pin],[1,"b",pin]]},"binding":binding,"head":pin,
+            "schema_version":2,"steps":[{},{}]});
+        for (anchor, code) in [
+            (
+                json!([0, "b", pin]),
+                "BROKER_FUNDING_TRACE_APPLICATION_ORDER",
+            ),
+            (
+                json!([3, "b", pin]),
+                "BROKER_FUNDING_TRACE_APPLICATION_ORDER",
+            ),
+            (json!([1, "b"]), "BROKER_FUNDING_TRACE_APPLICATION_ORDER"),
+            (json!([1, "bad id", pin]), "BROKER_ID"),
+            (json!([1, "b", "bad"]), "BROKER_DIGEST"),
+        ] {
+            let mut invalid = trace.clone();
+            invalid["application_order"]["anchors"][1] = anchor;
+            assert_eq!(
+                read(&onlyalpha_json::compact_bytes(&invalid), &binding).err(),
+                Some(err(code))
+            );
+        }
+        let malformed = trace.to_string().replace("],[", "], [");
+        assert_eq!(
+            read(malformed.as_bytes(), &binding).err(),
+            Some(err("BROKER_FUNDING_TRACE_ENCODING"))
+        );
+        let mut invalid = trace.clone();
+        invalid["application_order"]["unbound"] = json!(0);
+        assert_eq!(
+            read(&onlyalpha_json::compact_bytes(&invalid), &binding).err(),
+            Some(err("BROKER_FIELDS"))
+        );
+        let mut ordinary = trace;
+        ordinary["binding"]["scope"]["runtime_kind"] = json!("SIM");
+        assert_eq!(
+            read(
+                &onlyalpha_json::compact_bytes(&ordinary),
+                &ordinary["binding"]
+            )
+            .err(),
+            Some(err("BROKER_FUNDING_TRACE_DIGEST"))
+        );
     }
 }

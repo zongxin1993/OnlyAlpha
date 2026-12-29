@@ -11,13 +11,14 @@ use onlyalpha_runtime::{
     Error as RuntimeError, EventOutcome, ExecutionPort, OnlyAlphaRuntime, StrategyPort, Submission,
     TradingEvent, TradingEventPort, TradingRunState,
     trading::{
-        backtest::FrozenReplay,
+        backtest::{FrozenReplay, MinuteReplay, MinuteReplayCursor},
         callback::{FrozenFactor, InstrumentCallback},
     },
 };
 use onlyalpha_strategy::callback::{
     CallbackStrategy, DecisionTime, InstrumentDecision, NativeInstrumentStrategy, StrategyParameter,
 };
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 
 type RuntimeResult<T> = std::result::Result<T, RuntimeError>;
@@ -50,10 +51,38 @@ enum Window<'a> {
     Minute,
 }
 
+// 与紧凑 JSON 数组逐字节一致，回调完成即释放当前记录。
+struct CallbackRows {
+    count: usize,
+    hash: Sha256,
+}
+
+impl CallbackRows {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            hash: Sha256::new_with_prefix(b"["),
+        }
+    }
+
+    fn push(&mut self, row: Value) {
+        if self.count > 0 {
+            self.hash.update(b",");
+        }
+        self.hash.update(onlyalpha_json::compact_bytes(&row));
+        self.count += 1;
+    }
+
+    fn finish(mut self) -> String {
+        self.hash.update(b"]");
+        onlyalpha_domain::execution_history::digest_hex(&self.hash.finalize())
+    }
+}
+
 struct ValidateCallback<'a> {
     callback: InstrumentCallback<'a>,
     window: Window<'a>,
-    rows: RefCell<Vec<Value>>,
+    rows: RefCell<CallbackRows>,
 }
 
 impl ValidateCallback<'_> {
@@ -114,7 +143,7 @@ impl StrategyPort for ValidateCallback<'_> {
         account: &ReadonlyAccountState,
     ) -> RuntimeResult<Vec<OrderIntent>> {
         let mut rows = self.rows.borrow_mut();
-        let factors = self.callback.factor_values(values, rows.len() + 1)?;
+        let factors = self.callback.factor_values(values, rows.count + 1)?;
         let at = account.timestamp();
         let decision = self.callback.on_bar(
             DecisionTime {
@@ -184,17 +213,12 @@ impl Run {
 }
 
 pub(crate) fn validate_minute(
-    replay: &SingleInstrumentReplay,
+    replay: &dyn MinuteReplay,
     strategy: &NativeInstrumentStrategy,
     factors: &[FrozenFactor],
     initial_cash: &OnlyDecimal,
 ) -> Result<Value> {
-    let panel = replay.panel();
-    let mut source = checked(FrozenReplay::new(
-        panel,
-        panel.snapshot(),
-        panel.content_digest(),
-    ))?;
+    let mut source = checked(replay.verification_replay())?;
     validate_window(
         replay,
         &mut source,
@@ -267,19 +291,62 @@ fn minute_capacity_rolling_vector_retains_the_previous_close_prefix() {
     assert_eq!(values.iter().flatten().count(), 2);
 }
 
+// 此分支仅允许已验证的单列 $close。独立重开原柱做向量核对，
+// 检查点切在页内时仍单独计算截断前缀。
+fn close_page(
+    cursor: &mut MinuteReplayCursor<'_>,
+    factor: &FrozenFactor,
+    first: usize,
+    count: usize,
+    split: usize,
+) -> RuntimeResult<Vec<Option<onlyalpha_operators::algebra::Decimal>>> {
+    let end = (first + 1440).min(count);
+    let close = (first..end)
+        .map(|index| {
+            let raw = cursor.get(index)?.bar().close().value();
+            Ok(Some(raw.to_string().parse().map_err(|_| mismatch())?))
+        })
+        .collect::<RuntimeResult<Vec<_>>>()?;
+    let columns = std::collections::BTreeMap::from([("close".into(), close)]);
+    let evaluate = |through| {
+        window_values(factor.expression.expr(), &columns, Window::Minute, through)
+            .map_err(|_| mismatch())
+    };
+    let values = evaluate(end - first)?;
+    let prefix = split.saturating_sub(first).min(values.len());
+    if columns.get("close") != Some(&values)
+        || (prefix > 0 && evaluate(prefix)? != values[..prefix])
+    {
+        return Err(mismatch());
+    }
+    Ok(values)
+}
+
+#[test]
+fn callback_digest_preserves_compact_array_bytes() {
+    let rows = [
+        json!([1, null, "收盘"]),
+        json!({"reason":"a\\b","values":["1.00","2"]}),
+    ];
+    let mut sink = CallbackRows::new();
+    for row in &rows {
+        sink.push(row.clone());
+    }
+    assert_eq!(
+        sink.finish(),
+        onlyalpha_domain::execution_history::record_digest(&json!(rows))
+    );
+}
+
 fn validate_window(
-    replay: &SingleInstrumentReplay,
+    replay: &dyn MinuteReplay,
     source: &mut FrozenReplay<'_>,
     native: &NativeInstrumentStrategy,
     factors: &[FrozenFactor],
     initial_cash: &OnlyDecimal,
     window: Window<'_>,
 ) -> Result<Value> {
-    let panel = replay.panel();
-    let [columns] = panel.instruments() else {
-        return Err(Error::Invalid);
-    };
-    let n = panel.periods();
+    let n = replay.len();
     let minima = factors
         .iter()
         .map(|f| f.expression.expr().minimum_observations())
@@ -311,36 +378,48 @@ fn validate_window(
     };
     let split = n / 2;
     let mut vectors = Vec::new();
-    for (factor, &minimum) in factors.iter().zip(&minima) {
-        let expr = factor.expression.expr();
-        let evaluate = |through| window_values(expr, columns, window, through);
-        let values = evaluate(n)?;
-        if values.len() != n
-            || (matches!(window, Window::Minute) && columns.get("close") != Some(&values))
-            || values
-                .iter()
-                .enumerate()
-                .any(|(i, value)| value.is_some() != (i + 1 >= minimum))
-            || evaluate(split)? != values[..split]
-        {
-            return Err(Error::RuleExecution);
+    let mut cursor = replay.cursor();
+    let paged = match replay.flat() {
+        Ok(flat) => {
+            let [columns] = flat.panel().instruments() else {
+                return Err(Error::Invalid);
+            };
+            for (factor, &minimum) in factors.iter().zip(&minima) {
+                let expr = factor.expression.expr();
+                let evaluate = |through| window_values(expr, columns, window, through);
+                let values = evaluate(n)?;
+                if values.len() != n
+                    || (matches!(window, Window::Minute) && columns.get("close") != Some(&values))
+                    || values
+                        .iter()
+                        .enumerate()
+                        .any(|(i, value)| value.is_some() != (i + 1 >= minimum))
+                    || evaluate(split)? != values[..split]
+                {
+                    return Err(Error::RuleExecution);
+                }
+                vectors.push(values);
+            }
+            false
         }
-        vectors.push(values);
-    }
+        Err(_) if matches!(window, Window::Minute) => true,
+        Err(_) => return Err(Error::Invalid),
+    };
     let strategy = ValidateCallback {
         callback: checked(InstrumentCallback::new(native, factors))?,
         window,
-        rows: RefCell::new(Vec::with_capacity(n)),
+        rows: RefCell::new(CallbackRows::new()),
     };
     let mut execution = ReadOnly(initial_cash);
     let runtime = checked(OnlyAlphaRuntime::new())?;
     let engine = || {
         runtime.trading_engine(
-            panel.instrument_ids().to_vec(),
+            vec![replay.instrument_id().clone()],
             factors.iter().map(|f| f.expression.clone()).collect(),
         )
     };
     let mut row = 0;
+    let mut offset = 0;
     let mut compare = |_: &TradingEvent, outcome: EventOutcome| {
         let EventOutcome::Market(outcome) = outcome else {
             return Err(mismatch());
@@ -348,12 +427,17 @@ fn validate_window(
         let [values] = outcome.values() else {
             return Err(mismatch());
         };
-        if panel.timestamps().get(row) != Some(outcome.timestamp())
+        if paged && row % 1440 == 0 {
+            offset = row;
+            vectors.clear();
+            vectors.push(close_page(&mut cursor, &factors[0], row, n, split)?);
+        }
+        if replay.index_of(outcome.timestamp()) != Some(row)
             || values.len() != vectors.len()
             || vectors
                 .iter()
                 .zip(values)
-                .any(|(column, value)| column.get(row) != Some(value))
+                .any(|(column, value)| column.get(row - offset) != Some(value))
             || !outcome.intents().is_empty()
             || !outcome.facts().is_empty()
             || outcome.decision_block().is_some()
@@ -382,7 +466,7 @@ fn validate_window(
     let rows = strategy.rows.into_inner();
     if !matches!(state, TradingRunState::Drained)
         || row != n
-        || rows.len() != n
+        || rows.count != n
         || resumed.events() != n as u64
     {
         return Err(Error::RuleExecution);
@@ -391,9 +475,9 @@ fn validate_window(
     Ok(json!({
         "schema_version":1,"contract":contract,
         "observations":n,"minimum_observations":minima,"complete_rows":n+1-complete_after,
-        "callback_count":rows.len(),"panel_sha256":panel.content_digest(),
+        "callback_count":rows.count,"panel_sha256":replay.panel_content_digest(),
         "strategy_fingerprint":native.definition().fingerprint(),
         "checkpoint_split":split,"checkpoint_sha256":digest(&checkpoint),
-        "values_and_callbacks_sha256":digest(&Value::Array(rows)),
+        "values_and_callbacks_sha256":rows.finish(),
     }))
 }

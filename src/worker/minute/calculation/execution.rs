@@ -105,13 +105,13 @@ fn observation(
 }
 
 pub(super) fn run(
-    run: &Run<'_>,
+    run: Run<'_>,
     strategy: &NativeInstrumentStrategy,
     segment: std::num::NonZeroUsize,
     #[cfg(test)] mut timer: Option<&mut super::Timing>,
-) -> Result<Value> {
+) -> Result<(Value, Value)> {
     let engine = checked(OnlyAlphaRuntime::new())?;
-    let records = run.replay.inputs().records();
+    let mut records = run.replay.cursor();
     type Outcome = (OnlyTimestamp, Value, Option<Value>);
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let mut outcomes = Vec::new();
@@ -121,7 +121,7 @@ pub(super) fn run(
     let mut append = |batch: Vec<Value>, outcomes: &mut Vec<Outcome>| -> Result<()> {
         require(batch.len() == outcomes.len(), "MINUTE_CALLBACK_COUNT")?;
         for (mut row, (at, values, intent)) in batch.into_iter().zip(outcomes.drain(..)) {
-            let input = records.get(cursor).ok_or("MINUTE_CALLBACK_COUNT")?;
+            let input = checked(records.get(cursor))?;
             require(
                 row["timestamp_ns"] == at.to_record()["unix_nanos"],
                 "MINUTE_CALLBACK_TIME",
@@ -204,7 +204,7 @@ pub(super) fn run(
         let venue_source = digest(&run.venue_source);
         let mut task = checked(engine.backtest_spot_limits(
             SpotLimitBacktestRequest {
-                replay: &run.replay,
+                replay: checked(run.replay.flat())?,
                 calendar: &run.calendar,
                 configuration: &run.configuration,
                 binding: &run.binding,
@@ -265,7 +265,7 @@ pub(super) fn run(
         )?;
         #[cfg(test)]
         if let Some(t) = timer.as_deref_mut() {
-            t.drained(records.len());
+            t.drained(run.replay.len());
         }
         let (checkpoint, pin) = checked(task.spot_replay_checkpoint())?;
         let (session, trace) = checked(task.finish_with_source())?;
@@ -288,7 +288,7 @@ pub(super) fn run(
         };
         let mut task = checked(engine.backtest_perpetual_observed(
             PerpetualBacktestRequest {
-                replay: &run.replay,
+                replay: run.replay.as_ref(),
                 calendar: &run.calendar,
                 configuration: &run.configuration,
                 binding: &run.binding,
@@ -333,7 +333,7 @@ pub(super) fn run(
         )?;
         #[cfg(test)]
         if let Some(t) = timer.as_deref_mut() {
-            t.drained(records.len());
+            t.drained(run.replay.len());
         }
         let (session, venue) = checked(task.finish())?;
         (session, checked(venue.funding_source_trace())?, Value::Null)
@@ -342,31 +342,43 @@ pub(super) fn run(
     if let Some(t) = timer {
         t.finished();
     }
-    require(records.len() == cursor, "MINUTE_CALLBACK_COUNT")?;
+    require(run.replay.len() == cursor, "MINUTE_CALLBACK_COUNT")?;
+    drop(records);
     let (bytes, trace_digest) = trace;
-    let mut facts = json!({"trace_sha256":trace_digest,"funding":session.state()["execution"]["perpetual"]["funding"]});
-    let (result, account, points, inputs) = session.into_result_parts();
+    let mut facts = json!({"trace_sha256":trace_digest,"funding":session.funding()});
+    let (result, account, points, inputs, directory) = if run.policy.is_none() {
+        let (result, account, points) = session.into_minute_parts();
+        let (inputs, directory) = super::usdm_input_index(&result, run.probe)?;
+        (result, account, points, inputs, directory)
+    } else {
+        let (result, account, points, inputs) = session.into_result_parts();
+        (result, account, points, inputs, Value::Null)
+    };
     facts["broker_trace"] = Value::String(checked(String::from_utf8(bytes))?);
     facts["account_checkpoint"] = account;
     facts["spot_checkpoint"] = checkpoint;
-    facts["inputs"] = Value::Array(inputs);
-    let mut proof = json!({"definition":run.definition.to_record(),"binding":run.binding.record(),"configuration":run.configuration.record()});
+    let mut proof = json!({"definition":run.definition.to_record(),"binding":run.binding.record()});
     proof["observations"] = if run.probe {
         Value::Array(probe_rows)
     } else {
         decisions.finish()
     };
-    let curve = curve::close_curve(run, &facts, points)?;
-    if run.policy.is_some() && !run.probe {
-        let Value::Array(rows) = facts["inputs"].take() else {
-            return Err("MINUTE_INPUTS".into());
-        };
-        facts["inputs"] = onlyalpha_domain::execution_history::EconomicPages::encode(rows);
-    }
+    let rows = inputs.iter().collect::<Vec<_>>();
+    let curve = curve::close_curve(&run, &rows, points)?;
+    let paged = run.policy.is_none() && !run.probe;
+    facts["inputs"] = if paged {
+        directory
+    } else if run.probe {
+        Value::Array(inputs)
+    } else {
+        onlyalpha_domain::execution_history::EconomicPages::encode(inputs)
+    };
+    let (config, source) = super::retained_configuration(run.configuration, paged)?;
+    proof["configuration"] = config;
     let mut out = json!({});
     out["economic_result"] = result;
     out["execution_facts"] = facts;
     out["causal_evidence"] = proof;
     out["close_curve"] = curve;
-    Ok(out)
+    Ok((out, source))
 }
