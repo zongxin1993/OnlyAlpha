@@ -54,7 +54,7 @@ fn request(id: &str, revision: &Value, start_ms: i64, end_ms: i64) -> Value {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value, Value) {
+pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value, Value, Value) {
     use std::{
         io::Write,
         path::Path,
@@ -69,13 +69,19 @@ pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value,
     };
     let mut prior = Value::Null;
     let mut first = Value::Null;
+    let mut two_days = Value::Null;
     let mut full = Value::Null;
-    for (i, day) in [DAY, NEXT_DAY].into_iter().enumerate() {
-        let root = if perpetual && i == 0 {
-            "/previous"
-        } else {
-            "/sources"
-        };
+    let mut recorded = Vec::new();
+    let roots = [
+        "/previous/1",
+        "/previous/2",
+        "/previous/3",
+        "/previous/4",
+        "/sources",
+    ];
+    for (i, usdm_root) in roots.into_iter().enumerate() {
+        let day = DAY + i as i64 * 86_400_000;
+        let root = if perpetual { usdm_root } else { "/sources" };
         let installation =
             std::fs::read(Path::new(root).join(kind).join("installation.json")).unwrap();
         let policy = parse_record(&installation, 65536).unwrap();
@@ -110,6 +116,9 @@ pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value,
         };
         let config = &policy["configurations"][if perpetual { 0 } else { i }];
         assert_eq!(config["day_start_ms"], day);
+        if perpetual && i != 0 {
+            assert_eq!(policy["recorded_usdm_installations"], json!(recorded));
+        }
         if i == 0 {
             cli(
                 "register",
@@ -124,21 +133,17 @@ pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value,
         );
         let revision = &publication["integration_revision_fingerprint"];
         assert_ne!(&prior, revision);
-        if perpetual && i == 0 {
-            let next =
-                std::fs::read(Path::new("/sources").join(kind).join("installation.json")).unwrap();
-            let next = parse_record(&next, 65536).unwrap();
-            let pin = super::sha256(&onlyalpha_json::compact_bytes(
+        if perpetual && root != "/sources" {
+            recorded.push(super::sha256(&onlyalpha_json::compact_bytes(
                 &publication["publication"]["installation"],
-            ));
-            assert_eq!(next["recorded_usdm_installations"], json!([pin]));
+            )));
         }
         let item = json!({"integration_id":id,"integration_revision_fingerprint":revision,
             "instrument_id":instrument,"minutes":1,"start_ms":day,"end_ms":day+86_400_000,
             "files":files(config)});
         let mut batch = json!({"segments":[item]});
         if i != 0 {
-            batch["base"] = first.clone();
+            batch["base"] = full;
         }
         let imported = cli("import", &batch);
         let receipt = &imported["receipts"][0];
@@ -155,21 +160,30 @@ pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value,
         } else {
             assert_eq!(full["kind"], "RECORDED_RANGE");
             let parts = one.as_object_mut().unwrap().remove("parts").unwrap();
-            assert_eq!(parts.as_array().unwrap().len(), 2);
-            assert_eq!(
-                parts[0]["market_data_revision_fingerprint"],
-                first["market_data_revision_fingerprint"]
-            );
-            assert_eq!(parts[0]["end_ns"], parts[1]["start_ns"]);
+            let parts = parts.as_array().unwrap();
+            assert_eq!(parts.len(), i + 1);
+            if i == 1 {
+                assert_eq!(
+                    parts[0]["market_data_revision_fingerprint"],
+                    first["market_data_revision_fingerprint"]
+                );
+                two_days = full.clone();
+            } else {
+                assert_eq!(parts[..i], batch["base"]["parts"].as_array().unwrap()[..]);
+            }
+            assert_eq!(parts[i - 1]["end_ns"], parts[i]["start_ns"]);
             assert_ne!(
-                parts[0]["market_data_revision_fingerprint"],
-                parts[1]["market_data_revision_fingerprint"]
+                parts[i - 1]["market_data_revision_fingerprint"],
+                parts[i]["market_data_revision_fingerprint"]
             );
             one["kind"] = json!("RECORDED_REVISION");
             one.as_object_mut()
                 .unwrap()
-                .extend(parts[1].as_object().unwrap().clone());
+                .extend(parts[i].as_object().unwrap().clone());
         }
+        assert_eq!(one["start_ns"], receipt["scope"]["start_ns"]);
+        assert_eq!(one["end_ns"], receipt["scope"]["end_ns"]);
+        assert_eq!(one["integration_id"], id);
         assert_eq!(one["integration_revision_fingerprint"], *revision);
         assert_eq!(
             one["market_data_revision_fingerprint"],
@@ -199,7 +213,7 @@ pub(super) fn minute_sources(perpetual: bool, grant: impl Fn(&Value)) -> (Value,
             receipt["revision_fingerprint"]
         ));
     }
-    (first, full)
+    (first, two_days, full)
 }
 
 pub(super) async fn import_research_sample() -> Value {

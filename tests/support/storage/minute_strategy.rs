@@ -31,27 +31,32 @@ fn input(scope: &Value, calendar: &str) -> onlyalpha_strategy::definition::Strat
 fn definition(scope: &Value, calendar: &str, artifact: &str, revision: &str) -> StrategyDefinition {
     const MINUTE: i64 = 60_000_000_000;
     let start = scope["start_ns"].as_i64().unwrap();
-    assert_eq!(scope["end_ns"], start + 1440 * MINUTE);
+    // 定时策略在结算槽前后各五分钟发单，下一根柱才有成交资格。
+    let (slot, buy, sell) = if scope["market"] == "USDM" && scope["end_ns"] == start + 7200 * MINUTE
+    {
+        (5760, "45200.00", "45100.00")
+    } else {
+        assert_eq!(scope["end_ns"], start + 1440 * MINUTE);
+        (960, "61050.00", "61060.00")
+    };
     let binding = input(scope, calendar);
+    let decimal = |text: &str| StrategyParameter::Decimal(text.parse().unwrap());
     let mut params = BTreeMap::from([
         (
             "open_at_ns".into(),
-            StrategyParameter::Integer(start + 955 * MINUTE),
+            StrategyParameter::Integer(start + (slot - 5) * MINUTE),
         ),
         (
             "close_at_ns".into(),
-            StrategyParameter::Integer(start + 965 * MINUTE),
+            StrategyParameter::Integer(start + (slot + 5) * MINUTE),
         ),
+        ("buy_limit".into(), decimal(buy)),
+        ("sell_limit".into(), decimal(sell)),
     ]);
-    let decimal = |text: &str| StrategyParameter::Decimal(text.parse().unwrap());
     if scope["market"] == "SPOT" {
         params.insert("target_quantity".into(), decimal("0.00200"));
-        params.insert("buy_limit".into(), decimal("61050.00"));
-        params.insert("sell_limit".into(), decimal("61060.00"));
     } else {
         params.insert("quantity".into(), decimal("0.002"));
-        params.insert("buy_limit".into(), decimal("61050.00"));
-        params.insert("sell_limit".into(), decimal("61060.00"));
     }
     StrategyDefinition::new(
         StrategySchedule::InstrumentBarClose,
@@ -160,7 +165,7 @@ pub(super) async fn publish_mean(source: &Value) -> (Value, Vec<(Value, Value)>)
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn publish_perpetual(source: &Value) -> Value {
+pub(super) async fn publish_perpetual(first: &Value, five: &Value) -> [Value; 2] {
     use super::{
         factor_confirmation::publish_test_factor, research_operator::Operator,
         runtime_generation::binary,
@@ -185,19 +190,26 @@ pub(super) async fn publish_perpetual(source: &Value) -> Value {
         .unwrap()
         .remove("artifact_sha256")
         .unwrap();
-    let mut scope = source.clone();
-    scope["market"] = json!("USDM");
-    callback["definition"] = definition(
-        &scope,
-        "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
-        artifact.as_str().unwrap(),
-        factor.revision_fingerprint(),
-    )
-    .to_record();
+    let timed = |source: &Value| {
+        let mut scope = source.clone();
+        scope["market"] = json!("USDM");
+        definition(
+            &scope,
+            "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
+            artifact.as_str().unwrap(),
+            factor.revision_fingerprint(),
+        )
+        .to_record()
+    };
     callback["factor_publications"] = json!({"close":{"factor_id":factor.factor_id(),"parameters":{},
         "confirmation_command_id":request["factor_confirmation_command_id"],
         "publication_command_id":request["factor_publication_command_id"]}});
-    save_minute(operator, callback).await
+    // 两个窗口绑定同一份已构建的 $close，分别冻结定时参数与限价。
+    callback["definition"] = timed(first);
+    let original = save_minute(operator, callback.clone()).await;
+    callback["definition"] = timed(five);
+    let operator = Operator::open(&binary("A"), "onlyalpha-storage-operator");
+    [original, save_minute(operator, callback).await]
 }
 
 async fn save_minute(mut operator: super::research_operator::Operator, callback: Value) -> Value {

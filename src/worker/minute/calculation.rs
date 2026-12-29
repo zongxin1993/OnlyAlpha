@@ -36,6 +36,8 @@ use onlyalpha_strategy::{
 mod curve;
 mod execution;
 mod model;
+#[cfg(test)]
+pub(crate) mod official_history;
 mod retained;
 #[cfg(test)]
 mod timing;

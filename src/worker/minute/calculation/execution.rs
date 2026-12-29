@@ -269,10 +269,6 @@ pub(super) fn run(
         }
         let (checkpoint, pin) = checked(task.spot_replay_checkpoint())?;
         let (session, trace) = checked(task.finish_with_source())?;
-        #[cfg(test)]
-        if let Some(t) = timer {
-            t.finished();
-        }
         let mut retained = json!({"sha256":pin});
         retained["body"] = checkpoint;
         (session, trace, retained)
@@ -304,7 +300,24 @@ pub(super) fn run(
             },
             &observe,
         ))?;
+        #[cfg(test)]
+        if let Some(t) = timer.as_deref_mut() {
+            t.ready();
+        }
         let state = loop {
+            #[cfg(test)]
+            if let Some(t) = timer.as_deref_mut() {
+                t.resume();
+            }
+            // 参考价和资金费在 Runtime 内处理，交付的事件只区分市场柱和场所回报。
+            #[cfg(test)]
+            let mut consume = |outcomes: &mut Vec<Outcome>, event: &TradingEvent, outcome| {
+                consume(outcomes, event, outcome)?;
+                if let Some(t) = timer.as_deref_mut() {
+                    t.event(event, outcomes.last().is_some_and(|row| row.2.is_some()));
+                }
+                Ok(())
+            };
             let state = checked(task.run_segment(segment, |event, outcome| {
                 consume(&mut outcomes, event, outcome)
             }))?;
@@ -318,9 +331,17 @@ pub(super) fn run(
             matches!(state, TradingRunState::Drained),
             "MINUTE_USDM_DRAIN",
         )?;
+        #[cfg(test)]
+        if let Some(t) = timer.as_deref_mut() {
+            t.drained(records.len());
+        }
         let (session, venue) = checked(task.finish())?;
         (session, checked(venue.funding_source_trace())?, Value::Null)
     };
+    #[cfg(test)]
+    if let Some(t) = timer {
+        t.finished();
+    }
     require(records.len() == cursor, "MINUTE_CALLBACK_COUNT")?;
     let (bytes, trace_digest) = trace;
     let mut facts = json!({"trace_sha256":trace_digest,"funding":session.state()["execution"]["perpetual"]["funding"]});

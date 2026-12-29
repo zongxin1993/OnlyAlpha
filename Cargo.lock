@@ -2039,6 +2039,7 @@ dependencies = [
  "onlyalpha-broker",
  "onlyalpha-broker-virtual",
  "onlyalpha-calculation",
+ "onlyalpha-data-source-binance",
  "onlyalpha-domain",
  "onlyalpha-json",
  "onlyalpha-market-data-construction",

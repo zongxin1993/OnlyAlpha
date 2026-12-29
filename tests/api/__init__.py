@@ -74,9 +74,13 @@ def prepare_minute_handoff(namespace, destination):
 def minute_inputs(namespace, destination, sources):
     """安装只读的币安现货与永续日档，应用与独立签发方不持有管理登录。"""
     data = backend.ROOT / "test-data/crypto-backtest"
-    day = data / "binance-2026-12-01"
-    archives = json.loads((data / "usdm-official-day-sources-2026-12-01.json").read_bytes())["archives"]
-    common = dict(environment="GLOBAL", timeout_ns=1_000_000_000, day_start_ms=1796083200000)
+    manifests = (
+        "9573ac6768bd7b737a3023bb5d424348544a7431b72a5c6bc13f55519df2f7ce",
+        "fe27ddbee744d3505197fbef909ca52d089623b73a5c204673ac039a89bf3b4d",
+        "b6a9854b1b976f48cf48096c41f3aa69af583fd4eaaca8621aab318ebc1bf904",
+        "3e0e48e96f428a9897f1ceb91f1d454a016633302f0f10f9e3d7f283f08c885c",
+        "b352d2db8affeb86ed66a5918b2d293fe1e56e79bf65b19fdf52943371e1b29d",
+    )
 
     def retain(directory, raw, pin, name=None):
         if hashlib.sha256(raw).hexdigest() != pin:
@@ -115,24 +119,7 @@ def minute_inputs(namespace, destination, sources):
                     checksum=retain(inputs, (folder / "official-checksum.body").read_bytes(), pins["checksum_sha256"]),
                     **extra)
 
-    inputs, spot = install(sources, "binance.spot.market_data")
-    info = retain(inputs, (day / "spot/exchangeInfo.json").read_bytes(), backend.SPOT_SNAPSHOT_SHA256, "exchange_info")
-    spot["configurations"] = []
-    next_day = data / "binance-2026-12-02"
-    second = (next_day / "archives.json").read_bytes()
-    if hashlib.sha256(second).hexdigest() != "fe27ddbee744d3505197fbef909ca52d089623b73a5c204673ac039a89bf3b4d":
-        raise ValueError("次日归档清单指纹不符")
-    next_archives = json.loads(second)["archives"]
-    for index, pins in enumerate([archives["spot"], next_archives["spot"]]):
-        folder = data / f"binance-2026-12-0{index + 1}/spot"
-        objects = archive_objects(inputs, folder, pins, dict(exchange_info=info))
-        config = dict(common, schema_version=1, member_sha256=pins["csv_sha256"], objects=objects)
-        config["day_start_ms"] += index * 86400000
-        spot["configurations"].append(config)
-    backend.fixture_record(inputs.parent / "installation.json", spot)
-
-    def perpetual(root, day, archives, times, receipt_pins):
-        common = dict(environment="GLOBAL", timeout_ns=1_000_000_000, day_start_ms=times[0])
+    def perpetual(root, day, common, archives, evidence):
         inputs, usdm = install(root, "binance.usdm.contract.archive", references=True)
         model = retain(inputs, (data / "usdm-instrument-v1.json").read_bytes(),
                        "635595644baf34b88c85972eae5be1b8839dd56adaa39b8520e5c026db615e0e")
@@ -144,7 +131,7 @@ def minute_inputs(namespace, destination, sources):
         usdm["configurations"] = [dict(configs["contract"], schema_version=3)]
         funding = dict(instrument=model)
         receipts = {}
-        for name, pin in receipt_pins.items():
+        for name, pin in evidence["receipts_sha256"].items():
             receipt = (day / "funding" / (name + ".json")).read_bytes()
             if hashlib.sha256(receipt).hexdigest() != pin:
                 raise ValueError("币安资金费回执与核准原件不符")
@@ -157,7 +144,7 @@ def minute_inputs(namespace, destination, sources):
         raw = backend.compact_json(receipts)
         funding["receipts"] = retain(inputs, raw, hashlib.sha256(raw).hexdigest())
         configs["funding"] = dict(common, objects=funding, rule_version="ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
-                                  exact_ms=times)
+                                  exact_ms=evidence["exact_ms"])
         usdm["descriptor"]["references"] = dict(
             world="onlyalpha:provider/frozen-reference-v1@1.0.0",
             verifier_world="onlyalpha:provider/frozen-reference-verifier-v1@1.0.0",
@@ -166,9 +153,8 @@ def minute_inputs(namespace, destination, sources):
                             for role in ("mark", "index", "funding")})
         return inputs, usdm
 
-    previous = sources.parent / "previous"
-    previous.mkdir(mode=0o700)
-    old, first = perpetual(previous, day, archives, [1796083200000, 1796112000000, 1796140800007], {
+    # 前两日的清单只含行情归档，从第三日起清单也固定资金费时刻和六份回执。
+    first = dict(exact_ms=[1796083200000, 1796112000000, 1796140800007], receipts_sha256={
         "www-funding-rate": "b228c8166c438713b740768ebb4e0dafd92e6deb3eab978c25710429363aea4d",
         "funding-paged-1": "19b78529865a9578917a49f2ab0b893edbefb593bf8054a9b0447ae2ad07ef5c",
         "funding-paged-2": "24a9a712939d8d13d077e78438732f05b0c30920b743ef76f87db843e45f2163",
@@ -176,7 +162,7 @@ def minute_inputs(namespace, destination, sources):
         "funding-after-right": "65b97b7ea43e194de8d96c7ca770b815cdcd432ae30599bf203fbe0cb3e4f60a",
         "funding-exact-slot": "305aa9c6048c9b464c15abd3476d195b8cd4e90cf6859db81cef759038c0122d"
     })
-    inputs, usdm = perpetual(sources, next_day, next_archives, [1796169600000, 1796198400000, 1796227200000], {
+    second = dict(exact_ms=[1796169600000, 1796198400000, 1796227200000], receipts_sha256={
         "funding-after-right": "39d67698e5c2b9a4a8df14d71332be7deb0fb09a88a60f7d454781664562a099",
         "funding-exact-slot": "92b66bb7fc3b00bbdc5f2b81915ab33dce3749f5ac638be6ed89255086987f3f",
         "funding-paged-1": "d34796842a5fda8c62c000759a959fb26a60652345a80d62331989d5c0cca0b2",
@@ -184,20 +170,56 @@ def minute_inputs(namespace, destination, sources):
         "funding-paged-3": "3cd67c971362150ce502047373ad338c0b60c0ca8df402e351f6d5f20315ba16",
         "www-funding-rate": "3850c2273ae0da34fe716a1feef7b83fc78ce2d4bf5e0da5d77410f969f384a7"
     })
-    # 旧日只读授权独立核算，不从运行中返回的声明或数据库反推。
-    version = "BINANCE_USDM_BTCUSDT_KLINE_1M_CSV@1"
-    source = hashlib.sha256(b"BINANCE_USDM_BTCUSDT_KLINE_1M_PUBLIC_ARCHIVE").hexdigest()
-    grid = hashlib.sha256(backend.compact_json(["UTC_24X7_UNINTERRUPTED_MINUTE_GRID", 1])).hexdigest()
-    scope = dict(source_id=source, data_version=version, market="USDM", source_definition="BINANCE_USDM_1M_LAST_RAW",
-                 primary_object_role="archive", calendar_fingerprint=grid)
-    profile = dict(plugin_id=first["descriptor"]["plugin_id"], version=backend_version(), provider="binance",
-                   venue="BINANCE", market="USDM", environment="GLOBAL", source_id=first["type_id"],
-                   normalizer="binance.usdm.contract.minute.archive", historical_trade_minutes=[1], frozen_scope=scope)
-    original = dict(configuration=first["configurations"][0], descriptor=first["descriptor"], profile=profile)
-    usdm["recorded_usdm_installations"] = [hashlib.sha256(backend.compact_json(original)).hexdigest()]
-    backend.fixture_record(old.parent / "installation.json", first)
-    backend.fixture_record(inputs.parent / "installation.json", usdm)
-    backend.check_source_directory(previous)
+
+    def installation_pin(usdm):
+        """旧日只读授权独立核算，不从运行中返回的声明或数据库反推。"""
+        version = "BINANCE_USDM_BTCUSDT_KLINE_1M_CSV@1"
+        source = hashlib.sha256(b"BINANCE_USDM_BTCUSDT_KLINE_1M_PUBLIC_ARCHIVE").hexdigest()
+        grid = hashlib.sha256(backend.compact_json(["UTC_24X7_UNINTERRUPTED_MINUTE_GRID", 1])).hexdigest()
+        scope = dict(source_id=source, data_version=version, market="USDM", source_definition="BINANCE_USDM_1M_LAST_RAW",
+                     primary_object_role="archive", calendar_fingerprint=grid)
+        descriptor = usdm["descriptor"]
+        profile = dict(plugin_id=descriptor["plugin_id"], version=descriptor["version"], provider="binance",
+                       venue="BINANCE", market="USDM", environment="GLOBAL", source_id=usdm["type_id"],
+                       normalizer="binance.usdm.contract.minute.archive", historical_trade_minutes=[1], frozen_scope=scope)
+        original = dict(configuration=usdm["configurations"][0], descriptor=descriptor, profile=profile)
+        return hashlib.sha256(backend.compact_json(original)).hexdigest()
+
+    previous = sources.parent / "previous"
+    previous.mkdir(mode=0o700)
+    recorded = []
+    inputs, spot = install(sources, "binance.spot.market_data")
+    snapshot = data / "binance-2026-12-01/spot/exchangeInfo.json"
+    info = retain(inputs, snapshot.read_bytes(), backend.SPOT_SNAPSHOT_SHA256, "exchange_info")
+    spot["configurations"] = []
+    for index, pin in enumerate(manifests):
+        date = f"2026-12-{index + 1:02d}"
+        day = data / f"binance-{date}"
+        path = day / "archives.json" if index else data / f"usdm-official-day-sources-{date}.json"
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != pin:
+            raise ValueError(f"{date} 归档清单指纹不符")
+        manifest = json.loads(raw)
+        if manifest["utc_day"] != date:
+            raise ValueError(f"{date} 归档清单日期不符")
+        # 日界固定在 UTC 零点。资金费首笔可能晚几毫秒，原始时间只用于封存参考序列。
+        common = dict(environment="GLOBAL", timeout_ns=1_000_000_000, day_start_ms=1796083200000 + index * 86_400_000)
+        pins = manifest["archives"]["spot"]
+        objects = archive_objects(inputs, day / "spot", pins, dict(exchange_info=info))
+        spot["configurations"].append(dict(common, schema_version=1, member_sha256=pins["csv_sha256"], objects=objects))
+
+        root = sources if index + 1 == len(manifests) else previous / str(index + 1)
+        if root != sources:
+            root.mkdir(mode=0o700)
+        evidence = (first, second)[index] if index < 2 else manifest["funding"]
+        contract, usdm = perpetual(root, day, common, manifest["archives"], evidence)
+        if recorded:
+            usdm["recorded_usdm_installations"] = recorded.copy()
+        backend.fixture_record(contract.parent / "installation.json", usdm)
+        if root != sources:
+            backend.check_source_directory(root)
+            recorded.append(installation_pin(usdm))
+    backend.fixture_record(inputs.parent / "installation.json", spot)
     backend.check_source_directory(sources)
 
 
@@ -294,7 +316,8 @@ def minute_exchange(process, config, generation, root, common, launch, verify):
             for error in re.findall(r'"code":\s*"([A-Z_]+)"', line):
                 print(error, file=sys.stderr)
         raise ValueError("分钟实库用例失败")
-    if receipts != {b"spot", b"spot_range", b"usdm"} or count != 12:
+    # 每日现货一份、永续四份来源授权，另有两市场各一份发布签发。
+    if receipts != {b"spot", b"spot_range", b"spot_five", b"usdm", b"usdm_five"} or count != 27:
         raise ValueError("缺少双市场验收回执或签发操作")
     return output
 

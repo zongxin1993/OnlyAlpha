@@ -697,13 +697,20 @@ Linux 子进程握手前核实父进程、空环境、工作目录、输入输�
 
 仅对已授权的本机隔离空间执行。管理方在现有两库分别创建同名 `oa61m_<去连字符的语义库 UUID>_test`，应用现行迁移，核对每条原文摘要。按[本机交接要求](deployment.md#本机角色与工件交接)分配 node、reader、builder、issuer 和 ClickHouse 行情读取、策略检查、采集登录。业务配置是现行数据库环境变量名到字符串的映射，另含采集登录，不得混入签发、管理或其他凭据。
 
-在工作树和配置目录外选择无凭据的独占目录。按插件的 `frozen-component`、`frozen-verifier` 默认特性与 `references` 特性分开编译，用项目锁定的 `wit-component` 封装，分别核对官方整日用例。行情组件放入 `verified-source/component.wasm`、`verified-source/verifier.wasm`，参考组件放入 `verified-references/reference_execution.wasm`、`verified-references/reference_verifier.wasm`，均为 0400。入口从仓内 2026-12-01 和 [次日清单](../test-data/crypto-backtest/binance-2026-12-02/archives.json) 核验原件，现货共用已认证的标的快照。
+在工作树和配置目录外选择无凭据的独占目录。按插件的 `frozen-component`、`frozen-verifier` 默认特性与 `references` 特性分开编译，用项目锁定的 `wit-component` 封装，分别核对官方整日用例。行情组件放入 `verified-source/component.wasm`、`verified-source/verifier.wasm`，参考组件放入 `verified-references/reference_execution.wasm`、`verified-references/reference_verifier.wasm`，均为 0400。入口按 UTC 逐日核验 2026-12-01 至 05 的原件。首日使用[整日清单](../test-data/crypto-backtest/usdm-official-day-sources-2026-12-01.json)，之后使用各日目录的 [archives.json](../test-data/crypto-backtest/binance-2026-12-05/archives.json)。现货共用已认证的标的快照。永续日界固定在 UTC 零点，资金费按原件毫秒时间封存，首笔可能略晚于零点。
 
 管理方按迁移 0096、0100、0101 在 `backtest_source_policy` 中按日登记 GLOBAL 的 BTCUSDT.BINANCE 现货和 BTCUSDT-PERP.BINANCE 永续。独立核对 [minute_inputs](../tests/api/__init__.py) 的描述与配置摘要、原件清单、接口和标的。永续每日分别登记成交柱、MARK、INDEX 和 FUNDING。前一日只能在原安装中采集、封存和签发，切换后的安装仅按核准摘要重开旧日。业务程序无权修改策略表。
 
 通过 `scripts/api_tests.py` 分三次显式调用，每次选一个选项并依次传入本轮 UUID 与无凭据目录下同一个绝对候选路径。先用 `--build-minute-mean` 离线编译，再由受信准备方用 `--handoff-minute-mean` 单独核对和交付，最后用 `--minute-mean` 仅运行这一例。后两步核对已冻结源码。源码变化须另行准备，不覆盖既有批准原件。测试程序不能自行核准或读取签发登录。已激活的同一开发空间复验时，另传 `--previous-minute-activation <原激活命令 UUID>`，通过正式命令查回原代际。新映像激活仍须匹配当前代际，不覆盖其他工作。
 
-验收由正式 CLI 依次导入首日、以首日作为 `base` 追加次日，实测独立签发、因子确认和策略发布。正式 HTTP 依次提交首日及跨午夜各 132 分钟的 MA5/MA20 回测。两次均为 11 笔成交、5 个闭合周期、期末现金 2307.05000000 USDT，跨日窗口在第 60 根发出买入目标、第 87 根才发出卖出目标。永续使用两日 2880 根成交柱与逐日参考序列，预期两笔成交、资金费 -0.01090040、期末现金 999.88698960 USDT。每次核对只读拒绝、原命令重放、来源身份、Worker 与唯一成功 Attempt，排空宿主并在新进程中重读统计和四份成员。issue、发行和 A/B 各自按明确授权执行。
+验收由正式 CLI 逐日导入，追加时以此前的完整范围作为 `base`。每日在切换修订前完成来源签发，五天共 25 项，另签发两个市场的回测能力。经因子确认和策略发布后，正式 HTTP 依次提交三个现货窗口和两个永续窗口。每次核对只读拒绝、原命令重放、来源身份、Worker 与唯一成功 Attempt，排空宿主并在新进程中重读统计和四份成员。issue、发行和 A/B 各自按明确授权执行。
+
+| 市场与窗口 | 成交 / 闭合周期 | 期末现金 USDT | 核对重点 |
+| --- | ---: | ---: | --- |
+| 现货首日及跨午夜各 132 根 | 各 11 / 5 | 2307.05000000 | MA5/MA20 跨日窗口在第 60 根发出买入目标，第 87 根才发出卖出目标 |
+| 现货五日 7,200 根 | 131 / 65 | 2145.05000000 | 第 3,195 根卖单跨第四个零点仍未成交，期末释放 0.003 BTC，权益为 2274.28613000 USDT |
+| 永续两日 2,880 根 | 2 / 1 | 999.88698960 | 按逐日参考序列核对资金费 -0.01090040 USDT |
+| 永续五日 7,200 根 | 2 / 1 | 999.70851423 | 持仓跨第四个零点，核对 15 个资金费槽及净额 -0.00118577 USDT |
 
 #### 配对隔离与完整验证
 

@@ -1,0 +1,44 @@
+{
+  "utc_day": "2026-12-05",
+  "archives": {
+    "spot": {
+      "zip_uri": "https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-05.zip",
+      "zip_sha256": "b3e9f3ceedb8cefe6af821515083921536014bb66ed6eb25ecbb7a81bf6e8ae1",
+      "checksum_sha256": "3f3dcea70ad1533e0fc69fe395943647037bf244ef7afd75293826f765ec3484",
+      "csv_sha256": "0577ff11297da0003c0d4ac16b6bde4e0db03774261b8ca4ac58d9f847cd0e1b"
+    },
+    "contract": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-05.zip",
+      "zip_sha256": "6e3a61de0ea16628d60c2278d36963f2900bdf5bd0b385fa6e67241a950fee6a",
+      "checksum_sha256": "7f33b6183f98aabe21ebbfa8f968e41b824187c3744aea5b65853bb7ccfc150d",
+      "csv_sha256": "787dca1d74241f3675ebe3a321cd5a7905d464ff080ca37a08f50e16bcee5988"
+    },
+    "mark": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/markPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-12-05.zip",
+      "zip_sha256": "2b2cf7ea6833ab124937534b469a7c90c035114452a20f89d44a58ab168c2344",
+      "checksum_sha256": "3ec4834bb7e696b1371aa33044376c020dab951cc56b5669f2e3ebcae0b62879",
+      "csv_sha256": "2a66f87a968c90fde480989b0b368ca64ed150eb9809e9dbb49534a81a259f10"
+    },
+    "index": {
+      "zip_uri": "https://data.binance.vision/data/futures/um/daily/indexPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-12-05.zip",
+      "zip_sha256": "7344690038d187e1379ca65e29eb4c03745c226996d8cae6ab692272f7bd1ffb",
+      "checksum_sha256": "29e680a8f8fe45e7be6dc5dd472baa4eb61caecaed74399b97628269fc0674b2",
+      "csv_sha256": "ab9dd19e7cfe6840fbdd5f9484171e9b43abae700aa85371a6f9a968af951983"
+    }
+  },
+  "funding": {
+    "exact_ms": [
+      1796428800003,
+      1796457600003,
+      1796486400002
+    ],
+    "receipts_sha256": {
+      "funding-after-right": "d4225be02710241896234025ef9d6b59531a94ce33626f73dfaba346e8dd0495",
+      "funding-exact-slot": "7838c4a1f0b520b8b9edec9710c2432a6a28351b1422676da1c7e5c270bbef2f",
+      "funding-paged-1": "37be3a2148785a104fe6da312d1929e0c82bd0b0af3a6fb77677bf8796cea44a",
+      "funding-paged-2": "fb895a88d93523cf324c896adfdf79a38136ee488ac57653c3fb5e68e18deb67",
+      "funding-paged-3": "efad246075df53f2d84b4a5878cee293571970288e90daa5a93ecec9c7c4a16f",
+      "www-funding-rate": "cbc7f560421632982a189f1b556a8934e334d1f0c73e6be2c08acdb4920ed308"
+    }
+  }
+}

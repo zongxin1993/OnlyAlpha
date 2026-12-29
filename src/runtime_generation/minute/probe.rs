@@ -350,6 +350,44 @@ mod tests {
     }
 
     fn simulated_usdm_window() -> Value {
+        let image = crate::factor_build::executable_fingerprint().unwrap();
+        let sample = input(Profile::Usdm, image).unwrap();
+        let id: OnlyInstrumentId = Profile::Usdm.instrument().parse().unwrap();
+        let mut bars = Vec::with_capacity(7200);
+        let mut refs = json!({"MARK":[],"INDEX":[]});
+        for i in 1..=7200 {
+            let time = DAY + i * MINUTE;
+            let start = at(time - MINUTE).unwrap();
+            let end = json!(at(time).unwrap().to_string());
+            let mut bar = sample["bars"][if i == 5766 { 11 } else { 0 }].clone();
+            bar["bar_start"] = json!(start.to_string());
+            bar["trading_day"] = json!(start.date().to_string());
+            for key in ["bar_end", "ts_event", "ts_init"] {
+                bar[key] = end.clone();
+            }
+            bars.push(bar);
+            for (kind, price) in [
+                (OnlyReferencePriceKind::Mark, "61049.00000000"),
+                (OnlyReferencePriceKind::Index, "61048.00000000"),
+            ] {
+                let raw = format!("SIMULATED,{},{time},{price}", kind.as_str());
+                refs[kind.as_str()]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(reference(&id, kind, time, price, &raw, false).unwrap());
+            }
+        }
+        refs["FUNDING"] = Value::Array((0..15).map(|i| simulated_funding(&id, i)).collect());
+        five_day_usdm_window(bars, refs, VERSION, "61050", "61060")
+    }
+
+    fn five_day_usdm_window(
+        bars: Vec<Value>,
+        refs: Value,
+        version: &str,
+        buy: &str,
+        sell: &str,
+    ) -> Value {
         use crate::admission::{USDM_MINUTE_ENTRY, registry_for_executable};
         use onlyalpha_runtime::trading::backtest::{Source, single_instrument_input_binding};
         use onlyalpha_strategy::{
@@ -359,10 +397,9 @@ mod tests {
 
         let image = crate::factor_build::executable_fingerprint().unwrap();
         let profile = Profile::Usdm;
-        let sample = input(profile, image).unwrap();
         let id: OnlyInstrumentId = profile.instrument().parse().unwrap();
         let end = DAY + 7200 * MINUTE;
-        let revision = hash(b"simulated-five-day-close");
+        let revision = hash(b"five-day-close");
         let decimal = |s: &str| StrategyParameter::Decimal(s.parse().unwrap());
         let manifest = registry_for_executable(image)
             .unwrap()
@@ -389,8 +426,8 @@ mod tests {
                     StrategyParameter::Integer(FIFTH_DAY + 5 * MINUTE),
                 ),
                 ("quantity".into(), decimal("0.002")),
-                ("buy_limit".into(), decimal("61050")),
-                ("sell_limit".into(), decimal("61060")),
+                ("buy_limit".into(), decimal(buy)),
+                ("sell_limit".into(), decimal(sell)),
             ]
             .into(),
             single_instrument_input_binding(
@@ -405,38 +442,15 @@ mod tests {
         let model =
             calculation::run_model(profile.name(), &Value::Null, &definition, None, DAY, end)
                 .unwrap();
-        let mut bars = Vec::with_capacity(7200);
-        let mut close = Vec::with_capacity(7200);
-        let mut refs = json!({"MARK":[],"INDEX":[]});
-        for i in 1..=7200 {
-            let time = DAY + i * MINUTE;
-            let start = at(time - MINUTE).unwrap();
-            let end = json!(at(time).unwrap().to_string());
-            let mut bar = sample["bars"][if i == 5766 { 11 } else { 0 }].clone();
-            bar["bar_start"] = json!(start.to_string());
-            bar["trading_day"] = json!(start.date().to_string());
-            for key in ["bar_end", "ts_event", "ts_init"] {
-                bar[key] = end.clone();
-            }
-            close.push(bar["close"]["value"].clone());
-            bars.push(bar);
-            for (kind, price) in [
-                (OnlyReferencePriceKind::Mark, "61049.00000000"),
-                (OnlyReferencePriceKind::Index, "61048.00000000"),
-            ] {
-                let raw = format!("SIMULATED,{},{time},{price}", kind.as_str());
-                refs[kind.as_str()]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(reference(&id, kind, time, price, &raw, false).unwrap());
-            }
-        }
-        refs["FUNDING"] = Value::Array((0..15).map(|i| simulated_funding(&id, i)).collect());
+        let close = bars
+            .iter()
+            .map(|bar| bar["close"]["value"].clone())
+            .collect();
         let bars = Value::Array(bars);
-        let pin = hash(b"simulated-five-day-bars");
+        let pin = onlyalpha_domain::execution_history::record_digest(&bars);
         let source = Source::new(
-            &hash(b"simulated-source"),
-            &onlyalpha_domain::execution_history::record_digest(&bars),
+            &hash(version.as_bytes()),
+            &pin,
             &hash(b"simulated-binding"),
             &pin,
             0,
@@ -446,11 +460,65 @@ mod tests {
         let mut request = json!({"profile":profile.name(),"model":model,"definition":definition,
             "start_ns":DAY,"end_ns":end,"artifact":image,"factors":{"close":{"revision":revision,"expression":"$close"}},
             "bar_revision":pin,"source":source.record(),"run_id":"65cc59a6-9ba0-4ab2-9370-5d04455e37f3",
-            "generation":hash(b"simulated-generation"),"data_version":VERSION});
+            "generation":hash(b"simulated-generation"),"data_version":version});
         request["bars"] = bars;
         request["close"] = Value::Array(close);
         request["references"] = refs;
         request
+    }
+
+    #[test]
+    fn official_usdm_five_days_settle_the_position_at_the_precise_midnight_cutoff() {
+        use calculation::official_history;
+        use std::io::Write;
+
+        // 官方行情，受控零延迟时钟。限价只用于触发零点前后两次成交。
+        let mut timer = calculation::Timing::start();
+        let (bars, refs) = official_history::usdm();
+        let request = five_day_usdm_window(bars, refs, official_history::VERSION, "45200", "45100");
+        timer.request_ready();
+        let result = calculation::compute_timed(&request, &mut timer).unwrap();
+        let size = onlyalpha_json::compact_bytes(&result).len();
+        let output_end = std::time::Instant::now();
+        calculation::validate_result(&request, &result).unwrap();
+        timer.report_history(output_end, 7200, 2);
+        writeln!(std::io::stderr().lock(), "usdm_result_bytes={size}").unwrap();
+
+        let inputs = result["execution_facts"]["inputs"].as_array().unwrap();
+        let mut fills = inputs.iter().filter(|row| row["op"] == "FILL");
+        for (delta, price) in [(-4, "45200.00"), (6, "45100.00")] {
+            let row = fills.next().unwrap();
+            let fill = &row["payload"]["broker"]["record"]["payload"]["fill"];
+            assert_eq!(fill["ts_init"]["unix_nanos"], FIFTH_DAY + delta * MINUTE);
+            assert_eq!(fill["price"]["value"], price);
+            assert_eq!(fill["quantity"]["value"], "0.002");
+        }
+        assert!(fills.next().is_none());
+
+        let benchmark = &result["close_curve"]["benchmark"]["funding"];
+        let slots = benchmark["slots"].as_array().unwrap();
+        let flows = result["execution_facts"]["funding"].as_object().unwrap();
+        assert_eq!(slots.len(), 15);
+        assert_eq!(flows.len(), 15);
+        for (i, slot) in slots.iter().enumerate() {
+            let flow = &flows[slot["source_fact"].as_str().unwrap()];
+            assert_eq!(flow["applied_at"], DAY + (i as i64 * 480 + 1) * MINUTE);
+            assert_eq!(
+                flow["cashflow"]["amount"],
+                if i == 12 { "-0.00118577" } else { "0.00000000" }
+            );
+        }
+        // 12 月 5 日 00:00:00.003 的结算 MARK 和费率同源。08:00 已平仓，只有持有基准收款。
+        assert_eq!(slots[12]["cutoff_ns"], FIFTH_DAY + 3_000_000);
+        assert_eq!(slots[12]["mark"], "45466.80000000");
+        assert_eq!(slots[12]["rate"], "0.00001304");
+        assert_eq!(slots[13]["amount"], "0.00194436");
+        assert_eq!(benchmark["net"], "-0.06711290");
+        // 1000 + (45100 - 45200) × 0.002 - 双边 0.05% 手续费 - 资金费。
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["fees"], "0.09030000");
+        assert_eq!(account["cash"], "999.70851423");
+        assert_eq!(account["equity"], account["cash"]);
     }
 
     #[test]

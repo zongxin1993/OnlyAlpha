@@ -66,6 +66,7 @@ tokio-postgres = { workspace = true, features = ["runtime"] }
 workspace = true
 
 [dev-dependencies]
+onlyalpha-data-source-binance = { path = "plugs/onlyalpha-data-source-binance" }
 rmcp = { workspace = true, features = ["transport-streamable-http-client-reqwest"] }
 tokio = { workspace = true, features = ["io-util"] }
 
