@@ -147,12 +147,12 @@ fn funding_rows(
     }).collect()
 }
 
-#[test]
-fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
+#[cfg(test)]
+fn funding_fixture(date: &str, exact_ms: [i64; 3]) -> (OnlyInstrument, Value, Objects, Value) {
     use std::fs;
     let data =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/crypto-backtest");
-    let dir = data.join("binance-2026-12-02/funding");
+    let dir = data.join(format!("binance-{date}/funding"));
     let instrument = OnlyInstrument::from_record(
         &parse_record(
             &fs::read(data.join("usdm-instrument-v1.json")).unwrap(),
@@ -163,8 +163,7 @@ fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
     .unwrap();
     let mut objects = Objects::new();
     let mut bundle = json!({});
-    let day = 1_796_169_600_000i64;
-    let mut config = json!({"exact_ms":[day, day + INTERVAL, day + 2 * INTERVAL],
+    let mut config = json!({"exact_ms":exact_ms,
         "rule_version":"ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
         "data_version":"official-minute-usdm-2026-12-01-v1","objects":{}});
     for role in FUNDING {
@@ -175,6 +174,14 @@ fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
             "headers":fs::read_to_string(dir.join(format!("{role}.headers"))).unwrap()});
     }
     objects.insert("receipts".into(), onlyalpha_json::compact_bytes(&bundle));
+    (instrument, config, objects, bundle)
+}
+
+#[test]
+fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
+    let day = 1_796_169_600_000i64;
+    let (instrument, config, mut objects, mut bundle) =
+        funding_fixture("2026-12-02", [day, day + INTERVAL, day + 2 * INTERVAL]);
     assert_eq!(
         funding_rows(&config, &objects, &instrument, day)
             .unwrap()
@@ -186,6 +193,53 @@ fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
     bundle[FUNDING[4]]["receipt"] = json!(old.replace("1796256000002", "1796256000001"));
     objects.insert("receipts".into(), onlyalpha_json::compact_bytes(&bundle));
     assert!(funding_rows(&config, &objects, &instrument, day).is_err());
+}
+
+#[test]
+fn two_official_days_keep_six_funding_slots_and_exact_controlled_cutoffs() {
+    use onlyalpha_domain::market_source::funding_mark_matches;
+
+    // 费率和结算 MARK 来自两日官方原件。八小时名义槽、观察与仓位截点按受控规则回放。
+    let start = 1_796_083_200_000i64;
+    let mut rows = Vec::new();
+    for (date, day, delay) in [("2026-12-01", start, 7), ("2026-12-02", start + DAY_MS, 0)] {
+        let (instrument, mut config, objects, _) =
+            funding_fixture(date, [day, day + INTERVAL, day + 2 * INTERVAL + delay]);
+        rows.extend(funding_rows(&config, &objects, &instrument, day).unwrap());
+        if delay != 0 {
+            config["exact_ms"][2] = json!(day + 2 * INTERVAL);
+            assert!(funding_rows(&config, &objects, &instrument, day).is_err());
+        }
+    }
+    assert_eq!(rows.len(), 6);
+    for (i, row) in rows.iter().enumerate() {
+        let slot = (start + i as i64 * INTERVAL) * 1_000_000;
+        let exact = slot + if i == 2 { 7_000_000 } else { 0 };
+        let timing = &row["funding_timing"];
+        assert_eq!(timing["slot_ns"], slot);
+        for key in ["exact_ns", "cutoff_ns", "observed_ns"] {
+            assert_eq!(timing[key], exact);
+        }
+        let mark = &row["facts"][0];
+        let rate = &row["facts"][1];
+        assert!(funding_mark_matches(mark, rate));
+        assert_eq!(rate["source"], SOURCE);
+        assert_eq!(rate["source_sequence"], slot / (MINUTE * 1_000_000));
+    }
+    for (i, time, rate, price) in [
+        (
+            2,
+            "2026-12-01T16:00:00.007000Z",
+            "0.00008935",
+            "60998.32397826",
+        ),
+        (3, "2026-12-02T00:00:00Z", "0.00002097", "59673.00000000"),
+    ] {
+        let facts = &rows[i]["facts"];
+        assert_eq!(facts[1]["funding_time"], time);
+        assert_eq!(facts[1]["rate"], rate);
+        assert_eq!(facts[0]["value"]["value"], price);
+    }
 }
 
 impl FrozenPages for Reader {

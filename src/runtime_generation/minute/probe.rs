@@ -319,6 +319,198 @@ pub(in crate::runtime_generation) fn verify_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 只复用探针的模拟报价与成交规则。五个 UTC 日走普通分钟回测入口，
+    // 没有签发、真实归档或实库资格。第四日末同时落在执行段和第 45 个行情页尾。
+    const FIFTH_DAY: i64 = DAY + 5760 * MINUTE;
+
+    fn simulated_funding(id: &OnlyInstrumentId, i: i64) -> Value {
+        let slot = DAY + i * 480 * MINUTE;
+        let exact = slot + 7_000_000;
+        // 唯一持仓槽沿用资金费金样。相邻槽的结算价、费率都不同，不能沿用旧值。
+        let (price, rate) = if slot == FIFTH_DAY {
+            ("60998.32397826", "0.00008935")
+        } else {
+            ("60000.00000000", "0.00005000")
+        };
+        let raw = compact_text(&json!({"symbol":"BTCUSDT","fundingTime":exact/1_000_000,
+            "markPrice":price,"fundingRate":rate}));
+        let mut row =
+            reference(id, OnlyReferencePriceKind::Mark, exact, price, &raw, true).unwrap();
+        for fact in row["facts"].as_array_mut().unwrap() {
+            fact["source_sequence"] = json!(slot / MINUTE);
+        }
+        row["facts"][1]["fact_id"] = json!(format!("{RATE_ID}-{i}"));
+        row["facts"][1]["rate"] = json!(rate);
+        row["funding_timing"]["slot_ns"] = json!(slot);
+        for key in ["exact_ns", "cutoff_ns", "observed_ns"] {
+            row["funding_timing"][key] = json!(exact);
+        }
+        row
+    }
+
+    fn simulated_usdm_window() -> Value {
+        use crate::admission::{USDM_MINUTE_ENTRY, registry_for_executable};
+        use onlyalpha_runtime::trading::backtest::{Source, single_instrument_input_binding};
+        use onlyalpha_strategy::{
+            callback::{StrategyParameter, StrategySchedule},
+            definition::{FactorBinding, StrategyDefinition},
+        };
+
+        let image = crate::factor_build::executable_fingerprint().unwrap();
+        let profile = Profile::Usdm;
+        let sample = input(profile, image).unwrap();
+        let id: OnlyInstrumentId = profile.instrument().parse().unwrap();
+        let end = DAY + 7200 * MINUTE;
+        let revision = hash(b"simulated-five-day-close");
+        let decimal = |s: &str| StrategyParameter::Decimal(s.parse().unwrap());
+        let manifest = registry_for_executable(image)
+            .unwrap()
+            .artifact_manifest(USDM_MINUTE_ENTRY)
+            .unwrap();
+        let definition = StrategyDefinition::new(
+            StrategySchedule::InstrumentBarClose,
+            hash(&manifest),
+            [(
+                "close".into(),
+                FactorBinding {
+                    revision: revision.clone(),
+                    expression_sha256: hash(b"$close"),
+                },
+            )]
+            .into(),
+            [
+                (
+                    "open_at_ns".into(),
+                    StrategyParameter::Integer(FIFTH_DAY - 5 * MINUTE),
+                ),
+                (
+                    "close_at_ns".into(),
+                    StrategyParameter::Integer(FIFTH_DAY + 5 * MINUTE),
+                ),
+                ("quantity".into(), decimal("0.002")),
+                ("buy_limit".into(), decimal("61050")),
+                ("sell_limit".into(), decimal("61060")),
+            ]
+            .into(),
+            single_instrument_input_binding(
+                &id,
+                &OnlyBarSemantic::fixed_duration(1.into(), None).unwrap(),
+                &calculation::calendar(profile.name()).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .to_record();
+        let model =
+            calculation::run_model(profile.name(), &Value::Null, &definition, None, DAY, end)
+                .unwrap();
+        let mut bars = Vec::with_capacity(7200);
+        let mut close = Vec::with_capacity(7200);
+        let mut refs = json!({"MARK":[],"INDEX":[]});
+        for i in 1..=7200 {
+            let time = DAY + i * MINUTE;
+            let start = at(time - MINUTE).unwrap();
+            let end = json!(at(time).unwrap().to_string());
+            let mut bar = sample["bars"][if i == 5766 { 11 } else { 0 }].clone();
+            bar["bar_start"] = json!(start.to_string());
+            bar["trading_day"] = json!(start.date().to_string());
+            for key in ["bar_end", "ts_event", "ts_init"] {
+                bar[key] = end.clone();
+            }
+            close.push(bar["close"]["value"].clone());
+            bars.push(bar);
+            for (kind, price) in [
+                (OnlyReferencePriceKind::Mark, "61049.00000000"),
+                (OnlyReferencePriceKind::Index, "61048.00000000"),
+            ] {
+                let raw = format!("SIMULATED,{},{time},{price}", kind.as_str());
+                refs[kind.as_str()]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(reference(&id, kind, time, price, &raw, false).unwrap());
+            }
+        }
+        refs["FUNDING"] = Value::Array((0..15).map(|i| simulated_funding(&id, i)).collect());
+        let bars = Value::Array(bars);
+        let pin = hash(b"simulated-five-day-bars");
+        let source = Source::new(
+            &hash(b"simulated-source"),
+            &onlyalpha_domain::execution_history::record_digest(&bars),
+            &hash(b"simulated-binding"),
+            &pin,
+            0,
+            7200,
+        )
+        .unwrap();
+        let mut request = json!({"profile":profile.name(),"model":model,"definition":definition,
+            "start_ns":DAY,"end_ns":end,"artifact":image,"factors":{"close":{"revision":revision,"expression":"$close"}},
+            "bar_revision":pin,"source":source.record(),"run_id":"65cc59a6-9ba0-4ab2-9370-5d04455e37f3",
+            "generation":hash(b"simulated-generation"),"data_version":VERSION});
+        request["bars"] = bars;
+        request["close"] = Value::Array(close);
+        request["references"] = refs;
+        request
+    }
+
+    #[test]
+    fn five_day_usdm_holds_across_midnight_and_books_each_slot_once() {
+        let request = simulated_usdm_window();
+        let mut result = calculation::compute(&request).unwrap();
+        let account = &result["economic_result"]["final_account"];
+        // 0.002 × (61060 − 61050)，扣双边手续费和唯一一次非零资金费。
+        assert_eq!(account["fees"], "0.12211000");
+        assert_eq!(account["cash"], "999.88698960");
+        assert_eq!(account["equity"], account["cash"]);
+        let facts = &result["execution_facts"];
+        let inputs = facts["inputs"].as_array().unwrap();
+        let fills: Vec<_> = inputs
+            .iter()
+            .filter(|row| row["op"] == "FILL")
+            .map(|row| {
+                row["payload"]["broker"]["record"]["payload"]["fill"]["ts_init"]["unix_nanos"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(fills, [FIFTH_DAY - 4 * MINUTE, FIFTH_DAY + 6 * MINUTE]);
+        let flows = facts["funding"].as_object().unwrap();
+        assert_eq!(flows.len(), 15);
+        let benchmark = &result["close_curve"]["benchmark"]["funding"];
+        let slots = benchmark["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 15);
+        let mut postings = inputs.iter().filter(|row| row["op"] == "FUNDING");
+        for (i, event) in slots.iter().enumerate() {
+            let slot = DAY + i as i64 * 480 * MINUTE;
+            let id = format!("{RATE_ID}-{i}");
+            assert_eq!(event["slot_ns"], slot);
+            assert_eq!(event["exact_ns"], slot + 7_000_000);
+            assert_eq!(event["cutoff_ns"], slot + 7_000_000);
+            assert_eq!(event["source_fact"], id);
+            let posted = postings.next().unwrap();
+            assert_eq!(posted["time"], slot + MINUTE);
+            assert_eq!(posted["payload"]["fact"]["fact_id"], id);
+            let flow = &flows[&id];
+            assert_eq!(flow["applied_at"], slot + MINUTE);
+            if i == 12 {
+                assert_eq!(flow["mark_fact"]["value"]["value"], "60998.32397826");
+                assert_eq!(flow["fact"]["rate"], "0.00008935");
+            }
+            assert_eq!(
+                flow["cashflow"]["amount"],
+                if i == 12 { "-0.01090040" } else { "0.00000000" }
+            );
+        }
+        assert!(postings.next().is_none());
+        // 持有基准跳过首槽，另付 13 × 0.002 × 60000 × 0.00005，不能混入策略账本。
+        assert_eq!(benchmark["net"], "-0.08890040");
+        calculation::validate_result(&request, &result).unwrap();
+        // 把第五日首笔改成前一槽的零仓入账，数量和身份仍齐全，冷读必须拒绝。
+        result["execution_facts"]["funding"][format!("{RATE_ID}-12")]["cashflow"]["amount"] =
+            json!("0.00000000");
+        assert!(calculation::validate_result(&request, &result).is_err());
+    }
+
     #[test]
     fn execute_minute_models() {
         let image = crate::factor_build::executable_fingerprint().unwrap();

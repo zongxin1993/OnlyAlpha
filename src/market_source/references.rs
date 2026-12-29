@@ -555,22 +555,27 @@ fn check_day(source: &Value, seals: &Value, series: Option<&Value>) -> Result<()
 }
 
 #[cfg(test)]
+pub(crate) use tests::simulated_daily_references;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBarSemantic};
 
-    #[test]
-    fn two_days_bind_each_role_to_its_own_seal_in_order() {
-        // 受控 UTC 时钟，仅验证封存证据和分段顺序，不代表实际行情。
-        let pin = |start: i64, a: &str, b: &str| {
-            json!({"integration_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
-            "integration_revision_fingerprint":a.repeat(64),"market_data_revision_fingerprint":b.repeat(64),
-            "start_ns":start,"end_ns":start+DAY*NS})
-        };
+    // 受控 UTC 时钟，每日独立修订。只模拟行身份与封存，不代表实际行情。
+    pub(crate) fn simulated_daily_references(days: i64) -> (Value, Value, Value) {
+        let parts: Vec<_> = (0..days)
+            .map(|day| {
+                json!({"integration_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
+                "integration_revision_fingerprint":format!("{:064x}",2*day+1),
+                "market_data_revision_fingerprint":format!("{:064x}",2*day+2),
+                "start_ns":day*DAY*NS,"end_ns":(day+1)*DAY*NS})
+            })
+            .collect();
         let source = json!({"kind":"RECORDED_RANGE","source_id":CONTRACT,"expected_type_id":CONTRACT,
-            "environment":"GLOBAL","instrument_id":INSTRUMENT,"start_ns":0,"end_ns":2*DAY*NS,
+            "environment":"GLOBAL","instrument_id":INSTRUMENT,"start_ns":0,"end_ns":days*DAY*NS,
             "bar_semantic":OnlyBarSemantic::fixed_duration(1.into(),None).unwrap().to_record(),
-            "parts":[pin(0,"a","b"),pin(DAY*NS,"c","d")]});
+            "parts":parts});
         let mut proofs = vec![];
         let mut all = json!({"MARK":[],"INDEX":[],"FUNDING":[]});
         for (day, part) in super::super::recorded_parts(&source)
@@ -602,7 +607,12 @@ mod tests {
             }
             proofs.push(proof);
         }
-        let seals = Value::Array(proofs);
+        (source, Value::Array(proofs), all)
+    }
+
+    #[test]
+    fn two_days_bind_each_role_to_its_own_seal_in_order() {
+        let (source, seals, mut all) = simulated_daily_references(2);
         check_commitments(&source, &seals, Some(&all)).unwrap();
         let mut swapped = seals.clone();
         swapped.as_array_mut().unwrap().swap(0, 1);

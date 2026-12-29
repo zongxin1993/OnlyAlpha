@@ -199,16 +199,23 @@ mod tests {
     const START: i64 = 1_796_083_200_000_000_000;
     const MINUTE: i64 = 60_000_000_000;
 
+    #[derive(Clone, Copy)]
+    enum SpotSample<'a> {
+        Csv(&'a str),
+        Rising,
+        FourthMidnight,
+    }
+
     // 受控时钟与逐分钟变化的模拟收盘价，只验证因子、回调和恢复，不作历史行情证据。
     fn simulated_window(instrument: &str, origin: i64, count: i64) -> SingleInstrumentReplay {
-        fixture_window(instrument, origin, count, None)
+        fixture_window(instrument, origin, count, SpotSample::Rising)
     }
 
     fn fixture_window(
         instrument: &str,
         origin: i64,
         count: i64,
-        csv: Option<&str>,
+        sample: SpotSample<'_>,
     ) -> SingleInstrumentReplay {
         // 官方归档固定写八位小数。只消去小数尾零，超出规则精度的非零位仍由领域类型拒绝。
         fn decimal(s: &str) -> &str {
@@ -218,7 +225,11 @@ mod tests {
                 s
             }
         }
-        let mut lines = csv.map(str::lines);
+        let (mut lines, raw): (_, &[u8]) = match sample {
+            SpotSample::Csv(csv) => (Some(csv.lines()), csv.as_bytes()),
+            SpotSample::Rising => (None, b"mock-bars"),
+            SpotSample::FourthMidnight => (None, b"simulated-fourth-midnight"),
+        };
         let clock = |i: i64| OnlyTimestamp::from_unix_nanos((origin + i * MINUTE).into());
         let bar_type = OnlyBarType::new(OnlyBarTypeInput {
             instrument_id: instrument.parse().unwrap(),
@@ -245,7 +256,15 @@ mod tests {
                         quantity(row[5]),
                     )
                 } else {
-                    let value = price(&(60_000 + i).to_string());
+                    let value = if matches!(sample, SpotSample::FourthMidnight) {
+                        price(if (20..5760).contains(&(i + 1)) {
+                            "60020"
+                        } else {
+                            "60000"
+                        })
+                    } else {
+                        price(&(60_000 + i).to_string())
+                    };
                     (
                         value.clone(),
                         value.clone(),
@@ -282,7 +301,7 @@ mod tests {
             .collect();
         let source = Source::new(
             &sha256_hex(instrument.as_bytes()),
-            &sha256_hex(csv.map_or(b"mock-bars".as_slice(), str::as_bytes)),
+            &sha256_hex(raw),
             &sha256_hex(b"mock-binding"),
             "simulated-day",
             0,
@@ -343,7 +362,7 @@ mod tests {
     fn spot_minute_throughput_preserves_cash_across_daily_cut() {
         use crate::worker::minute::calculation;
         let mut timer = calculation::Timing::start();
-        let (request, _) = window_request(1443, None);
+        let (request, _) = window_request(1443, SpotSample::Rising);
         timer.request_ready();
         let result = calculation::compute_timed(&request, &mut timer).unwrap();
         let bytes = onlyalpha_json::compact_bytes(&result);
@@ -493,14 +512,18 @@ mod tests {
     }
 
     fn mean_window(count: i64, buy: &str, sell: &str) -> (Value, Value) {
-        use crate::worker::minute::calculation;
         let csv =
             include_str!("../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv");
         assert_eq!(
             sha256_hex(csv.as_bytes()),
             "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c"
         );
-        let (mut request, dataset) = window_request(count, Some(csv));
+        mean_sample(count, buy, sell, SpotSample::Csv(csv))
+    }
+
+    fn mean_sample(count: i64, buy: &str, sell: &str, sample: SpotSample<'_>) -> (Value, Value) {
+        use crate::worker::minute::calculation;
+        let (mut request, dataset) = window_request(count, sample);
         let original = StrategyDefinition::from_record(&request["definition"]).unwrap();
         let image = executable_fingerprint().unwrap();
         let artifact = registry_for_executable(image)
@@ -585,6 +608,53 @@ mod tests {
         (request, dataset)
     }
 
+    // 官方 CSV 配合受控分钟时钟、零手续费和固定限价。前五轮后剩余
+    // 2500.25 - (59900 - 59000) × 0.003 × 5。第六次买入扣 179.70，按末收盘价估值。
+    fn assert_sixth_mean_buy(count: usize, submitted: Value, result: Value) {
+        use crate::worker::minute::{calculation, retained};
+        let (trades, cash, btc, equity) = match count {
+            119 => ("10", "2486.75000000", "0.00000000", "2486.75000000"),
+            120 => ("11", "2307.05000000", "0.00300000", "2485.24238000"),
+            132 => ("11", "2307.05000000", "0.00300000", "2485.97213000"),
+            _ => unreachable!(),
+        };
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["reserved"], "0.00000000");
+        assert_eq!(account["trade_available"], cash);
+        assert_eq!(account["asset_balances"]["BTC"]["available"], btc);
+
+        let (metadata, prepared) = retained(&submitted).unwrap();
+        calculation::validate_verified(&metadata, &result, prepared, |events| {
+            let buy = events.iter().rfind(|e| e["op"] == "ADMIT").unwrap();
+            assert_eq!(buy["time"], START + 119 * MINUTE);
+            assert_eq!(buy["payload"]["request"]["side"], "BUY");
+            let mut reports = events.iter().filter(|e| {
+                (e["op"] == "FILL" || e["op"] == "TERMINAL")
+                    && e["payload"]["order"] == buy["payload"]["order"]
+            });
+            let report = reports.next().unwrap();
+            assert!(reports.next().is_none());
+            if count == 119 {
+                assert_eq!(report["op"], "TERMINAL");
+                assert_eq!(report["payload"]["outcome"], "EXPIRED");
+                assert_eq!(report["time"], START + 119 * MINUTE + 1);
+            } else {
+                assert_eq!(report["op"], "FILL");
+                assert_eq!(report["time"], START + 120 * MINUTE);
+                let fill = &report["broker_record"]["payload"]["fill"];
+                assert_eq!(fill["ts_event"]["unix_nanos"], START + 120 * MINUTE);
+                assert_eq!(fill["price"]["value"], "59900.00");
+                assert_eq!(fill["quantity"]["value"], "0.00300");
+            }
+        })
+        .unwrap();
+        let stats = crate::publication::minute_roundtrip(submitted, &metadata, result);
+        assert_eq!(stats["trade_count"], trades);
+        assert_eq!(stats["closed_cycles"], "5");
+        assert_eq!(stats["final_cash"], cash);
+        assert_eq!(stats["final_equity"], equity);
+    }
+
     #[test]
     fn minute_mean_trades_on_frozen_factors_across_cuts() {
         use crate::worker::minute::{calculation, pages};
@@ -594,7 +664,7 @@ mod tests {
             "BTCUSDT.BINANCE",
             START,
             132,
-            Some(include_str!(
+            SpotSample::Csv(include_str!(
                 "../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv"
             )),
         );
@@ -628,10 +698,11 @@ mod tests {
         mismatched["fast"]["expression"] = json!("exact_rolling_mean($close, 6)");
         assert!(load(&mismatched).is_err());
         let result = calculation::compute(&request).unwrap();
-        for width in [1, 19, 20, 47, 128] {
+        let control = onlyalpha_json::compact_bytes(&result);
+        for width in [1, 19, 20, 47, 119, 127, 128, 129] {
             let split = calculation::compute_in_segments(&request, width).unwrap();
             assert!(
-                onlyalpha_json::compact_matches(&split, &onlyalpha_json::compact_bytes(&result)),
+                onlyalpha_json::compact_matches(&split, &control),
                 "cut {width}"
             );
         }
@@ -678,6 +749,12 @@ mod tests {
             json!({"fast":"59492.03","slow":"59483.3035"})
         );
         assert_eq!(
+            rows[118]["factors"],
+            json!({"fast":"59418.876","slow":"59410.213"})
+        );
+        assert_eq!(rows[119]["close"], "59397.46");
+        assert_eq!(rows[131]["close"], "59640.71");
+        assert_eq!(
             rows[128]["factors"],
             json!({"fast":"59591.726","slow":"59438.4255"})
         );
@@ -692,6 +769,45 @@ mod tests {
             "2307.05000000"
         );
         calculation::validate_result(&request, &result).unwrap();
+        // 每个窗口独立验证输入和决策身份（现货 intent.reason 也绑定决策身份）。
+        // 窗口改变时只比较终结处理前的可见事实。
+        for count in [119, 120] {
+            let (short, data) = mean_window(count, "59900", "59000");
+            let prefix = calculation::compute(&short).unwrap();
+            let observations = prefix["causal_evidence"]["observations"]
+                .as_array()
+                .unwrap();
+            for (i, row) in pages::rows(observations, count as usize, None)
+                .unwrap()
+                .enumerate()
+            {
+                let row = row.unwrap();
+                for path in [
+                    "/timestamp_ns",
+                    "/close",
+                    "/factors",
+                    "/account",
+                    "/open_orders",
+                    "/intent/instrument",
+                    "/intent/type",
+                    "/intent/side",
+                    "/intent/quantity",
+                    "/intent/price",
+                    "/intent/time_in_force",
+                    "/decision/reason",
+                    "/decision/target_quantity",
+                    "/decision/blocked",
+                ] {
+                    assert_eq!(
+                        row.pointer(path),
+                        rows[i].pointer(path),
+                        "第 {} 根 {path}",
+                        i + 1
+                    );
+                }
+            }
+            assert_sixth_mean_buy(count as usize, submitted_window(&short, &data), prefix);
+        }
         let mut altered = result.clone();
         let mut repacked = pages::Builder::default();
         for (i, mut row) in rows.into_iter().enumerate() {
@@ -703,12 +819,61 @@ mod tests {
         altered["causal_evidence"]["observations"] = repacked.finish();
         assert!(calculation::validate_result(&request, &altered).is_err());
         let mut submitted = submitted_window(&request, &dataset);
-        let (metadata, prepared) = crate::worker::minute::retained(&submitted).unwrap();
-        calculation::validate_verified(&metadata, &result, prepared, |_| ()).unwrap();
-        let stats = crate::publication::minute_roundtrip(submitted.clone(), &metadata, result);
-        assert_eq!(stats["closed_cycles"], "5");
+        assert_sixth_mean_buy(132, submitted.clone(), result);
         submitted["release"]["simulation"]["strategy_entries"] = json!([SPOT_MINUTE_ENTRY]);
         assert!(crate::worker::minute::retained(&submitted).is_err());
+    }
+
+    #[test]
+    fn minute_mean_five_days_sells_after_fourth_midnight() {
+        use crate::worker::minute::{calculation, pages, retained};
+        // 模拟 UTC 时钟和零费用限价。第 20 根涨至 60020，第 5760 根回落至 60000。
+        // 第四个日段和第 45 页同时结束，卖单只能在第五天第一根柱成交。
+        let (request, dataset) = mean_sample(7200, "60020", "60000", SpotSample::FourthMidnight);
+        let result = calculation::compute(&request).unwrap();
+        let rows = result["causal_evidence"]["observations"]
+            .as_array()
+            .unwrap();
+        for (i, row) in pages::rows(rows, 7200, None).unwrap().enumerate() {
+            let row = row.unwrap();
+            let n = i + 1;
+            assert_eq!(row["factors"]["slow"].is_null(), n < 20);
+            assert_eq!(row["factors"]["fast"].is_null(), n < 5);
+            match n {
+                20 => assert_eq!(row["intent"]["side"], "BUY"),
+                5760 => {
+                    assert_eq!(row["factors"], json!({"fast":"60016","slow":"60019"}));
+                    assert_eq!(row["account"]["positions"][0]["quantity"], "0.003");
+                    assert_eq!(row["intent"]["side"], "SELL");
+                }
+                5761 => {
+                    assert_eq!(row["factors"], json!({"fast":"60012","slow":"60018"}));
+                    assert_eq!(row["account"]["positions"], json!([]));
+                    assert_eq!(row["open_orders"], json!([]));
+                }
+                _ => assert!(row["intent"].is_null()),
+            }
+        }
+        let (metadata, replay) = retained(&submitted_window(&request, &dataset)).unwrap();
+        calculation::validate_verified(&metadata, &result, replay, |events| {
+            let mut fills = events.iter().filter(|e| e["op"] == "FILL");
+            for (n, price) in [(21, "60020.00"), (5761, "60000.00")] {
+                let event = fills.next().unwrap();
+                assert_eq!(event["time"], START + n * MINUTE);
+                assert_eq!(
+                    event["broker_record"]["payload"]["fill"]["price"]["value"],
+                    price
+                );
+            }
+            assert!(fills.next().is_none());
+            assert!(events.iter().all(|e| e["op"] != "TERMINAL"));
+        })
+        .unwrap();
+        // 2500.25 + (60000 − 60020) × 0.003，余仓和预留均已清空。
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["cash"], "2500.19000000");
+        assert_eq!(account["reserved"], "0.00000000");
+        assert_eq!(account["asset_balances"]["BTC"]["available"], "0.00000000");
     }
 
     #[test]
@@ -818,7 +983,7 @@ mod tests {
             sha256_hex(CSV.as_bytes()),
             "e47a94c6c03fa18563145b3e975fc9f75314e3ca6e00a74ada1baf7dc0cd916c"
         );
-        let (request, _) = window_request(n, Some(CSV));
+        let (request, _) = window_request(n, SpotSample::Csv(CSV));
         timer.request_ready();
         let result = calculation::compute_timed(&request, &mut timer).unwrap();
         let bytes = onlyalpha_json::compact_bytes(&result);
@@ -871,30 +1036,36 @@ mod tests {
         (request, result)
     }
 
-    fn window_request(n: i64, csv: Option<&str>) -> (Value, Value) {
+    fn window_request(n: i64, sample: SpotSample<'_>) -> (Value, Value) {
         use crate::worker::minute::calculation;
         use onlyalpha_broker::digest;
         let image = executable_fingerprint().unwrap();
         let registry = registry_for_executable(image).unwrap();
-        let (start, symbol, buy_limit, sell_limit, version) = if csv.is_some() {
-            (
+        let (start, symbol, buy_limit, sell_limit, version) = match sample {
+            SpotSample::Csv(_) => (
                 START,
                 "BTCUSDT.BINANCE",
                 "59490.01",
                 "59470.01".to_owned(),
                 "btc-csv-controlled",
-            )
-        } else {
-            (
+            ),
+            SpotSample::FourthMidnight => (
+                START,
+                "BTCUSDT.BINANCE",
+                "60020",
+                "60000".to_owned(),
+                "simulated-fourth-midnight",
+            ),
+            SpotSample::Rising => (
                 START - 6 * MINUTE,
                 "ETHUSDT.BINANCE",
                 "60001",
                 (60000 + n - 2).to_string(),
                 "simulated-eth",
-            )
+            ),
         };
         let end = start + n * MINUTE;
-        let replay = fixture_window(symbol, start, n, csv);
+        let replay = fixture_window(symbol, start, n, sample);
         let calendar = calendar(MINUTE_SPOT_PROFILE).unwrap();
         let revision = sha256_hex(format!("{version}-close").as_bytes());
         let params = BTreeMap::from([
@@ -935,15 +1106,15 @@ mod tests {
         )
         .unwrap()
         .to_record();
-        let sample = calculation::model(
+        let template = calculation::model(
             MINUTE_SPOT_PROFILE,
             &Value::Null,
             START,
             START + 1440 * MINUTE,
         )
         .unwrap();
-        let mut instrument = sample["instrument"].clone();
-        if csv.is_none() {
+        let mut instrument = template["instrument"].clone();
+        if symbol == "ETHUSDT.BINANCE" {
             instrument["instrument_id"]["symbol"]["value"] = json!("ETHUSDT");
             instrument["raw_symbol"]["value"] = json!("ETHUSDT");
             instrument["base_currency"]["code"] = json!("ETH");
@@ -990,7 +1161,11 @@ mod tests {
                 .map(|r| r.bar().close().value().to_string())
                 .collect::<Vec<_>>()
         );
-        let pin = sha256_hex(csv.map_or(b"mock-range".as_slice(), str::as_bytes));
+        let pin = sha256_hex(match sample {
+            SpotSample::Csv(csv) => csv.as_bytes(),
+            SpotSample::Rising => b"mock-range",
+            SpotSample::FourthMidnight => b"simulated-fourth-midnight",
+        });
         let selection = json!({"kind":"RECORDED_REVISION","instrument_id":symbol,
             "bar_semantic":OnlyBarSemantic::fixed_duration(1.into(),None).unwrap().to_record(),
             "start_ns":start,"end_ns":end,"source_id":"binance.spot.market_data.live","market_data_revision_fingerprint":pin});
@@ -1015,7 +1190,7 @@ mod tests {
     fn assert_window(n: i64, widths: &[usize], cash: &str) {
         use crate::worker::minute::calculation;
         use onlyalpha_broker::digest;
-        let (mut request, dataset) = window_request(n, None);
+        let (mut request, dataset) = window_request(n, SpotSample::Rising);
         let result = calculation::compute(&request).unwrap();
         // 边界可恰在下单后、持仓中、平仓前或最后一根之后；比较四份完整原件。
         for &width in widths {

@@ -167,6 +167,91 @@ mod tests {
             [N.div_ceil(minute::pages::WIDTH), N, N, 731 * 3, 731]
         );
     }
+
+    #[test]
+    fn five_day_usdm_pages_bind_references_across_the_fourth_midnight() {
+        use crate::admission::AdmissionError;
+        use crate::market_source::references::{check_commitments, simulated_daily_references};
+
+        // 受控 UTC 时钟。成交柱用从 1 开始的槽号，参考行只模拟身份及逐日封存。
+        let (source, seals, references) = simulated_daily_references(5);
+        let mut bars = minute::pages::Builder::default();
+        for slot in 1..=7200 {
+            bars.push(slot.into());
+        }
+        let mut input = json!({
+            "release":{"market":"BINANCE_USDM","profile":crate::runtime_generation::MINUTE_USDM_PROFILE},
+            "start_ns":0,"end_ns":7200_i64*60_000_000_000,"bars":bars.finish(),
+            "minute":{"references":references,"dataset":{"selection":source,"reference_seals":seals}}
+        });
+        let check = |input: &Value| {
+            let dataset = &input["minute"]["dataset"];
+            check_commitments(
+                &dataset["selection"],
+                &dataset["reference_seals"],
+                Some(&input["minute"]["references"]),
+            )
+        };
+        let head = metadata(&mut input).unwrap();
+        let mut wire = Vec::new();
+        send(&mut wire, &input).unwrap();
+
+        // 直接读传输帧，防止收发两端同时改变封存帧宽而往返仍成功。
+        const SEALS: &str = "/minute/dataset/reference_seals";
+        let mut tail = wire.as_slice();
+        loop {
+            let frame = read_frame(&mut tail, INPUT, false).unwrap();
+            if frame[0] == SEALS {
+                assert_eq!(frame, json!([SEALS, 0, &seals.as_array().unwrap()[..4]]));
+                break;
+            }
+        }
+        let split = wire.len() - tail.len();
+        assert_eq!(
+            read_frame(&mut tail, INPUT, true).unwrap(),
+            json!([SEALS, 1, [seals[4]]])
+        );
+        assert_eq!(
+            receive(&mut &wire[..split], head.clone())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut restored = receive(&mut wire.as_slice(), head.clone()).unwrap();
+        assert_eq!(restored, input);
+        check(&restored).unwrap();
+        let pages = restored["bars"].as_array().unwrap();
+        assert_eq!(pages[44]["count"], 128);
+        assert_eq!(pages[45]["first"], 5760);
+        let slots = minute::pages::rows(pages, 7200, None).unwrap();
+        assert!(slots.map(|row| row.unwrap()).eq(1..=7200));
+
+        // 数量不变，分别混入上一日末行、同槽异角色及上一日资金费。
+        for (role, index, other, from) in [
+            ("MARK", 5760, "MARK", 5759),
+            ("INDEX", 5760, "MARK", 5760),
+            ("FUNDING", 12, "FUNDING", 11),
+        ] {
+            restored["minute"]["references"][role][index] = references[other][from].clone();
+            assert_eq!(check(&restored), Err(AdmissionError::Corrupt), "{role}");
+            restored["minute"]["references"][role][index] = references[role][index].clone();
+        }
+
+        // 用第四日封存替换第五日。原头帧应拒绝传输，重算传输摘要也不能改变逐日绑定。
+        restored["minute"]["dataset"]["reference_seals"][4] = seals[3].clone();
+        let changed = metadata(&mut restored).unwrap();
+        assert_eq!(head["bytes"], changed["bytes"]);
+        wire.truncate(split);
+        let frame = encode(&json!([SEALS, 1, [seals[3]]]), INPUT).unwrap();
+        write_frame(&mut wire, &frame).unwrap();
+        assert_eq!(
+            receive(&mut wire.as_slice(), head).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let received = receive(&mut wire.as_slice(), changed).unwrap();
+        assert_eq!(check(&received), Err(AdmissionError::Corrupt));
+    }
+
     #[test]
     fn input_pages_exceed_document_without_accepting_reordering_or_partial_data() {
         let mut original = json!({"release":{"profile":crate::runtime_generation::MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT"},
