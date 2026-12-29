@@ -12,7 +12,7 @@ V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile`
 
 部署方使用 `runtime-generation issue-backtest-release <Generation> <profile>` 分别签发。对于永续，先导入并授权合约成交柱。配置操作者在 `market-source seal-references` 提交同一 `source` 及按 `MARK`、`INDEX`、`FUNDING` 分组的 `files`。文件名在对应安装的输入目录内解析。每个角色使用独立来源 ID、获批原件清单和封存摘要。分别授权后，通过 `market-source read-references` 传入 `source` 复核。部署或查询均不会向交易所发请求。
 
-[一期第 5 步](superpowers/plans/2026-12-09-backend-phase-one.md)沿用 [ADR 0148](adr/0148-manual-strategy-admission-for-experimental-backtest.md) 的手工策略准入。现货 `BINANCE_SPOT` 使用 `BTC_SPOT_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_CASH_SPOT`，线性永续 `BINANCE_USDM` 使用 `BTC_USDM_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_LINEAR_PERPETUAL`。两者分别准备、授权、确认及发布。按 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力) 核对各自的执行能力、探针和签发清单。原下一开盘 profile 保留自身的策略、发布清单、执行能力和经济口径，三者不得互相替代。
+[一期第 5 步](superpowers/plans/2026-12-09-backend-phase-one.md)沿用 [ADR 0148](adr/0148-manual-strategy-admission-for-experimental-backtest.md) 的手工策略准入。现货 `BINANCE_SPOT` 使用 `BTC_SPOT_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_CASH_SPOT`，线性永续 `BINANCE_USDM` 使用 `BTC_USDM_MINUTE_BACKTEST_V1` 和 `NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1`。两者分别准备、授权、确认及发布。按 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md#双市场分钟回测执行能力) 核对各自的执行能力、探针和签发清单。原下一开盘 profile 保留自身的策略、发布清单、执行能力和经济口径，三者不得互相替代。
 
 #### 策略与因子
 
@@ -24,7 +24,7 @@ V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile`
 
 #### 验证与执行
 
-原准备在真实输入轴核对向量与事件因子的逐点等价、可见前缀和必要的恢复证据。验证期间关闭下单。[分钟回测策略](strategy.md#分钟回测策略)只读取已闭合的本市场成交柱因子和获准的交易状态。现货回调返回维持或目标总量，Runtime 核对持仓与在途委托后，只对尚未覆盖的差额按冻结的买卖限价政策生成意图。永续由受信原生回调明确给出合约限价意图，单向净仓平仓须带 `ReduceOnly`。两者均经统一 `OnlyAlphaRuntime` 核验、风控和执行。模拟券商只在开盘时已具备资格的后续柱撮合限价单，按该柱触价与委托限价处理，在该柱闭合时交付成交回报。禁止用当前柱的未来值提前成交，或由 Backend 根据预期成交直接生成账务。
+原准备在真实输入轴核对向量与事件因子的逐点等价、可见前缀和必要的恢复证据。验证期间关闭下单。[分钟回测策略](strategy.md#分钟回测策略)只读取已闭合的本市场成交柱因子和获准的交易状态。现货回调返回维持或目标总量，Runtime 核对持仓与在途委托后，只对尚未覆盖的差额按冻结的买卖限价政策生成意图。永续由受信原生回调明确给出合约限价意图，单向净仓平仓须带 `ReduceOnly`。两者均经统一 `OnlyAlphaRuntime` 核验、风控和执行。模拟券商只在开盘时已具备资格的后续柱撮合策略限价单，按该柱触价与委托限价处理，在该柱闭合时交付成交回报。永续[受控强平](execution.md#全仓受控减仓)在撤单确认并复核权益后，以同刻可见的标记价全平，入账后才执行策略回调。禁止用当前柱的未来值提前成交，或由 Backend 根据预期成交直接生成账务。
 
 #### 确认与恢复
 

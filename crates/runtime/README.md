@@ -159,7 +159,11 @@ let slice = report.slice_view(0, 0)?;
 
 在有效的静态规则下，差额的数量、步长或名义金额不合规时按 `SPOT_LIMIT_RULES` 阻断本拍。规则过期、绑定冲突或原件异常仍返回错误。[`SpotLimitBacktestTask::decisions`](src/trading/backtest/spot.rs) 在任务完成交接前按序提供 `SpotLimitDecision` 切片。每条记录保留实际回调的可见时间、输入身份、因子、账户、在途委托、原决定与理由、阻断原因和可选意图。已有持仓或在途量覆盖目标时仍保留目标。产生意图时可按 `decision_identity` 核对意图理由码。准入、成交与入账仍须核对会话及原场所。
 
-[`backtest_perpetual`](src/trading/backtest/perpetual.rs) 接受单标的、单资金簇、单结算币的有限线性净仓配置。调用方先从 Strategy 的可信原生注册表加载入口，用 `SingleInstrumentReplay` 冻结闭合 BAR，并用 `PerpetualBacktestRequest::input_fingerprint` 把 BAR 和纯时钟绑定到 Run。该入口在首个回调前核对策略修订、入口执行摘要、日历及因子，再调用 `backtest_with_ports` 装配统一交易循环和 [永续经济端口](src/trading/perpetual_owner.rs)。永续配置只经该核验入口装配。策略读取真实多空仓位和在途单，返回显式限价合约意图。只有闭合 BAR 推进撮合。资金费在同边界原价及相关成交完成经济应用后结算，再交付该拍策略；缺证期间拒绝新增风险并继续处理可证成交和撤单。任务使用相同冻结输入从头重放。
+[`backtest_perpetual`](src/trading/backtest/perpetual.rs) 接受单标的、单资金簇、单结算币的有限线性净仓配置。调用方先从 Strategy 的可信原生注册表加载入口，用 `SingleInstrumentReplay` 冻结闭合 BAR，并用 `PerpetualBacktestRequest::input_fingerprint` 把 BAR 和纯时钟绑定到 Run。该入口在首个回调前核对策略修订、入口执行摘要、日历及因子，再调用 `backtest_with_ports` 装配统一交易循环和 [永续经济端口](src/trading/perpetual_owner.rs)。永续配置只经该核验入口装配。策略读取真实多空仓位和在途单，返回显式限价合约意图。普通策略单只由闭合 BAR 推进撮合。资金费在同边界原价及相关成交完成经济应用后结算，再交付该拍策略。缺证期间拒绝新增风险并继续处理可证成交和撤单。任务使用相同冻结输入从头重放。
+
+单标的全仓模拟要求同时冻结 `perpetual.forced_reductions` 的 `ONLYALPHA_CROSS_MARK_V1` 模型和零延迟场所 `NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1`。普通场所 `NEXT_BAR_LINEAR_PERPETUAL` 不接受该模型。每帧应用可见 MARK、原场所回报和应结资金费后，[`FiniteEconomicOwner::reduction_command`](src/trading/execution.rs) 查询执行层。触发减仓时，先逐笔撤销在途委托并等待原终态。复核后抵押权益不高于维持要求时强平全部净仓。自动减仓（ADL）仅按冻结的 MARK 身份、原仓首笔成交、方向和数量执行，不推算交易所排名。
+
+[`VirtualVenue::dispatch_reduction`](src/trading/execution.rs) 按可见标记价派发只减仓系统单，沿原事件循环接收同刻回报，按冻结 TAKER 费率入账，再交付策略或结束。系统单保留独立来源标识和标记价声明精度。独立参考帧通过 `REFERENCE` 推进场所可见时间，不改变资金费截点。缺失回报、无法绑定原仓或未履行减仓义务时拒绝完成。强平后仍为负权益时保留实际成交和账户亏损，拒绝再开仓和完成交付。
 
 [`backtest_perpetual_observed`](src/trading/backtest/perpetual.rs) 在同一执行路径中向观察者交付每次实际回调的因子、只读账户、在途委托和原始决定。观察者可以核对维持或下单的理由，不能修改意图。核对失败时任务停止。无回调的时钟或参考价格事件不产生策略决定。
 

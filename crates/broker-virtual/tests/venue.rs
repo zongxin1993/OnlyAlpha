@@ -1,5 +1,5 @@
 use onlyalpha_broker::*;
-use onlyalpha_broker_virtual::VirtualBroker;
+use onlyalpha_broker_virtual::{MemoryVirtualActor, VirtualBroker};
 use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBar, value::OnlyMoney};
 use serde_json::{Value, json};
 
@@ -382,6 +382,347 @@ fn cancel(c: &BrokerCommand) -> BrokerCommand {
         "order":c.order(),"client":c.client(),"request":{"schema_version":1,"request_id":{"schema_version":1,"value":"cancel-request"},
         "order_id":{"schema_version":1,"value":c.order()},"reason":"user","metadata":{}}})).unwrap()
 }
+
+fn cross_reduction(id: &str, reason: &str, quantity: &str) -> BrokerCommand {
+    change(&submit(id), |row| {
+        let request = &mut row["request"];
+        request["side"] = json!("SELL");
+        request["time_in_force"] = json!("GTC");
+        request["quantity"]["value"] = json!(quantity);
+        request["price"] = json!({"schema_version":1,"value":"8.87512345","precision":8});
+        request["offset"] = json!("CLOSE");
+        request["execution_intent"]["side"] = json!("SELL");
+        request["execution_intent"]["position_effect"] = json!("CLOSE");
+        request["execution_intent"]["exposure_constraint"] = json!("REDUCE_ONLY");
+        request["metadata"] = json!({"onlyalpha_reduction":reason,"mark_fact_id":"mark-1",
+            "opening_trade":"virtual-trade-00000001"});
+        if reason == "ADL" {
+            request["metadata"]["adl_event_id"] = json!("adl-1");
+        }
+    })
+}
+
+#[test]
+fn controlled_cross_replays_the_original_dispatch_record_and_witness() {
+    use onlyalpha_broker::source_recovery::{
+        FundingSourceTrace, encode_funding_trace_with_application_order,
+    };
+    struct SimulatedClock(i64);
+    impl FiniteRuntimeReader for SimulatedClock {
+        fn simulation_intent(&self, command: &BrokerCommand) -> Result<SimulationIntent, Error> {
+            SimulationIntent::new(
+                command.clone(),
+                "admitted".into(),
+                digest(&command.record()),
+                &json!(self.0),
+            )
+        }
+        fn simulation_receipt(&self, fact: &Fact) -> Result<Option<ApplicationReceipt>, Error> {
+            ApplicationReceipt::new(
+                fact,
+                format!("applied-{}", fact.identity()),
+                digest(&fact.record()),
+                ApplicationStatus::Applied,
+            )
+            .map(Some)
+        }
+        fn simulation_order(&self, _: &BrokerCommand) -> Result<Option<OrderView>, Error> {
+            Ok(None)
+        }
+    }
+
+    let config = json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"}});
+    let binding = venue(&config).source_binding().clone();
+    let expected = digest(&binding);
+    let mut actor =
+        MemoryVirtualActor::new(scope(), &"b".repeat(64), cash(), &config, &expected).unwrap();
+    actor.connect().unwrap();
+    actor.authenticate().unwrap();
+    let original = bar(0, "9.00");
+    let clock = SimulatedClock(5);
+    actor.advance(clock.0).unwrap();
+    actor.dispatch(&clock, &submit("open")).unwrap();
+    actor.on_bar(1, &original).unwrap();
+    assert_eq!(actor.publish().unwrap(), 2);
+    while let Some(fact) = actor.pending().first() {
+        let id = fact.identity().to_owned();
+        actor.acknowledge(&clock, &id).unwrap();
+    }
+    let completed = actor.finish().unwrap();
+    let steps = completed
+        .source_trace()
+        .iter()
+        .map(|step| step.record())
+        .collect::<Vec<_>>();
+    let read = |dispatch: &Value| {
+        let mut rows = steps.clone();
+        rows[1]["dispatch"] = dispatch.clone();
+        let (raw, pin) = encode_funding_trace_with_application_order(
+            &binding,
+            completed.source_fingerprint(),
+            rows.into_iter(),
+            None,
+        )
+        .unwrap();
+        FundingSourceTrace::read(&raw, &pin, &expected, |seq| (seq == 1).then_some(&original))
+    };
+    let dispatch = &steps[1]["dispatch"];
+    assert_eq!(read(dispatch).unwrap().command_step("open"), Some(2));
+    for (pointer, value) in [
+        ("", Value::Null),
+        ("/outcome", json!("REJECTED")),
+        ("/admitted_at", json!(4)),
+        ("/record/event/command_id", json!("other")),
+        ("/record/event/kind", json!("RESULT")),
+        ("/record/scope/account", json!("other")),
+        ("/record/previous", json!("0".repeat(64))),
+        ("/record/hash", json!("a".repeat(64))),
+    ] {
+        let mut changed = dispatch.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            read(&changed).err(),
+            Some(Error::new("BROKER_CROSS_DISPATCH")),
+            "{pointer}"
+        );
+    }
+}
+
+#[test]
+fn controlled_cross_reference_advances_visibility_without_closing_funding() {
+    use onlyalpha_broker::source_recovery::{
+        FundingSourceTrace, encode_funding_trace_with_application_order,
+    };
+    use onlyalpha_domain::funding::FundingCutoff;
+
+    let config = json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"}});
+    let binding = venue(&config).source_binding().clone();
+    let expected = digest(&binding);
+    let mut actor =
+        MemoryVirtualActor::new(scope(), &"b".repeat(64), cash(), &config, &expected).unwrap();
+    actor.connect().unwrap();
+    actor.authenticate().unwrap();
+    let original = bar(0, "9.00");
+    actor.on_bar(1, &original).unwrap();
+    let close = actor.now();
+    let at = close + 2;
+    actor.advance_reference(at).unwrap();
+    assert_eq!(actor.now(), at);
+    assert_eq!(actor.source_sequence(), 2);
+    assert_eq!(actor.publish().unwrap(), 0);
+    assert!(actor.funding_history(close as u64, at as u64).is_err());
+    actor.advance(at + 1).unwrap();
+    let completed = actor.finish().unwrap();
+    let (raw, pin) = completed.funding_source_trace().unwrap();
+    let read = |bytes: &[u8], digest: &str| {
+        FundingSourceTrace::read(bytes, digest, &expected, |seq| {
+            (seq == 1).then_some(&original)
+        })
+    };
+    let trace = read(&raw, &pin).unwrap();
+    assert_eq!(trace.reference_step_at(at as u64), Some(2));
+    assert_eq!(trace.reference_step_count(), 1);
+    assert_eq!(trace.clock_step_at(at as u64), None);
+    assert_eq!(trace.clock_step_at((at + 1) as u64), Some(3));
+    let cutoff = FundingCutoff::inclusive_simulation(close as u64);
+    assert!(trace.funding_history_at(&cutoff, at as u64).is_err());
+    assert!(trace.funding_history_at(&cutoff, (at + 1) as u64).is_ok());
+
+    let mut steps: Vec<_> = completed
+        .source_trace()
+        .iter()
+        .map(|step| step.record())
+        .collect();
+    steps[1]["dispatch"] = json!({"outcome":"RECEIVED"});
+    let (tampered, pin) = encode_funding_trace_with_application_order(
+        &binding,
+        completed.source_fingerprint(),
+        steps.into_iter(),
+        None,
+    )
+    .unwrap();
+    assert!(read(&tampered, &pin).is_err());
+}
+
+#[test]
+fn controlled_cross_reference_rejects_other_models_duplicates_and_regressions() {
+    for (model, at) in [
+        ("NEXT_BAR_LINEAR_PERPETUAL", 11),
+        ("NEXT_BAR_CASH_SPOT", 11),
+        ("NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1", 10),
+        ("NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1", 9),
+    ] {
+        let config = json!({"matching":{"type":model}});
+        let binding = digest(venue(&config).source_binding());
+        let mut actor =
+            MemoryVirtualActor::new(scope(), &"b".repeat(64), cash(), &config, &binding).unwrap();
+        if model.ends_with("_CROSS_V1") {
+            actor.advance_reference(10).unwrap();
+        } else {
+            actor.advance(10).unwrap();
+        }
+        assert!(actor.advance_reference(at).is_err());
+        assert!(actor.finish().is_err());
+    }
+}
+
+#[test]
+fn controlled_cross_cancels_then_reduces_at_the_bound_price_and_replays_once() {
+    let cfg = json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"}});
+    let mut v = venue(&cfg);
+    v.dispatch(&submit("open")).unwrap();
+    v.on_bar(1, &bar(0, "9.00")).unwrap();
+    let at = v.now();
+    let close = change(&cross_reduction("normal", "LIQUIDATION", "100"), |row| {
+        row["request"]["metadata"] = json!({"reason_code":"LIQUIDATION"});
+    });
+    assert_eq!(v.dispatch(&close).unwrap(), DispatchResult::Received);
+    let premature = cross_reduction("SYSTEM-REDUCE-5", "ADL", "10");
+    assert_eq!(v.dispatch(&premature).unwrap(), DispatchResult::Rejected);
+    v.advance(at).unwrap();
+    assert_eq!(v.trades(&scope(), None).unwrap().len(), 1);
+    assert_eq!(
+        v.dispatch(&cancel(&close)).unwrap(),
+        DispatchResult::Received
+    );
+    assert_eq!(v.checkpoint()["facts"][3]["kind"], "CANCELLED");
+
+    for (id, reason, quantity, remaining) in [
+        ("SYSTEM-REDUCE-7", "ADL", "40", "60"),
+        ("SYSTEM-REDUCE-10", "LIQUIDATION", "60", "0"),
+    ] {
+        let command = cross_reduction(id, reason, quantity);
+        assert_eq!(v.dispatch(&command).unwrap(), DispatchResult::Received);
+        let cut = v.checkpoint();
+        let facts = cut["facts"].as_array().unwrap();
+        let pair = &facts[facts.len() - 2..];
+        assert_eq!(pair[0]["kind"], "ACCEPTED");
+        assert_eq!(pair[1]["kind"], "TRADE");
+        for fact in pair {
+            assert_eq!(fact["ts_event"], at);
+            assert_eq!(fact["ts_init"], at);
+        }
+        let fill = &pair[1]["payload"]["fill"];
+        assert_eq!(fill["price"], command.record()["request"]["price"]);
+        assert_eq!(fill["reference_price"], fill["price"]);
+        assert_eq!(fill["liquidity_side"], "TAKER");
+        assert_eq!(fill["quantity"]["value"], quantity);
+        let p = v.positions(&scope()).unwrap()[0].record();
+        assert_eq!(p["payload"]["available"]["value"], remaining);
+        assert_eq!(p["payload"]["frozen"]["value"], "0");
+        v = reopen_cut(&cfg, &cut).unwrap();
+        v.connect().unwrap();
+        v.authenticate().unwrap();
+        assert_eq!(v.dispatch(&command).unwrap(), DispatchResult::Received);
+        assert_eq!(v.checkpoint(), cut);
+    }
+    v.dispatch(&submit("new-cycle")).unwrap();
+    v.on_bar(2, &bar(1, "9.00")).unwrap();
+    let stale = cross_reduction("SYSTEM-REDUCE-15", "LIQUIDATION", "100");
+    assert_eq!(v.dispatch(&stale).unwrap(), DispatchResult::Rejected);
+    assert_eq!(v.trades(&scope(), None).unwrap().len(), 4);
+}
+
+#[test]
+fn controlled_cross_refuses_unbound_and_overdrawn_reductions() {
+    let cfg = json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"}});
+    let reduction = cross_reduction("SYSTEM-REDUCE-1", "ADL", "10");
+    let mut v = venue(&cfg);
+    assert_eq!(v.dispatch(&reduction).unwrap(), DispatchResult::Rejected);
+    for kind in [
+        "NEXT_BAR",
+        "NEXT_BAR_CASH_SPOT",
+        "NEXT_BAR_LINEAR_PERPETUAL",
+    ] {
+        let mut other = venue(&json!({"matching":{"type":kind}}));
+        other.dispatch(&submit("entry")).unwrap();
+        other.on_bar(1, &bar(0, "9.00")).unwrap();
+        assert_eq!(
+            other.dispatch(&reduction).unwrap(),
+            DispatchResult::Rejected
+        );
+    }
+    let mut original = venue(&cfg);
+    original.dispatch(&submit("entry")).unwrap();
+    original.on_bar(1, &bar(0, "9.00")).unwrap();
+    let cut = original.checkpoint();
+    for invalid in [
+        cross_reduction("ordinary", "ADL", "10"),
+        cross_reduction("SYSTEM-REDUCE-0", "ADL", "10"),
+        cross_reduction("SYSTEM-REDUCE-01", "ADL", "10"),
+        cross_reduction("SYSTEM-REDUCE-1", "UNKNOWN", "10"),
+        cross_reduction("SYSTEM-REDUCE-1", "LIQUIDATION", "99"),
+        cross_reduction("SYSTEM-REDUCE-1", "ADL", "101"),
+        change(&reduction, |c| c["request"]["metadata"] = json!({})),
+        change(&reduction, |c| {
+            c["request"]["metadata"]["mark_fact_id"] = json!(" ")
+        }),
+        change(&reduction, |c| {
+            c["request"]["metadata"]["opening_trade"] = json!("other")
+        }),
+        change(&reduction, |c| {
+            c["request"]["metadata"]["adl_event_id"] = json!("")
+        }),
+        change(&reduction, |c| {
+            c["request"]["metadata"]["other"] = json!("extra")
+        }),
+        change(&reduction, |c| c["request"]["offset"] = json!("OPEN")),
+        change(&reduction, |c| c["request"]["time_in_force"] = json!("DAY")),
+        change(&reduction, |c| {
+            c["request"]["execution_intent"]["exposure_constraint"] = json!("NONE")
+        }),
+        change(&reduction, |c| {
+            c["request"]["order_type"] = json!("MARKET");
+            c["request"]["price"] = Value::Null;
+        }),
+    ] {
+        let mut restored = reopen_cut(&cfg, &cut).unwrap();
+        restored.connect().unwrap();
+        restored.authenticate().unwrap();
+        assert_eq!(
+            restored.dispatch(&invalid).unwrap(),
+            DispatchResult::Rejected
+        );
+        assert_eq!(restored.checkpoint()["facts"], cut["facts"]);
+        assert_eq!(restored.checkpoint()["orders"], cut["orders"]);
+    }
+}
+
+#[test]
+fn controlled_cross_short_additions_retain_the_first_opening_trade() {
+    let mut v = venue(&json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"}}));
+    for (seq, id) in [(1, "first"), (2, "second")] {
+        let order = change(&submit(id), |c| {
+            let request = &mut c["request"];
+            request["side"] = json!("SELL");
+            request["execution_intent"]["side"] = json!("SELL");
+            request["execution_intent"]["position_side"] = json!("SHORT");
+        });
+        v.dispatch(&order).unwrap();
+        v.on_bar(seq, &bar(seq as u8, "9.00")).unwrap();
+    }
+    let close = change(
+        &cross_reduction("SYSTEM-REDUCE-8", "LIQUIDATION", "200"),
+        |c| {
+            let request = &mut c["request"];
+            request["side"] = json!("BUY");
+            request["execution_intent"]["side"] = json!("BUY");
+            request["execution_intent"]["position_side"] = json!("SHORT");
+        },
+    );
+    assert_eq!(v.dispatch(&close).unwrap(), DispatchResult::Received);
+    let fills = v.trades(&scope(), None).unwrap();
+    assert_eq!(fills.len(), 3);
+    assert_eq!(
+        fills[2].record()["payload"]["fill"]["quantity"]["value"],
+        "200"
+    );
+    assert_eq!(
+        v.positions(&scope()).unwrap()[0].record()["payload"]["available"]["value"],
+        "0"
+    );
+}
+
 #[test]
 fn same_bar_steps_wait_for_price_then_cancel_preserves_both_distinct_fills() {
     let cfg = json!({"matching":{"partial_fill":{"mode":"SCHEDULE","dispatch_mode":"ALL_DUE","steps":[

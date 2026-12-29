@@ -199,6 +199,7 @@ pub struct FundingSourceTrace {
     protocol_head: Option<String>,
     bar_steps: BTreeMap<u64, u64>,
     clock_steps: BTreeMap<u64, u64>,
+    reference_steps: BTreeMap<u64, u64>,
     command_steps: BTreeMap<String, u64>,
     drain_at: Option<u64>,
 }
@@ -267,6 +268,7 @@ impl FundingSourceTrace {
         let mut market_openings = BTreeSet::new();
         let mut bar_steps = BTreeMap::new();
         let mut clock_steps = BTreeMap::new();
+        let mut reference_steps = BTreeMap::new();
         let mut command_steps = BTreeMap::new();
         let mut drain_at = None;
         for step in steps {
@@ -337,6 +339,13 @@ impl FundingSourceTrace {
                 &born,
             )?;
             let visible = timeline.visible_at_ns()?;
+            if timeline.uses_cross_reductions() {
+                if step["action"]["kind"] == "COMMAND" {
+                    verify_cross_dispatch(step, visible)?;
+                } else if !step["dispatch"].is_null() {
+                    return Err(err("BROKER_CROSS_DISPATCH"));
+                }
+            }
             match input[0].as_str() {
                 Some("BAR") => {
                     bar_steps.entry(visible).or_insert(sequence);
@@ -344,10 +353,14 @@ impl FundingSourceTrace {
                 Some("CLOCK") => {
                     clock_steps.entry(visible).or_insert(sequence);
                 }
+                Some("REFERENCE") => {
+                    reference_steps.insert(visible, sequence);
+                }
                 Some("COMMAND" | "NOT_READY") => {
-                    command_steps
-                        .entry(id(&input[1]["command_id"])?.to_owned())
-                        .or_insert(sequence);
+                    let entry = command_steps.entry(id(&input[1]["command_id"])?.to_owned());
+                    if *entry.or_insert(sequence) != sequence && timeline.uses_cross_reductions() {
+                        return Err(err("BROKER_CROSS_DISPATCH"));
+                    }
                 }
                 Some("DRAIN") => drain_at = Some(visible),
                 Some("PUBLISHED") => {
@@ -406,6 +419,7 @@ impl FundingSourceTrace {
             protocol_head: protocol_head.map(str::to_owned),
             bar_steps,
             clock_steps,
+            reference_steps,
             command_steps,
             drain_at,
         })
@@ -450,6 +464,21 @@ impl FundingSourceTrace {
 
     pub fn clock_step_at(&self, visible: u64) -> Option<u64> {
         self.clock_steps.get(&visible).copied()
+    }
+
+    /// 独立参考价或资金费触发减仓时，场所仅推进可见时间的唯一原件序号。
+    pub fn reference_step_at(&self, visible: u64) -> Option<u64> {
+        self.reference_steps.get(&visible).copied()
+    }
+
+    /// 用于核对应用顺序中引用的减仓时刻是否覆盖全部独立可见时间步。
+    pub fn reference_step_count(&self) -> usize {
+        self.reference_steps.len()
+    }
+
+    /// 按核验过的场所配置识别全仓减仓模型，与本次是否实际触发无关。
+    pub fn uses_cross_reductions(&self) -> bool {
+        self.timeline.uses_cross_reductions()
     }
 
     pub fn command_step(&self, identity: &str) -> Option<u64> {
@@ -617,6 +646,33 @@ pub fn verify_next_open_source(
     Ok(())
 }
 
+fn verify_cross_dispatch(step: &Value, visible: u64) -> Result<(), Error> {
+    let invalid = || err("BROKER_CROSS_DISPATCH");
+    let action = &step["action"];
+    let command = &action["command"];
+    let dispatch = &step["dispatch"];
+    row(dispatch, &["record", "admitted_at", "outcome"]).map_err(|_| invalid())?;
+    let record = &dispatch["record"];
+    crate::Record::verify_hash(record).map_err(|_| invalid())?;
+    // CROSS 零延迟。派发记录紧随意图，来源步的时刻必须是原准入时刻。
+    if action["ready"] != true
+        || dispatch["outcome"] != "RECEIVED"
+        || dispatch["admitted_at"] != visible
+        || record["sequence"] == 1
+        || record["scope"] != command["scope"]
+        || record["event"] != json!({"kind":"DISPATCHED","command_id":command["command_id"]})
+        || step["protocol"]
+            != crate::source::source_dispatch_digest(
+                &record["hash"],
+                &dispatch["admitted_at"],
+                "RECEIVED",
+            )
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn next_open_dispatch(
     step: &Value,
     at: &Value,
@@ -665,8 +721,8 @@ fn next_open_dispatch(
         outputs = crate::source::source_fact_link(&outputs, &fact, at);
         pending.push_back((fact, crate::digest(&json!([ingress["hash"], null]))));
     }
-    let sent = crate::digest(&json!([rows[1]["hash"], at]));
-    Ok((outputs, crate::digest(&json!([sent, dispatch["outcome"]]))))
+    let witness = crate::source::source_dispatch_digest(&rows[1]["hash"], at, "RECEIVED");
+    Ok((outputs, witness))
 }
 
 fn source_input<'a>(
@@ -675,7 +731,7 @@ fn source_input<'a>(
 ) -> Result<Value, Error> {
     let kind = text(&action["kind"])?;
     match kind {
-        "CLOCK" | "DRAIN" => {
+        "CLOCK" | "DRAIN" | "REFERENCE" => {
             row(action, &["kind", "at"])?;
             Ok(json!([kind, action["at"]]))
         }

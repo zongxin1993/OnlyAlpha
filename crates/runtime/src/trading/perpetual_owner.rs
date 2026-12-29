@@ -11,16 +11,20 @@ use onlyalpha_broker::{
 };
 use onlyalpha_domain::{
     base::OnlyDomainModel,
-    enums::{OnlyOffset, OnlyOrderStatus, OnlyOrderType, OnlyTimeInForce},
+    enums::{OnlyOffset, OnlyOrderSide, OnlyOrderStatus, OnlyOrderType, OnlyTimeInForce},
     execution::{
-        OnlyCancelOrderRequest, OnlyOrderRequest, OnlyOrderRequestInput, OnlyOrderSnapshot,
+        OnlyCancelOrderRequest, OnlyCancelOrderRequestInput, OnlyOrderRequest,
+        OnlyOrderRequestInput, OnlyOrderSnapshot,
     },
     identifiers::{OnlyAccountId, OnlyInstrumentId},
     market_rules::OnlyStaticLimitRules,
     numeric::OnlyDecimal,
     strategy::{OrderIntent, ReadonlyAccountState, ReadonlyPosition},
     time::OnlyTimestamp,
-    trading::{OnlyCloseScope, OnlyExposureConstraint, OnlyPositionMode, OnlyPositionSide},
+    trading::{
+        OnlyCloseScope, OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionEffect,
+        OnlyPositionMode, OnlyPositionSide,
+    },
     value::{OnlyPrice, OnlyQuantity},
 };
 use onlyalpha_execution::MarketSourceCut;
@@ -29,6 +33,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const DAY_NS: u64 = 86_400_000_000_000;
+
+enum LimitOrigin<'a> {
+    Strategy(&'a OrderIntent),
+    Reduction(BTreeMap<String, String>),
+}
 
 pub struct PerpetualSessionOwner {
     session: Session,
@@ -221,6 +230,86 @@ impl PerpetualSessionOwner {
             "time":now,"runtime_sequence":seq,"trading_day":day,"day_index":day_index,
             "op":op,"payload":payload,
         }))
+    }
+
+    fn admit_limit(
+        &mut self,
+        at: &OnlyTimestamp,
+        execution: OnlyExecutionIntent,
+        quantity: OnlyQuantity,
+        price: OnlyPrice,
+        origin: LimitOrigin<'_>,
+    ) -> Result<Admission> {
+        let now = u64::try_from(at.unix_nanos()).map_err(boundary)?;
+        let sequence = self.session.sequence() + 1;
+        let strategy_order = matches!(origin, LimitOrigin::Strategy(_));
+        let (source_ref, time_in_force, metadata) = match origin {
+            LimitOrigin::Strategy(intent) => (
+                format!("PERP-ADMIT-{sequence}"),
+                intent.time_in_force(),
+                BTreeMap::from([("reason_code".into(), intent.reason_code().into())]),
+            ),
+            LimitOrigin::Reduction(metadata) => (
+                format!("SYSTEM-REDUCE-{sequence}"),
+                OnlyTimeInForce::Gtc,
+                metadata,
+            ),
+        };
+        let request = OnlyOrderRequest::new(OnlyOrderRequestInput {
+            request_id: source_ref.parse().map_err(boundary)?,
+            instrument_id: self.instrument.clone(),
+            side: execution.side(),
+            order_type: OnlyOrderType::Limit,
+            quantity: Some(quantity),
+            quote_budget: None,
+            base_quantity_precision: None,
+            time_in_force,
+            account_id: Some(self.account.clone()),
+            offset: if execution.reduces_exposure() {
+                OnlyOffset::Close
+            } else {
+                OnlyOffset::Open
+            },
+            price: Some(price),
+            stop_price: None,
+            expire_time: None,
+            tags: Vec::new(),
+            metadata,
+            execution_intent: Some(execution),
+        })
+        .map_err(boundary)?
+        .to_record();
+        let preview = self
+            .session
+            .fee_order_preview(&self.cluster, &request, now)?;
+        let order = &preview["order_id"]["value"];
+        let input = self.input(
+            now,
+            "ADMIT",
+            &source_ref,
+            json!({"schema_version":3,"order":order,"request":request,"policy_fingerprint":self.rules.policy()}),
+        )?;
+        let command = BrokerCommand::decode(&json!({
+            "schema_version":1,"scope":self.scope.record(),"operation":"SUBMIT",
+            "command_id":format!("SUBMIT-{}",fingerprint(input.record())),
+            "order":order,"client":preview["client_order_id"]["value"],"request":request,
+        }))
+        .map_err(boundary)?;
+        let applied = match self.session.apply(&input) {
+            Ok(applied) => applied,
+            Err(e)
+                if strategy_order
+                    && (e.is_admission_rejection()
+                        || e.0 == "MEMORY_VENUE_RECONCILIATION_REQUIRED") =>
+            {
+                return Ok(rejected(&e.0));
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Admission {
+            facts: vec![applied.record()],
+            command: Some(command),
+        })
     }
 
     fn check_broker(&self, broker: &MemoryBroker) -> Result<()> {
@@ -438,61 +527,13 @@ impl EconomicOwner for PerpetualSessionOwner {
         if !execution.reduces_exposure() && self.funding_pending {
             return Ok(rejected("MEMORY_PERPETUAL_FUNDING_UNRESOLVED"));
         }
-        let now = u64::try_from(at.unix_nanos()).map_err(boundary)?;
-        let source_ref = format!("PERP-ADMIT-{}", self.session.sequence() + 1);
-        let request = OnlyOrderRequest::new(OnlyOrderRequestInput {
-            request_id: source_ref.parse().map_err(boundary)?,
-            instrument_id: self.instrument.clone(),
-            side: execution.side(),
-            order_type: OnlyOrderType::Limit,
-            quantity: Some(quantity),
-            quote_budget: None,
-            base_quantity_precision: None,
-            time_in_force: intent.time_in_force(),
-            account_id: Some(self.account.clone()),
-            offset: if execution.reduces_exposure() {
-                OnlyOffset::Close
-            } else {
-                OnlyOffset::Open
-            },
-            price: Some(price),
-            stop_price: None,
-            expire_time: None,
-            tags: Vec::new(),
-            metadata: BTreeMap::from([("reason_code".into(), intent.reason_code().into())]),
-            execution_intent: Some(execution.clone()),
-        })
-        .map_err(boundary)?
-        .to_record();
-        let preview = self
-            .session
-            .fee_order_preview(&self.cluster, &request, now)?;
-        let order = &preview["order_id"]["value"];
-        let input = self.input(
-            now,
-            "ADMIT",
-            &source_ref,
-            json!({"schema_version":3,"order":order,"request":request,"policy_fingerprint":self.rules.policy()}),
-        )?;
-        let command = BrokerCommand::decode(&json!({
-            "schema_version":1,"scope":self.scope.record(),"operation":"SUBMIT",
-            "command_id":format!("SUBMIT-{}",fingerprint(input.record())),
-            "order":order,"client":preview["client_order_id"]["value"],"request":request,
-        }))
-        .map_err(boundary)?;
-        let applied = match self.session.apply(&input) {
-            Ok(applied) => applied,
-            Err(e)
-                if e.is_admission_rejection() || e.0 == "MEMORY_VENUE_RECONCILIATION_REQUIRED" =>
-            {
-                return Ok(rejected(&e.0));
-            }
-            Err(e) => return Err(e),
-        };
-        Ok(Admission {
-            facts: vec![applied.record()],
-            command: Some(command),
-        })
+        self.admit_limit(
+            at,
+            execution.clone(),
+            quantity,
+            price,
+            LimitOrigin::Strategy(intent),
+        )
     }
 
     fn apply_venue(&mut self, _: &Fact) -> Result<()> {
@@ -583,6 +624,72 @@ impl FiniteRuntimeReader for PerpetualSessionOwner {
 impl FiniteEconomicOwner for PerpetualSessionOwner {
     fn configuration(&self) -> &RunConfiguration {
         self.session.configuration()
+    }
+
+    fn reduction_command(&mut self, at: &OnlyTimestamp) -> Result<Option<BrokerCommand>> {
+        let Some(reduction) = self.session.pending_reduction()? else {
+            return Ok(None);
+        };
+        if self.funding_pending {
+            return Err(error("MEMORY_PERPETUAL_FUNDING_UNRESOLVED"));
+        }
+        // 逐笔撤销原订单。只在下一轮已应用其终态之后，才重新检查触发条件与净仓。
+        let book = self.session.current_exposure_book()?;
+        if let Some(order) = book["active_order_ids"]
+            .as_array()
+            .ok_or_else(|| error("TRADING_PORTFOLIO_OPEN_ORDER"))?
+            .first()
+        {
+            let request = OnlyCancelOrderRequest::new(OnlyCancelOrderRequestInput {
+                request_id: format!("SYSTEM-CANCEL-{}", self.session.sequence() + 1)
+                    .parse()
+                    .map_err(boundary)?,
+                order_id: order
+                    .as_str()
+                    .ok_or_else(|| error("TRADING_PORTFOLIO_OPEN_ORDER"))?
+                    .parse()
+                    .map_err(boundary)?,
+                reason: "FORCED_REDUCTION".into(),
+                metadata: BTreeMap::new(),
+            })
+            .map_err(boundary)?;
+            return self.cancel_command(&request, at).map(Some);
+        }
+        let (side, position) = match reduction.side.as_str() {
+            "LONG" => (OnlyOrderSide::Sell, OnlyPositionSide::Long),
+            "SHORT" => (OnlyOrderSide::Buy, OnlyPositionSide::Short),
+            _ => return Err(error("MEMORY_PERPETUAL_REDUCTION_SIDE")),
+        };
+        let execution = OnlyExecutionIntent::new(
+            side,
+            position,
+            OnlyPositionEffect::Close,
+            OnlyCloseScope::Any,
+            OnlyExposureConstraint::ReduceOnly,
+            OnlyPositionMode::Netting,
+        )
+        .map_err(boundary)?;
+        let quantity = OnlyQuantity::new(
+            reduction.quantity.parse().map_err(boundary)?,
+            self.quantity_precision,
+        )
+        .map_err(boundary)?;
+        let price = OnlyPrice::new(
+            reduction.price.parse().map_err(boundary)?,
+            reduction.price_precision,
+        )
+        .map_err(boundary)?;
+        let admitted = self.admit_limit(
+            at,
+            execution,
+            quantity,
+            price,
+            LimitOrigin::Reduction(reduction.metadata),
+        )?;
+        let command = admitted
+            .command
+            .ok_or_else(|| error("MEMORY_PERPETUAL_REDUCTION_REJECTED"))?;
+        Ok(Some(command))
     }
 
     fn finite_application_inputs(&self) -> Option<(&str, &[std::sync::Arc<crate::AppliedEvent>])> {

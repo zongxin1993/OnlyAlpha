@@ -4,6 +4,8 @@ mod components;
 mod model;
 mod perpetual;
 mod perpetual_fees;
+mod reduction;
+pub use reduction::ForcedReduction;
 mod planning;
 mod spot;
 mod working;

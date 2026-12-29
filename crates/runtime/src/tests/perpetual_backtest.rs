@@ -40,6 +40,8 @@ const BOUNDARY: u64 = 1_788_249_600_000_000_000;
 const MINUTE: u64 = 60_000_000_000;
 const MICROSECOND: u64 = 1_000;
 
+#[path = "forced_reductions.rs"]
+mod forced_reductions;
 #[path = "usdm_public_backtest.rs"]
 mod usdm_public_backtest;
 
@@ -228,6 +230,7 @@ struct BacktestFixture {
 struct FixtureEconomics<'a> {
     multiplier: &'a str,
     opening_fee: &'a str,
+    forced_reductions: Option<Value>,
     expected_positions: &'a [(u64, &'a str)],
     margin_segments: Option<Value>,
     funding_offset_seconds: u64,
@@ -241,6 +244,7 @@ impl Default for FixtureEconomics<'_> {
         Self {
             multiplier: "0.5",
             opening_fee: "0.05",
+            forced_reductions: None,
             expected_positions: &[],
             margin_segments: None,
             funding_offset_seconds: 0,
@@ -461,6 +465,9 @@ impl BacktestFixture {
             });
         }
         terms["source_rows"] = rows;
+        if let Some(model) = economics.forced_reductions {
+            terms["forced_reductions"] = model;
+        }
         terms["execution_source_binding"] = json!(onlyalpha_broker::digest(venue.source_binding()));
         let configuration = RunConfiguration::from_record(config).unwrap();
         let input_pin =

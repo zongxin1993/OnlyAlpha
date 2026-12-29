@@ -128,15 +128,42 @@ impl State {
         ready: bool,
     ) -> Result<DispatchResult, Error> {
         let result = self.queue(cfg, c, ready)?;
-        if cfg.next_open.is_some() && result == DispatchResult::Received {
-            self.advance(cfg, self.now)?;
-        }
         if result == DispatchResult::Rejected {
             self.commands.insert(c.id().into(), c.clone());
             self.rejected.insert(c.id().into());
         }
         Ok(result)
     }
+
+    // Runtime 与 Execution 校验 MARK 正文、准入序号和触发原因。场所另核对命令
+    // 形状与自己已成交的净仓，不能用普通策略的 reason_code 触发即时成交。
+    fn valid_reduction(&self, request: &Value, suffix: &str) -> bool {
+        let metadata = &request["metadata"];
+        let nonempty = |key: &str| metadata[key].as_str().is_some_and(|s| !s.trim().is_empty());
+        let liquidation = match metadata["onlyalpha_reduction"].as_str() {
+            Some("LIQUIDATION") => true,
+            Some("ADL") if nonempty("adl_event_id") => false,
+            _ => return false,
+        };
+        suffix
+            .parse::<u64>()
+            .is_ok_and(|n| n != 0 && n.to_string() == suffix)
+            && metadata
+                .as_object()
+                .is_some_and(|fields| fields.len() == if liquidation { 3 } else { 4 })
+            && nonempty("mark_fact_id")
+            && request["order_type"] == "LIMIT"
+            && request["time_in_force"] == "GTC"
+            && request["offset"] == "CLOSE"
+            && request["execution_intent"]["position_effect"] == "CLOSE"
+            && request["execution_intent"]["exposure_constraint"] == "REDUCE_ONLY"
+            && !self.orders.iter().any(|order| {
+                (order.open() || order.status == "SUBMITTED")
+                    && order.submit.record()["request"]["instrument_id"] == request["instrument_id"]
+            })
+            && self.projection.matches_reduction(request, liquidation)
+    }
+
     fn queue(
         &mut self,
         cfg: &Config,
@@ -157,6 +184,17 @@ impl State {
             }
         }
         if !ready_at_dispatch {
+            return Ok(DispatchResult::Rejected);
+        }
+        let marked = request["metadata"].get("onlyalpha_reduction").is_some();
+        let system = request["request_id"]["value"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("SYSTEM-REDUCE-"));
+        if (marked || system.is_some())
+            && (!cfg.controlled_cross
+                || c.operation() != Operation::Submit
+                || !system.is_some_and(|suffix| self.valid_reduction(request, suffix)))
+        {
             return Ok(DispatchResult::Rejected);
         }
         let delay = match c.operation() {
@@ -225,6 +263,11 @@ impl State {
             .ok_or_else(|| err("VIRTUAL_TIME_OVERFLOW"))?;
         self.commands.insert(c.id().into(), c.clone());
         self.due.insert((at, self.commands.len() as u64), c.clone());
+        if cfg.next_open.is_some()
+            || (cfg.controlled_cross && (marked || c.operation() == Operation::Cancel))
+        {
+            self.advance(cfg, self.now)?;
+        }
         Ok(DispatchResult::Received)
     }
     fn emit(
@@ -309,19 +352,19 @@ impl State {
         let Some(reference) = reference else {
             return self.terminal(i, c, "REJECTED", json!("MARKET_REFERENCE_MISSING"));
         };
-        let opening_fill = cfg
-            .next_open
-            .as_ref()
-            .map(|model| -> Result<_, Error> {
-                let open = &self
-                    .opening
-                    .as_ref()
-                    .ok_or_else(|| err("VIRTUAL_OPEN_MISSING"))?
-                    .price;
-                Ok((open.to_record(), model.price(open, &req["side"])?))
-            })
-            .transpose()?;
-        let price = match &opening_fill {
+        let immediate_fill = if let Some(model) = &cfg.next_open {
+            let open = &self
+                .opening
+                .as_ref()
+                .ok_or_else(|| err("VIRTUAL_OPEN_MISSING"))?
+                .price;
+            Some((open.to_record(), model.price(open, &req["side"])?))
+        } else if cfg.controlled_cross && req["metadata"].get("onlyalpha_reduction").is_some() {
+            Some((reference.clone(), reference.clone()))
+        } else {
+            None
+        };
+        let price = match &immediate_fill {
             Some((_, execution)) => number(&execution["value"])?,
             None => number(&reference["value"])?,
         };
@@ -357,11 +400,19 @@ impl State {
         o.plan = Some(plan);
         o.status = "ACCEPTED";
         self.emit(c, "ACCEPTED", json!({"order":c.order(),"venue":venue}), 0)?;
-        if let Some((reference, price)) = opening_fill {
+        if let Some((reference, price)) = immediate_fill {
             self.fill_at(i, cfg, &qty, &reference, price)?;
         } else if control["action"] == "ACCEPT_THEN_EXPIRE" {
             self.terminal(i, c, "EXPIRED", control)?;
         }
+        Ok(())
+    }
+    pub fn advance_reference(&mut self, cfg: &Config, input: &Value) -> Result<(), Error> {
+        let at = input[1].as_i64().ok_or_else(|| err("VIRTUAL_REFERENCE"))?;
+        if !cfg.controlled_cross || at <= self.now || *input != json!(["REFERENCE", at]) {
+            return Err(err("VIRTUAL_REFERENCE"));
+        }
+        self.now = at;
         Ok(())
     }
     pub fn advance(&mut self, cfg: &Config, now: i64) -> Result<(), Error> {
@@ -581,8 +632,10 @@ impl State {
         let spent = number(&price["value"])? * q;
         let left = o.remaining(req)? - if quote_order { &spent } else { q };
         let remaining_hold = self.projection.remaining_hold(req, &o.reference, &left);
+        let n = self.trade_count + 1;
+        let trade = format!("virtual-trade-{n:08}");
         self.projection
-            .fill(req, q, &price, &(&o.held - &remaining_hold))?;
+            .fill(req, q, &price, &(&o.held - &remaining_hold), &trade)?;
         o.filled += q;
         o.filled_quote += spent;
         o.held = remaining_hold;
@@ -594,12 +647,11 @@ impl State {
         let plan = o.plan.as_mut().expect("open order");
         plan.cursor += 1;
         plan.version += 1;
-        self.trade_count += 1;
+        self.trade_count = n;
         let id = |value: String| json!({"schema_version":1,"value":value});
         let time = json!({"schema_version":1,"unix_nanos":self.now});
-        let n = self.trade_count;
         let fill = json!({"schema_version":1,"order_id":id(c.order().into()),"venue_order_id":id(o.venue.clone()),
-            "trade_id":id(format!("virtual-trade-{n:08}")),"venue_trade_id":id(format!("virtual-venue-trade-{n:08}")),
+            "trade_id":id(trade),"venue_trade_id":id(format!("virtual-venue-trade-{n:08}")),
             "quantity":quantity,"price":price,"reference_price":reference,"ts_event":time,"ts_init":time,"liquidity_side":"TAKER",
             "external_event_id":format!("virtual-fill-{n:08}"),"external_sequence":self.facts.len()+1,"metadata":{}});
         let expired = quote_order && o.status != "FILLED" && plan.cursor == plan.steps.len();

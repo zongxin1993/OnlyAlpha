@@ -92,6 +92,11 @@ pub trait EconomicOwner {
 pub trait FiniteEconomicOwner: EconomicOwner + onlyalpha_broker::FiniteRuntimeReader {
     fn configuration(&self) -> &crate::RunConfiguration;
 
+    /// 在已交付的经济前缀上重算系统减仓，至多准入一条撤单或平仓命令。
+    fn reduction_command(&mut self, _: &OnlyTimestamp) -> Result<Option<BrokerCommand>> {
+        Err(error("TRADING_REDUCTION_UNSUPPORTED"))
+    }
+
     /// Apply this original cash-spot market occurrence after its visible Broker prefix.
     fn apply_frozen_spot_market(
         &mut self,
@@ -263,6 +268,10 @@ pub trait VirtualVenue<O>: VenueFacts<O> {
     /// Apply reference effects that require the current venue-observation drain.
     fn settle_reference(&mut self, _: &mut O) -> Result<()> {
         Ok(())
+    }
+    /// 仅当新派发的系统命令已有原场所回报可供事件循环消费时返回 true。
+    fn dispatch_reduction(&mut self, _: &mut O) -> Result<bool> {
+        Ok(false)
     }
     fn pending_venue(&mut self) -> Result<Option<Fact>>;
     /// 有限场所按冻结的结束时点释放延迟回报；实时场所维持最后记录的时钟。
@@ -509,8 +518,9 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> VirtualExecution<O, V> {
     pub(super) fn advance_reference(&mut self, before: Option<&MarketBar>) -> Result<bool> {
         self.venue.advance_reference(&mut self.owner, before)
     }
-    pub(super) fn settle_reference(&mut self) -> Result<()> {
-        self.venue.settle_reference(&mut self.owner)
+    pub(super) fn settle_reference(&mut self) -> Result<bool> {
+        self.venue.settle_reference(&mut self.owner)?;
+        self.venue.dispatch_reduction(&mut self.owner)
     }
     pub fn pending_venue(&mut self) -> Result<Option<Fact>> {
         self.venue.pending_venue()

@@ -50,6 +50,9 @@ impl Manager {
             {
                 fingerprint(&t["source_cut_sha256"])?;
                 fingerprint(&t["market_binding"])?;
+                if let Some(pin) = t.get("forced_reductions_sha256") {
+                    fingerprint(pin)?;
+                }
             }
         }
         let r = row(
@@ -326,7 +329,7 @@ impl Manager {
         let op = text(&r["op"])?;
         if op == "TRADE"
             && self.config.get("funding_rules").is_some()
-            && (r["payload"]["schema_version"] != 3
+            && (!matches!(r["payload"]["schema_version"].as_u64(), Some(3 | 5))
                 || r["payload"]["trade_evidence"] != self.trade_input_digest(command)?)
         {
             return Err(err("POSITION_TRADE_EVIDENCE_CONFLICT"));
@@ -436,7 +439,7 @@ impl Manager {
                     "settlement_reference",
                 ]);
             }
-            3 if self.config.get("funding_rules").is_some() => fields.extend([
+            3 | 5 if self.config.get("funding_rules").is_some() => fields.extend([
                 "economic_time",
                 "trade_evidence",
                 "broker_record_digest",
@@ -444,12 +447,16 @@ impl Manager {
             ]),
             _ => return Err(err("POSITION_TRADE_SCHEMA")),
         }
+        if version == 5 {
+            fields.extend(["price_precision", "mark_fact_id"]);
+        }
         let r = row_version(v, &fields, version)?;
-        if version == 3 {
+        let perpetual = matches!(version, 3 | 5);
+        if perpetual {
             fingerprint(&r["broker_record_digest"])?;
             nonnegative(&r["rebates"])?;
         }
-        if version == 3 && time(&r["economic_time"])? > *at {
+        if perpetual && time(&r["economic_time"])? > *at {
             return Err(err("POSITION_ECONOMIC_TIME"));
         }
         let i = id(&r["instrument"])?;
@@ -462,7 +469,7 @@ impl Manager {
         let order = id(&r["order"])?;
         let trade = id(&r["trade"])?;
         let short = r["position_side"] == "SHORT";
-        if (r["position_side"] != "LONG" && !(version == 3 && short))
+        if (r["position_side"] != "LONG" && !(perpetual && short))
             || r["position_mode"] != "NETTING"
         {
             return Err(err("POSITION_UNSUPPORTED_MODE"));
@@ -471,7 +478,19 @@ impl Manager {
         if !matches!(side, "BUY" | "SELL") {
             return Err(err("POSITION_SIDE"));
         }
-        let price = if matches!(version, 2 | 4) {
+        if version == 5 {
+            id(&r["mark_fact_id"])?;
+            if self.config["funding_rules"]
+                .get("forced_reductions_sha256")
+                .is_none()
+                || (side == "BUY") != short
+                || r["terminal_fill"] != true
+                || time(&r["economic_time"])? != *at
+            {
+                return Err(err("POSITION_MARK_CLOSE_REQUIRED"));
+            }
+        }
+        let price = if matches!(version, 2 | 4 | 5) {
             let price = positive(&r["price"])?;
             let precision = u8::try_from(uint(&r["price_precision"])?)
                 .map_err(|_| err("POSITION_PRECISION"))?;

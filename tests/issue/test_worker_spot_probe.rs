@@ -30,6 +30,16 @@ fn spot_probe_rejects_altered_economics() {
     assert_eq!(cash["funding"], "NOT_APPLICABLE");
     assert_eq!(cash["final_cash"], "1000.02000000");
     assert_eq!(linear["profile"], "BTC_USDM_MINUTE_BACKTEST_V1");
+    assert_eq!(
+        linear["contract"],
+        "ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V2"
+    );
+    assert_eq!(
+        linear["liquidation"],
+        onlyalpha_json::json!({"model":"ONLYALPHA_CROSS_MARK_V1","initial_cash":"15.00000000",
+            "mark":"53700.00000001","fill_sequence":4,"fees":"0.11475000","final_cash":"0.18525000"})
+    );
+    assert!(cash.get("liquidation").is_none());
     // 两次限价各成交 0.002，价差 10。永续各扣 0.05% 和一次持仓资金费。
     assert_eq!(linear["fees"], "0.12211000");
     assert_eq!(linear["funding"], "-0.01090040");

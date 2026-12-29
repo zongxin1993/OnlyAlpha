@@ -61,6 +61,7 @@ impl NextOpenMatching {
 pub(crate) struct Config {
     pub next_open: Option<NextOpenMatching>,
     pub linear_perpetual: bool,
+    pub controlled_cross: bool,
     pub cash_spot: bool,
     pub fill: Value,
     pub offset: Option<BigDecimal>,
@@ -89,10 +90,11 @@ impl Config {
         let slip = v.get("slippage").unwrap_or(&empty);
         let simulation = v.get("simulation").unwrap_or(&empty);
         let matching_type = keyword(matching, "type", "NEXT_BAR")?;
-        let linear_perpetual = matching_type == "NEXT_BAR_LINEAR_PERPETUAL";
+        let controlled_cross = matching_type == "NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1";
+        let linear_perpetual = controlled_cross || matching_type == "NEXT_BAR_LINEAR_PERPETUAL";
         let cash_spot = matching_type == "NEXT_BAR_CASH_SPOT";
         let next_open = match matching_type.as_str() {
-            "NEXT_BAR" | "NEXT_BAR_LINEAR_PERPETUAL" | "NEXT_BAR_CASH_SPOT" => {
+            _ if linear_perpetual || cash_spot || matching_type == "NEXT_BAR" => {
                 fields(matching, &["type", "maximum_fill_quantity", "partial_fill"])?;
                 None
             }
@@ -207,17 +209,22 @@ impl Config {
         let mut record = json!({"fill":fill,"price_offset":offset.as_ref().map(|n| n.normalized().to_plain_string()),
             "latency":{"submit_ns":submit,"acceptance_ns":acceptance,"fill_ns":fill_ns,"cancel_ns":cancel_ns,"query_ns":query_ns},
             "controls":controls.values().collect::<Vec<_>>()});
-        if let Some(model) = &next_open {
-            if fill["mode"] != "WHOLE"
+        if (next_open.is_some() || controlled_cross)
+            && (fill["mode"] != "WHOLE"
                 || offset.is_some()
                 || submit_ns != 0
                 || fill_ns != 0
                 || cancel_ns != 0
                 || query_ns != 0
-                || !controls.is_empty()
-            {
-                return Err(err("VIRTUAL_OPEN_CONFIGURATION"));
-            }
+                || !controls.is_empty())
+        {
+            return Err(err(if controlled_cross {
+                "VIRTUAL_CROSS_CONFIGURATION"
+            } else {
+                "VIRTUAL_OPEN_CONFIGURATION"
+            }));
+        }
+        if let Some(model) = &next_open {
             record["matching"] = json!({"type":"NEXT_OPEN_LONG_ONLY_V1", "buy_multiplier":model.buy.to_string(), "sell_multiplier":model.sell.to_string()});
         }
         if linear_perpetual || cash_spot {
@@ -226,6 +233,7 @@ impl Config {
         Ok(Self {
             next_open,
             linear_perpetual,
+            controlled_cross,
             cash_spot,
             fill,
             offset,

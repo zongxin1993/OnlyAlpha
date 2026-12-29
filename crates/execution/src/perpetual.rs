@@ -168,6 +168,9 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
     if t.get("funding_replay").is_some() {
         required.push("funding_replay");
     }
+    if t.get("forced_reductions").is_some() {
+        required.push("forced_reductions");
+    }
     row(t, &required)?;
     let cluster = id(&t["cluster"])?;
     if t["account"] != cfg["account"]
@@ -231,6 +234,7 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
             }
         }
     }
+    crate::reduction::validate_model(cfg, &market.ordinary_marks)?;
     let rules = &market.rules;
     if rules.binding() != text(&t["market_binding"])?
         || rules.policy() != text(&t["policy_fingerprint"])?
@@ -582,6 +586,8 @@ pub(crate) fn validate_metadata(
             }
         } else if timing.is_some() {
             return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
+        } else if cfg["perpetual"].get("forced_reductions").is_some() {
+            validate_funding_visibility(&mark_fact, &f, uint(&row["applied_at"])?, None)?;
         }
         let boundary = funding_slot_key(cut, raw)?;
         if id != f.fact_id()
@@ -1093,7 +1099,10 @@ impl Components {
             "ADMIT" => self.perpetual_admit(input),
             "ACCEPT" | "FILL" | "TERMINAL" => self.perpetual_broker(input),
             "SUBMISSION" => self.submission(input),
-            "CANCEL" => self.cancel(input),
+            "CANCEL" => {
+                self.verify_reduction_cancel(input)?;
+                self.cancel(input)
+            }
             _ => Err(err("EXECUTION_PERPETUAL_OPERATION")),
         }
     }
@@ -1125,7 +1134,11 @@ impl Components {
         let price = onlyalpha_domain::value::OnlyPrice::from_record(&r["price"])?;
         let quantity = onlyalpha_domain::value::OnlyQuantity::from_record(&r["quantity"])?;
         let at = OnlyTimestamp::from_unix_nanos(uint(&input["time"])?.into()).to_datetime()?;
-        if !rules.validates_at(&price, &quantity, at)? {
+        // 受控减仓按原 MARK 精度结算，不能把普通委托的 tick 和最小名义额
+        // 套到残仓。系统单须再按当前账户、持仓和冻结事件逐项复算。
+        if !crate::reduction::uses_mark_price(&self.config, r)
+            && !rules.validates_at(&price, &quantity, at)?
+        {
             return Err(err("EXECUTION_MARKET_LIMIT_RULES"));
         }
         Ok(())
@@ -1145,6 +1158,7 @@ impl Components {
             }
         }
         self.validate_perpetual_admission_request(input)?;
+        self.verify_reduction_admission(input)?;
         let p = &input["payload"];
         let r = &p["request"];
         let intent = &r["execution_intent"];
@@ -1290,6 +1304,7 @@ impl Components {
         let fact = self.validate_perpetual_broker_input(input)?;
         let relation = self.relation(input)?;
         let opening = relation["request"]["execution_intent"]["position_effect"] == "OPEN";
+        self.verify_reduction_receipt(input, &relation["request"])?;
         let p = &input["payload"];
         let b = &p["broker"]["record"];
         let order = id(&p["order"])?;
@@ -1462,6 +1477,9 @@ impl Components {
         let exposure = self.position.current_exposure();
         let accounts = exposure["accounts"].as_array().expect("position accounts");
         if !advances || !self.mark_can_value_positions(raw, at, accounts)? {
+            if advances && self.config["perpetual"].get("forced_reductions").is_some() {
+                return Err(err("EXECUTION_REDUCTION_MARK_UNAVAILABLE"));
+            }
             self.record_perpetual_mark(raw, advances)?;
             self.perp_mut()["last_disposition"] = json!("APPLIED");
             return Ok(());
@@ -1607,6 +1625,10 @@ impl Components {
         let mut row = json!({"fact":raw,"mark_fact_id":mark_id,"cashflow":flow});
         if let Some(mark) = p.get("mark_fact") {
             row["mark_fact"] = mark.clone();
+        }
+        if p.get("mark_fact").is_some()
+            || self.config["perpetual"].get("forced_reductions").is_some()
+        {
             row["applied_at"] = input["time"].clone();
         }
         self.perp_mut()["funding"][f.fact_id()] = row;

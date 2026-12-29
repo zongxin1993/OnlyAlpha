@@ -92,6 +92,50 @@ fn limit_open(id: &str, side: &str, bar: &OnlyBar, quantity: &str) -> BrokerComm
 }
 
 #[test]
+fn controlled_cross_requires_backtest_zero_latency_and_whole_matching() {
+    let config = json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"}});
+    let simulated = venue(&config);
+    assert_eq!(
+        simulated.source_binding()["configuration"]["matching"],
+        config["matching"]
+    );
+    assert!(VirtualBroker::new(scope("SIM"), &"b".repeat(64), cash(), &config).is_err());
+    for forbidden in [
+        json!({"latency":{"submit_ns":1}}),
+        json!({"latency":{"acceptance_ns":1}}),
+        json!({"latency":{"fill_ns":1}}),
+        json!({"latency":{"cancel_ns":1}}),
+        json!({"latency":{"query_ns":1}}),
+        json!({"maximum_fill_quantity":"1"}),
+        json!({"slippage":{"type":"FIXED","price_offset":"0.01"}}),
+        json!({"simulation":{"submissions":[{"submission_index":1,"action":"ACCEPT_THEN_EXPIRE"}]}}),
+    ] {
+        let mut invalid = forbidden;
+        invalid["matching"] = config["matching"].clone();
+        assert_eq!(
+            Config::parse(&invalid).err(),
+            Some(err("VIRTUAL_CROSS_CONFIGURATION"))
+        );
+    }
+}
+
+#[test]
+fn reference_only_advances_visible_time_with_a_pending_order() {
+    let mut simulated = venue(&json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"}}));
+    let command = limit_open("open", "LONG", &bar(30, "10.00"), "200");
+    simulated.dispatch(&command).unwrap();
+    simulated
+        .apply_bound_input(&json!(["REFERENCE", 17]))
+        .unwrap();
+    assert_eq!(simulated.now(), 17);
+    assert!(simulated.state.facts.is_empty());
+    assert_eq!(simulated.state.orders[0].status, "SUBMITTED");
+    simulated.advance(18).unwrap();
+    assert_eq!(simulated.state.orders[0].status, "ACCEPTED");
+    assert_eq!(simulated.state.facts[0].record()["ts_event"], 18);
+}
+
+#[test]
 fn linear_perpetual_open_matches_when_cash_is_below_contract_notional() {
     let cfg = json!({"matching": {"type": "NEXT_BAR_LINEAR_PERPETUAL"}});
     let regular = json!({});

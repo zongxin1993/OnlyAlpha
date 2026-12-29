@@ -73,7 +73,7 @@ pub(super) async fn publish(fixture: &ResearchFixture) -> Value {
         ),
         "USDM" => (
             "official_minute_usdm_day_long",
-            "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
+            "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V2",
         ),
         _ => panic!("未知交易市场"),
     };

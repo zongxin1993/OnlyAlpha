@@ -40,6 +40,15 @@ impl Record {
         Self::validate(v)?;
         Ok(Self(v.clone()))
     }
+    pub(crate) fn verify_hash(v: &Value) -> Result<(), Error> {
+        Self::validate(v)?;
+        let body = onlyalpha_json::compact_without_root_member(v, "hash")
+            .map_err(|_| err("BROKER_JOURNAL_CHAIN"))?;
+        if v["hash"] != sha(&body) {
+            return Err(err("BROKER_JOURNAL_CHAIN"));
+        }
+        Ok(())
+    }
     fn validate(v: &Value) -> Result<(), Error> {
         row(
             v,
@@ -71,13 +80,10 @@ fn apply_record(
     previous: &str,
     value: &Value,
 ) -> Result<(), Error> {
-    Record::validate(value)?;
-    let body = onlyalpha_json::compact_without_root_member(value, "hash")
-        .map_err(|_| err("BROKER_JOURNAL_CHAIN"))?;
+    Record::verify_hash(value)?;
     if value["sequence"] != sequence
         || value["scope"] != scope.record()
         || value["previous"] != previous
-        || value["hash"] != sha(&body)
     {
         return Err(err("BROKER_JOURNAL_CHAIN"));
     }

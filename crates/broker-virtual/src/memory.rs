@@ -43,6 +43,7 @@ struct Source {
 #[derive(Debug)]
 pub enum SourceAction {
     Clock(Value),
+    Reference(Value),
     Drain(Value),
     Open {
         sequence: u64,
@@ -88,6 +89,7 @@ impl SourceTrace {
     pub fn record(&self) -> Value {
         let action = match &self.action {
             SourceAction::Clock(at) => json!({"kind":"CLOCK","at":at}),
+            SourceAction::Reference(at) => json!({"kind":"REFERENCE","at":at}),
             SourceAction::Drain(at) => json!({"kind":"DRAIN","at":at}),
             SourceAction::Open {
                 sequence,
@@ -159,6 +161,7 @@ impl Source {
         );
         let action = match input[0].as_str() {
             Some("CLOCK") => SourceAction::Clock(input[1].clone()),
+            Some("REFERENCE") => SourceAction::Reference(input[1].clone()),
             Some("DRAIN") => SourceAction::Drain(input[1].clone()),
             Some("OPEN") => {
                 let (sequence, at, instrument, price) = crate::decode_open(&input)?;
@@ -272,7 +275,6 @@ impl TradingPort for Source {
         )?;
         let ready = self.venue.connection == Connection::Ready;
         let kind = if ready { "COMMAND" } else { "NOT_READY" };
-        let witness = digest(&json!([record["hash"], admission]));
         let input = json!([kind, command.record()]);
         self.apply(
             input,
@@ -283,7 +285,11 @@ impl TradingPort for Source {
                 } else {
                     "RECEIVED"
                 };
-                Some(digest(&json!([witness, outcome])))
+                Some(source::source_dispatch_digest(
+                    &record["hash"],
+                    admission,
+                    outcome,
+                ))
             },
         )?;
         let outcome = if self.venue.state.rejected.contains(command.id()) {
@@ -435,6 +441,11 @@ impl MemoryVirtualActor {
     }
     pub fn advance(&mut self, at: i64) -> Result<(), Error> {
         self.source.step(json!(["CLOCK", at]), None)
+    }
+    /// 独立参考价或资金费触发 CROSS 减仓时，仅前移场所可见时间。
+    /// 不接收挂单、不撮合，也不推进资金费经济水位。
+    pub fn advance_reference(&mut self, at: i64) -> Result<(), Error> {
+        self.source.step(json!(["REFERENCE", at]), None)
     }
     /// Release due observations without proving a historical market cutoff.
     pub fn drain(&mut self, at: i64) -> Result<(), Error> {

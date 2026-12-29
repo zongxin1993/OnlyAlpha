@@ -1095,7 +1095,7 @@ def describe_native(build, artifacts, slot):
                 {"kind": "RESEARCH", "contract": "onlyalpha.research.time-series-execution/1"},
                 {"kind": "BACKTEST", "contract": "onlyalpha.backtest.spot-next-open-execution/2"},
                 {"kind": "BACKTEST", "contract": "onlyalpha.backtest.minute-spot-execution/1"},
-                {"kind": "BACKTEST", "contract": "onlyalpha.backtest.minute-usdm-execution/1"}]):
+                {"kind": "BACKTEST", "contract": "onlyalpha.backtest.minute-usdm-execution/2"}]):
         raise ValueError("实际加载的四个执行探针与当前交易契约不符")
     return descriptor
 

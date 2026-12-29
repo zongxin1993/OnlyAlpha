@@ -507,9 +507,16 @@ fn verify_finite_result(
     let config_digest = hash(configuration);
     let input_digest = digest(&onlyalpha_json::compact_array(&inputs));
     let mut source = json!({"schema_version":1,"kind":"UNPUBLISHED_MEMORY_EXECUTION","configuration":config_digest,"inputs":input_digest,"rows":facts.len()});
-    let requires_original = explicit_timing || result["source"].get("broker_source_head").is_some();
+    let controlled = configuration["perpetual"]
+        .get("forced_reductions")
+        .is_some();
+    let requires_original =
+        controlled || explicit_timing || result["source"].get("broker_source_head").is_some();
     if requires_original || original.is_some() {
         let trace = original.ok_or_else(|| err("RESULT_FINITE_FUNDING_SOURCE_REQUIRED"))?;
+        if controlled != trace.uses_cross_reductions() {
+            return Err(err("RESULT_FINITE_REDUCTION_MODEL"));
+        }
         let expected_head = trace.head();
         if result["source"]["broker_source_head"] != expected_head {
             return Err(err("RESULT_FINITE_FUNDING_TRACE_HEAD"));
@@ -628,7 +635,10 @@ fn verify_finite_result(
                     .as_array()
                     .is_some_and(|rules| !rules.is_empty())
             });
-    if replay_admissions
+    if controlled {
+        let trace = original.ok_or_else(|| err("RESULT_FINITE_FUNDING_SOURCE_REQUIRED"))?;
+        genesis.replay_reductions(&inputs, trace.economic_market_window().start)?;
+    } else if replay_admissions
         && let Some(last_admit) = inputs.iter().rposition(|input| input["op"] == "ADMIT")
     {
         let mut prefix = genesis.transcript_genesis()?;
@@ -658,6 +668,7 @@ fn verify_original_application_order(
     if original.anchors().len() != facts.len() {
         return Err(invalid());
     }
+    let mut reference_commands = BTreeSet::new();
     for ((position, identity, digest), fact) in original.anchors().iter().zip(facts) {
         let input = &fact["input"];
         // The transcript's initial scan has already rehashed this exact input.
@@ -671,8 +682,11 @@ fn verify_original_application_order(
             "MARK" | "INDEX" => {
                 // With a tied Bar the reference was delivered immediately before the
                 // Bar advance. With only a tied CLOCK it followed the CLOCK advance.
-                if let Some(bar) = trace.bar_step_at(time) {
-                    if position.checked_add(1) != Some(bar) {
+                if let Some(step) = trace
+                    .bar_step_at(time)
+                    .or_else(|| trace.reference_step_at(time))
+                {
+                    if position.checked_add(1) != Some(step) {
                         return Err(invalid());
                     }
                 } else if trace
@@ -694,16 +708,28 @@ fn verify_original_application_order(
             op @ ("ADMIT" | "CANCEL") => {
                 let verb = if op == "ADMIT" { "SUBMIT" } else { "CANCEL" };
                 let command_id = format!("{verb}-{digest}");
+                if trace.reference_step_at(time) == Some(*position)
+                    && ((op == "ADMIT"
+                        && crate::reduction::system_request(&input["payload"]["request"]))
+                        || (op == "CANCEL" && input["payload"]["reason"] == "FORCED_REDUCTION"))
+                {
+                    reference_commands.insert(*position);
+                }
                 if position
                     .checked_add(1)
                     .is_none_or(|next| trace.command_step(&command_id) != Some(next))
-                    || (op == "ADMIT" && trace.bar_step_at(time).is_none_or(|bar| *position < bar))
+                    || (op == "ADMIT"
+                        && !crate::reduction::system_request(&input["payload"]["request"])
+                        && trace.bar_step_at(time).is_none_or(|bar| *position < bar))
                 {
                     return Err(invalid());
                 }
             }
             _ => {}
         }
+    }
+    if reference_commands.len() != trace.reference_step_count() {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -1597,7 +1623,7 @@ fn verify_orders_and_positions<'a>(
             .ok_or_else(|| err("RESULT_FINITE_POSITION_SCOPE"))?;
         let quantity_precision = if perpetual {
             checked_admission_request(request)?;
-            admission_quantity_precision(spec, request)?
+            admission_quantity_precision(configuration, spec, request)?
         } else {
             uint(&spec["quantity_precision"])? as u8
         };

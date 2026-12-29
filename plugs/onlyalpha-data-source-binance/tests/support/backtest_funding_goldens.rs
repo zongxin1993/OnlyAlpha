@@ -148,12 +148,14 @@ pub(super) fn bind_funding_window(
     terms: &mut Value,
     sample_ms: Range<i64>,
     terminal_ns: u64,
+    model: &str,
     rule_version: &str,
     purpose: &str,
 ) {
     let mut policy: Value =
         serde_json::from_str(terms["compiled_policy_json"].as_str().unwrap()).unwrap();
     let binding = digest(&json!([
+        model,
         rule_version,
         terms["policy_fingerprint"],
         sample_ms.start,
@@ -173,7 +175,7 @@ pub(super) fn bind_funding_window(
     }
     policy["binding_fingerprint"] = json!(binding);
     policy["rules_sha256"] = json!(binding);
-    policy["scenario"] = json!(rule_version);
+    policy["scenario"] = json!(model);
     policy["rules_authority"]["purpose"] = json!(purpose);
     policy["funding_schedule"]["provider_semantic_version"] = json!(rule_version);
     let body = policy.to_string();
@@ -354,6 +356,7 @@ fn replay<const EARLY: bool>(
             terms,
             scenario.start_ms..scenario.end_ms,
             scenario.terminal,
+            LATE_RULE,
             LATE_RULE,
             "CONTROLLED_MILLISECOND_SETTLEMENT",
         );

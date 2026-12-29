@@ -25,6 +25,7 @@ struct Position {
     side: String,
     quantity: D,
     held: D,
+    opening_trade: Option<String>,
     average: Option<Value>,
     precision: i64,
 }
@@ -70,6 +71,22 @@ impl Projection {
     }
     fn opening(r: &Value) -> bool {
         r["execution_intent"]["position_effect"] == "OPEN"
+    }
+    // 同方向加仓或部分减仓不改变本轮首笔成交。清仓重开后旧证明不得复用。
+    pub fn matches_reduction(&self, request: &Value, liquidation: bool) -> bool {
+        let Some(position) = self.positions.get(&Self::key(request)) else {
+            return false;
+        };
+        let Some(opening) = position.opening_trade.as_deref() else {
+            return false;
+        };
+        request["metadata"]["opening_trade"] == opening
+            && position.held.is_zero()
+            && number(&request["quantity"]["value"]).is_ok_and(|quantity| {
+                quantity > D::zero()
+                    && (quantity == position.quantity
+                        || (!liquidation && quantity < position.quantity))
+            })
     }
     pub fn reserve(&mut self, r: &Value, price: &D, q: &D) -> Option<D> {
         let key = Self::key(r);
@@ -120,7 +137,14 @@ impl Projection {
         }
         Ok(())
     }
-    pub fn fill(&mut self, r: &Value, q: &D, price: &Value, released: &D) -> Result<(), Error> {
+    pub fn fill(
+        &mut self,
+        r: &Value,
+        q: &D,
+        price: &Value,
+        released: &D,
+        trade: &str,
+    ) -> Result<(), Error> {
         let key = Self::key(r);
         let exact = number(&price["value"])?;
         let cost = self.rounded(&exact * q);
@@ -133,6 +157,7 @@ impl Projection {
                 side: key.1.clone(),
                 quantity: D::zero(),
                 held: D::zero(),
+                opening_trade: None,
                 average: None,
                 precision: quantity_precision,
             });
@@ -144,6 +169,9 @@ impl Projection {
             .transpose()?
             .unwrap_or_default();
         if Self::opening(r) {
+            if self.linear_perpetual && p.quantity.is_zero() {
+                p.opening_trade = Some(trade.to_owned());
+            }
             let total = &average * &p.quantity
                 + if key.1 == "LONG" && !self.linear_perpetual {
                     cost.clone()
@@ -166,6 +194,7 @@ impl Projection {
             p.quantity -= q;
             if p.quantity.is_zero() {
                 p.average = None;
+                p.opening_trade = None;
             }
             // The admitted execution session owns derivative cash and collateral.
             if !self.linear_perpetual {

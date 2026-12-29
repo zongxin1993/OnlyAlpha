@@ -680,6 +680,25 @@ pub(super) async fn assert_minute_release_boundaries(
     assert_eq!(spot["market"], "BINANCE_SPOT");
     assert_eq!(usdm["profile"], "BTC_USDM_MINUTE_BACKTEST_V1");
     assert_eq!(usdm["market"], "BINANCE_USDM");
+    assert_eq!(
+        usdm["execution_contract"],
+        "onlyalpha.backtest.minute-usdm-execution/2"
+    );
+    assert_eq!(
+        usdm["market_rule"]["rule_version"],
+        "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V2"
+    );
+    for part in ["model", "simulation"] {
+        assert_eq!(
+            usdm[part]["venue_config"]["matching"]["type"],
+            "NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"
+        );
+        assert_eq!(
+            usdm[part]["forced_reductions"],
+            json!({"schema_version":1,"model":"ONLYALPHA_CROSS_MARK_V1","adl_events":[]})
+        );
+        assert!(spot[part].get("forced_reductions").is_none());
+    }
     if slot == "A" {
         for release in [&spot, &usdm] {
             assert_eq!(release["schema_version"], 4);

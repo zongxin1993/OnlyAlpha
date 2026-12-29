@@ -75,6 +75,7 @@ impl WorkingStep {
 /// Current typed owners only. Unexpected errors poison this unpublished work;
 /// rebuilding a new finite job is distinct from durable recovery.
 pub struct WorkingState {
+    reduction_frame: Option<u64>,
     configuration_fingerprint: String,
     seal: Arc<()>,
     evidence_binding: Option<String>,
@@ -239,6 +240,7 @@ impl WorkingState {
         }
         let configuration_fingerprint = hash(owners.configuration());
         Ok(Self {
+            reduction_frame: None,
             configuration_fingerprint,
             seal: Arc::new(()),
             evidence_binding: None,
@@ -584,6 +586,16 @@ impl WorkingState {
         self.ready()?;
         self.healthy = false;
         let n = self.owners.validate_planning_input(input)?;
+        if self.owners.config["perpetual"]
+            .get("forced_reductions")
+            .is_some()
+        {
+            let now = uint(&input["time"])?;
+            self.owners
+                .check_reduction_frame(self.reduction_frame, now)?;
+            self.owners.verify_reduction_funding(input, None)?;
+            self.reduction_frame = Some(now);
+        }
         let next_sequence = self
             .owners
             .sequence
@@ -705,6 +717,11 @@ impl WorkingState {
             cash.capture(&mut data["execution"]);
         }
         Ok(data)
+    }
+    /// 在同一可见帧的原回报和资金费处理完毕后查询。只返回冻结模型的减仓要求。
+    pub fn pending_reduction(&self) -> Result<Option<crate::ForcedReduction>, Error> {
+        self.ready()?;
+        self.owners.pending_reduction()
     }
     pub fn account_snapshot(&self) -> Result<Value, Error> {
         self.ready()?;
@@ -928,6 +945,14 @@ impl WorkingState {
             broker_head,
         } = evidence;
         self.ready()?;
+        self.owners.verify_reductions_complete()?;
+        if self.owners.config["perpetual"]
+            .get("forced_reductions")
+            .is_some()
+            && broker_head.is_none()
+        {
+            return Err(err("RESULT_FINITE_FUNDING_SOURCE_REQUIRED"));
+        }
         fp(&binding["kernel_artifact"])?;
         fp(&binding["input_pin"])?;
         if binding["configuration"] != hash(&self.owners.config)

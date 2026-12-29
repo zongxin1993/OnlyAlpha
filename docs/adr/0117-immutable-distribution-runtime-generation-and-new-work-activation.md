@@ -170,9 +170,11 @@ Generation、Artifact2、Catalog、Tested Core、安装与构建记录、留存 
 | kind | contract | 市场与签发 profile | 模拟券商与配置 |
 | --- | --- | --- | --- |
 | BACKTEST | `onlyalpha.backtest.minute-spot-execution/1` | `BINANCE_SPOT` · `BTC_SPOT_MINUTE_BACKTEST_V1` | `NEXT_BAR_CASH_SPOT`，配置 4、账户检查点 5 |
-| BACKTEST | `onlyalpha.backtest.minute-usdm-execution/1` | `BINANCE_USDM` · `BTC_USDM_MINUTE_BACKTEST_V1` | `NEXT_BAR_LINEAR_PERPETUAL`，配置 3、账户检查点 5 |
+| BACKTEST | `onlyalpha.backtest.minute-usdm-execution/2` | `BINANCE_USDM` · `BTC_USDM_MINUTE_BACKTEST_V1` | `NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1`，配置 3、账户检查点 5 |
 
 以 `(kind, contract)` 为唯一键逐项授权。同一映像可提供多项 BACKTEST 能力，每项须由本映像独立探针证明实际装配、成交与资金核算，并拒绝篡改正文和错配绑定。现货下一开盘的探针、签发清单和市场插件的产品声明均不能授予分钟执行权。
+
+永续执行探针 `ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V2` 分别运行常规限价往返和受控强平，按该顺序对两份结果的摘要数组取摘要。缺少强平证据、沿用旧执行契约或混配探针时拒绝签发。受控样本仅验证程序能力，不作为 Binance 历史输入。现货分钟执行契约及探针保持原版本。
 
 每份分钟回测清单只签发一个 profile，绑定对应市场、能力、原 Generation、映像、探针、规则工件及模拟参数。准备、确认、认领和交接逐项核对[原作业绑定](../job-execution-contract.md#双市场分钟回测的冻结与交接)。缺少相应能力、重复声明、乱序或跨市场替换均拒绝。原工作仍按原契约和原授权执行与查证。
 

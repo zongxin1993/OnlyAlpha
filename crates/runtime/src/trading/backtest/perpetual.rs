@@ -250,10 +250,15 @@ impl OnlyAlphaRuntime {
         let [instrument] = panel.instrument_ids() else {
             return Err(err("PERPETUAL_INSTRUMENT"));
         };
+        let matching = if terms.get("forced_reductions").is_some() {
+            "NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"
+        } else {
+            "NEXT_BAR_LINEAR_PERPETUAL"
+        };
         if config["schema_version"] != 3
             || config["runtime_kind"] != "BACKTEST"
             || terms["instrument"] != instrument.to_string()
-            || request.venue_config["matching"]["type"] != "NEXT_BAR_LINEAR_PERPETUAL"
+            || request.venue_config["matching"]["type"] != matching
             || run["configuration"] != request.configuration.fingerprint()
             || run["strategy_revision"] != config["profiles"][cluster]["revision"]
             || run["strategy_definition"] != definition.fingerprint()

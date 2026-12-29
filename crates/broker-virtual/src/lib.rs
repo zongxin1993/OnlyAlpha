@@ -255,6 +255,7 @@ impl VirtualBroker {
                 &self.config,
                 input[1].as_i64().ok_or_else(|| err("VIRTUAL_CLOCK"))?,
             ),
+            Some("REFERENCE") => self.state.advance_reference(&self.config, input),
             Some("OPEN") => {
                 let (seq, at, instrument, price) = decode_open(input)?;
                 self.state.open(&self.config, seq, at, &instrument, &price)

@@ -105,6 +105,20 @@ Prepared retains one immutable complete canonical byte body with headers derived
 
 ## BACKTEST 线性永续净仓
 
+### 全仓受控减仓
+
+单标的 `NETTING/CROSS` 可将 `perpetual.forced_reductions` 与模拟场所的 `NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1` 成对冻结。该子记录的 `schema_version` 为 1，`model` 为 `ONLYALPHA_CROSS_MARK_V1`，`adl_events` 为指令数组。策略的普通限价委托仍按下一柱撮合。受控减仓只适用于 BACKTEST，不能启用真实账户操作。
+
+每条 ADL 指令以唯一 `id` 绑定一个普通 MARK 的 `mark_fact_id`、本轮净仓首笔成交的 `opening_trade`、方向 `position_side` 和正十进制张数 `quantity`。同一 MARK 最多一条指令。该 MARK 在原始来源切片中确定可见时刻和成交价。来源、账户、标的和策略由同一冻结配置限定。无指令时使用空数组。行情快照不提供历史排位。
+
+Runtime 先排空原场所回报并结算本帧应处理的资金费，再检查[维持要求和减仓条件](margin_model.md#全仓受控减仓)。先逐笔撤单，取得终态后重算，再用系统编号和原因发出仅减仓指令。系统单使用原始 MARK 的价格精度，允许平掉小于普通下单门槛的残仓，在同一时刻整笔成交。缺少可见证据、撤单未确认、同时命中强平和无先后顺序的 ADL、越仓、错仓或遗留未执行指令均不能作为成功结果。成交后先完成经济入账，再向策略提供新状态。回放必须复核触发时点、价格、数量、成交角色、费用及终态。
+
+独立参考帧需要发出系统命令时，模拟场所用 `REFERENCE` 记录推进可见时间，不推进资金费经济截点。复核时按冻结原件验证资金费在系统命令之前已结清、命令派发及场所回报，不能用后续结算倒推当前有权平仓。持仓成交 schema 5 绑定模型摘要、标记价编号与声明精度。
+
+负权益不提供新增风险所需的资金容量。系统平仓仍核对真实持仓、策略分配和市场规则。穿仓后的负余额保留在账本中，期末账户仍非 `ACTIVE` 时拒绝发布成功结果。
+
+### 普通委托与参考事实
+
 配置 schema 3 使用 Account checkpoint 5、Execution metadata 6。调用方显式绑定一个账户、策略分配、标的、结算币种、乘数、市场资源、策略指纹、来源、保证金分段、资金费时刻与 Fee Catalog。线性 NETTING/CROSS 有限回测接收限价多空开平。平仓只消耗原订单减仓预留。还可能成交的相反方向开仓会阻止新开仓。配置与输入走同一经济事务。
 
 ADMIT payload 3 保存订单、规范请求和策略指纹。限价乘数量乘合约乘数确定名义敞口。交易现金本金为零，Fee 的现金预算和 Margin 的保证金预留分别由对应所有者消费。SUBMISSION 的 UNKNOWN 继续观察原操作。ACCEPT、FILL、TERMINAL payload 2 保留 Broker 原始记录、语义身份与内容指纹。Execution 调用 Broker 的 Fact 解码，并核对实际 scope、Order 和场所单。真实 MAKER 或 TAKER 选择费用分项，Fee 根据原绑定、成交与累计计费基础计算实际增量。Terminal 事实释放原订单剩余预留。

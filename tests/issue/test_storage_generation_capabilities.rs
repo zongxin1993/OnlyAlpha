@@ -65,10 +65,10 @@ fn execution_capabilities_require_matching_probes() {
     let cash_profile = "BTC_SPOT_MINUTE_BACKTEST_V1";
     let linear_profile = "BTC_USDM_MINUTE_BACKTEST_V1";
     let cash = json!({"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-spot-execution/1"});
-    let linear = json!({"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/1"});
+    let linear = json!({"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/2"});
     let minute = |spot: bool| {
-        json!({
-            "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1"},
+        let mut proof = json!({
+            "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V2"},
             "profile":if spot {cash_profile}else{linear_profile},
             "market":if spot {"BINANCE_SPOT"}else{"BINANCE_USDM"},
             "execution_config_version":if spot {4}else{3},"account_checkpoint_version":5,
@@ -80,7 +80,12 @@ fn execution_capabilities_require_matching_probes() {
             "altered_body_rejected":true,"altered_binding_rejected":true,
             "content_sha256":"a".repeat(64),"rule_binding_sha256":"b".repeat(64),
             "model_sha256":"c".repeat(64),"execution_market_sha256":"d".repeat(64),
-        })
+        });
+        if !spot {
+            proof["liquidation"] = json!({"model":"ONLYALPHA_CROSS_MARK_V1","initial_cash":"15.00000000",
+                "mark":"53700.00000001","fill_sequence":4,"fees":"0.11475000","final_cash":"0.18525000"});
+        }
+        proof
     };
     let a = minute(true);
     let b = minute(false);
@@ -118,9 +123,26 @@ fn execution_capabilities_require_matching_probes() {
     );
     reject(descriptor(&[(&cash, &b)]));
     reject(descriptor(&[(&linear, &a)]));
+    let retired =
+        json!({"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/1"});
+    reject(descriptor(&[(&retired, &b)]));
+    let mut missing = b.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("liquidation")
+        .unwrap();
+    reject(descriptor(&[(&linear, &missing)]));
+    missing["contract"] = json!("ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1");
+    reject(descriptor(&[(&retired, &missing)]));
     reject(descriptor(&[(&linear, &b), (&cash, &a)]));
     reject(descriptor(&[(&cash, &a), (&cash, &a)]));
     for (key, value) in [
+        (
+            "contract",
+            json!("ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1"),
+        ),
+        ("liquidation", Value::Null),
         ("funding", json!("0.00000000")),
         ("execution_market_sha256", json!("x")),
         ("model_sha256", Value::Null),

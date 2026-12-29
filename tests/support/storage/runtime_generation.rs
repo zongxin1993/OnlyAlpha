@@ -172,7 +172,7 @@ fn assert_worker_capabilities(descriptor: &Value) {
         {"kind":"RESEARCH","contract":"onlyalpha.research.time-series-execution/1"},
         {"kind":"BACKTEST","contract":"onlyalpha.backtest.spot-next-open-execution/2"},
         {"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-spot-execution/1"},
-        {"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/1"}
+        {"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/2"}
     ]);
     assert_eq!(
         descriptor["loaded_image"]["execution_capabilities"],

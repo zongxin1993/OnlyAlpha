@@ -207,6 +207,10 @@ impl PerpetualReferences {
         self.frames.front().map(|(at, frame)| (*at, frame.clock))
     }
 
+    pub(super) fn visible_ns(&self) -> u64 {
+        self.last_visible
+    }
+
     pub(super) fn observe_economic_clock(&mut self, at: u64) {
         self.economic_clock = self.economic_clock.max(at);
     }

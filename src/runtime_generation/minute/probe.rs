@@ -1,4 +1,5 @@
-//! 独立模拟时钟下实际执行两次限价成交。探针只能声明所测的能力，不能作为作业数据。
+//! 独立模拟时钟下实际执行限价往返及单列的永续强平探针。探针不能作为作业数据。
+use super::calculation::Probe;
 use super::{
     DAY, Error, MINUTE, MinuteRules, Profile, Result, Value, calculation, digest, hash, json,
     market, require_digest, spot, text,
@@ -25,6 +26,7 @@ const VERSION: &str = "onlyalpha-simulated-minute-probe-v1";
 const SOURCE: &str = "BINANCE_USDM_OFFICIAL_FUNDING_CONTROLLED_REPLAY";
 const FUNDING: &str = "-0.01090040";
 const RATE_ID: &str = "SIMULATED-FUNDING-RATE";
+const LIQUIDATION_AT: i64 = START + 4 * MINUTE;
 
 fn checked<T, E: std::fmt::Debug>(result: std::result::Result<T, E>) -> Result<T> {
     result.map_err(|_error| {
@@ -96,7 +98,7 @@ fn reference(
     Ok(value)
 }
 
-fn references(id: &OnlyInstrumentId) -> Result<Value> {
+fn references(id: &OnlyInstrumentId, probe: Probe) -> Result<Value> {
     let mut references = json!({});
     for (kind, price) in [
         (OnlyReferencePriceKind::Mark, "61049.00000000"),
@@ -105,6 +107,14 @@ fn references(id: &OnlyInstrumentId) -> Result<Value> {
         let mut rows = Vec::new();
         for i in 1..=12 {
             let at = START + i * MINUTE;
+            let price = if probe == Probe::Liquidation
+                && kind == OnlyReferencePriceKind::Mark
+                && at == LIQUIDATION_AT
+            {
+                "53700.00000001"
+            } else {
+                price
+            };
             let raw = format!("SIMULATED,{},{at},{price}", kind.as_str());
             rows.push(reference(id, kind, at, price, &raw, false)?);
         }
@@ -123,12 +133,13 @@ fn references(id: &OnlyInstrumentId) -> Result<Value> {
     Ok(references)
 }
 
-fn input(profile: Profile, image_sha: &str) -> Result<Value> {
+fn input(profile: Profile, image_sha: &str, probe: Probe) -> Result<Value> {
     let model = checked(calculation::probe_model(
         profile.name(),
         &market::instrument_input(profile)?,
         START,
         END,
+        probe,
     ))?;
     let id: OnlyInstrumentId = checked(profile.instrument().parse())?;
     let bar_type = checked(OnlyBarType::new(OnlyBarTypeInput {
@@ -171,7 +182,7 @@ fn input(profile: Profile, image_sha: &str) -> Result<Value> {
     }
     let references = match profile {
         Profile::Spot => json!({}),
-        Profile::Usdm => references(&id)?,
+        Profile::Usdm => references(&id, probe)?,
     };
     Ok(
         json!({"profile":profile.name(),"artifact":image_sha,"factor_revision":hash(b"simulated-close-probe"),
@@ -182,8 +193,8 @@ fn input(profile: Profile, image_sha: &str) -> Result<Value> {
 
 fn expected(profile: Profile) -> Value {
     let spot = profile == Profile::Spot;
-    json!({
-        "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1"},
+    let mut proof = json!({
+        "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V2"},
         "profile":profile.name(),"market":profile.market(),"execution_config_version":if spot {4}else{3},
         "account_checkpoint_version":5,"bars":12,"trades":2,"fill_sequences":[2,12],
         "fees":if spot {"0.00000000"}else{"0.12211000"},
@@ -191,11 +202,25 @@ fn expected(profile: Profile) -> Value {
         "final_cash":if spot {"1000.02000000"}else{"999.88698960"},
         "altered_body_rejected":true,"altered_binding_rejected":true,
         "artifact_size":spot::PROBE_SIZE,"artifact_sha256":spot::PROBE_SHA256,
-    })
+    });
+    if !spot {
+        // MARK 保留八位并故意偏离普通委托 tick。按结算币舍入后权益
+        // 15 - 0.06105 - 14.7 = 0.23895，低于维护额 0.4296。
+        // 全平另付 0.05370，结算截点已空仓。
+        proof["liquidation"] = json!({"model":"ONLYALPHA_CROSS_MARK_V1","initial_cash":"15.00000000",
+            "mark":"53700.00000001","fill_sequence":4,"fees":"0.11475000","final_cash":"0.18525000"});
+    }
+    proof
 }
 
-fn check_result(profile: Profile, payload: &Value) -> Result<()> {
+fn check_result(profile: Profile, payload: &Value, probe: Probe) -> Result<()> {
     let expected = expected(profile);
+    let liquidation = probe == Probe::Liquidation;
+    let outcome = if liquidation {
+        &expected["liquidation"]
+    } else {
+        &expected
+    };
     let report = &payload["economic_result"];
     let account = &report["final_account"];
     let facts = &payload["execution_facts"];
@@ -203,24 +228,29 @@ fn check_result(profile: Profile, payload: &Value) -> Result<()> {
     let spot = profile == Profile::Spot;
     let observations = proof["observations"].as_array().ok_or(Error::Corrupt)?;
     if report["execution"]["trade_count"] != 2
-        || account["cash"] != expected["final_cash"]
-        || account["equity"] != expected["final_cash"]
+        || account["cash"] != outcome["final_cash"]
+        || account["equity"] != outcome["final_cash"]
         || proof["configuration"]["schema_version"] != expected["execution_config_version"]
         || proof["configuration"]["account_checkpoint_version"] != 5
         || observations.len() != 12
         || observations[0]["intent"]["side"] != "BUY"
-        || observations[10]["intent"]["side"] != "SELL"
+        || (!liquidation && observations[10]["intent"]["side"] != "SELL")
         || observations
             .iter()
             .filter(|r| !r["intent"].is_null())
             .count()
-            != 2
+            != if liquidation { 1 } else { 2 }
     {
         return Err(Error::Corrupt);
     }
     let entries = facts["inputs"].as_array().ok_or(Error::Corrupt)?;
     let mut fills = entries.iter().filter(|e| e["op"] == "FILL");
-    for (sequence, price) in [(2, "61050.00"), (12, "61060.00")] {
+    let exit = if liquidation {
+        (4, text(outcome, "mark")?)
+    } else {
+        (12, "61060.00")
+    };
+    for (sequence, price) in [(2, "61050.00"), exit] {
         let row = fills.next().ok_or(Error::Corrupt)?;
         let broker = if spot {
             &row["broker_record"]
@@ -231,6 +261,9 @@ fn check_result(profile: Profile, payload: &Value) -> Result<()> {
         if fill["price"]["value"] != price
             || fill["quantity"]["value"] != if spot { "0.00200" } else { "0.002" }
             || fill["ts_init"]["unix_nanos"] != START + sequence * MINUTE
+            || (liquidation
+                && (fill["liquidity_side"] != "TAKER"
+                    || fill["ts_event"]["unix_nanos"] != START + sequence * MINUTE))
         {
             return Err(Error::Corrupt);
         }
@@ -245,31 +278,52 @@ fn check_result(profile: Profile, payload: &Value) -> Result<()> {
         {
             return Err(Error::Corrupt);
         }
-    } else if account["fees"] != expected["fees"]
+    } else if account["fees"] != outcome["fees"]
         || facts["funding"].as_object().is_none_or(|v| v.len() != 1)
-        || facts["funding"][RATE_ID]["cashflow"]["amount"] != FUNDING
+        || facts["funding"][RATE_ID]["cashflow"]["amount"]
+            != if liquidation { "0.00000000" } else { FUNDING }
         || payload["close_curve"]["benchmark"]["funding"]["net"] != FUNDING
+        || proof["configuration"]["perpetual"]["forced_reductions"]
+            != json!({"schema_version":1,"model":"ONLYALPHA_CROSS_MARK_V1","adl_events":[]})
     {
         return Err(Error::Corrupt);
+    }
+    if liquidation {
+        let mut reductions = entries.iter().filter(|e| {
+            e["op"] == "ADMIT"
+                && e["payload"]["request"]["metadata"]["onlyalpha_reduction"] == "LIQUIDATION"
+        });
+        let reduction = reductions.next().ok_or(Error::Corrupt)?;
+        if reductions.next().is_some()
+            || reduction["time"] != LIQUIDATION_AT
+            || reduction["payload"]["request"]["metadata"]["mark_fact_id"]
+                != format!("SIMULATED-MARK-{LIQUIDATION_AT}")
+            || proof["configuration"]["initial_cash"] != outcome["initial_cash"]
+            || observations[3]["account"]["positions"] != json!([])
+            || observations[3]["open_orders"] != json!([])
+            || observations[10]["decision"]["reason"] != "hold-perpetual"
+        {
+            return Err(Error::Corrupt);
+        }
     }
     Ok(())
 }
 
-fn execute(profile: Profile, image_sha: &str) -> Result<String> {
-    let mut input = input(profile, image_sha)?;
-    let mut payload = checked(calculation::probe_compute(&input))?;
-    check_result(profile, &payload)?;
+fn execute(profile: Profile, image_sha: &str, probe: Probe) -> Result<String> {
+    let mut input = input(profile, image_sha, probe)?;
+    let mut payload = checked(calculation::probe_compute(&input, probe))?;
+    check_result(profile, &payload, probe)?;
     input["definition"] = payload["causal_evidence"]["definition"].clone();
-    checked(calculation::validate_probe_result(&input, &payload))?;
+    checked(calculation::validate_probe_result(&input, &payload, probe))?;
     let content = digest(&payload)?;
     let cash = payload["economic_result"]["final_account"]["cash"].take();
     payload["economic_result"]["final_account"]["cash"] = json!("1000.00000000");
-    if calculation::validate_probe_result(&input, &payload).is_ok() {
+    if calculation::validate_probe_result(&input, &payload, probe).is_ok() {
         return Err(Error::Corrupt);
     }
     payload["economic_result"]["final_account"]["cash"] = cash;
     payload["causal_evidence"]["binding"] = Value::Null;
-    if calculation::validate_probe_result(&input, &payload).is_ok() {
+    if calculation::validate_probe_result(&input, &payload, probe).is_ok() {
         return Err(Error::Corrupt);
     }
     Ok(content)
@@ -283,7 +337,14 @@ pub(in crate::runtime_generation) fn run(profile: Profile, image_sha: &str) -> R
 pub(super) fn evidence(rules: &MinuteRules, image_sha: &str) -> Result<Value> {
     let profile = rules.profile;
     let mut proof = expected(profile);
-    proof["content_sha256"] = json!(execute(profile, image_sha)?);
+    let regular = execute(profile, image_sha, Probe::RoundTrip)?;
+    proof["content_sha256"] = match profile {
+        Profile::Spot => json!(regular),
+        Profile::Usdm => json!(digest(&json!([
+            regular,
+            execute(profile, image_sha, Probe::Liquidation)?
+        ]))?),
+    };
     proof["execution_market_sha256"] = json!(digest(&rules.market)?);
     proof["model_sha256"] = json!(digest(&rules.model)?);
     proof["rule_binding_sha256"] = json!(digest(&rules.rule_binding()?)?);
@@ -310,13 +371,105 @@ pub(in crate::runtime_generation) fn verify(profile: Profile, evidence: &Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_minute_profile_rejects_resealed_contract_and_simulation() {
+        use super::super::{END, FINGERPRINT, RuntimeGenerations, checked_digest, signed};
+
+        // 只模拟安装声明和规则原件。使用正式整日模型、清单生成和冷读入口。
+        let profile = Profile::Usdm;
+        let instrument = market::instrument_input(profile).unwrap();
+        let rules = MinuteRules {
+            profile,
+            objects: [1, 2, 3, 4].map(|i| vec![i]),
+            model: calculation::model(profile.name(), &instrument, DAY, END).unwrap(),
+            market: json!({"basis":"FROZEN_SIMULATION","calendar_id":"SIMULATED"}),
+        };
+        let mut evidence = expected(profile);
+        evidence["content_sha256"] = json!(hash(b"simulated-probe"));
+        evidence["execution_market_sha256"] = json!(digest(&rules.market).unwrap());
+        evidence["model_sha256"] = json!(digest(&rules.model).unwrap());
+        evidence["rule_binding_sha256"] = json!(digest(&rules.rule_binding().unwrap()).unwrap());
+        let capability =
+            json!({"kind":"BACKTEST","contract":"onlyalpha.backtest.minute-usdm-execution/2"});
+        let probe = json!({"contract":"ONLYALPHA_NATIVE_RUST_WORKER_PROBE_V1",
+            "input_admission":{"contract":"ONLYALPHA_NATIVE_RUST_RESEARCH_PROBE_V1",
+                "expression":"Mean($close, 3)","input":["2","6","10","14"],"values":[null,null,"6","10"]},
+            "executions":[{"capability":capability,"evidence":evidence}]});
+        let installed = json!({"tested_core":{"probe":probe},"catalog":{"installed_probe":probe},
+            "loaded_image":{"execution_capabilities":[
+                {"kind":"RESEARCH","contract":"onlyalpha.research.input-admission/1"},capability]}});
+        let release = rules.manifest("simulated-minute", &installed).unwrap();
+        assert_eq!(
+            RuntimeGenerations::retained_minute_profile(&release),
+            Ok("BTC_USDM_MINUTE_BACKTEST_V1")
+        );
+
+        let reject_resealed = |mut changed: Value| {
+            changed
+                .as_object_mut()
+                .unwrap()
+                .remove(FINGERPRINT)
+                .unwrap();
+            let sealed = signed(changed, FINGERPRINT).unwrap();
+            checked_digest(&sealed, FINGERPRINT).unwrap();
+            assert_eq!(
+                RuntimeGenerations::retained_minute_profile(&sealed),
+                Err(Error::Corrupt)
+            );
+        };
+        let mut legacy = release.clone();
+        legacy["execution_contract"] = json!("onlyalpha.backtest.minute-usdm-execution/1");
+        reject_resealed(legacy);
+        let mut changed = release;
+        changed["simulation"]["forced_reductions"]["model"] = json!("UNBOUND_MODEL");
+        changed["simulation_sha256"] = json!(digest(&changed["simulation"]).unwrap());
+        reject_resealed(changed);
+    }
+
+    #[test]
+    fn liquidation_probe_distinguishes_system_close_and_rejects_altered_model() {
+        let image = crate::factor_build::executable_fingerprint().unwrap();
+        let probe = Probe::Liquidation;
+        assert!(input(Profile::Spot, image, probe).is_err());
+        let mut data = input(Profile::Usdm, image, probe).unwrap();
+        let result = calculation::probe_compute(&data, probe).unwrap();
+        check_result(Profile::Usdm, &result, probe).unwrap_or_else(|_| {
+            panic!(
+                "强平探针的经济事实与预期不符，账户 {}，成交 {}，结算 {}，触发回调 {}，结束决策 {}",
+                result["economic_result"]["final_account"],
+                result["economic_result"]["trades"],
+                result["execution_facts"]["funding"][RATE_ID]["cashflow"],
+                result["causal_evidence"]["observations"][3],
+                result["causal_evidence"]["observations"][10]["decision"]
+            )
+        });
+        data["definition"] = result["causal_evidence"]["definition"].clone();
+        calculation::validate_probe_result(&data, &result, probe).unwrap();
+        assert!(calculation::validate_probe_result(&data, &result, Probe::RoundTrip).is_err());
+        let mut changed = result.clone();
+        changed["causal_evidence"]["observations"][3]["account"] =
+            result["causal_evidence"]["observations"][2]["account"].clone();
+        assert!(calculation::validate_probe_result(&data, &changed, probe).is_err());
+        let mut legacy = data.clone();
+        legacy["model"]["venue_config"]["matching"]["type"] = json!("NEXT_BAR_LINEAR_PERPETUAL");
+        assert!(calculation::validate_probe_result(&legacy, &result, probe).is_err());
+        data["model"]["forced_reductions"]["adl_events"] = json!([{
+            "id":"unconfirmed", "quantity":"0.001", "position_side":"LONG",
+            "opening_trade":"virtual-trade-00000001",
+            "mark_fact_id":format!("SIMULATED-MARK-{LIQUIDATION_AT}")
+        }]);
+        assert!(calculation::probe_compute(&data, probe).is_err());
+    }
+
     #[test]
     fn execute_minute_models() {
         let image = crate::factor_build::executable_fingerprint().unwrap();
+        let probe = Probe::RoundTrip;
         for profile in [Profile::Spot, Profile::Usdm] {
-            let data = input(profile, image).unwrap();
-            let result = calculation::probe_compute(&data).unwrap();
-            check_result(profile, &result).unwrap_or_else(|_| {
+            let data = input(profile, image, probe).unwrap();
+            let result = calculation::probe_compute(&data, probe).unwrap();
+            check_result(profile, &result, probe).unwrap_or_else(|_| {
                 panic!(
                     "{} {:?} {:?}",
                     profile.name(),
@@ -324,7 +477,10 @@ mod tests {
                     result["economic_result"]["trades"]
                 )
             });
-            assert_eq!(execute(profile, image).unwrap(), digest(&result).unwrap());
+            assert_eq!(
+                execute(profile, image, probe).unwrap(),
+                digest(&result).unwrap()
+            );
             let mut input = data;
             input["definition"] = result["causal_evidence"]["definition"].clone();
             let rows = result["causal_evidence"]["observations"]
@@ -347,14 +503,14 @@ mod tests {
                 let mut changed = result.clone();
                 changed["causal_evidence"]["observations"][index][field] = value;
                 assert!(
-                    calculation::validate_probe_result(&input, &changed).is_err(),
+                    calculation::validate_probe_result(&input, &changed, probe).is_err(),
                     "{index} {field}"
                 );
             }
             if profile == Profile::Usdm {
                 let mut changed = result.clone();
                 changed["execution_facts"]["funding"][RATE_ID]["origin"] = Value::Null;
-                assert!(calculation::validate_probe_result(&input, &changed).is_err());
+                assert!(calculation::validate_probe_result(&input, &changed, probe).is_err());
                 for key in [
                     "account",
                     "cluster",
@@ -366,7 +522,7 @@ mod tests {
                     let flow = &mut changed["execution_facts"]["funding"][RATE_ID]["cashflow"];
                     assert!(flow.as_object_mut().unwrap().remove(key).is_some(), "{key}");
                     assert!(
-                        calculation::validate_probe_result(&input, &changed).is_err(),
+                        calculation::validate_probe_result(&input, &changed, probe).is_err(),
                         "{key}"
                     );
                 }

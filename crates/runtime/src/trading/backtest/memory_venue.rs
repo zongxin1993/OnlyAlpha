@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use onlyalpha_broker::source_recovery::FiniteApplicationOrder;
-use onlyalpha_broker::{BrokerCommand, CommandState, Fact, Scope};
+use onlyalpha_broker::{BrokerCommand, CommandState, Fact, Operation, Scope};
 use onlyalpha_broker_virtual::{CompletedMemoryVenue, MemoryVirtualActor};
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -431,6 +431,49 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
         }
         self.retain_application_order(owner)?;
         Ok(())
+    }
+
+    fn dispatch_reduction(&mut self, owner: &mut O) -> Result<bool, Error> {
+        let Some(references) = &self.references else {
+            return Ok(false);
+        };
+        if self.closed
+            || owner.configuration().record()["perpetual"]
+                .get("forced_reductions")
+                .is_none()
+        {
+            return Ok(false);
+        }
+        let now = boundary(i64::try_from(references.visible_ns()))?;
+        if !self.actor.pending().is_empty() || now > self.terminal_at || now < self.actor.now() {
+            return Err(err("PERPETUAL_REDUCTION_UNCONFIRMED"));
+        }
+        let Some(command) = owner.reduction_command(&OnlyTimestamp::from_unix_nanos(now.into()))?
+        else {
+            return Ok(false);
+        };
+        // 独立 MARK 或资金费帧只推进场所的可见时间，不能证明新的资金费截点。
+        if now > self.actor.now() {
+            boundary(self.actor.advance_reference(now))?;
+        }
+        if self.dispatch_simulated(owner, &command)? != CommandState::Known {
+            return Err(err("PERPETUAL_REDUCTION_UNCONFIRMED"));
+        }
+        boundary(self.actor.publish())?;
+        let expected = match command.operation() {
+            Operation::Cancel => "CANCELLED",
+            Operation::Submit => "TRADE",
+        };
+        // 模型要求同刻产生原回报。严禁缺证时重复派发，或仅凭派发成功释放预留。
+        if !self.actor.pending().iter().any(|fact| {
+            let raw = fact.record();
+            fact.order() == Some(command.order())
+                && raw["kind"] == expected
+                && raw["ts_event"] == now
+        }) {
+            return Err(err("PERPETUAL_REDUCTION_UNCONFIRMED"));
+        }
+        Ok(true)
     }
 
     fn finish_market_input(&mut self) -> Result<(), Error> {

@@ -36,7 +36,7 @@ pub(crate) fn retained(input: &Value) -> Result<Value> {
     exact_fields(minute, &["dataset", "references", "data_version"]).map_err(|_| Error::Invalid)?;
     let dataset = &minute["dataset"];
     let source = &dataset["selection"];
-    let profile = text(&release["profile"])?;
+    let profile = RuntimeGenerations::retained_minute_profile(release)?;
     let model = &release["model"];
     let start = source["start_ns"].as_i64().ok_or(Error::Invalid)?;
     let end = source["end_ns"].as_i64().ok_or(Error::Invalid)?;
@@ -53,7 +53,6 @@ pub(crate) fn retained(input: &Value) -> Result<Value> {
             && model["profile"] == profile
             && dataset["bars_fingerprint"] == hash(&input["bars"])
             && dataset["bar_count"] == rows.len()
-            && release["model_sha256"] == hash(model)
             && input["generation"] == release["runtime_generation_fingerprint"]
             && input["validation"]["release_manifest_fingerprint"]
                 == release["release_manifest_fingerprint"]
@@ -189,7 +188,12 @@ fn restore(input: &Value, objects: [Vec<u8>; 4], image: &str, prepared: bool) ->
 }
 
 pub(crate) fn binding(calculation: &Value, input: &Value) -> Value {
-    json!({"schema_version":1,"contract":"ONLYALPHA_MINUTE_EXECUTION_V1",
+    let (version, contract) = if calculation["profile"] == MINUTE_USDM_PROFILE {
+        (2, "ONLYALPHA_MINUTE_EXECUTION_V2")
+    } else {
+        (1, "ONLYALPHA_MINUTE_EXECUTION_V1")
+    };
+    json!({"schema_version":version,"contract":contract,
         "release":input["release"]["release_manifest_fingerprint"],"dataset":hash(&input["minute"]["dataset"]),
         "strategy_revision":input["strategy_revision"],"strategy_definition":hash(&input["definition"]),
         "execution":hash(calculation),"validation":hash(&input["validation"])})

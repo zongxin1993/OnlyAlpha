@@ -1,5 +1,7 @@
 //! 冷读只查证原件。按冻结配置验证原 Broker 和账户事实，不运行策略、因子或撮合。
-use super::{Result, Run, array, checked, curve, execution, number, require, text, timestamp};
+use super::{
+    Probe, Result, Run, array, checked, curve, execution, number, require, text, timestamp,
+};
 use crate::{admission::exact_fields, storage::sha256_hex};
 use onlyalpha_broker::digest;
 use onlyalpha_domain::{
@@ -17,14 +19,14 @@ use onlyalpha_runtime::{Session, trading::backtest::PerpetualBacktestRequest};
 use onlyalpha_strategy::callback::canonical_decimal;
 
 pub(crate) fn validate_result(input: &Value, payload: &Value) -> Result<()> {
-    validate(input, payload, false)
+    validate(input, payload, None)
 }
 
-pub(crate) fn validate_probe_result(input: &Value, payload: &Value) -> Result<()> {
-    validate(input, payload, true)
+pub(crate) fn validate_probe_result(input: &Value, payload: &Value, probe: Probe) -> Result<()> {
+    validate(input, payload, Some(probe))
 }
 
-fn validate(input: &Value, payload: &Value, probe: bool) -> Result<()> {
+fn validate(input: &Value, payload: &Value, probe: Option<Probe>) -> Result<()> {
     let manifest = digest(&json!({"kind":"NATIVE_INSTRUMENT_ARTIFACT_V1",
         "executable_sha256":text(input,"artifact")?,
         "entry_point":text(&input["model"],"entry_point")?}));
@@ -141,11 +143,36 @@ struct CallbackBook<'a> {
     long: Option<&'a Value>,
 }
 
+fn system_order(request: &Value) -> bool {
+    request["request_id"]["value"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("SYSTEM-REDUCE-"))
+}
+
 impl<'a> CallbackBook<'a> {
     fn observe(&mut self, input: &'a Value, spot: bool) -> Result<()> {
         let payload = &input["payload"];
         match text(input, "op")? {
-            "ADMIT" => return Err("MINUTE_EXTRA_ADMISSION".into()),
+            "ADMIT" => {
+                // Runtime 已复核触发条件、原 MARK 与成交。此处只核对策略看到的
+                // 订单归属与仓位变化。该日冻结 ADL 为空，系统只可能全平原多仓。
+                let request = &payload["request"];
+                let metadata = &request["metadata"];
+                let opening = self.long.ok_or("MINUTE_EXTRA_ADMISSION")?;
+                require(
+                    !spot
+                        && self.pending.is_none()
+                        && system_order(request)
+                        && metadata["onlyalpha_reduction"] == "LIQUIDATION"
+                        && text(metadata, "opening_trade")? == text(&opening["trade_id"], "value")?
+                        && request["side"] == "SELL"
+                        && request["offset"] == "CLOSE"
+                        && decimal(&request["quantity"], "value")?
+                            == decimal(&opening["quantity"], "value")?,
+                    "MINUTE_EXTRA_ADMISSION",
+                )?;
+                self.pending = Some(payload);
+            }
             "FILL" => {
                 let pending = self.pending.take().ok_or("MINUTE_FILL_WITHOUT_ORDER")?;
                 let request = &pending["request"];
@@ -241,10 +268,14 @@ fn check_observations(
                     == onlyalpha_domain::time::OnlyTimestamp::from_datetime(*bar.bar().ts_init()),
             "MINUTE_RETAINED_OBSERVATION",
         )?;
-        // 同刻先观察回报、参考价及估值，当前决策的 ADMIT 和资金冻结发生在回调之后。
+        // 同刻强平与原场所回报在回调前可见，策略自己的 ADMIT 在回调后发生。
         while let Some(input) = inputs.get(prefix) {
             let time = number(input, "time")?;
-            if time > at || (time == at && input["op"] == "ADMIT") {
+            if time > at
+                || (time == at
+                    && input["op"] == "ADMIT"
+                    && !system_order(&input["payload"]["request"]))
+            {
                 break;
             }
             book.observe(input, spot)?;
@@ -306,10 +337,10 @@ fn check_observations(
             require(row["intent"].is_null(), "MINUTE_HOLD_INTENT")?;
         }
     }
-    require(
-        !inputs[prefix..].iter().any(|e| e["op"] == "ADMIT"),
-        "MINUTE_EXTRA_ADMISSION",
-    )
+    for input in &inputs[prefix..] {
+        book.observe(input, spot)?;
+    }
+    Ok(())
 }
 
 fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Result<()> {
@@ -351,7 +382,7 @@ fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Resu
     } else {
         let reason = text(&row["decision"], "reason")?;
         require(
-            request["metadata"]["reason_code"] == reason,
+            !system_order(request) && request["metadata"] == json!({"reason_code":reason}),
             "MINUTE_CONTRACT_INTENT",
         )?;
         reason

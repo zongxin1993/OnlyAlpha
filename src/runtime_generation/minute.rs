@@ -21,7 +21,7 @@ pub(crate) const MINUTE_SPOT_PROFILE: &str = "BTC_SPOT_MINUTE_BACKTEST_V1";
 pub(crate) const MINUTE_USDM_PROFILE: &str = "BTC_USDM_MINUTE_BACKTEST_V1";
 pub(super) const CONTRACT: &str = "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V4";
 pub(super) const SPOT_CONTRACT: &str = "onlyalpha.backtest.minute-spot-execution/1";
-pub(super) const USDM_CONTRACT: &str = "onlyalpha.backtest.minute-usdm-execution/1";
+pub(super) const USDM_CONTRACT: &str = "onlyalpha.backtest.minute-usdm-execution/2";
 const FINGERPRINT: &str = "release_manifest_fingerprint";
 const ROOT: &[&str] = &["backtest-rule-originals"];
 const DAY: i64 = 1_796_083_200_000_000_000;
@@ -85,6 +85,18 @@ impl Profile {
             Self::Usdm => crate::integration::USDM_INSTRUMENT,
         }
     }
+
+    fn simulation(self, model: &Value) -> Value {
+        let mut simulation = json!({"basis":"FROZEN_SIMULATION","venue_config":model["venue_config"],
+            "initial_cash":model["initial_cash"],"currency":"USDT","positions":[],
+            "quantity":model["quantity"],"buy_limit":model["buy_limit"],
+            "sell_limit":model["sell_limit"],"fee_rate":model["fee_rate"],
+            "fee_catalog":model["fee_catalog"]});
+        if self == Self::Usdm {
+            simulation["forced_reductions"] = model["forced_reductions"].clone();
+        }
+        simulation
+    }
 }
 
 pub(super) struct MinuteRules {
@@ -133,14 +145,6 @@ impl MinuteRules {
         }))
     }
 
-    fn simulation(&self) -> Value {
-        json!({"basis":"FROZEN_SIMULATION","venue_config":self.model["venue_config"],
-            "initial_cash":self.model["initial_cash"],"currency":"USDT","positions":[],
-            "quantity":self.model["quantity"],"buy_limit":self.model["buy_limit"],
-            "sell_limit":self.model["sell_limit"],"fee_rate":self.model["fee_rate"],
-            "fee_catalog":self.model["fee_catalog"]})
-    }
-
     pub(super) fn manifest(&self, namespace: &str, installed: &Value) -> Result<Value> {
         if !super::backtest_execution_advertised(self.profile.name(), installed)? {
             return Err(Error::Missing);
@@ -154,7 +158,7 @@ impl MinuteRules {
             .ok_or(Error::Missing)?;
         self.verify_probe(evidence)?;
         let image = &installed["loaded_image"];
-        let simulation = self.simulation();
+        let simulation = self.profile.simulation(&self.model);
         signed(
             json!({
                 "schema_version":4,"contract":CONTRACT,"purpose":"BACKTEST_PREPARATION",
@@ -305,6 +309,27 @@ pub fn verify_minute_probes(wasm: &[u8]) -> Result<[Value; 2]> {
 }
 
 impl RuntimeGenerations {
+    /// 冷读使用留存的原签发和探针，不重新加载插件或选择当前 Generation。
+    pub(crate) fn retained_minute_profile(release: &Value) -> Result<&str> {
+        let name = super::release::release_profile(release)?;
+        let profile = Profile::parse(name)?;
+        checked_digest(release, FINGERPRINT)?;
+        let evidence = &release["probe"];
+        probe::verify(profile, evidence)?;
+        if release["purpose"] != "BACKTEST_PREPARATION"
+            || evidence["model_sha256"] != release["model_sha256"]
+            || release["model_sha256"] != digest(&release["model"])?
+            || evidence["execution_market_sha256"] != release["execution_market_sha256"]
+            || release["execution_market_sha256"] != digest(&release["execution_market"])?
+            || evidence["rule_binding_sha256"] != digest(&release["market_rule"])?
+            || release["simulation"] != profile.simulation(&release["model"])
+            || release["simulation_sha256"] != digest(&release["simulation"])?
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(name)
+    }
+
     /// 计算子进程与独立复演方从同一四件原件重建。作业授权和原签发由宿主另验。
     pub(crate) fn restore_minute_market(
         release: &Value,
@@ -369,7 +394,7 @@ impl RuntimeGenerations {
             || release["market_rule"] != rules.rule_binding()?
             || release["execution_market"] != rules.market
             || release["execution_market_sha256"] != digest(&rules.market)?
-            || release["simulation"] != rules.simulation()
+            || release["simulation"] != profile.simulation(&rules.model)
             || release["simulation_sha256"] != digest(&release["simulation"])?
             || rules.validate(
                 fingerprint,

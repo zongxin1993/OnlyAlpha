@@ -167,7 +167,7 @@ impl Manager {
             if c["op"] != "TRADE" || p["instrument"] != i || p["cluster"] != t["cluster"] {
                 continue;
             }
-            if p["schema_version"] != 3 {
+            if !matches!(p["schema_version"].as_u64(), Some(3 | 5)) {
                 return Err(err("POSITION_FUNDING_TRADE_HISTORY"));
             }
             if cutoff.includes(

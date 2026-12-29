@@ -67,6 +67,12 @@ pub fn source_fact_link(previous: &str, fact: &Fact, stream_at: &Value) -> Strin
     ]))
 }
 
+/// 以已核验的 DISPATCHED 原记录摘要、准入时刻和场所结果生成来源步协议凭据。
+pub fn source_dispatch_digest(record_hash: &Value, admitted_at: &Value, outcome: &str) -> String {
+    let sent = digest(&json!([record_hash, admitted_at]));
+    digest(&json!([sent, outcome]))
+}
+
 pub fn source_step_digest(
     previous: &str,
     sequence: u64,
@@ -90,6 +96,17 @@ pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Res
     let row = input.as_array().ok_or_else(|| err("BROKER_SOURCE_INPUT"))?;
     let at = match (row.first().and_then(Value::as_str), row.len()) {
         (Some("CLOCK" | "DRAIN"), 2) => integer(&row[1], false)?,
+        (Some("REFERENCE"), 2) if scope.record()["runtime_kind"] == "BACKTEST" => {
+            let at = BigInt::from(
+                row[1]
+                    .as_i64()
+                    .ok_or_else(|| err("BROKER_SOURCE_REFERENCE"))?,
+            );
+            if &at <= previous {
+                return Err(err("BROKER_SOURCE_REFERENCE"));
+            }
+            at
+        }
         (Some("OPEN"), 5) => {
             let invalid = || err("BROKER_SOURCE_OPEN");
             if scope.record()["runtime_kind"] != "BACKTEST"
@@ -164,6 +181,7 @@ pub struct SourceStep<'a> {
 pub struct SourceHistory {
     scope: Scope,
     binding: String,
+    cross_reductions: bool,
     head: String,
     sequence: u64,
     now: BigInt,
@@ -194,6 +212,8 @@ impl SourceHistory {
         Ok(Self {
             scope,
             binding: actual.clone(),
+            cross_reductions: binding["configuration"]["matching"]["type"]
+                == "NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1",
             head: actual,
             sequence: 0,
             now: 0.into(),
@@ -233,6 +253,11 @@ impl SourceHistory {
         if self.drained && input[0] != "PUBLISHED" {
             return Err(err("BROKER_SOURCE_AFTER_DRAIN"));
         }
+        if input[0] == "REFERENCE"
+            && (!self.cross_reductions || expected_count != 0 || witness.is_some())
+        {
+            return Err(err("BROKER_SOURCE_REFERENCE"));
+        }
         let now = source_input_time(&self.now, &self.scope, input)?;
         let economic_clock = match input[0].as_str() {
             Some("BAR") => {
@@ -242,6 +267,7 @@ impl SourceHistory {
                     .max(OnlyTimestamp::from_datetime(*bar.ts_event()).to_unix_nanos())
             }
             Some("CLOCK" | "OPEN") => now.clone(),
+            // REFERENCE 只允许后续命令使用可见时刻，不能据此证明资金费经济截止。
             _ => self.economic_clock.clone(),
         };
         let visible_at = now.clone();
@@ -394,6 +420,9 @@ impl SourceTimeline {
     pub fn head(&self) -> &str {
         &self.base.head
     }
+    pub(crate) fn uses_cross_reductions(&self) -> bool {
+        self.base.cross_reductions
+    }
     pub fn sequence(&self) -> u64 {
         self.base.sequence
     }
@@ -495,6 +524,7 @@ impl SourceTimeline {
         Ok(SourceHistory {
             scope: self.base.scope.clone(),
             binding: self.base.binding.clone(),
+            cross_reductions: self.base.cross_reductions,
             head: self.base.head.clone(),
             sequence: self.base.sequence,
             now: self.base.now.clone(),
@@ -513,6 +543,35 @@ impl SourceTimeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_step_requires_a_bound_cross_source_and_no_protocol_event() {
+        let scope = Scope::decode(&json!({"engine":"engine","runtime":"runtime","gateway":"gateway","account":"account","generation":"a".repeat(64),"runtime_kind":"BACKTEST"})).unwrap();
+        let input = json!(["REFERENCE", 17]);
+        let accept = |model: &str, witness: Option<&str>| {
+            let binding =
+                json!({"scope":scope.record(),"configuration":{"matching":{"type":model}}});
+            let previous = digest(&binding);
+            let mut timeline = SourceTimeline::new(scope.clone(), &binding, &previous).unwrap();
+            timeline.accept_step(
+                SourceStep {
+                    sequence: 1,
+                    previous: &previous,
+                    input: &input,
+                    fact_count: 0,
+                    hash: &source_step_digest(&previous, 1, &input, 0, "", witness),
+                    protocol_hash: witness,
+                },
+                &[],
+            )
+        };
+        let cross = "NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1";
+        assert!(accept(cross, None).is_ok());
+        assert!(accept(cross, Some(&"a".repeat(64))).is_err());
+        assert!(accept("NEXT_BAR_LINEAR_PERPETUAL", None).is_err());
+        assert!(source_input_time(&17.into(), &scope, &input).is_err());
+        assert!(source_input_time(&18.into(), &scope, &input).is_err());
+    }
 
     #[test]
     fn open_clock_accepts_only_backtest_opening_evidence() {

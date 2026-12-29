@@ -189,9 +189,13 @@ impl<P: TradingEventPort> VirtualEvents<P> {
             if let Some(fact) = execution.pending_venue().map_err(TradingRunError::Source)? {
                 return Ok(Some(TradingEvent::Venue(fact)));
             }
-            execution
+            if execution
                 .settle_reference()
-                .map_err(TradingRunError::Source)?;
+                .map_err(TradingRunError::Source)?
+            {
+                // 按原事件顺序交付系统撤单或成交，确认后再核对剩余仓位。
+                continue;
+            }
             if self.prepared_market.is_some() {
                 return self.deliver_prepared(execution);
             }

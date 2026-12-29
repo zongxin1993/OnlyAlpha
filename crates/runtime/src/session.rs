@@ -873,6 +873,12 @@ impl Session {
         self.ready()?;
         self.state.account_snapshot()
     }
+    pub(crate) fn pending_reduction(
+        &self,
+    ) -> Result<Option<onlyalpha_execution::ForcedReduction>, Error> {
+        self.ready()?;
+        self.state.pending_reduction()
+    }
     pub fn position_order_view(&self) -> Result<Value, Error> {
         self.ready()?;
         self.state.position_order_view()

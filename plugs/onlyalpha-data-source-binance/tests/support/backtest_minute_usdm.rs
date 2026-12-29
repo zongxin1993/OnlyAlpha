@@ -53,7 +53,8 @@ const SELL_FILL: i64 = SELL_SIGNAL + MINUTE_NS;
 const BUY_LIMIT: &str = "61050.00";
 const SELL_LIMIT: &str = "61060.00";
 const QUANTITY: &str = "0.002";
-const MODEL: &str = "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1";
+const MODEL: &str = "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V2";
+const TIMING: &str = "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1";
 const VERSION: &str = "official-minute-usdm-2026-12-01-v1";
 
 const FUNDING: [(i64, i64, &str, &str, &str); 3] = [
@@ -128,7 +129,7 @@ pub(super) fn verify(
     let pairs = FUNDING.map(|(slot, exact, rate, mark, _)| {
         let timing = FundingTiming::from_record(&json!({
             "version":1,"kind":"CONTROLLED_REPLAY","slot_ns":slot,"exact_ns":exact,
-            "cutoff_ns":exact,"observed_ns":exact,"rule_version":MODEL,"before":[],"after":[]
+            "cutoff_ns":exact,"observed_ns":exact,"rule_version":TIMING,"before":[],"after":[]
         }))
         .unwrap();
         let pair = history
@@ -232,17 +233,28 @@ pub(super) fn verify(
     }))
     .unwrap();
     let venue_config = json!({
-        "matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL"},
+        "matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1"},
         "latency":{"submit_ns":0,"acceptance_ns":0,"fill_ns":0}
     });
     let venue = VirtualBroker::new(broker_scope, kernel, cash, &venue_config).unwrap();
     let terms = &mut config["perpetual"];
+    // 官方分钟行情没有账户 ADL 指令，禁止按行情推测排位。
+    terms["forced_reductions"] =
+        json!({"schema_version":1,"model":"ONLYALPHA_CROSS_MARK_V1","adl_events":[]});
     bind_funding_window(
         terms,
         DAY_START_MS..DAY_END_MS,
         TERMINAL_NS as u64,
         MODEL,
+        TIMING,
         "OFFICIAL_MINUTE_MODEL",
+    );
+    let policy: Value =
+        serde_json::from_str(terms["compiled_policy_json"].as_str().unwrap()).unwrap();
+    assert_eq!(policy["scenario"], MODEL);
+    assert_eq!(
+        policy["funding_schedule"]["provider_semantic_version"],
+        TIMING
     );
     bind_replay_sources(terms, VERSION, rows, &cut, &venue);
     let funding_replay = FundingReplay::from_record(&terms["funding_replay"]).unwrap();

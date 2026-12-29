@@ -46,6 +46,13 @@ const TIMING: &str = "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1";
 const SOURCE: &str = "BINANCE_USDM_OFFICIAL_FUNDING_CONTROLLED_REPLAY";
 const MINUTE: i64 = 60_000_000_000;
 
+// 专项向量只供安装探针调用，正式作业不从输入正文选择资金或模拟情景。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    RoundTrip,
+    Liquidation,
+}
+
 fn timestamp(ns: i64) -> OnlyTimestamp {
     OnlyTimestamp::from_unix_nanos(ns.into())
 }
@@ -79,7 +86,7 @@ pub(crate) fn model(
     start_ns: i64,
     end_ns: i64,
 ) -> Result<Value> {
-    model::assemble(profile, instrument, start_ns, end_ns, false)
+    model::assemble(profile, instrument, start_ns, end_ns, None)
 }
 
 pub(crate) fn probe_model(
@@ -87,18 +94,19 @@ pub(crate) fn probe_model(
     instrument: &Value,
     start_ns: i64,
     end_ns: i64,
+    probe: Probe,
 ) -> Result<Value> {
-    model::assemble(profile, instrument, start_ns, end_ns, true)
+    model::assemble(profile, instrument, start_ns, end_ns, Some(probe))
 }
 
 pub(crate) fn compute(input: &Value) -> Result<Value> {
-    execute(input, false)
+    execute(input, None)
 }
-pub(crate) fn probe_compute(input: &Value) -> Result<Value> {
-    execute(input, true)
+pub(crate) fn probe_compute(input: &Value, probe: Probe) -> Result<Value> {
+    execute(input, Some(probe))
 }
 
-fn execute(input: &Value, probe: bool) -> Result<Value> {
+fn execute(input: &Value, probe: Option<Probe>) -> Result<Value> {
     let artifact = checked(executable_fingerprint())?;
     require(text(input, "artifact")? == artifact, "MINUTE_ARTIFACT")?;
     let registry = checked(registry_for_executable(artifact))?;
@@ -172,7 +180,7 @@ pub(super) fn strategy(
 }
 
 impl<'a> Run<'a> {
-    fn assemble(input: &'a Value, probe: bool, manifest: &str) -> Result<Self> {
+    fn assemble(input: &'a Value, probe: Option<Probe>, manifest: &str) -> Result<Self> {
         let profile = text(input, "profile")?;
         let spot = profile == SPOT;
         let m = &input["model"];
@@ -205,7 +213,7 @@ impl<'a> Run<'a> {
             bars.push(bar);
         }
         let revision = text(input, "bar_revision")?;
-        let source = if probe {
+        let source = if probe.is_some() {
             checked(Source::new(
                 revision,
                 revision,
@@ -243,7 +251,7 @@ impl<'a> Run<'a> {
         }];
         let definition = strategy(&replay, &calendar, m, manifest, &factors[0])?;
         let artifact = text(input, "artifact")?;
-        let (runtime, generation) = if probe {
+        let (runtime, generation) = if probe.is_some() {
             ("minute-execution-probe", artifact)
         } else {
             require(
@@ -379,6 +387,7 @@ fn usdm_configuration(
         "position_mode":policy["position_mode"],"margin_mode":policy["margin_mode"],"contract_type":policy["contract_type"],
         "multiplier":policy["contract_multiplier"],"currency":currency,"margin_segments":policy["margin_segments"],
         "funding_schedule":policy["funding_schedule"],"fee_catalog":model["fee_catalog"],
+        "forced_reductions":model["forced_reductions"],
         "funding_replay":{"sample_start_ns":start,"sample_end_ns":end,"rule_segments":[{"start_ns":start,"end_ns":end,"schedule":policy["funding_schedule"]}]},
         "limit_rules":rules.to_record(),"limit_rules_fingerprint":rules.content_fingerprint(),
         "source":SOURCE,"data_version":version,"execution_source_binding":venue,"source_cut_sha256":digest(&cut)

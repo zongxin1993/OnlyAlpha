@@ -1,5 +1,5 @@
 //! 获批的单日限价模拟。成交柱取自正式来源，交易限制与费率是冻结模型参数。
-use super::{MINUTE, Result, SPOT, TIMING, USDM, checked, require, timestamp};
+use super::{MINUTE, Probe, Result, SPOT, TIMING, USDM, checked, require, timestamp};
 use crate::admission::{SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY};
 use onlyalpha_broker::digest;
 use onlyalpha_domain::{
@@ -9,6 +9,7 @@ use onlyalpha_domain::{
 use onlyalpha_json::{Value, compact_text, json};
 
 const CASH: &str = "1000.00000000";
+const USDM_MODEL: &str = "ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V2";
 const DAY: i64 = 1_796_083_200_000_000_000;
 pub(super) const ACCOUNT: &str = "backtest-account";
 
@@ -59,7 +60,7 @@ fn fee_catalog(taker: &str) -> Value {
 pub(crate) fn calendar(profile: &str) -> Result<OnlyTradingCalendar> {
     let model_id = match profile {
         SPOT => "binance-spot-offline-minute-replay-v1",
-        USDM => TIMING,
+        USDM => USDM_MODEL,
         _ => return Err("MINUTE_PROFILE".into()),
     };
     checked(OnlyTradingCalendar::from_record(&json!({
@@ -75,9 +76,14 @@ pub(super) fn assemble(
     original: &Value,
     start_ns: i64,
     end_ns: i64,
-    probe: bool,
+    probe: Option<Probe>,
 ) -> Result<Value> {
-    let expected = if probe {
+    let cash = match probe {
+        Some(Probe::Liquidation) if profile == USDM => "15.00000000",
+        Some(Probe::Liquidation) => return Err("MINUTE_PROFILE".into()),
+        _ => CASH,
+    };
+    let expected = if probe.is_some() {
         (DAY + 954 * MINUTE, DAY + 966 * MINUTE)
     } else {
         (DAY, DAY + 1440 * MINUTE)
@@ -97,10 +103,10 @@ pub(super) fn assemble(
             original.clone(),
             "BINANCE_USDM",
             USDM_MINUTE_ENTRY,
-            "NEXT_BAR_LINEAR_PERPETUAL",
+            "NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1",
             "0.002",
             "0.0005",
-            TIMING,
+            USDM_MODEL,
         ),
         _ => return Err("MINUTE_PROFILE".into()),
     };
@@ -156,18 +162,22 @@ pub(super) fn assemble(
     }
     policy["rules_sha256"] = json!(digest(&policy));
     policy["market_reference"] = json!(digest(&instrument));
-    policy["account_reference"] = json!(digest(&json!([ACCOUNT, CASH, fee])));
-    policy["binding_fingerprint"] = json!(digest(&json!([profile, probe, policy])));
+    policy["account_reference"] = json!(digest(&json!([ACCOUNT, cash, fee])));
+    policy["binding_fingerprint"] = json!(digest(&json!([profile, probe.is_some(), policy])));
     let rules = checked(OnlyStaticLimitRules::from_compiled_policy_json(
         &compact_text(&policy),
         &digest(&policy),
     ))?;
-    Ok(
-        json!({"profile":profile,"market":market,"instrument":instrument,"entry_point":entry,
+    let mut model = json!({"profile":profile,"market":market,"instrument":instrument,"entry_point":entry,
         "open_at_ns":DAY + 955*MINUTE,"close_at_ns":DAY + 965*MINUTE,
-        "quantity":quantity,"buy_limit":"61050.00","sell_limit":"61060.00","initial_cash":CASH,
+        "quantity":quantity,"buy_limit":"61050.00","sell_limit":"61060.00","initial_cash":cash,
         "fee_rate":fee,"fee_catalog":if spot {Value::Null} else {fee_catalog(fee)},
         "venue_config":{"matching":{"type":matching},"latency":{"submit_ns":0,"acceptance_ns":0,"fill_ns":0}},
-        "calendar":calendar.to_record(),"limit_rules":rules.to_record(),"policy":policy}),
-    )
+        "calendar":calendar.to_record(),"limit_rules":rules.to_record(),"policy":policy});
+    if !spot {
+        // 该批公开行情不提供逐账户 ADL 事件。冻结空序列，不从行情推测。
+        model["forced_reductions"] =
+            json!({"schema_version":1,"model":"ONLYALPHA_CROSS_MARK_V1","adl_events":[]});
+    }
+    Ok(model)
 }

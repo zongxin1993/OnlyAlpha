@@ -449,6 +449,9 @@ impl Components {
             if let Some(replay) = t.get("funding_replay") {
                 pc["funding_rules"]["funding_replay"] = replay.clone();
             }
+            if let Some(model) = t.get("forced_reductions") {
+                pc["funding_rules"]["forced_reductions_sha256"] = json!(hash(model));
+            }
         }
         let mut ac = base.clone();
         ac["gateway"] = config["gateway"].clone();

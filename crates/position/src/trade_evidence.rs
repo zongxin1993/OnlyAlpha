@@ -86,7 +86,7 @@ impl Manager {
     pub fn trade_input_digest(&self, command: &Value) -> Result<String, Error> {
         if self.config.get("funding_rules").is_none()
             || command["op"] != "TRADE"
-            || command["payload"]["schema_version"] != 3
+            || !matches!(command["payload"]["schema_version"].as_u64(), Some(3 | 5))
         {
             return Err(err("POSITION_TRADE_EVIDENCE_PROFILE"));
         }
@@ -112,7 +112,7 @@ impl Manager {
             let p = &command["payload"];
             if command["op"] == "TRADE" && p["trade"] == trade && outcome.status == Status::Applied
             {
-                if p["schema_version"] != 3 {
+                if !matches!(p["schema_version"].as_u64(), Some(3 | 5)) {
                     return Err(err("POSITION_TRADE_EVIDENCE_PROFILE"));
                 }
                 let fact = outcome

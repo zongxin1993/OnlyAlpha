@@ -23,6 +23,9 @@
 - `NEXT_OPEN_LONG_ONLY_V1` 是有限 BACKTEST 的单标的整笔撮合模型。装配方通过 `matching` 绑定 `type`、`buy_multiplier` 和 `sell_multiplier`。乘数使用十进制字符串，买方乘数至少为 1，卖方乘数大于 0 且至多为 1。成交价为原始开盘价与对应乘数的精确乘积，原始开盘价保存在 `fill.reference_price`。此模式要求零延迟、整笔成交，拒绝固定滑点和模拟拒绝或过期配置。
 - `advance(now_ns)` 推进模拟时钟。在 `NEXT_BAR` 模式下，`on_bar(sequence, &OnlyBar)` 按全局连续序号消费闭合原始 Bar；同一 Bar 重复投递保持幂等。只有价格满足条件且到期的计划步才成交。市价按下一根合格 Bar 的开盘价，限价买单使用 low、卖单使用 high 判断触价。固定滑点可为正或负，买加卖减，负偏移可改善成交价。限价受委托价约束，滑点使最终价格非正时整次 Bar 推进失败。Market 订单接受时需要已有参考 Bar。
 - `NEXT_BAR_CASH_SPOT` 用已冻结的固定数量步骤撮合报价币本金订单。每步以实际成交价消耗预算，到达本金或计划边界时按原成交累计量给出终态。`NEXT_BAR_LINEAR_PERPETUAL` 供有限回测使用，按净仓方向模拟成交和可平数量。两种闭合 Bar 模式要求订单在经济开盘时已经可受理，成交回报最早在原 Bar 首次可见时形成。有限场所通过已绑定的 Runtime 读取订单和应用回执，正式现金、保证金和费用由 Execution 维护。详见[撮合配置](src/config.rs)和[原始回报](src/venue.rs)。
+- `NEXT_BAR_LINEAR_PERPETUAL_CROSS_V1` 仅用于受控全仓回测。普通委托沿用上述永续闭合柱撮合，要求整笔成交、零延迟、无固定滑点与模拟拒绝或过期。撤单和系统减仓在派发时按当前场所时钟处理。系统委托须为 `LIMIT/GTC` 的只减仓平仓单，使用 `SYSTEM-REDUCE-<正整数序号>` 请求号。元数据包含 `onlyalpha_reduction`、`mark_fact_id`、`opening_trade`，自动减仓还须携带 `adl_event_id`。其他模型拒绝该保留标记。
+- 在该全仓模型下，独立标记价或资金费触发减仓且场所时间尚未到达时，Runtime 在派发前调用 [`MemoryVirtualActor::advance_reference(at)`](src/memory.rs)。`at` 为严格递增的 Unix 纳秒。该步留存 `REFERENCE` 原件，仅推进可见时间，挂单状态、成交及资金费经济水位保持不变。同一时刻的连续命令共用该步，其他模型或重复、倒退的时刻均拒绝。
+- Runtime 和 Execution 核对系统减仓依据、可见 MARK 和请求身份。[模拟场所](src/venue.rs)独立核对该标的已无其他活动委托、[本轮首笔开仓成交及可减仓量](src/projection.rs)。`LIQUIDATION` 必须全平，`ADL` 可以减去部分仓位。通过后按请求原价、原精度和全部请求量依次生成 `ACCEPTED` 和 `TRADE`，流动性为 `TAKER`。这些事实只反映冻结的模拟规则。
 - `OrderQueryPort/TradeQueryPort/AccountPort/PositionPort` 返回对应 Scope 的模拟场所投影。接收中订单尚无可用的规范 OrderView，对账返回不确定。支持明确 LONG/SHORT 的净持仓开平、模拟现金或数量预留，允许同日卖出可用数量。普通限价/市价和 DAY/GTC 以外的指令不获准；DAY 没有隐式日历或市场收盘时钟。可选 FeeEvidencePort 对已知订单返回空列表。
 - [对账](src/discovery.rs) 的 `reconcile/resolve` 使用同一个串行拥有的 Broker Journal 检查原命令与场所状态。只有已提交的对应 DISCOVERY 记录才能省略重复事实。原撤单被拒绝时，已存在的原订单仍按真实状态参与发现。Runtime 的逐条应用回执与最新订单视图参与收敛；缺失证据保持不确定，错误身份、篡改和不可读日志返回错误。
 
@@ -59,5 +62,7 @@
 ## 使用与验证
 
 [撮合模块单测](src/tests/matching.rs) 给出开盘买卖、输入重投、开闭不一致及普通 `NEXT_BAR` 固定滑点的逐笔预期。
+
+[受控减仓用例](tests/venue.rs)通过公开端口核对撤单、同刻减仓、精细标记价、部分减仓后全平、重开后的旧委托证据拒绝和原命令冷恢复。
 
 从 [Rust 端口集成用例](tests/venue.rs) 查看提交、驱动 Bar、查询、成交身份冲突、发布、UNKNOWN 对账、内存回放和恢复调用。运行 `python3 scripts/unit_tests.py --package onlyalpha-broker-virtual` 验证本库单测，运行 `python3 scripts/func_tests.py --package onlyalpha-broker-virtual --test venue` 验证端口功能。正常产品调用需由各自正式装配入口和权限检查接入。

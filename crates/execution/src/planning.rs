@@ -27,8 +27,13 @@ pub(crate) fn validate_admission_intent(request: &Value, side: &str) -> Result<(
     Ok(())
 }
 
-pub(crate) fn admission_quantity_precision(spec: &Value, request: &Value) -> Result<u8, Error> {
+pub(crate) fn admission_quantity_precision(
+    config: &Value,
+    spec: &Value,
+    request: &Value,
+) -> Result<u8, Error> {
     if (request["order_type"] != "MARKET"
+        && !crate::reduction::uses_mark_price(config, request)
         && request["price"]["precision"] != spec["price_precision"])
         || request["quantity"]["precision"] != spec["quantity_precision"]
     {
@@ -621,6 +626,11 @@ impl Components {
                 .unwrap_or(&payload["broker"]["record"]);
             let fill = &broker["payload"]["fill"];
             trade["schema_version"] = json!(3);
+            if crate::reduction::uses_mark_price(&self.config, request) {
+                trade["schema_version"] = json!(5);
+                trade["price_precision"] = fill["price"]["precision"].clone();
+                trade["mark_fact_id"] = request["metadata"]["mark_fact_id"].clone();
+            }
             trade["position_side"] = request["execution_intent"]["position_side"].clone();
             trade["trade"] = fill["trade_id"]["value"].clone();
             trade["venue_trade"] = fill["venue_trade_id"]["value"].clone();
@@ -893,7 +903,7 @@ impl Components {
             .iter()
             .find(|i| i["id"] == inst)
             .ok_or_else(|| err("EXECUTION_INSTRUMENT"))?;
-        let quantity_precision = admission_quantity_precision(spec, r)?;
+        let quantity_precision = admission_quantity_precision(&self.config, spec, r)?;
         id(&p["market"]["source_ref"])?;
         if p["market"]["verdict"] != "ACCEPT" || p["market"]["request_digest"] != hash(r) {
             return Err(err("EXECUTION_MARKET_ADMISSION"));
@@ -968,12 +978,19 @@ impl Components {
                 boundary(self.position.reservation_remainders(&inst))?,
             )?
         };
-        let cash_field = if self.config["schema_version"] == 3 {
-            "equity"
-        } else {
-            "cash"
+        let capacity = |family: &str, snapshot: &Value| -> Result<Value, Error> {
+            let cash = &snapshot[if perpetual { "equity" } else { "cash" }];
+            // 负权益是原账本事实，但不能作为非负资金容量出具。Risk 对无容量
+            // 证明的 OPEN 拒绝，CLOSE 仍逐笔检查持仓、分配、市场和显式限制。
+            if perpetual && dec(cash)? < BigDecimal::zero() {
+                return Ok(Value::Null);
+            }
+            Ok(envelope(
+                family,
+                json!({"schema_version":1,"status":snapshot["status"],"cash":cash}),
+            ))
         };
-        let views = json!({"schema_version":1,"account":envelope("ACCOUNT",json!({"schema_version":1,"status":account["status"],"cash":account[cash_field]})),"ledger":envelope("LEDGER",json!({"schema_version":1,"status":ledger["status"],"cash":ledger[cash_field]})),"position":envelope("POSITION",json!({"schema_version":1,"account_available":aq,"allocation_available":cq,"position_side":intent["position_side"],"position_mode":intent["position_mode"]})),"market":envelope("MARKET",json!({"schema_version":1,"request_digest":hash(&req),"verdict":"ACCEPT","code":"OK"}))});
+        let views = json!({"schema_version":1,"account":capacity("ACCOUNT", &account)?,"ledger":capacity("LEDGER", &ledger)?,"position":envelope("POSITION",json!({"schema_version":1,"account_available":aq,"allocation_available":cq,"position_side":intent["position_side"],"position_mode":intent["position_mode"]})),"market":envelope("MARKET",json!({"schema_version":1,"request_digest":hash(&req),"verdict":"ACCEPT","code":"OK"}))});
         let mut risk = self.risk.as_ref().clone();
         let evaluated = boundary(risk.apply(&self.risk_command(
             input,
