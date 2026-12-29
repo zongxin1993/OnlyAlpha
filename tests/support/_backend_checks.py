@@ -3458,7 +3458,20 @@ def verify_backend_targets(metadata):
         raise ValueError(f"Backend 测试目标缺失或未归类 {sorted(found ^ expected)}")
 
 
-def run_backend_tests(target, case, *, functional=False, lib_cases=None):
+USDM_HISTORY_CASE = ("runtime_generation::minute::probe::tests::"
+                     "official_usdm_five_days_settle_the_position_at_the_precise_midnight_cutoff")
+
+
+def run_usdm_history(directory, window):
+    root = Path(directory).resolve(strict=True)
+    if not (root / "manifest.json").is_file():
+        raise ValueError("缺少币安离线原件清单 manifest.json")
+    if window != "inputs" and not (window.isascii() and window.isdecimal() and 6 <= int(window) <= 730):
+        raise ValueError("扩窗天数应在 6 至 730 之间，核对两年输入请指定 inputs")
+    return run_backend_tests("lib", USDM_HISTORY_CASE, usdm_history=(str(root), window))
+
+
+def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_history=None):
     targets = BACKEND_TESTS if functional else BACKEND_UNITS
     if target is not None and target not in targets and not (functional and target == "api"):
         raise ValueError("目标不属于所选 Backend 测试类别")
@@ -3502,7 +3515,12 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None):
                 if not lib_cases <= selected:
                     raise ValueError("Backend 缺少登记的库单测")
                 selected = lib_cases
-            status = host.run({"RUST_TEST_THREADS": "1"}, selected=selected)
+            test_env = {"RUST_TEST_THREADS": "1"}
+            if usdm_history is not None:
+                if name != "lib" or selected != {USDM_HISTORY_CASE}:
+                    raise ValueError("扩窗原件仅供指定的永续回测单测读取")
+                test_env["ONLYALPHA_TEST_USDM_HISTORY"], test_env["ONLYALPHA_TEST_USDM_WINDOW"] = usdm_history
+            status = host.run(test_env, selected=selected)
             if status:
                 return status
             passed += len(selected)

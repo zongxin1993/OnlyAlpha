@@ -378,16 +378,10 @@ mod tests {
             }
         }
         refs["FUNDING"] = Value::Array((0..15).map(|i| simulated_funding(&id, i)).collect());
-        five_day_usdm_window(bars, refs, VERSION, "61050", "61060")
+        usdm_window(bars, refs, VERSION, "61050", "61060")
     }
 
-    fn five_day_usdm_window(
-        bars: Vec<Value>,
-        refs: Value,
-        version: &str,
-        buy: &str,
-        sell: &str,
-    ) -> Value {
+    fn usdm_window(bars: Vec<Value>, refs: Value, version: &str, buy: &str, sell: &str) -> Value {
         use crate::admission::{USDM_MINUTE_ENTRY, registry_for_executable};
         use onlyalpha_runtime::trading::backtest::{Source, single_instrument_input_binding};
         use onlyalpha_strategy::{
@@ -398,7 +392,9 @@ mod tests {
         let image = crate::factor_build::executable_fingerprint().unwrap();
         let profile = Profile::Usdm;
         let id: OnlyInstrumentId = profile.instrument().parse().unwrap();
+        let count = bars.len();
         let end = DAY + 7200 * MINUTE;
+        let start = end - count as i64 * MINUTE;
         let revision = hash(b"five-day-close");
         let decimal = |s: &str| StrategyParameter::Decimal(s.parse().unwrap());
         let manifest = registry_for_executable(image)
@@ -440,7 +436,7 @@ mod tests {
         .unwrap()
         .to_record();
         let model =
-            calculation::run_model(profile.name(), &Value::Null, &definition, None, DAY, end)
+            calculation::run_model(profile.name(), &Value::Null, &definition, None, start, end)
                 .unwrap();
         let close = bars
             .iter()
@@ -454,11 +450,11 @@ mod tests {
             &hash(b"simulated-binding"),
             &pin,
             0,
-            7200,
+            count.try_into().unwrap(),
         )
         .unwrap();
         let mut request = json!({"profile":profile.name(),"model":model,"definition":definition,
-            "start_ns":DAY,"end_ns":end,"artifact":image,"factors":{"close":{"revision":revision,"expression":"$close"}},
+            "start_ns":start,"end_ns":end,"artifact":image,"factors":{"close":{"revision":revision,"expression":"$close"}},
             "bar_revision":pin,"source":source.record(),"run_id":"65cc59a6-9ba0-4ab2-9370-5d04455e37f3",
             "generation":hash(b"simulated-generation"),"data_version":version});
         request["bars"] = bars;
@@ -470,19 +466,76 @@ mod tests {
     #[test]
     fn official_usdm_five_days_settle_the_position_at_the_precise_midnight_cutoff() {
         use calculation::official_history;
+
+        check_usdm_history(None, 5);
+        let dir = std::env::var_os("ONLYALPHA_TEST_USDM_HISTORY");
+        let window = std::env::var_os("ONLYALPHA_TEST_USDM_WINDOW");
+        assert_eq!(dir.is_some(), window.is_some());
+        if let Some(dir) = dir {
+            let root = std::path::Path::new(&dir);
+            let mode = window.unwrap().into_string().unwrap();
+            if mode == "inputs" {
+                official_history::verify_two_year_inputs(root);
+            } else {
+                let days = mode.parse().unwrap();
+                assert!((6..=730).contains(&days));
+                check_usdm_history(Some(root), days);
+            }
+        }
+    }
+
+    fn check_usdm_history(root: Option<&std::path::Path>, days: usize) {
+        use calculation::official_history;
         use std::io::Write;
 
         // 官方行情，受控零延迟时钟。限价只用于触发零点前后两次成交。
         let mut timer = calculation::Timing::start();
-        let (bars, refs) = official_history::usdm();
-        let request = five_day_usdm_window(bars, refs, official_history::VERSION, "45200", "45100");
+        let count = days * 1440;
+        let (bars, refs) = official_history::usdm(root, days);
+        assert_eq!(bars.len(), count);
+        let request = usdm_window(bars, refs, official_history::VERSION, "45200", "45100");
         timer.request_ready();
         let result = calculation::compute_timed(&request, &mut timer).unwrap();
         let size = onlyalpha_json::compact_bytes(&result).len();
         let output_end = std::time::Instant::now();
         calculation::validate_result(&request, &result).unwrap();
-        timer.report_history(output_end, 7200, 2);
-        writeln!(std::io::stderr().lock(), "usdm_result_bytes={size}").unwrap();
+        timer.report_history(output_end, count, 2);
+        writeln!(
+            std::io::stderr().lock(),
+            "usdm_days={days} usdm_result_bytes={size}"
+        )
+        .unwrap();
+
+        // 冻结优化前五日原件和经济序列。构建身份及其派生引用由各自的完整复演核对。
+        if days == 5 {
+            for (value, expected) in [
+                (
+                    &request["bars"],
+                    "18f21b1b70f7219c3e35c6a67eb2f3c1c52e038bc6a0d945c37a2206ce7a49e3",
+                ),
+                (
+                    &request["references"],
+                    "28ee5380b6de6ceb7f057d366dec0a5094fde28570b510adcd92a2e06c78d804",
+                ),
+                (
+                    &result["causal_evidence"]["observations"],
+                    "f2829a9ca354c8dddb343832f63859c63575d38d12d6fb913eaefbc2273ec7f9",
+                ),
+                (
+                    &result["close_curve"],
+                    "1093477d7337ca823183d6090166b79de07fa613d75dda91e1cde3f206520183",
+                ),
+                (
+                    &result["economic_result"]["runtime_performance"]["summary"],
+                    "43e364b1b926d2d039a055ca78c99e19566f567572722125d1b2f6ecac625c90",
+                ),
+            ] {
+                assert_eq!(
+                    onlyalpha_domain::execution_history::record_digest(value),
+                    expected
+                );
+            }
+        }
 
         let inputs = result["execution_facts"]["inputs"].as_array().unwrap();
         let mut fills = inputs.iter().filter(|row| row["op"] == "FILL");
@@ -498,22 +551,36 @@ mod tests {
         let benchmark = &result["close_curve"]["benchmark"]["funding"];
         let slots = benchmark["slots"].as_array().unwrap();
         let flows = result["execution_facts"]["funding"].as_object().unwrap();
-        assert_eq!(slots.len(), 15);
-        assert_eq!(flows.len(), 15);
+        let start = request["start_ns"].as_i64().unwrap();
+        assert_eq!(slots.len(), days * 3);
+        assert_eq!(flows.len(), slots.len());
+        let held = slots.len() - 3;
         for (i, slot) in slots.iter().enumerate() {
             let flow = &flows[slot["source_fact"].as_str().unwrap()];
-            assert_eq!(flow["applied_at"], DAY + (i as i64 * 480 + 1) * MINUTE);
+            assert_eq!(flow["applied_at"], start + (i as i64 * 480 + 1) * MINUTE);
             assert_eq!(
                 flow["cashflow"]["amount"],
-                if i == 12 { "-0.00118577" } else { "0.00000000" }
+                if i == held {
+                    "-0.00118577"
+                } else {
+                    "0.00000000"
+                }
             );
         }
         // 12 月 5 日 00:00:00.003 的结算 MARK 和费率同源。08:00 已平仓，只有持有基准收款。
-        assert_eq!(slots[12]["cutoff_ns"], FIFTH_DAY + 3_000_000);
-        assert_eq!(slots[12]["mark"], "45466.80000000");
-        assert_eq!(slots[12]["rate"], "0.00001304");
-        assert_eq!(slots[13]["amount"], "0.00194436");
-        assert_eq!(benchmark["net"], "-0.06711290");
+        assert_eq!(slots[held]["cutoff_ns"], FIFTH_DAY + 3_000_000);
+        assert_eq!(slots[held]["mark"], "45466.80000000");
+        assert_eq!(slots[held]["rate"], "0.00001304");
+        assert_eq!(slots[held + 1]["amount"], "0.00194436");
+        // 另按官方整页的定点数逐槽半偶舍入核算。基准在首槽尚未持仓。
+        match days {
+            5 => assert_eq!(benchmark["net"], "-0.06711290"),
+            10 => assert_eq!(benchmark["net"], "-0.17413377"),
+            15 => assert_eq!(benchmark["net"], "-0.23897351"),
+            30 => assert_eq!(benchmark["net"], "-0.54394923"),
+            730 => assert_eq!(benchmark["net"], "-17.02576462"),
+            _ => (),
+        }
         // 1000 + (45100 - 45200) × 0.002 - 双边 0.05% 手续费 - 资金费。
         let account = &result["economic_result"]["final_account"];
         assert_eq!(account["fees"], "0.09030000");

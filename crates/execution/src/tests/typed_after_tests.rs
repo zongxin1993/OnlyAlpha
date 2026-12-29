@@ -420,7 +420,10 @@ fn typed_constructor_rejects_wrong_owner_hash_complete_value_config_and_account_
                     body["projections"][selected]["result_hash"] =
                         json!(crate::model::hash(&body["projections"][selected]["result"],));
                 }
-                _ => after.config["generation"] = json!("f".repeat(64)),
+                _ => {
+                    std::sync::Arc::make_mut(&mut after.config)["generation"] =
+                        json!("f".repeat(64))
+                }
             }
             assert!(
                 Prepared::new_with_typed_after(body, after).is_err(),

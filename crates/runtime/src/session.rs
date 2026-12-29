@@ -35,7 +35,8 @@ pub(crate) fn sha(s: &str) -> bool {
 }
 #[derive(Clone, Debug)]
 pub struct RunConfiguration {
-    value: Value,
+    // 冻结后只读，任务及会话共享已核验的规范正文。
+    value: Arc<Value>,
     fingerprint: String,
 }
 impl RunConfiguration {
@@ -49,15 +50,17 @@ impl RunConfiguration {
         capital: &OnlyMoney,
         definition: &onlyalpha_strategy::definition::StrategyDefinition,
     ) -> Result<Self, Error> {
-        let mut record = Self::cash_backtest(
-            scope,
-            instrument,
-            initial_quote_cash,
-            cluster,
-            capital,
-            definition,
-        )?
-        .value;
+        let mut record = Arc::unwrap_or_clone(
+            Self::cash_backtest(
+                scope,
+                instrument,
+                initial_quote_cash,
+                cluster,
+                capital,
+                definition,
+            )?
+            .value,
+        );
         let spec = instrument.specification();
         let base = spec
             .base_currency()
@@ -120,7 +123,7 @@ impl RunConfiguration {
         value["admission_limits"] = json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"});
         Ok(Self {
             fingerprint: fingerprint(&value),
-            value,
+            value: Arc::new(value),
         })
     }
 
@@ -174,7 +177,7 @@ impl RunConfiguration {
         Components::new(value.clone())?;
         Ok(Self {
             fingerprint: fingerprint(&value),
-            value,
+            value: Arc::new(value),
         })
     }
     pub fn record(&self) -> &Value {

@@ -192,7 +192,7 @@ impl CompletionRecords {
 /// Technical component composition. Queries fail while a committed projection prefix is incomplete.
 pub struct Components {
     pub(crate) projection_data: bool,
-    pub(crate) config: Value,
+    pub(crate) config: Arc<Value>,
     pub(crate) precision: u8,
     pub(crate) perpetual_market: Option<Arc<crate::perpetual::PerpetualMarket>>,
     pub(crate) order: Arc<onlyalpha_order::Manager>,
@@ -203,6 +203,8 @@ pub struct Components {
     pub(crate) meta: Arc<Value>,
     // Only a finite cash session keeps the last owner and its exact record.
     pub(crate) working_settlement: Option<(Value, onlyalpha_settlement::Authority)>,
+    // 只在当前投影内复用估值时核实的保证金管理器。候选和恢复各自从原件开始。
+    pub(crate) working_margin: Option<(Value, onlyalpha_margin::Manager)>,
     pub(crate) cash_owners: Option<CashOwners>,
     // Supplied only after checking the original Run, venue, inputs and policy.
     pub(crate) next_open_model: Option<Arc<Value>>,
@@ -213,11 +215,11 @@ pub struct Components {
         Arc<std::sync::Mutex<Option<Arc<crate::reconciliation::ReconciliationData>>>>,
     payload_cache: std::sync::OnceLock<(std::sync::Arc<Vec<Value>>, Vec<String>)>,
     // Configuration-derived data only; never Store/source or Ready authority.
-    genesis_cache: std::sync::Arc<std::sync::OnceLock<(Value, Vec<String>)>>,
+    genesis_cache: Arc<std::sync::OnceLock<(Arc<Value>, Vec<String>)>>,
 }
 impl Components {
     pub fn new(config: Value) -> Result<Self, Error> {
-        Self::build(config, None)
+        Self::build(Arc::new(config), None)
     }
     /// Same immutable, previously verified composition with no event history.
     /// Only used to reconstruct the opening ledger in a completed transcript.
@@ -279,9 +281,9 @@ impl Components {
         {
             return Err(err("EXECUTION_NEXT_OPEN_BINDING"));
         }
-        Self::build(config, Some(Arc::new(model)))
+        Self::build(Arc::new(config), Some(Arc::new(model)))
     }
-    fn build(config: Value, next_open_model: Option<Arc<Value>>) -> Result<Self, Error> {
+    fn build(config: Arc<Value>, next_open_model: Option<Arc<Value>>) -> Result<Self, Error> {
         let fields = [
             "engine",
             "runtime",
@@ -309,7 +311,7 @@ impl Components {
         }
         let account_version = match config["schema_version"].as_u64() {
             Some(5) if next_open_model.is_some() => {
-                let mut shape = config.clone();
+                let mut shape = config.as_ref().clone();
                 shape["schema_version"] = json!(1);
                 let fields = fields
                     .into_iter()
@@ -331,7 +333,7 @@ impl Components {
                 4
             }
             Some(4) => {
-                let mut shape = config.clone();
+                let mut shape = config.as_ref().clone();
                 if minute {
                     shape
                         .as_object_mut()
@@ -562,9 +564,10 @@ impl Components {
                 onlyalpha_risk::Manager::new(rc)
             })?),
             next_open_model,
-            config: config.clone(),
+            config,
             meta: Arc::new(meta),
             working_settlement: None,
+            working_margin: None,
             cash_owners: None,
             sequence: 0,
             pending: None,
@@ -603,6 +606,7 @@ impl Components {
             meta: self.meta.clone(),
             next_open_model: self.next_open_model.clone(),
             working_settlement: None,
+            working_margin: None,
             cash_owners: self.cash_owners.clone(),
             sequence: self.sequence,
             pending: self.pending.clone(),
@@ -1163,7 +1167,7 @@ impl Components {
         }
     }
     pub fn checkpoint(&self) -> Result<Value, Error> {
-        let mut checkpoint = json!({"schema_version":1,"config":self.config,"sequence":self.sequence,"pending":self.pending.as_ref().map(|(id,i)|json!([id,i]))});
+        let mut checkpoint = json!({"schema_version":1,"config":self.configuration(),"sequence":self.sequence,"pending":self.pending.as_ref().map(|(id,i)|json!([id,i]))});
         checkpoint
             .as_object_mut()
             .expect("checkpoint object")
@@ -1179,14 +1183,14 @@ impl Components {
             return Err(err("EXECUTION_CHECKPOINT_DIGEST"));
         }
         row(v, &["config", "sequence", "pending", "components"])?;
-        if v["config"] != self.config {
+        if v["config"] != *self.config {
             return Err(err("EXECUTION_CHECKPOINT_CONTEXT"));
         }
         let ps = v["components"]
             .as_array()
             .filter(|a| a.len() == 6)
             .ok_or_else(|| err("EXECUTION_CHECKPOINT_COMPONENTS"))?;
-        let mut fresh = Self::new(self.config.clone())?;
+        let mut fresh = Self::build(Arc::clone(&self.config), None)?;
         for (i, p) in ps.iter().enumerate() {
             fresh.install_payload(i, p)?;
         }

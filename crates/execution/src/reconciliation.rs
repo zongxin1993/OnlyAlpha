@@ -41,7 +41,7 @@ struct FeeFoldData {
 }
 #[derive(Debug)]
 struct ComparisonData {
-    config: Value,
+    config: Arc<Value>,
     precision: u8,
     // The immutable six-value codec image contains these exact Account/Ledger
     // arguments. Pointer equality is deliberately stricter than value equality.

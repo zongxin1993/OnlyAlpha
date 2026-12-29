@@ -93,6 +93,56 @@ fn apply_original(
 }
 
 #[test]
+fn reusing_perpetual_sources_and_margin_keeps_candidate_and_restore_isolation() {
+    use std::sync::Arc;
+
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let (first, second) = (&sample["inputs"][0], &sample["inputs"][5]);
+    let mark = &second["payload"]["fact"];
+    let rate = &sample["inputs"][6]["payload"]["fact"];
+    let raw = json!({"at":mark["ts_event"],"price":mark["value"]["value"],"rate":rate["rate"]})
+        .to_string();
+    let rows = json!([{"raw_sha256":digest(raw.as_bytes()),"raw":raw,"facts":[mark,rate]}]);
+    let mut config = sample["config"].clone();
+    config["perpetual"]["source_cut_sha256"] = json!(hash(&rows));
+    config["perpetual"]["source_rows"] = rows;
+    let mut live = Components::new(config.clone()).unwrap();
+    let initial = live.checkpoint().unwrap();
+    let cut = live.funding_cut().unwrap();
+    assert!(cut.contains_same_row(mark, rate));
+    assert!(Arc::ptr_eq(&cut, &live.funding_cut().unwrap()));
+    let mut rejected = live.clone_data();
+    live.apply_operation(first).unwrap();
+    assert!(live.working_margin.is_some());
+    let mut cold = live.clone_data();
+    assert!(cold.working_margin.is_none());
+    assert!(Arc::ptr_eq(&live.config, &cold.config));
+    assert!(Arc::ptr_eq(&cut, &cold.funding_cut().unwrap()));
+
+    // 前缀相同、且有已核实的估值状态时，篡改正文也必须走完整恢复并拒绝。
+    let before = live.checkpoint().unwrap();
+    rejected.apply_operation(first).unwrap();
+    assert!(rejected.working_margin.is_some());
+    Arc::make_mut(&mut rejected.meta)["margin_authority"]["capacity"] = json!(511);
+    assert!(rejected.apply_operation(second).is_err());
+    assert!(rejected.working_margin.is_none());
+    assert_eq!(live.checkpoint().unwrap(), before);
+
+    live.apply_operation(second).unwrap();
+    cold.apply_operation(second).unwrap();
+    assert_eq!(live.checkpoint().unwrap(), cold.checkpoint().unwrap());
+    live.restore(&initial, &hash(&initial)).unwrap();
+    assert_eq!(live.checkpoint().unwrap(), initial);
+    assert!(live.working_margin.is_none());
+    assert!(!Arc::ptr_eq(&cut, &live.funding_cut().unwrap()));
+    config["perpetual"]["source_rows"][0]["raw"] = json!("changed");
+    assert!(Components::new(config).is_err());
+}
+
+#[test]
 fn original_of_a_revised_mark_requires_exact_first_visibility() {
     let sample: Value = serde_json::from_str(include_str!(
         "../../../../test-data/execution/linear-perpetual.json"

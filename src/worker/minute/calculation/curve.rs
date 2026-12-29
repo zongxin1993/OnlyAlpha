@@ -22,7 +22,14 @@ pub(super) fn reference_rows(
         "MINUTE_ROLES",
     )?;
     let count = checked(usize::try_from((end - start) / MINUTE))?;
-    let mut rows = Vec::with_capacity(count * 2 + 3);
+    // 仅按窗口推导最多可能出现的结算槽，实际逐槽时刻和数量仍在下方复核。
+    let slots = count.div_ceil((INTERVAL / MINUTE) as usize);
+    let capacity = count
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(slots))
+        .ok_or("MINUTE_REFERENCE_COUNT")?;
+    let mut rows = Vec::new();
+    checked(rows.try_reserve_exact(capacity))?;
     for (role, kind) in [
         ("MARK", OnlyReferencePriceKind::Mark),
         ("INDEX", OnlyReferencePriceKind::Index),

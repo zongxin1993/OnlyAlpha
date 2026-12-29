@@ -76,9 +76,28 @@
 | 事务持锁未决、确定回滚、服务端已提交但响应丢失 | 持锁时不能读到部分发布，回滚不留正式结果。分别截断 [`COMMIT` 回执与后续事务状态查询](../../src/storage/postgres/session.rs)的响应。未知时停止派发并按原 Run 观察，已提交时只有一个获胜 Attempt、四个逻辑成员和一致终态 |
 | 批间取消生效、租约失效、宿主重启 | 已取消作业不发布候选，旧持有人不能覆盖新赢家。已完成发布不被迟到取消撤销。重算用原冻结输入，重启冷读不重跑策略 |
 
+## 如何限制长回测的内存
+
+### 开源工程的做法和反例
+
+| 一手证据 | 对本工程的启示 | 要验证的故障 |
+| --- | --- | --- |
+| NautilusTrader [多路输入问题 #4832](https://github.com/nautechsystems/nautilus_trader/issues/4832) 和[修复 #4897](https://github.com/nautechsystems/nautilus_trader/pull/4897)将多路行情改为惰性归并。[回放实现](https://github.com/nautechsystems/nautilus_trader/blob/0cb395908b1f7b7fc7886284aaf54217cc870624/crates/backtest/src/node.rs#L614-L821)维持同一引擎，并延续边界上的同刻事件 | 成交柱、MARK、INDEX、FUNDING 要一起限量。以原始可见时间和既有排序交付，保留跨片订单、保证金、结算去重与因子状态 | 单路能流式，多路却先全取。边界切开成交和结算，导致漏记、重复入账或提前排空 |
+| LEAN [订阅生产](https://github.com/QuantConnect/Lean/blob/master/Engine/DataFeeds/SubscriptionUtils.cs#L143-L204)和[调度](https://github.com/QuantConnect/Lean/blob/master/Engine/DataFeeds/WorkScheduling/WeightedWorkQueue.cs#L130-L170)按积压量控制读取。[#10418](https://github.com/QuantConnect/Lean/issues/10418)报告读者内存耗尽后交付了不完整的数据 | 下游未归还额度时暂停预读。仅在行数、末时点、全部原件摘要及结束标记同时匹配时承认完成 | 读取中断、末页缺失、取消、慢写。检查错误传递、预留归还、无残缺发布 |
+| Backtrader [exactbars](https://www.backtrader.com/docu/memory-savings/memory-savings/)按指标所需历史长度保留窗口。Freqtrade [回测装配](https://github.com/freqtrade/freqtrade/blob/fd9507962be699bd37c31e6c92c92d4c4b40579d/freqtrade/optimize/backtesting.py#L510-L564)还有数据表转列表的物化步骤 | 保留算子内核的滚动状态，避免把已经分批读取的输入再次收集成全长多份对象。原始证据独立保留 | 预热跨片、长期持仓、没有交易的长区间。检查读者释放后是否仍有会话或结果持有全量副本 |
+| [DuckDB 内存管理](https://duckdb.org/2024/07/09/memory-management)区分流式输入和会随历史增长的中间状态。[DataFusion 预留](https://docs.rs/datafusion/latest/datafusion/execution/memory_pool/struct.MemoryReservation.html)让额度跟随所有者并在释放时归还 | 复用现有 MemoryManager，分别计量解压、解码、在途、执行和输出。外存暂存受正式部署和恢复约束 | 等行数不同字节、多个队列同时占满、提交前失败、独立复核时重新拼回大对象 |
+
+NautilusTrader [#5237](https://github.com/nautechsystems/nautilus_trader/pull/5237) 和 [#5238](https://github.com/nautechsystems/nautilus_trader/pull/5238) 分别移除快照和结算时的历史复制。[#5242](https://github.com/nautechsystems/nautilus_trader/issues/5242) 还报告了去重键随资金费边界增长的问题。验证时同时比较空仓、跨槽持仓和密集成交，核对重复结算拒绝、每槽现金流与持仓。减少一次复制只能消除对应开销，仍须量测长期持有的对象。
+
+### 在现有契约内验证切片
+
+1. 先按 UTC 日对齐四路，验证相邻片连续、原件身份和每槽结算时点。[离线扩窗](../testing.md#永续分钟回测离线扩窗)的输入核验模式消费当天后释放，月档只保留当前月，资金费保留三份只读响应及时间索引。连续回测仍要装配完整输入。[日封存复核](../../src/market_source/references.rs)借用当天行，按原紧凑字节顺序更新摘要。
+2. 将 1 GiB 作为工作集实验目标。先从不预读开始，同时计入当前解压缓冲、解码对象、待交付与待写页。保留额度给相邻行情和同刻结算。分别测目标前一字节、恰好达到目标和超出一字节，必要时缩小物理页，不能以切片目标拒绝合法历史。分开报告逻辑用量、进程峰值和完整结果大小。
+3. [管道](../../src/worker/pipe/minute_pages.rs)会重组输入，[Runtime](../../crates/runtime/src/trading/backtest/inputs.rs)和执行配置仍持有完整历史。[结果封装](../../src/worker/minute.rs)与[冷读预算](../../src/publication/query.rs)也涉及多份原件。验证全程限量须让同一任务按需读页、只在真实终点排空、分块写出四个逻辑成员并流式复核。比较分段前后的原始顺序、规范字节、摘要、账户及统计。跨进程丢失按原冻结输入重算。
+
 ## 优化先看哪几处
 
-1. **永续参考价装配。** [`reference_rows`](../../src/worker/minute/calculation/curve.rs)按 `2 × 分钟数 + 3` 预留后逐行克隆 MARK、INDEX 和资金费。731 天按现行规则要放 2,107,473 行，初始请求只预留 2,105,283 行。先量取实际容量变化和原件、副本共存峰值。若确有代价，可按已验证的窗口与规则推导槽数，检查算术溢出后一次预留，不能按未验证的外部声明扩容。
+1. **永续参考价装配。** [`reference_rows`](../../src/worker/minute/calculation/curve.rs)按窗口分钟数及最多可能出现的结算槽数核算容量，一次预留 MARK、INDEX 和资金费行。逐条核对实际时间与完整性。执行候选共享只读配置，独立恢复仍重新验证。扩窗时结合[离线输入核验](../testing.md#永续分钟回测离线扩窗)区分单份记录下界、多个副本共存和进程峰值。
 2. **输入和冷读峰值。** [管道接收](../../src/worker/pipe/minute_pages.rs)会重组完整输入，[块读取器](../../src/storage/postgres/publication/blocks.rs)会拼回完整正文。分页限制单次交接大小，不保证整个任务内存恒定。分开记录父端、子端、复演、四成员编码和冷读峰值。若 SQL 往返占主导，再比较同一快照内按块号和字节预算有序分批读取。
 3. **资金费重算成本。** [`check_funding`](../../src/worker/minute/calculation/curve.rs)逐槽遍历成交并查找原订单。当前定时策略交易稀疏，先记录实际扫描量。只有量测支持时才考虑按原序推进仓位游标、一次建立订单索引。保留同毫秒拒绝、原件绑定和逐槽独立复核。
 

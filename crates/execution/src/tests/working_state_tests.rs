@@ -802,7 +802,7 @@ fn cash_work_reuses_only_its_exact_settlement_prefix() {
         );
     }
     assert_eq!(SETTLEMENT_RESTORES.with(|count| count.get()), 0);
-    work.owners.config["generation"] = json!("b".repeat(64));
+    Arc::make_mut(&mut work.owners.config)["generation"] = json!("b".repeat(64));
     assert!(work.owners.settlement_owner().is_err());
     work.owners.config = cold.config.clone();
     Arc::make_mut(&mut work.owners.meta)["settlement_authority"]["orders"] = json!({});

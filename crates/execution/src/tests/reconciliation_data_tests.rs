@@ -170,7 +170,7 @@ fn warm_memo_cannot_hide_missing_flags_unknown_or_foreign_actual_source() {
         );
     }
     let mut foreign = Components::new(config()).unwrap();
-    foreign.config["generation"] = json!("f".repeat(64));
+    Arc::make_mut(&mut foreign.config)["generation"] = json!("f".repeat(64));
     foreign.reconciliation_data = Arc::clone(&history.components.reconciliation_data);
     let store = Observed::new(history.store.rows.clone());
     assert_eq!(

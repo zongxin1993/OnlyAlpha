@@ -373,7 +373,7 @@ impl Components {
             } else {
                 requested
             };
-        let mut value = json!({"schema_version":1,"semantic_version":"BACKTEST_RESULT@1","completion_scope":"EXECUTION_TRANSCRIPT","scope":self.config,"manifest":manifest,
+        let mut value = json!({"schema_version":1,"semantic_version":"BACKTEST_RESULT@1","completion_scope":"EXECUTION_TRANSCRIPT","scope":self.configuration(),"manifest":manifest,
             "run":{"status":status,"requested_outcome":outcome,"initial_time":manifest["initial_time"],"final_time":manifest["final_time"]},
             "execution":{"order_count":orders.rows().as_array().ok_or_else(||err("RESULT_ORDER_STATE"))?.len()}});
         value["final_account"] = account;

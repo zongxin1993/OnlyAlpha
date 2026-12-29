@@ -570,7 +570,7 @@ fn verify_finite_result(
         configuration,
         &inputs,
         &applied,
-        market_cut.as_ref(),
+        market_cut.as_deref(),
     )?;
     let occurrences = expected_occurrences(&applied, &verified_trades, perpetual_epoch.is_some())?;
     let by_cause = applied.into_iter().collect();

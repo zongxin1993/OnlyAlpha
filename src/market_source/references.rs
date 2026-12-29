@@ -438,7 +438,7 @@ pub(crate) fn check_commitments(
     series: Option<&Value>,
 ) -> Result<()> {
     if source["kind"] != "RECORDED_RANGE" {
-        return check_day(source, seals, series);
+        return check_day(source, seals, series, None);
     }
     let days = daily_seals(source, seals)?;
     if let Some(all) = series {
@@ -453,15 +453,7 @@ pub(crate) fn check_commitments(
         }
     }
     for (i, (day, proof)) in days.into_iter().enumerate() {
-        let mut slice = json!({});
-        if let Some(all) = series {
-            for role in ROLES {
-                let count = if role == "FUNDING" { 3 } else { 1440 };
-                let rows = all[role].as_array().ok_or(Error::Corrupt)?;
-                slice[role] = Value::Array(rows[i * count..(i + 1) * count].to_vec());
-            }
-        }
-        check_day(&day, proof, series.map(|_| &slice))?;
+        check_day(&day, proof, series, Some(i))?;
     }
     Ok(())
 }
@@ -489,7 +481,42 @@ fn daily_seals<'a>(source: &Value, seals: &'a Value) -> Result<Vec<(Value, &'a V
     Ok(parts.into_iter().zip(items).collect())
 }
 
-fn check_day(source: &Value, seals: &Value, series: Option<&Value>) -> Result<()> {
+// 与签发时 [fact_ids, rows] 的紧凑正文完全一致。只保留借用的 ID 和一条行编码。
+fn reference_digest(rows: &[Value]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let ids = rows
+        .iter()
+        .map(|row| {
+            let fact = row["facts"]
+                .as_array()
+                .and_then(|facts| facts.last())
+                .ok_or(Error::Corrupt)?;
+            text(fact, "fact_id")?;
+            Ok(&fact["fact_id"])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut digest = Sha256::new();
+    digest.update(b"[");
+    digest.update(onlyalpha_json::compact_array(&ids));
+    digest.update(b",[");
+    for (i, row) in rows.iter().enumerate() {
+        if i != 0 {
+            digest.update(b",");
+        }
+        digest.update(onlyalpha_json::compact_bytes(row));
+    }
+    digest.update(b"]]");
+    Ok(onlyalpha_domain::execution_history::digest_hex(
+        &digest.finalize(),
+    ))
+}
+
+fn check_day(
+    source: &Value,
+    seals: &Value,
+    series: Option<&Value>,
+    day: Option<usize>,
+) -> Result<()> {
     window(source)?;
     exact_fields(seals, &ROLES)?;
     if let Some(all) = series {
@@ -528,25 +555,14 @@ fn check_day(source: &Value, seals: &Value, series: Option<&Value>) -> Result<()
             return Err(Error::Corrupt);
         }
         if let Some(all) = series {
-            let rows = all[role]
-                .as_array()
-                .filter(|rows| rows.len() == expected)
-                .ok_or(Error::Corrupt)?;
-            let ids = rows
-                .iter()
-                .map(|row| {
-                    text(
-                        row["facts"]
-                            .as_array()
-                            .and_then(|facts| facts.last())
-                            .ok_or(Error::Corrupt)?,
-                        "fact_id",
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if e["rows_sha256"]
-                != sha256_hex(&onlyalpha_json::compact_array(&[&json!(ids), &all[role]]))
-            {
+            let rows = all[role].as_array().ok_or(Error::Corrupt)?;
+            let slice = if let Some(index) = day {
+                // check_commitments 已验证完整长度，按封存日期借用本日，绝不复制整段 JSON。
+                &rows[index * expected..(index + 1) * expected]
+            } else {
+                rows.as_slice()
+            };
+            if slice.len() != expected || e["rows_sha256"] != reference_digest(slice)? {
                 return Err(Error::Corrupt);
             }
         }
@@ -608,6 +624,35 @@ mod tests {
             proofs.push(proof);
         }
         (source, Value::Array(proofs), all)
+    }
+
+    #[test]
+    fn borrowed_day_matches_the_original_seal_encoding_and_rejects_an_incomplete_fact() {
+        let ids = json!(["报价\\\"\\n", "B"]);
+        let mut rows = json!([{"facts":[{"fact_id":"m"},{"fact_id":ids[0]}],"raw":"a,b"},
+            {"facts":[{"fact_id":"B"}],"value":"-0.00000001"}]);
+        let original = sha256_hex(&onlyalpha_json::compact_array(&[&ids, &rows]));
+        assert_eq!(
+            reference_digest(rows.as_array().unwrap()).unwrap(),
+            original
+        );
+        rows[1]["value"] = json!("0.00000001");
+        assert_ne!(
+            reference_digest(rows.as_array().unwrap()).unwrap(),
+            original
+        );
+        for missing in [Value::Null, json!("")] {
+            rows[1]["facts"][0]["fact_id"] = missing;
+            assert!(matches!(
+                reference_digest(rows.as_array().unwrap()),
+                Err(Error::Invalid)
+            ));
+        }
+        rows[0]["facts"] = json!([]);
+        assert!(matches!(
+            reference_digest(rows.as_array().unwrap()),
+            Err(Error::Corrupt)
+        ));
     }
 
     #[test]

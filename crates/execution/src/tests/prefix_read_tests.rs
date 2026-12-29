@@ -212,14 +212,14 @@ fn execution_genesis_memo_recomputes_changed_config_and_rejects_invalid_config()
     configuration["capitals"]["cluster"] = json!("2000.00");
     let expected = Components::genesis_payload_hashes(&configuration).unwrap();
     assert_ne!(expected, original);
-    components.config = configuration;
+    components.config = configuration.into();
     assert_eq!(
         components.cached_genesis_payload_hashes().unwrap(),
         expected
     );
-    components.config = Value::Null;
+    components.config = Value::Null.into();
     assert!(components.cached_genesis_payload_hashes().is_err());
-    components.config = support::config();
+    components.config = support::config().into();
     assert_eq!(
         components.cached_genesis_payload_hashes().unwrap(),
         original

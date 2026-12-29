@@ -58,6 +58,8 @@ fn curve(s: &Value, n: &BigDecimal) -> Result<(BigDecimal, BigDecimal), Error> {
     Ok((a, m))
 }
 pub(crate) struct PerpetualMarket {
+    // 与编译规则同属本份不可变配置。只复用已核验原件，不复用任何时点的选取结果。
+    cut: Arc<crate::MarketSourceCut>,
     rules: OnlyStaticLimitRules,
     compiled_at: OnlyUtcDateTime,
     ordinary_marks: BTreeSet<String>,
@@ -111,7 +113,10 @@ impl PerpetualMarket {
     }
 }
 
-fn verified_limit_rules(t: &Value) -> Result<PerpetualMarket, Error> {
+fn verified_limit_rules(
+    t: &Value,
+    cut: Arc<crate::MarketSourceCut>,
+) -> Result<PerpetualMarket, Error> {
     let raw = t["compiled_policy_json"]
         .as_str()
         .ok_or_else(|| err("EXECUTION_LIMIT_RULE_IDENTITY"))?;
@@ -132,6 +137,7 @@ fn verified_limit_rules(t: &Value) -> Result<PerpetualMarket, Error> {
         return Err(err("EXECUTION_LIMIT_RULE_IDENTITY"));
     }
     Ok(PerpetualMarket {
+        cut,
         rules,
         compiled_at: policy.compiled_at,
         ordinary_marks: BTreeSet::new(),
@@ -195,9 +201,9 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
     ] {
         fp(&t[key])?;
     }
-    let cut = funding_source_cut(cfg)?;
-    let mut market = verified_limit_rules(t)?;
-    let references = cut
+    let mut market = verified_limit_rules(t, Arc::new(funding_source_cut(cfg)?))?;
+    let references = market
+        .cut
         .reference_observations(
             text(&t["instrument"])?,
             text(&t["source"])?,
@@ -555,13 +561,8 @@ pub(crate) fn validate_metadata(
     }
     let mut boundaries = json!({});
     let funding = rows("funding")?;
-    let cut = (!funding.is_empty())
-        .then(|| funding_source_cut(cfg))
-        .transpose()?;
+    let cut = market.cut.as_ref();
     for (id, row) in funding {
-        let cut = cut
-            .as_ref()
-            .expect("presence of funding row requires source cut");
         let raw = &row["fact"];
         let mark_id = text(&row["mark_fact_id"])?;
         let applied = marks.get(mark_id);
@@ -868,8 +869,11 @@ impl Components {
         }
         Ok(())
     }
-    pub(crate) fn funding_cut(&self) -> Result<crate::MarketSourceCut, Error> {
-        funding_source_cut(&self.config)
+    pub(crate) fn funding_cut(&self) -> Result<Arc<crate::MarketSourceCut>, Error> {
+        self.perpetual_market
+            .as_ref()
+            .map(|market| Arc::clone(&market.cut))
+            .ok_or_else(|| err("EXECUTION_PERPETUAL_CONFIGURATION"))
     }
     pub(crate) fn contract_multiplier(&self) -> Result<BigDecimal, Error> {
         if self.config["schema_version"] == 3 {
@@ -1493,14 +1497,26 @@ impl Components {
         Ok(())
     }
     fn mark_margin(&mut self, input: &Value) -> Result<(), Error> {
-        let mut owner = self.margin_owner()?;
+        // 开仓、成交和撤单也会更新记录。即使数量相同，原文变化也要重新恢复。
+        let record = &self.meta["margin_authority"];
+        let (mut checkpoint, mut owner) = match self.working_margin.take() {
+            Some((saved, owner))
+                if saved == *record
+                    && saved["config"] == crate::components::margin_config(&self.config) =>
+            {
+                (saved, owner)
+            }
+            _ => (record.clone(), self.margin_owner()?),
+        };
         let effects = self.mark_margin_effects(input, &mut owner)?;
         if !effects.is_empty() {
             for effect in &effects {
                 self.project_margin(input, effect)?;
             }
-            Arc::make_mut(&mut self.meta)["margin_authority"] = owner.checkpoint();
+            checkpoint = owner.checkpoint();
+            Arc::make_mut(&mut self.meta)["margin_authority"] = checkpoint.clone();
         }
+        self.working_margin = Some((checkpoint, owner));
         Ok(())
     }
     pub(crate) fn mark_margin_effects(
