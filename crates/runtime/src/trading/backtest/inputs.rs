@@ -202,14 +202,13 @@ fn ohlcv(bar: &OnlyBar) -> [(&'static str, &onlyalpha_domain::numeric::OnlyDecim
     ]
 }
 
-fn append_values(cohort: &mut Cohort, bar: &OnlyBar) -> Result<(), Error> {
+fn append_values(cohort: &mut Cohort, bar: &OnlyBar) {
     for (field, value) in ohlcv(bar) {
         cohort
             .entry(field.into())
             .or_default()
-            .push(Some(boundary(value.to_string().parse())?));
+            .push(Some(value.as_big_decimal().clone()));
     }
-    Ok(())
 }
 
 fn minute_input_pin(source: &Source, pages: &[String]) -> String {
@@ -633,7 +632,7 @@ impl SingleInstrumentReplay {
                     .map_err(|_| err("SOURCE_BOUND"))?;
             }
             axis.push(OnlyTimestamp::from_datetime(*bar.ts_init()));
-            append_values(&mut cohort, &bar)?;
+            append_values(&mut cohort, &bar);
             facts.push(MarketInput::from_source(
                 id.clone(),
                 row as u64 + 1,

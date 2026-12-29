@@ -473,6 +473,18 @@ fn finite_source_records_each_open_and_close_once_even_after_redelivery() {
         bar.open().to_record()
     ]);
     let close = json!(["BAR", 1, bar.to_record()]);
+    assert_eq!(
+        trace[1].fingerprint(),
+        digest(&json!([
+            "SIMULATION_SOURCE_STEP_V1",
+            trace[0].fingerprint(),
+            2,
+            close,
+            0,
+            "",
+            null
+        ]))
+    );
     let expected = [open, close, trace[0].record(), trace[1].record()]
         .iter()
         .map(onlyalpha_json::compact_len)

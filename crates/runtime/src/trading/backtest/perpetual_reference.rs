@@ -11,8 +11,13 @@ use onlyalpha_domain::{
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, sync_channel},
+    },
+    thread::{Builder, Scope, ScopedJoinHandle},
 };
 
 #[derive(Default)]
@@ -73,9 +78,18 @@ fn pair_key(record: &Value, time: &Value) -> String {
     ]))
 }
 
-// 绑定到同一份已核实的冻结配置。只解出当前 MARK 和 INDEX 页，结算时钟另行归并。
+// 单次交付只含一个角色的物理页切片。首行号绑定到完整冻结数组。
+type ReferencePage = Result<VecDeque<Value>, Error>;
+
+enum PageSource {
+    Frozen(Arc<Value>),
+    // 保留场所的 Sync 约束。唯一写者通过 get_mut 取页，不与其他线程抢读。
+    Prefetched(Mutex<Receiver<(usize, ReferencePage)>>),
+}
+
+// 主线程保留当前 MARK 和 INDEX 页及唯一可见游标，结算时钟另行归并。
 struct MinuteFrames {
-    configuration: crate::RunConfiguration,
+    source: PageSource,
     start: u64,
     count: usize,
     next: usize,
@@ -83,30 +97,99 @@ struct MinuteFrames {
 }
 
 impl MinuteFrames {
+    fn new(configuration: Arc<Value>, start: u64, count: usize) -> Self {
+        Self {
+            source: PageSource::Frozen(configuration),
+            start,
+            count,
+            next: 0,
+            pages: Default::default(),
+        }
+    }
+
     fn at(&self) -> Option<u64> {
         (self.next < self.count).then(|| self.start + (self.next as u64 + 1) * 60_000_000_000)
     }
-    fn take(&mut self) -> Result<[Value; 2], Error> {
-        let source = &self.configuration.record()["perpetual"]["source_rows"];
+
+    fn read_page(configuration: &Value, start: usize, limit: usize) -> ReferencePage {
+        let source = &configuration["perpetual"]["source_rows"];
         let invalid = || err("PERPETUAL_REFERENCE_SOURCE");
         let total = usize::try_from(source["count"].as_u64().ok_or_else(invalid)?)
             .map_err(|_| invalid())?;
+        let end = (start + ECONOMIC_PAGE_ROWS - start % ECONOMIC_PAGE_ROWS).min(limit);
+        let mut page = VecDeque::with_capacity(end - start);
+        for row in economic_page_range(source, total, start..end).map_err(|_| invalid())? {
+            let mut row = row.map_err(|_| invalid())?;
+            let facts = row["facts"].as_array_mut().ok_or_else(invalid)?;
+            if facts.len() != 1 {
+                return Err(invalid());
+            }
+            page.push_back(facts.pop().ok_or_else(invalid)?);
+        }
+        Ok(page)
+    }
+
+    fn prefetch<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope Scope<'scope, 'env>,
+    ) -> Result<ScopedJoinHandle<'scope, ()>, Error> {
+        let PageSource::Frozen(configuration) = &self.source else {
+            return Err(err("PERPETUAL_REFERENCE_PREFETCH_STATE"));
+        };
+        if self.next != 0 {
+            return Err(err("PERPETUAL_REFERENCE_PREFETCH_STATE"));
+        }
+        let configuration = Arc::clone(configuration);
+        let count = self.count;
+        let (send, receive) = sync_channel(0);
+        let worker = Builder::new()
+            .spawn_scoped(scope, move || {
+                let mut read = [0, 0];
+                // INDEX 起点可能在物理页中间。先读更早耗尽的一路，同刻按 take 的
+                // 顺序先 MARK 后 INDEX。零容量交接让解码线程至多领先一个页切片。
+                loop {
+                    let role = usize::from(read[1] < read[0]);
+                    if read[role] == count {
+                        break;
+                    }
+                    let offset = role * count;
+                    let start = offset + read[role];
+                    let page = Self::read_page(&configuration, start, offset + count);
+                    let len = page.as_ref().map_or(0, VecDeque::len);
+                    if send.send((start, page)).is_err() || len == 0 {
+                        break;
+                    }
+                    read[role] += len;
+                }
+            })
+            .map_err(|_| err("PERPETUAL_REFERENCE_PREFETCH_START"))?;
+        self.source = PageSource::Prefetched(Mutex::new(receive));
+        Ok(worker)
+    }
+
+    fn take(&mut self) -> Result<[Value; 2], Error> {
+        let invalid = || err("PERPETUAL_REFERENCE_SOURCE");
         let mut next = [Value::Null, Value::Null];
-        // INDEX 首行通常位于页中。两路分别消费至物理页尾，避免反复解码相邻页。
         for (role, page) in self.pages.iter_mut().enumerate() {
             if page.is_empty() {
                 let offset = role * self.count;
                 let start = offset + self.next;
-                let end = (start + ECONOMIC_PAGE_ROWS - start % ECONOMIC_PAGE_ROWS)
-                    .min(offset + self.count);
-                for row in economic_page_range(source, total, start..end).map_err(|_| invalid())? {
-                    let mut row = row.map_err(|_| invalid())?;
-                    let facts = row["facts"].as_array_mut().ok_or_else(invalid)?;
-                    if facts.len() != 1 {
-                        return Err(invalid());
+                *page = match &mut self.source {
+                    PageSource::Frozen(configuration) => {
+                        Self::read_page(configuration, start, offset + self.count)?
                     }
-                    page.push_back(facts.pop().ok_or_else(invalid)?);
-                }
+                    PageSource::Prefetched(receive) => {
+                        let (first, decoded) = receive
+                            .get_mut()
+                            .map_err(|_| err("PERPETUAL_REFERENCE_PREFETCH_STATE"))?
+                            .recv()
+                            .map_err(|_| err("PERPETUAL_REFERENCE_PREFETCH_CLOSED"))?;
+                        if first != start {
+                            return Err(invalid());
+                        }
+                        decoded?
+                    }
+                };
             }
             next[role] = page.pop_front().ok_or_else(invalid)?;
         }
@@ -211,13 +294,11 @@ impl PerpetualReferences {
             {
                 return Err(err("PERPETUAL_REFERENCE_SOURCE"));
             }
-            Some(MinuteFrames {
-                configuration: session.configuration().clone(),
-                start: sample_start,
-                count: rows / 2,
-                next: 0,
-                pages: Default::default(),
-            })
+            Some(MinuteFrames::new(
+                session.configuration().shared_record(),
+                sample_start,
+                rows / 2,
+            ))
         } else {
             let scope = |key: &str| {
                 terms[key]
@@ -267,6 +348,16 @@ impl PerpetualReferences {
         })
     }
 
+    pub(super) fn prefetch<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope Scope<'scope, 'env>,
+    ) -> Result<Option<ScopedJoinHandle<'scope, ()>>, Error> {
+        self.minutes
+            .as_mut()
+            .map(|minutes| minutes.prefetch(scope))
+            .transpose()
+    }
+
     pub(super) fn next_frame(&self) -> Option<(u64, bool)> {
         let scheduled = self.frames.front().map(|(at, frame)| (*at, frame.clock));
         match self.minutes.as_ref().and_then(MinuteFrames::at) {
@@ -298,21 +389,18 @@ impl PerpetualReferences {
         if let Some(minutes) = &mut self.minutes
             && minutes.at() == Some(at)
         {
-            let [a, b] = minutes.take()?;
-            let read = |raw: &Value| {
-                OnlyReferencePriceFact::from_record(raw)
-                    .map_err(|_| err("PERPETUAL_REFERENCE_SOURCE"))
-            };
-            let mut pair = [(read(&a)?, a), (read(&b)?, b)];
-            pair.sort_by(|(left, _), (right, _)| left.stable_order().cmp(&right.stable_order()));
-            for (fact, raw) in pair {
-                if nanos(*fact.ts_init())? != at {
+            let [mark, index] = minutes.take()?;
+            let visible = OnlyTimestamp::from_unix_nanos(at.into())
+                .to_datetime_exact()
+                .map_err(|_| err("PERPETUAL_REFERENCE_SOURCE"))?
+                .to_string();
+            // 冻结切片已逐行核对领域对象。同一时刻各一路时，stable_order 固定为
+            // INDEX、MARK。修订和历史配对只出现在下方非分钟帧。
+            for (kind, raw) in [("INDEX", index), ("MARK", mark)] {
+                if raw["kind"] != kind || raw["ts_init"] != visible || raw["ts_event"] != visible {
                     return Err(err("PERPETUAL_REFERENCE_SOURCE"));
                 }
-                owner.apply_finite_reference(&raw, actor.broker(), at, None)?;
-                if raw["kind"] == "MARK" {
-                    self.last_mark = Some(fact);
-                }
+                owner.apply_finite_reference(Cow::Owned(raw), actor.broker(), at, None)?;
             }
         }
         self.last_visible = self.last_visible.max(at);
@@ -323,7 +411,7 @@ impl PerpetualReferences {
                 .fact(mark.fact_id())
                 .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?;
             if raw["kind"] == "INDEX" {
-                owner.apply_finite_reference(raw, actor.broker(), at, None)?;
+                owner.apply_finite_reference(Cow::Borrowed(raw), actor.broker(), at, None)?;
                 continue;
             }
             let id = mark.fact_id().to_string();
@@ -334,7 +422,7 @@ impl PerpetualReferences {
             if paired && older_slot {
                 self.historic_marks.insert(id.clone());
             } else {
-                match owner.apply_finite_reference(raw, actor.broker(), at, None) {
+                match owner.apply_finite_reference(Cow::Borrowed(raw), actor.broker(), at, None) {
                     Ok(()) if !older_slot => self.last_mark = Some(mark),
                     Ok(()) => {}
                     Err(error)
@@ -435,7 +523,12 @@ impl PerpetualReferences {
                 .funding_history_at(&funding.cutoff, now)
                 .map_err(|error| Error(error.to_string()))
                 .and_then(|history| {
-                    owner.apply_finite_reference(rate, actor.broker(), now, Some((mark, &history)))
+                    owner.apply_finite_reference(
+                        Cow::Borrowed(rate),
+                        actor.broker(),
+                        now,
+                        Some((mark, &history)),
+                    )
                 });
             match result {
                 Ok(()) => {
@@ -518,3 +611,7 @@ impl PerpetualReferences {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/perpetual_reference.rs"]
+mod tests;

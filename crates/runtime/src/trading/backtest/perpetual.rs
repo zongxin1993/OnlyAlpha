@@ -135,6 +135,46 @@ pub struct PerpetualBacktestTask<'a> {
 }
 
 impl PerpetualBacktestTask<'_> {
+    /// 从首行执行有限任务，预读只处理已冻结的输入，不推进经济时钟。
+    /// 任务在作用域内消费并释放，正常返回、提前终止和验页错误均须回收两路读者。
+    pub fn with_page_prefetch<T>(
+        mut self,
+        run: impl for<'task> FnOnce(PerpetualBacktestTask<'task>) -> T,
+    ) -> Result<T, Error> {
+        let replay = self.task.source().source();
+        if replay.next_row != 0 {
+            return Err(err("MINUTE_PREFETCH_STARTED"));
+        }
+        if matches!(replay.panel, ReplayPanel::Full(_)) {
+            return Ok(run(self));
+        }
+        std::thread::scope(move |scope| {
+            let ReplayPanel::Minute { bars, .. } = &self.task.source().source().panel else {
+                unreachable!("paged replay")
+            };
+            let bar_reader = bars.prefetch(scope)?;
+            let references = self
+                .task
+                .execution_mut()
+                .venue_mut()
+                .prefetch_references(scope);
+            // 初始化第二路失败也要先释放第一路的接收端，再等待生产者退出。
+            let (result, quotes) = match references {
+                Ok(quotes) => (Ok(run(self)), quotes),
+                Err(error) => {
+                    drop(self);
+                    (Err(error), None)
+                }
+            };
+            let bars_ok = bar_reader.join().is_ok();
+            let quotes_ok = quotes.is_none_or(|reader| reader.join().is_ok());
+            if !bars_ok || !quotes_ok {
+                return Err(err("MINUTE_PREFETCH_WORKER"));
+            }
+            result
+        })
+    }
+
     /// 推进同一份冻结输入，并逐条交付已处理的事件。
     pub fn run(
         &mut self,
@@ -186,7 +226,8 @@ pub(super) struct VerifiedPerpetualStrategy(());
 struct PerpetualStrategy<'a> {
     callback: InstrumentCallback<'a>,
     replay: &'a dyn MinuteReplay,
-    observe: &'a DecisionObserver<'a>,
+    bars: Option<SharedMinuteCursor<'a>>,
+    observe: Option<&'a DecisionObserver<'a>>,
 }
 
 type DecisionObserver<'a> = dyn Fn(
@@ -194,6 +235,7 @@ type DecisionObserver<'a> = dyn Fn(
         &ReadonlyAccountState,
         &[OpenOrder],
         &InstrumentDecision,
+        &str,
     ) -> Result<(), Error>
     + Sync
     + 'a;
@@ -234,7 +276,14 @@ impl StrategyPort for PerpetualStrategy<'_> {
         if decision.quantity().is_some() {
             return Err(err("PERPETUAL_EXPLICIT_INTENT_REQUIRED"));
         }
-        (self.observe)(&factors, account, &orders, &decision)?;
+        if let Some(observe) = self.observe {
+            let index = observed - 1;
+            let identity = match &self.bars {
+                Some(bars) => bars.current_identity(index)?,
+                None => self.replay.flat()?.inputs().records()[index].identity(),
+            };
+            observe(&factors, account, &orders, &decision, &identity)?;
+        }
         Ok(decision.order_intent().cloned().into_iter().collect())
     }
 }
@@ -246,11 +295,11 @@ impl OnlyAlphaRuntime {
         &self,
         request: PerpetualBacktestRequest<'a>,
     ) -> Result<PerpetualBacktestTask<'a>, Error> {
-        self.backtest_perpetual_observed(request, &|_, _, _, _| Ok(()))
+        self.perpetual_task(request, None)
     }
 
     /// 在原回调交付后、委托准入前同步核对真实可见输入和原决定，含维持决定。
-    /// 观察者不替代策略，也不能改写意图。核对失败中止该次回放。
+    /// 最后一项是已交付原柱的 MarketInput 身份。观察者不能改写意图，核对失败中止回放。
     pub fn backtest_perpetual_observed<'a>(
         &self,
         request: PerpetualBacktestRequest<'a>,
@@ -260,9 +309,18 @@ impl OnlyAlphaRuntime {
             &ReadonlyAccountState,
             &[OpenOrder],
             &InstrumentDecision,
+            &str,
         ) -> Result<(), Error>
                 + Sync
             ),
+    ) -> Result<PerpetualBacktestTask<'a>, Error> {
+        self.perpetual_task(request, Some(observe))
+    }
+
+    fn perpetual_task<'a>(
+        &self,
+        request: PerpetualBacktestRequest<'a>,
+        observe: Option<&'a DecisionObserver<'a>>,
     ) -> Result<PerpetualBacktestTask<'a>, Error> {
         let config = request.configuration.record();
         let run = request.binding.record();
@@ -310,7 +368,7 @@ impl OnlyAlphaRuntime {
                 .ok_or_else(|| err("PERPETUAL_VENUE"))?,
             inputs: &venue_pin,
         };
-        let (mut replay, mut venue) = match view {
+        let (mut replay, mut venue, observer_bars) = match view {
             MinuteView::Flat(r) => {
                 let panel = r.panel();
                 let venue = MemoryBacktestVenue::new(
@@ -325,10 +383,11 @@ impl OnlyAlphaRuntime {
                 (
                     FrozenReplay::new(panel, panel.snapshot(), panel.content_digest())?,
                     venue,
+                    None,
                 )
             }
             MinuteView::Paged(r) => {
-                let bars = SharedMinuteCursor::new(r);
+                let bars = SharedMinuteCursor::new(r, observe.is_some());
                 let venue = MemoryBacktestVenue::paged(
                     request.configuration,
                     kernel,
@@ -337,6 +396,7 @@ impl OnlyAlphaRuntime {
                     request.terminal_at,
                     expected,
                 )?;
+                let observer_bars = observe.map(|_| bars.clone());
                 (
                     FrozenReplay {
                         panel: ReplayPanel::Minute {
@@ -348,6 +408,7 @@ impl OnlyAlphaRuntime {
                         verified_perpetual_strategy: None,
                     },
                     venue,
+                    observer_bars,
                 )
             }
         };
@@ -370,6 +431,7 @@ impl OnlyAlphaRuntime {
             PerpetualStrategy {
                 callback,
                 replay: request.replay,
+                bars: observer_bars,
                 observe,
             },
             execution,

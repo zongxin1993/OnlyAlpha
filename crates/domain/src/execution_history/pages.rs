@@ -1,6 +1,6 @@
 //! 冻结分钟经济结果 V2。行号是从零开始的全局位置，页界不参与交易决策。
 use super::{HistoryError, record_array_digest};
-use onlyalpha_json::{compact_matches, compact_text, parse_record};
+use onlyalpha_json::{compact_text, parse_compact_record};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -93,10 +93,7 @@ fn decode_page(page: &Value, first: usize, count: usize) -> Result<Vec<Value>, H
     {
         return Err(invalid);
     }
-    let value = parse_record(bytes, bytes.len()).map_err(|_| invalid)?;
-    if !compact_matches(&value, bytes) {
-        return Err(invalid);
-    }
+    let value = parse_compact_record(bytes, MAX_PAGE_BYTES).map_err(|_| invalid)?;
     match value {
         Value::Array(rows) if rows.len() == count => Ok(rows),
         _ => Err(invalid),

@@ -165,6 +165,15 @@ impl AdmissionPreview {
 
 impl Components {
     pub(crate) fn validate_planning_input(&self, input: &Value) -> Result<u64, Error> {
+        self.validate_input_size(input, None)
+    }
+
+    // measured 只来自本库对同一原件的规范编码，不能使用调用方声称的长度。
+    pub(crate) fn validate_input_size(
+        &self,
+        input: &Value,
+        measured: Option<usize>,
+    ) -> Result<u64, Error> {
         const FIELDS: &[&str] = &[
             "engine",
             "runtime",
@@ -191,7 +200,7 @@ impl Components {
         } else {
             row(input, FIELDS)?;
         }
-        if onlyalpha_json::compact_len(input) > 65536 {
+        if measured.unwrap_or_else(|| onlyalpha_json::compact_len(input)) > 65536 {
             return Err(err("EXECUTION_INPUT_BOUND"));
         }
         for f in [
@@ -386,7 +395,7 @@ impl Components {
     }
     pub(crate) fn apply_operation(&mut self, input: &Value) -> Result<(), Error> {
         if self.config["schema_version"] == 3 {
-            return self.perpetual_operation(input);
+            return self.perpetual_operation(input, None).map(|_| ());
         }
         match text(&input["op"])? {
             "ADMIT" => self.admit(input)?,

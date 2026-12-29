@@ -16,7 +16,7 @@ pub use parse::{
     parse, parse_value, parse_value_with_work_limit, parse_with_work_limit, raw_object_fields,
     record_fields,
 };
-pub use record::{parse_record, validate_record};
+pub use record::{parse_compact_record, parse_record, validate_record};
 #[cfg(all(feature = "schema", not(target_arch = "wasm32")))]
 mod schema;
 #[cfg(all(feature = "schema", not(target_arch = "wasm32")))]

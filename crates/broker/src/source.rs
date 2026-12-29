@@ -1,7 +1,7 @@
 //! 确定性模拟来源的原输入、经济钟和出生事实校验；不执行场所撮合。
 use crate::{
     BrokerCommand, Error, Fact, Scope, digest,
-    model::{err, integer},
+    model::{err, integer, sha},
 };
 use bigdecimal::num_bigint::BigInt;
 use onlyalpha_domain::{
@@ -75,26 +75,131 @@ pub fn source_step_digest(
     outputs: &str,
     witness: Option<&str>,
 ) -> String {
-    // 直接借用完整输入，保持原七项规范数组的编码与顺序。
-    onlyalpha_domain::execution_history::record_array_digest([
-        &json!("SIMULATION_SOURCE_STEP_V1"),
-        &json!(previous),
-        &json!(sequence),
-        input,
-        &json!(facts),
-        &json!(outputs),
-        &json!(witness),
-    ])
+    step_digest(previous, sequence, facts, outputs, witness, |writer| {
+        serde_json::to_writer(writer, input)?;
+        Ok(())
+    })
+}
+
+// 原七项数组只切换输入的写法。外部记录必须由本次读取的原文重新生成。
+fn step_digest(
+    previous: &str,
+    sequence: u64,
+    facts: u64,
+    outputs: &str,
+    witness: Option<&str>,
+    write_input: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> String {
+    onlyalpha_domain::execution_history::stream_digest(|writer| {
+        writer.write_all(br#"["SIMULATION_SOURCE_STEP_V1","#)?;
+        serde_json::to_writer(&mut *writer, previous)?;
+        writer.write_all(b",")?;
+        serde_json::to_writer(&mut *writer, &sequence)?;
+        writer.write_all(b",")?;
+        write_input(writer)?;
+        writer.write_all(b",")?;
+        serde_json::to_writer(&mut *writer, &facts)?;
+        writer.write_all(b",")?;
+        serde_json::to_writer(&mut *writer, outputs)?;
+        writer.write_all(b",")?;
+        serde_json::to_writer(&mut *writer, &witness)?;
+        writer.write_all(b"]")
+    })
+    .expect("validated source step")
+}
+
+/// 本机模拟场所正在处理的一根原柱。类型、原文和字节计量由同一次构造绑定。
+pub struct SourceBar<'a> {
+    bar: &'a OnlyBar,
+    input: Value,
+    bytes: Vec<u8>,
+    fingerprint: String,
+}
+
+impl<'a> SourceBar<'a> {
+    pub fn new(sequence: u64, bar: &'a OnlyBar) -> Self {
+        let input = Value::Array(vec![json!("BAR"), json!(sequence), bar.to_record()]);
+        let mut bytes = Vec::with_capacity(1024);
+        bytes.extend_from_slice(br#"["BAR","#);
+        serde_json::to_writer(&mut bytes, &sequence).expect("bar sequence");
+        bytes.push(b',');
+        let start = bytes.len();
+        serde_json::to_writer(&mut bytes, &input[2]).expect("bar record");
+        let fingerprint = sha(&bytes[start..]);
+        bytes.push(b']');
+        Self {
+            bar,
+            input,
+            bytes,
+            fingerprint,
+        }
+    }
+
+    pub fn bar(&self) -> &OnlyBar {
+        self.bar
+    }
+    pub fn input(&self) -> &Value {
+        &self.input
+    }
+    pub fn encoded_len(&self) -> usize {
+        self.bytes.len()
+    }
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// 来源序步与原柱序号分开。出生事实按原序绑定，不接收调用方提供的摘要。
+    pub fn step<'b>(
+        &'b self,
+        previous: &'b str,
+        sequence: u64,
+        facts: &'b [(Fact, Value)],
+    ) -> BarStep<'b> {
+        let mut outputs = String::new();
+        for (fact, at) in facts {
+            outputs = source_fact_link(&outputs, fact, at);
+        }
+        let hash = step_digest(
+            previous,
+            sequence,
+            facts.len() as u64,
+            &outputs,
+            None,
+            |writer| writer.write_all(&self.bytes),
+        );
+        BarStep {
+            bar: self,
+            previous,
+            sequence,
+            facts,
+            hash,
+        }
+    }
+}
+
+/// 只借用本次输入和完整出生事实，不能从外部摘要或冷读记录构造。
+pub struct BarStep<'a> {
+    bar: &'a SourceBar<'a>,
+    previous: &'a str,
+    sequence: u64,
+    facts: &'a [(Fact, Value)],
+    hash: String,
+}
+impl BarStep<'_> {
+    pub fn fingerprint(&self) -> &str {
+        &self.hash
+    }
 }
 
 pub fn source_input_time(previous: &BigInt, scope: &Scope, input: &Value) -> Result<BigInt, Error> {
-    input_clocks(previous, scope, input).map(|(visible, _)| visible)
+    input_clocks(previous, scope, input, None).map(|(visible, _)| visible)
 }
 
 fn input_clocks(
     previous: &BigInt,
     scope: &Scope,
     input: &Value,
+    local: Option<&OnlyBar>,
 ) -> Result<(BigInt, Option<BigInt>), Error> {
     let mut event = None;
     let row = input.as_array().ok_or_else(|| err("BROKER_SOURCE_INPUT"))?;
@@ -126,7 +231,13 @@ fn input_clocks(
             if row[1].as_u64().is_none_or(|n| n == 0) {
                 return Err(err("BROKER_SOURCE_BAR"));
             }
-            let bar = OnlyBar::from_record(&row[2]).map_err(|_| err("BROKER_SOURCE_BAR"))?;
+            let decoded;
+            let bar = if let Some(bar) = local {
+                bar
+            } else {
+                decoded = OnlyBar::from_record(&row[2]).map_err(|_| err("BROKER_SOURCE_BAR"))?;
+                &decoded
+            };
             if !bar.is_closed() {
                 return Err(err("BROKER_SOURCE_BAR"));
             }
@@ -188,6 +299,25 @@ pub struct SourceHistory {
     observation_after_visibility: bool,
 }
 
+fn source_closure(
+    binding: &str,
+    sequence: u64,
+    hash: &str,
+    visible: &BigInt,
+    clock: &BigInt,
+) -> Value {
+    let number = |v: &BigInt| {
+        v.to_string()
+            .parse::<onlyalpha_json::Number>()
+            .expect("validated integer")
+    };
+    json!({
+        "schema_version": 1, "source_binding": binding, "sequence": sequence, "hash": hash,
+        "visible_at_ns": number(visible), "clock_ns": number(clock),
+        "economic_through_ns": number(&(clock - BigInt::from(1))),
+    })
+}
+
 impl SourceHistory {
     pub fn new(
         scope: Scope,
@@ -230,6 +360,18 @@ impl SourceHistory {
     where
         I: IntoIterator<Item = Result<(Fact, Value), Error>>,
     {
+        self.accept(step, facts, None)
+    }
+
+    fn accept<I>(
+        &mut self,
+        step: SourceStep<'_>,
+        facts: I,
+        local: Option<&OnlyBar>,
+    ) -> Result<(), Error>
+    where
+        I: IntoIterator<Item = Result<(Fact, Value), Error>>,
+    {
         let SourceStep {
             sequence,
             previous,
@@ -244,7 +386,7 @@ impl SourceHistory {
         if self.drained && input[0] != "PUBLISHED" {
             return Err(err("BROKER_SOURCE_AFTER_DRAIN"));
         }
-        let (now, event) = input_clocks(&self.now, &self.scope, input)?;
+        let (now, event) = input_clocks(&self.now, &self.scope, input, local)?;
         let economic_clock = match input[0].as_str() {
             Some("BAR") => self
                 .economic_clock
@@ -269,7 +411,9 @@ impl SourceHistory {
             count = count
                 .checked_add(1)
                 .ok_or_else(|| err("BROKER_SOURCE_COUNT"))?;
-            outputs = source_fact_link(&outputs, &fact, &stream_at);
+            if local.is_none() {
+                outputs = source_fact_link(&outputs, &fact, &stream_at);
+            }
             if raw["kind"] == "TRADE"
                 && let Some((cutoff, _)) = &self.boundary
             {
@@ -287,8 +431,11 @@ impl SourceHistory {
                 }
             }
         }
-        let actual = source_step_digest(previous, sequence, input, count, &outputs, witness);
-        if count != expected_count || actual != expected_hash {
+        if count != expected_count
+            || (local.is_none()
+                && source_step_digest(previous, sequence, input, count, &outputs, witness)
+                    != expected_hash)
+        {
             return Err(err("BROKER_SOURCE_STEP_DIGEST"));
         }
         for (id, fp) in born {
@@ -296,19 +443,21 @@ impl SourceHistory {
                 return Err(err("BROKER_SOURCE_DUPLICATE_BIRTH"));
             }
         }
-        if let Some((boundary, visible)) = &self.boundary {
-            let through = &economic_clock - BigInt::from(1);
-            if self.closure.is_none()
-                && through >= BigInt::from(boundary.through_ns())
-                && &visible_at <= visible
-            {
-                self.closure = Some(
-                    json!({"schema_version":1,"source_binding":self.binding,"sequence":sequence,"hash":actual,"visible_at_ns":visible_at.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"clock_ns":economic_clock.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling"),"economic_through_ns":through.to_string().parse::<onlyalpha_json::Number>().expect("integer spelling")}),
-                );
-            }
+        if let Some((boundary, visible)) = &self.boundary
+            && self.closure.is_none()
+            && economic_clock > BigInt::from(boundary.through_ns())
+            && &visible_at <= visible
+        {
+            self.closure = Some(source_closure(
+                &self.binding,
+                sequence,
+                expected_hash,
+                &visible_at,
+                &economic_clock,
+            ));
         }
         self.sequence = sequence;
-        self.head = actual;
+        self.head = expected_hash.to_owned();
         self.now = now;
         self.economic_clock = economic_clock;
         self.visible_at = visible_at;
@@ -381,9 +530,15 @@ impl SourceHistory {
 /// never replays a caller's SQL/Journal rows to issue a funding view.
 pub struct SourceTimeline {
     base: SourceHistory,
-    prefixes: BTreeMap<BigInt, Value>,
+    prefixes: BTreeMap<BigInt, SourcePrefix>,
     trades: BTreeMap<String, SourceTrade>,
     observed: BTreeMap<String, BigInt>,
+}
+
+struct SourcePrefix {
+    sequence: u64,
+    hash: String,
+    visible_at: BigInt,
 }
 
 struct SourceTrade {
@@ -413,10 +568,35 @@ impl SourceTimeline {
     ) -> Result<(), Error> {
         let sequence = step.sequence;
         self.base.accept_step(step, facts.iter().cloned().map(Ok))?;
-        let now = self.base.now.clone();
-        let economic = self.base.economic_clock.clone();
-        let visible = self.base.visible_at.clone();
-        self.prefixes.entry(economic.clone()).or_insert_with(||json!({"schema_version":1,"source_binding":self.base.binding,"sequence":sequence,"hash":self.base.head,"visible_at_ns":visible.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"clock_ns":economic.to_string().parse::<onlyalpha_json::Number>().expect("validated integer"),"economic_through_ns":(&economic-BigInt::from(1)).to_string().parse::<onlyalpha_json::Number>().expect("validated integer")}));
+        self.record_prefix(sequence, facts)
+    }
+
+    /// 模拟器只可提交本库从本次原柱、前驱和出生事实生成的不可变来源步。
+    pub fn accept_bar(&mut self, sealed: BarStep<'_>) -> Result<(), Error> {
+        let step = SourceStep {
+            sequence: sealed.sequence,
+            previous: sealed.previous,
+            input: sealed.bar.input(),
+            fact_count: sealed.facts.len() as u64,
+            hash: sealed.fingerprint(),
+            protocol_hash: None,
+        };
+        self.base.accept(
+            step,
+            sealed.facts.iter().cloned().map(Ok),
+            Some(sealed.bar.bar()),
+        )?;
+        self.record_prefix(sealed.sequence, sealed.facts)
+    }
+
+    fn record_prefix(&mut self, sequence: u64, facts: &[(Fact, Value)]) -> Result<(), Error> {
+        self.prefixes
+            .entry(self.base.economic_clock.clone())
+            .or_insert_with(|| SourcePrefix {
+                sequence,
+                hash: self.base.head.clone(),
+                visible_at: self.base.visible_at.clone(),
+            });
         for (index, (fact, _)) in facts.iter().enumerate() {
             if fact.record()["kind"] == "TRADE"
                 && self
@@ -424,7 +604,7 @@ impl SourceTimeline {
                     .insert(
                         fact.identity().into(),
                         SourceTrade {
-                            born: now.clone(),
+                            born: self.base.now.clone(),
                             digest: digest(&fact.record()),
                             occurrence: (sequence, index),
                         },
@@ -463,7 +643,7 @@ impl SourceTimeline {
     ) -> Result<SourceHistory, Error> {
         let at = BigInt::from(cutoff.through_ns());
         let seen = BigInt::from(visible);
-        let (_, closure) = self
+        let (economic, prefix) = self
             .prefixes
             .range((
                 std::ops::Bound::Excluded(at.clone()),
@@ -471,7 +651,7 @@ impl SourceTimeline {
             ))
             .next()
             .ok_or_else(|| err("BROKER_ECONOMIC_PREFIX_UNPROVEN"))?;
-        if integer(&closure["visible_at_ns"], false)? > seen {
+        if prefix.visible_at > seen {
             return Err(err("BROKER_ECONOMIC_PREFIX_UNPROVEN"));
         }
         let mut trades = BTreeMap::new();
@@ -511,7 +691,13 @@ impl SourceTimeline {
             visible_at: self.base.visible_at.clone(),
             drained: self.base.drained,
             boundary: Some((cutoff.clone(), seen)),
-            closure: Some(closure.clone()),
+            closure: Some(source_closure(
+                &self.base.binding,
+                prefix.sequence,
+                &prefix.hash,
+                &prefix.visible_at,
+                economic,
+            )),
             boundary_trades: trades,
             first_observations: observations,
             observation_after_visibility: late,

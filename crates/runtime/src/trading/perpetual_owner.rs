@@ -26,7 +26,11 @@ use onlyalpha_domain::{
 use onlyalpha_execution::MarketSourceCut;
 use onlyalpha_strategy::callback::OpenOrder;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 const DAY_NS: u64 = 86_400_000_000_000;
 
@@ -44,7 +48,7 @@ pub struct PerpetualSessionOwner {
     quantity_precision: u8,
     market: Option<OnlyTimestamp>,
     funding_pending: bool,
-    applied_source_facts: BTreeMap<String, usize>,
+    applied_source_facts: HashMap<String, usize>,
 }
 
 impl PerpetualSessionOwner {
@@ -115,7 +119,7 @@ impl PerpetualSessionOwner {
             quantity_precision,
             market: None,
             funding_pending: false,
-            applied_source_facts: BTreeMap::new(),
+            applied_source_facts: HashMap::new(),
         })
     }
 
@@ -270,22 +274,7 @@ impl PerpetualSessionOwner {
         Ok(())
     }
 
-    pub(super) fn apply_mark(
-        &mut self,
-        fact: &Value,
-        broker: &MemoryBroker,
-        visible_ns: u64,
-    ) -> Result<()> {
-        self.apply_reference(
-            "MARK",
-            json!({"schema_version":1,"fact":fact}),
-            broker,
-            visible_ns,
-            None,
-        )
-    }
-
-    pub(super) fn apply_funding(
+    fn apply_funding(
         &mut self,
         fact: &Value,
         mark: &Value,
@@ -344,7 +333,7 @@ impl EconomicOwner for PerpetualSessionOwner {
             return Err(error("MEMORY_PERPETUAL_ACCOUNT_FUTURE"));
         }
         let account = self.session.account_snapshot()?;
-        let state = self.session.position_order_view()?;
+        let state = self.session.position_order_book()?;
         let mut positions = Vec::new();
         let instrument = self.instrument.to_string();
         for row in state["position_allocations"]
@@ -392,6 +381,9 @@ impl EconomicOwner for PerpetualSessionOwner {
     ) -> Result<Vec<OpenOrder>> {
         if instrument != &self.instrument {
             return Err(error("MEMORY_PERPETUAL_MARKET_SCOPE"));
+        }
+        if self.session.no_active_orders_at(at)? {
+            return Ok(Vec::new());
         }
         let book = self.session.portfolio_book(at, vec![instrument.clone()])?;
         Ok(book.open_orders().to_vec())
@@ -534,22 +526,22 @@ impl EconomicOwner for PerpetualSessionOwner {
 
     fn apply_finite_reference(
         &mut self,
-        fact: &Value,
+        fact: Cow<'_, Value>,
         broker: &MemoryBroker,
         visible_ns: u64,
         funding: Option<(&Value, &SourceHistory)>,
     ) -> Result<()> {
-        match funding {
-            Some((mark, history)) => self.apply_funding(fact, mark, broker, visible_ns, history),
-            None if fact["kind"] == "INDEX" => self.apply_reference(
-                "INDEX",
-                json!({"schema_version":1,"fact":fact}),
-                broker,
-                visible_ns,
-                None,
-            ),
-            None => self.apply_mark(fact, broker, visible_ns),
+        if let Some((mark, history)) = funding {
+            return self.apply_funding(fact.as_ref(), mark, broker, visible_ns, history);
         }
+        let op = if fact["kind"] == "INDEX" {
+            "INDEX"
+        } else {
+            "MARK"
+        };
+        let mut payload = json!({"schema_version":1});
+        payload["fact"] = fact.into_owned();
+        self.apply_reference(op, payload, broker, visible_ns, None)
     }
 }
 

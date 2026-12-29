@@ -6,6 +6,8 @@ pub(super) const BUDGET: usize = 1 << 30;
 const SLOT: usize = size_of::<(String, Value)>();
 pub(super) const ROW: usize = 128 * SLOT + 4096;
 pub(crate) const BAR_WINDOW: usize = 1440 * (size_of::<OnlyBar>() + ROW);
+// 观察和复核游标可各自保留当前页的逐柱 SHA-256 十六进制文本。
+const BAR_IDENTITIES: usize = 1440 * (size_of::<String>() + 64);
 
 pub(crate) fn slots_and_text(value: &Value) -> usize {
     SLOT + match value {
@@ -24,17 +26,25 @@ pub(crate) fn slots_and_text(value: &Value) -> usize {
 }
 
 // 两路报价各保存一个身份与原文摘要。资金费保留结算 MARK、费率和时钟，
-// 报价页由按需读取的两个游标持有。小窗按原 V1 身份生成时间轴和五列数值。
+// 当前两路报价各一页，预读线程最多暂存下一物理页。成交柱共用当前页和下一页；
+// 冷读不并行预取，两套成交柱窗口分别由独立游标使用。
 pub(super) fn runtime_workspace(count: usize) -> Option<usize> {
     let panel_rows = if count <= 65_536 { count } else { 1440 };
     let sources = count.checked_mul(2 * size_of::<[[u8; 32]; 2]>())?;
     let settlement = count.div_ceil(480).checked_mul(2 * ROW)?;
     let pages = count.div_ceil(1440).checked_mul(256)?;
     let panel = panel_rows.checked_mul(1024)?;
-    let quote = 2 * (128 * ROW + (2 << 20));
-    [sources, settlement, pages, panel, quote, 2 * BAR_WINDOW]
-        .into_iter()
-        .try_fold(0usize, usize::checked_add)
+    let quote = 3 * (128 * ROW + (2 << 20));
+    [
+        sources,
+        settlement,
+        pages,
+        panel,
+        quote,
+        2 * (BAR_WINDOW + BAR_IDENTITIES),
+    ]
+    .into_iter()
+    .try_fold(0usize, usize::checked_add)
 }
 
 // 每个阶段只有一个额度，包含已接收的原件及下一页暂存。宿主作业总预算另行核对。
@@ -161,7 +171,9 @@ fn count_source_indices_and_both_cursors_in_one_pool() {
             .is_ok()
     );
     assert!(active.reserve_workspace(BUDGET - cost).is_err());
-    assert!(cost >= 2 * BAR_WINDOW + two_years * 128);
+    assert!(
+        cost >= 2 * (BAR_WINDOW + BAR_IDENTITIES) + 3 * (128 * ROW + (2 << 20)) + two_years * 128
+    );
     assert!(runtime_workspace(usize::MAX).is_none());
     let pool = MemoryManager::new(BUDGET).unwrap();
     let reserved = pool.try_reserve(MemoryCharge::workspace(cost)).unwrap();

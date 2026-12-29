@@ -17,7 +17,9 @@ use onlyalpha_domain::{
 };
 use onlyalpha_strategy::definition::StrategyInputBinding;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{Builder, Scope, ScopedJoinHandle};
 
 type ReadPage<'a> = dyn Fn(usize) -> Result<Vec<OnlyBar>, Error> + Send + Sync + 'a;
 
@@ -61,14 +63,21 @@ fn read_rows(
         .collect()
 }
 
-// 与 Inputs 的紧凑 JSON 数组逐字节一致，编码时每次仅持有一行的记录树。
-fn page_bytes(rows: &[MarketInput]) -> Result<Vec<u8>, Error> {
+// 逐行身份与整页核验复用同一次紧凑编码。分隔符只属于页，不进入行摘要。
+fn page_bytes(
+    rows: &[MarketInput],
+    mut identities: Option<&mut Vec<String>>,
+) -> Result<Vec<u8>, Error> {
     let mut bytes = vec![b'['];
     for (index, row) in rows.iter().enumerate() {
         if index != 0 {
             bytes.push(b',');
         }
+        let begin = bytes.len();
         boundary(serde_json::to_writer(&mut bytes, &row.record()))?;
+        if let Some(ids) = &mut identities {
+            ids.push(onlyalpha_execution::digest(&bytes[begin..]));
+        }
     }
     bytes.push(b']');
     Ok(bytes)
@@ -118,7 +127,7 @@ impl<'a> PagedMinuteReplay<'a> {
                     start + offset as i64 * MINUTE_NS,
                     offset,
                 )?;
-                let bytes = page_bytes(&facts)?;
+                let bytes = page_bytes(&facts, None)?;
                 page_pins.push(onlyalpha_execution::digest(&bytes));
                 if flat {
                     if page != 0 {
@@ -128,7 +137,7 @@ impl<'a> PagedMinuteReplay<'a> {
                 }
                 for row in &facts {
                     axis.push(OnlyTimestamp::from_datetime(*row.bar().ts_init()));
-                    append_values(&mut columns, row.bar())?;
+                    append_values(&mut columns, row.bar());
                 }
                 if !flat || offset + facts.len() == rows {
                     let panel = ResearchPanel::new(
@@ -171,16 +180,22 @@ impl<'a> PagedMinuteReplay<'a> {
         })
     }
 
-    fn reopen(&self, page: usize) -> Result<Vec<MarketInput>, Error> {
+    fn reopen(&self, page: usize, observe: bool) -> Result<VerifiedPage, Error> {
         let expected = self
             .page_pins
             .get(page)
             .ok_or_else(|| err("SOURCE_COMPLETENESS"))?;
         let facts = read_rows(&self.source, (self.read)(page)?, page * PAGE, self.rows)?;
-        if &onlyalpha_execution::digest(&page_bytes(&facts)?) != expected {
+        let mut identities = Vec::with_capacity(if observe { facts.len() } else { 0 });
+        let bytes = page_bytes(&facts, observe.then_some(&mut identities))?;
+        if &onlyalpha_execution::digest(&bytes) != expected {
             return Err(err("MINUTE_PAGE_IDENTITY"));
         }
-        Ok(facts)
+        Ok(VerifiedPage {
+            page,
+            facts,
+            identities,
+        })
     }
 
     pub(in crate::trading::backtest) fn snapshot(&self) -> &str {
@@ -260,6 +275,30 @@ pub trait MinuteReplay: sealed::Sealed + Send + Sync {
         }
     }
 
+    /// 核对原窗口的标的与每根柱的可见时钟。分页构造器已逐行验证同一网格；
+    /// 可包含延迟行情的平面输入仍须检查每一行。
+    fn matches_minute_grid(&self, instrument: &OnlyInstrumentId, start: i64, end: i64) -> bool {
+        match self.view() {
+            MinuteView::Paged(r) => {
+                r.bar_type.instrument_id() == instrument && r.start == start && r.end == end
+            }
+            MinuteView::Flat(r) => {
+                let mut time = start;
+                r.inputs.records().iter().all(|row| {
+                    let Some(next) = time.checked_add(MINUTE_NS) else {
+                        return false;
+                    };
+                    time = next;
+                    let bar = row.bar();
+                    bar.instrument_id() == instrument
+                        && bar.ts_init() == bar.ts_event()
+                        && OnlyTimestamp::from_datetime(*bar.ts_event())
+                            == OnlyTimestamp::from_unix_nanos(time.into())
+                }) && time == end
+            }
+        }
+    }
+
     /// 精确匹配可见时间，返回原窗口中从零开始的序号。
     fn index_of(&self, at: &OnlyTimestamp) -> Option<usize> {
         match self.view() {
@@ -304,7 +343,7 @@ pub trait MinuteReplay: sealed::Sealed + Send + Sync {
             }
             MinuteView::Paged(r) => Ok(FrozenReplay {
                 panel: ReplayPanel::Minute {
-                    bars: SharedMinuteCursor::new(r),
+                    bars: SharedMinuteCursor::new(r, false),
                     terminal_at: r.end,
                     last: None,
                 },
@@ -333,32 +372,98 @@ pub trait MinuteReplay: sealed::Sealed + Send + Sync {
 impl MinuteReplay for SingleInstrumentReplay {}
 impl MinuteReplay for PagedMinuteReplay<'_> {}
 
+struct VerifiedPage {
+    page: usize,
+    facts: Vec<MarketInput>,
+    identities: Vec<String>,
+}
+
 /// 独立游标，最多保留一页。返回的引用与游标的当前借用同寿命。
 pub struct MinuteReplayCursor<'a> {
     source: MinuteView<'a>,
-    page: Option<(usize, Vec<MarketInput>)>,
+    page: Option<VerifiedPage>,
 }
 
 impl MinuteReplayCursor<'_> {
     pub fn get(&mut self, index: usize) -> Result<&MarketInput, Error> {
+        self.read(index, |replay, page| replay.reopen(page, false))
+            .map(|(row, _)| row)
+    }
+
+    /// 同时读取原件与其逐行摘要。独立游标重开时重新核对整页，不复用交易任务的摘要。
+    pub fn get_with_identity(
+        &mut self,
+        index: usize,
+    ) -> Result<(&MarketInput, Cow<'_, str>), Error> {
+        let (row, identity) = self.read(index, |replay, page| replay.reopen(page, true))?;
+        Ok((
+            row,
+            identity
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(row.identity())),
+        ))
+    }
+
+    fn read(
+        &mut self,
+        index: usize,
+        load: impl FnOnce(&PagedMinuteReplay<'_>, usize) -> Result<VerifiedPage, Error>,
+    ) -> Result<(&MarketInput, Option<&str>), Error> {
         let missing = || err("SOURCE_COMPLETENESS");
         match self.source {
-            MinuteView::Flat(r) => r.inputs.records().get(index).ok_or_else(missing),
+            MinuteView::Flat(r) => Ok((r.inputs.records().get(index).ok_or_else(missing)?, None)),
             MinuteView::Paged(r) => {
                 if index >= r.rows {
                     return Err(missing());
                 }
                 let page = index / PAGE;
-                if self.page.as_ref().is_none_or(|(n, _)| *n != page) {
+                if self.page.as_ref().is_none_or(|p| p.page != page) {
                     self.page = None;
-                    self.page = Some((page, r.reopen(page)?));
+                    self.page = Some(load(r, page)?);
                 }
-                self.page
-                    .as_ref()
-                    .and_then(|(_, rows)| rows.get(index % PAGE))
-                    .ok_or_else(missing)
+                let current = self.page.as_ref().ok_or_else(missing)?;
+                let slot = index % PAGE;
+                Ok((
+                    current.facts.get(slot).ok_or_else(missing)?,
+                    current.identities.get(slot).map(String::as_str),
+                ))
             }
         }
+    }
+}
+
+struct SharedPages<'a> {
+    cursor: MinuteReplayCursor<'a>,
+    delivery: Delivery,
+}
+
+// 只有交易任务的顺序游标接收预读页。独立复核游标保留任意重开和 Send + Sync。
+enum Delivery {
+    Direct,
+    Reading(mpsc::Receiver<(usize, Result<VerifiedPage, Error>)>),
+    Failed(Error),
+}
+
+impl Delivery {
+    fn load(
+        &mut self,
+        replay: &PagedMinuteReplay<'_>,
+        page: usize,
+        observe: bool,
+    ) -> Result<VerifiedPage, Error> {
+        let result = match self {
+            Self::Direct => return replay.reopen(page, observe),
+            Self::Failed(error) => return Err(error.clone()),
+            Self::Reading(receiver) => match receiver.recv() {
+                Ok((number, result)) if number == page => result,
+                _ => Err(err("MINUTE_PREFETCH")),
+            },
+        };
+        if let Err(error) = &result {
+            // 释放接收端并固定首错，防止回退到同步读取而掩盖原件变化。
+            *self = Self::Failed(error.clone());
+        }
+        result
     }
 }
 
@@ -366,15 +471,74 @@ impl MinuteReplayCursor<'_> {
 #[derive(Clone)]
 pub(in crate::trading::backtest) struct SharedMinuteCursor<'a> {
     pub(in crate::trading::backtest) replay: &'a PagedMinuteReplay<'a>,
-    cursor: Arc<Mutex<MinuteReplayCursor<'a>>>,
+    cursor: Arc<Mutex<SharedPages<'a>>>,
+    observe: bool,
 }
 
 impl<'a> SharedMinuteCursor<'a> {
-    pub(in crate::trading::backtest) fn new(replay: &'a PagedMinuteReplay<'a>) -> Self {
+    pub(in crate::trading::backtest) fn new(
+        replay: &'a PagedMinuteReplay<'a>,
+        observe: bool,
+    ) -> Self {
         Self {
             replay,
-            cursor: Arc::new(Mutex::new(replay.cursor())),
+            cursor: Arc::new(Mutex::new(SharedPages {
+                cursor: replay.cursor(),
+                delivery: Delivery::Direct,
+            })),
+            observe,
         }
+    }
+
+    // 只在首次交付前启动。零容量通道确保当前页之外至多有一页正在核验或等待交接。
+    pub(in crate::trading::backtest) fn prefetch<'scope, 'env: 'scope>(
+        &self,
+        scope: &'scope Scope<'scope, 'env>,
+    ) -> Result<ScopedJoinHandle<'scope, ()>, Error>
+    where
+        'a: 'scope,
+    {
+        let mut state = self.cursor.lock().map_err(|_| err("MINUTE_CURSOR"))?;
+        if state.cursor.page.is_some() || !matches!(state.delivery, Delivery::Direct) {
+            return Err(err("MINUTE_PREFETCH"));
+        }
+        let replay = self.replay;
+        let observe = self.observe;
+        // 线程不得持有接收器。任务提前结束会使等待中的 send 立即返回。
+        let reader = Arc::downgrade(&self.cursor);
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let worker = Builder::new()
+            .spawn_scoped(scope, move || {
+                for page in 0..replay.page_pins.len() {
+                    if reader.strong_count() == 0 {
+                        break;
+                    }
+                    let result = replay.reopen(page, observe);
+                    let failed = result.is_err();
+                    if sender.send((page, result)).is_err() || failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| err("MINUTE_PREFETCH"))?;
+        state.delivery = Delivery::Reading(receiver);
+        Ok(worker)
+    }
+
+    // 观察者只能读取本任务刚交付的那一页，不能回退或推进事件游标。
+    pub(in crate::trading::backtest) fn current_identity(
+        &self,
+        index: usize,
+    ) -> Result<String, Error> {
+        let cursor = self.cursor.lock().map_err(|_| err("MINUTE_CURSOR"))?;
+        cursor
+            .cursor
+            .page
+            .as_ref()
+            .filter(|p| p.page == index / PAGE)
+            .and_then(|p| p.identities.get(index % PAGE))
+            .cloned()
+            .ok_or_else(|| err("MINUTE_OBSERVATION"))
     }
 
     pub(in crate::trading::backtest) fn with_row<T>(
@@ -382,8 +546,15 @@ impl<'a> SharedMinuteCursor<'a> {
         index: usize,
         consume: impl FnOnce(&MarketInput) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut cursor = self.cursor.lock().map_err(|_| err("MINUTE_CURSOR"))?;
-        consume(cursor.get(index)?)
+        let mut state = self.cursor.lock().map_err(|_| err("MINUTE_CURSOR"))?;
+        let SharedPages { cursor, delivery } = &mut *state;
+        consume(
+            cursor
+                .read(index, |replay, page| {
+                    delivery.load(replay, page, self.observe)
+                })?
+                .0,
+        )
     }
 
     pub(in crate::trading::backtest) fn market(&self, index: usize) -> Result<MarketBar, Error> {
@@ -391,10 +562,8 @@ impl<'a> SharedMinuteCursor<'a> {
             let bar = row.bar();
             let fields = ohlcv(bar)
                 .into_iter()
-                .map(|(field, raw)| {
-                    Ok((field.to_owned(), Some(boundary(raw.to_string().parse())?)))
-                })
-                .collect::<Result<_, Error>>()?;
+                .map(|(field, raw)| (field.to_owned(), Some(raw.as_big_decimal().clone())))
+                .collect();
             Ok(MarketBar {
                 timestamp: OnlyTimestamp::from_datetime(*bar.ts_init()),
                 instruments: vec![bar.instrument_id().clone()],

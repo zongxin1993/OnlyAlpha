@@ -8,6 +8,21 @@ fn decimal(value: &str) -> OnlyDecimal {
 }
 
 #[test]
+fn borrowed_number_preserves_the_scale_of_the_factor_input() {
+    for raw in [
+        "-0.000", "0E-8", "45100.00", "6.0E-7", "1.02E+5", "-3.12500",
+    ] {
+        let value = decimal(raw);
+        let parsed: bigdecimal::BigDecimal = value.to_string().parse().unwrap();
+        assert_eq!(
+            value.as_big_decimal().as_bigint_and_exponent(),
+            parsed.as_bigint_and_exponent()
+        );
+        assert_eq!(value.to_string(), raw);
+    }
+}
+
+#[test]
 fn sqrt_distinguishes_values_on_both_sides_of_the_even_midpoint() {
     let midpoint = decimal("1.0000000000000000000000000005");
     let squared = only_multiply(&midpoint, &midpoint).unwrap();

@@ -92,7 +92,8 @@ fn observation(
     let orders=orders.iter().map(|o|json!({"request_id":o.request_id.to_string(),"instrument":o.instrument.to_string(),
         "side":o.side.as_str(),"status":match o.status {OpenOrderStatus::Known(s)=>s.as_str(),OpenOrderStatus::Unknown=>"UNKNOWN"},
         "filled_quantity":o.filled_quantity.to_string(),"remaining_quantity":o.remaining_quantity.as_ref().map(ToString::to_string)})).collect::<Vec<_>>();
-    let mut row = json!({"timestamp_ns":account.timestamp().to_record()["unix_nanos"],
+    let timestamp_ns = checked(i64::try_from(account.timestamp().unix_nanos()))?;
+    let mut row = json!({"timestamp_ns":timestamp_ns,
         "decision":{"reason":decision.reason(),"target_quantity":decision.quantity().map(ToString::to_string)},
         "intent":intent.map(intent_record),"open_orders":orders,"account":{"cash_available":account.cash_available().to_string(),
         "total_equity":account.total_equity().to_string(),"positions":positions}});
@@ -111,7 +112,11 @@ pub(super) fn run(
     #[cfg(test)] mut timer: Option<&mut super::Timing>,
 ) -> Result<(Value, Value)> {
     let engine = checked(OnlyAlphaRuntime::new())?;
-    let mut records = run.replay.cursor();
+    let spot_records = if run.policy.is_some() {
+        Some(checked(run.replay.flat())?.inputs().records())
+    } else {
+        None
+    };
     type Outcome = (OnlyTimestamp, Value, Option<Value>);
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let mut outcomes = Vec::new();
@@ -121,13 +126,23 @@ pub(super) fn run(
     let mut append = |batch: Vec<Value>, outcomes: &mut Vec<Outcome>| -> Result<()> {
         require(batch.len() == outcomes.len(), "MINUTE_CALLBACK_COUNT")?;
         for (mut row, (at, values, intent)) in batch.into_iter().zip(outcomes.drain(..)) {
-            let input = checked(records.get(cursor))?;
             require(
-                row["timestamp_ns"] == at.to_record()["unix_nanos"],
+                row["timestamp_ns"] == checked(i64::try_from(at.unix_nanos()))?,
                 "MINUTE_CALLBACK_TIME",
+            )?;
+            // 永续身份由同一回放任务随观察结果交付，按可见时间核对位置，不重开原页。
+            let input = spot_records.and_then(|rows| rows.get(cursor));
+            require(
+                row["input_identity"].is_string()
+                    && match input {
+                        Some(record) => record.event_ns() == *at.unix_nanos(),
+                        None => spot_records.is_none() && run.replay.index_of(&at) == Some(cursor),
+                    },
+                "MINUTE_CALLBACK_INPUT",
             )?;
             if mean {
                 require(row["factors"] == values, "MINUTE_CALLBACK_FACTOR")?;
+                let input = input.ok_or("MINUTE_CALLBACK_INPUT")?;
                 row["close"] = json!(
                     onlyalpha_strategy::callback::canonical_decimal(input.bar().close().value())
                         .ok_or("MINUTE_CLOSE")?
@@ -142,17 +157,6 @@ pub(super) fn run(
                 row["intent"] == intent.unwrap_or(Value::Null),
                 "MINUTE_CALLBACK_INTENT",
             )?;
-            // 现货回调已从冻结原件计算身份，逐行核对时间，避免再次编码同一根 K 线。
-            // 永续观察器只返回策略输入，仍从对应原件计算身份。
-            if run.policy.is_some() {
-                require(
-                    input.event_ns() == *at.unix_nanos() && row["input_identity"].is_string(),
-                    "MINUTE_CALLBACK_INPUT",
-                )?;
-            } else {
-                row["input_identity"] = Value::String(input.identity());
-            }
-
             if run.probe {
                 probe_rows.push(row);
             } else {
@@ -277,16 +281,18 @@ pub(super) fn run(
         let observe = |factors: &StrategyFactors,
                        account: &ReadonlyAccountState,
                        orders: &[OpenOrder],
-                       decision: &InstrumentDecision| {
-            let item = observation(factors, account, orders, decision, decision.order_intent())
+                       decision: &InstrumentDecision,
+                       input_identity: &str| {
+            let mut item = observation(factors, account, orders, decision, decision.order_intent())
                 .map_err(Error)?;
+            item["input_identity"] = Value::String(input_identity.to_owned());
             observed
                 .lock()
                 .map_err(|_| Error("MINUTE_OBSERVATION".into()))?
                 .push(item);
             Ok(())
         };
-        let mut task = checked(engine.backtest_perpetual_observed(
+        let task = checked(engine.backtest_perpetual_observed(
             PerpetualBacktestRequest {
                 replay: run.replay.as_ref(),
                 calendar: &run.calendar,
@@ -304,38 +310,40 @@ pub(super) fn run(
         if let Some(t) = timer.as_deref_mut() {
             t.ready();
         }
-        let state = loop {
+        let (session, venue) = checked(task.with_page_prefetch(|mut task| -> Result<_> {
+            let state = loop {
+                #[cfg(test)]
+                if let Some(t) = timer.as_deref_mut() {
+                    t.resume();
+                }
+                // 参考价和资金费在 Runtime 内处理，交付的事件只区分市场柱和场所回报。
+                #[cfg(test)]
+                let mut consume = |outcomes: &mut Vec<Outcome>, event: &TradingEvent, outcome| {
+                    consume(outcomes, event, outcome)?;
+                    if let Some(t) = timer.as_deref_mut() {
+                        t.event(event, outcomes.last().is_some_and(|row| row.2.is_some()));
+                    }
+                    Ok(())
+                };
+                let state = checked(task.run_segment(segment, |event, outcome| {
+                    consume(&mut outcomes, event, outcome)
+                }))?;
+                let batch = std::mem::take(&mut *checked(observed.lock())?);
+                append(batch, &mut outcomes)?;
+                if let Some(state) = state {
+                    break state;
+                }
+            };
+            require(
+                matches!(state, TradingRunState::Drained),
+                "MINUTE_USDM_DRAIN",
+            )?;
             #[cfg(test)]
             if let Some(t) = timer.as_deref_mut() {
-                t.resume();
+                t.drained(run.replay.len());
             }
-            // 参考价和资金费在 Runtime 内处理，交付的事件只区分市场柱和场所回报。
-            #[cfg(test)]
-            let mut consume = |outcomes: &mut Vec<Outcome>, event: &TradingEvent, outcome| {
-                consume(outcomes, event, outcome)?;
-                if let Some(t) = timer.as_deref_mut() {
-                    t.event(event, outcomes.last().is_some_and(|row| row.2.is_some()));
-                }
-                Ok(())
-            };
-            let state = checked(task.run_segment(segment, |event, outcome| {
-                consume(&mut outcomes, event, outcome)
-            }))?;
-            let batch = std::mem::take(&mut *checked(observed.lock())?);
-            append(batch, &mut outcomes)?;
-            if let Some(state) = state {
-                break state;
-            }
-        };
-        require(
-            matches!(state, TradingRunState::Drained),
-            "MINUTE_USDM_DRAIN",
-        )?;
-        #[cfg(test)]
-        if let Some(t) = timer.as_deref_mut() {
-            t.drained(run.replay.len());
-        }
-        let (session, venue) = checked(task.finish())?;
+            checked(task.finish())
+        }))??;
         (session, checked(venue.funding_source_trace())?, Value::Null)
     };
     #[cfg(test)]
@@ -343,7 +351,6 @@ pub(super) fn run(
         t.finished();
     }
     require(run.replay.len() == cursor, "MINUTE_CALLBACK_COUNT")?;
-    drop(records);
     let (bytes, trace_digest) = trace;
     let mut facts = json!({"trace_sha256":trace_digest,"funding":session.funding()});
     let (result, account, points, inputs, directory) = if run.policy.is_none() {

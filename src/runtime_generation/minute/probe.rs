@@ -894,6 +894,31 @@ mod tests {
                 );
             }
             if profile == Profile::Usdm {
+                // 清单仅用于定位原件。交换两个有效摘要、添字段或把估值指令
+                // 指向另一条真实输入，均不能借由按需回查混过独立复核。
+                let mut changed = result.clone();
+                changed["economic_result"]["manifest"]["inputs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .swap(0, 1);
+                assert!(calculation::validate_probe_result(&input, &changed).is_err());
+                let mut changed = result.clone();
+                changed["economic_result"]["manifest"]["extra"] = Value::Null;
+                assert!(calculation::validate_probe_result(&input, &changed).is_err());
+                let mut changed = result.clone();
+                let economic = &mut changed["economic_result"];
+                let first = economic["manifest"]["inputs"][0].clone();
+                let point = economic["runtime_performance"]["timeline"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|p| {
+                        p["provenance"]["kind"] == "VALUATION"
+                            && p["provenance"]["upstream_cause"] != first
+                    })
+                    .unwrap();
+                point["provenance"]["upstream_cause"] = first;
+                assert!(calculation::validate_probe_result(&input, &changed).is_err());
                 let mut changed = result.clone();
                 changed["execution_facts"]["funding"][RATE_ID]["origin"] = Value::Null;
                 assert!(calculation::validate_probe_result(&input, &changed).is_err());

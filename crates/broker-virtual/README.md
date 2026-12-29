@@ -32,7 +32,7 @@
 
 [`MemoryVirtualActor`](src/memory.rs) 为有限 BACKTEST 独占原生场所和 `MemoryBroker`。在开盘撮合模式，每根 Bar（含预热）先调用 `on_open(sequence, bar_start, instrument, open)`。序号从 1 连续递增，`bar_start` 为 Unix 纳秒。此步仅设置当时可见的参考价和场所时钟。Runtime 按该开盘完成准入后才调用 `dispatch`；场所对每个开盘最多接受一份多头市价买开或卖平命令，在同一开盘生成 `ACCEPTED` 和整笔 `TRADE`。两条事实及成交载荷的 `ts_event`、`ts_init` 均为 `bar_start`。`publish` 按生成顺序交给 Broker，Runtime 应用后逐条确认。
 
-收盘时调用 `on_bar(sequence, &bar)`，场所核对序号、标的、开盘价和开盘时间后按收盘价更新估值。同序号同正文的开盘或闭合输入重交幂等；同序号异文使该内存实例失败。`finish` 要求每次开盘均已闭合、订单均已终结，且场所待决动作、未发布事实和 Broker 待确认观察均已清空。
+收盘时调用 `on_bar(sequence, &bar)`，场所核对序号、标的、开盘价和开盘时间后按收盘价更新估值。Broker 从本次原柱生成 [`SourceBar`](../broker/src/source.rs)，计量、原柱引用和来源步摘要共用本步的紧凑编码。同序号同正文的开盘或闭合输入重交幂等，同序号异文使该内存实例失败。`finish` 要求每次开盘均已闭合、订单均已终结，且场所待决动作、未发布事实和 Broker 待确认观察均已清空。
 
 `CompletedMemoryVenue` 保存协议记录和类型化 `SourceTrace`。`OPEN` 记录序号、开盘纳秒、标的与原始开盘价，`BAR_REFERENCE` 引用冻结闭合行情的序号和正文摘要；轨迹也保存显式时钟、原始命令、各步产生的事实、发布记录和协议见证。有限作业在发布前中断时，由原 Run 的新 Attempt 按冻结输入重算。
 

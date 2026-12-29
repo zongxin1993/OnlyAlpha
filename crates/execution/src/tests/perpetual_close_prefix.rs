@@ -8,6 +8,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel, market_rules::OnlyStaticLimitRules, time::OnlyTimestamp,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 struct RecordedVenue;
 
@@ -90,6 +91,129 @@ fn apply_original(
         .unwrap();
     working.apply_verified(&input, evidence).unwrap();
     applied.push(input);
+}
+
+// 同一模拟窗口内，跳过中间槽再补交，最后重复交付旧 MARK。
+fn check_minute_evidence(
+    config: &Value,
+    binding: &str,
+    broker: &MemoryBroker,
+    inputs: &[Value],
+    independent_cut: &MarketSourceCut,
+) {
+    let open = || WorkingState::for_run(config.clone(), binding).unwrap();
+    let mut working = open();
+    let cut = working.perpetual_source_cut().unwrap();
+    let mut ordinary = open();
+    working.position_order_book().unwrap();
+    for (sequence, index) in [0, 1, 5, 3, 1].into_iter().enumerate() {
+        let mut input = inputs[index].clone();
+        input["runtime_sequence"] = json!(sequence + 1);
+        input["input_id"] = json!(format!("reference-{sequence}"));
+        input["source_ref"] = json!(format!("original-{sequence}"));
+        // 另一会话的等价切片走完整领域读取，两条路径对照实际工作状态。
+        let verified = ordinary
+            .check_original_input(&input, independent_cut, broker, None)
+            .unwrap();
+        ordinary.apply_verified(&input, verified).unwrap();
+        let original = Arc::new(input);
+        let evidence = working
+            .check_shared_original_input(&original, &cut, broker, None)
+            .unwrap();
+        let delivered = if sequence == 1 {
+            Arc::new((*original).clone())
+        } else {
+            Arc::clone(&original)
+        };
+        let step = working.apply_verified_shared(&delivered, evidence).unwrap();
+        assert!(std::ptr::eq(step.input(), delivered.as_ref()));
+        assert_eq!(working.state().unwrap(), ordinary.state().unwrap());
+        let account = ordinary.account_snapshot().unwrap();
+        assert_eq!(working.account_snapshot().unwrap(), account);
+        assert_eq!(
+            working.position_order_book().unwrap()["economic_version"],
+            account["economic_version"]
+        );
+    }
+    let state = working.state().unwrap();
+    assert_eq!(state["execution"]["perpetual"]["latest_mark"], "MARK-3");
+    assert_eq!(
+        state["execution"]["perpetual"]["last_disposition"],
+        "DUPLICATE"
+    );
+
+    for (index, error) in [
+        (0, "EXECUTION_INDEX_VISIBILITY"),
+        (1, "EXECUTION_MARK_FUTURE"),
+    ] {
+        let mut late = inputs[index].clone();
+        late["time"] = json!(late["time"].as_u64().unwrap() + 1);
+        assert_eq!(
+            working
+                .check_original_input(&late, &cut, broker, None)
+                .err()
+                .unwrap()
+                .0,
+            error
+        );
+    }
+    // 即使共享完全相同的原件，也不能跨工作态或执行前缀复用凭据。
+    let original = Arc::new(inputs[0].clone());
+    let mut issuer = open();
+    let cut = issuer.perpetual_source_cut().unwrap();
+    let issue = || {
+        issuer
+            .check_shared_original_input(&original, &cut, broker, None)
+            .unwrap()
+    };
+    let mut foreign = open();
+    foreign.position_order_book().unwrap();
+    assert_eq!(
+        foreign
+            .apply_verified_shared(&original, issue())
+            .unwrap_err()
+            .0,
+        "EXECUTION_MEMORY_ORIGINAL_OWNER"
+    );
+    assert_eq!(foreign.sequence(), 0);
+    assert_eq!(
+        foreign.position_order_book().unwrap_err().0,
+        "MEMORY_SESSION_FAILED"
+    );
+    let stale = issue();
+    let current = issue();
+    issuer.apply_verified_shared(&original, current).unwrap();
+    assert_eq!(
+        issuer
+            .apply_verified_shared(&original, stale)
+            .unwrap_err()
+            .0,
+        "EXECUTION_MEMORY_ORIGINAL_OWNER"
+    );
+    assert_eq!(issuer.sequence(), 1);
+    assert_eq!(
+        issuer.account_snapshot().unwrap_err().0,
+        "MEMORY_SESSION_FAILED"
+    );
+    let mut other = open();
+    let mut changed = Arc::new(inputs[1].clone());
+    let evidence = other
+        .check_shared_original_input(
+            &changed,
+            &other.perpetual_source_cut().unwrap(),
+            broker,
+            None,
+        )
+        .unwrap();
+    Arc::make_mut(&mut changed)["payload"]["fact"]["value"]["value"] = json!("31.00");
+    assert_eq!(
+        other
+            .apply_verified_shared(&changed, evidence)
+            .unwrap_err()
+            .0,
+        "EXECUTION_MEMORY_ORIGINAL_OWNER"
+    );
+    assert_eq!(other.sequence(), 0);
 }
 
 #[test]
@@ -201,6 +325,7 @@ fn paged_minute_sources_bind_the_original_configuration_and_visibility() {
             apply_original(&mut working, next, &cut, &broker, &mut inputs);
         }
     }
+    check_minute_evidence(&config, &hash(&binding), &broker, &inputs, &cut);
     let before = working.state().unwrap();
     assert_eq!(
         before["execution"]["perpetual"]["marks"]
@@ -229,8 +354,6 @@ fn paged_minute_sources_bind_the_original_configuration_and_visibility() {
 
 #[test]
 fn reusing_perpetual_sources_and_margin_keeps_candidate_and_restore_isolation() {
-    use std::sync::Arc;
-
     let sample: Value = serde_json::from_str(include_str!(
         "../../../../test-data/execution/linear-perpetual.json"
     ))
@@ -903,6 +1026,10 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
                 base_time + start + 2,
             );
             apply_original(&mut working, accepted, &cut, &broker, &mut applied);
+            assert_eq!(
+                working.position_order_book().unwrap()["active_order_ids"],
+                json!([order])
+            );
 
             let fill_at = base_time + start + 3;
             let mut fill = fill_template.clone();
@@ -938,12 +1065,26 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
                     working.account_snapshot().unwrap()["occupied_margin"],
                     "20.00000000"
                 );
+                let mut book = working.position_order_view().unwrap();
+                assert_eq!(book["active_order_ids"], json!([]));
                 apply_original(
                     &mut working,
                     valuation_mark.clone(),
                     &cut,
                     &broker,
                     &mut applied,
+                );
+                let account = working.account_snapshot().unwrap();
+                assert_ne!(book["economic_version"], account["economic_version"]);
+                book["economic_version"] = account["economic_version"].clone();
+                assert_eq!(working.position_order_book().unwrap(), &book);
+                assert_eq!(
+                    account["maintenance_required"],
+                    if late_boundary_mark {
+                        "13.00000000"
+                    } else {
+                        "11.00000000"
+                    }
                 );
                 if let Some(conflict) = &conflicting_mark {
                     let before = working.state().unwrap();
@@ -1081,6 +1222,10 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
             apply_original(&mut working, trade_input, &cut, &broker, &mut applied);
             let partial = working.state().unwrap();
             assert_eq!(partial["position"]["reservations"][0]["remaining"], "1");
+            assert_eq!(
+                working.position_order_book().unwrap()["active_order_ids"],
+                json!([order])
+            );
             let partial_account = working.account_snapshot().unwrap();
             assert_eq!(partial_account["occupied_margin"], "10.00000000");
             assert_eq!(
@@ -1100,6 +1245,10 @@ fn linear_close_with_funding(late_boundary_mark: bool) {
                 }
             );
             apply_original(&mut working, terminal_input, &cut, &broker, &mut applied);
+            assert_eq!(
+                working.position_order_book().unwrap()["active_order_ids"],
+                json!([])
+            );
             let completed = working.state().unwrap();
             assert_eq!(completed["position"]["reservations"][0]["remaining"], "0");
             assert_eq!(

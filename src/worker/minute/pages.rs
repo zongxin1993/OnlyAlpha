@@ -1,7 +1,7 @@
 //! 分钟因果证据 V2。页宽只决定规范编码，执行分段可以独立变化。
 //! 不保留整段历史的 JSON 节点。复核时每次只展开一页，并按原数组字节核对来源。
 use onlyalpha_domain::execution_history::{EconomicPages, decode_page_body};
-use onlyalpha_json::{Value, compact_matches, parse_record};
+use onlyalpha_json::{Value, parse_compact_record};
 use onlyalpha_wasm_host::sha256_hex;
 use sha2::{Digest, Sha256};
 
@@ -73,10 +73,8 @@ fn read_pages<'a>(
             if page["sha256"] != sha256_hex(&raw) {
                 return Err("MINUTE_PAGE_BINDING".into());
             }
-            let value = parse_record(&raw, MAX_BYTES).map_err(|_| "MINUTE_PAGE_ENCODING")?;
-            if !compact_matches(&value, &raw) {
-                return Err("MINUTE_PAGE_ENCODING".into());
-            }
+            let value =
+                parse_compact_record(&raw, MAX_BYTES).map_err(|_| "MINUTE_PAGE_ENCODING")?;
             let Value::Array(rows) = value else {
                 return Err("MINUTE_PAGE_ENCODING".into());
             };

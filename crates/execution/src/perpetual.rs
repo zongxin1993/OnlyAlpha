@@ -78,6 +78,13 @@ pub(crate) struct MinuteMarks {
     bits: Vec<u64>,
 }
 
+// 仅随当前工作态的原件凭据交付。应用前必须核对同一所有者、前缀和输入摘要。
+pub(crate) enum CheckedReference {
+    Index,
+    DuplicateMark,
+    Mark { at: OnlyUtcDateTime, advances: bool },
+}
+
 impl MinuteMarks {
     fn index(&self, at: u64) -> Result<usize, Error> {
         const MINUTE: u64 = 60_000_000_000;
@@ -421,10 +428,7 @@ pub(crate) fn validate_config(cfg: &Value) -> Result<PerpetualMarket, Error> {
     Ok(market)
 }
 pub(crate) fn nanos(d: OnlyUtcDateTime) -> Result<u64, Error> {
-    OnlyTimestamp::from_datetime(d)
-        .unix_nanos()
-        .to_string()
-        .parse()
+    u64::try_from(OnlyTimestamp::from_datetime(d).unix_nanos())
         .map_err(|_| err("EXECUTION_PERPETUAL_TIME"))
 }
 
@@ -787,7 +791,7 @@ impl Components {
         broker: &onlyalpha_broker::Broker,
         source: Option<&onlyalpha_broker::source::SourceHistory>,
     ) -> Result<crate::Prepared, Error> {
-        let origin = self.original_origin(input, cut, broker, source, |intent| {
+        let (origin, _) = self.original_origin(input, cut, broker, source, |intent| {
             let mut found = false;
             for n in 1..=store.head()? {
                 let rec = store
@@ -818,7 +822,7 @@ impl Components {
         broker: &onlyalpha_broker::Broker,
         source: Option<&onlyalpha_broker::source::SourceHistory>,
         mut admission: impl FnMut(&Value) -> Result<bool, Error>,
-    ) -> Result<Value, Error> {
+    ) -> Result<(Value, Option<CheckedReference>), Error> {
         let t = &self.config["perpetual"];
         if self.config["schema_version"] != 3 || t["source_cut_sha256"] != cut.fingerprint() {
             return Err(err("EXECUTION_SOURCE_CUT"));
@@ -829,16 +833,16 @@ impl Components {
                 if !cut.contains(&input["payload"]["fact"]) {
                     return Err(err("EXECUTION_SOURCE_ORIGINAL"));
                 }
-                if input["op"] == "INDEX" {
-                    let _ = self.checked_reference(input, "INDEX")?;
-                } else if input["op"] == "MARK" {
-                    if cut
-                        .funding_timing(id(&input["payload"]["fact"]["fact_id"])?)
-                        .is_some()
+                if input["op"] != "FUNDING" {
+                    if input["op"] == "MARK"
+                        && cut
+                            .funding_timing(id(&input["payload"]["fact"]["fact_id"])?)
+                            .is_some()
                     {
                         return Err(err("EXECUTION_FUNDING_MARK_PAIR"));
                     }
-                    let _ = self.checked_valuation_mark(input)?;
+                    let reference = self.reference_update(input, Some(cut))?;
+                    return Ok((Value::Null, Some(reference)));
                 } else {
                     self.checked_funding_input(input, cut)?;
                     let cutoff = funding_cutoff(cut, &input["payload"]["fact"])?;
@@ -962,7 +966,7 @@ impl Components {
             }
             _ => (),
         }
-        Ok(origin)
+        Ok((origin, None))
     }
     fn check_funding_trade(&self, id: &str, original: &Value, visible: u64) -> Result<(), Error> {
         let applied = &self.perp()["broker_facts"][id];
@@ -1001,7 +1005,13 @@ impl Components {
             .as_str()
             .ok_or_else(|| err("EXECUTION_MARK_UNAVAILABLE"))?;
         let raw = &self.perp()["marks"][key];
-        if nanos(*mark_fact(&self.config, raw)?.ts_init())? > uint(&input["time"])? {
+        let visible = if self.minute_marks.is_some() {
+            // 当前行由已验证的分钟输入安装，检查可见性无需重新构造价格和来源。
+            nanos(text(&raw["ts_init"])?.parse()?)?
+        } else {
+            nanos(*mark_fact(&self.config, raw)?.ts_init())?
+        };
+        if visible > uint(&input["time"])? {
             return Err(err("EXECUTION_MARK_UNAVAILABLE"));
         }
         Ok(raw)
@@ -1196,14 +1206,32 @@ impl Components {
         }
         Ok(())
     }
-    pub(crate) fn perpetual_operation(&mut self, input: &Value) -> Result<(), Error> {
+    // false 仅表示已证明本次参考事件没有写账户。其他操作一律刷新工作态视图。
+    pub(crate) fn perpetual_operation(
+        &mut self,
+        input: &Value,
+        reference: Option<CheckedReference>,
+    ) -> Result<bool, Error> {
         self.validate_perpetual_input_context(input, self.perpetual_epoch_ns()?)?;
         match text(&input["op"])? {
-            "MARK" => self.consume_mark(input),
-            "INDEX" => {
-                self.checked_reference(input, "INDEX")?;
-                self.perp_mut()["last_disposition"] = json!("APPLIED");
-                Ok(())
+            "MARK" | "INDEX" => {
+                let checked = match reference {
+                    Some(checked) => checked,
+                    None => self.reference_update(input, None)?,
+                };
+                return match checked {
+                    CheckedReference::Mark { at, advances } => {
+                        self.consume_mark(input, nanos(at)?, advances)
+                    }
+                    CheckedReference::DuplicateMark => {
+                        self.perp_mut()["last_disposition"] = json!("DUPLICATE");
+                        Ok(false)
+                    }
+                    CheckedReference::Index => {
+                        self.perp_mut()["last_disposition"] = json!("APPLIED");
+                        Ok(false)
+                    }
+                };
             }
             "FUNDING" => self.consume_funding(input),
             "ADMIT" => self.perpetual_admit(input),
@@ -1211,7 +1239,8 @@ impl Components {
             "SUBMISSION" => self.submission(input),
             "CANCEL" => self.cancel(input),
             _ => Err(err("EXECUTION_PERPETUAL_OPERATION")),
-        }
+        }?;
+        Ok(true)
     }
     pub(crate) fn validate_perpetual_admission_request(&self, input: &Value) -> Result<(), Error> {
         let p = &input["payload"];
@@ -1536,17 +1565,57 @@ impl Components {
         Ok(true)
     }
 
-    fn checked_valuation_mark(
+    // 传入 Some 时，原件核验或复核首轮已逐条确认 cut.contains 和非结算价。
+    pub(crate) fn reference_update(
         &self,
         input: &Value,
-    ) -> Result<Option<(OnlyReferencePriceFact, bool)>, Error> {
+        original: Option<&crate::MarketSourceCut>,
+    ) -> Result<CheckedReference, Error> {
         let raw = &input["payload"]["fact"];
+        // 当前切片已按完整身份和规范正文核实原件。冻结时每个槽、每个角色只有一条，
+        // 且普通价无修订、事件与可见时刻相同，因此行号足以比较两次 MARK 的先后。
+        let index = input["op"] == "INDEX";
+        if let Some(applied) = &self.minute_marks
+            && let Some(cut) = original
+            && self
+                .perpetual_market
+                .as_ref()
+                .is_some_and(|market| std::ptr::eq(market.cut.as_ref(), cut))
+            && raw["kind"] == input["op"]
+        {
+            row(&input["payload"], &["fact"])?;
+            let at = text(&raw["ts_init"])?.parse()?;
+            let visible = nanos(at)?;
+            if visible != uint(&input["time"])? {
+                return Err(err(if index {
+                    "EXECUTION_INDEX_VISIBILITY"
+                } else {
+                    "EXECUTION_MARK_FUTURE"
+                }));
+            }
+            if index {
+                return Ok(CheckedReference::Index);
+            }
+            let slot = applied.index(visible)?;
+            return Ok(if applied.contains(slot) {
+                CheckedReference::DuplicateMark
+            } else {
+                CheckedReference::Mark {
+                    at,
+                    advances: slot >= applied.through,
+                }
+            });
+        }
+        if index {
+            self.checked_reference(input, "INDEX")?;
+            return Ok(CheckedReference::Index);
+        }
         let m = self.checked_reference(input, "MARK")?;
         if let Some(original) = self.perp()["marks"].get(m.fact_id()) {
             if original != raw {
                 return Err(err("EXECUTION_MARK_CONFLICT"));
             }
-            return Ok(None);
+            return Ok(CheckedReference::DuplicateMark);
         }
         if let Some(applied) = &self.minute_marks
             && applied.contains(applied.index(uint(&input["time"])?)?)
@@ -1554,7 +1623,7 @@ impl Components {
             if !self.funding_cut()?.contains(raw) {
                 return Err(err("EXECUTION_MARK_CONFLICT"));
             }
-            return Ok(None);
+            return Ok(CheckedReference::DuplicateMark);
         }
         let advances = self.mark_advances_current(
             &m,
@@ -1564,7 +1633,10 @@ impl Components {
                 .transpose()?
                 .as_ref(),
         )?;
-        Ok(Some((m, advances)))
+        Ok(CheckedReference::Mark {
+            at: *m.ts_event(),
+            advances,
+        })
     }
 
     pub(crate) fn mark_advances_current(
@@ -1578,29 +1650,25 @@ impl Components {
             .expect("validated perpetual market");
         previous.map_or(Ok(true), |prior| market.mark_advances_current(mark, prior))
     }
-    fn consume_mark(&mut self, input: &Value) -> Result<(), Error> {
-        let Some((m, advances)) = self.checked_valuation_mark(input)? else {
-            self.perp_mut()["last_disposition"] = json!("DUPLICATE");
-            return Ok(());
-        };
+    fn consume_mark(&mut self, input: &Value, at: u64, advances: bool) -> Result<bool, Error> {
         let raw = &input["payload"]["fact"];
-        let at = nanos(*m.ts_event())?;
         let exposure = self.position.current_exposure();
         let accounts = exposure["accounts"].as_array().expect("position accounts");
         if !advances || !self.mark_can_value_positions(raw, at, accounts)? {
             self.record_perpetual_mark(raw, advances)?;
             self.perp_mut()["last_disposition"] = json!("APPLIED");
-            return Ok(());
+            return Ok(false);
         }
         let n = &input["runtime_sequence"];
         let inst = &self.config["perpetual"]["instrument"];
         if !accounts.is_empty() {
-            let info = json!({"schema_version":1,"valuation":m.fact_id(),"version":n,"economic_version":self.account.snapshot()["economic_version"],"position_evidence":boundary(self.position.checkpoint_record())?.1,"marks":[{"schema_version":1,"instrument":inst,"mark":raw["value"]["value"],"precision":raw["value"]["precision"],"source_ref":m.fact_id(),"family":"MARK","version":n,"time":at,"as_of_sequence":n}]});
+            let info = json!({"schema_version":1,"valuation":raw["fact_id"],"version":n,"economic_version":self.account.snapshot()["economic_version"],"position_evidence":boundary(self.position.checkpoint_record())?.1,"marks":[{"schema_version":1,"instrument":inst,"mark":raw["value"]["value"],"precision":raw["value"]["precision"],"source_ref":raw["fact_id"],"family":"MARK","version":n,"time":at,"as_of_sequence":n}]});
             self.valuation(&expanded(input, info))?;
         }
         self.record_perpetual_mark(raw, true)?;
         self.perp_mut()["last_disposition"] = json!("APPLIED");
-        self.mark_margin(input)
+        let margin_changed = self.mark_margin(input)?;
+        Ok(margin_changed || !accounts.is_empty())
     }
     pub(crate) fn record_perpetual_mark(
         &mut self,
@@ -1627,7 +1695,7 @@ impl Components {
         }
         Ok(())
     }
-    fn mark_margin(&mut self, input: &Value) -> Result<(), Error> {
+    fn mark_margin(&mut self, input: &Value) -> Result<bool, Error> {
         // 开仓、成交和撤单也会更新记录。即使数量相同，原文变化也要重新恢复。
         let record = &self.meta["margin_authority"];
         let (mut checkpoint, mut owner) = match self.working_margin.take() {
@@ -1648,7 +1716,7 @@ impl Components {
             Arc::make_mut(&mut self.meta)["margin_authority"] = checkpoint.clone();
         }
         self.working_margin = Some((checkpoint, owner));
-        Ok(())
+        Ok(!effects.is_empty())
     }
     pub(crate) fn mark_margin_effects(
         &self,

@@ -14,7 +14,7 @@ use onlyalpha_domain::{
 use onlyalpha_execution::{CompletedWorkingState, Components, Error, WorkingState, WorkingStep};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, OnceLock, RwLock},
 };
 
@@ -329,7 +329,7 @@ impl RunBinding {
 }
 #[derive(Clone, Debug)]
 pub struct TradingInput {
-    value: Value,
+    value: Arc<Value>,
     encoded_bytes: usize,
 }
 impl TradingInput {
@@ -358,7 +358,7 @@ impl TradingInput {
             return Err(error("MEMORY_INPUT_INVALID"));
         }
         Ok(Self {
-            value,
+            value: Arc::new(value),
             encoded_bytes,
         })
     }
@@ -518,7 +518,7 @@ pub struct Session {
     state: WorkingState,
     facts: Vec<Arc<AppliedEvent>>,
     minute_inputs: Option<Arc<MinuteInputs>>,
-    identities: BTreeMap<String, usize>,
+    identities: HashMap<String, usize>,
     broker_facts: BTreeMap<String, usize>,
     reconciling_venue_facts: BTreeSet<String>,
     spot_originals: spot_replay::Originals,
@@ -665,7 +665,7 @@ impl Session {
             minute_inputs: (configuration.record()["schema_version"] == 3
                 && configuration.record().get("minute_input_pin").is_some())
             .then(Arc::default),
-            identities: BTreeMap::new(),
+            identities: HashMap::new(),
             broker_facts: BTreeMap::new(),
             reconciling_venue_facts: BTreeSet::new(),
             spot_originals: spot_replay::Originals::default(),
@@ -941,7 +941,7 @@ impl Session {
         self.healthy = false;
         let verified = self
             .state
-            .check_original_input(input.record(), cut, broker, source);
+            .check_shared_original_input(&input.value, cut, broker, source);
         if matches!(
             input.record()["op"].as_str(),
             Some("MARK" | "INDEX" | "FUNDING")
@@ -1044,7 +1044,7 @@ impl Session {
         )
         .map_err(|e| Error(e.to_string()))?;
         let applied = if let Some(evidence) = evidence {
-            self.state.apply_verified(input.record(), evidence)
+            self.state.apply_verified_shared(&input.value, evidence)
         } else {
             self.state.apply(input.record())
         };

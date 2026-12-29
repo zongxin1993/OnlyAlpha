@@ -20,7 +20,9 @@
 
 [`SourceHistory`](src/source.rs) 按绑定代际逐步校验模拟来源的原 CLOCK、闭合 BAR、命令和发布记录。BACKTEST 还可记录 OPEN，绑定原行情序号、非负开盘纳秒、规范标的和正开盘价，经济钟允许与上一根收盘相等。每个子事实的出生时刻须等于该步经济钟。Funding 的最早闭合引用取第一步满足 `B < clock <= input.time` 的原记录，且该步及因果前缀实际已可见（BAR 同时核对 ts_init）。原观察与成交的 Ready 应用须在 Funding 的处理时刻可用。来源保留原时刻不晚于 B 的成交身份与完整原文摘要。`TradingPort::check_dispatch` 在记入 DISPATCHED 前检查原 Ready 准入时刻。
 
-[`SourceTimeline::funding_history_at`](src/source.rs) 可用已绑定的受控毫秒截点读取原成交前缀。经济钟须闭合整个毫秒，同毫秒的声明须覆盖该桶的全部原成交摘要，截点前的声明须符合原步与步内的出生顺序。返回参与结算的原成交身份及摘要，Runtime 继续核对实际观察及应用。
+内存模拟场所通过 [`SourceBar::new`](src/source.rs) 绑定原柱序号与不可变 `OnlyBar`，取得原输入、紧凑字节数和原柱正文摘要。`SourceBar::step` 用来源前驱、来源序步和本步按序出生的全部事实生成 `BarStep`。`SourceTimeline::accept_bar` 按同一规则核对前驱、时钟、闭合状态和事实出生时间。调用方不能传入计算好的摘要。冷读通过 `accept_step` 重新解析原输入、计算摘要并核对原记录。
+
+[`SourceTimeline::funding_history_at`](src/source.rs) 可用已绑定的受控毫秒截点读取原成交前缀。索引按经济时钟保留首步的序号、摘要和可见时点，查询时据此生成闭合记录。经济钟须闭合整个毫秒，同毫秒的声明须覆盖该桶的全部原成交摘要，截点前的声明须符合原步与步内的出生顺序。返回参与结算的原成交身份及摘要，Runtime 继续核对实际观察及应用。
 
 [`FundingSourceTrace::read`](src/source_recovery.rs) 接收外部固定的原轨迹字节摘要、场所绑定和原闭合 Bar，逐步校验后重建同一来源索引。`economic_market_window` 返回首柱开盘至末柱闭合的经济区间，`has_market_opening` 检查指定纳秒是否为轨迹中原柱的开盘时点。结果读侧从该对象复算结算截点的完整成员、首次可见时点与原成交证明，并通过 `completed_venue_facts` 读取原受理、成交、取消、拒绝及到期事实的身份、正文和首次发布时间。发布早于原定可见时点或缺少原发布证据时拒绝。
 

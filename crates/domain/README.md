@@ -50,7 +50,7 @@
 
 numeric / value / base 提供精确数值和金融值；identifiers / enums / errors 定义身份与错误；time / ranges / calendar 处理时间和区间；instrument / catalog / venue / market 表达标的及行情；account / trading / market_rules / fee / execution 提供对应领域记录。公开路径见下方导出清单。
 
-[`OnlyDecimal::to_bounded_plain_string`](src/numeric.rs) 按调用方给出的精度和小数位上限生成规范十进制文本，去掉无意义的小数尾零，将负零表示为 `0`。超界时返回 `None`。
+[`OnlyDecimal::as_big_decimal`](src/numeric.rs) 为计算借用保留原系数和小数位的数值。该数值无法区分正负零，原件身份和交换文本仍使用 `OnlyDecimal`。`OnlyDecimal::to_bounded_plain_string` 按调用方给出的精度和小数位上限生成规范十进制文本，去掉无意义的小数尾零，将负零表示为 `0`。超界时返回 `None`。
 
 [`only_sqrt`](src/numeric.rs) 对非负十进制数开平方，按 28 位有效数字和半偶规则舍入。正负零返回规范零，负数返回领域错误。[`only_divide_rounded`](src/numeric.rs) 为需要固定工作精度的计算限制除法结果为最多 28 位有效数字，包括有限小数商。`only_divide` 仍精确保留有限小数商。两种除法都拒绝零除数。
 

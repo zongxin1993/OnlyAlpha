@@ -255,6 +255,8 @@ pub struct OriginalEvidence {
     sequence: u64,
     input: String,
     origin: Value,
+    reference: Option<crate::perpetual::CheckedReference>,
+    shared: Option<(Arc<Value>, usize)>,
 }
 impl WorkingState {
     /// Order 独立计量单条命令，调用方据此核对确证超限的最低字节数。
@@ -420,6 +422,8 @@ impl WorkingState {
             sequence: self.sequence(),
             input: hash(input),
             origin: json!({"kind":"SPOT_VALUATION","rates":rates}),
+            reference: None,
+            shared: None,
         })
     }
     pub fn check_cash_observation(
@@ -468,6 +472,8 @@ impl WorkingState {
             sequence: self.sequence(),
             input: hash(input),
             origin: Value::Null,
+            reference: None,
+            shared: None,
         })
     }
     /// Bind a spot input to the original journal and its current economic prefix.
@@ -526,6 +532,16 @@ impl WorkingState {
         broker: &onlyalpha_broker::MemoryBroker,
         source: Option<&onlyalpha_broker::source::SourceHistory>,
     ) -> Result<OriginalEvidence, Error> {
+        self.original_evidence(input, None, cut, broker, source)
+    }
+    fn original_evidence(
+        &self,
+        input: &Value,
+        shared: Option<&Arc<Value>>,
+        cut: &crate::MarketSourceCut,
+        broker: &onlyalpha_broker::MemoryBroker,
+        source: Option<&onlyalpha_broker::source::SourceHistory>,
+    ) -> Result<OriginalEvidence, Error> {
         self.ready()?;
         if self.owners.next_open_model.is_some()
             || self.evidence_binding.is_none()
@@ -536,7 +552,7 @@ impl WorkingState {
         if self.owners.config["perpetual"]["execution_source_binding"] != broker.source_binding() {
             return Err(err("EXECUTION_MEMORY_SOURCE_BINDING"));
         }
-        let origin = self
+        let (origin, reference) = self
             .owners
             .original_origin(input, cut, broker.original(), source, |intent| {
                 let Some(admission) = intent["transaction"]
@@ -556,27 +572,62 @@ impl WorkingState {
                 | "EXECUTION_PERPETUAL_FILL_EXCEEDS_ORDER" => err(PERPETUAL_RECONCILING),
                 _ => error,
             })?;
+        let canonical = onlyalpha_json::compact_bytes(input);
         Ok(OriginalEvidence {
             seal: Arc::clone(&self.seal),
             sequence: self.owners.sequence,
-            input: hash(input),
+            input: hash_canonical(&canonical),
             origin,
+            reference,
+            shared: shared.map(|value| (Arc::clone(value), canonical.len())),
         })
+    }
+    /// 核验永续原件并持有同一份只读输入，供当前前缀的 apply_verified_shared 使用。
+    pub fn check_shared_original_input(
+        &self,
+        input: &Arc<Value>,
+        cut: &crate::MarketSourceCut,
+        broker: &onlyalpha_broker::MemoryBroker,
+        source: Option<&onlyalpha_broker::source::SourceHistory>,
+    ) -> Result<OriginalEvidence, Error> {
+        self.original_evidence(input, Some(input), cut, broker, source)
     }
     pub fn apply_verified(
         &mut self,
         input: &Value,
         evidence: OriginalEvidence,
     ) -> Result<WorkingStep, Error> {
+        self.apply_evidence(input, None, evidence)
+    }
+    /// 应用成功后让步骤共享原文。只有凭据仍持有同一 Arc 时才直接复用已核验的摘要。
+    pub fn apply_verified_shared(
+        &mut self,
+        input: &Arc<Value>,
+        evidence: OriginalEvidence,
+    ) -> Result<WorkingStep, Error> {
+        self.apply_evidence(input, Some(input), evidence)
+    }
+    fn apply_evidence(
+        &mut self,
+        input: &Value,
+        shared: Option<&Arc<Value>>,
+        mut evidence: OriginalEvidence,
+    ) -> Result<WorkingStep, Error> {
         self.ready()?;
+        let same = shared
+            .zip(evidence.shared.as_ref())
+            .is_some_and(|(a, (b, _))| Arc::ptr_eq(a, b));
+        if !same {
+            evidence.shared = None;
+        }
         if !Arc::ptr_eq(&self.seal, &evidence.seal)
             || self.owners.sequence != evidence.sequence
-            || hash(input) != evidence.input
+            || (!same && hash(input) != evidence.input)
         {
             self.healthy = false;
             return Err(err("EXECUTION_MEMORY_ORIGINAL_OWNER"));
         }
-        self.apply_inner(input, Some(evidence))
+        self.apply_inner(input, Some(evidence), shared)
     }
     fn ready(&self) -> Result<(), Error> {
         if self.healthy {
@@ -596,7 +647,7 @@ impl WorkingState {
             }
             return Err(error);
         }
-        self.apply_inner(input, None)
+        self.apply_inner(input, None, None)
     }
     // Each operation touches at most one order, one market decision and the
     // supplied valuation sources. Retain the exact prior entries so aliases
@@ -718,10 +769,15 @@ impl WorkingState {
         &mut self,
         input: &Value,
         evidence: Option<OriginalEvidence>,
+        shared: Option<&Arc<Value>>,
     ) -> Result<WorkingStep, Error> {
         self.ready()?;
         self.healthy = false;
-        let n = self.owners.validate_planning_input(input)?;
+        let measured = evidence
+            .as_ref()
+            .and_then(|proof| proof.shared.as_ref())
+            .map(|(_, len)| *len);
+        let n = self.owners.validate_input_size(input, measured)?;
         let next_sequence = self
             .owners
             .sequence
@@ -729,10 +785,12 @@ impl WorkingState {
             .ok_or_else(|| err("EXECUTION_SEQUENCE_OVERFLOW"))?;
         self.owners.invalidate_payloads();
         // apply_verified 在本次不可变借用上刚核对了所有者、前缀和原文。
-        let (origin, verified_hash) = match evidence {
-            Some(proof) => (proof.origin, Some(proof.input)),
-            None => (Value::Null, None),
+        let (origin, verified_hash, reference) = match evidence {
+            Some(proof) => (proof.origin, Some(proof.input), proof.reference),
+            None => (Value::Null, None, None),
         };
+        let quote = reference.is_some();
+        let mut account_changed = true;
         let spot = self.owners.config["schema_version"] == 4;
         let perpetual_observation =
             self.owners.config["schema_version"] == 3 && origin.get("observation").is_some();
@@ -782,6 +840,10 @@ impl WorkingState {
                 }
                 Err(error) => Err(error),
             }
+        } else if let Some(reference) = reference {
+            self.owners
+                .perpetual_operation(input, Some(reference))
+                .map(|changed| account_changed = changed)
         } else {
             self.owners.apply_operation(input)
         };
@@ -814,17 +876,23 @@ impl WorkingState {
         meta["last_runtime_sequence"] = json!(n);
         meta["transactions"][sequence.to_string()] = json!(format!("ETX-{fingerprint}"));
         self.owners.invalidate_payloads();
-        // 估值没有写入持仓、委托及其身份关系，只需同步本拍的实际账户版本。
-        // 其他任何已提交事件均丢弃旧视图。拒绝和未决事件不能安装新快照。
-        if let (Some(account), Some(Ok(book))) = (&snapshot, self.position_order_book.get_mut()) {
-            book["economic_version"] = account["economic_version"].clone();
-        } else {
-            self.position_order_book.take();
+        // INDEX、旧槽及重复 MARK 不写账户。推进的 MARK 可能既估值又投影保证金，
+        // 只在两者完成后读取一次账户。参考价均不改变持仓、委托或其身份关系。
+        if account_changed || self.valuation_snapshot.is_none() {
+            if quote && self.position_order_book.get().is_some_and(Result::is_ok) {
+                snapshot = Some(self.owners.account.snapshot());
+            }
+            if let (Some(account), Some(Ok(book))) = (&snapshot, self.position_order_book.get_mut())
+            {
+                book["economic_version"] = account["economic_version"].clone();
+            } else {
+                self.position_order_book.take();
+            }
+            self.valuation_snapshot = snapshot;
         }
-        self.valuation_snapshot = snapshot;
         self.current_book.take();
         self.healthy = true;
-        let input = Arc::new(input.clone());
+        let input = shared.map_or_else(|| Arc::new(input.clone()), Arc::clone);
         let payload_fingerprint = finite_input_fingerprint(
             self.evidence_binding.as_deref(),
             &self.configuration_fingerprint,

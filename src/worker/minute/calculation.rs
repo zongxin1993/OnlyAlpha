@@ -299,19 +299,10 @@ impl<'a> Run<'a> {
         let spec = instrument.specification();
         let (replay, references) = if let Some((replay, references)) = prepared {
             require(!probe && replay.len() == count, "MINUTE_GRID")?;
-            let mut rows = replay.cursor();
-            for i in 0..count {
-                let record = checked(rows.get(i))?;
-                let bar = record.bar();
-                require(
-                    bar.instrument_id() == spec.instrument_id()
-                        && bar.ts_init() == bar.ts_event()
-                        && OnlyTimestamp::from_datetime(*bar.ts_event())
-                            == timestamp(start + (i as i64 + 1) * MINUTE),
-                    "MINUTE_BAR",
-                )?;
-            }
-            drop(rows);
+            require(
+                replay.matches_minute_grid(spec.instrument_id(), start, end),
+                "MINUTE_BAR",
+            )?;
             (replay, references)
         } else {
             let closes = array(input, "close")?;

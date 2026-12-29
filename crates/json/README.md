@@ -30,6 +30,8 @@
 
 `validate_record` 核对持久化记录的精确数字和容器深度，拒绝会在原记录读回规则中被重解释的标记对象。`encode_record` 在该校验和字节预算下生成编码。`write_record` 将同一 `Value` 按相同校验和字节预算直接写入 `std::io::Write`，成功时返回已写字节数。失败时可能已经写入部分内容，调用方须丢弃该前缀。`parse_record` 严格读取同类记录，原文比较和摘要由所属边界负责。一般 JSON 文档使用 `parse` 或 `parse_value`，其中对象成员保持普通数据语义。
 
+[`parse_compact_record`](src/record.rs) 在给定字节上限内读取持久化原页，要求逐字节等于紧凑编码。含转义或 `$` 的原文沿用 `parse_record` 对保留键的检查。超限、重复键、非规范顺序、额外空白或其他不匹配均返回 `JsonError`。调用方仍负责核对页序、摘要和业务内容。
+
 [`encode_record_at` 和 `encode_string_map_at`](src/encode.rs) 按片段在完整记录中的实际深度校验，根深度为 0，最多嵌套 127 层容器。前者接收 `Value`，后者逐项借用字符串键值对，要求键按原字符串严格升序且唯一。两者均拒绝保留标记作为对象首键，遵守 `JsonLimits` 的编码限制，返回与 `encode` 相同的紧凑字节和片段实际节点数。对象自身和每个值各计一个节点，键只计入成员数和编码字节。调用方负责累计所有片段与外层结构的用量，并核对整份记录的预算。
 
 宿主 `SchemaCatalog::compile` 接收显式 `SchemaResource` 集合和 `SchemaLimits`，预编译固定目录。`validate` 只检查已有值的当前结构；`parse_and_validate` 先严格解析，再按调用方指定的精确 ID 校验。对象 schema 声明 Draft 2020-12；不自动下载缺失引用，不使用 latest，不填 default，不强制转换类型。已解析值的校验不能追溯此前被丢弃的重复键。

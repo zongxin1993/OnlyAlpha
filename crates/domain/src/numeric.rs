@@ -23,6 +23,11 @@ pub struct OnlyDecimal {
     negative_zero: bool,
 }
 impl OnlyDecimal {
+    /// 供数值计算借用原系数和小数位。BigDecimal 不区分正负零，原件编码仍用 OnlyDecimal。
+    pub fn as_big_decimal(&self) -> &BigDecimal {
+        &self.number
+    }
+
     pub(crate) fn canonical(&self) -> Self {
         Self {
             number: self.number.normalized(),

@@ -82,6 +82,8 @@ BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT �
 
 有限永续会话通过 `WorkingState::check_original_input` 核对 Broker 原件。`apply_verified` 仅在各经济组件应用成功后安装候选状态。场所关联、成交量或经济证明冲突时返回 `EXECUTION_PERPETUAL_RECONCILING`，保留原观察、已有经济状态及预留，仍可提交撤单请求和处理后续已证实事实。
 
+[`WorkingState::check_shared_original_input` 与 `apply_verified_shared`](src/working.rs) 接收 `&Arc<Value>`。凭据持有核验过的只读原件，应用时仍核对工作态和已提交序号。仅同一份原件复用输入摘要，其他实例重新核对摘要，不符则拒绝。成功步骤共享实际交付的原文。MARK 和 INDEX 的校验结论仅在本次应用有效。新会话和独立复演重新核验原件。
+
 [`input_id`](src/model.rs) 从交易输入中读取规范身份字符串，缺失、类型错误、超长或非规范身份按内核标识规则返回错误。Components 接收配置和交易输入，Prepared 表示准备结果；Store、CommitIntent、Record 定义提交边界，coordinate / recover 协调提交与恢复，pending_events 提取待交付事件。LedgerReconciliation、RuntimePerformance、BacktestResult 提供所属组合查询结果。
 
 [`Components::cash_flow_performance(store)`](src/performance.rs) 查询现货 CASH 账户的现金流调整收益。它核对同一完整 Ready 前缀，使用首条事务及其原始时间作为 Account genesis 观测，分别公开 Account 期末和 Ready 头。空前缀返回 `EmptyReadyPrefix`。缺少、中断、不可读或错归属的来源返回现有验证错误，永续账户和无正式入账链路的外部现金流返回错误。

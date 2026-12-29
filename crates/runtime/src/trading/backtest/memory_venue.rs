@@ -245,6 +245,17 @@ impl<'a> MemoryBacktestVenue<'a> {
         self.references = Some(references);
     }
 
+    /// 仅预读冻结分钟参考页。调用方在作用域中先释放场所，再等待线程退出。
+    pub(super) fn prefetch_references<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+    ) -> Result<Option<std::thread::ScopedJoinHandle<'scope, ()>>, Error> {
+        match &mut self.references {
+            Some(references) => references.prefetch(scope),
+            None => Ok(None),
+        }
+    }
+
     fn can_defer_observations(&self) -> bool {
         self.cash_spot || self.references.is_some()
     }

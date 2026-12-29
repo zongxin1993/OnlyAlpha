@@ -320,7 +320,7 @@ fn check_observations(
     let spot = run.policy.is_some();
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     for index in 0..run.replay.len() {
-        let bar = checked(bars.get(index))?;
+        let (bar, identity) = checked(bars.get_with_identity(index))?;
         let row = &observed.next().ok_or("MINUTE_RETAINED_COUNT")??;
         let at = number(row, "timestamp_ns")?;
         let mut fields = vec![
@@ -337,7 +337,7 @@ fn check_observations(
         }
         checked(exact_fields(row, &fields))?;
         require(
-            row["input_identity"] == bar.identity()
+            row["input_identity"] == identity.as_ref()
                 && row["close"]
                     == canonical_decimal(bar.bar().close().value()).ok_or("MINUTE_FACTOR")?
                 && timestamp(at)
@@ -418,7 +418,7 @@ fn check_observations(
             decision["identity"] = json!(digest(&json!([
                 "SPOT_LIMIT_TARGET_V1",
                 run.binding.fingerprint(),
-                bar.identity(),
+                identity.as_ref(),
                 target,
                 reason
             ])));

@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     ops::RangeInclusive,
 };
 
@@ -224,7 +224,7 @@ fn verify_next_open_protocol(result: &Value, run: &Value, protocol: &[Value]) ->
 // 对账户命令涉及的分钟报价只保留行号。每轮顺序扫描都从不可变原页重读，
 // 缺失的命令不能让估值或保证金义务消失，持仓复演将核对实际产生的每一项义务。
 struct FactStream<'a> {
-    retained: Cow<'a, [Value]>,
+    flat: &'a [Value],
     pages: Option<&'a Value>,
     hashes: Cow<'a, [Value]>,
     lookup: BTreeMap<&'a str, usize>,
@@ -248,7 +248,7 @@ impl<'a> FactStream<'a> {
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
             return Ok(Self {
-                retained: Cow::Borrowed(retained),
+                flat: retained,
                 pages: None,
                 hashes: Cow::Owned(hashes),
                 lookup: BTreeMap::new(),
@@ -259,22 +259,18 @@ impl<'a> FactStream<'a> {
             .iter()
             .filter_map(|p| p["provenance"]["upstream_cause"].as_str())
             .collect::<BTreeSet<_>>();
-        let mut retained = Vec::with_capacity(hashes.len());
-        let mut lookup = BTreeMap::new();
-        for (fact, hash) in Self::read(facts, hashes.len())?.zip(hashes) {
-            let fact = fact?;
-            if matches!(fact["input"]["op"].as_str(), Some("MARK" | "INDEX")) {
-                let cause = text(hash)?;
-                if commands.contains(cause) {
-                    lookup.insert(cause, retained.len());
-                }
-                retained.push(Value::Null);
-            } else {
-                retained.push(fact);
-            }
-        }
+        // 目录只用于定位。下方首次扫描仍从原件核对每一行的交易身份、应用锚点和唯一性，
+        // 完成前不允许按清单回查。无需为找到少量账户命令而额外展开全窗。
+        let lookup = hashes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, hash)| {
+                let cause = hash.as_str()?;
+                commands.contains(cause).then_some((cause, index))
+            })
+            .collect();
         Ok(Self {
-            retained: Cow::Owned(retained),
+            flat: &[],
             pages: Some(facts),
             hashes: Cow::Borrowed(hashes),
             lookup,
@@ -296,7 +292,7 @@ impl<'a> FactStream<'a> {
     fn rows(&self) -> Result<FactRows<'_>, Error> {
         Ok(match self.pages {
             Some(pages) => Box::new(Self::read(pages, self.len())?.map(|row| row.map(Cow::Owned))),
-            None => Box::new(self.retained.iter().map(|v| Ok(Cow::Borrowed(v)))),
+            None => Box::new(self.flat.iter().map(|v| Ok(Cow::Borrowed(v)))),
         })
     }
 
@@ -442,9 +438,9 @@ fn verify_finite_result(
     };
     let mut inputs = Vec::with_capacity(facts.len());
     let mut applied = Vec::with_capacity(facts.len());
-    let mut input_ids = BTreeSet::new();
-    let mut source_refs = BTreeSet::new();
-    let mut causes = BTreeSet::new();
+    let mut input_ids = HashSet::with_capacity(facts.len());
+    let mut source_refs = HashSet::with_capacity(facts.len());
+    let mut causes = HashSet::with_capacity(facts.len());
     let mut broker_facts = BTreeMap::<String, (&Value, u64)>::new();
     let mut broker_fills = BTreeMap::new();
     let mut market_facts = BTreeMap::new();
@@ -469,18 +465,46 @@ fn verify_finite_result(
     let mut expected_trades = Vec::new();
     let mut previous = 0;
     let mut anchor_check = Ok(());
+    // 只有非行情事实要跨行借用。原始数组可直接借用，分页输入在首轮核验中移动到
+    // 固定槽位，报价正文随当前行释放，后续独立复演另开原页。
+    let mut retained_rows = vec![
+        Value::Null;
+        if facts.pages.is_some() {
+            facts.len()
+        } else {
+            0
+        }
+    ];
+    let mut slots = retained_rows.iter_mut();
     for (index, row) in facts.rows()?.enumerate() {
-        let row = row?;
-        let fact = row.as_ref();
-        let retained = &facts.retained[index];
+        let quote;
+        let (fact, retained) = match row? {
+            Cow::Borrowed(fact) => (fact, fact),
+            Cow::Owned(fact) if matches!(fact["input"]["op"].as_str(), Some("MARK" | "INDEX")) => {
+                quote = fact;
+                (&quote, &Value::Null)
+            }
+            Cow::Owned(fact) => {
+                let slot = slots.next().ok_or_else(|| err("RESULT_FINITE_FACT_PAGE"))?;
+                *slot = fact;
+                (&*slot, &*slot)
+            }
+        };
         fields(fact, &["sequence", "transaction", "input"])?;
         let input = &fact["input"];
-        let runtime_sequence = genesis.validate_planning_input(input)?;
+        // 分页行受单页字节上限约束，复用下方原文摘要所需的同一份编码。
+        // 平面输入仍先验证长度，避免预分配无界输出。
+        let encoded = facts
+            .pages
+            .is_some()
+            .then(|| onlyalpha_json::compact_bytes(input));
+        let runtime_sequence =
+            genesis.validate_input_size(input, encoded.as_ref().map(Vec::len))?;
         let time = input["time"]
             .as_i64()
             .ok_or_else(|| err("RESULT_INPUT_TIME"))?;
         let cause = text(&facts.hashes[index])?;
-        let canonical = onlyalpha_json::compact_bytes(input);
+        let canonical = encoded.unwrap_or_else(|| onlyalpha_json::compact_bytes(input));
         if index != 0 {
             input_digest.update(b",");
         }
@@ -767,10 +791,17 @@ fn verify_finite_result(
     if !funding_prefixes.is_empty() {
         source["funding_prefixes"] = Value::Object(funding_prefixes);
     }
+    let manifest = &result["manifest"];
     if !trades.iter().eq(expected_trades)
         || result["source"] != source
-        || result["manifest"]
-            != json!({"schema_version":1,"configuration":config_digest,"kernel_artifact":kernel_artifact,"input_pin":input_pin,"initial_time":initial_time,"final_time":final_time,"inputs":facts.hashes})
+        || manifest.as_object().map(|m| m.len()) != Some(7)
+        || manifest["schema_version"] != json!(1)
+        || manifest["configuration"] != config_digest
+        || manifest["kernel_artifact"] != kernel_artifact
+        || manifest["input_pin"] != input_pin
+        || manifest["initial_time"] != initial_time
+        || manifest["final_time"] != final_time
+        || manifest["inputs"].as_array().map(Vec::as_slice) != Some(facts.hashes.as_ref())
         || result["closure"]
             != json!({"complete":true,"observed":facts.len(),"expected":facts.len()})
         || result["execution"]
@@ -794,7 +825,11 @@ fn verify_finite_result(
         perpetual_epoch.is_some(),
         &facts,
     )?;
-    let by_cause = applied.into_iter().collect();
+    // 只有时间线实际引用的报价需要回查。其余报价的应有命令已由独立估值逐项核对。
+    let by_cause = applied
+        .into_iter()
+        .filter(|(cause, input)| !input.is_null() || facts.lookup.contains_key(cause))
+        .collect();
     let equity_points = verify_account(
         result,
         &genesis,
@@ -839,26 +874,7 @@ fn verify_finite_result(
     {
         return Err(err("RESULT_FINITE_RECONCILIATION"));
     }
-    // Admission uses the owners' live reservations and maintenance state at each prefix.
-    let replay_admissions = perpetual_epoch.is_some()
-        || configuration["profiles"]
-            .as_object()
-            .expect("validated profiles")
-            .values()
-            .any(|profile| {
-                profile["rules"]
-                    .as_array()
-                    .is_some_and(|rules| !rules.is_empty())
-            });
-    if replay_admissions
-        && let Some(last_admit) = inputs.iter().rposition(|input| input["op"] == "ADMIT")
-    {
-        let mut prefix = genesis.transcript_genesis()?;
-        prefix.enable_minute_marks()?;
-        for fact in facts.rows()?.take(last_admit + 1) {
-            prefix.apply_operation(&fact?["input"])?;
-        }
-    }
+    verified_trades.admission_check?;
     Ok(VerifiedFiniteBacktestResult {
         equity_points,
         closed_cycles: verified_trades.closed_cycles,
@@ -1794,6 +1810,7 @@ struct OrderOrigin<'a> {
 }
 
 struct VerifiedTrades<'a> {
+    admission_check: Result<(), Error>,
     closed_cycles: BTreeMap<String, usize>,
     fees: BTreeMap<&'a str, Value>,
     rounding_deltas: BTreeMap<&'a str, BigDecimal>,
@@ -1944,8 +1961,49 @@ fn verify_orders_and_positions<'a>(
     let mut settlement = genesis.settlement_owner()?;
     let mut last_fill_event = BTreeMap::new();
     let mut applied = applied.iter().copied().peekable();
-    for (fingerprint, row) in facts.hashes.iter().zip(facts.rows()?) {
+    // Admission uses the owners' live reservations and maintenance state at each prefix.
+    let replay_admissions = perpetual
+        || configuration["profiles"]
+            .as_object()
+            .expect("validated profiles")
+            .values()
+            .any(|profile| {
+                profile["rules"]
+                    .as_array()
+                    .is_some_and(|rules| !rules.is_empty())
+            });
+    // 复演与订单核算共用此次重开的只读原件。独立经济状态仍从初值重建，
+    // 所有输入（含重复交付）按原顺序推进到最后一次准入，错误仍在对账后报告。
+    let mut admission_check = Ok(());
+    let mut prefix = None;
+    if replay_admissions && let Some(last) = inputs.iter().rposition(|input| input["op"] == "ADMIT")
+    {
+        admission_check = genesis.transcript_genesis().and_then(|mut state| {
+            state.enable_minute_marks()?;
+            prefix = Some((last, state));
+            Ok(())
+        });
+    }
+    for (index, (fingerprint, row)) in facts.hashes.iter().zip(facts.rows()?).enumerate() {
         let row = row?;
+        if let Some((last, state)) = &mut prefix {
+            let original = &row["input"];
+            admission_check = if facts.pages.is_some()
+                && matches!(original["op"].as_str(), Some("MARK" | "INDEX"))
+            {
+                // 首轮已逐条重算原文摘要、核对冻结来源与应用时间。本轮从独立
+                // 经济前缀重新判定新旧及重复，不能复用实际运行时的推进结论。
+                state
+                    .reference_update(original, market_cut)
+                    .and_then(|checked| state.perpetual_operation(original, Some(checked)))
+                    .map(|_| ())
+            } else {
+                state.apply_operation(original)
+            };
+            if index == *last || admission_check.is_err() {
+                prefix = None;
+            }
+        }
         let Some(&(cause, input)) = applied.peek() else {
             continue;
         };
@@ -2172,15 +2230,23 @@ fn verify_orders_and_positions<'a>(
                 let mut marks = BTreeMap::new();
                 if input["op"] == "MARK" {
                     let raw = &payload["fact"];
-                    let fact = mark_fact(configuration, raw)?;
-                    let advances =
-                        genesis.mark_advances_current(&fact, latest_mark_fact.as_ref())?;
-                    genesis.record_perpetual_mark(raw, advances)?;
-                    if !advances {
-                        continue;
-                    }
-                    let economic_ns = nanos(*fact.ts_event())?;
-                    latest_mark_fact = Some(fact);
+                    let economic_ns = if facts.pages.is_some() {
+                        // 已核对分钟原件的时间、零修订及整窗顺序。applied 已排除重复交付。
+                        // 独立订单核算的每个剩余 MARK 均为下一次估值。
+                        genesis.record_perpetual_mark(raw, true)?;
+                        uint(&input["time"])?
+                    } else {
+                        let fact = mark_fact(configuration, raw)?;
+                        let advances =
+                            genesis.mark_advances_current(&fact, latest_mark_fact.as_ref())?;
+                        genesis.record_perpetual_mark(raw, advances)?;
+                        if !advances {
+                            continue;
+                        }
+                        let economic_ns = nanos(*fact.ts_event())?;
+                        latest_mark_fact = Some(fact);
+                        economic_ns
+                    };
                     let mark = &raw["value"]["value"];
                     latest_mark = Some(mark.clone());
                     if !genesis.mark_can_value_positions(raw, economic_ns, accounts)? {
@@ -2520,6 +2586,7 @@ fn verify_orders_and_positions<'a>(
         *closed_cycles.get_mut(cluster).expect("validated cluster") += closed as usize;
     }
     Ok(VerifiedTrades {
+        admission_check,
         closed_cycles,
         fees,
         rounding_deltas,
