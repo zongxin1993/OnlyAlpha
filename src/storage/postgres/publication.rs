@@ -21,8 +21,10 @@ use tokio_postgres::{Transaction, error::SqlState};
 mod blocks;
 mod readback;
 mod status;
+#[cfg(test)]
+pub(crate) use status::history::assert_research_history;
 pub(crate) use status::{
-    history::{history, validate_history_query},
+    history::{history, research_history, validate_history_query, validate_research_history_query},
     snapshot,
 };
 mod sql;

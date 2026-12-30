@@ -105,6 +105,7 @@ pub(crate) async fn read_signals(
     run: &CommandId,
     fingerprint: &str,
     manager: &MemoryManager,
+    compare_parameters: Option<&PostgresSettings>,
 ) -> Result<(super::Signals, CommandId, MemoryReservation)> {
     let (published, _, mut held) = pinned(
         subject,
@@ -115,11 +116,15 @@ pub(crate) async fn read_signals(
         manager,
     )
     .await?;
-    let signals = super::study::describe(
+    let mut signals = super::study::describe(
         &published.binding,
         &published.members,
         &published.fingerprint,
     )?;
+    if let Some(settings) = compare_parameters {
+        signals.effective_parameters =
+            Some(crate::storage::research_parameters(settings, &published.binding).await?);
+    }
     let attempt = published.attempt;
     drop((published.members, published.binding));
     // 释放原文及传输空间，保留一份头部预算覆盖至多 8192 行的定点观测和来源清单。

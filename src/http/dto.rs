@@ -276,11 +276,17 @@ record!(ResearchAnalysis {
     #[schema(min_items = 2, max_items = 2)]
     samples: Vec<SignalSample>,
 });
-record!(ResearchCorrelationsQuery {
-    /// 每个 Run 只出现一次，按原发布核对有效信号。
-    #[schema(min_items = 2, max_items = 8)]
-    runs: Vec<StudyPublication>,
-});
+macro_rules! study_group_query {
+    ($name:ident) => {
+        record!($name {
+            /// 每个 Run 只出现一次，按原发布核对有效信号。
+            #[schema(min_items = 2, max_items = 8)]
+            runs: Vec<StudyPublication>,
+        });
+    };
+}
+study_group_query!(ResearchCorrelationsQuery);
+study_group_query!(ResearchDecayQuery);
 record!(StudyCorrelationSample {
     role: String,
     start_ns: Option<String>,
@@ -303,6 +309,102 @@ record!(ResearchCorrelations {
     publications: Vec<StudyInfo>,
     #[schema(min_items = 1, max_items = 28)]
     pairs: Vec<StudyCorrelationPair>,
+});
+record!(StudyInterval {
+    /// 原发布的置信区间状态。未给出区间时保留具体原因。
+    status: String,
+    lower: Option<String>,
+    upper: Option<String>,
+    undefined_replicates: Option<String>,
+});
+record!(StudyEstimate {
+    point: PointView,
+    interval: StudyInterval,
+});
+record!(OutcomeChange {
+    pearson: Option<String>,
+    spearman: Option<String>,
+    mean_return: Option<String>,
+    spread: Option<String>,
+});
+record!(OutcomeSample {
+    role: String,
+    start_ns: String,
+    end_ns: String,
+    complete_pairs: String,
+    boundary_exclusions: String,
+    mean_return: Option<String>,
+    spread: Option<String>,
+    #[schema(min_items = 5, max_items = 5)]
+    buckets: Vec<SignalBucket>,
+    pearson: StudyEstimate,
+    spearman: StudyEstimate,
+    /// 同一分段相对基准的变化。基准自身和不可比的结果为 null。
+    change: Option<OutcomeChange>,
+});
+record!(StudyOutcome {
+    publication: StudyInfo,
+    confidence_bps: String,
+    expected_block_length: String,
+    replicates: String,
+    #[schema(max_items = 4)]
+    boundaries: Vec<String>,
+    #[schema(min_items = 2, max_items = 2)]
+    samples: Vec<OutcomeSample>,
+});
+record!(ResearchDecay {
+    method: String,
+    /// 最短预测周期对应的 Run。
+    baseline_run_id: String,
+    /// 按预测周期升序排列。每个区间仅适用于原研究的预注册比较族。
+    #[schema(min_items = 2, max_items = 8)]
+    horizons: Vec<StudyOutcome>,
+});
+record!(CompareResearch {
+    left: StudyPublication,
+    right: StudyPublication,
+});
+record!(ResearchComparison {
+    method: String,
+    left: StudyOutcome,
+    right: StudyOutcome,
+    left_effective_parameters_json: String,
+    right_effective_parameters_json: String,
+    changed_parameters: Vec<String>,
+    definition_differences: Vec<String>,
+    input_differences: Vec<String>,
+    comparable: bool,
+});
+record!(ResearchHistoryQuery {
+    factor_id: Option<String>,
+    factor_revision_fingerprint: Option<String>,
+    instrument_id: Option<String>,
+    #[schema(pattern = "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$")]
+    state: Option<String>,
+    /// 按去除预热后的观察段与查询窗口相交筛选。起点包含，终点不包含，单位为 UTC 纳秒。
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 首次传 null，后续沿用原过滤条件及页长。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(ResearchHistoryItem {
+    run: Run,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+    parameters_fingerprint: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    horizon_bars: String,
+    /// UTC 入队时间，采用 RFC 3339 格式。
+    queued_at: String,
+});
+record!(ResearchHistory {
+    items: Vec<ResearchHistoryItem>,
+    next_cursor: Option<String>,
 });
 record!(Novelty {
     decision_group_fingerprint: String,
@@ -764,6 +866,9 @@ macro_rules! report_input {
 }
 report_input!(StudyPublication, "research_analysis");
 report_input!(ResearchCorrelationsQuery, "research_correlations");
+report_input!(ResearchDecayQuery, "research_decay");
+report_input!(CompareResearch, "compare_research");
+report_input!(ResearchHistoryQuery, "research_history");
 report_input!(BacktestPublication, "backtest_details");
 report_input!(BacktestTradesQuery, "backtest_trades");
 report_input!(BacktestCurveQuery, "backtest_curve");

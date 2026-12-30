@@ -39,6 +39,9 @@ const OBSERVE_TOOLS: &[&str] = &[
     "research_member",
     "research_analysis",
     "research_correlations",
+    "research_decay",
+    "compare_research",
+    "research_history",
     "read_preparation",
     "backtest_receipt",
     "backtest_run",
@@ -153,14 +156,21 @@ async fn negotiates_and_filters_the_actual_catalog() {
             }
         }
         let properties = &tool.input_schema["properties"];
-        if name == "backtest_history" {
+        if matches!(name, "backtest_history" | "research_history") {
             assert_eq!(properties["limit"]["minimum"], 1);
             assert_eq!(properties["limit"]["maximum"], 32);
             assert_eq!(
                 properties["cursor"]["pattern"],
                 "^[0-9a-f]{64}[.][0-9a-f]{64}$"
             );
-            assert!(!properties["market"].to_string().contains("$ref"));
+            if name == "backtest_history" {
+                assert!(!properties["market"].to_string().contains("$ref"));
+            } else {
+                assert!(properties.get("factor_id").is_some());
+                assert!(properties.get("factor_revision_fingerprint").is_some());
+                assert!(properties.get("instrument_id").is_some());
+                assert!(properties.get("market").is_none());
+            }
         }
         if matches!(
             name,
@@ -179,7 +189,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 "^[1-9][0-9]*[.][0-9a-f]{64}$"
             );
         }
-        if name == "compare_backtests" {
+        if matches!(name, "compare_backtests" | "compare_research") {
             for side in ["left", "right"] {
                 assert_eq!(properties[side]["additionalProperties"], false);
                 let required = properties[side]["required"].as_array().unwrap();
@@ -189,7 +199,10 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 }
             }
         }
-        if matches!(name, "backtest_comparison" | "research_correlations") {
+        if matches!(
+            name,
+            "backtest_comparison" | "research_correlations" | "research_decay"
+        ) {
             let runs = &properties["runs"];
             assert_eq!(runs["minItems"], 2);
             assert_eq!(runs["maxItems"], 8);

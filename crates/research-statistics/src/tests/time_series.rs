@@ -157,6 +157,35 @@ fn descriptive_handles_ties_empty_development_and_single_rounding() {
 }
 
 #[test]
+fn horizon_views_distinguish_signal_changes_from_return_sample_changes() {
+    let mut rows = observations(20);
+    for row in &mut rows {
+        row.target = Some("1".into());
+    }
+    rows[0].feature = None;
+    rows[9].target = Some("90".into());
+    for row in &mut rows[10..] {
+        row.target = None;
+    }
+    let original = describe(0, 10, &rows);
+    assert_eq!(original.mean_returns(), [Some("1".into()), None]);
+    rows[9].feature = None;
+    let tail = describe(0, 10, &rows);
+    assert!(!original.same_signals(&tail));
+    assert!(original.same_return_sample(&tail));
+    rows[2].target = Some("1.5".into());
+    let changed = describe(0, 10, &rows);
+    assert!(tail.same_signals(&changed));
+    assert!(!tail.same_return_sample(&changed));
+    assert_eq!(changed.mean_returns()[0].as_deref(), Some("1.0625"));
+    // 相同数量、相同收益、不同入样时刻。
+    rows[2].target = Some("1".into());
+    rows[0].feature = Some("0".into());
+    rows[1].feature = None;
+    assert!(!tail.same_return_sample(&describe(0, 10, &rows)));
+}
+
+#[test]
 fn descriptive_pairs_features_by_role_and_time_even_without_targets() {
     let mut rows = observations(11);
     for (i, row) in rows.iter_mut().enumerate() {

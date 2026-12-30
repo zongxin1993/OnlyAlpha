@@ -15,11 +15,9 @@ pub(crate) use operator::exact_fields;
 pub(crate) use operator::{admission_error, cancellation_command};
 mod operator;
 
-#[cfg(test)]
-pub(crate) use research::frozen_binding;
 pub(crate) use research::{
-    Execution, ResearchRequest, novelty_subject_for_run_spec, semantic_root, study_for,
-    verify_research_market,
+    Execution, ResearchRequest, frozen_binding, novelty_subject_for_run_spec, semantic_root,
+    study_for, verify_research_market,
 };
 mod backtest;
 pub use backtest::BacktestPreparationObservation;

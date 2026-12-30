@@ -124,6 +124,7 @@ fn source(start: i64, end: i64, revision: u8) -> VerifiedDatasetSource {
 pub(crate) async fn materialize_test_days(
     days: Vec<Vec<OnlyBar>>,
     warmup: usize,
+    forecast_bars: usize,
 ) -> MaterializedDataset {
     let rows = days.len() * DAY as usize;
     let sources: Vec<_> = days
@@ -139,7 +140,7 @@ pub(crate) async fn materialize_test_days(
         observations_start_ns: start + (warmup as i64) * MINUTE_NS,
         observations_end_ns: start + (rows as i64) * MINUTE_NS,
         warmup_rows: warmup,
-        forecast_bars: 1,
+        forecast_bars,
     };
     let created = record::datetime(window.observations_end_ns)
         .unwrap()
@@ -170,10 +171,10 @@ pub(crate) async fn materialize_test_days(
     assert_eq!(reopened.manifest(), first.manifest());
     assert_eq!(reopened.lineage(), first.lineage());
     assert_eq!(reopened.bars().len(), rows);
-    assert_eq!(reopened.eligible_labels(), rows - warmup - 1);
+    assert_eq!(reopened.eligible_labels(), rows - warmup - forecast_bars);
     assert_eq!(
         reopened.label_end_exclusive_ns(),
-        window.observations_end_ns - MINUTE_NS
+        window.observations_end_ns - MINUTE_NS * forecast_bars as i64
     );
     for (index, source) in sources.iter().enumerate() {
         let retained = &reopened.manifest()["provenance"][index]["source_metadata"]["sealed_input"];
@@ -199,7 +200,7 @@ async fn three_days_share_one_snapshot_and_reopen_exactly() {
     let days = (0..3)
         .map(|day| simulated_bars(day * DAY, (day + 1) * DAY))
         .collect();
-    let reopened = materialize_test_days(days, 0).await;
+    let reopened = materialize_test_days(days, 0, 1).await;
     assert_eq!(reopened.bars().len(), 4320);
     assert_eq!(reopened.eligible_labels(), 4319);
     assert_eq!(reopened.label_end_exclusive_ns(), time(3 * DAY));

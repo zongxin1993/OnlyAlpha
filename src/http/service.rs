@@ -356,7 +356,9 @@ fn encode_run_numbers(run: &mut Value) -> Result<(), Fault> {
     Ok(())
 }
 
-fn history(mut value: Value) -> Result<BacktestHistory, Fault> {
+fn history<T: serde::de::DeserializeOwned + serde::Serialize>(
+    mut value: Value,
+) -> Result<T, Fault> {
     let items = value
         .get_mut("items")
         .and_then(Value::as_array_mut)
@@ -378,6 +380,9 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                     | "read_member"
                     | "research_analysis"
                     | "research_correlations"
+                    | "research_decay"
+                    | "compare_research"
+                    | "research_history"
                     | "read_statistics"
                     | "backtest_details"
                     | "backtest_trades"
@@ -507,6 +512,11 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "research_correlations" => {
             json!(decode::<ResearchCorrelations>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
+        "research_decay" => json!(decode::<ResearchDecay>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "compare_research" => {
+            json!(decode::<ResearchComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "research_history" => json!(history::<ResearchHistory>(v)?),
         "read_statistics" => json!(Statistics::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_details" => json!(decode::<BacktestDetails>(&v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_trades" => json!(decode::<BacktestTrades>(&v).map_err(|_| Fault::INTEGRITY)?),
@@ -514,7 +524,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "compare_backtests" => {
             json!(decode::<BacktestComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
-        "backtest_history" => json!(history(v)?),
+        "backtest_history" => json!(history::<BacktestHistory>(v)?),
         "backtest_analysis" => json!(decode::<BacktestAnalysis>(&v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_comparison" => {
             json!(decode::<BacktestComparisonPage>(&v).map_err(|_| Fault::INTEGRITY)?)

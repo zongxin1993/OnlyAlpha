@@ -41,6 +41,12 @@ pub(crate) fn assert_study_response(value: &Value) {
         Some("TIME_SERIES_FACTOR_CORRELATIONS_V1") => {
             assert!(decode::<dto::ResearchCorrelations>(value).is_ok())
         }
+        Some("TIME_SERIES_HORIZON_DECAY_V1") => {
+            assert!(decode::<dto::ResearchDecay>(value).is_ok())
+        }
+        Some("TIME_SERIES_RESEARCH_COMPARISON_V1") => {
+            assert!(decode::<dto::ResearchComparison>(value).is_ok())
+        }
         _ => panic!("未知研究分析方法"),
     }
 }

@@ -20,6 +20,9 @@ use std::{
 type Result<T> = std::result::Result<T, Error>;
 mod comparison;
 mod joint;
+mod outcomes;
+#[cfg(test)]
+pub(super) use outcomes::{compare as compare_research, decay};
 mod signals;
 #[cfg(test)]
 pub(super) use joint::verify_official;
@@ -81,6 +84,7 @@ struct Page<'a> {
 
 enum Query<'a> {
     Research(Vec<Reference<'a>>),
+    ResearchHistory,
     History,
     Comparison(comparison::Request<'a>),
     Details(Reference<'a>),
@@ -110,7 +114,20 @@ fn page_arguments(body: &Value) -> Result<(usize, Option<&str>, usize)> {
 fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
     match op {
         "research_analysis" => Ok(Query::Research(vec![reference(body)?])),
-        "research_correlations" => {
+        "compare_research" => {
+            exact_fields(body, &["left", "right"])?;
+            let left = reference(&body["left"])?;
+            let right = reference(&body["right"])?;
+            if left.run == right.run {
+                return Err(Error::Invalid);
+            }
+            Ok(Query::Research(vec![left, right]))
+        }
+        "research_history" => {
+            crate::storage::publication::validate_research_history_query(body)?;
+            Ok(Query::ResearchHistory)
+        }
+        "research_correlations" | "research_decay" => {
             exact_fields(body, &["runs"])?;
             Ok(Query::Research(distinct_runs(body)?))
         }
@@ -340,7 +357,12 @@ pub(super) async fn read(
         return Err(admission_error(Error::Denied));
     }
     match parse(op, body).map_err(admission_error)? {
-        Query::Research(runs) => signals::read(subject, &runs, manager).await,
+        Query::Research(runs) => signals::read(settings, subject, op, &runs, manager).await,
+        Query::ResearchHistory => {
+            crate::storage::publication::research_history(settings, subject, body)
+                .await
+                .map_err(|e| read_error(e.into()))
+        }
         Query::History => crate::storage::publication::history(settings, subject, body)
             .await
             .map_err(|e| read_error(e.into())),
@@ -387,6 +409,10 @@ pub(super) async fn read(
 }
 
 fn subtract(a: &Value, b: &Value) -> Result<String> {
+    Ok(subtract_decimal(a, b)?.to_plain_string())
+}
+
+fn subtract_decimal(a: &Value, b: &Value) -> Result<BigDecimal> {
     let number = |v: &Value| {
         v.as_str()
             .filter(|s| {
@@ -395,7 +421,7 @@ fn subtract(a: &Value, b: &Value) -> Result<String> {
             .and_then(|s| s.parse::<BigDecimal>().ok())
             .ok_or(Error::Corrupt)
     };
-    Ok((number(b)? - number(a)?).to_plain_string())
+    Ok(number(b)? - number(a)?)
 }
 
 fn differences(a: &Value, b: &Value) -> Result<Value> {

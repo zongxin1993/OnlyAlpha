@@ -71,6 +71,9 @@ pub(crate) struct Signals {
     pub(crate) info: Value,
     pub(crate) revisions: Vec<(String, i64, i64)>,
     pub(crate) values: onlyalpha_runtime::research::time_series::Descriptive,
+    pub(crate) effective_parameters: Option<String>,
+    pub(crate) plan: Value,
+    statistics: Value,
 }
 
 pub(crate) fn describe(binding: &Value, members: &[Member], fingerprint: &str) -> Result<Signals> {
@@ -83,7 +86,15 @@ pub(crate) fn describe(binding: &Value, members: &[Member], fingerprint: &str) -
     let proof = &evidence["body"];
     let rows = parse(content(members, "calculation_values")?)?;
     let statistics = parse(content(members, "statistics")?)?;
-    let values = super::research::registered(&proof["study"])?
+    let registered = super::research::registered(&proof["study"])?;
+    let label = registered.target().map_err(|_| Error::Integrity)?;
+    let [target] = array(&binding["target_expressions"])? else {
+        return Err(Error::Integrity);
+    };
+    ensure(
+        target["fingerprint"] == label.fingerprint() && target["canonical"] == label.canonical(),
+    )?;
+    let values = registered
         .describe(proof, array(&rows)?, array(&statistics)?)
         .map_err(|_| Error::Integrity)?;
     info["run_id"] = json!(text(&binding["scope"]["run_id"])?);
@@ -93,10 +104,46 @@ pub(crate) fn describe(binding: &Value, members: &[Member], fingerprint: &str) -
     info["parameters_fingerprint"] = json!(identity.parameters);
     info["graph_fingerprint"] = json!(identity.graph);
     Ok(Signals {
+        effective_parameters: None,
+        plan: proof["study"].clone(),
+        statistics,
         info,
         revisions,
         values,
     })
+}
+
+fn estimate(saved: &Value) -> Result<Value> {
+    let point = &saved["point"];
+    let ci = &saved["interval"];
+    let undefined = ci.get("undefined_replicates").map(count).transpose()?;
+    Ok(json!({
+        "point":{"status":text(&point["status"])?,"decimal_value":point["decimal_value"]},
+        "interval":{"status":text(&ci["status"])?,"lower":ci["lower"],"upper":ci["upper"],
+            "undefined_replicates":undefined}
+    }))
+}
+
+impl Signals {
+    // 原发布提供系数与区间。均值和分档只使用 Runtime 已复核的段内标签。
+    pub(crate) fn outcome(&self) -> Result<Value> {
+        let dist = self.values.distribution().map_err(|_| Error::Integrity)?;
+        let mut samples = Vec::with_capacity(2);
+        for (i, mean) in self.values.mean_returns().into_iter().enumerate() {
+            let segment = &dist["samples"][i];
+            let stat = &self.statistics[i];
+            samples.push(json!({"role":segment["role"],"start_ns":segment["start_ns"],"end_ns":segment["end_ns"],
+                "complete_pairs":count(&stat["diagnostics"]["complete_pairs"])?,
+                "boundary_exclusions":segment["boundary_exclusions"],"mean_return":mean,"spread":segment["spread"],
+                "buckets":segment["buckets"],"pearson":estimate(&stat["pearson"])?,
+                "spearman":estimate(&stat["spearman"])?,"change":null}));
+        }
+        Ok(
+            json!({"publication":self.info,"boundaries":dist["boundaries"],"samples":samples,
+            "expected_block_length":count(&self.plan["expected_block_length"])?,
+            "confidence_bps":count(&self.plan["confidence_bps"])?,"replicates":count(&self.plan["replicates"])?}),
+        )
+    }
 }
 
 pub(crate) fn project(

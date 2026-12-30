@@ -152,7 +152,7 @@ fn invalid_research_references(wire: &Value, invalid: &mut Vec<Value>) {
 }
 
 // 受控协议样例。两次研究在同一模拟时间轴上各有两个样本段，第二段信号恒定。
-fn study_examples() -> [(&'static str, &'static str, Value, Value); 2] {
+fn study_examples() -> [(&'static str, &'static str, Value, Value); 5] {
     let a = json!({"run_id":ID,"publication_fingerprint":"a".repeat(64)});
     let b = json!({"run_id":PREP,"publication_fingerprint":"b".repeat(64)});
     let start = "1796083260000000000";
@@ -207,6 +207,65 @@ fn study_examples() -> [(&'static str, &'static str, Value, Value); 2] {
                 "complete_pairs":"10","pearson":valid,"spearman":valid},
             {"role":"OUT_OF_SAMPLE","start_ns":split,"end_ns":end,"common_rows":"10",
                 "complete_pairs":"10","pearson":constant,"spearman":constant}]}]});
+    // 同一信号的两个预测周期。末端只有信号的行数随周期变化。
+    let outcome = |publication: &Value, horizon: u32, with_change: bool| {
+        let mut info = publication.clone();
+        info["horizon_bars"] = json!(horizon.to_string());
+        let sample = |s: &Value| {
+            let dev = s["role"] == "DEVELOPMENT";
+            let point = if dev { &valid } else { &constant };
+            let estimate = json!({"point":point,"interval":{"status":if dev{"INSUFFICIENT_BLOCKS"}else{"POINT_UNAVAILABLE"},
+                "lower":null,"upper":null,"undefined_replicates":null}});
+            let mut buckets = s["buckets"].clone();
+            let mut spread = s["spread"].clone();
+            if horizon == 2 {
+                let last = &mut buckets[if dev { 4 } else { 2 }];
+                last["complete_pairs"] = json!(if dev { "0" } else { "8" });
+                if dev {
+                    last["mean_return"] = Value::Null;
+                    spread = Value::Null;
+                }
+            }
+            let mean = if !dev {
+                "0.000000000001"
+            } else if horizon == 1 {
+                "-0.002222222222"
+            } else {
+                "-0.005"
+            };
+            let delta = dev.then_some("0");
+            let change = with_change.then(|| {
+                json!({"pearson":delta,"spearman":delta,
+                "mean_return":if dev && horizon==2 {"-0.002777777778"}else{"0"},
+                "spread":(dev && horizon==1).then_some("0")})
+            });
+            json!({"role":s["role"],"start_ns":s["start_ns"],"end_ns":s["end_ns"],
+                "complete_pairs":(10-horizon).to_string(),"boundary_exclusions":horizon.to_string(),
+                "mean_return":mean,"spread":spread,"buckets":buckets,"pearson":estimate,"spearman":estimate,
+                "change":change})
+        };
+        json!({"publication":info,"confidence_bps":"9500","expected_block_length":"5","replicates":"400",
+            "boundaries":analysis["boundaries"],"samples":[sample(&development),sample(&oos)]})
+    };
+    let base = outcome(&left, 1, false);
+    let third = json!({"run_id":"63d46eec-1ba6-4a19-af3f-3459a812d8e4","publication_fingerprint":"e".repeat(64)});
+    let longer = info(&third, "c");
+    let decay = json!({"method":"TIME_SERIES_HORIZON_DECAY_V1","baseline_run_id":ID,
+        "horizons":[base,outcome(&longer,2,true)]});
+    let comparison = json!({"method":"TIME_SERIES_RESEARCH_COMPARISON_V1","left":base,"right":outcome(&right,1,true),
+        "left_effective_parameters_json":r#"{"scale":1}"#,"right_effective_parameters_json":r#"{"scale":2}"#,
+        "changed_parameters":["scale"],"definition_differences":["parameters_fingerprint","graph_fingerprint"],
+        "input_differences":[],"comparable":true});
+    let filters = json!({"factor_id":left["factor_id"],"factor_revision_fingerprint":left["factor_revision_fingerprint"],
+        "instrument_id":left["instrument_id"],"state":"COMPLETED","start_ns":start,"end_ns":end,"limit":1,"cursor":null});
+    let history = json!({"items":[{
+        "run":{"kind":"RESEARCH","run_id":ID,"revision":"2","state":"COMPLETED","terminal":true,
+            "cancel_requested":false,"attempt_id":PREP,"attempt_number":"1","attempt_state":"SUCCEEDED",
+            "publication_fingerprint":a["publication_fingerprint"]},
+        "factor_id":left["factor_id"],"factor_revision_fingerprint":left["factor_revision_fingerprint"],
+        "parameters_fingerprint":left["parameters_fingerprint"],"instrument_id":left["instrument_id"],
+        "start_ns":start,"end_ns":end,"horizon_bars":"1","queued_at":"2026-12-07T01:02:03.123456Z"
+    }],"next_cursor":null});
     [
         (
             "research/analysis",
@@ -220,11 +279,24 @@ fn study_examples() -> [(&'static str, &'static str, Value, Value); 2] {
             json!({"runs":[a,b]}),
             correlations,
         ),
+        (
+            "research/decay",
+            "research_decay",
+            json!({"runs":[third,a]}),
+            decay,
+        ),
+        (
+            "research/compare",
+            "compare_research",
+            json!({"left":a,"right":b}),
+            comparison,
+        ),
+        ("research/history", "research_history", filters, history),
     ]
 }
 
 // 回环端只检验协议身份、精确文本和显式空值。正式经济结果由发布端核验。
-pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 12] {
+pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 15] {
     let pin = "a".repeat(64);
     let cursor = format!("1.{}", "b".repeat(64));
     let publication = json!({"run_id":ID,"publication_fingerprint":pin});
@@ -336,7 +408,13 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
             "same_value":true},{"alias":"slow","backtest_value":"59000","research_value":null,"same_value":null}]});
     let research = json!({"details":details,"all_matched":false,"comparisons":comparisons,"offset":"0",
         "total":"1440","next_cursor":cursor,"items":[signal]});
-    let [signal_analysis, correlations] = study_examples();
+    let [
+        signal_analysis,
+        correlations,
+        decay,
+        study_comparison,
+        study_history,
+    ] = study_examples();
     [
         (
             "backtests/details",
@@ -385,6 +463,9 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         ("backtests/research", "backtest_research", joint, research),
         signal_analysis,
         correlations,
+        decay,
+        study_comparison,
+        study_history,
     ]
 }
 
@@ -399,16 +480,28 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
     extra["owner"] = json!("writer");
     invalid.push(extra);
     if wire.get("state").is_some() {
+        let identity = if wire.get("factor_id").is_some() {
+            [
+                ("factor_id", json!("private.factor.bad..name")),
+                ("factor_revision_fingerprint", json!("F".repeat(64))),
+            ]
+        } else {
+            [
+                ("strategy_id", json!("private.strategy.bad..name")),
+                ("strategy_revision_fingerprint", json!("F".repeat(64))),
+            ]
+        };
         for (key, value) in [
             ("limit", json!(0)),
             ("limit", json!(33)),
             ("cursor", json!(format!("1.{}", "b".repeat(64)))),
-            ("strategy_id", json!("private.strategy.bad..name")),
-            ("strategy_revision_fingerprint", json!("F".repeat(64))),
             ("state", json!("SUCCEEDED")),
             ("start_ns", json!("01")),
             ("end_ns", json!(-1)),
-        ] {
+        ]
+        .into_iter()
+        .chain(identity)
+        {
             let mut body = wire.clone();
             body[key] = value;
             invalid.push(body);
@@ -569,7 +662,43 @@ fn check_report_responses() {
         (_, _, mut joint, mut research),
         (_, _, single, mut signal_analysis),
         (_, _, group, mut correlations),
+        (_, _, decay_query, mut decay),
+        (_, _, side_by_side, mut comparison_result),
+        (_, _, filters, study_page),
     ] = report_examples();
+    assert_eq!(
+        routes::input::<ResearchDecayQuery>(&decay_query).unwrap(),
+        decay_query
+    );
+    assert_eq!(
+        routes::input::<CompareResearch>(&side_by_side).unwrap(),
+        side_by_side
+    );
+    let mut duplicate = side_by_side.clone();
+    duplicate["right"]["run_id"] = side_by_side["left"]["run_id"].clone();
+    assert!(routes::input::<CompareResearch>(&duplicate).is_err());
+    assert_eq!(
+        routes::input::<ResearchHistoryQuery>(&filters).unwrap(),
+        filters
+    );
+    assert!(decode::<ResearchDecay>(&decay).is_ok());
+    decay["horizons"][1]["samples"][0]["pearson"]["interval"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lower");
+    assert!(decode::<ResearchDecay>(&decay).is_err());
+    assert!(decode::<ResearchComparison>(&comparison_result).is_ok());
+    comparison_result["right"]["samples"][0]["change"]["mean_return"] = json!(0);
+    assert!(decode::<ResearchComparison>(&comparison_result).is_err());
+    let mut original = study_page.clone();
+    original["items"][0]["run"]["revision"] = json!(2);
+    original["items"][0]["run"]["attempt_number"] = json!(1);
+    assert_eq!(
+        json!(history::<ResearchHistory>(original.clone()).unwrap()),
+        study_page
+    );
+    original["items"][0]["source"] = json!("private");
+    assert!(history::<ResearchHistory>(original).is_err());
     assert_eq!(routes::input::<StudyPublication>(&single).unwrap(), single);
     assert_eq!(
         routes::input::<ResearchCorrelationsQuery>(&group).unwrap(),
@@ -618,18 +747,21 @@ fn check_report_responses() {
     let mut original = history_page.clone();
     original["items"][0]["run"]["revision"] = json!(2);
     original["items"][0]["run"]["attempt_number"] = json!(1);
-    assert_eq!(json!(history(original.clone()).unwrap()), history_page);
+    assert_eq!(
+        json!(history::<BacktestHistory>(original.clone()).unwrap()),
+        history_page
+    );
     original["items"][0]["run"] = json!({"kind":"BACKTEST","run_id":ID,"revision":0,
         "state":"QUEUED","terminal":false,"cancel_requested":false,"attempt_id":null,
         "attempt_number":null,"attempt_state":null,"publication_fingerprint":null});
-    let queued = json!(history(original.clone()).unwrap());
+    let queued = json!(history::<BacktestHistory>(original.clone()).unwrap());
     assert_eq!(queued["items"][0]["run"]["revision"], "0");
     assert_eq!(
         queued["items"][0]["run"].get("attempt_number"),
         Some(&Value::Null)
     );
     original["items"][0]["run"]["owner"] = json!("writer");
-    assert!(history(original).is_err());
+    assert!(history::<BacktestHistory>(original).is_err());
     assert!(decode::<BacktestAnalysis>(&analysis).is_ok());
     analysis["open_position"] = Value::Null;
     analysis["items"] = json!([{"cycle":"1","opened_ns":"100","closed_ns":"200","holding_ns":"100",

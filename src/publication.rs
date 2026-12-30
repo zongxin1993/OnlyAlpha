@@ -29,9 +29,9 @@ pub(crate) use spot::check_probe;
 mod query;
 mod reader;
 pub(crate) use query::{
-    BacktestRead, ResearchComparison, charge_report, read_backtest, read_member, read_signals,
-    read_statistics, read_study, report_frame, report_manager, research_comparison, reserve_report,
-    snapshot,
+    BacktestRead, ResearchComparison, charge_report, comparison_identity, read_backtest,
+    read_member, read_signals, read_statistics, read_study, report_frame, report_manager,
+    research_comparison, reserve_report, snapshot,
 };
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]

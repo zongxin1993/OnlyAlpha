@@ -26,7 +26,7 @@ pub(super) fn reserve_inputs() -> Result<MemoryReservation> {
 }
 
 impl ResearchRequest {
-    pub(super) fn from_accepted(id: &str, document: &Value) -> Result<Self> {
+    pub(crate) fn from_accepted(id: &str, document: &Value) -> Result<Self> {
         let mut input = document["input"].clone();
         let fields = input.as_object_mut().ok_or(Error::Corrupt)?;
         let command = fields.remove("research_command_id").ok_or(Error::Corrupt)?;
@@ -153,7 +153,11 @@ impl ResearchRequest {
         Ok(Some(row))
     }
 
-    fn check_stage(&self, subject: &AuthenticatedSubject, row: &OriginalPreparation) -> Result<()> {
+    pub(crate) fn check_stage(
+        &self,
+        subject: &AuthenticatedSubject,
+        row: &OriginalPreparation,
+    ) -> Result<()> {
         if row
             .accepted
             .as_object()

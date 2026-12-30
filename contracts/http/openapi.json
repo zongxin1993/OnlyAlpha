@@ -1550,6 +1550,22 @@
         ],
         "type": "object"
       },
+      "CompareResearch": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "$ref": "#/components/schemas/StudyPublication"
+          },
+          "right": {
+            "$ref": "#/components/schemas/StudyPublication"
+          }
+        },
+        "required": [
+          "left",
+          "right"
+        ],
+        "type": "object"
+      },
       "CompareStrategyResearch": {
         "additionalProperties": false,
         "properties": {
@@ -2041,6 +2057,113 @@
           }
         ]
       },
+      "OutcomeChange": {
+        "additionalProperties": false,
+        "properties": {
+          "mean_return": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pearson": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spearman": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spread": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mean_return",
+          "pearson",
+          "spearman",
+          "spread"
+        ],
+        "type": "object"
+      },
+      "OutcomeSample": {
+        "additionalProperties": false,
+        "properties": {
+          "boundary_exclusions": {
+            "type": "string"
+          },
+          "buckets": {
+            "items": {
+              "$ref": "#/components/schemas/SignalBucket"
+            },
+            "maxItems": 5,
+            "minItems": 5,
+            "type": "array"
+          },
+          "change": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OutcomeChange",
+                "description": "同一分段相对基准的变化。基准自身和不可比的结果为 null。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "complete_pairs": {
+            "type": "string"
+          },
+          "end_ns": {
+            "type": "string"
+          },
+          "mean_return": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pearson": {
+            "$ref": "#/components/schemas/StudyEstimate"
+          },
+          "role": {
+            "type": "string"
+          },
+          "spearman": {
+            "$ref": "#/components/schemas/StudyEstimate"
+          },
+          "spread": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "boundary_exclusions",
+          "buckets",
+          "change",
+          "complete_pairs",
+          "end_ns",
+          "mean_return",
+          "pearson",
+          "role",
+          "spearman",
+          "spread",
+          "start_ns"
+        ],
+        "type": "object"
+      },
       "Parameter": {
         "oneOf": [
           {
@@ -2369,6 +2492,59 @@
         ],
         "type": "object"
       },
+      "ResearchComparison": {
+        "additionalProperties": false,
+        "properties": {
+          "changed_parameters": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "comparable": {
+            "type": "boolean"
+          },
+          "definition_differences": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "input_differences": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "left": {
+            "$ref": "#/components/schemas/StudyOutcome"
+          },
+          "left_effective_parameters_json": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "right": {
+            "$ref": "#/components/schemas/StudyOutcome"
+          },
+          "right_effective_parameters_json": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed_parameters",
+          "comparable",
+          "definition_differences",
+          "input_differences",
+          "left",
+          "left_effective_parameters_json",
+          "method",
+          "right",
+          "right_effective_parameters_json"
+        ],
+        "type": "object"
+      },
       "ResearchCorrelations": {
         "additionalProperties": false,
         "properties": {
@@ -2414,6 +2590,186 @@
         },
         "required": [
           "runs"
+        ],
+        "type": "object"
+      },
+      "ResearchDecay": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline_run_id": {
+            "description": "最短预测周期对应的 Run。",
+            "type": "string"
+          },
+          "horizons": {
+            "description": "按预测周期升序排列。每个区间仅适用于原研究的预注册比较族。",
+            "items": {
+              "$ref": "#/components/schemas/StudyOutcome"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
+          "method": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "baseline_run_id",
+          "horizons",
+          "method"
+        ],
+        "type": "object"
+      },
+      "ResearchDecayQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "runs": {
+            "description": "每个 Run 只出现一次，按原发布核对有效信号。",
+            "items": {
+              "$ref": "#/components/schemas/StudyPublication"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "runs"
+        ],
+        "type": "object"
+      },
+      "ResearchHistory": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ResearchHistoryItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "ResearchHistoryItem": {
+        "additionalProperties": false,
+        "properties": {
+          "end_ns": {
+            "type": "string"
+          },
+          "factor_id": {
+            "type": "string"
+          },
+          "factor_revision_fingerprint": {
+            "type": "string"
+          },
+          "horizon_bars": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "parameters_fingerprint": {
+            "type": "string"
+          },
+          "queued_at": {
+            "description": "UTC 入队时间，采用 RFC 3339 格式。",
+            "type": "string"
+          },
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "start_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "end_ns",
+          "factor_id",
+          "factor_revision_fingerprint",
+          "horizon_bars",
+          "instrument_id",
+          "parameters_fingerprint",
+          "queued_at",
+          "run",
+          "start_ns"
+        ],
+        "type": "object"
+      },
+      "ResearchHistoryQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "首次传 null，后续沿用原过滤条件及页长。",
+            "pattern": "^[0-9a-f]{64}[.][0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "factor_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "factor_revision_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instrument_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "start_ns": {
+            "description": "按去除预热后的观察段与查询窗口相交筛选。起点包含，终点不包含，单位为 UTC 纳秒。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "pattern": "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cursor",
+          "end_ns",
+          "factor_id",
+          "factor_revision_fingerprint",
+          "instrument_id",
+          "limit",
+          "start_ns",
+          "state"
         ],
         "type": "object"
       },
@@ -3187,6 +3543,22 @@
         ],
         "type": "object"
       },
+      "StudyEstimate": {
+        "additionalProperties": false,
+        "properties": {
+          "interval": {
+            "$ref": "#/components/schemas/StudyInterval"
+          },
+          "point": {
+            "$ref": "#/components/schemas/PointView"
+          }
+        },
+        "required": [
+          "interval",
+          "point"
+        ],
+        "type": "object"
+      },
       "StudyInfo": {
         "additionalProperties": false,
         "properties": {
@@ -3236,6 +3608,81 @@
           "run_id",
           "start_ns",
           "warmup_rows"
+        ],
+        "type": "object"
+      },
+      "StudyInterval": {
+        "additionalProperties": false,
+        "properties": {
+          "lower": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "原发布的置信区间状态。未给出区间时保留具体原因。",
+            "type": "string"
+          },
+          "undefined_replicates": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upper": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "lower",
+          "status",
+          "undefined_replicates",
+          "upper"
+        ],
+        "type": "object"
+      },
+      "StudyOutcome": {
+        "additionalProperties": false,
+        "properties": {
+          "boundaries": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "type": "array"
+          },
+          "confidence_bps": {
+            "type": "string"
+          },
+          "expected_block_length": {
+            "type": "string"
+          },
+          "publication": {
+            "$ref": "#/components/schemas/StudyInfo"
+          },
+          "replicates": {
+            "type": "string"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/OutcomeSample"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "boundaries",
+          "confidence_bps",
+          "expected_block_length",
+          "publication",
+          "replicates",
+          "samples"
         ],
         "type": "object"
       },
@@ -6544,6 +6991,127 @@
         ]
       }
     },
+    "/v1/research/compare": {
+      "post": {
+        "operationId": "compare_research",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompareResearch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchComparison"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/research/correlations": {
       "post": {
         "operationId": "research_correlations",
@@ -6563,6 +7131,248 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ResearchCorrelations"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/research/decay": {
+      "post": {
+        "operationId": "research_decay",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchDecayQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchDecay"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/research/history": {
+      "post": {
+        "operationId": "research_history",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchHistoryQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchHistory"
                 }
               }
             }

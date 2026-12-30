@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 37);
+    assert_eq!(paths.len(), 40);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -162,6 +162,24 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "research_correlations",
             "ResearchCorrelationsQuery",
             "ResearchCorrelations",
+        ),
+        (
+            "/v1/research/decay",
+            "research_decay",
+            "ResearchDecayQuery",
+            "ResearchDecay",
+        ),
+        (
+            "/v1/research/compare",
+            "compare_research",
+            "CompareResearch",
+            "ResearchComparison",
+        ),
+        (
+            "/v1/research/history",
+            "research_history",
+            "ResearchHistoryQuery",
+            "ResearchHistory",
         ),
         (
             "/v1/backtests/details",
@@ -323,6 +341,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     );
     fields("StudyPublication", &["run_id", "publication_fingerprint"]);
     fields("ResearchCorrelationsQuery", &["runs"]);
+    fields("ResearchDecayQuery", &["runs"]);
+    fields("CompareResearch", &["left", "right"]);
     fields(
         "StudyInfo",
         &[
@@ -388,13 +408,84 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "spearman",
         ],
     );
-    let boundaries = &schemas["ResearchAnalysis"]["properties"]["boundaries"];
-    assert_eq!(boundaries["items"]["type"], "string");
-    assert_eq!(boundaries["maxItems"], 4);
+    fields("ResearchDecay", &["method", "baseline_run_id", "horizons"]);
+    fields(
+        "ResearchComparison",
+        &[
+            "method",
+            "left",
+            "right",
+            "left_effective_parameters_json",
+            "right_effective_parameters_json",
+            "changed_parameters",
+            "definition_differences",
+            "input_differences",
+            "comparable",
+        ],
+    );
+    fields(
+        "StudyOutcome",
+        &[
+            "publication",
+            "confidence_bps",
+            "expected_block_length",
+            "replicates",
+            "boundaries",
+            "samples",
+        ],
+    );
+    fields(
+        "OutcomeSample",
+        &[
+            "role",
+            "start_ns",
+            "end_ns",
+            "complete_pairs",
+            "boundary_exclusions",
+            "mean_return",
+            "spread",
+            "buckets",
+            "pearson",
+            "spearman",
+            "change",
+        ],
+    );
+    fields(
+        "OutcomeChange",
+        &["pearson", "spearman", "mean_return", "spread"],
+    );
+    fields("StudyEstimate", &["point", "interval"]);
+    fields(
+        "StudyInterval",
+        &["status", "lower", "upper", "undefined_replicates"],
+    );
+    for (name, field, target) in [
+        ("CompareResearch", "left", "StudyPublication"),
+        ("CompareResearch", "right", "StudyPublication"),
+        ("ResearchComparison", "left", "StudyOutcome"),
+        ("ResearchComparison", "right", "StudyOutcome"),
+        ("StudyOutcome", "publication", "StudyInfo"),
+        ("OutcomeSample", "pearson", "StudyEstimate"),
+        ("OutcomeSample", "spearman", "StudyEstimate"),
+        ("StudyEstimate", "point", "PointView"),
+        ("StudyEstimate", "interval", "StudyInterval"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["$ref"],
+            format!("#/components/schemas/{target}")
+        );
+    }
+    for name in ["ResearchAnalysis", "StudyOutcome"] {
+        let boundaries = &schemas[name]["properties"]["boundaries"];
+        assert_eq!(boundaries["items"]["type"], "string");
+        assert_eq!(boundaries["maxItems"], 4);
+    }
     for (name, field, min, max) in [
         ("ResearchAnalysis", "samples", 2, 2),
         ("SignalSample", "buckets", 5, 5),
         ("ResearchCorrelations", "pairs", 1, 28),
+        ("StudyOutcome", "samples", 2, 2),
+        ("OutcomeSample", "buckets", 5, 5),
     ] {
         let items = &schemas[name]["properties"][field];
         assert_eq!(items["minItems"], min);
@@ -615,12 +706,51 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "cursor",
         ],
     );
+    fields(
+        "ResearchHistoryQuery",
+        &[
+            "factor_id",
+            "factor_revision_fingerprint",
+            "instrument_id",
+            "state",
+            "start_ns",
+            "end_ns",
+            "limit",
+            "cursor",
+        ],
+    );
+    fields("ResearchHistory", &["items", "next_cursor"]);
+    fields(
+        "ResearchHistoryItem",
+        &[
+            "run",
+            "factor_id",
+            "factor_revision_fingerprint",
+            "parameters_fingerprint",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "horizon_bars",
+            "queued_at",
+        ],
+    );
+    for name in ["ResearchHistoryQuery", "BacktestHistoryQuery"] {
+        let filters = &schemas[name]["properties"];
+        assert_eq!(filters["limit"]["minimum"], 1);
+        assert_eq!(filters["limit"]["maximum"], 32);
+        assert_eq!(
+            filters["cursor"]["pattern"],
+            "^[0-9a-f]{64}[.][0-9a-f]{64}$"
+        );
+        assert_eq!(
+            filters["state"]["pattern"],
+            "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$"
+        );
+    }
     let filters = &schemas["BacktestHistoryQuery"]["properties"];
-    assert_eq!(filters["limit"]["minimum"], 1);
-    assert_eq!(filters["limit"]["maximum"], 32);
     assert_eq!(
-        filters["cursor"]["pattern"],
-        "^[0-9a-f]{64}[.][0-9a-f]{64}$"
+        schemas["ResearchHistoryItem"]["properties"]["run"]["$ref"],
+        "#/components/schemas/Run"
     );
     fields("BacktestHistory", &["items", "next_cursor"]);
     fields(
@@ -881,6 +1011,11 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("ResearchCorrelations", "publications", "StudyInfo"),
         ("ResearchCorrelations", "pairs", "StudyCorrelationPair"),
         ("StudyCorrelationPair", "samples", "StudyCorrelationSample"),
+        ("ResearchDecayQuery", "runs", "StudyPublication"),
+        ("ResearchDecay", "horizons", "StudyOutcome"),
+        ("StudyOutcome", "samples", "OutcomeSample"),
+        ("OutcomeSample", "buckets", "SignalBucket"),
+        ("ResearchHistory", "items", "ResearchHistoryItem"),
         ("BacktestHistory", "items", "BacktestHistoryItem"),
         ("BacktestAnalysis", "items", "BacktestCycle"),
         ("BacktestComparisonQuery", "runs", "BacktestPublication"),
@@ -911,6 +1046,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     for (name, field) in [
         ("ResearchCorrelationsQuery", "runs"),
         ("ResearchCorrelations", "publications"),
+        ("ResearchDecayQuery", "runs"),
+        ("ResearchDecay", "horizons"),
         ("BacktestComparisonQuery", "runs"),
         ("BacktestComparisonPage", "series"),
         ("BacktestComparisonRow", "points"),
@@ -921,6 +1058,10 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     }
     for (nullable, name) in [
         (&filters["market"], "Market"),
+        (
+            &schemas["OutcomeSample"]["properties"]["change"],
+            "OutcomeChange",
+        ),
         (
             &schemas["BacktestAnalysis"]["properties"]["open_position"],
             "BacktestOpenPosition",
@@ -943,6 +1084,22 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("SignalSample", "spread"),
         ("StudyCorrelationSample", "start_ns"),
         ("StudyCorrelationSample", "end_ns"),
+        ("StudyInterval", "lower"),
+        ("StudyInterval", "upper"),
+        ("StudyInterval", "undefined_replicates"),
+        ("OutcomeChange", "pearson"),
+        ("OutcomeChange", "spearman"),
+        ("OutcomeChange", "mean_return"),
+        ("OutcomeChange", "spread"),
+        ("OutcomeSample", "mean_return"),
+        ("OutcomeSample", "spread"),
+        ("ResearchHistoryQuery", "factor_id"),
+        ("ResearchHistoryQuery", "factor_revision_fingerprint"),
+        ("ResearchHistoryQuery", "instrument_id"),
+        ("ResearchHistoryQuery", "state"),
+        ("ResearchHistoryQuery", "start_ns"),
+        ("ResearchHistoryQuery", "end_ns"),
+        ("ResearchHistoryQuery", "cursor"),
         ("BacktestCurvePoint", "drawdown"),
         ("BacktestDifferences", "funding"),
         ("BacktestHistoryQuery", "strategy_id"),

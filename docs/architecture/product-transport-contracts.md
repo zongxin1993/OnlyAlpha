@@ -44,8 +44,18 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 | --- | --- | --- |
 | `/v1/research/analysis` | `research_analysis` | 直接传单项引用。`TIME_SERIES_SIGNAL_ANALYSIS_V1` 返回 `publication`、开发段确定的 `boundaries` 和分段的 `samples` |
 | `/v1/research/correlations` | `research_correlations` | `runs` 包含 2 至 8 项，Run 不重复。`TIME_SERIES_FACTOR_CORRELATIONS_V1` 按请求顺序返回 `publications`，在 `pairs` 中每两项对照一次，最多 28 对 |
+| `/v1/research/decay` | `research_decay` | `runs` 含 2 至 8 份不同周期的研究。`TIME_SERIES_HORIZON_DECAY_V1` 返回最短周期的 `baseline_run_id` 和按周期升序的 `horizons` |
+| `/v1/research/compare` | `compare_research` | `left`、`right` 各一个引用，Run 不重复。`TIME_SERIES_RESEARCH_COMPARISON_V1` 返回两份报告、有效参数、差异项与可比性 |
 
 发布摘要标明因子、修订、参数与计算图指纹、标的、原行情窗口、预热行数及标签跨度。每对用 `left_run_id` 和 `right_run_id` 标识。标的、原窗口或有序来源修订与逐段范围不同，`input_differences` 依次列出适用的 `instrument_id`、`window`、`sources`，该对 `samples` 为空。可比时差异清单为空，按[单标的研究分析](../research.md#单标的研究分析)返回两段结果。时间、计数与精确数值为十进制字符串。分析不返回原始信号、标签或凭据，不产生新发布或准入资格。
+
+多周期对照重复周期时拒绝请求，信号、定义或样本不匹配时返回冲突。版本对照保留两份完整摘要。两侧有效参数以规范 JSON 字符串交付，`changed_parameters` 列出变化、增加或删除的参数名。`definition_differences` 标明因子、修订、参数和图的变化。输入条件不一致时 `comparable=false`，`input_differences` 列出原因。两种查询的分段统计、可空值与 `change` 口径见[多周期与版本对照](../research.md#多周期与版本对照)。
+
+### 研究历史
+
+`POST /v1/research/history` 与 MCP `research_history` 只列本人当前获准的时序研究。逐项核验原命令、冻结绑定、来源和当前尝试，返回 Run 快照及已有发布指纹，不读取报告成员。只保留输入且没有完整统计计划的旧回执仍按原命令查证。各项还含因子 ID、修订和有效参数指纹、标的、去预热后的观察窗、预测周期及入队时间。
+
+按入队时间降序、Run ID 降序分页。每页 1 至 32 项。因子、修订、标的、状态采用精确筛选，UTC 纳秒窗口与观察窗按左闭右开区间相交。未筛选的字段显式传 null。游标绑定主体、空间、查询类型、过滤条件、页长和全部可见匹配项。匹配集或尝试发生变化时旧游标失效。[请求示例](../cli.md#查找研究历史和比较结果)。
 
 ### 目录授权
 

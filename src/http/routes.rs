@@ -363,6 +363,27 @@ post!(
     "research_correlations"
 );
 post!(
+    research_decay,
+    "/v1/research/decay",
+    ResearchDecayQuery,
+    ResearchDecay,
+    "research_decay"
+);
+post!(
+    compare_research,
+    "/v1/research/compare",
+    CompareResearch,
+    ResearchComparison,
+    "compare_research"
+);
+post!(
+    research_history,
+    "/v1/research/history",
+    ResearchHistoryQuery,
+    ResearchHistory,
+    "research_history"
+);
+post!(
     prepare_backtest,
     "/v1/backtests/preparations",
     Manual,
@@ -520,6 +541,9 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(research_member))
         .routes(routes!(research_analysis))
         .routes(routes!(research_correlations))
+        .routes(routes!(research_decay))
+        .routes(routes!(compare_research))
+        .routes(routes!(research_history))
         .routes(routes!(prepare_backtest))
         .routes(routes!(advance_backtest))
         .routes(routes!(read_preparation))

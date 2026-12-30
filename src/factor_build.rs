@@ -624,3 +624,122 @@ fn graph_record(expr: &FactorExpr) -> Value {
         "minimum_observations": expr.minimum_observations(),
     })
 }
+
+/// 比对原研究发布、证书列与证书正文。对外只交付有效参数，不能从证书带出表达式。
+pub(crate) fn certificate_parameters(
+    factor: &Value,
+    authoring: &Value,
+    [revision, program, source, parameters]: [&str; 4],
+    certificate: &str,
+    original: &str,
+) -> Option<String> {
+    let ready = &authoring["ready"];
+    if factor["certificate"] != sha256_hex(certificate.as_bytes())
+        || factor["revision"] != revision
+        || factor["program"] != program
+        || factor["parameters"] != parameters
+        || authoring["factor"]["source_sha256"] != source
+        || authoring["factor"]["revision_fingerprint"] != revision
+        || ready["program_fingerprint"] != program
+        || ready["parameters_fingerprint"] != parameters
+        || sha256_hex(original.as_bytes()) != parameters
+    {
+        return None;
+    }
+    let proof = onlyalpha_json::parse_compact_record(certificate.as_bytes(), RECORD_LIMIT).ok()?;
+    if proof["contract"] != "FACTOR_PARAMETER_CERTIFICATE_V1"
+        || proof["revision_fingerprint"] != revision
+        || proof["program_fingerprint"] != program
+        || proof["source_sha256"] != source
+        || proof["parameters_fingerprint"] != parameters
+        || proof["numeric_policy"] != NUMERIC_POLICY
+        || proof["proof_fingerprint"] != ready["proof_fingerprint"]
+        || proof["certifier_artifact"] != authoring["execution_binding"]["artifact_sha256"]
+        || proof["bound_program"]["fingerprint"] != factor["expression_fingerprint"]
+        || proof["bound_program"]["canonical"] != factor["expression"]
+    {
+        return None;
+    }
+    let effective =
+        onlyalpha_json::parse_compact_record(original.as_bytes(), PARAMETERS_LIMIT).ok()?;
+    // 参数只有无符号整数和精确十进制文本。拒绝嵌套对象和任意文本。
+    for value in effective.as_object()?.values() {
+        if value.as_u64().is_some() {
+            continue;
+        }
+        let text = value.as_str()?;
+        if !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+            || text
+                .parse::<onlyalpha_operators::algebra::Decimal>()
+                .ok()?
+                .normalized()
+                .to_plain_string()
+                != text
+        {
+            return None;
+        }
+    }
+    Some(original.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn research_parameters_only_return_the_bound_certificate_values() {
+        let source = include_str!("../examples/tb-lib/indicator/sma.json");
+        let published = PublishedFactor::test_publication("sma", source);
+        let plan =
+            PreparedBuild::new(&"a".repeat(64), &published, source, &BTreeMap::new()).unwrap();
+        let ready = plan.binding();
+        let authoring = json!({
+            "factor":crate::runtime_generation::research_factor_record(&published),
+            "ready":{"program_fingerprint":ready.program_fingerprint(),
+                "parameters_fingerprint":ready.parameters_fingerprint(),
+                "proof_fingerprint":ready.proof_fingerprint()},
+            "execution_binding":{"artifact_sha256":ready.builder_artifact()}
+        });
+        let factor = json!({
+            "certificate":ready.certificate_fingerprint(),"revision":ready.revision_fingerprint(),
+            "program":ready.program_fingerprint(),"parameters":ready.parameters_fingerprint(),
+            "expression":plan.expression().canonical(),"expression_fingerprint":plan.expression().fingerprint()
+        });
+        let columns = [
+            ready.revision_fingerprint(),
+            ready.program_fingerprint(),
+            ready.source_sha256(),
+            ready.parameters_fingerprint(),
+        ];
+        let verify = |binding: &Value, row: [&str; 4], proof: &str, parameters: &str| {
+            certificate_parameters(binding, &authoring, row, proof, parameters)
+        };
+        let proof = &plan.certificate.payload;
+        let original = &plan.parameters.payload;
+        // 请求未覆盖参数，仍须返回当时生效的默认周期，不能回传请求本身。
+        assert_eq!(
+            verify(&factor, columns, proof, original).as_deref(),
+            Some(r#"{"period":30}"#)
+        );
+        assert!(verify(&factor, columns, proof, &plan.request.payload).is_none());
+        assert!(verify(&factor, columns, &format!("{proof} "), original).is_none());
+        for i in 0..4 {
+            let mut changed = columns;
+            changed[i] = "other";
+            assert!(verify(&factor, changed, proof, original).is_none());
+        }
+        for key in [
+            "revision",
+            "program",
+            "certificate",
+            "parameters",
+            "expression_fingerprint",
+        ] {
+            let mut other = factor.clone();
+            other[key] = json!("0".repeat(64));
+            assert!(verify(&other, columns, proof, original).is_none());
+        }
+    }
+}

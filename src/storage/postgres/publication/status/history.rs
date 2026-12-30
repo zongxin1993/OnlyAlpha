@@ -1,4 +1,4 @@
-//! 本人的回测历史。固定 Run 快照，逐项按原来源查最新授权，不取结果成员。
+//! 本人的回测和研究历史。固定 Run 快照，逐项按原来源查最新授权，不取结果成员。
 use super::*;
 use crate::{
     admission::{check_backtest_selection, directory::page_arguments, exact_fields, strategy_id},
@@ -8,9 +8,15 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+mod research;
+#[cfg(test)]
+pub(crate) use research::assert_research_history;
+pub(crate) use research::{research_history, validate_research_history_query};
+
 const KIND: RunCommandKind = RunCommandKind::Backtest;
 
 struct Query<'a> {
+    kind: RunCommandKind,
     filters: Value,
     start: Option<i64>,
     end: Option<i64>,
@@ -21,33 +27,55 @@ struct Query<'a> {
 
 impl<'a> Query<'a> {
     fn parse(body: &'a Value) -> std::result::Result<Self, AdmissionError> {
+        Self::for_kind(body, KIND)
+    }
+
+    fn fields(kind: RunCommandKind) -> [&'static str; 3] {
+        match kind {
+            RunCommandKind::Backtest => ["strategy_id", "strategy_revision_fingerprint", "market"],
+            RunCommandKind::Research => {
+                ["factor_id", "factor_revision_fingerprint", "instrument_id"]
+            }
+        }
+    }
+
+    fn for_kind(
+        body: &'a Value,
+        kind: RunCommandKind,
+    ) -> std::result::Result<Self, AdmissionError> {
         use AdmissionError::Invalid;
+        let [asset, revision, market] = Self::fields(kind);
         exact_fields(
             body,
             &[
-                "strategy_id",
-                "strategy_revision_fingerprint",
-                "market",
-                "state",
-                "start_ns",
-                "end_ns",
-                "limit",
-                "cursor",
+                asset, revision, market, "state", "start_ns", "end_ns", "limit", "cursor",
             ],
         )?;
         let optional = |key: &str| match &body[key] {
             Value::Null => Ok(None),
             v => v.as_str().map(Some).ok_or(Invalid),
         };
-        if !body["strategy_id"].is_null() {
-            strategy_id(&body["strategy_id"])?;
+        match kind {
+            RunCommandKind::Backtest => {
+                if !body[asset].is_null() {
+                    strategy_id(&body[asset])?;
+                }
+                if !matches!(
+                    optional(market)?,
+                    None | Some("BINANCE_SPOT" | "BINANCE_USDM")
+                ) {
+                    return Err(Invalid);
+                }
+            }
+            RunCommandKind::Research => {
+                if optional(asset)?.is_some_and(|s| !crate::factor_confirmation::valid_factor_id(s))
+                    || optional(market)?.is_some_and(|s| !research::valid_instrument(s))
+                {
+                    return Err(Invalid);
+                }
+            }
         }
-        if optional("strategy_revision_fingerprint")?
-            .is_some_and(|s| !onlyalpha_wasm_host::is_valid_sha256_hex(s))
-            || !matches!(
-                optional("market")?,
-                None | Some("BINANCE_SPOT" | "BINANCE_USDM")
-            )
+        if optional(revision)?.is_some_and(|s| !onlyalpha_wasm_host::is_valid_sha256_hex(s))
             || !matches!(
                 optional("state")?,
                 None | Some(
@@ -85,6 +113,7 @@ impl<'a> Query<'a> {
         let mut filters = body.clone();
         filters["cursor"] = Value::Null;
         Ok(Self {
+            kind,
             filters,
             start,
             end,
@@ -99,7 +128,7 @@ impl<'a> Query<'a> {
         self.start.is_none_or(|a| a < end)
             && self.end.is_none_or(|b| start < b)
             && (filters["state"].is_null() || filters["state"] == item["run"]["state"])
-            && ["market", "strategy_id", "strategy_revision_fingerprint"]
+            && Self::fields(self.kind)
                 .iter()
                 .all(|&k| filters[k].is_null() || filters[k] == item[k])
     }
@@ -142,9 +171,13 @@ impl Page {
         subject: &AuthenticatedSubject,
     ) -> Result<Value> {
         let version = onlyalpha_domain::execution_history::digest_hex(&self.digest.finalize());
+        let domain = match query.kind {
+            RunCommandKind::Backtest => "BACKTEST_HISTORY_QUEUED_DESC_V1",
+            RunCommandKind::Research => "RESEARCH_HISTORY_QUEUED_DESC_V1",
+        };
         let token = |anchor: &str| -> Result<String> {
             let hash = canonical(&json!([
-                "BACKTEST_HISTORY_QUEUED_DESC_V1",
+                domain,
                 namespace,
                 subject.id(),
                 query.filters,

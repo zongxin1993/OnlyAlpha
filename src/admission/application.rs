@@ -42,6 +42,9 @@ impl Operation {
             "compare_strategy_research" => Ok(Self::CompareResearch),
             "research_analysis"
             | "research_correlations"
+            | "research_decay"
+            | "compare_research"
+            | "research_history"
             | "backtest_details"
             | "backtest_trades"
             | "backtest_curve"
@@ -252,6 +255,9 @@ mod tests {
         for op in [
             "research_analysis",
             "research_correlations",
+            "research_decay",
+            "compare_research",
+            "research_history",
             "backtest_details",
             "backtest_trades",
             "backtest_curve",

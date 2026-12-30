@@ -47,6 +47,42 @@ impl Descriptive {
         })
     }
 
+    /// 分段对照全部信号，包含缺值和不再有段内收益的尾部。允许预测周期不同。
+    pub fn same_signals(&self, other: &Self) -> bool {
+        self.bar_ns == other.bar_ns
+            && self
+                .samples
+                .iter()
+                .zip(&other.samples)
+                .all(|(a, b)| a.start == b.start && a.end == b.end && a.features == b.features)
+    }
+
+    /// 核对两段的实际有效配对时刻和收益。调用方另外核对预测周期与来源。
+    pub fn same_return_sample(&self, other: &Self) -> bool {
+        self.bar_ns == other.bar_ns
+            && self.samples.iter().zip(&other.samples).all(|(a, b)| {
+                a.start == b.start
+                    && a.end == b.end
+                    && a.returns.pair_times == b.returns.pair_times
+                    && a.returns
+                        .pairs
+                        .iter()
+                        .map(|p| p.1)
+                        .eq(b.returns.pairs.iter().map(|p| p.1))
+            })
+    }
+
+    /// 开发段和样本外段各自的完整配对收益均值。直接汇总原标签，不平均分档均值。
+    pub fn mean_returns(&self) -> [Option<String>; 2] {
+        self.samples.each_ref().map(|segment| {
+            let pairs = &segment.returns.pairs;
+            mean(
+                pairs.iter().map(|&(_, y)| BigInt::from(y)).sum(),
+                pairs.len(),
+            )
+        })
+    }
+
     /// 用开发段全部有效信号的最近秩确定四个含右端点的阈值。重复阈值保留空档。
     pub fn distribution(&self) -> Result<Value, Error> {
         let mut values = self.samples[0]

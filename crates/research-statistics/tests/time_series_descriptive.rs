@@ -49,6 +49,13 @@ fn sample(reverse: bool) -> Descriptive {
 #[test]
 fn descriptive_report_purges_only_forward_returns_and_keeps_signal_endpoints() {
     let factor = sample(false);
+    assert!(factor.same_signals(&sample(false)));
+    assert!(!factor.same_signals(&sample(true)));
+    assert!(factor.same_return_sample(&sample(true)));
+    assert_eq!(
+        factor.mean_returns(),
+        [Some("0.01".into()), Some("0.01".into())]
+    );
     let report = factor.distribution().unwrap();
     assert_eq!(report["boundaries"], json!(["0", "1", "2", "3"]));
     for (i, role) in ["DEVELOPMENT", "OUT_OF_SAMPLE"].into_iter().enumerate() {

@@ -21,23 +21,34 @@ pub(super) async fn recheck_study(
 }
 
 pub(super) async fn read(
+    settings: &PostgresSettings,
+
     subject: &AuthenticatedSubject,
+    op: &str,
     runs: &[Reference<'_>],
     manager: &MemoryManager,
 ) -> std::result::Result<Value, Value> {
     let mut studies = Vec::with_capacity(runs.len());
     let mut attempts = Vec::with_capacity(runs.len());
     for r in runs {
-        let (study, attempt, hold) =
-            publication::read_signals(subject, &r.run, r.fingerprint, manager)
-                .await
-                .map_err(read_error)?;
+        let (study, attempt, hold) = publication::read_signals(
+            subject,
+            &r.run,
+            r.fingerprint,
+            manager,
+            (op == "compare_research").then_some(settings),
+        )
+        .await
+        .map_err(read_error)?;
         studies.push(study);
         attempts.push((attempt, hold));
     }
-    let result = match studies.as_slice() {
-        [only] => analysis(only),
-        _ => correlations(&studies),
+    let result = match (op, studies.as_slice()) {
+        ("research_analysis", [only]) => analysis(only),
+        ("research_correlations", _) => correlations(&studies),
+        ("research_decay", _) => outcomes::decay(&studies),
+        ("compare_research", [left, right]) => outcomes::compare(left, right),
+        _ => Err(Error::Invalid),
     }
     .map_err(admission_error)?;
     // 后一份原件复核期间可能发生撤权。任何一项不可见时，整份对照都不交付。
@@ -60,17 +71,7 @@ pub(in crate::admission) fn correlations(studies: &[Signals]) -> Result<Value> {
         for right in &studies[i + 1..] {
             let a = &left.info;
             let b = &right.info;
-            let mut differences = Vec::new();
-            if a["instrument_id"] != b["instrument_id"] {
-                differences.push("instrument_id");
-            }
-            if a["start_ns"] != b["start_ns"] || a["end_ns"] != b["end_ns"] {
-                differences.push("window");
-            }
-            // 不比较预热行数或 Dataset 总摘要。相同逐段行情允许不同预热和分段点。
-            if left.revisions != right.revisions {
-                differences.push("sources");
-            }
+            let differences = outcomes::market_differences(left, right);
             let samples = if differences.is_empty() {
                 left.values
                     .correlations(&right.values)
@@ -120,6 +121,26 @@ mod tests {
             validate_report_query(group, &duplicate),
             Err(Error::Invalid)
         );
+        assert_eq!(
+            validate_report_query("research_decay", &duplicate),
+            Err(Error::Invalid)
+        );
+        let both = json!({"left":references[0],"right":references[1]});
+        assert!(validate_report_query("compare_research", &both).is_ok());
+        assert!(
+            validate_report_query(
+                "compare_research",
+                &json!({"left":references[0],"right":references[0]})
+            )
+            .is_err()
+        );
+        assert!(validate_report_query("research_decay", &both).is_err());
+        for n in 0..=9 {
+            assert_eq!(
+                validate_report_query("research_decay", &json!({"runs":references[..n]})).is_ok(),
+                (2..=8).contains(&n)
+            );
+        }
         for (key, value) in [
             ("owner", json!("other")),
             ("publication_fingerprint", json!("latest")),

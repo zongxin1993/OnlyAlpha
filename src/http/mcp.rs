@@ -178,6 +178,18 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             "逐对核对本人 2 至 8 个不同研究 Run 的信号相关性，分开发段和样本外段返回 Pearson、Spearman、配对数及不可比原因。",
         ),
         (
+            research_decay::CONTRACT,
+            "传入本人 2 至 8 份不同预测周期的固定研究发布。相同因子、参数、信号、行情与分段下，按周期查看远期收益、五档收益及相关系数相对最短周期的变化。",
+        ),
+        (
+            compare_research::CONTRACT,
+            "对照本人两份固定研究发布的版本、有效参数、计算图及分段结果。不可比时保留差异原因。",
+        ),
+        (
+            research_history::CONTRACT,
+            "按因子、修订、标的、状态与观察窗口筛选本人获授权的研究历史。首次 cursor 传 null，续页保留原条件和页长。",
+        ),
+        (
             prepare_backtest::CONTRACT,
             "为 Binance 现货或线性永续回测创建准备。",
         ),
