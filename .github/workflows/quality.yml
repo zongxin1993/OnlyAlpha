@@ -77,6 +77,8 @@ jobs:
         timeout-minutes: 30
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
             - name: 准备锁定的依赖
               run: cargo fetch --locked
             - name: Rustfmt 全工作区格式检查
@@ -94,6 +96,8 @@ jobs:
                 suite: [libraries, backend]
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
             - name: 准备锁定的依赖
               run: cargo fetch --locked
             - name: 执行单元测试
@@ -138,6 +142,8 @@ jobs:
                 suite: [func, plug, api, mcp]
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
             - name: 准备锁定的依赖
               run: cargo fetch --locked
             - name: 执行所选离线测试入口
@@ -161,6 +167,8 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
             - name: 离线回归
               shell: python
               run: |
