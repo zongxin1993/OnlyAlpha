@@ -131,6 +131,11 @@ pub(crate) struct Inventory {
 }
 
 impl Inventory {
+    #[cfg(test)]
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     pub(crate) fn storage_bytes(
         &self,
         largest: usize,

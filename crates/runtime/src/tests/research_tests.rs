@@ -78,6 +78,29 @@ fn time_series_excludes_warmup_and_each_split_exit_and_binds_verified_members() 
         )
     };
     verify(&members).unwrap();
+    let describe = |members: &Value| {
+        study.describe(
+            &members["CAUSAL_EVIDENCE"],
+            members["CALCULATION_VALUES"].as_array().unwrap(),
+            members["STATISTICS"].as_array().unwrap(),
+        )
+    };
+    let signals = describe(&members).unwrap();
+    let profile = signals.distribution().unwrap();
+    assert_eq!(profile["samples"][0]["signal_count"], "5");
+    assert_eq!(profile["samples"][0]["boundary_exclusions"], "1");
+    assert_eq!(profile["samples"][1]["adjacent_pairs"], "4");
+    let changed = describe(&second.members()).unwrap();
+    assert_eq!(
+        profile["boundaries"],
+        changed.distribution().unwrap()["boundaries"]
+    );
+    let pairs = signals.correlations(&changed).unwrap();
+    assert_eq!(pairs[0]["complete_pairs"], "5");
+    assert_eq!(pairs[0]["pearson"]["decimal_value"], "1");
+    let mut broken = members.clone();
+    broken["STATISTICS"][1]["diagnostics"]["complete_pairs"] = 5.into();
+    assert!(describe(&broken).is_err());
     let mut forged = members.clone();
     forged["CAUSAL_EVIDENCE"]["study"]["family"][0]["metric"] = "SPEARMAN".into();
     assert!(verify(&forged).is_err());
@@ -87,6 +110,7 @@ fn time_series_excludes_warmup_and_each_split_exit_and_binds_verified_members() 
     let mut forged = members.clone();
     forged["CALCULATION_VALUES"][2]["timestamp_ns"] = 2.into();
     assert!(verify(&forged).is_err());
+    assert!(describe(&forged).is_err());
     let statistics = members["STATISTICS"].as_array().unwrap();
     let intervals = members["CAUSAL_EVIDENCE"]["study"]["samples"]
         .as_array()

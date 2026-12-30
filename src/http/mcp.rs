@@ -170,6 +170,14 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             "按固定发布读取 research_report、statistics、calculation_values 或 causal_evidence。",
         ),
         (
+            research_analysis::CONTRACT,
+            "查询本人固定研究发布的五档远期收益、相邻分钟信号自相关和跨档比例。样本外沿用开发段边界。",
+        ),
+        (
+            research_correlations::CONTRACT,
+            "逐对核对本人 2 至 8 个不同研究 Run 的信号相关性，分开发段和样本外段返回 Pearson、Spearman、配对数及不可比原因。",
+        ),
+        (
             prepare_backtest::CONTRACT,
             "为 Binance 现货或线性永续回测创建准备。",
         ),

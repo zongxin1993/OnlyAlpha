@@ -20,8 +20,11 @@ use std::{
 type Result<T> = std::result::Result<T, Error>;
 mod comparison;
 mod joint;
+mod signals;
 #[cfg(test)]
 pub(super) use joint::verify_official;
+#[cfg(test)]
+pub(super) use signals::{analysis, correlations};
 
 struct Reference<'a> {
     run: CommandId,
@@ -31,6 +34,24 @@ struct Reference<'a> {
 fn reference(body: &Value) -> Result<Reference<'_>> {
     exact_fields(body, &["run_id", "publication_fingerprint"])?;
     identity(body)
+}
+
+fn distinct_runs(body: &Value) -> Result<Vec<Reference<'_>>> {
+    let list = body["runs"]
+        .as_array()
+        .filter(|v| (2..=8).contains(&v.len()))
+        .ok_or(Error::Invalid)?;
+    let runs = list.iter().map(reference).collect::<Result<Vec<_>>>()?;
+    if runs
+        .iter()
+        .map(|r| r.run.as_str())
+        .collect::<BTreeSet<_>>()
+        .len()
+        != runs.len()
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(runs)
 }
 
 fn identity(body: &Value) -> Result<Reference<'_>> {
@@ -59,6 +80,7 @@ struct Page<'a> {
 }
 
 enum Query<'a> {
+    Research(Vec<Reference<'a>>),
     History,
     Comparison(comparison::Request<'a>),
     Details(Reference<'a>),
@@ -87,6 +109,11 @@ fn page_arguments(body: &Value) -> Result<(usize, Option<&str>, usize)> {
 
 fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
     match op {
+        "research_analysis" => Ok(Query::Research(vec![reference(body)?])),
+        "research_correlations" => {
+            exact_fields(body, &["runs"])?;
+            Ok(Query::Research(distinct_runs(body)?))
+        }
         "backtest_history" => {
             crate::storage::publication::validate_history_query(body)?;
             Ok(Query::History)
@@ -313,6 +340,7 @@ pub(super) async fn read(
         return Err(admission_error(Error::Denied));
     }
     match parse(op, body).map_err(admission_error)? {
+        Query::Research(runs) => signals::read(subject, &runs, manager).await,
         Query::History => crate::storage::publication::history(settings, subject, body)
             .await
             .map_err(|e| read_error(e.into())),

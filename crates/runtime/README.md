@@ -89,6 +89,8 @@ impl OnlyAlphaRuntime {
 
 单标的研究由 [`Study::new` 和 `OnlyAlphaRuntime::run_time_series`](src/time_series.rs) 绑定观测窗、预测跨度、抽样参数和固定种子。受理方保存 `Study::to_record()` 中的完整四项比较族。Runtime 先核对预热行、时间轴和因子输入，再对开发段及样本外段分别排除跨界标签。返回的 `Completion` 包含计算序列、两条统计记录、报告与因果证据。宿主按原冻结输入独立重算后使用 `verify_members` 比对全部内容。超预算、错轴和正文不一致均返回错误。此接口不授予认领、发布或进程回收证明。
 
+[`Study::describe`](src/time_series.rs) 面向已核实来源的单标的研究发布。输入原因果证据正文、计算序列和两段统计，复用 `verify_statistics` 的轴、预热、数值与统计核对，正文错配即拒绝。返回[统计库](../research-statistics/README.md)的 `Descriptive`，可读取开发段定档的分层收益、相邻信号稳定性，或与同源同窗的另一份研究做分段信号相关。宿主负责核验每个发布的权限并比较行情来源。该视图不改变原抽样计划和推断。
+
 读回时，`Study::verify_statistics` 接收因果证据、计算序列和两条统计记录，按原计划核对预热、时间轴、规范数值和样本边界，再逐段调用统计库复核记录。缺项、错序、计划或统计记录不一致均返回错误。该接口不执行因子或自助抽样，调用方仍须核对来源授权和计算结果引用。
 
 参数化独立因子在 Calculation 绑定后，把同一份 `BoundFactorAsset::expr()` 交给 `ResearchPlan::new`，交易用 `NamedFactorExpr::from_bound_asset` 保留来源和参数身份。策略将同一资产按不同参数绑定到多个输入时，使用 `NamedFactorExpr::from_bound_asset_as` 指定别名。别名仅标识策略输入，每份资产仍按各自的参数核对指纹。运行、报告和恢复均使用绑定后的表达式指纹。冻结策略回调摘要同时绑定该独立因子的精确身份。认证方用 [`FrozenFactor::bound_expression_sha256`](src/trading/callback.rs) 从已绑定的独立因子表达式计算同一摘要。布林带三轨通过既有的组入口和检查点装配。[Rust 交易装配](src/trading.rs)
@@ -185,7 +187,11 @@ let slice = report.slice_view(0, 0)?;
 
 [`backtest_perpetual_observed`](src/trading/backtest/perpetual.rs) 在同一执行路径中向观察者交付每次实际回调的因子、只读账户、在途委托、原始决定和当前原柱的 `MarketInput` 身份。分页回放在整页验真时同步计算行摘要，观察者只收到当前行的身份。观察者可以核对维持或下单的理由，不能修改意图。核对失败时任务停止。无回调的时钟或参考价格事件不产生策略决定。
 
-冷读现货限价结果时，[`RunBinding::for_frozen_spot_limits`](src/session.rs) 用冻结策略定义、原映像摘要、场所和限价政策恢复绑定，交由 `Session::restore_spot_prefix` 复核原检查点。永续作业使用 [`PerpetualBacktestRequest::verify_retained`](src/trading/backtest/perpetual.rs)，按冻结窗口、原始 BAR、执行配置、账户检查点和 Broker 原件核对留存的经济结果，返回权益点。该入口只适用于无额外纯时钟输入的窗口。绑定或经济事实不一致时返回错误。两种冷读都不加载策略回调，也不重新撮合。
+现货限价任务的 [`SpotLimitBacktestRequest::input_fingerprint`](src/trading/backtest/spot.rs) 用原 `MinuteReplay` 与终止时点计算场所输入身份。分页和完整面板在同一冻结输入上身份一致。事件源、模拟场所与观察者共享当前验真页。场所只将已交付的原柱和全局位置封装为 [`SpotMarketObservation`](src/trading/spot_owner.rs) 交给经济端，`SpotLimitDecision.close` 和 `input_identity` 同取自该柱。会话只保留分页窗口的身份、时段和行数，不持有整窗行情。
+
+冷读现货限价结果时，[`RunBinding::for_frozen_spot_limits`](src/session.rs) 用冻结策略定义、原映像摘要、场所和限价政策恢复绑定。分钟检查点交给 [`Session::restore_minute_spot_prefix`](src/trading/spot_replay.rs)，从独立行情游标和经济原件页逐条核对估值与已应用的券商前缀。随后 `Session::verify_spot_replay` 以场所轨迹字节和摘要组成的元组及 `Some(replay)` 重开原柱，核对场所顺序、账户检查点和权益点。普通现货使用 `Session::restore_spot_prefix` 及检查点内的原件，核验时传 `None`。缺页、换页或绑定不符均拒绝。
+
+永续作业使用 [`PerpetualBacktestRequest::verify_retained`](src/trading/backtest/perpetual.rs)，按冻结窗口、原始 BAR、执行配置、账户检查点和 Broker 原件核对留存的经济结果，返回权益点。该入口只适用于无额外纯时钟输入的窗口。绑定或经济事实不一致时返回错误。两种冷读都不加载策略回调，也不重新撮合。
 
 现金现货和有限永续按原闭合 BAR 的首次可见时间 `ts_init` 推进因子、策略和估值，样本及预热仍归属各自的经济区间。单标的输入要求首次可见时间严格递增，同刻或倒序交付拒绝。以闭合 OHLC 驱动的撮合只使用订单在该 BAR 开盘时已具备资格的区间，同一边界按既有收盘决策和下一开盘顺序处理。成交最早在该 BAR 首次可见时形成并交付。资金费资格读取原模拟 Broker 事实及其经济前缀，BAR 的经济结束时间和明确的经济时钟推进共同约束截点证明。终止释放回报只推进可见时钟。
 

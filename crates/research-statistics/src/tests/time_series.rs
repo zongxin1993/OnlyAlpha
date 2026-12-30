@@ -39,6 +39,181 @@ fn observations(rows: usize) -> Vec<Observation> {
         .collect()
 }
 
+// 模拟十纳秒网格和同一冻结研究的两个等长样本。
+fn plans(start: i64, n: usize) -> [Plan; 2] {
+    let mut dev = plan(n);
+    let width = dev.end_ns;
+    dev.start_ns = start;
+    dev.end_ns = start + width;
+    dev.family = [start, start + width]
+        .into_iter()
+        .flat_map(|at| {
+            [Metric::Pearson, Metric::Spearman].map(|metric| Comparison {
+                start_ns: at,
+                end_ns: at + width,
+                horizon_bars: 1,
+                metric,
+            })
+        })
+        .collect();
+    let mut oos = dev.clone();
+    oos.start_ns += width;
+    oos.end_ns += width;
+    oos.family.reverse();
+    [dev, oos]
+}
+
+fn describe(start: i64, n: usize, rows: &[Observation]) -> Descriptive {
+    let [dev, oos] = plans(start, n);
+    let split = rows.partition_point(|r| r.timestamp_ns < oos.start_ns);
+    Descriptive::new([(dev, &rows[..split]), (oos, &rows[split..])]).unwrap()
+}
+
+#[test]
+fn descriptive_reuses_development_cutoffs_and_preserves_gaps() {
+    let mut rows = observations(20);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.target = Some((i % 10).to_string());
+        row.feature = Some(
+            if i < 10 {
+                i
+            } else {
+                [9, 0, 1, 9, 4, 8, 1, 0, 1, 1][i - 10]
+            }
+            .to_string(),
+        );
+    }
+    rows[11].target = None;
+    rows[12].feature = None;
+    rows.remove(17);
+    let result = describe(0, 10, &rows).distribution().unwrap();
+    assert_eq!(result["boundaries"], json!(["1", "3", "5", "7"]));
+    let dev = &result["samples"][0];
+    assert_eq!(dev["adjacent_pairs"], "9");
+    assert_eq!(dev["transition_rate"], "0.444444444444");
+    assert_eq!(dev["autocorrelation"]["decimal_value"], "1");
+    assert_eq!(dev["buckets"][4]["complete_pairs"], "1");
+    assert_eq!(dev["spread"], "7.5");
+    let oos = &result["samples"][1];
+    assert_eq!(oos["missing_signals"], "2");
+    assert_eq!(oos["missing_targets"], "1");
+    assert_eq!(oos["boundary_exclusions"], "1");
+    assert_eq!(oos["signal_count"], "8");
+    assert_eq!(oos["adjacent_pairs"], "5");
+    assert_eq!(oos["transitions"], "4");
+    assert_eq!(oos["transition_rate"], "0.8");
+    assert_eq!(
+        oos["buckets"][0],
+        json!({"level":"1","signal_count":"4","complete_pairs":"2","mean_return":"7"})
+    );
+    assert_eq!(oos["buckets"][4]["mean_return"], "2.666666666667");
+    assert_eq!(oos["spread"], "-4.333333333333");
+}
+
+#[test]
+fn descriptive_handles_ties_empty_development_and_single_rounding() {
+    let mut rows = observations(20);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(if i < 8 {
+            "-0.00".into()
+        } else {
+            (i - 7).to_string()
+        });
+        row.target = Some(
+            if i < 8 {
+                "-0.0000000000015"
+            } else {
+                "-0.0000000000005"
+            }
+            .to_owned(),
+        );
+    }
+    let result = describe(0, 10, &rows).distribution().unwrap();
+    assert_eq!(result["boundaries"], json!(["0", "0", "0", "0"]));
+    let dev = &result["samples"][0];
+    assert_eq!(dev["buckets"][0]["signal_count"], "8");
+    assert_eq!(dev["buckets"][0]["mean_return"], "-0.000000000002");
+    assert!(dev["buckets"][1]["mean_return"].is_null());
+    assert_eq!(dev["buckets"][4]["mean_return"], "0");
+    assert_eq!(dev["spread"], "0.000000000001");
+    assert!(result["samples"][1]["spread"].is_null());
+    for row in &mut rows[..10] {
+        row.feature = None;
+    }
+    let result = describe(0, 10, &rows).distribution().unwrap();
+    assert_eq!(result["boundaries"], json!([]));
+    let oos = &result["samples"][1];
+    assert_eq!(oos["signal_count"], "10");
+    assert_eq!(oos["autocorrelation"]["decimal_value"], "1");
+    assert_eq!(oos["buckets"].as_array().unwrap().len(), 5);
+    assert!(
+        oos["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["signal_count"] == "0" && b["mean_return"].is_null())
+    );
+    assert!(oos["transition_rate"].is_null());
+}
+
+#[test]
+fn descriptive_pairs_features_by_role_and_time_even_without_targets() {
+    let mut rows = observations(11);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some([0, 1, 1, 2, 3, 4, 4, 4, 4, 4, 4][i].to_string());
+        row.target = None;
+    }
+    let left = describe(0, 5, &rows[..10]);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(i.to_string());
+    }
+    rows[7].feature = None;
+    rows.remove(8);
+    let right = describe(10, 5, &rows[1..]);
+    let pairs = left.correlations(&right).unwrap();
+    let dev = &pairs[0];
+    assert_eq!(dev["start_ns"], "10");
+    assert_eq!(dev["end_ns"], "50");
+    assert_eq!(dev["complete_pairs"], "4");
+    assert_eq!(dev["pearson"]["decimal_value"], "0.943879807449");
+    assert_eq!(dev["spearman"]["decimal_value"], "0.948683298051");
+    assert_eq!(pairs[1]["common_rows"], "3");
+    assert_eq!(pairs[1]["complete_pairs"], "2");
+    assert_eq!(
+        pairs[1]["pearson"],
+        json!({"status":"ZERO_VARIANCE_FEATURE","decimal_value":null})
+    );
+    assert_eq!(
+        right.correlations(&left).unwrap()[1]["spearman"]["status"],
+        "ZERO_VARIANCE_TARGET"
+    );
+    let disjoint = left.correlations(&describe(50, 5, &rows[5..])).unwrap();
+    for sample in disjoint.as_array().unwrap() {
+        assert!(sample["start_ns"].is_null() && sample["end_ns"].is_null());
+        assert_eq!(sample["common_rows"], "0");
+        assert_eq!(sample["spearman"]["status"], "INSUFFICIENT_PAIRS");
+    }
+}
+
+#[test]
+fn descriptive_rejects_changed_plan_discontinuous_or_unverified_rows() {
+    let [dev, oos] = plans(0, 5);
+    let mut rows = observations(10);
+    let new = |plan, rows: &[Observation]| {
+        Descriptive::new([(dev.clone(), &rows[..5]), (plan, &rows[5..])])
+    };
+    assert!(new(oos.clone(), &rows).is_ok());
+    let mut other = oos.clone();
+    other.dataset = "1".repeat(64);
+    assert!(new(other, &rows).is_err());
+    assert!(new(dev.clone(), &rows).is_err());
+    rows[9].target = Some("3e-2".into());
+    assert!(new(oos.clone(), &rows).is_err());
+    rows[9].target = None;
+    rows[8].timestamp_ns = 90;
+    assert!(new(oos, &rows).is_err());
+}
+
 #[test]
 fn tied_ranks_use_only_pairs_whose_exit_precedes_the_boundary() {
     let mut rows = observations(5);

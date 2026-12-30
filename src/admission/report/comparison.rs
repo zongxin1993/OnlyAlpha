@@ -11,20 +11,7 @@ pub(super) struct Request<'a> {
 impl<'a> Request<'a> {
     pub(super) fn parse(body: &'a Value) -> Result<Self> {
         exact_fields(body, &["runs", "limit", "cursor"])?;
-        let list = body["runs"]
-            .as_array()
-            .filter(|v| (2..=8).contains(&v.len()))
-            .ok_or(Error::Invalid)?;
-        let runs = list.iter().map(reference).collect::<Result<Vec<_>>>()?;
-        if runs
-            .iter()
-            .map(|r| r.run.as_str())
-            .collect::<BTreeSet<_>>()
-            .len()
-            != runs.len()
-        {
-            return Err(Error::Invalid);
-        }
+        let runs = distinct_runs(body)?;
         let (limit, cursor, after) = page_arguments(body)?;
         Ok(Self {
             runs,

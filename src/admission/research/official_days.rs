@@ -96,7 +96,7 @@ fn verify_publication(
     members: &Value,
     published: &PublishedFactor,
     run: &str,
-) -> crate::publication::Study {
+) -> (crate::publication::Study, crate::publication::Signals) {
     let axis = market_axis(dataset).unwrap();
     let target = study_for(input).unwrap().target().unwrap();
     let prepared = json!({
@@ -148,7 +148,131 @@ fn verify_publication(
             );
         }
     }
-    study
+    let signals = crate::publication::describe(
+        &binding,
+        &candidate.members,
+        candidate.inventory.fingerprint(),
+    )
+    .unwrap();
+    assert_eq!(
+        signals.info["publication_fingerprint"],
+        candidate.inventory.fingerprint()
+    );
+    assert_eq!(signals.info["run_id"], run);
+    (study, signals)
+}
+
+// 直接用三日官方收盘价和次分钟收益独立核算。每段最后一个信号保留，收益不跨段。
+fn verify_analysis(profile: &crate::publication::Signals, perpetual: bool, period: usize) {
+    let report = crate::admission::report::analysis(profile).unwrap();
+    crate::http::assert_study_response(&report);
+    assert_eq!(report["publication"], profile.info);
+    let (cuts, oos, transitions, acf, spread) = match (perpetual, period) {
+        (false, 5) => (
+            ["51717.932", "52496.334", "53550.084", "56479.31"],
+            [2024, 130, 4, 0, 0],
+            [56, 4],
+            ["0.999831581635", "0.999814200032"],
+            "-0.000327713169",
+        ),
+        (false, 20) => (
+            ["51726.073", "52439.081", "53403.6555", "56426.9545"],
+            [2018, 133, 0, 0, 0],
+            [28, 2],
+            ["0.999960601284", "0.999968083059"],
+            "-0.000272541315",
+        ),
+        (true, 5) => (
+            ["51693.7", "52473.26", "53523.66", "56451.24"],
+            [2024, 131, 3, 0, 0],
+            [54, 6],
+            ["0.999831577807", "0.999811633675"],
+            "-0.000322278197",
+        ),
+        (true, 20) => (
+            ["51699.745", "52412.14", "53377.845", "56403.815"],
+            [2017, 134, 0, 0, 0],
+            [28, 2],
+            ["0.999960478589", "0.999967866638"],
+            "-0.00025943862",
+        ),
+        _ => unreachable!(),
+    };
+    assert_eq!(report["boundaries"], json!(cuts));
+    let dev = if period == 5 {
+        [432, 432, 431, 432, 431]
+    } else {
+        [430; 5]
+    };
+    for (i, counts) in [dev, oos].into_iter().enumerate() {
+        let sample = &report["samples"][i];
+        assert_eq!(sample["transitions"], transitions[i].to_string());
+        assert_eq!(sample["autocorrelation"]["decimal_value"], acf[i]);
+        assert_eq!(
+            sample["adjacent_pairs"],
+            (counts.iter().sum::<i32>() - 1).to_string()
+        );
+        for (j, n) in counts.into_iter().enumerate() {
+            let bucket = &sample["buckets"][j];
+            assert_eq!(bucket["signal_count"], n.to_string());
+            assert_eq!(
+                bucket["complete_pairs"],
+                (n - i32::from(j == 0)).to_string()
+            );
+            assert_eq!(bucket["mean_return"].is_null(), n == 0);
+        }
+    }
+    let sample = &report["samples"][0];
+    assert_eq!(sample["spread"], spread);
+    assert!(report["samples"][1]["spread"].is_null());
+    if perpetual && period == 5 {
+        assert_eq!(sample["buckets"][0]["mean_return"], "0.000189716897");
+        assert_eq!(sample["buckets"][4]["mean_return"], "-0.000132561299");
+    }
+}
+
+fn verify_correlations(profiles: &mut [crate::publication::Signals], perpetual: bool) {
+    use crate::admission::report::correlations;
+    let result = correlations(profiles).unwrap();
+    crate::http::assert_study_response(&result);
+    assert_eq!(
+        result["publications"],
+        json!([profiles[0].info, profiles[1].info])
+    );
+    let pair = &result["pairs"][0];
+    assert_eq!(pair["left_run_id"], profiles[0].info["run_id"]);
+    assert_eq!(pair["right_run_id"], profiles[1].info["run_id"]);
+    assert_eq!(pair["input_differences"], json!([]));
+    let expected = if perpetual {
+        [
+            ["0.996798263096", "0.989207281004"],
+            ["0.997249757203", "0.987724162399"],
+        ]
+    } else {
+        [
+            ["0.996802011325", "0.989202597384"],
+            ["0.997273978327", "0.987912694739"],
+        ]
+    };
+    for (i, [pearson, spearman]) in expected.into_iter().enumerate() {
+        let sample = &pair["samples"][i];
+        assert_eq!(sample["complete_pairs"], ["2143", "2151"][i]);
+        assert_eq!(sample["pearson"]["decimal_value"], pearson);
+        assert_eq!(sample["spearman"]["decimal_value"], spearman);
+    }
+    profiles[1].revisions[1].0 = "e".repeat(64);
+    let changed = correlations(profiles).unwrap();
+    crate::http::assert_study_response(&changed);
+    assert_eq!(changed["pairs"][0]["input_differences"], json!(["sources"]));
+    assert_eq!(changed["pairs"][0]["samples"], json!([]));
+    profiles[1].info["instrument_id"] = json!("other");
+    profiles[1].info["start_ns"] = json!("0");
+    let changed = correlations(profiles).unwrap();
+    assert_eq!(
+        changed["pairs"][0]["input_differences"],
+        json!(["instrument_id", "window", "sources"])
+    );
+    assert_eq!(changed["pairs"][0]["samples"], json!([]));
 }
 
 #[tokio::test]
@@ -158,6 +282,7 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
     for perpetual in [false, true] {
         let days = research_days(perpetual);
         let mut by_alias = BTreeMap::new();
+        let mut profiles = Vec::new();
         use crate::admission::strategy_view::tests::{FAST, SLOW};
         for (period, alias, run) in [(5_usize, "fast", FAST), (20, "slow", SLOW)] {
             let warmup = period - 1;
@@ -219,7 +344,9 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
             verify_values(&input, &members, period);
             let replay = research::compute(&input).unwrap();
             replay.verify_members(&members).unwrap();
-            let study = verify_publication(&dataset, &input, &members, &published, run);
+            let (study, signals) = verify_publication(&dataset, &input, &members, &published, run);
+            verify_analysis(&signals, perpetual, period);
+            profiles.push(signals);
             if !perpetual {
                 by_alias.insert(alias, study);
             }
@@ -230,6 +357,7 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
             members["CALCULATION_VALUES"][1439]["target"] = Value::Null;
             assert!(replay.verify_members(&members).is_err());
         }
+        verify_correlations(&mut profiles, perpetual);
         // 双均线只接入现货。永续的单因子研究不推导开平仓策略。
         if !perpetual {
             let closes = days

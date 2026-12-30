@@ -349,6 +349,20 @@ get!(
     "key"
 );
 post!(
+    research_analysis,
+    "/v1/research/analysis",
+    StudyPublication,
+    ResearchAnalysis,
+    "research_analysis"
+);
+post!(
+    research_correlations,
+    "/v1/research/correlations",
+    ResearchCorrelationsQuery,
+    ResearchCorrelations,
+    "research_correlations"
+);
+post!(
     prepare_backtest,
     "/v1/backtests/preparations",
     Manual,
@@ -504,6 +518,8 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(research_receipt))
         .routes(routes!(research_run))
         .routes(routes!(research_member))
+        .routes(routes!(research_analysis))
+        .routes(routes!(research_correlations))
         .routes(routes!(prepare_backtest))
         .routes(routes!(advance_backtest))
         .routes(routes!(read_preparation))

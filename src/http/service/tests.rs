@@ -151,8 +151,80 @@ fn invalid_research_references(wire: &Value, invalid: &mut Vec<Value>) {
     }
 }
 
+// 受控协议样例。两次研究在同一模拟时间轴上各有两个样本段，第二段信号恒定。
+fn study_examples() -> [(&'static str, &'static str, Value, Value); 2] {
+    let a = json!({"run_id":ID,"publication_fingerprint":"a".repeat(64)});
+    let b = json!({"run_id":PREP,"publication_fingerprint":"b".repeat(64)});
+    let start = "1796083260000000000";
+    let split = "1796083860000000000";
+    let end = "1796084460000000000";
+    let info = |r: &Value, pin: &str| {
+        json!({
+            "run_id":r["run_id"],"publication_fingerprint":r["publication_fingerprint"],
+            "factor_id":"private.factor.signal","factor_revision_fingerprint":"f".repeat(64),
+            "parameters_fingerprint":pin.repeat(64),"graph_fingerprint":pin.repeat(64),
+            "instrument_id":"BTCUSDT.BINANCE","start_ns":"1796083200000000000",
+            "end_ns":"1796084400000000000","warmup_rows":"0","horizon_bars":"1"
+        })
+    };
+    let left = info(&a, "c");
+    let right = info(&b, "d");
+    let valid = json!({"status":"VALID","decimal_value":"1"});
+    let constant = json!({"status":"ZERO_VARIANCE_BOTH","decimal_value":null});
+    let development = json!({"role":"DEVELOPMENT","start_ns":start,"end_ns":split,
+        "signal_count":"10","missing_signals":"0","boundary_exclusions":"1","missing_targets":"0",
+        "adjacent_pairs":"9","transitions":"4","transition_rate":"0.444444444444",
+        "autocorrelation":{"status":"VALID","decimal_value":"0.928571428571"},
+        "spread":"0.04","buckets":[
+            {"level":"1","signal_count":"2","complete_pairs":"2","mean_return":"-0.02"},
+            {"level":"2","signal_count":"2","complete_pairs":"2","mean_return":"-0.01"},
+            {"level":"3","signal_count":"2","complete_pairs":"2","mean_return":"0"},
+            {"level":"4","signal_count":"2","complete_pairs":"2","mean_return":"0.01"},
+            {"level":"5","signal_count":"2","complete_pairs":"1","mean_return":"0.02"}]});
+    let mut oos = development.clone();
+    oos["role"] = json!("OUT_OF_SAMPLE");
+    oos["start_ns"] = json!(split);
+    oos["end_ns"] = json!(end);
+    oos["transitions"] = json!("0");
+    oos["transition_rate"] = json!("0");
+    oos["autocorrelation"] = constant.clone();
+    oos["spread"] = Value::Null;
+    for bucket in oos["buckets"].as_array_mut().unwrap() {
+        let (n, pairs, mean) = if bucket["level"] == "3" {
+            ("10", "9", json!("0.000000000001"))
+        } else {
+            ("0", "0", Value::Null)
+        };
+        bucket["signal_count"] = json!(n);
+        bucket["complete_pairs"] = json!(pairs);
+        bucket["mean_return"] = mean;
+    }
+    let analysis = json!({"method":"TIME_SERIES_SIGNAL_ANALYSIS_V1","publication":left,
+        "boundaries":["1","2","3","4"],"samples":[development,oos]});
+    let correlations = json!({"method":"TIME_SERIES_FACTOR_CORRELATIONS_V1","publications":[left,right],
+        "pairs":[{"left_run_id":ID,"right_run_id":PREP,"input_differences":[],"samples":[
+            {"role":"DEVELOPMENT","start_ns":start,"end_ns":split,"common_rows":"10",
+                "complete_pairs":"10","pearson":valid,"spearman":valid},
+            {"role":"OUT_OF_SAMPLE","start_ns":split,"end_ns":end,"common_rows":"10",
+                "complete_pairs":"10","pearson":constant,"spearman":constant}]}]});
+    [
+        (
+            "research/analysis",
+            "research_analysis",
+            a.clone(),
+            analysis,
+        ),
+        (
+            "research/correlations",
+            "research_correlations",
+            json!({"runs":[a,b]}),
+            correlations,
+        ),
+    ]
+}
+
 // 回环端只检验协议身份、精确文本和显式空值。正式经济结果由发布端核验。
-pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 10] {
+pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 12] {
     let pin = "a".repeat(64);
     let cursor = format!("1.{}", "b".repeat(64));
     let publication = json!({"run_id":ID,"publication_fingerprint":pin});
@@ -264,6 +336,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
             "same_value":true},{"alias":"slow","backtest_value":"59000","research_value":null,"same_value":null}]});
     let research = json!({"details":details,"all_matched":false,"comparisons":comparisons,"offset":"0",
         "total":"1440","next_cursor":cursor,"items":[signal]});
+    let [signal_analysis, correlations] = study_examples();
     [
         (
             "backtests/details",
@@ -310,6 +383,8 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         ),
         ("backtests/daily", "backtest_daily", paged, daily),
         ("backtests/research", "backtest_research", joint, research),
+        signal_analysis,
+        correlations,
     ]
 }
 
@@ -375,7 +450,7 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
             "publication_fingerprint":format!("{i:064x}")})
             })
             .collect::<Vec<_>>();
-        for value in [json!([runs[0]]), duplicate, json!(too_many)] {
+        for value in [json!([]), json!([runs[0]]), duplicate, json!(too_many)] {
             let mut body = wire.clone();
             body["runs"] = value;
             invalid.push(body);
@@ -492,7 +567,30 @@ fn check_report_responses() {
         (_, _, _, mut positions),
         (_, _, _, mut daily),
         (_, _, mut joint, mut research),
+        (_, _, single, mut signal_analysis),
+        (_, _, group, mut correlations),
     ] = report_examples();
+    assert_eq!(routes::input::<StudyPublication>(&single).unwrap(), single);
+    assert_eq!(
+        routes::input::<ResearchCorrelationsQuery>(&group).unwrap(),
+        group
+    );
+    assert!(decode::<ResearchAnalysis>(&signal_analysis).is_ok());
+    let mut invalid = signal_analysis.clone();
+    invalid["samples"][0]["buckets"][0]["mean_return"] = json!(0);
+    assert!(decode::<ResearchAnalysis>(&invalid).is_err());
+    signal_analysis["samples"][1]["autocorrelation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("decimal_value");
+    assert!(decode::<ResearchAnalysis>(&signal_analysis).is_err());
+    assert!(decode::<ResearchCorrelations>(&correlations).is_ok());
+    let mut incompatible = correlations.clone();
+    incompatible["pairs"][0]["input_differences"] = json!(["sources"]);
+    incompatible["pairs"][0]["samples"] = json!([]);
+    assert!(decode::<ResearchCorrelations>(&incompatible).is_ok());
+    correlations["publications"][0]["expression"] = json!("private");
+    assert!(decode::<ResearchCorrelations>(&correlations).is_err());
     assert!(decode::<BacktestDetails>(&detail).is_ok());
     detail["strategy"]["factors"][0]["source_text"] = json!("private");
     assert!(decode::<BacktestDetails>(&detail).is_err());

@@ -151,15 +151,8 @@ pub(super) async fn read(
     let mut result =
         join(&view, body, &stats, &pins, &studies, signals).map_err(admission_error)?;
     for (reference, attempt) in attempts {
-        let status = publication::snapshot(subject, RunCommandKind::Research, &reference.run)
-            .await
-            .map_err(read_error)?;
-        if status["state"] != "COMPLETED"
-            || status["publication_fingerprint"] != reference.publication
-            || status["attempt_id"] != attempt.as_str()
-        {
-            return Err(read_error(publication::Error::Mismatch));
-        }
+        super::signals::recheck_study(subject, &reference.run, reference.publication, &attempt)
+            .await?;
     }
     detail["statistics"] = stats.clone();
     recheck(subject, r, &detail).await?;

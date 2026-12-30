@@ -100,6 +100,34 @@ pub(crate) async fn research_comparison(
     comparison_identity(&published.binding)
 }
 
+pub(crate) async fn read_signals(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+) -> Result<(super::Signals, CommandId, MemoryReservation)> {
+    let (published, _, mut held) = pinned(
+        subject,
+        RunCommandKind::Research,
+        run,
+        fingerprint,
+        "calculation_values",
+        manager,
+    )
+    .await?;
+    let signals = super::study::describe(
+        &published.binding,
+        &published.members,
+        &published.fingerprint,
+    )?;
+    let attempt = published.attempt;
+    drop((published.members, published.binding));
+    // 释放原文及传输空间，保留一份头部预算覆盖至多 8192 行的定点观测和来源清单。
+    held.resize(MemoryCharge::workspace(HEADER_BYTES))
+        .map_err(|_| Error::BudgetExceeded)?;
+    Ok((signals, attempt, held))
+}
+
 pub(crate) async fn read_study(
     subject: &AuthenticatedSubject,
     run: &CommandId,

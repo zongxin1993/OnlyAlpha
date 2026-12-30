@@ -32,6 +32,19 @@ fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(v: &Value) -> Resul
         .ok_or(Fault::INVALID)
 }
 
+#[cfg(test)]
+pub(crate) fn assert_study_response(value: &Value) {
+    match value["method"].as_str() {
+        Some("TIME_SERIES_SIGNAL_ANALYSIS_V1") => {
+            assert!(decode::<dto::ResearchAnalysis>(value).is_ok())
+        }
+        Some("TIME_SERIES_FACTOR_CORRELATIONS_V1") => {
+            assert!(decode::<dto::ResearchCorrelations>(value).is_ok())
+        }
+        _ => panic!("未知研究分析方法"),
+    }
+}
+
 fn validate_id(s: &str) -> Result<(), Fault> {
     CommandId::parse(s).map(drop).map_err(|_| Fault::INVALID)
 }

@@ -13,9 +13,9 @@ mod daily;
 mod signals;
 mod study;
 pub(crate) use curve::CurveRisk;
-pub(crate) use study::Study;
+pub(crate) use study::{Signals, Study};
 #[cfg(test)]
-pub(crate) use study::project;
+pub(crate) use study::{describe, project};
 mod minute;
 #[cfg(test)]
 pub(crate) use minute::{check_minute_report, check_signal_page};
@@ -29,8 +29,9 @@ pub(crate) use spot::check_probe;
 mod query;
 mod reader;
 pub(crate) use query::{
-    BacktestRead, ResearchComparison, charge_report, read_backtest, read_member, read_statistics,
-    read_study, report_frame, report_manager, research_comparison, reserve_report, snapshot,
+    BacktestRead, ResearchComparison, charge_report, read_backtest, read_member, read_signals,
+    read_statistics, read_study, report_frame, report_manager, research_comparison, reserve_report,
+    snapshot,
 };
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]

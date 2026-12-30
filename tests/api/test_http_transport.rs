@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 35);
+    assert_eq!(paths.len(), 37);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -151,6 +151,18 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "Novelty",
         ),
         ("/v1/research", "admit_research", "Research", "Receipt"),
+        (
+            "/v1/research/analysis",
+            "research_analysis",
+            "StudyPublication",
+            "ResearchAnalysis",
+        ),
+        (
+            "/v1/research/correlations",
+            "research_correlations",
+            "ResearchCorrelationsQuery",
+            "ResearchCorrelations",
+        ),
         (
             "/v1/backtests/details",
             "backtest_details",
@@ -309,6 +321,85 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         "ResearchPublication",
         &["alias", "run_id", "publication_fingerprint"],
     );
+    fields("StudyPublication", &["run_id", "publication_fingerprint"]);
+    fields("ResearchCorrelationsQuery", &["runs"]);
+    fields(
+        "StudyInfo",
+        &[
+            "run_id",
+            "publication_fingerprint",
+            "factor_id",
+            "factor_revision_fingerprint",
+            "parameters_fingerprint",
+            "graph_fingerprint",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "warmup_rows",
+            "horizon_bars",
+        ],
+    );
+    fields(
+        "ResearchAnalysis",
+        &["method", "publication", "boundaries", "samples"],
+    );
+    fields(
+        "SignalSample",
+        &[
+            "role",
+            "start_ns",
+            "end_ns",
+            "signal_count",
+            "missing_signals",
+            "boundary_exclusions",
+            "missing_targets",
+            "adjacent_pairs",
+            "transitions",
+            "autocorrelation",
+            "transition_rate",
+            "spread",
+            "buckets",
+        ],
+    );
+    fields(
+        "SignalBucket",
+        &["level", "signal_count", "complete_pairs", "mean_return"],
+    );
+    fields("PointView", &["status", "decimal_value"]);
+    fields("ResearchCorrelations", &["method", "publications", "pairs"]);
+    fields(
+        "StudyCorrelationPair",
+        &[
+            "left_run_id",
+            "right_run_id",
+            "input_differences",
+            "samples",
+        ],
+    );
+    fields(
+        "StudyCorrelationSample",
+        &[
+            "role",
+            "start_ns",
+            "end_ns",
+            "common_rows",
+            "complete_pairs",
+            "pearson",
+            "spearman",
+        ],
+    );
+    let boundaries = &schemas["ResearchAnalysis"]["properties"]["boundaries"];
+    assert_eq!(boundaries["items"]["type"], "string");
+    assert_eq!(boundaries["maxItems"], 4);
+    for (name, field, min, max) in [
+        ("ResearchAnalysis", "samples", 2, 2),
+        ("SignalSample", "buckets", 5, 5),
+        ("ResearchCorrelations", "pairs", 1, 28),
+    ] {
+        let items = &schemas[name]["properties"][field];
+        assert_eq!(items["minItems"], min);
+        assert_eq!(items["maxItems"], max);
+    }
     fields(
         "StrategyResearchComparison",
         &[
@@ -745,6 +836,10 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         &["alias", "backtest_value", "research_value", "same_value"],
     );
     for (name, field, item) in [
+        ("ResearchAnalysis", "publication", "StudyInfo"),
+        ("SignalSample", "autocorrelation", "PointView"),
+        ("StudyCorrelationSample", "pearson", "PointView"),
+        ("StudyCorrelationSample", "spearman", "PointView"),
         ("BacktestPositions", "statistics", "Statistics"),
         ("BacktestPositionChange", "trade", "BacktestTrade"),
         ("BacktestDaily", "statistics", "Statistics"),
@@ -780,6 +875,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert_eq!(properties["cursor"]["type"], json!(["string", "null"]));
     }
     for (name, field, item) in [
+        ("ResearchAnalysis", "samples", "SignalSample"),
+        ("SignalSample", "buckets", "SignalBucket"),
+        ("ResearchCorrelationsQuery", "runs", "StudyPublication"),
+        ("ResearchCorrelations", "publications", "StudyInfo"),
+        ("ResearchCorrelations", "pairs", "StudyCorrelationPair"),
+        ("StudyCorrelationPair", "samples", "StudyCorrelationSample"),
         ("BacktestHistory", "items", "BacktestHistoryItem"),
         ("BacktestAnalysis", "items", "BacktestCycle"),
         ("BacktestComparisonQuery", "runs", "BacktestPublication"),
@@ -808,6 +909,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         );
     }
     for (name, field) in [
+        ("ResearchCorrelationsQuery", "runs"),
+        ("ResearchCorrelations", "publications"),
         ("BacktestComparisonQuery", "runs"),
         ("BacktestComparisonPage", "series"),
         ("BacktestComparisonRow", "points"),
@@ -834,6 +937,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert!(choices.iter().any(|c| c["type"] == "null"));
     }
     for (name, field) in [
+        ("SignalBucket", "mean_return"),
+        ("PointView", "decimal_value"),
+        ("SignalSample", "transition_rate"),
+        ("SignalSample", "spread"),
+        ("StudyCorrelationSample", "start_ns"),
+        ("StudyCorrelationSample", "end_ns"),
         ("BacktestCurvePoint", "drawdown"),
         ("BacktestDifferences", "funding"),
         ("BacktestHistoryQuery", "strategy_id"),

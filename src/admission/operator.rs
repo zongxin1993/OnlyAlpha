@@ -112,7 +112,7 @@ impl AdmissionOperator {
         self.service.close().await
     }
 
-    pub(super) async fn backtest_report(
+    pub(super) async fn published_report(
         &self,
         op: &str,
         body: &Value,

@@ -222,6 +222,88 @@ record!(ResearchPreparation {
     revision:String,accepted_at:String,accepted_fingerprint:String,
     dataset_snapshot_fingerprint:Option<String>,
 });
+record!(StudyPublication {
+    run_id: String,
+    publication_fingerprint: String,
+});
+record!(StudyInfo {
+    run_id: String,
+    publication_fingerprint: String,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+    parameters_fingerprint: String,
+    graph_fingerprint: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    warmup_rows: String,
+    horizon_bars: String,
+});
+record!(PointView {
+    status: String,
+    /// 样本不足或方差为零时保留状态，数值为 null。
+    decimal_value: Option<String>,
+});
+record!(SignalBucket {
+    level: String,
+    signal_count: String,
+    complete_pairs: String,
+    mean_return: Option<String>,
+});
+record!(SignalSample {
+    role: String,
+    start_ns: String,
+    end_ns: String,
+    signal_count: String,
+    missing_signals: String,
+    boundary_exclusions: String,
+    missing_targets: String,
+    adjacent_pairs: String,
+    transitions: String,
+    autocorrelation: PointView,
+    transition_rate: Option<String>,
+    /// 最高档平均远期收益减最低档平均远期收益。
+    spread: Option<String>,
+    #[schema(min_items = 5, max_items = 5)]
+    buckets: Vec<SignalBucket>,
+});
+record!(ResearchAnalysis {
+    method: String,
+    publication: StudyInfo,
+    /// 仅用开发样本确定四个边界，允许重复。开发段没有有效信号时返回空数组。
+    #[schema(max_items = 4)]
+    boundaries: Vec<String>,
+    #[schema(min_items = 2, max_items = 2)]
+    samples: Vec<SignalSample>,
+});
+record!(ResearchCorrelationsQuery {
+    /// 每个 Run 只出现一次，按原发布核对有效信号。
+    #[schema(min_items = 2, max_items = 8)]
+    runs: Vec<StudyPublication>,
+});
+record!(StudyCorrelationSample {
+    role: String,
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    common_rows: String,
+    complete_pairs: String,
+    pearson: PointView,
+    spearman: PointView,
+});
+record!(StudyCorrelationPair {
+    left_run_id: String,
+    right_run_id: String,
+    input_differences: Vec<String>,
+    /// 标的、窗口或行情修订不同，保留差异原因，样本列表为空。
+    samples: Vec<StudyCorrelationSample>,
+});
+record!(ResearchCorrelations {
+    method: String,
+    #[schema(min_items = 2, max_items = 8)]
+    publications: Vec<StudyInfo>,
+    #[schema(min_items = 1, max_items = 28)]
+    pairs: Vec<StudyCorrelationPair>,
+});
 record!(Novelty {
     decision_group_fingerprint: String,
     decision_fingerprint: String,
@@ -680,6 +762,8 @@ macro_rules! report_input {
         }
     };
 }
+report_input!(StudyPublication, "research_analysis");
+report_input!(ResearchCorrelationsQuery, "research_correlations");
 report_input!(BacktestPublication, "backtest_details");
 report_input!(BacktestTradesQuery, "backtest_trades");
 report_input!(BacktestCurveQuery, "backtest_curve");

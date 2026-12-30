@@ -20,7 +20,7 @@ pub(crate) enum Operation {
     Snapshot,
     Statistics,
     CompareResearch,
-    BacktestReport,
+    PublishedReport,
     Member,
 }
 impl Operation {
@@ -40,7 +40,9 @@ impl Operation {
             "read_run" => Ok(Self::Snapshot),
             "read_statistics" => Ok(Self::Statistics),
             "compare_strategy_research" => Ok(Self::CompareResearch),
-            "backtest_details"
+            "research_analysis"
+            | "research_correlations"
+            | "backtest_details"
             | "backtest_trades"
             | "backtest_curve"
             | "compare_backtests"
@@ -49,7 +51,7 @@ impl Operation {
             | "backtest_positions"
             | "backtest_daily"
             | "backtest_research"
-            | "backtest_comparison" => Ok(Self::BacktestReport),
+            | "backtest_comparison" => Ok(Self::PublishedReport),
             "read_member" => Ok(Self::Member),
             "cancel_research" | "cancel_backtest" if writable => Ok(Self::Cancel),
             "cancel_backtest_preparation" if writable => Ok(Self::CancelPreparation),
@@ -152,9 +154,9 @@ impl Application {
             return Err(admission_error(AdmissionError::Denied));
         }
         match operation {
-            Operation::BacktestReport => self
+            Operation::PublishedReport => self
                 .operator
-                .backtest_report(op, body, &self.reports)
+                .published_report(op, body, &self.reports)
                 .await
                 .map(|value| (value, None)),
             Operation::CompareResearch => self
@@ -248,6 +250,8 @@ mod tests {
         }
         assert_eq!(Operation::parse("read_run", false), Ok(Operation::Snapshot));
         for op in [
+            "research_analysis",
+            "research_correlations",
             "backtest_details",
             "backtest_trades",
             "backtest_curve",
@@ -262,7 +266,7 @@ mod tests {
             for writable in [false, true] {
                 assert_eq!(
                     Operation::parse(op, writable),
-                    Ok(Operation::BacktestReport)
+                    Ok(Operation::PublishedReport)
                 );
             }
         }

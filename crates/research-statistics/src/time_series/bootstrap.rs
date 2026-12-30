@@ -187,14 +187,20 @@ fn tail(plan: &Plan) -> (usize, usize) {
     )
 }
 
+/// 按原顺序计算点估计，供描述统计与已登记的推断共用。
+pub(super) fn original_points(pairs: &[(i128, i128)]) -> Result<(Series, [Point; 2]), Error> {
+    let series = Series::new(pairs);
+    let points = series.points(&(0..pairs.len()).collect::<Vec<_>>())?;
+    Ok((series, points))
+}
+
 /// 仅用原配对确定点估计和抽样资格。读回时止于此处。
 pub(super) fn original(
     plan: &Plan,
     data: &Sample,
 ) -> Result<(Series, [Point; 2], Option<Interval>), Error> {
     let count = data.pairs.len();
-    let series = Series::new(&data.pairs);
-    let points = series.points(&(0..count).collect::<Vec<_>>())?;
+    let (series, points) = original_points(&data.pairs)?;
     let (numerator, denominator) = tail(plan);
     let blocked = if !matches!(points[0], Point::EstimateQ12(_)) {
         Some(Interval::PointUnavailable)

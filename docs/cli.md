@@ -48,6 +48,11 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 
 从因子目录选定版本后，向 `POST /v1/factors/inspect` 或 MCP 的 `inspect_factor` 传入该项的 `factor_id`、`factor_revision_fingerprint` 及 `parameters`。例如 SMA 的 5 周期覆盖值为 `{"period":{"integer":"5"}}`，使用全部默认值则传 `{}`。按返回的参数声明、有效值、图指纹和预热行数核对研究意图。首版的 `parent_revision_fingerprint` 为 null。再用 `validate_factor` 查证该版本和参数是否已有 READY 证书。研究准备时仍需提供原确认与发布命令 ID、相同的参数覆盖以及完整的[行情和抽样计划](research-factor-input-preparation.md#连续多段研究)。
 
+### 查看研究分层与多因子相关性
+
+1. 通过 `research_run` 查到本人已完成的研究，保留 `run_id` 和 `publication_fingerprint`。将这两个字段直接传给 `POST /v1/research/analysis` 或 MCP `research_analysis`。先读开发段确定的四个边界，再核对样本外各档有效收益样本数、最高与最低档的收益差，以及相邻分钟的自相关和跨档比例。
+2. 对比时将 2 至 8 个不同 Run 的上述引用依次放进 `runs` 数组，传给 `POST /v1/research/correlations` 或 MCP `research_correlations`。例如比较 SMA5 与 SMA20，先核对参数指纹和各自预热行数，再查看每对的 `input_differences`。输入一致时分段读取共同时间、有效配对数及相关系数。计算口径见[单标的研究分析](research.md#单标的研究分析)。
+
 ### 从研究核对策略
 
 1. 从策略目录选定一条修订，向 `POST /v1/strategies/inspect` 或 MCP `inspect_strategy` 传入 `strategy_id` 和 `strategy_revision_fingerprint`。按 `factors` 中的别名查看有效参数。例如同一 SMA 修订可以分别绑定 5 周期的 `fast` 和 20 周期的 `slow`。
@@ -78,7 +83,7 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 
 | 权限 | 研究工具 | Binance 现货与线性永续回测工具 |
 | --- | --- | --- |
-| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member` | `inspect_strategy`、`compare_strategy_research`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_history`、`backtest_details`、`backtest_trades`、`backtest_positions`、`backtest_daily`、`backtest_research`、`backtest_analysis`、`backtest_curve`、`compare_backtests`、`backtest_comparison` |
+| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member`、`research_analysis`、`research_correlations` | `inspect_strategy`、`compare_strategy_research`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_history`、`backtest_details`、`backtest_trades`、`backtest_positions`、`backtest_daily`、`backtest_research`、`backtest_analysis`、`backtest_curve`、`compare_backtests`、`backtest_comparison` |
 | `operate` 另有 | `prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
 
 工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。携带旧会话 ID 的请求在分派前返回 404。宿主重启后按新就绪地址重建客户端，重新握手并逐请求鉴权。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。

@@ -37,6 +37,8 @@ const OBSERVE_TOOLS: &[&str] = &[
     "research_receipt",
     "research_run",
     "research_member",
+    "research_analysis",
+    "research_correlations",
     "read_preparation",
     "backtest_receipt",
     "backtest_run",
@@ -187,7 +189,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 }
             }
         }
-        if name == "backtest_comparison" {
+        if matches!(name, "backtest_comparison" | "research_correlations") {
             let runs = &properties["runs"];
             assert_eq!(runs["minItems"], 2);
             assert_eq!(runs["maxItems"], 8);

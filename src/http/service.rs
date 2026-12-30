@@ -376,6 +376,8 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                 call.op,
                 "read_run"
                     | "read_member"
+                    | "research_analysis"
+                    | "research_correlations"
                     | "read_statistics"
                     | "backtest_details"
                     | "backtest_trades"
@@ -500,6 +502,10 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                 .ok_or(Fault::INTEGRITY)?
                 .remove("descriptor");
             v
+        }
+        "research_analysis" => json!(decode::<ResearchAnalysis>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "research_correlations" => {
+            json!(decode::<ResearchCorrelations>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         "read_statistics" => json!(Statistics::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_details" => json!(decode::<BacktestDetails>(&v).map_err(|_| Fault::INTEGRITY)?),

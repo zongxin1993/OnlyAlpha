@@ -36,6 +36,17 @@ HTTP 和 WS 的 Web 客户端均由 Orval 从正式输入生成 TypeScript 类�
 
 研究按原准备 ID 查回冻结状态，按创建命令 ID 查回原回执。观察窗为 UTC 纳秒左闭右开。报告请求固定 Run、发布指纹和成员名，`content` 保留该成员经核验的原始 JSON 文本。现货和 USD-M 线性永续回测统计按同一发布的尝试和完整账务复核，金额以定点字符串交付。可空字段显式传 null。提交与恢复步骤见[回测客户端](../cli.md#回测客户端)。
 
+### 研究发布的只读分析
+
+HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含本人研究的 `run_id` 和 `publication_fingerprint`。每一份都须核对当前来源授权、同一成功尝试及全部四件原件，交付前再次查证。失权、缺证、读取失败或指纹不符时整次失败，不能省略某项后继续对照。
+
+| HTTP POST | MCP 工具 | 请求和结果 |
+| --- | --- | --- |
+| `/v1/research/analysis` | `research_analysis` | 直接传单项引用。`TIME_SERIES_SIGNAL_ANALYSIS_V1` 返回 `publication`、开发段确定的 `boundaries` 和分段的 `samples` |
+| `/v1/research/correlations` | `research_correlations` | `runs` 包含 2 至 8 项，Run 不重复。`TIME_SERIES_FACTOR_CORRELATIONS_V1` 按请求顺序返回 `publications`，在 `pairs` 中每两项对照一次，最多 28 对 |
+
+发布摘要标明因子、修订、参数与计算图指纹、标的、原行情窗口、预热行数及标签跨度。每对用 `left_run_id` 和 `right_run_id` 标识。标的、原窗口或有序来源修订与逐段范围不同，`input_differences` 依次列出适用的 `instrument_id`、`window`、`sources`，该对 `samples` 为空。可比时差异清单为空，按[单标的研究分析](../research.md#单标的研究分析)返回两段结果。时间、计数与精确数值为十进制字符串。分析不返回原始信号、标签或凭据，不产生新发布或准入资格。
+
 ### 目录授权
 
 [三类只读目录](../cli.md#查询授权目录)由 HTTP v1 与 MCP 共用。每页按当前认证身份重新核验，部署管道没有这项查询权限。游标绑定存储空间、主体、操作、用途、页长、可见修订集合及上一页末项。可见集合改变或锚点消失后，原游标返回 `CONFLICT`，不续接旧页。空页只表示该范围内没有可列出的修订。授权核验、封存复核或发布复核失败时不得把错误转成空页。

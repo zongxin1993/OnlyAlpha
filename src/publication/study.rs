@@ -1,4 +1,4 @@
-//! 已复核的研究发布投影。仅保留当前页需要的特征值，不向回测侧传递未来标签。
+//! 已复核的研究发布投影。描述统计使用原分段。回测侧只接收当前页特征，不传未来标签。
 use super::{
     Error, Member, ResearchComparison, Result, array, content, ensure, parse, query, text,
 };
@@ -37,11 +37,12 @@ fn sample(plan: &Value, stat: &Value) -> Result<Value> {
     Ok(row)
 }
 
-pub(crate) fn project(
-    binding: &Value,
-    members: &[Member],
-    timestamps: &BTreeSet<i64>,
-) -> Result<Study> {
+struct Source {
+    summary: Value,
+    revisions: Vec<(String, i64, i64)>,
+}
+
+fn source(binding: &Value) -> Result<Source> {
     let market = &binding["market"];
     let [instrument] = array(&market["instruments"])? else {
         return Err(Error::Integrity);
@@ -58,6 +59,55 @@ pub(crate) fn project(
         ));
     }
     ensure(!revisions.is_empty())?;
+    Ok(Source {
+        revisions,
+        summary: json!({"instrument_id":text(instrument)?,"start_ns":time(&market["start_ns"])?.to_string(),
+        "end_ns":time(&market["end_ns"])?.to_string(),"warmup_rows":count(&market["warmup_rows"])?,
+        "horizon_bars":count(&binding["target_expressions"][0]["horizon_bars"])?}),
+    })
+}
+
+pub(crate) struct Signals {
+    pub(crate) info: Value,
+    pub(crate) revisions: Vec<(String, i64, i64)>,
+    pub(crate) values: onlyalpha_runtime::research::time_series::Descriptive,
+}
+
+pub(crate) fn describe(binding: &Value, members: &[Member], fingerprint: &str) -> Result<Signals> {
+    let Source {
+        summary: mut info,
+        revisions,
+    } = source(binding)?;
+    let identity = query::comparison_identity(binding)?;
+    let evidence = parse(content(members, "causal_evidence")?)?;
+    let proof = &evidence["body"];
+    let rows = parse(content(members, "calculation_values")?)?;
+    let statistics = parse(content(members, "statistics")?)?;
+    let values = super::research::registered(&proof["study"])?
+        .describe(proof, array(&rows)?, array(&statistics)?)
+        .map_err(|_| Error::Integrity)?;
+    info["run_id"] = json!(text(&binding["scope"]["run_id"])?);
+    info["publication_fingerprint"] = json!(fingerprint);
+    info["factor_id"] = identity.factor["factor_id"].clone();
+    info["factor_revision_fingerprint"] = identity.factor["revision_fingerprint"].clone();
+    info["parameters_fingerprint"] = json!(identity.parameters);
+    info["graph_fingerprint"] = json!(identity.graph);
+    Ok(Signals {
+        info,
+        revisions,
+        values,
+    })
+}
+
+pub(crate) fn project(
+    binding: &Value,
+    members: &[Member],
+    timestamps: &BTreeSet<i64>,
+) -> Result<Study> {
+    let Source {
+        mut summary,
+        revisions,
+    } = source(binding)?;
     let evidence = parse(content(members, "causal_evidence")?)?;
     let plans = array(&evidence["body"]["study"]["samples"])?;
     let statistics = parse(content(members, "statistics")?)?;
@@ -79,12 +129,11 @@ pub(crate) fn project(
             )?;
         }
     }
+    summary["samples"] = Value::Array(samples);
     Ok(Study {
         identity: query::comparison_identity(binding)?,
         revisions,
         values,
-        summary: json!({"instrument_id":text(instrument)?,"start_ns":time(&market["start_ns"])?.to_string(),
-        "end_ns":time(&market["end_ns"])?.to_string(),"warmup_rows":count(&market["warmup_rows"])?,
-        "horizon_bars":count(&binding["target_expressions"][0]["horizon_bars"])?,"samples":samples}),
+        summary,
     })
 }
