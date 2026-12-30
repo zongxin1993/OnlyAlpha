@@ -4,11 +4,13 @@
 
 mod acquisition;
 mod catalog;
+mod directory;
 mod history;
 mod physical;
 mod publication;
 mod range;
 mod recorded;
+pub(crate) use directory::list_authorized_revisions;
 pub(crate) use range::{recorded_parts, replay_revision};
 pub(crate) mod references;
 mod wal;

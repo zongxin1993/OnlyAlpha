@@ -22,7 +22,7 @@ fn field<'a>(record: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or(Error::Invalid)
 }
 
-fn proof(error: SourceProofError) -> Error {
+pub(super) fn proof(error: SourceProofError) -> Error {
     match error {
         SourceProofError::MissingEvidence => Error::MissingEvidence,
         SourceProofError::Mismatch => Error::Corrupt,

@@ -1,6 +1,8 @@
 //! Rust application boundary for binding and observing original finite-job commands.
 
 pub(crate) mod application;
+mod catalog;
+pub(crate) mod directory;
 mod release;
 mod research;
 pub use operator::AdmissionOperator;
@@ -78,6 +80,10 @@ impl AuthenticatedSubject {
 
     pub(crate) fn requires_source_check(&self) -> bool {
         self.1.is_some()
+    }
+
+    pub(crate) fn research_sources(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.1.as_deref()
     }
 
     pub(crate) fn id(&self) -> &str {

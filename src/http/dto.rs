@@ -22,6 +22,76 @@ pub(super) enum Market {
 }
 
 record!(Failure { code: String });
+record!(DirectoryQuery {
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 首次传 null。后续原样传回同一目录、主体和页大小的 next_cursor。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum MarketPurpose {
+    Research,
+    Backtest,
+}
+record!(MarketDirectoryQuery {
+    purpose: MarketPurpose,
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 游标同时固定行情用途。变更用途需从 null 开始。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(
+    tag = "purpose",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub(super) enum MarketDirectoryItem {
+    Research {
+        source_revision_fingerprint: String,
+        source_scope: SourceScope,
+    },
+    Backtest {
+        market: Market,
+        source: RecordedSource,
+    },
+}
+record!(MarketDirectory {
+    items: Vec<MarketDirectoryItem>,
+    next_cursor: Option<String>,
+});
+record!(FactorDirectoryItem {
+    factor_id: String,
+    asset_name: String,
+    factor_revision_fingerprint: String,
+    factor_confirmation_command_id: String,
+    factor_publication_command_id: String,
+    source_sha256: String,
+});
+record!(FactorDirectory {
+    items: Vec<FactorDirectoryItem>,
+    next_cursor: Option<String>,
+});
+record!(StrategyFactor {
+    alias: String,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+});
+record!(StrategyDirectoryItem {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    entry_point: String,
+    factor_revisions: Vec<StrategyFactor>,
+});
+record!(StrategyDirectory {
+    items: Vec<StrategyDirectoryItem>,
+    next_cursor: Option<String>,
+});
 record!(Factor {
     factor_confirmation_command_id:String, factor_publication_command_id:String,
     parameters:BTreeMap<String, Parameter>,
@@ -239,6 +309,20 @@ fn parameters(p: BTreeMap<String, Parameter>) -> Result<Value, Fault> {
 pub(super) trait Input: serde::de::DeserializeOwned + Serialize {
     fn record(self) -> Result<Value, Fault>;
 }
+impl Input for DirectoryQuery {
+    fn record(self) -> Result<Value, Fault> {
+        crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())
+            .map_err(|_| Fault::INVALID)?;
+        Ok(json!(self))
+    }
+}
+impl Input for MarketDirectoryQuery {
+    fn record(self) -> Result<Value, Fault> {
+        crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())
+            .map_err(|_| Fault::INVALID)?;
+        Ok(json!(self))
+    }
+}
 impl Input for Factor {
     fn record(self) -> Result<Value, Fault> {
         validate_id(&self.factor_confirmation_command_id)?;
@@ -375,6 +459,41 @@ impl Input for Cancel {
 mod tests {
     use super::*;
     #[test]
+    fn authorized_directory_rejects_hidden_fields_and_preserves_market_pins() {
+        use crate::http::decode;
+        let pin = "a".repeat(64);
+        let id = "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68";
+        let research = json!({"purpose":"RESEARCH","source_revision_fingerprint":pin,
+            "source_scope":{"instrument_id":"BTCUSDT.BINANCE","source_id":"example","market":"SPOT",
+            "data_version":"simulated","bar_type":"fixed","start_ns":"1796083200000000000",
+            "end_ns":"1796169600000000000","bar_construction_json":"{}"}});
+        let recorded = json!({"purpose":"BACKTEST","market":"BINANCE_USDM","source":{
+            "integration_id":id,"integration_revision_fingerprint":pin,"market_data_revision_fingerprint":pin,
+            "expected_type_id":crate::integration::USDM_CONTRACT_TYPE,"source_id":crate::integration::USDM_CONTRACT_TYPE,
+            "environment":"GLOBAL","instrument_id":"BTCUSDT-PERP.BINANCE","start_ns":"1796083200000000000",
+            "end_ns":"1796169600000000000"}});
+        for (item, field) in [(research, "source_scope"), (recorded, "source")] {
+            let mut page = json!({"items":[item],"next_cursor":null});
+            assert!(decode::<MarketDirectory>(&page).is_ok());
+            page["items"][0][field]["installation"] = json!({});
+            assert!(decode::<MarketDirectory>(&page).is_err());
+        }
+        let mut factors = json!({"items":[{"factor_id":"private.factor.mean","asset_name":"mean",
+            "factor_confirmation_command_id":id,"factor_publication_command_id":id,
+            "factor_revision_fingerprint":pin,"source_sha256":pin}],"next_cursor":null});
+        assert!(decode::<FactorDirectory>(&factors).is_ok());
+        factors["items"][0]["source_text"] = json!("private");
+        assert!(decode::<FactorDirectory>(&factors).is_err());
+        let mut strategies = json!({"items":[{"strategy_id":"private.strategy.average",
+            "strategy_revision_fingerprint":pin,"entry_point":"moving_average_strategy",
+            "factor_revisions":[{"alias":"fast","factor_id":"private.factor.mean",
+            "factor_revision_fingerprint":pin}]}],"next_cursor":null});
+        assert!(decode::<StrategyDirectory>(&strategies).is_ok());
+        strategies["items"][0]["factor_revisions"][0]["parameters"] = json!({});
+        assert!(decode::<StrategyDirectory>(&strategies).is_err());
+    }
+
+    #[test]
     fn manual_history_request_keeps_exact_cuts_and_rejects_mixed_pins() {
         let id = "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68";
         let part = |revision: &str, start: &str, end: &str| {
@@ -402,6 +521,31 @@ mod tests {
         assert_eq!(
             record["input"]["origin"]["strategy_revision_fingerprint"],
             body["strategy_revision_fingerprint"]
+        );
+        // 模拟同源的两个短修订。最短三根的限制仅在组装后生效。
+        let mut brief = body.clone();
+        brief["source"]["end_ns"] = json!("180000000000");
+        brief["source"]["parts"] = json!([
+            part("e", "0", "60000000000"),
+            part("f", "60000000000", "180000000000")
+        ]);
+        assert!(
+            crate::admission::validate_backtest_input(&convert(&brief).unwrap()["input"], &prep)
+                .is_ok()
+        );
+        let mut single = brief["source"]["parts"][0].clone();
+        for field in [
+            "instrument_id",
+            "source_id",
+            "environment",
+            "expected_type_id",
+        ] {
+            single[field] = brief["source"][field].clone();
+        }
+        brief["source"] = single;
+        assert!(
+            crate::admission::validate_backtest_input(&convert(&brief).unwrap()["input"], &prep)
+                .is_err()
         );
         let mut replaced = body.clone();
         replaced["parameters"] = json!({"period":9});

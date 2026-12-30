@@ -124,6 +124,18 @@ fn inline(schema: &mut Value, schemas: &Value, depth: u8) -> Option<()> {
 fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
     use routes::*;
     [
+        (
+            list_market_data::CONTRACT,
+            "按 RESEARCH 或 BACKTEST 用途分页列出当前获准的已封存行情。首次 cursor 传 null。",
+        ),
+        (
+            list_factors::CONTRACT,
+            "分页列出本人已发布的因子修订及原命令 ID。首次 cursor 传 null，使用前另行校验证书。",
+        ),
+        (
+            list_strategies::CONTRACT,
+            "分页列出本人已发布的策略修订、入口和绑定因子。首次 cursor 传 null。",
+        ),
         (validate_factor::CONTRACT, "校验已确认因子的参数及证书。"),
         (
             prepare_research::CONTRACT,

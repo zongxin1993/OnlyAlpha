@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 19);
+    assert_eq!(paths.len(), 22);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -94,6 +94,65 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         "/v1/backtests/{run_id}/publications/{fingerprint}/statistics",
     ] {
         assert!(paths.contains_key(path), "{path}");
+    }
+    for (path, operation, input, output) in [
+        (
+            "/v1/catalog/market-data",
+            "list_market_data",
+            "MarketDirectoryQuery",
+            "MarketDirectory",
+        ),
+        (
+            "/v1/catalog/factors",
+            "list_factors",
+            "DirectoryQuery",
+            "FactorDirectory",
+        ),
+        (
+            "/v1/catalog/strategies",
+            "list_strategies",
+            "DirectoryQuery",
+            "StrategyDirectory",
+        ),
+    ] {
+        let post = &paths[path]["post"];
+        assert_eq!(post["operationId"], operation);
+        assert_eq!(post["requestBody"]["required"], true);
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{input}")
+        );
+        assert_eq!(
+            post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{output}")
+        );
+        let mut query = vec!["limit", "cursor"];
+        if input == "MarketDirectoryQuery" {
+            assert_eq!(
+                schemas[input]["properties"]["purpose"]["$ref"],
+                "#/components/schemas/MarketPurpose"
+            );
+            let choices = schemas["MarketPurpose"]["enum"].as_array().unwrap();
+            assert_eq!(choices.len(), 2);
+            for purpose in ["RESEARCH", "BACKTEST"] {
+                assert!(choices.iter().any(|v| v == purpose));
+            }
+            query.push("purpose");
+        }
+        for (name, fields) in [(input, query), (output, vec!["items", "next_cursor"])] {
+            let schema = &schemas[name];
+            let required = schema["required"].as_array().unwrap();
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            assert_eq!(
+                schema["properties"].as_object().unwrap().len(),
+                fields.len()
+            );
+            assert_eq!(required.len(), fields.len(), "{name}");
+            for field in fields {
+                assert!(schema["properties"][field].is_object(), "{name}.{field}");
+                assert!(required.iter().any(|v| v == field), "{name}.{field}");
+            }
+        }
     }
 }
 

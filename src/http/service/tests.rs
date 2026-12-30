@@ -296,5 +296,67 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         let _ = call.reply.send(Err(Fault::UNAVAILABLE));
     });
     assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    let cursor = format!("{}.{}", "a".repeat(64), "b".repeat(64));
+    let page = json!({"items":[],"next_cursor":null});
+    for (path, op, query) in [
+        (
+            "market-data",
+            "list_market_data",
+            json!({"purpose":"RESEARCH","limit":1,"cursor":null}),
+        ),
+        (
+            "factors",
+            "list_factors",
+            json!({"limit":32,"cursor":cursor}),
+        ),
+        (
+            "strategies",
+            "list_strategies",
+            json!({"limit":1,"cursor":null}),
+        ),
+    ] {
+        let request = |body: &Value| {
+            client
+                .post(format!("{base}/v1/catalog/{path}"))
+                .bearer_auth(READ)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+        };
+        for (key, value) in [
+            ("owner", json!("writer")),
+            ("limit", json!(0)),
+            ("limit", json!(33)),
+            ("cursor", json!("a".repeat(64))),
+        ] {
+            let mut invalid = query.clone();
+            invalid[key] = value;
+            reject(request(&invalid), 400, "INVALID").await;
+        }
+        for key in query.as_object().unwrap().keys() {
+            let mut missing = query.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            reject(request(&missing), 400, "INVALID").await;
+        }
+        assert!(host.calls.is_empty());
+        let (response, ()) = tokio::join!(request(&query).send(), async {
+            let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.access.subject.id(), "reader");
+            assert!(!call.access.writable);
+            assert_eq!(call.op, op);
+            assert_eq!(call.body, query);
+            assert!(call.reply.send(payload(page.clone(), None)).is_ok());
+        });
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            parse_record(&response.bytes().await.unwrap(), 1024).unwrap(),
+            page
+        );
+    }
+    assert!(host.calls.is_empty());
     host.close().await.unwrap();
 }

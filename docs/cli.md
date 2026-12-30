@@ -30,9 +30,23 @@
 
 `OnlyAlpha openapi` 不需数据库或凭据，向标准输出导出 [HTTP v1 契约](../contracts/http/openapi.json)。按 [ADR 0103](adr/0103-public-api-contract-governance.md) 在文件外计算指纹。
 
+### 查询授权目录
+
+HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均可调用同名操作，参数与 HTTP 请求体一致。目录不接受调用者指定主体。
+
+| HTTP v1 | MCP 工具 | 可以查到的内容 |
+| --- | --- | --- |
+| `/v1/catalog/market-data` | `list_market_data` | 按用途选择已授权的封存行情。研究返回修订与原范围，回测返回市场和单段来源 |
+| `/v1/catalog/factors` | `list_factors` | 本人发布的因子 ID、资产名、修订指纹、源码摘要和原确认、发布命令 ID |
+| `/v1/catalog/strategies` | `list_strategies` | 本人发布的策略 ID、修订指纹、入口名和按别名绑定的因子版本 |
+
+查询研究行情时发送 `{"purpose":"RESEARCH","limit":16,"cursor":null}`，查询回测行情时将用途改为 `BACKTEST`。因子和策略只传 `{"limit":16,"cursor":null}`。每页 1 至 32 项，按修订指纹升序返回。保留其他参数，把返回的 `next_cursor` 原样填入下一次请求的 `cursor`，直到返回 null。翻页遇到 `CONFLICT` 时丢弃前页并从头查询。
+
+研究请求可复用 `source_revision_fingerprint` 和 `source_scope`。回测请求可复用 `market` 和 `source`，需另选执行模型。拼接多段时先按开盘时间排序，再按[行情选择规则](market_data_source.md)核对相邻边界。可见版本和当前执行条件分别校验，详见[目录授权](architecture/product-transport-contracts.md#目录授权)。
+
 ## 本机 MCP
 
-在 `OnlyAlpha serve --http` 的授权数组中，仅为允许使用 MCP 的项增加 `"mcp": true`。缺省关闭。所有项均关闭时不挂载 `/mcp`。凭据继续拥有原有 HTTP 权限，MCP 的工具清单仅限下表。建议为 Agent 独立签发最小权限凭据，切勿把操作令牌交给只读客户端。
+在 `OnlyAlpha serve --http` 的授权数组中，仅为允许使用 MCP 的项增加 `"mcp": true`。缺省关闭。所有项均关闭时不挂载 `/mcp`。凭据继续拥有原有 HTTP 权限，MCP 的工具清单仅限[授权目录](#查询授权目录)和下表。建议为 Agent 独立签发最小权限凭据，切勿把操作令牌交给只读客户端。
 
 使用就绪事件中的实际回环地址，按 [Streamable HTTP 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 连接。Codex 可在本机配置中指定以下内容，示例端口须替换。通过进程环境设置令牌，勿写入配置文件。
 

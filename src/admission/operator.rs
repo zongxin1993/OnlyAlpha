@@ -151,6 +151,11 @@ impl AdmissionOperator {
                 .map_err(|error| admission_error(error.into()))?;
         }
         match operation {
+            "list_market_data" | "list_factors" | "list_strategies" => {
+                super::directory::list(&self.settings, &self.subject, operation, body)
+                    .await
+                    .map_err(admission_error)
+            }
             "register_data_source" | "publish_data_source" | "disable_data_source" => {
                 let kind = match operation {
                     "register_data_source" => "CREATE_INTEGRATION",

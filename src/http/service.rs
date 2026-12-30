@@ -389,6 +389,9 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
             .map_err(Fault::from_error)?;
     }
     let result = match call.op {
+        "list_market_data" => json!(decode::<MarketDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "list_factors" => json!(decode::<FactorDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "list_strategies" => json!(decode::<StrategyDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "observe_factor_ready" => json!(Certificate::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
         "issue_research_novelty" | "observe_research_novelty" => {
             json!(Novelty::deserialize(v).map_err(|_| Fault::INTEGRITY)?)

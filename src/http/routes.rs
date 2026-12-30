@@ -231,6 +231,27 @@ macro_rules! get {
 }
 
 post!(
+    list_market_data,
+    "/v1/catalog/market-data",
+    MarketDirectoryQuery,
+    MarketDirectory,
+    "list_market_data"
+);
+post!(
+    list_factors,
+    "/v1/catalog/factors",
+    DirectoryQuery,
+    FactorDirectory,
+    "list_factors"
+);
+post!(
+    list_strategies,
+    "/v1/catalog/strategies",
+    DirectoryQuery,
+    StrategyDirectory,
+    "list_strategies"
+);
+post!(
     validate_factor,
     "/v1/factors/validate",
     Factor,
@@ -376,6 +397,9 @@ get!(
 
 pub(super) fn router() -> (Router<Transport>, OpenApi) {
     let (router, mut spec) = OpenApiRouter::new()
+        .routes(routes!(list_market_data))
+        .routes(routes!(list_factors))
+        .routes(routes!(list_strategies))
         .routes(routes!(validate_factor))
         .routes(routes!(prepare_research))
         .routes(routes!(research_preparation))

@@ -24,7 +24,10 @@ pub(crate) enum Operation {
 impl Operation {
     pub(crate) fn parse(op: &str, writable: bool) -> Result<Self, AdmissionError> {
         match op {
-            "observe_run"
+            "list_market_data"
+            | "list_factors"
+            | "list_strategies"
+            | "observe_run"
             | "observe_factor_ready"
             | "observe_research_preparation"
             | "observe_backtest_preparation"
@@ -192,6 +195,10 @@ mod tests {
 
     #[test]
     fn trusted_pipe_excludes_deployment_and_preserves_observation_scope() {
+        for op in ["list_market_data", "list_factors", "list_strategies"] {
+            assert_eq!(Operation::parse(op, false), Ok(Operation::Observe));
+            assert_eq!(Operation::parse(op, true), Ok(Operation::Observe));
+        }
         for op in [
             "register_data_source",
             "build_factor",

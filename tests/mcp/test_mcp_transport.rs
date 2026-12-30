@@ -24,22 +24,27 @@ async fn endpoint() -> Endpoint {
     host
 }
 
+const OBSERVE_TOOLS: &[&str] = &[
+    "list_market_data",
+    "list_factors",
+    "list_strategies",
+    "validate_factor",
+    "research_preparation",
+    "observe_novelty",
+    "research_receipt",
+    "research_run",
+    "research_member",
+    "read_preparation",
+    "backtest_receipt",
+    "backtest_run",
+    "statistics",
+];
+
 #[tokio::test]
 async fn negotiates_and_filters_the_actual_catalog() {
     let mut host = endpoint().await;
     let read = Agent::connect(host.address, OBSERVE).await;
-    let mut names = vec![
-        "validate_factor",
-        "research_preparation",
-        "observe_novelty",
-        "research_receipt",
-        "research_run",
-        "research_member",
-        "read_preparation",
-        "backtest_receipt",
-        "backtest_run",
-        "statistics",
-    ];
+    let mut names = OBSERVE_TOOLS.to_vec();
     let catalog = read.0.list_all_tools().await.unwrap();
     let keys = |tools: &[rmcp::model::Tool]| {
         let mut keys: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
@@ -55,6 +60,55 @@ async fn negotiates_and_filters_the_actual_catalog() {
         read.result("admit_research", &json!({}), true).await["code"],
         "DENIED"
     );
+    let cursor = format!("{}.{}", "a".repeat(64), "b".repeat(64));
+    let page = json!({"items":[],"next_cursor":null});
+    for (name, query) in [
+        (
+            "list_market_data",
+            json!({"purpose":"BACKTEST","limit":32,"cursor":null}),
+        ),
+        ("list_factors", json!({"limit":1,"cursor":null})),
+        ("list_strategies", json!({"limit":1,"cursor":cursor})),
+    ] {
+        let tool = catalog.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            tool.annotations.as_ref().unwrap().read_only_hint,
+            Some(true)
+        );
+        let required = tool.input_schema["required"].as_array().unwrap();
+        let fields = query.as_object().unwrap();
+        assert_eq!(required.len(), fields.len());
+        for key in fields.keys() {
+            assert!(required.iter().any(|v| v == key.as_str()), "{name}.{key}");
+        }
+        for (key, value) in [
+            ("owner", json!("writer")),
+            ("limit", json!(33)),
+            ("cursor", json!(cursor.to_uppercase())),
+            ("purpose", json!("LIVE")),
+        ] {
+            let mut invalid = query.clone();
+            invalid[key] = value;
+            assert_eq!(
+                read.result(name, &invalid, true).await,
+                json!({"code":"INVALID"}),
+                "{name}.{key}"
+            );
+        }
+        assert!(host.calls.is_empty());
+        let (answer, ()) = tokio::join!(read.result(name, &query, false), async {
+            let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.access.subject.id(), "reader");
+            assert!(!call.access.writable);
+            assert_eq!(call.op, name);
+            assert_eq!(call.body, query);
+            assert!(call.reply.send(payload(page.clone(), None)).is_ok());
+        });
+        assert_eq!(answer, page);
+    }
     read.close().await;
     let write = Agent::connect(host.address, OPERATE).await;
     names.extend([
@@ -200,7 +254,10 @@ async fn rejects_invalid_envelopes_before_dispatch() {
     );
     assert!(host.calls.try_recv().is_err());
     let client = Agent::connect(host.address, OBSERVE).await;
-    assert_eq!(client.0.list_all_tools().await.unwrap().len(), 10);
+    assert_eq!(
+        client.0.list_all_tools().await.unwrap().len(),
+        OBSERVE_TOOLS.len()
+    );
     client.close().await;
     host.close().await.unwrap();
 }
@@ -347,7 +404,10 @@ async fn default_http_port_accepts_only_the_bound_authority() {
             assert_eq!(reply.status().as_u16(), status, "{address} Host={host}");
             if status == 200 {
                 let v = parse_record(&reply.bytes().await.unwrap(), MAX_INPUT).unwrap();
-                assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 10);
+                assert_eq!(
+                    v["result"]["tools"].as_array().unwrap().len(),
+                    OBSERVE_TOOLS.len()
+                );
             }
         }
         assert!(received.try_recv().is_err());

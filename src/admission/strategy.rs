@@ -51,7 +51,7 @@ struct NativeCallback {
     installed: Value,
 }
 
-fn callback_factors(entry: &str) -> Result<&'static [&'static str]> {
+pub(super) fn callback_factors(entry: &str) -> Result<&'static [&'static str]> {
     match entry {
         MOVING_AVERAGE_ENTRY => Ok(MovingAverageStrategy::FACTORS),
         SPOT_MINUTE_ENTRY => Ok(minute_round_trip::SpotRoundTrip::FACTORS),
@@ -130,7 +130,7 @@ pub(super) fn describe_entry(entry: &str) -> Result<Value> {
     callback_descriptor(&native.installed, entry, &manifest)
 }
 
-fn factor_error(error: FactorConfirmationError) -> Error {
+pub(super) fn factor_error(error: FactorConfirmationError) -> Error {
     match error {
         FactorConfirmationError::Denied => Error::Denied,
         FactorConfirmationError::MissingEvidence => Error::MissingEvidence,
