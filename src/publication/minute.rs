@@ -134,7 +134,24 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if perpetual {
+    if input["factors"].as_object().is_some_and(|m| m.len() == 3) {
+        assert_eq!(days, 3);
+        assert_eq!(fills, 3);
+        assert!(rows[..4].iter().all(|r| r["factors"]["close"].is_null()));
+        assert!(rows[..19].iter().all(|r| r["factors"]["slow"].is_null()));
+        assert!(rows.iter().all(|r| r["factors"]["fast"].is_string()));
+        let orders = rows
+            .iter()
+            .filter(|r| !r["order_id"].is_null())
+            .collect::<Vec<_>>();
+        assert_eq!(orders.len(), 4);
+        assert_eq!(orders[0]["action"], "BUY");
+        assert_eq!(orders[1]["action"], "SELL");
+        assert_eq!(orders[2]["action"], "BUY");
+        assert_eq!(orders[3]["action"], "SELL");
+        assert_eq!(orders[3]["order_status"], "EXPIRED");
+        assert_eq!(orders[3]["trades"], json!([]));
+    } else if perpetual {
         // 12 月 5 日零点前后五分钟发单，分别在下一柱成交。
         for (index, action, price) in [(cut - 6, "BUY", "45200.00"), (cut + 4, "SELL", "45100.00")]
         {

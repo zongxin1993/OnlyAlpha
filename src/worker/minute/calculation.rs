@@ -227,7 +227,15 @@ pub(super) fn strategy(
     factors: &[FrozenFactor],
 ) -> Result<StrategyDefinition> {
     let mut params = std::collections::BTreeMap::new();
-    if model["entry_point"] != crate::admission::MOVING_AVERAGE_ENTRY {
+    if let Some(weights) = model.get("weights_q18") {
+        for factor in factors {
+            let name = factor.expression.name();
+            params.insert(
+                format!("weight_q18_{name}"),
+                StrategyParameter::Integer(number(weights, name)?),
+            );
+        }
+    } else if model["entry_point"] != crate::admission::MOVING_AVERAGE_ENTRY {
         for key in ["open_at_ns", "close_at_ns"] {
             params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
         }
@@ -397,7 +405,7 @@ impl<'a> Run<'a> {
         ))?;
         let venue_source = venue.source_binding().clone();
         let venue_pin = digest(&venue_source);
-        let terminal_at = end + if spot { 1 } else { 1_000 };
+        let terminal_at = model::terminal_at(spot, end);
         let rules = checked(OnlyStaticLimitRules::from_record(&m["limit_rules"]))?;
         let (configuration, binding, policy) = if spot {
             require(references == json!({}), "MINUTE_SPOT_REFERENCES")?;

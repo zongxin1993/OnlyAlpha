@@ -42,6 +42,9 @@ const OBSERVE_TOOLS: &[&str] = &[
     "research_correlations",
     "research_decay",
     "research_blend",
+    "observe_research_blend",
+    "inspect_research_blend",
+    "research_blend_history",
     "compare_research",
     "research_history",
     "read_preparation",
@@ -144,12 +147,18 @@ async fn negotiates_and_filters_the_actual_catalog() {
         reply_once(&mut host, "inspect_factor", false, &record, &reply)
     );
     assert_eq!(answer, reply);
-    for (_, name, query, reply) in strategy_examples().into_iter().chain(report_examples()) {
+    let [(_, save_op, save, revision), observe, inspect, history] = super::tests::blend_examples();
+    assert_eq!(read.result(save_op, &save, true).await["code"], "DENIED");
+    for (_, name, query, reply) in strategy_examples()
+        .into_iter()
+        .chain(report_examples())
+        .chain([observe, inspect, history])
+    {
         let tool = read_tool(name, &query);
         if matches!(name, "compare_strategy_research" | "backtest_research") {
             let research = &tool.input_schema["properties"]["research"];
             assert_eq!(research["minItems"], 1);
-            assert_eq!(research["maxItems"], 2);
+            assert_eq!(research["maxItems"], 8);
             assert_eq!(research["items"]["additionalProperties"], false);
             let required = research["items"]["required"].as_array().unwrap();
             assert_eq!(required.len(), 3);
@@ -264,6 +273,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
     read.close().await;
     let write = Agent::connect(host.address, OPERATE).await;
     names.extend([
+        "save_research_blend",
         "prepare_research",
         "issue_novelty",
         "admit_research",
@@ -319,6 +329,23 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 .contains("$ref")
         );
     }
+    let tool = catalog.iter().find(|t| t.name == save_op).unwrap();
+    assert_eq!(
+        tool.annotations.as_ref().unwrap().read_only_hint,
+        Some(false)
+    );
+    for bad in invalid_report_queries(&save) {
+        assert_eq!(
+            write.result(save_op, &bad, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        write.result(save_op, &save, false),
+        reply_once(&mut host, save_op, true, &save, &revision)
+    );
+    assert_eq!(answer, revision);
     for invalid in invalid_research(&wire) {
         assert_eq!(
             write.result("prepare_research", &invalid, true).await,

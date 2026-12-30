@@ -14,7 +14,7 @@
 
 有限作业按 [ADR 0158](adr/0158-worker-heartbeat-and-control-session.md) 在原控制会话中独立调度续租短事务。单写锁、角色恢复和提交确认均纳入同一操作时限。交接资格检查和正式发布共用一个收尾窗口，须实测与其他作业续租及控制请求并发时的预算。
 
-构建、读取、发布和 Node 控制分别使用 `onlyalpha_factor_builder`、`onlyalpha_job_reader`、`onlyalpha_job_publisher`、`onlyalpha_node_control`，均为 NOLOGIN、NOINHERIT、无管理权限的组。构建组追加程序和证书，并推进构建请求；读取组只读；发布组插入结果及更新原 Run／Attempt 的必要终态列，没有认领、心跳或任意 Source 历史写权限。Node 控制组的确切表与列由 [0081](../database/postgres/migrations/0081_node_control_permissions.sql) 定义，不直接获得构建／发布内容权限，不更新结果指纹。PUBLIC 无新表和封闭辅助函数权限。
+构建、读取、发布和 Node 控制分别使用 `onlyalpha_factor_builder`、`onlyalpha_job_reader`、`onlyalpha_job_publisher`、`onlyalpha_node_control`，均为 NOLOGIN、NOINHERIT、无管理权限的组。构建组追加程序和证书，并推进构建请求；读取组只读；发布组插入结果及更新原 Run／Attempt 的必要终态列，没有认领、心跳或任意 Source 历史写权限。Node 控制组的表与列权限从 [0081](../database/postgres/migrations/0081_node_control_permissions.sql) 起由迁移定义，按[当前权限清单](../src/storage/postgres/grants.sql)核验。[0105](../database/postgres/migrations/0105_research_blend_revision.sql) 只为组合修订表增加 Node 的 SELECT 和 INSERT。保存命令、回执和不可变修订同事务提交，每个主体的同名组合只有一个根，每个父版最多一个直接后继。Node 不直接获得构建／发布内容权限，不更新结果指纹。PUBLIC 无新表和封闭辅助函数权限。
 
 仓储要求真实认证的 `session_user` 是无管理权限 LOGIN，`current_user` 是获准的组；管理员连接 SET ROLE 不能伪装普通运行连接，RESET ROLE 也不得升为管理员。Node LOGIN 仅继承控制组，不能 SET 到该组；reader／publisher 成员关系为 INHERIT FALSE、SET TRUE、ADMIN FALSE，不获得 builder 成员关系。迁移管理员和独立 builder 账户继续分离。权限是受信 Backend 服务边界，不是允许客户端任意选择 owner 的租户 API；owner 不能取未鉴权请求字段。
 
@@ -46,7 +46,9 @@
 
 [0103](../database/postgres/migrations/0103_job_result_member_budget.sql) 将 128 MiB 限制留在单条 PostgreSQL 记录上。四个回测成员各自按原始 UTF-8 字节规划[分块](../src/storage/postgres/publication/blocks.rs)。至多 4 MiB 的成员由第 0 行直接保存。更大的成员逐块取不超过 4 MiB 的最长完整字符前缀，从 1 开始编号。第 0 行以 `OA1:` 开头，后面依次写入各块的 64 位十六进制 SHA-256。清单固定第 0 行摘要，经济证据和成员之间的引用继续固定整件原文摘要。研究原件沿用单行。
 
-所有目录、正文块、清单和终态只在同一获胜事务中落库。[永续分钟页目录](backtest_result.md#分钟回测结果与持有基准)只可引用同一获胜结果内的原件，核验时从冻结原件逐页重建对应的完整来源序列和应用顺序。四路行情解码与回放共用 1 GiB 逻辑预算，报告原文和其余成员仍按原有冷读规则预留。页目录不能独立发布，也不能替代完整摘要或原件复核。未发布的候选只留在内存。数据库核对同一成员的总块数、描述符、序号和各块摘要。读者在同一授权快照中逐块检查顺序、内容、边界和完整性，再核对整件及正式业务关系。缺块、错序或摘要不符均拒绝交付。写者按已预留的候选、目录及物理行缓冲逐块核对，不再套用独立查询的响应额度。独立读者按快照中的实测长度追加预留。冷读和响应同时受[宿主逻辑预算](job-execution-contract.md)约束，额度不足不能裁剪事实或交付部分结果。
+所有目录、正文块、清单和终态只在同一获胜事务中落库。[永续分钟页目录](backtest_result.md#分钟回测结果与持有基准)只可引用同一获胜结果内的原件，核验时从冻结原件逐页重建对应的完整来源序列和应用顺序。四路行情解码与回放共用 1 GiB 逻辑预算，报告原文及其余成员均按同一快照的物理长度计量，包含块目录。分钟复核结束后才会编码响应，两阶段共用按较大值预留的工作区。页目录不能独立发布，也不能替代完整摘要或原件复核。未发布的候选只留在内存。数据库核对同一成员的总块数、描述符、序号和各块摘要。读者在同一授权快照中逐块检查顺序、内容、边界和完整性，再核对整件及正式业务关系。缺块、错序或摘要不符均拒绝交付。写者按已预留的候选、目录及物理行缓冲逐块核对，不再套用独立查询的响应额度。独立读者按快照中的实测长度追加预留。冷读和响应同时受[宿主逻辑预算](job-execution-contract.md)约束，额度不足不能裁剪事实或交付部分结果。
+
+同一发布事务复用参数化写入语句。分块成员先写目录，再按序提交最多两块正文，核对每次写入恰好一行。两块均已确认才能继续，任何错误都终止整笔事务。若数据库支持内置 LZ4，分块发布仅在本事务内选用该 TOAST 压缩方式，表定义、分块原文、摘要和时限保持不变。写者和独立读者各在本次事务内复用读回语句，单次只读取一行。写者逐块比对完整原文、描述符和摘要，读者按原目录重建并复核。
 
 PublicationError 区分 Denied、MissingEvidence、Unavailable、Integrity、Mismatch、Conflict、OwnershipLost、OutcomeUnknown、BudgetExceeded。服务不可用、锁或语句超时、操作性数据库错误不能被解释成内容不匹配。
 

@@ -12,6 +12,8 @@
 
 ## 公开接口
 
+- [单点加权](src/time_series/descriptive.rs)的 `Descriptive::weighted_signal(&[("3", "0.6"), ("4", "-0.4")])` 返回规范十进制字符串 `"0.2"`。每项按信号、权重传入，调用方先核对同一时刻各成员均有效。它与分段组合共用权重校验及完整求和后一次半偶舍入至 18 位小数的算法。权重或信号格式越界时拒绝。
+
 - [单标的时序描述统计](src/time_series/descriptive.rs)由 `time_series::Descriptive::new([(开发计划, 观测), (样本外计划, 观测)])` 构造。传入已去预热的两个连续样本，两段除区间外须使用同一份规范计划。时间轴、数值格式、预算或计划绑定不符即拒绝。`distribution()` 输出分档收益和相邻柱稳定性，`correlations(&other)` 比较两份研究中相同样本角色的信号。返回 JSON 视图中的时间、数量和数值均为十进制字符串，缺值保留 null。调用方负责核对来源、权限、原始窗口和标的。 `mean_returns()` 按完整配对返回两段远期收益均值，无样本时为空。跨周期用 `same_signals()` 核对两段时间、信号及缺值。比较版本时用 `same_return_sample()` 核对各段实际入样时刻及标签，不用配对总数代替。
 - [固定权重组合](src/time_series/descriptive.rs)通过 `Descriptive::validate_weights(&["0.6", "-0.4"])` 检查 2 至 8 个非零十进制权重。每项最多 18 位小数，不能使用前导加号、多余的零或指数，绝对值之和必须严格等于 1。`Descriptive::blend(&[(&a, "0.6"), (&b, "-0.4")])` 返回组合 `combination` 与输入顺序的成员 `components`。每条序列各自列出开发段分档边界和两段分布、稳定性、完整配对数、远期收益均值及 Pearson、Spearman 点估计。权重、时间网格或预测跨度不符、同角色区间无交集、段内原始收益冲突时拒绝。
 - [单标的时序关联](src/time_series.rs)按 [ADR 0147 的独立统计契约](../../docs/research-time-series-statistics.md)计算。每个样本段调用一次 `time_series::evaluate(&Plan, &[Observation])`，返回一份含 Pearson 和 Spearman 的 `Report`。观测已排除预热行，时间戳严格递增且落在本段的 UTC 纳秒网格上。因子和标签可以缺失。十进制字符串最多 20 位整数和 18 位小数，`calculation_value` 将已求值的 Decimal 无损转为此格式，超精度拒绝。结果引用和授权由 Research 核对，统计库只验证指纹格式和本次实际输入。

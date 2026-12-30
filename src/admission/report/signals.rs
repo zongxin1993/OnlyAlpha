@@ -8,6 +8,7 @@ pub(super) enum Method<'a> {
     Decay,
     Compare,
     Blend(blend::Recipe<'a>),
+    Configuration(blend::Recipe<'a>),
 }
 
 pub(super) async fn recheck_study(
@@ -55,6 +56,7 @@ pub(super) async fn read(
         (Method::Correlations, _) => correlations(&studies),
         (Method::Decay, _) => outcomes::decay(&studies),
         (Method::Compare, [left, right]) => outcomes::compare(left, right),
+        (Method::Configuration(recipe), _) => recipe.configuration(&studies),
         (Method::Blend(recipe), _) => recipe.read(settings, subject, &studies).await,
         _ => Err(Error::Invalid),
     }

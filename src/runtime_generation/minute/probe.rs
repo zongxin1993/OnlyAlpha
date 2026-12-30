@@ -186,6 +186,7 @@ fn expected(profile: Profile, component: MarketProbe<'_>) -> Value {
     json!({
         "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1"},
         "profile":profile.name(),"market":profile.market(),"execution_config_version":if spot {4}else{3},
+        "strategy_entries":super::entries(profile.name()),
         "account_checkpoint_version":5,"bars":12,"trades":2,"fill_sequences":[2,12],
         "fees":if spot {"0.00000000"}else{"0.12211000"},
         "funding":if spot {"NOT_APPLICABLE"}else{FUNDING},
@@ -283,6 +284,11 @@ pub(in crate::runtime_generation) fn run(profile: Profile, image_sha: &str) -> R
 
 pub(super) fn evidence(rules: &MinuteRules, image_sha: &str) -> Result<Value> {
     let profile = rules.profile;
+    // 探针固定本映像实际注册的入口。每份作业仍要携原策略完成独立验证。
+    let registry = checked(crate::admission::registry_for_executable(image_sha))?;
+    for entry in super::entries(profile.name()) {
+        checked(registry.artifact_manifest(entry))?;
+    }
     let mut proof = expected(profile, MarketProbe::CURRENT);
     proof["content_sha256"] = json!(execute(profile, image_sha)?);
     proof["execution_market_sha256"] = json!(digest(&rules.market)?);
@@ -517,6 +523,8 @@ mod tests {
     // 独立按原始开盘、末分钟普通 MARK、逐槽定点半偶舍入和开仓费核算。
     fn check_holding(days: usize, summary: &Value) {
         let (net, equity) = match days {
+            // 12 月 3 日开盘 58900.20，末分钟 MARK 43072.40，扣开仓费及八个持仓槽的资金费。
+            3 => ("-0.02216988", "968.26332992"),
             5 => ("-0.06711290", "966.84450030"),
             10 => ("-0.17413377", "965.05023623"),
             15 => ("-0.23897351", "968.01691149"),
@@ -642,6 +650,87 @@ mod tests {
             .collect()
     }
 
+    fn weighted_usdm(buy: &str, sell: &str, check: impl FnOnce(&[&Value])) -> (Value, Value) {
+        use calculation::{official_history, slices};
+
+        // 原始成交柱、MARK、INDEX 和资金费按相同日界冻结。限价、零延迟和手续费率受控。
+        let frozen = slices::freeze(None, 3);
+        let mut request = usdm_header(4320, official_history::VERSION, buy, sell, &frozen.pin);
+        official_history::bind_weighted(&mut request);
+        let replay = frozen.replay(&request).unwrap();
+        official_history::check_weighted_window(&request, replay.as_ref());
+        let mut execution = request.clone();
+        execution["references"] = frozen.references().unwrap();
+        let mut timer = calculation::Timing::start();
+        timer.request_ready();
+        let result = slices::execute_timed(execution, replay, &mut timer).unwrap();
+        let replay = frozen.replay(&request).unwrap();
+        let mut projected = json!({"factors": request["factors"], "definition":request["definition"],
+            "minute":{"model":request["model"]}});
+        request["references"] = frozen.references().unwrap();
+        calculation::validate_verified(request, &result, replay, check).unwrap();
+        check_holding(3, &result["close_curve"]["benchmark"]);
+        projected["minute"]["references"] = frozen.references().unwrap();
+        (result, projected)
+    }
+
+    #[test]
+    fn official_three_day_weighted_usdm_expires_unfilled_buy() {
+        // 前 3669 根最低 41013，第 3670 根首次触及买价并在收盘发出平仓意图。
+        // 3671 最高 41304.80，下一根才成交。3674 信号转正，此后的最低价为 41420。
+        let (result, _) = weighted_usdm("41000", "41305", |events| {
+            calculation::official_history::check_weighted_orders(
+                events,
+                false,
+                &[
+                    (20, 3670, "BUY", "41000.00"),
+                    (3670, 3672, "SELL", "41305.00"),
+                ],
+                (3674, "BUY"),
+            );
+        });
+        let account = &result["economic_result"]["final_account"];
+        // 两次成交之间无资金费槽。毛收益 0.61，双边合计手续费 0.082305。
+        assert_eq!(account["fees"], "0.08230500");
+        assert_eq!(account["cash"], "1000.52769500");
+        assert_eq!(account["equity"], account["cash"]);
+        assert_eq!(
+            result["execution_facts"]["funding"]
+                .as_object()
+                .unwrap()
+                .len(),
+            9
+        );
+    }
+
+    #[test]
+    fn official_three_day_weighted_usdm() {
+        let (result, projected) = weighted_usdm("59900", "59600", |events| {
+            calculation::official_history::check_weighted_events(events, false);
+        });
+        // 1000 + (59600 - 59900) × 0.002，三笔手续费与八个持仓槽资金费。
+        // 第二次开仓到期未平，末分钟按 MARK 43072.40 计浮亏。
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["fees"], "0.17940000");
+        assert_eq!(account["cash"], "999.19843012");
+        assert_eq!(account["equity"], "965.54323012");
+        let flows = result["execution_facts"]["funding"].as_object().unwrap();
+        assert_eq!(flows.len(), 9);
+        for slot in result["close_curve"]["benchmark"]["funding"]["slots"]
+            .as_array()
+            .unwrap()
+        {
+            let flow = &flows[slot["source_fact"].as_str().unwrap()];
+            assert_eq!(flow["cashflow"]["amount"], slot["amount"]);
+        }
+        let (rows, _, stats) = crate::publication::check_signal_page(&result, &projected, true, 3);
+        assert_eq!(stats["trade_count"], "3");
+        assert_eq!(
+            rows[19]["factors"],
+            json!({"close":"59060.96","fast":"59096","slow":"59040.93"})
+        );
+    }
+
     fn check_usdm_history(root: Option<&std::path::Path>, days: usize) {
         use calculation::official_history;
         use std::io::Write;
@@ -669,6 +758,7 @@ mod tests {
         let start = request["start_ns"].as_i64().unwrap();
         let refs_digest = matches!(days, 5 | 30)
             .then(|| original_reference_digest(&request["references"], count));
+        let factors = request["factors"].clone();
         calculation::validate_verified(request, &result, replay, |_| ()).unwrap();
         timer.report_history(output_end, count, 2);
         writeln!(
@@ -755,7 +845,8 @@ mod tests {
         assert_eq!(account["cash"], "999.70851423");
         assert_eq!(account["equity"], account["cash"]);
         if matches!(days, 3 | 5) {
-            let input = json!({"minute":{"references":frozen.references().unwrap()}});
+            let input =
+                json!({"minute":{"references":frozen.references().unwrap()},"factors":factors});
             crate::publication::check_minute_report(&result, &input, true, days, "0.002");
         }
     }
@@ -853,6 +944,34 @@ mod tests {
         result["execution_facts"]["funding"][format!("{RATE_ID}-12")]["cashflow"]["amount"] =
             json!("0.00000000");
         assert!(calculation::validate_result(&request, &result).is_err());
+    }
+
+    #[test]
+    fn minute_installation_rejects_missing_or_cross_market_entries() {
+        for profile in [Profile::Spot, Profile::Usdm] {
+            let mut proof = expected(profile, MarketProbe::CURRENT);
+            for key in [
+                "content_sha256",
+                "execution_market_sha256",
+                "model_sha256",
+                "rule_binding_sha256",
+            ] {
+                proof[key] = json!(hash(key.as_bytes()));
+            }
+            verify(profile, &proof).unwrap();
+            let mut missing = proof.clone();
+            missing.as_object_mut().unwrap().remove("strategy_entries");
+            assert!(verify(profile, &missing).is_err());
+            proof["strategy_entries"].as_array_mut().unwrap().pop();
+            assert!(verify(profile, &proof).is_err());
+            let other = if profile == Profile::Spot {
+                Profile::Usdm
+            } else {
+                Profile::Spot
+            };
+            proof["strategy_entries"] = json!(super::super::entries(other.name()));
+            assert!(verify(profile, &proof).is_err());
+        }
     }
 
     #[test]

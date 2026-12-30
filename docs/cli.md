@@ -77,8 +77,9 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 ]}
 ```
 
-2. 按样本段对照 `combination` 和每项的 `analysis`。保留原请求的 `components`，加上返回的 `configuration_fingerprint` 和本人策略的 `strategy_id`、`strategy_revision_fingerprint`，传给 `POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend`。
-3. 查看[差异与逐项核对结果](architecture/product-transport-contracts.md#组合查询与衔接)。匹配后将 `handoff` 中的两个策略字段用于手工回测准备，另选有权限的行情、资金和执行模型，按原流程确认。回测发布后使用 `handoff.research` 作为 `backtest_research` 的 `research`，核对实际行情、信号和成交。
+2. 按样本段对照 `combination` 和每项的 `analysis`。使用通用权重策略时，调用 [save_research_blend](architecture/product-transport-contracts.md#保存与查询组合版本) 保存原请求成员和返回的配置指纹。首版另给唯一命令 UUID、组合 ID 和空父指纹。回执未知时用原 UUID 调 `observe_research_blend`。改权重先重新分析，再用新命令引用当前父版。按组合 ID 查历史并选定修订，交由本地操作员[绑定并发布策略](manual-backtest-strategy-validation.md#分钟权重组合)。
+3. 保留原请求的 `components`，加上返回的 `configuration_fingerprint` 和本人策略的 `strategy_id`、`strategy_revision_fingerprint`，传给 `POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend`。
+4. 查看[差异与逐项核对结果](architecture/product-transport-contracts.md#组合查询与衔接)。匹配后将 `handoff` 中的两个策略字段用于手工回测准备，另选有权限的行情、资金和执行模型，按原流程确认。回测发布后使用 `handoff.research` 作为 `backtest_research` 的 `research`，核对实际行情、信号和成交。
 
 ### 从研究核对策略
 
@@ -110,8 +111,8 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 
 | 权限 | 研究工具 | Binance 现货与线性永续回测工具 |
 | --- | --- | --- |
-| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member`、`research_analysis`、`research_correlations`、`research_blend`、`research_decay`、`research_history`、`compare_research` | `inspect_strategy`、`compare_strategy_research`、`compare_strategy_blend`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_history`、`backtest_details`、`backtest_trades`、`backtest_positions`、`backtest_daily`、`backtest_research`、`backtest_analysis`、`backtest_curve`、`compare_backtests`、`backtest_comparison` |
-| `operate` 另有 | `prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
+| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member`、`research_analysis`、`research_correlations`、`research_blend`、`observe_research_blend`、`inspect_research_blend`、`research_blend_history`、`research_decay`、`research_history`、`compare_research` | `inspect_strategy`、`compare_strategy_research`、`compare_strategy_blend`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_history`、`backtest_details`、`backtest_trades`、`backtest_positions`、`backtest_daily`、`backtest_research`、`backtest_analysis`、`backtest_curve`、`compare_backtests`、`backtest_comparison` |
+| `operate` 另有 | `save_research_blend`、`prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
 
 工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。携带旧会话 ID 的请求在分派前返回 404。宿主重启后按新就绪地址重建客户端，重新握手并逐请求鉴权。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。
 

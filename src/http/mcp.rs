@@ -189,6 +189,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             research_blend::CONTRACT,
             "对照本人 2 至 8 份固定研究发布及其加权组合。各成员的别名和 Run 分别唯一，权重用非零十进制文本，绝对值之和为 1。返回分段分析和配置指纹。",
         ),
+        (save_research_blend::CONTRACT,"按组合父修订和原配置指纹保存本人组合的不可变版本。回执未知时凭原命令查回。"),
+        (observe_research_blend::CONTRACT,"凭原保存命令 ID 核对组合修订，不重新保存。"),
+        (inspect_research_blend::CONTRACT,"查看本人组合的指定修订及权重和成员发布。"),
+        (research_blend_history::CONTRACT,"按组合 ID 倒序查看本人组合的修订历史。首次 cursor 传 null。"),
         (
             compare_research::CONTRACT,
             "对照本人两份固定研究发布的版本、有效参数、计算图及分段结果。不可比时保留差异原因。",

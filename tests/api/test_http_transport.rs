@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 42);
+    assert_eq!(paths.len(), 46);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -182,6 +182,30 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "ResearchBlend",
         ),
         (
+            "/v1/research/blends/save",
+            "save_research_blend",
+            "SaveResearchBlend",
+            "ResearchBlendRevision",
+        ),
+        (
+            "/v1/research/blends/observe",
+            "observe_research_blend",
+            "ObserveResearchBlend",
+            "ResearchBlendRevision",
+        ),
+        (
+            "/v1/research/blends/inspect",
+            "inspect_research_blend",
+            "InspectResearchBlend",
+            "ResearchBlendRevision",
+        ),
+        (
+            "/v1/research/blends/history",
+            "research_blend_history",
+            "ResearchBlendHistoryQuery",
+            "ResearchBlendHistory",
+        ),
+        (
             "/v1/research/compare",
             "compare_research",
             "CompareResearch",
@@ -272,7 +296,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert_eq!(schema["additionalProperties"], false, "{name}");
         assert_eq!(
             schema["properties"].as_object().unwrap().len(),
-            expected.len(),
+            expected.len() + usize::from(name == "StrategyInspection"),
             "{name}"
         );
         assert_eq!(required.len(), expected.len(), "{name}");
@@ -354,6 +378,53 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     fields("StudyPublication", &["run_id", "publication_fingerprint"]);
     fields("ResearchCorrelationsQuery", &["runs"]);
     fields("ResearchDecayQuery", &["runs"]);
+    assert_eq!(
+        schemas["StrategyInspection"]["properties"]["blend"]["$ref"],
+        "#/components/schemas/StrategyBlendBinding"
+    );
+    fields(
+        "StrategyBlendBinding",
+        &[
+            "blend_id",
+            "blend_revision_fingerprint",
+            "configuration_fingerprint",
+            "weights",
+        ],
+    );
+    fields(
+        "SaveResearchBlend",
+        &[
+            "command_id",
+            "blend_id",
+            "expected_revision_fingerprint",
+            "components",
+            "configuration_fingerprint",
+        ],
+    );
+    fields("ObserveResearchBlend", &["command_id"]);
+    fields(
+        "InspectResearchBlend",
+        &["blend_id", "revision_fingerprint"],
+    );
+    fields(
+        "ResearchBlendHistoryQuery",
+        &["blend_id", "limit", "cursor"],
+    );
+    fields("ResearchBlendHistory", &["items", "next_cursor"]);
+    fields(
+        "ResearchBlendRevision",
+        &[
+            "command_id",
+            "blend_id",
+            "revision_fingerprint",
+            "parent_revision_fingerprint",
+            "configuration_fingerprint",
+            "components",
+            "market",
+            "instrument_id",
+        ],
+    );
+    fields("SavedBlendComponent", &["alias", "weight", "publication"]);
     fields("ResearchBlendQuery", &["components"]);
     fields(
         "CompareStrategyBlend",
@@ -595,7 +666,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     }
     let research = &schemas["CompareStrategyResearch"]["properties"]["research"];
     assert_eq!(research["minItems"], 1);
-    assert_eq!(research["maxItems"], 2);
+    assert_eq!(research["maxItems"], 8);
     fields(
         "Research",
         &[
@@ -1055,7 +1126,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     }
     let research = &schemas["BacktestResearchQuery"]["properties"]["research"];
     assert_eq!(research["minItems"], 1);
-    assert_eq!(research["maxItems"], 2);
+    assert_eq!(research["maxItems"], 8);
     assert_eq!(
         schemas["BacktestFactorPoint"]["properties"]["same_value"]["type"],
         json!(["boolean", "null"])
@@ -1132,6 +1203,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("ResearchDecayQuery", "runs"),
         ("ResearchDecay", "horizons"),
         ("ResearchBlendQuery", "components"),
+        ("SaveResearchBlend", "components"),
+        ("ResearchBlendRevision", "components"),
         ("CompareStrategyBlend", "components"),
         ("ResearchBlend", "components"),
         ("BacktestComparisonQuery", "runs"),

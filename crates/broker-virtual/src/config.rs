@@ -233,7 +233,7 @@ impl Config {
             record["matching"] = json!({"type": matching_type});
         }
         let expire_at_ns = if let Some(end) = matching.get("expire_at_ns") {
-            if !cash_spot
+            if !(cash_spot || linear_perpetual)
                 || fill["mode"] != "WHOLE"
                 || submit_ns != 0
                 || fill_ns != 0

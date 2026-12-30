@@ -23,7 +23,9 @@ impl VerifiedFactor {
         let plan = &self.plan;
         let expr = plan.expression();
         // 分钟入口的原始输入在核对发布时已经校验，不得伪造额外的算子节点。
-        let nodes = if entry == MOVING_AVERAGE_ENTRY {
+        let nodes = if is_blend(entry) {
+            weighted::nodes(expr)?
+        } else if entry == MOVING_AVERAGE_ENTRY {
             let [
                 Instruction::Input(field),
                 Instruction::Op { kernel, inputs, .. },
@@ -53,7 +55,7 @@ impl VerifiedFactor {
         }
         let parameters = decode(&plan.parameters.payload)?;
         let certificate = decode(&plan.certificate.payload)?;
-        Ok(json!({
+        let mut evidence = json!({
             "publication":publication,"revision":ready.revision_fingerprint(),
             "source_sha256":ready.source_sha256(),"program_fingerprint":ready.program_fingerprint(),
             "parameters":parameters,"parameters_fingerprint":ready.parameters_fingerprint(),
@@ -66,7 +68,11 @@ impl VerifiedFactor {
             "case_suite_fingerprint":certificate["case_suite_fingerprint"],
             "bound_program":certificate["bound_program"],
             "nodes":nodes,
-        }))
+        });
+        if is_blend(entry) {
+            evidence["minimum_observations"] = json!(expr.minimum_observations());
+        }
+        Ok(evidence)
     }
 }
 
@@ -108,7 +114,7 @@ async fn assemble(
         original_revision(tx, subject, strategy_id(&origin["strategy_id"])?, revision).await?;
     let callback = &record["callback"];
     let entry = text(&callback["entry_point"])?;
-    let aliases = callback_factors(entry)?;
+    let aliases = bound_aliases(entry, &callback["factor_publications"])?;
     let definition =
         StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Corrupt)?;
     let (artifact, descriptor, loaded) = match history {
@@ -130,7 +136,7 @@ async fn assemble(
             definition
                 .verify_declaration(
                     onlyalpha_strategy::callback::StrategySchedule::InstrumentBarClose,
-                    aliases.to_vec(),
+                    aliases,
                 )
                 .map_err(|_| Error::Conflict)?;
             let descriptor = callback_descriptor(installed, entry, &artifact)?;
@@ -146,7 +152,8 @@ async fn assemble(
             (artifact, descriptor, Some(native.registry))
         }
     };
-    let verified = verify_published_factors(tx, subject, callback, &descriptor, loaded).await?;
+    let (verified, blend) =
+        verify_published_factors(tx, subject, callback, &descriptor, loaded).await?;
     let mut factors = json!({});
     let mut proofs = json!({});
     for (alias, factor) in &verified {
@@ -165,12 +172,15 @@ async fn assemble(
         params: definition.params().clone(),
         input: definition.input().clone(),
     };
-    let evidence = json!({
+    let mut evidence = json!({
         "schema_version":1,"contract":"ONLYALPHA_MANUAL_CALLBACK_BUILD_V1",
         "author_revision":revision,"source_sha256":source_sha256,"native":descriptor,
         "artifact_manifest":std::str::from_utf8(&artifact).map_err(|_|Error::Corrupt)?,
         "strategy_fingerprint":definition.fingerprint(),"factors":proofs,
     });
+    if let Some(config) = blend {
+        evidence["blend"] = config;
+    }
     let build = BuildEvidence {
         fingerprint: canonical(&evidence)?.1,
         author_revision: revision.into(),

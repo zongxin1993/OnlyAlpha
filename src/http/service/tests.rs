@@ -126,20 +126,15 @@ pub(super) fn invalid_strategy_queries(wire: &Value) -> Vec<Value> {
 
 fn invalid_research_references(wire: &Value, invalid: &mut Vec<Value>) {
     if let Some(pins) = wire.get("research") {
-        let third = json!({"alias":"close","run_id":"34686ecf-57df-4735-9c63-78c061831fc5",
-            "publication_fingerprint":"f".repeat(64)});
-        for entries in [
-            json!([]),
-            json!([pins[0]]),
-            json!([pins[0], pins[1], third]),
-        ] {
+        let too_many=(0..9).map(|i|json!({"alias":format!("f{i}"),"run_id":format!("1c1dd957-907f-4a3d-b0f3-8798c2d9a1e{i}"),"publication_fingerprint":"f".repeat(64)})).collect::<Vec<_>>();
+        for entries in [json!([]), json!([pins[0]]), json!(too_many)] {
             let mut body = wire.clone();
             body["research"] = entries;
             invalid.push(body);
         }
         for (key, value) in [
             ("alias", pins[0]["alias"].clone()),
-            ("alias", json!("unknown")),
+            ("alias", json!("bad.alias")),
             ("run_id", json!("invalid")),
             ("publication_fingerprint", json!("D".repeat(64))),
             ("owner", json!("writer")),
@@ -530,6 +525,49 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     ]
 }
 
+pub(super) fn blend_examples() -> [(&'static str, &'static str, Value, Value); 4] {
+    let (_, _, query, mut report) = study_examples()
+        .into_iter()
+        .find(|(_, op, _, _)| *op == "research_blend")
+        .unwrap();
+    for entry in report["components"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("analysis");
+    }
+    let id = "private.blend.test";
+    let cmd = "34686ecf-57df-4735-9c63-78c061831fc5";
+    let save = json!({"command_id":cmd,"blend_id":id,"expected_revision_fingerprint":null,
+        "configuration_fingerprint":report["configuration_fingerprint"],"components":query["components"]});
+    let revision = json!({"command_id":cmd,"blend_id":id,"revision_fingerprint":"d".repeat(64),
+        "parent_revision_fingerprint":null,"configuration_fingerprint":report["configuration_fingerprint"],
+        "market":"SPOT","instrument_id":report["components"][0]["publication"]["instrument_id"],"components":report["components"]});
+    [
+        (
+            "research/blends/save",
+            "save_research_blend",
+            save,
+            revision.clone(),
+        ),
+        (
+            "research/blends/observe",
+            "observe_research_blend",
+            json!({"command_id":cmd}),
+            revision.clone(),
+        ),
+        (
+            "research/blends/inspect",
+            "inspect_research_blend",
+            json!({"blend_id":id,"revision_fingerprint":revision["revision_fingerprint"]}),
+            revision.clone(),
+        ),
+        (
+            "research/blends/history",
+            "research_blend_history",
+            json!({"blend_id":id,"limit":8,"cursor":null}),
+            json!({"items":[revision],"next_cursor":null}),
+        ),
+    ]
+}
+
 pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
     let mut invalid = Vec::new();
     for key in wire.as_object().unwrap().keys() {
@@ -759,6 +797,30 @@ pub(super) async fn reply_once(
 }
 
 fn check_report_responses() {
+    let [
+        (_, _, save, revision),
+        (_, _, observe, _),
+        (_, _, inspect, _),
+        (_, _, version_query, page),
+    ] = blend_examples();
+    assert!(routes::input::<SaveResearchBlend>(&save).is_ok());
+    assert!(routes::input::<ObserveResearchBlend>(&observe).is_ok());
+    assert!(routes::input::<InspectResearchBlend>(&inspect).is_ok());
+    assert!(routes::input::<ResearchBlendHistoryQuery>(&version_query).is_ok());
+    assert!(decode::<ResearchBlendRevision>(&revision).is_ok());
+    assert!(decode::<ResearchBlendHistory>(&page).is_ok());
+    let mut invalid = revision;
+    invalid["components"][0]["source"] = json!("private");
+    assert!(decode::<ResearchBlendRevision>(&invalid).is_err());
+    let refs = blend_members(8, "0.125")
+        .into_iter()
+        .map(|mut item| {
+            item.as_object_mut().unwrap().remove("weight");
+            item
+        })
+        .collect::<Vec<_>>();
+    let group = json!({"strategy_id":"private.strategy.mean","strategy_revision_fingerprint":"b".repeat(64),"research":refs});
+    assert!(routes::input::<CompareStrategyResearch>(&group).is_ok());
     use crate::http::decode;
     let [
         (_, _, _, mut detail),
@@ -1334,7 +1396,15 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
             reject(send(path, READ, &invalid), 400, "INVALID").await;
         }
     }
-    let reports = report_examples();
+    let [(path, op, save, reply), observe, inspect, history] = blend_examples();
+    reject(send(path, READ, &save), 403, "DENIED").await;
+    for bad in invalid_report_queries(&save) {
+        reject(send(path, WRITE, &bad), 400, "INVALID").await;
+    }
+    let reports = report_examples()
+        .into_iter()
+        .chain([observe, inspect, history])
+        .collect::<Vec<_>>();
     for (path, _, wire, _) in &reports {
         for invalid in invalid_report_queries(wire) {
             reject(send(path, READ, &invalid), 400, "INVALID").await;
@@ -1359,6 +1429,7 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
     .await;
     assert!(host.calls.is_empty());
     for (path, op, token, (wire, record, reply)) in [
+        (path, op, WRITE, (save.clone(), save, reply)),
         ("factors/inspect", "inspect_factor", READ, inspection),
         ("research/preparations", "prepare_research", WRITE, research),
     ]

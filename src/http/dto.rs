@@ -107,7 +107,17 @@ record!(StrategyFactorBinding {
     expression_sha256: String,
     warmup_rows: u32,
 });
+record!(StrategyBlendBinding {
+    blend_id:String,
+    blend_revision_fingerprint:String,
+    configuration_fingerprint:String,
+    weights:BTreeMap<String,String>,
+});
 record!(StrategyInspection {
+    /// 仅组合策略返回冻结的配置修订和按别名排列的精确权重。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    blend:Option<StrategyBlendBinding>,
     strategy_id: String,
     strategy_revision_fingerprint: String,
     parent_revision_fingerprint: Option<String>,
@@ -124,7 +134,7 @@ record!(CompareStrategyResearch {
     strategy_id: String,
     strategy_revision_fingerprint: String,
     /// 每个绑定别名恰好提供一次，顺序不限。
-    #[schema(min_items = 1, max_items = 2)]
+    #[schema(min_items = 1, max_items = 8)]
     research: Vec<ResearchPublication>,
 });
 record!(StrategyFactorComparison {
@@ -329,6 +339,44 @@ record!(ResearchBlendQuery {
     #[schema(min_items = 2, max_items = 8)]
     components: Vec<BlendComponent>,
 });
+record!(SaveResearchBlend {
+    command_id:String,
+    blend_id:String,
+    /// 首次保存传 null，后续指定当前头版指纹。
+    expected_revision_fingerprint:Option<String>,
+    configuration_fingerprint:String,
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponent>,
+});
+record!(ObserveResearchBlend { command_id: String });
+record!(InspectResearchBlend {
+    blend_id: String,
+    revision_fingerprint: String
+});
+record!(ResearchBlendHistoryQuery {
+    blend_id:String,
+    #[schema(minimum = 1, maximum = 32)]
+    limit:u32,
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor:Option<String>,
+});
+record!(SavedBlendComponent {
+    alias: String,
+    weight: String,
+    publication: StudyInfo
+});
+record!(ResearchBlendRevision {
+    command_id:String,
+    blend_id:String,
+    revision_fingerprint:String,
+    parent_revision_fingerprint:Option<String>,
+    configuration_fingerprint:String,
+    market:String,
+    instrument_id:String,
+    #[schema(min_items = 2, max_items = 8)]
+    components:Vec<SavedBlendComponent>,
+});
+record!(ResearchBlendHistory {items:Vec<ResearchBlendRevision>, next_cursor:Option<String>});
 record!(BlendSeries {
     #[schema(max_items = 4)]
     boundaries: Vec<String>,
@@ -838,7 +886,7 @@ record!(BacktestResearchQuery {
     run_id: String,
     publication_fingerprint: String,
     /// 每个策略因子别名恰好对应一个固定研究发布。
-    #[schema(min_items = 1, max_items = 2)]
+    #[schema(min_items = 1, max_items = 8)]
     research: Vec<ResearchPublication>,
     #[schema(minimum = 1, maximum = 128)]
     limit: u32,
@@ -927,10 +975,13 @@ pub(super) trait Input: serde::de::DeserializeOwned + Serialize {
 }
 macro_rules! report_input {
     ($query:ident, $op:literal) => {
+        report_input!($query, $op, validate_report_query);
+    };
+    ($query:ident, $op:literal, $validate:ident) => {
         impl Input for $query {
             fn record(self) -> Result<Value, Fault> {
                 let body = json!(self);
-                crate::admission::validate_report_query($op, &body).map_err(|_| Fault::INVALID)?;
+                crate::admission::$validate($op, &body).map_err(|_| Fault::INVALID)?;
                 Ok(body)
             }
         }
@@ -940,6 +991,26 @@ report_input!(StudyPublication, "research_analysis");
 report_input!(ResearchCorrelationsQuery, "research_correlations");
 report_input!(ResearchDecayQuery, "research_decay");
 report_input!(ResearchBlendQuery, "research_blend");
+report_input!(
+    SaveResearchBlend,
+    "save_research_blend",
+    validate_blend_query
+);
+report_input!(
+    ObserveResearchBlend,
+    "observe_research_blend",
+    validate_blend_query
+);
+report_input!(
+    InspectResearchBlend,
+    "inspect_research_blend",
+    validate_blend_query
+);
+report_input!(
+    ResearchBlendHistoryQuery,
+    "research_blend_history",
+    validate_blend_query
+);
 report_input!(CompareStrategyBlend, "compare_strategy_blend");
 report_input!(CompareResearch, "compare_research");
 report_input!(ResearchHistoryQuery, "research_history");

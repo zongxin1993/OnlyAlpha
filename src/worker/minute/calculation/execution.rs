@@ -18,7 +18,8 @@ use onlyalpha_runtime::{
     trading::backtest::{PerpetualBacktestRequest, SpotLimitBacktestRequest},
 };
 use onlyalpha_strategy::callback::{
-    InstrumentDecision, NativeInstrumentStrategy, OpenOrder, OpenOrderStatus, StrategyFactors,
+    InstrumentDecision, NativeInstrumentStrategy, OpenOrder, OpenOrderStatus, StrategyFactor,
+    StrategyFactors, canonical_decimal,
 };
 use std::sync::Mutex;
 
@@ -84,8 +85,14 @@ fn observation(
     intent: Option<&OrderIntent>,
 ) -> Result<Value> {
     let mut observed = json!({});
-    for (name, _) in factors.iter() {
-        observed[name] = json!(checked(factors.get(name))?.map(ToString::to_string));
+    // 与 Runtime 列和复核口径一致。小币种或均值偏离量可能小于 1e-6，不能写成科学记数。
+    for (name, factor) in factors.iter() {
+        observed[name] = match factor {
+            StrategyFactor::Value(value) => {
+                Value::String(canonical_decimal(value).ok_or("MINUTE_FACTOR_DECIMAL")?)
+            }
+            StrategyFactor::Missing(_) => Value::Null,
+        };
     }
     let positions=account.positions().iter().map(|p|json!({"instrument":p.instrument().to_string(),"side":p.side().as_str(),
         "quantity":p.quantity().to_string(),"average_cost":p.average_cost().map(ToString::to_string)})).collect::<Vec<_>>();
@@ -97,12 +104,51 @@ fn observation(
         "decision":{"reason":decision.reason(),"target_quantity":decision.quantity().map(ToString::to_string)},
         "intent":intent.map(intent_record),"open_orders":orders,"account":{"cash_available":account.cash_available().to_string(),
         "total_equity":account.total_equity().to_string(),"positions":positions}});
-    if observed.get("close").is_some() {
+    if observed
+        .as_object()
+        .is_some_and(|f| f.len() == 1 && f.contains_key("close"))
+    {
         row["close"] = observed["close"].take();
     } else {
         row["factors"] = observed;
     }
     Ok(row)
+}
+
+#[test]
+fn weighted_observation_keeps_small_decimals_distinct_from_warmup() {
+    use onlyalpha_strategy::callback::MissingFactor;
+    let factors = StrategyFactors::new(
+        [
+            (
+                "close".into(),
+                StrategyFactor::Value("-0.000000000001".parse().unwrap()),
+            ),
+            (
+                "fast".into(),
+                StrategyFactor::Value("1.2300".parse().unwrap()),
+            ),
+            (
+                "slow".into(),
+                StrategyFactor::Missing(MissingFactor::Warmup),
+            ),
+        ]
+        .into(),
+    );
+    let account = ReadonlyAccountState::new(
+        OnlyTimestamp::from_unix_nanos(1.into()),
+        "1".parse().unwrap(),
+        "1".parse().unwrap(),
+        vec![],
+    )
+    .unwrap();
+    let decision = InstrumentDecision::hold("blend-hold").unwrap();
+    let row = observation(&factors, &account, &[], &decision, None).unwrap();
+    assert_eq!(
+        row["factors"],
+        json!({"close":"-0.000000000001","fast":"1.23","slow":null})
+    );
+    assert!(row.get("close").is_none());
 }
 
 pub(super) fn run(
@@ -117,20 +163,24 @@ pub(super) fn run(
     } else {
         None
     };
-    type Outcome = (OnlyTimestamp, Value, Option<Value>);
+    type Outcome = (OnlyTimestamp, Value, Option<Value>, Option<String>);
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
+    let blend = run.model.get("weights_q18").is_some();
     let mut outcomes = Vec::new();
     let mut decisions = super::super::pages::Builder::default();
     let mut probe_rows = Vec::new();
     let mut cursor = 0;
     let mut append = |batch: Vec<Value>, outcomes: &mut Vec<Outcome>| -> Result<()> {
         require(batch.len() == outcomes.len(), "MINUTE_CALLBACK_COUNT")?;
-        for (mut row, (at, values, intent)) in batch.into_iter().zip(outcomes.drain(..)) {
+        for (mut row, (at, values, intent, close)) in batch.into_iter().zip(outcomes.drain(..)) {
             require(
                 row["timestamp_ns"] == checked(i64::try_from(at.unix_nanos()))?,
                 "MINUTE_CALLBACK_TIME",
             )?;
-            // 永续身份由同一回放任务随观察结果交付，按可见时间核对位置，不重开原页。
+            // 原始收盘价与因子别名分开保留，组合里的 close 不一定是交易柱收盘价。
+            if let Some(price) = close {
+                row["close"] = json!(price);
+            }
             let input = spot_records.and_then(|rows| rows.get(cursor));
             require(
                 row["input_identity"].is_string()
@@ -140,13 +190,14 @@ pub(super) fn run(
                     },
                 "MINUTE_CALLBACK_INPUT",
             )?;
-            if mean {
+            if mean || blend {
                 require(row["factors"] == values, "MINUTE_CALLBACK_FACTOR")?;
-                let input = input.ok_or("MINUTE_CALLBACK_INPUT")?;
-                row["close"] = json!(
-                    onlyalpha_strategy::callback::canonical_decimal(input.bar().close().value())
-                        .ok_or("MINUTE_CLOSE")?
-                );
+                if let Some(input) = input {
+                    row["close"] = json!(
+                        canonical_decimal(input.bar().close().value()).ok_or("MINUTE_CLOSE")?
+                    );
+                }
+                require(row["close"].is_string(), "MINUTE_CLOSE")?;
             } else {
                 require(
                     row["close"] == values["close"] && row["close"].is_string(),
@@ -193,6 +244,20 @@ pub(super) fn run(
             {
                 return Err(Error("MINUTE_DECISION_BLOCK".into()));
             }
+            let close = if blend && run.policy.is_none() {
+                let [leg] = market.cohort() else {
+                    return Err(Error("MINUTE_INSTRUMENT_COUNT".into()));
+                };
+                Some(
+                    leg.get("close")
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| Error("MINUTE_CLOSE".into()))?
+                        .normalized()
+                        .to_plain_string(),
+                )
+            } else {
+                None
+            };
             outcomes.push((
                 bar.timestamp().clone(),
                 // Runtime 将算子列无损转换为策略的规范十进制，去掉 Q12 的尾零。
@@ -200,6 +265,7 @@ pub(super) fn run(
                 bar.intents()
                     .first()
                     .map(|item| intent_record(item.intent())),
+                close,
             ));
         }
         Ok(())

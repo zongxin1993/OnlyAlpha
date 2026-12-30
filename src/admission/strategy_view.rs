@@ -28,7 +28,7 @@ pub(super) struct Reference<'a> {
 pub(super) fn references(input: &Value) -> Result<BTreeMap<&str, Reference<'_>>> {
     let rows = input["research"]
         .as_array()
-        .filter(|r| (1..=2).contains(&r.len()))
+        .filter(|r| (1..=8).contains(&r.len()))
         .ok_or(Error::Invalid)?;
     let mut refs = BTreeMap::new();
     for row in rows {
@@ -38,22 +38,14 @@ pub(super) fn references(input: &Value) -> Result<BTreeMap<&str, Reference<'_>>>
             run: CommandId::parse(text(&row["run_id"])?)?,
             publication: pin(&row["publication_fingerprint"])?,
         };
-        if refs.insert(alias, reference).is_some() {
+        if !onlyalpha_strategy::weighted::valid_alias(alias)
+            || refs.insert(alias, reference).is_some()
+        {
             return Err(Error::Invalid);
         }
     }
-    // 现有入口只声明单个 close 或一对 fast、slow。输入顺序不决定别名归属。
-    if ![
-        MOVING_AVERAGE_ENTRY,
-        strategy::SPOT_MINUTE_ENTRY,
-        strategy::USDM_MINUTE_ENTRY,
-    ]
-    .iter()
-    .any(|entry| {
-        strategy::callback_factors(entry).is_ok_and(|keys| {
-            keys.len() == refs.len() && keys.iter().all(|key| refs.contains_key(key))
-        })
-    }) {
+    // 单项只适用于定时策略。多项必须在读取固定策略后再逐一核对真实别名。
+    if refs.len() == 1 && !refs.contains_key("close") {
         return Err(Error::Invalid);
     }
     Ok(refs)
@@ -98,6 +90,7 @@ impl Link {
 
 pub(super) struct View {
     pub(super) entry: String,
+    pub(super) blend: Option<Value>,
     parent: Value,
     definition: onlyalpha_strategy::definition::StrategyDefinition,
     factors: BTreeMap<String, Link>,
@@ -119,9 +112,13 @@ impl View {
             .iter()
             .map(|(alias, link)| link.detail(alias))
             .collect::<Vec<_>>();
-        json!({"strategy_id":input["strategy_id"],"strategy_revision_fingerprint":input["strategy_revision_fingerprint"],
+        let mut result = json!({"strategy_id":input["strategy_id"],"strategy_revision_fingerprint":input["strategy_revision_fingerprint"],
             "parent_revision_fingerprint":self.parent,"definition_fingerprint":self.definition.fingerprint(),
-            "entry_point":self.entry,"factors":factors})
+            "entry_point":self.entry,"factors":factors});
+        if let Some(blend) = &self.blend {
+            result["blend"] = blend.clone();
+        }
+        result
     }
 
     pub(super) fn backtest_detail(&self, origin: &Value, spec: &Value) -> Result<Value> {
@@ -137,6 +134,16 @@ impl View {
                 | (Some(MINUTE_SPOT_PROFILE), MOVING_AVERAGE_ENTRY, 3)
                 | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_MINUTE_ENTRY, 5)
                 | (Some(MINUTE_USDM_PROFILE), strategy::USDM_MINUTE_ENTRY, 5)
+                | (
+                    Some(MINUTE_SPOT_PROFILE),
+                    strategy::SPOT_BLEND_ENTRY,
+                    5..=11
+                )
+                | (
+                    Some(MINUTE_USDM_PROFILE),
+                    strategy::USDM_BLEND_ENTRY,
+                    5..=11
+                )
         );
         if !compatible
             || spec["strategy_revision"] != origin["strategy_revision_fingerprint"]
@@ -257,7 +264,20 @@ pub(super) fn resolve(
     {
         return Err(Error::Corrupt);
     }
+    let blend = if matches!(
+        entry,
+        strategy::SPOT_BLEND_ENTRY | strategy::USDM_BLEND_ENTRY
+    ) {
+        let weights = strategy::blend_weights(&definition, entry).map_err(|_| Error::Corrupt)?;
+        Some(
+            json!({"blend_id":text(&callback["blend_id"])?,"blend_revision_fingerprint":pin(&callback["blend_revision_fingerprint"])?,
+            "configuration_fingerprint":pin(&callback["configuration_fingerprint"])?,"weights":weights}),
+        )
+    } else {
+        None
+    };
     Ok(View {
+        blend,
         entry: entry.to_owned(),
         parent: revision["parent_revision_fingerprint"].clone(),
         definition,
@@ -273,9 +293,10 @@ pub(super) async fn load(
     let revision = strategy::strategy_revision(authority, subject, origin).await?;
     let callback = &revision["callback"];
     let entry = text(&callback["entry_point"]).map_err(|_| Error::Corrupt)?;
-    let aliases = strategy::callback_factors(entry).map_err(|_| Error::Corrupt)?;
+    let aliases = strategy::bound_aliases(entry, &callback["factor_publications"])
+        .map_err(|_| Error::Corrupt)?;
     let mut verified = BTreeMap::new();
-    for &alias in aliases {
+    for alias in aliases {
         let (confirmation, publication) =
             publication_commands(entry, &callback["factor_publications"][alias])
                 .map_err(|_| Error::Corrupt)?;

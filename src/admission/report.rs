@@ -21,6 +21,9 @@ type Result<T> = std::result::Result<T, Error>;
 mod blend;
 #[cfg(test)]
 pub(super) use blend::verify_blend;
+pub(super) use blend::{
+    blend_configuration_fingerprint, validate_blend_components, verified_blend,
+};
 mod comparison;
 mod joint;
 mod outcomes;

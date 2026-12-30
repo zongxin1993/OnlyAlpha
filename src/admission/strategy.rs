@@ -30,12 +30,19 @@ use crate::{
 mod history;
 mod manual;
 mod minute;
+mod weighted;
 #[cfg(test)]
 pub(crate) use minute::official_signals;
+pub(crate) use weighted::{blend_value, blend_weights};
+pub(super) use weighted::{bound_aliases, verify_blend_instrument};
 #[path = "../../examples/strategy/minute_round_trip.rs"]
 mod minute_round_trip;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
+#[path = "../../examples/strategy/weighted_spot_strategy.rs"]
+mod weighted_spot_strategy;
+#[path = "../../examples/strategy/weighted_usdm_strategy.rs"]
+mod weighted_usdm_strategy;
 pub(crate) use manual::{ManualStrategy, historical_strategy, manual_strategy};
 pub(crate) use minute::{minute_callback, minute_factors};
 
@@ -44,6 +51,12 @@ use moving_average_strategy::MovingAverageStrategy;
 pub(crate) const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
 pub(crate) const SPOT_MINUTE_ENTRY: &str = minute_round_trip::SpotRoundTrip::ENTRY_POINT;
 pub(crate) const USDM_MINUTE_ENTRY: &str = minute_round_trip::UsdmDayLong::ENTRY_POINT;
+pub(crate) const SPOT_BLEND_ENTRY: &str = weighted_spot_strategy::WeightedSpotStrategy::ENTRY_POINT;
+pub(crate) const USDM_BLEND_ENTRY: &str = weighted_usdm_strategy::WeightedUsdmStrategy::ENTRY_POINT;
+
+pub(super) fn is_blend(entry: &str) -> bool {
+    matches!(entry, SPOT_BLEND_ENTRY | USDM_BLEND_ENTRY)
+}
 const SAVE: &str = "SAVE_PRIVATE_STRATEGY_DRAFT";
 const PUBLISH: &str = "PUBLISH_PRIVATE_STRATEGY_REVISION";
 const OUTCOME: &str = "PRIVATE_STRATEGY_AUTHORING";
@@ -72,10 +85,12 @@ pub(crate) fn registry_for_executable(
     static REGISTRY: OnceLock<Result<(String, &'static NativeInstrumentRegistry)>> =
         OnceLock::new();
     // 安装只绑定映像和作者入口。执行能力、准备和签发仍须逐项通过对应契约。
-    static ENTRIES: [NativeInstrumentEntry; 3] = [
+    static ENTRIES: [NativeInstrumentEntry; 5] = [
         NativeInstrumentEntry::of::<MovingAverageStrategy>(),
         NativeInstrumentEntry::of::<minute_round_trip::SpotRoundTrip>(),
         NativeInstrumentEntry::of::<minute_round_trip::UsdmDayLong>(),
+        NativeInstrumentEntry::of::<weighted_spot_strategy::WeightedSpotStrategy>(),
+        NativeInstrumentEntry::of::<weighted_usdm_strategy::WeightedUsdmStrategy>(),
     ];
     let (pinned, registry) = REGISTRY
         .get_or_init(|| {
@@ -125,7 +140,9 @@ pub(super) fn describe_callback() -> Result<Value> {
 }
 
 pub(super) fn describe_entry(entry: &str) -> Result<Value> {
-    callback_factors(entry)?;
+    if !is_blend(entry) {
+        callback_factors(entry)?;
+    }
     let native = native_callback()?;
     let manifest = native
         .registry
@@ -179,10 +196,9 @@ async fn verify_callback(
 // 目录和执行都重建原定义。只有执行路径装载回调、检查当前工件并查验 READY。
 pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition> {
     let entry = text(&callback["entry_point"])?;
-    let aliases = callback_factors(entry)?;
+    let aliases = bound_aliases(entry, &callback["factor_publications"])?;
     let definition =
         StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
-    exact_fields(&callback["factor_publications"], aliases)?;
     if definition.schedule() != onlyalpha_strategy::callback::StrategySchedule::InstrumentBarClose
         || definition.factors().len() != aliases.len()
         || aliases
@@ -191,7 +207,12 @@ pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition
     {
         return Err(Error::Invalid);
     }
-    if entry == MOVING_AVERAGE_ENTRY {
+    if is_blend(entry) {
+        text(&callback["blend_id"])?;
+        pin(&callback["blend_revision_fingerprint"])?;
+        pin(&callback["configuration_fingerprint"])?;
+        blend_weights(&definition, entry)?;
+    } else if entry == MOVING_AVERAGE_ENTRY {
         minute::mean_parameters(&definition, definition.params().len() != 1)?;
     } else {
         minute::signals(entry, &definition)?;
@@ -209,7 +230,7 @@ pub(super) fn publication_commands(entry: &str, source: &Value) -> Result<(Comma
             "parameters",
         ],
     )?;
-    if entry != MOVING_AVERAGE_ENTRY {
+    if !is_blend(entry) && entry != MOVING_AVERAGE_ENTRY {
         exact_fields(&source["parameters"], &[])?;
     }
     Ok((
@@ -225,7 +246,11 @@ pub(super) fn verify_factor_expression(
     effective: &str,
     bound_asset: bool,
 ) -> Result<()> {
-    // 只有分钟双均线冻结原资产。其余入口从表达式文本重开，无法保留资产绑定身份。
+    // 分钟组合和分钟双均线冻结原资产。其余入口无法仅从表达式文本重开资产绑定。
+    if is_blend(entry) {
+        weighted::nodes(expr)?;
+        return Ok(());
+    }
     if bound_asset && !minute_mean {
         return Err(Error::Conflict);
     }
@@ -246,19 +271,8 @@ async fn verify_published_factors(
     callback: &Value,
     descriptor: &Value,
     loaded: Option<&NativeInstrumentRegistry>,
-) -> Result<BTreeMap<String, VerifiedFactor>> {
-    exact_fields(
-        callback,
-        &[
-            "schema_version",
-            "interface_version",
-            "entry_point",
-            "executable_sha256",
-            "catalog_generation_fingerprint",
-            "definition",
-            "factor_publications",
-        ],
-    )?;
+) -> Result<(BTreeMap<String, VerifiedFactor>, Option<Value>)> {
+    weighted::validate_fields(callback)?;
     for field in [
         "schema_version",
         "interface_version",
@@ -272,6 +286,7 @@ async fn verify_published_factors(
     }
     let entry = text(&callback["entry_point"])?;
     let definition = callback_definition(callback)?;
+    let blend = weighted::linked(tx, subject, callback, &definition).await?;
     let factors = definition.factors().clone();
     let minute_mean = entry == MOVING_AVERAGE_ENTRY && definition.params().len() == 3;
     if let Some(registry) = loaded {
@@ -312,12 +327,14 @@ async fn verify_published_factors(
             &published,
             &plan,
             &source["parameters"],
-            minute_mean,
+            minute_mean || is_blend(entry),
         )?;
         if binding.expression_sha256 != plan.binding().expression_sha256() {
             return Err(Error::Conflict);
         }
-        if entry != MOVING_AVERAGE_ENTRY && (!plan.requests_default || plan.request.payload != "{}")
+        if !is_blend(entry)
+            && entry != MOVING_AVERAGE_ENTRY
+            && (!plan.requests_default || plan.request.payload != "{}")
         {
             return Err(Error::Conflict);
         }
@@ -328,6 +345,15 @@ async fn verify_published_factors(
             &plan.parameters.payload,
             plan.bound_asset,
         )?;
+        if let Some(config) = &blend {
+            config.check(
+                &alias,
+                source,
+                &binding.revision,
+                &plan.parameters.fingerprint,
+                plan.expression().fingerprint(),
+            )?;
+        }
         records.insert(alias.clone(), record);
         plans.insert(alias, plan);
     }
@@ -345,7 +371,7 @@ async fn verify_published_factors(
     {
         return Err(Error::Conflict);
     }
-    read_ready_factors(&settings, plans)
+    let verified = read_ready_factors(&settings, plans)
         .await
         .map_err(build_error)?
         .into_iter()
@@ -363,7 +389,8 @@ async fn verify_published_factors(
                 },
             ))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((verified, blend.map(|config| config.evidence)))
 }
 
 /// 由已核对的发布原件生成执行输入，按 Worker 的装载规则核对同一绑定。
@@ -631,6 +658,7 @@ async fn read_revision(
     {
         return Err(Error::Corrupt);
     }
+    weighted::reopen(tx, subject, &expected["callback"]).await?;
     Ok(expected)
 }
 

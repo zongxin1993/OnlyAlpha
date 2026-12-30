@@ -384,6 +384,34 @@ post!(
     "research_blend"
 );
 post!(
+    save_research_blend,
+    "/v1/research/blends/save",
+    SaveResearchBlend,
+    ResearchBlendRevision,
+    "save_research_blend"
+);
+post!(
+    observe_research_blend,
+    "/v1/research/blends/observe",
+    ObserveResearchBlend,
+    ResearchBlendRevision,
+    "observe_research_blend"
+);
+post!(
+    inspect_research_blend,
+    "/v1/research/blends/inspect",
+    InspectResearchBlend,
+    ResearchBlendRevision,
+    "inspect_research_blend"
+);
+post!(
+    research_blend_history,
+    "/v1/research/blends/history",
+    ResearchBlendHistoryQuery,
+    ResearchBlendHistory,
+    "research_blend_history"
+);
+post!(
     compare_research,
     "/v1/research/compare",
     CompareResearch,
@@ -558,6 +586,10 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(research_correlations))
         .routes(routes!(research_decay))
         .routes(routes!(research_blend))
+        .routes(routes!(save_research_blend))
+        .routes(routes!(observe_research_blend))
+        .routes(routes!(inspect_research_blend))
+        .routes(routes!(research_blend_history))
         .routes(routes!(compare_research))
         .routes(routes!(research_history))
         .routes(routes!(prepare_backtest))
@@ -618,6 +650,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
             }
             T(Schema::Object(object)) if !object.properties.is_empty() => {
                 let optional: &[&str] = match name.as_str() {
+                    "StrategyInspection" => &["blend"],
                     "Manual" => &["profile", "initial_cash"],
                     "Confirmation" => &["profile"],
                     "Statistics" => &[

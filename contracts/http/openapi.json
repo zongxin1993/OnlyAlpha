@@ -1123,7 +1123,7 @@
             "items": {
               "$ref": "#/components/schemas/ResearchPublication"
             },
-            "maxItems": 2,
+            "maxItems": 8,
             "minItems": 1,
             "type": "array"
           },
@@ -1796,7 +1796,7 @@
             "items": {
               "$ref": "#/components/schemas/ResearchPublication"
             },
-            "maxItems": 2,
+            "maxItems": 8,
             "minItems": 1,
             "type": "array"
           },
@@ -2023,6 +2023,22 @@
           "factor_id",
           "factor_revision_fingerprint",
           "parameters"
+        ],
+        "type": "object"
+      },
+      "InspectResearchBlend": {
+        "additionalProperties": false,
+        "properties": {
+          "blend_id": {
+            "type": "string"
+          },
+          "revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blend_id",
+          "revision_fingerprint"
         ],
         "type": "object"
       },
@@ -2278,6 +2294,18 @@
             "type": "object"
           }
         ]
+      },
+      "ObserveResearchBlend": {
+        "additionalProperties": false,
+        "properties": {
+          "command_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command_id"
+        ],
+        "type": "object"
       },
       "OutcomeChange": {
         "additionalProperties": false,
@@ -2743,6 +2771,55 @@
         ],
         "type": "object"
       },
+      "ResearchBlendHistory": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ResearchBlendRevision"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "ResearchBlendHistoryQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "blend_id": {
+            "type": "string"
+          },
+          "cursor": {
+            "pattern": "^[0-9a-f]{64}[.][0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "blend_id",
+          "cursor",
+          "limit"
+        ],
+        "type": "object"
+      },
       "ResearchBlendQuery": {
         "additionalProperties": false,
         "properties": {
@@ -2758,6 +2835,54 @@
         },
         "required": [
           "components"
+        ],
+        "type": "object"
+      },
+      "ResearchBlendRevision": {
+        "additionalProperties": false,
+        "properties": {
+          "blend_id": {
+            "type": "string"
+          },
+          "command_id": {
+            "type": "string"
+          },
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/SavedBlendComponent"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
+          "configuration_fingerprint": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "market": {
+            "type": "string"
+          },
+          "parent_revision_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blend_id",
+          "command_id",
+          "components",
+          "configuration_fingerprint",
+          "instrument_id",
+          "market",
+          "parent_revision_fingerprint",
+          "revision_fingerprint"
         ],
         "type": "object"
       },
@@ -3255,6 +3380,63 @@
         ],
         "type": "object"
       },
+      "SaveResearchBlend": {
+        "additionalProperties": false,
+        "properties": {
+          "blend_id": {
+            "type": "string"
+          },
+          "command_id": {
+            "type": "string"
+          },
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/BlendComponent"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
+          "configuration_fingerprint": {
+            "type": "string"
+          },
+          "expected_revision_fingerprint": {
+            "description": "首次保存传 null，后续指定当前头版指纹。",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "blend_id",
+          "command_id",
+          "components",
+          "configuration_fingerprint",
+          "expected_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "SavedBlendComponent": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "publication": {
+            "$ref": "#/components/schemas/StudyInfo"
+          },
+          "weight": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "publication",
+          "weight"
+        ],
+        "type": "object"
+      },
       "SignalBucket": {
         "additionalProperties": false,
         "properties": {
@@ -3530,6 +3712,36 @@
         ],
         "type": "object"
       },
+      "StrategyBlendBinding": {
+        "additionalProperties": false,
+        "properties": {
+          "blend_id": {
+            "type": "string"
+          },
+          "blend_revision_fingerprint": {
+            "type": "string"
+          },
+          "configuration_fingerprint": {
+            "type": "string"
+          },
+          "weights": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "blend_id",
+          "blend_revision_fingerprint",
+          "configuration_fingerprint",
+          "weights"
+        ],
+        "type": "object"
+      },
       "StrategyBlendComparison": {
         "additionalProperties": false,
         "properties": {
@@ -3731,6 +3943,10 @@
       "StrategyInspection": {
         "additionalProperties": false,
         "properties": {
+          "blend": {
+            "$ref": "#/components/schemas/StrategyBlendBinding",
+            "description": "仅组合策略返回冻结的配置修订和按别名排列的精确权重。"
+          },
           "definition_fingerprint": {
             "type": "string"
           },
@@ -7212,6 +7428,490 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ResearchBlend"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/research/blends/history": {
+      "post": {
+        "operationId": "research_blend_history",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchBlendHistoryQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchBlendHistory"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/research/blends/inspect": {
+      "post": {
+        "operationId": "inspect_research_blend",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InspectResearchBlend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchBlendRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/research/blends/observe": {
+      "post": {
+        "operationId": "observe_research_blend",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ObserveResearchBlend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchBlendRevision"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/research/blends/save": {
+      "post": {
+        "operationId": "save_research_blend",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveResearchBlend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchBlendRevision"
                 }
               }
             }

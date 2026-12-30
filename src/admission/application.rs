@@ -44,6 +44,9 @@ impl Operation {
             | "research_correlations"
             | "research_decay"
             | "research_blend"
+            | "observe_research_blend"
+            | "inspect_research_blend"
+            | "research_blend_history"
             | "compare_strategy_blend"
             | "compare_research"
             | "research_history"
@@ -62,6 +65,7 @@ impl Operation {
             "cancel_backtest_preparation" if writable => Ok(Self::CancelPreparation),
             "prepare_research"
             | "issue_research_novelty"
+            | "save_research_blend"
             | "admit_research"
             | "prepare_backtest"
             | "advance_backtest_preparation"
@@ -159,6 +163,20 @@ impl Application {
             return Err(admission_error(AdmissionError::Denied));
         }
         match operation {
+            Operation::Update | Operation::PublishedReport
+                if matches!(
+                    op,
+                    "save_research_blend"
+                        | "observe_research_blend"
+                        | "inspect_research_blend"
+                        | "research_blend_history"
+                ) =>
+            {
+                self.operator
+                    .blend_revision(op, body, &self.reports)
+                    .await
+                    .map(|value| (value, None))
+            }
             Operation::PublishedReport => self
                 .operator
                 .published_report(op, body, &self.reports)
@@ -249,6 +267,7 @@ mod tests {
             "cancel_backtest_preparation",
             "advance_backtest_preparation",
             "issue_research_novelty",
+            "save_research_blend",
         ] {
             assert_eq!(Operation::parse(op, false), Err(AdmissionError::Denied));
             assert!(Operation::parse(op, true).is_ok());
@@ -259,6 +278,9 @@ mod tests {
             "research_correlations",
             "research_decay",
             "research_blend",
+            "inspect_research_blend",
+            "observe_research_blend",
+            "research_blend_history",
             "compare_strategy_blend",
             "compare_research",
             "research_history",

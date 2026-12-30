@@ -114,6 +114,11 @@ impl Signal {
 fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> Result<Vec<Signal>> {
     let envelope = fields(content(members, "causal_evidence")?, 5)?;
     let cause = fields(required(&envelope, "body")?, 3)?;
+    // 原件已经独立复演。这里仅读取原冻结绑定，不能从待投影行反推别名。
+    let original = record_fields(required(&cause, "input")?, 13).map_err(|_| Error::Integrity)?;
+    let frozen = parse(required(&original, "factors")?)?;
+    let aliases = frozen.as_object().ok_or(Error::Integrity)?;
+    ensure((1..=8).contains(&aliases.len()))?;
     let proof = record_fields(required(&cause, "evidence")?, 32).map_err(|_| Error::Integrity)?;
     let observations = parse(required(&proof, "observations")?)?;
     let result =
@@ -134,8 +139,11 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
             let row = item.map_err(|_| Error::Integrity)?;
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
             let factors = if let Some(values) = row.get("factors") {
-                ensure(spot && values.as_object().is_some_and(|v| v.len() == 2))?;
-                for alias in ["fast", "slow"] {
+                ensure(
+                    aliases.len() >= 2
+                        && values.as_object().is_some_and(|v| v.len() == aliases.len()),
+                )?;
+                for alias in aliases.keys() {
                     let value = values.get(alias).ok_or(Error::MissingEvidence)?;
                     if !value.is_null() {
                         decimal(value)?;
@@ -143,7 +151,8 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
                 }
                 values.clone()
             } else {
-                // 定时现货和永续的唯一因子是原始 close，不存在双均线别名。
+                // 只有定时策略直接记录单一收盘价。
+                ensure(aliases.len() == 1 && aliases.contains_key("close"))?;
                 json!({"close":text(&row["close"])?})
             };
             let mut signal = Signal::new(at, factors, &row["decision"])?;
@@ -291,7 +300,7 @@ mod tests {
             }
             row
         }));
-        let cause = json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","input":{},"evidence":{"observations":observations["pages"]}});
+        let cause = json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","input":{"factors":{"fast":{},"slow":{}}},"evidence":{"observations":observations["pages"]}});
         let envelope = json!({"body":cause,"v":1,"a":2,"b":3,"c":4});
         let mut order = json!({"created_at":{"unix_nanos":129},"request_id":{"value":"a"},"order_id":{"value":"o"},
             "status":"EXPIRED","last_trade_id":null,"side":"BUY","quantity":{"value":"1.000"},"price":{"value":"18.00"}});
@@ -332,7 +341,7 @@ mod tests {
         let observations = EconomicPages::encode([json!({"timestamp_ns":1,"close":"20",
             "decision":{"reason":"open","target_quantity":null},
             "intent":{"reason":"open","side":"BUY","quantity":"1","price":"21"}})]);
-        let cause = json!({"input":{},"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","evidence":{"observations":observations["pages"]}});
+        let cause = json!({"input":{"factors":{"close":{}}},"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","evidence":{"observations":observations["pages"]}});
         let order = json!({"created_at":{"unix_nanos":1},"order_id":{"value":"o"},"side":"BUY","status":"FILLED",
             "quantity":{"value":"1.0"},"price":{"value":"21.00"},"metadata":{"reason_code":"open"},"last_trade_id":{"value":"t"}});
         let members = [

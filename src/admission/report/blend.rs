@@ -9,6 +9,35 @@ use publication::Signals;
 
 const METHOD: &str = "TIME_SERIES_FACTOR_BLEND_V1";
 
+pub(in crate::admission) fn blend_configuration_fingerprint(entries: &Value) -> Result<String> {
+    Ok(canonical(&json!([METHOD, entries]))?.1)
+}
+
+pub(in crate::admission) fn validate_blend_components(components: &Value) -> Result<()> {
+    parse(&json!({"components":components}), false).map(|_| ())
+}
+
+pub(in crate::admission) async fn verified_blend(
+    settings: &PostgresSettings,
+    subject: &AuthenticatedSubject,
+    components: &Value,
+    manager: &MemoryManager,
+) -> std::result::Result<Value, Value> {
+    if !subject.requires_source_check() {
+        return Err(admission_error(Error::Denied));
+    }
+    let body = json!({"components":components});
+    let (recipe, runs) = parse(&body, false).map_err(admission_error)?;
+    signals::read(
+        settings,
+        subject,
+        signals::Method::Configuration(recipe),
+        &runs,
+        manager,
+    )
+    .await
+}
+
 struct Target<'a> {
     origin: Value,
     configuration: &'a str,
@@ -55,11 +84,7 @@ pub(super) fn parse(body: &Value, compare: bool) -> Result<(Recipe<'_>, Vec<Refe
         let alias = text(&item["alias"])?;
         let weight = text(&item["weight"])?;
         let reference = identity(item)?;
-        if alias.len() > 32
-            || alias.starts_with(|c: char| c.is_ascii_digit())
-            || !alias
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        if !onlyalpha_strategy::weighted::valid_alias(alias)
             || !seen.insert(reference.run.as_str().to_owned())
             || ordered.insert(alias, (weight, reference)).is_some()
         {
@@ -87,6 +112,22 @@ impl Recipe<'_> {
         self.link(studies, &view, target)
     }
 
+    pub(super) fn configuration(&self, studies: &[Signals]) -> Result<Value> {
+        // 与研究分析核对同一组共同样本及标签。持久化只保留身份，统计结果仍由原发布派生。
+        let mut report = self.report(studies)?;
+        let mut entries = report["components"].take();
+        for item in entries.as_array_mut().ok_or(Error::Corrupt)? {
+            item.as_object_mut()
+                .ok_or(Error::Corrupt)?
+                .remove("analysis")
+                .ok_or(Error::Corrupt)?;
+        }
+        Ok(
+            json!({"configuration_fingerprint":report["configuration_fingerprint"],"components":entries,
+            "market":studies[0].market_kind,"instrument_id":studies[0].info["instrument_id"]}),
+        )
+    }
+
     fn report(&self, studies: &[Signals]) -> Result<Value> {
         let first = studies.first().ok_or(Error::Corrupt)?;
         if self.weights.len() != studies.len() {
@@ -107,7 +148,7 @@ impl Recipe<'_> {
             components.push(json!({"alias":alias,"weight":weight,"publication":study.info}));
         }
         // 配置固定原发布、身份和方法，不含展示精度下的统计结果。
-        let fingerprint = canonical(&json!([METHOD, components]))?.1;
+        let fingerprint = blend_configuration_fingerprint(&json!(components))?;
         let mut analysis = Descriptive::blend(&inputs).map_err(|e| match e.0.as_str() {
             "RESEARCH_TIME_SERIES_AXIS" => Error::Conflict,
             // 同一行情、同一周期出现不同标签，不能以普通输入差异掩盖原件不一致。
@@ -134,37 +175,58 @@ impl Recipe<'_> {
         let mut differences = Vec::new();
         let mut comparisons = json!([]);
         let mut handoff = target.origin.clone();
-        if studies[0].market_kind != "SPOT"
-            || !crate::market_source::spot_pair(text(&studies[0].info["instrument_id"])?)
-        {
+        let instrument = text(&studies[0].info["instrument_id"])?;
+        let market_ok = if view.entry == crate::admission::USDM_BLEND_ENTRY {
+            studies[0].market_kind == "USDM" && instrument == crate::integration::USDM_INSTRUMENT
+        } else {
+            studies[0].market_kind == "SPOT" && crate::market_source::spot_pair(instrument)
+        };
+        if !market_ok {
             differences.push("market");
         }
-        if view.entry != MOVING_AVERAGE_ENTRY {
-            differences.push("entry_point");
-        } else if !self.weights.keys().copied().eq(["fast", "slow"]) {
-            differences.push("aliases");
+        let expected = if let Some(blend) = &view.blend {
+            if blend["configuration_fingerprint"] != target.configuration {
+                differences.push("configuration");
+            }
+            Some(blend["weights"].clone())
+        } else if view.entry == MOVING_AVERAGE_ENTRY {
+            Some(json!({"fast":"0.5","slow":"-0.5"}))
         } else {
-            // fast > slow 和 fast < slow 分别对应正负方向。相等时仍由原策略保持目标。
-            if self.weights["fast"] != "0.5" || self.weights["slow"] != "-0.5" {
-                differences.push("weights");
+            None
+        };
+        if let Some(expected) = expected {
+            let aliases = expected.as_object().ok_or(Error::Corrupt)?;
+            if aliases.len() != self.weights.len()
+                || !self
+                    .weights
+                    .keys()
+                    .all(|&alias| aliases.contains_key(alias))
+            {
+                differences.push("aliases");
+            } else {
+                if expected != json!(self.weights) {
+                    differences.push("weights");
+                }
+                let mut results = BTreeMap::new();
+                let mut research = Vec::new();
+                for (&alias, study) in self.weights.keys().zip(studies) {
+                    let reference = identity(&study.info)?;
+                    research.push(json!({"alias":alias,"run_id":reference.run.as_str(),"publication_fingerprint":reference.fingerprint}));
+                    let original = strategy_view::Reference {
+                        run: reference.run,
+                        publication: reference.fingerprint,
+                    };
+                    results.insert(alias, (original, study.identity.clone()));
+                }
+                let mut checked = view.compare(&target.origin, results)?;
+                if checked["all_matched"] != true {
+                    differences.push("bindings");
+                }
+                comparisons = checked["comparisons"].take();
+                handoff["research"] = Value::Array(research);
             }
-            let mut results = BTreeMap::new();
-            let mut research = Vec::new();
-            for (&alias, study) in self.weights.keys().zip(studies) {
-                let reference = identity(&study.info)?;
-                research.push(json!({"alias":alias,"run_id":reference.run.as_str(),"publication_fingerprint":reference.fingerprint}));
-                let original = strategy_view::Reference {
-                    run: reference.run,
-                    publication: reference.fingerprint,
-                };
-                results.insert(alias, (original, study.identity.clone()));
-            }
-            let mut checked = view.compare(&target.origin, results)?;
-            if checked["all_matched"] != true {
-                differences.push("bindings");
-            }
-            comparisons = checked["comparisons"].take();
-            handoff["research"] = Value::Array(research);
+        } else {
+            differences.push("entry_point");
         }
         Ok(
             json!({"strategy_id":target.origin["strategy_id"], "strategy_revision_fingerprint":target.origin["strategy_revision_fingerprint"],
@@ -332,6 +394,12 @@ mod tests {
         let body = query(studies);
         let summarize = |q: &Value, inputs: &[Signals]| parse(q, false).unwrap().0.report(inputs);
         let report = summarize(&body, studies).unwrap();
+        let config = parse(&body, false)
+            .unwrap()
+            .0
+            .configuration(studies)
+            .unwrap();
+        crate::admission::blend::verify_official(&config);
         crate::http::assert_blend_response(&report, false);
         golden(&report, perpetual);
         let mut reordered = body.clone();
@@ -347,15 +415,47 @@ mod tests {
 
         let (subject, record, factors) = strategy_view::tests::strategy_fixture();
         let view = strategy_view::resolve(&subject, &record, factors).unwrap();
-        let compare = |q: &Value, pin: &Value, inputs: &[Signals]| {
+        let check_view = |view: &View, q: &Value, pin: &Value, inputs: &[Signals]| {
             let mut args = q.clone();
             args["strategy_id"] = json!("private.strategy.mean");
             args["strategy_revision_fingerprint"] = json!("e".repeat(64));
             args["configuration_fingerprint"] = pin.clone();
             let (recipe, _) = parse(&args, true).unwrap();
-            recipe.link(inputs, &view, recipe.target.as_ref().unwrap())
+            recipe.link(inputs, view, recipe.target.as_ref().unwrap())
         };
+        let compare =
+            |q: &Value, pin: &Value, inputs: &[Signals]| check_view(&view, q, pin, inputs);
         let fingerprint = &report["configuration_fingerprint"];
+        // 同一份研究经冻结权重入口衔接，不再把永续组合当成定时策略。
+        let (_, mut pinned, publications) = strategy_view::tests::strategy_fixture();
+        let callback = &mut pinned["callback"];
+        callback["entry_point"] = json!(if perpetual {
+            crate::admission::USDM_BLEND_ENTRY
+        } else {
+            crate::admission::SPOT_BLEND_ENTRY
+        });
+        callback["blend_id"] = json!("private.blend.sma");
+        callback["blend_revision_fingerprint"] = json!("3".repeat(64));
+        callback["configuration_fingerprint"] = fingerprint.clone();
+        let params = &mut callback["definition"]["params"];
+        if perpetual {
+            params["quantity"] = params
+                .as_object_mut()
+                .unwrap()
+                .remove("target_quantity")
+                .unwrap();
+        }
+        params["weight_q18_fast"] = json!({"integer":500_000_000_000_000_000i64});
+        params["weight_q18_slow"] = json!({"integer":-500_000_000_000_000_000i64});
+        let mut weighted = strategy_view::resolve(&subject, &pinned, publications).unwrap();
+        let matched = check_view(&weighted, &body, fingerprint, studies).unwrap();
+        crate::http::assert_blend_response(&matched, true);
+        assert_eq!(matched["all_matched"], true);
+        assert_eq!(matched["handoff"]["research"].as_array().unwrap().len(), 2);
+        weighted.blend.as_mut().unwrap()["configuration_fingerprint"] = json!("4".repeat(64));
+        let changed = check_view(&weighted, &body, fingerprint, studies).unwrap();
+        assert_eq!(changed["differences"], json!(["configuration"]));
+        assert!(changed["handoff"].is_null());
         let response = compare(&body, fingerprint, studies).unwrap();
         crate::http::assert_blend_response(&response, true);
         assert_eq!(response["all_matched"], !perpetual);

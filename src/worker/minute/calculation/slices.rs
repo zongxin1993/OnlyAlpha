@@ -265,7 +265,7 @@ pub(crate) fn execute_timed(
 
 // 完整绑定四路原件。仅持有日序和各路摘要，重开时按相同日界再次核对。
 pub(crate) fn freeze(root: Option<&Path>, days: usize) -> Frozen {
-    assert!((5..=730).contains(&days));
+    assert!(matches!(days, 3 | 5..=730));
     let pool = official_history::pool();
     let memory = pool
         .try_reserve(MemoryCharge::workspace(

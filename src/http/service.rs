@@ -382,6 +382,10 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                     | "research_correlations"
                     | "research_decay"
                     | "research_blend"
+                    | "inspect_research_blend"
+                    | "save_research_blend"
+                    | "observe_research_blend"
+                    | "research_blend_history"
                     | "compare_strategy_blend"
                     | "compare_research"
                     | "research_history"
@@ -523,6 +527,12 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
             json!(decode::<ResearchComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         "research_history" => json!(history::<ResearchHistory>(v)?),
+        "save_research_blend" | "observe_research_blend" | "inspect_research_blend" => {
+            json!(decode::<ResearchBlendRevision>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "research_blend_history" => {
+            json!(decode::<ResearchBlendHistory>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
         "read_statistics" => json!(Statistics::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_details" => json!(decode::<BacktestDetails>(&v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_trades" => json!(decode::<BacktestTrades>(&v).map_err(|_| Fault::INTEGRITY)?),

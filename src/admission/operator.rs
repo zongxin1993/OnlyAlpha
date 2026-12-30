@@ -112,6 +112,27 @@ impl AdmissionOperator {
         self.service.close().await
     }
 
+    pub(super) async fn blend_revision(
+        &self,
+        op: &str,
+        body: &Value,
+        manager: &crate::memory::MemoryManager,
+    ) -> Result<Value, Value> {
+        if op == "save_research_blend" {
+            self.write_ready.map_err(admission_error)?;
+            diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                .map_err(|error| admission_error(error.into()))?;
+        }
+        Box::pin(super::blend::execute(
+            &self.service,
+            &self.subject,
+            op,
+            body,
+            manager,
+        ))
+        .await
+    }
+
     pub(super) async fn published_report(
         &self,
         op: &str,

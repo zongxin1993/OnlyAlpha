@@ -23,10 +23,13 @@ pub(super) const CONTRACT: &str = "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V4";
 pub(super) const SPOT_CONTRACT: &str = "onlyalpha.backtest.minute-spot-execution/1";
 pub(super) const USDM_CONTRACT: &str = "onlyalpha.backtest.minute-usdm-execution/1";
 fn entries(profile: &str) -> &'static [&'static str] {
-    use crate::admission::{MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY};
+    use crate::admission::{
+        MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, USDM_BLEND_ENTRY,
+        USDM_MINUTE_ENTRY,
+    };
     match profile {
-        MINUTE_SPOT_PROFILE => &[SPOT_MINUTE_ENTRY, MOVING_AVERAGE_ENTRY],
-        MINUTE_USDM_PROFILE => &[USDM_MINUTE_ENTRY],
+        MINUTE_SPOT_PROFILE => &[SPOT_MINUTE_ENTRY, MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY],
+        MINUTE_USDM_PROFILE => &[USDM_MINUTE_ENTRY, USDM_BLEND_ENTRY],
         _ => &[],
     }
 }

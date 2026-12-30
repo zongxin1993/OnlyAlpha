@@ -146,7 +146,13 @@ pub(crate) fn retained_with_references<'a>(
         MINUTE_USDM_PROFILE => {
             check(
                 release["market"] == "BINANCE_USDM"
-                    && model["entry_point"] == crate::admission::USDM_MINUTE_ENTRY,
+                    && matches!(
+                        model["entry_point"].as_str(),
+                        Some(
+                            crate::admission::USDM_MINUTE_ENTRY
+                                | crate::admission::USDM_BLEND_ENTRY
+                        )
+                    ),
             )?;
             crate::market_source::references::check_commitments(
                 source,

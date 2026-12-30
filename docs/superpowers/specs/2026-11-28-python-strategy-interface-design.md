@@ -60,6 +60,14 @@
 
 例如冻结参数 `target_quantity` 为 `100` 时，已有 60、另有已确认仍有效的买单 40，目标已被覆盖，本次新增量为 0。原派单结果未知时，经济与执行端按原命令对账，暂停依赖该未知数量的新增风险。目标仅在本次决策生效；`hold` 不新增命令，也不补发上一次被拒订单。`target_quantity(0)` 遇到相反方向的在途买单时，执行端须关联原单撤单，等待最终撤单和途中成交确证。例如原有 60、撤单期间又成交 10，重新核对后按 70 计算可卖量。结果未知时保持观察、撤单和对账，缺证的新增派发暂停。现有 `OrderIntent` 只表达新单；支撑这个目标语义还需要执行端的撤单协调与可恢复记录。
 
+### 2.1 单标的加权信号
+
+示例包括现货（[Python](../../../examples/strategy/weighted_spot_strategy.py)、[Rust](../../../examples/strategy/weighted_spot_strategy.rs)）和永续（[Python](../../../examples/strategy/weighted_usdm_strategy.py)、[Rust](../../../examples/strategy/weighted_usdm_strategy.rs)）。当前仅 Rust 原生入口用于执行。Python 示例展示拟议的作者声明和上下文，不提供 Python 执行环境。
+
+声明 `factors=weighted_aliases` 表示从冻结的 `weight_q18_<别名>` 整数参数取得 2 至 8 个别名。宿主核对每项与原组合修订的因子版本、参数、图和权重一致。参数值除以 10¹⁸ 即为有符号权重，各项绝对值合计为 1。`ctx.weighted_signal()` 按别名对齐当前信号，完整求和后按半偶舍入到 18 位小数，与研究的组合值同口径。预热或缺值时整组缺值。例如，原信号为 3、4，权重为 0.6、−0.4，组合值为 0.2。
+
+正值且空仓时现货设为 `target_quantity`，永续用 `quantity` 买入开多。负值且已有多仓时现货目标为零，永续按实际多仓卖出平多并限制只减仓。其他情形及存在未完结订单时维持。两个方向的限价分别由 `buy_limit` 和 `sell_limit` 提供。持仓归属异常或计算错误时拒绝决策。
+
 ## 3. 多标的示例：每周选动量前十，等权持有
 
 运行时绑定投资域及其成分规则。每周最后一个交易日收盘后，宿主把当期有资格的候选标的和已绑定的 `momentum` 因子值放进 `ctx.universe`，对整个组合调用一次 `on_rebalance`。策略按动量降序排名，排除缺值，同分时按规范标的 ID 升序。每个目标标的对应 10% 的策略可分配权益。[Python 动量前十策略](../../../examples/strategy/weekly_momentum_top10.py) · [Rust 动量前十策略](../../../examples/strategy/weekly_momentum_top10.rs)

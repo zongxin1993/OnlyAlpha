@@ -125,6 +125,18 @@ impl Descriptive {
         weights_q18(weights.iter().copied()).map(|_| ())
     }
 
+    /// 在同一时刻按 (信号, 权重) 求组合值。各信号均须有效；缺值时调用方保留缺失状态。
+    /// 与分段分析共用一次半偶舍入，禁止在交易侧逐项舍入或从近似数值推断方向。
+    pub fn weighted_signal<S: AsRef<str>>(inputs: &[(S, S)]) -> Result<String, Error> {
+        let weights = weights_q18(inputs.iter().map(|(_, weight)| weight.as_ref()))?;
+        let values = inputs
+            .iter()
+            .map(|(x, _)| binding::scaled(x.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let value = weighted_sum(&values, &weights, &BigInt::from(UNIT))?;
+        Ok(decimal_text(&Decimal::new(value.into(), 18)))
+    }
+
     /// 使用已发布信号作描述性对照。宿主核对标的、来源、原始窗口与发布身份。
     /// 组合及各成员共用同角色、同网格、同预测周期的有效样本，不生成发布或置信区间。
     pub fn blend(inputs: &[(&Self, &str)]) -> Result<Value, Error> {
@@ -224,6 +236,18 @@ fn weights_q18<'a>(weights: impl ExactSizeIterator<Item = &'a str>) -> Result<Ve
     Ok(result)
 }
 
+// 每项乘积保留全部 36 位小数，求和后只舍入一次。绝对权重和为 1，结果仍在原值域内。
+fn weighted_sum(values: &[i128], weights: &[i128], unit: &BigInt) -> Result<i128, Error> {
+    let total = values
+        .iter()
+        .zip(weights)
+        .map(|(&x, &w)| BigInt::from(x) * w)
+        .sum();
+    round_even(total, unit)
+        .to_i128()
+        .ok_or_else(|| error("RESEARCH_NUMERIC_FAILURE"))
+}
+
 #[derive(Default)]
 struct Bucket {
     signals: usize,
@@ -300,17 +324,7 @@ impl Segment {
             diagnostics.observed_rows += 1;
             let target = if labelled { shared } else { None };
             let combined = if values.len() == inputs.len() {
-                // 每项乘积保留全部 36 位小数，求和后只舍入一次。绝对权重和为 1，结果仍在原值域内。
-                let total = values
-                    .iter()
-                    .zip(weights)
-                    .map(|(&x, &w)| BigInt::from(x) * w)
-                    .sum();
-                Some(
-                    round_even(total, &unit)
-                        .to_i128()
-                        .ok_or_else(|| error("RESEARCH_NUMERIC_FAILURE"))?,
-                )
+                Some(weighted_sum(&values, weights, &unit)?)
             } else {
                 None
             };

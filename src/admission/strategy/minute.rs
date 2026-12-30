@@ -93,14 +93,18 @@ pub(crate) fn minute_factors(
     record: &Value,
     count: usize,
 ) -> Result<Vec<FrozenFactor>> {
-    let aliases = callback_factors(entry)?;
-    exact_fields(record, aliases)?;
+    let aliases = bound_aliases(entry, record)?;
     let mut factors = Vec::with_capacity(aliases.len());
-    for &name in aliases {
+    for name in aliases {
         let field = &record[name];
         let factor = frozen_factor(name, field)?;
         let expr = factor.expression.expr();
-        if entry == MOVING_AVERAGE_ENTRY {
+        if is_blend(entry) {
+            weighted::nodes(expr)?;
+            if expr.minimum_observations() > count {
+                return Err(Error::Conflict);
+            }
+        } else if entry == MOVING_AVERAGE_ENTRY {
             if !crate::factor_build::is_close_mean(expr) || expr.minimum_observations() > count {
                 return Err(Error::Conflict);
             }
@@ -142,12 +146,17 @@ pub(crate) fn minute_callback(
     calendar: &OnlyTradingCalendar,
 ) -> Result<(NativeInstrumentStrategy, Vec<FrozenFactor>)> {
     let valid = |id: &str| match entry {
-        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY => crate::market_source::spot_pair(id),
-        USDM_MINUTE_ENTRY => id == crate::integration::USDM_INSTRUMENT,
+        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY | SPOT_BLEND_ENTRY => {
+            crate::market_source::spot_pair(id)
+        }
+        USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY => id == crate::integration::USDM_INSTRUMENT,
         _ => false,
     };
     let parsed = StrategyDefinition::from_record(definition).map_err(|_| Error::Invalid)?;
-    let times = if entry == MOVING_AVERAGE_ENTRY {
+    let times = if is_blend(entry) {
+        blend_weights(&parsed, entry)?;
+        None
+    } else if entry == MOVING_AVERAGE_ENTRY {
         mean_parameters(&parsed, true)?;
         None
     } else {
@@ -182,6 +191,7 @@ pub(crate) use tests::official_signals;
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("weighted_days.rs");
     use crate::{
         runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE},
         worker::{minute::calculation::calendar, spot::validate_minute},
@@ -547,7 +557,7 @@ mod tests {
             crate::runtime_generation::minute_rule_binding(&installation, model, start, end)
                 .unwrap();
         let mut submitted = json!({
-            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY]},"model":sample,"model_sha256":digest(&sample),
+            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY,SPOT_BLEND_ENTRY]},"model":sample,"model_sha256":digest(&sample),
                 "market_rule":installation,"runtime_generation_fingerprint":request["generation"],"release_manifest_fingerprint":pin,"artifact_sha256":image},
             "start_ns":start,"end_ns":end,"source":request["source"],"strategy_revision":pin,"definition":definition,
             "runtime_work_id":request["run_id"],"generation":request["generation"],"factors":request["factors"],
@@ -650,8 +660,8 @@ mod tests {
             &dataset["source_rules"],
             &request["definition"],
             Some(&json!("2500.25")),
-            START,
-            START + count * MINUTE,
+            request["start_ns"].as_i64().unwrap(),
+            request["end_ns"].as_i64().unwrap(),
         )
         .unwrap();
         (request, dataset)

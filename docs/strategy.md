@@ -38,7 +38,9 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 正式 Worker 按[双市场分钟回测契约](job-execution-contract.md#双市场分钟回测的冻结与交接)分别执行现货和 USD-M 线性永续回测。[两份 Rust 回调](../examples/strategy/minute_round_trip.rs)由宿主和整日验收共用，按成交标的分别绑定。两份策略参数均含整分钟的纳秒时点 `open_at_ns`、`close_at_ns`。两者还须给出 `buy_limit`、`sell_limit`。现货另有 `target_quantity`，永续另有 `quantity`。这些参数属于策略，因子仍使用空参数。入口登记不授予执行能力。两市场沿用同一 Runtime 事件循环。每根柱闭合后，回调只能读取当时可见的因子、账户、仓位和在途订单。
 
-[双均线作者示例](../examples/strategy/moving_average_strategy.rs)也可绑定到现货分钟模型。按[冻结步骤](manual-backtest-strategy-validation.md#现货分钟双均线)选定快慢均线、目标数量和限价。任一信号预热未完成或两线持平时维持。快线较高时目标为指定总量，较低时目标为零。持续同向信号只补缺口。反向目标遇到已有在途委托时记录阻塞。最后一根收盘时仍可决策，模拟规则的右开终点按微秒精度包含该收盘时刻，行情窗口不延长。只有该分钟双均线模型在窗口终点后 1 纳秒的最终排空阶段明确到期剩余 GTC 限价单，返回 `EXPIRED` 并释放预留。保留实际持仓，最后一根发出的委托没有后续行情可供成交。
+[双均线作者示例](../examples/strategy/moving_average_strategy.rs)也可绑定到现货分钟模型。按[冻结步骤](manual-backtest-strategy-validation.md#现货分钟双均线)选定快慢均线、目标数量和限价。任一信号预热未完成或两线持平时维持。快线较高时目标为指定总量，较低时目标为零。持续同向信号只补缺口。反向目标遇到已有在途委托时记录阻塞。最后一根收盘时仍可决策，模拟规则的右开终点按微秒精度包含该收盘时刻，行情窗口不延长。该分钟双均线模型在窗口终点后 1 纳秒的最终排空阶段明确到期剩余 GTC 限价单，返回 `EXPIRED` 并释放预留。保留实际持仓，最后一根发出的委托没有后续行情可供成交。
+
+[现货](../examples/strategy/weighted_spot_strategy.rs)与[永续](../examples/strategy/weighted_usdm_strategy.rs)权重组合入口读取[冻结修订](manual-backtest-strategy-validation.md#分钟权重组合)的原始信号，按研究相同的定点口径求和。空仓且组合为正时开多，持有多仓且组合为负时按实际持仓清仓。零值、缺值、已有在途委托或已满足方向时维持。永续只用单向多仓，卖出须为 `ReduceOnly`。两市场期末都只让剩余挂单到期，保留实际仓位。
 
 - 现货作者仍返回维持或目标总数量。Runtime 核对持仓与在途委托，只对尚未覆盖的差额生成意图。买、卖限价分别冻结在执行政策中，按方向生成限价单后再进入准入和风控。维持不补单，未知订单先对账，反向在途单须等撤单与途中成交确认后重新核量。
 - 永续沿用受信 Rust 原生回调的显式合约限价意图，按冻结方向和价格核对开平、仓位方向与数量。单向净仓平仓必须带 `ReduceOnly`，不得从现货目标数量推断开平。

@@ -248,6 +248,55 @@ impl<'a> CallbackBook<'a> {
 }
 
 // 根据留存的规范数值、预热边界和订单簿核对决策，不重新运行策略或因子。
+fn factor_value(
+    run: &Run<'_>,
+    values: &Value,
+    index: usize,
+    number: usize,
+) -> Result<Option<OnlyDecimal>> {
+    let expr = &run.factors[index].expression;
+    let name = expr.name();
+    if number < expr.expr().minimum_observations() {
+        require(values.get(name) == Some(&Value::Null), "MINUTE_WARMUP")?;
+        return Ok(None);
+    }
+    let v = decimal(values, name)?;
+    require(
+        canonical_decimal(&v).as_deref() == values[name].as_str(),
+        "MINUTE_FACTOR_DECIMAL",
+    )?;
+    Ok(Some(v))
+}
+
+fn blend_direction(run: &Run<'_>, row: &Value, number: usize) -> Result<(bool, bool)> {
+    let values = &row["factors"];
+    require(
+        values
+            .as_object()
+            .is_some_and(|v| v.len() == run.factors.len()),
+        "MINUTE_BLEND_FACTORS",
+    )?;
+    let signals = run
+        .factors
+        .iter()
+        .enumerate()
+        .map(|(index, factor)| {
+            Ok((
+                factor.expression.name().to_owned(),
+                factor_value(run, values, index, number)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let signal = checked(crate::admission::blend_value(
+        run.definition.params(),
+        &signals,
+    ))?;
+    Ok(match signal {
+        Some(v) if !v.is_zero() => (!v.is_negative(), v.is_negative()),
+        _ => (false, false),
+    })
+}
+
 fn mean_target(
     run: &Run<'_>,
     row: &Value,
@@ -255,20 +304,7 @@ fn mean_target(
 ) -> Result<(&'static str, Option<String>)> {
     let values = &row["factors"];
     checked(exact_fields(values, &["fast", "slow"]))?;
-    let read = |index: usize| -> Result<Option<OnlyDecimal>> {
-        let expr = &run.factors[index].expression;
-        let name = expr.name();
-        if number < expr.expr().minimum_observations() {
-            require(values[name].is_null(), "MINUTE_WARMUP")?;
-            return Ok(None);
-        }
-        let v = decimal(values, name)?;
-        require(
-            canonical_decimal(&v).as_deref() == values[name].as_str(),
-            "MINUTE_MEAN_DECIMAL",
-        )?;
-        Ok(Some(v))
-    };
+    let read = |index| factor_value(run, values, index, number);
     Ok(match (read(0)?, read(1)?) {
         (Some(fast), Some(slow)) if fast > slow => (
             "快线高于慢线",
@@ -319,6 +355,7 @@ fn check_observations(
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
+    let blend = run.model.get("weights_q18").is_some();
     for index in 0..run.replay.len() {
         let (bar, identity) = checked(bars.get_with_identity(index))?;
         let row = &observed.next().ok_or("MINUTE_RETAINED_COUNT")??;
@@ -332,7 +369,7 @@ fn check_observations(
             "intent",
             "input_identity",
         ];
-        if mean {
+        if mean || blend {
             fields.push("factors");
         }
         checked(exact_fields(row, &fields))?;
@@ -386,11 +423,20 @@ fn check_observations(
                 blocked,
             )
         } else {
-            let open =
-                book.pending.is_none() && book.long.is_none() && run.model["open_at_ns"] == at;
-            let close =
-                book.pending.is_none() && book.long.is_some() && run.model["close_at_ns"] == at;
+            let (want_open, want_close) = if blend {
+                blend_direction(run, row, index + 1)?
+            } else {
+                (
+                    run.model["open_at_ns"] == at,
+                    run.model["close_at_ns"] == at,
+                )
+            };
+            let open = book.pending.is_none() && book.long.is_none() && want_open;
+            let close = book.pending.is_none() && book.long.is_some() && want_close;
             let reason = match (spot, open, close) {
+                (_, true, _) if blend => "blend-open",
+                (_, _, true) if blend => "blend-close",
+                (_, _, _) if blend => "blend-hold",
                 (true, true, _) => "open-spot",
                 (true, _, true) => "close-spot",
                 (true, _, _) => "hold-spot",
@@ -437,15 +483,21 @@ fn check_observations(
             require(row["intent"].is_null(), "MINUTE_HOLD_INTENT")?;
         }
     }
-    if mean {
+    if mean || blend {
         for input in &inputs[prefix..] {
             if !spot && input.is_number() {
                 continue;
             }
             if input["op"] == "TERMINAL" {
+                // 永续保留券商原报文，现货的执行输入另带规范化 outcome。
+                let outcome = if spot {
+                    &input["payload"]["outcome"]
+                } else {
+                    &input["payload"]["broker"]["record"]["kind"]
+                };
                 require(
                     input["time"] == run.terminal_at
-                        && input["payload"]["outcome"] == "EXPIRED"
+                        && outcome == "EXPIRED"
                         && book
                             .pending
                             .is_some_and(|p| p["order"] == input["payload"]["order"]),

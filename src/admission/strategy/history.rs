@@ -264,6 +264,7 @@ pub(super) async fn observe_draft(
                 return Err(Error::Denied);
             }
             let (draft, digest) = saved_draft(subject, id, &original)?;
+            weighted::reopen(tx, subject, &draft["callback"]).await?;
             let state = authoring_state(tx, subject, id)
                 .await?
                 .ok_or(Error::MissingEvidence)?;

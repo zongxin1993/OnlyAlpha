@@ -26,6 +26,168 @@ const DECEMBER: i64 = 1_796_083_200_000;
 const DAY_MS: i64 = 86_400_000;
 pub(crate) const VERSION: &str = "official-minute-usdm-2026-12-01-v1";
 
+// 受控三因子策略。刻意将 close 绑定到五期均线，证明该别名不会覆盖成交柱收盘价。
+pub(crate) fn bind_weighted(request: &mut Value) {
+    use super::{FactorBinding, StrategyDefinition, StrategyParameter, StrategySchedule};
+    use crate::admission::{SPOT_BLEND_ENTRY, USDM_BLEND_ENTRY};
+    use onlyalpha_calculation::factor_expr::FactorExpr;
+    let entry = if request["profile"] == super::SPOT {
+        SPOT_BLEND_ENTRY
+    } else {
+        USDM_BLEND_ENTRY
+    };
+    let original = StrategyDefinition::from_record(&request["definition"]).unwrap();
+    let mut params = original.params().clone();
+    params.remove("open_at_ns");
+    params.remove("close_at_ns");
+    if entry == SPOT_BLEND_ENTRY {
+        params.insert(
+            "sell_limit".into(),
+            StrategyParameter::Decimal("59600".parse().unwrap()),
+        );
+    }
+    let mut records = json!({});
+    for (name, expr, tenths) in [
+        ("close", "Mean($close, 5)", 3_i64),
+        ("fast", "$close", 2),
+        ("slow", "Mean($close, 20)", -5),
+    ] {
+        let expression = FactorExpr::compile(expr).unwrap();
+        records[name] =
+            json!({"expression": expression.canonical(), "revision": sha256_hex(expr.as_bytes())});
+        params.insert(
+            format!("weight_q18_{name}"),
+            StrategyParameter::Integer(tenths * 100_000_000_000_000_000),
+        );
+    }
+    let factors = crate::admission::minute_factors(entry, &records, 4320).unwrap();
+    let manifest = super::registry_for_executable(super::executable_fingerprint().unwrap())
+        .unwrap()
+        .artifact_manifest(entry)
+        .unwrap();
+    let definition = StrategyDefinition::new(
+        StrategySchedule::InstrumentBarClose,
+        sha256_hex(&manifest),
+        factors
+            .iter()
+            .map(|factor| {
+                (
+                    factor.expression.name().to_owned(),
+                    FactorBinding {
+                        revision: factor.revision.clone(),
+                        expression_sha256: factor.expression_sha256(),
+                    },
+                )
+            })
+            .collect(),
+        params,
+        original.input().clone(),
+    )
+    .unwrap()
+    .to_record();
+    let model = super::run_model(
+        request["profile"].as_str().unwrap(),
+        &request["model"]["source_rules"],
+        &definition,
+        Some(&request["model"]["initial_cash"]),
+        request["start_ns"].as_i64().unwrap(),
+        request["end_ns"].as_i64().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(model["entry_point"], entry);
+    assert!(model.get("open_at_ns").is_none() && model.get("close_at_ns").is_none());
+    request["definition"] = definition;
+    request["model"] = model;
+    request["factors"] = records;
+}
+
+// 使用真实回调，空仓验证账户不接受订单。分页重开仍须与向量计算及中点恢复逐行一致。
+pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteReplay) {
+    let model = &request["model"];
+    let (callback, factors) = crate::admission::minute_callback(
+        model["entry_point"].as_str().unwrap(),
+        request["artifact"].as_str().unwrap(),
+        &request["definition"],
+        &request["factors"],
+        replay,
+        &super::calendar(request["profile"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let report = crate::worker::spot::validate_minute(
+        replay,
+        &callback,
+        &factors,
+        &model["initial_cash"].as_str().unwrap().parse().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["minimum_observations"], json!([5, 1, 20]));
+    assert_eq!(report["complete_rows"], 4301);
+    assert_eq!(report["callback_count"], 4320);
+}
+
+// 12 月 3 日 00:20 第一个有效信号为正，00:43 转负。两市场首次卖单都需等待多根柱，
+// 成交当根回调即重新开多。第二笔卖单未触价，跨两个日界仍只挂一笔，排空时到期。
+pub(crate) fn check_weighted_events(events: &[&Value], spot: bool) {
+    let sell = if spot { 106_i64 } else { 123 };
+    check_weighted_orders(
+        events,
+        spot,
+        &[
+            (20, 21, "BUY", "59900.00"),
+            (43, sell, "SELL", "59600.00"),
+            (sell, sell + 1, "BUY", "59900.00"),
+        ],
+        (133, "SELL"),
+    );
+}
+
+pub(crate) fn check_weighted_orders(
+    events: &[&Value],
+    spot: bool,
+    trades: &[(i64, i64, &str, &str)],
+    last: (i64, &str),
+) {
+    let start = (DECEMBER + 2 * DAY_MS) * 1_000_000;
+    let at = |minute| start + minute * super::MINUTE;
+    let mut admits = events.iter().filter(|row| row["op"] == "ADMIT");
+    let mut fills = events.iter().filter(|row| row["op"] == "FILL");
+    for &(decision, filled, side, price) in trades {
+        let order = admits.next().unwrap();
+        assert_eq!(order["time"], at(decision));
+        let request = &order["payload"]["request"];
+        assert_eq!(request["side"], side);
+        let row = fills.next().unwrap();
+        assert_eq!(row["payload"]["order"], order["payload"]["order"]);
+        let broker = if spot {
+            &row["broker_record"]
+        } else {
+            &row["payload"]["broker"]["record"]
+        };
+        let fill = &broker["payload"]["fill"];
+        assert_eq!(fill["ts_event"]["unix_nanos"], at(filled));
+        assert_eq!(fill["price"]["value"], price);
+        assert_eq!(
+            fill["quantity"]["value"],
+            if spot { "0.00300" } else { "0.002" }
+        );
+    }
+    let pending = admits.next().unwrap();
+    assert_eq!(pending["time"], at(last.0));
+    assert_eq!(pending["payload"]["request"]["side"], last.1);
+    assert!(admits.next().is_none() && fills.next().is_none());
+    let mut terminals = events.iter().filter(|row| row["op"] == "TERMINAL");
+    let expired = terminals.next().unwrap();
+    assert!(terminals.next().is_none());
+    assert_eq!(expired["payload"]["order"], pending["payload"]["order"]);
+    assert_eq!(expired["time"], at(4320) + if spot { 1 } else { 1000 });
+    let status = if spot {
+        &expired["payload"]["outcome"]
+    } else {
+        &expired["payload"]["broker"]["record"]["kind"]
+    };
+    assert_eq!(status, "EXPIRED");
+}
+
 // 仅给本组固定摘要的离线输入计逻辑字节，未计分配器、树节点空位和调用方另存的历史。
 // 与插件的 official_day::verified_csv 一致。解压时同时保留 ZIP、校验文件和临时 CSV，
 // 日档 open 还会复制 CSV。归档本身按成员上限和最长月份的分钟索引单独预留。
@@ -126,6 +288,11 @@ fn days() -> impl Iterator<Item = Day> {
             funding_sha,
         }
     })
+}
+
+// 三日快测和扩窗共用 12 月 6 日零点这个右开边界。资金费重开时使用相同日档。
+fn daily_tail(count: usize) -> impl Iterator<Item = Day> {
+    days().skip(PINS.len().saturating_sub(count))
 }
 
 impl Day {
@@ -326,7 +493,7 @@ pub(super) fn read(
     count: usize,
     mut consume: impl FnMut(i64, Vec<Value>, Value),
 ) {
-    assert!((5..=730).contains(&count));
+    assert!(matches!(count, 3 | 5..=730));
     let catalog = Catalog::new(pool, root);
     let mut next = DECEMBER - (count as i64 - 5) * DAY_MS;
     let mut deliver = |day, bars, references| {
@@ -351,9 +518,9 @@ pub(super) fn read(
             );
         });
     } else {
-        assert_eq!(count, 5);
+        assert!(matches!(count, 3 | 5));
     }
-    for day in days() {
+    for day in daily_tail(count) {
         day.visit(pool, &catalog.instrument, &mut deliver).unwrap();
     }
     assert_eq!(next, DECEMBER + 5 * DAY_MS);
@@ -482,7 +649,7 @@ impl Catalog {
         if self.root.is_some() {
             self.prefix_funding(count, &mut consume);
         }
-        for day in days() {
+        for day in daily_tail(count) {
             let _page = self
                 .pool
                 .try_reserve(MemoryCharge::workspace(3 * ROW))

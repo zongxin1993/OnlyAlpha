@@ -237,6 +237,18 @@ fn assert_worker_capabilities(descriptor: &Value) {
         assert_eq!(e["profile"], profile);
         assert_eq!(e["market"], market);
         assert_eq!(e["execution_config_version"], config);
+        assert_eq!(
+            e["strategy_entries"],
+            if index == 2 {
+                json!([
+                    "official_minute_spot_round_trip",
+                    "moving_average_strategy",
+                    "weighted_spot_strategy"
+                ])
+            } else {
+                json!(["official_minute_usdm_day_long", "weighted_usdm_strategy"])
+            }
+        );
         assert_eq!(e["account_checkpoint_version"], 5);
         assert_eq!(e["bars"], 12);
         assert_eq!(e["trades"], 2);

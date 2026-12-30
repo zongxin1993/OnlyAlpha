@@ -168,6 +168,7 @@ impl AdmissionService {
                     return Err(Error::MissingEvidence);
                 }
                 let callback = strategy::verify_strategy_origin(authority, subject, &input["origin"], true).await?;
+                strategy::verify_blend_instrument(authority.sql(),subject,&callback,&input["source"]["instrument_id"]).await?;
                 authorize_backtest_source(authority, subject, &input["source"]).await?;
                 let version = input["schema_version"].as_u64().ok_or(Error::Invalid)?;
                 if version == 4 {

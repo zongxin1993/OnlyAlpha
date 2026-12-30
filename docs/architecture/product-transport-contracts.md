@@ -60,7 +60,22 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 
 `POST /v1/research/blend` 或 MCP `research_blend` 返回 `method=TIME_SERIES_FACTOR_BLEND_V1`、`configuration_fingerprint`、组合报告 `combination` 和按别名升序排列的 `components`。每项含别名、权重、发布摘要 `publication` 及同样本分析 `analysis`。指纹为有序数组 `[method, entries]` 的规范 JSON 字节的 SHA-256，`entries` 为返回的成员逐项去除 `analysis`。仅改变请求顺序不改变指纹。标的、窗口、有序来源或预测周期不同或分段无交集时返回冲突。数值含义见[多因子组合与同样本对照](../research.md#多因子组合与同样本对照)。
 
-`POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend` 还需 `configuration_fingerprint`、`strategy_id` 和 `strategy_revision_fingerprint`。原配置与复算指纹不同则返回冲突。核对本人策略原修订后，`differences` 列出适用的 `market`（非现货）、`entry_point`（非双均线入口）、`aliases`（并非 fast 与 slow 两项）、`weights`（方向或数值不同）、`bindings`（因子、参数或图不符）。入口与别名一致时，`comparisons` 列出逐项核对结果。仅全部匹配时 `all_matched=true`，`handoff` 含原策略 ID、修订指纹和按别名固定的研究引用 `research`，否则为 null。检查不授予回测来源权限，不提交准备或执行命令，不替代回测后的逐分钟联合复核。
+`POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend` 还需 `configuration_fingerprint`、`strategy_id` 和 `strategy_revision_fingerprint`。原配置与复算指纹不同则返回冲突。核对本人策略原修订后，`differences` 列出适用的 `market`（市场或标的不符）、`entry_point`（定时入口）、`configuration`（与策略冻结的组合不同）、`aliases`（别名集合不同）、`weights`（方向或数值不同）、`bindings`（因子、参数或图不符）。入口与别名一致时，`comparisons` 列出逐项核对结果。仅全部匹配时 `all_matched=true`，`handoff` 含原策略 ID、修订指纹和按别名固定的研究引用 `research`，否则为 null。检查不授予回测来源权限，不提交准备或执行命令，不替代回测后的逐分钟联合复核。
+
+### 保存与查询组合版本
+
+下表各接口均使用 POST，路径相对于 `/v1/research/blends/`。只处理当前主体的组合。保存前以原研究复算组合，读取时按当前凭据逐项复核原来源和发布。任一项缺证或无权访问，整次拒绝。
+
+| 路径 | MCP 工具 | 权限 | 请求字段 |
+| --- | --- | --- | --- |
+| `save` | `save_research_blend` | `operate` | `command_id`、`blend_id`、`expected_revision_fingerprint`、`configuration_fingerprint`、原请求的 `components` |
+| `observe` | `observe_research_blend` | `observe` | 原保存的 `command_id` |
+| `inspect` | `inspect_research_blend` | `observe` | `blend_id`、`revision_fingerprint` |
+| `history` | `research_blend_history` | `observe` | `blend_id`、`limit`、`cursor` |
+
+组合 ID 形如 `private.blend.trend_1`，总长不超过 512 字节。前缀后的首字符为小写英文字母，各段由小写英文字母和数字组成，可用点、下划线或短横线分隔。首版父指纹显式传 null，续存时传当前最新修订指纹。原命令与原意图可重复查证，父版过时或同命令意图变化时拒绝。回执未知时先查原命令。
+
+前三项返回同一版本结构，含命令、组合 ID、修订与父修订指纹、原配置指纹、市场、标的和按别名排序的权重与研究发布摘要。历史按父链从新到旧返回 `items`，每页 1 至 32 项。首次 `cursor` 为 null，后续传回 `next_cursor`。游标绑定空间、主体、来源权限、组合 ID、页长、最新修订和末项，版本追加或可见范围变化后从首页重新查询。
 
 ### 研究历史
 
@@ -84,7 +99,7 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 
 ### 策略详情与研究对照
 
-`POST /v1/strategies/inspect` 与 MCP `inspect_strategy` 按本人 `strategy_id` 和 `strategy_revision_fingerprint` 查指定发布。核对原保存、发布和父修订链，按别名重新绑定原因子。返回父修订指纹（首版为 null）、入口、定义指纹和 `factors`。每项列出别名、因子 ID 与修订、精确有效参数 JSON 文本、参数指纹、计算图指纹、表达式摘要和预热行数。相同修订在不同别名上分别计算。
+`POST /v1/strategies/inspect` 与 MCP `inspect_strategy` 按本人 `strategy_id` 和 `strategy_revision_fingerprint` 查指定发布。核对原保存、发布和父修订链，按别名重新绑定原因子。返回父修订指纹（首版为 null）、入口、定义指纹和 `factors`。每项列出别名、因子 ID 与修订、精确有效参数 JSON 文本、参数指纹、计算图指纹、表达式摘要和预热行数。相同修订在不同别名上分别计算。权重组合策略还返回 `blend`，含 `blend_id`、`blend_revision_fingerprint`、`configuration_fingerprint` 和按别名列出的十进制字符串 `weights`。
 
 `POST /v1/strategies/compare-research` 与 MCP `compare_strategy_research` 在相同策略选择上增加 `research` 数组。每个别名恰好对应一个 `alias`、`run_id`、`publication_fingerprint` 组成的对象，顺序不限。按当前主体和凭据核对每份研究的全部行情来源、指定 Run 的成功发布、原冻结绑定和完整成员。缺项、重复别名、无权访问、错发布或缺证时整次拒绝，不交付部分结论。
 
@@ -104,7 +119,7 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 
 调用 `POST /v1/factors/validate` 核对精确参数的 READY 证书时，响应中的 `factor_revision_fingerprint` 和 `expression_sha256` 对应策略输入的修订和表达式绑定。对同一 SMA 修订，分别传入 `{"period":{"integer":"5"}}` 和 `{"period":{"integer":"20"}}` 作为 `parameters`，使用各自返回的绑定摘要。只读查询不会构建或发布因子。
 
-分钟准备可指定 `initial_cash` 十进制字符串。通过 `strategy_id` 与 `strategy_revision_fingerprint` 选择已发布的定时策略或[现货分钟双均线](../manual-backtest-strategy-validation.md#现货分钟双均线)。因子、周期和交易参数由所选策略修订冻结，请求不能覆盖。HTTP 的 `source` 使用单修订的三个身份字段，或使用[跨修订选择](../market_data_source.md#分段增量导入和跨修订读取)的 `parts`，两种输入互斥。各层 UTC 纳秒均传十进制字符串。服务端推导 `kind` 和一分钟 `bar_semantic`。跨修订时，统计响应的 `market_data_revision_fingerprint` 返回整份有序选择的回放摘要，原行情修订逐项留在作业规格中。
+分钟准备可指定 `initial_cash` 十进制字符串。通过 `strategy_id` 与 `strategy_revision_fingerprint` 选择已发布的定时策略、[现货分钟双均线](../manual-backtest-strategy-validation.md#现货分钟双均线)或[分钟权重组合](../manual-backtest-strategy-validation.md#分钟权重组合)。因子、周期和交易参数由所选策略修订冻结，请求不能覆盖。HTTP 的 `source` 使用单修订的三个身份字段，或使用[跨修订选择](../market_data_source.md#分段增量导入和跨修订读取)的 `parts`，两种输入互斥。各层 UTC 纳秒均传十进制字符串。服务端推导 `kind` 和一分钟 `bar_semantic`。跨修订时，统计响应的 `market_data_revision_fingerprint` 返回整份有序选择的回放摘要，原行情修订逐项留在作业规格中。
 
 准备时明确选择市场和 profile，按[原准备](../manual-backtest-strategy-validation.md#双市场分钟模型)核对标的、策略修订、行情、规则、模拟配置、发布清单和 Runtime Generation。现货有两种撮合语义，不能仅凭市场或标的猜测 profile。未接入的能力明确拒绝，禁止退回下一开盘模型。
 

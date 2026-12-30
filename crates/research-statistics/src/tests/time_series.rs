@@ -296,6 +296,10 @@ fn blend_rounds_the_full_signed_sum_once_at_q18() {
     ] {
         let report = Descriptive::blend(&[(&constant(a), "0.5"), (&constant(b), "0.5")]).unwrap();
         assert_eq!(
+            Descriptive::weighted_signal(&[(a, "0.5"), (b, "0.5")]).unwrap(),
+            expected
+        );
+        assert_eq!(
             report["combination"]["boundaries"],
             json!([expected, expected, expected, expected])
         );
@@ -307,6 +311,12 @@ fn blend_rounds_the_full_signed_sum_once_at_q18() {
         (&inputs[2], "-0.5"),
     ];
     let report = Descriptive::blend(&weighted).unwrap();
+    assert_eq!(
+        Descriptive::weighted_signal(&[("3", "0.2"), ("20", "0.3"), ("8", "-0.5")]).unwrap(),
+        "2.6"
+    );
+    assert!(Descriptive::weighted_signal(&[("0", "0.5"), ("0", "-0.4")]).is_err());
+    assert!(Descriptive::weighted_signal(&[("0", "0.5"), ("1e-5", "-0.5")]).is_err());
     assert_eq!(
         report["combination"]["boundaries"],
         json!(["2.6", "2.6", "2.6", "2.6"])

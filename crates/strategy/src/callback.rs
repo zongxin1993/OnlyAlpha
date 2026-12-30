@@ -76,14 +76,22 @@ pub trait InstrumentStrategy: Sized {
     const INSTANCE: Self;
     const FACTORS: &'static [&'static str];
 
+    /// 因子声明来自作者静态表或冻结参数，不能从待核验的绑定表反推。
+    fn declared_factors(
+        _params: &BTreeMap<String, StrategyParameter>,
+    ) -> StrategyResult<Vec<&str>> {
+        Ok(Self::FACTORS.to_vec())
+    }
+
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision>;
 }
 
 type InstrumentCallback = fn(&InstrumentContext<'_>) -> StrategyResult<InstrumentDecision>;
+type FactorDeclaration = fn(&BTreeMap<String, StrategyParameter>) -> StrategyResult<Vec<&str>>;
 
 pub struct NativeInstrumentEntry {
     name: &'static str,
-    factors: &'static [&'static str],
+    factors: FactorDeclaration,
     callback: InstrumentCallback,
 }
 
@@ -91,7 +99,7 @@ impl NativeInstrumentEntry {
     pub const fn of<S: InstrumentStrategy>() -> Self {
         Self {
             name: S::ENTRY_POINT,
-            factors: S::FACTORS,
+            factors: S::declared_factors,
             callback: |ctx| S::INSTANCE.on_bar(ctx),
         }
     }
@@ -213,8 +221,8 @@ impl NativeInstrumentRegistry {
     ) -> StrategyResult<NativeInstrumentStrategy> {
         let entry = self.bindings.entry(name)?;
         definition.verify_artifact(&self.artifact_manifest(name)?)?;
-        definition
-            .verify_declaration(StrategySchedule::InstrumentBarClose, entry.factors.to_vec())?;
+        let aliases = (entry.factors)(definition.params())?;
+        definition.verify_declaration(StrategySchedule::InstrumentBarClose, aliases)?;
         let execution = Self::execution_fingerprint(definition.fingerprint())?;
         Ok(NativeInstrumentStrategy {
             definition,
