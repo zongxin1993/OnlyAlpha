@@ -346,6 +346,27 @@ fn receipt(v: &Value) -> Result<Receipt, Fault> {
     })
 }
 
+// 原 Run 快照的序号是整数。单条查询和历史页共用同一种公开表示。
+fn encode_run_numbers(run: &mut Value) -> Result<(), Fault> {
+    for key in ["revision", "attempt_number"] {
+        if let Some(value) = run.get_mut(key).filter(|v| !v.is_null()) {
+            *value = value.as_i64().ok_or(Fault::INTEGRITY)?.to_string().into();
+        }
+    }
+    Ok(())
+}
+
+fn history(mut value: Value) -> Result<BacktestHistory, Fault> {
+    let items = value
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .ok_or(Fault::INTEGRITY)?;
+    for item in items {
+        encode_run_numbers(item.get_mut("run").ok_or(Fault::INTEGRITY)?)?;
+    }
+    decode(&value).map_err(|_| Fault::INTEGRITY)
+}
+
 async fn execute(app: &Application, call: &Call) -> ResultBody {
     let (mut v, hold) = app
         .execute(call.op, &call.body, call.access.writable)
@@ -360,6 +381,9 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                     | "backtest_trades"
                     | "backtest_curve"
                     | "compare_backtests"
+                    | "backtest_history"
+                    | "backtest_analysis"
+                    | "backtest_comparison"
             ) && e["code"] == "MISSING_EVIDENCE"
             {
                 Fault(409, "MISSING_EVIDENCE")
@@ -464,11 +488,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
             _ => return Err(Fault::INTEGRITY),
         }),
         "read_run" => {
-            for key in ["revision", "attempt_number"] {
-                if !v[key].is_null() {
-                    v[key] = v[key].as_i64().ok_or(Fault::INTEGRITY)?.to_string().into();
-                }
-            }
+            encode_run_numbers(&mut v)?;
             json!(Run::deserialize(v).map_err(|_| Fault::INTEGRITY)?)
         }
         "read_member" => {
@@ -484,6 +504,11 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "backtest_curve" => json!(decode::<BacktestCurve>(&v).map_err(|_| Fault::INTEGRITY)?),
         "compare_backtests" => {
             json!(decode::<BacktestComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "backtest_history" => json!(history(v)?),
+        "backtest_analysis" => json!(decode::<BacktestAnalysis>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "backtest_comparison" => {
+            json!(decode::<BacktestComparisonPage>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         _ => return Err(Fault::DENIED),
     };

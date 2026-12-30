@@ -204,6 +204,18 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             compare_backtests::CONTRACT,
             "比较两份固定回测发布的输入、策略参数和因子绑定。仅输入相同时提供右侧减左侧的结果差额。",
         ),
+        (
+            backtest_history::CONTRACT,
+            "查询本人的回测历史，可按策略、版本、市场、状态及样本窗口筛选。未使用的条件和首次 cursor 显式传 null。",
+        ),
+        (
+            backtest_analysis::CONTRACT,
+            "分析固定回测发布的闭仓周期、胜率、盈亏与未平仓头寸。首次 cursor 传 null，后续传原 next_cursor。",
+        ),
+        (
+            backtest_comparison::CONTRACT,
+            "对比 2 至 8 个不同 Run 的资金曲线和收盘风险。按请求顺序对齐收盘时间，未覆盖时刻为 null。首次 cursor 传 null。",
+        ),
     ]
     .into_iter()
     .map(|(contract, description)| {

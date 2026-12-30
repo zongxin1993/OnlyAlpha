@@ -23,10 +23,12 @@ pub(crate) use research::{
 };
 mod backtest;
 pub use backtest::BacktestPreparationObservation;
+pub(crate) use backtest::check_selection as check_backtest_selection;
 pub(crate) use backtest::validate_input as validate_backtest_input;
 pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_manual_decision};
 pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_plan};
 mod strategy;
+pub(crate) use strategy::strategy_id;
 mod strategy_view;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};

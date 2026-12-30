@@ -497,6 +497,55 @@ pub(crate) async fn acquire(
     Ok(json!({"source":source,"seals":sealed}))
 }
 
+/// 只供已核实原受理归属的本人历史使用。单笔查询仍统一隐藏无权和封存不符。
+pub(crate) async fn run_visible(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    source: &Value,
+) -> Result<bool> {
+    let access = check_run_source_access(tx, subject, source).await;
+    history_visibility(source, access, async |part: &Value| {
+        super::require_subject_source_grant(tx, subject, part).await
+    })
+    .await
+}
+
+async fn history_visibility(
+    source: &Value,
+    access: Result<()>,
+    mut grant: impl AsyncFnMut(&Value) -> Result<()>,
+) -> Result<bool> {
+    match access {
+        Ok(()) => return Ok(true),
+        Err(Error::Denied) => {}
+        Err(error) => return Err(error),
+    }
+    // 只有拒绝时才在同一事务中澄清授权。全部授权完整也不能放行原件未通过的 Run。
+    let parts = if source.get("kind").is_none() {
+        vec![source.clone()]
+    } else {
+        super::recorded_parts(source)?
+    };
+    let roles = if source["expected_type_id"] == CONTRACT {
+        ROLES.as_slice()
+    } else {
+        &[]
+    };
+    for mut part in parts {
+        for role in std::iter::once(None).chain(roles.iter().copied().map(Some)) {
+            if let Some(role) = role {
+                part["source_id"] = json!(role_source(role));
+            }
+            match grant(&part).await {
+                Ok(()) => {}
+                Err(Error::Denied) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Err(Error::MissingEvidence)
+}
+
 /// This is the access barrier for Run operations. Standalone trade BAR reads
 /// continue to require just the BAR permission. No guest code runs on lookup.
 pub(crate) async fn check_run_source_access(
@@ -685,6 +734,70 @@ mod tests {
     use super::*;
     use crate::memory::{MemoryCharge, MemoryManager};
     use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBarSemantic};
+
+    #[tokio::test]
+    async fn history_skips_only_explicitly_denied_original_grants() {
+        let spot = json!({"source_id":"bar","expected_type_id":"spot"});
+        for access in [Ok(()), Err(Error::Corrupt), Err(Error::Unavailable)] {
+            assert_eq!(
+                history_visibility(&spot, access, async |_| panic!("不应重查授权")).await,
+                access.map(|()| true)
+            );
+        }
+        let denied = Err(Error::Denied);
+        assert_eq!(
+            history_visibility(&spot, denied, async |part: &Value| {
+                assert_eq!(part, &spot);
+                Ok(())
+            })
+            .await,
+            Err(Error::MissingEvidence)
+        );
+        assert_eq!(
+            history_visibility(&spot, denied, async |_| denied).await,
+            Ok(false)
+        );
+        assert_eq!(
+            history_visibility(&spot, denied, async |_| Err(Error::Unavailable)).await,
+            Err(Error::Unavailable)
+        );
+
+        // 模拟两个连续交易日。原件断链时仍按每日的原修订核对成交柱及三种参考价角色。
+        let (range, _, _) = simulated_daily_references(2);
+        let mut seen = Vec::new();
+        let visible = history_visibility(&range, denied, async |part: &Value| {
+            let role = text(part, "source_id")?;
+            seen.push((
+                part["integration_revision_fingerprint"].clone(),
+                role.to_owned(),
+            ));
+            if part["start_ns"] == DAY * NS && role == "binance.usdm.funding.archive" {
+                return denied;
+            }
+            Ok(())
+        })
+        .await;
+        assert_eq!(visible, Ok(false));
+        assert_eq!(seen.len(), 8);
+        for (day, keys) in seen.as_chunks::<4>().0.iter().enumerate() {
+            for ((revision, role), expected) in keys.iter().zip([
+                CONTRACT,
+                "binance.usdm.mark.archive",
+                "binance.usdm.index.archive",
+                "binance.usdm.funding.archive",
+            ]) {
+                assert_eq!(
+                    revision,
+                    &range["parts"][day]["integration_revision_fingerprint"]
+                );
+                assert_eq!(role, expected);
+            }
+        }
+        assert_eq!(
+            history_visibility(&range, denied, async |_| Ok(())).await,
+            Err(Error::MissingEvidence)
+        );
+    }
 
     // 受控 UTC 时钟，每日独立修订。只模拟行身份与封存，不代表实际行情。
     pub(crate) fn simulated_daily_references(days: i64) -> (Value, Value, Value) {

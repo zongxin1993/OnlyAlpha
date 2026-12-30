@@ -90,14 +90,24 @@ fn statistics(result: &Value, facts: &Value, benchmark: &Value, binding: &Value)
 }
 
 #[cfg(test)]
-pub(crate) fn check_minute_report(payload: &Value, perpetual: bool, days: usize) {
+pub(crate) fn check_minute_report(
+    payload: &Value,
+    perpetual: bool,
+    days: usize,
+    size: &str,
+) -> CurveRisk {
     use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
-    let (market, profile, equity, quantity, prices, n) = if perpetual {
+    // 期初分别为 1000 和 2500.25。手算 (期末权益 - 期初权益) / 期初权益，半偶至八位。
+    let (equity, quantity, change) = match (perpetual, size) {
+        (true, "0.002") => ("999.70851423", "0.002", "-0.00029149"),
+        (false, "0.003") => ("2430.88613000", "0.00300", "-0.02774277"),
+        (false, "0.004") => ("2407.76484000", "0.00400", "-0.03699036"),
+        _ => panic!("未登记这个样本的成交与权益预期"),
+    };
+    let (market, profile, prices, n) = if perpetual {
         (
             "BINANCE_USDM",
             MINUTE_USDM_PROFILE,
-            "999.70851423",
-            "0.002",
             ["45200.00", "45100.00"],
             2,
         )
@@ -105,14 +115,12 @@ pub(crate) fn check_minute_report(payload: &Value, perpetual: bool, days: usize)
         (
             "BINANCE_SPOT",
             MINUTE_SPOT_PROFILE,
-            "2430.88613000",
-            "0.00300",
             ["59900.00", "59000.00"],
             15,
         )
     };
     let count = days * 1440;
-    let stats = statistics(
+    let mut stats = statistics(
         &payload["economic_result"],
         &payload["execution_facts"],
         &payload["close_curve"]["benchmark"],
@@ -172,6 +180,53 @@ pub(crate) fn check_minute_report(payload: &Value, perpetual: bool, days: usize)
         }
     }
     assert_eq!(fees, amount(&stats["fees"]["USDT"]).unwrap());
+    // 仅在离线样本中以经济原件摘要标识输入，未向数据库签发发布。
+    stats["publication_fingerprint"] = json!(hash(&payload["economic_result"]));
+    stats["instrument_id"] = json!(if perpetual {
+        crate::integration::USDM_INSTRUMENT
+    } else {
+        "BTCUSDT.BINANCE"
+    });
+    stats["start_ns"] = json!(start.to_string());
+    stats["end_ns"] = json!("1796515200000000000");
+    let cycles = analysis::analyze(&members, &stats, 0, 4).unwrap();
+    assert_eq!(cycles["closed_count"], stats["closed_cycles"]);
+    assert_eq!(cycles["losing"], cycles["closed_count"]);
+    assert_eq!(cycles["win_rate"], "0");
+    assert!(cycles["payoff_ratio"].is_null());
+    assert_eq!(cycles["fees"], stats["fees"]["USDT"]);
+    if perpetual {
+        assert!(cycles["open_position"].is_null());
+        assert_eq!(cycles["items"][0]["gross_pnl"], "-0.20000000");
+        assert_eq!(cycles["net_pnl"], "-0.29030000");
+        assert_eq!(
+            amount(&cycles["net_pnl"]).unwrap() + amount(&stats["funding"]).unwrap(),
+            amount(&stats["final_equity"]).unwrap() - amount(&stats["initial_equity"]).unwrap()
+        );
+    } else {
+        let last = analysis::analyze(&members, &stats, 4, 4).unwrap();
+        assert_eq!(cycles["open_position"]["quantity"], size);
+        assert_eq!(cycles["items"].as_array().unwrap().len(), 4);
+        assert_eq!(last["items"].as_array().unwrap().len(), 3);
+        assert_eq!(last["items"][2]["cycle"], "7");
+        assert_eq!(last["net_pnl"], cycles["net_pnl"]);
+        assert_eq!(
+            amount(&cycles["net_pnl"]).unwrap(),
+            amount(&json!(size)).unwrap() * -6300
+        );
+    }
+    let first = curve::scan(&members, &stats, 0, 128).unwrap();
+    assert_eq!(first.summary["total_return"], change);
+    let remaining = (count - 1) % 128 + 1;
+    let tail = curve::scan(&members, &stats, first.last - remaining, 128).unwrap();
+    assert_eq!(first.points.len(), 128);
+    assert_eq!(tail.points.len(), remaining);
+    assert_eq!(first.summary, tail.summary);
+    assert_eq!(
+        amount(&tail.points.last().unwrap().1["nav"]).unwrap(),
+        amount(&stats["final_equity"]).unwrap()
+    );
+    first
 }
 
 fn axis_digest(rows: impl Iterator<Item = Result<Value>>) -> Result<String> {

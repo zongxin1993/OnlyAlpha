@@ -443,6 +443,27 @@ post!(
     BacktestComparison,
     "compare_backtests"
 );
+post!(
+    backtest_history,
+    "/v1/backtests/history",
+    BacktestHistoryQuery,
+    BacktestHistory,
+    "backtest_history"
+);
+post!(
+    backtest_analysis,
+    "/v1/backtests/analysis",
+    BacktestAnalysisQuery,
+    BacktestAnalysis,
+    "backtest_analysis"
+);
+post!(
+    backtest_comparison,
+    "/v1/backtests/comparison",
+    BacktestComparisonQuery,
+    BacktestComparisonPage,
+    "backtest_comparison"
+);
 
 pub(super) fn router() -> (Router<Transport>, OpenApi) {
     let (router, mut spec) = OpenApiRouter::new()
@@ -475,6 +496,9 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(backtest_trades))
         .routes(routes!(backtest_curve))
         .routes(routes!(compare_backtests))
+        .routes(routes!(backtest_history))
+        .routes(routes!(backtest_analysis))
+        .routes(routes!(backtest_comparison))
         .split_for_parts();
     // IntoResponses 引用错误体，显式注册共享 DTO 使每个引用均能在文档内解析。
     spec.components

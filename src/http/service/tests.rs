@@ -148,7 +148,7 @@ pub(super) fn invalid_strategy_queries(wire: &Value) -> Vec<Value> {
 }
 
 // 回环端只检验协议身份、精确文本和显式空值。正式经济结果由发布端核验。
-pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 4] {
+pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 7] {
     let pin = "a".repeat(64);
     let cursor = format!("1.{}", "b".repeat(64));
     let publication = json!({"run_id":ID,"publication_fingerprint":pin});
@@ -192,6 +192,37 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         "same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
         "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
             "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
+    let filters = json!({"strategy_id":null,"strategy_revision_fingerprint":null,"market":null,
+        "state":null,"start_ns":null,"end_ns":null,"limit":32,"cursor":null});
+    let history = json!({"items":[{
+        "run":{"kind":"BACKTEST","run_id":ID,"revision":"2","state":"COMPLETED","terminal":true,
+            "cancel_requested":false,"attempt_id":PREP,"attempt_number":"1","attempt_state":"SUCCEEDED",
+            "publication_fingerprint":pin},
+        "strategy_id":strategy["strategy_id"],"strategy_revision_fingerprint":strategy["strategy_revision_fingerprint"],
+        "market":statistics["market"],"profile":statistics["profile"],"instrument_id":statistics["instrument_id"],
+        "start_ns":statistics["start_ns"],"end_ns":statistics["end_ns"],"queued_at":"2026-12-07T01:02:03.123456Z"
+    }],"next_cursor":null});
+    let analysis = json!({"statistics":statistics,"offset":"0","next_cursor":null,"closed_count":"0",
+        "winning":"0","losing":"0","break_even":"0","win_rate":null,"profit_factor":null,"payoff_ratio":null,
+        "expectancy":null,"gross_pnl":"0.00000000","net_pnl":"0.00000000","fees":"0.00000000",
+        "open_position":{"opened_ns":"1796085000000000001","quantity":"0.00300","fees":"0.00000000"},"items":[]});
+    let other = json!({"run_id":"1c1dd957-907f-4a3d-b0f3-8798c2d9a1ed","publication_fingerprint":"9".repeat(64)});
+    let group = json!({"runs":[publication,other],"limit":1,"cursor":null});
+    let first = json!({"details":details,"input_differences":[],"total_return":"0.00000000",
+        "lowest_close_nav":"1000.00000000","worst_close_drawdown":null,"underwater_closes":"0",
+        "longest_underwater_closes":"0"});
+    let mut second = first.clone();
+    second["input_differences"] = json!(["start_ns", "bar_count", "dataset"]);
+    let second_stats = &mut second["details"]["statistics"];
+    second_stats["run_id"] = other["run_id"].clone();
+    second_stats["publication_fingerprint"] = other["publication_fingerprint"].clone();
+    second_stats["attempt_id"] = json!("c8a5a9fe-eaff-4c88-9e76-987cccd38b26");
+    second_stats["start_ns"] = json!("1796083320000000000");
+    second_stats["bar_count"] = json!("1438");
+    let mut point = curve["items"][0].clone();
+    point["timestamp_ns"] = json!("1796083260000000000");
+    let aligned = json!({"same_inputs":false,"series":[first,second],"offset":"0","total":"1440",
+        "next_cursor":cursor,"items":[{"timestamp_ns":point["timestamp_ns"],"points":[point,null]}]});
     [
         (
             "backtests/details",
@@ -217,6 +248,19 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
             compare,
             comparison,
         ),
+        ("backtests/history", "backtest_history", filters, history),
+        (
+            "backtests/analysis",
+            "backtest_analysis",
+            json!({"run_id":ID,"publication_fingerprint":pin,"limit":128,"cursor":null}),
+            analysis,
+        ),
+        (
+            "backtests/comparison",
+            "backtest_comparison",
+            group,
+            aligned,
+        ),
     ]
 }
 
@@ -230,6 +274,27 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
     let mut extra = wire.clone();
     extra["owner"] = json!("writer");
     invalid.push(extra);
+    if wire.get("state").is_some() {
+        for (key, value) in [
+            ("limit", json!(0)),
+            ("limit", json!(33)),
+            ("cursor", json!(format!("1.{}", "b".repeat(64)))),
+            ("strategy_id", json!("private.strategy.bad..name")),
+            ("strategy_revision_fingerprint", json!("F".repeat(64))),
+            ("state", json!("SUCCEEDED")),
+            ("start_ns", json!("01")),
+            ("end_ns", json!(-1)),
+        ] {
+            let mut body = wire.clone();
+            body[key] = value;
+            invalid.push(body);
+        }
+        let mut body = wire.clone();
+        body["start_ns"] = json!("1");
+        body["end_ns"] = json!("1");
+        invalid.push(body);
+        return invalid;
+    }
     for (key, value) in [
         ("run_id", json!("invalid")),
         ("publication_fingerprint", json!("A".repeat(64))),
@@ -237,6 +302,8 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
         let mut body = wire.clone();
         if wire.get("left").is_some() {
             body["right"][key] = value;
+        } else if wire.get("runs").is_some() {
+            body["runs"][1][key] = value;
         } else {
             body[key] = value;
         }
@@ -246,6 +313,24 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
         let mut body = wire.clone();
         body["left"]["owner"] = json!("writer");
         invalid.push(body);
+    }
+    if let Some(runs) = wire.get("runs") {
+        let mut body = wire.clone();
+        body["runs"][0]["owner"] = json!("writer");
+        invalid.push(body);
+        let mut duplicate = runs.clone();
+        duplicate[1]["run_id"] = runs[0]["run_id"].clone();
+        let too_many = (0..9)
+            .map(|i| {
+                json!({"run_id":format!("1c1dd957-907f-4a3d-b0f3-8798c2d9a1e{i}"),
+            "publication_fingerprint":format!("{i:064x}")})
+            })
+            .collect::<Vec<_>>();
+        for value in [json!([runs[0]]), duplicate, json!(too_many)] {
+            let mut body = wire.clone();
+            body["runs"] = value;
+            invalid.push(body);
+        }
     }
     if wire.get("cursor").is_some() {
         for (key, value) in [
@@ -351,6 +436,9 @@ fn check_report_responses() {
         (_, _, _, mut trades),
         (_, _, _, mut curve),
         (_, _, _, mut comparison),
+        (_, _, _, history_page),
+        (_, _, _, mut analysis),
+        (_, _, _, mut aligned),
     ] = report_examples();
     assert!(decode::<BacktestDetails>(&detail).is_ok());
     detail["strategy"]["factors"][0]["source_text"] = json!("private");
@@ -376,11 +464,49 @@ fn check_report_responses() {
     assert!(decode::<BacktestComparison>(&comparison).is_ok());
     comparison.as_object_mut().unwrap().remove("differences");
     assert!(decode::<BacktestComparison>(&comparison).is_err());
+    let mut original = history_page.clone();
+    original["items"][0]["run"]["revision"] = json!(2);
+    original["items"][0]["run"]["attempt_number"] = json!(1);
+    assert_eq!(json!(history(original.clone()).unwrap()), history_page);
+    original["items"][0]["run"] = json!({"kind":"BACKTEST","run_id":ID,"revision":0,
+        "state":"QUEUED","terminal":false,"cancel_requested":false,"attempt_id":null,
+        "attempt_number":null,"attempt_state":null,"publication_fingerprint":null});
+    let queued = json!(history(original.clone()).unwrap());
+    assert_eq!(queued["items"][0]["run"]["revision"], "0");
+    assert_eq!(
+        queued["items"][0]["run"].get("attempt_number"),
+        Some(&Value::Null)
+    );
+    original["items"][0]["run"]["owner"] = json!("writer");
+    assert!(history(original).is_err());
+    assert!(decode::<BacktestAnalysis>(&analysis).is_ok());
+    analysis["open_position"] = Value::Null;
+    analysis["items"] = json!([{"cycle":"1","opened_ns":"100","closed_ns":"200","holding_ns":"100",
+        "quantity":"0.001","gross_pnl":"1","fees":"0.002","net_pnl":"0.998","fill_count":"2"}]);
+    assert!(decode::<BacktestAnalysis>(&analysis).is_ok());
+    analysis["items"][0]["holding_ns"] = json!(100);
+    assert!(decode::<BacktestAnalysis>(&analysis).is_err());
+    assert!(decode::<BacktestComparisonPage>(&aligned).is_ok());
+    aligned["items"][0]["points"][1] = json!({});
+    assert!(decode::<BacktestComparisonPage>(&aligned).is_err());
+    aligned["items"][0]["points"][1] = Value::Null;
+    aligned["series"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("worst_close_drawdown");
+    assert!(decode::<BacktestComparisonPage>(&aligned).is_err());
 }
 
 #[test]
 fn strict_grants_and_exact_protocol_values() {
     check_report_responses();
+    let filters = json!({"strategy_id":"private.strategy.moving_average","strategy_revision_fingerprint":"e".repeat(64),
+        "market":"BINANCE_USDM","state":"CANCEL_REQUESTED","start_ns":"1796083200000000000",
+        "end_ns":"1796169600000000000","limit":1,"cursor":format!("{}.{}", "a".repeat(64), "b".repeat(64))});
+    assert_eq!(
+        routes::input::<BacktestHistoryQuery>(&filters).unwrap(),
+        filters
+    );
     let mut duplicate = config();
     duplicate[1]["token_sha256"] = duplicate[0]["token_sha256"].clone();
     assert!(grants(&duplicate.to_string()).is_err());

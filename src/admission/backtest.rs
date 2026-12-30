@@ -32,6 +32,7 @@ pub(super) use confirm::report_strategy;
 pub(crate) use confirm::{backtest_receipt, verify_backtest_candidate};
 pub(crate) use manual::verify_manual_decision;
 pub(super) use preparation::Supervisors;
+pub(crate) use preparation::check_selection;
 use tokio_postgres::Transaction;
 const KIND: RunCommandKind = RunCommandKind::Backtest;
 

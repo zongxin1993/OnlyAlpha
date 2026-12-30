@@ -18,6 +18,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Error>;
+mod comparison;
 
 struct Reference<'a> {
     run: CommandId,
@@ -36,22 +37,55 @@ fn identity(body: &Value) -> Result<Reference<'_>> {
     })
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Kind {
+    Trades,
+    Curve,
+    Analysis,
+}
+
 struct Page<'a> {
     reference: Reference<'a>,
-    trades: bool,
+    kind: Kind,
     limit: usize,
     cursor: Option<&'a str>,
     offset: usize,
 }
 
 enum Query<'a> {
+    History,
+    Comparison(comparison::Request<'a>),
     Details(Reference<'a>),
     Page(Page<'a>),
     Compare(Reference<'a>, Reference<'a>),
 }
 
+fn page_arguments(body: &Value) -> Result<(usize, Option<&str>, usize)> {
+    let limit = body["limit"]
+        .as_u64()
+        .filter(|n| (1..=128).contains(n))
+        .ok_or(Error::Invalid)? as usize;
+    if body["cursor"].is_null() {
+        return Ok((limit, None, 0));
+    }
+    let raw = text(&body["cursor"])?;
+    let (n, digest) = raw.split_once('.').ok_or(Error::Invalid)?;
+    let position = n
+        .parse::<usize>()
+        .ok()
+        .filter(|v| *v > 0 && v.to_string() == n)
+        .ok_or(Error::Invalid)?;
+    pin(&json!(digest))?;
+    Ok((limit, Some(raw), position))
+}
+
 fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
     match op {
+        "backtest_history" => {
+            crate::storage::publication::validate_history_query(body)?;
+            Ok(Query::History)
+        }
+        "backtest_comparison" => comparison::Request::parse(body).map(Query::Comparison),
         "backtest_details" => Ok(Query::Details(reference(body)?)),
         "compare_backtests" => {
             exact_fields(body, &["left", "right"])?;
@@ -60,31 +94,20 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                 reference(&body["right"])?,
             ))
         }
-        "backtest_trades" | "backtest_curve" => {
+        "backtest_trades" | "backtest_curve" | "backtest_analysis" => {
             exact_fields(
                 body,
                 &["run_id", "publication_fingerprint", "limit", "cursor"],
             )?;
-            let limit = body["limit"]
-                .as_u64()
-                .filter(|n| (1..=128).contains(n))
-                .ok_or(Error::Invalid)? as usize;
-            let (cursor, offset) = if body["cursor"].is_null() {
-                (None, 0)
-            } else {
-                let raw = text(&body["cursor"])?;
-                let (n, digest) = raw.split_once('.').ok_or(Error::Invalid)?;
-                let offset = n
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|v| *v > 0 && v.to_string() == n)
-                    .ok_or(Error::Invalid)?;
-                pin(&json!(digest))?;
-                (Some(raw), offset)
+            let (limit, cursor, offset) = page_arguments(body)?;
+            let kind = match op {
+                "backtest_trades" => Kind::Trades,
+                "backtest_curve" => Kind::Curve,
+                _ => Kind::Analysis,
             };
             Ok(Query::Page(Page {
                 reference: identity(body)?,
-                trades: op == "backtest_trades",
+                kind,
                 limit,
                 cursor,
                 offset,
@@ -110,7 +133,11 @@ impl Page<'_> {
             "BACKTEST_PAGE_V1",
             self.reference.run.as_str(),
             self.reference.fingerprint,
-            self.trades,
+            match self.kind {
+                Kind::Trades => Value::Bool(true),
+                Kind::Curve => Value::Bool(false),
+                Kind::Analysis => json!("closed_cycles"),
+            },
             self.limit,
             offset
         ]))?
@@ -132,16 +159,16 @@ impl Page<'_> {
         stats: &Value,
         rows: impl FnOnce(Range<usize>) -> std::result::Result<Vec<Value>, publication::Error>,
     ) -> std::result::Result<Value, publication::Error> {
-        let key = if self.trades {
-            "trade_count"
-        } else {
-            "bar_count"
+        let key = match self.kind {
+            Kind::Trades => "trade_count",
+            Kind::Curve => "bar_count",
+            Kind::Analysis => return Err(publication::Error::Integrity),
         };
         let total = count(&stats[key]).map_err(|_| publication::Error::Integrity)?;
         if self.offset >= total && self.cursor.is_some() {
             return Err(publication::Error::Mismatch);
         }
-        if (!self.trades && total == 0)
+        if (self.kind == Kind::Curve && total == 0)
             || stats["run_id"] != self.reference.run.as_str()
             || stats["publication_fingerprint"] != self.reference.fingerprint
         {
@@ -163,10 +190,27 @@ impl Page<'_> {
             "next_cursor":next,"items":items}),
         )
     }
+
+    fn analysis(&self, stats: &Value, mut summary: Value) -> Result<Value> {
+        let total = count(&summary["closed_count"])?;
+        let end = self.offset.saturating_add(self.limit).min(total);
+        if (self.cursor.is_some() && self.offset >= total)
+            || stats["run_id"] != self.reference.run.as_str()
+            || stats["publication_fingerprint"] != self.reference.fingerprint
+            || summary["items"].as_array().map(Vec::len) != end.checked_sub(self.offset)
+        {
+            return Err(Error::Corrupt);
+        }
+        summary["next_cursor"] = json!((end < total).then(|| self.token(end)).transpose()?);
+        summary["offset"] = json!(self.offset.to_string());
+        summary["statistics"] = stats.clone();
+        Ok(summary)
+    }
 }
 
 struct Detail {
     value: Value,
+    risk: Option<publication::CurveRisk>,
     // 分钟行情的辅助来源、规则等也必须相同。内部身份不带入公开响应。
     dataset: String,
 }
@@ -176,19 +220,28 @@ async fn details(
     subject: &AuthenticatedSubject,
     r: &Reference<'_>,
     manager: &MemoryManager,
+    curve: Option<(usize, usize)>,
 ) -> std::result::Result<Detail, Value> {
-    let (stats, binding, dataset) = {
+    let (stats, binding, dataset, risk) = {
         let original = publication::read_backtest(subject, &r.run, r.fingerprint, manager)
             .await
             .map_err(read_error)?;
         let dataset = original.dataset().map_err(read_error)?;
-        (original.statistics, original.binding, dataset)
+        let risk = curve
+            .map(|(after, limit)| original.curve_risk(after, limit))
+            .transpose()
+            .map_err(read_error)?;
+        (original.statistics, original.binding, dataset, risk)
     };
     let mut value = backtest::report_strategy(settings, subject, &r.run, &binding, &stats)
         .await
         .map_err(admission_error)?;
     value["statistics"] = stats;
-    Ok(Detail { value, dataset })
+    Ok(Detail {
+        value,
+        dataset,
+        risk,
+    })
 }
 
 async fn recheck(
@@ -219,8 +272,12 @@ pub(super) async fn read(
         return Err(admission_error(Error::Denied));
     }
     match parse(op, body).map_err(admission_error)? {
+        Query::History => crate::storage::publication::history(settings, subject, body)
+            .await
+            .map_err(|e| read_error(e.into())),
+        Query::Comparison(group) => group.read(settings, subject, manager).await,
         Query::Details(r) => {
-            let detail = details(settings, subject, &r, manager).await?;
+            let detail = details(settings, subject, &r, manager, None).await?;
             recheck(subject, &r, &detail.value).await?;
             Ok(detail.value)
         }
@@ -230,15 +287,24 @@ pub(super) async fn read(
             let original = publication::read_backtest(subject, &r.run, r.fingerprint, manager)
                 .await
                 .map_err(read_error)?;
-            page.render(&original.statistics, |range| {
-                original.rows(page.trades, range)
-            })
-            .map_err(read_error)
+            let value = if page.kind == Kind::Analysis {
+                let summary = original
+                    .analysis(page.offset, page.limit)
+                    .map_err(read_error)?;
+                page.analysis(&original.statistics, summary)
+                    .map_err(admission_error)?
+            } else {
+                page.render(&original.statistics, |range| {
+                    original.rows(page.kind == Kind::Trades, range)
+                })
+                .map_err(read_error)?
+            };
+            Ok(value)
         }
         Query::Compare(a, b) => {
             // 顺序冷读，右侧复核时不保留左侧四份原件。返回前再核对两边仍可读。
-            let left = details(settings, subject, &a, manager).await?;
-            let right = details(settings, subject, &b, manager).await?;
+            let left = details(settings, subject, &a, manager, None).await?;
+            let right = details(settings, subject, &b, manager, None).await?;
             recheck(subject, &a, &left.value).await?;
             recheck(subject, &b, &right.value).await?;
             compare(left, right).map_err(admission_error)
@@ -322,7 +388,7 @@ fn bindings(value: &Value) -> Result<BTreeMap<&str, &Value>> {
     Ok(map)
 }
 
-fn compare(left: Detail, right: Detail) -> Result<Value> {
+fn input_differences(left: &Detail, right: &Detail) -> Result<Vec<&'static str>> {
     let (a, b) = (&left.value, &right.value);
     let mut inputs = Vec::new();
     for (v, w, keys) in [
@@ -356,6 +422,12 @@ fn compare(left: Detail, right: Detail) -> Result<Value> {
     if left.dataset != right.dataset {
         inputs.push("dataset")
     }
+    Ok(inputs)
+}
+
+fn compare(left: Detail, right: Detail) -> Result<Value> {
+    let inputs = input_differences(&left, &right)?;
+    let (a, b) = (&left.value, &right.value);
     let same = inputs.is_empty();
     let deltas = same
         .then(|| differences(&a["statistics"], &b["statistics"]))
@@ -372,8 +444,10 @@ fn compare(left: Detail, right: Detail) -> Result<Value> {
 
 // 使用三日策略样本的冻结输入和独立复核后取得的统计。离线测试不签发数据库发布身份。
 #[cfg(test)]
-pub(crate) fn check_strategy_comparison(left: (Value, String), right: (Value, String)) {
-    let detail = |(value, dataset)| Detail { value, dataset };
+pub(crate) fn check_strategy_comparison(
+    left: (Value, String, publication::CurveRisk),
+    right: (Value, String, publication::CurveRisk),
+) {
     assert_ne!(
         left.0["statistics"]["run_id"],
         right.0["statistics"]["run_id"]
@@ -387,7 +461,44 @@ pub(crate) fn check_strategy_comparison(left: (Value, String), right: (Value, St
         left.0["strategy"]["definition_fingerprint"],
         right.0["strategy"]["definition_fingerprint"]
     );
-    let report = compare(detail(left), detail(right)).unwrap();
+    let runs = [&left.0, &right.0].map(|v| {
+        let stats = &v["statistics"];
+        json!({"run_id":stats["run_id"],"publication_fingerprint":stats["publication_fingerprint"]})
+    });
+    let body = json!({"runs":runs,"cursor":null,"limit":128});
+    let mut pair = [left, right].map(|(value, dataset, risk)| Detail {
+        value,
+        dataset,
+        risk: Some(risk),
+    });
+    let reports = pair
+        .iter_mut()
+        .map(|d| Detail {
+            value: d.value.clone(),
+            dataset: d.dataset.clone(),
+            risk: d.risk.take(),
+        })
+        .collect();
+    let matrix = comparison::Request::parse(&body)
+        .unwrap()
+        .render(reports)
+        .unwrap();
+    assert_eq!(matrix["total"], "4320");
+    assert_eq!(matrix["same_inputs"], true);
+    assert_eq!(matrix["series"].as_array().unwrap().len(), 2);
+    assert_ne!(
+        matrix["series"][0]["total_return"],
+        matrix["series"][1]["total_return"]
+    );
+    assert_eq!(matrix["items"].as_array().unwrap().len(), 128);
+    assert!(matrix["next_cursor"].is_string());
+    for row in matrix["items"].as_array().unwrap() {
+        for column in [0, 1] {
+            assert_eq!(row["points"][column]["timestamp_ns"], row["timestamp_ns"]);
+        }
+    }
+    let [left, right] = pair;
+    let report = compare(left, right).unwrap();
     assert_eq!(report["same_inputs"], true);
     assert_eq!(report["same_strategy_revision"], false);
     assert_eq!(report["changed_factor_bindings"], json!([]));
@@ -414,6 +525,34 @@ mod tests {
             panic!("应为分页请求")
         };
         page
+    }
+
+    #[test]
+    fn analysis_pages_pin_the_original_and_exclude_trade_cursors() {
+        let op = "backtest_analysis";
+        let stats = json!({"run_id":RUN,"publication_fingerprint":"a".repeat(64)});
+        let mut body = stats.clone();
+        body["limit"] = json!(2);
+        body["cursor"] = Value::Null;
+        let first = page(op, &body)
+            .analysis(&stats, json!({"closed_count":"3","items":[1,2]}))
+            .unwrap();
+        assert_eq!(first["statistics"], stats);
+        body["cursor"] = first["next_cursor"].clone();
+        assert_eq!(
+            page("backtest_trades", &body).validate_cursor(),
+            Err(Error::Conflict)
+        );
+        let next = page(op, &body);
+        next.validate_cursor().unwrap();
+        let summary = json!({"closed_count":"3","items":[3]});
+        let last = next.analysis(&stats, summary.clone()).unwrap();
+        assert_eq!(last["offset"], "2");
+        assert!(last["next_cursor"].is_null());
+        assert_eq!(
+            next.analysis(&json!({"run_id":OTHER}), summary),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]
@@ -464,8 +603,9 @@ mod tests {
         assert_eq!(validate_report_query(op, &body), Err(Error::Invalid));
     }
 
-    fn sample() -> Detail {
+    pub(super) fn sample() -> Detail {
         Detail {
+            risk: None,
             dataset: "a".repeat(64),
             value: json!({
                 "profile":"BTC_USDM_MINUTE_BACKTEST_V1","runtime_generation_fingerprint":"b".repeat(64),

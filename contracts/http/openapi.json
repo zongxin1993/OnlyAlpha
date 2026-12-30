@@ -1,6 +1,135 @@
 {
   "components": {
     "schemas": {
+      "BacktestAnalysis": {
+        "additionalProperties": false,
+        "properties": {
+          "break_even": {
+            "type": "string"
+          },
+          "closed_count": {
+            "type": "string"
+          },
+          "expectancy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fees": {
+            "type": "string"
+          },
+          "gross_pnl": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BacktestCycle"
+            },
+            "type": "array"
+          },
+          "losing": {
+            "type": "string"
+          },
+          "net_pnl": {
+            "type": "string"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset": {
+            "type": "string"
+          },
+          "open_position": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BacktestOpenPosition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "payoff_ratio": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profit_factor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "statistics": {
+            "$ref": "#/components/schemas/Statistics"
+          },
+          "win_rate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "winning": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "break_even",
+          "closed_count",
+          "expectancy",
+          "fees",
+          "gross_pnl",
+          "items",
+          "losing",
+          "net_pnl",
+          "next_cursor",
+          "offset",
+          "open_position",
+          "payoff_ratio",
+          "profit_factor",
+          "statistics",
+          "win_rate",
+          "winning"
+        ],
+        "type": "object"
+      },
+      "BacktestAnalysisQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "首次显式传 null。后续原样传回该发布、查询和页长对应的 next_cursor。",
+            "pattern": "^[1-9][0-9]*[.][0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "publication_fingerprint": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "limit",
+          "publication_fingerprint",
+          "run_id"
+        ],
+        "type": "object"
+      },
       "BacktestComparison": {
         "additionalProperties": false,
         "properties": {
@@ -55,6 +184,113 @@
           "right",
           "same_inputs",
           "same_strategy_revision"
+        ],
+        "type": "object"
+      },
+      "BacktestComparisonPage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BacktestComparisonRow"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset": {
+            "type": "string"
+          },
+          "same_inputs": {
+            "type": "boolean"
+          },
+          "series": {
+            "description": "按请求顺序返回各 Run 全窗口的详情和收盘风险指标。",
+            "items": {
+              "$ref": "#/components/schemas/BacktestSeries"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
+          "total": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "offset",
+          "same_inputs",
+          "series",
+          "total"
+        ],
+        "type": "object"
+      },
+      "BacktestComparisonQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "首次传 null。续页须保留发布引用、顺序及页长。",
+            "pattern": "^[1-9][0-9]*[.][0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "runs": {
+            "description": "每个 Run 只出现一次。第一项作为输入差异的对照基准。",
+            "items": {
+              "$ref": "#/components/schemas/BacktestPublication"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "cursor",
+          "limit",
+          "runs"
+        ],
+        "type": "object"
+      },
+      "BacktestComparisonRow": {
+        "additionalProperties": false,
+        "properties": {
+          "points": {
+            "description": "按请求顺序排列。该 Run 未覆盖本时刻时保留 null。",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/BacktestCurvePoint"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
+          "timestamp_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "points",
+          "timestamp_ns"
         ],
         "type": "object"
       },
@@ -179,6 +415,50 @@
         ],
         "type": "object"
       },
+      "BacktestCycle": {
+        "additionalProperties": false,
+        "properties": {
+          "closed_ns": {
+            "type": "string"
+          },
+          "cycle": {
+            "type": "string"
+          },
+          "fees": {
+            "type": "string"
+          },
+          "fill_count": {
+            "type": "string"
+          },
+          "gross_pnl": {
+            "type": "string"
+          },
+          "holding_ns": {
+            "type": "string"
+          },
+          "net_pnl": {
+            "type": "string"
+          },
+          "opened_ns": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "closed_ns",
+          "cycle",
+          "fees",
+          "fill_count",
+          "gross_pnl",
+          "holding_ns",
+          "net_pnl",
+          "opened_ns",
+          "quantity"
+        ],
+        "type": "object"
+      },
       "BacktestDetails": {
         "additionalProperties": false,
         "properties": {
@@ -254,6 +534,165 @@
         ],
         "type": "object"
       },
+      "BacktestHistory": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BacktestHistoryItem"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "BacktestHistoryItem": {
+        "additionalProperties": false,
+        "properties": {
+          "end_ns": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "market": {
+            "$ref": "#/components/schemas/Market"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "queued_at": {
+            "description": "UTC 入队时间，采用 RFC 3339 格式。",
+            "type": "string"
+          },
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "start_ns": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "end_ns",
+          "instrument_id",
+          "market",
+          "profile",
+          "queued_at",
+          "run",
+          "start_ns",
+          "strategy_id",
+          "strategy_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "BacktestHistoryQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "首次传 null，后续沿用原过滤条件及页长。",
+            "pattern": "^[0-9a-f]{64}[.][0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "market": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Market"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "start_ns": {
+            "description": "按回测样本与查询窗口相交筛选。起点包含，终点不包含，单位为 UTC 纳秒。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "pattern": "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "strategy_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "strategy_revision_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cursor",
+          "end_ns",
+          "limit",
+          "market",
+          "start_ns",
+          "state",
+          "strategy_id",
+          "strategy_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "BacktestOpenPosition": {
+        "additionalProperties": false,
+        "properties": {
+          "fees": {
+            "type": "string"
+          },
+          "opened_ns": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fees",
+          "opened_ns",
+          "quantity"
+        ],
+        "type": "object"
+      },
       "BacktestPublication": {
         "additionalProperties": false,
         "properties": {
@@ -267,6 +706,51 @@
         "required": [
           "publication_fingerprint",
           "run_id"
+        ],
+        "type": "object"
+      },
+      "BacktestSeries": {
+        "additionalProperties": false,
+        "properties": {
+          "details": {
+            "$ref": "#/components/schemas/BacktestDetails"
+          },
+          "input_differences": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "longest_underwater_closes": {
+            "type": "string"
+          },
+          "lowest_close_nav": {
+            "type": "string"
+          },
+          "total_return": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "underwater_closes": {
+            "type": "string"
+          },
+          "worst_close_drawdown": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "details",
+          "input_differences",
+          "longest_underwater_closes",
+          "lowest_close_nav",
+          "total_return",
+          "underwater_closes",
+          "worst_close_drawdown"
         ],
         "type": "object"
       },
@@ -2029,6 +2513,127 @@
         ]
       }
     },
+    "/v1/backtests/analysis": {
+      "post": {
+        "operationId": "backtest_analysis",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BacktestAnalysisQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacktestAnalysis"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/backtests/cancellations": {
       "post": {
         "operationId": "cancel_backtest",
@@ -2271,6 +2876,127 @@
         ]
       }
     },
+    "/v1/backtests/comparison": {
+      "post": {
+        "operationId": "backtest_comparison",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BacktestComparisonQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacktestComparisonPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/backtests/curve": {
       "post": {
         "operationId": "backtest_curve",
@@ -2411,6 +3137,127 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BacktestDetails"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/backtests/history": {
+      "post": {
+        "operationId": "backtest_history",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BacktestHistoryQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacktestHistory"
                 }
               }
             }

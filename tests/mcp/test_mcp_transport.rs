@@ -45,6 +45,9 @@ const OBSERVE_TOOLS: &[&str] = &[
     "backtest_trades",
     "backtest_curve",
     "compare_backtests",
+    "backtest_history",
+    "backtest_analysis",
+    "backtest_comparison",
 ];
 
 #[tokio::test]
@@ -145,7 +148,19 @@ async fn negotiates_and_filters_the_actual_catalog() {
             }
         }
         let properties = &tool.input_schema["properties"];
-        if matches!(name, "backtest_trades" | "backtest_curve") {
+        if name == "backtest_history" {
+            assert_eq!(properties["limit"]["minimum"], 1);
+            assert_eq!(properties["limit"]["maximum"], 32);
+            assert_eq!(
+                properties["cursor"]["pattern"],
+                "^[0-9a-f]{64}[.][0-9a-f]{64}$"
+            );
+            assert!(!properties["market"].to_string().contains("$ref"));
+        }
+        if matches!(
+            name,
+            "backtest_trades" | "backtest_curve" | "backtest_analysis" | "backtest_comparison"
+        ) {
             assert_eq!(properties["limit"]["minimum"], 1);
             assert_eq!(properties["limit"]["maximum"], 128);
             assert_eq!(
@@ -163,7 +178,18 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 }
             }
         }
-        let invalid = if query.get("strategy_id").is_some() {
+        if name == "backtest_comparison" {
+            let runs = &properties["runs"];
+            assert_eq!(runs["minItems"], 2);
+            assert_eq!(runs["maxItems"], 8);
+            assert_eq!(runs["items"]["additionalProperties"], false);
+            let required = runs["items"]["required"].as_array().unwrap();
+            assert_eq!(required.len(), 2);
+            for key in ["run_id", "publication_fingerprint"] {
+                assert!(required.iter().any(|field| field == key));
+            }
+        }
+        let invalid = if matches!(name, "inspect_strategy" | "compare_strategy_research") {
             invalid_strategy_queries(&query)
         } else {
             invalid_report_queries(&query)

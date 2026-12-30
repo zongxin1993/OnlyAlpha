@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 29);
+    assert_eq!(paths.len(), 32);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -174,6 +174,24 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "compare_backtests",
             "CompareBacktests",
             "BacktestComparison",
+        ),
+        (
+            "/v1/backtests/history",
+            "backtest_history",
+            "BacktestHistoryQuery",
+            "BacktestHistory",
+        ),
+        (
+            "/v1/backtests/analysis",
+            "backtest_analysis",
+            "BacktestAnalysisQuery",
+            "BacktestAnalysis",
+        ),
+        (
+            "/v1/backtests/comparison",
+            "backtest_comparison",
+            "BacktestComparisonQuery",
+            "BacktestComparisonPage",
         ),
     ] {
         let post = &paths[path]["post"];
@@ -475,9 +493,181 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "funding",
         ],
     );
+    fields(
+        "BacktestHistoryQuery",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "market",
+            "state",
+            "start_ns",
+            "end_ns",
+            "limit",
+            "cursor",
+        ],
+    );
+    let filters = &schemas["BacktestHistoryQuery"]["properties"];
+    assert_eq!(filters["limit"]["minimum"], 1);
+    assert_eq!(filters["limit"]["maximum"], 32);
+    assert_eq!(
+        filters["cursor"]["pattern"],
+        "^[0-9a-f]{64}[.][0-9a-f]{64}$"
+    );
+    fields("BacktestHistory", &["items", "next_cursor"]);
+    fields(
+        "BacktestHistoryItem",
+        &[
+            "run",
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "market",
+            "profile",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "queued_at",
+        ],
+    );
+    assert_eq!(
+        schemas["BacktestHistoryItem"]["properties"]["run"]["$ref"],
+        "#/components/schemas/Run"
+    );
+    fields(
+        "BacktestAnalysisQuery",
+        &["run_id", "publication_fingerprint", "limit", "cursor"],
+    );
+    fields(
+        "BacktestAnalysis",
+        &[
+            "statistics",
+            "offset",
+            "next_cursor",
+            "closed_count",
+            "winning",
+            "losing",
+            "break_even",
+            "win_rate",
+            "profit_factor",
+            "payoff_ratio",
+            "expectancy",
+            "gross_pnl",
+            "net_pnl",
+            "fees",
+            "open_position",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestCycle",
+        &[
+            "cycle",
+            "opened_ns",
+            "closed_ns",
+            "holding_ns",
+            "quantity",
+            "gross_pnl",
+            "fees",
+            "net_pnl",
+            "fill_count",
+        ],
+    );
+    fields("BacktestOpenPosition", &["opened_ns", "quantity", "fees"]);
+    assert_eq!(
+        schemas["BacktestAnalysis"]["properties"]["statistics"]["$ref"],
+        "#/components/schemas/Statistics"
+    );
+    fields("BacktestComparisonQuery", &["runs", "limit", "cursor"]);
+    fields(
+        "BacktestComparisonPage",
+        &[
+            "same_inputs",
+            "series",
+            "offset",
+            "total",
+            "next_cursor",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestSeries",
+        &[
+            "details",
+            "input_differences",
+            "total_return",
+            "lowest_close_nav",
+            "worst_close_drawdown",
+            "underwater_closes",
+            "longest_underwater_closes",
+        ],
+    );
+    fields("BacktestComparisonRow", &["timestamp_ns", "points"]);
+    assert_eq!(
+        schemas["BacktestSeries"]["properties"]["details"]["$ref"],
+        "#/components/schemas/BacktestDetails"
+    );
+    for query in ["BacktestAnalysisQuery", "BacktestComparisonQuery"] {
+        let properties = &schemas[query]["properties"];
+        assert_eq!(properties["limit"]["minimum"], 1);
+        assert_eq!(properties["limit"]["maximum"], 128);
+        assert_eq!(
+            properties["cursor"]["pattern"],
+            "^[1-9][0-9]*[.][0-9a-f]{64}$"
+        );
+        assert_eq!(properties["cursor"]["type"], json!(["string", "null"]));
+    }
+    for (name, field, item) in [
+        ("BacktestHistory", "items", "BacktestHistoryItem"),
+        ("BacktestAnalysis", "items", "BacktestCycle"),
+        ("BacktestComparisonQuery", "runs", "BacktestPublication"),
+        ("BacktestComparisonPage", "series", "BacktestSeries"),
+        ("BacktestComparisonPage", "items", "BacktestComparisonRow"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["items"]["$ref"],
+            format!("#/components/schemas/{item}")
+        );
+    }
+    for (name, field) in [
+        ("BacktestComparisonQuery", "runs"),
+        ("BacktestComparisonPage", "series"),
+        ("BacktestComparisonRow", "points"),
+    ] {
+        let members = &schemas[name]["properties"][field];
+        assert_eq!(members["minItems"], 2);
+        assert_eq!(members["maxItems"], 8);
+    }
+    for (nullable, name) in [
+        (&filters["market"], "Market"),
+        (
+            &schemas["BacktestAnalysis"]["properties"]["open_position"],
+            "BacktestOpenPosition",
+        ),
+        (
+            &schemas["BacktestComparisonRow"]["properties"]["points"]["items"],
+            "BacktestCurvePoint",
+        ),
+    ] {
+        let choices = nullable["oneOf"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        let expected = format!("#/components/schemas/{name}");
+        assert!(choices.iter().any(|c| c["$ref"] == expected));
+        assert!(choices.iter().any(|c| c["type"] == "null"));
+    }
     for (name, field) in [
         ("BacktestCurvePoint", "drawdown"),
         ("BacktestDifferences", "funding"),
+        ("BacktestHistoryQuery", "strategy_id"),
+        ("BacktestHistoryQuery", "strategy_revision_fingerprint"),
+        ("BacktestHistoryQuery", "state"),
+        ("BacktestHistoryQuery", "start_ns"),
+        ("BacktestHistoryQuery", "end_ns"),
+        ("BacktestHistoryQuery", "cursor"),
+        ("BacktestAnalysis", "win_rate"),
+        ("BacktestAnalysis", "profit_factor"),
+        ("BacktestAnalysis", "payoff_ratio"),
+        ("BacktestAnalysis", "expectancy"),
+        ("BacktestSeries", "total_return"),
+        ("BacktestSeries", "worst_close_drawdown"),
     ] {
         assert_eq!(
             schemas[name]["properties"][field]["type"],

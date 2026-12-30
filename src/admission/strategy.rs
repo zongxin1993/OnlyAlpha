@@ -391,7 +391,7 @@ fn command(value: &Value) -> Result<CommandId> {
     CommandId::parse(text(value)?)
 }
 
-pub(super) fn strategy_id(value: &Value) -> Result<&str> {
+pub(crate) fn strategy_id(value: &Value) -> Result<&str> {
     let id = text(value)?;
     let name = id.strip_prefix("private.strategy.").ok_or(Error::Invalid)?;
     if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)

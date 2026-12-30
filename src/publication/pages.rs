@@ -59,39 +59,55 @@ pub(super) fn rows(
 }
 
 fn close_rows(raw: &str, minute: bool, count: usize, range: Range<usize>) -> Result<Vec<Value>> {
-    // 只读各柱收盘点。账户的期初点及柱内点不属于这条时间轴。
-    let point = |row: &Value| -> Result<Value> {
-        let at = if minute {
-            nanos(&row["timestamp_ns"])?
+    let mut out = Vec::with_capacity(range.len());
+    visit_closes(raw, minute, count, range, |time, row| {
+        out.push(close_point(time, row)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+pub(super) fn close_point(time: i64, row: &Value) -> Result<Value> {
+    let drawdown = match row.get("drawdown").ok_or(Error::Integrity)? {
+        Value::Null => None,
+        value => Some(text(value)?),
+    };
+    Ok(json!({
+        "timestamp_ns": time.to_string(),
+        "account_sequence": index(&row["account_sequence"])?.to_string(),
+        "execution_prefix": index(&row["execution_prefix"])?.to_string(),
+        "nav": text(&row["nav"])?,
+        "high_water_mark": text(&row["high_water_mark"])?,
+        "drawdown": drawdown,
+    }))
+}
+
+// 只读各柱收盘点。账户的期初点及柱内点不属于这条时间轴。
+pub(super) fn visit_closes(
+    raw: &str,
+    minute: bool,
+    count: usize,
+    range: Range<usize>,
+    mut visit: impl FnMut(i64, &Value) -> Result<()>,
+) -> Result<()> {
+    let mut point = |row: &Value| {
+        let time = if minute {
+            row["timestamp_ns"].as_i64()
         } else {
-            text(&row["bar_end_ns"])?
-                .parse::<i64>()
-                .map_err(|_| Error::Integrity)?
-                .to_string()
-        };
-        let drawdown = match row.get("drawdown").ok_or(Error::Integrity)? {
-            Value::Null => None,
-            value => Some(text(value)?),
-        };
-        Ok(json!({
-            "timestamp_ns": at,
-            "account_sequence": index(&row["account_sequence"])?.to_string(),
-            "execution_prefix": index(&row["execution_prefix"])?.to_string(),
-            "nav": text(&row["nav"])?,
-            "high_water_mark": text(&row["high_water_mark"])?,
-            "drawdown": drawdown,
-        }))
+            text(&row["bar_end_ns"])?.parse::<i64>().ok()
+        }
+        .ok_or(Error::Integrity)?;
+        visit(time, row)
     };
     // 形状由对应模型的独立复核限定。此处仅按已验证的行容器寻址。
     let rows = parse(if minute { field(raw, "rows")? } else { raw })?;
     if let Some(points) = rows.as_array() {
         ensure(points.len() == count)?;
-        points[range].iter().map(point).collect()
+        points[range].iter().try_for_each(point)
     } else {
         economic_page_range(&rows, count, range)
             .map_err(|_| Error::Integrity)?
-            .map(|row| point(&row.map_err(|_| Error::Integrity)?))
-            .collect()
+            .try_for_each(|row| point(&row.map_err(|_| Error::Integrity)?))
     }
 }
 

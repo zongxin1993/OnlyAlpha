@@ -90,16 +90,23 @@ CLI、HTTP 和 MCP 交付同一份派生统计。随结果标明 Run、Attempt�
 
 ### 回测详情、成交、资金曲线与版本对比
 
-以下四项是 HTTP v1 与 MCP 共用的 `observe` 查询。发布引用由 `run_id` 和 `publication_fingerprint` 组成。每次读取都核对当前主体、原来源授权、原发布及获胜尝试，并独立复核四份成员。查询不提交作业，不返回原始证据、策略源码或安装文档。原统计与 CLI 用法不变。
+以下各项是 HTTP v1 与 MCP 共用的 `observe` 查询。每次读取都核对当前主体与原来源授权。历史列表返回作业状态和已有发布引用；读取发布内容还要核对原发布和获胜尝试，并独立复核四份成员。发布引用由 `run_id` 和 `publication_fingerprint` 组成。查询不提交作业，不返回原始证据、策略源码或安装文档。原统计与 CLI 用法不变。
 
 | HTTP POST | MCP | 请求与结果 |
 | --- | --- | --- |
+| `/v1/backtests/history` | `backtest_history` | 传筛选条件与分页字段。逐项返回本人有权查看的 Run 状态、排队时间、冻结策略版本、市场、执行模型、标的和样本窗口 |
 | `/v1/backtests/details` | `backtest_details` | 传发布引用。返回原统计、执行模型、运行代际指纹、冻结策略修订、父修订、定义指纹、入口、交易参数，以及各别名绑定的因子修订、有效参数和摘要 |
 | `/v1/backtests/trades` | `backtest_trades` | 发布引用加分页字段。按原记账顺序返回每笔成交，含执行序号与事务、成交和订单 ID、方向、数量、价格、流动性角色、成交时间、入账时间及分币种手续费 |
 | `/v1/backtests/curve` | `backtest_curve` | 发布引用加分页字段。按收盘时间返回权益、历史最高权益、回撤、账户序号和对应的执行前缀 |
 | `/v1/backtests/compare` | `compare_backtests` | `left`、`right` 各传一个发布引用。两侧均通过核验后返回两份详情、策略版本是否相同、交易参数和因子绑定的变化，以及输入差异和可比时的结果差额 |
+| `/v1/backtests/analysis` | `backtest_analysis` | 发布引用加分页字段。返回原统计、全部闭仓周期的交易分析、未平仓信息和当页闭仓明细 |
+| `/v1/backtests/comparison` | `backtest_comparison` | `runs` 按顺序传入 2 至 8 个不同 Run 的发布引用，加分页字段。返回各策略详情、完整窗口风险指标和当页逐时刻收盘曲线 |
 
-分页请求必须给出 `limit`（1 至 128）和 `cursor`。首次传 null，之后仅沿用同一发布、查询和页长返回的 `next_cursor`。响应携带 Run、发布指纹、Attempt、市场、标的、币种，以及十进制字符串 `total` 和从零起算的 `offset`。当 `next_cursor` 为 null 时已读完。无成交返回空数组。游标不授予权限，换页不能切换版本。时间按 UTC 纳秒字符串返回。成交的 `sequence` 是原执行序号，可能不连续。`nav` 是以报告币种计的收盘权益，回撤沿用原值和符号，未定义时显式返回 null。详见[回测结果](../backtest_result.md#查询成交和收盘权益)。
+历史查询的 `limit` 为 1 至 32。显式传入 `strategy_id`、`strategy_revision_fingerprint`、`market`、`state`、`start_ns` 和 `end_ns`，未筛选的字段填 null。各条件同时生效。市场取 `BINANCE_SPOT` 或 `BINANCE_USDM`，状态取 `QUEUED`、`RUNNING`、`CANCEL_REQUESTED`、`COMPLETED`、`FAILED` 或 `CANCELLED`。时间按非负 UTC 纳秒字符串传入，单端可空。筛选与指定左闭右开区间相交的样本，按排队时间、Run ID 依次降序返回。首次 `cursor` 为 null，后续只传回上页的 `next_cursor`。主体、筛选、页长或匹配的可见记录发生变化时，旧游标冲突，应从首页重新查询。历史查询不删除、不重跑，未取得发布指纹时仍可查看当前状态。
+
+结果分页请求必须给出 `limit`（1 至 128）和 `cursor`。首次传 null，之后仅沿用同一有序发布引用、查询和页长返回的 `next_cursor`。当 `next_cursor` 为 null 时已读完。游标不授予权限。成交和资金曲线响应携带 Run、发布指纹、Attempt、市场、标的、币种，以及十进制字符串 `total` 和从零起算的 `offset`。无成交返回空数组。时间按 UTC 纳秒字符串返回。成交的 `sequence` 是原执行序号，可能不连续。`nav` 是以报告币种计的收盘权益，回撤沿用原值和符号，未定义时显式返回 null。
+
+交易分析按闭仓顺序分页，`closed_count` 是全部已闭仓周期数。`statistics` 和汇总数值在每页保持一致。多策略对比的 `series` 和每行 `points` 均按请求顺序排列，每项 `input_differences` 相对首个 Run。任一项输入有差异时 `same_inputs` 为 false。`total` 是收盘时间并集的大小，窗口外留 null。两种查询的 `offset` 均从零起算。任一引用不可读时整次请求失败。统计口径见[回测结果](../backtest_result.md#查询成交和收盘权益)。
 
 对照使用相同的市场、标的、币种、起止时间、柱数、行情修订、原始数据集、执行模型、运行代际、发布清单及初始现金和权益作为可比条件。分钟数据集还绑定原市场规则和永续参考行情。策略修订、交易参数和因子绑定是待比较项。变化的参数名及因子别名按名称排序，包含增加、移除和修改。不同 Run 或发布指纹本身不影响可比性。
 

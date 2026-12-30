@@ -984,9 +984,8 @@ mod tests {
                 }
             }
             assert_eq!(fills, 15);
-            if quantity == "0.003" {
-                crate::publication::check_minute_report(&result, false, 3);
-            }
+            let risk = crate::publication::check_minute_report(&result, false, 3, quantity);
+            let pin = record_digest(&result["economic_result"]);
 
             let mut submitted = submitted_window(&request, &dataset);
             submitted["strategy_revision"] = parent.clone();
@@ -999,6 +998,7 @@ mod tests {
             assert_eq!(stats["closed_cycles"], "7");
             assert_eq!(stats["fees"]["USDT"], "0.00000000");
             stats["run_id"] = metadata["run_id"].clone();
+            stats["publication_fingerprint"] = json!(pin);
             stats["strategy_revision_fingerprint"] = parent.clone();
             stats["release_manifest_fingerprint"] = manifest;
             stats["market_data_revision_fingerprint"] = metadata["bar_revision"].clone();
@@ -1012,7 +1012,7 @@ mod tests {
                 "strategy_fingerprint":definition.fingerprint(),"runtime_generation_fingerprint":metadata["generation"]});
             let mut detail = view.backtest_detail(&origin, &spec).unwrap();
             detail["statistics"] = stats;
-            (detail, dataset_id)
+            (detail, dataset_id, risk)
         };
         let left = execute(
             "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",

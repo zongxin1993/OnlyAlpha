@@ -56,9 +56,10 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 
 ### 查阅和对比回测
 
-1. 通过原提交回执取得 Run ID，从已完成 Run 取发布指纹。把 `run_id` 和 `publication_fingerprint` 传给 `POST /v1/backtests/details` 或 MCP `backtest_details`，核对策略修订、逐别名因子参数、市场、窗口和资金。
-2. 在这两个字段旁增加 `"limit": 64, "cursor": null`，用 `backtest_trades` 查看成交，或用 `backtest_curve` 查看收盘权益。分别保存各自的 `next_cursor`，下一页原样传给 `cursor`，直到返回 null。发布引用和页长保持不变。
-3. 将两份发布引用分别放入 `left`、`right`，用 `compare_backtests` 核对策略版本和参数变化。先看 `input_differences`，输入一致时再看右侧相对左侧的差额。具体路径与字段见[回测只读查询](architecture/product-transport-contracts.md#回测详情成交资金曲线与版本对比)。
+1. 通过原提交回执定位 Run，或用 `POST /v1/backtests/history`、MCP `backtest_history` 按条件查看本人历史。例如查询近期排队且现已完成的现货回测，首屏请求可用 `{"strategy_id":null,"strategy_revision_fingerprint":null,"market":"BINANCE_SPOT","state":"COMPLETED","start_ns":null,"end_ns":null,"limit":16,"cursor":null}`。按排队时间从新到旧返回，时间筛选针对行情样本。历史变动导致游标冲突时重新取首页。
+2. 将历史项 `run` 中的 `run_id` 和 `publication_fingerprint` 传给 `POST /v1/backtests/details` 或 MCP `backtest_details`，核对策略修订、逐别名因子参数、市场、窗口和资金。尚无发布指纹时继续查原 Run。
+3. 在这两个字段旁增加 `"limit": 64, "cursor": null`，用 `backtest_trades` 查看逐笔成交、`backtest_analysis` 查看闭仓和余仓、`backtest_curve` 查看收盘权益。分别保存各自的 `next_cursor`，下一页原样传给 `cursor`，直到返回 null。发布引用和页长保持不变。
+4. 将两份发布引用分别放入 `left`、`right`，用 `compare_backtests` 核对策略版本和参数变化。要并排查曲线，用 `backtest_comparison`，传入包含 2 至 8 个不同 Run 发布引用的 `runs` 数组和分页字段。翻页保持数组顺序。先看 `same_inputs` 和各列相对第一列的输入差异，再核对每个策略各自的完整窗口风险。具体路径与字段见[回测只读查询](architecture/product-transport-contracts.md#回测详情成交资金曲线与版本对比)。
 
 ## 本机 MCP
 
@@ -76,7 +77,7 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 
 | 权限 | 研究工具 | Binance 现货与线性永续回测工具 |
 | --- | --- | --- |
-| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member` | `inspect_strategy`、`compare_strategy_research`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_details`、`backtest_trades`、`backtest_curve`、`compare_backtests` |
+| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member` | `inspect_strategy`、`compare_strategy_research`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_history`、`backtest_details`、`backtest_trades`、`backtest_analysis`、`backtest_curve`、`compare_backtests`、`backtest_comparison` |
 | `operate` 另有 | `prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
 
 工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。携带旧会话 ID 的请求在分派前返回 404。宿主重启后按新就绪地址重建客户端，重新握手并逐请求鉴权。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。

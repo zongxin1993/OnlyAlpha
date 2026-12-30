@@ -163,6 +163,14 @@ pub(crate) struct BacktestRead {
 }
 
 impl BacktestRead {
+    pub(crate) fn analysis(&self, offset: usize, limit: usize) -> Result<Value> {
+        super::analysis::analyze(&self.members, &self.statistics, offset, limit)
+    }
+
+    pub(crate) fn curve_risk(&self, after: usize, limit: usize) -> Result<super::CurveRisk> {
+        super::curve::scan(&self.members, &self.statistics, after, limit)
+    }
+
     pub(crate) fn rows(&self, trades: bool, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
         super::pages::rows(&self.members, &self.statistics, trades, range)
     }

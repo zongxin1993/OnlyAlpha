@@ -45,6 +45,7 @@ arrow-schema = { workspace = true }
 base64 = { workspace = true, features = ["std"] }
 bigdecimal = { workspace = true, features = ["std"] }
 getrandom = { workspace = true, features = ["std"] }
+onlyalpha-analytics = { path = "crates/analytics" }
 onlyalpha-broker = { path = "crates/broker" }
 onlyalpha-broker-virtual = { path = "crates/broker-virtual" }
 onlyalpha-calculation = { path = "crates/calculation" }

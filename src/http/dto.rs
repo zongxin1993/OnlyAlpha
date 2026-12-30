@@ -382,8 +382,8 @@ record!(BacktestCurvePoint {
     high_water_mark: String,
     drawdown: Option<String>,
 });
-macro_rules! report_page {
-    ($query:ident, $page:ident, $row:ident) => {
+macro_rules! report_page_query {
+    ($query:ident) => {
         record!($query {
             run_id: String,
             publication_fingerprint: String,
@@ -393,6 +393,11 @@ macro_rules! report_page {
             #[schema(pattern = "^[1-9][0-9]*[.][0-9a-f]{64}$")]
             cursor: Option<String>,
         });
+    };
+}
+macro_rules! report_page {
+    ($query:ident, $page:ident, $row:ident) => {
+        report_page_query!($query);
         record!($page {
             run_id: String,
             publication_fingerprint: String,
@@ -431,6 +436,107 @@ record!(BacktestComparison {
     changed_factor_bindings: Vec<String>,
     /// 仅同输入时提供，按右侧减左侧计算。
     differences: Option<BacktestDifferences>,
+});
+record!(BacktestHistoryQuery {
+    strategy_id: Option<String>,
+    strategy_revision_fingerprint: Option<String>,
+    market: Option<Market>,
+    #[schema(pattern = "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$")]
+    state: Option<String>,
+    /// 按回测样本与查询窗口相交筛选。起点包含，终点不包含，单位为 UTC 纳秒。
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 首次传 null，后续沿用原过滤条件及页长。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(BacktestHistoryItem {
+    run: Run,
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    market: Market,
+    profile: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    /// UTC 入队时间，采用 RFC 3339 格式。
+    queued_at: String,
+});
+record!(BacktestHistory {
+    items: Vec<BacktestHistoryItem>,
+    next_cursor: Option<String>,
+});
+report_page_query!(BacktestAnalysisQuery);
+record!(BacktestOpenPosition {
+    opened_ns: String,
+    quantity: String,
+    fees: String,
+});
+record!(BacktestCycle {
+    cycle: String,
+    opened_ns: String,
+    closed_ns: String,
+    holding_ns: String,
+    quantity: String,
+    gross_pnl: String,
+    fees: String,
+    net_pnl: String,
+    fill_count: String,
+});
+record!(BacktestAnalysis {
+    statistics: Statistics,
+    offset: String,
+    next_cursor: Option<String>,
+    closed_count: String,
+    winning: String,
+    losing: String,
+    break_even: String,
+    win_rate: Option<String>,
+    profit_factor: Option<String>,
+    payoff_ratio: Option<String>,
+    expectancy: Option<String>,
+    gross_pnl: String,
+    net_pnl: String,
+    fees: String,
+    open_position: Option<BacktestOpenPosition>,
+    items: Vec<BacktestCycle>,
+});
+record!(BacktestComparisonQuery {
+    /// 每个 Run 只出现一次。第一项作为输入差异的对照基准。
+    #[schema(min_items = 2, max_items = 8)]
+    runs: Vec<BacktestPublication>,
+    #[schema(minimum = 1, maximum = 128)]
+    limit: u32,
+    /// 首次传 null。续页须保留发布引用、顺序及页长。
+    #[schema(pattern = "^[1-9][0-9]*[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(BacktestSeries {
+    details: BacktestDetails,
+    input_differences: Vec<String>,
+    total_return: Option<String>,
+    lowest_close_nav: String,
+    worst_close_drawdown: Option<String>,
+    underwater_closes: String,
+    longest_underwater_closes: String,
+});
+record!(BacktestComparisonRow {
+    timestamp_ns: String,
+    /// 按请求顺序排列。该 Run 未覆盖本时刻时保留 null。
+    #[schema(min_items = 2, max_items = 8)]
+    points: Vec<Option<BacktestCurvePoint>>,
+});
+record!(BacktestComparisonPage {
+    same_inputs: bool,
+    /// 按请求顺序返回各 Run 全窗口的详情和收盘风险指标。
+    #[schema(min_items = 2, max_items = 8)]
+    series: Vec<BacktestSeries>,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestComparisonRow>,
 });
 
 fn ns(raw: &str) -> Result<i64, Fault> {
@@ -474,6 +580,9 @@ report_input!(BacktestPublication, "backtest_details");
 report_input!(BacktestTradesQuery, "backtest_trades");
 report_input!(BacktestCurveQuery, "backtest_curve");
 report_input!(CompareBacktests, "compare_backtests");
+report_input!(BacktestHistoryQuery, "backtest_history");
+report_input!(BacktestAnalysisQuery, "backtest_analysis");
+report_input!(BacktestComparisonQuery, "backtest_comparison");
 impl Input for DirectoryQuery {
     fn record(self) -> Result<Value, Fault> {
         crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())

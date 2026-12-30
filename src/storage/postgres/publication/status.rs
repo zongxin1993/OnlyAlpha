@@ -3,6 +3,8 @@ use super::*;
 use crate::admission::AdmissionError;
 use crate::storage::postgres::admission::{backtest_run_id, research_run_id};
 
+pub(super) mod history;
+
 struct RunSnapshot {
     kind: RunCommandKind,
     run: CommandId,

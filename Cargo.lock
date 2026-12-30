@@ -2036,6 +2036,7 @@ dependencies = [
  "base64",
  "bigdecimal",
  "getrandom 0.4.3",
+ "onlyalpha-analytics",
  "onlyalpha-broker",
  "onlyalpha-broker-virtual",
  "onlyalpha-calculation",

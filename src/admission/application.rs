@@ -40,9 +40,13 @@ impl Operation {
             "read_run" => Ok(Self::Snapshot),
             "read_statistics" => Ok(Self::Statistics),
             "compare_strategy_research" => Ok(Self::CompareResearch),
-            "backtest_details" | "backtest_trades" | "backtest_curve" | "compare_backtests" => {
-                Ok(Self::BacktestReport)
-            }
+            "backtest_details"
+            | "backtest_trades"
+            | "backtest_curve"
+            | "compare_backtests"
+            | "backtest_history"
+            | "backtest_analysis"
+            | "backtest_comparison" => Ok(Self::BacktestReport),
             "read_member" => Ok(Self::Member),
             "cancel_research" | "cancel_backtest" if writable => Ok(Self::Cancel),
             "cancel_backtest_preparation" if writable => Ok(Self::CancelPreparation),
@@ -245,6 +249,9 @@ mod tests {
             "backtest_trades",
             "backtest_curve",
             "compare_backtests",
+            "backtest_history",
+            "backtest_analysis",
+            "backtest_comparison",
         ] {
             for writable in [false, true] {
                 assert_eq!(
