@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 23);
+    assert_eq!(paths.len(), 25);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -119,6 +119,18 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "inspect_factor",
             "InspectFactor",
             "FactorInspection",
+        ),
+        (
+            "/v1/strategies/inspect",
+            "inspect_strategy",
+            "InspectStrategy",
+            "StrategyInspection",
+        ),
+        (
+            "/v1/strategies/compare-research",
+            "compare_strategy_research",
+            "CompareStrategyResearch",
+            "StrategyResearchComparison",
         ),
         (
             "/v1/research/preparations",
@@ -201,6 +213,81 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         schemas["FactorInspection"]["properties"]["factor"]["$ref"],
         "#/components/schemas/FactorDirectoryItem"
     );
+    fields(
+        "InspectStrategy",
+        &["strategy_id", "strategy_revision_fingerprint"],
+    );
+    fields(
+        "StrategyInspection",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "parent_revision_fingerprint",
+            "entry_point",
+            "definition_fingerprint",
+            "factors",
+        ],
+    );
+    fields(
+        "StrategyFactorBinding",
+        &[
+            "alias",
+            "factor_id",
+            "factor_revision_fingerprint",
+            "effective_parameters_json",
+            "parameters_fingerprint",
+            "graph_fingerprint",
+            "expression_sha256",
+            "warmup_rows",
+        ],
+    );
+    fields(
+        "CompareStrategyResearch",
+        &["strategy_id", "strategy_revision_fingerprint", "research"],
+    );
+    fields(
+        "ResearchPublication",
+        &["alias", "run_id", "publication_fingerprint"],
+    );
+    fields(
+        "StrategyResearchComparison",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "all_matched",
+            "comparisons",
+        ],
+    );
+    fields(
+        "StrategyFactorComparison",
+        &[
+            "alias",
+            "run_id",
+            "publication_fingerprint",
+            "same_factor",
+            "same_parameters",
+            "same_graph",
+        ],
+    );
+    for (name, key, item) in [
+        ("StrategyInspection", "factors", "StrategyFactorBinding"),
+        ("CompareStrategyResearch", "research", "ResearchPublication"),
+        (
+            "StrategyResearchComparison",
+            "comparisons",
+            "StrategyFactorComparison",
+        ),
+    ] {
+        let array = &schemas[name]["properties"][key];
+        assert_eq!(array["type"], "array");
+        assert_eq!(
+            array["items"]["$ref"],
+            format!("#/components/schemas/{item}")
+        );
+    }
+    let research = &schemas["CompareStrategyResearch"]["properties"]["research"];
+    assert_eq!(research["minItems"], 1);
+    assert_eq!(research["maxItems"], 2);
     fields(
         "Research",
         &[

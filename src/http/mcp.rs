@@ -140,6 +140,14 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             list_strategies::CONTRACT,
             "分页列出本人已发布的策略修订、入口和绑定因子。首次 cursor 传 null。",
         ),
+        (
+            inspect_strategy::CONTRACT,
+            "查询本人已发布的精确策略版本和每个因子别名绑定的有效参数、图指纹及预热行数。",
+        ),
+        (
+            compare_strategy_research::CONTRACT,
+            "按策略的每个因子别名传入研究 Run 和固定发布指纹，核对因子版本、有效参数和计算图是否一致。",
+        ),
         (validate_factor::CONTRACT, "校验已确认因子的参数及证书。"),
         (
             prepare_research::CONTRACT,

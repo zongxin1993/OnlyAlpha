@@ -1009,6 +1009,57 @@ impl Api {
             "strategy_revision_fingerprint":origin["strategy_revision_fingerprint"],"source":source,
             "release_manifest_fingerprint":active[release],"expected_active_generation":self.generation})
     }
+    // 两个市场都用本人同一份 $close 发布。先核对研究，随后仍按原准备显式受理。
+    async fn check_strategy_research(&self, prep: &Value, study: &Study, ready: &Value) {
+        let strategy = json!({"strategy_id":prep["strategy_id"],
+            "strategy_revision_fingerprint":prep["strategy_revision_fingerprint"]});
+        let inspect = "strategies/inspect";
+        self.call(&self.other, inspect, Some(&strategy), 403).await;
+        let detail = self.call(&self.reader, inspect, Some(&strategy), 200).await;
+        assert!(detail["parent_revision_fingerprint"].is_null());
+        assert_eq!(detail["factors"].as_array().unwrap().len(), 1);
+        let close = &detail["factors"][0];
+        assert_eq!(close["alias"], "close");
+        assert_eq!(close["effective_parameters_json"], "{}");
+        assert_eq!(close["warmup_rows"], 0);
+        for field in [
+            "factor_id",
+            "factor_revision_fingerprint",
+            "parameters_fingerprint",
+            "expression_sha256",
+        ] {
+            assert_eq!(close[field], ready[field], "{field}");
+        }
+        let mut query = strategy.clone();
+        query["research"] = json!([{"alias":"close","run_id":study.run(),
+            "publication_fingerprint":study.status["publication_fingerprint"]}]);
+        let compare = "strategies/compare-research";
+        let mut wrong = query.clone();
+        wrong["research"][0]["publication_fingerprint"] = json!("0".repeat(64));
+        assert_eq!(
+            self.call(&self.reader, compare, Some(&wrong), 409).await,
+            json!({"code":"MISMATCH"})
+        );
+        for token in [&self.other, &self.restricted] {
+            assert_eq!(
+                self.call(token, compare, Some(&query), 403).await,
+                json!({"code":"DENIED"})
+            );
+        }
+        let mut expected = strategy.clone();
+        expected["all_matched"] = json!(true);
+        expected["comparisons"] = json!([{"alias":"close","run_id":study.run(),
+            "publication_fingerprint":study.status["publication_fingerprint"],
+            "same_factor":true,"same_parameters":true,"same_graph":true}]);
+        assert_eq!(
+            self.call(&self.reader, compare, Some(&query), 200).await,
+            expected
+        );
+        self.agents
+            .strategy_research(&strategy, &detail, &query, &wrong, &expected)
+            .await;
+    }
+
     async fn minute(
         &self,
         origin: &Value,
@@ -1019,6 +1070,9 @@ impl Api {
         perpetual: bool,
     ) -> [MinuteRun; 2] {
         let prep = self.minute_request(origin, perpetual);
+        self.check_strategy_research(&prep, study, &fixture.ready)
+            .await;
+        assert!(!queue.consumed(&prep).await);
         if perpetual {
             // 三个参考角色都已授权，且与成交柱共用同一 Integration。
             // 只替换来源身份，保留所有其他字段及本轮随后要成功使用的命令对。

@@ -90,31 +90,34 @@ fn verify_values(input: &Value, members: &Value, period: usize) {
     }
 }
 
-fn verify_publication(dataset: &MaterializedDataset, input: &Value, members: &Value) {
+fn verify_publication(
+    dataset: &MaterializedDataset,
+    input: &Value,
+    members: &Value,
+    published: &PublishedFactor,
+    run: &str,
+) -> crate::publication::ResearchComparison {
     let axis = market_axis(dataset).unwrap();
     let target = study_for(input).unwrap().target().unwrap();
     let prepared = json!({
         "dataset_manifest":dataset.manifest(), "dataset_lineage":dataset.lineage(),
         "materialization_id":dataset.materialization_id(),"dataset_axis_fingerprint":digest(&axis).unwrap(),
         "warmup_rows":input["warmup"],
-        "authoring":{"ready":{"parameters_fingerprint":input["expression"]["parameters_fingerprint"]}},
+        "authoring":{"factor":crate::runtime_generation::research_factor_record(published),
+            "ready":{"parameters_fingerprint":input["expression"]["parameters_fingerprint"]}},
         "specification":{"study":input["study"],"runtime_generation_fingerprint":"d".repeat(64),
             "dataset_snapshot_fingerprint":input["snapshot"],"revision":{"revision_fingerprint":input["revision"]},
             "candidate":{"expression":input["expression"]["canonical"],"graph_fingerprint":input["graph"]},
             "target_expression":{"fingerprint":target.fingerprint(),"canonical":target.canonical(),"horizon_bars":1}}
     });
-    let subject = AuthenticatedSubject::from_authenticated_identity("probe").unwrap();
-    let binding = frozen_binding(
-        &subject,
-        "test",
-        "0458000f-9248-4bfd-8bfb-96e2c7e9dc36",
-        &prepared,
-    )
-    .unwrap();
+    let subject =
+        AuthenticatedSubject::from_authenticated_identity(published.owner_subject_id()).unwrap();
+    let binding = frozen_binding(&subject, "test", run, &prepared).unwrap();
     let (_, pin) = encode_binding(&binding).unwrap();
     let candidate = crate::publication::research_roundtrip(&binding, axis, members);
     assert_eq!(candidate.binding_fingerprint, pin);
     assert_eq!(candidate.members.len(), 4);
+    crate::publication::comparison_identity(&binding).unwrap()
 }
 
 #[tokio::test]
@@ -123,7 +126,9 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
     let published = PublishedFactor::test_publication("sma", source);
     for perpetual in [false, true] {
         let days = research_days(perpetual);
-        for period in [5_usize, 20] {
+        let mut by_alias = BTreeMap::new();
+        use crate::admission::strategy_view::tests::{FAST, SLOW};
+        for (period, alias, run) in [(5_usize, "fast", FAST), (20, "slow", SLOW)] {
             let warmup = period - 1;
             let dataset =
                 crate::research_dataset::materialize_test_days(days.clone(), warmup).await;
@@ -183,13 +188,25 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
             verify_values(&input, &members, period);
             let replay = research::compute(&input).unwrap();
             replay.verify_members(&members).unwrap();
-            verify_publication(&dataset, &input, &members);
+            let identity = verify_publication(&dataset, &input, &members, &published, run);
+            if !perpetual {
+                by_alias.insert(alias, (identity, members["CALCULATION_VALUES"].clone()));
+            }
             eprintln!(
                 "{instrument} SMA{period} rows=4320 pairs={pairs:?} members={}",
                 digest(&members).unwrap()
             );
             members["CALCULATION_VALUES"][1439]["target"] = Value::Null;
             assert!(replay.verify_members(&members).is_err());
+        }
+        // 双均线只接入现货。永续的单因子研究不推导开平仓策略。
+        if !perpetual {
+            let closes = days
+                .iter()
+                .flatten()
+                .map(|bar| bar.close().value().as_big_decimal().clone())
+                .collect::<Vec<_>>();
+            crate::admission::strategy_view::tests::verify_event_handoff(&closes, by_alias);
         }
     }
 }

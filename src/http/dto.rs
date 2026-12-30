@@ -92,6 +92,55 @@ record!(StrategyDirectory {
     items: Vec<StrategyDirectoryItem>,
     next_cursor: Option<String>,
 });
+record!(InspectStrategy {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+});
+record!(StrategyFactorBinding {
+    alias: String,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+    /// 策略发布时绑定的有效参数，保留精确数值的 JSON 文本。
+    effective_parameters_json: String,
+    parameters_fingerprint: String,
+    graph_fingerprint: String,
+    expression_sha256: String,
+    warmup_rows: u32,
+});
+record!(StrategyInspection {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    parent_revision_fingerprint: Option<String>,
+    entry_point: String,
+    definition_fingerprint: String,
+    factors: Vec<StrategyFactorBinding>,
+});
+record!(ResearchPublication {
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+});
+record!(CompareStrategyResearch {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    /// 每个绑定别名恰好提供一次，顺序不限。
+    #[schema(min_items = 1, max_items = 2)]
+    research: Vec<ResearchPublication>,
+});
+record!(StrategyFactorComparison {
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+    same_factor: bool,
+    same_parameters: bool,
+    same_graph: bool,
+});
+record!(StrategyResearchComparison {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    all_matched: bool,
+    comparisons: Vec<StrategyFactorComparison>,
+});
 record!(Factor {
     factor_confirmation_command_id:String, factor_publication_command_id:String,
     parameters:BTreeMap<String, Parameter>,
@@ -340,6 +389,20 @@ impl Input for MarketDirectoryQuery {
         crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())
             .map_err(|_| Fault::INVALID)?;
         Ok(json!(self))
+    }
+}
+fn strategy_query(body: Value, compare: bool) -> Result<Value, Fault> {
+    crate::admission::validate_strategy_query(&body, compare).map_err(|_| Fault::INVALID)?;
+    Ok(body)
+}
+impl Input for InspectStrategy {
+    fn record(self) -> Result<Value, Fault> {
+        strategy_query(json!(self), false)
+    }
+}
+impl Input for CompareStrategyResearch {
+    fn record(self) -> Result<Value, Fault> {
+        strategy_query(json!(self), true)
     }
 }
 impl Input for Factor {

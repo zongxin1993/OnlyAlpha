@@ -326,7 +326,9 @@ fn published_asset(
 pub(crate) struct ParameterPreview {
     pub(crate) declarations: String,
     pub(crate) effective: Record,
-    pub(crate) graph: String,
+    pub(crate) expression: FactorExpr,
+    pub(crate) bound_asset: bool,
+    pub(crate) expression_sha256: String,
     pub(crate) warmup_rows: u32,
 }
 
@@ -355,12 +357,15 @@ pub(crate) fn preview_parameters(
         .get("parameters")
         .map(onlyalpha_json::compact_text)
         .unwrap_or_else(|| "{}".to_owned());
+    let bound_asset = declaration.get("precision").is_some();
     Ok(ParameterPreview {
         declarations,
         effective: Record::new(&effective, PARAMETERS_LIMIT)?,
-        graph: expr.fingerprint().to_owned(),
+        bound_asset,
+        expression_sha256: strategy_digest(&expr, bound_asset),
         warmup_rows: u32::try_from(expr.minimum_observations().saturating_sub(1))
             .map_err(|_| BuildError::InvalidParameters)?,
+        expression: expr,
     })
 }
 

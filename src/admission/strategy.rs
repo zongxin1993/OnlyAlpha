@@ -27,6 +27,7 @@ use crate::{
     },
 };
 
+mod history;
 mod manual;
 mod minute;
 #[path = "../../examples/strategy/minute_round_trip.rs"]
@@ -36,6 +37,7 @@ mod moving_average_strategy;
 pub(crate) use manual::{ManualStrategy, historical_strategy, manual_strategy};
 pub(crate) use minute::{minute_callback, minute_factors};
 
+use history::original_revision;
 use moving_average_strategy::MovingAverageStrategy;
 pub(crate) const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
 pub(crate) const SPOT_MINUTE_ENTRY: &str = minute_round_trip::SpotRoundTrip::ENTRY_POINT;
@@ -172,6 +174,70 @@ async fn verify_callback(
     Ok(())
 }
 
+// 目录和执行都重建原定义。只有执行路径装载回调、检查当前工件并查验 READY。
+pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition> {
+    let entry = text(&callback["entry_point"])?;
+    let aliases = callback_factors(entry)?;
+    let definition =
+        StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
+    exact_fields(&callback["factor_publications"], aliases)?;
+    if definition.schedule() != onlyalpha_strategy::callback::StrategySchedule::InstrumentBarClose
+        || definition.factors().len() != aliases.len()
+        || aliases
+            .iter()
+            .any(|&alias| !definition.factors().contains_key(alias))
+    {
+        return Err(Error::Invalid);
+    }
+    if entry == MOVING_AVERAGE_ENTRY {
+        minute::mean_parameters(&definition, definition.params().len() != 1)?;
+    } else {
+        minute::signals(entry, &definition)?;
+    }
+    Ok(definition)
+}
+
+pub(super) fn publication_commands(entry: &str, source: &Value) -> Result<(CommandId, CommandId)> {
+    exact_fields(
+        source,
+        &[
+            "factor_id",
+            "confirmation_command_id",
+            "publication_command_id",
+            "parameters",
+        ],
+    )?;
+    if entry != MOVING_AVERAGE_ENTRY {
+        exact_fields(&source["parameters"], &[])?;
+    }
+    Ok((
+        command(&source["confirmation_command_id"])?,
+        command(&source["publication_command_id"])?,
+    ))
+}
+
+pub(super) fn verify_factor_expression(
+    entry: &str,
+    minute_mean: bool,
+    expr: &onlyalpha_calculation::factor_expr::FactorExpr,
+    effective: &str,
+    bound_asset: bool,
+) -> Result<()> {
+    // 只有分钟双均线冻结原资产。其余入口从表达式文本重开，无法保留资产绑定身份。
+    if bound_asset && !minute_mean {
+        return Err(Error::Conflict);
+    }
+    if entry != MOVING_AVERAGE_ENTRY {
+        return minute::validate_close(expr, effective);
+    }
+    if !crate::factor_build::is_close_mean(expr)
+        || (!minute_mean && expr.minimum_observations() > 4)
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 async fn verify_published_factors(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
@@ -203,17 +269,9 @@ async fn verify_published_factors(
         }
     }
     let entry = text(&callback["entry_point"])?;
-    let aliases = callback_factors(entry)?;
-    let definition =
-        StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
+    let definition = callback_definition(callback)?;
     let factors = definition.factors().clone();
-    let params = definition.params();
-    let minute_mean = entry == MOVING_AVERAGE_ENTRY && params.len() == 3;
-    if entry == MOVING_AVERAGE_ENTRY {
-        minute::mean_parameters(&definition, params.len() != 1)?;
-    } else {
-        minute::signals(entry, &definition)?;
-    }
+    let minute_mean = entry == MOVING_AVERAGE_ENTRY && definition.params().len() == 3;
     if let Some(registry) = loaded {
         registry
             .load(entry, definition)
@@ -221,7 +279,6 @@ async fn verify_published_factors(
     }
     let image = pin(&descriptor["executable_sha256"])?;
     let publications = &callback["factor_publications"];
-    exact_fields(publications, aliases)?;
     if loaded.is_some() && executable_fingerprint().map_err(build_error)? != image {
         return Err(Error::Conflict);
     }
@@ -232,26 +289,10 @@ async fn verify_published_factors(
     let mut records = BTreeMap::new();
     for (alias, binding) in factors {
         let source = &publications[&alias];
-        exact_fields(
-            source,
-            &[
-                "factor_id",
-                "confirmation_command_id",
-                "publication_command_id",
-                "parameters",
-            ],
-        )?;
-        if entry != MOVING_AVERAGE_ENTRY {
-            exact_fields(&source["parameters"], &[])?;
-        }
-        let published = load_confirmed_publication(
-            tx,
-            subject,
-            &command(&source["confirmation_command_id"])?,
-            &command(&source["publication_command_id"])?,
-        )
-        .await
-        .map_err(factor_error)?;
+        let (confirmation, publication) = publication_commands(entry, source)?;
+        let published = load_confirmed_publication(tx, subject, &confirmation, &publication)
+            .await
+            .map_err(factor_error)?;
         if source["factor_id"] != published.factor_id()
             || binding.revision != published.revision_fingerprint()
         {
@@ -274,13 +315,17 @@ async fn verify_published_factors(
         if binding.expression_sha256 != plan.binding().expression_sha256() {
             return Err(Error::Conflict);
         }
-        if entry != MOVING_AVERAGE_ENTRY {
-            minute::validate_close(&plan)?;
-        } else if !crate::factor_build::is_close_mean(plan.expression())
-            || (!minute_mean && plan.expression().minimum_observations() > 4)
+        if entry != MOVING_AVERAGE_ENTRY && (!plan.requests_default || plan.request.payload != "{}")
         {
             return Err(Error::Conflict);
         }
+        verify_factor_expression(
+            entry,
+            minute_mean,
+            plan.expression(),
+            &plan.parameters.payload,
+            plan.bound_asset,
+        )?;
         records.insert(alias.clone(), record);
         plans.insert(alias, plan);
     }
@@ -426,22 +471,37 @@ fn decode(raw: &str) -> Result<Value> {
     parse_record(raw.as_bytes(), LIMIT).map_err(|_| Error::Corrupt)
 }
 
-// Project the independently joined original command, outcome and receipt.
+// 原命令、结果和回执在单笔查回与整条保存历史中使用同一组证据。
+const OUTCOME_SELECT: &str = "SELECT o.strategy_id,o.fingerprint,o.payload::text,o.schema_version,
+        a.command_fingerprint,a.schema_version,r.outcome_id,r.schema_version,r.outcome_kind,
+        r.accepted_at=(o.payload->>'accepted_at')::timestamptz,a.command_kind,o.command_id::text
+        FROM public.private_strategy_authoring_outcome o
+        LEFT JOIN public.product_command_admission a USING(command_id)
+        LEFT JOIN public.product_command_receipt r USING(command_id,command_kind,command_fingerprint)
+        WHERE o.owner=$1";
+
 async fn read_outcome(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
     kind: &str,
     id: &CommandId,
 ) -> Result<Option<Value>> {
-    let row = tx.query_opt("SELECT o.strategy_id,o.fingerprint,o.payload::text,o.schema_version,
-        a.command_fingerprint,a.schema_version,r.outcome_id,r.schema_version,r.outcome_kind,
-        r.accepted_at=(o.payload->>'accepted_at')::timestamptz,a.command_kind
-        FROM public.private_strategy_authoring_outcome o
-        LEFT JOIN public.product_command_admission a USING(command_id)
-        LEFT JOIN public.product_command_receipt r USING(command_id,command_kind,command_fingerprint)
-        WHERE o.owner=$1 AND o.command_id=$2::text::uuid", &[&subject.id(), &id.as_str()])
-        .await.map_err(|_| Error::Unavailable)?;
-    let Some(row) = row else { return Ok(None) };
+    let sql = format!("{OUTCOME_SELECT} AND o.command_id=$2::text::uuid");
+    tx.query_opt(&sql, &[&subject.id(), &id.as_str()])
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .map(|row| checked_outcome(subject, kind, &row))
+        .transpose()
+}
+
+fn checked_outcome(
+    subject: &AuthenticatedSubject,
+    kind: &str,
+    row: &tokio_postgres::Row,
+) -> Result<Value> {
+    if row.get::<_, Option<i16>>(5).is_none() || row.get::<_, Option<i16>>(7).is_none() {
+        return Err(Error::MissingEvidence);
+    }
     let record = decode(row.get(2))?;
     let request = &record["input"];
     validate_request(kind, request).map_err(|_| Error::Corrupt)?;
@@ -462,7 +522,7 @@ async fn read_outcome(
         || record["contract"] != "ONLYALPHA_PRIVATE_CALLBACK_AUTHORING_OUTCOME_V2"
         || record["owner"] != subject.id()
         || record["kind"] != kind
-        || request["command_id"] != id.as_str()
+        || request["command_id"] != row.get::<_, &str>(11)
         || request["strategy_id"] != row.get::<_, &str>(0)
         || row.get::<_, i32>(3) != 1
         || row.get::<_, Option<i16>>(5) != Some(1)
@@ -476,7 +536,7 @@ async fn read_outcome(
     {
         return Err(Error::Corrupt);
     }
-    Ok(Some(record))
+    Ok(record)
 }
 
 async fn finish(
@@ -509,7 +569,15 @@ async fn original_draft(
 ) -> Result<(Value, String)> {
     let original = read_outcome(tx, subject, SAVE, save)
         .await?
-        .ok_or(Error::Denied)?;
+        .ok_or(Error::MissingEvidence)?;
+    saved_draft(subject, id, &original)
+}
+
+fn saved_draft(
+    subject: &AuthenticatedSubject,
+    id: &str,
+    original: &Value,
+) -> Result<(Value, String)> {
     let draft = draft(subject, &original["input"]);
     let digest = canonical(&draft)?.1;
     if draft["strategy_id"] != id
@@ -520,19 +588,29 @@ async fn original_draft(
     Ok((draft, digest))
 }
 
-async fn original_revision(
+// 只重建指定的一版。父链由 history 逐版重开，不能用指针或草稿代替原发布。
+async fn read_revision(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
     id: &str,
     hash: &str,
 ) -> Result<Value> {
-    // The owning publication, rather than a caller-supplied ID, selects the command.
-    let row = tx.query_opt("SELECT v.payload::text,v.definition_fingerprint,v.parent_revision_fingerprint,v.schema_version,
-            o.command_id::text FROM public.private_strategy_revision v JOIN public.private_strategy_authoring_outcome o
+    let rows = tx.query("SELECT v.payload::text,v.definition_fingerprint,v.parent_revision_fingerprint,v.schema_version,
+            o.command_id::text FROM public.private_strategy_revision v LEFT JOIN public.private_strategy_authoring_outcome o
             ON o.strategy_id=v.strategy_id AND o.owner=$1 AND o.payload->'result'->>'revision_fingerprint'=v.revision_fingerprint
-            WHERE v.strategy_id=$2 AND v.revision_fingerprint=$3", &[&subject.id(), &id, &hash])
-        .await.map_err(|_| Error::Unavailable)?.ok_or(Error::Denied)?;
-    let original = read_outcome(tx, subject, PUBLISH, &CommandId::parse(row.get(4))?)
+            WHERE v.strategy_id=$2 AND v.revision_fingerprint=$3 AND v.payload->>'owner'=$1 LIMIT 2",
+            &[&subject.id(), &id, &hash])
+        .await.map_err(|_| Error::Unavailable)?;
+    let row = match rows.as_slice() {
+        [] => return Err(Error::Denied),
+        [row] => row,
+        _ => return Err(Error::Corrupt),
+    };
+    let command_id = row
+        .get::<_, Option<&str>>(4)
+        .ok_or(Error::MissingEvidence)?;
+    let publish = CommandId::parse(command_id).map_err(|_| Error::Corrupt)?;
+    let original = read_outcome(tx, subject, PUBLISH, &publish)
         .await?
         .ok_or(Error::MissingEvidence)?;
     let req = &original["input"];
@@ -548,11 +626,24 @@ async fn original_revision(
         || row.get::<_, &str>(1) != def.fingerprint()
         || row.get::<_, Option<&str>>(2) != expected["parent_revision_fingerprint"].as_str()
         || row.get::<_, i32>(3) != 1
-        || canonical(&expected)?.1 != hash
     {
         return Err(Error::Corrupt);
     }
     Ok(expected)
+}
+
+pub(super) async fn strategy_revision(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    origin: &Value,
+) -> Result<Value> {
+    original_revision(
+        authority.sql(),
+        subject,
+        strategy_id(&origin["strategy_id"])?,
+        pin(&origin["strategy_revision_fingerprint"])?,
+    )
+    .await
 }
 
 pub(super) async fn verify_strategy_origin(
@@ -561,13 +652,7 @@ pub(super) async fn verify_strategy_origin(
     origin: &Value,
     verify_native: bool,
 ) -> Result<Value> {
-    let mut revision = original_revision(
-        authority.sql(),
-        subject,
-        strategy_id(&origin["strategy_id"])?,
-        pin(&origin["strategy_revision_fingerprint"])?,
-    )
-    .await?;
+    let mut revision = strategy_revision(authority, subject, origin).await?;
     if verify_native {
         verify_callback(authority.sql(), subject, &revision["callback"]).await?;
     }
@@ -581,6 +666,9 @@ impl AdmissionService {
         operation: &str,
         request: &Value,
     ) -> Result<Value> {
+        if operation == "observe_private_strategy_draft" {
+            return history::observe_draft(&self.settings, subject, request).await;
+        }
         let save = operation == "save_private_strategy_draft";
         let kind = if save { SAVE } else { PUBLISH };
         validate_request(kind, request)?;
@@ -645,7 +733,11 @@ async fn write_strategy(
             return Err(Error::Conflict);
         }
         let callback = if save {
-            original_draft(tx, subject, id, original_command).await?.0
+            let (draft, _) = original_draft(tx, subject, id, original_command).await?;
+            if let Some(base) = draft["base_revision_fingerprint"].as_str() {
+                original_revision(tx, subject, id, base).await?;
+            }
+            draft
         } else {
             original_revision(
                 tx,
@@ -664,36 +756,11 @@ async fn write_strategy(
     }
     tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.private-strategy:' || $1::text,0))", &[&id])
                 .await.map_err(|_| Error::Unavailable)?;
-    let state = tx.query_opt("SELECT a.current_revision_fingerprint,a.schema_version,d.payload::text,
-                d.base_revision_fingerprint,d.schema_version FROM public.private_strategy_asset a
-                LEFT JOIN public.private_strategy_draft d USING(strategy_id) WHERE a.strategy_id=$1",
-                &[&id]).await.map_err(|_| Error::Unavailable)?;
-    let current: Option<String> = state.as_ref().and_then(|row| row.get(0));
-    let prior = if let Some(row) = &state {
-        let raw: Option<&str> = row.get(2);
-        let stored = decode(raw.ok_or(Error::MissingEvidence)?)?;
-        if stored["owner"] != subject.id() {
-            return Err(Error::Denied);
-        }
-        let save_id = command(&stored["save_command_id"])?;
-        let (original, digest) = original_draft(tx, subject, id, &save_id).await?;
-        if stored != original
-            || row.get::<_, i32>(1) != 1
-            || row.get::<_, Option<i32>>(4) != Some(1)
-            || row.get::<_, Option<&str>>(3) != stored["base_revision_fingerprint"].as_str()
-        {
-            return Err(Error::Corrupt);
-        }
-        if let Some(hash) = &current {
-            original_revision(tx, subject, id, hash).await?;
-        }
-        Some((stored, digest))
-    } else {
-        None
-    };
+    let state = history::authoring_state(tx, subject, id).await?;
+    let current = state.as_ref().and_then(|s| s.current.as_deref());
     if save {
         if request["expected_revision_fingerprint"] != json!(current)
-            || request["expected_draft_fingerprint"] != json!(prior.as_ref().map(|(_, hash)| hash))
+            || request["expected_draft_fingerprint"] != json!(state.as_ref().map(|s| &s.digest))
         {
             return Err(Error::Conflict);
         }
@@ -716,15 +783,16 @@ async fn write_strategy(
         )
         .await
     } else {
-        let (draft, digest) = prior.ok_or(Error::Denied)?;
+        let state = state.as_ref().ok_or(Error::Denied)?;
+        let draft = &state.draft;
         if request["save_command_id"] != draft["save_command_id"]
-            || request["draft_fingerprint"] != digest
+            || request["draft_fingerprint"] != state.digest
             || draft["base_revision_fingerprint"] != json!(current)
         {
             return Err(Error::Conflict);
         }
         verify_callback(tx, subject, &draft["callback"]).await?;
-        let record = revision(&draft, &digest);
+        let record = revision(draft, &state.digest);
         let (payload, hash) = canonical(&record)?;
         let definition = StrategyDefinition::from_record(&record["callback"]["definition"])
             .map_err(|_| Error::Corrupt)?;

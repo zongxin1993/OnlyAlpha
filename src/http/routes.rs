@@ -252,6 +252,20 @@ post!(
     "list_strategies"
 );
 post!(
+    inspect_strategy,
+    "/v1/strategies/inspect",
+    InspectStrategy,
+    StrategyInspection,
+    "inspect_strategy"
+);
+post!(
+    compare_strategy_research,
+    "/v1/strategies/compare-research",
+    CompareStrategyResearch,
+    StrategyResearchComparison,
+    "compare_strategy_research"
+);
+post!(
     inspect_factor,
     "/v1/factors/inspect",
     InspectFactor,
@@ -408,6 +422,8 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(inspect_factor))
         .routes(routes!(list_factors))
         .routes(routes!(list_strategies))
+        .routes(routes!(inspect_strategy))
+        .routes(routes!(compare_strategy_research))
         .routes(routes!(validate_factor))
         .routes(routes!(prepare_research))
         .routes(routes!(research_preparation))

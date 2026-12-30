@@ -37,11 +37,8 @@ pub(super) fn signals(entry: &str, definition: &StrategyDefinition) -> Result<[O
     Ok([*open, *close].map(|ns| OnlyTimestamp::from_unix_nanos(ns.into())))
 }
 
-pub(super) fn validate_close(plan: &PreparedBuild) -> Result<()> {
-    let expr = plan.expression();
-    if !plan.requests_default
-        || plan.request.payload != "{}"
-        || plan.parameters.payload != "{}"
+pub(super) fn validate_close(expr: &FactorExpr, effective: &str) -> Result<()> {
+    if effective != "{}"
         || expr.canonical() != "$close"
         || expr.minimum_observations() != 1
         || !matches!(expr.instructions(), [Instruction::Input(field)] if field == "close")

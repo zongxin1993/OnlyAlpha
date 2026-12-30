@@ -390,6 +390,12 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
     }
     let result = match call.op {
         "inspect_factor" => json!(decode::<FactorInspection>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "inspect_strategy" => {
+            json!(decode::<StrategyInspection>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "compare_strategy_research" => {
+            json!(decode::<StrategyResearchComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
         "list_market_data" => json!(decode::<MarketDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_factors" => json!(decode::<FactorDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_strategies" => json!(decode::<StrategyDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),

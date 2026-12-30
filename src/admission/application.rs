@@ -19,6 +19,7 @@ pub(crate) enum Operation {
     Cancel,
     Snapshot,
     Statistics,
+    CompareResearch,
     Member,
 }
 impl Operation {
@@ -26,6 +27,7 @@ impl Operation {
         match op {
             "list_market_data"
             | "inspect_factor"
+            | "inspect_strategy"
             | "list_factors"
             | "list_strategies"
             | "observe_run"
@@ -36,6 +38,7 @@ impl Operation {
             | "observe_research_novelty" => Ok(Self::Observe),
             "read_run" => Ok(Self::Snapshot),
             "read_statistics" => Ok(Self::Statistics),
+            "compare_strategy_research" => Ok(Self::CompareResearch),
             "read_member" => Ok(Self::Member),
             "cancel_research" | "cancel_backtest" if writable => Ok(Self::Cancel),
             "cancel_backtest_preparation" if writable => Ok(Self::CancelPreparation),
@@ -138,6 +141,11 @@ impl Application {
             return Err(admission_error(AdmissionError::Denied));
         }
         match operation {
+            Operation::CompareResearch => self
+                .operator
+                .compare_strategy_research(body, &self.reports)
+                .await
+                .map(|value| (value, None)),
             Operation::Snapshot | Operation::Member | Operation::Statistics => {
                 self.query(body, operation).await
             }
@@ -173,7 +181,7 @@ fn query_identity(
     Ok((kind, run))
 }
 
-fn read_error(error: publication::Error) -> Value {
+pub(super) fn read_error(error: publication::Error) -> Value {
     use publication::Error::*;
     let code = match error {
         Denied => "DENIED",
@@ -199,6 +207,7 @@ mod tests {
             "list_factors",
             "list_strategies",
             "inspect_factor",
+            "inspect_strategy",
         ] {
             assert_eq!(Operation::parse(op, false), Ok(Operation::Observe));
             assert_eq!(Operation::parse(op, true), Ok(Operation::Observe));
@@ -222,6 +231,22 @@ mod tests {
             assert!(Operation::parse(op, true).is_ok());
         }
         assert_eq!(Operation::parse("read_run", false), Ok(Operation::Snapshot));
+        assert_eq!(
+            Operation::parse("compare_strategy_research", false),
+            Ok(Operation::CompareResearch)
+        );
+        for writable in [false, true] {
+            for operation in [
+                "observe_private_strategy_draft",
+                "save_private_strategy_draft",
+                "publish_private_strategy_revision",
+            ] {
+                assert_eq!(
+                    Operation::parse(operation, writable),
+                    Err(AdmissionError::Denied)
+                );
+            }
+        }
         assert_eq!(
             Operation::parse("read_member", false),
             Ok(Operation::Member)

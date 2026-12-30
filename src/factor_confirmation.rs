@@ -24,6 +24,18 @@ use proposals::{
 };
 use records::{Intent, Stamp, fingerprint, required_pin, verify_absent};
 
+pub(crate) fn valid_factor_id(id: &str) -> bool {
+    id.strip_prefix("private.factor.").is_some_and(|name| {
+        name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && name.split(['.', '_', '-']).all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+    })
+}
+
 pub(crate) fn publication_fields() -> std::collections::BTreeSet<String> {
     ["open", "high", "low", "close", "volume"]
         .map(str::to_owned)

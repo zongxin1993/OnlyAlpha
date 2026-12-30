@@ -8,6 +8,20 @@
 
 [`StrategyDefinition`](../crates/strategy/src/definition.rs) 绑定工件摘要、因子版本、参数、投资域、行情语义、日历及可见规则。[`FreezeMaterial`](../crates/strategy/src/freeze.rs) 核对作者、源码、构建、因子证据和实际工件，返回冻结材料。正式身份、权限、发布与运行准入由原归属负责。
 
+### 保存和查回私有策略
+
+部署方通过 `OnlyAlpha research operator` 的专用管道操作本人策略。首次调用 `save_private_strategy_draft` 时，`expected_revision_fingerprint` 和 `expected_draft_fingerprint` 均传 null。后续改稿必须同时指定当前发布和当前草稿的指纹。尚未首次发布时，前者仍为 null。发布时按[原保存命令与草稿指纹](manual-backtest-strategy-validation.md#策略与因子)选定内容。改动因子修订、参数或交易规则均需另存并发布新版本，历史任务继续引用原修订。
+
+保存回执丢失时，将 `op` 设为 `observe_private_strategy_draft`，`body` 只传 `strategy_id` 和原保存的 `command_id`。返回原稿 `draft`、原稿指纹 `draft_fingerprint`、当前发布指纹 `current_revision_fingerprint` 和当前稿指纹 `current_draft_fingerprint`。先核实原稿内容，再按下表处理。查无回执时继续查原命令，不能推定保存失败。
+
+| 原稿状态 | `is_current_draft` | `is_unpublished_current_draft` | 后续操作 |
+| --- | --- | --- | --- |
+| 当前未发布 | true | true | 可按原稿发起发布，发布时重新核对前任 |
+| 已发布，尚未改稿 | true | false | 用原发布请求查回修订 |
+| 已被后续保存取代 | false | false | 核对新稿，旧回执不能用于发布 |
+
+发布结果未知时使用 `observe_private_strategy_revision` 和原发布请求查证。HTTP、MCP 只提供[已发布的策略详情和研究对照](architecture/product-transport-contracts.md#策略详情与研究对照)，不交付草稿或源码。
+
 ## 承载与运行
 
 WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确定性宿主核验工件及资源预算。受信任的 Rust 原生入口通过 [`NativeInstrumentRegistry` 或 `NativePortfolioRegistry`](../crates/strategy/src/callback.rs) 绑定实际可执行工件与静态入口表。Python 构建与产品服务接线的当前边界见接口设计文档。

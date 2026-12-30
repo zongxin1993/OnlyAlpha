@@ -63,6 +63,90 @@ pub(super) fn invalid_inspections(wire: &Value) -> impl Iterator<Item = Value> +
     })
 }
 
+pub(super) fn strategy_examples() -> [(&'static str, &'static str, Value, Value); 2] {
+    let strategy = json!({"strategy_id":"private.strategy.moving_average",
+        "strategy_revision_fingerprint":"a".repeat(64)});
+    let binding = |alias: &str, period: u32| {
+        let parameters = json!({"period":period}).to_string();
+        json!({"alias":alias,"factor_id":format!("private.factor.agent_{}", "f".repeat(64)),
+            "factor_revision_fingerprint":"b".repeat(64),"effective_parameters_json":parameters,
+            "parameters_fingerprint":sha256_hex(parameters.as_bytes()),
+            "graph_fingerprint":sha256_hex(alias.as_bytes()),
+            "expression_sha256":sha256_hex(format!("sma-{period}").as_bytes()),"warmup_rows":period-1})
+    };
+    let mut inspection = strategy.clone();
+    inspection["parent_revision_fingerprint"] = Value::Null;
+    inspection["entry_point"] = json!("moving_average_strategy");
+    inspection["definition_fingerprint"] = json!("c".repeat(64));
+    inspection["factors"] = json!([binding("fast", 5), binding("slow", 20)]);
+    let mut comparison = strategy.clone();
+    // 请求顺序与定义相反。受控回包中同一因子版本只匹配其中一组参数。
+    comparison["research"] = json!([
+        {"alias":"slow","run_id":ID,"publication_fingerprint":"d".repeat(64)},
+        {"alias":"fast","run_id":PREP,"publication_fingerprint":"e".repeat(64)}
+    ]);
+    let mut result = strategy.clone();
+    result["all_matched"] = json!(false);
+    result["comparisons"] = json!([
+        {"alias":"fast","run_id":PREP,"publication_fingerprint":"e".repeat(64),
+            "same_factor":true,"same_parameters":true,"same_graph":true},
+        {"alias":"slow","run_id":ID,"publication_fingerprint":"d".repeat(64),
+            "same_factor":true,"same_parameters":false,"same_graph":false}
+    ]);
+    [
+        (
+            "strategies/inspect",
+            "inspect_strategy",
+            strategy,
+            inspection,
+        ),
+        (
+            "strategies/compare-research",
+            "compare_strategy_research",
+            comparison,
+            result,
+        ),
+    ]
+}
+
+pub(super) fn invalid_strategy_queries(wire: &Value) -> Vec<Value> {
+    let mut invalid = Vec::new();
+    for (key, value) in [
+        ("owner", json!("writer")),
+        ("strategy_id", json!("private.strategy.bad..name")),
+        ("strategy_revision_fingerprint", json!("A".repeat(64))),
+    ] {
+        let mut body = wire.clone();
+        body[key] = value;
+        invalid.push(body);
+    }
+    if let Some(pins) = wire.get("research") {
+        let third = json!({"alias":"close","run_id":"34686ecf-57df-4735-9c63-78c061831fc5",
+            "publication_fingerprint":"f".repeat(64)});
+        for entries in [
+            json!([]),
+            json!([pins[0]]),
+            json!([pins[0], pins[1], third]),
+        ] {
+            let mut body = wire.clone();
+            body["research"] = entries;
+            invalid.push(body);
+        }
+        for (key, value) in [
+            ("alias", pins[0]["alias"].clone()),
+            ("alias", json!("unknown")),
+            ("run_id", json!("invalid")),
+            ("publication_fingerprint", json!("D".repeat(64))),
+            ("owner", json!("writer")),
+        ] {
+            let mut body = wire.clone();
+            body["research"][1][key] = value;
+            invalid.push(body);
+        }
+    }
+    invalid
+}
+
 pub(super) fn research_example() -> (Value, Value, Value) {
     let start = 1_796_083_200_000_000_000_i64;
     let minute = 60_000_000_000_i64;
@@ -206,6 +290,20 @@ fn strict_grants_and_exact_protocol_values() {
     assert!(crate::http::decode::<FactorInspection>(&inspection).is_ok());
     inspection["factor"]["source_text"] = json!("$close");
     assert!(crate::http::decode::<FactorInspection>(&inspection).is_err());
+    let [(_, _, _, mut details), (_, _, mut query, mut comparison)] = strategy_examples();
+    assert!(crate::http::decode::<StrategyInspection>(&details).is_ok());
+    details["factors"][0]["expression"] = json!("$close");
+    assert!(crate::http::decode::<StrategyInspection>(&details).is_err());
+    assert!(crate::http::decode::<StrategyResearchComparison>(&comparison).is_ok());
+    comparison["comparisons"][0]["owner"] = json!("writer");
+    assert!(crate::http::decode::<StrategyResearchComparison>(&comparison).is_err());
+    query["strategy_id"] = json!("private.strategy.round_trip");
+    query["research"].as_array_mut().unwrap().truncate(1);
+    query["research"][0]["alias"] = json!("close");
+    assert_eq!(
+        routes::input::<CompareStrategyResearch>(&query).unwrap(),
+        query
+    );
     let (mut single, mut expected, _) = research_example();
     for body in [&mut single, &mut expected] {
         body["sources"].as_array_mut().unwrap().truncate(1);
@@ -499,6 +597,12 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
     };
     let inspection = inspection_example();
     let research = research_example();
+    let strategies = strategy_examples();
+    for (path, _, wire, _) in &strategies {
+        for invalid in invalid_strategy_queries(wire) {
+            reject(send(path, READ, &invalid), 400, "INVALID").await;
+        }
+    }
     for invalid in invalid_inspections(&inspection.0) {
         reject(send("factors/inspect", READ, &invalid), 400, "INVALID").await;
     }
@@ -520,7 +624,10 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
     for (path, op, token, (wire, record, reply)) in [
         ("factors/inspect", "inspect_factor", READ, inspection),
         ("research/preparations", "prepare_research", WRITE, research),
-    ] {
+    ]
+    .into_iter()
+    .chain(strategies.map(|(path, op, wire, reply)| (path, op, READ, (wire.clone(), wire, reply))))
+    {
         let (response, ()) = tokio::join!(
             send(path, token, &wire).send(),
             reply_once(&mut host, op, token == WRITE, &record, &reply)

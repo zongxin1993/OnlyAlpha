@@ -23,12 +23,14 @@ pub(crate) use backtest::validate_input as validate_backtest_input;
 pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_manual_decision};
 pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_plan};
 mod strategy;
+mod strategy_view;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
 pub(crate) use strategy::{
     MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY, minute_callback, minute_factors,
     registry_for_executable,
 };
+pub(crate) use strategy_view::validate_strategy_query;
 
 use crate::storage::{
     AuthoritySession, ControlWriter, PostgresSettings, PreflightError, StorageError,

@@ -9,7 +9,7 @@ use super::{
     directory::page_rows,
     exact_fields,
     operator::parse_parameters,
-    strategy::{callback_factors, factor_error, verify_strategy_origin},
+    strategy::factor_error,
 };
 use crate::{
     factor_build::{FactorParameter, preview_parameters},
@@ -115,15 +115,7 @@ impl<'a> Inspection<'a> {
             &["factor_id", "factor_revision_fingerprint", "parameters"],
         )?;
         let id = text(&body["factor_id"])?;
-        let name = id.strip_prefix("private.factor.").ok_or(Error::Invalid)?;
-        if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-            || !name.split(['.', '_', '-']).all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            })
-        {
+        if !crate::factor_confirmation::valid_factor_id(id) {
             return Err(Error::Invalid);
         }
         Ok(Self {
@@ -143,7 +135,7 @@ impl<'a> Inspection<'a> {
             "parameter_declarations_json":preview.declarations,
             "effective_parameters_json":preview.effective.payload,
             "parameters_fingerprint":preview.effective.fingerprint,
-            "graph_fingerprint":preview.graph,
+            "graph_fingerprint":preview.expression.fingerprint(),
             "warmup_rows":preview.warmup_rows,
         }))
     }
@@ -179,39 +171,6 @@ pub(super) async fn inspect_factor(
     request.response(&published)
 }
 
-// verify_strategy_origin 已通过 StrategyDefinition 还原原始定义。按别名逐一核对，
-// 同一因子版本可以在 fast 和 slow 两个位置使用不同参数。
-fn strategy_links(
-    subject: &AuthenticatedSubject,
-    callback: &Value,
-    verified: BTreeMap<&str, PublishedFactor>,
-) -> Result<Vec<Value>> {
-    let entry = callback["entry_point"].as_str().ok_or(Error::Corrupt)?;
-    let aliases = callback_factors(entry).map_err(|_| Error::Corrupt)?;
-    exact_fields(&callback["factor_publications"], aliases).map_err(|_| Error::Corrupt)?;
-    let factors = callback["definition"]["factors"]
-        .as_object()
-        .ok_or(Error::Corrupt)?;
-    if factors.len() != verified.len() {
-        return Err(Error::Corrupt);
-    }
-    verified
-        .into_iter()
-        .map(|(alias, published)| {
-            let source = &callback["factor_publications"][alias];
-            let binding = factors.get(alias).ok_or(Error::Corrupt)?;
-            let mut link = factor_identity(
-                subject,
-                source["factor_id"].as_str().ok_or(Error::Corrupt)?,
-                binding["revision"].as_str().ok_or(Error::Corrupt)?,
-                &published,
-            )?;
-            link["alias"] = json!(alias);
-            Ok(link)
-        })
-        .collect()
-}
-
 pub(super) async fn list_strategy_revisions(
     authority: &AuthorityTransaction<'_, '_>,
     subject: &AuthenticatedSubject,
@@ -234,23 +193,9 @@ pub(super) async fn list_strategy_revisions(
             "strategy_id":row.get::<_, &str>(1),
             "strategy_revision_fingerprint":row.get::<_, &str>(0),
         });
-        let callback = verify_strategy_origin(authority, subject, &item, false).await?;
-        let mut verified = BTreeMap::new();
-        for (alias, source) in callback["factor_publications"]
-            .as_object()
-            .ok_or(Error::Corrupt)?
-        {
-            let published = publication(
-                authority,
-                subject,
-                source["confirmation_command_id"].as_str(),
-                source["publication_command_id"].as_str(),
-            )
-            .await?;
-            verified.insert(alias.as_str(), published);
-        }
-        item["factor_revisions"] = json!(strategy_links(subject, &callback, verified)?);
-        item["entry_point"] = json!(callback["entry_point"].as_str().ok_or(Error::Corrupt)?);
+        let view = super::strategy_view::load(authority, subject, &item).await?;
+        item["factor_revisions"] = view.links();
+        item["entry_point"] = json!(view.entry);
         items.push(item);
     }
     Ok((items, fingerprint))
@@ -439,55 +384,40 @@ mod tests {
 
     #[test]
     fn strategy_catalog_preserves_aliases_and_rejects_missing_or_swapped_bindings() {
-        let subject = AuthenticatedSubject::from_authenticated_identity("offline").unwrap();
-        let published = PublishedFactor::test_publication("mean", "private source");
-        let revision = published.revision_fingerprint();
-        let id = published.factor_id();
-        let mut callback = json!({
-            "entry_point":super::super::strategy::MOVING_AVERAGE_ENTRY,
-            "definition":{"factors":{"slow":{"revision":revision},"fast":{"revision":revision}}},
-            "factor_publications":{
-                "slow":{"factor_id":id,"parameters":{"window":20}},
-                "fast":{"factor_id":id,"parameters":{"window":5}}
-            }
-        });
-        let both = || BTreeMap::from([("slow", published.clone()), ("fast", published.clone())]);
+        use crate::admission::strategy_view::{resolve, tests::strategy_fixture};
+        let (subject, mut record, verified) = strategy_fixture();
+        let check =
+            |record: &Value, verified| resolve(&subject, record, verified).map(|v| v.links());
+        let factor = &verified["fast"];
+        let link = |alias: &str| {
+            json!({"alias":alias,"factor_id":factor.factor_id(),
+            "factor_revision_fingerprint":factor.revision_fingerprint()})
+        };
         assert_eq!(
-            Value::Array(strategy_links(&subject, &callback, both()).unwrap()),
-            json!([
-                {"alias":"fast","factor_id":id,"factor_revision_fingerprint":revision},
-                {"alias":"slow","factor_id":id,"factor_revision_fingerprint":revision},
-            ])
+            check(&record, verified.clone()).unwrap(),
+            json!([link("fast"), link("slow")])
         );
-        let mut missing = both();
+        let mut missing = verified.clone();
         missing.remove("fast");
-        let mut incomplete = callback.clone();
-        incomplete["factor_publications"]
+        assert_eq!(check(&record, missing.clone()), Err(Error::Corrupt));
+        let mut incomplete = record.clone();
+        incomplete["callback"]["factor_publications"]
             .as_object_mut()
             .unwrap()
             .remove("fast");
-        incomplete["definition"]["factors"]
+        incomplete["callback"]["definition"]["factors"]
             .as_object_mut()
             .unwrap()
             .remove("fast");
-        assert_eq!(
-            strategy_links(&subject, &incomplete, missing.clone()),
-            Err(Error::Corrupt)
+        assert_eq!(check(&incomplete, missing), Err(Error::Corrupt));
+        let mut swapped = verified.clone();
+        swapped.insert(
+            "fast".to_owned(),
+            PublishedFactor::test_publication("sma", "changed"),
         );
-        assert_eq!(
-            strategy_links(&subject, &callback, missing),
-            Err(Error::Corrupt)
-        );
-        let mut swapped = both();
-        swapped.insert("fast", PublishedFactor::test_publication("mean", "changed"));
-        assert_eq!(
-            strategy_links(&subject, &callback, swapped),
-            Err(Error::Corrupt)
-        );
-        callback["factor_publications"]["slow"]["factor_id"] = json!("private.factor.other");
-        assert_eq!(
-            strategy_links(&subject, &callback, both()),
-            Err(Error::Corrupt)
-        );
+        assert_eq!(check(&record, swapped), Err(Error::Corrupt));
+        record["callback"]["factor_publications"]["slow"]["factor_id"] =
+            json!("private.factor.other");
+        assert_eq!(check(&record, verified), Err(Error::Corrupt));
     }
 }

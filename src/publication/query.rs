@@ -75,6 +75,75 @@ pub(crate) async fn read_member(
     Ok((member_response(published, index), reservation))
 }
 
+/// 仅用于核对研究的原发布和生效参数，不携带研究正文或授予回测资格。
+pub(crate) struct ResearchComparison {
+    pub(crate) factor: Value,
+    pub(crate) graph: String,
+    pub(crate) parameters: String,
+}
+
+pub(crate) async fn research_comparison(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+) -> Result<ResearchComparison> {
+    let (published, _, _reservation) = pinned(
+        subject,
+        RunCommandKind::Research,
+        run,
+        fingerprint,
+        "calculation_values",
+        manager,
+    )
+    .await?;
+    comparison_identity(&published.binding)
+}
+
+pub(crate) fn comparison_identity(binding: &Value) -> Result<ResearchComparison> {
+    let [candidate] = super::array(&binding["factor_bindings"])? else {
+        return Err(Error::Integrity);
+    };
+    let authoring = &binding["authoring_generation"];
+    let factor = &authoring["factor"];
+    // 只保留 research_factor_record 的六项身份，拒绝缺项及夹带正文的记录。
+    if binding["kind"] != "RESEARCH"
+        || !factor.as_object().is_some_and(|fields| fields.len() == 6)
+        || !crate::factor_confirmation::valid_factor_id(super::text(&factor["factor_id"])?)
+        || ![
+            "proposal_fingerprint",
+            "revision_fingerprint",
+            "source_sha256",
+        ]
+        .iter()
+        .all(|&key| factor[key].as_str().is_some_and(pin))
+        || !["confirmation_command_id", "publication_command_id"]
+            .iter()
+            .all(|&key| {
+                factor[key]
+                    .as_str()
+                    .is_some_and(|id| CommandId::parse(id).is_ok())
+            })
+        || factor["confirmation_command_id"] == factor["publication_command_id"]
+        || factor["revision_fingerprint"] != candidate["revision"]
+        || authoring["ready"]["parameters_fingerprint"] != candidate["parameters"]
+    {
+        return Err(Error::Integrity);
+    }
+    let digest = |key: &str| {
+        candidate[key]
+            .as_str()
+            .filter(|s| pin(s))
+            .map(str::to_owned)
+            .ok_or(Error::Integrity)
+    };
+    Ok(ResearchComparison {
+        factor: factor.clone(),
+        graph: digest("expression_fingerprint")?,
+        parameters: digest("parameters")?,
+    })
+}
+
 pub(crate) async fn read_statistics(
     subject: &AuthenticatedSubject,
     run: &CommandId,
@@ -215,6 +284,79 @@ mod tests {
                 .await
                 .err();
             assert_eq!(error, Some(expected), "{kind:?} {key} {fingerprint}");
+        }
+        for (fingerprint, expected) in [
+            ("invalid", Error::Mismatch),
+            (pin.as_str(), Error::BudgetExceeded),
+        ] {
+            let error = research_comparison(&subject, &run, fingerprint, &manager)
+                .await
+                .err();
+            assert_eq!(error, Some(expected));
+        }
+    }
+
+    #[test]
+    fn research_comparison_keeps_the_original_publication_graph_and_effective_parameters() {
+        let published =
+            crate::factor_confirmation::PublishedFactor::test_publication("mean", "private source");
+        let factor = crate::runtime_generation::research_factor_record(&published);
+        let graph = "b".repeat(64);
+        let parameters = "c".repeat(64);
+        let binding = json!({
+            "kind":"RESEARCH",
+            "authoring_generation":{"factor":factor,"ready":{"parameters_fingerprint":parameters}},
+            "factor_bindings":[{"revision":factor["revision_fingerprint"],
+                "expression_fingerprint":graph,"parameters":parameters,"expression":"private expression"}],
+            "market":{"manifest":"private market"}
+        });
+        let actual = comparison_identity(&binding).unwrap();
+        assert_eq!(actual.factor, factor);
+        assert_eq!(actual.graph, graph);
+        assert_eq!(actual.parameters, parameters);
+
+        let rejected = |changed: Value| {
+            assert!(matches!(
+                comparison_identity(&changed),
+                Err(Error::Integrity)
+            ));
+        };
+        for (key, value) in [
+            ("kind", json!("BACKTEST")),
+            ("factor_bindings", json!([])),
+            (
+                "factor_bindings",
+                json!([binding["factor_bindings"][0], binding["factor_bindings"][0]]),
+            ),
+        ] {
+            let mut changed = binding.clone();
+            changed[key] = value;
+            rejected(changed);
+        }
+        for (key, value) in [
+            ("factor_id", Value::Null),
+            ("factor_id", json!("private.factor.!!")),
+            ("factor_id", json!("private.factor.Bad")),
+            ("source_sha256", json!("invalid")),
+            (
+                "publication_command_id",
+                factor["confirmation_command_id"].clone(),
+            ),
+            ("confirmation_command_id", json!("invalid")),
+            ("source_text", json!("private source")),
+        ] {
+            let mut changed = binding.clone();
+            changed["authoring_generation"]["factor"][key] = value;
+            rejected(changed);
+        }
+        for (key, value) in [
+            ("revision", json!("f".repeat(64))),
+            ("parameters", json!("e".repeat(64))),
+            ("expression_fingerprint", json!("invalid")),
+        ] {
+            let mut changed = binding.clone();
+            changed["factor_bindings"][0][key] = value;
+            rejected(changed);
         }
     }
 

@@ -112,6 +112,14 @@ impl AdmissionOperator {
         self.service.close().await
     }
 
+    pub(super) async fn compare_strategy_research(
+        &self,
+        body: &Value,
+        manager: &crate::memory::MemoryManager,
+    ) -> Result<Value, Value> {
+        super::strategy_view::compare(&self.settings, &self.subject, body, manager).await
+    }
+
     pub async fn dispatch(&self, operation: &str, body: &Value) -> Result<Value, Value> {
         // 分支包含采集、受理和回测验证。把最大的分支状态留在一次分配中，
         // 避免每层调用方的 Future 都内嵌整份状态，轮询和取消仍在原任务中。
@@ -159,6 +167,11 @@ impl AdmissionOperator {
             "inspect_factor" => super::catalog::inspect_factor(&self.settings, &self.subject, body)
                 .await
                 .map_err(admission_error),
+            "inspect_strategy" => {
+                super::strategy_view::inspect(&self.settings, &self.subject, body)
+                    .await
+                    .map_err(admission_error)
+            }
             "register_data_source" | "publish_data_source" | "disable_data_source" => {
                 let kind = match operation {
                     "register_data_source" => "CREATE_INTEGRATION",
@@ -319,7 +332,8 @@ impl AdmissionOperator {
                     super::strategy::describe_callback().map_err(admission_error)
                 }
             }
-            "save_private_strategy_draft"
+            "observe_private_strategy_draft"
+            | "save_private_strategy_draft"
             | "publish_private_strategy_revision"
             | "observe_private_strategy_revision" => self
                 .service

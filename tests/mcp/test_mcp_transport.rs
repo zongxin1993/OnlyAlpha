@@ -29,6 +29,8 @@ const OBSERVE_TOOLS: &[&str] = &[
     "list_factors",
     "list_strategies",
     "inspect_factor",
+    "inspect_strategy",
+    "compare_strategy_research",
     "validate_factor",
     "research_preparation",
     "observe_novelty",
@@ -44,7 +46,8 @@ const OBSERVE_TOOLS: &[&str] = &[
 #[tokio::test]
 async fn negotiates_and_filters_the_actual_catalog() {
     use super::tests::{
-        inspection_example, invalid_inspections, invalid_research, reply_once, research_example,
+        inspection_example, invalid_inspections, invalid_research, invalid_strategy_queries,
+        reply_once, research_example, strategy_examples,
     };
     let mut host = endpoint().await;
     let read = Agent::connect(host.address, OBSERVE).await;
@@ -66,14 +69,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
     );
     let cursor = format!("{}.{}", "a".repeat(64), "b".repeat(64));
     let page = json!({"items":[],"next_cursor":null});
-    for (name, query) in [
-        (
-            "list_market_data",
-            json!({"purpose":"BACKTEST","limit":32,"cursor":null}),
-        ),
-        ("list_factors", json!({"limit":1,"cursor":null})),
-        ("list_strategies", json!({"limit":1,"cursor":cursor})),
-    ] {
+    let read_tool = |name: &str, query: &Value| {
         let tool = catalog.iter().find(|t| t.name == name).unwrap();
         assert_eq!(
             tool.annotations.as_ref().unwrap().read_only_hint,
@@ -85,6 +81,17 @@ async fn negotiates_and_filters_the_actual_catalog() {
         for key in fields.keys() {
             assert!(required.iter().any(|v| v == key.as_str()), "{name}.{key}");
         }
+        tool
+    };
+    for (name, query) in [
+        (
+            "list_market_data",
+            json!({"purpose":"BACKTEST","limit":32,"cursor":null}),
+        ),
+        ("list_factors", json!({"limit":1,"cursor":null})),
+        ("list_strategies", json!({"limit":1,"cursor":cursor})),
+    ] {
+        read_tool(name, &query);
         for (key, value) in [
             ("owner", json!("writer")),
             ("limit", json!(33)),
@@ -107,19 +114,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
         assert_eq!(answer, page);
     }
     let (wire, record, reply) = inspection_example();
-    let inspect = catalog
-        .iter()
-        .find(|tool| tool.name == "inspect_factor")
-        .unwrap();
-    assert_eq!(
-        inspect.annotations.as_ref().unwrap().read_only_hint,
-        Some(true)
-    );
-    let required = inspect.input_schema["required"].as_array().unwrap();
-    assert_eq!(required.len(), 3);
-    for key in ["factor_id", "factor_revision_fingerprint", "parameters"] {
-        assert!(required.iter().any(|field| field == key));
-    }
+    read_tool("inspect_factor", &wire);
     for invalid in invalid_inspections(&wire) {
         assert_eq!(
             read.result("inspect_factor", &invalid, true).await,
@@ -132,6 +127,32 @@ async fn negotiates_and_filters_the_actual_catalog() {
         reply_once(&mut host, "inspect_factor", false, &record, &reply)
     );
     assert_eq!(answer, reply);
+    for (_, name, query, reply) in strategy_examples() {
+        let tool = read_tool(name, &query);
+        if name == "compare_strategy_research" {
+            let research = &tool.input_schema["properties"]["research"];
+            assert_eq!(research["minItems"], 1);
+            assert_eq!(research["maxItems"], 2);
+            assert_eq!(research["items"]["additionalProperties"], false);
+            let required = research["items"]["required"].as_array().unwrap();
+            assert_eq!(required.len(), 3);
+            for key in ["alias", "run_id", "publication_fingerprint"] {
+                assert!(required.iter().any(|field| field == key));
+            }
+        }
+        for invalid in invalid_strategy_queries(&query) {
+            assert_eq!(
+                read.result(name, &invalid, true).await,
+                json!({"code":"INVALID"})
+            );
+        }
+        assert!(host.calls.is_empty());
+        let (answer, ()) = tokio::join!(
+            read.result(name, &query, false),
+            reply_once(&mut host, name, false, &query, &reply)
+        );
+        assert_eq!(answer, reply);
+    }
     let (wire, record, reply) = research_example();
     assert_eq!(
         read.result("prepare_research", &wire, true).await["code"],

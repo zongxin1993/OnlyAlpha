@@ -15,10 +15,12 @@ mod spot;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use spot::check_probe;
 mod query;
+#[cfg(test)]
+pub(crate) use query::comparison_identity;
 mod reader;
 pub(crate) use query::{
-    charge_report, read_member, read_statistics, report_frame, report_manager, reserve_report,
-    snapshot,
+    ResearchComparison, charge_report, read_member, read_statistics, report_frame, report_manager,
+    research_comparison, reserve_report, snapshot,
 };
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]

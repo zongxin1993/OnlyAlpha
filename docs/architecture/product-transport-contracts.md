@@ -50,6 +50,14 @@ HTTP 和 WS 的 Web 客户端均由 Orval 从正式输入生成 TypeScript 类�
 
 研究准备、按原请求查回、签发查重和受理共用 `Research`。行情由非空的 `sources` 数组指定，每项只含原修订指纹和精确范围。禁止在顶层传旧版单段字段。访问请求、回执和 Run 时按凭据逐段核对研究授权，取消也检查全部原修订。跨日观察、参数预热和抽样限制见[连续多段研究](../research-factor-input-preparation.md#连续多段研究)。
 
+### 策略详情与研究对照
+
+`POST /v1/strategies/inspect` 与 MCP `inspect_strategy` 按本人 `strategy_id` 和 `strategy_revision_fingerprint` 查指定发布。核对原保存、发布和父修订链，按别名重新绑定原因子。返回父修订指纹（首版为 null）、入口、定义指纹和 `factors`。每项列出别名、因子 ID 与修订、精确有效参数 JSON 文本、参数指纹、计算图指纹、表达式摘要和预热行数。相同修订在不同别名上分别计算。
+
+`POST /v1/strategies/compare-research` 与 MCP `compare_strategy_research` 在相同策略选择上增加 `research` 数组。每个别名恰好对应一个 `alias`、`run_id`、`publication_fingerprint` 组成的对象，顺序不限。按当前主体和凭据核对每份研究的全部行情来源、指定 Run 的成功发布、原冻结绑定和完整成员。缺项、重复别名、无权访问、错发布或缺证时整次拒绝，不交付部分结论。
+
+对证据完整的请求，返回原策略 ID、修订和 `comparisons`。每项回显别名与研究引用，`same_factor` 比较原因子发布身份（含修订及确认、发布命令），`same_parameters` 比较有效参数指纹，`same_graph` 比较计算图指纹。仅全部别名的三项均为真时 `all_matched` 为真。两个接口均使用 `observe` 权限。匹配范围不含研究市场、时间窗、样本表现或策略交易规则。[手工准备](../manual-backtest-strategy-validation.md#策略与因子)仍需独立授权和验证。
+
 ## 双市场分钟回测和研究
 
 读取分钟回测的 `causal_evidence` 成员时，按[分钟因果证据 V2](../backtest_result.md#分钟回测结果与持有基准)解码 `body.input.bars` 和 `body.evidence.observations`。页内行的顺序和身份与原始时间轴一一对应。HTTP 和 MCP 的结果成员名称、授权和发布边界保持不变。
