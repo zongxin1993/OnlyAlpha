@@ -85,7 +85,10 @@ fn research_fixture_for(input: &Value) -> (Value, Value, Value) {
     let target = study.target().unwrap();
     let revision = "e".repeat(64);
     let id = format!("market-data-revision:{revision}");
-    let source = json!({"revision_id":id, "revision_fingerprint":revision});
+    let scope = json!({"instrument_id":input["instrument"], "data_version":"controlled",
+        "source_id":"controlled","start_ns":0,"end_ns":720000000000_i64});
+    let source = json!({"revision_id":id, "revision_fingerprint":revision,
+        "data_kind":"BAR","instrument_id":input["instrument"],"source_id":"controlled"});
     let prepared = json!({
         "specification":{"study":input["study"],"runtime_generation_fingerprint":"d".repeat(64),
             "dataset_snapshot_fingerprint":input["snapshot"],"revision":{"revision_fingerprint":input["revision"]},
@@ -95,8 +98,9 @@ fn research_fixture_for(input: &Value) -> (Value, Value, Value) {
         "dataset_axis_fingerprint":hash(&axis),"warmup_rows":2,
         "dataset_lineage":{"market_data_revision_bindings":[source]},
         "dataset_manifest":{"row_count":12,"definition":{"instruments":[input["instrument"]]},
-            "provenance":[{"source_metadata":{"sealed_input":{"segments":[],"evidence":{
-                "revision":{"revision_id":id,"fingerprint":revision},
+            "provenance":[{"instrument_id":input["instrument"],"source_id":"controlled",
+                "data_version":"controlled","source_metadata":{"sealed_input":{"scope":scope,"segments":[],"evidence":{
+                "revision":{"revision_id":id,"fingerprint":revision,"scope":scope},
                 "seal":{"revision_id":id,"revision_fingerprint":revision,"seal_id":format!("seal:{}", "c".repeat(64))}
             }}}}]}
     });
@@ -177,17 +181,27 @@ fn research_source_revision_is_checked_even_after_resealing() {
 pub(crate) fn research_candidate(parameters: &str) -> (Value, Prepared) {
     let (mut binding, axis, result) = research_fixture();
     binding["factor_bindings"][0]["parameters"] = json!(parameters);
+    let candidate = research_roundtrip(&binding, axis, &result);
+    (binding, candidate)
+}
+
+/// 模拟已回收的尝试身份，经正式装配和读取复核，不提交数据库事务。
+pub(crate) fn research_roundtrip(binding: &Value, axis: Value, result: &Value) -> Prepared {
     let joined = identity(text(&binding["scope"]["run_id"]).unwrap());
     let candidate = assemble(
         Inputs {
             binding: binding.clone(),
             axis,
         },
-        Payload::Research(compact_text(&result)),
+        Payload::Research(compact_text(result)),
         joined,
     )
     .unwrap();
-    (binding, candidate)
+    assert_eq!(
+        verify(binding, &candidate.members).unwrap(),
+        candidate.references
+    );
+    candidate
 }
 
 #[test]

@@ -318,8 +318,8 @@ async fn assert_research_reservation_is_read_only(
 ) {
     let mut request = research.request();
     request["preparation_command_id"] = backtest["input"]["backtest_command_id"].clone();
-    request["source_revision_fingerprint"] = collision_source["revision_fingerprint"].clone();
-    request["source_scope"] = collision_source["scope"].clone();
+    request["sources"] = json!([{"source_revision_fingerprint":collision_source["revision_fingerprint"],
+        "source_scope":collision_source["scope"]}]);
     assert_eq!(
         operator
             .call("prepare_research", &request)

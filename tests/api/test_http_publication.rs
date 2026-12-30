@@ -5,7 +5,9 @@ use super::{
 };
 use crate::{
     Stage, backtest_preparation, preparation_fixture, required, research_day,
-    runtime_generation::descriptor, sha256,
+    research_novelty::{research_pins, single_source},
+    runtime_generation::descriptor,
+    sha256,
 };
 use onlyalpha_json::{Value, compact_text, encode_record, json, parse_record};
 use reqwest::Client;
@@ -77,8 +79,8 @@ impl Api {
         ]);
         let sources = research
             .iter()
-            .map(ResearchFixture::source_revision)
-            .collect::<Vec<_>>();
+            .flat_map(ResearchFixture::source_revisions)
+            .collect::<std::collections::BTreeSet<_>>();
         for i in 0..3 {
             grants[i]["research_sources"] = json!(sources);
         }
@@ -209,18 +211,20 @@ impl Api {
         for key in ["observations_start_ns", "observations_end_ns"] {
             record[key] = record[key].to_string().into();
         }
-        let scope = &mut record["source_scope"];
-        for key in ["start_ns", "end_ns"] {
-            scope[key] = scope[key].to_string().into();
-        }
-        scope["bar_construction_json"] = compact_text(&scope["bar_construction"]).into();
-        for key in [
-            "bar_construction",
-            "first_sequence",
-            "last_sequence",
-            "data_kind",
-        ] {
-            scope.as_object_mut().unwrap().remove(key).unwrap();
+        for source in record["sources"].as_array_mut().unwrap() {
+            let scope = &mut source["source_scope"];
+            for key in ["start_ns", "end_ns"] {
+                scope[key] = scope[key].to_string().into();
+            }
+            scope["bar_construction_json"] = compact_text(&scope["bar_construction"]).into();
+            for key in [
+                "bar_construction",
+                "first_sequence",
+                "last_sequence",
+                "data_kind",
+            ] {
+                scope.as_object_mut().unwrap().remove(key).unwrap();
+            }
         }
         self.call(
             &self.restricted,
@@ -236,10 +240,10 @@ impl Api {
         );
         self.call(&self.restricted, &path, None, 403).await;
         let mut other_scope = record.clone();
-        other_scope["source_revision_fingerprint"] = "b".repeat(64).into();
+        other_scope["sources"][0]["source_revision_fingerprint"] = "b".repeat(64).into();
         assert_ne!(
-            other_scope["source_revision_fingerprint"],
-            record["source_revision_fingerprint"]
+            other_scope["sources"][0]["source_revision_fingerprint"],
+            record["sources"][0]["source_revision_fingerprint"]
         );
         for route in [
             "research/novelty/lookup",
@@ -386,8 +390,10 @@ impl Api {
         let [spot, usdm] = studies else {
             panic!("整日研究应分别发布现货和永续")
         };
-        assert_eq!(spot.record["source_scope"]["market"], "SPOT");
-        assert_eq!(usdm.record["source_scope"]["market"], "USDM");
+        let spot_source = single_source(&spot.record);
+        let usdm_source = single_source(&usdm.record);
+        assert_eq!(spot_source["source_scope"]["market"], "SPOT");
+        assert_eq!(usdm_source["source_scope"]["market"], "USDM");
         for key in [
             "factor_confirmation_command_id",
             "factor_publication_command_id",
@@ -400,13 +406,13 @@ impl Api {
         ] {
             assert_eq!(spot.record[key], usdm.record[key], "{key}");
         }
-        for key in [
-            "command_id",
-            "preparation_command_id",
-            "source_revision_fingerprint",
-        ] {
+        for key in ["command_id", "preparation_command_id"] {
             assert_ne!(spot.record[key], usdm.record[key], "{key}");
         }
+        assert_ne!(
+            spot_source["source_revision_fingerprint"],
+            usdm_source["source_revision_fingerprint"]
+        );
         for key in ["dataset_snapshot_fingerprint", "dataset_axis_fingerprint"] {
             assert_ne!(spot.prepared[key], usdm.prepared[key], "{key}");
         }
@@ -417,9 +423,7 @@ impl Api {
         // 两个来源都已获权，仍不能在原准备与创建命令上交换市场。
         for (original, replacement) in [(spot, usdm), (usdm, spot)] {
             let mut swapped = original.record.clone();
-            for key in ["source_scope", "source_revision_fingerprint"] {
-                swapped[key] = replacement.record[key].clone();
-            }
+            swapped["sources"] = replacement.record["sources"].clone();
             assert_eq!(
                 self.call(&self.writer, "research", Some(&swapped), 409)
                     .await,
@@ -1312,8 +1316,9 @@ async fn cold_read_days(
     let before = queue.controls(&expected).await;
     let tokens = [unique_command(), unique_command()];
     let grants = tokens.iter().zip(studies).map(|(token, study)| {
+        let sources = research_pins(&study.record).collect::<Vec<_>>();
         json!({"token_sha256":sha256(token.as_str().as_bytes()),"subject":OWNER,"access":"observe",
-            "research_sources":[study.record["source_revision_fingerprint"]],"mcp":true})
+            "research_sources":sources,"mcp":true})
     }).collect::<Vec<_>>();
     queue.writer(0).await;
     let (host, address, worker) = Operator::http(&binary("A"), &json!(grants), generation).await;

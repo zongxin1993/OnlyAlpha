@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 22);
+    assert_eq!(paths.len(), 23);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -114,6 +114,31 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "DirectoryQuery",
             "StrategyDirectory",
         ),
+        (
+            "/v1/factors/inspect",
+            "inspect_factor",
+            "InspectFactor",
+            "FactorInspection",
+        ),
+        (
+            "/v1/research/preparations",
+            "prepare_research",
+            "Research",
+            "ResearchPrepared",
+        ),
+        (
+            "/v1/research/novelty",
+            "issue_novelty",
+            "Research",
+            "Novelty",
+        ),
+        (
+            "/v1/research/novelty/lookup",
+            "observe_novelty",
+            "Research",
+            "Novelty",
+        ),
+        ("/v1/research", "admit_research", "Research", "Receipt"),
     ] {
         let post = &paths[path]["post"];
         assert_eq!(post["operationId"], operation);
@@ -126,33 +151,92 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
             format!("#/components/schemas/{output}")
         );
-        let mut query = vec!["limit", "cursor"];
-        if input == "MarketDirectoryQuery" {
-            assert_eq!(
-                schemas[input]["properties"]["purpose"]["$ref"],
-                "#/components/schemas/MarketPurpose"
-            );
-            let choices = schemas["MarketPurpose"]["enum"].as_array().unwrap();
-            assert_eq!(choices.len(), 2);
-            for purpose in ["RESEARCH", "BACKTEST"] {
-                assert!(choices.iter().any(|v| v == purpose));
-            }
-            query.push("purpose");
+    }
+    let fields = |name: &str, expected: &[&str]| {
+        let schema = &schemas[name];
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        assert_eq!(
+            schema["properties"].as_object().unwrap().len(),
+            expected.len(),
+            "{name}"
+        );
+        assert_eq!(required.len(), expected.len(), "{name}");
+        for &field in expected {
+            assert!(schema["properties"][field].is_object(), "{name}.{field}");
+            assert!(required.iter().any(|v| v == field), "{name}.{field}");
         }
-        for (name, fields) in [(input, query), (output, vec!["items", "next_cursor"])] {
-            let schema = &schemas[name];
-            let required = schema["required"].as_array().unwrap();
-            assert_eq!(schema["additionalProperties"], false, "{name}");
-            assert_eq!(
-                schema["properties"].as_object().unwrap().len(),
-                fields.len()
-            );
-            assert_eq!(required.len(), fields.len(), "{name}");
-            for field in fields {
-                assert!(schema["properties"][field].is_object(), "{name}.{field}");
-                assert!(required.iter().any(|v| v == field), "{name}.{field}");
-            }
-        }
+    };
+    fields("DirectoryQuery", &["limit", "cursor"]);
+    fields("MarketDirectoryQuery", &["limit", "cursor", "purpose"]);
+    assert_eq!(
+        schemas["MarketDirectoryQuery"]["properties"]["purpose"]["$ref"],
+        "#/components/schemas/MarketPurpose"
+    );
+    let choices = schemas["MarketPurpose"]["enum"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    for purpose in ["RESEARCH", "BACKTEST"] {
+        assert!(choices.iter().any(|v| v == purpose));
+    }
+    for name in ["MarketDirectory", "FactorDirectory", "StrategyDirectory"] {
+        fields(name, &["items", "next_cursor"]);
+    }
+    fields(
+        "InspectFactor",
+        &["factor_id", "factor_revision_fingerprint", "parameters"],
+    );
+    fields(
+        "FactorInspection",
+        &[
+            "factor",
+            "parent_revision_fingerprint",
+            "parameter_declarations_json",
+            "effective_parameters_json",
+            "parameters_fingerprint",
+            "graph_fingerprint",
+            "warmup_rows",
+        ],
+    );
+    assert_eq!(
+        schemas["FactorInspection"]["properties"]["factor"]["$ref"],
+        "#/components/schemas/FactorDirectoryItem"
+    );
+    fields(
+        "Research",
+        &[
+            "command_id",
+            "preparation_command_id",
+            "factor_confirmation_command_id",
+            "factor_publication_command_id",
+            "parameters",
+            "sources",
+            "observations_start_ns",
+            "observations_end_ns",
+            "forecast_bars",
+            "sampling",
+            "runtime_generation_fingerprint",
+        ],
+    );
+    fields(
+        "ResearchSource",
+        &["source_revision_fingerprint", "source_scope"],
+    );
+    let sources = &schemas["Research"]["properties"]["sources"];
+    assert_eq!(sources["type"], "array");
+    assert_eq!(sources["minItems"], 1);
+    assert_eq!(
+        sources["items"]["$ref"],
+        "#/components/schemas/ResearchSource"
+    );
+    assert_eq!(
+        schemas["ResearchSource"]["properties"]["source_scope"]["$ref"],
+        "#/components/schemas/SourceScope"
+    );
+    for name in ["InspectFactor", "Research"] {
+        assert_eq!(
+            schemas[name]["properties"]["parameters"],
+            schemas["Factor"]["properties"]["parameters"]
+        );
     }
 }
 

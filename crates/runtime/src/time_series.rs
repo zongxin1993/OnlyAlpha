@@ -36,7 +36,8 @@ impl Study {
             return Err(error("RESEARCH_WINDOW"));
         }
         let n = width / bar;
-        if !(4..=4096).contains(&n)
+        // 两段分别统计。单段最多 4,096 项，奇数行时后段多一项。
+        if !(4..=8192).contains(&n)
             || horizon == 0
             || horizon >= n as usize / 2
             || sampling.expected_block_length <= horizon

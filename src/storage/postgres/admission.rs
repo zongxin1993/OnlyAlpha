@@ -122,8 +122,7 @@ pub(crate) async fn observe_original_command(
             if subject.requires_source_check() {
                 match kind {
                     RunCommandKind::Research
-                        if !subject
-                            .allows_research(input["source_revision_fingerprint"].as_str()) =>
+                        if !subject.allows_research_sources(&input["sources"]) =>
                     {
                         return Err(AdmissionError::Denied);
                     }

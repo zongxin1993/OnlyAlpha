@@ -96,6 +96,18 @@ record!(Factor {
     factor_confirmation_command_id:String, factor_publication_command_id:String,
     parameters:BTreeMap<String, Parameter>,
 });
+record!(InspectFactor {
+    factor_id:String, factor_revision_fingerprint:String, parameters:BTreeMap<String,Parameter>,
+});
+record!(FactorInspection {
+    factor:FactorDirectoryItem,
+    parent_revision_fingerprint:Option<String>,
+    /// 声明中的参数类型、默认值及范围，保留精确数值的 JSON 文本。
+    parameter_declarations_json:String,
+    /// 按原声明应用本次覆盖后的有效参数，不代表 READY 认证。
+    effective_parameters_json:String,
+    parameters_fingerprint:String, graph_fingerprint:String, warmup_rows:u32,
+});
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Parameter {
@@ -135,10 +147,17 @@ record!(SourceScope {
     /// 冻结的原始构造身份，取自该行情修订的规范 JSON 文本。
     bar_construction_json: String,
 });
+record!(ResearchSource {
+    source_revision_fingerprint: String,
+    source_scope: SourceScope,
+});
 record!(Research {
     command_id:String,preparation_command_id:String,
     factor_confirmation_command_id:String,factor_publication_command_id:String,
-    parameters:BTreeMap<String,Parameter>,source_revision_fingerprint:String,source_scope:SourceScope,
+    parameters:BTreeMap<String,Parameter>,
+    /// 按 UTC 顺序提供相邻的原修订。单段也要传数组。
+    #[schema(min_items = 1)]
+    sources:Vec<ResearchSource>,
     /// 观察窗 UTC 纳秒，包含起点。
     observations_start_ns:String,
     /// 观察窗 UTC 纳秒，不含终点。
@@ -334,25 +353,53 @@ impl Input for Factor {
         )
     }
 }
-impl Input for Research {
+impl Input for InspectFactor {
     fn record(self) -> Result<Value, Fault> {
-        validate_id(&self.command_id)?;
-        validate_id(&self.preparation_command_id)?;
+        validate_pin(&self.factor_revision_fingerprint)?;
+        if self.factor_id.is_empty() || self.factor_id.trim() != self.factor_id {
+            return Err(Fault::INVALID);
+        }
+        Ok(
+            json!({"factor_id":self.factor_id, "factor_revision_fingerprint":self.factor_revision_fingerprint,
+            "parameters":parameters(self.parameters)?}),
+        )
+    }
+}
+impl Input for ResearchSource {
+    fn record(self) -> Result<Value, Fault> {
         validate_pin(&self.source_revision_fingerprint)?;
-        validate_pin(&self.runtime_generation_fingerprint)?;
         let scope = &self.source_scope;
         let raw = scope.bar_construction_json.as_bytes();
         let construction = parse_record(raw, MAX_INPUT).map_err(|_| Fault::INVALID)?;
         if !construction.is_object() || !onlyalpha_json::compact_matches(&construction, raw) {
             return Err(Fault::INVALID);
         }
+        Ok(
+            json!({"source_revision_fingerprint":self.source_revision_fingerprint,
+            "source_scope":{"source_id":scope.source_id,"market":scope.market,
+            "instrument_id":scope.instrument_id,"data_version":scope.data_version,"data_kind":"BAR",
+            "start_ns":ns(&scope.start_ns)?,"end_ns":ns(&scope.end_ns)?,"first_sequence":null,
+            "last_sequence":null,"bar_type":scope.bar_type,"bar_construction":construction}}),
+        )
+    }
+}
+impl Input for Research {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.preparation_command_id)?;
+        validate_pin(&self.runtime_generation_fingerprint)?;
+        if self.sources.is_empty() {
+            return Err(Fault::INVALID);
+        }
         let mut body = json!(self);
         body["observations_start_ns"] = ns(&self.observations_start_ns)?.into();
         body["observations_end_ns"] = ns(&self.observations_end_ns)?.into();
-        body["source_scope"] = json!({"source_id":scope.source_id,"market":scope.market,
-            "instrument_id":scope.instrument_id,"data_version":scope.data_version,"data_kind":"BAR",
-            "start_ns":ns(&scope.start_ns)?,"end_ns":ns(&scope.end_ns)?,"first_sequence":null,
-            "last_sequence":null,"bar_type":scope.bar_type,"bar_construction":construction});
+        body["sources"] = Value::Array(
+            self.sources
+                .into_iter()
+                .map(Input::record)
+                .collect::<Result<_, _>>()?,
+        );
         body["parameters"] = parameters(self.parameters)?;
         Ok(body)
     }

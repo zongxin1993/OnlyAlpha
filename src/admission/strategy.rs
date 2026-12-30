@@ -330,8 +330,7 @@ fn factor_record(
     let mut record = json!({"revision":published.revision_fingerprint(),
         "expression":plan.expression().canonical()});
     if minute_mean && plan.bound_asset {
-        record["asset"] = json!({"name":published.asset_name(),"source":published.source_text(),
-            "parameters":parameters});
+        record["asset"] = super::frozen_asset(published, parameters);
     }
     let frozen = minute::frozen_factor(alias, &record)?;
     if frozen.revision != plan.binding().revision_fingerprint()

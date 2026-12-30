@@ -28,6 +28,7 @@ const OBSERVE_TOOLS: &[&str] = &[
     "list_market_data",
     "list_factors",
     "list_strategies",
+    "inspect_factor",
     "validate_factor",
     "research_preparation",
     "observe_novelty",
@@ -42,6 +43,9 @@ const OBSERVE_TOOLS: &[&str] = &[
 
 #[tokio::test]
 async fn negotiates_and_filters_the_actual_catalog() {
+    use super::tests::{
+        inspection_example, invalid_inspections, invalid_research, reply_once, research_example,
+    };
     let mut host = endpoint().await;
     let read = Agent::connect(host.address, OBSERVE).await;
     let mut names = OBSERVE_TOOLS.to_vec();
@@ -96,19 +100,43 @@ async fn negotiates_and_filters_the_actual_catalog() {
             );
         }
         assert!(host.calls.is_empty());
-        let (answer, ()) = tokio::join!(read.result(name, &query, false), async {
-            let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(call.access.subject.id(), "reader");
-            assert!(!call.access.writable);
-            assert_eq!(call.op, name);
-            assert_eq!(call.body, query);
-            assert!(call.reply.send(payload(page.clone(), None)).is_ok());
-        });
+        let (answer, ()) = tokio::join!(
+            read.result(name, &query, false),
+            reply_once(&mut host, name, false, &query, &page)
+        );
         assert_eq!(answer, page);
     }
+    let (wire, record, reply) = inspection_example();
+    let inspect = catalog
+        .iter()
+        .find(|tool| tool.name == "inspect_factor")
+        .unwrap();
+    assert_eq!(
+        inspect.annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
+    let required = inspect.input_schema["required"].as_array().unwrap();
+    assert_eq!(required.len(), 3);
+    for key in ["factor_id", "factor_revision_fingerprint", "parameters"] {
+        assert!(required.iter().any(|field| field == key));
+    }
+    for invalid in invalid_inspections(&wire) {
+        assert_eq!(
+            read.result("inspect_factor", &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        read.result("inspect_factor", &wire, false),
+        reply_once(&mut host, "inspect_factor", false, &record, &reply)
+    );
+    assert_eq!(answer, reply);
+    let (wire, record, reply) = research_example();
+    assert_eq!(
+        read.result("prepare_research", &wire, true).await["code"],
+        "DENIED"
+    );
     read.close().await;
     let write = Agent::connect(host.address, OPERATE).await;
     names.extend([
@@ -123,6 +151,34 @@ async fn negotiates_and_filters_the_actual_catalog() {
     let catalog = write.0.list_all_tools().await.unwrap();
     assert_eq!(keys(&catalog), names);
     for tool in &catalog {
+        if matches!(
+            tool.name.as_ref(),
+            "prepare_research" | "issue_novelty" | "observe_novelty" | "admit_research"
+        ) {
+            let required = tool.input_schema["required"].as_array().unwrap();
+            assert_eq!(required.len(), wire.as_object().unwrap().len());
+            for name in wire.as_object().unwrap().keys() {
+                assert!(
+                    required.iter().any(|v| v == name.as_str()),
+                    "{}.{name}",
+                    tool.name
+                );
+            }
+            let props = &tool.input_schema["properties"];
+            assert!(props.get("source_scope").is_none());
+            assert!(props.get("source_revision_fingerprint").is_none());
+            assert_eq!(props["sources"]["minItems"], 1);
+            let item = &props["sources"]["items"];
+            assert_eq!(item["additionalProperties"], false);
+            assert_eq!(
+                item["properties"]["source_revision_fingerprint"]["type"],
+                "string"
+            );
+            assert_eq!(
+                item["properties"]["source_scope"]["properties"]["start_ns"]["type"],
+                "string"
+            );
+        }
         if tool.name == "prepare_backtest" {
             let properties = &tool.input_schema["properties"];
             assert_eq!(properties["initial_cash"]["type"], "string");
@@ -139,6 +195,18 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 .contains("$ref")
         );
     }
+    for invalid in invalid_research(&wire) {
+        assert_eq!(
+            write.result("prepare_research", &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        write.result("prepare_research", &wire, false),
+        reply_once(&mut host, "prepare_research", true, &record, &reply)
+    );
+    assert_eq!(answer, reply);
     for (name, body, code) in [
         (
             "admit_backtest",

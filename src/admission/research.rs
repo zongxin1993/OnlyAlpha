@@ -32,6 +32,8 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Error>;
 mod execution;
+#[cfg(test)]
+mod official_days;
 mod preparation;
 pub(crate) use execution::Execution;
 use preparation::reserve_inputs;
@@ -40,7 +42,7 @@ struct Reopened {
     hold: RuntimeInputHold,
     published: PublishedFactor,
     dataset: MaterializedDataset,
-    expression: FactorExpr,
+    expression: Value,
 }
 const CREATE: &str = "CREATE_RESEARCH_RUN";
 const KIND: RunCommandKind = RunCommandKind::Research;
@@ -114,8 +116,7 @@ impl ResearchRequest {
             "preparation_command_id",
             "factor_confirmation_command_id",
             "factor_publication_command_id",
-            "source_revision_fingerprint",
-            "source_scope",
+            "sources",
             "observations_start_ns",
             "observations_end_ns",
             "forecast_bars",
@@ -135,7 +136,19 @@ impl ResearchRequest {
         if command == preparation {
             return Err(Error::Invalid);
         }
-        pin(&record["source_revision_fingerprint"])?;
+        let sources = record["sources"]
+            .as_array()
+            .filter(|rows| !rows.is_empty() && rows.len() <= crate::research_dataset::MAX_ROWS)
+            .ok_or(Error::Invalid)?;
+        let mut revisions = std::collections::BTreeSet::new();
+        for source in sources {
+            super::exact_fields(source, &["source_revision_fingerprint", "source_scope"])?;
+            if !revisions.insert(pin(&source["source_revision_fingerprint"])?)
+                || !source["source_scope"].is_object()
+            {
+                return Err(Error::Invalid);
+            }
+        }
         pin(&record["runtime_generation_fingerprint"])?;
         let mut input = record.clone();
         input
@@ -175,9 +188,9 @@ impl ResearchRequest {
         if start <= 0
             || start % BAR_NS != 0
             || end % BAR_NS != 0
-            || end
-                .checked_sub(start)
-                .is_none_or(|width| !(4 * BAR_NS..=1_440 * BAR_NS).contains(&width))
+            || end.checked_sub(start).is_none_or(|width| {
+                !(4 * BAR_NS..=crate::research_dataset::MAX_ROWS as i64 * BAR_NS).contains(&width)
+            })
             || !(1..=i64::div_euclid(end - start, BAR_NS) as u64 / 2 - 1).contains(&forecast)
         {
             return Err(Error::Invalid);
@@ -322,10 +335,7 @@ impl AdmissionService {
         let evaluation = novelty_subject_for_run_spec(&frozen["specification"])?;
         let (specification, spec_fp) = canonical(&frozen["specification"])?;
         let binding = frozen_binding(subject, self.settings.semantic_store(), run, frozen)?;
-        let (binding_body, binding_fp) = canonical(&binding)?;
-        if binding_body.len() > crate::storage::attempt::BINDING_LIMIT {
-            return Err(Error::InputBudgetExceeded);
-        }
+        let (binding_body, binding_fp) = encode_binding(&binding)?;
         let mut prepared = frozen.clone();
         prepared["frozen_binding"] = binding;
         self.with_writer(async |session| {
@@ -342,8 +352,7 @@ impl AdmissionService {
                     return Ok((receipt, None));
                 }
                 request.check_pending(authority).await?;
-                let sealed = &frozen["dataset_manifest"]["provenance"][0]["source_metadata"]["sealed_input"];
-                request.recheck(authority, subject, &published, &sealed["evidence"], &sealed["segments"]).await?;
+                request.recheck(authority, subject, &published, request.frozen_proofs(frozen)?).await?;
                 let novelty = NoveltyAuthority::open(&root, self.settings.semantic_store())?;
                 let action = novelty.authorize_action(authority, &request.command, &evaluation).await?;
                 // 原主题与来源前沿先加锁，最后只核实代际原件未变化并持锁至提交。
@@ -434,8 +443,7 @@ impl AdmissionService {
             usize::try_from(frozen["warmup_rows"].as_u64().ok_or(Error::Corrupt)?)
                 .map_err(|_| Error::Corrupt)?,
         )?;
-        window.validate_scope(&request.input["source_scope"])?;
-        let source = request.source(reader).await?;
+        let source = request.sources(reader, window).await?;
         let dataset = DatasetStore::open(root)?
             .load_exact(materialization, window, &source)
             .await;
@@ -500,9 +508,13 @@ impl AdmissionService {
         }
         Ok(Some(Reopened {
             hold,
+            expression: execution::expression_input(
+                &build,
+                &published,
+                &request.input["parameters"],
+            ),
             published,
             dataset: rebuilt,
-            expression: expr.clone(),
         }))
     }
 }
@@ -644,37 +656,95 @@ pub(crate) fn novelty_subject_for_run_spec(specification: &Value) -> Result<Nove
     }))?)
 }
 
-// Dataset 保留的是市场目录核验后的 Revision 投影，Seal 和血缘保留原字段名。
-pub(crate) fn research_source_revision<'a>(
-    manifest: &'a Value,
-    lineage: &Value,
-) -> Result<&'a str> {
-    let [source] = manifest["provenance"]
+// 组合摘要只标识有序选择。授权始终使用清单上的各个原修订。
+pub(crate) fn research_market(manifest: &Value, lineage: &Value) -> Result<Value> {
+    let sources = manifest["provenance"]
         .as_array()
-        .ok_or(Error::Corrupt)?
-        .as_slice()
-    else {
-        return Err(Error::Corrupt);
-    };
-    let [binding] = lineage["market_data_revision_bindings"]
+        .filter(|v| !v.is_empty() && v.len() <= crate::research_dataset::MAX_ROWS)
+        .ok_or(Error::Corrupt)?;
+    let bindings = lineage["market_data_revision_bindings"]
         .as_array()
-        .ok_or(Error::Corrupt)?
-        .as_slice()
-    else {
-        return Err(Error::Corrupt);
+        .filter(|v| v.len() == sources.len())
+        .ok_or(Error::Corrupt)?;
+    let mut pins = Vec::with_capacity(sources.len());
+    let mut unique = std::collections::BTreeSet::new();
+    let mut seals = Vec::new();
+    let mut segments = Vec::new();
+    let mut versions = Vec::new();
+    let mut first = None;
+    let mut previous = None;
+    for (source, binding) in sources.iter().zip(bindings) {
+        let sealed = &source["source_metadata"]["sealed_input"];
+        let scope = &sealed["scope"];
+        let evidence = &sealed["evidence"];
+        let revision = &evidence["revision"];
+        let fingerprint = pin(&revision["fingerprint"]).map_err(|_| Error::Corrupt)?;
+        let id = &revision["revision_id"];
+        let start = scope["start_ns"].as_i64().ok_or(Error::Corrupt)?;
+        let end = scope["end_ns"].as_i64().ok_or(Error::Corrupt)?;
+        if !unique.insert(fingerprint)
+            || *id != format!("market-data-revision:{fingerprint}")
+            || [&evidence["seal"], binding].iter().any(|record| {
+                record["revision_id"] != *id || record["revision_fingerprint"] != fingerprint
+            })
+            || revision["scope"] != *scope
+            || start >= end
+            || previous.is_some_and(|last| last != start)
+            || binding["data_kind"] != "BAR"
+            || ["instrument_id", "source_id"].iter().any(|&key| {
+                !scope[key].is_string() || source[key] != scope[key] || binding[key] != scope[key]
+            })
+            || source["data_version"] != scope["data_version"]
+            || !scope["data_version"].is_string()
+        {
+            return Err(Error::Corrupt);
+        }
+        first.get_or_insert(start);
+        previous = Some(end);
+        pins.push(fingerprint);
+        let seal = evidence["seal"]["seal_id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("seal:"))
+            .filter(|s| onlyalpha_wasm_host::is_valid_sha256_hex(s))
+            .ok_or(Error::Corrupt)?;
+        seals.push(seal);
+        versions.push(digest(&scope["data_version"])?);
+        for segment in sealed["segments"].as_array().ok_or(Error::Corrupt)? {
+            segments.push(digest(&json!([
+                segment["segment_id"],
+                segment["content_hash"]
+            ]))?);
+        }
+    }
+    let selection = match pins.as_slice() {
+        [pin] => (*pin).to_owned(),
+        _ => digest(&json!(["ONLYALPHA_RESEARCH_SOURCES_V1", pins]))?,
     };
-    let evidence = &source["source_metadata"]["sealed_input"]["evidence"];
-    let revision = &evidence["revision"];
-    let fingerprint = pin(&revision["fingerprint"]).map_err(|_| Error::Corrupt)?;
-    let id = &revision["revision_id"];
-    if *id != format!("market-data-revision:{fingerprint}")
-        || [&evidence["seal"], binding].iter().any(|record| {
-            record["revision_id"] != *id || record["revision_fingerprint"] != fingerprint
-        })
+    Ok(
+        json!({"source_revision":selection,"start_ns":first,"end_ns":previous,
+        "versions":versions,"seals":seals,"segments":segments}),
+    )
+}
+
+pub(crate) fn verify_research_market(market: &Value) -> Result<()> {
+    let original = research_market(&market["manifest"], &market["lineage"])?;
+    if original
+        .as_object()
+        .ok_or(Error::Corrupt)?
+        .iter()
+        .any(|(k, v)| market[k.as_str()] != *v)
     {
         return Err(Error::Corrupt);
     }
-    Ok(fingerprint)
+    Ok(())
+}
+
+fn encode_binding(binding: &Value) -> Result<(String, String)> {
+    let encoded = canonical(binding)?;
+    if encoded.0.len() > crate::storage::attempt::BINDING_LIMIT {
+        return Err(Error::InputBudgetExceeded);
+    }
+    Ok(encoded)
 }
 
 pub(crate) fn frozen_binding(
@@ -686,18 +756,7 @@ pub(crate) fn frozen_binding(
     let spec = &frozen["specification"];
     let ready = &frozen["authoring"]["ready"];
     let manifest = &frozen["dataset_manifest"];
-    let source_revision = research_source_revision(manifest, &frozen["dataset_lineage"])?;
-    let sealed = &manifest["provenance"][0]["source_metadata"]["sealed_input"];
-    let scope = &sealed["scope"];
-    let seal = text(&sealed["evidence"]["seal"]["seal_id"])?
-        .strip_prefix("seal:")
-        .ok_or(Error::Corrupt)?;
-    let segments = sealed["segments"]
-        .as_array()
-        .ok_or(Error::Corrupt)?
-        .iter()
-        .map(|segment| digest(&json!([segment["segment_id"], segment["content_hash"]])))
-        .collect::<Result<Vec<_>>>()?;
+    let selection = research_market(manifest, &frozen["dataset_lineage"])?;
     let rows = manifest["row_count"].as_u64().ok_or(Error::Corrupt)?;
     let warmup = frozen["warmup_rows"].as_u64().ok_or(Error::Corrupt)?;
     let members = [
@@ -723,11 +782,11 @@ pub(crate) fn frozen_binding(
         "kernel_artifact":spec["algorithm_artifact_fingerprint"],
         "execution_configuration":digest(&spec["study"])?,
         "market":{"dataset_snapshot":spec["dataset_snapshot_fingerprint"],
-            "source_revision":source_revision,
+            "source_revision":selection["source_revision"],
             "bar_semantic":digest(&manifest["definition"]["bar_semantic"])?,
             "instruments":manifest["definition"]["instruments"],
-            "start_ns":scope["start_ns"],"end_ns":scope["end_ns"],
-            "versions":[digest(&scope["data_version"]) ?],"seals":[seal],"segments":segments,
+            "start_ns":selection["start_ns"],"end_ns":selection["end_ns"],
+            "versions":selection["versions"],"seals":selection["seals"],"segments":selection["segments"],
             "rows":rows,"sample_rows":rows.checked_sub(warmup).filter(|rows| *rows > 0).ok_or(Error::Corrupt)?,
             "axis":frozen["dataset_axis_fingerprint"],"content":manifest["content_fingerprint"],
             "manifest":frozen["dataset_manifest"],"lineage":frozen["dataset_lineage"],
@@ -864,20 +923,72 @@ mod tests {
     use crate::market_source::SourceProofError;
 
     pub(super) fn example_request() -> ResearchRequest {
-        ResearchRequest::from_record(&json!({
+        ResearchRequest::from_record(&example_record()).unwrap()
+    }
+
+    pub(super) fn example_record() -> Value {
+        json!({
             "command_id":"38053ae0-d858-44a1-9ea5-724247d5d94f",
             "preparation_command_id":"bacdc6af-2409-42e3-84ea-413cd69ffbf6",
             "factor_confirmation_command_id":"9da4a88d-28d3-4ffd-a754-22305c34e183",
             "factor_publication_command_id":"b6ab3d16-62de-4599-a2e3-41ab7c6a2b98",
-            "source_revision_fingerprint":"ab".repeat(32), "source_scope":{},
+            "sources":[{"source_revision_fingerprint":"ab".repeat(32), "source_scope":{}}],
             "observations_start_ns":1_796_140_560_000_000_000_i64,
             "observations_end_ns":1_796_141_160_000_000_000_i64,
             "forecast_bars":1, "parameters":{},
             "sampling":{"expected_block_length":5,"replicates":4096,
                         "confidence_bps":9500,"seed":"a4".repeat(32)},
             "runtime_generation_fingerprint":"cd".repeat(32),
-        }))
-        .unwrap()
+        })
+    }
+
+    #[test]
+    fn research_binding_charges_the_encoded_bytes_before_acceptance() {
+        let limit = crate::storage::attempt::BINDING_LIMIT;
+        let exact = json!("a".repeat(limit - 2));
+        assert_eq!(encode_binding(&exact).unwrap().0.len(), limit);
+        assert_eq!(
+            encode_binding(&json!("a".repeat(limit - 1))),
+            Err(Error::InputBudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn every_revision_requires_authorization_including_stored_requests() {
+        let mut input = example_record();
+        let pins = ["ab".repeat(32), "cd".repeat(32), "ef".repeat(32)];
+        let sources = json!(
+            pins.each_ref()
+                .map(|p| json!({"source_revision_fingerprint":p,"source_scope":{}}))
+        );
+        input["sources"] = sources.clone();
+        ResearchRequest::from_record(&input).unwrap();
+        let raw = canonical(&sources).unwrap().0;
+        let subject = AuthenticatedSubject::from_authenticated_identity("probe").unwrap();
+        let partial = subject
+            .clone()
+            .with_research_sources([pins[0].clone(), pins[2].clone()].into());
+        assert!(!partial.allows_research_sources(&sources));
+        assert!(!partial.allows_stored_research_sources(Some(&raw)));
+        let all = subject.with_research_sources(pins.into());
+        assert!(all.allows_research_sources(&sources));
+        assert!(all.allows_stored_research_sources(Some(&raw)));
+        for bad in [None, Some("[]"), Some("null"), Some("[{}]")] {
+            assert!(!all.allows_stored_research_sources(bad));
+        }
+        for bad in [
+            json!([]),
+            json!([sources[0], sources[0]]),
+            json!([sources[0], {}]),
+            Value::Null,
+        ] {
+            input["sources"] = bad;
+            assert!(ResearchRequest::from_record(&input).is_err());
+        }
+        input.as_object_mut().unwrap().remove("sources");
+        input["source_scope"] = json!({});
+        input["source_revision_fingerprint"] = sources[0]["source_revision_fingerprint"].clone();
+        assert!(ResearchRequest::from_record(&input).is_err());
     }
 
     #[test]

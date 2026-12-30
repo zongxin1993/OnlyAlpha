@@ -259,7 +259,10 @@ pub(super) async fn publish(fixture: &ResearchFixture) -> Value {
         _ => panic!("未知交易市场"),
     };
     let request = fixture.request();
-    assert_eq!(&request["source_scope"], scope);
+    assert_eq!(
+        &crate::research_novelty::single_source(&request)["source_scope"],
+        scope
+    );
     assert_eq!(request["parameters"], json!({}));
     let mut operator = fixture.operator();
     let ready = operator

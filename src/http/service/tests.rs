@@ -15,6 +15,135 @@ fn config() -> Value {
     ])
 }
 
+// HTTP 与 MCP 共用同一组受控协议输入。独立列出应用应收到的精确数值和有序来源。
+fn parameter_example(public: bool) -> Value {
+    if public {
+        json!({"period":{"integer":"5"},"weight":{"decimal":"1.0000000000000001"}})
+    } else {
+        json!({"period":5,"weight":"1.0000000000000001"})
+    }
+}
+
+pub(super) fn inspection_example() -> (Value, Value, Value) {
+    let wire = json!({
+        "factor_id":"private.factor.weighted","factor_revision_fingerprint":"f".repeat(64),
+        "parameters":parameter_example(true)
+    });
+    let mut record = wire.clone();
+    record["parameters"] = parameter_example(false);
+    let effective = record["parameters"].to_string();
+    let reply = json!({
+        "factor":{"factor_id":wire["factor_id"],"factor_revision_fingerprint":wire["factor_revision_fingerprint"],
+            "asset_name":"weighted","factor_confirmation_command_id":ID,"factor_publication_command_id":PREP,
+            "source_sha256":"c".repeat(64)},
+        "parent_revision_fingerprint":null,
+        "parameter_declarations_json":json!({
+            "period":{"type":"integer","default":30,"minimum":1,"maximum":100000},
+            "weight":{"type":"decimal","default":"1","minimum":"0","maximum":"2"}
+        }).to_string(),
+        "effective_parameters_json":effective,"parameters_fingerprint":sha256_hex(effective.as_bytes()),
+        "graph_fingerprint":"e".repeat(64),"warmup_rows":4
+    });
+    (wire, record, reply)
+}
+
+pub(super) fn invalid_inspections(wire: &Value) -> impl Iterator<Item = Value> + '_ {
+    [
+        ("owner", json!("writer")),
+        ("factor_revision_fingerprint", json!("F".repeat(64))),
+        ("parameters", json!({"period":5})),
+        ("parameters", json!({"period":{"integer":"05"}})),
+        ("parameters", json!({"weight":{"decimal":1}})),
+    ]
+    .into_iter()
+    .map(move |(key, value)| {
+        let mut invalid = wire.clone();
+        invalid[key] = value;
+        invalid
+    })
+}
+
+pub(super) fn research_example() -> (Value, Value, Value) {
+    let start = 1_796_083_200_000_000_000_i64;
+    let minute = 60_000_000_000_i64;
+    let source = |pin: &str, offset: i64, public: bool| {
+        let left = start + offset * minute;
+        let right = left + 720 * minute;
+        let mut scope = json!({"source_id":"example","market":"SPOT","instrument_id":"BTCUSDT.BINANCE",
+            "data_version":"simulated","bar_type":"fixed"});
+        if public {
+            scope["start_ns"] = json!(left.to_string());
+            scope["end_ns"] = json!(right.to_string());
+            scope["bar_construction_json"] = json!(r#"{"minutes":1}"#);
+        } else {
+            scope["start_ns"] = json!(left);
+            scope["end_ns"] = json!(right);
+            scope["bar_construction"] = json!({"minutes":1});
+            scope["data_kind"] = json!("BAR");
+            scope["first_sequence"] = Value::Null;
+            scope["last_sequence"] = Value::Null;
+        }
+        json!({"source_revision_fingerprint":pin.repeat(64),"source_scope":scope})
+    };
+    let research = |public: bool| {
+        let ns = |offset: i64| {
+            let value = start + offset * minute;
+            if public {
+                json!(value.to_string())
+            } else {
+                json!(value)
+            }
+        };
+        json!({
+            "command_id":"34686ecf-57df-4735-9c63-78c061831fc5","preparation_command_id":"b39246b7-c6cd-4d66-a987-ae8484a6c8a4",
+            "factor_confirmation_command_id":ID,"factor_publication_command_id":PREP,
+            "forecast_bars":1,"sampling":{"expected_block_length":5,"replicates":4096,"confidence_bps":9500,"seed":"0d".repeat(32)},
+            "runtime_generation_fingerprint":"c".repeat(64),"parameters":parameter_example(public),
+            "sources":[source("a",0,public),source("b",720,public)],
+            "observations_start_ns":ns(5),"observations_end_ns":ns(1441)
+        })
+    };
+    let reply = json!({"dataset_snapshot_fingerprint":"d".repeat(64),"dataset_axis_fingerprint":"e".repeat(64)});
+    (research(true), research(false), reply)
+}
+
+pub(super) fn invalid_research(wire: &Value) -> [Value; 5] {
+    let mut mixed = wire.clone();
+    for field in ["source_revision_fingerprint", "source_scope"] {
+        mixed[field] = wire["sources"][0][field].clone();
+    }
+    let mut old = mixed.clone();
+    old.as_object_mut().unwrap().remove("sources");
+    let mut empty = wire.clone();
+    empty["sources"] = json!([]);
+    let mut wrong_pin = wire.clone();
+    wrong_pin["sources"][1]["source_revision_fingerprint"] = json!("B".repeat(64));
+    let mut wrong_scope = wire.clone();
+    wrong_scope["sources"][1]["source_scope"]["bar_construction_json"] = json!("[]");
+    [old, mixed, empty, wrong_pin, wrong_scope]
+}
+
+pub(super) async fn reply_once(
+    host: &mut Endpoint,
+    op: &str,
+    writable: bool,
+    record: &Value,
+    reply: &Value,
+) {
+    let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        call.access.subject.id(),
+        if writable { "writer" } else { "reader" }
+    );
+    assert_eq!(call.access.writable, writable);
+    assert_eq!(call.op, op);
+    assert_eq!(&call.body, record);
+    assert!(call.reply.send(payload(reply.clone(), None)).is_ok());
+}
+
 #[test]
 fn strict_grants_and_exact_protocol_values() {
     let mut duplicate = config();
@@ -73,6 +202,17 @@ fn strict_grants_and_exact_protocol_values() {
     let mut float = input;
     float["parameters"]["integer"] = json!(9007199254740993u64);
     assert!(Factor::deserialize(float).is_err());
+    let (_, _, mut inspection) = inspection_example();
+    assert!(crate::http::decode::<FactorInspection>(&inspection).is_ok());
+    inspection["factor"]["source_text"] = json!("$close");
+    assert!(crate::http::decode::<FactorInspection>(&inspection).is_err());
+    let (mut single, mut expected, _) = research_example();
+    for body in [&mut single, &mut expected] {
+        body["sources"].as_array_mut().unwrap().truncate(1);
+    }
+    single["observations_end_ns"] = json!("1796126460000000000");
+    expected["observations_end_ns"] = json!(1_796_126_460_000_000_000_i64);
+    assert_eq!(routes::input::<Research>(&single).unwrap(), expected);
     let (_, doc) = routes::router();
     let doc = parse_record(doc.to_json().unwrap().as_bytes(), 2 << 20).unwrap();
     let schemas = doc["components"]["schemas"].as_object().unwrap();
@@ -338,23 +478,59 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
             reject(request(&missing), 400, "INVALID").await;
         }
         assert!(host.calls.is_empty());
-        let (response, ()) = tokio::join!(request(&query).send(), async {
-            let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(call.access.subject.id(), "reader");
-            assert!(!call.access.writable);
-            assert_eq!(call.op, op);
-            assert_eq!(call.body, query);
-            assert!(call.reply.send(payload(page.clone(), None)).is_ok());
-        });
+        let (response, ()) = tokio::join!(
+            request(&query).send(),
+            reply_once(&mut host, op, false, &query, &page)
+        );
         let response = response.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "no-store");
         assert_eq!(
             parse_record(&response.bytes().await.unwrap(), 1024).unwrap(),
             page
+        );
+    }
+    let send = |path: &str, token: &str, body: &Value| {
+        client
+            .post(format!("{base}/v1/{path}"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+    };
+    let inspection = inspection_example();
+    let research = research_example();
+    for invalid in invalid_inspections(&inspection.0) {
+        reject(send("factors/inspect", READ, &invalid), 400, "INVALID").await;
+    }
+    for invalid in invalid_research(&research.0) {
+        reject(
+            send("research/preparations", WRITE, &invalid),
+            400,
+            "INVALID",
+        )
+        .await;
+    }
+    reject(
+        send("research/preparations", READ, &research.0),
+        403,
+        "DENIED",
+    )
+    .await;
+    assert!(host.calls.is_empty());
+    for (path, op, token, (wire, record, reply)) in [
+        ("factors/inspect", "inspect_factor", READ, inspection),
+        ("research/preparations", "prepare_research", WRITE, research),
+    ] {
+        let (response, ()) = tokio::join!(
+            send(path, token, &wire).send(),
+            reply_once(&mut host, op, token == WRITE, &record, &reply)
+        );
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            parse_record(&response.bytes().await.unwrap(), 4096).unwrap(),
+            reply
         );
     }
     assert!(host.calls.is_empty());

@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 
 use super::{
     AdmissionError as Error, AuthenticatedSubject, CommandId,
+    backtest::{pin, text},
     directory::page_rows,
     exact_fields,
+    operator::parse_parameters,
     strategy::{callback_factors, factor_error, verify_strategy_origin},
 };
 use crate::{
+    factor_build::{FactorParameter, preview_parameters},
     factor_confirmation::{PublishedFactor, load_confirmed_publication},
-    storage::AuthorityTransaction,
+    storage::{AuthoritySession, AuthorityTransaction, PostgresSettings},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -64,23 +67,24 @@ fn factor_item(
     Ok(item)
 }
 
+// 目录与详情按当前主体定位同一份原发布。保留缺少回执的版本，读取时按缺证处理。
+const FACTOR_REVISIONS: &str = r#"SELECT v.revision_fingerprint::text, v.factor_id,
+          v.payload->>'confirmation_command_id', o.command_id::text
+   FROM public.private_factor_revision v
+   LEFT JOIN public.private_factor_authoring_outcome o
+     ON o.factor_id=v.factor_id AND o.payload->>'owner'=$1
+    AND o.payload->'effect'->>'revision_fingerprint'=v.revision_fingerprint
+   WHERE v.payload->>'owner'=$1"#;
+
 pub(super) async fn list_factor_revisions(
     authority: &AuthorityTransaction<'_, '_>,
     subject: &AuthenticatedSubject,
     after: &str,
     limit: i64,
 ) -> Result<(Vec<Value>, String)> {
-    // 保留缺少发布回执的版本，在读到该项时拒绝整页，避免把缺证误报成空目录。
     let (rows, fingerprint) = page_rows(
         authority.sql(),
-        r#"SELECT v.revision_fingerprint::text, v.factor_id, v.payload->>'confirmation_command_id',
-                  o.command_id::text
-           FROM public.private_factor_revision v
-           LEFT JOIN public.private_factor_authoring_outcome o
-             ON o.factor_id=v.factor_id AND o.payload->>'owner'=$1
-            AND o.payload->'effect'->>'revision_fingerprint'=v.revision_fingerprint
-           WHERE v.payload->>'owner'=$1
-           ORDER BY v.revision_fingerprint COLLATE "C""#,
+        &format!(r#"{FACTOR_REVISIONS} ORDER BY v.revision_fingerprint COLLATE "C""#),
         &[&subject.id()],
         after,
         limit,
@@ -92,6 +96,87 @@ pub(super) async fn list_factor_revisions(
         items.push(factor_item(subject, row.get(1), row.get(0), &published)?);
     }
     Ok((items, fingerprint))
+}
+
+struct Inspection<'a> {
+    subject: &'a AuthenticatedSubject,
+    id: &'a str,
+    revision: &'a str,
+    parameters: BTreeMap<String, FactorParameter>,
+}
+
+impl<'a> Inspection<'a> {
+    fn parse(subject: &'a AuthenticatedSubject, body: &'a Value) -> Result<Self> {
+        if !subject.requires_source_check() {
+            return Err(Error::Denied);
+        }
+        exact_fields(
+            body,
+            &["factor_id", "factor_revision_fingerprint", "parameters"],
+        )?;
+        let id = text(&body["factor_id"])?;
+        let name = id.strip_prefix("private.factor.").ok_or(Error::Invalid)?;
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            || !name.split(['.', '_', '-']).all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            subject,
+            id,
+            revision: pin(&body["factor_revision_fingerprint"])?,
+            parameters: parse_parameters(&body["parameters"])?,
+        })
+    }
+
+    fn response(&self, published: &PublishedFactor) -> Result<Value> {
+        let factor = factor_item(self.subject, self.id, self.revision, published)?;
+        let preview = preview_parameters(published, &self.parameters)?;
+        Ok(json!({
+            "factor":factor,
+            "parent_revision_fingerprint":published.parent_revision_fingerprint(),
+            "parameter_declarations_json":preview.declarations,
+            "effective_parameters_json":preview.effective.payload,
+            "parameters_fingerprint":preview.effective.fingerprint,
+            "graph_fingerprint":preview.graph,
+            "warmup_rows":preview.warmup_rows,
+        }))
+    }
+}
+
+pub(super) async fn inspect_factor(
+    settings: &PostgresSettings,
+    subject: &AuthenticatedSubject,
+    body: &Value,
+) -> Result<Value> {
+    let request = Inspection::parse(subject, body)?;
+    let mut session = AuthoritySession::connect(settings).await?;
+    let published = session
+        .control_snapshot(async |authority| {
+            let sql = format!(
+                "{FACTOR_REVISIONS} AND v.factor_id=$2 AND v.revision_fingerprint=$3 LIMIT 2"
+            );
+            let rows = authority
+                .sql()
+                .query(
+                    sql.as_str(),
+                    &[&subject.id(), &request.id, &request.revision],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            match rows.as_slice() {
+                [] => Err(Error::MissingEvidence),
+                [row] => publication(authority, subject, row.get(2), row.get(3)).await,
+                _ => Err(Error::Corrupt),
+            }
+        })
+        .await?;
+    request.response(&published)
 }
 
 // verify_strategy_origin 已通过 StrategyDefinition 还原原始定义。按别名逐一核对，
@@ -174,6 +259,152 @@ pub(super) async fn list_strategy_revisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inspection_body(factor: &PublishedFactor, parameters: Value) -> Value {
+        json!({"factor_id":factor.factor_id(),
+            "factor_revision_fingerprint":factor.revision_fingerprint(),"parameters":parameters})
+    }
+
+    #[test]
+    fn inspection_requires_bound_credentials_owner_and_exact_version() {
+        let pipe = AuthenticatedSubject::from_authenticated_identity("offline").unwrap();
+        let factor = PublishedFactor::test_publication("mean", "private source");
+        let body = inspection_body(&factor, json!({}));
+        assert!(matches!(
+            Inspection::parse(&pipe, &body),
+            Err(Error::Denied)
+        ));
+        let other = AuthenticatedSubject::from_authenticated_identity("other")
+            .unwrap()
+            .with_research_sources(Default::default());
+        assert_eq!(
+            Inspection::parse(&other, &body).unwrap().response(&factor),
+            Err(Error::Denied)
+        );
+        let user = pipe.with_research_sources(Default::default());
+        for (field, value) in [
+            ("owner", json!("offline")),
+            ("factor_id", json!("private.strategy.mean")),
+            ("factor_revision_fingerprint", json!("A".repeat(64))),
+            ("parameters", Value::Null),
+            ("parameters", json!({"period": {"integer":"3"}})),
+        ] {
+            let mut invalid = body.clone();
+            invalid[field] = value;
+            assert!(matches!(
+                Inspection::parse(&user, &invalid),
+                Err(Error::Invalid)
+            ));
+        }
+        let changed = PublishedFactor::test_publication("mean", "replaced");
+        assert_eq!(
+            Inspection::parse(&user, &body).unwrap().response(&changed),
+            Err(Error::Corrupt)
+        );
+    }
+
+    #[test]
+    fn inspection_matches_sma_build_graph_defaults_and_effective_parameters() {
+        let user = AuthenticatedSubject::from_authenticated_identity("offline")
+            .unwrap()
+            .with_research_sources(Default::default());
+        let source = include_str!("../../examples/tb-lib/indicator/sma.json");
+        let factor = PublishedFactor::test_publication("sma", source);
+        let item = factor_item(
+            &user,
+            factor.factor_id(),
+            factor.revision_fingerprint(),
+            &factor,
+        )
+        .unwrap();
+        for (parameters, period) in [
+            (json!({}), 30),
+            (json!({"period":5}), 5),
+            (json!({"period":20}), 20),
+        ] {
+            let body = inspection_body(&factor, parameters);
+            let request = Inspection::parse(&user, &body).unwrap();
+            let preview = request.response(&factor).unwrap();
+            let plan = crate::factor_build::PreparedBuild::new(
+                &"a".repeat(64),
+                &factor,
+                source,
+                &request.parameters,
+            )
+            .unwrap();
+            let effective = format!(r#"{{"period":{period}}}"#);
+            assert_eq!(
+                preview,
+                json!({
+                    "factor":item,"parent_revision_fingerprint":null,
+                    "parameter_declarations_json":r#"{"period":{"default":30,"maximum":100000,"minimum":1,"type":"integer"}}"#,
+                    "effective_parameters_json":effective,
+                    "parameters_fingerprint":crate::storage::sha256_hex(effective.as_bytes()),
+                    "graph_fingerprint":plan.expression().fingerprint(),
+                    "warmup_rows":period-1,
+                })
+            );
+            assert_eq!(
+                preview["parameters_fingerprint"],
+                plan.binding().parameters_fingerprint()
+            );
+        }
+        for bad in [
+            json!({"period":"5"}),
+            json!({"period":0}),
+            json!({"period":100001}),
+            json!({"window":5}),
+        ] {
+            let body = inspection_body(&factor, bad);
+            assert_eq!(
+                Inspection::parse(&user, &body).unwrap().response(&factor),
+                Err(Error::Invalid)
+            );
+        }
+    }
+
+    #[test]
+    fn inspection_keeps_exact_decimals_and_never_exposes_private_source() {
+        let user = AuthenticatedSubject::from_authenticated_identity("offline")
+            .unwrap()
+            .with_research_sources(Default::default());
+        let check = |source: &str, parameters| {
+            let factor = PublishedFactor::test_publication("scale", source);
+            let body = inspection_body(&factor, parameters);
+            Inspection::parse(&user, &body)?.response(&factor)
+        };
+        // 可发布的开盘价因子无需收盘价认证或 READY 记录。
+        let plain =
+            r#"{"factor_set":"test","factor_set_version":"1","name":"scale","expression":"$open"}"#;
+        let preview = check(plain, json!({})).unwrap();
+        assert_eq!(preview["parameter_declarations_json"], "{}");
+        assert_eq!(preview["effective_parameters_json"], "{}");
+        assert_eq!(preview["warmup_rows"], 0);
+        assert_eq!(check(plain, json!({"weight":"1"})), Err(Error::Invalid));
+        let mut asset = json!({
+            "factor_set":"test","factor_set_version":"1","name":"scale","precision":"q28",
+            "description":"private note","expression":"$open * :weight",
+            "parameters":{"weight":{"type":"decimal","default":"1","minimum":"0","maximum":"2"}}
+        });
+        let source = onlyalpha_json::compact_text(&asset);
+        let preview = check(&source, json!({"weight":"1.00000000000000010"})).unwrap();
+        assert_eq!(
+            preview["effective_parameters_json"],
+            r#"{"weight":"1.0000000000000001"}"#
+        );
+        assert_eq!(
+            preview["parameter_declarations_json"],
+            onlyalpha_json::compact_text(&asset["parameters"])
+        );
+        assert!(!preview.to_string().contains("private note"));
+        assert!(!preview.to_string().contains("$open"));
+        assert_eq!(check(&source, json!({"weight":1})), Err(Error::Invalid));
+        asset["parameters"]["weight"]["expression"] = json!("$open");
+        assert_eq!(
+            check(&onlyalpha_json::compact_text(&asset), json!({})),
+            Err(Error::Corrupt)
+        );
+    }
 
     #[test]
     fn factor_catalog_exposes_only_verified_publication_handles() {

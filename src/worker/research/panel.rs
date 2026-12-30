@@ -10,6 +10,16 @@ use onlyalpha_runtime::{
 use std::collections::BTreeMap;
 
 pub(super) fn compute(input: &Value, study: &Study) -> Result<Completion, Error> {
+    let source = input["expression"].as_str().ok_or(Error::Invalid)?;
+    let factor = FactorExpr::compile(source).map_err(|_| Error::Invalid)?;
+    compute_factor(input, study, &factor)
+}
+
+pub(super) fn compute_factor(
+    input: &Value,
+    study: &Study,
+    factor: &FactorExpr,
+) -> Result<Completion, Error> {
     let text = |key: &str| input[key].as_str().ok_or(Error::Invalid);
     let rows = input["rows"]
         .as_array()
@@ -17,7 +27,6 @@ pub(super) fn compute(input: &Value, study: &Study) -> Result<Completion, Error>
         .ok_or(Error::Limit)?;
     let warmup = usize::try_from(input["warmup"].as_u64().ok_or(Error::Invalid)?)
         .map_err(|_| Error::Limit)?;
-    let factor = FactorExpr::compile(text("expression")?).map_err(|_| Error::Invalid)?;
     if study.to_record() != input["study"]
         || factor.fingerprint() != text("graph")?
         || factor.has_cross_section()
@@ -55,6 +64,6 @@ pub(super) fn compute(input: &Value, study: &Study) -> Result<Completion, Error>
     .map_err(|_| Error::Invalid)?;
     OnlyAlphaRuntime::new()
         .map_err(|_| Error::Corrupt)?
-        .run_time_series(&panel, &factor, text("revision")?, study)
+        .run_time_series(&panel, factor, text("revision")?, study)
         .map_err(|_| Error::Corrupt)
 }

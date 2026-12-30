@@ -92,6 +92,27 @@ impl VerifiedDatasetSource {
     pub(crate) fn bars(&self) -> &[OnlyBar] {
         &self.bars
     }
+
+    pub(crate) fn fact_ids(&self) -> &[String] {
+        &self.fact_ids
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulated_dataset_source(
+        scope: Value,
+        evidence: Value,
+        segments: Value,
+        bars: Vec<OnlyBar>,
+        fact_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            scope,
+            evidence,
+            segments,
+            bars,
+            fact_ids,
+        }
+    }
 }
 
 /// An immutable catalog cut. The database transaction ends before a potentially large

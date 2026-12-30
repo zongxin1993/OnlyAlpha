@@ -1,4 +1,5 @@
 use onlyalpha_json::{Value, json};
+use std::collections::BTreeSet;
 use tokio_postgres::Transaction;
 
 use super::records::{
@@ -22,7 +23,7 @@ pub(super) struct AuthoringState {
 
 impl AuthoringState {
     pub(super) fn verify_bases(&self, snapshot: &Value) -> Result<()> {
-        if self.current_revision.is_some()
+        if snapshot["preview"]["draft"]["base_revision_fingerprint"] != json!(self.current_revision)
             || snapshot["expected_draft_fingerprint"] != json!(self.draft_fingerprint)
             || snapshot["expected_display_fingerprint"] != json!(self.display_fingerprint)
         {
@@ -30,12 +31,26 @@ impl AuthoringState {
         }
         Ok(())
     }
+
+    fn verify_publication(&self, factor: &ConfirmedFactor) -> Result<()> {
+        if self.current_revision != factor.base_revision_fingerprint
+            || self.draft_fingerprint.as_deref() != Some(&factor.draft_fingerprint)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
 }
 
-pub(super) async fn load_authoring(tx: &Transaction<'_>, id: &str) -> Result<AuthoringState> {
+pub(super) async fn load_authoring(
+    tx: &Transaction<'_>,
+    id: &str,
+    owner: &str,
+) -> Result<AuthoringState> {
     let row = tx.query_opt(
         "SELECT a.schema_version, a.current_revision_fingerprint, d.base_revision_fingerprint, \
-                d.payload::text, d.schema_version, n.payload::text, n.fingerprint, n.schema_version \
+                d.payload::text, d.schema_version, n.payload::text, n.fingerprint, n.schema_version, \
+                (SELECT count(*) FROM public.private_factor_revision v WHERE v.factor_id=a.factor_id) \
          FROM public.private_factor_asset a LEFT JOIN public.private_factor_draft d USING (factor_id) \
          LEFT JOIN public.private_factor_display n USING (factor_id) WHERE a.factor_id=$1 FOR UPDATE OF a",
         &[&id],
@@ -64,15 +79,21 @@ pub(super) async fn load_authoring(tx: &Transaction<'_>, id: &str) -> Result<Aut
         || row.get::<_, Option<i32>>(4) != Some(1)
         || row.get::<_, Option<i32>>(7) != Some(1)
         || row.get::<_, Option<&str>>(6) != Some(display_fingerprint.as_str())
-        || row.get::<_, Option<&str>>(2) != draft["base_revision_fingerprint"].as_str()
+        || draft.get("base_revision_fingerprint") != Some(&json!(row.get::<_, Option<&str>>(2)))
         || text(&draft, "factor_id")? != id
         || !valid_display(&display, id)
     {
         return Err(Error::Corrupt);
     }
+    // 写入前在谱系锁内证明当前指针覆盖所有既有版本，拒绝指针回退或分叉。
+    let current_revision: Option<String> = row.get(1);
+    let depth = verify_parents(tx, owner, id, current_revision.as_deref()).await?;
+    if row.get::<_, i64>(8) != depth as i64 {
+        return Err(Error::Corrupt);
+    }
     Ok(AuthoringState {
         existed: true,
-        current_revision: row.get(1),
+        current_revision,
         draft,
         draft_fingerprint: Some(draft_fingerprint),
         display,
@@ -188,7 +209,7 @@ pub(super) async fn save_draft(
     owner: &str,
 ) -> Result<Saved> {
     let id = text(snapshot, "factor_id")?;
-    let current = load_authoring(tx, id).await?;
+    let current = load_authoring(tx, id, owner).await?;
     current.verify_bases(snapshot)?;
     let save_intent = save_intent(save, owner, snapshot)?;
     let display_intent = display_intent(display, owner, snapshot)?;
@@ -213,9 +234,9 @@ pub(super) async fn save_draft(
             &[&id,&encode(&display_after_save)?,&fingerprint(&display_after_save)?]).await.map_err(db)?;
     }
     let draft = &snapshot["preview"]["draft"];
-    tx.execute("INSERT INTO public.private_factor_draft (factor_id,base_revision_fingerprint,payload,schema_version) VALUES ($1,NULL,$2::text::jsonb,1) \
-         ON CONFLICT (factor_id) DO UPDATE SET base_revision_fingerprint=NULL,payload=EXCLUDED.payload",
-        &[&id,&encode(draft)?]).await.map_err(db)?;
+    tx.execute("INSERT INTO public.private_factor_draft (factor_id,base_revision_fingerprint,payload,schema_version) VALUES ($1,$2,$3::text::jsonb,1) \
+         ON CONFLICT (factor_id) DO UPDATE SET base_revision_fingerprint=EXCLUDED.base_revision_fingerprint,payload=EXCLUDED.payload",
+        &[&id,&current.current_revision,&encode(draft)?]).await.map_err(db)?;
     let stamp = Stamp::now(tx).await?;
     let saved = save_intent.finish(tx, save_effect, &stamp).await?;
     let display_authoring = if let Some(change) = changed_display {
@@ -308,12 +329,18 @@ impl<'a> Publish<'a> {
 }
 
 fn revision(draft: &Value, factor: &ConfirmedFactor) -> Result<(Value, String)> {
+    if draft["base_revision_fingerprint"] != json!(factor.base_revision_fingerprint)
+        || draft["factor_id"] != factor.factor_id
+        || fingerprint(draft)? != factor.draft_fingerprint
+    {
+        return Err(Error::Corrupt);
+    }
     let record = json!({
         "schema_version":1,"factor_id":factor.factor_id,"owner":factor.owner,
         "confirmation_command_id":factor.command_id.as_str(),"proposal_fingerprint":factor.proposal_fingerprint,
         "asset_name":draft["asset_name"],"source_text":draft["source_text"],"source_sha256":draft["source_sha256"],
         "canonical_expression":draft["canonical_expression"],"expression_fingerprint":draft["expression_fingerprint"],
-        "allowed_inputs":draft["allowed_inputs"],"parent_revision_fingerprint":null,
+        "allowed_inputs":draft["allowed_inputs"],"parent_revision_fingerprint":factor.base_revision_fingerprint,
     });
     let pin = fingerprint(
         &json!({"contract":"ONLYALPHA_NATIVE_PRIVATE_FACTOR_REVISION_V1","revision":record}),
@@ -328,17 +355,13 @@ pub(super) async fn publish(
     publish: &Publish<'_>,
 ) -> Result<PublishedFactor> {
     let factor = publish.confirmed;
-    let current = load_authoring(tx, &factor.factor_id).await?;
-    if current.current_revision.is_some()
-        || current.draft_fingerprint.as_deref() != Some(&factor.draft_fingerprint)
-    {
-        return Err(Error::Conflict);
-    }
+    let current = load_authoring(tx, &factor.factor_id, &factor.owner).await?;
+    current.verify_publication(factor)?;
     let (revision, pin) = revision(&current.draft, factor)?;
     tx.execute(
         "INSERT INTO public.private_factor_revision (revision_fingerprint,factor_id,parent_revision_fingerprint,source_text,source_sha256,payload,schema_version) \
-         VALUES ($1,$2,NULL,$3,$4,$5::text::jsonb,1)",
-        &[&pin,&factor.factor_id,&text(&revision,"source_text")?,&text(&revision,"source_sha256")?,&encode(&revision)?],
+         VALUES ($1,$2,$3,$4,$5,$6::text::jsonb,1)",
+        &[&pin,&factor.factor_id,&factor.base_revision_fingerprint,&text(&revision,"source_text")?,&text(&revision,"source_sha256")?,&encode(&revision)?],
     ).await.map_err(db)?;
     tx.execute(
         "UPDATE public.private_factor_asset SET current_revision_fingerprint=$2 WHERE factor_id=$1",
@@ -351,10 +374,102 @@ pub(super) async fn publish(
         .intent
         .finish(tx, json!({"revision_fingerprint":pin}), &stamp)
         .await?;
-    read_publication(tx, publish, &original).await
+    // load_authoring 已在同一事务的谱系锁内核对了完整父链。
+    read_revision(tx, publish, &original).await
 }
 
 pub(super) async fn read_publication(
+    tx: &Transaction<'_>,
+    publish: &Publish<'_>,
+    original: &Accepted,
+) -> Result<PublishedFactor> {
+    let published = read_revision(tx, publish, original).await?;
+    verify_parents(
+        tx,
+        published.owner_subject_id(),
+        published.factor_id(),
+        published.parent_revision_fingerprint(),
+    )
+    .await?;
+    Ok(published)
+}
+
+pub(super) async fn read_confirmation(
+    tx: &Transaction<'_>,
+    owner: &str,
+    command: &CommandId,
+) -> Result<ConfirmedFactor> {
+    let confirmed = super::proposals::load_confirmation(tx, owner, command).await?;
+    verify_parents(
+        tx,
+        owner,
+        &confirmed.factor_id,
+        confirmed.base_revision_fingerprint.as_deref(),
+    )
+    .await?;
+    Ok(confirmed)
+}
+
+// 历史读取只沿所选版本的父链回溯，不要求它仍是当前版本。每个父版本必须有唯一的
+// 发布、人工确认和完整的原草稿证据。逐个重开避免递归和保留整条谱系的源码。
+async fn verify_parents(
+    tx: &Transaction<'_>,
+    owner: &str,
+    id: &str,
+    parent: Option<&str>,
+) -> Result<usize> {
+    let mut seen = BTreeSet::new();
+    let mut next = parent.map(str::to_owned);
+    while let Some(pin) = next {
+        let rows = tx
+            .query(
+                "SELECT command_id::text,payload->'request'->>'confirmation_command_id' \
+             FROM public.private_factor_authoring_outcome \
+             WHERE factor_id=$1 AND payload->'effect'->>'revision_fingerprint'=$2 LIMIT 2",
+                &[&id, &pin],
+            )
+            .await
+            .map_err(db)?;
+        let row = match rows.as_slice() {
+            [row] => row,
+            [] => return Err(Error::MissingEvidence),
+            _ => return Err(Error::Corrupt),
+        };
+        let command = CommandId::parse(row.get(0)).map_err(|_| Error::Corrupt)?;
+        let confirmation = CommandId::parse(row.get::<_, Option<&str>>(1).ok_or(Error::Corrupt)?)
+            .map_err(|_| Error::Corrupt)?;
+        let confirmed = super::proposals::load_confirmation(tx, owner, &confirmation).await?;
+        let publish = Publish::new(&command, &confirmed)?;
+        let accepted = publish
+            .intent
+            .read(tx)
+            .await?
+            .ok_or(Error::MissingEvidence)?;
+        let prior = read_revision(tx, &publish, &accepted).await?;
+        next = parent_link(owner, id, &pin, prior, &mut seen)?;
+    }
+    Ok(seen.len())
+}
+
+fn parent_link(
+    owner: &str,
+    id: &str,
+    pin: &str,
+    prior: PublishedFactor,
+    seen: &mut BTreeSet<String>,
+) -> Result<Option<String>> {
+    if prior.owner_subject_id() != owner
+        || prior.factor_id() != id
+        || prior.revision_fingerprint() != pin
+        || seen.len() >= super::proposals::MAX_PROPOSAL_CHAIN
+        || !seen.insert(prior.revision_fingerprint)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(prior.confirmed.base_revision_fingerprint)
+}
+
+async fn read_revision(
     tx: &Transaction<'_>,
     publish: &Publish<'_>,
     original: &Accepted,
@@ -376,7 +491,7 @@ pub(super) async fn read_publication(
     if expected != stored
         || expected_pin != pin
         || row.get::<_, &str>(0) != factor.factor_id
-        || row.get::<_, Option<&str>>(1).is_some()
+        || row.get::<_, Option<&str>>(1) != factor.base_revision_fingerprint.as_deref()
         || row.get::<_, i32>(5) != 1
         || text(&stored, "source_text")? != source
         || text(&stored, "source_sha256")? != source_sha256
@@ -392,4 +507,122 @@ pub(super) async fn read_publication(
         source_text: source.to_owned(),
         asset_name: text(&stored, "asset_name")?.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 只模拟已核准的命令和草稿，用来核对原件身份和并发基线，不代替实库回执。
+    fn draft(parent: Option<&str>) -> (Value, ConfirmedFactor) {
+        let mut factor = PublishedFactor::test_publication("price", "$close").confirmed;
+        factor.base_revision_fingerprint = parent.map(str::to_owned);
+        let draft = json!({
+            "schema_version":1,"factor_id":factor.factor_id,"base_revision_fingerprint":parent,
+            "asset_name":"price","source_text":"$close","source_sha256":digest(b"$close"),
+            "canonical_expression":"$close","expression_fingerprint":"d".repeat(64),
+            "allowed_inputs":["close"],"hypothesis":"收盘价",
+        });
+        factor.draft_fingerprint = fingerprint(&draft).unwrap();
+        (draft, factor)
+    }
+
+    #[test]
+    fn revision_preserves_the_first_publication_and_binds_each_parent() {
+        let (first, confirmed) = draft(None);
+        let (record, root) = revision(&first, &confirmed).unwrap();
+        let original = json!({
+            "schema_version":1,"factor_id":"private.factor.price","owner":"offline",
+            "confirmation_command_id":"cba193dd-caf1-4132-b358-fe19a36c659a",
+            "proposal_fingerprint":"a".repeat(64),"asset_name":"price",
+            "source_text":"$close","source_sha256":digest(b"$close"),
+            "canonical_expression":"$close","expression_fingerprint":"d".repeat(64),
+            "allowed_inputs":["close"],"parent_revision_fingerprint":null,
+        });
+        assert_eq!(
+            root,
+            fingerprint(&json!({"contract":"ONLYALPHA_NATIVE_PRIVATE_FACTOR_REVISION_V1","revision":original})).unwrap()
+        );
+        assert_eq!(record["revision_fingerprint"], root);
+        let (mut second, next) = draft(Some(&root));
+        let (updated, child) = revision(&second, &next).unwrap();
+        assert_eq!(updated["parent_revision_fingerprint"], root);
+        assert_ne!(child, root);
+        assert_eq!(revision(&first, &confirmed).unwrap(), (record, root));
+        assert_eq!(revision(&first, &next), Err(Error::Corrupt));
+        second["source_text"] = json!("$open");
+        assert_eq!(revision(&second, &next), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn revised_drafts_require_current_revision_draft_and_display() {
+        let base = "e".repeat(64);
+        let (draft, confirmed) = draft(Some(&base));
+        let mut state = AuthoringState {
+            existed: true,
+            current_revision: Some(base),
+            draft,
+            draft_fingerprint: Some(confirmed.draft_fingerprint.clone()),
+            display: Value::Null,
+            display_fingerprint: Some(confirmed.display_fingerprint.clone()),
+        };
+        let snapshot = json!({
+            "preview":{"draft":state.draft},
+            "expected_draft_fingerprint":state.draft_fingerprint,
+            "expected_display_fingerprint":state.display_fingerprint,
+        });
+        assert_eq!(state.verify_bases(&snapshot), Ok(()));
+        assert_eq!(state.verify_publication(&confirmed), Ok(()));
+        for key in ["expected_draft_fingerprint", "expected_display_fingerprint"] {
+            let mut stale = snapshot.clone();
+            stale[key] = Value::Null;
+            assert_eq!(state.verify_bases(&stale), Err(Error::Conflict));
+        }
+        // 发布推进时草稿字节可以不变。第二次确认或另一个发布命令都不能复用旧基线。
+        state.current_revision = Some("f".repeat(64));
+        assert_eq!(state.verify_bases(&snapshot), Err(Error::Conflict));
+        assert_eq!(state.verify_publication(&confirmed), Err(Error::Conflict));
+        state.current_revision = confirmed.base_revision_fingerprint.clone();
+        state.draft_fingerprint = Some("0".repeat(64));
+        assert_eq!(state.verify_publication(&confirmed), Err(Error::Conflict));
+    }
+
+    #[test]
+    fn parents_reject_cross_owner_cross_factor_substitution_and_cycles() {
+        let first = PublishedFactor::test_publication("price", "$close");
+        let mut second = PublishedFactor::test_publication("price", "$open");
+        let pin = first.revision_fingerprint();
+        let id = first.factor_id();
+        second.confirmed.base_revision_fingerprint = Some(pin.into());
+        assert_eq!(first.parent_revision_fingerprint(), None);
+        assert_eq!(second.parent_revision_fingerprint(), Some(pin));
+        let mut seen = BTreeSet::new();
+        for (owner, factor, expected) in [
+            ("other", id, pin),
+            ("offline", "private.factor.other", pin),
+            ("offline", id, second.revision_fingerprint()),
+        ] {
+            assert_eq!(
+                parent_link(owner, factor, expected, first.clone(), &mut seen),
+                Err(Error::Corrupt)
+            );
+        }
+        let prior = parent_link(
+            "offline",
+            id,
+            second.revision_fingerprint(),
+            second.clone(),
+            &mut seen,
+        )
+        .unwrap();
+        assert_eq!(prior.as_deref(), Some(pin));
+        assert_eq!(
+            parent_link("offline", id, pin, first.clone(), &mut seen),
+            Ok(None)
+        );
+        assert_eq!(
+            parent_link("offline", id, pin, first.clone(), &mut seen),
+            Err(Error::Corrupt)
+        );
+    }
 }

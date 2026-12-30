@@ -84,7 +84,7 @@ async fn original_source(
             "WITH auth AS MATERIALIZED (
                 SELECT command_id, payload::jsonb AS body FROM public.research_factor_study_authorization
                 WHERE run_id=$1::text::uuid)
-             SELECT c.command_id::text, a.body->'request'->>'source_revision_fingerprint' FROM auth a
+             SELECT c.command_id::text, (a.body->'request'->'sources')::text FROM auth a
              JOIN public.research_run r ON r.run_id=$1::text::uuid
              JOIN public.product_command_receipt c USING(command_id)
              JOIN public.product_command_admission d USING(command_id,command_kind,command_fingerprint)
@@ -122,7 +122,7 @@ async fn original_source(
     let command = CommandId::parse(row.try_get(0)?).map_err(|_| Error::Integrity)?;
     match kind {
         RunCommandKind::Research if research_run_id(&command) == run.as_str() => {
-            if !subject.allows_research(row.try_get(1)?) {
+            if !subject.allows_stored_research_sources(row.try_get(1)?) {
                 return Err(Error::Denied);
             }
             Ok(None)

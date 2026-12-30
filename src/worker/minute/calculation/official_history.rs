@@ -223,18 +223,22 @@ fn funding_row(
         .unwrap()
 }
 
-pub(crate) fn spot() -> Vec<OnlyBar> {
+const SPOT_EXCHANGE_SHA256: &str =
+    "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8";
+
+fn spot_symbol() -> Value {
     let raw = fs::read(Path::new(ROOT).join("binance-2026-12-01/spot/exchangeInfo.json")).unwrap();
-    assert_eq!(
-        sha256_hex(&raw),
-        "d22cf8352b6abc05c3eb74a503ad785732968e4dc372cff379ca6c85b77ccbb8"
-    );
-    let snapshot = read_json(&raw).unwrap();
-    let instrument = spot_normalize::instrument(&snapshot["symbols"][0]).unwrap();
-    let mut bars = Vec::with_capacity(7200);
-    for day in days() {
-        let (zip, checksum, pin) = day.archive("spot");
-        let archive = SpotMinuteArchive::open_official_day(
+    assert_eq!(sha256_hex(&raw), SPOT_EXCHANGE_SHA256);
+    let mut snapshot = read_json(&raw).unwrap();
+    let symbol = snapshot["symbols"][0].take();
+    assert_eq!(symbol["symbol"], "BTCUSDT");
+    symbol
+}
+
+impl Day {
+    fn spot(&self) -> SpotMinuteArchive {
+        let (zip, checksum, pin) = self.archive("spot");
+        SpotMinuteArchive::open_official_day(
             &zip,
             &checksum,
             &OfficialSpotDayPins {
@@ -242,17 +246,48 @@ pub(crate) fn spot() -> Vec<OnlyBar> {
                 checksum_sha256: pin["checksum_sha256"].as_str().unwrap(),
                 member_sha256: pin["csv_sha256"].as_str().unwrap(),
             },
-            day.start,
+            self.start,
         )
-        .unwrap();
-        bars.extend(
-            archive
+        .unwrap()
+    }
+}
+
+pub(crate) fn spot() -> Vec<OnlyBar> {
+    let instrument = spot_normalize::instrument(&spot_symbol()).unwrap();
+    days()
+        .flat_map(|day| {
+            day.spot()
                 .bars(&instrument, day.start, day.end)
                 .unwrap()
-                .into_bars(),
-        );
-    }
-    bars
+                .into_bars()
+        })
+        .collect()
+}
+
+/// 只提供已按官方 ZIP、校验文件和 CSV 摘要重开的成交柱。研究不使用资金费或标记价。
+pub(crate) fn research_days(perpetual: bool) -> Vec<Vec<OnlyBar>> {
+    let instrument = if perpetual {
+        usdm_instrument()
+    } else {
+        spot_normalize::instrument(&spot_symbol()).unwrap()
+    };
+    let memory = pool();
+    days()
+        .skip(2)
+        .map(|day| {
+            if perpetual {
+                day.futures(&memory, UsdmArchiveKind::Contract)
+                    .unwrap()
+                    .bars(&instrument, day.start, day.end)
+                    .unwrap()
+            } else {
+                day.spot()
+                    .bars(&instrument, day.start, day.end)
+                    .unwrap()
+                    .into_bars()
+            }
+        })
+        .collect()
 }
 
 fn usdm_instrument() -> OnlyInstrument {

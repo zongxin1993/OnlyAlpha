@@ -24,6 +24,13 @@ use proposals::{
 };
 use records::{Intent, Stamp, fingerprint, required_pin, verify_absent};
 
+pub(crate) fn publication_fields() -> std::collections::BTreeSet<String> {
+    ["open", "high", "low", "close", "volume"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+}
+
 /// Inputs to the Human-authorized, bounded Agent staging grant.
 pub struct ProposalGrant {
     pub grant_id: CommandId,
@@ -51,6 +58,8 @@ pub struct StageFactorProposal {
     pub usage_summary: String,
     pub hypothesis: String,
     pub expected_proposal_fingerprint: Option<String>,
+    /// 首版为 None。修改已发布的因子时必须指定读取时的不可变版本。
+    pub expected_revision_fingerprint: Option<String>,
     pub expected_draft_fingerprint: Option<String>,
     pub expected_display_fingerprint: Option<String>,
 }
@@ -61,6 +70,7 @@ pub struct ConfirmedFactor {
     command_id: CommandId,
     proposal_fingerprint: String,
     factor_id: String,
+    base_revision_fingerprint: Option<String>,
     draft_fingerprint: String,
     display_fingerprint: String,
 }
@@ -104,6 +114,7 @@ impl PublishedFactor {
                 command_id: CommandId::parse("cba193dd-caf1-4132-b358-fe19a36c659a").unwrap(),
                 proposal_fingerprint: "a".repeat(64),
                 factor_id: format!("private.factor.{name}"),
+                base_revision_fingerprint: None,
                 draft_fingerprint: "b".repeat(64),
                 display_fingerprint: "c".repeat(64),
             },
@@ -122,6 +133,10 @@ impl PublishedFactor {
     }
     pub fn revision_fingerprint(&self) -> &str {
         &self.revision_fingerprint
+    }
+    /// 原确认所依据的已发布版本。首版没有父版本。
+    pub fn parent_revision_fingerprint(&self) -> Option<&str> {
+        self.confirmed.base_revision_fingerprint.as_deref()
     }
     pub fn source_sha256(&self) -> &str {
         &self.source_sha256
@@ -361,7 +376,7 @@ impl FactorConfirmationService {
                 return Err(Error::Conflict);
             }
             head.verify_capacity()?;
-            load_authoring(tx, factor_id)
+            load_authoring(tx, factor_id, &grant.owner)
                 .await?
                 .verify_bases(&snapshot)?;
             write_snapshot(tx, &grant, &snapshot, &pin).await?;
@@ -399,7 +414,7 @@ impl FactorConfirmationService {
             ctx.lock_commands([&command, &save_command, &display_command]).await?;
             let tx = ctx.sql();
             if intent.read(tx).await?.is_some() {
-                return load_confirmation(tx, owner, &command).await;
+                return authoring::read_confirmation(tx, owner, &command).await;
             }
             let snapshot = load_snapshot(tx, proposal_fingerprint, owner).await?;
             let factor_id = records::text(&snapshot, "factor_id")?;
@@ -423,7 +438,9 @@ impl FactorConfirmationService {
     ) -> Result<ConfirmedFactor> {
         AuthoritySession::connect(&self.settings)
             .await?
-            .control_snapshot(async |ctx| load_confirmation(ctx.sql(), subject.id(), command).await)
+            .control_snapshot(async |ctx| {
+                authoring::read_confirmation(ctx.sql(), subject.id(), command).await
+            })
             .await
     }
 

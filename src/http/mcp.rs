@@ -125,6 +125,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
     use routes::*;
     [
         (
+            inspect_factor::CONTRACT,
+            "查询本人已发布的精确因子版本及参数声明，预检有效参数、图指纹和预热行数。传空 parameters 可查默认值。另用 validate_factor 核实 READY。",
+        ),
+        (
             list_market_data::CONTRACT,
             "按 RESEARCH 或 BACKTEST 用途分页列出当前获准的已封存行情。首次 cursor 传 null。",
         ),

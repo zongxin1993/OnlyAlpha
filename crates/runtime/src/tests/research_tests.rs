@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn time_series_limits_each_sample_and_preserves_resampling_budget() {
+    use super::time_series::{Sampling, Study};
+    let make = |rows: i64, replicates| {
+        Study::new(
+            1,
+            1 + rows,
+            1,
+            1,
+            Sampling {
+                expected_block_length: 5,
+                replicates,
+                confidence_bps: 9500,
+                seed: [13; 32],
+            },
+        )
+    };
+    assert!(make(4320, 2048).is_ok());
+    assert!(make(4320, 4096).is_err());
+    assert!(make(8192, 2048).is_ok());
+    assert!(make(8192, 2049).is_err());
+    assert!(make(8193, 400).is_err());
+}
+
+#[test]
 fn time_series_excludes_warmup_and_each_split_exit_and_binds_verified_members() {
     use super::time_series::{Sampling, Study};
     let study = Study::new(

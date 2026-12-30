@@ -975,13 +975,13 @@ pub(crate) async fn request_cancel(
                 // 同一主体的不同 HTTP 凭据可有不同来源范围。只使用原受理授权，
                 // 在判断能否取消前核对修订，避免向无权调用方透露发布状态。
                 let row = tx.query_opt(
-                    "SELECT payload::jsonb->'request'->>'source_revision_fingerprint'
+                    "SELECT (payload::jsonb->'request'->'sources')::text
                      FROM public.research_factor_study_authorization
                      WHERE command_id=$1::text::uuid AND run_id=$2::text::uuid
                        AND payload::jsonb->>'actor_id'=$3",
                     params,
                 ).await?.ok_or(Error::Denied)?;
-                subject.allows_research(row.try_get(0)?)
+                subject.allows_stored_research_sources(row.try_get(0)?)
             }
             RunCommandKind::Backtest => tx.query_one(
                 "SELECT EXISTS (SELECT FROM public.backtest_run r

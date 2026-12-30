@@ -178,6 +178,7 @@ pub(super) fn stage_body(input: &StageFactorProposal) -> Result<Value> {
     .chain(
         [
             &input.expected_proposal_fingerprint,
+            &input.expected_revision_fingerprint,
             &input.expected_draft_fingerprint,
             &input.expected_display_fingerprint,
         ]
@@ -186,7 +187,7 @@ pub(super) fn stage_body(input: &StageFactorProposal) -> Result<Value> {
     ) {
         required_pin(value)?;
     }
-    Ok(json!({
+    let mut body = json!({
         "schema_version":1,"origin":{
             "session_id":input.origin.session_id.as_str(),"event_fingerprint":input.origin.event_fingerprint,
             "result_fingerprint":input.origin.result_fingerprint,"workflow_fingerprint":input.origin.workflow_fingerprint,
@@ -197,7 +198,12 @@ pub(super) fn stage_body(input: &StageFactorProposal) -> Result<Value> {
         "expected_proposal_fingerprint":input.expected_proposal_fingerprint,
         "expected_draft_fingerprint":input.expected_draft_fingerprint,
         "expected_display_fingerprint":input.expected_display_fingerprint,
-    }))
+    });
+    // 首版原命令没有基线键。仅在已有版本时把读取基线写入不可变意图。
+    if let Some(base) = &input.expected_revision_fingerprint {
+        body["expected_revision_fingerprint"] = json!(base);
+    }
+    Ok(body)
 }
 
 fn factor_id(owner: &str, service: &str, session: &str) -> Result<String> {
@@ -224,12 +230,8 @@ pub(super) fn snapshot_body(grant: &Grant, command_id: &CommandId, stage: &Value
     }
     let asset = FactorAsset::from_json(&format!("{asset_name}.json"), source)
         .map_err(|_| Error::Invalid)?;
-    let fields = ["open", "high", "low", "close", "volume"]
-        .map(str::to_owned)
-        .into_iter()
-        .collect();
     let compiled = asset
-        .compile_with_allowed_fields(&fields)
+        .compile_with_allowed_fields(&super::publication_fields())
         .map_err(|_| Error::Invalid)?;
     if !compiled.supports_single_series_events() || compiled.inputs().is_empty() {
         return Err(Error::Invalid);
@@ -248,6 +250,7 @@ pub(super) fn snapshot_body(grant: &Grant, command_id: &CommandId, stage: &Value
         usage_summary: text(candidate, "purpose")?.to_owned(),
         hypothesis: text(candidate, "hypothesis")?.to_owned(),
         expected_proposal_fingerprint: expected_pin("expected_proposal_fingerprint")?,
+        expected_revision_fingerprint: expected_pin("expected_revision_fingerprint")?,
         expected_draft_fingerprint: expected_pin("expected_draft_fingerprint")?,
         expected_display_fingerprint: expected_pin("expected_display_fingerprint")?,
     };
@@ -260,7 +263,7 @@ pub(super) fn snapshot_body(grant: &Grant, command_id: &CommandId, stage: &Value
         typed.origin.session_id.as_str(),
     )?;
     let draft = json!({
-        "schema_version":1,"factor_id":id,"base_revision_fingerprint":null,"asset_name":asset.name(),
+        "schema_version":1,"factor_id":id,"base_revision_fingerprint":typed.expected_revision_fingerprint,"asset_name":asset.name(),
         "source_text":source,"source_sha256":digest(source.as_bytes()),"canonical_expression":compiled.canonical(),
         "expression_fingerprint":compiled.fingerprint(),"allowed_inputs":compiled.inputs().iter().collect::<Vec<_>>(),
         "hypothesis":typed.hypothesis,
@@ -339,7 +342,7 @@ pub(super) async fn lock_lineage(tx: &Transaction<'_>, factor_id: &str) -> Resul
     Ok(())
 }
 
-const MAX_PROPOSAL_CHAIN: usize = 512;
+pub(super) const MAX_PROPOSAL_CHAIN: usize = 512;
 
 pub(super) struct ProposalHead {
     pub(super) fingerprint: Option<String>,
@@ -457,7 +460,80 @@ pub(super) async fn load_confirmation(
         command_id: confirmation_command.clone(),
         proposal_fingerprint: proposal.to_owned(),
         factor_id: text(&snapshot, "factor_id")?.to_owned(),
+        base_revision_fingerprint: snapshot["preview"]["draft"]["base_revision_fingerprint"]
+            .as_str()
+            .map(str::to_owned),
         draft_fingerprint: verified.draft_fingerprint,
         display_fingerprint: verified.display_fingerprint,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factor_confirmation::ProposalOrigin;
+
+    #[test]
+    fn staged_revision_binds_parent_without_changing_initial_intent() {
+        let command = CommandId::parse("27571d59-290f-41c1-ad0f-f9944b553e21").unwrap();
+        let grant = Grant {
+            id: "offline".into(),
+            owner: "owner".into(),
+            service: "research".into(),
+            fingerprint: "a".repeat(64),
+            credential_sha256: "b".repeat(64),
+            expires_at: 0,
+            proposal_limit: 3,
+        };
+        let mut proposal = StageFactorProposal {
+            origin: ProposalOrigin {
+                session_id: CommandId::parse("cba193dd-caf1-4132-b358-fe19a36c659a").unwrap(),
+                event_fingerprint: "1".repeat(64),
+                result_fingerprint: "2".repeat(64),
+                workflow_fingerprint: "3".repeat(64),
+                model_revision: "4".repeat(64),
+            },
+            asset_name: "price_close".into(),
+            source_text: r#"{"factor_set":"onlyalpha.private","factor_set_version":"1","name":"price_close","description":"Closed price","expression":"$close"}"#.into(),
+            display_name: "收盘价".into(),
+            usage_summary: "观察收盘价".into(),
+            hypothesis: "使用已闭合的收盘价".into(),
+            expected_proposal_fingerprint: None,
+            expected_revision_fingerprint: None,
+            expected_draft_fingerprint: None,
+            expected_display_fingerprint: None,
+        };
+        let mut initial = stage_body(&proposal).unwrap();
+        assert!(initial.get("expected_revision_fingerprint").is_none());
+        let first = snapshot_body(&grant, &command, &initial).unwrap();
+        assert_eq!(
+            first["preview"]["draft"].get("base_revision_fingerprint"),
+            Some(&Value::Null)
+        );
+        initial["expected_revision_fingerprint"] = Value::Null;
+        assert_eq!(
+            snapshot_body(&grant, &command, &initial),
+            Err(Error::Corrupt)
+        );
+        proposal.expected_revision_fingerprint = Some("A".repeat(64));
+        assert_eq!(stage_body(&proposal), Err(Error::Invalid));
+        let parent = "f".repeat(64);
+        proposal.expected_revision_fingerprint = Some(parent.clone());
+        proposal.expected_proposal_fingerprint = Some(fingerprint(&first).unwrap());
+        proposal.expected_draft_fingerprint =
+            Some(text(&first["preview"], "draft_fingerprint").unwrap().into());
+        proposal.expected_display_fingerprint = Some("e".repeat(64));
+        let revised = stage_body(&proposal).unwrap();
+        let next = snapshot_body(&grant, &command, &revised).unwrap();
+        assert_eq!(next["factor_id"], first["factor_id"]);
+        assert_eq!(
+            next["preview"]["draft"]["base_revision_fingerprint"],
+            parent
+        );
+        assert_ne!(
+            next["preview"]["draft_fingerprint"],
+            first["preview"]["draft_fingerprint"]
+        );
+        assert_ne!(fingerprint(&first).unwrap(), fingerprint(&next).unwrap());
+    }
 }

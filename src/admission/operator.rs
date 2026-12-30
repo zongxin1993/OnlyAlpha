@@ -156,6 +156,9 @@ impl AdmissionOperator {
                     .await
                     .map_err(admission_error)
             }
+            "inspect_factor" => super::catalog::inspect_factor(&self.settings, &self.subject, body)
+                .await
+                .map_err(admission_error),
             "register_data_source" | "publish_data_source" | "disable_data_source" => {
                 let kind = match operation {
                     "register_data_source" => "CREATE_INTEGRATION",

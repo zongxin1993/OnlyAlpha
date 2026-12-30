@@ -42,7 +42,11 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 
 查询研究行情时发送 `{"purpose":"RESEARCH","limit":16,"cursor":null}`，查询回测行情时将用途改为 `BACKTEST`。因子和策略只传 `{"limit":16,"cursor":null}`。每页 1 至 32 项，按修订指纹升序返回。保留其他参数，把返回的 `next_cursor` 原样填入下一次请求的 `cursor`，直到返回 null。翻页遇到 `CONFLICT` 时丢弃前页并从头查询。
 
-研究请求可复用 `source_revision_fingerprint` 和 `source_scope`。回测请求可复用 `market` 和 `source`，需另选执行模型。拼接多段时先按开盘时间排序，再按[行情选择规则](market_data_source.md)核对相邻边界。可见版本和当前执行条件分别校验，详见[目录授权](architecture/product-transport-contracts.md#目录授权)。
+研究请求将每段的 `source_revision_fingerprint` 和 `source_scope` 组成一个对象，按开盘时间升序放入 `sources` 数组。单段也传数组。回测请求可复用 `market` 和 `source`，需另选执行模型。按[行情选择规则](market_data_source.md)核对相邻边界。可见版本和当前执行条件分别校验，详见[目录授权](architecture/product-transport-contracts.md#目录授权)。
+
+### 预检因子参数
+
+从因子目录选定版本后，向 `POST /v1/factors/inspect` 或 MCP 的 `inspect_factor` 传入该项的 `factor_id`、`factor_revision_fingerprint` 及 `parameters`。例如 SMA 的 5 周期覆盖值为 `{"period":{"integer":"5"}}`，使用全部默认值则传 `{}`。按返回的参数声明、有效值、图指纹和预热行数核对研究意图。首版的 `parent_revision_fingerprint` 为 null。再用 `validate_factor` 查证该版本和参数是否已有 READY 证书。研究准备时仍需提供原确认与发布命令 ID、相同的参数覆盖以及完整的[行情和抽样计划](research-factor-input-preparation.md#连续多段研究)。
 
 ## 本机 MCP
 
@@ -60,7 +64,7 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 
 | 权限 | 研究工具 | Binance 现货与线性永续回测工具 |
 | --- | --- | --- |
-| `observe` | `validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member` | `read_preparation`、`backtest_receipt`、`backtest_run`、`statistics` |
+| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member` | `read_preparation`、`backtest_receipt`、`backtest_run`、`statistics` |
 | `operate` 另有 | `prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
 
 工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。携带旧会话 ID 的请求在分派前返回 404。宿主重启后按新就绪地址重建客户端，重新握手并逐请求鉴权。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。

@@ -24,7 +24,7 @@ pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{minute_roundtrip, research_candidate};
+pub(crate) use tests::{minute_roundtrip, research_candidate, research_roundtrip};
 
 // 0078 的单条物理记录限制。大回测成员分块，逻辑长度按实际内存核算。
 pub(crate) const ROW_BYTES: usize = 128 << 20;

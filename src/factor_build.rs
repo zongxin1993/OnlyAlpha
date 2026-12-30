@@ -306,6 +306,64 @@ impl Record {
     }
 }
 
+fn published_asset(
+    factor: &PublishedFactor,
+    source: &str,
+) -> Result<(FactorAsset, Value), BuildError> {
+    if source != factor.source_text()
+        || source.len() > SOURCE_LIMIT
+        || sha256_hex(source.as_bytes()) != factor.source_sha256()
+    {
+        return Err(BuildError::Corrupt);
+    }
+    let asset = FactorAsset::from_json(&format!("{}.json", factor.asset_name()), source)
+        .map_err(|_| BuildError::Corrupt)?;
+    let declaration =
+        parse_record(source.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt)?;
+    Ok((asset, declaration))
+}
+
+pub(crate) struct ParameterPreview {
+    pub(crate) declarations: String,
+    pub(crate) effective: Record,
+    pub(crate) graph: String,
+    pub(crate) warmup_rows: u32,
+}
+
+/// 预检沿用发布时允许的行情字段。精确参数的认证和 READY 查询由构建入口独立执行。
+pub(crate) fn preview_parameters(
+    factor: &PublishedFactor,
+    overrides: &BTreeMap<String, FactorParameter>,
+) -> Result<ParameterPreview, BuildError> {
+    let (asset, declaration) = published_asset(factor, factor.source_text())?;
+    let (expr, effective) = bind(
+        &asset,
+        &declaration,
+        &crate::factor_confirmation::publication_fields(),
+        overrides,
+    )
+    .map_err(|error| match error {
+        BuildError::UnsupportedCertification => BuildError::Corrupt,
+        other => other,
+    })?;
+    if !expr.supports_single_series_events() || expr.inputs().is_empty() {
+        return Err(BuildError::InvalidParameters);
+    }
+    // FactorAsset 已逐项校验声明，仅允许 type、default、minimum、maximum。
+    // 不向调用方交付原资产、描述、定义或计算表达式。
+    let declarations = declaration
+        .get("parameters")
+        .map(onlyalpha_json::compact_text)
+        .unwrap_or_else(|| "{}".to_owned());
+    Ok(ParameterPreview {
+        declarations,
+        effective: Record::new(&effective, PARAMETERS_LIMIT)?,
+        graph: expr.fingerprint().to_owned(),
+        warmup_rows: u32::try_from(expr.minimum_observations().saturating_sub(1))
+            .map_err(|_| BuildError::InvalidParameters)?,
+    })
+}
+
 pub(crate) struct PreparedBuild {
     ready: ReadyFactorBinding,
     pub(crate) requests_default: bool,
@@ -329,16 +387,7 @@ impl PreparedBuild {
         source: &str,
         overrides: &BTreeMap<String, FactorParameter>,
     ) -> Result<Self, BuildError> {
-        if source != factor.source_text()
-            || source.len() > SOURCE_LIMIT
-            || sha256_hex(source.as_bytes()) != factor.source_sha256()
-        {
-            return Err(BuildError::Corrupt);
-        }
-        let asset = FactorAsset::from_json(&format!("{}.json", factor.asset_name()), source)
-            .map_err(|_| BuildError::Corrupt)?;
-        let declaration =
-            parse_record(source.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt)?;
+        let (asset, declaration) = published_asset(factor, source)?;
         let allowed = BTreeSet::from(["close".to_owned()]);
         let (default_expr, defaults) = bind(&asset, &declaration, &allowed, &BTreeMap::new())?;
         let (expr, effective) = if overrides.is_empty() {

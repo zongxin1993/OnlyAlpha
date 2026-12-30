@@ -25,6 +25,7 @@ impl Operation {
     pub(crate) fn parse(op: &str, writable: bool) -> Result<Self, AdmissionError> {
         match op {
             "list_market_data"
+            | "inspect_factor"
             | "list_factors"
             | "list_strategies"
             | "observe_run"
@@ -132,9 +133,7 @@ impl Application {
                 | "admit_research"
                 | "issue_research_novelty"
                 | "observe_research_novelty"
-        ) && !self
-            .subject
-            .allows_research(body["source_revision_fingerprint"].as_str())
+        ) && !self.subject.allows_research_sources(&body["sources"])
         {
             return Err(admission_error(AdmissionError::Denied));
         }
@@ -195,7 +194,12 @@ mod tests {
 
     #[test]
     fn trusted_pipe_excludes_deployment_and_preserves_observation_scope() {
-        for op in ["list_market_data", "list_factors", "list_strategies"] {
+        for op in [
+            "list_market_data",
+            "list_factors",
+            "list_strategies",
+            "inspect_factor",
+        ] {
             assert_eq!(Operation::parse(op, false), Ok(Operation::Observe));
             assert_eq!(Operation::parse(op, true), Ok(Operation::Observe));
         }

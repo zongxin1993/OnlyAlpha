@@ -252,6 +252,13 @@ post!(
     "list_strategies"
 );
 post!(
+    inspect_factor,
+    "/v1/factors/inspect",
+    InspectFactor,
+    FactorInspection,
+    "inspect_factor"
+);
+post!(
     validate_factor,
     "/v1/factors/validate",
     Factor,
@@ -398,6 +405,7 @@ get!(
 pub(super) fn router() -> (Router<Transport>, OpenApi) {
     let (router, mut spec) = OpenApiRouter::new()
         .routes(routes!(list_market_data))
+        .routes(routes!(inspect_factor))
         .routes(routes!(list_factors))
         .routes(routes!(list_strategies))
         .routes(routes!(validate_factor))
