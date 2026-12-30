@@ -1,10 +1,12 @@
 //! 与控制调度器共享写权。连接断开仅丢弃答复，不撤销或重放已分派的操作。
 use super::{dto::*, *};
 use crate::{
+    admission::authoring::Actor,
     admission::{
         AdmissionError, AuthenticatedSubject, admission_error,
         application::{Application, Operation},
     },
+    factor_confirmation::ProposalKey,
     publication,
     storage::{ControlWriter, sha256_hex},
 };
@@ -23,19 +25,36 @@ type Reply = oneshot::Sender<ResultBody>;
 pub(super) struct Access {
     index: usize,
     subject: AuthenticatedSubject,
-    writable: bool,
+    scope: Scope,
+    key: Option<ProposalKey>,
     pub(super) mcp: bool,
 }
 impl Access {
+    fn actor(&self) -> Result<Option<Actor<'_>>, Fault> {
+        Ok(match self.scope {
+            Scope::FactorOwner => Some(Actor::Owner),
+            Scope::FactorProposer => Some(Actor::Proposer(self.key.as_ref().ok_or(Fault::DENIED)?)),
+            Scope::Observe | Scope::Operate => None,
+        })
+    }
+    fn writable(&self) -> bool {
+        matches!(self.scope, Scope::Operate)
+    }
     pub(super) fn check(&self, op: &str) -> Result<Operation, Fault> {
-        Operation::parse(op, self.writable).map_err(|_| Fault::DENIED)
+        match self.actor()? {
+            Some(actor) => actor.check(op),
+            None => Operation::parse(op, self.writable()),
+        }
+        .map_err(|_| Fault::DENIED)
     }
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Scope {
     Observe,
     Operate,
+    FactorOwner,
+    FactorProposer,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +91,11 @@ fn grants(raw: &str) -> Result<BTreeMap<String, Access>, Fault> {
             }
         }
         validate_pin(&c.token_sha256)?;
+        if (matches!(c.access, Scope::FactorOwner) && c.mcp)
+            || (matches!(c.access, Scope::FactorOwner | Scope::FactorProposer) && !pins.is_empty())
+        {
+            return Err(Fault::INVALID);
+        }
         let subject = AuthenticatedSubject::from_authenticated_identity(&c.subject)
             .map_err(|_| Fault::INVALID)?;
         if grants
@@ -81,7 +105,8 @@ fn grants(raw: &str) -> Result<BTreeMap<String, Access>, Fault> {
                     index,
                     mcp: c.mcp,
                     subject: subject.with_research_sources(pins),
-                    writable: matches!(c.access, Scope::Operate),
+                    scope: c.access,
+                    key: None,
                 },
             )
             .is_some()
@@ -107,10 +132,18 @@ struct Call {
 
 impl Transport {
     pub(super) fn authorize(&self, raw: &str) -> Result<Access, Fault> {
-        self.grants
+        let mut access = self
+            .grants
             .get(&sha256_hex(raw.as_bytes()))
             .cloned()
-            .ok_or(Fault::UNAUTHORIZED)
+            .ok_or(Fault::UNAUTHORIZED)?;
+        // 提案凭据专属受众。仅保留校验所需身份和摘要，原令牌不进入业务报文。
+        if matches!(access.scope, Scope::FactorProposer) {
+            access.key = Some(ProposalKey::parse(raw).map_err(|_| Fault::UNAUTHORIZED)?);
+        } else if raw.starts_with("oa-proposal-v1.") {
+            return Err(Fault::UNAUTHORIZED);
+        }
+        Ok(access)
     }
     pub(super) fn read_slot(&self) -> Result<OwnedSemaphorePermit, Fault> {
         self.input
@@ -370,43 +403,54 @@ fn history<T: serde::de::DeserializeOwned + serde::Serialize>(
 }
 
 async fn execute(app: &Application, call: &Call) -> ResultBody {
-    let (mut v, hold) = app
-        .execute(call.op, &call.body, call.access.writable)
-        .await
-        .map_err(|e| {
-            if matches!(
-                call.op,
-                "read_run"
-                    | "read_member"
-                    | "research_analysis"
-                    | "research_correlations"
-                    | "research_decay"
-                    | "research_blend"
-                    | "inspect_research_blend"
-                    | "save_research_blend"
-                    | "observe_research_blend"
-                    | "research_blend_history"
-                    | "compare_strategy_blend"
-                    | "compare_research"
-                    | "research_history"
-                    | "read_statistics"
-                    | "backtest_details"
-                    | "backtest_trades"
-                    | "backtest_curve"
-                    | "compare_backtests"
-                    | "backtest_history"
-                    | "backtest_analysis"
-                    | "backtest_comparison"
-                    | "backtest_positions"
-                    | "backtest_daily"
-                    | "backtest_research"
-            ) && e["code"] == "MISSING_EVIDENCE"
-            {
-                Fault(409, "MISSING_EVIDENCE")
-            } else {
-                Fault::from_error(e)
-            }
-        })?;
+    let actor = call.access.actor()?;
+    let (mut v, hold) = match actor {
+        Some(actor) => app.author(actor, call.op, &call.body).await,
+        None => {
+            app.execute(call.op, &call.body, call.access.writable())
+                .await
+        }
+    }
+    .map_err(|e| {
+        if matches!(
+            call.op,
+            "read_factor_bases"
+                | "observe_factor_proposal"
+                | "review_factor_proposal"
+                | "observe_factor_grant"
+                | "discover_runtime"
+                | "list_research_blends"
+                | "read_run"
+                | "read_member"
+                | "research_analysis"
+                | "research_correlations"
+                | "research_decay"
+                | "research_blend"
+                | "inspect_research_blend"
+                | "save_research_blend"
+                | "observe_research_blend"
+                | "research_blend_history"
+                | "compare_strategy_blend"
+                | "compare_research"
+                | "research_history"
+                | "read_statistics"
+                | "backtest_details"
+                | "backtest_trades"
+                | "backtest_curve"
+                | "compare_backtests"
+                | "backtest_history"
+                | "backtest_analysis"
+                | "backtest_comparison"
+                | "backtest_positions"
+                | "backtest_daily"
+                | "backtest_research"
+        ) && e["code"] == "MISSING_EVIDENCE"
+        {
+            Fault(409, "MISSING_EVIDENCE")
+        } else {
+            Fault::from_error(e)
+        }
+    })?;
     if matches!(call.op, "prepare_backtest" | "advance_backtest_preparation") {
         // 重放相同准备时返回当前受权状态，不能退回首次受理状态。
         (v, _) = app
@@ -437,6 +481,29 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
             .map_err(Fault::from_error)?;
     }
     let result = match call.op {
+        "grant_factor_proposals" => {
+            json!(decode::<FactorGrantReceipt>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "revoke_factor_grant" => {
+            json!(decode::<FactorRevocationReceipt>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "observe_factor_grant" => {
+            json!(decode::<FactorGrantState>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "stage_factor_proposal" | "observe_factor_proposal" => {
+            json!(decode::<ProposalReceipt>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "read_factor_bases" => json!(decode::<FactorEditBases>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "review_factor_proposal" => {
+            json!(decode::<FactorProposalReview>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "confirm_factor_proposal" | "observe_factor_confirmation" => {
+            json!(decode::<FactorConfirmation>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "publish_factor" | "observe_factor_publication" => {
+            json!(decode::<FactorPublication>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "discover_runtime" => json!(decode::<RuntimeIdentity>(&v).map_err(|_| Fault::INTEGRITY)?),
         "inspect_factor" => json!(decode::<FactorInspection>(&v).map_err(|_| Fault::INTEGRITY)?),
         "inspect_strategy" => {
             json!(decode::<StrategyInspection>(&v).map_err(|_| Fault::INTEGRITY)?)
@@ -530,7 +597,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "save_research_blend" | "observe_research_blend" | "inspect_research_blend" => {
             json!(decode::<ResearchBlendRevision>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
-        "research_blend_history" => {
+        "research_blend_history" | "list_research_blends" => {
             json!(decode::<ResearchBlendHistory>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         "read_statistics" => json!(Statistics::deserialize(v).map_err(|_| Fault::INTEGRITY)?),

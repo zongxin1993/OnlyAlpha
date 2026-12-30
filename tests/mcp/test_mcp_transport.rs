@@ -6,12 +6,17 @@ use client::Agent;
 const OBSERVE: &str = "mcp-onlyalpha-read-only-test-bearer";
 const OPERATE: &str = "mcp-onlyalpha-operator-test-bearer";
 const HTTP: &str = "mcp-onlyalpha-http-only-test-bearer";
+const PROPOSER: &str = concat!(
+    "oa-proposal-v1.5664c190-de01-4d32-9dbc-8fdf78c81260.",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+);
 
 async fn endpoint() -> Endpoint {
     let config = json!([
         {"subject":"reader","access":"observe","token_sha256":sha256_hex(OBSERVE.as_bytes()),"mcp":true},
         {"subject":"writer","access":"operate","token_sha256":sha256_hex(OPERATE.as_bytes()),"mcp":true},
         {"subject":"writer","access":"operate","token_sha256":sha256_hex(HTTP.as_bytes())},
+        {"subject":"reader","access":"factor_proposer","token_sha256":sha256_hex(PROPOSER.as_bytes()),"mcp":true},
     ]);
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = Endpoint::listen(
@@ -25,6 +30,8 @@ async fn endpoint() -> Endpoint {
 }
 
 const OBSERVE_TOOLS: &[&str] = &[
+    "discover_runtime",
+    "list_research_blends",
     "list_market_data",
     "list_factors",
     "list_strategies",
@@ -63,6 +70,110 @@ const OBSERVE_TOOLS: &[&str] = &[
     "backtest_research",
 ];
 
+async fn check_runtime_discovery(host: &mut Endpoint, read: &Agent) {
+    use super::tests::reply_once;
+    let name = "discover_runtime";
+    for (query, code) in [
+        (json!({"purpose":"RESEARCH","subject":"writer"}), "INVALID"),
+        (
+            json!({"purpose":"BACKTEST","market":"BINANCE_SPOT"}),
+            "INVALID",
+        ),
+        (
+            json!({"purpose":"BACKTEST","market":"BINANCE_USDM",
+            "profile":"BTC_SPOT_MINUTE_BACKTEST_V1"}),
+            "CAPABILITY_NOT_READY",
+        ),
+    ] {
+        assert_eq!(read.result(name, &query, true).await, json!({"code":code}));
+    }
+    assert!(host.calls.is_empty());
+    for query in [
+        json!({"purpose":"RESEARCH"}),
+        json!({"purpose":"BACKTEST","market":"BINANCE_SPOT","profile":"BTC_SPOT_NEXT_OPEN_BACKTEST_V1"}),
+        json!({"purpose":"BACKTEST","market":"BINANCE_SPOT","profile":"BTC_SPOT_MINUTE_BACKTEST_V1"}),
+        json!({"purpose":"BACKTEST","market":"BINANCE_USDM","profile":"BTC_USDM_MINUTE_BACKTEST_V1"}),
+    ] {
+        let pin = (query["purpose"] == "BACKTEST").then(|| "e".repeat(64));
+        let expected = json!({"runtime_generation_fingerprint":"d".repeat(64),
+            "release_manifest_fingerprint":pin});
+        let (answer, ()) = tokio::join!(
+            read.result(name, &query, false),
+            reply_once(host, name, false, &query, &expected)
+        );
+        assert_eq!(answer, expected);
+    }
+}
+
+async fn check_proposal_tools(host: &mut Endpoint, read: &Agent, write: &Agent) {
+    use super::tests::{factor_examples, reply_once};
+    let proposer = Agent::connect(host.address, PROPOSER).await;
+    let tools = proposer.0.list_all_tools().await.unwrap();
+    let examples = factor_examples();
+    let operations = [
+        "read_factor_bases",
+        "stage_factor_proposal",
+        "observe_factor_proposal",
+    ];
+    assert_eq!(tools.len(), operations.len());
+    for name in operations {
+        let (_, _, query, reply) = examples.iter().find(|(_, op, _, _)| *op == name).unwrap();
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            tool.annotations.as_ref().unwrap().read_only_hint,
+            Some(name != "stage_factor_proposal")
+        );
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+        let required = tool.input_schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), query.as_object().unwrap().len());
+        assert!(
+            required
+                .iter()
+                .all(|field| query.get(field.as_str().unwrap()).is_some())
+        );
+        for caller in [read, write] {
+            assert_eq!(
+                caller.result(name, query, true).await,
+                json!({"code":"DENIED"})
+            );
+        }
+        let mut invalid = query.clone();
+        invalid["credential"] = json!("不得从正文指定凭据");
+        assert_eq!(
+            proposer.result(name, &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+        assert!(host.calls.is_empty());
+        // 提案范围不包含通用 operate，即使登记新提案也保持该边界。
+        let (answer, ()) = tokio::join!(
+            proposer.result(name, query, false),
+            reply_once(host, name, false, query, reply)
+        );
+        assert_eq!(answer, *reply);
+    }
+    for name in ["discover_runtime", "list_research_blends", "admit_backtest"] {
+        assert_eq!(
+            proposer.result(name, &json!({}), true).await,
+            json!({"code":"DENIED"})
+        );
+    }
+    for name in [
+        "grant_factor_proposals",
+        "confirm_factor_proposal",
+        "publish_factor",
+    ] {
+        assert!(
+            proposer
+                .0
+                .call_tool(rmcp::model::CallToolRequestParams::new(name))
+                .await
+                .is_err()
+        );
+    }
+    assert!(host.calls.is_empty());
+    proposer.close().await;
+}
+
 #[tokio::test]
 async fn negotiates_and_filters_the_actual_catalog() {
     use super::tests::{
@@ -83,12 +194,13 @@ async fn negotiates_and_filters_the_actual_catalog() {
     let statistics = catalog.iter().find(|t| t.name == "statistics").unwrap();
     let description = statistics.description.as_deref().unwrap();
     assert!(description.contains("现货") && description.contains("线性永续"));
+    check_runtime_discovery(&mut host, &read).await;
     assert_eq!(
         read.result("admit_research", &json!({}), true).await["code"],
         "DENIED"
     );
     let cursor = format!("{}.{}", "a".repeat(64), "b".repeat(64));
-    let page = json!({"items":[],"next_cursor":null});
+    let [(_, save_op, save, revision), observe, inspect, history] = super::tests::blend_examples();
     let read_tool = |name: &str, query: &Value| {
         let tool = catalog.iter().find(|t| t.name == name).unwrap();
         assert_eq!(
@@ -110,6 +222,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
         ),
         ("list_factors", json!({"limit":1,"cursor":null})),
         ("list_strategies", json!({"limit":1,"cursor":cursor})),
+        ("list_research_blends", json!({"limit":1,"cursor":null})),
     ] {
         read_tool(name, &query);
         for (key, value) in [
@@ -127,6 +240,11 @@ async fn negotiates_and_filters_the_actual_catalog() {
             );
         }
         assert!(host.calls.is_empty());
+        let page = if name == "list_research_blends" {
+            json!({"items":[revision],"next_cursor":null})
+        } else {
+            json!({"items":[],"next_cursor":null})
+        };
         let (answer, ()) = tokio::join!(
             read.result(name, &query, false),
             reply_once(&mut host, name, false, &query, &page)
@@ -147,7 +265,6 @@ async fn negotiates_and_filters_the_actual_catalog() {
         reply_once(&mut host, "inspect_factor", false, &record, &reply)
     );
     assert_eq!(answer, reply);
-    let [(_, save_op, save, revision), observe, inspect, history] = super::tests::blend_examples();
     assert_eq!(read.result(save_op, &save, true).await["code"], "DENIED");
     for (_, name, query, reply) in strategy_examples()
         .into_iter()
@@ -270,8 +387,9 @@ async fn negotiates_and_filters_the_actual_catalog() {
         read.result("prepare_research", &wire, true).await["code"],
         "DENIED"
     );
-    read.close().await;
     let write = Agent::connect(host.address, OPERATE).await;
+    check_proposal_tools(&mut host, &read, &write).await;
+    read.close().await;
     names.extend([
         "save_research_blend",
         "prepare_research",
@@ -322,7 +440,32 @@ async fn negotiates_and_filters_the_actual_catalog() {
             ));
         }
         assert_eq!(tool.input_schema["type"], "object");
-        assert_eq!(tool.input_schema["additionalProperties"], false);
+        if tool.name == "discover_runtime" {
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().read_only_hint,
+                Some(true)
+            );
+            let variants = tool.input_schema["oneOf"].as_array().unwrap();
+            assert_eq!(variants.len(), 2);
+            for purpose in ["RESEARCH", "BACKTEST"] {
+                let variant = variants
+                    .iter()
+                    .find(|v| v["properties"]["purpose"]["enum"] == json!([purpose]))
+                    .unwrap();
+                assert_eq!(variant["type"], "object");
+                assert_eq!(variant["additionalProperties"], false);
+                let required = variant["required"].as_array().unwrap();
+                assert!(required.iter().any(|f| f == "purpose"));
+                if purpose == "BACKTEST" {
+                    assert!(required.iter().any(|f| f == "market"));
+                    assert!(required.iter().any(|f| f == "profile"));
+                } else {
+                    assert_eq!(variant["properties"].as_object().unwrap().len(), 1);
+                }
+            }
+        } else {
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+        }
         assert!(
             !json!(tool.input_schema.as_ref())
                 .to_string()

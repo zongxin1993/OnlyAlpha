@@ -790,7 +790,7 @@ pub(super) async fn reply_once(
         call.access.subject.id(),
         if writable { "writer" } else { "reader" }
     );
-    assert_eq!(call.access.writable, writable);
+    assert_eq!(call.access.writable(), writable);
     assert_eq!(call.op, op);
     assert_eq!(&call.body, record);
     assert!(call.reply.send(payload(reply.clone(), None)).is_ok());
@@ -1013,8 +1013,213 @@ fn check_report_responses() {
     assert!(decode::<BacktestResearch>(&research).is_err());
 }
 
+const OWNER: &str = "factor-owner-only-protocol-test-credential";
+const GRANT: &str = "a9620224-3fb2-4f83-9f4c-8f6f3ed2995e";
+
+fn proposer_token() -> String {
+    format!("oa-proposal-v1.{GRANT}.{}", "b".repeat(64))
+}
+
+fn factor_config() -> Value {
+    let mut entries = config();
+    entries.as_array_mut().unwrap().extend([
+        json!({"subject":"owner", "access":"factor_owner", "token_sha256":sha256_hex(OWNER.as_bytes())}),
+        json!({"subject":"assistant", "access":"factor_proposer", "token_sha256":sha256_hex(proposer_token().as_bytes())}),
+    ]);
+    entries
+}
+
+// 模拟正式应用层的原命令和回执，仅校验传输、授权及公开字段。
+pub(super) fn factor_examples() -> Vec<(&'static str, &'static str, Value, Value)> {
+    let stage = "9ebcd8bb-896c-4d25-accf-80631176bd83";
+    let session = "25b7cbab-db82-4d1e-8b2d-3e175c4f65a1";
+    let confirm = "3a86d5ad-ac87-48d8-a018-628f7f0452c8";
+    let publish = "dc58ab63-85d4-44b1-aba9-1bf6551c5175";
+    let factor = format!("private.factor.agent_{}", "c".repeat(64));
+    let source = r#"{"factor_set":"onlyalpha.private","factor_set_version":"1","name":"price_close","description":"Closed price","expression":"$close"}"#;
+    let origin = json!({"session_id":session,"event_fingerprint":"1".repeat(64),
+        "result_fingerprint":"2".repeat(64),"workflow_fingerprint":"3".repeat(64),"model_revision":"4".repeat(64)});
+    let candidate = json!({"name":"收盘价","purpose":"观察收盘价","hypothesis":"使用已闭合的收盘价",
+        "asset_name":"price_close","source_text":source});
+    let bases = json!({"factor_id":factor,"expected_proposal_fingerprint":null,
+        "expected_revision_fingerprint":null,"expected_draft_fingerprint":null,"expected_display_fingerprint":null});
+    let mut current = bases.clone();
+    current["expected_proposal_fingerprint"] = json!("5".repeat(64));
+    let proposal = json!({"command_id":stage,"proposal_fingerprint":"5".repeat(64)});
+    let review = json!({"command_id":stage,"proposal_fingerprint":proposal["proposal_fingerprint"],
+        "service_subject":"assistant","factor_id":factor,"origin":origin,"candidate":candidate,
+        "source_sha256":sha256_hex(source.as_bytes()),"canonical_expression":"$close",
+        "expression_fingerprint":"6".repeat(64),"allowed_inputs":["close"],
+        "draft_fingerprint":"7".repeat(64),"bases":bases,"current_bases":current});
+    let confirmation = json!({"command_id":confirm,"proposal_fingerprint":proposal["proposal_fingerprint"],
+        "factor_id":factor,"draft_fingerprint":review["draft_fingerprint"],"display_fingerprint":"8".repeat(64)});
+    let mut publication_request = confirmation.clone();
+    publication_request["command_id"] = json!(publish);
+    publication_request["confirmation_command_id"] = json!(confirm);
+    let publication = json!({"command_id":publish,"confirmation_command_id":confirm,
+        "factor_id":factor,"proposal_fingerprint":proposal["proposal_fingerprint"],
+        "revision_fingerprint":"9".repeat(64),"parent_revision_fingerprint":null,"source_sha256":review["source_sha256"]});
+    let grant = json!({"command_id":ID,"grant_id":GRANT,"grant_fingerprint":"a".repeat(64)});
+    let revoke = json!({"command_id":PREP,"grant_id":GRANT});
+    let mut state = grant.clone();
+    state["revoked"] = json!(true);
+    let mut revoked = state.clone();
+    revoked["command_id"] = json!(PREP);
+    vec![
+        (
+            "grants",
+            "grant_factor_proposals",
+            json!({"command_id":ID,"grant_id":GRANT,
+            "service_subject":"assistant","credential_sha256":sha256_hex(proposer_token().as_bytes()),
+            "proposal_limit":1,"expires_at_unix_ms":"1893456000000"}),
+            grant,
+        ),
+        (
+            "proposals/bases",
+            "read_factor_bases",
+            json!({"session_id":session}),
+            bases,
+        ),
+        (
+            "proposals",
+            "stage_factor_proposal",
+            json!({"command_id":stage,"origin":origin,"candidate":candidate,
+            "expected_proposal_fingerprint":null,"expected_revision_fingerprint":null,
+            "expected_draft_fingerprint":null,"expected_display_fingerprint":null}),
+            proposal.clone(),
+        ),
+        (
+            "proposals/lookup",
+            "observe_factor_proposal",
+            json!({"command_id":stage}),
+            proposal.clone(),
+        ),
+        (
+            "grants/revoke",
+            "revoke_factor_grant",
+            revoke.clone(),
+            revoke,
+        ),
+        (
+            "grants/lookup",
+            "observe_factor_grant",
+            json!({"command_id":ID,"action":"GRANT"}),
+            state,
+        ),
+        (
+            "grants/lookup",
+            "observe_factor_grant",
+            json!({"command_id":PREP,"action":"REVOKE"}),
+            revoked,
+        ),
+        (
+            "proposals/review",
+            "review_factor_proposal",
+            json!({"command_id":stage}),
+            review,
+        ),
+        (
+            "confirmations",
+            "confirm_factor_proposal",
+            json!({"command_id":confirm,
+            "proposal_fingerprint":proposal["proposal_fingerprint"]}),
+            confirmation.clone(),
+        ),
+        (
+            "confirmations/lookup",
+            "observe_factor_confirmation",
+            json!({"command_id":confirm}),
+            confirmation,
+        ),
+        (
+            "publications",
+            "publish_factor",
+            publication_request,
+            publication.clone(),
+        ),
+        (
+            "publications/lookup",
+            "observe_factor_publication",
+            json!({"command_id":publish,"confirmation_command_id":confirm}),
+            publication,
+        ),
+    ]
+}
+
+fn proposer_operation(op: &str) -> bool {
+    matches!(
+        op,
+        "read_factor_bases" | "stage_factor_proposal" | "observe_factor_proposal"
+    )
+}
+
+fn check_factor_roles() {
+    fn check<T: serde::de::DeserializeOwned + serde::Serialize>(mut reply: Value) {
+        assert!(decode::<T>(&reply).is_ok());
+        reply["credential_sha256"] = json!("b".repeat(64));
+        assert!(decode::<T>(&reply).is_err());
+    }
+
+    let transport = |entries: Value| Transport {
+        grants: Arc::new(grants(&entries.to_string()).unwrap()),
+        input: Arc::new(Semaphore::new(1)),
+        calls: mpsc::channel(1).0,
+    };
+    for (index, key, value) in [
+        (2, "mcp", json!(true)),
+        (2, "research_sources", json!(["a".repeat(64)])),
+        (3, "research_sources", json!(["a".repeat(64)])),
+    ] {
+        let mut config = factor_config();
+        config[index][key] = value;
+        assert!(grants(&config.to_string()).is_err());
+    }
+    let proposer = proposer_token();
+    let mut swapped = factor_config();
+    swapped[2]["access"] = json!("factor_proposer");
+    swapped[3]["access"] = json!("factor_owner");
+    let wrong = transport(swapped);
+    assert!(wrong.authorize(&proposer).is_err());
+    assert!(wrong.authorize(OWNER).is_err());
+    let original = transport(factor_config());
+    let owner = original.authorize(OWNER).unwrap();
+    let agent = original.authorize(&proposer).unwrap();
+    let reader = original.authorize(READ).unwrap();
+    let writer = original.authorize(WRITE).unwrap();
+    for denied in [
+        "build_factor",
+        "prepare_research",
+        "admit_backtest",
+        "inspect_factor",
+    ] {
+        assert!(owner.check(denied).is_err() && agent.check(denied).is_err());
+    }
+    for (_, op, _, reply) in factor_examples() {
+        assert!(
+            reader.check(op).is_err() && writer.check(op).is_err(),
+            "{op}"
+        );
+        assert_eq!(agent.check(op).is_ok(), proposer_operation(op), "{op}");
+        assert_eq!(owner.check(op).is_ok(), !proposer_operation(op), "{op}");
+        match op {
+            "grant_factor_proposals" => check::<FactorGrantReceipt>(reply),
+            "revoke_factor_grant" => check::<FactorRevocationReceipt>(reply),
+            "observe_factor_grant" => check::<FactorGrantState>(reply),
+            "read_factor_bases" => check::<FactorEditBases>(reply),
+            "stage_factor_proposal" | "observe_factor_proposal" => check::<ProposalReceipt>(reply),
+            "review_factor_proposal" => check::<FactorProposalReview>(reply),
+            "confirm_factor_proposal" | "observe_factor_confirmation" => {
+                check::<FactorConfirmation>(reply)
+            }
+            "publish_factor" | "observe_factor_publication" => check::<FactorPublication>(reply),
+            _ => panic!("未覆盖的因子操作 {op}"),
+        }
+    }
+}
+
 #[test]
 fn strict_grants_and_exact_protocol_values() {
+    check_factor_roles();
     check_report_responses();
     let filters = json!({"strategy_id":"private.strategy.moving_average","strategy_revision_fingerprint":"e".repeat(64),
         "market":"BINANCE_USDM","state":"CANCEL_REQUESTED","start_ns":"1796083200000000000",
@@ -1197,7 +1402,7 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut host = Endpoint::listen(
         socket,
-        grants(&config().to_string()).unwrap(),
+        grants(&factor_config().to_string()).unwrap(),
         BTreeMap::new(),
     )
     .unwrap();
@@ -1341,6 +1546,11 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
             json!({"limit":32,"cursor":cursor}),
         ),
         (
+            "blends",
+            "list_research_blends",
+            json!({"limit":1,"cursor":null}),
+        ),
+        (
             "strategies",
             "list_strategies",
             json!({"limit":1,"cursor":null}),
@@ -1388,6 +1598,80 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
             .header("content-type", "application/json")
             .body(body.to_string())
     };
+    let runtime = json!({"purpose":"RESEARCH"});
+    let identity = json!({"runtime_generation_fingerprint":"d".repeat(64),
+        "release_manifest_fingerprint":null});
+    reject(send("catalog/runtime", OWNER, &runtime), 403, "DENIED").await;
+    reject(
+        send(
+            "catalog/runtime",
+            READ,
+            &json!({"purpose":"RESEARCH","market":"BINANCE_SPOT"}),
+        ),
+        400,
+        "INVALID",
+    )
+    .await;
+    let (response, ()) = tokio::join!(
+        send("catalog/runtime", READ, &runtime).send(),
+        reply_once(&mut host, "discover_runtime", false, &runtime, &identity)
+    );
+    let response = response.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        parse_record(&response.bytes().await.unwrap(), 1024).unwrap(),
+        identity
+    );
+    let proposer = proposer_token();
+    for (path, op, body, reply) in factor_examples() {
+        let path = format!("factors/{path}");
+        let (token, other, actor) = if proposer_operation(op) {
+            (proposer.as_str(), OWNER, "assistant")
+        } else {
+            (OWNER, proposer.as_str(), "owner")
+        };
+        reject(send(&path, other, &body), 403, "DENIED").await;
+        reject(send(&path, WRITE, &body), 403, "DENIED").await;
+        let mut forged = body.clone();
+        forged["owner"] = json!("owner");
+        reject(send(&path, token, &forged), 400, "INVALID").await;
+        if matches!(op, "stage_factor_proposal" | "grant_factor_proposals") {
+            let mut raw = body.clone();
+            raw["credential"] = json!("not-a-secret");
+            reject(send(&path, token, &raw), 400, "INVALID").await;
+        }
+        if op == "grant_factor_proposals" {
+            for limit in [0, 101] {
+                let mut invalid = body.clone();
+                invalid["proposal_limit"] = json!(limit);
+                reject(send(&path, token, &invalid), 400, "INVALID").await;
+            }
+        }
+        if matches!(op, "confirm_factor_proposal" | "publish_factor") {
+            let mut invalid = body.clone();
+            invalid["proposal_fingerprint"] = json!("A".repeat(64));
+            reject(send(&path, token, &invalid), 400, "INVALID").await;
+        }
+        assert!(host.calls.is_empty());
+        let (response, ()) = tokio::join!(send(&path, token, &body).send(), async {
+            let call = tokio::time::timeout(Duration::from_secs(5), host.calls.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(call.op, op);
+            assert_eq!(call.access.subject.id(), actor);
+            assert_eq!(call.access.key.is_some(), proposer_operation(op));
+            assert_eq!(call.body, body);
+            assert!(call.reply.send(payload(reply.clone(), None)).is_ok());
+        });
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            parse_record(&response.bytes().await.unwrap(), MAX_INPUT).unwrap(),
+            reply
+        );
+    }
     let inspection = inspection_example();
     let research = research_example();
     let strategies = strategy_examples();

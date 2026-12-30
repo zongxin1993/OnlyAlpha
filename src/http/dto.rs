@@ -22,6 +22,196 @@ pub(super) enum Market {
 }
 
 record!(Failure { code: String });
+// 人工授权与提案服务分别认证。公开正文不接受调用者身份或明文凭据。
+record!(FactorGrantRequest {
+    command_id: String,
+    grant_id: String,
+    service_subject: String,
+    credential_sha256: String,
+    #[schema(minimum = 1, maximum = 100)]
+    proposal_limit: u32,
+    expires_at_unix_ms: String,
+});
+record!(FactorRevocation {
+    command_id: String,
+    grant_id: String
+});
+record!(FactorCommand { command_id: String });
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum GrantAction {
+    Grant,
+    Revoke,
+}
+record!(FactorGrantLookup {
+    command_id: String,
+    action: GrantAction
+});
+record!(FactorGrantReceipt {
+    command_id: String,
+    grant_id: String,
+    grant_fingerprint: String
+});
+record!(FactorRevocationReceipt {
+    command_id: String,
+    grant_id: String
+});
+record!(FactorGrantState {
+    command_id: String,
+    grant_id: String,
+    grant_fingerprint: String,
+    revoked: bool
+});
+record!(EditSession { session_id: String });
+record!(FactorEditBases {
+    factor_id:String, expected_proposal_fingerprint:Option<String>,
+    expected_revision_fingerprint:Option<String>,expected_draft_fingerprint:Option<String>,
+    expected_display_fingerprint:Option<String>,
+});
+record!(ProposalOrigin {
+    session_id: String,
+    event_fingerprint: String,
+    result_fingerprint: String,
+    workflow_fingerprint: String,
+    model_revision: String,
+});
+record!(FactorCandidate {
+    asset_name: String,
+    source_text: String,
+    name: String,
+    purpose: String,
+    hypothesis: String,
+});
+record!(StageProposal {
+    command_id:String,origin:ProposalOrigin,candidate:FactorCandidate,
+    expected_proposal_fingerprint:Option<String>,expected_revision_fingerprint:Option<String>,
+    expected_draft_fingerprint:Option<String>,expected_display_fingerprint:Option<String>,
+});
+record!(ProposalReceipt {
+    command_id: String,
+    proposal_fingerprint: String
+});
+record!(FactorProposalReview {
+    command_id:String, proposal_fingerprint:String, service_subject:String,
+    factor_id:String, origin:ProposalOrigin,candidate:FactorCandidate,source_sha256:String,
+    canonical_expression:String,expression_fingerprint:String,allowed_inputs:Vec<String>,
+    draft_fingerprint:String,bases:FactorEditBases,current_bases:FactorEditBases,
+});
+record!(ConfirmProposal {
+    command_id: String,
+    proposal_fingerprint: String
+});
+record!(FactorConfirmation {
+    command_id: String,
+    factor_id: String,
+    proposal_fingerprint: String,
+    draft_fingerprint: String,
+    display_fingerprint: String
+});
+record!(PublishFactor {
+    command_id: String,
+    confirmation_command_id: String,
+    factor_id: String,
+    proposal_fingerprint: String,
+    draft_fingerprint: String,
+    display_fingerprint: String,
+});
+record!(FactorPublicationLookup {
+    command_id: String,
+    confirmation_command_id: String
+});
+record!(FactorPublication {
+    command_id:String,confirmation_command_id:String,factor_id:String,proposal_fingerprint:String,
+    revision_fingerprint:String,parent_revision_fingerprint:Option<String>,source_sha256:String,
+});
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(
+    tag = "purpose",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub(super) enum RuntimeQuery {
+    Research {},
+    Backtest { market: Market, profile: String },
+}
+record!(RuntimeIdentity {runtime_generation_fingerprint:String,release_manifest_fingerprint:Option<String>});
+
+impl Input for RuntimeQuery {
+    fn record(self) -> Result<Value, Fault> {
+        if let Self::Backtest { market, profile } = &self {
+            market.select(Some(profile))?;
+        }
+        Ok(json!(self))
+    }
+}
+impl Input for EditSession {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.session_id)?;
+        Ok(json!(self))
+    }
+}
+impl Input for StageProposal {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.origin.session_id)?;
+        for field in [
+            &self.origin.event_fingerprint,
+            &self.origin.result_fingerprint,
+            &self.origin.workflow_fingerprint,
+            &self.origin.model_revision,
+        ] {
+            validate_pin(field)?;
+        }
+        for field in [
+            &self.expected_proposal_fingerprint,
+            &self.expected_revision_fingerprint,
+            &self.expected_draft_fingerprint,
+            &self.expected_display_fingerprint,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_pin(field)?;
+        }
+        Ok(json!(self))
+    }
+}
+
+macro_rules! author_input {
+    ($name:ident, [$($id:ident),*], [$($pin:ident),*]) => {
+        impl Input for $name {
+            fn record(self) -> Result<Value,Fault> {
+                validate_id(&self.command_id)?;
+                $(validate_id(&self.$id)?;)*
+                $(validate_pin(&self.$pin)?;)*
+                Ok(json!(self))
+            }
+        }
+    }
+}
+author_input!(FactorCommand, [], []);
+impl Input for FactorGrantRequest {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.grant_id)?;
+        validate_pin(&self.credential_sha256)?;
+        if !(1..=100).contains(&self.proposal_limit) {
+            return Err(Fault::INVALID);
+        }
+        Ok(json!(self))
+    }
+}
+author_input!(FactorGrantLookup, [], []);
+author_input!(FactorRevocation, [grant_id], []);
+author_input!(ConfirmProposal, [], [proposal_fingerprint]);
+author_input!(
+    PublishFactor,
+    [confirmation_command_id],
+    [proposal_fingerprint, draft_fingerprint, display_fingerprint]
+);
+author_input!(FactorPublicationLookup, [confirmation_command_id], []);
+
 record!(DirectoryQuery {
     #[schema(minimum = 1, maximum = 32)]
     limit: u32,

@@ -22,6 +22,31 @@ pub(super) struct AuthoringState {
 }
 
 impl AuthoringState {
+    fn edit_bases(
+        &self,
+        id: &str,
+        head: Option<&str>,
+        saved: Option<&ConfirmedFactor>,
+    ) -> Result<Value> {
+        if self.existed != saved.is_some() {
+            return Err(Error::MissingEvidence);
+        }
+        if let Some(saved) = saved
+            && (saved.factor_id != id
+                || head.is_none()
+                || self.draft_fingerprint.as_deref() != Some(&saved.draft_fingerprint)
+                || self.display_fingerprint.as_deref() != Some(&saved.display_fingerprint))
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(json!({
+            "factor_id":id, "expected_proposal_fingerprint":head,
+            "expected_revision_fingerprint":self.current_revision,
+            "expected_draft_fingerprint":self.draft_fingerprint,
+            "expected_display_fingerprint":self.display_fingerprint,
+        }))
+    }
+
     pub(super) fn verify_bases(&self, snapshot: &Value) -> Result<()> {
         if snapshot["preview"]["draft"]["base_revision_fingerprint"] != json!(self.current_revision)
             || snapshot["expected_draft_fingerprint"] != json!(self.draft_fingerprint)
@@ -47,14 +72,45 @@ pub(super) async fn load_authoring(
     id: &str,
     owner: &str,
 ) -> Result<AuthoringState> {
-    let row = tx.query_opt(
-        "SELECT a.schema_version, a.current_revision_fingerprint, d.base_revision_fingerprint, \
+    authoring_state(tx, id, owner, true).await
+}
+
+/// 只在同一只读快照内组合当前编辑基线。历史提案与已发布版本各有自己的身份。
+pub(super) async fn current_bases(tx: &Transaction<'_>, owner: &str, id: &str) -> Result<Value> {
+    let head = super::verified_head(tx, id, owner).await?;
+    let saved = match head.latest_confirmation {
+        Some((proposal, command)) => {
+            let confirmed = super::load_confirmation(tx, owner, &command).await?;
+            if confirmed.proposal_fingerprint != proposal {
+                return Err(Error::Corrupt);
+            }
+            Some(confirmed)
+        }
+        None => None,
+    };
+    authoring_state(tx, id, owner, false).await?.edit_bases(
+        id,
+        head.fingerprint.as_deref(),
+        saved.as_ref(),
+    )
+}
+
+async fn authoring_state(
+    tx: &Transaction<'_>,
+    id: &str,
+    owner: &str,
+    lock: bool,
+) -> Result<AuthoringState> {
+    const QUERY: &str = "SELECT a.schema_version, a.current_revision_fingerprint, d.base_revision_fingerprint, \
                 d.payload::text, d.schema_version, n.payload::text, n.fingerprint, n.schema_version, \
                 (SELECT count(*) FROM public.private_factor_revision v WHERE v.factor_id=a.factor_id) \
          FROM public.private_factor_asset a LEFT JOIN public.private_factor_draft d USING (factor_id) \
-         LEFT JOIN public.private_factor_display n USING (factor_id) WHERE a.factor_id=$1 FOR UPDATE OF a",
-        &[&id],
-    ).await.map_err(db)?;
+         LEFT JOIN public.private_factor_display n USING (factor_id) WHERE a.factor_id=$1";
+    let locked = lock.then(|| format!("{QUERY} FOR UPDATE OF a"));
+    let row = tx
+        .query_opt(locked.as_deref().unwrap_or(QUERY), &[&id])
+        .await
+        .map_err(db)?;
     let Some(row) = row else {
         return Ok(AuthoringState {
             existed: false,
@@ -552,6 +608,58 @@ mod tests {
         assert_eq!(revision(&first, &next), Err(Error::Corrupt));
         second["source_text"] = json!("$open");
         assert_eq!(revision(&second, &next), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn edit_bases_keep_pending_head_and_confirmed_draft_separate() {
+        let (draft, confirmed) = draft(None);
+        let id = &confirmed.factor_id;
+        let mut state = AuthoringState {
+            existed: false,
+            current_revision: None,
+            draft: Value::Null,
+            draft_fingerprint: None,
+            display: Value::Null,
+            display_fingerprint: None,
+        };
+        let empty = json!({"factor_id":id,"expected_proposal_fingerprint":null,
+            "expected_revision_fingerprint":null,"expected_draft_fingerprint":null,
+            "expected_display_fingerprint":null});
+        assert_eq!(state.edit_bases(id, None, None), Ok(empty.clone()));
+        let pending = "c".repeat(64);
+        let mut expected = empty;
+        expected["expected_proposal_fingerprint"] = json!(pending);
+        assert_eq!(
+            state.edit_bases(id, Some(&pending), None),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            state.edit_bases(id, Some(&pending), Some(&confirmed)),
+            Err(Error::MissingEvidence)
+        );
+        state.existed = true;
+        state.draft = draft;
+        state.draft_fingerprint = Some(confirmed.draft_fingerprint.clone());
+        state.display_fingerprint = Some(confirmed.display_fingerprint.clone());
+        state.current_revision = Some("e".repeat(64));
+        expected["expected_revision_fingerprint"] = json!(state.current_revision);
+        expected["expected_draft_fingerprint"] = json!(confirmed.draft_fingerprint);
+        expected["expected_display_fingerprint"] = json!(confirmed.display_fingerprint);
+        let check = |state: &AuthoringState| state.edit_bases(id, Some(&pending), Some(&confirmed));
+        assert_eq!(check(&state), Ok(expected));
+        assert_eq!(
+            state.edit_bases(id, Some(&pending), None),
+            Err(Error::MissingEvidence)
+        );
+        assert_eq!(
+            state.edit_bases(id, None, Some(&confirmed)),
+            Err(Error::Corrupt)
+        );
+        state.display_fingerprint = Some("f".repeat(64));
+        assert_eq!(check(&state), Err(Error::Corrupt));
+        state.display_fingerprint = Some(confirmed.display_fingerprint.clone());
+        state.draft_fingerprint = Some("b".repeat(64));
+        assert_eq!(check(&state), Err(Error::Corrupt));
     }
 
     #[test]

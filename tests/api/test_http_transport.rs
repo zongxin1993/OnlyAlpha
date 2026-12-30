@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 46);
+    assert_eq!(paths.len(), 59);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -96,6 +96,84 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert!(paths.contains_key(path), "{path}");
     }
     for (path, operation, input, output) in [
+        (
+            "/v1/factors/grants",
+            "grant_factor_proposals",
+            "FactorGrantRequest",
+            "FactorGrantReceipt",
+        ),
+        (
+            "/v1/factors/grants/revoke",
+            "revoke_factor_grant",
+            "FactorRevocation",
+            "FactorRevocationReceipt",
+        ),
+        (
+            "/v1/factors/grants/lookup",
+            "observe_factor_grant",
+            "FactorGrantLookup",
+            "FactorGrantState",
+        ),
+        (
+            "/v1/factors/proposals",
+            "stage_factor_proposal",
+            "StageProposal",
+            "ProposalReceipt",
+        ),
+        (
+            "/v1/factors/proposals/lookup",
+            "observe_factor_proposal",
+            "FactorCommand",
+            "ProposalReceipt",
+        ),
+        (
+            "/v1/factors/proposals/bases",
+            "read_factor_bases",
+            "EditSession",
+            "FactorEditBases",
+        ),
+        (
+            "/v1/factors/proposals/review",
+            "review_factor_proposal",
+            "FactorCommand",
+            "FactorProposalReview",
+        ),
+        (
+            "/v1/factors/confirmations",
+            "confirm_factor_proposal",
+            "ConfirmProposal",
+            "FactorConfirmation",
+        ),
+        (
+            "/v1/factors/confirmations/lookup",
+            "observe_factor_confirmation",
+            "FactorCommand",
+            "FactorConfirmation",
+        ),
+        (
+            "/v1/factors/publications",
+            "publish_factor",
+            "PublishFactor",
+            "FactorPublication",
+        ),
+        (
+            "/v1/factors/publications/lookup",
+            "observe_factor_publication",
+            "FactorPublicationLookup",
+            "FactorPublication",
+        ),
+        (
+            "/v1/catalog/runtime",
+            "discover_runtime",
+            "RuntimeQuery",
+            "RuntimeIdentity",
+        ),
+        (
+            "/v1/catalog/blends",
+            "list_research_blends",
+            "DirectoryQuery",
+            "ResearchBlendHistory",
+        ),
         (
             "/v1/catalog/market-data",
             "list_market_data",

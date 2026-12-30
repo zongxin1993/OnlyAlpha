@@ -17,6 +17,8 @@ use super::{
     BacktestPreparationObservation, CommandId, ResearchRequest, RunCommandKind,
 };
 
+pub(crate) mod authoring;
+
 pub struct OperatorRequest {
     pub id: String,
     pub op: String,
@@ -189,6 +191,23 @@ impl AdmissionOperator {
                 .map_err(|error| admission_error(error.into()))?;
         }
         match operation {
+            "discover_runtime" => {
+                if !self.subject.requires_source_check() {
+                    return Err(admission_error(AdmissionError::Denied));
+                }
+                diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                    .map_err(|error| admission_error(error.into()))?;
+                let profile = match body["purpose"].as_str() {
+                    Some("RESEARCH") => None,
+                    Some("BACKTEST") => {
+                        Some(super::backtest::text(&body["profile"]).map_err(admission_error)?)
+                    }
+                    _ => return Err(admission_error(AdmissionError::Invalid)),
+                };
+                crate::runtime_generation::discover(&self.settings, profile)
+                    .await
+                    .map_err(|error| admission_error(error.into()))
+            }
             "list_market_data" | "list_factors" | "list_strategies" => {
                 super::directory::list(&self.settings, &self.subject, operation, body)
                     .await

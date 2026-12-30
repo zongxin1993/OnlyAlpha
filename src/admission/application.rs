@@ -26,7 +26,8 @@ pub(crate) enum Operation {
 impl Operation {
     pub(crate) fn parse(op: &str, writable: bool) -> Result<Self, AdmissionError> {
         match op {
-            "list_market_data"
+            "discover_runtime"
+            | "list_market_data"
             | "inspect_factor"
             | "inspect_strategy"
             | "list_factors"
@@ -47,6 +48,7 @@ impl Operation {
             | "observe_research_blend"
             | "inspect_research_blend"
             | "research_blend_history"
+            | "list_research_blends"
             | "compare_strategy_blend"
             | "compare_research"
             | "research_history"
@@ -150,6 +152,19 @@ impl Application {
         self.operator.close().await
     }
 
+    pub(crate) async fn author(
+        &self,
+        actor: super::authoring::Actor<'_>,
+        op: &str,
+        body: &Value,
+    ) -> ResultBody {
+        self.operator
+            .author(actor, op, body)
+            .await
+            .map(|value| (value, None))
+            .map_err(admission_error)
+    }
+
     pub(crate) async fn execute(&self, op: &str, body: &Value, writable: bool) -> ResultBody {
         let operation = Operation::parse(op, writable).map_err(admission_error)?;
         if matches!(
@@ -170,6 +185,7 @@ impl Application {
                         | "observe_research_blend"
                         | "inspect_research_blend"
                         | "research_blend_history"
+                        | "list_research_blends"
                 ) =>
             {
                 self.operator

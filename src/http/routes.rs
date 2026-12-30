@@ -119,6 +119,7 @@ async fn query(
     kind: &str,
     op: &'static str,
 ) -> Reply {
+    grant.check(op)?;
     let _permit = transport.read_slot()?;
     raw(req, 0).await?;
     drop(_permit);
@@ -230,6 +231,97 @@ macro_rules! get {
     }
 }
 
+post!(
+    grant_factor_proposals,
+    "/v1/factors/grants",
+    FactorGrantRequest,
+    FactorGrantReceipt,
+    "grant_factor_proposals"
+);
+post!(
+    revoke_factor_grant,
+    "/v1/factors/grants/revoke",
+    FactorRevocation,
+    FactorRevocationReceipt,
+    "revoke_factor_grant"
+);
+post!(
+    observe_factor_grant,
+    "/v1/factors/grants/lookup",
+    FactorGrantLookup,
+    FactorGrantState,
+    "observe_factor_grant"
+);
+post!(
+    stage_factor_proposal,
+    "/v1/factors/proposals",
+    StageProposal,
+    ProposalReceipt,
+    "stage_factor_proposal"
+);
+post!(
+    observe_factor_proposal,
+    "/v1/factors/proposals/lookup",
+    FactorCommand,
+    ProposalReceipt,
+    "observe_factor_proposal"
+);
+post!(
+    read_factor_bases,
+    "/v1/factors/proposals/bases",
+    EditSession,
+    FactorEditBases,
+    "read_factor_bases"
+);
+post!(
+    review_factor_proposal,
+    "/v1/factors/proposals/review",
+    FactorCommand,
+    FactorProposalReview,
+    "review_factor_proposal"
+);
+post!(
+    confirm_factor_proposal,
+    "/v1/factors/confirmations",
+    ConfirmProposal,
+    FactorConfirmation,
+    "confirm_factor_proposal"
+);
+post!(
+    observe_factor_confirmation,
+    "/v1/factors/confirmations/lookup",
+    FactorCommand,
+    FactorConfirmation,
+    "observe_factor_confirmation"
+);
+post!(
+    publish_factor,
+    "/v1/factors/publications",
+    PublishFactor,
+    FactorPublication,
+    "publish_factor"
+);
+post!(
+    observe_factor_publication,
+    "/v1/factors/publications/lookup",
+    FactorPublicationLookup,
+    FactorPublication,
+    "observe_factor_publication"
+);
+post!(
+    discover_runtime,
+    "/v1/catalog/runtime",
+    RuntimeQuery,
+    RuntimeIdentity,
+    "discover_runtime"
+);
+post!(
+    list_research_blends,
+    "/v1/catalog/blends",
+    DirectoryQuery,
+    ResearchBlendHistory,
+    "list_research_blends"
+);
 post!(
     list_market_data,
     "/v1/catalog/market-data",
@@ -565,6 +657,19 @@ post!(
 
 pub(super) fn router() -> (Router<Transport>, OpenApi) {
     let (router, mut spec) = OpenApiRouter::new()
+        .routes(routes!(grant_factor_proposals))
+        .routes(routes!(revoke_factor_grant))
+        .routes(routes!(observe_factor_grant))
+        .routes(routes!(stage_factor_proposal))
+        .routes(routes!(observe_factor_proposal))
+        .routes(routes!(read_factor_bases))
+        .routes(routes!(review_factor_proposal))
+        .routes(routes!(confirm_factor_proposal))
+        .routes(routes!(observe_factor_confirmation))
+        .routes(routes!(publish_factor))
+        .routes(routes!(observe_factor_publication))
+        .routes(routes!(discover_runtime))
+        .routes(routes!(list_research_blends))
         .routes(routes!(list_market_data))
         .routes(routes!(inspect_factor))
         .routes(routes!(list_factors))

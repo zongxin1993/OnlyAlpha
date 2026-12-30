@@ -22,10 +22,11 @@ pub(crate) fn page_arguments(limit: u32, cursor: Option<&str>) -> Result<&str> {
     Ok(after)
 }
 
-// 查询第一列是不可变修订指纹，按 C 排序。只保留目标页和一条预读记录，
+// 按 C 排序，默认用不可变修订指纹排序，组合目录用组合 ID 排序。
+// 只保留目标页和一条预读记录，
 // 其余可见键在同一只读 SQL 快照内逐批纳入集合摘要，避免跨页漏读新增或撤权的版本。
 #[derive(Default)]
-struct VisibleKeys {
+pub(super) struct VisibleKeys {
     digest: Sha256,
     previous: String,
     found: bool,
@@ -33,17 +34,23 @@ struct VisibleKeys {
 
 impl VisibleKeys {
     fn push(&mut self, key: &str, after: &str) -> Result<bool> {
-        if !onlyalpha_wasm_host::is_valid_sha256_hex(key) || key <= self.previous.as_str() {
+        self.push_ordered(key, key, after)
+    }
+
+    // 游标按原修订定位。按业务 ID 排序时，不能按指纹大小判断是否越过上一页。
+    pub(super) fn push_ordered(&mut self, order: &str, key: &str, after: &str) -> Result<bool> {
+        if !onlyalpha_wasm_host::is_valid_sha256_hex(key) || order <= self.previous.as_str() {
             return Err(Error::Corrupt);
         }
         self.previous.clear();
-        self.previous.push_str(key);
+        self.previous.push_str(order);
         self.digest.update(key.as_bytes());
+        let include = after.is_empty() || self.found;
         self.found |= key == after;
-        Ok(key > after)
+        Ok(include)
     }
 
-    fn finish(self, after: &str) -> Result<String> {
+    pub(super) fn finish(self, after: &str) -> Result<String> {
         if !after.is_empty() && !self.found {
             return Err(Error::Conflict);
         }

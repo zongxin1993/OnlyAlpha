@@ -25,7 +25,7 @@ mod status;
 pub(crate) use status::history::assert_research_history;
 pub(crate) use status::{
     history::{history, research_history, validate_history_query, validate_research_history_query},
-    snapshot,
+    research_publication_visible, snapshot,
 };
 mod sql;
 use attempt::tables;

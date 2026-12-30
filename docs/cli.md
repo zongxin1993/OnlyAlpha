@@ -26,7 +26,8 @@
 
 - `ONLYALPHA_HTTP_LISTEN` 是规范回环 IP 和端口，默认 `127.0.0.1:0`。宿主直接绑定一次，从 `serve_ready.http_address` 取得实际地址。不得向其他网络转发该明文服务。
 - `ONLYALPHA_HTTP_GRANTS` 是 1 至 32 项、不超过 64 KiB 的 JSON 数组。每项包含 `subject`、`access` 和唯一的 `token_sha256`。使用独立高熵随机令牌，建议 32 个随机字节的无填充 Base64URL，服务端只配置原令牌文本的 SHA-256 小写十六进制摘要。禁止提交令牌或运行配置。
-- `observe` 允许只读查证，`operate` 额外允许正式写操作。每项可给出 `research_sources` 数组，逐个列出允许的研究行情修订指纹，缺省为空。同一主体的多份凭据分别核对。取消研究 Run 时也按原受理记录核对该凭据的行情修订范围。原业务仍须核对资源归属、策略和各市场全部适用来源角色的授权。轮换和撤销部署凭据需替换配置并重启宿主。
+- `observe` 允许只读查证，`operate` 额外允许研究、组合与回测的获准写操作。两类凭据均不能管理私有因子。每项可给出 `research_sources` 数组，逐个列出允许的研究行情修订指纹，缺省为空。同一主体的多份凭据分别核对。取消研究 Run 时也按原受理记录核对该凭据的行情修订范围。原业务仍须核对资源归属、策略和各市场全部适用来源角色的授权。轮换和撤销部署凭据需替换配置并重启宿主。
+- 私有因子使用两种独立凭据，均不得配置非空 `research_sources`。`factor_owner` 只用于本人 HTTP 授权、撤销、复核、确认、发布与原命令查询，禁止启用 MCP。`factor_proposer` 的 `subject` 填被授权的服务名，`token_sha256` 填整枚专用令牌的摘要。原令牌格式、步骤及只读查回见[私有因子操作](architecture/product-transport-contracts.md#私有因子操作)。
 
 `OnlyAlpha openapi` 不需数据库或凭据，向标准输出导出 [HTTP v1 契约](../contracts/http/openapi.json)。按 [ADR 0103](adr/0103-public-api-contract-governance.md) 在文件外计算指纹。
 
@@ -39,8 +40,12 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 | `/v1/catalog/market-data` | `list_market_data` | 按用途选择已授权的封存行情。研究返回修订与原范围，回测返回市场和单段来源 |
 | `/v1/catalog/factors` | `list_factors` | 本人发布的因子 ID、资产名、修订指纹、源码摘要和原确认、发布命令 ID |
 | `/v1/catalog/strategies` | `list_strategies` | 本人发布的策略 ID、修订指纹、入口名和按别名绑定的因子版本 |
+| `/v1/catalog/blends` | `list_research_blends` | 本人每个可见组合的最新版本、权重、成员研究与配置指纹 |
+| `/v1/catalog/runtime` | `discover_runtime` | 当前激活代际及指定回测模型对应的已签发清单指纹 |
 
-查询研究行情时发送 `{"purpose":"RESEARCH","limit":16,"cursor":null}`，查询回测行情时将用途改为 `BACKTEST`。因子和策略只传 `{"limit":16,"cursor":null}`。每页 1 至 32 项，按修订指纹升序返回。保留其他参数，把返回的 `next_cursor` 原样填入下一次请求的 `cursor`，直到返回 null。翻页遇到 `CONFLICT` 时丢弃前页并从头查询。
+运行环境查询不分页。研究发送 `{"purpose":"RESEARCH"}`，回测例如 `{"purpose":"BACKTEST","market":"BINANCE_USDM","profile":"BTC_USDM_MINUTE_BACKTEST_V1"}`。保留返回的代际指纹，回测同时保留清单指纹。发现操作不签发清单，不激活环境，也不提交作业。
+
+查询研究行情时发送 `{"purpose":"RESEARCH","limit":16,"cursor":null}`，查询回测行情时将用途改为 `BACKTEST`。因子、策略和组合只传 `{"limit":16,"cursor":null}`。每页 1 至 32 项，组合按组合 ID 升序，其余按修订指纹升序返回。保留其他参数，把返回的 `next_cursor` 原样填入下一次请求的 `cursor`，直到返回 null。翻页遇到 `CONFLICT` 时丢弃前页并从头查询。
 
 研究请求将每段的 `source_revision_fingerprint` 和 `source_scope` 组成一个对象，按开盘时间升序放入 `sources` 数组。单段也传数组。回测请求可复用 `market` 和 `source`，需另选执行模型。按[行情选择规则](market_data_source.md)核对相邻边界。可见版本和当前执行条件分别校验，详见[目录授权](architecture/product-transport-contracts.md#目录授权)。
 
@@ -97,7 +102,7 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 
 ## 本机 MCP
 
-在 `OnlyAlpha serve --http` 的授权数组中，仅为允许使用 MCP 的项增加 `"mcp": true`。缺省关闭。所有项均关闭时不挂载 `/mcp`。凭据继续拥有原有 HTTP 权限，MCP 的工具清单仅限[授权目录](#查询授权目录)和下表。建议为 Agent 独立签发最小权限凭据，切勿把操作令牌交给只读客户端。
+在 `OnlyAlpha serve --http` 的授权数组中，仅为允许使用 MCP 的项增加 `"mcp": true`。缺省关闭。所有项均关闭时不挂载 `/mcp`。凭据继续拥有原有 HTTP 权限，普通凭据的 MCP 工具清单仅限[授权目录](#查询授权目录)和下表。单独启用 MCP 的 `factor_proposer` 凭据仅提供 `read_factor_bases`、`stage_factor_proposal` 和 `observe_factor_proposal`。建议为 Agent 独立签发最小权限凭据，切勿把操作令牌交给只读客户端。
 
 使用就绪事件中的实际回环地址，按 [Streamable HTTP 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 连接。Codex 可在本机配置中指定以下内容，示例端口须替换。通过进程环境设置令牌，勿写入配置文件。
 

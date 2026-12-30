@@ -8,7 +8,8 @@ use super::{
 use crate::{
     memory::MemoryManager,
     storage::{
-        AuthoritySession, AuthorityTransaction, canonical, insert_command, insert_receipt, stamp,
+        AuthoritySession, AuthorityTransaction, canonical, insert_command, insert_receipt,
+        publication, stamp,
     },
 };
 use onlyalpha_json::{Value, json, parse_compact_record};
@@ -42,11 +43,11 @@ enum Query<'a> {
     Save(CommandId, &'a str, Option<&'a str>),
     Observe(CommandId),
     Inspect(&'a str, &'a str),
-    History(Page<'a>),
+    History(&'a str, Page<'a>),
+    Directory(Page<'a>),
 }
 
 struct Page<'a> {
-    id: &'a str,
     limit: usize,
     cursor: Option<&'a str>,
     anchor: &'a str,
@@ -89,8 +90,13 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                 pin(&body["revision_fingerprint"])?,
             ))
         }
-        "research_blend_history" => {
-            exact_fields(body, &["blend_id", "limit", "cursor"])?;
+        "research_blend_history" | "list_research_blends" => {
+            let history = op == "research_blend_history";
+            if history {
+                exact_fields(body, &["blend_id", "limit", "cursor"])?;
+            } else {
+                exact_fields(body, &["limit", "cursor"])?;
+            }
             let limit = body["limit"]
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
@@ -100,12 +106,16 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                 field => Some(text(field)?),
             };
             let anchor = directory::page_arguments(limit, cursor)?;
-            Ok(Query::History(Page {
-                id: blend_id(&body["blend_id"])?,
+            let page = Page {
                 limit: limit as usize,
                 cursor,
                 anchor,
-            }))
+            };
+            if history {
+                Ok(Query::History(blend_id(&body["blend_id"])?, page))
+            } else {
+                Ok(Query::Directory(page))
+            }
         }
         _ => Err(Error::Invalid),
     }
@@ -367,6 +377,7 @@ impl Page<'_> {
         &self,
         namespace: &str,
         subject: &AuthenticatedSubject,
+        id: &str,
         versions: &'a [String],
     ) -> Result<(&'a [String], Option<String>)> {
         let token = |key: &str| -> Result<String> {
@@ -375,7 +386,7 @@ impl Page<'_> {
                 namespace,
                 subject.id(),
                 subject.research_sources(),
-                self.id,
+                id,
                 self.limit,
                 versions.first(),
                 key
@@ -400,6 +411,123 @@ impl Page<'_> {
             return Ok((tail, None));
         }
         Ok((&tail[..self.limit], Some(token(&tail[self.limit - 1])?)))
+    }
+}
+
+#[derive(Default)]
+struct Latest {
+    visible: directory::VisibleKeys,
+    items: Vec<Value>,
+    more: bool,
+}
+
+impl Latest {
+    fn push(&mut self, page: &Page<'_>, item: Value, allowed: bool) -> Result<()> {
+        if !allowed {
+            return Ok(());
+        }
+        let id = blend_id(&item["blend_id"]).map_err(|_| Error::Corrupt)?;
+        let key = pin(&item["revision_fingerprint"]).map_err(|_| Error::Corrupt)?;
+        if self.visible.push_ordered(id, key, page.anchor)? {
+            if self.items.len() < page.limit {
+                self.items.push(item);
+            } else {
+                self.more = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        page: &Page<'_>,
+        namespace: &str,
+        subject: &AuthenticatedSubject,
+    ) -> Result<Value> {
+        let version = self.visible.finish(page.anchor)?;
+        let token = |key: &str| -> Result<String> {
+            let digest = canonical(&json!([
+                "ONLYALPHA_RESEARCH_BLEND_DIRECTORY_ID_ASC_V1",
+                namespace,
+                subject.id(),
+                subject.research_sources(),
+                page.limit,
+                version,
+                key
+            ]))?
+            .1;
+            Ok(format!("{key}.{digest}"))
+        };
+        if let Some(raw) = page.cursor
+            && token(page.anchor)? != raw
+        {
+            return Err(Error::Conflict);
+        }
+        let next = if self.more {
+            let last = self.items.last().ok_or(Error::Corrupt)?;
+            Some(token(pin(&last["revision_fingerprint"])?)?)
+        } else {
+            None
+        };
+        Ok(json!({"items":self.items,"next_cursor":next}))
+    }
+}
+
+async fn list_latest(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    page: &Page<'_>,
+) -> Result<Value> {
+    // 0105 保证同一主体的每个组合只有一个根、每版至多一个后继，且父版存在。
+    // 先找没有后继的修订再核对权限，撤权后不能用仍可见的旧版冒充最新版本。
+    let tx = authority.sql();
+    let portal = tx
+        .bind(
+            r#"SELECT v.blend_id, v.revision_fingerprint
+           FROM public.research_blend_revision v
+           WHERE v.owner=$1 AND NOT EXISTS (
+               SELECT FROM public.research_blend_revision child
+               WHERE child.owner=v.owner AND child.blend_id=v.blend_id
+                 AND child.parent_revision_fingerprint=v.revision_fingerprint)
+           ORDER BY v.blend_id COLLATE "C""#,
+            &[&subject.id()],
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let mut latest = Latest::default();
+    loop {
+        let batch = tx
+            .query_portal(&portal, 128)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        for row in &batch {
+            let saved = original(tx, subject, row.get(0), row.get(1)).await?;
+            let mut allowed = true;
+            for entry in saved["components"].as_array().ok_or(Error::Corrupt)? {
+                let info = &entry["publication"];
+                let run = CommandId::parse(text(&info["run_id"])?)?;
+                let fingerprint = pin(&info["publication_fingerprint"])?;
+                // 每份引用都须有同属证据。权限不足时仍核对其余成员，不掩盖缺证。
+                allowed &= publication::research_publication_visible(
+                    authority,
+                    subject,
+                    &run,
+                    fingerprint,
+                )
+                .await
+                .map_err(|error| match error {
+                    publication::Error::Storage(error) => error.into(),
+                    publication::Error::MissingEvidence => Error::MissingEvidence,
+                    publication::Error::Denied => Error::Denied,
+                    publication::Error::BudgetExceeded => Error::InputBudgetExceeded,
+                    _ => Error::Corrupt,
+                })?;
+            }
+            latest.push(page, saved, allowed)?;
+        }
+        if batch.len() < 128 {
+            return latest.finish(page, authority.semantic_store(), subject);
+        }
     }
 }
 
@@ -457,13 +585,14 @@ async fn read(
         Query::Save(..) => Err(Error::Invalid),
         Query::Observe(command) => observed(tx, subject, command).await?.ok_or(Error::Denied),
         Query::Inspect(id, hash) => original(tx, subject, id, hash).await,
-        Query::History(page) => {
-            let versions = history(tx, subject, page.id).await?;
+        Query::Directory(page) => list_latest(authority, subject, page).await,
+        Query::History(id, page) => {
+            let versions = history(tx, subject, id).await?;
             let (keys, next_cursor) =
-                page.select(authority.semantic_store(), subject, &versions)?;
+                page.select(authority.semantic_store(), subject, id, &versions)?;
             let mut items = Vec::with_capacity(keys.len());
             for key in keys {
-                items.push(original(tx, subject, page.id, key).await?);
+                items.push(original(tx, subject, id, key).await?);
             }
             Ok(json!({"items":items,"next_cursor":next_cursor}))
         }
@@ -528,7 +657,7 @@ pub(super) async fn execute(
         .await
         .map_err(admission_error)?;
     // 退出控制快照后逐份独立冷读。缺证或撤权时整页拒绝，不发部分结果。
-    if let Query::History(_) = query {
+    if matches!(query, Query::History(..) | Query::Directory(_)) {
         for item in value["items"]
             .as_array()
             .ok_or_else(|| admission_error(Error::Corrupt))?
@@ -645,30 +774,139 @@ mod tests {
             .with_research_sources([first.clone()].into());
         let id = "private.blend.signal_1";
         let page = Page {
-            id,
             limit: 2,
             cursor: None,
             anchor: "",
         };
-        let (values, token) = page.select("space", &owner, &keys).unwrap();
+        let (values, token) = page.select("space", &owner, id, &keys).unwrap();
         assert_eq!(values, &keys[..2]);
         let query = json!({"blend_id":id,"limit":2,"cursor":token.unwrap()});
-        let Query::History(next) = parse("research_blend_history", &query).unwrap() else {
+        let Query::History(id, next) = parse("research_blend_history", &query).unwrap() else {
             panic!()
         };
         assert_eq!(
-            next.select("space", &owner, &keys).unwrap(),
+            next.select("space", &owner, id, &keys).unwrap(),
             (&keys[2..], None)
         );
         let revoked = owner.clone().with_research_sources(Default::default());
-        assert_eq!(next.select("space", &revoked, &keys), Err(Error::Conflict));
         assert_eq!(
-            next.select("space", &owner, &keys[1..]),
+            next.select("space", &revoked, id, &keys),
             Err(Error::Conflict)
         );
-        assert_eq!(next.select("other", &owner, &keys), Err(Error::Conflict));
+        assert_eq!(
+            next.select("space", &owner, id, &keys[1..]),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            next.select("other", &owner, id, &keys),
+            Err(Error::Conflict)
+        );
         let resized = Page { limit: 1, ..next };
-        assert_eq!(resized.select("space", &owner, &keys), Err(Error::Conflict));
+        assert_eq!(
+            resized.select("space", &owner, id, &keys),
+            Err(Error::Conflict)
+        );
+    }
+
+    #[test]
+    fn blend_directory_pages_follow_ids_and_bind_all_visible_heads() {
+        let user = |name: &str| {
+            AuthenticatedSubject::from_authenticated_identity(name)
+                .unwrap()
+                .with_research_sources(["a".repeat(64)].into())
+        };
+        let actor = user("reader");
+        // ID 和修订指纹顺序相反，隐藏项不能占用页长或泄露在游标中。
+        let item = |name: &str, key: &str| {
+            json!({
+                "blend_id":format!("private.blend.{name}"), "revision_fingerprint":key.repeat(64)
+            })
+        };
+        let a = item("a", "f");
+        let b = item("b", "e");
+        let c = item("c", "1");
+        let scan = |page: &Page<'_>, hidden: &Value, last: &Value| {
+            let mut result = Latest::default();
+            result.push(page, a.clone(), true).unwrap();
+            result.push(page, hidden.clone(), false).unwrap();
+            result.push(page, last.clone(), true).unwrap();
+            result
+        };
+        let first = Page {
+            limit: 1,
+            cursor: None,
+            anchor: "",
+        };
+        let reply = scan(&first, &b, &c)
+            .finish(&first, "space", &actor)
+            .unwrap();
+        assert_eq!(reply["items"], json!([a]));
+        let body = json!({"limit":1, "cursor":reply["next_cursor"]});
+        let Query::Directory(page) = parse("list_research_blends", &body).unwrap() else {
+            panic!()
+        };
+        assert_eq!(page.anchor, "f".repeat(64));
+        let tail = scan(&page, &item("b", "2"), &c)
+            .finish(&page, "space", &actor)
+            .unwrap();
+        assert_eq!(tail, json!({"items":[c],"next_cursor":null}));
+        let denied = actor.clone().with_research_sources(Default::default());
+        for (ns, reader) in [
+            ("other", &actor),
+            ("space", &user("other")),
+            ("space", &denied),
+        ] {
+            assert_eq!(
+                scan(&page, &b, &c).finish(&page, ns, reader),
+                Err(Error::Conflict)
+            );
+        }
+        assert_eq!(
+            scan(&page, &b, &item("c", "2")).finish(&page, "space", &actor),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            Latest::default().finish(&page, "space", &actor),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            Latest::default().finish(&first, "space", &actor).unwrap(),
+            json!({"items":[],"next_cursor":null})
+        );
+        assert_eq!(
+            page.select("space", &actor, "private.blend.a", &["f".repeat(64)]),
+            Err(Error::Conflict)
+        );
+        let resized = Page { limit: 2, ..page };
+        assert_eq!(
+            scan(&resized, &b, &c).finish(&resized, "space", &actor),
+            Err(Error::Conflict)
+        );
+        let mut duplicate = Latest::default();
+        duplicate.push(&first, a.clone(), true).unwrap();
+        assert_eq!(
+            duplicate.push(&first, item("a", "3"), true),
+            Err(Error::Corrupt)
+        );
+    }
+
+    #[test]
+    fn blend_directory_requires_only_explicit_page_fields() {
+        let op = "list_research_blends";
+        for limit in [0, 1, 32, 33] {
+            let body = json!({"limit":limit,"cursor":null});
+            assert_eq!(validate(op, &body).is_ok(), (1..=32).contains(&limit));
+            assert!(validate("research_blend_history", &body).is_err());
+        }
+        for body in [
+            json!({"limit":1}),
+            json!({"cursor":null}),
+            json!({"limit":1,"cursor":"bad"}),
+            json!({"limit":1,"cursor":null,"owner":"other"}),
+            json!({"limit":1,"cursor":null,"blend_id":"private.blend.a"}),
+        ] {
+            assert!(validate(op, &body).is_err());
+        }
     }
 
     #[test]

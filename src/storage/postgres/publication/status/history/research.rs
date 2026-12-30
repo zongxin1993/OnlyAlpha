@@ -1,10 +1,6 @@
 //! 同一只读快照内，控制角色重开研究命令和来源，Reader 核对原冻结绑定与当前尝试。
 use super::*;
-use crate::{
-    admission::{ResearchRequest, frozen_binding},
-    research_dataset::DatasetWindow,
-    storage::admission_receipt,
-};
+use crate::{admission::ResearchRequest, research_dataset::DatasetWindow};
 use onlyalpha_domain::identifiers::OnlyInstrumentId;
 
 const RESEARCH: RunCommandKind = RunCommandKind::Research;
@@ -106,27 +102,7 @@ async fn collect(
             if research_run_id(&command) != run.as_str() {
                 return Err(Error::Integrity);
             }
-            let row = read_preparation_record(tx, subject, ns, &command, RESEARCH)
-                .await
-                .map_err(|error| match error {
-                    AdmissionError::Denied => Error::MissingEvidence,
-                    other => access_error(other),
-                })?;
-            if row.state != "READY" || row.phase != "INPUT_READY" || row.revision != 2 {
-                return Err(Error::Integrity);
-            }
-            let receipt = admission_receipt(
-                control,
-                subject,
-                &command,
-                RESEARCH,
-                &row.accepted,
-                &row.outputs,
-                None,
-            )
-            .await
-            .map_err(access_error)?
-            .ok_or(Error::MissingEvidence)?;
+            let (row, receipt) = research_receipt(control, subject, &command).await?;
             count += 1;
             let input = &row.accepted["input"];
             // 原回执和同属绑定已核验。仅保留输入、没有统计计划的旧回执仍走原命令查证。
@@ -139,11 +115,7 @@ async fn collect(
             if !subject.allows_research_sources(&input["sources"]) {
                 continue;
             }
-            let binding =
-                frozen_binding(subject, ns, run.as_str(), &row.outputs).map_err(access_error)?;
-            if receipt["binding_fingerprint"] != canonical(&binding).map_err(access_error)?.1 {
-                return Err(Error::Integrity);
-            }
+            let binding = research_binding(subject, ns, &run, &row, &receipt)?;
             let status = control
                 .job_read(async |reader| load(reader, ns, subject, RESEARCH, &run).await)
                 .await?;

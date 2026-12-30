@@ -81,6 +81,30 @@ async fn original_source(
     kind: RunCommandKind,
     run: &CommandId,
 ) -> Result<Option<Value>> {
+    let (_, row) = source_row(tx, namespace, subject, kind, run).await?;
+    match kind {
+        RunCommandKind::Research => {
+            if !subject.allows_stored_research_sources(row.try_get(1)?) {
+                return Err(Error::Denied);
+            }
+            Ok(None)
+        }
+        RunCommandKind::Backtest => {
+            let source = row.try_get::<_, Option<&str>>(1)?.ok_or(Error::Integrity)?;
+            parse_record(source.as_bytes(), 8 << 20)
+                .map(Some)
+                .map_err(|_| Error::Integrity)
+        }
+    }
+}
+
+async fn source_row(
+    tx: &Transaction<'_>,
+    namespace: &str,
+    subject: &AuthenticatedSubject,
+    kind: RunCommandKind,
+    run: &CommandId,
+) -> Result<(CommandId, tokio_postgres::Row)> {
     let sql = match kind {
         RunCommandKind::Research =>
             "WITH auth AS MATERIALIZED (
@@ -122,21 +146,119 @@ async fn original_source(
         .await?
         .ok_or(Error::MissingEvidence)?;
     let command = CommandId::parse(row.try_get(0)?).map_err(|_| Error::Integrity)?;
-    match kind {
-        RunCommandKind::Research if research_run_id(&command) == run.as_str() => {
-            if !subject.allows_stored_research_sources(row.try_get(1)?) {
-                return Err(Error::Denied);
-            }
-            Ok(None)
-        }
-        RunCommandKind::Backtest if backtest_run_id(&command) == run.as_str() => {
-            let source = row.try_get::<_, Option<&str>>(1)?.ok_or(Error::Integrity)?;
-            parse_record(source.as_bytes(), 8 << 20)
-                .map(Some)
-                .map_err(|_| Error::Integrity)
-        }
-        _ => Err(Error::Integrity),
+    let derived = match kind {
+        RunCommandKind::Research => research_run_id(&command),
+        RunCommandKind::Backtest => backtest_run_id(&command),
+    };
+    if derived != run.as_str() {
+        return Err(Error::Integrity);
     }
+    Ok((command, row))
+}
+
+// 研究历史和组合目录都从原准备与原创建回执重开授权。admission_receipt 同时核对
+// 原命令、授权正文、准备输入和独立 Reader 读取的冻结绑定，不能只信授权中的来源。
+async fn research_receipt(
+    control: &crate::storage::AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    command: &CommandId,
+) -> Result<(crate::storage::OriginalPreparation, Value)> {
+    let kind = RunCommandKind::Research;
+    let row = crate::storage::read_preparation_record(
+        control.sql(),
+        subject,
+        control.semantic_store(),
+        command,
+        kind,
+    )
+    .await
+    .map_err(|error| match error {
+        AdmissionError::Denied => Error::MissingEvidence,
+        other => access_error(other),
+    })?;
+    if row.state != "READY" || row.phase != "INPUT_READY" || row.revision != 2 {
+        return Err(Error::Integrity);
+    }
+    let receipt = crate::storage::admission_receipt(
+        control,
+        subject,
+        command,
+        kind,
+        &row.accepted,
+        &row.outputs,
+        None,
+    )
+    .await
+    .map_err(access_error)?
+    .ok_or(Error::MissingEvidence)?;
+    Ok((row, receipt))
+}
+
+fn research_binding(
+    subject: &AuthenticatedSubject,
+    ns: &str,
+    run: &CommandId,
+    row: &crate::storage::OriginalPreparation,
+    receipt: &Value,
+) -> Result<Value> {
+    let binding = crate::admission::frozen_binding(subject, ns, run.as_str(), &row.outputs)
+        .map_err(access_error)?;
+    if receipt["binding_fingerprint"] != canonical(&binding).map_err(access_error)?.1 {
+        return Err(Error::Integrity);
+    }
+    Ok(binding)
+}
+
+// 目录可以隐藏来源权限不足的组合。缺失、损坏或与原发布不符的证据不能被当成撤权。
+fn research_visible(
+    subject: &AuthenticatedSubject,
+    status: &RunSnapshot,
+    fingerprint: &str,
+    raw: Option<&str>,
+    prepared_sources: &Value,
+) -> Result<bool> {
+    if !subject.requires_source_check() {
+        return Err(Error::Denied);
+    }
+    if status.state != "COMPLETED" || status.publication_fingerprint.is_none() {
+        return Err(Error::MissingEvidence);
+    }
+    if status.publication_fingerprint.as_deref() != Some(fingerprint) {
+        return Err(Error::Mismatch);
+    }
+    let sources = parse_record(raw.ok_or(Error::MissingEvidence)?.as_bytes(), 8 << 20)
+        .map_err(|_| Error::Integrity)?;
+    if sources != *prepared_sources {
+        return Err(Error::Integrity);
+    }
+    Ok(subject.allows_research_sources(prepared_sources))
+}
+
+/// 在目录的控制快照内核对一份固定研究发布。正文仍需在退出快照后独立复核。
+pub(crate) async fn research_publication_visible(
+    control: &crate::storage::AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+) -> Result<bool> {
+    let ns = control.semantic_store();
+    let kind = RunCommandKind::Research;
+    let status = control
+        .job_read(async |tx| load(tx, ns, subject, kind, run).await)
+        .await?;
+    let (command, source) = source_row(control.sql(), ns, subject, kind, run).await?;
+    let (row, receipt) = research_receipt(control, subject, &command).await?;
+    let request = crate::admission::ResearchRequest::from_accepted(&row.id, &row.accepted)
+        .map_err(access_error)?;
+    request.check_stage(subject, &row).map_err(access_error)?;
+    research_binding(subject, ns, run, &row, &receipt)?;
+    research_visible(
+        subject,
+        &status,
+        fingerprint,
+        source.try_get(1)?,
+        &row.accepted["input"]["sources"],
+    )
 }
 
 async fn load(
@@ -217,6 +339,104 @@ mod tests {
     const RUN: &str = "0458000f-9248-4bfd-8bfb-96e2c7e9dc36";
     const FIRST: &str = "634293c9-1b31-4466-b567-319b4de067b4";
     const NEXT: &str = "bfdf01c6-5024-4df4-a6a8-bd4fc0c7a14c";
+
+    fn published_research(pin: &str) -> RunSnapshot {
+        RunSnapshot {
+            kind: Research,
+            run: CommandId::parse(RUN).unwrap(),
+            revision: 2,
+            state: "COMPLETED".into(),
+            cancel_requested: false,
+            attempt: Some((FIRST.into(), 1, "SUCCEEDED".into())),
+            publication_fingerprint: Some(pin.to_owned()),
+        }
+    }
+
+    #[test]
+    fn blend_visibility_rejects_substituted_sources_before_filtering() {
+        let pin = "a".repeat(64);
+        let accepted = "b".repeat(64);
+        let other = "c".repeat(64);
+        let reader = AuthenticatedSubject::from_authenticated_identity("reader")
+            .unwrap()
+            .with_research_sources([accepted.clone()].into());
+        let status = published_research(&pin);
+        let source = |key: &str| {
+            json!([{"source_revision_fingerprint":key,
+            "source_scope":{"instrument_id":"BTCUSDT.BINANCE"}}])
+        };
+        let original = source(&accepted);
+        let changed = source(&other);
+        assert!(reader.allows_research_sources(&original));
+        assert!(!reader.allows_research_sources(&changed));
+        // 即使其中一份来源没有读取权限，授权与原准备不一致仍是证据错误。
+        for (auth, prepared) in [(&changed, &original), (&original, &changed)] {
+            assert!(matches!(
+                research_visible(&reader, &status, &pin, Some(&auth.to_string()), prepared),
+                Err(Error::Integrity)
+            ));
+        }
+        assert!(
+            !research_visible(&reader, &status, &pin, Some(&changed.to_string()), &changed)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn blend_visibility_requires_the_pinned_publication_and_every_source() {
+        let pin = "a".repeat(64);
+        let one = "b".repeat(64);
+        let two = "c".repeat(64);
+        let pipe = AuthenticatedSubject::from_authenticated_identity("reader").unwrap();
+        let both = pipe
+            .clone()
+            .with_research_sources([one.clone(), two.clone()].into());
+        let partial = pipe.clone().with_research_sources([one.clone()].into());
+        let status = published_research(&pin);
+        let source = |key: &str| json!({"source_revision_fingerprint":key,"source_scope":{}});
+        let prepared = json!([source(&one), source(&two)]);
+        let raw = prepared.to_string();
+        assert!(research_visible(&both, &status, &pin, Some(&raw), &prepared).unwrap());
+        assert!(!research_visible(&partial, &status, &pin, Some(&raw), &prepared).unwrap());
+        assert!(matches!(
+            research_visible(&pipe, &status, &pin, Some(&raw), &prepared),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            research_visible(&partial, &status, &two, Some(&raw), &prepared),
+            Err(Error::Mismatch)
+        ));
+        assert!(matches!(
+            research_visible(&both, &status, &pin, None, &prepared),
+            Err(Error::MissingEvidence)
+        ));
+        for malformed in [
+            json!([]),
+            json!([source(&two), source("broken")]),
+            json!([source(&one), source(&one)]),
+            json!([{"source_revision_fingerprint":one}]),
+            json!([{"source_revision_fingerprint":two,"source_scope":{},"extra":true}]),
+        ] {
+            assert!(matches!(
+                research_visible(
+                    &partial,
+                    &status,
+                    &pin,
+                    Some(&malformed.to_string()),
+                    &prepared
+                ),
+                Err(Error::Integrity)
+            ));
+        }
+        let absent = RunSnapshot {
+            publication_fingerprint: None,
+            ..status
+        };
+        assert!(matches!(
+            research_visible(&both, &absent, &pin, Some(&raw), &prepared),
+            Err(Error::MissingEvidence)
+        ));
+    }
 
     #[test]
     fn source_access_denial_stays_distinct_from_missing_or_unavailable_evidence() {

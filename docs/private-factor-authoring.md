@@ -9,6 +9,12 @@
 - 同一主体、命令与意图只能产生一份正式结果。响应不确定时查询原命令和回执，不能用最新草稿推测先前发布是否成功。
 - 发布创建不可变版本。构建与精确参数认证见[因子程序](factor-program.md)，研究使用的输入须满足[准备契约](research-factor-input-preparation.md)。筛选或搜索命中不能证明可执行。
 
+### 按原提案人工复核
+
+[私有因子操作](architecture/product-transport-contracts.md#私有因子操作)将所有者与提案服务分开认证。所有者授权后，服务按原会话读取编辑基线。登记时原样带回 `expected_proposal_fingerprint`、`expected_revision_fingerprint`、`expected_draft_fingerprint` 和 `expected_display_fingerprint`，没有对应记录的字段也要显式传 null。每份候选只含一个声明式资产及名称、用途、假设。原文按其资产名经正式编译器校验。
+
+所有者按登记命令复核原文、摘要、规范表达式及原事件。对照 `bases` 和 `current_bases` 时，前者保留登记时所见的上一份提案，后者可能已指向本提案或更新提案。只有当前提案且草稿、展示与父版本仍符合原基线时才能确认。保留确认回执，在决定发布时另用新命令绑定该回执的全部字段。若原响应丢失，先查原命令。
+
 ### 在已发布因子上继续修订
 
 [提案服务](../src/factor_confirmation/proposals.rs)按所有者、获授权的服务主体和原会话确定同一因子。每次提案提供新的事件证据。首次发布前，`StageFactorProposal.expected_revision_fingerprint` 为 `None`。已有发布时，填写读取时的版本指纹，并分别提交原提案、草稿和展示信息指纹。提案可以多次修改，上一份提案与上一份已发布版本各有独立身份。

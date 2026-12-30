@@ -13,8 +13,8 @@ pub(crate) use report::validate_report_query;
 mod research;
 pub use operator::AdmissionOperator;
 pub use operator::OperatorRequest;
-pub(crate) use operator::exact_fields;
 pub(crate) use operator::{admission_error, cancellation_command};
+pub(crate) use operator::{authoring, exact_fields};
 mod operator;
 
 pub(crate) use research::{

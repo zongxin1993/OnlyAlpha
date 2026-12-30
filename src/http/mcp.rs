@@ -83,13 +83,20 @@ impl Contract {
         };
         // 分段来源的 oneOf 分支还要展开 parts 中的 RevisionCut。
         inline(&mut schema, schemas, 16)?;
+        // MCP 工具入参需要根对象类型。带标签的枚举仍逐个分支限制字段。
+        if schema.get("oneOf").is_some() {
+            schema["type"] = json!("object");
+        }
         let Value::Object(schema) = schema else {
             return None;
         };
         Some(
             Tool::new(self.name, description, schema).with_annotations(
                 ToolAnnotations::new()
-                    .read_only(Operation::parse(self.op, false).is_ok())
+                    .read_only(
+                        Operation::parse(self.op, false).is_ok()
+                            || matches!(self.op, "observe_factor_proposal" | "read_factor_bases"),
+                    )
                     .open_world(false),
             ),
         )
@@ -124,6 +131,11 @@ fn inline(schema: &mut Value, schemas: &Value, depth: u8) -> Option<()> {
 fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
     use routes::*;
     [
+        (stage_factor_proposal::CONTRACT,"仅限提案服务凭据。按原模型事件登记一份因子提案，不确认、不发布。结果未知时按原命令查回。"),
+        (observe_factor_proposal::CONTRACT,"按登记命令查询当前授权下提交的原提案指纹。"),
+        (read_factor_bases::CONTRACT,"读取本服务与会话的因子编辑基线。创建或修改前保留全部四项基线。"),
+        (discover_runtime::CONTRACT,"核对当前激活且可用的研究代际或回测代际与已签发清单。此查询不授予行情或执行权限。"),
+        (list_research_blends::CONTRACT,"按组合 ID 分页查看本人当前可见的各组合最新修订。首次 cursor 传 null。"),
         (
             inspect_factor::CONTRACT,
             "查询本人已发布的精确因子版本及参数声明，预检有效参数、图指纹和预热行数。传空 parameters 可查默认值。另用 validate_factor 核实 READY。",

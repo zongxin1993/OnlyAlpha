@@ -1,6 +1,7 @@
 //! Human confirmation and explicit publication of a scoped Agent factor proposal.
 
 mod authoring;
+mod observation;
 mod proposals;
 mod records;
 
@@ -18,9 +19,10 @@ use crate::{
     },
 };
 use authoring::{Publish, load_authoring, publish, read_publication, save_draft};
+pub(crate) use proposals::ProposalKey;
 use proposals::{
-    CONFIRM, GRANT, REVOKE, STAGE, grant_for_credential, load_confirmation, load_grant,
-    load_snapshot, lock_lineage, verified_head, write_grant, write_snapshot,
+    CONFIRM, GRANT, REVOKE, STAGE, grant_for_key, load_confirmation, load_grant, load_snapshot,
+    lock_lineage, verified_head, write_grant, write_snapshot,
 };
 use records::{Intent, Stamp, fingerprint, required_pin, verify_absent};
 
@@ -360,11 +362,33 @@ impl FactorConfirmationService {
         command: CommandId,
         input: StageFactorProposal,
     ) -> Result<String> {
+        let key = ProposalKey::parse(credential)?;
+        self.stage_with_key(&key, None, command, input).await
+    }
+
+    pub(crate) async fn stage_scoped(
+        &self,
+        key: &ProposalKey,
+        service: &str,
+        command: CommandId,
+        input: StageFactorProposal,
+    ) -> Result<String> {
+        self.stage_with_key(key, Some(service), command, input)
+            .await
+    }
+
+    async fn stage_with_key(
+        &self,
+        key: &ProposalKey,
+        service: Option<&str>,
+        command: CommandId,
+        input: StageFactorProposal,
+    ) -> Result<String> {
         let body = proposals::stage_body(&input)?;
         self.write(async |ctx| {
             ctx.lock_command(&command).await?;
             let tx = ctx.sql();
-            let grant = grant_for_credential(tx, credential).await?;
+            let grant = grant_for_key(tx, key, service, true).await?;
             let intent = Intent::proposal(
                 &command,
                 STAGE,
@@ -380,6 +404,7 @@ impl FactorConfirmationService {
                 if previous.effect != json!({"proposal_fingerprint":pin}) || saved != snapshot {
                     return Err(Error::Corrupt);
                 }
+                grant.require_active_at(Stamp::now(tx).await?.unix_ms)?;
                 return Ok(pin);
             }
             lock_lineage(tx, factor_id).await?;
@@ -392,12 +417,11 @@ impl FactorConfirmationService {
                 .await?
                 .verify_bases(&snapshot)?;
             write_snapshot(tx, &grant, &snapshot, &pin).await?;
+            // 仍持有授权行锁。用同一份服务器受理时间核对到期边界，超期整笔回滚。
+            let accepted = Stamp::now(tx).await?;
+            grant.require_active_at(accepted.unix_ms)?;
             intent
-                .finish(
-                    tx,
-                    json!({"proposal_fingerprint":pin}),
-                    &Stamp::now(tx).await?,
-                )
+                .finish(tx, json!({"proposal_fingerprint":pin}), &accepted)
                 .await?;
             Ok(pin)
         })

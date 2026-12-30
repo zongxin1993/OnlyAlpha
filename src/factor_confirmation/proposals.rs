@@ -17,8 +17,45 @@ pub(super) const STAGE: &str = "STAGE_FACTOR_PROPOSAL";
 pub(super) const CONFIRM: &str = "CONFIRM_FACTOR_PROPOSAL";
 const WITHDRAW: &str = "WITHDRAW_FACTOR_PROPOSAL";
 
+/// 仅在受信入口解析原凭据。后续请求仍须在各自的事务中复查授权。
+#[derive(Clone)]
+pub(crate) struct ProposalKey {
+    grant_id: CommandId,
+    digest: String,
+}
+
+impl ProposalKey {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        let (id, _) = raw
+            .strip_prefix("oa-proposal-v1.")
+            .and_then(|rest| rest.split_once('.'))
+            .filter(|(_, secret)| pin(secret))
+            .ok_or(Error::Denied)?;
+        Ok(Self {
+            grant_id: CommandId::parse(id).map_err(|_| Error::Denied)?,
+            digest: digest(raw.as_bytes()),
+        })
+    }
+
+    fn check(&self, grant: &Grant, service: Option<&str>, revoked: bool, now: i64) -> Result<()> {
+        let mut difference = 0;
+        for (left, right) in self.digest.bytes().zip(grant.credential_sha256.bytes()) {
+            difference |= std::hint::black_box(left ^ right);
+        }
+        if difference != 0
+            || self.grant_id.as_str() != grant.id
+            || service.is_some_and(|name| name != grant.service)
+            || revoked
+        {
+            return Err(Error::Denied);
+        }
+        grant.require_active_at(now)
+    }
+}
+
 pub(super) struct Grant {
     pub(super) id: String,
+    pub(super) command: CommandId,
     pub(super) owner: String,
     pub(super) service: String,
     pub(super) fingerprint: String,
@@ -28,8 +65,41 @@ pub(super) struct Grant {
 }
 
 impl Grant {
+    pub(super) fn require_active_at(&self, unix_ms: i64) -> Result<()> {
+        if unix_ms >= self.expires_at {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
     pub(super) fn effect(&self) -> Value {
         json!({"grant_id":self.id,"grant_fingerprint":self.fingerprint})
+    }
+
+    pub(super) fn receipt(
+        &self,
+        command: &CommandId,
+        revoke_command: bool,
+        edge: Option<&str>,
+    ) -> Result<Value> {
+        if revoke_command {
+            if edge.ok_or(Error::MissingEvidence)? != command.as_str() {
+                return Err(Error::Corrupt);
+            }
+        } else if self.command != *command {
+            return Err(Error::Corrupt);
+        }
+        let mut result = self.effect();
+        result["command_id"] = json!(command.as_str());
+        result["revoked"] = json!(edge.is_some());
+        Ok(result)
+    }
+
+    pub(super) fn check_stage(&self, actor: &str, request: &Value) -> Result<()> {
+        if actor != self.service || request["grant"] != self.fingerprint {
+            return Err(Error::Denied);
+        }
+        Ok(())
     }
 }
 
@@ -109,6 +179,7 @@ pub(super) async fn load_grant(tx: &Transaction<'_>, grant_id: &str, lock: bool)
     }
     Ok(Grant {
         id: grant_id.to_owned(),
+        command: grant_command,
         owner: owner.to_owned(),
         service: typed.service_subject,
         fingerprint: observed.to_owned(),
@@ -122,36 +193,26 @@ pub(super) async fn revocation(tx: &Transaction<'_>, grant_id: &str) -> Result<O
     Ok(tx.query_opt("SELECT command_id::text FROM public.factor_proposal_revocation WHERE grant_id=$1::text::uuid", &[&grant_id]).await.map_err(db)?.map(|row| row.get(0)))
 }
 
-pub(super) async fn grant_for_credential(tx: &Transaction<'_>, credential: &str) -> Result<Grant> {
-    // The three-part audience identifier is fixed. No credential bytes are retained or logged.
-    let prefix = "oa-proposal-v1.";
-    let Some(rest) = credential.strip_prefix(prefix) else {
-        return Err(Error::Denied);
-    };
-    let Some((id, secret)) = rest.split_once('.') else {
-        return Err(Error::Denied);
-    };
-    if !crate::storage::uuid4(id) || !pin(secret) {
-        return Err(Error::Denied);
-    }
-    let grant = load_grant(tx, id, true).await.map_err(|error| {
+pub(super) async fn grant_for_key(
+    tx: &Transaction<'_>,
+    key: &ProposalKey,
+    service: Option<&str>,
+    lock: bool,
+) -> Result<Grant> {
+    let id = key.grant_id.as_str();
+    let grant = load_grant(tx, id, lock).await.map_err(|error| {
         if error == Error::MissingEvidence {
             Error::Denied
         } else {
             error
         }
     })?;
-    let actual = digest(credential.as_bytes());
-    let mut difference = 0;
-    for (left, right) in actual.bytes().zip(grant.credential_sha256.bytes()) {
-        difference |= std::hint::black_box(left ^ right);
-    }
-    if difference != 0
-        || revocation(tx, id).await?.is_some()
-        || grant.expires_at <= Stamp::now(tx).await?.unix_ms
-    {
-        return Err(Error::Denied);
-    }
+    key.check(
+        &grant,
+        service,
+        revocation(tx, id).await?.is_some(),
+        Stamp::now(tx).await?.unix_ms,
+    )?;
     Ok(grant)
 }
 
@@ -206,7 +267,7 @@ pub(super) fn stage_body(input: &StageFactorProposal) -> Result<Value> {
     Ok(body)
 }
 
-fn factor_id(owner: &str, service: &str, session: &str) -> Result<String> {
+pub(super) fn factor_id(owner: &str, service: &str, session: &str) -> Result<String> {
     Ok(format!(
         "private.factor.agent_{}",
         fingerprint(&json!({"owner":owner,"service":service,"session":session}))?
@@ -346,6 +407,7 @@ pub(super) const MAX_PROPOSAL_CHAIN: usize = 512;
 
 pub(super) struct ProposalHead {
     pub(super) fingerprint: Option<String>,
+    pub(super) latest_confirmation: Option<(String, CommandId)>,
     chain_length: usize,
 }
 
@@ -370,11 +432,20 @@ pub(super) async fn verified_head(
         .await
         .map_err(db)?
         .map(|row| row.get(0));
-    let rows = tx.query("SELECT fingerprint FROM public.factor_proposal_snapshot WHERE factor_id=$1 ORDER BY fingerprint LIMIT $2", &[&factor_id, &((MAX_PROPOSAL_CHAIN + 1) as i64)]).await.map_err(db)?;
+    let rows = tx
+        .query(
+            "SELECT s.fingerprint, c.command_id::text FROM public.factor_proposal_snapshot s
+         LEFT JOIN public.factor_proposal_confirmation c ON c.proposal_fingerprint=s.fingerprint
+         WHERE s.factor_id=$1 ORDER BY s.fingerprint LIMIT $2",
+            &[&factor_id, &((MAX_PROPOSAL_CHAIN + 1) as i64)],
+        )
+        .await
+        .map_err(db)?;
     if rows.is_empty() {
         return if head.is_none() {
             Ok(ProposalHead {
                 fingerprint: None,
+                latest_confirmation: None,
                 chain_length: 0,
             })
         } else {
@@ -397,18 +468,27 @@ pub(super) async fn verified_head(
         {
             return Err(Error::Corrupt);
         }
-        chain.insert(pin, previous);
+        chain.insert(pin, (previous, row.get::<_, Option<String>>(1)));
     }
     if superseded.contains(terminal) {
         return Err(Error::Corrupt);
     }
     let mut next = Some(terminal.to_owned());
+    // 当前草稿由最近一次确认决定，后续未确认的提案只推进提案头。
+    let mut latest_confirmation = None;
     while let Some(pin) = next {
-        next = chain.remove(&pin).ok_or(Error::Corrupt)?;
+        let (previous, confirmed) = chain.remove(&pin).ok_or(Error::Corrupt)?;
+        if latest_confirmation.is_none()
+            && let Some(id) = confirmed
+        {
+            latest_confirmation = Some((pin, CommandId::parse(&id).map_err(|_| Error::Corrupt)?));
+        }
+        next = previous;
     }
     if chain.is_empty() {
         Ok(ProposalHead {
             fingerprint: head,
+            latest_confirmation,
             chain_length,
         })
     } else {
@@ -473,18 +553,103 @@ mod tests {
     use super::*;
     use crate::factor_confirmation::ProposalOrigin;
 
-    #[test]
-    fn staged_revision_binds_parent_without_changing_initial_intent() {
-        let command = CommandId::parse("27571d59-290f-41c1-ad0f-f9944b553e21").unwrap();
-        let grant = Grant {
-            id: "offline".into(),
+    fn grant() -> Grant {
+        Grant {
+            id: "5664c190-de01-4d32-9dbc-8fdf78c81260".into(),
+            command: CommandId::parse("bf26359f-6c5e-4530-a8f2-81a98a210089").unwrap(),
             owner: "owner".into(),
             service: "research".into(),
             fingerprint: "a".repeat(64),
             credential_sha256: "b".repeat(64),
-            expires_at: 0,
+            expires_at: 1000,
             proposal_limit: 3,
-        };
+        }
+    }
+
+    #[test]
+    fn proposal_keys_bind_the_whole_credential_and_current_service() {
+        let mut grant = grant();
+        let secret = "c".repeat(64);
+        let raw = format!("oa-proposal-v1.{}.{secret}", grant.id);
+        for invalid in [
+            raw.replacen("v1", "v2", 1),
+            raw.replace(&grant.id, "not-a-grant"),
+            raw.replace(&secret, &secret.to_uppercase()),
+            raw[..raw.len() - 1].to_owned(),
+            format!("{raw}.extra"),
+            format!("{raw}\n"),
+        ] {
+            assert!(matches!(ProposalKey::parse(&invalid), Err(Error::Denied)));
+        }
+        let key = ProposalKey::parse(&raw).unwrap();
+        grant.credential_sha256 = digest(secret.as_bytes());
+        assert_eq!(
+            key.check(&grant, Some("research"), false, 999),
+            Err(Error::Denied)
+        );
+        grant.credential_sha256 = digest(raw.as_bytes());
+        assert_eq!(key.check(&grant, Some("research"), false, 999), Ok(()));
+        assert_eq!(key.check(&grant, None, false, 999), Ok(()));
+        for (service, revoked, now) in [
+            ("other", false, 999),
+            ("research", true, 999),
+            ("research", false, 1000),
+        ] {
+            assert_eq!(
+                key.check(&grant, Some(service), revoked, now),
+                Err(Error::Denied)
+            );
+        }
+        // 获锁时有效，完成谱系复核时可能恰好到期。回执时间也须在授权内。
+        assert_eq!(grant.require_active_at(999), Ok(()));
+        assert_eq!(grant.require_active_at(1000), Err(Error::Denied));
+        assert_eq!(grant.require_active_at(1001), Err(Error::Denied));
+        grant.id = grant.command.as_str().into();
+        assert_eq!(
+            key.check(&grant, Some("research"), false, 999),
+            Err(Error::Denied)
+        );
+    }
+
+    #[test]
+    fn grant_receipts_bind_original_commands_and_current_revocation() {
+        let grant = grant();
+        let revoke = CommandId::parse("27571d59-290f-41c1-ad0f-f9944b553e21").unwrap();
+        let edge = Some(revoke.as_str());
+        let issued = grant.receipt(&grant.command, false, None).unwrap();
+        assert_eq!(
+            issued,
+            json!({"command_id":grant.command.as_str(),"grant_id":grant.id,
+            "grant_fingerprint":grant.fingerprint,"revoked":false})
+        );
+        let mut after = issued;
+        after["revoked"] = json!(true);
+        assert_eq!(
+            grant.receipt(&grant.command, false, edge),
+            Ok(after.clone())
+        );
+        after["command_id"] = json!(revoke.as_str());
+        assert_eq!(grant.receipt(&revoke, true, edge), Ok(after));
+        assert_eq!(grant.receipt(&revoke, false, edge), Err(Error::Corrupt));
+        assert_eq!(
+            grant.receipt(&grant.command, true, edge),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(
+            grant.receipt(&revoke, true, None),
+            Err(Error::MissingEvidence)
+        );
+        let mut request = json!({"grant":grant.fingerprint});
+        assert_eq!(grant.check_stage("research", &request), Ok(()));
+        assert_eq!(grant.check_stage("other", &request), Err(Error::Denied));
+        request["grant"] = json!("d".repeat(64));
+        assert_eq!(grant.check_stage("research", &request), Err(Error::Denied));
+    }
+
+    #[test]
+    fn staged_revision_binds_parent_without_changing_initial_intent() {
+        let command = CommandId::parse("27571d59-290f-41c1-ad0f-f9944b553e21").unwrap();
+        let grant = grant();
         let mut proposal = StageFactorProposal {
             origin: ProposalOrigin {
                 session_id: CommandId::parse("cba193dd-caf1-4132-b358-fe19a36c659a").unwrap(),
@@ -525,6 +690,7 @@ mod tests {
         proposal.expected_display_fingerprint = Some("e".repeat(64));
         let revised = stage_body(&proposal).unwrap();
         let next = snapshot_body(&grant, &command, &revised).unwrap();
+        crate::admission::authoring::assert_proposal_review(next.clone(), &revised);
         assert_eq!(next["factor_id"], first["factor_id"]);
         assert_eq!(
             next["preview"]["draft"]["base_revision_fingerprint"],
